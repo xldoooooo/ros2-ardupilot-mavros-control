@@ -1,4 +1,4 @@
-"""Forward explicitly configured corrected streams without coupling public network and recording."""
+"""Encode corrected streams for public viewing independently of local video and recording."""
 
 import logging
 from pathlib import Path
@@ -10,6 +10,8 @@ from urllib.parse import urlsplit
 
 # Public forwarding is opt-in for aircraft and simulation; the 24-hour loop stays local.
 AIRCRAFT_IDS = frozenset(('uav001', 'uav002', 'simulation'))
+# Public viewing uses 720p while the existing corrected source and recording stay unchanged.
+PUBLIC_SIZE = '1280:720'
 # A failed public link retries independently, allowing slow connections before restart.
 RETRY_SECONDS = 3.0
 STALL_SECONDS = 30.0
@@ -18,7 +20,7 @@ STOP_SECONDS = 3.0
 
 
 class PublicStreamRelay:
-    """Own one copy-only FFmpeg process per ready, explicitly mapped local RTSP stream."""
+    """Own one public encoder per ready, explicitly mapped local RTSP stream."""
 
     def __init__(self, settings):
         """Read optional public_stream settings without opening any network connection."""
@@ -32,6 +34,11 @@ class PublicStreamRelay:
         self._temporary = tempfile.TemporaryDirectory(prefix='ground-public-stream-')
         self._port = int(settings.get('rtsp_port', 8554))
         self._ffmpeg = settings.get('ffmpeg', 'ffmpeg')
+        # Keep the low-bandwidth public profile separate from top-level recording settings.
+        self._fps = config.get('fps', 20)
+        self._bitrate = str(config.get('bitrate', '2M'))
+        self._gop = config.get('gop', round(float(self._fps) * 2))
+        self._threads = settings.get('cpu_threads', 4)
         if config.get('enabled', False):
             streams = config.get('streams') or {}
             if not isinstance(streams, dict):
@@ -49,12 +56,15 @@ class PublicStreamRelay:
                 self._targets[aircraft] = target
 
     def _command(self, aircraft, progress):
-        """Copy existing H.264 packets; keep authentication solely in private configuration."""
+        """Downsample the corrected source without repeating lens correction or changing recording."""
         source = f'rtsp://127.0.0.1:{self._port}/{aircraft}/rectified'
         return [self._ffmpeg, '-hide_banner', '-nostdin', '-loglevel', 'error',
                 '-rtsp_transport', 'tcp', '-timeout', '15000000',
                 '-analyzeduration', '200000', '-probesize', '5000000', '-i', source,
-                '-map', '0:v:0', '-an', '-c:v', 'copy', '-progress', str(progress),
+                '-map', '0:v:0', '-an', '-vf', f'fps={self._fps},scale={PUBLIC_SIZE}',
+                '-c:v', 'libx264', '-preset', 'veryfast', '-tune', 'zerolatency',
+                '-pix_fmt', 'yuv420p', '-b:v', self._bitrate, '-g', str(self._gop),
+                '-bf', '0', '-threads', str(self._threads), '-progress', str(progress),
                 '-stats_period', '1', '-f', 'rtsp', '-rtsp_transport', 'tcp',
                 self._targets[aircraft]]
 

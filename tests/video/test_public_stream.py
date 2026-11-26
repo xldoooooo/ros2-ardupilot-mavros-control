@@ -1,4 +1,4 @@
-"""Verify public forwarding ownership, retry behavior and real RTSP packet copying."""
+"""Verify public encoder ownership, retry behavior and real 720p RTSP output."""
 
 import json
 import shutil
@@ -39,7 +39,8 @@ def test_ready_sources_retry_without_forwarding_loop(monkeypatch):
             return self.code
 
     monkeypatch.setattr(module.subprocess, 'Popen', Process)
-    relay = PublicStreamRelay({'rtsp_port': 9854, 'public_stream': {'enabled': True, 'streams': {
+    relay = PublicStreamRelay({'rtsp_port': 9854, 'public_stream': {
+        'enabled': True, 'fps': 15, 'bitrate': '2.5M', 'gop': 30, 'streams': {
         'uav002': 'rtsp://localhost/live/test?secret=private',
         'loop': 'rtsp://localhost/live/loop',
     }}})
@@ -49,7 +50,11 @@ def test_ready_sources_retry_without_forwarding_loop(monkeypatch):
         relay.sync({'uav002/rectified': {}})
         assert len(processes) == 1
         command = processes[0].command
-        assert command[command.index('-c:v') + 1] == 'copy'
+        assert command[command.index('-c:v') + 1] == 'libx264'
+        assert command[command.index('-vf') + 1] == 'fps=15,scale=1280:720'
+        assert command[command.index('-b:v') + 1] == '2.5M'
+        assert command[command.index('-g') + 1] == '30'
+        assert '-maxrate' not in command and '-bufsize' not in command
         assert command[command.index('-i') + 1] == 'rtsp://127.0.0.1:9854/uav002/rectified'
         assert 'private' not in str(relay.status())
         processes[0].code = 1
@@ -75,8 +80,8 @@ def _port():
 
 @pytest.mark.integration
 @pytest.mark.skipif(not shutil.which('mediamtx') or not shutil.which('ffmpeg'), reason='Requires MediaMTX and FFmpeg')
-def test_real_public_copy_and_source_stop(tmp_path):
-    """Decode forwarded H.264 through isolated RTSP paths, then stop only the relay child."""
+def test_real_public_encode_and_source_stop(tmp_path):
+    """Decode 720p20 public video while the original source and its publisher stay unchanged."""
     port = _port()
     config = tmp_path / 'mediamtx.json'
     config.write_text(json.dumps(dict(logLevel='error', rtspAddress=f'127.0.0.1:{port}',
@@ -112,12 +117,24 @@ def test_real_public_copy_and_source_stop(tmp_path):
             assert publisher.poll() is None
             time.sleep(0.1)
         assert relay.status()['uav002']['state'] == 'streaming', relay._jobs['uav002']['progress'].read_text()
+        output = tmp_path / 'public.mp4'
         result = subprocess.run([
             'ffmpeg', '-hide_banner', '-loglevel', 'error', '-nostdin',
             '-rtsp_transport', 'tcp', '-timeout', '5000000', '-i', f'rtsp://127.0.0.1:{port}/live/test',
-            '-frames:v', '30', '-f', 'null', '-',
-        ], capture_output=True, timeout=10)
+            '-frames:v', '80', '-c:v', 'copy', str(output),
+        ], capture_output=True, timeout=15)
         assert result.returncode == 0, result.stderr.decode(errors='replace')
+        probe = subprocess.run([
+            'ffprobe', '-v', 'error', '-show_entries',
+            'stream=codec_name,width,height,avg_frame_rate,nb_frames', '-of', 'json', str(output),
+        ], capture_output=True, text=True, check=True, timeout=5)
+        video = json.loads(probe.stdout)['streams'][0]
+        assert (video['codec_name'], video['width'], video['height']) == ('h264', 1280, 720)
+        assert video['avg_frame_rate'] == '20/1' and int(video['nb_frames']) == 80
+        decoded = subprocess.run([
+            'ffmpeg', '-v', 'error', '-i', str(output), '-f', 'null', '-',
+        ], capture_output=True, timeout=10)
+        assert decoded.returncode == 0 and not decoded.stderr
         relay.sync({})
         deadline = time.monotonic() + 5
         while relay.status()['uav002']['state'] != 'idle' and time.monotonic() < deadline:

@@ -29,7 +29,7 @@ GPU运行中失败会保留已有片段，再创建CPU片段继续；结束后�
 `~` 和环境变量；MediaMTX 优先从 `PATH` 查找，也可指定相对或绝对路径。参数及生效方式见
 [GPU 配置说明](deploy/GROUND_VIDEO_DEPLOYMENT.md#本机-gpu-参数配置)。
 可用`GROUND_MEDIA_CONFIG`指定另一份文件。修改后重启`ground-media.service`。
-顶层 `bitrate` 统一控制对外去畸变直播和最终去畸变 MP4 的目标码率，1080p60 清晰度优先建议设为 `"20M"`，
+顶层 `bitrate` 统一控制局域网去畸变直播和最终去畸变 MP4 的目标码率，1080p60 清晰度优先建议设为 `"20M"`，
 带宽受限可设为 `"16M"`；`gop` 保持 `60`。新安装示例使用 `20M`，已有机器需自行修改本机 `media.json`。
 例如将现有字段改为 `"bitrate": "20M"`，无活动录像时执行 `sudo systemctl restart ground-media.service`，
 下一次新会话使用新值；历史会话的重建沿用其已保存的编码参数，不会随配置自动提高码率。
@@ -147,7 +147,7 @@ AMD 着色器为 `shaders/undistort.hook`；面板提示逻辑在 `camera_app/re
 
 公网地址及凭据仅写入不提交 Git 的 `config/ground/media.json`。局域网原始流、
 机载上传及本机 HTTP 文件管理继续使用现有地址。`fps` 省略或为 null 时保留源帧率；
-例如设置为 `60` 并将 `bitrate` 设为 `"15M"`，使地面直播与录像使用该编码档位。
+例如设置为 `60` 并将 `bitrate` 设为 `"15M"`，使局域网地面直播与录像使用该编码档位。
 源视频也需达到 60 fps；提高配置值不会补出真实运动帧。仿真直播需在
 `config/ground/simulation_media.json` 中设置相同的 `fps`、`bitrate`。
 实时处理只抽帧，不填补原视频时间缺口。
@@ -155,6 +155,9 @@ AMD 着色器为 `shaders/undistort.hook`；面板提示逻辑在 `camera_app/re
 ```json
 "public_stream": {
   "enabled": true,
+  "fps": 20,
+  "bitrate": "2M",
+  "gop": 40,
   "streams": {"uav002": "rtsp://video.example:18554/live/uav002?secret=<TOKEN>"}
 },
 "remote_ftp": {
@@ -166,8 +169,11 @@ AMD 着色器为 `shaders/undistort.hook`；面板提示逻辑在 `camera_app/re
 "local_ftp_enabled": false
 ```
 
-以上为对象内字段片段。公网转推从本机 `<编号>/rectified` 复制同一批 H.264 编码包，
-不再去畸变或编码，断线独立重试。仅支持显式映射的 `uav001/uav002/simulation`，
+以上为对象内字段片段。公网转推从本机 `<编号>/rectified` 读取已经去畸变的视频，
+独立抽帧、缩放为 1280×720，并以 H.264 `veryfast/zerolatency` 编码，不重复去畸变。
+`public_stream.fps/bitrate/gop` 统一控制实机和仿真的公网出口，缺省为 20fps、2Mbps、2秒GOP；
+码率是目标值，不限制瞬时峰值。局域网去畸变、录像、仿真源文件及其原编码配置不变。
+断线独立重试。仅支持显式映射的 `uav001/uav002/simulation`，
 `loop/rectified` 全天轮播始终不参与公网转推。`/api/media` 的 `public_streams` 提供每路状态。
 
 远程 FTP 保留 `public` 根内目录；服务端需将账号根目录对应到媒体根。
