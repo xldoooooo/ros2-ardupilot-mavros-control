@@ -121,6 +121,8 @@ QLabel#mediaNote {{
     border-radius: 3px;
     font-size: 9pt;
 }}
+QPushButton#mediaMore {{ font-size: 13pt; padding: 2px 6px; }}
+QPushButton#mediaMore::menu-indicator {{ image: none; width: 0; }}
 QPushButton#mediaAvailable:checked {{
     background: #e8f1f7;
     color: {COLORS['accent']};
@@ -855,7 +857,9 @@ class FileManagerWindow(ShadowWindowChromeMixin, QMainWindow):
         self.date_kind.currentIndexChanged.connect(self._change_date_kind)
         self.date = QComboBox()
         self.date.currentIndexChanged.connect(self._filter_records)
-        for combo in (self.aircraft, self.date_kind, self.date):
+        # 为完整中文选项和日期预留边距，覆盖 Qt 对自绘箭头的最小尺寸估算。
+        for combo, width in ((self.aircraft, 108), (self.date_kind, 110), (self.date, 130)):
+            combo.setMinimumWidth(width)
             row.addWidget(combo)
         self.available = QPushButton("仅可下载")
         row.addWidget(self.available)
@@ -953,9 +957,10 @@ class FileManagerWindow(ShadowWindowChromeMixin, QMainWindow):
         self.open_button = self._button(actions, "播放", self._open_media, role="primary")
         self.save_button = self._button(actions, "下载", self._save_file)
         self.more_button = QPushButton("⋯")
+        self.more_button.setObjectName("mediaMore")
         self.more_button.setProperty("compact", True)
         actions.addWidget(self.more_button)
-        self.more_button.setFixedWidth(36)
+        self.more_button.setFixedWidth(40)
         self.more_button.setAccessibleName("更多文件操作")
         menu = QMenu(self.more_button)
         self.directory_action = menu.addAction("打开所在目录", self._open_directory)
