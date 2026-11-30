@@ -1,6 +1,6 @@
 # 阜阳第二条航线。按上位机 taskPoints 的 index 为前三个巡检点补充校准。
 name: 阜阳第二条航线
-route_ids: ["round2"]
+route_ids: ["fuyang"]
 
 point_overrides:
   - point_index: 1
