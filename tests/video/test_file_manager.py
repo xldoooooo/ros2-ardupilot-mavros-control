@@ -199,6 +199,35 @@ def test_file_window_initial_mission_filter(media_api):
     window.close()
 
 
+def test_file_window_keeps_available_video_with_retained_original(monkeypatch):
+    """实时成品优先显示真实大小，机载原片占位保留且不会重复出现。"""
+    monkeypatch.setattr(FileManagerWindow, "refresh", lambda _self: None)
+    app = QApplication.instance() or QApplication([])
+    window = FileManagerWindow(api_url="http://127.0.0.1:1")
+    processed = {"id": "live", "original_id": "original", "aircraft_id": "uav002",
+                 "session_id": "task-a", "kind": "video", "variant": "experiment",
+                 "state": "incomplete", "path": "/media/local.mkv", "processed_size": 1024,
+                 "size": 0, "download_url": "/api/file?id=live"}
+    original = dict(processed, id="original", original_id="", variant="original",
+                    state="retained", path="", original_path="", download_url="", processed_size=0)
+    photo = dict(processed, id="photo", kind="image", original_id="", state="ready")
+    try:
+        for records in ([processed, photo, original], [original, processed, photo]):
+            window._completed("refresh", {"records": records}, "")
+            assert [record["id"] for record in window._visible] == ["live", "original", "photo"]
+            assert window.table.item(0, 6).text() == "可下载（录像不完整）"
+            assert window.table.item(0, 9).text() == "1.0 KiB"
+            assert window.table.item(1, 9).text() == "未入库"
+            window.table.selectRow(0)
+            assert window.open_button.isEnabled()
+            assert "1.0 KiB" in window.details.toPlainText()
+            window.table.selectRow(1)
+            assert not window.open_button.isEnabled()
+    finally:
+        window.close()
+        app.processEvents()
+
+
 def test_file_window_refresh_reuses_cells_and_preserves_selection(monkeypatch):
     """轮询不重建整表，状态变化只更新单元格并保留选择与列宽。"""
     from PySide6.QtWidgets import QHeaderView

@@ -132,6 +132,39 @@ def record_basis(record: dict[str, Any]) -> str:
     return "；".join(dict.fromkeys(details))
 
 
+def record_size(record: dict[str, Any]) -> str:
+    """区分未入库的原片占位与已保存文件的实际大小。"""
+    if record.get("variant") == "original":
+        size = record.get("size")
+        if record.get("state") in ("held", "retained") and not record.get("original_path") and not size:
+            return "未入库"
+        return human_size(size)
+    return human_size(record.get("processed_size", record.get("size")))
+
+
+def _videos_with_originals(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """把机载保留的原片放在关联的可下载录像下方，其余记录沿用后台顺序。"""
+    downloadable = {record.get("original_id") for record in records
+                    if record.get("kind") == "video" and record.get("download_url")}
+    retained = {record["id"]: record for record in records
+                if record.get("id") and record["id"] in downloadable
+                and record.get("variant") == "original" and record.get("state") == "retained"
+                and not record.get("original_path")}
+    if not retained:
+        return records
+    moved_ids = set(retained)
+    ordered = []
+    for record in records:
+        if record.get("id") in moved_ids:
+            continue
+        ordered.append(record)
+        if record.get("kind") == "video" and record.get("download_url"):
+            original = retained.pop(record.get("original_id"), None)
+            if original is not None:
+                ordered.append(original)
+    return ordered
+
+
 @dataclass(frozen=True)
 class _MediaRow:
     """缓存纯数据格式，后台准备时不访问 Qt 对象。"""
@@ -148,7 +181,7 @@ def _prepare_rows(records: list[dict[str, Any]], previous: list[_MediaRow]) -> l
     cached = {row.key: row for row in previous}
     occurrences: dict[str, int] = {}
     rows = []
-    for record in records:
+    for record in _videos_with_originals(records):
         identity = str(record.get("id", ""))
         occurrence = occurrences.get(identity, 0)
         occurrences[identity] = occurrence + 1
@@ -158,12 +191,14 @@ def _prepare_rows(records: list[dict[str, Any]], previous: list[_MediaRow]) -> l
             rows.append(old)
             continue
         variant = {"original": "原始缓存", "experiment": "实时处理版", "rebuilt": "原片重建版"}.get(record.get("variant"), "未知")
+        stage = state_label(record.get("state"))
+        if record.get("kind") == "video" and record.get("state") == "incomplete" and record.get("download_url"):
+            stage = "可下载（录像不完整）"
         values = (
             record.get("aircraft_id", "未知"), f"{record.get('mission_sequence', '未知')} / {record.get('session_id', '未知')}",
             record.get("waypoint_index", "未知"), record.get("photo_no", "未知"), record.get("kind", "未知"), variant,
-            state_label(record.get("state")), record_basis(record), format_created_at(record.get("created_at")),
-            human_size(record.get("size") if record.get("variant") == "original"
-                       else record.get("processed_size", record.get("size"))), record.get("path", ""),
+            stage, record_basis(record), format_created_at(record.get("created_at")),
+            record_size(record), record.get("path", ""),
         )
         rows.append(_MediaRow(key, dict(record), tuple(str(value) for value in values),
                               str(record.get("aircraft_id") or "未知"), str(record.get("session_id") or "未知")))
@@ -542,7 +577,8 @@ class FileManagerWindow(ShadowWindowChromeMixin, QMainWindow):
                 f"photoNo：{record.get('photo_no', '未知')}\n"
                 f"阶段：{state_label(record.get('state'))}\n\n"
                 f"关系 / 缺失依据：\n{record_basis(record)}\n\n"
-                f"地面路径：{record.get('path', '尚未发布')}\n\n"
+                f"大小：{record_size(record)}\n"
+                f"地面路径：{record.get('path') or record.get('original_path') or '尚未入库'}\n\n"
                 "状态与缺失依据来自后台记录；不代表已核验逐帧完整。"
             )
         else:
