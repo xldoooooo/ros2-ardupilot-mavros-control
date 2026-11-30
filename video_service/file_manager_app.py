@@ -36,6 +36,10 @@ _TABLE_COLUMN_WIDTHS = (90, 240, 65, 75, 65, 110, 110, 260, 165, 100, 320)
 # 大库存首次填充让出事件循环；普通更新仍在当前事件中完成。
 _TABLE_SYNC_ROWS = 512
 _TABLE_BATCH_SECONDS = 0.008
+# 使用整数选项区分自动跟随最新任务、全部任务与具体会话字符串。
+_LATEST_TASK = 0
+# 未知时间排在已知时间之后，不显示为实际会话日期。
+_UNKNOWN_TIME = datetime.min.replace(tzinfo=timezone.utc)
 # 按钮动作提示独立于后台轮询，避免操作中和失败信息被定时刷新覆盖。
 _ACTION_LABELS = {
     "refresh": "刷新列表", "preview": "读取图片", "directory": "检查并打开本机目录",
@@ -101,18 +105,24 @@ def state_label(value: Any) -> str:
     return _STATE_LABELS.get(text, text)
 
 
-def format_created_at(value: Any) -> str:
-    """将Unix时间或ISO时间转换成系统本地日期时间。"""
+def _media_time(value: Any) -> datetime | None:
+    """解析 Unix 时间或带时区和不带时区的 ISO 时间。"""
     if value is None or value == "":
-        return "未知"
+        return None
     try:
-        timestamp = float(value)
-        moment = datetime.fromtimestamp(timestamp, tz=timezone.utc)
+        return datetime.fromtimestamp(float(value), tz=timezone.utc)
     except (TypeError, ValueError, OverflowError, OSError):
         try:
-            moment = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-        except ValueError:
-            return str(value)
+            return datetime.fromisoformat(str(value).replace("Z", "+00:00")).astimezone()
+        except (ValueError, OverflowError, OSError):
+            return None
+
+
+def format_created_at(value: Any) -> str:
+    """将记录时间显示为系统本地时间，保留旧记录的非标准日期。"""
+    moment = _media_time(value)
+    if moment is None:
+        return "未知" if value is None or value == "" else str(value)
     return moment.astimezone().strftime("%Y-%m-%d %H:%M:%S")
 
 
@@ -143,7 +153,7 @@ def record_size(record: dict[str, Any]) -> str:
 
 
 def _videos_with_originals(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """把机载保留的原片放在关联的可下载录像下方，其余记录沿用后台顺序。"""
+    """把机载保留的原片放在关联的可下载录像下方。"""
     downloadable = {record.get("original_id") for record in records
                     if record.get("kind") == "video" and record.get("download_url")}
     retained = {record["id"]: record for record in records
@@ -165,6 +175,44 @@ def _videos_with_originals(records: list[dict[str, Any]]) -> list[dict[str, Any]
     return ordered
 
 
+def _task_start(session: str, records: list[dict[str, Any]]) -> datetime | None:
+    """以任务开始时间排序，避免上传或重建时间把旧任务挪到前面。"""
+    starts = [_media_time((record.get("metadata") or {}).get("started_at")) for record in records]
+    known_start = min((value for value in starts if value is not None), default=None)
+    if known_start is not None:
+        return known_start
+    if session.startswith("mission-"):
+        try:
+            return datetime.strptime(session, "mission-%Y%m%d-%H%M%S").astimezone()
+        except ValueError:
+            pass
+    times = [_media_time(record.get("created_at")) for record in records]
+    return min((value for value in times if value is not None), default=None)
+
+
+def _task_records(records: list[dict[str, Any]]) -> list[tuple[dict[str, Any], str]]:
+    """按飞机和会话分组，将最新任务和可下载录像排在前面。"""
+    groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for record in records:
+        key = (str(record.get("aircraft_id") or "未知"), str(record.get("session_id") or "未知"))
+        groups.setdefault(key, []).append(record)
+
+    def media_order(record: dict[str, Any]) -> tuple[bool, bool, datetime]:
+        """同一任务先列录像成品，再按文件时间倒序。"""
+        video = record.get("kind") == "video"
+        created_at = _media_time(record.get("created_at")) or _UNKNOWN_TIME
+        return video and bool(record.get("download_url")), video, created_at
+
+    tasks = [(_task_start(session, group), group) for (_, session), group in groups.items()]
+    tasks.sort(key=lambda task: task[0] or _UNKNOWN_TIME, reverse=True)
+    ordered = []
+    for start, group in tasks:
+        day = start.astimezone().strftime("%Y-%m-%d") if start else ""
+        group.sort(key=media_order, reverse=True)
+        ordered.extend((record, day) for record in _videos_with_originals(group))
+    return ordered
+
+
 @dataclass(frozen=True)
 class _MediaRow:
     """缓存纯数据格式，后台准备时不访问 Qt 对象。"""
@@ -174,6 +222,7 @@ class _MediaRow:
     values: tuple[str, ...]
     aircraft: str
     mission: str
+    task_date: str
 
 
 def _prepare_rows(records: list[dict[str, Any]], previous: list[_MediaRow]) -> list[_MediaRow]:
@@ -181,13 +230,13 @@ def _prepare_rows(records: list[dict[str, Any]], previous: list[_MediaRow]) -> l
     cached = {row.key: row for row in previous}
     occurrences: dict[str, int] = {}
     rows = []
-    for record in _videos_with_originals(records):
+    for record, task_date in _task_records(records):
         identity = str(record.get("id", ""))
         occurrence = occurrences.get(identity, 0)
         occurrences[identity] = occurrence + 1
         key = (identity, occurrence)
         old = cached.get(key)
-        if old is not None and old.record == record:
+        if old is not None and old.record == record and old.task_date == task_date:
             rows.append(old)
             continue
         variant = {"original": "原始缓存", "experiment": "实时处理版", "rebuilt": "原片重建版"}.get(record.get("variant"), "未知")
@@ -201,7 +250,8 @@ def _prepare_rows(records: list[dict[str, Any]], previous: list[_MediaRow]) -> l
             record_size(record), record.get("path", ""),
         )
         rows.append(_MediaRow(key, dict(record), tuple(str(value) for value in values),
-                              str(record.get("aircraft_id") or "未知"), str(record.get("session_id") or "未知")))
+                              str(record.get("aircraft_id") or "未知"),
+                              str(record.get("session_id") or "未知"), task_date))
     return rows
 
 
@@ -302,9 +352,9 @@ class FileManagerWindow(ShadowWindowChromeMixin, QMainWindow):
         self.aircraft = QComboBox()
         self.mission = QComboBox()
         self.date = QLineEdit()
-        self.date.setPlaceholderText("日期筛选，例如 2026-10-22")
+        self.date.setPlaceholderText("任务日期，例如 2026-10-22")
         self.refresh_button = QPushButton("刷新")
-        for label, widget in (("飞机", self.aircraft), ("任务", self.mission), ("日期", self.date)):
+        for label, widget in (("飞机", self.aircraft), ("任务", self.mission), ("任务日期", self.date)):
             filters.addWidget(QLabel(label))
             filters.addWidget(widget, 1)
         filters.addWidget(self.refresh_button)
@@ -451,19 +501,27 @@ class FileManagerWindow(ShadowWindowChromeMixin, QMainWindow):
         self._selection_changed()
 
     def _update_filters(self) -> None:
-        """更新飞机及任务选项并保留用户选择。"""
+        """任务按新旧排列，首次打开默认最新任务并保留明确筛选。"""
         for combo, key in ((self.aircraft, "aircraft_id"), (self.mission, "session_id")):
-            previous = combo.currentData() or self._initial_filters.pop(key, "") or None
-            values = sorted({row.aircraft if key == "aircraft_id" else row.mission for row in self._rows})
-            if previous and previous not in values:
+            if key == "aircraft_id":
+                options = [("全部飞机", None)]
+                values = sorted({row.aircraft for row in self._rows})
+            else:
+                options = [("最新任务", _LATEST_TASK), ("全部任务", None)]
+                values = list(dict.fromkeys(row.mission for row in self._rows))
+            if combo.count():
+                previous = combo.currentData()
+            else:
+                previous = self._initial_filters.pop(key, "") or options[0][1]
+            if isinstance(previous, str) and previous not in values:
                 values.append(previous)
-            if [combo.itemData(index) for index in range(combo.count())] == [None, *values]:
+            options.extend((value, value) for value in values)
+            if [combo.itemData(index) for index in range(combo.count())] == [value for _, value in options]:
                 continue
             combo.blockSignals(True)
             combo.clear()
-            combo.addItem("全部", None)
-            for value in values:
-                combo.addItem(value, value)
+            for label, value in options:
+                combo.addItem(label, value)
             index = combo.findData(previous)
             combo.setCurrentIndex(max(index, 0))
             combo.blockSignals(False)
@@ -476,7 +534,10 @@ class FileManagerWindow(ShadowWindowChromeMixin, QMainWindow):
         aircraft, mission, date = self.aircraft.currentData(), self.mission.currentData(), self.date.text().strip()
         visible = [row for row in self._rows if
                    (aircraft is None or row.aircraft == aircraft)
-                   and (mission is None or row.mission == mission) and date in row.values[8]]
+                   and (not isinstance(mission, str) or row.mission == mission) and date in row.task_date]
+        if mission == _LATEST_TASK and visible:
+            latest = visible[0]
+            visible = [row for row in visible if (row.aircraft, row.mission) == (latest.aircraft, latest.mission)]
         if len(visible) == len(self._visible_rows) and all(new is old for new, old in zip(visible, self._visible_rows)):
             return
         # 新筛选会替换待填充队列，旧库存的分批结果不能写入新视图。

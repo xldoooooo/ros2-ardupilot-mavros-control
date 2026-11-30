@@ -94,6 +94,9 @@ def test_file_window_async_filter_and_close(media_api):
     QTimer.singleShot(15, lambda: heartbeat.append(True))
     wait_for(app, lambda: bool(window._records))
     assert heartbeat
+    assert window.mission.currentText() == "最新任务"
+    assert window.table.rowCount() == 1
+    window.mission.setCurrentIndex(window.mission.findText("全部任务"))
     assert window.table.rowCount() == 2
     assert "1.0 KiB" in window.storage.text()
     window.table.selectRow(0)
@@ -223,6 +226,42 @@ def test_file_window_keeps_available_video_with_retained_original(monkeypatch):
             assert "1.0 KiB" in window.details.toPlainText()
             window.table.selectRow(1)
             assert not window.open_button.isEnabled()
+    finally:
+        window.close()
+        app.processEvents()
+
+
+def test_file_window_groups_by_task_time_and_keeps_filters_on_refresh(monkeypatch):
+    """较晚重建的旧录像仍属于旧任务，最新任务默认只呈现本组文件。"""
+    monkeypatch.setattr(FileManagerWindow, "refresh", lambda _self: None)
+    app = QApplication.instance() or QApplication([])
+    window = FileManagerWindow(api_url="http://127.0.0.1:1")
+    live = {"id": "live", "aircraft_id": "uav002", "session_id": "mission-20261130-181740",
+            "kind": "video", "variant": "experiment", "state": "ready",
+            "created_at": "2026-11-30T18:17:43", "download_url": "/api/file?id=live"}
+    old = dict(live, id="rebuilt", session_id="mission-20261116-092120", variant="rebuilt",
+               created_at="2026-11-30T19:00:00")
+    photo = dict(live, id="photo", kind="image", created_at="2026-11-30T18:19:00")
+    other = dict(live, id="other", aircraft_id="uav001", session_id="mission-20261130-170128")
+    records = [old, photo, other, live]
+    try:
+        window._completed("refresh", {"records": records}, "")
+        assert window.mission.currentText() == "最新任务"
+        assert [row["id"] for row in window._visible] == ["live", "photo"]
+        window.mission.setCurrentIndex(window.mission.findText("全部任务"))
+        assert [row["id"] for row in window._visible] == ["live", "photo", "other", "rebuilt"]
+        window.table.selectRow(0)
+        new = dict(live, id="new", session_id="mission-20261130-182000")
+        window._completed("refresh", {"records": [*records, new]}, "")
+        assert window.mission.currentText() == "全部任务"
+        assert window._visible[0]["id"] == "new"
+        assert window.selected_record()["id"] == "live"
+        window.mission.setCurrentIndex(window.mission.findText("最新任务"))
+        window.date.setText("2026-11-16")
+        assert [row["id"] for row in window._visible] == ["rebuilt"]
+        window.date.clear()
+        window.aircraft.setCurrentIndex(window.aircraft.findData("uav001"))
+        assert [row["id"] for row in window._visible] == ["other"]
     finally:
         window.close()
         app.processEvents()
@@ -483,6 +522,7 @@ def test_inventory_unix_date_processed_size_and_cache_cleanup(media_api, monkeyp
             app = QApplication.instance() or QApplication([])
             window = FileManagerWindow(api_url=url)
             wait_for(app, lambda: bool(window._records))
+            window.mission.setCurrentIndex(window.mission.findText("全部任务"))
             window.date.setText("2026-10-22")
             assert window.table.rowCount() == 2
             assert window.table.item(0, 9).text() == "1.0 KiB"
