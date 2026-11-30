@@ -68,18 +68,13 @@ def wait_for(app, predicate):
 
 
 def select_file(window, index=0, task_index=0):
-    """展开一场任务并选中其中的文件。"""
-    task = window.tree.topLevelItem(task_index)
-    task.setExpanded(True)
-    item = task.child(index)
-    assert item is not None
-    window.tree.setCurrentItem(item)
-    return item
-
-
-def child_ids(task):
-    """读取展开组中的实际文件标识。"""
-    return [task.child(index).data(0, Qt.ItemDataRole.UserRole)[0] for index in range(task.childCount())]
+    """从真实任务模型选择会话，再在文件模型中选择文件。"""
+    task = window._visible_tasks[task_index]
+    position = window.task_model.positions[task.key]
+    window.tasks.setCurrentIndex(window.task_model.index(position, 0))
+    window.files.setCurrentIndex(window.file_model.index(index, 0))
+    assert window.selected_record() is not None
+    return window.file_model.rows[index]
 
 
 @pytest.mark.integration
@@ -108,30 +103,29 @@ def test_file_window_async_filter_and_close(media_api):
     window.show()
     heartbeat = []
     QTimer.singleShot(15, lambda: heartbeat.append(True))
-    wait_for(app, lambda: bool(window._rows))
+    wait_for(app, lambda: window._received)
     assert heartbeat
-    assert window.mission.currentText() == "全部任务"
-    assert window.tree.topLevelItemCount() == 2
-    assert all(not window.tree.topLevelItem(i).isExpanded() for i in range(2))
+    assert len(window._visible_tasks) == 2
     assert "1.0 KiB" in window.storage.text()
-    task = window.tree.topLevelItem(0)
-    assert task.childCount() == 0
-    rectangle = window.tree.visualItemRect(task)
-    QTest.mouseClick(window.tree.viewport(), Qt.MouseButton.LeftButton, pos=rectangle.center())
-    assert task.isExpanded() and task.childCount() == 1
-    assert not window.save_button.isEnabled() and not window.rebuild_button.isEnabled()
-    select_file(window)
-    assert not window.save_button.isEnabled()
-    assert window.rebuild_button.isEnabled()
+    assert window.task_model.entries[0] == "2026-10-22"
+    selected = window.selected_record()["id"]
+    date_index = window.task_model.index(0, 0)
+    rectangle = window.tasks.visualRect(date_index)
+    QTest.mouseClick(window.tasks.viewport(), Qt.MouseButton.LeftButton, pos=rectangle.center())
+    assert window.task_model.entries[1] == "2026-10-21"
+    assert window.selected_record()["id"] == selected
+    QTest.mouseClick(window.tasks.viewport(), Qt.MouseButton.LeftButton, pos=rectangle.center())
+    assert window.task_model.entries[1].key == ("uav001", "task-a")
+    assert "任务 0" not in window.task_model.index(1, 0).data()
+    assert not window.save_button.isEnabled() and window.rebuild_action.isEnabled()
     window.aircraft.setCurrentIndex(window.aircraft.findData("uav002"))
-    assert window.tree.topLevelItemCount() == 1
-    item = select_file(window)
-    assert window.save_button.isEnabled()
-    assert not window.rebuild_button.isEnabled()
-    assert item.text(2) == "图片"
-    assert item.text(3) == "实时处理版"
-    window.date.setText("2026-10-22")
-    assert window.tree.topLevelItemCount() == 0
+    assert len(window._visible_tasks) == 1
+    assert window.save_button.isEnabled() and not window.rebuild_action.isVisible()
+    assert window.file_model.rows[0].title == "照片"
+    assert window.file_model.rows[0].variant == "实时处理版"
+    window.search.setText("找不到的文件")
+    wait_for(app, lambda: not window._visible_tasks)
+    assert window.task_title.text() == "没有匹配的任务"
     window.close()
     assert not window._timer.isActive()
     assert actions == []
@@ -217,10 +211,10 @@ def test_file_window_initial_mission_filter(media_api):
     url, _records, _actions = media_api
     app = QApplication.instance() or QApplication([])
     window = FileManagerWindow(api_url=url, aircraft_id="uav002", session_id="task-b")
-    wait_for(app, lambda: bool(window._rows))
+    wait_for(app, lambda: window._received)
     assert window.aircraft.currentData() == "uav002"
-    assert window.mission.currentData() == "task-b"
-    assert window.tree.topLevelItemCount() == 1
+    assert window.search.text() == "task-b"
+    assert len(window._visible_tasks) == 1
     window.close()
 
 
@@ -240,11 +234,13 @@ def test_file_window_keeps_available_video_with_retained_original(monkeypatch):
         for records in ([processed, photo, original], [original, processed, photo]):
             window._completed("refresh", {"records": records}, "")
             item = select_file(window)
-            assert child_ids(item.parent()) == ["live", "original", "photo"]
-            assert item.text(2) == "视频"
-            assert item.text(5) == "可下载（录像不完整）"
-            assert item.text(6) == "1.0 KiB"
-            assert item.parent().child(1).text(6) == "未入库"
+            assert [row.key[0] for row in window.file_model.rows] == ["live", "original", "photo"]
+            assert item.title == "任务录像"
+            assert item.status == "可下载 · 不完整"
+            assert "1.0 KiB" in window.file_detail.text()
+            select_file(window, 1)
+            assert "未入库" in window.file_detail.text()
+            select_file(window)
             assert window.open_button.isEnabled()
             select_file(window, 1)
             assert not window.open_button.isEnabled()
@@ -254,7 +250,7 @@ def test_file_window_keeps_available_video_with_retained_original(monkeypatch):
 
 
 def test_file_window_groups_by_task_time_and_keeps_filters_on_refresh(monkeypatch):
-    """较晚重建的旧录像仍属于旧任务，最新任务筛选只显示本组。"""
+    """较晚重建的旧录像可按两种日期分别查找，轮询维持当前选择。"""
     monkeypatch.setattr(FileManagerWindow, "refresh", lambda _self: None)
     app = QApplication.instance() or QApplication([])
     window = FileManagerWindow(api_url="http://127.0.0.1:1")
@@ -268,27 +264,20 @@ def test_file_window_groups_by_task_time_and_keeps_filters_on_refresh(monkeypatc
     records = [old, photo, other, live]
     try:
         window._completed("refresh", {"records": records}, "")
-        assert window.mission.currentText() == "全部任务"
-        assert window.tree.topLevelItemCount() == 3
-        assert [select_file(window, task_index=i).data(0, Qt.ItemDataRole.UserRole)[0]
-                for i in range(3)] == ["live", "other", "rebuilt"]
-        live_item = select_file(window)
-        assert child_ids(live_item.parent()) == ["live", "photo"]
+        assert len(window._visible_tasks) == 3
+        assert [select_file(window, task_index=i).key[0] for i in range(3)] == ["live", "other", "rebuilt"]
+        select_file(window)
+        assert [row.key[0] for row in window.file_model.rows] == ["live", "photo"]
         new = dict(live, id="new", session_id="mission-20261130-182000")
         window._completed("refresh", {"records": [*records, new]}, "")
-        assert window.mission.currentText() == "全部任务"
-        assert window.tree.topLevelItem(0).toolTip(1) == new["session_id"]
-        assert not window.tree.topLevelItem(0).isExpanded()
+        assert window._visible_tasks[0].key[1] == new["session_id"]
         assert window.selected_record()["id"] == "live"
-        assert live_item.parent().isExpanded()
-        window.mission.setCurrentIndex(window.mission.findText("最新任务"))
-        assert window.tree.topLevelItemCount() == 1
-        window.date.setText("2026-11-16")
-        select_file(window)
+        window.date.setCurrentIndex(window.date.findData("2026-11-16"))
         assert window.selected_record()["id"] == "rebuilt"
-        window.date.clear()
+        window.date_kind.setCurrentIndex(1)
+        window.date.setCurrentIndex(window.date.findData("2026-11-30"))
+        assert any(task.key[1] == old["session_id"] for task in window._visible_tasks)
         window.aircraft.setCurrentIndex(window.aircraft.findData("uav001"))
-        select_file(window)
         assert window.selected_record()["id"] == "other"
     finally:
         window.close()
@@ -312,22 +301,22 @@ def test_file_window_refresh_reuses_cells_and_preserves_selection(monkeypatch):
         window._completed("refresh", {"records": records, "deliveries": [
             {"aircraft_id": "uav002", "session_id": "task-a", "state": "failed", "error": "已超时"},
         ]}, "")
-        task = window.tree.topLevelItem(0)
-        assert task.childCount() == 0
         item = select_file(window, 150)
-        assert task.childCount() == len(records)
-        window.tree.setColumnWidth(1, 312)
+        assert window.file_model.rowCount() == len(records)
+        window.files.setColumnWidth(1, 312)
+        resets = []
+        window.file_model.modelReset.connect(lambda: resets.append(True))
         window._completed("refresh", {"records": [dict(record) for record in records]}, "")
-        assert task.child(150) is item
+        assert not resets
+        assert window.file_model.rows[150] is item
         updated = [dict(record) for record in records]
         updated[150]["state"] = "ready"
         window._completed("refresh", {"records": updated}, "")
-        assert task.child(150) is item
-        assert item.text(5) == "保存完成"
+        assert len(resets) == 1
         assert window.selected_record()["id"] == "150"
-        assert window.tree.columnWidth(1) == 312
-        assert window.tree.header().sectionResizeMode(1) == QHeaderView.ResizeMode.Interactive
-        assert window.tree.updatesEnabled()
+        assert window.file_model.index(window.files.currentIndex().row(), 3).data() == "可下载"
+        assert window.files.columnWidth(1) == 312
+        assert window.files.horizontalHeader().sectionResizeMode(1) == QHeaderView.ResizeMode.Interactive
     finally:
         window.close()
         app.processEvents()
@@ -343,27 +332,23 @@ def test_file_window_inventory_insert_delete_reorder_preserves_identity(monkeypa
                for identity in ("a", "b", "c", "d")]
     try:
         window._completed("refresh", {"records": records}, "")
-        preserved = select_file(window, 2)
-        task = preserved.parent()
+        select_file(window, 2)
         inserted = dict(records[0], id="x", path="/x.jpg")
         window._completed("refresh", {"records": [inserted, records[1], records[2]]}, "")
-        assert child_ids(task) == ["x", "b", "c"]
-        assert task.child(2) is preserved
+        assert {row.key[0] for row in window.file_model.rows} == {"x", "b", "c"}
         assert window.selected_record()["id"] == "c"
-        window._completed("refresh", {"records": [records[2], inserted, records[1]]}, "")
-        assert window.selected_record()["id"] == "c"
-        assert child_ids(task) == ["c", "x", "b"]
         records[2]["state"] = "failed"
         window._completed("refresh", {"records": [records[2], inserted, records[1]]}, "")
-        assert task.child(0).text(5) == "失败"
+        assert window.selected_record()["id"] == "c"
+        assert window.file_model.rows[window.files.currentIndex().row()].status == "失败"
         assert not window.save_button.isEnabled()
     finally:
         window.close()
         app.processEvents()
 
 
-def test_file_window_only_materializes_expanded_task_files(monkeypatch):
-    """大量文件折叠时仅创建任务节点，切换筛选后操作指向当前文件。"""
+def test_file_window_only_displays_selected_task_files(monkeypatch):
+    """文件模型只接收当前任务的行，切换飞机后操作指向当前文件。"""
     monkeypatch.setattr(FileManagerWindow, "refresh", lambda _self: None)
     app = QApplication.instance() or QApplication([])
     window = FileManagerWindow(api_url="http://127.0.0.1:1")
@@ -372,16 +357,17 @@ def test_file_window_only_materializes_expanded_task_files(monkeypatch):
                 "path": f"/{index}.jpg"} for index in range(20)]
     try:
         window._completed("refresh", {"records": records}, "")
-        assert window.tree.topLevelItemCount() == 2
-        assert all(window.tree.topLevelItem(i).childCount() == 0 for i in range(2))
+        assert len(window._visible_tasks) == 2
+        assert window.file_model.rowCount() == 19
         window.aircraft.setCurrentIndex(window.aircraft.findData("uav002"))
         app.processEvents()
-        assert window.tree.topLevelItemCount() == 1
-        select_file(window)
+        assert len(window._visible_tasks) == 1
+        assert window.file_model.rowCount() == 1
         assert window.selected_record()["id"] == "19"
         assert window.save_button.isEnabled()
         window.aircraft.setCurrentIndex(0)
-        assert window.tree.topLevelItemCount() == 2
+        assert len(window._visible_tasks) == 2
+        assert window.selected_record()["id"] == "19"
         window.close()
         app.processEvents()
         assert not window._timer.isActive()
@@ -418,7 +404,7 @@ def test_file_window_directory_probe_runs_only_on_click_in_worker(monkeypatch, t
         }]}, "")
         select_file(window)
         assert not probes
-        window.directory_button.click()
+        window.directory_action.trigger()
         QTimer.singleShot(0, lambda: heartbeat.append(True))
         wait_for(app, lambda: entered.is_set() and bool(heartbeat))
         assert len(probes) == 1
@@ -475,11 +461,11 @@ def test_file_window_reports_desktop_failure_across_refresh(media_api, monkeypat
     app = QApplication.instance() or QApplication([])
     window = FileManagerWindow(api_url=url)
     try:
-        wait_for(app, lambda: bool(window._rows))
+        wait_for(app, lambda: window._received)
         select_file(window)
-        button = window.directory_button if action == "directory" else window.open_button
+        button = window.directory_action if action == "directory" else window.open_button
         assert button.isEnabled()
-        button.click()
+        (button.trigger if action == "directory" else button.click)()
         assert action in window._busy
         assert "正在" in window.message.text()
         wait_for(app, lambda: bool(opened) and action not in window._busy)
@@ -509,7 +495,7 @@ def test_file_window_directory_error_remains_visible(monkeypatch, tmp_path):
     try:
         window._completed("refresh", inventory, "")
         select_file(window)
-        window.directory_button.click()
+        window.directory_action.trigger()
         wait_for(app, lambda: "directory" not in window._busy)
         assert "本机不存在该目录" in window.message.text()
         failure = window.message.text()
@@ -566,14 +552,14 @@ def test_inventory_unix_date_processed_size_and_cache_cleanup(media_api, monkeyp
             assert format_created_at("2026-10-22T00:30:00") == "2026-10-22 00:30:00"
             app = QApplication.instance() or QApplication([])
             window = FileManagerWindow(api_url=url)
-            wait_for(app, lambda: bool(window._rows))
-            window.mission.setCurrentIndex(window.mission.findText("全部任务"))
-            window.date.setText("2026-10-22")
-            assert window.tree.topLevelItemCount() == 2
-            assert select_file(window).text(6) == "1.0 KiB"
+            wait_for(app, lambda: window._received)
+            window.date.setCurrentIndex(window.date.findData("2026-10-22"))
+            assert len(window._visible_tasks) == 2
+            select_file(window)
+            assert "1.0 KiB" in window.file_detail.text()
             item = select_file(window, task_index=1)
-            assert item.text(6) == "4.0 KiB"
-            assert item.text(0) == "2026-10-22 00:30:00"
+            assert "4.0 KiB" in window.file_detail.text()
+            assert item.time == "2026-10-22 00:30:00"
             assert "机载缓存：按策略清理" in record_basis(records[1])
             assert "缺失" not in record_basis(records[1])
             assert state_label("incomplete") == "录像已知不完整"
@@ -584,10 +570,89 @@ def test_inventory_unix_date_processed_size_and_cache_cleanup(media_api, monkeyp
             stopped = record_basis({"state": "needs_attention", "error": "磁盘已满"})
             assert "交付终止，需人工处理" in stopped
             assert "磁盘已满" in stopped
-            window.date.setText("2026-10-21")
-            assert window.tree.topLevelItemCount() == 0
+            window.search.setText("2026-10-21")
+            wait_for(app, lambda: not window._visible_tasks)
             window.close()
         finally:
             # monkeypatch退出后恢复系统本地时区转换。
             timezone_environment.undo()
             time.tzset()
+
+
+def test_file_window_previews_only_latest_selection_and_caches(monkeypatch):
+    """慢预览完成后只加载最新选择，返回已浏览文件直接命中缓存。"""
+    from PySide6.QtCore import QByteArray, QBuffer, QIODevice
+    from PySide6.QtGui import QImage
+
+    monkeypatch.setattr(FileManagerWindow, "refresh", lambda _self: None)
+    app = QApplication.instance() or QApplication([])
+    window = FileManagerWindow(api_url="http://127.0.0.1:1")
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+    image = QImage(12, 8, QImage.Format.Format_RGB32)
+    image.fill(Qt.GlobalColor.blue)
+    data = QByteArray()
+    output = QBuffer(data)
+    output.open(QIODevice.OpenModeFlag.WriteOnly)
+    assert image.save(output, "PNG")
+    encoded = bytes(data)
+
+    def preview(record):
+        """Block the first decode so two newer choices are queued."""
+        calls.append(record["id"])
+        if len(calls) == 1:
+            entered.set()
+            release.wait(2)
+        return encoded
+
+    monkeypatch.setattr(window._client, "preview", preview)
+    records = [{"id": identity, "aircraft_id": "uav002", "session_id": "preview",
+                 "kind": "image", "variant": "experiment", "state": "ready"} for identity in ("a", "b", "c")]
+    try:
+        window._completed("refresh", {"records": records}, "")
+        wait_for(app, entered.is_set)
+        select_file(window, 1)
+        select_file(window, 2)
+        release.set()
+        wait_for(app, lambda: calls == ["a", "c"] and not window._preview_image.isNull())
+        select_file(window, 0)
+        assert not window._preview_image.isNull()
+        assert calls == ["a", "c"]
+    finally:
+        release.set()
+        window.close()
+        app.processEvents()
+
+
+@pytest.mark.integration
+def test_file_download_cancellation_keeps_existing_destination(media_api, tmp_path):
+    """Cancel from observed progress and preserve the older destination."""
+    from video_service.file_manager_app import _DownloadCancelled
+
+    url, records, _actions = media_api
+    client = MediaClient(url)
+    target = tmp_path / "photo.jpg"
+    target.write_bytes(b"existing")
+    cancel = threading.Event()
+
+    def progress(done, _total):
+        """Cancel after the first data block was written."""
+        if done:
+            cancel.set()
+
+    with pytest.raises(_DownloadCancelled):
+        client.download(records[1], target, progress=progress, cancel=cancel)
+    assert target.read_bytes() == b"existing"
+    assert list(tmp_path.iterdir()) == [target]
+
+
+def test_large_inventory_decoder_preserves_nested_and_unicode_values(monkeypatch):
+    """Large payloads keep the standard JSON contract and reject trailing delimiters."""
+    from video_service import file_manager_app
+
+    monkeypatch.setattr(file_manager_app, "_LARGE_INVENTORY_BYTES", 1)
+    data = {"records": [{"filename": "素材]\n.mp4", "metadata": {"reports": ["a", "b"]}}],
+            "storage": {"bytes": 3}, "deliveries": [], "error": ""}
+    assert file_manager_app._decode_inventory(json.dumps(data, indent=2, ensure_ascii=False).encode()) == data
+    with pytest.raises(json.JSONDecodeError):
+        file_manager_app._decode_inventory(b'{"records": [],}')

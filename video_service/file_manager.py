@@ -23,12 +23,13 @@ def main() -> int:
 
     _configure_wayland_window_decorations()
     from PySide6.QtWidgets import QApplication
+    from ground_station_core.qt_ui.theme import apply_theme
     from video_service.file_manager_app import FileManagerWindow, PANEL_STYLE_SHEET
 
     QApplication.setApplicationName("ROS 2 ArduPilot Media Files")
     QApplication.setApplicationDisplayName("ROS 2 ArduPilot Media Files")
     application = QApplication([sys.argv[0], *qt_arguments])
-    application.setStyle("Fusion")
+    apply_theme(application)
     application.setStyleSheet(PANEL_STYLE_SHEET)
     window = FileManagerWindow(
         aircraft_id=arguments.aircraft_id, session_id=arguments.session_id
