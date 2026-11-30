@@ -5,22 +5,19 @@ from __future__ import annotations
 import json
 import os
 import threading
-import time
-from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import urlencode, urljoin
+from urllib.parse import urlencode, urljoin, urlsplit
 from urllib.request import Request, urlopen
 
 from PySide6.QtCore import QObject, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QCloseEvent, QDesktopServices, QPixmap
+from PySide6.QtGui import QCloseEvent, QDesktopServices
 from PySide6.QtWidgets import (
     QAbstractItemView, QComboBox, QFileDialog, QHBoxLayout, QHeaderView,
-    QLabel, QLineEdit, QMainWindow, QMessageBox, QPushButton, QSplitter,
-    QTableWidget, QTableWidgetItem, QTextEdit, QVBoxLayout, QWidget,
+    QLabel, QLineEdit, QMainWindow, QMessageBox, QPushButton,
+    QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 from ground_station_core.qt_ui.window_chrome import ShadowWindowChromeMixin
@@ -31,18 +28,18 @@ _DEFAULT_API_URL = "http://127.0.0.1:8090"
 # 轮询与网络超时仅影响媒体功能，不阻塞 Qt 或飞控。
 _REFRESH_INTERVAL_MS = 4000
 _HTTP_TIMEOUT_SECONDS = 10
-# 初始列宽允许手动调整，避免每个单元格变化都触发全表内容测量。
-_TABLE_COLUMN_WIDTHS = (90, 240, 65, 75, 65, 110, 110, 260, 165, 100, 320)
-# 大库存首次填充让出事件循环；普通更新仍在当前事件中完成。
-_TABLE_SYNC_ROWS = 512
-_TABLE_BATCH_SECONDS = 0.008
+# 时间列在最左，任务标题与文件明细共用表头。
+_COLUMNS = ("时间", "飞机 / 任务", "类型", "版本", "航点", "状态", "大小")
+_COLUMN_WIDTHS = (210, 180, 75, 130, 75, 175, 105)
+# 状态列悬停显示后台提供的错误或录像覆盖提示。
+_STATUS_COLUMN = _COLUMNS.index("状态")
 # 使用整数选项区分自动跟随最新任务、全部任务与具体会话字符串。
 _LATEST_TASK = 0
 # 未知时间排在已知时间之后，不显示为实际会话日期。
 _UNKNOWN_TIME = datetime.min.replace(tzinfo=timezone.utc)
 # 按钮动作提示独立于后台轮询，避免操作中和失败信息被定时刷新覆盖。
 _ACTION_LABELS = {
-    "refresh": "刷新列表", "preview": "读取图片", "directory": "检查并打开本机目录",
+    "refresh": "刷新列表", "directory": "打开文件所在目录", "storage_directory": "打开存储目录",
     "open": "下载处理版录像，完成后打开", "save": "下载处理版",
     "delete": "删除媒体", "rebuild": "提交原片重建",
 }
@@ -69,21 +66,35 @@ QFrame#subpanelWindowFrame { background: #f7f8fa; border: 1px solid #8595a5; bor
 QFrame#subpanelTitleBar { background: white; border-bottom: 1px solid #cfd6de; }
 QPushButton, QComboBox, QLineEdit { min-height: 29px; padding: 3px 8px; }
 QPushButton:disabled { color: #86909c; background: #edf0f3; }
-QTableWidget, QTextEdit { background: white; border: 1px solid #cfd6de; }
-QLabel#imagePreview { background: #182433; color: #d9e1e8; }
+QTreeWidget { background: white; border: 1px solid #cfd6de; }
 """
 
 
-def configured_api_url() -> str:
-    """读取地面媒体配置中的 API 地址，未配置时访问本机后台。"""
+def _media_config() -> dict[str, Any]:
+    """与地面媒体后台共用本机配置入口。"""
     config = project_path(os.environ.get(
         "GROUND_MEDIA_CONFIG",
         str(Path(__file__).resolve().parent.parent / "config/ground/media.json"),
     ))
-    if not config.exists():
-        return _DEFAULT_API_URL
-    payload = json.loads(config.read_text(encoding="utf-8"))
-    return str(payload.get("api_url", _DEFAULT_API_URL)).rstrip("/")
+    return json.loads(config.read_text(encoding="utf-8")) if config.exists() else {}
+
+
+def configured_api_url() -> str:
+    """读取地面媒体配置中的 API 地址，未配置时访问本机后台。"""
+    return str(_media_config().get("api_url", _DEFAULT_API_URL)).rstrip("/")
+
+
+def _local_storage_directory(api_url: str) -> str:
+    """打开本机媒体配置的根目录，远端后台的目录需在对应主机打开。"""
+    if urlsplit(api_url).hostname not in ("localhost", "127.0.0.1", "::1"):
+        raise RuntimeError("媒体后台在其他主机，请在该主机打开存储目录")
+    root = _media_config().get("root")
+    if not root:
+        raise RuntimeError("本机媒体配置未设置存储目录")
+    directory = project_path(root)
+    if not directory.is_dir():
+        raise RuntimeError(f"本机不存在存储目录：{directory}")
+    return str(directory)
 
 
 def human_size(value: Any) -> str:
@@ -207,9 +218,9 @@ def _task_records(records: list[dict[str, Any]]) -> list[tuple[dict[str, Any], s
     tasks.sort(key=lambda task: task[0] or _UNKNOWN_TIME, reverse=True)
     ordered = []
     for start, group in tasks:
-        day = start.astimezone().strftime("%Y-%m-%d") if start else ""
+        task_time = start.astimezone().strftime("%Y-%m-%d %H:%M:%S") if start else ""
         group.sort(key=media_order, reverse=True)
-        ordered.extend((record, day) for record in _videos_with_originals(group))
+        ordered.extend((record, task_time) for record in _videos_with_originals(group))
     return ordered
 
 
@@ -222,7 +233,7 @@ class _MediaRow:
     values: tuple[str, ...]
     aircraft: str
     mission: str
-    task_date: str
+    task_time: str
 
 
 def _prepare_rows(records: list[dict[str, Any]], previous: list[_MediaRow]) -> list[_MediaRow]:
@@ -230,28 +241,31 @@ def _prepare_rows(records: list[dict[str, Any]], previous: list[_MediaRow]) -> l
     cached = {row.key: row for row in previous}
     occurrences: dict[str, int] = {}
     rows = []
-    for record, task_date in _task_records(records):
+    for record, task_time in _task_records(records):
         identity = str(record.get("id", ""))
         occurrence = occurrences.get(identity, 0)
         occurrences[identity] = occurrence + 1
         key = (identity, occurrence)
         old = cached.get(key)
-        if old is not None and old.record == record and old.task_date == task_date:
+        if old is not None and old.record == record and old.task_time == task_time:
             rows.append(old)
             continue
-        variant = {"original": "原始缓存", "experiment": "实时处理版", "rebuilt": "原片重建版"}.get(record.get("variant"), "未知")
-        stage = state_label(record.get("state"))
-        if record.get("kind") == "video" and record.get("state") == "incomplete" and record.get("download_url"):
-            stage = "可下载（录像不完整）"
+        variant = {"original": "原片", "experiment": "实时处理版", "rebuilt": "原片重建版"}.get(record.get("variant"), "—")
+        kind = {"video": "视频", "image": "图片", "photo": "图片"}.get(record.get("kind"), "—")
+        state = record.get("state")
+        if record.get("download_url") and state in ("ready", "completed", "incomplete"):
+            status = "可下载（录像不完整）" if state == "incomplete" else "可下载"
+        elif state in ("held", "retained"):
+            status = "原片在机载端" if not record.get("original_path") else "原片已入库"
+        else:
+            status = _STATE_LABELS.get(state, "未知")
         values = (
-            record.get("aircraft_id", "未知"), f"{record.get('mission_sequence', '未知')} / {record.get('session_id', '未知')}",
-            record.get("waypoint_index", "未知"), record.get("photo_no", "未知"), record.get("kind", "未知"), variant,
-            stage, record_basis(record), format_created_at(record.get("created_at")),
-            record_size(record), record.get("path", ""),
+            format_created_at(record.get("created_at")), "", kind, variant,
+            record.get("waypoint_index") or "—", status, record_size(record),
         )
         rows.append(_MediaRow(key, dict(record), tuple(str(value) for value in values),
                               str(record.get("aircraft_id") or "未知"),
-                              str(record.get("session_id") or "未知"), task_date))
+                              str(record.get("session_id") or "未知"), task_time))
     return rows
 
 
@@ -310,18 +324,11 @@ class FileManagerWindow(ShadowWindowChromeMixin, QMainWindow):
     ) -> None:
         """构建界面并在后台轮询地面媒体服务。"""
         super().__init__()
-        self._records: list[dict[str, Any]] = []
-        self._visible: list[dict[str, Any]] = []
         self._rows: list[_MediaRow] = []
-        self._visible_rows: list[_MediaRow] = []
-        self._rendered: dict[tuple[str, int], tuple[str, ...]] = {}
-        self._pending_rows: deque[tuple[int, _MediaRow]] = deque()
-        self._table_timer = QTimer(self)
-        self._table_timer.setSingleShot(True)
-        self._table_timer.timeout.connect(self._populate_rows)
+        self._visible_tasks: dict[tuple[str, str], list[_MediaRow]] = {}
+        self._visible_files: dict[tuple[str, int], dict[str, Any]] = {}
         self._busy: set[str] = set()
         self._closed = False
-        self._preview_id = ""
         self._initial_filters = {"aircraft_id": aircraft_id, "session_id": session_id}
         self._bridge = _WorkerBridge(self)
         self._bridge.done.connect(self._completed)
@@ -332,7 +339,7 @@ class FileManagerWindow(ShadowWindowChromeMixin, QMainWindow):
             self._client = MediaClient(_DEFAULT_API_URL)
             config_error = f"配置读取失败，暂用本机默认地址：{exc}"
         self.setWindowTitle("地面媒体文件管理")
-        self.resize(1350, 820)
+        self.resize(1080, 740)
         self._configure_window_chrome()
         self._build_ui()
         if config_error:
@@ -344,7 +351,7 @@ class FileManagerWindow(ShadowWindowChromeMixin, QMainWindow):
         QTimer.singleShot(0, self.refresh)
 
     def _build_ui(self) -> None:
-        """集中展示筛选、媒体关系、预览和操作按钮。"""
+        """集中展示任务树、筛选和文件操作。"""
         root = QWidget()
         layout = QVBoxLayout(root)
         layout.addWidget(self._build_window_title_bar("文件管理"))
@@ -359,50 +366,35 @@ class FileManagerWindow(ShadowWindowChromeMixin, QMainWindow):
             filters.addWidget(widget, 1)
         filters.addWidget(self.refresh_button)
         layout.addLayout(filters)
+        storage_bar = QHBoxLayout()
         self.storage = QLabel("地面存储：未知")
-        layout.addWidget(self.storage)
-        split = QSplitter()
-        self.table = QTableWidget(0, 11)
-        self.table.setHorizontalHeaderLabels([
-            "飞机", "任务 / 会话", "航点", "photoNo", "类型", "版本", "阶段",
-            "状态 / 缺失依据", "时间", "大小", "文件",
-        ])
-        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.table.setWordWrap(False)
-        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-        for column, width in enumerate(_TABLE_COLUMN_WIDTHS):
-            self.table.setColumnWidth(column, width)
-        self.table.horizontalHeader().setStretchLastSection(True)
-        split.addWidget(self.table)
-        side = QWidget()
-        side_layout = QVBoxLayout(side)
-        self.preview = QLabel("选择处理版图片后点击预览")
-        self.preview.setObjectName("imagePreview")
-        self.preview.setMinimumSize(260, 200)
-        self.preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.details = QTextEdit()
-        self.details.setReadOnly(True)
-        side_layout.addWidget(self.preview, 1)
-        side_layout.addWidget(self.details, 1)
-        split.addWidget(side)
-        split.setSizes([950, 350])
-        layout.addWidget(split, 1)
+        self.storage_button = QPushButton("打开存储目录")
+        storage_bar.addWidget(self.storage, 1)
+        storage_bar.addWidget(self.storage_button)
+        layout.addLayout(storage_bar)
+        self.tree = QTreeWidget()
+        self.tree.setHeaderLabels(_COLUMNS)
+        self.tree.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.tree.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.tree.setUniformRowHeights(True)
+        self.tree.setExpandsOnDoubleClick(False)
+        self.tree.header().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        for column, width in enumerate(_COLUMN_WIDTHS):
+            self.tree.setColumnWidth(column, width)
+        layout.addWidget(self.tree, 1)
         actions = QHBoxLayout()
-        self.preview_button = QPushButton("图片预览")
         self.open_button = QPushButton("打开录像")
-        self.directory_button = QPushButton("打开目录")
+        self.directory_button = QPushButton("打开所在目录")
         self.save_button = QPushButton("另存下载")
         self.delete_button = QPushButton("删除")
         self.rebuild_button = QPushButton("从原片整段重建")
-        for button in (self.preview_button, self.open_button, self.directory_button, self.save_button, self.delete_button, self.rebuild_button):
+        for button in (self.open_button, self.directory_button, self.save_button, self.delete_button, self.rebuild_button):
             actions.addWidget(button)
         layout.addLayout(actions)
-        self.refresh_status = QLabel(f"后台：{self._client.api_url}；原片仅用于内部缓存与重建")
+        self.refresh_status = QLabel("正在读取任务…")
         self.refresh_status.setWordWrap(True)
         layout.addWidget(self.refresh_status)
-        self.message = QLabel("请选择文件后执行操作；停留在按钮上可查看用途与限制。")
+        self.message = QLabel("点击任务行展开文件")
         self.message.setWordWrap(True)
         layout.addWidget(self.message)
         self.setCentralWidget(root)
@@ -410,8 +402,11 @@ class FileManagerWindow(ShadowWindowChromeMixin, QMainWindow):
         self.aircraft.currentIndexChanged.connect(self._filter_records)
         self.mission.currentIndexChanged.connect(self._filter_records)
         self.date.textChanged.connect(self._filter_records)
-        self.table.itemSelectionChanged.connect(self._selection_changed)
-        self.preview_button.clicked.connect(self._preview_image)
+        self.tree.itemSelectionChanged.connect(self._selection_changed)
+        self.tree.itemClicked.connect(self._toggle_task)
+        self.tree.itemExpanded.connect(self._fill_task)
+        self.tree.itemCollapsed.connect(self._selection_changed)
+        self.storage_button.clicked.connect(self._open_storage_directory)
         self.open_button.clicked.connect(self._open_video)
         self.directory_button.clicked.connect(self._open_directory)
         self.save_button.clicked.connect(self._save_file)
@@ -456,7 +451,7 @@ class FileManagerWindow(ShadowWindowChromeMixin, QMainWindow):
         self._run("refresh", read_inventory)
 
     def _completed(self, name: str, result: Any, error: str) -> None:
-        """在 Qt 线程更新列表、图片或操作结果。"""
+        """在 Qt 线程更新任务列表或操作结果。"""
         self._busy.discard(name)
         if self._closed:
             return
@@ -467,27 +462,16 @@ class FileManagerWindow(ShadowWindowChromeMixin, QMainWindow):
         elif name == "refresh":
             prepared = result.get("_prepared_rows")
             self._rows = prepared if prepared is not None else _prepare_rows(result.get("records", []), self._rows)
-            self._records = [row.record for row in self._rows]
             storage = result.get("storage", {})
             maximum = storage.get("max_bytes", 0)
             limit = human_size(maximum) if maximum else "未设上限"
-            scope = storage.get("scope", "后台未提供统计范围")
-            self.storage.setText(f"地面存储：{human_size(storage.get('bytes'))} / {limit}；统计范围：{scope}")
+            self.storage.setText(f"地面存储：{human_size(storage.get('bytes'))} / {limit}")
+            self.storage.setToolTip(str(storage.get("scope", "")))
             self._update_filters()
-            warning = f"；后台异常：{result['error']}" if result.get("error") else ""
-            self.refresh_status.setText(f"已读取 {len(self._records)} 条记录；后台 {self._client.api_url}{warning}")
-        elif name == "preview":
-            if str((self.selected_record() or {}).get("id", "")) == self._preview_id:
-                pixmap = QPixmap()
-                if pixmap.loadFromData(result):
-                    self.preview.setPixmap(pixmap.scaled(self.preview.size(), Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
-                    self.message.setText("已显示处理版图片")
-                else:
-                    self.message.setText("图片内容无法解码")
-            else:
-                self.message.setText("图片读取完成；当前选择已变化，请重新预览")
-        elif name in ("open", "directory"):
-            target = "处理版录像" if name == "open" else "本机目录"
+            self.refresh_status.setText(str(result.get("error") or ""))
+            self.refresh_status.setToolTip(self._client.api_url)
+        elif name in ("open", "directory", "storage_directory"):
+            target = {"open": "录像", "directory": "文件所在目录", "storage_directory": "存储目录"}[name]
             if QDesktopServices.openUrl(QUrl.fromLocalFile(result)):
                 self.message.setText(f"已请求系统打开{target}：{result}")
             else:
@@ -501,13 +485,13 @@ class FileManagerWindow(ShadowWindowChromeMixin, QMainWindow):
         self._selection_changed()
 
     def _update_filters(self) -> None:
-        """任务按新旧排列，首次打开默认最新任务并保留明确筛选。"""
+        """保留筛选，首次打开显示所有任务标题。"""
         for combo, key in ((self.aircraft, "aircraft_id"), (self.mission, "session_id")):
             if key == "aircraft_id":
                 options = [("全部飞机", None)]
                 values = sorted({row.aircraft for row in self._rows})
             else:
-                options = [("最新任务", _LATEST_TASK), ("全部任务", None)]
+                options = [("全部任务", None), ("最新任务", _LATEST_TASK)]
                 values = list(dict.fromkeys(row.mission for row in self._rows))
             if combo.count():
                 previous = combo.currentData()
@@ -528,132 +512,149 @@ class FileManagerWindow(ShadowWindowChromeMixin, QMainWindow):
         self._filter_records()
 
     def _filter_records(self) -> None:
-        """按缓存筛选并按稳定标识增量更新，保留选择、列宽及滚动位置。"""
-        selected_row = self.table.currentRow()
-        selected_key = self._visible_rows[selected_row].key if 0 <= selected_row < len(self._visible_rows) else None
+        """在地面任务范围内保留文件顺序，只更新变化的任务节点。"""
         aircraft, mission, date = self.aircraft.currentData(), self.mission.currentData(), self.date.text().strip()
-        visible = [row for row in self._rows if
-                   (aircraft is None or row.aircraft == aircraft)
-                   and (not isinstance(mission, str) or row.mission == mission) and date in row.task_date]
-        if mission == _LATEST_TASK and visible:
-            latest = visible[0]
-            visible = [row for row in visible if (row.aircraft, row.mission) == (latest.aircraft, latest.mission)]
-        if len(visible) == len(self._visible_rows) and all(new is old for new, old in zip(visible, self._visible_rows)):
+        tasks: dict[tuple[str, str], list[_MediaRow]] = {}
+        for row in self._rows:
+            if aircraft is not None and row.aircraft != aircraft:
+                continue
+            if isinstance(mission, str) and row.mission != mission:
+                continue
+            if date not in row.task_time[:10]:
+                continue
+            key = (row.aircraft, row.mission)
+            if mission == _LATEST_TASK and tasks and key not in tasks:
+                break
+            tasks.setdefault(key, []).append(row)
+        if list(tasks) == list(self._visible_tasks) and tasks == self._visible_tasks:
             return
-        # 新筛选会替换待填充队列，旧库存的分批结果不能写入新视图。
-        self._table_timer.stop()
-        self._pending_rows.clear()
-        old_keys = [row.key for row in self._visible_rows]
-        keys = [row.key for row in visible]
-        scroll = self.table.verticalScrollBar().value()
-        self.table.setUpdatesEnabled(False)
-        self.table.blockSignals(True)
-        if not old_keys:
-            self.table.setRowCount(len(keys))
-        elif keys != old_keys:
-            for operation, old_start, old_end, new_start, new_end in reversed(SequenceMatcher(None, old_keys, keys, autojunk=False).get_opcodes()):
-                if operation == "equal":
-                    continue
-                for row in range(old_end - 1, old_start - 1, -1):
-                    self.table.removeRow(row)
-                for offset, key in enumerate(keys[new_start:new_end]):
-                    self.table.insertRow(old_start + offset)
-                    self._rendered.pop(key, None)
-            present = set(keys)
-            self._rendered = {key: values for key, values in self._rendered.items() if key in present}
-        self._visible_rows = visible
-        self._visible = [row.record for row in visible]
-        self._pending_rows.extend((index, row) for index, row in enumerate(visible) if self._rendered.get(row.key) != row.values)
-        self.table.clearSelection()
-        self.table.setCurrentCell(-1, -1)
-        if selected_key in keys:
-            self.table.selectRow(keys.index(selected_key))
-        self.table.verticalScrollBar().setValue(scroll)
-        self.table.blockSignals(False)
-        self.table.setUpdatesEnabled(True)
-        self._populate_rows()
+        self._visible_tasks = tasks
+        self._visible_files = {row.key: row.record for rows in tasks.values() for row in rows}
+        self._update_tree()
+
+    def _update_tree(self) -> None:
+        """保留任务的展开状态和仍存在的选中项，折叠任务不创建文件行。"""
+        role = Qt.ItemDataRole.UserRole
+        current = self.tree.currentItem()
+        scroll = self.tree.verticalScrollBar().value()
+        self.tree.setUpdatesEnabled(False)
+        self.tree.blockSignals(True)
+        try:
+            items = {}
+            for index in reversed(range(self.tree.topLevelItemCount())):
+                item = self.tree.topLevelItem(index)
+                key = item.data(0, role)
+                if key in self._visible_tasks:
+                    items[key] = item
+                else:
+                    if current is not None and (item is current or item is current.parent()):
+                        current = None
+                    self.tree.takeTopLevelItem(index)
+            for index, (key, rows) in enumerate(self._visible_tasks.items()):
+                item = items.get(key)
+                if item is None:
+                    item = QTreeWidgetItem()
+                    item.setData(0, role, key)
+                    item.setChildIndicatorPolicy(QTreeWidgetItem.ChildIndicatorPolicy.ShowIndicator)
+                    self.tree.insertTopLevelItem(index, item)
+                    for column in (0, 1):
+                        font = item.font(column)
+                        font.setBold(True)
+                        item.setFont(column, font)
+                    item.setToolTip(1, key[1])
+                else:
+                    previous = self.tree.indexOfTopLevelItem(item)
+                    if previous != index:
+                        expanded = item.isExpanded()
+                        self.tree.takeTopLevelItem(previous)
+                        self.tree.insertTopLevelItem(index, item)
+                        item.setExpanded(expanded)
+                self._update_task_heading(item, rows)
+                if item.isExpanded():
+                    if current is not None and current.parent() is item and current.data(0, role) not in self._visible_files:
+                        current = None
+                    self._fill_task(item)
+            if current is not None and current.treeWidget() is self.tree:
+                self.tree.setCurrentItem(current)
+            self.tree.verticalScrollBar().setValue(scroll)
+        finally:
+            self.tree.blockSignals(False)
+            self.tree.setUpdatesEnabled(True)
         self._selection_changed()
 
-    def _populate_rows(self) -> None:
-        """仅填充变化行；大批量导入分片，让拖动和用户操作继续响应。"""
-        if self._closed:
-            return
-        deadline = time.perf_counter() + _TABLE_BATCH_SECONDS if len(self._visible_rows) > _TABLE_SYNC_ROWS else float("inf")
-        self.table.setUpdatesEnabled(False)
-        self.table.blockSignals(True)
-        try:
-            while self._pending_rows:
-                row, prepared = self._pending_rows.popleft()
-                previous = self._rendered.get(prepared.key)
-                for column, text in enumerate(prepared.values):
-                    if previous is not None and previous[column] == text:
-                        continue
-                    item = self.table.item(row, column)
-                    if item is None:
-                        item = QTableWidgetItem(text)
-                        item.setToolTip(text)
-                        self.table.setItem(row, column, item)
-                    else:
-                        item.setText(text)
-                        item.setToolTip(text)
-                self._rendered[prepared.key] = prepared.values
-                if time.perf_counter() >= deadline:
-                    break
-        finally:
-            self.table.blockSignals(False)
-            self.table.setUpdatesEnabled(True)
-        if self._pending_rows:
-            self._table_timer.start(0)
+    def _update_task_heading(self, item: QTreeWidgetItem, rows: list[_MediaRow]) -> None:
+        """任务折叠时显示开始时间、所属飞机和文件数量。"""
+        videos = sum(row.values[2] == "视频" for row in rows)
+        pictures = sum(row.values[2] == "图片" for row in rows)
+        count = "、".join(text for amount, text in ((videos, f"{videos} 段视频"), (pictures, f"{pictures} 张图片")) if amount)
+        mission = next((str(row.record["mission_sequence"]) for row in rows
+                        if str(row.record.get("mission_sequence") or "") not in ("", "0")), "")
+        title = f"{rows[0].aircraft} · 任务 {mission}" if mission else rows[0].aircraft
+        for column, text in ((0, rows[0].task_time or "时间未知"), (1, title), (5, count or f"{len(rows)} 个文件")):
+            if item.text(column) != text:
+                item.setText(column, text)
+
+    def _toggle_task(self, item: QTreeWidgetItem, _column: int) -> None:
+        """单击任务标题即可展开或收起。"""
+        if item.parent() is None:
+            item.setExpanded(not item.isExpanded())
+
+    def _fill_task(self, task: QTreeWidgetItem) -> None:
+        """展开时才填充文件，刷新复用文件节点以保留选择。"""
+        role = Qt.ItemDataRole.UserRole
+        rows = self._visible_tasks[task.data(0, role)]
+        expected = {row.key for row in rows}
+        items = {}
+        for index in reversed(range(task.childCount())):
+            item = task.child(index)
+            key = item.data(0, role)
+            if key in expected:
+                items[key] = item
+            else:
+                task.takeChild(index)
+        for index, row in enumerate(rows):
+            item = items.get(row.key)
+            if item is None:
+                item = QTreeWidgetItem()
+                item.setData(0, role, row.key)
+                task.insertChild(index, item)
+            else:
+                previous = task.indexOfChild(item)
+                if previous != index:
+                    task.takeChild(previous)
+                    task.insertChild(index, item)
+            for column, value in enumerate(row.values):
+                if item.text(column) != value:
+                    item.setText(column, value)
+            tooltip = "\n".join(str(row.record[key]) for key in ("error", "interruption") if row.record.get(key))
+            if item.toolTip(_STATUS_COLUMN) != tooltip:
+                item.setToolTip(_STATUS_COLUMN, tooltip)
 
     def selected_record(self) -> dict[str, Any] | None:
-        """返回当前单选行对应的完整后台记录。"""
-        row = self.table.currentRow()
-        return self._visible[row] if 0 <= row < len(self._visible) else None
+        """任务标题仅供展开，文件操作要求选中可见子行。"""
+        item = self.tree.currentItem()
+        if item is None or item.parent() is None or not item.parent().isExpanded():
+            return None
+        return self._visible_files.get(item.data(0, Qt.ItemDataRole.UserRole))
 
     def _selection_changed(self) -> None:
-        """仅给已有处理版提供下载入口，原片可请求后台重建。"""
+        """依据选中媒体启用操作，存储目录按钮独立于选择。"""
         record = self.selected_record() or {}
         processed = bool(record.get("id")) and record.get("variant") in ("experiment", "rebuilt")
         available = processed and (bool(record.get("download_url")) or record.get("state") in ("ready", "completed"))
-        action_busy = bool(self._busy - {"refresh", "preview"})
+        action_busy = bool(self._busy - {"refresh"})
         self.refresh_button.setEnabled("refresh" not in self._busy)
-        self.preview_button.setEnabled(available and record.get("kind") == "image" and "preview" not in self._busy)
+        self.storage_button.setEnabled(not action_busy)
         self.open_button.setEnabled(available and record.get("kind") == "video" and not action_busy)
         self.save_button.setEnabled(available and not action_busy)
         self.directory_button.setEnabled(bool(record.get("path")) and not action_busy)
         self.delete_button.setEnabled(bool(record.get("id")) and not action_busy)
-        self.rebuild_button.setEnabled(bool(record.get("id")) and record.get("kind") == "video" and record.get("variant") == "original" and not action_busy)
-        self.preview_button.setToolTip("选中可下载的处理版图片后预览；原始缓存不提供下载")
-        self.open_button.setToolTip("选中可下载的处理版录像后，用本机默认播放器打开")
-        self.directory_button.setToolTip("打开选中文件在本机的目录；远端后台文件请用另存下载")
-        self.save_button.setToolTip("选中可下载的处理版文件后另存；原始缓存不提供下载")
-        self.delete_button.setToolTip("删除选中的后台文件，需确认后执行")
-        self.rebuild_button.setToolTip("仅适用于原始录像缓存，提交后由后台生成处理版")
-        if record:
-            self.details.setPlainText(
-                f"飞机：{record.get('aircraft_id', '未知')}\n"
-                f"任务：{record.get('mission_sequence', '未知')}\n"
-                f"会话：{record.get('session_id', '未知')}\n"
-                f"航点：{record.get('waypoint_index', '未知')}\n"
-                f"photoNo：{record.get('photo_no', '未知')}\n"
-                f"阶段：{state_label(record.get('state'))}\n\n"
-                f"关系 / 缺失依据：\n{record_basis(record)}\n\n"
-                f"大小：{record_size(record)}\n"
-                f"地面路径：{record.get('path') or record.get('original_path') or '尚未入库'}\n\n"
-                "状态与缺失依据来自后台记录；不代表已核验逐帧完整。"
-            )
-        else:
-            self.details.setPlainText("请选择文件。状态未知表示后台尚未提供依据；不代表已核验完整。")
-        if str(record.get("id", "")) != self._preview_id:
-            self.preview.clear()
-            self.preview.setText("选择处理版图片后点击预览")
+        original = record.get("kind") == "video" and record.get("variant") == "original"
+        self.rebuild_button.setEnabled(bool(record.get("id")) and original and not action_busy)
 
-    def _preview_image(self) -> None:
-        """后台读取当前处理版图片，不通过 GUI 访问飞机。"""
-        record = self.selected_record()
-        if record:
-            self._preview_id = str(record["id"])
-            self._run("preview", lambda: self._client.download(record))
+    def _open_storage_directory(self) -> None:
+        """在后台核验配置中的总存储目录，系统目录窗口由 Qt 打开。"""
+        self._run("storage_directory", lambda: _local_storage_directory(self._client.api_url))
 
     def _open_video(self) -> None:
         """下载处理版到用户缓存后交给系统播放器。"""
@@ -712,6 +713,4 @@ class FileManagerWindow(ShadowWindowChromeMixin, QMainWindow):
         """只停止本窗口轮询，不向媒体后台发送停止命令。"""
         self._closed = True
         self._timer.stop()
-        self._table_timer.stop()
-        self._pending_rows.clear()
         super().closeEvent(event)
