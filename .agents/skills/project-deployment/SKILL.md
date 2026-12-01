@@ -21,7 +21,7 @@ description: 同步、部署本 ROS2–ArduPilot 项目的飞机或地面站，�
 - 不跨机复制 build/install 或架构相关二进制；按目标机实际 ROS、MAVROS、OpenCV 及 overlay 原生构建。使用全部可用 CPU/内存，不设低优先级；依赖沿现有安装入口补齐，不另建部署系统。
 - 按任务读取入口，不通读所有部署文档：
   - 飞机：[机载部署](../../../src/onboard_control/deploy/ONBOARD_DEPLOYMENT.md)。核对脚本副作用；安装、构建、启用服务与启动服务是不同操作，`--install-only` 也可能构建和安装。
-  - 地面站：[安装脚本](../../../scripts/ground/setup_ground_station.sh)及[测试入口](../../../tests/README.md)。局部升级不默认重装整个地面站。
+  - 地面站：[地面站部署指南](../../../docs/ground-station-deployment.md)、[安装脚本](../../../scripts/ground/setup_ground_station.sh)及[测试入口](../../../tests/README.md)。新机分别安装系统依赖、独立媒体服务与所需的 SITL/规划器。核对新机收到的上位机及媒体配置，联调前使用本机回环和隔离 ROS domain。局部升级不默认重装整个地面站。
   - 只有涉及相应模块时，读取 [Odin](../../../drivers/odin/README.md)、[extnav](../../../correction_service/extnav_patch/README.md)、[避障桥](../../../src/avoidance_bridge/README.md)、[FPGA](../../../fpga_avoidance/README.md) 或 [视频](../../../video_service/README.md)。
 - 先明确本次是否需要停服/重启。在用户已授权的地面维护中可停止受影响服务，不必保持机载运行，也不默认恢复或启用开机自启。普通部署不得顺带改变导航模式、飞控参数或执行任务。
 

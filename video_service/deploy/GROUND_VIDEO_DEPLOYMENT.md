@@ -20,7 +20,7 @@ test -x .venv/bin/python || python3 -m venv --system-site-packages .venv
 
 完整地面站入口 `scripts/ground/setup_ground_station.sh` 会创建项目环境并安装
 `requirements-gui.txt`（含 PyAV），补齐 PySide6 在 X11/XWayland 下需要的 `libxcb-cursor0`，
-检查 FFmpeg/FFprobe/MediaMTX，并构建 ROS 包。
+检查 FFmpeg、FFprobe、`v4l2-ctl` 和 MediaMTX，并构建 ROS 包。其余系统依赖见[地面站部署指南](../../docs/ground-station-deployment.md)。
 **该入口不安装或升级 NVIDIA 驱动。** GPU 驱动按下面对应硬件步骤准备；
 CPU 后端无需显卡驱动。RTSP 发布另需按视频 README 安装并配置 MediaMTX，
 文件输出自检则不需要启动 MediaMTX。
@@ -76,7 +76,8 @@ Intel/AMD 默认枚举 `/dev/dri/renderD*`，优先对应厂商，再探测其�
 默认媒体目录 `~/Media/ardupilot` 和用户级 Intel 运行时目录会跟随当前服务用户，无需填写用户名。
 
 MediaMTX 优先从 `PATH` 查找，兼容原 `/usr/local/bin/mediamtx` 安装位置；
-可在配置中设置 `"mediamtx": "tools/mediamtx"` 或绝对路径，安装脚本按同一规则检查。
+媒体服务的配置可设置 `"mediamtx": "tools/mediamtx"` 或绝对路径，媒体服务安装脚本会检查该值。
+完整地面站安装脚本同时检查 `PATH` 或 `/usr/local/bin/mediamtx`，供本机摄像头面板使用。
 systemd 的 `PATH` 可能与交互式终端不同，个人目录中的工具可通过上述配置明确指定。
 GPU 节点由操作系统提供，迁移时使用 `auto`；若要绑定具体显卡，也可使用系统提供的
 `/dev/dri/by-path/...-render` 稳定链接，而不是把设备节点改成项目相对路径。

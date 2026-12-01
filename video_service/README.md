@@ -238,7 +238,7 @@ rm -rf -- "${mediamtx_stage}"
 ```
 
 应看到 `x86-64` 与 `v1.20.0`。从项目根目录执行 `./scripts/ground/setup_ground_station.sh` 时也会检查
-`ffmpeg`、`ffprobe`、`v4l2-ctl` 和该固定路径，缺失时直接给出安装提示。若面板曾在升级前
+`ffmpeg`、`ffprobe`、`v4l2-ctl`，并从 `PATH` 或 `/usr/local/bin/mediamtx` 检查 MediaMTX。若面板曾在升级前
 启动过旧 `camera_service.py serve`，先执行
 `./.venv/bin/python video_service/camera_service.py shutdown`；下一次点击“开启本机摄像头”时
 面板会按当前代码重新启动后台，避免旧进程继续持有已经删除的仓库内路径。

@@ -9,14 +9,14 @@
 
 ## 地面站
 
-安装 ROS 2、MAVROS、编译工具及[地面视频依赖](video_service/deploy/GROUND_VIDEO_DEPLOYMENT.md)后，在仓库根目录执行：
+按[地面站部署指南](docs/ground-station-deployment.md)安装 ROS 2、MAVROS、编译工具和媒体依赖，然后在仓库根目录执行：
 
 ```bash
 ./scripts/ground/setup_ground_station.sh
 bash scripts/ground/start_ground_all.sh
 ```
 
-安装脚本建立项目 `.venv`、构建 ROS 包并执行检查。顶栏提供桌面登录自启和自动连接飞机选项；相关配置、服务与日志见[启动与日志](docs/startup-and-logs.md)。
+安装脚本建立项目 `.venv`、构建 ROS 包并执行检查。独立媒体服务和本地 SITL 的安装见部署指南；桌面登录自启和自动连接飞机的配置见[启动与日志](docs/startup-and-logs.md)。
 
 本地仿真由地面站手动初始化，使用独立 ROS domain 231；实机会话默认使用 domain 0。上位机通过 WebSocket 发送高层任务，机载控制器负责实际执行。接入与样例媒体测试见[WebSocket 对接](docs/websocket/上位机-WebSocket%20对接.md)和[仿真巡检](docs/simulation-workflow.md)。
 
