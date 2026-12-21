@@ -16,13 +16,14 @@ import cv2
 import numpy as np
 import yaml
 
-from ..detector import Detector, overlay
+from ..detector import Detector, Track, overlay
 
-# Each row varies just the search area, scale or output cadence.
+# "spatial" retains the previous one-frame ROI without temporal association.
 _PROFILES = {
     "native": (1., False, 15),
     "baseline": (.5, False, 15),
     "quarter": (.25, False, 15),
+    "spatial": (.25, True, 15),
     "default": (.25, True, 15),
     "eighth": (.125, True, 15),
     "slow": (.25, True, 5),
@@ -138,13 +139,41 @@ def _summary(rows, marks, clips, split, times):
         "detect_ms": _stats([r["detect_ms"] for r in selected]),
         "total_ms": _stats([r["total_ms"] for r in selected]),
         "roi": sum(r["roi"] for r in selected), "fallback": sum(r["fallback"] for r in selected),
+        "assisted": sum(r["assisted"] for r in selected),
         "reasons": dict(Counter(r["reason"] for r in selected)),
         "misses_by_scene": dict(Counter(r["scene"] for r in positive if not r["hit"])),
     }
 
 
+_COLD = None, (0., -1.), Track()
+
+
+def _advance(result, prior, temporal):
+    """Without odometry, hold a recent measured pixel location without extrapolating speed."""
+    point, axis, track = prior
+    if not result.valid:
+        return prior if temporal and track.at(result.stamp_ns) else _COLD
+    if not temporal:
+        a, b, c, d = result.segments[0]
+        return ((a + c) / 2, (b + d) / 2), (0., -1.), Track()
+    a, b, c, d = max(result.segments, key=lambda s: math.dist(s[:2], s[2:]))
+    center = (a + c) / 2, (b + d) / 2
+    length = math.hypot(c - a, d - b)
+    if point:
+        shift = (center[0] - point[0]) * axis[1] - (center[1] - point[1]) * axis[0]
+        if abs(shift) > 2 * result.width_px:
+            track = Track()
+    updated = track.observe(result)
+    # A short fragment, or a choice made using the prior, cannot steer the heading.
+    if updated is not track and abs(c - a) < .25 * length:
+        axis = ((c - a) / length, (d - b) / length)
+    elif not updated.at(result.stamp_ns):
+        axis = (0., -1.)
+    return center, axis, updated
+
+
 def _replay(name, path, labels, profiles, output, pictures):
-    """Hold the previous accepted image centre only for one-frame ROI prediction."""
+    """No odometry here. Use only recent measured image centres and directions."""
     detectors = {k: Detector(*_PROFILES[k][:2]) for k in profiles}
     records = {k: [] for k in profiles}
     measures = {k: [] for k in profiles}
@@ -180,7 +209,11 @@ def _replay(name, path, labels, profiles, output, pictures):
                 continue
             start = time.perf_counter_ns()
             cpu = time.thread_time_ns()
-            result = detector.detect(gray, stamp, prediction=predictions.get(key))
+            prior = predictions.get(key, _COLD)
+            point, axis, track = prior
+            result = detector.detect(gray, stamp, prediction=point, direction=axis, track=track)
+            if due:
+                predictions[key] = _advance(result, prior, key != "spatial")
             cpu = time.thread_time_ns() - cpu
             elapsed_ms = (time.perf_counter_ns() - start) / 1e6
             hit = visible and result.valid and all(
@@ -189,15 +222,11 @@ def _replay(name, path, labels, profiles, output, pictures):
                 hit = any(e and e[2] < .5 for e in _errors(mark, result))
             if due:
                 slots[key] = slot
-                if result.valid:
-                    a, b, c, d = result.segments[0]
-                    predictions[key] = ((a + c) / 2, (b + d) / 2)
-                else:
-                    predictions.pop(key, None)
                 records[key].append({
                     "frame": i, "t_ns": stamp, "split": split, "scene": scene, "visible": visible,
                     "valid": result.valid, "hit": hit, "quality": result.quality, "reason": result.reason,
                     "segments": result.segments, "width_px": result.width_px,
+                    "track_confidence": track.at(stamp), "assisted": result.assisted,
                     "roi": result.used_roi, "fallback": result.fallback, "cpu_ns": cpu,
                     "preprocess_ms": result.preprocess_ms, "detect_ms": result.detect_ms,
                     "total_ms": elapsed_ms,
@@ -240,8 +269,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--flight", type=Path, help="flight.mkv next to flight-frames.csv")
     parser.add_argument("--assets", type=Path, default=Path("assets"))
-    parser.add_argument("--sources", nargs="+", choices=("line1", "line2", "flight"),
-                        default=["line1", "line2", "flight"])
+    parser.add_argument("--sources", nargs="+", choices=("line1", "line2", "line3", "line4", "flight"),
+                        default=["line1", "line2", "line3", "line4", "flight"])
     parser.add_argument("--profiles", nargs="+", choices=tuple(_PROFILES), default=list(_PROFILES))
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--overlay", action="store_true", help="save default examples and mistakes")

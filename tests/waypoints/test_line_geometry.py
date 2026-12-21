@@ -253,7 +253,10 @@ def test_ack_commits_only_the_adopted_proposal_and_epoch_fences_queued_pixels():
     assert other and accepted
     t = T0 + 4 * DT
     estimator.push(state(t, seed=accepted))
-    assert estimator.predict(t, SHAPE)["prediction"] == pytest.approx([330., 500.])
+    hints = estimator.predict(t, SHAPE)
+    assert hints["prediction"] == pytest.approx([330., 500.])
+    assert hints["track"].stamp_ns == accepted["stamp_ns"]
+    assert hints["track"].strength < .5  # Unacknowledged proposals contributed nothing.
     estimator.push(state(t + DT, generation=8, known=False))
     assert estimator.update(Detection(t, True, .95, "observed"))[0] is None
     with pytest.raises(ValueError, match="extnav"):
@@ -263,6 +266,42 @@ def test_ack_commits_only_the_adopted_proposal_and_epoch_fences_queued_pixels():
     with pytest.raises(ValueError, match="跨航段"):
         estimator.predict(t + DT, SHAPE)
     assert estimator.predict(t + 2 * DT, SHAPE)["prediction"] is None
+
+
+def test_association_moves_with_camera_and_expires_separately_from_geometry():
+    """After a lateral displacement the previous pixel column is a distractor."""
+    estimator = Estimator(K, np.zeros(5), MOUNT, require_ack=True)
+    detector = Detector()
+    image = np.full(SHAPE, 205, np.uint8)
+    image[120:880, 323:338] = 25
+    seed = None
+    for i in range(6):
+        stamp = T0 + i * DT
+        estimator.push(state(stamp, seed=seed))
+        observed = detector.detect(image, stamp, **estimator.predict(stamp, SHAPE))
+        seed, _ = estimator.update(observed)
+    assert seed
+    stamp += DT
+    moved = [0., .06, 1.025]
+    estimator.push(state(stamp, raw=moved, seed=seed))
+    move = estimator.predict(stamp, SHAPE)
+    assert move["prediction"] == pytest.approx([390., 500.], abs=1.)
+    image[120:880, 383:398] = 25
+    hit = detector.detect(image, stamp, **move)
+    assert hit.assisted and hit.segments[0][0] == pytest.approx(390., abs=1)
+    updated, _ = estimator.update(hit)
+    assert updated["point"][1] == pytest.approx(seed["point"][1], abs=.001)
+    # Assisted real pixels can update geometry, but do not renew the association.
+    later = stamp + 400_000_000
+    estimator.push(state(later, raw=moved, seed=updated))
+    cold = estimator.predict(later, SHAPE)
+    assert cold["track"].stamp_ns == seed["stamp_ns"] and not cold["track"].at(later)
+    assert cold["prediction"] == pytest.approx(move["prediction"], abs=1.)
+    tie = detector.detect(image, later, **cold)
+    assert not tie.valid and estimator.update(tie) == (None, "ambiguous")
+    # A new epoch may inherit a trusted line but cannot inherit visual lock.
+    estimator.push(state(later + DT, generation=8, seed=updated))
+    assert not estimator.predict(later + DT, SHAPE)["track"].strength
 
 
 def test_offline_and_echoed_history_match_on_identical_capture_stream():

@@ -6,7 +6,7 @@ import cv2
 import numpy as np
 import pytest
 
-from line_follow.detector import Detector, overlay
+from line_follow.detector import Detector, Track, overlay
 
 
 def _tag(size, marker=1):
@@ -113,3 +113,85 @@ def test_blank_interrupted_and_distractor_frames_are_distinct():
     angle = math.radians(15)
     assert not detector.detect(shifted, 6, direction=(math.sin(angle), math.cos(angle)),
                                width_px=11).valid
+
+
+@pytest.mark.parametrize("angle", [0, 45, 78, 135])
+def test_crossing_ruler_separates_without_previous_lock(angle):
+    """The ruler and tape form one sparse contour. Neither the gap nor the arm is tape."""
+    gray = np.full((540, 640), 167, np.uint8)
+    center = np.array([320, 270])
+    theta = math.radians(angle)
+    axis = np.array([math.sin(theta), math.cos(theta)])
+    normal = np.array([-axis[1], axis[0]])
+    for delta, color, width in [(248 * axis, 20, 12), (130 * normal, 52, 18)]:
+        a, b = [tuple(np.rint(center + sign * delta).astype(int)) for sign in (-1, 1)]
+        cv2.line(gray, a, b, color, width, cv2.LINE_AA)
+    result = Detector().detect(gray, 0, direction=tuple(axis), width_px=13)
+    assert result.valid and not result.assisted and len(result.segments) == 2
+    offsets = np.asarray(result.support) - center
+    assert np.max(np.abs(offsets @ normal)) < 1.
+    assert np.min(np.abs(offsets @ axis)) > 9.
+    for span in result.segments:
+        start, end = (np.reshape(span, (2, 2)) - center) @ axis
+        assert start < end and start * end > 0
+
+
+def test_profile_recovery_between_breaks_is_not_prediction_feedback():
+    """Several individually short fragments compete with a stronger, off-track stripe."""
+    gray = np.full((480, 640), 180, np.uint8)
+    gray[120:360, 300:312] = 35
+    detector = Detector()
+    prior = Track()
+    dt = 67_000_000
+    for index in range(6):
+        independent = detector.detect(gray, index * dt, width_px=12)
+        prior = prior.observe(independent)
+        if index == 0:
+            assert 0 < prior.strength < .5 and prior.observe(independent) == prior
+    assert prior.strength == 1.
+    for i in range(150, 360, 35):
+        gray[i:i + 5, 300:312] = 180
+    gray[:, 345:357] = 25
+    hints = dict(width_px=12, prediction=(305., 240.), track=prior)
+    result = detector.detect(gray, 6 * dt, **hints)
+    assert result.valid and result.assisted and len(result.segments) == 7
+    assert all(abs(x - 305.5) < 1 and gray[round(y), round(x)] < 50 for x, y in result.support)
+    assert prior.observe(result) == prior
+    # The remaining evidence cannot fill a blank frame or prevent wide reacquisition.
+    gray.fill(180)
+    missing = detector.detect(gray, 7 * dt, **hints)
+    assert not missing.valid and not missing.support and prior.observe(missing) == prior
+    gray[50:430, 570:582] = 20
+    found = detector.detect(gray, 8 * dt, **hints)
+    assert found.valid and found.fallback and not found.assisted
+    assert found.segments[0][0] == pytest.approx(575.5, abs=1)
+
+
+def test_close_rivals_and_stale_or_weak_priors_do_not_break_ties():
+    """A unique close match may win only briefly without fresh independent evidence."""
+    gray = np.full((480, 640), 185, np.uint8)
+    gray[60:420, 300:312] = 22
+    gray[60:420, 348:360] = 30
+    detector = Detector()
+    prior = Track(0, 1., 12.)
+    hints = dict(width_px=12, prediction=(305.5, 240.))
+    assert detector.detect(gray, 60_000_000, track=Track(0, .35, 12.), **hints).reason == "ambiguous"
+    hit = detector.detect(gray, 60_000_000, track=prior, **hints)
+    assert hit.valid and hit.assisted and hit.segments[0][0] == pytest.approx(305.5, abs=1.)
+    assert prior.observe(hit).at(120_000_000) < prior.at(60_000_000)
+    assert detector.detect(gray, 400_000_000, track=prior, **hints).reason == "ambiguous"
+    gray[:, 348:360] = 185
+    gray[60:420, 324:336] = 30
+    assert detector.detect(gray, 120_000_000, track=prior, **hints).reason == "ambiguous"
+
+
+def test_even_strong_history_cannot_manufacture_tape_from_a_tag_or_shadow():
+    detector = Detector()
+    hints = dict(width_px=15, prediction=(307., 240.), track=Track(0, 1., 15.))
+    for level, width in [(80, 15), (20, 4), (20, 32)]:
+        gray = np.full((480, 640), 130, np.uint8)
+        gray[:, 307 - width // 2:307 + (width + 1) // 2] = level
+        assert not detector.detect(gray, 60_000_000, **hints).valid
+    gray.fill(170)
+    gray[180:300, 300:420] = _tag(120)
+    assert not detector.detect(gray, 60_000_000, **hints).valid

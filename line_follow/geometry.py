@@ -9,13 +9,11 @@ from __future__ import annotations
 import math
 from collections import deque
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
 
 import cv2
 import numpy as np
 
-if TYPE_CHECKING:
-    from .detector import Detection
+from .detector import Detection, Track
 
 
 _TAPE = 0.015  # Measured tape width in metres.
@@ -197,6 +195,7 @@ class Estimator:
     def _restore(self, seed: dict | None) -> None:
         """Reset estimator state, retaining only evidence echoed by the controller."""
         self._prior = self._history = seed
+        self._track = Track()
         self._bins: dict[int, np.ndarray] = {}
         self._candidate: _Measurement | None = None
         self._confirm = True
@@ -231,7 +230,7 @@ class Estimator:
             # the one adopted by C++, never the last frame just because it was processed.
             stamp = seed["stamp_ns"] if seed else 0
             if stamp in self._pending:
-                self._history, self._bins = self._pending[stamp]
+                self._history, self._bins, self._track = self._pending[stamp]
                 self._pending = {k: v for k, v in self._pending.items() if k > stamp}
             elif stamp != (self._history["stamp_ns"] if self._history else 0):
                 self._restore(seed)
@@ -297,7 +296,11 @@ class Estimator:
                         # a remote point back onto the sensor. Verify the inverse ray.
                         ray = frame.intersect(np.array([uv]))[0]
                         if np.linalg.norm(ray - point) < _TAPE / 2:
-                            return {"direction": direction, "width_px": width, "prediction": uv}
+                            # A persistent physical line can still define the ROI long
+                            # after a precise visual association has become unsafe.
+                            track = self._track if travel * sigma < _TAPE else Track()
+                            return {"direction": direction, "width_px": width, "prediction": uv,
+                                    "track": track}
                 except ValueError:
                     pass  # Off-camera history must not block full-frame reacquisition.
         _, direction, width = frame.project(focus, axis)
@@ -438,10 +441,11 @@ class Estimator:
             return None, str(error)
         self._candidate = None
         self._confirm = False
+        track = self._track.observe(detection)
         if self.require_ack:
-            self._pending[frame.stamp_ns] = geometry, bins
+            self._pending[frame.stamp_ns] = geometry, bins, track
             if len(self._pending) > 8:
                 del self._pending[next(iter(self._pending))]
         else:
-            self._history, self._bins = geometry, bins
+            self._history, self._bins, self._track = geometry, bins, track
         return geometry, "观测有效"

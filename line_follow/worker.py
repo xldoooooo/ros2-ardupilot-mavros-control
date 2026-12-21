@@ -89,10 +89,13 @@ class Vision:
             if geometry is not None:
                 result["geometry"] = geometry
             if metrics is not None:
+                track = hints.get("track")
                 metrics.update(sync=self.estimator.time_source, delta_ms=self.estimator.sync_delta_ms,
                                preprocess_ms=detection.preprocess_ms, detect_ms=detection.detect_ms,
                                geometry_ms=(predicted - decoded + finished - detected) * 1e-6,
                                valid=bool(detection.valid), roi=bool(detection.used_roi),
+                               track_confidence=track.at(stamp_ns) if track else 0.,
+                               assisted=detection.assisted,
                                fallback=bool(detection.fallback), quality=float(detection.quality))
             if preview is not None:
                 preview(gray, detection, metrics)

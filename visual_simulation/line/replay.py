@@ -17,7 +17,8 @@ from .collect import trace
 from .ros_input import observe, pipeline
 
 # Wall times are measurements. Match the outputs, support and state decisions.
-EVIDENCE = ("sync", "delta_ms", "valid", "quality", "roi", "fallback", "segments", "width_px")
+EVIDENCE = ("sync", "delta_ms", "valid", "quality", "roi", "fallback", "segments", "width_px",
+            "track_confidence", "assisted")
 
 
 def verify(record):
