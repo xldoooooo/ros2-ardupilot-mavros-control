@@ -1,0 +1,876 @@
+"""Desktop editor, experiment launcher and synchronized replay controller."""
+
+from __future__ import annotations
+
+import csv
+import json
+import time
+from bisect import bisect_right
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from copy import copy
+from math import radians
+from operator import itemgetter
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import yaml
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtGui import QKeySequence, QShortcut
+from PySide6.QtWidgets import (
+    QApplication,
+    QFileDialog,
+    QMainWindow,
+    QMenu,
+    QMessageBox,
+    QSizePolicy,
+    QSplitter,
+    QStackedWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from ..camera import Projection, Renderer, load_camera
+from ..experiment import load_experiment
+from ..field import FlightReplay
+from ..frames import read_results
+from ..metrics import aligned_time, export, series
+from ..recording import Recording, write_json
+from ..scene import SCENES, load_scene, save_scene
+from .editor import ConfigDialog, PosePanel, SceneTable
+from .evidence import Evidence
+from .image_view import CameraView
+from .map_view import MapView, prepare_track
+from .processes import Child, prepare_run, run_name
+from .settings import CORRECTION, PLATFORM, RUNS, Settings
+from .timeline import TraceChart, Transport
+from .ui import STREAMS, STYLE, button, combo, details, label, panel, row
+
+FILE_ERRORS = (OSError, ValueError, TypeError, IndexError, KeyError, AttributeError, yaml.YAMLError)
+
+
+def _summary(text):
+    widget = label(text)
+    widget.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+    return widget
+
+
+def _mode_name(manifest):
+    if manifest["mode"] == "sample":
+        return "样例 · 无 EKF 和校准服务"
+    correction = manifest["experiment"].get("correction")
+    return f"本地 SITL · {CORRECTION.get(correction, '修正配置未知')}"
+
+
+def _split(first, second, ratio, direction=Qt.Orientation.Horizontal):
+    area = QSplitter(direction)
+    area.setHandleWidth(7)
+    area.setChildrenCollapsible(False)
+    area.addWidget(first)
+    area.addWidget(second)
+    area.setSizes(ratio)
+    area.setStretchFactor(0, 1)
+    area.setStretchFactor(1, 1)
+    return area
+
+
+def _directory(path):
+    """Accept either the GUI draft parent or the actual record directory."""
+    path = Path(path).expanduser()
+    if not (path / "manifest.json").exists() and (path / "record" / "manifest.json").is_file():
+        return path / "record"
+    return path
+
+
+def _frame_at(record, t):
+    """Resolve a captured image causally, explicitly leaving gaps at failed exposures."""
+    if t is None or record is None:
+        return None
+    frame = record.at("frames", t, max_age=None)
+    if not frame:
+        return None
+    drop = record.at("drops", t, max_age=None)
+    if drop and frame["t"] < drop["t"]:
+        return None
+    if t-frame["t"] > 1.5 / max(.0001, frame.get("fps", 10)):
+        return None
+    return frame
+
+
+def _plots(snapshot):
+    """Prepare static drawing data from a frozen list of immutable recording rows."""
+    tracks = {k: prepare_track(snapshot.streams.get(k, ())) for k in STREAMS}
+    return tracks, series(snapshot)
+
+
+class WorkbenchWindow(QMainWindow):
+    """The editor keeps its own unsaved state while a separate recording is viewed."""
+
+    def __init__(self, scene="standard", camera="refresh", record=None):
+        super().__init__()
+        self.setWindowTitle("下视视觉工作台")
+        self.setStyleSheet(STYLE)
+        self.options = load_experiment()
+        self.seed = 42
+        self.scene_path = None
+        self.camera = load_camera(camera)
+        self.renderer = None
+        self.record = self.other = self.video = None
+        self.frame_details = None
+        self.result_count = 0
+        self.pending = None
+        self.experiment = Child(self)
+        self.rviz = Child(self)
+        self.refresh = QTimer(self)
+        self.refresh.setInterval(100)
+        self.refresh.timeout.connect(self._tick)
+        self.last_summary = 0.
+        self.plot_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="visual-curves")
+        self.plot_job = None
+        self.closing = False
+        self.temp = TemporaryDirectory(prefix="visual-rviz-")
+        self.cursor = Path(self.temp.name) / "cursor.txt"
+        self._build()
+        self._connect()
+        self._shortcuts()
+        if not self.load_scene(scene):
+            reason = self.message.text()
+            self.load_scene("standard")
+            self.warn(f"{reason}。已打开标准场景。")
+        if record:
+            if Path(record).suffix.lower() in (".mkv", ".mp4", ".mov"):
+                self.open_video(record)
+            else:
+                self.open_record(record)
+        area = QApplication.primaryScreen().availableGeometry()
+        self.resize(min(1580, int(.94*area.width())), min(1000, int(.93*area.height())))
+
+    def _build(self):
+        root = QWidget()
+        root.setObjectName("workbench")
+        self.setCentralWidget(root)
+        layout = QVBoxLayout(root)
+        layout.setContentsMargins(0, 0, 0, 7)
+        layout.setSpacing(5)
+        self.badge = label("编辑预览", "badge")
+        self.scenes = button("场景")
+        scenes = QMenu(self.scenes)
+        for path in sorted(SCENES.glob("*.yaml")):
+            scenes.addAction(path.stem, lambda _=False, p=path: self.load_scene(p.stem))
+        scenes.addSeparator()
+        scenes.addAction("打开场景…    Ctrl+O", self.pick_scene)
+        scenes.addAction("保存    Ctrl+S", self.save)
+        scenes.addAction("另存副本…", lambda: self.save(as_copy=True))
+        self.scenes.setMenu(scenes)
+        self.scenes.setProperty("hasMenu", True)
+        self.history = button("回放")
+        history = QMenu(self.history)
+        history.addAction("打开记录目录…    Ctrl+R", self.pick_record)
+        history.addAction("打开实拍录像…", self.pick_video)
+        self.overlay_file = history.addAction("载入 A 的离线算法结果…", self.pick_results)
+        self.clone = history.addAction("从当前记录复制场景与参数", self.clone_record)
+        self.history.setMenu(history)
+        self.history.setProperty("hasMenu", True)
+        self.back = button("返回编辑", self.edit)
+        self.export = button("导出", self.pick_export, tip="保存截图、帧、数据曲线与离线指标")
+        self.rviz_button = button("RViz2", self.toggle_rviz)
+        self.settings = button("实验设置", self.configure)
+        self.mode = combo(["几何样例", "本地 SITL", "定姿样例"],
+                          tip="几何样例按航点生成已知轨迹。定姿样例取当前 FCU 位姿。SITL 使用隔离的本机飞控和机载节点。")
+        self.start = button("启动实验", self.launch, name="start")
+        self.stop = button("停止", self.stop_run, name="stop")
+        bar, bar_layout = panel("bar", horizontal=True, padding=10)
+        bar_layout.addLayout(row(label("下视视觉工作台", "title"), self.badge, None, self.scenes,
+                                 self.history, self.back, self.export, self.rviz_button,
+                                 self.settings, self.mode, self.start, self.stop))
+        layout.addWidget(bar)
+
+        frame, body = panel("body", padding=0)
+        body.setContentsMargins(10, 0, 10, 0)
+        layout.addWidget(frame, 1)
+        self.banner, notice = panel("notice", horizontal=True, padding=0)
+        self.message = label("", "warning")
+        self.message.setWordWrap(True)
+        notice.addWidget(self.message, 1)
+        notice.addWidget(button("关闭", self.banner.hide))
+        self.banner.hide()
+        body.addWidget(self.banner)
+        self.context = _summary("")
+        self.performance = label("")
+        self.compare = button("对比记录", self.toggle_compare)
+        self.alignment = combo(["同时间", "同航段进度"], tip="同航段要求起终点、顺序和方向匹配")
+        self.match = label("")
+        strip = row(self.context, self.compare, self.alignment, self.match, self.performance)
+        strip.setStretch(0, 1)
+        body.addLayout(strip)
+
+        self.map = MapView()
+        self.map_panel, map_box = panel()
+        map_box.addLayout(self.map.toolbar)
+        map_box.addWidget(self.map, 1)
+        map_box.addLayout(self.map.legend)
+        self.image = CameraView()
+        image_panel, image_box = panel()
+        image_box.addLayout(self.image.toolbar)
+        image_box.addWidget(self.image, 1)
+        image_box.addWidget(self.image.caption)
+        upper = _split(self.map_panel, image_panel, [910, 590])
+
+        self.pose = PosePanel()
+        pose_panel, pose_box = panel()
+        pose_box.addWidget(label("FCU 位姿", "section"))
+        pose_box.addWidget(self.pose, 1)
+        self.editor = SceneTable()
+        editor_panel, edit_box = panel()
+        edit_box.addWidget(self.editor)
+        self.editors = _split(pose_panel, editor_panel, [395, 1105])
+        self.trace = TraceChart()
+        chart_panel, chart_box = panel()
+        chart_box.addLayout(self.trace.toolbar)
+        chart_box.addWidget(self.trace, 1)
+        self.evidence = Evidence()
+        event_panel, event_box = panel()
+        event_box.addWidget(self.evidence)
+        self.analysis = _split(chart_panel, event_panel, [885, 615])
+        self.bottom = QStackedWidget()
+        self.bottom.addWidget(self.editors)
+        self.bottom.addWidget(self.analysis)
+        self.sections = _split(upper, self.bottom, [530, 300], Qt.Orientation.Vertical)
+        body.addWidget(self.sections, 1)
+        self.transport = Transport()
+        body.addWidget(self.transport)
+        self.tip = _summary("")
+        body.addWidget(self.tip)
+
+    def _connect(self):
+        for component in (self.editor, self.map, self.image, self.evidence):
+            component.warning.connect(self.warn)
+        self.editor.changed.connect(self._scene_changed)
+        self.editor.go_to.connect(self.move_to)
+        self.editor.selection.connect(self.map.set_selection)
+        self.map.selected.connect(self.editor.select)
+        self.map.dragged.connect(self.editor.move_object)
+        self.map.centre_changed.connect(lambda xy: setattr(self.editor, "cursor", xy))
+        self.map.moved.connect(lambda x, y: self.pose.move([x, y, *self.pose.pose()[2:]]))
+        self.pose.home.clicked.connect(self.home)
+        self.pose.moved.connect(self.preview)
+        self.image.preview_ready.connect(self.preview_ready)
+        self.image.info.clicked.connect(self.inspect_frame)
+        self.image.source.currentIndexChanged.connect(self.redraw)
+        menu = QMenu(self.image.lens)
+        for name in ("standard", "refresh"):
+            menu.addAction(name, lambda _=False, n=name: self.set_camera(n))
+        menu.addAction("打开档案…", self.pick_camera)
+        menu.addAction("编辑镜头 YAML…", self.edit_camera)
+        self.image.lens.setMenu(menu)
+        self.image.lens.setProperty("hasMenu", True)
+        self.transport.changed.connect(self.display)
+        self.transport.realtime.connect(self.controls)
+        self.trace.seek.connect(self.transport.seek)
+        self.map.seek.connect(self.transport.seek)
+        self.evidence.seek.connect(self.transport.seek)
+        self.evidence.filtered.connect(self._filter_events)
+        self.alignment.currentIndexChanged.connect(self.align)
+        self.mode.currentIndexChanged.connect(self.controls)
+        self.experiment.message.connect(self.evidence.log.appendPlainText)
+        self.rviz.message.connect(self.evidence.log.appendPlainText)
+        self.experiment.ended.connect(self._done)
+        self.rviz.ended.connect(self._rviz_done)
+
+    def _shortcuts(self):
+        for sequence, callback in (
+            ("Ctrl+S", self.save), ("Ctrl+Shift+S", lambda: self.save(as_copy=True)),
+            ("Ctrl+O", self.pick_scene), ("Ctrl+R", self.pick_record),
+            ("Ctrl+Z", lambda: self.editor.history(True) if self.editing else None),
+            ("Ctrl+Shift+Z", lambda: self.editor.history(False) if self.editing else None),
+            ("Space", self.transport.toggle), ("Left", lambda: self.transport.step(-1)),
+            ("Right", lambda: self.transport.step(1)),
+            ("Shift+Left", lambda: self.transport.step(-1, event=True)),
+            ("Shift+Right", lambda: self.transport.step(1, event=True)),
+        ):
+            shortcut = QShortcut(QKeySequence(sequence), self)
+            shortcut.activated.connect(callback)
+            if sequence.endswith(("Left", "Right", "Space")):
+                shortcut.setParent(self.transport)
+                shortcut.setContext(Qt.ShortcutContext.WindowShortcut)
+
+    @property
+    def editing(self):
+        return self.record is None and self.video is None and self.pending is None
+
+    def controls(self):
+        """Keep the running, frozen, playback, raw footage and editing modes distinct."""
+        running = self.experiment.running or self.pending is not None
+        replaying = self.record is not None
+        video = self.video is not None
+        self.bottom.setVisible(not video)
+        self.map_panel.setVisible(not video)
+        self.bottom.setCurrentWidget(self.editors if self.editing else self.analysis)
+        self.scenes.setEnabled(not running)
+        self.history.setEnabled(not running)
+        self.clone.setEnabled(replaying and not running)
+        self.overlay_file.setEnabled(replaying and not running)
+        self.back.setVisible(not self.editing)
+        self.back.setEnabled(not running)
+        self.start.setEnabled(self.editing)
+        self.settings.setEnabled(self.editing)
+        self.mode.setEnabled(self.editing)
+        self.stop.setEnabled(running and not self.experiment.stopping)
+        self.export.setEnabled(not running)
+        self.rviz_button.setEnabled(replaying)
+        self.compare.setVisible(replaying)
+        self.compare.setEnabled(not running)
+        self.compare.setText("取消对比" if self.other else "对比记录")
+        self.alignment.setVisible(self.other is not None)
+        self.match.setVisible(self.other is not None)
+        self.transport.setVisible(replaying or video)
+        self.image.lens.setVisible(self.editing)
+        self.image.info.setVisible(video or replaying)
+        self.image.source.setVisible(self.other is not None)
+        self.image.overlay.setVisible(not video)
+        frozen = running and replaying and not self.transport.freeze.isChecked()
+        self.badge.setObjectName("frozen" if frozen else "badge")
+        self.badge.style().unpolish(self.badge)
+        self.badge.style().polish(self.badge)
+        if self.editing:
+            self.badge.setText("编辑预览")
+            opts = f"种子 {self.seed}   ·   {self.options['video']['fps']:g} Hz"
+            action = ("已知轨迹，未运行 EKF 和校准服务", CORRECTION[self.options["correction"]],
+                      "固定当前位姿，未运行 EKF 和校准服务")[self.mode.currentIndex()]
+            name = self.editor.scene["name"] + (" *" if self.editor.dirty else "")
+            self.context.setText(f"{name}    /    {self.camera['name']}    ·    {opts}    ·    {action}")
+            self.tip.setText("滚轮缩放  ·  拖动空白处平移  ·  选择表格图层后拖动控制点  ·  双击或 Shift + 拖动设置 FCU 位置")
+        elif video:
+            self.badge.setText("实拍回放")
+            self.context.setText(str(self.video.path))
+            self.tip.setText("使用原始时间戳。录像不含同步世界位姿，地图、算法和指标不可用。")
+        elif replaying:
+            if running:
+                self.badge.setText("冻结显示" if frozen else "实验实时")
+            else:
+                self.badge.setText("记录回放")
+            m = self.record.manifest
+            title = _mode_name(m)
+            status = {"complete": "完成", "running": "运行中", "cancelled": "已停止", "failed": "失败"}
+            state = status.get(m["status"], m["status"])
+            description = f"{m['scene']['name']}   /   {m['camera']['name']}   ·   {title}   ·   {state}"
+            if self.other:
+                description = f"A  {description}      B  {_mode_name(self.other.manifest)}"
+            self.context.setText(description)
+            comparison = "A 实线，B 虚线。 " if self.other else ""
+            self.tip.setText(comparison + "图例为相对真值的 XY 距离，raw 含原点差。点击轨迹、曲线或事件跳转。"
+                             " 空格播放或暂停，← → 逐帧。冻结显示时后台实验继续。")
+        else:
+            self.badge.setText("准备实验")
+            self.context.setText(str(self.pending))
+            self.tip.setText("正在等待本次实验的记录清单。启动状态见日志。")
+        description = [self.context.text()]
+        if replaying:
+            description.append(f"A    {self.record.path}")
+        if self.other:
+            description.append(f"B    {self.other.path}")
+        self.context.setToolTip("\n".join(description))
+
+    def warn(self, message):
+        self.message.setText(str(message))
+        self.message.setToolTip(str(message))
+        self.banner.show()
+
+    def confirm_replace(self):
+        if not self.editor.dirty:
+            return True
+        result = QMessageBox.question(
+            self, "保存场景", "当前场景尚未保存。要先保存再继续吗？",
+            QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Discard | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Save)
+        return result == QMessageBox.StandardButton.Discard or (
+            result == QMessageBox.StandardButton.Save and self.save(draft=True))
+
+    def pick_scene(self):
+        if self.pending is None:
+            path, _ = QFileDialog.getOpenFileName(self, "打开场景", str(SCENES), "场景 (*.yaml *.yml *.json)")
+            if path:
+                self.load_scene(path)
+
+    def load_scene(self, source):
+        try:
+            scene = load_scene(source)
+        except FILE_ERRORS as exc:
+            self.warn(str(exc))
+            return False
+        if not self.confirm_replace():
+            return False
+        self._leave_replay()
+        self.scene_path = None
+        if not isinstance(source, dict) and Path(source).is_file():
+            path = Path(source).resolve()
+            if not (path.parent / "manifest.json").exists() and path.parent != SCENES:
+                self.scene_path = path
+        self.editor.set_scene(scene)
+        self.map.fit()
+        self.home()
+        return True
+
+    def save(self, *, as_copy=False, path=None, draft=False):
+        if self.pending is not None and not draft:
+            return False
+        if self.video and not draft:
+            self.warn("实拍录像没有场景配置。请使用导出保存当前帧。")
+            return False
+        draft = draft or self.editing
+        source = self.editor.scene if draft else self.record.manifest["scene"]
+        if not path and draft and not as_copy:
+            path = self.scene_path
+        if not path:
+            path, _ = QFileDialog.getSaveFileName(self, "保存场景副本", f"{source['name']}.yaml",
+                                                  "场景 (*.yaml *.yml *.json)")
+        if not path:
+            return False
+        try:
+            save_scene(source, path)
+        except FILE_ERRORS as exc:
+            self.warn(str(exc))
+            return False
+        if draft:
+            self.scene_path = Path(path)
+            self.editor.saved = self.editor.scene
+        self.controls()
+        self.tip.setText(f"场景已保存    {path}")
+        return True
+
+    def pick_camera(self):
+        path, _ = QFileDialog.getOpenFileName(self, "打开镜头档案", str(PLATFORM / "cameras"),
+                                              "镜头档案 (*.yaml *.yml *.json)")
+        if path:
+            self.set_camera(path)
+
+    def set_camera(self, camera):
+        try:
+            self.camera = load_camera(camera)
+        except FILE_ERRORS as exc:
+            self.warn(str(exc))
+            return
+        self._scene_changed(self.editor.scene)
+
+    def edit_camera(self):
+        dialog = ConfigDialog(self, "镜头配置 · YAML", self.camera, load_camera,
+                              "修改渲染镜头。可在实验设置中为被测算法指定另一份标定。")
+        if dialog.exec():
+            self.set_camera(dialog.value)
+
+    def configure(self):
+        dialog = Settings(self, self.options, self.seed)
+        if dialog.exec():
+            self.options = dialog.options
+            self.seed = self.editor.seed = dialog.seed.value()
+            self.controls()
+            self.preview(self.pose.pose())
+
+    def _scene_changed(self, scene):
+        self.banner.hide()
+        self.map.set_scene(scene, reset=False)
+        self.controls()
+        try:
+            self.renderer = Renderer(scene, self.camera)
+        except FILE_ERRORS as exc:
+            self.renderer = None
+            self.image.clear(str(exc))
+            self.warn(str(exc))
+        self.preview(self.pose.pose())
+
+    def home(self):
+        points = self.editor.scene["waypoints"]
+        self.move_to(points[0] if points else {"x": 0., "y": 0., "z": self.editor.scene["ground_z"] + 1.5})
+
+    def move_to(self, item):
+        height = item["z"] if "z" in item and "size" not in item else self.pose.pose()[2]
+        self.pose.move([item["x"], item["y"], height, 0, 0, radians(item.get("yaw_deg", 0.))])
+
+    def preview(self, pose):
+        if not self.editing:
+            return
+        footprint, _ = Projection(pose, self.camera, self.editor.scene["ground_z"]).footprint()
+        self.map.display(0., {"truth": {"pose": pose}}, footprint)
+        if self.renderer:
+            self.image.preview(self.renderer, pose, self.options["video"]["effects"], self.seed)
+
+    def preview_ready(self, annotations, elapsed):
+        if not self.editing:
+            return
+        self.map.display(0., {"truth": {"pose": self.pose.pose()}}, annotations["footprint"])
+        self.performance.setText(f"单帧渲染与标注  {elapsed*1000:.1f} ms")
+
+    def edit(self):
+        if self.pending is not None:
+            return
+        self._leave_replay()
+        self.map.set_scene(self.editor.scene)
+        self.controls()
+        self.preview(self.pose.pose())
+
+    def clone_record(self):
+        if not self.record or not self.confirm_replace():
+            return
+        manifest = self.record.manifest
+        self.camera = load_camera(manifest["camera"])
+        self.options = load_experiment(manifest["experiment"])
+        if self.options["calibration"]:
+            self.options["calibration"] = str(self.record.path / "calibration.yaml")
+        self.seed = self.editor.seed = manifest["seed"]
+        self.editor.saved = self.editor.scene
+        self.load_scene(manifest["scene"])
+        self.mode.setCurrentIndex(1 if manifest["mode"] == "sitl" else 0)
+        if manifest["mode"] == "sample" and self.options["sample"]["pose"] is not None:
+            self.pose.move(self.options["sample"]["pose"])
+            self.mode.setCurrentIndex(2)
+
+    def _leave_replay(self):
+        self.transport.pause()
+        self.rviz.stop()
+        self.image.clear()
+        if self.video:
+            self.video.close()
+        self.video = self.record = self.other = None
+        self.sidecar = []
+        self.results = {}
+        self.evidence.set_records(None, None)
+        self.map.set_records(None)
+        self.trace.set_records(None, None)
+        self.image.source.setCurrentIndex(0)
+        self.banner.hide()
+
+    def pick_record(self):
+        if self.pending is None:
+            selected = QFileDialog.getExistingDirectory(self, "打开记录目录", str(RUNS))
+            if selected:
+                self.open_record(selected)
+
+    def pick_video(self):
+        path, _ = QFileDialog.getOpenFileName(self, "打开实拍录像", "", "录像 (*.mkv *.mp4 *.mov)")
+        if path:
+            self.open_video(path)
+
+    def pick_results(self):
+        """Add a frame-linked estimate without modifying the saved recording or metrics."""
+        path, _ = QFileDialog.getOpenFileName(self, "离线算法结果", "", "逐帧结果 (*.jsonl)")
+        if path:
+            try:
+                self.sidecar = read_results(self.record, path)
+            except FILE_ERRORS as exc:
+                self.warn(f"无法关联结果  {exc}")
+                return
+            self._update_record(full=True)
+            self.image.overlay.setCurrentIndex(3)
+            self.redraw()
+
+    def open_video(self, path):
+        try:
+            source = FlightReplay(path)
+        except (ImportError, *FILE_ERRORS) as exc:
+            self.warn(f"无法回放实拍录像  {exc}")
+            return False
+        self._leave_replay()
+        self.video = source
+        self.controls()
+        self.transport.set_range(source.times, [], source.times[-1])
+        self.transport.live(False)
+        self.transport.move(0.)
+        return True
+
+    def open_record(self, path, *, live=False):
+        try:
+            record = Recording(_directory(path))
+            scene = load_scene(record.manifest["scene"])
+            load_camera(record.manifest["camera"])
+        except FILE_ERRORS as exc:
+            self.warn(f"无法载入记录  {exc}")
+            return False
+        self._leave_replay()
+        self.record = record
+        if record.changed_assets():
+            self.warn("纹理缺失或版本有变化，原始图像仍可回放。复现实验前请核对素材哈希。")
+        self.map.set_scene(scene)
+        self.evidence.setCurrentIndex(0)
+        self._update_record(full=True)
+        self.transport.live(live)
+        self.transport.move(self.transport.duration if live else 0.)
+        return True
+
+    def toggle_compare(self):
+        if self.other:
+            self.compare_to(None)
+        else:
+            path = QFileDialog.getExistingDirectory(self, "选择对比记录 B", str(RUNS))
+            if path:
+                self.compare_to(path)
+
+    def compare_to(self, path):
+        try:
+            self.other = Recording(_directory(path)) if path else None
+        except FILE_ERRORS as exc:
+            self.warn(f"无法读取对比记录  {exc}")
+            return
+        self.transport.pause()
+        self.image.source.setCurrentIndex(0)
+        self._update_record(full=True)
+        self.redraw()
+
+    def align(self):
+        self.trace.set_records(self.record, self.other, bool(self.alignment.currentIndex()), recompute=False)
+        self.redraw()
+
+    def _filter_events(self, events):
+        """Event jumps and plot ticks follow the same search as the table."""
+        self.transport.set_range(self.transport.frames, events, self.transport.duration)
+        self.trace.events = events
+        self.trace.update()
+
+    def _update_record(self, *, full=False):
+        """Tail all events, refreshing more expensive static drawings at a lower rate."""
+        r = self.record
+        frames = [row["t"] for row in r.streams.get("frames", ())]
+        duration = max([0.] + [rows[-1]["t"] for rows in r.streams.values() if rows])
+        if full or self.evidence.events.rowCount() != len(r.streams.get("events", ())):
+            self.evidence.set_records(r, self.other)
+        self.transport.set_range(frames, self.evidence.visible_times, duration)
+        if full or (self.plot_job is not None and self.plot_job.done()):
+            plots = self.plot_job
+            self.plot_job = None
+            tracks, curves = (None, None) if full else plots.result()
+            self.map.set_records(r, self.other, prepared=tracks)
+            self.trace.duration, self.trace.events = duration, self.evidence.visible_times
+            self.trace.set_records(r, self.other, bool(self.alignment.currentIndex()), prepared=curves)
+            self.controls()
+        if not full and self.plot_job is None and time.monotonic()-self.last_summary >= 1.:
+            self.last_summary = time.monotonic()
+            snapshot = copy(r)
+            snapshot.streams = {k: list(v) for k, v in r.streams.items()}
+            self.plot_job = self.plot_worker.submit(_plots, snapshot)
+        if full or self.result_count != len(r.streams.get("results", ())):
+            self.result_count = len(r.streams.get("results", ()))
+            self.results = {}
+            for source in (r, self.other):
+                if source:
+                    by_frame = defaultdict(list)
+                    for result in source.streams.get("results", ()):
+                        by_frame[result["frame"]].append(result)
+                    if source is r:
+                        for result in self.sidecar:
+                            by_frame[result["frame"]].append(result)
+                    self.results[source] = by_frame
+
+    def redraw(self):
+        self.display(self.transport.t)
+
+    def display(self, t):
+        """The cursor is always in A seconds. Match B by time or by a directed leg."""
+        if self.video:
+            i = max(0, bisect_right(self.video.times, t)-1)
+            self.image.playing = self.transport.timer.isActive()
+            self.image.video(self.video, i)
+            meta = self.video.metadata(i)
+            self.frame_details = meta
+            self.image.info.setEnabled(True)
+            self.performance.setText(f"PTS {meta['pts']}   ×   {meta['time_base']}    ·    {i+1} / {len(self.video)}")
+            return
+        if self.record is None:
+            return
+        other_t = None
+        if self.other:
+            other_t = aligned_time(self.record, self.other, t, bool(self.alignment.currentIndex()))
+            self.match.setText("B 无匹配" if other_t is None else f"B {other_t:.3f} s")
+        self.trace.display(t)
+        self.evidence.display(t, other_t)
+        rows = {k: self.record.at(k, t) for k in STREAMS}
+        other_rows = {k: self.other.at(k, other_t) for k in STREAMS} if other_t is not None else {}
+        footprint = []
+        if rows["truth"]:
+            manifest = self.record.manifest
+            footprint = Projection(rows["truth"]["pose"], manifest["camera"], manifest["scene"]["ground_z"]).footprint()[0]
+        self.map.display(t, rows, footprint, other_rows)
+        if self.image.source.currentIndex() == 1:
+            source, image_t = self.other, other_t
+        else:
+            source, image_t = self.record, t
+        frame = _frame_at(source, image_t)
+        self.image.info.setEnabled(frame is not None)
+        self.frame_details = None
+        if frame and frame.get("path"):
+            results = self.results[source].get(frame["frame"], [])
+            self.frame_details = {"capture": frame, "results": results}
+            self.image.recorded(source, frame, results)
+            self._performance(source, frame)
+        else:
+            self.image.clear("B 无对应时刻" if image_t is None else "此时刻无有效图像")
+            self.performance.setText("图像缺测")
+        if self.rviz.running and not self.rviz.stopping:
+            self._cursor(t)
+
+    def inspect_frame(self):
+        self.transport.detach()
+        self.transport.pause()
+        if self.frame_details:
+            payload = self.frame_details
+            if "capture" in payload:
+                # Long geometric polylines must not bury timestamps and quality.
+                capture = dict(payload["capture"])
+                annotations = capture.pop("annotations", None)
+                payload = {"capture": capture, "results": payload["results"], "annotations": annotations}
+            details(self, "当前采集帧与关联结果", json.dumps(payload, ensure_ascii=False, indent=2))
+
+    def _performance(self, source, frame):
+        frames = source.streams["frames"]
+        i = bisect_right(frames, frame["t"], key=itemgetter("t"))-1
+        j = max(0, i-10)
+        span = frame["t"]-frames[j]["t"]
+        fps = f"{(i-j)/span:.1f}" if span > 0 else "—"
+        speed = f"{frame['speed']:.2f}×" if frame.get("speed") is not None else "—"
+        latency = f"{frame['latency_s']*1000:.1f}" if frame.get("latency_s") is not None else "—"
+        render = f"{frame['render_s']*1000:.1f}" if frame.get("render_s") is not None else "—"
+        self.performance.setText(f"仿真 {speed}    ·    {fps} Hz    ·    渲染 {render} ms    ·    "
+                                 f"延迟 {latency} ms    ·    丢帧 {frame.get('dropped', '—')}")
+
+    def pick_export(self):
+        self.transport.pause()
+        path = QFileDialog.getExistingDirectory(self, "导出到新建子目录", str(RUNS))
+        if path:
+            try:
+                self.export_to(Path(path)/("visual-"+run_name()))
+            except FILE_ERRORS as exc:
+                self.warn(f"导出未完成  {exc}")
+
+    def export_to(self, target):
+        """Create a new directory and use the CLI exporter for all numeric outputs."""
+        target = Path(target)
+        if self.image.target and (not self.image.shown or self.image.shown[0] != self.image.target):
+            raise ValueError("当前画面仍在读取，请在画面更新后导出")
+        target.mkdir(parents=True, exist_ok=False)
+        for name, widget in (("workbench", self), ("map", self.map), ("curves", self.trace), ("camera", self.image)):
+            if widget.isVisible() and not widget.grab().save(str(target/f"{name}.png")):
+                raise OSError(f"截图保存失败  {name}")
+        if self.image.picture and not self.image.picture.save(str(target/"image.png")):
+            raise OSError("原始画面保存失败")
+        if self.video:
+            index = max(0, bisect_right(self.video.times, self.transport.t)-1)
+            write_json(target/"frame.json", self.video.metadata(index))
+        elif self.record:
+            export(self.record, target/"A" if self.other else target)
+            if self.other:
+                export(self.other, target/"B")
+                progress = bool(self.alignment.currentIndex())
+                with (target/"aligned.csv").open("w", encoding="utf-8-sig", newline="") as f:
+                    table = csv.writer(f)
+                    table.writerow(["mode", "A_capture_s", "B_aligned_s"])
+                    for t in self.transport.frames:
+                        table.writerow(["progress" if progress else "time", t,
+                                        aligned_time(self.record, self.other, t, progress)])
+        else:
+            save_scene(self.editor.scene, target/"scene.yaml")
+            write_json(target/"preview.json", {"camera": self.camera, "pose": self.pose.pose(),
+                                                    "experiment": self.options, "seed": self.seed})
+        self.tip.setText(f"导出完成    {target}")
+
+    def launch(self):
+        """Start a fresh CLI process, never a test script or an in-process vehicle client."""
+        if not self.editing:
+            return
+        try:
+            mode = ("sample", "sitl", "sample")[self.mode.currentIndex()]
+            options = load_experiment(self.options)
+            if mode == "sample":
+                options["sample"]["pose"] = self.pose.pose() if self.mode.currentIndex() == 2 else None
+            output, args = prepare_run(self.editor.scene, self.camera, mode, options, self.seed)
+            self.experiment.launch(args)
+        except (RuntimeError, *FILE_ERRORS) as exc:
+            self.warn(str(exc))
+            return
+        self.pending = output
+        self.banner.hide()
+        self.evidence.log.clear()
+        self.evidence.setCurrentWidget(self.evidence.log)
+        self.refresh.start()
+        self.controls()
+
+    def stop_run(self):
+        self.experiment.stop()
+        self.stop.setEnabled(False)
+        self.tip.setText("已请求实验进程停止并清理，正在等待终态。")
+
+    def _tick(self, *, final=False):
+        if self.pending is None:
+            return
+        if self.record is None:
+            if (self.pending / "manifest.json").is_file():
+                self.open_record(self.pending, live=not final)
+            return
+        if not final and not self.transport.freeze.isChecked():
+            # Freeze the entire display, including trajectory history. The CLI
+            # continues appending and refresh() catches up when following resumes.
+            return
+        try:
+            self.record.refresh()
+            self._update_record(full=final)
+            if self.transport.freeze.isChecked():
+                self.transport.move(self.transport.duration)
+        except FILE_ERRORS as exc:
+            self.warn(f"读取本次实验进度失败，后台实验继续  {exc}")
+
+    def _done(self, code):
+        self.refresh.stop()
+        self._tick(final=True)
+        self.pending = None
+        self.transport.live(False)
+        if self.record is None:
+            self.edit()
+        else:
+            self.redraw()
+        self.controls()
+        if code and not self.experiment.stopping:
+            self.warn(self.experiment.last_line or f"实验未成功结束，进程退出码为 {code}。")
+        elif self.record:
+            self.tip.setText(f"本次记录    {self.record.path}")
+        self._finish_close()
+
+    def _cursor(self, t):
+        try:
+            temp = self.cursor.with_suffix(".tmp")
+            temp.write_text(f"{t:.9f}", encoding="utf-8")
+            temp.replace(self.cursor)
+        except OSError as exc:
+            self.warn(f"RViz2 光标同步失败  {exc}")
+
+    def toggle_rviz(self):
+        if self.rviz.running:
+            self.rviz.stop()
+        elif self.record:
+            self._cursor(self.transport.t)
+            self.rviz.launch(["rviz", "--record", str(self.record.path), "--cursor", str(self.cursor)])
+            self.rviz_button.setText("关闭 RViz2")
+
+    def _rviz_done(self, code):
+        self.rviz_button.setText("RViz2")
+        if code and not self.rviz.stopping:
+            self.warn(f"三维视图不可用  {self.rviz.last_line or code}。其他视图可继续使用。")
+        self._finish_close()
+
+    def _finish_close(self):
+        if self.closing and not self.experiment.running and not self.rviz.running:
+            QTimer.singleShot(0, self.close)
+
+    def closeEvent(self, event):
+        if not self.closing and not self.confirm_replace():
+            event.ignore()
+            return
+        self.closing = True
+        self.transport.pause()
+        if self.experiment.running or self.rviz.running:
+            event.ignore()
+            self.rviz.stop()
+            self.stop_run()
+            return
+        self.image.shutdown()
+        self.plot_worker.shutdown(wait=True, cancel_futures=True)
+        if self.video:
+            self.video.close()
+        self.temp.cleanup()
+        event.accept()

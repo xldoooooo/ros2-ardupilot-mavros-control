@@ -1,0 +1,32 @@
+# Positive X, positive Y, yaw in place, change altitude and return.
+defaults: {mode: sitl, scene: standard, camera: refresh, seed: 42}
+cases:
+  - name: axes
+    experiment: zero
+    replace:
+      lines: []
+      waypoints:
+        - {x: 0, y: 0, z: 1.5, yaw_deg: 0}
+        - {x: 2, y: 0, z: 1.5, yaw_deg: 0}
+        - {x: 2, y: 1, z: 1.5, yaw_deg: 0}
+        - {x: 2, y: 1, z: 1.5, yaw_deg: 90}
+        - {x: 2, y: 1, z: 2.5, yaw_deg: 90}
+        - {x: 0, y: 0, z: 1.5, yaw_deg: 0}
+  - name: anchor
+    experiment: single
+    replace:
+      waypoints: &route
+        - {x: 0, y: 0.2, z: 1.5, yaw_deg: 0, tag_id: 0}
+        - {x: 3, y: 0, z: 1.5, yaw_deg: 0}
+        - {x: 0, y: 0, z: 1.5, yaw_deg: 0}
+  - name: anchor-hold
+    experiment: {baseline_hold_s: 7, odin: {bias: [0, 0.20, 0]}}
+    replace: {waypoints: *route}
+  - name: map-bias
+    # The service believes Tag 0 is at y=+0.20 m. Its real position remains y=0.
+    experiment: single
+    replace:
+      configured_tags: [{id: 0, x: 0, y: 0.20, size: 0.15}]
+  - name: fusion-yaw
+    # Well outside the original five-degree gate. No changes to the controller.
+    experiment: {correction: single, fault: slow_fusion, odin: {bias: [0, 0.36, 12]}}

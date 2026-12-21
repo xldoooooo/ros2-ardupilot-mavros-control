@@ -1,0 +1,253 @@
+"""Shared offline and workbench measurements with explicit gaps and directed legs."""
+
+from __future__ import annotations
+
+import csv
+import json
+from bisect import bisect_left
+from collections import defaultdict
+from math import degrees, hypot
+from pathlib import Path
+
+import numpy as np
+
+from .coordinates import wrap
+from .extensions import cross_track
+from .recording import TIME, write_json
+
+TRACKS = ("truth", "raw", "extnav", "ekf", "reference")
+# The deployment matcher admits 20 ms on either side. Do not bridge larger holes.
+MAX_ALIGNMENT_S = 0.020
+
+
+def truth_xy(recording, t):
+    """World XY at a sample time, with exactly the same bracketing policy as _errors."""
+    rows = recording.streams.get("truth", [])
+    i = bisect_left(rows, t, key=TIME)
+    if i == len(rows):
+        return None
+    if rows[i]["t"] == t:
+        return rows[i]["pose"][:2]
+    if not i or max(t - rows[i - 1]["t"], rows[i]["t"] - t) > MAX_ALIGNMENT_S:
+        return None
+    a, b = rows[i - 1], rows[i]
+    ratio = (t - a["t"]) / (b["t"] - a["t"])
+    return [x + ratio * (y - x) for x, y in zip(a["pose"][:2], b["pose"][:2])]
+
+
+def _legs(r):
+    rows = r.streams.get("reference", [])
+    cache = getattr(r, "_legs", None)
+    if cache is None or cache[0] != len(rows):
+        index = defaultdict(list)
+        for row in rows:
+            leg, progress = row.get("waypoint"), row.get("progress")
+            if leg is None or leg < 0 or progress is None:
+                continue
+            entries = index[leg]
+            if not entries or progress > entries[-1][0]:
+                entries.append((progress, row["t"]))
+        r._legs = (len(rows), index)
+    return r._legs[1]
+
+
+def aligned_time(source, other, t, by_progress=False):
+    """Match elapsed time or progress on the very same ordered leg; no extrapolation."""
+    if not by_progress:
+        frames = other.streams.get("truth", []) or other.streams.get("frames", [])
+        return t if frames and frames[0]["t"] <= t <= frames[-1]["t"] else None
+    a = source.at("reference", t)
+    if not a or a.get("progress") is None:
+        return None
+    leg = a["waypoint"]
+    # Correspondence requires the same directed endpoints, not just nearest XY.
+    routes = [r.manifest["scene"]["waypoints"] for r in (source, other)]
+    if not 0 <= leg < min(map(len, routes)):
+        return None
+    for i in range(max(0, leg - 1), leg + 1):
+        if any(abs(routes[0][i][k] - routes[1][i][k]) > 1e-6 for k in ("x", "y", "z")):
+            return None
+    rows = _legs(other).get(leg, [])
+    p = a["progress"]
+    if not rows or p < rows[0][0] or p > rows[-1][0]:
+        return None
+    i = bisect_left(rows, (p,))
+    if rows[i][0] == p:
+        return rows[i][1]
+    lo, hi = rows[i - 1], rows[i]
+    return lo[1] + (p - lo[0]) * (hi[1] - lo[1]) / (hi[0] - lo[0])
+
+
+def _errors(truth, rows, offset):
+    """Interpolate bracketing truth poses only. Never smooth measurement jumps."""
+    if not rows or not truth:
+        return []
+    source_time = np.asarray([r["t"] for r in truth])
+    poses = np.asarray([r["pose"] for r in truth])
+    t = np.asarray([r["t"] for r in rows])
+    obs = np.asarray([r["pose"] if r.get("valid", True) else [np.nan] * 6 for r in rows])
+    index = np.searchsorted(source_time, t).clip(0, len(truth) - 1)
+    left = (index - 1).clip(0)
+    gap = np.minimum(source_time[index] - t, t - source_time[left])
+    valid = (
+        (t >= source_time[0])
+        & (t <= source_time[-1])
+        & ((gap == 0) | (np.maximum(source_time[index] - t, t - source_time[left]) <= MAX_ALIGNMENT_S))
+        & np.isfinite(obs).all(axis=1)
+    )
+    x, y, yaw = (
+        np.interp(t, source_time, column) for column in (poses[:, 0], poses[:, 1], np.unwrap(poses[:, 5]))
+    )
+    dx, dy, angle = obs[:, 0] - x, obs[:, 1] - y, wrap(obs[:, 5] - yaw)
+    xy = np.hypot(dx, dy)
+    local = np.hypot(dx + offset[0], dy + offset[1])
+    return [
+        (float(ti), float(e), float(a), float(l)) if ok else (float(ti), None, None, None)
+        for ti, e, a, l, ok in zip(t, xy, angle, local, valid)
+    ]
+
+
+def series(recording):
+    """Curves use seconds, metres, radians and SI rates. None means no evidence."""
+    streams = recording.streams
+    truth = streams.get("truth", [])
+    result = defaultdict(list)
+    for row in truth:
+        t = row["t"]
+        for axis, value in zip("xyz", row["pose"]):
+            result[f"physical_{axis}"].append((t, value))
+        result["speed"].append((t, hypot(*row["velocity"]) if "velocity" in row else None))
+    for name in TRACKS[1:]:
+        offset = recording.manifest["experiment"]["offset"] if name == "raw" else (0.0, 0.0)
+        for t, xy, yaw, local in _errors(truth, streams.get(name, []), offset):
+            result[name + "_xy"].append((t, xy))
+            result[name + "_yaw"].append((t, yaw))
+            if name == "raw":
+                result["local_xy"].append((t, local))
+    for row in streams.get("reference", []):
+        for axis, value in zip("xyz", row["pose"]):
+            result[f"reference_{axis}"].append((row["t"], value))
+    for row in streams.get("correction", []):
+        for axis, value in zip(("x", "y", "yaw"), row["transform"]):
+            result[f"correction_{axis}"].append((row["t"], value if row["valid"] else None))
+    for stream, names in (
+        ("control", ("thrust", "roll", "pitch", "yaw")),
+        ("frames", ("latency_s", "render_s")),
+    ):
+        for row in streams.get(stream, []):
+            for name in names:
+                result[name].append((row["t"], row.get(name)))
+    return dict(result)
+
+
+def stats(values):
+    """Summarize a finite distribution. No data is never reported as zero error."""
+    a = np.asarray([x for x in values if x is not None], dtype=float)
+    if not a.size:
+        return None
+    return {
+        "samples": len(a),
+        "rms": float(np.sqrt(np.mean(a * a))),
+        "min": float(a.min()),
+        "median": float(np.median(a)),
+        "p95": float(np.percentile(a, 95)),
+        "max": float(a.max()),
+    }
+
+
+def resolution(truth):
+    """Empirical cross-stream budget, not a camera accuracy claim or EKF time correction."""
+    if len(truth) < 2 or "arrival_ns" not in truth[0]:
+        return None
+    phase = np.array([abs(r["arrival_ns"] - r["stamp_ns"]) * 1e-9 for r in truth])
+    period = np.median(np.diff([r["source_s"] for r in truth]))
+    dt = float(np.percentile(phase, 95) + period)
+    speed = max(hypot(*r["velocity"][:2]) for r in truth)
+    rotation = max(hypot(*r["gyro"]) for r in truth)
+    # Six decimal JSON output: <=1 um planar rounding, <=2 urad from four components.
+    return {
+        "alignment_s": dt,
+        "max_horizontal_m_s": speed,
+        "max_angular_rad_s": rotation,
+        "xy_m": speed * dt + 1e-6,
+        "attitude_deg": degrees(rotation * dt + 2e-6),
+    }
+
+
+def _camera(streams):
+    frames = streams.get("frames", [])
+    dropped = streams.get("drops", [])
+    span = frames[-1]["t"] - frames[0]["t"] if frames else 0.0
+    return {
+        "frames": len(frames),
+        "dropped": len(dropped) + sum(row.get("missed", 0) for row in [*frames, *dropped]),
+        "effective_hz": (len(frames) - 1) / span if span > 0 else None,
+        "render_ms": stats(row["render_s"] * 1000 for row in frames),
+        "latency_ms": stats(row["latency_s"] * 1000 for row in frames),
+    }
+
+
+def evaluate(recording):
+    """Pure recomputation from a stored record, also used by the live workbench."""
+    curves = series(recording)
+    metrics = {
+        "schema": 1,
+        "mode": recording.manifest["mode"],
+        "status": recording.manifest["status"],
+        "camera": _camera(recording.streams),
+        "errors": {},
+    }
+    for name in (*TRACKS[1:], "local"):
+        metrics["errors"][name] = {
+            "xy_m": stats(e for _, e in curves.get(name + "_xy", [])),
+            "yaw_deg": stats(
+                abs(degrees(e))
+                for _, e in curves.get(("raw" if name == "local" else name) + "_yaw", [])
+                if e is not None
+            ),
+        }
+    if "cross_track" in recording.manifest["experiment"]["metrics"]:
+        metrics["cross_track"] = cross_track(recording)
+    if recording.manifest["mode"] == "sitl":
+        from .phases import phases
+
+        metrics.update(phases(recording))
+        metrics["resolution"] = resolution(recording.streams.get("truth", []))
+    return metrics
+
+
+def _csv(path, columns, rows):
+    with path.open("w", newline="", encoding="utf-8-sig") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(columns)
+        writer.writerows(rows)
+
+
+def export(recording, path):
+    """Export numeric curves and events without replacing the original recording."""
+    target = Path(path)
+    target.mkdir(parents=True, exist_ok=True)
+    write_json(target / "metrics.json", evaluate(recording))
+    _csv(
+        target / "series.csv",
+        ["series", "t_s", "value_SI"],
+        ((name, t, v) for name, curve in series(recording).items() for t, v in curve),
+    )
+    _csv(
+        target / "trajectories.csv",
+        ["stream", "t_s", "x_m", "y_m", "z_m", "roll_rad", "pitch_rad", "yaw_rad", "valid"],
+        (
+            (name, row["t"], *row.get("pose", [None] * 6), row.get("valid", True))
+            for name in TRACKS
+            for row in recording.streams.get(name, [])
+        ),
+    )
+    _csv(
+        target / "events.csv",
+        ["t_s", "stage", "detail", "data_json"],
+        (
+            (e["t"], e["stage"], e["detail"], json.dumps(e, ensure_ascii=False))
+            for e in recording.streams.get("events", [])
+        ),
+    )
+    return target

@@ -1,0 +1,3 @@
+# Position bias in the uncorrected local ENU frame, positive Y is left.
+correction: "off"
+odin: {bias: [0, 0.20, 0]}

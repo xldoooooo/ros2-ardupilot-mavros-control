@@ -1,0 +1,39 @@
+# Public CPU-only controls. All three tape patterns use the same path and seed.
+defaults:
+  mode: sample
+  scene: broken
+  camera: standard
+  seed: 42
+  experiment: &baseline
+    odin: {bias: [0, 0.20, 0]}
+    video: {fps: 5}
+    sample: {speed_m_s: 2, hold_s: 0.2}
+cases:
+  - {name: broken}
+  - {name: empty, replace: {lines: []}}
+  - {name: continuous, replace: {lines: [[0, 13]]}}
+  - name: extensions
+    experiment:
+      <<: *baseline
+      odin:
+        bias: [0, 0.20, 0]
+        wave: {period_s: 4, amplitude: [0.01, 0.02, 1.0]}
+      metrics: [cross_track]
+  - name: ideal
+    scene: standard
+    experiment: &fixed
+      sample: {pose: [0, 0, 1.5, 0, 0, 0], hold_s: 0.3}
+  - {name: refresh, scene: standard, camera: refresh, experiment: *fixed}
+  - name: wrong-intrinsics
+    scene: standard
+    experiment:
+      <<: *fixed
+      # Only the algorithm sees this 10% focal-length error.
+      calibration:
+        name: assumed-704px
+        width: 640
+        height: 480
+        K: [[704, 0, 319.5], [0, 704, 239.5], [0, 0, 1]]
+        D: [0, 0, 0, 0, 0]
+        T_fcu_camera: [[0,-1,0,0], [-1,0,0,0], [0,0,-1,0], [0,0,0,1]]
+        source: {status: synthetic}

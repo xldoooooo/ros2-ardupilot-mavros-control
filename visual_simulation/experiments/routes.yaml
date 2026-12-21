@@ -1,0 +1,31 @@
+# Use after rebuilding local/field. Other synthetic plans do not depend on it.
+defaults: {mode: sitl, camera: refresh, scene: mixed, seed: 42, experiment: multi}
+cases:
+  - {name: mixed}
+  - {name: pure-tags, scene: tags}
+  - {name: no-line, replace: {lines: [], occluders: []}}
+  - name: long-gap
+    replace:
+      lines:
+        - {start: [0.2, 0], end: [4.88, 0]}
+        - {start: [5.28, 0], end: [7.1, 0]}
+      occluders: []
+  - name: reacquire
+    replace:
+      lines:
+        - {start: [0.2, 0], end: [4.88, 0]}
+        - {start: [5.28, 0], end: [7.1, 0]}
+        - {start: [9.4, 0], end: [10.92, 0]}
+      occluders: []
+  - {name: field, scene: field}
+  - {name: original, scene: field-original}
+  - {name: short-gap, scene: field-short-gap}
+  - name: field-failure
+    scene: field
+    experiment: {correction: single, fault: timeout, odin: {bias: [0, 0.20, 0]}}
+    replace:
+      occluders:
+        - {points: [[-0.24,-0.24],[0.24,-0.24],[0.24,0.24],[-0.24,0.24]], color: [160,170,185]}
+    expect: failed
+    reason: 未识别到预期 Tag 0
+  - {name: perturbations, scene: standard, experiment: stress}

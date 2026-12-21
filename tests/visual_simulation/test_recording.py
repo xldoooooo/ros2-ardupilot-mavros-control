@@ -1,0 +1,180 @@
+"""Streaming records, metrics, directed alignment and offline CLI smoke tests."""
+
+import json
+import subprocess
+import sys
+
+import numpy as np
+import pytest
+import yaml
+
+from visual_simulation.__main__ import _batch
+from visual_simulation.camera import load_camera
+from visual_simulation.comparison import _verdict
+from visual_simulation.experiment import load_experiment
+from visual_simulation.metrics import aligned_time, evaluate, export, series, truth_xy
+from visual_simulation.recording import ROOT, Recorder, Recording, write_json
+from visual_simulation.scene import load_scene
+
+
+def _recorder(path):
+    profile = load_camera("standard")
+    return Recorder(path, load_scene("broken"), profile, profile, load_experiment(), 42, "sample")
+
+
+def test_incremental_reader_ties_incomplete_and_invalid_rows(tmp_path):
+    rec = _recorder(tmp_path)
+    rec.append("s", 0.2, key="last")
+    reader = Recording(tmp_path / "manifest.json")
+    rec.append("s", 0.1, key="early")
+    rec.append("s", 0.2, key="replacement")
+    rec.append("s", 0.3, valid=False)
+    rec.close("complete")
+    timeline = tmp_path / "timeline.jsonl"
+    with timeline.open("ab") as out:
+        out.write(b'{"stream":"s","t":0.4')
+        out.flush()
+        reader.refresh()
+        assert len(reader.streams["s"]) == 4
+        assert reader.at("s", 0.05) is None
+        assert reader.at("s", 0.1)["key"] == "early"
+        assert reader.at("s", 0.2)["key"] == "replacement"
+        assert reader.at("s", 0.35) is None
+        out.write(b"}\n")
+    reader.refresh().refresh()
+    assert len(reader.streams["s"]) == 5 and reader.at("s", 0.4) == {"t": 0.4}
+    assert reader.at("s", 2) is None
+    assert reader.manifest["status"] == "complete"
+    write_json(tmp_path / "manifest.json", {"schema": 999})
+    with pytest.raises(ValueError, match="版本"):
+        Recording(tmp_path)
+
+
+def test_truth_interpolation_gaps_angles_and_cross_track_toggle(tmp_path):
+    rec = _recorder(tmp_path)
+    for t, x, yaw in [(0, 0, 179), (0.02, 2, -179), (0.2, 3, 0)]:
+        rec.append("truth", t, pose=[x, 0.5, 1, 0, 0, np.deg2rad(yaw)])
+        rec.append("reference", t, pose=[x, 0, 1, 0, 0, 0], waypoint=1)
+    for t in (0.01, 0.1, 0.3):
+        rec.append("raw", t, pose=[0.915, 0.5315, 0.94, 0, 0, np.pi])
+    rec.append("raw", 0.2, valid=False)
+    rec.close("complete")
+    r = Recording(tmp_path)
+    assert truth_xy(r, 0.01) == pytest.approx([1, 0.5])
+    assert truth_xy(r, 0.1) is None and truth_xy(r, 0.3) is None and truth_xy(r, -0.01) is None
+    curves = series(r)
+    assert curves["local_xy"][0][1] == pytest.approx(0)
+    assert curves["raw_yaw"][0][1] == pytest.approx(0)
+    assert all(e is None for _, e in curves["raw_xy"][1:])
+    original = evaluate(r)
+    assert original["errors"]["ekf"]["xy_m"] is None and "cross_track" not in original
+    r.manifest["experiment"]["metrics"] = ["cross_track"]
+    assert evaluate(r)["cross_track"] == {"samples": 3, "p95_m": 0.5}
+    assert evaluate(Recording(tmp_path)) == original
+    export(r, tmp_path / "data")
+    assert json.loads((tmp_path / "data/metrics.json").read_text()) == evaluate(r)
+    assert all(
+        (tmp_path / "data" / name).is_file() for name in ("series.csv", "trajectories.csv", "events.csv")
+    )
+
+
+def test_time_and_progress_alignment_respects_return_and_bounds(tmp_path):
+    for name, speed in [("A", 1), ("B", 2)]:
+        rec = _recorder(tmp_path / name)
+        for leg, t in [(1, 1), (2, 4)]:
+            for p in [0, 0.25, 0.75, 1]:
+                rec.append("reference", speed * (t + p), waypoint=leg, progress=p)
+                rec.append("truth", speed * (t + p))
+        rec.close("complete")
+    a, b = Recording(tmp_path / "A"), Recording(tmp_path / "B")
+    assert aligned_time(a, b, 1.25) is None
+    assert aligned_time(a, b, 4.25) == 4.25
+    assert aligned_time(a, b, 4.25, True) == 8.5
+    assert aligned_time(a, b, 1.75, True) == 3.5
+    a.streams["reference"][1]["progress"] = 0.5
+    assert aligned_time(a, b, 1.25, True) == 3
+    a.manifest["scene"]["waypoints"][1]["x"] = -13
+    assert aligned_time(a, b, 4.25, True) is None
+
+
+def test_sub_resolution_repeat_spread_and_unmatched_route():
+    rows = [
+        {
+            "endpoint_xy_m": end,
+            "xy_budget_m": 0.005,
+            "hold_peak_xy_m": peak,
+            "hold_peak_yaw_deg": yaw,
+            "angle_budget_deg": 0.11,
+        }
+        for end, peak, yaw in (
+            (0.2, 0.005, 0.005),
+            (0.196, 0.003, 0.006),
+            (0.188, 0.03, 0.008),
+            (0.02, 0.1, 0.8),
+            (0.04, 0.2, 0.9),
+        )
+    ]
+    _verdict(rows, ["a", "a", "b", "c", "d"], [1, 1, 1, 1, 2])
+    assert rows[2]["discrimination_m"] == pytest.approx(0.014)
+    assert rows[2]["judgement"] == "无法判定"
+    assert rows[2]["hold_xy_judgement"] == "悬停峰值位移增大"
+    assert rows[2]["hold_yaw_judgement"] == "无法判定"
+    assert rows[3]["judgement"] == "终点误差减小" and rows[4]["judgement"] == "无法判定"
+
+
+def test_batch_resume_requires_unchanged_plan_and_completed_cases(tmp_path):
+    plan = tmp_path / "plan.yaml"
+    cases = {
+        "defaults": {
+            "camera": "standard",
+            "experiment": {"sample": {"hold_s": 0.01, "pose": [0, 0, 1.5, 0, 0, 0]}},
+        },
+        "cases": [{"name": "first"}, {"name": "second"}],
+    }
+    plan.write_text(yaml.safe_dump(cases))
+    output = tmp_path / "batch"
+    assert _batch(plan, output) == 0
+    manifest = output / "first/manifest.json"
+    before = manifest.read_bytes()
+    assert _batch(plan, output, True) == 0 and manifest.read_bytes() == before
+    cases["defaults"]["seed"] = 123
+    plan.write_text(yaml.safe_dump(cases))
+    with pytest.raises(ValueError, match="计划"):
+        _batch(plan, output, True)
+    del cases["defaults"]["seed"]
+    plan.write_text(yaml.safe_dump(cases))
+    write_json(manifest, {"status": "cancelled"})
+    with pytest.raises(ValueError, match="未完成"):
+        _batch(plan, output, True)
+
+
+def test_clean_process_offline_core_without_private_inputs(tmp_path):
+    """No sourced overlays, display, user profiles, live services or aircraft data."""
+    code = """
+import sys
+from visual_simulation.__main__ import main
+from visual_simulation.recording import Recording
+from visual_simulation.metrics import evaluate
+from pathlib import Path
+import json
+base = Path(sys.argv[1])
+folder = base/'sample'
+assert main(['run', '--camera', 'standard', '--scene', 'broken', '--output', str(folder)]) == 0
+assert main(['replay', '--record', str(folder), '--output', str(base/'observations.jsonl')]) == 0
+assert main(['export', '--record', str(folder), '--output', str(base/'export')]) == 0
+assert main(['variants','--seed','5','6','--output',str(base/'variants')]) == 0
+r = Recording(folder)
+assert r.manifest['assets'] == {}
+assert json.loads((base/'export/metrics.json').read_text()) == evaluate(r)
+assert not set(sys.modules).intersection({'rclpy','pymavlink','PySide6','matplotlib','av','correction_service'})
+"""
+    subprocess.run(
+        [sys.executable, "-c", code, str(tmp_path)],
+        check=True,
+        cwd=ROOT,
+        env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "HOME": str(tmp_path)},
+    )
+    assert (tmp_path / "observations.jsonl").stat().st_size > 0
+    assert (
+        load_scene(tmp_path / "variants/5.yaml")["lines"] != load_scene(tmp_path / "variants/6.yaml")["lines"]
+    )

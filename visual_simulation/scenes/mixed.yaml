@@ -1,0 +1,20 @@
+# Synthetic, NOT a survey. Change the tape ends independently of Tag positions.
+version: 1
+name: mixed
+ground_z: 0.0
+background: {color: [201, 218, 221]}
+waypoints:
+  - {x: 0.0, y: 0.0, z: 1.5, yaw_deg: 0, tag_id: 0, continue_window: false}
+  - {x: 5.06, y: 0.0, z: 1.5, yaw_deg: 0, tag_id: 1, continue_window: true}
+  - {x: 13.22, y: 0.0, z: 1.5, yaw_deg: 0, tag_id: 2, continue_window: true}
+  - {x: 5.06, y: 0.0, z: 1.5, yaw_deg: 0, tag_id: 1, continue_window: false}
+  - {x: 0.0, y: 0.0, z: 1.5, yaw_deg: 0, tag_id: 0, continue_window: true}
+tags:
+  - {id: 0, x: 0.0, y: 0.0, size: 0.15, yaw_deg: 0, family: tag36h11}
+  - {id: 1, x: 5.06, y: 0.0, size: 0.15, yaw_deg: 0, family: tag36h11}
+  - {id: 2, x: 13.22, y: 0.0, size: 0.15, yaw_deg: 0, family: tag36h11}
+lines:
+  - {start: [0.22, 0.0], end: [4.86, 0.0], width: 0.015}
+  - {segment: 1, start: 0.21, end: 6.81, width: 0.015, bend: 0.02}
+occluders:
+  - {points: [[7.1,-0.08],[7.26,-0.07],[7.28,0.09],[7.12,0.08]], color: [192,209,211]}

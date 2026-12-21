@@ -1,0 +1,22 @@
+# Editable field. The survey recipe and uncertainty are in ../field/README.md.
+version: 1
+name: field
+ground_z: 0.0
+background:
+  texture: ../local/field/clean.png
+  bounds: [-0.90, -1.10, 14.10, 1.10]
+  color: [174, 170, 169]
+waypoints:
+  - {x: 0.0, y: 0.0, z: 1.5, yaw_deg: 0, tag_id: 0, continue_window: false}
+  - {x: 5.06, y: 0.0, z: 1.5, yaw_deg: 0, tag_id: 1, continue_window: true}
+  - {x: 13.22, y: 0.0, z: 1.5, yaw_deg: 0, tag_id: 2, continue_window: true}
+  - {x: 5.06, y: 0.0, z: 1.5, yaw_deg: 0, tag_id: 1, continue_window: false}
+  - {x: 0.0, y: 0.0, z: 1.5, yaw_deg: 0, tag_id: 0, continue_window: true}
+tags:
+  - {id: 0, x: 0.0, y: 0.0, size: 0.15, yaw_deg: 0, family: tag36h11, texture: ../local/field/tag0.png, texture_id: 0, texture_family: tag36h11, border_cells: 2}
+  - {id: 1, x: 5.06, y: 0.0, size: 0.15, yaw_deg: 0, family: tag36h11, texture: ../local/field/tag1.png, texture_id: 1, texture_family: tag36h11, border_cells: 2}
+  - {id: 2, x: 13.22, y: 0.0, size: 0.15, yaw_deg: 0, family: tag36h11, texture: ../local/field/tag2.png, texture_id: 2, texture_family: tag36h11, border_cells: 2}
+lines:
+  - {start: [0.157, 0.003], end: [4.89, 0.010], width: 0.015, bend: 0.003}
+  - {start: [5.202, 0.009], end: [10.92, 0.009], width: 0.015, bend: 0.005}
+occluders: []

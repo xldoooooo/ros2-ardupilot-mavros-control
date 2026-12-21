@@ -1,0 +1,3 @@
+# Use every Tag waypoint and its continue_window flag.
+correction: multi
+odin: {bias: [0, 0.20, 0]}

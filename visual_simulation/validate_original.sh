@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# Rebuild an unmodified checkout without the platform or its artifacts.
+# The original straight SITL regression runs in its own loopback-only namespace.
+set -eo pipefail
+cd "$(dirname "$0")/.."
+project="$PWD"
+ap="${ARDUPILOT_ROOT:-$project/../ardupilot}"
+mkdir -p visual_simulation/local
+work="$(mktemp -d "$project/visual_simulation/local/original-XXXXXXXX")"
+echo "$work"
+mkdir -p "$work"/{home,standalone,ardupilot/ArduCopter,ardupilot/Tools,ardupilot/build/sitl/bin}
+git rev-parse HEAD > "$work/commit"
+git archive HEAD src ground_station_core config/aircraft/simulation project_configuration.py \
+    video_service scripts tests/build_native.sh tests/flight/sitl_avoidance_scenarios.py requirements-gui.txt |
+    tar -xf - -C "$work/standalone"
+cp -a "$ap/Tools/autotest" "$work/ardupilot/Tools/"
+cp "$ap/build/sitl/bin/arducopter" "$work/ardupilot/build/sitl/bin/"
+ln -s "$project/.venv" "$work/standalone/.venv"
+cd "$work/standalone"
+# No inherited AMENT, CMake, Python or site-specific airframe overlays.
+clean=(env -i HOME="$work/home" USER="$USER" LANG=C.UTF-8 PATH=/usr/local/bin:/usr/bin:/bin)
+"${clean[@]}" bash tests/build_native.sh --packages onboard_control guided_sim | tee "$work/build.log"
+"${clean[@]}" PATH="$PWD/.venv/bin:/usr/local/bin:/usr/bin:/bin" \
+    ROS_DOMAIN_ID=231 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST SITL_RITW_TERMINAL=/bin/bash \
+    LIBGL_ALWAYS_SOFTWARE=1 GROUND_STATION_SIM_VEHICLE="$work/ardupilot/Tools/autotest/sim_vehicle.py" \
+    unshare --map-root-user --net --ipc --mount --pid --fork --kill-child --mount-proc -- bash -ec '
+    ip link set lo up
+    mount -t tmpfs -o mode=1777 tmpfs /dev/shm
+    mount -t tmpfs -o mode=1777 tmpfs /tmp
+    ip -br address
+    test -z "$(ip route)" && test "$(ip -o link show | wc -l)" = 1 || exit 2
+    source /opt/ros/jazzy/setup.bash
+    source install/local_setup.bash
+    .venv/bin/python -c "import importlib.util as u; assert u.find_spec(\"visual_simulation\") is None; import guided_interfaces; print(guided_interfaces.__path__)"
+    # Keep a parent for Xvfb, whose ready signal is suppressed when its parent is PID 1.
+    xvfb-run -a .venv/bin/python -u tests/flight/sitl_avoidance_scenarios.py --scenario straight --output "$HOME/straight.json"
+    test -s "$HOME/straight.json"
+' | tee "$work/straight.log"

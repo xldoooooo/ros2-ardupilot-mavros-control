@@ -1,0 +1,66 @@
+# Expected failures are successful experiments only if the recorded evidence matches.
+defaults: {mode: sitl, camera: refresh, scene: standard, seed: 42}
+cases:
+  - name: occluded
+    experiment: &timeout {correction: single, fault: timeout, odin: {bias: [0, 0.20, 0]}}
+    replace:
+      occluders:
+        - {points: [[-0.2,-0.2],[0.2,-0.2],[0.2,0.2],[-0.2,0.2]], color: [200,200,200]}
+    expect: failed
+    reason: 未识别到预期 Tag 0
+    check: {seen: [], accepted: 0, applied: 0, released: 1}
+  - name: wrong-id
+    experiment: *timeout
+    replace:
+      tags: [{id: 3, x: 0, y: 0, size: 0.15}]
+      configured_tags: [{id: 0, x: 0, y: 0, size: 0.15}]
+    expect: failed
+    reason: 未识别到预期 Tag 0
+    check: {seen: [3], accepted: 0, applied: 0, released: 1}
+  - name: duplicate
+    experiment: multi
+    replace:
+      waypoints:
+        - {x: 0, y: 0, z: 1.5, tag_id: 0}
+        - {x: 3, y: 0, z: 1.5, tag_id: 1, continue_window: true}
+        - {x: 0, y: 0, z: 1.5, tag_id: 0, continue_window: true}
+    expect: failed
+    reason: 沿用窗口
+    check: {jobs: 0, applied: 0, waypoints: 0}
+  - name: delayed-sample
+    experiment: {correction: single, fault: delay_raw, odin: {bias: [0, 0.20, 0]}}
+    check: &success {applied: 1, matched: 1, fused: 1, released: 1, waypoints: 5}
+  - name: slow-fusion
+    experiment: {correction: single, fault: slow_fusion, odin: {bias: [0, 0.36, 12]}}
+    check: *success
+  - name: cancel
+    experiment: {correction: single, fault: cancel}
+    expect: failed
+    reason: 悬停命令
+    check: {outcomes: [stopped_before_commit], applied: 0, released: 1}
+  - name: late-result
+    experiment: {correction: single, fault: late_result, odin: {bias: [0, 0.20, 0]}}
+    expect: failed
+    reason: 悬停命令
+    check: {outcomes: [application_rejected], applied: 0, released: 1}
+  - name: restart
+    experiment: {correction: single, fault: restart}
+    expect: failed
+    # The original worker may publish its shutdown result before ownership times out.
+    reason: [资源未完整释放, 独占服务掉线]
+    check: {instances: 2, applied: 0, fused: 0, waypoints: 0}
+  - name: session
+    experiment: {correction: single, fault: session_after, odin: {bias: [0, 0.20, 0]}}
+    expect: failed
+    reason: 原始Odin位姿/速度无效或超时
+    check: {sessions: 2, applied: 1, fused: 0, waypoints: 0}
+  - name: unsynchronized
+    experiment: {correction: single, video: {clock_offset_s: 0.35}}
+    expect: failed
+    reason: 最大时长
+    check: {seen: [0], accepted: 0, applied: 0, released: 1}
+  - name: timeout
+    experiment: {correction: single, video: {drop: 1.0}}
+    expect: failed
+    reason: 未在时限内收到实际图像
+    check: {seen: [], accepted: 0, applied: 0, released: 1}

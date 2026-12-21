@@ -1,0 +1,39 @@
+# Manual landmarks in source pixel centres. Only line1 is rotated 180° before sampling.
+# tag_frames lists Tag 0, 1, 2. axes run along nearby floor joints toward +X.
+# tape lists T0 start, T1 approach end and T1 departure start.
+# floor rows specify frame number and two consecutive tile joints along the centre strip.
+# terminal is the actual tip of the tape, not the outer edge of an interlocking tooth.
+sources:
+  line1: d18f64eb4ccff4d97e3fa5d5faaee3447d5bd9e1dc44bd41431139fc8c7aa804
+  line2: 25626213d74cca7cde56a966a7111e40a119d53abc9dd6e06fcd1ddc2c8cb206
+  flight: 78e58c72f8728371c4b082ba6dd74601c87319748ea33f3f769e877659a535a7
+  frames: 7c1069640c083270d6cb762fcd1a183ab10f78a3873144c6da760b0050a11387
+views:
+  - label: line1
+    source: line1
+    tag_frames: [424, 288, 36]
+    axes: [[258, 780, 248, 30], [197, 1250, 161, 20], [246, 1210, 180, 0]]
+    tape: [[409, 476], [342, 815], [332, 486]]
+    terminal: [367, 1183]
+    floor: [[98, 772, 132], [80, 687, 40], [50, 867, 223], [36, 1169, 510]]
+  - label: line2
+    source: line2
+    tag_frames: [0, 298, 624]
+    axes: [[256, 840, 246, 0], [223, 1250, 166, 15], [333, 1150, 292, 15]]
+    tape: [[384, 588], [357, 812], [344, 496]]
+    terminal: [355, 1148]
+    floor: [[560, 740, 98], [590, 897, 259], [610, 783, 133], [624, 1082, 450]]
+  - label: flight out
+    source: flight
+    tag_frames: [1100, 1915, 3010]
+    axes: [[824, 780, 820, 40], [812, 1110, 805, 30], [926, 1120, 921, 30]]
+    tape: [[966, 505], [941, 754], [940, 484]]
+    terminal: [985, 1052]
+    floor: [[2775, 725, 216], [2850, 614, 107], [2950, 682, 186], [3010, 957, 460]]
+  - label: flight return
+    source: flight
+    tag_frames: [5300, 4370, 3290]
+    axes: [[866, 830, 859, 30], [850, 1110, 841, 30], [918, 1150, 913, 30]]
+    tape: [[1003, 573], [973, 759], [972, 492]]
+    terminal: [976, 1048]
+    floor: [[3540, 711, 210], [3465, 602, 103], [3365, 651, 151], [3290, 945, 429]]

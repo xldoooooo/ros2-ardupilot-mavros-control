@@ -1,0 +1,12 @@
+# On the same profile change only lines to [] or [[0, 13]] for controls.
+version: 1
+name: broken
+ground_z: 0.0
+background: {color: [218, 218, 218]}
+waypoints:
+  - {x: 0.0, y: 0.0, z: 1.5, yaw_deg: 0}
+  - {x: 13.0, y: 0.0, z: 1.5, yaw_deg: 0}
+  - {x: 0.0, y: 0.0, z: 1.5, yaw_deg: 0}
+lines: [[0.4, 1.2], [4.0, 4.15], [7.2, 11.6]]
+tags: []
+occluders: []

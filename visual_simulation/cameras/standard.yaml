@@ -1,0 +1,8 @@
+# Ideal test lens, optical centre coincident with the FCU.
+name: standard
+width: 640
+height: 480
+K: [[640.0, 0, 319.5], [0, 640.0, 239.5], [0, 0, 1]]
+D: [0, 0, 0, 0, 0]
+T_fcu_camera: [[0,-1,0,0], [-1,0,0,0], [0,0,-1,0], [0,0,0,1]]
+source: {status: synthetic}

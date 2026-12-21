@@ -1,0 +1,88 @@
+# 下视视觉仿真与闭环评测
+
+在开发机编辑平面地面、预览虚拟相机，选用已知轨迹或本机 ArduPilot SITL 生成记录。闭环使用现有直线航点、MAVROS、机载 PD+DOB、生产 extnav 桥和 Tag 校准服务。黑线只参与成像、标注和场景对照。平台没有巡线算法或新增航点策略。
+
+**最快的入口**是在仓库根目录运行工作台。选择 `broken` 看三段胶带，或选 `standard` 检查 Tag 方向。预览、编辑、历史回放均可离线进行。
+
+```bash
+.venv/bin/python -m visual_simulation workbench --scene standard --camera refresh
+```
+
+[工作台操作](workbench/README.md) · [几何与相机](geometry.md) · [现场素材和重建](field/README.md) · [时间、坐标与算法接入](contract.md) · [实测、对照图与局限](validation.md)
+
+## 按需安装
+
+- **仅核心**。本机为 Ubuntu 24.04、Python 3.12。使用系统 NumPy、PyYAML 和带 ArUco 的 OpenCV 4.6，可安装 `python3-venv python3-numpy python3-yaml python3-opencv`。仓库没有环境时用 `python3 -m venv --system-site-packages .venv`。核心不会导入 ROS、Qt、PyAV 或 MAVLink。
+- **界面、实拍视频与闭环**。沿用项目 [requirements-gui.txt](../requirements-gui.txt)，执行 `.venv/bin/python -m pip install -r requirements-gui.txt`。避免替换系统 OpenCV，以便与生产扩展共用 ABI。对照图另用 `python3-matplotlib fonts-noto-cjk`，缺少时仍导出 JSON 和 CSV。
+- **闭环构建**。按[开发机依赖](../docs/ground-station-deployment.md)准备 ROS 2 Jazzy、MAVROS、GeographicLib、colcon 及[校准服务的原生依赖](../correction_service/README.md)。安装 `util-linux iproute2`，确认当前主机允许创建用户、网络、挂载、IPC、PID 命名空间。ArduPilot 源码默认为同级 `../ardupilot`，可设 `ARDUPILOT_ROOT`。在该源码目录运行 `./waf configure --board sitl` 和 `./waf copter`。无需地面站、媒体服务或设备连接。
+- **三维观察**。可选 ROS Jazzy RViz2、`tf2_ros` 和 `visualization_msgs`，只读取记录，在独立图中发布 `visual_world` 下的两套机体 TF 和 Marker。缺少显示会话或 RViz2 时可继续用二维视图。原轻量入口的隔离复验另需 `xvfb xauth`。
+
+## 无窗口样例
+
+命令中的输出目录应为新目录。`run` 不指定输出时打印自动生成的记录路径。`sample` 按真值轨迹产生图像、模拟 Odin、未修正本地坐标和参考，EKF、校准和控制结果留空。
+
+```bash
+v=visual_simulation
+d=$v/local/demo
+.venv/bin/python -m visual_simulation batch "$v/experiments/offline.yaml" --output "$d"
+.venv/bin/python -m visual_simulation replay --record "$d/broken" --output "$d/brightness.jsonl"
+.venv/bin/python -m visual_simulation metrics --record "$d/broken"
+.venv/bin/python -m visual_simulation export --record "$d/broken" --output "$d/export"
+.venv/bin/python -m visual_simulation variants --scene broken --coverage 0.55 --length 0.1 2 --gap 0.1 1 --seed 7 8 9 --output "$d/variants"
+.venv/bin/python -m visual_simulation workbench --record "$d/broken"
+```
+
+[公开计划](experiments/offline.yaml)用同样的 13 m 往返、种子和偏差对比三段、空线、连续线，再演示周期漂移、可选指标、两种镜头和仅算法侧焦距不同的情形。`--scene`、`--camera`、`--experiment` 均接受内置名或 YAML 文件。场景和标定在记录中另存有效快照。使用 [example.py](example.py) 接入外部观测时，在「回放」菜单打开生成的结果文件。
+
+| 场景 | 布置 |
+| --- | --- |
+| [standard](scenes/standard.yaml) | 0、3、6 m 三码往返，航点依次开启 FIRST、NEXT、NEXT、FIRST、NEXT |
+| [broken](scenes/broken.yaml) | 13 m，仅有 [0.4, 1.2]、[4, 4.15]、[7.2, 11.6] m 三段，无遮码干扰 |
+| [tags](scenes/tags.yaml) | 纯 Tag，中心位于 0、5.06、13.22 m |
+| [mixed](scenes/mixed.yaml) | 同一长航线，含黑线、断口、弯曲和局部遮挡 |
+| [field](scenes/field.yaml)、[field-original](scenes/field-original.yaml) | 分层编辑和实拍原貌，先运行 `.venv/bin/python -m visual_simulation.field` |
+| [field-short-gap](scenes/field-short-gap.yaml) | 人工延长胶带得到 1.60 m 末端缺线，供对照录像估算的 2.30 m |
+
+## 本机隔离闭环
+
+`build_sitl.sh` 从指定提交提取原有依赖，调用项目构建入口并生成独立前缀。默认取 HEAD，构建成功后更新 `local/stack`。变更被测生产代码后重新构建。可用 `VISUAL_SIM_STACK` 指向已构建且源码与二进制一致的副本。运行期独立于测试脚本。
+
+```bash
+bash visual_simulation/build_sitl.sh
+v=visual_simulation
+d=$v/local/research
+.venv/bin/python -m visual_simulation run --mode sitl --scene standard --camera refresh --experiment single --seed 42 --output "$d/first"
+.venv/bin/python -m visual_simulation truth-study --record "$d/first" --output "$d/first/study.json"
+.venv/bin/python -m visual_simulation workbench --record "$d/first"
+.venv/bin/python -m visual_simulation rviz --record "$d/first"
+```
+
+每次启动一个新 SITL、空滑窗和新 Odin 会话。开飞前核实仅有回环、无默认路由、ROS domain 231 与 LOCALHOST、飞控进程和 TCP 5760 / 5762 两端、已连接 UDP、媒体及上位机通道、EKF 定位源、初始修正和安装角。核实 `simulation_calibration=false` 后才允许发出仿真指令。任一关键检查失败会结束本次仿真，不能回退到设备。Ctrl+C 或工作台「停止」会请求隔离进程收尾。原地面站的定时校准演示保持原样。
+
+```bash
+v=visual_simulation
+d=$v/local/research
+.venv/bin/python -m visual_simulation batch "$v/experiments/baselines.yaml" --output "$d/baselines"
+.venv/bin/python -m visual_simulation batch "$v/experiments/axes.yaml" --output "$d/axes"
+.venv/bin/python -m visual_simulation batch "$v/experiments/faults.yaml" --output "$d/faults"
+.venv/bin/python -m visual_simulation.field
+.venv/bin/python -m visual_simulation batch "$v/experiments/routes.yaml" --output "$d/routes"
+.venv/bin/python -m visual_simulation compare "$d"/baselines/{straight,single,multi,zero} --output "$d/accuracy"
+.venv/bin/python -m visual_simulation compare "$d"/baselines/{hold,single,shoved,shoved-hold} --output "$d/response"
+```
+
+- [基线](experiments/baselines.yaml)含零偏、横向和沿向偏差、正负航向、组合、重复保持及独立侧向受力。[轴向](experiments/axes.yaml)另有原地转向、升高、错误表值、不同首点和慢融合。[故障](experiments/faults.yaml)按实际终态、拒绝原因与指定证据判定。`status=failed` 与 `passed=true` 同时出现表示观测到预期保护。
+- [航线](experiments/routes.yaml)覆盖长缺线、重获、全程无黑线、真实纹理成败及[复合扰动](experiments/stress.yaml)。批处理逐项写入 `batch.json`。续跑时使用原计划、相同 `--output` 和 `--resume`。保留所有原记录，若中断的子目录仍在，先另存它再续跑。
+- `compare` 以首条记录为参照。用同一命令纳入全部重复记录才能计入其波动。数值、图表和完整阶段指标见 `comparison.csv`、`comparison.json` 和 PNG。实验保存原始时间戳、输出、事件、配置、哈希和 `manifest.json` 中的 `reproduce` 命令。本地原片、纹理、构建和记录均不提交。
+
+## 维护和验证
+
+[场景与投影](camera.py)、[传感器](sensors.py)、[记录](recording.py)、[指标](metrics.py)可独立使用。硬件适配在 [sitl](sitl/)，展示在 [workbench](workbench/)，[扩展示例](extensions.py)可单独开启。回归使用项目入口，飞行研究用上面的实验命令。
+
+```bash
+bash tests/run.sh --group visual_simulation
+bash tests/run.sh --files visual_simulation/sitl/mission.py correction_service/correction_service/node.py tests/impact.py
+bash visual_simulation/validate_original.sh
+```
+
+最后一条从当前提交只取原链路所需文件，在新目录构建并用原直线脚本运行，保留构建和运行证据。以上结果只适用于本机仿真。

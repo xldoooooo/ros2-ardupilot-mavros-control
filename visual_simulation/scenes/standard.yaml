@@ -1,0 +1,19 @@
+# Synthetic three-Tag baseline. FIRST, NEXT, NEXT, then reopen and continue.
+version: 1
+name: standard
+ground_z: 0.0
+background: {color: [215, 220, 224]}
+waypoints:
+  - {x: 0.0, y: 0.0, z: 1.5, yaw_deg: 0, tag_id: 0, continue_window: false}
+  - {x: 3.0, y: 0.0, z: 1.5, yaw_deg: 0, tag_id: 1, continue_window: true}
+  - {x: 6.0, y: 0.0, z: 1.5, yaw_deg: 0, tag_id: 2, continue_window: true}
+  - {x: 3.0, y: 0.0, z: 1.5, yaw_deg: 0, tag_id: 1, continue_window: false}
+  - {x: 0.0, y: 0.0, z: 1.5, yaw_deg: 0, tag_id: 0, continue_window: true}
+tags:
+  - {id: 0, x: 0.0, y: 0.0, size: 0.15, yaw_deg: 0, family: tag36h11}
+  - {id: 1, x: 3.0, y: 0.0, size: 0.15, yaw_deg: 0, family: tag36h11}
+  - {id: 2, x: 6.0, y: 0.0, size: 0.15, yaw_deg: 0, family: tag36h11}
+lines:
+  - {segment: 0, start: 0.2, end: 2.8, width: 0.015}
+  - {segment: 1, start: 0.2, end: 1.6, width: 0.015}
+occluders: []

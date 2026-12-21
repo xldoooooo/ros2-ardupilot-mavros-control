@@ -122,6 +122,9 @@ site/
 # Large video captures are local artifacts and must not enter Git history
 *.mp4
 
+# Local visual simulation reconstructions, cameras, runs and exports.
+/visual_simulation/local/
+
 # MediaMTX is installed per architecture under /usr/local/bin, never bundled in Git.
 /video_service/bin/
 /video-service/bin/

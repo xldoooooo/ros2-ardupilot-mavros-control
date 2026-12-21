@@ -7,6 +7,7 @@
 
 | 任务 | 先读哪里 | 跨模块边界与说明 |
 | --- | --- | --- |
+| 下视视觉仿真、Tag 闭环实验与回放 | [平台说明](../visual_simulation/README.md)、[科研入口](../visual_simulation/__main__.py) | 场景和相机在 `scene.py`、`camera.py`，观测与评价在 `sensors.py`、`metrics.py`，实拍重建、交互与本机隔离飞行分别在 `field/`、`workbench/`、`sitl/`。生产节点不依赖此目录 |
 | 地面站显示、刷新、窗口 | [qt_ui](../ground_station_core/qt_ui/)、[models.py](../ground_station_core/models.py) | `main_window.py` 组合各面板，`state.py` 投影状态；业务数据继续查 [ros_controller.py](../ground_station_core/ros_controller.py)，媒体查独立服务 |
 | 命令、权限、飞控状态 | [ros_controller.py](../ground_station_core/ros_controller.py)、[onboard_control_node.cpp](../src/onboard_control/src/onboard_control_node.cpp) | 地面站为薄客户端；机载是唯一飞控权威与姿态 setpoint 输出源；协议在 [guided_interfaces](../src/guided_interfaces/) |
 | 航点、坐标、参考及跟踪 | [waypoint_io.py](../ground_station_core/waypoint_io.py)、[机载源码](../src/onboard_control/src/)中的 navigation_frame、reference_generator、dob_controller、avoidance_execution | [坐标约定](odom-map.md)；区分任务 odom/map 与 FCU local、参考限额与实测运动；接口变更检查地面、机载、仿真与桥 |

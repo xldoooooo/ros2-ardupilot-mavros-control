@@ -12,6 +12,10 @@ from tests import run
 @pytest.mark.parametrize(
     ("path", "expected"),
     [
+        ("visual_simulation/scene.py", {"visual_simulation"}),
+        ("visual_simulation/sitl/mission.py", {"visual_simulation"}),
+        ("visual_simulation/scenes/broken.yaml", {"visual_simulation"}),
+        ("visual_simulation/workbench/up.svg", {"visual_simulation"}),
         ("video_service/camera_app/controller.py", {"video"}),
         ("correction_service/correction_service/window.py", {"correction"}),
         ("src/correction_native/src/odometry.cpp", {"correction"}),

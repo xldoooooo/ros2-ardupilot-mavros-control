@@ -1,0 +1,298 @@
+"""Owned processes and a second local telemetry link for SITL-only evidence."""
+
+from __future__ import annotations
+
+import math
+import queue
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+from ..recording import ROOT, sha256
+from .isolation import FCU_URL, check_namespace, workspace
+from .parameters import HOME, REQUIRED, fcu_parameters
+
+
+class Stack:
+    """Only terminate processes created by this experiment; never stop existing services."""
+
+    def __init__(self, rec, ardupilot):
+        self.rec = rec
+        self.ap = Path(ardupilot)
+        self.ws = workspace()
+        self.config = rec.path / "config"
+        self.logs = rec.path / "logs"
+        self.logs.mkdir()
+        self.fdm = rec.path / "sitl"
+        self.fdm.mkdir()
+        self.processes = {}
+        self.commands = {}
+
+    def spawn(self, name, args, **kwargs):
+        """Capture exact command line, process identity and a separate log per component."""
+        command = list(map(str, args))
+        with (self.logs / f"{name}.log").open("ab") as log:
+            p = subprocess.Popen(
+                command,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL,
+                start_new_session=True,
+                **kwargs,
+            )
+        self.processes[name] = p
+        self.commands[name] = {"command": command, "pid": p.pid, "sha256": sha256(command[0])}
+        return p
+
+    def start_simulator(self):
+        """Request ArduPilot's built-in ride-along state on an unused slave channel."""
+        check_namespace()
+        channel, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+        with peer:
+            # Buffer the short burst while discovery loads the first ROS type support.
+            peer.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 2 * 1024 * 1024)
+            self.spawn(
+                "tap",
+                [sys.executable, "-m", "visual_simulation.sitl.tap", peer.fileno()],
+                pass_fds=(peer.fileno(),),
+                cwd=ROOT,
+            )
+        defaults = self.ap / "Tools/autotest/default_params/copter.parm"
+        revision = self.ws / "revision"
+        self.rec.update(
+            stack={
+                "revision": revision.read_text().strip() if revision.is_file() else None,
+                "node_sha256": sha256(self.ws / "correction_service/correction_service/node.py"),
+                "defaults_sha256": sha256(defaults),
+            }
+        )
+        self.spawn(
+            "sitl",
+            [
+                self.ap / "build/sitl/bin/arducopter",
+                "--model",
+                "+",
+                "--slave",
+                "1",
+                "--home=" + ",".join(map(str, HOME)),
+                "--speedup",
+                "1",
+                "--serial0=tcp:0:nowait",
+                "--defaults",
+                f"{defaults},{self.config / 'sitl.parm'}",
+            ],
+            cwd=self.fdm,
+        )
+        return channel
+
+    def start_ros(self):
+        """Reuse the production bridge, MAVROS and onboard node with fresh snapshots."""
+        suffix = ["--ros-args", "--params-file"]
+        extnav = self.ws / "build/test-extnav/install/extnav_bridge/lib/extnav_bridge"
+        self.spawn(
+            "extnav", [extnav / "extnav_to_vision_pose_native", *suffix, self.config / "odin_extrinsics.yaml"]
+        )
+        self.spawn(
+            "mavros",
+            [
+                "/opt/ros/jazzy/lib/mavros/mavros_node",
+                *suffix,
+                self.config / "apm_config.yaml",
+                "-p",
+                f"fcu_url:={FCU_URL}",
+                "-p",
+                "gcs_url:=''",
+            ],
+        )
+        self.spawn(
+            "onboard",
+            [
+                self.ws / "install/onboard_control/lib/onboard_control/onboard_control_node",
+                *suffix,
+                self.config / "control.yaml",
+                "-p",
+                "simulation_calibration:=false",
+            ],
+        )
+        if self.rec.manifest["experiment"]["correction"] != "off":
+            self.start_tag()
+
+    def start_tag(self):
+        self.spawn(
+            "tag",
+            [sys.executable, "-m", "visual_simulation.sitl.calibration", str(self.config / "correction")],
+            cwd=ROOT,
+        )
+
+    def check(self):
+        for name, process in self.processes.items():
+            if process.poll() is not None:
+                raise RuntimeError(f"{name} 已退出，详见 {self.logs / (name + '.log')}")
+
+    def stop(self, name):
+        p = self.processes.pop(name)
+        if p.poll() is not None:
+            return
+        p.send_signal(signal.SIGINT)
+        try:
+            p.wait(timeout=4)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait()
+            self.rec.event("cleanup", f"已结束未退出的仿真子进程 {name}")
+
+    def close(self):
+        # Stop SITL while the JSON pump still supplies its clock.
+        for name in list(reversed(self.processes)):
+            self.stop(name)
+
+
+class Telemetry:
+    """Observe SIM_STATE separately from truth and verify the local EKF parameters."""
+
+    def __init__(self, rec):
+        from pymavlink import mavutil
+
+        self.rec = rec
+        self.link = mavutil.mavlink_connection("tcp:127.0.0.1:5760", source_system=255)
+        self.parameters = {}
+        params = fcu_parameters(rec.manifest["experiment"])
+        self.required = {**REQUIRED, **{k: params[k] for k in ("VISO_POS_M_NSE", "VISO_YAW_M_NSE")}}
+        self.origin = None
+        self.heartbeat = False
+        self.prearm = False
+        self.sim_messages = 0
+        self.mav = self.link.mav
+        self.next_poll = 0.0
+        self.mavlink = mavutil.mavlink
+        self.error = None
+        self.stop = threading.Event()
+        self.requests = queue.SimpleQueue()
+        self.reader = threading.Thread(target=self._monitor, daemon=True)
+        self.reader.start()
+
+    def _monitor(self):
+        """Timestamp telemetry independently of the slower mission and GUI loops."""
+        try:
+            while not self.stop.is_set():
+                self.link.select(0.005)
+                self._service()
+                while not self.requests.empty():
+                    self._send_shove(*self.requests.get_nowait())
+        except Exception as exc:  # noqa: BLE001 - re-raised by the main mission loop.
+            self.error = exc
+
+    def close(self):
+        self.stop.set()
+        self.reader.join()
+        self.link.close()
+
+    def _service(self):
+        """Handle telemetry from the loopback-only link, including parameter readback."""
+        while (message := self.link.recv_match(blocking=False)) is not None:
+            kind = message.get_type()
+            if kind == "HEARTBEAT" and not self.heartbeat:
+                if (
+                    message.autopilot != self.mavlink.MAV_AUTOPILOT_ARDUPILOTMEGA
+                    or message.type != self.mavlink.MAV_TYPE_QUADROTOR
+                    or message.get_srcSystem() != 1
+                ):
+                    raise RuntimeError("SITL 心跳来源与本地 ArduCopter 不一致")
+                self.heartbeat = True
+                self.mav.command_long_send(
+                    1,
+                    1,
+                    self.mavlink.MAV_CMD_SET_MESSAGE_INTERVAL,
+                    0,
+                    self.mavlink.MAVLINK_MSG_ID_SIM_STATE,
+                    10000,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                )
+                self.mav.command_long_send(
+                    1,
+                    1,
+                    self.mavlink.MAV_CMD_SET_MESSAGE_INTERVAL,
+                    0,
+                    self.mavlink.MAVLINK_MSG_ID_SYS_STATUS,
+                    250000,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                )
+            elif kind == "SYS_STATUS":
+                self.prearm = bool(
+                    message.onboard_control_sensors_health
+                    & message.onboard_control_sensors_enabled
+                    & self.mavlink.MAV_SYS_STATUS_PREARM_CHECK
+                )
+            elif kind == "SIM_STATE":
+                # SIM_STATE has no source time. It may be assessed, never used to generate Odin.
+                now = time.time_ns()
+                self.sim_messages += 1
+                self.rec.append(
+                    "sim_state", self.rec.seconds(now), arrival_ns=now, sample_ns=None, **message.to_dict()
+                )
+            elif kind == "STATUSTEXT":
+                self.rec.event("fcu", str(message.text))
+            elif kind == "PARAM_VALUE":
+                self.parameters[message.param_id] = message.param_value
+                if message.param_id in ("SIM_SHOVE_Y", "SIM_SHOVE_TIME"):
+                    self.rec.event(
+                        "force_readback",
+                        "模拟器确认受力参数",
+                        parameter=message.param_id,
+                        value=message.param_value,
+                    )
+            elif kind == "GPS_GLOBAL_ORIGIN":
+                self.origin = [message.latitude, message.longitude, message.altitude]
+        if self.heartbeat and time.monotonic() >= self.next_poll:
+            self.next_poll = time.monotonic() + 1.0
+            for name in self.required.keys() - self.parameters.keys():
+                self.mav.param_request_read_send(1, 1, name.encode(), -1)
+            if self.origin is None:
+                # GPS is disabled. Set precisely the SITL home rather than the site origin.
+                lat, lon, alt, _ = HOME
+                self.mav.system_time_send(time.time_ns() // 1000, 0)
+                self.mav.set_gps_global_origin_send(1, round(lat * 1e7), round(lon * 1e7), round(alt * 1000))
+                self.mav.command_long_send(
+                    1,
+                    1,
+                    self.mavlink.MAV_CMD_REQUEST_MESSAGE,
+                    0,
+                    self.mavlink.MAVLINK_MSG_ID_GPS_GLOBAL_ORIGIN,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                )
+
+    def ready(self):
+        if not self.origin or not self.sim_messages or not self.parameters.keys() >= self.required.keys():
+            return False
+        if self.origin != [round(HOME[0] * 1e7), round(HOME[1] * 1e7), round(HOME[2] * 1000)]:
+            raise RuntimeError(f"EKF 原点与仿真 Home 不符 {self.origin}")
+        for key, expected in self.required.items():
+            if not math.isclose(self.parameters[key], expected, rel_tol=1e-6):
+                raise RuntimeError(f"{key} 期望 {expected}，读回 {self.parameters[key]}")
+        return True
+
+    def shove(self, left, duration):
+        """Apply a physical FRD-frame SITL acceleration, independent of Odin."""
+        self.requests.put((left, duration))
+
+    def _send_shove(self, left, duration):
+        for key, value in ((b"SIM_SHOVE_Y", -left), (b"SIM_SHOVE_TIME", round(duration * 1000))):
+            self.mav.param_set_send(1, 1, key, value, self.mavlink.MAV_PARAM_TYPE_REAL32)
+        self.rec.event("shove", "SITL 机体左向加速度", acceleration_m_s2=left, duration_s=duration)

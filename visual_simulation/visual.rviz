@@ -1,0 +1,54 @@
+Panels:
+  - Class: rviz_common/Displays
+    Name: Displays
+    Property Tree Widget:
+      Expanded: [/Experiment1]
+Visualization Manager:
+  Class: ""
+  Displays:
+    - Class: rviz_default_plugins/Grid
+      Enabled: true
+      Name: Metres
+      Cell Size: 1
+      Alpha: 0.38
+      Color: 120; 141; 161
+      Reference Frame: <Fixed Frame>
+      Plane: XY
+      Value: true
+    - Class: rviz_default_plugins/MarkerArray
+      Enabled: true
+      Name: Experiment
+      Topic:
+        Depth: 1
+        Durability Policy: Transient Local
+        History Policy: Keep Last
+        Reliability Policy: Reliable
+        Value: /visual_simulation/markers
+      Value: true
+  Global Options:
+    Background Color: 235; 240; 245
+    Fixed Frame: visual_world
+    Frame Rate: 30
+  Enabled: true
+  Name: root
+  Tools:
+    - Class: rviz_default_plugins/Interact
+    - Class: rviz_default_plugins/MoveCamera
+    - Class: rviz_default_plugins/Select
+    - Class: rviz_default_plugins/FocusCamera
+    - Class: rviz_default_plugins/Measure
+  Value: true
+  Views:
+    Current:
+      Class: rviz_default_plugins/Orbit
+      Name: Current View
+      Near Clip Distance: 0.01
+      Pitch: 0.60
+      Target Frame: <Fixed Frame>
+      Yaw: 5.15
+    Saved: ~
+Window Geometry:
+  Width: 1280
+  Height: 800
+  X: 0
+  Y: 0

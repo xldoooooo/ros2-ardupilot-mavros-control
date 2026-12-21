@@ -189,6 +189,8 @@ class _Job:
 class CorrectionServiceNode(Node):
     """与飞控/视频生命周期解耦的服务端权威滑窗状态机。"""
 
+    # 硬件生命周期入口。离线子类可替换采集设备，仍走同一订阅、检测和应用事务。
+    camera_factory = CameraProcess
     # extnav 权威状态的可用接收年龄。
     EXTNAV_STATUS_MAX_AGE_S = 2.0
     # 自动 owner 每 2 秒续租，允许约 15 秒短暂通信中断。
@@ -1088,7 +1090,7 @@ class CorrectionServiceNode(Node):
     def _run_sampling_job(self, job: _Job) -> None:
         """拥有相机采样，冻结候选后先释放资源，再保存或调用 extnav。"""
         camera_log = job.journal.path.with_suffix(".camera.log")
-        camera = CameraProcess(
+        camera = self.camera_factory(
             # 校准只有一个采样节拍，由相机在解码前选帧；不叠加旧发布限频。
             replace(self.config.camera, publish_fps=self.config.detection.processing_rate_hz),
             self.config.lens_controls,

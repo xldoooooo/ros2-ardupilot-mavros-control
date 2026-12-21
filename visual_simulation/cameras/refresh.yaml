@@ -1,0 +1,21 @@
+# Development copy of UQ212 narrow intrinsics and the approximate mechanical mount.
+name: refresh
+width: 1920
+height: 1200
+K:
+  - [2259.150232686555, 0.0, 948.3535790818033]
+  - [0.0, 2259.4920794374293, 596.3627214345703]
+  - [0.0, 0.0, 1.0]
+D: [-0.5477167652984403, 0.4090910337589189, 0.00045505143305834856, 0.0016883956791355055, -0.273873050870248]
+T_fcu_camera:
+  - [0, -1, 0, 0.107]
+  - [-1, 0, 0, 0.0]
+  - [0, 0, -1, -0.015]
+  - [0, 0, 0, 1]
+source:
+  directory: config/aircraft/uav002/correction
+  intrinsics_sha256: 565a97cc938e323ad6d61b0ab886cf4040cad302d02702fb42230dfe841a81c1
+  extrinsics_sha256: 9c96831fb6087c4462d351b91ad087e385dcc4ab76e7dbdbedb55fb37e70ad1d
+  calibration: uq212_narrow_runs/20261102-171744-403936
+  rms_px: 0.8134706560164723
+  status: mechanical_mount_estimate_and_intrinsics_pending_independent_validation

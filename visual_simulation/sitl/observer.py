@@ -1,0 +1,374 @@
+"""Read-only ROS evidence. An application ACK never creates a fusion event."""
+
+from __future__ import annotations
+
+import json
+import math
+import time
+
+from geometry_msgs.msg import PoseStamped, TwistStamped
+from nav_msgs.msg import Odometry
+from rclpy.node import Node
+from rclpy.qos import qos_profile_sensor_data
+from std_msgs.msg import String
+
+from correction_interfaces.msg import (
+    CorrectionResult,
+    CorrectionStatus,
+    ExtnavCorrectionStatus,
+)
+from guided_interfaces.msg import CommandResult, ControlStatus, TrackingSample
+
+from ..coordinates import leg_progress, rpy
+from .feed import Feed
+
+
+def _vec(p):
+    return [p.x, p.y, p.z]
+
+
+def _rpy(q):
+    return rpy(q.x, q.y, q.z, q.w)
+
+
+def _stamp(m):
+    return m.header.stamp.sec * 1_000_000_000 + m.header.stamp.nanosec
+
+
+class Observer(Node):
+    """Keep status identity, frame observations and estimates on a shared axis."""
+
+    def __init__(self, rec):
+        super().__init__("visual_simulation")
+        self.rec = rec
+        self.feed = Feed(self, rec)
+        self.points = rec.manifest["scene"]["waypoints"]
+        self.extnav = self.tag = self.status = None
+        self.last_detail = self.last_stage = self.last_leg = None
+        self.leg_offset = 0
+        self.waypoint = -1
+        self.trigger = self.release = self.first_application = None
+        self.detections = set()
+        self.fused = set()
+        self.first_frame = set()
+        self.ekf_rows = self.bridge_rows = 0
+        for topic, stream in (
+            ("/mavros/local_position/pose", "ekf"),
+            ("/mavros/vision_pose/pose", "extnav"),
+            ("/extnav/pose_fcu", "aux_pose"),
+        ):
+            self.create_subscription(PoseStamped, topic, self._position(stream), qos_profile_sensor_data)
+        self.create_subscription(
+            Odometry,
+            "/odin1/odometry_highfreq_corrected",
+            self._position("corrected"),
+            qos_profile_sensor_data,
+        )
+        for topic, stream in (
+            ("/extnav/velocity_fcu", "aux_velocity"),
+            ("/mavros/local_position/velocity_local", "ekf_velocity"),
+        ):
+            self.create_subscription(TwistStamped, topic, self._velocity(stream), qos_profile_sensor_data)
+        for cls, topic, callback, qos in (
+            (ControlStatus, "/onboard_control/status", self._status, qos_profile_sensor_data),
+            (TrackingSample, "/onboard_control/tracking_sample", self._tracking, qos_profile_sensor_data),
+            (CommandResult, "/onboard_control/command_result", self._command, 50),
+            (ExtnavCorrectionStatus, "/extnav/correction_status", self._correction, 32),
+            (CorrectionStatus, "/correction_service/status", self._tag, 32),
+            (CorrectionResult, "/correction_service/result", self._result, 16),
+            (String, "/visual_simulation/observations", self._observation, 100),
+        ):
+            self.create_subscription(cls, topic, callback, qos)
+
+    def _position(self, stream):
+        def callback(m):
+            receipt = time.time_ns()
+            stamp = _stamp(m)
+            pose = m.pose.pose if stream == "corrected" else m.pose
+            if stamp <= 0 or stamp < self.rec.started_ns - 1_000_000_000:
+                self.rec.append(
+                    "unaligned", self.rec.seconds(receipt), kind=stream, stamp_ns=stamp, arrival_ns=receipt
+                )
+                return
+            fields = {}
+            if stream == "corrected":
+                fields.update(velocity=_vec(m.twist.twist.linear), gyro=_vec(m.twist.twist.angular))
+            self.rec.append(
+                stream,
+                self.rec.seconds(stamp),
+                stamp_ns=stamp,
+                arrival_ns=receipt,
+                pose=_vec(pose.position) + _rpy(pose.orientation),
+                **fields,
+            )
+            self.ekf_rows += int(stream == "ekf")
+            self.bridge_rows += int(stream == "extnav")
+
+        return callback
+
+    def _velocity(self, stream):
+        def callback(m):
+            ns = _stamp(m)
+            self.rec.append(
+                stream,
+                self.rec.seconds(ns),
+                stamp_ns=ns,
+                arrival_ns=time.time_ns(),
+                velocity=_vec(m.twist.linear),
+            )
+
+        return callback
+
+    def _tracking(self, msg):
+        """Same-cycle controller state, reference and control, independent of status rate."""
+        ns, arrival = _stamp(msg), time.time_ns()
+        t = self.rec.seconds(ns)
+        position = _vec(msg.reference_position)
+        i = self.waypoint if msg.control_mode == ControlStatus.MODE_WAYPOINT else -1
+        self.rec.append(
+            "reference",
+            t,
+            stamp_ns=ns,
+            arrival_ns=arrival,
+            seq=msg.sequence,
+            pose=position + [0.0, 0.0, msg.reference_yaw],
+            velocity=_vec(msg.reference_velocity),
+            acceleration=_vec(msg.reference_acceleration),
+            waypoint=i,
+            mode="waypoint" if i >= 0 else "hold",
+            calibration=msg.calibration_active,
+            progress=leg_progress(self.points, i, position),
+        )
+        roll, pitch, yaw = _rpy(msg.attitude_setpoint)
+        self.rec.append(
+            "control",
+            t,
+            stamp_ns=ns,
+            arrival_ns=arrival,
+            thrust=msg.thrust,
+            roll=roll,
+            pitch=pitch,
+            yaw=yaw,
+            dob=_vec(msg.disturbance),
+            velocity=_vec(msg.velocity),
+            position=_vec(msg.position),
+            attitude=_rpy(msg.attitude),
+            acceleration=_vec(msg.controller_acceleration),
+            monotonic_s=msg.monotonic_s,
+            pose_age_s=msg.pose_age_s,
+            velocity_age_s=msg.velocity_age_s,
+            calibration=msg.calibration_active,
+        )
+
+    def _status(self, m):
+        self.status = m
+        t = self.rec.seconds(_stamp(m))
+        if m.control_mode == m.MODE_WAYPOINT and m.waypoint_index > 0:
+            self.waypoint = self.leg_offset + m.waypoint_index - 1
+        if m.calibration_active and self.trigger is None:
+            self.trigger = time.monotonic()
+        self.rec.append(
+            "status",
+            t,
+            stamp_ns=_stamp(m),
+            arrival_ns=time.time_ns(),
+            armed=m.armed,
+            mode=m.control_mode_label,
+            autopilot=m.autopilot_mode,
+            detail=m.status_message,
+            waypoint=self.waypoint,
+            failsafe=m.failsafe_reason,
+            job=m.calibration_job_id,
+            calibration=m.calibration_active,
+            calibration_detail=m.calibration_detail,
+            deadlines=m.deadline_miss_count,
+        )
+        if m.calibration_detail and m.calibration_detail != self.last_detail:
+            self.last_detail = m.calibration_detail
+            stage = "calibration"
+            if "等待本次修正" in m.calibration_detail:
+                stage = "fusion_wait"
+            elif "飞控已融合" in m.calibration_detail and not m.calibration_active:
+                stage = "fused"
+                self.fused.add(m.calibration_job_id)
+            elif "失败" in m.calibration_detail:
+                stage = "failed"
+            elif "已停止" in m.calibration_detail:
+                stage = "cancelled"
+            self.rec.event(
+                stage,
+                m.calibration_detail,
+                t=t,
+                job=m.calibration_job_id,
+                waypoint=self.waypoint,
+                **self.job_context(),
+            )
+
+    def job_context(self):
+        ext, status = self.extnav, self.tag
+        return {
+            "session": ext.odin_session_id if ext else None,
+            "revision": ext.revision if ext else None,
+            "window_revision": status.window_revision if status else None,
+            "window": [k.tag_id for k in status.keyframes] if status else [],
+            "tag_id": status.expected_tag_id if status and status.job_id else None,
+        }
+
+    def _command(self, msg):
+        t = self.rec.seconds(_stamp(msg))
+        stage = "command"
+        if msg.command == "waypoints" and not msg.final and msg.waypoint_index > 0:
+            self.waypoint = self.leg_offset + msg.waypoint_index - 1
+            if self.last_leg != self.waypoint:
+                stage = "leg"
+                self.last_leg = self.waypoint
+        if msg.final and msg.status != msg.STATUS_SUCCEEDED:
+            stage = "cancelled" if msg.status == msg.STATUS_CANCELLED else "failed"
+        self.rec.event(
+            stage,
+            msg.message,
+            t=t,
+            command=msg.command,
+            final=msg.final,
+            status=msg.status,
+            sequence=msg.sequence,
+            waypoint=self.waypoint,
+            job=self.tag.job_id if self.tag else "",
+            **self.job_context(),
+        )
+
+    def _correction(self, m):
+        """The final_sample_* fields refer to a different lifetime than active state."""
+        last = self.extnav
+        self.extnav = m
+        ns = _stamp(m)
+        fields = {
+            "session": m.odin_session_id,
+            "revision": m.revision,
+            "valid": m.correction_valid,
+            "final_available": m.final_sample_available,
+            "final_valid": m.final_sample_correction_valid,
+            "final_session": m.final_sample_odin_session_id,
+            "final_revision": m.final_sample_revision,
+            "final_mode": m.final_sample_reference_mode,
+            "mode": m.horizontal_reference_mode,
+            "offset": [m.lever_arm_x_m, m.lever_arm_y_m, m.lever_arm_z_m],
+            "installation": [m.installation_roll_rad, m.installation_pitch_rad, m.installation_yaw_rad],
+            "final_count": m.final_pose_messages,
+            "raw_age_s": m.raw_age_s if math.isfinite(m.raw_age_s) else None,
+            "transform": [m.correction_x_m, m.correction_y_m, math.radians(m.correction_yaw_deg)],
+            "job": m.applied_job_id,
+            "available": m.odin_available,
+            "raw_messages": m.raw_messages,
+            "stamp_ns": ns,
+            "arrival_ns": time.time_ns(),
+            "detail": m.last_event,
+        }
+        t = self.rec.seconds(ns)
+        self.rec.append("correction", t, **fields)
+        if last is None or last.odin_session_id != m.odin_session_id or last.revision != m.revision:
+            stage = "active" if m.correction_valid else "session"
+            if m.correction_valid and self.first_application is None:
+                self.first_application = time.monotonic()
+            self.rec.append("events", t, stage=stage, **fields)
+        if (
+            m.applied_job_id
+            and m.applied_job_id not in self.first_frame
+            and m.correction_valid
+            and m.final_sample_available
+            and m.final_sample_correction_valid
+            and m.final_sample_revision == m.revision
+            and m.final_sample_odin_session_id == m.odin_session_id
+        ):
+            self.first_frame.add(m.applied_job_id)
+            self.rec.append("events", t, stage="final_sample", **dict(fields, detail="最终样本身份匹配"))
+
+    def _tag(self, m):
+        self.tag = m
+        t = self.rec.seconds(_stamp(m))
+        fields = {
+            "job": m.job_id,
+            "session": m.service_odin_session_id,
+            "instance": m.service_instance_id,
+            "revision": m.extnav_revision,
+            "window_revision": m.window_revision,
+            "window": [k.tag_id for k in m.keyframes],
+            "tag_id": m.expected_tag_id,
+            "window_session": m.window_odin_session_id,
+            "operation": m.operation_text,
+            "active": m.active,
+            "accepted": m.samples_accepted,
+            "rejected": m.samples_rejected,
+            "camera_released": m.resources_released,
+            "application": m.application_state_text,
+            "state": m.state_text,
+            "owner": m.automatic_owner,
+            "window_state": m.window_state,
+            "converged": m.converged,
+            "stamp_ns": _stamp(m),
+            "arrival_ns": time.time_ns(),
+        }
+        self.rec.append("service", t, **fields)
+        new = (m.service_instance_id, m.job_id, m.state, m.window_revision, m.automatic_owner)
+        if self.last_stage != new:
+            self.last_stage = new
+            self.rec.event(
+                "start" if m.state == m.STATE_STARTING else "service",
+                m.message or m.state_text,
+                t=t,
+                **fields,
+            )
+
+    def _result(self, m):
+        t = self.rec.seconds(_stamp(m))
+        fields = {
+            "job": m.job_id,
+            "session": m.odin_session_id,
+            "revision": m.extnav_revision,
+            "tag_id": m.expected_tag_id,
+            "instance": m.service_instance_id,
+            "operation": "FIRST" if m.operation == m.OPERATION_FIRST else "NEXT",
+            "window_revision": m.window_revision,
+            "window_saved": m.window_saved,
+            "window_count": m.window_count,
+            "camera_released": m.resources_released,
+            "accepted": m.samples_accepted,
+            "rejected": m.samples_rejected,
+            "registration_rms_m": m.registration_rms_m,
+            "match_ms": m.odom_match_error_ms,
+            "transform": [m.correction_x_m, m.correction_y_m, math.radians(m.correction_yaw_deg)],
+            "application": m.application_state_text,
+            "applied": m.applied,
+            "outcome": m.outcome,
+            "confirmed_by_status": m.application_confirmed_by_status,
+            "duration_s": m.duration_s,
+            "stamp_ns": _stamp(m),
+            "arrival_ns": time.time_ns(),
+        }
+        self.rec.event("application" if m.success else "failed", m.message, t=t, **fields)
+
+    def _observation(self, message):
+        packet = json.loads(message.data)
+        t = self.rec.seconds(packet["output_ns"])
+        if packet["stage"] == "camera":
+            if packet["action"] == "release" and self.release is None:
+                self.release = time.monotonic()
+                if self.rec.manifest["experiment"]["fault"] == "delay_raw":
+                    self.feed.delay_until = self.release + 0.25
+                    self.rec.append(
+                        "raw",
+                        t,
+                        valid=False,
+                        stamp_ns=packet["output_ns"],
+                        arrival_ns=time.time_ns(),
+                        reason="delivery_paused",
+                    )
+                    self.rec.event("delay_raw", "释放期间延迟交付 raw 250 ms")
+            self.rec.append("events", t, **packet)
+            return
+        frame, source_t = self.feed.frames.get(packet["stamp_ns"], (None, None))
+        self.rec.append("results", t, frame=frame, source_t=source_t, arrival_ns=time.time_ns(), **packet)
+        key = packet["job"], packet["reason"]
+        if key not in self.detections:
+            self.detections.add(key)
+            self.rec.append("events", t, frame=frame, source_t=source_t, **packet)

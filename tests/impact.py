@@ -5,7 +5,7 @@ from pathlib import Path
 # 源码与构建产物统一相对仓库根目录解析。
 ROOT = Path(__file__).resolve().parents[1]
 # 功能分组与地面公共依赖的消费组。
-GROUPS = ("runtime", "flight", "waypoints", "upstream", "video", "correction", "ui")
+GROUPS = ("runtime", "flight", "waypoints", "upstream", "video", "correction", "ui", "visual_simulation")
 GROUND = ("runtime", "flight", "waypoints", "upstream", "ui")
 # 面板和主窗口行为只验证实际界面调用链，不附带原生控制/媒体传输套件。
 WAYPOINT_GUI = (
@@ -59,6 +59,7 @@ CHECKS = {
 SELF_TESTS = ("tests/test_selection.py", "tests/test_build_native.py")
 # 同一个文件可命中多条规则，取并集；跨模块调用点必须包含消费方闭环。
 RULES = {
+    "visual_simulation/*": ("visual_simulation",),
     "ground_station.py": ("runtime", "ground-gui"),
     "requirements-gui.txt": ("runtime", "upstream"),
     "ground_station_core/bootstrap.py": ("runtime",),
