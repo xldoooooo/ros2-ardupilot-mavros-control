@@ -167,6 +167,18 @@ def test_profile_recovery_between_breaks_is_not_prediction_feedback():
     assert found.segments[0][0] == pytest.approx(575.5, abs=1)
 
 
+@pytest.mark.parametrize("projected_width", [None, 14.])
+def test_wrong_prior_over_a_wider_parallel_ruler_keeps_the_tape(projected_width):
+    """A confident but displaced projection must not promote the wider steel leg."""
+    gray = np.full((720, 960), 140, np.uint8)
+    gray[:, 380:394] = 21
+    gray[400:640, 433:453] = 54
+    hit = Detector().detect(gray, 67_000_000, prediction=(442.5, 360.),
+                            width_px=projected_width, track=Track(0, 1., 14.))
+    assert hit.valid and not hit.assisted
+    assert all(abs(x - 386.5) < 1 for x, _ in hit.support)
+
+
 def test_close_rivals_and_stale_or_weak_priors_do_not_break_ties():
     """A unique close match may win only briefly without fresh independent evidence."""
     gray = np.full((480, 640), 185, np.uint8)

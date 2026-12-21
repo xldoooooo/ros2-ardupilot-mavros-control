@@ -25,6 +25,7 @@ _MIN_UNCALIBRATED_FRACTION = .0065
 _TRACK_GATE = .55
 _TRACK_LIFETIME_NS = 350_000_000  # Never bridge the estimator's reconfirmation window.
 _LONG = 9.  # Minimum length in tape widths for recovery and association.
+_WIDTH_VARIATION = .20  # Relative tolerance for uniform tape profiles.
 
 
 @dataclass(frozen=True)
@@ -214,7 +215,7 @@ def _refine(gray, stripe, axis, width):
     if ux * dx + uy * dy < 0:
         ux, uy = -ux, -uy
     thick = float(thickness[ok].mean())
-    if thickness[ok].std() > .2 * thick or stripe.length < _MIN_ASPECT * thick:
+    if thickness[ok].std() > _WIDTH_VARIATION * thick or stripe.length < _MIN_ASPECT * thick:
         return False
     if width is None and thick < _MIN_UNCALIBRATED_FRACTION * min(gray.shape):
         return False
@@ -275,6 +276,14 @@ def _near(stripe, prediction, axis, width, radius):
             and stripe.axis[0] * dx + stripe.axis[1] * dy > .98)
 
 
+def _matches_prior(stripe, prediction, axis, width):
+    """History must not promote a wider ruler over an independently visible tape."""
+    # Allow one pixel of sampling error on thin stripes. Keep the broader gate
+    # for detecting rivals and ordinary acquisition, including off-axis views.
+    return (abs(stripe.width - width) <= max(1., _WIDTH_VARIATION * width)
+            and _near(stripe, prediction, axis, width, 1.5))
+
+
 def _choose(stripes, axis, prediction, width):
     """Prefer a unique compatible group. A nearby rival keeps the result ambiguous."""
     def score(s):
@@ -284,7 +293,7 @@ def _choose(stripes, axis, prediction, width):
     group = [s for s in stripes if _collinear(best, s)]
     ambiguous = any(s.length > .55 * best.length and s not in group for s in stripes)
     close = [] if prediction is None else [
-        s for s in stripes if _near(s, prediction, axis, width, 1.5)]
+        s for s in stripes if _matches_prior(s, prediction, axis, width)]
     if close and (ambiguous or best not in close):
         main = max(close, key=score)
         group = [main] + [s for s in stripes if s is not main and _collinear(main, s)]
@@ -340,7 +349,7 @@ def _guided(gray, point, axis, width):
     center = (along[0] + along[-1]) * .5
     stripe = _Stripe((cx + ax * center, cy + ay * center), (ax, ay), length, width)
     if (length < _LONG * width or not _refine(gray, stripe, axis, width)
-            or not _near(stripe, point, axis, width, 1.5)):
+            or not _matches_prior(stripe, point, axis, width)):
         return None
     # Keep only visible spans on the refined axis. Geometry uses real bilateral
     # centres, never these display chords or the predicted positions.
@@ -406,7 +415,7 @@ class Detector:
             # A valid parallel stripe can hide the loss of the projected stripe.
             # Inspect the latter even when the ordinary detector found a rival.
             if (trusted and not i and
-                    not any(_near(s, prediction, axis, prior_width, 1.5) for s in stripes)):
+                    not any(_matches_prior(s, prediction, axis, prior_width) for s in stripes)):
                 guided = _guided(gray, prediction, axis, prior_width)
                 if guided:
                     stripes.append(guided)
