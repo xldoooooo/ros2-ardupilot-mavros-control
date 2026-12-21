@@ -104,7 +104,7 @@ class Vision:
         return result
 
 
-def run(sock, reader, since, vision, *, hz=PROCESS_HZ, trace=None, preview=None):
+def run(sock, reader, since, vision, *, hz=PROCESS_HZ, trace=None, preview=None, recording=None):
     """Take the newest compressed frame only. A gap has no placeholder observation."""
     from _correction_native import CaptureRateLimiter
 
@@ -143,9 +143,12 @@ def run(sock, reader, since, vision, *, hz=PROCESS_HZ, trace=None, preview=None)
         reply = vision.process(jpeg, stamp, state, metrics=metrics, preview=preview, refresh=refresh)
         refresh()
         ready = time.time_ns()
-        if (not all(reply[key] == state[key] for key in IDENTITY) or
-                ready - stamp > FRAME_AGE_NS or not send(sock, reply)):
+        sent = (all(reply[key] == state[key] for key in IDENTITY)
+                and ready - stamp <= FRAME_AGE_NS and send(sock, reply))
+        if not sent:
             dropped += 1
+        if recording is not None:
+            recording.offer(jpeg, stamp, mono, sequence, sent)
         if trace is not None:
             trace(dict(metrics, stamp_ns=stamp, ready_ns=ready, sent_ns=time.time_ns(),
                        dropped=dropped, geometry="geometry" in reply, reason=reply["reason"]))
@@ -179,6 +182,7 @@ def main(sock):
     from project_configuration import config_dir
 
     from .camera import camera, ready_since
+    from .recording import requested
 
     selected = config_dir()
     if selected.name == "simulation":
@@ -189,10 +193,17 @@ def main(sock):
     vision = None if select.select([sock], [], [], 0)[0] else Vision(profile)
     if not sock.recv(1, socket.MSG_PEEK):
         return
-    with camera(profile) as reader:
-        if vision is None:
-            vision = Vision(profile)
-        run(sock, reader, ready_since(reader, profile), vision)
+    recording = None
+    try:
+        with camera(profile) as reader:
+            if vision is None:
+                vision = Vision(profile)
+            since = ready_since(reader, profile)
+            recording = requested()
+            run(sock, reader, since, vision, recording=recording)
+    finally:
+        if recording is not None:
+            recording.close()
 
 
 if __name__ == "__main__":

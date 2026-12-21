@@ -1,5 +1,7 @@
 """Exercise the actual latest-frame selection and isolated wire contract without a device."""
+import csv
 import json
+import time
 import shutil
 import socket
 from pathlib import Path
@@ -9,7 +11,7 @@ import cv2
 import numpy as np
 import pytest
 
-from line_follow import worker
+from line_follow import recording, worker
 from tests.waypoints.test_line_geometry import MOUNT, SHAPE, K, state
 
 PROFILE = SimpleNamespace(intrinsics=SimpleNamespace(
@@ -83,7 +85,8 @@ def test_generation_change_during_decode_is_fenced():
     assert result["generation"] == before["generation"]
 
 
-def test_skip_before_decode_no_unrequested_encoding_and_eof(monkeypatch):
+@pytest.mark.parametrize("enabled", [False, True])
+def test_skip_before_decode_no_unrequested_encoding_and_eof(monkeypatch, tmp_path, enabled):
     """120 Hz bursts, one missing image and cancellation. No wall-clock sleeps."""
     jpeg = packet()
     decoded = []
@@ -115,11 +118,46 @@ def test_skip_before_decode_no_unrequested_encoding_and_eof(monkeypatch):
                     return None
                 return mono, 0, self.received, jpeg
 
+        monkeypatch.setenv("HOME", str(tmp_path))
+        root = tmp_path / "recordings"
+        root.mkdir()
+        if enabled:
+            (root / "line-follow.until").write_text(str(int(time.time()) + 60))
+            monkeypatch.setattr(recording.shutil, "disk_usage", lambda _: SimpleNamespace(free=10**10))
+        writer = recording.requested()
+        assert bool(writer) == enabled
         with pytest.raises(EOFError):
-            worker.run(client, Camera(), mono, worker.Vision(PROFILE), trace=results.append)
+            worker.run(client, Camera(), mono, worker.Vision(PROFILE),
+                       trace=results.append, recording=writer)
+        if writer:
+            writer.close()
+            folder, = root.glob("line-*/")
+            assert (folder / "flight.mjpeg").read_bytes() == jpeg * 3
+            with (folder / "frames.csv").open() as stream:
+                rows = list(csv.DictReader(stream))
+            assert [int(r["stamp_ns"]) for r in rows] == [START + t for t in decoded]
+            assert [int(r["offset"]) for r in rows] == [0, len(jpeg), 2 * len(jpeg)]
+            assert all(r["sent"] == "1" for r in rows)
+        else:
+            assert not list(root.iterdir())
         assert len(decoded) == len(results) == 3
         assert results[-1]["skipped"] == results[-1]["seq"] - len(decoded) - 1  # One gap is not a skip.
         assert all(row["dropped"] == 0 for row in results)
         replies = [json.loads(server.recv(4096)) for _ in range(4)]
         assert sum("中断" in message.get("status", "") for message in replies) == 1
         assert [item["stamp_ns"] for item in replies if "stamp_ns" in item] == [START + t for t in decoded]
+
+
+def test_recording_low_space_and_expiry_stop_only_the_copy(tmp_path, monkeypatch):
+    monkeypatch.setattr(recording.shutil, "disk_usage", lambda _: SimpleNamespace(free=0))
+    writer = recording.Recording(tmp_path, time.time() + 60)
+    writer.offer(packet(), START, 1, 1, True)
+    assert writer.done.wait(2.)
+    writer.close()
+    writer.offer(packet(), START + 1, 2, 2, True)
+    assert writer.pending.empty()
+    assert not next(tmp_path.glob("*/flight.mjpeg")).stat().st_size
+    monkeypatch.setenv("HOME", str(tmp_path))
+    (tmp_path / "recordings").mkdir()
+    (tmp_path / "recordings/line-follow.until").write_text("1")
+    assert recording.requested() is None
