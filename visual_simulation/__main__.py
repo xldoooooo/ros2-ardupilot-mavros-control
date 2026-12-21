@@ -89,6 +89,8 @@ def _from_log(opt, experiment):
     from .recording import sha256
 
     path = opt.log.expanduser().resolve()
+    if not opt.list:
+        print(f"正在读取本机飞控日志 {path.name}", flush=True)
     flights = read_flights(path)
     if opt.list:
         for number, flight in enumerate(flights, 1):

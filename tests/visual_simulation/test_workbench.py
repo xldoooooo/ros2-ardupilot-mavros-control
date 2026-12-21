@@ -117,6 +117,12 @@ def test_generation_and_settings_do_not_drop_advanced_keys(window):
     profile = load_experiment("stress")
     form = Settings(w, profile, 42)
     assert form.updated() == profile
+    assert form.rectify.isChecked() and form.residual.value() == .25
+    form.rectify.setChecked(False)
+    assert not form.residual.isEnabled() and not form.updated()["video"]["rectify"]
+    form.rectify.setChecked(True)
+    form.residual.setValue(0)
+    assert form.updated()["video"]["residual_px"] == 0
     form.bias[1].setValue(-.2)
     form.calibration.setText("refresh")
     result = form.updated()
@@ -127,6 +133,32 @@ def test_generation_and_settings_do_not_drop_advanced_keys(window):
     profile["calibration"] = load_camera("standard")
     form.populate(profile)
     assert form.updated() == profile
+
+
+def test_tag_examples_and_log_import_are_separate_from_launch(window, tmp_path, monkeypatch):
+    from visual_simulation.workbench import processes
+
+    calls = []
+    monkeypatch.setattr(processes, "RUNS", tmp_path)
+    monkeypatch.setattr(processes.Child, "start", lambda self, program, args: calls.append(args))
+    w = window
+    for case, correction in zip(w.tag_plan["cases"], ("off", "single", "multi", "off"), strict=True):
+        w.load_tag_example(case)
+        assert w.editor.scene["waypoints"][-1]["x"] == 13.22
+        assert w.editor.scene["waypoints"][-1]["tag_id"] == 2
+        assert w.mode.currentText() == "本地 SITL" and w.options["correction"] == correction
+        assert w.renderer.camera["rectified"] and w.camera["name"] == "refresh"
+        assert not calls and w.pending is None
+    w.load_tag_example(w.tag_plan["cases"][2])
+    w.launch(flight=("local.BIN", 3))
+    try:
+        args, = calls
+        assert args[:6] == ["-m", "visual_simulation", "from-log", "local.BIN", "--flight", "3"]
+        assert "--mode" not in args
+        options = load_experiment(args[args.index("--experiment") + 1])
+        assert options["correction"] == "off" and not any(options["odin"]["bias"])
+    finally:
+        w._done(130)
 
 
 def test_motion_compares_truth_at_each_source_time_and_marks_unsampled_gaps(window, tmp_path):

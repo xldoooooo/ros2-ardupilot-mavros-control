@@ -164,10 +164,16 @@ class WorkbenchWindow(QMainWindow):
         for path in sorted(SCENES.glob("*.yaml")):
             scenes.addAction(path.stem, lambda _=False, p=path: self.load_scene(p.stem))
         scenes.addSeparator()
-        self.tag_plan = yaml.safe_load((PLATFORM / "experiments/tag13.yaml").read_text(encoding="utf-8"))
-        presets = scenes.addMenu("13.22 米 · 飞到第三个 Tag")
-        for case in self.tag_plan["cases"]:
-            presets.addAction(case["title"], lambda _=False, c=case: self.load_tag_example(c))
+        self.tag_plan = {"cases": []}
+        try:
+            plan = yaml.safe_load((PLATFORM / "experiments/tag13.yaml").read_text(encoding="utf-8"))
+            cases = [(case["title"], case) for case in plan["cases"]]
+            self.tag_plan = plan
+            presets = scenes.addMenu("13.22 米 · 飞到第三个 Tag")
+            for title, case in cases:
+                presets.addAction(title, lambda _=False, c=case: self.load_tag_example(c))
+        except FILE_ERRORS as exc:
+            QTimer.singleShot(0, lambda reason=str(exc): self.warn(f"13.22 米示例不可用  {reason}"))
         scenes.addAction("打开场景…    Ctrl+O", self.pick_scene)
         scenes.addAction("保存    Ctrl+S", self.save)
         scenes.addAction("另存副本…", lambda: self.save(as_copy=True))
@@ -413,13 +419,20 @@ class WorkbenchWindow(QMainWindow):
 
     def load_tag_example(self, case):
         """Load the same inputs as the batch runner, leaving launch to the operator."""
-        defaults = self.tag_plan["defaults"]
-        if self.load_scene(defaults["scene"]):
-            self.seed = self.editor.seed = defaults["seed"]
-            self.options = load_experiment(case["experiment"])
+        try:
+            defaults = self.tag_plan["defaults"]
+            options = load_experiment(case["experiment"])
+            camera = load_camera(defaults["camera"])
+            seed = defaults["seed"]
+            if not self.load_scene(defaults["scene"]):
+                return
+            self.seed = self.editor.seed = seed
+            self.options = options
             self.mode.setCurrentIndex(1)
-            self.set_camera(defaults["camera"])
+            self.set_camera(camera)
             self.tip.setText(f"13.22 米 · {case['title']}    选择“启动实验”在本机隔离 SITL 完成起飞、三航点和降落。")
+        except FILE_ERRORS as exc:
+            self.warn(f"无法载入示例  {exc}")
 
     def load_scene(self, source):
         try:
@@ -889,7 +902,11 @@ class WorkbenchWindow(QMainWindow):
             self.record.refresh()
             self._update_record(full=final)
             if self.transport.freeze.isChecked():
-                self.transport.move(self.transport.duration)
+                # BIN telemetry can already span the whole flight while images are still rendering.
+                if self.record.manifest["mode"] == "flight" and self.transport.frames:
+                    self.transport.move(self.transport.frames[-1])
+                else:
+                    self.transport.move(self.transport.duration)
         except FILE_ERRORS as exc:
             self.warn(f"读取本次实验进度失败，后台实验继续  {exc}")
 

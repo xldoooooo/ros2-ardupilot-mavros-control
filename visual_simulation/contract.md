@@ -1,6 +1,8 @@
 # 坐标、采样和记录约定 v1
 
-从[入口](README.md)生成一份 `sample` 后即可运行本页例子。记录保留三种边界。生成器掌握真值，算法消费图像和可部署观测，评价器在实验外用独立真值评分。生产校准节点只收到 ROS 图像、raw、服务配置及原有协议消息。
+从[入口](README.md)生成一份 `sample` 后即可运行本页例子。样例与闭环记录保留三种边界。生成器掌握真值，算法消费图像和可部署观测，评价器在实验外用独立真值评分。生产校准节点只收到 ROS 图像、raw、服务配置及原有协议消息。
+
+实飞日志回放按估计轨迹生成虚拟图像，没有独立真值或闭环控制。参见[航次导入](examples.md)。
 
 ## 坐标和安装
 
@@ -13,10 +15,11 @@
 
 ## 时钟和缺测
 
-`manifest.started_ns` 是记录原点。统一横轴 `t` 单位 s。`sample` 的时间是从原点按 100 Hz 生成的解析时间，虚拟交付也用这条时间轴。`sitl` 按 Unix 系统时钟记录 ROS 时间，另保留原生仿真时钟。`stamp_ns` 表示源报出的时间，`arrival_ns` 表示接入点观察时间，`output_ns` 表示算法输出时间。实际链路的 DDS 接收、工作线程处理和相机传输并非同一阶段。
+`manifest.started_ns` 是生成记录的主机时间。实飞轨迹以该航次的飞控 `ARM` 开始时间为零点。统一横轴 `t` 单位 s。`sample` 的时间是从原点按 100 Hz 生成的解析时间，虚拟交付也用这条时间轴。`sitl` 按 Unix 系统时钟记录 ROS 时间，另保留原生仿真时钟。`stamp_ns` 表示源报出的时间，`arrival_ns` 表示接入点观察时间，`output_ns` 表示算法输出时间。实际链路的 DDS 接收、工作线程处理和相机传输并非同一阶段。
 
 | 时间来源 | 保留与对齐方式 |
 | --- | --- |
+| 飞控日志 | `clock=fcu_log`，`t=(TimeUS-start_us)/10⁶`。保留原始 `source_us`。位姿的 `stamp_ns` 和 `arrival_ns` 均为日志时刻，表示记录可用，不代表现场接收测量。虚拟图像采样取该位姿时间，延迟和时钟偏差来自相机模型 |
 | ArduPilot 动力学 | [tap.py](sitl/tap.py) 取 JSON Master 旁路报文，记录原始 `source_s`、序号、接收 Unix ns。仿真步长约 833 µs，每三步采一条。闭环不采用该通道的 PWM，要求读回 `SIM_JSON_MASTER=0` |
 | [SampleClock](sitl/clock.py) | 先估计至少 150 ms 的相位，保留 0.5 s 滚动窗口。每 50 ms 取 `接收时刻−源时刻` 中位数，每步相位调整不超过源间隔的 10%。跳过倒退和重复源戳，拟合结果为采样 `stamp_ns`。突发到达时部分估计采样戳可略晚于接收戳 |
 | SIM_STATE | 无源采样时间，`sample_ns=null`。只用接收时间统计传输。离线在 ±250 ms 内按四元数、速度、角速度唯一配对运动样本，舍去静止和歧义匹配。位置保留给独立误差核算 |
@@ -32,11 +35,12 @@
 
 | 文件或数据流 | 主要内容 |
 | --- | --- |
-| `manifest.json` | `schema=1`、模式、种子、状态、运行时间、场景、真实相机、算法标定、扰动、纹理 SHA256、代码提交和 Python 内容哈希、复现命令。闭环另存运行栈版本、启动命令、二进制哈希与飞前核验 |
-| `scene.yaml`、`camera.yaml`、`calibration.yaml`、`experiment.yaml` | 本次输入副本，图像分辨率须匹配。纹理按相对路径引用，`changed_assets()` 可查缺件和哈希变化。移动后用新目录的四份快照重跑，保留同版素材 |
-| `timeline.jsonl`、`frames/` | 每行有 `stream` 与 `t`。图像单独保存，`frames` 行记录帧号、编码、尺寸、标定、`rectified=false`、时间和渲染耗时。`drops` 标记模型丢帧、渲染忙或结束未交付，`missed` 表示跳过的时隙。帧号从 1 开始，可不连续 |
+| `manifest.json` | `schema=1`、模式、种子、状态、运行时间、场景、物理镜头 `camera`、输出投影 `image_camera`、算法标定 `calibration`、扰动、纹理 SHA256、代码提交和 Python 内容哈希、复现命令。闭环另存运行栈版本、启动命令、二进制哈希与飞前核验 |
+| `scene.yaml`、`camera.yaml`、`calibration.yaml`、`experiment.yaml` | 图像分辨率须匹配。去畸变时 `calibration.yaml` 写入算法所用的零 D，若原始标定有差异，额外保存 `sensor_calibration.yaml` 供复现。纹理按相对路径引用，`changed_assets()` 可查缺件和哈希变化。移动后用新目录的四份快照重跑，保留同版素材 |
+| `timeline.jsonl`、`frames/` | 每行有 `stream` 与 `t`。图像单独保存，`frames` 行记录帧号、编码、尺寸、标定、是否已去畸变 `rectified`、时间和渲染耗时。`drops` 标记模型丢帧、渲染忙或结束未交付，`missed` 表示跳过的时隙。帧号从 1 开始，可不连续 |
+| `track.csv` | 实飞轨迹的全采样率飞控时间、相对时间、主 EKF 通道、ENU 位置和速度、FLU 姿态。航次编号、源文件哈希和范围见 `manifest.flight` |
 | `truth`、`raw`、`corrected`、`extnav`、`ekf`、`reference` | 位姿、可用速度及时间。`raw.bias` 是生成偏差，`raw.error` 是实际本地误差，含旋转引起的位置项。`reference` 有序号、目标航点、进度和是否处于校准。`control` 存同周期位置、姿态、推力、期望姿态、加速度和 DOB |
-| `frames.annotations` | 物理视场、多边形裁切、Tag 角点、坐标轴、遮挡率。`lines` 存地面及畸变像面可见中心线、宽度、长度和源索引。几何可见性不能保证成像后可辨识 |
+| `frames.annotations` | 物理视场、多边形裁切、Tag 角点、坐标轴、遮挡率。`lines` 存地面及输出像面可见中心线、宽度、长度和源索引。几何可见性不能保证成像后可辨识 |
 | `results`、`events` | 每张实际处理图像的检测结果与采样决策，含输出时刻和源帧。事件记录阶段、原始说明、job、session、revision、窗口与机载指令。重复同类检测事件只取首次，逐帧详情见 `results` |
 | `matches`、`synchronization.csv` | 读取生产日志的 `sample_accepted`，导出采纳帧、曝光、报文源戳和原配对差值。仅当使用 header 且 `图像戳 ± 绝对差值` 唯一命中有效 raw 时还原 raw 源戳。歧义、缺测或回退到接收时间时对应列留空。CSV 保留 raw 减曝光的符号，汇总取绝对值并报告未解算数 |
 | `correction`、`service`、`status` | 完整状态流。当前 session / revision / valid 与 `final_session / final_revision / final_valid / final_available` 分开。`window_revision` 是服务窗口修订号，与 extnav 修订号无关 |
