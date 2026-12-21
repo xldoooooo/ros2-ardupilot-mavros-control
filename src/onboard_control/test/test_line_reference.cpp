@@ -39,16 +39,17 @@ public:
     return {in.task, in.segment, in.generation, in.basis.revision, in.basis.session, "line", in.now_ns, g};
   }
 
-  Adjustment update(const std::optional<Observation> & obs = {}, bool step = false)
+  Adjustment update(
+    const std::optional<Observation> & obs = {}, bool step = false, std::int64_t tick = kTick)
   {
     line.prepare(in);
     ref.position = {step ? in.goal.x() : in.raw.x(), 0., .9};
     ref.velocity = {.4, 0., -.01};
     ref.acceleration = {.04, 0., .03};
     ref.yaw = 1.23;
-    auto out = line.apply(in, obs, in.basis.point(in.raw.head<2>()), step, .3, .01, ref);
-    in.now_ns += kTick;
-    in.raw_ns += kTick;
+    auto out = line.apply(in, obs, in.basis.point(in.raw.head<2>()), step, .3, tick * 1.e-9, ref);
+    in.now_ns += tick;
+    in.raw_ns += tick;
     return out;
   }
   Input in;
@@ -264,6 +265,47 @@ TEST_F(LineTest, ShortStripGivesNoLargeDistantHeadingUpdate)
   EXPECT_NEAR(update().residual, .03, 1.e-9);
   for (int i = 0; i < 250; ++i) {in.raw.x() += .006; update();}
   EXPECT_FALSE(line.history());
+}
+
+TEST_F(LineTest, ShortStripFallbackBrakesBeforeCrossingTheOriginalRoute)
+{
+  // A 35 cm strip is in view for about 0.9 s at 1 m/s in the middle-strip SITL case.
+  in.goal.x() = 13.;
+  double peak = 0., minimum = 0.;
+  Adjustment out;
+  for (int i = 0; i < 650; ++i) {
+    in.raw.x() = 1. + .01 * i;
+    std::optional<Observation> frame;
+    if (i <= 90 && i % 10 == 0) {
+      frame = observation();
+      frame->geometry->span = .34;
+    }
+    out = update(frame);
+    peak = std::max(peak, out.position);
+    minimum = std::min(minimum, out.position);
+  }
+  EXPECT_GT(peak, .05);
+  EXPECT_GE(minimum, -.0015);  // At most one tick of the lateral speed envelope.
+  EXPECT_TRUE(out.neutral);
+  EXPECT_FALSE(line.history());
+}
+
+TEST_F(LineTest, SettlingToZeroRespectsTheActualJitteredTick)
+{
+  for (int phase : {0, 1}) {
+    ++in.task;
+    line.prepare(in);
+    auto last = update(observation(.07));
+    for (int i = 0; i < 200; ++i) {last = update();}
+    in.raw.y() += .19;  // Discard the geometry while the lateral offset is nonzero.
+    for (int i = 0; i < 400; ++i) {
+      const auto tick = (i + phase) % 2 ? 16'000'000 : 4'000'000;
+      auto out = update({}, false, tick);
+      ASSERT_LE(std::abs(out.acceleration - last.acceleration), .8 * tick * 1.e-9 + 1.e-10);
+      last = out;
+    }
+    EXPECT_TRUE(last.neutral);
+  }
 }
 
 TEST_F(LineTest, FirstObservationDuringBrakingOnlySeedsTheReturn)

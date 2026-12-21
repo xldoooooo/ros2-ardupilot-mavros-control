@@ -130,8 +130,13 @@ void Reference::prepare(Input & in)
 void Reference::shape(double desired, double dt, bool step)
 {
   dt = std::clamp(dt, 0., .03);
-  // Start braking before v²/(2a) to allow for the finite acceleration slew rate.
-  const double error = desired - shift_;
+  // While accelerating toward the target, reserve the displacement needed to
+  // slew a to zero at maximum jerk. Otherwise a fading strip can pull us past the route.
+  double error = desired - shift_;
+  if (error * acceleration_ > 0.) {
+    const double t = std::abs(acceleration_) / kMaxJerk;
+    error -= t * (speed_ + acceleration_ * t / 3.);
+  }
   // If raw continuity was lost, unwind the now-invalid addition promptly within
   // the same hard envelope as a step target. Ordinary camera gaps keep history.
   const double maximum = step || !valid_raw_ || !history_ ? kStepAcceleration : kProfileAcceleration;
@@ -144,10 +149,13 @@ void Reference::shape(double desired, double dt, bool step)
   {
     target_a = std::clamp(target_a, -kShortAcceleration, kShortAcceleration);
   }
-  acceleration_ += std::clamp(target_a - acceleration_, -dt * kMaxJerk, dt * kMaxJerk);
+  // A short tick may not have enough jerk budget to snap the final small value to zero.
+  const double slew = dt * kMaxJerk;
+  const bool can_zero = std::abs(acceleration_) <= slew;
+  acceleration_ += std::clamp(target_a - acceleration_, -slew, slew);
   speed_ += acceleration_ * dt;
   shift_ += speed_ * dt;
-  if (desired == 0. && std::abs(shift_) < .0003 && std::abs(speed_) < .001 &&
+  if (can_zero && desired == 0. && std::abs(shift_) < .0003 && std::abs(speed_) < .001 &&
     std::abs(acceleration_) < .005)
   {
     shift_ = speed_ = acceleration_ = 0.;

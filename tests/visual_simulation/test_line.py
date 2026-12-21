@@ -39,6 +39,11 @@ def test_same_platform_inputs_and_only_deliberate_faults():
             c["calibration"] = load_camera(c["camera"])
             validate_scene(c["scene"])
         assert profile(a) == profile(b) and a.get("replace") == b.get("replace")
+    a["preflight"] = {"sources": {"sitl": {"pid": 1, "sha256": "same"}}}
+    b["preflight"] = {"sources": {"sitl": {"pid": 2, "sha256": "same"}}}
+    assert profile(a) == profile(b)
+    b["preflight"]["sources"]["sitl"]["sha256"] = "different"
+    assert profile(a) != profile(b)
     with pytest.raises(ValueError):
         load_experiment({"strategy": "straight", "line_exit_after_s": 2})
     with pytest.raises(ValueError):

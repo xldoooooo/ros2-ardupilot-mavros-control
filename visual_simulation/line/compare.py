@@ -21,6 +21,14 @@ def profile(manifest):
     experiment = {
         k: v for k, v in manifest["experiment"].items() if k not in ("strategy", "line_exit_after_s")
     }
+    # Compare the effective vehicle configuration and executable contents. Process IDs,
+    # endpoints assigned by DDS and log directories differ on each fresh start.
+    gate = manifest.get("preflight", {})
+    experiment["vehicle"] = {
+        "defaults": manifest.get("stack", {}).get("defaults_sha256"),
+        "executables": {k: v["sha256"] for k, v in gate.get("sources", {}).items()},
+        **{k: gate.get(k) for k in ("offset", "installation_rad", "onboard", "parameters", "origin")},
+    }
     return _fingerprint({**manifest, "experiment": experiment})
 
 
@@ -47,7 +55,7 @@ def trial(path):
     stack = manifest.get("stack", {})
     result["stack_revision"] = stack.get("revision")
     result["tag_node_sha256"] = stack.get("node_sha256")
-    result["controller_sha256"] = stack.get("controller_sha256")
+    result["controller_sha256"] = gate.get("sources", {}).get("onboard", {}).get("sha256")
     if "groups" not in result or result["status"] != "complete":
         return result
     jobs = json.loads((rec.path / "metrics.json").read_text())["jobs"]
@@ -59,6 +67,15 @@ def trial(path):
     for stream in ("reference", "ekf", "raw"):
         gaps = np.diff([row["t"] for row in rec.streams[stream] if start <= row["t"] <= end])
         result[stream + "_gap_max_ms"] = float(gaps.max() * 1.0e3) if len(gaps) else None
+    # The FDM clock keeps ticking during a publication stall. Check the producer
+    # for both strategies, independent of the optional consumer's callback ages.
+    raw = [r for r in rec.streams["raw"] if start <= r["t"] <= end and r.get("valid") and "arrival_ns" in r]
+    if len(raw) >= 2:
+        emitted = np.array([r["arrival_ns"] for r in raw], dtype=np.int64)
+        delays = (emitted - [r["stamp_ns"] for r in raw]) * 1.0e-6
+        result["raw_publish_gap_max_ms"] = float(np.diff(emitted).max() * 1.0e-6)
+        result["raw_publish_delay_p99_ms"] = float(np.percentile(delays, 99))
+        result["raw_publish_delay_max_ms"] = float(delays.max())
     traces = []
     for i in np.unique(legs[legs > 0]):
         idx = np.flatnonzero(legs == i)[::20]  # 20 Hz plot samples. Metrics use full-rate positions.
@@ -78,6 +95,8 @@ def trial(path):
     expected = {"multi": intended, "single": 1, "off": 0}[result["correction"]]
     result["verified"] = bool(
         result["isolated"]
+        and result["controller_sha256"]
+        and stack.get("controller_sha256", result["controller_sha256"]) == result["controller_sha256"]
         and result["fdm_gaps"] == 0
         and not audit["issues"]
         and len(jobs) == expected
