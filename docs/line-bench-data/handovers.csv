@@ -1,0 +1,4 @@
+trial,peak_owners,final_owners,line_rejected,tag_rejected,cancel_frames,tag_frames,repeat_frames,cold_a_ms,cold_b_ms,prime300_empty_checks,prime300_ms,prime1000_empty_checks,prime1000_ms
+1,1,0,True,True,1,21,19,875.765,824.153,4,505.581,13,300.65
+2,1,0,True,True,1,21,19,897.152,792.331,4,515.877,13,311.804
+3,1,0,True,True,3,21,18,897.75,822.571,4,496.06,13,305.456
