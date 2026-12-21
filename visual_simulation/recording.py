@@ -58,9 +58,15 @@ def revision():
 class Recorder:
     """Save effective inputs and output rows in an initially empty experiment directory."""
 
-    def __init__(self, path, scene, camera, calibration, experiment, seed, mode):
+    def __init__(self, path, scene, camera, calibration, experiment, seed, mode, flight=None):
+        from .camera import image_camera
         from .scene import save_scene
 
+        view = image_camera(camera, experiment["video"])
+        # Keep the residual a property of the generated image, invisible to the estimator.
+        original = calibration
+        if view["rectified"]:
+            calibration = dict(calibration, D=[0.] * len(calibration["D"]))
         self.path = Path(path).expanduser().resolve()
         self.path.mkdir(parents=True, exist_ok=True)
         if any(self.path.iterdir()):
@@ -77,15 +83,21 @@ class Recorder:
         versions = {str(p): sha256(p) for p in sorted(sources)}
         save_scene(scene, self.path / "scene.yaml")
         # Snapshot file paths are portable. Input textures are referenced by hash.
-        for name, values in (
-            ("camera", camera),
-            ("calibration", calibration),
-            ("experiment", dict(experiment, calibration="calibration.yaml")),
-        ):
+        snapshots = {"camera": camera, "calibration": calibration}
+        if original != calibration:
+            snapshots["sensor_calibration"] = original
+        source = "sensor_calibration.yaml" if original != calibration else "calibration.yaml"
+        snapshots["experiment"] = dict(experiment, calibration=source)
+        for name, values in snapshots.items():
             (self.path / f"{name}.yaml").write_text(
                 yaml.safe_dump(values, sort_keys=False, allow_unicode=True), encoding="utf-8"
             )
-        command = [".venv/bin/python", "-m", "visual_simulation", "run", "--mode", mode, "--seed", str(seed)]
+        command = [".venv/bin/python", "-m", "visual_simulation"]
+        if flight:
+            command.extend(["from-log", flight["file"], "--flight", str(flight["number"])])
+        else:
+            command.extend(["run", "--mode", mode])
+        command.extend(["--seed", str(seed)])
         for name in ("scene", "camera", "experiment"):
             command.extend(["--" + name, str(self.path / f"{name}.yaml")])
         self.manifest = {
@@ -94,6 +106,7 @@ class Recorder:
             "seed": seed,
             "scene": scene,
             "camera": camera,
+            "image_camera": view,
             "calibration": calibration,
             "experiment": experiment,
             "assets": versions,
@@ -105,6 +118,8 @@ class Recorder:
         }
         self.started_ns = time.time_ns()
         self.manifest["started_ns"] = self.started_ns
+        if flight:
+            self.manifest["flight"] = flight
         self.update()
 
     def update(self, **fields):
@@ -143,6 +158,11 @@ class Recording:
         self._journals = {}
         self._manifest_mtime = None
         self.refresh()
+
+    @property
+    def pose_stream(self):
+        """DataFlash replays have estimated poses only, never a truth stream."""
+        return "ekf" if self.manifest["mode"] == "flight" else "truth"
 
     def refresh(self):
         """Load new complete rows; preserve original timestamps and file ordering for ties."""

@@ -54,7 +54,7 @@ def _legs(r):
 def aligned_time(source, other, t, by_progress=False):
     """Match elapsed time or progress on the very same ordered leg; no extrapolation."""
     if not by_progress:
-        frames = other.streams.get("truth", []) or other.streams.get("frames", [])
+        frames = other.streams.get(other.pose_stream, []) or other.streams.get("frames", [])
         return t if frames and frames[0]["t"] <= t <= frames[-1]["t"] else None
     a = source.at("reference", t)
     if not a or a.get("progress") is None:
@@ -127,6 +127,13 @@ def series(recording):
     for row in streams.get("reference", []):
         for axis, value in zip("xyz", row["pose"]):
             result[f"reference_{axis}"].append((row["t"], value))
+    if recording.manifest["mode"] == "flight":
+        for row in streams.get("ekf", []):
+            for axis, value in zip("xyz", row["pose"]):
+                result[f"flight_{axis}"].append((row["t"], value))
+            result["flight_speed"].append((row["t"], hypot(*row["velocity"][:2])))
+            for axis, value in zip(("roll", "pitch", "yaw"), row["pose"][3:]):
+                result[f"flight_{axis}"].append((row["t"], value))
     for row in streams.get("correction", []):
         for axis, value in zip(("x", "y", "yaw"), row["transform"]):
             result[f"correction_{axis}"].append((row["t"], value if row["valid"] else None))
@@ -244,7 +251,9 @@ def evaluate(recording):
                 if e is not None
             ),
         }
-    if "cross_track" in recording.manifest["experiment"]["metrics"]:
+    if recording.manifest["mode"] == "flight":
+        metrics["flight"] = recording.manifest["flight"]
+    elif "cross_track" in recording.manifest["experiment"]["metrics"]:
         metrics["cross_track"] = cross_track(recording, truth_xy)
     if recording.manifest["mode"] == "sitl":
         from .phases import phases

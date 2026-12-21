@@ -89,11 +89,17 @@ class CameraView(QWidget):
 
     def preview(self, renderer, pose, effects, seed):
         key = ("preview", id(renderer), *pose, repr(effects), seed)
-        self._request(key, _render, (renderer, pose, effects, seed), "预览", {}, [])
+        camera = renderer.camera
+        lens = f"去畸变 · {camera['residual_px']:.3g} px" if camera.get("rectified") else "原始镜头"
+        self._request(key, _render, (renderer, pose, effects, seed), f"预览 · {lens}", {}, [])
 
     def recorded(self, record, frame, results):
         key = (record.path, frame["frame"])
         caption = f"#{frame['frame']}   ·   {frame['t']:.4f} s"
+        if record.manifest["mode"] == "flight":
+            caption = "虚拟投影 · " + caption
+        view = record.manifest.get("image_camera", {})
+        caption += f" · 去畸变 {view.get('residual_px', 0):.3g} px" if frame.get("rectified") else " · 原始镜头"
         self._request(key, _read, (record.path / frame["path"],), caption,
                       frame.get("annotations") or {}, results)
 

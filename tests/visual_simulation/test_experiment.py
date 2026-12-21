@@ -5,6 +5,7 @@ from math import pi, radians
 
 import numpy as np
 import pytest
+import yaml
 
 from visual_simulation.__main__ import run_experiment
 from visual_simulation.camera import load_camera
@@ -20,6 +21,9 @@ from visual_simulation.sensors import Exposures, Odin
     "value",
     [
         {"video": {"fps": 0}},
+        {"video": {"rectify": "false"}},
+        {"video": {"residual_px": -0.1}},
+        {"video": {"residual_px": np.nan}},
         {"video": {"fps_changes": [[2, 5], [1, 10]]}},
         {"odin": {"outages": [[1, 1]]}},
         {"odin": {"jumps": [[1, 1]]}},
@@ -100,7 +104,7 @@ def test_same_physical_frame_with_independent_odin_and_calibration(tmp_path):
         assert (a.path / row["path"]).read_bytes() == (b.path / row["path"]).read_bytes()
     frames = list(inputs(b))
     first = frames[0]
-    assert first.encoding == "jpeg" and first.clock == "sample" and not first.rectified
+    assert first.encoding == "jpeg" and first.clock == "sample" and first.rectified
     assert first.calibration["K"][0][0] == 704 and b.manifest["camera"]["K"][0][0] == 640
     assert first.local_z_m == pytest.approx(1.5) and first.extnav is not None and first.ekf is None
     assert len(first.configured_tags) == 1 and first.configured_tags[0]["x"] == -0.1
@@ -113,6 +117,30 @@ def test_same_physical_frame_with_independent_odin_and_calibration(tmp_path):
     assert load_camera(snapshot["calibration"]) == b.manifest["calibration"]
     with pytest.raises(FileExistsError):
         run_experiment("sample", scene, "standard", settings, b.path, 42)
+
+
+@pytest.mark.parametrize("rectify", [True, False])
+def test_lens_output_and_algorithm_calibration_round_trip(tmp_path, rectify):
+    opts = {"video": {"rectify": rectify}, "sample": {"pose": [0, 0, 1, 0, 0, 0], "hold_s": .04}}
+    run_experiment("sample", "tag13", "refresh", opts, tmp_path, 42)
+    rec = Recording(tmp_path)
+    first = next(inputs(rec))
+    assert first.rectified is rectify
+    lens = load_camera("refresh")
+    assert first.calibration == load_camera(tmp_path / "calibration.yaml")
+    assert first.calibration["D"] == ([0.] * 5 if rectify else lens["D"])
+    assert "residual_px" not in first.calibration and first.calibration["K"] == lens["K"]
+    assert rec.manifest["camera"] == lens
+    if rectify:
+        assert rec.manifest["image_camera"]["residual_px"] == pytest.approx(.25)
+        assert any(rec.manifest["image_camera"]["D"])
+    snapshot = tmp_path / "experiment.yaml"
+    assert load_camera(load_experiment(snapshot)["calibration"]) == lens
+    if not rectify:
+        old = yaml.safe_load(snapshot.read_text())
+        del old["video"]["rectify"]
+        snapshot.write_text(yaml.safe_dump(old))
+        assert not load_experiment(snapshot)["video"]["rectify"]
 
 
 def test_delivery_match_and_sidecar(tmp_path):

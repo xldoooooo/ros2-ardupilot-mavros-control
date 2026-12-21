@@ -7,6 +7,7 @@ from pathlib import Path
 
 import yaml
 from PySide6.QtWidgets import (
+    QCheckBox,
     QDialog,
     QFileDialog,
     QFormLayout,
@@ -56,6 +57,11 @@ class Settings(QDialog):
         self.strategy = combo(STRATEGY.values())
         self.calibration = QLineEdit()
         self.calibration.setPlaceholderText("留空与渲染镜头一致，也可填 standard 或 refresh")
+        self.rectify = QCheckBox("去畸变")
+        self.residual = decimal(.25, 0, 32766, .05, 3)
+        self.residual.setSuffix(" px")
+        self.rectify.toggled.connect(self.residual.setEnabled)
+        self.residual.setToolTip("理想像素网格四角的最大偏移。0 为理想去畸变，原本无畸变的镜头保持不变。")
         self.bias = [decimal(0, -1000, 1000, .01, 4) for _ in range(3)]
         self.drift = [decimal(0, -1000, 1000, .001, 5) for _ in range(3)]
         self.rate = decimal(10, .0001, 10000, 1, 4)
@@ -70,6 +76,7 @@ class Settings(QDialog):
         form.addRow("航点策略 · 仅 SITL", self.strategy)
         form.addRow("Tag 校准 · 仅 SITL", self.correction)
         form.addRow("算法标定", row(self.calibration, button("选择", self.profile)))
+        form.addRow("镜头输出", row(self.rectify, label("角点残差"), self.residual))
         form.addRow("Odin 初偏 X / Y / 航向", row(*self.bias))
         form.addRow("每秒漂移 X / Y / 航向", row(*self.drift))
         form.addRow("帧率 Hz / 延迟 s / 丢帧率", row(self.rate, self.delay, self.drop))
@@ -102,6 +109,9 @@ class Settings(QDialog):
             for field, value in zip(inputs, options["odin"][name]):
                 field.setValue(value)
         video = options["video"]
+        self.rectify.setChecked(video["rectify"])
+        self.residual.setEnabled(video["rectify"])
+        self.residual.setValue(video["residual_px"])
         self.rate.setValue(video["fps"])
         self.delay.setValue(video["delay_s"])
         self.drop.setValue(video["drop"])
@@ -128,8 +138,10 @@ class Settings(QDialog):
                 cfg["calibration"] = str(path.resolve())
         # Respect untouched precision and optional keys from an imported profile.
         video = cfg["video"]
+        video["rectify"] = self.rectify.isChecked()
         effects = video["effects"]
         for group, key, field in (
+            (video, "residual_px", self.residual),
             (video, "fps", self.rate), (video, "delay_s", self.delay), (video, "drop", self.drop),
             (effects, "brightness", self.brightness), (effects, "noise_std", self.noise),
             (effects, "blur_px", self.blur), (effects, "jpeg_quality", self.jpeg),

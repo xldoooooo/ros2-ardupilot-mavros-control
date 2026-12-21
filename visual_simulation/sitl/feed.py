@@ -32,7 +32,7 @@ class Feed:
     def __init__(self, node, rec):
         self.rec = rec
         self.cfg = rec.manifest["experiment"]
-        self.renderer = Renderer(rec.manifest["scene"], rec.manifest["camera"])
+        self.renderer = Renderer(rec.manifest["scene"], rec.manifest["image_camera"])
         self.odin = Odin(self.cfg, rec.manifest["seed"])
         self.exposures = Exposures(self.cfg["video"], rec.manifest["seed"])
         self.odom = node.create_publisher(Odometry, "/odin1/odometry_highfreq", qos_profile_sensor_data)

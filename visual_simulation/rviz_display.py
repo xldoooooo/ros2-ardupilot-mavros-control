@@ -187,8 +187,9 @@ def picture(record, static, t, stamp):
             frame = f"visual_{name}_fcu"
             transforms.append(_transform(frame, row["pose"], stamp))
             display.vehicle(name, frame, t)
-            if name == "truth":
-                display.frustum(row["pose"], record.manifest["camera"], record.manifest["scene"]["ground_z"])
+            if name == record.pose_stream:
+                camera = record.manifest.get("image_camera", record.manifest["camera"])
+                display.frustum(row["pose"], camera, record.manifest["scene"]["ground_z"])
     reset = Marker(action=Marker.DELETEALL)
     reset.header.frame_id = WORLD
     return MarkerArray(markers=[reset, *static.markers, *display.markers]), transforms
@@ -212,7 +213,7 @@ def run(directory, cursor, config):
         while child.poll() is None and rclpy.ok():
             if record.manifest["status"] == "running":
                 record.refresh()
-            rows = record.streams.get("truth", [])
+            rows = record.streams.get(record.pose_stream, [])
             t = rows[-1]["t"] if rows else 0.0
             if cursor:
                 try:

@@ -19,7 +19,7 @@ def run_name():
     return datetime.now(timezone.utc).astimezone().strftime("%Y%m%d-%H%M%S-%f")
 
 
-def prepare_run(scene, camera, mode, options, seed, parent=None):
+def prepare_run(scene, camera, mode, options, seed, parent=None, *, flight=None):
     """Keep GUI drafts separate from both the archived record and field configuration."""
     base = (Path(parent or RUNS) / run_name()).resolve()
     base.mkdir(parents=True)
@@ -28,8 +28,12 @@ def prepare_run(scene, camera, mode, options, seed, parent=None):
         (base/f"{name}.yaml").write_text(
             yaml.safe_dump(values, allow_unicode=True, sort_keys=False), encoding="utf-8")
     output = base / "record"
+    command = ["run", "--mode", mode]
+    if flight:
+        path, number = flight
+        command = ["from-log", str(path), "--flight", str(number)]
     return output, [
-        "run", "--mode", mode, "--scene", str(base/"scene.yaml"), "--camera", str(base/"camera.yaml"),
+        *command, "--scene", str(base/"scene.yaml"), "--camera", str(base/"camera.yaml"),
         "--experiment", str(base/"experiment.yaml"), "--output", str(output), "--seed", str(seed),
     ]
 
