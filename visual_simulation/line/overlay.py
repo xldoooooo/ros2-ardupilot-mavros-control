@@ -35,7 +35,7 @@ def virtual_segment(record, t):
 
 
 def _pixels(record, frame):
-    """Use the original camera and actual capture time only when drawing the overlay."""
+    """Project at exposure time through the recorded image model, including any residual distortion."""
     t = frame["t"]
     segment = virtual_segment(record, t)
     if segment is None:
@@ -44,7 +44,9 @@ def _pixels(record, frame):
     pose = record.at("truth", t, 0.020)
     if not pose:
         return []
-    camera = Projection(pose["pose"], record.manifest["camera"], z)
+    # Legacy records predate image correction and always contain raw frames.
+    view = record.manifest.get("image_camera", record.manifest["camera"])
+    camera = Projection(pose["pose"], view, z)
     # Limit the projection to the actual viewing frustum. Extrapolating a
     # distorted lens polynomial many metres off screen can fold it back in.
     bounds, _ = camera.footprint()

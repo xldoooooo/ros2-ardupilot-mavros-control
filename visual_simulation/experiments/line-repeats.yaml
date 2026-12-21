@@ -1,8 +1,9 @@
 defaults: {mode: sitl, camera: refresh, scene: standard, seed: 42}
 cases:
-  - {name: straight1, experiment: straight}
-  - {name: tags1, experiment: multi}
-  - {name: straight2, experiment: straight}
-  - {name: tags2, experiment: multi}
-  - {name: straight3, experiment: straight}
-  - {name: tags3, experiment: multi}
+  - name: straight1
+    experiment: &raw {correction: "off", odin: {bias: [0,0.20,0]}, video: {rectify: false}}
+  - {name: tags1, experiment: &tags {<<: *raw, correction: multi}}
+  - {name: straight2, experiment: *raw}
+  - {name: tags2, experiment: *tags}
+  - {name: straight3, experiment: *raw}
+  - {name: tags3, experiment: *tags}

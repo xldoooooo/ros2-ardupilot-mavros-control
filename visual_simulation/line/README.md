@@ -12,6 +12,8 @@
 
 ## 输入边界
 
+主对照保留最初的原始镜头畸变。新版平台可以在单个实验的 `video` 显式选择 `rectify: true`。此时算法收到校正图像对应的标定，物理镜头与残余畸变只用于渲染和事后投影。旧版平台不识别这个选项，复跑 3.6 时使用变更前的同一清单。
+
 在仓库根目录运行。需要[平台的 SITL 依赖](../README.md)和[现场纹理](../field/README.md)。实机部署不需要本目录。平台只在本机隔离的 ROS 231、独立回环和临时共享内存中运行。启动前检查飞控地址、外连、窗口、修正和模拟等待。保留每轮 `manifest.json` 中的预检快照。
 
 - [场景清单](../experiments/line-pairs.yaml)的每行展开为两次独立任务。只改变航点策略及显式的视觉故障开关。使用平台的航点、渲染器、模拟 Odin、Tag 服务、桥接和飞控，不给巡线进程场景或真值。
@@ -37,7 +39,8 @@ repeats="$v/experiments/line-repeats.yaml"
 bash visual_simulation/build_sitl.sh d5b8a7c
 old="$(realpath "$v/local/stack")"
 git archive d5b8a7c visual_simulation | tar -xf - -C "$old"
-(cd "$old" && VISUAL_SIM_STACK="$old" "$py" -m visual_simulation batch "$repeats" --output "$d/prior")
+git show 3bb9a12:visual_simulation/experiments/line-repeats.yaml > "$d/legacy.yaml"
+(cd "$old" && VISUAL_SIM_STACK="$old" "$py" -m visual_simulation batch "$d/legacy.yaml" --output "$d/prior")
 bash visual_simulation/build_sitl.sh HEAD
 "$py" -m visual_simulation batch "$repeats" --output "$d/repeat"
 
@@ -52,6 +55,15 @@ bash visual_simulation/build_sitl.sh HEAD
 ```
 
 可在 `line.plan` 后加场景名，如 `rebase partial positive negative`。输出目录必须独立。建议串行跑，减少多套 ROS 和渲染器对同一时钟窗口的竞争。复跑对照使用相同基准，分批输入时给 `line.compare` 传多个目录。同一轮的基准和候选不可混用其他场景、日期的配置或重复样本。
+
+### 校正图像的补充试验
+
+当前平台的 [13.22 m 三码直线](../experiments/tag13.yaml)使用 0.90 m 高度。按同一偏差和漂移分别跑不校准和逐点校准两对，显式启用校正，角点最大残余位移为 0.25 px。此项单列，和原镜头主对照分开。
+
+```bash
+"$py" -m visual_simulation.line.plan --input "$v/experiments/line-rectified.yaml" > "$d/rectified.yaml"
+"$py" -m visual_simulation batch "$d/rectified.yaml" --output "$d/rectified"
+```
 
 ## 读表
 

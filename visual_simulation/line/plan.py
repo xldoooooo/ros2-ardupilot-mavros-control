@@ -23,6 +23,8 @@ def expand(source, side, names=()):
             if side not in ("both", strategy):
                 continue
             experiment = {**entry["experiment"], "strategy": strategy}
+            # Preserve the original raw comparison independently of the platform defaults.
+            experiment["video"] = {"rectify": False, **experiment.get("video", {})}
             if strategy == "line":
                 experiment.update(change)
             cases.append({**entry, "name": f"{entry['name']}-{strategy}", "experiment": experiment})

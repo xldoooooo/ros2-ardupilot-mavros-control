@@ -1,0 +1,10 @@
+# Match the platform's 13.22 m example on corrected images. Keep raw comparisons separate.
+defaults: {mode: sitl, camera: refresh, scene: tag13, seed: 42}
+cases:
+  - name: tag13
+    experiment: &drifting
+      correction: "off"
+      odin: {bias: [0, 0.12, 0], drift_m: [0, 0.006, 0]}
+      video: {rectify: true, residual_px: 0.25}
+  - name: tag13-tag
+    experiment: {<<: *drifting, correction: multi}

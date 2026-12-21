@@ -11,30 +11,35 @@ defaults:
       - {x: 6, y: 0, z: 1.5}
 cases:
   - name: cancel
-    experiment: {strategy: line, correction: single, fault: cancel, odin: &bias {bias: [0,0.20,0]}}
+    experiment: &single
+      strategy: line
+      correction: single
+      fault: cancel
+      odin: {bias: [0,0.20,0]}
+      video: {rectify: false}
     expect: failed
     reason: 悬停命令
     check: {outcomes: [stopped_before_commit], applied: 0, released: 1, fused: 0}
   - name: late-answer
-    experiment: {strategy: line, correction: single, fault: late_result, odin: *bias}
+    experiment: {<<: *single, fault: late_result}
     expect: failed
     reason: 悬停命令
     check: {outcomes: [application_rejected], applied: 0, released: 1, fused: 0}
   - name: service-restart
-    experiment: {strategy: line, correction: single, fault: restart, odin: *bias}
+    experiment: {<<: *single, fault: restart}
     expect: failed
     reason: [资源未完整释放, 独占服务掉线]
     check: {instances: 2, applied: 0, fused: 0}
   - name: new-session
-    experiment: {strategy: line, correction: single, fault: session_after, odin: *bias}
+    experiment: {<<: *single, fault: session_after}
     expect: failed
     reason: 原始Odin位姿/速度无效或超时
     check: {sessions: 2, applied: 1, fused: 0}
   - name: delayed-sample
-    experiment: {strategy: line, correction: single, fault: delay_raw, odin: *bias}
+    experiment: {<<: *single, fault: delay_raw}
     check: {applied: 1, matched: 1, released: 1, fused: 1, waypoints: 3}
   - name: tag-no-image
-    experiment: {strategy: line, correction: single, video: {drop: 1.0}}
+    experiment: {strategy: line, correction: single, video: {drop: 1.0, rectify: false}}
     expect: failed
     reason: 未在时限内收到实际图像
     check: {seen: [], accepted: 0, applied: 0, released: 1, fused: 0}

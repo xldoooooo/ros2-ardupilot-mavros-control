@@ -26,8 +26,9 @@ from visual_simulation.recording import Recorder, Recording
 from visual_simulation.scene import load_scene, validate_scene
 
 
-def test_same_platform_inputs_and_only_deliberate_faults():
-    path = Path(__file__).resolve().parents[2] / "visual_simulation/experiments/line-pairs.yaml"
+@pytest.mark.parametrize("plan,rectified", [("line-pairs", False), ("line-rectified", True)])
+def test_same_platform_inputs_and_only_deliberate_faults(plan, rectified):
+    path = Path(__file__).resolve().parents[2] / f"visual_simulation/experiments/{plan}.yaml"
     source = yaml.safe_load(path.read_text())
     straight, line = [expand(source, side)["cases"] for side in ("straight", "line")]
     for a, b in zip(straight, line, strict=True):
@@ -35,6 +36,7 @@ def test_same_platform_inputs_and_only_deliberate_faults():
         assert a["name"][:-9] == b["name"][:-5]
         for c in (a, b):
             c["experiment"] = load_experiment(c["experiment"])
+            assert c["experiment"]["video"]["rectify"] is rectified
             c["scene"] = load_scene(c["scene"]) | c.get("replace", {})
             c["calibration"] = load_camera(c["camera"])
             validate_scene(c["scene"])
@@ -118,6 +120,10 @@ def test_replay_confirmed_geometry_and_source_link(tmp_path, expired):
     frame = record.streams["frames"][-1]
     drawn = image_result(record, frame)
     assert not drawn["valid"] and drawn["estimate"]["extension"]
+    # The optical lens can be distorted while the recorded image is already rectified.
+    assert record.manifest["image_camera"]["rectified"]
+    record.manifest["camera"]["D"][0] = .25
+    assert image_result(record, frame)["estimate"]["extension"] == drawn["estimate"]["extension"]
     assert virtual_segment(record, 0.50) is None
     record.streams["line"][0]["event"] = "applied"
     assert "控制采用 m" not in status(record, 0.25)
