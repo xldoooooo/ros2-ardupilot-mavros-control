@@ -1,0 +1,180 @@
+"""Offline evidence check for the actual compressed-frame, raw-geometry and control interfaces."""
+
+import copy
+import csv
+import json
+import math
+from pathlib import Path
+
+import numpy as np
+import pytest
+import yaml
+
+from tests.waypoints.test_line_geometry import MOUNT, SHAPE, K, state
+from tests.waypoints.test_line_worker import packet
+from visual_simulation.camera import load_camera
+from visual_simulation.experiment import load_experiment
+from visual_simulation.line.audit import residual
+from visual_simulation.line.collect import append_line
+from visual_simulation.line.compare import compare, profile, report
+from visual_simulation.line.overlay import image_result, status, virtual_segment
+from visual_simulation.line.plan import expand
+from visual_simulation.line.replay import verify
+from visual_simulation.line.ros_input import Inputs, observe, pipeline
+from visual_simulation.line.score import KEYS, coverage
+from visual_simulation.recording import Recorder, Recording
+from visual_simulation.scene import load_scene, validate_scene
+
+
+def test_same_platform_inputs_and_only_deliberate_faults():
+    path = Path(__file__).resolve().parents[2] / "visual_simulation/experiments/line-pairs.yaml"
+    source = yaml.safe_load(path.read_text())
+    straight, line = [expand(source, side)["cases"] for side in ("straight", "line")]
+    for a, b in zip(straight, line, strict=True):
+        assert a["mode"] == b["mode"] == "sitl"
+        assert a["name"][:-9] == b["name"][:-5]
+        for c in (a, b):
+            c["experiment"] = load_experiment(c["experiment"])
+            c["scene"] = load_scene(c["scene"]) | c.get("replace", {})
+            c["calibration"] = load_camera(c["camera"])
+            validate_scene(c["scene"])
+        assert profile(a) == profile(b) and a.get("replace") == b.get("replace")
+    with pytest.raises(ValueError):
+        load_experiment({"strategy": "straight", "line_exit_after_s": 2})
+    with pytest.raises(ValueError):
+        expand({"defaults": {}, "cases": [{"name": "test", "candidate": {"seed": 100}}]}, "both")
+
+
+@pytest.mark.parametrize("expired", [False, True])
+def test_replay_confirmed_geometry_and_source_link(tmp_path, expired):
+    """Use the common estimator. File input is independent of ROS or the simulation labels."""
+    camera = load_camera("standard")
+    camera.update(K=K.tolist(), D=[0.0] * 5, T_fcu_camera=MOUNT.tolist(), height=SHAPE[0], width=SHAPE[1])
+    writer = Recorder(
+        tmp_path, load_scene("broken"), camera, camera, load_experiment({"strategy": "line"}), 42, "sample"
+    )
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    frames = {}
+    geometry = None
+    with (logs / "line-input.jsonl").open("w") as stream:
+        log = Inputs(pipeline(camera), stream)
+        log.write(event="open", ns=writer.started_ns)
+        for i, visible in enumerate([True, True, False], 1):
+            stamp = writer.started_ns + i * 100_000_000
+            t = writer.seconds(stamp)
+            data = state(stamp)
+            if geometry:
+                data["seed"] = geometry
+            log.push(data)
+            jpeg = packet(visible)
+            name = f"frames/{i}.jpeg"
+            (tmp_path / name).write_bytes(jpeg)
+            writer.append("frames", t, frame=i, stamp_ns=stamp, encoding="jpeg", path=name)
+            frames[stamp] = i, t
+            if expired:
+                log.write(stamp_ns=stamp, ready_ns=stamp + 160_000_000, reason="图像过期或时钟异常", sent=False)
+                continue
+            reply, metrics = observe(log.vision, data, jpeg, stamp)
+            log.write(stamp_ns=stamp, ready_ns=stamp + 1, reply=reply, metrics=metrics, sent=True)
+            geometry = reply.get("geometry", geometry)
+            writer.append("raw", t, pose=[0, 0, 1.025, 0, 0, 0])
+            writer.append("truth", t, pose=[0, 0, 1.025, 0, 0, 0])
+            writer.append("reference", t, waypoint=1, calibration=False)
+    if expired:
+        append_line(writer, frames)
+        writer.close("complete")
+        check = verify(Recording(tmp_path))
+        assert check["skipped"] == 3 and not check.get("matched") and not check.get("proposals")
+        return
+    assert geometry
+    observation = {
+        "time_ns": geometry["stamp_ns"] + 2,
+        "frame_ns": geometry["stamp_ns"],
+        "raw_point": geometry["point"],
+        "raw_direction": geometry["direction"],
+        "event": "observed",
+        "task": 1,
+        "segment": 2,
+        "session": "odin-a",
+        "revision": 0,
+        "camera": "ok",
+    }
+    (logs / "onboard-control-diagnostics-test.log").write_text(
+        "[LINE_FOLLOW] " + json.dumps(observation) + "\n"
+    )
+    append_line(writer, frames)
+    writer.close("complete")
+    record = Recording(tmp_path)
+    check = verify(record)
+    assert (check["matched"], check["proposals"], check["seeds"]) == (3, 1, 1)
+    assert check["reasons"]["未见黑线"] == 1
+    assert record.streams["events"][-1]["source_t"] == pytest.approx(0.2)
+    frame = record.streams["frames"][-1]
+    drawn = image_result(record, frame)
+    assert not drawn["valid"] and drawn["estimate"]["extension"]
+    assert virtual_segment(record, 0.50) is None
+    record.streams["line"][0]["event"] = "applied"
+    assert "控制采用 m" not in status(record, 0.25)
+    assert virtual_segment(record, 0.25) is None
+    (tmp_path / "frames/2.jpeg").write_bytes(packet(False))
+    with pytest.raises(ValueError, match="复放帧 2"):
+        verify(record)
+
+
+@pytest.mark.parametrize("angle", [0.0, 0.1, -0.1])
+def test_reexpress_at_station_without_rotating_a_translation(angle):
+    row = {
+        "station_m": 1.0,
+        "span_m": 1.0,
+        "qualities": [1.0, 1.0],
+        "raw_point": [0, 0.2],
+        "raw_direction": [-math.cos(angle), math.sin(angle)],
+    }
+    actual = residual(row, [0.0, 0.0], [3.0, 0.0], [0.085, -0.15, angle])
+    assert actual == pytest.approx((0.2 * math.cos(angle) - 0.15, 0.0))
+    assert residual(row, [3.0, 0.0], [0.0, 0.0], [0.085, -0.15, angle])[0] == pytest.approx(-actual[0])
+
+
+def test_missing_evidence_and_loss_outrank_mean_gain(tmp_path):
+    frames = [
+        {"t": i / 10, "fps": 10, "annotations": {"valid": True, "lines": [1] if i != 1 else []}}
+        for i in range(3)
+    ]
+    assert list(coverage(frames, np.array([0.02, 0.12, 0.25, 0.6]))) == [
+        "visible",
+        "gap",
+        "recovery",
+        "unknown",
+    ]
+    frames.append({**frames[-1], "t": 0.59})
+    assert list(coverage(frames, np.array([0.59, 0.61]))) == ["recovery", "visible"]
+    baseline = {
+        "name": "a",
+        "status": "complete",
+        "strategy": "straight",
+        "correction": "off",
+        "profile": "same",
+        "verified": True,
+        "resolution": dict.fromkeys(KEYS, 0.005),
+        "groups": {"all": dict.fromkeys(KEYS, 0.20), "gap": dict.fromkeys(KEYS, 0.20)},
+    }
+    candidate = copy.deepcopy(baseline)
+    candidate["strategy"] = "line"
+    repeats = [[baseline] * 3] * 2
+    candidate["controller_sha256"] = "different"
+    with pytest.raises(ValueError, match="配对条件"):
+        compare(baseline, candidate, repeats)
+    del candidate["controller_sha256"]
+    candidate["groups"]["all"]["rms_m"] = 0.01
+    candidate["groups"]["all"]["max_m"] = 0.215
+    assert compare(baseline, candidate, repeats)["all"]["verdict"] == "退化"
+    candidate["groups"]["all"]["max_m"] = 0.20
+    candidate["groups"]["gap"]["max_m"] = 0.215
+    report({"case": (baseline, candidate)}, repeats, tmp_path)
+    with (tmp_path / "pairs.csv").open() as stream:
+        result = next(csv.DictReader(stream))
+    assert result["route"] == "改善" and result["verdict"] == "退化"
+    assert result["local_losses"] == "gap:max_m"
+    candidate["verified"] = False
+    assert compare(baseline, candidate, repeats)["all"]["verdict"] == "无法判定"

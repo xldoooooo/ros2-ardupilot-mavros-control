@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import Enum
 
+from .config import INTERFACE_VERSION, LINE_FOLLOW_PROTOCOL
+
 
 class FlightMode(str, Enum):
     """由机载状态消息报告、GUI 只读展示的控制模式。"""
@@ -24,6 +26,12 @@ class WaypointFlightStrategy(int, Enum):
     STRAIGHT = 0
     AVOID = 1
     HOVER_ON_OBSTACLE = 2
+    LINE_FOLLOW = 3
+
+    @property
+    def requires_avoidance(self) -> bool:
+        """仅规划和遇障悬停需要机载避障就绪。"""
+        return self in (WaypointFlightStrategy.AVOID, WaypointFlightStrategy.HOVER_ON_OBSTACLE)
 
     @property
     def label(self) -> str:
@@ -32,6 +40,7 @@ class WaypointFlightStrategy(int, Enum):
             WaypointFlightStrategy.STRAIGHT: "直线飞行",
             WaypointFlightStrategy.AVOID: "自动避障",
             WaypointFlightStrategy.HOVER_ON_OBSTACLE: "遇到障碍悬停",
+            WaypointFlightStrategy.LINE_FOLLOW: "巡线",
         }[self]
 
     @classmethod
@@ -168,6 +177,8 @@ class VehicleSnapshot:
     )
     reference_phase: int = 0
     flight_strategy: WaypointFlightStrategy = WaypointFlightStrategy.STRAIGHT
+    line_follow_protocol: int = 0  # 本地接口与机载状态共同确认的协议号，0 表示未确认。
+    line_follow_detail: str = ""
     waypoint_configuration_locked: bool = False
     locked_reference_generator: WaypointReferenceGenerator = WaypointReferenceGenerator.STEP_POSITION
     locked_tracking_controller: WaypointTrackingController = WaypointTrackingController.POSITION_PD_DOB
@@ -195,6 +206,18 @@ class VehicleSnapshot:
     max_jitter_ms: float = 0.0
     deadline_miss_count: int = 0
 
+    def strategy_error(self, strategy: WaypointFlightStrategy) -> str:
+        """返回策略准入原因，巡线的视觉降级仅展示，不影响普通直线跟踪。"""
+        if strategy is WaypointFlightStrategy.LINE_FOLLOW:
+            if not self.onboard_available:
+                return "尚未收到有效机载巡线能力状态"
+            if self.interface_version != INTERFACE_VERSION:
+                return f"巡线协议不兼容，飞行接口需要 {INTERFACE_VERSION}，机载上报 {self.interface_version or '未知'}"
+            if self.line_follow_protocol != LINE_FOLLOW_PROTOCOL:
+                return "巡线协议不兼容，请同步更新两端的飞行消息和服务接口"
+        if strategy.requires_avoidance and not self.avoidance_ready:
+            return "机载避障尚未就绪：" + (self.avoidance_detail or "等待规划器、点云和坐标对齐")
+        return ""
 
     @property
     def task_pose(self) -> tuple[float, float, float, float]:

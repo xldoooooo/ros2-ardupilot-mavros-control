@@ -10,6 +10,8 @@ import yaml
 # convention in the downstream FCU odometry, not another body-frame lever arm.
 REFRESH_OFFSET = [0.085, -0.0315, 0.060]
 DEFAULTS = {
+    "strategy": "straight",
+    "line_exit_after_s": 0.0,  # Isolated camera failure experiment. Zero leaves it running.
     "correction": "off",
     "calibration": None,
     "offset": REFRESH_OFFSET,
@@ -77,6 +79,11 @@ def load_experiment(path=None):
         cfg["correction"] = "off"
     if cfg["correction"] not in ("off", "single", "multi"):
         raise ValueError("correction 仅支持 off / single / multi")
+    if cfg["strategy"] not in ("straight", "line", "line_no_camera"):
+        raise ValueError("未知航点实验策略")
+    exit_s = cfg["line_exit_after_s"]
+    if not math.isfinite(exit_s) or exit_s < 0 or (exit_s and cfg["strategy"] != "line"):
+        raise ValueError("视觉退出注入只支持已启用巡线相机的非负秒数")
     _vector(cfg["offset"], 3)
     odin, video = cfg["odin"], cfg["video"]
     from .camera import validate_effects

@@ -1,0 +1,196 @@
+"""Optional vision process using a private sequenced socket, never a vehicle endpoint.
+
+All sources supply acquisition timestamps and images to the same estimator.
+Only its parent can acknowledge raw geometry for use as history.
+"""
+import json
+import socket
+import time
+
+# At 0.7 m/s a 0.30 m usable strip gives about six processing opportunities.
+PROCESS_HZ = 15.
+FRAME_AGE_NS = 120_000_000  # Same new-observation limit as line::Reference.
+IDENTITY = ("task", "segment", "generation", "session", "revision")
+REASONS = {
+    "no_line": "未见黑线", "unreliable": "候选线不可靠", "ambiguous": "存在多条候选线",
+    "image_missing": "图像中断", "bad_image": "图像格式无效", "bad_prediction": "投影预测无效",
+}
+
+
+def send(sock, payload):
+    """One packet or drop. A slow controller must not cause a vision backlog."""
+    try:
+        sock.send(json.dumps(payload, ensure_ascii=False, allow_nan=False,
+                             separators=(",", ":")).encode(), socket.MSG_DONTWAIT)
+        return True
+    except BlockingIOError:
+        return False
+
+
+def drain(sock, estimator, state):
+    """Retain enough raw samples to interpolate, but use only the latest epoch."""
+    while True:
+        try:
+            data = sock.recv(4096, socket.MSG_DONTWAIT)
+        except BlockingIOError:
+            return state
+        if not data:
+            raise EOFError
+        state = json.loads(data)
+        estimator.push(state)
+
+
+class Vision:
+    """Source-independent path. Decode only frames selected for processing."""
+
+    def __init__(self, profile, *, detector=None, require_ack=True):
+        import cv2
+
+        from .detector import Detector
+        from .geometry import Estimator
+
+        cv2.setNumThreads(1)
+        self.detector = detector if detector is not None else Detector()
+        lens = profile.intrinsics
+        self.shape = (lens.height, lens.width)
+        self.estimator = Estimator(lens.camera_matrix, lens.distortion, profile.t_fcu_camera,
+                                   require_ack=require_ack)
+
+    def process(self, image, stamp_ns, state, *, metrics=None, preview=None, refresh=None):
+        """Use original mono8 pixels or an MJPEG buffer and the acquisition time."""
+        import cv2
+        import numpy as np
+
+        result = {key: state[key] for key in IDENTITY}
+        result.update(stamp_ns=stamp_ns, reason="")
+        start = time.monotonic_ns()
+        try:
+            if isinstance(image, np.ndarray) and image.ndim == 2:
+                gray = image
+            else:
+                gray = cv2.imdecode(np.frombuffer(image, np.uint8), cv2.IMREAD_GRAYSCALE)
+            if gray is None or gray.shape != self.shape or gray.dtype != np.uint8:
+                raise ValueError("图像解码失败或分辨率不匹配")
+            decoded = time.monotonic_ns()
+            if metrics is not None:
+                metrics["decode_ms"] = (decoded - start) * 1e-6
+            if refresh is not None:
+                # The sample just after capture can arrive during JPEG decode.
+                latest = refresh()
+                if any(latest[key] != state[key] for key in IDENTITY):
+                    raise ValueError("解码期间航段或基准已变更")
+            hints = self.estimator.predict(stamp_ns, gray.shape)
+            predicted = time.monotonic_ns()
+            detection = self.detector.detect(gray, stamp_ns, **hints)
+            detected = time.monotonic_ns()
+            geometry, reason = self.estimator.update(detection)
+            finished = time.monotonic_ns()
+            result["reason"] = REASONS.get(reason, reason)
+            if geometry is not None:
+                result["geometry"] = geometry
+            if metrics is not None:
+                metrics.update(sync=self.estimator.time_source, delta_ms=self.estimator.sync_delta_ms,
+                               preprocess_ms=detection.preprocess_ms, detect_ms=detection.detect_ms,
+                               geometry_ms=(predicted - decoded + finished - detected) * 1e-6,
+                               valid=bool(detection.valid), roi=bool(detection.used_roi),
+                               fallback=bool(detection.fallback), quality=float(detection.quality))
+            if preview is not None:
+                preview(gray, detection, metrics)
+        except (ValueError, cv2.error) as exc:
+            result["reason"] = str(exc)[:180]
+        return result
+
+
+def run(sock, reader, since, vision, *, hz=PROCESS_HZ, trace=None, preview=None):
+    """Take the newest compressed frame only. A gap has no placeholder observation."""
+    from _correction_native import CaptureRateLimiter
+
+    limit = CaptureRateLimiter(hz)
+    state = None
+
+    def refresh():
+        nonlocal state
+        state = drain(sock, vision.estimator, state)
+        return state
+
+    skipped = expired = selected = dropped = 0
+    while True:
+        item = reader.latest()
+        refresh()
+        if item is None:
+            send(sock, {"status": "巡线图像中断"})
+            continue
+        mono, _, sequence, jpeg = item
+        if mono < since or state is None or not limit.accept(mono):
+            skipped += 1
+            continue
+        now = time.monotonic_ns()
+        age = now - mono
+        if not 0 <= age <= FRAME_AGE_NS:
+            expired += 1
+            continue
+        # Kernel CLOCK_MONOTONIC and ROS system time are sampled on this same host.
+        stamp = time.time_ns() - age
+        selected += 1
+        metrics = None
+        if trace is not None:
+            metrics = {"seq": sequence, "mono_ns": mono, "capture_ms": age * 1e-6, "selected": selected,
+                           "received": reader.received, "invalid": reader.invalid, "missing": reader.missing,
+                           "skipped": skipped, "expired": expired, "dropped": dropped}
+        reply = vision.process(jpeg, stamp, state, metrics=metrics, preview=preview, refresh=refresh)
+        refresh()
+        ready = time.time_ns()
+        if (not all(reply[key] == state[key] for key in IDENTITY) or
+                ready - stamp > FRAME_AGE_NS or not send(sock, reply)):
+            dropped += 1
+        if trace is not None:
+            trace(dict(metrics, stamp_ns=stamp, ready_ns=ready, sent_ns=time.time_ns(),
+                       dropped=dropped, geometry="geometry" in reply, reason=reply["reason"]))
+
+
+def connected(main):
+    """Report a failed start to the controller without taking down its executor."""
+    with socket.socket(fileno=0) as sock:
+        try:
+            main(sock)
+        except (EOFError, ConnectionError):
+            return
+        except Exception as exc:
+            try:
+                send(sock, {"status": f"巡线视觉不可用 · {exc}"[:240]})
+                # The parent owns the lifetime. Avoid losing a diagnostic on a queued write.
+                sock.shutdown(socket.SHUT_WR)
+                while sock.recv(4096):
+                    pass
+            except ConnectionError:
+                pass
+            raise
+
+
+def main(sock):
+    """Resolve the host profile only when selected. No physical camera on simulation."""
+    import select
+
+    from correction_service.config import load_camera_profile
+
+    from project_configuration import config_dir
+
+    from .camera import camera, ready_since
+
+    selected = config_dir()
+    if selected.name == "simulation":
+        raise RuntimeError("仿真未配置巡线图像源")
+    profile = load_camera_profile(selected / "correction")
+    # During fusion the socket is empty. Preload, then block without opening the
+    # device. On cold starts overlap OpenCV loading with the native capture thread.
+    vision = None if select.select([sock], [], [], 0)[0] else Vision(profile)
+    if not sock.recv(1, socket.MSG_PEEK):
+        return
+    with camera(profile) as reader:
+        if vision is None:
+            vision = Vision(profile)
+        run(sock, reader, ready_since(reader, profile), vision)
+
+
+if __name__ == "__main__":
+    connected(main)

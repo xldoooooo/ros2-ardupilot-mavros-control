@@ -47,14 +47,18 @@ ReferenceGeneratorParameters OnboardControlNode::waypoint_reference_parameters()
 
 /** Preserve the permitted strategy and tracking combinations. */
 bool OnboardControlNode::validate_waypoint_configuration(
-  std::uint8_t strategy, std::uint8_t generator, std::uint8_t tracking,
+  std::uint8_t strategy, std::uint8_t line_protocol, std::uint8_t generator, std::uint8_t tracking,
   std::string & reason) const
 {
-  if (strategy > 2 || generator > 3 || tracking > 1) {
-    reason = "未知避障策略、参考生成器或跟踪器";
+  if (strategy > kLineFollow || generator > 3 || tracking > 1) {
+    reason = "未知航点策略、参考生成器或跟踪器";
     return false;
   }
-  if (strategy != 0 && generator == 0) {
+  if (strategy == kLineFollow && line_protocol != ExecuteWaypoints::Request::LINE_FOLLOW_PROTOCOL) {
+    reason = "巡线协议未确认或版本不匹配，请同步更新地面站与机载接口";
+    return false;
+  }
+  if (uses_avoidance(strategy) && generator == 0) {
     reason = "避障任务需要平滑参考，不能选择位置阶跃";
     return false;
   }
@@ -174,7 +178,7 @@ void OnboardControlNode::avoidance_tick()
     }
     return;
   }
-  if (waypoint_flight_strategy_ == 0 || active_task_ != ActiveTask::kWaypoint ||
+  if (!uses_avoidance(waypoint_flight_strategy_) || active_task_ != ActiveTask::kWaypoint ||
     control_mode_ != guided_interfaces::msg::ControlStatus::MODE_WAYPOINT ||
     waypoint_index_ >= waypoints_.size() || avoidance_land_latched_)
   {
@@ -270,7 +274,7 @@ void OnboardControlNode::on_avoidance_result(const Result::SharedPtr message)
     avoidance_component_ready_ = message->ready && valid_limits;
     if (valid_limits) {avoidance_motion_limits_ = limits;}
     avoidance_heartbeat_time_ = now;
-    if (changed && waypoint_flight_strategy_ != 0 && active_task_ == ActiveTask::kWaypoint) {
+    if (changed && uses_avoidance(waypoint_flight_strategy_) && active_task_ == ActiveTask::kWaypoint) {
       avoidance_pending_.reset();
       avoidance_goal_acknowledged_ = false;
       avoidance_plan_sequence_ = 0;
@@ -282,7 +286,7 @@ void OnboardControlNode::on_avoidance_result(const Result::SharedPtr message)
     }
     return;
   }
-  if (active_task_ != ActiveTask::kWaypoint || waypoint_flight_strategy_ == 0 ||
+  if (active_task_ != ActiveTask::kWaypoint || !uses_avoidance(waypoint_flight_strategy_) ||
     avoidance_land_latched_ ||
     message->controller_session != avoidance_controller_session_ ||
     message->task_revision != avoidance_task_revision_ ||

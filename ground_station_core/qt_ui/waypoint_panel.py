@@ -474,7 +474,8 @@ class WaypointPanel(QWidget):
         self.strategy_combo = DownwardComboBox()
         self.strategy_combo.setObjectName("waypointStrategyCombo")
         self.strategy_combo.setToolTip(
-            "起飞前锁定策略；避障无法规划或遇障时制动等待，超时原地降落。"
+            "起飞前锁定策略。巡线仅在可靠黑线或其延长线上横向修正，"
+            "无可靠参考时按直线飞行，不提供避障。避障制动等待超时后原地降落。"
         )
         self.strategy_combo.setProperty("baseToolTip", self.strategy_combo.toolTip())
         for strategy in WaypointFlightStrategy:
@@ -509,7 +510,7 @@ class WaypointPanel(QWidget):
         )
 
         for label_text, combo in (
-            ("避障策略", self.strategy_combo),
+            ("飞行策略", self.strategy_combo),
             ("命令生成", self.reference_combo),
             ("跟踪控制", self.tracking_combo),
         ):
@@ -584,7 +585,7 @@ class WaypointPanel(QWidget):
         """明确显示规划轨迹语义，并约束避障使用连续参考及轨迹跟踪。"""
         strategy = self.selected_strategy()
         automatic = strategy is WaypointFlightStrategy.AVOID
-        obstacle = strategy is not WaypointFlightStrategy.STRAIGHT
+        obstacle = strategy.requires_avoidance
         if not self._locked_configuration and (
                 automatic or (obstacle and self.selected_reference_generator()
                               is WaypointReferenceGenerator.STEP_POSITION)):
@@ -1006,7 +1007,10 @@ class WaypointPanel(QWidget):
                 f"航点 #{snapshot.waypoint_index} {phase}{job}："
                 f"{snapshot.calibration_detail or '等待校准服务状态'}"
             )
-        if snapshot.flight_strategy != WaypointFlightStrategy.STRAIGHT:
+        if self.selected_strategy() is WaypointFlightStrategy.LINE_FOLLOW:
+            reason = snapshot.strategy_error(WaypointFlightStrategy.LINE_FOLLOW)
+            details.append(reason or snapshot.line_follow_detail or "巡线已支持，无可靠黑线参考时按直线飞行")
+        elif WaypointFlightStrategy.from_value(snapshot.flight_strategy).requires_avoidance:
             state = {0: "未启用", 1: "等待可行路线", 2: "执行中", 3: "制动", 4: "超时降落"}
             detail = state.get(snapshot.avoidance_state, "未知状态")
             if snapshot.avoidance_state in (1, 3):

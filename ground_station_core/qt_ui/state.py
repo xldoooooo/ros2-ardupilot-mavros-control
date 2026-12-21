@@ -138,14 +138,9 @@ def derive_availability(
         FlightMode.HOVER,
         FlightMode.WAYPOINT,
     }
-    avoidance_available = (
-        int(selected_strategy) == WaypointFlightStrategy.STRAIGHT.value
-        or snapshot.avoidance_ready
-    )
-    if not avoidance_available and reason == "飞行控制链路已就绪":
-        reason = "机载避障尚未就绪：" + (
-            snapshot.avoidance_detail or "等待规划器、点云和坐标对齐"
-        )
+    strategy_error = snapshot.strategy_error(WaypointFlightStrategy(int(selected_strategy)))
+    if strategy_error and reason == "飞行控制链路已就绪":
+        reason = strategy_error
 
     voltage_reason = takeoff_voltage_reason(snapshot, mode)
     if voltage_reason and reason == "飞行控制链路已就绪":
@@ -160,7 +155,7 @@ def derive_availability(
         takeoff=(
             control_ready
             and not connection_recovery_pending
-            and avoidance_available
+            and not strategy_error
             and not voltage_reason
             and not snapshot.vehicle_abnormal
             and not flight_sequence_active
@@ -173,7 +168,7 @@ def derive_availability(
         hover=control_ready and snapshot.armed and airborne_control_mode,
         waypoint_send=(
             control_ready
-            and avoidance_available
+            and not strategy_error
             and snapshot.armed
             and airborne_control_mode
             and waypoint_count > 0

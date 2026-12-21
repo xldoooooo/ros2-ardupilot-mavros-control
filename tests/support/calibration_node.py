@@ -157,6 +157,8 @@ def execute(h, points, strategy=0, local=False):
     req.coordinate_frame = "odom"
     req.local_coordinates = local
     req.flight_strategy = strategy
+    if strategy == req.STRATEGY_LINE_FOLLOW:
+        req.line_follow_protocol = req.LINE_FOLLOW_PROTOCOL
     req.reference_generator, req.tracking_controller = (2 if strategy == 2 else 0), 1
     req.waypoints = points
     return h.call(h.waypoints, req)

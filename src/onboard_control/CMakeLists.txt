@@ -28,6 +28,7 @@ find_package(std_msgs REQUIRED)
 add_library(dob_controller
   src/dob_controller.cpp
   src/reference_generator.cpp
+  src/line_reference.cpp
 )
 target_include_directories(dob_controller PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -43,6 +44,8 @@ add_executable(onboard_control_node
   src/avoidance_execution.cpp
   src/navigation_frame.cpp
   src/waypoint_calibration.cpp
+  src/line_execution.cpp
+  src/line_worker.cpp
   src/control_diagnostics.cpp
   src/tracking_diagnostics.cpp
 )
@@ -75,6 +78,10 @@ install(DIRECTORY launch deploy DESTINATION share/${PROJECT_NAME})
 
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(test_line_reference test/test_line_reference.cpp)
+  if(TARGET test_line_reference)
+    target_link_libraries(test_line_reference dob_controller Eigen3::Eigen)
+  endif()
   ament_add_gtest(test_navigation_frame test/test_navigation_frame.cpp)
   if(TARGET test_navigation_frame)
     target_include_directories(test_navigation_frame PRIVATE include ${EIGEN3_INCLUDE_DIRS})

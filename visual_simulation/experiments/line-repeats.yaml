@@ -1,0 +1,8 @@
+defaults: {mode: sitl, camera: refresh, scene: standard, seed: 42}
+cases:
+  - {name: straight1, experiment: straight}
+  - {name: tags1, experiment: multi}
+  - {name: straight2, experiment: straight}
+  - {name: tags2, experiment: multi}
+  - {name: straight3, experiment: straight}
+  - {name: tags3, experiment: multi}

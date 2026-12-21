@@ -11,6 +11,9 @@ printf 'Building %s in %s\n' "$revision" "$stack"
 git archive "$revision" src correction_service config/aircraft/simulation \
     config/aircraft/uav002/correction/general_settings.yaml project_configuration.py \
     ground_station_core video_service tests/build_native.sh | tar -xf - -C "$stack"
+if git cat-file -e "$revision:line_follow/worker.py" 2>/dev/null; then
+    git archive "$revision" line_follow | tar -xf - -C "$stack"
+fi
 printf '%s\n' "$revision" > "$stack/revision"
 ln -s "$project/.venv" "$stack/.venv"
 cd "$stack"

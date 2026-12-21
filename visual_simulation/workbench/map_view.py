@@ -10,6 +10,7 @@ from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen, QPolygonF
 from PySide6.QtWidgets import QMenu, QWidget
 
 from ..ground import Ground
+from ..line.overlay import virtual_segment
 from ..metrics import truth_xy
 from ..scene import line_paths, segment_paths
 from .ui import ACCENT, INK, STREAMS, button, combo, image_bgr, label, row
@@ -19,6 +20,7 @@ GAP_S = .25
 LAYERS = {
     "background": "底图纹理", "grid": "坐标网格", "waypoints": "航点与航段",
     "lines": "地面线段", "tags": "Tag", "occluders": "遮挡物", "fov": "相机视场",
+    "extension": "巡线延长线",
     **{key: item[0] for key, item in STREAMS.items()},
 }
 
@@ -446,6 +448,11 @@ class MapView(QWidget):
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.drawPath(path)
             p.restore()
+        if self.visible_layer("extension"):
+            segment = virtual_segment(self.record, self.t)
+            if segment is not None:
+                p.setPen(QPen(QColor("#9840cd"), 2.1, Qt.PenStyle.DashLine))
+                p.drawLine(self.screen(segment[0]), self.screen(segment[1]))
         factor = int(self.factor.currentText()[1:])
         for key, (_, color) in reversed(STREAMS.items()):
             sample = self.rows.get(key)

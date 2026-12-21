@@ -69,6 +69,7 @@
 #include "onboard_control/waypoint_arrival_tracker.hpp"
 #include "onboard_control/avoidance_trajectory.hpp"
 #include "onboard_control/navigation_frame.hpp"
+#include "onboard_control/line_worker.hpp"
 
 namespace onboard_control
 {
@@ -270,7 +271,15 @@ private:
   void begin_avoidance_wait(const SteadyTime & now, const std::string & reason);
   void reset_avoidance();
   bool avoidance_ready(const SteadyTime & now) const;
-  bool validate_waypoint_configuration(std::uint8_t strategy, std::uint8_t generator,
+  // 巡线继承直线参考和输出限额，只有原两种避障策略依赖规划器。
+  static constexpr bool uses_avoidance(std::uint8_t strategy)
+  {
+    return strategy == ExecuteWaypoints::Request::STRATEGY_AVOID ||
+           strategy == ExecuteWaypoints::Request::STRATEGY_HOVER_ON_OBSTACLE;
+  }
+  static constexpr auto kLineFollow = ExecuteWaypoints::Request::STRATEGY_LINE_FOLLOW;
+  bool validate_waypoint_configuration(
+    std::uint8_t strategy, std::uint8_t line_protocol, std::uint8_t generator,
     std::uint8_t tracking, std::string & reason) const;
   void publish_avoidance_path();
   /** Select gains and optionally retain learned disturbance during autonomous planner entry. */
@@ -437,8 +446,35 @@ private:
   SteadyTime last_relative_altitude_time_{}, takeoff_height_wait_started_{};
   bool takeoff_waiting_for_height_{false}, takeoff_request_accepted_{false};
 
+  // Optional vision never owns a flight client or the original waypoint vector.
+  struct LineEvent
+  {
+    const char * event;
+    std::int64_t time_ns, frame_ns;
+    std::uint64_t task, segment, revision, skipped, dropped;
+    line::Adjustment adjustment;
+    std::optional<line::Geometry> history;
+    std::string camera, session;
+  };
+  line::Input line_input(const SteadyTime & now);
+  bool adjust_line_reference(const SteadyTime & now, double dt);
+  std::string line_detail(const SteadyTime & now) const;
+  void stop_line();
+  void record_line_event(const char * event, std::int64_t frame_ns = 0);
+  void flush_line_events(const std::vector<LineEvent> & events);
+  line::Worker line_worker_;
+  line::Reference line_reference_;
+  line::Adjustment line_adjustment_;
+  line::Vec2 line_start_{line::Vec2::Zero()};
+  line::Vec2 line_fusion_start_{line::Vec2::Zero()};  // Rebased hover at the start of the stability window.
+  std::uint64_t line_task_{}, line_events_dropped_{};
+  double line_ground_z_{};  // Flat floor height in FCU-local metres.
+  bool line_active_{}, line_wait_tag_{};
+  SteadyTime line_wait_since_{}, line_last_event_{}, line_last_frame_{};
+  std::vector<LineEvent> line_events_;
+
   // Auto calibration owns only the current arrival action, not the flight controller.
-  enum class CalibrationStage { kIdle, kClaim, kClear, kStart, kRun, kFusion, kSimulationWait };
+  enum class CalibrationStage { kIdle, kClaim, kClear, kStart, kRun, kFusion, kSimulationWait, kLineRelease };
   using CalibrationOwner = correction_interfaces::srv::SetCalibrationOwner;
   using CalibrationClear = correction_interfaces::srv::ClearWindow;
   using CalibrationStart = correction_interfaces::srv::StartCorrection;
@@ -458,6 +494,7 @@ private:
   // Raw odometry does not jump when Tag corrections change the external world frame.
   nav_msgs::msg::Odometry::ConstSharedPtr calibration_odometry_;
   SteadyTime calibration_odometry_time_{};
+  std::int64_t calibration_odometry_arrival_ns_{};
   Eigen::Vector2d calibration_hold_position_{Eigen::Vector2d::Zero()};
   Eigen::Vector3d calibration_control_velocity_{Eigen::Vector3d::Zero()};
   double calibration_hold_yaw_{0.0}, calibration_control_frame_yaw_{0.0};

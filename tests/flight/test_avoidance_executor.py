@@ -396,7 +396,8 @@ def test_timeout_land_retries_pending_expiry_and_disarm_latch(avoidance_node):
     assert len(attempts) == count
 
 
-def test_takeoff_preserves_preflight_configuration_and_failure_unlocks(avoidance_node):
+@pytest.mark.parametrize("strategy", [2, 3])
+def test_takeoff_preserves_preflight_configuration_and_failure_unlocks(avoidance_node, strategy):
     """Takeoff cancellation must not erase the new lock; failed unarmed attempts leave no lock."""
     from mavros_msgs.srv import SetMode, CommandBool, CommandTOL
     from guided_interfaces.msg import ControlStatus, CommandResult
@@ -413,7 +414,9 @@ def test_takeoff_preserves_preflight_configuration_and_failure_unlocks(avoidance
         request = h.request(FlightCommand)
         request.command, request.ttl_ms = FlightCommand.Request.COMMAND_TAKEOFF, 3000
         request.value = 2.
-        request.flight_strategy, request.reference_generator, request.tracking_controller = 2, 2, 1
+        request.flight_strategy, request.reference_generator, request.tracking_controller = strategy, 2, 1
+        if strategy == request.STRATEGY_LINE_FOLLOW:
+            request.line_follow_protocol = request.LINE_FOLLOW_PROTOCOL
         assert h.call(h.flight, request).accepted
         return request.sequence
 
@@ -424,6 +427,12 @@ def test_takeoff_preserves_preflight_configuration_and_failure_unlocks(avoidance
         assert not h.status[-1].armed
 
     # No fictitious mode service exists yet: ensure_guided fails synchronously within takeoff.
+    if strategy == 3:
+        missing = h.request(FlightCommand)
+        missing.command, missing.ttl_ms, missing.value = missing.COMMAND_TAKEOFF, 3000, 2.
+        missing.flight_strategy = strategy
+        refused = h.call(h.flight, missing)
+        assert not refused.accepted and "协议" in refused.message
     failed_unlocked(takeoff())
     mode_accept, arm_accept = False, False
     calls = []
@@ -467,12 +476,15 @@ def test_takeoff_preserves_preflight_configuration_and_failure_unlocks(avoidance
     status = h.status[-1]
     assert status.waypoint_configuration_locked
     assert (status.flight_strategy, status.locked_reference_generator,
-            status.locked_tracking_controller) == (2, 2, 1)
+            status.locked_tracking_controller) == (strategy, 2, 1)
     assert calls[-1] == ("takeoff", 2.)
-    for changed in [(0, 2, 1), (2, 1, 1), (2, 2, 0)]:
+    for changed in [(0, 2, 1), (strategy, 1, 1), (strategy, 2, 0)]:
         response = h.execute(*changed)
         assert not response.accepted
         assert "禁止修改" in response.message
+    if strategy == 3:
+        assert not status.line_follow_detail and not h.requests
+        return
     h.policy = "clear"
     h.motion_limits = (.6, .2, 1.7, 1.4)
     h.spin(1.1)  # Different native limits must not override clear obstacle-hover flight shaping.

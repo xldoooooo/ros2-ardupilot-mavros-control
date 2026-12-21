@@ -175,7 +175,7 @@ class Mission:
         self.gated = True
 
     def execute(self):
-        """Run existing STRAIGHT, trapezoidal profile and trajectory PD+DOB."""
+        """Compare the selected lateral strategy on one trapezoidal trajectory PD+DOB profile."""
         from ground_station_core.models import (
             WaypointFlightStrategy,
             WaypointReferenceGenerator,
@@ -206,8 +206,9 @@ class Mission:
             raise ValueError("SITL 需要航点，启用校准还需至少一个指定 tag_id 的航点")
         if self.options["baseline_hold_s"] and mode != "off":
             raise ValueError("首点分段悬停仅用于无校准对照，校准任务须保留完整滑窗")
+        strategy = self.options["strategy"]
         profile = (
-            WaypointFlightStrategy.STRAIGHT,
+            WaypointFlightStrategy.STRAIGHT if strategy == "straight" else WaypointFlightStrategy.LINE_FOLLOW,
             WaypointReferenceGenerator.TRAPEZOIDAL_PROFILE,
             WaypointTrackingController.TRAJECTORY_PD_DOB,
         )
@@ -254,6 +255,10 @@ class Mission:
             raise RuntimeError("新实验必须以空窗口和无修正的 Odin session 开始")
         self.wait(lambda: self.telemetry.prearm, 60, "ArduCopter 飞前自检")
         self._gate()
+        if strategy != "straight":
+            error = self.ctrl.snapshot().strategy_error(profile[0])
+            if error:
+                raise RuntimeError(error)
         height = points[0].z
         self.finish(self.ctrl.request_takeoff(height, *profile))
         self.wait(
@@ -378,6 +383,9 @@ def run(spec):
                 obs.destroy_node()
             if rclpy.ok():
                 rclpy.shutdown()
+            if rec.manifest["experiment"]["strategy"] != "straight" and obs:
+                from ..line.collect import append_line
+                append_line(rec, obs.feed.frames)
         except Exception as exc:  # noqa: BLE001 - preserve both the primary and cleanup errors.
             traceback.print_exc()
             status, error = "failed", error or str(exc)

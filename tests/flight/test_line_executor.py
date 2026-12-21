@@ -1,0 +1,257 @@
+"""Exercise the production executor on localhost without a camera or a vehicle."""
+# ruff: noqa: F401,F811  # pytest resolves the two imported fixtures by parameter name.
+import os
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+from tests.support.avoidance_node import avoidance_node
+from tests.support.calibration_node import calibration_node, execute, point
+
+pytestmark = pytest.mark.integration
+DOUBLE = Path(__file__).resolve().parents[1] / "support" / "line_worker.py"
+WORKER = {"line_follow_worker": str(DOUBLE), "waypoint_hold_seconds": .12}
+
+
+@pytest.fixture(autouse=True)
+def worker_files(tmp_path, monkeypatch):
+    """The double uses this fixture's project interpreter and private traces."""
+    monkeypatch.setenv("PATH", str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"])
+    monkeypatch.setenv("TEST_LINE_DIR", str(tmp_path))
+    (tmp_path / "mode").write_text("ok")
+    (tmp_path / "events").touch()
+    return tmp_path
+
+
+def submit(h, points, *, generator=0, tracking=1, protocol=1, local=False):
+    """Use a real generated request and the real executor's authoritative checks."""
+    from guided_interfaces.srv import ExecuteWaypoints
+    req = h.request(ExecuteWaypoints)
+    req.ttl_ms, req.coordinate_frame, req.local_coordinates = 3000, "odom", local
+    req.flight_strategy = req.STRATEGY_LINE_FOLLOW
+    req.line_follow_protocol = protocol
+    req.reference_generator, req.tracking_controller = generator, tracking
+    req.waypoints = points
+    return h.call(h.waypoints, req)
+
+
+def basis(h):
+    """Publish explicit uncorrected status, independent of the Tag service."""
+    h.extnav.horizontal_reference_mode = h.extnav.final_sample_reference_mode = "local_identity_origin"
+    h.spin(.1)
+
+
+@pytest.mark.parametrize("avoidance_node", [{"line_follow_worker": str(DOUBLE.with_suffix(".missing"))}],
+                         indirect=True)
+def test_missing_program_keeps_original_waypoint(avoidance_node):
+    """An absent optional executable is distinct from a protocol mismatch."""
+    from guided_interfaces.msg import CommandResult
+    h = avoidance_node
+    assert submit(h, [point(.8, calibration=False)]).accepted
+    h.until(lambda: "未安装或启动失败" in h.status[-1].line_follow_detail)
+    assert h.status[-1].target_position.y == 0.
+    h.position_x = .8
+    h.until(lambda: any(r.final and r.command == "waypoints" and
+                        r.status == CommandResult.STATUS_SUCCEEDED for r in h.results))
+    h.until(lambda: not h.status[-1].line_follow_detail)
+
+
+@pytest.mark.parametrize("avoidance_node", [WORKER], indirect=True)
+def test_mode_takeover_releases_active_camera(calibration_node, worker_files):
+    """An independent flight-mode takeover retires a live worker and its correction."""
+    h = calibration_node
+    basis(h)
+    assert submit(h, [point(2., calibration=False)]).accepted
+    h.until(lambda: h.status[-1].target_position.y > .04)
+    h.state.mode = "STABILIZE"
+    h.until(lambda: not h.status[-1].line_follow_detail)
+    h.until(lambda: "close" in (worker_files / "events").read_text())
+    assert not h.starts and not h.land_calls
+
+
+@pytest.mark.parametrize("generator", range(4))
+@pytest.mark.parametrize("tracking", range(2))
+def test_without_optional_module(avoidance_node, generator, tracking):
+    """All original straight pairings work with no visual package or service installed."""
+    from guided_interfaces.srv import FlightCommand
+    h = avoidance_node
+    pts = [point(2., calibration=False)]
+    assert h.status[-1].line_follow_protocol == 1
+    for protocol in (0, 2):
+        response = submit(h, pts, generator=generator, tracking=tracking, protocol=protocol)
+        assert not response.accepted and "协议" in response.message
+    assert submit(h, pts, generator=generator, tracking=tracking, local=True).accepted
+    h.until(lambda: "未配置" in h.status[-1].line_follow_detail)
+    s = h.status[-1]
+    assert s.flight_strategy == 3 and s.locked_reference_generator == generator
+    assert not execute(h, pts).accepted  # Cannot change strategy with a live flight lock.
+    assert not h.requests and h.command(FlightCommand.Request.COMMAND_CANCEL).accepted
+    h.until(lambda: not h.status[-1].line_follow_detail)
+
+
+@pytest.mark.parametrize("avoidance_node", [WORKER], indirect=True)
+def test_worker_missing_planner_cancel_and_replacement(calibration_node, worker_files):
+    """No unselected starts, no planner dependency, and no stale task on rapid restart."""
+    from guided_interfaces.srv import FlightCommand
+    h = calibration_node
+    events = worker_files / "events"
+    h.last_bridge_heartbeat = time.monotonic() + 20.
+    basis(h)
+    h.until(lambda: not h.status[-1].avoidance_ready)
+    assert not events.read_text()
+    pts = [point(3., calibration=False)]
+    assert submit(h, pts).accepted
+    h.until(lambda: h.status[-1].target_position.y > .08)
+    assert not h.requests
+    (worker_files / "mode").write_text("empty")
+    assert submit(h, pts).accepted
+    h.until(lambda: events.read_text().count("open") == 2 and "无黑线" in h.status[-1].line_follow_detail)
+    assert [s.split()[0] for s in events.read_text().splitlines()] == ["open", "close", "open"]
+    assert h.status[-1].target_position.y == 0.
+    assert h.command(FlightCommand.Request.COMMAND_CANCEL).accepted
+    h.until(lambda: events.read_text().count("close") == 2)
+    assert not h.land_calls
+
+
+@pytest.mark.parametrize("avoidance_node", [WORKER], indirect=True)
+@pytest.mark.parametrize("fault,why", [("late", "过期"), ("repeat", "乱序"), ("crash", "退出"),
+                                       ("config", "标定无效"), ("stall", "停滞")])
+def test_faults_do_not_block_executor(calibration_node, worker_files, fault, why):
+    """Slow, invalid or failed optional vision does not prevent movement or cancel."""
+    from guided_interfaces.srv import FlightCommand
+    h = calibration_node
+    basis(h)
+    (worker_files / "mode").write_text(fault)
+    assert submit(h, [point(3., calibration=False)]).accepted
+    h.until(lambda: why in h.status[-1].line_follow_detail)
+    assert abs(h.status[-1].target_position.x - 3.) < .001
+    if fault != "repeat":  # The double can produce one fresh frame before repeating it.
+        assert h.status[-1].target_position.y == 0.
+    assert not h.land_calls and h.command(FlightCommand.Request.COMMAND_HOVER).accepted
+    h.until(lambda: not h.status[-1].line_follow_detail)
+    pid = int((worker_files / "events").read_text().split()[1])
+    h.until(lambda: not Path(f"/proc/{pid}").exists())
+
+
+@pytest.mark.parametrize(("avoidance_node", "timeout"), [
+    (WORKER, False), (dict(WORKER, calibration_timeout_seconds=.15), True),
+], indirect=["avoidance_node"])
+def test_tag_waits_for_a_stuck_camera_owner(calibration_node, worker_files, timeout):
+    """A worker ignoring shutdown must actually exit before Tag can take ownership."""
+    h = calibration_node
+    basis(h)
+    events = worker_files / "events"
+    assert submit(h, [point(2.), point(5., calibration=False)]).accepted
+    h.until(lambda: h.status[-1].target_position.y > .06)
+    (worker_files / "mode").write_text("stuck_owner")
+    h.until(lambda: "stuck" in events.read_text())
+    process = Path("/proc") / events.read_text().split()[1]
+    h.position_x = h.external_x = 2.
+    h.until(lambda: bool(h.land_calls if timeout else h.starts), 7.)
+    if timeout:
+        assert "LAND" in h.land_calls and not h.starts and not h.calibration.automatic_owner
+        h.until(lambda: not process.exists())
+    else:
+        assert not process.exists() and h.calibration.automatic_owner and not h.land_calls
+    assert "close" not in events.read_text()
+
+
+@pytest.mark.parametrize("avoidance_node", [WORKER], indirect=True)
+def test_fusion_does_not_resume_while_the_hover_frame_is_moving(calibration_node, worker_files):
+    """The EKF may be correcting its origin even when both velocity messages say zero."""
+    h = calibration_node
+    basis(h)
+    assert submit(h, [point(2.), point(5., calibration=False)]).accepted
+    h.until(lambda: h.status[-1].target_position.y > .06)
+    h.position_x = h.external_x = 2.
+    h.until(lambda: bool(h.starts), 7.)
+    h.extnav.correction_y_m = -.20
+    h.extnav.horizontal_reference_mode = h.extnav.final_sample_reference_mode = "tag_world_xy_local_z"
+    h.finish_calibration()
+    # Inside the original position tolerance, but a shift of 8 cm per hold window.
+    for i in range(1, 11):
+        h.position_y = -.02 * i
+        h.spin(.03)
+    assert h.status[-1].calibration_active
+    events = worker_files / "events"
+    assert events.read_text().count("open") == 1
+    h.until(lambda: not h.status[-1].calibration_active and events.read_text().count("open") == 2)
+    assert not h.land_calls
+
+
+@pytest.mark.parametrize("avoidance_node", [dict(WORKER, line_follow_preload=True)], indirect=True)
+@pytest.mark.parametrize("finish", ["resume", "lost", "last", "cancel", "cancel_at_fusion", "session", "failure"])
+def test_tag_owns_camera_through_fusion(calibration_node, worker_files, finish):
+    """Observe real release ordering, inspection, fusion gating and retained raw geometry."""
+    from guided_interfaces.srv import FlightCommand
+    h = calibration_node
+    basis(h)
+    events = worker_files / "events"
+    pts = [point(2., inspection=True)]
+    if finish != "last":
+        pts.append(point(5., calibration=False))
+    assert not submit(h, pts, local=True).accepted
+    assert submit(h, pts).accepted
+    h.until(lambda: h.status[-1].target_position.y > .06)
+    h.position_x = h.external_x = 2.
+    h.until(lambda: bool(h.starts), 7)
+    assert len(h.captures) == 1 and h.calibration.automatic_owner
+    assert [s.split()[0] for s in events.read_text().splitlines()] == ["open", "close"]
+    assert not Path("/proc/" + events.read_text().split()[1]).exists()
+    assert abs(h.status[-1].target_position.y) < .001
+    if finish in ("session", "failure"):
+        if finish == "session":
+            h.extnav.odin_session_id = "new"
+        else:
+            h.calibration.state = h.calibration.STATE_FAILED
+            h.calibration.last_error = "camera busy"
+        h.until(lambda: bool(h.land_calls))
+        assert events.read_text().count("open") == 1
+        return
+    if finish == "cancel":
+        assert h.command(FlightCommand.Request.COMMAND_CANCEL).accepted
+        h.finish_calibration()
+        h.spin(.4)
+        assert not h.status[-1].line_follow_detail and events.read_text().count("open") == 1
+        return
+    # A changed pose deliberately prevents fusion despite a matching final sample and ACK.
+    h.external_x = 2.7
+    h.extnav.correction_y_m = -.15
+    h.extnav.horizontal_reference_mode = h.extnav.final_sample_reference_mode = "tag_world_xy_local_z"
+    h.finish_calibration()
+    h.spin(.45)
+    assert h.status[-1].calibration_active and events.read_text().count("open") == 1
+    started = worker_files / "started"
+    if finish == "last":
+        assert len(started.read_text().splitlines()) == 1
+    else:
+        h.until(lambda: len(started.read_text().splitlines()) == 2)
+    if finish == "cancel_at_fusion":
+        pid = int(started.read_text().splitlines()[-1])
+        assert h.command(FlightCommand.Request.COMMAND_CANCEL).accepted
+        h.until(lambda: not Path(f"/proc/{pid}").exists())
+        assert events.read_text().count("open") == 1
+        return
+    (worker_files / "mode").write_text("config" if finish == "lost" else "empty")
+    h.calibration.automatic_owner_releasing = True
+    h.position_x = h.external_x
+    h.until(lambda: not h.status[-1].calibration_active)
+    h.spin(.2)
+    assert events.read_text().count("open") == 1
+    assert abs(h.status[-1].target_position.y) < .001
+    h.calibration.automatic_owner_releasing = False
+    if finish == "last":
+        h.spin(.3)
+        assert not h.status[-1].line_follow_detail and events.read_text().count("open") == 1
+        return
+    h.until(lambda: events.read_text().count("open") == 2)
+    h.until(lambda: ("标定无效" if finish == "lost" else "无黑线") in h.status[-1].line_follow_detail)
+    h.until(lambda: abs(h.status[-1].target_position.y - .05) < .002)
+    assert abs(h.status[-1].target_position.x - 5.) < .001
+    assert not h.land_calls and len(h.captures) == 1
+    if finish == "resume":
+        (worker_files / "mode").write_text("ok")
+        h.until(lambda: "巡线观测" in h.status[-1].line_follow_detail)
+        assert abs(h.status[-1].target_position.y - .05) < .003

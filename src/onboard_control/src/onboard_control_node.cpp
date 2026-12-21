@@ -25,8 +25,8 @@ namespace onboard_control
 namespace
 {
 
-// 3.6 adds independent inspection/calibration waypoint actions and calibration status.
-constexpr char kInterfaceVersion[] = "3.6";
+// 3.7 requires explicit line-follow capability and a matching request protocol.
+constexpr char kInterfaceVersion[] = "3.7";
 constexpr std::uint32_t kMinimumTtlMs = 50;
 constexpr std::uint32_t kMaximumTtlMs = 10000;
 constexpr std::uint32_t kMinimumLeaseMs = 300;
@@ -383,6 +383,9 @@ OnboardControlNode::OnboardControlNode(const rclcpp::NodeOptions & options)
   initialize_reboot();
   initialize_navigation();
   initialize_calibration();
+  line_ground_z_ = declare_parameter("line_ground_z_m", 0.);
+  line_worker_.configure(declare_parameter<std::string>("line_follow_worker", ""),
+    declare_parameter("line_follow_preload", false));
   set_mode_client_ = create_client<mavros_msgs::srv::SetMode>(mavros_prefix_ + "/set_mode");
   arming_client_ = create_client<mavros_msgs::srv::CommandBool>(mavros_prefix_ + "/cmd/arming");
   takeoff_client_ = create_client<mavros_msgs::srv::CommandTOL>(mavros_prefix_ + "/cmd/takeoff");
@@ -984,8 +987,8 @@ void OnboardControlNode::on_flight_command(
         response->message = "等待飞控 Home 相对高度遥测，暂不能换算起飞目标";
         return;
       }
-      if (!validate_waypoint_configuration(request->flight_strategy, request->reference_generator,
-          request->tracking_controller, reason) ||
+      if (!validate_waypoint_configuration(request->flight_strategy, request->line_follow_protocol,
+          request->reference_generator, request->tracking_controller, reason) ||
         waypoint_configuration_change_locked(request->flight_strategy,
           static_cast<ReferenceGeneratorType>(request->reference_generator),
           static_cast<TrackingControllerType>(request->tracking_controller)))
@@ -993,7 +996,7 @@ void OnboardControlNode::on_flight_command(
         response->message = reason.empty() ? "飞行配置已锁定，禁止中途更换" : reason;
         return;
       }
-      if (request->flight_strategy != 0 && !avoidance_ready(SteadyClock::now())) {
+      if (uses_avoidance(request->flight_strategy) && !avoidance_ready(SteadyClock::now())) {
         response->message = "机载避障地图/坐标/规划服务尚未就绪，拒绝避障起飞";
         return;
       }
@@ -1183,17 +1186,17 @@ void OnboardControlNode::on_execute_waypoints(
       requested_reference_generator,
       requested_tracking_controller))
   {
-    response->message = "飞行过程中禁止修改避障策略、命令生成或跟踪控制；请先降落并解除武装";
+    response->message = "飞行过程中禁止修改航点策略、命令生成或跟踪控制；请先降落并解除武装";
     return;
   }
 
-  if (!validate_waypoint_configuration(request->flight_strategy, request->reference_generator,
-      request->tracking_controller, reason))
+  if (!validate_waypoint_configuration(request->flight_strategy, request->line_follow_protocol,
+      request->reference_generator, request->tracking_controller, reason))
   {
     response->message = reason;
     return;
   }
-  if (request->flight_strategy != 0 && !avoidance_ready(SteadyClock::now())) {
+  if (uses_avoidance(request->flight_strategy) && !avoidance_ready(SteadyClock::now())) {
     response->message = "机载避障地图/坐标/规划服务尚未就绪，拒绝避障航点任务";
     return;
   }
@@ -1465,6 +1468,13 @@ void OnboardControlNode::activate_waypoint_execution(const CommandIdentity & com
   target_yaw_rate_ = 0.0;
   // Do not clear the same compensation again after the waypoint start-speed gate.
   activate_tracking_controller(active_tracking_controller_, true);
+  if (waypoint_flight_strategy_ == kLineFollow) {
+    line_active_ = true;
+    line_last_frame_ = SteadyClock::now();
+    ++line_task_;
+    line_start_ = vehicle_.position.head<2>();
+    record_line_event("start");
+  }
   initialize_waypoint_segment();
   control_mode_ = guided_interfaces::msg::ControlStatus::MODE_WAYPOINT;
   std::ostringstream stream;
@@ -1531,6 +1541,7 @@ void OnboardControlNode::activate_tracking_controller(
 /** Retire waypoint references and pending calibration on every control handover. */
 void OnboardControlNode::reset_waypoint_reference_state()
 {
+  stop_line();
   if (calibration_stage_ != CalibrationStage::kIdle) {
     calibration_detail_ = "自动校准已停止：航点控制已被接管";
     stop_waypoint_calibration();
@@ -1603,7 +1614,7 @@ void OnboardControlNode::initialize_waypoint_segment()
   active_reference_phase_ = generated.phase;
   generator_waypoint_index_ = waypoint_index_;
   generator_waypoint_initialized_ = true;
-  if (waypoint_flight_strategy_ != 0) {
+  if (uses_avoidance(waypoint_flight_strategy_)) {
     reset_avoidance();
     reference_.position = vehicle_.position;
     reference_.velocity.setZero();
@@ -2238,6 +2249,7 @@ void OnboardControlNode::update_waypoint_executor(
   }
 
   if (calibration_stage_ != CalibrationStage::kIdle) {
+    if (line_active_) {line_reference_.observe_raw(line_input(now));}
     update_waypoint_calibration(now);
     return;
   }
@@ -2251,7 +2263,7 @@ void OnboardControlNode::update_waypoint_executor(
 
   const double previous_yaw = reference_.yaw;
   bool reference_finished = false;
-  if (waypoint_flight_strategy_ == 0) {
+  if (!uses_avoidance(waypoint_flight_strategy_)) {
     // 原直线数值路径保持原样，不依赖规划器、点云、结果年龄或等待状态。
     const GeneratedReference generated = navigation_reference_join_.update(
       reference_generator_->update(dt_seconds), dt_seconds);
@@ -2259,6 +2271,10 @@ void OnboardControlNode::update_waypoint_executor(
     target_yaw_rate_ = generated.yaw_rate;
     active_reference_phase_ = generated.phase;
     reference_finished = generated.finished;
+    if (line_active_) {
+      const bool neutral = adjust_line_reference(now, dt_seconds);
+      reference_finished = reference_finished && neutral;
+    }
   } else {
     if (!update_avoidance_reference(now, dt_seconds)) {return;}
     reference_finished = active_reference_phase_ == ReferencePhase::kComplete;
@@ -2331,6 +2347,7 @@ void OnboardControlNode::complete_waypoint()
     active_task_ = ActiveTask::kNone;
     reset_avoidance();
     waypoint_index_ = waypoints_.size() - 1;
+    stop_line();
     control_mode_ = guided_interfaces::msg::ControlStatus::MODE_HOVER;
     reference_.velocity.setZero();
     reference_.acceleration.setZero();
@@ -2472,7 +2489,8 @@ void OnboardControlNode::publish_attitude_setpoint(
   bool use_output_jerk = hover_output_jerk_;
   if (active_task_ == ActiveTask::kWaypoint) {
     // Startup hover and replanning waits remain part of the same waypoint strategy.
-    use_output_jerk = waypoint_output_jerk_[waypoint_flight_strategy_];
+    use_output_jerk = waypoint_output_jerk_[uses_avoidance(waypoint_flight_strategy_) ?
+      waypoint_flight_strategy_ : 0];
   } else if (control_mode_ == guided_interfaces::msg::ControlStatus::MODE_MOTION) {
     use_output_jerk = motion_output_jerk_;
   } else if (control_mode_ == guided_interfaces::msg::ControlStatus::MODE_FAILSAFE_HOLD) {
@@ -2599,6 +2617,8 @@ void OnboardControlNode::status_tick()
   guided_interfaces::msg::ControlStatus message;
   message.header.stamp = get_clock()->now();
   message.interface_version = kInterfaceVersion;
+  message.line_follow_protocol = guided_interfaces::msg::ControlStatus::LINE_FOLLOW_PROTOCOL;
+  message.line_follow_detail = line_detail(now);
   message.calibration_active = calibration_stage_ != CalibrationStage::kIdle;
   message.calibration_job_id = calibration_job_;
   message.calibration_detail = calibration_detail_;

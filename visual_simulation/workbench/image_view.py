@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from math import isfinite
 from time import perf_counter
 
 import cv2
@@ -11,6 +12,19 @@ from PySide6.QtGui import QColor, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import QWidget
 
 from .ui import AXES, button, combo, image_bgr, label, row
+
+
+def _line_coordinates(estimate):
+    """An optional external result can omit or misformat drawing coordinates."""
+    for key, size in (("segments", 4), ("extension", 2)):
+        points = estimate.get(key, [])
+        if not isinstance(points, list) or any(
+            not isinstance(point, (tuple, list)) or len(point) != size
+            or not all(isinstance(x, (int, float)) and isfinite(x) for x in point)
+            for point in points
+        ):
+            return False
+    return True
 
 
 def _render(renderer, pose, effects, seed):
@@ -61,7 +75,7 @@ class CameraView(QWidget):
         self.offset = QPointF()
         self.drag = None
         self.playing = False
-        self.setToolTip("滚轮缩放，拖动画面，双击还原。真值青、估计黄、拒收红、重投影紫。X 红、Y 绿、Z 蓝。")
+        self.setToolTip("滚轮缩放，拖动画面，双击还原。真值青、检测黄、拒收红、延长线紫色虚线。X 红、Y 绿、Z 蓝。")
 
     def shutdown(self):
         self.timer.stop()
@@ -153,6 +167,14 @@ class CameraView(QWidget):
             if not results:
                 fields.append("该帧无算法结果")
             for result in results:
+                if result.get("kind") == "line":
+                    estimate = result.get("estimate", {})
+                    fields.append(str(estimate.get("label") or result.get("reason") or "巡线"))
+                    if not _line_coordinates(estimate):
+                        fields.append("巡线叠加坐标无效")
+                    elif estimate.get("extension"):
+                        fields.append("紫虚线 · 可信延长")
+                    continue
                 if not result.get("valid"):
                     fields.append(result.get("reason") or "无效")
                     continue
@@ -279,13 +301,27 @@ class CameraView(QWidget):
         mode = self.overlay.currentIndex()
         if mode in (1, 3):
             for line in geometry.get("lines", []):
-                p.setPen(QPen(QColor("#42eaca"), 1.6, Qt.PenStyle.DashLine))
+                # A wider dashed stroke keeps the truth visible under coincident estimates.
+                width = 6.5 if mode == 3 and any(r.get("kind") == "line" for r in results) else 1.6
+                p.setPen(QPen(QColor("#42eaca"), width, Qt.PenStyle.DashLine))
                 p.drawPolyline(QPolygonF([self.point(*xy) for xy in line["pixels"]]))
             for tag in geometry.get("tags", []):
                 title = "真值" if tag.get("visible", True) else "真值·遮挡"
                 self._draw_tag(p, tag, QColor("#42eaca"), title)
         if mode in (2, 3):
             for result in results:
+                if result.get("kind") == "line":
+                    estimate = result.get("estimate", {})
+                    if not _line_coordinates(estimate):
+                        continue
+                    if pixels := estimate.get("extension"):
+                        p.setPen(QPen(QColor("#bb6bf0"), 2, Qt.PenStyle.DashLine))
+                        p.drawPolyline(QPolygonF([self.point(*xy) for xy in pixels]))
+                    # Give actual detections priority where the extension coincides with them.
+                    p.setPen(QPen(QColor("#ffd365" if result.get("valid") else "#fc7961"), 3.5))
+                    for x, y, u, v in estimate.get("segments", []):
+                        p.drawLine(self.point(x, y), self.point(u, v))
+                    continue
                 if result.get("kind") != "tag":
                     continue
                 if result.get("valid"):

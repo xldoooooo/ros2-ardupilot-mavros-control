@@ -52,7 +52,7 @@ Odin 设备经项目驱动输出 `/odin1/odometry_highfreq`，其 pose 为 `odom
 
 机载控制器将业务目标送给 `avoidance_bridge`。桥把 FCU 状态和目标转换到规划坐标，交给原生规划器，并将结果中的轨迹段转换回控制坐标。桥自身不建图、不搜索，也不按自己的周期替规划器重规划。
 
-默认 CPU 规划器位于仓库外的独立 `dyn_small_obs_avoidance-ros2` 工作区，读取 Odin 降采样点云及桥适配后的里程计，负责地图与搜索。控制器消费多项式轨迹及其限额，负责实际跟踪和航点到达判定。直线、遇障悬停、自主避障三种策略在控制器中衔接；普通直线任务不依赖规划器。
+默认 CPU 规划器位于仓库外的独立 `dyn_small_obs_avoidance-ros2` 工作区，读取 Odin 降采样点云及桥适配后的里程计，负责地图与搜索。控制器消费多项式轨迹及其限额，负责实际跟踪和航点到达判定。只有遇障悬停和自主避障要求避障就绪。直线和[巡线](line-follow.md)复用直线参考与跟踪器。巡线进程只提出独立的 raw 几何，控制器复核后按当前变换增补横向参考。
 
 FPGA 模块是可移除的另一后端，内部仍包含 CPU 处理，真实求解来源可能为直接路径、CPU 回退或 FPGA 参与。管理器经 `/avoidance/backend/select` 启动并检查后端，再切换桥的规划命名空间；默认启动 CPU。FPGA 不替代机载控制器，也不直接连接飞控执行链。详见 [避障桥](../src/avoidance_bridge/README.md)和 [FPGA 模块](../fpga_avoidance/README.md)。
 
@@ -69,7 +69,7 @@ FPGA 模块是可移除的另一后端，内部仍包含 CPU 处理，真实求�
 | 边界 | 协议 / 核心接口 | 内容 |
 | --- | --- | --- |
 | 上位机 ↔ 地面站 | WebSocket；[协议说明](websocket/上位机-WebSocket%20对接.md) | 高层业务命令、状态和巡检回执 |
-| 地面站 ↔ 机载控制器 | ROS 2；[guided_interfaces](../src/guided_interfaces/) 飞行接口 3.6 | `AcquireControl`、`FlightCommand`、`ExecuteWaypoints`、`ControlHeartbeat`、`ControlStatus` |
+| 地面站 ↔ 机载控制器 | ROS 2；[guided_interfaces](../src/guided_interfaces/) 飞行接口 3.7 | `AcquireControl`、`FlightCommand`、`ExecuteWaypoints`、`ControlHeartbeat`、`ControlStatus` |
 | 控制器 ↔ 避障桥 | ROS 2；`AvoidanceRequest` / `AvoidanceResult` | 带任务身份的请求、轨迹段、规划状态与运动限额 |
 | 避障桥 ↔ 规划后端 | 外部 `path_planning` 接口 | `SetGoal`、`PlanMotion`、`PlanResult`；CPU / FPGA 使用不同命名空间 |
 | 修正调用方 ↔ 修正服务 ↔ extnav | ROS 2；[correction_interfaces](../src/correction_interfaces/) 2.0 | 资源所有权、采样/清窗/停止、候选应用、修正及最终样本身份 |

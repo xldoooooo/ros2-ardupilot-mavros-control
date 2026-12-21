@@ -109,7 +109,7 @@ def test_normal_capture_cleanup_waits_for_application(calibration_node):
 
 
 @pytest.mark.parametrize("avoidance_node", [{"waypoint_hold_seconds": .1}], indirect=True)
-@pytest.mark.parametrize("strategy", [0, 2])
+@pytest.mark.parametrize("strategy", [0, 2, 3])
 def test_last_point_and_next_segment(calibration_node, strategy):
     """The final point waits for applied/fused evidence; FIRST/NEXT follow the task window."""
     h = calibration_node

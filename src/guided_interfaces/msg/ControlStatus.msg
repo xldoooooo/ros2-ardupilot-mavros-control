@@ -28,6 +28,9 @@ uint8 REFERENCE_PHASE_COMPLETE=6
 uint8 STRATEGY_STRAIGHT=0
 uint8 STRATEGY_AVOID=1
 uint8 STRATEGY_HOVER_ON_OBSTACLE=2
+uint8 STRATEGY_LINE_FOLLOW=3
+# 值 3 在旧私有接口中含义不明确，巡线必须双向确认本协议。
+uint8 LINE_FOLLOW_PROTOCOL=1
 uint8 AVOIDANCE_DISABLED=0
 uint8 AVOIDANCE_WAITING=1
 uint8 AVOIDANCE_EXECUTING=2
@@ -104,3 +107,7 @@ uint64 deadline_miss_count
 bool calibration_active
 string calibration_job_id
 string calibration_detail
+
+# 与视觉模块在线状态分开声明机载能力。未选时详情为空。
+uint8 line_follow_protocol
+string line_follow_detail

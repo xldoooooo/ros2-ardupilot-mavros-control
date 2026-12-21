@@ -13,6 +13,9 @@ bool local_coordinates false
 uint8 STRATEGY_STRAIGHT=0
 uint8 STRATEGY_AVOID=1
 uint8 STRATEGY_HOVER_ON_OBSTACLE=2
+uint8 STRATEGY_LINE_FOLLOW=3
+# 值 3 在旧私有接口中含义不明确，巡线必须双向确认本协议。
+uint8 LINE_FOLLOW_PROTOCOL=1
 uint8 flight_strategy 0
 
 # 航点到连续控制参考的生成方法；0 完整保留接口 2.2 的位置阶跃基线。
@@ -26,6 +29,7 @@ uint8 reference_generator 0
 uint8 TRACKING_POSITION_PD_DOB=0
 uint8 TRACKING_TRAJECTORY_PD_DOB=1
 uint8 tracking_controller 0
+uint8 line_follow_protocol 0
 ---
 bool accepted
 string message

@@ -44,9 +44,11 @@ void OnboardControlNode::initialize_calibration()
     rclcpp::SensorDataQoS().keep_last(1),
     [this](nav_msgs::msg::Odometry::ConstSharedPtr message, const rclcpp::MessageInfo & info) {
       const auto entered = SteadyClock::now();
+      const auto arrival_ns = get_clock()->now().nanoseconds();
       std::lock_guard<std::recursive_mutex> lock(mutex_);
       const auto acquired = SteadyClock::now();
       calibration_odometry_ = std::move(message);
+      calibration_odometry_arrival_ns_ = arrival_ns;
       calibration_odometry_time_ = SteadyClock::now();
       record_receive(raw_diagnostic_, info, calibration_odometry_->header.stamp, entered, acquired);
       if (raw_fault_event_ns_ != 0 && !post_fault_raw_) {post_fault_raw_ = raw_diagnostic_;}
@@ -159,10 +161,12 @@ bool OnboardControlNode::validate_calibration_task(
   }
   if (!has_calibration) {return true;}
   // TODO(task12-map-avoidance): revalidate transformed world targets and planner maps.
-  if (navigation_frame_ != "odom" || request.local_coordinates ||
-    request.flight_strategy == ExecuteWaypoints::Request::STRATEGY_AVOID)
+  const bool supports_calibration = request.flight_strategy == ExecuteWaypoints::Request::STRATEGY_STRAIGHT ||
+    request.flight_strategy == ExecuteWaypoints::Request::STRATEGY_HOVER_ON_OBSTACLE ||
+    request.flight_strategy == kLineFollow;
+  if (navigation_frame_ != "odom" || request.local_coordinates || !supports_calibration)
   {
-    reason = "校准点仅支持 odom 绝对坐标＋直线/遇障悬停，不支持 map、自主避障或 local_coordinates";
+    reason = "校准点仅支持 odom 绝对坐标＋直线/遇障悬停/巡线，不支持 map、自主避障或 local_coordinates";
     return false;
   }
   if (simulation_calibration_) {return true;}
@@ -203,6 +207,16 @@ bool OnboardControlNode::validate_calibration_task(
 /** Begin exactly once, keeping the point index and the immutable remaining goals. */
 void OnboardControlNode::start_waypoint_calibration(const SteadyTime & now)
 {
+  // Reap the actual camera owner even when this task immediately replaced a cancelled line task.
+  line_worker_.release();
+  if (!line_worker_.released()) {
+    calibration_stage_ = CalibrationStage::kLineRelease;
+    calibration_started_ = now;
+    calibration_detail_ = "自动校准：等待巡线进程释放下视相机";
+    record_line_event("release_requested");
+    return;
+  }
+  record_line_event("released");
   if (simulation_calibration_) {
     calibration_started_ = now;
     calibration_stage_ = CalibrationStage::kSimulationWait;
@@ -264,6 +278,17 @@ void OnboardControlNode::start_waypoint_calibration(const SteadyTime & now)
 /** Reconcile application with new bridge samples and the actual MAVROS EKF output. */
 void OnboardControlNode::update_waypoint_calibration(const SteadyTime & now)
 {
+  if (calibration_stage_ == CalibrationStage::kLineRelease) {
+    if (line_worker_.released()) {
+      calibration_stage_ = CalibrationStage::kIdle;
+      start_waypoint_calibration(now);
+    } else if (std::chrono::duration<double>(now - calibration_started_).count() >
+      std::min(calibration_timeout_seconds_, kCalibrationStatusTimeout))
+    {
+      fail_active_task("未确认巡线相机释放，无法执行必需的 Tag 校准", true);
+    }
+    return;
+  }
   if (calibration_stage_ == CalibrationStage::kSimulationWait) {
     if (std::chrono::duration<double>(now - calibration_started_).count() <
       kSimulationCalibrationWaitSeconds) {return;}
@@ -428,6 +453,10 @@ void OnboardControlNode::update_waypoint_calibration(const SteadyTime & now)
   if (calibration_stage_ != CalibrationStage::kFusion) {
     calibration_stage_ = CalibrationStage::kFusion;
     calibration_application_stamp_ = get_clock()->now().nanoseconds();
+    record_line_event("applied");
+    // Tag has closed the device. Load modules during fusion, but withhold the first
+    // segment snapshot (and thus camera access) until the independent owner release.
+    if (line_active_ && waypoint_index_ + 1 < waypoints_.size()) {line_worker_.prime();}
     calibration_detail_ = "自动校准已应用，等待本次修正后的飞控融合输出与悬停稳定";
     set_status_message(calibration_detail_);
   }
@@ -449,13 +478,32 @@ void OnboardControlNode::update_waypoint_calibration(const SteadyTime & now)
     (vehicle_.velocity - calibration_external_velocity_).head<2>().norm() <=
     waypoint_arrival_speed_tolerance_;
   if (!fused) {calibration_stable_since_ = SteadyTime{}; return;}
-  if (calibration_stable_since_ == SteadyTime{}) {calibration_stable_since_ = now;}
-  if (std::chrono::duration<double>(now - calibration_stable_since_).count() < waypoint_hold_seconds_) {return;}
+  if (calibration_stable_since_ == SteadyTime{}) {
+    calibration_stable_since_ = now;
+    line_fusion_start_ = reference_.position.head<2>();
+  }
+  const double held = std::chrono::duration<double>(now - calibration_stable_since_).count();
+  if (held < waypoint_hold_seconds_) {return;}
+  // The EKF can still be translating the frame with both reported velocities near zero.
+  // Before carrying line history out of this hold, require the rebased reference to
+  // meet the same speed limit over the same window. Keep following the physical anchor.
+  if (line_active_ && line_reference_.history() && waypoint_index_ + 1 < waypoints_.size() &&
+    (reference_.position.head<2>() - line_fusion_start_).norm() > waypoint_arrival_speed_tolerance_ * held)
+  {
+    calibration_stable_since_ = SteadyTime{};
+    record_line_event("settling");
+    return;
+  }
   task_has_calibrated_ = true;
   task_calibration_instance_ = calibration_instance_;
   task_calibration_session_ = calibration_session_;
   task_calibration_window_revision_ = status.window_revision;
   calibration_detail_ = "自动校准完成，飞控已融合；后续绝对航点保持不变";
+  if (line_active_) {
+    record_line_event("fused");
+    line_wait_tag_ = waypoint_index_ + 1 < waypoints_.size();
+    line_wait_since_ = now;
+  }
   stop_waypoint_calibration();
   reset_avoidance();
   navigation_reference_join_ = NavigationReferenceJoin{};
@@ -468,7 +516,9 @@ void OnboardControlNode::update_waypoint_calibration(const SteadyTime & now)
 void OnboardControlNode::stop_waypoint_calibration()
 {
   if (calibration_stage_ == CalibrationStage::kIdle) {return;}
-  if (calibration_stage_ == CalibrationStage::kSimulationWait) {
+  if (calibration_stage_ == CalibrationStage::kLineRelease ||
+    calibration_stage_ == CalibrationStage::kSimulationWait)
+  {
     calibration_stage_ = CalibrationStage::kIdle;
     return;
   }

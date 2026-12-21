@@ -199,6 +199,7 @@ void OnboardControlNode::flush_control_diagnostics()
     bool pose_valid, velocity_valid;
   };
   std::optional<FusionLog> fusion;
+  std::vector<LineEvent> line_events;
   std::array<std::optional<OutputInFlight>, 2> inflight;
   std::array<double, 2> inflight_age_ms{};
   std::array<double, 3> input_age_ms{};  // Ages when the active-publication snapshot was captured.
@@ -223,6 +224,7 @@ void OnboardControlNode::flush_control_diagnostics()
         captured - inflight[i]->started).count();
       if (inflight_age_ms[i] < kDiagnosticSlowMs) {inflight[i].reset();}
     }
+    line_events.swap(line_events_);
     fault.swap(pending_fault_diagnostic_);
     timing.swap(pending_timing_diagnostic_);
     after_pose.swap(post_fault_pose_);
@@ -358,7 +360,8 @@ void OnboardControlNode::flush_control_diagnostics()
       active.wall_ns, i == 0 ? "attitude_publish" : "status_publish",
       active.sequence, active.tid, inflight_age_ms[i], input_age_ms[0], input_age_ms[1], input_age_ms[2]);
   }
-  if (fault || timing || fusion || after_raw || inflight[0] || inflight[1]) {
+  flush_line_events(line_events);
+  if (!line_events.empty() || fault || timing || fusion || after_raw || inflight[0] || inflight[1]) {
     std::fflush(diagnostic_log_.get());
   }
 }

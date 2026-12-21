@@ -34,6 +34,7 @@ from ..camera import Projection, Renderer, load_camera
 from ..experiment import load_experiment
 from ..field import FlightReplay
 from ..frames import read_results
+from ..line.overlay import image_result
 from ..metrics import aligned_time, export, series
 from ..recording import Recording, write_json
 from ..scene import SCENES, load_scene, save_scene
@@ -42,7 +43,7 @@ from .evidence import Evidence
 from .image_view import CameraView
 from .map_view import MapView, prepare_track
 from .processes import Child, prepare_run, run_name
-from .settings import CORRECTION, PLATFORM, RUNS, Settings
+from .settings import CORRECTION, PLATFORM, RUNS, STRATEGY, Settings
 from .timeline import TraceChart, Transport
 from .ui import STREAMS, STYLE, button, combo, details, label, panel, row
 
@@ -59,7 +60,8 @@ def _mode_name(manifest):
     if manifest["mode"] == "sample":
         return "样例 · 无 EKF 和校准服务"
     correction = manifest["experiment"].get("correction")
-    return f"本地 SITL · {CORRECTION.get(correction, '修正配置未知')}"
+    strategy = STRATEGY.get(manifest["experiment"].get("strategy", "straight"), "未知策略")
+    return f"本地 SITL · {strategy} · {CORRECTION.get(correction, '修正配置未知')}"
 
 
 def _split(first, second, ratio, direction=Qt.Orientation.Horizontal):
@@ -337,6 +339,8 @@ class WorkbenchWindow(QMainWindow):
             opts = f"种子 {self.seed}   ·   {self.options['video']['fps']:g} Hz"
             action = ("已知轨迹，未运行 EKF 和校准服务", CORRECTION[self.options["correction"]],
                       "固定当前位姿，未运行 EKF 和校准服务")[self.mode.currentIndex()]
+            if self.mode.currentIndex() == 1:
+                action = STRATEGY[self.options["strategy"]] + " · " + action
             name = self.editor.scene["name"] + (" *" if self.editor.dirty else "")
             self.context.setText(f"{name}    /    {self.camera['name']}    ·    {opts}    ·    {action}")
             self.tip.setText("滚轮缩放  ·  拖动空白处平移  ·  选择表格图层后拖动控制点  ·  双击或 Shift + 拖动设置 FCU 位置")
@@ -591,6 +595,12 @@ class WorkbenchWindow(QMainWindow):
             self.warn("纹理缺失或版本有变化，原始图像仍可回放。复现实验前请核对素材哈希。")
         self.map.set_scene(scene)
         self.evidence.setCurrentIndex(0)
+        if record.streams.get("line"):
+            self.image.overlay.setCurrentIndex(3)
+            group = "巡线误差" if record.manifest["experiment"]["correction"] == "off" else "巡线与 Tag"
+            self.trace.group.setCurrentText(group)
+        elif self.trace.group.currentText().startswith("巡线"):
+            self.trace.group.setCurrentIndex(0)
         self._update_record(full=True)
         self.transport.live(live)
         # SITL can record several startup events before the first exposure.
@@ -699,6 +709,8 @@ class WorkbenchWindow(QMainWindow):
         self.frame_details = None
         if frame and frame.get("path"):
             results = self.results[source].get(frame["frame"], [])
+            if line := image_result(source, frame):
+                results = [r for r in results if r.get("kind") != "line"] + [line]
             self.frame_details = {"capture": frame, "results": results}
             self.image.recorded(source, frame, results)
             self._performance(source, frame)

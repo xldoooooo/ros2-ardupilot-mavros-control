@@ -24,6 +24,7 @@ PLATFORM = Path(__file__).resolve().parents[1]
 RUNS = PLATFORM / "local" / "runs"
 EXPERIMENTS = PLATFORM / "experiments"
 CORRECTION = {"off": "无修正", "single": "仅首次 Tag", "multi": "多 Tag 滑窗"}
+STRATEGY = {"straight": "直线", "line": "巡线", "line_no_camera": "巡线 · 未启动相机"}
 
 
 def _presets():
@@ -52,6 +53,7 @@ class Settings(QDialog):
         self.seed.setRange(0, 2**31-1)
         self.seed.setValue(seed)
         self.correction = combo(CORRECTION.values())
+        self.strategy = combo(STRATEGY.values())
         self.calibration = QLineEdit()
         self.calibration.setPlaceholderText("留空与渲染镜头一致，也可填 standard 或 refresh")
         self.bias = [decimal(0, -1000, 1000, .01, 4) for _ in range(3)]
@@ -65,6 +67,7 @@ class Settings(QDialog):
         self.jpeg = decimal(0, 0, 100, 1, 0)
         form = QFormLayout()
         form.addRow("随机种子", self.seed)
+        form.addRow("航点策略 · 仅 SITL", self.strategy)
         form.addRow("Tag 校准 · 仅 SITL", self.correction)
         form.addRow("算法标定", row(self.calibration, button("选择", self.profile)))
         form.addRow("Odin 初偏 X / Y / 航向", row(*self.bias))
@@ -91,6 +94,7 @@ class Settings(QDialog):
         elif calibration is not None and not isinstance(calibration, str):
             raise ValueError("算法标定需要镜头名称、文件路径或内嵌档案")
         self.options = options
+        self.strategy.setCurrentIndex(list(STRATEGY).index(options.get("strategy", "straight")))
         self.correction.setCurrentIndex(list(CORRECTION).index(options["correction"]))
         self.calibration_label = calibration or ""
         self.calibration.setText(self.calibration_label)
@@ -111,6 +115,9 @@ class Settings(QDialog):
 
     def updated(self):
         cfg = deepcopy(self.options)
+        cfg["strategy"] = tuple(STRATEGY)[self.strategy.currentIndex()]
+        if cfg["strategy"] != "line":
+            cfg["line_exit_after_s"] = 0.
         cfg["correction"] = tuple(CORRECTION)[self.correction.currentIndex()]
         if self.calibration.text() != self.calibration_label:
             cfg["calibration"] = self.calibration.text().strip() or None

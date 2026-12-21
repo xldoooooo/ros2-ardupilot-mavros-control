@@ -13,6 +13,7 @@ import pytest
 from dataclasses import replace
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
+from ground_station_core.config import LINE_FOLLOW_PROTOCOL
 from ground_station_core.models import CommandResult, FlightMode
 from ground_station_core.upstream.mapping import parse_command
 
@@ -46,7 +47,7 @@ def test_inspection_standby_locks_takeoff_until_sequence_really_completes(
 ) -> None:
     """03 保留落地延时，机库外的 map 末点也能接续下一轮巡检。"""
     if navigation_frame == "map":
-        # 此例验证原有无校准地图任务；默认双校准方案不适用于 map。
+        # 此例验证原有无校准地图任务；默认三 Tag 方案不适用于 map。
         from ground_station_core.upstream import route_adapter
         (tmp_path / "default.yaml").write_text("name: 无校准航线\n", encoding="utf-8")
         monkeypatch.setattr(route_adapter, "PROFILE_DIRECTORY", tmp_path)
@@ -111,15 +112,16 @@ def test_inspection_standby_locks_takeoff_until_sequence_really_completes(
         window._handle_upstream_command(execute)
         assert ros.calls[-1][0] == "takeoff"
         assert window._upstream_sequence.phase == "takeoff"
-        assert window._upstream_sequence.point_indexes == ((9, 0) if navigation_frame == "odom" else (9,))
-        assert window._upstream_sequence.photo_nos == (("round-2", "") if navigation_frame == "odom" else ("round-2",))
+        assert window._upstream_sequence.point_indexes == ((9, 0, 0) if navigation_frame == "odom" else (9,))
+        assert window._upstream_sequence.photo_nos == (("round-2", "", "") if navigation_frame == "odom" else ("round-2",))
     finally:
         _close_window(window)
 
 
-def test_upstream_commands_route_only_to_active_environment_and_sync_gui() -> None:
+@pytest.mark.parametrize("strategy", [0, 3])
+def test_upstream_commands_route_only_to_active_environment_and_sync_gui(strategy) -> None:
     """03 按可靠终态推进巡检；05 与 07 共用紧急降落和待机阶段。"""
-    window, ros = _window(_operational_snapshot(armed=False))
+    window, ros = _window(replace(_operational_snapshot(armed=False), line_follow_protocol=LINE_FOLLOW_PROTOCOL))
     upstream = window._upstream
     task = parse_command(
         {
@@ -147,6 +149,7 @@ def test_upstream_commands_route_only_to_active_environment_and_sync_gui() -> No
         assert not window._upstream_point_indexes
 
         window._initialize_simulation()
+        window.waypoints.strategy_combo.setCurrentIndex(strategy)
         window._handle_upstream_command(task)
         assert window.waypoints.table.rowCount() == 1
         assert window.waypoints.waypoints[0][:3] == (1.0, 2.0, 1.5)
@@ -163,7 +166,7 @@ def test_upstream_commands_route_only_to_active_environment_and_sync_gui() -> No
         window._handle_upstream_command(execute)
         assert ros.calls[-1] == (
             "takeoff",
-            (window.operations.takeoff_altitude(), 0, 2, 1),
+            (window.operations.takeoff_altitude(), strategy, 2, 1),
         )
         assert not any(call[0] == "waypoints" for call in ros.calls)
         assert window._upstream_sequence is not None
@@ -180,15 +183,19 @@ def test_upstream_commands_route_only_to_active_environment_and_sync_gui() -> No
         # 只有起飞可靠终态到达后才下发巡检航点。
         ros.results.append(CommandResult(1, 1, "takeoff", True, "起飞完成"))
         ros.current_snapshot = replace(
-            _operational_snapshot(armed=True), active_command_sequence=1
+            _operational_snapshot(armed=True), active_command_sequence=1, line_follow_protocol=LINE_FOLLOW_PROTOCOL,
+            flight_strategy=strategy,
         )
         window._refresh()
         assert ros.calls[-1][0] == "waypoints"
-        assert ros.calls[-1][1][4] == ("1", "")
+        assert ros.calls[-1][1][1] == strategy
+        assert ros.calls[-1][1][4] == ("1", "", "")
         assert window._waypoint_running
-        assert ("mission", (2, "inspection", (8, 0))) in upstream.calls
+        assert ("mission", (2, "inspection", (8, 0, 0))) in upstream.calls
         assert upstream.mission_waypoints == window._upstream_sequence.waypoints
         assert upstream.mission_waypoints[0].is_inspection
+        assert [p.calibration_tag_id for p in upstream.mission_waypoints] == [7, 8, 1]
+        assert all(p.is_calibration and not p.is_inspection for p in upstream.mission_waypoints[1:])
         assert not window.waypoints.send_button.isEnabled()
 
         # 巡检航点终态后立即在末点进入 LAND。

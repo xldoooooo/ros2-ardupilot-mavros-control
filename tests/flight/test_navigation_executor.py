@@ -10,7 +10,7 @@ from tests.support.avoidance_node import avoidance_node
 from tests.support.navigation_node import navigation_node, navigation_process_settings
 
 
-@pytest.mark.parametrize("strategy", [0, 1, 2])
+@pytest.mark.parametrize("strategy", [0, 1, 2, 3])
 def test_map_endpoint_and_ordinary_relocalization(navigation_node, strategy):
     """All strategies use rotated map XYZ; small corrections preserve readiness and goals."""
     from guided_interfaces.msg import ControlStatus
@@ -19,8 +19,11 @@ def test_map_endpoint_and_ordinary_relocalization(navigation_node, strategy):
     h.map_ready()
     h.state.armed = True
     h.until(lambda: h.status[-1].armed)
+    if strategy == 3:
+        rejected = h.execute_navigation(strategy, calibration=True)
+        assert not rejected.accepted and "校准点仅支持" in rejected.message
     assert h.execute_navigation(strategy).accepted
-    if strategy == 0:
+    if strategy in (0, 3):
         h.until(lambda: h.status[-1].target_position.x > 3.99)
         before = h.status[-1]
         assert (before.target_position.x, before.target_position.y,
@@ -38,7 +41,7 @@ def test_map_endpoint_and_ordinary_relocalization(navigation_node, strategy):
     checkpoint = len(h.status)
     initial_reference_x = h.status[-1].target_position.x
     h.translation[0] += .12
-    if strategy == 0:
+    if strategy in (0, 3):
         h.until(lambda: h.status[-1].target_position.x > 4.115)
         assert h.status[-1].target_position.x == pytest.approx(4.12, abs=.005)
     else:

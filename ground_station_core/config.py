@@ -36,8 +36,9 @@ INTERFACE_PREFIX = os.environ.get("GROUND_STATION_INTERFACE_PREFIX", "/onboard_c
 COMMAND_TTL_MS = 1500  # 高层离散命令和按键意图的网络有效期。
 LEASE_DURATION_MS = 1500  # 控制权需由 5 Hz 心跳持续续租。
 HEARTBEAT_PERIOD_SECONDS = 0.2
-# 3.6 adds waypoint inspection/calibration flags and automatic calibration status.
-INTERFACE_VERSION = "3.6"
+# 巡线需三类飞行接口与机载能力同时匹配，不能只看策略枚举值。
+INTERFACE_VERSION = "3.7"
+LINE_FOLLOW_PROTOCOL = 1
 # 视频服务使用独立接口，不能随飞行协议升级而失配。
 VIDEO_INTERFACE_VERSION = "3.2"
 

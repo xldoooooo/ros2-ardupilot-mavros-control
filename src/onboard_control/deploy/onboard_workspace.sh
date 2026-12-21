@@ -19,6 +19,7 @@ readonly GITIGNORE_SPARSE_PATH="/.gitignore"
 readonly CORRECTION_INTERFACES_SPARSE_PATH="/src/correction_interfaces/"
 # Native Odin reception and UVC/AprilTag hot paths are a correction runtime dependency.
 readonly CORRECTION_NATIVE_SPARSE_PATH="/src/correction_native/"
+readonly LINE_FOLLOW_SPARSE_PATH="/line_follow/"
 readonly ONBOARD_SPARSE_PATH="/src/onboard_control/"
 # Odin owns its separate build/install tree beneath the project drivers directory.
 readonly DRIVERS_SPARSE_PATH="/drivers/"
@@ -185,7 +186,7 @@ update_checkout() {
   git -C "${WORKSPACE_ROOT}" sparse-checkout set \
     "${GITIGNORE_SPARSE_PATH}" \
     "${GUIDED_SPARSE_PATH}" "${CORRECTION_INTERFACES_SPARSE_PATH}" "${CORRECTION_NATIVE_SPARSE_PATH}" \
-    "${ONBOARD_SPARSE_PATH}" "${DRIVERS_SPARSE_PATH}" "${CORRECTION_SERVICE_SPARSE_PATH}" \
+    "${ONBOARD_SPARSE_PATH}" "${LINE_FOLLOW_SPARSE_PATH}" "${DRIVERS_SPARSE_PATH}" "${CORRECTION_SERVICE_SPARSE_PATH}" \
     "${CONFIG_SPARSE_PATH}" "${CONFIG_HELPER_SPARSE_PATH}" "${SYSTEM_SPARSE_PATH}" "${NAVIGATION_SWITCH_SPARSE_PATH}" \
     "${CORRECTION_START_SPARSE_PATH}" "${CORRECTION_STOP_SPARSE_PATH}" \
     "${VIDEO_SPARSE_PATH}" \
@@ -380,8 +381,10 @@ smoke_test() {
     die "isolated status topic was not received"
   }
 
-  grep -Eq "^interface_version: ['\"]?3\\.6['\"]?$" "${status_log}" ||
-    die "smoke status did not report interface version 3.6"
+  grep -Eq "^interface_version: ['\"]?3\\.7['\"]?$" "${status_log}" ||
+    die "smoke status did not report interface version 3.7"
+  grep -q '^line_follow_protocol: 1$' "${status_log}" ||
+    die "smoke status did not report the expected line-follow protocol"
   grep -q '^fcu_connected: false$' "${status_log}" ||
     die "smoke node unexpectedly reported an FCU connection"
   grep -q '^armed: false$' "${status_log}" ||
@@ -397,7 +400,7 @@ smoke_test() {
   [[ ${echo_status} -eq 124 ]] ||
     die "smoke node emitted an attitude setpoint or the no-output check failed (${echo_status})"
 
-  log "smoke passed: interface=3.6, fcu_connected=false, armed=false, setpoint_messages=0"
+  log "smoke passed: interface=3.7, fcu_connected=false, armed=false, setpoint_messages=0"
   cleanup_smoke
   trap - EXIT INT TERM
 }

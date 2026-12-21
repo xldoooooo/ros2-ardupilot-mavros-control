@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ..line.overlay import status as line_status
 from .ui import STREAMS, button, details, label, row
 
 STAGES = {
@@ -33,6 +34,12 @@ STAGES = {
     "delay_raw": "raw 延迟", "fcu": "飞控", "landed": "已降落", "job": "建立作业",
     "camera_ready": "相机就绪", "apply_request": "提交修正", "ack": "应用应答",
     "window": "提交滑窗", "clear": "清窗", "job_finished": "作业结束",
+    "line_gap": "缺线", "line_reacquired": "重获", "line_first": "首次采用",
+    "line_extension": "延长线", "line_straight": "原直线", "line_open": "相机取用",
+    "line_returning": "平滑回退", "line_settling": "等待基准稳定",
+    "line_release_requested": "交出相机", "line_close": "关闭相机", "line_released": "已释放",
+    "line_resume": "恢复巡线", "line_applied": "暂停巡线", "line_fused": "机载稳定",
+    "line_start": "巡线开始", "line_stop": "巡线结束", "line_injected_exit": "视觉退出",
 }
 UNKNOWN = "—"
 PHASES = {
@@ -67,6 +74,7 @@ def _status(record, t):
         data["进度样本时间 s"] = f"{ref['t']:.5f}"
         data["采样航段进度"] = f"{progress:.2%}" if progress is not None else None
         data["模式"] = ref.get("mode")
+    data.update(line_status(record, t))
     for key, (name, _) in STREAMS.items():
         obs = record.at(key, t)
         if obs:

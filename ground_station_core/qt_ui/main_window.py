@@ -1233,8 +1233,10 @@ class GroundStationWindow(QMainWindow):
             dialog = self._upstream_countdown
             self._upstream_countdown = None
             dialog.reject()
-        # 仿真上位机任务固定使用直线策略，忽略面板遗留的避障选择。
-        if self._connection_mode == "simulation" and command.action is UpstreamAction.EXECUTE_WAYPOINTS:
+        # 上位机仿真沿用避障转直线的约定，显式选择的巡线仍须校验并锁定。
+        if (self._connection_mode == "simulation"
+                and command.action is UpstreamAction.EXECUTE_WAYPOINTS
+                and self.waypoints.selected_strategy().requires_avoidance):
             self.waypoints.strategy_combo.setCurrentIndex(0)
         # 使用与按钮相同的最新门控；不活动时绝不猜测仿真或实机目标。
         self._refresh()
@@ -1385,8 +1387,7 @@ class GroundStationWindow(QMainWindow):
             waypoints=values,
             point_indexes=route.point_indexes if route is not None else self._point_indexes_for(values),
             photo_nos=route.photo_nos if route is not None else self._photo_nos_for(values),
-            strategy=(WaypointFlightStrategy.STRAIGHT if self._connection_mode == "simulation"
-                      else self.waypoints.selected_strategy()),
+            strategy=self.waypoints.selected_strategy(),
             reference_generator=self.waypoints.selected_reference_generator(),
             tracking_controller=self.waypoints.selected_tracking_controller(),
         )
@@ -1468,14 +1469,16 @@ class GroundStationWindow(QMainWindow):
             float(self.operations.takeoff_altitude()),
             float(snapshot.yaw),
         )
+        strategy = self.waypoints.selected_strategy()
+        if self._connection_mode == "simulation" and strategy.requires_avoidance:
+            strategy = WaypointFlightStrategy.STRAIGHT
         sequence = _UpstreamFlightSequence(
             kind=kind,
             phase="waypoints_pending",
             waypoints=(return_point,),
             point_indexes=(1,),
             photo_nos=(),
-            strategy=(WaypointFlightStrategy.STRAIGHT if self._connection_mode == "simulation"
-                      else self.waypoints.selected_strategy()),
+            strategy=strategy,
             reference_generator=self.waypoints.selected_reference_generator(),
             tracking_controller=self.waypoints.selected_tracking_controller(),
         )
@@ -1949,6 +1952,8 @@ class GroundStationWindow(QMainWindow):
         else:
             reason = takeoff_voltage_reason(snapshot, self._connection_mode)
         if not reason:
+            reason = snapshot.strategy_error(self.waypoints.selected_strategy())
+        if not reason:
             return True
         self._events.warn("takeoff", f"拒绝起飞：{reason}")
         self.activity_banner.set_message(reason, LogLevel.WARN)
@@ -1964,12 +1969,6 @@ class GroundStationWindow(QMainWindow):
         altitude = self.operations.takeoff_altitude()
         strategy = self.waypoints.selected_strategy()
         snapshot = self._ros.snapshot()
-        if int(strategy) != 0 and not snapshot.avoidance_ready:
-            self.activity_banner.set_message(
-                "机载避障尚未就绪：" + (snapshot.avoidance_detail or "等待规划器与点云"),
-                LogLevel.WARN, state="warning",
-            )
-            return None
         simulation = self._connection_mode == "simulation"
         if not simulation:
             if not self._confirm_action(
@@ -1991,11 +1990,16 @@ class GroundStationWindow(QMainWindow):
             )
         else:
             self._events.info("operator", f"仿真模式请求起飞至 {snapshot.navigation_frame} 系 Z={altitude:.1f} m")
+        try:
+            ticket = self._ros.request_takeoff(
+                altitude, strategy, self.waypoints.selected_reference_generator(),
+                self.waypoints.selected_tracking_controller(),
+            )
+        except ValueError as exc:
+            self._events.warn("takeoff", f"拒绝起飞：{exc}")
+            self.activity_banner.set_message(str(exc), LogLevel.WARN)
+            return None
         self._pending_commands.add("takeoff")
-        ticket = self._ros.request_takeoff(
-            altitude, strategy, self.waypoints.selected_reference_generator(),
-            self.waypoints.selected_tracking_controller(),
-        )
         self.activity_banner.set_message("起飞请求已发送，等待机载确认…", LogLevel.WARN, state="busy")
         if refresh_after_queue:
             self._refresh()
@@ -2071,8 +2075,6 @@ class GroundStationWindow(QMainWindow):
         upstream: bool = False,
     ) -> int | None:
         """确认组合语义后原子上传航点与三项飞行前锁定配置。"""
-        from ..models import WaypointFlightStrategy
-
         values = tuple(waypoints)
         permitted = (
             self._availability.hover
@@ -2103,14 +2105,12 @@ class GroundStationWindow(QMainWindow):
             WaypointReferenceGenerator.PLANNER_TRAJECTORY.label
             if flight_strategy is WaypointFlightStrategy.AVOID else generator.label
         )
-        if flight_strategy is not WaypointFlightStrategy.STRAIGHT:
-            snapshot = self._ros.snapshot()
-            if not snapshot.avoidance_ready:
-                self.activity_banner.set_message(
-                    "机载避障尚未就绪：" + (snapshot.avoidance_detail or "等待规划器与点云"),
-                    LogLevel.WARN, state="warning",
-                )
-                return None
+        snapshot = self._ros.snapshot()
+        reason = snapshot.strategy_error(flight_strategy)
+        if reason:
+            self.activity_banner.set_message(reason, LogLevel.WARN, state="warning")
+            return None
+        if flight_strategy.requires_avoidance:
             if (controller is not WaypointTrackingController.TRAJECTORY_PD_DOB
                     or generator is WaypointReferenceGenerator.STEP_POSITION):
                 self.activity_banner.set_message(
@@ -2119,7 +2119,7 @@ class GroundStationWindow(QMainWindow):
                 return None
         try:
             values = validate_waypoint_task(
-                values, coordinate_frame=self._ros.snapshot().navigation_frame,
+                values, coordinate_frame=snapshot.navigation_frame,
                 strategy=flight_strategy, local_coordinates=local_coordinates,
             )
         except ValueError as exc:
@@ -2170,14 +2170,14 @@ class GroundStationWindow(QMainWindow):
             actor = "上位机倒计时结束，自动" if upstream else "操作者确认"
             self._events.warn(
                 "upstream" if upstream else "operator",
-                f"{actor}执行 {len(values)} 个航点（避障={flight_strategy.label}，"
+                f"{actor}执行 {len(values)} 个航点（策略={flight_strategy.label}，"
                 f"命令生成={generator_label}，跟踪={controller.label}）",
             )
         else:
             self._events.info(
                 "operator",
                 f"仿真模式请求执行 {len(values)} 个航点"
-                f"（避障={flight_strategy.label}，命令生成={generator_label}，"
+                f"（策略={flight_strategy.label}，命令生成={generator_label}，"
                 f"跟踪={controller.label}）",
             )
         coordinate_options = {"local_coordinates": True} if local_coordinates and self._ros.snapshot().navigation_frame == "map" else {}

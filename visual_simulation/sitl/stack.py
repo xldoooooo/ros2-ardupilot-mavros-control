@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 import queue
 import signal
 import socket
@@ -67,6 +68,7 @@ class Stack:
             stack={
                 "revision": revision.read_text().strip() if revision.is_file() else None,
                 "node_sha256": sha256(self.ws / "correction_service/correction_service/node.py"),
+                "controller_sha256": sha256(self.ws / "install/onboard_control/lib/onboard_control/onboard_control_node"),
                 "defaults_sha256": sha256(defaults),
             }
         )
@@ -108,6 +110,26 @@ class Stack:
                 "gcs_url:=''",
             ],
         )
+        experiment = self.rec.manifest["experiment"]
+        options = []
+        env = os.environ.copy()
+        if experiment["strategy"] == "line_no_camera":
+            # Even a locally customized YAML must not start a physical camera in this case.
+            options = ["-p", "line_follow_worker:=''", "-p", "line_follow_preload:=false"]
+        if experiment["strategy"] == "line":
+            adapter = ROOT / "visual_simulation/line/ros_input.py"
+            if not (self.ws / "line_follow/worker.py").is_file():
+                raise RuntimeError("该隔离构建不含巡线视觉，请重建对应版本")
+            env.update(
+                PATH=f"{self.ws}/.venv/bin:" + env["PATH"],
+                LINE_ALGORITHM_CAMERA=str(self.rec.path / "calibration.yaml"),
+                LINE_INPUT_TRACE=str(self.logs / "line-input.jsonl"),
+                LINE_EXIT_AFTER_S=str(experiment["line_exit_after_s"]),
+            )
+            options = ["-p", f"line_follow_worker:={adapter}", "-p", "line_follow_preload:=true"]
+            self.rec.update(line_sources={p.name: sha256(p) for p in [
+                adapter, *(self.ws / "line_follow" / n for n in ("worker.py", "geometry.py", "detector.py"))
+            ]})
         self.spawn(
             "onboard",
             [
@@ -116,7 +138,9 @@ class Stack:
                 self.config / "control.yaml",
                 "-p",
                 "simulation_calibration:=false",
+                *options,
             ],
+            env=env,
         )
         if self.rec.manifest["experiment"]["correction"] != "off":
             self.start_tag()

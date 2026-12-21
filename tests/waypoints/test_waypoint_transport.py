@@ -8,7 +8,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
-from ground_station_core.config import INTERFACE_VERSION
+from ground_station_core.config import INTERFACE_VERSION, LINE_FOLLOW_PROTOCOL
 from ground_station_core.waypoint_io import Waypoint
 from ground_station_core.models import VehicleSnapshot
 from ground_station_core.ros_controller import (
@@ -17,6 +17,7 @@ from ground_station_core.ros_controller import (
     VEHICLE_POSE_TOPIC,
     WAYPOINT_MARKERS_TOPIC,
     WAYPOINT_PATH_TOPIC,
+    _line_interfaces_compatible,
 )
 
 
@@ -353,17 +354,110 @@ def test_invalid_waypoint_fields_never_enter_command_queue(point) -> None:
     assert controller._command_queue.empty()
 
 
-@pytest.mark.parametrize("frame,strategy,local", [("map", 0, False), ("odom", 1, False), ("odom", 0, True)])
+@pytest.mark.parametrize("frame,strategy,local", [
+    ("map", 0, False), ("odom", 1, False), ("odom", 0, True),
+    ("map", 3, False), ("odom", 3, True),
+])
 def test_calibration_rejects_unsupported_task_modes_before_queue(frame, strategy, local) -> None:
     """只限制校准点的已知不支持组合；普通巡检仍沿用既有模式。"""
     controller = GroundStationRosController()
-    controller._state._snapshot = VehicleSnapshot(navigation_frame=frame)
+    controller._state._snapshot = VehicleSnapshot(
+        onboard_available=True, interface_version=INTERFACE_VERSION,
+        line_follow_protocol=LINE_FOLLOW_PROTOCOL, navigation_frame=frame,
+    )
+    controller._state._last_status_time = time.monotonic()
     calibration = Waypoint(0.0, 0.0, 1.0, 0.0, is_calibration=True)
     with pytest.raises(ValueError, match="校准点仅支持"):
         controller.request_waypoints((calibration,), strategy=strategy, local_coordinates=local)
     assert controller._command_queue.empty()
     controller.request_waypoints((calibration._replace(is_calibration=False),), strategy=strategy, local_coordinates=local)
     assert not controller._command_queue.empty()
+
+
+@pytest.mark.parametrize("generator", range(4))
+@pytest.mark.parametrize("tracking", range(2))
+def test_line_follow_uses_negotiated_protocol_for_takeoff_and_waypoints(generator, tracking) -> None:
+    """真实 ROS 类型序列化全部四乘二组合，视觉降级不阻止 odom 巡检兼校准点。"""
+    from builtin_interfaces.msg import Time
+    from guided_interfaces.msg import ControlStatus, Waypoint as RosWaypoint
+    from guided_interfaces.srv import ExecuteWaypoints, FlightCommand
+    from rclpy.serialization import deserialize_message, serialize_message
+
+    controller = GroundStationRosController(source_id="line-test")
+    controller.enable_control()
+    status = ControlStatus(
+        interface_version=INTERFACE_VERSION, lease_active=True, lease_owner="line-test",
+        navigation_frame="odom", line_follow_protocol=LINE_FOLLOW_PROTOCOL,
+        line_follow_detail="相机不可用，直线跟踪", avoidance_ready=False,
+    )
+    valid = _line_interfaces_compatible(ControlStatus, FlightCommand, ExecuteWaypoints)
+    controller._state.update(status, line_interfaces_valid=valid)
+    assert controller.snapshot().line_follow_detail == status.line_follow_detail
+    requests = []
+    client = SimpleNamespace(
+        service_is_ready=lambda: True,
+        call_async=lambda request: requests.append(deserialize_message(serialize_message(request), type(request))),
+    )
+    entities = {
+        "node": SimpleNamespace(get_clock=lambda: SimpleNamespace(now=lambda: SimpleNamespace(to_msg=Time))),
+        "clients": {"flight": client, "waypoints": client},
+        "FlightCommand": FlightCommand, "ExecuteWaypoints": ExecuteWaypoints, "Waypoint": RosWaypoint,
+    }
+    controller.request_takeoff(0.9, 3, generator, tracking)
+    point = Waypoint(2.0, 0.0, 0.9, 1.5, True, True, 42, True)
+    controller.request_waypoints((point,), 3, generator, tracking)
+    for _ in range(2):
+        controller._process_one_command(entities, {})
+    assert not controller.results_after(0)
+    takeoff, mission = requests
+    assert takeoff.command == FlightCommand.Request.COMMAND_TAKEOFF
+    for request in requests:
+        assert (request.flight_strategy, request.line_follow_protocol) == (3, 1)
+        assert (request.reference_generator, request.tracking_controller) == (generator, tracking)
+    assert mission.coordinate_frame == "odom" and not mission.local_coordinates
+    goal, = mission.waypoints
+    assert (goal.is_inspection, goal.is_calibration, goal.calibration_tag_id, goal.continue_window) == (
+        True, True, 42, True,
+    )
+
+
+def test_line_follow_rejects_old_or_mixed_interfaces_and_revoked_capability() -> None:
+    """版本或私有枚举相同仍须三个生成类和机载声明一致，入队后撤销能力同样拒发。"""
+    from guided_interfaces.msg import ControlStatus
+    from guided_interfaces.srv import ExecuteWaypoints, FlightCommand
+
+    private = SimpleNamespace(
+        STRATEGY_LINE_FOLLOW=3, LINE_FOLLOW_PROTOCOL=1,
+        get_fields_and_field_types=lambda: {"flight_strategy": "uint8"},
+    )
+    legacy = SimpleNamespace(Request=private)
+    assert not _line_interfaces_compatible(private, FlightCommand, ExecuteWaypoints)
+    assert not _line_interfaces_compatible(ControlStatus, legacy, ExecuteWaypoints)
+    assert not _line_interfaces_compatible(ControlStatus, FlightCommand, legacy)
+    controller = GroundStationRosController(source_id="line-test")
+    controller.enable_control()
+    status = ControlStatus(
+        interface_version=INTERFACE_VERSION, lease_active=True, lease_owner="line-test",
+        navigation_frame="odom", flight_strategy=3, line_follow_protocol=1,
+    )
+    point = Waypoint(1.0, 0.0, 0.9, 0.0)
+    for version, capability, valid in (("3.6", 1, True), ("3.7", 0, True), ("3.7", 2, True), ("3.7", 1, False)):
+        status.interface_version, status.line_follow_protocol = version, capability
+        controller._state.update(status, line_interfaces_valid=valid)
+        with pytest.raises(ValueError, match="巡线协议不兼容"):
+            controller.request_takeoff(0.9, strategy=3)
+        with pytest.raises(ValueError, match="巡线协议不兼容"):
+            controller.request_waypoints((point,), strategy=3)
+        assert controller._command_queue.empty()
+    controller._state.update(status, line_interfaces_valid=True)
+    controller.request_takeoff(0.9, strategy=3)
+    controller.request_waypoints((point,), strategy=3)
+    status.line_follow_protocol = 0
+    controller._state.update(status, line_interfaces_valid=True)
+    for _ in range(2):
+        controller._process_one_command({"node": object(), "clients": {}}, {})
+    results = controller.results_after(0)
+    assert len(results) == 2 and all(not result.success and "巡线协议不兼容" in result.message for result in results)
 
 
 def test_control_status_preserves_authoritative_calibration_fields() -> None:

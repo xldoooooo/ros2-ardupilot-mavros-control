@@ -19,6 +19,13 @@ from tests import run
         ("video_service/camera_app/controller.py", {"video"}),
         ("correction_service/correction_service/window.py", {"correction"}),
         ("src/correction_native/src/odometry.cpp", {"correction"}),
+        ("src/correction_native/include/correction_native/uvc_capture.hpp", {"correction", "waypoints"}),
+        ("correction_service/correction_service/config.py", {"correction", "waypoints"}),
+        ("line_follow/worker.py", {"waypoints", "flight", "visual_simulation"}),
+        ("src/onboard_control/src/line_execution.cpp", {"waypoints", "flight", "visual_simulation"}),
+        ("src/onboard_control/include/onboard_control/line_reference.hpp", {"waypoints", "flight", "visual_simulation"}),
+        ("src/onboard_control/test/test_line_reference.cpp", {"waypoints"}),
+        ("tests/support/line_worker.py", {"flight"}),
         ("src/correction_interfaces/msg/CorrectionStatus.msg", {"correction", "flight", "waypoints"}),
         ("ground_station_core/upstream/protocol.py", {"upstream"}),
         ("ground_station_core/waypoint_io.py", {"waypoints", "upstream"}),
@@ -131,6 +138,7 @@ def test_plan_collects_only_selected_directories_and_cpp_suites() -> None:
     assert "test_reference_generator" in waypoint[1][-1]
     assert "test_waypoint_arrival_tracker" in waypoint[1][-1]
     assert "test_avoidance_trajectory" in waypoint[1][-1]
+    assert "test_line_reference" in waypoint[1][-1]
     assert "test_dob_controller" not in waypoint[1][-1]
 
 

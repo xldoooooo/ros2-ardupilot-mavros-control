@@ -62,6 +62,16 @@ class CameraSettings:
 
 
 @dataclass(frozen=True)
+class CameraProfile:
+    """仅加载下视相机参数，独立用户无需具备 Tag 表或定位服务。"""
+
+    camera: CameraSettings
+    intrinsics: Intrinsics
+    t_fcu_camera: np.ndarray
+    lens_controls: dict[str, int]
+
+
+@dataclass(frozen=True)
 class DetectionSettings:
     """AprilTag 检测与单帧几何质量阈值。"""
 
@@ -459,6 +469,16 @@ def _configuration_fingerprint(
     return digest.hexdigest()
 
 
+def load_camera_profile(config_dir: str | Path) -> CameraProfile:
+    """校验同一档案下的机载相机分辨率、内外参与镜头设置。"""
+    root = Path(config_dir).expanduser().resolve()
+    intrinsics = _load_intrinsics(root)
+    camera = _load_camera(root)
+    if (camera.width, camera.height) != (intrinsics.width, intrinsics.height):
+        raise ValueError("camera.conf 分辨率必须与 intrinsics.yaml 完全一致")
+    return CameraProfile(camera, intrinsics, _load_extrinsics(root), _load_lens(root))
+
+
 def load_config(config_dir: str | Path) -> ServiceConfig:
     """一次性加载全部配置；任何歧义都在节点创建服务前失败。"""
     root = Path(config_dir).expanduser().resolve()
@@ -559,10 +579,7 @@ def load_config(config_dir: str | Path) -> ServiceConfig:
         for axis in "xyz"
     ])
 
-    intrinsics = _load_intrinsics(root)
-    camera = _load_camera(root)
-    if (camera.width, camera.height) != (intrinsics.width, intrinsics.height):
-        raise ValueError("camera.conf 分辨率必须与 intrinsics.yaml 完全一致")
+    profile = load_camera_profile(root)
 
     log_path = Path(str(logging.get("directory", "../log"))).expanduser()
     if not log_path.is_absolute():
@@ -573,11 +590,11 @@ def load_config(config_dir: str | Path) -> ServiceConfig:
         interface_version=str(general.get("interface_version", "")).strip(),
         config_fingerprint=_configuration_fingerprint(root, odin_extrinsics),
         topics=topics,
-        intrinsics=intrinsics,
-        t_fcu_camera=_load_extrinsics(root),
+        intrinsics=profile.intrinsics,
+        t_fcu_camera=profile.t_fcu_camera,
         tags=_load_tags(root),
-        camera=camera,
-        lens_controls=_load_lens(root),
+        camera=profile.camera,
+        lens_controls=profile.lens_controls,
         detection=DetectionSettings(
             tag_family=tag_family,
             processing_rate_hz=_positive(

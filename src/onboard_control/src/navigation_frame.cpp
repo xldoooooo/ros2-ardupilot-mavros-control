@@ -289,7 +289,7 @@ void OnboardControlNode::navigation_tick(const SteadyTime & now, const double dt
         navigation_last_goal_ = target;
         navigation_last_goal_yaw_ = goal.yaw;
         waypoint_arrival_tracker_.reset();
-        if (waypoint_flight_strategy_ == 0) {
+        if (!uses_avoidance(waypoint_flight_strategy_)) {
           navigation_reference_join_.retarget(target - navigation_segment_target_,
             normalize_angle(goal.yaw - navigation_segment_yaw_), navigation_retarget_blend_);
         } else if (waypoint_flight_strategy_ == 2) {

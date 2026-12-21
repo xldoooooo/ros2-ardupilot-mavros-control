@@ -9,6 +9,7 @@
 #include "correction_native/image.hpp"
 #include "correction_native/odometry.hpp"
 #include "correction_native/vision.hpp"
+#include "correction_native/uvc_capture.hpp"
 
 namespace py = pybind11;
 using namespace correction_native;
@@ -50,6 +51,27 @@ PYBIND11_MODULE(_correction_native, module) {
     std::memcpy(output.mutable_data(), result.data, result.total());
     return output;
   });
+  // The native reader keeps one compressed frame. Python never owns an mmap view.
+  py::class_<Capture>(module, "UvcCapture")
+      .def(py::init<const std::string &, int, int, int>(), py::call_guard<py::gil_scoped_release>())
+      .def("close", &Capture::close, py::call_guard<py::gil_scoped_release>())
+      .def_property_readonly("received", &Capture::received)
+      .def_property_readonly("invalid", &Capture::invalid)
+      .def_property_readonly("missing", &Capture::missing)
+      .def_readonly("negotiated_num", &Capture::negotiated_num)
+      .def_readonly("negotiated_den", &Capture::negotiated_den)
+      .def("latest", [](Capture &camera) -> py::object {
+        std::optional<Sample> sample;
+        {
+          py::gil_scoped_release release;
+          sample = camera.latest();
+        }
+        if (!sample) return py::none();
+        const auto mono = monotonic_ns();
+        const auto [stamp, age] = capture_stamp(sample->buffer, mono, mono);
+        return py::make_tuple(stamp, age, sample->buffer.sequence,
+          py::bytes(reinterpret_cast<const char *>(sample->jpeg.data()), sample->jpeg.size()));
+      });
   py::class_<CaptureRateLimiter>(module, "CaptureRateLimiter")
       .def(py::init<double>())
       .def("accept", &CaptureRateLimiter::accept);

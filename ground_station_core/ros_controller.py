@@ -22,6 +22,7 @@ from .config import (
     INTERFACE_PREFIX,
     INTERFACE_VERSION,
     LEASE_DURATION_MS,
+    LINE_FOLLOW_PROTOCOL,
     MAX_WAYPOINT_COUNT,
     detect_ros_distro,
 )
@@ -41,6 +42,28 @@ from .models import (
 from .waypoint_io import WaypointCollection, normalize_waypoint
 
 
+def _line_interfaces_compatible(status_type, flight_type, waypoints_type) -> bool:
+    """核对实际加载的 ROS 生成类，排除同值私有枚举、旧消息或混用的服务。"""
+    for message_type in (status_type, flight_type.Request, waypoints_type.Request):
+        fields = getattr(message_type, "get_fields_and_field_types", dict)()
+        if (
+            getattr(message_type, "STRATEGY_LINE_FOLLOW", None) != WaypointFlightStrategy.LINE_FOLLOW
+            or getattr(message_type, "LINE_FOLLOW_PROTOCOL", None) != LINE_FOLLOW_PROTOCOL
+            or fields.get("flight_strategy") != "uint8"
+            or fields.get("line_follow_protocol") != "uint8"
+        ):
+            return False
+    return status_type.get_fields_and_field_types().get("line_follow_detail") == "string"
+
+
+def _check_line_protocol(snapshot: VehicleSnapshot, strategy: int) -> None:
+    """提交和实际发送均需确认本次连接的巡线能力。"""
+    if strategy == WaypointFlightStrategy.LINE_FOLLOW:
+        reason = snapshot.strategy_error(WaypointFlightStrategy.LINE_FOLLOW)
+        if reason:
+            raise ValueError(reason)
+
+
 def validate_waypoint_task(
     waypoints, *, coordinate_frame: str, strategy: object, local_coordinates: bool = False,
 ) -> WaypointCollection:
@@ -57,9 +80,12 @@ def validate_waypoint_task(
     if any(point.is_calibration for point in points) and (
         coordinate_frame != "odom"
         or local_coordinates
-        or int(strategy) == WaypointFlightStrategy.AVOID.value
+        or int(strategy) not in (
+            WaypointFlightStrategy.STRAIGHT, WaypointFlightStrategy.HOVER_ON_OBSTACLE,
+            WaypointFlightStrategy.LINE_FOLLOW,
+        )
     ):
-        raise ValueError("校准点仅支持 odom 绝对坐标＋直线/遇障悬停，不支持 map、自主避障或 local_coordinates")
+        raise ValueError("校准点仅支持 odom 绝对坐标＋直线/遇障悬停/巡线，不支持 map、自主避障或 local_coordinates")
     return tuple(points)
 
 
@@ -151,7 +177,7 @@ class _VehicleStateStore:
         # 仅保留最近 1024 个本地单调时钟时间戳，足够覆盖数十秒 10 Hz 状态流。
         self._status_times: deque[float] = deque(maxlen=1024)
 
-    def update(self, message) -> None:
+    def update(self, message, *, line_interfaces_valid: bool = False) -> None:
         """用一条 ControlStatus 原子替换完整快照。"""
         mode = _REMOTE_MODE_MAP.get(int(message.control_mode), FlightMode.IDLE)
         with self._lock:
@@ -214,6 +240,8 @@ class _VehicleStateStore:
             flight_strategy=WaypointFlightStrategy.from_value(
                 getattr(message, "flight_strategy", 0)
             ),
+            line_follow_protocol=int(getattr(message, "line_follow_protocol", 0)) if line_interfaces_valid else 0,
+            line_follow_detail=str(getattr(message, "line_follow_detail", "")),
             waypoint_configuration_locked=bool(
                 getattr(message, "waypoint_configuration_locked", False)
             ),
@@ -335,6 +363,8 @@ class _VehicleStateStore:
                 lease_active=False,
                 control_authority=False,
                 avoidance_ready=False,
+                line_follow_protocol=0,
+                line_follow_detail="",
                 navigation_ready=False,
             )
         return snapshot
@@ -765,6 +795,7 @@ class GroundStationRosController:
         controller_value = int(WaypointTrackingController(int(tracking_controller)))
         if generator_value == WaypointReferenceGenerator.PLANNER_TRAJECTORY.value:
             raise ValueError("规划器带时间轨迹仅用于状态回读，不能作为起飞输入")
+        _check_line_protocol(self.snapshot(), strategy_value)
         return self._enqueue("takeoff", {
             "altitude": float(altitude), "strategy": strategy_value,
             "reference_generator": generator_value,
@@ -816,10 +847,12 @@ class GroundStationRosController:
         if generator_value == WaypointReferenceGenerator.PLANNER_TRAJECTORY.value:
             raise ValueError("规划器带时间轨迹仅用于状态回读，不能作为上传输入")
         records = tuple(waypoints)
+        snapshot = self.snapshot()
         points = validate_waypoint_task(
-            records, coordinate_frame=self.snapshot().navigation_frame,
+            records, coordinate_frame=snapshot.navigation_frame,
             strategy=strategy_value, local_coordinates=local_coordinates,
         )
+        _check_line_protocol(snapshot, strategy_value)
         # 保留旧四项调用的队列载荷形状；传输层仍显式填写普通点默认值。
         waypoint_values = tuple(
             point[:4] if isinstance(record, (tuple, list)) and len(record) == 4 else point
@@ -836,7 +869,7 @@ class GroundStationRosController:
                 "reference_generator": generator_value,
                 "tracking_controller": controller_value,
                 "photo_nos": photo_no_values,
-                "coordinate_frame": self.snapshot().navigation_frame,
+                "coordinate_frame": snapshot.navigation_frame,
                 "local_coordinates": bool(local_coordinates),
             },
         )
@@ -1088,8 +1121,10 @@ class GroundStationRosController:
             if backend_entities:
                 clients["avoidance_backend"] = backend_entities["client"]
 
+            line_interfaces_valid = _line_interfaces_compatible(ControlStatus, FlightCommand, ExecuteWaypoints)
+
             def status_callback(message: ControlStatus) -> None:
-                self._state.update(message)
+                self._state.update(message, line_interfaces_valid=line_interfaces_valid)
                 snapshot = self.snapshot()
                 transform_key = (snapshot.navigation_frame, snapshot.navigation_ready, snapshot.task_to_local)
                 if (self._waypoint_preview_enabled.is_set() and self._last_preview_waypoints
@@ -1786,6 +1821,13 @@ class GroundStationRosController:
         node = ros_entities["node"]
         clients = ros_entities["clients"]
         try:
+            if command.name in {"takeoff", "waypoints"} and isinstance(command.argument, dict):
+                strategy = int(command.argument.get("strategy", 0))
+                _check_line_protocol(snapshot, strategy)
+                if strategy == WaypointFlightStrategy.LINE_FOLLOW and not all(
+                    clients[key].service_is_ready() for key in ("flight", "waypoints")
+                ):
+                    raise RuntimeError("巡线需要机载飞行命令和航点服务均已就绪")
             if command.name == "motion":
                 message = ros_entities["MotionIntent"]()
                 message.header.stamp = node.get_clock().now().to_msg()
@@ -1859,6 +1901,8 @@ class GroundStationRosController:
                 request.sequence = command.ticket
                 request.ttl_ms = COMMAND_TTL_MS
                 request.flight_strategy = strategy_value
+                if strategy_value == WaypointFlightStrategy.LINE_FOLLOW:
+                    request.line_follow_protocol = LINE_FOLLOW_PROTOCOL
                 request.reference_generator = generator_value
                 request.tracking_controller = tracking_value
                 request.coordinate_frame = (
@@ -1930,6 +1974,8 @@ class GroundStationRosController:
                 if command.name == "takeoff" and isinstance(command.argument, dict):
                     request.value = float(command.argument["altitude"])
                     request.flight_strategy = int(command.argument["strategy"])
+                    if request.flight_strategy == WaypointFlightStrategy.LINE_FOLLOW:
+                        request.line_follow_protocol = LINE_FOLLOW_PROTOCOL
                     request.reference_generator = int(command.argument["reference_generator"])
                     request.tracking_controller = int(command.argument["tracking_controller"])
                 else:

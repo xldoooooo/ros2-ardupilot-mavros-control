@@ -1,0 +1,365 @@
+"""Deterministic down-camera geometry, timing, and controller-acknowledged history."""
+
+import json
+import math
+
+import cv2
+import numpy as np
+import pytest
+
+from line_follow.detector import Detection, Detector
+from line_follow.geometry import Estimator
+
+# At unit camera height this fixture gives 1 mm/px and a 15 px tape.
+K = np.array(((1000., 0., 500.), (0., 1000., 500.), (0., 0., 1.)))
+MOUNT = np.array(((0., -1., 0., .10), (-1., 0., 0., 0.),
+                  (0., 0., -1., -.015), (0., 0., 0., 1.)))
+SHAPE = (1000, 1000)
+T0 = 1_000_000_000
+DT = 80_000_000
+
+
+def state(t, **values):
+    """Use the exact wire representation and a nonzero local origin in all tests."""
+    return {
+        "task": 1, "segment": 2, "generation": 7, "session": "odin-a", "revision": 0,
+        "known": True, "now_ns": t, "raw_ns": t, "raw_arrival_ns": t,
+        "raw": [0., 0., 1.025], "xyzw": [0., 0., 0., 1.],
+        "start": [0., 0.], "goal": [8., 0.], "ground_z": .07, "origin": [.1, .03, .06],
+        "corrected": False, "yaw": 0., "translation": [0., 0.],
+    } | values
+
+
+def observe(estimator, t, *, u=330., slope=0., length=600., width=15., **values):
+    """Draw a symmetric segment in original pixels for a level FCU."""
+    estimator.push(state(t, **values))
+    hints = estimator.predict(t, SHAPE)
+    a = length / 2
+    segment = (u + a * slope, 500 + a, u - a * slope, 500 - a)
+    g, reason = estimator.update(Detection(t, True, .85, "observed", (segment,), width))
+    return hints, g, reason
+
+
+def test_real_detector_split_stripe_and_raw_geometry_serialization():
+    """The detector can see both sides of an interruption without filling it in."""
+    im = np.full(SHAPE, 210, np.uint8)
+    im[10:380, 323:338] = 25
+    im[620:960, 323:338] = 25
+    estimator = Estimator(K, np.zeros(5), MOUNT)
+    detector = Detector()
+    for i in range(3):
+        stamp = T0 + i * DT
+        estimator.push(state(stamp))
+        hints = estimator.predict(stamp, im.shape)
+        assert hints["width_px"] == pytest.approx(15)
+        assert hints["direction"] == pytest.approx([0, -1], abs=.001)
+        detection = detector.detect(im, stamp, **hints)
+        assert detection.valid and len(detection.segments) == 2
+        geometry, _ = estimator.update(detection)
+        if i == 0:
+            assert geometry is None
+            continue
+        g = json.loads(json.dumps(geometry, allow_nan=False))
+        assert g["stamp_ns"] == stamp
+        assert g["point"][1] + .03 == pytest.approx(.20, abs=.001)
+        assert g["direction"] == pytest.approx([1., 0.], abs=.001)
+        assert g["span"] > .85 and g["direction_quality"] >= .5
+        assert g["position_quality"] >= .5
+
+
+def test_distorted_oblique_view_uses_the_interpolated_pose_and_height():
+    """Independently project a known ground segment at two different camera heights."""
+    d = np.array((-.22, .07, .001, -.003, .01))
+    estimator = Estimator(K, d, MOUNT)
+    axis = np.array((.07, -.13, .65))
+    angle = np.linalg.norm(axis)
+    axis /= angle
+    rotation = cv2.Rodrigues(axis * angle)[0]
+    points = np.array(((.12, .15, .01), (.72, .21, .01)))
+    for i, z in enumerate((1.12, 1.32)):
+        t = T0 + i * DT
+        raw = np.array((.3, .05, z))
+        for sign in (-1, 1):
+            half = (angle + .02 * sign) / 2
+            # Equivalent opposite quaternion signs straddle the capture.
+            q = sign * np.r_[axis * math.sin(half), math.cos(half)]
+            estimator.push(state(t + sign * 10_000_000, xyzw=q,
+                                 raw=raw + sign * np.array((.01, .02, .03))))
+        camera = raw + rotation @ MOUNT[:3, 3]
+        optical = (rotation @ MOUNT[:3, :3]).T
+        uv = cv2.projectPoints(points, cv2.Rodrigues(optical)[0], -optical @ camera, K, d)[0]
+        hints = estimator.predict(t, SHAPE)
+        # Deliberately reverse endpoint ordering.
+        detection = Detection(t, True, .90, "observed", (tuple(uv[::-1].ravel()),),
+                              hints["width_px"])
+        g, _ = estimator.update(detection)
+    assert g["observed_at"] == pytest.approx([.3, .05])
+    assert g["point"] == pytest.approx([.42, .18], abs=1e-7)
+    assert g["direction"] == pytest.approx(np.array([1., .1]) / math.hypot(1, .1))
+    assert g["stamp_ns"] == t and hints["width_px"] < 13
+
+
+def test_curved_image_stripe_uses_measured_centers_before_fitting():
+    """Fitting a straight chord first used to bias both projected endpoints by 6 mm."""
+    k = np.array(((1100., 0., 480.), (0., 1100., 300.), (0., 0., 1.)))
+    d = np.array((-.55, .41, .0005, .0017, -.27))
+    camera = np.array((.1, 0., 1.01))
+    rotation = MOUNT[:3, :3].T
+    stripe = np.column_stack((np.linspace(-.24, .44, 90), np.full(90, .20), np.full(90, .01)))
+    edges = np.vstack((stripe + [0., .0075, 0.], stripe[::-1] - [0., .0075, 0.]))
+    px = cv2.projectPoints(edges, cv2.Rodrigues(rotation)[0], -rotation @ camera, k, d)[0]
+    image = np.full((600, 960), 195, np.uint8)
+    cv2.fillPoly(image, [np.rint(px).astype(np.int32)], 22, cv2.LINE_AA)
+    estimator = Estimator(k, d, MOUNT)
+    detector = Detector()
+    for t in (T0, T0 + DT):
+        estimator.push(state(t))
+        detection = detector.detect(image, t, **estimator.predict(t, image.shape))
+        assert detection.valid and detection.support
+        geometry, _ = estimator.update(detection)
+    # One distorted sensor pixel at this range is approximately one millimetre.
+    assert geometry["point"][1] == pytest.approx(.20, abs=.001)
+
+
+@pytest.mark.parametrize("yaw", (-.18, 0., .18))
+def test_tag_revision_reversal_and_missing_line_keep_the_same_raw_evidence(yaw):
+    """Preserve raw evidence across calibration. The new pose uses Rz + t once."""
+    estimator = Estimator(K, np.zeros(5), MOUNT)
+    slope = -math.tan(yaw)
+    for i in (0, 1):
+        _, g, _ = observe(estimator, T0 + i * DT, slope=slope)
+    old_point = np.array(g["point"])
+    c, s = math.cos(yaw), math.sin(yaw)
+    rotation = np.array(((c, -s), (s, c)))
+    # Reverse, with an arbitrary new longitudinal origin and 5 cm remaining offset.
+    new = {
+        "generation": 8, "revision": 1, "segment": 3, "start": [8., 0.], "goal": [0., 0.],
+        "seed": g, "corrected": True, "yaw": yaw, "translation": [2.3, .05 - (rotation @ old_point)[1]],
+    }
+    gap = T0 + 12_000_000_000
+    estimator.push(state(gap, **new))
+    hints = estimator.predict(gap, SHAPE)
+    assert hints["direction"] == pytest.approx([s * -1, c])
+    assert estimator.update(Detection(gap, False, 0., "no_line")) == (None, "no_line")
+    for i in (1, 2, 3):
+        _, current, _ = observe(estimator, gap + i * DT, slope=slope, length=80, **new)
+        if i == 1:
+            assert current is None
+            continue
+        assert current["point"] == pytest.approx(old_point)
+        assert (rotation @ current["point"] + new["translation"])[1] == pytest.approx(.05)
+        assert rotation @ current["direction"] == pytest.approx([-1., 0.])
+        assert current["direction_quality"] >= .5
+
+
+def test_prior_free_cue_inverts_the_actual_transform_and_uses_current_waypoints():
+    estimator = Estimator(K, np.zeros(5), MOUNT)
+    # A task +X leg under a +90 degree correction corresponds to raw -Y.
+    corrected = {
+        "corrected": True, "revision": 1, "yaw": math.pi / 2, "translation": [5., -2.1],
+        "start": [5., -2.], "goal": [9., -2.], "origin": [.8, -.7, .06],
+    }
+    for i in (0, 1):
+        t = T0 + i * DT
+        estimator.push(state(t, **corrected))
+        assert estimator.predict(t, SHAPE)["direction"] == pytest.approx([1., 0.])
+        g, _ = estimator.update(Detection(t, True, .9, "observed", ((200, 500, 800, 500),), 15))
+    assert g["point"] == pytest.approx([.1, 0.])
+    assert g["direction"] == pytest.approx([0., -1.])
+    # Retargeting a map route may update local endpoints within one epoch.
+    estimator.push(state(T0 + 2 * DT, generation=9))
+    assert estimator.predict(T0 + 2 * DT, SHAPE)["direction"] == pytest.approx([0., -1.])
+    estimator.push(state(T0 + 3 * DT, generation=9, goal=[0., 8.]))
+    assert estimator.predict(T0 + 3 * DT, SHAPE)["direction"] == pytest.approx([-1., 0.])
+
+
+def test_out_of_fov_projection_does_not_create_a_false_roi():
+    """An extrapolated polynomial can map a remote point back inside the image."""
+    estimator = Estimator(K, [-.50, 0., 0., 0., 0.], MOUNT)
+    for i in (0, 1):
+        _, g, _ = observe(estimator, T0 + i * DT)
+    # A normalized radius of 1.4 folds almost onto the optical center.
+    estimator.push(state(T0 + 2 * DT, raw=[0., g["point"][1] - 1.4, 1.025]))
+    hints = estimator.predict(T0 + 2 * DT, SHAPE)
+    assert hints["prediction"] is None
+    assert hints["width_px"] == pytest.approx(15., abs=.01)
+
+
+def test_short_strip_support_is_spatial_and_reacquisition_rejects_a_seam():
+    estimator = Estimator(K, np.zeros(5), MOUNT)
+    for i in range(18):
+        _, g, _ = observe(estimator, T0 + i * DT, length=80, slope=.12)
+    assert g["position_quality"] >= .5 and g["direction_quality"] < .5
+    assert g["direction"] == pytest.approx([1., 0.])
+    for i in range(1, 11):
+        # The local strip bends. Historically the center follows slope 0.04.
+        x = i / 10
+        _, g, _ = observe(estimator, T0 + (17 + i) * DT, length=80, slope=(-1)**i * .08,
+                          raw=[x, 0., 1.025], u=330 - 40 * x)
+    assert g["span"] > .9 and g["direction_quality"] >= .5
+    assert g["direction"][1] == pytest.approx(.04, abs=.01)
+    # Travel more than a metre without observations. Move across the line
+    # and back; the predicted pixel must move with the raw pose.
+    t = T0 + 28 * DT
+    predictions = []
+    for i, y in enumerate((0., .1, 0.)):
+        stamp = t + i * DT
+        estimator.push(state(stamp, raw=[2.2, y, 1.025]))
+        predictions.append(estimator.predict(stamp, SHAPE)["prediction"][0])
+        assert estimator.update(Detection(stamp, False, 0., "no_line"))[0] is None
+    assert predictions[0] == pytest.approx(predictions[2])
+    assert predictions[1] - predictions[0] == pytest.approx(100., abs=1.)
+    for i, (u, width) in enumerate(((242., 5.), (430., 15.), (242., 15.), (242., 15.))):
+        _, result, reason = observe(estimator, t + (i + 3) * DT, u=u, width=width, length=90,
+                                    slope=.04, raw=[2.2, 0., 1.025])
+        if i < 3:
+            assert result is None
+        else:
+            assert result["point"][1] == pytest.approx(.258, abs=.004), reason
+
+
+def test_local_bend_cannot_rotate_a_heading_inherited_from_the_last_leg():
+    estimator = Estimator(K, np.zeros(5), MOUNT)
+    for i in (0, 1):
+        _, seed, _ = observe(estimator, T0 + i * DT, length=460.)
+    for i in range(2, 12):
+        _, g, _ = observe(estimator, T0 + i * DT, length=200., slope=.20,
+                          seed=seed, generation=8, segment=3)
+    assert g["direction"] == pytest.approx([1., 0.])
+    assert g["direction_quality"] >= .5
+
+
+def test_moving_partial_views_can_jointly_supply_a_heading():
+    """Each field of view is short. The combined visible extent exceeds 45 cm."""
+    estimator = Estimator(K, np.zeros(5), MOUNT)
+    for i in range(5):
+        x = .04 * i
+        _, g, _ = observe(estimator, T0 + i * DT, length=340., slope=.05,
+                          raw=[x, 0., 1.025], u=330 - 50 * x)
+        if i == 1:
+            assert g["direction_quality"] < .5
+    assert g["span"] >= .45 and g["direction_quality"] >= .5
+    assert g["direction"] == pytest.approx(np.array([1., .05]) / math.hypot(1., .05))
+
+
+def test_ack_commits_only_the_adopted_proposal_and_epoch_fences_queued_pixels():
+    estimator = Estimator(K, np.zeros(5), MOUNT, require_ack=True)
+    observe(estimator, T0)
+    _, accepted, _ = observe(estimator, T0 + DT)
+    # Delay the first control echo until after a second proposal is produced.
+    for i in (2, 3):
+        hints, other, _ = observe(estimator, T0 + i * DT, u=460)
+        assert hints["prediction"] is None
+    assert other and accepted
+    t = T0 + 4 * DT
+    estimator.push(state(t, seed=accepted))
+    assert estimator.predict(t, SHAPE)["prediction"] == pytest.approx([330., 500.])
+    estimator.push(state(t + DT, generation=8, known=False))
+    assert estimator.update(Detection(t, True, .95, "observed"))[0] is None
+    with pytest.raises(ValueError, match="extnav"):
+        estimator.predict(t + DT, SHAPE)
+    changed = {"generation": 9, "session": "odin-b"}
+    estimator.push(state(t + 2 * DT, **changed))
+    with pytest.raises(ValueError, match="跨航段"):
+        estimator.predict(t + DT, SHAPE)
+    assert estimator.predict(t + 2 * DT, SHAPE)["prediction"] is None
+
+
+def test_offline_and_echoed_history_match_on_identical_capture_stream():
+    """Round-trip each accepted sample through the production wire representation."""
+    replay = Estimator(K, np.zeros(5), MOUNT)
+    worker = Estimator(K, np.zeros(5), MOUNT, require_ack=True)
+    detector = Detector()
+    seed = None
+    events = []
+    for i in range(12):
+        t = T0 + i * DT
+        packet = state(t, raw=[.05 * i, 0., 1.025], seed=seed)
+        if i >= 7:
+            packet.update(segment=3, generation=8, corrected=True, revision=1,
+                          translation=[.6, -.12])
+        gray = np.full(SHAPE, 215, np.uint8)
+        if i not in (3, 4, 7):
+            gray[120:880, 323:338] = 25
+        replay.push(packet)
+        worker.push(json.loads(json.dumps(packet)))
+        hints = replay.predict(t, SHAPE)
+        assert worker.predict(t, SHAPE) == hints
+        detection = detector.detect(gray, t, **hints)
+        geometry, reason = replay.update(detection)
+        assert worker.update(detection) == (geometry, reason)
+        events.append(reason)
+        if geometry:
+            seed = geometry
+            packet["seed"] = seed
+            worker.push(json.loads(json.dumps(packet)))
+        assert worker._history == replay._history
+        assert worker._bins.keys() == replay._bins.keys()
+        for key, point in replay._bins.items():
+            np.testing.assert_array_equal(worker._bins[key], point)
+    assert events.count("no_line") == 3
+    assert events.count("等待连续观测确认") == 3
+    assert events.count("观测有效") == 6
+
+
+def test_expired_pose_out_of_order_and_invalid_camera_fail_closed():
+    estimator = Estimator(K, np.zeros(5), MOUNT)
+    estimator.push(state(T0))
+    estimator.predict(T0, SHAPE)
+    with pytest.raises(ValueError, match="乱序"):
+        estimator.predict(T0, SHAPE)
+    with pytest.raises(ValueError, match="同步"):
+        estimator.predict(T0 + 40_000_000, SHAPE)
+    estimator.push(state(T0 + 2 * DT))
+    assert "过期" in estimator.update(Detection(T0, False, 0., "no_line"))[1]
+    estimator.push(state(T0 + 3 * DT, raw=[0., 0., -.1]))
+    with pytest.raises(ValueError, match="高度"):
+        estimator.predict(T0 + 3 * DT, SHAPE)
+    with pytest.raises(ValueError, match="T_fcu_camera"):
+        Estimator(K, np.zeros(5), np.eye(4) * 2)
+
+
+@pytest.mark.parametrize("device_clock, limit_ms", ((False, 20), (True, 30)))
+def test_clock_policy_uses_real_receipt_history_only_for_incompatible_epochs(device_clock, limit_ms):
+    """Source ages are bounded even if a control tick repeats an old message."""
+    estimator = Estimator(K, np.zeros(5), MOUNT)
+    t = 1_800_000_000_000_000_000
+    source = T0 if device_clock else t
+    estimator.push(state(t, raw_ns=source, raw_arrival_ns=t))
+    estimator.predict(t + limit_ms * 1_000_000, SHAPE)
+    assert estimator.time_source == ("arrival_history" if device_clock else "header")
+    assert estimator.sync_delta_ms == pytest.approx(limit_ms)
+    # Even if a sender incorrectly re-stamps a duplicate it is not a new pose.
+    later = t + limit_ms * 1_000_000 + 1
+    estimator.push(state(later, raw_ns=source, raw_arrival_ns=later))
+    with pytest.raises(ValueError, match="同步"):
+        estimator.predict(later, SHAPE)
+    assert estimator.sync_delta_ms is None
+    estimator.push(state(t + DT, raw_ns=source + 1, raw_arrival_ns=t + DT))
+    if device_clock:
+        estimator.predict(t + DT, SHAPE)
+        assert estimator.sync_delta_ms == 0
+    else:
+        # Equal-epoch delayed messages cannot bypass the header gate.
+        with pytest.raises(ValueError, match="同步"):
+            estimator.predict(t + DT, SHAPE)
+
+
+def test_boot_timestamp_without_receipt_history_cannot_substitute_tick_time():
+    t = 1_800_000_000_000_000_000
+    estimator = Estimator(K, np.zeros(5), MOUNT)
+    estimator.push(state(t, raw_ns=T0, raw_arrival_ns=0))
+    with pytest.raises(ValueError, match="同步"):
+        estimator.predict(t, SHAPE)
+    for i in (1, 2):
+        frame = t + i * DT
+        for sign in (-1, 1):
+            arrival = frame + sign * 10_000_000
+            estimator.push(state(arrival + 1_000_000, raw_ns=arrival - t + T0,
+                                 raw_arrival_ns=arrival, raw=[sign * .02, 0., 1.025]))
+        estimator.predict(frame, SHAPE)
+        geometry, _ = estimator.update(Detection(frame, True, .9, "observed",
+                                                ((330., 300., 330., 700.),), 15))
+    assert geometry["observed_at"] == pytest.approx([0., 0.])
+    assert estimator.time_source == "arrival_history"
+    assert estimator.sync_delta_ms == pytest.approx(10.)

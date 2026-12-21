@@ -188,6 +188,10 @@ GROUPS = {
     "飞行速度": [("速度 m/s", ["speed"])],
     "控制量": [("姿态 °", ["roll", "pitch", "yaw"]), ("推力", ["thrust"])],
     "相机时序": [("耗时 ms", ["render_s", "latency_s"])],
+    "巡线与 Tag": [("Tag m", ["correction_x", "correction_y"]), ("航向 °", ["correction_yaw"]),
+                  ("巡线 m", ["residual_m", "shift_m"])],
+    "巡线误差": [("横向 m", ["toward_path_m", "error_m"]), ("方向 °", ["heading_rad"]),
+                ("可信度", ["position_quality", "direction_quality"])],
 }
 TRACE = {
     "speed": ("真值", STREAMS["truth"][1]), "thrust": ("归一化推力", ACCENT),
@@ -196,6 +200,10 @@ TRACE = {
     "roll": ("滚转", AXES[0]), "pitch": ("俯仰", AXES[1]), "yaw": ("航向", AXES[2]),
     "render_s": ("渲染", ACCENT), "latency_s": ("延迟", "#ba7600"),
     "correction_yaw": ("修正", ACCENT),
+    "residual_m": ("剩余偏差", "#ae6700"), "shift_m": ("控制采用", "#007477"),
+    "toward_path_m": ("真值", STREAMS["truth"][1]), "error_m": ("到线", "#8743b1"),
+    "heading_rad": ("航段夹角", "#8743b1"), "position_quality": ("位置", "#007477"),
+    "direction_quality": ("方向", "#ae6700"),
     **{f"{k}_{suffix}": STREAMS[k] for k in ERROR_KEYS for suffix in ("xy", "yaw")},
     **{f"{k}_{axis}": (axis.upper(), AXES[i])
        for k in ("physical", "correction", "reference") for i, axis in enumerate(("x", "y"))},
@@ -244,6 +252,7 @@ class TraceChart(QWidget):
         self.update()
 
     def set_records(self, record, other, progress=False, *, recompute=True, prepared=None):
+        from ..line.overlay import curves
         from ..metrics import series
 
         if not self.records or record is not self.records[0][0]:
@@ -251,6 +260,9 @@ class TraceChart(QWidget):
         if recompute:
             self.records = [(r, prepared if r is record and prepared is not None else series(r))
                             for r in (record, other) if r is not None]
+            if any(r.streams.get("line") for r, _ in self.records):
+                for r, traces in self.records:
+                    traces.update(curves(r))
         self.progress = progress
         self.invalidate()
 

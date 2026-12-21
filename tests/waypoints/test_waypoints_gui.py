@@ -10,6 +10,7 @@ from tests.support.qt import (
     _window,
 )
 import math
+import pytest
 import time
 from concurrent.futures import Future
 from dataclasses import replace
@@ -19,7 +20,7 @@ from unittest.mock import patch
 from PySide6.QtCore import QMimeData, QPoint, QPointF, Qt, QUrl
 from PySide6.QtGui import QDragEnterEvent, QDropEvent
 from PySide6.QtTest import QTest
-from ground_station_core.config import PROJECT_ROOT
+from ground_station_core.config import LINE_FOLLOW_PROTOCOL, PROJECT_ROOT
 from ground_station_core.event_log import LogLevel
 from ground_station_core.models import CommandResult, FlightMode
 from ground_station_core.qt_ui.widgets import NoWheelDoubleSpinBox
@@ -137,7 +138,8 @@ def test_waypoint_configuration_defaults_and_airborne_lock() -> None:
         assert window.waypoints.strategy_combo.isEnabled()
         assert window.waypoints.reference_combo.isEnabled()
         assert window.waypoints.tracking_combo.isEnabled()
-        assert window.waypoints.strategy_combo.count() == 3
+        assert window.waypoints.strategy_combo.count() == 4
+        assert window.waypoints.strategy_combo.itemText(3) == "巡线"
         assert window.waypoints.reference_combo.count() == 4
         assert window.waypoints.tracking_combo.count() == 2
         assert window.waypoints.selected_strategy() is WaypointFlightStrategy.STRAIGHT
@@ -163,6 +165,115 @@ def test_waypoint_configuration_defaults_and_airborne_lock() -> None:
         assert not window.waypoints.reference_combo.isEnabled()
         assert not window.waypoints.tracking_combo.isEnabled()
 
+    finally:
+        _close_window(window)
+
+
+def test_line_follow_requires_protocol_but_not_planner_or_visible_line() -> None:
+    """过期协议阻止巡线，视觉不可用则保留全部原直线配置与悬停、降落入口。"""
+    window, ros = _window(_operational_snapshot(armed=False))
+    try:
+        window._environment_active = True
+        window._connection_mode = "simulation"
+        window._refresh()
+        panel = window.waypoints
+        panel.add_button.click()
+        panel.strategy_combo.setCurrentIndex(1)
+        panel.strategy_combo.setCurrentIndex(3)
+        for version, protocol in (("3.6", 1), ("3.7", 0)):
+            ros.current_snapshot = replace(
+                ros.current_snapshot, interface_version=version, line_follow_protocol=protocol,
+            )
+            window._refresh()
+            assert not window.operations.takeoff_button.isEnabled()
+            assert "巡线协议不兼容" in panel.status_label.text()
+            assert window._takeoff() is None and not ros.calls
+        ros.current_snapshot = replace(
+            ros.current_snapshot, line_follow_protocol=LINE_FOLLOW_PROTOCOL,
+            line_follow_detail="下视图像中断，直线跟踪",
+        )
+        window._refresh()
+        assert window.operations.takeoff_button.isEnabled()
+        assert panel.reference_combo.isEnabled() and panel.reference_combo.model().item(0).isEnabled()
+        assert panel.tracking_combo.isEnabled()
+        assert "下视图像中断" in panel.status_label.text()
+        assert "规划" not in panel.status_label.text()
+        panel.reference_combo.setCurrentIndex(0)
+        panel.tracking_combo.setCurrentIndex(0)
+        window._takeoff()
+        assert ros.calls == [("takeoff", (0.3, 3, 0, 0))]
+        ros.current_snapshot = replace(
+            ros.current_snapshot, armed=True, active_mode=FlightMode.HOVER,
+            flight_strategy=3, waypoint_configuration_locked=True,
+        )
+        window._refresh()
+        assert not panel.strategy_combo.isEnabled()
+        assert panel.send_button.isEnabled()
+        panel.send_button.click()
+        assert ros.calls[-1][0] == "waypoints"
+        assert ros.calls[-1][1][1:4] == (3, 0, 0)
+        ros.current_snapshot = replace(ros.current_snapshot, line_follow_protocol=0)
+        window._refresh()
+        assert "巡线协议不兼容" in panel.status_label.text()
+        assert window.operations.hover_button.isEnabled() and window.operations.land_button.isEnabled()
+    finally:
+        _close_window(window)
+
+
+@pytest.mark.parametrize("strategy", (0, 1, 2))
+def test_simulation_upstream_03_preserves_existing_straight_default(strategy) -> None:
+    """不选巡线时，仿真上位机 03 保持直线并忽略遗留避障选择。"""
+    from ground_station_core.upstream.mapping import parse_command
+
+    window, ros = _window(_operational_snapshot(armed=False))
+    try:
+        window._initialize_simulation()
+        window.waypoints.replace_waypoints(((1., 0., .9, 0.),), "原策略仿真")
+        window.waypoints.strategy_combo.setCurrentIndex(strategy)
+        command = parse_command({"clientNo": "UAV01001", "type": 1, "commandNo": "03"}, "UAV01001")
+        window._handle_upstream_command(command)
+        assert window.waypoints.selected_strategy() == 0
+        assert ros.calls[-1] == ("takeoff", (0.3, 0, 2, 1))
+        ros.current_snapshot = _operational_snapshot(armed=True)
+        ros.results.append(CommandResult(1, 1, "takeoff", True, "起飞完成"))
+        window._refresh()
+        assert ros.calls[-1][0] == "waypoints" and ros.calls[-1][1][1:4] == (0, 2, 1)
+    finally:
+        _close_window(window)
+
+
+def test_upstream_line_follow_preserves_selection_and_recovers_armed_lock() -> None:
+    """仿真 03 不得静默重置巡线，重连时按锁值而非悬停中的当前参考上传。"""
+    from ground_station_core.upstream.mapping import parse_command
+
+    window, ros = _window(_operational_snapshot(armed=False))
+    try:
+        window._initialize_simulation()
+        panel = window.waypoints
+        point = Waypoint(1.0, 0.0, 0.9, 0.0, True, True, 7, False)
+        panel.replace_waypoints((point,), "巡线校准")
+        panel.strategy_combo.setCurrentIndex(3)
+        command = parse_command({"clientNo": "UAV01001", "type": 1, "commandNo": "03"}, "UAV01001")
+        window._handle_upstream_command(command)
+        assert not ros.calls and window._upstream_sequence is None
+        assert panel.selected_strategy() == 3 and "巡线协议不兼容" in panel.status_label.text()
+        ros.current_snapshot = replace(ros.current_snapshot, line_follow_protocol=LINE_FOLLOW_PROTOCOL)
+        window._handle_upstream_command(command)
+        assert ros.calls[-1] == ("takeoff", (0.3, 3, 2, 1))
+        # 重连时各控件可能仍是启动时或断线前的值。
+        panel.strategy_combo.setCurrentIndex(0)
+        panel.reference_combo.setCurrentIndex(0)
+        ros.current_snapshot = replace(
+            _operational_snapshot(armed=True), line_follow_protocol=LINE_FOLLOW_PROTOCOL,
+            flight_strategy=3, waypoint_configuration_locked=True,
+            locked_reference_generator=2, locked_tracking_controller=1,
+        )
+        ros.results.append(CommandResult(1, 1, "takeoff", True, "起飞完成"))
+        window._refresh()
+        assert panel.selected_strategy() == 3 and panel.selected_reference_generator() == 2
+        assert not panel.strategy_combo.isEnabled()
+        assert ros.calls[-1][0] == "waypoints"
+        assert ros.calls[-1][1][:4] == ((point,), 3, 2, 1)
     finally:
         _close_window(window)
 
@@ -471,7 +582,7 @@ def test_waypoint_editor_actions_units_and_strategy_popup_remain_usable() -> Non
         combo_bottom = combo.mapToGlobal(QPoint(0, combo.height())).y()
         assert popup.frameGeometry().top() >= combo_bottom
         actions = popup.actions()
-        assert len(actions) == combo.count() == 3
+        assert len(actions) == combo.count() == 4
         assert [action.text() for action in actions] == [
             combo.itemText(index) for index in range(combo.count())
         ]

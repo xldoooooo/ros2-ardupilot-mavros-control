@@ -276,11 +276,11 @@ def test_status_store_maps_remote_mode_and_lease_owner(monkeypatch) -> None:
 
 
 def test_previous_interface_version_is_rejected_before_command_transport() -> None:
-    """旧 2.2 机载端不得在 ControlStatus 3.2 升级后被误判为兼容。"""
+    """旧机载端不得在飞行接口升级后被误判为兼容。"""
     controller = GroundStationRosController(source_id="gcs-version-gate")
     controller._state._snapshot = VehicleSnapshot(
         onboard_available=True,
-        interface_version="2.2",
+        interface_version="3.6",
         control_authority=True,
         lease_owner="gcs-version-gate",
     )
@@ -291,7 +291,7 @@ def test_previous_interface_version_is_rejected_before_command_transport() -> No
     controller._process_one_command({}, {})
     result = controller.wait_for_result(ticket, timeout=0.1)
 
-    assert INTERFACE_VERSION == "3.6"
+    assert INTERFACE_VERSION == "3.7"
     assert result is not None
     assert not result.success
     assert "接口版本不兼容" in result.message

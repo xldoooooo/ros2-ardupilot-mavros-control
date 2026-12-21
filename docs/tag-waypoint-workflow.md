@@ -10,7 +10,9 @@
 - 校准点：到点后暂停推进索引，开启已有下视校准服务并自动应用。
 - 两种标志可同时启用；新增点及旧 CSV 导入点均默认普通点。
 
-校准点只支持 **odom 绝对坐标＋直线/遇障悬停**；map、自主避障、`local_coordinates` 暂不支持。无校准点的原有策略不受此限制。旧上位机 `taskPoints` 仍显式视为巡检点，无需改变 V2.2 协议。
+校准点只支持 **odom 绝对坐标下的直线、遇障悬停和巡线**。map、自主避障、`local_coordinates` 暂不支持。无校准点时不增加这些限制。旧上位机 `taskPoints` 仍显式视为巡检点，无需改变 V2.2 协议。
+
+[巡线](line-follow.md)到达校准点时，先回到原航点悬停参考，停止取图并确认相机持有进程退出，再由执行器申请 Tag 独占。应用和融合期间只保留可信的 Odin raw 几何，不输出巡线修正。确认本次 job 释放资源和独占、融合稳定且有下一航段后，才重新取图。共线航段按新变换计算剩余偏差。末点不重开相机。无法交出相机属于必需校准失败，校准完成后仅巡线取图失败则按剩余可信信息跟踪或平滑回到直线。
 
 上位机03可使用[本地航线适配](../config/ground/route_profiles/README.md)补充校准点；手动
 上传入口不应用该规则。地面站SITL启动专用参数 `simulation_calibration:=true`，仅将校准
@@ -46,7 +48,7 @@ index,x,y,z,yaw,is_inspection,is_calibration,calibration_tag_id,continue_window
 
 ## 构建与维护
 
-飞行接口为 **3.6**，视频仍为 3.2，校准/extnav仍为 2.0。部署须更新两端源码，先停止旧进程，再原生重建消息、控制/修正服务及消费 `ControlStatus` 的 `avoidance_bridge`，不能混用旧可执行程序与新消息动态库：
+飞行接口为 **3.7**，视频仍为 3.2，校准/extnav仍为 2.0。部署须更新两端源码，先停止旧进程，再原生重建消息、控制/修正服务及消费 `ControlStatus` 的 `avoidance_bridge`，不能混用旧可执行程序与新消息动态库：
 
 ```bash
 source /opt/ros/jazzy/setup.bash

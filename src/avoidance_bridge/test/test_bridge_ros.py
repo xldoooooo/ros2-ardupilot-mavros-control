@@ -174,6 +174,18 @@ class BridgeContract(unittest.TestCase):
             self.spin(.05)
         self.assertTrue(predicate(), description)
 
+    def wait_planner_identity(self, previous=''):
+        """Require the same new identity on both independently discovered DDS subscriptions."""
+        def confirmed():
+            native = {r.planner_session for r in self.native_results if not r.target_id}
+            return next((r.planner_session for r in reversed(self.results)
+                         if r.request_id == 0 and r.ready and r.planner_session
+                         and r.planner_session != previous and r.planner_session in native), None)
+
+        # The bridge can see a heartbeat before the test subscribes to the restarted writer.
+        self.wait_condition(confirmed, 'Missing matching native and bridge identity heartbeats')
+        return confirmed()
+
     def test_native_stream_coordinates_and_cancel(self):
         """Verify repeated native plans, exact forwarding, target replacement and cancellation."""
         self.request(1, AvoidanceRequest.CHECK_LINE)
@@ -186,9 +198,7 @@ class BridgeContract(unittest.TestCase):
             self.spin(.05)
         self.assertGreater(self.cloud.get_subscription_count(), 0)
         self.spin(.5)
-        self.wait_condition(lambda: any(r.request_id == 0 and r.ready and r.planner_session
-                                       for r in self.results), 'Native identity heartbeat must make bridge ready')
-        self.assertTrue(any(not r.target_id and r.planner_session for r in self.native_results))
+        self.wait_planner_identity()
         self.assertTrue(self.odometry)
         adapted = self.odometry[-1]
         self.assertEqual((adapted.header.frame_id, adapted.child_frame_id), (self.frame, 'base_link'))
@@ -276,12 +286,7 @@ class BridgeContract(unittest.TestCase):
         old_session = initial[-1].planner_session
         type(self).stop_process('native')
         type(self).start_process('native')
-        self.wait_condition(lambda: any(r.request_id == 0 and r.ready and r.planner_session
-                                       and r.planner_session != old_session for r in self.results),
-                            'Native-only restart must become visible in the bridge identity heartbeat')
-        new_session = next(r.planner_session for r in reversed(self.results)
-                           if r.request_id == 0 and r.ready and r.planner_session != old_session)
-        self.assertTrue(any(not r.target_id and r.planner_session == new_session for r in self.native_results))
+        new_session = self.wait_planner_identity(old_session)
         previous = len(self.wait_results(20))
         self.request(20, AvoidanceRequest.PLAN)
         restarted = self.wait_results(20, previous + 2)[previous:]

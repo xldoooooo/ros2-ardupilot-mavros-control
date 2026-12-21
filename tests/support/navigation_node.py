@@ -154,17 +154,19 @@ def navigation_node(navigation_process_settings, avoidance_node):
                 transform.transform.rotation.y, transform.transform.rotation.z,
                 transform.transform.rotation.w) == pytest.approx((-.06, .03, -.05, 0., 0., 0., 1.))
 
-    def execute(strategy=0, local=False):
+    def execute(strategy=0, local=False, calibration=False):
         """Submit a far-origin map waypoint whose local endpoint is (4, 0, 1.2)."""
         from guided_interfaces.msg import Waypoint
         request = h.request(ExecuteWaypoints)
         request.ttl_ms = 3000
         request.flight_strategy = strategy
-        request.reference_generator = 0 if strategy == 0 else 2
+        if strategy == request.STRATEGY_LINE_FOLLOW:
+            request.line_follow_protocol = request.LINE_FOLLOW_PROTOCOL
+        request.reference_generator = 0 if strategy in (0, request.STRATEGY_LINE_FOLLOW) else 2
         request.tracking_controller = 1
         request.coordinate_frame = "map" if h.nav_enabled else "odom"
         request.local_coordinates = local
-        waypoint = Waypoint(yaw=-.5)
+        waypoint = Waypoint(yaw=-.5, is_calibration=calibration)
         values = (4., 0., 1.2) if local or not h.nav_enabled else (1002., -2000., 8.)
         waypoint.position.x, waypoint.position.y, waypoint.position.z = values
         request.waypoints = [waypoint]

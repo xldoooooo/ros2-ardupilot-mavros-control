@@ -36,6 +36,8 @@ bash tests/run.sh --group upstream -- -x
 bash tests/run.sh --all
 ```
 
+巡线检测和几何测试使用离线图像或解析样例。执行器以私有进程和虚构 ROS 端点验证没有相机、图像故障、校准交接和接管退出。运行 `bash tests/run.sh --group waypoints flight` 包含 C++ 参考测试。[实拍回放](../docs/line-detection.md)与[翻新机隔离台架](../docs/line-bench.md)分开执行，自动化回归不打开实机设备。运行 `bash tests/run.sh --group visual_simulation` 验证压缩帧复放、配对判据、换基与工作台。完整的[巡线闭环和故障批次](../visual_simulation/line/README.md)由平台在开发机单独执行。
+
 | 组 | 功能闭环 | 包含的检查 |
 | --- | --- | --- |
 | `runtime` | 启动 → 环境连接/切换 → 清理退出 | 自举、进程、环境通讯、部署入口、Qt 连接/退出 |

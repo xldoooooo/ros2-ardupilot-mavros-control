@@ -8,7 +8,7 @@
 .venv/bin/python -m visual_simulation workbench --scene standard --camera refresh
 ```
 
-[工作台操作](workbench/README.md) · [几何与相机](geometry.md) · [现场素材和重建](field/README.md) · [时间、坐标与算法接入](contract.md) · [实测、对照图与局限](validation.md)
+[工作台操作](workbench/README.md) · [巡线对照](line/README.md) · [几何与相机](geometry.md) · [现场素材和重建](field/README.md) · [时间、坐标与算法接入](contract.md) · [实测、对照图与局限](validation.md)
 
 ![工作台回放标准场景，联动显示轨迹、相机与校准阶段](evidence/phases.png)
 
