@@ -133,8 +133,9 @@ class MapView(QWidget):
             action.setChecked(True)
             action.toggled.connect(lambda _checked, k=key: self._toggle(k))
             self.show_layer[key] = action
+        self.factor_label = label("偏差矢量")
         self.toolbar = row(label("俯视图", "section"), self.layers, self.measure, self.follow,
-                           self.zoom_fit, None, label("偏差矢量"), self.factor)
+                           self.zoom_fit, None, self.factor_label, self.factor)
         self.legend = row()
         self.readouts = {}
         for key, (name, color) in STREAMS.items():
@@ -193,6 +194,11 @@ class MapView(QWidget):
 
     def set_records(self, record, other=None, prepared=None):
         self.record, self.other = record, other
+        flight = bool(record and record.manifest.get("flight"))
+        self.factor_label.setVisible(not flight)
+        self.factor.setVisible(not flight)
+        for key in ("waypoints", "truth", "raw", "reference", "extension"):
+            self.show_layer[key].setVisible(not flight)
         self.tracks = {}
         for run in (record, other):
             if run is not None:
@@ -201,16 +207,22 @@ class MapView(QWidget):
                         run.streams.get(key, ()))
                     if track is not None:
                         self.tracks[run, key] = track
+        if self.auto_fit and flight:
+            self.fit()
         self.update()
 
     def display(self, t, rows, fov, other_rows=None):
         self.t, self.rows, self.fov = t, rows, fov
         self.other_rows = other_rows or {}
         self.origins = {}
+        flight = self.record is not None and self.record.manifest["mode"] == "flight"
         for k, widget in self.readouts.items():
             name = STREAMS[k][0]
             text = ""
-            if self.record is not None and k != "truth":
+            if flight and rows.get(k):
+                x, y = rows[k]["pose"][:2]
+                text = f" ({x:.2f}, {y:.2f}) m"
+            elif self.record is not None and k != "truth":
                 value = rows.get(k)
                 # Pair each estimate with truth at its own source time. Comparing
                 # to the cursor's newer pose adds spurious errors during motion.
@@ -222,15 +234,15 @@ class MapView(QWidget):
                 else:
                     text = " —"
             widget.setText("●  " + name + text)
-            widget.setVisible(self.visible_layer(k))
+            widget.setVisible(self.visible_layer(k) and (not flight or k in ("ekf", "extnav")))
         self.follow_pose()
         self.update()
 
     def follow_pose(self):
-        truth = self.rows.get("truth")
-        if self.follow.isChecked() and truth:
+        pose = self.rows.get(self.record.pose_stream if self.record else "truth")
+        if self.follow.isChecked() and pose:
             self.auto_fit = False
-            self.set_centre(truth["pose"][:2])
+            self.set_centre(pose["pose"][:2])
 
     def set_selection(self, layer, index):
         self.active = layer, index
@@ -254,6 +266,10 @@ class MapView(QWidget):
         bounds = self.scene["background"].get("bounds")
         if bounds:
             points.extend((bounds[:2], bounds[2:]))
+        for record in (self.record, self.other):
+            if record and record.manifest.get("flight"):
+                x, y, _ = record.manifest["flight"]["bounds_m"]
+                points.extend(zip(x, y))
         lo = np.min(points or [[0, 0]], axis=0)
         hi = np.max(points or [[0, 0]], axis=0)
         space = np.maximum(hi - lo + .85, [2, 1.5])
@@ -403,7 +419,8 @@ class MapView(QWidget):
         return tick
 
     def _geometry(self, p):
-        if self.visible_layer("waypoints"):
+        # Scene waypoints are not evidence of the real mission plan.
+        if self.visible_layer("waypoints") and not (self.record and self.record.manifest.get("flight")):
             for a, b in segment_paths(self.scene):
                 p.setPen(QPen(QColor("#a35d7893"), 1.3, Qt.PenStyle.DashLine))
                 p.drawLine(self.screen(a), self.screen(b))
@@ -465,9 +482,10 @@ class MapView(QWidget):
                 p.setPen(QPen(QColor(color), 1.8))
                 p.drawLine(self.screen(origin), self.screen(xy))
             _arrow(p, self.screen(xy), sample["pose"][5], 13 if key == "truth" else 8, color)
-        if self.other_rows.get("truth") and self.visible_layer("truth"):
-            point = self.screen(self.other_rows["truth"]["pose"])
-            p.setPen(QPen(QColor(STREAMS["truth"][1]), 2, Qt.PenStyle.DashLine))
+        key = self.other.pose_stream if self.other else "truth"
+        if self.other_rows.get(key) and self.visible_layer(key):
+            point = self.screen(self.other_rows[key]["pose"])
+            p.setPen(QPen(QColor(STREAMS[key][1]), 2, Qt.PenStyle.DashLine))
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.drawEllipse(point, 12, 12)
             _chip(p, point+QPointF(10, 7), "B")

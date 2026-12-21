@@ -53,7 +53,7 @@ class CameraView(QWidget):
     def __init__(self):
         super().__init__()
         self.setMinimumSize(230, 160)
-        self.overlay = combo(["原始画面", "几何真值", "算法结果", "真值 + 结果"])
+        self.overlay = combo(["原始画面", "几何投影", "算法结果", "投影 + 结果"])
         self.overlay.setCurrentIndex(1)
         self.overlay.currentIndexChanged.connect(self.redraw)
         self.source = combo(["A", "B"], tip="比较时选择时间轴对应的图像来源")
@@ -75,7 +75,7 @@ class CameraView(QWidget):
         self.offset = QPointF()
         self.drag = None
         self.playing = False
-        self.setToolTip("滚轮缩放，拖动画面，双击还原。真值青、检测黄、拒收红、延长线紫色虚线。X 红、Y 绿、Z 蓝。")
+        self.setToolTip("滚轮缩放，拖动画面，双击还原。投影青、检测黄、拒收红、延长线紫色虚线。X 红、Y 绿、Z 蓝。")
 
     def shutdown(self):
         self.timer.stop()
@@ -89,11 +89,17 @@ class CameraView(QWidget):
 
     def preview(self, renderer, pose, effects, seed):
         key = ("preview", id(renderer), *pose, repr(effects), seed)
-        self._request(key, _render, (renderer, pose, effects, seed), "预览", {}, [])
+        camera = renderer.camera
+        lens = f"去畸变 · {camera['residual_px']:.3g} px" if camera.get("rectified") else "原始镜头"
+        self._request(key, _render, (renderer, pose, effects, seed), f"预览 · {lens}", {}, [])
 
     def recorded(self, record, frame, results):
         key = (record.path, frame["frame"])
         caption = f"#{frame['frame']}   ·   {frame['t']:.4f} s"
+        if record.manifest["mode"] == "flight":
+            caption = "虚拟投影 · " + caption
+        view = record.manifest.get("image_camera", {})
+        caption += f" · 去畸变 {view.get('residual_px', 0):.3g} px" if frame.get("rectified") else " · 原始镜头"
         self._request(key, _read, (record.path / frame["path"],), caption,
                       frame.get("annotations") or {}, results)
 
@@ -162,7 +168,7 @@ class CameraView(QWidget):
                 if count < len(tags):
                     fields.append(f"{len(tags)-count} 个遮挡")
             elif self.shown[0][0] != "video":
-                fields.append("真值缺测")
+                fields.append("缺少投影标注")
         if self.overlay.currentIndex() in (2, 3):
             if not results:
                 fields.append("该帧无算法结果")
@@ -237,7 +243,7 @@ class CameraView(QWidget):
             if box.intersects(clip):
                 width = p.fontMetrics().horizontalAdvance(text)
                 left = max(clip.left()+4, min(box.left(), clip.right()-width-4))
-                y = box.top()-10 if name.startswith("真值") else box.bottom()+23
+                y = box.top()-10 if name.startswith("投影") else box.bottom()+23
                 y = max(clip.top()+16, min(y, clip.bottom()-6))
                 self._text(p, QPointF(left, y), text, color)
         else:
@@ -306,7 +312,7 @@ class CameraView(QWidget):
                 p.setPen(QPen(QColor("#42eaca"), width, Qt.PenStyle.DashLine))
                 p.drawPolyline(QPolygonF([self.point(*xy) for xy in line["pixels"]]))
             for tag in geometry.get("tags", []):
-                title = "真值" if tag.get("visible", True) else "真值·遮挡"
+                title = "投影" if tag.get("visible", True) else "投影·遮挡"
                 self._draw_tag(p, tag, QColor("#42eaca"), title)
         if mode in (2, 3):
             for result in results:

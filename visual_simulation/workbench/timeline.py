@@ -192,6 +192,9 @@ GROUPS = {
                   ("巡线 m", ["residual_m", "shift_m"])],
     "巡线误差": [("横向 m", ["toward_path_m", "error_m"]), ("方向 °", ["heading_rad"]),
                 ("可信度", ["position_quality", "direction_quality"])],
+    "实飞轨迹": [("位置 m", ["flight_x", "flight_y"]), ("高度 m", ["flight_z"]),
+               ("水平 m/s", ["flight_speed"])],
+    "实飞姿态": [("倾角 °", ["flight_roll", "flight_pitch"]), ("航向 °", ["flight_yaw"])],
 }
 TRACE = {
     "speed": ("真值", STREAMS["truth"][1]), "thrust": ("归一化推力", ACCENT),
@@ -204,6 +207,10 @@ TRACE = {
     "toward_path_m": ("真值", STREAMS["truth"][1]), "error_m": ("到线", "#8743b1"),
     "heading_rad": ("航段夹角", "#8743b1"), "position_quality": ("位置", "#007477"),
     "direction_quality": ("方向", "#ae6700"),
+    "flight_speed": ("EKF 水平速度", STREAMS["ekf"][1]),
+    **{f"flight_{k}": (k.upper(), AXES[i]) for i, k in enumerate("xyz")},
+    **{f"flight_{k}": (title, AXES[i]) for i, (k, title) in
+       enumerate(zip(("roll", "pitch", "yaw"), ("横滚", "俯仰", "航向")))},
     **{f"{k}_{suffix}": STREAMS[k] for k in ERROR_KEYS for suffix in ("xy", "yaw")},
     **{f"{k}_{axis}": (axis.upper(), AXES[i])
        for k in ("physical", "correction", "reference") for i, axis in enumerate(("x", "y"))},

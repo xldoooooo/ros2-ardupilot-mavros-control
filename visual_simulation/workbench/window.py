@@ -9,7 +9,7 @@ from bisect import bisect_right
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from copy import copy
-from math import radians
+from math import hypot, radians
 from operator import itemgetter
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -20,6 +20,7 @@ from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QFileDialog,
+    QInputDialog,
     QMainWindow,
     QMenu,
     QMessageBox,
@@ -30,7 +31,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..camera import Projection, Renderer, load_camera
+from ..camera import Projection, Renderer, image_camera, load_camera
 from ..experiment import load_experiment
 from ..field import FlightReplay
 from ..frames import read_results
@@ -59,6 +60,9 @@ def _summary(text):
 def _mode_name(manifest):
     if manifest["mode"] == "sample":
         return "样例 · 无 EKF 和校准服务"
+    if manifest["mode"] == "flight":
+        flight = manifest["flight"]
+        return f"实飞轨迹 · {Path(flight['file']).name} · 第 {flight['number']} 航次"
     correction = manifest["experiment"].get("correction")
     strategy = STRATEGY.get(manifest["experiment"].get("strategy", "straight"), "未知策略")
     return f"本地 SITL · {strategy} · {CORRECTION.get(correction, '修正配置未知')}"
@@ -160,6 +164,16 @@ class WorkbenchWindow(QMainWindow):
         for path in sorted(SCENES.glob("*.yaml")):
             scenes.addAction(path.stem, lambda _=False, p=path: self.load_scene(p.stem))
         scenes.addSeparator()
+        self.tag_plan = {"cases": []}
+        try:
+            plan = yaml.safe_load((PLATFORM / "experiments/tag13.yaml").read_text(encoding="utf-8"))
+            cases = [(case["title"], case) for case in plan["cases"]]
+            self.tag_plan = plan
+            presets = scenes.addMenu("13.22 米 · 飞到第三个 Tag")
+            for title, case in cases:
+                presets.addAction(title, lambda _=False, c=case: self.load_tag_example(c))
+        except FILE_ERRORS as exc:
+            QTimer.singleShot(0, lambda reason=str(exc): self.warn(f"13.22 米示例不可用  {reason}"))
         scenes.addAction("打开场景…    Ctrl+O", self.pick_scene)
         scenes.addAction("保存    Ctrl+S", self.save)
         scenes.addAction("另存副本…", lambda: self.save(as_copy=True))
@@ -168,6 +182,9 @@ class WorkbenchWindow(QMainWindow):
         self.history = button("回放")
         history = QMenu(self.history)
         history.addAction("打开记录目录…    Ctrl+R", self.pick_record)
+        self.examples = history.addMenu("本机示例")
+        history.aboutToShow.connect(self.refresh_examples)
+        self.import_log = history.addAction("从飞控 BIN 生成虚拟回放…", self.pick_log)
         history.addAction("打开实拍录像…", self.pick_video)
         self.overlay_file = history.addAction("载入 A 的离线算法结果…", self.pick_results)
         self.clone = history.addAction("从当前记录复制场景与参数", self.clone_record)
@@ -310,6 +327,7 @@ class WorkbenchWindow(QMainWindow):
         self.bottom.setCurrentWidget(self.editors if self.editing else self.analysis)
         self.scenes.setEnabled(not running)
         self.history.setEnabled(not running)
+        self.import_log.setEnabled(self.editing)
         self.clone.setEnabled(replaying and not running)
         self.overlay_file.setEnabled(replaying and not running)
         self.back.setVisible(not self.editing)
@@ -362,8 +380,11 @@ class WorkbenchWindow(QMainWindow):
                 description = f"A  {description}      B  {_mode_name(self.other.manifest)}"
             self.context.setText(description)
             comparison = "A 实线，B 虚线。 " if self.other else ""
-            self.tip.setText(comparison + "图例为相对真值的 XY 距离，raw 含原点差。点击轨迹、曲线或事件跳转。"
-                             " 空格播放或暂停，← → 逐帧。冻结显示时后台实验继续。")
+            if any(r and r.manifest["mode"] == "flight" for r in (self.record, self.other)):
+                hint = "实飞轨迹采用飞控主 EKF 估计。下视画面和投影标注由场景生成，无实测真值。"
+            else:
+                hint = "图例为相对真值的 XY 距离，raw 含原点差。点击轨迹、曲线或事件跳转。"
+            self.tip.setText(comparison + hint + " 空格播放或暂停，← → 逐帧。冻结显示时后台实验继续。")
         else:
             self.badge.setText("准备实验")
             self.context.setText(str(self.pending))
@@ -395,6 +416,23 @@ class WorkbenchWindow(QMainWindow):
             path, _ = QFileDialog.getOpenFileName(self, "打开场景", str(SCENES), "场景 (*.yaml *.yml *.json)")
             if path:
                 self.load_scene(path)
+
+    def load_tag_example(self, case):
+        """Load the same inputs as the batch runner, leaving launch to the operator."""
+        try:
+            defaults = self.tag_plan["defaults"]
+            options = load_experiment(case["experiment"])
+            camera = load_camera(defaults["camera"])
+            seed = defaults["seed"]
+            if not self.load_scene(defaults["scene"]):
+                return
+            self.seed = self.editor.seed = seed
+            self.options = options
+            self.mode.setCurrentIndex(1)
+            self.set_camera(camera)
+            self.tip.setText(f"13.22 米 · {case['title']}    选择“启动实验”在本机隔离 SITL 完成起飞、三航点和降落。")
+        except FILE_ERRORS as exc:
+            self.warn(f"无法载入示例  {exc}")
 
     def load_scene(self, source):
         try:
@@ -467,15 +505,14 @@ class WorkbenchWindow(QMainWindow):
         if dialog.exec():
             self.options = dialog.options
             self.seed = self.editor.seed = dialog.seed.value()
-            self.controls()
-            self.preview(self.pose.pose())
+            self._scene_changed(self.editor.scene)
 
     def _scene_changed(self, scene):
         self.banner.hide()
         self.map.set_scene(scene, reset=False)
         self.controls()
         try:
-            self.renderer = Renderer(scene, self.camera)
+            self.renderer = Renderer(scene, image_camera(self.camera, self.options["video"]))
         except FILE_ERRORS as exc:
             self.renderer = None
             self.image.clear(str(exc))
@@ -493,7 +530,8 @@ class WorkbenchWindow(QMainWindow):
     def preview(self, pose):
         if not self.editing:
             return
-        footprint, _ = Projection(pose, self.camera, self.editor.scene["ground_z"]).footprint()
+        camera = self.renderer.camera if self.renderer else self.camera
+        footprint, _ = Projection(pose, camera, self.editor.scene["ground_z"]).footprint()
         self.map.display(0., {"truth": {"pose": pose}}, footprint)
         if self.renderer:
             self.image.preview(self.renderer, pose, self.options["video"]["effects"], self.seed)
@@ -518,8 +556,11 @@ class WorkbenchWindow(QMainWindow):
         manifest = self.record.manifest
         self.camera = load_camera(manifest["camera"])
         self.options = load_experiment(manifest["experiment"])
+        if "image_camera" not in manifest:
+            self.options["video"]["rectify"] = False
         if self.options["calibration"]:
-            self.options["calibration"] = str(self.record.path / "calibration.yaml")
+            sensor = self.record.path / "sensor_calibration.yaml"
+            self.options["calibration"] = str(sensor if sensor.is_file() else self.record.path / "calibration.yaml")
         self.seed = self.editor.seed = manifest["seed"]
         self.editor.saved = self.editor.scene
         self.load_scene(manifest["scene"])
@@ -548,6 +589,28 @@ class WorkbenchWindow(QMainWindow):
             selected = QFileDialog.getExistingDirectory(self, "打开记录目录", str(RUNS))
             if selected:
                 self.open_record(selected)
+
+    def refresh_examples(self):
+        """List only recordings that are present on this machine."""
+        self.examples.clear()
+        root = PLATFORM / "local/examples"
+        records = [(root / "tag13" / c["name"], "13.22 米 · " + c["title"])
+                   for c in self.tag_plan["cases"]]
+        for path in sorted(root.glob("*/flight-*/manifest.json")):
+            records.append((path.parent, f"实飞轨迹 · {path.parent.parent.name} / {path.parent.name}"))
+        for path, title in records:
+            if (path / "manifest.json").is_file():
+                self.examples.addAction(title, lambda _=False, p=path: self.open_record(p))
+        self.examples.setEnabled(not self.examples.isEmpty())
+
+    def pick_log(self):
+        """Render a local BIN on the current scene, independent of SITL or ROS."""
+        path, _ = QFileDialog.getOpenFileName(self, "选择飞控日志", "", "DataFlash (*.BIN *.bin)")
+        if path:
+            number, ok = QInputDialog.getInt(self, "生成实飞轨迹回放",
+                                              "航次编号（从 1 开始）\n沿用当前场景与镜头，仅生成虚拟画面。", 1, 1)
+            if ok:
+                self.launch(flight=(path, number))
 
     def pick_video(self):
         path, _ = QFileDialog.getOpenFileName(self, "打开实拍录像", "", "录像 (*.mkv *.mp4 *.mov)")
@@ -595,11 +658,13 @@ class WorkbenchWindow(QMainWindow):
             self.warn("纹理缺失或版本有变化，原始图像仍可回放。复现实验前请核对素材哈希。")
         self.map.set_scene(scene)
         self.evidence.setCurrentIndex(0)
-        if record.streams.get("line"):
+        if record.manifest["mode"] == "flight":
+            self.trace.group.setCurrentText("实飞轨迹")
+        elif record.streams.get("line"):
             self.image.overlay.setCurrentIndex(3)
             group = "巡线误差" if record.manifest["experiment"]["correction"] == "off" else "巡线与 Tag"
             self.trace.group.setCurrentText(group)
-        elif self.trace.group.currentText().startswith("巡线"):
+        elif self.trace.group.currentText().startswith(("巡线", "实飞")):
             self.trace.group.setCurrentIndex(0)
         self._update_record(full=True)
         self.transport.live(live)
@@ -624,6 +689,10 @@ class WorkbenchWindow(QMainWindow):
             return
         self.transport.pause()
         self.image.source.setCurrentIndex(0)
+        progress = not any(r and r.manifest["mode"] == "flight" for r in (self.record, self.other))
+        self.alignment.setEnabled(progress)
+        if not progress:
+            self.alignment.setCurrentIndex(0)
         self._update_record(full=True)
         self.redraw()
 
@@ -696,9 +765,10 @@ class WorkbenchWindow(QMainWindow):
         rows = {k: self.record.at(k, t) for k in STREAMS}
         other_rows = {k: self.other.at(k, other_t) for k in STREAMS} if other_t is not None else {}
         footprint = []
-        if rows["truth"]:
+        if pose := rows[self.record.pose_stream]:
             manifest = self.record.manifest
-            footprint = Projection(rows["truth"]["pose"], manifest["camera"], manifest["scene"]["ground_z"]).footprint()[0]
+            camera = manifest.get("image_camera", manifest["camera"])
+            footprint = Projection(pose["pose"], camera, manifest["scene"]["ground_z"]).footprint()[0]
         self.map.display(t, rows, footprint, other_rows)
         if self.image.source.currentIndex() == 1:
             source, image_t = self.other, other_t
@@ -738,6 +808,11 @@ class WorkbenchWindow(QMainWindow):
         j = max(0, i-10)
         span = frame["t"]-frames[j]["t"]
         fps = f"{(i-j)/span:.1f}" if span > 0 else "—"
+        if source.manifest["mode"] == "flight":
+            pose = source.at("ekf", frame["t"])
+            speed = f"{hypot(*pose['velocity'][:2]):.2f}" if pose else "—"
+            self.performance.setText(f"飞控 {frame['source_us'] / 1e6:.3f} s    ·    水平 {speed} m/s    ·    {fps} Hz")
+            return
         speed = f"{frame['speed']:.2f}×" if frame.get("speed") is not None else "—"
         latency = f"{frame['latency_s']*1000:.1f}" if frame.get("latency_s") is not None else "—"
         render = f"{frame['render_s']*1000:.1f}" if frame.get("render_s") is not None else "—"
@@ -784,16 +859,18 @@ class WorkbenchWindow(QMainWindow):
                                                     "experiment": self.options, "seed": self.seed})
         self.tip.setText(f"导出完成    {target}")
 
-    def launch(self):
+    def launch(self, *, flight=None):
         """Start a fresh CLI process, never a test script or an in-process vehicle client."""
         if not self.editing:
             return
         try:
             mode = ("sample", "sitl", "sample")[self.mode.currentIndex()]
             options = load_experiment(self.options)
-            if mode == "sample":
+            if flight:
+                options = load_experiment({"video": options["video"], "calibration": options["calibration"]})
+            elif mode == "sample":
                 options["sample"]["pose"] = self.pose.pose() if self.mode.currentIndex() == 2 else None
-            output, args = prepare_run(self.editor.scene, self.camera, mode, options, self.seed)
+            output, args = prepare_run(self.editor.scene, self.camera, mode, options, self.seed, flight=flight)
             self.experiment.launch(args)
         except (RuntimeError, *FILE_ERRORS) as exc:
             self.warn(str(exc))
@@ -825,7 +902,11 @@ class WorkbenchWindow(QMainWindow):
             self.record.refresh()
             self._update_record(full=final)
             if self.transport.freeze.isChecked():
-                self.transport.move(self.transport.duration)
+                # BIN telemetry can already span the whole flight while images are still rendering.
+                if self.record.manifest["mode"] == "flight" and self.transport.frames:
+                    self.transport.move(self.transport.frames[-1])
+                else:
+                    self.transport.move(self.transport.duration)
         except FILE_ERRORS as exc:
             self.warn(f"读取本次实验进度失败，后台实验继续  {exc}")
 
@@ -836,12 +917,14 @@ class WorkbenchWindow(QMainWindow):
         self.transport.live(False)
         if self.record is None:
             self.edit()
+        elif self.record.manifest["mode"] == "flight" and self.transport.frames:
+            self.transport.move(self.transport.frames[0])
         else:
             self.redraw()
         self.controls()
         if code and not self.experiment.stopping:
             self.warn(self.experiment.last_line or f"实验未成功结束，进程退出码为 {code}。")
-        elif self.record:
+        elif self.record and self.record.manifest["mode"] != "flight":
             self.tip.setText(f"本次记录    {self.record.path}")
         self._finish_close()
 

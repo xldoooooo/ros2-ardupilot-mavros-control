@@ -18,7 +18,7 @@ from .scene import generate_lines, load_scene, save_scene
 LOCAL = ROOT / "visual_simulation/local"
 
 
-def run_experiment(mode, scene, camera, experiment, output, seed):
+def run_experiment(mode, scene, camera, experiment, output, seed, *, flight=None, source=None):
     """Run the selected source and recompute metrics from exactly the stored observations."""
     from .camera import load_camera
 
@@ -39,16 +39,25 @@ def run_experiment(mode, scene, camera, experiment, output, seed):
     }
     if folder.exists() and any(folder.iterdir()):
         raise FileExistsError(f"实验目录非空，拒绝覆盖 {folder}")
-    if seed < 0 or mode not in ("sample", "sitl"):
-        raise ValueError("种子应为非负整数，模式需为 sample 或 sitl")
-    if mode == "sample":
-        from .sample import run
-
-        rec = Recorder(**spec)
-        if opts["correction"] != "off" or opts["fault"] or opts["shove"]:
+    if seed < 0 or mode not in ("sample", "sitl", "flight"):
+        raise ValueError("种子应为非负整数，模式需为 sample、flight 或 sitl")
+    if mode in ("sample", "flight"):
+        if mode == "flight" and (flight is None or not source):
+            raise ValueError("实飞轨迹请用 from-log 导入")
+        rec = Recorder(**spec, flight=source)
+        if mode == "flight":
+            print("实飞回放只采用日志中的估计位姿和虚拟相机，不运行控制、Odin 注入或 Tag 校准。")
+        elif opts["correction"] != "off" or opts["fault"] or opts["shove"]:
             print("已知位姿样例只生成观测与无修正本地坐标。校准、控制和受力实验仅在 SITL 执行。")
         try:
-            run(rec)
+            if mode == "flight":
+                from .flight import run
+
+                run(rec, flight)
+            else:
+                from .sample import run
+
+                run(rec)
         except KeyboardInterrupt:
             rec.close("cancelled")
             return 130
@@ -72,6 +81,48 @@ def run_experiment(mode, scene, camera, experiment, output, seed):
 
 def _destination():
     return LOCAL / "runs" / datetime.now(timezone.utc).astimezone().strftime("%Y%m%d-%H%M%S-%f")
+
+
+def _from_log(opt, experiment):
+    """Select logged flights by one-based ARM interval, with no vehicle connection."""
+    from .flight import read_flights
+    from .recording import sha256
+
+    path = opt.log.expanduser().resolve()
+    if not opt.list:
+        print(f"正在读取本机飞控日志 {path.name}", flush=True)
+    flights = read_flights(path)
+    if opt.list:
+        for number, flight in enumerate(flights, 1):
+            if not flight.ekf:
+                print(f"{number} · 缺少主 EKF 数据")
+                continue
+            summary = flight.summary()
+            lo, hi = summary["bounds_m"][0]
+            print(f"{number} · {summary['duration_s']:.2f} s · X {lo:.2f}～{hi:.2f} m"
+                  f" · 峰值 {summary['max_speed_xy_m_s']:.2f} m/s · {summary['samples']} 个位姿")
+        return 0
+    if not 1 <= opt.flight <= len(flights):
+        raise ValueError(f"航次编号须在 1～{len(flights)} 之间")
+    digest = sha256(path)
+    output = opt.output or _destination()
+    if opt.all:
+        output.mkdir(parents=True, exist_ok=False)
+    done = 0
+    for number, flight in enumerate(flights, 1):
+        if not opt.all and number != opt.flight:
+            continue
+        if not flight.ekf:
+            print(f"第 {number} 航次缺少主 EKF 数据，已跳过", file=sys.stderr)
+            continue
+        source = dict(file=str(path), sha256=digest, number=number, **flight.summary())
+        folder = output / f"flight-{number:02d}" if opt.all else output
+        code = run_experiment("flight", opt.scene, opt.camera, experiment, folder, opt.seed,
+                              flight=flight, source=source)
+        if code:
+            return code
+        done += 1
+    return 0 if done else 1
 
 
 def _case_result(case, folder, code):
@@ -195,13 +246,23 @@ def main(args=None):
     """Parse offline, workbench and isolated flight operations."""
     parser = argparse.ArgumentParser(description="下视视觉仿真 · 独立场景、直线闭环和历史评测")
     commands = parser.add_subparsers(dest="action", required=True)
-    for name in ("run", "workbench"):
+    for name in ("run", "workbench", "from-log"):
         command = commands.add_parser(name)
-        command.add_argument("--scene", default="standard")
+        command.add_argument("--scene", default="tag13" if name == "from-log" else "standard")
         command.add_argument("--camera", default="refresh")
-        if name == "run":
+        if name == "from-log":
+            command.add_argument("log", type=Path, help="只读本机 DataFlash .BIN")
+            selection = command.add_mutually_exclusive_group()
+            selection.add_argument("--list", action="store_true", help="列出航次，不生成画面")
+            selection.add_argument("--all", action="store_true", help="分别生成全部航次的回放")
+            selection.add_argument("--flight", type=int, default=1, help="航次编号，从 1 开始")
+        if name != "workbench":
             command.add_argument("--experiment")
-            command.add_argument("--mode", choices=("sample", "sitl"), default="sample")
+            if name == "run":
+                command.add_argument("--mode", choices=("sample", "sitl"), default="sample")
+            command.add_argument("--rectify", action=argparse.BooleanOptionalAction,
+                                 help="输出去畸变画面，--no-rectify 保留原始镜头畸变")
+            command.add_argument("--residual-px", type=float, help="去畸变后角点残差，0 为理想针孔")
             command.add_argument("--output", type=Path)
             command.add_argument("--seed", type=int, default=42)
         else:
@@ -229,9 +290,16 @@ def main(args=None):
     comparison.add_argument("records", type=Path, nargs="+")
     comparison.add_argument("--output", type=Path, required=True)
     opt = parser.parse_args(args)
-    if opt.action == "run":
+    if opt.action in ("run", "from-log"):
+        experiment = load_experiment(opt.experiment)
+        if opt.rectify is not None:
+            experiment["video"]["rectify"] = opt.rectify
+        if opt.residual_px is not None:
+            experiment["video"]["residual_px"] = opt.residual_px
+        if opt.action == "from-log":
+            return _from_log(opt, experiment)
         return run_experiment(
-            opt.mode, opt.scene, opt.camera, opt.experiment, opt.output or _destination(), opt.seed
+            opt.mode, opt.scene, opt.camera, experiment, opt.output or _destination(), opt.seed
         )
     if opt.action == "batch":
         return _batch(opt.plan, opt.output, opt.resume)

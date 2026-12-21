@@ -43,7 +43,7 @@ def run(rec):
     """Record analytic ground truth, raw and a correction-free local baseline."""
     m = rec.manifest
     cfg = m["experiment"]
-    renderer = Renderer(m["scene"], m["camera"])
+    renderer = Renderer(m["scene"], m["image_camera"])
     clock = Exposures(cfg["video"], m["seed"])
     sensor = Odin(cfg, m["seed"])
     last_index = None

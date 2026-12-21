@@ -32,6 +32,8 @@ def _fingerprint(manifest):
             if layer.get(key) in assets:
                 layer[key] = assets[layer[key]]
     values = [manifest["mode"], scene, manifest["camera"], experiment, manifest["seed"]]
+    if flight := manifest.get("flight"):
+        values.extend([flight["sha256"], flight["number"]])
     return hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()
 
 
@@ -58,6 +60,7 @@ def _row(record, summary):
     row.update(
         xy_budget_m=resolution.get("xy_m"),
         angle_budget_deg=resolution.get("attitude_deg"),
+        approach_xy_m=(last.get("approach_truth") or {}).get("xy_m") if row["status"] == "complete" else None,
         endpoint_xy_m=last.get("truth", {}).get("xy_m") if row["status"] == "complete" else None,
     )
     return row

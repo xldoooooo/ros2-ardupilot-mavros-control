@@ -24,6 +24,7 @@ from ..line.overlay import status as line_status
 from .ui import STREAMS, button, details, label, row
 
 STAGES = {
+    "flight": "实飞轨迹", "mode": "飞行模式", "lane": "主 EKF",
     "start": "启动", "leg": "航段", "camera": "相机", "detection": "识别", "estimate": "求解",
     "application": "应用确认", "active": "变换生效", "final_sample": "最终样本",
     "fusion_wait": "等待融合", "fused": "融合稳定", "failed": "失败", "cancelled": "取消",
@@ -67,6 +68,14 @@ def _status(record, t):
     if record is None or t is None:
         return {}
     data = {"时间 s": f"{t:.5f}"}
+    flight = record.manifest.get("flight")
+    if flight:
+        data["航次"] = flight["number"]
+        data["画面来源"] = "主 EKF 位姿 · 虚拟投影"
+        if pose := record.at("ekf", t):
+            data["飞控时间 µs"] = pose["source_us"]
+            data["主 EKF 通道"] = pose["lane"]
+            data["水平速度 m/s"] = math.hypot(*pose["velocity"][:2])
     ref = record.at("reference", t)
     if ref:
         data["参考航点 #"] = ref.get("waypoint")
@@ -83,12 +92,14 @@ def _status(record, t):
             if key == "raw" and obs.get("error"):
                 dx, dy, angle = obs["error"]
                 data["注入误差 m / °"] = f"{dx:.3f}   {dy:.3f}   {math.degrees(angle):.2f}"
-        else:
+        elif not flight:
             data[f"{name}  m / °"] = None
     events = record.streams.get("events", ())
     index = bisect_right(events, t, key=itemgetter("t"))
     recent = events[index-1] if index else {}
     data["最近事件"] = recent.get("detail")
+    if flight:
+        return data
     status = record.at("status", t) or {}
     data["机载校准中"] = status.get("calibration")
     data["融合与校准状态"] = status.get("calibration_detail")

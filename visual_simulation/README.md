@@ -1,6 +1,8 @@
 # 下视视觉仿真与闭环评测
 
-在开发机编辑平面地面、预览虚拟相机，选用已知轨迹或本机 ArduPilot SITL 生成记录。闭环使用现有直线航点、MAVROS、机载 PD+DOB、生产 extnav 桥和 Tag 校准服务。黑线只参与成像、标注和场景对照。平台没有巡线算法或新增航点策略。
+在开发机编辑平面地面、预览虚拟相机，可选已知轨迹、实飞日志或本机 ArduPilot SITL 生成记录。闭环使用项目航点策略、MAVROS、机载 PD+DOB、生产 extnav 桥和 Tag 校准服务。黑线在直线策略下只参与成像和标注，也可用于[巡线对照](line/README.md)。
+
+**[飞到第三个 Tag 和实飞回放](examples.md)**。在「场景 → 13.22 米 · 飞到第三个 Tag」选择不校准、仅首码、逐码或无注入误差对照。镜头默认去畸变，角点残差设为 0.25 px，可在「实验设置」改为 0 或切回原始镜头。用「回放 → 本机示例」查看已生成记录，或在编辑状态导入本机飞控 BIN。
 
 **最快的入口**是在仓库根目录运行工作台。选择 `broken` 看三段胶带，或选 `standard` 检查 Tag 方向。预览、编辑、历史回放均可离线进行。
 
@@ -41,6 +43,7 @@ d=$v/local/demo
 | [standard](scenes/standard.yaml) | 0、3、6 m 三码往返，航点依次开启 FIRST、NEXT、NEXT、FIRST、NEXT |
 | [broken](scenes/broken.yaml) | 13 m，仅有 [0.4, 1.2]、[4, 4.15]、[7.2, 11.6] m 三段，无 Tag |
 | [tags](scenes/tags.yaml) | 纯 Tag，中心位于 0、5.06、13.22 m |
+| [tag13](scenes/tag13.yaml) | 0.90 m 高度，起飞、单程途经三个 Tag、在末点降落，配套[四组计划](experiments/tag13.yaml) |
 | [mixed](scenes/mixed.yaml) | 同一长航线，含黑线、断口、弯曲和局部遮挡 |
 | [field](scenes/field.yaml)、[field-original](scenes/field-original.yaml) | 分层编辑和实拍原貌，先运行 `.venv/bin/python -m visual_simulation.field` |
 | [field-short-gap](scenes/field-short-gap.yaml) | 人工延长胶带得到 1.60 m 末端缺线，供对照录像估算的 2.30 m |

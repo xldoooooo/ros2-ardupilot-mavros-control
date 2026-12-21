@@ -1,7 +1,7 @@
 """Six-degree-of-freedom downward camera and geometric labels.
 
 Pose is [x, y, z, roll, pitch, yaw] in metres and radians, ENU <- FCU FLU.
-Images are BGR in the distorted sensor grid. No localization estimates enter.
+Images are BGR in the chosen sensor or rectified grid.
 """
 
 from __future__ import annotations
@@ -20,7 +20,7 @@ import yaml
 from .ground import SKY, Ground, clip_polygon, map_image, tag_extent, tag_image
 from .scene import DEFAULT_WIDTH, tag_corners
 
-__all__ = ["Projection", "Renderer", "camera_transform", "load_camera", "map_image",
+__all__ = ["Projection", "Renderer", "camera_transform", "image_camera", "load_camera", "map_image",
            "tag_extent", "tag_image", "validate_effects"]
 
 CAMERAS = Path(__file__).with_name("cameras")
@@ -65,6 +65,35 @@ def load_camera(name_or_path="refresh") -> dict:
         raise ValueError("T_fcu_camera 应为相机光学系到 FCU 的 4×4 刚体变换")
     profile.update(K=k.tolist(), D=d.tolist(), T_fcu_camera=mount.tolist())
     return profile
+
+
+def image_camera(lens, video):
+    """Render directly on the output grid, retaining K, resolution and mount.
+
+    Scale the physical distortion field by its largest ideal-corner displacement.
+    """
+    camera = load_camera(lens)
+    camera["rectified"] = video["rectify"]
+    if not camera["rectified"]:
+        return camera
+    k, d = np.array(camera["K"]), np.array(camera["D"])
+    w, h = camera["width"] - 1, camera["height"] - 1
+    corners = np.array([[0, 0], [w, 0], [w, h], [0, h]], dtype=float)
+    rays = np.column_stack((corners, np.ones(4))) @ np.linalg.inv(k).T
+    projected = cv2.projectPoints(rays, np.zeros(3), np.zeros(3), k, d)[0].reshape(-1, 2)
+    shift = float(np.linalg.norm(projected - corners, axis=1).max())
+    if not math.isfinite(shift):
+        raise ValueError("镜头在图像角点的畸变无效")
+    # An ideal lens stays ideal. A correction cannot amplify the input distortion.
+    scale = min(1., video["residual_px"] / shift) if d.any() and shift > 0 else 0.
+    residual = d * scale
+    if len(d) == 8 and scale:
+        # OpenCV's rational model has radial numerator N and denominator Q.
+        # Keep Q fixed and use Q + scale * (N - Q) for the new numerator.
+        residual[[0, 1, 4]] += (1. - scale) * d[5:]
+        residual[5:] = d[5:]
+    camera.update(D=residual.tolist(), residual_px=scale * shift)
+    return camera
 
 
 def camera_transform(pose, mount):
@@ -123,7 +152,7 @@ class Projection:
         self.valid = self.height_agl > 1e-6
 
     def project(self, points):
-        """Return raw pixel coordinates, using NaN for points behind the lens."""
+        """Return image pixel coordinates, using NaN for points behind the lens."""
         local = (np.asarray(points, dtype=float).reshape(-1, 3) - self.center) @ self.rotation
         pixels = cv2.projectPoints(local, np.zeros(3), np.zeros(3), self.k, self.d)[0].reshape(-1, 2)
         pixels[local[:, 2] <= 0] = np.nan
@@ -150,7 +179,7 @@ class Projection:
         return points, bool(np.any(distances < 0))
 
     def frame(self, ground):
-        """Draw in a rectified overscan region and sample once into raw pixels."""
+        """Draw in a pinhole overscan region and sample once into output pixels."""
         if not self.valid:
             return np.full((self.height, self.width, 3), SKY, dtype=np.uint8)
         k, w, h, maps = _lens(self.width, self.height, tuple(self.k.flat), tuple(self.d))

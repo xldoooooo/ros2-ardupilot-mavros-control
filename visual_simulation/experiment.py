@@ -27,6 +27,8 @@ DEFAULTS = {
         "wave": None,
     },
     "video": {
+        "rectify": True,
+        "residual_px": 0.25,  # Synthetic maximum shift at the four ideal corners.
         "fps": 10.0,
         "fps_changes": [],
         "delay_s": 0.0,
@@ -60,6 +62,10 @@ def load_experiment(path=None):
         if not path.is_file() and not path.suffix and path.name == str(path):
             path = Path(__file__).with_name("experiments") / f"{path}.yaml"
         data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        # Old recording snapshots predate rectification and always contained raw frames.
+        if (path.name == "experiment.yaml" and (path.parent / "manifest.json").is_file()
+                and isinstance(data, dict) and isinstance(data.get("video"), dict)):
+            data["video"].setdefault("rectify", False)
         if isinstance(data, dict) and isinstance(data.get("calibration"), str):
             profile = Path(data["calibration"]).expanduser()
             if profile.suffix or len(profile.parts) > 1:
@@ -89,6 +95,12 @@ def load_experiment(path=None):
     from .camera import validate_effects
 
     validate_effects(video["effects"])
+    if not isinstance(video["rectify"], bool):
+        raise ValueError("video.rectify 需要 true 或 false")
+    residual = video["residual_px"]
+    if (isinstance(residual, bool) or not isinstance(residual, (int, float))
+            or not 0 <= residual < math.inf):
+        raise ValueError("video.residual_px 须为非负有限像素数")
     for name in ("bias", "drift_s", "drift_m", "turn_rad", "noise"):
         _vector(odin[name], 3)
     for jump in odin["jumps"]:

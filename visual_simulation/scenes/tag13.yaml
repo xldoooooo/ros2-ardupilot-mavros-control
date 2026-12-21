@@ -1,0 +1,17 @@
+# Straight outbound trip, using the field dimensions without any private images.
+version: 1
+name: tag13
+ground_z: 0.0
+background: {color: [196, 208, 210]}
+waypoints:
+  - {x: 0.0,   y: 0, z: 0.90, yaw_deg: 0, tag_id: 0, continue_window: false}
+  - {x: 5.06,  y: 0, z: 0.90, yaw_deg: 0, tag_id: 1, continue_window: true}
+  - {x: 13.22, y: 0, z: 0.90, yaw_deg: 0, tag_id: 2, continue_window: true}
+tags:
+  - {id: 0, x: 0.0,   y: 0, size: 0.15, yaw_deg: 0, family: tag36h11}
+  - {id: 1, x: 5.06,  y: 0, size: 0.15, yaw_deg: 0, family: tag36h11}
+  - {id: 2, x: 13.22, y: 0, size: 0.15, yaw_deg: 0, family: tag36h11}
+lines:
+  - {start: [0.157, 0.003], end: [4.89, 0.010], width: 0.015, bend: 0.003}
+  - {start: [5.202, 0.009], end: [10.92, 0.009], width: 0.015, bend: 0.005}
+occluders: []

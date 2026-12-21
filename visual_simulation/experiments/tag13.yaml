@@ -1,0 +1,21 @@
+# Each run owns one isolated SITL. Speed and acceleration come from simulation/control.yaml.
+defaults: {mode: sitl, scene: tag13, camera: refresh, seed: 42}
+cases:
+  - name: no-calibration
+    title: 不校准
+    experiment: &drifting
+      correction: "off"
+      odin: {bias: [0, 0.12, 0], drift_m: [0, 0.006, 0]}
+    check: {waypoints: 3, jobs: 0, applied: 0}
+  - name: first-tag
+    title: 仅首码校准
+    experiment: {<<: *drifting, correction: single}
+    check: {waypoints: 3, jobs: 1, seen: [0], matched: 1, fused: 1, released: 1}
+  - name: three-tags
+    title: 沿途逐码校准
+    experiment: {<<: *drifting, correction: multi}
+    check: {waypoints: 3, jobs: 3, seen: [0, 1, 2], matched: 3, fused: 3, released: 3}
+  - name: ideal-odometry
+    title: 无注入误差 · 不校准
+    experiment: {correction: "off"}
+    check: {waypoints: 3, jobs: 0, applied: 0}

@@ -11,6 +11,7 @@ from visual_simulation.camera import (
     Projection,
     Renderer,
     camera_transform,
+    image_camera,
     load_camera,
     validate_effects,
 )
@@ -57,6 +58,32 @@ def test_refresh_lever_and_five_distortion_coefficients():
     # image. Only actual ground intersections are in the labels.
     renderer = Renderer("standard", lens)
     assert not renderer.annotations([1, 0, 1.5, 0, 0, 0])["tags"]
+
+
+@pytest.mark.parametrize("count", [4, 5, 8])
+def test_corner_residual_preserves_lens_and_does_not_amplify(count):
+    lens = load_camera("refresh")
+    lens["D"] = (lens["D"] + [0.03, -0.01, 0.004])[:count]
+    k = np.array(lens["K"])
+    x, y = lens["width"] - 1, lens["height"] - 1
+    pixels = np.array([[0, 0], [x, 0], [x, y], [0, y], [400, 300]], float)
+    rays = cv2.undistortPoints(pixels, k, None).reshape(-1, 2)
+    xyz = np.column_stack([rays, np.ones(len(rays))])
+
+    def offsets(camera):
+        projected = cv2.projectPoints(xyz, np.zeros(3), np.zeros(3), k, np.array(camera["D"]))[0]
+        return projected.reshape(-1, 2) - pixels
+
+    raw = offsets(lens)
+    view = image_camera(lens, {"rectify": True, "residual_px": .25})
+    displacement = offsets(view)
+    assert np.linalg.norm(displacement[:4], axis=1).max() == pytest.approx(.25)
+    assert np.allclose(displacement, raw * (.25 / np.linalg.norm(raw[:4], axis=1).max()))
+    assert view["K"] == lens["K"] and view["T_fcu_camera"] == lens["T_fcu_camera"]
+    assert image_camera(lens, {"rectify": False})["D"] == lens["D"]
+    assert image_camera(lens, {"rectify": True, "residual_px": 0})["D"] == [0.] * count
+    assert np.allclose(offsets(image_camera(lens, {"rectify": True, "residual_px": 5000})), raw)
+    assert image_camera("standard", {"rectify": True, "residual_px": .25})["residual_px"] == 0
 
 
 def test_official_tag_zero_bits_and_order():

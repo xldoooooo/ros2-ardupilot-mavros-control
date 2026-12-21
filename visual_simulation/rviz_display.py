@@ -68,7 +68,7 @@ class Geometry:
         if len(points) >= 2:
             self.add(name, Marker.LINE_STRIP, color, (width, 0, 0), points=points, frame=frame)
 
-    def scene(self, scene):
+    def scene(self, scene, *, show_waypoints=True):
         z = scene["ground_z"]
         for line, path in zip(scene["lines"], line_paths(scene)):
             self.polyline("Tape", "161a20", line.get("width", 0.015), [(x, y, z) for x, y in path])
@@ -81,6 +81,8 @@ class Geometry:
                 0.013,
                 [(x, y, z + 0.002) for x, y in [*cover["points"], cover["points"][0]]],
             )
+        if not show_waypoints:
+            return
         points = defaultdict(list)
         for i, w in enumerate(scene["waypoints"]):
             points[w["x"], w["y"], w["z"]].append(str(i))
@@ -187,8 +189,9 @@ def picture(record, static, t, stamp):
             frame = f"visual_{name}_fcu"
             transforms.append(_transform(frame, row["pose"], stamp))
             display.vehicle(name, frame, t)
-            if name == "truth":
-                display.frustum(row["pose"], record.manifest["camera"], record.manifest["scene"]["ground_z"])
+            if name == record.pose_stream:
+                camera = record.manifest.get("image_camera", record.manifest["camera"])
+                display.frustum(row["pose"], camera, record.manifest["scene"]["ground_z"])
     reset = Marker(action=Marker.DELETEALL)
     reset.header.frame_id = WORLD
     return MarkerArray(markers=[reset, *static.markers, *display.markers]), transforms
@@ -204,7 +207,7 @@ def run(directory, cursor, config):
     broadcaster = TransformBroadcaster(node)
     record = Recording(directory)
     static = Geometry()
-    static.scene(record.manifest["scene"])
+    static.scene(record.manifest["scene"], show_waypoints=record.manifest["mode"] != "flight")
     child = subprocess.Popen(["rviz2", "-d", config])
     origin = updated = time.monotonic()
     last = None
@@ -212,7 +215,7 @@ def run(directory, cursor, config):
         while child.poll() is None and rclpy.ok():
             if record.manifest["status"] == "running":
                 record.refresh()
-            rows = record.streams.get("truth", [])
+            rows = record.streams.get(record.pose_stream, [])
             t = rows[-1]["t"] if rows else 0.0
             if cursor:
                 try:
