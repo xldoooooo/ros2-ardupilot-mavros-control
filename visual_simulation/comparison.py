@@ -7,6 +7,7 @@ import hashlib
 import json
 import sys
 from collections import defaultdict
+from copy import deepcopy
 from math import degrees, hypot
 from pathlib import Path
 
@@ -21,7 +22,16 @@ NAMES = {"truth": "动力学真值", "raw": "Odin raw", "extnav": "extnav", "ekf
 
 
 def _fingerprint(manifest):
-    values = [manifest.get(k) for k in ("mode", "scene", "camera", "calibration", "experiment", "seed")]
+    """Group reruns by effective inputs, independent of snapshot and texture locations."""
+    # A replay loads calibration.yaml even when the original used the default lens.
+    experiment = dict(manifest["experiment"], calibration=manifest["calibration"])
+    scene = deepcopy(manifest["scene"])
+    assets = manifest.get("assets", {})
+    for layer in [scene["background"], *scene["tags"]]:
+        for key in ("texture", "editable_texture"):
+            if layer.get(key) in assets:
+                layer[key] = assets[layer[key]]
+    values = [manifest["mode"], scene, manifest["camera"], experiment, manifest["seed"]]
     return hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()
 
 

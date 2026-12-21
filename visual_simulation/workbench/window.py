@@ -593,7 +593,9 @@ class WorkbenchWindow(QMainWindow):
         self.evidence.setCurrentIndex(0)
         self._update_record(full=True)
         self.transport.live(live)
-        self.transport.move(self.transport.duration if live else 0.)
+        # SITL can record several startup events before the first exposure.
+        first_frame = self.transport.frames[0] if self.transport.frames else 0.
+        self.transport.move(self.transport.duration if live else first_frame)
         return True
 
     def toggle_compare(self):

@@ -140,12 +140,28 @@ def test_motion_compares_truth_at_each_source_time_and_marks_unsampled_gaps(wind
     writer.append("raw", .06, pose=[.06, 0., 1., 0., 0., 0.])
     writer.close("complete")
     assert w.open_record(tmp_path)
+    assert w.transport.t == 0 and w.frame_details is None
     w.transport.seek(.02)
     assert w.map.readouts["raw"].text().endswith("0.000 m")
     assert w.map.readouts["extnav"].text().endswith("0.005 m")
     w.transport.seek(.1)
     assert w.map.readouts["raw"].text().endswith("—")
     assert w.trace.records[0][1]["raw_xy"] == [(.01, 0.), (.06, None)]
+
+
+def test_history_opens_at_first_picture_and_can_seek_before_it(window, tmp_path):
+    path = sample_at(tmp_path / "delayed")
+    timeline = path / "timeline.jsonl"
+    # Keep early navigation and event rows but omit the frame scheduled at t=0.
+    rows = [json.loads(line) for line in timeline.read_text().splitlines()]
+    keep = [row for row in rows if row["stream"] != "frames" or row["t"] > 0]
+    timeline.write_text("".join(json.dumps(row) + "\n" for row in keep))
+    assert window.open_record(path)
+    assert window.transport.t == pytest.approx(.1)
+    assert window.frame_details["capture"]["frame"] == 2
+    until(lambda: window.image.shown and window.image.shown[0] == window.image.target)
+    window.transport.seek(0.)
+    assert window.frame_details is None and window.map.rows["truth"]
 
 
 def test_one_cursor_for_frames_events_chart_map_and_export(window, tmp_path):

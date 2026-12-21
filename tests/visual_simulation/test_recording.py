@@ -10,7 +10,7 @@ import yaml
 
 from visual_simulation.__main__ import _batch
 from visual_simulation.camera import load_camera
-from visual_simulation.comparison import _verdict
+from visual_simulation.comparison import _fingerprint, _verdict
 from visual_simulation.experiment import load_experiment
 from visual_simulation.metrics import aligned_time, evaluate, export, series, truth_xy
 from visual_simulation.recording import ROOT, Recorder, Recording, write_json
@@ -122,6 +122,25 @@ def test_sub_resolution_repeat_spread_and_unmatched_route():
     assert rows[2]["hold_xy_judgement"] == "悬停峰值位移增大"
     assert rows[2]["hold_yaw_judgement"] == "无法判定"
     assert rows[3]["judgement"] == "终点误差减小" and rows[4]["judgement"] == "无法判定"
+
+
+def test_repeat_uses_resolved_calibration_and_texture_content(tmp_path):
+    rec = _recorder(tmp_path)
+    rec.close("complete")
+    original = Recording(tmp_path).manifest
+    original["scene"]["background"]["texture"] = "old.png"
+    original["assets"] = {"old.png": "same-content"}
+    repeat = json.loads(json.dumps(original))
+    repeat["experiment"]["calibration"] = str(tmp_path / "calibration.yaml")
+    repeat["scene"]["background"]["texture"] = "moved.png"
+    repeat["assets"] = {"moved.png": "same-content"}
+    assert _fingerprint(original) == _fingerprint(repeat)
+    assert repeat["scene"]["background"]["texture"] == "moved.png"
+    repeat["assets"]["moved.png"] = "changed-content"
+    assert _fingerprint(original) != _fingerprint(repeat)
+    repeat["assets"]["moved.png"] = "same-content"
+    repeat["calibration"]["K"][0][0] += 1
+    assert _fingerprint(original) != _fingerprint(repeat)
 
 
 def test_batch_resume_requires_unchanged_plan_and_completed_cases(tmp_path):
