@@ -1,4 +1,4 @@
 interface:
-  display_name: "ROS2–ArduPilot 项目维护"
-  short_description: "按明确范围维护本项目的测试与分组、清理产物、归档报告和整理资料"
-  default_prompt: "使用 $project-maintenance 维护本 ROS2–ArduPilot 项目，一并检查修正测试及分组并按需验证，保留手工笔记和原始证据，清理可重建派生产物，并将 report 根目录控制在50份以内。"
+  display_name: "ROS 2–ArduPilot 项目维护"
+  short_description: "按指定范围清理可重建产物、整理跨任务资料、归档报告或维护测试分组"
+  default_prompt: "使用 $project-maintenance 按本次指定范围维护项目，保护原件与已有改动，核验结果并说明保留项。"

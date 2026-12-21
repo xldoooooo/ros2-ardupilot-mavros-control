@@ -1,34 +1,29 @@
 ---
 name: project-deployment
-description: 同步、部署本 ROS2–ArduPilot 项目的飞机或地面站，核对现场差异、原生构建与运行产物；用于设备升级和部署验收，不用于普通代码编辑或仓库清理。
+description: 同步或部署本 ROS 2–ArduPilot 项目的飞机、地面站，核对现场差异、原生构建和运行版本。适用于新机安装、局部升级和部署验收，不用于单纯 Git 推送或本地开发。
 ---
 
-# ROS2–ArduPilot 多设备部署
+# 多设备部署
 
-交付可核实的目标机状态：哪些源码和配置已更新，哪些产物已构建、进程已加载，哪些功能仍未验证。仅处理本次指定设备与功能范围。
+**实机解锁和起飞只能由用户手动操作。** 普通部署不改变导航模式、飞控参数或执行任务。
 
-## 确定目标和差异
+## 识别目标和差异
 
-- 读取适用的 AGENTS.md；本机 MEMORY 存在时只读目标设备、相关模块及漏同步项。未指定飞机时按项目约定连接 refresh，不可达即询问用户，不改连其他飞机。技能不扩大本次授权，实机解锁和起飞只能由用户操作。
-- 核对源和目标的仓库根、主机/架构、飞机选择、Git 分支与 staged/unstaged/untracked 改动。Git HEAD 不能代表未提交源码、安装产物或正在运行的版本；稀疏检出还需核对实际存在的目录。
-- 从 [配置索引](../../../config/README.md) 识别公共源码、逐机参数/标定、host/aircraft 本机选择、地图与媒体数据。同一仓库中的 `config/aircraft/` 也可能有现场修改，不能因其受 Git 跟踪就直接覆盖。
-- 只比较本次影响文件和依赖；接口修改沿生产者/消费者追踪到机载、地面、独立 overlay。把实际兼容性要求与“该设备暂未更新”的记录分开，不把全部历史漏同步项自动纳入本次工作。
+- 按项目 AGENTS 选择设备，未指定飞机默认翻新机，不可达询问用户，不自行换机。查 MEMORY 的逐机基线和相关漏项，连接后核对主机、架构、仓库根、分支和所选档案。不同飞机可能共用 uav002，接口版本号相同也可能有不兼容的本地扩展。
+- 两端检查暂存、未暂存、未跟踪文件及仅本地提交。稀疏检出和按文件部署另查实际文件。按本次功能追踪接口生产者、消费者和独立 overlay，只纳入相关漏项。
+- 按[配置索引](../../../config/README.md)核对本机选择、逐机标定、地图、媒体与上位机配置。受 Git 跟踪的参数也可能有现场修改。涉及校准航线时，对照[航线规则](../../../config/ground/route_profiles/README.md)核实目标机 Tag 表、尺寸和布局。
 
-## 同步与原生构建
+## 同步与构建
 
-- 公共源码优先用现有 Git 工作流同步；需要交付未提交源码时，明确文件清单与源端状态，逐文件比较。先保存将被替换的唯一现场修改，不能使用整仓 reset/clean 或无差别 rsync 删除/覆盖。
-- 仅在本次需要时改目标参数，保留其他逐机标定、地图、媒体、本机环境与用户修改。不要把开发机的 simulation 选择或另一架飞机的外参套到目标机。
-- 不跨机复制 build/install 或架构相关二进制；按目标机实际 ROS、MAVROS、OpenCV 及 overlay 原生构建。使用全部可用 CPU/内存，不设低优先级；依赖沿现有安装入口补齐，不另建部署系统。
-- 按任务读取入口，不通读所有部署文档：
-  - 飞机：[机载部署](../../../src/onboard_control/deploy/ONBOARD_DEPLOYMENT.md)。核对脚本副作用；安装、构建、启用服务与启动服务是不同操作，`--install-only` 也可能构建和安装。
-  - 地面站：[地面站部署指南](../../../docs/ground-station-deployment.md)、[安装脚本](../../../scripts/ground/setup_ground_station.sh)及[测试入口](../../../tests/README.md)。新机分别安装系统依赖、独立媒体服务与所需的 SITL/规划器。核对新机收到的上位机及媒体配置，联调前使用本机回环和隔离 ROS domain。局部升级不默认重装整个地面站。
-  - 只有涉及相应模块时，读取 [Odin](../../../drivers/odin/README.md)、[extnav](../../../correction_service/extnav_patch/README.md)、[避障桥](../../../src/avoidance_bridge/README.md)、[FPGA](../../../fpga_avoidance/README.md) 或 [视频](../../../video_service/README.md)。
-- 先明确本次是否需要停服/重启。在用户已授权的地面维护中可停止受影响服务，不必保持机载运行，也不默认恢复或启用开机自启。普通部署不得顺带改变导航模式、飞控参数或执行任务。
+- 公共源码优先走 Git。遇到本地分叉、未提交交付或稀疏副本，先比对提交和文件，保护唯一现场改动，明确要合入的内容。逐文件同步后核对源清单与目标内容。禁止整仓 reset/clean、无差别覆盖或跨机复制 build/install。
+- 根据目标机的 ROS、MAVROS、OpenCV 和 overlay 原生构建。沿用现有入口，按变更选读下表。核对安装、启动、启用自启的实际副作用，只按授权处理受影响服务，调试后不默认恢复或开启自启。
+
+| 目标 | 入口与注意事项 |
+| --- | --- |
+| 机载控制 | [部署指南](../../../src/onboard_control/deploy/ONBOARD_DEPLOYMENT.md)。[构建脚本](../../../src/onboard_control/deploy/build_onboard_control.sh)的 `--verify` 含构建、单测和隔离 smoke。[安装脚本](../../../src/onboard_control/deploy/install_onboard_service.sh)的 `--install-only` 仍执行验证并安装 unit 和 udev 规则。省略该选项还会检查硬件路径和 ROS 包，再执行 `systemctl enable --now`。 |
+| 地面站 | [部署指南](../../../docs/ground-station-deployment.md)和[安装脚本](../../../scripts/ground/setup_ground_station.sh)。独立媒体服务、SITL 和规划器分别核对。局部升级无需重装全套。 |
+| 独立模块 | [Odin](../../../drivers/odin/README.md)、[extnav](../../../correction_service/extnav_patch/README.md)、[避障桥](../../../src/avoidance_bridge/README.md)、[FPGA](../../../fpga_avoidance/README.md)、[视频](../../../video_service/README.md) |
 
 ## 验证与交付
 
-按 [部署验证](references/verification.md) 选择与改动相关的证据；接口变更必须覆盖消费端重建，纯参数变更通常只需回读与必要重启。优先复用 `tests/run.sh`，不在技能里复制测试映射。
-
-交付时简述目标、变更范围、保留的现场差异及四种状态：源码已同步、产物已构建、运行已加载、功能已验证。没有启动的服务标为待加载，不能用旧进程或旧二进制通过代替新版本验收。
-
-仅部署/同步默认在聊天交付；只有用户明确要求报告或本轮实质修改了项目交付的编程语言代码，才按[报告工作流](../project-maintenance/references/report-workflow.md)新增报告并更新索引。按实际变化维护受影响专题；MEMORY 仅维护目标机当前基线、其他设备仍缺的关联修改及未解决风险，不写部署流水。`agent/` 和 MEMORY 是本机资料，新检出缺失时依靠当前源码、配置与现场核验继续工作，不虚构历史状态。
+按[部署验证](references/verification.md)分别说明源码同步、产物构建、运行加载和功能验证结果。列明保留的现场差异、待加载项及未验证范围。更新 MEMORY 中目标机基线和其他设备相关漏项。需要报告时按[报告工作流](../project-maintenance/references/report-workflow.md)执行。
