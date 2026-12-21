@@ -1,0 +1,30 @@
+{
+  "scenario": "straight",
+  "success": true,
+  "domain": 231,
+  "geometry": "raycast .18m radius vertical cylinder and box; first surface occludes back surfaces",
+  "commands": [
+    {
+      "command": "takeoff",
+      "success": true,
+      "message": "起飞成功，机载 PD+DOB 已进入悬停"
+    },
+    {
+      "command": "waypoints",
+      "success": true,
+      "message": "航点任务完成，机载端保持末航点"
+    },
+    {
+      "command": "land",
+      "success": true,
+      "message": "飞行器已解除武装，已确认降落完成"
+    }
+  ],
+  "waypoint_capture_count": 1,
+  "max_reference_horizontal_speed": 1.0,
+  "max_actual_horizontal_speed": 1.0609579340273516,
+  "raw_status_count": 203,
+  "nonempty_path_count": 0,
+  "empty_path_count": 107,
+  "avoidance_results": []
+}

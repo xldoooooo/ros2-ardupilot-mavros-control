@@ -10,6 +10,8 @@
 
 [工作台操作](workbench/README.md) · [几何与相机](geometry.md) · [现场素材和重建](field/README.md) · [时间、坐标与算法接入](contract.md) · [实测、对照图与局限](validation.md)
 
+![工作台回放标准场景，联动显示轨迹、相机与校准阶段](evidence/phases.png)
+
 ## 按需安装
 
 - **仅核心**。本机为 Ubuntu 24.04、Python 3.12。使用系统 NumPy、PyYAML 和带 ArUco 的 OpenCV 4.6，可安装 `python3-venv python3-numpy python3-yaml python3-opencv`。仓库没有环境时用 `python3 -m venv --system-site-packages .venv`。核心不会导入 ROS、Qt、PyAV 或 MAVLink。
@@ -37,7 +39,7 @@ d=$v/local/demo
 | 场景 | 布置 |
 | --- | --- |
 | [standard](scenes/standard.yaml) | 0、3、6 m 三码往返，航点依次开启 FIRST、NEXT、NEXT、FIRST、NEXT |
-| [broken](scenes/broken.yaml) | 13 m，仅有 [0.4, 1.2]、[4, 4.15]、[7.2, 11.6] m 三段，无遮码干扰 |
+| [broken](scenes/broken.yaml) | 13 m，仅有 [0.4, 1.2]、[4, 4.15]、[7.2, 11.6] m 三段，无 Tag |
 | [tags](scenes/tags.yaml) | 纯 Tag，中心位于 0、5.06、13.22 m |
 | [mixed](scenes/mixed.yaml) | 同一长航线，含黑线、断口、弯曲和局部遮挡 |
 | [field](scenes/field.yaml)、[field-original](scenes/field-original.yaml) | 分层编辑和实拍原貌，先运行 `.venv/bin/python -m visual_simulation.field` |
@@ -65,6 +67,8 @@ d=$v/local/research
 .venv/bin/python -m visual_simulation batch "$v/experiments/baselines.yaml" --output "$d/baselines"
 .venv/bin/python -m visual_simulation batch "$v/experiments/axes.yaml" --output "$d/axes"
 .venv/bin/python -m visual_simulation batch "$v/experiments/faults.yaml" --output "$d/faults"
+.venv/bin/python -m visual_simulation batch "$v/experiments/timing.yaml" --output "$d/timing"
+.venv/bin/python -m visual_simulation export --record "$d/timing/late-and-skewed" --output "$d/pairs"
 .venv/bin/python -m visual_simulation.field
 .venv/bin/python -m visual_simulation batch "$v/experiments/routes.yaml" --output "$d/routes"
 .venv/bin/python -m visual_simulation compare "$d"/baselines/{straight,single,multi,zero} --output "$d/accuracy"
@@ -72,17 +76,21 @@ d=$v/local/research
 ```
 
 - [基线](experiments/baselines.yaml)含零偏、横向和沿向偏差、正负航向、组合、重复保持及独立侧向受力。[轴向](experiments/axes.yaml)另有原地转向、升高、错误表值、不同首点和慢融合。[故障](experiments/faults.yaml)按实际终态、拒绝原因与指定证据判定。`status=failed` 与 `passed=true` 同时出现表示观测到预期保护。
+- [时间配对](experiments/timing.yaml)在 400 ms 交付延迟下只改变相机时钟。第二例复现实测风险，即使服务接受样本，曝光与 raw 仍可能相差约 350 ms。可在导出的 `synchronization.csv` 核对。
 - [航线](experiments/routes.yaml)覆盖长缺线、重获、全程无黑线、真实纹理成败及[复合扰动](experiments/stress.yaml)。批处理逐项写入 `batch.json`。续跑时使用原计划、相同 `--output` 和 `--resume`。保留所有原记录，若中断的子目录仍在，先另存它再续跑。
 - `compare` 以首条记录为参照。用同一命令纳入全部重复记录才能计入其波动。数值、图表和完整阶段指标见 `comparison.csv`、`comparison.json` 和 PNG。实验保存原始时间戳、输出、事件、配置、哈希和 `manifest.json` 中的 `reproduce` 命令。本地原片、纹理、构建和记录均不提交。
 
 ## 维护和验证
 
-[场景与投影](camera.py)、[传感器](sensors.py)、[记录](recording.py)、[指标](metrics.py)可独立使用。硬件适配在 [sitl](sitl/)，展示在 [workbench](workbench/)，[扩展示例](extensions.py)可单独开启。回归使用项目入口，飞行研究用上面的实验命令。
+[场景](scene.py)、[投影](camera.py)、[传感器](sensors.py)、[记录](recording.py)、[指标](metrics.py)可独立使用。硬件适配在 [sitl](sitl/)，展示在 [workbench](workbench/)，[扩展示例](extensions.py)可单独开启。回归使用[项目入口](../tests/README.md)，飞行研究用上面的实验命令。下例先载入上文独立构建的接口和原生库。
 
 ```bash
+source /opt/ros/jazzy/setup.bash
+source visual_simulation/local/stack/install/local_setup.bash
+export EXTNAV_CPP_EXECUTABLE="$PWD/visual_simulation/local/stack/build/test-extnav/install/extnav_bridge/lib/extnav_bridge/extnav_to_vision_pose_native"
 bash tests/run.sh --group visual_simulation
 bash tests/run.sh --files visual_simulation/sitl/mission.py correction_service/correction_service/node.py tests/impact.py
 bash visual_simulation/validate_original.sh
 ```
 
-最后一条从当前提交只取原链路所需文件，在新目录构建并用原直线脚本运行，保留构建和运行证据。以上结果只适用于本机仿真。
+最后一条从当前提交只取原链路所需文件，在独立 venv 中排除平台和 Matplotlib，在新目录构建并用原直线脚本运行，保留构建和运行证据。两个构建脚本都可用首个参数指定提交。运行期间若需要继续开发，请保持 CLI 和子进程使用同一版源码。以上结果只适用于本机仿真。
