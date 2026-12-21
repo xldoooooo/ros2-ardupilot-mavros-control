@@ -1,0 +1,6 @@
+batch,name,at_s,event,count,control_period_ms,control_lock_wait_ms,previous_work_ms,pose_age_ms,velocity_age_ms,slow_operation,slow_ms,execution_lock_wait_ms,voluntary_switches,involuntary_switches,compute_cpu_ms,message_cpu_ms,publish_cpu_ms,relock_cpu_ms,compute_wall_ms,message_wall_ms,publish_wall_ms,relock_wall_ms
+s6-g1,partial-line,35.094108,control_gap,3,327.393,0.000,327.365,337.239,337.277,control_publish,327.357,0.000,1,0,0.000,0.000,0.084,0.000,0.002,0.001,327.350,0.001
+s6-g2,negative-line,56.105778,control_gap,1,335.567,0.000,0.047,340.027,340.093,none,0.000,0.000,0,0,0.000,0.000,0.000,0.000,0.003,0.001,0.027,0.000
+s6-g7,field-tag-line,29.638866,control_gap,3,326.249,0.000,326.204,336.021,336.083,control_publish,326.192,0.000,1,0,0.000,0.000,0.066,0.000,0.003,0.001,326.185,0.001
+s6-g8,original-tag-line,29.634536,control_gap,1,334.396,0.000,0.028,335.997,336.043,none,0.000,0.001,0,0,0.000,0.000,0.000,0.000,0.002,0.000,0.018,0.000
+s8-g1,rebase-line,35.108161,control_gap,1,335.839,0.000,0.055,333.521,333.477,none,0.000,0.000,0,0,0.000,0.000,0.000,0.000,0.003,0.001,0.036,0.000

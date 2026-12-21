@@ -1,0 +1,3 @@
+jitter=0 max_wrong_side_mm=0.5667
+jitter=1 max_wrong_side_mm=0.7134
+4284 sequences, 3641400 ticks, unsettled=0 peak=0.139704 v=0.129539 a=0.180000 jerk=0.800000 max_dx=0.002142 longitudinal=0.000000

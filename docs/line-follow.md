@@ -24,4 +24,4 @@
 
 [执行器](../src/onboard_control/src/line_execution.cpp)借用现有诊断写线程记录 `[LINE_FOLLOW]` JSON。按 task、segment、session、revision 和时间关联原有控制记录。先看 `camera`、`reason` 和 `age_s`，再对比 `residual_m`（当前变换下的线位置）、`error_m`（相对车辆的误差）与 `shift_m`（实际附加量）。`distance_m` 是距上次观测的位移，`travel_m` 是累计航程。队列覆盖和诊断丢弃单列。校准交接可检索 release_requested、released、applied、settling、fused 和 resume。
 
-用 `bash tests/run.sh --group waypoints flight` 做检测、运动学、协议与执行器回归。ROS 夹具仅使用虚构端点。离线精度见[实拍评测](line-detection.md)，性能与相机交接见[翻新机台架](line-bench.md)。[闭环对照与专项回放](../visual_simulation/line/README.md)在开发机隔离 SITL 内验证航迹和交接。实飞另由用户验收。
+用 `bash tests/run.sh --group waypoints flight` 做检测、运动学、协议与执行器回归。ROS 夹具仅使用虚构端点。离线精度见[实拍评测](line-detection.md)，性能与相机交接见[翻新机台架](line-bench.md)。开发机隔离 SITL 的[闭环结果](../visual_simulation/line/results.md)逐场景列出航迹、交接和超界项，另见[复跑与专项回放](../visual_simulation/line/README.md)。实飞另由用户验收。
