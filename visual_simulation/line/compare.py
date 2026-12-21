@@ -139,13 +139,18 @@ def compare(baseline, candidate, repeats):
         gain, loss = [], []
         spreads = [ranges(r, baseline["correction"], group) for r in repeats]
         for key in KEYS:
+            # Preserve measured values even when the other run has no such interval.
+            if key in a:
+                result[key + "_straight"] = a[key]
+            if key in b:
+                result[key + "_line"] = b[key]
             if key not in a or key not in b or any(key not in s for s in spreads):
                 continue
             delta = b[key] - a[key]
             limit = sum(item["resolution"][key] for item in (baseline, candidate)) + sum(
                 s[key] for s in spreads
             )
-            result.update({key + "_straight": a[key], key + "_line": b[key], key + "_limit": limit})
+            result[key + "_limit"] = limit
             if delta > limit:
                 loss.append(key)
             elif delta < -limit:

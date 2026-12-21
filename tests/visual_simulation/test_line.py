@@ -187,5 +187,10 @@ def test_missing_evidence_and_loss_outrank_mean_gain(tmp_path):
         result = next(csv.DictReader(stream))
     assert result["route"] == "改善" and result["verdict"] == "退化"
     assert result["local_losses"] == "gap:max_m"
+    candidate["groups"]["recovery"] = {"samples": 12, "rms_m": 0.048}
+    missing = compare(baseline, candidate, repeats)["recovery"]
+    assert missing["verdict"] == "无法判定" and missing["line_n"] == 12
+    assert missing["rms_m_line"] == 0.048 and "rms_m_straight" not in missing
+    assert "rms_m_limit" not in missing
     candidate["verified"] = False
     assert compare(baseline, candidate, repeats)["all"]["verdict"] == "无法判定"
