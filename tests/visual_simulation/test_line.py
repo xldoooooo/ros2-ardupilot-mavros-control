@@ -16,7 +16,7 @@ from visual_simulation.camera import load_camera
 from visual_simulation.experiment import load_experiment
 from visual_simulation.line.audit import residual
 from visual_simulation.line.collect import append_line
-from visual_simulation.line.compare import compare, profile, report
+from visual_simulation.line.compare import compare, profile, report, stream_timing
 from visual_simulation.line.overlay import image_result, status, virtual_segment
 from visual_simulation.line.plan import expand
 from visual_simulation.line.replay import verify
@@ -24,6 +24,26 @@ from visual_simulation.line.ros_input import Inputs, observe, pipeline
 from visual_simulation.line.score import KEYS, coverage
 from visual_simulation.recording import Recorder, Recording
 from visual_simulation.scene import load_scene, validate_scene
+
+
+def test_delivery_gap_can_be_invisible_in_source_time():
+    """A backlog can be drained in a burst with intact timestamps and out-of-order arrivals."""
+    start = 1_700_000_000_000_000_000
+    ekf = [
+        {"t": t * 1e-3, "arrival_ns": start + receipt * 1_000_000}
+        for t, receipt in [(0, 0), (1000, 1002), (1010, 1337), (1020, 1336)]
+    ]
+    raw = [
+        {"t": 1.0, "stamp_ns": start + 1_000_000_000, "arrival_ns": start + 1_001_000_000},
+        {"t": 1.01, "stamp_ns": start + 1_010_000_000, "arrival_ns": start + 1_012_000_000},
+    ]
+    result = stream_timing({"raw": raw, "ekf": ekf}, start, 1.0, 2.0)
+    assert result["ekf_gap_max_ms"] == pytest.approx(10)
+    assert result["ekf_arrival_gap_max_ms"] == pytest.approx(334)
+    assert result["ekf_arrival_gap_start_s"] == pytest.approx(1.002)
+    assert result["raw_publish_gap_max_ms"] == pytest.approx(11)
+    assert result["raw_publish_delay_max_ms"] == pytest.approx(2)
+    assert "reference_arrival_gap_max_ms" not in result
 
 
 @pytest.mark.parametrize("plan,rectified", [("line-pairs", False), ("line-rectified", True)])

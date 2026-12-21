@@ -32,6 +32,31 @@ def profile(manifest):
     return _fingerprint({**manifest, "experiment": experiment})
 
 
+def stream_timing(streams, started_ns, start, end):
+    """Compare source clocks and wall-clock delivery for the same recorded flight interval."""
+    result = {}
+    for stream in ("reference", "ekf", "corrected", "raw"):
+        rows = [r for r in streams.get(stream, ()) if start <= r["t"] <= end]
+        gaps = np.diff([row["t"] for row in rows])
+        result[stream + "_gap_max_ms"] = float(gaps.max() * 1.0e3) if len(gaps) else None
+        # The simulator timestamps raw at publication. For ROS topics the timestamp
+        # belongs to the observer callback, which can itself be delayed.
+        prefix = "raw_publish" if stream == "raw" else stream + "_arrival"
+        delivered = [r for r in rows if "arrival_ns" in r and r.get("valid", True)]
+        if len(delivered) < 2:
+            continue
+        times = np.sort(np.array([r["arrival_ns"] for r in delivered], dtype=np.int64))
+        intervals = np.diff(times)
+        i = int(np.argmax(intervals))
+        result[prefix + "_gap_max_ms"] = float(intervals[i] * 1.0e-6)
+        result[prefix + "_gap_start_s"] = float((times[i] - started_ns) * 1.0e-9)
+        if stream == "raw":
+            delays = np.array([r["arrival_ns"] - r["stamp_ns"] for r in delivered]) * 1.0e-6
+            result["raw_publish_delay_p99_ms"] = float(np.percentile(delays, 99))
+            result["raw_publish_delay_max_ms"] = float(delays.max())
+    return result
+
+
 def trial(path):
     """Keep only compact audit results and a plot trace after processing a large recording."""
     rec = Recording(path)
@@ -64,18 +89,7 @@ def trial(path):
     result["audit"] = audit
     legs = data["leg"]
     start, end = data["t"][legs > 0][[0, -1]]
-    for stream in ("reference", "ekf", "raw"):
-        gaps = np.diff([row["t"] for row in rec.streams[stream] if start <= row["t"] <= end])
-        result[stream + "_gap_max_ms"] = float(gaps.max() * 1.0e3) if len(gaps) else None
-    # The FDM clock keeps ticking during a publication stall. Check the producer
-    # for both strategies, independent of the optional consumer's callback ages.
-    raw = [r for r in rec.streams["raw"] if start <= r["t"] <= end and r.get("valid") and "arrival_ns" in r]
-    if len(raw) >= 2:
-        emitted = np.array([r["arrival_ns"] for r in raw], dtype=np.int64)
-        delays = (emitted - [r["stamp_ns"] for r in raw]) * 1.0e-6
-        result["raw_publish_gap_max_ms"] = float(np.diff(emitted).max() * 1.0e-6)
-        result["raw_publish_delay_p99_ms"] = float(np.percentile(delays, 99))
-        result["raw_publish_delay_max_ms"] = float(delays.max())
+    result.update(stream_timing(rec.streams, manifest["started_ns"], start, end))
     traces = []
     for i in np.unique(legs[legs > 0]):
         idx = np.flatnonzero(legs == i)[::20]  # 20 Hz plot samples. Metrics use full-rate positions.

@@ -78,4 +78,6 @@ bash visual_simulation/build_sitl.sh HEAD
 | `faults.csv` | 故障批次的预期结果、相机开闭、校准中控制采纳数、是否恢复与继续推进 |
 | `tracks.csv` | 绘图用的稀疏真值轨迹。横向正号为沿航段前进时的左侧。返程按新方向重新定号 |
 
-区分 `raw_gap_max_ms`（传感器采样时间戳间隔）、`raw_publish_gap_max_ms`（模拟 Odin 发布间隔）和 `raw_publish_delay_*_ms`（从采样到发布的延迟）。`raw_arrival_age_*_ms` 取控制器发送给巡线进程的快照中最新回调的年龄。直线组没有该进程，留空。采样连续时仍可能出现发布停顿，检查延迟须连同时间线和源帧一起看。
+区分 `raw_gap_max_ms`（传感器采样时间戳间隔）、`raw_publish_gap_max_ms`（模拟 Odin 发布间隔）和 `raw_publish_delay_*_ms`（从采样到发布的延迟）。`raw_arrival_age_*_ms` 取控制器发送给巡线进程的快照中最新回调的年龄。直线组没有该进程，留空。
+
+对跟踪参考、EKF 位姿、校正里程计，分别比较源时间戳间隔 `*_gap_max_ms` 和工作台记录端的回调间隔 `*_arrival_gap_max_ms`。用 `*_gap_start_s` 回查发布或回调停顿开始的时间。时间戳均匀的消息也可能集中到达。记录端自身会受调度影响，不能仅凭这一列断定控制器也收到了迟到的数据。可以对照同次运行 `logs/onboard-control-diagnostics-*.log` 中的 `CONTROL_TIMING` 与 `CONTROL_OUTPUT`，分辨计算、发布和重取锁的耗时。
