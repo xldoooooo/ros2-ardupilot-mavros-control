@@ -100,7 +100,7 @@ private:
   Vec2 start_{Vec2::Zero()}, axis_{Vec2::Zero()}, travel_from_{Vec2::Zero()};
   Eigen::Quaterniond last_attitude_{Eigen::Quaterniond::Identity()};
   double shift_{}, speed_{}, acceleration_{}, travel_{};
-  bool known_{}, valid_raw_{}, ending_{};
+  bool known_{}, valid_raw_{}, ending_{}, reversing_{};
   std::string reason_;
 };
 }  // namespace onboard_control::line

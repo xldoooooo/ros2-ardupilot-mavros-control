@@ -4,6 +4,7 @@
 #include <limits>
 
 #include "onboard_control/line_reference.hpp"
+#include "onboard_control/reference_generator.hpp"
 
 namespace onboard_control::line
 {
@@ -318,12 +319,35 @@ TEST_F(LineTest, FirstObservationDuringBrakingOnlySeedsTheReturn)
   }
   ++in.segment;
   std::swap(in.start, in.goal);
-  for (int i = 0; i < 100; ++i) {
-    auto out = update();
+  // Begin the return from rest with the real generator, without another camera frame.
+  ReferenceGeneratorParameters parameters;
+  parameters.trapezoidal.max_velocity_xy = 1.;
+  parameters.trapezoidal.max_acceleration_xy = .35;
+  parameters.trapezoidal.max_deceleration_xy = .40;
+  auto generator = make_reference_generator(ReferenceGeneratorType::kTrapezoidalProfile, parameters);
+  generator->reset(in.raw, 0., {0., 0., .9}, 0.);
+  double peak = 0.;
+  for (int i = 0; i < 550; ++i) {
+    const auto nominal = generator->update(.01).control;
+    in.raw = nominal.position;
+    line.prepare(in);
+    ref = nominal;
+    auto out = line.apply(in, {}, in.raw.head<2>(), false, .3, .01, ref);
     ASSERT_TRUE(out.usable);
     ASSERT_NEAR(out.residual, -.20, 1.e-10);
+    ASSERT_DOUBLE_EQ(ref.position.x(), nominal.position.x());
+    ASSERT_DOUBLE_EQ(ref.velocity.x(), nominal.velocity.x());
+    ASSERT_DOUBLE_EQ(ref.acceleration.x(), nominal.acceleration.x());
+    // No full lateral launch on top of reversing thrust. Stay within half a tape
+    // width over the first half of the measured cross-track distance.
+    if (out.station <= .5 * std::abs(out.residual)) {
+      ASSERT_LT(std::abs(out.position), .0075);
+    }
+    peak = std::max(peak, ref.position.y());
+    in.now_ns += kTick;
+    in.raw_ns += kTick;
   }
-  EXPECT_GT(ref.position.y(), .04);
+  EXPECT_GT(peak, .04);
 }
 
 TEST_F(LineTest, MissingMappingSuspendsButConfirmedRawResetForgets)

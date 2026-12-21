@@ -21,7 +21,7 @@ constexpr double kMaxSpeed = 0.13;  // Target, below the 0.15 m/s envelope even 
 constexpr double kProfileAcceleration = 0.12;  // Leave headroom during longitudinal acceleration.
 constexpr double kStepAcceleration = 0.18;  // A static step goal has no feedforward acceleration.
 constexpr double kShortAcceleration = 0.025;  // Gentle entry while direction is unobservable.
-constexpr double kTaperLength = 0.85;  // Finish lateral motion before accepting the unmodified goal.
+constexpr double kTaperLength = 0.85;  // Fade out before arrival and back in on a collinear return.
 constexpr double kMaxJerk = 0.8;
 
 double smoothstep(double x)
@@ -104,6 +104,7 @@ void Reference::prepare(Input & in)
     {
       invalidate();
     }
+    reversing_ = history_.has_value() && axis_.dot(axis) < 0.;
     task_ = in.task;
     segment_ = in.segment;
     shift_ = speed_ = acceleration_ = 0.;
@@ -237,8 +238,13 @@ Adjustment Reference::apply(
       // approach without stacking a lateral acceleration on its return. Blend in
       // over one to three cross-track distances of progress, even in a camera gap.
       const double approach = std::abs(normal.dot(nominal - start_)) - kTapeWidth;
-      const double entry = step || approach <= 0. ? 1. :
+      double entry = step || approach <= 0. ? 1. :
         smoothstep((out.station - approach) / (2. * approach));
+      // A reversal can inherit a large residual at zero speed. Mirror the arrival
+      // taper so it does not command full lateral acceleration as the axis reverses.
+      if (reversing_ && !step) {
+        entry = std::min(entry, smoothstep(out.station / kTaperLength));
+      }
       desired = entry * taper * weight * gain * std::clamp(out.residual, -kMaxShift, kMaxShift);
       out.usable = true;
     }
