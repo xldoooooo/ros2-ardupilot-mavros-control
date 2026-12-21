@@ -1,4 +1,11 @@
-trial,peak_owners,final_owners,line_rejected,tag_rejected,cancel_frames,tag_frames,repeat_frames,cold_a_ms,cold_b_ms,prime300_empty_checks,prime300_ms,prime1000_empty_checks,prime1000_ms
-1,1,0,True,True,1,21,19,875.765,824.153,4,505.581,13,300.65
-2,1,0,True,True,1,21,19,897.152,792.331,4,515.877,13,311.804
-3,1,0,True,True,3,21,18,897.75,822.571,4,496.06,13,305.456
+revision,trial,peak_owners,final_owners,line_rejected,tag_rejected,cancel_frames,tag_frames,repeat_frames,cold_a_ms,cold_b_ms,prime300_empty_checks,prime300_ms,prime1000_empty_checks,prime1000_ms
+3bb9a12,1,1,0,True,True,1,21,19,875.765,824.153,4,505.581,13,300.65
+3bb9a12,2,1,0,True,True,1,21,19,897.152,792.331,4,515.877,13,311.804
+3bb9a12,3,1,0,True,True,3,21,18,897.75,822.571,4,496.06,13,305.456
+711c535,1,1,0,True,True,1,21,19,902.339,817.606,4,516.431,13,301.676
+711c535,2,1,0,True,True,1,21,19,895.753,798.322,4,494.743,13,302.814
+711c535,3,1,0,True,True,3,21,19,896.826,809.594,4,514.812,13,303.777
+c761a93,1,1,0,True,True,3,21,19,908.62,817.429,4,509.177,13,300.712
+c761a93,2,1,0,True,True,3,20,18,897.77,810.939,4,495.798,13,303.841
+c761a93,3,1,0,True,True,1,20,19,896.618,827.624,4,515.99,10,302.026
+786074f,1,1,0,True,True,3,21,20,879.534,823.513,4,498.105,11,302.459
