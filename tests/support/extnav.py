@@ -112,6 +112,9 @@ class ProcessPair:
         self.logs = []
         self.endpoints = []
         self.sent = 0
+        # Fresh checkouts do not contain the ignored test output directory.
+        temporary_root = PROJECT_ROOT / "agent" / "codex"
+        temporary_root.mkdir(parents=True, exist_ok=True)
         # Avoid the production domain and the project's fixed 230/231 test domains.
         self.domain = 170 + os.getpid() % 40
         monkeypatch.setenv("ROS_AUTOMATIC_DISCOVERY_RANGE", "LOCALHOST")
@@ -121,9 +124,7 @@ class ProcessPair:
         self.node = Node(f"extnav_contract_probe_{os.getpid()}", context=self.context)
         self.executor = SingleThreadedExecutor(context=self.context)
         self.executor.add_node(self.node)
-        self.temporary = tempfile.TemporaryDirectory(
-            prefix="extnav-cpp-contract-", dir=PROJECT_ROOT / "agent" / "codex"
-        )
+        self.temporary = tempfile.TemporaryDirectory(prefix="extnav-cpp-contract-", dir=temporary_root)
         status_qos = QoSProfile(
             depth=1, reliability=ReliabilityPolicy.RELIABLE,
             durability=DurabilityPolicy.TRANSIENT_LOCAL,
