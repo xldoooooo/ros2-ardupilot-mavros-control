@@ -140,6 +140,12 @@ def test_replay_confirmed_geometry_and_source_link(tmp_path, expired):
     frame = record.streams["frames"][-1]
     drawn = image_result(record, frame)
     assert not drawn["valid"] and drawn["estimate"]["extension"]
+    assert drawn["estimate"]["track_confidence"] > 0 and not drawn["estimate"]["segments"]
+    assert "观测质量" not in drawn["reason"]
+    confirmed = record.streams["frames"][-2]
+    assert "观测质量" in image_result(record, confirmed)["reason"]
+    record.streams["line_image"][-2]["metrics"]["assisted"] = True
+    assert "历史辅助" in image_result(record, confirmed)["reason"]
     # The optical lens can be distorted while the recorded image is already rectified.
     assert record.manifest["image_camera"]["rectified"]
     record.manifest["camera"]["D"][0] = .25

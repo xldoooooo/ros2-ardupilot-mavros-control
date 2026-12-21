@@ -40,7 +40,7 @@ def routes(path, samples, scores, selection):
         return
     fig, axes = _chart(
         len(names),
-        "实际横向误差  /  按原航段进度对齐",
+        "仿真真值横向误差  /  按原航段进度对齐",
         "正值为航段左侧。浅绿为巡线组画面可见胶带。竖线为原航点，转向后重新定号。曲线约 20 Hz，统计使用全速真值。",
     )
     for ax, name in zip(axes, names, strict=True):
@@ -89,7 +89,7 @@ def handover(record, path):
         3,
         "部分校准  /  同一条 raw 直线在新坐标中的残差",
         f"相机交接前 {1000 * before['residual_m']:+.1f} mm，恢复时 {1000 * first['residual_m']:+.1f} mm。"
-        "横轴零点为 extnav 实际生效时刻。空白处没有巡线输出。",
+        "零点为 extnav 生效时刻。浅蓝为 Tag 接管，浅橙为等待融合。",
     )
     lo, hi = release - 3.0, seen["t"] + 1.0
     rows = [r for r in native if lo <= r["t"] <= hi]
@@ -119,7 +119,10 @@ def handover(record, path):
             lw=1.6,
         )
     axes[0].set_ylabel("横向参考  mm")
-    axes[0].legend(loc="lower left", ncol=2, bbox_to_anchor=(0, 1.0), borderaxespad=0)
+    # No line commands during Tag ownership. Keep the legend clear of the event labels above.
+    axes[0].legend(
+        loc="center", bbox_to_anchor=((release - zero) / 2, 0.5), bbox_transform=axes[0].get_xaxis_transform()
+    )
     for stream, label, color in (("truth", "物理真值 Y", PALETTE[1]), ("ekf", "飞控 EKF Y", PALETTE[3])):
         data = [r for r in record.streams[stream] if lo <= r["t"] <= hi]
         axes[1].plot(

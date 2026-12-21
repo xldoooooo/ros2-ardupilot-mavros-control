@@ -75,6 +75,10 @@ def image_result(record, frame):
     if not row and not pixels:
         return None
     label = "检测" if reply.get("geometry") else row.get("reason", reply.get("reason", "外推"))
+    if metrics.get("valid") and metrics.get("quality") is not None:
+        label += f" · 观测质量 {metrics['quality']:.2f}"
+        if metrics.get("assisted"):
+            label += " · 历史辅助"
     if row and not row.get("sent"):
         label += " · 未送达"
     return {
@@ -84,6 +88,8 @@ def image_result(record, frame):
         "quality": metrics.get("quality"),
         "estimate": {
             "segments": metrics.get("segments", []),
+            "track_confidence": metrics.get("track_confidence"),
+            "assisted": metrics.get("assisted"),
             "extension": pixels,
             "geometry": reply.get("geometry"),
             "label": label,
