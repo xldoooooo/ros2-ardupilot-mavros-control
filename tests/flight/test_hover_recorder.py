@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import time
 
 import pytest
 
@@ -31,6 +32,7 @@ def test_manual_recorder_controls_diagnostic_lifetime(avoidance_node, tmp_path):
                "--prefix", h.mavros.replace("_mavros", "_onboard"),
                "--output", str(output), "--duration", "4"]
     with (tmp_path / "recorder.log").open("w") as log:
+        recorder_start = time.monotonic()
         process = subprocess.Popen(command, env=env, stdout=log, stderr=log)
         try:
             h.until(lambda: process.poll() is not None, 12)
@@ -42,7 +44,11 @@ def test_manual_recorder_controls_diagnostic_lifetime(avoidance_node, tmp_path):
     with output.open() as stream:
         rows = list(csv.DictReader(stream))
     assert len(rows) > 40
-    assert int(rows[0]["sequence"]) <= 20  # No sampling during the preceding ordinary hover.
+    # DDS can match the writer before the first best-effort sample reaches the reader.
+    # At 100 Hz even a match at process creation cannot account for pre-launch samples.
+    first = rows[0]
+    elapsed = float(first["monotonic_s"]) - recorder_start
+    assert 1 <= int(first["sequence"]) <= 1 + 100 * elapsed
     assert float(rows[0]["position_error_z"]) == pytest.approx(0.)
     assert float(rows[0]["wn_xy"]) == pytest.approx(2.236)
     assert all(float(row["control_mode"]) == 3 for row in rows)

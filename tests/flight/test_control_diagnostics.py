@@ -93,8 +93,11 @@ def test_fusion_metrics_are_deferred_and_rate_limited(calibration_node, tmp_path
     h.until(lambda: bool(h.starts))
     h.external_x = .7
     h.finish_calibration()
-    h.spin(2.3)
     log, = (tmp_path / "ros").glob("onboard-control-diagnostics-*.log")
+    # The 1 Hz writer deliberately skips a tick when the flight-state lock is busy.
+    # Start the rate check at the first recorded sample, not at the mock service reply.
+    h.until(lambda: "[CALIBRATION_FUSION]" in log.read_text())
+    h.spin(2.3)
     lines = [line for line in log.read_text().splitlines() if line.startswith("[CALIBRATION_FUSION]")]
     assert 1 <= len(lines) <= 4
     assert all("xy_error_m=0.700000" in line and "yaw_error_rad=0.000000" in line for line in lines)
