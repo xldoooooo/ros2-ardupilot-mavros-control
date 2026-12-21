@@ -169,7 +169,8 @@ class Recording:
             from .journal import read_fusion, read_journals
 
             for event in read_journals(self.path / "service", self.manifest["started_ns"], self._journals):
-                insort_right(self.streams["events"], event, key=TIME)
+                name = "matches" if event["stage"] == "sample" else "events"
+                insort_right(self.streams[name], event, key=TIME)
             for event in read_fusion(self.path / "logs", self.manifest["started_ns"], self._journals):
                 insort_right(self.streams["events"], event, key=TIME)
         return self

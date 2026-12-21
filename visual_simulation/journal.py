@@ -10,6 +10,7 @@ from datetime import datetime
 STAGES = {
     "job_started": ("job", "校准服务建立作业"),
     "camera_ready": ("camera_ready", "相机已就绪"),
+    "sample_accepted": ("sample", "生产服务接收样本"),
     "candidate_frozen": ("estimate", "服务冻结候选变换"),
     "extnav_request_sent": ("apply_request", "提交 extnav 修正"),
     "extnav_applied_ack": ("ack", "extnav 返回应用应答"),
@@ -55,6 +56,13 @@ def read_journals(directory, start_ns, offsets):
                 )
                 if event == "candidate_frozen":
                     fields["transform"] = data["candidate"]["correction"]
+                if event == "sample_accepted":
+                    fields.update(
+                        image_stamp_ns=data["image_stamp_ns"],
+                        match_ms=data["odom_match_error_ms"],
+                        source=data["odom_time_source"],
+                        correction=data["single_tag_correction"],
+                    )
                 for key in (
                     "revision",
                     "window_revision",

@@ -55,6 +55,8 @@ def test_truth_interpolation_gaps_angles_and_cross_track_toggle(tmp_path):
     for t, x, yaw in [(0, 0, 179), (0.02, 2, -179), (0.2, 3, 0)]:
         rec.append("truth", t, pose=[x, 0.5, 1, 0, 0, np.deg2rad(yaw)])
         rec.append("reference", t, pose=[x, 0, 1, 0, 0, 0], waypoint=1)
+    # A missing stretch of truth must not be scored using stale physical position.
+    rec.append("reference", 0.1, pose=[2, 0, 1, 0, 0, 0], waypoint=1)
     for t in (0.01, 0.1, 0.3):
         rec.append("raw", t, pose=[0.915, 0.5315, 0.94, 0, 0, np.pi])
     rec.append("raw", 0.2, valid=False)

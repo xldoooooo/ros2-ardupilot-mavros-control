@@ -187,6 +187,44 @@ def _camera(streams):
     }
 
 
+def synchronization(recording):
+    """Resolve the service's actual match against raw stamps, never a second oracle match."""
+    streams = recording.streams
+    if not streams.get("matches"):
+        return
+    frames = {}
+    for row in streams.get("frames", []):
+        stamp = row.get("stamp_ns")
+        if stamp is not None:
+            # A duplicated header cannot identify a unique exposure.
+            frames[stamp] = row if stamp not in frames else {}
+    raw = {
+        row["stamp_ns"]
+        for row in streams.get("raw", [])
+        if row.get("valid", True) and row.get("stamp_ns") is not None
+    }
+    for match in streams["matches"]:
+        stamp = match["image_stamp_ns"]
+        frame = frames.get(stamp, {})
+        sample = frame.get("sample_ns")
+        # The production journal reports an absolute difference. Neither sign
+        # can be inferred if both candidates exist or it fell back to arrival.
+        delta = round(match["match_ms"] * 1e6)
+        candidates = {stamp - delta, stamp + delta} & raw
+        selected = candidates.pop() if match["source"] == "header" and len(candidates) == 1 else None
+        yield {
+            "job": match["job"],
+            "frame": frame.get("frame"),
+            "t_s": frame.get("t"),
+            "sample_ns": sample,
+            "image_stamp_ns": stamp,
+            "raw_stamp_ns": selected,
+            "match_source": match["source"],
+            "reported_delta_ms": match["match_ms"],
+            "raw_minus_exposure_ms": (selected - sample) * 1e-6 if None not in (selected, sample) else None,
+        }
+
+
 def evaluate(recording):
     """Pure recomputation from a stored record, also used by the live workbench."""
     curves = series(recording)
@@ -207,12 +245,22 @@ def evaluate(recording):
             ),
         }
     if "cross_track" in recording.manifest["experiment"]["metrics"]:
-        metrics["cross_track"] = cross_track(recording)
+        metrics["cross_track"] = cross_track(recording, truth_xy)
     if recording.manifest["mode"] == "sitl":
         from .phases import phases
 
         metrics.update(phases(recording))
         metrics["resolution"] = resolution(recording.streams.get("truth", []))
+        samples = list(synchronization(recording))
+        distances = [
+            abs(s["raw_minus_exposure_ms"]) for s in samples if s["raw_minus_exposure_ms"] is not None
+        ]
+        metrics["synchronization"] = {
+            "journal_samples": len(samples),
+            "unresolved": len(samples) - len(distances),
+            "reported_delta_ms": stats(s["reported_delta_ms"] for s in samples),
+            "exposure_delta_ms": stats(distances),
+        }
     return metrics
 
 
@@ -250,4 +298,7 @@ def export(recording, path):
             for e in recording.streams.get("events", [])
         ),
     )
+    samples = list(synchronization(recording))
+    if samples:
+        _csv(target / "synchronization.csv", samples[0].keys(), (s.values() for s in samples))
     return target

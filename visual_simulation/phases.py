@@ -211,7 +211,7 @@ def _job(record, job, entries, stop):
         "reasons": sorted({r["reason"] for r in results if r.get("reason")}),
         "application": result.get("application"),
         "camera_released": result.get("camera_released"),
-        "match_ms": result.get("match_ms") if accepted else None,
+        "match_ms": result.get("match_ms") if times["estimated"] is not None else None,
         "outcome": _find(rows, "job_finished").get("outcome"),
         "ack_to_sample_s": _diff(times["final_sample"], ack.get("t")),
         "ack_to_fused_s": _diff(times["fused"], ack.get("t")),

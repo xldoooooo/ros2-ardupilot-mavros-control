@@ -1,0 +1,12 @@
+# The second case characterizes the existing header matcher. Completion does
+# not imply that exposure and odometry were actually synchronous.
+defaults: {mode: sitl, camera: refresh, scene: standard, seed: 42}
+cases:
+  - name: late-only
+    experiment: {correction: single, video: {delay_s: 0.40}}
+    expect: failed
+    reason: 未识别到预期 Tag 0
+    check: {seen: [0], accepted: 0, applied: 0, released: 1}
+  - name: late-and-skewed
+    experiment: {correction: single, video: {delay_s: 0.40, clock_offset_s: 0.35}}
+    check: {seen: [0], matched: 1, fused: 1, released: 1}

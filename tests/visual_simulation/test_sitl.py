@@ -213,3 +213,42 @@ def test_batch_rejects_unrelated_failures_and_missing_evidence(tmp_path):
     write_json(tmp_path / "metrics.json", summary)
     assert _case_result(case, tmp_path, 1)["passed"]
     assert not _case_result(dict(case, reason="其他错误"), tmp_path, 1)["passed"]
+
+
+def test_original_match_can_be_far_from_the_exposure(tmp_path):
+    """A slow delivery can conceal a shifted camera header without changing truth."""
+    import json
+
+    from visual_simulation.metrics import synchronization
+
+    rec = _recorder(tmp_path)
+    stamp = rec.started_ns + 350_000_000
+    rec.append("frames", 0, frame=1, sample_ns=rec.started_ns, stamp_ns=stamp)
+    rec.append("raw", 0.351, valid=True, stamp_ns=stamp + 1_000_000)
+    rec.close("complete")
+    log = tmp_path / "service/job-20260101-120000-example.jsonl"
+    log.parent.mkdir()
+    log.write_text(
+        json.dumps(
+            {
+                "timestamp": "2026-01-01T12:00:00+08:00",
+                "event": "sample_accepted",
+                "image_stamp_ns": stamp,
+                "odom_time_source": "header",
+                "odom_match_error_ms": 1.0,
+                "single_tag_correction": [0.085, -0.0315, 0],
+            }
+        )
+        + "\n"
+    )
+    r = Recording(tmp_path)
+    (row,) = synchronization(r.refresh())
+    assert row["frame"] == 1 and row["job"] == "example"
+    assert row["reported_delta_ms"] == 1 and row["raw_minus_exposure_ms"] == 351
+    r.streams["raw"].append({"stamp_ns": stamp - 1_000_000})
+    assert next(synchronization(r))["raw_minus_exposure_ms"] is None
+    r.streams["raw"].pop()
+    r.streams["frames"].append(dict(r.streams["frames"][0], frame=2))
+    assert next(synchronization(r))["raw_minus_exposure_ms"] is None
+    r.streams["matches"][0]["source"] = "arrival"
+    assert next(synchronization(r))["raw_stamp_ns"] is None

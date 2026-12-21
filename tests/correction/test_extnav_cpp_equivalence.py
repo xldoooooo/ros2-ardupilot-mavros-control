@@ -295,3 +295,49 @@ def test_extnav_cpp_matches_python_process_contract(installation_rpy, monkeypatc
                    for item in pair.endpoints)
     finally:
         pair.close()
+
+
+def test_extnav_known_points_and_directions(monkeypatch):
+    """Check each bridge against hand-computed ENU points, independently of the other."""
+    from nav_msgs.msg import Odometry
+
+    pair = ProcessPair(native_executable(), (0., 0., 0.), monkeypatch,
+                       extra_parameters={"odin_x": .085, "odin_y": -.0315, "odin_z": .06})
+    try:
+        pair.ready()
+        raw = Odometry()
+        raw.header.frame_id, raw.child_frame_id = "odom", "fcu"
+        raw.header.stamp.sec = 100
+        p = raw.pose.pose.position
+        p.x, p.y, p.z = 2., -3., 1.44
+        raw.pose.pose.orientation.w = 1.
+        raw.twist.twist.linear.x = 1.
+        raw.twist.twist.angular.y = 1.
+        # A quarter turn takes (2, -3) to (3, 2) and east to north. An active
+        # identity uses raw XY directly, unlike the no-correction local origin.
+        for i, (correction, xy, forward) in enumerate((
+            (None, (2.085, -3.0315), (1, 0)),
+            ((0., 0., 0.), (2, -3), (1, 0)),
+            ((.5, -1., 0.), (2.5, -4), (1, 0)),
+            ((0., 0., math.pi/2), (3, 2), (0, 1)),
+            ((.5, -1., math.pi/2), (3.5, 1), (0, 1)),
+        )):
+            if correction:
+                x, y, angle = correction
+                assert pair.call(job_id=f"known-{i}", correction_x_m=x,
+                                 correction_y_m=y, correction_yaw_rad=angle).accepted
+                pair.compare_state(revision=i, final_sample_available=False)
+            raw.header.stamp.nanosec = i
+            pair.publish(raw)
+            for item in pair.endpoints:
+                final = item["vision"][-1].pose.position
+                assert [final.x, final.y, final.z] == pytest.approx([*xy, 1.5])
+                odom = item["corrected"][-1]
+                q = odom.pose.pose.position
+                assert [q.x, q.y, q.z] == pytest.approx([*(xy if correction else (2, -3)), 1.44])
+                assert odom.twist.twist == raw.twist.twist
+                twist = item["velocity"][-1].twist
+                assert [twist.linear.x, twist.linear.y] == pytest.approx(forward)
+                assert [twist.angular.x, twist.angular.y] == pytest.approx([-forward[1], forward[0]])
+    finally:
+        pair.close()
