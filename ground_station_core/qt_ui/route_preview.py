@@ -221,7 +221,7 @@ class RoutePreview(QFrame):
         self.legend.setObjectName("mutedLabel")
         self.legend.setText(
             "蓝虚线 计划  ·  橙线 避障执行路径  ·  绿线 实测  ·  橙色机头\n"
-            "○ 航点  ·  ◇ 校准  ·  绿点 完成  ·  蓝点 目标  ·  紫色 Tag  ·  灰柱 仿真障碍"
+            "○ 航点  ·  ◇ 校准  ·  绿点 完成  ·  蓝点 目标  ·  紫色 Tag（虚线未对齐）  ·  灰柱 仿真障碍"
         )
         self.details_action.setToolTip(self.legend.text())
         layout.addWidget(self.legend)
@@ -426,7 +426,7 @@ class RoutePreview(QFrame):
         tag = self.tags.table.get(tag_id)
         links = self._links.get(tag_id, [])
         overlay = self.tag_layer.isChecked()
-        self.canvas.set_tags(self.tags.table if overlay and self.tags.aligned else {})
+        self.canvas.set_tags(self.tags.table if overlay else {}, aligned=overlay and self.tags.aligned)
         if point:
             coords = (
                 f"点 {row + 1}    X {point.x:.2f}    Y {point.y:.2f}    "
@@ -449,7 +449,10 @@ class RoutePreview(QFrame):
                 elif len(links) > 1:
                     label += f" · 关联 {len(links)} 点"
         reason = self.tags.reason
-        if reason and (overlay or tag_id is not None):
+        if overlay and self.tags.table and reason:
+            status = "Tag 坐标系未对齐 · " + reason.removeprefix("未对齐 · ")
+            label = status + " · " + label if tag_id is not None else status
+        elif reason and (overlay or tag_id is not None):
             label += " · " + reason
         self.manual_coords.setText(coords)
         self.manual_coords.setVisible(self._manual and not self._compact_details and bool(coords))

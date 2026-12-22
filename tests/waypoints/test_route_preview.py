@@ -309,6 +309,37 @@ def test_reverse_lookup_unlinked_and_multiple_points_with_same_tag(preview, clie
     assert not preview.canvas._tag_hits
 
 
+def test_ground_tags_before_calibration_and_after_alignment(preview, client):
+    """未起飞时按生效表 XY 画示意框，同一张表完成融合后切换实心样式。"""
+    idle = replace(_SAMPLE, armed=False, calibration_job_id="", calibration_detail="")
+    preview.tag_layer.setChecked(True)
+    preview.update_snapshot(idle, "hardware", HARDWARE_DOMAIN_ID)
+    request = client.request_tags.call_args.kwargs
+    assert not request["save"]
+    request["callback"](_REPLY, "")
+    preview.update_snapshot(idle, "hardware", HARDWARE_DOMAIN_ID)
+    canvas = preview.canvas
+    assert not canvas.points and not canvas.tags_aligned
+    assert "坐标系未对齐" in preview.summary.text()
+    for mode in ("俯视", "3D"):
+        canvas.set_view(mode)
+        canvas.grab()
+        assert set(canvas._tag_hits) == {7, 8}
+        assert canvas._tag_hits[7][0].center() == canvas.camera.project(3, 4, 0)
+    preview.set_waypoints([Waypoint(0, 0, 1, 0, False, True, 7)])
+    preview.set_selected(0)
+    before = canvas.grab().toImage()
+    assert "水平间距" not in preview.summary.text()
+    preview.update_snapshot(_SAMPLE, "hardware", HARDWARE_DOMAIN_ID)
+    assert canvas.tags_aligned and "5.00 m" in preview.summary.text()
+    assert canvas.grab().toImage() != before
+    preview.update_snapshot(replace(_SAMPLE, calibration_active=True), "hardware", HARDWARE_DOMAIN_ID)
+    assert not canvas.tags_aligned and canvas.grab().toImage() == before
+    client.request_tags.assert_called_once()
+    preview.update_snapshot(replace(idle, connected=False), "hardware", HARDWARE_DOMAIN_ID)
+    assert not canvas.tags and not preview.tags.table
+
+
 def test_stale_callbacks_wrong_domains_and_unverified_alignment(preview, client):
     preview.set_waypoints([Waypoint(0, 0, 1, 0, False, True, 7)])
     preview.set_selected(0)
@@ -332,12 +363,12 @@ def test_stale_callbacks_wrong_domains_and_unverified_alignment(preview, client)
     refresh()
     assert preview.canvas.tags
     refresh(replace(_SAMPLE, calibration_job_id="other"))
-    assert not preview.canvas.tags and "未对齐" in preview.summary.text()
+    assert preview.canvas.tags and not preview.canvas.tags_aligned and "未对齐" in preview.summary.text()
     refresh(replace(_SAMPLE, calibration_detail="自动校准已应用，等待本次修正后的飞控融合输出与悬停稳定"))
-    assert not preview.canvas.tags and "融合未确认" in preview.summary.text()
+    assert preview.canvas.tags and not preview.canvas.tags_aligned and "融合未确认" in preview.summary.text()
     client.status.return_value["extnav"]["final_sample_revision"] = 0
     refresh()
-    assert not preview.canvas.tags and "水平间距" not in preview.summary.text()
+    assert preview.canvas.tags and not preview.canvas.tags_aligned and "水平间距" not in preview.summary.text()
     client.status.return_value["correction"]["fresh"] = False
     refresh()
     assert not preview.tags.table

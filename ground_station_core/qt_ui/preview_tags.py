@@ -43,9 +43,11 @@ def _alignment(snapshot: VehicleSnapshot, correction: dict, extnav: dict) -> str
     if snapshot.calibration_active:
         return "未对齐 · 校准中"
     job = snapshot.calibration_job_id
-    if not job or job != correction.get("job_id") or job != extnav.get("job_id"):
+    if not job:
+        return "未对齐 · 尚未自动校准"
+    if job != correction.get("job_id") or job != extnav.get("job_id"):
         return "未对齐 · 未核对同机任务"
-    # 当前接口没有融合标志。只接受机载明确的完成回读，未知文案时退回 ID 关联。
+    # 当前接口没有融合标志。只接受机载明确的完成回读，未知文案时保留未对齐示意。
     if not snapshot.calibration_detail.startswith("自动校准完成，飞控已融合"):
         return "未对齐 · 飞控融合未确认"
     session = correction.get("service_session")
@@ -77,7 +79,7 @@ class PreviewTags:
 
     @property
     def aligned(self) -> bool:
-        """有可信的水平参考时才允许叠加和显示间距。"""
+        """有可信的水平参考时才显示实心标记、关联线和间距。"""
         return bool(self.table) and not self.reason
 
     def invalidate(self) -> None:

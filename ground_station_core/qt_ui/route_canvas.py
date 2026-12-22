@@ -63,6 +63,7 @@ class RouteCanvas(QWidget):
         self.points: WaypointCollection = ()
         self.distances = (0.0,)
         self.tags: dict[int, TagPose] = {}
+        self.tags_aligned = False
         self.selected = self.current = -1
         self.completed = 0
         self.selected_tag = None
@@ -192,9 +193,11 @@ class RouteCanvas(QWidget):
         self._clear_hover()
         self.invalidate()
 
-    def set_tags(self, tags: dict[int, TagPose]) -> None:
-        if self.tags is not tags and self.tags != tags:
+    def set_tags(self, tags: dict[int, TagPose], *, aligned: bool) -> None:
+        """同一标记表的对齐状态也会变化，须一起刷新底图与关联线。"""
+        if self.tags_aligned != aligned or self.tags != tags:
             self.tags = tags
+            self.tags_aligned = aligned
             self.invalidate()
 
     def set_scene(self, scene: SceneFrame | None) -> None:
@@ -256,7 +259,7 @@ class RouteCanvas(QWidget):
             painter.drawLine(center, ground)
             painter.setPen(_pen(color, 6 if highlighted else 3))
             painter.drawPoint(ground)
-            if point.is_calibration and (tag := self.tags.get(point.calibration_tag_id)):
+            if self.tags_aligned and point.is_calibration and (tag := self.tags.get(point.calibration_tag_id)):
                 painter.setPen(_pen(_PURPLE, 1.6, Qt.PenStyle.DashLine))
                 painter.drawLine(center, self._project(tag.x, tag.y))
 
@@ -352,11 +355,18 @@ class RouteCanvas(QWidget):
         dx = (self.camera.x_axis * c + self.camera.y_axis * s) * half
         dy = (self.camera.y_axis * c - self.camera.x_axis * s) * half
         corners = QPolygonF([center + dx + dy, center - dx + dy, center - dx - dy, center + dx - dy])
-        painter.setPen(_pen(_PURPLE, 2))
+        # 未对齐时仅以虚线空框示意表内位置，不暗示已完成定位修正。
+        border = _pen(_PURPLE, 2)
+        if not self.tags_aligned:
+            border.setDashPattern([1.5, 1.5])
+            border.setCapStyle(Qt.PenCapStyle.FlatCap)
+        painter.setPen(border)
         painter.setBrush(QColor(_WHITE))
         painter.drawPolygon(corners)
-        painter.setBrush(QColor(_PURPLE))
-        painter.drawPolygon(QPolygonF([center + (p - center) * 0.48 for p in corners]))
+        painter.setPen(_pen(_PURPLE, 2))
+        if self.tags_aligned:
+            painter.setBrush(QColor(_PURPLE))
+            painter.drawPolygon(QPolygonF([center + (p - center) * 0.48 for p in corners]))
         painter.drawLine(center + dx, center + dx * 1.5)
         hit = QRectF(center.x() - 11, center.y() - 11, 22, 22)
         self._tag_hits[tag.tag_id] = [hit]
