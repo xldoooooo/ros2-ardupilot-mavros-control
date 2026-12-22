@@ -4,26 +4,28 @@ from __future__ import annotations
 
 import math
 
-from PySide6.QtCore import QSignalBlocker, QSize, Qt, Signal
+from PySide6.QtCore import QSettings, QSignalBlocker, QSize, Qt, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QButtonGroup,
-    QCheckBox,
     QComboBox,
     QFrame,
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QMenu,
     QPushButton,
     QSizePolicy,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
     QWidget,
+    QWidgetAction,
 )
 
 from ..models import VehicleSnapshot
 from ..waypoint_io import Waypoint
+from .preview_scene import PREVIEW_DOMAINS, PreviewScene, task_attitude
 from .preview_tags import PreviewTags
 from .route_canvas import RouteCanvas
 from .theme import CONTROL_HEIGHT
@@ -66,54 +68,133 @@ class RoutePreview(QFrame):
         layout.setSpacing(4)
         header = QHBoxLayout()
         header.setSpacing(3)
-        title = QLabel("航线预览")
-        title.setObjectName("cardTitle")
-        header.addWidget(title)
-        header.addStretch()
-        self.tag_layer = QCheckBox("地面 Tag")
-        self.tag_layer.setToolTip("只读飞机标记表 · 仅在水平参考可核对时叠加，Z 为示意高度")
-        header.addWidget(self.tag_layer)
-        header.addStretch()
+        self._scene = PreviewScene()
+        self._settings = QSettings("ros2-ardupilot-ground-station", "preview-v5")
         self.canvas = RouteCanvas()
+        self.title = QLabel("航线预览")
+        self.title.setObjectName("cardTitle")
+        header.addWidget(self.title)
+        header.addStretch()
         self.view_group = QButtonGroup(self)
-        for mode in ("3D", "俯视", "高度剖面"):
+        for mode in ("3D", "俯视"):
             button = self._button(mode)
             button.setProperty("viewTab", True)
             button.setCheckable(True)
             button.setChecked(mode == "3D")
-            button.setToolTip(f"切换至{mode}，再次点击复位")
-            button.setAccessibleName(f"航线{mode}视图与复位")
+            button.setToolTip(f"切换至{mode}，保留上次视角")
+            button.setAccessibleName(f"航线{mode}视图")
             self.view_group.addButton(button)
             header.addWidget(button)
         self.view_group.buttonClicked.connect(lambda button: self._set_view(button.text()))
+        self.fit_button = self._button("全航线")
+        self.fit_button.setToolTip("适配全航线 · 保持当前观察方向")
+        self.fit_button.setAccessibleName("适配全航线")
+        self.fit_button.clicked.connect(self.canvas.fit_route)
+        header.addWidget(self.fit_button)
+        self.more_button = self._button("更多 ▾")
+        self.more_button.setAccessibleName("更多预览选项")
+        self.more_button.setToolTip("视角、图层、标记表与操作说明")
+        self.menu = self._build_menu()
+        self.more_button.clicked.connect(self._show_menu)
+        header.addWidget(self.more_button)
         layout.addLayout(header)
         layout.addWidget(self.canvas, 1)
-        footer = QHBoxLayout()
-        footer.setSpacing(4)
-        self.summary = self._label()
         self.manual_coords = self._label()
-        self.manual_coords.hide()
-        layout.addWidget(self.manual_coords)
-        self.reset_button = self._button("复位")
-        self.reset_button.setToolTip("恢复当前视角的默认方向、中心和缩放")
-        self.reset_button.setAccessibleName("复位航线预览")
-        self.reset_button.clicked.connect(lambda: self._set_view(self.canvas.mode))
-        self.details_button = self._button("详情 ▸")
-        self.details_button.setProperty("viewTab", True)
-        self.details_button.setCheckable(True)
-        self.details_button.setAccessibleName("预览图例与只读标记表")
-        footer.addWidget(self.summary, 1)
-        footer.addWidget(self.reset_button)
-        footer.addWidget(self.details_button)
-        layout.addLayout(footer)
+        self.summary = self._label()
+        for label in (self.manual_coords, self.summary):
+            label.hide()
+            layout.addWidget(label)
         self.details = self._build_details()
         layout.addWidget(self.details)
         self.details.hide()
-        self.details_button.toggled.connect(self._toggle_details)
+        self.details_action.toggled.connect(self._toggle_details)
         self.tag_layer.toggled.connect(self._refresh_text)
         self.canvas.point_clicked.connect(self._pick_point)
         self.canvas.tag_clicked.connect(self._pick_tag)
         self._refresh_tags()
+        self._update_controls()
+
+    def _build_menu(self) -> QMenu:
+        """把低频操作放在同一处。图层偏好独立于飞机自动连接设置。"""
+        menu = QMenu(self)
+        self.locate_action = menu.addAction("定位飞机")
+        self.locate_action.triggered.connect(self.canvas.locate_vehicle)
+        self.follow_action = menu.addAction("跟随飞机")
+        self.follow_action.setCheckable(True)
+        self.follow_action.toggled.connect(self.canvas.set_follow)
+        self.canvas.follow_changed.connect(self._on_follow_changed)
+        self.reset_action = menu.addAction("复位视角")
+        self.reset_action.triggered.connect(self.canvas.reset_view)
+        self.profile_action = menu.addAction("高度剖面")
+        self.profile_action.setCheckable(True)
+        self.profile_action.triggered.connect(
+            lambda checked: self._set_view("高度剖面" if checked else "3D")
+        )
+        menu.addSeparator()
+        self.layer_menu = menu.addMenu("图层")
+        self.layer_actions = {}
+        for key, label in (
+            ("grid", "地面网格"), ("plan", "计划连线"), ("history", "实测航迹"),
+            ("avoidance", "避障执行路径"), ("obstacles", "仿真障碍物"),
+            ("tags", "地面 Tag"), ("cloud", "感知点云"),
+        ):
+            action = self.layer_menu.addAction(label)
+            action.setCheckable(True)
+            enabled = self._settings.value(f"layers/{key}", self.canvas.layers.get(key, False), type=bool)
+            action.setChecked(enabled)
+            if key != "tags":
+                self.canvas.set_layer(key, enabled)
+            action.toggled.connect(lambda value, name=key: self._set_layer(name, value))
+            self.layer_actions[key] = action
+        self.tag_layer = self.layer_actions["tags"]
+        self.details_action = menu.addAction("图例与只读标记表")
+        self.details_action.setCheckable(True)
+        help_menu = menu.addMenu("操作说明")
+        instructions = QLabel(
+            "左键拖动    旋转 3D 视角\n"
+            "中键或 Shift + 左键    平移并退出跟随\n"
+            "滚轮    以指针为中心缩放\n"
+            "右键上下拖动    缩放\n"
+            "单击航点    在表格中选中\n"
+            "双击航点或地面    设置旋转中心\n"
+            "全航线    按当前角度查看所有航点"
+        )
+        instructions.setMargin(10)
+        help_action = QWidgetAction(help_menu)
+        help_action.setDefaultWidget(instructions)
+        help_menu.addAction(help_action)
+        return menu
+
+    def _show_menu(self) -> None:
+        pos = self.more_button.rect().bottomRight()
+        pos.setX(pos.x() - self.menu.sizeHint().width() + 1)
+        self.menu.popup(self.more_button.mapToGlobal(pos))
+
+    def _set_layer(self, key: str, enabled: bool) -> None:
+        if key != "tags":
+            self.canvas.set_layer(key, enabled)
+        self._settings.setValue(f"layers/{key}", enabled)
+
+    def _on_follow_changed(self, following: bool) -> None:
+        with QSignalBlocker(self.follow_action):
+            self.follow_action.setChecked(following)
+        self._update_title()
+
+    def _update_title(self) -> None:
+        if self.canvas.mode == "高度剖面":
+            name = "高度剖面"
+        elif self.canvas.following:
+            name = "跟随飞机"
+        else:
+            name = "航线预览"
+        self.title.setText(name)
+
+    def _update_controls(self) -> None:
+        world = self.canvas.mode != "高度剖面"
+        can_locate = world and self.canvas.pose is not None
+        self.locate_action.setEnabled(can_locate)
+        self.follow_action.setEnabled(can_locate or self.canvas.following)
+        self.fit_button.setEnabled(bool(self.canvas.points))
 
     @staticmethod
     def _label() -> QLabel:
@@ -138,9 +219,16 @@ class RoutePreview(QFrame):
         layout.setSpacing(4)
         self.legend = self._label()
         self.legend.setObjectName("mutedLabel")
-        self.legend.setText("○ 航点  ◇ 校准  虚线 计划  绿线 实测  绿点 完成  蓝点 目标")
-        self.details_button.setToolTip(self.legend.text())
+        self.legend.setText(
+            "蓝虚线 计划  ·  橙线 避障执行路径  ·  绿线 实测  ·  橙色机头\n"
+            "○ 航点  ·  ◇ 校准  ·  绿点 完成  ·  蓝点 目标  ·  紫色 Tag  ·  灰柱 仿真障碍"
+        )
+        self.details_action.setToolTip(self.legend.text())
         layout.addWidget(self.legend)
+        self.scene_status = self._label()
+        self.scene_status.setObjectName("mutedLabel")
+        self.scene_status.hide()
+        layout.addWidget(self.scene_status)
         strip = QHBoxLayout()
         strip.setSpacing(4)
         strip.addWidget(QLabel("标记表 · 只读"))
@@ -155,6 +243,9 @@ class RoutePreview(QFrame):
         self.reload_button.setAccessibleName("重新读取飞机上的标记表")
         self.reload_button.clicked.connect(self._reload)
         strip.addWidget(self.reload_button)
+        self.close_details = self._button("收起")
+        self.close_details.clicked.connect(lambda: self.details_action.setChecked(False))
+        strip.addWidget(self.close_details)
         layout.addLayout(strip)
         self.table = _TagTable(0, 6)
         self.table.setObjectName("routeTagTable")
@@ -185,15 +276,23 @@ class RoutePreview(QFrame):
 
     def _set_view(self, mode: str) -> None:
         if self._compact_details:
-            self.details_button.setChecked(False)
+            self.details_action.setChecked(False)
+        profile = mode == "高度剖面"
         self.canvas.set_view(mode)
+        self.view_group.setExclusive(False)
+        for button in self.view_group.buttons():
+            button.setChecked(button.text() == mode)
+        self.view_group.setExclusive(True)
+        self.profile_action.setChecked(profile)
+        self._update_title()
+        self._update_controls()
 
     def _arrange_details(self) -> None:
         """高度不足以并看时原位切到只读表，返回保留选点、相机和飞行状态。"""
         # 极矮的日志并排布局仅在「详情」提示中提供图例，保留表格、状态及返回入口。
         self.legend.setVisible(self.height() >= 250)
         height = self.details.minimumSizeHint().height() + 210
-        compact = self.details_button.isChecked() and self.height() < height
+        compact = self.details_action.isChecked() and self.height() < height
         if compact == self._compact_details:
             return
         self._compact_details = compact
@@ -214,7 +313,6 @@ class RoutePreview(QFrame):
         self._arrange_details()
 
     def _toggle_details(self, checked: bool) -> None:
-        self.details_button.setText("收起 ▴" if checked else "详情 ▸")
         # 保持切换时只有一块内容占位，避免短窗被 Qt 瞬时撑到两块的合计高度。
         if not checked:
             self.details.hide()
@@ -278,6 +376,7 @@ class RoutePreview(QFrame):
         if points == self.canvas.points:
             return
         self.canvas.set_route(points)
+        self._update_controls()
         previous_ids = self._links.keys()
         self._links = {}
         for i, point in enumerate(points):
@@ -354,6 +453,7 @@ class RoutePreview(QFrame):
             label += " · " + reason
         self.manual_coords.setText(coords)
         self.manual_coords.setVisible(self._manual and not self._compact_details and bool(coords))
+        self.summary.setVisible(tag_id is not None or (overlay and bool(reason)))
         self.summary.setText(label if len(label) <= 60 else label[:58] + "…")
         self.summary.setToolTip(label + "\n间距是航点与标记的平面几何距离，不代表定位误差。")
         basis = reason or "同任务 extnav XY · 地面 Z 仅示意"
@@ -384,6 +484,9 @@ class RoutePreview(QFrame):
         """只画当前连续会话的有效任务位姿；地图切换、失联和端点冲突断开轨迹。"""
         if self._closed:
             return
+        # 环境切换期间，界面模式可能比 ROS context 晚一帧更新。不能混画两个域。
+        if domain_id is not None and domain_id != PREVIEW_DOMAINS.get(connection_mode):
+            connection_mode = "none"
         table, reason = self.tags.table, self.tags.reason
         session = (connection_mode, domain_id, snapshot.navigation_frame, snapshot.navigation_map)
         if self._session != session:
@@ -400,8 +503,25 @@ class RoutePreview(QFrame):
                 and snapshot.task_yaw is not None
             ))
         )
-        self.canvas.set_pose(snapshot.task_pose if valid else None)
-        if self.tag_layer.isChecked() or self.details_button.isChecked():
+        attitude = task_attitude(snapshot) if valid else None
+        if attitude is not None:
+            roll, pitch, yaw = attitude
+            self.canvas.set_pose((*snapshot.task_pose[:3], yaw), roll, pitch)
+        else:
+            self.canvas.set_pose(None)
+        frame = self._scene.refresh(
+            snapshot, connection_mode, domain_id, cloud=self.layer_actions["cloud"].isChecked(),
+        )
+        self.canvas.set_scene(frame)
+        if frame.reason != self.scene_status.text():
+            self.title.setToolTip(frame.reason)
+            self.more_button.setText("更多 ! ▾" if frame.reason else "更多 ▾")
+            self.more_button.setToolTip(frame.reason or "视角、图层、标记表与操作说明")
+            self.scene_status.setText(frame.reason)
+            self.scene_status.setVisible(bool(frame.reason))
+            self._arrange_details()
+        self._update_controls()
+        if self.tag_layer.isChecked() or self.details_action.isChecked():
             self.tags.refresh(snapshot, connection_mode, domain_id)
         elif reason != "未读取":
             self.tags.close()
@@ -414,4 +534,5 @@ class RoutePreview(QFrame):
     def shutdown(self) -> None:
         """仅释放本地只读客户端，不影响独立校准服务或正在执行的校准。"""
         self._closed = True
+        self._scene.close()
         self.tags.close()

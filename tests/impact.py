@@ -10,6 +10,8 @@ GROUND = ("runtime", "flight", "waypoints", "upstream", "ui")
 # 面板和主窗口行为只验证实际界面调用链，不附带原生控制/媒体传输套件。
 WAYPOINT_GUI = (
     "tests/waypoints/test_route_preview.py",
+    "tests/waypoints/test_preview_scene.py",
+    "tests/waypoints/test_world_canvas.py",
     "tests/waypoints/test_waypoint_panel.py",
     "tests/waypoints/test_waypoints_gui.py",
     "tests/waypoints/test_avoidance_gui.py",
@@ -115,6 +117,9 @@ RULES = {
     "ground_station_core/qt_ui/route_table.py": ("waypoint-gui",),
     "ground_station_core/qt_ui/route_workspace.py": ("waypoint-gui",),
     "ground_station_core/qt_ui/preview_tags.py": ("waypoint-gui",),
+    "ground_station_core/qt_ui/preview_scene.py": ("waypoint-gui",),
+    "ground_station_core/qt_ui/world_camera.py": ("waypoint-gui",),
+    "ground_station_core/qt_ui/world_layers.py": ("waypoint-gui",),
     "ground_station_core/qt_ui/route_canvas.py": ("waypoint-gui",),
     "ground_station_core/qt_ui/route_preview.py": ("waypoint-gui",),
     "ground_station_core/qt_ui/upstream_panel.py": ("ground-gui",),

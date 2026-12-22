@@ -64,7 +64,7 @@ class _BlockingSupervisor(_TrackingSupervisor):
 
 
 class _SimulationSupervisor(_TrackingSupervisor):
-    """验证仿真依赖并行检查及四个受管进程的启动顺序。"""
+    """验证仿真依赖并行检查及各受管进程的启动顺序。"""
 
     def __init__(self) -> None:
         super().__init__()
@@ -375,10 +375,11 @@ def test_same_gui_switches_from_simulation_domain_to_hardware_domain() -> None:
 
 
 @pytest.mark.parametrize("prebuilt_sitl", [True, False])
+@pytest.mark.parametrize("use_rviz", [True, False], ids=["legacy", "v5"])
 def test_simulation_parallelizes_safe_startup_and_uses_sim_only_fast_param_check(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, prebuilt_sitl: bool
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, prebuilt_sitl: bool, use_rviz: bool
 ) -> None:
-    """安全并行且仅仿真快查参数；有二进制才跳过 ArduPilot 构建。"""
+    """两版使用相同的仿真启动门控，仅旧版启动并验证外部预览。"""
     sim_vehicle = tmp_path / "sim_vehicle.py"
     sim_vehicle.touch()
     if prebuilt_sitl:
@@ -407,18 +408,14 @@ def test_simulation_parallelizes_safe_startup_and_uses_sim_only_fast_param_check
     ros = _SimulationRos(events)
     supervisor = _SimulationSupervisor()
     initializer = EnvironmentInitializer(
-        ros, supervisor=supervisor, event_log=events
+        ros, supervisor=supervisor, event_log=events, use_rviz=use_rviz
     )
     stable_calls: list[tuple[str, float]] = []
 
     def wait_tcp(_host, _port, _timeout, _process) -> bool:
-        """SITL 端口等待开始前 RViz 必须已经启动。"""
+        """只有旧版会在等待 SITL 端口前启动 RViz。"""
+        assert supervisor.sequence == (["start:sitl", "start:rviz"] if use_rviz else ["start:sitl"])
         supervisor.sequence.append("wait:sitl-tcp")
-        assert supervisor.sequence[:3] == [
-            "start:sitl",
-            "start:rviz",
-            "wait:sitl-tcp",
-        ]
         return True
 
     initializer._wait_tcp = wait_tcp
@@ -434,9 +431,15 @@ def test_simulation_parallelizes_safe_startup_and_uses_sim_only_fast_param_check
         success=True, message="ok"
     )
 
-    result = initializer._simulation_workflow(lambda *_args: None, avoidance_demo=False)
+    messages = []
+    # 启动规划服务的具体命令另测；此处确认两版都保留默认避障演示。
+    initializer._start_simulation_avoidance_demo = lambda _status: True
+    result = initializer._simulation_workflow(lambda _level, text: messages.append(text))
 
     assert "仿真闭环初始化完成" in result
+    assert "避障演示已就绪" in result
+    assert ("RViz" in result) is use_rviz
+    assert any("RViz" in text for text in messages) is use_rviz
     assert sorted(supervisor.packages) == [
         "guided_interfaces",
         "guided_sim",
@@ -444,24 +447,46 @@ def test_simulation_parallelizes_safe_startup_and_uses_sim_only_fast_param_check
         "onboard_control",
     ]
     assert supervisor.mavproxy_probes == 1
-    assert [name for name, _command in supervisor.start_calls] == [
-        "sitl",
-        "rviz",
-        "mavros_sim",
-        "onboard_control",
-    ]
+    expected_processes = ["sitl", "mavros_sim", "onboard_control"]
+    if use_rviz:
+        expected_processes.insert(1, "rviz")
+    assert [name for name, _command in supervisor.start_calls] == expected_processes
     onboard_command = dict(supervisor.start_calls)["onboard_control"]
     sitl_command = dict(supervisor.start_calls)["sitl"]
-    rviz_command = dict(supervisor.start_calls)["rviz"]
     assert ("--no-rebuild" in sitl_command) is prebuilt_sitl
     sitl_environment = supervisor.start_kwargs["sitl"]["extra_environment"]
     assert sitl_environment["PATH"].split(os.pathsep)[0] == str(mavproxy.parent)
     assert "fcu_parameter_check_initial_delay_seconds:=2.0" in onboard_command
     assert str(PROJECT_ROOT / 'config/aircraft/simulation/control.yaml') in onboard_command
-    assert rviz_command[:4] == ("nice", "-n", "5", "ros2")
-    assert "pose_topic:=/mavros/local_position/pose" in rviz_command
-    assert stable_calls == [("mavros_sim", 1.0), ("rviz", 0.2)]
+    if use_rviz:
+        rviz_command = dict(supervisor.start_calls)["rviz"]
+        assert rviz_command[:4] == ("nice", "-n", "5", "ros2")
+        assert "pose_topic:=/mavros/local_position/pose" in rviz_command
+        assert stable_calls == [("mavros_sim", 1.0), ("rviz", 0.2)]
+    else:
+        assert stable_calls == [("mavros_sim", 1.0)]
     assert ("set_rates", None) in ros.calls
+    assert all(name != "set_gp_origin" for name, _argument in ros.calls)
+
+
+def test_native_preview_never_starts_or_recovers_an_external_window() -> None:
+    """即使收到旧版重连预览参数，内置预览也不探测、终止或重启外部窗口。"""
+    events = EventLog()
+    ros = _FullConnectionRos(events)
+    ros._snapshot = replace(ros._snapshot, on_ground=True)
+    ros.control_enabled = ros.remote_logs_enabled = True
+    supervisor = _PreviewSupervisor()
+    supervisor.records["rviz_hardware_preview"] = SimpleNamespace(running=True)
+    initializer = EnvironmentInitializer(ros, supervisor, events, use_rviz=False)
+
+    initializer.ensure_waypoint_preview("simulation")
+    initializer.ensure_waypoint_preview("hardware")
+    initializer.restart_hardware_preview()
+    origin = (31.0, 121.0, 10.0)
+    initializer._hardware_maintenance_workflow(origin, restart_preview=True)
+    assert ros.calls == [("set_rates", None), ("set_gp_origin", origin)]
+    assert supervisor.run_calls == supervisor.terminate_calls == 0
+    assert not supervisor.start_calls and not supervisor.named_terminate_calls
 
 
 def test_waypoint_preview_reuses_simulation_rviz_without_second_window() -> None:

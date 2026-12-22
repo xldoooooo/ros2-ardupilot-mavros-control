@@ -218,7 +218,6 @@ class WaypointPanel(QWidget):
     # 参数依次为航点、飞行策略、命令生成方式和跟踪控制方式。
     send_requested = Signal(object, object, object, object)
     clear_requested = Signal()
-    preview_requested = Signal()
     import_file_requested = Signal()
     export_file_requested = Signal()
     files_dropped = Signal(object)
@@ -240,7 +239,6 @@ class WaypointPanel(QWidget):
         self._configuration_enabled = False
         self._locked_configuration = False
         self._current_pose: tuple[float, float, float, float] | None = None
-        self._preview_enabled = False
         self._progress_tracking = False
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -421,19 +419,6 @@ class WaypointPanel(QWidget):
             button.setProperty("compact", True)
             controls.addWidget(button)
         controls.addStretch(1)
-        self.preview_button = self._button(
-            "RViz", "neutral", "previewWaypointButton"
-        )
-        self.preview_button.setProperty("compact", True)
-        self.preview_button.setToolTip(
-            "在 RViz 中显示当前航点、航点间直线和无人机实时位姿"
-        )
-        self.preview_button.setProperty(
-            "baseToolTip", self.preview_button.toolTip()
-        )
-        self.preview_button.setAccessibleName("在 RViz 中预览航点")
-        self.preview_button.clicked.connect(self.preview_requested)
-        controls.addWidget(self.preview_button)
         self.import_button = self._button(
             "导入 CSV", "neutral", "importWaypointButton"
         )
@@ -973,29 +958,20 @@ class WaypointPanel(QWidget):
             self._editing_enabled and valid and row < len(self._waypoints) - 1
         )
         self.clear_button.setEnabled(self._editing_enabled and bool(self._waypoints))
-        self.preview_button.setEnabled(
-            self._preview_enabled and bool(self._waypoints)
-        )
         self.import_button.setEnabled(self._editing_enabled)
         self.export_button.setEnabled(bool(self._waypoints))
         if not self._waypoints:
-            self.preview_button.setToolTip("请先添加或导入至少一个航点")
             self.export_button.setToolTip("请先添加或导入至少一个航点")
         else:
             self.export_button.setToolTip(
                 str(self.export_button.property("baseToolTip") or "")
             )
-            if self._preview_enabled or self._editing_enabled:
-                self.preview_button.setToolTip(
-                    str(self.preview_button.property("baseToolTip") or "")
-                )
 
     def apply_availability(self, state: UiAvailability, *, inspection_locked: bool = False) -> None:
         """仅在已启动仿真/实机会话时可编辑；上传仍受完整飞行门控。"""
         self._inspection_locked = inspection_locked
         self._editing_enabled = state.waypoint_edit
         self._configuration_enabled = state.waypoint_configuration
-        self._preview_enabled = state.waypoint_preview
         for control in (
             self.x_input,
             self.y_input,
@@ -1064,13 +1040,6 @@ class WaypointPanel(QWidget):
             )
             for combo in method_combos:
                 combo.setToolTip(configuration_tip)
-        if not self._waypoints:
-            preview_tip = "请先添加或导入至少一个航点"
-        elif state.waypoint_preview:
-            preview_tip = str(self.preview_button.property("baseToolTip") or "")
-        else:
-            preview_tip = state.flight_reason or "需先启动仿真或连接机载服务"
-        self.preview_button.setToolTip(preview_tip)
         self._apply_strategy_constraints()
         self._update_local_controls()
 
@@ -1089,6 +1058,15 @@ class WaypointPanel(QWidget):
         self._progress_tracking = False
         self.progress_failure = message or "航点任务失败"
         self.progress.setFormat("提交被拒绝" if "拒绝" in message else "任务未完成")
+
+    def clear_resolved_wait(self, snapshot: VehicleSnapshot) -> str:
+        """机载恢复执行只更新状态，不一定另发 RUNNING 回执。旧等待信息仍可在日志中查到。"""
+        if (self._progress_tracking and not self._progress_completed
+                and self._result_message.startswith("避障制动等待：")
+                and snapshot.avoidance_state == 2 and self.matches_task(snapshot)):
+            previous, self._result_message = self._result_message, ""
+            return previous
+        return ""
 
     def update_progress(self, snapshot: VehicleSnapshot) -> None:
         """把机载 1-based 当前目标索引换算为实际已完成航点格数。"""
@@ -1120,12 +1098,15 @@ class WaypointPanel(QWidget):
         if self.selected_strategy() is WaypointFlightStrategy.LINE_FOLLOW:
             reason = snapshot.strategy_error(WaypointFlightStrategy.LINE_FOLLOW)
             details.append(reason or snapshot.line_follow_detail or "巡线已支持，无可靠黑线参考时按直线飞行")
-        elif WaypointFlightStrategy.from_value(snapshot.flight_strategy).requires_avoidance:
-            state = {0: "未启用", 1: "等待可行路线", 2: "执行中", 3: "制动", 4: "超时降落"}
+        elif (WaypointFlightStrategy.from_value(snapshot.flight_strategy).requires_avoidance
+              and (snapshot.active_mode is FlightMode.WAYPOINT or snapshot.avoidance_state
+                   or snapshot.avoidance_detail)):
+            # 正常到点后避障回到空闲，不能把“未启用”拼到完成回执前面。
+            state = {0: "避障未启用", 1: "等待可行路线", 2: "避障执行中", 3: "避障制动", 4: "避障超时降落"}
             detail = state.get(snapshot.avoidance_state, "未知状态")
             if snapshot.avoidance_state in (1, 3):
                 detail += f"（剩余 {snapshot.avoidance_wait_remaining_seconds:.1f} s）"
-            details.append(detail + "：" + snapshot.avoidance_detail)
+            details.append("：".join(filter(None, (detail, snapshot.avoidance_detail))))
         # 任务失败后普通直线模式也保留可靠结果，不能被下一帧遥测隐藏。
         if self._result_message:
             details.append(self._result_message)

@@ -13,6 +13,7 @@ import math
 import pytest
 import time
 from concurrent.futures import Future
+from functools import partial
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -92,7 +93,7 @@ def test_environment_session_gates_start_buttons_and_waypoint_widgets() -> None:
         assert not window.waypoints.add_button.isEnabled()
         assert not window.waypoints.import_button.isEnabled()
         assert not window.waypoints.export_button.isEnabled()
-        assert not window.waypoints.preview_button.isEnabled()
+        assert not window.preview.fit_button.isEnabled()
         assert not window.waypoints.send_button.isEnabled()
         assert not window.waypoints.table.isEnabled()
 
@@ -110,7 +111,7 @@ def test_environment_session_gates_start_buttons_and_waypoint_widgets() -> None:
         assert window.waypoints.add_button.isEnabled()
         assert window.waypoints.import_button.isEnabled()
         assert not window.waypoints.export_button.isEnabled()
-        assert not window.waypoints.preview_button.isEnabled()
+        assert not window.preview.fit_button.isEnabled()
         assert not window.waypoints.send_button.isEnabled()
     finally:
         _close_window(window)
@@ -413,10 +414,16 @@ def test_unverified_generator_controller_pair_requires_explicit_confirmation() -
         _close_window(window)
 
 
-def test_waypoint_preview_button_publishes_snapshot_and_tracks_later_edits() -> None:
-    """预览点击只发布可视化，随后编辑/清空会替换 RViz 中的旧快照。"""
+def test_legacy_waypoint_preview_button_publishes_snapshot_and_tracks_later_edits(tmp_path) -> None:
+    """旧版预览点击只发布可视化，随后编辑/清空会替换 RViz 中的旧快照。"""
+    from ground_station_core.qt_ui.legacy.main_window import (
+        GroundStationWindow as LegacyWindow,
+    )
+
     environment = _FakeEnvironment()
-    window, ros = _window(_operational_snapshot(armed=False), environment=environment)
+    legacy = partial(LegacyWindow, startup_preferences_path=tmp_path / "startup.json")
+    with patch("tests.support.qt.GroundStationWindow", legacy):
+        window, ros = _window(_operational_snapshot(armed=False), environment=environment)
     try:
         window._environment_active = True
         window._connection_mode = "simulation"
@@ -471,7 +478,8 @@ def test_waypoint_cells_update_immediately_and_refresh_active_preview() -> None:
         panel = window.waypoints
         panel.replace_waypoints(original, "测试")
         window._refresh()
-        panel.preview_button.click()
+        assert not hasattr(panel, "preview_button")
+        assert window.preview.canvas.points == panel.waypoints
         assert not panel.table.item(1, 0).flags() & Qt.ItemFlag.ItemIsEditable
 
         # 打开再退出未修改的单元格，不能把采点/导入的原始精度截断。
@@ -484,7 +492,7 @@ def test_waypoint_cells_update_immediately_and_refresh_active_preview() -> None:
         QTest.keyClick(editor, Qt.Key.Key_Return)
         _application().processEvents()
         assert panel.waypoints == tuple(Waypoint(*point) for point in original)
-        assert len(ros.calls) == 1
+        assert not ros.calls
 
         for column, text in ((1, "-12.34"), (2, "23.45"), (3, "-0.75"), (4, "-45.6")):
             item = panel.table.item(1, column)
@@ -512,7 +520,7 @@ def test_waypoint_cells_update_immediately_and_refresh_active_preview() -> None:
             assert math.isclose(panel.waypoints[1][column - 1], value)
             assert panel.waypoints[0] == Waypoint(*original[0])
             assert panel.waypoints[2] == Waypoint(*original[2])
-            assert ros.calls[-1] == ("waypoint_preview", panel.waypoints)
+            assert window.preview.canvas.points == panel.waypoints
             assert editor.lineEdit().text() == text
             window._refresh()
             assert editor.hasFocus()
@@ -521,13 +529,13 @@ def test_waypoint_cells_update_immediately_and_refresh_active_preview() -> None:
             _application().processEvents()
             assert item.text() == (f"{float(text):+.1f}" if column == 4 else f"{float(text):+.2f}")
 
-        assert environment.preview_modes == ["simulation"]
-        assert not any(call[0] == "waypoints" for call in ros.calls)
+        assert not environment.preview_modes
+        assert not any(call[0] in ("waypoints", "waypoint_preview") for call in ros.calls)
         edited = panel.waypoints
         panel.table.selectRow(1)
         panel.up_button.click()
         assert panel.waypoints == (edited[1], edited[0], edited[2])
-        assert ros.calls[-1] == ("waypoint_preview", panel.waypoints)
+        assert window.preview.canvas.points == panel.waypoints
 
         window._waypoint_running = True
         window._refresh()
@@ -557,13 +565,13 @@ def test_waypoint_editor_actions_units_and_strategy_popup_remain_usable() -> Non
         panel.add_button.click()
         assert len(panel.waypoints) == 2
         for button in (panel.add_button, panel.up_button, panel.down_button,
-                       panel.remove_button, panel.clear_button, panel.preview_button,
+                       panel.remove_button, panel.clear_button,
                        panel.import_button, panel.export_button, panel.send_button):
             assert button.isVisible() and not button.visibleRegion().isEmpty()
             assert button.text() or not button.icon().isNull()
             assert button.text() or button.accessibleName()
         assert "删除" in panel.remove_button.accessibleName()
-        assert "RViz" in panel.preview_button.toolTip()
+        assert window.preview.fit_button.isEnabled()
         assert "CSV" in panel.import_button.toolTip()
         assert "CSV" in panel.export_button.toolTip()
         assert not panel.parentWidget().isWindow()
@@ -607,7 +615,7 @@ def test_waypoint_editor_actions_units_and_strategy_popup_remain_usable() -> Non
         assert not panel.add_button.isEnabled()
         assert not panel.import_button.isEnabled()
         assert panel.export_button.isEnabled()
-        assert panel.preview_button.isEnabled()
+        assert window.preview.fit_button.isEnabled()
         assert not panel.strategy_combo.isEnabled()
         assert all(
             not control.isEnabled()
@@ -752,7 +760,7 @@ def test_waypoint_export_button_saves_only_current_gui_list_as_csv(
             "index,x,y,z,yaw,is_inspection,is_calibration,calibration_tag_id,continue_window",
             "1,1.25,-2.5,3,90,false,false,0,false",
         ]
-        assert not any(call[0] == "waypoints" for call in ros.calls)
+        assert not any(call[0] in ("waypoints", "waypoint_preview") for call in ros.calls)
         assert any(
             event.source == "waypoint-export" and event.level is LogLevel.INFO
             for event in window.event_log.snapshot()
@@ -1299,5 +1307,45 @@ def test_conflict_stops_pose_capture_and_calibration_history_does_not_move() -> 
         assert len(panel.waypoints) == 1
         window._refresh()
         assert "最近校准" in panel.status_label.text() and "#3" not in panel.status_label.text()
+    finally:
+        _close_window(window)
+
+
+def test_avoidance_execution_supersedes_wait_only_for_its_own_active_task() -> None:
+    """SITL 中收到等待回执后，机载可能只用状态报恢复，不能用它抹去其他任务或告警。"""
+    window, ros = _window(_operational_snapshot(armed=True))
+    try:
+        window._connection_mode = "simulation"
+        window._environment_active = True
+        panel = window.waypoints
+        panel.replace_waypoints(((3., 0., 1.3, 0.),), "测试")
+        window._refresh()
+        ticket = window._send_waypoints(panel.waypoints)
+        wait = "避障制动等待：等待当前航点的新鲜规划/通道结果"
+        ros.results.append(CommandResult(1, ticket, "waypoints", True, wait, False))
+        executing = replace(ros.current_snapshot, active_mode=FlightMode.WAYPOINT,
+                            active_command_sequence=ticket, waypoint_count=1, waypoint_index=1,
+                            flight_strategy=1, avoidance_state=2, avoidance_detail="参考有效")
+        ros.current_snapshot = replace(executing, active_command_sequence=ticket + 1)
+        window._refresh()
+        assert wait in panel.status_label.text()
+        ros.current_snapshot = replace(executing, avoidance_state=3, avoidance_detail="制动")
+        window._refresh()
+        assert window.activity_banner.message_label.text() == wait
+        ros.current_snapshot = executing
+        window._refresh()
+        assert "执行中" in panel.status_label.text() and wait not in panel.status_label.text()
+        assert "等待结束" in window.activity_banner.message_label.text()
+        panel.set_result(wait, running=True)
+        window.activity_banner.set_message("其他告警", LogLevel.WARN)
+        window._refresh()
+        assert window.activity_banner.message_label.text() == "其他告警"
+        ros.results.append(CommandResult(2, ticket, "waypoints", False, "未能完成任务"))
+        window._refresh()
+        assert "未能完成任务" in panel.status_label.text()
+        panel.set_result("航点任务完成，机载端保持末航点", running=False)
+        panel.update_progress(replace(executing, active_mode=FlightMode.HOVER,
+                                      avoidance_state=0, avoidance_detail=""))
+        assert panel.status_label.text() == "航点任务完成，机载端保持末航点"
     finally:
         _close_window(window)

@@ -104,7 +104,7 @@ def test_returning_link_maintains_origin_only_after_disarm(tmp_path, auto_connec
     def maintain(origin, _status, done, *, restart_preview=False) -> bool:
         """第一轮维护失败，下一轮成功；两次均不触碰原环境。"""
         maintenance_attempts.append(origin)
-        assert restart_preview
+        assert not restart_preview  # V5 恢复会话时也不重启外部预览。
         done(len(maintenance_attempts) > 1, "维护完成" if len(maintenance_attempts) > 1 else "稍后重试")
         return True
 
@@ -121,7 +121,6 @@ def test_returning_link_maintains_origin_only_after_disarm(tmp_path, auto_connec
         window._refresh()
         assert window._auto_reconnect_required
         environment.last_origin = None
-        window._waypoint_preview_active = True
         ros.current_snapshot = replace(
             ros.current_snapshot, onboard_available=True, armed=True,
             active_mode=FlightMode.HOVER, controller_active=True,
@@ -141,7 +140,7 @@ def test_returning_link_maintains_origin_only_after_disarm(tmp_path, auto_connec
         window._auto_connect_hardware()
         assert maintenance_attempts == [window.operations.origin()]
         assert window._environment_active and window._connection_mode == "hardware"
-        assert window._waypoint_preview_active and window._auto_reconnect_required
+        assert window._auto_reconnect_required
         assert not window.operations.takeoff_button.isEnabled()
         window._auto_connect_next_attempt = 0
         window._auto_connect_hardware()

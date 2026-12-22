@@ -1300,7 +1300,7 @@ class OperationsPanel(QWidget):
 
         if state.start_environment:
             self.simulation_button.setToolTip(
-                "启动本机 SITL、MAVROS、机载节点与 RViz；使用 SITL 自身 Home"
+                "启动本机 SITL、MAVROS、仿真机载节点和避障演示，使用 SITL 自身 Home"
             )
             self.hardware_button.setToolTip(
                 "连接远端机载服务：申请控制租约、配置消息频率并写入飞控原点"
@@ -1357,7 +1357,7 @@ class OperationsPanel(QWidget):
 
         if state.stop_simulation:
             self.stop_simulation_button.setToolTip(
-                "释放控制权并结束本项目启动的本地 SITL/MAVROS/机载/RViz 进程"
+                "释放控制权并结束本项目启动的本地 SITL、MAVROS、仿真机载及避障进程"
             )
         else:
             self.stop_simulation_button.setToolTip(

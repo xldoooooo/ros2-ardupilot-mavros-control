@@ -3,7 +3,7 @@
 
 ## 桌面与构建依赖
 
-按 [ROS 2 Jazzy 安装说明](https://docs.ros.org/en/jazzy/Installation/Ubuntu-Install-Debs.html)配置软件源。安装系统依赖：
+按 [ROS 2 Jazzy 安装说明](https://docs.ros.org/en/jazzy/Installation/Ubuntu-Install-Debs.html)配置软件源。下列命令适用于两版共存。只运行 V5 时，可将 `ros-jazzy-desktop` 替换为 `ros-jazzy-ros-base ros-jazzy-cv-bridge ros-jazzy-image-transport`，其余依赖保持不变。
 
 ```bash
 sudo apt update
@@ -28,6 +28,8 @@ test -s /usr/share/GeographicLib/geoids/egm96-5.pgm \
 bash scripts/ground/setup_ground_station.sh
 ```
 
+只运行 V5 时，使用 `bash scripts/ground/setup_ground_station.sh --ui v5`，然后从新版菜单或 `./scripts/ground/start_ground_v5.sh` 启动。此选项跳过 RViz2 和 robot_state_publisher 的依赖检查，不改变默认启动版本和登录自启。要恢复旧版可视化，安装 `ros-jazzy-rviz2`、`ros-jazzy-robot-state-publisher` 后重新执行无参数安装命令。
+
 安装脚本创建 `.venv`、原生构建基础 ROS 包、执行包级测试并安装桌面菜单入口。`correction_native` 使用 Ubuntu 的 `python3-opencv` 和匹配的开发头文件与动态库。`requirements-gui.txt` 限定 MAVProxy 版本，避免其 PyPI OpenCV 依赖覆盖系统绑定。
 
 GitHub 直连不可用时，可在与远端核对过 `main` 的开发机用 `git bundle create project.bundle main` 生成源码包，在目标用 `git clone -b main project.bundle <项目目录>` 安装，并把 `origin` 改回项目的 GitHub URL。构建仍在目标机执行。
@@ -44,4 +46,4 @@ GitHub 直连不可用时，可在与远端核对过 `main` 的开发机用 `git
 
 新机在独立验收时可在 `config/host.local.env` 设置 `UPSTREAM_WS_AUTO_CONNECT=0`，待明确上位机地址与设备编号后再启用；实机自动连接在地面站顶栏设置。现场配置和凭据使用本机文件，入口见[配置索引](../config/README.md)。
 
-确认主窗口实际打开、媒体服务可下载或解码测试样本，然后在地面站手动初始化本地仿真，检查 SITL、MAVROS、机载控制模拟节点和 RViz。自动化回归按[测试说明](../tests/README.md)构建及运行。实机与生产上位机联调单独验收。
+确认主窗口实际打开、媒体服务可下载或解码测试样本，然后在地面站手动初始化本地仿真，检查 SITL、MAVROS、机载控制模拟节点和避障演示。旧版检查独立 RViz2 窗口，V5 检查内嵌的[航线预览](ground-station-gui-validation.md#操作入口)。自动化回归按[测试说明](../tests/README.md)构建及运行。实机与生产上位机联调单独验收。

@@ -31,6 +31,7 @@ COLORS = {
     "success": "#08745f",
     "success_hover": "#1b5c44",
     "success_soft": "#e4f5f0",
+    "progress_fill": "#92d5c4",  # 深色计数须同时在进度条两侧可读。
     "warning": "#946200",
     "warning_soft": "#fff4d6",
     "danger": "#ad372d",
@@ -447,10 +448,8 @@ QPushButton#addTagButton {{
 QPushButton#addWaypointButton:hover,
 QPushButton#addCurrentWaypointButton:hover,
 QPushButton#addTagButton:hover {{ background: #edf3f7; }}
-QPushButton#previewWaypointButton,
 QPushButton#importWaypointButton,
 QPushButton#exportWaypointButton {{ background: white; }}
-QPushButton#previewWaypointButton:hover,
 QPushButton#importWaypointButton:hover,
 QPushButton#exportWaypointButton:hover {{ background: #edf3f7; }}
 QPushButton#addWaypointButton:disabled,
@@ -460,7 +459,6 @@ QPushButton#addTagButton:disabled {{
     background: #edf0f2;
     border-color: #dbe0e5;
 }}
-QPushButton#previewWaypointButton:disabled,
 QPushButton#importWaypointButton:disabled,
 QPushButton#exportWaypointButton:disabled {{
     color: {COLORS['disabled']};
@@ -582,7 +580,7 @@ QProgressBar {{
 }}
 QProgressBar::chunk {{ background: {COLORS['accent']}; border-radius: 2px; }}
 QProgressBar#waypointProgress::chunk {{
-    background: {COLORS['success']};
+    background: {COLORS['progress_fill']};
     border-radius: 2px;
 }}
 QTableWidget, QTextEdit {{

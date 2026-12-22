@@ -20,16 +20,17 @@ class DemoSupervisor:
         return SimpleNamespace(running=True, log_path=Path('/tmp/simulation-avoidance.log'))
 
 
-def initializer(domain=231, discovery='LOCALHOST'):
+def initializer(domain=231, discovery='LOCALHOST', *, use_rviz=True):
     events = EventLog()
     ros = SimpleNamespace(domain_id=domain, discovery_range=discovery, event_log=events,
                           snapshot=lambda: SimpleNamespace(avoidance_ready=True))
     supervisor = DemoSupervisor()
-    return EnvironmentInitializer(ros, supervisor, events), supervisor
+    return EnvironmentInitializer(ros, supervisor, events, use_rviz=use_rviz), supervisor
 
 
-def test_default_gui_simulation_includes_demo_and_tests_can_opt_out(monkeypatch):
-    env, _ = initializer()
+@pytest.mark.parametrize('use_rviz', [True, False], ids=['legacy', 'v5'])
+def test_default_gui_simulation_includes_demo_and_tests_can_opt_out(monkeypatch, use_rviz):
+    env, _ = initializer(use_rviz=use_rviz)
     choices = []
     monkeypatch.setattr(env, '_simulation_workflow', lambda status, *, avoidance_demo=True: choices.append(avoidance_demo))
     monkeypatch.setattr(env, '_start_workflow', lambda name, work, *args: work())
@@ -38,12 +39,13 @@ def test_default_gui_simulation_includes_demo_and_tests_can_opt_out(monkeypatch)
     assert choices == [True, False]
 
 
-def test_gui_demo_starts_real_planner_overlay_and_waits_for_authoritative_readiness(tmp_path, monkeypatch):
+@pytest.mark.parametrize('use_rviz', [True, False], ids=['legacy', 'v5'])
+def test_gui_demo_starts_real_planner_overlay_and_waits_for_authoritative_readiness(tmp_path, monkeypatch, use_rviz):
     setup = tmp_path / 'install/setup.bash'
     setup.parent.mkdir()
     setup.touch()
     monkeypatch.setenv('AVOIDANCE_WORKSPACE', str(tmp_path))
-    env, supervisor = initializer()
+    env, supervisor = initializer(use_rviz=use_rviz)
     checked = []
     monkeypatch.setattr(env, '_verify_ros_packages_parallel', lambda packages, setups: checked.append(packages))
     messages = []
@@ -51,11 +53,12 @@ def test_gui_demo_starts_real_planner_overlay_and_waits_for_authoritative_readin
     assert checked == [('path_planning', 'avoidance_bridge')]
     name, command, kwargs = supervisor.calls[0]
     assert name == 'simulation_avoidance'
-    assert command[-1] == 'avoidance_demo.launch.py'
+    assert command == ('ros2', 'launch', 'guided_sim', 'avoidance_demo.launch.py')
     assert setup in kwargs['setup_files']
     assert kwargs['extra_environment']['ROS_DOMAIN_ID'] == '231'
     assert kwargs['extra_environment']['ROS_AUTOMATIC_DISCOVERY_RANGE'] == 'LOCALHOST'
     assert any('已就绪' in m for m in messages)
+    assert any('RViz' in m for m in messages) is use_rviz
 
 
 def test_missing_planner_keeps_original_straight_simulation_available(tmp_path, monkeypatch):

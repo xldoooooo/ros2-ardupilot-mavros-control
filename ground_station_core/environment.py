@@ -75,18 +75,21 @@ class _PreflightFailed(RuntimeError):
 
 
 class EnvironmentInitializer:
-    """管理本地 SITL、实机连接、零命令检测及地面 RViz 预览。"""
+    """管理本地 SITL、实机连接、零命令检测及旧版地面 RViz 预览。"""
 
     def __init__(
         self,
         ros_controller: GroundStationRosController,
         supervisor: ProcessSupervisor | None = None,
         event_log: EventLog | None = None,
+        *,
+        use_rviz: bool = True,
     ) -> None:
-        """绑定地面站客户端及本地仿真/RViz 进程管理器。"""
+        """默认保留旧版外部预览，内置预览界面显式关闭它。"""
         self._ros = ros_controller
         self._events = event_log or ros_controller.event_log
         self._supervisor = supervisor or ProcessSupervisor(self._events)
+        self._use_rviz = use_rviz
         self._state_lock = threading.RLock()
         self._cleanup_condition = threading.Condition()
         self._cleanup_running = False
@@ -110,11 +113,8 @@ class EnvironmentInitializer:
     def initialize_simulation(
         self, status: StatusCallback, done: DoneCallback, *, avoidance_demo: bool = True
     ) -> bool:
-        """异步启动 SITL、控制/RViz及默认避障演示；自带扫描的测试可显式关闭演示。
-
-        仿真不调用 set_gp_origin：SITL 使用自身 Home（默认 CMAC）建立 EKF
-        原点，本地位姿应在原点附近。强制写入与 SITL Home 不一致的经纬高
-        会导致 local ENU 偏移达数百万米，GUI/RViz 位姿发散。
+        """异步启动 SITL、控制及默认避障演示；自带扫描的测试可显式关闭演示。
+        仿真使用 SITL Home 建立 EKF 原点，写入其他原点会使本地位姿偏移数百万米。
         """
         return self._start_workflow(
             "simulation",
@@ -284,7 +284,8 @@ class EnvironmentInitializer:
 
     def cleanup(self) -> CleanupReport:
         """释放租约、结束本机仿真/预览并销毁当前 DDS context。"""
-        self._events.info("environment", "请求断开并清理本地仿真/RViz 会话进程")
+        session = "本地仿真/RViz 会话" if self._use_rviz else "本地仿真会话"
+        self._events.info("environment", f"请求断开并清理{session}进程")
         with self._state_lock:
             self._cancel_event.set()
             workflow_thread = self._workflow_thread
@@ -298,6 +299,8 @@ class EnvironmentInitializer:
 
     def ensure_waypoint_preview(self, connection_mode: str) -> str:
         """复用仿真 RViz；实机会话只启动一个同域的地面独立窗口。"""
+        if not self._use_rviz:
+            return "请在地面站内查看航点预览"
         mode = str(connection_mode or "none").strip().lower()
         transports = {
             "simulation": (
@@ -381,6 +384,8 @@ class EnvironmentInitializer:
 
     def restart_hardware_preview(self) -> None:
         """恢复远端连接后仅重开已有硬件预览，清空 RViz 与位姿桥的原生 TF 缓存。"""
+        if not self._use_rviz:
+            return
         process = self._supervisor.get("rviz_hardware_preview")
         if process is None or not process.running:
             return
@@ -401,9 +406,11 @@ class EnvironmentInitializer:
                 raise FileNotFoundError("未找到 sim_vehicle.py，请配置 ArduPilot PATH")
             mavproxy = find_mavproxy()
             if mavproxy is None:
+                setup = "scripts/ground/setup_ground_station.sh"
+                if not self._use_rviz:
+                    setup += " --ui v5"
                 raise FileNotFoundError(
-                    "未找到 mavproxy.py；请重新执行 scripts/ground/setup_ground_station.sh，或设置 "
-                    "GROUND_STATION_MAVPROXY"
+                    f"未找到 mavproxy.py；请重新执行 {setup}，或设置 GROUND_STATION_MAVPROXY"
                 )
             mavproxy_probe = self._supervisor.run_checked(
                 (str(mavproxy), "--version"), timeout=10.0
@@ -474,17 +481,21 @@ class EnvironmentInitializer:
             keep_stdin_open=True,
         )
 
-        # RViz、静态模型与 TF 订阅者不依赖 SITL 已经发布位姿，可在端口等待期间预热。
-        self._publish_status(status, LogLevel.INFO, "2/5 正在并行预热 RViz...")
-        rviz = self._supervisor.start(
-            "rviz",
-            (
-                *_WAYPOINT_PREVIEW_COMMAND,
-                f"pose_topic:={_SIMULATION_PREVIEW_POSE_TOPIC}",
-            ),
-            setup_files=ros_setup_files(),
-            extra_environment=simulation_environment,
-        )
+        rviz = None
+        if self._use_rviz:
+            # 旧版静态模型和 TF 订阅者可在端口等待期间预热。
+            self._publish_status(status, LogLevel.INFO, "2/5 正在并行预热 RViz...")
+            rviz = self._supervisor.start(
+                "rviz",
+                (
+                    *_WAYPOINT_PREVIEW_COMMAND,
+                    f"pose_topic:={_SIMULATION_PREVIEW_POSE_TOPIC}",
+                ),
+                setup_files=ros_setup_files(),
+                extra_environment=simulation_environment,
+            )
+        else:
+            self._publish_status(status, LogLevel.INFO, "2/5 正在等待 SITL 开放本机端口...")
         if not self._wait_tcp("127.0.0.1", 5762, 35.0, sitl):
             raise RuntimeError(f"SITL 未开放 TCP 5762；日志: {sitl.log_path}")
 
@@ -549,11 +560,15 @@ class EnvironmentInitializer:
         # 写入错误原点会使 /mavros/local_position 偏移数百万米。
         self._wait_local_position(45.0, onboard)
 
-        self._publish_status(status, LogLevel.INFO, "5/5 正在验证已预热的 RViz...")
-        self._wait_process_stable(rviz, 0.2)
+        if rviz is not None:
+            self._publish_status(status, LogLevel.INFO, "5/5 正在验证已预热的 RViz...")
+            self._wait_process_stable(rviz, 0.2)
+        else:
+            self._publish_status(status, LogLevel.INFO, "5/5 仿真定位已就绪")
         # GUI simulation includes perception/planning. Dedicated tests may supply their own scene.
         avoidance_ready = avoidance_demo and self._start_simulation_avoidance_demo(status)
-        message = "仿真闭环初始化完成：SITL/MAVROS/机载 C++ 控制/RViz；"
+        message = "仿真闭环初始化完成：SITL/MAVROS/机载 C++ 控制"
+        message += "/RViz；" if self._use_rviz else "；"
         if avoidance_ready:
             message += "避障演示已就绪；"
         return message + f"日志目录: {self._supervisor.log_directory}"
@@ -584,8 +599,10 @@ class EnvironmentInitializer:
                 self._check_cancelled()
                 self._check_process(process)
                 if self._ros.snapshot().avoidance_ready:
-                    self._publish_status(status, LogLevel.INFO,
-                                         "仿真避障已就绪；起飞稳定2秒后在前方1.5m加入圆柱，RViz显示红色障碍")
+                    message = "仿真避障已就绪；起飞稳定2秒后在前方1.5m加入圆柱"
+                    if self._use_rviz:
+                        message += "，RViz显示红色障碍"
+                    self._publish_status(status, LogLevel.INFO, message)
                     return True
                 self._cancel_event.wait(.1)
             raise RuntimeError("仿真避障扫描/地图/规划器未在12秒内就绪")
@@ -701,7 +718,7 @@ class EnvironmentInitializer:
         if origin_result is None or not origin_result.success:
             raise RuntimeError(origin_result.message if origin_result is not None else "飞控原点设置超时")
         self._wait_local_position(40.0)
-        if restart_preview:
+        if self._use_rviz and restart_preview:
             try:
                 self.restart_hardware_preview()
             except _WorkflowCancelled:

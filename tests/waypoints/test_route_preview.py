@@ -1,10 +1,11 @@
 """内嵌航线预览的离线交互、坐标与异步标记表回归。"""
 
+import math
 from dataclasses import replace
 from unittest.mock import Mock, patch
 
 import pytest
-from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, Qt
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QSettings, Qt
 from PySide6.QtGui import QWheelEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
@@ -12,16 +13,23 @@ from PySide6.QtWidgets import QApplication
 from ground_station_core.config import HARDWARE_DOMAIN_ID
 from ground_station_core.models import VehicleSnapshot
 from ground_station_core.qt_ui import preview_tags, route_canvas
+from ground_station_core.qt_ui.preview_scene import SceneFrame
 from ground_station_core.qt_ui.route_preview import RoutePreview
 from ground_station_core.qt_ui.theme import apply_theme
 from ground_station_core.waypoint_io import Waypoint
 
 
 @pytest.fixture
-def preview():
+def preview(tmp_path, monkeypatch):
     """使用 Qt 画布，查看标记表的用例另注入替身。"""
     app = QApplication.instance() or QApplication([])
     apply_theme(app)
+    monkeypatch.setattr(
+        "ground_station_core.qt_ui.route_preview.QSettings",
+        lambda *_: QSettings(str(tmp_path / "layers.ini"), QSettings.Format.IniFormat),
+    )
+    monkeypatch.setattr("ground_station_core.qt_ui.preview_scene.PreviewScene.refresh",
+                        lambda *a, **kw: SceneFrame())
     widget = RoutePreview()
     widget.resize(510, 530)
     widget.show()
@@ -43,14 +51,19 @@ def test_camera_gestures_and_selection_do_not_change_route_or_progress(preview):
     canvas = preview.canvas
     canvas.grab()
     original = canvas.centers
-    three_d, overhead, profile = preview.view_group.buttons()
+    three_d, overhead = preview.view_group.buttons()
     pos = original[1].toPoint()
     QTest.mousePress(canvas, Qt.MouseButton.LeftButton, pos=pos)
     QTest.mouseMove(canvas, pos + QPoint(42, 37))
     QTest.mouseRelease(canvas, Qt.MouseButton.LeftButton, pos=pos + QPoint(42, 37))
     canvas.grab()
     assert canvas.centers != original
+    rotated = canvas.centers
+    overhead.click()
     three_d.click()
+    canvas.grab()
+    assert canvas.centers == rotated
+    preview.reset_action.trigger()
     canvas.grab()
     assert canvas.centers == original
     assert not clicks
@@ -60,7 +73,7 @@ def test_camera_gestures_and_selection_do_not_change_route_or_progress(preview):
     for expected in (1, 0):
         QTest.mouseClick(canvas, Qt.MouseButton.LeftButton, pos=canvas.centers[0].toPoint())
         assert clicks[-1] == expected
-    profile.click()
+    preview.profile_action.trigger()
     canvas.grab()
     assert canvas.distances == (0.0, 2.0, 7.0)
     xs = [p.x() for p in canvas.centers]
@@ -112,20 +125,24 @@ def test_orbit_drag_direction_pan_zoom_and_reset(preview):
     span = (canvas.centers[1] - canvas.centers[0]).manhattanLength()
     drag(Qt.MouseButton.RightButton, QPoint(0, -32))
     assert (canvas.centers[1] - canvas.centers[0]).manhattanLength() > span
-    zoomed = canvas._zoom
+    zoomed = canvas._scale
     wheel = QWheelEvent(
         QPointF(pos), QPointF(canvas.mapToGlobal(pos)), QPoint(), QPoint(0, -120),
         Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.ScrollUpdate, False,
     )
     QApplication.sendEvent(canvas, wheel)
-    assert canvas._zoom < zoomed
-    preview.reset_button.click()
+    canvas.grab()
+    assert canvas._scale < zoomed
+    preview.reset_action.trigger()
     canvas.grab()
     assert canvas.centers == original and not clicks
     assert canvas.selected == 0
     drag(Qt.MouseButton.LeftButton, QPoint(0, 52))
     assert (canvas.centers[1] - canvas.centers[0]).y() > before.y()
     preview.set_waypoints([(101, 102, 1, 0), (104, 104, 2, 0)])
+    canvas.grab()
+    assert all(not canvas.rect().contains(p.toPoint()) for p in canvas.centers)
+    preview.fit_button.click()
     canvas.grab()
     assert all(canvas.rect().contains(p.toPoint()) for p in canvas.centers)
 
@@ -166,15 +183,15 @@ def test_short_view_preserves_camera_and_selection_across_tag_details(preview):
     QTest.mouseRelease(canvas, Qt.MouseButton.MiddleButton, pos=pos + QPoint(20, -25))
     canvas.grab()
     original = canvas.centers
-    preview.details_button.click()
+    preview.details_action.trigger()
     QApplication.processEvents()
     assert not canvas.isVisible()
     table = preview.table
     assert table.isVisible() and table.currentRow() == 6
     assert table.viewport().rect().contains(table.visualItemRect(table.currentItem()))
     assert preview.height() <= 270
-    assert preview.details_button.isVisible() and preview.reset_button.isVisible()
-    preview.details_button.click()
+    assert preview.more_button.isVisible() and preview.close_details.isVisible()
+    preview.close_details.click()
     QApplication.processEvents()
     canvas.grab()
     assert canvas.isVisible() and canvas.centers == original and canvas.selected == 6
@@ -190,8 +207,9 @@ def test_low_height_with_default_log_keeps_preview_controls(preview):
     assert preview.manual_coords.isVisible() and preview.height() <= 143
     for button in preview.view_group.buttons():
         button.click()
+        preview.fit_button.click()
         preview.canvas.grab()
-        for widget in (preview.canvas, preview.manual_coords, preview.reset_button, preview.details_button):
+        for widget in (preview.canvas, preview.manual_coords, preview.fit_button, preview.more_button):
             assert preview.rect().contains(widget.geometry())
         assert all(preview.canvas.rect().contains(p.toPoint()) for p in preview.canvas.centers)
 
@@ -217,6 +235,8 @@ def test_trace_breaks_on_connection_position_and_frame_changes(preview):
     assert len(preview.canvas.trace) == 1
     preview.update_snapshot(next_sample, "none")
     assert not preview.canvas.trace
+    preview.update_snapshot(next_sample, "simulation", HARDWARE_DOMAIN_ID)
+    assert preview.canvas.pose is None and not preview.canvas.trace
 
 
 @pytest.fixture
@@ -279,12 +299,12 @@ def test_reverse_lookup_unlinked_and_multiple_points_with_same_tag(preview, clie
     assert preview.linked_rows.count() == 2
     preview.linked_rows.activated.emit(1)
     assert clicks == [0, 2] and "1.00 m" in preview.summary.text()
-    preview.details_button.click()
+    preview.details_action.trigger()
     preview.table.setCurrentCell(1, 0)
     assert clicks == [0, 2] and "未关联" in preview.summary.text()
     assert preview.canvas.points == route
     assert preview.tags.table[7].z == 500
-    preview.view_group.buttons()[-1].click()
+    preview.profile_action.trigger()
     preview.canvas.grab()
     assert not preview.canvas._tag_hits
 
@@ -293,7 +313,7 @@ def test_stale_callbacks_wrong_domains_and_unverified_alignment(preview, client)
     preview.set_waypoints([Waypoint(0, 0, 1, 0, False, True, 7)])
     preview.set_selected(0)
     preview.update_snapshot(_SAMPLE, "hardware", HARDWARE_DOMAIN_ID)
-    preview.tag_layer.click()
+    preview.tag_layer.trigger()
     preview.update_snapshot(_SAMPLE, "simulation", HARDWARE_DOMAIN_ID)
     preview.update_snapshot(_SAMPLE, "hardware", None)
     client.start.assert_not_called()
@@ -329,7 +349,7 @@ def test_read_failure_retry_and_unexpected_instance_preserve_waypoints(preview, 
     route = (Waypoint(-2.125, 0, 1, 0, False, True, 7),)
     preview.set_waypoints(route)
     preview.set_selected(0)
-    preview.details_button.click()
+    preview.details_action.trigger()
     for payload, expected in (
         ({**_REPLY, "service_instance_id": "other"}, "实例或版本不一致"),
         ({**_REPLY, "csv": ""}, "标记表不可用"),
@@ -343,3 +363,47 @@ def test_read_failure_retry_and_unexpected_instance_preserve_waypoints(preview, 
         assert preview.canvas.points == route
     assert not preview.canvas.tags  # 展开只读表不替用户勾选图层
     assert all(not call.kwargs["save"] for call in client.request_tags.call_args_list)
+
+
+def test_aircraft_attitude_uses_whole_map_rotation_and_rejects_invalid_transform(preview):
+    """地图绕 X 轴倾斜、绕 Z 轴转向时，机体同向旋转后在图中应保持水平。"""
+    roll = math.radians(20)
+    a, b = math.sin(roll / 2) / math.sqrt(2), math.cos(roll / 2) / math.sqrt(2)
+    sample = replace(_SAMPLE, navigation_frame="map", task_position=(1, 2, 3), task_yaw=0.0,
+                     task_to_local=(10, 20, 30, a, a, b, b), roll=roll, pitch=0.0, yaw=math.pi / 2)
+    preview.update_snapshot(sample, "hardware", HARDWARE_DOMAIN_ID)
+    canvas = preview.canvas
+    assert canvas.pose[:3] == sample.task_position
+    assert (canvas.roll, canvas.pitch, canvas.pose[3]) == pytest.approx((0, 0, 0), abs=1e-6)
+    preview.update_snapshot(replace(sample, task_to_local=(0.0,) * 7), "hardware", HARDWARE_DOMAIN_ID)
+    assert canvas.pose is None and not canvas.trace
+
+
+def test_layers_persist_without_carrying_follow_session_or_tag_client(preview):
+    """图层偏好允许跨窗口，飞行跟随、客户端和轨迹仅属于本轮。"""
+    assert set(preview.layer_actions) == {"grid", "plan", "history", "avoidance", "obstacles", "tags", "cloud"}
+    assert {key for key, item in preview.layer_actions.items() if not item.isChecked()} == {"cloud", "tags"}
+    assert not preview.locate_action.isEnabled() and not preview.follow_action.isEnabled()
+    sample = replace(_SAMPLE, roll=0.21, pitch=-0.12, yaw=1.15)
+    preview.update_snapshot(sample, "simulation")
+    assert (preview.canvas.roll, preview.canvas.pitch, preview.canvas.pose[-1]) == (0.21, -0.12, 1.15)
+    preview.follow_action.trigger()
+    assert preview.canvas.following and preview.title.text() == "跟随飞机"
+    for key in ("tags", "grid", "cloud"):
+        preview.layer_actions[key].trigger()
+    second = RoutePreview()
+    try:
+        assert second.canvas.layers == preview.canvas.layers
+        assert not second.canvas.layers["grid"] and second.canvas.layers["cloud"]
+        assert second.tag_layer.isChecked()
+        assert not second.canvas.following and not second.canvas.trace and second.tags.table == {}
+    finally:
+        second.shutdown()
+        second.deleteLater()
+    preview.profile_action.trigger()
+    assert not preview.canvas.following and not preview.follow_action.isChecked()
+    assert not preview.locate_action.isEnabled()
+    preview.view_group.buttons()[0].click()
+    assert preview.locate_action.isEnabled()
+    preview.update_snapshot(sample, "none")
+    assert not preview.locate_action.isEnabled() and preview.canvas.pose is None

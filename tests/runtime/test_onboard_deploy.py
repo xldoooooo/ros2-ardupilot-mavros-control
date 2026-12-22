@@ -823,3 +823,64 @@ def test_ground_setup_is_checkout_relative_and_never_contacts_hardware() -> None
         "install_onboard_video_service.sh",
     ):
         assert forbidden not in script
+
+
+def test_ground_setup_checks_preview_packages_only_for_legacy(tmp_path) -> None:
+    """用隔离命令替身运行完整安装入口，确认无 RViz 环境仍可安装 V5。"""
+    def write_script(relative: str, content: str):
+        path = tmp_path / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("#!/bin/bash\n" + textwrap.dedent(content), encoding="utf-8")
+        path.chmod(0o755)
+        return path
+
+    setup = write_script("scripts/ground/setup_ground_station.sh", GROUND_SETUP.read_text())
+    write_script("scripts/lib/runtime_common.bash", """
+        runtime_source_environment_file() { :; }
+        runtime_detect_ros_setup() { echo fake; }
+        runtime_source_setup() { export ROS_DISTRO=jazzy; }
+        dpkg-query() { echo 'install ok installed'; }
+        ros2() {
+            echo "$3" >> "$PROBES"
+            [[ "$3" != "$MISSING" ]]
+        }
+    """)
+    write_script("scripts/lib/build_dependencies.bash", """
+        build_ensure_control_dependencies() { :; }
+        build_ensure_correction_dependencies() { :; }
+    """)
+    write_script("src/onboard_control/deploy/onboard_workspace.sh", '[[ "$1" == deps-check ]]')
+    write_script(".venv/bin/python3", 'echo "$*"')
+    # 限定 PATH，确保测试不会调用真实安装器、系统 Python 或 ROS。
+    commands = tmp_path / "bin"
+    commands.mkdir()
+    for name in ("dirname", "nproc"):
+        (commands / name).symlink_to("/usr/bin/" + name)
+    for name in ("colcon", "cmake", "g++", "python3", "ffmpeg", "ffprobe", "v4l2-ctl", "mediamtx"):
+        (commands / name).symlink_to("/bin/true")
+
+    probes = tmp_path / "probes"
+
+    def run_setup(*args: str, missing: str = ""):
+        probes.write_text("")
+        return subprocess.run(
+            ["/bin/bash", str(setup), *args], capture_output=True, text=True, check=False,
+            env={"PATH": str(commands), "PROBES": str(probes), "MISSING": missing},
+        )
+
+    result = run_setup("--ui", "v5", missing="rviz2")
+    assert result.returncode == 0, result.stderr
+    assert probes.read_text().splitlines() == ["tf2_ros"]
+    assert "ground_station.py --check-environment" in result.stdout
+    assert "start_ground_v5.sh" in result.stdout
+    assert run_setup("--ui", "v5", missing="tf2_ros").returncode == 1
+    assert run_setup(missing="rviz2").returncode == 1
+    assert set(probes.read_text().splitlines()) == {"robot_state_publisher", "rviz2", "tf2_ros"}
+    assert run_setup("--ui", "legacy").returncode == 0
+    assert run_setup("--ui", "unknown").returncode == 2
+    assert not probes.read_text()
+
+    package = ElementTree.parse(PROJECT_ROOT / "src/guided_sim/package.xml")
+    dependencies = {node.text for node in package.findall("exec_depend")}
+    assert {"tf2_ros", "sensor_msgs", "visualization_msgs"} <= dependencies
+    assert dependencies.isdisjoint({"robot_state_publisher", "rviz2"})

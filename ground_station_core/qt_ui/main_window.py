@@ -169,7 +169,7 @@ class GroundStationWindow(QMainWindow):
         )
         self._ros = ros_controller or GroundStationRosController(event_log=self._events)
         self._environment = environment or EnvironmentInitializer(
-            self._ros, event_log=self._events
+            self._ros, event_log=self._events, use_rviz=False
         )
         self._bridge = _ThreadBridge(self)
         self._upstream = upstream_service or UpstreamCommunicationService(
@@ -199,7 +199,6 @@ class GroundStationWindow(QMainWindow):
         self._backend_switch_started = 0.0
         self._communication_cancel_pending = False
         self._waypoint_running = False
-        self._waypoint_preview_active = False
         self._upstream_point_indexes: tuple[int, ...] = ()
         self._upstream_photo_nos: tuple[str, ...] = ()
         self._upstream_route: AdaptedRoute | None = None
@@ -909,7 +908,6 @@ class GroundStationWindow(QMainWindow):
         self.waypoints.strategy_combo.currentIndexChanged.connect(self._refresh)
         self.waypoints.backend_combo.activated.connect(self._switch_avoidance_backend)
         self.waypoints.clear_requested.connect(self._confirm_clear_waypoints)
-        self.waypoints.preview_requested.connect(self._preview_waypoints)
         self.waypoints.import_file_requested.connect(self._choose_waypoint_file)
         self.waypoints.export_file_requested.connect(self._choose_waypoint_export_file)
         self.waypoints.files_dropped.connect(self._import_dropped_waypoint_files)
@@ -1050,7 +1048,6 @@ class GroundStationWindow(QMainWindow):
             self._begin_environment_workflow("hardware", "正在补齐实机消息频率与原点…")
             started = self._environment.maintain_hardware_connection(
                 self.operations.origin(), self._queue_environment_status, self._queue_environment_done,
-                restart_preview=self._auto_reconnect_required,
             )
             if not started:
                 self._hardware_maintenance_active = False
@@ -1183,7 +1180,6 @@ class GroundStationWindow(QMainWindow):
             self.activity_banner.set_message(message, LogLevel.INFO if success else LogLevel.WARN)
             self._refresh()
             return
-        self._waypoint_preview_active = False
         self._hardware_low_power_notice_latched = False
         self._hardware_abnormal_notice_latched = False
         self._environment_active = success
@@ -1227,7 +1223,7 @@ class GroundStationWindow(QMainWindow):
             title="终止本地仿真",
             progress="正在释放控制权并终止本地仿真进程…",
             confirm_body=(
-                "确认终止本项目启动的本地 SITL、MAVROS、机载节点与 RViz 吗？"
+                "确认终止本项目启动的本地 SITL、MAVROS、仿真机载节点与避障演示吗？"
                 "控制租约将被释放。"
             ),
         )
@@ -1240,7 +1236,7 @@ class GroundStationWindow(QMainWindow):
             progress="正在释放控制权并断开实机机载服务…",
             confirm_body=(
                 "确认断开与远端机载服务的连接并释放控制租约吗？"
-                "远端机载进程不会被终止；本机 RViz 预览及残留仿真进程"
+                "远端机载进程不会被终止。本机残留仿真进程"
                 "会一并清理。"
             ),
         )
@@ -1253,7 +1249,7 @@ class GroundStationWindow(QMainWindow):
         progress: str,
         confirm_body: str,
     ) -> None:
-        """后台统一释放租约，并仅终止本机受管仿真/预览进程。"""
+        """后台统一释放租约，并仅终止本机受管仿真进程。"""
         if self._cleanup_thread is not None and self._cleanup_thread.is_alive():
             return
         active = self._connection_mode == kind or (
@@ -1297,7 +1293,6 @@ class GroundStationWindow(QMainWindow):
     def _on_cleanup_done(self, report: CleanupReport) -> None:
         """显示可审计清理结果并恢复环境入口。"""
         self._workflow_busy = False
-        self._waypoint_preview_active = False
         self._environment_active = False
         self._connection_mode = "none"
         self._pending_environment_mode = "none"
@@ -1396,6 +1391,7 @@ class GroundStationWindow(QMainWindow):
             self._upstream_route = route
             self._upstream_route_error = ""
             self.workspace.receive(command, route)
+            self.preview.canvas.fit_new_route()
             try:
                 self._upstream.block_standby()
             except Exception as exc:
@@ -2354,34 +2350,8 @@ class GroundStationWindow(QMainWindow):
             self.waypoints.clear_waypoints()
             self._refresh()
 
-    def _preview_waypoints(self) -> None:
-        """打开/复用当前会话 RViz，并发布只读航点与直线路径快照。"""
-        values = self.waypoints.waypoints
-        if not values or not self._availability.waypoint_preview:
-            return
-        try:
-            window_message = self._environment.ensure_waypoint_preview(
-                self._connection_mode
-            )
-            if not self._ros.publish_waypoint_preview(values):
-                raise RuntimeError("ROS 预览发布者未就绪")
-        except Exception as exc:
-            self._waypoint_preview_active = False
-            message = f"航点预览失败：{exc}"
-            self._events.error("visualization", message)
-            self.activity_banner.set_message(message, LogLevel.ERROR)
-            return
-
-        self._waypoint_preview_active = True
-        message = (
-            f"{window_message}；已预览 {len(values)} 个航点和 "
-            f"{max(0, len(values) - 1)} 段直线。"
-        )
-        self._events.info("visualization", message)
-        self.activity_banner.set_message(message, LogLevel.INFO)
-
     def _on_waypoints_changed(self, message: str) -> None:
-        """记录编辑；预览开启后持续替换快照，空列表也会清除旧 Marker。"""
+        """记录编辑并更新上位机映射。内嵌画布由航线工作区同步。"""
         if not self._upstream_setting_route and self._upstream_route is not None:
             # 手动编辑仍可按原入口上传；上位机 03 必须重新接收业务身份映射。
             self._upstream_route = None
@@ -2393,14 +2363,6 @@ class GroundStationWindow(QMainWindow):
         )
         self._upstream_photo_nos = ()
         self._events.debug("waypoint-editor", message)
-        if not self._waypoint_preview_active:
-            return
-        if not self._ros.publish_waypoint_preview(self.waypoints.waypoints):
-            self._waypoint_preview_active = False
-            self.activity_banner.set_message(
-                "航点列表已更新，但 RViz 预览发布者不可用，请重新点击预览。",
-                LogLevel.WARN,
-            )
 
     def _choose_waypoint_file(self) -> None:
         """打开单文件选择器，并把选中的受支持文件交给统一导入流程。"""
@@ -2468,6 +2430,8 @@ class GroundStationWindow(QMainWindow):
             return
 
         self.waypoints.replace_waypoints(imported, source_label)
+        if self.workspace.pages.currentIndex() in (0, 3):
+            self.preview.canvas.fit_new_route()
         self._events.info(
             "waypoint-import",
             f"已从 {source_label} 导入 {len(imported)} 个 {self._ros.snapshot().navigation_frame} 航点，"
@@ -2541,6 +2505,9 @@ class GroundStationWindow(QMainWindow):
         self.waypoints.update_current_pose(snapshot)
         self._consume_video_results()
         self._consume_results()
+        resolved_wait = self.waypoints.clear_resolved_wait(snapshot)
+        if resolved_wait and self.activity_banner.message_label.text() == resolved_wait:
+            self.activity_banner.set_message("避障等待结束，继续执行航点", LogLevel.INFO, state="busy")
         self.waypoints.update_progress(snapshot)
         if (self._waypoint_running and self.waypoints.matches_task(snapshot)
                 and self.activity_banner.message_label.text() == self.waypoints.QUEUE_MESSAGE):
@@ -3019,7 +2986,7 @@ class GroundStationWindow(QMainWindow):
             )
         else:
             message = (
-                "退出将释放控制租约、终止本项目启动的本地仿真进程和 RViz 预览进程，"
+                "退出将释放控制租约、终止本项目启动的本地仿真进程，"
                 "并停止地面站 ROS 客户端。\n\n确认退出吗？"
             )
         if not self._confirm_action(title, message, critical=flight_active):

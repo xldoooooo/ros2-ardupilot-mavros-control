@@ -3,6 +3,22 @@
 
 set -Eeuo pipefail
 
+ground_setup_usage() {
+  echo "Usage: scripts/ground/setup_ground_station.sh [--ui legacy|v5]"
+  echo "Default (legacy) requires RViz2 and robot_state_publisher. V5 uses the built-in preview."
+}
+
+setup_ui=legacy
+if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
+  ground_setup_usage
+  exit 0
+elif (( $# == 2 )) && [[ "$1" == --ui && ( "$2" == legacy || "$2" == v5 ) ]]; then
+  setup_ui="$2"
+elif (( $# != 0 )); then
+  ground_setup_usage >&2
+  exit 2
+fi
+
 readonly project_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 readonly runtime_helpers="${project_root}/scripts/lib/runtime_common.bash"
 [[ -r "${runtime_helpers}" ]] || {
@@ -57,13 +73,20 @@ echo "[ground-setup] MediaMTX ${mediamtx_version}"
 cd "${project_root}"
 ./src/onboard_control/deploy/onboard_workspace.sh deps-check
 
+required_packages=(tf2_ros)
+if [[ "${setup_ui}" == legacy ]]; then
+  required_packages+=(robot_state_publisher rviz2)
+fi
 missing_packages=()
-for package in robot_state_publisher rviz2 tf2_ros; do
+for package in "${required_packages[@]}"; do
   ros2 pkg prefix "${package}" >/dev/null 2>&1 || missing_packages+=("${package}")
 done
 if ((${#missing_packages[@]} > 0)); then
   echo "[ground-setup] missing ROS packages: ${missing_packages[*]}" >&2
   echo "[ground-setup] install their ${ROS_DISTRO} packages after review, then rerun" >&2
+  if [[ "${setup_ui}" == legacy ]]; then
+    echo "[ground-setup] for V5 without RViz2 and robot_state_publisher, rerun with --ui v5" >&2
+  fi
   exit 1
 fi
 
@@ -90,4 +113,8 @@ runtime_source_setup "${project_root}/install/setup.bash"
 
 "${project_root}/.venv/bin/python3" ground_station.py --check-environment
 "${project_root}/.venv/bin/python3" -m ground_station_core.startup
-echo "[ground-setup] setup passed; legacy: scripts/ground/start_ground_legacy.sh; V5: scripts/ground/start_ground_v5.sh"
+if [[ "${setup_ui}" == v5 ]]; then
+  echo "[ground-setup] setup passed; V5: scripts/ground/start_ground_v5.sh"
+else
+  echo "[ground-setup] setup passed; legacy: scripts/ground/start_ground_legacy.sh; V5: scripts/ground/start_ground_v5.sh"
+fi
