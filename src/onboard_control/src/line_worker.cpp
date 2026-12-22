@@ -56,6 +56,7 @@ Observation decode(const Json & body)
 {
   Observation result{body.at("task"), body.at("segment"), body.at("generation"),
     body.at("revision"), body.at("session"), body.at("reason"), body.at("stamp_ns"), {}};
+  result.unresolved = body.value("unresolved", false);
   if (body.contains("geometry")) {
     const auto & g = body.at("geometry");
     const auto point = [](const Json & value) -> Vec2 {return {value.at(0).get<double>(), value.at(1).get<double>()};};

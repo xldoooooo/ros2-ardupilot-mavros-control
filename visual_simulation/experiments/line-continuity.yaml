@@ -30,3 +30,34 @@ cases:
   - name: tag-rebase
     scene: field
     experiment: {strategy: line, correction: multi, odin: {bias: [0,0,5]}}
+  # Exactly 11 m of tape on a 13 m outbound leg, no tags on either leg.
+  - name: end-plus
+    replace: &terminal
+      lines: [[0, 11]]
+      waypoints:
+        - {x: 0, y: 0, z: 1.0, yaw_deg: 0}
+        - {x: 13, y: 0, z: 1.0, yaw_deg: 0}
+        - {x: 0, y: 0, z: 1.0, yaw_deg: 0}
+    experiment: {strategy: line, odin: {bias: [0,0,5]}, video: &raw {fps: 15, rectify: false}}
+  - name: end-minus
+    replace: *terminal
+    experiment: {strategy: line, odin: {bias: [0,0,-5]}, video: *raw}
+  # First calibration after a sustained visual correction, then reverse in the new basis.
+  - name: late-tag
+    scene: field
+    replace:
+      waypoints:
+        - {x: 0, y: 0, z: 1.5, yaw_deg: 0}
+        - {x: 5.06, y: 0, z: 1.5, yaw_deg: 0, tag_id: 1}
+        - {x: 13, y: 0, z: 1.5, yaw_deg: 0}
+        - {x: 0, y: 0, z: 1.5, yaw_deg: 0, tag_id: 0, continue_window: true}
+    experiment: {strategy: line, correction: multi, odin: {bias: [0,0,5]}}
+  # After initial confirmation only a parallel, less credible stripe remains.
+  - name: disputed
+    experiment: {strategy: line}
+    replace:
+      lines: [[0, 3]]
+      occluders:
+        - {points: [[3.4,0.1425],[13,0.1425],[13,0.1575],[3.4,0.1575]], color: [20,20,20]}
+    expect: failed
+    reason: 多段独立观测持续冲突

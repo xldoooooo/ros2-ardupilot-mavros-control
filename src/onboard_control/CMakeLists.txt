@@ -28,6 +28,7 @@ find_package(std_msgs REQUIRED)
 add_library(dob_controller
   src/dob_controller.cpp
   src/reference_generator.cpp
+  src/line_task_frame.cpp
   src/line_reference.cpp
 )
 target_include_directories(dob_controller PUBLIC

@@ -15,7 +15,6 @@ import numpy as np
 
 from .detector import Detection, Track
 
-
 _TAPE = 0.015  # Measured tape width in metres.
 # Match correction_native's down-camera clock policy. Never use arrivals merely
 # because a same-epoch header is stale.
@@ -235,6 +234,7 @@ class Estimator:
 
     def _restore(self, seed: dict | None) -> None:
         """Reset estimator state, retaining only evidence echoed by the controller."""
+        self.unresolved = False
         self._prior = self._history = seed
         self._track = Track()
         self._bins: dict[int, np.ndarray] = {}
@@ -480,6 +480,7 @@ class Estimator:
 
     def update(self, detection: Detection) -> tuple[dict | None, str]:
         """Consume one predicted frame. Never reissue an old estimate for a missing line."""
+        self.unresolved = False
         frame = self._frame
         if frame is None or frame.stamp_ns != detection.stamp_ns:
             return None, "无对应采集帧或基准已变更"
@@ -511,6 +512,7 @@ class Estimator:
                     prior = abs(y + self._route.slope(self._history) * (s - x))
                     # After a switch we cold-start inside the ordinary acquisition gate.
                     if abs(offset) + 2 * _TAPE >= prior or abs(offset) > .45:
+                        self.unresolved = True  # An independent challenger also passed the long fit.
                         return None, "保留已确认直线"
                 anchor = None
             elif self._confirm or not self._history or frame.stamp_ns - self._history["stamp_ns"] > _CONFIRM_NS:

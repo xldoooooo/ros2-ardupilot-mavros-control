@@ -58,6 +58,27 @@ def test_missing_program_keeps_original_waypoint(avoidance_node):
     h.until(lambda: not h.status[-1].line_follow_detail)
 
 
+@pytest.mark.parametrize("avoidance_node", [dict(WORKER, waypoint_tolerance=.10)], indirect=True)
+def test_mapped_arrival_and_final_hold_share_the_same_target(calibration_node, worker_files):
+    """Reaching the unmapped waypoint alone must not finish a confirmed offset task."""
+    from guided_interfaces.msg import CommandResult
+    h = calibration_node
+    basis(h)
+    (worker_files / "mode").write_text("confirmed")
+    assert submit(h, [point(2., calibration=False)]).accepted
+    h.until(lambda: abs(h.status[-1].target_position.y - .20) < .001, 6.)
+    (worker_files / "mode").write_text("empty")
+    h.position_x = 2.
+    h.spin(.6)
+    assert not any(r.final and r.command == "waypoints" for r in h.results)
+    h.position_y = .20
+    h.until(lambda: any(r.final and r.command == "waypoints" and
+                        r.status == CommandResult.STATUS_SUCCEEDED for r in h.results))
+    h.until(lambda: not h.status[-1].line_follow_detail)
+    assert h.status[-1].target_position.y == pytest.approx(.20, abs=.001)
+    assert not h.land_calls
+
+
 @pytest.mark.parametrize("avoidance_node", [WORKER], indirect=True)
 def test_mode_takeover_releases_active_camera(calibration_node, worker_files):
     """An independent flight-mode takeover retires a live worker and its correction."""

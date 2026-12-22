@@ -60,10 +60,11 @@ line::Input OnboardControlNode::line_input(const SteadyTime & now)
   return input;
 }
 
-/** This runs after the ordinary generator, before the existing yaw and original-goal arrival checks. */
+/** This runs after the ordinary generator, before yaw and mapped-goal arrival checks. */
 bool OnboardControlNode::adjust_line_reference(const SteadyTime & now, double dt)
 {
   auto input = line_input(now);
+  const bool waiting = line_wait_tag_;
   if (line_wait_tag_ && calibration_status_ && calibration_status_time_ > line_wait_since_) {
     const auto & tag = *calibration_status_;
     if (tag.service_instance_id == calibration_instance_ && tag.job_id == calibration_job_ &&
@@ -71,11 +72,10 @@ bool OnboardControlNode::adjust_line_reference(const SteadyTime & now, double dt
     {
       line_wait_tag_ = false;
       line_last_frame_ = now;
-      record_line_event("resume");
     }
   }
-  // A confirmed application does not grant camera ownership or restore the old reference.
-  if (line_wait_tag_) {input.basis.known = false;}
+  // Camera ownership gates new pixels only. A fused basis can already reproject the raw fit.
+  input.waiting_camera = line_wait_tag_;
   line_reference_.prepare(input);
   std::optional<line::Observation> sample;
   // An initial calibration already inside the arrival radius cannot apply any
@@ -90,6 +90,8 @@ bool OnboardControlNode::adjust_line_reference(const SteadyTime & now, double dt
   const bool neutral = line_adjustment_.neutral;
   line_adjustment_ = line_reference_.apply(input, sample, vehicle_.position.head<2>(),
     active_reference_generator_ == ReferenceGeneratorType::kStepPosition, waypoint_tolerance_, dt, reference_);
+  // Record the new segment and basis, not the previous pre-fusion adjustment.
+  if (waiting && !line_wait_tag_) {record_line_event("resume");}
   if (sample || usable != line_adjustment_.usable || (!usable && neutral != line_adjustment_.neutral) ||
     now - line_last_event_ >= std::chrono::milliseconds(200))
   {
@@ -99,7 +101,12 @@ bool OnboardControlNode::adjust_line_reference(const SteadyTime & now, double dt
       (a.neutral ? "straight" : "returning");
     record_line_event(event, sample ? sample->stamp_ns : 0);
   }
-  return line_adjustment_.neutral;
+  if (line_adjustment_.guard) {
+    record_line_event("guard");
+    fail_active_task("巡线保护，停止任务并悬停：" + line_adjustment_.reason, false);
+    return false;
+  }
+  return line_adjustment_.settled;
 }
 
 /** Do not let a command cancellation, mode change or last waypoint retain a camera or geometry. */
@@ -162,7 +169,10 @@ void OnboardControlNode::flush_line_events(const std::vector<LineEvent> & events
       {"reason", a.reason}, {"camera", e.camera}, {"station_m", a.station}, {"residual_m", a.residual},
       {"error_m", a.cross_track}, {"heading_rad", a.heading}, {"age_s", a.age_s},
       {"distance_m", a.distance}, {"travel_m", a.travel}, {"shift_m", a.position}, {"velocity", a.velocity},
-      {"acceleration", a.acceleration}, {"ipc_skipped", e.skipped}, {"log_dropped", e.dropped}};
+      {"mapped", a.mapped}, {"mapped_goal", {a.goal.x(), a.goal.y()}}, {"settled", a.settled},
+      {"task_shift_m", a.task_offset.y()}, {"along_shift_m", a.longitudinal},
+      {"uncertainty_m", a.uncertainty}, {"acceleration", a.acceleration},
+      {"ipc_skipped", e.skipped}, {"log_dropped", e.dropped}};
     if (e.history) {
       const auto & h = *e.history;
       row["raw_point"] = {h.point.x(), h.point.y()};

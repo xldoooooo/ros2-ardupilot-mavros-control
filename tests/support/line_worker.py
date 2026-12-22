@@ -47,6 +47,9 @@ def main():
                     obs["geometry"] = {"point": [data["raw"][0], .2], "direction": [-1., 0.],
                                            "observed_at": data["raw"][:2], "position_quality": .99,
                                            "direction_quality": .95, "span": 1., "sigma_rad": .01, "stamp_ns": stamp}
+                    if action == "confirmed":
+                        g = obs["geometry"]
+                        g["anchor"] = {"point": g["point"], "direction": g["direction"]}
                 if old is None:
                     old = obs
                 sock.send(json.dumps(old if action == "repeat" else obs).encode())

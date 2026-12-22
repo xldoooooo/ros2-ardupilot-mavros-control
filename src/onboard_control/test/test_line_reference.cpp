@@ -176,7 +176,7 @@ TEST_F(LineTest, ReacquisitionAndRepeatedReversalsLeaveBrakingMargin)
   }
 }
 
-TEST_F(LineTest, SustainedFiveDegreeLineReturnsToOriginalGoalAndRejoinsOnTheSameSide)
+TEST_F(LineTest, SustainedFiveDegreeLineKeepsMappedGoalAcrossBlindTurn)
 {
   const double angle = 5. * std::acos(-1.) / 180.;
   const double slope = std::tan(angle);
@@ -191,7 +191,11 @@ TEST_F(LineTest, SustainedFiveDegreeLineReturnsToOriginalGoalAndRejoinsOnTheSame
       const double t = i * .01, left = std::max(0., 15. - t);
       const double distance = t < 2. ? .25 * t * t : (left < 2. ? 13. - .25 * left * left : t - 1.);
       const double x = in.start.x() + sign * distance;
-      in.raw = {x, sign * last.position, 1.};
+      in.raw = {x, leg && !i ? 13. * std::sin(angle) : sign * last.position, 1.};
+      if (leg && !i) {
+        const Vec2 origin = line.generator_start(in, ref.position.head<2>());
+        ASSERT_NEAR((origin - in.start).norm(), 0., 1.e-10);
+      }
       line.prepare(in);
       // The stripe disappears as the original turn point leaves the camera footprint.
       std::optional<Observation> obs;
@@ -208,25 +212,26 @@ TEST_F(LineTest, SustainedFiveDegreeLineReturnsToOriginalGoalAndRejoinsOnTheSame
       ASSERT_LE(std::abs(a.velocity), .15001);
       ASSERT_LE(std::abs(a.acceleration), .12001);
       ASSERT_LE(std::abs(a.acceleration - last.acceleration), .00801);
-      ASSERT_NEAR(ref.position.x(), x, 1.e-10);
-      ASSERT_GE(ref.position.y(), -.002);
+      ASSERT_FALSE(a.guard);
+      ASSERT_GE(ref.position.y(), -.003);
+      if (x >= 11.) {
+        ASSERT_TRUE(a.mapped);
+        ASSERT_NEAR(ref.position.x(), x * std::cos(angle), .004);
+        ASSERT_NEAR(ref.position.y(), x * std::sin(angle), .015);
+      }
       if (x >= 5. && x <= 7.) {
         ASSERT_NEAR(ref.position.y(), x * slope, .035);
-      }
-      if (left == 0.) {
-        ASSERT_LE(ref.position.y(), .24);
       }
       peak = std::max(peak, ref.position.y());
       last = a;
       in.now_ns += kTick;
       in.raw_ns += kTick;
     }
-    // Both legs reach the line at 7 m. The return should brake before it
-    // overshoots the incoming line, so its peak can be below the outbound one.
-    EXPECT_GT(peak, 7. * slope - .015);
-    EXPECT_LT(peak, 9. * slope);
-    EXPECT_TRUE(last.neutral);
-    EXPECT_EQ(ref.position.head<2>(), in.goal);
+    EXPECT_NEAR(peak, 13. * std::sin(angle), .015);
+    EXPECT_TRUE(last.settled);
+    EXPECT_NEAR(last.goal.x(), in.goal.x() * std::cos(angle), 1.e-10);
+    EXPECT_NEAR(last.goal.y(), in.goal.x() * std::sin(angle), 1.e-10);
+    EXPECT_NEAR((ref.position.head<2>() - last.goal).norm(), 0., 1.e-10);
     std::swap(in.start, in.goal);
     ++in.segment;
   }
@@ -235,18 +240,18 @@ TEST_F(LineTest, SustainedFiveDegreeLineReturnsToOriginalGoalAndRejoinsOnTheSame
 TEST_F(LineTest, VerifiedOffsetIsRawAndBoundedAcrossTagRevisionAndReset)
 {
   in.goal = {30., 0.};
-  in.raw.y() = 1.5;
+  in.raw.y() = 1.2;
   line = Reference{};
   line.prepare(in);
-  auto obs = observation(1.5);
+  auto obs = observation(1.2);
   obs.geometry->anchor = Anchor{obs.geometry->point, obs.geometry->direction};
   ASSERT_TRUE(update(obs).accepted);
   for (int i = 0; i < 1500; ++i) {
     ASSERT_LE(std::abs(update().position), 1.32);
   }
-  EXPECT_NEAR(ref.position.y(), 1.30, .001);
+  EXPECT_NEAR(ref.position.y(), 1.20, .001);
   in.basis.corrected = true;
-  in.basis.translation.y() = -1.5;
+  in.basis.translation.y() = -1.2;
   ++in.basis.revision;
   for (int i = 0; i < 1500; ++i) {
     ASSERT_NEAR(update().residual, 0., 1.e-10);
@@ -255,6 +260,156 @@ TEST_F(LineTest, VerifiedOffsetIsRawAndBoundedAcrossTagRevisionAndReset)
   in.basis.session = "new";
   EXPECT_TRUE(update().neutral);
   EXPECT_FALSE(line.history());
+}
+
+TEST_F(LineTest, FrozenFitReprojectsWithActualRotationAndPartialTranslation)
+{
+  const double angle = -.087;
+  auto obs = observation(.12, angle);
+  obs.geometry->anchor = Anchor{obs.geometry->point, obs.geometry->direction};
+  ASSERT_TRUE(update(obs).mapped);
+  in.basis.corrected = true;
+  in.basis.yaw = -angle;
+  in.basis.translation = {.6, -.15};
+  ++in.basis.revision;
+  const double y = in.basis.point(obs.geometry->point).y();
+  auto a = update();
+  EXPECT_NEAR(a.goal.y(), y, 1.e-10);
+  for (int i = 0; i < 500; ++i) {a = update();}
+  EXPECT_NEAR(a.position, y, .0003);
+  EXPECT_NEAR(a.longitudinal, 0., .0003);
+  EXPECT_FALSE(a.guard);
+  ++in.task;
+  a = update();
+  EXPECT_FALSE(a.mapped || a.guard);
+  EXPECT_EQ(a.goal, in.goal);
+}
+
+TEST_F(LineTest, CameraHandoffKeepsTheMappedJoinAndSuspendsOnlyTheLocalResidual)
+{
+  auto obs = observation(.20);
+  obs.geometry->anchor = Anchor{{1., .15}, Vec2::UnitX()};
+  ASSERT_TRUE(update(obs).mapped);
+  in.basis.corrected = true;
+  in.basis.translation.y() = -.12;
+  ++in.basis.revision;
+  ++in.segment;
+  in.start = in.goal;
+  in.goal = {12., 0.};
+  in.waiting_camera = true;
+  const Vec2 start = line.generator_start(in, {8., .04});
+  ASSERT_NEAR(start.y(), .01, 1.e-10);
+  for (int i = 0; i < 200; ++i) {
+    const auto a = update();
+    ASSERT_TRUE(a.mapped && !a.guard);
+    ASSERT_NEAR(a.position, .03, 1.e-10);
+  }
+  in.waiting_camera = false;
+  for (int i = 0; i < 400; ++i) {update();}
+  EXPECT_NEAR(ref.position.y(), .08, .0003);
+}
+
+TEST_F(LineTest, ChallengerCanRevokeConfirmedFitAndRelearn)
+{
+  auto obs = observation(.15);
+  obs.geometry->anchor = Anchor{obs.geometry->point, obs.geometry->direction};
+  ASSERT_TRUE(update(obs).mapped);
+  for (int i = 0; i < 300; ++i) {update();}
+  auto conflict = observation();
+  conflict.geometry.reset();
+  conflict.unresolved = true;
+  EXPECT_FALSE(update(conflict).guard);
+  auto a = update(observation(.01));
+  EXPECT_FALSE(a.guard || a.mapped);
+  EXPECT_NEAR(a.position, .15, .001);
+  for (int i = 0; i < 400; ++i) {a = update();}
+  EXPECT_NEAR(a.position, 0., .001);
+  obs = observation(-.06);
+  obs.geometry->anchor = Anchor{obs.geometry->point, obs.geometry->direction};
+  EXPECT_NEAR(update(obs).goal.y(), -.06, 1.e-9);
+}
+
+TEST_F(LineTest, DisputedFitAndExcessiveBlindDistanceStopMappedTravel)
+{
+  in.goal.x() = 25.;
+  for (bool conflict : {false, true}) {
+    ++in.task;
+    in.raw.x() = 1.;
+    line.prepare(in);
+    auto obs = observation(.12);
+    obs.geometry->anchor = Anchor{obs.geometry->point, obs.geometry->direction};
+    ASSERT_TRUE(update(obs).mapped);
+    Adjustment a;
+    for (int i = 1; i <= 1800; ++i) {
+      in.raw.x() += .01;
+      auto sample = observation(.12);
+      // Carrying forward an old fit never refreshes independent support.
+      if (conflict) {
+        sample.geometry.reset();
+        sample.unresolved = true;
+      } else {
+        sample.geometry->anchor = obs.geometry->anchor;
+      }
+      a = update(sample);
+      if (a.guard) {break;}
+    }
+    ASSERT_TRUE(a.guard);
+    EXPECT_NEAR(in.raw.x(), conflict ? 2.21 : 17., .02);
+  }
+}
+
+TEST_F(LineTest, ACameraOutageDoesNotConfirmAConflict)
+{
+  auto obs = observation(.12);
+  obs.geometry->anchor = Anchor{obs.geometry->point, obs.geometry->direction};
+  ASSERT_TRUE(update(obs).mapped);
+  for (int i = 0; i < 2; ++i) {
+    obs = observation();
+    obs.geometry.reset();
+    obs.unresolved = true;
+    ASSERT_FALSE(update(obs).guard);
+    for (int j = 0; j < 150; ++j) {
+      in.raw.x() += .01;
+      ASSERT_FALSE(update().guard);
+    }
+  }
+}
+
+TEST_F(LineTest, StepCorrectionDoesNotExtrapolateToTheGoalWhileStationary)
+{
+  const double angle = .08;
+  auto obs = observation(std::tan(angle), angle);
+  obs.geometry->anchor = Anchor{obs.geometry->point, obs.geometry->direction};
+  ASSERT_TRUE(update(obs, true).mapped);
+  for (int i = 0; i < 500; ++i) {
+    const auto a = update({}, true);
+    ASSERT_NEAR(a.task_offset.y(), std::tan(angle), 1.e-10);
+    ASSERT_FALSE(a.settled || a.guard);
+  }
+  ASSERT_NEAR(ref.position.y(), std::tan(angle), .0003);
+  Adjustment a;
+  for (int i = 0; i < 1500; ++i) {
+    in.raw.x() = std::min(8. * std::cos(angle), 1. + .008 * i);
+    a = update({}, true);
+    ASSERT_FALSE(a.guard);
+  }
+  EXPECT_TRUE(a.settled);
+  EXPECT_NEAR((ref.position.head<2>() - a.goal).norm(), 0., 1.e-10);
+}
+
+TEST_F(LineTest, MappedReferenceCannotReturnBlindlyAfterResetOrLeaveTheEnvelope)
+{
+  for (double offset : {.50, 1.5}) {
+    ++in.task;
+    in.raw.y() = offset;
+    line.prepare(in);
+    auto obs = observation(offset);
+    obs.geometry->anchor = Anchor{obs.geometry->point, obs.geometry->direction};
+    ASSERT_EQ(update(obs).guard, offset > 1.3);
+    in.raw.y() += .4;
+    EXPECT_TRUE(update().guard);
+    EXPECT_FALSE(line.history());
+  }
 }
 
 TEST_F(LineTest, RebasedHoverApproachIsNotAnotherLineOffset)

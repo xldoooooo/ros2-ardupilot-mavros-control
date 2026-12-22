@@ -117,6 +117,11 @@ def test_independent_main_line_recovers_after_wrong_initial_lock(initial):
     for j in range(1, 35):
         _, g, _ = observe(estimator, T0 + (i + j) * DT, raw=[.08 * (i + j), 0., 1.025], u=350.)
         assert g is None
+        if j < 30:
+            assert not estimator.unresolved
+    assert estimator.unresolved
+    observe(estimator, T0 + (i + 35) * DT, raw=[.08 * (i + 35), 0., 1.025], u=500.)
+    assert not estimator.unresolved
 
 
 def test_real_detector_split_stripe_and_raw_geometry_serialization():

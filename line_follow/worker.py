@@ -86,6 +86,8 @@ class Vision:
             geometry, reason = self.estimator.update(detection)
             finished = time.monotonic_ns()
             result["reason"] = REASONS.get(reason, reason)
+            if self.estimator.unresolved:
+                result["unresolved"] = True
             if geometry is not None:
                 result["geometry"] = geometry
             if metrics is not None:

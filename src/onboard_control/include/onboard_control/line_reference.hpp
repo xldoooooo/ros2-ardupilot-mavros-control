@@ -1,5 +1,5 @@
 /** @file line_reference.hpp
- * @brief Optional raw-Odin line geometry and a bounded lateral addition to a straight reference.
+ * @brief Optional raw-Odin line geometry and bounded task-frame corrections to a straight reference.
  * No ROS, camera, image dependency or actuator output. All timestamps are acquisition-clock ns.
  */
 #pragma once
@@ -9,10 +9,10 @@
 #include <string>
 
 #include "onboard_control/dob_controller.hpp"
+#include "onboard_control/line_task_frame.hpp"
 
 namespace onboard_control::line
 {
-using Vec2 = Eigen::Vector2d;
 
 /** One authoritative mapping of the raw FCU frame into the executor's local task axes. */
 struct Basis
@@ -45,13 +45,7 @@ struct Input
   Eigen::Quaterniond attitude{Eigen::Quaterniond::Identity()};
   Basis basis;
   double ground_z{};  // Local ground datum. The raw plane is ground_z - origin.z.
-  bool raw_valid{};
-};
-
-/** Last straight run independently confirmed over actual travel, in raw coordinates. */
-struct Anchor
-{
-  Vec2 point, direction;
+  bool raw_valid{}, waiting_camera{};
 };
 
 /** A physical line, never a previous control correction or a corrected-world point. */
@@ -70,11 +64,14 @@ struct Observation
   std::string session, reason;
   std::int64_t stamp_ns{};
   std::optional<Geometry> geometry;
+  bool unresolved{};
 };
 
 struct Adjustment
 {
-  bool accepted{}, usable{}, neutral{true};
+  bool accepted{}, usable{}, neutral{true}, settled{true}, mapped{}, guard{};
+  Vec2 goal{Vec2::Zero()}, task_offset{Vec2::Zero()};
+  double longitudinal{}, uncertainty{};
   double station{}, residual{}, cross_track{}, heading{}, age_s{-1.}, travel{}, distance{};
   double position{}, velocity{}, acceleration{};
   std::string reason;
@@ -89,6 +86,8 @@ class Reference
 public:
   /** Validate continuity and assign an epoch before exposing this input to the worker. */
   void prepare(Input & input);
+  /** Undo the mapped join exactly once when starting the nominal generator. */
+  Vec2 generator_start(Input input, const Vec2 & physical);
   /** Keep checking raw continuity during calibration, without updating the line or any reference. */
   void observe_raw(const Input & input);
   /** Re-evaluate the extension at the current station even when no new frame has arrived. */
@@ -98,7 +97,14 @@ public:
 
 private:
   void invalidate();
-  void shape(double desired, double feedforward, double dt, bool step);
+  struct Servo
+  {
+    double position{}, speed{}, acceleration{};
+    void shape(double desired, double feedforward, double dt, double maximum, bool weak);
+    bool settled(double target) const {return speed == 0. && acceleration == 0. && position == target;}
+  };
+  TaskFrame frame_;
+  Servo along_, lateral_;
   std::optional<Geometry> history_;
   std::string session_;
   std::uint64_t task_{}, segment_{}, generation_{}, revision_{};
@@ -106,7 +112,8 @@ private:
   Eigen::Vector3d last_raw_{Eigen::Vector3d::Zero()};
   Vec2 start_{Vec2::Zero()}, axis_{Vec2::Zero()}, travel_from_{Vec2::Zero()};
   Eigen::Quaterniond last_attitude_{Eigen::Quaterniond::Identity()};
-  double shift_{}, speed_{}, acceleration_{}, travel_{}, cruise_{};
+  double travel_{};
+  bool lost_frame_{};
   bool known_{}, valid_raw_{}, ending_{}, reversing_{};
   std::string reason_;
 };

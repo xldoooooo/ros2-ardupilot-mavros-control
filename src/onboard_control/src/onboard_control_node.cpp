@@ -1606,8 +1606,11 @@ void OnboardControlNode::initialize_waypoint_segment()
   navigation_segment_yaw_ = waypoint.yaw;
   navigation_last_goal_yaw_ = waypoint.yaw;
   navigation_reference_join_.clear();
-  reference_generator_->reset(
-    reference_.position, reference_.yaw, target, normalize_angle(waypoint.yaw));
+  Eigen::Vector3d start = reference_.position;
+  if (line_active_) {
+    start.head<2>() = line_reference_.generator_start(line_input(SteadyClock::now()), start.head<2>());
+  }
+  reference_generator_->reset(start, reference_.yaw, target, normalize_angle(waypoint.yaw));
   const GeneratedReference generated = reference_generator_->sample();
   reference_ = generated.control;
   target_yaw_rate_ = generated.yaw_rate;
@@ -2272,8 +2275,9 @@ void OnboardControlNode::update_waypoint_executor(
     active_reference_phase_ = generated.phase;
     reference_finished = generated.finished;
     if (line_active_) {
-      const bool neutral = adjust_line_reference(now, dt_seconds);
-      reference_finished = reference_finished && neutral;
+      const bool settled = adjust_line_reference(now, dt_seconds);
+      if (active_task_ != ActiveTask::kWaypoint) {return;}  // A line guard can cancel and clear the task.
+      reference_finished = reference_finished && settled;
     }
   } else {
     if (!update_avoidance_reference(now, dt_seconds)) {return;}
@@ -2289,8 +2293,9 @@ void OnboardControlNode::update_waypoint_executor(
     active_reference_phase_ = ReferencePhase::kCruising;
   }
   const auto & waypoint = waypoints_[waypoint_index_];
-  const Eigen::Vector3d target(
+  Eigen::Vector3d target(
     waypoint.position.x, waypoint.position.y, waypoint.position.z);
+  if (line_active_) {target.head<2>() = line_adjustment_.goal;}
 
   const double distance = (vehicle_.position - target).norm();
   // A position step must also finish its reference turn before arrival/capture can start.
