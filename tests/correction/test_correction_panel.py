@@ -605,3 +605,70 @@ def test_client_rejects_manual_writes_under_owner_but_keeps_tag_reads():
     assert client._manual_command_allowed(_Command("tags", save=False))
     client._snapshots["correction"]["automatic_owner"] = ""
     assert client._manual_command_allowed(_Command("start"))
+
+
+def test_expanded_diagnostics_keep_selection_and_show_stale_data() -> None:
+    """展开只改变展示。服务过期后旧候选、样本和关键帧不可冒充实时读数。"""
+    app = _application()
+    client = _FakeCorrectionClient()
+    window = CorrectionPanelWindow(client=client)
+    try:
+        window.resize(1180, 860)
+        window.show()
+        window.details_group.click()
+        app.processEvents()
+        assert window.pose_table.isVisible()
+        item = window.pose_table.item(0, 0)
+        item.setSelected(True)
+        client.current_status["raw"].update(x_m=-8.125)
+        client.current_status["correction"].update(
+            candidate_stale=True, candidate_stage="rough", application_state="unknown",
+        )
+        window._refresh()
+        assert item.isSelected() and item.text() == "-8.1250"
+        assert "过期" in window.candidate_value.text()
+        assert "未知" in window.apply_state_value.text()
+        for key in ("correction", "extnav", "raw"):
+            client.current_status[key]["fresh"] = False
+        window._refresh()
+        assert "过期" in window.keyframe_values.text()
+        assert "过期" in window.final_sample.text()
+        assert "过期" in window.pose_table.item(0, 4).text()
+        assert item.text() == "—"
+        window.resize(560, 520)
+        app.processEvents()
+        assert window.pose_list.isVisible() and not window.pose_table.isVisible()
+        assert "过期" in window.raw_pose.text()
+        assert not client.start_requests and not client.apply_saved_requests
+    finally:
+        window.close()
+
+
+def test_tag_reload_cancel_and_late_instance_reply_preserve_draft(monkeypatch) -> None:
+    """重读默认取消，旧服务实例的迟到回执不可覆盖新会话中的草稿。"""
+    _application()
+    client = _FakeCorrectionClient()
+    window = CorrectionPanelWindow(client=client)
+    replies = []
+    try:
+        editor = window.tag_editor
+        editor.table.item(0, 1).setText("8.1234")
+        monkeypatch.setattr(client, "request_tags", lambda **kwargs: replies.append(kwargs))
+        monkeypatch.setattr(QMessageBox, "warning", lambda *args: args[-1])
+        editor.reload_button.click()
+        assert not replies
+        monkeypatch.setattr(QMessageBox, "warning", lambda *args: QMessageBox.StandardButton.Yes)
+        editor.reload_button.click()
+        assert len(replies) == 1 and not replies[0]["save"]
+        client.current_status["correction"]["service_instance_id"] = "new"
+        window._refresh()
+        replies[0]["callback"]({
+            "service_instance_id": "instance-test",
+            "csv": "tag_id,x,y,z,yaw_deg,size_m\n5,1,2,3,4,0.2\n",
+        }, "")
+        assert editor.table.item(0, 1).text() == "8.1234"
+        assert editor._dirty and editor.reload_button.isEnabled()
+        assert "实例" in editor.message.text()
+        assert len(replies) == 1
+    finally:
+        window.close()

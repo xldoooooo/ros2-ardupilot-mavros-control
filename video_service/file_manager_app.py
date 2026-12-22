@@ -908,6 +908,8 @@ class FileManagerWindow(ShadowWindowChromeMixin, QMainWindow):
         self.file_model = _FileModel(self)
         self.files = self._table(self.file_model, "mediaFiles", 40)
         self.files.horizontalHeader().setDefaultAlignment(_ALIGN.AlignLeft | _ALIGN.AlignVCenter)
+        # 最窄窗口保留图标和文件类型的阅读空间，超出部分沿用表格横向滚动。
+        self.files.horizontalHeader().setMinimumSectionSize(78)
         self.files.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         for column, width in ((1, 78), (2, 100), (3, 140)):
             self.files.horizontalHeader().setSectionResizeMode(column, QHeaderView.ResizeMode.Interactive)

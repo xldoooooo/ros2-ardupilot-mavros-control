@@ -1266,3 +1266,37 @@ def test_small_preview_reserves_controls_with_video_and_media_details(size, monk
         window.deleteLater()
         application.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         application.processEvents()
+
+
+def test_panel_preserves_draft_and_separates_viewer_from_device_status(tmp_path: Path) -> None:
+    """折叠和切换目标保留未提交参数，播放异常不覆盖设备回执。"""
+    app = _application()
+    onboard = _FakeOnboardVideoClient()
+    window = CameraPanelWindow(onboard_client=onboard, auto_bootstrap=False)
+    window._poll_timer.stop()
+    try:
+        window.show()
+        window._service_ready = True
+        config = _camera_config(tmp_path).to_dict()
+        window._apply_status({"state": "stopped", "config": config})
+        window.configuration_toggle.click()
+        assert window.storage_group.isVisible()
+        window.path_input.setText("custom/path")
+        window.configuration_toggle.click()
+        assert not window.storage_group.isVisible()
+        window.source_combo.setCurrentIndex(window.source_combo.findData(SourceMode.ONBOARD.value))
+        app.processEvents()
+        assert not window.local_settings.isVisible()
+        assert "真机摄像头" in window.snapshot_source.text()
+        window.operation_message.setText("最近设备回执")
+        window._player_media_status_changed(QMediaPlayer.MediaStatus.StalledMedia)
+        assert "中断" in window.player_notice.text()
+        assert window.operation_message.text() == "最近设备回执"
+        window.source_combo.setCurrentIndex(window.source_combo.findData(SourceMode.LOCAL.value))
+        window._apply_status({"state": "stopped", "config": config})
+        window.configuration_toggle.click()
+        assert window.path_input.text() == "custom/path"
+        assert not onboard.state_requests and not onboard.snapshot_requests
+        assert not window._request_in_flight
+    finally:
+        window.close()

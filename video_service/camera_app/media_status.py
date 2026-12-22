@@ -30,12 +30,14 @@ class _StatusBridge(QObject):
     done = Signal(object, str)
 
 
-class _ElidedLabel(QLabel):
+class ElidedLabel(QLabel):
     """单行状态随宽度省略，完整文字仍可通过悬停查看。"""
 
     def __init__(self, text: str = "") -> None:
         """让长状态不扩大窗口最小宽度。"""
         super().__init__(text)
+        self.setTextFormat(Qt.TextFormat.PlainText)
+        self.setToolTip(text)
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
 
     def setText(self, text: str) -> None:  # noqa: N802
@@ -86,7 +88,7 @@ class GroundMediaStatus(QWidget):
         title = QLabel("地面媒体")
         title.setStyleSheet("font-weight: 700; color: #245f87;")
         header.addWidget(title)
-        self.summary = _ElidedLabel("正在读取后台…")
+        self.summary = ElidedLabel("正在读取后台…")
         self.summary.setObjectName("mediaSummary")
         header.addWidget(self.summary, 1)
         self.details_button = QPushButton("详情 ▾")
@@ -99,7 +101,7 @@ class GroundMediaStatus(QWidget):
         self.files_button.clicked.connect(self._open_files)
         header.addWidget(self.files_button)
         layout.addLayout(header)
-        self.alert = _ElidedLabel()
+        self.alert = ElidedLabel()
         self.alert.setObjectName("mediaAlert")
         self.alert.hide()
         layout.addWidget(self.alert)
@@ -110,6 +112,7 @@ class GroundMediaStatus(QWidget):
         # 详情展开后可滚动，避免多飞机/长错误把预览区域挤出窗口。
         self.details.setMaximumHeight(self.fontMetrics().height() * 6)
         details_body = QWidget()
+        details_body.setObjectName("groundMediaDetails")
         details_layout = QVBoxLayout(details_body)
         details_layout.setContentsMargins(0, 4, 0, 4)
         details_layout.setSpacing(5)
@@ -118,6 +121,8 @@ class GroundMediaStatus(QWidget):
         self.error_status = QLabel(self._config_error)
         for label in (self.stream_status, self.video_status, self.error_status):
             label.setWordWrap(True)
+            label.setTextFormat(Qt.TextFormat.PlainText)
+            label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
             label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
             details_layout.addWidget(label)
         self.details.setWidget(details_body)

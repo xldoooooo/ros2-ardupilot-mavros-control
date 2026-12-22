@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from PySide6.QtCore import QObject, QTimer, Signal
+from PySide6.QtCore import QObject, Qt, QTimer, Signal
 from PySide6.QtGui import QResizeEvent, QWheelEvent
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -12,7 +12,6 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QFrame,
     QGridLayout,
-    QGroupBox,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -41,59 +40,32 @@ INTERFACE_VERSION = "2.0"
 # 对应 StartCorrection 首次和后续操作枚举。
 OPERATION_FIRST = 1
 OPERATION_NEXT = 2
-# 窄屏使用两列命令和纵向状态组；左右并排时命令区也保持紧凑。
+# 窄屏使用纵向状态组及可换行位姿详情。
 COMPACT_LAYOUT_WIDTH_PX = 820
 # 两个编辑区域均保留完整输入宽度后，再切为左右并排。
 SIDE_BY_SIDE_WIDTH_PX = 1100
 # 复用主GUI主题，仅补充独立校准面板的布局与状态层级。
 PANEL_STYLE_SHEET = STYLE_SHEET + """
-QWidget {
-    color: #182433;
-    font-family: "Noto Sans CJK SC", "Noto Sans", sans-serif;
-    font-size: 10pt;
+QWidget#correctionPanelRoot, QWidget#correctionBody { background: #f2f6fa; }
+QFrame#correctionSection {
+    background: white; border: 1px solid #cfdeea; border-radius: 7px;
 }
-QMainWindow { background: transparent; }
-QWidget#correctionPanelRoot { background: #eef1f4; }
-QFrame#subpanelWindowFrame {
-    background: #f7f8fa;
-    border: 1px solid #8595a5;
-    border-radius: 8px;
-}
-QFrame#subpanelWindowFrame[windowMaximized="true"] { border-radius: 0; }
-QFrame#subpanelTitleBar {
-    background: #ffffff;
-    border: none;
-    border-bottom: 1px solid #cfd6de;
-}
-QLabel#subpanelWindowTitle { font-size: 11pt; font-weight: 700; }
-QGroupBox {
-    background: #ffffff;
-    border: 1px solid #cfd6de;
-    border-radius: 4px;
-    margin-top: 12px;
-    padding: 12px 9px 9px 9px;
-    font-weight: 700;
-}
-QGroupBox::title { subcontrol-origin: margin; left: 9px; padding: 0 4px; }
-QLabel#valueLabel { font-family: "DejaVu Sans Mono", monospace; font-weight: 600; }
+QLabel#valueLabel { font-size: 9.5pt; }
 QLabel#warningLabel { color: #8b4a18; }
-QLabel#summaryValue { color: #245f87; font-size: 12pt; font-weight: 700; }
+QLabel#summaryValue { color: #095987; font-weight: 600; }
+QLabel#ownership {
+    color: #095987; background: #e5f2fc; padding: 3px 7px;
+    border-radius: 4px; font-size: 9pt; font-weight: 600;
+}
+QFrame#windowSummary { background: #f2f6fa; border-radius: 5px; }
+QPushButton#diagnostics { text-align: left; color: #095987; background: white; }
+QPushButton#diagnostics:hover { background: #e5f2fc; }
+QTableWidget#tagConfigTable QLineEdit { min-height: 20px; padding: 0; }
 QSpinBox {
-    min-height: 30px;
-    padding: 2px 7px;
-    background: white;
-    border: 1px solid #aeb8c4;
-    border-radius: 3px;
+    min-height: 25px; padding: 2px 7px; background: white;
+    border: 1px solid #afc3d6; border-radius: 4px;
 }
-QPushButton[windowControl="true"] {
-    min-height: 25px;
-    max-height: 25px;
-    min-width: 28px;
-    padding: 0;
-    background: transparent;
-    border: 1px solid transparent;
-}
-QPushButton[closeControl="true"]:hover { color: white; background: #a7352a; }
+QSpinBox:disabled { color: #98a4b1; background: #edf0f2; border-color: #dbe0e5; }
 """
 
 
@@ -166,6 +138,7 @@ class CorrectionPanelWindow(ShadowWindowChromeMixin, QMainWindow):
         self._request_busy = False
         self._latest_status: dict[str, Any] = {}
         self._window_value_initialized = False
+        self._automatic_owner = ""
         self._deferred_apply_requested = False
         self._deferred_apply_job_id = ""
         self._compact_layout: bool | None = None
@@ -173,8 +146,9 @@ class CorrectionPanelWindow(ShadowWindowChromeMixin, QMainWindow):
 
         self.setWindowTitle(DESKTOP_APPLICATION_NAME)
         self._configure_window_chrome()
-        self.setMinimumSize(560, 520)
-        self.resize(1180, 860)
+        self.setMinimumSize(560, 460)
+        available = self.screen().availableGeometry()
+        self.resize(min(1180, available.width()), min(860, available.height()))
         self._build_ui()
         self.client.start()
         self._timer = QTimer(self)
@@ -184,274 +158,308 @@ class CorrectionPanelWindow(ShadowWindowChromeMixin, QMainWindow):
         self._refresh()
 
     def _build_ui(self) -> None:
-        """在同一页面构建校准、Tag编辑、主要状态和位姿对照区。"""
+        """服务端滑窗与草稿分区，候选和实际修正常显，诊断按需展开。"""
         root = QWidget()
         root.setObjectName("correctionPanelRoot")
         self.setCentralWidget(root)
         root_layout = QVBoxLayout(root)
         root_layout.setContentsMargins(0, 0, 0, 0)
         root_layout.setSpacing(0)
-        root_layout.addWidget(self._build_window_title_bar("标记校准面板"))
+        root_layout.addWidget(self._build_window_title_bar("标记校准"))
 
         scroll = QScrollArea()
+        self._scroll = scroll
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         body = QWidget()
+        body.setObjectName("correctionBody")
         scroll.setWidget(body)
         layout = QVBoxLayout(body)
-        layout.setContentsMargins(14, 14, 14, 14)
-        layout.setSpacing(10)
-
+        layout.setContentsMargins(10, 8, 10, 8)
+        layout.setSpacing(8)
         warning = QLabel(
-            "仅修正 x / y / yaw；本面板不会解锁、起飞或发送飞行模式命令。"
-            "应用 ACK 也不代表 EKF 已稳定，PoseStamped 仍没有 reset counter。"
+            "仅修正 X、Y 和航向。应用 ACK 不代表 EKF 已稳定，PoseStamped 无 reset counter。"
+            "本窗不解锁、不起飞、不切换飞行模式。"
         )
         warning.setObjectName("warningLabel")
         warning.setWordWrap(True)
         layout.addWidget(warning)
 
         self._main_layout = QGridLayout()
-        self._main_layout.setSpacing(12)
-        layout.addLayout(self._main_layout, 1)
-        self._calibration_column = QWidget()
-        calibration_layout = QVBoxLayout(self._calibration_column)
-        calibration_layout.setContentsMargins(0, 0, 0, 0)
-        calibration_layout.setSpacing(10)
-        self._tag_group = QGroupBox("Tag 配置")
+        self._main_layout.setSpacing(10)
+        layout.addLayout(self._main_layout)
+        self._tag_group, tag_layout = self._section("Tag 配置 · 世界坐标")
         self.tag_editor = _AutomaticReadOnlyTagEditor(self.client)
-        tag_layout = QVBoxLayout(self._tag_group)
-        tag_layout.setContentsMargins(6, 8, 6, 6)
         tag_layout.addWidget(self.tag_editor)
-
-        command_group = QGroupBox("多 Tag 滑窗标定")
-        self._command_layout = QGridLayout(command_group)
-        self._tag_id_label = QLabel("预期 Tag ID")
-        self.tag_id_input = _NoWheelSpinBox()
-        self.tag_id_input.setRange(0, 2_147_483_647)
-        self._window_size_label = QLabel("滑窗长度")
-        self.window_size_input = _NoWheelSpinBox()
-        self.window_size_input.setRange(2, 20)
-        self.window_size_input.setValue(5)
-        self._inputs_row = QWidget()
-        inputs = QHBoxLayout(self._inputs_row)
-        inputs.setContentsMargins(0, 0, 0, 0)
-        for widget in (self._tag_id_label, self.tag_id_input, self._window_size_label, self.window_size_input):
-            inputs.addWidget(widget)
-        inputs.addStretch(1)
-        self.apply_checkbox = QCheckBox("本次收敛后弹窗确认应用（默认仅 dry-run）")
-        self.apply_checkbox.setChecked(False)
-        self._command_layout.addWidget(self.apply_checkbox, 1, 0, 1, 4)
-
-        self.first_button = QPushButton("开始首次校准")
-        self.first_button.setProperty("role", "primary")
-        self.first_button.clicked.connect(lambda: self._start(OPERATION_FIRST))
-        self.start_button = self.first_button  # 保留既有测试/调用入口。
-        self.next_button = QPushButton("开始第 2 次校准")
-        self.next_button.setProperty("role", "primary")
-        self.next_button.clicked.connect(lambda: self._start(OPERATION_NEXT))
-        self.stop_button = QPushButton("停止本次采样")
-        self.stop_button.setProperty("role", "danger")
-        self.stop_button.clicked.connect(self._stop)
-        self._command_layout.addWidget(self.first_button, 2, 0)
-        self._command_layout.addWidget(self.next_button, 2, 1)
-        self._command_layout.addWidget(self.stop_button, 2, 2, 1, 2)
-
-        self.clear_button = QPushButton("清空滑窗")
-        self.clear_button.clicked.connect(self._clear)
-        self.apply_saved_button = QPushButton("应用当前滑窗结果")
-        self.apply_saved_button.clicked.connect(self._apply_saved)
-        self._command_layout.addWidget(self.clear_button, 3, 0, 1, 2)
-        self._command_layout.addWidget(self.apply_saved_button, 3, 2, 1, 2)
-        self.command_message = QLabel("等待 correction_service 2.0 状态")
-        self.command_message.setWordWrap(True)
-        self._command_layout.addWidget(self.command_message, 4, 0, 1, 4)
-        calibration_layout.addWidget(command_group)
-        for control in (self.tag_id_input, self.window_size_input):
-            control.setMaximumWidth(130)
-        for button in (self.first_button, self.next_button, self.stop_button,
-                       self.clear_button, self.apply_saved_button):
-            button.setMaximumWidth(210)
-        self.apply_checkbox.setText("收敛后确认应用（默认仅采样）")
-
-        window_group = QGroupBox("服务端权威滑窗")
-        window_form = QFormLayout(window_group)
-        self.window_summary = self._value_label()
-        self.window_revisions = self._value_label()
-        self.window_tags = self._value_label()
-        self.keyframe_values = QLabel("—")
-        self.keyframe_values.setWordWrap(True)
-        self.keyframe_values.setTextInteractionFlags(
-            self.keyframe_values.textInteractionFlags()
-        )
-        window_form.addRow("状态 / N", self.window_summary)
-        window_form.addRow("Tag 顺序", self.window_tags)
-        calibration_layout.addWidget(window_group)
-        calibration_layout.addStretch(1)
+        self._calibration_column = self._build_controls()
 
         self._status_layout = QGridLayout()
-        correction_group = QGroupBox("候选与质量")
-        correction_form = QFormLayout(correction_group)
+        self._status_layout.setSpacing(10)
+        layout.addLayout(self._status_layout)
         self.correction_state = self._value_label()
         self.candidate_value = self._value_label()
-        self.quality_value = self._value_label()
-        self.registration_value = self._value_label()
+        self.candidate_value.setObjectName("summaryValue")
         self.delta_value = self._value_label()
-        self.sample_value = self._value_label()
-        self.performance_value = self._value_label()
-        self.apply_state_value = QLabel("—")
-        self.apply_state_value.setWordWrap(True)
-        correction_form.addRow("任务", self.correction_state)
-        correction_form.addRow("候选", self.candidate_value)
-        correction_form.addRow("delta / 预计跳变", self.delta_value)
-        correction_form.addRow("可应用性", self.apply_state_value)
-        self._correction_group = correction_group
-        self._status_layout.addWidget(correction_group, 0, 0)
-
-        extnav_group = QGroupBox("extnav 权威状态")
-        extnav_form = QFormLayout(extnav_group)
+        self.apply_state_value = self._value_label()
+        self._correction_group = self._readings("候选与质量", (
+            ("采样任务", self.correction_state),
+            ("候选修正", self.candidate_value),
+            ("变化 / 预计跳变", self.delta_value),
+            ("应用状态", self.apply_state_value),
+        ))
         self.extnav_state = self._value_label()
         self.extnav_value = self._value_label()
-        self.session_value = self._value_label()
-        self.reference_value = self._value_label()
-        self.extnav_event = QLabel("—")
-        self.extnav_event.setWordWrap(True)
-        extnav_form.addRow("Odin / 修正", self.extnav_state)
-        extnav_form.addRow("active", self.extnav_value)
-        extnav_form.addRow("最近事件", self.extnav_event)
-        self._extnav_group = extnav_group
-        self._status_layout.addWidget(extnav_group, 0, 1)
-        layout.addLayout(self._status_layout)
-
-        self.window_summary.setObjectName("summaryValue")
         self.extnav_value.setObjectName("summaryValue")
-        self.candidate_value.setObjectName("summaryValue")
+        self.extnav_event = self._value_label()
+        self.final_sample = self._value_label()
+        self._extnav_group = self._readings("extnav 实际修正", (
+            ("Odin / 修正", self.extnav_state),
+            ("生效值", self.extnav_value),
+            ("最终样本", self.final_sample),
+            ("最近事件", self.extnav_event),
+        ))
 
-        compare_group = QGroupBox("FCU 位姿对照 · 不同参考系，不可直接相减")
-        compare_layout = QVBoxLayout(compare_group)
-        self.pose_table = QTableWidget(4, 5)
-        self.pose_table.setHorizontalHeaderLabels(("x (m)", "y (m)", "z (m)", "yaw (°)", "年龄 (s)"))
-        self.pose_table.setVerticalHeaderLabels(("FCU 原始", "FCU 修正", "FCU 输入", "EKF 融合"))
-        self.pose_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        self.pose_table.horizontalHeader().setMinimumSectionSize(45)
-        self.pose_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.pose_table.setAlternatingRowColors(True)
-        self.pose_table.setFixedHeight(165)
-        compare_layout.addWidget(self.pose_table)
-        layout.addWidget(compare_group)
-
-        self.raw_pose = self._value_label()
-        self.corrected_pose = self._value_label()
-        self.pose_fcu = self._value_label()
-        self.final_pose = self._value_label()
-        self.result_value = QLabel("尚无终态结果")
-        self.result_value.setWordWrap(True)
-        details = QWidget()
-        detail_form = QFormLayout(details)
-        for title, label in (
-            ("instance / revisions", self.window_revisions),
-            ("keyframe P/Q/质量", self.keyframe_values),
-            ("停留段质量", self.quality_value),
-            ("基线 / 配准", self.registration_value),
-            ("帧/样本", self.sample_value),
-            ("性能/时间源", self.performance_value),
-            ("session / revision", self.session_value),
-            ("中心模式 / 局部原点 b", self.reference_value),
-            ("FCU 原始 · odom / 未经 Tag 修正", self.raw_pose),
-            ("FCU 修正 · 世界 XY / 原始 Z", self.corrected_pose),
-            ("FCU 输入 · extnav", self.pose_fcu),
-            ("MAVROS EKF 融合输出", self.final_pose),
-            ("最近任务终态", self.result_value),
-        ):
-            detail_form.addRow(title, label)
-        self.details_group = QGroupBox("展开诊断与任务详情")
+        self.details_group = QPushButton("▸  诊断与任务详情")
+        self.details_group.setObjectName("diagnostics")
         self.details_group.setCheckable(True)
-        self.details_group.setChecked(False)
-        details.setVisible(False)
-        self.details_group.toggled.connect(details.setVisible)
-        QVBoxLayout(self.details_group).addWidget(details)
+        self.details_group.setProperty("compact", True)
         layout.addWidget(self.details_group)
+        self.details = self._build_diagnostics()
+        self.details.hide()
+        self.details_group.toggled.connect(self._toggle_details)
+        layout.addWidget(self.details)
+        layout.addStretch(1)
         root_layout.addWidget(scroll, 1)
         self._update_responsive_layout(self.width())
         self._sync_window_chrome()
 
     @staticmethod
+    def _section(title: str) -> tuple[QFrame, QVBoxLayout]:
+        """标题和内容采用独立布局，允许长状态换行。"""
+        section = QFrame()
+        section.setObjectName("correctionSection")
+        layout = QVBoxLayout(section)
+        layout.setContentsMargins(11, 9, 11, 9)
+        layout.setSpacing(6)
+        label = QLabel(title)
+        label.setObjectName("cardTitle")
+        layout.addWidget(label)
+        return section, layout
+
+    def _build_controls(self) -> QFrame:
+        """请求参数和滑窗回读并列，保留手动调试及服务端拒绝路径。"""
+        column, layout = self._section("多 Tag 滑窗校准")
+        inputs = QHBoxLayout()
+        self.tag_id_input = _NoWheelSpinBox()
+        self.tag_id_input.setRange(0, 2_147_483_647)
+        self.window_size_input = _NoWheelSpinBox()
+        self.window_size_input.setRange(2, 20)
+        self.window_size_input.setValue(5)
+        self.window_size_input.setToolTip("非空滑窗由服务端锁定长度。清空后可按新长度开始首次校准。")
+        for name, control in (("预期 Tag ID", self.tag_id_input),
+                              ("滑窗长度", self.window_size_input)):
+            control.setAccessibleName(name)
+            inputs.addWidget(QLabel(name))
+            inputs.addWidget(control)
+        inputs.addStretch(1)
+        self.ownership = QLabel()
+        self.ownership.setObjectName("ownership")
+        inputs.addWidget(self.ownership)
+        layout.addLayout(inputs)
+
+        summary = QFrame()
+        summary.setObjectName("windowSummary")
+        form = QFormLayout(summary)
+        form.setContentsMargins(9, 6, 9, 6)
+        form.setVerticalSpacing(3)
+        self.window_summary = self._value_label()
+        self.window_summary.setObjectName("summaryValue")
+        self.window_tags = self._value_label()
+        form.addRow("服务端滑窗", self.window_summary)
+        form.addRow("Tag 顺序", self.window_tags)
+        layout.addWidget(summary)
+
+        self.service_notice = self._value_label()
+        self.service_notice.setObjectName("mutedLabel")
+        layout.addWidget(self.service_notice)
+        self.apply_checkbox = QCheckBox("收敛后确认应用（默认仅采样）")
+        self.apply_checkbox.toggled.connect(self._refresh_ownership)
+        layout.addWidget(self.apply_checkbox)
+        self.first_button = QPushButton("开始首次校准")
+        self.first_button.setProperty("role", "primary")
+        self.first_button.clicked.connect(lambda: self._start(OPERATION_FIRST))
+        self.start_button = self.first_button
+        self.next_button = QPushButton("开始第 2 次校准")
+        self.next_button.setProperty("role", "primary")
+        self.next_button.clicked.connect(lambda: self._start(OPERATION_NEXT))
+        self.stop_button = QPushButton("停止本次采样")
+        self.stop_button.setToolTip("停止当前活动任务。已发送的修正仍会继续对账。")
+        self.stop_button.clicked.connect(self._stop)
+        self.clear_button = QPushButton("清空滑窗")
+        self.clear_button.clicked.connect(self._clear)
+        self.apply_saved_button = QPushButton("应用当前滑窗结果")
+        self.apply_saved_button.clicked.connect(self._apply_saved)
+
+        for buttons in ((self.first_button, self.next_button, self.stop_button),
+                        (self.clear_button, self.apply_saved_button)):
+            row = QHBoxLayout()
+            for button in buttons:
+                button.setProperty("compact", True)
+                row.addWidget(button, 1)
+            layout.addLayout(row)
+        self.command_message = self._value_label()
+        self.command_message.setObjectName("mutedLabel")
+        self.command_message.setText("停止仅对活动任务生效。已发出的修正会继续对账。")
+        layout.addWidget(self.command_message)
+        layout.addStretch(1)
+        return column
+
+    def _readings(self, title: str, rows: tuple[tuple[str, QLabel], ...]) -> QFrame:
+        """分组展示可选择的读数和说明。"""
+        section, layout = self._section(title)
+        form = QFormLayout()
+        form.setHorizontalSpacing(12)
+        form.setVerticalSpacing(5)
+        for name, label in rows:
+            heading = QLabel(name)
+            heading.setObjectName("mutedLabel")
+            label.setAccessibleName(name)
+            form.addRow(heading, label)
+        layout.addLayout(form)
+        layout.addStretch(1)
+        return section
+
+    def _build_diagnostics(self) -> QWidget:
+        """位姿对照、关键帧与会话均跟随同一快照，收起只影响可见性。"""
+        details = QWidget()
+        layout = QVBoxLayout(details)
+        layout.setContentsMargins(0, 0, 0, 0)
+        compare, compare_layout = self._section("FCU 位姿对照 · 各参考系不可直接相减")
+        self.pose_table = QTableWidget(4, 5)
+        self.pose_table.setHorizontalHeaderLabels(("X (m)", "Y (m)", "Z (m)", "Yaw (°)", "年龄 (s)"))
+        self.pose_table.setVerticalHeaderLabels(("FCU 原始", "FCU 修正", "FCU 输入", "EKF 融合"))
+        self.pose_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.pose_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.pose_table.setAlternatingRowColors(True)
+        self.pose_table.verticalHeader().setDefaultSectionSize(29)
+        self.pose_table.setFixedHeight(
+            self.pose_table.horizontalHeader().sizeHint().height()
+            + self.pose_table.verticalHeader().length() + 2 * self.pose_table.frameWidth()
+        )
+        for row in range(4):
+            for column in range(5):
+                item = QTableWidgetItem("—")
+                item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                self.pose_table.setItem(row, column, item)
+        compare_layout.addWidget(self.pose_table)
+        notes = QLabel(
+            "原始为 odom，修正使用世界 XY 与原始 Z。FCU 输入为 extnav，融合输出来自 MAVROS。"
+        )
+        notes.setWordWrap(True)
+        notes.setObjectName("mutedLabel")
+        compare_layout.addWidget(notes)
+        layout.addWidget(compare)
+        self.raw_pose = self._value_label()
+        self.corrected_pose = self._value_label()
+        self.pose_fcu = self._value_label()
+        self.final_pose = self._value_label()
+        self.pose_list = QWidget()
+        poses = QFormLayout(self.pose_list)
+        poses.setContentsMargins(0, 0, 0, 0)
+        poses.addRow("FCU 原始", self.raw_pose)
+        poses.addRow("FCU 修正", self.corrected_pose)
+        poses.addRow("FCU 输入", self.pose_fcu)
+        poses.addRow("EKF 融合", self.final_pose)
+        compare_layout.addWidget(self.pose_list)
+
+        self._diagnostics_layout = QGridLayout()
+        self._diagnostics_layout.setSpacing(10)
+        layout.addLayout(self._diagnostics_layout)
+        self.keyframe_values = self._value_label()
+        self.quality_value = self._value_label()
+        self.registration_value = self._value_label()
+        self.sample_value = self._value_label()
+        self.performance_value = self._value_label()
+        self._quality_group = self._readings("关键帧与拟合质量", (
+            ("关键帧 P / Q", self.keyframe_values),
+            ("停留段质量", self.quality_value),
+            ("基线与配准", self.registration_value),
+            ("帧 / 样本", self.sample_value),
+            ("耗时 / 时间源", self.performance_value),
+        ))
+        self.window_revisions = self._value_label()
+        self.session_value = self._value_label()
+        self.reference_value = self._value_label()
+        self.result_value = self._value_label()
+        self.result_value.setText("尚无终态结果")
+        self._session_group = self._readings("服务与任务", (
+            ("实例 / 版本", self.window_revisions),
+            ("会话 / 重置", self.session_value),
+            ("中心 / 原点 b", self.reference_value),
+            ("最近任务终态", self.result_value),
+        ))
+        return details
+
+    def _toggle_details(self, expanded: bool) -> None:
+        """只切换诊断区，不触发重新读取或采样。"""
+        self.details_group.setText(("▾" if expanded else "▸") + "  诊断与任务详情")
+        self.details.setVisible(expanded)
+        if expanded:
+            QTimer.singleShot(0, self._reveal_details)
+
+    def _reveal_details(self) -> None:
+        """等待布局完成后显示诊断开头，保留折叠入口。"""
+        if self.details.isVisible():
+            self._scroll.verticalScrollBar().setValue(self.details_group.y())
+
+    @staticmethod
     def _value_label() -> QLabel:
-        """创建可换行收缩且不会因状态刷新改变字体的等宽数值标签。"""
+        """值可复制，长路径和服务消息不撑宽面板。"""
         label = QLabel("—")
         label.setObjectName("valueLabel")
+        label.setTextFormat(Qt.TextFormat.PlainText)
+        label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse | Qt.TextInteractionFlag.TextSelectableByKeyboard
+        )
         label.setWordWrap(True)
         label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         return label
 
     def _update_responsive_layout(self, width: int) -> None:
-        """按窗口宽度排列两个编辑区、命令与状态，保持内容可访问。"""
+        """宽屏并列编辑与校准，窄屏优先采样操作并改用换行位姿。"""
         side_by_side = width >= SIDE_BY_SIDE_WIDTH_PX
-        compact = side_by_side or width < COMPACT_LAYOUT_WIDTH_PX
-        if self._compact_layout == compact and self._side_by_side == side_by_side:
-            return
-        self._compact_layout = compact
-        self._side_by_side = side_by_side
-        self._main_layout.removeWidget(self._calibration_column)
-        self._main_layout.removeWidget(self._tag_group)
-        self._main_layout.setColumnStretch(0, 4 if side_by_side else 1)
-        self._main_layout.setColumnStretch(1, 5 if side_by_side else 0)
-        self._main_layout.addWidget(self._calibration_column, 0, 0)
-        self._main_layout.addWidget(self._tag_group, 0 if side_by_side else 1, 1 if side_by_side else 0)
-
-        command_widgets = (
-            self._inputs_row,
-            self.apply_checkbox,
-            self.first_button,
-            self.next_button,
-            self.stop_button,
-            self.clear_button,
-            self.apply_saved_button,
-            self.command_message,
-        )
-        for widget in command_widgets:
-            self._command_layout.removeWidget(widget)
-        for column in range(4):
-            self._command_layout.setColumnStretch(column, 0)
-
-        if compact:
-            self._command_layout.addWidget(self._inputs_row, 0, 0, 1, 2)
-            self._command_layout.addWidget(self.apply_checkbox, 2, 0, 1, 2)
-            self._command_layout.addWidget(self.first_button, 3, 0)
-            self._command_layout.addWidget(self.next_button, 3, 1)
-            self._command_layout.addWidget(self.stop_button, 4, 0)
-            self._command_layout.addWidget(self.clear_button, 4, 1)
-            self._command_layout.addWidget(self.apply_saved_button, 5, 0, 1, 2)
-            self._command_layout.addWidget(self.command_message, 6, 0, 1, 2)
-            self._command_layout.setColumnStretch(0, 1)
-            self._command_layout.setColumnStretch(1, 1)
-        else:
-            self._command_layout.addWidget(self._inputs_row, 0, 0, 1, 4)
-            self._command_layout.addWidget(self.apply_checkbox, 1, 0, 1, 4)
-            self._command_layout.addWidget(self.first_button, 2, 0)
-            self._command_layout.addWidget(self.next_button, 2, 1)
-            self._command_layout.addWidget(self.stop_button, 2, 2, 1, 2)
-            self._command_layout.addWidget(self.clear_button, 3, 0, 1, 2)
-            self._command_layout.addWidget(self.apply_saved_button, 3, 2, 1, 2)
-            self._command_layout.addWidget(self.command_message, 4, 0, 1, 4)
-            for column in range(4):
-                self._command_layout.setColumnStretch(column, 1)
-
-        status_compact = width < COMPACT_LAYOUT_WIDTH_PX
-        self._status_layout.removeWidget(self._correction_group)
-        self._status_layout.removeWidget(self._extnav_group)
-        self._status_layout.setColumnStretch(0, 3 if not status_compact else 1)
-        self._status_layout.setColumnStretch(1, 2 if not status_compact else 0)
-        self._status_layout.addWidget(self._correction_group, 0, 0)
-        self._status_layout.addWidget(
-            self._extnav_group,
-            1 if status_compact else 0,
-            0 if status_compact else 1,
-        )
+        compact = width < COMPACT_LAYOUT_WIDTH_PX
+        if self._side_by_side != side_by_side:
+            self._side_by_side = side_by_side
+            self._main_layout.removeWidget(self._calibration_column)
+            self._main_layout.removeWidget(self._tag_group)
+            if side_by_side:
+                self._main_layout.addWidget(self._tag_group, 0, 0)
+                self._main_layout.addWidget(self._calibration_column, 0, 1)
+            else:
+                self._main_layout.addWidget(self._calibration_column, 0, 0)
+                self._main_layout.addWidget(self._tag_group, 1, 0)
+            self._main_layout.setColumnStretch(0, 1)
+            self._main_layout.setColumnStretch(1, int(side_by_side))
+        if self._compact_layout != compact:
+            self._compact_layout = compact
+            for grid, left, right in (
+                (self._status_layout, self._correction_group, self._extnav_group),
+                (self._diagnostics_layout, self._quality_group, self._session_group),
+            ):
+                grid.removeWidget(left)
+                grid.removeWidget(right)
+                grid.addWidget(left, 0, 0)
+                grid.addWidget(right, 1 if compact else 0, 0 if compact else 1)
+                grid.setColumnStretch(0, 1)
+                grid.setColumnStretch(1, int(not compact))
+            self.pose_list.setVisible(compact)
+            self.pose_table.setVisible(not compact)
 
     def resizeEvent(self, event: QResizeEvent) -> None:
         """窗口缩放时同步自绘边框，并在断点两侧重排面板。"""
         super().resizeEvent(event)
-        if hasattr(self, "_command_layout"):
+        if hasattr(self, "_session_group"):
             self._update_responsive_layout(event.size().width())
 
     def _start(self, operation: int = OPERATION_FIRST) -> None:
@@ -612,7 +620,14 @@ class CorrectionPanelWindow(ShadowWindowChromeMixin, QMainWindow):
 
         if startup_error:
             self.command_message.setText(startup_error)
+        elif self._automatic_owner and not correction.get("automatic_owner"):
+            self.command_message.setText("自动校准已释放。" if correction_fresh else "等待服务状态。")
+        self._automatic_owner = correction.get("automatic_owner", "")
         if correction_fresh:
+            window_notice = str(correction.get("window_message", ""))
+            if correction.get("window_count"):
+                window_notice = f"服务端已锁定长度 {correction.get('window_size', '—')}，清空后可调整。{window_notice}"
+            self.service_notice.setText(window_notice or "当前窗口为空，首次采样时设置滑窗长度。")
             if not self._window_value_initialized:
                 self.window_size_input.setValue(
                     max(2, int(correction.get("window_size", 5)))
@@ -632,10 +647,11 @@ class CorrectionPanelWindow(ShadowWindowChromeMixin, QMainWindow):
                 f"成功 N={correction.get('success_count', 0)}，"
                 f"下一次={correction.get('next_calibration', 1)}"
             )
+            extnav_revision = extnav.get("revision", "—") if extnav_fresh else "—"
             self.window_revisions.setText(
-                f"{correction.get('service_instance_id', '—')[:12]} / "
+                f"{correction.get('service_instance_id', '—')} / "
                 f"window r{correction.get('window_revision', 0)} / "
-                f"extnav r{extnav.get('revision', 0)}\n"
+                f"extnav r{extnav_revision}\n"
                 f"service session={correction.get('service_session', '—')} / "
                 f"window session={correction.get('window_session', '—')}"
             )
@@ -644,20 +660,20 @@ class CorrectionPanelWindow(ShadowWindowChromeMixin, QMainWindow):
                 " → ".join(str(item.get("tag_id")) for item in keyframes) or "空"
             )
             self.keyframe_values.setText(self._format_keyframes(keyframes))
-            self.candidate_value.setText(
+            candidate_text = (
                 f"{correction.get('candidate_stage', '—')} · "
                 f"x={correction.get('x_m', 0):+.4f} m  "
                 f"y={correction.get('y_m', 0):+.4f} m  "
                 f"yaw={correction.get('yaw_deg', 0):+.3f}°  "
                 f"tilt={correction.get('tilt_deg', 0):.3f}°"
             )
-            self.quality_value.setText(
+            quality_text = (
                 f"pos σ={correction.get('position_std_m', 0):.4f} m  "
                 f"yaw σ={correction.get('yaw_std_deg', 0):.3f}°  "
                 f"reproj={correction.get('reprojection_px', 0):.3f} px  "
                 f"match={correction.get('odom_match_ms', 0):.2f} ms"
             )
-            self.registration_value.setText(
+            registration_text = (
                 f"Tag {correction.get('baseline_tag_a', -1)}↔"
                 f"{correction.get('baseline_tag_b', -1)} · "
                 f"O/W={correction.get('odin_baseline_m', 0):.3f}/"
@@ -666,7 +682,7 @@ class CorrectionPanelWindow(ShadowWindowChromeMixin, QMainWindow):
                 f"{correction.get('registration_max_m', 0):.4f} m · "
                 f"model yaw σ={correction.get('model_yaw_std_deg', 0):.3f}°"
             )
-            self.delta_value.setText(
+            delta_text = (
                 f"Δ=({correction.get('delta_x_m', 0):+.4f}, "
                 f"{correction.get('delta_y_m', 0):+.4f}) m / "
                 f"{correction.get('delta_yaw_deg', 0):+.3f}° · "
@@ -685,15 +701,38 @@ class CorrectionPanelWindow(ShadowWindowChromeMixin, QMainWindow):
                 f"{correction.get('processing_time_ms', 0):.1f} ms · "
                 f"{correction.get('odom_time_source', '—')}"
             )
+            if correction.get("candidate_stale"):
+                candidate_text = "已过期 · " + candidate_text
+            elif not (correction.get("candidate_saved") or correction.get("candidate_valid")
+                      or correction.get("candidate_stage")):
+                candidate_text = "暂无候选"
+                delta_text = "—"
+            self.candidate_value.setText(candidate_text)
+            self.delta_value.setText(delta_text)
+            self.quality_value.setText(
+                quality_text if correction.get("samples") or keyframes else "暂无样本"
+            )
+            self.registration_value.setText(
+                registration_text if int(correction.get("baseline_tag_a", -1)) >= 0 else "暂无基线"
+            )
+            state = correction.get("application_state", "none")
+            availability = "可应用" if correction.get("can_apply") else "不可应用 / 需复查"
+            if state == "unknown":
+                availability = "应用结果未知，等待对账"
+            elif correction.get("candidate_stale"):
+                availability = "候选已过期"
+            reason = correction.get("apply_reason", "")
             self.apply_state_value.setText(
-                f"{correction.get('application_state', 'none')} · "
-                f"{'可应用' if correction.get('can_apply') else '不可应用/需复查'} · "
-                f"{correction.get('apply_reason', '')}"
+                f"{state} · {availability}" + (f" · {reason}" if reason else "")
             )
         else:
             self.correction_state.setText("correction_service 状态不可用/过期")
+            self.service_notice.setText("正在等待修正服务状态。")
+            self.next_button.setText("开始后续校准")
             for label in (self.window_summary, self.window_tags, self.candidate_value,
-                          self.delta_value, self.apply_state_value):
+                          self.delta_value, self.apply_state_value, self.window_revisions,
+                          self.keyframe_values, self.quality_value, self.registration_value,
+                          self.sample_value, self.performance_value):
                 label.setText("不可用/过期")
 
         if extnav_fresh:
@@ -721,21 +760,40 @@ class CorrectionPanelWindow(ShadowWindowChromeMixin, QMainWindow):
                 )
             else:
                 final_sample = "sample=waiting fresh raw"
+            self.final_sample.setText(
+                f"{extnav.get('final_sample_reference_mode', '—')} · "
+                f"{'修正有效' if extnav.get('final_sample_valid') else 'identity'} · "
+                f"r{extnav.get('final_sample_revision', 0)}"
+                if extnav.get("final_sample_available") else "等待新鲜原始样本"
+            )
             self.reference_value.setText(
                 f"active={extnav.get('reference_mode', '—')} / "
                 f"b=({lever[0]:+.3f},{lever[1]:+.3f},{lever[2]:+.3f}) m / "
                 f"{final_sample}"
             )
-            self.extnav_event.setText(str(extnav.get("last_event", "—")))
+            event = str(extnav.get("last_event", "—"))
+            error = str(extnav.get("last_error", ""))
+            self.extnav_event.setText(f"{event} · {error}" if error else event)
         else:
             self.extnav_state.setText("extnav correction 状态不可用/过期")
-            self.extnav_value.setText("不可用/过期")
+            for label in (self.extnav_value, self.extnav_event, self.session_value,
+                          self.reference_value, self.final_sample):
+                label.setText("不可用/过期")
 
         for row, key in enumerate(("raw", "corrected", "pose_fcu", "final")):
             snapshot = status.get(key, {})
             for column, field in enumerate(("x_m", "y_m", "z_m", "yaw_deg", "age_seconds")):
-                text = f"{snapshot.get(field, 0):+.4f}" if snapshot.get("fresh") else "—"
-                self.pose_table.setItem(row, column, QTableWidgetItem(text))
+                if field == "age_seconds" and field in snapshot:
+                    text = f"{snapshot[field]:.4f}" + ("" if snapshot.get("fresh") else " · 过期")
+                elif snapshot.get("fresh") and field in snapshot:
+                    text = f"{snapshot[field]:+.4f}"
+                else:
+                    text = "—"
+                # 原位更新，避免刷新时清除选择或打断复制。
+                item = self.pose_table.item(row, column)
+                if item.text() != text:
+                    item.setText(text)
+                    item.setToolTip(text)
         self.raw_pose.setText(self._format_pose(status.get("raw", {})))
         self.corrected_pose.setText(self._format_pose(status.get("corrected", {})))
         self.pose_fcu.setText(self._format_pose(status.get("pose_fcu", {})))
@@ -743,6 +801,7 @@ class CorrectionPanelWindow(ShadowWindowChromeMixin, QMainWindow):
         result = status.get("result", {})
         if result.get("fresh"):
             self.result_value.setText(
+                f"service={result.get('service_instance_id', '—')}\n"
                 f"job={result.get('job_id', '—')} · success={result.get('success')} · "
                 f"window_saved={result.get('window_saved')} · "
                 f"resources_released={result.get('resources_released')} · "
@@ -793,7 +852,7 @@ class CorrectionPanelWindow(ShadowWindowChromeMixin, QMainWindow):
             f"Tag {item.get('tag_id')}: "
             f"P=({item.get('p_x_m', 0):+.3f},{item.get('p_y_m', 0):+.3f}) m, "
             f"Q=({item.get('q_x_m', 0):+.3f},{item.get('q_y_m', 0):+.3f}) m, "
-            f"σeff={item.get('sigma_m', 0):.4f} m, "
+            f"σeff={item.get('sigma_m', 0):.4f} m\n"
             f"samples/blocks={item.get('samples', 0)}/{item.get('blocks', 0)}, "
             f"{item.get('time_source', '—')}"
             for item in keyframes
@@ -803,7 +862,8 @@ class CorrectionPanelWindow(ShadowWindowChromeMixin, QMainWindow):
     def _format_pose(snapshot: dict[str, Any]) -> str:
         """格式化一类位姿并显式显示本机接收年龄。"""
         if not snapshot.get("fresh"):
-            return "不可用/过期"
+            return (f"过期 · {snapshot['age_seconds']:.2f} s"
+                    if "age_seconds" in snapshot else "不可用")
         return (
             f"x={snapshot.get('x_m', 0):+.4f} m  "
             f"y={snapshot.get('y_m', 0):+.4f} m  "
@@ -811,6 +871,23 @@ class CorrectionPanelWindow(ShadowWindowChromeMixin, QMainWindow):
             f"yaw={snapshot.get('yaw_deg', 0):+.3f}°  "
             f"age={snapshot.get('age_seconds', 0):.2f}s"
         )
+
+    def _refresh_ownership(self) -> None:
+        """指示当前实际所有权与请求意图，不将勾选框当作应用事实。"""
+        status = self._latest_status.get("correction", {})
+        if not status.get("fresh") or not status.get("service_available"):
+            text = "未连接"
+        elif status.get("interface_version") != INTERFACE_VERSION:
+            text = "接口不兼容"
+        elif status.get("automatic_owner"):
+            text = "自动 · 只读"
+        elif status.get("active"):
+            text = "手动 · 执行中"
+        elif self.apply_checkbox.isChecked():
+            text = "手动 · 待确认"
+        else:
+            text = "手动 · 仅采样"
+        self.ownership.setText(text)
 
     def _refresh_controls(self) -> None:
         """自动期间只读；手动空闲时开放调试，由服务保留原有准入规则。"""
@@ -836,6 +913,7 @@ class CorrectionPanelWindow(ShadowWindowChromeMixin, QMainWindow):
         self.tag_id_input.setEnabled(writable)
         self.window_size_input.setEnabled(writable)
         self.apply_checkbox.setEnabled(writable)
+        self._refresh_ownership()
         if not manual:
             self.command_message.setText(f"自动校准独占中：{correction['automatic_owner']}；面板只读")
 

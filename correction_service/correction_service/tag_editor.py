@@ -10,7 +10,7 @@ from typing import Any
 from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (
-    QAbstractItemView, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
+    QAbstractItemView, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox,
     QPushButton, QSizePolicy, QStyledItemDelegate, QTableWidget, QTableWidgetItem,
     QVBoxLayout, QWidget,
 )
@@ -72,6 +72,7 @@ class TagConfigEditor(QWidget):
         self._status: dict[str, Any] = {}
         self._loaded_instance = ""
         self._requested_instance = ""
+        self._pending_instance = ""
         self._busy = False
         self._dirty = False
         self._saving = False
@@ -79,15 +80,17 @@ class TagConfigEditor(QWidget):
         self._size_initialized = False
         self.completed.connect(self._on_completed)
         layout = QVBoxLayout(self)
-        hint = QLabel("编辑当前飞机的 Tag 世界坐标；位置/边长单位 m，航向单位 °。")
-        hint.setWordWrap(True)
-        layout.addWidget(hint)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(5)
         self.connection_notice = QLabel()
         self.connection_notice.setWordWrap(True)
         self.connection_notice.setTextFormat(Qt.TextFormat.PlainText)
         layout.addWidget(self.connection_notice)
         self.path_label = QLabel("等待修正服务，连接后自动读取 tag_pose.csv")
+        self.path_label.setObjectName("mutedLabel")
+        self.path_label.setTextFormat(Qt.TextFormat.PlainText)
         self.path_label.setWordWrap(True)
+        self.path_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.path_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         layout.addWidget(self.path_label)
         inputs = QHBoxLayout()
@@ -119,7 +122,7 @@ class TagConfigEditor(QWidget):
         layout.addLayout(inputs)
         self.table = QTableWidget(0, len(TAG_COLUMNS))
         self.table.setObjectName("tagConfigTable")
-        self.table.setHorizontalHeaderLabels(("tag_id", "X / m", "Y / m", "Z / m", "Yaw / °", "Size / m"))
+        self.table.setHorizontalHeaderLabels(("ID", "X / m", "Y / m", "Z / m", "Yaw / °", "Size / m"))
         self.table.setItemDelegate(_TextDelegate(self.table))
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self.table.horizontalHeader().setMinimumSectionSize(48)
@@ -157,7 +160,11 @@ class TagConfigEditor(QWidget):
         self.clear_button.clicked.connect(self._clear)
         for button in (self.up_button, self.down_button, self.delete_button, self.clear_button):
             actions.addWidget(button)
-        actions.addStretch(1)
+        help_text = QLabel("上下移参数 · 减号删末行")
+        help_text.setObjectName("mutedLabel")
+        help_text.setWordWrap(True)
+        actions.addSpacing(4)
+        actions.addWidget(help_text, 1)
         self.reload_button = QPushButton("重新读取")
         self.reload_button.clicked.connect(self._load)
         self.save_button = QPushButton("保存并应用")
@@ -172,8 +179,15 @@ class TagConfigEditor(QWidget):
         self.table.itemSelectionChanged.connect(self._update_row_controls)
         self.table.currentCellChanged.connect(self._update_row_controls)
         layout.addLayout(actions)
-        self.message = QLabel("未保存的编辑不会影响校准。保存变更将清空旧滑窗和候选，保留当前生效修正。")
+        effects = QLabel("保存变更将清空滑窗、候选和累计次数，保留当前生效修正。")
+        effects.setWordWrap(True)
+        effects.setObjectName("warningLabel")
+        layout.addWidget(effects)
+        self.message = QLabel("编辑草稿不会影响当前校准。")
+        self.message.setTextFormat(Qt.TextFormat.PlainText)
         self.message.setWordWrap(True)
+        self.message.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.message.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         layout.addWidget(self.message)
         self.set_service_status({})
 
@@ -189,9 +203,11 @@ class TagConfigEditor(QWidget):
                 notice = "已收到飞机数据，但 correction 服务不可用或通信中断。"
             else:
                 notice = "未收到飞机数据或 correction 服务状态，可能尚未连接飞机或修正服务未启动。"
-            notice += "请检查飞机网络及 odin-correction.service；当前无法读取或保存配置，空表不表示 CSV 文件为空。"
+            notice += "无法读写配置，列表可能过期，空表不表示 CSV 为空。"
         elif self._error:
-            notice = self._error
+            notice = "配置尚未同步，请查看下方提示。"
+        elif self._dirty and self._loaded_instance != instance:
+            notice = "草稿与当前服务实例不匹配，请重新读取。"
         elif status.get("active"):
             notice = "飞机 correction 服务已连接；校准任务运行中，暂不能保存配置。"
         elif status.get("application_state") == "unknown":
@@ -200,18 +216,19 @@ class TagConfigEditor(QWidget):
             notice = "Tag 列表为空；请新增 Tag 后保存。"
         else:
             notice = (
-                "飞机 correction 服务已连接。" if self._loaded_instance == instance
-                else "飞机 correction 服务已连接，等待读取 Tag 配置。"
+                "已连接修正服务" if self._loaded_instance == instance
+                else "修正服务已连接，等待读取 Tag 配置。"
             )
         self.connection_notice.setText(notice)
         warning = (
             not ready or bool(status.get("client_error")) or bool(self._error)
+            or (self._dirty and self._loaded_instance != instance)
             or bool(status.get("active")) or status.get("application_state") == "unknown"
             or (self._loaded_instance == instance and self.table.rowCount() == 0)
         )
-        self.connection_notice.setStyleSheet(
-            f"color: {'#8b4a18' if warning else '#245f87'}; font-weight: 600;"
-        )
+        style = f"color: {'#8b4a18' if warning else '#08745f'}; font-weight: 600;"
+        if self.connection_notice.styleSheet() != style:
+            self.connection_notice.setStyleSheet(style)
         can_save = (ready and instance == self._loaded_instance
                     and self.table.rowCount() > 0
                     and not status.get("active") and status.get("application_state") != "unknown")
@@ -222,19 +239,31 @@ class TagConfigEditor(QWidget):
         self._update_row_controls()
         if ready and instance != self._requested_instance and not self._busy:
             self._requested_instance = instance
-            if self._dirty:
-                self.message.setText("服务实例已改变；草稿已保留，请重新读取当前飞机配置后再保存。")
+            if self._dirty or self.table.state() == QAbstractItemView.State.EditingState:
+                self.message.setText("服务实例已改变。草稿已保留，请重新读取当前飞机配置后再保存。")
             else:
-                self._load()
+                self._request(save=False)
 
     def _load(self) -> None:
-        """显式重新读取会替换草稿；状态轮询本身不改表格。"""
+        """获得用户确认后再用服务端配置替换本地草稿。"""
+        self.reload_button.setFocus()
+        if self._dirty:
+            answer = QMessageBox.warning(
+                self,
+                "重新读取 Tag 配置",
+                "读取成功后将替换本地未保存的草稿。确定继续吗？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Cancel,
+            )
+            if answer != QMessageBox.StandardButton.Yes or not self.reload_button.isEnabled():
+                return
         self._request(save=False)
 
     def _request(self, *, save: bool, text: str = "") -> None:
         """将文件操作交给 ROS 线程，Qt 主线程只维护编辑状态。"""
         self._busy = True
         self._saving = save
+        self._pending_instance = str(self._status.get("service_instance_id", ""))
         self._error = ""
         self.message.setText("正在保存并应用…" if save else "正在读取飞机 tag_pose.csv…")
         self.set_service_status(self._status)
@@ -248,7 +277,18 @@ class TagConfigEditor(QWidget):
     def _on_completed(self, payload: dict[str, Any], error: str) -> None:
         """只在 ACK 成功后用服务端回读替换草稿并显示真实文件路径。"""
         self._busy = False
+        # 轮询期间服务可能已更换。旧实例回读不能覆盖新会话或草稿。
+        if not error and (
+            self._pending_instance != self._status.get("service_instance_id")
+            or self._pending_instance != payload.get("service_instance_id")
+        ):
+            self._error = "服务实例已更换。旧回执不代表当前配置，请重新读取核对。"
+            self.message.setText(self._error)
+            self.set_service_status(self._status)
+            return
         if not error:
+            self.path_label.setText(str(payload.get("config_path", "")))
+            self.path_label.setToolTip(self.path_label.text())
             try:
                 tags = parse_tag_csv(str(payload.get("csv", "")))
             except ValueError as exc:
@@ -263,7 +303,6 @@ class TagConfigEditor(QWidget):
                 self.size_input.setValue(next(iter(tags.values())).size_m)
                 self._size_initialized = True
             self._loaded_instance = str(payload.get("service_instance_id", ""))
-            self.path_label.setText(str(payload.get("config_path", "")))
             self.message.setText(str(payload.get("message", "")))
             self._dirty = False
         self.set_service_status(self._status)
@@ -278,6 +317,7 @@ class TagConfigEditor(QWidget):
             for column, value in enumerate(values):
                 item = _TagIdItem(value) if column == 0 else QTableWidgetItem(value)
                 item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                item.setToolTip(value)
                 self.table.setItem(row, column, item)
         self.table.setSortingEnabled(True)
         self.table.horizontalHeader().setSectionsClickable(False)
@@ -287,6 +327,10 @@ class TagConfigEditor(QWidget):
 
     def _on_item_changed(self, item: QTableWidgetItem) -> None:
         """编辑结束后按数值 ID 重排，非法输入保留到保存时提示。"""
+        if item.toolTip() != item.text():
+            self.table.blockSignals(True)
+            item.setToolTip(item.text())
+            self.table.blockSignals(False)
         if item.column() == 0:
             self.table.sortItems(0, Qt.SortOrder.AscendingOrder)
         self._dirty = True
