@@ -21,6 +21,7 @@ from unittest.mock import patch
 from PySide6.QtCore import QMimeData, QPoint, QPointF, Qt, QUrl
 from PySide6.QtGui import QDragEnterEvent, QDropEvent
 from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QProgressBar
 from ground_station_core.config import LINE_FOLLOW_PROTOCOL, PROJECT_ROOT
 from ground_station_core.event_log import LogLevel
 from ground_station_core.models import CommandResult, FlightMode
@@ -589,7 +590,7 @@ def test_waypoint_editor_actions_units_and_strategy_popup_remain_usable() -> Non
         assert "CSV" in panel.import_button.toolTip()
         assert "CSV" in panel.export_button.toolTip()
         assert not panel.parentWidget().isWindow()
-        assert panel.progress.isVisible() and not panel.progress.visibleRegion().isEmpty()
+        assert panel.strategy_combo.isVisible() and not panel.strategy_combo.visibleRegion().isEmpty()
         assert panel.reference_combo.count() == 4
         assert panel.tracking_combo.count() == 2
         # 状态行平时隐藏，校准及命令结果可在执行卡内展开。
@@ -697,7 +698,7 @@ def test_waypoint_file_button_and_table_drop_replace_only_after_confirmation(
         assert math.isclose(panel.waypoints[1][3], -math.pi)
         assert panel.table.item(0, 0).text() == "1"
         assert panel.table.item(0, 1).text() == "+1.25"
-        assert panel.progress.format() == "尚未执行"
+        assert panel.progress_summary == "尚未执行"
 
         dropped = tmp_path / "dropped.csv"
         dropped.write_text(
@@ -829,14 +830,14 @@ def test_clearing_completed_waypoints_resets_stale_onboard_progress() -> None:
         )
         window.waypoints.complete_progress(1, 1)
         window.waypoints.update_progress(stale_snapshot)
-        assert window.waypoints.progress.value() == 1
-        assert "1/1" in window.waypoints.progress.format()
+        assert window.waypoints.completed_count == 1
+        assert "1/1" in window.waypoints.progress_summary
 
         window.waypoints.clear_waypoints()
         window.waypoints.update_progress(stale_snapshot)
-        assert window.waypoints.progress.value() == 0
-        assert window.waypoints.progress.maximum() == 1
-        assert window.waypoints.progress.format() == "尚未执行"
+        assert window.waypoints.completed_count == 0
+        assert not window.waypoints._submitted_count
+        assert window.waypoints.progress_summary == "尚未执行"
     finally:
         _close_window(window)
 
@@ -858,30 +859,84 @@ def test_running_waypoint_result_does_not_reset_existing_progress() -> None:
                              active_command_sequence=7, waypoint_count=2, waypoint_index=1)
         window.waypoints.update_progress(progressed)
         before = (
-            window.waypoints.progress.value(),
-            window.waypoints.progress.maximum(),
-            window.waypoints.progress.format(),
+            window.waypoints.completed_count,
+            window.waypoints._submitted_count,
+            window.waypoints.progress_summary,
         )
 
         window.waypoints.set_result("前往航点 2/2", running=True)
         assert (
-            window.waypoints.progress.value(),
-            window.waypoints.progress.maximum(),
-            window.waypoints.progress.format(),
+            window.waypoints.completed_count,
+            window.waypoints._submitted_count,
+            window.waypoints.progress_summary,
         ) == before
-        assert "等待" not in window.waypoints.progress.format()
+        assert "等待" not in window.waypoints.progress_summary
 
         # 只有真正发送下一项新任务时，才允许显式回到新的等待状态。
         window.waypoints.set_result("上一任务完成", running=False)
         window._send_waypoints(window.waypoints.waypoints)
-        assert window.waypoints.progress.value() == 0
-        assert window.waypoints.progress.format() == "等待机载任务进度…"
+        assert window.waypoints.completed_count == 0
+        assert window.waypoints.progress_summary == "等待机载任务进度…"
+    finally:
+        _close_window(window)
+
+
+def test_table_distinguishes_selection_target_calibration_and_completion() -> None:
+    """同一航线切换阶段时，选中行独立于目标，无实时目标时不再呼吸。"""
+    window, ros = _window(_operational_snapshot(armed=True))
+    try:
+        window.resize(1600, 1020)
+        window._initialize_simulation()
+        panel, banner = window.waypoints, window.activity_banner
+        table = panel.table
+        points = tuple(Waypoint(i, 0, 1, 0, True, i < 4, i) for i in range(6))
+        panel.replace_waypoints(points, "测试")
+        window._refresh()
+        ticket = window._send_waypoints(points)
+        assert ticket is not None and not panel.findChildren(QProgressBar)
+        flying = replace(ros.current_snapshot, active_mode=FlightMode.WAYPOINT,
+                         active_command_sequence=ticket, waypoint_count=6, waypoint_index=4)
+        ros.current_snapshot = flying
+        window._refresh()
+        _application().processEvents()
+        table.selectRow(1)
+        assert table.row_status(1) == "已完成" and table.row_status(4) == "待执行"
+        assert table.row_status(3) == "前往中" and table._pulse.isActive()
+        assert window.preview.canvas.current == 3 and window.preview.canvas.selected == 1
+        banner.set_message("普通消息", LogLevel.INFO)
+        window._refresh()
+        assert banner.message_label.text() == "正在前往航点 4 / 6"
+        window.manual_button.click()
+        assert not table._pulse.isActive()
+        window.workspace.tabs.button(0).click()
+        assert table._pulse.isActive()
+
+        ros.current_snapshot = replace(flying, calibration_active=True)
+        window._refresh()
+        assert table.row_status(3) == "校准中" and not table._pulse.isActive()
+        assert banner.message_label.text() == "航点 4 / 6 · Tag 3"
+        ros.current_snapshot = replace(flying, connected=False, waypoint_index=6)
+        window._refresh()
+        assert "连接中断" in window.readiness.text() and window.preview.canvas.current == -1
+        assert table.row_status(3) == "未确认" and table.completed_count == 3
+        assert not table._pulse.isActive()
+        ros.current_snapshot = flying
+        window._refresh()
+        table.selectRow(3)
+        ros.current_snapshot = _operational_snapshot(armed=True)
+        ros.results.append(CommandResult(1, ticket, "waypoints", True, "航点任务完成", True, 6, 6))
+        window._refresh()
+        assert table.currentRow() == 3 and not table._pulse.isActive()
+        assert all(table.row_status(i) == "已完成" for i in range(6))
+        assert banner.message_label.text() == "航点任务完成"
+        banner._expiry.timeout.emit()
+        assert not banner.message_label.text() and "悬停" in window.readiness.text()
     finally:
         _close_window(window)
 
 
 def test_waypoint_progress_counts_reached_points_not_current_target() -> None:
-    """飞向首点时为 0 格、切到次点时为 1 格，可靠完成后才满格。"""
+    """当前目标仍在执行，只有可靠且点数匹配的终态能确认末点。"""
     window, ros = _window(_operational_snapshot(armed=True))
     try:
         window.waypoints.queue_progress(7, 2)
@@ -893,21 +948,23 @@ def test_waypoint_progress_counts_reached_points_not_current_target() -> None:
             waypoint_index=1,
         )
         window.waypoints.update_progress(to_first)
-        assert window.waypoints.progress.value() == 0
-        assert window.waypoints.progress.format() == "已完成 0/2"
+        assert window.waypoints.completed_count == 0
+        assert window.waypoints.progress_summary == "已完成 0/2"
 
         to_second = replace(to_first, waypoint_index=2)
         window.waypoints.update_progress(to_second)
-        assert window.waypoints.progress.value() == 1
-        assert window.waypoints.progress.format() == "已完成 1/2"
+        assert window.waypoints.completed_count == 1
+        assert window.waypoints.progress_summary == "已完成 1/2"
 
         complete = replace(to_second, active_mode=FlightMode.HOVER)
         window.waypoints.update_progress(complete)
-        assert window.waypoints.progress.value() == 1
+        assert window.waypoints.completed_count == 1
+        window.waypoints.complete_progress(3, 3)
+        assert window.waypoints.completed_count == 1 and "未确认" in window.waypoints.progress_summary
         window.waypoints.complete_progress(2, 2)
         window.waypoints.update_progress(complete)
-        assert window.waypoints.progress.value() == 2
-        assert window.waypoints.progress.format() == "已完成 2/2"
+        assert window.waypoints.completed_count == 2
+        assert window.waypoints.progress_summary == "已完成 2/2"
     finally:
         _close_window(window)
 
@@ -937,7 +994,7 @@ def test_waypoint_terminal_result_fills_progress_when_land_hides_hover_status() 
             waypoint_count=2,
         )
         window.waypoints.update_progress(to_last)
-        assert window.waypoints.progress.value() == 1
+        assert window.waypoints.completed_count == 1
 
         # 完成后立即降落会清空 ControlStatus 的航点字段；中间
         # HOVER 2/2 帧可能未被 GUI 采到，但可靠终态仍带 2/2。
@@ -961,10 +1018,10 @@ def test_waypoint_terminal_result_fills_progress_when_land_hides_hover_status() 
         )
         window._refresh()
 
-        assert window.waypoints.progress.value() == 2
-        assert window.waypoints.progress.maximum() == 2
-        assert window.waypoints.progress.format() == "已完成 2/2"
-        assert "航点任务完成" in window.waypoints.progress.toolTip()
+        assert window.waypoints.completed_count == 2
+        assert window.waypoints._submitted_count == 2
+        assert window.waypoints.progress_summary == "已完成 2/2"
+        assert "航点任务完成" in window.waypoints.execution_card.toolTip()
         assert window.waypoints.status_label.isHidden()
 
         # 已消费终态的重复/迟到结果不再属于当前 ticket，不能在操作者
@@ -983,8 +1040,8 @@ def test_waypoint_terminal_result_fills_progress_when_land_hides_hover_status() 
             )
         )
         window._refresh()
-        assert window.waypoints.progress.value() == 0
-        assert window.waypoints.progress.format() == "尚未执行"
+        assert window.waypoints.completed_count == 0
+        assert window.waypoints.progress_summary == "尚未执行"
     finally:
         _close_window(window)
 
@@ -1068,11 +1125,11 @@ def test_unknown_tag_service_rejection_is_visible_in_gui() -> None:
         assert pending == {}
         assert window.waypoints.status_label.isVisible()
         assert window.waypoints.status_label.text() == message
-        assert message in window.waypoints.progress.toolTip()
+        assert message in window.waypoints.execution_card.toolTip()
         assert not window._waypoint_running and window._active_waypoint_ticket is None
         assert "waypoints" not in window._pending_commands
         assert window.waypoints.send_button.isEnabled()
-        assert window.waypoints.progress.value() == 0
+        assert window.waypoints.completed_count == 0
         controller._poll_pending_services(pending)
         assert len(controller.results_after(0)) == 1
     finally:
@@ -1222,8 +1279,8 @@ def test_resizing_and_observing_locked_route_never_changes_flight() -> None:
         assert table.isEnabled() and not table.item(0, 6).flags() & Qt.ItemFlag.ItemIsUserCheckable
         ros.current_snapshot = replace(ros.current_snapshot, onboard_available=False, waypoint_index=1)
         window._refresh()
-        assert "上次进度" in panel.progress.toolTip()
-        assert "最近记录" in panel.status_label.text() and panel.progress.value() == 1
+        assert "上次进度" in panel.execution_card.toolTip()
+        assert "最近记录" in panel.status_label.text() and panel.completed_count == 1
         assert window.preview.canvas.current == -1 and not window.preview.canvas.trace
         assert not changes and not ros.calls
     finally:
@@ -1360,15 +1417,15 @@ def test_progress_distinguishes_pending_rejected_and_external_mission() -> None:
         panel.replace_waypoints(((1., 0., 1., 0.), (2., 0., 1., 0.)), "新任务")
         window._refresh()
         ticket = window._send_waypoints(panel.waypoints)
-        assert "等待" in panel.progress.format() and panel.progress.maximum() == 2
+        assert "等待" in panel.progress_summary and panel._submitted_count == 2
         ros.current_snapshot = replace(previous, active_mode=FlightMode.WAYPOINT,
                                        active_command_sequence=77, waypoint_count=2, waypoint_index=2)
         window._refresh()
-        assert panel.progress.value() == 0 and window.preview.canvas.current == -1
+        assert panel.completed_count == 0 and window.preview.canvas.current == -1
         ros.current_snapshot = previous
         ros.results.append(CommandResult(1, ticket, "waypoints", False, "拒绝测试"))
         window._refresh()
-        assert "拒绝" in panel.status_label.text() and "0/5" not in panel.progress.format()
+        assert "拒绝" in panel.status_label.text() and "0/5" not in panel.progress_summary
         panel.clear_waypoints()
         ros.current_snapshot = replace(previous, active_mode=FlightMode.WAYPOINT, waypoint_index=3,
                                        active_command_sequence=76, control_authority=False)
@@ -1395,7 +1452,7 @@ def test_conflict_stops_pose_capture_and_calibration_history_does_not_move() -> 
         assert len(panel.waypoints) == 1
         window._refresh()
         assert panel.status_label.isHidden()
-        assert "最近校准" in panel.progress.toolTip() and "#3" not in panel.progress.toolTip()
+        assert "最近校准" in panel.execution_card.toolTip() and "#3" not in panel.execution_card.toolTip()
     finally:
         _close_window(window)
 
@@ -1420,11 +1477,11 @@ def test_avoidance_execution_supersedes_wait_only_for_its_own_active_task() -> N
         assert wait in panel.status_label.text()
         ros.current_snapshot = replace(executing, avoidance_state=3, avoidance_detail="制动")
         window._refresh()
-        assert window.activity_banner.message_label.text() == wait
+        assert window.readiness.text() == "避障等待中" and "制动" in window.activity_banner.message_label.text()
         ros.current_snapshot = executing
         window._refresh()
         assert "执行中" in panel.status_label.text() and wait not in panel.status_label.text()
-        assert "等待结束" in window.activity_banner.message_label.text()
+        assert window.readiness.text() == "航点执行中" and "正在前往航点 1 / 1" in window.activity_banner.message_label.text()
         panel.set_result(wait, running=True)
         window.activity_banner.set_message("其他告警", LogLevel.WARN)
         window._refresh()

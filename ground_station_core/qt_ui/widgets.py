@@ -381,27 +381,32 @@ class StatusBadge(QFrame):
 
 
 class ActivityBanner(QFrame):
-    """在状态行内集中显示最近一次工作流或命令状态。"""
+    """主状态始终由飞行快照驱动，次要位置显示实时目标或短时事件。"""
 
     def __init__(self, parent: QWidget | None = None) -> None:
-        """创建固定前缀与可换行消息标签。"""
+        """为主状态保留优先宽度，长消息省略时可悬停查看全文。"""
         super().__init__(parent)
         self.setObjectName("activityBanner")
         self.setProperty("tone", "debug")
-        self.setProperty("activityState", "idle")
         self.setFixedHeight(CONTROL_HEIGHT)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(7, 3, 7, 3)
-        layout.setSpacing(7)
-        prefix = QLabel("动态")
-        prefix.setObjectName("mutedLabel")
-        self.message_label = ElidedLabel("等待初始化仿真或连接实机机载服务")
-        self.message_label.setWordWrap(False)
-        self.message_label.setTextFormat(Qt.TextFormat.PlainText)
-        self.message_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        layout.addWidget(prefix)
+        layout.setContentsMargins(30, 1, 8, 1)
+        layout.setSpacing(12)
+        self.title = ElidedLabel()
+        self.title.setObjectName("readiness")
+        self.title.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
+        self.title.setMinimumWidth(1)
+        self.message_label = ElidedLabel()
+        layout.addWidget(self.title)
         layout.addWidget(self.message_label, 1)
+        self._detail = ""
+        self._tone = "neutral"
+        self._message = ""
+        self._event_state = "idle"
+        self._expiry = QTimer(self)
+        self._expiry.setSingleShot(True)
+        self._expiry.timeout.connect(self.clear_message)
         self._phase = 0.0
         self._state = "idle"
         self._glow = CachedShadowEffect(
@@ -447,12 +452,30 @@ class ActivityBanner(QFrame):
             self.update()
 
     def paintEvent(self, event: QPaintEvent) -> None:
-        """在文字下方绘制向右移动的蓝色光带或脉冲边框。"""
+        """常驻状态图标使用几何绘制，不依赖系统字体的符号覆盖。"""
         super().paintEvent(event)
-        if self._state == "idle":
-            return
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.save()
+        painter.translate(16, self.height() // 2)
+        painter.setPen(self.title.palette().windowText().color())
+        painter.drawEllipse(QPoint(), 7, 7)
+        if self._tone == "good":
+            painter.drawLine(-4, 0, -1, 3)
+            painter.drawLine(-1, 3, 4, -3)
+        elif self._tone == "active":
+            painter.drawLine(-3, 0, 3, 0)
+            painter.drawLine(0, -3, 3, 0)
+            painter.drawLine(0, 3, 3, 0)
+        elif self._tone in ("bad", "warn"):
+            painter.drawLine(0, -4, 0, 1)
+            painter.drawPoint(0, 4)
+        else:
+            painter.drawLine(-3, 0, 3, 0)
+        painter.restore()
+        if self._state == "idle":
+            painter.end()
+            return
         rect = QRectF(self.rect()).adjusted(1.5, 1.5, -1.5, -1.5)
         path = QPainterPath()
         path.addRoundedRect(rect, 7, 7)
@@ -472,37 +495,76 @@ class ActivityBanner(QFrame):
             painter.drawRoundedRect(rect, 7, 7)
         painter.end()
 
+    def set_status(self, title: str, tone: str, reason: str = "", detail: str = "") -> None:
+        """固定主状态和保护原因，进入执行或告警时撤销过期的普通反馈。"""
+        set_text_if_changed(self.title, title)
+        set_tooltip_if_changed(self.title, title if not reason or reason in title else f"{title}\n{reason}")
+        self._detail = detail
+        if self.title.property("tone") != tone:
+            self._tone = tone
+            self.title.setProperty("tone", tone)
+            repolish(self.title)
+        if self._message and self._event_state not in ("error", "warning") and (detail or tone == "bad"):
+            self.clear_message()
+        else:
+            self._render()
+
+    def clear_message(self) -> None:
+        """短时事件结束后回到当前状态，不还原旧快照。"""
+        self._expiry.stop()
+        self._message = ""
+        self._event_state = "idle"
+        self._render()
+
     def set_message(
         self, message: str, level: LogLevel = LogLevel.DEBUG, *, state: str | None = None
     ) -> None:
-        """日志等级保持原样；调用方可用权威流程状态覆盖默认动画。"""
+        """独立事件只占用副文案，普通消息不能覆盖告警或执行目标。"""
         tones = {
             LogLevel.DEBUG: "debug",
             LogLevel.INFO: "info",
             LogLevel.WARN: "warn",
             LogLevel.ERROR: "error",
         }
-        tone = tones[level]
-        if self.property("tone") != tone:
-            self.setProperty("tone", tone)
-            repolish(self)
-        set_text_if_changed(self.message_label, message)
-        set_tooltip_if_changed(self, message)
         state = state or {
             LogLevel.DEBUG: "idle", LogLevel.INFO: "success",
             LogLevel.WARN: "error", LogLevel.ERROR: "error",
         }[level]
-        # 底色和动画共用流程状态，日志等级仅保留为源端信息。
-        if self.property("activityState") != state:
-            self.setProperty("activityState", state)
+        # 本帧命令回执先于快照标题到达；暂存完成回执，待本帧撤下实时目标后显示。
+        masked = state not in ("error", "warning") and (self._detail or self._tone == "bad")
+        if masked and self._event_state in ("error", "warning"):
+            return
+        self.setProperty("tone", tones[level])
+        self._message = message
+        self._event_state = state
+        # 普通操作反馈停留 4 秒，异常留出更长阅读时间。
+        self._expiry.start(8000 if state in ("error", "warning") else 4000)
+        if not masked:
+            self._render(new_event=True)
+
+    def _render(self, *, new_event: bool = False) -> None:
+        """刷新样式时保持正在播放的动画，避免 10 Hz 遥测重启动画。"""
+        message = self._message or self._detail
+        set_text_if_changed(self.message_label, message)
+        set_tooltip_if_changed(self, "\n".join(filter(None, (self.title.toolTip(), message))))
+        state = self._event_state
+        tone = self._tone
+        if tone == "bad" or state == "error":
+            tone, state = "bad", "error"
+        elif state == "warning":
+            tone = "warn"
+        elif tone == "warn" and state == "success":
+            state = "idle"
+        if self.property("displayTone") != tone:
+            self.setProperty("displayTone", tone)
             repolish(self)
         # 连续进度消息不重置扫光，独立成功事件则重新播放一次。
-        if state != self._state or state == "success":
+        if state != self._state or (new_event and state == "success"):
             self._animation.stop()
             self._hidden_at = None
             self._state = state
             self._animate(0.0)
-            if state != "idle":
+            if state in ("busy", "success", "error"):
                 self._animation.setDuration(1400 if state == "busy" else 1200)
                 self._animation.setLoopCount(1 if state == "success" else -1)
                 self._animation.start()

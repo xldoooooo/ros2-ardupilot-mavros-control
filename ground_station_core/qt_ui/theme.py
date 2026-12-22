@@ -31,7 +31,6 @@ COLORS = {
     "success": "#08745f",
     "success_hover": "#1b5c44",
     "success_soft": "#e4f5f0",
-    "progress_fill": "#92d5c4",  # 深色计数须同时在进度条两侧可读。
     "warning": "#946200",
     "warning_soft": "#fff4d6",
     "danger": "#ad372d",
@@ -340,30 +339,17 @@ QPushButton#navigationMode:disabled QLabel[selected="true"] {{
     background: #dcebf6; color: #205b85;
 }}
 QPushButton#navigationMode:hover {{ border-color: {COLORS['accent']}; }}
-QLabel#readiness {{
-    border: 1px solid transparent;
-    padding: 0 8px; font-weight: 700;
-    border-radius: {CONTROL_RADIUS}px;
-    background: {COLORS['inactive']};
-    color: {COLORS['muted']};
-}}
-QLabel#readiness[tone="good"] {{ color: {COLORS['success']}; background: {COLORS['success_soft']}; }}
-QLabel#readiness[tone="warn"] {{ color: {COLORS['warning']}; background: {COLORS['warning_soft']}; }}
-QLabel#readiness[tone="bad"] {{ color: {COLORS['danger']}; background: {COLORS['danger_soft']}; }}
-QLabel#readiness[tone="active"] {{ color: {COLORS['accent']}; background: {COLORS['accent_soft']}; }}
+QLabel#readiness {{ font-weight: 700; color: {COLORS['muted']}; }}
+QLabel#readiness[tone="good"] {{ color: {COLORS['success']}; }}
+QLabel#readiness[tone="warn"] {{ color: {COLORS['warning']}; }}
+QLabel#readiness[tone="bad"] {{ color: {COLORS['danger']}; }}
+QLabel#readiness[tone="active"] {{ color: {COLORS['accent']}; }}
 QLabel#flightFact {{ padding: 0 5px; font-weight: 600; }}
-QFrame#activityBanner[activityState="idle"] {{
-    background: #e4f1fb; border-color: {COLORS['border']};
-}}
-QFrame#activityBanner[activityState="busy"] {{
-    background: #eaf2f8; border-color: #b9cfdf;
-}}
-QFrame#activityBanner[activityState="success"] {{
-    background: #e8f6ee; border-color: #a7d9bc;
-}}
-QFrame#activityBanner[activityState="error"] {{
-    background: {COLORS['danger_soft']}; border-color: #dda69f;
-}}
+QFrame#activityBanner {{ background: {COLORS['inactive']}; border: none; }}
+QFrame#activityBanner[displayTone="active"] {{ background: {COLORS['accent_soft']}; }}
+QFrame#activityBanner[displayTone="good"] {{ background: {COLORS['success_soft']}; }}
+QFrame#activityBanner[displayTone="warn"] {{ background: {COLORS['warning_soft']}; }}
+QFrame#activityBanner[displayTone="bad"] {{ background: {COLORS['danger_soft']}; }}
 QMenuBar {{
     background: {COLORS['surface']};
     border-bottom: 1px solid {COLORS['border']};
@@ -557,6 +543,7 @@ QLineEdit:disabled, QComboBox:disabled, QDoubleSpinBox:disabled, QSpinBox:disabl
     background: {COLORS['inactive']};
     border-color: {COLORS['border']};
 }}
+QComboBox#waypointStrategyCombo:disabled {{ color: {COLORS['muted']}; }}
 QDoubleSpinBox::up-button, QDoubleSpinBox::down-button,
 QSpinBox::up-button, QSpinBox::down-button {{
     subcontrol-origin: border;
@@ -594,19 +581,6 @@ QCheckBox#logLevelDebug {{ color: {COLORS['muted']}; }}
 QCheckBox#logLevelInfo {{ color: {COLORS['text']}; }}
 QCheckBox#logLevelWarn {{ color: {COLORS['warning']}; }}
 QCheckBox#logLevelError {{ color: {COLORS['danger']}; }}
-QProgressBar {{
-    min-height: {FIELD_HEIGHT}px;
-    max-height: {FIELD_HEIGHT}px;
-    background: {COLORS['surface_alt']};
-    border: 1px solid {COLORS['border_strong']};
-    border-radius: {CONTROL_RADIUS}px;
-    text-align: center;
-}}
-QProgressBar::chunk {{ background: {COLORS['accent']}; border-radius: 2px; }}
-QProgressBar#waypointProgress::chunk {{
-    background: {COLORS['progress_fill']};
-    border-radius: 2px;
-}}
 QTableWidget, QTextEdit {{
     background: white;
     alternate-background-color: {COLORS['surface_alt']};

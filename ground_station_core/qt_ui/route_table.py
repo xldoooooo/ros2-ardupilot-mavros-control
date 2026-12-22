@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import math
+from time import monotonic
 
-from PySide6.QtCore import QEvent, QSignalBlocker, QSize, Qt, Signal
-from PySide6.QtGui import QBrush, QColor, QKeySequence, QPen
+from PySide6.QtCore import QEvent, QPoint, QRect, QSignalBlocker, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QBrush, QColor, QKeySequence, QPainter, QPen, QPolygon
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -22,16 +23,87 @@ from .theme import COLORS
 
 # 任务属性列不依赖可见标题；切换布局不移动底层单元格。
 BOOLEAN_FIELDS = {5: "is_inspection", 6: "is_calibration", 8: "continue_window"}
-_TYPE_STYLES = {
-    (False, False): ("普通", "muted", None),
-    (True, False): ("巡检", "success", "success_soft"),
-    (False, True): ("校准", "warning", "warning_soft"),
-    (True, True): ("巡检 + 校准", "accent", "warning_soft"),
+_KINDS = {
+    (False, False): "普通", (True, False): "巡检",
+    (False, True): "校准", (True, True): "巡检 + 校准",
 }
 _HEADERS = ("序号", "X / m", "Y / m", "Z / m", "Yaw / °", "巡检", "校准", "Tag ID", "沿窗", "生效")
+_PULSE_SECONDS = 1.8  # 只对移动目标的图标做缓慢呼吸。
 
 
-class _CheckCell(QStyledItemDelegate):
+class RouteCell(QStyledItemDelegate):
+    """所有列共用执行底色，选中框由表格在整行绘制，避免覆盖进度。"""
+
+    def initStyleOption(self, option, index):  # noqa: N802
+        super().initStyleOption(option, index)
+        table = self.parent()
+        option.state &= ~QStyle.StateFlag.State_Selected
+        if index.row() == table.target_row:
+            option.backgroundBrush = QBrush(QColor(COLORS["accent_soft"]))
+            option.font.setBold(True)
+        elif index.row() < table.completed_count:
+            option.backgroundBrush = QBrush(QColor(COLORS["success_soft"]))
+
+
+class _NumberCell(RouteCell):
+    """序号、状态图标和可选文字均在首列内绘制，复制时仍返回纯数字。"""
+
+    def paint(self, painter, option, index):
+        table = self.parent()
+        opt = QStyleOptionViewItem(option)
+        self.initStyleOption(opt, index)
+        opt.text = ""
+        opt.widget.style().drawControl(QStyle.ControlElement.CE_ItemViewItem, opt, painter, opt.widget)
+        row = index.row()
+        active = row == table.target_row
+        done = row < table.completed_count
+        status = table.row_status(row)
+        color = QColor(COLORS["accent" if active else "success" if done else "muted"])
+        rect = opt.rect
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        if active:
+            painter.fillRect(rect.left(), rect.top(), 4, rect.height(), color)
+        # 预留三位序号和光晕，窄屏仅省略文字。
+        x = rect.left() + table.number_width - 15
+        painter.setPen(color)
+        font = opt.font
+        font.setBold(active or done)
+        painter.setFont(font)
+        number_rect = QRect(rect.left() + 5, rect.top(), table.number_width - 31, rect.height())
+        painter.drawText(number_rect, Qt.AlignmentFlag.AlignCenter, str(row + 1))
+        if table.show_status_text:
+            painter.drawText(rect.adjusted(table.number_width - 2, 0, -4, 0), Qt.AlignmentFlag.AlignCenter, status)
+        painter.translate(x, rect.center().y())
+        painter.setPen(Qt.PenStyle.NoPen)
+        if status == "前往中":
+            pulse = math.sin(math.pi * monotonic() / _PULSE_SECONDS) ** 2
+            halo = QColor(color)
+            halo.setAlphaF(0.10 + pulse * 0.20)
+            painter.setBrush(halo)
+            radius = min(rect.height() // 2, 9 + round(4 * pulse))
+            painter.drawEllipse(QPoint(), radius, radius)
+        if done or active:
+            painter.setBrush(color)
+            painter.drawEllipse(QPoint(), 8, 8)
+            painter.setPen(QPen(QColor(COLORS["surface"]), 2))
+            if done:
+                painter.drawPolyline(QPolygon([QPoint(-4, 0), QPoint(-1, 3), QPoint(4, -3)]))
+            elif status == "校准中":
+                painter.drawPolygon(QPolygon([QPoint(0, -4), QPoint(4, 0), QPoint(0, 4), QPoint(-4, 0)]))
+            elif status == "等待中":
+                painter.drawLine(-2, -3, -2, 3)
+                painter.drawLine(2, -3, 2, 3)
+            else:
+                painter.setBrush(QColor(COLORS["surface"]))
+                painter.drawPolygon(QPolygon([QPoint(-2, -3), QPoint(3, 0), QPoint(-2, 3)]))
+        else:
+            painter.setPen(color)
+            painter.drawEllipse(QPoint(), 5, 5)
+        painter.restore()
+
+
+class _CheckCell(RouteCell):
     """将复选框对齐到表头中心，保留可访问的检查状态和键盘行为。"""
 
     def paint(self, painter, option, index):
@@ -82,6 +154,8 @@ class RouteTable(QTableWidget):
         self.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.setMinimumHeight(112)
+        self.setItemDelegate(RouteCell(self))
+        self.setItemDelegateForColumn(0, _NumberCell(self))
         checks = _CheckCell(self)
         for column in BOOLEAN_FIELDS:
             self.setItemDelegateForColumn(column, checks)
@@ -100,7 +174,14 @@ class RouteTable(QTableWidget):
         self.compact = False
         self._dense = False
         self._editable = False
-        self._progress = (0, -1)
+        self.completed_count = 0
+        self.target_row = -1
+        self._target_status = ""
+        self._pulse = QTimer(self)
+        self._pulse.setInterval(40)
+        self._pulse.timeout.connect(self._update_symbol)
+        self.verticalScrollBar().valueChanged.connect(self._sync_pulse)
+        self.horizontalScrollBar().valueChanged.connect(self._sync_pulse)
         self._widths = []
         self.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.measure()
@@ -138,7 +219,8 @@ class RouteTable(QTableWidget):
         """批量写入只读显示值，数值编辑器仍从活动列表读取原始精度。"""
         with QSignalBlocker(self):
             self.setRowCount(len(points))
-            self._progress = (0, -1)
+            self.completed_count, self.target_row, self._target_status = 0, -1, ""
+            self._pulse.stop()
             for row, point in enumerate(points):
                 values = (str(row + 1), f"{point.x:+.2f}", f"{point.y:+.2f}", f"{point.z:+.2f}",
                           f"{math.degrees(point.yaw):+.1f}", "", "", str(point.calibration_tag_id), "", "")
@@ -164,7 +246,7 @@ class RouteTable(QTableWidget):
         first = True
         with QSignalBlocker(self):
             for row, point in enumerate(points):
-                kind, foreground, background = _TYPE_STYLES[point.is_inspection, point.is_calibration]
+                kind = _KINDS[point.is_inspection, point.is_calibration]
                 description = kind + "航点"
                 rule = "—"
                 if point.is_calibration:
@@ -176,15 +258,12 @@ class RouteTable(QTableWidget):
                     first = False
                 else:
                     description += " · Tag 与沿窗不生效"
-                for column in (0, 5, 6):
-                    item = self.item(row, column)
-                    item.setForeground(QColor(COLORS[foreground]))
-                    # 普通行恢复默认画刷，让序号和复选框也沿用隔行底色。
-                    item.setBackground(QColor(COLORS[background]) if background else QBrush())
-                    item.setToolTip(description)
+                for column in (5, 6):
+                    self.item(row, column).setToolTip(description)
                 cell = self.item(row, 9)
                 cell.setToolTip(description)
-                cell.setForeground(QColor(COLORS["warning" if point.is_calibration else "muted"]))
+                self._describe_row(row)
+                cell.setForeground(QColor(COLORS["muted"]))
                 summary = kind.replace(" + ", "+")
                 if point.is_calibration:
                     summary += f" · {rule}\nTag {point.calibration_tag_id}"
@@ -205,7 +284,9 @@ class RouteTable(QTableWidget):
         header_padding = 12 if self._dense else 14
         value_padding = 8 if self._dense else 14
         self._widths = [hf.horizontalAdvance(title) + header_padding for title in _HEADERS]
-        for column, sample in ((0, "256 ▶"), (1, "+0.00"), (2, "+0.00"), (3, "+0.00"),
+        self.number_width = fm.horizontalAdvance("256") + 36
+        self._widths[0] = self.number_width
+        for column, sample in ((1, "+0.00"), (2, "+0.00"), (3, "+0.00"),
                                (4, "-180.0"), (7, "Tag ID")):
             width = max((fm.horizontalAdvance(self.item(i, column).text())
                          for i in range(self.rowCount())), default=0)
@@ -245,6 +326,11 @@ class RouteTable(QTableWidget):
                             self._widths[7] + self.fontMetrics().horizontalAdvance("Tag "))
             height = max(48, self.fontMetrics().lineSpacing() * 2 + 10)
         self.verticalHeader().setDefaultSectionSize(height)
+        label_width = self.fontMetrics().horizontalAdvance("已完成") + 8
+        self.show_status_text = width - sum(widths) >= label_width
+        if self.show_status_text:
+            widths[0] += label_width
+        self.horizontalHeaderItem(0).setText("序号 / 状态" if self.show_status_text else "序号")
         extra = max(0, width - sum(widths))
         columns = (1, 2, 3, 4) if compact else (1, 2, 3, 4, 5, 6, 7, 8, 9)
         for i, column in enumerate(columns):
@@ -257,6 +343,7 @@ class RouteTable(QTableWidget):
         super().resizeEvent(event)
         if getattr(self, "_widths", None):
             self._fit()
+            self._sync_pulse()
 
     def closeEditor(self, editor, hint):  # noqa: N802
         """Tag 编辑中暂缓收列，结束后按当前可用宽度重新判断。"""
@@ -268,15 +355,64 @@ class RouteTable(QTableWidget):
         if event.type() == QEvent.Type.FontChange and getattr(self, "_widths", None):
             self.measure()
 
-    def set_progress(self, completed: int, current: int) -> None:
-        """完成和目标仅标在序号，不改选择、焦点或检查状态。"""
-        if self._progress == (completed, current):
+    def row_status(self, row: int) -> str:
+        """区分执行目标、历史完成记录与尚未确认的其余点。"""
+        if row < self.completed_count:
+            return "已完成"
+        if row == self.target_row:
+            return self._target_status
+        return self._target_status if self.target_row < 0 and self._target_status else "待执行"
+
+    def _describe_row(self, row: int) -> None:
+        item = self.item(row, 0)
+        status = self.row_status(row)
+        item.setData(Qt.ItemDataRole.AccessibleTextRole, f"航点 {row + 1}，{status}")
+        item.setToolTip(f"{status} · {self.item(row, 9).toolTip()}")
+
+    def set_progress(self, completed: int, current: int, status: str = "") -> None:
+        """仅在任务状态变化时刷新，无需修改选择、焦点或复选框。"""
+        if (self.completed_count, self.target_row, self._target_status) == (completed, current, status):
             return
-        self._progress = (completed, current)
+        self.completed_count, self.target_row, self._target_status = completed, current, status
         with QSignalBlocker(self):
             for row in range(self.rowCount()):
-                mark = " ✓" if row < completed else " ▶" if row == current else ""
-                self.item(row, 0).setText(f"{row + 1}{mark}")
+                self._describe_row(row)
+        self.viewport().update()
+        self._sync_pulse()
+
+    def _update_symbol(self) -> None:
+        self.viewport().update(self.visualItemRect(self.item(self.target_row, 0)))
+
+    def _sync_pulse(self) -> None:
+        """隐藏、移出视口、等待和校准期间不触发动画帧。"""
+        visible = (self._target_status == "前往中" and 0 <= self.target_row < self.rowCount() and self.isVisible()
+                   and self.viewport().rect().intersects(self.visualItemRect(self.item(self.target_row, 0))))
+        if visible and not self._pulse.isActive():
+            self._pulse.start()
+        elif not visible:
+            self._pulse.stop()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._sync_pulse()
+
+    def hideEvent(self, event):
+        self._pulse.stop()
+        super().hideEvent(event)
+
+    def paintEvent(self, event):
+        """虚线只标出用户选择，即使选中执行目标也保留底色和图标。"""
+        super().paintEvent(event)
+        row = self.currentRow()
+        if row < 0 or not self.item(row, 0).isSelected():
+            return
+        painter = QPainter(self.viewport())
+        painter.setPen(QPen(QColor(COLORS["muted"]), 1, Qt.PenStyle.DashLine))
+        rect = QRect(0, self.rowViewportPosition(row), self.viewport().width(), self.rowHeight(row))
+        inset = 1 if self._dense else 2
+        left = 5 if row == self.target_row else 2
+        painter.drawRect(rect.adjusted(left, inset, -3, -inset - 1))
+        painter.end()
 
     def keyPressEvent(self, event):
         """复制当前整行，始终包含折叠的属性。"""

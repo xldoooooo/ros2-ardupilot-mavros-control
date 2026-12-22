@@ -315,10 +315,10 @@ class OperationsPanel(QWidget):
         self.environment_layout.setSpacing(7)
         self.session_row = QHBoxLayout()
         self.session_row.setSpacing(5)
-        self.environment_layout.addLayout(self.session_row, 3)
+        self.environment_layout.addLayout(self.session_row)
         self.activity_row = QHBoxLayout()
         self.activity_row.setSpacing(6)
-        self.environment_layout.addLayout(self.activity_row, 2)
+        self.environment_layout.addLayout(self.activity_row, 1)
         self.simulation_button = self._button(
             "启动仿真", "primary", "simulationButton"
         )

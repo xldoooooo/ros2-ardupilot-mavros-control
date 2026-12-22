@@ -15,7 +15,8 @@
 | 基础 | 应用创建后调用 `apply_theme(app)` 一次。内嵌页继承主窗主题，保留独立入口时按本进程版本选择主题。 |
 | 字体 | 正文 13、标题 14 个逻辑像素，优先 Noto Sans CJK SC。实际位姿用等宽数字。窄屏先压缩低频内容，保留完整坐标和单位。 |
 | 尺寸 | 按钮、输入框、选框外高用 `CONTROL_HEIGHT`，默认 28。QSS 内容高度为 `FIELD_HEIGHT`，上下边框各 1。圆角用 `CONTROL_RADIUS`，默认 6。尺寸均为 Qt 逻辑像素。 |
-| 分区 | `Card` 提供标题、帮助和内容区。短时状态用 `ActivityBanner`，较长的单行动态内容用 `ElidedLabel` 并保留完整提示。 |
+| 分区 | `Card` 提供标题、帮助和内容区。`ActivityBanner.set_status` 更新全局状态与目标，`set_message` 显示短时反馈，保护原因始终保留。较长的单行动态内容用 `ElidedLabel` 并保留完整提示。 |
+| 航点 | `RouteWorkspace.update_status` 向表格和预览分发进度。`RouteCell` 按执行状态绘制整行，序号列绘制图标，表格最后叠加选中虚线框。巡检与校准属性只用复选框或任务文字表达。 |
 | 操作 | 普通操作用默认色，`role` 取 `primary`、`success`、`danger` 分别表示主操作、确认、危险动作。紧凑按钮设置 `compact`，页签设置 `viewTab`。 |
 | 状态 | 标签 `readiness` 的 `tone` 取 `neutral`、`active`、`good`、`warn`、`bad`。始终写明状态和原因。属性变化才调用 `repolish`，避免遥测刷新时反复排版。 |
 | 输入 | 数值和枚举优先用 `NoWheelDoubleSpinBox` 及 `DownwardComboBox`。坐标系切换用 `NavigationModeSwitch`，真实状态跟随机载回读。 |

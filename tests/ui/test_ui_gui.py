@@ -393,7 +393,9 @@ def test_header_uses_authoritative_pose_and_takeoff_gate_in_both_sessions() -> N
             assert controls.mode_summary_value.text() == "GUIDED"
             assert controls.mode_summary_value.isVisible() and not controls.compact_mode.isVisible()
             assert controls.mode_summary_value.parentWidget().x() > controls.rate_summary_value.parentWidget().x()
-            assert window.waypoints.selected_strategy().label in window.strategy_label.text()
+            assert window.waypoints.strategy_combo.currentText() == window.waypoints.selected_strategy().label
+            assert window.readiness.parentWidget() is window.activity_banner
+            assert not any("飞行策略" in label.text() for label in controls.environment_card.findChildren(QLabel))
             assert controls.takeoff_button.isEnabled() and window.readiness.text() == "可起飞"
             values = (controls.x_summary_value, controls.y_summary_value,
                       controls.altitude_summary_value, controls.heading_summary_value)
@@ -417,10 +419,15 @@ def test_header_uses_authoritative_pose_and_takeoff_gate_in_both_sessions() -> N
                 ros.current_snapshot = replace(state, battery_valid=True, battery_voltage=20.0)
                 window._refresh()
                 assert not controls.takeoff_button.isEnabled() and "电池" in window.readiness.text()
+                assert "电池" not in window.activity_banner.message_label.text()
+                ros.current_snapshot = replace(ros.current_snapshot, local_position_valid=False)
+                window._refresh()
+                assert "定位" in window.readiness.text() and "电池" in window.activity_banner.message_label.text()
             window._pending_commands.add("takeoff")
             ros.current_snapshot = state
             window._refresh()
             assert not controls.takeoff_button.isEnabled() and "回执" in window.readiness.text()
+            assert "电池" not in window.activity_banner.message_label.text()
             window._pending_commands.clear()
             ros.current_snapshot = replace(state, endpoint_conflict=True)
             window._refresh()
@@ -553,11 +560,11 @@ def test_log_and_active_calibration_remain_visible_on_short_desktop() -> None:
             if index:
                 window.log_buttons[index].click()
             _application().processEvents()
-            for widget in (panel.progress, panel.status_label, window.log_pages.currentWidget(),
+            for widget in (window.activity_banner, panel.status_label, window.log_pages.currentWidget(),
                            window.operations.hover_button, window.operations.land_button):
                 assert widget.visibleRegion().contains(widget.rect().center())
             assert "等待融合结果" in panel.status_label.text()
-            assert "1/2" in panel.progress.format()
+            assert "1/2" in panel.progress_summary
         window.manual_button.click()
         _application().processEvents()
         back = window.workspace.tabs.button(0)

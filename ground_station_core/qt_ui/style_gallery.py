@@ -12,7 +12,6 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
-    QProgressBar,
     QPushButton,
     QSpinBox,
     QTabWidget,
@@ -30,7 +29,7 @@ from .theme import (
     TITLE_FONT,
     apply_theme,
 )
-from .widgets import Card, DownwardComboBox, NavigationModeSwitch, NoWheelDoubleSpinBox
+from .widgets import ActivityBanner, Card, DownwardComboBox, NavigationModeSwitch, NoWheelDoubleSpinBox
 
 
 def _row(card: Card, *widgets: QWidget) -> None:
@@ -76,7 +75,7 @@ def create_gallery() -> QWidget:
     for widget in inputs:
         locked.toggled.connect(widget.setDisabled)
 
-    states = Card("状态与进度")
+    states = Card("全局状态")
     layout.addWidget(states)
     labels = []
     for tone, key, name in (("neutral", "muted", "离线"), ("active", "accent", "执行中"),
@@ -89,12 +88,9 @@ def create_gallery() -> QWidget:
         label.setFixedHeight(CONTROL_HEIGHT)
         labels.append(label)
     _row(states, *labels)
-    progress = QProgressBar()
-    progress.setObjectName("waypointProgress")
-    progress.setRange(0, 8)
-    progress.setValue(3)
-    progress.setFormat("已完成 %v/%m")
-    _row(states, progress)
+    banner = ActivityBanner()
+    banner.set_status("航点执行中", "active", detail="正在前往航点 4 / 6")
+    _row(states, banner)
 
     tabs = QTabWidget()
     events = EventLog()

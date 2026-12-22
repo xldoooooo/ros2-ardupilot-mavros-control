@@ -47,14 +47,14 @@ def test_waypoint_execution_and_hover_keep_the_same_workspace_height() -> None:
         QTest.qWait(40)
         assert (splitter.geometry(), panel.table.viewport().height()) == baseline
         assert panel.source_label.isHidden() and panel.status_label.isHidden()
-        assert panel.progress.value() == 2 and panel.progress.format() == "任务未完成"
-        assert message in panel.progress.toolTip() and "最近校准" in panel.progress.toolTip()
+        assert panel.completed_count == 2 and panel.progress_summary == "任务未完成"
+        assert message in panel.execution_card.toolTip() and "最近校准" in panel.execution_card.toolTip()
         assert message in window.activity_banner.message_label.text()
         assert window.preview.canvas.current == -1
 
         ticket = window._send_waypoints(panel.waypoints)
         assert ticket is not None
-        assert message not in panel.progress.toolTip()
+        assert message not in panel.execution_card.toolTip()
         ros.results.append(CommandResult(3, ticket, "waypoints", False, "任务因机载安全保护取消"))
         window._refresh()
         assert panel.status_label.isVisible() and panel.status_label.text() == "任务因机载安全保护取消"
@@ -63,7 +63,7 @@ def test_waypoint_execution_and_hover_keep_the_same_workspace_height() -> None:
 
 
 def test_compact_running_task_keeps_rows_and_actions_in_view() -> None:
-    """1366×768、150% 缩放时，日志展开仍可核对三个完整点和固定进度。"""
+    """1366×768、150% 缩放时，日志展开仍可核对三个完整点和顶部目标。"""
     window, ros = _window(_operational_snapshot(armed=True))
     try:
         window.resize(911, 512)
@@ -90,13 +90,13 @@ def test_compact_running_task_keeps_rows_and_actions_in_view() -> None:
         assert window.log_panel.isVisible()
         assert not panel.tools_button.isChecked()
         assert not panel.send_button.isEnabled()
-        assert panel.progress.value() == 1 and "1/5" in panel.progress.format()
+        assert panel.completed_count == 1 and "1/5" in panel.progress_summary
         assert "等待确认" in panel.status_label.text()
         table = panel.table
         assert _visible(table.viewport())
         assert table.viewport().height() >= sum(table.rowHeight(i) for i in range(3))
-        assert table.item(1, 0).text().endswith("▶")
-        fixed = (panel.progress, panel.send_button, panel.status_label,
+        assert table.row_status(1) == "校准中" and not table._pulse.isActive()
+        fixed = (window.activity_banner, panel.send_button, panel.status_label,
                  window.operations.hover_button, window.operations.land_button)
         assert all(_visible(widget) for widget in fixed)
         positions = [widget.mapTo(window, QPoint()) for widget in fixed]
@@ -133,12 +133,12 @@ def test_compact_editor_and_parameters_keep_inputs_across_resize() -> None:
         assert [point.x for point in panel.waypoints] == [-2.5, 3.25]
         assert all(_visible(control) for control in (
             panel.add_button, panel.add_current_button, panel.import_button, panel.export_button,
-            panel.down_button, panel.remove_button, panel.progress, panel.send_button,
+            panel.down_button, panel.remove_button, window.activity_banner, panel.send_button,
         ))
         panel.parameters_button.click()
         QTest.qWait(40)
         assert _visible(panel.reference_combo) and _visible(panel.backend_combo)
-        assert _visible(panel.progress) and _visible(panel.send_button)
+        assert _visible(panel.strategy_combo) and _visible(panel.send_button)
         panel.parameters_button.click()
         QTest.qWait(40)
         assert _visible(panel.table.viewport())
@@ -147,7 +147,7 @@ def test_compact_editor_and_parameters_keep_inputs_across_resize() -> None:
         QTest.qWait(40)
         assert not panel.tools_button.isVisible()
         assert _visible(panel.x_input) and panel.x_input.value() == -2.5
-        assert _visible(panel.import_button) and _visible(panel.progress)
+        assert _visible(panel.import_button) and _visible(panel.strategy_combo)
         assert panel.table.rowHeight(0) > dense_height
         assert all(not panel.table.isColumnHidden(column) for column in (1, 2, 3))
         panel.x_input.setFocus()
@@ -163,7 +163,7 @@ def test_compact_editor_and_parameters_keep_inputs_across_resize() -> None:
 
 
 def test_compact_long_values_only_scroll_inside_the_table() -> None:
-    """长坐标与大号 Tag 使表格出现横向滚动时，外层进度和执行按钮不随之平移。"""
+    """长坐标与大号 Tag 使表格出现横向滚动时，外层策略和执行按钮不随之平移。"""
     window, ros = _window(_operational_snapshot(armed=True))
     try:
         window.resize(911, 512)
@@ -178,7 +178,7 @@ def test_compact_long_values_only_scroll_inside_the_table() -> None:
         assert bar.maximum() > 0
         position = panel.send_button.mapTo(window, QPoint())
         bar.setValue(bar.maximum())
-        assert _visible(panel.progress) and _visible(panel.send_button)
+        assert _visible(panel.strategy_combo) and _visible(panel.send_button)
         assert panel.send_button.mapTo(window, QPoint()) == position
         assert panel.table.item(0, 7).text() == "2147483647"
         assert panel.table.viewport().rect().contains(panel.table.visualItemRect(panel.table.item(0, 7)))

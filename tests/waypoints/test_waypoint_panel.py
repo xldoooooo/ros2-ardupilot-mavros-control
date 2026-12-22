@@ -57,11 +57,11 @@ def test_new_points_are_ordinary_and_flags_can_be_combined(panel: WaypointPanel)
     assert panel.waypoints[0].is_inspection
     assert not panel.waypoints[0].is_calibration
     inspection_color = panel.table.item(0, 0).foreground().color()
-    assert inspection_color != ordinary_color
+    assert inspection_color == ordinary_color
     _toggle_checkbox(panel, 0, 6)
     _toggle_checkbox(panel, 0, 8)
     assert panel.waypoints[0][4:] == (True, True, 0, True)
-    assert panel.table.item(0, 0).foreground().color() != inspection_color
+    assert panel.table.item(0, 0).foreground().color() == ordinary_color
     assert "巡检 + 校准" in panel.table.item(0, 0).toolTip()
     _toggle_checkbox(panel, 0, 5)
     assert panel.waypoints[0][4:] == (False, True, 0, True)
@@ -169,17 +169,17 @@ def test_calibration_status_and_failure_remain_visible_without_false_completion(
     assert panel.status_label.isVisible()
     assert panel.status_label.parentWidget().content_layout.indexOf(panel.status_label) >= 0
     assert "校准中" in panel.status_label.text() and "job-42" in panel.status_label.text()
-    assert "等待融合结果" in panel.progress.toolTip()
-    assert panel.progress.value() == 0
+    assert "等待融合结果" in panel.execution_card.toolTip()
+    assert panel.completed_count == 0
     failure = replace(snapshot, active_mode=FlightMode.LAND, calibration_active=False,
                       calibration_detail="下视相机打开失败")
     panel.set_result("航点失败：下视相机打开失败，原地降落", running=False)
     panel.update_progress(failure)
     assert panel.status_label.isVisible() and "下视相机打开失败" in panel.status_label.text()
-    assert panel.progress.value() == 0
+    assert panel.completed_count == 0
     panel.update_progress(replace(failure, active_mode=FlightMode.HOVER, calibration_detail=""))
     assert "下视相机打开失败" in panel.status_label.text()
-    assert panel.progress.value() == 0
+    assert panel.completed_count == 0
     panel.complete_progress(1, 1)
     panel.update_progress(replace(snapshot, calibration_active=False))
-    assert panel.progress.value() == 1
+    assert panel.completed_count == 1

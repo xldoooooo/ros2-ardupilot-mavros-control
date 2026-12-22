@@ -96,7 +96,6 @@ from .upstream_panel import UpstreamCommunicationPanel
 from .waypoint_panel import WaypointPanel
 from .widgets import (
     ActivityBanner,
-    ElidedLabel,
     NavigationModeSwitch,
     ShadowMessageBox,
     StatusBadge,
@@ -477,18 +476,9 @@ class GroundStationWindow(QMainWindow):
         self.operations = OperationsPanel()
 
         # 飞控模式通常与状态频率相邻，窄窗改用首行的紧凑标签。
-        session = self.operations.session_row
-        self.readiness = ElidedLabel()
-        self.readiness.setObjectName("readiness")
-        self.readiness.setMinimumWidth(148)
-        self.readiness.setFixedHeight(28)
-        session.addWidget(self.readiness, 1)
-        session.addWidget(self.operations.compact_mode)
-        self.strategy_label = QLabel()
-        self.strategy_label.setTextFormat(Qt.TextFormat.PlainText)
-        self.strategy_label.setObjectName("flightFact")
-        session.addWidget(self.strategy_label)
+        self.operations.session_row.addWidget(self.operations.compact_mode)
         self.activity_banner = ActivityBanner()
+        self.readiness = self.activity_banner.title
         self.operations.activity_row.addWidget(self.activity_banner, 1)
         self.operations.activity_row.addWidget(self.operations.engineering_toggle)
 
@@ -2652,14 +2642,12 @@ class GroundStationWindow(QMainWindow):
         self.waypoints.update_current_pose(snapshot)
         self._consume_video_results()
         self._consume_results()
-        resolved_wait = self.waypoints.clear_resolved_wait(snapshot)
-        if resolved_wait and self.activity_banner.message_label.text() == resolved_wait:
-            self.activity_banner.set_message("避障等待结束，继续执行航点", LogLevel.INFO, state="busy")
+        selected = self.waypoints.selected_strategy()
         self.waypoints.update_progress(snapshot)
-        if (self._waypoint_running and self.waypoints.matches_task(snapshot)
-                and self.activity_banner.message_label.text() == self.waypoints.QUEUE_MESSAGE):
+        if selected != self.waypoints.selected_strategy():
             self.activity_banner.set_message(
-                f"机载已接收航线 · {snapshot.waypoint_count} 个航点", LogLevel.INFO, state="success"
+                f"本地选择{selected.label}，已同步机载锁定策略「{self.waypoints.selected_strategy().label}」",
+                LogLevel.WARN, state="warning",
             )
 
         cleanup_active = (
@@ -2676,7 +2664,6 @@ class GroundStationWindow(QMainWindow):
         voltage_reason = takeoff_voltage_reason(snapshot, self._connection_mode)
         if voltage_reason and not self._low_voltage_takeoff_blocked:
             self._events.warn("takeoff", voltage_reason)
-            self.activity_banner.set_message(voltage_reason, LogLevel.WARN)
         self._low_voltage_takeoff_blocked = bool(voltage_reason)
         render_key = (
             self._availability,
@@ -2712,7 +2699,6 @@ class GroundStationWindow(QMainWindow):
                 self.operations.land_button.setToolTip("请求 LAND，待回执时仍可重发")
             self._last_availability_render_key = render_key
 
-        self._refresh_flight_header(snapshot)
         self._sync_shortcut_focus(None, QApplication.focusWidget())
         self._refresh_navigation(snapshot)
         self._refresh_avoidance_backend(snapshot)
@@ -2758,6 +2744,7 @@ class GroundStationWindow(QMainWindow):
                 f"ROS 2 客户端错误：{self._ros.error}", LogLevel.ERROR
             )
         self.workspace.update_status(snapshot, self._waypoint_running, self._upstream_sequence)
+        self._refresh_flight_header(snapshot, voltage_reason)
         details = self.operations.engineering_panel
         odin = self.preview.update_snapshot(
             snapshot,
@@ -2789,7 +2776,9 @@ class GroundStationWindow(QMainWindow):
             if result.command == "avoidance_backend" and not result.success:
                 self._backend_switch_target = None
             level = LogLevel.INFO if result.success else LogLevel.ERROR
-            if not stale_waypoint_result:
+            # 常规航点推进由同一帧的目标、校准和避障状态显示，避免旧回执遮住实时阶段。
+            advancing = result.command == "waypoints" and not result.final and result.success
+            if not stale_waypoint_result and not advancing:
                 self.activity_banner.set_message(
                     result.message, level,
                     state=("error" if not result.success else
@@ -2898,11 +2887,13 @@ class GroundStationWindow(QMainWindow):
         detail = "、".join(dict.fromkeys(issues))
         return (f"{title} · {detail}" if detail else title), cause
 
-    def _refresh_flight_header(self, snapshot: VehicleSnapshot) -> None:
-        """读取已应用的起飞按钮状态，补齐忙碌、武装和待回执等具体原因。"""
+    def _refresh_flight_header(self, snapshot: VehicleSnapshot, voltage_reason: str) -> None:
+        """优先显示保护和链路问题，任务目标与表格取自同一次快照。"""
         ready = self.operations.takeoff_button.isEnabled()
         reason = self._availability.flight_reason
         warning, cause = self._flight_warning(snapshot)
+        detail = ""
+        target = self.workspace.target_status
         if ready:
             text, tone = "可起飞", "good"
         elif snapshot.endpoint_conflict:
@@ -2915,13 +2906,42 @@ class GroundStationWindow(QMainWindow):
             text = warning
             tone = "bad" if snapshot.armed or snapshot.setpoint_conflict else "warn"
             reason = cause or reason
-        elif not snapshot.onboard_available or not snapshot.connected or not snapshot.control_authority:
-            text, tone = f"不可起飞 · {reason}", "warn"
+        elif not snapshot.onboard_available or not snapshot.connected:
+            if self._waypoint_running or snapshot.armed:
+                text = "机载连接中断" if not snapshot.onboard_available else "飞控连接中断"
+                tone = "bad"
+                if self._waypoint_running:
+                    detail = "当前目标未知，保留上次确认的进度"
+            else:
+                text, tone = f"不可起飞 · {reason}", "warn"
+        elif not snapshot.control_authority:
+            if self._waypoint_running or snapshot.armed:
+                text, tone = "无控制权", "warn"
+                if self._waypoint_running:
+                    detail = "保留上次确认的进度"
+            else:
+                text, tone = f"不可起飞 · {reason}", "warn"
         elif snapshot.vehicle_abnormal:
             text = snapshot.vehicle_abnormal_reason or "飞行器异常"
             tone = "bad"
         elif "takeoff" in self._pending_commands:
             text, tone = "等待起飞回执", "warn"
+        elif snapshot.armed and snapshot.flight_strategy not in tuple(WaypointFlightStrategy):
+            text, tone = f"未知机载策略 {snapshot.flight_strategy}，请核对接口版本", "warn"
+        elif target:
+            position = f"航点 {snapshot.waypoint_index} / {snapshot.waypoint_count}"
+            if target == "等待中":
+                text, tone = ("避障超时降落", "bad") if snapshot.avoidance_state == 4 else ("避障等待中", "warn")
+                detail = position
+                if snapshot.avoidance_state != 4:
+                    detail += f" · {snapshot.avoidance_detail or '等待可行路线'}"
+            elif target == "校准中":
+                text, tone = "到点校准中", "active"
+                tag = self.workspace.target_tag
+                detail = position if tag is None else f"{position} · Tag {tag}"
+            else:
+                text, tone = "航点执行中", "active"
+                detail = f"正在前往{position}"
         elif snapshot.armed:
             text = f"已武装 · {snapshot.active_mode.value}"
             tone = "active"
@@ -2931,22 +2951,20 @@ class GroundStationWindow(QMainWindow):
             text, tone = f"未待机 · {snapshot.active_mode.value}", "warn"
         else:
             text, tone = f"不可起飞 · {reason}", "warn"
-        set_text_if_changed(self.readiness, text)
-        if self.readiness.property("tone") != tone:
-            self.readiness.setProperty("tone", tone)
-            repolish(self.readiness)
-            # 故障时给并发告警留出宽度，动态消息仍独立更新，不增加常驻栏高度。
-            self.operations.environment_layout.setStretch(0, 5 if tone == "bad" else 3)
-        set_tooltip_if_changed(self.readiness, text if text == reason else f"{text}\n{reason}")
-        strategy_label = "策略" if tone == "bad" else "飞行策略"
-        if snapshot.armed and (not snapshot.onboard_available or snapshot.endpoint_conflict):
-            strategy = "—"
-        elif snapshot.armed:
-            strategy = (WaypointFlightStrategy(snapshot.flight_strategy).label
-                        if snapshot.flight_strategy in tuple(WaypointFlightStrategy) else "未知")
-        else:
-            strategy = self.waypoints.selected_strategy().label
-        set_text_if_changed(self.strategy_label, f"{strategy_label}  {strategy}")
+        if (snapshot.armed and snapshot.onboard_available and not snapshot.endpoint_conflict
+                and snapshot.flight_strategy in tuple(WaypointFlightStrategy)
+                and snapshot.flight_strategy != self.waypoints.selected_strategy() and (target or tone == "active")):
+            actual = WaypointFlightStrategy(snapshot.flight_strategy).label
+            detail = " · ".join(filter(None, (detail, f"策略不一致，机载为「{actual}」")))
+            if tone == "active":
+                tone = "warn"
+        # 电压与定位等问题可能同时存在。随快照撤销低压提示，不在恢复后残留拒绝原因。
+        if (voltage_reason and voltage_reason not in text and self._environment_active
+                and snapshot.onboard_available and not snapshot.endpoint_conflict):
+            detail = " · ".join(filter(None, (detail, voltage_reason)))
+            if tone != "bad":
+                tone = "warn"
+        self.activity_banner.set_status(text, tone, reason, detail)
 
     def _update_status_badges(self, snapshot: VehicleSnapshot) -> None:
         """把权威快照压缩成四个可快速扫描的状态卡。"""

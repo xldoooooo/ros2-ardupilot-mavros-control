@@ -118,7 +118,7 @@ class RouteWorkspace(QWidget):
         self._sent: int | None = None
         self._stacked = False
         self.setMinimumHeight(165)
-        self._progress = (0, -1)
+        self._progress = (0, -1, "")
         self._tables = (panel.table, self.original.table, self.execution.table)
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -262,7 +262,7 @@ class RouteWorkspace(QWidget):
         if self._sent is not None:
             self.panel.reset_progress()
         self._sent = None
-        self._progress = (0, -1)
+        self._progress = (0, -1, "")
         self._refresh_route()
 
     def receive(self, command, route: AdaptedRoute) -> None:
@@ -310,21 +310,37 @@ class RouteWorkspace(QWidget):
         self._sent = None
         if not local_coordinates and tuple(values) == self.panel.waypoints:
             self._sent = self._active_source if upstream else 0
-        self._progress = (0, -1)
+        self._progress = (0, -1, "")
         self._draw_progress()
 
     def _draw_progress(self) -> None:
         for index, table in enumerate(self._tables):
             active = self._sent is not None and index in (0, self._sent)
-            progress = self._progress if active else (0, -1)
-            table.set_progress(*progress)
+            completed, current, status = self._progress if active else (0, -1, "")
+            table.set_progress(completed, current, status)
             if index == self._view():
-                self.preview.set_progress(*progress)
+                self.preview.set_progress(completed, current)
+
+    @property
+    def target_status(self) -> str:
+        """仅向顶栏提供已关联的实时阶段，历史记录不作为目标。"""
+        return self._progress[2] if self._progress[1] >= 0 else ""
+
+    @property
+    def target_tag(self) -> int | None:
+        """只读已发出的活动列表，不能从鼠标选择或正在核对的副本推测 Tag。"""
+        row = self._progress[1]
+        if self._sent is not None and 0 <= row < self.panel.table.rowCount():
+            point = self.panel.waypoints[row]
+            if point.is_calibration:
+                return point.calibration_tag_id
+        return None
 
     def update_status(self, snapshot: VehicleSnapshot, running: bool, sequence) -> None:
-        """实际目标与选中点相互独立，已完成数复用可靠终态更新后的进度条。"""
-        completed = self.panel.progress.value()
+        """执行目标独立于手动选行，失联或接管后只保留已确认的进度。"""
+        completed = self.panel.completed_count
         current = -1
+        row_status = ""
         phase = ""
         if sequence:
             phases = {"takeoff": "等待起飞回执", "waypoints": "执行航点", "land": "降落",
@@ -333,11 +349,14 @@ class RouteWorkspace(QWidget):
                       "standby": "等待入库", "clear_abnormal": "等待清除异常"}
             phase = phases.get(sequence.phase, sequence.phase)
         status = ""
-        available = snapshot.onboard_available and not snapshot.endpoint_conflict
+        available = snapshot.onboard_available and snapshot.connected and not snapshot.endpoint_conflict
         linked = self.panel.matches_task(snapshot)
         if running:
             label = "任务执行中…" if linked else "等待机载确认…"
             set_text_if_changed(self.panel.send_button, label if available else "等待机载状态…")
+            row_status = "未确认"
+        elif self._sent is not None:
+            row_status = "未完成"
         if (running or sequence) and not available:
             phase = "机载状态不可用 · 上次进度"
         elif running and linked:
@@ -346,14 +365,20 @@ class RouteWorkspace(QWidget):
                 phase = ""
             current = snapshot.waypoint_index - 1
             if 0 <= current < snapshot.waypoint_count:
-                status = f"目标 {current + 1}/{snapshot.waypoint_count}  ·  已完成 {completed}"
+                if snapshot.avoidance_state in (1, 3, 4):
+                    row_status = "等待中"
+                elif snapshot.calibration_active:
+                    row_status = "校准中"
+                else:
+                    row_status = "前往中"
+                status = f"目标 {current + 1}/{snapshot.waypoint_count}  ·  {row_status}"
                 if self._sent == 2:
                     status += "  ·  " + self.execution.identity(current)
             else:
                 current = -1
-        if (completed, current) != self._progress:
-            self._progress = (completed, current)
+        if (completed, current, row_status) != self._progress:
+            self._progress = (completed, current, row_status)
             self._draw_progress()
         # 执行期间不改变工作区高度。切到手动或业务页也可在航点入口查看进度。
         self.panel.set_progress_context("  ·  ".join(filter(None, (phase, status))))
-        set_tooltip_if_changed(self.tabs.button(0), self.panel.progress.toolTip())
+        set_tooltip_if_changed(self.tabs.button(0), self.panel.execution_card.toolTip())
