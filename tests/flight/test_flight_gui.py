@@ -230,7 +230,7 @@ def test_speed_presets_and_manual_selectors_match_ui_scope() -> None:
         assert "机体坐标" in operations.coordinate_mode_combo.toolTip()
         assert "低 0.5×" in operations.left_sensitivity_combo.toolTip()
         assert "低 0.5×" in operations.right_sensitivity_combo.toolTip()
-        assert operations.stop_simulation_button.text() == "终止本地仿真"
+        assert operations.stop_simulation_button.text() == "终止仿真"
         assert operations.stop_simulation_button.property("role") == "primary"
     finally:
         _close_window(window)
@@ -412,7 +412,7 @@ def test_manual_tooltips_and_detailed_increment_state() -> None:
         # 实测量常驻顶部，指令量保留在手动操纵区。
         assert [
             label.text() for label in panel.telemetry_summary.findChildren(QLabel, "manualSummaryTitle")
-        ] == ["位置 X", "位置 Y", "高度 Z", "航向 ψ", "速度", "电池", "状态频率"]
+        ] == ["位置 X", "位置 Y", "高度 Z", "航向 ψ", "速度", "电池", "状态频率", "飞控模式"]
         summary_titles = [
             label.text()
             for label in panel.manual_summary_panel.findChildren(QLabel)

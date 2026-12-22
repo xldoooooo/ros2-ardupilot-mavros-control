@@ -199,18 +199,17 @@ class CorrectionPanelWindow(ShadowWindowChromeMixin, QMainWindow):
         self.details.hide()
         layout.addWidget(self.details)
         root_layout.addWidget(self._scroll, 1)
-        footer = QHBoxLayout()
+        # 收起时不占整行，展开后仍可随时从固定页脚返回主面板。
+        self._details_footer = QWidget()
+        footer = QHBoxLayout(self._details_footer)
         footer.setContentsMargins(10, 0, 8, 8)
-        warning = QLabel("仅修正 X、Y 和航向。应用回执不代表 EKF 已稳定。")
+        warning = QLabel("仅修正 XY 和航向，回执不代表 EKF 已稳定。")
         warning.setObjectName("mutedLabel")
         warning.setToolTip("PoseStamped 无 reset counter。本页不解锁、不起飞、不切换飞行模式。")
         warning.setWordWrap(True)
         footer.addWidget(warning, 1)
-        self.details_group = QPushButton("展开诊断")
-        self.details_group.setCheckable(True)
-        self.details_group.toggled.connect(self._toggle_details)
-        footer.addWidget(self.details_group)
-        root_layout.addLayout(footer)
+        self._details_footer.hide()
+        root_layout.addWidget(self._details_footer)
         self._update_responsive_layout(self.width())
         if not self._embedded:
             self._sync_window_chrome()
@@ -240,6 +239,11 @@ class CorrectionPanelWindow(ShadowWindowChromeMixin, QMainWindow):
         self.ownership = QLabel()
         self.ownership.setObjectName("ownership")
         heading.addWidget(self.ownership)
+        self.details_group = QPushButton("展开诊断")
+        self.details_group.setCheckable(True)
+        self.details_group.toggled.connect(self._toggle_details)
+        heading.addWidget(self.details_group)
+        self._controls_heading = heading
         layout.addLayout(heading)
 
         summary = QFrame()
@@ -293,7 +297,7 @@ class CorrectionPanelWindow(ShadowWindowChromeMixin, QMainWindow):
         self.clear_button.setToolTip("清空滑窗、候选和累计次数，保留已生效的修正。")
         self.clear_button.clicked.connect(self._clear)
         self.apply_saved_button = QPushButton("应用当前滑窗结果")
-        self.apply_saved_button.setToolTip("需要已保存且未过期的有效候选，应用前仍需逐值确认。")
+        self.apply_saved_button.setToolTip("需要已保存且未过期的有效候选，应用前仍需逐值确认。仅修正 XY 和航向，回执不代表 EKF 已稳定。")
         self.apply_saved_button.clicked.connect(self._apply_saved)
         for buttons in ((self.first_button, self.next_button, self.stop_button),
                         (self.clear_button, self.apply_saved_button)):
@@ -454,6 +458,10 @@ class CorrectionPanelWindow(ShadowWindowChromeMixin, QMainWindow):
     def _toggle_details(self, expanded: bool) -> None:
         """只切换诊断区，不触发重新读取或采样。"""
         self.details_group.setText("收起诊断" if expanded else "展开诊断")
+        destination = self._details_footer.layout() if expanded else self._controls_heading
+        destination.addWidget(self.details_group)
+        self.details_group.show()
+        self._details_footer.setVisible(expanded)
         self.details.setVisible(expanded)
         if expanded:
             self._previous_scroll = self._scroll.verticalScrollBar().value()

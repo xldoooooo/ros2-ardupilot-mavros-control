@@ -30,6 +30,7 @@ from .preview_scene import PREVIEW_DOMAINS, PreviewScene, task_attitude
 from .preview_tags import PreviewTags
 from .route_canvas import RouteCanvas
 from .theme import CONTROL_HEIGHT
+from .widgets import ElidedLabel
 
 
 class _TagTable(QTableWidget):
@@ -74,8 +75,15 @@ class RoutePreview(QFrame):
         self.canvas = RouteCanvas()
         self.title = QLabel("航线预览")
         self.title.setObjectName("cardTitle")
+        self.title.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         header.addWidget(self.title)
-        header.addStretch()
+        self.summary = ElidedLabel()
+        self.summary.setObjectName("mutedLabel")
+        self.summary.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.summary.setMargin(2)
+        self.summary.hide()
+        self._tag_summary = ""
+        header.addWidget(self.summary, 1)
         self.view_group = QButtonGroup(self)
         for mode in ("3D", "俯视"):
             button = self._button(mode)
@@ -101,10 +109,8 @@ class RoutePreview(QFrame):
         layout.addLayout(header)
         layout.addWidget(self.canvas, 1)
         self.manual_coords = self._label()
-        self.summary = self._label()
-        for label in (self.manual_coords, self.summary):
-            label.hide()
-            layout.addWidget(label)
+        self.manual_coords.hide()
+        layout.addWidget(self.manual_coords)
         self.details = self._build_details()
         layout.addWidget(self.details)
         self.details.hide()
@@ -188,7 +194,15 @@ class RoutePreview(QFrame):
             name = "跟随飞机"
         else:
             name = "航线预览"
+        # 窄栏为未对齐告警和选中标记留出位置。完整关联与间距仍可悬停查看。
+        text = self._tag_summary
+        if self.width() < 440 and text.startswith("Tag 坐标系未对齐"):
+            text = "未对齐" if self.width() < 320 else "Tag 未对齐"
+        if self.width() < 350 and not self.summary.isHidden():
+            name = {"航线预览": "预览", "跟随飞机": "跟随", "高度剖面": "剖面"}[name]
+        self.fit_button.setText("适配" if self.width() < 315 else "全航线")
         self.title.setText(name)
+        self.summary.setText(text)
 
     def _update_controls(self) -> None:
         world = self.canvas.mode != "高度剖面"
@@ -306,6 +320,7 @@ class RoutePreview(QFrame):
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
+        self._update_title()
         short = event.size().height() < 180
         if short != self._short:
             self._short = short
@@ -421,7 +436,7 @@ class RoutePreview(QFrame):
         self._refresh_text()
 
     def _refresh_text(self) -> None:
-        """图下只显示当前关联和未对齐原因，手动页额外展示航点坐标。"""
+        """标题旁显示当前关联和未对齐原因，手动页在图下额外展示航点坐标。"""
         row = self.canvas.selected
         point = self.canvas.points[row] if row >= 0 else None
         tag_id = self.canvas.selected_tag
@@ -461,7 +476,8 @@ class RoutePreview(QFrame):
         # 未进入会话时，连接入口已在飞行条。保留选中的校准关联和实际图层告警。
         session_active = self._session and self._session[0] != "none"
         self.summary.setVisible(tag_id is not None or bool(overlay and reason and session_active))
-        self.summary.setText(label if len(label) <= 60 else label[:58] + "…")
+        self._tag_summary = label
+        self._update_title()
         self.summary.setToolTip(label + "\n间距是航点与标记的平面几何距离，不代表定位误差。")
         basis = reason or "同任务 extnav XY · 地面 Z 仅示意"
         if len(basis) > 60:

@@ -226,6 +226,10 @@ QLabel#manualSummaryTitle, QLabel#manualSummaryUnit {{
     color: {COLORS['muted']};
     font-size: 12px;
 }}
+QLabel#flightModeValue {{
+    font-size: 14px;
+    font-weight: 700;
+}}
 QLabel#manualSummaryValue {{
     color: {COLORS['text']};
     font-family: "DejaVu Sans Mono", monospace;

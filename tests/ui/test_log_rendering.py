@@ -184,7 +184,14 @@ def test_source_tag_pause_and_archive_boundary(monkeypatch) -> None:
         assert "同名前缀" not in panel.displayed_text
         assert "命中 2" in panel.hit_label.text()
 
-        panel.pause_button.click()
+        panel.more_button.click()
+        assert panel.more_menu.isVisible()
+        actions = [action for action in panel.more_menu.actions() if not action.isSeparator()]
+        assert actions == [panel.pause_action, panel.original_action, panel.alerts_action,
+                           panel.reset_action, panel.clear_action]
+        QTest.mouseClick(panel.more_menu, Qt.MouseButton.LeftButton,
+                         pos=panel.more_menu.actionGeometry(panel.pause_action).center())
+        assert panel.resume_button.isVisible() and panel.pause_action.isChecked()
         frozen = panel.displayed_text
         for index in range(5):
             events.warn("测试✈", f"新增 {index} Straße")
@@ -195,20 +202,21 @@ def test_source_tag_pause_and_archive_boundary(monkeypatch) -> None:
         panel._rebuild()
         _wait_for(lambda: not panel._loading_history)
         assert panel.displayed_text == frozen
-        panel.alerts_button.click()
+        panel.alerts_action.trigger()
         _wait_for(lambda: not panel._loading_history)
         assert panel.selected_levels() == {LogLevel.WARN, LogLevel.ERROR}
         assert "告警" in panel.displayed_text
         assert "同名前缀" not in panel.displayed_text
         assert "旧值" not in panel.displayed_text
         assert "新增" not in panel.displayed_text
-        panel.pause_button.click()
+        panel.resume_button.click()
+        assert not panel.resume_button.isVisible() and not panel.pause_action.isChecked()
         _wait_for(lambda: not panel._loading_history)
         assert "命中 6" in panel.hit_label.text()
         assert panel.viewer.document().blockCount() == 3
         assert "新增 4" in panel.displayed_text
-        panel.clear_button.click()
-        panel.reset_button.click()
+        panel.clear_action.trigger()
+        panel.reset_action.trigger()
         _wait_for(lambda: not panel._loading_history)
         assert panel.displayed_text == ""
         assert panel.source_filter.currentIndex() == 0
@@ -227,7 +235,7 @@ def test_follow_does_not_extend_selection_or_replace_original() -> None:
         first = events.info("日志源", "<原始文字>\n第二行")
         panel.poll()
         panel.viewer.selectAll()
-        panel.records.original_button.click()
+        panel.original_action.trigger()
         selected = panel.viewer.textCursor().selectedText()
         original = panel.records.original.toPlainText()
         assert f"[INFO] [{first.source}] {first.message}" in original
@@ -265,10 +273,11 @@ def test_click_record_highlights_complete_event_without_stealing_drag_selection(
         assert viewer.extraSelections()
         events.info("upstream", "arrived later")
         panel.poll()
-        panel.records.original_button.click()
+        panel.original_action.trigger()
         assert "second line" in panel.records.original.toPlainText()
         assert viewer.textCursor().selectedText() == selection
         panel.records.original_button.click()
+        assert not panel.original_action.isChecked() and not panel.records.detail.isVisible()
         assert viewer.extraSelections()
         QTest.keyClick(viewer, Qt.Key.Key_Escape)
         assert not viewer.textCursor().hasSelection()
@@ -337,20 +346,23 @@ def test_short_log_bar_retains_level_filters_counts_and_original() -> None:
         app.processEvents()
         assert panel.level_button.isVisible()
         assert panel.viewer.viewport().height() >= 2 * panel.viewer.fontMetrics().height()
-        assert panel.records.original_button.isVisible() and panel.source_filter.isVisible()
+        assert panel.auto_scroll.isVisible() and panel.source_filter.isVisible()
+        assert not panel.records.original_button.isVisible()
+        assert panel.more_button.isVisible()
+        assert panel.original_action in panel.more_menu.actions()
         panel.level_menu.aboutToShow.emit()
         actions = {action.text(): action for action in panel.level_menu.actions()}
         actions["仅异常"].trigger()
         assert panel.selected_levels() == {LogLevel.WARN, LogLevel.ERROR}
         assert "info" not in panel.displayed_text and "warning" in panel.displayed_text
         assert "命中 1" in panel.compact_count.text()
-        panel.records.original_button.click()
+        panel.original_action.trigger()
         panel.resize(1300, 180)
         app.processEvents()
         assert panel.level_checks[LogLevel.WARN].isVisible()
         assert not panel.level_checks[LogLevel.INFO].isChecked()
         assert "warning" in panel.records.original.toPlainText()
-        panel.reset_button.click()
+        panel.reset_action.trigger()
         assert "info" in panel.displayed_text
     finally:
         _dispose(panel)

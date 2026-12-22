@@ -1196,8 +1196,10 @@ class WaypointPanel(QWidget):
                 f"{snapshot.calibration_detail or '等待校准服务状态'}"
             )
         if self.selected_strategy() is WaypointFlightStrategy.LINE_FOLLOW:
-            reason = snapshot.strategy_error(WaypointFlightStrategy.LINE_FOLLOW)
-            details.append(reason or snapshot.line_follow_detail or "巡线已支持，无可靠黑线参考时按直线飞行")
+            # 无黑线时的回退规则在策略提示中，状态栏只列出实际反馈或阻塞原因。
+            reason = snapshot.strategy_error(WaypointFlightStrategy.LINE_FOLLOW) or snapshot.line_follow_detail
+            if reason:
+                details.append(reason)
         elif (WaypointFlightStrategy.from_value(snapshot.flight_strategy).requires_avoidance
               and (snapshot.active_mode is FlightMode.WAYPOINT or snapshot.avoidance_state
                    or snapshot.avoidance_detail)):

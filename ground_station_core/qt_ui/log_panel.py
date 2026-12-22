@@ -146,15 +146,6 @@ class LogPanel(QFrame):
         self.search_input.setClearButtonEnabled(True)
         self.search_input.textChanged.connect(self._schedule_search)
         toolbar.addWidget(self.search_input, 1)
-        self.pause_button = compact_button("暂停显示")
-        self.pause_button.setCheckable(True)
-        self.pause_button.toggled.connect(self._pause)
-        toolbar.addWidget(self.pause_button)
-        self.clear_button = compact_button("清空显示")
-        self.clear_button.setObjectName("clearLogDisplayButton")
-        self.clear_button.setToolTip("只隐藏当前记录，保留累计计数、归档和日志文件")
-        self.clear_button.clicked.connect(self.clear_display)
-        toolbar.addWidget(self.clear_button)
         root.addWidget(self.bar)
 
         self.records = JournalView("logViewer", _HISTORY_CACHE_SIZE)
@@ -176,17 +167,38 @@ class LogPanel(QFrame):
         self.auto_scroll.setChecked(True)
         self.auto_scroll.setToolTip("选中或展开原文时暂缓跟随，按 Esc 取消选择")
         footer.addWidget(self.auto_scroll)
-        self.alerts_button = compact_button("仅异常")
-        self.alerts_button.setToolTip("只看 WARN 和 ERROR")
-        self.alerts_button.clicked.connect(self._show_alerts)
-        self.reset_button = compact_button("重置")
-        self.reset_button.setToolTip("重置来源、等级和关键字筛选")
-        self.reset_button.clicked.connect(self._reset_filters)
-        footer.addWidget(self.alerts_button)
-        footer.addWidget(self.reset_button)
-        footer.addWidget(self.records.original_button)
+        # 常态只留跟随和更多。暂停、原文开启时就地提供恢复入口。
+        self.resume_button = compact_button("继续显示")
+        self.resume_button.hide()
+        footer.addWidget(self.resume_button)
+        self.more_button = compact_button("更多 ▾")
+        self.more_button.setAccessibleName("更多事件日志操作")
+        self.more_menu = QMenu(self.more_button)
+        self.more_menu.setToolTipsVisible(True)
+        self.pause_action = self.more_menu.addAction("暂停显示")
+        self.pause_action.setCheckable(True)
+        self.pause_action.toggled.connect(self._pause)
+        self.resume_button.clicked.connect(self.pause_action.trigger)
+        self.original_action = self.more_menu.addAction("查看原文")
+        self.original_action.setToolTip(self.records.original_button.toolTip())
+        self.original_action.setCheckable(True)
+        self.original_action.toggled.connect(self.records.original_button.setChecked)
+        self.records.original_button.toggled.connect(self.original_action.setChecked)
+        self.records.detail.layout().addWidget(
+            self.records.original_button, 0, Qt.AlignmentFlag.AlignTop
+        )
+        self.more_menu.addSeparator()
+        self.alerts_action = self.more_menu.addAction("仅异常", self._show_alerts)
+        self.alerts_action.setToolTip("只看 WARN 和 ERROR")
+        self.reset_action = self.more_menu.addAction("重置筛选", self._reset_filters)
+        self.reset_action.setToolTip("重置来源、等级和关键字筛选")
+        self.more_menu.addSeparator()
+        self.clear_action = self.more_menu.addAction("清空显示", self.clear_display)
+        self.clear_action.setToolTip("只隐藏当前记录，保留累计计数、归档和日志文件")
+        self.more_button.clicked.connect(self._show_menu)
+        footer.addWidget(self.more_button)
         self.bar.set_alternates(
-            (*self.level_checks.values(), self.hit_label, self.alerts_button, self.reset_button),
+            (*self.level_checks.values(), self.hit_label),
             (self.level_button, self.compact_count),
         )
         self._update_counts()
@@ -194,6 +206,12 @@ class LogPanel(QFrame):
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         self.bar.set_panel_height(self.height())
+
+    def _show_menu(self) -> None:
+        """与按钮右侧对齐，留给 Qt 根据屏幕边缘调整弹出方向。"""
+        pos = self.more_button.rect().bottomRight()
+        pos.setX(pos.x() - self.more_menu.sizeHint().width() + 1)
+        self.more_menu.popup(self.more_button.mapToGlobal(pos))
 
     def _level_menu(self) -> None:
         """小屏按需提供分级开关，沿用真实复选框作为唯一筛选状态。"""
@@ -205,8 +223,8 @@ class LogPanel(QFrame):
             action.setChecked(check.isChecked())
             action.triggered.connect(check.setChecked)
         menu.addSeparator()
-        menu.addAction("仅异常", self.alerts_button.click)
-        menu.addAction("重置筛选", self.reset_button.click)
+        menu.addAction(self.alerts_action)
+        menu.addAction(self.reset_action)
 
     @staticmethod
     def _source_combo(title: str, width: int) -> QComboBox:
@@ -300,7 +318,7 @@ class LogPanel(QFrame):
     def _pause(self, checked: bool) -> None:
         """按当前序号冻结显示，暂停后仍能对同一份快照筛选。"""
         self._paused_sequence = self._last_sequence if checked else None
-        self.pause_button.setText("继续显示" if checked else "暂停显示")
+        self.resume_button.setVisible(checked)
         if not checked:
             self._catch_up()
         self._update_counts()

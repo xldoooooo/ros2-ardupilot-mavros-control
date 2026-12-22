@@ -54,6 +54,7 @@ from .theme import COLORS, CONTROL_HEIGHT
 from .widgets import (
     Card,
     DownwardComboBox,
+    ElidedLabel,
     NoWheelDoubleSpinBox,
     repolish,
     set_text_if_changed,
@@ -262,6 +263,8 @@ class OperationsPanel(QWidget):
             direction = QBoxLayout.Direction.TopToBottom if compact else QBoxLayout.Direction.LeftToRight
             self.environment_layout.setDirection(direction)
             self.rate_summary_value.parentWidget().setVisible(not compact)
+            self.mode_summary_value.parentWidget().setVisible(not compact)
+            self.compact_mode.setVisible(compact)
             self.flight_card.help_icon.setVisible(not compact)
             self.altitude_label.setVisible(not compact)
             self.takeoff_altitude_input.setFixedWidth(76 if compact else 94)
@@ -273,7 +276,10 @@ class OperationsPanel(QWidget):
         if watched is self.telemetry_summary and event.type() == QEvent.Type.Resize:
             width = event.size().width()
             # 最长带符号坐标占 8 个等宽字符。单位放标题行，窄屏仍保留两位小数。
-            density = "narrow" if width < 530 else "compact" if width < 730 else "normal"
+            mode = self.mode_summary_value.parentWidget()
+            mode_width = 0 if mode.isHidden() else mode.minimumWidth()
+            available = width - mode_width
+            density = "narrow" if available < 555 else "compact" if available < 730 else "normal"
             if watched.property("density") != density:
                 watched.setProperty("density", density)
                 for label in watched.findChildren(QLabel, "manualSummaryValue"):
@@ -360,7 +366,7 @@ class OperationsPanel(QWidget):
         self._refresh_origin_summary()
 
         self.stop_simulation_button = self._button(
-            "终止本地仿真", "primary", "stopSimulationButton"
+            "终止仿真", "primary", "stopSimulationButton"
         )
         self.disconnect_hardware_button = self._button(
             "断开实机连接", "danger", "disconnectHardwareButton"
@@ -643,6 +649,17 @@ class OperationsPanel(QWidget):
             metric, value = self._summary_metric(title, unit)
             setattr(self, attribute, value)
             (summary if title.startswith("指令") else actual).addWidget(metric, 1)
+        # 为带符号的长坐标、航向及频率标题留出最小空间，不挤占起降操作。
+        for coordinate in (self.x_summary_value, self.y_summary_value, self.altitude_summary_value):
+            coordinate.parentWidget().setMinimumWidth(70)
+        self.heading_summary_value.parentWidget().setMinimumWidth(55)
+        self.rate_summary_value.parentWidget().setMinimumWidth(76)
+        mode, self.mode_summary_value = self._summary_metric("飞控模式", "", mode=True)
+        mode.setMinimumWidth(100)
+        actual.addWidget(mode, 1)
+        self.compact_mode = QLabel()
+        self.compact_mode.setObjectName("flightFact")
+        self.compact_mode.setTextFormat(Qt.TextFormat.PlainText)
         self.battery_unit = self.battery_summary_value.parentWidget().findChild(QLabel, "manualSummaryUnit")
         self.battery_summary_value.setToolTip(self.battery_status_chip.toolTip())
         self.rate_summary_value.setToolTip(self.communication_rate_chip.toolTip())
@@ -721,7 +738,7 @@ class OperationsPanel(QWidget):
         return combo
 
     @staticmethod
-    def _summary_metric(title: str, unit: str) -> tuple[QFrame, QLabel]:
+    def _summary_metric(title: str, unit: str, *, mode: bool = False) -> tuple[QFrame, QLabel]:
         """创建一个标题、醒目数值和单位组成的摘要卡片。"""
         metric = QFrame()
         metric.setObjectName("manualSummaryMetric")
@@ -732,8 +749,8 @@ class OperationsPanel(QWidget):
         layout.setSpacing(1)
         title_label = QLabel(title)
         title_label.setObjectName("manualSummaryTitle")
-        value = QLabel("--")
-        value.setObjectName("manualSummaryValue")
+        value = ElidedLabel("--") if mode else QLabel("--")
+        value.setObjectName("flightModeValue" if mode else "manualSummaryValue")
         unit_label = QLabel(unit)
         unit_label.setObjectName("manualSummaryUnit")
         caption = QHBoxLayout()
@@ -1033,6 +1050,9 @@ class OperationsPanel(QWidget):
             if online and snapshot.autopilot_mode
             else "--"
         )
+        set_text_if_changed(self.mode_summary_value, autopilot_mode)
+        set_tooltip_if_changed(self.mode_summary_value, f"飞控模式 · {autopilot_mode}")
+        set_text_if_changed(self.compact_mode, f"飞控  {autopilot_mode}")
         self._set_status_chip(
             self.autopilot_mode_chip,
             f"飞控模式 · {autopilot_mode}",

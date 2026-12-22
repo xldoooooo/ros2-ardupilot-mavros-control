@@ -119,17 +119,15 @@ class TagConfigEditor(QWidget):
         layout.addLayout(self._build_inputs())
         layout.addLayout(self._build_actions())
 
-        self.message = QLabel("双击单元格编辑，保存前仅修改本地草稿。")
+        self.table.setToolTip("双击单元格编辑，保存前仅修改本地草稿。")
+        self.message = QLabel()
+        self.message.hide()
         self.message.setTextFormat(Qt.TextFormat.PlainText)
         self.message.setWordWrap(True)
         self.message.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.message.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         layout.addWidget(self.message)
-        effects = QLabel("保存变更会清空滑窗、候选和次数，保留已生效的修正。")
-        effects.setWordWrap(True)
-        effects.setObjectName("mutedLabel")
-        self.save_button.setToolTip(effects.text())
-        layout.addWidget(effects)
+        self.save_button.setToolTip("保存变更会清空滑窗、候选和次数，保留已生效的修正。")
         self.table.itemSelectionChanged.connect(self._update_row_controls)
         self.table.currentCellChanged.connect(self._update_row_controls)
         self.set_service_status({})
@@ -216,6 +214,10 @@ class TagConfigEditor(QWidget):
         actions.addSpacing(6)
         actions.addWidget(self.clear_button)
         actions.addStretch(1)
+        self.draft_label = QLabel("未保存")
+        self.draft_label.setStyleSheet(f"color: {theme.COLORS['warning']};")
+        self.draft_label.hide()
+        actions.addWidget(self.draft_label)
         self.save_button = QPushButton("保存并应用")
         self.save_button.setProperty("role", "primary")
         self.save_button.clicked.connect(self._save)
@@ -228,6 +230,7 @@ class TagConfigEditor(QWidget):
     def set_service_status(self, status: dict[str, Any]) -> None:
         """每个服务实例首次可用时读取一次，刷新状态不覆盖编辑草稿。"""
         self._status = status
+        self.draft_label.setVisible(self._dirty)
         instance = str(status.get("service_instance_id", ""))
         ready = bool(status.get("fresh") and status.get("service_available") and instance)
         if status.get("client_error"):
@@ -275,7 +278,7 @@ class TagConfigEditor(QWidget):
         if ready and instance != self._requested_instance and not self._busy:
             self._requested_instance = instance
             if self._dirty or self.table.state() == QAbstractItemView.State.EditingState:
-                self.message.setText("服务实例已改变。草稿已保留，请重新读取当前飞机配置后再保存。")
+                self._show_message("服务实例已改变。草稿已保留，请重新读取当前飞机配置后再保存。")
             else:
                 self._request(save=False)
 
@@ -307,7 +310,7 @@ class TagConfigEditor(QWidget):
         self._saving = save
         self._pending_instance = str(self._status.get("service_instance_id", ""))
         self._error = ""
-        self.message.setText("正在保存并应用…" if save else "正在读取飞机 tag_pose.csv…")
+        self._show_message("正在保存并应用…" if save else "正在读取飞机 tag_pose.csv…")
         self.set_service_status(self._status)
         self.client.request_tags(
             save=save, csv=text,
@@ -327,7 +330,7 @@ class TagConfigEditor(QWidget):
             or self._pending_instance != payload.get("service_instance_id")
         ):
             self._error = "服务实例已更换。旧回执不代表当前配置，请重新读取核对。"
-            self.message.setText(self._error)
+            self._show_message(self._error)
             self.set_service_status(self._status)
             return
         if not error:
@@ -339,7 +342,7 @@ class TagConfigEditor(QWidget):
                 error = str(exc)
         if error:
             self._error = f"Tag 配置{'保存' if self._saving else '读取'}失败：{error}"
-            self.message.setText(self._error)
+            self._show_message(self._error)
         else:
             self._error = ""
             self._populate(format_tag_csv(tags))
@@ -347,7 +350,8 @@ class TagConfigEditor(QWidget):
                 self.size_input.setValue(next(iter(tags.values())).size_m)
                 self._size_initialized = True
             self._loaded_instance = str(payload.get("service_instance_id", ""))
-            self.message.setText(str(payload.get("message", "")))
+            # 读取成功已在表头显示标记数量，保存回执仍需说明窗口是否被重置。
+            self._show_message(str(payload.get("message", "")) if self._saving else "")
             self._dirty = False
         self.set_service_status(self._status)
 
@@ -369,6 +373,18 @@ class TagConfigEditor(QWidget):
         self.table.blockSignals(False)
         self._update_row_controls()
 
+    def _show_message(self, text: str) -> None:
+        """只在读写过程、回执或错误需要提示时占用表格下方一行。"""
+        self.message.setText(text)
+        self.message.setVisible(bool(text))
+
+    def _mark_dirty(self) -> None:
+        """在保存按钮旁提示草稿，避免每次编辑都挤占表格空间。"""
+        self._dirty = True
+        self.draft_label.show()
+        if not self._error:
+            self._show_message("")
+
     def _on_item_changed(self, item: QTableWidgetItem) -> None:
         """编辑结束后按数值 ID 重排，非法输入保留到保存时提示。"""
         if item.toolTip() != item.text():
@@ -377,8 +393,7 @@ class TagConfigEditor(QWidget):
             self.table.blockSignals(False)
         if item.column() == 0:
             self.table.sortItems(0, Qt.SortOrder.AscendingOrder)
-        self._dirty = True
-        self.message.setText("有未保存的修改；点击“保存并应用”后生效。")
+        self._mark_dirty()
 
     def _csv(self) -> str:
         """收集所有行，交由与服务端相同的解析器检查。"""
@@ -399,7 +414,7 @@ class TagConfigEditor(QWidget):
             text = format_tag_csv(parse_tag_csv(self._csv()))
         except ValueError as exc:
             self._error = f"未保存：{exc}"
-            self.message.setText(self._error)
+            self._show_message(self._error)
             self.set_service_status(self._status)
             return
         self._request(save=True, text=text)
@@ -466,8 +481,7 @@ class TagConfigEditor(QWidget):
         self.table.blockSignals(False)
         self.table.setCurrentCell(target, 1)
         self.table.selectRow(target)
-        self._dirty = True
-        self.message.setText("Tag 参数已移动，ID 保持升序；尚未保存。")
+        self._mark_dirty()
         self._update_row_controls()
 
     def _add(self) -> None:
@@ -488,8 +502,7 @@ class TagConfigEditor(QWidget):
         self._populate(text)
         self.table.setCurrentCell(self.table.rowCount() - 1, 1)
         self.table.selectRow(self.table.rowCount() - 1)
-        self._dirty = True
-        self.message.setText("已新增 Tag，尚未保存。")
+        self._mark_dirty()
         self.set_service_status(self._status)
 
     def _delete(self) -> None:
@@ -497,17 +510,12 @@ class TagConfigEditor(QWidget):
         self.table.setFocus()
         if self.table.rowCount():
             self.table.removeRow(self.table.rowCount() - 1)
-            self._dirty = True
-            self.message.setText(
-                "已删除末行 Tag，尚未保存。" if self.table.rowCount()
-                else "已删除末行 Tag；请新增 Tag 后保存。"
-            )
+            self._mark_dirty()
         self.set_service_status(self._status)
 
     def _clear(self) -> None:
         """清空全部本地草稿，不立即写入飞机配置。"""
         self.table.setFocus()
         self.table.setRowCount(0)
-        self._dirty = True
-        self.message.setText("Tag 草稿已清空；请新增 Tag 后保存。")
+        self._mark_dirty()
         self.set_service_status(self._status)

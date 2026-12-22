@@ -476,19 +476,18 @@ class GroundStationWindow(QMainWindow):
         root.setSpacing(4)
         self.operations = OperationsPanel()
 
-        # 首行是当前会话、起飞判据、飞控模式与策略。原始状态放入同一详情页。
+        # 飞控模式通常与状态频率相邻，窄窗改用首行的紧凑标签。
         session = self.operations.session_row
         self.readiness = ElidedLabel()
         self.readiness.setObjectName("readiness")
         self.readiness.setMinimumWidth(148)
         self.readiness.setFixedHeight(28)
         session.addWidget(self.readiness, 1)
-        self.flight_mode = QLabel()
+        session.addWidget(self.operations.compact_mode)
         self.strategy_label = QLabel()
-        for label in (self.flight_mode, self.strategy_label):
-            label.setTextFormat(Qt.TextFormat.PlainText)
-            label.setObjectName("flightFact")
-            session.addWidget(label)
+        self.strategy_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.strategy_label.setObjectName("flightFact")
+        session.addWidget(self.strategy_label)
         self.activity_banner = ActivityBanner()
         self.operations.activity_row.addWidget(self.activity_banner, 1)
         self.operations.activity_row.addWidget(self.operations.engineering_toggle)
@@ -1224,7 +1223,7 @@ class GroundStationWindow(QMainWindow):
         """确认后终止本地 SITL 会话并释放控制权。"""
         self._begin_session_teardown(
             kind="simulation",
-            title="终止本地仿真",
+            title="终止仿真",
             progress="正在释放控制权并终止本地仿真进程…",
             confirm_body=(
                 "确认终止本项目启动的本地 SITL、MAVROS、仿真机载节点与避障演示吗？"
@@ -2939,13 +2938,7 @@ class GroundStationWindow(QMainWindow):
             # 故障时给并发告警留出宽度，动态消息仍独立更新，不增加常驻栏高度。
             self.operations.environment_layout.setStretch(0, 5 if tone == "bad" else 3)
         set_tooltip_if_changed(self.readiness, text if text == reason else f"{text}\n{reason}")
-        mode = snapshot.autopilot_mode if (
-            snapshot.onboard_available and snapshot.connected and not snapshot.endpoint_conflict
-        ) else ""
-        # 同时发生多项异常时压缩次要标签前缀，保留完整的模式与策略值。
-        mode_label = "飞控" if tone == "bad" else "飞控模式"
         strategy_label = "策略" if tone == "bad" else "飞行策略"
-        set_text_if_changed(self.flight_mode, f"{mode_label}  {mode or '—'}")
         if snapshot.armed and (not snapshot.onboard_available or snapshot.endpoint_conflict):
             strategy = "—"
         elif snapshot.armed:

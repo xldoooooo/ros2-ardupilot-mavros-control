@@ -332,13 +332,16 @@ def test_tag_editor_roundtrip_sort_validation_and_draft_preservation() -> None:
         assert editor.table.item(0, 1).text() == "8.125"
         editor.table.item(1, 0).setData(Qt.ItemDataRole.EditRole, 2)
         editor.save_button.click()
-        assert "唯一" in editor.message.text()
+        assert editor.message.isVisible() and "唯一" in editor.message.text()
+        assert editor.draft_label.isVisible()
         editor.table.item(1, 0).setData(Qt.ItemDataRole.EditRole, 7)
         editor.save_button.click()
         application.processEvents()
-        assert editor.message.text() == "ok"
+        assert editor.message.text() == "ok" and not editor.draft_label.isVisible()
         assert editor.table.item(0, 1).text() == "8.125"
         editor.add_button.click()
+        assert editor.draft_label.isVisible() and not editor.message.isVisible()
+        assert "清空滑窗" in editor.save_button.toolTip()
         assert editor.table.rowCount() == 3
         assert editor.table.item(2, 0).text() == "8"
         editor.table.selectRow(0)
@@ -473,8 +476,10 @@ def test_expanded_diagnostics_keep_selection_and_show_stale_data() -> None:
     try:
         window.resize(1180, 860)
         window.show()
+        assert not window._details_footer.isVisible() and window.details_group.isVisible()
         window.details_group.click()
         app.processEvents()
+        assert window._details_footer.isVisible() and window.details_group.isVisible()
         assert window.pose_table.isVisible()
         item = window.pose_table.item(0, 0)
         item.setSelected(True)
@@ -500,6 +505,10 @@ def test_expanded_diagnostics_keep_selection_and_show_stale_data() -> None:
         app.processEvents()
         assert window.pose_list.isVisible() and not window.pose_table.isVisible()
         assert "过期" in window.raw_pose.text()
+        window.details_group.click()
+        app.processEvents()
+        assert not window._details_footer.isVisible() and window.details_group.isVisible()
+        assert not window.pose_list.isVisible()
         assert not client.start_requests and not client.apply_saved_requests
     finally:
         window.close()

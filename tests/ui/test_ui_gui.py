@@ -42,7 +42,7 @@ def test_log_panel_combines_independent_source_generated_levels() -> None:
     assert "error line" in panel.displayed_text
     assert "warn line" not in panel.displayed_text
     assert "warning word but source says info" not in panel.displayed_text
-    assert panel.search_input.height() == panel.clear_button.height()
+    assert panel.search_input.height() == panel.more_button.height()
     assert not any(label.text() == "等级" for label in panel.findChildren(QLabel))
     panel.close()
 
@@ -307,7 +307,7 @@ def test_footer_shares_journal_and_keeps_event_filters_while_collapsed() -> None
         window._initialize_simulation()
         assert window.log_panel.isVisible()
         window.log_panel.search_input.setText("离线检查")
-        window.log_panel.pause_button.click()
+        window.log_panel.pause_action.trigger()
         window.log_buttons[1].click()
         window._upstream.journal.append("RX", "接收样例")
         window.frame_panel.poll()
@@ -320,7 +320,7 @@ def test_footer_shares_journal_and_keeps_event_filters_while_collapsed() -> None
         assert not window.show_log_action.isChecked()
         window._reset_layout()
         assert window.log_panel.isVisible() and not window.frame_panel.isVisible()
-        assert window.log_panel.pause_button.isChecked()
+        assert window.log_panel.pause_action.isChecked()
         assert window.log_panel.search_input.text() == "离线检查"
         assert window.operations.land_button.isVisible() and window.operations.land_button.isEnabled()
         assert sum(name == "start" for name, _ in window._upstream.calls) == 1
@@ -390,16 +390,26 @@ def test_header_uses_authoritative_pose_and_takeoff_gate_in_both_sessions() -> N
             _application().processEvents()
             assert not start.isVisible() and stop.isVisible()
             assert stop.mapTo(window, QPoint()) == start_pos
-            assert "GUIDED" in window.flight_mode.text()
+            assert controls.mode_summary_value.text() == "GUIDED"
+            assert controls.mode_summary_value.isVisible() and not controls.compact_mode.isVisible()
+            assert controls.mode_summary_value.parentWidget().x() > controls.rate_summary_value.parentWidget().x()
             assert window.waypoints.selected_strategy().label in window.strategy_label.text()
             assert controls.takeoff_button.isEnabled() and window.readiness.text() == "可起飞"
             values = (controls.x_summary_value, controls.y_summary_value,
                       controls.altitude_summary_value, controls.heading_summary_value)
             assert window.navigation_switch.isChecked()
             assert [v.text() for v in values] == ["-9999.12", "+123.02", "-199.94", "+179.9"]
-            for width, height in ((1280, 720), (911, 512)):
+            ros.current_snapshot = replace(state, autopilot_mode="STABILIZE")
+            window._refresh()
+            for width, height in ((1280, 720), (1154, 720), (911, 512), (820, 440)):
                 window.resize(width, height)
                 _application().processEvents()
+                inline = controls.mode_summary_value.isVisible()
+                assert inline == controls.rate_summary_value.isVisible()
+                assert controls.compact_mode.isVisible() != inline
+                mode_label = controls.mode_summary_value if inline else controls.compact_mode
+                assert "STABILIZE" in mode_label.text()
+                assert mode_label.fontMetrics().horizontalAdvance(mode_label.text()) <= mode_label.width()
                 assert all(v.isVisible() and v.fontMetrics().horizontalAdvance(v.text()) <= v.width()
                            for v in values)
                 assert controls.land_button.visibleRegion().contains(controls.land_button.rect().center())
@@ -449,7 +459,9 @@ def test_header_keeps_protective_landing_visible_on_every_page_until_recovery() 
                 assert chip.isVisible() and chip.property("tone") == "bad"
                 assert "保护降落" in chip.text() and "姿态发布冲突" in chip.text()
                 assert chip.fontMetrics().horizontalAdvance(chip.text()) <= chip.contentsRect().width()
-                assert cause in chip.toolTip() and "LAND" in window.flight_mode.text()
+                assert cause in chip.toolTip()
+                modes = (window.operations.mode_summary_value, window.operations.compact_mode)
+                assert any(label.isVisible() and "LAND" in label.text() for label in modes)
                 assert panel.land_button.isEnabled() and not panel.hover_button.isEnabled()
 
         window.resize(820, 460)

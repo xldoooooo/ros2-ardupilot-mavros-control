@@ -319,6 +319,8 @@ def test_sitl_example_is_read_only_and_isolated_from_hardware(preview, client):
     preview.tag_layer.setChecked(True)
     preview.update_snapshot(_SAMPLE, "none")
     assert not preview.summary.isVisible()
+    QApplication.processEvents()
+    height = preview.canvas.height()
 
     def simulate():
         preview.update_snapshot(_SAMPLE, "simulation", SIMULATION_DOMAIN_ID)
@@ -327,6 +329,16 @@ def test_sitl_example_is_read_only_and_isolated_from_hardware(preview, client):
     canvas = preview.canvas
     assert preview.summary.isVisible() and preview.table.alternatingRowColors()
     assert "SITL 示例" in preview.summary.text() and not canvas.tags_aligned
+    QApplication.processEvents()
+    assert preview.title.geometry().right() < preview.summary.x()
+    assert preview.summary.geometry().bottom() < canvas.y() and canvas.height() == height
+    for width in (324, 285):
+        preview.resize(width, 530)
+        QApplication.processEvents()
+        assert "未对齐" in preview.summary.text() and "SITL 示例" in preview.summary.toolTip()
+        assert preview.summary.fontMetrics().horizontalAdvance(preview.summary.text()) <= preview.summary.width()
+    preview.resize(510, 530)
+    QApplication.processEvents()
     for mode in ("3D", "俯视"):
         canvas.set_view(mode)
         canvas.fit_route()

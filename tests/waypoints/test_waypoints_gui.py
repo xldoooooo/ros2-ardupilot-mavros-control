@@ -189,6 +189,10 @@ def test_line_follow_requires_protocol_but_not_planner_or_visible_line() -> None
             assert not window.operations.takeoff_button.isEnabled()
             assert "巡线协议不兼容" in panel.status_label.text()
             assert window._takeoff() is None and not ros.calls
+        ros.current_snapshot = replace(ros.current_snapshot, line_follow_protocol=LINE_FOLLOW_PROTOCOL)
+        window._refresh()
+        assert panel.status_label.isHidden()
+        assert "无可靠参考时按直线飞行" in panel.strategy_combo.toolTip()
         ros.current_snapshot = replace(
             ros.current_snapshot, line_follow_protocol=LINE_FOLLOW_PROTOCOL,
             line_follow_detail="下视图像中断，直线跟踪",
