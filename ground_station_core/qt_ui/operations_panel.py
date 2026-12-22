@@ -48,6 +48,7 @@ from ..config import (
     VELOCITY_SCALE,
 )
 from ..models import VehicleSnapshot
+from .flight_details import FlightDetails
 from .state import UiAvailability
 from .theme import COLORS, CONTROL_HEIGHT
 from .widgets import (
@@ -237,6 +238,12 @@ class OperationsPanel(QWidget):
         manual_layout.addWidget(self.manual_card)
         self._arrange_manual_status(wrapped=False)
         self.flight_card = self._build_flight_card()
+        self.engineering_panel = FlightDetails(
+            self.origin_summary, self.takeoff_speed_input, self.land_speed_input,
+        )
+        self.left_sensitivity_combo.currentIndexChanged.connect(self._refresh_manual_increment_details)
+        self.right_sensitivity_combo.currentIndexChanged.connect(self._refresh_manual_increment_details)
+        self._refresh_manual_increment_details()
         self.telemetry_summary.installEventFilter(self)
         self.manual_card.installEventFilter(self)
         root.addWidget(self.environment_card)
@@ -349,7 +356,7 @@ class OperationsPanel(QWidget):
         self._size_auxiliary_buttons()
         self.origin_summary = QLabel()
         self.origin_summary.setObjectName("mutedLabel")
-        self.origin_summary.setWordWrap(True)
+        self.origin_summary.setToolTip("本机保存的实机连接原点，SITL 使用仿真原点。")
         self._refresh_origin_summary()
 
         self.stop_simulation_button = self._button(
@@ -404,8 +411,6 @@ class OperationsPanel(QWidget):
         self.takeoff_altitude_input.setToolTip("起飞目标 Z（当前 map/odom 坐标系，单位：m）")
         self.takeoff_altitude_input.setMinimumWidth(68)
         self.takeoff_altitude_input.setFixedWidth(94)
-        speed_label = QLabel("起飞速度预设")
-        speed_label.setObjectName("mutedLabel")
         self.takeoff_speed_input = self._spin_box(0.1, 10.0, 1, "m/s")
         self.takeoff_speed_input.setObjectName("takeoffSpeedInput")
         self.takeoff_speed_input.setValue(TAKEOFF_SPEED)
@@ -417,8 +422,6 @@ class OperationsPanel(QWidget):
         self.takeoff_speed_input.setMaximumWidth(84)
         self.land_button = self._button("降落", "danger", "landButton")
         self.land_button.clicked.connect(self.land_requested)
-        land_speed_label = QLabel("降落速度预设")
-        land_speed_label.setObjectName("mutedLabel")
         self.land_speed_input = self._spin_box(0.3, 2.0, 1, "m/s")
         self.land_speed_input.setObjectName("landSpeedInput")
         self.land_speed_input.setValue(LAND_SPEED)
@@ -433,14 +436,6 @@ class OperationsPanel(QWidget):
         for button in (self.takeoff_button, self.hover_button, self.land_button):
             button.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
             row.addWidget(button)
-        presets = QHBoxLayout()
-        presets.addWidget(QLabel("位置 m · 线速度 m/s · 角速度 rad/s"))
-        presets.addStretch()
-        for widget in (speed_label, self.takeoff_speed_input, land_speed_label,
-                       self.land_speed_input, QLabel("仅界面预设，未下传")):
-            presets.addWidget(widget)
-        self.engineering_panel.layout().addLayout(presets)
-        self.engineering_panel.layout().addWidget(self.origin_summary)
         return card
 
     def _build_manual_card(self) -> Card:
@@ -662,109 +657,8 @@ class OperationsPanel(QWidget):
         self.engineering_toggle.setToolButtonStyle(
             Qt.ToolButtonStyle.ToolButtonTextBesideIcon
         )
-        self.engineering_toggle.setToolTip(
-            "展开实际/目标位姿与速度、控制周期和当前单次指令增量"
-        )
+        self.engineering_toggle.setToolTip("查看飞控与 Odin 位姿对照、机载链路、控制诊断、安全门控及操纵配置")
         self.engineering_toggle.toggled.connect(self._set_engineering_visible)
-
-
-        self.engineering_panel = QFrame(self)
-        self.engineering_panel.setObjectName("manualEngineeringPanel")
-        self.engineering_panel.setMinimumWidth(580)
-        self.engineering_panel.setSizePolicy(
-            QSizePolicy.Policy.Expanding,
-            QSizePolicy.Policy.Preferred,
-        )
-        self.telemetry_panel = self.engineering_panel
-        engineering_layout = QVBoxLayout(self.engineering_panel)
-        engineering_layout.setContentsMargins(14, 8, 14, 8)
-        details = QHBoxLayout()
-        engineering_layout.addLayout(details)
-        details.setSpacing(12)
-        self.engineering_left_panel = QWidget()
-        telemetry = QGridLayout(self.engineering_left_panel)
-        self.engineering_left_layout = telemetry
-        telemetry.setContentsMargins(0, 0, 0, 0)
-        telemetry.setHorizontalSpacing(10)
-        telemetry.setVerticalSpacing(5)
-        self.position_value = self._metric("X --  Y --  Z --  Yaw --")
-        self.target_value = self._metric("X --  Y --  Z --  Yaw --")
-        self.actual_velocity_value = self._metric("Vx --  Vy --  Vz --")
-        self.velocity_value = self._metric("Vx --  Vy --  Vz --  YawRate --")
-        self.position_value.setToolTip("ψ 表示实际偏航角")
-        self.target_value.setToolTip("ψ 表示目标偏航角")
-        self.actual_velocity_value.setToolTip("实际本地 ENU 线速度，单位 m/s")
-        self.velocity_value.setToolTip("ωz 表示目标偏航角速度，单位 rad/s")
-        self.controller_value = self._metric("-- Hz · jitter -- ms · miss --")
-        self.safety_value = self._metric("位置 WAIT · 推力 WAIT · 发布源 WAIT")
-        rows = (
-            ("实际位姿", self.position_value),
-            ("目标位姿", self.target_value),
-            ("实际速度", self.actual_velocity_value),
-            ("目标速度", self.velocity_value),
-            ("控制周期", self.controller_value),
-            ("安全门控", self.safety_value),
-        )
-        for row, (label, value) in enumerate(rows):
-            label_widget = QLabel(label)
-            label_widget.setObjectName("mutedLabel")
-            telemetry.addWidget(label_widget, row, 0)
-            telemetry.addWidget(value, row, 1)
-
-        telemetry.setColumnStretch(1, 1)
-        details.addWidget(self.engineering_left_panel, 2)
-
-        # 右栏同时展示单次指令增量和用户指定的飞行/链路状态。
-        divider = QFrame()
-        divider.setObjectName("manualDetailsDivider")
-        divider.setFrameShape(QFrame.Shape.VLine)
-        divider.setFrameShadow(QFrame.Shadow.Sunken)
-        details.addWidget(divider)
-        self.engineering_increment_panel = QWidget()
-        increment_layout = QGridLayout(self.engineering_increment_panel)
-        self.engineering_increment_layout = increment_layout
-        increment_layout.setContentsMargins(0, 0, 0, 0)
-        increment_layout.setHorizontalSpacing(8)
-        increment_layout.setVerticalSpacing(5)
-        self.manual_increment_heading = QLabel("单次指令增量")
-        self.manual_increment_heading.setObjectName("mutedLabel")
-        self.manual_increment_heading.setToolTip(
-            "显示当前灵敏度下每按一次所发送的期望量增量；不是实测运动量"
-        )
-        increment_layout.addWidget(self.manual_increment_heading, 0, 0, 1, 2)
-        self.vertical_increment_value = self._metric("±-- m/s")
-        self.yaw_increment_value = self._metric("±-- °/s")
-        self.longitudinal_increment_value = self._metric("±-- m/s")
-        self.lateral_increment_value = self._metric("±-- m/s")
-        increment_rows = (
-            ("升降 W/S", self.vertical_increment_value),
-            ("偏航 A/D", self.yaw_increment_value),
-            ("前后 I/K", self.longitudinal_increment_value),
-            ("横移 J/L", self.lateral_increment_value),
-        )
-        for row, (label, value) in enumerate(increment_rows, start=1):
-            label_widget = QLabel(label)
-            label_widget.setObjectName("mutedLabel")
-            increment_layout.addWidget(label_widget, row, 0)
-            increment_layout.addWidget(value, row, 1)
-        self.flight_state_heading = QLabel("飞行姿态")
-        self.flight_state_heading.setObjectName("mutedLabel")
-        increment_layout.addWidget(self.flight_state_heading, 5, 0, 1, 2)
-        self.attitude_value = self._metric("俯仰 --° · 滚转 --°")
-        attitude_label = QLabel("俯仰/滚转")
-        attitude_label.setObjectName("mutedLabel")
-        increment_layout.addWidget(attitude_label, 6, 0)
-        increment_layout.addWidget(self.attitude_value, 6, 1)
-        increment_layout.setColumnStretch(1, 1)
-        details.addWidget(self.engineering_increment_panel, 1)
-        self.left_sensitivity_combo.currentIndexChanged.connect(
-            self._refresh_manual_increment_details
-        )
-        self.right_sensitivity_combo.currentIndexChanged.connect(
-            self._refresh_manual_increment_details
-        )
-        self._refresh_manual_increment_details()
-        self.engineering_panel.setVisible(False)
         return card
 
     def _build_motion_group(
@@ -866,23 +760,12 @@ class OperationsPanel(QWidget):
         right_increment = VELOCITY_SCALE * float(
             self.right_sensitivity_combo.currentData()
         )
-        yaw_degrees = math.degrees(left_increment)
-        set_text_if_changed(
-            self.vertical_increment_value,
-            f"±{left_increment:.2f} m/s",
+        values = (
+            f"±{left_increment:.2f} m/s", f"±{math.degrees(left_increment):.1f} °/s",
+            f"±{right_increment:.2f} m/s", f"±{right_increment:.2f} m/s",
         )
-        set_text_if_changed(
-            self.yaw_increment_value,
-            f"±{yaw_degrees:.1f} °/s",
-        )
-        set_text_if_changed(
-            self.longitudinal_increment_value,
-            f"±{right_increment:.2f} m/s",
-        )
-        set_text_if_changed(
-            self.lateral_increment_value,
-            f"±{right_increment:.2f} m/s",
-        )
+        for label, value in zip(self.engineering_panel.increments, values):
+            set_text_if_changed(label, value)
 
     @staticmethod
     def _button(text: str, role: str, object_name: str) -> QPushButton:
@@ -907,15 +790,6 @@ class OperationsPanel(QWidget):
         control.setProperty("compactValueInput", True)
         control.setKeyboardTracking(False)
         return control
-
-    @staticmethod
-    def _metric(text: str) -> QLabel:
-        """创建可复制的等宽遥测值标签。"""
-        label = QLabel(text)
-        label.setObjectName("metricValue")
-        label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        label.setWordWrap(True)
-        return label
 
     @staticmethod
     def _set_status_chip(chip: QLabel, text: str, tone: str) -> None:
@@ -1090,7 +964,7 @@ class OperationsPanel(QWidget):
         lat, lon, alt = self._origin
         set_text_if_changed(
             self.origin_summary,
-            f"实机连接原点 · Lat {lat:.7f}  Lon {lon:.7f}  Alt {alt:.1f} m"
+            f"实机连接原点 · 纬度 {lat:.7f}  经度 {lon:.7f}  高度 {alt:.1f} m"
         )
 
     def _open_origin_settings(self) -> None:
@@ -1200,55 +1074,7 @@ class OperationsPanel(QWidget):
             "good" if rate_good else "warning",
         )
         self._refresh_manual_command_age()
-        if not online:
-            for label in (self.position_value, self.target_value, self.actual_velocity_value,
-                          self.velocity_value, self.controller_value, self.safety_value, self.attitude_value):
-                set_text_if_changed(label, "--")
-            return
-
-        set_text_if_changed(
-            self.position_value,
-            f"[{snapshot.navigation_frame}] X {x:+.2f}  Y {y:+.2f}  Z {z:+.2f}  "
-            f"ψ {math.degrees(task_yaw):+.1f}°" if task_pose_ready else
-            f"[{snapshot.navigation_frame}] 等待有效定位",
-        )
-        set_text_if_changed(
-            self.target_value,
-            f"[FCU local] X {snapshot.target_x:+.2f}  Y {snapshot.target_y:+.2f}  "
-            f"Z {snapshot.target_z:+.2f}  "
-            f"ψ {math.degrees(snapshot.target_yaw):+.1f}°",
-        )
-        set_text_if_changed(
-            self.actual_velocity_value,
-            f"[{snapshot.navigation_frame}] Vx {vx:+.2f}  Vy {vy:+.2f}  "
-            f"Vz {vz:+.2f}" if task_pose_ready else f"[{snapshot.navigation_frame}] --",
-        )
-        set_text_if_changed(
-            self.velocity_value,
-            f"[FCU local] Vx {snapshot.target_vx:+.2f}  Vy {snapshot.target_vy:+.2f}  "
-            f"Vz {snapshot.target_vz:+.2f}  ωz {snapshot.target_yaw_rate:+.2f}",
-        )
-        set_text_if_changed(
-            self.controller_value,
-            f"{snapshot.control_rate_hz:.2f} Hz · "
-            f"jitter {snapshot.max_jitter_ms:.2f} ms "
-            f"· miss {snapshot.deadline_miss_count}",
-        )
-        set_text_if_changed(
-            self.safety_value,
-            f"位置 {'OK' if snapshot.local_position_valid else 'WAIT'} · "
-            f"推力 {'OK' if snapshot.thrust_mode_verified else 'WAIT'} · "
-            f"发布源 {'CONFLICT' if snapshot.setpoint_conflict else 'OK'} · "
-            f"悬停推力 {snapshot.hover_throttle:.3f}",
-        )
-        if snapshot.local_position_valid:
-            attitude_text = (
-                f"俯仰 {math.degrees(snapshot.pitch):+.1f}° · "
-                f"滚转 {math.degrees(snapshot.roll):+.1f}°"
-            )
-        else:
-            attitude_text = "俯仰 --° · 滚转 --°"
-        set_text_if_changed(self.attitude_value, attitude_text)
+        self.engineering_panel.update_snapshot(snapshot, online, task_pose_ready)
 
     def apply_availability(
         self,

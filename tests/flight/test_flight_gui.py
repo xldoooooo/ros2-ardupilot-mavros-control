@@ -28,6 +28,7 @@ from ground_station_core.config import (
 )
 from ground_station_core.event_log import LogLevel
 from ground_station_core.models import FlightMode
+from ground_station_core.qt_ui.odin_readout import OdinReading
 from ground_station_core.qt_ui.state import derive_availability
 
 
@@ -235,6 +236,100 @@ def test_speed_presets_and_manual_selectors_match_ui_scope() -> None:
         _close_window(window)
 
 
+def test_flight_details_distinguish_task_and_local_targets_and_clear_on_disconnect() -> None:
+    """详情分开标注任务与本地目标，定位失效仍能查门控，链路失效不留旧值。"""
+    sample = replace(
+        _operational_snapshot(armed=True), navigation_frame="map", x=11.2, y=22.4,
+        task_position=(123.45, -456.78, 1.22), task_yaw=math.radians(-106),
+        task_velocity=(0.11, -0.04, 0.13), target_x=2.45, target_y=-0.21, target_z=1.25,
+        target_yaw=math.radians(19.5), target_vx=0.35, target_vy=-0.12, target_vz=0.05,
+        target_yaw_rate=0.17, max_jitter_ms=0.72, deadline_miss_count=2,
+    )
+    window, ros = _window(sample)
+    try:
+        window._initialize_simulation()
+        window.operations.engineering_toggle.click()
+        window._refresh()
+        details = window.operations.engineering_panel
+        assert details.actual_frame.text() == "map"
+        assert [cell.text() for cell in details.actual] == [
+            "+123.45", "-456.78", "+1.22", "-106.0", "+0.11", "-0.04", "+0.13", "—",
+        ]
+        assert any(label.text() == "FCU local" and label.isVisible() for label in details.table.findChildren(QLabel))
+        expected = ["+2.45", "-0.21", "+1.25", "+19.5", "+0.35", "-0.12", "+0.05", "+0.17"]
+        assert [cell.text() for cell in details.target] == expected
+        assert details.metrics["最大抖动"].text() == "0.72 ms"
+        assert details.metrics["周期超期"].text() == "2 次"
+
+        ros.current_snapshot = replace(
+            sample, local_position_valid=False, thrust_mode_verified=False, setpoint_conflict=True,
+        )
+        window._refresh()
+        assert all(cell.text() == "—" for cell in details.actual)
+        assert [cell.text() for cell in details.target] == expected
+        for key, label, tone in (("本地定位", "无效", "bad"), ("推力模式", "未验证", "warn"),
+                                 ("姿态发布", "冲突", "bad")):
+            assert details.metrics[key].text() == label
+            assert details.metrics[key].property("tone") == tone
+        assert "就绪" not in window.navigation_label.text()
+        assert "飞控本地定位无效" in window.navigation_label.toolTip()
+
+        ros.current_snapshot = replace(sample, endpoint_conflict=True)
+        window._refresh()
+        assert not details.live.isVisible() and not window.aircraft_badge.isVisible()
+        assert "多个机载发布者" in window.link_badge.value_label.text()
+        assert all(cell.text() == "—" for cell in details.target)
+        ros.current_snapshot = sample
+        window._refresh()
+        assert details.live.isVisible() and window.aircraft_badge.isVisible()
+        assert details.metrics["姿态发布"].property("tone") == "good"
+        ros.current_snapshot = replace(sample, onboard_available=False)
+        window._refresh()
+        assert not details.live.isVisible() and window.link_badge.isVisible()
+        details.options_button.click()
+        assert window.interface_label.isVisible() and window.operations.origin_summary.isVisible()
+        assert not ros.calls
+    finally:
+        _close_window(window)
+
+
+def test_raw_odin_row_does_not_substitute_estimate_or_follow_map_transform() -> None:
+    """飞控、Odin 与目标分列展示，无传感器的仿真不生成 Odin 数据。"""
+    snapshot = replace(
+        _operational_snapshot(armed=False), navigation_frame="map", task_position=(7.1, 8.2, 9.3),
+        task_yaw=0.0, target_x=4.6,
+    )
+    window, ros = _window(snapshot)
+    try:
+        window._initialize_simulation()
+        details = window.operations.engineering_panel
+        window.operations.engineering_toggle.click()
+        with patch.object(window.preview, "update_snapshot", return_value=OdinReading()) as update:
+            window._refresh()
+            assert update.call_args.kwargs["odin"] and not details.odin_note.isVisible()
+            details.update_odin(OdinReading(), simulation=False)
+            assert details.odin_note.isVisible() and "等待 Odin" in details.odin_note.text()
+            assert all(cell.text() == "—" for cell in details.odin)
+            update.return_value = OdinReading((1.2, -2.3, 0.4, -89.1, -2.5, 1.7))
+            window._refresh()
+            assert details.odin_note.isVisible()
+            assert details.actual_frame.text() == "map" and details.odin_row[1].text() == "odom"
+            assert details.actual[0].text() == "+7.10" and details.target[0].text() == "+4.60"
+            assert [cell.text() for cell in details.odin] == ["+1.20", "-2.30", "+0.40", "-89.1"]
+            assert "俯仰 -2.5°" in details.odin_note.text() and "滚转 +1.7°" in details.odin_note.text()
+            update.return_value = OdinReading(reason="数据超时")
+            window._refresh()
+            assert details.odin_note.text() == "数据超时"
+            assert all(cell.text() == "—" for cell in details.odin)
+            window.operations.engineering_toggle.click()
+            update.return_value = None
+            window._refresh()
+            assert not update.call_args.kwargs["odin"]
+            assert not ros.calls
+    finally:
+        _close_window(window)
+
+
 def test_manual_tooltips_and_detailed_increment_state() -> None:
     """手动动作提示语义准确，详细状态按当前左右灵敏度即时更新。"""
     snapshot = replace(
@@ -253,6 +348,7 @@ def test_manual_tooltips_and_detailed_increment_state() -> None:
     )
     window, _ros = _window(snapshot)
     try:
+        window.resize(1600, 1020)
         window.manual_button.click()
         _application().processEvents()
         panel = window.operations
@@ -278,23 +374,21 @@ def test_manual_tooltips_and_detailed_increment_state() -> None:
         assert "制动并悬停指令" in panel.hover_button.toolTip()
         assert panel.engineering_toggle.text() == "详细状态"
 
-        position_row = panel.engineering_left_layout.getItemPosition(
-            panel.engineering_left_layout.indexOf(panel.position_value)
-        )
-        increment_row = panel.engineering_increment_layout.getItemPosition(
-            panel.engineering_increment_layout.indexOf(panel.vertical_increment_value)
-        )
-        assert position_row[1] == 1
-        assert increment_row[1] == 1
-        assert (
-            panel.engineering_left_panel.geometry().x()
-            < panel.engineering_increment_panel.geometry().x()
-        )
-        assert panel.vertical_increment_value.text() == "±0.20 m/s"
-        assert panel.yaw_increment_value.text() == "±11.5 °/s"
-        assert panel.longitudinal_increment_value.text() == "±0.20 m/s"
-        assert panel.lateral_increment_value.text() == "±0.20 m/s"
-        assert panel.attitude_value.text() == "俯仰 -4.2° · 滚转 +7.6°"
+        panel.engineering_toggle.click()
+        _application().processEvents()
+        details = panel.engineering_panel
+        assert details.live.isVisible()
+        assert details.table.geometry().right() < details.diagnostics.x()
+        assert not details.options.isVisible()
+        details.options_button.click()
+        _application().processEvents()
+        assert details.options.isVisible()
+        assert panel.takeoff_speed_input.isVisible() and panel.land_speed_input.isVisible()
+        assert [value.text() for value in details.increments] == [
+            "±0.20 m/s", "±11.5 °/s", "±0.20 m/s", "±0.20 m/s",
+        ]
+        assert details.metrics["俯仰"].text() == "-4.2°"
+        assert details.metrics["滚转"].text() == "+7.6°"
 
         # 宽屏的五个状态块按指定顺序展示。
         status_chips = (
@@ -330,34 +424,19 @@ def test_manual_tooltips_and_detailed_increment_state() -> None:
             "指令转向速度",
         ]
         assert panel.actual_speed_summary_value.text() == "0.50"
-        detail_labels = [
-            panel.engineering_left_layout.itemAtPosition(row, 0).widget().text()
-            for row in range(6)
+        assert details.actual_frame.text() == "odom"
+        assert [cell.text() for cell in details.actual] == [
+            "+0.00", "+0.00", "+0.00", "+92.3", "+0.30", "+0.40", "+0.00", "—",
         ]
-        assert detail_labels == [
-            "实际位姿",
-            "目标位姿",
-            "实际速度",
-            "目标速度",
-            "控制周期",
-            "安全门控",
-        ]
-        assert panel.actual_velocity_value.text() == ("[odom] Vx +0.30  Vy +0.40  Vz +0.00")
-        right_labels = {
-            label.text()
-            for label in panel.engineering_increment_panel.findChildren(QLabel)
-            if label.objectName() == "mutedLabel"
-        }
-        assert "飞行姿态" in right_labels
-        assert "俯仰/滚转" in right_labels
-        assert not {"地面↔机载", "电池", "飞控模式"} & right_labels
+        assert details.metrics["控制频率"].text() == "100.00 Hz"
+        for gate in ("本地定位", "推力模式", "姿态发布"):
+            assert details.metrics[gate].property("tone") == "good"
 
         panel.left_sensitivity_combo.setCurrentIndex(0)
         panel.right_sensitivity_combo.setCurrentIndex(2)
-        assert panel.vertical_increment_value.text() == "±0.10 m/s"
-        assert panel.yaw_increment_value.text() == "±5.7 °/s"
-        assert panel.longitudinal_increment_value.text() == "±0.40 m/s"
-        assert panel.lateral_increment_value.text() == "±0.40 m/s"
+        assert [value.text() for value in details.increments] == [
+            "±0.10 m/s", "±5.7 °/s", "±0.40 m/s", "±0.40 m/s",
+        ]
 
         # 禁用态优先解释安全门控；重新就绪后恢复动作本身的语义提示。
         window._environment_active = False
@@ -691,7 +770,8 @@ def test_operations_layout_and_us_mode_manual_controls() -> None:
         panel.engineering_toggle.click()
         _application().processEvents()
         assert panel.engineering_panel.isVisible()
-        assert "jitter" in panel.controller_value.text()
+        assert panel.engineering_panel.metrics["最大抖动"].text() == "0.00 ms"
+        assert panel.engineering_panel.metrics["周期超期"].text() == "0 次"
     finally:
         _close_window(window)
 

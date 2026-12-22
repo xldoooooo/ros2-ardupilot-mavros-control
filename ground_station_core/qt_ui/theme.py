@@ -234,7 +234,7 @@ QLabel#manualSummaryValue {{
 }}
 QWidget[density="compact"] QLabel#manualSummaryValue {{ font-size: 15px; }}
 QWidget[density="narrow"] QLabel#manualSummaryValue {{ font-size: {BODY_FONT}px; }}
-QToolButton#engineeringTelemetryToggle {{
+QToolButton#engineeringTelemetryToggle, QToolButton#detailsOptions {{
     min-height: {FIELD_HEIGHT}px;
     max-height: {FIELD_HEIGHT}px;
     padding: 0 7px;
@@ -244,7 +244,7 @@ QToolButton#engineeringTelemetryToggle {{
     border-radius: {CONTROL_RADIUS}px;
     font-weight: 600;
 }}
-QToolButton#engineeringTelemetryToggle:hover {{
+QToolButton#engineeringTelemetryToggle:hover, QToolButton#detailsOptions:hover, QToolButton#detailsOptions:checked {{
     color: {COLORS['accent']};
     background: #e8f1f7;
     border-color: #b9cfdf;
@@ -270,6 +270,44 @@ QFrame#manualEngineeringPanel {{
     border: 1px solid {COLORS['border']};
     border-radius: {CONTROL_RADIUS}px;
 }}
+QFrame#detailsSection {{
+    background: transparent;
+    border: none;
+    border-top: 1px solid {COLORS['border']};
+}}
+QFrame#detailsGroup {{
+    background: transparent;
+    border: none;
+    border-left: 1px solid {COLORS['border']};
+}}
+QFrame#measuredRow {{
+    background: #f2f8fe;
+    border: none;
+    border-radius: 4px;
+}}
+QLabel#detailsHeader {{
+    color: {COLORS['muted']};
+    font-size: 12px;
+    font-weight: 600;
+}}
+QLabel#actualRow, QLabel#targetRow, QLabel#odinRow {{
+    background: {COLORS['accent_soft']};
+    color: {COLORS['accent']};
+    padding: 1px 6px;
+    border-radius: 4px;
+    font-weight: 600;
+}}
+QLabel#odinRow {{
+    background: #f2edfc;
+    color: #6e489f;
+}}
+QLabel#targetRow {{
+    background: {COLORS['surface_alt']};
+    color: {COLORS['muted']};
+}}
+QLabel#metricValue[tone="good"] {{ color: {COLORS['success']}; }}
+QLabel#metricValue[tone="warn"] {{ color: {COLORS['warning']}; }}
+QLabel#metricValue[tone="bad"] {{ color: {COLORS['danger']}; }}
 QWidget#windowControlStrip QPushButton[compact="true"] {{
     background: transparent;
     border-color: transparent;

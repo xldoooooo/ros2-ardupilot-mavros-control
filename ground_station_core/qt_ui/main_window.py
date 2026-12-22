@@ -35,7 +35,6 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
-    QSizePolicy,
     QSplitter,
     QStackedWidget,
     QTextEdit,
@@ -502,10 +501,9 @@ class GroundStationWindow(QMainWindow):
         self.link_badge = StatusBadge("机载链路")
         self.aircraft_badge = StatusBadge("飞行器")
         self.mode_badge = StatusBadge("控制模式")
-        self.control_badge = StatusBadge("控制健康")
+        self.control_badge = StatusBadge("控制器")
         self.navigation_label = QLabel("odom · 等待连接")
-        details = QHBoxLayout()
-        details.setSpacing(4)
+        details = self.operations.engineering_panel.session
         for field in (self.connection_label, self.link_badge, self.aircraft_badge,
                       self.mode_badge, self.control_badge, self.navigation_label):
             details.addWidget(field)
@@ -519,14 +517,7 @@ class GroundStationWindow(QMainWindow):
             "Wi-Fi 按钮仅检测通讯，不向飞机发送控制命令。"
         )
         details.insertWidget(1, help_icon)
-        self.interface_label = QLabel()
-        self.interface_label.setObjectName("mutedLabel")
-        self.interface_label.setTextFormat(Qt.TextFormat.PlainText)
-        self.interface_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self.interface_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        self.interface_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        details.addWidget(self.interface_label, 1)
-        self.operations.engineering_panel.layout().insertLayout(0, details)
+        self.interface_label = self.operations.engineering_panel.interface_label
         root.addWidget(self.operations)
 
         self.main_splitter = QSplitter(Qt.Orientation.Vertical)
@@ -2047,6 +2038,11 @@ class GroundStationWindow(QMainWindow):
                  if snapshot.onboard_available else "坐标系 · 等待连接")
         if self._navigation_switch_target:
             label = f"切换 {self._navigation_switch_target}…"
+        elif snapshot.onboard_available and not snapshot.local_position_valid:
+            label = f"{snapshot.navigation_frame} · 等待定位"
+            detail = "飞控本地定位无效"
+            if snapshot.navigation_detail:
+                detail += f"\n导航状态：{snapshot.navigation_detail}"
         set_text_if_changed(self.navigation_label, label)
         tip = f"任务坐标系：{snapshot.navigation_frame}\n{detail}"
         if snapshot.navigation_map:
@@ -2763,11 +2759,14 @@ class GroundStationWindow(QMainWindow):
                 f"ROS 2 客户端错误：{self._ros.error}", LogLevel.ERROR
             )
         self.workspace.update_status(snapshot, self._waypoint_running, self._upstream_sequence)
-        self.preview.update_snapshot(
+        details = self.operations.engineering_panel
+        odin = self.preview.update_snapshot(
             snapshot,
             self._connection_mode if self._environment_active and not self._navigation_switch_target else "none",
             getattr(self._ros, "domain_id", None),
+            odin=details.isVisible(),
         )
+        details.update_odin(odin, simulation=self._connection_mode == "simulation")
         self.log_panel.poll()
         source_id = getattr(self._ros, "source_id", "--")
         status_message = f"接口 {INTERFACE_VERSION} · source_id={source_id}"
@@ -2958,6 +2957,12 @@ class GroundStationWindow(QMainWindow):
 
     def _update_status_badges(self, snapshot: VehicleSnapshot) -> None:
         """把权威快照压缩成四个可快速扫描的状态卡。"""
+        # 未收到可信的机载快照时只列出已知链路状态，避免用空值填充详情。
+        available = snapshot.onboard_available and not snapshot.endpoint_conflict
+        self.aircraft_badge.setVisible(available)
+        self.mode_badge.setVisible(available)
+        self.control_badge.setVisible(available)
+        self.navigation_label.setVisible(available or bool(self._navigation_switch_target))
         if snapshot.endpoint_conflict:
             self.link_badge.set_status("多个机载发布者", "bad")
         elif self._ros.error:
@@ -3029,9 +3034,9 @@ class GroundStationWindow(QMainWindow):
             self.control_badge.set_status("推力未验证", "warn")
         elif snapshot.onboard_available and snapshot.controller_active:
             self.control_badge.set_status(
-                f"{snapshot.control_rate_hz:.1f} Hz",
+                "运行中",
                 "good",
-                f"最大抖动 {snapshot.max_jitter_ms:.3f} ms；"
+                f"{snapshot.control_rate_hz:.2f} Hz；最大抖动 {snapshot.max_jitter_ms:.3f} ms；"
                 f"超期 {snapshot.deadline_miss_count} 次；"
                 f"hover throttle {snapshot.hover_throttle:.3f}",
             )

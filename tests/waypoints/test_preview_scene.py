@@ -12,14 +12,14 @@ from types import SimpleNamespace
 
 import pytest
 from geometry_msgs.msg import PoseStamped
-from nav_msgs.msg import Path
-from rclpy.qos import DurabilityPolicy, ReliabilityPolicy
+from nav_msgs.msg import Odometry, Path
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import PointCloud2, PointField
 from visualization_msgs.msg import Marker, MarkerArray
 
 from ground_station_core.config import HARDWARE_DOMAIN_ID, SIMULATION_DOMAIN_ID
 from ground_station_core.models import VehicleSnapshot
-from ground_station_core.qt_ui import preview_scene
+from ground_station_core.qt_ui import odin_readout, preview_scene
 from ground_station_core.qt_ui.preview_scene import (
     PreviewScene,
     SceneFrame,
@@ -235,6 +235,82 @@ def test_optional_cloud_clear_reenable_and_freshness(scene):
     receiver._on_cloud(bad)
     assert not frame(True).cloud
     assert len(started) == 1
+
+
+def test_raw_odin_lifetime_and_frames_are_independent_of_display_projection(scene, monkeypatch):
+    """原始定位使用自己的 odom 与收包时刻，地图转换、FCU 无效与切域各自处理。"""
+    reader, started, clock = scene
+    monkeypatch.setattr(odin_readout, "monotonic", lambda: clock[0])
+    sample = replace(_ACTIVE, navigation_frame="map", task_to_local=(10., 20., 30., 0., 0., 0., 1.))
+
+    def refresh(state=sample, enabled=True):
+        return reader.refresh(state, "hardware", HARDWARE_DOMAIN_ID, odin=enabled)
+
+    publishers = [1]
+    callbacks = {}
+    removed = []
+
+    def subscribe(kind, topic, callback, qos):
+        assert kind is Odometry and topic == "/odin1/odometry_highfreq"
+        assert qos.depth == 1 and qos.reliability == ReliabilityPolicy.BEST_EFFORT
+        callbacks[topic] = callback
+        return SimpleNamespace(get_publisher_count=lambda: publishers[0])
+
+    node = SimpleNamespace(create_subscription=subscribe, destroy_subscription=removed.append)
+    refresh(enabled=False)
+    feed = started[0].odin
+    feed.sync(node, None)
+    assert not callbacks and reader.odin is None
+    refresh()
+    qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
+    feed.sync(node, qos)
+    receive = callbacks[odin_readout.ODIN_TOPIC]
+    message = Odometry(child_frame_id="fcu")
+    message.header.frame_id = "odom"
+    position = message.pose.pose.position
+    position.x, position.y, position.z = 1.2, -2.3, 0.4
+    rotation = message.pose.pose.orientation
+    rotation.z, rotation.w = 2., 2.
+    receive(message)
+    refresh()
+    assert reader.odin.pose == pytest.approx((1.2, -2.3, 0.4, 90., 0., 0.))
+    clock[0] += 1.0
+    refresh()
+    assert reader.odin.pose is None and "超时" in reader.odin.reason
+    for field, value in ((message, "imu"), (message.header, "map")):
+        key = "child_frame_id" if field is message else "frame_id"
+        original = getattr(field, key)
+        setattr(field, key, value)
+        receive(message)
+        refresh()
+        assert reader.odin.pose is None and "坐标系" in reader.odin.reason
+        setattr(field, key, original)
+    rotation.z, rotation.w = 0., 0.
+    receive(message)
+    refresh()
+    assert reader.odin.pose is None and "无效" in reader.odin.reason
+    rotation.w = 1.
+    publishers[0] = 2
+    receive(message)
+    refresh()
+    assert reader.odin.pose is None and "多个" in reader.odin.reason
+    publishers[0] = 1
+    receive(message)
+    refresh(enabled=False)
+    feed.sync(node, qos)
+    assert reader.odin is None and len(removed) == 1
+    refresh()
+    assert reader.odin.pose is None
+    invalid = replace(sample, local_position_valid=False)
+    refresh(invalid)
+    assert started[0].stopping.is_set()
+    started[-1].odin.sync(node, qos)
+    callbacks[odin_readout.ODIN_TOPIC](message)
+    started[-1]._on_path(_path("fcu_local"))
+    assert refresh(invalid) == SceneFrame()
+    assert reader.odin.pose[:3] == (1.2, -2.3, 0.4)
+    refresh(replace(sample, endpoint_conflict=True))
+    assert reader.odin is None and started[-1].stopping.is_set()
 
 
 def test_dense_cloud_samples_existing_points_without_altering_source():

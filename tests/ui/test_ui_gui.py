@@ -340,9 +340,14 @@ def test_short_desktop_keeps_flight_controls_visible_above_scrollable_details() 
         panel.engineering_toggle.click()
         area = window.work_scroll
         bar = area.verticalScrollBar()
-        _wait_for(lambda: bar.maximum() > 0 and (
-            panel.attitude_value.height() >= panel.attitude_value.minimumSizeHint().height()
-        ))
+        details = panel.engineering_panel
+        pitch = details.metrics["俯仰"]
+        _wait_for(lambda: bar.maximum() > 0 and pitch.height() >= pitch.minimumSizeHint().height())
+        assert details.table.geometry().bottom() < details.diagnostics.y()
+        details.options_button.click()
+        _wait_for(lambda: panel.origin_summary.isVisible())
+        assert area.horizontalScrollBar().maximum() == 0
+        assert panel.origin_summary.width() >= panel.origin_summary.sizeHint().width()
         assert window.log_panel.isVisible()
         window.log_buttons[0].click()
         assert not window.log_panel.isVisible()

@@ -1,4 +1,4 @@
-"""V5 原生场景的只读数据源。直接读取执行路径、仿真标记和可选预览点云。
+"""V5 原生场景的只读数据源。直接读取执行路径、仿真标记、可选点云和详情中的 Odin 原始位姿。
 沿用主窗已接收的机载状态，不启动转发器，不创建控制发布者或服务客户端。
 """
 
@@ -15,6 +15,7 @@ from PySide6.QtGui import QQuaternion
 
 from ..config import HARDWARE_DOMAIN_ID, INTERFACE_PREFIX, SIMULATION_DOMAIN_ID
 from ..models import VehicleSnapshot
+from .odin_readout import OdinFeed, OdinReading
 
 Point = tuple[float, float, float]
 
@@ -154,6 +155,7 @@ class _Subscriber(threading.Thread):
         self._cloud: tuple[Point, ...] = ()
         self._cloud_at = -math.inf
         self._want_cloud = False
+        self.odin = OdinFeed()
         self._error = ""
         self._path_error = ""
         self._marker_error = ""
@@ -264,7 +266,7 @@ class _Subscriber(threading.Thread):
             self._error = f"场景预览不可用 · {exc}"
 
     def _listen(self, node, executor) -> None:
-        """路径与版本使用可靠小队列；只在用户开启点云时订阅机载传感器流。"""
+        """路径与版本使用可靠小队列，传感器流按需订阅并且只保留最新一帧。"""
         from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 
         reliable = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
@@ -286,15 +288,16 @@ class _Subscriber(threading.Thread):
             except Exception as exc:  # noqa: BLE001
                 self._marker_error = f"仿真障碍物不可用 · {exc}"
         subscription = None
+        sensor_qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT,
+                                durability=DurabilityPolicy.VOLATILE)
         while not self.stopping.is_set():
+            self.odin.sync(node, sensor_qos)
             if self._want_cloud and subscription is None and not self._cloud_error:
                 try:
                     from sensor_msgs.msg import PointCloud2
 
-                    qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT,
-                                     durability=DurabilityPolicy.VOLATILE)
                     subscription = node.create_subscription(
-                        PointCloud2, f"{INTERFACE_PREFIX}/obstacle_preview", self._on_cloud, qos,
+                        PointCloud2, f"{INTERFACE_PREFIX}/obstacle_preview", self._on_cloud, sensor_qos,
                     )
                 except Exception as exc:  # noqa: BLE001
                     self._cloud_error = f"点云预览不可用 · {exc}"
@@ -312,28 +315,35 @@ class PreviewScene:
     def __init__(self) -> None:
         self._key = None
         self._subscriber: _Subscriber | None = None
+        # 原始里程计不属于场景，不能随场景投影、插值或传入画布。
+        self.odin: OdinReading | None = None
 
     def close(self) -> None:
         """立即断开界面引用，后台线程自行退出和清理 DDS，不在 Qt 线程等待。"""
+        self.odin = None
         if self._subscriber is not None:
             self._subscriber.stopping.set()
             self._subscriber = None
             self._key = None
 
     def refresh(
-        self, snapshot: VehicleSnapshot, mode: str, domain_id: int | None, *, cloud: bool = False,
+        self, snapshot: VehicleSnapshot, mode: str, domain_id: int | None, *, cloud: bool = False, odin: bool = False,
     ) -> SceneFrame:
         """仅读取主窗口确认的现行域，定位无效或飞机失联时立即清除所有叠加物。"""
         if (domain_id is None or PREVIEW_DOMAINS.get(mode) != domain_id or not snapshot.onboard_available
-                or not snapshot.connected or snapshot.endpoint_conflict or not snapshot.local_position_valid
-                or not snapshot.navigation_ready or snapshot.navigation_frame not in ("map", "odom")
+                or not snapshot.connected or snapshot.endpoint_conflict
+                or snapshot.navigation_frame not in ("map", "odom")
                 or not 0 <= snapshot.status_age_seconds <= _TIMEOUT):
             self.close()
             return SceneFrame()
-        if snapshot.navigation_frame == "map" and not _valid_transform(snapshot.task_to_local):
+        # FCU 定位失效时可独立检查 Odin。恢复时换接收器，不能回放失效期间的场景。
+        bad_map = snapshot.navigation_frame == "map" and not _valid_transform(snapshot.task_to_local)
+        scene_ready = snapshot.local_position_valid and snapshot.navigation_ready and not bad_map
+        reason = "地图坐标变换无效" if bad_map else ""
+        if not scene_ready and not odin:
             self.close()
-            return SceneFrame(reason="地图坐标变换无效")
-        key = mode, domain_id, snapshot.navigation_frame, snapshot.navigation_map
+            return SceneFrame(reason=reason)
+        key = mode, domain_id, snapshot.navigation_frame, snapshot.navigation_map, scene_ready
         if self._key != key:
             self.close()
             # 两个机载预览话题始终发 FCU local。选 map 后通过 fcu_local 与真正的地图区分。
@@ -345,6 +355,9 @@ class PreviewScene:
             except RuntimeError as exc:
                 self.close()
                 return SceneFrame(reason=f"场景预览不可用 · {exc}")
+        self.odin = self._subscriber.odin.read(odin, _TIMEOUT)
+        if not scene_ready:
+            return SceneFrame(reason=reason)
         scene = self._subscriber.frame(snapshot, cloud)
         if snapshot.navigation_frame == "odom":
             return scene

@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
 
 from ..models import VehicleSnapshot
 from ..waypoint_io import Waypoint
+from .odin_readout import OdinReading
 from .preview_scene import PREVIEW_DOMAINS, PreviewScene, task_attitude
 from .preview_tags import PreviewTags
 from .route_canvas import RouteCanvas
@@ -47,7 +48,7 @@ class _TagTable(QTableWidget):
 
 
 class RoutePreview(QFrame):
-    """给主窗的唯一输出是用户主动选择的行号。"""
+    """向主窗发送主动选点，刷新时一并返回未转换的 Odin 诊断读数。"""
 
     row_selected = Signal(int)
 
@@ -486,7 +487,8 @@ class RoutePreview(QFrame):
 
     def update_snapshot(
         self, snapshot: VehicleSnapshot, connection_mode: str = "none", domain_id: int | None = None,
-    ) -> None:
+        *, odin: bool = False,
+    ) -> OdinReading | None:
         """只画当前连续会话的有效任务位姿；地图切换、失联和端点冲突断开轨迹。"""
         if self._closed:
             return
@@ -516,7 +518,7 @@ class RoutePreview(QFrame):
         else:
             self.canvas.set_pose(None)
         frame = self._scene.refresh(
-            snapshot, connection_mode, domain_id, cloud=self.layer_actions["cloud"].isChecked(),
+            snapshot, connection_mode, domain_id, cloud=self.layer_actions["cloud"].isChecked(), odin=odin,
         )
         self.canvas.set_scene(frame)
         if frame.reason != self.scene_status.text():
@@ -536,6 +538,7 @@ class RoutePreview(QFrame):
             self._refresh_tags()
         elif reason != self.tags.reason:
             self._refresh_text()
+        return self._scene.odin
 
     def shutdown(self) -> None:
         """仅释放本地只读客户端，不影响独立校准服务或正在执行的校准。"""
