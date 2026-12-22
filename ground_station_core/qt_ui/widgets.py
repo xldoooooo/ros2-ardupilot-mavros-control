@@ -29,7 +29,7 @@ from PySide6.QtWidgets import (
 
 from ..event_log import LogLevel
 from .cached_shadow import CachedShadowEffect
-from .theme import CONTROL_HEIGHT
+from .theme import CONTROL_HEIGHT, CONTROL_RADIUS
 
 
 def repolish(widget: QWidget) -> None:
@@ -410,7 +410,7 @@ class ActivityBanner(QFrame):
         self._phase = 0.0
         self._state = "idle"
         self._glow = CachedShadowEffect(
-            self, blur=18.0, offset=(0.0, 0.0), color=QColor(0, 0, 0, 0), corner=4.0
+            self, blur=18.0, offset=(0.0, 0.0), color=QColor(0, 0, 0, 0), corner=CONTROL_RADIUS
         )
         self.setGraphicsEffect(self._glow)
         # 一个动画驱动扫光与光晕；成功只播放一次，其余活动状态循环。
@@ -478,7 +478,7 @@ class ActivityBanner(QFrame):
             return
         rect = QRectF(self.rect()).adjusted(1.5, 1.5, -1.5, -1.5)
         path = QPainterPath()
-        path.addRoundedRect(rect, 7, 7)
+        path.addRoundedRect(rect, CONTROL_RADIUS, CONTROL_RADIUS)
         painter.setClipPath(path)
         if self._state == "busy":
             width = self.width() * 0.45
@@ -492,7 +492,7 @@ class ActivityBanner(QFrame):
         else:
             color = self._glow.color()
             painter.setPen(color)
-            painter.drawRoundedRect(rect, 7, 7)
+            painter.drawPath(path)
         painter.end()
 
     def set_status(self, title: str, tone: str, reason: str = "", detail: str = "") -> None:

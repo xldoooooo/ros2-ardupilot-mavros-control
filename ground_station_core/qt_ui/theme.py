@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import NamedTuple
 
 from PySide6.QtGui import QColor, QPalette
 from PySide6.QtWidgets import QApplication
@@ -12,8 +13,12 @@ from PySide6.QtWidgets import QApplication
 BODY_FONT = 13
 TITLE_FONT = 14
 CONTROL_HEIGHT = 28
-CONTROL_RADIUS = 6
 FIELD_HEIGHT = CONTROL_HEIGHT - 2
+
+# 窗口、控件与内嵌小标签共用这三档圆角，阴影和手绘边缘按同一尺寸裁剪。
+WINDOW_RADIUS = 4
+CONTROL_RADIUS = 3
+SMALL_RADIUS = 2
 
 # 低饱和工程配色；危险色只用于真实警告和高风险动作。
 COLORS = {
@@ -39,6 +44,23 @@ COLORS = {
     "disabled": "#8194a7",
 }
 
+
+class EnvironmentTheme(NamedTuple):
+    accent: str
+    header: str
+    background: str
+    canvas: str
+    watermark: str
+
+
+# 环境仅影响窗口、导航和底图，飞行状态与操作按钮沿用语义色。
+ENVIRONMENT_THEMES = {
+    "none": EnvironmentTheme("#566879", "#e5ebf0", "#edf0f3", COLORS["surface_alt"], ""),
+    "simulation": EnvironmentTheme("#1269a5", "#cde8fc", "#dfeffb", "#f1f8ff", "SIMULATION"),
+    "hardware": EnvironmentTheme("#ad4b09", "#ffdfbd", "#ffeedc", "#fff8ef", "REAL"),
+}
+
+
 # 使用模块旁的 SVG，避免桌面主题差异导致步进箭头缺失或显示成残缺线段。
 _ASSET_DIR = Path(__file__).with_name("assets")
 _SPIN_UP_ICON = (_ASSET_DIR / "chevron-up.svg").as_posix()
@@ -60,12 +82,12 @@ QWidget#centralRoot {{
 QFrame#outerWindowFrame {{
     background: {COLORS['surface_alt']};
     border: 1px solid #8595a5;
-    border-radius: 8px;
+    border-radius: {WINDOW_RADIUS}px;
 }}
 QFrame#subpanelWindowFrame {{
     background: {COLORS['surface_alt']};
     border: 1px solid #8595a5;
-    border-radius: 8px;
+    border-radius: {WINDOW_RADIUS}px;
 }}
 QFrame#outerWindowFrame[windowMaximized="true"],
 QFrame#subpanelWindowFrame[windowMaximized="true"] {{
@@ -92,7 +114,7 @@ QMessageBox#shadowMessageBox {{
 QFrame#dialogSurface {{
     background: {COLORS['surface']};
     border: 1px solid #8595a5;
-    border-radius: 8px;
+    border-radius: {WINDOW_RADIUS}px;
 }}
 QFrame#dialogTitleBar {{
     background: transparent;
@@ -119,8 +141,8 @@ QLabel#statusValue {{
     font-weight: 700;
 }}
 QLabel#environmentChip {{
-    min-height: 24px;
-    padding: 3px 10px;
+    min-height: {FIELD_HEIGHT}px;
+    padding: 0 10px;
     color: {COLORS['accent']};
     background: #e8f1f7;
     border: 1px solid #b9cfdf;
@@ -202,7 +224,7 @@ QLabel#manualStatusChip[tone="bad"] {{
 QFrame[joystickDeck="true"] {{
     background: #f8fafb;
     border: 1px solid {COLORS['border_strong']};
-    border-radius: 16px;
+    border-radius: {WINDOW_RADIUS}px;
 }}
 QWidget#joystickCenterControls {{
     background: transparent;
@@ -282,7 +304,7 @@ QFrame#detailsGroup {{
 QFrame#measuredRow {{
     background: #f2f8fe;
     border: none;
-    border-radius: 4px;
+    border-radius: {SMALL_RADIUS}px;
 }}
 QLabel#detailsHeader {{
     color: {COLORS['muted']};
@@ -293,7 +315,7 @@ QLabel#actualRow, QLabel#targetRow, QLabel#odinRow {{
     background: {COLORS['accent_soft']};
     color: {COLORS['accent']};
     padding: 1px 6px;
-    border-radius: 4px;
+    border-radius: {SMALL_RADIUS}px;
     font-weight: 600;
 }}
 QLabel#odinRow {{
@@ -329,7 +351,7 @@ QPushButton#navigationMode {{
     padding: 0; background: {COLORS['surface_alt']}; border-color: {COLORS['border']};
 }}
 QPushButton#navigationMode QLabel {{
-    font-size: 12px; border: none; border-radius: 4px;
+    font-size: 12px; border: none; border-radius: {SMALL_RADIUS}px;
     color: {COLORS['muted']}; background: transparent;
 }}
 QPushButton#navigationMode QLabel[selected="true"] {{
@@ -353,8 +375,8 @@ QFrame#activityBanner[displayTone="bad"] {{ background: {COLORS['danger_soft']};
 QMenuBar {{
     background: {COLORS['surface']};
     border-bottom: 1px solid {COLORS['border']};
-    border-top-left-radius: 7px;
-    border-top-right-radius: 7px;
+    border-top-left-radius: {WINDOW_RADIUS - 1}px;
+    border-top-right-radius: {WINDOW_RADIUS - 1}px;
     padding: 2px 6px;
 }}
 QMenuBar::item {{ padding: 5px 10px; border-radius: {CONTROL_RADIUS}px; }}
@@ -585,7 +607,7 @@ QTableWidget, QTextEdit {{
     background: white;
     alternate-background-color: {COLORS['surface_alt']};
     border: 1px solid {COLORS['border']};
-    border-radius: 2px;
+    border-radius: {SMALL_RADIUS}px;
     gridline-color: #e2e6ea;
     selection-background-color: #dcebf5;
     selection-color: {COLORS['text']};
@@ -648,10 +670,30 @@ QScrollBar::handle:horizontal {{ background: #afc3d6; min-width: 28px; }}
 QStatusBar {{
     background: #e1e6ea;
     color: {COLORS['muted']};
-    border-bottom-left-radius: 7px;
-    border-bottom-right-radius: 7px;
+    border-bottom-left-radius: {WINDOW_RADIUS - 1}px;
+    border-bottom-right-radius: {WINDOW_RADIUS - 1}px;
 }}
 QToolTip {{ background: #243342; color: white; border: none; padding: 5px; }}
+"""
+
+
+for mode, theme in ENVIRONMENT_THEMES.items():
+    STYLE_SHEET += f"""
+QFrame#outerWindowFrame[environment="{mode}"] {{ border-color: {theme.accent}; }}
+QFrame#windowSurface[environment="{mode}"], QWidget#workBody[environment="{mode}"] {{
+    background: {theme.background};
+}}
+QMenuBar[environment="{mode}"], QFrame#card[environment="{mode}"] {{
+    background: {theme.header};
+    border-color: {theme.accent};
+}}
+QLabel#environmentChip[environment="{mode}"],
+QWidget#windowControlStrip QPushButton[environment="{mode}"]:checked,
+QPushButton[viewTab="true"][environment="{mode}"]:checked {{
+    color: white;
+    background: {theme.accent};
+    border-color: {theme.accent};
+}}
 """
 
 

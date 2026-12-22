@@ -11,6 +11,8 @@ from PySide6.QtWidgets import (
     QGraphicsDropShadowEffect, QGraphicsEffect, QGraphicsPathItem, QGraphicsScene,
 )
 
+from .theme import WINDOW_RADIUS
+
 
 @lru_cache(maxsize=32)
 def _shadow_texture(
@@ -80,7 +82,7 @@ class CachedShadowEffect(QGraphicsEffect):
     def __init__(
         self, parent=None, *, blur: float = 30.0,
         offset: tuple[float, float] = (0.0, 3.0),
-        color: QColor | None = None, corner: float = 8.0,
+        color: QColor | None = None, corner: float = WINDOW_RADIUS,
     ) -> None:
         """记录表面的圆角与原投影参数。"""
         super().__init__(parent)

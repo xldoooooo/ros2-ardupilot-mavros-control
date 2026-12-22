@@ -26,7 +26,9 @@ from .theme import (
     COLORS,
     CONTROL_HEIGHT,
     CONTROL_RADIUS,
+    SMALL_RADIUS,
     TITLE_FONT,
+    WINDOW_RADIUS,
     apply_theme,
 )
 from .widgets import ActivityBanner, Card, DownwardComboBox, NavigationModeSwitch, NoWheelDoubleSpinBox
@@ -49,7 +51,8 @@ def create_gallery() -> QWidget:
     layout.setSpacing(8)
     controls = Card("交互控件", "指针悬停、按下或使用 Tab 键查看各状态。所有操作只影响本窗口。")
     controls.title_row.addWidget(QLabel(
-        f"正文 {BODY_FONT} px　标题 {TITLE_FONT} px　控件 {CONTROL_HEIGHT} px　圆角 {CONTROL_RADIUS} px"
+        f"正文 {BODY_FONT} px　标题 {TITLE_FONT} px　控件高 {CONTROL_HEIGHT} px　"
+        f"圆角　窗口 {WINDOW_RADIUS} px · 控件 {CONTROL_RADIUS} px · 小标签 {SMALL_RADIUS} px"
     ))
     layout.addWidget(controls)
     buttons = []
@@ -77,6 +80,11 @@ def create_gallery() -> QWidget:
 
     states = Card("全局状态")
     layout.addWidget(states)
+    for mode, text in (("none", "未连接"), ("simulation", "SITL 仿真"), ("hardware", "实机")):
+        chip = QLabel(text)
+        chip.setObjectName("environmentChip")
+        chip.setProperty("environment", mode)
+        states.title_row.addWidget(chip)
     labels = []
     for tone, key, name in (("neutral", "muted", "离线"), ("active", "accent", "执行中"),
                             ("good", "success", "就绪"), ("warn", "warning", "等待"),

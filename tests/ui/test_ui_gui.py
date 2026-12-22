@@ -103,6 +103,33 @@ def test_stable_refresh_skips_reapplying_unchanged_widget_state() -> None:
         _close_window(window)
 
 
+def test_environment_theme_tracks_session_and_clears_preview_on_disconnect() -> None:
+    """环境色和水印跟随会话，重复遥测刷新不重建预览底图。"""
+    window, ros = _window(_operational_snapshot(armed=False))
+    canvas = window.preview.canvas
+    try:
+        window.resize(820, 550)
+        for mode, text, watermark in (
+            ("simulation", "SITL 仿真", "SIMULATION"),
+            ("hardware", "实机", "REAL"),
+            ("none", "未连接", ""),
+        ):
+            window._connection_mode = mode
+            window._environment_active = mode != "none"
+            window._refresh()
+            QApplication.processEvents()
+            assert window.connection_label.isVisible()
+            assert window.connection_label.text() == text
+            assert window.flight_panel_button.property("environment") == mode
+            assert (canvas._watermark.text() if canvas._watermark else "") == watermark
+            with patch.object(canvas, "set_environment") as apply_theme:
+                ros.current_snapshot = replace(ros.current_snapshot, control_rate_hz=99.0)
+                window._refresh()
+                apply_theme.assert_not_called()
+    finally:
+        _close_window(window)
+
+
 def test_compact_status_menu_shadow_and_external_entries_are_present() -> None:
     """顶部保留上位机、摄像头、修正、红色退出入口和四周阴影。"""
     window, _ros = _window(_operational_snapshot(armed=False))
@@ -593,6 +620,9 @@ def test_gallery_uses_production_controls_without_device_services() -> None:
     try:
         gallery.show()
         app.processEvents()
+        chips = gallery.findChildren(QLabel, "environmentChip")
+        assert {chip.property("environment") for chip in chips} == {"none", "simulation", "hardware"}
+        assert all(chip.height() == CONTROL_HEIGHT for chip in chips)
         card = gallery.findChild(Card)
         for kind in (QPushButton, QComboBox, QDoubleSpinBox, QLineEdit, QSpinBox):
             assert card.findChild(kind).height() == CONTROL_HEIGHT

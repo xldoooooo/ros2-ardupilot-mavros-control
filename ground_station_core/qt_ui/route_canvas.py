@@ -18,11 +18,12 @@ from PySide6.QtGui import (
     QPixmap,
     QPolygonF,
     QRegion,
+    QStaticText,
 )
 from PySide6.QtWidgets import QApplication, QSizePolicy, QWidget
 
 from ..waypoint_io import WaypointCollection
-from .theme import BODY_FONT, COLORS, CONTROL_RADIUS
+from .theme import BODY_FONT, COLORS, CONTROL_RADIUS, ENVIRONMENT_THEMES
 from .world_camera import WorldCamera
 from .world_layers import draw_cloud, draw_cylinders, draw_track, draw_vehicle
 
@@ -109,6 +110,8 @@ class RouteCanvas(QWidget):
         self._cameras = {"3D": WorldCamera(False), "俯视": WorldCamera(True)}
         self._profile_zoom = 1.0
         self._profile_pan = QPointF()
+        self._background = QColor(COLORS["surface_alt"])
+        self._watermark = None
         self._cache = None
         self._map = self._grid = None
         self._history = self._trail = None
@@ -133,6 +136,20 @@ class RouteCanvas(QWidget):
         self._cache = self._map = self._grid = None
         self._history = self._trail = None
         self.update()
+
+    def set_environment(self, mode: str) -> None:
+        """只在会话变化时更新固定水印，并清除跟随和普通视角的底图。"""
+        theme = ENVIRONMENT_THEMES[mode]
+        self._background = QColor(theme.canvas)
+        self._watermark = QStaticText(theme.watermark) if theme.watermark else None
+        self._watermark_font = self.font()
+        self._watermark_font.setPixelSize(17)
+        self._watermark_font.setBold(True)
+        if self._watermark is not None:
+            self._watermark.prepare(font=self._watermark_font)
+        self._watermark_color = QColor(theme.accent)
+        self._watermark_color.setAlpha(100)
+        self.invalidate()
 
     def set_view(self, mode: str) -> None:
         """切换独立视角。重复点击不复位，避免丢失已调好的观察中心。"""
@@ -407,7 +424,7 @@ class RouteCanvas(QWidget):
                 )
                 layer.save()
                 layer.setClipRect(strip)
-                layer.fillRect(strip, QColor(COLORS["surface_alt"]))
+                layer.fillRect(strip, self._background)
                 if self.layers["grid"]:
                     layer.translate(QPointF(margin, margin) + self._grid_origin - origin)
                     self.camera.draw_grid(layer, margin + 1)
@@ -668,7 +685,8 @@ class RouteCanvas(QWidget):
         mid = QPointF(area.center().x(), area.bottom() - 9)
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QColor(255, 255, 255, 200))
-        painter.drawRoundedRect(QRectF(mid.x() - width / 2 - 6, mid.y() - 24, width + 12, 29), 5, 5)
+        rect = QRectF(mid.x() - width / 2 - 6, mid.y() - 24, width + 12, 29)
+        painter.drawRoundedRect(rect, CONTROL_RADIUS, CONTROL_RADIUS)
         painter.setPen(_pen(_MUTED, 1.6))
         a, b = mid - QPointF(length / 2, 0), mid + QPointF(length / 2, 0)
         painter.drawPolyline(QPolygonF([a - QPointF(0, 4), a, b, b - QPointF(0, 4)]))
@@ -714,6 +732,23 @@ class RouteCanvas(QWidget):
                 occupied.append(hit)
                 return
 
+    def _draw_watermark(self, painter: QPainter, occupied: list[QRectF]) -> None:
+        """优先使用右上角，小视口为航点和可点击的边缘提示让位。"""
+        if self._watermark is None:
+            return
+        size = self._watermark.size()
+        width, height = size.width() + 20, size.height() + 4
+        area = QRectF(self.width() - width, 0, width, height)
+        if not self.rect().contains(area.toAlignedRect()) or any(area.intersects(o) for o in occupied):
+            area = self._free_corner(occupied, width, height)
+            if area is None:
+                return
+        painter.save()
+        painter.setFont(self._watermark_font)
+        painter.setPen(self._watermark_color)
+        painter.drawStaticText(area.topLeft() + QPointF(10, 2), self._watermark)
+        painter.restore()
+
     def _draw_indicators(self, painter: QPainter) -> None:
         """先保留飞机、航点与出界提示，最后在剩余角落放坐标轴和比例尺。"""
         occupied = [o.adjusted(-5, -5, 5, 5) for o in self._occupied]
@@ -728,7 +763,7 @@ class RouteCanvas(QWidget):
         if self._height_hint and self._hover_row != self.selected:
             rect, text = self._height_hint
             if vehicle is None or not rect.adjusted(-22, -22, 22, 22).contains(vehicle):
-                painter.fillRect(rect, QColor(COLORS["surface_alt"]))
+                painter.fillRect(rect, self._background)
                 _label(painter, rect.center(), text, _BLUE)
         # 只为真正需要定位的目标、选中点或完全出界的航线显示入口。
         inner = self.rect().adjusted(12, 12, -12, -12)
@@ -741,6 +776,7 @@ class RouteCanvas(QWidget):
                 self._edge_hint(painter, self.centers[0], "全航线", occupied)
         self._draw_axes(painter, occupied)
         self._draw_scale(painter, occupied)
+        self._draw_watermark(painter, occupied)
         if self.layers["grid"]:
             origin = self._project(0, 0)
             rect = QRectF(origin.x() + 5, origin.y() + 1, 16, 19)
@@ -805,7 +841,7 @@ class RouteCanvas(QWidget):
             with QPainter(self._cache) as painter:
                 painter.setRenderHint(QPainter.RenderHint.Antialiasing)
                 painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(QColor(COLORS["surface_alt"]))
+                painter.setBrush(self._background)
                 painter.drawRoundedRect(QRectF(self.rect()), CONTROL_RADIUS, CONTROL_RADIUS)
                 font = self.font()
                 font.setPixelSize(BODY_FONT)
@@ -840,6 +876,8 @@ class RouteCanvas(QWidget):
                 if pose:
                     draw_vehicle(painter, self.camera, pose[:4], pose[4], pose[5])
                 self._draw_indicators(painter)
+            else:
+                self._draw_watermark(painter, self._occupied.copy())
             if self.following:
                 painter.drawPicture(0, 0, self._labels)
             else:

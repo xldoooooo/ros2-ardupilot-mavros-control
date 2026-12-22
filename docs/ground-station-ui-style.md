@@ -14,7 +14,9 @@
 | --- | --- |
 | 基础 | 应用创建后调用 `apply_theme(app)` 一次。内嵌页继承主窗主题，保留独立入口时按本进程版本选择主题。 |
 | 字体 | 正文 13、标题 14 个逻辑像素，优先 Noto Sans CJK SC。实际位姿用等宽数字。窄屏先压缩低频内容，保留完整坐标和单位。 |
-| 尺寸 | 按钮、输入框、选框外高用 `CONTROL_HEIGHT`，默认 28。QSS 内容高度为 `FIELD_HEIGHT`，上下边框各 1。圆角用 `CONTROL_RADIUS`，默认 6。尺寸均为 Qt 逻辑像素。 |
+| 尺寸 | 按钮、输入框、选框外高用 `CONTROL_HEIGHT`，默认 28。QSS 内容高度为 `FIELD_HEIGHT`，上下边框各 1。尺寸均为 Qt 逻辑像素。 |
+| 圆角 | 窗口、弹窗和手动操纵区用 `WINDOW_RADIUS`（4），卡片、按钮、输入框和状态条用 `CONTROL_RADIUS`（3），表格外框和内嵌标签用 `SMALL_RADIUS`（2）。手绘轮廓、阴影与对应控件共用半径。 |
+| 环境 | `ENVIRONMENT_THEMES` 按会话区分未连接（灰）、SITL 仿真（蓝）、实机（橙）。主窗仅在环境改变时刷新顶栏、导航、背景与预览水印。飞行状态、告警和航点进度保留各自语义色。 |
 | 分区 | `Card` 提供标题、帮助和内容区。`ActivityBanner.set_status` 更新全局状态与目标，`set_message` 显示短时反馈，保护原因始终保留。较长的单行动态内容用 `ElidedLabel` 并保留完整提示。 |
 | 航点 | `RouteWorkspace.update_status` 向表格和预览分发进度。`RouteCell` 按执行状态绘制整行，序号列绘制图标，表格最后叠加选中虚线框。巡检与校准属性只用复选框或任务文字表达。 |
 | 操作 | 普通操作用默认色，`role` 取 `primary`、`success`、`danger` 分别表示主操作、确认、危险动作。紧凑按钮设置 `compact`，页签设置 `viewTab`。 |

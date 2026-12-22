@@ -387,6 +387,12 @@ class GroundStationWindow(QMainWindow):
         super().resizeEvent(event)
         self._sync_window_chrome()
         if hasattr(self, "_shortcuts"):
+            # 窄窗优先保留环境标识和完整菜单。
+            compact = event.size().width() < 960
+            if self._station_brand[0].isHidden() != compact:
+                for widget in self._station_brand:
+                    widget.setHidden(compact)
+                self.menuBar().setCornerWidget(self.station_identity, Qt.Corner.TopLeftCorner)
             self._sync_shortcut_focus(None, QApplication.focusWidget())
             self._size_log()
 
@@ -493,7 +499,7 @@ class GroundStationWindow(QMainWindow):
         self.control_badge = StatusBadge("控制器")
         self.navigation_label = QLabel("odom · 等待连接")
         details = self.operations.engineering_panel.session
-        for field in (self.connection_label, self.link_badge, self.aircraft_badge,
+        for field in (self.link_badge, self.aircraft_badge,
                       self.mode_badge, self.control_badge, self.navigation_label):
             details.addWidget(field)
         help_icon = QLabel("?")
@@ -505,7 +511,7 @@ class GroundStationWindow(QMainWindow):
             "本地 SITL 使用自身 Home。连接实机会申请控制租约并执行原点和消息频率维护。"
             "Wi-Fi 按钮仅检测通讯，不向飞机发送控制命令。"
         )
-        details.insertWidget(1, help_icon)
+        details.insertWidget(0, help_icon)
         self.interface_label = self.operations.engineering_panel.interface_label
         root.addWidget(self.operations)
 
@@ -545,6 +551,7 @@ class GroundStationWindow(QMainWindow):
         self.work_scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.work_scroll.setWidgetResizable(True)
         body = QWidget()
+        body.setObjectName("workBody")
         body_layout = QVBoxLayout(body)
         body_layout.setContentsMargins(0, 0, 0, 0)
         body_layout.setSpacing(5)
@@ -618,6 +625,8 @@ class GroundStationWindow(QMainWindow):
         title = QLabel("地面站")
         title.setObjectName("stationTitle")
         identity_layout.addWidget(title)
+        self._station_brand = (icon, title)
+        identity_layout.addWidget(self.connection_label)
         menu_bar.setCornerWidget(identity, Qt.Corner.TopLeftCorner)
 
         self.settings_menu = menu_bar.addMenu("设置")
@@ -3064,10 +3073,26 @@ class GroundStationWindow(QMainWindow):
         if self._communication_busy:
             label = "检测中"
         elif self._pending_environment_mode != "none" and self._workflow_busy:
-            label = names[self._pending_environment_mode] + " · 启动中"
+            label = "仿真启动中" if self._pending_environment_mode == "simulation" else "实机连接中"
         elif self._cleanup_thread is not None and self._cleanup_thread.is_alive():
             label = "清理中"
-        set_text_if_changed(self.connection_label, label)
+        if set_text_if_changed(self.connection_label, label):
+            # QMenuBar 缓存角部尺寸，文字变化时重新分配菜单空间。
+            self.menuBar().setCornerWidget(self.station_identity, Qt.Corner.TopLeftCorner)
+        if self.window_surface.property("environment") != self._connection_mode:
+            self._apply_environment_theme(self._connection_mode)
+
+    def _apply_environment_theme(self, mode: str) -> None:
+        """只按已建立的会话着色，重连期间保留实机色。"""
+        tabs = [b for b in self.findChildren(QPushButton) if b.property("viewTab")]
+        for widget in (
+            self.window_surface, self.outer_window_frame, self.menuBar(),
+            self.work_scroll.widget(), self.operations.environment_card,
+            self.connection_label, *self._page_buttons.values(), *tabs,
+        ):
+            widget.setProperty("environment", mode)
+            repolish(widget)
+        self.preview.canvas.set_environment(mode)
 
     # ---- 快捷键与对话框 ----
 
