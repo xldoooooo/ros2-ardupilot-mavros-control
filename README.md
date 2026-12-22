@@ -16,6 +16,8 @@
 bash scripts/ground/start_ground_all.sh
 ```
 
+默认启动旧版。也可以在应用菜单选择旧版或新版 V5，或分别运行 `./scripts/ground/start_ground_legacy.sh` 和 `./scripts/ground/start_ground_v5.sh`。切换前请先退出当前版本。
+
 安装脚本建立项目 `.venv`、构建 ROS 包并执行检查。独立媒体服务和本地 SITL 的安装见部署指南；桌面登录自启和自动连接飞机的配置见[启动与日志](docs/startup-and-logs.md)。
 
 本地仿真由地面站手动初始化，使用独立 ROS domain 231；实机会话默认使用 domain 0。上位机通过 WebSocket 发送高层任务，机载控制器负责实际执行。接入与样例媒体测试见[WebSocket 对接](docs/websocket/上位机-WebSocket%20对接.md)和[仿真巡检](docs/simulation-workflow.md)。

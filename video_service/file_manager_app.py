@@ -33,9 +33,12 @@ from PySide6.QtWidgets import (
     QTabBar, QTableView, QVBoxLayout, QWidget,
 )
 
-from ground_station_core.qt_ui.theme import COLORS, STYLE_SHEET
+from ground_station_core.qt_ui import active_theme
 from ground_station_core.qt_ui.window_chrome import ShadowWindowChromeMixin
+from ground_station_core.startup import using_legacy_ui
 from video_service.relay_config import project_path
+
+COLORS = active_theme.COLORS
 
 # 后台默认端口；GROUND_MEDIA_CONFIG 可替换部署配置。
 _DEFAULT_API_URL = "http://127.0.0.1:8090"
@@ -91,7 +94,7 @@ _STATE_LABELS = {
     "acknowledged": "已确认入库", "cache_deleted": "按策略清理",
 }
 # 复用地面站控件与状态色，仅在独立文件进程补充面板专用样式。
-PANEL_STYLE_SHEET = STYLE_SHEET + f"""
+PANEL_STYLE_SHEET = active_theme.STYLE_SHEET + f"""
 QFrame#mediaToolbar, QFrame#mediaFooter {{
     background: {COLORS['surface']};
     border: 1px solid {COLORS['border']};
@@ -909,7 +912,8 @@ class FileManagerWindow(ShadowWindowChromeMixin, QMainWindow):
         self.files = self._table(self.file_model, "mediaFiles", 40)
         self.files.horizontalHeader().setDefaultAlignment(_ALIGN.AlignLeft | _ALIGN.AlignVCenter)
         # 最窄窗口保留图标和文件类型的阅读空间，超出部分沿用表格横向滚动。
-        self.files.horizontalHeader().setMinimumSectionSize(78)
+        if not using_legacy_ui():
+            self.files.horizontalHeader().setMinimumSectionSize(78)
         self.files.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         for column, width in ((1, 78), (2, 100), (3, 140)):
             self.files.horizontalHeader().setSectionResizeMode(column, QHeaderView.ResizeMode.Interactive)

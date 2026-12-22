@@ -23,7 +23,11 @@ def _configure_wayland_window_decorations() -> None:
 def main() -> int:
     """配置显示后委托给已安装/源码内的 Qt 面板入口。"""
     _configure_wayland_window_decorations()
-    from correction_service.correction_panel import main as panel_main
+    from ground_station_core.startup import using_legacy_ui
+    if using_legacy_ui():
+        from correction_service.legacy_correction_panel import main as panel_main
+    else:
+        from correction_service.correction_panel import main as panel_main
 
     return panel_main()
 

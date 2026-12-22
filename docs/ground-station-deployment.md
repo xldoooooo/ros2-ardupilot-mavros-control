@@ -40,6 +40,8 @@ GitHub 直连不可用时，可在与远端核对过 `main` 的开发机用 `git
 
 ## 启动与验收
 
-从已登录的桌面运行菜单项或 `bash scripts/ground/start_ground_all.sh`。新机在独立验收时可在 `config/host.local.env` 设置 `UPSTREAM_WS_AUTO_CONNECT=0`，待明确上位机地址与设备编号后再启用；实机自动连接在地面站顶栏设置。现场配置和凭据使用本机文件，入口见[配置索引](../config/README.md)。
+在桌面应用菜单选择旧版或新版 V5。原命令 `bash scripts/ground/start_ground_all.sh` 默认打开旧版，切换方法见[启动与日志](startup-and-logs.md)。
+
+新机在独立验收时可在 `config/host.local.env` 设置 `UPSTREAM_WS_AUTO_CONNECT=0`，待明确上位机地址与设备编号后再启用；实机自动连接在地面站顶栏设置。现场配置和凭据使用本机文件，入口见[配置索引](../config/README.md)。
 
 确认主窗口实际打开、媒体服务可下载或解码测试样本，然后在地面站手动初始化本地仿真，检查 SITL、MAVROS、机载控制模拟节点和 RViz。自动化回归按[测试说明](../tests/README.md)构建及运行。实机与生产上位机联调单独验收。

@@ -627,7 +627,7 @@ class GroundStationWindow(QMainWindow):
         self.login_autostart_checkbox = QCheckBox("开机自启")
         self.login_autostart_checkbox.setObjectName("loginAutostartCheckbox")
         self.login_autostart_checkbox.setToolTip(
-            "当前用户登录 Ubuntu 桌面后自动启动地面站；无人值守开机需系统已配置自动登录。"
+            "当前用户登录 Ubuntu 桌面后自动启动旧版地面站。两个版本共用一个自启项。"
         )
         self.login_autostart_checkbox.setChecked(autostart_path().is_file())
         self.login_autostart_checkbox.toggled.connect(self._set_login_autostart)

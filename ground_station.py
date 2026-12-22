@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 import os
 import signal
 import sys
@@ -54,6 +55,14 @@ def _install_termination_signal_handlers(
             signal.signal(signum, previous)
 
     return restore
+
+
+def _select_ui(arguments: list[str]) -> tuple[str, list[str]]:
+    """只消费版本参数，其他选项继续交给 Qt。无参数时使用重构前的界面。"""
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    parser.add_argument("--ui", choices=("legacy", "v5"), default="legacy")
+    options, qt_arguments = parser.parse_known_args(arguments)
+    return options.ui, qt_arguments
 
 
 def main() -> None:
@@ -118,19 +127,26 @@ def main() -> None:
         )
         raise SystemExit(4) from error
 
-    from ground_station_core.qt_ui import GroundStationWindow
-    from ground_station_core.qt_ui.theme import apply_theme
-    from ground_station_core.startup import DESKTOP_ID, ICON_PATH
+    from ground_station_core.startup import DESKTOP_ID, ICON_PATH, UI_ENV, V5_DESKTOP_ID
 
-    application = QApplication(sys.argv)
+    # 在导入界面之前确定版本。分离启动的相机、文件和校准进程继承本次选择。
+    ui, qt_arguments = _select_ui(sys.argv[1:])
+    os.environ[UI_ENV] = ui
+    from ground_station_core.qt_ui import GroundStationWindow, active_theme
+
+    application = QApplication([sys.argv[0], *qt_arguments])
     application.setApplicationName("ArduPilot ROS 2 Ground Station")
     application.setOrganizationName("ros2-ardupilot-mavros-control")
-    application.setDesktopFileName(DESKTOP_ID)
+    application.setDesktopFileName(DESKTOP_ID if ui == "legacy" else V5_DESKTOP_ID)
     application.setWindowIcon(QIcon(str(ICON_PATH)))
-    apply_theme(application)
+    active_theme.apply_theme(application)
     window = GroundStationWindow()
-    # 高缩放笔记本按可用逻辑尺寸启动，避免右侧降落按钮落在桌面外。
-    window.resize(window.size().boundedTo(window.screen().availableGeometry().size()))
+    label = "旧版" if ui == "legacy" else "新版 V5"
+    print(f"[GS] 地面站已启动（{label}）", flush=True)
+    window.setWindowTitle(f"{window.windowTitle()} · {label}")
+    if ui == "v5":
+        # 高缩放笔记本按可用逻辑尺寸启动，避免右侧降落按钮落在桌面外。
+        window.resize(window.size().boundedTo(window.screen().availableGeometry().size()))
     window.show()
 
     # Python 信号处理器只写入一个待处理槽；Qt 定时器再从主事件循环发起退出，

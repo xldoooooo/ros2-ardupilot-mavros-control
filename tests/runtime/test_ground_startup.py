@@ -1,10 +1,15 @@
 """验证地面站启动偏好与自动连接；全部使用替身，不连接飞机。"""
 
+import os
+import shutil
+import subprocess
+import sys
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
+from ground_station import _select_ui
 from ground_station_core import startup
 from ground_station_core.event_log import EventLog
 from ground_station_core.models import FlightMode
@@ -174,14 +179,73 @@ def test_takeoff_confirmation_rechecks_connection_recovery(tmp_path) -> None:
 
 
 def test_desktop_icon_and_login_autostart_use_project_launcher(tmp_path, monkeypatch) -> None:
-    """桌面与登录入口共用原启动脚本，开关不修改其他应用自启项。"""
+    """两个菜单入口分开，原有桌面标识和唯一登录自启项仍走旧版。"""
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
     launcher = startup.install_desktop_launcher()
+    v5 = startup.install_desktop_launcher(v5=True)
+    assert v5 != launcher
+    assert "start_ground_v5.sh" in v5.read_text(encoding="utf-8")
+    assert "旧版" in launcher.read_text(encoding="utf-8")
     startup.set_login_autostart(True)
     contents = startup.autostart_path().read_text(encoding="utf-8")
     assert launcher.read_text(encoding="utf-8") == contents
     assert "scripts/ground/start_ground_all.sh" in contents
     assert f"Icon={startup.ICON_PATH}" in contents
     startup.set_login_autostart(False)
-    assert not startup.autostart_path().exists() and launcher.is_file()
+    assert not startup.autostart_path().exists() and launcher.is_file() and v5.is_file()
+
+
+@pytest.mark.parametrize(
+    "launcher, expected",
+    [(None, "legacy"), ("start_ground_legacy.sh", "legacy"), ("start_ground_v5.sh", "v5")],
+)
+def test_ui_entry_selects_matching_window_and_theme(tmp_path, launcher, expected) -> None:
+    """用替身截取公共脚本参数，独立进程核对主窗和主题，不启动 ROS 或触发退出清理。"""
+    qt_args = ["-platform", "offscreen", "-name", "Ground Station"]
+    args = qt_args
+    if launcher:
+        directory = tmp_path / "ground scripts"
+        directory.mkdir()
+        script = shutil.copy(startup.PROJECT_ROOT / "scripts" / "ground" / launcher, directory)
+        (directory / "start_ground_all.sh").write_text('printf "%s\\n" "$@"\n', encoding="utf-8")
+        args = subprocess.check_output([script, *qt_args], text=True).splitlines()
+    ui, remaining = _select_ui(args)
+    assert (ui, remaining) == (expected, qt_args)
+    check = """
+import sys
+from ground_station_core.qt_ui import GroundStationWindow, active_theme
+print(GroundStationWindow.__module__, active_theme.__name__)
+assert 'ground_station_core.qt_ui.route_preview' not in sys.modules or sys.argv[1] == 'v5'
+"""
+    output = subprocess.check_output(
+        [sys.executable, "-c", check, expected],
+        env={**os.environ, startup.UI_ENV: ui}, cwd=startup.PROJECT_ROOT, text=True,
+    )
+    package = "ground_station_core.qt_ui" + (".legacy" if expected == "legacy" else "")
+    assert output.strip() == f"{package}.main_window {package}.theme"
+
+
+def test_legacy_window_keeps_original_editor_and_connection_gates(tmp_path) -> None:
+    """旧版可独立建窗，未连接时锁定，进入替身仿真后可编辑但不会发送任务。"""
+    from ground_station_core.qt_ui.legacy.main_window import GroundStationWindow as LegacyWindow
+
+    _application()
+    ros = _FakeRosController(EventLog(), _operational_snapshot(armed=False))
+    window = LegacyWindow(
+        ros_controller=ros,
+        environment=_FakeEnvironment(),
+        upstream_service=_FakeUpstreamService(),
+        startup_preferences_path=tmp_path / "startup.json",
+    )
+    try:
+        window.show()
+        assert not hasattr(window, "workspace")
+        assert not window.waypoints.add_button.isEnabled()
+        window._initialize_simulation()
+        window._refresh()
+        window.waypoints.add_button.click()
+        assert window.waypoints.table.rowCount() == 1
+        assert not window.waypoints.send_button.isEnabled() and not ros.calls
+    finally:
+        _close_window(window)

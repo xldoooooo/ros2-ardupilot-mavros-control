@@ -90,4 +90,4 @@ runtime_source_setup "${project_root}/install/setup.bash"
 
 "${project_root}/.venv/bin/python3" ground_station.py --check-environment
 "${project_root}/.venv/bin/python3" -m ground_station_core.startup
-echo "[ground-setup] setup passed; run: bash scripts/ground/start_ground_all.sh"
+echo "[ground-setup] setup passed; legacy: scripts/ground/start_ground_legacy.sh; V5: scripts/ground/start_ground_v5.sh"

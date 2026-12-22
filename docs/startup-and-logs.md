@@ -3,8 +3,19 @@
 
 ## 地面站
 
-顶栏“开机自启”安装当前用户的 `~/.config/autostart/ros2-ardupilot-ground-station.desktop`。
-它在 Ubuntu 桌面登录后运行项目启动脚本；无人值守开机需系统配置桌面自动登录。
+在 Ubuntu 应用菜单中搜索“ArduPilot 地面站”，或在仓库根目录运行对应脚本。
+
+| 应用菜单 | 启动脚本 | Python 入口 |
+| --- | --- | --- |
+| ArduPilot 地面站（旧版） | `./scripts/ground/start_ground_legacy.sh` | `.venv/bin/python ground_station.py --ui legacy` |
+| ArduPilot 地面站（新版 V5） | `./scripts/ground/start_ground_v5.sh` | `.venv/bin/python ground_station.py --ui v5` |
+
+原命令 `bash scripts/ground/start_ground_all.sh` 和不带版本参数的 `ground_station.py` 默认打开旧版。
+两个版本共用连接偏好、后台服务和退出清理流程。**切换前请完整退出当前地面站及独立面板**，避免退出清理影响另一窗口。
+从主窗口打开的相机、文件管理和校准面板跟随主窗口版本。
+
+两版的“开机自启”共用当前用户的 `~/.config/autostart/ros2-ardupilot-ground-station.desktop`。
+启用后登录 Ubuntu 桌面会启动旧版。无人值守开机需系统配置桌面自动登录。
 应用菜单入口由 `scripts/ground/setup_ground_station.sh` 安装，也可单独运行
 `.venv/bin/python -m ground_station_core.startup` 更新，不会启动飞机。
 

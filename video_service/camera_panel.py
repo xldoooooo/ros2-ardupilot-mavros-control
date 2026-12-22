@@ -29,20 +29,20 @@ def main() -> int:
     # 装饰插件必须在 QApplication 构造前选择；模块导入也放在此后，
     # 避免未来 Qt 初始化副作用提前固化默认 bradient 装饰。
     _configure_wayland_window_decorations()
-    from camera_app.panel import (
-        DESKTOP_APPLICATION_NAME,
-        PANEL_STYLE_SHEET,
-        CameraPanelWindow,
-    )
+    from ground_station_core.startup import using_legacy_ui
+    if using_legacy_ui():
+        from camera_app import legacy_panel as panel
+    else:
+        from camera_app import panel
     from PySide6.QtWidgets import QApplication
 
     # GNOME Dock 会读取这两个 Qt 字段；使用 ASCII 名称避免桌面编码误判。
-    QApplication.setApplicationName(DESKTOP_APPLICATION_NAME)
-    QApplication.setApplicationDisplayName(DESKTOP_APPLICATION_NAME)
+    QApplication.setApplicationName(panel.DESKTOP_APPLICATION_NAME)
+    QApplication.setApplicationDisplayName(panel.DESKTOP_APPLICATION_NAME)
     application = QApplication(sys.argv)
     application.setStyle("Fusion")
-    application.setStyleSheet(PANEL_STYLE_SHEET)
-    window = CameraPanelWindow()
+    application.setStyleSheet(panel.PANEL_STYLE_SHEET)
+    window = panel.CameraPanelWindow()
     window.show()
     return application.exec()
 
