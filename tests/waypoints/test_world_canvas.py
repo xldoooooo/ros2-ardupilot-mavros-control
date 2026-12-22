@@ -232,7 +232,7 @@ def test_flight_animation_only_moves_display_and_follow_camera(canvas, monkeypat
     target = (1, -.5, 1.2, math.radians(-179))
     canvas.set_pose(target, roll=.2, pitch=-.1, smooth=True)
     assert canvas._motion.isActive()
-    now += .05
+    now += route_canvas._PLAYBACK_DELAY - .05
     canvas._advance_motion()
     assert canvas._display_pose == pytest.approx((.5, -.25, 1.1, math.pi, .1, -.05))
     assert canvas.camera.focus == pytest.approx(canvas._display_pose[:3])
@@ -255,6 +255,30 @@ def test_flight_animation_only_moves_display_and_follow_camera(canvas, monkeypat
     canvas.set_pose((50.1, 0, 1, 0), smooth=True)
     canvas.hide()
     assert not canvas._motion.isActive() and canvas._display_pose[0] == 50.1
+
+
+def test_follow_reuses_map_but_updates_points_and_history(canvas):
+    """跟随平移必须同步点选和机体位置，不能每帧重建底图。"""
+    canvas.set_route((Waypoint(1, 0, 1, 0),))
+    canvas.set_pose((0, 0, 1, 0))
+    canvas.set_follow(True)
+    canvas.trace.extend((i / 1000, 0, 1) for i in range(300))
+    canvas.grab()
+    old_map = canvas._map
+    center = canvas.centers[0]
+    canvas.set_pose((.35, 0, 1, 0))
+    canvas.grab()
+    assert canvas._map is old_map
+    assert canvas.centers[0] != center
+    assert canvas.centers[0] == canvas.camera.project(1, 0, 1)
+    assert canvas._rows_at(canvas.centers[0]) == [0]
+    assert canvas._trail is not None
+    canvas.set_pose((10, 0, 1, 0))
+    canvas.grab()
+    assert canvas._map is not old_map
+    canvas.set_follow(False)
+    canvas.grab()
+    assert canvas._map is None
 
 
 def test_corner_indicators_avoid_route_and_aircraft_and_hover_shows_pose(canvas, monkeypatch):

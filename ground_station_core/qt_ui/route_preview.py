@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 
 from PySide6.QtCore import QSettings, QSignalBlocker, QSize, Qt, Signal
 from PySide6.QtWidgets import (
@@ -59,6 +60,8 @@ class RoutePreview(QFrame):
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
         self.tags = PreviewTags()
         self._session = None
+        self.pose_source: Callable[[float], tuple[tuple[float, int, VehicleSnapshot], ...]] | None = None
+        self._last_received = 0.0
         self._manual = False
         self._short = False
         self._compact_details = False
@@ -73,6 +76,7 @@ class RoutePreview(QFrame):
         self._scene = PreviewScene()
         self._settings = QSettings("ros2-ardupilot-ground-station", "preview-v5")
         self.canvas = RouteCanvas()
+        self.canvas.before_frame.connect(self._read_poses)
         self.title = QLabel("航线预览")
         self.title.setObjectName("cardTitle")
         self.title.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
@@ -501,6 +505,41 @@ class RoutePreview(QFrame):
                 self.linked_rows.addItem("未关联" if tag_id is not None else "选择标记")
             self.linked_rows.setEnabled(bool(links))
 
+    @staticmethod
+    def _pose(snapshot: VehicleSnapshot) -> tuple | None:
+        """绘制帧与主窗快照共用同一套定位有效性检查。"""
+        valid = (
+            snapshot.onboard_available
+            and snapshot.connected and not snapshot.endpoint_conflict and snapshot.local_position_valid
+            and snapshot.navigation_ready and all(math.isfinite(v) for v in snapshot.task_pose)
+            and (snapshot.navigation_frame == "odom" or (
+                snapshot.navigation_frame == "map" and snapshot.task_position is not None
+                and snapshot.task_yaw is not None
+            ))
+        )
+        if not valid or (attitude := task_attitude(snapshot)) is None:
+            return None
+        roll, pitch, yaw = attitude
+        return (*snapshot.task_pose[:3], yaw), roll, pitch
+
+    def _read_poses(self) -> None:
+        """按渲染节奏读取，不跨会话、坐标系或失效区间补画。"""
+        if not self.pose_source or self._closed or not self._session:
+            return
+        samples = self.pose_source(self._last_received)
+        if not self._last_received:
+            samples = samples[-1:]
+        for received, stamp_ns, sample in samples:
+            self._last_received = received
+            if (sample.navigation_frame, sample.navigation_map) != self._session[2:]:
+                self.canvas.set_pose(None)
+                continue
+            pose = self._pose(sample)
+            if pose is None:
+                self.canvas.set_pose(None)
+            else:
+                self.canvas.set_pose(*pose, smooth=sample.armed, received=received, stamp_ns=stamp_ns)
+
     def update_snapshot(
         self, snapshot: VehicleSnapshot, connection_mode: str = "none", domain_id: int | None = None,
         *, odin: bool = False,
@@ -518,21 +557,18 @@ class RoutePreview(QFrame):
                 self.tags.close()
             self._session = session
             self.canvas.set_pose(None)
-        valid = (
-            connection_mode in ("hardware", "simulation") and snapshot.onboard_available
-            and snapshot.connected and not snapshot.endpoint_conflict and snapshot.local_position_valid
-            and snapshot.navigation_ready and all(math.isfinite(v) for v in snapshot.task_pose)
-            and (snapshot.navigation_frame == "odom" or (
-                snapshot.navigation_frame == "map" and snapshot.task_position is not None
-                and snapshot.task_yaw is not None
-            ))
-        )
-        attitude = task_attitude(snapshot) if valid else None
-        if attitude is not None:
-            roll, pitch, yaw = attitude
-            self.canvas.set_pose((*snapshot.task_pose[:3], yaw), roll, pitch, smooth=snapshot.armed)
-        else:
+            self._last_received = 0.0
+        pose = self._pose(snapshot) if connection_mode in ("hardware", "simulation") else None
+        if pose is None:
+            self._last_received = 0.0
             self.canvas.set_pose(None)
+        elif not snapshot.armed or self.pose_source is None:
+            self._last_received = 0.0
+            self.canvas.set_pose(*pose, smooth=snapshot.armed)
+        else:
+            self._read_poses()
+            if not self._last_received:
+                self.canvas.set_pose(*pose)
         frame = self._scene.refresh(
             snapshot, connection_mode, domain_id, cloud=self.layer_actions["cloud"].isChecked(), odin=odin,
         )
@@ -559,5 +595,6 @@ class RoutePreview(QFrame):
     def shutdown(self) -> None:
         """仅释放本地只读客户端，不影响独立校准服务或正在执行的校准。"""
         self._closed = True
+        self.canvas.set_pose(None)
         self._scene.close()
         self.tags.close()

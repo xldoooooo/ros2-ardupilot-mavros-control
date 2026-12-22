@@ -214,6 +214,38 @@ def test_low_height_with_default_log_keeps_preview_controls(preview):
         assert all(preview.canvas.rect().contains(p.toPoint()) for p in preview.canvas.centers)
 
 
+def test_preview_uses_source_intervals_when_window_misses_a_sample(preview, monkeypatch):
+    """主窗第二次读到旧值时，绘制仍应按源时间前进，不能忽停忽快。"""
+    now = 10.0
+    monkeypatch.setattr(route_canvas, "monotonic", lambda: now)
+    sample = VehicleSnapshot(
+        onboard_available=True, connected=True, local_position_valid=True, armed=True,
+        task_position=(0, 0, 1), task_yaw=0,
+    )
+    samples = [
+        (10 + i / 10 + delay, 5_000_000_000 + i * 100_000_000,
+         replace(sample, task_position=(i / 10, 0, 1)))
+        for i, delay in enumerate((0, 0, .01, -.01))
+    ]
+    preview.pose_source = lambda after: tuple(s for s in samples if after < s[0] <= now)
+    preview.update_snapshot(sample, "simulation")
+    now = 10.1
+    preview.update_snapshot(samples[1][2], "simulation")
+    canvas = preview.canvas
+    for now in (10.16, 10.2, 10.22, 10.26, 10.3, 10.36):
+        if now == 10.2:
+            preview.update_snapshot(samples[1][2], "simulation")
+        canvas._advance_motion()
+        assert canvas._display_pose[0] == pytest.approx(now - 10 - route_canvas._PLAYBACK_DELAY)
+    assert list(canvas.trace) == [s[2].task_position for s in samples]
+    now = 10.5
+    canvas._advance_motion()
+    assert canvas._display_pose[0] == .3 and not canvas._motion.isActive()
+    samples.append((now, 1, sample))
+    preview.update_snapshot(sample, "simulation")
+    assert canvas._display_pose[0] == 0 and not canvas._motion.isActive()
+
+
 def test_trace_breaks_on_connection_position_and_frame_changes(preview):
     sample = VehicleSnapshot(
         onboard_available=True, connected=True, local_position_valid=True, armed=True,

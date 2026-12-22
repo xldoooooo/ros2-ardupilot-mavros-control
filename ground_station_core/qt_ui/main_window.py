@@ -517,6 +517,7 @@ class GroundStationWindow(QMainWindow):
         self.workspace = RouteWorkspace(self.waypoints, self.operations.manual_panel, self.operations.manual_card)
         self.workspace_splitter = self.workspace.splitter
         self.preview = self.workspace.preview
+        self.preview.pose_source = getattr(self._ros, "preview_samples", None)
         self.manual_button = self.workspace.tabs.button(3)
 
         self.log_panel = LogPanel(self._events)

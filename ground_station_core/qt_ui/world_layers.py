@@ -23,7 +23,7 @@ def draw_cylinders(painter: QPainter, camera: WorldCamera, obstacles: tuple[Scen
     """仿真圆柱以几何中心为基准，俯视时只画相应占地圆。"""
     painter.save()
     painter.setPen(_pen("#788da1", 1.2))
-    viewport = QRectF(painter.viewport())
+    viewport = QRectF(painter.viewport()).translated(-painter.transform().dx(), -painter.transform().dy())
     for obstacle in obstacles:
         x, y, z = obstacle.center
         half_height = obstacle.height / 2
@@ -53,19 +53,12 @@ def draw_cloud(painter: QPainter, camera: WorldCamera, cloud: tuple) -> None:
     painter.drawPoints(QPolygonF([camera.project(*p) for p in cloud]))
 
 
-def draw_tracks(painter: QPainter, camera: WorldCamera, path, trace, tip=None) -> None:
-    """区分避障实际发布的执行路径与飞过的历史，二者均不向航点外推。"""
-    for points, color in ((path, "#d17611"), (trace, COLORS["success"])):
-        if len(points) < 2:
-            continue
-        line = QPolygonF([camera.project(*p) for p in points])
-        if points is trace and tip is not None:
-            # 显示中的最后一段止于机体，实测记录仍保留完整采样值。
-            line[-1] = camera.project(*tip)
-        painter.setPen(_pen(COLORS["surface"], 4.4))
-        painter.drawPolyline(line)
-        painter.setPen(_pen(color, 2.6))
-        painter.drawPolyline(line)
+def draw_track(painter: QPainter, line: QPolygonF, color: str) -> None:
+    """白色描边让实测航迹与避障轨迹在底图上保持清晰。"""
+    painter.setPen(_pen(COLORS["surface"], 4.4))
+    painter.drawPolyline(line)
+    painter.setPen(_pen(color, 2.6))
+    painter.drawPolyline(line)
 
 
 def _body_axes(camera: WorldCamera, roll: float, pitch: float, yaw: float) -> tuple[QPointF, QPointF, QPointF]:
@@ -107,10 +100,12 @@ def draw_vehicle(
     painter.setBrush(QColor(231, 245, 250, 220))
     painter.setPen(_pen(dark, 1.6))
     # 以两个机体基向量参数化圆环，即使旋翼侧对视线也能退化为可见的线段。
-    rim = [(forward * math.cos(a * math.tau / 20) + left * math.sin(a * math.tau / 20)) * 5.8
-           for a in range(20)]
+    rim = QPolygonF([
+        (forward * math.cos(a * math.tau / 20) + left * math.sin(a * math.tau / 20)) * 5.8
+        for a in range(20)
+    ])
     for motor in motors:
-        painter.drawPolygon(QPolygonF([motor + p for p in rim]))
+        painter.drawPolygon(rim.translated(motor))
         painter.drawEllipse(motor, 1.8, 1.8)
     body = QPolygonF([
         center + forward * 9 + up * 2, center - forward * 5 + left * 6 + up * 2,

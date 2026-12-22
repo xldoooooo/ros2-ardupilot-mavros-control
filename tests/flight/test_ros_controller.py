@@ -166,6 +166,7 @@ def test_status_store_maps_remote_mode_and_lease_owner(monkeypatch) -> None:
     store = _VehicleStateStore("gcs-test")
     vector = SimpleNamespace(x=1.0, y=2.0, z=3.0)
     message = SimpleNamespace(
+        header=SimpleNamespace(stamp=SimpleNamespace(sec=7, nanosec=0)),
         interface_version=INTERFACE_VERSION,
         fcu_connected=True,
         armed=True,
@@ -218,6 +219,7 @@ def test_status_store_maps_remote_mode_and_lease_owner(monkeypatch) -> None:
     )
     store.update(message)
     monotonic_now[0] = 100.1
+    message.header.stamp.nanosec = 100_000_000
     store.update(message)
     monotonic_now[0] = 100.15
     snapshot = store.snapshot()
@@ -270,6 +272,13 @@ def test_status_store_maps_remote_mode_and_lease_owner(monkeypatch) -> None:
     assert abs(snapshot.status_age_seconds - 0.05) < 1e-9
     assert status_count == 2
     assert len(receive_times) == 2
+    assert [(t, stamp) for t, stamp, _ in store.preview_samples(0)] == [
+        (100.0, 7_000_000_000), (100.1, 7_100_000_000),
+    ]
+    assert len(store.preview_samples(100.0)) == 1
+    assert not store.preview_samples(100.1)
+    store.set_endpoint_conflict(True)
+    assert not store.preview_samples(0)
 
     store.mark_disconnected()
     assert store.observation() == (0, ())

@@ -8,14 +8,23 @@ from itertools import accumulate, pairwise
 from time import monotonic
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QLineF, QPointF, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QPainter, QPen, QPixmap, QPolygonF
+from PySide6.QtCore import QLineF, QPointF, QRect, QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QPainter,
+    QPen,
+    QPicture,
+    QPixmap,
+    QPolygonF,
+    QRegion,
+)
 from PySide6.QtWidgets import QApplication, QSizePolicy, QWidget
 
 from ..waypoint_io import WaypointCollection
 from .theme import BODY_FONT, COLORS, CONTROL_RADIUS
 from .world_camera import WorldCamera
-from .world_layers import draw_cloud, draw_cylinders, draw_tracks, draw_vehicle
+from .world_layers import draw_cloud, draw_cylinders, draw_track, draw_vehicle
 
 if TYPE_CHECKING:
     from correction_service.config import TagPose
@@ -33,9 +42,15 @@ _PURPLE = "#7351ae"
 _TAG_BORDER = "#c6b4e9"
 # 10 Hz 下最多保留约两分钟，定位无效或切换会话时立即清空。
 _TRACE_LENGTH = 1200
-# 仅在两个有效采样间绘制动画，最多滞后一轮界面刷新，不预测下一帧。
-_BLEND_SECONDS = 0.1
+# 长航迹缓存已通过的部分，末尾保留足够的点供整个播放队列插值。
+_RASTER_TRACE_MIN = 256
+_SAMPLE_COUNT = 6
+# 10 Hz 状态留一帧和约两次绘制的抖动余量。只插值，不预测机体位置。
+_PLAYBACK_DELAY = 0.135
+_MAX_SAMPLE_GAP = 0.3
 _FRAME_MS = 16
+# 跟随相机只做平移，底图为视口四周预留少量平移空间。
+_MAP_MARGIN = 80
 # 单个刷新周期内相隔两米以上视为坐标跳变，仅影响绘制过渡。
 _MAX_BLEND_DISTANCE = 2.0
 
@@ -56,6 +71,7 @@ def _label(painter: QPainter, center: QPointF, text: str, color: str) -> None:
 class RouteCanvas(QWidget):
     """计划连线使用独立缓存，遥测只刷新实测位置及其连续历史。"""
 
+    before_frame = Signal()
     point_clicked = Signal(int)
     tag_clicked = Signal(int)
     follow_changed = Signal(bool)
@@ -77,7 +93,9 @@ class RouteCanvas(QWidget):
         self.pose = None
         self.roll = self.pitch = 0.0
         self._display_pose = None
-        self._sample_time = 0.0
+        self._samples: deque[tuple[float, tuple]] = deque(maxlen=_SAMPLE_COUNT)
+        self._received = 0.0
+        self._stamp_ns = 0
         self._motion = QTimer(self)
         self._motion.setTimerType(Qt.TimerType.PreciseTimer)
         self._motion.setInterval(_FRAME_MS)
@@ -92,12 +110,15 @@ class RouteCanvas(QWidget):
         self._profile_zoom = 1.0
         self._profile_pan = QPointF()
         self._cache = None
+        self._map = self._grid = None
+        self._history = self._trail = None
         self._press = None
         self._button = Qt.MouseButton.NoButton
         self._hover_row = -1
         self.centers = []
         self._tag_hits = {}
         self._edge_hits = []
+        self._height_hint = None
         self.set_view("3D")
 
     @property
@@ -109,7 +130,8 @@ class RouteCanvas(QWidget):
         return self.camera.scale
 
     def invalidate(self) -> None:
-        self._cache = None
+        self._cache = self._map = self._grid = None
+        self._history = self._trail = None
         self.update()
 
     def set_view(self, mode: str) -> None:
@@ -187,6 +209,8 @@ class RouteCanvas(QWidget):
         self.following = enabled
         if enabled:
             self.locate_vehicle()
+        else:
+            self.invalidate()
         self.follow_changed.emit(enabled)
 
     def set_layer(self, name: str, enabled: bool) -> None:
@@ -222,97 +246,132 @@ class RouteCanvas(QWidget):
         if old is None or scene is None or (
             self.layers["obstacles"] and old.obstacles != scene.obstacles
         ) or (self.layers["cloud"] and old.cloud != scene.cloud):
-            self.invalidate()
+            # 场景变化不影响跟随底图的米制网格或实测航迹。
+            self._cache = self._map = None
+            self.update()
         elif self.layers["avoidance"] and old.path != scene.path:
             self.update()
 
     def set_pose(
         self, pose: tuple | None, roll: float = 0.0, pitch: float = 0.0, *, smooth: bool = False,
+        received: float | None = None, stamp_ns: int = 0,
     ) -> None:
-        """历史和公开位姿只收实测样本。插值仅用于机体绘制和跟随相机。"""
+        """实测值立即生效。仅显示层按源时间差播放，不比较两台主机的绝对时钟。"""
         if pose is not None and not all(math.isfinite(v) for v in (*pose, roll, pitch)):
             pose = None
-        now = monotonic()
-        interval = now - self._sample_time
-        self._sample_time = now
-        if self.pose == pose and self.roll == roll and self.pitch == pitch:
-            if not smooth:
-                self._finish_motion()
-            return
-        # 采样和屏幕刷新不同步。下一段从此刻的插值起步，无需额外重绘一次。
-        old = self._motion_pose(now) if self._motion.isActive() else self._display_pose
+        previous = self.pose
         self.pose, self.roll, self.pitch = pose, roll, pitch
         if pose is None:
             self.trace.clear()
+            self._history = self._trail = None
             self.set_follow(False)
         elif not self.trace or self.trace[-1] != pose[:3]:
+            if len(self.trace) == _TRACE_LENGTH and self.layers["history"] and not self.following:
+                # 滚动历史窗口时同步抹去最早的一段。
+                self.update(self._segment_bounds(self.trace[0], self.trace[1], 5))
             self.trace.append(pose[:3])
-        # 不跨刷新停顿或坐标跳变补画飞行。隐藏页和高度剖面无需动画。
-        if (smooth and old and pose and self.isVisible() and self.mode != "高度剖面"
-                and interval <= 3 * _BLEND_SECONDS
-                and math.dist(old[:3], pose[:3]) < _MAX_BLEND_DISTANCE):
-            self._motion_from = old
-            self._motion_start = now
-            if not self._motion.isActive():
-                self._motion.start()
-            return
-        self._motion.stop()
-        self._show_pose((*pose, roll, pitch) if pose else None)
+            self._history = None
 
-    def _motion_pose(self, now: float) -> tuple:
-        """按实际经过时间取样，角度走短弧，掉帧时不补排过时画面。"""
-        fraction = (now - self._motion_start) / _BLEND_SECONDS
-        if fraction >= 1:
-            return (*self.pose, self.roll, self.pitch)
-        start = self._motion_from
-        xyz = (a + (b - a) * fraction for a, b in zip(start[:3], self.pose))
+        target = (*pose, roll, pitch) if pose else None
+        if not (smooth and pose and self.isVisible() and self.mode != "高度剖面"):
+            self._samples.clear()
+            self._motion.stop()
+            self._show_pose(target)
+            return
+
+        now = monotonic() if received is None else received
+        gap = now - self._received
+        interval = (stamp_ns - self._stamp_ns) * 1e-9 if stamp_ns and self._stamp_ns else gap
+        self._received, self._stamp_ns = now, stamp_ns
+        if self._samples and previous:
+            # 延续首次接收时建立的时间轴。断流、时钟跳变或重定位后从当前实测值重建。
+            at = self._samples[-1][0] + interval
+            if (0 < gap <= _MAX_SAMPLE_GAP and 0 < interval <= _MAX_SAMPLE_GAP
+                    and abs(at - now) < _MAX_SAMPLE_GAP
+                    and math.dist(previous[:3], pose[:3]) < _MAX_BLEND_DISTANCE):
+                self._samples.append((at, target))
+                if not self._motion.isActive() and target != self._display_pose:
+                    self._motion.start()
+                return
+        self._samples.clear()
+        self._samples.append((now, target))
+        self._motion.stop()
+        self._show_pose(target)
+
+    def _motion_pose(self, at: float) -> tuple:
+        """按播放时间保留包围当前帧的两个样本，航向及姿态走短弧。"""
+        while len(self._samples) > 1 and self._samples[1][0] <= at:
+            self._samples.popleft()
+        start_at, start = self._samples[0]
+        if len(self._samples) == 1 or at <= start_at:
+            return start
+        end_at, end = self._samples[1]
+        fraction = (at - start_at) / (end_at - start_at)
+        xyz = (a + (b - a) * fraction for a, b in zip(start[:3], end))
         angles = (a + math.remainder(b - a, math.tau) * fraction
-                  for a, b in zip(start[3:], (self.pose[3], self.roll, self.pitch)))
+                  for a, b in zip(start[3:], end[3:]))
         return (*xyz, *angles)
 
     def _advance_motion(self) -> None:
-        now = monotonic()
-        if now - self._motion_start >= _BLEND_SECONDS:
+        self.before_frame.emit()
+        if not self._motion.isActive():
+            return
+        self._show_pose(self._motion_pose(monotonic() - _PLAYBACK_DELAY))
+        if len(self._samples) == 1:
             self._motion.stop()
-        self._show_pose(self._motion_pose(now))
 
     def _finish_motion(self) -> None:
-        if self._motion.isActive():
-            self._motion.stop()
+        self._samples.clear()
+        self._motion.stop()
+        if self.pose:
             self._show_pose((*self.pose, self.roll, self.pitch))
 
     def hideEvent(self, event) -> None:
         self._finish_motion()
         super().hideEvent(event)
 
+    def _segment_bounds(self, a, b, margin: int) -> QRect:
+        rect = QRectF(self._project(*a[:3]), self._project(*b[:3])).normalized()
+        return rect.adjusted(-margin, -margin, margin, margin).toAlignedRect()
+
     def _show_pose(self, pose: tuple | None) -> None:
+        """定焦时仅重绘机体、投影和新航迹。边缘提示可能换位时刷新整个视口。"""
+        if self._display_pose == pose:
+            return
         old, self._display_pose = self._display_pose, pose
-        if self.following and old and pose and old[:3] != pose[:3]:
+        if self.mode == "高度剖面":
+            return
+        if self.following and old and pose:
             self.camera.focus = tuple(c + new - prev for c, new, prev in zip(self.camera.focus, pose, old))
-            self.invalidate()
-        if self.mode != "高度剖面":
-            self.update()
+        elif old and pose and not self._edge_hits:
+            dirty = self._segment_bounds(old, pose, 40)
+            if self.rect().adjusted(80, 76, -80, -76).contains(dirty):
+                if not self.camera.overhead:
+                    dirty |= self._segment_bounds(old[:2], pose[:2], 5)
+                if self._height_hint:
+                    dirty |= self._height_hint[0].toAlignedRect()
+                self.update(dirty)
+                return
+        self.update()
 
     def _project(self, x: float, y: float, z: float = 0.0) -> QPointF:
         return self.camera.project(x, y, z)
 
-    def _draw_world(self, painter: QPainter) -> None:
-        """静态米制底图与航点投影。图层仅影响显示，不参与定焦。"""
-        self.camera.resize(self.size())
-        self.centers = [self._project(*point[:3]) for point in self.points]
-        if self.layers["grid"]:
-            self.camera.draw_grid(painter)
+    def _draw_scene(self, painter: QPainter) -> None:
+        """点云、障碍和航点垂线只随投影或数据源变化。"""
         if self.scene:
             if self.layers["cloud"] and self.scene.cloud:
                 draw_cloud(painter, self.camera, self.scene.cloud)
             if self.layers["obstacles"] and self.scene.obstacles:
                 draw_cylinders(painter, self.camera, self.scene.obstacles)
+
         if self.mode != "3D":
             return
-        for row, (point, center) in enumerate(zip(self.points, self.centers)):
+        for row, point in enumerate(self.points):
             highlighted = row in (self.current, self.selected)
             if not highlighted and len(self.points) > 32:
                 continue
+            center = self._project(*point[:3])
             ground = self._project(point.x, point.y)
             color = _BLUE if highlighted else COLORS["disabled"]
             painter.setPen(_pen(color, 2 if highlighted else 1.1, Qt.PenStyle.DotLine))
@@ -322,6 +381,53 @@ class RouteCanvas(QWidget):
             if self.tags_aligned and point.is_calibration and (tag := self.tags.get(point.calibration_tag_id)):
                 painter.setPen(_pen(_PURPLE, 1.6, Qt.PenStyle.DashLine))
                 painter.drawLine(center, self._project(tag.x, tag.y))
+
+    def _scroll_grid(self, origin: QPointF, ratio: float) -> None:
+        """按物理像素滚动网格，只补画新露出的窄条，保留分数像素余量。"""
+        margin = _MAP_MARGIN
+        bounds = self.rect().adjusted(-margin, -margin, margin, margin)
+        if self._grid is None or self._grid.devicePixelRatio() != ratio:
+            self._grid = QPixmap(bounds.size() * ratio)
+            self._grid.setDevicePixelRatio(ratio)
+            self._grid_origin = origin
+            exposed = QRegion(self._grid.rect())
+        else:
+            shift = ((origin - self._grid_origin) * ratio).toPoint()
+            if shift.isNull():
+                return
+            pixels = self._grid.rect()
+            self._grid.scroll(shift.x(), shift.y(), pixels)
+            self._grid_origin += QPointF(shift) / ratio
+            exposed = QRegion(pixels).subtracted(QRegion(pixels.translated(shift)))
+        with QPainter(self._grid) as layer:
+            layer.setRenderHint(QPainter.RenderHint.Antialiasing)
+            for pixels in exposed:
+                strip = QRectF(
+                    pixels.x() / ratio, pixels.y() / ratio, pixels.width() / ratio, pixels.height() / ratio,
+                )
+                layer.save()
+                layer.setClipRect(strip)
+                layer.fillRect(strip, QColor(COLORS["surface_alt"]))
+                if self.layers["grid"]:
+                    layer.translate(QPointF(margin, margin) + self._grid_origin - origin)
+                    self.camera.draw_grid(layer, margin + 1)
+                layer.restore()
+
+    def _follow_map(self, painter: QPainter, ratio: float) -> None:
+        """跟随只改变平移，网格和场景共用一个偏移量。"""
+        origin = self._project(0, 0)
+        if self._map is not None:
+            delta = origin - self._grid_origin
+            if max(abs(delta.x()), abs(delta.y())) > _MAP_MARGIN or self._map.devicePixelRatio() != ratio:
+                self._map = None
+        if self._map is None:
+            self._scroll_grid(origin, ratio)
+            self._map = QPixmap(self._grid)
+            with QPainter(self._map) as layer:
+                layer.setRenderHint(QPainter.RenderHint.Antialiasing)
+                layer.translate(QPointF(_MAP_MARGIN, _MAP_MARGIN) + self._grid_origin - origin)
+                self._draw_scene(layer)
+        painter.drawPixmap(origin - self._grid_origin - QPointF(_MAP_MARGIN, _MAP_MARGIN), self._map)
 
     def _free_corner(
         self, occupied: list[QRectF], width: float, height: float, bottom: bool = False,
@@ -449,6 +555,9 @@ class RouteCanvas(QWidget):
 
     def _draw_route(self, painter: QPainter) -> None:
         """优先放置目标和选中行。密集点只画点心，缩放或选中后显示序号。"""
+        if self.mode != "高度剖面":
+            # 点位与命中区保持当前帧精度，不随底图取整。
+            self.centers = [self._project(*point[:3]) for point in self.points]
         painter.setBrush(Qt.BrushStyle.NoBrush)
         if self.centers and self.layers["plan"]:
             # 各航段独立起笔，避免 Qt 为密集虚线一次性构造庞大的描边轮廓。
@@ -472,9 +581,13 @@ class RouteCanvas(QWidget):
             occupied.append(rect.adjusted(-3, -3, 3, 3))
             numbered.append((i, center, radius))
         # 文字层在实测轨迹上方绘制，先保留选中旁注的位置再排布 Tag。
-        self._labels = QPixmap(self._cache.size())
-        self._labels.setDevicePixelRatio(self._cache.devicePixelRatio())
-        self._labels.fill(Qt.GlobalColor.transparent)
+        # 跟随时只记录可见文字的绘制指令，避免每帧分配整窗透明位图。
+        if self.following:
+            self._labels = QPicture()
+        else:
+            self._labels = QPixmap(self._cache.size())
+            self._labels.setDevicePixelRatio(self._cache.devicePixelRatio())
+            self._labels.fill(Qt.GlobalColor.transparent)
         with QPainter(self._labels) as labels:
             labels.setRenderHint(QPainter.RenderHint.Antialiasing)
             font = painter.font()
@@ -634,10 +747,57 @@ class RouteCanvas(QWidget):
             if self.rect().contains(rect.toAlignedRect()) and not any(rect.intersects(o) for o in occupied):
                 _label(painter, rect.center(), "0", _MUTED)
 
+    def _draw_tracks(self, painter: QPainter) -> None:
+        """按实测采样更新历史折线，跟随时平移，末段止于当前播放位置。"""
+        if self.layers["avoidance"] and self.scene and len(self.scene.path) > 1:
+            draw_track(painter, QPolygonF([self._project(*p) for p in self.scene.path]), "#d17611")
+        if not self.layers["history"] or not self._display_pose or len(self.trace) < 2:
+            return
+        origin = self._project(0, 0)
+        # 已经过的长折线按采样节奏缓存，末端少量点保留给插值和转弯。
+        if self._history is None:
+            self._history_origin = origin
+            line = [self._project(*p) for p in self.trace]
+            self._trail = None
+            if len(line) > _RASTER_TRACE_MIN:
+                margin = _MAP_MARGIN if self.following else 0
+                ratio = self.devicePixelRatioF()
+                size = self.rect().adjusted(-margin, -margin, margin, margin).size()
+                self._trail = QPixmap(size * ratio)
+                self._trail.setDevicePixelRatio(ratio)
+                self._trail.fill(Qt.GlobalColor.transparent)
+                with QPainter(self._trail) as trail:
+                    trail.setRenderHint(QPainter.RenderHint.Antialiasing)
+                    trail.translate(margin, margin)
+                    draw_track(trail, QPolygonF(line[:-_SAMPLE_COUNT]), _TEAL)
+                line = line[-_SAMPLE_COUNT - 1:]
+            self._history = QPolygonF(line)
+        offset = origin - self._history_origin
+        if self._trail is not None:
+            margin = _MAP_MARGIN if self.following else 0
+            painter.drawPixmap(offset - QPointF(margin, margin), self._trail)
+        line = QPolygonF(self._history)
+        # 缓冲中的未来样本不能画到机体前方后再折回。
+        for (_, a), (_, b) in pairwise(self._samples):
+            if a[:3] != b[:3] and len(line) > 1:
+                line.removeLast()
+        tip = self._project(*self._display_pose[:3]) - offset
+        if self._samples:
+            line.append(tip)
+        else:
+            line[-1] = tip
+        painter.save()
+        painter.translate(offset)
+        draw_track(painter, line, _TEAL)
+        painter.restore()
+
     def paintEvent(self, event) -> None:
         """底图与编号独立缓存。动态实测图层不能遮住选中的航点和当前目标。"""
         ratio = self.devicePixelRatioF()
-        if self._cache is None or self._cache.size() != self.size() * ratio or self._cache.devicePixelRatio() != ratio:
+        if not self.following and (
+            self._cache is None or self._cache.size() != self.size() * ratio
+            or self._cache.devicePixelRatio() != ratio
+        ):
             self._cache = QPixmap(self.size() * ratio)
             self._cache.setDevicePixelRatio(ratio)
             self._cache.fill(Qt.GlobalColor.transparent)
@@ -655,21 +815,35 @@ class RouteCanvas(QWidget):
                     if not self.points:
                         _label(painter, QRectF(self.rect()).center(), "添加航点或导入 CSV 查看高度剖面", _MUTED)
                 else:
-                    self._draw_world(painter)
+                    self.camera.resize(self.size())
+                    if self.layers["grid"]:
+                        self.camera.draw_grid(painter)
+                    self._draw_scene(painter)
                 self._draw_route(painter)
         self._edge_hits = []
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            painter.drawPixmap(0, 0, self._cache)
+            if self.following:
+                self._tag_hits = {}
+                painter.save()
+                font = self.font()
+                font.setPixelSize(BODY_FONT)
+                painter.setFont(font)
+                self._follow_map(painter, ratio)
+                self._draw_route(painter)
+                painter.restore()
+            else:
+                painter.drawPixmap(0, 0, self._cache)
             if self.mode != "高度剖面":
-                path = self.scene.path if self.layers["avoidance"] and self.scene else ()
                 pose = self._display_pose
-                trace = self.trace if self.layers["history"] else ()
-                draw_tracks(painter, self.camera, path, trace, pose[:3] if pose else None)
+                self._draw_tracks(painter)
                 if pose:
                     draw_vehicle(painter, self.camera, pose[:4], pose[4], pose[5])
                 self._draw_indicators(painter)
-            painter.drawPixmap(0, 0, self._labels)
+            if self.following:
+                painter.drawPicture(0, 0, self._labels)
+            else:
+                painter.drawPixmap(0, 0, self._labels)
             self._draw_hover(painter)
 
     def _rows_at(self, pos: QPointF) -> list[int]:

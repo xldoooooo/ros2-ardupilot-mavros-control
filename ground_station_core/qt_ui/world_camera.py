@@ -126,10 +126,10 @@ class WorldCamera:
                 max(1, h - pad_y * 2) / max(0.5, height),
             ))
 
-    def draw_grid(self, painter: QPainter) -> None:
+    def draw_grid(self, painter: QPainter, margin: int = 0) -> None:
         """网格固定在世界原点。只绘制当前视口四角在地面上覆盖的整数格。"""
-        corners = [self.ground_at(QPointF(x, y)) for x in (0, self.center.x() * 2)
-                   for y in (0, self.center.y() * 2)]
+        corners = [self.ground_at(QPointF(x, y)) for x in (-margin, self.center.x() * 2 + margin)
+                   for y in (-margin, self.center.y() * 2 + margin)]
         xs, ys, _ = zip(*corners)
         x0, x1 = min(xs), max(xs)
         y0, y1 = min(ys), max(ys)

@@ -176,6 +176,8 @@ class _VehicleStateStore:
         self._endpoint_conflict = False
         # 仅保留最近 1024 个本地单调时钟时间戳，足够覆盖数十秒 10 Hz 状态流。
         self._status_times: deque[float] = deque(maxlen=1024)
+        # 预览只读最近几帧，避免两个独立的 10 Hz 定时器重复或跳过位姿。
+        self._preview: deque[tuple[float, int, VehicleSnapshot]] = deque(maxlen=4)
 
     def update(self, message, *, line_interfaces_valid: bool = False) -> None:
         """用一条 ControlStatus 原子替换完整快照。"""
@@ -281,12 +283,22 @@ class _VehicleStateStore:
             max_jitter_ms=message.max_jitter_ms,
             deadline_miss_count=message.deadline_miss_count,
         )
+        stamp = getattr(getattr(message, "header", None), "stamp", None)
+        stamp_ns = stamp.sec * 1_000_000_000 + stamp.nanosec if stamp else 0
         received_at = time.monotonic()
         with self._lock:
             self._snapshot = snapshot
             self._last_status_time = received_at
             self._status_count += 1
             self._status_times.append(received_at)
+            self._preview.append((received_at, stamp_ns, snapshot))
+
+    def preview_samples(self, after: float) -> tuple[tuple[float, int, VehicleSnapshot], ...]:
+        """仅读取上次绘制后到达的样本，不消费控制快照或计算链路统计。"""
+        with self._lock:
+            if not self._preview or self._preview[-1][0] <= after:
+                return ()
+            return tuple(sample for sample in self._preview if sample[0] > after)
 
     @staticmethod
     def _task_transform(message) -> tuple[float, ...]:
@@ -310,10 +322,13 @@ class _VehicleStateStore:
             self._last_status_time = 0.0
             self._status_count = 0
             self._status_times.clear()
+            self._preview.clear()
 
     def set_endpoint_conflict(self, conflict: bool) -> None:
         """记录同一状态接口存在多个发布者，并立即反映到权威快照。"""
         with self._lock:
+            if self._endpoint_conflict != bool(conflict):
+                self._preview.clear()
             self._endpoint_conflict = bool(conflict)
             self._snapshot = replace(
                 self._snapshot,
@@ -495,6 +510,10 @@ class GroundStationRosController:
     def status_observation(self) -> tuple[int, tuple[float, ...]]:
         """返回状态接收统计；读取本地内存，不产生任何 ROS 传输。"""
         return self._state.observation()
+
+    def preview_samples(self, after: float) -> tuple[tuple[float, int, VehicleSnapshot], ...]:
+        """供原生预览在绘制时读取接收时刻、源时间戳与不可变状态。"""
+        return self._state.preview_samples(after)
 
     def video_snapshot(self) -> VideoServiceSnapshot:
         """返回视频服务快照；transient 缓存超过三秒即标记为失联。"""
