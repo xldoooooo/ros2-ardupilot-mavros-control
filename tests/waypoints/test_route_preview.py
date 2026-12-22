@@ -10,13 +10,13 @@ from PySide6.QtGui import QWheelEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
-from ground_station_core.config import HARDWARE_DOMAIN_ID
+from ground_station_core.config import HARDWARE_DOMAIN_ID, PROJECT_ROOT, SIMULATION_DOMAIN_ID
 from ground_station_core.models import VehicleSnapshot
 from ground_station_core.qt_ui import preview_tags, route_canvas
 from ground_station_core.qt_ui.preview_scene import SceneFrame
 from ground_station_core.qt_ui.route_preview import RoutePreview
 from ground_station_core.qt_ui.theme import apply_theme
-from ground_station_core.waypoint_io import Waypoint
+from ground_station_core.waypoint_io import Waypoint, load_waypoint_file
 
 
 @pytest.fixture
@@ -307,6 +307,55 @@ def test_reverse_lookup_unlinked_and_multiple_points_with_same_tag(preview, clie
     preview.profile_action.trigger()
     preview.canvas.grab()
     assert not preview.canvas._tag_hits
+
+
+def test_sitl_example_is_read_only_and_isolated_from_hardware(preview, client):
+    """SITL 的示例点不启动校准，仿真图层也不能泄漏到实机会话。"""
+    route = load_waypoint_file(PROJECT_ROOT / "examples" / "waypoints-sitl-tags.csv")
+    assert len(route) == 6 and not any(p.is_calibration or p.is_inspection for p in route)
+    preview.set_waypoints(route)
+    preview.tag_layer.setChecked(True)
+
+    def simulate():
+        preview.update_snapshot(_SAMPLE, "simulation", SIMULATION_DOMAIN_ID)
+
+    simulate()
+    canvas = preview.canvas
+    assert "SITL 示例" in preview.summary.text() and not canvas.tags_aligned
+    for mode in ("3D", "俯视"):
+        canvas.set_view(mode)
+        canvas.fit_route()
+        canvas.grab()
+        assert set(canvas._tag_hits) == set(range(5))
+        assert all(canvas.rect().contains(hits[0].toRect()) for hits in canvas._tag_hits.values())
+    preview.update_snapshot(replace(_SAMPLE, navigation_frame="map"), "simulation", SIMULATION_DOMAIN_ID)
+    assert not canvas.tags
+    simulate()
+    preview.update_snapshot(_SAMPLE, "simulation", None)
+    assert not canvas.tags
+    simulate()
+    client.start.assert_not_called()
+    preview.update_snapshot(_SAMPLE, "hardware", HARDWARE_DOMAIN_ID)
+    assert not canvas.tags and "SITL" not in preview.summary.text()
+    callback = client.request_tags.call_args.kwargs["callback"]
+    simulate()
+    callback(_REPLY, "")
+    simulate()
+    assert set(canvas.tags) == set(range(5))
+    preview.tag_layer.setChecked(False)
+    assert not canvas.tags
+
+
+def test_sitl_missing_example_can_be_reloaded(preview, monkeypatch, tmp_path):
+    path = tmp_path / "sitl-preview-tags.csv"
+    monkeypatch.setattr(preview_tags, "_SIMULATION_TAGS", path)
+    preview.tag_layer.setChecked(True)
+    preview.update_snapshot(_SAMPLE, "simulation", SIMULATION_DOMAIN_ID)
+    assert not preview.canvas.tags and "不可用" in preview.summary.text()
+    path.write_text(_REPLY["csv"])
+    preview.reload_button.click()
+    preview.update_snapshot(_SAMPLE, "simulation", SIMULATION_DOMAIN_ID)
+    assert set(preview.canvas.tags) == {7, 8} and not preview.canvas.tags_aligned
 
 
 def test_ground_tags_before_calibration_and_after_alignment(preview, client):
