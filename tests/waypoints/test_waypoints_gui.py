@@ -355,7 +355,7 @@ def test_waypoint_responsive_two_column_splitters() -> None:
         assert .54 < left / (left + right) < .56
         assert window.height() >= 1000
         assert window.manual_button.isVisible() and not window.workspace.tabs.button(1).isVisible()
-        assert not window.workspace.summary.isVisible()
+        assert window.workspace.splitter.y() == 0
         assert window.log_panel.isVisible() and window.show_log_action.isChecked()
         window._reset_layout()
         for width, height in ((1180, 700), (1800, 1000)):
@@ -577,7 +577,7 @@ def test_waypoint_editor_actions_units_and_strategy_popup_remain_usable() -> Non
         assert len(panel.waypoints) == 2
         assert panel.table.alternatingRowColors()
         assert panel.selected_detail.isHidden()
-        assert panel.source_label.text() == "2 点"
+        assert panel.source_label.isHidden() and not panel.source_label.text()
         for button in (panel.add_button, panel.up_button, panel.down_button,
                        panel.remove_button, panel.clear_button,
                        panel.import_button, panel.export_button, panel.send_button):
@@ -1222,7 +1222,7 @@ def test_resizing_and_observing_locked_route_never_changes_flight() -> None:
         assert table.isEnabled() and not table.item(0, 6).flags() & Qt.ItemFlag.ItemIsUserCheckable
         ros.current_snapshot = replace(ros.current_snapshot, onboard_available=False, waypoint_index=1)
         window._refresh()
-        assert "上次进度" in window.workspace.summary.text()
+        assert "上次进度" in panel.progress.toolTip()
         assert "最近记录" in panel.status_label.text() and panel.progress.value() == 1
         assert window.preview.canvas.current == -1 and not window.preview.canvas.trace
         assert not changes and not ros.calls
@@ -1368,12 +1368,12 @@ def test_progress_distinguishes_pending_rejected_and_external_mission() -> None:
         ros.current_snapshot = previous
         ros.results.append(CommandResult(1, ticket, "waypoints", False, "拒绝测试"))
         window._refresh()
-        assert "拒绝" in window.workspace.summary.text() and "0/5" not in panel.progress.format()
+        assert "拒绝" in panel.status_label.text() and "0/5" not in panel.progress.format()
         panel.clear_waypoints()
         ros.current_snapshot = replace(previous, active_mode=FlightMode.WAYPOINT, waypoint_index=3,
                                        active_command_sequence=76, control_authority=False)
         window._refresh()
-        assert "3/5" in window.workspace.summary.text() and "未关联" in window.workspace.summary.text()
+        assert "3/5" in panel.status_label.text() and "未关联" in panel.status_label.text()
         assert window.preview.canvas.current == -1
     finally:
         _close_window(window)
@@ -1394,7 +1394,8 @@ def test_conflict_stops_pose_capture_and_calibration_history_does_not_move() -> 
         panel.add_current_button.click()
         assert len(panel.waypoints) == 1
         window._refresh()
-        assert "最近校准" in panel.status_label.text() and "#3" not in panel.status_label.text()
+        assert panel.status_label.isHidden()
+        assert "最近校准" in panel.progress.toolTip() and "#3" not in panel.progress.toolTip()
     finally:
         _close_window(window)
 

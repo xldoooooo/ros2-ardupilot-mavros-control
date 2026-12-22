@@ -136,10 +136,6 @@ QLabel#cardTitle {{
     font-weight: 700;
     color: {COLORS['text']};
 }}
-QLabel#missionSummary {{
-    color: {COLORS['accent']};
-    font-weight: 600;
-}}
 QLabel#routeWarning {{
     background: {COLORS['warning_soft']};
     padding: 4px 10px;

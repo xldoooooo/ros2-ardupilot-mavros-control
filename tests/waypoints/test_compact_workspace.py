@@ -5,7 +5,7 @@ from dataclasses import replace
 from PySide6.QtCore import QPoint
 from PySide6.QtTest import QTest
 
-from ground_station_core.models import FlightMode
+from ground_station_core.models import CommandResult, FlightMode
 from ground_station_core.waypoint_io import Waypoint
 from tests.support.qt import _close_window, _operational_snapshot, _window
 
@@ -13,6 +13,53 @@ from tests.support.qt import _close_window, _operational_snapshot, _window
 def _visible(widget) -> bool:
     """排除仅被标注为可见、实际位于滚动视口外的控件。"""
     return widget.isVisible() and widget.visibleRegion().boundingRect().contains(widget.rect())
+
+
+def test_waypoint_execution_and_hover_keep_the_same_workspace_height() -> None:
+    """常规执行和悬停接管不挤压预览或表格，历史校准仅在进度提示中。"""
+    window, ros = _window(_operational_snapshot(armed=True))
+    try:
+        window.resize(1600, 1020)
+        window._initialize_simulation()
+        panel = window.waypoints
+        panel.replace_waypoints(tuple(Waypoint(i, 0, 1, 0) for i in range(6)), "测试")
+        window._refresh()
+        QTest.qWait(40)
+        splitter = window.workspace.splitter
+        baseline = splitter.geometry(), panel.table.viewport().height()
+        assert splitter.y() == 0 and panel.source_label.isHidden()
+        ticket = window._send_waypoints(panel.waypoints)
+        assert ticket is not None
+        hover = replace(ros.current_snapshot, calibration_detail="仿真校准：5 秒等待完成")
+        ros.current_snapshot = replace(hover, active_mode=FlightMode.WAYPOINT,
+                                       active_command_sequence=ticket, waypoint_count=6, waypoint_index=3)
+        ros.results.append(CommandResult(1, ticket, "waypoints", True, "前往航点 3/6", False))
+        window._refresh()
+        QTest.qWait(40)
+        assert panel.source_label.text() == "只读"
+        assert panel.status_label.isHidden() and window.preview.canvas.current == 2
+        assert (splitter.geometry(), panel.table.viewport().height()) == baseline
+
+        message = "当前任务已被悬停命令覆盖"
+        ros.current_snapshot = hover
+        ros.results.append(CommandResult(2, ticket, "waypoints", False, message))
+        window._refresh()
+        QTest.qWait(40)
+        assert (splitter.geometry(), panel.table.viewport().height()) == baseline
+        assert panel.source_label.isHidden() and panel.status_label.isHidden()
+        assert panel.progress.value() == 2 and panel.progress.format() == "任务未完成"
+        assert message in panel.progress.toolTip() and "最近校准" in panel.progress.toolTip()
+        assert message in window.activity_banner.message_label.text()
+        assert window.preview.canvas.current == -1
+
+        ticket = window._send_waypoints(panel.waypoints)
+        assert ticket is not None
+        assert message not in panel.progress.toolTip()
+        ros.results.append(CommandResult(3, ticket, "waypoints", False, "任务因机载安全保护取消"))
+        window._refresh()
+        assert panel.status_label.isVisible() and panel.status_label.text() == "任务因机载安全保护取消"
+    finally:
+        _close_window(window)
 
 
 def test_compact_running_task_keeps_rows_and_actions_in_view() -> None:

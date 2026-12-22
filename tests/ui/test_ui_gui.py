@@ -532,7 +532,7 @@ def test_header_shows_live_control_faults_without_changing_landing_gate() -> Non
         _close_window(window)
 
 
-def test_log_and_flight_summary_remain_visible_on_short_desktop() -> None:
+def test_log_and_active_calibration_remain_visible_on_short_desktop() -> None:
     """720p 的两类日志均不能遮住活动航线、校准提示、任务进度及接管。"""
     from ground_station_core.models import FlightMode
 
@@ -553,15 +553,15 @@ def test_log_and_flight_summary_remain_visible_on_short_desktop() -> None:
             if index:
                 window.log_buttons[index].click()
             _application().processEvents()
-            for widget in (panel.progress, window.workspace.summary, window.log_pages.currentWidget(),
+            for widget in (panel.progress, panel.status_label, window.log_pages.currentWidget(),
                            window.operations.hover_button, window.operations.land_button):
                 assert widget.visibleRegion().contains(widget.rect().center())
-            assert "等待融合结果" in window.workspace.summary.text()
+            assert "等待融合结果" in panel.status_label.text()
             assert "1/2" in panel.progress.format()
         window.manual_button.click()
         _application().processEvents()
-        assert "等待融合结果" in window.workspace.summary.text()
-        assert not window.workspace.summary.visibleRegion().isEmpty()
+        back = window.workspace.tabs.button(0)
+        assert back.isVisible() and "等待融合结果" in back.toolTip()
         assert [action for action, _ in ros.calls] == ["waypoints"]
     finally:
         _close_window(window)

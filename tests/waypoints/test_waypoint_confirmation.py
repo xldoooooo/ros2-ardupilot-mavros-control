@@ -86,7 +86,7 @@ def test_manual_route_frozen_from_warning_through_receipt(manual_window, monkeyp
     ros.results.append(CommandResult(1, 1, "waypoints", True, "正在执行", False))
     window._refresh()
     assert panel.waypoints == window.preview.canvas.points == original
-    assert window.preview.canvas.current == 0 and "目标 1/3" in window.workspace.summary.text()
+    assert window.preview.canvas.current == 0 and "目标 1/3" in panel.progress.toolTip()
 
 
 @pytest.mark.parametrize("change", [

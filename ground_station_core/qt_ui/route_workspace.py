@@ -12,14 +12,13 @@ from PySide6.QtWidgets import (
     QLabel,
     QPushButton,
     QScrollArea,
-    QSizePolicy,
     QSplitter,
     QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
 
-from ..models import FlightMode, VehicleSnapshot
+from ..models import VehicleSnapshot
 from ..upstream.route_adapter import AdaptedRoute
 from .route_preview import RoutePreview
 from .route_table import RouteTable
@@ -124,14 +123,6 @@ class RouteWorkspace(QWidget):
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(5)
-        self.header = QHBoxLayout()
-        self.header.setSpacing(4)
-        self.summary = ElidedLabel()
-        self.summary.setObjectName("missionSummary")
-        self.summary.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        self.summary.setTextFormat(Qt.TextFormat.PlainText)
-        self.summary.hide()
-        self.header.addWidget(self.summary, 1)
         self.tab_strip = QWidget()
         strip = QHBoxLayout(self.tab_strip)
         strip.setContentsMargins(0, 0, 0, 0)
@@ -148,8 +139,7 @@ class RouteWorkspace(QWidget):
                 button.hide()
             self.tabs.addButton(button, index)
             strip.addWidget(button)
-        self.header.addWidget(self.tab_strip, 0, Qt.AlignmentFlag.AlignRight)
-        root.addLayout(self.header)
+        root.addWidget(self.tab_strip, 0, Qt.AlignmentFlag.AlignRight)
         self.notice = QLabel()
         self.notice.setObjectName("routeWarning")
         self.notice.setWordWrap(True)
@@ -188,7 +178,7 @@ class RouteWorkspace(QWidget):
     def _arrange_tabs(self, *, restore_focus: bool = False) -> None:
         """普通任务只在右侧标题行提供切换入口。短屏或有业务副本时始终独立显示。"""
         manual = self.pages.currentIndex() == 3
-        # 按整个工作区判断，给执行信息预留一行，避免收起标题行后反复切换布局。
+        # 按整个工作区判断，避免收起标题行后反复切换布局。
         inline = self.original.route is None and self.height() >= 390 and not self._stacked
         target = (self.manual_card if manual else self.panel.editor_card) if inline else self
         if self.tab_strip.parentWidget() is target:
@@ -201,7 +191,7 @@ class RouteWorkspace(QWidget):
         if inline:
             target.title_row.addWidget(self.tab_strip)
         else:
-            self.header.addWidget(self.tab_strip, 0, Qt.AlignmentFlag.AlignRight)
+            self.layout().insertWidget(0, self.tab_strip, 0, Qt.AlignmentFlag.AlignRight)
         self.tab_strip.show()
         # Qt 隐藏有焦点的按钮会把焦点交给父卡片。继续让按钮持有焦点，避免启用飞行快捷键。
         if restore_focus:
@@ -342,30 +332,16 @@ class RouteWorkspace(QWidget):
                       "land_pending": "等待降落", "land_submitting": "提交降落",
                       "standby": "等待入库", "clear_abnormal": "等待清除异常"}
             phase = phases.get(sequence.phase, sequence.phase)
-        status = self.panel.progress.format()
-        if self._sent is None and not running and not self.panel.waypoints:
-            status = "等待航点"
+        status = ""
         available = snapshot.onboard_available and not snapshot.endpoint_conflict
-        in_flight = available and snapshot.active_mode is FlightMode.WAYPOINT
         linked = self.panel.matches_task(snapshot)
-        reason = ""
-        if self.panel.progress_failure:
-            reason = self.panel.progress_failure
-        elif available and snapshot.calibration_active:
-            reason = "校准中 · " + (snapshot.calibration_detail or "等待校准服务")
-        elif available and snapshot.avoidance_state in (1, 3, 4):
-            reason = {1: "避障等待", 3: "避障制动", 4: "避障超时降落"}[snapshot.avoidance_state]
         if running:
             label = "任务执行中…" if linked else "等待机载确认…"
             set_text_if_changed(self.panel.send_button, label if available else "等待机载状态…")
         if (running or sequence) and not available:
             phase = "机载状态不可用 · 上次进度"
-        elif in_flight and not linked and snapshot.waypoint_count:
-            status = f"机载目标 {snapshot.waypoint_index}/{snapshot.waypoint_count} · 本地未关联"
-            if running:
-                status += " · 等待本轮确认"
         elif running and linked:
-            # 已有明确目标时省去“执行航点”，给短屏保留完成数与业务点号。
+            # 已有明确目标时省去重复的“执行航点”。
             if sequence and sequence.phase == "waypoints":
                 phase = ""
             current = snapshot.waypoint_index - 1
@@ -378,11 +354,6 @@ class RouteWorkspace(QWidget):
         if (completed, current) != self._progress:
             self._progress = (completed, current)
             self._draw_progress()
-        if reason and running and linked:
-            reason = self.summary.fontMetrics().elidedText(reason, Qt.TextElideMode.ElideRight, 210)
-        text = "  ·  ".join(filter(None, (reason, phase, status)))
-        set_text_if_changed(self.summary, text)
-        # 正常等待和完成数已在执行区，执行目标、接管、异常与旁观状态仍常显。
-        self.summary.setVisible(bool(reason or phase or running or in_flight))
-        detail = "" if self.panel.status_label.isHidden() else self.panel.status_label.text()
-        set_tooltip_if_changed(self.summary, "\n".join(filter(None, (text, detail))))
+        # 执行期间不改变工作区高度。切到手动或业务页也可在航点入口查看进度。
+        self.panel.set_progress_context("  ·  ".join(filter(None, (phase, status))))
+        set_tooltip_if_changed(self.tabs.button(0), self.panel.progress.toolTip())

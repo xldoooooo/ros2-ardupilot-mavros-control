@@ -214,6 +214,12 @@ class WaypointPanel(QWidget):
     # 排队仅表示进入本地发送队列，匹配到机载任务后不再展示该提示。
     QUEUE_MESSAGE = "航点已排队，等待机载服务接收…"
 
+    # 地面站结果未区分取消和失败。只收起已知的人工接管回执，保护、超时和未知错误仍常显。
+    _OPERATOR_RESULTS = {
+        "当前任务已被悬停命令覆盖", "当前任务已被降落命令覆盖",
+        "航点任务已被新的键盘运动意图覆盖", "任务已由地面站取消",
+    }
+
     # 顶部输入和工具按钮沿用主题控件高度。
     _ROW_HEIGHT = CONTROL_HEIGHT
     # 常规编辑卡、两行执行详情和操作栏共需约 340 个逻辑像素。
@@ -237,11 +243,12 @@ class WaypointPanel(QWidget):
         self._short = False
         self._waypoints: list[Waypoint] = []
         self._result_message = ""
-        self._completion_note = ""
+        self._result_note = ""
+        self._progress_context = ""
+        self._progress_detail = ""
         self._progress_completed = False
         self._progress_ticket: int | None = None
         self._submitted_count = 0
-        self.progress_failure = ""
         self._editing_enabled = True
         self._inspection_locked = False
         self._configuration_enabled = False
@@ -304,7 +311,7 @@ class WaypointPanel(QWidget):
         hide_table = short and (parameters or self._tools_visible)
         if self.table.isHidden() != hide_table:
             self.table.setHidden(hide_table)
-        for control in (self.editor_card.title_label, self.editor_card.help_icon, self.source_label,
+        for control in (self.editor_card.title_label, self.editor_card.help_icon,
                         self.coordinates_row, self.controls_row):
             if control.isHidden() == self._tools_visible:
                 control.setVisible(self._tools_visible)
@@ -957,9 +964,9 @@ class WaypointPanel(QWidget):
         """明确手动上传和导出的唯一对象。"""
         self._source = source
         lock = "可编辑" if self._editing_enabled else "只读"
-        count = f"{len(self._waypoints)} 点" if self._waypoints else ""
-        fields = (source if source != "本地" else "", count, "" if self._editing_enabled else lock)
+        fields = (source if source != "本地" else "", "" if self._editing_enabled else lock)
         self.source_label.setText(" · ".join(filter(None, fields)))
+        self.source_label.setVisible(self._tools_visible and bool(self.source_label.text()))
         detail = f"{source} · {len(self._waypoints)} 点 · {lock}"
         self.source_label.setToolTip(detail)
         action = "编辑" if self._editing_enabled else "只读"
@@ -1024,11 +1031,12 @@ class WaypointPanel(QWidget):
         """清除已结束任务的进度，并忽略机载端短期残留的旧快照。"""
         self._progress_ticket = ticket
         self._submitted_count = count
-        self.progress_failure = ""
         self._progress_tracking = False
         self._progress_completed = False
         self._result_message = ""
-        self._completion_note = ""
+        self._result_note = ""
+        self._progress_detail = ""
+        self.set_progress_context("")
         self.status_label.hide()
         self.progress.setRange(0, 1)
         self.progress.setValue(0)
@@ -1156,8 +1164,13 @@ class WaypointPanel(QWidget):
     def fail_progress(self, message: str) -> None:
         """失败后保留本次进度，冻结后续遥测并展示可靠原因。"""
         self._progress_tracking = False
-        self.progress_failure = message or "航点任务失败"
         self.progress.setFormat("提交被拒绝" if "拒绝" in message else "任务未完成")
+
+    def set_progress_context(self, context: str) -> None:
+        """进度条汇集工作区的执行目标、当前诊断和历史回执，不额外占行。"""
+        self._progress_context = context
+        tip = "\n".join(filter(None, (context, self._progress_detail, self._result_note)))
+        set_tooltip_if_changed(self.progress, tip)
 
     def clear_resolved_wait(self, snapshot: VehicleSnapshot) -> str:
         """机载恢复执行只更新状态，不一定另发 RUNNING 回执。旧等待信息仍可在日志中查到。"""
@@ -1184,17 +1197,20 @@ class WaypointPanel(QWidget):
             self._apply_strategy_constraints()
         self._summarize_parameters()
         details = []
+        available = snapshot.onboard_available and not snapshot.endpoint_conflict
+        linked = self.matches_task(snapshot)
+        if available and snapshot.active_mode is FlightMode.WAYPOINT and snapshot.waypoint_count and not linked:
+            details.append(f"机载目标 {snapshot.waypoint_index}/{snapshot.waypoint_count} · 本地未关联")
         if snapshot.armed and snapshot.flight_strategy not in tuple(WaypointFlightStrategy):
             details.append(f"未知机载策略 {snapshot.flight_strategy}，请核对接口版本")
+        history = ""
         if snapshot.calibration_active or snapshot.calibration_detail:
-            phase = "校准中" if snapshot.calibration_active else "最近校准"
             job = f"（job: {snapshot.calibration_job_id}）" if snapshot.calibration_job_id else ""
-            target = (f"航点 #{snapshot.waypoint_index} "
-                      if snapshot.calibration_active and snapshot.waypoint_index > 0 else "")
-            details.append(
-                f"{target}{phase}{job}："
-                f"{snapshot.calibration_detail or '等待校准服务状态'}"
-            )
+            if snapshot.calibration_active:
+                target = f"航点 #{snapshot.waypoint_index} " if snapshot.waypoint_index > 0 else ""
+                details.append(f"{target}校准中{job}：{snapshot.calibration_detail or '等待校准服务状态'}")
+            else:
+                history = f"最近校准{job}：{snapshot.calibration_detail}"
         if self.selected_strategy() is WaypointFlightStrategy.LINE_FOLLOW:
             # 无黑线时的回退规则在策略提示中，状态栏只列出实际反馈或阻塞原因。
             reason = snapshot.strategy_error(WaypointFlightStrategy.LINE_FOLLOW) or snapshot.line_follow_detail
@@ -1213,16 +1229,16 @@ class WaypointPanel(QWidget):
         if self._result_message:
             details.append(self._result_message)
         # 中断或发布者冲突时保留历史数据，禁止用残留索引更新完成数。
-        available = snapshot.onboard_available and not snapshot.endpoint_conflict
         if details and not available:
             details.insert(0, "机载状态不可用，以下为最近记录")
         message = "\n".join(details)
-        set_tooltip_if_changed(self.progress, "\n".join(filter(None, (message, self._completion_note))))
+        self._progress_detail = "\n".join(filter(None, (message, history)))
+        self.set_progress_context(self._progress_context)
         set_tooltip_if_changed(self.status_label, message)
         set_text_if_changed(self.status_label, message)
         self.status_label.setVisible(bool(message))
         if (available and self._progress_tracking and not self._progress_completed
-                and snapshot.waypoint_count > 0 and self.matches_task(snapshot)):
+                and snapshot.waypoint_count > 0 and linked):
             self.progress.setRange(0, snapshot.waypoint_count)
             # 校准/接管后的索引仍可能停在末点；只有可靠成功终态能填满最后一格。
             progress_value = self.progress.value()
@@ -1256,9 +1272,11 @@ class WaypointPanel(QWidget):
             self.progress.setRange(0, max(1, self._submitted_count or len(self._waypoints)))
             self.progress.setValue(0)
             self.progress.setFormat("等待机载任务进度…")
-        # 完成回执已有动态栏和满格进度。后续拒绝或未核实的终态仍需单独显示。
-        self._completion_note = message if completed and self._progress_completed else ""
-        self._result_message = "" if self._completion_note else message
+        # 常规推进已有表格目标和进度条，手动接管后仍保留未完成进度。
+        routine = running and message.startswith(("前往航点 ", "航点任务已在机载端启动，共 "))
+        quiet = routine or (completed and self._progress_completed) or message in self._OPERATOR_RESULTS
+        self._result_note = message if quiet else ""
+        self._result_message = "" if quiet else message
         self.status_label.setText(self._result_message)
         self.status_label.setVisible(bool(self._result_message))
         self.send_button.setText("任务执行中…" if running else "发送并执行航点")
