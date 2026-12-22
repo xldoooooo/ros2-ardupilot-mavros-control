@@ -126,6 +126,47 @@ QLabel#cardTitle {{
     font-weight: 700;
     color: {COLORS['text']};
 }}
+QLabel#missionSummary {{
+    color: {COLORS['accent']};
+    font-weight: 600;
+}}
+QLabel#routeWarning {{
+    background: {COLORS['warning_soft']};
+    padding: 4px 10px;
+    color: {COLORS['warning']};
+    border-radius: 3px;
+}}
+QPushButton[viewTab="true"], QPushButton#parametersButton {{
+    color: {COLORS['muted']};
+    background: transparent;
+    border: 1px solid transparent;
+    min-height: 24px;
+    padding: 2px 10px;
+}}
+QPushButton[viewTab="true"]:disabled {{ background: transparent; border-color: transparent; color: {COLORS['disabled']}; }}
+QPushButton[viewTab="true"]:checked, QPushButton#parametersButton:checked {{
+    background: white;
+    border-color: {COLORS['border']};
+    color: {COLORS['accent']};
+}}
+QPushButton[viewTab="true"]:hover, QPushButton#parametersButton:hover {{
+    background: #e4f1fb;
+    border-color: #adc9de;
+}}
+QTableWidget#waypointTable {{
+    border: none;
+    selection-background-color: #e3f1fc;
+    selection-color: #074d7e;
+}}
+QTableWidget#waypointTable::item {{
+    border-bottom: 1px solid #dbe5ee;
+}}
+QTableWidget#waypointTable QHeaderView::section {{
+    background: white;
+    color: {COLORS['muted']};
+    border: none;
+    border-bottom: 1px solid {COLORS['border']};
+}}
 QLabel#waypointMethodLabel {{
     color: {COLORS['muted']};
     font-size: 8.5pt;
@@ -196,6 +237,7 @@ QLabel#manualSummaryValue {{
     font-size: 16pt;
     font-weight: 700;
 }}
+QWidget[compact="true"] QLabel#manualSummaryValue {{ font-size: 12pt; }}
 QToolButton#engineeringTelemetryToggle {{
     min-height: 24px;
     padding: 2px 7px;
@@ -323,6 +365,15 @@ QPushButton[role="danger"]:disabled {{
     border-color: #dbe0e5;
 }}
 QPushButton[compact="true"] {{ min-height: 28px; padding: 2px 9px; }}
+QPushButton#disconnectHardwareButton, QPushButton#stopSimulationButton {{
+    color: {COLORS['muted']};
+    background: white;
+    border: 1px solid {COLORS['border']};
+}}
+QPushButton#disconnectHardwareButton:hover, QPushButton#stopSimulationButton:hover {{
+    color: {COLORS['danger']};
+    background: {COLORS['danger_soft']};
+}}
 QPushButton#simulationButton,
 QPushButton#hardwareButton {{
     padding: 4px;
@@ -424,6 +475,7 @@ QDoubleSpinBox {{
     border-radius: 3px;
     selection-background-color: {COLORS['accent']};
 }}
+QDoubleSpinBox[waypointCoordinate="true"]:enabled {{ background: white; }}
 QDoubleSpinBox[waypointCoordinate="true"] {{
     min-height: 22px;
     max-height: 22px;

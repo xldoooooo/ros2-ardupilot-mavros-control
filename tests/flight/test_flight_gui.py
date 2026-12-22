@@ -253,6 +253,8 @@ def test_manual_tooltips_and_detailed_increment_state() -> None:
     )
     window, _ros = _window(snapshot)
     try:
+        window.manual_button.click()
+        _application().processEvents()
         panel = window.operations
         window._environment_active = True
         window._connection_mode = "simulation"
@@ -386,6 +388,8 @@ def test_manual_status_chip_thresholds_and_battery_mode_format() -> None:
 
     window, ros = _window(snapshot)
     try:
+        window.manual_button.click()
+        _application().processEvents()
         panel = window.operations
         window._environment_active = True
         window._connection_mode = "hardware"
@@ -477,7 +481,7 @@ def test_manual_status_chip_thresholds_and_battery_mode_format() -> None:
         window._refresh()
         panel.last_manual_command_chip.setText("最近指令 · 355.7 s")
         window.resize(1180, 700)
-        _application().processEvents()
+        QTest.qWait(30)
         chips = (
             panel.control_authority_chip,
             panel.autopilot_mode_chip,
@@ -531,9 +535,11 @@ def test_input_focus_blocks_keyboard_flight_shortcut() -> None:
 
 
 def test_operations_layout_and_us_mode_manual_controls() -> None:
-    """双卡标题对齐，手动区使用带反馈和摘要的美国手双摇杆。"""
+    """接管按钮常驻，手动区使用带反馈和摘要的美国手双摇杆。"""
     window, _ros = _window(_operational_snapshot(armed=True))
     try:
+        window.manual_button.click()
+        _application().processEvents()
         window.resize(1600, 920)
         _application().processEvents()
         panel = window.operations
@@ -636,7 +642,7 @@ def test_operations_layout_and_us_mode_manual_controls() -> None:
 
         # 外侧留白随可用宽度变化，中缝不会被无限拉大。
         window.resize(1180, 700)
-        _application().processEvents()
+        QTest.qWait(30)
         narrow_spacing = stick_spacing()
         window.resize(1800, 1000)
         _application().processEvents()

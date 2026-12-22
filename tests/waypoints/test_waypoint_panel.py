@@ -50,7 +50,7 @@ def _toggle_checkbox(panel: WaypointPanel, row: int, column: int) -> None:
 def test_new_points_are_ordinary_and_flags_can_be_combined(panel: WaypointPanel) -> None:
     """巡检、校准、沿窗分别可选；勾选旧行不改变下一新点的默认类型。"""
     panel.add_button.click()
-    assert panel.table.columnCount() == 9
+    assert panel.table.columnCount() == 10
     assert panel.waypoints == (Waypoint(0.0, 0.0, 1.0, 0.0),)
     ordinary_color = panel.table.item(0, 0).foreground().color()
     _toggle_checkbox(panel, 0, 5)
@@ -147,7 +147,7 @@ def test_availability_locks_new_attribute_controls_with_existing_editor(
         environment_active=False, waypoint_count=1, waypoint_running=False,
     )
     panel.apply_availability(state)
-    assert not panel.table.isEnabled()
+    assert panel.table.isEnabled() and not panel.table.item(0, 5).flags() & Qt.ItemFlag.ItemIsUserCheckable
     panel._edit_waypoint_attribute(0, "is_calibration", True)
     panel._edit_waypoint_attribute(0, "calibration_tag_id", 42)
     assert panel.waypoints[0][4:] == (False, False, 0, False)

@@ -35,7 +35,6 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
-    QScrollArea,
     QSplitter,
     QTextEdit,
     QVBoxLayout,
@@ -88,6 +87,7 @@ from ..waypoint_io import (
 from .cached_shadow import CachedShadowEffect
 from .log_panel import LogPanel
 from .operations_panel import OperationsPanel
+from .route_workspace import RouteWorkspace
 from .state import derive_availability, takeoff_voltage_reason
 from .upstream_panel import UpstreamCommunicationPanel
 from .waypoint_panel import WaypointPanel
@@ -491,35 +491,14 @@ class GroundStationWindow(QMainWindow):
         self.main_splitter = QSplitter(Qt.Orientation.Vertical)
         self.main_splitter.setObjectName("mainVerticalSplitter")
         self.main_splitter.setChildrenCollapsible(False)
-        self.workspace_splitter = QSplitter(Qt.Orientation.Horizontal)
-        self.workspace_splitter.setObjectName("workspaceSplitter")
-        self.workspace_splitter.setChildrenCollapsible(False)
-
-        operations_scroll = QScrollArea()
-        operations_scroll.setObjectName("operationsScroll")
-        operations_scroll.setWidgetResizable(True)
-        operations_scroll.setHorizontalScrollBarPolicy(
-            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
-        )
-        operations_scroll.setFrameShape(QFrame.Shape.NoFrame)
-        operations_scroll.setWidget(self.operations.manual_panel)
         self.waypoints = WaypointPanel()
-        waypoints_scroll = QScrollArea()
-        waypoints_scroll.setObjectName("waypointsScroll")
-        waypoints_scroll.setWidgetResizable(True)
-        waypoints_scroll.setHorizontalScrollBarPolicy(
-            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
-        )
-        waypoints_scroll.setFrameShape(QFrame.Shape.NoFrame)
-        waypoints_scroll.setWidget(self.waypoints)
-        self.workspace_splitter.addWidget(operations_scroll)
-        self.workspace_splitter.addWidget(waypoints_scroll)
-        self.workspace_splitter.setStretchFactor(0, 7)
-        self.workspace_splitter.setStretchFactor(1, 5)
-        self.workspace_splitter.setSizes((720, 500))
+        self.workspace = RouteWorkspace(self.waypoints, self.operations.manual_panel)
+        self.workspace_splitter = self.workspace.splitter
+        self.preview = self.workspace.preview
+        self.manual_button = self.workspace.tabs.button(3)
 
         self.log_panel = LogPanel(self._events)
-        self.main_splitter.addWidget(self.workspace_splitter)
+        self.main_splitter.addWidget(self.workspace)
         self.main_splitter.addWidget(self.log_panel)
         self.main_splitter.setStretchFactor(0, 8)
         self.main_splitter.setStretchFactor(1, 2)
@@ -670,7 +649,7 @@ class GroundStationWindow(QMainWindow):
 
     def _reset_layout(self) -> None:
         """恢复双栏与日志区域的默认比例并确保日志可见。"""
-        self.workspace_splitter.setSizes((720, 500))
+        self.workspace.reset_sizes()
         self.main_splitter.setSizes((670, 170))
         self.log_panel.show()
         self.show_log_action.setChecked(True)
@@ -883,6 +862,13 @@ class GroundStationWindow(QMainWindow):
         hover_shortcut.setContext(Qt.ShortcutContext.WindowShortcut)
         hover_shortcut.activated.connect(self._shortcut_hover)
         self._shortcuts.append(hover_shortcut)
+        QApplication.instance().focusChanged.connect(self._sync_shortcut_focus)
+
+    def _sync_shortcut_focus(self, _old, focus) -> None:
+        """将空格等按键交还表格、搜索框或独立窗口；各命令入口仍复核可用性。"""
+        enabled = focus is not None and focus.window() is self and not self._focus_is_input()
+        for shortcut in self._shortcuts:
+            shortcut.setEnabled(enabled)
 
     def _start_ros(self) -> None:
         """显式请求时创建 ROS 客户端；单纯打开窗口不会加入远端 DDS 图。"""
@@ -1302,6 +1288,7 @@ class GroundStationWindow(QMainWindow):
                 )
             except ValueError as exc:
                 self._upstream_route_error = str(exc)
+                self.workspace.invalidate(str(exc))
                 self._reject_upstream_command(command, str(exc))
                 return
             self.waypoints.replace_waypoints(command.waypoints, "上位机命令 02")
@@ -1309,6 +1296,7 @@ class GroundStationWindow(QMainWindow):
             self._upstream_photo_nos = command.photo_nos
             self._upstream_route = route
             self._upstream_route_error = ""
+            self.workspace.receive(command, route)
             try:
                 self._upstream.block_standby()
             except Exception as exc:
@@ -1440,6 +1428,7 @@ class GroundStationWindow(QMainWindow):
                 self.waypoints.replace_waypoints(values, route.name)
             finally:
                 self._upstream_setting_route = False
+            self.workspace.use_source(2)
             self._upstream_point_indexes = route.point_indexes
             self._upstream_photo_nos = route.photo_nos
             self._events.info("upstream", f"命令 03 使用 {route.name}，共 {len(values)} 点")
@@ -2228,6 +2217,7 @@ class GroundStationWindow(QMainWindow):
             self.activity_banner.set_message(message, LogLevel.WARN)
             self._events.warn("waypoints", message)
             return None
+        self.workspace.submitted(values, local_coordinates)
         self._waypoint_running = True
         self._pending_commands.add("waypoints")
         # 新任务先清掉上一任务进度；同一任务后续 RUNNING 回报不会重置。
@@ -2285,6 +2275,7 @@ class GroundStationWindow(QMainWindow):
             # 手动编辑仍可按原入口上传；上位机 03 必须重新接收业务身份映射。
             self._upstream_route = None
             self._upstream_route_error = "本地航点已编辑，原上位机点号和照片映射已失效"
+            self.workspace.invalidate("点号及照片映射已失效")
         # 普通 GUI 编辑采用当前顺序号；命令 02 的原始点号会在替换后重新写回。
         self._upstream_point_indexes = tuple(
             range(1, len(self.waypoints.waypoints) + 1)
@@ -2549,6 +2540,12 @@ class GroundStationWindow(QMainWindow):
             self.activity_banner.set_message(
                 f"ROS 2 客户端错误：{self._ros.error}", LogLevel.ERROR
             )
+        self.workspace.update_status(snapshot, self._waypoint_running, self._upstream_sequence)
+        self.preview.update_snapshot(
+            snapshot,
+            self._connection_mode if self._environment_active and not self._navigation_switch_target else "none",
+            getattr(self._ros, "domain_id", None),
+        )
         self.log_panel.poll()
         source_id = getattr(self._ros, "source_id", "--")
         status_message = f"接口 {INTERFACE_VERSION} · source_id={source_id}"
@@ -2873,6 +2870,7 @@ class GroundStationWindow(QMainWindow):
         if self._shutting_down:
             return
         self._shutting_down = True
+        self.preview.shutdown()
         self._events.warn(source, message)
         self.activity_banner.set_message(
             "正在安全退出：释放租约、清理本地仿真并停止 ROS…",
@@ -2913,6 +2911,7 @@ class GroundStationWindow(QMainWindow):
     def finalize_process_exit(self) -> CleanupReport:
         """Qt 事件循环返回前的同步兜底；正常退出时直接复用已有结果。"""
         if not self._shutting_down:
+            self.preview.shutdown()
             self._shutting_down = True
             self._events.warn(
                 "shutdown", "Qt 事件循环已结束，执行地面站后端兜底清理"

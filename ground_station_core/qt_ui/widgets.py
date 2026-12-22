@@ -365,6 +365,7 @@ class StatusBadge(QFrame):
         if self.property("tone") != tone:
             self.setProperty("tone", tone)
             repolish(self)
+            repolish(self.value_label)
         set_text_if_changed(self.value_label, value)
         set_tooltip_if_changed(self, detail or value)
 

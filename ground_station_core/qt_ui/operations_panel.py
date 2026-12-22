@@ -232,8 +232,9 @@ class OperationsPanel(QWidget):
         manual_layout.setContentsMargins(0, 0, 0, 0)
         self.manual_card = self._build_manual_card()
         manual_layout.addWidget(self.manual_card)
-        self.manual_card.installEventFilter(self)
         self.flight_card = self._build_flight_card()
+        self.telemetry_summary.installEventFilter(self)
+        self.manual_card.installEventFilter(self)
         root.addWidget(self.environment_card)
         root.addWidget(self.flight_card)
         root.addWidget(self.engineering_panel)
@@ -242,6 +243,12 @@ class OperationsPanel(QWidget):
         """手动面板与常驻飞行条的宽度独立变化。"""
         if watched is self.manual_card and event.type() == QEvent.Type.Resize:
             self._arrange_manual_status(event.size().width() < self._STATUS_WRAP_WIDTH)
+        if watched is self.telemetry_summary and event.type() == QEvent.Type.Resize:
+            compact = event.size().width() < 615
+            if watched.property("compact") != compact:
+                watched.setProperty("compact", compact)
+                for label in watched.findChildren(QLabel, "manualSummaryValue"):
+                    repolish(label)
         return super().eventFilter(watched, event)
 
     def _arrange_manual_status(self, wrapped: bool) -> None:
@@ -528,6 +535,7 @@ class OperationsPanel(QWidget):
                 QSizePolicy.Policy.Fixed,
             )
             chip_layout.addWidget(chip)
+        chip_layout.addStretch(1)
         self._manual_status_wrapped: bool | None = None
         self._arrange_manual_status(wrapped=False)
         card.content_layout.addWidget(self.manual_status_panel)
@@ -810,7 +818,7 @@ class OperationsPanel(QWidget):
         metric.setObjectName("manualSummaryMetric")
         metric.setMinimumWidth(82)
         layout = QVBoxLayout(metric)
-        layout.setContentsMargins(10, 2, 5, 2)
+        layout.setContentsMargins(6, 2, 4, 2)
         layout.setSpacing(1)
         title_label = QLabel(title)
         title_label.setObjectName("manualSummaryTitle")

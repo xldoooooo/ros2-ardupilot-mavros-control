@@ -355,12 +355,16 @@ def test_waypoint_responsive_two_column_splitters() -> None:
             assert window.size().width() == width
             assert window.size().height() == height
             assert window.operations.isVisible()
-            assert window.operations.manual_panel.isVisible()
+            assert window.preview.isVisible()
             assert window.waypoints.isVisible()
             assert window.log_panel.isVisible()
             assert window.workspace_splitter.count() == 2
             assert window.operations.width() >= 650
-            assert window.operations.manual_panel.width() >= 640
+            window.manual_button.click()
+            assert window.operations.manual_panel.isVisible()
+            assert window.operations.hover_button.isVisible()
+            assert window.operations.land_button.isVisible()
+            window.workspace.show_page(0)
             assert window.waypoints.width() > 380
             assert window.log_panel.height() >= window.log_panel.minimumHeight()
     finally:
@@ -527,7 +531,7 @@ def test_waypoint_cells_update_immediately_and_refresh_active_preview() -> None:
 
         window._waypoint_running = True
         window._refresh()
-        assert not panel.table.isEnabled()
+        assert panel.table.isEnabled() and not panel.table.item(0, 1).flags() & Qt.ItemFlag.ItemIsEditable
         assert not panel.up_button.isEnabled()
     finally:
         _close_window(window)
@@ -577,6 +581,8 @@ def test_waypoint_editor_actions_units_and_strategy_popup_remain_usable() -> Non
         assert panel.status_label.text() == "航点状态回归"
         assert panel.status_label.isVisible()
 
+        panel.parameters_button.setChecked(True)
+        _application().processEvents()
         combo = panel.strategy_combo
         combo.showPopup()
         _application().processEvents()
@@ -1041,5 +1047,113 @@ def test_unknown_tag_service_rejection_is_visible_in_gui() -> None:
         assert window.waypoints.progress.value() == 0
         controller._poll_pending_services(pending)
         assert len(controller.results_after(0)) == 1
+    finally:
+        _close_window(window)
+
+
+def test_offline_comparison_pages_do_not_restage_or_upload() -> None:
+    """02、03 对照和画布操作只能改变本地选择，失效快照不可偷偷用于执行。"""
+    from ground_station_core.upstream.mapping import parse_command
+
+    window, ros = _window(_operational_snapshot(armed=False))
+    try:
+        window._initialize_simulation()
+        task = parse_command({
+            "clientNo": "UAV01001", "type": 1, "commandNo": "02",
+            "taskPoints": [{"index": 9, "photoNo": "p9", "cameraAngle": 0, "x": 1, "y": 2, "z": 1, "forwardAngle": 35}],
+        }, "UAV01001")
+        window._handle_upstream_command(task)
+        workspace = window.workspace
+        panel = window.waypoints
+        received = panel.waypoints
+        route = window._upstream_route
+        assert route is not None
+        changed = []
+        panel.waypoints_changed.connect(changed.append)
+        workspace.tabs.button(1).click()
+        assert "index 9" in workspace.original.mapping.text()
+        assert "photoNo p9" in workspace.original.mapping.text()
+        workspace.tabs.button(2).click()
+        assert window.preview.canvas.points == route.waypoints
+        window.preview.row_selected.emit(1)
+        assert workspace.execution.table.currentRow() == 1
+        assert "本地插入" in workspace.execution.mapping.text()
+        window.manual_button.click()
+        assert window.preview.canvas.points == received
+        workspace.tabs.button(0).click()
+        assert not changed and not ros.calls and not window._environment.preview_modes
+        assert panel.waypoints == received and window._upstream_route is route
+
+        panel._edit_waypoint(0, 1, 5.0)
+        assert window._upstream_route is None
+        assert "请重发 02" in workspace.notice.text()
+        workspace.show_page(2)
+        assert "历史" in workspace.tabs.button(2).text()
+        assert window.preview.canvas.points == route.waypoints
+        assert panel.waypoints[0].x == 5.0
+        window._handle_upstream_command(parse_command(
+            {"clientNo": "UAV01001", "type": 1, "commandNo": "03"}, "UAV01001"
+        ))
+        assert not ros.calls and len(changed) == 1
+        window._handle_upstream_command(task)
+        assert not workspace.notice.isVisible()
+        with patch("ground_station_core.qt_ui.main_window.adapt_route", side_effect=ValueError("适配失败")):
+            window._handle_upstream_command(task)
+        assert "适配失败" in workspace.notice.text()
+        assert window._upstream_route is None and not ros.calls
+    finally:
+        _close_window(window)
+
+
+def test_resizing_and_observing_locked_route_never_changes_flight() -> None:
+    """切换列布局不提交负号；执行时选点、复制和快捷键均不改变实际目标。"""
+    window, ros = _window(_operational_snapshot(armed=True))
+    try:
+        window._initialize_simulation()
+        panel = window.waypoints
+        table = panel.table
+        points = (Waypoint(-9999.12, 0, 1, 0, True, True, 2147483647, True),
+                  Waypoint(1, 2, 1, 0, False, True, 11, True))
+        panel.replace_waypoints(points, "测试")
+        assert table.item(0, 9).text() == "首次"
+        assert table.item(1, 9).text() == "沿窗"
+        changes = []
+        panel.waypoints_changed.connect(changes.append)
+        window.activateWindow()
+        table.setCurrentCell(0, 1)
+        table.editItem(table.item(0, 1))
+        editor = table.viewport().findChild(NoWheelDoubleSpinBox)
+        editor.setFocus()
+        editor.selectAll()
+        QTest.keyClicks(editor, "-")
+        window.workspace_splitter.setSizes((1100, 490))
+        QTest.qWait(40)
+        assert table.compact and panel.properties_row.isVisible()
+        assert editor.hasFocus() and editor.lineEdit().text() == "-"
+        assert "2147483647" in table.item(0, 9).text()
+        window.resize(960, 810)
+        QTest.qWait(40)
+        assert window.workspace_splitter.orientation() == Qt.Orientation.Vertical
+        assert editor.hasFocus() and editor.lineEdit().text() == "-"
+        assert not changes and panel.waypoints == points
+        QTest.keyClick(editor, Qt.Key.Key_Escape)
+
+        window.workspace.submitted(points, False)
+        window._waypoint_running = True
+        panel.set_result("执行中", True)
+        ros.current_snapshot = replace(
+            ros.current_snapshot, active_mode=FlightMode.WAYPOINT, waypoint_count=2, waypoint_index=2
+        )
+        window._refresh()
+        window.preview.row_selected.emit(0)
+        table.setFocus()
+        QTest.keyClick(table, Qt.Key.Key_C, Qt.KeyboardModifier.ControlModifier)
+        assert "-9999.12" in _application().clipboard().text()
+        assert "2147483647" in _application().clipboard().text()
+        for key in (Qt.Key.Key_W, Qt.Key.Key_Space):
+            QTest.keyClick(table, key)
+        assert window.preview.canvas.current == 1 and window.preview.canvas.selected == 0
+        assert table.isEnabled() and not table.item(0, 6).flags() & Qt.ItemFlag.ItemIsUserCheckable
+        assert not changes and not ros.calls
     finally:
         _close_window(window)

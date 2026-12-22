@@ -4,29 +4,25 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
-from typing import ClassVar
 
-from PySide6.QtCore import QRegularExpression, QSignalBlocker, QSize, Qt, Signal
+from PySide6.QtCore import QSignalBlocker, QSize, Qt, Signal
 from PySide6.QtGui import (
-    QColor,
+    QIntValidator,
     QDragEnterEvent,
     QDragMoveEvent,
     QDropEvent,
     QIcon,
-    QRegularExpressionValidator,
 )
 from PySide6.QtWidgets import (
-    QAbstractItemView,
+    QCheckBox,
     QAbstractSpinBox,
     QHBoxLayout,
-    QHeaderView,
     QLabel,
     QLineEdit,
     QProgressBar,
     QPushButton,
     QSizePolicy,
     QStyledItemDelegate,
-    QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
     QWidget,
@@ -46,9 +42,9 @@ from ..models import (
     WaypointReferenceGenerator,
     WaypointTrackingController,
 )
-from ..waypoint_io import Waypoint, WaypointCollection
+from ..waypoint_io import MAX_CALIBRATION_TAG_ID, Waypoint, WaypointCollection
+from .route_table import BOOLEAN_FIELDS, RouteTable
 from .state import UiAvailability
-from .theme import COLORS
 from .widgets import (
     Card,
     DownwardComboBox,
@@ -58,16 +54,16 @@ from .widgets import (
 )
 
 
-class WaypointDropTable(QTableWidget):
+class WaypointDropTable(RouteTable):
     """接收一个或多个本地文件路径，由主窗口统一校验并导入。"""
 
     files_dropped = Signal(object)
 
-    def __init__(self, rows: int, columns: int) -> None:
+    def __init__(self) -> None:
         """启用只接收外部文件的拖放模式，不允许表格内部移动。"""
-        super().__init__(rows, columns)
+        super().__init__()
         self.setAcceptDrops(True)
-        self.setDragDropMode(QAbstractItemView.DragDropMode.DropOnly)
+        self.setDragDropMode(self.DragDropMode.DropOnly)
 
     @staticmethod
     def _has_local_files(event: QDragEnterEvent | QDragMoveEvent) -> bool:
@@ -113,6 +109,8 @@ class WaypointCoordinateDelegate(QStyledItemDelegate):
 
     def createEditor(self, parent, option, index):  # noqa: N802
         """为坐标或角度创建支持键入即时更新的数值输入框。"""
+        if not self._panel._editing_enabled:
+            return None
         source = (
             self._panel.x_input, self._panel.y_input,
             self._panel.z_input, self._panel.yaw_input,
@@ -135,6 +133,10 @@ class WaypointCoordinateDelegate(QStyledItemDelegate):
         )
         return editor
 
+    def updateEditorGeometry(self, editor, option, index):  # noqa: N802
+        """编辑器覆盖单元格底部分隔线，避免数字框随主题偏移。"""
+        editor.setGeometry(option.rect)
+
     def setEditorData(self, editor, index) -> None:  # noqa: N802
         """载入原始值；实时刷新同值时保留用户正在键入的文本与光标。"""
         value = self._panel.waypoints[index.row()][index.column() - 1]
@@ -150,6 +152,19 @@ class WaypointCoordinateDelegate(QStyledItemDelegate):
         pass
 
 
+class TagValidator(QIntValidator):
+    """只接受无符号十进制 int32，空串仅作为编辑中间态。"""
+
+    def validate(self, text, pos):
+        if not text or (text.isascii() and text.isdigit() and len(text) > 10):
+            state = self.State.Intermediate
+        elif text.isascii() and text.isdigit() and len(text) <= 10 and int(text) <= MAX_CALIBRATION_TAG_ID:
+            state = self.State.Acceptable
+        else:
+            state = self.State.Invalid
+        return state, text, pos
+
+
 class WaypointTagDelegate(QStyledItemDelegate):
     """用非负整数文本编辑 Tag ID，避免数值控件的上限截断导入值。"""
 
@@ -160,8 +175,10 @@ class WaypointTagDelegate(QStyledItemDelegate):
 
     def createEditor(self, parent, option, index):
         """只接受十进制数字；清空输入时先保留原 ID，等待继续键入。"""
+        if not self._panel._editing_enabled:
+            return None
         editor = QLineEdit(parent)
-        editor.setValidator(QRegularExpressionValidator(QRegularExpression("[0-9]+"), editor))
+        editor.setValidator(TagValidator(editor))
         editor.setAlignment(Qt.AlignmentFlag.AlignCenter)
         editor.setFrame(False)
         editor.setStyleSheet(
@@ -193,16 +210,6 @@ class WaypointPanel(QWidget):
     # 顶部输入、表头和航点行共用的紧凑高度，单位为像素。
     _ROW_HEIGHT = 28
 
-    # 三个复选框所在表格列与具名字段一一对应；第 7 列单独编辑 Tag ID。
-    _BOOLEAN_FIELDS: ClassVar[dict[int, str]] = {5: "is_inspection", 6: "is_calibration", 8: "continue_window"}
-    # 复用工程主题区分普通、巡检、校准与双标志；文字说明同时保留。
-    _TYPE_STYLES: ClassVar[dict[tuple[bool, bool], tuple[str, str, str]]] = {
-        (False, False): ("普通航点", "muted", "surface"),
-        (True, False): ("巡检航点", "success", "success_soft"),
-        (False, True): ("校准航点", "warning", "warning_soft"),
-        (True, True): ("巡检 + 校准航点", "accent", "warning_soft"),
-    }
-
     # 参数依次为航点、飞行策略、命令生成方式和跟踪控制方式。
     send_requested = Signal(object, object, object, object)
     clear_requested = Signal()
@@ -216,7 +223,7 @@ class WaypointPanel(QWidget):
         """构建数值输入、航点表、排序按钮和执行进度。"""
         super().__init__(parent)
         self.setMinimumWidth(480)
-        self.setMinimumHeight(500)
+        self.setMinimumHeight(342)
         self._waypoints: list[Waypoint] = []
         self._result_message = ""
         self._progress_completed = False
@@ -227,8 +234,8 @@ class WaypointPanel(QWidget):
         self._preview_enabled = False
         self._progress_tracking = False
         root = QVBoxLayout(self)
-        root.setContentsMargins(8, 0, 0, 0)
-        root.setSpacing(10)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(6)
         # 上方编辑卡吃掉多余高度；下方执行卡贴底，高度固定。
         root.addWidget(self._build_editor_card(), 1)
         root.addWidget(self._build_execution_card(), 0)
@@ -241,6 +248,17 @@ class WaypointPanel(QWidget):
             "巡检与校准可同时勾选；沿窗仅校准点使用，首个校准点忽略。",
         )
         self.editor_card = card
+        card.layout().setContentsMargins(12, 9, 12, 9)
+        card.layout().setSpacing(6)
+        card.content_layout.setSpacing(6)
+        self.source_label = QLabel("活动列表 · 可编辑")
+        self.source_label.setObjectName("mutedLabel")
+        card.title_row.addWidget(self.source_label)
+        self._source = "本地"
+        self.expand_button = self._button("展开全表", "neutral", "expandRoute")
+        self.expand_button.setProperty("compact", True)
+        self.expand_button.hide()
+        card.title_row.addWidget(self.expand_button)
         card.setSizePolicy(
             QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Expanding
         )
@@ -288,6 +306,7 @@ class WaypointPanel(QWidget):
         self.add_button.setSizePolicy(
             QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed
         )
+        self.add_button.setAccessibleName("新增航点")
         self.add_button.setToolTip("将当前 X、Y、Z、Yaw 追加到航点列表")
         self.add_button.setProperty("baseToolTip", self.add_button.toolTip())
         self.add_button.clicked.connect(self._add_waypoint)
@@ -304,24 +323,12 @@ class WaypointPanel(QWidget):
         # stretch=0：坐标与添加操作固定为单行，把纵向空间留给表格。
         card.content_layout.addLayout(coords, 0)
 
-        self.table = WaypointDropTable(0, 9)
-        self.table.setObjectName("waypointTable")
-        self.table.setHorizontalHeaderLabels(
-            ("#", "X / m", "Y / m", "Z / m", "Yaw / °", "巡检", "校准", "Tag ID", "沿窗")
-        )
-        self.table.setAlternatingRowColors(True)
-        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self.table.setEditTriggers(
-            QAbstractItemView.EditTrigger.DoubleClicked
-            | QAbstractItemView.EditTrigger.EditKeyPressed
-            | QAbstractItemView.EditTrigger.AnyKeyPressed
-        )
+        self.table = WaypointDropTable()
+        self.table.set_editable(True)
         coordinate_delegate = WaypointCoordinateDelegate(self)
         for column in range(1, 5):
             self.table.setItemDelegateForColumn(column, coordinate_delegate)
         self.table.setItemDelegateForColumn(7, WaypointTagDelegate(self))
-        self.table.setMinimumHeight(95)
         self.table.setToolTip(
             "双击坐标或非负 Tag ID 编辑，单击复选框切换属性；"
             "巡检抓拍上报、校准执行 Tag 修正，两者可同时勾选；支持拖入 CSV 文件"
@@ -335,26 +342,39 @@ class WaypointPanel(QWidget):
         self.table.setSizePolicy(
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding
         )
-        vertical_header = self.table.verticalHeader()
-        vertical_header.setVisible(False)
-        vertical_header.setMinimumSectionSize(self._ROW_HEIGHT)
-        vertical_header.setDefaultSectionSize(self._ROW_HEIGHT)
-        header = self.table.horizontalHeader()
-        header.setFixedHeight(self._ROW_HEIGHT)
-        header.setMinimumSectionSize(42)
-        header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        for column in range(1, 5):
-            header.setSectionResizeMode(column, QHeaderView.ResizeMode.Stretch)
-        for column in range(5, 9):
-            header.setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
-        self.table.horizontalHeaderItem(5).setToolTip("勾选后到点抓拍并上报巡检消息")
-        self.table.horizontalHeaderItem(6).setToolTip("勾选后到点执行 Tag 校准；不影响巡检标志")
-        self.table.horizontalHeaderItem(7).setToolTip("校准 Tag ID，非负整数；仅校准点执行时使用")
-        self.table.horizontalHeaderItem(8).setToolTip("校准时沿用历史滑窗；本任务首个校准点忽略此项")
         self.table.itemChanged.connect(self._waypoint_item_changed)
         self.table.itemSelectionChanged.connect(self._update_local_controls)
         self.table.files_dropped.connect(self.files_dropped.emit)
         card.content_layout.addWidget(self.table, 1)
+        self.properties_row = QWidget()
+        compact = QHBoxLayout(self.properties_row)
+        compact.setContentsMargins(0, 0, 0, 0)
+        self.properties_label = QLabel()
+        compact.addWidget(self.properties_label)
+        self.property_checks = {}
+        for field, title in zip(BOOLEAN_FIELDS.values(), ("巡检", "校准", "沿窗")):
+            check = QCheckBox(title)
+            check.clicked.connect(lambda checked, key=field: self._edit_waypoint_attribute(
+                self.table.currentRow(), key, checked
+            ))
+            self.property_checks[field] = check
+            compact.addWidget(check)
+        compact.addWidget(QLabel("Tag ID"))
+        self.property_tag = QLineEdit()
+        self.property_tag.setAccessibleName("选中航点的 Tag ID")
+        self.property_tag.setValidator(TagValidator(self.property_tag))
+        self.property_tag.setMaximumWidth(132)
+        self.property_tag.textEdited.connect(lambda text: self._edit_waypoint_attribute(
+            self.table.currentRow(), "calibration_tag_id", int(text)
+        ) if self.property_tag.hasAcceptableInput() else None)
+        self.property_tag.editingFinished.connect(self._sync_properties)
+        compact.addWidget(self.property_tag)
+        card.content_layout.addWidget(self.properties_row)
+        self.table.compact_changed.connect(self._sync_properties)
+        self.selected_detail = QLabel()
+        self.selected_detail.setObjectName("mutedLabel")
+        self.selected_detail.setWordWrap(True)
+        card.content_layout.addWidget(self.selected_detail)
 
         controls = QHBoxLayout()
         # 七个紧凑操作在面板最小宽度下也需完整显示文字；多余宽度仍由中间 stretch 吸收。
@@ -392,7 +412,7 @@ class WaypointPanel(QWidget):
             controls.addWidget(button)
         controls.addStretch(1)
         self.preview_button = self._button(
-            "预览", "neutral", "previewWaypointButton"
+            "RViz", "neutral", "previewWaypointButton"
         )
         self.preview_button.setProperty("compact", True)
         self.preview_button.setToolTip(
@@ -405,7 +425,7 @@ class WaypointPanel(QWidget):
         self.preview_button.clicked.connect(self.preview_requested)
         controls.addWidget(self.preview_button)
         self.import_button = self._button(
-            "从文件导入", "neutral", "importWaypointButton"
+            "导入 CSV", "neutral", "importWaypointButton"
         )
         self.import_button.setProperty("compact", True)
         self.import_button.setToolTip(
@@ -416,7 +436,7 @@ class WaypointPanel(QWidget):
         self.import_button.clicked.connect(self.import_file_requested)
         controls.addWidget(self.import_button)
         self.export_button = self._button(
-            "导出到文件", "neutral", "exportWaypointButton"
+            "导出 CSV", "neutral", "exportWaypointButton"
         )
         self.export_button.setProperty("compact", True)
         self.export_button.setToolTip(
@@ -447,6 +467,8 @@ class WaypointPanel(QWidget):
         card.setSizePolicy(
             QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum
         )
+        card.layout().setContentsMargins(12, 7, 12, 7)
+        card.content_layout.setSpacing(5)
         action_row = QHBoxLayout()
         action_row.setSpacing(8)
         self.progress = QProgressBar()
@@ -457,17 +479,41 @@ class WaypointPanel(QWidget):
         self.send_button = self._button(
             "发送并执行航点", "primary", "sendWaypointButton"
         )
+        self.send_button.setProperty("compact", True)
         self.send_button.clicked.connect(self._emit_send_requested)
         action_row.addWidget(self.progress, 2)
         action_row.addWidget(self.send_button, 1)
         card.content_layout.addLayout(action_row)
         # 平时隐藏说明行；校准进度与可靠拒绝/失败结果必须在执行卡内可见。
         self.status_label = QLabel("请先编辑航点，再在飞行器就绪后发送。", card)
+        self.status_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.status_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.status_label.setObjectName("mutedLabel")
         self.status_label.setWordWrap(True)
         card.content_layout.addWidget(self.status_label)
         self.status_label.hide()
 
+        self.parameters_button = QPushButton("▸ 飞行参数")
+        self.parameters_button.setProperty("compact", True)
+        self.parameters_button.setToolTip("起飞前设置策略、命令生成、跟踪控制和规划后端")
+        self.parameters_button.setCheckable(True)
+        self.parameters_button.setObjectName("parametersButton")
+        self.parameters_summary = QLabel()
+        self.parameters_summary.setObjectName("mutedLabel")
+        self.parameters_summary.setWordWrap(True)
+        summary_row = QHBoxLayout()
+        summary_row.addWidget(self.parameters_button)
+        summary_row.addWidget(self.parameters_summary, 1)
+        card.content_layout.addLayout(summary_row)
+        self.parameters = QWidget()
+        self.parameters_button.toggled.connect(self.parameters.setVisible)
+        self.parameters_button.toggled.connect(
+            lambda expand: self.parameters_button.setText("▾ 飞行参数" if expand else "▸ 飞行参数")
+        )
+        fields = QVBoxLayout(self.parameters)
+        fields.setContentsMargins(0, 0, 0, 0)
+        card.content_layout.addWidget(self.parameters)
+        self.parameters.hide()
         # 三列只负责选择；飞行中由状态门控统一锁定，任务内部不做热切换。
         selection_row = QHBoxLayout()
         selection_row.setSpacing(8)
@@ -526,7 +572,7 @@ class WaypointPanel(QWidget):
             field.addWidget(label)
             field.addWidget(combo)
             selection_row.addLayout(field, 1)
-        card.content_layout.addLayout(selection_row)
+        fields.addLayout(selection_row)
         backend_row = QHBoxLayout()
         backend_row.setSpacing(8)
         backend_row.addWidget(QLabel("规划后端"))
@@ -541,9 +587,21 @@ class WaypointPanel(QWidget):
         self.backend_status_label.setObjectName("mutedLabel")
         self.backend_status_label.setWordWrap(True)
         backend_row.addWidget(self.backend_status_label, 1)
-        card.content_layout.addLayout(backend_row)
+        fields.addLayout(backend_row)
         self.strategy_combo.currentIndexChanged.connect(self._apply_strategy_constraints)
+        for combo in (self.strategy_combo, self.tracking_combo, self.reference_combo):
+            combo.currentTextChanged.connect(self._summarize_parameters)
+        self._summarize_parameters()
         return card
+
+    def _summarize_parameters(self) -> None:
+        """收起参数时仍显示实际选择及飞行锁。"""
+        labels = [combo.currentText() for combo in (
+            self.strategy_combo, self.reference_combo, self.tracking_combo
+        )]
+        if self._locked_configuration:
+            labels.append("已锁定")
+        set_text_if_changed(self.parameters_summary, "  ·  ".join(labels))
 
     def update_backend(
         self, backend: AvoidanceBackendSnapshot, *, can_switch: bool, switching: str | None,
@@ -654,7 +712,7 @@ class WaypointPanel(QWidget):
         control.setSingleStep(0.1)
         control.setProperty("compactValueInput", True)
         control.setSuffix(suffix.strip())
-        control.setToolTip(f"输入值单位：{suffix.strip()}")
+        control.setToolTip(f"输入值单位：{suffix.strip()}，范围 {minimum:g} 至 {maximum:g}")
         control.setProperty("baseToolTip", control.toolTip())
         control.setKeyboardTracking(False)
         control.setProperty("waypointCoordinate", True)
@@ -710,12 +768,16 @@ class WaypointPanel(QWidget):
         """缓存与主 GUI 实际位姿同一帧的原始 ENU 坐标和弧度偏航。"""
         set_text_if_changed(self.editor_card.title_label, f"航点任务 · {snapshot.navigation_frame}")
         pose = snapshot.task_pose
-        set_tooltip_if_changed(self.add_current_button, f"采集 {snapshot.navigation_frame} 坐标系当前位置")
         self._current_pose = (
             pose if snapshot.onboard_available and snapshot.connected
             and snapshot.local_position_valid and snapshot.navigation_ready
             and all(math.isfinite(v) for v in pose)
             else None
+        )
+        set_tooltip_if_changed(
+            self.add_current_button,
+            f"采集 {snapshot.navigation_frame} 坐标系当前位置" if self._current_pose
+            else "当前任务系位姿无效，请检查机载链路和定位",
         )
         self.add_current_button.setEnabled(
             self._editing_enabled and self._current_pose is not None
@@ -749,12 +811,13 @@ class WaypointPanel(QWidget):
         self.table.item(row, column).setText(
             f"{value:+.1f}" if column == 4 else f"{value:+.2f}"
         )
+        self.table.measure()
         self.status_label.setText(f"已修改本地航点 #{row + 1}，尚未上传。")
         self.waypoints_changed.emit(f"已修改航点 #{row + 1} 的 {('X', 'Y', 'Z', 'Yaw')[column - 1]}")
 
     def _waypoint_item_changed(self, item: QTableWidgetItem) -> None:
         """复选框变化只修改对应布尔字段；刷新与数值编辑不走此分支。"""
-        field = self._BOOLEAN_FIELDS.get(item.column())
+        field = BOOLEAN_FIELDS.get(item.column())
         if field is not None:
             self._edit_waypoint_attribute(
                 item.row(), field, item.checkState() == Qt.CheckState.Checked
@@ -770,23 +833,42 @@ class WaypointPanel(QWidget):
         self._waypoints[row] = waypoint._replace(**{field: value})
         if field == "calibration_tag_id":
             self.table.item(row, 7).setText(str(value))
-        self._refresh_row_style(row)
+            self.table.measure()
+        else:
+            column = next(key for key, name in BOOLEAN_FIELDS.items() if name == field)
+            with QSignalBlocker(self.table):
+                self.table.item(row, column).setCheckState(
+                    Qt.CheckState.Checked if value else Qt.CheckState.Unchecked
+                )
+        self.table.refresh_rules(self._waypoints)
+        self._sync_properties()
         self.status_label.setText(f"已修改本地航点 #{row + 1} 的属性，尚未上传。")
         self.waypoints_changed.emit(f"已修改航点 #{row + 1} 的 {field}")
 
-    def _refresh_row_style(self, row: int) -> None:
-        """用编号与属性列的颜色及文字提示区分航点类型，不改变坐标值。"""
-        waypoint = self._waypoints[row]
-        label, foreground, background = self._TYPE_STYLES[
-            (waypoint.is_inspection, waypoint.is_calibration)
-        ]
-        with QSignalBlocker(self.table):
-            for column in (0, 5, 6):
-                item = self.table.item(row, column)
-                item.setForeground(QColor(COLORS[foreground]))
-                item.setBackground(QColor(COLORS[background]))
-                item.setToolTip(label)
+    def _sync_properties(self) -> None:
+        """窄表用当前行下方的同一组字段编辑；切换布局只同步显示。"""
+        row = self.table.currentRow()
+        valid = 0 <= row < len(self._waypoints)
+        compact = self.table.compact
+        self.expand_button.setVisible(compact)
+        self.properties_row.setVisible(compact and valid)
+        self.properties_row.setEnabled(self._editing_enabled)
+        self.selected_detail.setVisible(not compact and valid)
+        if not valid:
+            return
+        point = self._waypoints[row]
+        self.selected_detail.setText(f"点 {row + 1}  ·  {self.table.item(row, 9).toolTip()}")
+        self.properties_label.setText(f"点 {row + 1}")
+        for name, check in self.property_checks.items():
+            check.setChecked(getattr(point, name))
+        if not self.property_tag.hasFocus():
+            self.property_tag.setText(str(point.calibration_tag_id))
 
+    def set_source(self, source: str) -> None:
+        """明确手动上传和导出的唯一对象。"""
+        self._source = source
+        lock = "可编辑" if self._editing_enabled else "只读"
+        self.source_label.setText(f"{source} · {len(self._waypoints)} 点 · {lock}")
 
     def _remove_selected(self) -> None:
         """删除当前选中行并保持邻近选择。"""
@@ -845,38 +927,15 @@ class WaypointPanel(QWidget):
 
     def _refresh_table(self, selected_row: int | None = None) -> None:
         """重建坐标、独立复选框和 Tag ID；阻断刷新信号，保留全部属性。"""
-        with QSignalBlocker(self.table):
-            self.table.setRowCount(len(self._waypoints))
-            for row, waypoint in enumerate(self._waypoints):
-                values = (
-                    str(row + 1),
-                    f"{waypoint.x:+.2f}",
-                    f"{waypoint.y:+.2f}",
-                    f"{waypoint.z:+.2f}",
-                    f"{math.degrees(waypoint.yaw):+.1f}",
-                    "", "", str(waypoint.calibration_tag_id), "",
-                )
-                for column, value in enumerate(values):
-                    item = QTableWidgetItem(value)
-                    if column == 0 or column in self._BOOLEAN_FIELDS:
-                        item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
-                    if column in self._BOOLEAN_FIELDS:
-                        item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-                        item.setCheckState(
-                            Qt.CheckState.Checked if getattr(waypoint, self._BOOLEAN_FIELDS[column])
-                            else Qt.CheckState.Unchecked
-                        )
-                    item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                    self.table.setItem(row, column, item)
-                self._refresh_row_style(row)
-        if selected_row is not None and 0 <= selected_row < self.table.rowCount():
-            self.table.selectRow(selected_row)
+        self.table.populate(self._waypoints, selected_row if selected_row is not None else -1)
         self._update_local_controls()
 
     def _update_local_controls(self) -> None:
         """按选择行、编辑锁和列表内容更新本地操作按钮。"""
         row = self.table.currentRow()
         valid = 0 <= row < len(self._waypoints)
+        self._sync_properties()
+        self.set_source(self._source)
         self.add_current_button.setEnabled(
             self._editing_enabled and self._current_pose is not None
         )
@@ -924,7 +983,8 @@ class WaypointPanel(QWidget):
         )
         for combo in method_combos:
             combo.setEnabled(state.waypoint_configuration)
-        self.table.setEnabled(state.waypoint_edit)
+        self.table.setEnabled(state.waypoint_edit or bool(self._waypoints))
+        self.table.set_editable(state.waypoint_edit)
         self.send_button.setEnabled(state.waypoint_send)
         if not state.waypoint_edit:
             edit_tip = (
@@ -999,7 +1059,10 @@ class WaypointPanel(QWidget):
                 combo.setCurrentIndex(combo.findData(value))
                 combo.blockSignals(blocked)
             self._apply_strategy_constraints()
+        self._summarize_parameters()
         details = []
+        if snapshot.armed and snapshot.flight_strategy not in tuple(WaypointFlightStrategy):
+            details.append(f"未知机载策略 {snapshot.flight_strategy}，请核对接口版本")
         if snapshot.calibration_active or snapshot.calibration_detail:
             phase = "校准中" if snapshot.calibration_active else "校准状态"
             job = f"（job: {snapshot.calibration_job_id}）" if snapshot.calibration_job_id else ""
