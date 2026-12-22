@@ -2,20 +2,28 @@
 
 from __future__ import annotations
 
+import math
+from dataclasses import replace
+
+import pytest
+from PySide6.QtCore import Qt
+from PySide6.QtTest import QTest
+
+from ground_station_core.config import LINE_FOLLOW_PROTOCOL
+from ground_station_core.models import CommandResult, FlightMode
+from ground_station_core.qt_ui.upstream_panel import (
+    RawFramePanel,
+    UpstreamCommunicationPanel,
+)
+from ground_station_core.upstream.journal import RawFrameJournal
+from ground_station_core.upstream.mapping import parse_command
 from tests.support.qt import (
     _application,
     _close_window,
+    _FakeUpstreamService,
     _operational_snapshot,
     _window,
 )
-import math
-import pytest
-from dataclasses import replace
-from PySide6.QtCore import Qt
-from PySide6.QtTest import QTest
-from ground_station_core.config import LINE_FOLLOW_PROTOCOL
-from ground_station_core.models import CommandResult, FlightMode
-from ground_station_core.upstream.mapping import parse_command
 
 
 def test_land_button_and_upstream_land_bypass_pending_and_workflow_locks() -> None:
@@ -546,3 +554,89 @@ def test_hidden_upstream_panel_pauses_ui_and_catches_up_without_disconnect() -> 
         assert not any(call[0] in {"disconnect", "stop"} for call in upstream.calls)
     finally:
         _close_window(window)
+
+
+def test_shared_raw_views_keep_filters_pause_gaps_and_clear_separate() -> None:
+    """两视图独立阅读，缓冲淘汰明确报缺，显式共享清空同步隐藏视图。"""
+    _application()
+    journal = RawFrameJournal(max_frames=2)
+    left = RawFramePanel(journal)
+    right = RawFramePanel(journal)
+    left.show()
+    right.show()
+    try:
+        raw = '  {"topic":"uav/A","data":{"id":"ABC", "commandNo":"02"}}  '
+        journal.append("RX", raw)
+        journal.append("TX", "非 JSON <值>\n原文")
+        left.poll()
+        right.poll()
+        left.direction.setCurrentIndex(left.direction.findData("RX"))
+        for field, needle in (("commandNo", "02"), ("id", "abc"), ("topic", "uav/A")):
+            left.field.setCurrentIndex(left.field.findData(field))
+            left.filter_input.setText(needle)
+            assert raw in left.raw_log.toPlainText()
+            assert "非 JSON" not in left.raw_log.toPlainText()
+        left.records.original_button.click()
+        assert left.records.original.toPlainText() == raw
+        assert "非 JSON <值>\n原文" in right.raw_log.toPlainText()
+        left.pause_button.click()
+        for index in range(4):
+            journal.append("RX", f"未读 {index}")
+        left.poll()
+        right.poll()
+        assert "未读 4" in left.counter.text()
+        assert "未读 3" not in left.raw_log.toPlainText()
+        assert "未读 3" in right.raw_log.toPlainText()
+        left.filter_input.clear()
+        assert raw in left.raw_log.toPlainText()
+        left.pause_button.click()
+        assert "缺失 2" in left.counter.text()
+        assert left.raw_log.toPlainText().count("未读 3") == 1
+        left.clear_display.click()
+        left.direction.setCurrentIndex(0)
+        assert left.raw_log.toPlainText() == ""
+        assert len(journal.snapshot()) == 2
+        assert "未读 3" in right.raw_log.toPlainText()
+        right.pause_button.click()
+        right.hide()
+        left.clear_raw_button.click()
+        assert not journal.snapshot()
+        assert right.raw_log.toPlainText() == ""
+        journal.append("TX", "重新开始")
+        right.show()
+        right.pause_button.click()
+        assert right.raw_log.toPlainText().count("重新开始") == 1
+    finally:
+        left.close()
+        right.close()
+
+
+def test_upstream_draft_does_not_override_active_identity_or_validation_error(monkeypatch) -> None:
+    """输入只改预览主题；轮询保留生效值和上次提交的错误。"""
+    _application()
+    service = _FakeUpstreamService()
+    panel = UpstreamCommunicationPanel(service)
+    panel.show()
+
+    def refuse(*_args):
+        raise ValueError("不可用地址")
+
+    monkeypatch.setattr(service, "connect", refuse)
+    try:
+        panel.client_no_input.setText("NEW")
+        panel.url_input.setText("error")
+        panel.connect_button.click()
+        panel._poll()
+        assert panel.active_client.text() == "UAV01001"
+        assert panel.active_command.text() == "drone/UAV01001/command"
+        assert panel.command_topic_label.text() == "drone/NEW/command"
+        assert panel.configuration_notice.isVisible()
+        assert "不可用地址" in panel.configuration_notice.text()
+        guide = panel.json_text.toPlainText()
+        assert "返回原点起飞高度" not in guide
+        assert "保留 photoNo" in guide
+        assert "pointPic" in guide and "videoPath" in guide
+        for mapping in service.command_mappings:
+            assert mapping.local_effect in guide
+    finally:
+        panel.close()

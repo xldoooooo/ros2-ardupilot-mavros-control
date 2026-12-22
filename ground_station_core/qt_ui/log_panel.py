@@ -1,28 +1,29 @@
-"""实时结构化日志查看器，支持按源端等级和文本筛选。"""
+"""实时结构化日志查看器，支持分级、精确来源、全文筛选和暂停阅读。"""
 
 from __future__ import annotations
 
-from collections import deque
 import time
+from collections import deque
+from typing import ClassVar
 
-from PySide6.QtCore import QObject, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QTextCharFormat, QTextCursor
+from PySide6.QtCore import QObject, QSignalBlocker, QTimer, Signal
+from PySide6.QtGui import QTextCharFormat
 from PySide6.QtWidgets import (
     QCheckBox,
+    QComboBox,
     QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
-    QPushButton,
-    QTextEdit,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
 
 from ..event_log import EventLog, LogEvent, LogLevel
-from .theme import COLORS
+from .journal_view import JournalView, compact_button, text_style
 from .log_history import SessionLogHistory
-
+from .theme import COLORS
 
 # 与原文本框容量一致；完整会话由后台归档保存供筛选。
 _HISTORY_CACHE_SIZE = 8000
@@ -36,17 +37,17 @@ _SEARCH_DELAY_MS = 100
 class _HistoryBridge(QObject):
     """只把后台历史查询的纯数据送回 Qt 线程。"""
 
-    completed = Signal(int, int, object, str)
+    completed = Signal(int, int, object, str, int)
 
 
 class LogPanel(QFrame):
     """增量读取共享日志缓冲；筛选只影响显示，不更改原始事件。"""
 
-    _LEVEL_COLORS = {
-        LogLevel.DEBUG: COLORS["muted"],
-        LogLevel.INFO: COLORS["text"],
-        LogLevel.WARN: COLORS["warning"],
-        LogLevel.ERROR: COLORS["danger"],
+    _LEVEL_COLORS: ClassVar = {
+        LogLevel.DEBUG: (COLORS["muted"], COLORS["background"]),
+        LogLevel.INFO: (COLORS["accent"], "#e8f3fa"),
+        LogLevel.WARN: (COLORS["warning"], COLORS["warning_soft"]),
+        LogLevel.ERROR: (COLORS["danger"], COLORS["danger_soft"]),
     }
 
     def __init__(self, event_log: EventLog, parent: QWidget | None = None) -> None:
@@ -74,37 +75,45 @@ class LogPanel(QFrame):
         self._search_timer.setSingleShot(True)
         self._search_timer.setInterval(_SEARCH_DELAY_MS)
         self._search_timer.timeout.connect(self._rebuild)
-        self._timestamp_format = self._format("#708090")
-        self._source_format = self._format("#355269")
-        self._message_formats = {
-            level: self._format(color) for level, color in self._LEVEL_COLORS.items()
-        }
+        self._timestamp_format = text_style(COLORS["muted"])
+        self._message_format = text_style(COLORS["text"])
+        self._source_formats: dict[str, QTextCharFormat] = {}
         self._level_formats = {
-            level: self._format(color, bold=True) for level, color in self._LEVEL_COLORS.items()
+            level: text_style(color, bold=True, background=bg)
+            for level, (color, bg) in self._LEVEL_COLORS.items()
         }
         self._last_sequence = 0
+        self._missing = 0
         self._hidden_before_sequence = 0
-        # 重建时强制跟随末尾，不受自动滚动开关影响。
-        self._force_scroll_on_append = False
+        # 暂停和隐藏只冻结阅读水位，归档和累计计数始终推进。
+        self._read_until = 0
+        self._paused_sequence: int | None = None
+        self._hits = 0
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(12, 10, 12, 10)
-        root.setSpacing(7)
+        root.setContentsMargins(9, 6, 9, 6)
+        root.setSpacing(4)
         toolbar = QHBoxLayout()
-        title = QLabel("实时日志")
-        title.setObjectName("cardTitle")
-        toolbar.addWidget(title)
-
+        toolbar.setSpacing(7)
         self.level_checks: dict[LogLevel, QCheckBox] = {}
         for level in LogLevel:
             checkbox = QCheckBox(level.label)
             checkbox.setObjectName(f"logLevel{level.label.title()}")
             checkbox.setChecked(level is not LogLevel.DEBUG)
             checkbox.setToolTip(f"独立显示或隐藏 {level.label} 日志")
+            checkbox.setStyleSheet(f"color: {self._LEVEL_COLORS[level][0]}; font-weight: 600;")
             checkbox.toggled.connect(self._rebuild)
             self.level_checks[level] = checkbox
             toolbar.addWidget(checkbox)
 
+        self.source_filter = QComboBox()
+        self.source_filter.setObjectName("logSourceFilter")
+        self.source_filter.setAccessibleName("精确日志来源")
+        self.source_filter.addItem("全部来源", "")
+        self.source_filter.setMinimumContentsLength(8)
+        self.source_filter.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.source_filter.currentIndexChanged.connect(self._rebuild)
+        toolbar.addWidget(self.source_filter)
         self.search_input = QLineEdit()
         self.search_input.setObjectName("logSearchInput")
         self.search_input.setProperty("compact", True)
@@ -112,29 +121,43 @@ class LogPanel(QFrame):
         self.search_input.setClearButtonEnabled(True)
         self.search_input.textChanged.connect(self._schedule_search)
         toolbar.addWidget(self.search_input, 1)
-
-        self.auto_scroll = QCheckBox("自动滚动")
-        self.auto_scroll.setObjectName("logAutoScroll")
-        self.auto_scroll.setChecked(True)
-        self.auto_scroll.setToolTip("关闭后保留当前阅读位置，新日志不再强制滚到底部")
-        toolbar.addWidget(self.auto_scroll)
-        self.counter_label = QLabel("D 0 · I 0 · W 0 · E 0")
-        self.counter_label.setObjectName("mutedLabel")
-        toolbar.addWidget(self.counter_label)
-        self.clear_button = QPushButton("清空显示")
+        self.pause_button = compact_button("暂停显示")
+        self.pause_button.setCheckable(True)
+        self.pause_button.toggled.connect(self._pause)
+        toolbar.addWidget(self.pause_button)
+        self.clear_button = compact_button("清空显示")
         self.clear_button.setObjectName("clearLogDisplayButton")
-        self.clear_button.setProperty("compact", True)
+        self.clear_button.setToolTip("只隐藏当前记录，保留累计计数、归档和日志文件")
         self.clear_button.clicked.connect(self.clear_display)
         toolbar.addWidget(self.clear_button)
         root.addLayout(toolbar)
 
-        self.viewer = QTextEdit()
-        self.viewer.setObjectName("logViewer")
-        self.viewer.setReadOnly(True)
-        self.viewer.setAcceptRichText(True)
-        self.viewer.setLineWrapMode(QTextEdit.LineWrapMode.NoWrap)
-        self.viewer.document().setMaximumBlockCount(_HISTORY_CACHE_SIZE)
-        root.addWidget(self.viewer, 1)
+        self.records = JournalView("logViewer", _HISTORY_CACHE_SIZE)
+        self.viewer = self.records.viewer
+        self.viewer.anchorClicked.connect(lambda url: self.source_filter.setCurrentIndex(int(url.path())))
+        root.addWidget(self.records, 1)
+
+        footer = QHBoxLayout()
+        self.hit_label = QLabel()
+        self.counter_label = QLabel()
+        self.counter_label.setObjectName("mutedLabel")
+        self.counter_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        footer.addWidget(self.hit_label)
+        footer.addWidget(self.counter_label, 1)
+        self.auto_scroll = QCheckBox("自动滚动")
+        self.auto_scroll.setObjectName("logAutoScroll")
+        self.auto_scroll.setChecked(True)
+        self.auto_scroll.setToolTip("关闭后保留当前阅读位置，新日志不再强制滚到底部")
+        footer.addWidget(self.auto_scroll)
+        self.alerts_button = compact_button("仅警告和错误")
+        self.alerts_button.clicked.connect(self._show_alerts)
+        self.reset_button = compact_button("重置筛选")
+        self.reset_button.clicked.connect(self._reset_filters)
+        footer.addWidget(self.alerts_button)
+        footer.addWidget(self.reset_button)
+        footer.addWidget(self.records.original_button)
+        root.addLayout(footer)
+        self._update_counts()
 
     @property
     def displayed_text(self) -> str:
@@ -142,41 +165,78 @@ class LogPanel(QFrame):
         return self.viewer.toPlainText()
 
     def poll(self) -> int:
-        """增量收集与归档日志；隐藏时只更新数据，不构造富文本。"""
+        """增量收集与归档日志；隐藏或暂停时只更新数据，不构造富文本。"""
+        if self._history.error:
+            self._warn_history(self._history.error)
         incoming = self._event_log.events_after(self._last_sequence)
         if not incoming:
             return 0
         self._events.extend(incoming)
         self._history.append(incoming)
+        self._missing += max(0, incoming[0].sequence - self._last_sequence - 1)
         self._last_sequence = incoming[-1].sequence
         for event in incoming:
             self._counts[event.level] += 1
+            if event.source not in self._source_formats:
+                style = text_style(COLORS["success"], background=COLORS["success_soft"])
+                style.setAnchor(True)
+                style.setAnchorHref(f"source:{self.source_filter.count()}")
+                style.setToolTip("点击只看该来源")
+                self._source_formats[event.source] = style
+                self.source_filter.addItem(event.source, event.source)
+        if (self._paused_sequence is None and self.isVisible()
+                and not self.window().isMinimized() and not self._search_timer.isActive()):
+            self._accept(incoming)
         self._update_counts()
-        if not self.isVisible() or self.window().isMinimized():
-            self._display_dirty = True
-            return len(incoming)
-        key = self._filter_key()
-        matching = (event for event in incoming if self._matches(event, key))
-        if self._loading_history:
-            self._query_tail.extend(matching)
-        elif not self._search_timer.isActive():
-            self._pending.extend(matching)
-            self._drain_pending()
         return len(incoming)
+
+    def _accept(self, events: tuple[LogEvent, ...]) -> None:
+        """合并增量结果；历史查询尚在运行时单独保存实时尾部。"""
+        self._read_until = events[-1].sequence
+        key = self._filter_key()
+        target = self._query_tail if self._loading_history else self._pending
+        for event in events:
+            if self._matches(event, key):
+                self._hits += 1
+                target.append(event)
+        if not self._loading_history:
+            self._drain_pending()
+
+    def _pause(self, checked: bool) -> None:
+        """按当前序号冻结显示，暂停后仍能对同一份快照筛选。"""
+        self._paused_sequence = self._last_sequence if checked else None
+        self.pause_button.setText("继续显示" if checked else "暂停显示")
+        if not checked:
+            self._catch_up()
+        self._update_counts()
+
+    def _catch_up(self) -> None:
+        """优先在原文档后补齐，保留手动滚动位置和选区。越过热缓存再查历史。"""
+        until = self._last_sequence if self._paused_sequence is None else self._paused_sequence
+        gap = until > self._read_until and self._events and self._read_until < self._events[0].sequence - 1
+        if self._display_dirty or gap:
+            self._rebuild()
+            return
+        missed = tuple(event for event in self._events if self._read_until < event.sequence <= until)
+        if missed:
+            self._accept(missed)
+            self._update_counts()
+        elif self._pending:
+            self._drain_pending()
 
     def clear_display(self) -> None:
         """隐藏已有记录，保留累计计数与可用归档，不影响源日志。"""
         self.poll()
         self._hidden_before_sequence = self._last_sequence
-        self._filter_generation += 1
-        self._loading_history = False
+        self._read_until = self._last_sequence
+        if self._paused_sequence is not None:
+            self._paused_sequence = self._last_sequence
+        self._cancel_render()
         self._search_timer.stop()
-        self._render_timer.stop()
-        self._pending.clear()
-        self._query_tail.clear()
-        self.viewer.clear()
+        self.records.clear()
         self._display_dirty = False
-        self._force_scroll_on_append = False
+        self._hits = 0
+        self._update_counts()
 
     def selected_levels(self) -> frozenset[LogLevel]:
         """返回当前独立勾选的日志等级集合。"""
@@ -184,142 +244,152 @@ class LogPanel(QFrame):
             level for level, checkbox in self.level_checks.items() if checkbox.isChecked()
         )
 
+    def _set_levels(self, lowest: LogLevel) -> None:
+        for level, checkbox in self.level_checks.items():
+            with QSignalBlocker(checkbox):
+                checkbox.setChecked(level >= lowest)
+        self._rebuild()
+
+    def _show_alerts(self) -> None:
+        self._set_levels(LogLevel.WARN)
+
+    def _reset_filters(self) -> None:
+        with QSignalBlocker(self.source_filter), QSignalBlocker(self.search_input):
+            self.source_filter.setCurrentIndex(0)
+            self.search_input.clear()
+        self._set_levels(LogLevel.INFO)
+
     def _filter_key(self) -> tuple:
         """每个批次只读取一次筛选控件，循环中只处理纯数据。"""
         return (self._hidden_before_sequence, self.selected_levels(),
-                self.search_input.text().strip().casefold())
+                self.search_input.text().strip().casefold(), self.source_filter.currentData())
 
     @staticmethod
     def _matches(event: LogEvent, key: tuple) -> bool:
-        """保留来源加消息的 Unicode 子串搜索和清空边界语义。"""
-        hidden, levels, needle = key
+        """与归档查询使用相同的精确来源和 Unicode 子串匹配。"""
+        hidden, levels, needle, source = key
         return (event.sequence > hidden and event.level in levels
+                and (not source or source == event.source)
                 and (not needle or needle in f"{event.source} {event.message}".casefold()))
-
-    @staticmethod
-    def _format(color: str, *, bold: bool = False) -> QTextCharFormat:
-        """缓存文字格式，避免逐条 HTML 解析或重复构造颜色。"""
-        format_ = QTextCharFormat()
-        format_.setForeground(QColor(color))
-        format_.setFontWeight(QFont.Weight.Bold if bold else QFont.Weight.Normal)
-        return format_
 
     def _drain_pending(self) -> None:
         """分批插入带格式的文本，每批仅排版和跟随滚动一次。"""
         self._render_timer.stop()
-        if not self._pending:
-            self._force_scroll_on_append = False
+        if not self._pending or not self.isVisible() or self.window().isMinimized():
             return
-        if not self.isVisible() or self.window().isMinimized():
-            self._pending.clear()
-            self._display_dirty = True
-            return
-        horizontal = self.viewer.horizontalScrollBar()
-        vertical = self.viewer.verticalScrollBar()
-        horizontal_position, vertical_position = horizontal.value(), vertical.value()
-        follow = self._force_scroll_on_append or self.auto_scroll.isChecked()
-        document = self.viewer.document()
-        cursor = QTextCursor(document)
-        cursor.movePosition(QTextCursor.MoveOperation.End)
         started = time.perf_counter()
-        # 保留增量布局；反复关闭/开启 layout 会使整份历史重新排版。
-        cursor.beginEditBlock()
-        try:
+        with self.records.batch(self.auto_scroll.isChecked()) as cursor:
             for _ in range(_RENDER_BATCH_SIZE):
                 if not self._pending:
                     break
                 event = self._pending.popleft()
-                if not document.isEmpty():
-                    cursor.insertBlock()
+                self.records.start_record(cursor, (
+                    f"[{event.timestamp.isoformat(timespec='milliseconds')}] "
+                    f"[{event.level.label}] [{event.source}] {event.message}"
+                ))
                 timestamp = event.timestamp.strftime("%H:%M:%S.%f")[:-3]
-                cursor.insertText(timestamp + " ", self._timestamp_format)
-                cursor.insertText(f"[{event.level.label:<5}] ", self._level_formats[event.level])
-                cursor.insertText(f"[{event.source}] ", self._source_format)
-                # HTML 的 <br> 对应同段落换行；保留一条事件一个 block 的容量语义。
-                cursor.insertText(event.message.replace("\n", "\u2028"), self._message_formats[event.level])
+                cursor.insertText(timestamp + "\t", self._timestamp_format)
+                cursor.insertText(f"  {event.level.label:<5}  ", self._level_formats[event.level])
+                cursor.insertText("\t", self._message_format)
+                cursor.insertText(f"  {self.records.display_text(event.source)}  ", self._source_formats[event.source])
+                cursor.insertText("\t" + self.records.display_text(event.message), self._message_format)
                 if time.perf_counter() - started >= _RENDER_BUDGET_SECONDS:
                     break
-        finally:
-            cursor.endEditBlock()
-        if follow:
-            self.viewer.setTextCursor(cursor)
-            self._scroll_to_latest()
-        else:
-            vertical.setValue(vertical_position)
-        horizontal.setValue(horizontal_position)
         if self._pending:
             self._render_timer.start(0)
-        else:
-            self._force_scroll_on_append = False
 
-    def _schedule_search(self, _text: str) -> None:
-        """合并连续输入并立即废弃旧查询及尚未绘制的旧结果。"""
+    def _cancel_render(self) -> None:
         self._filter_generation += 1
         self._loading_history = False
         self._pending.clear()
         self._query_tail.clear()
         self._render_timer.stop()
+
+    def _schedule_search(self, _text: str) -> None:
+        """合并连续输入并立即废弃旧查询及尚未绘制的旧结果。"""
+        self._cancel_render()
         self._search_timer.start()
 
     def _rebuild(self, _unused: object = None) -> None:
         """筛选当前会话；热缓存内直接匹配，更早历史交给后台归档。"""
         self._search_timer.stop()
-        self._filter_generation += 1
-        self._pending.clear()
-        self._query_tail.clear()
-        self._render_timer.stop()
-        self._loading_history = False
+        self._cancel_render()
         if not self.isVisible() or self.window().isMinimized():
             self._display_dirty = True
             return
         self._display_dirty = False
+        self._read_until = self._last_sequence if self._paused_sequence is None else self._paused_sequence
+        self._hits = 0
         key = self._filter_key()
         if sum(self._counts.values()) <= len(self._events):
-            self._replace_display(tuple(event for event in self._events if self._matches(event, key)))
+            self._replace_display(tuple(
+                event for event in self._events
+                if event.sequence <= self._read_until and self._matches(event, key)
+            ))
             return
         self._loading_history = True
+        self._update_counts()
         self._history.query(
-            self._filter_generation, self._last_sequence, *key, _HISTORY_CACHE_SIZE,
+            self._filter_generation, self._read_until, *key, _HISTORY_CACHE_SIZE,
             self._history_bridge.completed.emit,
         )
 
+    def _warn_history(self, error: str) -> None:
+        if error and error != self._history_error:
+            self._history_error = error
+            self._event_log.warn("ui", error)
+            self._update_counts()
+
     def _history_completed(
-        self, generation: int, sequence: int, events: object, error: str,
+        self, generation: int, sequence: int, events: object, error: str, total: int | None = None,
     ) -> None:
         """只接纳当前筛选结果，并补齐查询期间新到达的匹配日志。"""
         if generation != self._filter_generation:
             return
         self._loading_history = False
-        if error and error != self._history_error:
-            self._history_error = error
-            self._event_log.warn("ui", error)
+        self._warn_history(error)
         if events is None:
-            return
+            key = self._filter_key()
+            events = tuple(event for event in self._events
+                           if event.sequence <= sequence and self._matches(event, key))
+            total = len(events)
         tail = tuple(event for event in self._query_tail if event.sequence > sequence)
         self._query_tail.clear()
-        self._replace_display((*events, *tail))
+        self._replace_display((*events, *tail), total)
 
-    def _replace_display(self, events: tuple[LogEvent, ...]) -> None:
-        """替换筛选结果，随后分批排版且保持原有重建后贴底行为。"""
-        self.viewer.clear()
+    def _replace_display(self, events: tuple[LogEvent, ...], total: int | None = None) -> None:
+        """完整计数包含热缓存以外的命中和检索期间的实时尾部。"""
+        self._hits = len(events) if total is None else self._hits + total
+        self.records.clear()
         self._pending.extend(events)
-        self._force_scroll_on_append = True
+        self._update_counts()
         self._drain_pending()
 
-    def showEvent(self, event) -> None:  # noqa: N802
+    def showEvent(self, event) -> None:
         """恢复显示时补齐隐藏期间的日志，不重建已保持同步的文本。"""
         super().showEvent(event)
-        if self._display_dirty:
-            self._rebuild()
-
-    def _scroll_to_latest(self) -> None:
-        """只跟随最新垂直行，长消息不强制横向滚动。"""
-        vertical = self.viewer.verticalScrollBar()
-        vertical.setValue(vertical.maximum())
+        self._catch_up()
 
     def _update_counts(self) -> None:
-        """增量计数保留全部已收集事件，不再扫描整个会话历史。"""
-        self.counter_label.setText(
-            f"D {self._counts[LogLevel.DEBUG]} · I {self._counts[LogLevel.INFO]} · "
+        """分别标明筛选命中、未读和各级累计，归档异常直接显示。"""
+        summary = "检索中…" if self._loading_history else f"命中 {self._hits}"
+        if self._hits > _HISTORY_CACHE_SIZE:
+            summary += f" · 显示最近 {_HISTORY_CACHE_SIZE}"
+        if self._paused_sequence is not None:
+            summary += f" · 未读 {self._last_sequence - self._paused_sequence}"
+        if self._history_error:
+            summary += " · 归档异常"
+        if self._missing:
+            summary += f" · 漏收 {self._missing}"
+        if self._history_error or self._missing:
+            instructions = [self._history_error] if self._history_error else []
+            if self._missing:
+                instructions.append("源日志缓冲已淘汰部分记录，计数仅包含界面收到的事件。")
+            self.hit_label.setToolTip("\n".join(instructions))
+        self.hit_label.setText(summary)
+        counters = (
+            f"累计  D {self._counts[LogLevel.DEBUG]} · I {self._counts[LogLevel.INFO]} · "
             f"W {self._counts[LogLevel.WARN]} · E {self._counts[LogLevel.ERROR]}"
         )
+        self.counter_label.setText(counters)
+        self.counter_label.setToolTip(counters)

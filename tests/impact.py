@@ -116,6 +116,8 @@ RULES = {
     "ground_station_core/qt_ui/route_preview.py": ("waypoint-gui",),
     "ground_station_core/qt_ui/upstream_panel.py": ("ground-gui",),
     "ground_station_core/qt_ui/log_panel.py": ("ui",),
+    "ground_station_core/qt_ui/journal_view.py": ("ground-gui",),
+    "ground_station_core/qt_ui/raw_frame_panel.py": ("ground-gui",),
     "ground_station_core/qt_ui/log_history.py": ("ui",),
     "ground_station_core/qt_ui/cached_shadow.py": ("gui",),
     "ground_station_core/qt_ui/theme.py": ("gui",),

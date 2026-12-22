@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from datetime import datetime
 import queue
 import sqlite3
 import sys
 import tempfile
 import threading
+from collections.abc import Callable
+from datetime import datetime
 
 from ..event_log import LogEvent, LogLevel
 
@@ -21,6 +21,7 @@ class SessionLogHistory:
         self._requests: queue.SimpleQueue = queue.SimpleQueue()
         self._closed = False
         self._latest_generation = 0
+        self.error = ""
         self._thread = threading.Thread(
             target=self._run, name="gui-log-history", daemon=True,
         )
@@ -33,7 +34,7 @@ class SessionLogHistory:
 
     def query(
         self, generation: int, sequence: int, hidden_before: int,
-        levels: frozenset[LogLevel], needle: str, limit: int,
+        levels: frozenset[LogLevel], needle: str, source: str, limit: int,
         completed: Callable,
     ) -> None:
         """异步读取最后一页匹配历史，保留 Unicode casefold 搜索语义。"""
@@ -41,7 +42,7 @@ class SessionLogHistory:
             self._latest_generation = generation
             self._requests.put((
                 "query", generation, sequence, hidden_before,
-                levels, needle, limit, completed,
+                levels, needle, source, limit, completed,
             ))
 
     def close(self, _unused: object = None) -> None:
@@ -55,7 +56,6 @@ class SessionLogHistory:
         temporary = None
         connection = None
         fallback: list[LogEvent] = []
-        error = ""
         try:
             try:
                 temporary = tempfile.TemporaryDirectory(prefix="ground-station-log-")
@@ -68,8 +68,8 @@ class SessionLogHistory:
                     "timestamp TEXT, level INTEGER, source TEXT, message TEXT, search TEXT)"
                 )
             except (OSError, sqlite3.Error) as exc:
-                error = f"GUI 日志归档不可用，回退内存历史：{exc}"
-                print(error, file=sys.stderr)
+                self.error = f"GUI 日志归档不可用，回退内存历史：{exc}"
+                print(self.error, file=sys.stderr)
                 if connection is not None:
                     connection.close()
                 connection = None
@@ -107,36 +107,46 @@ class SessionLogHistory:
                         fallback.extend(event for event in events if event.sequence > last)
                         connection.close()
                         connection = None
-                        error = f"GUI 日志归档失败，回退内存历史：{exc}"
-                        print(error, file=sys.stderr)
+                        self.error = f"GUI 日志归档失败，回退内存历史：{exc}"
+                        print(self.error, file=sys.stderr)
                     continue
 
-                _, generation, sequence, hidden, levels, needle, limit, completed = request
+                _, generation, sequence, hidden, levels, needle, source, limit, completed = request
                 if generation != self._latest_generation:
                     continue
                 try:
                     if connection is None:
-                        events = tuple(event for event in fallback
-                                       if hidden < event.sequence <= sequence
-                                       and event.level in levels
-                                       and (not needle or needle in f"{event.source} {event.message}".casefold()))[-limit:]
+                        matches = [event for event in fallback
+                                   if hidden < event.sequence <= sequence
+                                   and event.level in levels
+                                   and (not source or source == event.source)
+                                   and (not needle or needle in f"{event.source} {event.message}".casefold())]
+                        total = len(matches)
+                        events = tuple(matches[-limit:])
                     elif not levels:
                         events = ()
+                        total = 0
                     else:
                         placeholders = ",".join("?" for _ in levels)
+                        where = (
+                            f"WHERE sequence>? AND sequence<=? AND level IN ({placeholders}) "
+                            "AND instr(search,?)>0 AND (?='' OR source=?)"
+                        )
+                        values = (hidden, sequence, *(int(level) for level in levels), needle, source, source)
+                        total = connection.execute(
+                            f"SELECT COUNT(*) FROM events {where}", values,
+                        ).fetchone()[0]
                         rows = connection.execute(
                             "SELECT sequence,timestamp,level,source,message FROM events "
-                            f"WHERE sequence>? AND sequence<=? AND level IN ({placeholders}) "
-                            "AND instr(search,?)>0 ORDER BY sequence DESC LIMIT ?",
-                            (hidden, sequence, *(int(level) for level in levels), needle, limit),
+                            f"{where} ORDER BY sequence DESC LIMIT ?", (*values, limit),
                         ).fetchall()
                         events = tuple(self._event(row) for row in reversed(rows))
-                    completed(generation, sequence, events, error)
+                    completed(generation, sequence, events, self.error, total)
                 except (RuntimeError, sqlite3.Error) as exc:
                     # Qt 接收组件可能已经销毁；工作线程仍须能收到关闭哨兵。
                     if isinstance(exc, sqlite3.Error):
                         try:
-                            completed(generation, sequence, None, f"GUI 日志查询失败：{exc}")
+                            completed(generation, sequence, None, f"GUI 日志查询失败，显示内存记录：{exc}", 0)
                         except RuntimeError:
                             pass
         finally:

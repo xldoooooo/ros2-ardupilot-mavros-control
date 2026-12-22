@@ -35,7 +35,9 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QSizePolicy,
     QSplitter,
+    QStackedWidget,
     QTextEdit,
     QVBoxLayout,
     QWidget,
@@ -87,6 +89,7 @@ from ..waypoint_io import (
 from .cached_shadow import CachedShadowEffect
 from .log_panel import LogPanel
 from .operations_panel import OperationsPanel
+from .raw_frame_panel import RawFramePanel, UpstreamStatusLabel
 from .route_workspace import RouteWorkspace
 from .state import derive_availability, takeoff_voltage_reason
 from .upstream_panel import UpstreamCommunicationPanel
@@ -447,8 +450,8 @@ class GroundStationWindow(QMainWindow):
         self.window_surface = surface
 
         root = QVBoxLayout(surface)
-        root.setContentsMargins(12, 6, 12, 6)
-        root.setSpacing(6)
+        root.setContentsMargins(12, 5, 12, 3)
+        root.setSpacing(4)
         self.operations = OperationsPanel()
 
         status_row = QHBoxLayout()
@@ -498,16 +501,57 @@ class GroundStationWindow(QMainWindow):
         self.manual_button = self.workspace.tabs.button(3)
 
         self.log_panel = LogPanel(self._events)
+        self.frame_panel = RawFramePanel(self._upstream.journal)
+        self.log_pages = QStackedWidget()
+        self.log_pages.addWidget(self.log_panel)
+        self.log_pages.addWidget(self.frame_panel)
+        self.log_pages.hide()
         self.main_splitter.addWidget(self.workspace)
-        self.main_splitter.addWidget(self.log_panel)
-        self.main_splitter.setStretchFactor(0, 8)
-        self.main_splitter.setStretchFactor(1, 2)
-        self.main_splitter.setSizes((670, 170))
+        self.main_splitter.addWidget(self.log_pages)
+        self.main_splitter.setStretchFactor(0, 1)
+        self.main_splitter.setStretchFactor(1, 0)
+        self.main_splitter.setSizes((620, 220))
         root.addWidget(self.main_splitter, 1)
 
-        self.statusBar().showMessage(
-            f"接口 {INTERFACE_VERSION} · ROS 客户端尚未启动"
-        )
+        footer = QHBoxLayout()
+        footer.setSpacing(3)
+        self.log_buttons = []
+        for index, title in enumerate(("事件日志", "上位机通讯日志")):
+            button = QPushButton(title)
+            button.setProperty("viewTab", True)
+            button.setProperty("compact", True)
+            button.setCheckable(True)
+            button.setAccessibleName(title)
+            button.clicked.connect(lambda _checked, page=index: self._select_log(page))
+            self.log_buttons.append(button)
+            footer.addWidget(button)
+        self.interface_label = QLabel()
+        self.interface_label.setObjectName("mutedLabel")
+        self.interface_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.interface_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.interface_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.interface_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        footer.addWidget(self.interface_label, 1)
+        self.ws_status = UpstreamStatusLabel(self._upstream)
+        footer.addWidget(self.ws_status)
+        root.addLayout(footer)
+        self._set_log_visible(False)
+
+    def _select_log(self, page: int) -> None:
+        """再次点击当前页折叠，两个视图保留各自的搜索、暂停和滚动位置。"""
+        visible = self.log_pages.isHidden() or self.log_pages.currentIndex() != page
+        self.log_pages.setCurrentIndex(page)
+        if self.show_log_action.isChecked() != visible:
+            self.show_log_action.setChecked(visible)
+        else:
+            self._set_log_visible(visible)
+
+    def _set_log_visible(self, visible: bool) -> None:
+        self.log_pages.setVisible(visible)
+        for index, button in enumerate(self.log_buttons):
+            selected = visible and self.log_pages.currentIndex() == index
+            button.setChecked(selected)
+            button.setText(button.accessibleName() + (" ▾" if selected else " ▸"))
 
     def _build_menu_bar(self) -> None:
         """构建设置/帮助菜单与右上角窗口控制条。"""
@@ -532,8 +576,7 @@ class GroundStationWindow(QMainWindow):
         self.show_log_action = QAction("显示实时日志", self)
         self.show_log_action.setCheckable(True)
         self.show_log_action.setChecked(False)
-        self.log_panel.hide()
-        self.show_log_action.toggled.connect(self.log_panel.setVisible)
+        self.show_log_action.toggled.connect(self._set_log_visible)
         self.settings_menu.addAction(self.show_log_action)
         reset_layout_action = QAction("恢复默认布局", self)
         reset_layout_action.triggered.connect(self._reset_layout)
@@ -650,9 +693,10 @@ class GroundStationWindow(QMainWindow):
     def _reset_layout(self) -> None:
         """恢复双栏与日志区域的默认比例并确保日志可见。"""
         self.workspace.reset_sizes()
-        self.main_splitter.setSizes((670, 170))
-        self.log_panel.show()
+        self.log_pages.setCurrentIndex(0)
         self.show_log_action.setChecked(True)
+        self._set_log_visible(True)
+        self.main_splitter.setSizes((620, 220))
 
     def _show_shortcut_help(self) -> None:
         """显示飞行键位及输入焦点安全规则。"""
@@ -2549,8 +2593,8 @@ class GroundStationWindow(QMainWindow):
         self.log_panel.poll()
         source_id = getattr(self._ros, "source_id", "--")
         status_message = f"接口 {INTERFACE_VERSION} · source_id={source_id}"
-        if self.statusBar().currentMessage() != status_message:
-            self.statusBar().showMessage(status_message)
+        set_text_if_changed(self.interface_label, status_message)
+        set_tooltip_if_changed(self.interface_label, status_message)
 
     def _consume_results(self) -> None:
         """增量显示可靠命令结果；日志等级已由 ROS 源端同步生成。"""

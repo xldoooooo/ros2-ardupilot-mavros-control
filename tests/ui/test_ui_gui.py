@@ -298,3 +298,31 @@ def test_activity_banner_animation_lifecycle_and_rendering() -> None:
         banner.close()
         banner.deleteLater()
         application.processEvents()
+
+
+def test_footer_shares_journal_and_keeps_event_filters_while_collapsed() -> None:
+    """底栏、独立窗口共用连接，打开、切页、恢复布局均不重置会话。"""
+    window, ros = _window(_operational_snapshot(armed=True))
+    try:
+        window._initialize_simulation()
+        window.log_buttons[0].click()
+        window.log_panel.search_input.setText("离线检查")
+        window.log_panel.pause_button.click()
+        window.log_buttons[1].click()
+        window._upstream.journal.append("RX", "接收样例")
+        window.frame_panel.poll()
+        assert window.frame_panel.isVisible()
+        assert "接收样例" in window.frame_panel.raw_log.toPlainText()
+        window.frame_panel.raw_search_input.setFocus()
+        QTest.keyClick(window.frame_panel.raw_search_input, Qt.Key.Key_W)
+        assert not ros.calls
+        window.log_buttons[1].click()
+        assert not window.show_log_action.isChecked()
+        window._reset_layout()
+        assert window.log_panel.isVisible() and not window.frame_panel.isVisible()
+        assert window.log_panel.pause_button.isChecked()
+        assert window.log_panel.search_input.text() == "离线检查"
+        assert window.operations.land_button.isVisible() and window.operations.land_button.isEnabled()
+        assert sum(name == "start" for name, _ in window._upstream.calls) == 1
+    finally:
+        _close_window(window)

@@ -155,3 +155,86 @@ def test_archive_storage_error_preserves_search_with_explicit_warning(monkeypatc
         assert "test storage unavailable" in capsys.readouterr().err
     finally:
         _dispose(panel)
+
+
+def test_source_tag_pause_and_archive_boundary(monkeypatch) -> None:
+    """点来源标签精确过滤，查询暂停快照时不能夹带新增事件。"""
+    from PySide6.QtCore import Qt
+
+    monkeypatch.setattr("ground_station_core.qt_ui.log_panel._HISTORY_CACHE_SIZE", 3)
+    _application()
+    events = EventLog()
+    panel = LogPanel(events)
+    panel.resize(900, 250)
+    panel.show()
+    assert QTest.qWaitForWindowExposed(panel)
+    try:
+        events.info("测试✈", "旧值 Straße")
+        events.warn("测试✈-2", "同名前缀 Straße")
+        events.error("测试✈", "告警 Straße")
+        panel.poll()
+        cursor = panel.viewer.document().find("测试✈")
+        assert not cursor.isNull()
+        cursor.setPosition(cursor.selectionStart() + 1)
+        QTest.mouseClick(
+            panel.viewer.viewport(), Qt.MouseButton.LeftButton,
+            pos=panel.viewer.cursorRect(cursor).center(),
+        )
+        assert panel.source_filter.currentData() == "测试✈"
+        assert "同名前缀" not in panel.displayed_text
+        assert "命中 2" in panel.hit_label.text()
+
+        panel.pause_button.click()
+        frozen = panel.displayed_text
+        for index in range(5):
+            events.warn("测试✈", f"新增 {index} Straße")
+            panel.poll()
+        assert panel.displayed_text == frozen
+        assert "未读 5" in panel.hit_label.text()
+        panel.search_input.setText("STRASSE")
+        panel._rebuild()
+        _wait_for(lambda: not panel._loading_history)
+        assert panel.displayed_text == frozen
+        panel.alerts_button.click()
+        _wait_for(lambda: not panel._loading_history)
+        assert panel.selected_levels() == {LogLevel.WARN, LogLevel.ERROR}
+        assert "告警" in panel.displayed_text
+        assert "同名前缀" not in panel.displayed_text
+        assert "旧值" not in panel.displayed_text
+        assert "新增" not in panel.displayed_text
+        panel.pause_button.click()
+        _wait_for(lambda: not panel._loading_history)
+        assert "命中 6" in panel.hit_label.text()
+        assert panel.viewer.document().blockCount() == 3
+        assert "新增 4" in panel.displayed_text
+        panel.clear_button.click()
+        panel.reset_button.click()
+        _wait_for(lambda: not panel._loading_history)
+        assert panel.displayed_text == ""
+        assert panel.source_filter.currentIndex() == 0
+        assert "W 6" in panel.counter_label.text()
+    finally:
+        _dispose(panel)
+
+
+def test_follow_does_not_extend_selection_or_replace_original() -> None:
+    """选区恰好在文末时也能读取独立原文，不把新行选进去。"""
+    _application()
+    events = EventLog()
+    panel = LogPanel(events)
+    panel.show()
+    try:
+        first = events.info("日志源", "<原始文字>\n第二行")
+        panel.poll()
+        panel.viewer.selectAll()
+        panel.records.original_button.click()
+        selected = panel.viewer.textCursor().selectedText()
+        original = panel.records.original.toPlainText()
+        assert f"[INFO] [{first.source}] {first.message}" in original
+        events.warn("另一来源", "新行")
+        panel.poll()
+        assert panel.viewer.textCursor().selectedText() == selected
+        assert panel.records.original.toPlainText() == original
+        assert "新行" in panel.displayed_text
+    finally:
+        _dispose(panel)
