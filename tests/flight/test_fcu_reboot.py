@@ -20,7 +20,7 @@ def test_reboot_requires_ground_and_boot_evidence_then_recovers(tmp_path):
     from geometry_msgs.msg import PoseStamped, TwistStamped
     from geographic_msgs.msg import GeoPointStamped
     from guided_interfaces.msg import ControlStatus, CommandResult, ControlHeartbeat
-    from guided_interfaces.srv import AcquireControl, FlightCommand
+    from guided_interfaces.srv import AcquireControl, FlightCommand, SetGpsOrigin
 
     root = Path(__file__).resolve().parents[2]
     executable = root / "install/onboard_control/lib/onboard_control/onboard_control_node"
@@ -40,6 +40,8 @@ def test_reboot_requires_ground_and_boot_evidence_then_recovers(tmp_path):
     publish_ground = True
     publish_params = True
     echo_origin = True
+    publish_odin = False
+    local_z = 0.0
     latest = []
     results = []
     commands = []
@@ -79,6 +81,8 @@ def test_reboot_requires_ground_and_boot_evidence_then_recovers(tmp_path):
     node.create_subscription(GeoPointStamped, "/reboot_test_mavros/global_position/set_gp_origin", origin, 10)
     lease = node.create_client(AcquireControl, "/reboot_test_onboard/acquire_control")
     flight = node.create_client(FlightCommand, "/reboot_test_onboard/flight_command")
+    set_origin = node.create_client(SetGpsOrigin, "/reboot_test_onboard/set_gps_origin")
+    odin = node.create_publisher(PoseStamped, "/extnav/pose_fcu", 10)
     def tick():
         nonlocal boot, sequence
         boot += 50_000_000
@@ -88,6 +92,9 @@ def test_reboot_requires_ground_and_boot_evidence_then_recovers(tmp_path):
         pubs["timesync_status"].publish(TimesyncStatus(remote_timestamp_ns=boot))
         pose = PoseStamped()
         pose.pose.orientation.w = 1.0
+        if publish_odin:
+            odin.publish(pose)
+        pose.pose.position.z = local_z
         pubs["local_position/pose"].publish(pose)
         pubs["local_position/velocity_local"].publish(TwistStamped())
         if publish_params:
@@ -129,7 +136,8 @@ def test_reboot_requires_ground_and_boot_evidence_then_recovers(tmp_path):
         return future.result()
     with (tmp_path / "onboard.log").open("w") as output:
         process = subprocess.Popen([str(executable), "--ros-args", "-p", "mavros_prefix:=/reboot_test_mavros",
-            "-p", "interface_prefix:=/reboot_test_onboard"], env=env, stdout=output, stderr=output)
+            "-p", "interface_prefix:=/reboot_test_onboard", "-p", "origin_height_tolerance_m:=0.05"],
+            env=env, stdout=output, stderr=output)
         try:
             until(lambda: latest and lease.service_is_ready() and flight.service_is_ready(), 20)
             req = request(AcquireControl)
@@ -142,8 +150,39 @@ def test_reboot_requires_ground_and_boot_evidence_then_recovers(tmp_path):
             saved.position.latitude = 30.0
             saved.position.longitude = 120.0
             saved.position.altitude = 40.0
-            pubs["global_position/gp_origin"].publish(saved)
+            # A cold connection may precede Odin and the FCU's switch from barometric height.
+            until(set_origin.service_is_ready)
+            req = request(SetGpsOrigin)
+            req.ttl_ms = 3000
+            req.origin = saved.position
+            future = set_origin.call_async(req)
+            until(future.done)
+            assert future.result().accepted
+            spin(0.7)
+            assert not origin_writes
+            local_z = -0.16
+            publish_odin = True
+            spin(0.8)
+            assert not origin_writes
+            local_z = 0.0
+            until(lambda: origin_writes)
+            # A matching echo alone must not confirm a bad post-write datum.
+            local_z = -0.16
+            spin(0.8)
+            assert not any(r.final and r.command == "set_gp_origin" for r in results)
+            local_z = 0.0
+            until(lambda: any(r.final and r.status == 1 and r.command == "set_gp_origin" for r in results))
+            local_z = -0.16
             spin(0.3)
+            req = request(FlightCommand)
+            req.ttl_ms = 3000
+            req.command = FlightCommand.Request.COMMAND_TAKEOFF
+            req.value = 1.0
+            future = flight.call_async(req)
+            until(future.done)
+            assert not future.result().accepted and "高度基准不一致" in future.result().message
+            local_z = 0.0
+            origin_writes.clear()
             for connected, armed, landed in [(False, False, 1), (True, True, 1), (True, False, 2)]:
                 state.connected, state.armed, ground.landed_state = connected, armed, landed
                 spin(0.3)
@@ -172,7 +211,11 @@ def test_reboot_requires_ground_and_boot_evidence_then_recovers(tmp_path):
             assert not future.result().accepted
             echo_origin = False
             publish_params = False
+            publish_odin = False
             boot = 1_000_000_000
+            spin(1.0)
+            assert not origin_writes
+            publish_odin = True
             until(lambda: origin_writes)
             spin(2.3)
             assert latest[-1].reboot_in_progress

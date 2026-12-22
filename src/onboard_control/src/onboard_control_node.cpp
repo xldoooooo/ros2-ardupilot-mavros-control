@@ -86,6 +86,7 @@ OnboardControlNode::OnboardControlNode(const rclcpp::NodeOptions & options)
   control_frequency_hz_ = declare_parameter<double>("control_frequency", 100.0);
   status_frequency_hz_ = declare_parameter<double>("status_frequency", 10.0);
   pose_timeout_seconds_ = declare_parameter<double>("pose_timeout_seconds", 0.5);
+  origin_height_tolerance_m_ = declare_parameter<double>("origin_height_tolerance_m", 0.0);
   state_timeout_seconds_ = declare_parameter<double>("state_timeout_seconds", 2.0);
   fcu_parameter_check_initial_delay_seconds_ =
     declare_parameter<double>("fcu_parameter_check_initial_delay_seconds", 2.0);
@@ -256,6 +257,7 @@ OnboardControlNode::OnboardControlNode(const rclcpp::NodeOptions & options)
 
   if (control_frequency_hz_ < 20.0 || control_frequency_hz_ > 400.0 ||
     status_frequency_hz_ <= 0.0 || pose_timeout_seconds_ <= 0.0 ||
+    !std::isfinite(origin_height_tolerance_m_) || origin_height_tolerance_m_ < 0.0 ||
     fcu_parameter_check_initial_delay_seconds_ < 0.1 ||
     fcu_parameter_check_initial_delay_seconds_ > 60.0 ||
     link_loss_land_timeout_seconds_ <= 0.0 ||
@@ -471,6 +473,7 @@ void OnboardControlNode::on_fcu_state(const mavros_msgs::msg::State::SharedPtr m
     battery_present_ = false;
     // 已知断线时不得用 MAVROS 上一条 FCU 会话的 transient 缓存确认请求。
     global_origin_observed_ = false;
+    height_agreement_since_ = SteadyTime{};
     if (was_connected && origin_confirmation_active_) {
       publish_result(
         origin_command_, guided_interfaces::msg::CommandResult::STATUS_FAILED, true,
@@ -613,6 +616,10 @@ void OnboardControlNode::on_global_origin(
 {
   std::lock_guard<std::recursive_mutex> execution_lock(execution_mutex_);
   std::lock_guard<std::recursive_mutex> lock(mutex_);
+  if (!global_origin_observed_ || !origins_match(last_global_origin_, message->position)) {
+    // Require new height evidence after the FCU changes its datum, not on duplicate echoes.
+    height_agreement_since_ = SteadyTime{};
+  }
   last_global_origin_ = message->position;
   if ((!reboot_active_ || (!reboot_sent_ && !reboot_observed_)) &&
     origins_match(message->position, message->position)) {
@@ -623,22 +630,6 @@ void OnboardControlNode::on_global_origin(
   // 节点启动时 transient 原点可能先于第一条 State 到达，此时暂存有效；
   // 若随后确认 FCU 断线，on_fcu_state 会清除。已知断线期间的旧缓存无效。
   global_origin_observed_ = fcu_connected_ || last_state_time_ == SteadyTime{};
-  if (!global_origin_observed_ || !origin_confirmation_active_ ||
-    !origins_match(requested_origin_, last_global_origin_))
-  {
-    return;
-  }
-
-  const CommandIdentity completed = origin_command_;
-  origin_confirmation_active_ = false;
-  std::ostringstream stream;
-  stream << "GPS 原点已由飞控回读确认 (lat=" << last_global_origin_.latitude
-         << ", lon=" << last_global_origin_.longitude
-         << ", alt=" << last_global_origin_.altitude << ")";
-  set_status_message(stream.str());
-  publish_result(
-    completed, guided_interfaces::msg::CommandResult::STATUS_SUCCEEDED, true,
-    stream.str());
 }
 
 bool OnboardControlNode::validate_envelope_fields(
@@ -967,6 +958,10 @@ void OnboardControlNode::on_flight_command(
       break;
     case FlightCommand::Request::COMMAND_TAKEOFF:
       command.name = "takeoff";
+      if (!ground_origin_ready(reason)) {
+        response->message = "拒绝起飞：" + reason;
+        return;
+      }
       if (!navigation_ready(SteadyClock::now(), reason)) {
         response->message = "拒绝起飞：" + reason;
         return;
@@ -1141,6 +1136,10 @@ void OnboardControlNode::on_execute_waypoints(
     response->message = "尚未确认 GUID_OPTIONS=8，拒绝航点姿态/推力控制";
     return;
   }
+  if ((!armed_ || on_ground_) && !ground_origin_ready(reason)) {
+    response->message = "拒绝航点任务：" + reason;
+    return;
+  }
   if (request->waypoints.empty() || request->waypoints.size() > kMaximumWaypoints) {
     response->message = "航点数量必须在 1 到 256 之间";
     return;
@@ -1250,7 +1249,7 @@ void OnboardControlNode::on_set_gps_origin(
   const CommandIdentity command{
     request->source_id, request->sequence, "set_gp_origin"};
   if (fcu_connected_ && global_origin_observed_ &&
-    origins_match(origin, last_global_origin_))
+    origins_match(origin, last_global_origin_) && (armed_ || ground_origin_ready(reason)))
   {
     // MAVROS 的 gp_origin 是 transient-local 的已应用状态。ArduPilot 在原点
     // 未变化时不会保证再次广播；已有匹配回读应作为幂等成功，而非伪造超时。
@@ -1271,13 +1270,29 @@ void OnboardControlNode::on_set_gps_origin(
     return;
   }
 
-  geographic_msgs::msg::GeoPointStamped message;
-  message.header.frame_id = "map";
-  message.position = origin;
   origin_command_ = command;
   requested_origin_ = origin;
   origin_confirmation_active_ = true;
   origin_confirmation_started_ = SteadyClock::now();
+  origin_sent_ = false;
+  if (origin_height_tolerance_m_ > 0.0) {
+    response->message = "等待落地、Odin 与飞控本地高度稳定后设置原点";
+    publish_result(command, guided_interfaces::msg::CommandResult::STATUS_RUNNING, false,
+      response->message);
+  } else {
+    publish_requested_origin();
+    response->message = status_message_;
+  }
+  response->accepted = true;
+}
+
+void OnboardControlNode::publish_requested_origin()
+{
+  const auto & origin = requested_origin_;
+  geographic_msgs::msg::GeoPointStamped message;
+  message.header.frame_id = "map";
+  message.position = origin;
+  origin_sent_ = true;
   for (int attempt = 0; attempt < 5; ++attempt) {
     message.header.stamp = get_clock()->now();
     origin_publisher_->publish(message);
@@ -1294,8 +1309,6 @@ void OnboardControlNode::on_set_gps_origin(
   publish_result(
     origin_command_, guided_interfaces::msg::CommandResult::STATUS_RUNNING, false,
     stream.str());
-  response->accepted = true;
-  response->message = stream.str();
 }
 
 /** Resolve a task Z without introducing any horizontal takeoff displacement. */
@@ -1745,6 +1758,10 @@ void OnboardControlNode::ensure_armed(
   }
   if (armed_) {
     on_ready();
+    return;
+  }
+  if (!ground_origin_ready(navigation_reason)) {
+    fail_active_task("拒绝解锁：" + navigation_reason, false);
     return;
   }
   if (!arming_client_->service_is_ready()) {
@@ -2576,8 +2593,8 @@ void OnboardControlNode::status_tick()
   std::unique_lock<std::recursive_mutex> lock(mutex_);
   const SteadyTime now = SteadyClock::now();
   record_slow_operation("status_graph", graph_started, graph_finished);
+  origin_tick(now);
   reboot_tick(now);
-  check_origin_confirmation_timeout(now);
   request_priority_parameters(now);
   if (fcu_connected_ && !fcu_parameter_pull_requested_ &&
     fcu_parameter_pull_client_->service_is_ready())
@@ -2799,20 +2816,83 @@ void OnboardControlNode::publish_waypoint_capture(
     message.photo_no.c_str());
 }
 
-void OnboardControlNode::check_origin_confirmation_timeout(const SteadyTime & now)
+/** With GPS off, FCU local position is available once EKF3 is aiding from external nav. */
+bool OnboardControlNode::origin_height_ready(SteadyTime now, std::string & reason)
 {
-  if (!origin_confirmation_active_ || origin_confirmation_started_ == SteadyTime{} ||
-    std::chrono::duration<double>(now - origin_confirmation_started_).count() <=
-    kOriginConfirmationTimeoutSeconds)
+  if (origin_height_tolerance_m_ == 0.0) {return true;}
+  const auto oldest = std::min(last_pose_time_, calibration_pose_time_);
+  const double external_z = calibration_external_pose_.pose.position.z;
+  if (!fcu_connected_ || !pose_valid_ || oldest == SteadyTime{} || !std::isfinite(external_z) ||
+    std::chrono::duration<double>(now - oldest).count() > pose_timeout_seconds_)
   {
+    height_agreement_since_ = SteadyTime{};
+    reason = "等待 Odin 与飞控本地定位更新";
+    return false;
+  }
+  if (std::abs(vehicle_.position.z() - external_z) > origin_height_tolerance_m_) {
+    height_agreement_since_ = SteadyTime{};
+    std::ostringstream stream;
+    stream << "高度基准不一致，飞控 Z=" << vehicle_.position.z()
+           << " m，Odin Z=" << external_z << " m";
+    reason = stream.str();
+    return false;
+  }
+  // Both streams must advance over a full freshness window. One cached pair cannot qualify.
+  if (height_agreement_since_ == SteadyTime{}) {height_agreement_since_ = now;}
+  if (std::chrono::duration<double>(oldest - height_agreement_since_).count() < pose_timeout_seconds_)
+  {
+    reason = "等待飞控与 Odin 高度持续一致";
+    return false;
+  }
+  return true;
+}
+
+bool OnboardControlNode::ground_origin_ready(std::string & reason)
+{
+  if (origin_height_tolerance_m_ == 0.0) {return true;}
+  if (!global_origin_observed_ || origin_confirmation_active_) {
+    reason = "等待飞控原点回读和高度确认";
+    return false;
+  }
+  return origin_height_ready(SteadyClock::now(), reason);
+}
+
+/** Defer the one-way origin write without blocking telemetry or lease heartbeats. */
+void OnboardControlNode::origin_tick(SteadyTime now)
+{
+  std::string reason;
+  const bool guarded = origin_height_tolerance_m_ > 0.0;
+  if (!origin_confirmation_active_) {
+    if (guarded && !armed_) {origin_height_ready(now, reason);}
     return;
   }
-  const CommandIdentity timed_out = origin_command_;
+  const bool expired = std::chrono::duration<double>(now - origin_confirmation_started_).count() >
+    kOriginConfirmationTimeoutSeconds;
+  const bool matched = global_origin_observed_ && origins_match(requested_origin_, last_global_origin_);
+  if (guarded && (!has_control_locked(origin_command_.source) || armed_ || reboot_active_)) {
+    reason = "原点确认取消，控制权或飞控状态已变化";
+  } else if (guarded && !fresh_on_ground(now)) {
+    if (!expired) {return;}
+    reason = "原点确认超时，缺少未解锁落地状态";
+  } else if (!origin_height_ready(now, reason)) {
+    if (!expired) {return;}
+    reason = "原点确认超时，" + reason;
+  } else if (matched) {
+    origin_confirmation_active_ = false;
+    const std::string success = guarded ? "GPS 原点已由飞控回读确认，定位高度检查通过" :
+      "GPS 原点已由飞控回读确认";
+    set_status_message(success);
+    publish_result(origin_command_, guided_interfaces::msg::CommandResult::STATUS_SUCCEEDED, true, success);
+    return;
+  } else if (!expired) {
+    if (!origin_sent_) {publish_requested_origin();}
+    return;
+  } else {
+    reason = "GPS 原点等待飞控回读确认超时";
+  }
   origin_confirmation_active_ = false;
-  const std::string failure = "GPS 原点请求已发布，但未收到飞控回读确认";
-  publish_result(
-    timed_out, guided_interfaces::msg::CommandResult::STATUS_FAILED, true, failure);
-  set_status_message(failure, StatusLogLevel::kWarn);
+  publish_result(origin_command_, guided_interfaces::msg::CommandResult::STATUS_FAILED, true, reason);
+  set_status_message(reason, StatusLogLevel::kWarn);
 }
 
 void OnboardControlNode::set_status_message(

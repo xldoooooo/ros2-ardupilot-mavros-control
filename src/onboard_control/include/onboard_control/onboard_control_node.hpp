@@ -235,7 +235,10 @@ private:
   void apply_thrust_mode_parameters(const std::vector<rclcpp::Parameter> & parameters);
   void request_priority_parameters(SteadyTime now);
   void on_fcu_parameter(const mavros_msgs::msg::ParamEvent & message);
-  void check_origin_confirmation_timeout(const SteadyTime & now);
+  void origin_tick(SteadyTime now);
+  void publish_requested_origin();
+  bool origin_height_ready(SteadyTime now, std::string & reason);
+  bool ground_origin_ready(std::string & reason);
 
   // Onboard task, safety and output helpers.
   void update_waypoint_start(const SteadyTime & now);
@@ -620,6 +623,9 @@ private:
   geographic_msgs::msg::GeoPoint last_global_origin_;
   bool global_origin_observed_{false};
   bool origin_confirmation_active_{false};
+  bool origin_sent_{false};
+  double origin_height_tolerance_m_{0.0};  // Opt in only on aircraft using external height.
+  SteadyTime height_agreement_since_{};
   geographic_msgs::msg::GeoPoint requested_origin_;
   CommandIdentity origin_command_;
   SteadyTime origin_confirmation_started_{};

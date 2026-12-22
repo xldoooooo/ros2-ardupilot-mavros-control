@@ -158,6 +158,7 @@ void OnboardControlNode::observe_fcu_clock(const mavros_msgs::msg::TimesyncStatu
   message_rate_index_ = 0;
   last_automatic_message_rate_attempt_ = SteadyTime{};
   global_origin_observed_ = false;
+  height_agreement_since_ = SteadyTime{};
   on_ground_ = false;
   pose_valid_ = false;
   velocity_valid_ = false;
@@ -193,6 +194,12 @@ void OnboardControlNode::reboot_tick(const SteadyTime now)
     return;
   }
   if (!fresh_on_ground(now)) {return;}
+  std::string height_reason;
+  if (!origin_height_ready(now, height_reason)) {
+    reboot_ready_since_ = SteadyTime{};
+    set_status_message("飞控重启恢复中，" + height_reason);
+    return;
+  }
   if (!global_origin_observed_ &&
     (last_reboot_origin_query_ == SteadyTime{} || now - last_reboot_origin_query_ > std::chrono::seconds(2)))
   {
