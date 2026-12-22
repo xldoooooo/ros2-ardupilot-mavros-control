@@ -48,12 +48,19 @@ struct Input
   bool raw_valid{};
 };
 
+/** Last straight run independently confirmed over actual travel, in raw coordinates. */
+struct Anchor
+{
+  Vec2 point, direction;
+};
+
 /** A physical line, never a previous control correction or a corrected-world point. */
 struct Geometry
 {
   Vec2 point{Vec2::Zero()}, direction{Vec2::UnitX()}, observed_at{Vec2::Zero()};
   double position_quality{}, direction_quality{}, span{}, sigma_rad{};
   std::int64_t stamp_ns{};
+  std::optional<Anchor> anchor{};
 };
 
 /** One bounded observation outcome. Missing geometry is distinct from an absent frame. */
@@ -91,7 +98,7 @@ public:
 
 private:
   void invalidate();
-  void shape(double desired, double dt, bool step);
+  void shape(double desired, double feedforward, double dt, bool step);
   std::optional<Geometry> history_;
   std::string session_;
   std::uint64_t task_{}, segment_{}, generation_{}, revision_{};
@@ -99,7 +106,7 @@ private:
   Eigen::Vector3d last_raw_{Eigen::Vector3d::Zero()};
   Vec2 start_{Vec2::Zero()}, axis_{Vec2::Zero()}, travel_from_{Vec2::Zero()};
   Eigen::Quaterniond last_attitude_{Eigen::Quaterniond::Identity()};
-  double shift_{}, speed_{}, acceleration_{}, travel_{};
+  double shift_{}, speed_{}, acceleration_{}, travel_{}, cruise_{};
   bool known_{}, valid_raw_{}, ending_{}, reversing_{};
   std::string reason_;
 };

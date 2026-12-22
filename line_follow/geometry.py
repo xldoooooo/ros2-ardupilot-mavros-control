@@ -30,6 +30,10 @@ _WEAK_SIGMA = 0.09  # Radians, for short fragments without reliable heading.
 _SIGMA_FLOOR = 0.006  # Retain uncertainty even on a long, perfectly straight fit.
 _BIN_M = 0.075  # One vote per short stretch, independent of time spent hovering.
 _MAX_BINS = 64
+_LEARN_DISTANCE = 1.2  # Actual FCU progress, not the length visible in a single image.
+_LEARN_SLOPE = 0.12  # Metres per metre. Includes a 5 degree heading error (0.0875).
+_LEARN_SPEED = 0.13  # m/s, no faster than the reference servo.
+_MAX_VOTES = 40  # Enough for twice the learning distance at 7.5 cm spacing.
 _MAX_POINTS = 8 * 24  # Detector's bounded candidate count and samples per stripe.
 _ZERO = np.zeros(3)
 
@@ -162,6 +166,43 @@ def _fit(points: np.ndarray) -> tuple[np.ndarray, float, float]:
     return center, float(slope), spread
 
 
+def _vote(route: _Route, frame: _Frame, current: _Measurement, votes: tuple) -> tuple:
+    """Compare measured tape positions at the aircraft station, never servo outputs."""
+    station, _ = route.axes @ (frame.observed_at - route.start)
+    x, y = route.axes @ (current.center - route.start)
+    dx, dy = route.axes @ current.axis
+    lateral = y + (station - x) * dy / dx
+    # Keep acquisition and last confirmation separate. Slow flight may take
+    # longer than a confirmation window to traverse one spatial bin.
+    vote = (station, lateral, frame.stamp_ns, frame.stamp_ns)
+    if votes:
+        s, offset, stamp, seen = votes[-1]
+        if (frame.stamp_ns - seen > _CONFIRM_NS or station < s - _BIN_M or
+                abs(lateral - offset) > 2 * _TAPE + _LEARN_SLOPE * abs(station - s)):
+            return (vote,)
+        if station - s < _BIN_M:
+            return (*votes[:-1], (s, offset, stamp, frame.stamp_ns))
+    return (*votes[-(_MAX_VOTES - 1):], vote)
+
+
+def _straight(route: _Route, votes: tuple, distance: float) -> dict | None:
+    """Promote only sustained, slow, straight motion confirmed at distinct stations."""
+    if len(votes) < 5 or votes[-1][0] - votes[0][0] < distance:
+        return None
+    data = np.asarray(votes)
+    center, slope, scatter = _fit(data[:, :2])
+    elapsed = (votes[-1][2] - votes[0][2]) * 1e-9
+    change = slope * (votes[-1][0] - votes[0][0])
+    if (scatter > _TAPE / 2 or abs(slope) > _LEARN_SLOPE or
+            abs(change) > elapsed * _LEARN_SPEED):
+        return None
+    station = votes[-1][0]
+    lateral = center[1] + slope * (station - center[0])
+    point = route.start + np.array((station, lateral)) @ route.axes
+    direction = (route.axes[0] + slope * route.axes[1]) / math.hypot(1, slope)
+    return {"point": point.tolist(), "direction": direction.tolist()}
+
+
 class Estimator:
     """Project at capture time and return only new verified raw geometry proposals."""
 
@@ -198,6 +239,7 @@ class Estimator:
         self._track = Track()
         self._bins: dict[int, np.ndarray] = {}
         self._candidate: _Measurement | None = None
+        self._votes = self._alternate = ()
         self._confirm = True
         self._pending.clear()
         if seed:
@@ -215,6 +257,7 @@ class Estimator:
             # A map waypoint may be retargeted without an extnav revision. Raw bins
             # stay fixed; only express them on the new segment when fitting.
             self._endpoints = endpoints
+            self._votes = self._alternate = ()  # Station coordinates changed.
             self._route = _Route.from_state(state) if state["known"] and state["session"] else None
         if epoch != self._epoch:
             self._epoch = epoch
@@ -230,7 +273,7 @@ class Estimator:
             # the one adopted by C++, never the last frame just because it was processed.
             stamp = seed["stamp_ns"] if seed else 0
             if stamp in self._pending:
-                self._history, self._bins, self._track = self._pending[stamp]
+                self._commit(self._pending[stamp])
                 self._pending = {k: v for k, v in self._pending.items() if k > stamp}
             elif stamp != (self._history["stamp_ns"] if self._history else 0):
                 self._restore(seed)
@@ -285,7 +328,7 @@ class Estimator:
             sigma = max(_SIGMA_FLOOR, g["sigma_rad"]) if g["direction_quality"] >= 0.5 else _WEAK_SIGMA
             if abs(slope) > _MAX_SLOPE or travel * sigma >= 0.16:
                 self._restore(None)
-            else:
+            elif not self._alternate:
                 axis = (axis + slope * route.axes[1]) / math.hypot(1, slope)
                 normal = _left(axis)
                 point = focus + normal * (normal @ (g["point"] - focus))
@@ -342,26 +385,39 @@ class Estimator:
         span = float(np.ptp(points[:, 0]))
         if abs(slope) > _MAX_SLOPE or span < _TAPE:
             raise ValueError("观测方向不符或线段过短")
-        if scatter > _TAPE or abs(center[1]) > 0.45:
+        anchor = self._history.get("anchor") if self._history else None
+        if scatter > _TAPE or (not anchor and abs(center[1]) > 0.45):
             raise ValueError("观测不共线或偏离航段")
         axis = (route.axes[0] + slope * route.axes[1]) / math.hypot(1, slope)
         point = route.start + center @ route.axes
         _, _, width = frame.project(point, axis)
         if not 0.55 * width - 1 <= detection.width_px <= 1.6 * width + 1:
             raise ValueError("观测宽度不符")
-        if self._history:
-            g = self._history
-            ds, dy = center - route.axes @ (g["point"] - route.start)
-            sigma = g["sigma_rad"] if g["direction_quality"] >= 0.5 else _WEAK_SIGMA
-            if abs(dy - route.slope(g) * ds) > 2.5 * _TAPE + 2 * abs(ds) * sigma:
-                raise ValueError("观测偏离可信延长线")
         return _Measurement(frame.stamp_ns, raw, point, axis, span, float(detection.quality))
 
-    def _estimate(self, frame: _Frame, current: _Measurement) -> tuple[dict, dict]:
+    def _conflict(self, current: _Measurement) -> bool:
+        """A sequence of small local innovations must not walk away from a proven line."""
+        g = self._history
+        if not g:
+            return False
+        anchor = g.get("anchor")
+        if anchor:
+            delta = current.center - anchor["point"]
+            direction = np.asarray(anchor["direction"])
+            error = abs(_left(direction) @ delta)
+            if error > 0.45:
+                raise ValueError("观测偏离已确认直线")
+            if error > 2.5 * _TAPE + 2 * _SIGMA_FLOOR * abs(direction @ delta):
+                return True
+        ds, dy = self._route.axes @ (current.center - g["point"])
+        sigma = g["sigma_rad"] if g["direction_quality"] >= 0.5 else _WEAK_SIGMA
+        return abs(dy - self._route.slope(g) * ds) > 2.5 * _TAPE + 2 * abs(ds) * sigma
+
+    def _estimate(self, frame: _Frame, current: _Measurement, replace: bool) -> tuple[dict, dict]:
         """Pool distinct physical stations and keep weak direction out of the reference."""
         route = self._route
-        bins = self._bins.copy()
-        heading_known = self._history and self._history["direction_quality"] >= 0.5
+        bins = {} if replace else self._bins.copy()
+        heading_known = not replace and self._history and self._history["direction_quality"] >= 0.5
         for measurement in (self._candidate, current):
             if measurement is None:
                 continue
@@ -385,7 +441,7 @@ class Estimator:
             slope = route.slope(self._history)
             span = self._history["span"]
             sigma = self._history["sigma_rad"]
-        elif self._prior and self._prior["direction_quality"] >= 0.5:
+        elif not replace and self._prior and self._prior["direction_quality"] >= 0.5:
             # A new epoch supplies no old support endpoints. Blend the independently
             # observed heading, never invent a second position at the end of its span.
             prior_sigma = max(_SIGMA_FLOOR, self._prior["sigma_rad"])
@@ -405,7 +461,8 @@ class Estimator:
         tangent = (route.axes[0] + slope * route.axes[1]) / math.hypot(1, slope)
         point = route.start + np.array((station, lateral)) @ route.axes
         # Two consistent detections are required before accepting even a short fragment.
-        previous = self._candidate.quality if self._candidate else self._history["position_quality"]
+        previous = current.quality if replace else (
+            self._candidate.quality if self._candidate else self._history["position_quality"])
         geometry = {
             "point": point.tolist(), "direction": tangent.tolist(),
             "observed_at": frame.observed_at.tolist(), "stamp_ns": int(frame.stamp_ns),
@@ -413,6 +470,13 @@ class Estimator:
             "direction_quality": quality, "span": span, "sigma_rad": sigma,
         }
         return geometry, bins
+
+    def _commit(self, proposal: tuple) -> None:
+        """Commit both short and sustained evidence only when the controller adopts it."""
+        self._history, self._bins, self._track, self._votes, replace = proposal
+        if replace:
+            self._prior = None
+            self._alternate = ()
 
     def update(self, detection: Detection) -> tuple[dict | None, str]:
         """Consume one predicted frame. Never reissue an old estimate for a missing line."""
@@ -428,24 +492,56 @@ class Estimator:
             if not 0.45 <= detection.quality <= 1 or not detection.width_px > 0:
                 raise ValueError("观测质量无效")
             current = self._measure(frame, detection)
-            if self._confirm or not self._history or frame.stamp_ns - self._history["stamp_ns"] > _CONFIRM_NS:
+            independent = (not detection.assisted and current.quality >= .75 and
+                           current.span >= _MIN_SPAN)
+            replace = self._conflict(current)
+            anchor = self._history.get("anchor") if self._history else None
+            if replace:
+                # Drop ROI bias during the challenge. A short competitor must not
+                # replace an established line, even if the latter is occluded.
+                self._candidate = None
+                self._confirm = True
+                self._alternate = _vote(self._route, frame, current, self._alternate) if independent else ()
+                distance = 2 * _LEARN_DISTANCE if anchor else _MIN_SPAN
+                if not _straight(self._route, self._alternate, distance):
+                    return None, "观测偏离可信延长线"
+                if anchor:
+                    s, offset = self._alternate[-1][:2]
+                    x, y = self._route.axes @ (self._history["point"] - self._route.start)
+                    prior = abs(y + self._route.slope(self._history) * (s - x))
+                    # After a switch we cold-start inside the ordinary acquisition gate.
+                    if abs(offset) + 2 * _TAPE >= prior or abs(offset) > .45:
+                        return None, "保留已确认直线"
+                anchor = None
+            elif self._confirm or not self._history or frame.stamp_ns - self._history["stamp_ns"] > _CONFIRM_NS:
+                self._alternate = ()
                 if self._candidate is None or not current.matches(self._candidate):
                     self._candidate = current
                     return None, "等待连续观测确认"
             else:
                 self._candidate = None
-            geometry, bins = self._estimate(frame, current)
+            geometry, bins = self._estimate(frame, current, replace)
+            # Challenge frames qualify a switch but never count as adopted evidence.
+            votes = () if replace else self._votes
+            if independent:
+                votes = _vote(self._route, frame, current, votes)
+                if votes[-1][2] == frame.stamp_ns:
+                    anchor = _straight(self._route, votes, _LEARN_DISTANCE) or anchor
+            if anchor:
+                geometry["anchor"] = anchor
         except ValueError as error:
             self._candidate = None
+            self._alternate = ()
             self._confirm = True
             return None, str(error)
         self._candidate = None
         self._confirm = False
-        track = self._track.observe(detection)
+        track = (Track() if replace else self._track).observe(detection)
+        proposal = geometry, bins, track, votes, replace
         if self.require_ack:
-            self._pending[frame.stamp_ns] = geometry, bins, track
+            self._pending[frame.stamp_ns] = proposal
             if len(self._pending) > 8:
                 del self._pending[next(iter(self._pending))]
         else:
-            self._history, self._bins, self._track = geometry, bins, track
-        return geometry, "观测有效"
+            self._commit(proposal)
+        return geometry, "重新确认直线" if replace else "观测有效"

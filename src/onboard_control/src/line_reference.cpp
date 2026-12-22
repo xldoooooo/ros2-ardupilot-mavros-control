@@ -16,7 +16,8 @@ constexpr double kMinimumPositionQuality = 0.5;
 constexpr double kTapeWidth = 0.015;  // Measured width, also used by the estimator.
 constexpr double kMaxAngle = 25. * 3.141592653589793 / 180.;
 // Leave margin for the axis servo to brake. These limits apply to the addition, not the generator.
-constexpr double kMaxShift = 0.22;  // Target limit. Keep 2 cm of braking margin up to 0.24 m.
+constexpr double kMaxShift = 0.22;  // Unconfirmed correction around the last verified station.
+constexpr double kMaxTotal = 1.30;  // Hard target envelope for a 13 m leg at up to about 5.65 deg.
 constexpr double kMaxSpeed = 0.13;  // Target, below the 0.15 m/s envelope even during slew.
 constexpr double kProfileAcceleration = 0.12;  // Leave headroom during longitudinal acceleration.
 constexpr double kStepAcceleration = 0.18;  // A static step goal has no feedforward acceleration.
@@ -42,6 +43,15 @@ bool plausible(const Geometry & g, const Input & in, const Vec2 & axis)
     !(std::abs(in.basis.direction(g.direction).dot(axis)) >= std::cos(kMaxAngle)))
   {
     return false;
+  }
+  if (g.anchor) {
+    const auto & a = *g.anchor;
+    if (!a.point.allFinite() || !a.direction.allFinite() ||
+      !(std::abs(a.direction.norm() - 1.) < 1.e-3) ||
+      !(std::abs((g.point - a.point).dot(left(a.direction))) <= .45))
+    {
+      return false;
+    }
   }
   // Reject impossible camera locations or an unrelated, remote parallel stripe.
   return (g.observed_at - in.raw.head<2>()).norm() <= 0.55 &&
@@ -107,7 +117,7 @@ void Reference::prepare(Input & in)
     reversing_ = history_.has_value() && axis_.dot(axis) < 0.;
     task_ = in.task;
     segment_ = in.segment;
-    shift_ = speed_ = acceleration_ = 0.;
+    shift_ = speed_ = acceleration_ = cruise_ = 0.;
     ending_ = false;
   }
   start_ = in.start;
@@ -128,7 +138,7 @@ void Reference::prepare(Input & in)
 }
 
 /** Limit p/v/a and slew acceleration, including reacquisition, reversals and fallback. */
-void Reference::shape(double desired, double dt, bool step)
+void Reference::shape(double desired, double feedforward, double dt, bool step)
 {
   dt = std::clamp(dt, 0., .03);
   // While accelerating toward the target, reserve the displacement needed to
@@ -136,13 +146,16 @@ void Reference::shape(double desired, double dt, bool step)
   double error = desired - shift_;
   if (error * acceleration_ > 0.) {
     const double t = std::abs(acceleration_) / kMaxJerk;
-    error -= t * (speed_ + acceleration_ * t / 3.);
+    error -= t * (speed_ - feedforward + acceleration_ * t / 3.);
   }
   // If raw continuity was lost, unwind the now-invalid addition promptly within
   // the same hard envelope as a step target. Ordinary camera gaps keep history.
   const double maximum = step || !valid_raw_ || !history_ ? kStepAcceleration : kProfileAcceleration;
-  const double limit = std::min(kMaxSpeed, std::sqrt(1.45 * maximum * std::abs(error)));
-  const double target_speed = std::clamp(2.4 * error, -limit, limit);
+  const double limit = std::sqrt(1.45 * maximum * std::abs(error));
+  // Brake relative to the moving intersection. On return the tape can be
+  // approaching us at 9 cm/s while the lateral servo is still closing at 13.
+  const double closing = std::clamp(2.4 * error, -limit, limit);
+  const double target_speed = std::clamp(feedforward + closing, -kMaxSpeed, kMaxSpeed);
   double target_a = std::clamp(8. * (target_speed - speed_), -maximum, maximum);
   // Keep full braking authority when a short observation replaces stronger evidence.
   if (history_ && (history_->span < kMinimumSpan || history_->direction_quality < .5) &&
@@ -194,7 +207,8 @@ Adjustment Reference::apply(
   }
   out.reason = known_ ? reason_ : "等待连续 raw 与有效 extnav 基准";
   const Vec2 normal = left(axis_);
-  double desired = 0.;
+  cruise_ = std::max(cruise_, std::abs(reference.velocity.head<2>().dot(axis_)));
+  double desired = 0., feedforward = 0.;
   if (known_ && history_) {
     const auto & g = *history_;
     const Vec2 anchor = in.basis.point(g.point);
@@ -245,11 +259,33 @@ Adjustment Reference::apply(
       if (reversing_ && !step) {
         entry = std::min(entry, smoothstep(out.station / kTaperLength));
       }
-      desired = entry * taper * weight * gain * std::clamp(out.residual, -kMaxShift, kMaxShift);
+      double limit = kMaxShift;
+      if (g.anchor) {
+        // Reproject on every revision and reversal. Only confirmed displacement on
+        // this side of the original route may expand the temporary envelope.
+        const double offset = normal.dot(in.basis.point(g.anchor->point) - start_);
+        if (offset * out.residual > 0.) {
+          // Reserve time to unwind the excess before the ordinary arrival taper.
+          // Retain peak along-track speed through braking so the cap never reopens.
+          const double seconds = std::max(0., remaining - stop - kTaperLength) /
+            std::max(step ? 1. : kMaxSpeed, cruise_);
+          limit = std::min(kMaxTotal, kMaxShift + std::min(std::abs(offset), kMaxSpeed * seconds));
+          if (!step && std::abs(out.residual) < limit &&
+            std::abs(slope * axis_.dot(nominal - anchor)) < .16)
+          {
+            // Keep the original small-offset servo. Outside its envelope blend
+            // in the measured line velocity only while the target is moving.
+            const double blend = smoothstep((std::abs(offset) - kMaxShift) / kMaxShift);
+            feedforward = blend * entry * taper * weight * gain *
+              std::clamp(slope * reference.velocity.head<2>().dot(axis_), -kMaxSpeed, kMaxSpeed);
+          }
+        }
+      }
+      desired = entry * taper * weight * gain * std::clamp(out.residual, -limit, limit);
       out.usable = true;
     }
   }
-  shape(desired, dt, step);
+  shape(desired, feedforward, dt, step);
   out.position = shift_;
   out.velocity = speed_;
   out.acceleration = acceleration_;

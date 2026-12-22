@@ -1,0 +1,32 @@
+# Direct line-vs-line comparison between builds. Field cases need visual_simulation/local/field.
+defaults: {mode: sitl, camera: refresh, scene: broken, seed: 42}
+cases:
+  - {name: plus, replace: {lines: [[0,13]]}, experiment: {strategy: line, odin: {bias: [0,0,5]}}}
+  - {name: minus, replace: {lines: [[0,13]]}, experiment: {strategy: line, odin: {bias: [0,0,-5]}}}
+  - {name: small, replace: {lines: [[0,13]]}, experiment: {strategy: line, odin: {bias: [0,0.20,0]}}}
+  - {name: gap, replace: {lines: [[0,8.5],[9.2,11.1]]}, experiment: {strategy: line, odin: {bias: [0,0,5]}}}
+  - name: wrong
+    experiment: {strategy: line}
+    replace:
+      lines: [[1.25, 13]]
+      occluders:
+        - {points: [[0,0.1425],[0.85,0.1425],[0.85,0.1575],[0,0.1575]], color: [20,20,20]}
+  - name: locked
+    experiment: {strategy: line}
+    replace:
+      lines: [[3.4, 13]]
+      occluders:
+        - {points: [[0,0.1425],[3,0.1425],[3,0.1575],[0,0.1575]], color: [20,20,20]}
+  - {name: empty, replace: {lines: []}, experiment: {strategy: line, odin: {bias: [0,0.20,0]}}}
+  - {name: broken, experiment: {strategy: line, odin: {bias: [0,0.20,0]}}}
+  - name: field-angle
+    scene: field
+    replace:
+      waypoints:
+        - {x: 0, y: 0, z: 1.0, yaw_deg: 0}
+        - {x: 13, y: 0, z: 1.0, yaw_deg: 0}
+        - {x: 0, y: 0, z: 1.0, yaw_deg: 0}
+    experiment: {strategy: line, odin: {bias: [0,0,5.65]}, video: {fps: 15, rectify: false}}
+  - name: tag-rebase
+    scene: field
+    experiment: {strategy: line, correction: multi, odin: {bias: [0,0,5]}}

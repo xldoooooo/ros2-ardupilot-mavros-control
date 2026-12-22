@@ -1,5 +1,6 @@
 // Deterministic, camera-free tests of the production line consumer and its physical invariants.
 #include <gtest/gtest.h>
+#include <algorithm>
 #include <cmath>
 #include <limits>
 
@@ -173,6 +174,87 @@ TEST_F(LineTest, ReacquisitionAndRepeatedReversalsLeaveBrakingMargin)
     ASSERT_LE(std::abs(last.acceleration - out.acceleration), .00801);
     last = out;
   }
+}
+
+TEST_F(LineTest, SustainedFiveDegreeLineReturnsToOriginalGoalAndRejoinsOnTheSameSide)
+{
+  const double angle = 5. * std::acos(-1.) / 180.;
+  const double slope = std::tan(angle);
+  in.goal = {13., 0.};
+  line = Reference{};
+  for (int leg = 0; leg < 2; ++leg) {
+    const double sign = leg ? -1. : 1.;
+    Adjustment last;
+    double peak = 0.;
+    for (int i = 0; i < 2000; ++i) {
+      // Trapezoid with a 1 m/s cruise and 0.5 m/s² braking, then a five second hold.
+      const double t = i * .01, left = std::max(0., 15. - t);
+      const double distance = t < 2. ? .25 * t * t : (left < 2. ? 13. - .25 * left * left : t - 1.);
+      const double x = in.start.x() + sign * distance;
+      in.raw = {x, sign * last.position, 1.};
+      line.prepare(in);
+      // The stripe disappears as the original turn point leaves the camera footprint.
+      std::optional<Observation> obs;
+      if (x < 10.5 && i % 10 == 0) {
+        obs = observation(x * slope, angle);
+        if (leg || x > 1.2) {
+          obs->geometry->anchor = Anchor{obs->geometry->point, obs->geometry->direction};
+        }
+      }
+      ref.position = {x, 0., 1.};
+      ref.velocity = {sign * std::min({1., .5 * t, .5 * left}), 0., 0.};
+      ref.acceleration.setZero();
+      const auto a = line.apply(in, obs, in.raw.head<2>(), false, .3, .01, ref);
+      ASSERT_LE(std::abs(a.velocity), .15001);
+      ASSERT_LE(std::abs(a.acceleration), .12001);
+      ASSERT_LE(std::abs(a.acceleration - last.acceleration), .00801);
+      ASSERT_NEAR(ref.position.x(), x, 1.e-10);
+      ASSERT_GE(ref.position.y(), -.002);
+      if (x >= 5. && x <= 7.) {
+        ASSERT_NEAR(ref.position.y(), x * slope, .035);
+      }
+      if (left == 0.) {
+        ASSERT_LE(ref.position.y(), .24);
+      }
+      peak = std::max(peak, ref.position.y());
+      last = a;
+      in.now_ns += kTick;
+      in.raw_ns += kTick;
+    }
+    // Both legs reach the line at 7 m. The return should brake before it
+    // overshoots the incoming line, so its peak can be below the outbound one.
+    EXPECT_GT(peak, 7. * slope - .015);
+    EXPECT_LT(peak, 9. * slope);
+    EXPECT_TRUE(last.neutral);
+    EXPECT_EQ(ref.position.head<2>(), in.goal);
+    std::swap(in.start, in.goal);
+    ++in.segment;
+  }
+}
+
+TEST_F(LineTest, VerifiedOffsetIsRawAndBoundedAcrossTagRevisionAndReset)
+{
+  in.goal = {30., 0.};
+  in.raw.y() = 1.5;
+  line = Reference{};
+  line.prepare(in);
+  auto obs = observation(1.5);
+  obs.geometry->anchor = Anchor{obs.geometry->point, obs.geometry->direction};
+  ASSERT_TRUE(update(obs).accepted);
+  for (int i = 0; i < 1500; ++i) {
+    ASSERT_LE(std::abs(update().position), 1.32);
+  }
+  EXPECT_NEAR(ref.position.y(), 1.30, .001);
+  in.basis.corrected = true;
+  in.basis.translation.y() = -1.5;
+  ++in.basis.revision;
+  for (int i = 0; i < 1500; ++i) {
+    ASSERT_NEAR(update().residual, 0., 1.e-10);
+  }
+  EXPECT_TRUE(update().neutral);
+  in.basis.session = "new";
+  EXPECT_TRUE(update().neutral);
+  EXPECT_FALSE(line.history());
 }
 
 TEST_F(LineTest, RebasedHoverApproachIsNotAnotherLineOffset)

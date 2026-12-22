@@ -30,14 +30,93 @@ def state(t, **values):
     } | values
 
 
-def observe(estimator, t, *, u=330., slope=0., length=600., width=15., **values):
+def observe(estimator, t, *, u=330., slope=0., length=600., width=15., assisted=False, **values):
     """Draw a symmetric segment in original pixels for a level FCU."""
     estimator.push(state(t, **values))
     hints = estimator.predict(t, SHAPE)
     a = length / 2
     segment = (u + a * slope, 500 + a, u - a * slope, 500 - a)
-    g, reason = estimator.update(Detection(t, True, .85, "observed", (segment,), width))
+    g, reason = estimator.update(Detection(t, True, .85, "observed", (segment,), width,
+                                          assisted=assisted))
     return hints, g, reason
+
+
+@pytest.mark.parametrize("angle", [-5., 5.])
+def test_actual_travel_unlocks_continuous_correction_and_survives_reversal(angle):
+    estimator = Estimator(K, np.zeros(5), MOUNT, require_ack=True)
+    slope = math.tan(math.radians(angle))
+    seed = None
+    for i in range(161):
+        x = .075 * i
+        _, g, reason = observe(estimator, T0 + i * DT, u=500. - 100. * slope, slope=slope,
+                               raw=[x, x * slope, 1.025], goal=[13., 0.], seed=seed)
+        if i:
+            assert g, reason
+            seed = g
+            if x < 1.2:
+                assert "anchor" not in g
+    assert seed["point"][1] == pytest.approx(12.1 * slope)
+    assert seed["anchor"]["point"][1] == pytest.approx(12. * slope, abs=.015)
+    for i in (161, 162):
+        _, g, reason = observe(estimator, T0 + i * DT, u=500. - 100. * slope, slope=slope,
+                               raw=[12., 12. * slope, 1.025], start=[13., 0.], goal=[0., 0.],
+                               seed=seed, segment=3, generation=8)
+    assert g["anchor"] == seed["anchor"]
+    assert g["direction"][0] < 0.
+
+
+@pytest.mark.parametrize("mode", ["hover", "assisted", "short", "steep", "fast", "unacknowledged"])
+def test_only_slow_independent_spatial_evidence_can_expand_the_envelope(mode):
+    estimator = Estimator(K, np.zeros(5), MOUNT, require_ack=True)
+    seed = None
+    slope = .16 if mode == "steep" else .09
+    for i in range(32):
+        x = 0. if mode == "hover" else .08 * i
+        t = T0 + i * (DT // 2 if mode == "fast" else DT)
+        _, g, _ = observe(estimator, t, u=500. - 100. * slope, slope=slope, seed=seed,
+                          raw=[x, x * slope, 1.025], assisted=mode == "assisted",
+                          length=100. if mode == "short" else 600.)
+        if g:
+            assert "anchor" not in g
+            if mode != "unacknowledged":
+                seed = g
+    assert g
+
+
+def test_slow_travel_accumulates_but_a_camera_gap_does_not_supply_progress():
+    estimator = Estimator(K, np.zeros(5), MOUNT)
+    for i in range(150):
+        _, g, _ = observe(estimator, T0 + i * DT, raw=[i * .01, 0., 1.025])
+    assert "anchor" in g  # More than 350 ms per bin, with fresh independent observations.
+    old = g["anchor"]
+    for i in range(2):
+        _, g, _ = observe(estimator, T0 + (200 + i) * DT, raw=[3., 0., 1.025])
+    assert g["anchor"] == old
+
+
+@pytest.mark.parametrize("initial", [10, 40])
+def test_independent_main_line_recovers_after_wrong_initial_lock(initial):
+    """A lone sustained challenger can displace a false lock. A short one cannot."""
+    estimator = Estimator(K, np.zeros(5), MOUNT)
+    switched = False
+    for i in range(initial + 55):
+        _, g, reason = observe(estimator, T0 + i * DT, raw=[.08 * i, 0., 1.025],
+                               u=350. if i < initial else 500.)
+        if i == initial - 1:
+            assert g["point"][1] == pytest.approx(.15)
+            assert ("anchor" in g) == (initial == 40)
+        if initial <= i < initial + 5:
+            assert g is None
+        if reason == "重新确认直线":
+            switched = True
+            assert "anchor" not in g
+            assert g["point"][1] == pytest.approx(0.)
+    assert switched and "anchor" in g
+    assert g["point"][1] == pytest.approx(0.)
+    # Return of the distractor must not pull the now-established main line away.
+    for j in range(1, 35):
+        _, g, _ = observe(estimator, T0 + (i + j) * DT, raw=[.08 * (i + j), 0., 1.025], u=350.)
+        assert g is None
 
 
 def test_real_detector_split_stripe_and_raw_geometry_serialization():

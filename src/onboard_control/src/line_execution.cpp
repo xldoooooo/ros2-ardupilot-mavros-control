@@ -171,6 +171,10 @@ void OnboardControlNode::flush_line_events(const std::vector<LineEvent> & events
       row["stamp_ns"] = h.stamp_ns;
       row["span_m"] = h.span;
       row["qualities"] = {h.position_quality, h.direction_quality};
+      if (h.anchor) {
+        row["raw_anchor"] = {h.anchor->point.x(), h.anchor->point.y()};
+        row["raw_anchor_direction"] = {h.anchor->direction.x(), h.anchor->direction.y()};
+      }
     }
     std::fprintf(diagnostic_log_.get(), "[LINE_FOLLOW] %s\n",
       row.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace).c_str());

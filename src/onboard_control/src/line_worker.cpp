@@ -43,6 +43,10 @@ std::string encode(const Input & in, const std::optional<Geometry> & seed)
       {"observed_at", xy(seed->observed_at)}, {"position_quality", seed->position_quality},
       {"direction_quality", seed->direction_quality}, {"span", seed->span},
       {"sigma_rad", seed->sigma_rad}, {"stamp_ns", seed->stamp_ns}};
+    if (seed->anchor) {
+      payload["seed"]["anchor"] = {{"point", xy(seed->anchor->point)},
+        {"direction", xy(seed->anchor->direction)}};
+    }
   }
   return payload.dump();
 }
@@ -58,6 +62,10 @@ Observation decode(const Json & body)
     result.geometry = Geometry{point(g.at("point")), point(g.at("direction")),
       point(g.at("observed_at")), g.at("position_quality"), g.at("direction_quality"),
       g.at("span"), g.at("sigma_rad"), g.at("stamp_ns")};
+    if (g.contains("anchor")) {
+      const auto & anchor = g.at("anchor");
+      result.geometry->anchor = Anchor{point(anchor.at("point")), point(anchor.at("direction"))};
+    }
   }
   return result;
 }
