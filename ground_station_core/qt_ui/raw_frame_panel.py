@@ -53,7 +53,7 @@ def _signals_for(journal: RawFrameJournal) -> _JournalSignals:
 
 
 class UpstreamStatusLabel(QLabel):
-    """底栏只显示实际 WS 状态和最后观察到的收发时间。"""
+    """底栏显示 WS 连接状态，悬停可查最近收发时间与端点。"""
 
     def __init__(self, service: UpstreamCommunicationService) -> None:
         super().__init__()
@@ -88,11 +88,11 @@ class UpstreamStatusLabel(QLabel):
         client_no = self.fontMetrics().elidedText(
             state.client_no, Qt.TextElideMode.ElideMiddle, 160,
         )
-        text = (f"{dot}  WS {state.state}    {client_no}     "
-                f"RX {self._times.get('RX', '—')}    TX {self._times.get('TX', '—')}")
+        text = f"{dot}  WS {state.state}" + (f"  ·  {client_no}" if state.connected else "")
         set_text_if_changed(self, text)
         set_tooltip_if_changed(self, (
             f"{state.client_no} · {state.url}\n{state.detail}\n"
+            f"RX {self._times.get('RX', '—')}    TX {self._times.get('TX', '—')}\n"
             "时间为本次地面站会话最近收发，含此前连接。发送不等于业务确认。"
         ))
 

@@ -252,7 +252,7 @@ class GroundStationWindow(QMainWindow):
         self.setWindowIcon(QIcon(str(ICON_PATH)))
         self.setObjectName("groundStationWindow")
         self._configure_window_chrome()
-        self.resize(1600, 920)
+        self.resize(1600, 1020)
         self.setMinimumSize(820, 440)
         self._build_ui()
         if "origin" in self._startup_preferences:
@@ -519,7 +519,13 @@ class GroundStationWindow(QMainWindow):
             "Wi-Fi 按钮仅检测通讯，不向飞机发送控制命令。"
         )
         details.insertWidget(1, help_icon)
-        details.addStretch()
+        self.interface_label = QLabel()
+        self.interface_label.setObjectName("mutedLabel")
+        self.interface_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.interface_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.interface_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.interface_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        details.addWidget(self.interface_label, 1)
         self.operations.engineering_panel.layout().insertLayout(0, details)
         root.addWidget(self.operations)
 
@@ -528,7 +534,7 @@ class GroundStationWindow(QMainWindow):
         self.main_splitter.setChildrenCollapsible(False)
         self.main_splitter.splitterMoved.connect(self._remember_log_size)
         self.waypoints = WaypointPanel()
-        self.workspace = RouteWorkspace(self.waypoints, self.operations.manual_panel)
+        self.workspace = RouteWorkspace(self.waypoints, self.operations.manual_panel, self.operations.manual_card)
         self.workspace_splitter = self.workspace.splitter
         self.preview = self.workspace.preview
         self.manual_button = self.workspace.tabs.button(3)
@@ -581,13 +587,7 @@ class GroundStationWindow(QMainWindow):
             button.clicked.connect(lambda _checked, page=index: self._select_log(page))
             self.log_buttons.append(button)
             footer.addWidget(button)
-        self.interface_label = QLabel()
-        self.interface_label.setObjectName("mutedLabel")
-        self.interface_label.setTextFormat(Qt.TextFormat.PlainText)
-        self.interface_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self.interface_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        self.interface_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        footer.addWidget(self.interface_label, 1)
+        footer.addStretch()
         self.ws_status = UpstreamStatusLabel(self._upstream)
         footer.addWidget(self.ws_status)
         root.addLayout(footer)
@@ -2817,7 +2817,9 @@ class GroundStationWindow(QMainWindow):
                         )
                     elif not result.success:
                         self.waypoints.fail_progress(result.message)
-                self.waypoints.set_result(result.message, running=running)
+                self.waypoints.set_result(
+                    result.message, running=running, completed=result.final and result.success,
+                )
 
     def _consume_video_results(self) -> None:
         """把独立视频状态与截图事件投影到上位机，不参与飞行按钮门控。"""

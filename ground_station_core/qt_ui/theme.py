@@ -162,20 +162,6 @@ QPushButton[viewTab="true"]:hover, QPushButton#parametersButton:hover {{
     background: #e4f1fb;
     border-color: #adc9de;
 }}
-QTableWidget#waypointTable {{
-    border: none;
-    selection-background-color: #e3f1fc;
-    selection-color: #074d7e;
-}}
-QTableWidget#waypointTable::item {{
-    border-bottom: 1px solid #dbe5ee;
-}}
-QTableWidget#waypointTable QHeaderView::section {{
-    background: white;
-    color: {COLORS['muted']};
-    border: none;
-    border-bottom: 1px solid {COLORS['border']};
-}}
 QLabel#waypointMethodLabel {{
     color: {COLORS['muted']};
     font-size: 12px;

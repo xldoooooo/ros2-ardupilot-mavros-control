@@ -702,6 +702,10 @@ def test_raw_frame_click_selection_and_embedded_shortcut_isolation(monkeypatch) 
         payload = '  {"commandNo":"02",\n "id":"one"}  '
         journal.append("RX", payload)
         journal.append("TX", "other frame")
+        window.ws_status.poll()
+        assert "RX" not in window.ws_status.text() and "TX" not in window.ws_status.text()
+        for frame in journal.frames_after(0):
+            assert f"{frame.direction} {frame.timestamp:%H:%M:%S}" in window.ws_status.toolTip()
         for index in range(2):
             if index == 0:
                 window.log_buttons[1].click()

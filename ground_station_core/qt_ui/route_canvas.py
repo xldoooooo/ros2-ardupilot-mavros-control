@@ -5,9 +5,10 @@ from __future__ import annotations
 import math
 from collections import deque
 from itertools import accumulate, pairwise
+from time import monotonic
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QLineF, QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QLineF, QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QPainter, QPen, QPixmap, QPolygonF
 from PySide6.QtWidgets import QApplication, QSizePolicy, QWidget
 
@@ -32,6 +33,11 @@ _PURPLE = "#7351ae"
 _TAG_BORDER = "#c6b4e9"
 # 10 Hz 下最多保留约两分钟，定位无效或切换会话时立即清空。
 _TRACE_LENGTH = 1200
+# 仅在两个有效采样间绘制动画，最多滞后一轮界面刷新，不预测下一帧。
+_BLEND_SECONDS = 0.1
+_FRAME_MS = 16
+# 单个刷新周期内相隔两米以上视为坐标跳变，仅影响绘制过渡。
+_MAX_BLEND_DISTANCE = 2.0
 
 
 def _pen(color: str, width: float = 1, style=Qt.PenStyle.SolidLine) -> QPen:
@@ -70,6 +76,12 @@ class RouteCanvas(QWidget):
         self.trace = deque(maxlen=_TRACE_LENGTH)
         self.pose = None
         self.roll = self.pitch = 0.0
+        self._display_pose = None
+        self._sample_time = 0.0
+        self._motion = QTimer(self)
+        self._motion.setTimerType(Qt.TimerType.PreciseTimer)
+        self._motion.setInterval(_FRAME_MS)
+        self._motion.timeout.connect(self._advance_motion)
         self.scene: SceneFrame | None = None
         self.layers = {
             "grid": True, "plan": True, "history": True,
@@ -105,6 +117,7 @@ class RouteCanvas(QWidget):
         self.mode = mode
         if mode == "高度剖面":
             self.set_follow(False)
+            self._finish_motion()
             controls = "左键或中键平移"
         else:
             self.camera = self._cameras[mode]
@@ -161,8 +174,8 @@ class RouteCanvas(QWidget):
 
     def locate_vehicle(self) -> None:
         """只居中有效飞机坐标，保留尺度、俯仰和方位角。"""
-        if self.pose is not None and self.mode != "高度剖面":
-            self.camera.focus = self.pose[:3]
+        if self._display_pose is not None and self.mode != "高度剖面":
+            self.camera.focus = self._display_pose[:3]
             self.camera.adjusted = True
             self.invalidate()
 
@@ -213,23 +226,70 @@ class RouteCanvas(QWidget):
         elif self.layers["avoidance"] and old.path != scene.path:
             self.update()
 
-    def set_pose(self, pose: tuple | None, roll: float = 0.0, pitch: float = 0.0) -> None:
-        """保留有效任务位姿的连续历史。跟随按位移更新，不重算比例和角度。"""
+    def set_pose(
+        self, pose: tuple | None, roll: float = 0.0, pitch: float = 0.0, *, smooth: bool = False,
+    ) -> None:
+        """历史和公开位姿只收实测样本。插值仅用于机体绘制和跟随相机。"""
         if pose is not None and not all(math.isfinite(v) for v in (*pose, roll, pitch)):
             pose = None
+        now = monotonic()
+        interval = now - self._sample_time
+        self._sample_time = now
         if self.pose == pose and self.roll == roll and self.pitch == pitch:
+            if not smooth:
+                self._finish_motion()
             return
-        old = self.pose
+        # 采样和屏幕刷新不同步。下一段从此刻的插值起步，无需额外重绘一次。
+        old = self._motion_pose(now) if self._motion.isActive() else self._display_pose
         self.pose, self.roll, self.pitch = pose, roll, pitch
         if pose is None:
             self.trace.clear()
             self.set_follow(False)
-        else:
-            if not self.trace or self.trace[-1] != pose[:3]:
-                self.trace.append(pose[:3])
-            if self.following and old and old[:3] != pose[:3]:
-                self.camera.focus = tuple(c + new - prev for c, new, prev in zip(self.camera.focus, pose, old))
-                self.invalidate()
+        elif not self.trace or self.trace[-1] != pose[:3]:
+            self.trace.append(pose[:3])
+        # 不跨刷新停顿或坐标跳变补画飞行。隐藏页和高度剖面无需动画。
+        if (smooth and old and pose and self.isVisible() and self.mode != "高度剖面"
+                and interval <= 3 * _BLEND_SECONDS
+                and math.dist(old[:3], pose[:3]) < _MAX_BLEND_DISTANCE):
+            self._motion_from = old
+            self._motion_start = now
+            if not self._motion.isActive():
+                self._motion.start()
+            return
+        self._motion.stop()
+        self._show_pose((*pose, roll, pitch) if pose else None)
+
+    def _motion_pose(self, now: float) -> tuple:
+        """按实际经过时间取样，角度走短弧，掉帧时不补排过时画面。"""
+        fraction = (now - self._motion_start) / _BLEND_SECONDS
+        if fraction >= 1:
+            return (*self.pose, self.roll, self.pitch)
+        start = self._motion_from
+        xyz = (a + (b - a) * fraction for a, b in zip(start[:3], self.pose))
+        angles = (a + math.remainder(b - a, math.tau) * fraction
+                  for a, b in zip(start[3:], (self.pose[3], self.roll, self.pitch)))
+        return (*xyz, *angles)
+
+    def _advance_motion(self) -> None:
+        now = monotonic()
+        if now - self._motion_start >= _BLEND_SECONDS:
+            self._motion.stop()
+        self._show_pose(self._motion_pose(now))
+
+    def _finish_motion(self) -> None:
+        if self._motion.isActive():
+            self._motion.stop()
+            self._show_pose((*self.pose, self.roll, self.pitch))
+
+    def hideEvent(self, event) -> None:
+        self._finish_motion()
+        super().hideEvent(event)
+
+    def _show_pose(self, pose: tuple | None) -> None:
+        old, self._display_pose = self._display_pose, pose
+        if self.following and old and pose and old[:3] != pose[:3]:
+            self.camera.focus = tuple(c + new - prev for c, new, prev in zip(self.camera.focus, pose, old))
+            self.invalidate()
         if self.mode != "高度剖面":
             self.update()
 
@@ -546,8 +606,8 @@ class RouteCanvas(QWidget):
         occupied = [o.adjusted(-5, -5, 5, 5) for o in self._occupied]
         occupied.extend(hits[0] for hits in self._tag_hits.values())
         vehicle = None
-        if self.pose:
-            vehicle = self._project(*self.pose[:3])
+        if self._display_pose:
+            vehicle = self._project(*self._display_pose[:3])
             if not self.rect().adjusted(3, 3, -3, -3).contains(vehicle.toPoint()):
                 self._edge_hint(painter, vehicle, "定位飞机", occupied)
             else:
@@ -573,9 +633,6 @@ class RouteCanvas(QWidget):
             rect = QRectF(origin.x() + 5, origin.y() + 1, 16, 19)
             if self.rect().contains(rect.toAlignedRect()) and not any(rect.intersects(o) for o in occupied):
                 _label(painter, rect.center(), "0", _MUTED)
-        if not (self.points or self.pose or self.tags) and self.width() >= 370 and self.height() >= 110:
-            text = "左键旋转 · 中键平移" if self.mode == "3D" else "拖动平移"
-            _label(painter, QPointF(121, self.height() - 15), text + " · 滚轮缩放", _MUTED)
 
     def paintEvent(self, event) -> None:
         """底图与编号独立缓存。动态实测图层不能遮住选中的航点和当前目标。"""
@@ -606,11 +663,11 @@ class RouteCanvas(QWidget):
             painter.drawPixmap(0, 0, self._cache)
             if self.mode != "高度剖面":
                 path = self.scene.path if self.layers["avoidance"] and self.scene else ()
-                draw_tracks(painter, self.camera, path, self.trace if self.layers["history"] else ())
-                if self.pose:
-                    pos = self._project(*self.pose[:3])
-                    overlap = any((pos - p).manhattanLength() < 30 for p in self.centers)
-                    draw_vehicle(painter, self.camera, self.pose, self.roll, self.pitch, overlap)
+                pose = self._display_pose
+                trace = self.trace if self.layers["history"] else ()
+                draw_tracks(painter, self.camera, path, trace, pose[:3] if pose else None)
+                if pose:
+                    draw_vehicle(painter, self.camera, pose[:4], pose[4], pose[5])
                 self._draw_indicators(painter)
             painter.drawPixmap(0, 0, self._labels)
             self._draw_hover(painter)

@@ -4,7 +4,7 @@ import math
 from dataclasses import replace
 
 import pytest
-from PySide6.QtCore import QEvent, QPoint, QPointF, QSize, Qt
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QSize, Qt
 from PySide6.QtGui import QWheelEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
@@ -209,6 +209,52 @@ def test_aircraft_body_tracks_roll_pitch_and_yaw(canvas):
     level = canvas.grab().toImage()
     canvas.set_pose((1, .2, 1, .6), roll=.45, pitch=-.32)
     assert canvas.grab().toImage() != level and len(canvas.trace) == 1
+
+
+def test_aircraft_size_is_independent_of_waypoint_proximity(canvas):
+    """机体右侧出现近距离航点时，未被遮挡的左侧旋翼投影保持不变。"""
+    canvas.set_view("俯视")
+    canvas.set_pose((0, 0, 1, 0))
+    center = canvas.camera.project(0, 0, 1).toPoint()
+    left = QRect(center.x() - 30, center.y() - 30, 29, 60)
+    expected = canvas.grab(left).toImage()
+    canvas.set_route((Waypoint(22 / canvas._scale, 0, 1, 0),))
+    assert canvas.grab(left).toImage() == expected
+
+
+def test_flight_animation_only_moves_display_and_follow_camera(canvas, monkeypatch):
+    """跨越航向正负 180° 时沿短弧移动，屏幕中间帧不能进入遥测历史。"""
+    now = 1.0
+    monkeypatch.setattr(route_canvas, "monotonic", lambda: now)
+    canvas.set_pose((0, 0, 1, math.radians(179)), smooth=True)
+    canvas.set_follow(True)
+    now += .1
+    target = (1, -.5, 1.2, math.radians(-179))
+    canvas.set_pose(target, roll=.2, pitch=-.1, smooth=True)
+    assert canvas._motion.isActive()
+    now += .05
+    canvas._advance_motion()
+    assert canvas._display_pose == pytest.approx((.5, -.25, 1.1, math.pi, .1, -.05))
+    assert canvas.camera.focus == pytest.approx(canvas._display_pose[:3])
+    assert canvas.pose == target and (canvas.roll, canvas.pitch) == (.2, -.1)
+    assert list(canvas.trace) == [(0, 0, 1), target[:3]]
+    canvas.grab()
+    now += .06
+    canvas._advance_motion()
+    assert not canvas._motion.isActive()
+    assert canvas._display_pose == (*target, .2, -.1)
+    assert canvas.camera.focus == pytest.approx(target[:3])
+
+    # 刷新长时间停顿或位置大幅跳变不生成穿过场景的虚构中间帧。
+    now += 2
+    canvas.set_pose((1.25, 0, 1, 0), smooth=True)
+    assert not canvas._motion.isActive() and canvas._display_pose[0] == 1.25
+    now += .1
+    canvas.set_pose((50, 0, 1, 0), smooth=True)
+    assert not canvas._motion.isActive() and canvas._display_pose[0] == 50
+    canvas.set_pose((50.1, 0, 1, 0), smooth=True)
+    canvas.hide()
+    assert not canvas._motion.isActive() and canvas._display_pose[0] == 50.1
 
 
 def test_corner_indicators_avoid_route_and_aircraft_and_hover_shows_pose(canvas, monkeypatch):

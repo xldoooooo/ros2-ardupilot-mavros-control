@@ -45,8 +45,8 @@ def test_evicted_hidden_logs_remain_searchable_with_unicode_and_counts(monkeypat
         events.debug("worker", f"detail {index}")
         panel.poll()
     assert len(panel._events) == 20
-    assert "I 1" in panel.counter_label.text()
-    assert "D 40" in panel.counter_label.text()
+    assert "I 1" in panel.hit_label.toolTip()
+    assert "D 40" in panel.hit_label.toolTip()
     panel.search_input.setText("STRASSE")
     panel.show()
     try:
@@ -212,7 +212,7 @@ def test_source_tag_pause_and_archive_boundary(monkeypatch) -> None:
         _wait_for(lambda: not panel._loading_history)
         assert panel.displayed_text == ""
         assert panel.source_filter.currentIndex() == 0
-        assert "W 6" in panel.counter_label.text()
+        assert "W 6" in panel.hit_label.toolTip()
     finally:
         _dispose(panel)
 

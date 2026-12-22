@@ -249,6 +249,7 @@ class RoutePreview(QFrame):
         layout.addLayout(strip)
         self.table = _TagTable(0, 6)
         self.table.setObjectName("routeTagTable")
+        self.table.setAlternatingRowColors(True)
         self.table.setAccessibleName("当前会话标记表，只读。选择 Tag 定位对应校准点")
         self.table.setHorizontalHeaderLabels(("Tag ID", "X/m", "Y/m", "Z/m", "Yaw°", "边长/m"))
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -456,7 +457,9 @@ class RoutePreview(QFrame):
             label += " · " + reason
         self.manual_coords.setText(coords)
         self.manual_coords.setVisible(self._manual and not self._compact_details and bool(coords))
-        self.summary.setVisible(tag_id is not None or (overlay and bool(reason)))
+        # 未进入会话时，连接入口已在飞行条。保留选中的校准关联和实际图层告警。
+        session_active = self._session and self._session[0] != "none"
+        self.summary.setVisible(tag_id is not None or bool(overlay and reason and session_active))
         self.summary.setText(label if len(label) <= 60 else label[:58] + "…")
         self.summary.setToolTip(label + "\n间距是航点与标记的平面几何距离，不代表定位误差。")
         basis = reason or "同任务 extnav XY · 地面 Z 仅示意"
@@ -509,7 +512,7 @@ class RoutePreview(QFrame):
         attitude = task_attitude(snapshot) if valid else None
         if attitude is not None:
             roll, pitch, yaw = attitude
-            self.canvas.set_pose((*snapshot.task_pose[:3], yaw), roll, pitch)
+            self.canvas.set_pose((*snapshot.task_pose[:3], yaw), roll, pitch, smooth=snapshot.armed)
         else:
             self.canvas.set_pose(None)
         frame = self._scene.refresh(

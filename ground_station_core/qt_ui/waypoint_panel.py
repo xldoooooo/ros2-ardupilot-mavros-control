@@ -237,6 +237,7 @@ class WaypointPanel(QWidget):
         self._short = False
         self._waypoints: list[Waypoint] = []
         self._result_message = ""
+        self._completion_note = ""
         self._progress_completed = False
         self._progress_ticket: int | None = None
         self._submitted_count = 0
@@ -342,7 +343,7 @@ class WaypointPanel(QWidget):
         card.layout().setContentsMargins(10, 6, 10, 6)
         card.layout().setSpacing(6)
         card.content_layout.setSpacing(6)
-        self.source_label = QLabel("活动列表 · 可编辑")
+        self.source_label = QLabel()
         self.source_label.setObjectName("mutedLabel")
         card.title_row.addWidget(self.source_label)
         self._source = "本地"
@@ -938,7 +939,9 @@ class WaypointPanel(QWidget):
         self.expand_button.setVisible(self._tools_visible and self.table.compact)
         self.properties_row.setVisible(self._tools_visible and compact and valid)
         self.properties_row.setEnabled(self._editing_enabled)
-        self.selected_detail.setVisible(self._tools_visible and not compact and valid)
+        self.selected_detail.setVisible(
+            self._tools_visible and not compact and valid and self._waypoints[row].is_calibration
+        )
         if not valid:
             return
         point = self._waypoints[row]
@@ -954,12 +957,16 @@ class WaypointPanel(QWidget):
         """明确手动上传和导出的唯一对象。"""
         self._source = source
         lock = "可编辑" if self._editing_enabled else "只读"
-        self.source_label.setText(f"{source} · {len(self._waypoints)} 点 · {lock}")
+        count = f"{len(self._waypoints)} 点" if self._waypoints else ""
+        fields = (source if source != "本地" else "", count, "" if self._editing_enabled else lock)
+        self.source_label.setText(" · ".join(filter(None, fields)))
+        detail = f"{source} · {len(self._waypoints)} 点 · {lock}"
+        self.source_label.setToolTip(detail)
         action = "编辑" if self._editing_enabled else "只读"
         opened = self.tools_button.isChecked()
         self.tools_button.setText("返回列表" if opened else f"{source.partition(' ')[0]} {action} ▸")
         hint = "收起工具，返回活动列表" if opened else "展开航点工具、导入与导出"
-        self.tools_button.setToolTip(self.source_label.text() + "\n" + hint)
+        self.tools_button.setToolTip(detail + "\n" + hint)
 
     def _remove_selected(self) -> None:
         """删除当前选中行并保持邻近选择。"""
@@ -1021,6 +1028,7 @@ class WaypointPanel(QWidget):
         self._progress_tracking = False
         self._progress_completed = False
         self._result_message = ""
+        self._completion_note = ""
         self.status_label.hide()
         self.progress.setRange(0, 1)
         self.progress.setValue(0)
@@ -1207,7 +1215,7 @@ class WaypointPanel(QWidget):
         if details and not available:
             details.insert(0, "机载状态不可用，以下为最近记录")
         message = "\n".join(details)
-        set_tooltip_if_changed(self.progress, message)
+        set_tooltip_if_changed(self.progress, "\n".join(filter(None, (message, self._completion_note))))
         set_tooltip_if_changed(self.status_label, message)
         set_text_if_changed(self.status_label, message)
         self.status_label.setVisible(bool(message))
@@ -1236,7 +1244,7 @@ class WaypointPanel(QWidget):
         self.progress.setValue(waypoint_count)
         self.progress.setFormat(f"已完成 {waypoint_count}/{waypoint_count}")
 
-    def set_result(self, message: str, running: bool) -> None:
+    def set_result(self, message: str, running: bool, *, completed: bool = False) -> None:
         """展示可靠命令结果，并在运行期间明确锁定上传按钮文本。"""
         # 仅在任务首次进入运行态时初始化；后续每个机载 RUNNING 结果不得
         # 把已经推进的进度短暂重置成“等待”，否则界面会每到一个点闪烁。
@@ -1246,7 +1254,9 @@ class WaypointPanel(QWidget):
             self.progress.setRange(0, max(1, self._submitted_count or len(self._waypoints)))
             self.progress.setValue(0)
             self.progress.setFormat("等待机载任务进度…")
-        self._result_message = message
-        self.status_label.setText(message)
-        self.status_label.setVisible(bool(message))
+        # 完成回执已有动态栏和满格进度。后续拒绝或未核实的终态仍需单独显示。
+        self._completion_note = message if completed and self._progress_completed else ""
+        self._result_message = "" if self._completion_note else message
+        self.status_label.setText(self._result_message)
+        self.status_label.setVisible(bool(self._result_message))
         self.send_button.setText("任务执行中…" if running else "发送并执行航点")

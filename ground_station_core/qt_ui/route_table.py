@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 
 from PySide6.QtCore import QEvent, QSignalBlocker, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QKeySequence, QPen
+from PySide6.QtGui import QBrush, QColor, QKeySequence, QPen
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -23,7 +23,7 @@ from .theme import COLORS
 # 任务属性列不依赖可见标题；切换布局不移动底层单元格。
 BOOLEAN_FIELDS = {5: "is_inspection", 6: "is_calibration", 8: "continue_window"}
 _TYPE_STYLES = {
-    (False, False): ("普通", "muted", "surface"),
+    (False, False): ("普通", "muted", None),
     (True, False): ("巡检", "success", "success_soft"),
     (False, True): ("校准", "warning", "warning_soft"),
     (True, True): ("巡检 + 校准", "accent", "warning_soft"),
@@ -77,11 +77,11 @@ class RouteTable(QTableWidget):
     def __init__(self) -> None:
         super().__init__(0, len(_HEADERS))
         self.setObjectName("waypointTable")
+        self.setAlternatingRowColors(True)
         self.setHorizontalHeaderLabels(_HEADERS)
         self.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.setMinimumHeight(112)
-        self.setShowGrid(False)
         checks = _CheckCell(self)
         for column in BOOLEAN_FIELDS:
             self.setItemDelegateForColumn(column, checks)
@@ -143,12 +143,16 @@ class RouteTable(QTableWidget):
                 values = (str(row + 1), f"{point.x:+.2f}", f"{point.y:+.2f}", f"{point.z:+.2f}",
                           f"{math.degrees(point.yaw):+.1f}", "", "", str(point.calibration_tag_id), "", "")
                 for column, value in enumerate(values):
-                    item = QTableWidgetItem(value)
+                    # 更新已有单元格，避免追加或重排时逐个销毁仍被视图引用的 Qt 对象。
+                    item = self.item(row, column)
+                    if item is None:
+                        item = QTableWidgetItem()
+                        item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                        self.setItem(row, column, item)
+                    item.setText(value)
                     if column in BOOLEAN_FIELDS:
                         checked = getattr(point, BOOLEAN_FIELDS[column])
                         item.setCheckState(Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked)
-                    item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                    self.setItem(row, column, item)
                 self._set_flags(row)
             self.refresh_rules(points)
         self.measure()
@@ -175,7 +179,8 @@ class RouteTable(QTableWidget):
                 for column in (0, 5, 6):
                     item = self.item(row, column)
                     item.setForeground(QColor(COLORS[foreground]))
-                    item.setBackground(QColor(COLORS[background]))
+                    # 普通行恢复默认画刷，让序号和复选框也沿用隔行底色。
+                    item.setBackground(QColor(COLORS[background]) if background else QBrush())
                     item.setToolTip(description)
                 cell = self.item(row, 9)
                 cell.setToolTip(description)

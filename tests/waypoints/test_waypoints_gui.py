@@ -346,6 +346,12 @@ def test_waypoint_responsive_two_column_splitters() -> None:
         window._environment_active = True
         window._connection_mode = "simulation"
         window._refresh()
+        _application().processEvents()
+        left, right = window.workspace_splitter.sizes()
+        assert .54 < left / (left + right) < .56
+        assert window.height() >= 1000
+        assert window.manual_button.isVisible() and not window.workspace.tabs.button(1).isVisible()
+        assert not window.workspace.summary.isVisible()
         assert window.log_panel.isVisible() and window.show_log_action.isChecked()
         window._reset_layout()
         for width, height in ((1180, 700), (1800, 1000)):
@@ -363,6 +369,7 @@ def test_waypoint_responsive_two_column_splitters() -> None:
             assert window.operations.width() >= 650
             window.manual_button.click()
             assert window.operations.manual_panel.isVisible()
+            assert window.workspace.tabs.button(0).isVisible()
             assert window.operations.hover_button.isVisible()
             assert window.operations.land_button.isVisible()
             window.workspace.show_page(0)
@@ -564,6 +571,9 @@ def test_waypoint_editor_actions_units_and_strategy_popup_remain_usable() -> Non
         panel.x_input.setValue(2.0)
         panel.add_button.click()
         assert len(panel.waypoints) == 2
+        assert panel.table.alternatingRowColors()
+        assert panel.selected_detail.isHidden()
+        assert panel.source_label.text() == "2 点"
         for button in (panel.add_button, panel.up_button, panel.down_button,
                        panel.remove_button, panel.clear_button,
                        panel.import_button, panel.export_button, panel.send_button):
@@ -950,6 +960,8 @@ def test_waypoint_terminal_result_fills_progress_when_land_hides_hover_status() 
         assert window.waypoints.progress.value() == 2
         assert window.waypoints.progress.maximum() == 2
         assert window.waypoints.progress.format() == "已完成 2/2"
+        assert "航点任务完成" in window.waypoints.progress.toolTip()
+        assert window.waypoints.status_label.isHidden()
 
         # 已消费终态的重复/迟到结果不再属于当前 ticket，不能在操作者
         # 清空显示后把旧任务重新补满。
@@ -1078,6 +1090,9 @@ def test_offline_comparison_pages_do_not_restage_or_upload() -> None:
         workspace = window.workspace
         panel = window.waypoints
         received = panel.waypoints
+        assert all(workspace.tabs.button(i).isVisible() for i in range(4))
+        assert workspace.original.table.alternatingRowColors()
+        assert workspace.execution.table.alternatingRowColors()
         route = window._upstream_route
         assert route is not None
         changed = []

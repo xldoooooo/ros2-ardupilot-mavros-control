@@ -165,11 +165,9 @@ class LogPanel(QFrame):
 
         footer = self.bar.actions
         self.hit_label = QLabel()
-        self.counter_label = QLabel()
         self.compact_count = QLabel()
-        self.counter_label.setObjectName("mutedLabel")
+        self.hit_label.setObjectName("mutedLabel")
         footer.addWidget(self.hit_label)
-        footer.addWidget(self.counter_label, 1)
         footer.addWidget(self.compact_count)
         self.auto_scroll = QCheckBox("跟随")
         self.auto_scroll.setFixedHeight(CONTROL_HEIGHT)
@@ -188,7 +186,7 @@ class LogPanel(QFrame):
         footer.addWidget(self.reset_button)
         footer.addWidget(self.records.original_button)
         self.bar.set_alternates(
-            (*self.level_checks.values(), self.hit_label, self.counter_label, self.alerts_button, self.reset_button),
+            (*self.level_checks.values(), self.hit_label, self.alerts_button, self.reset_button),
             (self.level_button, self.compact_count),
         )
         self._update_counts()
@@ -473,7 +471,7 @@ class LogPanel(QFrame):
         self._catch_up()
 
     def _update_counts(self) -> None:
-        """分别标明筛选命中、未读和各级累计，归档异常直接显示。"""
+        """命中、未读和归档异常直接显示，悬停可查各级累计。"""
         summary = "检索中…" if self._loading_history else f"命中 {self._hits}"
         if self._hits > _HISTORY_CACHE_SIZE:
             summary += f" · 显示最近 {_HISTORY_CACHE_SIZE}"
@@ -483,18 +481,15 @@ class LogPanel(QFrame):
             summary += " · 归档异常"
         if self._missing:
             summary += f" · 漏收 {self._missing}"
-        if self._history_error or self._missing:
-            instructions = [self._history_error] if self._history_error else []
-            if self._missing:
-                instructions.append("源日志缓冲已淘汰部分记录，计数仅包含界面收到的事件。")
-            self.hit_label.setToolTip("\n".join(instructions))
         self.hit_label.setText(summary)
         counters = (
             f"累计  D {self._counts[LogLevel.DEBUG]} · I {self._counts[LogLevel.INFO]} · "
             f"W {self._counts[LogLevel.WARN]} · E {self._counts[LogLevel.ERROR]}"
         )
-        self.counter_label.setText(counters)
-        self.counter_label.setToolTip(counters)
+        instructions = [counters, self._history_error]
+        if self._missing:
+            instructions.append("源日志缓冲已淘汰部分记录，计数仅包含界面收到的事件。")
+        self.hit_label.setToolTip("\n".join(filter(None, instructions)))
         self.level_button.setText(f"级别 {len(self.selected_levels())}/{len(self.level_checks)}")
         if self._missing or self._history_error:
             brief = "归档异常" if self._history_error else f"漏收 {self._missing}"
@@ -503,4 +498,4 @@ class LogPanel(QFrame):
         else:
             brief = summary.split(" · ")[0]
         self.compact_count.setText(brief)
-        self.compact_count.setToolTip(f"{summary}\n{counters}\n{self.hit_label.toolTip()}".strip())
+        self.compact_count.setToolTip(f"{summary}\n{self.hit_label.toolTip()}")

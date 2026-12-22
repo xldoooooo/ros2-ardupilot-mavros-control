@@ -216,7 +216,7 @@ def test_low_height_with_default_log_keeps_preview_controls(preview):
 
 def test_trace_breaks_on_connection_position_and_frame_changes(preview):
     sample = VehicleSnapshot(
-        onboard_available=True, connected=True, local_position_valid=True,
+        onboard_available=True, connected=True, local_position_valid=True, armed=True,
         task_position=(1, 0, 1), task_yaw=1.5,
     )
     next_sample = replace(sample, task_position=(2, 0, 1))
@@ -227,9 +227,11 @@ def test_trace_breaks_on_connection_position_and_frame_changes(preview):
     ):
         preview.update_snapshot(sample, "simulation")
         preview.update_snapshot(next_sample, "simulation")
+        assert preview.canvas._motion.isActive()
         assert list(preview.canvas.trace) == [sample.task_position, next_sample.task_position]
         preview.update_snapshot(broken, "simulation")
         assert not preview.canvas.trace and preview.canvas.pose is None
+        assert not preview.canvas._motion.isActive() and preview.canvas._display_pose is None
     preview.update_snapshot(sample, "simulation")
     preview.update_snapshot(replace(sample, navigation_frame="map"), "simulation")
     assert len(preview.canvas.trace) == 1
@@ -315,12 +317,15 @@ def test_sitl_example_is_read_only_and_isolated_from_hardware(preview, client):
     assert len(route) == 6 and not any(p.is_calibration or p.is_inspection for p in route)
     preview.set_waypoints(route)
     preview.tag_layer.setChecked(True)
+    preview.update_snapshot(_SAMPLE, "none")
+    assert not preview.summary.isVisible()
 
     def simulate():
         preview.update_snapshot(_SAMPLE, "simulation", SIMULATION_DOMAIN_ID)
 
     simulate()
     canvas = preview.canvas
+    assert preview.summary.isVisible() and preview.table.alternatingRowColors()
     assert "SITL 示例" in preview.summary.text() and not canvas.tags_aligned
     for mode in ("3D", "俯视"):
         canvas.set_view(mode)

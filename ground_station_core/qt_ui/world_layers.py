@@ -53,12 +53,15 @@ def draw_cloud(painter: QPainter, camera: WorldCamera, cloud: tuple) -> None:
     painter.drawPoints(QPolygonF([camera.project(*p) for p in cloud]))
 
 
-def draw_tracks(painter: QPainter, camera: WorldCamera, path, trace) -> None:
+def draw_tracks(painter: QPainter, camera: WorldCamera, path, trace, tip=None) -> None:
     """区分避障实际发布的执行路径与飞过的历史，二者均不向航点外推。"""
     for points, color in ((path, "#d17611"), (trace, COLORS["success"])):
         if len(points) < 2:
             continue
         line = QPolygonF([camera.project(*p) for p in points])
+        if points is trace and tip is not None:
+            # 显示中的最后一段止于机体，实测记录仍保留完整采样值。
+            line[-1] = camera.project(*tip)
         painter.setPen(_pen(COLORS["surface"], 4.4))
         painter.drawPolyline(line)
         painter.setPen(_pen(color, 2.6))
@@ -79,9 +82,9 @@ def _body_axes(camera: WorldCamera, roll: float, pitch: float, yaw: float) -> tu
 
 
 def draw_vehicle(
-    painter: QPainter, camera: WorldCamera, pose: tuple, roll: float, pitch: float, overlap: bool,
+    painter: QPainter, camera: WorldCamera, pose: tuple, roll: float, pitch: float,
 ) -> None:
-    """四旋翼示意，橙色机头。与目标重合时让旋翼伸出编号外圈。"""
+    """固定逻辑尺寸的四旋翼示意，姿态随实测变化，机头为橙色。"""
     x, y, z, yaw = pose
     center = camera.project(x, y, z)
     forward, left, up = _body_axes(camera, roll, pitch, yaw)
@@ -93,8 +96,8 @@ def draw_vehicle(
         painter.setPen(_pen("#4d8a9a", 4.0))
         painter.drawPoint(ground)
     # 转子的投影服从机体倾角。图符大小仅用于辨识，不表示桨径或安全半径。
-    # 选中圈半径为 17–20 px。重合时把旋翼中心伸出外圈，中心仍让给目标编号。
-    arm = 19 if overlap else 10
+    # 旋翼伸出航点选中圈，接近或离开航点时不改变机体比例。
+    arm = 17
     motors = [center + (forward * a + left * b) * arm for a in (-1, 1) for b in (-1, 1)]
     dark, orange = "#114668", "#e48a20"
     for color, width in ((COLORS["surface"], 5.4), (dark, 3.0)):
@@ -122,7 +125,7 @@ def draw_vehicle(
     if length > 0.05:
         nose = forward / length
         side = QPointF(-nose.y(), nose.x())
-        base = center + nose * (24 if overlap else 12)
+        base = center + nose * 22
         painter.setPen(_pen(COLORS["surface"], 1.4))
         painter.setBrush(QColor(orange))
         painter.drawPolygon(QPolygonF([base + nose * 10, base + side * 5, base - side * 5]))

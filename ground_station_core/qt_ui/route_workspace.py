@@ -107,9 +107,10 @@ def _scroll(widget: QWidget, name: str) -> QScrollArea:
 class RouteWorkspace(QWidget):
     """工作区切页仅改变显示，业务适配、策略和执行仍由原入口管理。"""
 
-    def __init__(self, panel: WaypointPanel, manual: QWidget) -> None:
+    def __init__(self, panel: WaypointPanel, manual: QWidget, manual_card: Card) -> None:
         super().__init__()
         self.panel = panel
+        self.manual_card = manual_card
         self.preview = RoutePreview()
         self.original = _Comparison("02 原始航点 · 只读")
         self.execution = _Comparison("03 执行副本 · 只读")
@@ -123,19 +124,20 @@ class RouteWorkspace(QWidget):
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(5)
-        header = QHBoxLayout()
-        header.setSpacing(4)
-        title = QLabel("巡检任务")
-        title.setObjectName("cardTitle")
-        header.addWidget(title)
-        header.addSpacing(10)
-        self.summary = ElidedLabel("尚未执行")
+        self.header = QHBoxLayout()
+        self.header.setSpacing(4)
+        self.summary = ElidedLabel()
         self.summary.setObjectName("missionSummary")
         self.summary.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.summary.setTextFormat(Qt.TextFormat.PlainText)
-        header.addWidget(self.summary, 1)
+        self.summary.hide()
+        self.header.addWidget(self.summary, 1)
+        self.tab_strip = QWidget()
+        strip = QHBoxLayout(self.tab_strip)
+        strip.setContentsMargins(0, 0, 0, 0)
+        strip.setSpacing(3)
         self.tabs = QButtonGroup(self)
-        for index, name in enumerate(("活动列表", "02 原始点", "03 执行点", "手动操纵")):
+        for index, name in enumerate(("航点", "02 原始点", "03 执行点", "手动操纵")):
             button = QPushButton(name)
             button.setCheckable(True)
             button.setProperty("compact", True)
@@ -143,10 +145,11 @@ class RouteWorkspace(QWidget):
             button.setChecked(index == 0)
             if index in (1, 2):
                 button.setEnabled(False)
-                button.setToolTip("等待成功接收并适配 02")
+                button.hide()
             self.tabs.addButton(button, index)
-            header.addWidget(button)
-        root.addLayout(header)
+            strip.addWidget(button)
+        self.header.addWidget(self.tab_strip, 0, Qt.AlignmentFlag.AlignRight)
+        root.addLayout(self.header)
         self.notice = QLabel()
         self.notice.setObjectName("routeWarning")
         self.notice.setWordWrap(True)
@@ -179,7 +182,31 @@ class RouteWorkspace(QWidget):
         elif self.width() < 1030:
             self.splitter.setSizes((380, 620))
         else:
-            self.splitter.setSizes((450, 550))
+            # 默认宽度仍能在手动页并排显示五个状态块。
+            self.splitter.setSizes((550, 450))
+
+    def _arrange_tabs(self, *, restore_focus: bool = False) -> None:
+        """普通任务只在右侧标题行提供切换入口。短屏或有业务副本时始终独立显示。"""
+        manual = self.pages.currentIndex() == 3
+        # 按整个工作区判断，给执行信息预留一行，避免收起标题行后反复切换布局。
+        inline = self.original.route is None and self.height() >= 390 and not self._stacked
+        target = (self.manual_card if manual else self.panel.editor_card) if inline else self
+        if self.tab_strip.parentWidget() is target:
+            return
+        restore_focus = restore_focus or any(button.hasFocus() for button in self.tabs.buttons())
+        self.tabs.button(0).setVisible(not inline or manual)
+        self.tabs.button(3).setVisible(not inline or not manual)
+        if self.original.route is None:
+            self.tabs.button(0).setText("返回航点" if inline else "航点")
+        if inline:
+            target.title_row.addWidget(self.tab_strip)
+        else:
+            self.header.addWidget(self.tab_strip, 0, Qt.AlignmentFlag.AlignRight)
+        self.tab_strip.show()
+        # Qt 隐藏有焦点的按钮会把焦点交给父卡片。继续让按钮持有焦点，避免启用飞行快捷键。
+        if restore_focus:
+            button = self.tabs.button(0 if manual else 3) if inline else self.tabs.checkedButton()
+            button.setFocus()
 
     def resizeEvent(self, event):
         """只切换同一分隔条的方向，保留正在编辑的文本及滚动位置。"""
@@ -195,6 +222,7 @@ class RouteWorkspace(QWidget):
             self.reset_sizes()
         elif was_narrow != (width < 1030):
             self.reset_sizes()
+        self._arrange_tabs()
 
     def _expand_table(self) -> None:
         width = self.splitter.width()
@@ -205,8 +233,11 @@ class RouteWorkspace(QWidget):
         """查看业务页不替换活动列表，手动页继续显示活动计划。"""
         if not self.tabs.button(index).isEnabled():
             return
-        self.tabs.button(index).setChecked(True)
+        button = self.tabs.button(index)
+        focused = button.hasFocus()
+        button.setChecked(True)
         self.pages.setCurrentIndex(index)
+        self._arrange_tabs(restore_focus=focused)
         self.preview.set_manual(index == 3)
         self._refresh_route()
 
@@ -256,7 +287,10 @@ class RouteWorkspace(QWidget):
             button = self.tabs.button(index)
             button.setText(f"{label} · {view.table.rowCount()}")
             button.setEnabled(True)
+            button.show()
             button.setToolTip(view.origin.text())
+        self.tabs.button(0).setText("活动列表")
+        self._arrange_tabs()
         self.use_source(1)
         if self._view() != 2:
             self.preview.canvas.fit_new_route()
@@ -348,5 +382,7 @@ class RouteWorkspace(QWidget):
             reason = self.summary.fontMetrics().elidedText(reason, Qt.TextElideMode.ElideRight, 210)
         text = "  ·  ".join(filter(None, (reason, phase, status)))
         set_text_if_changed(self.summary, text)
+        # 正常等待和完成数已在执行区，执行目标、接管、异常与旁观状态仍常显。
+        self.summary.setVisible(bool(reason or phase or running or in_flight))
         detail = "" if self.panel.status_label.isHidden() else self.panel.status_label.text()
         set_tooltip_if_changed(self.summary, "\n".join(filter(None, (text, detail))))
