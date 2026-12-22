@@ -48,16 +48,14 @@ COLORS = {
 class EnvironmentTheme(NamedTuple):
     accent: str
     header: str
-    background: str
-    canvas: str
     watermark: str
 
 
-# 环境仅影响窗口、导航和底图，飞行状态与操作按钮沿用语义色。
+# 仅顶部导航栏按环境着色，预览保留灰色文字标识。
 ENVIRONMENT_THEMES = {
-    "none": EnvironmentTheme("#566879", "#e5ebf0", "#edf0f3", COLORS["surface_alt"], ""),
-    "simulation": EnvironmentTheme("#1269a5", "#cde8fc", "#dfeffb", "#f1f8ff", "SIMULATION"),
-    "hardware": EnvironmentTheme("#ad4b09", "#ffdfbd", "#ffeedc", "#fff8ef", "REAL"),
+    "none": EnvironmentTheme("#566879", "#e5ebf0", ""),
+    "simulation": EnvironmentTheme("#1269a5", "#cde8fc", "SIMULATION"),
+    "hardware": EnvironmentTheme("#ad4b09", "#ffdfbd", "REAL"),
 }
 
 
@@ -440,15 +438,6 @@ QPushButton[role="danger"]:disabled {{
     border-color: #dbe0e5;
 }}
 QPushButton[compact="true"] {{ padding: 0 8px; }}
-QPushButton#disconnectHardwareButton, QPushButton#stopSimulationButton {{
-    color: {COLORS['muted']};
-    background: white;
-    border: 1px solid {COLORS['border']};
-}}
-QPushButton#disconnectHardwareButton:hover, QPushButton#stopSimulationButton:hover {{
-    color: {COLORS['danger']};
-    background: {COLORS['danger_soft']};
-}}
 QPushButton#simulationButton,
 QPushButton#hardwareButton {{
     padding: 0 4px;
@@ -679,17 +668,12 @@ QToolTip {{ background: #243342; color: white; border: none; padding: 5px; }}
 
 for mode, theme in ENVIRONMENT_THEMES.items():
     STYLE_SHEET += f"""
-QFrame#outerWindowFrame[environment="{mode}"] {{ border-color: {theme.accent}; }}
-QFrame#windowSurface[environment="{mode}"], QWidget#workBody[environment="{mode}"] {{
-    background: {theme.background};
-}}
-QMenuBar[environment="{mode}"], QFrame#card[environment="{mode}"] {{
+QMenuBar[environment="{mode}"], QFrame#windowControlStrip[environment="{mode}"] {{
     background: {theme.header};
     border-color: {theme.accent};
 }}
 QLabel#environmentChip[environment="{mode}"],
-QWidget#windowControlStrip QPushButton[environment="{mode}"]:checked,
-QPushButton[viewTab="true"][environment="{mode}"]:checked {{
+QWidget#windowControlStrip QPushButton[environment="{mode}"]:checked {{
     color: white;
     background: {theme.accent};
     border-color: {theme.accent};

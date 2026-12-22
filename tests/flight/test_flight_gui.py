@@ -231,7 +231,7 @@ def test_speed_presets_and_manual_selectors_match_ui_scope() -> None:
         assert "低 0.5×" in operations.left_sensitivity_combo.toolTip()
         assert "低 0.5×" in operations.right_sensitivity_combo.toolTip()
         assert operations.stop_simulation_button.text() == "终止仿真"
-        assert operations.stop_simulation_button.property("role") == "primary"
+        assert operations.stop_simulation_button.property("role") == "danger"
     finally:
         _close_window(window)
 

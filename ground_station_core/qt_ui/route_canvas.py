@@ -112,6 +112,8 @@ class RouteCanvas(QWidget):
         self._profile_pan = QPointF()
         self._background = QColor(COLORS["surface_alt"])
         self._watermark = None
+        self._watermark_color = QColor("#677684")
+        self._watermark_color.setAlpha(100)
         self._cache = None
         self._map = self._grid = None
         self._history = self._trail = None
@@ -138,18 +140,15 @@ class RouteCanvas(QWidget):
         self.update()
 
     def set_environment(self, mode: str) -> None:
-        """只在会话变化时更新固定水印，并清除跟随和普通视角的底图。"""
-        theme = ENVIRONMENT_THEMES[mode]
-        self._background = QColor(theme.canvas)
-        self._watermark = QStaticText(theme.watermark) if theme.watermark else None
+        """水印在底图上单独绘制，切换会话无须重建网格和航迹缓存。"""
+        text = ENVIRONMENT_THEMES[mode].watermark
+        self._watermark = QStaticText(text) if text else None
         self._watermark_font = self.font()
         self._watermark_font.setPixelSize(17)
         self._watermark_font.setBold(True)
         if self._watermark is not None:
             self._watermark.prepare(font=self._watermark_font)
-        self._watermark_color = QColor(theme.accent)
-        self._watermark_color.setAlpha(100)
-        self.invalidate()
+        self.update()
 
     def set_view(self, mode: str) -> None:
         """切换独立视角。重复点击不复位，避免丢失已调好的观察中心。"""

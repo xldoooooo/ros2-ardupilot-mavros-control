@@ -15,6 +15,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLabel, QMessageBox, QPushButton
 from ground_station_core.event_log import EventLog, LogLevel
 from ground_station_core.qt_ui.log_panel import LogPanel
+from ground_station_core.qt_ui.theme import COLORS
 
 
 def test_log_panel_combines_independent_source_generated_levels() -> None:
@@ -120,7 +121,11 @@ def test_environment_theme_tracks_session_and_clears_preview_on_disconnect() -> 
             QApplication.processEvents()
             assert window.connection_label.isVisible()
             assert window.connection_label.text() == text
+            assert window.menuBar().property("environment") == mode
             assert window.flight_panel_button.property("environment") == mode
+            assert window.operations.environment_card.property("environment") is None
+            assert window.log_buttons[0].property("environment") is None
+            assert canvas._background.name() == COLORS["surface_alt"]
             assert (canvas._watermark.text() if canvas._watermark else "") == watermark
             with patch.object(canvas, "set_environment") as apply_theme:
                 ros.current_snapshot = replace(ros.current_snapshot, control_rate_hz=99.0)
@@ -417,6 +422,12 @@ def test_header_uses_authoritative_pose_and_takeoff_gate_in_both_sessions() -> N
             _application().processEvents()
             assert not start.isVisible() and stop.isVisible()
             assert stop.mapTo(window, QPoint()) == start_pos
+            assert stop.property("role") == "danger"
+            # 按钮 ID 的局部样式可能覆盖角色色，核对实际填充色。
+            image = stop.grab().toImage()
+            assert image.pixelColor(image.width() // 2, round(4 * image.devicePixelRatio())).name() in (
+                COLORS["danger"], COLORS["danger_hover"],
+            )
             assert controls.mode_summary_value.text() == "GUIDED"
             assert controls.mode_summary_value.isVisible() and not controls.compact_mode.isVisible()
             assert controls.mode_summary_value.parentWidget().x() > controls.rate_summary_value.parentWidget().x()

@@ -9,6 +9,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -49,6 +50,29 @@ def create_gallery() -> QWidget:
     window.setWindowTitle("地面站 V5 · 离线控件样板")
     layout = QVBoxLayout(window)
     layout.setSpacing(8)
+    # 三种导航栏并排展示，工作区和语义按钮始终共用中性主题。
+    navigation = QHBoxLayout()
+    layout.addLayout(navigation)
+    for mode, text in (("none", "未连接"), ("simulation", "SITL 仿真"), ("hardware", "实机")):
+        strip = QFrame()
+        strip.setObjectName("windowControlStrip")
+        strip.setProperty("environment", mode)
+        row = QHBoxLayout(strip)
+        row.setContentsMargins(8, 4, 8, 4)
+        row.addWidget(QLabel("地面站"))
+        chip = QLabel(text)
+        chip.setObjectName("environmentChip")
+        chip.setProperty("environment", mode)
+        row.addWidget(chip)
+        row.addStretch()
+        page = QPushButton("飞行控制")
+        page.setProperty("environment", mode)
+        page.setProperty("compact", True)
+        page.setCheckable(True)
+        page.setChecked(True)
+        row.addWidget(page)
+        navigation.addWidget(strip, 1)
+
     controls = Card("交互控件", "指针悬停、按下或使用 Tab 键查看各状态。所有操作只影响本窗口。")
     controls.title_row.addWidget(QLabel(
         f"正文 {BODY_FONT} px　标题 {TITLE_FONT} px　控件高 {CONTROL_HEIGHT} px　"
@@ -57,7 +81,7 @@ def create_gallery() -> QWidget:
     layout.addWidget(controls)
     buttons = []
     for role, text in (("neutral", "普通操作"), ("primary", "主要操作"), ("success", "确认操作"),
-                       ("danger", "危险操作"), ("neutral", "不可用")):
+                       ("danger", "终止仿真"), ("danger", "断开实机连接"), ("neutral", "不可用")):
         button = QPushButton(text)
         button.setProperty("role", role)
         buttons.append(button)
@@ -80,11 +104,6 @@ def create_gallery() -> QWidget:
 
     states = Card("全局状态")
     layout.addWidget(states)
-    for mode, text in (("none", "未连接"), ("simulation", "SITL 仿真"), ("hardware", "实机")):
-        chip = QLabel(text)
-        chip.setObjectName("environmentChip")
-        chip.setProperty("environment", mode)
-        states.title_row.addWidget(chip)
     labels = []
     for tone, key, name in (("neutral", "muted", "离线"), ("active", "accent", "执行中"),
                             ("good", "success", "就绪"), ("warn", "warning", "等待"),

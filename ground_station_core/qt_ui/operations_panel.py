@@ -366,7 +366,7 @@ class OperationsPanel(QWidget):
         self._refresh_origin_summary()
 
         self.stop_simulation_button = self._button(
-            "终止仿真", "primary", "stopSimulationButton"
+            "终止仿真", "danger", "stopSimulationButton"
         )
         self.disconnect_hardware_button = self._button(
             "断开实机连接", "danger", "disconnectHardwareButton"

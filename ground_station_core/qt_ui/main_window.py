@@ -551,7 +551,6 @@ class GroundStationWindow(QMainWindow):
         self.work_scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.work_scroll.setWidgetResizable(True)
         body = QWidget()
-        body.setObjectName("workBody")
         body_layout = QVBoxLayout(body)
         body_layout.setContentsMargins(0, 0, 0, 0)
         body_layout.setSpacing(5)
@@ -3079,17 +3078,12 @@ class GroundStationWindow(QMainWindow):
         if set_text_if_changed(self.connection_label, label):
             # QMenuBar 缓存角部尺寸，文字变化时重新分配菜单空间。
             self.menuBar().setCornerWidget(self.station_identity, Qt.Corner.TopLeftCorner)
-        if self.window_surface.property("environment") != self._connection_mode:
+        if self.menuBar().property("environment") != self._connection_mode:
             self._apply_environment_theme(self._connection_mode)
 
     def _apply_environment_theme(self, mode: str) -> None:
         """只按已建立的会话着色，重连期间保留实机色。"""
-        tabs = [b for b in self.findChildren(QPushButton) if b.property("viewTab")]
-        for widget in (
-            self.window_surface, self.outer_window_frame, self.menuBar(),
-            self.work_scroll.widget(), self.operations.environment_card,
-            self.connection_label, *self._page_buttons.values(), *tabs,
-        ):
+        for widget in (self.menuBar(), self.connection_label, *self._page_buttons.values()):
             widget.setProperty("environment", mode)
             repolish(widget)
         self.preview.canvas.set_environment(mode)

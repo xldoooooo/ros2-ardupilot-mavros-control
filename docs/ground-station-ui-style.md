@@ -16,10 +16,10 @@
 | 字体 | 正文 13、标题 14 个逻辑像素，优先 Noto Sans CJK SC。实际位姿用等宽数字。窄屏先压缩低频内容，保留完整坐标和单位。 |
 | 尺寸 | 按钮、输入框、选框外高用 `CONTROL_HEIGHT`，默认 28。QSS 内容高度为 `FIELD_HEIGHT`，上下边框各 1。尺寸均为 Qt 逻辑像素。 |
 | 圆角 | 窗口、弹窗和手动操纵区用 `WINDOW_RADIUS`（4），卡片、按钮、输入框和状态条用 `CONTROL_RADIUS`（3），表格外框和内嵌标签用 `SMALL_RADIUS`（2）。手绘轮廓、阴影与对应控件共用半径。 |
-| 环境 | `ENVIRONMENT_THEMES` 按会话区分未连接（灰）、SITL 仿真（蓝）、实机（橙）。主窗仅在环境改变时刷新顶栏、导航、背景与预览水印。飞行状态、告警和航点进度保留各自语义色。 |
+| 环境 | `ENVIRONMENT_THEMES` 按会话区分未连接（灰）、SITL 仿真（蓝）、实机（橙）。仅顶部导航栏、环境标签和选中页面按环境着色。状态区、工作区和日志使用统一底色。预览的 REAL / SIMULATION 水印为灰色，未连接时隐藏。 |
 | 分区 | `Card` 提供标题、帮助和内容区。`ActivityBanner.set_status` 更新全局状态与目标，`set_message` 显示短时反馈，保护原因始终保留。较长的单行动态内容用 `ElidedLabel` 并保留完整提示。 |
 | 航点 | `RouteWorkspace.update_status` 向表格和预览分发进度。`RouteCell` 按执行状态绘制整行，序号列绘制图标，表格最后叠加选中虚线框。巡检与校准属性只用复选框或任务文字表达。 |
-| 操作 | 普通操作用默认色，`role` 取 `primary`、`success`、`danger` 分别表示主操作、确认、危险动作。紧凑按钮设置 `compact`，页签设置 `viewTab`。 |
+| 操作 | 普通操作用默认色，`role` 取 `primary`、`success`、`danger` 分别表示主操作、确认、危险动作。「终止仿真」和「断开实机连接」共用危险按钮样式，正常为红底白字，悬停为深红，禁用为灰色。紧凑按钮设置 `compact`，页签设置 `viewTab`。 |
 | 状态 | 标签 `readiness` 的 `tone` 取 `neutral`、`active`、`good`、`warn`、`bad`。始终写明状态和原因。属性变化才调用 `repolish`，避免遥测刷新时反复排版。 |
 | 输入 | 数值和枚举优先用 `NoWheelDoubleSpinBox` 及 `DownwardComboBox`。坐标系切换用 `NavigationModeSwitch`，真实状态跟随机载回读。 |
 | 日志 | `JournalBar` 按可用宽度收纳筛选项。`JournalView` 区分选中记录、拖选文本与完整原文。不同视图各自保存过滤、暂停和滚动位置。 |
