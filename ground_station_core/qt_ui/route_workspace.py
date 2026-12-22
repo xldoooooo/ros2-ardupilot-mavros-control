@@ -30,27 +30,49 @@ from .widgets import Card, ElidedLabel, set_text_if_changed, set_tooltip_if_chan
 class _Comparison(Card):
     """显示同一次 02 的原始或适配记录，不持有任何任务写入口。"""
 
+    # 表头、三行数据、来源与两行业务说明的常规布局高度。
+    _SHORT_HEIGHT = 260
+
     def __init__(self, title: str) -> None:
         super().__init__(title)
+        self.setMinimumHeight(96)
+        self._short = False
         self.route: AdaptedRoute | None = None
-        self.origin = QLabel()
-        self.origin.setTextFormat(Qt.TextFormat.PlainText)
+        self.origin = ElidedLabel()
         self.origin.setWordWrap(True)
         self.origin.setObjectName("mutedLabel")
         self.content_layout.addWidget(self.origin)
         self.table = RouteTable()
         self.table.setAccessibleName(title)
         self.content_layout.addWidget(self.table, 1)
-        self.mapping = QLabel()
-        self.mapping.setTextFormat(Qt.TextFormat.PlainText)
+        self.mapping = ElidedLabel()
         self.mapping.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.mapping.setWordWrap(True)
         self.content_layout.addWidget(self.mapping)
         self.table.itemSelectionChanged.connect(self._show_identity)
 
+    def resizeEvent(self, event):
+        """短屏保留接收来源和选中点业务映射，把滚动范围限定在表格内。"""
+        super().resizeEvent(event)
+        short = event.size().height() < self._SHORT_HEIGHT
+        if self._short == short:
+            return
+        self._short = short
+        self.title_label.setVisible(not short)
+        margins = (5, 1, 5, 1) if short else (16, 14, 16, 16)
+        self.layout().setContentsMargins(*margins)
+        self.layout().setSpacing(0 if short else 10)
+        self.content_layout.setSpacing(2 if short else 9)
+        self.table.setMinimumHeight(60 if short else 112)
+        self.table.set_dense(short)
+        self.origin.setWordWrap(not short)
+        self.mapping.setWordWrap(not short)
+        self._show_identity()
+
     def load(self, route: AdaptedRoute, received: str) -> None:
         self.route = route
-        self.origin.setText(f"{received} 接收  ·  {route.name}  ·  仅供核对，上传与导出使用活动列表")
+        self.origin.setText(f"{received} 接收  ·  {route.name}  ·  只读核对，上传与导出使用活动列表")
+        self.origin.setToolTip(self.origin.text())
         self.table.populate(route.waypoints)
         self._show_identity()
 
@@ -66,7 +88,10 @@ class _Comparison(Card):
     def _show_identity(self) -> None:
         row = self.table.currentRow()
         if row >= 0:
-            self.mapping.setText(f"点 {row + 1}  ·  {self.identity(row)}\n{self.table.item(row, 9).toolTip()}")
+            identity = f"点 {row + 1}  ·  {self.identity(row)}"
+            detail = f"{identity}\n{self.table.item(row, 9).toolTip()}"
+            self.mapping.setText(identity if self._short else detail)
+            self.mapping.setToolTip(detail)
 
 
 def _scroll(widget: QWidget, name: str) -> QScrollArea:
@@ -89,6 +114,7 @@ class RouteWorkspace(QWidget):
         self.original = _Comparison("02 原始航点 · 只读")
         self.execution = _Comparison("03 执行副本 · 只读")
         self._active_source = 0
+        self._fit_execution = False
         self._sent: int | None = None
         self._stacked = False
         self.setMinimumHeight(165)
@@ -201,11 +227,16 @@ class RouteWorkspace(QWidget):
         index = self._view()
         route = (None, self.original.route, self.execution.route)[index]
         self.preview.set_waypoints(route.waypoints if route else self.panel.waypoints)
+        # 03 可插入远离原始航线的校准点。若还在核对 02，等首次显示执行副本再取景。
+        if self._fit_execution and (index == 2 or (index == 0 and self._active_source == 2)):
+            self._fit_execution = False
+            self.preview.canvas.fit_new_route()
         self._refresh_selection()
         self._draw_progress()
 
     def _edited(self, _message: str) -> None:
         self._active_source = 0
+        self._fit_execution = False
         self.panel.set_source("本地")
         if self._sent is not None:
             self.panel.reset_progress()
@@ -227,9 +258,12 @@ class RouteWorkspace(QWidget):
             button.setEnabled(True)
             button.setToolTip(view.origin.text())
         self.use_source(1)
+        if self._view() != 2:
+            self.preview.canvas.fit_new_route()
 
     def use_source(self, source: int) -> None:
         self._active_source = source
+        self._fit_execution = True
         self.panel.set_source("02 原始点" if source == 1 else "03 执行副本")
         self._refresh_route()
 
@@ -242,6 +276,7 @@ class RouteWorkspace(QWidget):
             if view.route is not None:
                 self.tabs.button(index).setText(f"{index + 1:02d} 历史 · {view.table.rowCount()}")
         self._active_source = 0
+        self._fit_execution = False
         self._sent = None
         self.panel.set_source("本地")
         self._draw_progress()

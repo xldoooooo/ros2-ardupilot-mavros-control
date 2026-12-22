@@ -1211,28 +1211,55 @@ def test_resizing_and_observing_locked_route_never_changes_flight() -> None:
         _close_window(window)
 
 
-def test_inspection_wait_preserves_route_and_business_identity() -> None:
-    """03 等待期间拒绝第二份 02 和编辑，保留原序列、目标、业务号及接管。"""
+def _inspection_command(number, shift=0):
     from ground_station_core.upstream.mapping import parse_command
 
-    def command(number, shift=0):
-        data = {"clientNo": "UAV01001", "type": 1, "commandNo": number}
-        if number == "02":
-            data["taskPoints"] = [
-                {"index": i, "x": i + shift, "y": 1, "z": 1, "forwardAngle": 0, "cameraAngle": 0, "photoNo": 10 + i}
-                for i in range(1, 4)
-            ]
-        return parse_command(data, "UAV01001")
+    data = {"clientNo": "UAV01001", "type": 1, "commandNo": number}
+    if number == "02":
+        data["taskPoints"] = [
+            {"index": i, "x": i + shift, "y": 1, "z": 1, "forwardAngle": 0, "cameraAngle": 0, "photoNo": 10 + i}
+            for i in range(1, 4)
+        ]
+    return parse_command(data, "UAV01001")
 
+
+def test_compact_comparison_pages_keep_three_rows_and_business_info() -> None:
+    """短屏只在表内滚动，两个只读对照页均保留来源、业务标识与 XYZ。"""
     window, ros = _window(_operational_snapshot(armed=False))
     try:
+        window.resize(911, 512)
+        window._initialize_simulation()
+        window._handle_upstream_command(_inspection_command("02"))
+        workspace = window.workspace
+        for index, page in enumerate((workspace.original, workspace.execution), 1):
+            workspace.show_page(index)
+            _application().processEvents()
+            page.table.selectRow(1)
+            assert page.origin.isVisible() and page.mapping.isVisible()
+            assert page.mapping.visibleRegion().boundingRect().contains(page.mapping.rect())
+            assert workspace.pages.currentWidget().verticalScrollBar().maximum() == 0
+            assert all(not page.table.isColumnHidden(col) for col in (1, 2, 3))
+            assert page.table.viewport().height() >= sum(page.table.rowHeight(i) for i in range(3))
+            assert ("photoNo 12" if index == 1 else "本地插入") in page.mapping.text()
+        window.resize(1366, 768)
+        _application().processEvents()
+        assert workspace.execution.title_label.isVisible() and not ros.calls
+    finally:
+        _close_window(window)
+
+
+def test_inspection_wait_preserves_route_and_business_identity() -> None:
+    """03 等待期间拒绝第二份 02 和编辑，保留原序列、目标、业务号及接管。"""
+    window, ros = _window(_operational_snapshot(armed=False))
+    try:
+        window.resize(1366, 768)
         window._initialize_simulation()
         panel = window.waypoints
-        window._handle_upstream_command(command("02"))
-        window._handle_upstream_command(command("03"))
+        window._handle_upstream_command(_inspection_command("02"))
+        window._handle_upstream_command(_inspection_command("03"))
         frozen = window.workspace.execution.route
         assert frozen.waypoints[0].x == 1 and len(frozen.waypoints) == 5
-        window._handle_upstream_command(command("02", 20))
+        window._handle_upstream_command(_inspection_command("02", 20))
         assert window.workspace.execution.route is frozen
         assert not any(b.isEnabled() for b in (panel.clear_button, panel.down_button, panel.import_button))
         panel.table.selectRow(0)
@@ -1245,6 +1272,9 @@ def test_inspection_wait_preserves_route_and_business_identity() -> None:
         assert ros.calls[-1][1][0] == frozen.waypoints
         assert ros.calls[-1][1][4] == frozen.photo_nos
         assert window._upstream_sequence.point_indexes == frozen.point_indexes
+        canvas = window.preview.canvas
+        canvas.grab()
+        assert len(canvas.centers) == 5 and all(canvas.rect().contains(p.toPoint()) for p in canvas.centers)
         window.workspace.show_page(2)
         ros.current_snapshot = replace(ros.current_snapshot, active_mode=FlightMode.WAYPOINT,
                                        active_command_sequence=2, waypoint_index=2, waypoint_count=5)
@@ -1257,6 +1287,45 @@ def test_inspection_wait_preserves_route_and_business_identity() -> None:
         ros.results.append(CommandResult(2, 2, "waypoints", False, "已接管"))
         window._refresh()
         assert window._upstream_sequence is None and panel.clear_button.isEnabled()
+    finally:
+        _close_window(window)
+
+
+@pytest.mark.parametrize("view", ["original", "pan", "drag", "follow"])
+def test_inspection_fit_respects_the_operator_view(view) -> None:
+    """02 查看页延后取景，手动相机、正在拖动或跟随时不抢占视角。"""
+    window, _ = _window(_operational_snapshot(armed=False))
+    try:
+        window.resize(1366, 768)
+        window._initialize_simulation()
+        window._handle_upstream_command(_inspection_command("02"))
+        workspace = window.workspace
+        canvas = window.preview.canvas
+        camera = canvas.camera
+        if view == "original":
+            workspace.show_page(1)
+        elif view == "pan":
+            camera.pan(QPointF(45, -21))
+        elif view == "drag":
+            QTest.mousePress(canvas, Qt.MouseButton.LeftButton)
+            assert canvas.interacting
+        else:
+            canvas.set_follow(True)
+            assert canvas.following
+        previous = camera.focus, camera.scale
+        window._handle_upstream_command(_inspection_command("03"))
+        assert (camera.focus, camera.scale) == previous
+        assert canvas.following == (view == "follow")
+        if view == "drag":
+            QTest.mouseRelease(canvas, Qt.MouseButton.LeftButton)
+        if view == "original":
+            assert len(canvas.points) == 3
+            workspace.show_page(2)
+            canvas.grab()
+            assert len(canvas.centers) == 5 and all(canvas.rect().contains(p.toPoint()) for p in canvas.centers)
+        else:
+            workspace.show_page(2)
+            assert (camera.focus, camera.scale) == previous
     finally:
         _close_window(window)
 

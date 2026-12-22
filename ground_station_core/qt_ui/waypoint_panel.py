@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QSignalBlocker, QSize, Qt, Signal
+from PySide6.QtCore import QEvent, QSignalBlocker, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QIntValidator,
     QDragEnterEvent,
@@ -16,11 +16,13 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import (
     QCheckBox,
     QAbstractSpinBox,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QProgressBar,
     QPushButton,
+    QScrollArea,
     QSizePolicy,
     QStyledItemDelegate,
     QTableWidgetItem,
@@ -212,8 +214,12 @@ class WaypointPanel(QWidget):
     # 排队仅表示进入本地发送队列，匹配到机载任务后不再展示该提示。
     QUEUE_MESSAGE = "航点已排队，等待机载服务接收…"
 
-    # 顶部输入、表头和航点行共用的紧凑高度，单位为像素。
+    # 顶部输入和工具按钮沿用主题控件高度。
     _ROW_HEIGHT = CONTROL_HEIGHT
+    # 常规编辑卡、两行执行详情和操作栏共需约 340 个逻辑像素。
+    _SHORT_HEIGHT = 340
+    # 表头、三行航点和常驻执行区按常规行高至少需要 175 个逻辑像素。
+    _DENSE_HEIGHT = 175
 
     # 参数依次为航点、飞行策略、命令生成方式和跟踪控制方式。
     send_requested = Signal(object, object, object, object)
@@ -227,7 +233,8 @@ class WaypointPanel(QWidget):
         """构建数值输入、航点表、排序按钮和执行进度。"""
         super().__init__(parent)
         self.setMinimumWidth(480)
-        self.setMinimumHeight(260)
+        self.setMinimumHeight(96)
+        self._short = False
         self._waypoints: list[Waypoint] = []
         self._result_message = ""
         self._progress_completed = False
@@ -243,9 +250,85 @@ class WaypointPanel(QWidget):
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(6)
-        # 上方编辑卡吃掉多余高度；下方执行卡贴底，高度固定。
-        root.addWidget(self._build_editor_card(), 1)
-        root.addWidget(self._build_execution_card(), 0)
+        self.tools_button = QPushButton()
+        self.tools_button.setObjectName("waypointToolsButton")
+        self.tools_button.setProperty("compact", True)
+        self.tools_button.setProperty("viewTab", True)
+        self.tools_button.setCheckable(True)
+        self.tools_button.hide()
+        # 编辑工具和参数需要滚动时，执行进度、状态与发送仍留在视口内。
+        self.editor_scroll = QScrollArea()
+        self.editor_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.editor_scroll.setWidgetResizable(True)
+        self.editor_scroll.setWidget(self._build_editor_card())
+        root.addWidget(self.editor_scroll, 1)
+        self.execution_card = self._build_execution_card()
+        root.addWidget(self.execution_card)
+        self.tools_button.toggled.connect(self._arrange_editor)
+        self.parameters_button.toggled.connect(self._arrange_editor)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        """按工作区实际分配的高度折叠，拖动日志分隔条也可恢复完整编辑器。"""
+        super().resizeEvent(event)
+        self.table.set_dense(event.size().height() < self._DENSE_HEIGHT)
+        short = event.size().height() < self._SHORT_HEIGHT
+        if self._short == short:
+            return
+        self._short = short
+        # 缩小时保留正在输入的工具或表格，避免切走焦点提交半截数值。
+        if short:
+            editing_tools = any(control.hasFocus() for control in (
+                self.x_input, self.y_input, self.z_input, self.yaw_input, self.property_tag
+            ))
+            with QSignalBlocker(self.tools_button), QSignalBlocker(self.parameters_button):
+                self.tools_button.setChecked(editing_tools)
+                if editing_tools or self.table.state() == self.table.State.EditingState:
+                    self.parameters_button.setChecked(False)
+        self._arrange_editor()
+
+    def _arrange_editor(self) -> None:
+        """短屏默认只显示可独立滚动的航点表，复用原有工具和参数控件。"""
+        short = self._short
+        if short and self.tools_button.isChecked() and self.parameters_button.isChecked():
+            other = self.parameters_button if self.sender() is self.tools_button else self.tools_button
+            with QSignalBlocker(other):
+                other.setChecked(False)
+        parameters = self.parameters_button.isChecked()
+        self._tools_visible = not short or self.tools_button.isChecked()
+        self.tools_button.setVisible(short)
+        self.set_source(self._source)
+        self.parameters_button.setText("参数 ▾" if parameters else "参数 ▸")
+        self.parameters.setVisible(parameters)
+        # 重复 show 会让 Qt 的数值编辑器按旧值重绘，丢失尚未输完的负号。
+        hide_table = short and (parameters or self._tools_visible)
+        if self.table.isHidden() != hide_table:
+            self.table.setHidden(hide_table)
+        for control in (self.editor_card.title_label, self.editor_card.help_icon, self.source_label,
+                        self.coordinates_row, self.controls_row):
+            if control.isHidden() == self._tools_visible:
+                control.setVisible(self._tools_visible)
+        self._sync_properties()
+        self.layout().setSpacing(2 if short else 6)
+        margins = (5, 0, 5, 0) if short else (10, 6, 10, 6)
+        self.editor_card.layout().setContentsMargins(*margins)
+        self.editor_card.layout().setSpacing(0 if short else 6)
+        self.editor_card.content_layout.setSpacing(2 if short else 6)
+        self.table.setMinimumHeight(60 if short else 112)
+        self.action_row.setSpacing(3 if short else 6)
+        self.execution_card.layout().setContentsMargins(*margins)
+        self.execution_card.content_layout.setSpacing(1 if short else 5)
+        self.status_label.setWordWrap(parameters and not short)
+        max_height = self.status_label.fontMetrics().height() if short else self.maximumHeight()
+        self.status_label.setMaximumHeight(max_height)
+        if parameters:
+            # 等滚动区应用展开后的尺寸，再将参数区滚入视口。
+            QTimer.singleShot(0, self, self._reveal_parameters)
+        else:
+            self.editor_scroll.verticalScrollBar().setValue(0)
+
+    def _reveal_parameters(self) -> None:
+        if self.parameters.isVisible():
+            self.editor_scroll.ensureWidgetVisible(self.parameters, 0, 0)
 
     def _build_editor_card(self) -> Card:
         """创建航点输入与可伸缩表格：仅中间列表随面板高度变长。"""
@@ -255,6 +338,7 @@ class WaypointPanel(QWidget):
             "巡检与校准可同时勾选；沿窗仅校准点使用，首个校准点忽略。",
         )
         self.editor_card = card
+        self._tools_visible = True
         card.layout().setContentsMargins(10, 6, 10, 6)
         card.layout().setSpacing(6)
         card.content_layout.setSpacing(6)
@@ -270,7 +354,9 @@ class WaypointPanel(QWidget):
             QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Expanding
         )
         # 标签与输入同排：X [框] Y [框] Z [框] Yaw [框]，压缩顶部高度留给列表。
-        coords = QHBoxLayout()
+        self.coordinates_row = QWidget()
+        coords = QHBoxLayout(self.coordinates_row)
+        coords.setContentsMargins(0, 0, 0, 0)
         coords.setSpacing(3)
         self.x_input = self._coordinate_input(
             -WAYPOINT_HORIZONTAL_LIMIT_METERS,
@@ -328,7 +414,7 @@ class WaypointPanel(QWidget):
         self.add_current_button.clicked.connect(self._add_current_waypoint)
         coords.addWidget(self.add_current_button, 0)
         # stretch=0：坐标与添加操作固定为单行，把纵向空间留给表格。
-        card.content_layout.addLayout(coords, 0)
+        card.content_layout.addWidget(self.coordinates_row)
 
         self.table = WaypointDropTable()
         self.table.set_editable(True)
@@ -384,7 +470,9 @@ class WaypointPanel(QWidget):
         self.selected_detail.setWordWrap(True)
         card.content_layout.addWidget(self.selected_detail)
 
-        controls = QHBoxLayout()
+        self.controls_row = QWidget()
+        controls = QHBoxLayout(self.controls_row)
+        controls.setContentsMargins(0, 0, 0, 0)
         # 七个紧凑操作在面板最小宽度下也需完整显示文字；多余宽度仍由中间 stretch 吸收。
         controls.setSpacing(4)
         assets = Path(__file__).resolve().parent / "assets"
@@ -442,7 +530,7 @@ class WaypointPanel(QWidget):
         self.export_button.clicked.connect(self.export_file_requested)
         controls.addWidget(self.export_button)
         # stretch=0：排序/清空条贴在表格下方、随卡片但不抢高度。
-        card.content_layout.addLayout(controls, 0)
+        card.content_layout.addWidget(self.controls_row)
 
         # Card 外层默认不给 content 伸缩；仅本卡让 content 吃掉多余高度。
         card_root = card.layout()
@@ -464,7 +552,7 @@ class WaypointPanel(QWidget):
         )
         card.layout().setContentsMargins(10, 6, 10, 6)
         card.content_layout.setSpacing(5)
-        action_row = QHBoxLayout()
+        action_row = self.action_row = QHBoxLayout()
         action_row.setSpacing(6)
         self.progress = QProgressBar()
         self.progress.setObjectName("waypointProgress")
@@ -493,14 +581,9 @@ class WaypointPanel(QWidget):
         self.parameters_button.setCheckable(True)
         self.parameters_button.setObjectName("parametersButton")
         self.parameters = QWidget()
-        self.parameters_button.toggled.connect(self.parameters.setVisible)
-        self.parameters_button.toggled.connect(self.status_label.setWordWrap)
-        self.parameters_button.toggled.connect(
-            lambda expand: self.parameters_button.setText("参数 ▾" if expand else "参数 ▸")
-        )
         fields = QVBoxLayout(self.parameters)
         fields.setContentsMargins(0, 0, 0, 0)
-        card.content_layout.addWidget(self.parameters)
+        self.editor_card.content_layout.addWidget(self.parameters)
         self.parameters.hide()
         # 策略保持直接可选。收起时只需一行，完整组合由提示和展开区提供。
         selection_row = QHBoxLayout()
@@ -519,6 +602,7 @@ class WaypointPanel(QWidget):
         self.strategy_combo.setMinimumWidth(113)
         action_row.insertWidget(0, self.strategy_combo)
         action_row.insertWidget(1, self.parameters_button)
+        action_row.insertWidget(0, self.tools_button)
 
         self.reference_combo = DownwardComboBox()
         self.reference_combo.setObjectName("waypointReferenceGeneratorCombo")
@@ -851,10 +935,10 @@ class WaypointPanel(QWidget):
         row = self.table.currentRow()
         valid = 0 <= row < len(self._waypoints)
         compact = self.table.compact or self.property_tag.hasFocus()
-        self.expand_button.setVisible(self.table.compact)
-        self.properties_row.setVisible(compact and valid)
+        self.expand_button.setVisible(self._tools_visible and self.table.compact)
+        self.properties_row.setVisible(self._tools_visible and compact and valid)
         self.properties_row.setEnabled(self._editing_enabled)
-        self.selected_detail.setVisible(not compact and valid)
+        self.selected_detail.setVisible(self._tools_visible and not compact and valid)
         if not valid:
             return
         point = self._waypoints[row]
@@ -871,6 +955,11 @@ class WaypointPanel(QWidget):
         self._source = source
         lock = "可编辑" if self._editing_enabled else "只读"
         self.source_label.setText(f"{source} · {len(self._waypoints)} 点 · {lock}")
+        action = "编辑" if self._editing_enabled else "只读"
+        opened = self.tools_button.isChecked()
+        self.tools_button.setText("返回列表" if opened else f"{source.partition(' ')[0]} {action} ▸")
+        hint = "收起工具，返回活动列表" if opened else "展开航点工具、导入与导出"
+        self.tools_button.setToolTip(self.source_label.text() + "\n" + hint)
 
     def _remove_selected(self) -> None:
         """删除当前选中行并保持邻近选择。"""
@@ -969,6 +1058,9 @@ class WaypointPanel(QWidget):
 
     def apply_availability(self, state: UiAvailability, *, inspection_locked: bool = False) -> None:
         """仅在已启动仿真/实机会话时可编辑；上传仍受完整飞行门控。"""
+        if self._short and self._editing_enabled and not state.waypoint_edit:
+            self.tools_button.setChecked(False)
+            self.parameters_button.setChecked(False)
         self._inspection_locked = inspection_locked
         self._editing_enabled = state.waypoint_edit
         self._configuration_enabled = state.waypoint_configuration

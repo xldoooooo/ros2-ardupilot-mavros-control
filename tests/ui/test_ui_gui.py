@@ -416,6 +416,105 @@ def test_header_uses_authoritative_pose_and_takeoff_gate_in_both_sessions() -> N
             _close_window(window)
 
 
+def test_header_keeps_protective_landing_visible_on_every_page_until_recovery() -> None:
+    """普通消息、换页和折叠详情不能覆盖保护原因，历史原因不能污染恢复后的状态。"""
+    from ground_station_core.models import FlightMode, WaypointFlightStrategy
+
+    app = _application()
+    hover = _operational_snapshot(armed=True)
+    landing = replace(hover, active_mode=FlightMode.LAND, autopilot_mode="LAND", controller_active=False)
+    cause = "检测到多个姿态 setpoint 发布者"
+    protected = replace(landing, setpoint_conflict=True, failsafe_reason=cause)
+    window, ros = _window(protected)
+    try:
+        window._environment_active = True
+        window._connection_mode = "hardware"
+        panel, chip = window.operations, window.readiness
+        window.resize(1280, 720)
+        # 使用真实导航和公共顶栏，工具内容用占位控件避免接触外部服务。
+        with patch.object(window, "_create_tool", side_effect=lambda key: QLabel(key)):
+            for page in ("flight", "upstream", "files", "correction", "camera"):
+                window._show_page(page)
+                window.show_log_action.setChecked(False)
+                window._refresh()
+                window.activity_banner.set_message("普通消息", LogLevel.INFO, state="success")
+                window._refresh()
+                app.processEvents()
+                assert not panel.engineering_toggle.isChecked() and not window.log_panel.isVisible()
+                assert chip.isVisible() and chip.property("tone") == "bad"
+                assert "保护降落" in chip.text() and "姿态发布冲突" in chip.text()
+                assert chip.fontMetrics().horizontalAdvance(chip.text()) <= chip.contentsRect().width()
+                assert cause in chip.toolTip() and "LAND" in window.flight_mode.text()
+                assert panel.land_button.isEnabled() and not panel.hover_button.isEnabled()
+
+        window.resize(820, 460)
+        ros.current_snapshot = replace(
+            protected, local_position_valid=False, flight_strategy=WaypointFlightStrategy.HOVER_ON_OBSTACLE,
+        )
+        window._refresh()
+        app.processEvents()
+        assert "姿态发布冲突" in chip.text() and "定位失效" in chip.text()
+        assert chip.fontMetrics().horizontalAdvance(chip.text()) <= chip.contentsRect().width()
+        # 冲突消失后若机载仍处于保护降落，继续显示原因，直到模式或原因解除。
+        ros.current_snapshot = replace(landing, failsafe_reason=cause)
+        window._refresh()
+        assert "保护降落" in chip.text() and "冲突" in chip.text()
+        ros.current_snapshot = landing
+        window._refresh()
+        assert chip.text() == "已武装 · 降落" and chip.property("tone") == "active"
+        assert cause not in chip.toolTip() and panel.land_button.isEnabled()
+        ros.current_snapshot = replace(hover, failsafe_reason=cause)
+        window._refresh()
+        assert "悬停" in chip.text() and cause not in chip.toolTip()
+        assert panel.hover_button.isEnabled()
+        ros.current_snapshot = replace(_operational_snapshot(armed=False), failsafe_reason=cause)
+        window._refresh()
+        assert chip.text() == "可起飞" and chip.property("tone") == "good"
+        assert not ros.calls
+    finally:
+        _close_window(window)
+
+
+def test_header_shows_live_control_faults_without_changing_landing_gate() -> None:
+    """已武装时常显当前冲突和定位失效；控制权丢失时仍保留机载保护原因。"""
+    from ground_station_core.models import FlightMode
+
+    app = _application()
+    hover = _operational_snapshot(armed=True)
+    window, ros = _window(hover)
+    try:
+        window.resize(911, 512)
+        window._initialize_simulation()
+        window.show_log_action.setChecked(False)
+        panel, chip = window.operations, window.readiness
+        for fault, expected in (
+            (replace(hover, setpoint_conflict=True), "姿态发布冲突"),
+            (replace(hover, local_position_valid=False), "定位失效"),
+            (replace(hover, navigation_frame="map", navigation_ready=False), "地图定位失效"),
+            (replace(hover, thrust_mode_verified=False), "推力未验证"),
+        ):
+            ros.current_snapshot = fault
+            window._refresh()
+            app.processEvents()
+            assert expected in chip.text() and chip.property("tone") == "bad"
+            assert chip.fontMetrics().horizontalAdvance(chip.text()) <= chip.contentsRect().width()
+            assert panel.land_button.isEnabled() and not panel.hover_button.isEnabled()
+        ros.current_snapshot = replace(
+            hover, active_mode=FlightMode.FAILSAFE, control_authority=False,
+            failsafe_reason="地面站控制租约超时",
+        )
+        window._refresh()
+        assert "保护悬停" in chip.text() and "租约超时" in chip.text()
+        assert not panel.land_button.isEnabled()
+        ros.current_snapshot = hover
+        window._refresh()
+        assert "悬停" in chip.text() and chip.property("tone") == "active"
+        assert panel.land_button.isEnabled() and panel.hover_button.isEnabled()
+        assert not ros.calls
+    finally:
+        _close_window(window)
+
+
 def test_log_and_flight_summary_remain_visible_on_short_desktop() -> None:
     """720p 的两类日志均不能遮住活动航线、校准提示、任务进度及接管。"""
     from ground_station_core.models import FlightMode

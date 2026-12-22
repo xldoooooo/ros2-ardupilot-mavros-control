@@ -87,7 +87,8 @@ class RouteTable(QTableWidget):
             self.setItemDelegateForColumn(column, checks)
         self.setWordWrap(False)
         self.verticalHeader().hide()
-        self.verticalHeader().setMinimumSectionSize(28)
+        # 最小值固定；动态调大 Qt 会给已有行写入单独高度，阻止宽屏恢复默认行高。
+        self.verticalHeader().setMinimumSectionSize(22)
         header = self.horizontalHeader()
         header.setMinimumSectionSize(28)
         header.setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
@@ -97,6 +98,7 @@ class RouteTable(QTableWidget):
         self.horizontalHeaderItem(8).setToolTip("沿用滑窗，仅校准点生效；首个校准忽略此选项")
         self.horizontalHeaderItem(9).setToolTip("按表序推算的计划规则，不代表服务端当前滑窗")
         self.compact = False
+        self._dense = False
         self._editable = False
         self._progress = (0, -1)
         self._widths = []
@@ -184,17 +186,26 @@ class RouteTable(QTableWidget):
                 cell.setData(Qt.ItemDataRole.UserRole, (rule, summary))
                 cell.setText(summary if self.compact else rule)
 
+    def set_dense(self, dense: bool) -> None:
+        """短屏保持单行航点，按实际字体留出复选框和数字编辑器所需高度。"""
+        if dense == self._dense:
+            return
+        self._dense = dense
+        self.measure()
+
     def measure(self) -> None:
         """按实际字体、符号和当前最长数值定列宽；保留整行变化时的少量回差。"""
         fm = self.fontMetrics()
         hf = self.horizontalHeader().fontMetrics()
-        self._widths = [hf.horizontalAdvance(title) + 14 for title in _HEADERS]
+        header_padding = 12 if self._dense else 14
+        value_padding = 8 if self._dense else 14
+        self._widths = [hf.horizontalAdvance(title) + header_padding for title in _HEADERS]
         for column, sample in ((0, "256 ▶"), (1, "+0.00"), (2, "+0.00"), (3, "+0.00"),
                                (4, "-180.0"), (7, "Tag ID")):
             width = max((fm.horizontalAdvance(self.item(i, column).text())
                          for i in range(self.rowCount())), default=0)
-            self._widths[column] = max(self._widths[column], max(width, fm.horizontalAdvance(sample)) + 14)
-        self.horizontalHeader().setFixedHeight(max(30, hf.height() + 8))
+            self._widths[column] = max(self._widths[column], max(width, fm.horizontalAdvance(sample)) + value_padding)
+        self.horizontalHeader().setFixedHeight(max(22, hf.height() + 3) if self._dense else max(30, hf.height() + 8))
         self._fit()
 
     def full_width(self) -> int:
@@ -203,7 +214,8 @@ class RouteTable(QTableWidget):
     def _fit(self) -> None:
         """只调整列几何。输入 Tag 期间保持该列可见，以免 Qt 结束编辑。"""
         width = self.viewport().width()
-        compact = width < sum(self._widths) + (10 if self.compact else 0)
+        # 矮屏若再把任务折成两行，会挤掉下一目标。超长数值只让表内横向滚动。
+        compact = not self._dense and width < sum(self._widths) + (10 if self.compact else 0)
         if self.state() == self.State.EditingState and self.currentColumn() == 7:
             compact = False
         if compact != self.compact:
@@ -220,6 +232,8 @@ class RouteTable(QTableWidget):
         # 宽裕时增大点击区域，长列表仍保持紧凑。
         height = max(30, self.fontMetrics().height() + 10,
                      min(42, self.viewport().height() // max(6, self.rowCount())))
+        if self._dense:
+            height = max(22, self.fontMetrics().height() + 3)
         if compact:
             widths[5:9] = [0] * 4
             widths[9] = max(self.fontMetrics().horizontalAdvance("巡检+校准 · 重开") + 14,
