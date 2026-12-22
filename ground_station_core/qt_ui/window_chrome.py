@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QEvent, Qt, QTimer
-from PySide6.QtGui import QMouseEvent, QResizeEvent
+from PySide6.QtGui import QHideEvent, QMouseEvent, QResizeEvent
 from PySide6.QtWidgets import (
+    QDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -101,6 +102,8 @@ class ShadowWindowChromeMixin:
 
     def _sync_window_chrome(self) -> None:
         """同步普通/最大化状态下的留边、投影和控制按钮。"""
+        if getattr(self, "_embedded", False):
+            return
         maximized = self.isMaximized() or self.isFullScreen()
         frame_margin = 0 if maximized else self._SHADOW_MARGIN
         content_margin = frame_margin + 1
@@ -133,7 +136,7 @@ class ShadowWindowChromeMixin:
 
     def _resize_edges_at(self, x: float, y: float) -> Qt.Edge:
         """把透明留边命中位置转换为原生窗口缩放边。"""
-        if self.isMaximized() or self.isFullScreen():
+        if getattr(self, "_embedded", False) or self.isMaximized() or self.isFullScreen():
             return Qt.Edge(0)
         band = self._SHADOW_MARGIN
         edges = Qt.Edge(0)
@@ -165,6 +168,14 @@ class ShadowWindowChromeMixin:
         if edges & (Qt.Edge.TopEdge | Qt.Edge.BottomEdge):
             return Qt.CursorShape.SizeVerCursor
         return None
+
+    def hideEvent(self, event: QHideEvent) -> None:
+        """切离内嵌页时撤销其未确认的操作，避免浮窗留在其他工作区。"""
+        if getattr(self, "_embedded", False) and not event.spontaneous():
+            for dialog in self.findChildren(QDialog):
+                if dialog.isVisible():
+                    dialog.reject()
+        super().hideEvent(event)
 
     def resizeEvent(self, event: QResizeEvent) -> None:  # noqa: N802
         """窗口变化时保持背景框和阴影覆盖完整客户区。"""

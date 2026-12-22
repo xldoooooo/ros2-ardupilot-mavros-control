@@ -192,9 +192,12 @@ def test_cancelled_inspection_countdown_never_sends_or_retries(cancel_kind) -> N
     """取消、Esc、关闭及控制权丢失均终止组合，原定时器不会补发。"""
     window, ros = _hardware_window(armed=False)
 
+    observed = []
+
     def cancel() -> None:
         """在倒计时尚未结束时操作真实 Qt 消息框或权威快照。"""
         dialog = window._upstream_countdown
+        observed.append((dialog.informativeText(), window.waypoints.clear_button.isEnabled()))
         if cancel_kind == "button":
             dialog.button(QMessageBox.StandardButton.Cancel).click()
         elif cancel_kind == "escape":
@@ -208,8 +211,10 @@ def test_cancelled_inspection_countdown_never_sends_or_retries(cancel_kind) -> N
         window.waypoints.replace_waypoints(((1.0, 0.0, 0.5, 0.0),), "倒计时取消测试")
         QTimer.singleShot(150, cancel)
         window._handle_upstream_command(_command("03"))
+        assert "人工接管请先取消倒计时" in observed[0][0] and not observed[0][1]
         assert window._upstream_countdown is None
         assert window._upstream_sequence is None
+        assert window.waypoints.clear_button.isEnabled()
         QTest.qWait(3100)
         assert not ros.calls
     finally:

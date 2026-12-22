@@ -345,7 +345,7 @@ def test_waypoint_responsive_two_column_splitters() -> None:
         window._environment_active = True
         window._connection_mode = "simulation"
         window._refresh()
-        assert not window.log_panel.isVisible()
+        assert window.log_panel.isVisible() and window.show_log_action.isChecked()
         window._reset_layout()
         for width, height in ((1180, 700), (1800, 1000)):
             window.resize(width, height)
@@ -830,8 +830,10 @@ def test_running_waypoint_result_does_not_reset_existing_progress() -> None:
         window.waypoints.x_input.setValue(2.0)
         window.waypoints.add_button.click()
         window._refresh()
+        window.waypoints.queue_progress(7, 2)
         window.waypoints.set_result("任务执行中", running=True)
-        progressed = replace(ros.current_snapshot, waypoint_count=2, waypoint_index=1)
+        progressed = replace(ros.current_snapshot, active_mode=FlightMode.WAYPOINT,
+                             active_command_sequence=7, waypoint_count=2, waypoint_index=1)
         window.waypoints.update_progress(progressed)
         before = (
             window.waypoints.progress.value(),
@@ -860,10 +862,11 @@ def test_waypoint_progress_counts_reached_points_not_current_target() -> None:
     """飞向首点时为 0 格、切到次点时为 1 格，可靠完成后才满格。"""
     window, ros = _window(_operational_snapshot(armed=True))
     try:
-        window.waypoints.set_result("任务执行中", running=True)
+        window.waypoints.queue_progress(7, 2)
         to_first = replace(
             ros.current_snapshot,
             active_mode=FlightMode.WAYPOINT,
+            active_command_sequence=7,
             waypoint_count=2,
             waypoint_index=1,
         )
@@ -898,7 +901,7 @@ def test_waypoint_terminal_result_fills_progress_when_land_hides_hover_status() 
             ),
             "竞态测试",
         )
-        window.waypoints.set_result("任务执行中", running=True)
+        window.waypoints.queue_progress(7, 2)
         window._waypoint_running = True
         window._active_waypoint_ticket = 7
         window._pending_commands.add("waypoints")
@@ -907,6 +910,7 @@ def test_waypoint_terminal_result_fills_progress_when_land_hides_hover_status() 
         to_last = replace(
             ros.current_snapshot,
             active_mode=FlightMode.WAYPOINT,
+            active_command_sequence=7,
             waypoint_index=2,
             waypoint_count=2,
         )
@@ -1086,8 +1090,9 @@ def test_offline_comparison_pages_do_not_restage_or_upload() -> None:
 
         # 手动上传活动列表时，不能给只读业务页错误标注任务进度。
         workspace.submitted(received, False)
+        panel.queue_progress(5, len(received))
         snapshot = replace(ros.current_snapshot, active_mode=FlightMode.WAYPOINT,
-                           waypoint_index=1, waypoint_count=1)
+                           active_command_sequence=5, waypoint_index=1, waypoint_count=1)
         workspace.update_status(snapshot, True, None)
         assert window.preview.canvas.current == 0
         workspace.show_page(1)
@@ -1171,9 +1176,11 @@ def test_resizing_and_observing_locked_route_never_changes_flight() -> None:
 
         window.workspace.submitted(points, False)
         window._waypoint_running = True
+        panel.queue_progress(7, 2)
         panel.set_result("执行中", True)
         ros.current_snapshot = replace(
-            ros.current_snapshot, active_mode=FlightMode.WAYPOINT, waypoint_count=2, waypoint_index=2
+            ros.current_snapshot, active_mode=FlightMode.WAYPOINT, active_command_sequence=7,
+            waypoint_count=2, waypoint_index=2
         )
         window._refresh()
         window.preview.row_selected.emit(0)
@@ -1181,6 +1188,7 @@ def test_resizing_and_observing_locked_route_never_changes_flight() -> None:
         QTest.keyClick(table, Qt.Key.Key_C, Qt.KeyboardModifier.ControlModifier)
         assert "-9999.12" in _application().clipboard().text()
         assert "2147483647" in _application().clipboard().text()
+        assert "SPACE" not in window.operations.hover_button.text()
         for key in (Qt.Key.Key_W, Qt.Key.Key_Space):
             QTest.keyClick(table, key)
         assert window.preview.canvas.current == 1 and window.preview.canvas.selected == 0
@@ -1191,5 +1199,105 @@ def test_resizing_and_observing_locked_route_never_changes_flight() -> None:
         assert "最近记录" in panel.status_label.text() and panel.progress.value() == 1
         assert window.preview.canvas.current == -1 and not window.preview.canvas.trace
         assert not changes and not ros.calls
+    finally:
+        _close_window(window)
+
+
+def test_inspection_wait_preserves_route_and_business_identity() -> None:
+    """03 等待期间拒绝第二份 02 和编辑，保留原序列、目标、业务号及接管。"""
+    from ground_station_core.upstream.mapping import parse_command
+
+    def command(number, shift=0):
+        data = {"clientNo": "UAV01001", "type": 1, "commandNo": number}
+        if number == "02":
+            data["taskPoints"] = [
+                {"index": i, "x": i + shift, "y": 1, "z": 1, "forwardAngle": 0, "cameraAngle": 0, "photoNo": 10 + i}
+                for i in range(1, 4)
+            ]
+        return parse_command(data, "UAV01001")
+
+    window, ros = _window(_operational_snapshot(armed=False))
+    try:
+        window._initialize_simulation()
+        panel = window.waypoints
+        window._handle_upstream_command(command("02"))
+        window._handle_upstream_command(command("03"))
+        frozen = window.workspace.execution.route
+        assert frozen.waypoints[0].x == 1 and len(frozen.waypoints) == 5
+        window._handle_upstream_command(command("02", 20))
+        assert window.workspace.execution.route is frozen
+        assert not any(b.isEnabled() for b in (panel.clear_button, panel.down_button, panel.import_button))
+        panel.table.selectRow(0)
+        panel.down_button.click()
+        panel.clear_button.click()
+        assert panel.waypoints == frozen.waypoints
+        ros.current_snapshot = _operational_snapshot(armed=True)
+        ros.results.append(CommandResult(1, 1, "takeoff", True, "完成"))
+        window._refresh()
+        assert ros.calls[-1][1][0] == frozen.waypoints
+        assert ros.calls[-1][1][4] == frozen.photo_nos
+        assert window._upstream_sequence.point_indexes == frozen.point_indexes
+        window.workspace.show_page(2)
+        ros.current_snapshot = replace(ros.current_snapshot, active_mode=FlightMode.WAYPOINT,
+                                       active_command_sequence=2, waypoint_index=2, waypoint_count=5)
+        window._refresh()
+        assert window.preview.canvas.current == 1
+        assert window.operations.land_button.isEnabled() and window.operations.hover_button.isEnabled()
+        assert "已排队" not in window.activity_banner.message_label.text()
+        window.operations.hover_button.click()
+        assert ros.calls[-1][0] == "hover"
+        ros.results.append(CommandResult(2, 2, "waypoints", False, "已接管"))
+        window._refresh()
+        assert window._upstream_sequence is None and panel.clear_button.isEnabled()
+    finally:
+        _close_window(window)
+
+
+def test_progress_distinguishes_pending_rejected_and_external_mission() -> None:
+    """上一任务和旁观的目标不能投影到新列表，即使点数相同。"""
+    previous = replace(_operational_snapshot(armed=True), waypoint_count=5, waypoint_index=5)
+    window, ros = _window(previous)
+    try:
+        window._initialize_simulation()
+        panel = window.waypoints
+        panel.complete_progress(5, 5)
+        panel.replace_waypoints(((1., 0., 1., 0.), (2., 0., 1., 0.)), "新任务")
+        window._refresh()
+        ticket = window._send_waypoints(panel.waypoints)
+        assert "等待" in panel.progress.format() and panel.progress.maximum() == 2
+        ros.current_snapshot = replace(previous, active_mode=FlightMode.WAYPOINT,
+                                       active_command_sequence=77, waypoint_count=2, waypoint_index=2)
+        window._refresh()
+        assert panel.progress.value() == 0 and window.preview.canvas.current == -1
+        ros.current_snapshot = previous
+        ros.results.append(CommandResult(1, ticket, "waypoints", False, "拒绝测试"))
+        window._refresh()
+        assert "拒绝" in window.workspace.summary.text() and "0/5" not in panel.progress.format()
+        panel.clear_waypoints()
+        ros.current_snapshot = replace(previous, active_mode=FlightMode.WAYPOINT, waypoint_index=3,
+                                       active_command_sequence=76, control_authority=False)
+        window._refresh()
+        assert "3/5" in window.workspace.summary.text() and "未关联" in window.workspace.summary.text()
+        assert window.preview.canvas.current == -1
+    finally:
+        _close_window(window)
+
+
+def test_conflict_stops_pose_capture_and_calibration_history_does_not_move() -> None:
+    """发布者冲突期间禁用采点，恢复唯一定位后允许无控制权采集。"""
+    state = replace(_operational_snapshot(armed=True), control_authority=False, waypoint_index=3,
+                    calibration_job_id="last", calibration_detail="上一步完成")
+    window, ros = _window(replace(state, endpoint_conflict=True))
+    try:
+        window._initialize_simulation()
+        panel = window.waypoints
+        assert panel.add_button.isEnabled() and not panel.add_current_button.isEnabled()
+        assert "冲突" in panel.add_current_button.toolTip()
+        ros.current_snapshot = state
+        window._refresh()
+        panel.add_current_button.click()
+        assert len(panel.waypoints) == 1
+        window._refresh()
+        assert "最近校准" in panel.status_label.text() and "#3" not in panel.status_label.text()
     finally:
         _close_window(window)

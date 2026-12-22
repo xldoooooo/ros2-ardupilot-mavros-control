@@ -238,3 +238,119 @@ def test_follow_does_not_extend_selection_or_replace_original() -> None:
         assert "新行" in panel.displayed_text
     finally:
         _dispose(panel)
+
+
+def test_click_record_highlights_complete_event_without_stealing_drag_selection() -> None:
+    """单击整条记录可复制，连续刷新和打开原文不会覆盖选择。"""
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QTextCursor
+
+    app = _application()
+    events = EventLog()
+    panel = LogPanel(events)
+    panel.resize(1260, 140)
+    panel.show()
+    assert QTest.qWaitForWindowExposed(panel)
+    try:
+        events.info("lease", "first line\nsecond line")
+        events.warn("navigation", "navigation delayed")
+        panel.poll()
+        viewer = panel.viewer
+        cursor = viewer.document().find("second line")
+        cursor.setPosition(cursor.selectionStart() + 2)
+        QTest.mouseClick(viewer.viewport(), Qt.MouseButton.LeftButton, pos=viewer.cursorRect(cursor).center())
+        selection = viewer.textCursor().selectedText()
+        assert "lease" in selection and "first line" in selection and "second line" in selection
+        assert "delayed" not in selection
+        assert viewer.extraSelections()
+        events.info("upstream", "arrived later")
+        panel.poll()
+        panel.records.original_button.click()
+        assert "second line" in panel.records.original.toPlainText()
+        assert viewer.textCursor().selectedText() == selection
+        panel.records.original_button.click()
+        assert viewer.extraSelections()
+        QTest.keyClick(viewer, Qt.Key.Key_Escape)
+        assert not viewer.textCursor().hasSelection()
+        assert not viewer.extraSelections()
+
+        app.processEvents()
+        # 拖动继续使用 Qt 原生字级选区，而非强制整行。
+        cursor = viewer.document().find("navigation delayed")
+        cursor.setPosition(cursor.selectionStart())
+        start = viewer.cursorRect(cursor).center()
+        cursor.movePosition(QTextCursor.MoveOperation.Right, QTextCursor.MoveMode.MoveAnchor, 3)
+        end = viewer.cursorRect(cursor).center()
+        QTest.mousePress(viewer.viewport(), Qt.MouseButton.LeftButton, pos=start)
+        QTest.mouseMove(viewer.viewport(), end)
+        QTest.mouseRelease(viewer.viewport(), Qt.MouseButton.LeftButton, pos=end)
+        assert viewer.textCursor().selectedText() == "nav"
+    finally:
+        _dispose(panel)
+
+
+def test_grouped_sources_bound_popup_and_filter_archived_and_live_rows(monkeypatch) -> None:
+    """远端动态名字归在一组，分类同时作用于当前记录和归档历史。"""
+    monkeypatch.setattr("ground_station_core.qt_ui.log_panel._HISTORY_CACHE_SIZE", 4)
+    _application()
+    events = EventLog()
+    panel = LogPanel(events)
+    panel.show()
+    try:
+        events.info("onboard", "archived")
+        for index in range(60):
+            events.info(f"remote-rosout:node_{index:02d}", f"message #{index}")
+        events.info("other", "other source")
+        panel.poll()
+        assert panel.group_filter.count() < 12
+        assert panel.source_filter.isHidden()
+        panel.group_filter.setCurrentIndex(panel.group_filter.findData("飞控与权限"))
+        events.info("lease", "live")
+        panel.poll()
+        _wait_for(lambda: not panel._loading_history)
+        assert "archived" in panel.displayed_text and "live" in panel.displayed_text
+        assert "message #" not in panel.displayed_text and "other source" not in panel.displayed_text
+        panel.group_filter.setCurrentIndex(panel.group_filter.findData("远端 ROS"))
+        assert panel.source_filter.count() == 61
+        assert panel.source_filter.maxVisibleItems() <= 10
+        panel.source_filter.setCurrentIndex(panel.source_filter.findData("remote-rosout:node_00"))
+        _wait_for(lambda: not panel._loading_history)
+        assert "message #0" in panel.displayed_text and "message #1" not in panel.displayed_text
+        assert "命中 1" in panel.hit_label.text()
+    finally:
+        _dispose(panel)
+
+
+def test_short_log_bar_retains_level_filters_counts_and_original() -> None:
+    """小屏一排工具栏可切换等级，放大后原控件与滚动阅读位置不被重建。"""
+    app = _application()
+    events = EventLog()
+    panel = LogPanel(events)
+    panel.resize(857, 100)
+    panel.show()
+    try:
+        for index in range(6):
+            events.info("lease", f"info {index}" + "x" * 150)
+        events.warn("lease", "warning")
+        panel.poll()
+        panel.group_filter.setCurrentIndex(panel.group_filter.findData("飞控与权限"))
+        app.processEvents()
+        assert panel.level_button.isVisible()
+        assert panel.viewer.viewport().height() >= 2 * panel.viewer.fontMetrics().height()
+        assert panel.records.original_button.isVisible() and panel.source_filter.isVisible()
+        panel.level_menu.aboutToShow.emit()
+        actions = {action.text(): action for action in panel.level_menu.actions()}
+        actions["仅异常"].trigger()
+        assert panel.selected_levels() == {LogLevel.WARN, LogLevel.ERROR}
+        assert "info" not in panel.displayed_text and "warning" in panel.displayed_text
+        assert "命中 1" in panel.compact_count.text()
+        panel.records.original_button.click()
+        panel.resize(1300, 180)
+        app.processEvents()
+        assert panel.level_checks[LogLevel.WARN].isVisible()
+        assert not panel.level_checks[LogLevel.INFO].isChecked()
+        assert "warning" in panel.records.original.toPlainText()
+        panel.reset_button.click()
+        assert "info" in panel.displayed_text
+    finally:
+        _dispose(panel)

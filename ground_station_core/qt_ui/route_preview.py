@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 
-from PySide6.QtCore import QSignalBlocker, Qt, Signal
+from PySide6.QtCore import QSignalBlocker, QSize, Qt, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QButtonGroup,
@@ -26,6 +26,22 @@ from ..models import VehicleSnapshot
 from ..waypoint_io import Waypoint
 from .preview_tags import PreviewTags
 from .route_canvas import RouteCanvas
+from .theme import CONTROL_HEIGHT
+
+
+class _TagTable(QTableWidget):
+    """使用可滚动表格自身的最小可读高度，避免外层工作区按默认 192 px 撑开。"""
+
+    def sizeHint(self) -> QSize:
+        hint = super().sizeHint()
+        hint.setHeight(self.minimumHeight())
+        return hint
+
+    def resizeEvent(self, event) -> None:
+        """表格收起时也会跟随任务选点，展开或缩小时把关联行滚入视口。"""
+        super().resizeEvent(event)
+        if self.currentItem() is not None:
+            self.scrollToItem(self.currentItem())
 
 
 class RoutePreview(QFrame):
@@ -40,12 +56,14 @@ class RoutePreview(QFrame):
         self.tags = PreviewTags()
         self._session = None
         self._manual = False
+        self._short = False
+        self._compact_details = False
         self._closed = False
         self._links: dict[int, list[int]] = {}
         self._tag_ids = []
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(11, 9, 11, 8)
-        layout.setSpacing(6)
+        layout.setContentsMargins(9, 7, 9, 7)
+        layout.setSpacing(4)
         header = QHBoxLayout()
         header.setSpacing(3)
         title = QLabel("航线预览")
@@ -54,20 +72,20 @@ class RoutePreview(QFrame):
         header.addStretch()
         self.tag_layer = QCheckBox("地面 Tag")
         self.tag_layer.setToolTip("只读飞机标记表 · 仅在水平参考可核对时叠加，Z 为示意高度")
-        self.tag_layer.setStyleSheet("color:#7351ae; spacing:4px;")
         header.addWidget(self.tag_layer)
         header.addStretch()
         self.canvas = RouteCanvas()
         self.view_group = QButtonGroup(self)
         for mode in ("3D", "俯视", "高度剖面"):
             button = self._button(mode)
+            button.setProperty("viewTab", True)
             button.setCheckable(True)
             button.setChecked(mode == "3D")
             button.setToolTip(f"切换至{mode}，再次点击复位")
             button.setAccessibleName(f"航线{mode}视图与复位")
             self.view_group.addButton(button)
             header.addWidget(button)
-        self.view_group.buttonClicked.connect(lambda button: self.canvas.set_view(button.text()))
+        self.view_group.buttonClicked.connect(lambda button: self._set_view(button.text()))
         layout.addLayout(header)
         layout.addWidget(self.canvas, 1)
         footer = QHBoxLayout()
@@ -76,10 +94,16 @@ class RoutePreview(QFrame):
         self.manual_coords = self._label()
         self.manual_coords.hide()
         layout.addWidget(self.manual_coords)
+        self.reset_button = self._button("复位")
+        self.reset_button.setToolTip("恢复当前视角的默认方向、中心和缩放")
+        self.reset_button.setAccessibleName("复位航线预览")
+        self.reset_button.clicked.connect(lambda: self._set_view(self.canvas.mode))
         self.details_button = self._button("详情 ▸")
+        self.details_button.setProperty("viewTab", True)
         self.details_button.setCheckable(True)
         self.details_button.setAccessibleName("预览图例与只读标记表")
         footer.addWidget(self.summary, 1)
+        footer.addWidget(self.reset_button)
         footer.addWidget(self.details_button)
         layout.addLayout(footer)
         self.details = self._build_details()
@@ -104,13 +128,6 @@ class RoutePreview(QFrame):
     def _button(text: str) -> QPushButton:
         button = QPushButton(text)
         button.setProperty("compact", True)
-        button.setStyleSheet("""
-            QPushButton { padding: 2px 6px; min-height: 21px; color: #355878; background: #f3f6fa;
-                          border: 1px solid transparent; border-radius: 4px; font-weight: 500; }
-            QPushButton:hover, QPushButton:focus { border-color: #81accf; }
-            QPushButton:checked { color: #095e99; background: #e4f1fb; border-color: #abd0ec;
-                                  font-weight: 700; }
-        """)
         return button
 
     def _build_details(self) -> QWidget:
@@ -119,15 +136,17 @@ class RoutePreview(QFrame):
         layout = QVBoxLayout(widget)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(4)
-        legend = self._label()
-        legend.setObjectName("mutedLabel")
-        legend.setText("○ 航点   ◇ 校准   虚线 计划连线   绿线 实测轨迹   绿点 完成   蓝点 目标")
-        layout.addWidget(legend)
+        self.legend = self._label()
+        self.legend.setObjectName("mutedLabel")
+        self.legend.setText("○ 航点  ◇ 校准  虚线 计划  绿线 实测  绿点 完成  蓝点 目标")
+        self.details_button.setToolTip(self.legend.text())
+        layout.addWidget(self.legend)
         strip = QHBoxLayout()
         strip.setSpacing(4)
         strip.addWidget(QLabel("标记表 · 只读"))
         strip.addStretch()
         self.linked_rows = QComboBox()
+        self.linked_rows.setProperty("compact", True)
         self.linked_rows.setMinimumWidth(114)
         self.linked_rows.setAccessibleName("与此 Tag 关联的校准点")
         self.linked_rows.activated.connect(self._locate_row)
@@ -137,19 +156,25 @@ class RoutePreview(QFrame):
         self.reload_button.clicked.connect(self._reload)
         strip.addWidget(self.reload_button)
         layout.addLayout(strip)
-        self.table = QTableWidget(0, 6)
+        self.table = _TagTable(0, 6)
         self.table.setObjectName("routeTagTable")
         self.table.setAccessibleName("飞机标记表，只读。选择 Tag 定位对应校准点")
-        self.table.setHorizontalHeaderLabels(("Tag ID", "X / m", "Y / m", "Z / m", "Yaw / °", "边长 / m"))
+        self.table.setHorizontalHeaderLabels(("Tag ID", "X/m", "Y/m", "Z/m", "Yaw°", "边长/m"))
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.table.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerItem)
         self.table.verticalHeader().hide()
-        self.table.verticalHeader().setDefaultSectionSize(25)
-        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
-        self.table.horizontalHeader().setStretchLastSection(True)
-        self.table.setMinimumHeight(66)
+        self.table.verticalHeader().setDefaultSectionSize(CONTROL_HEIGHT)
+        header = self.table.horizontalHeader()
+        header.setFixedHeight(CONTROL_HEIGHT)
+        # 缩小窗口后，Qt 对最后一列保留默认宽度；按实际表头宽度初始化。
+        header.setDefaultSectionSize(header.sectionSizeHint(self.table.columnCount() - 1))
+        header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        header.setStretchLastSection(True)
+        # 标题行、两条关联记录和边框。避免选中第二条时把第一条裁成半行。
+        self.table.setMinimumHeight(3 * CONTROL_HEIGHT + 2)
         self.table.setMaximumHeight(108)
         self.table.currentCellChanged.connect(self._select_tag_row)
         layout.addWidget(self.table)
@@ -158,9 +183,44 @@ class RoutePreview(QFrame):
         layout.addWidget(self.basis)
         return widget
 
+    def _set_view(self, mode: str) -> None:
+        if self._compact_details:
+            self.details_button.setChecked(False)
+        self.canvas.set_view(mode)
+
+    def _arrange_details(self) -> None:
+        """高度不足以并看时原位切到只读表，返回保留选点、相机和飞行状态。"""
+        # 极矮的日志并排布局仅在「详情」提示中提供图例，保留表格、状态及返回入口。
+        self.legend.setVisible(self.height() >= 250)
+        height = self.details.minimumSizeHint().height() + 210
+        compact = self.details_button.isChecked() and self.height() < height
+        if compact == self._compact_details:
+            return
+        self._compact_details = compact
+        self.canvas.setVisible(not compact)
+        self.manual_coords.setVisible(self._manual and not compact and bool(self.manual_coords.text()))
+        # 收起按钮始终在表格上方，避免较矮的工作区必须滚到底部才可返回。
+        self.layout().setStretchFactor(self.details, int(compact))
+        self.table.setMaximumHeight(self.maximumHeight() if compact else 108)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        short = event.size().height() < 180
+        if short != self._short:
+            self._short = short
+            margin = 2 if short else 7
+            self.layout().setContentsMargins(9, margin, 9, margin)
+            self.layout().setSpacing(2 if short else 4)
+        self._arrange_details()
+
     def _toggle_details(self, checked: bool) -> None:
-        self.details_button.setText("详情 ▾" if checked else "详情 ▸")
-        self.details.setVisible(checked)
+        self.details_button.setText("收起 ▴" if checked else "详情 ▸")
+        # 保持切换时只有一块内容占位，避免短窗被 Qt 瞬时撑到两块的合计高度。
+        if not checked:
+            self.details.hide()
+        self._arrange_details()
+        if checked:
+            self.details.show()
         self._refresh_text()
 
     def _reload(self) -> None:
@@ -185,6 +245,7 @@ class RoutePreview(QFrame):
                     item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
                     self.table.setItem(row, col, item)
         self.table.setVisible(bool(self._tag_ids))
+        self._arrange_details()
         self._refresh_text()
 
     def _select_tag_row(self, row: int, _column: int, previous: int, _old_column: int) -> None:
@@ -292,10 +353,10 @@ class RoutePreview(QFrame):
         if reason and (overlay or tag_id is not None):
             label += " · " + reason
         self.manual_coords.setText(coords)
-        self.manual_coords.setVisible(self._manual and bool(coords))
+        self.manual_coords.setVisible(self._manual and not self._compact_details and bool(coords))
         self.summary.setText(label if len(label) <= 60 else label[:58] + "…")
         self.summary.setToolTip(label + "\n间距是航点与标记的平面几何距离，不代表定位误差。")
-        basis = reason or "同任务 extnav 世界 XY · 地面 Z 为示意高度"
+        basis = reason or "同任务 extnav XY · 地面 Z 仅示意"
         if len(basis) > 60:
             basis = basis[:58] + "…"
         self.basis.setText(("Tag 世界坐标 · " if self.tags.table else "仅按航线 ID 关联 · ") + basis)

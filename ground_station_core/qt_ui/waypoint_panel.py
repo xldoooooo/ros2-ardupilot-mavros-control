@@ -45,9 +45,11 @@ from ..models import (
 from ..waypoint_io import MAX_CALIBRATION_TAG_ID, Waypoint, WaypointCollection
 from .route_table import BOOLEAN_FIELDS, RouteTable
 from .state import UiAvailability
+from .theme import CONTROL_HEIGHT
 from .widgets import (
     Card,
     DownwardComboBox,
+    ElidedLabel,
     NoWheelDoubleSpinBox,
     set_text_if_changed,
     set_tooltip_if_changed,
@@ -125,7 +127,7 @@ class WaypointCoordinateDelegate(QStyledItemDelegate):
         # 普通输入框主题的最小高度、内边距和焦点边框会撑大表格编辑器。
         editor.setStyleSheet(
             "QDoubleSpinBox, QDoubleSpinBox:focus, QLineEdit, QLineEdit:focus {"
-            " min-height: 0; padding: 0; border: none; border-radius: 0; }"
+            " min-height: 0; max-height: 16777215px; padding: 0; border: none; border-radius: 0; }"
         )
         editor.setKeyboardTracking(True)
         editor.valueChanged.connect(
@@ -182,7 +184,7 @@ class WaypointTagDelegate(QStyledItemDelegate):
         editor.setAlignment(Qt.AlignmentFlag.AlignCenter)
         editor.setFrame(False)
         editor.setStyleSheet(
-            "QLineEdit, QLineEdit:focus { min-height: 0; padding: 0;"
+            "QLineEdit, QLineEdit:focus { min-height: 0; max-height: 16777215px; padding: 0;"
             " border: none; border-radius: 0; }"
         )
         editor.textEdited.connect(
@@ -207,8 +209,11 @@ class WaypointTagDelegate(QStyledItemDelegate):
 class WaypointPanel(QWidget):
     """维护尚未上传的本地航点副本，并把最终列表作为单一信号发出。"""
 
+    # 排队仅表示进入本地发送队列，匹配到机载任务后不再展示该提示。
+    QUEUE_MESSAGE = "航点已排队，等待机载服务接收…"
+
     # 顶部输入、表头和航点行共用的紧凑高度，单位为像素。
-    _ROW_HEIGHT = 28
+    _ROW_HEIGHT = CONTROL_HEIGHT
 
     # 参数依次为航点、飞行策略、命令生成方式和跟踪控制方式。
     send_requested = Signal(object, object, object, object)
@@ -223,11 +228,15 @@ class WaypointPanel(QWidget):
         """构建数值输入、航点表、排序按钮和执行进度。"""
         super().__init__(parent)
         self.setMinimumWidth(480)
-        self.setMinimumHeight(342)
+        self.setMinimumHeight(260)
         self._waypoints: list[Waypoint] = []
         self._result_message = ""
         self._progress_completed = False
+        self._progress_ticket: int | None = None
+        self._submitted_count = 0
+        self.progress_failure = ""
         self._editing_enabled = True
+        self._inspection_locked = False
         self._configuration_enabled = False
         self._locked_configuration = False
         self._current_pose: tuple[float, float, float, float] | None = None
@@ -248,7 +257,7 @@ class WaypointPanel(QWidget):
             "巡检与校准可同时勾选；沿窗仅校准点使用，首个校准点忽略。",
         )
         self.editor_card = card
-        card.layout().setContentsMargins(12, 9, 12, 9)
+        card.layout().setContentsMargins(10, 6, 10, 6)
         card.layout().setSpacing(6)
         card.content_layout.setSpacing(6)
         self.source_label = QLabel("活动列表 · 可编辑")
@@ -379,7 +388,7 @@ class WaypointPanel(QWidget):
 
         controls = QHBoxLayout()
         # 七个紧凑操作在面板最小宽度下也需完整显示文字；多余宽度仍由中间 stretch 吸收。
-        controls.setSpacing(2)
+        controls.setSpacing(4)
         assets = Path(__file__).resolve().parent / "assets"
         self.up_button = self._icon_button(
             QIcon(str(assets / "chevron-up.svg")),
@@ -468,10 +477,10 @@ class WaypointPanel(QWidget):
         card.setSizePolicy(
             QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum
         )
-        card.layout().setContentsMargins(12, 7, 12, 7)
+        card.layout().setContentsMargins(10, 6, 10, 6)
         card.content_layout.setSpacing(5)
         action_row = QHBoxLayout()
-        action_row.setSpacing(8)
+        action_row.setSpacing(6)
         self.progress = QProgressBar()
         self.progress.setObjectName("waypointProgress")
         self.progress.setRange(0, 1)
@@ -482,40 +491,33 @@ class WaypointPanel(QWidget):
         )
         self.send_button.setProperty("compact", True)
         self.send_button.clicked.connect(self._emit_send_requested)
-        action_row.addWidget(self.progress, 2)
-        action_row.addWidget(self.send_button, 1)
+        action_row.addWidget(self.progress, 1)
+        action_row.addWidget(self.send_button)
         card.content_layout.addLayout(action_row)
         # 平时隐藏说明行；校准进度与可靠拒绝/失败结果必须在执行卡内可见。
-        self.status_label = QLabel("请先编辑航点，再在飞行器就绪后发送。", card)
+        self.status_label = ElidedLabel()
         self.status_label.setTextFormat(Qt.TextFormat.PlainText)
         self.status_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.status_label.setObjectName("mutedLabel")
-        self.status_label.setWordWrap(True)
+        self.status_label.setWordWrap(False)
         card.content_layout.addWidget(self.status_label)
         self.status_label.hide()
 
-        self.parameters_button = QPushButton("▸ 飞行参数")
+        self.parameters_button = QPushButton("参数 ▸")
         self.parameters_button.setProperty("compact", True)
-        self.parameters_button.setToolTip("起飞前设置策略、命令生成、跟踪控制和规划后端")
         self.parameters_button.setCheckable(True)
         self.parameters_button.setObjectName("parametersButton")
-        self.parameters_summary = QLabel()
-        self.parameters_summary.setObjectName("mutedLabel")
-        self.parameters_summary.setWordWrap(True)
-        summary_row = QHBoxLayout()
-        summary_row.addWidget(self.parameters_button)
-        summary_row.addWidget(self.parameters_summary, 1)
-        card.content_layout.addLayout(summary_row)
         self.parameters = QWidget()
         self.parameters_button.toggled.connect(self.parameters.setVisible)
+        self.parameters_button.toggled.connect(self.status_label.setWordWrap)
         self.parameters_button.toggled.connect(
-            lambda expand: self.parameters_button.setText("▾ 飞行参数" if expand else "▸ 飞行参数")
+            lambda expand: self.parameters_button.setText("参数 ▾" if expand else "参数 ▸")
         )
         fields = QVBoxLayout(self.parameters)
         fields.setContentsMargins(0, 0, 0, 0)
         card.content_layout.addWidget(self.parameters)
         self.parameters.hide()
-        # 三列只负责选择；飞行中由状态门控统一锁定，任务内部不做热切换。
+        # 策略保持直接可选。收起时只需一行，完整组合由提示和展开区提供。
         selection_row = QHBoxLayout()
         selection_row.setSpacing(8)
         self.strategy_combo = DownwardComboBox()
@@ -528,6 +530,10 @@ class WaypointPanel(QWidget):
         for strategy in WaypointFlightStrategy:
             self.strategy_combo.addItem(strategy.label, strategy)
         self.strategy_combo.setCurrentIndex(0)
+        self.strategy_combo.setAccessibleName("飞行策略")
+        self.strategy_combo.setMinimumWidth(113)
+        action_row.insertWidget(0, self.strategy_combo)
+        action_row.insertWidget(1, self.parameters_button)
 
         self.reference_combo = DownwardComboBox()
         self.reference_combo.setObjectName("waypointReferenceGeneratorCombo")
@@ -557,7 +563,6 @@ class WaypointPanel(QWidget):
         )
 
         for label_text, combo in (
-            ("飞行策略", self.strategy_combo),
             ("命令生成", self.reference_combo),
             ("跟踪控制", self.tracking_combo),
         ):
@@ -602,7 +607,7 @@ class WaypointPanel(QWidget):
         )]
         if self._locked_configuration:
             labels.append("已锁定")
-        set_text_if_changed(self.parameters_summary, "  ·  ".join(labels))
+        set_tooltip_if_changed(self.parameters_button, "  ·  ".join(labels) + "\n展开命令生成、跟踪控制及规划后端")
 
     def update_backend(
         self, backend: AvoidanceBackendSnapshot, *, can_switch: bool, switching: str | None,
@@ -771,6 +776,7 @@ class WaypointPanel(QWidget):
         pose = snapshot.task_pose
         self._current_pose = (
             pose if snapshot.onboard_available and snapshot.connected
+            and not snapshot.endpoint_conflict
             and snapshot.local_position_valid and snapshot.navigation_ready
             and all(math.isfinite(v) for v in pose)
             else None
@@ -778,6 +784,7 @@ class WaypointPanel(QWidget):
         set_tooltip_if_changed(
             self.add_current_button,
             f"采集 {snapshot.navigation_frame} 坐标系当前位置" if self._current_pose
+            else "机载发布者冲突，位姿来源不唯一，已停用采点" if snapshot.endpoint_conflict
             else "当前任务系位姿无效，请检查机载链路和定位",
         )
         self.add_current_button.setEnabled(
@@ -791,6 +798,8 @@ class WaypointPanel(QWidget):
 
     def _append_waypoint(self, waypoint: Waypoint | tuple[float, float, float, float]) -> None:
         """统一追加、选中末行并通知日志与预览刷新。"""
+        if not self._editing_enabled:
+            return
         self._waypoints.append(Waypoint(*waypoint))
         self._refresh_table(len(self._waypoints) - 1)
         self.status_label.setText(f"本地列表包含 {len(self._waypoints)} 个航点，尚未上传。")
@@ -881,7 +890,7 @@ class WaypointPanel(QWidget):
     def _remove_selected(self) -> None:
         """删除当前选中行并保持邻近选择。"""
         row = self.table.currentRow()
-        if row < 0 or row >= len(self._waypoints):
+        if not self._editing_enabled or row < 0 or row >= len(self._waypoints):
             return
         self._waypoints.pop(row)
         next_row = min(row, len(self._waypoints) - 1) if self._waypoints else None
@@ -892,7 +901,7 @@ class WaypointPanel(QWidget):
         """将选中航点上移或下移一行。"""
         row = self.table.currentRow()
         target = row + offset
-        if row < 0 or target < 0 or target >= len(self._waypoints):
+        if not self._editing_enabled or row < 0 or target < 0 or target >= len(self._waypoints):
             return
         self._waypoints[row], self._waypoints[target] = (
             self._waypoints[target],
@@ -903,6 +912,8 @@ class WaypointPanel(QWidget):
 
     def clear_waypoints(self) -> None:
         """在主窗口完成二次确认后清空本地航点。"""
+        if self._inspection_locked:
+            return
         count = len(self._waypoints)
         self._waypoints.clear()
         self._refresh_table()
@@ -923,8 +934,16 @@ class WaypointPanel(QWidget):
         self.status_label.setText(f"已从 {source_label} 导入 {count} 个航点，尚未上传。")
         self.waypoints_changed.emit(f"已从 {source_label} 导入 {count} 个航点")
 
-    def reset_progress(self) -> None:
+    def queue_progress(self, ticket: int, count: int) -> None:
+        """每次新提交都重置上轮结果，仅按新请求的点数显示等待进度。"""
+        self.reset_progress(ticket, count)
+        self.set_result("", running=True)
+
+    def reset_progress(self, ticket: int | None = None, count: int = 0) -> None:
         """清除已结束任务的进度，并忽略机载端短期残留的旧快照。"""
+        self._progress_ticket = ticket
+        self._submitted_count = count
+        self.progress_failure = ""
         self._progress_tracking = False
         self._progress_completed = False
         self._result_message = ""
@@ -971,8 +990,9 @@ class WaypointPanel(QWidget):
                     str(self.preview_button.property("baseToolTip") or "")
                 )
 
-    def apply_availability(self, state: UiAvailability) -> None:
+    def apply_availability(self, state: UiAvailability, *, inspection_locked: bool = False) -> None:
         """仅在已启动仿真/实机会话时可编辑；上传仍受完整飞行门控。"""
+        self._inspection_locked = inspection_locked
         self._editing_enabled = state.waypoint_edit
         self._configuration_enabled = state.waypoint_configuration
         self._preview_enabled = state.waypoint_preview
@@ -994,7 +1014,7 @@ class WaypointPanel(QWidget):
             combo.setEnabled(state.waypoint_configuration)
         self.table.setEnabled(state.waypoint_edit or bool(self._waypoints))
         self.table.set_editable(state.waypoint_edit)
-        self.send_button.setEnabled(state.waypoint_send)
+        self.send_button.setEnabled(state.waypoint_send and not inspection_locked)
         if not state.waypoint_edit:
             edit_tip = (
                 state.flight_reason
@@ -1054,6 +1074,22 @@ class WaypointPanel(QWidget):
         self._apply_strategy_constraints()
         self._update_local_controls()
 
+    def matches_task(self, snapshot: VehicleSnapshot) -> bool:
+        """真实请求按机载活动命令号及总数关联，不能仅根据相同点数推测。"""
+        return self._progress_ticket is not None and (
+            snapshot.onboard_available and not snapshot.endpoint_conflict
+            and snapshot.control_authority
+            and snapshot.active_mode is FlightMode.WAYPOINT
+            and snapshot.active_command_sequence == self._progress_ticket
+            and snapshot.waypoint_count == self._submitted_count
+        )
+
+    def fail_progress(self, message: str) -> None:
+        """失败后保留本次进度，冻结后续遥测并展示可靠原因。"""
+        self._progress_tracking = False
+        self.progress_failure = message or "航点任务失败"
+        self.progress.setFormat("提交被拒绝" if "拒绝" in message else "任务未完成")
+
     def update_progress(self, snapshot: VehicleSnapshot) -> None:
         """把机载 1-based 当前目标索引换算为实际已完成航点格数。"""
         self._locked_configuration = snapshot.armed and snapshot.waypoint_configuration_locked
@@ -1073,9 +1109,10 @@ class WaypointPanel(QWidget):
         if snapshot.armed and snapshot.flight_strategy not in tuple(WaypointFlightStrategy):
             details.append(f"未知机载策略 {snapshot.flight_strategy}，请核对接口版本")
         if snapshot.calibration_active or snapshot.calibration_detail:
-            phase = "校准中" if snapshot.calibration_active else "校准状态"
+            phase = "校准中" if snapshot.calibration_active else "最近校准"
             job = f"（job: {snapshot.calibration_job_id}）" if snapshot.calibration_job_id else ""
-            target = f"航点 #{snapshot.waypoint_index} " if snapshot.waypoint_index > 0 else ""
+            target = (f"航点 #{snapshot.waypoint_index} "
+                      if snapshot.calibration_active and snapshot.waypoint_index > 0 else "")
             details.append(
                 f"{target}{phase}{job}："
                 f"{snapshot.calibration_detail or '等待校准服务状态'}"
@@ -1098,15 +1135,15 @@ class WaypointPanel(QWidget):
             details.insert(0, "机载状态不可用，以下为最近记录")
         message = "\n".join(details)
         set_tooltip_if_changed(self.progress, message)
+        set_tooltip_if_changed(self.status_label, message)
         set_text_if_changed(self.status_label, message)
         self.status_label.setVisible(bool(message))
-        if available and self._progress_tracking and snapshot.waypoint_count > 0:
+        if (available and self._progress_tracking and not self._progress_completed
+                and snapshot.waypoint_count > 0 and self.matches_task(snapshot)):
             self.progress.setRange(0, snapshot.waypoint_count)
             # 校准/接管后的索引仍可能停在末点；只有可靠成功终态能填满最后一格。
             progress_value = self.progress.value()
-            if self._progress_completed:
-                progress_value = snapshot.waypoint_count
-            elif snapshot.active_mode is FlightMode.WAYPOINT:
+            if snapshot.active_mode is FlightMode.WAYPOINT:
                 progress_value = max(0, snapshot.waypoint_index - 1)
             progress_value = min(progress_value, snapshot.waypoint_count)
             self.progress.setValue(progress_value)
@@ -1117,6 +1154,8 @@ class WaypointPanel(QWidget):
     def complete_progress(self, waypoint_index: int, waypoint_count: int) -> None:
         """用可靠成功终态补齐可能被 LAND 状态覆盖的最后一格。"""
         if waypoint_count <= 0 or waypoint_index != waypoint_count:
+            self._progress_tracking = False
+            self.progress.setFormat("已结束 · 未确认最终进度")
             return
         self._progress_tracking = True
         self._progress_completed = True
@@ -1131,7 +1170,7 @@ class WaypointPanel(QWidget):
         if running and not self._progress_tracking:
             self._progress_tracking = True
             self._progress_completed = False
-            self.progress.setRange(0, max(1, len(self._waypoints)))
+            self.progress.setRange(0, max(1, self._submitted_count or len(self._waypoints)))
             self.progress.setValue(0)
             self.progress.setFormat("等待机载任务进度…")
         self._result_message = message

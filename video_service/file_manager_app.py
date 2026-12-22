@@ -20,17 +20,53 @@ from urllib.parse import urlencode, urljoin, urlsplit
 from urllib.request import Request, urlopen
 
 from PySide6.QtCore import (
-    QAbstractTableModel, QModelIndex, QObject, QRect, QSize, Qt, QTimer, QUrl, Signal,
+    QAbstractTableModel,
+    QModelIndex,
+    QObject,
+    QRect,
+    QSize,
+    Qt,
+    QTimer,
+    QUrl,
+    Signal,
 )
 from PySide6.QtGui import (
-    QBrush, QCloseEvent, QColor, QDesktopServices, QFont, QIcon, QImage,
-    QPainter, QPen, QPixmap, QTransform,
+    QBrush,
+    QCloseEvent,
+    QColor,
+    QDesktopServices,
+    QFont,
+    QIcon,
+    QImage,
+    QPainter,
+    QPen,
+    QPixmap,
+    QTransform,
 )
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QComboBox, QFileDialog, QFrame, QHBoxLayout,
-    QHeaderView, QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox, QProgressBar,
-    QPushButton, QStyle, QStyledItemDelegate, QStyleOptionViewItem,
-    QTabBar, QTableView, QVBoxLayout, QWidget,
+    QAbstractItemView,
+    QApplication,
+    QComboBox,
+    QFileDialog,
+    QFrame,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMenu,
+    QMessageBox,
+    QProgressBar,
+    QPushButton,
+    QScrollArea,
+    QSizePolicy,
+    QStyle,
+    QStyledItemDelegate,
+    QStyleOptionViewItem,
+    QTabBar,
+    QTableView,
+    QVBoxLayout,
+    QWidget,
 )
 
 from ground_station_core.qt_ui import active_theme
@@ -94,7 +130,7 @@ _STATE_LABELS = {
     "acknowledged": "已确认入库", "cache_deleted": "按策略清理",
 }
 # 复用地面站控件与状态色，仅在独立文件进程补充面板专用样式。
-PANEL_STYLE_SHEET = active_theme.STYLE_SHEET + f"""
+_FILE_STYLES = f"""
 QFrame#mediaToolbar, QFrame#mediaFooter {{
     background: {COLORS['surface']};
     border: 1px solid {COLORS['border']};
@@ -166,6 +202,17 @@ QLabel#mediaStatus[tone="bad"] {{
 }}
 QProgressBar#mediaStorage {{ min-height: 6px; }}
 """
+if not using_legacy_ui():
+    _FILE_STYLES += f"""
+    QFrame#mediaToolbar, QFrame#mediaFooter, QLabel#mediaPreview, QLabel#mediaNote {{
+        border-radius: {active_theme.CONTROL_RADIUS}px;
+    }}
+    QLabel#mediaTaskTitle {{ font-size: {active_theme.TITLE_FONT}px; }}
+    QLabel#mediaDetail, QLabel#mediaNote {{ font-size: {active_theme.BODY_FONT}px; }}
+    QPushButton#mediaMore {{ font-size: {active_theme.TITLE_FONT}px; padding: 0 6px; }}
+    QProgressBar#mediaStorage {{ min-height: 5px; max-height: 5px; border-radius: 3px; }}
+    """
+PANEL_STYLE_SHEET = active_theme.STYLE_SHEET + _FILE_STYLES
 
 def _media_config() -> dict[str, Any]:
     """与地面媒体后台共用本机配置入口。"""
@@ -773,9 +820,14 @@ class _WorkerBridge(QObject):
 class FileManagerWindow(ShadowWindowChromeMixin, QMainWindow):
     """独立文件管理窗口；后台服务与窗口具有不同生命周期。"""
 
-    def __init__(self, *, api_url: str | None = None, aircraft_id: str = "", session_id: str = "") -> None:
+    def __init__(
+        self, *, api_url: str | None = None, aircraft_id: str = "", session_id: str = "",
+        parent: QWidget | None = None, embedded: bool = False,
+    ) -> None:
         """构建窗口，启动按需读取和后台轮询。"""
-        super().__init__()
+        super().__init__(parent)
+        self._embedded = embedded
+        self._legacy = using_legacy_ui()
         self._inventory = _Inventory((), (), (), ())
         self._received = False
         self._visible_tasks: tuple[_Task, ...] = ()
@@ -805,9 +857,19 @@ class FileManagerWindow(ShadowWindowChromeMixin, QMainWindow):
             self._client = MediaClient(_DEFAULT_API_URL)
             config_error = f"配置读取失败，暂用本机默认地址：{exc}"
         self.setWindowTitle("地面媒体文件管理")
-        self.resize(1376, 844)
-        self.setMinimumSize(1060, 640)
-        self._configure_window_chrome()
+        if embedded:
+            self.setWindowFlags(Qt.WindowType.Widget)
+            self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
+            self.setStyleSheet(_FILE_STYLES)
+        else:
+            if self._legacy:
+                self.resize(1376, 844)
+                self.setMinimumSize(1060, 640)
+            else:
+                screen = self.screen().availableGeometry()
+                self.resize(min(1376, screen.width()), min(844, screen.height()))
+                self.setMinimumSize(780, 420)
+            self._configure_window_chrome()
         self._build_ui()
         if config_error:
             self.refresh_status.setText(config_error)
@@ -827,19 +889,82 @@ class FileManagerWindow(ShadowWindowChromeMixin, QMainWindow):
         """组装实际面板，沿用原型的任务、文件表及预览三栏。"""
         root = QWidget()
         page = QVBoxLayout(root)
-        page.setContentsMargins(9, 9, 9, 9)
+        margin = 0 if self._embedded else 9
+        page.setContentsMargins(margin, margin, margin, margin)
         page.setSpacing(8)
-        page.addWidget(self._build_window_title_bar("文件管理"))
+        if not self._embedded:
+            page.addWidget(self._build_window_title_bar("文件管理"))
         page.addWidget(self._build_filters())
         body = QHBoxLayout()
         body.setSpacing(8)
-        body.addWidget(self._build_tasks())
+        self._task_card = self._build_tasks()
+        body.addWidget(self._task_card)
         body.addWidget(self._build_files(), 1)
-        body.addWidget(self._build_detail())
-        page.addLayout(body, 1)
+        detail = self._build_detail()
+        if self._legacy:
+            body.addWidget(detail)
+        else:
+            # 保留三栏和底栏，仅让长文件名和较高的预览在右栏内部滚动。
+            self._detail_scroll = QScrollArea()
+            self._detail_scroll.setFrameShape(QFrame.Shape.NoFrame)
+            self._detail_scroll.setWidgetResizable(True)
+            self._detail_scroll.setWidget(detail)
+            body.addWidget(self._detail_scroll)
+        if self._legacy:
+            page.addLayout(body, 1)
+        else:
+            # 低矮的嵌入页可纵向滚动内容区，地址栏与底栏不参与滚动。
+            surface = QWidget()
+            surface.setLayout(body)
+            body.setContentsMargins(0, 0, 0, 0)
+            surface.setMinimumHeight(225)
+            scroll = QScrollArea()
+            scroll.setFrameShape(QFrame.Shape.NoFrame)
+            scroll.setWidgetResizable(True)
+            scroll.setWidget(surface)
+            page.addWidget(scroll, 1)
         page.addWidget(self._build_footer())
         self.setCentralWidget(root)
         self._update_actions()
+
+    def resizeEvent(self, event) -> None:
+        """高缩放时按逻辑宽度分配三栏，完整保留底栏按钮。"""
+        super().resizeEvent(event)
+        if not hasattr(self, "_detail_scroll"):
+            return
+        width = self.contentsRect().width()
+        self._task_card.setFixedWidth(min(278, max(226, width // 4)))
+        self.tasks.setColumnWidth(1, 68 if width < 1010 else 82)
+        right = min(330, max(226, width * 27 // 100))
+        self._detail_scroll.setFixedWidth(right)
+        # 左右内边距与右栏滚动条预留。
+        image_width = right - 40
+        image_height = min(175, image_width * 9 // 16, max(80, self.height() // 4))
+        self.preview.setFixedSize(image_width, image_height)
+        if not self._preview_image.isNull():
+            self._show_preview(self._preview_image)
+
+    def set_context(self, aircraft_id: str = "", session_id: str = "") -> None:
+        """从摄像头页按任务定位，复用当前库存、预览缓存和下载进度。"""
+        self._aircraft_filter = aircraft_id
+        self._session_filter = session_id
+        self._closed_days.clear()
+        self._task_key = (aircraft_id, session_id) if aircraft_id and session_id else None
+        self._file_key = None
+        controls = (self.search, self.aircraft, self.date_kind, self.date, self.available, self.media_tabs)
+        for control in controls:
+            control.blockSignals(True)
+        self.search.setText(session_id)
+        self.aircraft.clear()
+        self.date_kind.setCurrentIndex(0)
+        self.date.setCurrentIndex(0)
+        self.available.setChecked(False)
+        self.media_tabs.setCurrentIndex(0)
+        for control in controls:
+            control.blockSignals(False)
+        self._update_filter_choices()
+        self._filter_records()
+        self.refresh()
 
     def _build_filters(self) -> QFrame:
         """组合搜索、飞机、日期和可下载筛选。"""
@@ -862,7 +987,7 @@ class FileManagerWindow(ShadowWindowChromeMixin, QMainWindow):
         self.date.currentIndexChanged.connect(self._filter_records)
         # 为完整中文选项和日期预留边距，覆盖 Qt 对自绘箭头的最小尺寸估算。
         for combo, width in ((self.aircraft, 108), (self.date_kind, 110), (self.date, 130)):
-            combo.setMinimumWidth(width)
+            combo.setMinimumWidth(width if self._legacy else width - 16)
             row.addWidget(combo)
         self.available = QPushButton("仅可下载")
         row.addWidget(self.available)
@@ -912,8 +1037,11 @@ class FileManagerWindow(ShadowWindowChromeMixin, QMainWindow):
         self.files = self._table(self.file_model, "mediaFiles", 40)
         self.files.horizontalHeader().setDefaultAlignment(_ALIGN.AlignLeft | _ALIGN.AlignVCenter)
         # 最窄窗口保留图标和文件类型的阅读空间，超出部分沿用表格横向滚动。
-        if not using_legacy_ui():
-            self.files.horizontalHeader().setMinimumSectionSize(78)
+        if not self._legacy:
+            self.files.horizontalHeader().setMinimumSectionSize(88)
+            self.task_title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+            self.task_summary.setWordWrap(True)
+            self.files.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.files.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         for column, width in ((1, 78), (2, 100), (3, 140)):
             self.files.horizontalHeader().setSectionResizeMode(column, QHeaderView.ResizeMode.Interactive)
@@ -932,10 +1060,12 @@ class FileManagerWindow(ShadowWindowChromeMixin, QMainWindow):
     def _build_detail(self) -> QFrame:
         """显示选中媒体的缩略图、标识、状态和文件操作。"""
         card, pane = self._card()
-        card.setFixedWidth(330)
+        if self._legacy:
+            card.setFixedWidth(330)
         pane.addWidget(self._label("文件预览", "cardTitle"))
         self.preview = self._label("请选择文件", "mediaPreview")
-        self.preview.setFixedSize(300, 175)
+        if self._legacy:
+            self.preview.setFixedSize(300, 175)
         self.preview.setAlignment(_ALIGN.AlignCenter)
         self.preview.setWordWrap(True)
         pane.addWidget(self.preview)
@@ -997,7 +1127,10 @@ class FileManagerWindow(ShadowWindowChromeMixin, QMainWindow):
         row.addStretch()
         self.refresh_status = self._label("正在连接媒体后台…", "mediaDetail")
         self.refresh_status.setWordWrap(True)
-        row.addWidget(self.refresh_status)
+        if not self._legacy:
+            self.refresh_status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+            self.refresh_status.setAlignment(_ALIGN.AlignRight | _ALIGN.AlignVCenter)
+        row.addWidget(self.refresh_status, 0 if self._legacy else 1)
         self.storage_button = self._button(row, "打开存储目录", self._open_storage_directory)
         pane.addLayout(row)
         operations = QHBoxLayout()

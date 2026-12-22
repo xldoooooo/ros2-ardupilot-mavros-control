@@ -15,7 +15,7 @@ WAYPOINT_GUI = (
     "tests/waypoints/test_avoidance_gui.py",
     "tests/waypoints/test_avoidance_backend.py",
 )
-# 主窗口的连接、起飞门控、上位机编排与独立面板启动回归。
+# 主窗口的连接、起飞门控、上位机编排与工具页切换回归。
 GROUND_GUI = (
     "tests/ui",
     "tests/runtime/test_runtime_gui.py",
@@ -47,6 +47,8 @@ CAMERA_GUI = tuple(
         "test_every_panel_combo_and_spinbox_ignores_wheel",
         "test_small_preview_reserves_controls_with_video_and_media_details",
         "test_panel_preserves_draft_and_separates_viewer_from_device_status",
+        "test_incompatible_onboard_blocks_device_until_recovery_not_player",
+        "test_closed_panel_ignores_late_bootstrap_error",
     )
 )
 # 专项与业务组可取并集；业务目录已经覆盖的专项用例只运行一次。
@@ -122,6 +124,7 @@ RULES = {
     "ground_station_core/qt_ui/log_history.py": ("ui",),
     "ground_station_core/qt_ui/cached_shadow.py": ("gui",),
     "ground_station_core/qt_ui/theme.py": ("gui",),
+    "ground_station_core/qt_ui/style_gallery.py": ("ui",),
     "ground_station_core/qt_ui/widgets.py": ("gui",),
     "ground_station_core/qt_ui/window_chrome.py": ("gui",),
     "ground_station_core/qt_ui/__init__.py": ("gui",),
@@ -204,6 +207,7 @@ RULES = {
     "scripts/ground/setup_ground_station.sh": ("runtime", "video", "correction"),
     "tests/support/__init__.py": GROUPS,
     "tests/support/qt.py": ("gui",),
+    "tests/support/panel_clients.py": ("gui",),
     "tests/support/avoidance_node.py": ("flight",),
     "tests/support/calibration_node.py": ("flight",),
     "tests/support/line_worker.py": ("flight",),

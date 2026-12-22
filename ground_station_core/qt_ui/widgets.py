@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
 
 from ..event_log import LogLevel
 from .cached_shadow import CachedShadowEffect
+from .theme import CONTROL_HEIGHT
 
 
 def repolish(widget: QWidget) -> None:
@@ -56,45 +57,55 @@ def set_tooltip_if_changed(widget: QWidget, text: str) -> bool:
 
 
 class NavigationModeSwitch(QPushButton):
-    """Compact animated switch; the checked position represents map mode."""
+    """两个等宽选项组成一个切换控件，状态跟随机载回读。"""
 
     def __init__(self, parent: QWidget | None = None) -> None:
-        """Build a two-position switch whose value follows onboard status."""
         super().__init__(parent)
         self.setCheckable(True)
-        self.setFixedSize(110, 30)
-        self.setAccessibleName("任务坐标系：odom / map")
-        self._offset = 0.0
-        self._animation = QVariantAnimation(self)
-        self._animation.setDuration(150)
-        self._animation.valueChanged.connect(self._animate)
-        self.toggled.connect(self._slide)
+        self.setFixedSize(108, CONTROL_HEIGHT)
+        self.setObjectName("navigationMode")
+        self.setAccessibleName("任务坐标系 odom / map")
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(2, 2, 2, 2)
+        layout.setSpacing(0)
+        self.options = (QLabel("odom"), QLabel("map"))
+        for label in self.options:
+            label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+            label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            layout.addWidget(label, 1)
+        self.toggled.connect(self._show_selection)
+        self._show_selection(False)
 
-    def _slide(self, checked: bool) -> None:
-        """Move the thumb between odom and map without changing mission values."""
-        self._animation.stop()
-        self._animation.setStartValue(self._offset)
-        self._animation.setEndValue(1.0 if checked else 0.0)
-        self._animation.start()
+    def hitButton(self, point: QPoint) -> bool:
+        """点击当前坐标系不发起切换。"""
+        return self.rect().contains(point) and (point.x() >= self.width() // 2) != self.isChecked()
 
-    def _animate(self, value) -> None:
-        """Refresh the painted thumb for the current animation step."""
-        self._offset = float(value)
-        self.update()
+    def _show_selection(self, checked: bool) -> None:
+        for index, label in enumerate(self.options):
+            label.setProperty("selected", index == int(checked))
+            repolish(label)
 
-    def paintEvent(self, event: QPaintEvent) -> None:  # noqa: N802 - Qt API
-        """Draw readable labels and a sliding selection on a rounded track."""
+
+class ElidedLabel(QLabel):
+    """仅在绘制时截短动态消息，保留完整文本和提示信息。"""
+
+    def __init__(self, text: str = "") -> None:
+        super().__init__(text)
+        self.setTextFormat(Qt.TextFormat.PlainText)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+
+    def paintEvent(self, event: QPaintEvent) -> None:  # noqa: N802
+        rect = self.contentsRect()
+        text = self.text().replace("\n", "  ")
+        if self.wordWrap() or (self.fontMetrics().horizontalAdvance(text) <= rect.width() and text == self.text()):
+            super().paintEvent(event)
+            return
+        QFrame.paintEvent(self, event)
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setOpacity(1.0 if self.isEnabled() else 0.6)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor("#dce7ed"))
-        painter.drawRoundedRect(QRectF(0, 0, 110, 30), 15, 15)
-        painter.setBrush(QColor("#167ab5" if self.isChecked() else "#526b7c"))
-        painter.drawRoundedRect(QRectF(2 + 54*self._offset, 2, 52, 26), 13, 13)
-        for checked, text in ((False, "odom"), (True, "map")):
-            painter.setPen(QColor("white" if checked == self.isChecked() else "#344d5c"))
-            painter.drawText(QRectF(55 if checked else 0, 0, 55, 30), Qt.AlignmentFlag.AlignCenter, text)
+        painter.setPen(self.palette().windowText().color())
+        painter.drawText(rect, self.alignment(), self.fontMetrics().elidedText(
+            text, Qt.TextElideMode.ElideRight, rect.width()
+        ))
 
 
 class ShadowMessageBox(QMessageBox):
@@ -341,8 +352,7 @@ class StatusBadge(QFrame):
         super().__init__(parent)
         self.setObjectName("statusBadge")
         self.setProperty("tone", "neutral")
-        self.setMinimumHeight(30)
-        self.setMaximumHeight(42)
+        self.setFixedHeight(CONTROL_HEIGHT)
         self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         layout = QHBoxLayout(self)
         layout.setContentsMargins(7, 3, 7, 3)
@@ -379,15 +389,14 @@ class ActivityBanner(QFrame):
         self.setObjectName("activityBanner")
         self.setProperty("tone", "debug")
         self.setProperty("activityState", "idle")
-        self.setMinimumHeight(30)
-        self.setMaximumHeight(42)
+        self.setFixedHeight(CONTROL_HEIGHT)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         layout = QHBoxLayout(self)
         layout.setContentsMargins(7, 3, 7, 3)
         layout.setSpacing(7)
         prefix = QLabel("动态")
         prefix.setObjectName("mutedLabel")
-        self.message_label = QLabel("等待初始化仿真或连接实机机载服务")
+        self.message_label = ElidedLabel("等待初始化仿真或连接实机机载服务")
         self.message_label.setWordWrap(False)
         self.message_label.setTextFormat(Qt.TextFormat.PlainText)
         self.message_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)

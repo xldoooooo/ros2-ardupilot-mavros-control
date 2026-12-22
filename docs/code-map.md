@@ -9,7 +9,7 @@
 | --- | --- | --- |
 | 下视视觉仿真、Tag 闭环实验与回放 | [平台说明](../visual_simulation/README.md)、[科研入口](../visual_simulation/__main__.py)、[13 米示例](../visual_simulation/examples.md) | 场景和相机在 `scene.py`、`camera.py`，实飞 BIN 导入在 [flight.py](../visual_simulation/flight.py)，观测与评价在 `sensors.py`、`metrics.py`，实拍重建、交互与本机隔离飞行分别在 `field/`、`workbench/`、`sitl/`。生产节点不依赖此目录 |
 | 地面站版本选择 | [启动入口](../ground_station.py)、[菜单与自启](../ground_station_core/startup.py)、[启动说明](startup-and-logs.md) | `--ui` 默认选[旧版](../ground_station_core/qt_ui/legacy/)（重构前 `cdd8d6e`），`v5` 选新版。相机和校准旧版见 [camera_app](../video_service/camera_app/) 和 [correction_service](../correction_service/correction_service/) 中的 `legacy_*.py` |
-| 地面站显示、刷新、窗口 | [V5](../ground_station_core/qt_ui/)、[models.py](../ground_station_core/models.py) | 两版各自的 `main_window.py` 组合面板，共用 `state.py` 投影状态。业务数据继续查 [ros_controller.py](../ground_station_core/ros_controller.py)，媒体查独立服务 |
+| 地面站显示、刷新、窗口 | [V5](../ground_station_core/qt_ui/)、[models.py](../ground_station_core/models.py) | 两版各自的 `main_window.py` 组合面板，共用 `state.py` 投影状态。V5 的 `_create_tool`、`_show_page` 管理内嵌页，组件模板见[样板与运行方法](ground-station-ui-style.md)。业务数据继续查 [ros_controller.py](../ground_station_core/ros_controller.py)，媒体查独立服务 |
 | 航线预览与航点表 | [工作区](../ground_station_core/qt_ui/route_workspace.py)、[航点编辑](../ground_station_core/qt_ui/waypoint_panel.py)、[预览](../ground_station_core/qt_ui/route_preview.py) | 表格列与规则查 `route_table.py`，视图投影和拾取查 `route_canvas.py`，只读标记的坐标依据查 `preview_tags.py`。见 [V5 验收](ground-station-gui-validation.md) |
 | 地面站日志与上位机窗口 | [事件日志](../ground_station_core/qt_ui/log_panel.py)、[原始帧](../ground_station_core/qt_ui/raw_frame_panel.py)、[连接配置](../ground_station_core/qt_ui/upstream_panel.py) | 阅读位置与选区查 `journal_view.py`，历史查询查 `log_history.py`。事件与原始帧的保存、清除边界不同 |
 | 命令、权限、飞控状态 | [ros_controller.py](../ground_station_core/ros_controller.py)、[onboard_control_node.cpp](../src/onboard_control/src/onboard_control_node.cpp) | 地面站为薄客户端；机载是唯一飞控权威与姿态 setpoint 输出源；协议在 [guided_interfaces](../src/guided_interfaces/) |
@@ -25,7 +25,7 @@
 
 ## 验证与按需资料
 
-- 产品测试以 [测试指南](../tests/README.md)和 [影响映射/专项清单](../tests/impact.py)为准，[执行器](../tests/run.py)负责生成计划，不在地图复制测试组规则。先运行 `bash tests/run.sh --files <本次相关文件...> --list`，再按命中规则及实际消费者验证，避免混入工作区其他任务。共享界面可选专项，定向 Python 用例用 `--tests`。
+- 产品测试以 [测试指南](../tests/README.md)和 [影响映射/专项清单](../tests/impact.py)为准，[执行器](../tests/run.py)负责生成计划，不在地图复制测试组规则。先运行 `bash tests/run.sh --files <本次相关文件...> --list`，再按命中规则及实际消费者验证，避免混入工作区其他任务。共享界面可选专项，定向 Python 用例用 `--tests`。窗口与工具的离线替身见 [qt.py](../tests/support/qt.py) 和 [panel_clients.py](../tests/support/panel_clients.py)。
 - 接口/C++ 修改先按测试指南运行 `bash tests/build_native.sh`，不能用旧二进制通过替代新源码验证。FPGA 使用独立 `bash fpga_avoidance/test.sh`；外部 CPU 规划器还有自身验证范围。
 - 部署使用 [project-deployment](../.agents/skills/project-deployment/SKILL.md)，故障复盘使用 [project-forensics](../.agents/skills/project-forensics/SKILL.md)；项目级维护才使用 [project-maintenance](../.agents/skills/project-maintenance/SKILL.md)。
 - 本机 `MEMORY.md` 存在时，修改前按标题查相关风险；部署前查目标设备、漏同步项及现场保留约束。只有需要历史证据时才查本机 `agent/report/topics/INDEX.md`，再定向读报告。

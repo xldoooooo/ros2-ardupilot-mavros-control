@@ -1,16 +1,17 @@
 """内嵌航线预览的离线交互、坐标与异步标记表回归。"""
 
 from dataclasses import replace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
-from PySide6.QtCore import QEvent, QPoint, Qt
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, Qt
+from PySide6.QtGui import QWheelEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from ground_station_core.config import HARDWARE_DOMAIN_ID
 from ground_station_core.models import VehicleSnapshot
-from ground_station_core.qt_ui import preview_tags
+from ground_station_core.qt_ui import preview_tags, route_canvas
 from ground_station_core.qt_ui.route_preview import RoutePreview
 from ground_station_core.qt_ui.theme import apply_theme
 from ground_station_core.waypoint_io import Waypoint
@@ -81,6 +82,118 @@ def test_empty_single_and_dense_routes(preview):
             preview.canvas.grab()
             assert len(preview.canvas.centers) == n
             assert preview.canvas.selected == n - 1
+
+
+def test_orbit_drag_direction_pan_zoom_and_reset(preview):
+    """从右向左拖动时，投影中的 +X 顺时针旋转，拖动和缩放不切换选中点。"""
+    clicks = []
+    preview.row_selected.connect(clicks.append)
+    preview.set_waypoints([(0, 0, 1, 0), (3, 0, 1, 0), (1, 4, 2, 0)])
+    preview.set_selected(0)
+    canvas = preview.canvas
+    canvas.grab()
+    original = canvas.centers
+    pos = canvas.rect().center()
+
+    def drag(button, delta):
+        QTest.mousePress(canvas, button, pos=pos)
+        QTest.mouseMove(canvas, pos + delta)
+        QTest.mouseRelease(canvas, button, pos=pos + delta)
+        canvas.grab()
+
+    drag(Qt.MouseButton.LeftButton, QPoint(-52, 0))
+    before, after = original[1] - original[0], canvas.centers[1] - canvas.centers[0]
+    assert before.x() * after.y() > before.y() * after.x()
+    rotated = canvas.centers
+    offset = QPoint(24, -40)
+    drag(Qt.MouseButton.MiddleButton, offset)
+    for start, end in zip(rotated, canvas.centers):
+        assert (end - start - offset).manhattanLength() < 1e-6
+    span = (canvas.centers[1] - canvas.centers[0]).manhattanLength()
+    drag(Qt.MouseButton.RightButton, QPoint(0, -32))
+    assert (canvas.centers[1] - canvas.centers[0]).manhattanLength() > span
+    zoomed = canvas._zoom
+    wheel = QWheelEvent(
+        QPointF(pos), QPointF(canvas.mapToGlobal(pos)), QPoint(), QPoint(0, -120),
+        Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.ScrollUpdate, False,
+    )
+    QApplication.sendEvent(canvas, wheel)
+    assert canvas._zoom < zoomed
+    preview.reset_button.click()
+    canvas.grab()
+    assert canvas.centers == original and not clicks
+    assert canvas.selected == 0
+    drag(Qt.MouseButton.LeftButton, QPoint(0, 52))
+    assert (canvas.centers[1] - canvas.centers[0]).y() > before.y()
+    preview.set_waypoints([(101, 102, 1, 0), (104, 104, 2, 0)])
+    canvas.grab()
+    assert all(canvas.rect().contains(p.toPoint()) for p in canvas.centers)
+
+
+@pytest.mark.parametrize("offset", [0.0, 0.02])
+def test_overlapping_target_stays_numbered_even_when_selecting_previous_point(preview, offset):
+    """重合或几乎重合时，当前目标仍优先显示，点选不改变完成状态。"""
+    preview.set_waypoints([(1, 1, 1, 0), (1 + offset, 1, 3, 0), (6, 1, 3, 0), (6, 6, 3, 0)])
+    preview.set_selected(0)
+    preview.set_progress(1, 1)
+    preview.view_group.buttons()[1].click()
+    canvas = preview.canvas
+    with patch.object(route_canvas, "_label", wraps=route_canvas._label) as draw:
+        canvas.grab()
+        assert any(call.args[2] == "2" for call in draw.call_args_list)
+    # 飞机在目标旁移动时，航向环也不能穿过目标编号。
+    center = canvas.centers[1].toPoint()
+    number = QRect(center.x() - 5, center.y() - 5, 11, 11)
+    expected = canvas.grab(number).toImage()
+    for distance in (0, 17):
+        canvas.set_pose((1 + offset + distance / canvas._scale, 1, 2, 0))
+        assert canvas.grab(number).toImage() == expected
+    for row in (1, 0):
+        QTest.mouseClick(canvas, Qt.MouseButton.LeftButton, pos=canvas.centers[0].toPoint())
+        assert canvas.selected == row and canvas.current == 1 and canvas.completed == 1
+
+
+def test_short_view_preserves_camera_and_selection_across_tag_details(preview):
+    """小屏用原位切换保留表格和复位入口，展开前后的视角不变。"""
+    preview.resize(360, 270)
+    preview.set_waypoints([Waypoint(i, i, i + 1, 0, False, True, i + 1) for i in range(7)])
+    preview.set_selected(6)
+    QApplication.processEvents()
+    canvas = preview.canvas
+    pos = canvas.rect().center()
+    QTest.mousePress(canvas, Qt.MouseButton.MiddleButton, pos=pos)
+    QTest.mouseMove(canvas, pos + QPoint(20, -25))
+    QTest.mouseRelease(canvas, Qt.MouseButton.MiddleButton, pos=pos + QPoint(20, -25))
+    canvas.grab()
+    original = canvas.centers
+    preview.details_button.click()
+    QApplication.processEvents()
+    assert not canvas.isVisible()
+    table = preview.table
+    assert table.isVisible() and table.currentRow() == 6
+    assert table.viewport().rect().contains(table.visualItemRect(table.currentItem()))
+    assert preview.height() <= 270
+    assert preview.details_button.isVisible() and preview.reset_button.isVisible()
+    preview.details_button.click()
+    QApplication.processEvents()
+    canvas.grab()
+    assert canvas.isVisible() and canvas.centers == original and canvas.selected == 6
+
+
+def test_low_height_with_default_log_keeps_preview_controls(preview):
+    """1366 × 768 在 150% 缩放下的预览区域要能显示手动坐标和操作按钮。"""
+    preview.resize(324, 143)
+    preview.set_waypoints([Waypoint(1, 1, 1, 0), Waypoint(1, 1, 3, 0)])
+    preview.set_selected(1)
+    preview.set_manual(True)
+    QApplication.processEvents()
+    assert preview.manual_coords.isVisible() and preview.height() <= 143
+    for button in preview.view_group.buttons():
+        button.click()
+        preview.canvas.grab()
+        for widget in (preview.canvas, preview.manual_coords, preview.reset_button, preview.details_button):
+            assert preview.rect().contains(widget.geometry())
+        assert all(preview.canvas.rect().contains(p.toPoint()) for p in preview.canvas.centers)
 
 
 def test_trace_breaks_on_connection_position_and_frame_changes(preview):

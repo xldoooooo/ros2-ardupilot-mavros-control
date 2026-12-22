@@ -2,35 +2,58 @@
 
 from __future__ import annotations
 
+from PySide6.QtCore import Qt
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QMessageBox
+
+from tests.support.panel_clients import _FakeOnboardVideoClient
 from tests.support.qt import (
-    _FakeEnvironment,
     _close_window,
+    _FakeEnvironment,
     _operational_snapshot,
     _window,
 )
-import sys
-from unittest.mock import patch
-from ground_station_core.config import PROJECT_ROOT
+from video_service.camera_app.media_status import GroundMediaStatus
+from video_service.camera_app.panel import CameraPanelWindow
+from video_service.file_manager_app import FileManagerWindow
 
 
-def test_camera_panel_launcher_is_detached_from_ground_station_cleanup() -> None:
-    """摄像头面板以独立进程启动，且不进入地面站环境清理链。"""
+def test_camera_page_keeps_preview_and_opens_embedded_media(monkeypatch) -> None:
+    """切页保留播放器、输入和控制端连接，文件快捷入口传递当前任务。"""
+    monkeypatch.setattr(CameraPanelWindow, "_bootstrap_service", lambda self: None)
+    monkeypatch.setattr(GroundMediaStatus, "refresh", lambda self: None)
+    monkeypatch.setattr(FileManagerWindow, "refresh", lambda self: None)
     environment = _FakeEnvironment()
     window, _ros = _window(_operational_snapshot(armed=False), environment=environment)
+    client = _FakeOnboardVideoClient()
     try:
-        with patch(
-            "ground_station_core.qt_ui.main_window.QProcess.startDetached",
-            return_value=(True, 4321),
-        ) as start_detached:
-            window._open_camera_panel()
-
-        panel_script = PROJECT_ROOT / "video_service" / "camera_panel.py"
-        start_detached.assert_called_once_with(
-            sys.executable, [str(panel_script)], str(panel_script.parent)
-        )
-        assert environment.cleanup_calls == 0
-        assert "已打开独立摄像头配置面板" in (
-            window.activity_banner.message_label.text()
-        )
+        QTest.mouseClick(window.camera_panel_button, Qt.MouseButton.LeftButton)
+        camera = window._tool_pages["camera"]
+        assert camera.isVisible() and not camera.isWindow()
+        assert not hasattr(camera, "outer_window_frame")
+        camera._onboard_client = client
+        camera.source_combo.setCurrentIndex(camera.source_combo.findData("onboard"))
+        camera.rtsp_url_input.setText("offline")
+        player = camera.player
+        assert camera.hasFocus()
+        QTest.keyClick(camera, Qt.Key.Key_Space)
+        assert "rtsp://" in camera.player_notice.text()
+        assert not any(shortcut.isEnabled() for shortcut in window._shortcuts)
+        camera.ground_media_status.set_context("uav002", "test-session")
+        camera.ground_media_status.files_button.click()
+        files = window._tool_pages["files"]
+        assert files.isVisible() and not camera.isVisible()
+        assert files.aircraft.currentData() == "uav002" and files.search.text() == "test-session"
+        dialogs = []
+        monkeypatch.setattr(QMessageBox, "exec", lambda dialog: dialogs.append(dialog))
+        camera._on_request_completed("onboard-start", {}, "异步失败")
+        assert not dialogs and camera.operation_message.text() == "异步失败"
+        window.flight_panel_button.click()
+        window.camera_panel_button.click()
+        assert camera is window._tool_pages["camera"] and player is camera.player
+        assert camera.isVisible() and camera.rtsp_url_input.text() == "offline"
+        assert client.closed == environment.cleanup_calls == 0
     finally:
         _close_window(window)
+    assert client.closed == 1
+    assert not client.state_requests and not client.snapshot_requests

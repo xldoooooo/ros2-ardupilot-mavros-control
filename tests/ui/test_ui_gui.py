@@ -301,11 +301,11 @@ def test_activity_banner_animation_lifecycle_and_rendering() -> None:
 
 
 def test_footer_shares_journal_and_keeps_event_filters_while_collapsed() -> None:
-    """底栏、独立窗口共用连接，打开、切页、恢复布局均不重置会话。"""
+    """底栏、工具页共用连接，打开、切页、恢复布局均不重置会话。"""
     window, ros = _window(_operational_snapshot(armed=True))
     try:
         window._initialize_simulation()
-        window.log_buttons[0].click()
+        assert window.log_panel.isVisible()
         window.log_panel.search_input.setText("离线检查")
         window.log_panel.pause_button.click()
         window.log_buttons[1].click()
@@ -343,6 +343,9 @@ def test_short_desktop_keeps_flight_controls_visible_above_scrollable_details() 
         _wait_for(lambda: bar.maximum() > 0 and (
             panel.attitude_value.height() >= panel.attitude_value.minimumSizeHint().height()
         ))
+        assert window.log_panel.isVisible()
+        window.log_buttons[0].click()
+        assert not window.log_panel.isVisible()
         window.log_buttons[0].click()
         _wait_for(lambda: not window.log_panel.visibleRegion().isEmpty() and bar.value() > 0)
         for button in (panel.hover_button, panel.land_button):
@@ -355,3 +358,127 @@ def test_short_desktop_keeps_flight_controls_visible_above_scrollable_details() 
         assert panel.control_authority_chip.property("tone") != "good"
     finally:
         _close_window(window)
+
+
+def test_header_uses_authoritative_pose_and_takeoff_gate_in_both_sessions() -> None:
+    """显示任务系位姿与实际起飞准入；动作切换时保留原点击位置。"""
+    state = replace(
+        _operational_snapshot(armed=False), navigation_frame="map", on_ground=True,
+        x=77.0, y=88.0, z=99.0, task_position=(-9999.12, 123.02, -199.94), task_yaw=3.14,
+    )
+    for mode in ("simulation", "hardware"):
+        window, ros = _window(state)
+        try:
+            window.resize(1280, 720)
+            _application().processEvents()
+            controls = window.operations
+            assert not window.link_badge.isVisible()
+            assert not controls.takeoff_button.isEnabled() and "未连接" in window.readiness.text()
+            if mode == "simulation":
+                start, stop = controls.simulation_button, controls.stop_simulation_button
+            else:
+                start, stop = controls.hardware_button, controls.disconnect_hardware_button
+            start_pos = start.mapTo(window, QPoint())
+            with patch.object(window, "_confirm_action", return_value=True) as confirm:
+                start.click()
+            assert confirm.called == (mode == "hardware")
+            _application().processEvents()
+            assert not start.isVisible() and stop.isVisible()
+            assert stop.mapTo(window, QPoint()) == start_pos
+            assert "GUIDED" in window.flight_mode.text()
+            assert window.waypoints.selected_strategy().label in window.strategy_label.text()
+            assert controls.takeoff_button.isEnabled() and window.readiness.text() == "可起飞"
+            values = (controls.x_summary_value, controls.y_summary_value,
+                      controls.altitude_summary_value, controls.heading_summary_value)
+            assert window.navigation_switch.isChecked()
+            assert [v.text() for v in values] == ["-9999.12", "+123.02", "-199.94", "+179.9"]
+            for width, height in ((1280, 720), (911, 512)):
+                window.resize(width, height)
+                _application().processEvents()
+                assert all(v.isVisible() and v.fontMetrics().horizontalAdvance(v.text()) <= v.width()
+                           for v in values)
+                assert controls.land_button.visibleRegion().contains(controls.land_button.rect().center())
+            if mode == "hardware":
+                ros.current_snapshot = replace(state, battery_valid=True, battery_voltage=20.0)
+                window._refresh()
+                assert not controls.takeoff_button.isEnabled() and "电池" in window.readiness.text()
+            window._pending_commands.add("takeoff")
+            ros.current_snapshot = state
+            window._refresh()
+            assert not controls.takeoff_button.isEnabled() and "回执" in window.readiness.text()
+            window._pending_commands.clear()
+            ros.current_snapshot = replace(state, endpoint_conflict=True)
+            window._refresh()
+            assert "冲突" in window.readiness.text() and not controls.takeoff_button.isEnabled()
+            assert all(v.text() == "--" for v in values)
+            assert not ros.calls
+        finally:
+            _close_window(window)
+
+
+def test_log_and_flight_summary_remain_visible_on_short_desktop() -> None:
+    """720p 的两类日志均不能遮住活动航线、校准提示、任务进度及接管。"""
+    from ground_station_core.models import FlightMode
+
+    window, ros = _window(_operational_snapshot(armed=True))
+    try:
+        window.resize(1280, 720)
+        window._initialize_simulation()
+        panel = window.waypoints
+        panel.replace_waypoints(((1., 0., 1., 0.), (2., 0., 1., 0.)), "离线布局")
+        window._refresh()
+        ticket = window._send_waypoints(panel.waypoints)
+        ros.current_snapshot = replace(
+            ros.current_snapshot, active_mode=FlightMode.WAYPOINT, active_command_sequence=ticket,
+            waypoint_count=2, waypoint_index=2, calibration_active=True, calibration_detail="等待融合结果",
+        )
+        window._refresh()
+        for index in (0, 1):
+            if index:
+                window.log_buttons[index].click()
+            _application().processEvents()
+            for widget in (panel.progress, window.workspace.summary, window.log_pages.currentWidget(),
+                           window.operations.hover_button, window.operations.land_button):
+                assert widget.visibleRegion().contains(widget.rect().center())
+            assert "等待融合结果" in window.workspace.summary.text()
+            assert "1/2" in panel.progress.format()
+        window.manual_button.click()
+        _application().processEvents()
+        assert "等待融合结果" in window.workspace.summary.text()
+        assert not window.workspace.summary.visibleRegion().isEmpty()
+        assert [action for action, _ in ros.calls] == ["waypoints"]
+    finally:
+        _close_window(window)
+
+
+def test_gallery_uses_production_controls_without_device_services() -> None:
+    """样板与主站共用字号、控件高度和日志组件，操作只写示例日志。"""
+    from PySide6.QtWidgets import (
+        QCheckBox,
+        QComboBox,
+        QDoubleSpinBox,
+        QLineEdit,
+        QSpinBox,
+    )
+
+    from ground_station_core.qt_ui.style_gallery import create_gallery
+    from ground_station_core.qt_ui.theme import CONTROL_HEIGHT
+    from ground_station_core.qt_ui.widgets import Card
+
+    app = _application()
+    gallery = create_gallery()
+    try:
+        gallery.show()
+        app.processEvents()
+        card = gallery.findChild(Card)
+        for kind in (QPushButton, QComboBox, QDoubleSpinBox, QLineEdit, QSpinBox):
+            assert card.findChild(kind).height() == CONTROL_HEIGHT
+        card.findChild(QCheckBox).click()
+        assert not card.findChild(QSpinBox).isEnabled()
+        button = card.findChild(QPushButton)
+        button.click()
+        assert button.text() in gallery.findChild(LogPanel).viewer.toPlainText()
+    finally:
+        gallery.close()
+        gallery.deleteLater()
+        app.sendPostedEvents(None, QEvent.Type.DeferredDelete)

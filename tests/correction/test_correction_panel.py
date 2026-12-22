@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-from typing import Any
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -11,153 +10,7 @@ from correction_service.ros_client import CorrectionPanelClient
 from PySide6.QtWidgets import QApplication, QMessageBox, QScrollArea
 
 from correction_service.correction_panel import CorrectionPanelWindow
-
-
-class _FakeCorrectionClient:
-    """不创建 DDS participant 的 2.0 面板客户端替身。"""
-
-    def __init__(self) -> None:
-        self.started = 0
-        self.closed = 0
-        self.start_requests: list[tuple[int, int, int, bool, str, int, int]] = []
-        self.stop_requests: list[tuple[str, str]] = []
-        self.clear_requests: list[tuple[str, int]] = []
-        self.apply_saved_requests: list[tuple[str, int, int]] = []
-        self.current_status: dict[str, Any] = {
-            "correction": {
-                "fresh": True,
-                "interface_version": "2.0",
-                "service_available": True,
-                "service_instance_id": "instance-test",
-                "window_revision": 0,
-                "window_size": 5,
-                "window_count": 0,
-                "success_count": 0,
-                "next_calibration": 1,
-                "window_state": "empty",
-                "window_message": "窗口为空",
-                "keyframes": [],
-                "active": False,
-                "state": "idle",
-                "operation": "none",
-                "message": "服务空闲；下视相机关闭",
-                "application_state": "none",
-                "candidate_saved": False,
-                "candidate_valid": False,
-                "candidate_stale": False,
-            },
-            "extnav": {
-                "fresh": True,
-                "interface_version": "2.0",
-                "service_available": True,
-                "odin_available": True,
-                "valid": False,
-                "session": "odin-test",
-                "revision": 0,
-                "last_event": "identity passthrough",
-                "reference_mode": "local_identity_origin",
-                "lever_arm_m": (0.06, -0.03, 0.05),
-                "final_sample_available": True,
-                "final_sample_valid": False,
-                "final_sample_revision": 0,
-                "final_sample_session": "odin-test",
-                "final_sample_reference_mode": "local_identity_origin",
-            },
-            "raw": {
-                "fresh": True,
-                "age_seconds": 0.1,
-                "x_m": 1.0,
-                "y_m": 2.0,
-                "z_m": 0.1,
-                "yaw_deg": 3.0,
-            },
-            "corrected": {
-                "fresh": True,
-                "age_seconds": 0.1,
-                "x_m": 1.0,
-                "y_m": 2.0,
-                "z_m": 0.1,
-                "yaw_deg": 3.0,
-            },
-            "pose_fcu": {
-                "fresh": True,
-                "age_seconds": 0.1,
-                "x_m": 1.1,
-                "y_m": 2.1,
-                "z_m": 0.1,
-                "yaw_deg": 3.2,
-            },
-            "final": {
-                "fresh": True,
-                "age_seconds": 0.2,
-                "x_m": 1.2,
-                "y_m": 2.2,
-                "z_m": 0.1,
-                "yaw_deg": 3.3,
-            },
-            "result": {},
-            "startup_error": "",
-        }
-
-    def start(self) -> None:
-        self.started += 1
-
-    def close(self) -> None:
-        self.closed += 1
-
-    def status(self) -> dict[str, Any]:
-        return self.current_status
-
-    def request_tags(self, *, save=False, csv="", service_instance_id="",
-                     window_revision=0, callback=None) -> None:
-        """模拟当前飞机的配置读取，避免 UI 测试创建真实 DDS。"""
-        if callback:
-            callback({"accepted": True, "csv": csv if save else
-                      "tag_id,x,y,z,yaw_deg,size_m\n0,0,0,0,0,0.1\n",
-                      "service_instance_id": "instance-test",
-                      "config_path": "/aircraft/correction/tag_pose.csv", "message": "ok"}, "")
-
-    def request_start(
-        self,
-        operation: int,
-        tag_id: int,
-        window_size: int,
-        apply: bool,
-        instance: str,
-        window_revision: int,
-        extnav_revision: int,
-        callback=None,
-    ) -> None:
-        self.start_requests.append(
-            (
-                operation,
-                tag_id,
-                window_size,
-                apply,
-                instance,
-                window_revision,
-                extnav_revision,
-            )
-        )
-        if callback is not None:
-            callback({"accepted": True, "job_id": "job-test", "message": "ok"}, "")
-
-    def request_stop(self, job_id: str, instance: str, callback=None) -> None:
-        self.stop_requests.append((job_id, instance))
-        if callback is not None:
-            callback({"accepted": True, "message": "stopping"}, "")
-
-    def request_clear(self, instance: str, revision: int, callback=None) -> None:
-        self.clear_requests.append((instance, revision))
-        if callback is not None:
-            callback({"accepted": True, "message": "cleared"}, "")
-
-    def request_apply_saved(
-        self, instance: str, window_revision: int, extnav_revision: int, callback=None
-    ) -> None:
-        self.apply_saved_requests.append((instance, window_revision, extnav_revision))
-        if callback is not None:
-            callback({"accepted": True, "job_id": "apply-job", "message": "ok"}, "")
+from tests.support.panel_clients import _FakeCorrectionClient
 
 
 def _application() -> QApplication:
@@ -259,8 +112,8 @@ def test_panel_defers_apply_until_frozen_candidate_confirmation(monkeypatch) -> 
         window.close()
 
 
-def test_panel_derives_dynamic_next_but_allows_manual_window_debugging() -> None:
-    """N 来自服务端；手动空闲可尝试 FIRST/改窗口，准入由服务检查。"""
+def test_panel_derives_dynamic_next_and_locks_populated_window() -> None:
+    """N 来自服务端，非空窗锁定容量，只允许继续后续采样。"""
     application = _application()
     client = _FakeCorrectionClient()
     client.current_status["correction"].update(
@@ -287,10 +140,10 @@ def test_panel_derives_dynamic_next_but_allows_manual_window_debugging() -> None
     try:
         window.show()
         application.processEvents()
-        assert window.first_button.isEnabled()
+        assert not window.first_button.isEnabled()
         assert window.next_button.isEnabled()
         assert window.next_button.text() == "开始第 2 次校准"
-        assert window.window_size_input.isEnabled()
+        assert not window.window_size_input.isEnabled()
         window.tag_id_input.setValue(1)
         window.next_button.click()
         application.processEvents()
@@ -327,7 +180,7 @@ def test_panel_only_enables_stop_for_active_job() -> None:
 
 
 def test_panel_apply_saved_confirmation_and_unknown_gate(monkeypatch) -> None:
-    """保存候选和 unknown 经详细确认调用 apply_saved；空闲时允许调试服务拒绝。"""
+    """已保存候选和 unknown 均须逐值确认，待对账状态不允许新采样和清空。"""
     application = _application()
     client = _FakeCorrectionClient()
     client.current_status["correction"].update(
@@ -364,10 +217,13 @@ def test_panel_apply_saved_confirmation_and_unknown_gate(monkeypatch) -> None:
             application_state="unknown", window_state="application_unknown"
         )
         window._refresh()
-        assert window.next_button.isEnabled()
-        assert window.clear_button.isEnabled()
+        assert not window.next_button.isEnabled()
+        assert not window.clear_button.isEnabled()
         assert window.apply_saved_button.isEnabled()
         assert "未知" in window.apply_saved_button.text()
+        assert not window.tag_editor.save_button.isEnabled()
+        window.apply_saved_button.click()
+        assert client.apply_saved_requests == [("instance-test", 3, 0)] * 2
     finally:
         window.close()
 
@@ -502,6 +358,8 @@ def test_tag_toolbar_moves_parameters_preserves_ids_and_clears_draft() -> None:
     application = _application()
     window = CorrectionPanelWindow(client=_FakeCorrectionClient())
     try:
+        window.show()
+        application.processEvents()
         editor = window.tag_editor
         editor._populate("tag_id,x,y,z,yaw_deg,size_m\n2,1,2,3,45,0.2\n7,4,5,6,90,0.3\n")
         editor.table.setCurrentCell(0, 1)
@@ -578,13 +436,13 @@ def test_automatic_owner_makes_idle_and_active_panel_readonly_then_restores_manu
             assert not client.clear_requests and not client.apply_saved_requests
         client.current_status["correction"].update(automatic_owner="", active=False)
         window._refresh()
-        for button in (window.first_button, window.next_button, window.stop_button,
-                       window.clear_button, window.apply_saved_button):
-            assert button.isEnabled()
+        assert window.first_button.isEnabled() and window.clear_button.isEnabled()
+        assert not window.next_button.isEnabled() and not window.apply_saved_button.isEnabled()
+        assert not window.stop_button.isEnabled()
         assert editor.save_button.isEnabled() and editor.add_button.isEnabled()
         assert editor.delete_button.isEnabled()
         assert editor.table.editTriggers() == triggers
-        client.current_status["correction"]["active"] = True
+        client.current_status["correction"].update(active=True, job_id="manual-job")
         window._refresh()
         assert window.stop_button.isEnabled()  # 普通手动任务仍允许用户停止。
     finally:
@@ -628,6 +486,9 @@ def test_expanded_diagnostics_keep_selection_and_show_stale_data() -> None:
         assert item.isSelected() and item.text() == "-8.1250"
         assert "过期" in window.candidate_value.text()
         assert "未知" in window.apply_state_value.text()
+        assert not window.apply_saved_button.isEnabled()
+        assert "未知" in window._comparison_rows[0][-1].text()
+        assert window._comparison_rows[0][0].text() == "—"
         for key in ("correction", "extnav", "raw"):
             client.current_status[key]["fresh"] = False
         window._refresh()
@@ -672,3 +533,89 @@ def test_tag_reload_cancel_and_late_instance_reply_preserve_draft(monkeypatch) -
         assert len(replies) == 1
     finally:
         window.close()
+
+
+def test_window_capacity_follows_active_service_and_stop_requires_matching_job() -> None:
+    """服务换窗、换实例不沿用旧长度，也不发送无目标的停止。"""
+    _application()
+    client = _FakeCorrectionClient()
+    window = CorrectionPanelWindow(client=client)
+    try:
+        state = client.current_status["correction"]
+        assert window.window_size_input.value() == 5
+        assert window.first_button.isEnabled() and not window.next_button.isEnabled()
+        assert not window.stop_button.isEnabled()
+        state.update(window_count=2, window_size=8, next_calibration=3)
+        window._refresh()
+        assert window.window_size_input.value() == 8
+        assert not window.first_button.isEnabled() and window.next_button.isEnabled()
+        assert "空窗" in window.first_button.toolTip()
+        assert not window.window_size_input.isEnabled()
+        window.next_button.click()
+        assert client.start_requests[-1][2] == 8
+        state.update(fresh=False)
+        window._refresh()
+        assert not window.next_button.isEnabled()
+        state.update(fresh=True, window_count=0, window_size=7, service_instance_id="new")
+        window._refresh()
+        assert window.window_size_input.isEnabled()
+        assert window.window_size_input.value() == 7
+        window.window_size_input.setValue(9)
+        window._refresh()
+        assert window.window_size_input.value() == 9
+        state.update(active=True, job_id="")
+        window._refresh()
+        assert not window.stop_button.isEnabled()
+        window._stop()
+        assert not client.stop_requests
+    finally:
+        window.close()
+
+
+def test_clear_and_apply_require_separate_confirmation(monkeypatch) -> None:
+    """取消应用不会清空窗口，明确确认清空也不申请修正。"""
+    _application()
+    client = _FakeCorrectionClient()
+    client.current_status["correction"].update(
+        window_count=1, window_revision=7, candidate_saved=True, candidate_valid=True,
+        candidate_stage="rough_single_tag", can_apply=False,
+    )
+    window = CorrectionPanelWindow(client=client)
+    prompts = []
+
+    def decide(_parent, title, text, _buttons, default):
+        prompts.append((title, text, default))
+        return QMessageBox.StandardButton.Yes if len(prompts) == 3 else QMessageBox.StandardButton.Cancel
+
+    monkeypatch.setattr(QMessageBox, "warning", decide)
+    try:
+        window.apply_saved_button.click()
+        window.clear_button.click()
+        assert not client.clear_requests and not client.apply_saved_requests
+        window.clear_button.click()
+        assert client.clear_requests == [("instance-test", 7)]
+        assert not client.apply_saved_requests
+        assert "候选" in prompts[0][0] and "跳变" in prompts[0][1]
+        assert "清空" in prompts[1][0] and "保持不变" in prompts[1][1]
+        assert all(item[2] == QMessageBox.StandardButton.Cancel for item in prompts)
+    finally:
+        window.close()
+
+
+def test_closed_panel_does_not_retry_a_late_tag_read() -> None:
+    """切换实例时旧读取晚于关闭返回，不能再发起读取或重启客户端。"""
+    _application()
+    client = _FakeCorrectionClient()
+    callbacks = []
+
+    def pending_read(**kwargs):
+        callbacks.append(kwargs["callback"])
+
+    client.request_tags = pending_read
+    window = CorrectionPanelWindow(client=client)
+    client.current_status["correction"]["service_instance_id"] = "next-instance"
+    window._refresh()
+    assert len(callbacks) == 1
+    window.close()
+    callbacks[0]({}, "请求已取消")
+    assert len(callbacks) == 1 and client.closed == 1

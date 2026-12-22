@@ -1,4 +1,4 @@
-"""地面站浅色工程主题与统一视觉常量。"""
+"""V5 组件模板：共享语义颜色、逻辑像素字号、控件高度、圆角与交互状态。"""
 
 from __future__ import annotations
 
@@ -8,13 +8,22 @@ from PySide6.QtGui import QColor, QPalette
 from PySide6.QtWidgets import QApplication
 
 
+# V5 控件外框统一 28 个逻辑像素，QSS 内容框扣除两侧各一像素的边框。
+BODY_FONT = 13
+TITLE_FONT = 14
+CONTROL_HEIGHT = 28
+CONTROL_RADIUS = 6
+FIELD_HEIGHT = CONTROL_HEIGHT - 2
+
 # 低饱和工程配色；危险色只用于真实警告和高风险动作。
 COLORS = {
     "background": "#edf3f8",
     "surface": "#ffffff",
     "surface_alt": "#f2f6fa",
     "border": "#d1deeb",
-    "border_strong": "#afc3d6",
+    "border_strong": "#b6c9da",
+    "accent_soft": "#e4f2ff",
+    "inactive": "#eff4f8",
     "text": "#102e49",
     "muted": "#516b84",
     "accent": "#09679e",
@@ -27,7 +36,7 @@ COLORS = {
     "danger": "#ad372d",
     "danger_hover": "#87271f",
     "danger_soft": "#fbe9e7",
-    "disabled": "#98a4b1",
+    "disabled": "#8194a7",
 }
 
 # 使用模块旁的 SVG，避免桌面主题差异导致步进箭头缺失或显示成残缺线段。
@@ -40,7 +49,7 @@ STYLE_SHEET = f"""
 QWidget {{
     color: {COLORS['text']};
     font-family: "Noto Sans CJK SC", "Noto Sans", "DejaVu Sans", sans-serif;
-    font-size: 10pt;
+    font-size: {BODY_FONT}px;
 }}
 QMainWindow {{
     background: transparent;
@@ -69,7 +78,7 @@ QFrame#subpanelTitleBar {{
 }}
 QLabel#subpanelWindowTitle {{
     color: {COLORS['text']};
-    font-size: 11pt;
+    font-size: {TITLE_FONT}px;
     font-weight: 700;
 }}
 QFrame#windowSurface {{
@@ -91,22 +100,22 @@ QFrame#dialogTitleBar {{
     border-bottom: 1px solid {COLORS['border']};
 }}
 QLabel#dialogTitle {{
-    font-size: 11pt;
+    font-size: {TITLE_FONT}px;
     font-weight: 700;
     color: {COLORS['text']};
 }}
 QFrame#card, QFrame#statusBadge, QFrame#activityBanner {{
     background: {COLORS['surface']};
     border: 1px solid {COLORS['border']};
-    border-radius: 4px;
+    border-radius: {CONTROL_RADIUS}px;
 }}
 QLabel#windowTitle {{
-    font-size: 18pt;
+    font-size: 23px;
     font-weight: 700;
     color: {COLORS['text']};
 }}
 QLabel#statusValue {{
-    font-size: 9pt;
+    font-size: 12px;
     font-weight: 700;
 }}
 QLabel#environmentChip {{
@@ -115,14 +124,14 @@ QLabel#environmentChip {{
     color: {COLORS['accent']};
     background: #e8f1f7;
     border: 1px solid #b9cfdf;
-    border-radius: 4px;
+    border-radius: {CONTROL_RADIUS}px;
     font-weight: 700;
 }}
 QLabel#windowSubtitle, QLabel#mutedLabel, QLabel#cardSubtitle {{
     color: {COLORS['muted']};
 }}
 QLabel#cardTitle {{
-    font-size: 11pt;
+    font-size: {TITLE_FONT}px;
     font-weight: 700;
     color: {COLORS['text']};
 }}
@@ -134,14 +143,13 @@ QLabel#routeWarning {{
     background: {COLORS['warning_soft']};
     padding: 4px 10px;
     color: {COLORS['warning']};
-    border-radius: 3px;
+    border-radius: {CONTROL_RADIUS}px;
 }}
 QPushButton[viewTab="true"], QPushButton#parametersButton {{
     color: {COLORS['muted']};
     background: transparent;
     border: 1px solid transparent;
-    min-height: 24px;
-    padding: 2px 10px;
+    padding: 0 8px;
 }}
 QPushButton[viewTab="true"]:disabled {{ background: transparent; border-color: transparent; color: {COLORS['disabled']}; }}
 QPushButton[viewTab="true"]:checked, QPushButton#parametersButton:checked {{
@@ -169,7 +177,7 @@ QTableWidget#waypointTable QHeaderView::section {{
 }}
 QLabel#waypointMethodLabel {{
     color: {COLORS['muted']};
-    font-size: 8.5pt;
+    font-size: 12px;
     font-weight: 700;
 }}
 QLabel#cardHelpIcon {{
@@ -177,21 +185,21 @@ QLabel#cardHelpIcon {{
     background: #e8f1f7;
     border: 1px solid #9dbbd0;
     border-radius: 9px;
-    font-size: 9pt;
+    font-size: 12px;
     font-weight: 700;
 }}
 QLabel#metricValue {{
     font-family: "DejaVu Sans Mono", monospace;
-    font-size: 10pt;
+    font-size: {BODY_FONT}px;
     font-weight: 600;
 }}
 QLabel#manualStatusChip {{
-    min-height: 25px;
-    padding: 2px;
+    min-height: {FIELD_HEIGHT}px;
+    padding: 0 5px;
     background: {COLORS['surface_alt']};
     border: 1px solid {COLORS['border']};
-    border-radius: 3px;
-    font-size: 8.5pt;
+    border-radius: {CONTROL_RADIUS}px;
+    font-size: 12px;
     font-weight: 700;
 }}
 QLabel#manualStatusChip[tone="good"] {{
@@ -229,22 +237,24 @@ QFrame#manualSummaryMetric {{
 }}
 QLabel#manualSummaryTitle, QLabel#manualSummaryUnit {{
     color: {COLORS['muted']};
-    font-size: 8.5pt;
+    font-size: 12px;
 }}
 QLabel#manualSummaryValue {{
     color: {COLORS['text']};
     font-family: "DejaVu Sans Mono", monospace;
-    font-size: 16pt;
+    font-size: 18px;
     font-weight: 700;
 }}
-QWidget[compact="true"] QLabel#manualSummaryValue {{ font-size: 12pt; }}
+QWidget[density="compact"] QLabel#manualSummaryValue {{ font-size: 15px; }}
+QWidget[density="narrow"] QLabel#manualSummaryValue {{ font-size: {BODY_FONT}px; }}
 QToolButton#engineeringTelemetryToggle {{
-    min-height: 24px;
-    padding: 2px 7px;
+    min-height: {FIELD_HEIGHT}px;
+    max-height: {FIELD_HEIGHT}px;
+    padding: 0 7px;
     color: {COLORS['muted']};
     background: transparent;
     border: 1px solid transparent;
-    border-radius: 3px;
+    border-radius: {CONTROL_RADIUS}px;
     font-weight: 600;
 }}
 QToolButton#engineeringTelemetryToggle:hover {{
@@ -254,7 +264,7 @@ QToolButton#engineeringTelemetryToggle:hover {{
 }}
 QLabel#shortcutHint {{
     color: {COLORS['muted']};
-    font-size: 9pt;
+    font-size: 12px;
 }}
 QFrame#statusBadge {{
     background: transparent;
@@ -267,17 +277,17 @@ QLabel#manualSummaryValue[tone="warning"] {{ color: {COLORS['warning']}; }}
 QFrame#statusBadge[tone="bad"] QLabel#statusValue,
 QLabel#manualSummaryValue[tone="bad"] {{ color: {COLORS['danger']}; }}
 QFrame#statusBadge[tone="accent"] QLabel#statusValue {{ color: {COLORS['accent']}; }}
-QLabel#stationTitle {{ font-size: 12pt; font-weight: 700; }}
+QLabel#stationTitle {{ font-size: 15px; font-weight: 700; }}
 QFrame#manualEngineeringPanel {{
     background: white;
     border: 1px solid {COLORS['border']};
-    border-radius: 5px;
+    border-radius: {CONTROL_RADIUS}px;
 }}
 QWidget#windowControlStrip QPushButton[compact="true"] {{
     background: transparent;
     border-color: transparent;
     color: {COLORS['text']};
-    padding: 3px 12px;
+    padding: 0 10px;
 }}
 QWidget#windowControlStrip QPushButton[compact="true"]:disabled {{ color: {COLORS['disabled']}; }}
 QWidget#windowControlStrip QPushButton[compact="true"]:hover {{
@@ -286,6 +296,37 @@ QWidget#windowControlStrip QPushButton[compact="true"]:hover {{
 }}
 QWidget#windowControlStrip QPushButton#exitButton {{ color: {COLORS['danger']}; }}
 QPushButton:focus, QToolButton:focus {{ border-color: {COLORS['accent']}; }}
+QWidget#windowControlStrip QPushButton[compact="true"]:checked {{
+    color: {COLORS['accent']};
+    border-color: #b9d8ee;
+    background: {COLORS['accent_soft']};
+}}
+QPushButton#navigationMode {{
+    padding: 0; background: {COLORS['surface_alt']}; border-color: {COLORS['border']};
+}}
+QPushButton#navigationMode QLabel {{
+    font-size: 12px; border: none; border-radius: 4px;
+    color: {COLORS['muted']}; background: transparent;
+}}
+QPushButton#navigationMode QLabel[selected="true"] {{
+    color: white; background: {COLORS['accent']}; font-weight: 700;
+}}
+QPushButton#navigationMode:disabled QLabel[selected="true"] {{
+    background: #dcebf6; color: #205b85;
+}}
+QPushButton#navigationMode:hover {{ border-color: {COLORS['accent']}; }}
+QLabel#readiness {{
+    border: 1px solid transparent;
+    padding: 0 8px; font-weight: 700;
+    border-radius: {CONTROL_RADIUS}px;
+    background: {COLORS['inactive']};
+    color: {COLORS['muted']};
+}}
+QLabel#readiness[tone="good"] {{ color: {COLORS['success']}; background: {COLORS['success_soft']}; }}
+QLabel#readiness[tone="warn"] {{ color: {COLORS['warning']}; background: {COLORS['warning_soft']}; }}
+QLabel#readiness[tone="bad"] {{ color: {COLORS['danger']}; background: {COLORS['danger_soft']}; }}
+QLabel#readiness[tone="active"] {{ color: {COLORS['accent']}; background: {COLORS['accent_soft']}; }}
+QLabel#flightFact {{ padding: 0 5px; font-weight: 600; }}
 QFrame#activityBanner[activityState="idle"] {{
     background: #e4f1fb; border-color: {COLORS['border']};
 }}
@@ -305,22 +346,23 @@ QMenuBar {{
     border-top-right-radius: 7px;
     padding: 2px 6px;
 }}
-QMenuBar::item {{ padding: 5px 10px; border-radius: 3px; }}
+QMenuBar::item {{ padding: 5px 10px; border-radius: {CONTROL_RADIUS}px; }}
 QMenuBar::item:selected {{ background: #e2ebf2; }}
 QMenu {{
     background: {COLORS['surface']};
     border: 1px solid {COLORS['border_strong']};
     padding: 5px;
 }}
-QMenu::item {{ padding: 6px 28px 6px 24px; border-radius: 3px; }}
+QMenu::item {{ padding: 6px 28px 6px 24px; border-radius: {CONTROL_RADIUS}px; }}
 QMenu::item:selected {{ background: #dcebf5; }}
 QMenu::separator {{ height: 1px; background: {COLORS['border']}; margin: 4px 7px; }}
 QPushButton {{
-    min-height: 34px;
-    padding: 4px 12px;
+    min-height: {FIELD_HEIGHT}px;
+    max-height: {FIELD_HEIGHT}px;
+    padding: 0 10px;
     background: {COLORS['surface_alt']};
     border: 1px solid {COLORS['border_strong']};
-    border-radius: 3px;
+    border-radius: {CONTROL_RADIUS}px;
     font-weight: 600;
 }}
 QPushButton:hover {{ background: #e8edf1; border-color: #82909e; }}
@@ -364,7 +406,7 @@ QPushButton[role="danger"]:disabled {{
     background: #edf0f2;
     border-color: #dbe0e5;
 }}
-QPushButton[compact="true"] {{ min-height: 28px; padding: 2px 9px; }}
+QPushButton[compact="true"] {{ padding: 0 8px; }}
 QPushButton#disconnectHardwareButton, QPushButton#stopSimulationButton {{
     color: {COLORS['muted']};
     background: white;
@@ -376,7 +418,7 @@ QPushButton#disconnectHardwareButton:hover, QPushButton#stopSimulationButton:hov
 }}
 QPushButton#simulationButton,
 QPushButton#hardwareButton {{
-    padding: 4px;
+    padding: 0 4px;
 }}
 QPushButton#originSettingsButton,
 QPushButton#communicationTestButton {{
@@ -399,7 +441,7 @@ QPushButton#addTagButton {{
     max-width: 26px;
     padding: 0;
     background: white;
-    font-size: 14pt;
+    font-size: 18px;
     font-weight: 700;
 }}
 QPushButton#addWaypointButton:hover,
@@ -426,17 +468,17 @@ QPushButton#exportWaypointButton:disabled {{
     border-color: #dbe0e5;
 }}
 QPushButton#originSettingsButton {{
-    font-size: 14pt;
+    font-size: 18px;
 }}
 QPushButton[windowControl="true"] {{
-    min-height: 25px;
-    max-height: 25px;
+    min-height: {FIELD_HEIGHT}px;
+    max-height: {FIELD_HEIGHT}px;
     min-width: 28px;
     padding: 0;
     background: transparent;
     border: 1px solid transparent;
-    border-radius: 3px;
-    font-size: 12pt;
+    border-radius: {CONTROL_RADIUS}px;
+    font-size: 15px;
 }}
 QPushButton[windowControl="true"]:hover {{
     background: #dfe7ed;
@@ -447,101 +489,74 @@ QPushButton[closeControl="true"]:hover {{
     background: {COLORS['danger']};
     border-color: {COLORS['danger']};
 }}
-QLineEdit, QComboBox {{
-    min-height: 30px;
-    padding: 2px 7px;
-    background: white;
+QLineEdit, QComboBox, QDoubleSpinBox, QSpinBox {{
+    min-height: {FIELD_HEIGHT}px;
+    max-height: {FIELD_HEIGHT}px;
+    padding: 0 7px;
+    background: {COLORS['surface']};
     border: 1px solid {COLORS['border_strong']};
-    border-radius: 3px;
+    border-radius: {CONTROL_RADIUS}px;
     selection-background-color: {COLORS['accent']};
 }}
-QComboBox#manualCoordinateMode {{
-    min-height: 26px;
-    max-height: 26px;
-    min-width: 96px;
-}}
-QComboBox[sensitivityControl="true"] {{
-    min-height: 24px;
-    max-height: 24px;
-    padding: 1px 5px;
-    font-size: 8.5pt;
-}}
-QLineEdit#logSearchInput {{ min-height: 28px; max-height: 28px; }}
-QDoubleSpinBox {{
-    min-height: 30px;
-    padding: 2px 25px 2px 7px;
-    background: white;
-    border: 1px solid {COLORS['border_strong']};
-    border-radius: 3px;
-    selection-background-color: {COLORS['accent']};
-}}
-QDoubleSpinBox[waypointCoordinate="true"]:enabled {{ background: white; }}
-QDoubleSpinBox[waypointCoordinate="true"] {{
-    min-height: 22px;
-    max-height: 22px;
-}}
-QLineEdit:disabled, QComboBox:disabled, QDoubleSpinBox:disabled {{
-    color: {COLORS['disabled']};
-    background: #edf0f2;
-    border-color: #dbe0e5;
-}}
-QLineEdit:focus, QComboBox:focus {{
-    border: 2px solid {COLORS['accent']};
-    padding: 1px 6px;
-}}
-QDoubleSpinBox:focus {{
-    border: 2px solid {COLORS['accent']};
-    padding: 1px 24px 1px 6px;
-}}
-QDoubleSpinBox::up-button, QDoubleSpinBox::down-button {{
+QComboBox {{ padding-right: 20px; }}
+QComboBox::drop-down {{
     subcontrol-origin: border;
+    subcontrol-position: center right;
     width: 20px;
-    background: #e8edf2;
-    border-left: 1px solid {COLORS['border_strong']};
+    border: none;
 }}
-QDoubleSpinBox::up-button {{
-    subcontrol-position: top right;
-    border-bottom: 1px solid {COLORS['border']};
-    border-top-right-radius: 3px;
-}}
-QDoubleSpinBox::down-button {{
-    subcontrol-position: bottom right;
-    border-bottom-right-radius: 3px;
-}}
-QDoubleSpinBox::up-button:hover, QDoubleSpinBox::down-button:hover {{
-    background: #d6e2eb;
-}}
-QDoubleSpinBox::up-button:pressed, QDoubleSpinBox::down-button:pressed {{
-    background: #c8d7e2;
-}}
-QDoubleSpinBox::up-arrow {{
-    image: url("{_SPIN_UP_ICON}");
-    width: 12px;
-    height: 8px;
-}}
-QDoubleSpinBox::down-arrow {{
+QComboBox::down-arrow {{
     image: url("{_SPIN_DOWN_ICON}");
-    width: 12px;
-    height: 8px;
+    height: 9px; width: 12px;
 }}
-QDoubleSpinBox[compactValueInput="true"] {{
-    padding: 2px 3px;
-    font-size: 9pt;
+QComboBox QAbstractItemView {{
+    selection-background-color: {COLORS['accent_soft']};
+    selection-color: {COLORS['accent']};
+    background: {COLORS['surface']};
+    border: 1px solid {COLORS['border_strong']};
+    outline: none;
 }}
-QDoubleSpinBox[compactValueInput="true"]:focus {{
-    padding: 1px 2px;
+QComboBox#manualCoordinateMode {{ min-width: 96px; }}
+QComboBox[sensitivityControl="true"] {{ padding-left: 5px; font-size: 12px; }}
+QDoubleSpinBox, QSpinBox {{ padding: 0 19px 0 6px; }}
+QDoubleSpinBox[compactValueInput="true"] {{ padding: 0 14px 0 4px; font-size: 12px; }}
+QDoubleSpinBox QLineEdit, QSpinBox QLineEdit, QComboBox QLineEdit {{
+    min-height: 0; padding: 0; border: none; background: transparent;
 }}
-QDoubleSpinBox[compactValueInput="true"]::up-button,
-QDoubleSpinBox[compactValueInput="true"]::down-button {{ width: 13px; }}
-QDoubleSpinBox[compactValueInput="true"]::up-arrow,
-QDoubleSpinBox[compactValueInput="true"]::down-arrow {{
-    width: 9px;
-    height: 6px;
+QLineEdit:hover, QComboBox:hover, QDoubleSpinBox:hover, QSpinBox:hover {{
+    border-color: #7ba9ca;
 }}
-QDoubleSpinBox:disabled::up-button,
-QDoubleSpinBox:disabled::down-button {{
-    background: #e3e7ea;
-    border-color: #dbe0e5;
+QLineEdit:focus, QComboBox:focus, QDoubleSpinBox:focus, QSpinBox:focus {{
+    border-color: {COLORS['accent']};
+    background: #f6fbff;
+}}
+QLineEdit:disabled, QComboBox:disabled, QDoubleSpinBox:disabled, QSpinBox:disabled {{
+    color: {COLORS['disabled']};
+    background: {COLORS['inactive']};
+    border-color: {COLORS['border']};
+}}
+QDoubleSpinBox::up-button, QDoubleSpinBox::down-button,
+QSpinBox::up-button, QSpinBox::down-button {{
+    subcontrol-origin: border;
+    width: 17px;
+    background: transparent;
+    border: none;
+}}
+QDoubleSpinBox::up-button, QSpinBox::up-button {{
+    subcontrol-position: top right; border-top-right-radius: {CONTROL_RADIUS}px;
+}}
+QDoubleSpinBox::down-button, QSpinBox::down-button {{
+    subcontrol-position: bottom right; border-bottom-right-radius: {CONTROL_RADIUS}px;
+}}
+QDoubleSpinBox::up-button:hover, QDoubleSpinBox::down-button:hover,
+QSpinBox::up-button:hover, QSpinBox::down-button:hover {{ background: {COLORS['accent_soft']}; }}
+QDoubleSpinBox::up-button:pressed, QDoubleSpinBox::down-button:pressed,
+QSpinBox::up-button:pressed, QSpinBox::down-button:pressed {{ background: #cbe5fa; }}
+QDoubleSpinBox::up-arrow, QSpinBox::up-arrow {{
+    image: url("{_SPIN_UP_ICON}"); width: 10px; height: 7px;
+}}
+QDoubleSpinBox::down-arrow, QSpinBox::down-arrow {{
+    image: url("{_SPIN_DOWN_ICON}"); width: 10px; height: 7px;
 }}
 QCheckBox {{ spacing: 5px; }}
 QCheckBox#logLevelDebug, QCheckBox#logLevelInfo,
@@ -549,7 +564,7 @@ QCheckBox#logLevelWarn, QCheckBox#logLevelError {{
     padding: 3px 6px;
     background: {COLORS['surface_alt']};
     border: 1px solid {COLORS['border']};
-    border-radius: 3px;
+    border-radius: {CONTROL_RADIUS}px;
     font-family: "DejaVu Sans Mono", monospace;
     font-weight: 700;
 }}
@@ -558,10 +573,11 @@ QCheckBox#logLevelInfo {{ color: {COLORS['text']}; }}
 QCheckBox#logLevelWarn {{ color: {COLORS['warning']}; }}
 QCheckBox#logLevelError {{ color: {COLORS['danger']}; }}
 QProgressBar {{
-    min-height: 23px;
-    background: #e7ebef;
+    min-height: {FIELD_HEIGHT}px;
+    max-height: {FIELD_HEIGHT}px;
+    background: {COLORS['surface_alt']};
     border: 1px solid {COLORS['border_strong']};
-    border-radius: 3px;
+    border-radius: {CONTROL_RADIUS}px;
     text-align: center;
 }}
 QProgressBar::chunk {{ background: {COLORS['accent']}; border-radius: 2px; }}
@@ -579,7 +595,7 @@ QTableWidget, QTextEdit {{
     selection-color: {COLORS['text']};
 }}
 QHeaderView::section {{
-    background: #e7ebef;
+    background: {COLORS['surface_alt']};
     border: none;
     border-right: 1px solid {COLORS['border']};
     border-bottom: 1px solid {COLORS['border_strong']};
@@ -587,6 +603,7 @@ QHeaderView::section {{
     font-weight: 700;
 }}
 QTableWidget#waypointTable QHeaderView::section,
+QTableWidget#routeTagTable QHeaderView::section,
 QTableWidget#tagConfigTable QHeaderView::section {{ padding: 2px 5px; }}
 QMenu#downwardComboPopup {{
     background: white;
@@ -607,18 +624,23 @@ QTabWidget::pane {{
     top: -1px;
 }}
 QTabBar::tab {{
-    min-height: 31px;
-    padding: 3px 15px;
+    min-height: {FIELD_HEIGHT}px;
+    max-height: {FIELD_HEIGHT}px;
+    padding: 0 13px;
     margin-right: 3px;
-    background: #dde3e8;
-    border: 1px solid {COLORS['border']};
-    border-bottom: 2px solid {COLORS['border_strong']};
+    background: transparent;
+    color: {COLORS['muted']};
+    border: 1px solid transparent;
+    border-radius: {CONTROL_RADIUS}px;
 }}
+QTabBar::tab:hover {{ background: {COLORS['accent_soft']}; }}
 QTabBar::tab:selected {{
     background: {COLORS['surface']};
-    border-bottom: 2px solid {COLORS['accent']};
+    border-color: {COLORS['border']};
+    color: {COLORS['accent']};
     font-weight: 700;
 }}
+QTabBar::tab:disabled {{ color: {COLORS['disabled']}; }}
 QSplitter::handle {{ background: transparent; }}
 QSplitter::handle:hover {{ background: #a8c7df; }}
 QSplitter::handle:horizontal {{ width: 5px; }}

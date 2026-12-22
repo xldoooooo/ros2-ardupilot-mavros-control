@@ -6,24 +6,23 @@ import time
 from collections import deque
 from typing import ClassVar
 
-from PySide6.QtCore import QObject, QSignalBlocker, QTimer, Signal
+from PySide6.QtCore import QObject, QSignalBlocker, Qt, QTimer, Signal
 from PySide6.QtGui import QTextCharFormat
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QFrame,
-    QHBoxLayout,
     QLabel,
     QLineEdit,
-    QSizePolicy,
+    QMenu,
     QVBoxLayout,
     QWidget,
 )
 
 from ..event_log import EventLog, LogEvent, LogLevel
-from .journal_view import JournalView, compact_button, text_style
-from .log_history import SessionLogHistory
-from .theme import COLORS
+from .journal_view import JournalBar, JournalView, compact_button, text_style
+from .log_history import SOURCE_GROUPS, SessionLogHistory, source_group
+from .theme import COLORS, CONTROL_HEIGHT
 
 # 与原文本框容量一致；完整会话由后台归档保存供筛选。
 _HISTORY_CACHE_SIZE = 8000
@@ -40,12 +39,23 @@ class _HistoryBridge(QObject):
     completed = Signal(int, int, object, str, int)
 
 
+class _SourceCombo(QComboBox):
+    """收起时保留长节点名的首尾，展开列表和精确筛选使用完整名称。"""
+
+    def initStyleOption(self, option) -> None:
+        super().initStyleOption(option)
+        # 为下拉箭头和两侧留白预留宽度。
+        option.currentText = self.fontMetrics().elidedText(
+            option.currentText, Qt.TextElideMode.ElideMiddle, self.width() - 38,
+        )
+
+
 class LogPanel(QFrame):
     """增量读取共享日志缓冲；筛选只影响显示，不更改原始事件。"""
 
     _LEVEL_COLORS: ClassVar = {
         LogLevel.DEBUG: (COLORS["muted"], COLORS["background"]),
-        LogLevel.INFO: (COLORS["accent"], "#e8f3fa"),
+        LogLevel.INFO: (COLORS["accent"], COLORS["accent_soft"]),
         LogLevel.WARN: (COLORS["warning"], COLORS["warning_soft"]),
         LogLevel.ERROR: (COLORS["danger"], COLORS["danger_soft"]),
     }
@@ -54,7 +64,7 @@ class LogPanel(QFrame):
         """创建工具栏、计数器和只读富文本日志框。"""
         super().__init__(parent)
         self.setObjectName("card")
-        self.setMinimumHeight(150)
+        self.setMinimumHeight(100)
         self._event_log = event_log
         self._events: deque[LogEvent] = deque(maxlen=_HISTORY_CACHE_SIZE)
         self._counts = {level: 0 for level in LogLevel}
@@ -78,6 +88,7 @@ class LogPanel(QFrame):
         self._timestamp_format = text_style(COLORS["muted"])
         self._message_format = text_style(COLORS["text"])
         self._source_formats: dict[str, QTextCharFormat] = {}
+        self._sources: list[str] = []
         self._level_formats = {
             level: text_style(color, bold=True, background=bg)
             for level, (color, bg) in self._LEVEL_COLORS.items()
@@ -91,14 +102,20 @@ class LogPanel(QFrame):
         self._hits = 0
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(9, 6, 9, 6)
-        root.setSpacing(4)
-        toolbar = QHBoxLayout()
-        toolbar.setSpacing(7)
+        root.setContentsMargins(8, 4, 8, 4)
+        root.setSpacing(3)
+        self.bar = JournalBar()
+        toolbar = self.bar.filters
+        self.level_button = compact_button("级别")
+        self.level_menu = QMenu(self.level_button)
+        self.level_button.setMenu(self.level_menu)
+        self.level_menu.aboutToShow.connect(self._level_menu)
+        toolbar.addWidget(self.level_button)
         self.level_checks: dict[LogLevel, QCheckBox] = {}
         for level in LogLevel:
             checkbox = QCheckBox(level.label)
             checkbox.setObjectName(f"logLevel{level.label.title()}")
+            checkbox.setFixedHeight(CONTROL_HEIGHT)
             checkbox.setChecked(level is not LogLevel.DEBUG)
             checkbox.setToolTip(f"独立显示或隐藏 {level.label} 日志")
             checkbox.setStyleSheet(f"color: {self._LEVEL_COLORS[level][0]}; font-weight: 600;")
@@ -106,18 +123,26 @@ class LogPanel(QFrame):
             self.level_checks[level] = checkbox
             toolbar.addWidget(checkbox)
 
-        self.source_filter = QComboBox()
+        self.group_filter = self._source_combo("日志来源分类", 118)
+        self.group_filter.setToolTip("先选来源分类，再选择具体来源，也可直接点击日志内的来源标签")
+        self.group_filter.setMaxVisibleItems(len(SOURCE_GROUPS) + 1)
+        self.group_filter.setObjectName("logSourceGroup")
+        self.group_filter.addItem("全部来源", "")
+        for group in SOURCE_GROUPS:
+            self.group_filter.addItem(group, group)
+        self.group_filter.currentIndexChanged.connect(self._change_group)
+        toolbar.addWidget(self.group_filter)
+        self.source_filter = self._source_combo("组内精确来源", 154)
+        self.source_filter.view().setMinimumWidth(280)
         self.source_filter.setObjectName("logSourceFilter")
-        self.source_filter.setAccessibleName("精确日志来源")
-        self.source_filter.addItem("全部来源", "")
-        self.source_filter.setMinimumContentsLength(8)
-        self.source_filter.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.source_filter.addItem("组内全部", "")
+        self.source_filter.hide()
         self.source_filter.currentIndexChanged.connect(self._rebuild)
         toolbar.addWidget(self.source_filter)
         self.search_input = QLineEdit()
         self.search_input.setObjectName("logSearchInput")
         self.search_input.setProperty("compact", True)
-        self.search_input.setPlaceholderText("搜索来源或消息")
+        self.search_input.setPlaceholderText("来源或消息")
         self.search_input.setClearButtonEnabled(True)
         self.search_input.textChanged.connect(self._schedule_search)
         toolbar.addWidget(self.search_input, 1)
@@ -130,34 +155,104 @@ class LogPanel(QFrame):
         self.clear_button.setToolTip("只隐藏当前记录，保留累计计数、归档和日志文件")
         self.clear_button.clicked.connect(self.clear_display)
         toolbar.addWidget(self.clear_button)
-        root.addLayout(toolbar)
+        root.addWidget(self.bar)
 
         self.records = JournalView("logViewer", _HISTORY_CACHE_SIZE)
         self.viewer = self.records.viewer
-        self.viewer.anchorClicked.connect(lambda url: self.source_filter.setCurrentIndex(int(url.path())))
+        self.viewer.setPlaceholderText("当前视图暂无匹配日志")
+        self.viewer.anchorClicked.connect(self._choose_source)
         root.addWidget(self.records, 1)
 
-        footer = QHBoxLayout()
+        footer = self.bar.actions
         self.hit_label = QLabel()
         self.counter_label = QLabel()
+        self.compact_count = QLabel()
         self.counter_label.setObjectName("mutedLabel")
-        self.counter_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         footer.addWidget(self.hit_label)
         footer.addWidget(self.counter_label, 1)
-        self.auto_scroll = QCheckBox("自动滚动")
+        footer.addWidget(self.compact_count)
+        self.auto_scroll = QCheckBox("跟随")
+        self.auto_scroll.setFixedHeight(CONTROL_HEIGHT)
+        self.auto_scroll.setAccessibleName("自动滚动")
         self.auto_scroll.setObjectName("logAutoScroll")
         self.auto_scroll.setChecked(True)
-        self.auto_scroll.setToolTip("关闭后保留当前阅读位置，新日志不再强制滚到底部")
+        self.auto_scroll.setToolTip("选中或展开原文时暂缓跟随，按 Esc 取消选择")
         footer.addWidget(self.auto_scroll)
-        self.alerts_button = compact_button("仅警告和错误")
+        self.alerts_button = compact_button("仅异常")
+        self.alerts_button.setToolTip("只看 WARN 和 ERROR")
         self.alerts_button.clicked.connect(self._show_alerts)
-        self.reset_button = compact_button("重置筛选")
+        self.reset_button = compact_button("重置")
+        self.reset_button.setToolTip("重置来源、等级和关键字筛选")
         self.reset_button.clicked.connect(self._reset_filters)
         footer.addWidget(self.alerts_button)
         footer.addWidget(self.reset_button)
         footer.addWidget(self.records.original_button)
-        root.addLayout(footer)
+        self.bar.set_alternates(
+            (*self.level_checks.values(), self.hit_label, self.counter_label, self.alerts_button, self.reset_button),
+            (self.level_button, self.compact_count),
+        )
         self._update_counts()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self.bar.set_panel_height(self.height())
+
+    def _level_menu(self) -> None:
+        """小屏按需提供分级开关，沿用真实复选框作为唯一筛选状态。"""
+        menu = self.level_menu
+        menu.clear()
+        for level, check in self.level_checks.items():
+            action = menu.addAction(f"{level.label}    {self._counts[level]}")
+            action.setCheckable(True)
+            action.setChecked(check.isChecked())
+            action.triggered.connect(check.setChecked)
+        menu.addSeparator()
+        menu.addAction("仅异常", self.alerts_button.click)
+        menu.addAction("重置筛选", self.reset_button.click)
+
+    @staticmethod
+    def _source_combo(title: str, width: int) -> QComboBox:
+        """限制弹层行数和宽度，远端节点名过长时保留可读后缀。"""
+        combo = _SourceCombo()
+        combo.setAccessibleName(title)
+        combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        combo.setFixedWidth(width)
+        combo.setMaxVisibleItems(7)
+        combo.setStyleSheet("QComboBox { combobox-popup: 0; }")
+        combo.view().setMaximumWidth(300)
+        combo.view().setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        combo.view().setTextElideMode(Qt.TextElideMode.ElideMiddle)
+        return combo
+
+    def _add_source(self, source: str) -> None:
+        self.source_filter.addItem(source.removeprefix("remote-rosout:"), source)
+        self.source_filter.setItemData(
+            self.source_filter.count() - 1, source, Qt.ItemDataRole.ToolTipRole,
+        )
+        self.source_filter.setItemText(0, f"组内全部 ({self.source_filter.count() - 1})")
+        self.source_filter.setEnabled(True)
+
+    def _change_group(self, _index: int = 0, *, exact: str = "") -> None:
+        """先按模块过滤，只有选中的模块才展示具体来源。"""
+        group = self.group_filter.currentData()
+        with QSignalBlocker(self.source_filter):
+            self.source_filter.clear()
+            self.source_filter.addItem("暂无来源", "")
+            self.source_filter.setEnabled(False)
+            if group:
+                for source in sorted(self._sources):
+                    if source_group(source) == group:
+                        self._add_source(source)
+            self.source_filter.setVisible(bool(group))
+            self.source_filter.setCurrentIndex(self.source_filter.findData(exact))
+        self._rebuild()
+
+    def _choose_source(self, url) -> None:
+        """行内链接用稳定的来源序号，不依赖下拉列表排序和分类。"""
+        source = self._sources[int(url.path())]
+        with QSignalBlocker(self.group_filter):
+            self.group_filter.setCurrentIndex(self.group_filter.findData(source_group(source)))
+        self._change_group(exact=source)
 
     @property
     def displayed_text(self) -> str:
@@ -180,10 +275,12 @@ class LogPanel(QFrame):
             if event.source not in self._source_formats:
                 style = text_style(COLORS["success"], background=COLORS["success_soft"])
                 style.setAnchor(True)
-                style.setAnchorHref(f"source:{self.source_filter.count()}")
-                style.setToolTip("点击只看该来源")
+                style.setAnchorHref(f"source:{len(self._sources)}")
+                style.setToolTip(f"{source_group(event.source)} · 只看 {event.source}")
+                self._sources.append(event.source)
                 self._source_formats[event.source] = style
-                self.source_filter.addItem(event.source, event.source)
+                if source_group(event.source) == self.group_filter.currentData():
+                    self._add_source(event.source)
         if (self._paused_sequence is None and self.isVisible()
                 and not self.window().isMinimized() and not self._search_timer.isActive()):
             self._accept(incoming)
@@ -254,21 +351,25 @@ class LogPanel(QFrame):
         self._set_levels(LogLevel.WARN)
 
     def _reset_filters(self) -> None:
-        with QSignalBlocker(self.source_filter), QSignalBlocker(self.search_input):
+        with QSignalBlocker(self.group_filter), QSignalBlocker(self.source_filter), QSignalBlocker(self.search_input):
+            self.group_filter.setCurrentIndex(0)
             self.source_filter.setCurrentIndex(0)
+            self.source_filter.hide()
             self.search_input.clear()
         self._set_levels(LogLevel.INFO)
 
     def _filter_key(self) -> tuple:
         """每个批次只读取一次筛选控件，循环中只处理纯数据。"""
         return (self._hidden_before_sequence, self.selected_levels(),
-                self.search_input.text().strip().casefold(), self.source_filter.currentData())
+                self.search_input.text().strip().casefold(),
+                self.group_filter.currentData(), self.source_filter.currentData())
 
     @staticmethod
     def _matches(event: LogEvent, key: tuple) -> bool:
         """与归档查询使用相同的精确来源和 Unicode 子串匹配。"""
-        hidden, levels, needle, source = key
+        hidden, levels, needle, group, source = key
         return (event.sequence > hidden and event.level in levels
+                and (not group or group == source_group(event.source))
                 and (not source or source == event.source)
                 and (not needle or needle in f"{event.source} {event.message}".casefold()))
 
@@ -312,6 +413,7 @@ class LogPanel(QFrame):
 
     def _rebuild(self, _unused: object = None) -> None:
         """筛选当前会话；热缓存内直接匹配，更早历史交给后台归档。"""
+        self.source_filter.setToolTip(self.source_filter.currentData() or "当前组的全部来源")
         self._search_timer.stop()
         self._cancel_render()
         if not self.isVisible() or self.window().isMinimized():
@@ -393,3 +495,12 @@ class LogPanel(QFrame):
         )
         self.counter_label.setText(counters)
         self.counter_label.setToolTip(counters)
+        self.level_button.setText(f"级别 {len(self.selected_levels())}/{len(self.level_checks)}")
+        if self._missing or self._history_error:
+            brief = "归档异常" if self._history_error else f"漏收 {self._missing}"
+        elif self._paused_sequence is not None:
+            brief = f"未读 {self._last_sequence - self._paused_sequence}"
+        else:
+            brief = summary.split(" · ")[0]
+        self.compact_count.setText(brief)
+        self.compact_count.setToolTip(f"{summary}\n{counters}\n{self.hit_label.toolTip()}".strip())

@@ -24,7 +24,7 @@ from ..upstream.route_adapter import AdaptedRoute
 from .route_preview import RoutePreview
 from .route_table import RouteTable
 from .waypoint_panel import WaypointPanel
-from .widgets import Card, set_text_if_changed, set_tooltip_if_changed
+from .widgets import Card, ElidedLabel, set_text_if_changed, set_tooltip_if_changed
 
 
 class _Comparison(Card):
@@ -91,7 +91,7 @@ class RouteWorkspace(QWidget):
         self._active_source = 0
         self._sent: int | None = None
         self._stacked = False
-        self.setMinimumHeight(250)
+        self.setMinimumHeight(165)
         self._progress = (0, -1)
         self._tables = (panel.table, self.original.table, self.execution.table)
         root = QVBoxLayout(self)
@@ -103,7 +103,7 @@ class RouteWorkspace(QWidget):
         title.setObjectName("cardTitle")
         header.addWidget(title)
         header.addSpacing(10)
-        self.summary = QLabel("尚未执行")
+        self.summary = ElidedLabel("尚未执行")
         self.summary.setObjectName("missionSummary")
         self.summary.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.summary.setTextFormat(Qt.TextFormat.PlainText)
@@ -148,18 +148,26 @@ class RouteWorkspace(QWidget):
         self._refresh_route()
 
     def reset_sizes(self) -> None:
-        self.splitter.setSizes((400, 600) if self._stacked else (450, 550))
+        if self._stacked:
+            self.splitter.setSizes((400, 600))
+        elif self.width() < 1030:
+            self.splitter.setSizes((380, 620))
+        else:
+            self.splitter.setSizes((450, 550))
 
     def resizeEvent(self, event):
         """只切换同一分隔条的方向，保留正在编辑的文本及滚动位置。"""
         super().resizeEvent(event)
-        needed = max(960, self.preview.minimumSizeHint().width() + self.panel.minimumSizeHint().width() + 50)
-        stacked = event.size().width() < needed + (28 if self._stacked else 0)
+        # 分数缩放桌面通常又窄又矮。此时保留双栏，让画布和表格各自滚动。
+        was_narrow = event.oldSize().width() < 1030
+        width = event.size().width()
+        stacked = width < 720 or (width < 960 and self.window().height() >= 800)
         if stacked != self._stacked:
             self._stacked = stacked
-            # 纵向布局给画布和表格留出阅读高度，外层负责整页滚动。
-            self.setMinimumHeight(615 if stacked else 250)
+            self.setMinimumHeight(410 if stacked else 165)
             self.splitter.setOrientation(Qt.Orientation.Vertical if stacked else Qt.Orientation.Horizontal)
+            self.reset_sizes()
+        elif was_narrow != (width < 1030):
             self.reset_sizes()
 
     def _expand_table(self) -> None:
@@ -260,18 +268,37 @@ class RouteWorkspace(QWidget):
         current = -1
         phase = ""
         if sequence:
-            phases = {"takeoff": "起飞", "waypoints": "执行航点", "land": "降落",
+            phases = {"takeoff": "等待起飞回执", "waypoints": "执行航点", "land": "降落",
+                      "waypoints_pending": "等待航点就绪", "waypoints_submitting": "提交航点",
+                      "land_pending": "等待降落", "land_submitting": "提交降落",
                       "standby": "等待入库", "clear_abnormal": "等待清除异常"}
             phase = phases.get(sequence.phase, sequence.phase)
         status = self.panel.progress.format()
         if self._sent is None and not running and not self.panel.waypoints:
             status = "等待航点"
         available = snapshot.onboard_available and not snapshot.endpoint_conflict
+        in_flight = available and snapshot.active_mode is FlightMode.WAYPOINT
+        linked = self.panel.matches_task(snapshot)
+        reason = ""
+        if self.panel.progress_failure:
+            reason = self.panel.progress_failure
+        elif available and snapshot.calibration_active:
+            reason = "校准中 · " + (snapshot.calibration_detail or "等待校准服务")
+        elif available and snapshot.avoidance_state in (1, 3, 4):
+            reason = {1: "避障等待", 3: "避障制动", 4: "避障超时降落"}[snapshot.avoidance_state]
         if running:
-            set_text_if_changed(self.panel.send_button, "任务执行中…" if available else "等待机载状态…")
+            label = "任务执行中…" if linked else "等待机载确认…"
+            set_text_if_changed(self.panel.send_button, label if available else "等待机载状态…")
         if (running or sequence) and not available:
             phase = "机载状态不可用 · 上次进度"
-        elif running and snapshot.active_mode is FlightMode.WAYPOINT:
+        elif in_flight and not linked and snapshot.waypoint_count:
+            status = f"机载目标 {snapshot.waypoint_index}/{snapshot.waypoint_count} · 本地未关联"
+            if running:
+                status += " · 等待本轮确认"
+        elif running and linked:
+            # 已有明确目标时省去“执行航点”，给短屏保留完成数与业务点号。
+            if sequence and sequence.phase == "waypoints":
+                phase = ""
             current = snapshot.waypoint_index - 1
             if 0 <= current < snapshot.waypoint_count:
                 status = f"目标 {current + 1}/{snapshot.waypoint_count}  ·  已完成 {completed}"
@@ -282,7 +309,9 @@ class RouteWorkspace(QWidget):
         if (completed, current) != self._progress:
             self._progress = (completed, current)
             self._draw_progress()
-        text = "  ·  ".join(filter(None, (phase, status)))
+        if reason and running and linked:
+            reason = self.summary.fontMetrics().elidedText(reason, Qt.TextElideMode.ElideRight, 210)
+        text = "  ·  ".join(filter(None, (reason, phase, status)))
         set_text_if_changed(self.summary, text)
         detail = "" if self.panel.status_label.isHidden() else self.panel.status_label.text()
         set_tooltip_if_changed(self.summary, "\n".join(filter(None, (text, detail))))

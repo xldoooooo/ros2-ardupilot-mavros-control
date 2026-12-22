@@ -7,6 +7,7 @@ from dataclasses import replace
 
 import pytest
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QTextCursor
 from PySide6.QtTest import QTest
 
 from ground_station_core.config import LINE_FOLLOW_PROTOCOL
@@ -429,6 +430,10 @@ def test_upstream_panel_exposes_configuration_mapping_raw_frames_and_json() -> N
         _application().processEvents()
         panel = window._upstream_panel
         assert panel is not None and panel.isVisible()
+        assert panel is window._tool_pages["upstream"]
+        assert not panel.isWindow() and panel.window() is window
+        assert not hasattr(panel, "window_title_bar")
+        assert not hasattr(panel, "_window_shadow")
         assert [panel.tabs.tabText(index) for index in range(panel.tabs.count())] == [
             "连接配置",
             "指令映射",
@@ -440,6 +445,7 @@ def test_upstream_panel_exposes_configuration_mapping_raw_frames_and_json() -> N
         assert panel.mapping_table.rowCount() == 6
         panel._poll()
         assert '{"type":"SYSTEM"}' in panel.raw_log.toPlainText()
+        panel.tabs.setCurrentIndex(2)
         panel.raw_search_input.setText("SYSTEM")
         QTest.mouseClick(panel.raw_search_button, Qt.MouseButton.LeftButton)
         assert panel.raw_log.textCursor().selectedText() == "SYSTEM"
@@ -467,22 +473,34 @@ def test_upstream_panel_exposes_configuration_mapping_raw_frames_and_json() -> N
             assert f"状态 {status_no}" in json_guide
         panel.url_input.setText("ws://10.0.0.8:8581/ws")
         panel.client_no_input.setText("UAV02002")
-        panel.close()
-        assert not any(call[0] == "disconnect" for call in upstream.calls)
-        assert ("save", ("ws://10.0.0.8:8581/ws", "UAV02002")) in upstream.calls
+        window.flight_panel_button.click()
+        assert not panel.isVisible()
+        window.upstream_panel_button.click()
+        assert window._upstream_panel is panel
+        assert panel.tabs.currentIndex() == 2
+        assert panel.client_no_input.text() == "UAV02002"
+        assert not any(call[0] in {"disconnect", "save"} for call in upstream.calls)
     finally:
         _close_window(window)
+    assert ("save", ("ws://10.0.0.8:8581/ws", "UAV02002")) in upstream.calls
 
 
 def test_upstream_panel_is_independent_and_minimizable() -> None:
     """通讯面板保持独立层级，并自行绘制可缩放、可最小化的窗口阴影。"""
     from tests.support.qt import _wait_for
 
-    window, _ros = _window(_operational_snapshot(armed=False))
+    app = _application()
+    panel = UpstreamCommunicationPanel(_FakeUpstreamService())
     try:
-        QTest.mouseClick(window.upstream_panel_button, Qt.MouseButton.LeftButton)
-        _application().processEvents()
-        panel = window._upstream_panel
+        assert panel.width() <= panel.screen().availableGeometry().width()
+        assert panel.height() <= panel.screen().availableGeometry().height()
+        panel.resize(911, 512)
+        panel.show()
+        panel.tabs.setCurrentIndex(2)
+        app.processEvents()
+        assert panel.height() <= 512 and panel.width() <= 911
+        for button in (panel.minimize_button, panel.close_button, panel.frames.clear_raw_button):
+            assert button.isVisible() and button.visibleRegion().boundingRect() == button.rect()
         assert panel is not None and panel.isVisible()
         assert panel.parentWidget() is None
         assert panel.windowType() == Qt.WindowType.Window
@@ -524,13 +542,13 @@ def test_upstream_panel_is_independent_and_minimizable() -> None:
         _wait_for(panel.isMinimized)
         assert panel.isMinimized()
 
-        QTest.mouseClick(window.upstream_panel_button, Qt.MouseButton.LeftButton)
+        panel.showNormal()
         _application().processEvents()
         _wait_for(lambda: panel.isVisible() and not panel.isMinimized())
         assert panel.isVisible()
         assert not panel.isMinimized()
     finally:
-        _close_window(window)
+        panel.close()
 
 
 def test_hidden_upstream_panel_pauses_ui_and_catches_up_without_disconnect() -> None:
@@ -542,11 +560,11 @@ def test_hidden_upstream_panel_pauses_ui_and_catches_up_without_disconnect() -> 
         window._open_upstream_panel()
         panel = window._upstream_panel
         assert panel is not None and panel._timer.isActive()
-        panel.hide()
+        window.flight_panel_button.click()
         assert not panel._timer.isActive()
         upstream.journal.append("RX", "received while hidden")
         assert "received while hidden" not in panel.raw_log.toPlainText()
-        panel.show()
+        window.upstream_panel_button.click()
         _application().processEvents()
         assert panel._timer.isActive()
         assert panel.raw_log.toPlainText().count("received while hidden") == 1
@@ -562,6 +580,7 @@ def test_shared_raw_views_keep_filters_pause_gaps_and_clear_separate() -> None:
     journal = RawFrameJournal(max_frames=2)
     left = RawFramePanel(journal)
     right = RawFramePanel(journal)
+    left.resize(857, 100)
     left.show()
     right.show()
     try:
@@ -592,14 +611,16 @@ def test_shared_raw_views_keep_filters_pause_gaps_and_clear_separate() -> None:
         left.pause_button.click()
         assert "缺失 2" in left.counter.text()
         assert left.raw_log.toPlainText().count("未读 3") == 1
-        left.clear_display.click()
+        assert left.clear_menu_button.isVisible()
+        clear_local, clear_shared = left.clear_menu_button.menu().actions()
+        clear_local.trigger()
         left.direction.setCurrentIndex(0)
         assert left.raw_log.toPlainText() == ""
         assert len(journal.snapshot()) == 2
         assert "未读 3" in right.raw_log.toPlainText()
         right.pause_button.click()
         right.hide()
-        left.clear_raw_button.click()
+        clear_shared.trigger()
         assert not journal.snapshot()
         assert right.raw_log.toPlainText() == ""
         journal.append("TX", "重新开始")
@@ -638,5 +659,107 @@ def test_upstream_draft_does_not_override_active_identity_or_validation_error(mo
         assert "pointPic" in guide and "videoPath" in guide
         for mapping in service.command_mappings:
             assert mapping.local_effect in guide
+    finally:
+        panel.close()
+
+
+def test_connection_buttons_apply_only_on_request_and_keep_disconnect_separate() -> None:
+    """草稿编辑不触发重连。连接、重启和断开只调用对应的通讯服务入口。"""
+    _application()
+    service = _FakeUpstreamService()
+    service.connected = True
+    panel = UpstreamCommunicationPanel(service)
+    panel.show()
+    try:
+        draft = ("ws://example.invalid/ws", "UAV00003")
+        panel.url_input.setText(f" {draft[0]} ")
+        panel.client_no_input.setText(draft[1])
+        assert not service.calls
+        assert "未生效" in panel.pending_label.text()
+        panel.connect_button.click()
+        panel.restart_button.click()
+        panel.disconnect_button.click()
+        assert service.calls == [("connect", draft), ("restart", draft), ("disconnect", None)]
+    finally:
+        panel.close()
+    assert service.calls[-1] == ("save", draft)
+
+
+def test_raw_frame_click_selection_and_embedded_shortcut_isolation(monkeypatch) -> None:
+    """同一帧在嵌入页和底部页都能点击整行，阅读期间不发送飞行快捷命令。"""
+    from types import SimpleNamespace
+
+    from PySide6.QtWidgets import QApplication
+
+    copied = []
+    monkeypatch.setattr(QApplication, "clipboard", lambda: SimpleNamespace(setText=copied.append))
+    window, ros = _window(_operational_snapshot(armed=True))
+    try:
+        window._environment_active = True
+        window._connection_mode = "simulation"
+        window._refresh()
+        journal = window._upstream.journal
+        payload = '  {"commandNo":"02",\n "id":"one"}  '
+        journal.append("RX", payload)
+        journal.append("TX", "other frame")
+        for index in range(2):
+            if index == 0:
+                window.log_buttons[1].click()
+                view = window.frame_panel
+            else:
+                window.upstream_panel_button.click()
+                panel = window._upstream_panel
+                panel.tabs.setCurrentIndex(2)
+                view = panel.frames
+            _application().processEvents()
+            view.poll()
+            cursor = view.raw_log.document().find("commandNo")
+            cursor.setPosition(cursor.selectionStart() + 1)
+            view.raw_log.setTextCursor(cursor)
+            QTest.mouseClick(
+                view.raw_log.viewport(), Qt.MouseButton.LeftButton,
+                pos=view.raw_log.cursorRect(cursor).center(),
+            )
+            assert view.raw_log.extraSelections()
+            selected = view.raw_log.textCursor().selectedText()
+            assert "commandNo" in selected and "one" in selected and "RX" in selected
+            assert "other frame" not in selected
+            assert window._focus_is_input()
+            QTest.keyClick(view.raw_log, Qt.Key.Key_Space)
+            view.records.original_button.click()
+            assert view.records.original.toPlainText() == payload
+            view.records.copy_button.click()
+            assert copied[-1] == payload
+            view.records.original.setFocus()
+            QTest.keyClick(view.records.original, Qt.Key.Key_W)
+            assert window._focus_is_input()
+            assert not ros.calls
+            journal.append("TX", f"later {index}")
+            view.poll()
+            assert view.raw_log.textCursor().selectedText() == selected
+        window.flight_panel_button.click()
+        assert window.log_pages.currentWidget() is window.frame_panel
+        assert window.frame_panel.records.original.toPlainText() == payload
+    finally:
+        _close_window(window)
+
+
+def test_json_index_jumps_to_complete_selected_example_and_tracks_input() -> None:
+    """目录定位对应 JSON，编号变化后重建示例，生效连接不受影响。"""
+    app = _application()
+    panel = UpstreamCommunicationPanel(_FakeUpstreamService())
+    panel.show()
+    try:
+        panel.tabs.setCurrentIndex(3)
+        panel.client_no_input.setText("NEW")
+        app.processEvents()
+        for row in (1, 4, panel.example_index.count() - 1):
+            panel.example_index.setCurrentRow(row)
+            cursor = panel.json_text.textCursor()
+            assert panel.example_index.currentItem().text() in cursor.block().text()
+            cursor.movePosition(QTextCursor.MoveOperation.NextBlock)
+            assert cursor.block().text().strip() == "{"
+        assert "drone/NEW/status" in panel.json_text.toPlainText()
+        assert panel.active_client.text() == "UAV01001"
     finally:
         panel.close()

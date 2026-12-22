@@ -1,4 +1,4 @@
-"""独立摄像头面板：三种视频源共用手填 RTSP 预览器。"""
+"""摄像头工作区：三种视频源共用独立的 RTSP 预览器。"""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from PySide6.QtCore import QObject, QProcess, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QObject, QPointF, QProcess, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (
     QColor,
     QIcon,
@@ -20,7 +20,9 @@ from PySide6.QtGui import (
     QPalette,
     QPen,
     QPixmap,
+    QPolygonF,
     QShortcut,
+    QShowEvent,
 )
 from PySide6.QtMultimedia import QMediaPlayer
 from PySide6.QtMultimediaWidgets import QVideoWidget
@@ -30,7 +32,6 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFrame,
     QGridLayout,
-    QGroupBox,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -41,19 +42,24 @@ from PySide6.QtWidgets import (
     QSizePolicy,
     QSpinBox,
     QStackedWidget,
-    QStyle,
+    QToolTip,
     QVBoxLayout,
     QWidget,
 )
 
-from ground_station_core.qt_ui.theme import STYLE_SHEET
+from ground_station_core.qt_ui.theme import (
+    COLORS,
+    CONTROL_RADIUS,
+    FIELD_HEIGHT,
+    STYLE_SHEET,
+)
 from ground_station_core.qt_ui.window_chrome import ShadowWindowChromeMixin
 
 from .config import (
     CODEC_LABELS,
     CONTAINER_LABELS,
-    CameraConfig,
     VIDEO_SERVICE_ROOT,
+    CameraConfig,
     format_fps,
 )
 from .controller import CameraServiceError
@@ -61,11 +67,12 @@ from .ipc import CameraServiceClient
 from .media_status import ElidedLabel, GroundMediaStatus
 from .relay_status import preview_notice
 
-
 SERVICE_SCRIPT = VIDEO_SERVICE_ROOT / "camera_service.py"
 DESKTOP_APPLICATION_NAME = "ROS 2 ArduPilot Camera Panel"
 # 播放中超过该时长没有有效帧就遮住原生视频 surface，避免显示陈旧或透底内容。
 PREVIEW_FRAME_TIMEOUT_SECONDS = 1.5
+# 与机载 VideoStatus 现有接口一致，仅用于面板识别不兼容状态。
+ONBOARD_INTERFACE_VERSION = "3.2"
 
 
 class SourceMode(str, Enum):
@@ -103,50 +110,30 @@ class OpaqueBlackPreview(QLabel):
         painter.fillRect(event.rect(), Qt.GlobalColor.black)
 
 
-PANEL_STYLE_SHEET = STYLE_SHEET + """
-QWidget#cameraPanelRoot, QWidget#cameraSettings {
-    background: #f2f6fa;
-}
-QFrame#previewCard, QWidget#groundMediaStatus, QFrame#cameraCard {
-    background: #ffffff; border: 1px solid #cfdeea; border-radius: 7px;
-}
-QWidget#groundMediaDetails { background: white; }
-QLabel#mediaSummary { color: #40596f; }
-QLabel#mediaAlert { color: #9a5b00; }
-QLabel#deviceHint {
-    color: #415d76; background: #f2f6fa; padding: 6px; border-radius: 4px;
-}
-QLabel#playbackStatus { color: #12608e; font-weight: 600; }
-QPushButton[mediaCompact="true"] { min-height: 24px; padding: 2px 8px; }
-QPushButton#cameraSettingsToggle {
-    text-align: left; background: white; color: #145880;
-    border: 1px solid #cfdeea; border-radius: 5px;
-}
-QPushButton#cameraSettingsToggle:hover { background: #e8f3fa; }
-QGroupBox {
-    margin-top: 10px; padding: 10px 2px 2px; background: white;
-    border: 1px solid #cfdeea; border-radius: 6px; font-weight: 700;
-}
-QGroupBox::title { subcontrol-origin: margin; left: 9px; padding: 0 4px; }
-QSpinBox {
-    min-height: 30px; padding: 2px 7px; background: white;
-    border: 1px solid #aeb8c4; border-radius: 4px;
-}
-QSpinBox:disabled { color: #98a4b1; background: #edf0f2; border-color: #dbe0e5; }
-QPushButton#iconButton { min-width: 34px; max-width: 34px; padding: 2px; }
-QWidget#videoSurface, QLabel#previewPlaceholder { background: #000000; }
-QLabel#previewPlaceholder {
-    color: #000000;
-    qproperty-alignment: AlignCenter;
-}
-QLineEdit#rtspUrlInput {
-    font-family: "DejaVu Sans Mono", monospace;
-    color: #245f87;
-    background: #f5f8fa;
-}
-QScrollArea { border: none; background: transparent; }
-QStatusBar { background: #ffffff; border-top: 1px solid #cfd6de; }
+# 独立运行和嵌入工作区使用同一主题。播放区在未收到有效帧前必须保持不透明黑色。
+_CAMERA_STYLES = f"""
+QWidget#cameraPanelRoot, QWidget#cameraSettings {{
+    background: {COLORS["background"]};
+}}
+QFrame#previewCard, QWidget#groundMediaStatus, QFrame#cameraCard {{
+    background: {COLORS["surface"]}; border: 1px solid {COLORS["border"]}; border-radius: {CONTROL_RADIUS}px;
+}}
+QWidget#groundMediaDetails {{ background: {COLORS["surface"]}; }}
+QLabel#mediaSummary {{ color: {COLORS["muted"]}; }}
+QLabel#mediaAlert {{ color: {COLORS["warning"]}; }}
+QLabel#playbackStatus {{
+    color: {COLORS["accent"]}; background: {COLORS["surface_alt"]};
+    border-radius: {CONTROL_RADIUS}px; padding: 2px 8px; font-weight: 600;
+}}
+QLabel#metricValue {{ font-weight: 600; }}
+QPushButton#iconButton {{
+    min-width: {FIELD_HEIGHT}px; max-width: {FIELD_HEIGHT}px; padding-left: 0; padding-right: 0;
+}}
+QLabel#deviceFeedback {{ color: {COLORS["accent"]}; }}
+QWidget#videoSurface, QLabel#previewPlaceholder {{ background: #000000; }}
+QLineEdit#rtspUrlInput {{ color: {COLORS["accent"]}; background: {COLORS["surface_alt"]}; }}
 """
+PANEL_STYLE_SHEET = STYLE_SHEET + _CAMERA_STYLES
 
 
 class _PanelBridge(QObject):
@@ -158,16 +145,21 @@ class _PanelBridge(QObject):
 class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
     """本机、真机或指定 RTSP 的配置、命令和独立预览窗口。"""
 
+    files_requested = Signal(str, str)
+
     def __init__(
         self,
         *,
         client: CameraServiceClient | None = None,
         onboard_client: Any | None = None,
         auto_bootstrap: bool = True,
+        embedded: bool = False,
         parent: QWidget | None = None,
     ) -> None:
         """创建三模式控制、可缩放预览和独立后台状态组件。"""
         super().__init__(parent)
+        self._embedded = embedded
+        self._closed = False
         self.client = client or CameraServiceClient()
         self._onboard_client = onboard_client
         self._bridge = _PanelBridge(self)
@@ -189,10 +181,15 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
         self._last_preview_frame_at: float | None = None
 
         self.setWindowTitle(DESKTOP_APPLICATION_NAME)
-        self._configure_window_chrome()
-        self.setMinimumSize(800, 460)
-        available = self.screen().availableGeometry()
-        self.resize(min(1180, available.width()), min(780, available.height()))
+        if self._embedded:
+            self.setWindowFlags(Qt.WindowType.Widget)
+            self.setStyleSheet(_CAMERA_STYLES)
+            self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
+        else:
+            self._configure_window_chrome()
+            self.setMinimumSize(800, 460)
+            available = self.screen().availableGeometry()
+            self.resize(min(1180, available.width()), min(780, available.height()))
         self._build_ui()
         self._connect_signals()
         self._configure_player()
@@ -207,7 +204,7 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
         self._metrics_timer.timeout.connect(self._refresh_playback_metrics)
         self._metrics_timer.start()
         if auto_bootstrap:
-            QTimer.singleShot(0, self._bootstrap_service)
+            QTimer.singleShot(0, self, self._bootstrap_service)
 
     @property
     def source_mode(self) -> SourceMode:
@@ -215,36 +212,25 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
         return SourceMode(str(self.source_combo.currentData()))
 
     def _build_ui(self) -> None:
-        """预览与设备控制各自独立，底部常驻媒体状态和文件入口。"""
+        """播放区独占左栏，右侧设备与媒体独立滚动，操作回执跟随控制区。"""
         root_widget = QWidget()
         root_widget.setObjectName("cameraPanelRoot")
         self.setCentralWidget(root_widget)
         root = QVBoxLayout(root_widget)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
-        root.addWidget(self._build_window_title_bar("摄像头与直播"))
-
-        body = QWidget()
-        body.setObjectName("subpanelWindowBody")
-        body_layout = QVBoxLayout(body)
-        body_layout.setContentsMargins(10, 8, 10, 8)
-        body_layout.setSpacing(8)
+        if not self._embedded:
+            root.addWidget(self._build_window_title_bar("摄像头与直播"))
 
         content = QHBoxLayout()
-        content.setSpacing(10)
-        content.addWidget(self._build_preview_card(), 7)
-        settings = QVBoxLayout()
+        content.setContentsMargins(8, 8, 8, 8)
+        content.setSpacing(8)
+        content.addWidget(self._build_preview_card(), 13)
         self.settings_scroll = self._build_settings_scroll()
-        settings.addWidget(self.settings_scroll, 1)
-        self.operation_message = ElidedLabel("正在连接独立摄像头后台服务…")
-        self.operation_message.setObjectName("mutedLabel")
-        settings.addWidget(self.operation_message)
-        content.addLayout(settings, 4)
-        body_layout.addLayout(content, 1)
-        self.ground_media_status = GroundMediaStatus(self)
-        body_layout.addWidget(self.ground_media_status)
-        root.addWidget(body, 1)
-        self._sync_window_chrome()
+        content.addWidget(self.settings_scroll, 7)
+        root.addLayout(content, 1)
+        if not self._embedded:
+            self._sync_window_chrome()
 
     def _build_preview_card(self) -> QFrame:
         """创建只由地址框和播放键驱动的 RTSP 实时画面。"""
@@ -253,14 +239,24 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
         layout = QVBoxLayout(card)
         layout.setContentsMargins(10, 10, 10, 10)
         layout.setSpacing(8)
-        title = QLabel("RTSP 实时画面")
-        title.setObjectName("cardTitle")
         heading = QHBoxLayout()
+        title = QLabel("实时画面")
+        title.setObjectName("cardTitle")
         heading.addWidget(title)
-        heading.addStretch(1)
         self.playback_status = QLabel("未播放")
         self.playback_status.setObjectName("playbackStatus")
         heading.addWidget(self.playback_status)
+        heading.addStretch(1)
+        self.elapsed_value = QLabel("00:00:00")
+        self.fps_value = QLabel("0.0 fps")
+        for label, widget in (("播放时长", self.elapsed_value), ("平均帧数", self.fps_value)):
+            caption = QLabel(label)
+            caption.setObjectName("mutedLabel")
+            widget.setObjectName("metricValue")
+            widget.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            heading.addSpacing(6)
+            heading.addWidget(caption)
+            heading.addWidget(widget)
         layout.addLayout(heading)
 
         self.preview_stack = QStackedWidget()
@@ -286,32 +282,20 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
         self.preview_stack.addWidget(self.video_widget)
         layout.addWidget(self.preview_stack, 1)
 
-        metrics = QHBoxLayout()
-        self.elapsed_value = QLabel("00:00:00")
-        self.fps_value = QLabel("0.0 fps")
-        for label, widget in (("播放时长", self.elapsed_value), ("平均帧数", self.fps_value)):
-            if metrics.count():
-                metrics.addStretch(1)
-            heading = QLabel(label)
-            heading.setObjectName("mutedLabel")
-            widget.setObjectName("metricValue")
-            widget.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-            metrics.addWidget(heading)
-            metrics.addWidget(widget)
-        layout.addLayout(metrics)
-
         url_row = QHBoxLayout()
-        url_row.addWidget(QLabel("拉流地址"))
+        url_row.addWidget(QLabel("RTSP 地址"))
         self.rtsp_url_input = QLineEdit()
         self.rtsp_url_input.setObjectName("rtspUrlInput")
         self.rtsp_url_input.setPlaceholderText("rtsp://主机:端口/路径")
+        self._play_icon = self._media_icon("play")
+        self._pause_icon = self._media_icon("pause")
         self.play_pause_button = QPushButton()
         self.play_pause_button.setObjectName("iconButton")
         self.play_pause_button.setToolTip("播放 RTSP（空格键）")
         self.play_pause_button.setAccessibleName("播放或暂停 RTSP")
         self.copy_url_button = QPushButton()
         self.copy_url_button.setObjectName("iconButton")
-        self.copy_url_button.setIcon(self._copy_icon())
+        self.copy_url_button.setIcon(self._media_icon("copy"))
         self.copy_url_button.setToolTip("复制 RTSP 拉流地址")
         self.copy_url_button.setAccessibleName("复制 RTSP 拉流地址")
         url_row.addWidget(self.rtsp_url_input, 1)
@@ -323,60 +307,73 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
         self.player_notice.setObjectName("mutedLabel")
         layout.addWidget(self.player_notice)
         self.relay_status_label = ElidedLabel()
-        self.relay_status_label.setStyleSheet("color: #8a5700; background: #fff4d6; padding: 5px;")
+        self.relay_status_label.setObjectName("mediaAlert")
         self.relay_status_label.setVisible(False)
         layout.addWidget(self.relay_status_label)
         return card
 
-    def _build_source_card(self) -> QFrame:
-        """命令按钮紧邻真实目标。抓拍来源不随手填 RTSP 地址改变。"""
+    @staticmethod
+    def _settings_card() -> tuple[QFrame, QVBoxLayout]:
+        """各设置块只占内容所需高度，把剩余空间留给自然滚动。"""
         card = QFrame()
         card.setObjectName("cameraCard")
-        layout = QGridLayout(card)
-        layout.setContentsMargins(11, 11, 11, 11)
-        layout.setSpacing(8)
-        title = QLabel("视频源与设备控制")
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(10, 8, 10, 8)
+        layout.setSpacing(6)
+        return card, layout
+
+    def _build_source_card(self) -> QFrame:
+        """设备动作紧邻命令目标，抓拍来源不跟随手填的播放地址。"""
+        card, layout = self._settings_card()
+        selector = QHBoxLayout()
+        title = QLabel("视频源")
         title.setObjectName("cardTitle")
-        layout.addWidget(title, 0, 0, 1, 2)
+        selector.addWidget(title)
         self.source_combo = NoWheelComboBox()
         self.source_combo.setAccessibleName("设备命令目标")
         self.source_combo.addItem("本机摄像头", SourceMode.LOCAL.value)
         self.source_combo.addItem("真机摄像头", SourceMode.ONBOARD.value)
         self.source_combo.addItem("指定 RTSP", SourceMode.EXTERNAL.value)
         self.fetch_onboard_url_button = QPushButton("读取真机地址")
-        selector = QHBoxLayout()
+        self.fetch_onboard_url_button.setToolTip("用真机报告的 RTSP 地址替换播放地址，需手动播放")
         selector.addWidget(self.source_combo, 1)
         selector.addWidget(self.fetch_onboard_url_button)
-        layout.addLayout(selector, 1, 0, 1, 2)
+        layout.addLayout(selector)
         self.source_status_label = QLabel()
-        self.source_status_label.setObjectName("mutedLabel")
-        layout.addWidget(self.source_status_label, 2, 0, 1, 2)
+        self.source_status_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.source_status_label.setWordWrap(True)
+        self.source_status_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        layout.addWidget(self.source_status_label)
+        actions = QHBoxLayout()
         self.start_button = QPushButton()
+        self.start_button.setProperty("role", "primary")
         self.stop_button = QPushButton()
-        self.snapshot_button = QPushButton("保存当前图片")
-        self.snapshot_button.setProperty("role", "primary")
-        for button in (self.start_button, self.stop_button, self.snapshot_button,
-                       self.fetch_onboard_url_button):
-            button.setProperty("compact", True)
-        layout.addWidget(self.start_button, 3, 0)
-        layout.addWidget(self.stop_button, 3, 1)
-        self.snapshot_source = QLabel()
+        self.snapshot_button = QPushButton("保存图片")
+        self.snapshot_button.setToolTip("从所选摄像头抓拍并保存，不截取播放器画面")
+        for button in (self.start_button, self.stop_button, self.snapshot_button):
+            actions.addWidget(button, 1)
+        layout.addLayout(actions)
+        self.snapshot_source = ElidedLabel()
         self.snapshot_source.setObjectName("mutedLabel")
-        layout.addWidget(self.snapshot_source, 4, 0)
-        layout.addWidget(self.snapshot_button, 4, 1)
-        hint = QLabel("开关、抓拍只作用于所选设备。播放和暂停仅影响本窗预览。")
-        hint.setObjectName("deviceHint")
-        layout.addWidget(hint, 5, 0, 1, 2)
-        for label in (self.source_status_label, self.snapshot_source, hint):
-            label.setTextFormat(Qt.TextFormat.PlainText)
-            label.setWordWrap(True)
-            label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        layout.setColumnStretch(0, 1)
-        layout.setColumnStretch(1, 1)
+        layout.addWidget(self.snapshot_source)
+        self.operation_message = ElidedLabel("正在连接本机摄像头后台…")
+        self.operation_message.setObjectName("deviceFeedback")
+        layout.addWidget(self.operation_message)
         return card
 
+    @staticmethod
+    def _settings_rows() -> tuple[QWidget, QGridLayout]:
+        """同一列的设备和存储表单共用对齐线。"""
+        page = QWidget()
+        form = QGridLayout(page)
+        form.setContentsMargins(0, 0, 0, 0)
+        form.setSpacing(6)
+        form.setColumnMinimumWidth(0, 56)
+        form.setColumnStretch(1, 1)
+        return page, form
+
     def _build_settings_scroll(self) -> QScrollArea:
-        """设备与采集模式常显，本机发布和存储表单收起后保留输入。"""
+        """设备、推流与存储共享草稿，切换时不重新读取或保存。"""
         scroll = QScrollArea()
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         scroll.setWidgetResizable(True)
@@ -388,25 +385,33 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
         layout.setSpacing(8)
         layout.addWidget(self._build_source_card())
 
-        self.local_settings = QWidget()
-        local = QVBoxLayout(self.local_settings)
-        local.setContentsMargins(0, 0, 0, 0)
-        local.setSpacing(8)
+        self.local_settings, local = self._settings_card()
         layout.addWidget(self.local_settings)
-        self.device_group = QGroupBox("摄像头设备")
-        device_layout = QGridLayout(self.device_group)
-        device_layout.setHorizontalSpacing(8)
-        device_layout.setColumnStretch(1, 1)
+        row = QHBoxLayout()
+        title = QLabel("本机配置")
+        title.setObjectName("cardTitle")
+        row.addWidget(title)
+        row.addStretch(1)
+        self.configuration_toggle = QPushButton("推流与存储")
+        self.configuration_toggle.setCheckable(True)
+        self.configuration_toggle.toggled.connect(self._toggle_configuration)
+        self.apply_button = QPushButton("保存配置")
+        self.apply_button.setToolTip("保存全部本机参数，不自动启动或中断摄像头")
+        row.addWidget(self.configuration_toggle)
+        row.addWidget(self.apply_button)
+        local.addLayout(row)
+
+        self.device_group, device_layout = self._settings_rows()
         self.device_combo = NoWheelComboBox()
         self.device_combo.setSizeAdjustPolicy(
             QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
         )
-        self.device_combo.setMinimumContentsLength(10)
+        self.device_combo.setMinimumContentsLength(6)
         self.device_combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.refresh_devices_button = QPushButton("检测设备")
         self.refresh_devices_button.setFixedWidth(88)
         self.refresh_devices_button.setProperty("compact", True)
-        self.device_label = QLabel("设备")
+        self.device_label = QLabel("采集设备")
         device_layout.addWidget(self.device_label, 0, 0)
         device_layout.addWidget(self.device_combo, 0, 1)
         device_layout.addWidget(self.refresh_devices_button, 0, 2)
@@ -418,15 +423,14 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
         device_layout.addWidget(self.device_path_label, 1, 1, 1, 2)
         local.addWidget(self.device_group)
 
-        self.address_group = QGroupBox("RTSP 推流地址")
-        address_layout = QGridLayout(self.address_group)
+        self.address_group, address_layout = self._settings_rows()
         self.ip_input = QLineEdit()
         self.ip_input.setPlaceholderText("例如 192.168.1.10")
         self.port_input = NoWheelSpinBox()
         self.port_input.setRange(1024, 65535)
         self.path_input = QLineEdit()
         self.path_input.setPlaceholderText("camera")
-        address_layout.addWidget(QLabel("对外展示 IP"), 0, 0)
+        address_layout.addWidget(QLabel("发布 IP"), 0, 0)
         address_layout.addWidget(self.ip_input, 0, 1)
         address_layout.addWidget(QLabel("发布端口"), 1, 0)
         address_layout.addWidget(self.port_input, 1, 1)
@@ -434,8 +438,7 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
         address_layout.addWidget(self.path_input, 2, 1)
         self.address_group.hide()
 
-        self.quality_group = QGroupBox("推流画质与编码")
-        quality_layout = QGridLayout(self.quality_group)
+        self.quality_group, quality_layout = self._settings_rows()
         self.codec_combo = NoWheelComboBox()
         for codec, label in CODEC_LABELS.items():
             self.codec_combo.addItem(label, codec)
@@ -444,25 +447,13 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
             QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
         )
         self.mode_combo.setMinimumContentsLength(13)
-        quality_layout.addWidget(QLabel("摄像头编码"), 0, 0)
+        quality_layout.addWidget(QLabel("视频编码"), 0, 0)
         quality_layout.addWidget(self.codec_combo, 0, 1)
-        quality_layout.addWidget(QLabel("分辨率 / 帧率"), 1, 0)
+        quality_layout.addWidget(QLabel("画面规格"), 1, 0)
         quality_layout.addWidget(self.mode_combo, 1, 1)
         local.addWidget(self.quality_group)
-        self.configuration_toggle = QPushButton("▸  推流与存储")
-        self.configuration_toggle.setObjectName("cameraSettingsToggle")
-        self.configuration_toggle.setCheckable(True)
-        self.configuration_toggle.toggled.connect(self._toggle_configuration)
-        actions = QHBoxLayout()
-        actions.addWidget(self.configuration_toggle, 1)
-        self.apply_button = QPushButton("保存本机配置")
-        self.apply_button.setProperty("role", "primary")
-        actions.addWidget(self.apply_button)
-        local.addLayout(actions)
         local.addWidget(self.address_group)
-
-        self.storage_group = QGroupBox("录像与图片保存")
-        storage_layout = QGridLayout(self.storage_group)
+        self.storage_group, storage_layout = self._settings_rows()
         self.container_combo = NoWheelComboBox()
         for container_name, label in CONTAINER_LABELS.items():
             self.container_combo.addItem(label, container_name)
@@ -472,15 +463,19 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
         self.image_browse_button = QPushButton("选择")
         storage_layout.addWidget(QLabel("录像格式"), 0, 0)
         storage_layout.addWidget(self.container_combo, 0, 1, 1, 2)
-        storage_layout.addWidget(QLabel("视频路径"), 1, 0)
+        storage_layout.addWidget(QLabel("录像目录"), 1, 0)
         storage_layout.addWidget(self.video_path_input, 1, 1)
         storage_layout.addWidget(self.video_browse_button, 1, 2)
-        storage_layout.addWidget(QLabel("图片路径"), 2, 0)
+        storage_layout.addWidget(QLabel("图片目录"), 2, 0)
         storage_layout.addWidget(self.image_path_input, 2, 1)
         storage_layout.addWidget(self.image_browse_button, 2, 2)
         self.storage_group.hide()
         local.addWidget(self.storage_group)
 
+        self.ground_media_status = GroundMediaStatus(self, embedded=self._embedded)
+        self.ground_media_status.files_requested.connect(self.files_requested)
+        self.ground_media_status.details_button.toggled.connect(self._media_details_toggled)
+        layout.addWidget(self.ground_media_status)
         layout.addStretch(1)
         scroll.setWidget(form_widget)
         self._refresh_source_status()
@@ -488,18 +483,27 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
 
     def _toggle_configuration(self, expanded: bool) -> None:
         """只更改布局，不重载或保存设备配置。"""
-        self.configuration_toggle.setText(("▾" if expanded else "▸") + "  推流与存储")
+        self.configuration_toggle.setText("返回设备" if expanded else "推流与存储")
+        self.device_group.setVisible(not expanded)
+        self.quality_group.setVisible(not expanded)
         self.address_group.setVisible(expanded)
         self.storage_group.setVisible(expanded)
-        if expanded:
-            QTimer.singleShot(0, self._reveal_configuration)
+        QTimer.singleShot(0, self, self._reveal_configuration)
 
     def _reveal_configuration(self) -> None:
-        """展开时滚到配置标题，保留收起和保存入口。"""
-        if self.address_group.isVisible():
-            toggle = self.configuration_toggle
-            top = toggle.mapTo(self.settings_scroll.widget(), toggle.rect().topLeft())
-            self.settings_scroll.verticalScrollBar().setValue(top.y())
+        """窄屏切换时把本机配置标题和保存入口留在视口内。"""
+        if self.local_settings.isVisible():
+            self.settings_scroll.ensureWidgetVisible(self.local_settings, 0, 0)
+
+    def _media_details_toggled(self, expanded: bool) -> None:
+        """展开时滚至地面媒体，不挤占播放器空间。"""
+        if expanded:
+            QTimer.singleShot(0, self, self._reveal_media)
+
+    def _reveal_media(self) -> None:
+        """等待详情布局更新后滚动。"""
+        if self.ground_media_status.isVisible():
+            self.settings_scroll.ensureWidgetVisible(self.ground_media_status, 0, 0)
 
     def _connect_signals(self) -> None:
         """连接三模式命令、后台动作和独立播放器控制。"""
@@ -509,6 +513,7 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
         self.apply_button.clicked.connect(self._save_configuration)
         self.refresh_devices_button.clicked.connect(self._request_probe)
         self.device_combo.currentIndexChanged.connect(self._device_changed)
+        self.device_combo.currentTextChanged.connect(self.device_combo.setToolTip)
         self.codec_combo.currentIndexChanged.connect(self._filter_modes)
         self.source_combo.currentIndexChanged.connect(self._source_changed)
         self.fetch_onboard_url_button.clicked.connect(self._fill_onboard_url)
@@ -523,8 +528,19 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
             lambda: self._choose_directory(self.image_path_input, "选择图片保存路径")
         )
         self.preview_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Space), self)
-        self.preview_shortcut.setContext(Qt.ShortcutContext.WindowShortcut)
+        self.preview_shortcut.setContext(
+            Qt.ShortcutContext.WidgetWithChildrenShortcut
+            if self._embedded else Qt.ShortcutContext.WindowShortcut
+        )
+        self.preview_shortcut.setAutoRepeat(False)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.preview_shortcut.activated.connect(self._toggle_preview)
+
+    def showEvent(self, event: QShowEvent) -> None:
+        """切入摄像头页时将空格交给播放器，离开后不占用主窗快捷键。"""
+        super().showEvent(event)
+        if self._embedded:
+            self.setFocus(Qt.FocusReason.OtherFocusReason)
 
     def _configure_player(self) -> None:
         """使用 PySide6 FFmpeg 后端拉流，并只统计实际播放帧。"""
@@ -579,7 +595,7 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
 
     def _submit(self, name: str, operation: Callable[[], dict[str, Any]]) -> None:
         """在短生命周期线程中执行可能阻塞的本机 Socket 请求。"""
-        if name in self._request_in_flight:
+        if self._closed or name in self._request_in_flight:
             return
         self._request_in_flight.add(name)
 
@@ -590,13 +606,19 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
             except Exception as exc:
                 result = {}
                 error = str(exc)
-            self._bridge.completed.emit(name, result, error)
+            try:
+                self._bridge.completed.emit(name, result, error)
+            except RuntimeError:
+                # 最后一次 IPC 回执可能晚于嵌入页面和 Qt 信号桥的释放。
+                return
 
         threading.Thread(target=worker, name=f"camera-panel-{name}", daemon=True).start()
 
     def _on_request_completed(self, name: str, result: object, error: str) -> None:
         """统一消费 Socket/ROS 结果并在 Qt 主线程刷新控件。"""
         self._request_in_flight.discard(name)
+        if self._closed:
+            return
         data = result if isinstance(result, dict) else {}
         if name == "bootstrap-status" and error:
             self._launch_service()
@@ -652,7 +674,7 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
             elif name in messages:
                 self.operation_message.setText(messages[name])
         if self._service_ready and name in {"configure", "start", "stop", "snapshot"}:
-            QTimer.singleShot(0, self._poll_status)
+            QTimer.singleShot(0, self, self._poll_status)
         self._refresh_controls()
 
     def _poll_all_status(self) -> None:
@@ -689,14 +711,14 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
             self._onboard_status = {"state": "error", "last_error": str(exc)}
         if (
             self._onboard_status.get("service_available")
-            and self._onboard_status.get("interface_version") != "3.2"
+            and self._onboard_status.get("interface_version") != ONBOARD_INTERFACE_VERSION
         ):
             self._onboard_status.update(
                 service_available=False,
                 running=False,
                 state="incompatible",
                 last_error=(
-                    "视频接口版本不兼容：期望 3.2，收到 "
+                    f"视频接口不兼容，期望 {ONBOARD_INTERFACE_VERSION}，收到 "
                     f"{self._onboard_status.get('interface_version') or '--'}"
                 ),
             )
@@ -743,6 +765,7 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
         self.device_combo.setCurrentIndex(selected_index)
         self.device_combo.blockSignals(False)
         self.device_path_label.setText(str(self.device_combo.currentData() or "—"))
+        self.device_combo.setToolTip(self.device_combo.currentText())
 
         raw_modes = data.get("modes", [])
         self._all_modes = [item for item in raw_modes if isinstance(item, dict)]
@@ -875,6 +898,8 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
     def _save_snapshot(self) -> None:
         """本机走 IPC，真机走逐条可靠 VideoCapture；外部源不支持。"""
         if self.source_mode is SourceMode.ONBOARD:
+            if not self._onboard_compatible():
+                return
             client = self._ensure_onboard_client()
             if client is None:
                 return
@@ -895,6 +920,8 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
 
     def _request_onboard_state(self, enabled: bool) -> None:
         """异步调用独立视频服务，响应只代表期望状态已排队。"""
+        if not self._onboard_compatible():
+            return
         client = self._ensure_onboard_client()
         if client is None:
             return
@@ -909,7 +936,15 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
         """锁定会改变服务状态的按钮，播放器保持响应。"""
         self._action_busy = True
         self.operation_message.setText(message)
+        self.settings_scroll.ensureWidgetVisible(self.operation_message, 0, 8)
         self._refresh_controls()
+
+    def _onboard_compatible(self) -> bool:
+        """收到明确的不兼容状态后只保留手填地址播放，直到服务恢复。"""
+        return (
+            self._onboard_status.get("state") != "incompatible"
+            and self._onboard_status.get("interface_version", ONBOARD_INTERFACE_VERSION) == ONBOARD_INTERFACE_VERSION
+        )
 
     def _refresh_controls(self) -> None:
         """用来源模式和服务状态门控，预览控件始终独立可用。"""
@@ -927,18 +962,18 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
             group.setEnabled(editable)
         mode_ready = self.mode_combo.count() > 0
         self.apply_button.setEnabled(editable and mode_ready)
-        self.fetch_onboard_url_button.setEnabled(mode is SourceMode.ONBOARD)
+        self.fetch_onboard_url_button.setEnabled(mode is SourceMode.ONBOARD and self._onboard_compatible())
         self.fetch_onboard_url_button.setVisible(mode is SourceMode.ONBOARD)
         self.local_settings.setVisible(mode is SourceMode.LOCAL)
         self.snapshot_source.setText({
-            SourceMode.LOCAL: "抓拍来源 · 本机摄像头",
-            SourceMode.ONBOARD: "抓拍来源 · 真机摄像头",
+            SourceMode.LOCAL: "抓拍来源 · 本机摄像头，与播放地址无关",
+            SourceMode.ONBOARD: "抓拍来源 · 真机摄像头，与播放地址无关",
             SourceMode.EXTERNAL: "抓拍不可用",
         }[mode])
 
         if mode is SourceMode.LOCAL:
-            self.start_button.setText("开启本机摄像头")
-            self.stop_button.setText("关闭本机摄像头")
+            self.start_button.setText("开启本机相机")
+            self.stop_button.setText("关闭本机相机")
             self.start_button.setEnabled(editable and mode_ready and not local_running)
             self.stop_button.setEnabled(
                 self._service_ready
@@ -947,9 +982,9 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
             )
             self.snapshot_button.setEnabled(local_running and not self._action_busy)
         elif mode is SourceMode.ONBOARD:
-            self.start_button.setText("开启真机摄像头")
-            self.stop_button.setText("关闭真机摄像头")
-            client_ready = self._ensure_onboard_client() is not None
+            self.start_button.setText("开启真机相机")
+            self.stop_button.setText("关闭真机相机")
+            client_ready = self._onboard_compatible() and self._ensure_onboard_client() is not None
             self.start_button.setEnabled(client_ready and not self._action_busy)
             self.stop_button.setEnabled(client_ready and not self._action_busy)
             self.snapshot_button.setEnabled(
@@ -980,6 +1015,8 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
 
     def _ensure_onboard_client(self) -> Any | None:
         """延迟创建纯视频 ROS 客户端，使本机/外部模式不依赖 ROS。"""
+        if self._closed:
+            return None
         if self._onboard_client is None:
             try:
                 from .ros_client import OnboardVideoClient
@@ -1005,11 +1042,12 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
             return
         self._set_rtsp_url(url)
         self._url_user_edited = False
-        self.operation_message.setText("已读取真机 RTSP 地址；点击播放开始预览。")
+        self.operation_message.setText("已读取真机 RTSP 地址。")
 
     def _refresh_source_status(self) -> None:
         """展示当前命令目标状态，不把它当作播放器状态。"""
         if self.source_mode is SourceMode.EXTERNAL:
+            self.source_status_label.setStyleSheet("")
             self.source_status_label.setText("指定 RTSP 仅提供预览，不发送摄像头命令。")
             return
         if self.source_mode is SourceMode.LOCAL:
@@ -1025,9 +1063,14 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
             "error": "异常", "unavailable": "未连接",
         }.get(state, state)
         error = str(status.get("last_error", ""))
-        self.source_status_label.setText(
-            f"{title} · {state_label}" + (f" · {error}" if error else "")
-        )
+        message = f"{title} · {state_label}"
+        if error:
+            message = error if state == "incompatible" else f"{message} · {error}"
+        self.source_status_label.setText(message)
+        warning = error or state in {"incompatible", "error", "stale"}
+        style = f"color: {COLORS['warning']};" if warning else ""
+        if self.source_status_label.styleSheet() != style:
+            self.source_status_label.setStyleSheet(style)
 
     def _toggle_preview(self) -> None:
         """播放中暂停；暂停同地址恢复；新地址彻底重建后播放。"""
@@ -1215,8 +1258,7 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
         playing = self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
         if self.preview_stack.currentWidget() is self.video_widget:
             self.playback_status.setText("播放中" if playing else "已暂停")
-        standard = QStyle.StandardPixmap.SP_MediaPause if playing else QStyle.StandardPixmap.SP_MediaPlay
-        self.play_pause_button.setIcon(self.style().standardIcon(standard))
+        self.play_pause_button.setIcon(self._pause_icon if playing else self._play_icon)
         self.play_pause_button.setToolTip("暂停 RTSP（空格键）" if playing else "播放 RTSP（空格键）")
 
     def _device_changed(self) -> None:
@@ -1236,7 +1278,11 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
     def _copy_rtsp_url(self) -> None:
         """复制地址框原值，不重新拼接发布配置。"""
         QApplication.clipboard().setText(self.rtsp_url_input.text())
-        self.statusBar().showMessage("RTSP 拉流地址已复制", 2500)
+        # 不创建 QStatusBar，避免嵌入后多出常驻空白并挤压实时画面。
+        button = self.copy_url_button
+        QToolTip.showText(
+            button.mapToGlobal(button.rect().center()), "已复制 RTSP 地址", button, button.rect(), 1800
+        )
 
     def _choose_directory(self, target: QLineEdit, title: str) -> None:
         """用原生目录选择器更新路径，不清空已有目录。"""
@@ -1261,6 +1307,10 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
 
     def _show_error(self, title: str, message: str) -> None:
         """显示本地错误框，不调用地面站模态流程。"""
+        if self._closed or (self._embedded and (not self.isVisible() or not self.isEnabled())):
+            # 切页后保留错误回执，不能在飞行控制或其他工具上弹出模态框。
+            self.operation_message.setText(message)
+            return
         dialog = QMessageBox(self)
         dialog.setWindowTitle(title)
         dialog.setIcon(QMessageBox.Icon.Warning)
@@ -1283,17 +1333,26 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
         return ""
 
     @staticmethod
-    def _copy_icon() -> QIcon:
-        """优先使用桌面主题复制图标，无主题时绘制双矩形回退。"""
-        icon = QIcon.fromTheme("edit-copy")
-        if not icon.isNull():
-            return icon
-        pixmap = QPixmap(20, 20)
+    def _media_icon(action: str) -> QIcon:
+        """使用主题色绘制等比例图标，避免桌面图标主题造成尺寸和颜色差异。"""
+        pixmap = QPixmap(48, 48)
+        pixmap.setDevicePixelRatio(3.0)
         pixmap.fill(Qt.GlobalColor.transparent)
         painter = QPainter(pixmap)
-        painter.setPen(QPen(QColor("#245f87"), 1.6))
-        painter.drawRect(6, 3, 10, 11)
-        painter.drawRect(3, 6, 10, 11)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        color = QColor(COLORS["accent"])
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(color)
+        if action == "play":
+            painter.drawPolygon(QPolygonF([QPointF(3, 1.5), QPointF(14, 8), QPointF(3, 14.5)]))
+        elif action == "pause":
+            painter.drawRoundedRect(3, 2, 4, 12, 1, 1)
+            painter.drawRoundedRect(9, 2, 4, 12, 1, 1)
+        else:
+            painter.setPen(QPen(color, 1.4))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRoundedRect(5, 2, 9, 10, 1, 1)
+            painter.drawPolyline(QPolygonF([QPointF(3, 5), QPointF(2, 5), QPointF(2, 15), QPointF(11, 15)]))
         painter.end()
         return QIcon(pixmap)
 
@@ -1307,6 +1366,7 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
 
     def closeEvent(self, event: Any) -> None:  # noqa: N802 - Qt API
         """关窗只停预览、轮询和客户端 context，绝不发送摄像头停止。"""
+        self._closed = True
         self._poll_timer.stop()
         self._metrics_timer.stop()
         self._dispose_player()

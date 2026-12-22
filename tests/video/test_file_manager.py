@@ -131,29 +131,53 @@ def test_file_window_async_filter_and_close(media_api):
     assert actions == []
 
 
-def test_file_manager_launcher_is_independent():
-    """主窗口以项目Python启动独立文件面板，不触发环境清理。"""
-    import sys
-    from unittest.mock import patch
-
-    from ground_station_core.config import PROJECT_ROOT
+def test_file_manager_page_preserves_filters(monkeypatch):
+    """切换工作区不重建文件页，不影响连接或当前筛选。"""
     from tests.support.qt import _FakeEnvironment, _close_window, _operational_snapshot, _window
 
+    monkeypatch.setattr(FileManagerWindow, "refresh", lambda self: None)
     environment = _FakeEnvironment()
     window, _ros = _window(_operational_snapshot(armed=False), environment=environment)
     try:
-        with patch(
-            "ground_station_core.qt_ui.main_window.QProcess.startDetached",
-            return_value=(True, 4322),
-        ) as start_detached:
-            window.file_manager_button.click()
-        panel_script = PROJECT_ROOT / "video_service/file_manager.py"
-        start_detached.assert_called_once_with(
-            sys.executable, [str(panel_script)], str(panel_script.parent)
-        )
+        window.file_manager_button.click()
+        files = window._tool_pages["files"]
+        assert files.isVisible() and not files.isWindow()
+        assert not hasattr(files, "outer_window_frame")
+        files.search.setText("task-a")
+        window.flight_panel_button.click()
+        assert not files.isVisible()
+        window.file_manager_button.click()
+        assert window._tool_pages["files"] is files and files.search.text() == "task-a"
         assert environment.cleanup_calls == 0
     finally:
         _close_window(window)
+
+
+def test_file_manager_fits_scaled_screen(monkeypatch):
+    """1366×768 在 150% 缩放下仍能直接操作底栏和窗口控制。"""
+    from video_service.file_manager_app import PANEL_STYLE_SHEET
+
+    monkeypatch.setattr(FileManagerWindow, "refresh", lambda self: None)
+    app = QApplication.instance() or QApplication([])
+    window = FileManagerWindow(api_url="http://127.0.0.1:1")
+    window.setStyleSheet(PANEL_STYLE_SHEET)
+    window.resize(911, 512)
+    monkeypatch.setattr(window._client, "preview", lambda _record: b"")
+    window._finish_refresh({"records": [{
+        "id": "offline", "aircraft_id": "uav002", "session_id": "session",
+        "kind": "image", "variant": "experiment", "state": "ready",
+        "created_at": "2026-10-21T10:00:00", "path": "/media/photo.jpg",
+    }]}, "")
+    try:
+        window.show()
+        app.processEvents()
+        assert window.width() == 911 and window.height() == 512
+        for button in (window.refresh_button, window.storage_button, window.close_button):
+            assert button.isVisible()
+            assert window.rect().contains(button.mapTo(window, button.rect().bottomRight()))
+        assert window.tasks.isVisible() and window.files.isVisible() and window.preview.isVisible()
+    finally:
+        window.close()
 
 
 @pytest.mark.integration

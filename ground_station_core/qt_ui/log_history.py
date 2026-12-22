@@ -12,6 +12,28 @@ from datetime import datetime
 
 from ..event_log import LogEvent, LogLevel
 
+# 按真实生产者分组。远端 ROS 节点名动态产生，不能全部铺在主下拉框。
+SOURCE_GROUPS = {
+    "飞控与权限": ("flight-controller", "onboard", "lease", "controller", "command", "preflight", "takeoff"),
+    "航线与定位": ("waypoints", "waypoint-import", "waypoint-export", "waypoint-editor",
+                  "navigation", "correction", "avoidance", "visualization"),
+    "上位机": ("upstream",),
+    "相机与媒体": ("camera", "media", "simulation-media"),
+    "环境与进程": ("environment", "ros", "process", "sitl", "mavros_sim",
+                  "onboard_control", "rviz", "rviz_hardware_preview"),
+    "地面站": ("ground-station", "operator", "startup", "shutdown", "ui"),
+    "远端 ROS": (),
+    "其他来源": (),
+}
+_SOURCE_GROUP = {name: group for group, names in SOURCE_GROUPS.items() for name in names}
+
+
+def source_group(source: str) -> str:
+    """即时显示、归档和内存回退共用分类，未知来源仍按原名可检索。"""
+    if source.startswith("remote-rosout:"):
+        return "远端 ROS"
+    return _SOURCE_GROUP.get(source, "其他来源")
+
 
 class SessionLogHistory:
     """串行归档与查询；Qt 线程只投递不可变事件，不等待文件或 SQL。"""
@@ -34,7 +56,7 @@ class SessionLogHistory:
 
     def query(
         self, generation: int, sequence: int, hidden_before: int,
-        levels: frozenset[LogLevel], needle: str, source: str, limit: int,
+        levels: frozenset[LogLevel], needle: str, group: str, source: str, limit: int,
         completed: Callable,
     ) -> None:
         """异步读取最后一页匹配历史，保留 Unicode casefold 搜索语义。"""
@@ -42,7 +64,7 @@ class SessionLogHistory:
             self._latest_generation = generation
             self._requests.put((
                 "query", generation, sequence, hidden_before,
-                levels, needle, source, limit, completed,
+                levels, needle, group, source, limit, completed,
             ))
 
     def close(self, _unused: object = None) -> None:
@@ -65,7 +87,7 @@ class SessionLogHistory:
                 connection.execute("PRAGMA synchronous=OFF")
                 connection.execute(
                     "CREATE TABLE events (sequence INTEGER PRIMARY KEY, "
-                    "timestamp TEXT, level INTEGER, source TEXT, message TEXT, search TEXT)"
+                    "timestamp TEXT, level INTEGER, source TEXT, message TEXT, search TEXT, category TEXT)"
                 )
             except (OSError, sqlite3.Error) as exc:
                 self.error = f"GUI 日志归档不可用，回退内存历史：{exc}"
@@ -85,10 +107,11 @@ class SessionLogHistory:
                         continue
                     try:
                         connection.executemany(
-                            "INSERT INTO events VALUES (?, ?, ?, ?, ?, ?)",
+                            "INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?)",
                             ((event.sequence, event.timestamp.isoformat(), int(event.level),
                               event.source, event.message,
-                              f"{event.source} {event.message}".casefold()) for event in events),
+                              f"{event.source} {event.message}".casefold(),
+                              source_group(event.source)) for event in events),
                         )
                         connection.commit()
                     except sqlite3.Error as exc:
@@ -111,7 +134,7 @@ class SessionLogHistory:
                         print(self.error, file=sys.stderr)
                     continue
 
-                _, generation, sequence, hidden, levels, needle, source, limit, completed = request
+                _, generation, sequence, hidden, levels, needle, group, source, limit, completed = request
                 if generation != self._latest_generation:
                     continue
                 try:
@@ -119,6 +142,7 @@ class SessionLogHistory:
                         matches = [event for event in fallback
                                    if hidden < event.sequence <= sequence
                                    and event.level in levels
+                                   and (not group or group == source_group(event.source))
                                    and (not source or source == event.source)
                                    and (not needle or needle in f"{event.source} {event.message}".casefold())]
                         total = len(matches)
@@ -130,9 +154,10 @@ class SessionLogHistory:
                         placeholders = ",".join("?" for _ in levels)
                         where = (
                             f"WHERE sequence>? AND sequence<=? AND level IN ({placeholders}) "
-                            "AND instr(search,?)>0 AND (?='' OR source=?)"
+                            "AND instr(search,?)>0 AND (?='' OR category=?) AND (?='' OR source=?)"
                         )
-                        values = (hidden, sequence, *(int(level) for level in levels), needle, source, source)
+                        values = (hidden, sequence, *(int(level) for level in levels),
+                                  needle, group, group, source, source)
                         total = connection.execute(
                             f"SELECT COUNT(*) FROM events {where}", values,
                         ).fetchone()[0]

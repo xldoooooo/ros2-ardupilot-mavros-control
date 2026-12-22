@@ -16,6 +16,7 @@ from PySide6.QtGui import (
     QPen,
 )
 from PySide6.QtWidgets import (
+    QBoxLayout,
     QComboBox,
     QDialog,
     QDialogButtonBox,
@@ -26,6 +27,8 @@ from PySide6.QtWidgets import (
     QLabel,
     QPushButton,
     QSizePolicy,
+    QSpacerItem,
+    QStackedWidget,
     QToolButton,
     QVBoxLayout,
     QWidget,
@@ -46,7 +49,7 @@ from ..config import (
 )
 from ..models import VehicleSnapshot
 from .state import UiAvailability
-from .theme import COLORS
+from .theme import COLORS, CONTROL_HEIGHT
 from .widgets import (
     Card,
     DownwardComboBox,
@@ -189,7 +192,7 @@ class _JoystickOffsetIndicator(QWidget):
         )
         dot = QPointF(
             center.x() + self._offset[0] * 11.0,
-            center.y() + self._offset[1] * 5.0,
+            center.y() + self._offset[1] * min(5.0, (bounds.height() - 8) / 2),
         )
         painter.setPen(QPen(QColor(COLORS["accent"]), 1.0))
         painter.setBrush(QBrush(QColor(COLORS["accent"])))
@@ -200,9 +203,9 @@ class OperationsPanel(QWidget):
     """组织常驻飞行条和可独立布局的手动操纵区，统一发出 UI 意图。"""
 
     # 齿轮与 Wi-Fi 均使用紧凑正方形，给最小窗口下的两个文字按钮保留宽度。
-    _AUXILIARY_BUTTON_SIZE = 36
+    _AUXILIARY_BUTTON_SIZE = CONTROL_HEIGHT
     # 窄窗口改用两行状态布局，避免五个状态块文字被裁切。
-    _STATUS_WRAP_WIDTH = 860
+    _STATUS_WRAP_WIDTH = 690
 
     simulation_requested = Signal()
     hardware_requested = Signal()
@@ -224,7 +227,7 @@ class OperationsPanel(QWidget):
         self._last_manual_command_at: float | None = None
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
-        root.setSpacing(5)
+        root.setSpacing(4)
         self.environment_card = self._build_environment_card()
         self.manual_panel = QWidget(self)
         self.manual_panel.setObjectName("manualOperationsPanel")
@@ -232,66 +235,77 @@ class OperationsPanel(QWidget):
         manual_layout.setContentsMargins(0, 0, 0, 0)
         self.manual_card = self._build_manual_card()
         manual_layout.addWidget(self.manual_card)
+        self._arrange_manual_status(wrapped=False)
         self.flight_card = self._build_flight_card()
         self.telemetry_summary.installEventFilter(self)
         self.manual_card.installEventFilter(self)
         root.addWidget(self.environment_card)
         root.addWidget(self.flight_card)
+        self._compact_header = None
+
+    def resizeEvent(self, event) -> None:
+        """窄屏将动态消息换行，保留连接、位姿和接管的稳定点击位置。"""
+        super().resizeEvent(event)
+        # 焦点进出编辑器时只改变快捷键提示，不移动起飞和降落的点击区域。
+        self.hover_button.setFixedWidth(138 if self.window().width() >= 1000 else 88)
+        compact = event.size().width() < 1100
+        self.actual_speed_summary_value.parentWidget().setVisible(event.size().width() >= 835)
+        if self._compact_header != compact:
+            self._compact_header = compact
+            direction = QBoxLayout.Direction.TopToBottom if compact else QBoxLayout.Direction.LeftToRight
+            self.environment_layout.setDirection(direction)
+            self.rate_summary_value.parentWidget().setVisible(not compact)
+            self.flight_card.help_icon.setVisible(not compact)
+            self.altitude_label.setVisible(not compact)
+            self.takeoff_altitude_input.setFixedWidth(76 if compact else 94)
 
     def eventFilter(self, watched, event):  # noqa: N802
         """手动面板与常驻飞行条的宽度独立变化。"""
         if watched is self.manual_card and event.type() == QEvent.Type.Resize:
             self._arrange_manual_status(event.size().width() < self._STATUS_WRAP_WIDTH)
         if watched is self.telemetry_summary and event.type() == QEvent.Type.Resize:
-            compact = event.size().width() < 615
-            if watched.property("compact") != compact:
-                watched.setProperty("compact", compact)
+            width = event.size().width()
+            # 最长带符号坐标占 8 个等宽字符。单位放标题行，窄屏仍保留两位小数。
+            density = "narrow" if width < 530 else "compact" if width < 730 else "normal"
+            if watched.property("density") != density:
+                watched.setProperty("density", density)
                 for label in watched.findChildren(QLabel, "manualSummaryValue"):
                     repolish(label)
         return super().eventFilter(watched, event)
 
     def _arrange_manual_status(self, wrapped: bool) -> None:
-        """重用同一组控件切换单行/两行状态布局。"""
+        """先让两个底盘并排可用，次要状态在下方按三列或五列排布。"""
         if self._manual_status_wrapped is wrapped:
             return
-        layout = self.manual_status_layout
-        layout.removeWidget(self.coordinate_status_group)
-        layout.removeWidget(self.manual_status_chip_group)
-        if wrapped:
-            layout.addWidget(
-                self.coordinate_status_group,
-                0,
-                0,
-                Qt.AlignmentFlag.AlignLeft,
-            )
-            layout.addWidget(self.manual_status_chip_group, 1, 0)
-        else:
-            layout.addWidget(
-                self.coordinate_status_group,
-                0,
-                0,
-                Qt.AlignmentFlag.AlignLeft,
-            )
-            layout.addWidget(
-                self.manual_status_chip_group,
-                0,
-                1,
-                Qt.AlignmentFlag.AlignRight,
-            )
-        layout.setColumnStretch(0, 1)
-        layout.setColumnStretch(1, 0)
         self._manual_status_wrapped = wrapped
+        layout = self.manual_status_chip_group.layout()
+        columns = 3 if wrapped else 5
+        for index, chip in enumerate(self._manual_chips):
+            layout.addWidget(chip, index // columns, index % columns, Qt.AlignmentFlag.AlignLeft)
+        # 矮屏缩小留白和回中指示器，八个动作按钮的高度、含义和布置不变。
+        self.manual_card.layout().setContentsMargins(6, 2 if wrapped else 9, 6, 6)
+        self.manual_card.layout().setSpacing(2 if wrapped else 8)
+        for group in (self.left_stick_group, self.right_stick_group):
+            grid = group.layout()
+            margins = (3, 2, 3, 2) if wrapped else (12, 11, 12, 11)
+            grid.setContentsMargins(*margins)
+            grid.setSpacing(2 if wrapped else 7)
+        for indicator in set(self._motion_indicators.values()):
+            indicator.setFixedHeight(16 if wrapped else 26)
 
-    def _build_environment_card(self) -> Card:
-        """创建仿真/实机入口、原点齿轮、零命令通讯检测与断开操作。"""
-        card = Card(
-            "环境与连接",
-            "仿真仅管理本机进程；连接实机会申请控制租约并执行连接维护，\n"
-            "但不会远程启动或终止机载服务。右侧 Wi-Fi 按钮仅检测通讯；\n"
-            "本地 SITL 使用自身 Home。",
-        )
-        card.layout().setContentsMargins(12, 6, 12, 6)
-        action_row = card.title_row
+    def _build_environment_card(self) -> QFrame:
+        """让启动与停止共用同一按钮位置，仍由原有独立信号和门控驱动。"""
+        card = QFrame()
+        card.setObjectName("card")
+        self.environment_layout = QBoxLayout(QBoxLayout.Direction.LeftToRight, card)
+        self.environment_layout.setContentsMargins(8, 5, 8, 5)
+        self.environment_layout.setSpacing(7)
+        self.session_row = QHBoxLayout()
+        self.session_row.setSpacing(5)
+        self.environment_layout.addLayout(self.session_row, 3)
+        self.activity_row = QHBoxLayout()
+        self.activity_row.setSpacing(6)
+        self.environment_layout.addLayout(self.activity_row, 2)
         self.simulation_button = self._button(
             "启动仿真", "primary", "simulationButton"
         )
@@ -332,21 +346,11 @@ class OperationsPanel(QWidget):
         self.communication_test_button.clicked.connect(
             self.communication_test_requested
         )
-        action_row.addWidget(self.simulation_button, 1)
-        action_row.addWidget(self.hardware_button, 1)
-        action_row.addWidget(
-            self.origin_settings_button, 0, Qt.AlignmentFlag.AlignVCenter
-        )
-        action_row.addWidget(
-            self.communication_test_button, 0, Qt.AlignmentFlag.AlignVCenter
-        )
         self._size_auxiliary_buttons()
-
         self.origin_summary = QLabel()
         self.origin_summary.setObjectName("mutedLabel")
         self.origin_summary.setWordWrap(True)
         self._refresh_origin_summary()
-        action_row.addWidget(self.origin_summary, 3)
 
         self.stop_simulation_button = self._button(
             "终止本地仿真", "primary", "stopSimulationButton"
@@ -358,9 +362,19 @@ class OperationsPanel(QWidget):
         self.disconnect_hardware_button.clicked.connect(
             self.disconnect_hardware_requested
         )
-        for button in (self.stop_simulation_button, self.disconnect_hardware_button):
-            button.setProperty("compact", True)
-            button.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+        self.simulation_slot = QStackedWidget()
+        self.hardware_slot = QStackedWidget()
+        for slot, start, stop in (
+            (self.simulation_slot, self.simulation_button, self.stop_simulation_button),
+            (self.hardware_slot, self.hardware_button, self.disconnect_hardware_button),
+        ):
+            slot.setFixedSize(98, CONTROL_HEIGHT)
+            for button in (start, stop):
+                button.setProperty("compact", True)
+                slot.addWidget(button)
+            self.session_row.addWidget(slot)
+        self.session_row.addWidget(self.origin_settings_button)
+        self.session_row.addWidget(self.communication_test_button)
         return card
 
     def _build_flight_card(self) -> Card:
@@ -370,18 +384,21 @@ class OperationsPanel(QWidget):
             "按钮只发送高层请求；GUIDED、武装、起降与安全状态\n"
             "均由机载服务裁决。",
         )
-        card.layout().setContentsMargins(8, 5, 8, 5)
+        card.layout().setContentsMargins(8, 3, 8, 3)
+        card.layout().setSpacing(0)
         row = card.title_row
+        row.setSpacing(6)
         row.setStretch(row.count() - 1, 0)
         card.title_label.hide()
         row.insertWidget(0, self.telemetry_summary, 1)
         self.takeoff_button = self._button("起飞", "success", "takeoffButton")
         self.takeoff_button.clicked.connect(self.takeoff_requested)
-        altitude_label = QLabel("起飞 Z")
+        altitude_label = self.altitude_label = QLabel("起飞 Z")
         altitude_label.setObjectName("mutedLabel")
         # Task coordinates may be negative or far from zero; onboard validates the actual climb.
         self.takeoff_altitude_input = self._spin_box(-1000.0, 1000.0, 1, "m")
         self.takeoff_altitude_input.setObjectName("takeoffAltitudeInput")
+        self.takeoff_altitude_input.setAccessibleName("起飞目标 Z，单位米")
         self.takeoff_altitude_input.setValue(TAKEOFF_ALTITUDE)
         self.takeoff_altitude_input.setSingleStep(0.1)
         self.takeoff_altitude_input.setToolTip("起飞目标 Z（当前 map/odom 坐标系，单位：m）")
@@ -423,6 +440,7 @@ class OperationsPanel(QWidget):
                        self.land_speed_input, QLabel("仅界面预设，未下传")):
             presets.addWidget(widget)
         self.engineering_panel.layout().addLayout(presets)
+        self.engineering_panel.layout().addWidget(self.origin_summary)
         return card
 
     def _build_manual_card(self) -> Card:
@@ -433,6 +451,7 @@ class OperationsPanel(QWidget):
             "分别调整单次输入灵敏度，机载 100 Hz C++ PD+DOB 执行。",
         )
         card.content_layout.setSpacing(7)
+        card.layout().setStretch(1, 1)
         card.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         self.keyboard_hint = QLabel("点击卡片空白处使用快捷键")
         self.keyboard_hint.setObjectName("mutedLabel")
@@ -447,13 +466,7 @@ class OperationsPanel(QWidget):
             _JoystickOffsetIndicator, str
         ] = {}
 
-        # 坐标系与五个关键状态块始终显示在操纵区顶部。
-        self.manual_status_panel = QWidget()
-        self.manual_status_panel.setObjectName("manualStatusPanel")
-        self.manual_status_layout = QGridLayout(self.manual_status_panel)
-        self.manual_status_layout.setContentsMargins(0, 0, 0, 0)
-        self.manual_status_layout.setHorizontalSpacing(5)
-        self.manual_status_layout.setVerticalSpacing(5)
+        # 方向键与坐标系同时可见，避免为了确认参考系离开操纵位置。
         self.coordinate_status_group = QWidget()
         self.coordinate_status_group.setSizePolicy(
             QSizePolicy.Policy.Fixed,
@@ -482,9 +495,13 @@ class OperationsPanel(QWidget):
         )
         coordinate_layout.addWidget(coordinate_label)
         coordinate_layout.addWidget(self.coordinate_mode_combo)
+        card.title_row.insertWidget(2, self.coordinate_status_group)
 
         self.manual_status_chip_group = QWidget()
-        chip_layout = QHBoxLayout(self.manual_status_chip_group)
+        # 让卡片先收到窄屏尺寸，避免长模式名撑起最小宽度而永远无法换行。
+        self.manual_status_chip_group.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        chip_layout = QGridLayout(self.manual_status_chip_group)
+        chip_layout.setColumnStretch(5, 1)
         chip_layout.setContentsMargins(0, 0, 0, 0)
         chip_layout.setSpacing(4)
         self.control_authority_chip = QLabel("控制权 · 未取得")
@@ -526,22 +543,14 @@ class OperationsPanel(QWidget):
         self.last_manual_command_chip = QLabel("最近指令 · 尚未发送")
         self.last_manual_command_chip.setObjectName("manualStatusChip")
         self.last_manual_command_chip.setProperty("tone", "neutral")
-        for chip in (
+        self._manual_chips = (
             self.control_authority_chip,
             self.autopilot_mode_chip,
             self.battery_status_chip,
             self.communication_rate_chip,
             self.last_manual_command_chip,
-        ):
-            chip.setSizePolicy(
-                QSizePolicy.Policy.Minimum,
-                QSizePolicy.Policy.Fixed,
-            )
-            chip_layout.addWidget(chip)
-        chip_layout.addStretch(1)
+        )
         self._manual_status_wrapped: bool | None = None
-        self._arrange_manual_status(wrapped=False)
-        card.content_layout.addWidget(self.manual_status_panel)
 
         # 左摇杆：W/S 控制升降，A/D 控制偏航。
         left_definitions = (
@@ -593,19 +602,20 @@ class OperationsPanel(QWidget):
         stick_row.addWidget(
             self.left_stick_group,
             4,
-            Qt.AlignmentFlag.AlignTop,
+            Qt.AlignmentFlag.AlignVCenter,
         )
-        stick_row.addSpacing(24)
+        stick_row.addItem(QSpacerItem(24, 0, QSizePolicy.Policy.Maximum))
         stick_row.addWidget(
             self.right_stick_group,
             4,
-            Qt.AlignmentFlag.AlignTop,
+            Qt.AlignmentFlag.AlignVCenter,
         )
         stick_row.addStretch(1)
-        card.content_layout.addLayout(stick_row)
+        card.content_layout.addLayout(stick_row, 1)
+        card.content_layout.addWidget(self.manual_status_chip_group)
 
         self.hover_button = self._button(
-            "制动并悬停  SPACE", "success", "hoverButton"
+            "制动并悬停", "success", "hoverButton"
         )
         self.hover_button.setToolTip(_HOVER_TOOLTIP)
         self.hover_button.setProperty("baseToolTip", _HOVER_TOOLTIP)
@@ -623,9 +633,11 @@ class OperationsPanel(QWidget):
         summary.setContentsMargins(0, 0, 0, 0)
         summary.setSpacing(7)
         summary_definitions = (
-            ("实际高度", "m", "altitude_summary_value"),
-            ("实际速度", "m/s", "actual_speed_summary_value"),
-            ("实际航向", "°", "heading_summary_value"),
+            ("位置 X", "m", "x_summary_value"),
+            ("位置 Y", "m", "y_summary_value"),
+            ("高度 Z", "m", "altitude_summary_value"),
+            ("航向 ψ", "°", "heading_summary_value"),
+            ("速度", "m/s", "actual_speed_summary_value"),
             ("电池", "V", "battery_summary_value"),
             ("状态频率", "Hz", "rate_summary_value"),
             ("指令水平速度", "m/s", "horizontal_summary_value"),
@@ -767,7 +779,7 @@ class OperationsPanel(QWidget):
         group = QFrame()
         group.setObjectName(f"{side}JoystickDeck")
         group.setProperty("joystickDeck", True)
-        group.setMinimumWidth(278)
+        group.setMinimumWidth(218)
         group.setMaximumWidth(380)
         group.setSizePolicy(
             QSizePolicy.Policy.Expanding,
@@ -819,23 +831,24 @@ class OperationsPanel(QWidget):
         """创建一个标题、醒目数值和单位组成的摘要卡片。"""
         metric = QFrame()
         metric.setObjectName("manualSummaryMetric")
-        metric.setMinimumWidth(74)
+        metric.setMinimumWidth(50)
+        metric.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         layout = QVBoxLayout(metric)
-        layout.setContentsMargins(6, 2, 4, 2)
+        layout.setContentsMargins(4, 0, 2, 0)
         layout.setSpacing(1)
         title_label = QLabel(title)
         title_label.setObjectName("manualSummaryTitle")
-        value_row = QHBoxLayout()
-        value_row.setSpacing(4)
         value = QLabel("--")
         value.setObjectName("manualSummaryValue")
         unit_label = QLabel(unit)
         unit_label.setObjectName("manualSummaryUnit")
-        value_row.addWidget(value)
-        value_row.addWidget(unit_label)
-        value_row.addStretch(1)
-        layout.addWidget(title_label)
-        layout.addLayout(value_row)
+        caption = QHBoxLayout()
+        caption.setSpacing(3)
+        caption.addWidget(title_label)
+        caption.addWidget(unit_label)
+        caption.addStretch(1)
+        layout.addLayout(caption)
+        layout.addWidget(value)
         return metric, value
 
     def _set_engineering_visible(self, visible: bool) -> None:
@@ -1100,8 +1113,13 @@ class OperationsPanel(QWidget):
         """刷新摘要、常驻状态与默认折叠的机载工程诊断。"""
         x, y, z, task_yaw = snapshot.task_pose
         vx, vy, vz = snapshot.task_velocity_values
-        online = snapshot.onboard_available and snapshot.connected
-        task_pose_ready = online and snapshot.local_position_valid and snapshot.navigation_ready
+        online = snapshot.onboard_available and snapshot.connected and not snapshot.endpoint_conflict
+        task_pose_ready = (online and snapshot.local_position_valid and snapshot.navigation_ready
+                           and all(math.isfinite(item) for item in snapshot.task_pose))
+        for label, value in ((self.x_summary_value, x), (self.y_summary_value, y)):
+            set_text_if_changed(label, f"{value:+.2f}" if task_pose_ready else "--")
+            set_tooltip_if_changed(label, f"{snapshot.navigation_frame} 任务坐标系（米）")
+
         set_tooltip_if_changed(
             self.takeoff_altitude_input,
             f"起飞目标 Z（{snapshot.navigation_frame} 坐标系，单位：m）；最小实际上升量由机载参数决定",
@@ -1138,7 +1156,7 @@ class OperationsPanel(QWidget):
         )
         autopilot_mode = (
             snapshot.autopilot_mode
-            if snapshot.onboard_available and snapshot.autopilot_mode
+            if online and snapshot.autopilot_mode
             else "--"
         )
         self._set_status_chip(
@@ -1150,6 +1168,8 @@ class OperationsPanel(QWidget):
             snapshot,
             str(connection_mode or "none").lower(),
         )
+        if snapshot.endpoint_conflict:
+            battery_text, battery_tone = "电池 · --", "warning"
         self._set_status_chip(
             self.battery_status_chip,
             battery_text,
@@ -1160,7 +1180,7 @@ class OperationsPanel(QWidget):
         self._set_status_chip(self.battery_summary_value, battery, battery_tone)
         status_rate = snapshot.status_rate_hz
         status_rate_valid = (
-            snapshot.onboard_available
+            snapshot.onboard_available and not snapshot.endpoint_conflict
             and math.isfinite(status_rate)
             and status_rate > 0.0
         )
@@ -1238,9 +1258,8 @@ class OperationsPanel(QWidget):
         communication_cancel_pending: bool = False,
     ) -> None:
         """统一应用状态机，并让检测中的 Wi-Fi 按钮保留显式终止入口。"""
-        self.environment_card.setVisible(not (state.stop_simulation or state.disconnect_hardware))
-        self.stop_simulation_button.setVisible(state.stop_simulation)
-        self.disconnect_hardware_button.setVisible(state.disconnect_hardware)
+        self.simulation_slot.setCurrentIndex(int(state.stop_simulation))
+        self.hardware_slot.setCurrentIndex(int(state.disconnect_hardware))
         self.simulation_button.setEnabled(state.start_environment)
         self.hardware_button.setEnabled(state.start_environment)
         self.communication_test_button.setEnabled(

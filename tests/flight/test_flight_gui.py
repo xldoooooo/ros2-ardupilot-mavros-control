@@ -296,7 +296,7 @@ def test_manual_tooltips_and_detailed_increment_state() -> None:
         assert panel.lateral_increment_value.text() == "±0.20 m/s"
         assert panel.attitude_value.text() == "俯仰 -4.2° · 滚转 +7.6°"
 
-        # 五个状态块在坐标系右侧按指定顺序展示。
+        # 宽屏的五个状态块按指定顺序展示。
         status_chips = (
             panel.control_authority_chip,
             panel.autopilot_mode_chip,
@@ -318,7 +318,7 @@ def test_manual_tooltips_and_detailed_increment_state() -> None:
         # 实测量常驻顶部，指令量保留在手动操纵区。
         assert [
             label.text() for label in panel.telemetry_summary.findChildren(QLabel, "manualSummaryTitle")
-        ] == ["实际高度", "实际速度", "实际航向", "电池", "状态频率"]
+        ] == ["位置 X", "位置 Y", "高度 Z", "航向 ψ", "速度", "电池", "状态频率"]
         summary_titles = [
             label.text()
             for label in panel.manual_summary_panel.findChildren(QLabel)
@@ -492,13 +492,17 @@ def test_manual_status_chip_thresholds_and_battery_mode_format() -> None:
         assert panel._manual_status_wrapped is True
         chip_bounds = []
         for chip in chips:
-            origin = chip.mapTo(panel.manual_card, QPoint(0, 0))
-            chip_bounds.append((origin.x(), origin.x() + chip.width()))
+            bounds = chip.rect().translated(chip.mapTo(panel.manual_card, QPoint()))
+            assert panel.manual_card.rect().contains(bounds)
+            assert not any(bounds.intersects(other) for other in chip_bounds)
+            chip_bounds.append(bounds)
             assert chip.width() >= chip.sizeHint().width()
-        assert all(
-            left[1] <= right[0] for left, right in zip(chip_bounds, chip_bounds[1:])
-        )
-        assert chip_bounds[-1][1] <= panel.manual_card.width()
+        # 分数缩放下坐标选择和两组方向键同时可用，不用左右滚动切换摇杆。
+        window.resize(911, 512)
+        QTest.qWait(60)
+        assert window.workspace.pages.currentWidget().horizontalScrollBar().maximum() == 0
+        for control in (panel.coordinate_mode_combo, *panel.motion_buttons.values()):
+            assert control.visibleRegion().contains(control.rect().center())
     finally:
         _close_window(window)
 
@@ -517,6 +521,7 @@ def test_input_focus_blocks_keyboard_flight_shortcut() -> None:
         window.activateWindow()
         window.waypoints.x_input.setFocus()
         _wait_for(window.waypoints.x_input.hasFocus)
+        assert "SPACE" not in window.operations.hover_button.text()
         _application().processEvents()
         QTest.keyClick(window, Qt.Key.Key_W)
         _application().processEvents()
@@ -527,6 +532,7 @@ def test_input_focus_blocks_keyboard_flight_shortcut() -> None:
         window.setFocus()
         _wait_for(window.hasFocus)
         _application().processEvents()
+        assert "SPACE" in window.operations.hover_button.text()
         QTest.keyClick(window, Qt.Key.Key_W)
         _application().processEvents()
         assert ros.calls == [("motion", (0.0, 0.0, 0.2, 0.0))]
@@ -663,7 +669,8 @@ def test_operations_layout_and_us_mode_manual_controls() -> None:
         assert abs(wide_spacing[0] - wide_spacing[1]) < 12
         assert 20 <= narrow_spacing[2] <= 32
         assert 20 <= wide_spacing[2] <= 32
-        assert panel.hover_button.text() == "制动并悬停  SPACE"
+        assert not panel.hover_button.isEnabled()
+        assert "SPACE" not in panel.hover_button.text()
 
         # 按下时按钮和底盘偏移同步，松开后都回中。
         forward = panel.motion_buttons["forward"]
@@ -675,7 +682,7 @@ def test_operations_layout_and_us_mode_manual_controls() -> None:
         assert forward.property("manualActive") is False
         assert indicator.offset == (0.0, 0.0)
 
-        # 大数字摘要常驻，XYZ/jitter/miss 等工程信息默认折叠。
+        # 实际位姿常驻，目标位姿、jitter/miss 等工程信息默认折叠。
         assert panel.manual_summary_panel.isVisible()
         assert panel.altitude_summary_value.text() == "+0.00"
         assert panel.control_authority_chip.text() == "控制权 · 已取得"

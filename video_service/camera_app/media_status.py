@@ -10,12 +10,22 @@ from typing import Any
 from PySide6.QtCore import QEvent, QObject, QProcess, Qt, QTimer, Signal
 from PySide6.QtGui import QPainter
 from PySide6.QtWidgets import (
-    QFrame, QHBoxLayout, QLabel, QPushButton, QScrollArea, QSizePolicy,
-    QVBoxLayout, QWidget,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QScrollArea,
+    QSizePolicy,
+    QVBoxLayout,
+    QWidget,
 )
 
 from video_service.file_manager_app import (
-    MediaClient, configured_api_url, format_created_at, record_basis, state_label,
+    MediaClient,
+    configured_api_url,
+    format_created_at,
+    record_basis,
+    state_label,
 )
 
 # 状态刷新频率与文件窗口保持一致，网络工作全部在后台线程。
@@ -60,12 +70,17 @@ class ElidedLabel(QLabel):
 class GroundMediaStatus(QWidget):
     """显示地面处理流、任务录像和异常，并提供独立文件窗口入口。"""
 
-    def __init__(self, parent: QWidget | None = None, *, api_url: str | None = None) -> None:
+    files_requested = Signal(str, str)
+
+    def __init__(
+        self, parent: QWidget | None = None, *, api_url: str | None = None, embedded: bool = False,
+    ) -> None:
         """读取地面配置并启动后台只读轮询。"""
         super().__init__(parent)
         self.setObjectName("groundMediaStatus")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
+        self._embedded = embedded
         self._busy = False
         self._stopped = False
         self._aircraft_id = ""
@@ -81,26 +96,25 @@ class GroundMediaStatus(QWidget):
         self._bridge = _StatusBridge(self)
         self._bridge.done.connect(self._completed)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(10, 6, 10, 6)
-        layout.setSpacing(4)
+        layout.setContentsMargins(10, 5, 10, 5)
+        layout.setSpacing(2)
         header = QHBoxLayout()
         header.setSpacing(8)
         title = QLabel("地面媒体")
-        title.setStyleSheet("font-weight: 700; color: #245f87;")
+        title.setObjectName("cardTitle")
         header.addWidget(title)
         self.summary = ElidedLabel("正在读取后台…")
         self.summary.setObjectName("mediaSummary")
-        header.addWidget(self.summary, 1)
-        self.details_button = QPushButton("详情 ▾")
-        self.details_button.setProperty("mediaCompact", True)
+        header.addStretch(1)
+        self.details_button = QPushButton("展开详情")
         self.details_button.setCheckable(True)
         self.details_button.toggled.connect(self._toggle_details)
         header.addWidget(self.details_button)
         self.files_button = QPushButton("文件管理")
-        self.files_button.setProperty("mediaCompact", True)
         self.files_button.clicked.connect(self._open_files)
         header.addWidget(self.files_button)
         layout.addLayout(header)
+        layout.addWidget(self.summary)
         self.alert = ElidedLabel()
         self.alert.setObjectName("mediaAlert")
         self.alert.hide()
@@ -148,7 +162,7 @@ class GroundMediaStatus(QWidget):
     def _toggle_details(self, expanded: bool) -> None:
         """展开有界详情区域，收起后把空间交还预览。"""
         self.details.setVisible(expanded)
-        self.details_button.setText("收起 ▴" if expanded else "详情 ▾")
+        self.details_button.setText("收起详情" if expanded else "展开详情")
 
     def _set_error(self, text: str) -> None:
         """常驻显示一行重要异常，完整文字在提示和详情中保留。"""
@@ -244,8 +258,11 @@ class GroundMediaStatus(QWidget):
         self.files_button.setText("查看本次任务文件" if self._latest_context[1] else "文件管理")
 
     def _open_files(self) -> None:
-        """独立启动文件管理并传递可用的飞机/任务筛选。"""
+        """嵌入时传递筛选条件切页，独立运行时拉起文件管理窗口。"""
         aircraft, session = self._latest_context
+        if self._embedded:
+            self.files_requested.emit(aircraft, session)
+            return
         arguments = [str(_FILE_MANAGER_SCRIPT)]
         if aircraft:
             arguments += ["--aircraft-id", aircraft]

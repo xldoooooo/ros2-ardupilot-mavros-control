@@ -54,7 +54,7 @@ bash tests/run.sh --all
 | 专项 | 范围 |
 | --- | --- |
 | `waypoint-gui` | 航点面板编辑、预览交互、执行状态和后端按钮门控 |
-| `ground-gui` | 地面主窗口与面板、连接恢复、手动/上位机起飞门控、倒计时和独立面板启动 |
+| `ground-gui` | 地面主窗口、双入口、连接恢复、手动/上位机起飞门控、倒计时和工具页切换 |
 | `gui` | `ground-gui` 加摄像头、文件管理、Tag 修正独立窗口；保留相关模态/本机 HTTP 交互 |
 | `configuration` | Python/Shell 档案选择、设备身份与主机设置契约 |
 

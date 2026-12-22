@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 import math
-import sys
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QObject, QProcess, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QObject, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QAction,
     QCloseEvent,
@@ -97,6 +96,7 @@ from .upstream_panel import UpstreamCommunicationPanel
 from .waypoint_panel import WaypointPanel
 from .widgets import (
     ActivityBanner,
+    ElidedLabel,
     NavigationModeSwitch,
     ShadowMessageBox,
     StatusBadge,
@@ -376,12 +376,19 @@ class GroundStationWindow(QMainWindow):
         """窗口尺寸变化时保持外框覆盖完整客户区。"""
         super().resizeEvent(event)
         self._sync_window_chrome()
-        if hasattr(self, "control_badge"):
-            for badge in (self.link_badge, self.aircraft_badge, self.mode_badge, self.control_badge):
-                badge.title_label.setVisible(event.size().width() >= 1200)
-            self.operations.hover_button.setText(
-                "制动并悬停" if event.size().width() < 940 else "制动并悬停  SPACE"
-            )
+        if hasattr(self, "_shortcuts"):
+            self._sync_shortcut_focus(None, QApplication.focusWidget())
+            self._size_log()
+
+    def _remember_log_size(self, _position: int, _index: int) -> None:
+        """手动拖过分隔条后不再随主窗缩放重置阅读高度。"""
+        self._log_size_custom = True
+
+    def _size_log(self) -> None:
+        """正常高度保留约五行日志，矮屏优先留出目标、进度和控制区。"""
+        if not self._log_size_custom and not self.log_pages.isHidden():
+            height = max(100, min(192, (self.height() - 340) // 3))
+            self.main_splitter.setSizes((max(165, self.height() - 205 - height), height))
 
     def changeEvent(self, event: QEvent) -> None:  # noqa: N802 - Qt API
         """最大化状态变化后在下一事件周期刷新阴影留边。"""
@@ -458,46 +465,56 @@ class GroundStationWindow(QMainWindow):
         root.setSpacing(4)
         self.operations = OperationsPanel()
 
-        status_row = QHBoxLayout()
-        status_row.setSpacing(6)
+        # 首行是当前会话、起飞判据、飞控模式与策略。原始状态放入同一详情页。
+        session = self.operations.session_row
+        self.readiness = ElidedLabel()
+        self.readiness.setObjectName("readiness")
+        self.readiness.setMinimumWidth(148)
+        self.readiness.setFixedHeight(28)
+        session.addWidget(self.readiness, 1)
+        self.flight_mode = QLabel()
+        self.strategy_label = QLabel()
+        for label in (self.flight_mode, self.strategy_label):
+            label.setTextFormat(Qt.TextFormat.PlainText)
+            label.setObjectName("flightFact")
+            session.addWidget(label)
+        self.activity_banner = ActivityBanner()
+        self.operations.activity_row.addWidget(self.activity_banner, 1)
+        self.operations.activity_row.addWidget(self.operations.engineering_toggle)
+
+        self.navigation_switch = NavigationModeSwitch()
+        self.navigation_switch.clicked.connect(self._switch_navigation_mode)
+        self.operations.flight_card.title_row.insertWidget(0, self.navigation_switch)
         self.connection_label = QLabel("环境 · 未初始化")
         self.connection_label.setObjectName("environmentChip")
-        status_row.addWidget(self.connection_label)
         self.link_badge = StatusBadge("机载链路")
         self.aircraft_badge = StatusBadge("飞行器")
         self.mode_badge = StatusBadge("控制模式")
         self.control_badge = StatusBadge("控制健康")
-        for badge in (
-            self.link_badge,
-            self.aircraft_badge,
-            self.mode_badge,
-            self.control_badge,
-        ):
-            status_row.addWidget(badge)
-        status_row.addStretch()
-        navigation_box = QHBoxLayout()
-        navigation_box.setSpacing(1)
-        self.navigation_switch = NavigationModeSwitch()
-        self.navigation_switch.clicked.connect(self._switch_navigation_mode)
         self.navigation_label = QLabel("odom · 等待连接")
-        self.navigation_label.setContentsMargins(5, 0, 0, 0)
-        self.navigation_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        navigation_box.addWidget(self.navigation_switch)
-        navigation_box.addWidget(self.navigation_label)
-        status_row.addLayout(navigation_box)
-        status_row.addWidget(self.operations.stop_simulation_button)
-        status_row.addWidget(self.operations.disconnect_hardware_button)
-        root.addLayout(status_row)
+        details = QHBoxLayout()
+        details.setSpacing(4)
+        for field in (self.connection_label, self.link_badge, self.aircraft_badge,
+                      self.mode_badge, self.control_badge, self.navigation_label):
+            details.addWidget(field)
+        help_icon = QLabel("?")
+        help_icon.setObjectName("cardHelpIcon")
+        help_icon.setFixedSize(18, 18)
+        help_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        help_icon.setAccessibleName("环境与连接帮助")
+        help_icon.setToolTip(
+            "本地 SITL 使用自身 Home。连接实机会申请控制租约并执行原点和消息频率维护。"
+            "Wi-Fi 按钮仅检测通讯，不向飞机发送控制命令。"
+        )
+        details.insertWidget(1, help_icon)
+        details.addStretch()
+        self.operations.engineering_panel.layout().insertLayout(0, details)
         root.addWidget(self.operations)
-        self.workspace_header = QHBoxLayout()
-        self.activity_banner = ActivityBanner()
-        self.workspace_header.addWidget(self.activity_banner, 1)
-        self.workspace_header.addWidget(self.operations.engineering_toggle)
-        root.addLayout(self.workspace_header)
 
         self.main_splitter = QSplitter(Qt.Orientation.Vertical)
         self.main_splitter.setObjectName("mainVerticalSplitter")
         self.main_splitter.setChildrenCollapsible(False)
+        self.main_splitter.splitterMoved.connect(self._remember_log_size)
         self.waypoints = WaypointPanel()
         self.workspace = RouteWorkspace(self.waypoints, self.operations.manual_panel)
         self.workspace_splitter = self.workspace.splitter
@@ -509,12 +526,21 @@ class GroundStationWindow(QMainWindow):
         self.log_pages = QStackedWidget()
         self.log_pages.addWidget(self.log_panel)
         self.log_pages.addWidget(self.frame_panel)
-        self.log_pages.hide()
-        self.main_splitter.addWidget(self.workspace)
+        # 隐藏的工具不占用最小尺寸。各页只创建一次，切页保留编辑及预览。
+        self._active_page = "flight"
+        self._tool_pages: dict[str, QWidget] = {}
+        self._page_logs: dict[str, tuple[bool, int]] = {}
+        self._page_area = QWidget()
+        self._page_layout = QVBoxLayout(self._page_area)
+        self._page_layout.setContentsMargins(0, 0, 0, 0)
+        self._page_layout.addWidget(self.workspace)
+        self._page_views = {"flight": self.workspace}
+        self.main_splitter.addWidget(self._page_area)
         self.main_splitter.addWidget(self.log_pages)
         self.main_splitter.setStretchFactor(0, 1)
         self.main_splitter.setStretchFactor(1, 0)
-        self.main_splitter.setSizes((620, 220))
+        self._log_size_custom = False
+        self._size_log()
         # 小屏同时展开详情与日志时允许纵向滚动，起降及接管按钮始终在滚动区外。
         self.work_scroll = QScrollArea()
         self.work_scroll.setFrameShape(QFrame.Shape.NoFrame)
@@ -553,7 +579,7 @@ class GroundStationWindow(QMainWindow):
         self.ws_status = UpstreamStatusLabel(self._upstream)
         footer.addWidget(self.ws_status)
         root.addLayout(footer)
-        self._set_log_visible(False)
+        self._set_log_visible(True, reveal=False)
 
     def _select_log(self, page: int) -> None:
         """再次点击当前页折叠，两个视图保留各自的搜索、暂停和滚动位置。"""
@@ -564,9 +590,10 @@ class GroundStationWindow(QMainWindow):
         else:
             self._set_log_visible(visible)
 
-    def _set_log_visible(self, visible: bool) -> None:
+    def _set_log_visible(self, visible: bool, *, reveal: bool = True) -> None:
         self.log_pages.setVisible(visible)
-        if visible:
+        self._size_log()
+        if visible and reveal:
             QTimer.singleShot(0, self, self._reveal_log)
         for index, button in enumerate(self.log_buttons):
             selected = visible and self.log_pages.currentIndex() == index
@@ -603,7 +630,7 @@ class GroundStationWindow(QMainWindow):
         self.settings_menu = menu_bar.addMenu("设置")
         self.show_log_action = QAction("显示实时日志", self)
         self.show_log_action.setCheckable(True)
-        self.show_log_action.setChecked(False)
+        self.show_log_action.setChecked(True)
         self.show_log_action.toggled.connect(self._set_log_visible)
         self.settings_menu.addAction(self.show_log_action)
         reset_layout_action = QAction("恢复默认布局", self)
@@ -649,36 +676,28 @@ class GroundStationWindow(QMainWindow):
             action = QWidgetAction(self.settings_menu)
             action.setDefaultWidget(pref)
             self.settings_menu.addAction(action)
-        self.upstream_panel_button = QPushButton("上位机通讯")
-        self.upstream_panel_button.setObjectName("upstreamPanelButton")
-        self.upstream_panel_button.setProperty("compact", True)
-        self.upstream_panel_button.setToolTip(
-            "打开 WebSocket 连接、映射、原始报文与 JSON 配置面板"
-        )
-        self.upstream_panel_button.clicked.connect(self._open_upstream_panel)
-        controls_layout.addWidget(self.upstream_panel_button)
-        self.camera_panel_button = QPushButton("摄像头")
-        self.camera_panel_button.setObjectName("cameraPanelButton")
-        self.camera_panel_button.setProperty("compact", True)
-        self.camera_panel_button.setToolTip(
-            "打开独立摄像头推流、录像与截图配置面板"
-        )
-        self.camera_panel_button.clicked.connect(self._open_camera_panel)
-        controls_layout.addWidget(self.camera_panel_button)
-        self.file_manager_button = QPushButton("文件管理")
-        self.file_manager_button.setObjectName("fileManagerButton")
-        self.file_manager_button.setProperty("compact", True)
-        self.file_manager_button.setToolTip("打开独立地面媒体文件管理面板")
-        self.file_manager_button.clicked.connect(self._open_file_manager)
-        controls_layout.addWidget(self.file_manager_button)
-        self.correction_panel_button = QPushButton("标记校准")
-        self.correction_panel_button.setObjectName("correctionPanelButton")
-        self.correction_panel_button.setProperty("compact", True)
-        self.correction_panel_button.setToolTip(
-            "打开独立 AprilTag-Odin 校准、质量与数据链对照面板"
-        )
-        self.correction_panel_button.clicked.connect(self._open_correction_panel)
-        controls_layout.addWidget(self.correction_panel_button)
+        self._page_buttons = {}
+        for key, label, tooltip, callback in (
+            ("flight", "飞行控制", "返回航点、飞行预览与手动操纵", self._show_flight),
+            ("upstream", "上位机通讯", "连接、命令映射、原始报文与 JSON 配置", self._open_upstream_panel),
+            ("camera", "摄像头", "实时视频、推流、录像与抓拍", self._open_camera_panel),
+            ("files", "文件管理", "任务媒体、文件及预览", self._open_file_manager),
+            ("correction", "标记校准", "标记配置、滑窗校准与定位诊断", self._open_correction_panel),
+        ):
+            button = QPushButton(label)
+            button.setObjectName("fileManagerButton" if key == "files" else f"{key}PanelButton")
+            button.setProperty("compact", True)
+            button.setCheckable(True)
+            button.setChecked(key == "flight")
+            button.setToolTip(tooltip)
+            button.clicked.connect(callback)
+            controls_layout.addWidget(button)
+            self._page_buttons[key] = button
+        self.flight_panel_button = self._page_buttons["flight"]
+        self.upstream_panel_button = self._page_buttons["upstream"]
+        self.camera_panel_button = self._page_buttons["camera"]
+        self.file_manager_button = self._page_buttons["files"]
+        self.correction_panel_button = self._page_buttons["correction"]
         self.reboot_fcu_button = QPushButton("重启机载飞控")
         self.reboot_fcu_button.setProperty("role", "danger")
         self.reboot_fcu_button.setProperty("compact", True)
@@ -720,11 +739,13 @@ class GroundStationWindow(QMainWindow):
 
     def _reset_layout(self) -> None:
         """恢复双栏与日志区域的默认比例并确保日志可见。"""
+        self._show_flight()
         self.workspace.reset_sizes()
         self.log_pages.setCurrentIndex(0)
         self.show_log_action.setChecked(True)
         self._set_log_visible(True)
-        self.main_splitter.setSizes((620, 220))
+        self._log_size_custom = False
+        self._size_log()
 
     def _show_shortcut_help(self) -> None:
         """显示飞行键位及输入焦点安全规则。"""
@@ -769,112 +790,101 @@ class GroundStationWindow(QMainWindow):
         """显示只有确认按钮的统一提示子窗口。"""
         self._message_box(title, message, icon).exec()
 
+    def _create_tool(self, key: str) -> QWidget:
+        """按需导入与建页。未打开工具时不创建相机、媒体或校准客户端。"""
+        if key == "upstream":
+            self._upstream_panel = UpstreamCommunicationPanel(self._upstream, embedded=True)
+            return self._upstream_panel
+        if key == "camera":
+            from video_service.camera_app.panel import CameraPanelWindow
+
+            panel = CameraPanelWindow(parent=self, embedded=True)
+            panel.files_requested.connect(self._show_media_session)
+            return panel
+        if key == "files":
+            from video_service.file_manager_app import FileManagerWindow
+
+            return FileManagerWindow(parent=self, embedded=True)
+        if key == "correction":
+            from correction_service.correction_panel import CorrectionPanelWindow
+
+            return CorrectionPanelWindow(parent=self, embedded=True)
+        raise ValueError(f"未知页面 {key}")
+
+    def _show_page(self, key: str) -> None:
+        """仅替换工作区，保持位姿、接管、降落和后台刷新常驻。"""
+        if key not in self._page_views:
+            try:
+                page = self._create_tool(key)
+            except Exception as exc:
+                message = f"{self._page_buttons[key].text()}暂不可用：{exc}"
+                self._events.error("ui", message)
+                self.activity_banner.set_message(message, LogLevel.ERROR)
+                self._page_buttons[key].setChecked(False)
+                return
+            self._tool_pages[key] = page
+            view = QScrollArea()
+            view.setFrameShape(QFrame.Shape.NoFrame)
+            view.setWidgetResizable(True)
+            view.setWidget(page)
+            self._page_views[key] = view
+            self._page_layout.addWidget(view)
+        self._page_buttons[key].setChecked(True)
+        previous = self._active_page
+        if key == previous:
+            return
+        self._page_logs[previous] = (self.show_log_action.isChecked(), self.log_pages.currentIndex())
+        self._active_page = key
+        self._page_buttons[previous].setChecked(False)
+        self._page_views[previous].hide()
+        self._page_views[key].show()
+        # 通讯页的原始帧可与底部事件日志对照，避免两处同时显示同一批报文。
+        default_logs = (key == "upstream" and self.height() >= 700, 0)
+        visible, index = self._page_logs.get(key, default_logs)
+        self.log_pages.setCurrentIndex(index)
+        if visible != self.show_log_action.isChecked():
+            self.show_log_action.setChecked(visible)
+        else:
+            self._set_log_visible(visible, reveal=False)
+        self.work_scroll.verticalScrollBar().setValue(0)
+        self._sync_shortcut_focus(None, QApplication.focusWidget())
+
+    def _show_flight(self) -> None:
+        self._show_page("flight")
+
     def _open_camera_panel(self) -> None:
-        """分离启动独立摄像头面板，不纳入ROS或仿真进程清理链。"""
-        panel_script = PROJECT_ROOT / "video_service" / "camera_panel.py"
-        if not panel_script.is_file():
-            message = f"未找到摄像头配置面板：{panel_script}"
-            self._events.error("camera", message)
-            self._show_notice("无法打开摄像头面板", message, QMessageBox.Icon.Warning)
-            return
-        try:
-            started, process_id = QProcess.startDetached(
-                sys.executable,
-                [str(panel_script)],
-                str(panel_script.parent),
-            )
-        except Exception as exc:
-            started, process_id = False, 0
-            self._events.error("camera", f"摄像头面板启动异常：{exc}")
-        if started:
-            self._events.info(
-                "camera", f"已启动独立摄像头配置面板（PID={process_id}）"
-            )
-            self.activity_banner.set_message(
-                "已打开独立摄像头配置面板。", LogLevel.INFO
-            )
-            return
-        message = "摄像头配置面板启动失败，请检查项目Python和PySide6环境。"
-        self._events.error("camera", message)
-        self._show_notice("无法打开摄像头面板", message, QMessageBox.Icon.Warning)
+        self._show_page("camera")
 
     def _open_file_manager(self) -> None:
-        """分离启动文件管理，关闭地面站不终止媒体后台。"""
-        panel_script = PROJECT_ROOT / "video_service" / "file_manager.py"
-        try:
-            started, process_id = QProcess.startDetached(
-                sys.executable, [str(panel_script)], str(panel_script.parent)
-            )
-        except Exception as exc:
-            started, process_id = False, 0
-            self._events.error("media", f"文件管理面板启动异常：{exc}")
-        if started:
-            self._events.info("media", f"已启动独立文件管理面板（PID={process_id}）")
-            self.activity_banner.set_message("已打开独立文件管理面板。", LogLevel.INFO)
-        else:
-            self._show_notice(
-                "无法打开文件管理", "文件管理面板启动失败，请检查项目Python和PySide6环境。",
-                QMessageBox.Icon.Warning,
-            )
+        self._show_page("files")
+
+    def _show_media_session(self, aircraft_id: str, session_id: str) -> None:
+        """从媒体状态跳到对应任务，不覆盖用户直接切回文件页时的筛选。"""
+        self._open_file_manager()
+        if self._active_page == "files":
+            self._tool_pages["files"].set_context(aircraft_id, session_id)
 
     def _open_correction_panel(self) -> None:
-        """分离启动修正面板，不把相机任务或 extnav 修正纳入 GUI 清理链。"""
-        # TODO(map-tag): Keep Tag-Odin correction unavailable in map mode.
+        """map 重定位期间不允许从工具导航绕开原有校准限制。"""
         if self._ros.snapshot().navigation_frame != "odom" or self._navigation_switch_target:
+            self.correction_panel_button.setChecked(False)
             message = "map 重定位模式暂不支持 Odin-Tag 修正"
             self._events.warn("navigation", message)
             self.activity_banner.set_message(message, LogLevel.WARN)
             return
-        panel_script = PROJECT_ROOT / "correction_service" / "correction_panel.py"
-        if not panel_script.is_file():
-            message = f"未找到 标记校准面板：{panel_script}"
-            self._events.error("correction", message)
-            self._show_notice("无法打开修正面板", message, QMessageBox.Icon.Warning)
-            return
-        try:
-            started, process_id = QProcess.startDetached(
-                sys.executable,
-                [str(panel_script)],
-                str(panel_script.parent),
-            )
-        except Exception as exc:
-            started, process_id = False, 0
-            self._events.error("correction", f"修正面板启动异常：{exc}")
-        if started:
-            self._events.info(
-                "correction", f"已启动独立标记校准面板（PID={process_id}）"
-            )
-            self.activity_banner.set_message(
-                "已打开独立标记校准面板。", LogLevel.INFO
-            )
-            return
-        message = "标记校准面板启动失败，请检查接口构建和 PySide6 环境。"
-        self._events.error("correction", message)
-        self._show_notice("无法打开修正面板", message, QMessageBox.Icon.Warning)
+        self._show_page("correction")
 
     def _open_upstream_panel(self) -> None:
-        """打开或复用独立上位机通讯面板，关闭面板不改变连接。"""
-        if self._upstream_panel is None:
-            # 面板必须是无 transient parent 的独立顶层窗口，否则窗口管理器会
-            # 强制其压在主窗口上方，并可能忽略标题栏最小化操作。
-            self._upstream_panel = UpstreamCommunicationPanel(self._upstream)
-        if self._upstream_panel.isMinimized():
-            self._upstream_panel.showNormal()
-        else:
-            self._upstream_panel.show()
-        self._upstream_panel.raise_()
-        self._upstream_panel.activateWindow()
-        self._events.info("upstream", "已打开独立上位机通讯面板")
-        self.activity_banner.set_message(
-            "已打开独立上位机通讯面板。", LogLevel.INFO
-        )
+        self._show_page("upstream")
 
-    def _dispose_upstream_panel(self) -> None:
-        """随主窗口退出销毁独立面板，避免其继续维持 Qt 事件循环。"""
-        if self._upstream_panel is None:
-            return
-        self._upstream_panel.close()
-        self._upstream_panel.deleteLater()
+    def _dispose_tools(self) -> None:
+        """只释放本窗口创建的客户端，不停止设备服务或取消独立任务。"""
+        for key, page in self._tool_pages.items():
+            try:
+                page.close()
+            except Exception as exc:
+                self._events.warn("ui", f"关闭{self._page_buttons[key].text()}失败：{exc}")
+        self._tool_pages.clear()
         self._upstream_panel = None
 
     def _connect_signals(self) -> None:
@@ -936,12 +946,20 @@ class GroundStationWindow(QMainWindow):
         hover_shortcut.activated.connect(self._shortcut_hover)
         self._shortcuts.append(hover_shortcut)
         QApplication.instance().focusChanged.connect(self._sync_shortcut_focus)
+        self._sync_shortcut_focus(None, QApplication.focusWidget())
 
     def _sync_shortcut_focus(self, _old, focus) -> None:
         """将空格等按键交还表格、搜索框或独立窗口；各命令入口仍复核可用性。"""
-        enabled = focus is not None and focus.window() is self and not self._focus_is_input()
+        enabled = (
+            self._active_page == "flight" and focus is not None and focus.window() is self
+            and not self._focus_is_input()
+        )
         for shortcut in self._shortcuts:
-            shortcut.setEnabled(enabled)
+            if shortcut.isEnabled() != enabled:
+                shortcut.setEnabled(enabled)
+        hover = self.operations.hover_button
+        show_key = enabled and hover.isEnabled() and self.width() >= 1000
+        set_text_if_changed(hover, "制动并悬停  SPACE" if show_key else "制动并悬停")
         set_text_if_changed(
             self.operations.keyboard_hint,
             "键盘快捷键已启用" if enabled else "点击卡片空白处使用快捷键",
@@ -1334,6 +1352,7 @@ class GroundStationWindow(QMainWindow):
         # 上位机仿真沿用避障转直线的约定，显式选择的巡线仍须校验并锁定。
         if (self._connection_mode == "simulation"
                 and command.action is UpstreamAction.EXECUTE_WAYPOINTS
+                and not self._inspection_active()
                 and self.waypoints.selected_strategy().requires_avoidance):
             self.waypoints.strategy_combo.setCurrentIndex(0)
         # 使用与按钮相同的最新门控；不活动时绝不猜测仿真或实机目标。
@@ -1350,6 +1369,9 @@ class GroundStationWindow(QMainWindow):
             return
 
         if command.action is UpstreamAction.STAGE_WAYPOINTS:
+            if self._inspection_active():
+                self._reject_upstream_command(command, "03 巡检未结束，已保留本轮航线及照片映射，请结束后重发 02")
+                return
             if not self._availability.waypoint_edit:
                 self._reject_upstream_command(
                     command, "当前任务状态不允许替换航点列表"
@@ -1451,6 +1473,10 @@ class GroundStationWindow(QMainWindow):
         )
         self.activity_banner.set_message(message, LogLevel.WARN)
 
+    def _inspection_active(self) -> bool:
+        """从接受 03 起绑定本轮执行副本，包括等待起飞回执的阶段。"""
+        return self._upstream_sequence is not None and self._upstream_sequence.kind == "inspection"
+
     def _start_inspection_sequence(
         self, command: UpstreamCommand, snapshot: VehicleSnapshot
     ) -> None:
@@ -1510,6 +1536,10 @@ class GroundStationWindow(QMainWindow):
             self._upstream_photo_nos = route.photo_nos
             self._events.info("upstream", f"命令 03 使用 {route.name}，共 {len(values)} 点")
         self._upstream_sequence = sequence
+        # 确认框的嵌套事件循环前冻结编辑，不提前驱动组合阶段。
+        self._availability = replace(self._availability, waypoint_edit=False, waypoint_configuration=False)
+        self.waypoints.apply_availability(self._availability, inspection_locked=True)
+        self._last_availability_render_key = None
         try:
             self._upstream.block_standby()
         except Exception as exc:
@@ -1520,6 +1550,7 @@ class GroundStationWindow(QMainWindow):
             return
         if ticket is None:
             self._abort_upstream_sequence("起飞操作已取消或未进入发送队列")
+            self._refresh()
             return
         sequence.ticket = ticket
         self._events.info(
@@ -1702,6 +1733,8 @@ class GroundStationWindow(QMainWindow):
             self.waypoints.replace_waypoints(
                 sequence.waypoints, "上位机返航组合"
             )
+            # 替换列表会清除之前的进度，重新关联这次实际提交的返航请求。
+            self.waypoints.queue_progress(ticket, len(sequence.waypoints))
             self._upstream_point_indexes = (1,)
             self._upstream_photo_nos = ()
         self._events.info(
@@ -2005,8 +2038,10 @@ class GroundStationWindow(QMainWindow):
         # TODO(map-tag): Odin-Tag correction is not supported in map navigation.
         tag_supported = snapshot.navigation_frame == "odom" and not self._navigation_switch_target
         self.correction_panel_button.setEnabled(tag_supported)
+        if not tag_supported and self._active_page == "correction":
+            self._show_flight()
         set_tooltip_if_changed(self.correction_panel_button,
-            "打开独立 AprilTag-Odin 校准、质量与数据链对照面板" if tag_supported
+            "查看 AprilTag-Odin 校准、质量与数据链对照面板" if tag_supported
             else "map 重定位模式暂不支持 Odin-Tag 修正"
         )
         notice = (snapshot.navigation_frame, snapshot.navigation_ready, snapshot.navigation_detail)
@@ -2182,7 +2217,7 @@ class GroundStationWindow(QMainWindow):
             if allow_running_override
             else self._availability.waypoint_send
         )
-        if not values or not permitted:
+        if not values or not permitted or (self._inspection_active() and not upstream):
             return None
         selected = (
             strategy
@@ -2298,10 +2333,9 @@ class GroundStationWindow(QMainWindow):
         self._waypoint_running = True
         self._pending_commands.add("waypoints")
         # 新任务先清掉上一任务进度；同一任务后续 RUNNING 回报不会重置。
-        self.waypoints.reset_progress()
-        self.waypoints.set_result("航点已排队，等待机载服务接收…", running=True)
+        self.waypoints.queue_progress(ticket, len(values))
         self.activity_banner.set_message(
-            "航点已排队，等待机载服务接收…", LogLevel.INFO, state="busy"
+            self.waypoints.QUEUE_MESSAGE, LogLevel.INFO, state="busy"
         )
         self._active_waypoint_ticket = ticket
         if refresh_after_queue:
@@ -2311,12 +2345,12 @@ class GroundStationWindow(QMainWindow):
     def _confirm_clear_waypoints(self) -> None:
         """避免误触清空尚未上传的任务编辑结果。"""
         count = len(self.waypoints.waypoints)
-        if not count:
+        if not count or not self._availability.waypoint_edit:
             return
         if self._confirm_action(
             "清空航点",
             f"确认删除本地列表中的 {count} 个航点吗？该操作不会取消机载任务。",
-        ):
+        ) and self._availability.waypoint_edit:
             self.waypoints.clear_waypoints()
             self._refresh()
 
@@ -2505,9 +2539,14 @@ class GroundStationWindow(QMainWindow):
         self._update_status_badges(snapshot)
         self.operations.update_snapshot(snapshot, self._connection_mode)
         self.waypoints.update_current_pose(snapshot)
-        self.waypoints.update_progress(snapshot)
         self._consume_video_results()
         self._consume_results()
+        self.waypoints.update_progress(snapshot)
+        if (self._waypoint_running and self.waypoints.matches_task(snapshot)
+                and self.activity_banner.message_label.text() == self.waypoints.QUEUE_MESSAGE):
+            self.activity_banner.set_message(
+                f"机载已接收航线 · {snapshot.waypoint_count} 个航点", LogLevel.INFO, state="success"
+            )
 
         cleanup_active = (
             self._cleanup_thread is not None and self._cleanup_thread.is_alive()
@@ -2536,6 +2575,11 @@ class GroundStationWindow(QMainWindow):
             flight_sequence_active=self._upstream_sequence is not None,
             selected_strategy=self.waypoints.selected_strategy(),
         )
+        if self._inspection_active():
+            # 仅锁定编辑和手动提交，组合序列仍使用原有 waypoint_send 判据。
+            self._availability = replace(
+                self._availability, waypoint_edit=False, waypoint_configuration=False
+            )
         voltage_reason = takeoff_voltage_reason(snapshot, self._connection_mode)
         if voltage_reason and not self._low_voltage_takeoff_blocked:
             self._events.warn("takeoff", voltage_reason)
@@ -2543,6 +2587,7 @@ class GroundStationWindow(QMainWindow):
         self._low_voltage_takeoff_blocked = bool(voltage_reason)
         render_key = (
             self._availability,
+            self._inspection_active(),
             self._shutting_down,
             self._communication_busy,
             self._communication_cancel_pending,
@@ -2560,7 +2605,7 @@ class GroundStationWindow(QMainWindow):
                 self._availability.reboot_fcu and not self._pending_commands
             )
             self.exit_button.setEnabled(not self._shutting_down)
-            self.waypoints.apply_availability(self._availability)
+            self.waypoints.apply_availability(self._availability, inspection_locked=self._inspection_active())
             if cleanup_active:
                 self.operations.stop_simulation_button.setEnabled(False)
                 self.operations.disconnect_hardware_button.setEnabled(False)
@@ -2574,6 +2619,8 @@ class GroundStationWindow(QMainWindow):
                 self.operations.land_button.setToolTip("请求 LAND，待回执时仍可重发")
             self._last_availability_render_key = render_key
 
+        self._refresh_flight_header(snapshot)
+        self._sync_shortcut_focus(None, QApplication.focusWidget())
         self._refresh_navigation(snapshot)
         self._refresh_avoidance_backend(snapshot)
         self._drive_upstream_sequence(snapshot)
@@ -2637,7 +2684,6 @@ class GroundStationWindow(QMainWindow):
             )
             stale_waypoint_result = (
                 result.command == "waypoints"
-                and self._active_waypoint_ticket is not None
                 and result.ticket != self._active_waypoint_ticket
             )
             if result.final and not stale_waypoint_result:
@@ -2671,6 +2717,8 @@ class GroundStationWindow(QMainWindow):
                         self.waypoints.complete_progress(
                             result.waypoint_index, result.waypoint_count
                         )
+                    elif not result.success:
+                        self.waypoints.fail_progress(result.message)
                 self.waypoints.set_result(result.message, running=running)
 
     def _consume_video_results(self) -> None:
@@ -2701,6 +2749,52 @@ class GroundStationWindow(QMainWindow):
                 observe_capture(event)
             except Exception as exc:
                 self._events.warn("upstream", f"截图结果投影异常：{exc}")
+
+    def _refresh_flight_header(self, snapshot: VehicleSnapshot) -> None:
+        """读取已应用的起飞按钮状态，补齐忙碌、武装和待回执等具体原因。"""
+        ready = self.operations.takeoff_button.isEnabled()
+        reason = self._availability.flight_reason
+        if ready:
+            text, tone = "可起飞", "good"
+        elif snapshot.endpoint_conflict:
+            text, tone = "不可起飞 · 发布者冲突", "bad"
+        elif self._shutting_down:
+            text, tone = "正在退出", "neutral"
+        elif not self._environment_active and not self._workflow_busy:
+            text, tone = "未连接 · 暂不可起飞", "neutral"
+        elif not snapshot.onboard_available or not snapshot.connected or not snapshot.control_authority:
+            text, tone = f"不可起飞 · {reason}", "warn"
+        elif snapshot.vehicle_abnormal or snapshot.active_mode is FlightMode.FAILSAFE:
+            text = snapshot.vehicle_abnormal_reason or snapshot.failsafe_reason or "飞行器异常"
+            tone = "bad"
+        elif "takeoff" in self._pending_commands:
+            text, tone = "等待起飞回执", "warn"
+        elif snapshot.armed:
+            text = f"已武装 · {snapshot.active_mode.value}"
+            tone = "active"
+        elif snapshot.reboot_in_progress:
+            text, tone = "飞控重启中", "warn"
+        elif snapshot.active_mode is not FlightMode.IDLE:
+            text, tone = f"未待机 · {snapshot.active_mode.value}", "warn"
+        else:
+            text, tone = f"不可起飞 · {reason}", "warn"
+        set_text_if_changed(self.readiness, text)
+        if self.readiness.property("tone") != tone:
+            self.readiness.setProperty("tone", tone)
+            repolish(self.readiness)
+        set_tooltip_if_changed(self.readiness, text if text == reason else f"{text}\n{reason}")
+        mode = snapshot.autopilot_mode if (
+            snapshot.onboard_available and snapshot.connected and not snapshot.endpoint_conflict
+        ) else ""
+        set_text_if_changed(self.flight_mode, f"飞控模式  {mode or '—'}")
+        if snapshot.armed and (not snapshot.onboard_available or snapshot.endpoint_conflict):
+            strategy = "—"
+        elif snapshot.armed:
+            strategy = (WaypointFlightStrategy(snapshot.flight_strategy).label
+                        if snapshot.flight_strategy in tuple(WaypointFlightStrategy) else "未知")
+        else:
+            strategy = self.waypoints.selected_strategy().label
+        set_text_if_changed(self.strategy_label, f"飞行策略  {strategy}")
 
     def _update_status_badges(self, snapshot: VehicleSnapshot) -> None:
         """把权威快照压缩成四个可快速扫描的状态卡。"""
@@ -2822,7 +2916,7 @@ class GroundStationWindow(QMainWindow):
     def _shortcut_motion(self, name: str) -> None:
         """仅在非输入焦点且对应按钮可用时触发统一摇杆入口。"""
         if (
-            self._focus_is_input()
+            self._active_page != "flight" or self._focus_is_input()
             or not self.operations.motion_buttons[name].isEnabled()
         ):
             return
@@ -2830,7 +2924,7 @@ class GroundStationWindow(QMainWindow):
 
     def _shortcut_hover(self) -> None:
         """Space 只在非输入焦点且悬停可用时生效。"""
-        if self._focus_is_input() or not self.operations.hover_button.isEnabled():
+        if self._active_page != "flight" or self._focus_is_input() or not self.operations.hover_button.isEnabled():
             return
         self._hover()
 
@@ -2867,7 +2961,7 @@ class GroundStationWindow(QMainWindow):
         )
         dialog.button(QMessageBox.StandardButton.Cancel).setText("取消")
         dialog.setInformativeText(
-            f"上位机命令将在 {self._UPSTREAM_COUNTDOWN_SECONDS} 秒后自动执行，可点击取消。"
+            f"上位机命令将在 {self._UPSTREAM_COUNTDOWN_SECONDS} 秒后自动执行。人工接管请先取消倒计时。"
         )
         countdown_label = dialog.findChild(QLabel, "qt_msgbox_informativelabel")
         deadline = time.monotonic() + self._UPSTREAM_COUNTDOWN_SECONDS
@@ -2886,7 +2980,7 @@ class GroundStationWindow(QMainWindow):
                 return
             remaining = max(0, math.ceil(deadline - time.monotonic()))
             # 直接更新 QLabel，避免 QMessageBox 重建网格覆盖自绘标题栏。
-            countdown_label.setText(f"上位机命令将在 {remaining} 秒后自动执行，可点击取消。")
+            countdown_label.setText(f"上位机命令将在 {remaining} 秒后自动执行。人工接管请先取消倒计时。")
             if remaining == 0:
                 # 只有定时器返回 Yes；界面上不提供确认按钮。
                 dialog.done(QMessageBox.StandardButton.Yes)
@@ -2909,7 +3003,7 @@ class GroundStationWindow(QMainWindow):
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802 - Qt API
         """任何主动退出都先二次确认，再后台清理环境并停止 ROS。"""
         if self._allow_close:
-            self._dispose_upstream_panel()
+            self._dispose_tools()
             event.accept()
             return
         if self._shutting_down:
@@ -2952,6 +3046,9 @@ class GroundStationWindow(QMainWindow):
             return
         self._shutting_down = True
         self.preview.shutdown()
+        self._page_area.setEnabled(False)
+        for button in self._page_buttons.values():
+            button.setEnabled(False)
         self._events.warn(source, message)
         self.activity_banner.set_message(
             "正在安全退出：释放租约、清理本地仿真并停止 ROS…",
@@ -2991,6 +3088,7 @@ class GroundStationWindow(QMainWindow):
 
     def finalize_process_exit(self) -> CleanupReport:
         """Qt 事件循环返回前的同步兜底；正常退出时直接复用已有结果。"""
+        self._dispose_tools()
         if not self._shutting_down:
             self.preview.shutdown()
             self._shutting_down = True

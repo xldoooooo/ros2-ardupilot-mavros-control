@@ -132,6 +132,9 @@ def main() -> None:
     # 在导入界面之前确定版本。分离启动的相机、文件和校准进程继承本次选择。
     ui, qt_arguments = _select_ui(sys.argv[1:])
     os.environ[UI_ENV] = ui
+    if ui == "v5":
+        # 内嵌校准页与独立脚本加载同一份源码，避免误用旧 ROS overlay 中的面板。
+        sys.path.insert(0, str(Path(__file__).resolve().parent / "correction_service"))
     from ground_station_core.qt_ui import GroundStationWindow, active_theme
 
     application = QApplication([sys.argv[0], *qt_arguments])

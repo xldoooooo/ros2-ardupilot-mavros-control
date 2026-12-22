@@ -21,6 +21,7 @@ from PySide6.QtGui import QColor, QPalette, QWheelEvent
 from PySide6.QtMultimedia import QMediaPlayer
 from PySide6.QtWidgets import QApplication, QLabel
 
+from tests.support.panel_clients import _FakeOnboardVideoClient
 from camera_app import config as config_module
 from camera_app import controller as controller_module
 from camera_app.config import (
@@ -100,42 +101,6 @@ def test_ground_camera_settings_default_to_project(monkeypatch) -> None:
 def _application() -> QApplication:
     """复用 Qt 全局应用实例。"""
     return QApplication.instance() or QApplication([])
-
-
-class _FakeOnboardVideoClient:
-    """不创建 DDS participant 的三模式面板测试替身。"""
-
-    def __init__(self) -> None:
-        self.started = 0
-        self.closed = 0
-        self.state_requests: list[bool] = []
-        self.snapshot_requests = 0
-        self.current_status: dict[str, object] = {
-            "interface_version": "3.2",
-            "service_available": True,
-            "running": True,
-            "state": "running",
-            "rtsp_url": "rtsp://aircraft.test:8554/camera",
-        }
-
-    def start(self) -> None:
-        self.started += 1
-
-    def close(self) -> None:
-        self.closed += 1
-
-    def status(self) -> dict[str, object]:
-        return dict(self.current_status)
-
-    def request_state(self, enabled: bool, callback=None) -> None:
-        self.state_requests.append(enabled)
-        if callback is not None:
-            callback({"accepted": True}, "")
-
-    def request_snapshot(self, callback=None) -> None:
-        self.snapshot_requests += 1
-        if callback is not None:
-            callback({"published": True}, "")
 
 
 def test_panel_desktop_name_is_ascii() -> None:
@@ -1300,3 +1265,40 @@ def test_panel_preserves_draft_and_separates_viewer_from_device_status(tmp_path:
         assert not window._request_in_flight
     finally:
         window.close()
+
+
+def test_incompatible_onboard_blocks_device_until_recovery_not_player() -> None:
+    """明确的接口不兼容禁止设备命令，播放、复制和恢复路径独立。"""
+    _application()
+    onboard = _FakeOnboardVideoClient()
+    onboard.current_status["interface_version"] = "2.0"
+    window = CameraPanelWindow(onboard_client=onboard, auto_bootstrap=False)
+    try:
+        window.source_combo.setCurrentIndex(window.source_combo.findData(SourceMode.ONBOARD.value))
+        assert "不兼容" in window.source_status_label.text()
+        for button in (window.start_button, window.stop_button, window.snapshot_button):
+            assert not button.isEnabled()
+            button.click()
+        window._request_onboard_state(True)
+        window._save_snapshot()
+        assert not onboard.state_requests and not onboard.snapshot_requests
+        assert window.play_pause_button.isEnabled() and window.copy_url_button.isEnabled()
+        assert window.rtsp_url_input.isEnabled()
+        onboard.current_status["interface_version"] = "3.2"
+        window._poll_onboard_status()
+        assert window.start_button.isEnabled() and window.stop_button.isEnabled()
+        assert window.snapshot_button.isEnabled()
+    finally:
+        window.close()
+
+
+def test_closed_panel_ignores_late_bootstrap_error(monkeypatch) -> None:
+    """退出后抵达的后台连接失败不能再拉起本机服务。"""
+    _application()
+    window = CameraPanelWindow(auto_bootstrap=False)
+    launches = []
+    monkeypatch.setattr(window, "_launch_service", lambda: launches.append(True))
+    window.close()
+    window._on_request_completed("bootstrap-status", {}, "offline")
+    assert not launches
+    assert window.ground_media_status._stopped

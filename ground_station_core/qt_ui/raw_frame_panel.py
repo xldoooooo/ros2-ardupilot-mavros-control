@@ -13,9 +13,9 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QFrame,
-    QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMenu,
     QSizePolicy,
     QVBoxLayout,
 )
@@ -24,8 +24,8 @@ from ..upstream.journal import RawFrameJournal
 from ..upstream.models import RawFrame
 from ..upstream.protocol import STATUS_LABELS
 from ..upstream.service import UpstreamCommunicationService
-from .journal_view import JournalView, compact_button, text_style
-from .theme import COLORS
+from .journal_view import JournalBar, JournalView, compact_button, text_style
+from .theme import COLORS, CONTROL_HEIGHT
 from .widgets import set_text_if_changed, set_tooltip_if_changed
 
 # 保留原文档容量。每帧占一个块，多行原文也只计一次。
@@ -140,6 +140,7 @@ class RawFramePanel(QFrame):
     def __init__(self, journal: RawFrameJournal, *, auto_poll: bool = True) -> None:
         super().__init__()
         self.setObjectName("card")
+        self.setMinimumHeight(100)
         self._journal = journal
         self._auto_poll = auto_poll
         self._last_sequence = _signals_for(journal).cleared_at
@@ -156,14 +157,15 @@ class RawFramePanel(QFrame):
         self._timestamp = text_style(COLORS["muted"])
         self._directions = {
             "RX": text_style(COLORS["success"], bold=True, background=COLORS["success_soft"]),
-            "TX": text_style(COLORS["accent"], bold=True, background="#e8f3fa"),
+            "TX": text_style(COLORS["accent"], bold=True, background=COLORS["accent_soft"]),
         }
         self._title = text_style(COLORS["text"], bold=True)
         self._message = text_style(COLORS["text"])
         root = QVBoxLayout(self)
-        root.setContentsMargins(9, 6, 9, 6)
-        root.setSpacing(4)
-        tools = QHBoxLayout()
+        root.setContentsMargins(8, 4, 8, 4)
+        root.setSpacing(3)
+        self.bar = JournalBar()
+        tools = self.bar.filters
         self.direction = QComboBox()
         self.direction.setAccessibleName("报文方向")
         self.direction.addItem("全部方向", "")
@@ -194,17 +196,23 @@ class RawFramePanel(QFrame):
         for widget in (self.direction, self.field, self.filter_input, self.raw_search_input,
                        self.raw_search_button, self.pause_button):
             tools.addWidget(widget)
-        root.addLayout(tools)
+        root.addWidget(self.bar)
         self.records = JournalView("upstreamRawFrameLog", _DISPLAY_LIMIT)
         self.raw_log = self.records.viewer
+        self.raw_log.setPlaceholderText("当前视图暂无 WebSocket 报文")
         root.addWidget(self.records, 1)
-        footer = QHBoxLayout()
+        footer = self.bar.actions
         self.counter = QLabel()
         self.counter.setToolTip("ACK 只表示确认收到。实际执行、拒绝与可靠终态请查看事件日志。")
         footer.addWidget(self.counter)
+        self.compact_count = QLabel()
+        footer.addWidget(self.compact_count)
         footer.addStretch(1)
-        self.auto_scroll = QCheckBox("自动滚动")
+        self.auto_scroll = QCheckBox("跟随")
+        self.auto_scroll.setFixedHeight(CONTROL_HEIGHT)
+        self.auto_scroll.setAccessibleName("自动滚动")
         self.auto_scroll.setChecked(True)
+        self.auto_scroll.setToolTip("选中或展开原文时暂缓跟随，按 Esc 取消选择")
         footer.addWidget(self.auto_scroll)
         self.clear_display = compact_button("清空显示")
         self.clear_display.setToolTip("仅清空本视图，保留另一个窗口和共享缓冲")
@@ -215,9 +223,22 @@ class RawFramePanel(QFrame):
         self.clear_raw_button.clicked.connect(self._clear_raw_frames)
         footer.addWidget(self.clear_display)
         footer.addWidget(self.clear_raw_button)
+        self.clear_menu_button = compact_button("清空")
+        menu = QMenu(self.clear_menu_button)
+        menu.addAction("清空本页显示", self.clear_display.click)
+        menu.addAction("清空共享报文", self.clear_raw_button.click)
+        self.clear_menu_button.setMenu(menu)
+        footer.addWidget(self.clear_menu_button)
         footer.addWidget(self.records.original_button)
-        root.addLayout(footer)
+        self.bar.set_alternates(
+            (self.counter, self.clear_display, self.clear_raw_button),
+            (self.compact_count, self.clear_menu_button),
+        )
         self._update_count()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self.bar.set_panel_height(self.height())
 
     def _find_next(self) -> None:
         """查找选择中的视图，末尾回绕。"""
@@ -305,7 +326,7 @@ class RawFramePanel(QFrame):
                         timestamp = frame.timestamp.strftime("%H:%M:%S.%f")[:-3]
                         cursor.insertText(timestamp + "\t", self._timestamp)
                         cursor.insertText(f"  {frame.direction}  ", self._directions.get(frame.direction, self._title))
-                        cursor.insertText(f"   {self.records.display_text(title)}    ", self._title)
+                        cursor.insertText(f"\t{self.records.display_text(title)}\t", self._title)
                         cursor.insertText(self.records.display_text(frame.payload), self._message)
                 if time.perf_counter() - started >= _RENDER_BUDGET_SECONDS:
                     break
@@ -325,6 +346,14 @@ class RawFramePanel(QFrame):
         else:
             text += " · ACK 仅确认收到"
         set_text_if_changed(self.counter, text)
+        if self._missing:
+            brief = f"缺失 {self._missing} 帧"
+        elif self._paused is not None:
+            brief = f"未读 {unread}"
+        else:
+            brief = f"{count} 帧"
+        set_text_if_changed(self.compact_count, brief)
+        set_tooltip_if_changed(self.compact_count, f"{text}\n{self.counter.toolTip()}")
 
     def showEvent(self, event) -> None:
         super().showEvent(event)

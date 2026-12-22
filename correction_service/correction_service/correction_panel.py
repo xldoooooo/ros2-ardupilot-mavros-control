@@ -1,11 +1,11 @@
-"""独立标记校准面板：Tag 配置、滑窗操作、位姿对照与折叠诊断。"""
+"""标记校准工作区：Tag 草稿、手动采样、修正对照与服务诊断。"""
 
 from __future__ import annotations
 
 from typing import Any
 
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
-from PySide6.QtGui import QResizeEvent, QWheelEvent
+from PySide6.QtGui import QHideEvent, QResizeEvent, QShowEvent, QWheelEvent
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -27,7 +27,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ground_station_core.qt_ui.theme import STYLE_SHEET
+from ground_station_core.qt_ui.theme import COLORS, CONTROL_RADIUS, STYLE_SHEET
 from ground_station_core.qt_ui.window_chrome import ShadowWindowChromeMixin
 
 from .ros_client import CorrectionPanelClient
@@ -43,30 +43,23 @@ OPERATION_NEXT = 2
 # 窄屏使用纵向状态组及可换行位姿详情。
 COMPACT_LAYOUT_WIDTH_PX = 820
 # 两个编辑区域均保留完整输入宽度后，再切为左右并排。
-SIDE_BY_SIDE_WIDTH_PX = 1100
-# 复用主GUI主题，仅补充独立校准面板的布局与状态层级。
-PANEL_STYLE_SHEET = STYLE_SHEET + """
-QWidget#correctionPanelRoot, QWidget#correctionBody { background: #f2f6fa; }
-QFrame#correctionSection {
-    background: white; border: 1px solid #cfdeea; border-radius: 7px;
-}
-QLabel#valueLabel { font-size: 9.5pt; }
-QLabel#warningLabel { color: #8b4a18; }
-QLabel#summaryValue { color: #095987; font-weight: 600; }
-QLabel#ownership {
-    color: #095987; background: #e5f2fc; padding: 3px 7px;
-    border-radius: 4px; font-size: 9pt; font-weight: 600;
-}
-QFrame#windowSummary { background: #f2f6fa; border-radius: 5px; }
-QPushButton#diagnostics { text-align: left; color: #095987; background: white; }
-QPushButton#diagnostics:hover { background: #e5f2fc; }
-QTableWidget#tagConfigTable QLineEdit { min-height: 20px; padding: 0; }
-QSpinBox {
-    min-height: 25px; padding: 2px 7px; background: white;
-    border: 1px solid #afc3d6; border-radius: 4px;
-}
-QSpinBox:disabled { color: #98a4b1; background: #edf0f2; border-color: #dbe0e5; }
+SIDE_BY_SIDE_WIDTH_PX = 844
+
+_CORRECTION_STYLES = f"""
+QWidget#correctionPanelRoot, QWidget#correctionBody {{ background: {COLORS["background"]}; }}
+QFrame#correctionSection {{
+    background: {COLORS["surface"]}; border: 1px solid {COLORS["border"]}; border-radius: {CONTROL_RADIUS}px;
+}}
+QLabel#summaryValue {{ color: {COLORS["accent"]}; font-weight: 600; }}
+QLabel#ownership {{
+    color: {COLORS["accent"]}; background: {COLORS["surface_alt"]};
+    padding: 3px 8px; border-radius: {CONTROL_RADIUS}px; font-weight: 600;
+}}
+QFrame#windowSummary {{ background: {COLORS["surface_alt"]}; border-radius: {CONTROL_RADIUS}px; }}
+QTableWidget#tagConfigTable QLineEdit {{ min-height: 20px; padding: 0; }}
+QPushButton#addTagButton {{ padding: 0; font-size: 18px; }}
 """
+PANEL_STYLE_SHEET = STYLE_SHEET + _CORRECTION_STYLES
 
 
 class _NoWheelSpinBox(QSpinBox):
@@ -85,15 +78,16 @@ class _AutomaticReadOnlyTagEditor(TagConfigEditor):
         super().set_service_status({
             **status, "active": bool(status.get("active") or status.get("automatic_owner"))
         })
-        # 手动空闲可尝试保存；空表/unknown 的拒绝仍由原保存逻辑和服务负责。
+        # 手动空闲时，空表仍可点击保存来查看具体校验提示。
         if (
             not status.get("automatic_owner") and not status.get("active")
             and status.get("fresh") and status.get("service_available")
+            and status.get("application_state") != "unknown"
             and status.get("interface_version") == INTERFACE_VERSION
         ):
             self.save_button.setEnabled(not self._busy)
         if status.get("automatic_owner"):
-            self.connection_notice.setText(f"自动校准独占中：{status['automatic_owner']}；Tag 配置只读")
+            self.connection_notice.setText("自动校准期间只读")
         self._update_row_controls()
 
     def _update_row_controls(self, *_args: Any) -> None:
@@ -128,27 +122,36 @@ class CorrectionPanelWindow(ShadowWindowChromeMixin, QMainWindow):
         self,
         *,
         client: CorrectionPanelClient | None = None,
+        embedded: bool = False,
         parent: QWidget | None = None,
     ) -> None:
         """创建独立面板与异步客户端，不接管飞行会话。"""
         super().__init__(parent)
+        self._embedded = embedded
+        self._closed = False
         self.client = client or CorrectionPanelClient()
         self._bridge = _PanelBridge(self)
         self._bridge.completed.connect(self._on_completed)
         self._request_busy = False
         self._latest_status: dict[str, Any] = {}
-        self._window_value_initialized = False
+        self._window_instance: str | None = None
         self._automatic_owner = ""
+        self._next_primary = False
         self._deferred_apply_requested = False
         self._deferred_apply_job_id = ""
         self._compact_layout: bool | None = None
         self._side_by_side: bool | None = None
 
         self.setWindowTitle(DESKTOP_APPLICATION_NAME)
-        self._configure_window_chrome()
-        self.setMinimumSize(560, 460)
-        available = self.screen().availableGeometry()
-        self.resize(min(1180, available.width()), min(860, available.height()))
+        if self._embedded:
+            self.setWindowFlags(Qt.WindowType.Widget)
+            self.setStyleSheet(_CORRECTION_STYLES)
+            self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
+        else:
+            self._configure_window_chrome()
+            self.setMinimumSize(560, 460)
+            available = self.screen().availableGeometry()
+            self.resize(min(1180, available.width()), min(860, available.height()))
         self._build_ui()
         self.client.start()
         self._timer = QTimer(self)
@@ -158,161 +161,184 @@ class CorrectionPanelWindow(ShadowWindowChromeMixin, QMainWindow):
         self._refresh()
 
     def _build_ui(self) -> None:
-        """服务端滑窗与草稿分区，候选和实际修正常显，诊断按需展开。"""
+        """编辑和手动控制并排，常显候选与实际修正，原始诊断按需展开。"""
         root = QWidget()
         root.setObjectName("correctionPanelRoot")
         self.setCentralWidget(root)
         root_layout = QVBoxLayout(root)
         root_layout.setContentsMargins(0, 0, 0, 0)
         root_layout.setSpacing(0)
-        root_layout.addWidget(self._build_window_title_bar("标记校准"))
+        if not self._embedded:
+            root_layout.addWidget(self._build_window_title_bar("标记校准"))
 
-        scroll = QScrollArea()
-        self._scroll = scroll
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._scroll = QScrollArea()
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setFrameShape(QFrame.Shape.NoFrame)
         body = QWidget()
         body.setObjectName("correctionBody")
-        scroll.setWidget(body)
+        self._scroll.setWidget(body)
         layout = QVBoxLayout(body)
-        layout.setContentsMargins(10, 8, 10, 8)
+        layout.setContentsMargins(8, 8, 8, 8)
         layout.setSpacing(8)
-        warning = QLabel(
-            "仅修正 X、Y 和航向。应用 ACK 不代表 EKF 已稳定，PoseStamped 无 reset counter。"
-            "本窗不解锁、不起飞、不切换飞行模式。"
-        )
-        warning.setObjectName("warningLabel")
-        warning.setWordWrap(True)
-        layout.addWidget(warning)
-
         self._main_layout = QGridLayout()
-        self._main_layout.setSpacing(10)
-        layout.addLayout(self._main_layout)
-        self._tag_group, tag_layout = self._section("Tag 配置 · 世界坐标")
+        self._main_layout.setSpacing(8)
+        layout.addLayout(self._main_layout, 1)
+        self._tag_group, tag_layout = self._section()
         self.tag_editor = _AutomaticReadOnlyTagEditor(self.client)
         tag_layout.addWidget(self.tag_editor)
-        self._calibration_column = self._build_controls()
+        self._calibration_column = QWidget()
+        column = QVBoxLayout(self._calibration_column)
+        column.setContentsMargins(0, 0, 0, 0)
+        column.setSpacing(8)
+        self._correction_group = self._build_controls()
+        self._extnav_group = self._build_comparison()
+        column.addWidget(self._correction_group, 3)
+        column.addWidget(self._extnav_group, 2)
 
-        self._status_layout = QGridLayout()
-        self._status_layout.setSpacing(10)
-        layout.addLayout(self._status_layout)
-        self.correction_state = self._value_label()
-        self.candidate_value = self._value_label()
-        self.candidate_value.setObjectName("summaryValue")
-        self.delta_value = self._value_label()
-        self.apply_state_value = self._value_label()
-        self._correction_group = self._readings("候选与质量", (
-            ("采样任务", self.correction_state),
-            ("候选修正", self.candidate_value),
-            ("变化 / 预计跳变", self.delta_value),
-            ("应用状态", self.apply_state_value),
-        ))
-        self.extnav_state = self._value_label()
-        self.extnav_value = self._value_label()
-        self.extnav_value.setObjectName("summaryValue")
-        self.extnav_event = self._value_label()
-        self.final_sample = self._value_label()
-        self._extnav_group = self._readings("extnav 实际修正", (
-            ("Odin / 修正", self.extnav_state),
-            ("生效值", self.extnav_value),
-            ("最终样本", self.final_sample),
-            ("最近事件", self.extnav_event),
-        ))
-
-        self.details_group = QPushButton("▸  诊断与任务详情")
-        self.details_group.setObjectName("diagnostics")
-        self.details_group.setCheckable(True)
-        self.details_group.setProperty("compact", True)
-        layout.addWidget(self.details_group)
         self.details = self._build_diagnostics()
         self.details.hide()
-        self.details_group.toggled.connect(self._toggle_details)
         layout.addWidget(self.details)
-        layout.addStretch(1)
-        root_layout.addWidget(scroll, 1)
+        root_layout.addWidget(self._scroll, 1)
+        footer = QHBoxLayout()
+        footer.setContentsMargins(10, 0, 8, 8)
+        warning = QLabel("仅修正 X、Y 和航向。应用回执不代表 EKF 已稳定。")
+        warning.setObjectName("mutedLabel")
+        warning.setToolTip("PoseStamped 无 reset counter。本页不解锁、不起飞、不切换飞行模式。")
+        warning.setWordWrap(True)
+        footer.addWidget(warning, 1)
+        self.details_group = QPushButton("展开诊断")
+        self.details_group.setCheckable(True)
+        self.details_group.toggled.connect(self._toggle_details)
+        footer.addWidget(self.details_group)
+        root_layout.addLayout(footer)
         self._update_responsive_layout(self.width())
-        self._sync_window_chrome()
+        if not self._embedded:
+            self._sync_window_chrome()
 
     @staticmethod
-    def _section(title: str) -> tuple[QFrame, QVBoxLayout]:
-        """标题和内容采用独立布局，允许长状态换行。"""
+    def _section(title: str = "") -> tuple[QFrame, QVBoxLayout]:
+        """共用卡片外观，标题与操作可同排。"""
         section = QFrame()
         section.setObjectName("correctionSection")
         layout = QVBoxLayout(section)
-        layout.setContentsMargins(11, 9, 11, 9)
-        layout.setSpacing(6)
-        label = QLabel(title)
-        label.setObjectName("cardTitle")
-        layout.addWidget(label)
+        layout.setContentsMargins(10, 9, 10, 9)
+        layout.setSpacing(8)
+        if title:
+            label = QLabel(title)
+            label.setObjectName("cardTitle")
+            layout.addWidget(label)
         return section, layout
 
     def _build_controls(self) -> QFrame:
-        """请求参数和滑窗回读并列，保留手动调试及服务端拒绝路径。"""
-        column, layout = self._section("多 Tag 滑窗校准")
+        """服务滑窗与请求意图区分展示，始终保留手动调试入口。"""
+        column, layout = self._section()
+        heading = QHBoxLayout()
+        title = QLabel("滑窗校准")
+        title.setObjectName("cardTitle")
+        heading.addWidget(title)
+        heading.addStretch(1)
+        self.ownership = QLabel()
+        self.ownership.setObjectName("ownership")
+        heading.addWidget(self.ownership)
+        layout.addLayout(heading)
+
+        summary = QFrame()
+        summary.setObjectName("windowSummary")
+        form = QGridLayout(summary)
+        form.setContentsMargins(8, 6, 8, 6)
+        form.setHorizontalSpacing(12)
+        form.setVerticalSpacing(3)
+        self.window_summary = self._value_label()
+        self.window_summary.setObjectName("summaryValue")
+        self.window_tags = self._value_label()
+        self.service_notice = self._value_label()
+        self.service_notice.setObjectName("mutedLabel")
+        form.addWidget(QLabel("采样进度"), 0, 0)
+        form.addWidget(self.window_summary, 0, 1)
+        form.addWidget(QLabel("Tag 顺序"), 1, 0)
+        form.addWidget(self.window_tags, 1, 1)
+        form.addWidget(self.service_notice, 2, 0, 1, 2)
+        form.setColumnStretch(1, 1)
+        layout.addWidget(summary)
+
         inputs = QHBoxLayout()
         self.tag_id_input = _NoWheelSpinBox()
         self.tag_id_input.setRange(0, 2_147_483_647)
         self.window_size_input = _NoWheelSpinBox()
         self.window_size_input.setRange(2, 20)
         self.window_size_input.setValue(5)
-        self.window_size_input.setToolTip("非空滑窗由服务端锁定长度。清空后可按新长度开始首次校准。")
-        for name, control in (("预期 Tag ID", self.tag_id_input),
-                              ("滑窗长度", self.window_size_input)):
+        self.window_size_input.setToolTip("非空滑窗由服务端锁定长度，清空后可调整。")
+        for name, control in (("预期 Tag ID", self.tag_id_input), ("滑窗长度", self.window_size_input)):
             control.setAccessibleName(name)
             inputs.addWidget(QLabel(name))
-            inputs.addWidget(control)
-        inputs.addStretch(1)
-        self.ownership = QLabel()
-        self.ownership.setObjectName("ownership")
-        inputs.addWidget(self.ownership)
+            inputs.addWidget(control, 1)
         layout.addLayout(inputs)
-
-        summary = QFrame()
-        summary.setObjectName("windowSummary")
-        form = QFormLayout(summary)
-        form.setContentsMargins(9, 6, 9, 6)
-        form.setVerticalSpacing(3)
-        self.window_summary = self._value_label()
-        self.window_summary.setObjectName("summaryValue")
-        self.window_tags = self._value_label()
-        form.addRow("服务端滑窗", self.window_summary)
-        form.addRow("Tag 顺序", self.window_tags)
-        layout.addWidget(summary)
-
-        self.service_notice = self._value_label()
-        self.service_notice.setObjectName("mutedLabel")
-        layout.addWidget(self.service_notice)
-        self.apply_checkbox = QCheckBox("收敛后确认应用（默认仅采样）")
+        self.apply_checkbox = QCheckBox("收敛后弹窗确认应用")
+        self.apply_checkbox.setToolTip("默认仅采样。勾选后仍需核对候选并单独确认应用。")
         self.apply_checkbox.toggled.connect(self._refresh_ownership)
         layout.addWidget(self.apply_checkbox)
+
         self.first_button = QPushButton("开始首次校准")
         self.first_button.setProperty("role", "primary")
+        self.first_button.setToolTip("仅空窗可首次校准。要重新开始，需先确认清空滑窗。")
         self.first_button.clicked.connect(lambda: self._start(OPERATION_FIRST))
         self.start_button = self.first_button
         self.next_button = QPushButton("开始第 2 次校准")
-        self.next_button.setProperty("role", "primary")
+        self.next_button.setToolTip("在当前滑窗内追加新标记，沿用同一 Odin 会话。")
         self.next_button.clicked.connect(lambda: self._start(OPERATION_NEXT))
         self.stop_button = QPushButton("停止本次采样")
-        self.stop_button.setToolTip("停止当前活动任务。已发送的修正仍会继续对账。")
+        self.stop_button.setToolTip("仅停止本次活动任务，已发送的修正仍会继续对账。")
         self.stop_button.clicked.connect(self._stop)
         self.clear_button = QPushButton("清空滑窗")
+        self.clear_button.setToolTip("清空滑窗、候选和累计次数，保留已生效的修正。")
         self.clear_button.clicked.connect(self._clear)
         self.apply_saved_button = QPushButton("应用当前滑窗结果")
+        self.apply_saved_button.setToolTip("需要已保存且未过期的有效候选，应用前仍需逐值确认。")
         self.apply_saved_button.clicked.connect(self._apply_saved)
-
         for buttons in ((self.first_button, self.next_button, self.stop_button),
                         (self.clear_button, self.apply_saved_button)):
             row = QHBoxLayout()
             for button in buttons:
-                button.setProperty("compact", True)
                 row.addWidget(button, 1)
             layout.addLayout(row)
         self.command_message = self._value_label()
         self.command_message.setObjectName("mutedLabel")
-        self.command_message.setText("停止仅对活动任务生效。已发出的修正会继续对账。")
+        self.command_message.setText("")
         layout.addWidget(self.command_message)
         layout.addStretch(1)
         return column
+
+    def _build_comparison(self) -> QFrame:
+        """按同一单位对照待应用候选和 extnav 当前值，无数据时不用零填充。"""
+        card, layout = self._section()
+        self.comparison_title = QLabel("修正对照")
+        self.comparison_title.setObjectName("cardTitle")
+        layout.addWidget(self.comparison_title)
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(6)
+        for column, title in enumerate(("来源", "X (m)", "Y (m)", "航向 (°)", "状态")):
+            label = QLabel(title)
+            label.setObjectName("mutedLabel")
+            grid.addWidget(label, 0, column)
+            grid.setColumnStretch(column, 2 if column == 4 else 1)
+        self._comparison_rows: list[list[QLabel]] = []
+        for row, source in enumerate(("候选", "实际"), 1):
+            grid.addWidget(QLabel(source), row, 0)
+            cells = []
+            for column in range(1, 5):
+                label = self._value_label()
+                if column == 4:
+                    label.setObjectName("summaryValue")
+                grid.addWidget(label, row, column)
+                cells.append(label)
+            self._comparison_rows.append(cells)
+        layout.addLayout(grid)
+        self.comparison_notice = self._value_label()
+        self.comparison_notice.setObjectName("mutedLabel")
+        layout.addWidget(self.comparison_notice)
+        layout.addStretch(1)
+        return card
 
     def _readings(self, title: str, rows: tuple[tuple[str, QLabel], ...]) -> QFrame:
         """分组展示可选择的读数和说明。"""
@@ -334,6 +360,7 @@ class CorrectionPanelWindow(ShadowWindowChromeMixin, QMainWindow):
         details = QWidget()
         layout = QVBoxLayout(details)
         layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(8)
         compare, compare_layout = self._section("FCU 位姿对照 · 各参考系不可直接相减")
         self.pose_table = QTableWidget(4, 5)
         self.pose_table.setHorizontalHeaderLabels(("X (m)", "Y (m)", "Z (m)", "Yaw (°)", "年龄 (s)"))
@@ -372,8 +399,31 @@ class CorrectionPanelWindow(ShadowWindowChromeMixin, QMainWindow):
         poses.addRow("EKF 融合", self.final_pose)
         compare_layout.addWidget(self.pose_list)
 
+        self._status_layout = QGridLayout()
+        self._status_layout.setSpacing(8)
+        layout.addLayout(self._status_layout)
+        self.correction_state = self._value_label()
+        self.candidate_value = self._value_label()
+        self.delta_value = self._value_label()
+        self.apply_state_value = self._value_label()
+        self._candidate_details = self._readings("采样与候选", (
+            ("采样任务", self.correction_state),
+            ("候选修正", self.candidate_value),
+            ("预计跳变", self.delta_value),
+            ("应用状态", self.apply_state_value),
+        ))
+        self.extnav_state = self._value_label()
+        self.extnav_value = self._value_label()
+        self.extnav_event = self._value_label()
+        self.final_sample = self._value_label()
+        self._extnav_details = self._readings("extnav 实际修正", (
+            ("Odin / 修正", self.extnav_state),
+            ("生效值", self.extnav_value),
+            ("最终样本", self.final_sample),
+            ("最近事件", self.extnav_event),
+        ))
         self._diagnostics_layout = QGridLayout()
-        self._diagnostics_layout.setSpacing(10)
+        self._diagnostics_layout.setSpacing(8)
         layout.addLayout(self._diagnostics_layout)
         self.keyframe_values = self._value_label()
         self.quality_value = self._value_label()
@@ -393,6 +443,7 @@ class CorrectionPanelWindow(ShadowWindowChromeMixin, QMainWindow):
         self.result_value = self._value_label()
         self.result_value.setText("尚无终态结果")
         self._session_group = self._readings("服务与任务", (
+            ("配置路径", self.tag_editor.path_label),
             ("实例 / 版本", self.window_revisions),
             ("会话 / 重置", self.session_value),
             ("中心 / 原点 b", self.reference_value),
@@ -402,15 +453,18 @@ class CorrectionPanelWindow(ShadowWindowChromeMixin, QMainWindow):
 
     def _toggle_details(self, expanded: bool) -> None:
         """只切换诊断区，不触发重新读取或采样。"""
-        self.details_group.setText(("▾" if expanded else "▸") + "  诊断与任务详情")
+        self.details_group.setText("收起诊断" if expanded else "展开诊断")
         self.details.setVisible(expanded)
         if expanded:
-            QTimer.singleShot(0, self._reveal_details)
+            self._previous_scroll = self._scroll.verticalScrollBar().value()
+            QTimer.singleShot(0, self, self._reveal_details)
+        else:
+            self._scroll.verticalScrollBar().setValue(self._previous_scroll)
 
     def _reveal_details(self) -> None:
-        """等待布局完成后显示诊断开头，保留折叠入口。"""
+        """待布局更新后对准诊断开头，底部收起入口固定不动。"""
         if self.details.isVisible():
-            self._scroll.verticalScrollBar().setValue(self.details_group.y())
+            self._scroll.verticalScrollBar().setValue(self.details.y())
 
     @staticmethod
     def _value_label() -> QLabel:
@@ -444,7 +498,7 @@ class CorrectionPanelWindow(ShadowWindowChromeMixin, QMainWindow):
         if self._compact_layout != compact:
             self._compact_layout = compact
             for grid, left, right in (
-                (self._status_layout, self._correction_group, self._extnav_group),
+                (self._status_layout, self._candidate_details, self._extnav_details),
                 (self._diagnostics_layout, self._quality_group, self._session_group),
             ):
                 grid.removeWidget(left)
@@ -462,20 +516,39 @@ class CorrectionPanelWindow(ShadowWindowChromeMixin, QMainWindow):
         if hasattr(self, "_session_group"):
             self._update_responsive_layout(event.size().width())
 
+    def hideEvent(self, event: QHideEvent) -> None:
+        """切走或进入 map 时保留草稿和订阅，禁止隐藏页发起交互。"""
+        if self._embedded:
+            self.centralWidget().setEnabled(False)
+        super().hideEvent(event)
+
+    def showEvent(self, event: QShowEvent) -> None:
+        """返回工作区时重新核对自动所有权、当前窗口及候选。"""
+        super().showEvent(event)
+        if self._embedded and not self._closed:
+            self.centralWidget().setEnabled(True)
+            self._refresh()
+
+    def _can_interact(self) -> bool:
+        """独立窗口沿用原生命周期，嵌入页只允许当前可见时确认。"""
+        return not self._closed and (not self._embedded or (self.isVisible() and self.isEnabled()))
+
     def _start(self, operation: int = OPERATION_FIRST) -> None:
         """先异步 dry-run；选中应用时待候选冻结后再逐值二次确认。"""
         correction = self._latest_status.get("correction", {})
         if correction.get("automatic_owner"):
             self.command_message.setText("自动校准期间面板只读，请通过飞行任务取消/接管")
             return
+        button = self.first_button if operation == OPERATION_FIRST else self.next_button
+        if not self._can_interact() or not button.isEnabled():
+            return
         extnav = self._latest_status.get("extnav", {})
         self._deferred_apply_requested = self.apply_checkbox.isChecked()
         self._deferred_apply_job_id = ""
         self._request_busy = True
         self.command_message.setText(
-            "正在提交 dry-run start 请求；候选冻结前不会授权 extnav 写入…"
-            if self._deferred_apply_requested
-            else "正在提交 dry-run start 请求…"
+            "正在请求采样，候选保存后需另行确认应用。"
+            if self._deferred_apply_requested else "正在请求采样…"
         )
         self.client.request_start(
             operation,
@@ -495,8 +568,12 @@ class CorrectionPanelWindow(ShadowWindowChromeMixin, QMainWindow):
         if correction.get("automatic_owner"):
             self.command_message.setText("自动校准期间面板只读，请通过飞行任务取消/接管")
             return
+        if (not self._can_interact() or not self.stop_button.isEnabled()
+                or not correction.get("active") or not correction.get("job_id")):
+            self.command_message.setText("当前没有可停止的手动采样任务。")
+            return
         self._request_busy = True
-        self.command_message.setText("正在提交 stop 请求…")
+        self.command_message.setText("正在请求停止采样，已发出的修正仍会继续对账。")
         self.client.request_stop(
             str(correction.get("job_id", "")),
             str(correction.get("service_instance_id", "")),
@@ -510,15 +587,22 @@ class CorrectionPanelWindow(ShadowWindowChromeMixin, QMainWindow):
         if correction.get("automatic_owner"):
             self.command_message.setText("自动校准期间面板只读，请通过飞行任务取消/接管")
             return
+        if not self._can_interact() or not self.clear_button.isEnabled():
+            return
+        expected = self._confirmation_key()
         answer = QMessageBox.warning(
             self,
             "确认清空滑窗",
-            f"将清空 {correction.get('window_count', 0)} 个 keyframe、候选和累计 N。\n"
-            "extnav 当前 active correction 不会被清除。",
+            f"将清空 {correction.get('window_count', 0)} 个关键帧、候选和累计校准次数。\n"
+            "已生效的 extnav 修正保持不变。清空后需重新首次校准。",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
             QMessageBox.StandardButton.Cancel,
         )
         if answer != QMessageBox.StandardButton.Yes:
+            return
+        if (not self._can_interact() or not self.clear_button.isEnabled()
+                or expected != self._confirmation_key()):
+            self.command_message.setText("窗口状态已变化，本次未清空。")
             return
         self._request_busy = True
         self.client.request_clear(
@@ -528,12 +612,26 @@ class CorrectionPanelWindow(ShadowWindowChromeMixin, QMainWindow):
         )
         self._refresh_controls()
 
+    def _confirmation_key(self, *, apply: bool = False) -> tuple[Any, ...]:
+        """确认框运行嵌套事件循环，提交前必须仍是操作者核对的实例、窗口与候选。"""
+        correction = self._latest_status.get("correction", {})
+        key = (correction.get("service_instance_id"), correction.get("window_revision"))
+        if not apply:
+            return key
+        extnav = self._latest_status.get("extnav", {})
+        return (*key, extnav.get("session"), extnav.get("revision"),
+                correction.get("candidate_window_revision"), correction.get("application_state"),
+                correction.get("x_m"), correction.get("y_m"), correction.get("yaw_deg"))
+
     def _apply_saved(self) -> None:
         """逐值展示保存候选、阶段、revisions 和预计跳变后再显式应用。"""
         correction = self._latest_status.get("correction", {})
         if correction.get("automatic_owner"):
             self.command_message.setText("自动校准期间面板只读，请通过飞行任务取消/接管")
             return
+        if not self._can_interact() or not self.apply_saved_button.isEnabled():
+            return
+        expected = self._confirmation_key(apply=True)
         extnav = self._latest_status.get("extnav", {})
         unknown = correction.get("application_state") == "unknown"
         text = (
@@ -566,6 +664,10 @@ class CorrectionPanelWindow(ShadowWindowChromeMixin, QMainWindow):
         )
         if answer != QMessageBox.StandardButton.Yes:
             return
+        if (not self._can_interact() or not self.apply_saved_button.isEnabled()
+                or expected != self._confirmation_key(apply=True)):
+            self.command_message.setText("窗口或候选已变化，本次未申请应用，请重新核对。")
+            return
         self._request_busy = True
         self.client.request_apply_saved(
             str(correction.get("service_instance_id", "")),
@@ -579,12 +681,15 @@ class CorrectionPanelWindow(ShadowWindowChromeMixin, QMainWindow):
 
     def _on_completed(self, kind: str, payload: dict[str, Any], error: str) -> None:
         """显示服务级 ACK；采样/应用可靠终态仍以 result 话题为准。"""
+        if self._closed:
+            return
         self._request_busy = False
+        action = {"start": "采样", "stop": "停止", "clear": "清空", "apply_saved": "应用"}.get(kind, kind)
         if error:
             if kind == "start":
                 self._deferred_apply_requested = False
                 self._deferred_apply_job_id = ""
-            self.command_message.setText(f"{kind} 被拒绝/失败：{error}")
+            self.command_message.setText(f"{action}请求失败：{error}")
         else:
             job = f" job={payload.get('job_id')}" if payload.get("job_id") else ""
             if kind == "start" and self._deferred_apply_requested:
@@ -592,11 +697,11 @@ class CorrectionPanelWindow(ShadowWindowChromeMixin, QMainWindow):
                 self._deferred_apply_requested = False
                 self.apply_checkbox.setChecked(False)
                 self.command_message.setText(
-                    f"dry-run 已接受{job}；候选保存后将逐值弹窗确认应用"
+                    f"采样请求已接受{job}，候选保存后需确认应用。"
                 )
             else:
                 self.command_message.setText(
-                    f"{kind} 已接受{job}：{payload.get('message', '')}"
+                    f"{action}请求已接受{job}：{payload.get('message', '')}"
                 )
         self._refresh_controls()
 
@@ -625,27 +730,32 @@ class CorrectionPanelWindow(ShadowWindowChromeMixin, QMainWindow):
         self._automatic_owner = correction.get("automatic_owner", "")
         if correction_fresh:
             window_notice = str(correction.get("window_message", ""))
-            if correction.get("window_count"):
-                window_notice = f"服务端已锁定长度 {correction.get('window_size', '—')}，清空后可调整。{window_notice}"
-            self.service_notice.setText(window_notice or "当前窗口为空，首次采样时设置滑窗长度。")
-            if not self._window_value_initialized:
-                self.window_size_input.setValue(
-                    max(2, int(correction.get("window_size", 5)))
-                )
-                self._window_value_initialized = True
+            active = bool(correction.get("active"))
+            count = correction.get("window_count", 0)
+            capacity = correction.get("window_size", 0)
+            notice = str(correction.get("last_error") or (
+                correction.get("message") if active else window_notice
+            ) or "")
+            self.service_notice.setText(notice)
+            self.service_notice.setVisible(bool(notice))
+            self.service_notice.setToolTip(window_notice)
+            # 已采样的窗口由服务端固定容量，换实例时也不能沿用上次输入。
+            instance = str(correction.get("service_instance_id", ""))
+            if correction.get("window_count") or self._window_instance != instance:
+                self.window_size_input.setValue(int(correction.get("window_size", 5)))
+                self._window_instance = instance
             self.next_button.setText(
-                f"开始第 {correction.get('next_calibration', 2)} 次校准"
+                f"开始第 {correction.get('next_calibration', 2)} 次校准" if count else "开始后续校准"
             )
             self.correction_state.setText(
                 f"{correction.get('operation', '—')}/"
-                f"{correction.get('state', '—')} · {correction.get('message', '')}"
+                f"{correction.get('state', '—')} · {correction.get('message', '')}\n"
+                f"{correction.get('window_state', '—')} · {window_notice} · "
+                f"下一次={correction.get('next_calibration', 1)}"
             )
             self.window_summary.setText(
-                f"{correction.get('window_state', '—')} · "
-                f"{correction.get('window_count', 0)}/"
-                f"{correction.get('window_size', 0)} · "
-                f"成功 N={correction.get('success_count', 0)}，"
-                f"下一次={correction.get('next_calibration', 1)}"
+                f"滑窗 {count} / {capacity}  ·  成功 {correction.get('success_count', 0)} 次"
+                + ("  ·  长度已锁定" if count else "")
             )
             extnav_revision = extnav.get("revision", "—") if extnav_fresh else "—"
             self.window_revisions.setText(
@@ -728,6 +838,8 @@ class CorrectionPanelWindow(ShadowWindowChromeMixin, QMainWindow):
         else:
             self.correction_state.setText("correction_service 状态不可用/过期")
             self.service_notice.setText("正在等待修正服务状态。")
+            self.service_notice.setToolTip("")
+            self.service_notice.show()
             self.next_button.setText("开始后续校准")
             for label in (self.window_summary, self.window_tags, self.candidate_value,
                           self.delta_value, self.apply_state_value, self.window_revisions,
@@ -780,6 +892,7 @@ class CorrectionPanelWindow(ShadowWindowChromeMixin, QMainWindow):
                           self.reference_value, self.final_sample):
                 label.setText("不可用/过期")
 
+        self._refresh_comparison(correction, extnav)
         for row, key in enumerate(("raw", "corrected", "pose_fcu", "final")):
             snapshot = status.get(key, {})
             for column, field in enumerate(("x_m", "y_m", "z_m", "yaw_deg", "age_seconds")):
@@ -814,22 +927,86 @@ class CorrectionPanelWindow(ShadowWindowChromeMixin, QMainWindow):
                 f"N={result.get('success_count', 0)}\n"
                 f"log={result.get('log_path', '')}"
             )
-            self._maybe_offer_deferred_apply(result, correction)
+            if self._deferred_apply_job_id and self._can_interact():
+                QTimer.singleShot(0, self, self._maybe_offer_deferred_apply)
         self._refresh_controls()
 
-    def _maybe_offer_deferred_apply(
-        self, result: dict[str, Any], correction: dict[str, Any]
-    ) -> None:
-        """只为匹配 job 的已保存 dry-run 候选弹出一次逐值应用确认。"""
-        if correction.get("automatic_owner"):
-            self._deferred_apply_job_id = ""
+    def _refresh_comparison(self, correction: dict[str, Any], extnav: dict[str, Any]) -> None:
+        """明确区分候选、应用应答和实际生效状态。过期的数值只留在诊断区。"""
+        fresh = correction.get("fresh")
+        candidate = fresh and not correction.get("candidate_stale") and (
+            correction.get("candidate_saved") or correction.get("candidate_valid")
+            or correction.get("candidate_stage")
+        )
+        stage = {
+            "rough_single_tag": "单标记粗修正",
+            "refined_multi_tag": "多标记精修正",
+        }.get(correction.get("candidate_stage"))
+        self.comparison_title.setText(f"修正对照 · {stage}" if stage and candidate else "修正对照")
+        state = correction.get("application_state")
+        if not fresh:
+            pending = "无数据"
+        elif state == "unknown":
+            pending = "应用结果未知"
+        elif correction.get("candidate_stale"):
+            pending = "已过期"
+        elif not candidate:
+            pending = "暂无候选"
+        else:
+            pending = {
+                "pending": "应用中",
+                "applied_ack": "应用已应答",
+                "applied_status": "应用已确认",
+                "rejected": "应用被拒绝",
+            }.get(state, "可应用" if correction.get("can_apply") else "待复查")
+        if not extnav.get("fresh"):
+            actual = "无数据"
+        elif not extnav.get("odin_available"):
+            actual = "Odin 不可用"
+        else:
+            actual = "修正有效" if extnav.get("valid") else "未修正"
+        for row, (data, caption) in enumerate((
+            (correction if candidate else {}, pending),
+            (extnav if extnav.get("fresh") else {}, actual),
+        )):
+            cells = self._comparison_rows[row]
+            for label, key in zip(cells, ("x_m", "y_m", "yaw_deg")):
+                value = data.get(key)
+                label.setText("—" if value is None else format(value, "+.3f" if key == "yaw_deg" else "+.4f"))
+            cells[-1].setText(caption)
+        notes = []
+        if fresh and state == "unknown":
+            notes.append("应用结果待对账，请核对诊断信息。")
+        elif candidate:
+            notes.append(
+                f"预计跳变 {correction.get('position_jump_m', 0):.4f} m / "
+                f"{correction.get('yaw_jump_deg', 0):.3f}°"
+            )
+        if fresh and (reason := correction.get("apply_reason")):
+            notes.append(str(reason))
+        if extnav.get("fresh") and extnav.get("last_error"):
+            notes.append(str(extnav["last_error"]))
+        self.comparison_notice.setText("  ·  ".join(notes))
+        self.comparison_notice.setVisible(bool(notes))
+
+    def _maybe_offer_deferred_apply(self) -> None:
+        """仅对仍在当前页面且匹配同一任务的已保存候选提供一次确认。"""
+        if not self._deferred_apply_job_id or not self._can_interact():
             return
-        if not self._deferred_apply_job_id:
+        correction = self._latest_status.get("correction", {})
+        result = self._latest_status.get("result", {})
+        if not correction.get("fresh") or not result.get("fresh"):
+            return
+        if correction.get("automatic_owner") or (
+            result.get("service_instance_id")
+            and result["service_instance_id"] != correction.get("service_instance_id")
+        ):
+            self._deferred_apply_job_id = ""
             return
         if str(result.get("job_id", "")) != self._deferred_apply_job_id:
             return
         if not result.get("success") or not result.get("window_saved"):
-            self.command_message.setText("dry-run 未保存合格候选，已取消后续应用确认")
+            self.command_message.setText("本次采样未保存合格候选，已取消后续应用确认。")
             self._deferred_apply_job_id = ""
             return
         candidate_ready = bool(
@@ -838,10 +1015,12 @@ class CorrectionPanelWindow(ShadowWindowChromeMixin, QMainWindow):
             and int(correction.get("candidate_window_revision", -1))
             == int(result.get("window_revision", -2))
         )
-        if not candidate_ready:
+        if not candidate_ready or not self.apply_saved_button.isEnabled():
+            return
+        if result.get("window_revision") != correction.get("window_revision"):
             return
         self._deferred_apply_job_id = ""
-        QTimer.singleShot(0, self._apply_saved)
+        self._apply_saved()
 
     @staticmethod
     def _format_keyframes(keyframes: list[dict[str, Any]]) -> str:
@@ -890,7 +1069,7 @@ class CorrectionPanelWindow(ShadowWindowChromeMixin, QMainWindow):
         self.ownership.setText(text)
 
     def _refresh_controls(self) -> None:
-        """自动期间只读；手动空闲时开放调试，由服务保留原有准入规则。"""
+        """按服务当前滑窗区分首次、后续与可重试的申请，不代替服务端最终校验。"""
         correction = self._latest_status.get("correction", {})
         correction_ready = bool(
             correction.get("fresh")
@@ -900,18 +1079,34 @@ class CorrectionPanelWindow(ShadowWindowChromeMixin, QMainWindow):
         manual = not bool(correction.get("automatic_owner"))
         active = bool(correction.get("active"))
         unknown = correction.get("application_state") == "unknown"
-        # 手动空闲时允许调试全部命令；窗口、Tag 和应用准入由服务解释拒绝原因。
-        writable = correction_ready and manual and not active and not self._request_busy
-        self.first_button.setEnabled(writable)
-        self.next_button.setEnabled(writable)
-        self.stop_button.setEnabled(correction_ready and manual and not self._request_busy)
+        idle = correction_ready and manual and not active and not self._request_busy
+        writable = idle and correction.get("window_state") != "application_unknown"
+        populated = bool(correction.get("window_count"))
+        next_primary = correction_ready and populated
+        if next_primary != self._next_primary:
+            self._next_primary = next_primary
+            for button, primary in ((self.first_button, not next_primary), (self.next_button, next_primary)):
+                button.setProperty("role", "primary" if primary else "")
+                button.style().unpolish(button)
+                button.style().polish(button)
+        self.first_button.setEnabled(writable and not populated)
+        self.next_button.setEnabled(writable and populated)
+        self.stop_button.setEnabled(
+            correction_ready and manual and active and bool(correction.get("job_id"))
+            and not self._request_busy
+        )
         self.clear_button.setEnabled(writable)
         self.apply_saved_button.setText(
             "重试/对账未知应用" if unknown else "应用当前滑窗结果"
         )
-        self.apply_saved_button.setEnabled(writable)
+        # unknown 可持有未写入窗口的 pending 候选。can_apply 仅是最近复算，
+        # extnav 版本变化后是否仍可应用由服务端重新取样、复算并检查。
+        candidate = bool(correction.get("candidate_valid") and correction.get("candidate_saved"))
+        self.apply_saved_button.setEnabled(
+            idle and (unknown or candidate) and not correction.get("candidate_stale")
+        )
         self.tag_id_input.setEnabled(writable)
-        self.window_size_input.setEnabled(writable)
+        self.window_size_input.setEnabled(writable and not populated)
         self.apply_checkbox.setEnabled(writable)
         self._refresh_ownership()
         if not manual:
@@ -919,7 +1114,10 @@ class CorrectionPanelWindow(ShadowWindowChromeMixin, QMainWindow):
 
     def closeEvent(self, event: Any) -> None:
         """关闭本地面板连接，但不把 UI 生命周期当成 stop/clear。"""
+        self._closed = True
+        self._deferred_apply_job_id = ""
         self._timer.stop()
+        self.tag_editor.shutdown()
         self.client.close()
         super().closeEvent(event)
 
