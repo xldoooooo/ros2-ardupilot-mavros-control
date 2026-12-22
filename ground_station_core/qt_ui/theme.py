@@ -10,21 +10,21 @@ from PySide6.QtWidgets import QApplication
 
 # 低饱和工程配色；危险色只用于真实警告和高风险动作。
 COLORS = {
-    "background": "#eef1f4",
+    "background": "#edf3f8",
     "surface": "#ffffff",
-    "surface_alt": "#f7f8fa",
-    "border": "#cfd6de",
-    "border_strong": "#aeb8c4",
-    "text": "#182433",
-    "muted": "#5f6f80",
-    "accent": "#245f87",
-    "accent_hover": "#194d70",
-    "success": "#247457",
+    "surface_alt": "#f2f6fa",
+    "border": "#d1deeb",
+    "border_strong": "#afc3d6",
+    "text": "#102e49",
+    "muted": "#516b84",
+    "accent": "#09679e",
+    "accent_hover": "#08547f",
+    "success": "#08745f",
     "success_hover": "#1b5c44",
-    "success_soft": "#e7f2ed",
+    "success_soft": "#e4f5f0",
     "warning": "#946200",
     "warning_soft": "#fff4d6",
-    "danger": "#a7352a",
+    "danger": "#ad372d",
     "danger_hover": "#87271f",
     "danger_soft": "#fbe9e7",
     "disabled": "#98a4b1",
@@ -106,12 +106,11 @@ QLabel#windowTitle {{
     color: {COLORS['text']};
 }}
 QLabel#statusValue {{
-    font-family: "DejaVu Sans Mono", monospace;
     font-size: 9pt;
     font-weight: 700;
 }}
 QLabel#environmentChip {{
-    min-height: 30px;
+    min-height: 24px;
     padding: 3px 10px;
     color: {COLORS['accent']};
     background: #e8f1f7;
@@ -183,16 +182,16 @@ QPushButton[manualActive="true"] {{
     border-color: {COLORS['accent_hover']};
 }}
 QFrame#manualSummaryMetric {{
-    background: #f5f8fa;
-    border: 1px solid {COLORS['border']};
-    border-radius: 4px;
+    background: white;
+    border: none;
+    border-right: 1px solid {COLORS['border']};
 }}
 QLabel#manualSummaryTitle, QLabel#manualSummaryUnit {{
     color: {COLORS['muted']};
     font-size: 8.5pt;
 }}
 QLabel#manualSummaryValue {{
-    color: {COLORS['accent']};
+    color: {COLORS['text']};
     font-family: "DejaVu Sans Mono", monospace;
     font-size: 16pt;
     font-weight: 700;
@@ -215,15 +214,38 @@ QLabel#shortcutHint {{
     color: {COLORS['muted']};
     font-size: 9pt;
 }}
-QFrame#statusBadge[tone="good"] {{ border-left: 4px solid {COLORS['success']}; }}
-QFrame#statusBadge[tone="warn"] {{ border-left: 4px solid {COLORS['warning']}; }}
-QFrame#statusBadge[tone="bad"] {{ border-left: 4px solid {COLORS['danger']}; }}
-QFrame#statusBadge[tone="accent"] {{ border-left: 4px solid {COLORS['accent']}; }}
-QFrame#statusBadge[tone="neutral"] {{
-    border-left: 4px solid {COLORS['border_strong']};
+QFrame#statusBadge {{
+    background: transparent;
+    border: none;
 }}
+QFrame#statusBadge[tone="good"] QLabel#statusValue,
+QLabel#manualSummaryValue[tone="good"] {{ color: {COLORS['success']}; }}
+QFrame#statusBadge[tone="warn"] QLabel#statusValue,
+QLabel#manualSummaryValue[tone="warning"] {{ color: {COLORS['warning']}; }}
+QFrame#statusBadge[tone="bad"] QLabel#statusValue,
+QLabel#manualSummaryValue[tone="bad"] {{ color: {COLORS['danger']}; }}
+QFrame#statusBadge[tone="accent"] QLabel#statusValue {{ color: {COLORS['accent']}; }}
+QLabel#stationTitle {{ font-size: 12pt; font-weight: 700; }}
+QFrame#manualEngineeringPanel {{
+    background: white;
+    border: 1px solid {COLORS['border']};
+    border-radius: 5px;
+}}
+QWidget#windowControlStrip QPushButton[compact="true"] {{
+    background: transparent;
+    border-color: transparent;
+    color: {COLORS['text']};
+    padding: 3px 12px;
+}}
+QWidget#windowControlStrip QPushButton[compact="true"]:disabled {{ color: {COLORS['disabled']}; }}
+QWidget#windowControlStrip QPushButton[compact="true"]:hover {{
+    background: #e7f2fa;
+    color: {COLORS['accent']};
+}}
+QWidget#windowControlStrip QPushButton#exitButton {{ color: {COLORS['danger']}; }}
+QPushButton:focus, QToolButton:focus {{ border-color: {COLORS['accent']}; }}
 QFrame#activityBanner[activityState="idle"] {{
-    background: {COLORS['surface_alt']}; border-color: {COLORS['border']};
+    background: #e4f1fb; border-color: {COLORS['border']};
 }}
 QFrame#activityBanner[activityState="busy"] {{
     background: #eaf2f8; border-color: #b9cfdf;
@@ -545,13 +567,14 @@ QTabBar::tab:selected {{
     border-bottom: 2px solid {COLORS['accent']};
     font-weight: 700;
 }}
-QSplitter::handle {{ background: {COLORS['border']}; }}
+QSplitter::handle {{ background: transparent; }}
+QSplitter::handle:hover {{ background: #a8c7df; }}
 QSplitter::handle:horizontal {{ width: 5px; }}
 QSplitter::handle:vertical {{ height: 5px; }}
 QScrollBar:vertical {{ background: #edf0f2; width: 11px; margin: 0; }}
-QScrollBar::handle:vertical {{ background: #aeb8c4; min-height: 28px; }}
+QScrollBar::handle:vertical {{ background: #afc3d6; min-height: 28px; }}
 QScrollBar:horizontal {{ background: #edf0f2; height: 11px; margin: 0; }}
-QScrollBar::handle:horizontal {{ background: #aeb8c4; min-width: 28px; }}
+QScrollBar::handle:horizontal {{ background: #afc3d6; min-width: 28px; }}
 QStatusBar {{
     background: #e1e6ea;
     color: {COLORS['muted']};

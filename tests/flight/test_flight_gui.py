@@ -313,16 +313,16 @@ def test_manual_tooltips_and_detailed_increment_state() -> None:
         assert panel.communication_rate_chip.property("tone") == "good"
         assert "age" not in panel.communication_rate_chip.text()
 
-        # 六项摘要和左侧详细状态严格使用任务指定的顺序。
+        # 实测量常驻顶部，指令量保留在手动操纵区。
+        assert [
+            label.text() for label in panel.telemetry_summary.findChildren(QLabel, "manualSummaryTitle")
+        ] == ["实际高度", "实际速度", "实际航向", "电池", "状态频率"]
         summary_titles = [
             label.text()
             for label in panel.manual_summary_panel.findChildren(QLabel)
             if label.objectName() == "manualSummaryTitle"
         ]
         assert summary_titles == [
-            "实际高度",
-            "实际速度",
-            "实际航向",
             "指令水平速度",
             "指令垂直速度",
             "指令转向速度",
@@ -538,20 +538,16 @@ def test_operations_layout_and_us_mode_manual_controls() -> None:
         _application().processEvents()
         panel = window.operations
 
-        # 上排两卡片同高起点，手动操纵卡片位于它们下方。
-        assert panel.environment_card.geometry().x() < panel.flight_card.geometry().x()
-        assert panel.environment_card.geometry().y() == panel.flight_card.geometry().y()
-        top_bottom = max(
-            panel.environment_card.geometry().bottom(),
-            panel.flight_card.geometry().bottom(),
-        )
-        assert panel.manual_panel.geometry().y() > top_bottom
+        # 连接行下方是常驻动作和遥测，收起详情仍可接管。
+        assert panel.environment_card.geometry().bottom() < panel.flight_card.y()
         assert panel.manual_card.title_label.text() == "手动操纵"
-        assert not panel.findChildren(QLabel, "shortcutHint")
-        assert (
-            panel.environment_card.title_label.geometry().topLeft()
-            == panel.flight_card.title_label.geometry().topLeft()
-        )
+        assert panel.takeoff_button.isVisible() and panel.land_button.isVisible()
+        assert panel.hover_button.isVisible()
+        panel.engineering_toggle.click()
+        assert panel.engineering_panel.isVisible() and panel.hover_button.isVisible()
+        panel.engineering_toggle.click()
+        assert not panel.engineering_panel.isVisible()
+        _application().processEvents()
         assert panel.left_stick_group.property("joystickDeck") is True
         assert panel.right_stick_group.property("joystickDeck") is True
 
@@ -618,8 +614,6 @@ def test_operations_layout_and_us_mode_manual_controls() -> None:
             panel.motion_buttons[name].click()
             assert emitted[-1] == command
 
-        hover_origin = panel.hover_button.mapTo(panel.manual_card, QPoint(0, 0))
-
         def stick_spacing() -> tuple[int, int, int]:
             """返回相对手动卡片的左留白、右留白和两个底盘中缝。"""
             left_origin = panel.left_stick_group.mapTo(panel.manual_card, QPoint(0, 0))
@@ -634,16 +628,7 @@ def test_operations_layout_and_us_mode_manual_controls() -> None:
                 right_origin.x() - left_origin.x() - panel.left_stick_group.width(),
             )
 
-        left_origin = panel.left_stick_group.mapTo(panel.manual_card, QPoint(0, 0))
-        assert hover_origin.y() > (left_origin.y() + panel.left_stick_group.height())
-        assert (
-            abs(
-                hover_origin.x()
-                + panel.hover_button.width() / 2
-                - panel.manual_card.width() / 2
-            )
-            < 20
-        )
+        assert panel.hover_button.mapTo(window, QPoint()).y() < panel.manual_card.mapTo(window, QPoint()).y()
         default_spacing = stick_spacing()
         assert min(default_spacing[:2]) > 24
         assert abs(default_spacing[0] - default_spacing[1]) < 12

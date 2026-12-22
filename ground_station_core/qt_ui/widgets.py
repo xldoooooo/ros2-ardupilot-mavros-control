@@ -310,7 +310,7 @@ class Card(QFrame):
         self.title_label.setObjectName("cardTitle")
         self.help_icon: QLabel | None = None
         if title or subtitle:
-            title_row = QHBoxLayout()
+            title_row = self.title_row = QHBoxLayout()
             title_row.setSpacing(6)
             title_row.addWidget(self.title_label)
             if subtitle:
@@ -341,11 +341,11 @@ class StatusBadge(QFrame):
         super().__init__(parent)
         self.setObjectName("statusBadge")
         self.setProperty("tone", "neutral")
-        self.setMinimumHeight(38)
+        self.setMinimumHeight(30)
         self.setMaximumHeight(42)
         self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(10, 5, 10, 5)
+        layout.setContentsMargins(7, 3, 7, 3)
         layout.setSpacing(7)
         title_label = QLabel(title.upper())
         title_label.setObjectName("mutedLabel")
@@ -355,6 +355,8 @@ class StatusBadge(QFrame):
         self.value_label.setTextInteractionFlags(
             Qt.TextInteractionFlag.TextSelectableByMouse
         )
+        self.setAccessibleName(title)
+        self.title_label = title_label
         layout.addWidget(title_label)
         layout.addWidget(self.value_label, 1)
 
@@ -376,16 +378,18 @@ class ActivityBanner(QFrame):
         self.setObjectName("activityBanner")
         self.setProperty("tone", "debug")
         self.setProperty("activityState", "idle")
-        self.setMinimumHeight(38)
+        self.setMinimumHeight(30)
         self.setMaximumHeight(42)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(10, 5, 10, 5)
+        layout.setContentsMargins(7, 3, 7, 3)
         layout.setSpacing(7)
         prefix = QLabel("动态")
         prefix.setObjectName("mutedLabel")
         self.message_label = QLabel("等待初始化仿真或连接实机机载服务")
         self.message_label.setWordWrap(False)
+        self.message_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.message_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         layout.addWidget(prefix)
         layout.addWidget(self.message_label, 1)
         self._phase = 0.0

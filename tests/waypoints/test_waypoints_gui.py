@@ -345,6 +345,8 @@ def test_waypoint_responsive_two_column_splitters() -> None:
         window._environment_active = True
         window._connection_mode = "simulation"
         window._refresh()
+        assert not window.log_panel.isVisible()
+        window._reset_layout()
         for width, height in ((1180, 700), (1800, 1000)):
             window.resize(width, height)
             from tests.support.qt import _wait_for

@@ -21,6 +21,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QAbstractButton,
+    QAbstractItemView,
     QAbstractSpinBox,
     QApplication,
     QCheckBox,
@@ -39,6 +40,7 @@ from PySide6.QtWidgets import (
     QTextEdit,
     QVBoxLayout,
     QWidget,
+    QWidgetAction,
 )
 
 from ..config import (
@@ -235,7 +237,7 @@ class GroundStationWindow(QMainWindow):
         self.setObjectName("groundStationWindow")
         self._configure_window_chrome()
         self.resize(1600, 920)
-        self.setMinimumSize(1180, 700)
+        self.setMinimumSize(940, 610)
         self._build_ui()
         if "origin" in self._startup_preferences:
             self.operations.set_origin(self._startup_preferences["origin"])
@@ -370,6 +372,9 @@ class GroundStationWindow(QMainWindow):
         """窗口尺寸变化时保持外框覆盖完整客户区。"""
         super().resizeEvent(event)
         self._sync_window_chrome()
+        if hasattr(self, "control_badge"):
+            for badge in (self.link_badge, self.aircraft_badge, self.mode_badge, self.control_badge):
+                badge.title_label.setVisible(event.size().width() >= 1200)
 
     def changeEvent(self, event: QEvent) -> None:  # noqa: N802 - Qt API
         """最大化状态变化后在下一事件周期刷新阴影留边。"""
@@ -442,8 +447,9 @@ class GroundStationWindow(QMainWindow):
         self.window_surface = surface
 
         root = QVBoxLayout(surface)
-        root.setContentsMargins(10, 9, 10, 8)
-        root.setSpacing(9)
+        root.setContentsMargins(12, 6, 12, 6)
+        root.setSpacing(6)
+        self.operations = OperationsPanel()
 
         status_row = QHBoxLayout()
         status_row.setSpacing(6)
@@ -460,19 +466,27 @@ class GroundStationWindow(QMainWindow):
             self.mode_badge,
             self.control_badge,
         ):
-            status_row.addWidget(badge, 1)
-        navigation_box = QVBoxLayout()
+            status_row.addWidget(badge)
+        status_row.addStretch()
+        navigation_box = QHBoxLayout()
         navigation_box.setSpacing(1)
         self.navigation_switch = NavigationModeSwitch()
         self.navigation_switch.clicked.connect(self._switch_navigation_mode)
         self.navigation_label = QLabel("odom · 等待连接")
+        self.navigation_label.setContentsMargins(5, 0, 0, 0)
         self.navigation_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         navigation_box.addWidget(self.navigation_switch)
         navigation_box.addWidget(self.navigation_label)
         status_row.addLayout(navigation_box)
-        self.activity_banner = ActivityBanner()
-        status_row.addWidget(self.activity_banner, 2)
+        status_row.addWidget(self.operations.stop_simulation_button)
+        status_row.addWidget(self.operations.disconnect_hardware_button)
         root.addLayout(status_row)
+        root.addWidget(self.operations)
+        self.workspace_header = QHBoxLayout()
+        self.activity_banner = ActivityBanner()
+        self.workspace_header.addWidget(self.activity_banner, 1)
+        self.workspace_header.addWidget(self.operations.engineering_toggle)
+        root.addLayout(self.workspace_header)
 
         self.main_splitter = QSplitter(Qt.Orientation.Vertical)
         self.main_splitter.setObjectName("mainVerticalSplitter")
@@ -481,7 +495,6 @@ class GroundStationWindow(QMainWindow):
         self.workspace_splitter.setObjectName("workspaceSplitter")
         self.workspace_splitter.setChildrenCollapsible(False)
 
-        self.operations = OperationsPanel()
         operations_scroll = QScrollArea()
         operations_scroll.setObjectName("operationsScroll")
         operations_scroll.setWidgetResizable(True)
@@ -489,7 +502,7 @@ class GroundStationWindow(QMainWindow):
             Qt.ScrollBarPolicy.ScrollBarAlwaysOff
         )
         operations_scroll.setFrameShape(QFrame.Shape.NoFrame)
-        operations_scroll.setWidget(self.operations)
+        operations_scroll.setWidget(self.operations.manual_panel)
         self.waypoints = WaypointPanel()
         waypoints_scroll = QScrollArea()
         waypoints_scroll.setObjectName("waypointsScroll")
@@ -524,11 +537,23 @@ class GroundStationWindow(QMainWindow):
         menu_bar.setMouseTracking(True)
         menu_bar.installEventFilter(self)
         self._drag_menu_bar = menu_bar
+        identity = self.station_identity = QWidget()
+        identity.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        identity_layout = QHBoxLayout(identity)
+        identity_layout.setContentsMargins(10, 0, 14, 0)
+        icon = QLabel()
+        icon.setPixmap(self.windowIcon().pixmap(24, 24))
+        identity_layout.addWidget(icon)
+        title = QLabel("地面站")
+        title.setObjectName("stationTitle")
+        identity_layout.addWidget(title)
+        menu_bar.setCornerWidget(identity, Qt.Corner.TopLeftCorner)
 
         self.settings_menu = menu_bar.addMenu("设置")
         self.show_log_action = QAction("显示实时日志", self)
         self.show_log_action.setCheckable(True)
-        self.show_log_action.setChecked(True)
+        self.show_log_action.setChecked(False)
+        self.log_panel.hide()
         self.show_log_action.toggled.connect(self.log_panel.setVisible)
         self.settings_menu.addAction(self.show_log_action)
         reset_layout_action = QAction("恢复默认布局", self)
@@ -556,7 +581,7 @@ class GroundStationWindow(QMainWindow):
         )
         self.login_autostart_checkbox.setChecked(autostart_path().is_file())
         self.login_autostart_checkbox.toggled.connect(self._set_login_autostart)
-        controls_layout.addWidget(self.login_autostart_checkbox)
+
         self.auto_connect_checkbox = QCheckBox("自动连接飞机")
         self.auto_connect_checkbox.setObjectName("autoConnectAircraftCheckbox")
         self.auto_connect_checkbox.setToolTip(
@@ -568,8 +593,13 @@ class GroundStationWindow(QMainWindow):
         )
         self.auto_connect_checkbox.toggled.connect(self._set_auto_connect_hardware)
         self.operations.origin_changed.connect(self._save_startup_preferences)
-        controls_layout.addWidget(self.auto_connect_checkbox)
-        self.upstream_panel_button = QPushButton("上位机通讯面板")
+        self.settings_menu.addSeparator()
+        for pref in (self.login_autostart_checkbox, self.auto_connect_checkbox):
+            pref.setContentsMargins(12, 6, 12, 6)
+            action = QWidgetAction(self.settings_menu)
+            action.setDefaultWidget(pref)
+            self.settings_menu.addAction(action)
+        self.upstream_panel_button = QPushButton("上位机通讯")
         self.upstream_panel_button.setObjectName("upstreamPanelButton")
         self.upstream_panel_button.setProperty("compact", True)
         self.upstream_panel_button.setToolTip(
@@ -577,7 +607,7 @@ class GroundStationWindow(QMainWindow):
         )
         self.upstream_panel_button.clicked.connect(self._open_upstream_panel)
         controls_layout.addWidget(self.upstream_panel_button)
-        self.camera_panel_button = QPushButton("摄像头配置面板")
+        self.camera_panel_button = QPushButton("摄像头")
         self.camera_panel_button.setObjectName("cameraPanelButton")
         self.camera_panel_button.setProperty("compact", True)
         self.camera_panel_button.setToolTip(
@@ -591,7 +621,7 @@ class GroundStationWindow(QMainWindow):
         self.file_manager_button.setToolTip("打开独立地面媒体文件管理面板")
         self.file_manager_button.clicked.connect(self._open_file_manager)
         controls_layout.addWidget(self.file_manager_button)
-        self.correction_panel_button = QPushButton("标记校准面板")
+        self.correction_panel_button = QPushButton("标记校准")
         self.correction_panel_button.setObjectName("correctionPanelButton")
         self.correction_panel_button.setProperty("compact", True)
         self.correction_panel_button.setToolTip(
@@ -603,8 +633,11 @@ class GroundStationWindow(QMainWindow):
         self.reboot_fcu_button.setProperty("role", "danger")
         self.reboot_fcu_button.setProperty("compact", True)
         self.reboot_fcu_button.clicked.connect(self._reboot_fcu)
-        controls_layout.addWidget(self.reboot_fcu_button)
-        self.exit_button = QPushButton("退出地面站")
+        self.settings_menu.addSeparator()
+        maintenance = QWidgetAction(self.settings_menu)
+        maintenance.setDefaultWidget(self.reboot_fcu_button)
+        self.settings_menu.addAction(maintenance)
+        self.exit_button = QPushButton("退出")
         self.exit_button.setObjectName("exitButton")
         self.exit_button.setProperty("role", "danger")
         self.exit_button.setProperty("compact", True)
@@ -648,7 +681,7 @@ class GroundStationWindow(QMainWindow):
             "键盘控制说明",
             "W/S：升降    I/K：前后    J/L：左右\n"
             "A/D：偏航    Space：悬停\n\n"
-            "当数值框、搜索框、日志或按钮获得焦点时，飞行快捷键自动停用。",
+            "当输入框、下拉框、表格、日志、按钮或弹窗获得焦点时，飞行快捷键停用。",
             QMessageBox.Icon.Information,
         )
 
@@ -886,7 +919,9 @@ class GroundStationWindow(QMainWindow):
                 self._startup_preferences_path,
             )
         except OSError as exc:
-            self._events.warn("startup", f"保存启动偏好失败：{exc}")
+            message = f"保存启动偏好失败，仅本次会话生效：{exc}"
+            self._events.warn("startup", message)
+            self.activity_banner.set_message(message, LogLevel.WARN)
 
     def _set_auto_connect_hardware(self, enabled: bool) -> None:
         """保存用户选择，并在开启后从正式实机连接入口开始尝试。"""
@@ -2464,6 +2499,11 @@ class GroundStationWindow(QMainWindow):
             # 起飞仍严格防重入；LAND 必须能在前一请求未终结时幂等重发。
             if "takeoff" in self._pending_commands:
                 self.operations.takeoff_button.setEnabled(False)
+                self.operations.takeoff_button.setToolTip("起飞请求尚未终结")
+            elif not self._availability.takeoff and snapshot.armed:
+                self.operations.takeoff_button.setToolTip("飞行器已武装")
+            if self._availability.land:
+                self.operations.land_button.setToolTip("请求 LAND，待回执时仍可重发")
             self._last_availability_render_key = render_key
 
         self._refresh_navigation(snapshot)
@@ -2590,34 +2630,36 @@ class GroundStationWindow(QMainWindow):
 
     def _update_status_badges(self, snapshot: VehicleSnapshot) -> None:
         """把权威快照压缩成四个可快速扫描的状态卡。"""
-        if self._ros.error:
+        if snapshot.endpoint_conflict:
+            self.link_badge.set_status("多个机载发布者", "bad")
+        elif self._ros.error:
             self.link_badge.set_status("ROS ERROR", "bad", self._ros.error)
         elif snapshot.onboard_available and snapshot.control_authority:
             self.link_badge.set_status(
-                "ONLINE · CONTROL",
+                "已取得控制权",
                 "good",
                 f"接口 {snapshot.interface_version}；租约持有者 {snapshot.lease_owner}",
             )
         elif snapshot.onboard_available:
             self.link_badge.set_status(
-                "ONLINE · READ ONLY",
+                "在线 · 无控制权",
                 "warn",
                 f"租约持有者：{snapshot.lease_owner or '无'}",
             )
         elif self._ros.ready:
-            self.link_badge.set_status("WAITING ONBOARD", "warn")
+            self.link_badge.set_status("等待机载", "warn")
         else:
             self.link_badge.set_status("ROS IDLE", "neutral", "首次连接操作时启动")
 
         if not snapshot.connected:
-            self.aircraft_badge.set_status("FCU OFFLINE", "neutral")
+            self.aircraft_badge.set_status("飞控离线", "neutral")
         elif snapshot.armed:
             self.aircraft_badge.set_status(
-                "ARMED", "bad", f"ArduPilot 模式：{snapshot.autopilot_mode or '--'}"
+                "已武装", "bad", f"ArduPilot 模式：{snapshot.autopilot_mode or '--'}"
             )
         else:
             self.aircraft_badge.set_status(
-                "CONNECTED · DISARMED",
+                "未武装",
                 "good",
                 f"ArduPilot 模式：{snapshot.autopilot_mode or '--'}",
             )
@@ -2644,11 +2686,15 @@ class GroundStationWindow(QMainWindow):
             )
 
         if snapshot.setpoint_conflict:
-            self.control_badge.set_status("SETPOINT CONFLICT", "bad")
+            self.control_badge.set_status("姿态发布冲突", "bad")
         elif snapshot.onboard_available and not snapshot.navigation_ready:
             self.control_badge.set_status(
                 f"{snapshot.navigation_frame} 定位未就绪", "warn", snapshot.navigation_detail
             )
+        elif snapshot.onboard_available and not snapshot.local_position_valid:
+            self.control_badge.set_status("位置无效", "bad")
+        elif snapshot.onboard_available and not snapshot.thrust_mode_verified:
+            self.control_badge.set_status("推力未验证", "warn")
         elif snapshot.controller_active:
             self.control_badge.set_status(
                 f"{snapshot.control_rate_hz:.1f} Hz",
@@ -2657,21 +2703,22 @@ class GroundStationWindow(QMainWindow):
                 f"超期 {snapshot.deadline_miss_count} 次；"
                 f"hover throttle {snapshot.hover_throttle:.3f}",
             )
-        elif snapshot.onboard_available and (
-            not snapshot.local_position_valid or not snapshot.thrust_mode_verified
-        ):
-            self.control_badge.set_status("PREFLIGHT WAIT", "warn")
         else:
-            self.control_badge.set_status("IDLE", "neutral")
+            self.control_badge.set_status("空闲" if snapshot.onboard_available else "--", "neutral")
 
         names = {
-            "none": "未初始化",
-            "simulation": "本地 SITL 仿真",
-            "hardware": "实机机载服务",
+            "none": "未连接",
+            "simulation": "SITL 仿真",
+            "hardware": "实机",
         }
-        set_text_if_changed(
-            self.connection_label, f"环境 · {names[self._connection_mode]}"
-        )
+        label = names[self._connection_mode]
+        if self._communication_busy:
+            label = "检测中"
+        elif self._pending_environment_mode != "none" and self._workflow_busy:
+            label = names[self._pending_environment_mode] + " · 启动中"
+        elif self._cleanup_thread is not None and self._cleanup_thread.is_alive():
+            label = "清理中"
+        set_text_if_changed(self.connection_label, label)
 
     # ---- 快捷键与对话框 ----
 
@@ -2679,6 +2726,8 @@ class GroundStationWindow(QMainWindow):
     def _focus_is_input() -> bool:
         """输入/日志/按钮聚焦时不把按键解释为飞行命令。"""
         focus = QApplication.focusWidget()
+        if QApplication.activeModalWidget() or QApplication.activePopupWidget():
+            return True
         return isinstance(
             focus,
             (
@@ -2688,6 +2737,7 @@ class GroundStationWindow(QMainWindow):
                 QTextEdit,
                 QPlainTextEdit,
                 QAbstractButton,
+                QAbstractItemView,
             ),
         )
 

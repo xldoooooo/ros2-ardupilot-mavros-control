@@ -10,7 +10,7 @@ from tests.support.qt import (
 )
 from dataclasses import replace
 from unittest.mock import patch
-from PySide6.QtCore import QEvent, QObject, Qt
+from PySide6.QtCore import QEvent, QObject, QPoint, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLabel, QMessageBox, QPushButton
 from ground_station_core.event_log import EventLog, LogLevel
@@ -112,19 +112,25 @@ def test_compact_status_menu_shadow_and_external_entries_are_present() -> None:
             "设置",
             "帮助",
         ]
-        assert [action.text() for action in window.settings_menu.actions()] == [
+        assert [action.text() for action in window.settings_menu.actions()[:2]] == [
             "显示实时日志",
             "恢复默认布局",
         ]
+        window.settings_menu.popup(window.mapToGlobal(QPoint(30, 40)))
+        _application().processEvents()
+        assert window.login_autostart_checkbox.isVisible()
+        assert window.auto_connect_checkbox.isVisible()
+        assert window.reboot_fcu_button.isVisible()
+        window.settings_menu.hide()
         assert window.upstream_panel_button.isVisible()
-        assert window.upstream_panel_button.text() == "上位机通讯面板"
+        assert window.upstream_panel_button.text() == "上位机通讯"
         assert window.camera_panel_button.isVisible()
-        assert window.camera_panel_button.text() == "摄像头配置面板"
+        assert window.camera_panel_button.text() == "摄像头"
         assert window.correction_panel_button.isVisible()
-        assert window.correction_panel_button.text() == "标记校准面板"
+        assert window.correction_panel_button.text() == "标记校准"
         assert not hasattr(window, "terminal_button")
         assert window.exit_button.isVisible()
-        assert window.exit_button.text() == "退出地面站"
+        assert window.exit_button.text() == "退出"
         assert window.exit_button.property("role") == "danger"
         assert window.camera_panel_button.x() > window.upstream_panel_button.x()
         assert window.correction_panel_button.x() > window.camera_panel_button.x()
