@@ -326,3 +326,32 @@ def test_footer_shares_journal_and_keeps_event_filters_while_collapsed() -> None
         assert sum(name == "start" for name, _ in window._upstream.calls) == 1
     finally:
         _close_window(window)
+
+
+def test_short_desktop_keeps_flight_controls_visible_above_scrollable_details() -> None:
+    """高缩放小屏展开详情与日志时，中间区域滚动，接管动作和完整遥测仍可达。"""
+    from tests.support.qt import _wait_for
+
+    window, ros = _window(_operational_snapshot(armed=True))
+    try:
+        window._initialize_simulation()
+        window.resize(850, 470)
+        panel = window.operations
+        panel.engineering_toggle.click()
+        area = window.work_scroll
+        bar = area.verticalScrollBar()
+        _wait_for(lambda: bar.maximum() > 0 and (
+            panel.attitude_value.height() >= panel.attitude_value.minimumSizeHint().height()
+        ))
+        window.log_buttons[0].click()
+        _wait_for(lambda: not window.log_panel.visibleRegion().isEmpty() and bar.value() > 0)
+        for button in (panel.hover_button, panel.land_button):
+            assert button.isEnabled() and button.visibleRegion().contains(button.rect().center())
+        assert not ros.calls
+        ros.current_snapshot = replace(ros.current_snapshot, onboard_available=False)
+        window._refresh()
+        assert window.aircraft_badge.value_label.text() == "飞控未知"
+        assert window.mode_badge.value_label.text() == window.control_badge.value_label.text() == "--"
+        assert panel.control_authority_chip.property("tone") != "good"
+    finally:
+        _close_window(window)

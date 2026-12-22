@@ -35,6 +35,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QScrollArea,
     QSizePolicy,
     QSplitter,
     QStackedWidget,
@@ -240,7 +241,7 @@ class GroundStationWindow(QMainWindow):
         self.setObjectName("groundStationWindow")
         self._configure_window_chrome()
         self.resize(1600, 920)
-        self.setMinimumSize(940, 610)
+        self.setMinimumSize(820, 440)
         self._build_ui()
         if "origin" in self._startup_preferences:
             self.operations.set_origin(self._startup_preferences["origin"])
@@ -378,6 +379,9 @@ class GroundStationWindow(QMainWindow):
         if hasattr(self, "control_badge"):
             for badge in (self.link_badge, self.aircraft_badge, self.mode_badge, self.control_badge):
                 badge.title_label.setVisible(event.size().width() >= 1200)
+            self.operations.hover_button.setText(
+                "制动并悬停" if event.size().width() < 940 else "制动并悬停  SPACE"
+            )
 
     def changeEvent(self, event: QEvent) -> None:  # noqa: N802 - Qt API
         """最大化状态变化后在下一事件周期刷新阴影留边。"""
@@ -511,7 +515,21 @@ class GroundStationWindow(QMainWindow):
         self.main_splitter.setStretchFactor(0, 1)
         self.main_splitter.setStretchFactor(1, 0)
         self.main_splitter.setSizes((620, 220))
-        root.addWidget(self.main_splitter, 1)
+        # 小屏同时展开详情与日志时允许纵向滚动，起降及接管按钮始终在滚动区外。
+        self.work_scroll = QScrollArea()
+        self.work_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.work_scroll.setWidgetResizable(True)
+        body = QWidget()
+        body_layout = QVBoxLayout(body)
+        body_layout.setContentsMargins(0, 0, 0, 0)
+        body_layout.setSpacing(5)
+        body_layout.addWidget(self.operations.engineering_panel)
+        body_layout.addWidget(self.main_splitter, 1)
+        self.work_scroll.setWidget(body)
+        self.operations.engineering_toggle.toggled.connect(
+            lambda expanded: self.work_scroll.verticalScrollBar().setValue(0) if expanded else None
+        )
+        root.addWidget(self.work_scroll, 1)
 
         footer = QHBoxLayout()
         footer.setSpacing(3)
@@ -548,10 +566,20 @@ class GroundStationWindow(QMainWindow):
 
     def _set_log_visible(self, visible: bool) -> None:
         self.log_pages.setVisible(visible)
+        if visible:
+            QTimer.singleShot(0, self, self._reveal_log)
         for index, button in enumerate(self.log_buttons):
             selected = visible and self.log_pages.currentIndex() == index
             button.setChecked(selected)
             button.setText(button.accessibleName() + (" ▾" if selected else " ▸"))
+
+    def _reveal_log(self) -> None:
+        """等待分隔条分配日志高度，矮窗口打开时直接看到日志。"""
+        if self.log_pages.isVisible():
+            self.work_scroll.widget().layout().activate()
+            QApplication.sendEvent(self.work_scroll, QEvent(QEvent.Type.LayoutRequest))
+            bar = self.work_scroll.verticalScrollBar()
+            bar.setValue(bar.maximum())
 
     def _build_menu_bar(self) -> None:
         """构建设置/帮助菜单与右上角窗口控制条。"""
@@ -704,6 +732,7 @@ class GroundStationWindow(QMainWindow):
             "键盘控制说明",
             "W/S：升降    I/K：前后    J/L：左右\n"
             "A/D：偏航    Space：悬停\n\n"
+            "点击手动操纵卡片的空白处可恢复键盘焦点。\n"
             "当输入框、下拉框、表格、日志、按钮或弹窗获得焦点时，飞行快捷键停用。",
             QMessageBox.Icon.Information,
         )
@@ -913,6 +942,10 @@ class GroundStationWindow(QMainWindow):
         enabled = focus is not None and focus.window() is self and not self._focus_is_input()
         for shortcut in self._shortcuts:
             shortcut.setEnabled(enabled)
+        set_text_if_changed(
+            self.operations.keyboard_hint,
+            "键盘快捷键已启用" if enabled else "点击卡片空白处使用快捷键",
+        )
 
     def _start_ros(self) -> None:
         """显式请求时创建 ROS 客户端；单纯打开窗口不会加入远端 DDS 图。"""
@@ -2261,7 +2294,7 @@ class GroundStationWindow(QMainWindow):
             self.activity_banner.set_message(message, LogLevel.WARN)
             self._events.warn("waypoints", message)
             return None
-        self.workspace.submitted(values, local_coordinates)
+        self.workspace.submitted(values, local_coordinates, upstream=upstream)
         self._waypoint_running = True
         self._pending_commands.add("waypoints")
         # 新任务先清掉上一任务进度；同一任务后续 RUNNING 回报不会重置。
@@ -2692,7 +2725,9 @@ class GroundStationWindow(QMainWindow):
         else:
             self.link_badge.set_status("ROS IDLE", "neutral", "首次连接操作时启动")
 
-        if not snapshot.connected:
+        if not snapshot.onboard_available:
+            self.aircraft_badge.set_status("飞控未知", "neutral")
+        elif not snapshot.connected:
             self.aircraft_badge.set_status("飞控离线", "neutral")
         elif snapshot.armed:
             self.aircraft_badge.set_status(
@@ -2705,7 +2740,9 @@ class GroundStationWindow(QMainWindow):
                 f"ArduPilot 模式：{snapshot.autopilot_mode or '--'}",
             )
 
-        if snapshot.vehicle_abnormal:
+        if not snapshot.onboard_available:
+            self.mode_badge.set_status("--", "neutral", "等待机载状态")
+        elif snapshot.vehicle_abnormal:
             self.mode_badge.set_status(
                 "无人机状态异常",
                 "bad",
@@ -2736,7 +2773,7 @@ class GroundStationWindow(QMainWindow):
             self.control_badge.set_status("位置无效", "bad")
         elif snapshot.onboard_available and not snapshot.thrust_mode_verified:
             self.control_badge.set_status("推力未验证", "warn")
-        elif snapshot.controller_active:
+        elif snapshot.onboard_available and snapshot.controller_active:
             self.control_badge.set_status(
                 f"{snapshot.control_rate_hz:.1f} Hz",
                 "good",

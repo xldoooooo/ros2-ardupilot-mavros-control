@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from pathlib import Path
 
-from PySide6.QtCore import QSignalBlocker, QSize, Qt, Signal
+from PySide6.QtCore import QEvent, QSignalBlocker, QSize, Qt, Signal
 from PySide6.QtGui import (
     QIntValidator,
     QDragEnterEvent,
@@ -361,13 +361,14 @@ class WaypointPanel(QWidget):
             compact.addWidget(check)
         compact.addWidget(QLabel("Tag ID"))
         self.property_tag = QLineEdit()
+        self._property_row = -1
+        self.property_tag.installEventFilter(self)
         self.property_tag.setAccessibleName("选中航点的 Tag ID")
         self.property_tag.setValidator(TagValidator(self.property_tag))
         self.property_tag.setMaximumWidth(132)
         self.property_tag.textEdited.connect(lambda text: self._edit_waypoint_attribute(
             self.table.currentRow(), "calibration_tag_id", int(text)
         ) if self.property_tag.hasAcceptableInput() else None)
-        self.property_tag.editingFinished.connect(self._sync_properties)
         compact.addWidget(self.property_tag)
         card.content_layout.addWidget(self.properties_row)
         self.table.compact_changed.connect(self._sync_properties)
@@ -845,12 +846,18 @@ class WaypointPanel(QWidget):
         self.status_label.setText(f"已修改本地航点 #{row + 1} 的属性，尚未上传。")
         self.waypoints_changed.emit(f"已修改航点 #{row + 1} 的 {field}")
 
+    def eventFilter(self, watched, event):  # noqa: N802
+        """空白等中间态不触发 editingFinished，离开编辑框时仍须回显最后有效值。"""
+        if watched is self.property_tag and event.type() == QEvent.Type.FocusOut:
+            self._sync_properties()
+        return super().eventFilter(watched, event)
+
     def _sync_properties(self) -> None:
         """窄表用当前行下方的同一组字段编辑；切换布局只同步显示。"""
         row = self.table.currentRow()
         valid = 0 <= row < len(self._waypoints)
-        compact = self.table.compact
-        self.expand_button.setVisible(compact)
+        compact = self.table.compact or self.property_tag.hasFocus()
+        self.expand_button.setVisible(self.table.compact)
         self.properties_row.setVisible(compact and valid)
         self.properties_row.setEnabled(self._editing_enabled)
         self.selected_detail.setVisible(not compact and valid)
@@ -861,8 +868,9 @@ class WaypointPanel(QWidget):
         self.properties_label.setText(f"点 {row + 1}")
         for name, check in self.property_checks.items():
             check.setChecked(getattr(point, name))
-        if not self.property_tag.hasFocus():
+        if not self.property_tag.hasFocus() or self._property_row != row:
             self.property_tag.setText(str(point.calibration_tag_id))
+        self._property_row = row
 
     def set_source(self, source: str) -> None:
         """明确手动上传和导出的唯一对象。"""
@@ -927,6 +935,7 @@ class WaypointPanel(QWidget):
 
     def _refresh_table(self, selected_row: int | None = None) -> None:
         """重建坐标、独立复选框和 Tag ID；阻断刷新信号，保留全部属性。"""
+        self._property_row = -1
         self.table.populate(self._waypoints, selected_row if selected_row is not None else -1)
         self._update_local_controls()
 
@@ -1066,8 +1075,9 @@ class WaypointPanel(QWidget):
         if snapshot.calibration_active or snapshot.calibration_detail:
             phase = "校准中" if snapshot.calibration_active else "校准状态"
             job = f"（job: {snapshot.calibration_job_id}）" if snapshot.calibration_job_id else ""
+            target = f"航点 #{snapshot.waypoint_index} " if snapshot.waypoint_index > 0 else ""
             details.append(
-                f"航点 #{snapshot.waypoint_index} {phase}{job}："
+                f"{target}{phase}{job}："
                 f"{snapshot.calibration_detail or '等待校准服务状态'}"
             )
         if self.selected_strategy() is WaypointFlightStrategy.LINE_FOLLOW:
@@ -1082,11 +1092,15 @@ class WaypointPanel(QWidget):
         # 任务失败后普通直线模式也保留可靠结果，不能被下一帧遥测隐藏。
         if self._result_message:
             details.append(self._result_message)
+        # 中断或发布者冲突时保留历史数据，禁止用残留索引更新完成数。
+        available = snapshot.onboard_available and not snapshot.endpoint_conflict
+        if details and not available:
+            details.insert(0, "机载状态不可用，以下为最近记录")
         message = "\n".join(details)
         set_tooltip_if_changed(self.progress, message)
         set_text_if_changed(self.status_label, message)
         self.status_label.setVisible(bool(message))
-        if self._progress_tracking and snapshot.waypoint_count > 0:
+        if available and self._progress_tracking and snapshot.waypoint_count > 0:
             self.progress.setRange(0, snapshot.waypoint_count)
             # 校准/接管后的索引仍可能停在末点；只有可靠成功终态能填满最后一格。
             progress_value = self.progress.value()

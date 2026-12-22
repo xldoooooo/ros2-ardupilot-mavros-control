@@ -237,7 +237,6 @@ class OperationsPanel(QWidget):
         self.manual_card.installEventFilter(self)
         root.addWidget(self.environment_card)
         root.addWidget(self.flight_card)
-        root.addWidget(self.engineering_panel)
 
     def eventFilter(self, watched, event):  # noqa: N802
         """手动面板与常驻飞行条的宽度独立变化。"""
@@ -434,6 +433,10 @@ class OperationsPanel(QWidget):
             "分别调整单次输入灵敏度，机载 100 Hz C++ PD+DOB 执行。",
         )
         card.content_layout.setSpacing(7)
+        card.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+        self.keyboard_hint = QLabel("点击卡片空白处使用快捷键")
+        self.keyboard_hint.setObjectName("mutedLabel")
+        card.title_row.addWidget(self.keyboard_hint)
         self.motion_buttons: dict[str, QPushButton] = {}
         self._motion_vectors: dict[
             str, tuple[float, float, float, float]
@@ -653,7 +656,7 @@ class OperationsPanel(QWidget):
         self.engineering_toggle.toggled.connect(self._set_engineering_visible)
 
 
-        self.engineering_panel = QFrame()
+        self.engineering_panel = QFrame(self)
         self.engineering_panel.setObjectName("manualEngineeringPanel")
         self.engineering_panel.setMinimumWidth(580)
         self.engineering_panel.setSizePolicy(
@@ -816,7 +819,7 @@ class OperationsPanel(QWidget):
         """创建一个标题、醒目数值和单位组成的摘要卡片。"""
         metric = QFrame()
         metric.setObjectName("manualSummaryMetric")
-        metric.setMinimumWidth(82)
+        metric.setMinimumWidth(74)
         layout = QVBoxLayout(metric)
         layout.setContentsMargins(6, 2, 4, 2)
         layout.setSpacing(1)
@@ -1127,7 +1130,7 @@ class OperationsPanel(QWidget):
             f"{math.degrees(snapshot.target_yaw_rate):+.1f}" if online else "--",
         )
 
-        authority = bool(snapshot.control_authority)
+        authority = snapshot.onboard_available and not snapshot.endpoint_conflict and snapshot.control_authority
         self._set_status_chip(
             self.control_authority_chip,
             "控制权 · 已取得" if authority else "控制权 · 未取得",

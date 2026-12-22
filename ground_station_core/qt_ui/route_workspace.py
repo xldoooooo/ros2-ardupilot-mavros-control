@@ -91,6 +91,7 @@ class RouteWorkspace(QWidget):
         self._active_source = 0
         self._sent: int | None = None
         self._stacked = False
+        self.setMinimumHeight(250)
         self._progress = (0, -1)
         self._tables = (panel.table, self.original.table, self.execution.table)
         root = QVBoxLayout(self)
@@ -156,6 +157,8 @@ class RouteWorkspace(QWidget):
         stacked = event.size().width() < needed + (28 if self._stacked else 0)
         if stacked != self._stacked:
             self._stacked = stacked
+            # 纵向布局给画布和表格留出阅读高度，外层负责整页滚动。
+            self.setMinimumHeight(615 if stacked else 250)
             self.splitter.setOrientation(Qt.Orientation.Vertical if stacked else Qt.Orientation.Horizontal)
             self.reset_sizes()
 
@@ -235,11 +238,11 @@ class RouteWorkspace(QWidget):
         self.panel.set_source("本地")
         self._draw_progress()
 
-    def submitted(self, values, local_coordinates: bool) -> None:
-        """记录已提交的实际列表，避免把不同坐标系的返航进度投射到活动航点。"""
-        self._sent = (
-            None if local_coordinates or tuple(values) != self.panel.waypoints else self._active_source
-        )
+    def submitted(self, values, local_coordinates: bool, *, upstream: bool = False) -> None:
+        """返航不映射列表，手动上传也不带 03 的业务点号与照片映射。"""
+        self._sent = None
+        if not local_coordinates and tuple(values) == self.panel.waypoints:
+            self._sent = self._active_source if upstream else 0
         self._progress = (0, -1)
         self._draw_progress()
 
@@ -263,7 +266,12 @@ class RouteWorkspace(QWidget):
         status = self.panel.progress.format()
         if self._sent is None and not running and not self.panel.waypoints:
             status = "等待航点"
-        if running and snapshot.onboard_available and snapshot.active_mode is FlightMode.WAYPOINT:
+        available = snapshot.onboard_available and not snapshot.endpoint_conflict
+        if running:
+            set_text_if_changed(self.panel.send_button, "任务执行中…" if available else "等待机载状态…")
+        if (running or sequence) and not available:
+            phase = "机载状态不可用 · 上次进度"
+        elif running and snapshot.active_mode is FlightMode.WAYPOINT:
             current = snapshot.waypoint_index - 1
             if 0 <= current < snapshot.waypoint_count:
                 status = f"目标 {current + 1}/{snapshot.waypoint_count}  ·  已完成 {completed}"
@@ -276,4 +284,5 @@ class RouteWorkspace(QWidget):
             self._draw_progress()
         text = "  ·  ".join(filter(None, (phase, status)))
         set_text_if_changed(self.summary, text)
-        set_tooltip_if_changed(self.summary, text)
+        detail = "" if self.panel.status_label.isHidden() else self.panel.status_label.text()
+        set_tooltip_if_changed(self.summary, "\n".join(filter(None, (text, detail))))

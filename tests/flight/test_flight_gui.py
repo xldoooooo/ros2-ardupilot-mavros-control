@@ -530,6 +530,15 @@ def test_input_focus_blocks_keyboard_flight_shortcut() -> None:
         QTest.keyClick(window, Qt.Key.Key_W)
         _application().processEvents()
         assert ros.calls == [("motion", (0.0, 0.0, 0.2, 0.0))]
+
+        QTest.mouseClick(window.manual_button, Qt.MouseButton.LeftButton)
+        QTest.keyClick(window.manual_button, Qt.Key.Key_W)
+        assert len(ros.calls) == 1
+        card = window.operations.manual_card
+        QTest.mouseClick(card, Qt.MouseButton.LeftButton, pos=QPoint(6, 6))
+        _wait_for(card.hasFocus)
+        QTest.keyClick(card, Qt.Key.Key_W)
+        assert ros.calls == [("motion", (0.0, 0.0, 0.2, 0.0))] * 2
     finally:
         _close_window(window)
 

@@ -217,7 +217,9 @@ class RouteTable(QTableWidget):
                     cell.setText(cell.data(Qt.ItemDataRole.UserRole)[int(compact)])
             self.compact_changed.emit(compact)
         widths = self._widths.copy()
-        height = max(30, self.fontMetrics().height() + 10)
+        # 宽裕时增大点击区域，长列表仍保持紧凑。
+        height = max(30, self.fontMetrics().height() + 10,
+                     min(42, self.viewport().height() // max(6, self.rowCount())))
         if compact:
             widths[5:9] = [0] * 4
             widths[9] = max(self.fontMetrics().horizontalAdvance("巡检+校准 · 重开") + 14,
@@ -236,6 +238,11 @@ class RouteTable(QTableWidget):
         super().resizeEvent(event)
         if getattr(self, "_widths", None):
             self._fit()
+
+    def closeEditor(self, editor, hint):  # noqa: N802
+        """Tag 编辑中暂缓收列，结束后按当前可用宽度重新判断。"""
+        super().closeEditor(editor, hint)
+        self._fit()
 
     def changeEvent(self, event):
         super().changeEvent(event)

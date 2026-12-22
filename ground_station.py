@@ -129,6 +129,8 @@ def main() -> None:
     application.setWindowIcon(QIcon(str(ICON_PATH)))
     apply_theme(application)
     window = GroundStationWindow()
+    # 高缩放笔记本按可用逻辑尺寸启动，避免右侧降落按钮落在桌面外。
+    window.resize(window.size().boundedTo(window.screen().availableGeometry().size()))
     window.show()
 
     # Python 信号处理器只写入一个待处理槽；Qt 定时器再从主事件循环发起退出，

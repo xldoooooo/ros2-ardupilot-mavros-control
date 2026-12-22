@@ -1084,6 +1084,16 @@ def test_offline_comparison_pages_do_not_restage_or_upload() -> None:
         assert not changed and not ros.calls and not window._environment.preview_modes
         assert panel.waypoints == received and window._upstream_route is route
 
+        # 手动上传活动列表时，不能给只读业务页错误标注任务进度。
+        workspace.submitted(received, False)
+        snapshot = replace(ros.current_snapshot, active_mode=FlightMode.WAYPOINT,
+                           waypoint_index=1, waypoint_count=1)
+        workspace.update_status(snapshot, True, None)
+        assert window.preview.canvas.current == 0
+        workspace.show_page(1)
+        assert window.preview.canvas.current == -1
+        workspace.show_page(0)
+
         panel._edit_waypoint(0, 1, 5.0)
         assert window._upstream_route is None
         assert "请重发 02" in workspace.notice.text()
@@ -1138,6 +1148,27 @@ def test_resizing_and_observing_locked_route_never_changes_flight() -> None:
         assert not changes and panel.waypoints == points
         QTest.keyClick(editor, Qt.Key.Key_Escape)
 
+        window.resize(1600, 920)
+        window.workspace_splitter.setSizes((1100, 490))
+        QTest.qWait(40)
+        table.selectRow(0)
+        tag = panel.property_tag
+        tag.setFocus()
+        tag.selectAll()
+        QTest.keyClick(tag, Qt.Key.Key_Backspace)
+        assert not tag.text()
+        window.workspace_splitter.setSizes((600, 990))
+        QTest.qWait(40)
+        assert tag.hasFocus() and not tag.text() and not changes
+        window.preview.row_selected.emit(1)
+        assert tag.text() == "11"
+        tag.setFocus()
+        tag.selectAll()
+        QTest.keyClick(tag, Qt.Key.Key_Backspace)
+        table.setFocus()
+        assert tag.text() == "11" and not panel.properties_row.isVisible()
+        assert not changes and panel.waypoints == points
+
         window.workspace.submitted(points, False)
         window._waypoint_running = True
         panel.set_result("执行中", True)
@@ -1154,6 +1185,11 @@ def test_resizing_and_observing_locked_route_never_changes_flight() -> None:
             QTest.keyClick(table, key)
         assert window.preview.canvas.current == 1 and window.preview.canvas.selected == 0
         assert table.isEnabled() and not table.item(0, 6).flags() & Qt.ItemFlag.ItemIsUserCheckable
+        ros.current_snapshot = replace(ros.current_snapshot, onboard_available=False, waypoint_index=1)
+        window._refresh()
+        assert "上次进度" in window.workspace.summary.text()
+        assert "最近记录" in panel.status_label.text() and panel.progress.value() == 1
+        assert window.preview.canvas.current == -1 and not window.preview.canvas.trace
         assert not changes and not ros.calls
     finally:
         _close_window(window)

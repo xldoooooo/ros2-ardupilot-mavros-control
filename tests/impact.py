@@ -46,6 +46,7 @@ CAMERA_GUI = tuple(
         "test_playback_metrics_freeze_on_pause_and_ignore_service_metrics",
         "test_every_panel_combo_and_spinbox_ignores_wheel",
         "test_small_preview_reserves_controls_with_video_and_media_details",
+        "test_panel_preserves_draft_and_separates_viewer_from_device_status",
     )
 )
 # 专项与业务组可取并集；业务目录已经覆盖的专项用例只运行一次。
