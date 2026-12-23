@@ -48,14 +48,31 @@ COLORS = {
 class EnvironmentTheme(NamedTuple):
     accent: str
     header: str
+    hover: str
     watermark: str
 
 
 # 仅顶部导航栏按环境着色，预览保留灰色文字标识。
 ENVIRONMENT_THEMES = {
-    "none": EnvironmentTheme("#566879", "#e5ebf0", ""),
-    "simulation": EnvironmentTheme("#1269a5", "#cde8fc", "SIMULATION"),
-    "hardware": EnvironmentTheme("#ad4b09", "#ffdfbd", "REAL"),
+    "none": EnvironmentTheme("#566879", "#e5ebf0", "#f7f9fa", ""),
+    "simulation": EnvironmentTheme("#1269a5", "#cde8fc", "#eaf6ff", "SIMULATION"),
+    "hardware": EnvironmentTheme("#ad4b09", "#ffdfbd", "#fff2e4", "REAL"),
+}
+
+
+class ActivityColors(NamedTuple):
+    text: str
+    background: str
+    effect: str
+
+
+# 扫光和光晕使用同色系的亮色，避免半透明深色压暗文字。
+ACTIVITY_COLORS = {
+    "neutral": ActivityColors(COLORS["muted"], COLORS["inactive"], "#8a9bab"),
+    "active": ActivityColors(COLORS["accent"], COLORS["accent_soft"], "#2d91eb"),
+    "good": ActivityColors(COLORS["success"], COLORS["success_soft"], "#20ad80"),
+    "warn": ActivityColors(COLORS["warning"], COLORS["warning_soft"], "#f2aa13"),
+    "bad": ActivityColors(COLORS["danger"], COLORS["danger_soft"], "#ef4444"),
 }
 
 
@@ -334,17 +351,13 @@ QWidget#windowControlStrip QPushButton[compact="true"] {{
     padding: 0 10px;
 }}
 QWidget#windowControlStrip QPushButton[compact="true"]:disabled {{ color: {COLORS['disabled']}; }}
-QWidget#windowControlStrip QPushButton[compact="true"]:hover {{
-    background: #e7f2fa;
-    color: {COLORS['accent']};
-}}
 QWidget#windowControlStrip QPushButton#exitButton {{ color: {COLORS['danger']}; }}
-QPushButton:focus, QToolButton:focus {{ border-color: {COLORS['accent']}; }}
-QWidget#windowControlStrip QPushButton[compact="true"]:checked {{
-    color: {COLORS['accent']};
-    border-color: #b9d8ee;
-    background: {COLORS['accent_soft']};
+QWidget#windowControlStrip QPushButton#exitButton:enabled:hover {{
+    color: {COLORS['danger_hover']};
+    background: {COLORS['danger_soft']};
 }}
+QWidget#windowControlStrip QPushButton#exitButton:focus {{ border-color: {COLORS['danger']}; }}
+QPushButton:focus, QToolButton:focus {{ border-color: {COLORS['accent']}; }}
 QPushButton#navigationMode {{
     padding: 0; background: {COLORS['surface_alt']}; border-color: {COLORS['border']};
 }}
@@ -360,16 +373,8 @@ QPushButton#navigationMode:disabled QLabel[selected="true"] {{
 }}
 QPushButton#navigationMode:hover {{ border-color: {COLORS['accent']}; }}
 QLabel#readiness {{ font-weight: 700; color: {COLORS['muted']}; }}
-QLabel#readiness[tone="good"] {{ color: {COLORS['success']}; }}
-QLabel#readiness[tone="warn"] {{ color: {COLORS['warning']}; }}
-QLabel#readiness[tone="bad"] {{ color: {COLORS['danger']}; }}
-QLabel#readiness[tone="active"] {{ color: {COLORS['accent']}; }}
 QLabel#flightFact {{ padding: 0 5px; font-weight: 600; }}
 QFrame#activityBanner {{ background: {COLORS['inactive']}; border: none; }}
-QFrame#activityBanner[displayTone="active"] {{ background: {COLORS['accent_soft']}; }}
-QFrame#activityBanner[displayTone="good"] {{ background: {COLORS['success_soft']}; }}
-QFrame#activityBanner[displayTone="warn"] {{ background: {COLORS['warning_soft']}; }}
-QFrame#activityBanner[displayTone="bad"] {{ background: {COLORS['danger_soft']}; }}
 QMenuBar {{
     background: {COLORS['surface']};
     border-bottom: 1px solid {COLORS['border']};
@@ -666,14 +671,29 @@ QToolTip {{ background: #243342; color: white; border: none; padding: 5px; }}
 """
 
 
+for tone, colors in ACTIVITY_COLORS.items():
+    STYLE_SHEET += f"""
+QLabel#readiness[tone="{tone}"] {{ color: {colors.text}; }}
+QFrame#activityBanner[displayTone="{tone}"] {{ background: {colors.background}; }}
+"""
+
 for mode, theme in ENVIRONMENT_THEMES.items():
     STYLE_SHEET += f"""
 QMenuBar[environment="{mode}"], QFrame#windowControlStrip[environment="{mode}"] {{
     background: {theme.header};
     border-color: {theme.accent};
 }}
+QMenuBar[environment="{mode}"]::item:selected,
+QWidget#windowControlStrip QPushButton[environment="{mode}"]:enabled:!checked:!pressed:hover {{
+    color: {theme.accent};
+    background: {theme.hover};
+}}
+QWidget#windowControlStrip QPushButton[environment="{mode}"]:focus {{
+    border-color: {theme.accent};
+}}
 QLabel#environmentChip[environment="{mode}"],
-QWidget#windowControlStrip QPushButton[environment="{mode}"]:checked {{
+QWidget#windowControlStrip QPushButton[environment="{mode}"]:enabled:checked,
+QWidget#windowControlStrip QPushButton[environment="{mode}"]:enabled:pressed {{
     color: white;
     background: {theme.accent};
     border-color: {theme.accent};

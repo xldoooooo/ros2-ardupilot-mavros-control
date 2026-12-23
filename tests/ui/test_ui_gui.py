@@ -15,7 +15,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLabel, QMessageBox, QPushButton
 from ground_station_core.event_log import EventLog, LogLevel
 from ground_station_core.qt_ui.log_panel import LogPanel
-from ground_station_core.qt_ui.theme import COLORS
+from ground_station_core.qt_ui.theme import COLORS, ENVIRONMENT_THEMES
 
 
 def test_log_panel_combines_independent_source_generated_levels() -> None:
@@ -106,6 +106,9 @@ def test_stable_refresh_skips_reapplying_unchanged_widget_state() -> None:
 
 def test_environment_theme_tracks_session_and_clears_preview_on_disconnect() -> None:
     """环境色和水印跟随会话，重复遥测刷新不重建预览底图。"""
+    from PySide6.QtGui import QPainter, QPixmap
+    from PySide6.QtWidgets import QStyle, QStyleOptionButton
+
     window, ros = _window(_operational_snapshot(armed=False))
     canvas = window.preview.canvas
     try:
@@ -123,6 +126,24 @@ def test_environment_theme_tracks_session_and_clears_preview_on_disconnect() -> 
             assert window.connection_label.text() == text
             assert window.menuBar().property("environment") == mode
             assert window.flight_panel_button.property("environment") == mode
+            theme = ENVIRONMENT_THEMES[mode]
+            for button, expected in (
+                (window.camera_panel_button, theme.hover),
+                (window.flight_panel_button, theme.accent),
+                (window.maximize_button, theme.hover),
+                (window.exit_button, COLORS["danger_soft"]),
+                (window.close_button, COLORS["danger"]),
+            ):
+                # 离屏桌面可能比窗口窄，直接用控件样式绘制悬停态。
+                option = QStyleOptionButton()
+                button.initStyleOption(option)
+                option.state |= QStyle.StateFlag.State_MouseOver
+                pixmap = QPixmap(button.size())
+                pixmap.fill(Qt.GlobalColor.transparent)
+                with QPainter(pixmap) as painter:
+                    button.style().drawControl(QStyle.ControlElement.CE_PushButton, option, painter, button)
+                pixel = pixmap.toImage().pixelColor(5, button.height() // 2)
+                assert pixel.name() == expected, button.text()
             assert window.operations.environment_card.property("environment") is None
             assert window.log_buttons[0].property("environment") is None
             assert canvas._background.name() == COLORS["surface_alt"]
@@ -306,6 +327,21 @@ def test_activity_banner_animation_lifecycle_and_rendering() -> None:
         banner._animation.setCurrentTime(800)
         assert first != banner.grab().toImage()
         assert banner._animation.loopCount() == -1
+
+        # 半程扫光峰值在 54.5% 处，切换主状态应立即变色，不能重启动画。
+        banner._animation.setCurrentTime(700)
+        for tone in ("active", "warn", "good", "neutral"):
+            banner.set_status("状态", tone)
+            assert banner._animation.currentTime() == 700
+            image = banner.grab().toImage()
+            peak = image.pixelColor(round(image.width() * 0.545), image.height() // 2)
+            assert peak != image.pixelColor(image.width() - 10, image.height() // 2)
+            if tone == "warn":
+                assert peak.red() > peak.green() > peak.blue()
+            elif tone == "good":
+                assert peak.green() > peak.blue() > peak.red()
+            elif tone == "active":
+                assert peak.blue() > peak.green() > peak.red()
 
         banner.set_message("完成", LogLevel.INFO)
         banner._animation.setCurrentTime(600)

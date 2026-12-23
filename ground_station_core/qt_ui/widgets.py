@@ -29,7 +29,7 @@ from PySide6.QtWidgets import (
 
 from ..event_log import LogLevel
 from .cached_shadow import CachedShadowEffect
-from .theme import CONTROL_HEIGHT, CONTROL_RADIUS
+from .theme import ACTIVITY_COLORS, CONTROL_HEIGHT, CONTROL_RADIUS
 
 
 def repolish(widget: QWidget) -> None:
@@ -402,6 +402,7 @@ class ActivityBanner(QFrame):
         layout.addWidget(self.message_label, 1)
         self._detail = ""
         self._tone = "neutral"
+        self._effect_color = ACTIVITY_COLORS["neutral"].effect
         self._message = ""
         self._event_state = "idle"
         self._expiry = QTimer(self)
@@ -444,7 +445,7 @@ class ActivityBanner(QFrame):
     def _animate(self, value: float) -> None:
         """每帧只更新绘制参数，不重建样式或布局。"""
         self._phase = float(value)
-        color = QColor("#20ad67" if self._state == "success" else "#ef4444")
+        color = QColor(self._effect_color)
         strength = sin(pi * self._phase) ** 2
         color.setAlphaF(0.85 * strength if self._state in {"success", "error"} else 0)
         self._glow.setColor(color)
@@ -484,9 +485,12 @@ class ActivityBanner(QFrame):
             width = self.width() * 0.45
             left = (self.width() + width) * self._phase - width
             gradient = QLinearGradient(left, 0, left + width, 0)
-            gradient.setColorAt(0, QColor(45, 145, 235, 0))
-            gradient.setColorAt(0.6, QColor(45, 145, 235, 95))
-            gradient.setColorAt(1, QColor(45, 145, 235, 0))
+            color = QColor(self._effect_color)
+            color.setAlpha(0)
+            gradient.setColorAt(0, color)
+            gradient.setColorAt(1, color)
+            color.setAlpha(80)
+            gradient.setColorAt(0.6, color)
             painter.fillPath(path, gradient)
             painter.fillRect(QRectF(left, self.height() - 4, width, 3), gradient)
         else:
@@ -555,6 +559,9 @@ class ActivityBanner(QFrame):
             tone = "warn"
         elif tone == "warn" and state == "success":
             state = "idle"
+        # 中性底色上的完成回执保留一次绿色闪光。扫光随底色变化，不重置进度。
+        effect_tone = "good" if state == "success" and tone == "neutral" else tone
+        self._effect_color = ACTIVITY_COLORS.get(effect_tone, ACTIVITY_COLORS["neutral"]).effect
         if self.property("displayTone") != tone:
             self.setProperty("displayTone", tone)
             repolish(self)

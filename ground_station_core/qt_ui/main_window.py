@@ -3083,7 +3083,10 @@ class GroundStationWindow(QMainWindow):
 
     def _apply_environment_theme(self, mode: str) -> None:
         """只按已建立的会话着色，重连期间保留实机色。"""
-        for widget in (self.menuBar(), self.connection_label, *self._page_buttons.values()):
+        for widget in (
+            self.menuBar(), self.connection_label, *self._page_buttons.values(),
+            self.minimize_button, self.maximize_button,
+        ):
             widget.setProperty("environment", mode)
             repolish(widget)
         self.preview.canvas.set_environment(mode)
