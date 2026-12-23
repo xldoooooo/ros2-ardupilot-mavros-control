@@ -86,6 +86,7 @@ RULES = {
     "config/aircraft.local.env*": ("configuration",),
     "config/host.local.env*": ("runtime", "video", "upstream"),
     "config/aircraft/*/aircraft.yaml": ("configuration",),
+    "config/aircraft/*/line_follow.yaml": ("waypoints", "flight", "visual_simulation"),
     "config/aircraft/*/control.yaml": ("flight", "waypoints"),
     "config/aircraft/*/navigation.env": ("runtime", "flight", "waypoints"),
     "config/aircraft/*/avoidance/*": ("runtime", "flight", "waypoints"),

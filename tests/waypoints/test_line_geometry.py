@@ -183,18 +183,19 @@ def test_distorted_oblique_view_uses_the_interpolated_pose_and_height():
     assert g["stamp_ns"] == t and hints["width_px"] < 13
 
 
-def test_curved_image_stripe_uses_measured_centers_before_fitting():
+@pytest.mark.parametrize("width", [.015, .025, .048])
+def test_curved_image_stripe_uses_measured_centers_before_fitting(width):
     """Fitting a straight chord first used to bias both projected endpoints by 6 mm."""
     k = np.array(((1100., 0., 480.), (0., 1100., 300.), (0., 0., 1.)))
     d = np.array((-.55, .41, .0005, .0017, -.27))
     camera = np.array((.1, 0., 1.01))
     rotation = MOUNT[:3, :3].T
     stripe = np.column_stack((np.linspace(-.24, .44, 90), np.full(90, .20), np.full(90, .01)))
-    edges = np.vstack((stripe + [0., .0075, 0.], stripe[::-1] - [0., .0075, 0.]))
+    edges = np.vstack((stripe + [0., width / 2, 0.], stripe[::-1] - [0., width / 2, 0.]))
     px = cv2.projectPoints(edges, cv2.Rodrigues(rotation)[0], -rotation @ camera, k, d)[0]
     image = np.full((600, 960), 195, np.uint8)
     cv2.fillPoly(image, [np.rint(px).astype(np.int32)], 22, cv2.LINE_AA)
-    estimator = Estimator(k, d, MOUNT)
+    estimator = Estimator(k, d, MOUNT, tape_width_m=width)
     detector = Detector()
     for t in (T0, T0 + DT):
         estimator.push(state(t))

@@ -13,9 +13,11 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 
+from .config import LineSettings
 from .detector import Detection, Track
 
-_TAPE = 0.015  # Measured tape width in metres.
+# Centreline residual budget in metres. Wider tape must not relax association or fit checks.
+_CENTER_TOL = 0.015
 # Match correction_native's down-camera clock policy. Never use arrivals merely
 # because a same-epoch header is stale.
 _EPOCH_NS = 5_000_000_000
@@ -99,6 +101,7 @@ class _Frame:
     height: float
     k: np.ndarray
     d: np.ndarray
+    tape_width_m: float
 
     def intersect(self, pixels: np.ndarray) -> np.ndarray:
         """Intersect undistorted optical rays with the current raw ground plane."""
@@ -113,7 +116,7 @@ class _Frame:
 
     def project(self, point: np.ndarray, axis: np.ndarray) -> tuple:
         """Project a short tape cross section, including perspective foreshortening."""
-        along = axis * (_TAPE / 2)
+        along = axis * (self.tape_width_m / 2)
         across = _left(along)
         ground = np.array((point, point - along, point + along, point - across, point + across))
         optical = (ground - self.camera[:2]) @ self.rotation[:2] - self.height * self.rotation[2]
@@ -145,7 +148,7 @@ class _Measurement:
         shift = self.center - old.center
         return (
             0 < self.stamp_ns - old.stamp_ns <= _CONFIRM_NS
-            and abs(_left(old.axis) @ shift) <= 2 * _TAPE + 0.1 * abs(old.axis @ shift)
+            and abs(_left(old.axis) @ shift) <= 2 * _CENTER_TOL + 0.1 * abs(old.axis @ shift)
             and abs(self.axis @ old.axis) >= math.cos(math.radians(12))
         )
 
@@ -156,8 +159,8 @@ def _fit(points: np.ndarray) -> tuple[np.ndarray, float, float]:
     x, y = (points - center).T
     slope = (x @ y) / max(1e-10, x @ x)
     error = np.abs(y - slope * x)
-    if error.max() > _TAPE:
-        weights = _TAPE / np.maximum(_TAPE, error)
+    if error.max() > _CENTER_TOL:
+        weights = _CENTER_TOL / np.maximum(_CENTER_TOL, error)
         center = (weights @ points) / weights.sum()
         x, y = (points - center).T
         slope = ((weights * x) @ y) / max(1e-10, (weights * x) @ x)
@@ -177,7 +180,7 @@ def _vote(route: _Route, frame: _Frame, current: _Measurement, votes: tuple) -> 
     if votes:
         s, offset, stamp, seen = votes[-1]
         if (frame.stamp_ns - seen > _CONFIRM_NS or station < s - _BIN_M or
-                abs(lateral - offset) > 2 * _TAPE + _LEARN_SLOPE * abs(station - s)):
+                abs(lateral - offset) > 2 * _CENTER_TOL + _LEARN_SLOPE * abs(station - s)):
             return (vote,)
         if station - s < _BIN_M:
             return (*votes[:-1], (s, offset, stamp, frame.stamp_ns))
@@ -192,7 +195,7 @@ def _straight(route: _Route, votes: tuple, distance: float) -> dict | None:
     center, slope, scatter = _fit(data[:, :2])
     elapsed = (votes[-1][2] - votes[0][2]) * 1e-9
     change = slope * (votes[-1][0] - votes[0][0])
-    if (scatter > _TAPE / 2 or abs(slope) > _LEARN_SLOPE or
+    if (scatter > _CENTER_TOL / 2 or abs(slope) > _LEARN_SLOPE or
             abs(change) > elapsed * _LEARN_SPEED):
         return None
     station = votes[-1][0]
@@ -205,7 +208,11 @@ def _straight(route: _Route, votes: tuple, distance: float) -> dict | None:
 class Estimator:
     """Project at capture time and return only new verified raw geometry proposals."""
 
-    def __init__(self, K, D, T_fcu_camera, *, require_ack: bool = False):
+    def __init__(self, K, D, T_fcu_camera, *, require_ack: bool = False,
+                 tape_width_m: float = LineSettings.tape_width_mm / 1000):
+        if not math.isfinite(tape_width_m) or tape_width_m <= 0:
+            raise ValueError("胶带宽度必须为有限正数")
+        self.tape_width_m = tape_width_m
         self.k = np.array(K, dtype=float).reshape(3, 3)
         self.d = np.array(D, dtype=float).reshape(-1)
         self.mount = np.array(T_fcu_camera, dtype=float).reshape(4, 4)
@@ -338,10 +345,10 @@ class Estimator:
                         # High-order distortion outside the calibrated FOV can fold
                         # a remote point back onto the sensor. Verify the inverse ray.
                         ray = frame.intersect(np.array([uv]))[0]
-                        if np.linalg.norm(ray - point) < _TAPE / 2:
+                        if np.linalg.norm(ray - point) < _CENTER_TOL / 2:
                             # A persistent physical line can still define the ROI long
                             # after a precise visual association has become unsafe.
-                            track = self._track if travel * sigma < _TAPE else Track()
+                            track = self._track if travel * sigma < min(self.tape_width_m, _CENTER_TOL) else Track()
                             return {"direction": direction, "width_px": width, "prediction": uv,
                                     "track": track}
                 except ValueError:
@@ -362,9 +369,9 @@ class Estimator:
         camera = raw + rotation @ self.mount[:3, 3]
         optical = rotation @ self.mount[:3, :3]
         height = camera[2] - route.floor
-        if height <= _TAPE or optical[2, 2] >= -0.1:
+        if height <= _CENTER_TOL or optical[2, 2] >= -0.1:
             raise ValueError("下视相机高度或姿态无效")
-        frame = _Frame(stamp_ns, raw[:2], camera, optical, height, self.k, self.d)
+        frame = _Frame(stamp_ns, raw[:2], camera, optical, height, self.k, self.d, self.tape_width_m)
         hints = self._prediction(frame, shape)
         self._frame = frame
         self._last = stamp_ns
@@ -383,10 +390,10 @@ class Estimator:
         points = (raw - route.start) @ route.axes.T
         center, slope, scatter = _fit(points)
         span = float(np.ptp(points[:, 0]))
-        if abs(slope) > _MAX_SLOPE or span < _TAPE:
+        if abs(slope) > _MAX_SLOPE or span < self.tape_width_m:
             raise ValueError("观测方向不符或线段过短")
         anchor = self._history.get("anchor") if self._history else None
-        if scatter > _TAPE or (not anchor and abs(center[1]) > 0.45):
+        if scatter > _CENTER_TOL or (not anchor and abs(center[1]) > 0.45):
             raise ValueError("观测不共线或偏离航段")
         axis = (route.axes[0] + slope * route.axes[1]) / math.hypot(1, slope)
         point = route.start + center @ route.axes
@@ -407,11 +414,11 @@ class Estimator:
             error = abs(_left(direction) @ delta)
             if error > 0.45:
                 raise ValueError("观测偏离已确认直线")
-            if error > 2.5 * _TAPE + 2 * _SIGMA_FLOOR * abs(direction @ delta):
+            if error > 2.5 * _CENTER_TOL + 2 * _SIGMA_FLOOR * abs(direction @ delta):
                 return True
         ds, dy = self._route.axes @ (current.center - g["point"])
         sigma = g["sigma_rad"] if g["direction_quality"] >= 0.5 else _WEAK_SIGMA
-        return abs(dy - self._route.slope(g) * ds) > 2.5 * _TAPE + 2 * abs(ds) * sigma
+        return abs(dy - self._route.slope(g) * ds) > 2.5 * _CENTER_TOL + 2 * abs(ds) * sigma
 
     def _estimate(self, frame: _Frame, current: _Measurement, replace: bool) -> tuple[dict, dict]:
         """Pool distinct physical stations and keep weak direction out of the reference."""
@@ -436,7 +443,7 @@ class Estimator:
         center, slope, scatter = _fit(data)
         span = max(float(np.ptp(data[:, 0])), current.span)
         # Tape bending and mounting uncertainty cannot be averaged away at one station.
-        sigma = max(_SIGMA_FLOOR, math.sqrt(2) * max(_TAPE / 2, scatter) / max(_TAPE, span))
+        sigma = max(_SIGMA_FLOOR, math.sqrt(2) * max(_CENTER_TOL / 2, scatter) / max(_CENTER_TOL, span))
         if span < _MIN_SPAN and heading_known:
             slope = route.slope(self._history)
             span = self._history["span"]
@@ -455,7 +462,7 @@ class Estimator:
             if abs(slope) > _MAX_SLOPE:
                 raise ValueError("历史方向不符")
             model = center[1] + slope * (station - center[0])
-            lateral += np.clip(model - lateral, -_TAPE / 2, _TAPE / 2)
+            lateral += np.clip(model - lateral, -_CENTER_TOL / 2, _CENTER_TOL / 2)
         else:
             slope, sigma = 0., _WEAK_SIGMA
         tangent = (route.axes[0] + slope * route.axes[1]) / math.hypot(1, slope)
@@ -469,6 +476,9 @@ class Estimator:
             "position_quality": 1 - (1 - current.quality) * (1 - 0.5 * previous),
             "direction_quality": quality, "span": span, "sigma_rad": sigma,
         }
+        # Preserve the original wire representation for default-width replay archives.
+        if self.tape_width_m != LineSettings.tape_width_mm / 1000:
+            geometry["tape_width_m"] = self.tape_width_m
         return geometry, bins
 
     def _commit(self, proposal: tuple) -> None:
@@ -511,7 +521,8 @@ class Estimator:
                     x, y = self._route.axes @ (self._history["point"] - self._route.start)
                     prior = abs(y + self._route.slope(self._history) * (s - x))
                     # After a switch we cold-start inside the ordinary acquisition gate.
-                    if abs(offset) + 2 * _TAPE >= prior or abs(offset) > .45:
+                    margin = 2 * max(self.tape_width_m, _CENTER_TOL)
+                    if abs(offset) + margin >= prior or abs(offset) > .45:
                         self.unresolved = True  # An independent challenger also passed the long fit.
                         return None, "保留已确认直线"
                 anchor = None

@@ -72,8 +72,8 @@ def test_same_platform_inputs_and_only_deliberate_faults(plan, rectified):
         expand({"defaults": {}, "cases": [{"name": "test", "candidate": {"seed": 100}}]}, "both")
 
 
-@pytest.mark.parametrize("expired", [False, True])
-def test_replay_confirmed_geometry_and_source_link(tmp_path, expired):
+@pytest.mark.parametrize("expired,width", [(False, 15), (True, 15), (False, 48)])
+def test_replay_confirmed_geometry_and_source_link(tmp_path, expired, width):
     """Use the common estimator. File input is independent of ROS or the simulation labels."""
     camera = load_camera("standard")
     camera.update(K=K.tolist(), D=[0.0] * 5, T_fcu_camera=MOUNT.tolist(), height=SHAPE[0], width=SHAPE[1])
@@ -85,7 +85,9 @@ def test_replay_confirmed_geometry_and_source_link(tmp_path, expired):
     frames = {}
     geometry = None
     with (logs / "line-input.jsonl").open("w") as stream:
-        log = Inputs(pipeline(camera), stream)
+        if width != 15:
+            writer.update(line_settings={"tape_width_mm": width})
+        log = Inputs(pipeline(camera, writer.manifest.get("line_settings")), stream)
         log.write(event="open", ns=writer.started_ns)
         for i, visible in enumerate([True, True, False], 1):
             stamp = writer.started_ns + i * 100_000_000
@@ -94,7 +96,7 @@ def test_replay_confirmed_geometry_and_source_link(tmp_path, expired):
             if geometry:
                 data["seed"] = geometry
             log.push(data)
-            jpeg = packet(visible)
+            jpeg = packet(visible, width)
             name = f"frames/{i}.jpeg"
             (tmp_path / name).write_bytes(jpeg)
             writer.append("frames", t, frame=i, stamp_ns=stamp, encoding="jpeg", path=name)

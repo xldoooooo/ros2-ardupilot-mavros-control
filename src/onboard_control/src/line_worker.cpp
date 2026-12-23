@@ -63,6 +63,7 @@ Observation decode(const Json & body)
     result.geometry = Geometry{point(g.at("point")), point(g.at("direction")),
       point(g.at("observed_at")), g.at("position_quality"), g.at("direction_quality"),
       g.at("span"), g.at("sigma_rad"), g.at("stamp_ns")};
+    result.geometry->tape_width_m = g.value("tape_width_m", result.geometry->tape_width_m);
     if (g.contains("anchor")) {
       const auto & anchor = g.at("anchor");
       result.geometry->anchor = Anchor{point(anchor.at("point")), point(anchor.at("direction"))};

@@ -7,6 +7,7 @@
 | `aircraft/<编号>/onboard.env` | 飞控串口、波特率、ROS 通信及依赖路径。 |
 | `aircraft/<编号>/navigation.env` | 保存 odom/map 导航模式。 |
 | `aircraft/<编号>/control.yaml` | 机载控制器参数。 |
+| `aircraft/<编号>/line_follow.yaml` | [巡线](../docs/line-follow.md#巡线参数)胶带宽度（默认 15 mm）、处理频率、候选缩图和局部搜索。 |
 | `aircraft/<编号>/odin_extrinsics.yaml` | Host 固定 pitch/FLU 杆臂，及 extnav 局部原点/发布参数。 |
 | `aircraft/<编号>/odin/{odom,slam,reloc,original}.yaml` | Odin 各工作模式、点云处理及地图路径。 |
 | `aircraft/<编号>/odin/calibration/calib.yaml` | 对应 Odin 设备的原厂标定。 |

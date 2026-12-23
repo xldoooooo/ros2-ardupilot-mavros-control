@@ -15,11 +15,12 @@ from types import SimpleNamespace
 import numpy as np
 import yaml
 
-from line_follow.worker import FRAME_AGE_NS, PROCESS_HZ, Vision, connected, drain, send
+from line_follow.config import LineSettings
+from line_follow.worker import FRAME_AGE_NS, Vision, connected, drain, send
 
 
-def pipeline(calibration):
-    """Accept only the algorithm-side K, D and rigid mount."""
+def pipeline(calibration, settings=None):
+    """Use the recorded algorithm inputs, independent of the physical scene."""
     intrinsics = SimpleNamespace(
         width=calibration["width"],
         height=calibration["height"],
@@ -27,7 +28,8 @@ def pipeline(calibration):
         distortion=np.asarray(calibration["D"]),
     )
     return Vision(
-        SimpleNamespace(intrinsics=intrinsics, t_fcu_camera=np.asarray(calibration["T_fcu_camera"]))
+        SimpleNamespace(intrinsics=intrinsics, t_fcu_camera=np.asarray(calibration["T_fcu_camera"])),
+        settings=LineSettings(**(settings or {})),
     )
 
 
@@ -62,7 +64,7 @@ def receive(sock, node, images, log):
     import rclpy
     from _correction_native import CaptureRateLimiter
 
-    limit = CaptureRateLimiter(PROCESS_HZ)
+    limit = CaptureRateLimiter(log.vision.settings.processing_rate_hz)
     state = None
     since = last = time.time_ns()
     exit_after = float(os.environ.get("LINE_EXIT_AFTER_S", "0"))
@@ -109,7 +111,7 @@ def main(sock):
     ):
         raise RuntimeError("虚拟巡线输入仅支持隔离本机 231")
     calibration = yaml.safe_load(Path(os.environ["LINE_ALGORITHM_CAMERA"]).read_text())
-    vision = pipeline(calibration)
+    vision = pipeline(calibration, json.loads(os.environ["LINE_SETTINGS"]))
     if not sock.recv(1, socket.MSG_PEEK):
         return
     rclpy.init(domain_id=231)

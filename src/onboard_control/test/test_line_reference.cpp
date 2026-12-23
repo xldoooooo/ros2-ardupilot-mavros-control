@@ -74,6 +74,23 @@ TEST_F(LineTest, NoLineOrInvalidSampleLeavesStraightReferenceUntouched)
   }
 }
 
+TEST_F(LineTest, TapeWidthSetsDeadbandWithoutHidingTheMeasuredResidual)
+{
+  auto obs = observation(.020);
+  obs.geometry->tape_width_m = 0.;
+  EXPECT_FALSE(update(obs).accepted);
+  for (int i = 0; i < 100; ++i) {
+    obs = observation(.020);
+    obs.geometry->tape_width_m = .048;
+    const auto out = update(obs);
+    ASSERT_TRUE(out.accepted);
+    EXPECT_NEAR(out.residual, .020, 1.e-10);
+    EXPECT_DOUBLE_EQ(out.position, 0.);
+  }
+  for (int i = 0; i < 100; ++i) {update(observation(.020));}
+  EXPECT_GT(ref.position.y(), 0.);
+}
+
 TEST_F(LineTest, CorrectedWorldNeverAddsTheLocalOriginTwice)
 {
   in.basis.origin = {.085, .05, .06};

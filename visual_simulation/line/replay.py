@@ -35,7 +35,7 @@ def verify(record):
     for row in trace(base / "logs/line-input.jsonl"):
         if row.get("event") == "open":
             counts["opens"] += 1
-            vision = pipeline(record.manifest["calibration"])
+            vision = pipeline(record.manifest["calibration"], record.manifest.get("line_settings"))
             state = None
         elif "event" in row:
             state = vision = None

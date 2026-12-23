@@ -55,6 +55,7 @@ struct Geometry
   double position_quality{}, direction_quality{}, span{}, sigma_rad{};
   std::int64_t stamp_ns{};
   std::optional<Anchor> anchor{};
+  double tape_width_m{0.015};  // Legacy workers omit the default 15 mm width.
 };
 
 /** One bounded observation outcome. Missing geometry is distinct from an absent frame. */

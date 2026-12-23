@@ -1,9 +1,9 @@
 """Exercise the actual latest-frame selection and isolated wire contract without a device."""
 import csv
 import json
-import time
 import shutil
 import socket
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -12,6 +12,7 @@ import numpy as np
 import pytest
 
 from line_follow import recording, worker
+from line_follow.config import LineSettings, load_settings
 from tests.waypoints.test_line_geometry import MOUNT, SHAPE, K, state
 
 PROFILE = SimpleNamespace(intrinsics=SimpleNamespace(
@@ -33,12 +34,40 @@ def test_camera_profile_is_independent_of_tag_table_and_general_settings(tmp_pat
         load_camera_profile(tmp_path)
 
 
-def packet(line=True):
+def packet(line=True, width=15):
     """A real JPEG so both adapters consume exactly the same decompressed pixels."""
     image = np.full(SHAPE, 210, np.uint8)
     if line:
-        image[60:940, 323:338] = 25
+        image[60:940, 323:323 + width] = 25
     return cv2.imencode(".jpg", image)[1].tobytes()
+
+
+@pytest.mark.parametrize("width", [15, 25, 48])
+def test_profile_width_reaches_detector_geometry_and_controller(tmp_path, width):
+    """Exercise both image admission and physical verification at 1 mm per pixel."""
+    (tmp_path / "line_follow.yaml").write_text(
+        f"tape_width_mm: {width}\nimage_scale: 0.5\nroi_enabled: false\nprocessing_rate_hz: 12\n")
+    vision = worker.Vision(PROFILE, settings=load_settings(tmp_path))
+    assert vision.detector.scale == .5 and not vision.detector.use_roi
+    assert vision.settings.processing_rate_hz == 12
+    for i in range(2):
+        stamp = START + i * 80_000_000
+        data = state(stamp)
+        vision.estimator.push(data)
+        reply = vision.process(packet(width=width), stamp, data)
+    assert reply["geometry"].get("tape_width_m", .015) == pytest.approx(width / 1000)
+
+
+def test_line_settings_missing_and_invalid(tmp_path):
+    assert load_settings(tmp_path) == LineSettings()
+    path = tmp_path / "line_follow.yaml"
+    path.write_text("tape_width_mm: 25")
+    assert load_settings(tmp_path) == LineSettings(tape_width_mm=25)
+    for invalid in ("tape_width_mm: 0", "tape_width_mm: .nan", "tape_width_mm: true",
+                    "roi_enabled: 1", "processing_rate_hz: -1", "image_scale: 2", "width_mm: 48", "[]"):
+        path.write_text(invalid)
+        with pytest.raises(ValueError, match="line_follow.yaml"):
+            load_settings(tmp_path)
 
 
 def test_decoded_and_packet_inputs_match_history_and_failures():
@@ -85,8 +114,8 @@ def test_generation_change_during_decode_is_fenced():
     assert result["generation"] == before["generation"]
 
 
-@pytest.mark.parametrize("enabled", [False, True])
-def test_skip_before_decode_no_unrequested_encoding_and_eof(monkeypatch, tmp_path, enabled):
+@pytest.mark.parametrize("enabled,rate,expected", [(False, 15, 3), (True, 15, 3), (False, 10, 2)])
+def test_skip_before_decode_no_unrequested_encoding_and_eof(monkeypatch, tmp_path, enabled, rate, expected):
     """120 Hz bursts, one missing image and cancellation. No wall-clock sleeps."""
     jpeg = packet()
     decoded = []
@@ -126,13 +155,14 @@ def test_skip_before_decode_no_unrequested_encoding_and_eof(monkeypatch, tmp_pat
             monkeypatch.setattr(recording.shutil, "disk_usage", lambda _: SimpleNamespace(free=10**10))
         writer = recording.requested()
         assert bool(writer) == enabled
+        vision = worker.Vision(PROFILE, settings=LineSettings(processing_rate_hz=rate))
         with pytest.raises(EOFError):
-            worker.run(client, Camera(), mono, worker.Vision(PROFILE),
+            worker.run(client, Camera(), mono, vision,
                        trace=results.append, recording=writer)
         if writer:
             writer.close()
             folder, = root.glob("line-*/")
-            assert (folder / "flight.mjpeg").read_bytes() == jpeg * 3
+            assert (folder / "flight.mjpeg").read_bytes() == jpeg * expected
             with (folder / "frames.csv").open() as stream:
                 rows = list(csv.DictReader(stream))
             assert [int(r["stamp_ns"]) for r in rows] == [START + t for t in decoded]
@@ -140,10 +170,10 @@ def test_skip_before_decode_no_unrequested_encoding_and_eof(monkeypatch, tmp_pat
             assert all(r["sent"] == "1" for r in rows)
         else:
             assert not list(root.iterdir())
-        assert len(decoded) == len(results) == 3
+        assert len(decoded) == len(results) == expected
         assert results[-1]["skipped"] == results[-1]["seq"] - len(decoded) - 1  # One gap is not a skip.
         assert all(row["dropped"] == 0 for row in results)
-        replies = [json.loads(server.recv(4096)) for _ in range(4)]
+        replies = [json.loads(server.recv(4096)) for _ in range(expected + 1)]
         assert sum("中断" in message.get("status", "") for message in replies) == 1
         assert [item["stamp_ns"] for item in replies if "stamp_ns" in item] == [START + t for t in decoded]
 

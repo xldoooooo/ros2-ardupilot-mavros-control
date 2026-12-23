@@ -13,7 +13,6 @@ namespace
 // A short visible strip cannot constrain the direction at the far end of a route.
 constexpr double kMinimumSpan = 0.45;
 constexpr double kMinimumPositionQuality = 0.5;
-constexpr double kTapeWidth = 0.015;  // Measured width, also used by the estimator.
 constexpr double kMaxAngle = 25. * 3.141592653589793 / 180.;
 // Leave margin for the axis servo to brake. These limits apply to the addition, not the generator.
 constexpr double kMaxShift = 0.22;  // Unconfirmed correction around the last verified station.
@@ -37,6 +36,7 @@ bool plausible(const Geometry & g, const Input & in, const Vec2 & axis)
 {
   if (!g.point.allFinite() || !g.direction.allFinite() || !g.observed_at.allFinite() ||
     !(std::abs(g.direction.norm() - 1.) < 1.e-3) ||
+    !(g.tape_width_m > 0. && std::isfinite(g.tape_width_m)) ||
     !(g.position_quality >= kMinimumPositionQuality && g.position_quality <= 1.) ||
     !(g.direction_quality >= 0. && g.direction_quality <= 1.) ||
     !(g.span >= 0. && std::isfinite(g.span)) || !(g.sigma_rad >= 0. && g.sigma_rad <= 1.57) ||
@@ -285,11 +285,11 @@ Adjustment Reference::apply(
       const double weight = 1. - smoothstep((uncertainty - .07) / .09);
       // Keep the measured residual intact. When the axis lies inside the tape
       // there is no need to follow local bends. Engage over two tape widths.
-      const double gain = smoothstep((std::abs(residual) - .5 * kTapeWidth) / (2. * kTapeWidth));
+      const double gain = smoothstep((std::abs(residual) - .5 * g.tape_width_m) / (2. * g.tape_width_m));
       // A rebased hover can start well off axis. Let the generator make the initial
       // approach without stacking a lateral acceleration on its return. Blend in
       // over one to three cross-track distances of progress, even in a camera gap.
-      const double approach = std::abs(normal.dot(nominal - start_)) - kTapeWidth;
+      const double approach = std::abs(normal.dot(nominal - start_)) - g.tape_width_m;
       double entry = step || approach <= 0. ? 1. :
         smoothstep((out.station - approach) / (2. * approach));
       // A reversal can inherit a large residual at zero speed. Mirror the arrival

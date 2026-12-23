@@ -12,6 +12,7 @@ from correction_service.config import load_camera_profile
 
 from line_follow.bench.pack import schedule
 from line_follow.camera import camera, ready_since
+from line_follow.config import load_settings
 from line_follow.detector import Detector, overlay
 from line_follow.worker import Vision, connected, run
 from project_configuration import config_dir
@@ -47,7 +48,8 @@ class Stages(Vision):
     """Keep the same IPC and selection overhead for the stage ablation."""
 
     def __init__(self, profile, args):
-        super().__init__(profile, detector=Detector(.5, False) if args.baseline else Detector())
+        settings = load_settings(Path("config/aircraft/uav002"))
+        super().__init__(profile, settings=settings, detector=Detector(.5, False) if args.baseline else None)
         self.stage = args.stage
         self.slow = args.slow
         self.start = time.monotonic()

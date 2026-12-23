@@ -7,8 +7,11 @@ import json
 import socket
 import time
 
+from .config import LineSettings, load_settings
+
 # At 0.7 m/s a 0.30 m usable strip gives about six processing opportunities.
-PROCESS_HZ = 15.
+DEFAULT_SETTINGS = LineSettings()
+PROCESS_HZ = DEFAULT_SETTINGS.processing_rate_hz
 FRAME_AGE_NS = 120_000_000  # Same new-observation limit as line::Reference.
 IDENTITY = ("task", "segment", "generation", "session", "revision")
 REASONS = {
@@ -43,18 +46,19 @@ def drain(sock, estimator, state):
 class Vision:
     """Source-independent path. Decode only frames selected for processing."""
 
-    def __init__(self, profile, *, detector=None, require_ack=True):
+    def __init__(self, profile, *, settings=DEFAULT_SETTINGS, detector=None, require_ack=True):
         import cv2
 
         from .detector import Detector
         from .geometry import Estimator
 
         cv2.setNumThreads(1)
-        self.detector = detector if detector is not None else Detector()
+        self.settings = settings
+        self.detector = detector if detector is not None else Detector(settings.image_scale, settings.roi_enabled)
         lens = profile.intrinsics
         self.shape = (lens.height, lens.width)
         self.estimator = Estimator(lens.camera_matrix, lens.distortion, profile.t_fcu_camera,
-                                   require_ack=require_ack)
+                                   require_ack=require_ack, tape_width_m=settings.tape_width_mm / 1000)
 
     def process(self, image, stamp_ns, state, *, metrics=None, preview=None, refresh=None):
         """Use original mono8 pixels or an MJPEG buffer and the acquisition time."""
@@ -106,11 +110,11 @@ class Vision:
         return result
 
 
-def run(sock, reader, since, vision, *, hz=PROCESS_HZ, trace=None, preview=None, recording=None):
+def run(sock, reader, since, vision, *, hz=None, trace=None, preview=None, recording=None):
     """Take the newest compressed frame only. A gap has no placeholder observation."""
     from _correction_native import CaptureRateLimiter
 
-    limit = CaptureRateLimiter(hz)
+    limit = CaptureRateLimiter(vision.settings.processing_rate_hz if hz is None else hz)
     state = None
 
     def refresh():
@@ -189,17 +193,18 @@ def main(sock):
     selected = config_dir()
     if selected.name == "simulation":
         raise RuntimeError("仿真未配置巡线图像源")
+    settings = load_settings(selected)
     profile = load_camera_profile(selected / "correction")
     # During fusion the socket is empty. Preload, then block without opening the
     # device. On cold starts overlap OpenCV loading with the native capture thread.
-    vision = None if select.select([sock], [], [], 0)[0] else Vision(profile)
+    vision = None if select.select([sock], [], [], 0)[0] else Vision(profile, settings=settings)
     if not sock.recv(1, socket.MSG_PEEK):
         return
     recording = None
     try:
         with camera(profile) as reader:
             if vision is None:
-                vision = Vision(profile)
+                vision = Vision(profile, settings=settings)
             since = ready_since(reader, profile)
             recording = requested()
             run(sock, reader, since, vision, recording=recording)

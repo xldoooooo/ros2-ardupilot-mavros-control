@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import queue
@@ -11,6 +12,7 @@ import subprocess
 import sys
 import threading
 import time
+from dataclasses import asdict
 from pathlib import Path
 
 from ..recording import ROOT, sha256
@@ -117,18 +119,22 @@ class Stack:
             # Even a locally customized YAML must not start a physical camera in this case.
             options = ["-p", "line_follow_worker:=''", "-p", "line_follow_preload:=false"]
         if experiment["strategy"] == "line":
+            from line_follow.config import load_settings
+
             adapter = ROOT / "visual_simulation/line/ros_input.py"
-            if not (self.ws / "line_follow/worker.py").is_file():
-                raise RuntimeError("该隔离构建不含巡线视觉，请重建对应版本")
+            settings = asdict(load_settings(self.ws / "config/aircraft/simulation"))
+            if not all((self.ws / "line_follow" / name).is_file() for name in ("worker.py", "config.py")):
+                raise RuntimeError("该隔离构建缺少巡线视觉或配置模块，请重建对应版本")
             env.update(
                 PATH=f"{self.ws}/.venv/bin:" + env["PATH"],
+                LINE_SETTINGS=json.dumps(settings),
                 LINE_ALGORITHM_CAMERA=str(self.rec.path / "calibration.yaml"),
                 LINE_INPUT_TRACE=str(self.logs / "line-input.jsonl"),
                 LINE_EXIT_AFTER_S=str(experiment["line_exit_after_s"]),
             )
             options = ["-p", f"line_follow_worker:={adapter}", "-p", "line_follow_preload:=true"]
-            self.rec.update(line_sources={p.name: sha256(p) for p in [
-                adapter, *(self.ws / "line_follow" / n for n in ("worker.py", "geometry.py", "detector.py"))
+            self.rec.update(line_settings=settings, line_sources={p.name: sha256(p) for p in [
+                adapter, *(self.ws / "line_follow" / n for n in ("worker.py", "config.py", "geometry.py", "detector.py"))
             ]})
         self.spawn(
             "onboard",
