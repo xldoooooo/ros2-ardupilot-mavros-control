@@ -15,7 +15,9 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLabel, QMessageBox, QPushButton
 from ground_station_core.event_log import EventLog, LogLevel
 from ground_station_core.qt_ui.log_panel import LogPanel
-from ground_station_core.qt_ui.theme import COLORS, ENVIRONMENT_THEMES, FLIGHT_ACTION_HEIGHT
+from ground_station_core.qt_ui.theme import (
+    COLORS, ENVIRONMENT_THEMES, FLIGHT_ACTION_HEIGHT, FLIGHT_ACTION_MAX_HEIGHT,
+)
 
 
 def test_log_panel_combines_independent_source_generated_levels() -> None:
@@ -477,7 +479,10 @@ def test_header_uses_authoritative_pose_and_takeoff_gate_in_both_sessions() -> N
             assert [v.text() for v in values] == ["-9999.12", "+123.02", "-199.94", "+179.9"]
             ros.current_snapshot = replace(state, autopilot_mode="STABILIZE")
             window._refresh()
-            for width, height in ((1280, 720), (1154, 720), (911, 512), (820, 440)):
+            assert controls.flight_card.help_icon is None
+            assert controls.altitude_label.text() == "Z"
+            assert "起飞目标 Z" in controls.takeoff_altitude_input.toolTip()
+            for width, height in ((1280, 720), (1154, 720), (911, 512), (820, 440), (1920, 1080)):
                 window.resize(width, height)
                 _application().processEvents()
                 inline = controls.mode_summary_value.isVisible()
@@ -489,9 +494,16 @@ def test_header_uses_authoritative_pose_and_takeoff_gate_in_both_sessions() -> N
                 assert all(v.isVisible() and v.fontMetrics().horizontalAdvance(v.text()) <= v.width()
                            for v in values)
                 assert window.navigation_switch.parentWidget() is controls.environment_card
+                tall = width >= 1280
+                assert controls.engineering_toggle.isVisible()
+                if tall:
+                    assert controls.action_card.y() == controls.environment_card.y()
+                    assert controls.action_card.x() > controls.environment_card.geometry().right()
+                else:
+                    assert controls.action_card.y() == controls.flight_card.y()
                 actions = (controls.takeoff_button, controls.hover_button, controls.land_button)
                 for button in actions:
-                    assert button.height() == FLIGHT_ACTION_HEIGHT
+                    assert button.height() == (FLIGHT_ACTION_MAX_HEIGHT if tall else FLIGHT_ACTION_HEIGHT)
                     assert button.width() >= button.sizeHint().width()
                     assert button.visibleRegion().contains(button.rect().center())
                 assert actions[0].width() == actions[2].width() < actions[1].width()

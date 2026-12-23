@@ -227,7 +227,6 @@ def test_origin_settings_feed_full_hardware_connection_but_not_simulation() -> N
         }
         assert set(help_icons) == {
             "环境与连接帮助",
-            "飞行动作帮助",
             "手动操纵帮助",
             "航点任务帮助",
         }

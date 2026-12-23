@@ -14,8 +14,9 @@ BODY_FONT = 13
 TITLE_FONT = 14
 CONTROL_HEIGHT = 28
 FIELD_HEIGHT = CONTROL_HEIGHT - 2
-# 常驻飞行动作填满双行遥测的高度，内容框扣除上下边框。
+# 常驻飞行动作在窄屏与遥测等高，宽屏可扩展到两行，内容框扣除上下边框。
 FLIGHT_ACTION_HEIGHT = 40
+FLIGHT_ACTION_MAX_HEIGHT = 84
 
 # 窗口、控件与内嵌小标签共用这三档圆角，阴影和手绘边缘按同一尺寸裁剪。
 WINDOW_RADIUS = 4
@@ -451,6 +452,10 @@ QPushButton[flightAction="true"] {{
     padding: 0 6px;
     font-size: 16px;
     font-weight: 700;
+}}
+QPushButton[flightAction="true"][tallAction="true"] {{
+    max-height: {FLIGHT_ACTION_MAX_HEIGHT - 2}px;
+    font-size: 18px;
 }}
 QPushButton#simulationButton,
 QPushButton#hardwareButton {{

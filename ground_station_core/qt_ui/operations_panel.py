@@ -208,6 +208,8 @@ class OperationsPanel(QWidget):
     _AUXILIARY_BUTTON_SIZE = CONTROL_HEIGHT
     # 窄窗口改用两行状态布局，避免五个状态块文字被裁切。
     _STATUS_WRAP_WIDTH = 690
+    # 跨行时给连接控件和动态条保留约 820 个逻辑像素。
+    _TALL_ACTIONS_WIDTH = 1210
 
     simulation_requested = Signal()
     hardware_requested = Signal()
@@ -227,7 +229,8 @@ class OperationsPanel(QWidget):
         self._origin = tuple(DEFAULT_GPS_ORIGIN)
         self._latest_yaw = 0.0
         self._last_manual_command_at: float | None = None
-        root = QVBoxLayout(self)
+        root = QGridLayout(self)
+        root.setColumnStretch(0, 1)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(4)
         self.environment_card = self._build_environment_card()
@@ -247,20 +250,17 @@ class OperationsPanel(QWidget):
         self._refresh_manual_increment_details()
         self.telemetry_summary.installEventFilter(self)
         self.manual_card.installEventFilter(self)
-        root.addWidget(self.environment_card)
-        root.addWidget(self.flight_card)
+        root.addWidget(self.environment_card, 0, 0, 1, 2)
+        root.addWidget(self.flight_card, 1, 0)
+        root.addWidget(self.action_card, 1, 1)
+        self._tall_actions = False
         self._compact_header = None
 
     def resizeEvent(self, event) -> None:
         """窄屏将动态消息换行，保留连接、位姿和接管的稳定点击位置。"""
         super().resizeEvent(event)
         width = event.size().width()
-        # 起降各占约 1/16，窄屏保留点击宽度，宽屏给长坐标留足空间。
-        action_width = min(120, max(88, width // 16))
-        self.takeoff_button.setFixedWidth(action_width)
-        self.land_button.setFixedWidth(action_width)
-        # 提前预留 SPACE 提示宽度，焦点进出编辑器时三个按钮保持原位。
-        self.hover_button.setFixedWidth(action_width + 80 if self.window().width() >= 1000 else 112)
+        self._arrange_flight_actions(width)
         compact = width < 1100
         self.actual_speed_summary_value.parentWidget().setVisible(width >= 835)
         if self._compact_header != compact:
@@ -274,9 +274,32 @@ class OperationsPanel(QWidget):
             self.rate_summary_value.parentWidget().setVisible(not compact)
             self.mode_summary_value.parentWidget().setVisible(not compact)
             self.compact_mode.setVisible(compact)
-            self.flight_card.help_icon.setVisible(not compact)
             self.altitude_label.setVisible(not compact)
             self.takeoff_altitude_input.setFixedWidth(76 if compact else 94)
+
+    def _arrange_flight_actions(self, width: int) -> None:
+        """宽屏右侧跨两行，窄屏让动态条独占上行。只随窗口尺寸改变点击位置。"""
+        tall = width >= self._TALL_ACTIONS_WIDTH
+        if tall != self._tall_actions:
+            self._tall_actions = tall
+            grid = self.layout()
+            if tall:
+                grid.addWidget(self.environment_card, 0, 0)
+                grid.addWidget(self.action_card, 0, 1, 2, 1)
+                # 详情入口紧跟遥测，为多项保护原因保留一行宽度。
+                self.flight_card.title_row.insertWidget(1, self.engineering_toggle)
+            else:
+                grid.addWidget(self.environment_card, 0, 0, 1, 2)
+                grid.addWidget(self.action_card, 1, 1)
+                self.activity_row.addWidget(self.engineering_toggle)
+            for button in (self.takeoff_button, self.hover_button, self.land_button):
+                button.setProperty("tallAction", tall)
+                repolish(button)
+        # 预留 SPACE 提示宽度，焦点进出编辑器时三个按钮保持原位。
+        action_width = min(140, width // 13) if tall else 88
+        self.takeoff_button.setFixedWidth(action_width)
+        self.land_button.setFixedWidth(action_width)
+        self.hover_button.setFixedWidth(action_width + 80 if self.window().width() >= 1000 else 112)
 
     def eventFilter(self, watched, event):  # noqa: N802
         """手动面板与常驻飞行条的宽度独立变化。"""
@@ -399,11 +422,7 @@ class OperationsPanel(QWidget):
 
     def _build_flight_card(self) -> Card:
         """创建起飞（含高度设定）与降落的高风险动作区。"""
-        card = Card(
-            "飞行动作",
-            "按钮只发送高层请求；GUIDED、武装、起降与安全状态\n"
-            "均由机载服务裁决。",
-        )
+        card = Card("飞行动作")
         card.layout().setContentsMargins(8, 3, 8, 3)
         card.layout().setSpacing(0)
         row = card.title_row
@@ -413,7 +432,7 @@ class OperationsPanel(QWidget):
         row.insertWidget(0, self.telemetry_summary, 1)
         self.takeoff_button = self._button("起飞", "success", "takeoffButton")
         self.takeoff_button.clicked.connect(self.takeoff_requested)
-        altitude_label = self.altitude_label = QLabel("起飞 Z")
+        altitude_label = self.altitude_label = QLabel("Z")
         altitude_label.setObjectName("mutedLabel")
         # Task coordinates may be negative or far from zero; onboard validates the actual climb.
         self.takeoff_altitude_input = self._spin_box(-1000.0, 1000.0, 1, "m")
@@ -446,10 +465,15 @@ class OperationsPanel(QWidget):
         self.land_speed_input.setMaximumWidth(84)
         row.addWidget(altitude_label)
         row.addWidget(self.takeoff_altitude_input)
+        self.action_card = QFrame()
+        self.action_card.setObjectName("card")
+        actions = QHBoxLayout(self.action_card)
+        actions.setContentsMargins(5, 3, 5, 3)
+        actions.setSpacing(6)
         for button in (self.takeoff_button, self.hover_button, self.land_button):
             button.setProperty("flightAction", True)
-            button.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
-            row.addWidget(button)
+            button.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Expanding)
+            actions.addWidget(button)
         return card
 
     def _build_manual_card(self) -> Card:
