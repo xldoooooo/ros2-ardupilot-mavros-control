@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import runpy
 import signal
 import subprocess
 import sys
@@ -39,8 +40,9 @@ class LaunchParameterTest(unittest.TestCase):
         self.assertEqual(os.environ.get('ROS_AUTOMATIC_DISCOVERY_RANGE'), 'LOCALHOST')
         original = yaml.safe_load((planner / 'path_planning/config/planner.yaml').read_text())
         defaults = original['path_planning']['ros__parameters']
-        bridge_profile = yaml.safe_load(
-            (project / 'config/aircraft/simulation/avoidance/planner.yaml').read_text())
+        # The bridge uses the host's selected airframe even in an isolated DDS domain.
+        config_file = runpy.run_path(str(project / 'project_configuration.py'))['config_file']
+        bridge_profile = yaml.safe_load(config_file('avoidance/planner.yaml', project).read_text())
         bridge_defaults = bridge_profile['path_planning']['ros__parameters']
         custom = dict(defaults)
         custom.update({
