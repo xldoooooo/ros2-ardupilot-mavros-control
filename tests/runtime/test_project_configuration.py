@@ -14,7 +14,7 @@ from project_configuration import config_dir, config_file
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 
-@pytest.mark.parametrize('aircraft', ['simulation', 'uav001', 'uav002'])
+@pytest.mark.parametrize('aircraft', ['simulation', 'uav001', 'uav002', 'uav003'])
 def test_shell_and_python_select_same_profile_and_preserve_identity_on_rename(tmp_path, aircraft):
     """Display-name edits and obsolete environment overrides must not change the selected files."""
     profile = tmp_path / 'config/aircraft' / aircraft

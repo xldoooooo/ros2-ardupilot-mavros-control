@@ -173,7 +173,7 @@ AMD 着色器为 `shaders/undistort.hook`；面板提示逻辑在 `camera_app/re
 独立抽帧、缩放为 1280×720，并以 H.264 `veryfast/zerolatency` 编码，不重复去畸变。
 `public_stream.fps/bitrate/gop` 统一控制实机和仿真的公网出口，缺省为 20fps、2Mbps、2秒GOP；
 码率是目标值，不限制瞬时峰值。局域网去畸变、录像、仿真源文件及其原编码配置不变。
-断线独立重试。仅支持显式映射的 `uav001/uav002/simulation`，
+断线独立重试。仅支持显式映射的 `uav001/uav002/uav003/simulation`，
 `loop/rectified` 全天轮播始终不参与公网转推。`/api/media` 的 `public_streams` 提供每路状态。
 
 远程 FTP 保留 `public` 根内目录；服务端需将账号根目录对应到媒体根。

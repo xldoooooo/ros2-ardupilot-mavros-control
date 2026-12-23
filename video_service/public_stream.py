@@ -9,7 +9,7 @@ import time
 from urllib.parse import urlsplit
 
 # Public forwarding is opt-in for aircraft and simulation; the 24-hour loop stays local.
-AIRCRAFT_IDS = frozenset(('uav001', 'uav002', 'simulation'))
+AIRCRAFT_IDS = frozenset(('uav001', 'uav002', 'uav003', 'simulation'))
 # Public viewing uses 720p while the existing corrected source and recording stay unchanged.
 PUBLIC_SIZE = '1280:720'
 # A failed public link retries independently, allowing slow connections before restart.

@@ -12,7 +12,8 @@ from video_service import public_stream as module
 from video_service.public_stream import PublicStreamRelay
 
 
-def test_ready_sources_retry_without_forwarding_loop(monkeypatch):
+@pytest.mark.parametrize('aircraft', ['uav002', 'uav003'])
+def test_ready_sources_retry_without_forwarding_loop(monkeypatch, aircraft):
     """Unavailable WAN does not block local monitoring and never includes the 24-hour loop."""
     processes = []
     now = [10.0]
@@ -41,13 +42,13 @@ def test_ready_sources_retry_without_forwarding_loop(monkeypatch):
     monkeypatch.setattr(module.subprocess, 'Popen', Process)
     relay = PublicStreamRelay({'rtsp_port': 9854, 'public_stream': {
         'enabled': True, 'fps': 15, 'bitrate': '2.5M', 'gop': 30, 'streams': {
-        'uav002': 'rtsp://localhost/live/test?secret=private',
+        aircraft: 'rtsp://localhost/live/test?secret=private',
         'loop': 'rtsp://localhost/live/loop',
     }}})
     try:
         relay.sync({'loop/rectified': {}})
         assert not processes
-        relay.sync({'uav002/rectified': {}})
+        relay.sync({f'{aircraft}/rectified': {}})
         assert len(processes) == 1
         command = processes[0].command
         assert command[command.index('-c:v') + 1] == 'libx264'
@@ -55,18 +56,18 @@ def test_ready_sources_retry_without_forwarding_loop(monkeypatch):
         assert command[command.index('-b:v') + 1] == '2.5M'
         assert command[command.index('-g') + 1] == '30'
         assert '-maxrate' not in command and '-bufsize' not in command
-        assert command[command.index('-i') + 1] == 'rtsp://127.0.0.1:9854/uav002/rectified'
+        assert command[command.index('-i') + 1] == f'rtsp://127.0.0.1:9854/{aircraft}/rectified'
         assert 'private' not in str(relay.status())
         processes[0].code = 1
-        relay.sync({'uav002/rectified': {}})
-        assert relay.status()['uav002']['state'] == 'retrying'
+        relay.sync({f'{aircraft}/rectified': {}})
+        assert relay.status()[aircraft]['state'] == 'retrying'
         now[0] += module.RETRY_SECONDS
-        relay.sync({'uav002/rectified': {}})
+        relay.sync({f'{aircraft}/rectified': {}})
         assert len(processes) == 2
         relay.sync({})
         assert processes[1].code == -15
         relay.sync({})
-        assert relay.status()['uav002']['state'] == 'idle'
+        assert relay.status()[aircraft]['state'] == 'idle'
     finally:
         relay.close()
 
@@ -92,7 +93,7 @@ def test_real_public_encode_and_source_stop(tmp_path):
                               stderr=subprocess.PIPE)
     publisher = None
     relay = PublicStreamRelay({'rtsp_port': port, 'public_stream': {'enabled': True, 'streams': {
-        'uav002': f'rtsp://127.0.0.1:{port}/live/test',
+        'uav003': f'rtsp://127.0.0.1:{port}/live/uav003',
     }}})
     try:
         deadline = time.monotonic() + 5
@@ -107,20 +108,20 @@ def test_real_public_encode_and_source_stop(tmp_path):
             'ffmpeg', '-hide_banner', '-loglevel', 'error', '-nostdin', '-re', '-f', 'lavfi',
             '-i', 'testsrc2=size=128x72:rate=30', '-t', '20', '-an', '-c:v', 'libx264',
             '-preset', 'ultrafast', '-tune', 'zerolatency', '-threads', '1', '-g', '30',
-            '-f', 'rtsp', '-rtsp_transport', 'tcp', f'rtsp://127.0.0.1:{port}/uav002/rectified',
+            '-f', 'rtsp', '-rtsp_transport', 'tcp', f'rtsp://127.0.0.1:{port}/uav003/rectified',
         ], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
-            relay.sync({'uav002/rectified': {}})
-            if relay.status()['uav002']['state'] == 'streaming':
+            relay.sync({'uav003/rectified': {}})
+            if relay.status()['uav003']['state'] == 'streaming':
                 break
             assert publisher.poll() is None
             time.sleep(0.1)
-        assert relay.status()['uav002']['state'] == 'streaming', relay._jobs['uav002']['progress'].read_text()
+        assert relay.status()['uav003']['state'] == 'streaming', relay._jobs['uav003']['progress'].read_text()
         output = tmp_path / 'public.mp4'
         result = subprocess.run([
             'ffmpeg', '-hide_banner', '-loglevel', 'error', '-nostdin',
-            '-rtsp_transport', 'tcp', '-timeout', '5000000', '-i', f'rtsp://127.0.0.1:{port}/live/test',
+            '-rtsp_transport', 'tcp', '-timeout', '5000000', '-i', f'rtsp://127.0.0.1:{port}/live/uav003',
             '-frames:v', '80', '-c:v', 'copy', str(output),
         ], capture_output=True, timeout=15)
         assert result.returncode == 0, result.stderr.decode(errors='replace')
@@ -137,10 +138,10 @@ def test_real_public_encode_and_source_stop(tmp_path):
         assert decoded.returncode == 0 and not decoded.stderr
         relay.sync({})
         deadline = time.monotonic() + 5
-        while relay.status()['uav002']['state'] != 'idle' and time.monotonic() < deadline:
+        while relay.status()['uav003']['state'] != 'idle' and time.monotonic() < deadline:
             relay.sync({})
             time.sleep(0.05)
-        assert relay.status()['uav002']['state'] == 'idle'
+        assert relay.status()['uav003']['state'] == 'idle'
         assert publisher.poll() is None
     finally:
         relay.close()

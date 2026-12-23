@@ -1,0 +1,81 @@
+# UQ212 100 deg 镜头 AprilGrid 标定结果；原始畸变图像对应的 K/D，尚待独立验证。
+image_width: 1920
+image_height: 1200
+distortion_model: plumb_bob
+camera_matrix:
+  rows: 3
+  cols: 3
+  data:
+  - 940.2878852841538
+  - 0.0
+  - 963.4909077881606
+  - 0.0
+  - 940.6103137507026
+  - 612.2159502835227
+  - 0.0
+  - 0.0
+  - 1.0
+distortion_coefficients:
+  rows: 1
+  cols: 5
+  data:
+  - 0.05077486186555433
+  - -0.08994778806517183
+  - 0.000995584090601007
+  - -0.0005087683802834361
+  - 0.03585157319655371
+rms_reprojection_error: 0.32902269414755053
+calibration_status: calibrated_pending_independent_validation
+calibration_tag_family: tag36h11
+used_views: 30
+per_view_reprojection_errors:
+- 0.10772579069952824
+- 0.12905247182105964
+- 0.12831181161960153
+- 0.16552903660663096
+- 0.1366317350231126
+- 0.14849013742705022
+- 0.12180975203310587
+- 0.11309938616251904
+- 0.16180010079654383
+- 0.11078412819202503
+- 0.1297853467327636
+- 0.13350470435772513
+- 1.2779608343924735
+- 0.7249870385226199
+- 0.15137739981873827
+- 0.10260669161274714
+- 0.1301301141035664
+- 0.13457585450346166
+- 0.1276399254549113
+- 0.1405620116560538
+- 0.17035168605068013
+- 0.1718114151215532
+- 0.09753625334684769
+- 0.11335631637101454
+- 0.1300730865578707
+- 0.1109597412542347
+- 0.16779292664189763
+- 0.8572838887030227
+- 0.13899590169980344
+- 0.1417124987516665
+capture:
+  device: /dev/v4l/by-id/usb-YLX-WYZ-260812_UQ212_UQ212-video-index0
+  width: 1920
+  height: 1200
+  fps: 60.0
+  pixel_format: MJPG
+  lens_controls:
+    auto_exposure: 3
+    white_balance_automatic: 1
+    focus_automatic_continuous: 0
+    brightness: 0
+    contrast: 34
+    saturation: 60
+    hue: 0
+    gamma: 120
+    sharpness: 2
+    backlight_compensation: 1
+    power_line_frequency: 1
+    zoom_absolute: 0
+  opencv_version: 4.6.0

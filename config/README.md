@@ -1,7 +1,7 @@
 <!-- Quick index of repository-owned runtime parameters. -->
 | 文件 | 用途 |
 | --- | --- |
-| `aircraft.local.env` | 本机选择固定编号：`uav001` 为1号机、`uav002` 为2号机、`simulation` 为仿真，不提交 Git。 |
+| `aircraft.local.env` | 本机选择固定编号：`uav001` 为1号机、`uav002` 为2号机、`uav003` 为3号机（intel-drone）、`simulation` 为仿真，不提交 Git。 |
 | `host.local.env` | 本机依赖路径、构建环境、地面实机 ROS domain 和默认 GPS 原点；参照 `host.local.env.example`，不提交 Git。 |
 | `aircraft/<编号>/aircraft.yaml` | 飞机显示名称，改名不改变固定编号。 |
 | `aircraft/<编号>/onboard.env` | 飞控串口、波特率、ROS 通信及依赖路径。 |
@@ -28,6 +28,10 @@
 | `ground/media.json` | 地面存储、直播编码、公网 RTSP 转推和远程 FTP；参照 `media.example.conf`，凭据只放此类本机配置。 |
 | `ground/simulation_media.json` | 仿真样例目录和直播帧率；参照同名 example，原文件与独立轮播不受直播编码影响。 |
 | `ground/route_profiles/*.yaml` | 上位机巡检航线默认/按 `routId` 选择的航点适配；见[配置说明](ground/route_profiles/README.md)。 |
+
+实机编号选择本机的标定、控制参数和媒体目录。更换编号时应保留该架飞机自己的 Odin 标定和相机内外参，
+同时检查视频的 raw、rectified 路径、上传缓存和地面 `public_stream.streams` 映射。
+编号不会隔离 ROS 话题。多机同网前需分别核对各机 `onboard.env`、`correction.env` 和对应地面站实机域。
 
 上位机 WebSocket 地址和编号保存在 `~/.config/ros2-ardupilot-ground-station/upstream.json`，
 也可用 `UPSTREAM_CONFIG_PATH` 指定文件。现场地址和凭据不提交 Git。
