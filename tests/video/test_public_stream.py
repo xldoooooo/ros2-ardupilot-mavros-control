@@ -87,10 +87,10 @@ def test_real_public_encode_and_source_stop(tmp_path):
     config = tmp_path / 'mediamtx.json'
     config.write_text(json.dumps(dict(logLevel='error', rtspAddress=f'127.0.0.1:{port}',
                                      rtspTransports=['tcp'], rtmp=False, hls=False,
-                                     webrtc=False, srt=False, api=False,
+                                     webrtc=False, srt=False, moq=False, api=False,
                                      paths={'all_others': {}})))
-    server = subprocess.Popen([shutil.which('mediamtx'), str(config)], stdout=subprocess.DEVNULL,
-                              stderr=subprocess.PIPE)
+    server = subprocess.Popen([shutil.which('mediamtx'), str(config)], cwd=tmp_path,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     publisher = None
     relay = PublicStreamRelay({'rtsp_port': port, 'public_stream': {'enabled': True, 'streams': {
         'uav003': f'rtsp://127.0.0.1:{port}/live/uav003',
