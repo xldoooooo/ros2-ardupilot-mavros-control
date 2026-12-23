@@ -52,6 +52,7 @@ from project_configuration import config_file
 
 from . import INTERFACE_VERSION
 from .camera_process import CameraProcess
+from .camera_priority import CameraPriority
 from .native_odometry import NativeOdometrySynchronizer
 from .config import ServiceConfig, format_tag_csv, load_config, save_tag_config
 from .detector import AprilTagDetector
@@ -212,6 +213,12 @@ class CorrectionServiceNode(Node):
             )
 
         self._service_logger = configure_service_logger(self.config.logging)
+        try:
+            self._camera_priority = CameraPriority(self.config.logging.directory, service=True)
+        except OSError as exc:
+            # 录像协作不可用时保留原有的相机占用检查和校准流程。
+            self._camera_priority = None
+            self._service_logger.warning("下视录像交接不可用：%s", exc)
         if self.config.detection.opencv_threads > 0:
             cv2.setNumThreads(self.config.detection.opencv_threads)
         self._detector = AprilTagDetector(
@@ -1104,6 +1111,8 @@ class CorrectionServiceNode(Node):
         try:
             self._await_fresh_odometry(job)
             self._detector.reset()
+            if self._camera_priority:
+                self._camera_priority.request_tag()
             camera.start()
             deadline = time.monotonic() + self.config.timeouts.camera_start_seconds
             while not job.first_image_event.wait(timeout=0.1):
@@ -1152,6 +1161,8 @@ class CorrectionServiceNode(Node):
                 self._service_logger.error(
                     "任务 %s %s", job.job_id, self._resource_fault
                 )
+            if self._camera_priority:
+                self._camera_priority.release_tag()
             job.camera = None
             resources_released = self._stop_image_capture() and resources_released
             resources_released = self._stop_odometry_capture() and resources_released
@@ -2546,6 +2557,8 @@ class CorrectionServiceNode(Node):
         self._stop_image_capture()
         self._stop_odometry_capture()
         self._synchronizer.shutdown()
+        if self._camera_priority:
+            self._camera_priority.close()
 
 
 class _UserStopped(Exception):
