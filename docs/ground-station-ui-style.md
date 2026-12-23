@@ -14,7 +14,7 @@
 | --- | --- |
 | 基础 | 应用创建后调用 `apply_theme(app)` 一次。内嵌页继承主窗主题，保留独立入口时按本进程版本选择主题。 |
 | 字体 | 正文 13、标题 14 个逻辑像素，优先 Noto Sans CJK SC。实际位姿用等宽数字。窄屏先压缩低频内容，保留完整坐标和单位。 |
-| 尺寸 | 按钮、输入框、选框外高用 `CONTROL_HEIGHT`，默认 28。QSS 内容高度为 `FIELD_HEIGHT`，上下边框各 1。尺寸均为 Qt 逻辑像素。 |
+| 尺寸 | 常规控件外高用 `CONTROL_HEIGHT`，默认 28。QSS 内容高度为 `FIELD_HEIGHT`，上下边框各 1。起飞、制动并悬停、降落设置 `flightAction`，外高用 `FLIGHT_ACTION_HEIGHT`，默认 40。尺寸均为 Qt 逻辑像素。 |
 | 圆角 | 窗口、弹窗和手动操纵区用 `WINDOW_RADIUS`（4），卡片、按钮、输入框和状态条用 `CONTROL_RADIUS`（3），表格外框和内嵌标签用 `SMALL_RADIUS`（2）。手绘轮廓、阴影与对应控件共用半径。 |
 | 环境 | `ENVIRONMENT_THEMES` 按会话区分未连接（灰）、SITL 仿真（蓝）、实机（橙）。环境色限顶部导航栏，涵盖菜单标题、环境标签、页签和最小化/最大化按钮。悬停用浅色，按下和选中用实色，退出和关闭保留危险色。工作区和日志使用统一底色。预览的 REAL / SIMULATION 水印为灰色，未连接时隐藏。 |
 | 分区 | `Card` 提供标题、帮助和内容区。`ActivityBanner.set_status` 更新全局状态与目标，`set_message` 显示短时反馈，保护原因始终保留。较长的单行动态内容用 `ElidedLabel` 并保留完整提示。 |

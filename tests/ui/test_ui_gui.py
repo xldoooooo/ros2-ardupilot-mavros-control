@@ -15,7 +15,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLabel, QMessageBox, QPushButton
 from ground_station_core.event_log import EventLog, LogLevel
 from ground_station_core.qt_ui.log_panel import LogPanel
-from ground_station_core.qt_ui.theme import COLORS, ENVIRONMENT_THEMES
+from ground_station_core.qt_ui.theme import COLORS, ENVIRONMENT_THEMES, FLIGHT_ACTION_HEIGHT
 
 
 def test_log_panel_combines_independent_source_generated_levels() -> None:
@@ -488,7 +488,15 @@ def test_header_uses_authoritative_pose_and_takeoff_gate_in_both_sessions() -> N
                 assert mode_label.fontMetrics().horizontalAdvance(mode_label.text()) <= mode_label.width()
                 assert all(v.isVisible() and v.fontMetrics().horizontalAdvance(v.text()) <= v.width()
                            for v in values)
-                assert controls.land_button.visibleRegion().contains(controls.land_button.rect().center())
+                assert window.navigation_switch.parentWidget() is controls.environment_card
+                actions = (controls.takeoff_button, controls.hover_button, controls.land_button)
+                for button in actions:
+                    assert button.height() == FLIGHT_ACTION_HEIGHT
+                    assert button.width() >= button.sizeHint().width()
+                    assert button.visibleRegion().contains(button.rect().center())
+                assert actions[0].width() == actions[2].width() < actions[1].width()
+                assert actions[0].geometry().right() < actions[1].x()
+                assert actions[1].geometry().right() < actions[2].x()
             if mode == "hardware":
                 ros.current_snapshot = replace(state, battery_valid=True, battery_voltage=20.0)
                 window._refresh()

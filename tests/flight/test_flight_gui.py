@@ -602,6 +602,9 @@ def test_input_focus_blocks_keyboard_flight_shortcut() -> None:
         _wait_for(window.waypoints.x_input.hasFocus)
         assert "SPACE" not in window.operations.hover_button.text()
         _application().processEvents()
+        panel = window.operations
+        actions = (panel.takeoff_button, panel.hover_button, panel.land_button)
+        bounds = [button.geometry() for button in actions]
         QTest.keyClick(window, Qt.Key.Key_W)
         _application().processEvents()
         assert not ros.calls
@@ -612,6 +615,8 @@ def test_input_focus_blocks_keyboard_flight_shortcut() -> None:
         _wait_for(window.hasFocus)
         _application().processEvents()
         assert "SPACE" in window.operations.hover_button.text()
+        assert [button.geometry() for button in actions] == bounds
+        assert panel.hover_button.width() >= panel.hover_button.sizeHint().width()
         QTest.keyClick(window, Qt.Key.Key_W)
         _application().processEvents()
         assert ros.calls == [("motion", (0.0, 0.0, 0.2, 0.0))]

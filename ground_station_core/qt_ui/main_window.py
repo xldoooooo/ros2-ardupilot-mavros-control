@@ -481,16 +481,16 @@ class GroundStationWindow(QMainWindow):
         root.setSpacing(4)
         self.operations = OperationsPanel()
 
-        # 飞控模式通常与状态频率相邻，窄窗改用首行的紧凑标签。
+        # 坐标系与连接控件共用首行，为遥测旁的起降、制动按钮留出宽度。
+        self.navigation_switch = NavigationModeSwitch()
+        self.navigation_switch.clicked.connect(self._switch_navigation_mode)
+        self.operations.session_row.addWidget(self.navigation_switch)
         self.operations.session_row.addWidget(self.operations.compact_mode)
         self.activity_banner = ActivityBanner()
         self.readiness = self.activity_banner.title
         self.operations.activity_row.addWidget(self.activity_banner, 1)
         self.operations.activity_row.addWidget(self.operations.engineering_toggle)
 
-        self.navigation_switch = NavigationModeSwitch()
-        self.navigation_switch.clicked.connect(self._switch_navigation_mode)
-        self.operations.flight_card.title_row.insertWidget(0, self.navigation_switch)
         self.connection_label = QLabel("环境 · 未初始化")
         self.connection_label.setObjectName("environmentChip")
         self.link_badge = StatusBadge("机载链路")
