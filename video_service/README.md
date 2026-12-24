@@ -201,7 +201,9 @@ AMD 着色器为 `shaders/undistort.hook`；面板提示逻辑在 `camera_app/re
 `ground_station_core/qt_ui/window_chrome.py`，入口会自动把项目根目录加入 Python 搜索路径；因此
 应继续使用上述项目根目录命令启动。该显示层复用不改变摄像头后台与飞控生命周期隔离。
 
-面板有三个正交来源：
+两版面板共用“云台摄像头”和“下视摄像头”页。后者管理机载起降自动录像及按架次下载，安装、存储和故障处理见[下视录像](../docs/record-downcam.md)。
+
+云台页有三个来源。
 
 - **本机摄像头**：本机设备、推流、画质与存储配置可编辑，启停和抓拍走私有
   Unix Socket；

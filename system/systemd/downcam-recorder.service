@@ -1,0 +1,22 @@
+# Independent flight recorder. It never starts or stops the controller or MAVROS.
+[Unit]
+Description=Automatic down-facing camera recorder
+After=network.target
+
+[Service]
+Type=simple
+User=ONBOARD_USER
+SupplementaryGroups=video
+WorkingDirectory=ONBOARD_WORKSPACE_PATH
+Environment=HOME=ONBOARD_HOME_PATH
+ExecStart=ONBOARD_WORKSPACE_PATH/video_service/deploy/start_downcam.sh
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=15
+UMask=0077
+# The first reader may have spawned the common UVC process. It must outlive
+# this recorder while calibration or line following still owns a connection.
+KillMode=process
+
+[Install]
+WantedBy=multi-user.target

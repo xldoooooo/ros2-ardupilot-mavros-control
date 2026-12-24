@@ -29,6 +29,8 @@ from .play import Replay
 # Use the same deterministic workload on machines with no recorded packets.
 PROFILE = Path("config/aircraft/uav002/correction")
 CASES = ("line", "tag", "shared-line", "shared-watch", "shared-tag", "shared-all")
+# Compare identical vision workloads, including an idle recorder in the baseline.
+AUTO_CASES = ("shared-idle", "shared-record")
 
 
 def synthesize(folder):
@@ -95,12 +97,27 @@ def consume(role, profile, reader, stop, rows, movie):
 def usage():
     """Account for the harness, C++ consumer and vision process on a single-core basis."""
     proc = psutil.Process()
-    total = rss = 0
+    total = rss = written = 0
     for process in [proc] + proc.children(recursive=True):
         times = process.cpu_times()
         total += times.user + times.system
         rss += process.memory_info().rss
-    return total, rss / 2**20
+        written += process.io_counters().write_bytes
+    return total, rss / 2**20, written
+
+
+def recording_trace(folder):
+    """Read completed frame timings from the recorder without instrumenting its hot path."""
+    paths = list(folder.rglob("frames.csv"))
+    if len(paths) != 1:
+        raise RuntimeError(f"Expected one recording, found {len(paths)} in {folder}")
+    rows = []
+    with paths[0].open() as file:
+        for frame in csv.DictReader(file):
+            stamp = int(frame["stamp_ns"])
+            ready = stamp + round(float(frame["age_ms"]) * 1e6)
+            rows.append((stamp, ready, int(frame["sequence"]), True))
+    return rows
 
 
 def measure(case, args):
@@ -116,6 +133,7 @@ def measure(case, args):
     tasks = []
     traces = {}
     stop = threading.Event()
+    recorder = None
     with ExitStack() as stack:
         file = stack.enter_context((packets / "packets.mjpg").open("rb"))
         replay = Replay(file.fileno(), index, "line", "60")
@@ -129,10 +147,21 @@ def measure(case, args):
             thread.start()
             stack.callback(thread.join)
             options += ["--shared-replay", str(os.getpid())]
+        if case in AUTO_CASES:
+            from video_service.downcam_recorder import Recorder
+            from video_service.downcam_store import DowncamStore
+
+            store = DowncamStore(folder / "auto", PROFILE.parent.name)
+            store.configure({"enabled": case == "shared-record"})
+            recorder = stack.enter_context(closing(Recorder(store, profile)))
+            recorder.landed_state(2)  # Local IN_AIR input only. No MAVROS or vehicle link.
+            recorder.start()
         for role in {
             "tag": ["tag-direct"],
             "shared-watch": ["watch"],
             "shared-tag": ["tag"],
+            "shared-idle": ["watch", "tag"],
+            "shared-record": ["watch", "tag"],
             "shared-all": ["watch", "tag", "record", "slow"],
         }.get(case, []):
             reader = replay
@@ -156,10 +185,12 @@ def measure(case, args):
         stack.callback(stop.set)
         time.sleep(1.)
         start = time.time_ns()
-        before, rss = usage()
+        before, rss, initial_written = usage()
         while time.time_ns() - start < args.seconds * 1e9:
             time.sleep(.2)
-            after, memory = usage()
+            if recorder is not None:
+                recorder.landed_state(2)
+            after, memory, written = usage()
             rss = max(memory, rss)
         end = time.time_ns()
         if any(not task.is_alive() for task in tasks):
@@ -168,7 +199,12 @@ def measure(case, args):
     with (folder / "consume.csv").open() as file:
         ticks = [int(row["used"]) for row in csv.DictReader(file) if start <= int(row["used"]) < end]
     result = dict(cpu_pct=round(100 * (after - before) / duration, 2), rss_mib=round(rss, 1),
+                  write_mib_s=round((written - initial_written) / 2**20 / duration, 3),
                   abs_jitter_ms=stats(abs(np.diff(ticks) * 1e-6 - 10.)))
+    if case == "shared-record":
+        traces["record"] = recording_trace(folder)
+    elif case == "shared-idle" and any(folder.rglob("*.mkv")):
+        raise RuntimeError("Disabled recorder wrote video")
     if case != "tag":
         lines = (folder / "frames.jsonl").read_text().splitlines()
         frames = list(map(json.loads, lines))
@@ -176,6 +212,7 @@ def measure(case, args):
         if not frames:
             raise RuntimeError("No line frames")
         result["dropped"] = frames[-1]["dropped"] - frames[0]["dropped"]
+        result["expired"] = frames[-1]["expired"] - frames[0]["expired"]
     for role, rows in traces.items():
         samples = [row for row in rows if start <= row[0] < end]
         if not samples:
@@ -193,10 +230,13 @@ if __name__ == "__main__":
     parser.add_argument("consumer", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--seconds", type=float, default=8.)
+    parser.add_argument("--auto-recording", action="store_true",
+                        help="Compare line + watch + pose with automatic recording off and on")
     options = parser.parse_args()
     options.output = options.output.resolve()
     options.output.mkdir(parents=True)
     cv2.setNumThreads(1)
     synthesize(options.output / "images")
-    results = {case: measure(case, options) for case in CASES}
+    cases = AUTO_CASES if options.auto_recording else CASES
+    results = {case: measure(case, options) for case in cases}
     (options.output / "summary.json").write_text(json.dumps(results, indent=2))

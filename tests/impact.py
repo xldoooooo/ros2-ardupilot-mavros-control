@@ -60,7 +60,7 @@ CHECKS = {
     "waypoint-gui": WAYPOINT_GUI,
     "ground-gui": GROUND_GUI,
     "gui": (*GROUND_GUI, *CAMERA_GUI, "tests/video/test_file_manager.py",
-            "tests/correction/test_correction_panel.py"),
+            "tests/video/test_downcam_panel.py", "tests/correction/test_correction_panel.py"),
     "configuration": ("tests/runtime/test_project_configuration.py",),
 }
 # 执行器/映射的契约测试单独运行，不用产品全量测试替代选择器验证。
@@ -148,7 +148,7 @@ RULES = {
     "correction_service/*": ("correction",),
     "correction_service/correction_service/config.py": ("waypoints",),
     "correction_service/correction_service/camera_process.py": ("waypoints",),
-    "correction_service/correction_service/shared_camera.py": ("waypoints", "flight"),
+    "correction_service/correction_service/shared_camera.py": ("waypoints", "flight", "video"),
     "correction_service/correction_service/tag_watch.py": ("waypoints", "flight", "visual_simulation"),
     "src/correction_interfaces/*": ("correction", "flight", "waypoints"),
     "src/correction_native/*": ("correction",),
@@ -181,7 +181,7 @@ RULES = {
     "src/onboard_control/src/tracking_diagnostics.cpp": ("flight",),
     "scripts/diagnostics/calibrate_odin_turntable.py": ("correction",),
     "scripts/diagnostics/record_hover.py": ("flight",),
-    "scripts/diagnostics/record_downcam.py": ("correction", "waypoints"),
+    "scripts/diagnostics/record_downcam.py": ("correction", "waypoints", "video"),
     "scripts/diagnostics/analyze_hover.py": ("flight",),
     "scripts/diagnostics/requirements.txt": ("flight", "correction"),
     "src/onboard_control/src/navigation_frame.cpp": ("flight", "waypoints"),

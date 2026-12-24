@@ -63,6 +63,7 @@ from .config import (
     format_fps,
 )
 from .controller import CameraServiceError
+from .downcam_panel import CameraTabs
 from .ipc import CameraServiceClient
 from .media_status import ElidedLabel, GroundMediaStatus
 from .relay_status import preview_notice
@@ -222,13 +223,15 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
         if not self._embedded:
             root.addWidget(self._build_window_title_bar("摄像头与直播"))
 
-        content = QHBoxLayout()
+        body = QWidget()
+        content = QHBoxLayout(body)
         content.setContentsMargins(8, 8, 8, 8)
         content.setSpacing(8)
         content.addWidget(self._build_preview_card(), 13)
         self.settings_scroll = self._build_settings_scroll()
         content.addWidget(self.settings_scroll, 7)
-        root.addLayout(content, 1)
+        self.camera_tabs = CameraTabs(body, self._ensure_onboard_client)
+        root.addWidget(self.camera_tabs, 1)
         if not self._embedded:
             self._sync_window_chrome()
 
@@ -535,6 +538,7 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
         self.preview_shortcut.setAutoRepeat(False)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.preview_shortcut.activated.connect(self._toggle_preview)
+        self.camera_tabs.currentChanged.connect(lambda index: self.preview_shortcut.setEnabled(index == 0))
 
     def showEvent(self, event: QShowEvent) -> None:
         """切入摄像头页时将空格交给播放器，离开后不占用主窗快捷键。"""
@@ -1307,7 +1311,9 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
 
     def _show_error(self, title: str, message: str) -> None:
         """显示本地错误框，不调用地面站模态流程。"""
-        if self._closed or (self._embedded and (not self.isVisible() or not self.isEnabled())):
+        if self._closed or self.camera_tabs.currentIndex() or (
+            self._embedded and (not self.isVisible() or not self.isEnabled())
+        ):
             # 切页后保留错误回执，不能在飞行控制或其他工具上弹出模态框。
             self.operation_message.setText(message)
             return
@@ -1367,6 +1373,7 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
     def closeEvent(self, event: Any) -> None:  # noqa: N802 - Qt API
         """关窗只停预览、轮询和客户端 context，绝不发送摄像头停止。"""
         self._closed = True
+        self.camera_tabs.shutdown()
         self._poll_timer.stop()
         self._metrics_timer.stop()
         self._dispose_player()

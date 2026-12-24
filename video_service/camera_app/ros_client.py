@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import queue
 import threading
@@ -38,6 +39,9 @@ class OnboardVideoClient:
         self._lock = threading.Lock()
         self._status: dict[str, Any] = {}
         self._status_received_monotonic = 0.0
+        self._watch_downcam = threading.Event()
+        self._downcams: dict[str, tuple[float, dict]] = {}
+        self._downcam_error = ""
         self._startup_error = ""
         self._commands: queue.Queue[_QueuedCommand] = queue.Queue(maxsize=64)
         self._stop_requested = threading.Event()
@@ -78,6 +82,28 @@ class OnboardVideoClient:
                 snapshot["last_error"] = startup_error
         snapshot["age_seconds"] = age
         return snapshot
+
+    def downcam_status(self) -> dict:
+        """下视页按需订阅，同域多架飞机同时在线时暂停管理操作。"""
+        self._watch_downcam.set()
+        cutoff = time.monotonic() - self.STATUS_STALE_SECONDS
+        with self._lock:
+            live = [value for stamp, value in self._downcams.values() if stamp >= cutoff]
+            if len(live) > 1:
+                return {"error": "检测到多架飞机，请仅连接目标飞机"}
+            return live[0].copy() if live else {"error": self._downcam_error or self._startup_error}
+
+    def _ingest_downcam(self, message: Any) -> None:
+        """隔离下视通告解析，异常消息不能停止云台客户端。"""
+        try:
+            data = json.loads(message.data)
+            aircraft = data["aircraft_id"]
+            if not isinstance(aircraft, str) or not aircraft:
+                return
+        except (ValueError, TypeError, KeyError):
+            return
+        with self._lock:
+            self._downcams[aircraft] = (time.monotonic(), data)
 
     def request_state(
         self, enabled: bool, callback: ResultCallback | None = None
@@ -179,7 +205,21 @@ class OnboardVideoClient:
             executor.add_node(node)
             self._ready.set()
 
+            watching = False
             while not self._stop_requested.is_set() and context.ok():
+                if not watching and self._watch_downcam.is_set():
+                    try:
+                        from std_msgs.msg import String
+
+                        node.create_subscription(
+                            String, "/downcam/status", self._ingest_downcam,
+                            QoSProfile(depth=4, reliability=ReliabilityPolicy.BEST_EFFORT),
+                        )
+                    except Exception as exc:
+                        # 新订阅失败只停用下视页，不能打断云台请求队列。
+                        with self._lock:
+                            self._downcam_error = f"无法订阅下视录像状态：{exc}"
+                    watching = True
                 executor.spin_once(timeout_sec=0.05)
                 while True:
                     try:

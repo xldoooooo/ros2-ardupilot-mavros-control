@@ -56,6 +56,7 @@ from .config import (
     format_fps,
 )
 from .controller import CameraServiceError
+from .downcam_panel import CameraTabs
 from .ipc import CameraServiceClient
 from .relay_status import preview_notice
 from .legacy_media_status import GroundMediaStatus
@@ -320,7 +321,8 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
         content.addWidget(self._build_preview_card(), 7)
         content.addWidget(self._build_settings_scroll(), 4)
         body_layout.addLayout(content, 1)
-        root.addWidget(body, 1)
+        self.camera_tabs = CameraTabs(body, self._ensure_onboard_client)
+        root.addWidget(self.camera_tabs, 1)
         self._sync_window_chrome()
 
     def _build_preview_card(self) -> QFrame:
@@ -528,6 +530,7 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
         self.preview_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Space), self)
         self.preview_shortcut.setContext(Qt.ShortcutContext.WindowShortcut)
         self.preview_shortcut.activated.connect(self._toggle_preview)
+        self.camera_tabs.currentChanged.connect(lambda index: self.preview_shortcut.setEnabled(index == 0))
 
     def _configure_player(self) -> None:
         """使用 PySide6 FFmpeg 后端拉流，并只统计实际播放帧。"""
@@ -1230,6 +1233,9 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
 
     def _show_error(self, title: str, message: str) -> None:
         """显示本地错误框，不调用地面站模态流程。"""
+        if self.camera_tabs.currentIndex():
+            self.operation_message.setText(message)
+            return
         dialog = QMessageBox(self)
         dialog.setWindowTitle(title)
         dialog.setIcon(QMessageBox.Icon.Warning)
@@ -1276,6 +1282,7 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
 
     def closeEvent(self, event: Any) -> None:  # noqa: N802 - Qt API
         """关窗只停预览、轮询和客户端 context，绝不发送摄像头停止。"""
+        self.camera_tabs.shutdown()
         self._poll_timer.stop()
         self._metrics_timer.stop()
         self._dispose_player()
