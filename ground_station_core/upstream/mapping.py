@@ -20,6 +20,10 @@ class UpstreamProtocolError(ValueError):
     """业务 JSON 无法安全映射为地面站动作时抛出。"""
 
 
+class InvalidRoute(UpstreamProtocolError):
+    """信封与身份合法，但 02 航点无法使用。"""
+
+
 @dataclass(frozen=True)
 class CommandMapping:
     """一条可由面板直接展示的稳定命令映射。"""
@@ -117,9 +121,12 @@ def parse_command(
     photo_nos: tuple[str, ...] = ()
     ignored = False
     if command_no == "02":
-        waypoints, point_indexes, photo_nos = _parse_task_points(
-            payload.get("taskPoints"), coordinate_frame
-        )
+        try:
+            waypoints, point_indexes, photo_nos = _parse_task_points(
+                payload.get("taskPoints"), coordinate_frame
+            )
+        except UpstreamProtocolError as exc:
+            raise InvalidRoute(str(exc)) from exc
         ignored = True
     return UpstreamCommand(
         client_no=client_no,

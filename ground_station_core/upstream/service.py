@@ -25,6 +25,7 @@ from ..models import (
 from .journal import RawFrameJournal
 from .mapping import (
     COMMAND_MAPPINGS,
+    InvalidRoute,
     UpstreamProtocolError,
     parse_command,
 )
@@ -37,6 +38,7 @@ from .protocol import (
     command_ack,
     command_topic,
     decode_object,
+    make_status,
     publish_envelope,
     status_topic,
     subscribe_envelope,
@@ -54,7 +56,7 @@ class UpstreamCommunicationService:
     _HANDSHAKE_TIMEOUT_MAX_SECONDS = 30.0
     _OUTBOUND_LIMIT = 256
     # 降落和媒体结果跨WebSocket重连保留，发送成功后才移除；遥测不重放。
-    _RETAINED_STATUSES = frozenset({"07", "08", "09"})
+    _RETAINED_STATUSES = frozenset({"07", "08", "09", "0D"})
     # 现场上位机入口；面板保存值及环境变量仍可覆盖。
     _DEFAULT_URL = "ws://192.168.80.84:8501/s12-websocket/ws"
     _DEFAULT_CLIENT_NO = "UAV01001"
@@ -137,7 +139,14 @@ class UpstreamCommunicationService:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._wake_event: asyncio.Event | None = None
         self._outbound: asyncio.Queue[dict[str, Any]] | None = None
-        self._pending_events: list[tuple[str, dict[str, Any]]] = []
+        self._terminal_path = self._config_path.with_suffix(".terminals.json")
+        self._pending_events = self._load_terminals()
+        # 命令 UUID 唯一。切换服务器后也只能向原接收地址交付迟到的巡检终态。
+        self._inspection_destinations: dict[tuple[str, int, str], str] = {}
+        for url, envelope in self._pending_events:
+            data = envelope["data"]
+            if isinstance(data.get("id"), str):
+                self._inspection_destinations[(data["clientNo"], data.get("type", 0), data["id"].lower())] = url
         self._media_warning = ""
         self._media_reader = GroundMediaReader(self._observe_ground_media)
         self._simulation_media = SimulationMedia(self._events)
@@ -256,6 +265,7 @@ class UpstreamCommunicationService:
 
     def stop(self, timeout: float = 3.0) -> bool:
         """在地面站退出时限时停止插件；失败也不阻断主体清理。"""
+        self._projector.finish_on_shutdown()
         self._simulation_media.close()
         media_stopped = self._media_reader.stop(timeout=min(2.0, max(0.0, timeout)))
         with self._state_lock:
@@ -289,8 +299,37 @@ class UpstreamCommunicationService:
                 detail=self._detail,
             )
 
+    def _load_terminals(self) -> list[tuple[str, dict[str, Any]]]:
+        """只恢复未发出的巡检终态，不能从本地文件重放飞行命令。"""
+        try:
+            entries = json.loads(self._terminal_path.read_text(encoding="utf-8"))
+            restored = []
+            for url, payload in entries:
+                if (isinstance(url, str) and payload["uavStatus"] in ("08", "0D")
+                        and payload.get("type", 0) in (0, 1)):
+                    restored.append((url, publish_envelope(payload["clientNo"], payload)))
+            return restored
+        except FileNotFoundError:
+            return []
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            self._events.error("upstream", f"巡检待发终态读取失败：{exc}")
+            return []
+
+    def _save_terminals(self) -> None:
+        """在状态锁内原子替换待发清单，写盘失败仍保留内存补发。"""
+        path = self._terminal_path
+        tmp = path.with_suffix(f".{os.getpid()}.tmp")
+        entries = [(url, msg["data"]) for url, msg in self._pending_events
+                   if msg["data"]["uavStatus"] in ("08", "0D")]
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp.write_text(json.dumps(entries, ensure_ascii=False), encoding="utf-8")
+            tmp.replace(path)
+        except OSError as exc:
+            self._events.error("upstream", f"巡检终态仅保留在内存，保存失败：{exc}")
+
     def publish_status(self, payload: Mapping[str, Any]) -> bool:
-        """07/08/09进入独立待发列表，其余状态只在当前连接发送。"""
+        """07/08/09/0D进入独立待发列表，其余状态只在当前连接发送。"""
         with self._state_lock:
             loop = self._loop
             queue = self._outbound
@@ -300,7 +339,11 @@ class UpstreamCommunicationService:
                 return False
             envelope = publish_envelope(client_no, payload)
             if retained:
-                self._pending_events.append((self._url, envelope))
+                key = (client_no, payload.get("type", 0), str(payload.get("id", "")).lower())
+                destination = self._inspection_destinations.get(key, self._url)
+                self._pending_events.append((destination, envelope))
+                if payload["uavStatus"] in ("08", "0D"):
+                    self._save_terminals()
             elif loop is None or queue is None or not self._connected or loop.is_closed():
                 return False
         if loop is not None and queue is not None and not loop.is_closed():
@@ -310,6 +353,17 @@ class UpstreamCommunicationService:
             except RuntimeError:
                 return retained
         return True
+
+    def report_inspection_failure(
+        self, command: UpstreamCommand, summary: str, *, interrupt: bool
+    ) -> bool:
+        """仅发送固定短语。独立拒绝的新 02 不清除正在执行的任务。"""
+        if interrupt:
+            self._projector.cancel_inspection()
+        return self.publish_status(make_status(
+            command.client_no, "0D", {"reason": summary},
+            command_id=command.command_id, flight_type=command.flight_type,
+        ))
 
     def report_waypoints_staged(self, command_id: str = "") -> bool:
         """转发 GUI 成功替换航点的 02 事件。"""
@@ -606,6 +660,17 @@ class UpstreamCommunicationService:
             self._set_state("已断开", "WebSocket 会话已关闭", connected=False)
             await websocket.close()
 
+    def _duplicate_inspection(self, client_no: str, data: Mapping) -> bool:
+        """UUID 重传仍确认接收，不重复执行或生成第二份终态。"""
+        if data["commandNo"] not in ("02", "03") or not data.get("id"):
+            return False
+        key = (client_no, data.get("type", 0), data["id"].lower())
+        with self._state_lock:
+            if key in self._inspection_destinations:
+                return True
+            self._inspection_destinations[key] = self._url
+            return False
+
     async def _reader(self, websocket: Any, client_no: str) -> None:
         """作为唯一 recv 消费者解析 BROADCAST 并投递已映射命令。"""
         async for raw in websocket:
@@ -622,7 +687,17 @@ class UpstreamCommunicationService:
                         connection_mode = self._connection_mode
                     if connection_mode not in {"simulation", "hardware"}:
                         continue
-                    command = parse_command(data, client_no, coordinate_frame)
+                    try:
+                        command = parse_command(data, client_no, coordinate_frame)
+                    except InvalidRoute as exc:
+                        if data.get("type", 0) == int(connection_mode == "simulation"):
+                            self._events.warn("upstream", f"拒绝 02 航线：{exc}")
+                            if not self._duplicate_inspection(client_no, data):
+                                self.publish_status(make_status(
+                                    client_no, "0D", {"reason": "航线数据无效"},
+                                    command_id=data.get("id", ""), flight_type=data.get("type", 0),
+                                ))
+                        continue
                     if command.flight_type != int(connection_mode == "simulation"):
                         continue
                     self._queue_outbound(
@@ -632,6 +707,8 @@ class UpstreamCommunicationService:
                                         command_id=command.command_id, flight_type=command.flight_type),
                         )
                     )
+                    if self._duplicate_inspection(client_no, data):
+                        continue
                     self._events.info(
                         "upstream",
                         f"收到上位机命令 {command.command_no}（{command.label}），已确认接收",
@@ -642,6 +719,8 @@ class UpstreamCommunicationService:
                         self._events.error(
                             "upstream", f"上位机命令投递到地面站失败：{exc}"
                         )
+                        if command.command_no in ("02", "03"):
+                            self.report_inspection_failure(command, "命令投递失败", interrupt=False)
                 elif message_type == "ERROR":
                     self._events.warn(
                         "upstream",
@@ -672,6 +751,8 @@ class UpstreamCommunicationService:
                 await self._send_json(websocket, pending[1])
                 with self._state_lock:
                     self._pending_events.remove(pending)
+                    if pending[1]["data"]["uavStatus"] in ("08", "0D"):
+                        self._save_terminals()
                 continue
             envelope = await queue.get()
             if envelope:
@@ -700,7 +781,7 @@ class UpstreamCommunicationService:
             queue.put_nowait(envelope)
 
     def _clear_outbound(self) -> None:
-        """会话边界清除过期遥测和确认；07/08/09独立列表不受影响。"""
+        """会话边界清除过期遥测和确认；07/08/09/0D独立列表不受影响。"""
         queue = self._outbound
         if queue is None:
             return

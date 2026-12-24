@@ -425,7 +425,8 @@ class UpstreamCommunicationPanel(ShadowWindowChromeMixin, QWidget):
             "命令 05 与状态 05 含义不同。状态 05 是返航状态上报。",
             "02: XYZ 使用米，forwardAngle 使用度，cameraAngle 校验后忽略，保留 photoNo。",
             "09: 巡检图片就绪后上报原点号 pointNo 和图片路径 pointPic。",
-            "08: 仅巡检航点全部完成时发送；返航航点不发送",
+            "08: 仅巡检航点全部完成时发送，须已落地并完成录像交付。返航不发送。",
+            "0D: 巡检任务未完成，data.reason 仅含简短原因。详情见地面站日志。",
             (
                 "0C: WebSocket 在线时上报低电量；在线仿真触发返航降落，"
                 "在线实机当前只提示地面站（TODO），断线不触发动作"
@@ -444,9 +445,9 @@ class UpstreamCommunicationPanel(ShadowWindowChromeMixin, QWidget):
                 "无人机异常: WebSocket 在线仿真执行返航降落；在线实机当前只提示"
                 "地面站（TODO），断线不触发动作"
             ),
-            "巡检落地后，08 等待成品录像及点位回报。videoPath 为成品路径，JPGPath 为目录。",
-            "交付失败或超时时路径可为空。08 冻结后不随重建更新。",
-            "07、08、09 支持同地址、同编号重连后的内存补发，发出不等于业务确认。",
+            "巡检落地后，08 等待成品录像。videoPath 为成品路径，JPGPath 为目录。",
+            "录像交付失败或超时发送 0D。每轮只产生一个终态，重试请重新下发 02。",
+            "07、08、09、0D 支持同地址、同编号重连后补发，发出不等于业务确认。",
             "未实现通过这六个命令直接控制云台、FTP 或 RTSP。媒体交付由独立服务处理。",
         ]
         self.example_index.addItem("配置与状态说明")

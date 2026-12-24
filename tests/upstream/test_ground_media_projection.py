@@ -119,8 +119,8 @@ def test_processing_and_local_paths_are_never_downloads() -> None:
     assert processed_download(_record()) == "/refresh/session/image"
 
 
-def test_failed_capture_logs_locally_without_unsupported_failure_payload() -> None:
-    """照片失败只记本地日志，不发空09；有效视频仍可一次交付。"""
+def test_failed_capture_reports_short_failure_only() -> None:
+    """抓拍失败不发空09或成功08，错误细节仅留本地。"""
     sent = []
     projector = _projector(sent)
     error = VideoServiceSnapshot(last_error="视频节点离线")
@@ -131,13 +131,13 @@ def test_failed_capture_logs_locally_without_unsupported_failure_payload() -> No
     _complete(projector)
     assert [item["uavStatus"] for item in sent] == ["07"]
     projector.observe_ground_media((_record("video"),))
-    assert [item["uavStatus"] for item in sent] == ["07", "08"]
+    assert [item["uavStatus"] for item in sent] == ["07", "0D"]
     assert any("相机错误" in event.message for event in projector._events.snapshot())
-    assert set(sent[-1]["data"]) == {"videoPath", "JPGPath"}
+    assert sent[-1]["data"] == {"reason": "巡检照片未交付"}
 
 
 def test_photo_processing_or_retry_does_not_block_video_completion() -> None:
-    """图片重试与失败不阻塞已就绪视频08，重试成功后仍可补报09。"""
+    """已确认失败走0D，未终结重试仍可晚到补09。"""
     for state in ("processing_error", "deleted", "missing", "retry"):
         sent = []
         projector = _projector(sent)
@@ -146,11 +146,12 @@ def test_photo_processing_or_retry_does_not_block_video_completion() -> None:
         projector.observe_ground_media((
             _record(state=state, error=message, ftp_path=""), _record("video"),
         ))
-        assert [item["uavStatus"] for item in sent] == ["07", "08"]
+        terminal = "08" if state == "retry" else "0D"
+        assert [item["uavStatus"] for item in sent] == ["07", terminal]
         if state != "retry":
             assert any(message in event.message for event in projector._events.snapshot())
         projector.observe_ground_media((_record(), _record("video")))
-        assert [item["uavStatus"] for item in sent].count("08") == 1
+        assert [item["uavStatus"] for item in sent].count(terminal) == 1
         if state == "retry":
             assert sent[-1]["uavStatus"] == "09"
 
@@ -183,8 +184,8 @@ def test_authoritative_delivery_waits_for_selected_merged_record() -> None:
     assert sent[-1]["data"]["videoPath"] == "/refresh/session/merged.mkv"
 
 
-def test_failed_delivery_sends_empty_completion_and_releases_next_mission() -> None:
-    """明确失败发空08并释放后轮；晚到视频或图片不能复活失败轮。"""
+def test_failed_delivery_sends_failure_and_releases_next_mission() -> None:
+    """明确失败发0D并释放后轮；晚到视频或图片不能复活失败轮。"""
     sent, failures = [], []
     projector = _projector(sent)
     projector._fail_delivery = failures.append
@@ -197,9 +198,10 @@ def test_failed_delivery_sends_empty_completion_and_releases_next_mission() -> N
         _record("delivery", state="failed", error="存储权限需要人工处理"),
         _record("video", mission_sequence=10),
     ))
-    completed = [item for item in sent if item["uavStatus"] == "08"]
-    assert [item["data"]["videoPath"] for item in completed] == ["", "/refresh/session/video"]
-    assert completed[0]["data"] == {"videoPath": "", "JPGPath": ""}
+    completed = [item for item in sent if item["uavStatus"] in ("08", "0D")]
+    assert [item["uavStatus"] for item in completed] == ["0D", "08"]
+    assert completed[0]["data"] == {"reason": "录像交付失败"}
+    assert completed[1]["data"]["videoPath"] == "/refresh/session/video"
     assert failures == [{
         "aircraft_id": "refresh", "source_id": "gui-one", "mission_sequence": 8,
         "session_id": "session", "error": "存储权限需要人工处理",
@@ -210,8 +212,8 @@ def test_failed_delivery_sends_empty_completion_and_releases_next_mission() -> N
     assert not projector._completed_missions
 
 
-def test_landing_timeout_without_media_freezes_empty_completion_while_offline(monkeypatch) -> None:
-    """无媒体目录也从落地开始超时，离线仍通知停止且重连后只发一次空08。"""
+def test_landing_timeout_without_media_freezes_failure_while_offline(monkeypatch) -> None:
+    """无媒体目录也从落地开始超时，离线仍通知停止且重连后只发一次0D。"""
     now = [100.0]
     monkeypatch.setattr("ground_station_core.upstream.status_projector.time.monotonic", lambda: now[0])
     sent, failures = [], []
@@ -238,8 +240,8 @@ def test_landing_timeout_without_media_freezes_empty_completion_while_offline(mo
     assert len(failures) == 1
     projector._emit = lambda payload: not sent.append(dict(payload))
     projector.observe_ground_media((_record(), _record("video")))
-    assert sent[-1]["data"] == {"videoPath": "", "JPGPath": ""}
-    assert [item["uavStatus"] for item in sent].count("08") == 1
+    assert sent[-1]["data"] == {"reason": "录像交付超时"}
+    assert [item["uavStatus"] for item in sent].count("0D") == 1
     assert not any(item["uavStatus"] == "09" for item in sent)
 
 
@@ -258,8 +260,8 @@ def test_invalid_timeout_uses_ten_minutes(monkeypatch) -> None:
     assert not any(item["uavStatus"] == "08" for item in sent)
     now[0] = 650.0
     projector.observe_ground_media(())
-    assert sent[-1]["uavStatus"] == "08"
-    assert sent[-1]["data"] == {"videoPath": "", "JPGPath": ""}
+    assert sent[-1]["uavStatus"] == "0D"
+    assert sent[-1]["data"] == {"reason": "录像交付超时"}
 
 
 def test_late_photo_after_success_does_not_block_later_completion() -> None:

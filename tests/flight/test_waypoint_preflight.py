@@ -177,11 +177,12 @@ def test_inspection_rejects_adapted_route_before_queue(legacy, late_config, tmp_
         window._connection_mode = "hardware"
         window._show_notice = Mock()
         window._confirm_action = Mock(side_effect=countdown)
-        window._handle_upstream_command(parse_command({
+        stage = parse_command({
             "clientNo": "UAV01001", "commandNo": "02",
             "taskPoints": [{"index": 1, "x": 1, "y": 0, "z": 1, "forwardAngle": 0,
                             "cameraAngle": 0, "photoNo": 1}],
-        }, "UAV01001"))
+        }, "UAV01001")
+        window._handle_upstream_command(stage)
         assert not any(point.is_calibration for point in window.waypoints.waypoints)
         execute = parse_command({"clientNo": "UAV01001", "commandNo": "03"}, "UAV01001")
         window._handle_upstream_command(execute)
@@ -195,6 +196,10 @@ def test_inspection_rejects_adapted_route_before_queue(legacy, late_config, tmp_
         # 配置未知不作失败推断，也不残留上次拒绝的组合锁。
         ros.current_snapshot = snapshot
         window._confirm_action = Mock(return_value=True)
+        window._handle_upstream_command(execute)
+        assert not ros.calls
+        assert [args[1] for name, args in window._upstream.calls if name == "failure"] == ["航点检查未通过"]
+        window._handle_upstream_command(stage)
         window._handle_upstream_command(execute)
         assert [name for name, _ in ros.calls] == ["takeoff"]
     finally:

@@ -26,6 +26,7 @@ STATUS_LABELS = {
     "0A": "电量",
     "0B": "无人机位置",
     "0C": "巡检电量不足",
+    "0D": "巡检任务未完成",
 }
 
 
@@ -253,6 +254,13 @@ def json_examples(client_no: str) -> tuple[tuple[str, dict[str, Any]], ...]:
                         client_no, "0B", {"X": 1.0, "Y": 2.0, "Z": 3.0},
                         command_id=command_ids["03"],
                     ),
+                ),
+            ),
+            (
+                "状态 0D 巡检任务未完成",
+                publish_envelope(
+                    client_no,
+                    make_status(client_no, "0D", {"reason": "校准失败"}, command_id=command_ids["03"]),
                 ),
             ),
             (

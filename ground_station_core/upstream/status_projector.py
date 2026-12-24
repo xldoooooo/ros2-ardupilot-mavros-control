@@ -52,6 +52,7 @@ class _MissionState:
     landed_at: float | None = None
     completion_payload: dict[str, str] | None = None
     delivery_failed: bool = False
+    photo_failed: bool = False
 
 
 class UpstreamStatusProjector:
@@ -335,12 +336,28 @@ class UpstreamStatusProjector:
             # 同源同任务的抓拍回执就是到点证据；组合点不能等校准完毕或索引推进。
             mission.completed_points = max(mission.completed_points, event.waypoint_index)
             if not event.success:
+                mission.photo_failed = True
                 self._events.warn(
                     "upstream",
                     f"巡检点 {event.waypoint_index} 抓拍失败：{event.message}",
                 )
             self._report_points(mission)
             self._finish_completed_mission()
+
+    def cancel_inspection(self) -> None:
+        """0D 已接管当前飞行终态。已落地的其他轮次仍可独立交付。"""
+        with self._lock:
+            if self._mission and self._mission.kind == "inspection":
+                self._mission = None
+
+    def finish_on_shutdown(self) -> None:
+        """退出时不再有媒体轮询，为未完成交付的巡检生成终态。"""
+        with self._lock:
+            for mission in self._completed_missions:
+                if mission.completion_payload is None:
+                    mission.delivery_failed = True
+                    mission.completion_payload = {"reason": "地面站退出"}
+            self._flush_completed_missions()
 
     def reset_runtime(self) -> None:
         """环境断开时丢弃飞行事件关联，不影响 WebSocket 独立连接。"""
@@ -469,6 +486,7 @@ class UpstreamStatusProjector:
                 continue
             media = self._point_media(mission, index)
             if not media["path"] and media["state"] in MEDIA_FAILURE_STATES:
+                mission.photo_failed = True
                 self._events.error(
                     "upstream", f"巡检图片未交付 (ticket={mission.ticket}, "
                     f"pointNo={media['pointNo']})：{media['error'] or media['state']}",
@@ -516,6 +534,9 @@ class UpstreamStatusProjector:
             return
         if mission.flight_type == 1 and self._simulation_media is not None:
             mission.completion_payload = self._simulation_media.completion_payload()
+            if not all(mission.completion_payload.values()):
+                mission.delivery_failed = True
+                mission.completion_payload = {"reason": "仿真媒体不可用"}
             return
         records = self._mission_records(mission)
         videos = [r for r in records if r.get("kind") == "video"]
@@ -547,7 +568,7 @@ class UpstreamStatusProjector:
         elif failed or expired:
             reason = error if failed else f"落地后等待视频超过 {self._delivery_timeout_seconds:g} 秒"
             mission.delivery_failed = True
-            mission.completion_payload = {"videoPath": "", "JPGPath": ""}
+            mission.completion_payload = {"reason": "录像交付失败" if failed else "录像交付超时"}
             self._events.error("upstream", f"巡检视频交付终止 (ticket={mission.ticket})：{reason}")
             if self._fail_delivery is not None:
                 payload = {
@@ -562,9 +583,14 @@ class UpstreamStatusProjector:
             return
 
     def _report_completed_media(self, mission: _MissionState) -> bool:
-        """将已经冻结的交付结果排入08，失败时等上位机重连再发送。"""
+        """将已经冻结的交付结果排入08或0D，失败时等上位机重连再发送。"""
         if mission.completion_payload is None:
             return False
+        if mission.photo_failed and not mission.delivery_failed:
+            mission.delivery_failed = True
+            mission.completion_payload = {"reason": "巡检照片未交付"}
+        if mission.delivery_failed:
+            return self._send_mission(mission, "0D", mission.completion_payload)
         sent = self._send_mission(mission, "08", mission.completion_payload)
         if sent:
             self._events.info("upstream", f"巡检08已排队 (ticket={mission.ticket})：{mission.completion_payload['videoPath']}")

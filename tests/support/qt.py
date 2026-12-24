@@ -248,6 +248,10 @@ class _FakeUpstreamService:
     def reset_runtime(self) -> None:
         self.calls.append(("reset", None))
 
+    def report_inspection_failure(self, command, summary, *, interrupt):
+        self.calls.append(("failure", (command.command_id, summary, interrupt)))
+        return True
+
     def report_waypoints_staged(self, command_id: str = "") -> bool:
         self.calls.append(("staged", None))
         return True

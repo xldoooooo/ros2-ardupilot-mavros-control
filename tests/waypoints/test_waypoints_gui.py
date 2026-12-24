@@ -1371,6 +1371,8 @@ def test_upstream_search_uses_adapted_route_and_checks_before_takeoff() -> None:
         window._handle_upstream_command(_inspection_command("03"))
         assert not ros.calls and "自动寻码协议不兼容" in panel.status_label.text()
         ros.current_snapshot = replace(ros.current_snapshot, tag_search_protocol=1)
+        window._handle_upstream_command(_inspection_command("02"))
+        panel.tag_search.setChecked(True)
         window._handle_upstream_command(_inspection_command("03"))
         sequence = window._upstream_sequence
         assert sequence.tag_search and not panel.tag_search.isChecked()
