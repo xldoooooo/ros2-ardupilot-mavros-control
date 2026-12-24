@@ -72,7 +72,7 @@ Observation decode(const Json & body)
   return result;
 }
 
-/** The child owns the camera directly. Only its socket is inherited, on stdin. */
+/** Only the control socket is inherited. The worker gets its own shared camera lease. */
 int launch(const std::string & path, pid_t & pid)
 {
   int pair[2];
@@ -94,7 +94,7 @@ int launch(const std::string & path, pid_t & pid)
   return pair[0];
 }
 
-/** EOF normally closes capture. Reap even a stalled decoder before declaring Tag handoff safe. */
+/** EOF releases this reader. Reap even a stalled decoder on task teardown. */
 void retire(int & fd, pid_t & pid)
 {
   if (fd >= 0) {::close(fd); fd = -1;}

@@ -9,6 +9,8 @@ find_package(std_msgs REQUIRED)
 
 rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/CalibrationKeyframe.msg"
+  "msg/TagWatch.msg"
+  "msg/TagObservation.msg"
   "msg/CorrectionResult.msg"
   "msg/CorrectionStatus.msg"
   "msg/ExtnavCorrectionStatus.msg"

@@ -326,6 +326,27 @@ TEST_F(LineTest, CameraHandoffKeepsTheMappedJoinAndSuspendsOnlyTheLocalResidual)
   EXPECT_NEAR(ref.position.y(), .08, .0003);
 }
 
+TEST_F(LineTest, SearchRetainsResidualAndMappingThroughAReversalAndImageGap)
+{
+  auto initial = observation(.15);
+  initial.geometry->anchor = Anchor{{1., .10}, Vec2::UnitX()};
+  ASSERT_TRUE(update(initial).mapped);
+  while (in.raw.x() < 7.9) {in.raw.x() += .01; update();}
+  for (int i = 0; i < 500; ++i) {update();}
+  ASSERT_NEAR(ref.position.y(), .10, .001);
+  in.searching = true;
+  auto next = observation(.15);
+  next.geometry->anchor = initial.geometry->anchor;
+  ASSERT_TRUE(update(next).accepted);
+  for (int i = 0; i < 800; ++i) {
+    in.raw.x() += i < 400 ? .001 : -.001;
+    const auto a = update();
+    ASSERT_TRUE(a.mapped && a.usable && !a.guard);
+    ASSERT_NEAR(a.residual, .15, 1.e-9);
+    if (i > 350) {ASSERT_NEAR(ref.position.y(), .15, .001);}
+  }
+}
+
 TEST_F(LineTest, ChallengerCanRevokeConfirmedFitAndRelearn)
 {
   auto obs = observation(.15);

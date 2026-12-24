@@ -45,6 +45,7 @@ from ..models import (
 from ..waypoint_io import MAX_CALIBRATION_TAG_ID, Waypoint, WaypointCollection
 from .route_table import BOOLEAN_FIELDS, RouteCell, RouteTable
 from .state import UiAvailability
+from .tag_search import tag_search_checkbox, tag_search_status
 from .theme import CONTROL_HEIGHT
 from .widgets import (
     Card,
@@ -304,6 +305,7 @@ class WaypointPanel(QWidget):
         parameters = self.parameters_button.isChecked()
         self._tools_visible = not short or self.tools_button.isChecked()
         self.tools_button.setVisible(short)
+        self.strategy_label.setVisible(not short)
         self.set_source(self._source)
         self.parameters_button.setText("参数 ▾" if parameters else "参数 ▸")
         self.parameters.setVisible(parameters)
@@ -598,10 +600,13 @@ class WaypointPanel(QWidget):
         self.strategy_combo.setAccessibleName("飞行策略")
         self.strategy_combo.setMinimumWidth(113)
         action_row.addWidget(self.tools_button)
-        action_row.addWidget(QLabel("飞行策略"))
+        self.strategy_label = QLabel("飞行策略")
+        action_row.addWidget(self.strategy_label)
         action_row.addWidget(self.strategy_combo)
         action_row.addWidget(self.parameters_button)
         action_row.addStretch(1)
+        self.tag_search = tag_search_checkbox()
+        action_row.addWidget(self.tag_search)
         action_row.addWidget(self.send_button)
 
         self.reference_combo = DownwardComboBox()
@@ -990,6 +995,7 @@ class WaypointPanel(QWidget):
         if self._inspection_locked:
             return
         count = len(self._waypoints)
+        self.tag_search.setChecked(False)
         self._waypoints.clear()
         self._refresh_table()
         self.reset_progress()
@@ -1002,6 +1008,7 @@ class WaypointPanel(QWidget):
         source_label: str,
     ) -> None:
         """在主窗口完成文件校验与确认后原子替换本地航点列表。"""
+        self.tag_search.setChecked(False)
         self._waypoints[:] = [Waypoint(*waypoint) for waypoint in waypoints]
         self._refresh_table(0)
         self.reset_progress()
@@ -1064,6 +1071,7 @@ class WaypointPanel(QWidget):
             self.tools_button.setChecked(False)
             self.parameters_button.setChecked(False)
         self._inspection_locked = inspection_locked
+        self.tag_search.setEnabled(state.waypoint_edit)
         self._editing_enabled = state.waypoint_edit
         self._configuration_enabled = state.waypoint_configuration
         for control in (
@@ -1178,6 +1186,8 @@ class WaypointPanel(QWidget):
             self._apply_strategy_constraints()
         self._summarize_parameters()
         details = []
+        if search := tag_search_status(snapshot, self.status_label):
+            details.append(search)
         linked = self.matches_task(snapshot)
         # 恢复执行不一定另发 RUNNING 回执，只清除本次任务已解除的等待。
         if (linked and self._progress_tracking and not self._progress_completed

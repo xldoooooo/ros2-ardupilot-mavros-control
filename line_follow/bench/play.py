@@ -3,7 +3,8 @@ import argparse
 import json
 import os
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
+from dataclasses import replace
 from pathlib import Path
 
 import cv2
@@ -11,7 +12,7 @@ import numpy as np
 from correction_service.config import load_camera_profile
 
 from line_follow.bench.pack import schedule
-from line_follow.camera import camera, ready_since
+from line_follow.camera import Camera
 from line_follow.config import load_settings
 from line_follow.detector import Detector, overlay
 from line_follow.worker import Vision, connected, run
@@ -88,6 +89,7 @@ def main(sock):
     parser.add_argument("--cadence", choices=("60", "120", "pts", "burst"), default="60")
     parser.add_argument("--baseline", action="store_true")
     parser.add_argument("--slow", action="store_true")
+    parser.add_argument("--shared-replay", type=int, help="PID of a local replay server")
     parser.add_argument("--images", type=Path)
     args = parser.parse_args(json.loads(os.environ["LINE_BENCH_ARGS"]))
     path = Path(os.environ["LINE_BENCH_DIR"])
@@ -97,9 +99,17 @@ def main(sock):
     vision = Stages(profile, args)
     with ExitStack() as stack:
         log = stack.enter_context((path / "frames.jsonl").open("x", buffering=1))
-        if args.scene == "camera":
-            reader = stack.enter_context(camera(profile))
-            since = ready_since(reader, profile)
+        if args.shared_replay:
+            # No /dev/ path means a missing replay server can never launch hardware.
+            profile = replace(profile, camera=replace(profile.camera, device=f"replay-{args.shared_replay}"))
+            reader = stack.enter_context(closing(Camera(profile, vision.settings.processing_rate_hz)))
+            since = time.monotonic_ns()
+        elif args.scene == "camera":
+            reader = stack.enter_context(closing(Camera(
+                profile, vision.settings.processing_rate_hz,
+                gray=args.stage not in ("capture", "decode"), jpeg=args.stage in ("capture", "decode"),
+            )))
+            since = time.monotonic_ns()
         else:
             folder = args.images or path.parent / "images"
             file = stack.enter_context((folder / "packets.mjpg").open("rb"))

@@ -148,6 +148,7 @@ def test_idle_capture_subscriptions_are_created_and_released_on_demand(correctio
     node = correction_node
     capture_topics = {node.config.topics["raw_odometry"], node.config.topics["camera_image"]}
     assert capture_topics.isdisjoint(subscription.topic_name for subscription in node.subscriptions)
+    node.virtual_camera = True
     node._start_odometry_capture()
     node._start_image_capture()
     assert node._synchronizer.running
@@ -156,6 +157,57 @@ def test_idle_capture_subscriptions_are_created_and_released_on_demand(correctio
     assert node._stop_odometry_capture()
     assert not node._synchronizer.running
     assert capture_topics.isdisjoint(subscription.topic_name for subscription in node.subscriptions)
+
+
+def test_watch_is_read_only_and_releases_virtual_images_on_timeout(correction_node):
+    """实际 ROS 端点验证旧帧、ID、续租、无任务及无新帧自动释放。"""
+    import cv2
+    from correction_interfaces.msg import TagObservation, TagWatch
+    from correction_service.tag_watch import LATEST
+    from rclpy.executors import SingleThreadedExecutor
+    from sensor_msgs.msg import CompressedImage
+
+    node = correction_node
+    node.virtual_camera = True
+    topic = node.config.topics["camera_image"] + "/compressed"
+    images = node.create_publisher(CompressedImage, topic, LATEST)
+    commands = node.create_publisher(TagWatch, "/correction_service/tag_watch", LATEST)
+    reports = []
+    node.create_subscription(TagObservation, "/correction_service/tag_observation", lambda msg: reports.append(msg), LATEST)
+    executor = SingleThreadedExecutor(context=node.context)
+    executor.add_node(node)
+    aruco = cv2.aruco
+    draw = getattr(aruco, "generateImageMarker", None) or aruco.drawMarker
+    dictionary = aruco.getPredefinedDictionary(aruco.DICT_APRILTAG_36h11)
+    image = np.full((node.config.camera.height, node.config.camera.width), 236, np.uint8)
+    image[300:500, 800:1000] = draw(dictionary, 0, 200)
+    frame = CompressedImage(format="jpeg", data=cv2.imencode(".jpg", image)[1].tobytes())
+
+    try:
+        for token, tag in (("a", 0), ("b", 1)):
+            request = TagWatch(token=token, tag_id=tag)
+            start = time.time_ns()
+            deadline = time.monotonic() + 4.
+            while time.monotonic() < deadline:
+                commands.publish(request)
+                frame.header.stamp = node.get_clock().now().to_msg()
+                images.publish(frame)
+                executor.spin_once(timeout_sec=.01)
+                if reports and reports[-1].token == token:
+                    break
+                time.sleep(.01)
+            assert reports and reports[-1].token == token
+            last = reports[-1]
+            assert not last.error and last.tag_id == tag and last.visible == (tag == 0)
+            assert start <= last.header.stamp.sec * 10**9 + last.header.stamp.nanosec <= time.time_ns()
+        deadline = time.monotonic() + 3.
+        while images.get_subscription_count() and time.monotonic() < deadline:
+            executor.spin_once(timeout_sec=.05)
+        assert not images.get_subscription_count()
+        assert not node._synchronizer.running and not node._job and not node._window
+        assert not node._automatic_owner and not node._window_revision
+    finally:
+        executor.shutdown()
 
 
 def _job(node: Any, tmp_path: Path, candidate: WindowCandidate):
@@ -1324,10 +1376,10 @@ def test_sampling_uses_only_requested_tag(
     job.estimator = CorrectionEstimator(node.config.quality, node.config.keyframe)
     odometry = Odometry()
     odometry.header.frame_id, odometry.child_frame_id = "odom", "fcu"
-    odometry.header.stamp.sec = 1
+    stamp_ns = node.get_clock().now().nanoseconds
+    odometry.header.stamp.sec, odometry.header.stamp.nanosec = divmod(stamp_ns, 10**9)
     odometry.pose.pose.position.z = 1.0
     odometry.pose.pose.orientation.w = 1.0
-    stamp_ns = 1_000_000_000
     node._synchronizer._capture.add(serialize_message(odometry), stamp_ns, time.monotonic())
     odin_from_fcu = np.eye(4)
     odin_from_fcu[2, 3] = 1.0

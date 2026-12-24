@@ -12,6 +12,7 @@ LABELS = {
     "stop": "巡线任务结束",
     "release_requested": "交出巡线相机",
     "released": "巡线进程已回收",
+    "calibration_hold": "已入点，正式采样和融合期间暂停巡线修正",
     "applied": "校准已应用，暂停巡线",
     "fused": "校准融合稳定",
     "settling": "悬停参考仍随融合移动，保持物理锚点",

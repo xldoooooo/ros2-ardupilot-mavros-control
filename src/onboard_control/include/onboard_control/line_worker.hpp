@@ -11,7 +11,7 @@
 
 namespace onboard_control::line
 {
-/** Newest-only exchange. An epoch is retired only after its direct camera owner has exited. */
+/** Newest-only exchange. An epoch ends when its reader exits. */
 class Worker
 {
 public:

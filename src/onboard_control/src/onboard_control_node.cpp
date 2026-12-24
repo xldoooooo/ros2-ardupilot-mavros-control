@@ -25,8 +25,8 @@ namespace onboard_control
 namespace
 {
 
-// 3.7 requires explicit line-follow capability and a matching request protocol.
-constexpr char kInterfaceVersion[] = "3.7";
+// 3.8 adds an opt-in, mutually verified Tag search capability.
+constexpr char kInterfaceVersion[] = "3.8";
 constexpr std::uint32_t kMinimumTtlMs = 50;
 constexpr std::uint32_t kMaximumTtlMs = 10000;
 constexpr std::uint32_t kMinimumLeaseMs = 300;
@@ -1213,6 +1213,8 @@ void OnboardControlNode::on_execute_waypoints(
     requested_tracking_controller);
   task_waypoints_ = request->waypoints;
   waypoint_coordinates_local_ = request->local_coordinates;
+  search_enabled_ = request->tag_search_protocol != 0;
+  search_failure_.clear();
   start_waypoint_task(
     command, local_waypoints,
     requested_reference_generator,
@@ -1554,6 +1556,8 @@ void OnboardControlNode::activate_tracking_controller(
 /** Retire waypoint references and pending calibration on every control handover. */
 void OnboardControlNode::reset_waypoint_reference_state()
 {
+  clear_tag_search();
+  search_enabled_ = false;
   stop_line();
   if (calibration_stage_ != CalibrationStage::kIdle) {
     calibration_detail_ = "自动校准已停止：航点控制已被接管";
@@ -1620,6 +1624,7 @@ void OnboardControlNode::initialize_waypoint_segment()
   navigation_last_goal_yaw_ = waypoint.yaw;
   navigation_reference_join_.clear();
   Eigen::Vector3d start = reference_.position;
+  if (search_enabled_ && waypoint.is_calibration) {prepare_tag_search(start);}
   if (line_active_) {
     start.head<2>() = line_reference_.generator_start(line_input(SteadyClock::now()), start.head<2>());
   }
@@ -1661,6 +1666,7 @@ void OnboardControlNode::cancel_active_task(const std::string & reason)
 
 void OnboardControlNode::fail_active_task(const std::string & reason, const bool request_land)
 {
+  if (search_.id >= 0) {search_failure_ = "Tag " + std::to_string(search_.id) + "：" + reason;}
   stop_waypoint_calibration();
   const CommandIdentity failed = active_command_;
   active_task_ = ActiveTask::kNone;
@@ -2268,9 +2274,10 @@ void OnboardControlNode::update_waypoint_executor(
     return;
   }
 
+  if (!search_.token.empty()) {update_tag_watch(now);}
   if (calibration_stage_ != CalibrationStage::kIdle) {
     if (line_active_) {line_reference_.observe_raw(line_input(now));}
-    update_waypoint_calibration(now);
+    update_waypoint_calibration(now, dt_seconds);
     return;
   }
   if (!generator_waypoint_initialized_ || generator_waypoint_index_ != waypoint_index_) {
@@ -2362,6 +2369,7 @@ void OnboardControlNode::update_waypoint_executor(
 /** Complete a plain/inspection point, or a calibration point after verified fusion. */
 void OnboardControlNode::complete_waypoint()
 {
+  clear_tag_search();
   ++waypoint_index_;
   if (waypoint_index_ >= waypoints_.size()) {
     const CommandIdentity completed = active_command_;
@@ -2641,6 +2649,7 @@ void OnboardControlNode::status_tick()
   message.interface_version = kInterfaceVersion;
   message.line_follow_protocol = guided_interfaces::msg::ControlStatus::LINE_FOLLOW_PROTOCOL;
   message.line_follow_detail = line_detail(now);
+  fill_tag_search(message);
   message.calibration_active = calibration_stage_ != CalibrationStage::kIdle;
   message.calibration_job_id = calibration_job_;
   message.calibration_detail = calibration_detail_;
@@ -2687,7 +2696,9 @@ void OnboardControlNode::status_tick()
   message.target_acceleration.z = reference_.acceleration.z();
   message.target_yaw = reference_.yaw;
   message.target_yaw_rate = target_yaw_rate_;
-  message.active_reference_generator = static_cast<std::uint8_t>(active_reference_generator_);
+  message.active_reference_generator = static_cast<std::uint8_t>(
+    search_.motion && active_reference_generator_ == ReferenceGeneratorType::kStepPosition ?
+    ReferenceGeneratorType::kTrapezoidalProfile : active_reference_generator_);
   if (waypoint_flight_strategy_ == 1 && active_task_ == ActiveTask::kWaypoint) {
     message.active_reference_generator = guided_interfaces::msg::ControlStatus::REFERENCE_PLANNER_TRAJECTORY;
   }

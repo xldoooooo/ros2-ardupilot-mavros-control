@@ -51,8 +51,8 @@ for _source_parent in Path(__file__).resolve().parents:
 from project_configuration import config_file
 
 from . import INTERFACE_VERSION
-from .camera_process import CameraProcess
-from .camera_priority import CameraPriority
+from .shared_camera import Frame, Reader
+from .tag_watch import TagObserver
 from .native_odometry import NativeOdometrySynchronizer
 from .config import ServiceConfig, format_tag_csv, load_config, save_tag_config
 from .detector import AprilTagDetector
@@ -182,7 +182,7 @@ class _Job:
     last_summary_monotonic: float = 0.0
     last_image_stamp_ns: int = 0
     thread: threading.Thread | None = None
-    camera: CameraProcess | None = None
+    camera: Reader | None = None
     increment_window_on_apply: bool = True
     retrying_unknown: bool = False
 
@@ -190,8 +190,9 @@ class _Job:
 class CorrectionServiceNode(Node):
     """与飞控/视频生命周期解耦的服务端权威滑窗状态机。"""
 
-    # 硬件生命周期入口。离线子类可替换采集设备，仍走同一订阅、检测和应用事务。
-    camera_factory = CameraProcess
+    # 实机通过本地共享采集端拉取原图；仿真子类使用虚拟设备和带原时间戳的 ROS 图像。
+    camera_factory = Reader
+    virtual_camera = False
     # extnav 权威状态的可用接收年龄。
     EXTNAV_STATUS_MAX_AGE_S = 2.0
     # 自动 owner 每 2 秒续租，允许约 15 秒短暂通信中断。
@@ -213,17 +214,11 @@ class CorrectionServiceNode(Node):
             )
 
         self._service_logger = configure_service_logger(self.config.logging)
-        try:
-            self._camera_priority = CameraPriority(self.config.logging.directory, service=True)
-        except OSError as exc:
-            # 录像协作不可用时保留原有的相机占用检查和校准流程。
-            self._camera_priority = None
-            self._service_logger.warning("下视录像交接不可用：%s", exc)
         if self.config.detection.opencv_threads > 0:
             cv2.setNumThreads(self.config.detection.opencv_threads)
         self._detector = AprilTagDetector(
             self.config.intrinsics, self.config.detection,
-            prescaled=not self.config.detection.roi_enabled,
+            prescaled=self.virtual_camera and not self.config.detection.roi_enabled,
         )
         self._odometry_fault_guard = self.create_guard_condition(self._on_odometry_fault)
         self._synchronizer = NativeOdometrySynchronizer(
@@ -317,6 +312,7 @@ class CorrectionServiceNode(Node):
             "/correction_service/set_calibration_owner",
             self._on_set_calibration_owner,
         )
+        self._tag_observer = TagObserver(self)
         self.create_timer(0.25, self._publish_status)
 
         self._audit.write(
@@ -406,12 +402,16 @@ class CorrectionServiceNode(Node):
         return released
 
     def _start_image_capture(self) -> None:
-        """只为 first/next 创建相机话题订阅；apply_saved 和 idle 不订图像。"""
+        """仅在虚拟相机 first/next 期间订阅图像。实机图像始终留在本机。"""
         if self._resource_fault:
             raise RuntimeError(f"上次资源清理失败，需重启服务：{self._resource_fault}")
         if self._image_subscription is not None:
             raise RuntimeError("相机图像订阅尚未释放")
         self._drain_image_queue()
+        if not self.virtual_camera:
+            return
+        from _correction_native import CaptureRateLimiter
+        self._virtual_rate = CaptureRateLimiter(self.config.detection.processing_rate_hz)
         self._image_subscription = self.create_subscription(
             CompressedImage if self.config.detection.roi_enabled else Image,
             self._camera_image_topic,
@@ -465,6 +465,10 @@ class CorrectionServiceNode(Node):
                 or not job.active
                 or job.operation == CorrectionStatus.OPERATION_APPLY_SAVED
             ):
+                return
+            stamp = stamp_to_nanoseconds(message.header.stamp)
+            age = self.get_clock().now().nanoseconds - stamp
+            if not 0 <= age <= self.config.camera.max_capture_age_ms * 1e6 or not self._virtual_rate.accept(stamp):
                 return
             job.frames_received += 1
             job.first_image_event.set()
@@ -1096,50 +1100,42 @@ class CorrectionServiceNode(Node):
 
     def _run_sampling_job(self, job: _Job) -> None:
         """拥有相机采样，冻结候选后先释放资源，再保存或调用 extnav。"""
-        camera_log = job.journal.path.with_suffix(".camera.log")
-        camera = self.camera_factory(
-            # 校准只有一个采样节拍，由相机在解码前选帧；不叠加旧发布限频。
-            replace(self.config.camera, publish_fps=self.config.detection.processing_rate_hz),
-            self.config.lens_controls,
-            camera_log,
-            self._service_logger,
-            image_scale=self.config.detection.image_scale,
-            compressed=self.config.detection.roi_enabled,
-        )
-        job.camera = camera
+        camera = None
         failure = ""
         try:
             self._await_fresh_odometry(job)
             self._detector.reset()
-            if self._camera_priority:
-                self._camera_priority.request_tag()
-            camera.start()
             deadline = time.monotonic() + self.config.timeouts.camera_start_seconds
-            while not job.first_image_event.wait(timeout=0.1):
-                camera.ensure_running()
-                self._raise_if_stopping(job)
-                if time.monotonic() >= deadline:
-                    raise RuntimeError("相机节点启动后未在时限内收到实际图像")
-            # 相机开流会重置 UVC 参数，必须在第一帧后再写入并读回。
-            time.sleep(1.0)
-            camera.ensure_running()
-            lens_readback = camera.apply_lens_controls()
-            # 丢弃开流默认值和控制项切换期间的最后一帧；后续检测只使用完整预设生效后的帧。
-            self._drain_image_queue()
+            camera = self.camera_factory(self.config, hz=self.config.detection.processing_rate_hz)
+            job.camera = camera
+            if self.virtual_camera:
+                camera.start()
+                while not job.first_image_event.wait(timeout=.1):
+                    camera.ensure_running()
+                    self._raise_if_stopping(job)
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError("相机启动后未在时限内收到实际图像")
+                time.sleep(1.)
+                lens_readback = camera.apply_lens_controls()
+                self._drain_image_queue()
+            else:
+                # 共享端只交付开流稳定、镜头写入和读回均已完成后的新帧。
+                while camera.latest() is None:
+                    self._raise_if_stopping(job)
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError("共享相机启动后未在时限内收到实际图像")
+                job.frames_received += 1
+                lens_readback = self.config.lens_controls
+            # 独立于预检测，同一流也不能把停稳前或作业启动阶段的帧带入正式采样。
+            job.last_image_stamp_ns = self.get_clock().now().nanoseconds
+            self._raise_if_stopping(job)
             with self._lock:
-                if job.failure_reason:
-                    raise RuntimeError(job.failure_reason)
                 job.state = CorrectionStatus.STATE_SAMPLING
                 job.message = "正在采集当前 Tag 停留段并生成单一 keyframe"
             job.journal.write(
-                "lens_controls_applied",
-                after_first_image=True,
-                stream_settle_seconds=1.0,
-                requested=self.config.lens_controls,
-                readback=lens_readback,
-            )
-            job.journal.write(
-                "camera_ready", pid=camera.pid, camera_log=str(camera_log)
+                "camera_ready", virtual=self.virtual_camera,
+                requested=self.config.lens_controls, readback=lens_readback,
+                sampling_after_ns=job.last_image_stamp_ns,
             )
             self._sample_until_candidate(job, camera)
         except _UserStopped:
@@ -1153,7 +1149,11 @@ class CorrectionServiceNode(Node):
                 job.message = f"{failure or '候选已冻结'}；正在释放采集资源"
             resources_released = True
             try:
-                camera.stop()
+                if camera is not None:
+                    if self.virtual_camera:
+                        camera.stop()
+                    else:
+                        camera.close()
             except Exception as exc:  # noqa: BLE001 - 清理失败必须锁存并阻止后续任务
                 resources_released = False
                 self._resource_fault = f"相机清理失败：{exc}"
@@ -1161,8 +1161,6 @@ class CorrectionServiceNode(Node):
                 self._service_logger.error(
                     "任务 %s %s", job.job_id, self._resource_fault
                 )
-            if self._camera_priority:
-                self._camera_priority.release_tag()
             job.camera = None
             resources_released = self._stop_image_capture() and resources_released
             resources_released = self._stop_odometry_capture() and resources_released
@@ -1178,23 +1176,31 @@ class CorrectionServiceNode(Node):
         else:
             self._save_dry_run_and_finalize(job)
 
-    def _sample_until_candidate(self, job: _Job, camera: CameraProcess) -> None:
+    def _sample_until_candidate(self, job: _Job, camera: Reader) -> None:
         """直接检测相机调度器选中的每张新帧，收敛后冻结并结束采集。"""
         while not self._closing.is_set():
             self._raise_if_stopping(job)
-            camera.ensure_running()
             if (
                 self.config.timeouts.ground_max_runtime_seconds > 0.0
                 and time.monotonic() - job.started_monotonic
                 > self.config.timeouts.ground_max_runtime_seconds
             ):
                 raise RuntimeError("单次采样超过配置最大时长")
-            try:
-                image = self._image_queue.get(timeout=0.2)
-            except queue.Empty:
-                self._check_first_tag_timeout(job)
-                continue
-            image_stamp_ns = stamp_to_nanoseconds(image.header.stamp)
+            if isinstance(camera, Reader):
+                image = camera.latest()
+                if image is None:
+                    self._check_first_tag_timeout(job)
+                    continue
+                job.frames_received += 1
+                image_stamp_ns = image.stamp_ns
+            else:
+                camera.ensure_running()
+                try:
+                    image = self._image_queue.get(timeout=.2)
+                except queue.Empty:
+                    self._check_first_tag_timeout(job)
+                    continue
+                image_stamp_ns = stamp_to_nanoseconds(image.header.stamp)
             # 所有重复/倒序帧均丢弃，保留最新采样时刻和当前停留段。
             if image_stamp_ns <= job.last_image_stamp_ns:
                 continue
@@ -1270,24 +1276,25 @@ class CorrectionServiceNode(Node):
             raise ValueError(f"图像字节数 {pixels.size} != {expected}")
         return pixels.reshape(int(image.height), int(image.width))
 
-    def _process_image(self, job: _Job, image: Image | CompressedImage, image_stamp_ns: int) -> None:
+    def _process_image(self, job: _Job, image: Frame | Image | CompressedImage, image_stamp_ns: int) -> None:
         """仅采样指定 Tag，按图像时间匹配 raw 并形成粗修正和原始 Q。"""
         assert job.estimator is not None
         tag = self.config.tags[job.expected_tag_id]
         # 其他 ID 只保留解码统计，不精修、不求解 PnP，也不阻塞目标采样。
-        if self.config.detection.roi_enabled:
+        if isinstance(image, Frame):
+            batch = self._detector.detect(image.gray, {job.expected_tag_id: tag})
+        elif self.config.detection.roi_enabled:
             if image.format.lower() != "jpeg":
                 raise ValueError(f"相机压缩图像必须为jpeg，实际 {image.format}")
             batch = self._detector.detect_compressed(image.data, {job.expected_tag_id: tag})
-            # 解码移到检测进程，原帧龄限制仍覆盖JPEG解码后的可用时刻。
-            if (self.get_clock().now().nanoseconds - image_stamp_ns >
-                    self.config.camera.max_capture_age_ms * 1_000_000):
-                self._reject_sample(job, "选中JPEG解码后超过原有帧龄限制")
-                return
         else:
             batch = self._detector.detect(
                 self._image_to_gray(image), {job.expected_tag_id: tag}
             )
+        age = self.get_clock().now().nanoseconds - image_stamp_ns
+        if not 0 <= age <= self.config.camera.max_capture_age_ms * 1_000_000:
+            self._reject_sample(job, "选中帧检测后超过帧龄限制或采集时钟异常")
+            return
         job.estimator.record_processing(image_stamp_ns, batch.processing_time_ms)
         with self._lock:
             job.frames_processed += 1
@@ -2234,6 +2241,7 @@ class CorrectionServiceNode(Node):
                 else self._pending_candidate or self._saved_candidate
             )
             message = CorrectionStatus()
+            message.tag_search_protocol = 1
             message.header.stamp = self.get_clock().now().to_msg()
             message.interface_version = INTERFACE_VERSION
             message.service_available = not bool(self._resource_fault)
@@ -2547,6 +2555,7 @@ class CorrectionServiceNode(Node):
     def close(self) -> None:
         """停止任务并释放本节点资源；不会清除 extnav active correction。"""
         self._closing.set()
+        self._tag_observer.close()
         with self._lock:
             job = self._job
             if job is not None and job.active:
@@ -2557,8 +2566,6 @@ class CorrectionServiceNode(Node):
         self._stop_image_capture()
         self._stop_odometry_capture()
         self._synchronizer.shutdown()
-        if self._camera_priority:
-            self._camera_priority.close()
 
 
 class _UserStopped(Exception):

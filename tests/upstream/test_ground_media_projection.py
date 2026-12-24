@@ -472,10 +472,15 @@ def test_mixed_point_types_skip_ordinary_and_report_combined_during_calibration(
     assert not any(item["uavStatus"] == "09" for item in sent)
     projector.observe_vehicle(replace(snapshot, waypoint_index=3, active_command_sequence=9), "simulation", now=0)
     assert photos == []  # 其他任务的校准不能推进本轮。
-    projector.observe_vehicle(replace(snapshot, waypoint_index=3), "simulation", now=0)
+    enroute = replace(snapshot, waypoint_index=3, tag_search_id=7, tag_search_seen=True, tag_search_phase="enroute")
+    projector.observe_vehicle(replace(enroute, calibration_active=False), "simulation", now=0)
+    projector.observe_vehicle(enroute, "simulation", now=0)
+    assert photos == []  # 途中见码不算到达，即使混入了错误的校准状态。
+    projector.observe_vehicle(replace(enroute, tag_search_phase="observe"), "simulation", now=0)
     assert photos == ["selected"]
     assert [item["data"]["pointNo"] for item in sent if item["uavStatus"] == "09"] == ["30"]
-    projector.observe_vehicle(replace(snapshot, waypoint_index=3), "simulation", now=0)
+    for phase in ("backward", "braking", "recheck", "sampling", "fusion"):
+        projector.observe_vehicle(replace(enroute, tag_search_phase=phase), "simulation", now=0)
     assert len(photos) == 1
     projector.observe_result(CommandResult(1, 8, "waypoints", True, "完成"))
     assert [item["data"]["pointNo"] for item in sent if item["uavStatus"] == "09"] == ["30", "40"]

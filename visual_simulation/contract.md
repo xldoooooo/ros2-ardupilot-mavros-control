@@ -44,6 +44,7 @@
 | `results`、`events` | 每张实际处理图像的检测结果与采样决策，含输出时刻和源帧。事件记录阶段、原始说明、job、session、revision、窗口与机载指令。重复同类检测事件只取首次，逐帧详情见 `results` |
 | `matches`、`synchronization.csv` | 读取生产日志的 `sample_accepted`，导出采纳帧、曝光、报文源戳和原配对差值。仅当使用 header 且 `图像戳 ± 绝对差值` 唯一命中有效 raw 时还原 raw 源戳。歧义、缺测或回退到接收时间时对应列留空。CSV 保留 raw 减曝光的符号，汇总取绝对值并报告未解算数 |
 | `correction`、`service`、`status` | 完整状态流。当前 session / revision / valid 与 `final_session / final_revision / final_valid / final_available` 分开。`window_revision` 是服务窗口修订号，与 extnav 修订号无关 |
+| `precheck`、`channel` | [自动寻码](search/README.md)预检测按采集时间与源帧关联，保留目标、航段令牌、是否在有效视野内及错误。`status` 另存机载寻码阶段、偏移和策略回读。模拟遇障悬停时，`channel` 记录每次 CHECK_LINE 起终点与应答 |
 | `config/`、`service/`、`logs/`、`sitl/`、`controller.json` | 实验独立配置和原始证据。[journal.py](journal.py) 合并服务日志与机载诊断，回放和复算时保留这些目录。`metrics.json` 可由同一记录重算 |
 | `batch.json`、`plan.json` | 各例终态、返回码、错误和观测证据，另存批计划。`expect` 指定预期终态，`reason` 为允许的报错子串或其列表，`check` 精确比对记录到的事件计数、检测 ID 或作业终态。计数 0 表示未观察到 |
 

@@ -2,25 +2,23 @@
 """Record UQ212 video during straight flight and Tag calibration on uav003."""
 
 import argparse
-from contextlib import closing, ExitStack
+from contextlib import closing
 from datetime import datetime
-import fcntl
 from fractions import Fraction
 import os
 from pathlib import Path
-from queue import Empty, Full, Queue
 import shutil
 import signal
+import socket
 import sys
-from threading import Event, Thread
+from threading import Event
 import time
 
 # Use the local aircraft selector and the same source package as the deployed service.
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT), str(ROOT / "correction_service")]
 from project_configuration import config_dir
-from correction_service.camera_priority import CameraPriority
-from correction_service.config import load_config
+from correction_service.config import load_camera_profile
 
 RESERVE = 10 * 1024**3  # Keep room for flight and system logs.
 SEGMENT_MS = 30_000  # Bound the amount of video exposed to a power loss.
@@ -37,7 +35,7 @@ class Video:
         self.movie = None
         self.start = None
         self.last = -1
-        self.count = self.direct = self.segment = 0
+        self.count = self.segment = 0
 
     def new_segment(self, stamp):
         """Start a separately playable MKV at the next frame."""
@@ -55,8 +53,8 @@ class Video:
         self.stream.width, self.stream.height = self.camera.width, self.camera.height
         self.stream.time_base = TIME_BASE
 
-    def write(self, stamp, source, jpeg):
-        """Use real time differences across handovers rather than interpolated frames."""
+    def write(self, stamp, jpeg):
+        """Preserve time differences even when the disk or camera skips frames."""
         import av
 
         if self.start is None or stamp - self.start >= SEGMENT_MS * 1_000_000:
@@ -70,7 +68,6 @@ class Video:
         self.movie.mux(packet)
         self.last = stamp
         self.count += 1
-        self.direct += int(source == "uvc")
 
     def close(self):
         """Finish the last Matroska index on normal stop."""
@@ -79,103 +76,52 @@ class Video:
             self.movie = None
 
 
-def capture(priority, cfg, stop, frames):
-    """Keep disk IO and ROS callbacks out of the camera release path."""
-    from _correction_native import UvcCapture
-
-    try:
-        while not stop.is_set():
-            with priority.video_slot() as allowed:
-                if allowed:
-                    with closing(UvcCapture(cfg.device, cfg.width, cfg.height, cfg.fps)) as reader:
-                        print("直飞段采集 UVC", flush=True)
-                        while not stop.is_set() and priority.video_allowed():
-                            sample = reader.latest()
-                            if sample is not None:
-                                mono, _, _, jpeg = sample
-                                stamp = time.time_ns() - (time.monotonic_ns() - mono)
-                                frames(stamp, "uvc", jpeg)
-                    print("已释放下视相机", flush=True)
-            while not stop.wait(.05) and not priority.video_allowed():
-                pass
-    except Exception as error:
-        print(f"下视采集异常：{error}", flush=True)
-
-
 def record(folder, config, duration, stop):
-    """Save a bounded stream until signal, STOP file, timeout or low disk space."""
-    import rclpy
-    from rclpy.qos import qos_profile_sensor_data
-    from rclpy.signals import SignalHandlerOptions
-    from sensor_msgs.msg import CompressedImage
+    """Mux original JPEGs. A slow disk skips frames on this connection only."""
+    from correction_service.shared_camera import Reader
 
-    # A slow disk can drop video but cannot delay the Tag handover.
-    pending = Queue(maxsize=16)
-    dropped = 0
-
-    def offer(*frame):
-        """Never block acquisition on a full queue."""
-        nonlocal dropped
+    start = check = notice = time.monotonic()
+    last_sequence = None
+    skipped = 0
+    reader = None
+    with closing(Video(folder, config.camera)) as video:
         try:
-            pending.put_nowait(frame)
-        except Full:
-            dropped += 1
-
-    def tag_frame(msg):
-        """Use the same stamped JPEG as the calibration detector."""
-        stamp = msg.header.stamp
-        offer(stamp.sec * 10**9 + stamp.nanosec, "tag", bytes(msg.data))
-
-    with ExitStack() as stack:
-        priority = stack.enter_context(closing(CameraPriority(config.logging.directory)))
-        fcntl.flock(priority.file, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        priority.video_allowed()
-        rclpy.init(args=[], signal_handler_options=SignalHandlerOptions.NO)
-        stack.callback(rclpy.try_shutdown)
-        node = rclpy.create_node("downcam_recorder")
-        stack.callback(node.destroy_node)
-        node.create_subscription(CompressedImage, config.topics["camera_image"] + "/compressed",
-                                 tag_frame, qos_profile_sensor_data)
-        video = stack.enter_context(closing(Video(folder, config.camera)))
-        thread = Thread(target=capture, args=(priority, config.camera, stop, offer))
-        thread.start()
-        stack.callback(thread.join)
-        stack.callback(stop.set)
-        start = check = notice = time.monotonic()
-        failed = False
-        while not stop.is_set() and thread.is_alive():
-            rclpy.spin_once(node, timeout_sec=.01 if pending.empty() else 0.)
-            try:
-                stamp, source, jpeg = pending.get_nowait()
-                if stamp <= video.last:
-                    dropped += 1
-                else:
-                    video.write(stamp, source, jpeg)
-            except Empty:
-                pass
-            now = time.monotonic()
-            if now >= check:
-                check = now + 1
-                if now - start >= duration or (folder / "STOP").exists():
-                    break
-                if shutil.disk_usage(folder).free < RESERVE:
-                    print("剩余空间不足 10 GiB，结束采集", flush=True)
-                    failed = True
-                    break
-            if now >= notice:
-                notice = now + 5
-                age = f"{(time.time_ns() - video.last) / 1e9:.2f}s" if video.count else "未收到"
-                print(f"直采 {video.direct} 帧，Tag {video.count - video.direct} 帧，"
-                      f"队列或倒序丢弃 {dropped} 帧，末帧距今 {age}", flush=True)
-        failed = failed or (not stop.is_set() and not thread.is_alive())
-        stop.set()
-        thread.join()
-        while not pending.empty():
-            frame = pending.get_nowait()
-            if frame[0] > video.last:
-                video.write(*frame)
-    print(f"采集结束 {folder}，直采 {video.direct} 帧，Tag {video.count - video.direct} 帧", flush=True)
-    return int(failed or not video.direct)
+            while not stop.is_set():
+                try:
+                    if reader is None:
+                        reader = Reader(config, gray=False, jpeg=True)
+                    frame = reader.latest()
+                except ConnectionError as exc:
+                    # The unit that launched the capture process may have stopped.
+                    if reader is not None:
+                        reader.close()
+                        reader = None
+                    last_sequence = None
+                    print(f"共享采集连接中断，等待重连：{exc}", flush=True)
+                    stop.wait(1.)
+                    frame = None
+                if frame is not None and frame.stamp_ns > video.last:
+                    if last_sequence is not None:
+                        skipped += max(0, frame.sequence - last_sequence - 1)
+                    last_sequence = frame.sequence
+                    video.write(frame.stamp_ns, frame.jpeg)
+                now = time.monotonic()
+                if now >= check:
+                    check = now + 1
+                    if now - start >= duration or (folder / "STOP").exists():
+                        break
+                    if shutil.disk_usage(folder).free < RESERVE:
+                        print("剩余空间不足 10 GiB，结束采集", flush=True)
+                        return 1
+                if now >= notice:
+                    notice = now + 5
+                    age = f"{(time.time_ns() - video.last) / 1e9:.2f}s" if video.count else "未收到"
+                    print(f"共享采集 {video.count} 帧，序号间隔丢失 {skipped} 帧，末帧距今 {age}", flush=True)
+        finally:
+            if reader is not None:
+                reader.close()
+    print(f"采集结束 {folder}，共享采集 {video.count} 帧", flush=True)
+    return int(not video.count)
 
 
 def main():
@@ -188,30 +134,24 @@ def main():
     aircraft = config_dir()
     if aircraft.name != "uav003" or args.duration <= 0:
         parser.error("仅用于 uav003，录制时长必须为正整数")
-    config = load_config(aircraft / "correction")
-    if not config.detection.roi_enabled:
-        parser.error("当前 Tag 配置未发布 JPEG")
-    # Only receive local Tag frames when two planes use the same ROS domain.
-    os.environ["ROS_AUTOMATIC_DISCOVERY_RANGE"] = "LOCALHOST"
-    for key in ("ROS_LOCALHOST_ONLY", "ROS_STATIC_PEERS", "ROS_DISCOVERY_SERVER"):
-        os.environ.pop(key, None)
+    config = load_camera_profile(aircraft / "correction")
     try:
         import av
-        from _correction_native import UvcCapture
-        import rclpy
+        from correction_service.shared_camera import Reader
     except ImportError as exc:
-        parser.error(f"请检查项目 PyAV、ROS 及原生采集环境：{exc}")
+        parser.error(f"请检查项目 PyAV 及原生采集环境：{exc}")
     if not os.access(config.camera.device, os.R_OK | os.W_OK):
         parser.error("请检查下视相机设备权限")
+    if not shutil.which("v4l2-ctl"):
+        parser.error("需要 v4l2-ctl 核对下视镜头")
+    lock = socket.socket(socket.AF_UNIX)
     try:
-        with closing(CameraPriority(config.logging.directory)) as priority:
-            fcntl.flock(priority.file, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            print(f"uav003 {config.camera.device}，校准服务交接就绪，空闲 {priority.video_allowed()}")
-    except BlockingIOError:
-        parser.error("已有录制进程")
-    except (OSError, RuntimeError) as exc:
-        parser.error(str(exc))
+        lock.bind(b"\0downcam-uav003-recorder")
+    except OSError as exc:
+        parser.error(f"已有录制进程或无法取得本机锁：{exc}")
     if args.check:
+        print(f"uav003 {config.camera.device}，共享采集依赖与设备权限就绪")
+        lock.close()
         return 0
     os.umask(0o077)
     folder = args.output.expanduser().resolve() / datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -222,7 +162,12 @@ def main():
     stop = Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: stop.set())
-    return record(folder, config, args.duration, stop)
+    try:
+        with lock:
+            return record(folder, config, args.duration, stop)
+    except (OSError, RuntimeError) as exc:
+        print(f"下视录像停止：{exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

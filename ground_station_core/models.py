@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import Enum
 
-from .config import INTERFACE_VERSION, LINE_FOLLOW_PROTOCOL
+from .config import INTERFACE_VERSION, LINE_FOLLOW_PROTOCOL, TAG_SEARCH_PROTOCOL
 
 
 class FlightMode(str, Enum):
@@ -130,6 +130,13 @@ class VehicleSnapshot:
     calibration_active: bool = False
     calibration_job_id: str = ""
     calibration_detail: str = ""
+    tag_search_protocol: int = 0  # 本地消息、请求与机载声明共同确认的能力。
+    tag_search_id: int = -1
+    tag_search_seen: bool = False
+    tag_search_phase: str = "idle"
+    tag_search_offset_m: float = 0.0
+    tag_search_limit_m: float = 0.0
+    tag_search_detail: str = ""
     autopilot_mode: str = ""
     navigation_frame: str = "odom"
     navigation_ready: bool = True
@@ -205,6 +212,15 @@ class VehicleSnapshot:
     control_rate_hz: float = 0.0
     max_jitter_ms: float = 0.0
     deadline_miss_count: int = 0
+
+    def tag_search_error(self) -> str:
+        """只有主动请求额外移动的校准任务需要检查此能力。"""
+        if not self.onboard_available or self.endpoint_conflict:
+            return "无法确认机载自动寻码能力，请检查连接和状态发布者"
+        if self.interface_version != INTERFACE_VERSION or self.tag_search_protocol != TAG_SEARCH_PROTOCOL:
+            return (f"自动寻码协议不兼容，请核对两端飞行接口 {INTERFACE_VERSION} 和机载能力。"
+                    "普通仿真等待不支持寻码，关闭自动寻码可沿用原校准流程")
+        return ""
 
     def strategy_error(self, strategy: WaypointFlightStrategy) -> str:
         """返回策略准入原因，巡线的视觉降级仅展示，不影响普通直线跟踪。"""

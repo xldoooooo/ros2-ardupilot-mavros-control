@@ -1,52 +1,42 @@
-"""The real downward camera. Only the selected process opens V4L2.
-
-Capture runs independently in the shared UVC reader. The geometry and detection
-code never open a device and have no access to Tag state.
-"""
-import logging
-import os
-import shutil
-import subprocess
+"""Line consumer of the shared down camera, independent of Tag jobs or services."""
 import time
-from contextlib import closing, contextmanager
-from pathlib import Path
 
-from _correction_native import UvcCapture
+from correction_service.shared_camera import Reader
 
 
-def _check_lens(profile):
-    """Avoid re-setting a matching profile on short handovers, verify every value."""
-    from correction_service.camera_process import CameraProcess
+class Camera:
+    """Reconnect after a failed capture process without restarting the line estimator."""
 
-    names = ",".join(profile.lens_controls)
-    read = subprocess.run(["v4l2-ctl", "-d", profile.camera.device, "--get-ctrl", names],
-                          capture_output=True, text=True, timeout=3, check=False)
-    observed = {}
-    for line in read.stdout.splitlines():
-        name, _, value = line.partition(":")
+    def __init__(self, profile, hz, *, jpeg=False, gray=True):
+        self.profile = profile
+        self.options = dict(hz=hz, jpeg=jpeg, gray=gray)
+        self.reader = None
+        self.retry_after = 0.
+        self.error = ""
+
+    def latest(self):
+        """Return only fresh frames of a verified stream, or an explicit outage."""
         try:
-            observed[name.strip()] = int(value.split()[0])
-        except (ValueError, IndexError):
-            continue
-    if read.returncode or observed != profile.lens_controls:
-        CameraProcess(profile.camera, profile.lens_controls, Path(os.devnull),
-                      logging.getLogger("line_follow")).apply_lens_controls()
+            if self.reader is None:
+                if self.retry_after > time.monotonic():
+                    time.sleep(.1)
+                    return None
+                self.reader = Reader(self.profile, **self.options)
+            item = self.reader.latest()
+            if item is not None:
+                self.error = ""
+                self.received = self.reader.received
+                self.invalid = self.reader.invalid
+                self.missing = self.reader.missing
+            return item
+        except (OSError, RuntimeError) as exc:
+            self.close()
+            self.error = str(exc)[:180]
+            # Avoid re-opening a disconnected device repeatedly at camera rate.
+            self.retry_after = time.monotonic() + 1.
+            return None
 
-
-@contextmanager
-def camera(profile):
-    """Own the same configured camera as Tag, from STREAMON through close."""
-    cfg = profile.camera
-    if shutil.which("fuser") and subprocess.run(
-            ["fuser", cfg.device], capture_output=True, timeout=3, check=False).returncode == 0:
-        raise RuntimeError("下视相机已被占用")
-    with closing(UvcCapture(cfg.device, cfg.width, cfg.height, cfg.fps)) as reader:
-        yield reader
-
-
-def ready_since(reader, profile):
-    """Do not admit any frame captured before stream and lens verification."""
-    if reader.latest() is None:
-        raise RuntimeError("下视相机未交付首帧")
-    _check_lens(profile)
-    return time.monotonic_ns()
+    def close(self):
+        if self.reader is not None:
+            self.reader.close()
+            self.reader = None

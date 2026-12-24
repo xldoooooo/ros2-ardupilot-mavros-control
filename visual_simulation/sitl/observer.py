@@ -1,4 +1,8 @@
-"""Read-only ROS evidence. An application ACK never creates a fusion event."""
+"""Record ROS evidence and inject the requested isolated SITL test conditions.
+
+Only a flight controller confirmation counts as fusion. CHECK_LINE replies
+simulate route permission and never depend on ground truth.
+"""
 
 from __future__ import annotations
 
@@ -50,6 +54,8 @@ class Observer(Node):
         self.trigger = self.release = self.first_application = None
         self.detections = set()
         self.fused = set()
+        self.search_phase = "idle"
+        self.injected = False
         self.first_frame = set()
         self.ekf_rows = self.bridge_rows = 0
         for topic, stream in (
@@ -79,6 +85,66 @@ class Observer(Node):
             (String, "/visual_simulation/observations", self._observation, 100),
         ):
             self.create_subscription(cls, topic, callback, qos)
+        experiment = rec.manifest["experiment"]
+        if experiment["tag_search"]:
+            from correction_interfaces.msg import TagObservation
+
+            self.create_subscription(TagObservation, "/correction_service/tag_observation",
+                                     self._preview, qos_profile_sensor_data)
+        if experiment["strategy"] == "hover_on_obstacle":
+            from guided_interfaces.msg import AvoidanceRequest, AvoidanceResult
+
+            self.channel = self.create_publisher(AvoidanceResult, "/onboard_control/avoidance_result", 1)
+            self.create_subscription(AvoidanceRequest, "/onboard_control/avoidance_request", self._channel, 1)
+            self.create_timer(0.5, self._channel)
+
+    def _channel(self, request=None):
+        """Simulate CHECK_LINE clear/blocked replies, without giving the controller truth."""
+        from guided_interfaces.msg import AvoidanceResult
+
+        msg = AvoidanceResult()
+        msg.header.frame_id = "map"
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.bridge_session = msg.planner_session = "visual-sitl"
+        msg.max_velocity_xy, msg.max_velocity_z = 1.0, 0.2
+        msg.max_acceleration_xy, msg.max_acceleration_z = 0.35, 0.15
+        msg.ready = True
+        if request:
+            if request.mode != request.CHECK_LINE:
+                return
+            for key in ("request_id", "controller_session", "task_revision", "waypoint_index", "mode"):
+                setattr(msg, key, getattr(request, key))
+            msg.status = msg.NO_PATH if self.injected else msg.REACH_END
+            msg.detail = "模拟通道受阻" if self.injected else "模拟通道无障碍"
+            self.rec.append("channel", self.rec.seconds(), start=_vec(request.start), goal=_vec(request.goal),
+                            request_id=msg.request_id, clear=not self.injected, phase=self.search_phase)
+        self.channel.publish(msg)
+
+    def _preview(self, m):
+        """Only log what the service sent. Do not derive visibility from ground truth."""
+        now = time.time_ns()
+        frame, source_t = self.feed.frames.get(_stamp(m), (None, None))
+        self.rec.append("precheck", self.rec.seconds(now), frame=frame, source_t=source_t,
+                        stamp_ns=_stamp(m), arrival_ns=now, token=m.token, tag_id=m.tag_id,
+                        visible=m.visible, error=m.error, phase=self.search_phase)
+
+    def _search_transition(self, m, t):
+        """Schedule lost images and temporary occlusion from reported phases only."""
+        phase = self.search_phase = m.tag_search_phase
+        self.rec.event("search", m.tag_search_detail, t=t, waypoint=self.waypoint,
+                       phase=phase, tag_id=m.tag_search_id, seen=m.tag_search_seen)
+        fault = self.rec.manifest["experiment"]["fault"]
+        if fault == "miss_enroute" and phase == "observe":
+            self.feed.occluded = False
+        elif fault == "lost_on_stop":
+            if phase in ("braking", "recheck") and not self.injected:
+                self.feed.occluded = self.injected = True
+            elif phase in ("forward", "backward"):
+                self.feed.occluded = False
+        elif fault == "search_camera" and phase == "observe":
+            self.feed.camera_stopped = True
+        elif fault == "blocked" and phase in ("forward", "backward"):
+            self.injected = True
 
     def _position(self, stream):
         def callback(m):
@@ -167,6 +233,8 @@ class Observer(Node):
             self.waypoint = self.leg_offset + m.waypoint_index - 1
         if m.calibration_active and self.trigger is None:
             self.trigger = time.monotonic()
+        if getattr(m, "tag_search_phase", "idle") != self.search_phase:
+            self._search_transition(m, t)
         self.rec.append(
             "status",
             t,
@@ -182,6 +250,19 @@ class Observer(Node):
             calibration=m.calibration_active,
             calibration_detail=m.calibration_detail,
             deadlines=m.deadline_miss_count,
+            jitter_ms=m.max_jitter_ms,
+            strategy=m.flight_strategy,
+            locked=m.waypoint_configuration_locked,
+            locked_generator=m.locked_reference_generator,
+            locked_tracker=m.locked_tracking_controller,
+            generator=m.active_reference_generator,
+            tracker=m.active_tracking_controller,
+            avoidance_state=m.avoidance_state,
+            search_phase=self.search_phase,
+            search_id=getattr(m, "tag_search_id", -1),
+            seen=getattr(m, "tag_search_seen", False),
+            offset_m=getattr(m, "tag_search_offset_m", 0.0),
+            limit_m=getattr(m, "tag_search_limit_m", 0.0),
         )
         if m.calibration_detail and m.calibration_detail != self.last_detail:
             self.last_detail = m.calibration_detail

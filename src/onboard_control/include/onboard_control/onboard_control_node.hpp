@@ -40,6 +40,9 @@
 #include <guided_interfaces/srv/set_navigation_mode.hpp>
 #include <correction_interfaces/msg/extnav_correction_status.hpp>
 #include <correction_interfaces/msg/correction_status.hpp>
+#include <correction_interfaces/msg/tag_watch.hpp>
+#include <correction_interfaces/msg/tag_observation.hpp>
+#include "onboard_control/tag_search.hpp"
 #include <correction_interfaces/srv/clear_window.hpp>
 #include <correction_interfaces/srv/start_correction.hpp>
 #include <correction_interfaces/srv/stop_correction.hpp>
@@ -260,7 +263,21 @@ private:
   /** Start exactly one owned calibration after the existing arrival gate succeeds. */
   void start_waypoint_calibration(const SteadyTime & now);
   /** Poll ownership, sampling/application and actual FCU fusion without blocking control. */
-  void update_waypoint_calibration(const SteadyTime & now);
+  void update_waypoint_calibration(const SteadyTime & now, double dt);
+  void initialize_tag_search();
+  void prepare_tag_search(const Eigen::Vector3d & start);
+  void update_tag_watch(const SteadyTime & now);
+  bool update_tag_search(const SteadyTime & now, double dt);
+  void begin_tag_motion(const SteadyTime & now);
+  void release_tag_watch();
+  void clear_tag_search();
+  void fill_tag_search(guided_interfaces::msg::ControlStatus & message) const;
+  tag::Parameters search_config_;
+  tag::Search search_;
+  bool search_enabled_{false}, search_config_valid_{false};
+  std::string search_failure_;
+  rclcpp::Publisher<correction_interfaces::msg::TagWatch>::SharedPtr tag_watch_;
+  rclcpp::Subscription<correction_interfaces::msg::TagObservation>::SharedPtr tag_observations_;
   /** Stop and release asynchronously; cancelled jobs can never resume a waypoint task. */
   void stop_waypoint_calibration();
   /** Advance the arrived point only after all its required actions have completed. */
@@ -477,7 +494,7 @@ private:
   std::vector<LineEvent> line_events_;
 
   // Auto calibration owns only the current arrival action, not the flight controller.
-  enum class CalibrationStage { kIdle, kClaim, kClear, kStart, kRun, kFusion, kSimulationWait, kLineRelease };
+  enum class CalibrationStage { kIdle, kClaim, kClear, kStart, kRun, kFusion, kSimulationWait, kSearch, kPrepare };
   using CalibrationOwner = correction_interfaces::srv::SetCalibrationOwner;
   using CalibrationClear = correction_interfaces::srv::ClearWindow;
   using CalibrationStart = correction_interfaces::srv::StartCorrection;

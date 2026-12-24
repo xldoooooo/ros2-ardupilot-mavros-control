@@ -70,6 +70,9 @@ class _ObservedDetector:
 class CalibrationNode(CorrectionServiceNode):
     """Attach read-only evidence to the unmodified FIRST/NEXT transaction."""
 
+    # Both the watch and the job use the isolated JPEG feed, never a UVC device.
+    virtual_camera = True
+
     def __init__(self, directory):
         super().__init__(parameter_overrides=[Parameter("config_dir", value=directory)])
         if not self.config.detection.roi_enabled:

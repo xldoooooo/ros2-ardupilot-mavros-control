@@ -33,6 +33,12 @@ class Feed:
         self.rec = rec
         self.cfg = rec.manifest["experiment"]
         self.renderer = Renderer(rec.manifest["scene"], rec.manifest["image_camera"])
+        self.blind = None
+        self.occluded = self.camera_stopped = False
+        if self.cfg["fault"] in ("miss_enroute", "lost_on_stop"):
+            scene = dict(rec.manifest["scene"], tags=[])
+            self.blind = Renderer(scene, rec.manifest["image_camera"])
+            self.occluded = self.cfg["fault"] == "miss_enroute"
         self.odin = Odin(self.cfg, rec.manifest["seed"])
         self.exposures = Exposures(self.cfg["video"], rec.manifest["seed"])
         self.odom = node.create_publisher(Odometry, "/odin1/odometry_highfreq", qos_profile_sensor_data)
@@ -134,12 +140,14 @@ class Feed:
             exposure = self.exposures.due(source)
             if exposure is None:
                 continue
-            if exposure["lost"] or self.jobs.full():
+            if self.camera_stopped:
+                self.rec.append("drops", t, **exposure, reason="camera_stopped")
+            elif exposure["lost"] or self.jobs.full():
                 self.backpressure += int(not exposure["lost"])
                 self.rec.append("drops", t, **exposure, reason="model" if exposure["lost"] else "render")
             else:
                 exposure["dropped"] += self.backpressure
-                self.jobs.put_nowait((pose, exposure, t, stamp, self.clock.speed, source))
+                self.jobs.put_nowait((pose, exposure, t, stamp, self.clock.speed, source, self.occluded))
 
     def _raw(self, stamp, raw, injection):
         """Publish only deployable fields; injection and truth never enter the ROS input."""
@@ -192,11 +200,12 @@ class Feed:
                 )
                 self.frame_count += 1
             try:
-                pose, exposure, t, stamp, speed, source = self.jobs.get(timeout=0.005)
+                pose, exposure, t, stamp, speed, source, occluded = self.jobs.get(timeout=0.005)
             except queue.Empty:
                 continue
-            row, data = store_frame(self.rec, self.renderer, pose, exposure, t, stamp, mjpeg=True)
-            row.update(speed=speed, source_s=source)
+            renderer = self.blind if occluded else self.renderer
+            row, data = store_frame(self.rec, renderer, pose, exposure, t, stamp, mjpeg=True)
+            row.update(speed=speed, source_s=source, occluded=occluded)
             # Requested transport time is a capture-to-delivery target. If rendering
             # takes longer, retain actual latency rather than forging an earlier arrival.
             due = stamp + round(exposure["delay_s"] * 1e9)

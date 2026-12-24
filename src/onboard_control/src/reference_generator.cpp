@@ -141,6 +141,8 @@ public:
     reset_geometry(start_position, start_yaw, target_position, target_yaw);
   }
 
+  void request_stop() override {}  // 阶跃参考自身没有行进阶段。
+
   /** 位置保持阶跃，偏航仍按统一角速率推进。 */
   GeneratedReference update(const double dt_seconds) override
   {
@@ -168,6 +170,7 @@ public:
     const double target_yaw) override
   {
     reset_geometry(start_position, start_yaw, target_position, target_yaw);
+    stopping_ = false;
     path_position_ = 0.0;
     path_velocity_ = 0.0;
     path_acceleration_ = 0.0;
@@ -193,13 +196,26 @@ public:
       return sample();
     }
     const double dt = std::clamp(dt_seconds, 0.0, 0.05);
+    if (stopping_) {
+      // 从滤波器当前速度限加速度制动，末周期只积分至停车时刻。
+      const double time = std::min(dt, path_velocity_ / max_acceleration_);
+      path_position_ += time * (path_velocity_ - 0.5 * max_acceleration_ * time);
+      path_velocity_ = std::max(0., path_velocity_ - max_acceleration_ * time);
+      path_acceleration_ = -max_acceleration_;
+      finished_ = path_velocity_ <= kEpsilon || path_position_ >= distance_;
+      return sample();
+    }
     const double error = distance_ - path_position_;
     path_acceleration_ = natural_frequency_ * natural_frequency_ * error -
       2.0 * damping_ratio_ * natural_frequency_ * path_velocity_;
     path_acceleration_ = std::clamp(
       path_acceleration_, -max_acceleration_, max_acceleration_);
+    const double previous_velocity = path_velocity_;
     path_velocity_ = std::clamp(
       path_velocity_ + path_acceleration_ * dt, 0.0, max_velocity_);
+    if (parameters_.use_limited_acceleration && dt > 0.) {
+      path_acceleration_ = (path_velocity_ - previous_velocity) / dt;
+    }
     path_position_ += path_velocity_ * dt;
     if (path_position_ >= distance_ ||
       (distance_ - path_position_ <= parameters_.completion_position_tolerance &&
@@ -213,11 +229,21 @@ public:
     return sample();
   }
 
+  void request_stop() override
+  {
+    if (finished_ || stopping_) {return;}
+    stopping_ = true;
+    distance_ = std::min(distance_, path_position_ +
+      0.5 * path_velocity_ * path_velocity_ / max_acceleration_);
+    target_position_ = start_position_ + direction_ * distance_;
+  }
+
   GeneratedReference sample() const override
   {
     return make_sample(
       path_position_, path_velocity_, path_acceleration_,
-      finished_ ? ReferencePhase::kComplete : ReferencePhase::kFiltering,
+      finished_ ? ReferencePhase::kComplete :
+      (stopping_ ? ReferencePhase::kDecelerating : ReferencePhase::kFiltering),
       finished_);
   }
 
@@ -230,7 +256,7 @@ private:
   double path_position_{0.0};
   double path_velocity_{0.0};
   double path_acceleration_{0.0};
-  bool finished_{true};
+  bool finished_{true}, stopping_{false};
 };
 
 class TrapezoidalProfileGenerator final : public StraightSegmentGenerator
@@ -275,6 +301,22 @@ public:
     advance_yaw(dt_seconds);
     elapsed_ = std::min(total_time_, elapsed_ + std::clamp(dt_seconds, 0.0, 0.05));
     return sample();
+  }
+
+  /** 裁掉尚未行驶的加速、匀速段，沿用原减速度。 */
+  void request_stop() override
+  {
+    if (elapsed_ >= acceleration_time_ + cruise_time_) {return;}
+    acceleration_time_ = std::min(acceleration_time_, elapsed_);
+    peak_velocity_ = max_acceleration_ * acceleration_time_;
+    acceleration_distance_ = 0.5 * peak_velocity_ * acceleration_time_;
+    cruise_time_ = elapsed_ - acceleration_time_;
+    cruise_distance_ = peak_velocity_ * cruise_time_;
+    deceleration_time_ = peak_velocity_ / max_deceleration_;
+    deceleration_distance_ = 0.5 * peak_velocity_ * deceleration_time_;
+    total_time_ = elapsed_ + deceleration_time_;
+    distance_ = acceleration_distance_ + cruise_distance_ + deceleration_distance_;
+    target_position_ = start_position_ + direction_ * distance_;
   }
 
   GeneratedReference sample() const override
@@ -450,6 +492,34 @@ public:
       }
     }
     return make_sample(distance_, 0.0, 0.0, ReferencePhase::kComplete, true);
+  }
+
+  /** 截断未执行曲线，先按原 jerk 卸去正加速度，再拼接原减速半程。 */
+  void request_stop() override
+  {
+    const auto current = sample();
+    if (current.finished || current.phase == ReferencePhase::kDecelerating) {return;}
+    const double jerk = path_limit(direction_, parameters_.max_jerk_xy, parameters_.max_jerk_z);
+    const double decel = path_limit(
+      direction_, parameters_.max_deceleration_xy, parameters_.max_deceleration_z);
+    const double acceleration = std::max(0., direction_.dot(current.control.acceleration));
+    const double ramp = acceleration / jerk;
+    const double speed = direction_.dot(current.control.velocity);
+    const double peak = speed + 0.5 * acceleration * ramp;
+    const auto brake = transition_shape(peak, decel, jerk);
+    const double position = direction_.dot(current.control.position - start_position_);
+    const double stop = position + ramp * (speed + acceleration * ramp / 3.) +
+      0.5 * peak * brake.total_time();
+    if (stop >= distance_) {return;}
+    distance_ = stop;
+    target_position_ = start_position_ + direction_ * distance_;
+    while (!phases_.empty() && phases_.back().start_time >= elapsed_) {phases_.pop_back();}
+    if (!phases_.empty()) {phases_.back().duration = elapsed_ - phases_.back().start_time;}
+    add_phase(ramp, -jerk, ReferencePhase::kDecelerating);
+    add_phase(brake.jerk_time, -jerk, ReferencePhase::kDecelerating);
+    add_phase(brake.constant_acceleration_time, 0., ReferencePhase::kDecelerating);
+    add_phase(brake.jerk_time, jerk, ReferencePhase::kDecelerating);
+    total_time_ = elapsed_ + ramp + brake.total_time();
   }
 
 private:

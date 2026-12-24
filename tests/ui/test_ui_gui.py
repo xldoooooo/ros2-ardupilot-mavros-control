@@ -437,8 +437,10 @@ def test_short_desktop_keeps_flight_controls_visible_above_scrollable_details() 
 
 def test_header_uses_authoritative_pose_and_takeoff_gate_in_both_sessions() -> None:
     """显示任务系位姿与实际起飞准入；动作切换时保留原点击位置。"""
+    # 模拟已完成设频的连接，缩放跨过维护定时器时仍核对同一会话的起飞门控。
     state = replace(
         _operational_snapshot(armed=False), navigation_frame="map", on_ground=True,
+        message_rates_configured=True,
         x=77.0, y=88.0, z=99.0, task_position=(-9999.12, 123.02, -199.94), task_yaw=3.14,
     )
     for mode in ("simulation", "hardware"):

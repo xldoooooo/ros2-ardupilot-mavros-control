@@ -381,8 +381,8 @@ smoke_test() {
     die "isolated status topic was not received"
   }
 
-  grep -Eq "^interface_version: ['\"]?3\\.7['\"]?$" "${status_log}" ||
-    die "smoke status did not report interface version 3.7"
+  grep -Eq "^interface_version: ['\"]?3\\.8['\"]?$" "${status_log}" ||
+    die "smoke status did not report interface version 3.8"
   grep -q '^line_follow_protocol: 1$' "${status_log}" ||
     die "smoke status did not report the expected line-follow protocol"
   grep -q '^fcu_connected: false$' "${status_log}" ||
@@ -400,7 +400,7 @@ smoke_test() {
   [[ ${echo_status} -eq 124 ]] ||
     die "smoke node emitted an attitude setpoint or the no-output check failed (${echo_status})"
 
-  log "smoke passed: interface=3.7, fcu_connected=false, armed=false, setpoint_messages=0"
+  log "smoke passed: interface=3.8, fcu_connected=false, armed=false, setpoint_messages=0"
   cleanup_smoke
   trap - EXIT INT TERM
 }

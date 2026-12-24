@@ -11,6 +11,12 @@ import yaml
 REFRESH_OFFSET = [0.085, -0.0315, 0.060]
 DEFAULTS = {
     "strategy": "straight",
+    "generator": "trapezoidal_profile",
+    "tracker": "trajectory_pd_dob",
+    "tag_search": False,
+    "search_forward_clearance_m": 0.0,  # Explicitly surveyed space beyond the final point.
+    "search_step_m": 0.0,  # Nonzero requires the experimental controller build.
+    "search_dwell_s": 0.5,
     "line_exit_after_s": 0.0,  # Isolated camera failure experiment. Zero leaves it running.
     "correction": "off",
     "calibration": None,
@@ -85,8 +91,26 @@ def load_experiment(path=None):
         cfg["correction"] = "off"
     if cfg["correction"] not in ("off", "single", "multi"):
         raise ValueError("correction 仅支持 off / single / multi")
-    if cfg["strategy"] not in ("straight", "line", "line_no_camera"):
+    if cfg["strategy"] not in ("straight", "line", "line_no_camera", "hover_on_obstacle"):
         raise ValueError("未知航点实验策略")
+    if cfg["generator"] not in ("step_position", "second_order_filter", "trapezoidal_profile",
+                                "jerk_limited_s_curve"):
+        raise ValueError("未知轨迹生成器")
+    if cfg["tracker"] not in ("position_pd_dob", "trajectory_pd_dob"):
+        raise ValueError("未知航点跟踪控制器")
+    if not isinstance(cfg["tag_search"], bool) or (cfg["tag_search"] and cfg["correction"] == "off"):
+        raise ValueError("自动寻码须选择单码或多码校准")
+    for key in ("search_step_m", "search_dwell_s", "search_forward_clearance_m"):
+        v = cfg[key]
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 <= v < math.inf:
+            raise ValueError(f"{key} 须为非负有限值")
+    if cfg["search_step_m"] and (not cfg["tag_search"] or not cfg["search_dwell_s"]):
+        raise ValueError("分段寻码须启用自动寻码并设置正停留时间")
+    if cfg["fault"] in ("miss_enroute", "lost_on_stop", "search_cancel", "search_odin",
+                         "search_camera", "blocked") and not cfg["tag_search"]:
+        raise ValueError("寻码故障注入须启用自动寻码")
+    if cfg["fault"] == "blocked" and cfg["strategy"] != "hover_on_obstacle":
+        raise ValueError("阻挡注入须使用遇障悬停")
     exit_s = cfg["line_exit_after_s"]
     if not math.isfinite(exit_s) or exit_s < 0 or (exit_s and cfg["strategy"] != "line"):
         raise ValueError("视觉退出注入只支持已启用巡线相机的非负秒数")
@@ -150,6 +174,12 @@ def load_experiment(path=None):
         "delay_raw",
         "slow_fusion",
         "late_result",
+        "miss_enroute",
+        "lost_on_stop",
+        "search_cancel",
+        "search_odin",
+        "search_camera",
+        "blocked",
     ):
         raise ValueError("未知校准状态切换实验")
     if cfg["shove"] is not None:

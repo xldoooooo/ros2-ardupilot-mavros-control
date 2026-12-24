@@ -279,9 +279,10 @@ Adjustment Reference::apply(
       out.residual = line_at(step ? vehicle : Vec2(nominal + axis_ * out.task_offset.x()));
       out.cross_track = line_at(vehicle) - normal.dot(vehicle - start_);
       const double residual = out.residual - out.task_offset.y();
-      // Retain the mapped join while Tag owns the camera, without replaying local tape errors.
-      const double taper = ending_ || in.waiting_camera ? 0. :
-        smoothstep((remaining - stop) / kTaperLength);
+      // Internal stops never become line endpoints. Retain the frozen long fit and
+      // slew only the remaining tape error, independent of the search direction.
+      const double taper = in.searching ? 1. :
+        (ending_ || in.waiting_camera ? 0. : smoothstep((remaining - stop) / kTaperLength));
       const double weight = 1. - smoothstep((uncertainty - .07) / .09);
       // Keep the measured residual intact. When the axis lies inside the tape
       // there is no need to follow local bends. Engage over two tape widths.
@@ -310,7 +311,8 @@ Adjustment Reference::apply(
   out.acceleration = lateral_.acceleration;
   out.neutral = lateral_.settled(0.) && along_.settled(0.);
   out.settled = (!step || !out.mapped || ending_) &&
-    lateral_.settled(out.task_offset.y()) && along_.settled(out.task_offset.x());
+    lateral_.settled(in.searching ? desired : out.task_offset.y()) &&
+    along_.settled(out.task_offset.x());
   if (!out.neutral) {
     reference.position.head<2>() += normal * lateral_.position + axis_ * along_.position;
     reference.velocity.head<2>() += normal * lateral_.speed + axis_ * along_.speed;

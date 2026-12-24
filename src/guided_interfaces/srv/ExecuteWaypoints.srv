@@ -30,6 +30,9 @@ uint8 TRACKING_POSITION_PD_DOB=0
 uint8 TRACKING_TRAJECTORY_PD_DOB=1
 uint8 tracking_controller 0
 uint8 line_follow_protocol 0
+# 零保留原校准行为；请求额外移动必须匹配机载能力。
+uint8 TAG_SEARCH_PROTOCOL=1
+uint8 tag_search_protocol 0
 ---
 bool accepted
 string message

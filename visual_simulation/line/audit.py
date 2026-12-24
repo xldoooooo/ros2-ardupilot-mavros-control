@@ -36,6 +36,30 @@ def camera_intervals(record):
     return intervals if opened is None else None
 
 
+def camera_window(rows, owners, opened, closed, fused, resume):
+    """Separate historical exclusive handovers from continuing shared readers."""
+    prior = next((r for r in reversed(rows) if opened and r["t"] <= opened
+                  and r["event"] in ("released", "calibration_hold", "fused", "stop")), {})
+    shared = prior.get("event") == "calibration_hold"
+    # Search may use the line until the formal Tag job starts. On a successful
+    # fusion the next leg may use the rebased raw history while awaiting fresh pixels.
+    begin = opened if shared else prior.get("t")
+    end = (fused if shared else resume) or np.inf
+    during = sum(r["event"] in CONTROL and (begin or 0.) < r["t"] < end for r in rows)
+    overlaps = [(a, b) for a, b in owners or () if b > (begin or 0.) and a < end]
+    valid = bool((shared or prior.get("event") == "released") and opened and closed
+                 and opened <= closed and owners is not None)
+    if shared:
+        # An initial calibration can precede activation. Once active, a successful
+        # job must not interrupt the line reader. Cancellation may close it early.
+        required_until = closed if fused else opened
+        if any(a < opened for a, _ in owners or ()):
+            valid = valid and any(a <= opened and b >= required_until for a, b in overlaps)
+    else:
+        valid = valid and not overlaps
+    return prior, shared, valid, during, len(overlaps)
+
+
 def residual(row, a, b, transform):
     """Reconstruct the directed line in the applied basis at the logged control station."""
     axis = np.subtract(b, a)
@@ -165,7 +189,7 @@ def inspect(record, jobs):
             issues["basis"] += 1
     if any(row["log_dropped"] for row in rows) or record.manifest.get("line_counts", {}).get("unmatched"):
         issues["missing_log"] += 1
-    if mission.get("strategy", "straight") != "straight":
+    if mission.get("strategy", "straight").startswith("line"):
         if not decisions["start"] or not decisions["stop"]:
             issues["missing_control"] += 1
         if decisions["applied"] != len(jobs) or decisions["fused"] != len(jobs):
@@ -241,7 +265,7 @@ def handovers(record, jobs, data):
     """Check order in the native clock. ROS status messages may arrive after a new leg."""
     rows = record.streams["line"]
     owners = camera_intervals(record)
-    is_line = record.manifest["experiment"].get("strategy", "straight") != "straight"
+    is_line = record.manifest["experiment"].get("strategy", "straight").startswith("line")
     phases = []
     reports = []
     for i, job in enumerate(jobs):
@@ -262,7 +286,6 @@ def handovers(record, jobs, data):
         native = [r for r in rows if r["revision"] == job["revision"] and r["session"] == job["session"]]
         markers = {r["event"]: r["t"] for r in native if r["event"] in ("applied", "fused", "resume")}
         fused = markers.get("fused") or (min(advance, t["fused"]) if verified else None)
-        release = next((r["t"] for r in reversed(rows) if r["event"] == "released" and r["t"] < at), None)
         result = dict(
             job=i + 1,
             operation=job["operation"],
@@ -276,33 +299,26 @@ def handovers(record, jobs, data):
         )
         if is_line:
             resume = markers.get("resume")
-            active = release is not None and fused is not None
-            during = [
-                r for r in rows if active and release < r["t"] < (resume or np.inf) and r["event"] in CONTROL
-            ]
-            overlap = [(a, b) for a, b in owners or () if b > (release or at) and a < (resume or np.inf)]
+            prior, shared, valid, during, overlap = camera_window(
+                rows, owners, t["camera_open"], t["release"], fused, resume)
             result.update(
-                released_s=release,
+                released_s=None if shared else prior.get("t"),
+                shared=shared,
                 resume_s=resume,
-                decisions_in_hold=len(during),
+                decisions_in_hold=during,
                 tag_camera_open_s=t["camera_open"],
                 tag_camera_close_s=t["release"],
-                overlapping_streams=len(overlap),
+                overlapping_streams=overlap,
                 final_sample_s=t["final_sample"],
             )
             verified = bool(
                 verified
-                and active
-                and owners is not None
+                and valid
                 and not during
-                and not overlap
-                and t["camera_open"]
-                and t["release"]
-                and release <= t["camera_open"] <= t["release"] <= markers.get("applied", -1) <= fused
+                and t["release"] <= markers.get("applied", -1) <= fused
                 and (resume >= fused if resume else t["next_leg"] is None)
             )
             # Do not borrow a previous leg's evidence for a calibration without incoming history.
-            prior = next((r for r in reversed(rows) if r["event"] == "released" and r["t"] == release), {})
             before = next(
                 (
                     r

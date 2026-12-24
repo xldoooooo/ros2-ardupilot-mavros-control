@@ -374,7 +374,9 @@ class UpstreamStatusProjector:
         if mission.kind != "inspection":
             return
         completed = max(0, int(snapshot.waypoint_index) - 1)
-        if (snapshot.calibration_active and mission.waypoints is not None
+        # 途中预检测即使见到正确 ID，也不能提前触发组合点的 09。
+        if (snapshot.calibration_active and snapshot.tag_search_phase != "enroute"
+                and mission.waypoints is not None
                 and 1 <= snapshot.waypoint_index <= len(mission.waypoints)
                 and mission.waypoints[snapshot.waypoint_index - 1].is_calibration):
             completed += 1

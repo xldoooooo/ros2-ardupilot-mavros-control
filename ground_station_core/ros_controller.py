@@ -24,6 +24,7 @@ from .config import (
     LEASE_DURATION_MS,
     LINE_FOLLOW_PROTOCOL,
     MAX_WAYPOINT_COUNT,
+    TAG_SEARCH_PROTOCOL,
     detect_ros_distro,
 )
 from .event_log import EventLog
@@ -54,6 +55,31 @@ def _line_interfaces_compatible(status_type, flight_type, waypoints_type) -> boo
         ):
             return False
     return status_type.get_fields_and_field_types().get("line_follow_detail") == "string"
+
+
+def _tag_search_interfaces_compatible(status_type, waypoints_type) -> bool:
+    """检查本地生成类，拒绝只带同名开关、无法回读运动状态的旧接口。"""
+    for message_type in (status_type, waypoints_type.Request):
+        fields = getattr(message_type, "get_fields_and_field_types", dict)()
+        if (getattr(message_type, "TAG_SEARCH_PROTOCOL", None) != TAG_SEARCH_PROTOCOL
+                or fields.get("tag_search_protocol") != "uint8"):
+            return False
+    required = {
+        "tag_search_id": "int32", "tag_search_seen": "boolean", "tag_search_phase": "string",
+        "tag_search_offset_m": "double", "tag_search_limit_m": "double", "tag_search_detail": "string",
+    }
+    return required.items() <= status_type.get_fields_and_field_types().items()
+
+
+def validate_tag_search(snapshot: VehicleSnapshot, points: WaypointCollection, requested: bool) -> bool:
+    """只对本次执行列表中启用的校准点求证寻码能力。"""
+    if not requested or not any(point.is_calibration for point in points):
+        return False
+    if requested is not True:
+        raise ValueError("自动寻码必须明确选择开启或关闭")
+    if reason := snapshot.tag_search_error():
+        raise ValueError(reason)
+    return True
 
 
 def _check_line_protocol(snapshot: VehicleSnapshot, strategy: int) -> None:
@@ -179,7 +205,7 @@ class _VehicleStateStore:
         # 预览只读最近几帧，避免两个独立的 10 Hz 定时器重复或跳过位姿。
         self._preview: deque[tuple[float, int, VehicleSnapshot]] = deque(maxlen=4)
 
-    def update(self, message, *, line_interfaces_valid: bool = False) -> None:
+    def update(self, message, *, line_interfaces_valid: bool = False, tag_search_valid: bool = False) -> None:
         """用一条 ControlStatus 原子替换完整快照。"""
         mode = _REMOTE_MODE_MAP.get(int(message.control_mode), FlightMode.IDLE)
         with self._lock:
@@ -196,6 +222,13 @@ class _VehicleStateStore:
             calibration_active=bool(getattr(message, "calibration_active", False)),
             calibration_job_id=str(getattr(message, "calibration_job_id", "")),
             calibration_detail=str(getattr(message, "calibration_detail", "")),
+            tag_search_protocol=int(message.tag_search_protocol) if tag_search_valid else 0,
+            tag_search_id=int(getattr(message, "tag_search_id", -1)),
+            tag_search_seen=bool(getattr(message, "tag_search_seen", False)),
+            tag_search_phase=str(getattr(message, "tag_search_phase", "")) or "idle",
+            tag_search_offset_m=float(getattr(message, "tag_search_offset_m", 0.0)),
+            tag_search_limit_m=float(getattr(message, "tag_search_limit_m", 0.0)),
+            tag_search_detail=str(getattr(message, "tag_search_detail", "")),
             autopilot_mode=message.autopilot_mode,
             navigation_frame=str(getattr(message, "navigation_frame", "odom")),
             navigation_ready=bool(getattr(message, "navigation_ready", True)),
@@ -858,6 +891,7 @@ class GroundStationRosController:
         photo_nos: object = (),
         *,
         local_coordinates: bool = False,
+        tag_search: bool = False,
     ) -> int:
         """上传航点和起飞时锁定的三项配置，由机载端复核一致性。"""
         strategy_value = int(WaypointFlightStrategy(int(strategy)))
@@ -880,6 +914,7 @@ class GroundStationRosController:
         photo_no_values = tuple(str(value) for value in photo_nos)
         if photo_no_values and len(photo_no_values) != len(waypoint_values):
             raise ValueError("photoNo 数量必须与航点数量一致")
+        search_enabled = validate_tag_search(snapshot, points, tag_search)
         return self._enqueue(
             "waypoints",
             {
@@ -890,6 +925,7 @@ class GroundStationRosController:
                 "photo_nos": photo_no_values,
                 "coordinate_frame": snapshot.navigation_frame,
                 "local_coordinates": bool(local_coordinates),
+                "tag_search": search_enabled,
             },
         )
 
@@ -1141,9 +1177,11 @@ class GroundStationRosController:
                 clients["avoidance_backend"] = backend_entities["client"]
 
             line_interfaces_valid = _line_interfaces_compatible(ControlStatus, FlightCommand, ExecuteWaypoints)
+            tag_search_valid = _tag_search_interfaces_compatible(ControlStatus, ExecuteWaypoints)
 
             def status_callback(message: ControlStatus) -> None:
-                self._state.update(message, line_interfaces_valid=line_interfaces_valid)
+                self._state.update(message, line_interfaces_valid=line_interfaces_valid,
+                                   tag_search_valid=tag_search_valid)
                 snapshot = self.snapshot()
                 transform_key = (snapshot.navigation_frame, snapshot.navigation_ready, snapshot.task_to_local)
                 if (self._waypoint_preview_enabled.is_set() and self._last_preview_waypoints
@@ -1902,6 +1940,9 @@ class GroundStationRosController:
                     raise RuntimeError("机载航点服务不可用")
                 # 兼容旧内部调用默认到完整基线；生产 GUI 总是显式传三项选择。
                 payload = command.argument
+                search_enabled = isinstance(payload, dict) and payload.get("tag_search", False)
+                if search_enabled and (reason := snapshot.tag_search_error()):
+                    raise ValueError(reason)
                 if isinstance(payload, dict):
                     waypoint_values = payload.get("waypoints", ())
                     strategy_value = int(payload.get("strategy", 0))
@@ -1915,6 +1956,8 @@ class GroundStationRosController:
                     tracking_value = 0
                     photo_no_values = ()
                 request = ros_entities["ExecuteWaypoints"].Request()
+                if search_enabled:
+                    request.tag_search_protocol = TAG_SEARCH_PROTOCOL
                 request.stamp = node.get_clock().now().to_msg()
                 request.source_id = self._source_id
                 request.sequence = command.ticket

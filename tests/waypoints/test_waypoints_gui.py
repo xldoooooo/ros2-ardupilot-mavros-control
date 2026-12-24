@@ -182,7 +182,7 @@ def test_line_follow_requires_protocol_but_not_planner_or_visible_line() -> None
         panel.add_button.click()
         panel.strategy_combo.setCurrentIndex(1)
         panel.strategy_combo.setCurrentIndex(3)
-        for version, protocol in (("3.6", 1), ("3.7", 0)):
+        for version, protocol in (("3.7", 1), ("3.8", 0)):
             ros.current_snapshot = replace(
                 ros.current_snapshot, interface_version=version, line_follow_protocol=protocol,
             )
@@ -1299,6 +1299,96 @@ def _inspection_command(number, shift=0):
             for i in range(1, 4)
         ]
     return parse_command(data, "UAV01001")
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_tag_search_is_one_shot_and_displays_motion(legacy, tmp_path) -> None:
+    """两版人工执行均提醒净空，搜索停车和复核期间不得跳过业务点。"""
+    from ground_station_core.qt_ui.legacy.main_window import GroundStationWindow as LegacyWindow
+
+    snapshot = _operational_snapshot(armed=True)
+    if legacy:
+        factory = partial(LegacyWindow, startup_preferences_path=tmp_path / "startup.json")
+        with patch("tests.support.qt.GroundStationWindow", factory):
+            window, ros = _window(snapshot)
+    else:
+        window, ros = _window(snapshot)
+        window.resize(911, 512)
+    try:
+        window._environment_active = True
+        window._connection_mode = "hardware"
+        panel = window.waypoints
+        points = (Waypoint(0., 0., 1., 0.), Waypoint(1., 0., 1., 0., True, True, 0))
+        panel.replace_waypoints(points, "测试")
+        window._refresh()
+        assert panel.tag_search.isEnabled() and not panel.tag_search.isChecked()
+        panel.tag_search.click()
+        panel.send_button.click()
+        assert "自动寻码协议不兼容" in panel.status_label.text() and not ros.calls
+        ros.current_snapshot = replace(snapshot, tag_search_protocol=1)
+        prompts = []
+        window._confirm_action = lambda title, body, **kwargs: prompts.append(body) or True
+        with patch.object(ros, "request_waypoints", return_value=71) as send:
+            panel.send_button.click()
+        assert "前后净空" in prompts[-1] and "0.6 m" in prompts[-1]
+        assert send.call_args.args[0] == points and send.call_args.kwargs == {"tag_search": True}
+        assert not panel.tag_search.isChecked() and not panel.tag_search.isEnabled()
+        for phase, text in (("enroute", "途中观察"), ("observe", "入点观察"), ("backward", "向后寻码"),
+                            ("braking", "寻码制动"), ("recheck", "停车复核"), ("forward", "向前寻码"),
+                            ("sampling", "校准采样"), ("fusion", "等待融合"), ("failed", "寻码失败")):
+            ros.current_snapshot = replace(
+                ros.current_snapshot, active_mode=FlightMode.WAYPOINT, active_command_sequence=71,
+                waypoint_index=2, waypoint_count=2, tag_search_phase=phase, tag_search_id=0,
+                tag_search_seen=True, tag_search_offset_m=-0.26, tag_search_limit_m=0.52,
+                calibration_active=phase != "enroute", tag_search_detail="相机离线" if phase == "failed" else "",
+            )
+            window._refresh()
+            status = panel.status_label.text()
+            assert text in status and "Tag 0" in status and "途中已见" in status
+            if phase in ("forward", "backward", "braking"):
+                assert "-0.26" in status and "0.52" in status and panel.status_label.styleSheet()
+            if legacy:
+                assert panel.progress.value() == 1
+            else:
+                assert panel.table.row_status(1) == text == window.activity_banner.title.text()
+                assert panel.completed_count == 1
+        assert "相机离线" in panel.status_label.text()
+        panel.update_progress(snapshot)
+        assert not panel.status_label.styleSheet() and "寻码失败" not in panel.status_label.text()
+    finally:
+        _close_window(window)
+
+
+def test_upstream_search_uses_adapted_route_and_checks_before_takeoff() -> None:
+    """02 原始列表无校准。03 按适配副本核对能力，在起飞等待中冻结一次选择。"""
+    window, ros = _window(_operational_snapshot(armed=False))
+    try:
+        window._initialize_simulation()
+        panel = window.waypoints
+        window._handle_upstream_command(_inspection_command("02"))
+        assert not any(point.is_calibration for point in panel.waypoints)
+        panel.tag_search.click()
+        window._handle_upstream_command(_inspection_command("03"))
+        assert not ros.calls and "自动寻码协议不兼容" in panel.status_label.text()
+        ros.current_snapshot = replace(ros.current_snapshot, tag_search_protocol=1)
+        window._handle_upstream_command(_inspection_command("03"))
+        sequence = window._upstream_sequence
+        assert sequence.tag_search and not panel.tag_search.isChecked()
+        assert any(point.is_calibration for point in sequence.waypoints)
+        ros.current_snapshot = replace(_operational_snapshot(armed=True), tag_search_protocol=1)
+        ros.results.append(CommandResult(1, 1, "takeoff", True, "完成"))
+        with patch.object(ros, "request_waypoints", return_value=2) as send:
+            window._refresh()
+        assert send.call_args.args[0] == sequence.waypoints
+        assert send.call_args.args[4] == sequence.photo_nos
+        assert send.call_args.kwargs == {"tag_search": True}
+        assert ("mission", (2, "inspection", sequence.point_indexes)) in window._upstream.calls
+        with patch.object(ros, "request_waypoints", return_value=3) as return_home:
+            assert window._start_return_sequence("return", ros.current_snapshot)
+        assert "tag_search" not in return_home.call_args.kwargs
+        assert len(return_home.call_args.args[0]) == 1
+    finally:
+        _close_window(window)
 
 
 def test_compact_comparison_pages_keep_three_rows_and_business_info() -> None:

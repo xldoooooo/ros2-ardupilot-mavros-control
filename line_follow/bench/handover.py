@@ -152,7 +152,7 @@ def run(consumer, output):
         instance = current[-1].service_instance_id
 
         @contextmanager
-        def line(name, *, busy=False, fault=None, prime_ms=0):
+        def line(name, *, sharing=None, fault=None, prime_ms=0):
             """Only signal the direct child of the consumer this test just created."""
             folder = output / name
             folder.mkdir()
@@ -175,21 +175,17 @@ def run(consumer, output):
                                      if row.startswith("activation_ns="))
                         prior = [s for s in samples if s["time_ns"] < began]
                         if not prior or any(s["owners"] for s in prior):
-                            raise RuntimeError("No confirmed exclusive pre-activation interval")
+                            raise RuntimeError("No confirmed idle pre-activation interval")
                         log(name + "_primed", sample=prior[-1], checks=len(prior),
                             prime_ms=prime_ms, activation_ns=began)
-                    if busy:
-                        wait(lambda: "已被占用" in (folder / "line.log").read_text(), 6.)
-                        wait(lambda: not parent.children())
-                        log(name, rejected=True)
-                    else:
-                        wait(lambda: "相机已就绪" in (folder / "line.log").read_text(), 7.)
-                        children = parent.children()
-                        if len(children) != 1 or owners(device) != [children[0].pid]:
-                            raise RuntimeError("Unexpected camera ownership")
-                        child = children[0]
-                        log(name, pid=child.pid, threads=child.num_threads())
-                    yield
+                    wait(lambda: "相机已就绪" in (folder / "line.log").read_text(), 7.)
+                    children = parent.children()
+                    holders = owners(device)
+                    if len(children) != 1 or len(holders) != 1 or (sharing and holders != sharing):
+                        raise RuntimeError("Line did not join a single shared camera")
+                    child = children[0]
+                    log(name, pid=child.pid, threads=child.num_threads())
+                    yield holders
                     if fault:
                         if not child.is_running() or child.ppid() != proc.pid:
                             raise RuntimeError("Lost the process identity")
@@ -203,15 +199,20 @@ def run(consumer, output):
                         proc.wait(timeout=5.)
                 if proc.returncode:
                     raise RuntimeError(f"Consumer exit {proc.returncode}")
-            if not busy and (child.is_running() or owners(device)):
-                raise RuntimeError("Line process or camera was not released")
+            if child.is_running():
+                raise RuntimeError("Line process was not released")
+            if sharing:
+                if owners(device) != sharing:
+                    raise RuntimeError("Line exit closed the Tag stream")
+            else:
+                wait(lambda: not owners(device), 5.)
             with (folder / "consume.csv").open() as data:
                 stamps = [int(row["stamp"]) for row in csv.DictReader(data) if int(row["stamp"])]
-            if busy and stamps or not busy and (not stamps or min(stamps) < began or stamps != sorted(set(stamps))):
+            if not stamps or min(stamps) < began or stamps != sorted(set(stamps)):
                 raise RuntimeError("Missing, stale or duplicate frame")
             log(name + "_released", frames=len(stamps), first_after_open_ms=(stamps[0]-began)*1e-6 if stamps else None)
 
-        def tag(name, *, occupied=False, cancel_early=False, check_busy=False):
+        def tag(name, *, sharing=None, cancel_early=False, check_line=False):
             """Acquire actual owner, start FIRST with apply=false and observe full teardown."""
             source = "line-camera-test-" + name
             common = {"source_id": source, "expected_service_instance_id": instance}
@@ -223,40 +224,37 @@ def run(consumer, output):
                 window_size=current[-1].window_size, expected_window_revision=current[-1].window_revision,
                 expected_extnav_revision=0, apply=False))
             wait(lambda: current[-1].job_id == started.job_id)
-            if occupied:
-                wait(lambda: not current[-1].active)
-                if current[-1].state != CorrectionStatus.STATE_FAILED or "占用" not in current[-1].message:
-                    raise RuntimeError(current[-1].message)
-                log(name, rejected=True, message=current[-1].message)
-            else:
-                wait(lambda: current[-1].frames_received > 0 if cancel_early else
-                     current[-1].state == CorrectionStatus.STATE_SAMPLING and current[-1].frames_processed > 1)
-                holders = owners(device)
-                if len(holders) != 1:
-                    raise RuntimeError("Tag does not own the camera exclusively")
-                tag_process = psutil.Process(holders[0])
-                log(name, frames=current[-1].frames_received, processed=current[-1].frames_processed,
-                    job=started.job_id, executable=tag_process.name())
-                if check_busy:
-                    with line("line_busy", busy=True):
-                        if owners(device) != holders:
-                            raise RuntimeError("Line acquisition replaced a live Tag owner")
-                if not cancel_early:
-                    call(stop, StopCorrection.Request(**common, stamp=node.get_clock().now().to_msg(),
-                                                      sequence=2, job_id=started.job_id))
+            wait(lambda: current[-1].frames_received > 0 if cancel_early else
+                 current[-1].state == CorrectionStatus.STATE_SAMPLING and current[-1].frames_processed > 1)
+            holders = owners(device)
+            if len(holders) != 1 or (sharing and holders != sharing):
+                raise RuntimeError("Tag did not join a single shared camera")
+            tag_process = psutil.Process(holders[0])
+            log(name, frames=current[-1].frames_received, processed=current[-1].frames_processed,
+                job=started.job_id, executable=tag_process.name())
+            if check_line:
+                with line("line_shared", sharing=holders):
+                    if owners(device) != holders:
+                        raise RuntimeError("Line acquisition replaced the Tag stream")
+            if not cancel_early:
+                call(stop, StopCorrection.Request(**common, stamp=node.get_clock().now().to_msg(),
+                                                  sequence=2, job_id=started.job_id))
             call(owner, SetCalibrationOwner.Request(**common, acquire=False))
             wait(lambda: not current[-1].active and current[-1].resources_released and
                  not current[-1].automatic_owner_releasing and not current[-1].automatic_owner)
             if current[-1].extnav_applied or current[-1].window_count or current[-1].apply_requested:
                 raise RuntimeError("Dry camera test unexpectedly changed state")
-            if not occupied and (tag_process.is_running() or owners(device)):
-                raise RuntimeError("Tag process or camera was not released")
+            if sharing:
+                if owners(device) != sharing:
+                    raise RuntimeError("Tag exit closed the line stream")
+            else:
+                wait(lambda: not owners(device), 5.)
             log(name + "_released", state=current[-1].state, message=current[-1].message)
 
         log("idle")
-        with line("first"):
-            tag("tag_busy", occupied=True)
-        tag("tag", check_busy=True)
+        with line("first") as holders:
+            tag("tag_shared", sharing=holders)
+        tag("tag", check_line=True)
         with line("after_tag", fault=signal.SIGKILL, prime_ms=300):
             pass
         tag("cancel_start", cancel_early=True)

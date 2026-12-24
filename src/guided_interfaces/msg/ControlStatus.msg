@@ -111,3 +111,13 @@ string calibration_detail
 # 与视觉模块在线状态分开声明机载能力。未选时详情为空。
 uint8 line_follow_protocol
 string line_follow_detail
+
+# 自动寻码能力及当前航段状态。正偏移指向原入点航段前方。
+uint8 TAG_SEARCH_PROTOCOL=1
+uint8 tag_search_protocol
+int32 tag_search_id -1
+bool tag_search_seen
+string tag_search_phase
+float64 tag_search_offset_m
+float64 tag_search_limit_m
+string tag_search_detail

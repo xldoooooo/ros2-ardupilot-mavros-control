@@ -8,7 +8,7 @@ readonly WORKSPACE_ROOT="$(cd -- "${SCRIPT_DIR}/../.." && pwd -P)"
 readonly SERVICE_NAME="odin-correction.service"
 readonly SERVICE_TEMPLATE="${WORKSPACE_ROOT}/system/systemd/odin-correction.service"
 readonly FLIGHT_SERVICE="ros2-ardupilot-onboard.service"
-readonly CORRECTION_PACKAGE_VERSION="2.0.0"
+readonly CORRECTION_PACKAGE_VERSION="2.1.0"
 
 die() {
   printf '[correction-install] ERROR: %s\n' "$*" >&2
@@ -47,7 +47,7 @@ Usage: ./correction_service/deploy/install_correction_service.sh [--install-only
 Build correction_interfaces/correction_native/correction_service, verify the UVC driver
 and configuration, install odin-correction.service, then enable/start
 the independent node. The node remains idle with the camera closed until a
-ground start request. The installer refuses an active flight service because it
+calibration or Tag observation request. The installer refuses an active flight service because it
 updates the shared project overlay. It sends no arm/takeoff/flight command.
 
 --install-only performs the same validation, build and unit/configuration
@@ -131,9 +131,14 @@ native_prefix="$(ros2 pkg prefix correction_native)"
 verify_manifest_version "${interfaces_prefix}/share/correction_interfaces/package.xml"
 verify_manifest_version "${service_prefix}/share/correction_service/package.xml"
 ros2 interface show correction_interfaces/msg/CalibrationKeyframe >/dev/null
+ros2 interface show correction_interfaces/msg/TagWatch >/dev/null
+ros2 interface show correction_interfaces/msg/TagObservation >/dev/null
+"${WORKSPACE_ROOT}/.venv/bin/python" -c 'from correction_service.shared_camera import Reader'
 installed_status="$(ros2 interface show correction_interfaces/msg/CorrectionStatus)"
 grep -q 'service_instance_id' <<< "${installed_status}" ||
   die "installed CorrectionStatus is not 2.0"
+grep -q 'tag_search_protocol' <<< "${installed_status}" ||
+  die "installed CorrectionStatus lacks tag_search_protocol"
 installed_start="$(ros2 interface show correction_interfaces/srv/StartCorrection)"
 grep -q 'expected_window_revision' <<< "${installed_start}" ||
   die "installed StartCorrection is not 2.0"

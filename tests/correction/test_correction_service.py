@@ -5,7 +5,6 @@ from __future__ import annotations
 import configparser
 import importlib.util
 import json
-import logging
 import math
 import subprocess
 import shutil
@@ -16,7 +15,7 @@ import cv2
 import numpy as np
 import pytest
 import yaml
-from correction_service.camera_process import CameraProcess, parse_v4l2_control_value
+from correction_service.camera_process import LensControls, parse_v4l2_control_value
 from correction_service.detector import AprilTagDetector
 from correction_service.estimator import CorrectionEstimator, CorrectionSample
 from correction_service.geometry import (
@@ -112,13 +111,7 @@ def test_lens_controls_apply_in_file_order_then_verify_final_values(
     )
     monkeypatch.setattr("correction_service.camera_process.subprocess.run", run)
     monkeypatch.setattr("correction_service.camera_process.time.sleep", sleeps.append)
-    camera = CameraProcess(
-        config.camera,
-        config.lens_controls,
-        tmp_path / "camera.log",
-        logging.getLogger("test-correction-camera"),
-    )
-
+    camera = LensControls(config.camera, config.lens_controls)
     readback = camera.apply_lens_controls()
 
     set_calls = [call for call in calls if "--set-ctrl" in call]

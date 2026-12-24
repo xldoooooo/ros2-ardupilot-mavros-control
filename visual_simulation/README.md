@@ -10,7 +10,7 @@
 .venv/bin/python -m visual_simulation workbench --scene standard --camera refresh
 ```
 
-[工作台操作](workbench/README.md) · [巡线对照](line/README.md) · [几何与相机](geometry.md) · [现场素材和重建](field/README.md) · [时间、坐标与算法接入](contract.md) · [实测、对照图与局限](validation.md)
+[工作台操作](workbench/README.md) · [航点自动寻码实验](search/README.md) · [巡线对照](line/README.md) · [几何与相机](geometry.md) · [现场素材和重建](field/README.md) · [时间、坐标与算法接入](contract.md) · [实测、对照图与局限](validation.md)
 
 ![工作台回放标准场景，联动显示轨迹、相机与校准阶段](evidence/phases.png)
 
@@ -51,6 +51,8 @@ d=$v/local/demo
 ## 本机隔离闭环
 
 `build_sitl.sh` 从指定提交提取原有依赖，调用项目构建入口并生成独立前缀。默认取 HEAD，构建成功后更新 `local/stack`。变更被测生产代码后重新构建。可用 `VISUAL_SIM_STACK` 指向已构建且源码与二进制一致的副本。运行期独立于测试脚本。
+
+实验默认关闭自动寻码。需要在虚拟场地测试时，选 `correction: single` 或 `multi`、`tag_search: true`，按场地显式给出 `search_forward_clearance_m`。支持 `straight`、`line` 和模拟 CHECK_LINE 应答的 `hover_on_obstacle`。生成器和跟踪器默认沿用梯形及轨迹 PD+DOB，实验可在 [YAML 计划](search/README.md)内选择。仅分段对照需加编译选项。
 
 ```bash
 bash visual_simulation/build_sitl.sh

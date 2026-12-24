@@ -55,6 +55,8 @@ struct SecondOrderFilterParameters
   double max_acceleration_z{0.10};
   double completion_position_tolerance{0.005};
   double completion_velocity_tolerance{0.01};
+  // 低速寻码遇到速度饱和时，前馈使用实际参考速度差，避免沿用未限幅的加速度。
+  bool use_limited_acceleration{false};
 };
 
 /** 普通梯形速度参数；加速和减速上限分开，便于公平实验。 */
@@ -126,6 +128,9 @@ public:
 
   /** 按实测控制周期推进并返回位置、速度、加速度和偏航参考。 */
   virtual GeneratedReference update(double dt_seconds) = 0;
+
+  /** 缩短当前直线至可停位置，不重新起步；已进入制动段时保持原规划。 */
+  virtual void request_stop() = 0;
 
   /** 返回 reset 后尚未推进时间的初始参考。 */
   virtual GeneratedReference sample() const = 0;

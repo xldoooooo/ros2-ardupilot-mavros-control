@@ -61,7 +61,7 @@ from ..models import (
     WaypointTrackingController,
 )
 from ..process_manager import CleanupReport
-from ..ros_controller import GroundStationRosController, validate_waypoint_task
+from ..ros_controller import GroundStationRosController, validate_tag_search, validate_waypoint_task
 from ..startup import (
     ICON_PATH,
     PREFERENCES_PATH,
@@ -93,6 +93,7 @@ from .raw_frame_panel import RawFramePanel, UpstreamStatusLabel
 from .route_workspace import RouteWorkspace
 from .state import UiAvailability, derive_availability, takeoff_voltage_reason
 from .upstream_panel import UpstreamCommunicationPanel
+from .tag_search import SEARCH_PHASES, SEARCH_WARNING, search_tone
 from .waypoint_panel import WaypointPanel
 from .widgets import (
     ActivityBanner,
@@ -135,6 +136,7 @@ class _UpstreamFlightSequence:
     ticket: int | None = None
     standby_not_before: float = 0.0
     command_id: str = ""
+    tag_search: bool = False
 
 
 @dataclass
@@ -1191,6 +1193,7 @@ class GroundStationWindow(QMainWindow):
             return
         self._hardware_low_power_notice_latched = False
         self._hardware_abnormal_notice_latched = False
+        self.waypoints.tag_search.setChecked(False)
         self._environment_active = success
         self._connection_mode = self._pending_environment_mode if success else "none"
         self._pending_environment_mode = "none"
@@ -1538,6 +1541,10 @@ class GroundStationWindow(QMainWindow):
             sequence.waypoints = validate_waypoint_task(
                 values, coordinate_frame=snapshot.navigation_frame, strategy=sequence.strategy,
             )
+            # 03 使用实际执行副本，原始 02 列表可能还没有插入校准点。
+            sequence.tag_search = validate_tag_search(
+                snapshot, sequence.waypoints, self.waypoints.tag_search.isChecked()
+            )
         except ValueError as exc:
             self._reject_upstream_command(command, str(exc))
             self.waypoints.set_result(str(exc), running=False)
@@ -1552,6 +1559,7 @@ class GroundStationWindow(QMainWindow):
             self._upstream_point_indexes = route.point_indexes
             self._upstream_photo_nos = route.photo_nos
             self._events.info("upstream", f"命令 03 使用 {route.name}，共 {len(values)} 点")
+        self.waypoints.tag_search.setChecked(False)
         self._upstream_sequence = sequence
         self._lock_waypoint_editor()
         try:
@@ -1725,6 +1733,7 @@ class GroundStationWindow(QMainWindow):
             allow_running_override=sequence.kind != "inspection",
             refresh_after_queue=False,
             local_coordinates=sequence.kind != "inspection",
+            tag_search=sequence.tag_search,
             upstream=True,
         )
         if self._upstream_sequence is not sequence:
@@ -2109,6 +2118,8 @@ class GroundStationWindow(QMainWindow):
             reason = takeoff_voltage_reason(snapshot, self._connection_mode)
         if not reason:
             reason = snapshot.strategy_error(self.waypoints.selected_strategy())
+        if not reason and self._upstream_sequence and self._upstream_sequence.tag_search:
+            reason = snapshot.tag_search_error()
         if not reason:
             return True
         self._events.warn("takeoff", f"拒绝起飞：{reason}")
@@ -2127,10 +2138,12 @@ class GroundStationWindow(QMainWindow):
         snapshot = self._ros.snapshot()
         simulation = self._connection_mode == "simulation"
         if not simulation:
+            search = upstream and self._upstream_sequence and self._upstream_sequence.tag_search
             if not self._confirm_action(
                 "确认起飞",
                 f"飞行器将尝试切换 GUIDED、武装并起飞至 {snapshot.navigation_frame} 系 Z={altitude:.1f} m。\n"
                 f"本次锁定策略：{strategy.label}；起飞后禁止修改。\n\n"
+                f"{SEARCH_WARNING if search else ''}"
                 "请确认螺旋桨区域无人、飞行空间安全且可随时人工接管。",
                 critical=True,
                 auto_execute=upstream,
@@ -2322,6 +2335,7 @@ class GroundStationWindow(QMainWindow):
         refresh_after_queue: bool = True,
         local_coordinates: bool = False,
         upstream: bool = False,
+        tag_search: bool = False,
     ) -> int | None:
         """确认组合语义后原子上传航点与三项飞行前锁定配置。"""
         values = tuple(waypoints)
@@ -2373,6 +2387,8 @@ class GroundStationWindow(QMainWindow):
                 values, coordinate_frame=snapshot.navigation_frame,
                 strategy=flight_strategy, local_coordinates=local_coordinates,
             )
+            requested = tag_search if upstream else self.waypoints.tag_search.isChecked()
+            search = validate_tag_search(snapshot, values, requested and not local_coordinates)
         except ValueError as exc:
             message = f"航点提交被拒绝：{exc}"
             self.waypoints.set_result(message, running=False)
@@ -2406,6 +2422,7 @@ class GroundStationWindow(QMainWindow):
                 f"跟踪控制：{controller.label}\n"
                 f"首点 ({first[0]:+.1f}, {first[1]:+.1f}, {first[2]:+.1f})，"
                 f"末点 ({last[0]:+.1f}, {last[1]:+.1f}, {last[2]:+.1f})。\n\n"
+                f"{SEARCH_WARNING if search else ''}"
                 "任务执行将覆盖当前手动/悬停模式，确认继续吗？",
             ))
         if upstream:
@@ -2423,6 +2440,10 @@ class GroundStationWindow(QMainWindow):
             {"local_coordinates": True} if local_coordinates and snapshot.navigation_frame == "map" else {}
         )
         try:
+            if search:
+                if not upstream and not self.waypoints.tag_search.isChecked():
+                    raise ValueError("自动寻码选择已改变，请重新确认")
+                coordinate_options["tag_search"] = True
             ticket = self._ros.request_waypoints(
                 values, flight_strategy, generator, controller,
                 tuple(photo_nos) if photo_nos is not None else (),
@@ -2441,7 +2462,7 @@ class GroundStationWindow(QMainWindow):
             self._events.warn(
                 "upstream" if upstream else "operator",
                 f"{actor}执行 {len(values)} 个航点（策略={flight_strategy.label}，"
-                f"命令生成={generator_label}，跟踪={controller.label}）",
+                f"命令生成={generator_label}，跟踪={controller.label}，自动寻码={'开' if search else '关'}）",
             )
         else:
             self._events.info(
@@ -2451,6 +2472,8 @@ class GroundStationWindow(QMainWindow):
                 f"跟踪={controller.label}）",
             )
         self.workspace.submitted(values, local_coordinates, upstream=upstream)
+        if not upstream:
+            self.waypoints.tag_search.setChecked(False)
         self._waypoint_running = True
         self._pending_commands.add("waypoints")
         # 新任务先清掉上一任务进度；同一任务后续 RUNNING 回报不会重置。
@@ -2944,6 +2967,13 @@ class GroundStationWindow(QMainWindow):
             text, tone = "等待起飞回执", "warn"
         elif snapshot.armed and snapshot.flight_strategy not in tuple(WaypointFlightStrategy):
             text, tone = f"未知机载策略 {snapshot.flight_strategy}，请核对接口版本", "warn"
+        elif (snapshot.active_mode is FlightMode.WAYPOINT and snapshot.tag_search_phase in SEARCH_PHASES
+              and target != "等待中"):
+            text = SEARCH_PHASES[snapshot.tag_search_phase]
+            tone = search_tone(snapshot.tag_search_phase)
+            detail = f"航点 {snapshot.waypoint_index} / {snapshot.waypoint_count}"
+            if snapshot.tag_search_id >= 0:
+                detail += f" · Tag {snapshot.tag_search_id}"
         elif target:
             position = f"航点 {snapshot.waypoint_index} / {snapshot.waypoint_count}"
             if target == "等待中":

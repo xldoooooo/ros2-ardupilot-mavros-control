@@ -1,6 +1,6 @@
 # Build the native bridge independently before installing the unchanged ROS entry point.
 cmake_minimum_required(VERSION 3.16)
-project(extnav_bridge VERSION 2.0.0)
+project(extnav_bridge VERSION 2.1.0)
 
 find_package(ament_cmake REQUIRED)
 find_package(rclcpp REQUIRED)

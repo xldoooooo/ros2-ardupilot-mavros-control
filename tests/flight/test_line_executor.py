@@ -156,11 +156,9 @@ def test_faults_do_not_block_executor(calibration_node, worker_files, fault, why
     h.until(lambda: not Path(f"/proc/{pid}").exists())
 
 
-@pytest.mark.parametrize(("avoidance_node", "timeout"), [
-    (WORKER, False), (dict(WORKER, calibration_timeout_seconds=.15), True),
-], indirect=["avoidance_node"])
-def test_tag_waits_for_a_stuck_camera_owner(calibration_node, worker_files, timeout):
-    """A worker ignoring shutdown must actually exit before Tag can take ownership."""
+@pytest.mark.parametrize("avoidance_node", [WORKER], indirect=True)
+def test_stuck_line_reader_does_not_gate_calibration(calibration_node, worker_files):
+    """Only the shared camera owns the device. A stalled line reader cannot gate Tag."""
     h = calibration_node
     basis(h)
     events = worker_files / "events"
@@ -170,12 +168,11 @@ def test_tag_waits_for_a_stuck_camera_owner(calibration_node, worker_files, time
     h.until(lambda: "stuck" in events.read_text())
     process = Path("/proc") / events.read_text().split()[1]
     h.position_x = h.external_x = 2.
-    h.until(lambda: bool(h.land_calls if timeout else h.starts), 7.)
-    if timeout:
-        assert "LAND" in h.land_calls and not h.starts and not h.calibration.automatic_owner
-        h.until(lambda: not process.exists())
-    else:
-        assert not process.exists() and h.calibration.automatic_owner and not h.land_calls
+    h.until(lambda: bool(h.starts), 7.)
+    assert process.exists() and h.calibration.automatic_owner and not h.land_calls
+    from guided_interfaces.srv import FlightCommand
+    assert h.command(FlightCommand.Request.COMMAND_CANCEL).accepted
+    h.until(lambda: not process.exists())
     assert "close" not in events.read_text()
 
 
@@ -198,14 +195,15 @@ def test_fusion_does_not_resume_while_the_hover_frame_is_moving(calibration_node
     assert h.status[-1].calibration_active
     events = worker_files / "events"
     assert events.read_text().count("open") == 1
-    h.until(lambda: not h.status[-1].calibration_active and events.read_text().count("open") == 2)
+    h.until(lambda: not h.status[-1].calibration_active)
+    assert events.read_text().count("open") == 1
     assert not h.land_calls
 
 
 @pytest.mark.parametrize("avoidance_node", [dict(WORKER, line_follow_preload=True)], indirect=True)
 @pytest.mark.parametrize("finish", ["resume", "lost", "last", "cancel", "cancel_at_fusion", "session", "failure"])
-def test_tag_owns_camera_through_fusion(calibration_node, worker_files, finish):
-    """Observe real release ordering, inspection, fusion gating and retained raw geometry."""
+def test_reader_survives_calibration_through_fusion(calibration_node, worker_files, finish):
+    """Observe shared-reader identity, inspection, fusion gating and retained raw geometry."""
     from guided_interfaces.srv import FlightCommand
     h = calibration_node
     basis(h)
@@ -219,8 +217,8 @@ def test_tag_owns_camera_through_fusion(calibration_node, worker_files, finish):
     h.position_x = h.external_x = 2.
     h.until(lambda: bool(h.starts), 7)
     assert len(h.captures) == 1 and h.calibration.automatic_owner
-    assert [s.split()[0] for s in events.read_text().splitlines()] == ["open", "close"]
-    assert not Path("/proc/" + events.read_text().split()[1]).exists()
+    assert [s.split()[0] for s in events.read_text().splitlines()] == ["open"]
+    assert Path("/proc/" + events.read_text().split()[1]).exists()
     assert abs(h.status[-1].target_position.y) < .001
     if finish in ("session", "failure"):
         if finish == "session":
@@ -245,10 +243,7 @@ def test_tag_owns_camera_through_fusion(calibration_node, worker_files, finish):
     h.spin(.45)
     assert h.status[-1].calibration_active and events.read_text().count("open") == 1
     started = worker_files / "started"
-    if finish == "last":
-        assert len(started.read_text().splitlines()) == 1
-    else:
-        h.until(lambda: len(started.read_text().splitlines()) == 2)
+    assert len(started.read_text().splitlines()) == 1
     if finish == "cancel_at_fusion":
         pid = int(started.read_text().splitlines()[-1])
         assert h.command(FlightCommand.Request.COMMAND_CANCEL).accepted
@@ -267,11 +262,11 @@ def test_tag_owns_camera_through_fusion(calibration_node, worker_files, finish):
         h.spin(.3)
         assert not h.status[-1].line_follow_detail and events.read_text().count("open") == 1
         return
-    h.until(lambda: events.read_text().count("open") == 2)
     h.until(lambda: ("标定无效" if finish == "lost" else "无黑线") in h.status[-1].line_follow_detail)
     h.until(lambda: abs(h.status[-1].target_position.y - .05) < .002)
     assert abs(h.status[-1].target_position.x - 5.) < .001
     assert not h.land_calls and len(h.captures) == 1
+    assert len(started.read_text().splitlines()) == 1
     if finish == "resume":
         (worker_files / "mode").write_text("ok")
         h.until(lambda: "巡线观测" in h.status[-1].line_follow_detail)

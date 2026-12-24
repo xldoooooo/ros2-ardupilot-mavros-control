@@ -12,7 +12,7 @@ import yaml
 
 from ..comparison import _fingerprint
 from ..recording import Recording
-from .audit import CONTROL, camera_intervals, handovers, inspect
+from .audit import camera_intervals, camera_window, handovers, inspect
 from .score import KEYS, evaluate
 
 
@@ -194,20 +194,12 @@ def fault_check(batch, item):
     jobs = json.loads((record.path / "metrics.json").read_text()).get("jobs", [])
     times = jobs[0]["times"] if len(jobs) == 1 else {}
     stamps = {r["event"]: r["t"] for r in events}
-    release, resume = stamps.get("released"), stamps.get("resume")
+    resume = stamps.get("resume")
     opened, closed = times.get("camera_open"), times.get("release")
     fused = stamps.get("fused")
     complete = item["status"] == "complete"
-    incoming = sum(r["event"] == "observed" and r["t"] < (release or 0.0) for r in events)
-    during = sum(r["event"] in CONTROL and (release or 0.0) < r["t"] < (resume or np.inf) for r in events)
-    exclusive = bool(
-        owners
-        and release
-        and opened
-        and closed
-        and release <= opened <= closed
-        and all(b <= release or a >= (resume or np.inf) for a, b in owners)
-    )
+    prior, shared, valid, during, overlap = camera_window(events, owners, opened, closed, fused, resume)
+    incoming = sum(r["event"] == "observed" and r["t"] < prior.get("t", 0.) for r in events)
     progress = bool(times.get("next_leg")) == complete
     if complete:
         progress = (
@@ -222,7 +214,7 @@ def fault_check(batch, item):
         progress = progress and not fused and not resume
     verified = bool(
         item["passed"]
-        and exclusive
+        and owners and valid and (not shared or overlap)
         and progress
         and "stop" in stamps
         and not during
@@ -234,7 +226,7 @@ def fault_check(batch, item):
         "result": item["error"],
         "verified": verified,
         "observed_before": incoming,
-        "line_release_s": release,
+        "line_release_s": None if shared else prior.get("t"),
         "tag_open_s": opened,
         "tag_close_s": closed,
         "ack_s": times.get("ack"),
@@ -242,7 +234,8 @@ def fault_check(batch, item):
         "fused_s": fused,
         "resume_s": resume,
         "next_leg_s": times.get("next_leg"),
-        "exclusive": exclusive,
+        "exclusive": not shared and valid,
+        "shared": shared,
         "decisions_in_hold": during,
         **item["evidence"],
     }

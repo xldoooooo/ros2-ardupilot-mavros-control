@@ -44,9 +44,9 @@ Odin 设备经项目驱动输出 `/odin1/odometry_highfreq`，其 pose 为 `odom
 
 `extnav_bridge` 将 raw 里程计转换为最终外部导航观测，发布 `/mavros/vision_pose/pose`；ArduPilot EKF 融合后，再通过 MAVROS 返回本地位姿和速度。raw Odin、extnav 输出与 FCU 融合输出是三个不同阶段的数据。
 
-有下视相机时，`correction_native` 负责原生接收、采集及视觉热路径，Python `correction_service` 负责采样任务、滑窗、候选和事务。它使用**未经 Tag 修正的 raw Odin**与图像配对，结合相机标定及已知 Tag 位置求水平 `x/y/yaw` 修正，经 `SetCorrection` 写入 extnav；session/revision 用于核对修正身份。该模块不修正世界高度。
+有下视相机时，`correction_native` 负责原生接收、采集及视觉热路径，Python `correction_service` 负责采样任务、滑窗、候选和事务。它使用**未经 Tag 修正的 raw Odin**与图像配对，结合相机标定及已知 Tag 位置求水平 `x/y/yaw` 修正，经 `SetCorrection` 写入 extnav；session/revision 用于核对修正身份。该模块不修正世界高度。[下视共享](downcam-sharing.md)只在机内分发选中的采集帧。预检向机载控制器回报当前 ID 的可见性和原始采集时间。
 
-手动校准来自独立面板；航点自动校准由 `waypoint_calibration.cpp` 编排：到点后申请校准资源、采样并应用，再等待 FCU 融合一致后推进航点。修正服务 ACK 与 FCU 已融合是两种不同状态。坐标细节见 [odom/map](odom-map.md)，业务限制见 [Tag 工作流](tag-waypoint-workflow.md)。
+手动校准来自独立面板；航点自动校准由 `waypoint_calibration.cpp` 编排：到点后申请校准写权限，按本次航线开关决定是否先观察和寻码，正式采样并应用，再等待 FCU 融合一致后推进航点。修正服务 ACK 与 FCU 已融合是两种不同状态。坐标细节见 [odom/map](odom-map.md)，业务限制见 [Tag 工作流](tag-waypoint-workflow.md)。
 
 ### 避障规划与轨迹执行
 
@@ -69,7 +69,7 @@ FPGA 模块是可移除的另一后端，内部仍包含 CPU 处理，真实求�
 | 边界 | 协议 / 核心接口 | 内容 |
 | --- | --- | --- |
 | 上位机 ↔ 地面站 | WebSocket；[协议说明](websocket/上位机-WebSocket%20对接.md) | 高层业务命令、状态和巡检回执 |
-| 地面站 ↔ 机载控制器 | ROS 2；[guided_interfaces](../src/guided_interfaces/) 飞行接口 3.7 | `AcquireControl`、`FlightCommand`、`ExecuteWaypoints`、`ControlHeartbeat`、`ControlStatus` |
+| 地面站 ↔ 机载控制器 | ROS 2；[guided_interfaces](../src/guided_interfaces/) 飞行接口 3.8 | `AcquireControl`、`FlightCommand`、`ExecuteWaypoints`、`ControlHeartbeat`、`ControlStatus` |
 | 控制器 ↔ 避障桥 | ROS 2；`AvoidanceRequest` / `AvoidanceResult` | 带任务身份的请求、轨迹段、规划状态与运动限额 |
 | 避障桥 ↔ 规划后端 | 外部 `path_planning` 接口 | `SetGoal`、`PlanMotion`、`PlanResult`；CPU / FPGA 使用不同命名空间 |
 | 修正调用方 ↔ 修正服务 ↔ extnav | ROS 2；[correction_interfaces](../src/correction_interfaces/) 2.0 | 资源所有权、采样/清窗/停止、候选应用、修正及最终样本身份 |
@@ -84,7 +84,7 @@ FPGA 模块是可移除的另一后端，内部仍包含 CPU 处理，真实求�
 
 ## 配置、仿真与构建
 
-`config/aircraft.local.env` 选择 `uav001`、`uav002` 或 `simulation`；对应的 `config/aircraft/<编号>/` 保存控制、导航、安装外参、相机和规划参数。本机路径与依赖由 `host.local.env` 提供，地面媒体和上位机连接也使用本机配置。档案代表参数选择，不能据此假定设备装有全部相机或 FPGA；缺少硬件的独立功能可不部署。配置入口见 [配置索引](../config/README.md)。
+`config/aircraft.local.env` 选择 `uav001`、`uav002`、`uav003` 或 `simulation`；对应的 `config/aircraft/<编号>/` 保存控制、导航、安装外参、相机和规划参数。本机路径与依赖由 `host.local.env` 提供，地面媒体和上位机连接也使用本机配置。档案代表参数选择，不能据此假定设备装有全部相机或 FPGA；缺少硬件的独立功能可不部署。配置入口见 [配置索引](../config/README.md)。
 
 SITL 在地面机使用 ArduPilot 仿真替代真实 FCU，复用 MAVROS、`onboard_control` 和地面 ROS 客户端；`guided_sim` 提供预览及可选合成点云/避障演示。上位机仿真巡检使用样例媒体，自动校准以保持目标等待代替真实相机采样；它不验证实机视觉或真板求解。默认隔离为 domain 231 / LOCALHOST，实机默认 domain 0 / SUBNET。
 
@@ -98,7 +98,7 @@ SITL 在地面机使用 ArduPilot 仿真替代真实 FCU，复用 MAVROS、`onbo
 | 新增高层命令或状态字段 | `guided_interfaces` → `ros_controller.py` → `onboard_control`；同时检查上位机映射、仿真与接口消费端 |
 | 跟踪、参考或航点行为 | `reference_generator.cpp`、`dob_controller.cpp`、`onboard_control_node.cpp`；避障衔接查 `avoidance_execution.cpp` |
 | 定位、安装关系或坐标模式 | Odin 的 `fcu_odometry.h`、extnav 的 `math.hpp` 与节点、控制器 `navigation_frame.cpp`；共同核对逐机配置 |
-| Tag 算法或自动校准流程 | `correction_native` / `correction_service`；自动飞行衔接另查 `waypoint_calibration.cpp` |
+| Tag 算法或自动校准流程 | `correction_native` / `correction_service`；自动飞行衔接另查 `waypoint_calibration.cpp` 和 `tag_search_execution.cpp` |
 | 避障算法或新规划后端 | 地图/搜索改独立 CPU 工程或 FPGA 模块；协议/坐标接入改桥；执行行为改控制器 |
 | 媒体采集、处理或交付 | 机载查 `onboard_video_node.py` / `onboard_media.py`；地面查 `ground_media.py` / `ground_relay.py`；外部交付查 `public_stream.py` / `remote_ftp.py` |
 

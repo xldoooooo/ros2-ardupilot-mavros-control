@@ -18,6 +18,7 @@ from ground_station_core.ros_controller import (
     WAYPOINT_MARKERS_TOPIC,
     WAYPOINT_PATH_TOPIC,
     _line_interfaces_compatible,
+    _tag_search_interfaces_compatible,
 )
 
 
@@ -63,6 +64,7 @@ def test_waypoint_request_preserves_three_independent_gui_choices() -> None:
         "photo_nos": (),
         "coordinate_frame": "odom",
         "local_coordinates": False,
+        "tag_search": False,
     }
 
 
@@ -441,7 +443,7 @@ def test_line_follow_rejects_old_or_mixed_interfaces_and_revoked_capability() ->
         navigation_frame="odom", flight_strategy=3, line_follow_protocol=1,
     )
     point = Waypoint(1.0, 0.0, 0.9, 0.0)
-    for version, capability, valid in (("3.6", 1, True), ("3.7", 0, True), ("3.7", 2, True), ("3.7", 1, False)):
+    for version, capability, valid in (("3.7", 1, True), ("3.8", 0, True), ("3.8", 2, True), ("3.8", 1, False)):
         status.interface_version, status.line_follow_protocol = version, capability
         controller._state.update(status, line_interfaces_valid=valid)
         with pytest.raises(ValueError, match="巡线协议不兼容"):
@@ -458,6 +460,79 @@ def test_line_follow_rejects_old_or_mixed_interfaces_and_revoked_capability() ->
         controller._process_one_command({"node": object(), "clients": {}}, {})
     results = controller.results_after(0)
     assert len(results) == 2 and all(not result.success and "巡线协议不兼容" in result.message for result in results)
+
+
+def test_tag_search_requires_matching_types_and_current_capability() -> None:
+    """本地旧类、普通仿真、错版和入队后撤权均不得静默改成普通校准。"""
+    from guided_interfaces.msg import ControlStatus
+    from guided_interfaces.srv import ExecuteWaypoints
+
+    assert ExecuteWaypoints.Request().tag_search_protocol == 0
+    assert _tag_search_interfaces_compatible(ControlStatus, ExecuteWaypoints)
+    incomplete = SimpleNamespace(TAG_SEARCH_PROTOCOL=1, get_fields_and_field_types=lambda: {"tag_search_protocol": "uint8"})
+    assert not _tag_search_interfaces_compatible(incomplete, ExecuteWaypoints)
+    assert not _tag_search_interfaces_compatible(ControlStatus, SimpleNamespace(Request=object))
+    controller = GroundStationRosController(source_id="search")
+    controller.enable_control()
+    point = Waypoint(1.0, 0.0, 0.9, 0.0, True, True, 0)
+    status = ControlStatus(interface_version=INTERFACE_VERSION, navigation_frame="odom",
+                           lease_active=True, lease_owner="search")
+    for version, capability, valid in (("3.7", 1, True), ("3.8", 0, True), ("3.8", 2, True), ("3.8", 1, False)):
+        status.interface_version, status.tag_search_protocol = version, capability
+        controller._state.update(status, tag_search_valid=valid)
+        with pytest.raises(ValueError, match="自动寻码协议不兼容"):
+            controller.request_waypoints((point,), tag_search=True)
+        assert controller._command_queue.empty()
+    # 取消校准仍是原巡检点。旧请求及普通任务即使未协商能力也保持开关关闭。
+    controller.request_waypoints((point,))
+    controller.request_waypoints((point._replace(is_calibration=False),), tag_search=True)
+    assert all(not controller._command_queue.get_nowait().argument["tag_search"] for _ in range(2))
+    controller._state.update(status, tag_search_valid=True)
+    controller.request_waypoints((point,), tag_search=True)
+    status.tag_search_protocol = 0
+    controller._state.update(status, tag_search_valid=True)
+    client = SimpleNamespace(service_is_ready=lambda: True)
+    controller._process_one_command({"node": object(), "clients": {"waypoints": client}}, {})
+    result, = controller.results_after(0)
+    assert not result.success and "自动寻码协议不兼容" in result.message
+
+
+@pytest.mark.parametrize("strategy", [0, 2, 3])
+def test_tag_search_roundtrip_preserves_original_waypoints(strategy) -> None:
+    """使用真实 ROS 类型验证寻码和巡线可独立协商，执行索引、沿窗与照片映射保持不变。"""
+    from builtin_interfaces.msg import Time
+    from guided_interfaces.msg import ControlStatus, Waypoint as RosWaypoint
+    from guided_interfaces.srv import ExecuteWaypoints
+    from rclpy.serialization import deserialize_message, serialize_message
+
+    controller = GroundStationRosController(source_id="search")
+    controller.enable_control()
+    status = ControlStatus(
+        interface_version=INTERFACE_VERSION, lease_active=True, lease_owner="search",
+        navigation_frame="odom", line_follow_protocol=1, tag_search_protocol=1,
+        tag_search_id=0, tag_search_seen=True, tag_search_phase="backward",
+        tag_search_offset_m=-0.3, tag_search_limit_m=0.5, tag_search_detail="沿入段后退",
+    )
+    controller._state.update(status, line_interfaces_valid=True, tag_search_valid=True)
+    snapshot = controller.snapshot()
+    assert (snapshot.tag_search_phase, snapshot.tag_search_id, snapshot.tag_search_seen,
+            snapshot.tag_search_offset_m, snapshot.tag_search_limit_m, snapshot.tag_search_detail) == (
+        "backward", 0, True, -0.3, 0.5, "沿入段后退",
+    )
+    points = (Waypoint(0., 0., 1., 0., True, False, 5), Waypoint(1., 0., 1., 0., True, True, 0, True))
+    ticket = controller.request_waypoints(points, strategy, 2, 1, ("first", "second"), tag_search=True)
+    requests = []
+    client = SimpleNamespace(service_is_ready=lambda: True, call_async=requests.append)
+    controller._process_one_command({
+        "node": SimpleNamespace(get_clock=lambda: SimpleNamespace(now=lambda: SimpleNamespace(to_msg=Time))),
+        "clients": {"flight": client, "waypoints": client}, "ExecuteWaypoints": ExecuteWaypoints,
+        "Waypoint": RosWaypoint,
+    }, {})
+    request = deserialize_message(serialize_message(requests[0]), ExecuteWaypoints.Request)
+    assert request.sequence == ticket and request.tag_search_protocol == 1
+    assert (request.flight_strategy, request.line_follow_protocol) == (strategy, int(strategy == 3))
+    assert [(p.is_inspection, p.is_calibration, p.calibration_tag_id, p.continue_window, p.photo_no)
+            for p in request.waypoints] == [(True, False, 5, False, "first"), (True, True, 0, True, "second")]
 
 
 def test_control_status_preserves_authoritative_calibration_fields() -> None:

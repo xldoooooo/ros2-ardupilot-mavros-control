@@ -20,6 +20,7 @@ from ..models import VehicleSnapshot
 from ..upstream.route_adapter import AdaptedRoute
 from .route_preview import RoutePreview
 from .route_table import RouteTable
+from .tag_search import SEARCH_PHASES
 from .waypoint_panel import WaypointPanel
 from .widgets import Card, ElidedLabel, set_text_if_changed, set_tooltip_if_changed
 
@@ -309,6 +310,8 @@ class RouteWorkspace(QWidget):
             if 0 <= current < snapshot.waypoint_count:
                 if snapshot.avoidance_state in (1, 3, 4):
                     row_status = "等待中"
+                elif snapshot.tag_search_phase in SEARCH_PHASES:
+                    row_status = SEARCH_PHASES[snapshot.tag_search_phase]
                 elif snapshot.calibration_active:
                     row_status = "校准中"
                 else:

@@ -9,7 +9,7 @@ readonly EXTNAV_ROOT="${EXTNAV_WORKSPACE:-/home/nvidia/vrpn_mavros}"
 readonly EXTNAV_PACKAGE_ROOT="${EXTNAV_ROOT}/src/extnav_bridge"
 readonly PATCH_ROOT="${WORKSPACE_ROOT}/correction_service/extnav_patch"
 readonly FLIGHT_SERVICE="ros2-ardupilot-onboard.service"
-readonly CORRECTION_PACKAGE_VERSION="2.0.0"
+readonly CORRECTION_PACKAGE_VERSION="2.1.0"
 readonly INSTALLER_PID="${BASHPID}"
 
 die() {

@@ -1,4 +1,4 @@
-"""Isolated straight-line SITL run. Do not use with a physical flight controller."""
+"""Isolated waypoint SITL run. Do not use with a physical flight controller."""
 
 from __future__ import annotations
 
@@ -80,9 +80,20 @@ class Mission:
         if shove and start and not self.shoved and now >= start + shove[2]:
             self.shoved = True
             self.telemetry.shove(shove[0], shove[1])
-        if self.faulted or node.trigger is None:
+        if self.faulted:
             return
         fault = self.options["fault"]
+        if fault in ("search_cancel", "search_odin"):
+            if getattr(node.status, "tag_search_phase", "") in ("forward", "backward"):
+                self.faulted = True
+                self.rec.event(fault, "搜索期间请求悬停" if fault == "search_cancel" else "搜索期间中断 Odin")
+                if fault == "search_cancel":
+                    self.ctrl.request_hover()
+                else:
+                    node.feed.block_until = now + 2.4
+            return
+        if node.trigger is None:
+            return
         if fault == "late_result":
             if not node.release:
                 return
@@ -117,6 +128,12 @@ class Mission:
             "waypoint_arrival_speed_tolerance",
             "pose_timeout_seconds",
         ]
+        if self.options["tag_search"]:
+            names.extend(("tag_search_speed_mps", "tag_search_acceleration_mps2", "tag_search_limit_m",
+                          "tag_search_margin_m", "tag_search_observe_seconds", "tag_search_timeout_seconds",
+                          "tag_search_forward_clearance_m", "tag_search_stop_speed_mps", "tag_search_stop_error_m"))
+            if self.options["search_step_m"]:
+                names.extend(("tag_search_step_m", "tag_search_dwell_seconds"))
         self.wait(client.service_is_ready, 10, "机载参数服务")
         future = client.call_async(GetParameters.Request(names=names))
         self.wait(future.done, 10, "机载参数读回")
@@ -128,6 +145,19 @@ class Mission:
         ):
             raise RuntimeError("未确认关闭机载演示校准")
         onboard = {k: v.double_value for k, v in zip(names[1:], values[1:])}
+        if self.options["tag_search"]:
+            if (getattr(self.node.status, "tag_search_protocol", 0) != 1
+                    or getattr(self.node.tag, "tag_search_protocol", 0) != 1):
+                raise RuntimeError("机载或校准端未确认自动寻码协议")
+            if any(v.type != ParameterType.PARAMETER_DOUBLE for v in values[1:]):
+                raise RuntimeError("寻码参数未生效，分段实验须启用 TAG_SEARCH_EXPERIMENT 构建")
+            if onboard["tag_search_forward_clearance_m"] != self.options["search_forward_clearance_m"]:
+                raise RuntimeError("仿真前方净空配置与机载回读不符")
+            if self.options["search_step_m"] and (
+                onboard["tag_search_step_m"] != self.options["search_step_m"]
+                or onboard["tag_search_dwell_seconds"] != self.options["search_dwell_s"]
+            ):
+                raise RuntimeError("分段步长或停留时间与机载回读不符")
         self.node.destroy_client(client)
         if not self.telemetry.ready() or not self.telemetry.prearm or not self.node.feed.last:
             raise RuntimeError("缺少独立 FDM 或飞控参数读回")
@@ -175,7 +205,7 @@ class Mission:
         self.gated = True
 
     def execute(self):
-        """Compare the selected lateral strategy on one trapezoidal trajectory PD+DOB profile."""
+        """Lock the selected strategy, generator and tracker from takeoff through landing."""
         from ground_station_core.models import (
             WaypointFlightStrategy,
             WaypointReferenceGenerator,
@@ -208,9 +238,10 @@ class Mission:
             raise ValueError("首点分段悬停仅用于无校准对照，校准任务须保留完整滑窗")
         strategy = self.options["strategy"]
         profile = (
-            WaypointFlightStrategy.STRAIGHT if strategy == "straight" else WaypointFlightStrategy.LINE_FOLLOW,
-            WaypointReferenceGenerator.TRAPEZOIDAL_PROFILE,
-            WaypointTrackingController.TRAJECTORY_PD_DOB,
+            WaypointFlightStrategy.LINE_FOLLOW if strategy.startswith("line")
+            else WaypointFlightStrategy[strategy.upper()],
+            WaypointReferenceGenerator[self.options["generator"].upper()],
+            WaypointTrackingController[self.options["tracker"].upper()],
         )
         self.ctrl.start(domain_id=DOMAIN, discovery_range="LOCALHOST")
         self.node.feed.start(self.stack.start_simulator())
@@ -254,6 +285,9 @@ class Mission:
         ):
             raise RuntimeError("新实验必须以空窗口和无修正的 Odin session 开始")
         self.wait(lambda: self.telemetry.prearm, 60, "ArduCopter 飞前自检")
+        if self.options["tag_search"]:
+            self.wait(lambda: getattr(self.node.status, "tag_search_protocol", 0) == 1,
+                      10, "机载与校准服务双端自动寻码能力")
         self._gate()
         if strategy != "straight":
             error = self.ctrl.snapshot().strategy_error(profile[0])
@@ -284,7 +318,8 @@ class Mission:
         if points:
             distance = sum(math.dist(a[:3], b[:3]) for a, b in itertools.pairwise(points))
             timeout = 75 + 8 * distance + 15 * len(points) + 125 * sum(p.is_calibration for p in points)
-            self.finish(self.ctrl.request_waypoints(tuple(points), *profile), timeout)
+            search = {"tag_search": True} if self.options["tag_search"] else {}
+            self.finish(self.ctrl.request_waypoints(tuple(points), *profile, **search), timeout)
         # Retain end-of-mission evidence while the original final-point hold is active.
         settled = time.monotonic()
         self.wait(lambda: time.monotonic() - settled > 1.0, 3, "终点保持")
@@ -383,7 +418,7 @@ def run(spec):
                 obs.destroy_node()
             if rclpy.ok():
                 rclpy.shutdown()
-            if rec.manifest["experiment"]["strategy"] != "straight" and obs:
+            if rec.manifest["experiment"]["strategy"].startswith("line") and obs:
                 from ..line.collect import append_line
                 append_line(rec, obs.feed.frames)
         except Exception as exc:  # noqa: BLE001 - preserve both the primary and cleanup errors.

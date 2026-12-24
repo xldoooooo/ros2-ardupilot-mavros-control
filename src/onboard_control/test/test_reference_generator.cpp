@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "onboard_control/reference_generator.hpp"
+#include "onboard_control/tag_search.hpp"
 
 namespace onboard_control
 {
@@ -259,6 +260,136 @@ TEST(ReferenceGenerator, SecondOrderFilterConvergesWithinIndependentLimits)
       parameters.second_order.max_acceleration_xy + 1.0e-9);
   }
   EXPECT_TRUE(samples.back().control.position.isApprox(Eigen::Vector3d(3.0, 0.0, 0.0)));
+}
+
+TEST(ReferenceGenerator, SearchStopPreservesPositionAndVelocityAtEveryProfilePhase)
+{
+  ReferenceGeneratorParameters p;
+  p.trapezoidal.max_velocity_xy = p.s_curve.max_velocity_xy = p.second_order.max_velocity_xy = .15;
+  p.s_curve.max_jerk_xy = .4;
+  p.s_curve.max_deceleration_xy = p.s_curve.max_acceleration_xy = .12;
+  for (auto type : {ReferenceGeneratorType::kTrapezoidalProfile,
+      ReferenceGeneratorType::kSecondOrderFilter, ReferenceGeneratorType::kJerkLimitedSCurve})
+  {
+    auto g = make_reference_generator(type, p);
+    for (int tick = 0; tick < 650; tick += 7) {
+      g->reset({0., 0., .9}, 2.1, {0., -.54, .9}, 2.1);
+      for (int i = 0; i < tick; ++i) {g->update(.01);}
+      auto prev = g->sample();
+      g->request_stop();
+      const auto same = g->sample().control;
+      ASSERT_LT((same.position - prev.control.position).norm(), 1.e-9);
+      ASSERT_LT((same.velocity - prev.control.velocity).norm(), 1.e-9);
+      for (int i = 0; i < 500 && !prev.finished; ++i) {
+        const auto next = g->update(.01);
+        ASSERT_NEAR(next.control.position.z(), .9, 1.e-12);
+        ASSERT_NEAR(next.control.yaw, 2.1, 1.e-12);
+        ASSERT_LE(next.control.position.y(), prev.control.position.y() + 1.e-10);
+        ASSERT_GE(next.control.position.y(), -.54 - 1.e-10);
+        ASSERT_LE(next.control.velocity.norm(), .15 + 1.e-9);
+        ASSERT_LE((next.control.position - prev.control.position).norm(), .0015 + 1.e-9);
+        if (type == ReferenceGeneratorType::kJerkLimitedSCurve) {
+          ASSERT_LE((next.control.acceleration - prev.control.acceleration).norm(), .004 + 1.e-9);
+        }
+        prev = next;
+      }
+      ASSERT_TRUE(prev.finished);
+      ASSERT_TRUE(prev.control.velocity.isZero());
+    }
+  }
+}
+
+TEST(TagSearch, FilterFeedForwardTracksLimitedVelocityAcrossBothSides)
+{
+  ReferenceGeneratorParameters p;
+  auto & f = p.second_order;
+  f.wn_xy = 1.2;
+  f.zeta_xy = 1.;
+  f.max_velocity_xy = .15;
+  f.max_acceleration_xy = .12;
+  f.completion_position_tolerance = .0005;
+  f.completion_velocity_tolerance = .001;
+  f.use_limited_acceleration = true;
+  auto g = make_reference_generator(ReferenceGeneratorType::kSecondOrderFilter, p);
+  double start = 0.;
+  double elapsed = 1.2;  // 入点等待。
+  for (double end : {.54, -.54}) {
+    g->reset({start, 0., .9}, 0., {end, 0., .9}, 0.);
+    auto prev = g->sample();
+    while (!prev.finished && elapsed < 32.) {
+      const auto next = g->update(.01);
+      if (!next.finished) {
+        EXPECT_NEAR(next.control.acceleration.x(),
+          (next.control.velocity.x() - prev.control.velocity.x()) / .01, 1.e-9);
+      }
+      ASSERT_LE((next.control.position - prev.control.position).norm(), .0015 + 1.e-9);
+      elapsed += .01;
+      prev = next;
+    }
+    ASSERT_TRUE(prev.finished);
+    elapsed += .3 + 1.2;  // 保持与新帧复核。
+    start = end;
+  }
+  EXPECT_LT(elapsed, 32.);
+}
+
+TEST(TagSearch, SweepUsesOneFixedAxisAndOnlyClearedSides)
+{
+  tag::Parameters c{};
+  c.limit = .6;
+  c.margin = .06;
+  tag::Search turn;
+  turn.bounds({0., 0., 1.}, {0., -.4, 1.}, Eigen::Vector3d(1., -.4, 1.), c);
+  EXPECT_EQ(turn.axis, -Eigen::Vector2d::UnitY());
+  EXPECT_NEAR(*turn.next_stop(c), -.34, 1.e-9);
+  turn.nominal = -.34;
+  EXPECT_FALSE(turn.next_stop(c));
+  tag::Search straight;
+  straight.bounds({1., 0., 1.}, {0., 0., 1.}, Eigen::Vector3d(-.3, 0., 1.), c);
+  straight.evidence.seen_enroute = true;
+  EXPECT_NEAR(*straight.next_stop(c), -.54, 1.e-9);
+  straight.nominal = -.12;  // 停车后丢码，只继续当前侧剩余的范围。
+  EXPECT_NEAR(*straight.next_stop(c), -.54, 1.e-9);
+  straight.nominal = -.54;
+  EXPECT_NEAR(*straight.next_stop(c), .24, 1.e-9);
+  straight.nominal = .24;
+  EXPECT_FALSE(straight.next_stop(c));
+  tag::Search zero;
+  c.clearance = .6;
+  zero.bounds({0., 0., 1.}, {0., 0., 1.}, Eigen::Vector3d::UnitX(), c);
+  EXPECT_FALSE(zero.next_stop(c));
+}
+
+TEST(TagSearch, MatchByAcquisitionIncludingDeviceUptimeAndRejectOldOrRepeatedFrames)
+{
+  tag::Evidence e;
+  line::Input in;
+  in.basis.known = in.raw_valid = true;
+  in.now_ns = in.raw_arrival_ns = 100'000'000'000;
+  in.raw_ns = 500'000'000;
+  e.begin(in.now_ns - 1);
+  ASSERT_TRUE(e.append(in));
+  const auto first = in.now_ns;
+  in.raw_ns += 100'000'000;
+  in.now_ns += 100'000'000;
+  in.raw_arrival_ns = in.now_ns;
+  in.raw.x() = .03;
+  ASSERT_TRUE(e.append(in));
+  e.observe(first, in.now_ns, true, true);
+  e.observe(first, in.now_ns, true, true);
+  ASSERT_TRUE(e.last_seen_pose);
+  EXPECT_EQ(e.last_seen_pose->position.x(), 0.);
+  EXPECT_FALSE(e.seen_enroute);
+  e.observe(in.now_ns, in.now_ns, true, true);
+  EXPECT_EQ(e.last_seen_pose->position.x(), .03);
+  EXPECT_TRUE(e.seen_enroute);
+  e.begin(in.now_ns);
+  e.observe(first, in.now_ns, true, false);
+  e.observe(in.now_ns + 1, in.now_ns + 300'000'000, true, false);
+  EXPECT_EQ(e.frames, 0);
+  EXPECT_EQ(e.hits, 0);
+  in.raw_ns = 42;
+  EXPECT_FALSE(e.append(in));
 }
 
 }  // namespace onboard_control

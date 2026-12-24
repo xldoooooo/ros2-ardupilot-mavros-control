@@ -111,8 +111,9 @@ class Vision:
 
 
 def run(sock, reader, since, vision, *, hz=None, trace=None, preview=None, recording=None):
-    """Take the newest compressed frame only. A gap has no placeholder observation."""
+    """Use the shared frame directly or sample a timed MJPEG replay before decode."""
     from _correction_native import CaptureRateLimiter
+    from correction_service.shared_camera import Frame
 
     limit = CaptureRateLimiter(vision.settings.processing_rate_hz if hz is None else hz)
     state = None
@@ -127,10 +128,20 @@ def run(sock, reader, since, vision, *, hz=None, trace=None, preview=None, recor
         item = reader.latest()
         refresh()
         if item is None:
-            send(sock, {"status": "巡线图像中断"})
+            send(sock, {"status": "巡线图像中断 " + getattr(reader, "error", "")})
             continue
-        mono, _, sequence, jpeg = item
-        if mono < since or state is None or not limit.accept(mono):
+        if isinstance(item, Frame):
+            mono, sequence, jpeg = item.mono_ns, item.sequence, item.jpeg
+            image = item.gray if item.gray is not None else jpeg
+            stamp = item.stamp_ns
+        else:
+            mono, _, sequence, jpeg = item
+            if not limit.accept(mono):
+                skipped += 1
+                continue
+            image = jpeg
+            stamp = time.time_ns() - (time.monotonic_ns() - mono)
+        if mono < since or state is None:
             skipped += 1
             continue
         now = time.monotonic_ns()
@@ -138,19 +149,17 @@ def run(sock, reader, since, vision, *, hz=None, trace=None, preview=None, recor
         if not 0 <= age <= FRAME_AGE_NS:
             expired += 1
             continue
-        # Kernel CLOCK_MONOTONIC and ROS system time are sampled on this same host.
-        stamp = time.time_ns() - age
         selected += 1
         metrics = None
         if trace is not None:
             metrics = {"seq": sequence, "mono_ns": mono, "capture_ms": age * 1e-6, "selected": selected,
                            "received": reader.received, "invalid": reader.invalid, "missing": reader.missing,
                            "skipped": skipped, "expired": expired, "dropped": dropped}
-        reply = vision.process(jpeg, stamp, state, metrics=metrics, preview=preview, refresh=refresh)
+        reply = vision.process(image, stamp, state, metrics=metrics, preview=preview, refresh=refresh)
         refresh()
         ready = time.time_ns()
         sent = (all(reply[key] == state[key] for key in IDENTITY)
-                and ready - stamp <= FRAME_AGE_NS and send(sock, reply))
+                and 0 <= ready - stamp <= FRAME_AGE_NS and send(sock, reply))
         if not sent:
             dropped += 1
         if recording is not None:
@@ -181,13 +190,13 @@ def connected(main):
 
 def main(sock):
     """Resolve the host profile only when selected. No physical camera on simulation."""
-    import select
+    from contextlib import closing
 
     from correction_service.config import load_camera_profile
 
     from project_configuration import config_dir
 
-    from .camera import camera, ready_since
+    from .camera import Camera
     from .recording import requested
 
     selected = config_dir()
@@ -195,19 +204,15 @@ def main(sock):
         raise RuntimeError("仿真未配置巡线图像源")
     settings = load_settings(selected)
     profile = load_camera_profile(selected / "correction")
-    # During fusion the socket is empty. Preload, then block without opening the
-    # device. On cold starts overlap OpenCV loading with the native capture thread.
-    vision = None if select.select([sock], [], [], 0)[0] else Vision(profile, settings=settings)
+    vision = Vision(profile, settings=settings)
+    # The controller may prime this process before it needs images.
     if not sock.recv(1, socket.MSG_PEEK):
         return
-    recording = None
+    recording = requested()
     try:
-        with camera(profile) as reader:
-            if vision is None:
-                vision = Vision(profile, settings=settings)
-            since = ready_since(reader, profile)
-            recording = requested()
-            run(sock, reader, since, vision, recording=recording)
+        reader = Camera(profile, settings.processing_rate_hz, jpeg=recording is not None)
+        with closing(reader):
+            run(sock, reader, time.monotonic_ns(), vision, recording=recording)
     finally:
         if recording is not None:
             recording.close()

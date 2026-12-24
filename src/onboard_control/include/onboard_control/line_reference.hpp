@@ -45,7 +45,7 @@ struct Input
   Eigen::Quaterniond attitude{Eigen::Quaterniond::Identity()};
   Basis basis;
   double ground_z{};  // Local ground datum. The raw plane is ground_z - origin.z.
-  bool raw_valid{}, waiting_camera{};
+  bool raw_valid{}, waiting_camera{}, searching{};
 };
 
 /** A physical line, never a previous control correction or a corrected-world point. */

@@ -69,6 +69,7 @@ class CameraProfile:
     intrinsics: Intrinsics
     t_fcu_camera: np.ndarray
     lens_controls: dict[str, int]
+    config_dir: Path
 
 
 @dataclass(frozen=True)
@@ -476,7 +477,7 @@ def load_camera_profile(config_dir: str | Path) -> CameraProfile:
     camera = _load_camera(root)
     if (camera.width, camera.height) != (intrinsics.width, intrinsics.height):
         raise ValueError("camera.conf 分辨率必须与 intrinsics.yaml 完全一致")
-    return CameraProfile(camera, intrinsics, _load_extrinsics(root), _load_lens(root))
+    return CameraProfile(camera, intrinsics, _load_extrinsics(root), _load_lens(root), root)
 
 
 def load_config(config_dir: str | Path) -> ServiceConfig:

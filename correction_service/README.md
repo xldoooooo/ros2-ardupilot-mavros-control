@@ -144,9 +144,9 @@ GUI 重开只读取这些权威状态，不自计数，也不要求磁盘窗口�
 原始 Q，但刷新相对 active 的 delta，并要求新的显式确认。候选过期仍阻止应用；
 窗口时间跨度/间隔超限仅告警，不清除 extnav active。相机重复/倒序帧直接丢弃，保留当前采样任务。
 
-`first` 和 `next` 都是一次收敛操作：达到停留段质量门后立即冻结候选、关闭相机、销毁任务
-专属 400 Hz raw 订阅，然后才保存或申请 extnav 写入。idle 即使保留窗口，也只保留低频状态
-订阅/定时器，不持续打开相机或高频订阅。
+`first` 和 `next` 都是一次收敛操作：达到停留段质量门后立即冻结候选、释放本次图像租约、销毁任务
+专属 400 Hz raw 订阅，然后才保存或申请 extnav 写入。无校准作业也可按机载短租约预检，
+只读当前 Tag ID，不修改滑窗、不启动 raw 订阅。没有消费者时自动释放下视相机。
 
 操作语义：
 
@@ -189,33 +189,25 @@ uav002 的 `correction/UQ212/` 保存换镜头前的完整六文件配置，`cor
 保存小视场镜头配置。服务只读取 `correction/` 根目录，不自动选择子目录。切换时将所选目录
 内的六份文件复制回根目录并重启独立修正服务；子目录保留按根目录解释的相对路径，不直接用作 `config_dir`。
 
-### 采集与发布帧率
+### 共享采集与选帧
 
-`camera.conf` 的 `camera.fps` 请求原生采集模式，refresh 小视场镜头保持 1920×1200 MJPEG
-60 fps。采集线程持续读取、归还 V4L2 缓冲区，单槽保存最新压缩帧及其原始采集时间戳，
-不受另一线程的解码和发布阻塞。
+[共享采集端](correction_service/shared_camera.py)按 `camera.conf` 的 `camera.fps` 请求原生 MJPEG。
+refresh 小视场镜头为 1920×1200、60 fps。每次开流仅在首帧稳定后写入并核对一次镜头。
+巡线、预检、正式校准和录像各自拉取最新帧，单个作业结束只释放本次连接。
+灰度图只在选中时解码，同一帧在本机复用。录像直接取同一张 JPEG。详见[分发与性能验证](../docs/downcam-sharing.md)。
 
-正式校准唯一节拍是 `general_settings.yaml` 的 `detection.processing_rate_hz`（当前 10 Hz）：
-相机调度器按采集单调时间选帧，仅传递选中的帧；检测端不再进行第二次限频。
-refresh 使用原始 JPEG 传递，在检测进程内解码并做原分辨率 ROI 搜索；旧 mono8 模式仍支持前置缩图。
-原始时间戳、相机内外参和质量门不随调度变化。
-`camera.publish_fps` 仅保留旧配置/独立相机工具兼容，正式校准会用上述检测频率覆盖它；
-调整校准频率只改 `processing_rate_hz`，重启独立修正服务后生效。
-
-调度跳过错过的节拍，不补发旧图、不生成重复帧，也不改写采集时间戳；源帧不足时按实际可用
-帧率输出。`CAMERA_HEALTH` 的 `capture_rate` 为采集线程收到的完整压缩帧频率，`rate` 为
-选帧后的发布频率，`rate_limited` 为调度器主动跳过数，与过期/非单调丢帧分别统计。
-USB 原始带宽保持原生采集模式，原始里程计仍全频缓存，以真实图像时间匹配历史样本。
-
-校准节点使用单线程 ROS executor 执行默认互斥组回调，图像检测和事务等待仍由独立任务线程
-运行。结束、停止或失败时先关闭并等待采集线程，再释放 V4L2 设备及任务订阅。
+正式校准只按 `general_settings.yaml` 的 `detection.processing_rate_hz` 选帧，当前为 10 Hz。
+`camera.publish_fps` 保留给旧配置和独立 ROS 诊断工具。
+[预检](correction_service/tag_watch.py)用独立线程和独立的 36h11 解码器，按 10 Hz 判定当前 ID。
+解码四角与边界至少间隔原图短边的 4%，保留悬停微动余量。预检不做 PnP。
+进入正式作业后重置检测历史，只用稳定后新拍的图像。正式校准保留原图尺度、内外参、
+采集帧龄校验和同步门限。合格样本才进入估计器。
 
 ### 更换下视相机时修改哪里
 
 设备入口是 `config/aircraft/<AIRCRAFT_ID>/correction/camera.conf` 中的 `camera.device`。应优先填写
 `/dev/v4l/by-id/...-video-index0`；它比 `/dev/videoN` 稳定。地面站标定面板本身不枚举飞机 USB
-设备，而是连接 `correction_service`。服务只在收到 `first/next` 时按该路径打开相机，因此设备
-路径正确、服务重启并重新发布状态后，面板即可使用新设备。
+设备，通过 `correction_service` 操作。更换设备前先停止所有下视消费者，确认原采集端已经退出。
 
 - 仅同一颗相机换 USB 口且 by-id 不变：无需改配置；
 - 同型号相机但 by-id/序列号变化：只改该机 `correction/camera.conf` 的 `device`，然后重启独立修正服务；
@@ -240,7 +232,8 @@ tilt 上限 10°，实际 FCU 中心位置/yaw 跳变上限 1.0 m/45°。其中 
 
 ## ROS 2 接口 2.0
 
-独立 correction 接口与相关包版本为 `2.0.0`；无关的飞行控制接口仍为 3.2。
+`correction_interfaces`、`correction_service` 和 extnav 安装包升级至 `2.1.0`。
+原校准与 extnav 事务协议仍为 `2.0`。自动寻码另需 `CorrectionStatus.tag_search_protocol=1`。
 
 | 名称 | 类型 | 含义 |
 |---|---|---|
@@ -249,12 +242,14 @@ tilt 上限 10°，实际 FCU 中心位置/yaw 跳变上限 1.0 m/45°。其中 
 | `/correction_service/clear_window` | `ClearWindow` | CAS 清空服务窗口，不清 extnav active |
 | `/correction_service/apply_saved` | `ApplySavedCorrection` | 显式应用保存候选或幂等重试 unknown |
 | `/correction_service/status` | `CorrectionStatus` | transient-local 任务、窗口、P/Q、候选、质量和应用事实 |
+| `/correction_service/tag_watch` | `TagWatch` | 机载当前航段预检租约，空 token 释放 |
+| `/correction_service/tag_observation` | `TagObservation` | 采集时刻、token、目标 ID、可见性和错误 |
 | `/correction_service/result` | `CorrectionResult` | transient-local 可靠终态、独立保存/应用/资源事实和日志路径 |
 | `/extnav/set_correction` | `SetCorrection` | Odin session + revision CAS 原子写入/维护性清除 |
 | `/extnav/correction_status` | `ExtnavCorrectionStatus` | active、session/revision、杆臂/安装角及最终样本自身的冻结元数据 |
 
 2.0 是破坏性接口变更。客户端看到旧版本时会显示不匹配并禁用写操作；部署脚本同时检查
-source 与 install 的 `2.0.0` 清单，以及新消息/服务字段，避免旧 overlay 被静默加载。
+source 与 install 的 `2.1.0` 清单，以及新消息/服务字段，避免旧 overlay 被静默加载。
 
 ## 面板
 
@@ -311,25 +306,24 @@ Python 仅在处理观测或检查应用跳变时读取状态；异常通过 gua
 滑窗、质量门、服务接口、CAS 应用与未知结果对账仍由 `node.py` 管理。AprilTag 搜索、原有缩图、
 自适应亚像素精修及 IPPE square PnP 在同库 C++ 中执行，检测默认 `image_scale` 保持配置值。
 
-采集入口 `correction_service/uvc_camera_node` 用 `exec` 加载原生节点，直接打开 `camera.conf` 指定的系统
-UVC 设备，以 V4L2 mmap 持续读取 MJPEG。`detection.roi_enabled=true` 时，相机只把调度选中的原始
-JPEG 发布到 `camera_image` 话题加 `/compressed`，不重编码；检测进程在 C++ 中解码一次，完整像素
-不经过 Python 或原始图像 ROS 传输。refresh 的 `image_scale=1.0`，内参、角点和 PnP 均使用原分辨率。
+实机使用 `_correction_native.UvcCapture` 的 V4L2 mmap 读取线程。
+`correction_service/uvc_camera_node` 保留为独立诊断入口，只能在没有其他下视消费者时单独运行。
+正常部署的图像不经 ROS 发布。隔离仿真经 `camera_image` 加 `/compressed` 输入原始 JPEG。
+refresh 的 `image_scale=1.0`，内参、角点和 PnP 均使用原分辨率。
 
 首次全图定位目标，之后在上帧目标周围搜索；每侧至少留96像素或半个目标尺寸，并根据角点运动
 预测中心、扩展余量。ROI 没有目标或目标靠近人工裁剪边缘时，同一帧立即回退全图；丢失后不复用旧
 位姿。轮廓周长门按全图尺寸归一化，角点恢复全图坐标后在完整像素上亚像素精修，PnP与质量门不变。
 晃动超出ROI时仍尝试同帧全图找回；回退帧需承担ROI与全图两次搜索，CPU会升高。新采样任务清除跟踪区域。
 
-`roi_enabled=false` 保留原 mono8 链路：只解码选中帧，发布前按 `image_scale` 用 `INTER_AREA` 缩图，
-检测不再二次缩图，内参只缩放一次。例如scale=0.5只传960×600。独立相机入口的 `compressed`
-参数默认false、`image_scale`默认1，校准任务统一传入配置。采集模式始终与原始标定分辨率一致。
+`roi_enabled=false` 时关闭 ROI 跟踪，检测器只按 `image_scale` 用 `INTER_AREA` 缩图一次，
+内参随之缩放。独立诊断入口的 `compressed` 参数默认 false、`image_scale` 默认 1。
 `detection.opencv_threads` 大于0时设置检测进程的OpenCV线程数；0或缺省保持库默认。refresh设为1，
 降低并行调度CPU开销；修改分辨率、场景或平台后应同时测量单帧时间与总CPU，保持处理周期内完成。
 
 采集时间直接来自内核 `CLOCK_MONOTONIC` 缓冲区时间戳，按帧龄映射至 ROS 系统时钟；
 不按声明 fps 推算时间，不以到达时间掩盖无效时间戳。超过原有 `max_capture_age_ms` 的帧仍丢弃；
-JPEG模式在检测侧解码和搜索后再次核对帧龄。任务结束后释放相机和图像订阅。
+检测和搜索后再次核对帧龄。任务结束后释放自己的连接或图像订阅。
 构建增加 `pybind11-dev` 和 ROS `pybind11_vendor`；安装入口自动补齐。原生模块选择 Python `cv2`
 实际加载的 OpenCV 动态库。若 JetPack 开发头与 Python 版本不同，构建入口仅下载并解包匹配的
 Ubuntu 头文件到 `build/correction_native/opencv/`，不替换系统 OpenCV。首次构建需要可访问 apt
@@ -375,7 +369,7 @@ ros2 topic hz /odin1/odometry_highfreq_corrected
 
 ## 日志与当前边界
 
-轮转服务日志和每任务 JSONL/camera 日志位于 `correction_service/log/`。JSONL 记录实际配置
+轮转服务日志和每任务 JSONL 位于所选 `logging.directory`。JSONL 记录实际配置
 指纹/几何/Tag 地图、first/next/stop/clear/apply、时间源、session/revisions、窗口前后、逐帧
 Q/质量、keyframe 的 P/Q/sigma/weight/residual、淘汰前后配准、门限、实际 FCU 跳变、请求、
 ACK/状态对账和资源结果；非有限值写为 JSON `null`，不输出非法 NaN。

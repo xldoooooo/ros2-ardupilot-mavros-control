@@ -66,10 +66,12 @@ class Stack:
             )
         defaults = self.ap / "Tools/autotest/default_params/copter.parm"
         revision = self.ws / "revision"
+        watch = self.ws / "correction_service/correction_service/tag_watch.py"
         self.rec.update(
             stack={
                 "revision": revision.read_text().strip() if revision.is_file() else None,
                 "node_sha256": sha256(self.ws / "correction_service/correction_service/node.py"),
+                "tag_watch_sha256": sha256(watch) if watch.is_file() else None,
                 "controller_sha256": sha256(self.ws / "install/onboard_control/lib/onboard_control/onboard_control_node"),
                 "defaults_sha256": sha256(defaults),
             }
@@ -136,6 +138,12 @@ class Stack:
             self.rec.update(line_settings=settings, line_sources={p.name: sha256(p) for p in [
                 adapter, *(self.ws / "line_follow" / n for n in ("worker.py", "config.py", "geometry.py", "detector.py"))
             ]})
+        if experiment["tag_search"]:
+            clearance = float(experiment["search_forward_clearance_m"])
+            options.extend(["-p", f"tag_search_forward_clearance_m:={clearance}"])
+            if experiment["search_step_m"]:
+                step, dwell = float(experiment["search_step_m"]), float(experiment["search_dwell_s"])
+                options.extend(["-p", f"tag_search_step_m:={step}", "-p", f"tag_search_dwell_seconds:={dwell}"])
         self.spawn(
             "onboard",
             [

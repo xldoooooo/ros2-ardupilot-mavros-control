@@ -1,0 +1,18 @@
+# UQ212 wide lens. Intrinsics and mechanical mount await independent verification.
+name: intel
+width: 1920
+height: 1200
+K:
+- [940.2878852841538, 0.0, 963.4909077881606]
+- [0.0, 940.6103137507026, 612.2159502835227]
+- [0.0, 0.0, 1.0]
+D: [0.05077486186555433, -0.08994778806517183, 0.000995584090601007, -0.0005087683802834361,
+  0.03585157319655371]
+T_fcu_camera:
+- [0.0, -1.0, 0.0, 0.107]
+- [-1.0, 0.0, 0.0, 0.0]
+- [0.0, 0.0, -1.0, -0.015]
+- [0.0, 0.0, 0.0, 1.0]
+source: {directory: config/aircraft/uav003/correction, intrinsics_sha256: c01ba3d97e4be086f133799b991ab74ea38c5d6c59a3d07ef66ff37a2d46647c,
+  extrinsics_sha256: 9c96831fb6087c4462d351b91ad087e385dcc4ab76e7dbdbedb55fb37e70ad1d,
+  rms_px: 0.32902269414755053, status: mechanical_mount_estimate_and_intrinsics_pending_independent_validation}

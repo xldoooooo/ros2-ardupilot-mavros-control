@@ -74,22 +74,25 @@ bool OnboardControlNode::adjust_line_reference(const SteadyTime & now, double dt
       line_last_frame_ = now;
     }
   }
-  // Camera ownership gates new pixels only. A fused basis can already reproject the raw fit.
+  // Withhold local residuals until the previous transaction releases its write lock.
+  // The shared reader remains alive, even while only the confirmed raw fit can be used.
   input.waiting_camera = line_wait_tag_;
+  input.searching = search_.motion != nullptr;
   line_reference_.prepare(input);
   std::optional<line::Observation> sample;
   // An initial calibration already inside the arrival radius cannot apply any
-  // lateral correction. Avoid opening and immediately handing back the camera.
+  // lateral correction. Defer the reader until an actual line segment or search.
   const bool initial_hold = !waypoint_index_ && waypoints_.front().is_calibration &&
     (input.goal - input.start).norm() <= waypoint_tolerance_;
-  if (!line_wait_tag_ && !initial_hold) {
+  if (!line_wait_tag_ && (input.searching || !initial_hold)) {
     sample = line_worker_.exchange(input, line_reference_.history());
   }
   if (sample) {line_last_frame_ = now;}
   const bool usable = line_adjustment_.usable;
   const bool neutral = line_adjustment_.neutral;
   line_adjustment_ = line_reference_.apply(input, sample, vehicle_.position.head<2>(),
-    active_reference_generator_ == ReferenceGeneratorType::kStepPosition, waypoint_tolerance_, dt, reference_);
+    !input.searching && active_reference_generator_ == ReferenceGeneratorType::kStepPosition,
+    waypoint_tolerance_, dt, reference_);
   // Record the new segment and basis, not the previous pre-fusion adjustment.
   if (waiting && !line_wait_tag_) {record_line_event("resume");}
   if (sample || usable != line_adjustment_.usable || (!usable && neutral != line_adjustment_.neutral) ||
@@ -124,7 +127,9 @@ void OnboardControlNode::stop_line()
 std::string OnboardControlNode::line_detail(const SteadyTime & now) const
 {
   if (!line_active_) {return "";}
-  if (calibration_stage_ != CalibrationStage::kIdle) {return "校准期间暂停巡线";}
+  if (calibration_stage_ != CalibrationStage::kIdle && !search_.motion) {
+    return "校准悬停期间暂停巡线修正";
+  }
   std::ostringstream text;
   const auto & a = line_adjustment_;
   if (a.usable) {
@@ -135,7 +140,7 @@ std::string OnboardControlNode::line_detail(const SteadyTime & now) const
   } else {
     text << "巡线按直线执行";
   }
-  if (line_wait_tag_) {text << " · 等待校准释放相机";}
+  if (line_wait_tag_) {text << " · 等待校准事务释放";}
   else {
     if (line_worker_.detail() != "相机已就绪") {text << " · " << line_worker_.detail();}
     if (now - line_last_frame_ > std::chrono::seconds(1) &&

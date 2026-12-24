@@ -57,8 +57,9 @@ cases:
   - name: unsynchronized
     experiment: {correction: single, video: {clock_offset_s: 0.35}}
     expect: failed
-    reason: 最大时长
-    check: {seen: [0], accepted: 0, applied: 0, released: 1}
+    # Future-stamped frames are discarded before decoding or satisfying the first-frame wait.
+    reason: 未在时限内收到实际图像
+    check: {seen: [], accepted: 0, applied: 0, released: 1}
   - name: timeout
     experiment: {correction: single, video: {drop: 1.0}}
     expect: failed

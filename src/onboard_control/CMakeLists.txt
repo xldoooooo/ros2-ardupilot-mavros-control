@@ -25,11 +25,18 @@ find_package(tf2_geometry_msgs REQUIRED)
 find_package(tf2_msgs REQUIRED)
 find_package(std_msgs REQUIRED)
 
+# 仅隔离对照构建可启用分段实验，生产构建没有分段参数。
+option(TAG_SEARCH_EXPERIMENT "Build SITL-only stop-and-observe comparison" OFF)
+if(TAG_SEARCH_EXPERIMENT)
+  add_compile_definitions(TAG_SEARCH_EXPERIMENT)
+endif()
+
 add_library(dob_controller
   src/dob_controller.cpp
   src/reference_generator.cpp
   src/line_task_frame.cpp
   src/line_reference.cpp
+  src/tag_search.cpp
 )
 target_include_directories(dob_controller PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -45,6 +52,7 @@ add_executable(onboard_control_node
   src/avoidance_execution.cpp
   src/navigation_frame.cpp
   src/waypoint_calibration.cpp
+  src/tag_search_execution.cpp
   src/line_execution.cpp
   src/line_worker.cpp
   src/control_diagnostics.cpp

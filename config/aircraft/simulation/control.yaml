@@ -33,6 +33,19 @@
     waypoint_tolerance: 0.30  # 飞机到航点的三维距离容差，单位：米。
     waypoint_hold_seconds: 0.3  # 进入航点容差后必须持续保持的时间，单位：秒。
 
+    # 自动寻码仅在本次请求显式启用时生效。前方无同高共线航段时，须先核实延伸净空。
+    tag_search_speed_mps: 0.15  # 仅纵向参考，继承更低的原限速。
+    tag_search_acceleration_mps2: 0.12  # 限制短距离加减速过冲，不提高原参数。
+    tag_search_limit_m: 0.60  # 从原悬停参考单侧计距，两侧共用固定中心。
+    tag_search_forward_clearance_m: 0.0  # 现场已核实的额外前方净空，未核实时保持 0。
+    tag_search_margin_m: 0.12  # 为沿程漂移和实际停车过冲共同预留。
+    tag_search_observe_seconds: 1.2  # 入点和停车后观察窗口。
+    tag_search_timeout_seconds: 32.0  # 包含换向、重获和避障等待。
+    tag_search_frame_timeout_seconds: 0.5  # 稳定出图后，缺图不得继续搜索。
+    tag_search_camera_start_seconds: 4.0  # 首帧冷启动等待。
+    tag_search_stop_speed_mps: 0.04  # 复核前的实际速度上限。
+    tag_search_stop_error_m: 0.025  # 参考结束后才检查实际到位误差。
+
     # 仅避障任务读取；直线任务不依赖规划器，等待包括制动且失败不重置计时。
     avoidance_wait_timeout_seconds: 15.0  # 无通道/完整路径连续等待超时后失败并LAND。
     avoidance_result_timeout_seconds: 0.8  # 新结果最大搜索年龄及目标/直线查询等待时间，含求解/DDS。

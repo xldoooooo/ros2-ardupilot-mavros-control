@@ -48,6 +48,7 @@ from ...models import (
 )
 from ...waypoint_io import Waypoint, WaypointCollection
 from ..state import UiAvailability
+from ..tag_search import tag_search_checkbox, tag_search_status
 from .theme import COLORS
 from .widgets import (
     Card,
@@ -459,10 +460,13 @@ class WaypointPanel(QWidget):
         )
         self.send_button.clicked.connect(self._emit_send_requested)
         action_row.addWidget(self.progress, 2)
+        self.tag_search = tag_search_checkbox()
+        action_row.addWidget(self.tag_search)
         action_row.addWidget(self.send_button, 1)
         card.content_layout.addLayout(action_row)
         # 平时隐藏说明行；校准进度与可靠拒绝/失败结果必须在执行卡内可见。
         self.status_label = QLabel("请先编辑航点，再在飞行器就绪后发送。", card)
+        self.status_label.setTextFormat(Qt.TextFormat.PlainText)
         self.status_label.setObjectName("mutedLabel")
         self.status_label.setWordWrap(True)
         card.content_layout.addWidget(self.status_label)
@@ -814,6 +818,7 @@ class WaypointPanel(QWidget):
     def clear_waypoints(self) -> None:
         """在主窗口完成二次确认后清空本地航点。"""
         count = len(self._waypoints)
+        self.tag_search.setChecked(False)
         self._waypoints.clear()
         self._refresh_table()
         self.reset_progress()
@@ -826,6 +831,7 @@ class WaypointPanel(QWidget):
         source_label: str,
     ) -> None:
         """在主窗口完成文件校验与确认后原子替换本地航点列表。"""
+        self.tag_search.setChecked(False)
         self._waypoints[:] = [Waypoint(*waypoint) for waypoint in waypoints]
         self._refresh_table(0)
         self.reset_progress()
@@ -905,6 +911,7 @@ class WaypointPanel(QWidget):
 
     def apply_availability(self, state: UiAvailability) -> None:
         """仅在已启动仿真/实机会话时可编辑；上传仍受完整飞行门控。"""
+        self.tag_search.setEnabled(state.waypoint_edit)
         self._editing_enabled = state.waypoint_edit
         self._configuration_enabled = state.waypoint_configuration
         self._preview_enabled = state.waypoint_preview
@@ -1000,6 +1007,8 @@ class WaypointPanel(QWidget):
                 combo.blockSignals(blocked)
             self._apply_strategy_constraints()
         details = []
+        if search := tag_search_status(snapshot, self.status_label):
+            details.append(search)
         if snapshot.calibration_active or snapshot.calibration_detail:
             phase = "校准中" if snapshot.calibration_active else "校准状态"
             job = f"（job: {snapshot.calibration_job_id}）" if snapshot.calibration_job_id else ""
@@ -1019,6 +1028,8 @@ class WaypointPanel(QWidget):
         # 任务失败后普通直线模式也保留可靠结果，不能被下一帧遥测隐藏。
         if self._result_message:
             details.append(self._result_message)
+        if search and (not snapshot.onboard_available or snapshot.endpoint_conflict):
+            details.insert(0, "机载状态不可用，以下为最近记录")
         message = "\n".join(details)
         set_tooltip_if_changed(self.progress, message)
         set_text_if_changed(self.status_label, message)

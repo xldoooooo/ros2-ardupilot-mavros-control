@@ -212,7 +212,7 @@ def run(args):
         collect_until(time.monotonic() + args.warmup)
         if not statuses:
             raise RuntimeError("No idle control status")
-        if args.installed and (statuses[-1].interface_version != "3.7" or
+        if args.installed and (statuses[-1].interface_version != "3.8" or
                                statuses[-1].line_follow_protocol != 1):
             raise RuntimeError("Unexpected runtime interface")
         (output / "maps").write_text(Path(f"/proc/{node.pid}/maps").read_text())

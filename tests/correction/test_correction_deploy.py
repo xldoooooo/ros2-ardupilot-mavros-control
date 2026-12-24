@@ -22,7 +22,7 @@ def _text(path: Path) -> str:
     return path.read_text(encoding="utf-8")
 
 
-def test_correction_20_source_manifests_and_generators_are_synchronized() -> None:
+def test_correction_21_source_manifests_and_generators_are_synchronized() -> None:
     """源码包版本与 2.0 新消息/服务生成清单必须一起升级。"""
     manifests = (
         PROJECT_ROOT / "src/correction_interfaces/package.xml",
@@ -30,10 +30,12 @@ def test_correction_20_source_manifests_and_generators_are_synchronized() -> Non
         CORRECTION_ROOT / "extnav_patch/package.xml",
     )
     for manifest in manifests:
-        assert ElementTree.parse(manifest).getroot().findtext("version") == "2.0.0"
+        assert ElementTree.parse(manifest).getroot().findtext("version") == "2.1.0"
     cmake = _text(PROJECT_ROOT / "src/correction_interfaces/CMakeLists.txt")
     for interface in (
         "msg/CalibrationKeyframe.msg",
+        "msg/TagWatch.msg",
+        "msg/TagObservation.msg",
         "srv/ClearWindow.srv",
         "srv/ApplySavedCorrection.srv",
     ):
@@ -51,7 +53,7 @@ def test_extnav_installer_refuses_running_chain_and_backs_up_before_install() ->
     )
     assert 'colcon build --base-paths "${EXTNAV_PACKAGE_ROOT}" --packages-select extnav_bridge' in script
     assert "-DCMAKE_BUILD_TYPE=Release" in script
-    assert 'CORRECTION_PACKAGE_VERSION="2.0.0"' in script
+    assert 'CORRECTION_PACKAGE_VERSION="2.1.0"' in script
     assert "installed ExtnavCorrectionStatus is not interface 2.0" in script
     assert "final_sample_revision" in script
     assert "systemctl restart" not in script
@@ -125,8 +127,11 @@ def test_correction_unit_has_no_flight_service_dependency() -> None:
         assert not any(line.startswith(directive) for line in active_lines)
     assert 'systemctl is-active --quiet "${FLIGHT_SERVICE}"' in installer
     assert "correction_interfaces correction_native correction_service" in installer
-    assert 'CORRECTION_PACKAGE_VERSION="2.0.0"' in installer
+    assert 'CORRECTION_PACKAGE_VERSION="2.1.0"' in installer
     assert "installed CorrectionStatus is not 2.0" in installer
+    assert "tag_search_protocol" in installer
+    assert "correction_interfaces/msg/TagWatch" in installer
+    assert "correction_interfaces/msg/TagObservation" in installer
     assert "correction_interfaces/srv/ApplySavedCorrection" in installer
     assert "correction_interfaces/srv/ClearWindow" in installer
     assert 'systemctl enable --now "${SERVICE_NAME}"' in installer
