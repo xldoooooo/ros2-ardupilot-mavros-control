@@ -147,7 +147,10 @@ class UpstreamCommunicationService:
             data = envelope["data"]
             if isinstance(data.get("id"), str):
                 self._inspection_destinations[(data["clientNo"], data.get("type", 0), data["id"].lower())] = url
-        self._media_warning = ""
+        self._connection_failures = 0
+        self._media_warning: str | None = None
+        self._media_failures = 0
+        self._media_updated = 0.0
         self._media_reader = GroundMediaReader(self._observe_ground_media)
         self._simulation_media = SimulationMedia(self._events)
         self._projector = UpstreamStatusProjector(
@@ -211,6 +214,7 @@ class UpstreamCommunicationService:
             self._desired_connected = True
             self._connected = False
             self._state = "连接中"
+            self._connection_failures = 0
             self._revision += 1
             self._detail = "已请求连接上位机"
             needs_start = self._thread is None or not self._thread.is_alive()
@@ -290,6 +294,8 @@ class UpstreamCommunicationService:
     def snapshot(self) -> UpstreamConnectionSnapshot:
         """返回面板可无锁使用的连接配置与状态副本。"""
         with self._state_lock:
+            # 目录每秒轮询。多轮无新结果时撤销绿色提示，不影响媒体交付。
+            stale = self._media_updated and time.monotonic() - self._media_updated > 10
             return UpstreamConnectionSnapshot(
                 url=self._url,
                 client_no=self._client_no,
@@ -297,6 +303,9 @@ class UpstreamCommunicationService:
                 connected=self._connected,
                 state=self._state,
                 detail=self._detail,
+                connection_failures=self._connection_failures,
+                media_error="媒体目录状态过期" if stale else self._media_warning,
+                media_failures=self._media_failures,
             )
 
     def _load_terminals(self) -> list[tuple[str, dict[str, Any]]]:
@@ -428,12 +437,17 @@ class UpstreamCommunicationService:
         self, records: tuple[dict[str, Any], ...], error: str
     ) -> None:
         """后台消费地面媒体快照，日志仅记录故障变化及恢复。"""
-        if error != self._media_warning:
+        with self._state_lock:
+            previous = self._media_warning
+            self._media_warning = error
+            self._media_updated = time.monotonic()
+            # 成功读取时即使空库也包含 delivery_policy，后台告警与请求失败分开显示。
+            self._media_failures = self._media_failures + 1 if error and not records else 0
+        if error != previous:
             if error:
                 self._events.warn("upstream", f"地面媒体目录不可用：{error}")
-            elif self._media_warning:
+            elif previous:
                 self._events.info("upstream", "地面媒体目录已恢复")
-            self._media_warning = error
         self._projector.observe_ground_media(records, error)
 
     def reset_runtime(self) -> None:
@@ -805,6 +819,10 @@ class UpstreamCommunicationService:
             self._state = state
             self._detail = detail
             self._connected = connected
+            if connected or not self._desired_connected:
+                self._connection_failures = 0
+            elif state == "等待重连":
+                self._connection_failures += 1
 
     def _current_client_no(self) -> str:
         """为状态投影器读取当前配置的无人机编号。"""

@@ -222,6 +222,8 @@ class VehicleSnapshot:
     max_jitter_ms: float = 0.0
     deadline_miss_count: int = 0
     calibration_config: CalibrationConfig | None = None
+    calibration_service_error: str = ""
+    calibration_service_warning: str = ""
 
     def tag_search_error(self) -> str:
         """只有主动请求额外移动的校准任务需要检查此能力。"""

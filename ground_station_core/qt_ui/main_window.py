@@ -89,8 +89,16 @@ from ..waypoint_io import (
 )
 from .cached_shadow import CachedShadowEffect
 from .log_panel import LogPanel
+from .module_status import (
+    ModuleButton,
+    StationIdentity,
+    avoidance_status,
+    calibration_status,
+    connection_status,
+    video_status,
+)
 from .operations_panel import OperationsPanel
-from .raw_frame_panel import RawFramePanel, UpstreamStatusLabel
+from .raw_frame_panel import RawFramePanel, UpstreamActivity
 from .route_workspace import RouteWorkspace
 from .state import UiAvailability, derive_availability, takeoff_voltage_reason
 from .upstream_panel import UpstreamCommunicationPanel
@@ -263,6 +271,13 @@ class GroundStationWindow(QMainWindow):
         self._build_menu_bar()
         self._connect_signals()
         self._setup_shortcuts()
+        self._module_buttons = (
+            self.upstream_panel_button, self.camera_panel_button, self.file_manager_button,
+            self.correction_panel_button, self.waypoints.parameters_button,
+        )
+        self._indicator_timer = QTimer(self)
+        self._indicator_timer.timeout.connect(self._animate_indicators)
+        self._indicator_timer.setInterval(40)  # 25 帧/秒，仅重绘有动效的控件。
 
         # 插件启动失败不得影响 ROS、仿真或原有本地操作入口。
         try:
@@ -394,9 +409,9 @@ class GroundStationWindow(QMainWindow):
         if hasattr(self, "_shortcuts"):
             # 窄窗优先保留环境标识和完整菜单。
             compact = event.size().width() < 960
-            if self._station_brand[0].isHidden() != compact:
-                for widget in self._station_brand:
-                    widget.setHidden(compact)
+            if self.station_identity.title.isHidden() != compact:
+                self.station_identity.title.setHidden(compact)
+                self.menuBar().setStyleSheet("QMenuBar::item { padding: 5px 3px; }" if compact else "")
                 self.menuBar().setCornerWidget(self.station_identity, Qt.Corner.TopLeftCorner)
             self._sync_shortcut_focus(None, QApplication.focusWidget())
             self._size_log()
@@ -581,8 +596,6 @@ class GroundStationWindow(QMainWindow):
             self.log_buttons.append(button)
             footer.addWidget(button)
         footer.addStretch()
-        self.ws_status = UpstreamStatusLabel(self._upstream)
-        footer.addWidget(self.ws_status)
         root.addLayout(footer)
         self._set_log_visible(True, reveal=False)
 
@@ -617,22 +630,12 @@ class GroundStationWindow(QMainWindow):
         """构建设置/帮助菜单与右上角窗口控制条。"""
         menu_bar = self.menuBar()
         menu_bar.setNativeMenuBar(False)
+        menu_bar.setProperty("environment", "none")
         menu_bar.setMouseTracking(True)
         menu_bar.installEventFilter(self)
         self._drag_menu_bar = menu_bar
-        identity = self.station_identity = QWidget()
-        identity.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-        identity_layout = QHBoxLayout(identity)
-        identity_layout.setContentsMargins(10, 0, 14, 0)
-        icon = QLabel()
-        icon.setPixmap(self.windowIcon().pixmap(24, 24))
-        identity_layout.addWidget(icon)
-        title = QLabel("地面站")
-        title.setObjectName("stationTitle")
-        identity_layout.addWidget(title)
-        self._station_brand = (icon, title)
-        identity_layout.addWidget(self.connection_label)
-        menu_bar.setCornerWidget(identity, Qt.Corner.TopLeftCorner)
+        self.station_identity = StationIdentity(self.connection_label)
+        menu_bar.setCornerWidget(self.station_identity, Qt.Corner.TopLeftCorner)
 
         self.settings_menu = menu_bar.addMenu("设置")
         self.show_log_action = QAction("显示实时日志", self)
@@ -691,15 +694,19 @@ class GroundStationWindow(QMainWindow):
             ("files", "文件管理", "任务媒体、文件及预览", self._open_file_manager),
             ("correction", "标记校准", "标记配置、滑窗校准与定位诊断", self._open_correction_panel),
         ):
-            button = QPushButton(label)
+            button = QPushButton(label) if key == "flight" else ModuleButton(label)
             button.setObjectName("fileManagerButton" if key == "files" else f"{key}PanelButton")
             button.setProperty("compact", True)
             button.setCheckable(True)
             button.setChecked(key == "flight")
-            button.setToolTip(tooltip)
+            if isinstance(button, ModuleButton):
+                button.set_hint(tooltip)
+            else:
+                button.setToolTip(tooltip)
             button.clicked.connect(callback)
             controls_layout.addWidget(button)
             self._page_buttons[key] = button
+        self._upstream_activity = UpstreamActivity(self._upstream, self)
         self.flight_panel_button = self._page_buttons["flight"]
         self.upstream_panel_button = self._page_buttons["upstream"]
         self.camera_panel_button = self._page_buttons["camera"]
@@ -729,6 +736,8 @@ class GroundStationWindow(QMainWindow):
         controls_layout.addWidget(self.minimize_button)
         controls_layout.addWidget(self.maximize_button)
         controls_layout.addWidget(self.close_button)
+        for button in (self.flight_panel_button, self.minimize_button, self.maximize_button):
+            button.setProperty("environment", "none")
         menu_bar.setCornerWidget(controls, Qt.Corner.TopRightCorner)
 
     @staticmethod
@@ -2041,6 +2050,8 @@ class GroundStationWindow(QMainWindow):
                 message = f"规划后端切换确认超时；当前显示 {backend.backend.upper()}，请核对机载状态"
                 self._events.warn("avoidance", message)
                 self.activity_banner.set_message(message, LogLevel.WARN)
+        status = avoidance_status(snapshot, backend) if self._environment_active else ("unknown", "尚未连接避障服务")
+        self.waypoints.parameters_button.set_status(*status)
         self.waypoints.update_backend(
             backend,
             can_switch=backend.manager_available and self._can_switch_avoidance_backend(snapshot),
@@ -2094,7 +2105,7 @@ class GroundStationWindow(QMainWindow):
         self.correction_panel_button.setEnabled(tag_supported)
         if not tag_supported and self._active_page == "correction":
             self._show_flight()
-        set_tooltip_if_changed(self.correction_panel_button,
+        self.correction_panel_button.set_hint(
             "查看 AprilTag-Odin 校准、质量与数据链对照面板" if tag_supported
             else "map 重定位模式暂不支持 Odin-Tag 修正"
         )
@@ -2721,11 +2732,14 @@ class GroundStationWindow(QMainWindow):
             # 遥测先恢复不代表原点已初始化；保持锁定直到原有维护流程成功。
             self._auto_reconnect_required = True
         try:
-            upstream_connected = bool(self._upstream.snapshot().connected)
+            upstream = self._upstream.snapshot()
+            upstream_connected = bool(upstream.connected)
         except Exception as exc:
             # 无法确认连接即按断线处理，飞行动作保持故障关闭。
             upstream_connected = False
+            upstream = None
             self._events.warn("upstream", f"读取上位机连接状态失败：{exc}")
+        self._refresh_module_status(upstream, snapshot)
         self._update_status_badges(snapshot)
         self.operations.update_snapshot(snapshot, self._connection_mode)
         self.waypoints.update_current_pose(snapshot)
@@ -2835,6 +2849,13 @@ class GroundStationWindow(QMainWindow):
             )
         self.workspace.update_status(snapshot, self._waypoint_running, self._upstream_sequence)
         self._refresh_flight_header(snapshot, voltage_reason)
+        animated = self.station_identity.mode != "none" or any(
+            button.tone in ("warn", "bad") for button in self._module_buttons
+        )
+        if animated and not self._indicator_timer.isActive():
+            self._indicator_timer.start()
+        elif not animated and self._indicator_timer.isActive():
+            self._indicator_timer.stop()
         details = self.operations.engineering_panel
         odin = self.preview.update_snapshot(
             snapshot,
@@ -2898,15 +2919,47 @@ class GroundStationWindow(QMainWindow):
                     result.message, running=running, completed=result.final and result.success,
                 )
 
+    def _animate_indicators(self) -> None:
+        """与遥测刷新解耦，最小化时不请求重绘。"""
+        if not self.isVisible() or self.isMinimized():
+            return
+        if self.station_identity.mode != "none":
+            self.station_identity.update(6, 4, 28, 24)
+        for button in self._module_buttons:
+            if button.isVisible() and button.tone in ("warn", "bad"):
+                button.update()
+
+    def _refresh_module_status(self, upstream, snapshot: VehicleSnapshot) -> None:
+        """仅消费现成快照，文件管理与 WS 连接独立。"""
+        if upstream is None:
+            self.upstream_panel_button.set_status("unknown", "无法读取上位机状态")
+            self.file_manager_button.set_status("unknown", "无法读取媒体目录状态")
+        else:
+            self.upstream_panel_button.set_status(
+                connection_status(upstream), f"WS {upstream.state}\n{self._upstream_activity.tooltip(upstream)}"
+            )
+            if upstream.media_error is None:
+                self.file_manager_button.set_status("unknown", "等待地面媒体目录")
+            elif upstream.media_error:
+                self.file_manager_button.set_status("bad" if upstream.media_failures >= 2 else "warn", upstream.media_error)
+            else:
+                self.file_manager_button.set_status("good", "地面媒体目录可读")
+        status = calibration_status(snapshot) if self._environment_active else ("unknown", "尚未连接校准服务")
+        self.correction_panel_button.set_status(*status)
+
     def _consume_video_results(self) -> None:
         """把独立视频状态与截图事件投影到上位机，不参与飞行按钮门控。"""
         video_snapshot = getattr(self._ros, "video_snapshot", None)
         observe_status = getattr(self._upstream, "observe_video_status", None)
-        if callable(video_snapshot) and callable(observe_status):
+        video = None
+        if callable(video_snapshot):
             try:
-                observe_status(video_snapshot())
+                video = video_snapshot()
+                if callable(observe_status):
+                    observe_status(video)
             except Exception as exc:
                 self._events.warn("upstream", f"视频状态投影异常：{exc}")
+        self.camera_panel_button.set_status(*video_status(video if self._environment_active else None))
 
         results_after = getattr(self._ros, "video_capture_results_after", None)
         observe_capture = getattr(self._upstream, "observe_video_capture", None)
@@ -3154,9 +3207,11 @@ class GroundStationWindow(QMainWindow):
         names = {
             "none": "未连接",
             "simulation": "SITL 仿真",
-            "hardware": "实机",
+            "hardware": "已连实机",
         }
         label = names[self._connection_mode]
+        if self._connection_mode == "hardware" and not (snapshot.onboard_available and snapshot.connected):
+            label = "实机失联"
         if self._communication_busy:
             label = "检测中"
         elif self._pending_environment_mode != "none" and self._workflow_busy:
@@ -3166,17 +3221,12 @@ class GroundStationWindow(QMainWindow):
         if set_text_if_changed(self.connection_label, label):
             # QMenuBar 缓存角部尺寸，文字变化时重新分配菜单空间。
             self.menuBar().setCornerWidget(self.station_identity, Qt.Corner.TopLeftCorner)
-        if self.menuBar().property("environment") != self._connection_mode:
+        if self.connection_label.property("environment") != self._connection_mode:
             self._apply_environment_theme(self._connection_mode)
 
     def _apply_environment_theme(self, mode: str) -> None:
         """只按已建立的会话着色，重连期间保留实机色。"""
-        for widget in (
-            self.menuBar(), self.connection_label, *self._page_buttons.values(),
-            self.minimize_button, self.maximize_button,
-        ):
-            widget.setProperty("environment", mode)
-            repolish(widget)
+        self.station_identity.set_mode(mode)
         self.preview.canvas.set_environment(mode)
 
     # ---- 快捷键与对话框 ----

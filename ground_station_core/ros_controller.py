@@ -202,6 +202,8 @@ class _VehicleStateStore:
         self._snapshot = VehicleSnapshot()
         self._calibration: CalibrationConfig | None = None
         self._calibration_time = 0.0
+        self._calibration_error = ""
+        self._calibration_warning = ""
         self._last_status_time = 0.0
         self._status_count = 0
         self._endpoint_conflict = False
@@ -352,10 +354,12 @@ class _VehicleStateStore:
         )
         return translation + rotation
 
-    def update_calibration(self, config: CalibrationConfig | None) -> None:
+    def update_calibration(self, config: CalibrationConfig | None, error: str = "", warning: str = "") -> None:
         """允许无效或冲突的状态立即撤销上次配置。"""
         with self._lock:
             self._calibration = config
+            self._calibration_error = error
+            self._calibration_warning = warning
             self._calibration_time = time.monotonic()
 
     def mark_disconnected(self) -> None:
@@ -364,6 +368,8 @@ class _VehicleStateStore:
             self._endpoint_conflict = False
             self._snapshot = VehicleSnapshot()
             self._calibration = None
+            self._calibration_time = 0.0
+            self._calibration_error = self._calibration_warning = ""
             self._last_status_time = 0.0
             self._status_count = 0
             self._status_times.clear()
@@ -395,6 +401,8 @@ class _VehicleStateStore:
             last_status_time = self._last_status_time
             calibration = self._calibration
             calibration_time = self._calibration_time
+            calibration_error = self._calibration_error
+            calibration_warning = self._calibration_warning
             status_times = tuple(self._status_times)
         now = time.monotonic()
         status_age = max(0.0, now - last_status_time) if last_status_time else 0.0
@@ -412,6 +420,10 @@ class _VehicleStateStore:
             snapshot,
             status_rate_hz=status_rate,
             status_age_seconds=status_age,
+            calibration_service_error=calibration_error or (
+                "校准服务状态超时" if calibration_time and now - calibration_time > self._CALIBRATION_STALE_SECONDS else ""
+            ),
+            calibration_service_warning=calibration_warning,
             calibration_config=(
                 calibration if now - calibration_time <= self._CALIBRATION_STALE_SECONDS else None
             ),
@@ -1396,17 +1408,27 @@ class GroundStationRosController:
 
             def observe(status: CorrectionStatus) -> None:
                 config = None
-                if (status.interface_version == correction_version and status.service_available
-                        and status.service_instance_id and status.config_fingerprint
-                        and status.window_size > 0 and node.count_publishers(topic) == 1):
+                error = warning = ""
+                if status.interface_version != correction_version:
+                    error = "校准服务接口版本不兼容"
+                elif not status.service_available:
+                    error = "校准服务报告不可用"
+                elif not status.service_instance_id or not status.config_fingerprint or status.window_size <= 0:
+                    warning = "校准服务配置不完整"
+                elif node.count_publishers(topic) != 1:
+                    error = "校准状态发布者不唯一或已离线"
+                else:
                     config = CalibrationConfig(
                         frozenset(status.configured_tag_ids), status.window_size,
                         status.tag_search_protocol,
                     )
-                self._state.update_calibration(config)
+                    if getattr(status, "application_state_text", "") == "unknown":
+                        warning = "校准应用结果未知"
+                self._state.update_calibration(config, error, warning)
 
             node.create_subscription(CorrectionStatus, topic, observe, qos)
         except Exception as exc:
+            self._state.update_calibration(None, f"校准状态订阅不可用：{exc}")
             self._events.warn("waypoints", f"起飞提示无法核对机载 Tag 配置：{exc}")
 
     def _create_avoidance_backend_entities(self, node: object, rclpy: object) -> dict:

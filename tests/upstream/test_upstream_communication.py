@@ -946,3 +946,22 @@ def test_reader_ignores_idle_and_wrong_flight_type_before_acknowledging(tmp_path
     asyncio.run(service._reader(frames(1), 'UAV01001'))
     assert len(delivered) == 1
     service.stop()
+
+
+def test_media_and_websocket_failures_recover_independently(tmp_path) -> None:
+    """空目录有效，媒体后台告警和通讯连续失败分别计数。"""
+    service = UpstreamCommunicationService(
+        event_log=EventLog(), on_command=lambda _: None, auto_connect=True, config_path=tmp_path / "ws.json"
+    )
+    assert service.snapshot().media_error is None
+    for count in (1, 2):
+        service._set_state("等待重连", "连接失败", connected=False)
+        service._observe_ground_media((), "请求超时")
+        state = service.snapshot()
+        assert state.connection_failures == state.media_failures == count
+    service._observe_ground_media(({"kind": "delivery_policy"},), "存储异常")
+    state = service.snapshot()
+    assert state.media_error == "存储异常" and state.media_failures == 0 and state.connection_failures == 2
+    service._set_state("已连接", "", connected=True)
+    service._observe_ground_media((), "")
+    assert service.snapshot().connection_failures == 0 and service.snapshot().media_error == ""

@@ -59,6 +59,9 @@ class UpstreamConnectionSnapshot:
     connected: bool
     state: str
     detail: str
+    connection_failures: int = 0
+    media_error: str | None = None  # None 尚未取得目录，空字符串表示读取成功。
+    media_failures: int = 0
 
 
 @dataclass(frozen=True)

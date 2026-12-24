@@ -117,7 +117,7 @@ def test_environment_theme_tracks_session_and_clears_preview_on_disconnect() -> 
         window.resize(820, 550)
         for mode, text, watermark in (
             ("simulation", "SITL 仿真", "SIMULATION"),
-            ("hardware", "实机", "REAL"),
+            ("hardware", "已连实机", "REAL"),
             ("none", "未连接", ""),
         ):
             window._connection_mode = mode
@@ -126,11 +126,11 @@ def test_environment_theme_tracks_session_and_clears_preview_on_disconnect() -> 
             QApplication.processEvents()
             assert window.connection_label.isVisible()
             assert window.connection_label.text() == text
-            assert window.menuBar().property("environment") == mode
-            assert window.flight_panel_button.property("environment") == mode
-            theme = ENVIRONMENT_THEMES[mode]
+            assert window.connection_label.property("environment") == mode
+            assert window.station_identity.mode == mode
+            assert window.flight_panel_button.property("environment") == "none"
+            theme = ENVIRONMENT_THEMES["none"]
             for button, expected in (
-                (window.camera_panel_button, theme.hover),
                 (window.flight_panel_button, theme.accent),
                 (window.maximize_button, theme.hover),
                 (window.exit_button, COLORS["danger_soft"]),
@@ -705,3 +705,63 @@ def test_gallery_uses_production_controls_without_device_services() -> None:
         gallery.close()
         gallery.deleteLater()
         app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+
+def test_module_buttons_follow_snapshots_without_changing_flight_controls() -> None:
+    """切换健康状态时保持按钮位置、任务入口和飞行门控，断开后撤销机载状态。"""
+    from ground_station_core.models import CalibrationConfig, VideoServiceSnapshot
+
+    state = replace(_operational_snapshot(armed=False), avoidance_ready=True,
+                    calibration_config=CalibrationConfig(frozenset({0}), 2, 1))
+    window, ros = _window(state)
+    try:
+        window.resize(820, 550)
+        window._environment_active = True
+        window._connection_mode = "hardware"
+        upstream = replace(window._upstream.snapshot(), connected=True, desired_connected=True, media_error="")
+        video = VideoServiceSnapshot(service_available=True, running=True, state="running")
+        window._upstream.snapshot = lambda: upstream
+        ros.video_snapshot = lambda: video
+        window._refresh()
+        _application().processEvents()
+        buttons = window._module_buttons
+        assert all(button.tone == "good" for button in buttons)
+        assert window.operations.takeoff_button.isEnabled()
+        menu = window.menuBar()
+        assert menu.actionGeometry(menu.actions()[-1]).right() < window.window_controls.x()
+        positions = [button.geometry() for button in buttons]
+        upstream = replace(upstream, connected=False, connection_failures=2, media_error="存储异常")
+        video = replace(video, running=False, state="stopped")
+        ros.current_snapshot = replace(state, avoidance_ready=False, calibration_config=None,
+                                       calibration_service_error="校准服务状态超时")
+        window._refresh()
+        _application().processEvents()
+        assert [b.tone for b in buttons] == ["bad", "warn", "warn", "bad", "warn"]
+        assert "超时" in window.correction_panel_button.toolTip()
+        assert "避障未就绪" in window.waypoints.parameters_button.toolTip()
+        assert [button.geometry() for button in buttons] == positions
+        assert window.operations.takeoff_button.isEnabled() and not ros.calls
+        window._environment_active = False
+        window._connection_mode = "none"
+        window._refresh()
+        assert [b.tone for b in buttons] == ["bad", "unknown", "warn", "unknown", "unknown"]
+    finally:
+        _close_window(window)
+
+
+def test_calibration_indicator_tracks_idle_warning_expiry_and_disconnect() -> None:
+    """接收过的状态过期显示失联，切换会话后不沿用旧告警。"""
+    from ground_station_core.models import CalibrationConfig
+    from ground_station_core.qt_ui.module_status import calibration_status
+    from ground_station_core.ros_controller import _VehicleStateStore
+
+    store = _VehicleStateStore("test")
+    store.update_calibration(None, warning="配置不完整")
+    assert calibration_status(store.snapshot()) == ("warn", "配置不完整")
+    with patch("ground_station_core.ros_controller.time.monotonic", return_value=10):
+        store.update_calibration(CalibrationConfig(frozenset({0}), 2, 1))
+        assert calibration_status(store.snapshot())[0] == "good"
+    with patch("ground_station_core.ros_controller.time.monotonic", return_value=14):
+        assert calibration_status(store.snapshot())[0] == "bad"
+        store.mark_disconnected()
+        assert calibration_status(store.snapshot())[0] == "unknown"

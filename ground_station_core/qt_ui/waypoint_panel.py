@@ -43,6 +43,7 @@ from ..models import (
     WaypointTrackingController,
 )
 from ..waypoint_io import MAX_CALIBRATION_TAG_ID, Waypoint, WaypointCollection
+from .module_status import ModuleButton
 from .route_table import BOOLEAN_FIELDS, RouteCell, RouteTable
 from .state import UiAvailability
 from .tag_search import tag_search_checkbox, tag_search_status
@@ -575,7 +576,7 @@ class WaypointPanel(QWidget):
         card.content_layout.addWidget(self.status_label)
         self.status_label.hide()
 
-        self.parameters_button = QPushButton("参数 ▸")
+        self.parameters_button = ModuleButton("参数 ▸")
         self.parameters_button.setProperty("compact", True)
         self.parameters_button.setCheckable(True)
         self.parameters_button.setObjectName("parametersButton")
@@ -681,7 +682,7 @@ class WaypointPanel(QWidget):
         )]
         if self._locked_configuration:
             labels.append("已锁定")
-        set_tooltip_if_changed(self.parameters_button, "  ·  ".join(labels) + "\n展开命令生成、跟踪控制及规划后端")
+        self.parameters_button.set_hint("  ·  ".join(labels) + "\n展开命令生成、跟踪控制及规划后端")
 
     def update_backend(
         self, backend: AvoidanceBackendSnapshot, *, can_switch: bool, switching: str | None,

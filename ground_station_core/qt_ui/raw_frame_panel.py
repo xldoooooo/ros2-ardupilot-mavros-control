@@ -52,26 +52,44 @@ def _signals_for(journal: RawFrameJournal) -> _JournalSignals:
     return _signals[journal]
 
 
+class UpstreamActivity(QObject):
+    """独立面板与导航入口共用最近收发时间和清空语义。"""
+
+    def __init__(self, service: UpstreamCommunicationService, parent: QObject):
+        super().__init__(parent)
+        self._service = service
+        self._last_sequence = 0
+        self._times: dict[str, str] = {}
+        _signals_for(service.journal).cleared.connect(self._clear_times)
+
+    def _clear_times(self, sequence: int) -> None:
+        self._last_sequence = sequence
+        self._times.clear()
+
+    def tooltip(self, state) -> str:
+        for frame in self._service.journal.frames_after(self._last_sequence):
+            self._times[frame.direction] = frame.timestamp.strftime("%H:%M:%S")
+            self._last_sequence = frame.sequence
+        return (
+            f"{state.client_no} · {state.url}\n{state.detail}\n"
+            f"RX {self._times.get('RX', '—')}    TX {self._times.get('TX', '—')}\n"
+            "时间为本次地面站会话最近收发，含此前连接。发送不等于业务确认。"
+        )
+
+
 class UpstreamStatusLabel(QLabel):
     """底栏显示 WS 连接状态，悬停可查最近收发时间与端点。"""
 
     def __init__(self, service: UpstreamCommunicationService) -> None:
         super().__init__()
         self._service = service
-        self._last_sequence = 0
-        self._times: dict[str, str] = {}
+        self._activity = UpstreamActivity(service, self)
         self.setTextFormat(Qt.TextFormat.PlainText)
         self.setObjectName("upstreamStatusLabel")
         self.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
         self._timer = QTimer(self)
         self._timer.timeout.connect(self.poll)
-        _signals_for(service.journal).cleared.connect(self._clear_times)
-
-    def _clear_times(self, sequence: int) -> None:
-        self._last_sequence = sequence
-        self._times.clear()
-        self.poll()
 
     def poll(self) -> None:
         """时间来自共享缓冲，不根据时间邻近推断业务确认。"""
@@ -81,20 +99,13 @@ class UpstreamStatusLabel(QLabel):
             set_text_if_changed(self, "WS 状态不可用")
             set_tooltip_if_changed(self, str(exc))
             return
-        for frame in self._service.journal.frames_after(self._last_sequence):
-            self._times[frame.direction] = frame.timestamp.strftime("%H:%M:%S")
-            self._last_sequence = frame.sequence
         dot = "●" if state.connected else "○"
         client_no = self.fontMetrics().elidedText(
             state.client_no, Qt.TextElideMode.ElideMiddle, 160,
         )
         text = f"{dot}  WS {state.state}" + (f"  ·  {client_no}" if state.connected else "")
         set_text_if_changed(self, text)
-        set_tooltip_if_changed(self, (
-            f"{state.client_no} · {state.url}\n{state.detail}\n"
-            f"RX {self._times.get('RX', '—')}    TX {self._times.get('TX', '—')}\n"
-            "时间为本次地面站会话最近收发，含此前连接。发送不等于业务确认。"
-        ))
+        set_tooltip_if_changed(self, self._activity.tooltip(state))
 
     def showEvent(self, event) -> None:
         super().showEvent(event)

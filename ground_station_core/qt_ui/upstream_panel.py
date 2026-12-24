@@ -100,7 +100,7 @@ class UpstreamCommunicationPanel(ShadowWindowChromeMixin, QWidget):
         self.tabs.setUsesScrollButtons(False)
         self.tabs.setElideMode(Qt.TextElideMode.ElideNone)
         navigation.addWidget(self.tabs, 1)
-        # 主窗口底栏已有当前编号和收发时间。
+        # 主窗口上位机按钮提示已有当前编号和收发时间。
         if not embedded:
             self.status = UpstreamStatusLabel(service)
             self.status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
