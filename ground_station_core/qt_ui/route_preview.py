@@ -162,7 +162,8 @@ class RoutePreview(QFrame):
         self.details_action.setCheckable(True)
         help_menu = menu.addMenu("操作说明")
         instructions = QLabel(
-            "左键拖动    旋转 3D 视角\n"
+            "左键拖动    360° 旋转 3D 视角\n"
+            "空格    画布聚焦时复位当前视角，飞行快捷键停用\n"
             "中键或 Shift + 左键    平移并退出跟随\n"
             "滚轮    以指针为中心缩放\n"
             "右键上下拖动    缩放\n"

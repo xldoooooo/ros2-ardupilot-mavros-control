@@ -12,10 +12,10 @@ from .theme import COLORS
 
 # 按首次可用宽度设置约 12 米视场。后续窗口尺寸变化只扩大或裁去视野边缘。
 _INITIAL_SPAN = 12.0
-# 轨道相机每个逻辑像素对应的旋转角度（弧度）。保留一点俯角便于地面拾取。
+# 轨道相机每个逻辑像素对应的旋转角度（弧度）。
 _ORBIT_RATE = 0.005
-_MIN_TILT = math.radians(6)
-_MAX_TILT = math.radians(89.9)
+# 侧视时地面沿纵向压缩，间距不足两像素的网格无法分辨。
+_MIN_GRID_PIXELS = 2
 # 初始主格 1 m，细分为五格。以逻辑像素为单位，仅在主动缩放后换挡。
 _MINOR_COUNT = 5
 
@@ -56,6 +56,7 @@ class WorldCamera:
         """ENU 世界坐标的屏幕基向量，Y 轴朝上、俯视忽略高度。"""
         c, s = math.cos(self.yaw), math.sin(self.yaw)
         pitch = math.sin(self.tilt)
+        self._grid_pixels = self.scale * self.grid_step * abs(pitch)
         self.x_axis = QPointF(c, s * pitch) * self.scale
         self.y_axis = QPointF(s, -c * pitch) * self.scale
         self.z_axis = QPointF(0, 0 if self.overhead else -math.cos(self.tilt) * self.scale)
@@ -64,8 +65,10 @@ class WorldCamera:
         fx, fy, fz = self.focus
         return self.center + self.x_axis * (x - fx) + self.y_axis * (y - fy) + self.z_axis * (z - fz)
 
-    def ground_at(self, pos: QPointF) -> tuple[float, float, float]:
-        """反解鼠标射线与任务 Z=0 平面的交点。"""
+    def ground_at(self, pos: QPointF) -> tuple[float, float, float] | None:
+        """反解 Z=0 交点。接近平视时避免除零或拾取到极远处。"""
+        if self._grid_pixels < _MIN_GRID_PIXELS:
+            return None
         delta = pos - self.project(0, 0)
         x, y = self.x_axis, self.y_axis
         det = x.x() * y.y() - x.y() * y.x()
@@ -78,7 +81,7 @@ class WorldCamera:
     def orbit(self, delta: QPointF) -> None:
         """保留空间焦点和尺度，向左拖动时从俯视方向看顺时针旋转。"""
         self.yaw -= delta.x() * _ORBIT_RATE
-        self.tilt = min(_MAX_TILT, max(_MIN_TILT, self.tilt + delta.y() * _ORBIT_RATE))
+        self.tilt += delta.y() * _ORBIT_RATE
         self.adjusted = True
         self._basis()
 
@@ -128,18 +131,24 @@ class WorldCamera:
 
     def draw_grid(self, painter: QPainter, margin: int = 0) -> None:
         """网格固定在世界原点。只绘制当前视口四角在地面上覆盖的整数格。"""
-        corners = [self.ground_at(QPointF(x, y)) for x in (-margin, self.center.x() * 2 + margin)
-                   for y in (-margin, self.center.y() * 2 + margin)]
+        corners = []
+        for x in (-margin, self.center.x() * 2 + margin):
+            for y in (-margin, self.center.y() * 2 + margin):
+                corner = self.ground_at(QPointF(x, y))
+                if corner is None:
+                    return
+                corners.append(corner)
         xs, ys, _ = zip(*corners)
         x0, x1 = min(xs), max(xs)
         y0, y1 = min(ys), max(ys)
         minor, major = [], []
-        step = self.grid_step / _MINOR_COUNT
+        divisions = _MINOR_COUNT if self._grid_pixels >= _MIN_GRID_PIXELS * _MINOR_COUNT else 1
+        step = self.grid_step / divisions
         for i in range(math.floor(x0 / step), math.ceil(x1 / step) + 1):
-            bucket = minor if i % _MINOR_COUNT else major
+            bucket = minor if i % divisions else major
             bucket.append(QLineF(self.project(i * step, y0), self.project(i * step, y1)))
         for i in range(math.floor(y0 / step), math.ceil(y1 / step) + 1):
-            bucket = minor if i % _MINOR_COUNT else major
+            bucket = minor if i % divisions else major
             bucket.append(QLineF(self.project(x0, i * step), self.project(x1, i * step)))
         painter.setPen(QPen(QColor("#e4ebf2"), 0.7))
         painter.drawLines(minor)

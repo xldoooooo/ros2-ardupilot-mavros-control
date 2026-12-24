@@ -30,7 +30,12 @@ def draw_cylinders(painter: QPainter, camera: WorldCamera, obstacles: tuple[Scen
         upper = camera.project(x, y, z + half_height)
         lower = camera.project(x, y, z - half_height)
         rx = obstacle.radius * camera.scale
-        ry = rx * math.sin(camera.tilt)
+        # 俯仰越过水平线时可见端面互换，越过竖直方向时屏幕上下互换。
+        pitch = math.sin(camera.tilt)
+        ry = rx * abs(pitch)
+        cap = upper if pitch >= 0 else lower
+        if upper.y() > lower.y():
+            upper, lower = lower, upper
         if not viewport.intersects(QRectF(upper.x() - rx, upper.y() - ry, 2 * rx, 2 * ry + lower.y() - upper.y())):
             continue
         if not camera.overhead:
@@ -38,12 +43,12 @@ def draw_cylinders(painter: QPainter, camera: WorldCamera, obstacles: tuple[Scen
             side.lineTo(lower - QPointF(rx, 0))
             side.arcTo(QRectF(lower.x() - rx, lower.y() - ry, 2 * rx, 2 * ry), 180, 180)
             side.lineTo(upper + QPointF(rx, 0))
-            side.arcTo(QRectF(upper.x() - rx, upper.y() - ry, 2 * rx, 2 * ry), 0, -180)
+            side.arcTo(QRectF(upper.x() - rx, upper.y() - ry, 2 * rx, 2 * ry), 0, 180)
             side.closeSubpath()
             painter.setBrush(QColor(105, 129, 151, 71))
             painter.drawPath(side)
         painter.setBrush(QColor(151, 173, 193, 88))
-        painter.drawEllipse(upper, rx, ry)
+        painter.drawEllipse(cap, rx, ry)
     painter.restore()
 
 

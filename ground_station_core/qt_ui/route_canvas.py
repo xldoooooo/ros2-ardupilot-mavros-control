@@ -82,6 +82,7 @@ class RouteCanvas(QWidget):
         self.setMinimumHeight(56)
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
         self.setAccessibleName("航线预览，点击选择航点或标记")
+        self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         self.setMouseTracking(True)
         self.points: WaypointCollection = ()
         self.distances = (0.0,)
@@ -166,7 +167,7 @@ class RouteCanvas(QWidget):
             controls = "左键旋转 · 中键或 Shift + 左键平移" if mode == "3D" else "左键或中键平移"
             controls += " · 双击航点或地面居中"
         self._hint = (
-            controls + "\n滚轮围绕光标缩放 · 右键上下拖动缩放 · 更多菜单中可复位"
+            controls + "\n滚轮围绕光标缩放 · 右键上下拖动缩放 · 画布聚焦时空格复位"
             + "\n悬停查看航点信息，单击选点，重复点击切换重合点"
         )
         self.setAccessibleDescription(self._hint)
@@ -933,6 +934,15 @@ class RouteCanvas(QWidget):
             self._clear_hover()
         super().leaveEvent(event)
 
+    def keyPressEvent(self, event) -> None:
+        """仅画布聚焦时用空格复位当前视角。"""
+        if event.key() == Qt.Key.Key_Space and event.modifiers() == Qt.KeyboardModifier.NoModifier:
+            if not event.isAutoRepeat():
+                self.reset_view()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
     def mousePressEvent(self, event) -> None:
         """以第一次按下的按钮确定手势，忽略拖动中的其他按钮。"""
         buttons = Qt.MouseButton
@@ -994,7 +1004,12 @@ class RouteCanvas(QWidget):
             row = self.selected if self.selected in rows else rows[0]
             self.camera.focus = self.points[row][:3]
         else:
-            self.camera.focus = self.camera.ground_at(event.position())
+            ground = self.camera.ground_at(event.position())
+            if ground is None:
+                # 平视时无法确定地面深度，保留当前观察深度并将点击处平移到中心。
+                self.camera.pan(self.camera.center - event.position())
+            else:
+                self.camera.focus = ground
         self.camera.adjusted = True
         self.invalidate()
 
@@ -1035,6 +1050,7 @@ class RouteCanvas(QWidget):
             event.ignore()
             return
         self._clear_hover()
+        self.setFocus(Qt.FocusReason.MouseFocusReason)
         self._zoom_by(delta * 0.001, event.position())
         event.accept()
         self.invalidate()

@@ -773,6 +773,7 @@ class GroundStationWindow(QMainWindow):
             "键盘控制说明",
             "W/S：升降    I/K：前后    J/L：左右\n"
             "A/D：偏航    Space：悬停\n\n"
+            "航线预览画布聚焦时，空格复位视角，飞行快捷键停用。\n"
             "点击手动操纵卡片的空白处可恢复键盘焦点。\n"
             "当输入框、下拉框、表格、日志、按钮或弹窗获得焦点时，飞行快捷键停用。",
             QMessageBox.Icon.Information,
@@ -3244,11 +3245,10 @@ class GroundStationWindow(QMainWindow):
 
     # ---- 快捷键与对话框 ----
 
-    @staticmethod
-    def _focus_is_input() -> bool:
-        """输入/日志/按钮聚焦时不把按键解释为飞行命令。"""
+    def _focus_is_input(self) -> bool:
+        """预览、输入、日志或按钮聚焦时不把按键解释为飞行命令。"""
         focus = QApplication.focusWidget()
-        if QApplication.activeModalWidget() or QApplication.activePopupWidget():
+        if focus is self.preview.canvas or QApplication.activeModalWidget() or QApplication.activePopupWidget():
             return True
         return isinstance(
             focus,

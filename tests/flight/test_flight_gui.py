@@ -633,6 +633,36 @@ def test_input_focus_blocks_keyboard_flight_shortcut() -> None:
         _close_window(window)
 
 
+def test_preview_space_resets_only_the_view_and_releases_flight_keys() -> None:
+    """预览获得焦点后不发送飞行命令，离开画布后空格仍可制动。"""
+    window, ros = _window(_operational_snapshot(armed=True))
+    try:
+        window._environment_active = True
+        window._connection_mode = "simulation"
+        window._refresh()
+        window.activateWindow()
+        window.setFocus()
+        _application().processEvents()
+        assert window.operations.hover_button.isEnabled()
+        canvas = window.preview.canvas
+        QTest.mouseClick(canvas, Qt.MouseButton.LeftButton)
+        assert canvas.hasFocus() and "SPACE" not in window.operations.hover_button.text()
+        cam = canvas.camera
+        initial = cam.yaw, cam.tilt, cam.scale
+        cam.orbit(QPointF(10, 50))
+        cam.zoom(2, cam.center)
+        cam.pan(QPointF(50, 10))
+        QTest.keyClick(canvas, Qt.Key.Key_W)
+        QTest.keyClick(canvas, Qt.Key.Key_Space)
+        assert (cam.yaw, cam.tilt, cam.scale) == initial and cam.focus == (0, 0, 0)
+        assert not ros.calls
+        window.setFocus()
+        QTest.keyClick(window, Qt.Key.Key_Space)
+        assert ros.calls == [("hover", None)]
+    finally:
+        _close_window(window)
+
+
 def test_operations_layout_and_us_mode_manual_controls() -> None:
     """接管按钮常驻，手动区使用带反馈和摘要的美国手双摇杆。"""
     window, _ros = _window(_operational_snapshot(armed=True))

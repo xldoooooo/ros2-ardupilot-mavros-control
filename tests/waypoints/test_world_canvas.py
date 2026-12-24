@@ -105,6 +105,25 @@ def test_cursor_zoom_keeps_ray_and_ground_pick_sets_focus(canvas, mode):
     assert (cam.project(*ground) - cam.center).manhattanLength() < 1e-8
 
 
+def test_vertical_orbit_crosses_horizon_and_zenith(canvas):
+    """侧视地面退化时仍能绘制、居中，并继续转至倒置视角。"""
+    cam = canvas.camera
+    canvas.set_scene(SceneFrame((SceneObstacle((0, 0, 1), .5, 2),)))
+    _drag(canvas, Qt.MouseButton.LeftButton, 0, -150)
+    assert cam.tilt < 0
+    assert cam.ground_at(cam.project(1, 2)) == pytest.approx((1, 2, 0))
+    cam.tilt = 0
+    cam.orbit(QPointF())
+    canvas.invalidate()
+    canvas.grab()
+    pos = QPoint(205, 125)
+    QTest.mouseDClick(canvas, Qt.MouseButton.LeftButton, pos=pos)
+    assert (cam.project(0, 0) - (cam.center * 2 - QPointF(pos))).manhattanLength() < 1e-8
+    for _ in range(3):
+        _drag(canvas, Qt.MouseButton.LeftButton, 0, 150)
+    assert cam.tilt > math.pi / 2 and cam.z_axis.y() > 0
+
+
 def test_fit_and_orbit_use_only_route_or_explicit_pivot(canvas):
     """全航线与旋转都不能把点云、仿真标记和飞机纳入包围盒。"""
     route = (Waypoint(41, -10, 1, 0), Waypoint(43, -10, 5, 1), Waypoint(46, -4, 2, .3))
