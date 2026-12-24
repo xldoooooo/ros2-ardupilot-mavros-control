@@ -30,6 +30,7 @@ from .config import (
 from .event_log import EventLog
 from .models import (
     AvoidanceBackendSnapshot,
+    CalibrationConfig,
     CommandRequest,
     CommandResult,
     FlightMode,
@@ -191,12 +192,16 @@ class _VehicleStateStore:
     """将机载聚合状态转换为线程安全快照，并处理链路新鲜度。"""
 
     _STATUS_STALE_SECONDS = 2.5
+    # 与机载 validate_calibration_task 的校准状态有效期一致。
+    _CALIBRATION_STALE_SECONDS = 3.0
 
     def __init__(self, source_id: str) -> None:
         """创建权威快照及用于链路诊断的有界接收统计。"""
         self._source_id = source_id
         self._lock = threading.RLock()
         self._snapshot = VehicleSnapshot()
+        self._calibration: CalibrationConfig | None = None
+        self._calibration_time = 0.0
         self._last_status_time = 0.0
         self._status_count = 0
         self._endpoint_conflict = False
@@ -347,11 +352,18 @@ class _VehicleStateStore:
         )
         return translation + rotation
 
+    def update_calibration(self, config: CalibrationConfig | None) -> None:
+        """允许无效或冲突的状态立即撤销上次配置。"""
+        with self._lock:
+            self._calibration = config
+            self._calibration_time = time.monotonic()
+
     def mark_disconnected(self) -> None:
         """本地仿真清理后立即清除旧机载/飞控连接状态。"""
         with self._lock:
             self._endpoint_conflict = False
             self._snapshot = VehicleSnapshot()
+            self._calibration = None
             self._last_status_time = 0.0
             self._status_count = 0
             self._status_times.clear()
@@ -381,6 +393,8 @@ class _VehicleStateStore:
         with self._lock:
             snapshot = self._snapshot
             last_status_time = self._last_status_time
+            calibration = self._calibration
+            calibration_time = self._calibration_time
             status_times = tuple(self._status_times)
         now = time.monotonic()
         status_age = max(0.0, now - last_status_time) if last_status_time else 0.0
@@ -398,6 +412,9 @@ class _VehicleStateStore:
             snapshot,
             status_rate_hz=status_rate,
             status_age_seconds=status_age,
+            calibration_config=(
+                calibration if now - calibration_time <= self._CALIBRATION_STALE_SECONDS else None
+            ),
         )
         if snapshot.onboard_available and status_age > self._STATUS_STALE_SECONDS:
             return replace(
@@ -1265,6 +1282,8 @@ class GroundStationRosController:
                 ),
             )
             rosout_subscription = None
+            if self._active_domain_id == HARDWARE_DOMAIN_ID:
+                self._subscribe_calibration_config(node, status_qos)
 
             ros_entities = {
                 "node": node,
@@ -1362,6 +1381,33 @@ class GroundStationRosController:
                         context.shutdown()
                 except Exception:
                     pass
+
+    def _subscribe_calibration_config(self, node, qos) -> None:
+        """只读实时配置，点击起飞时不等待服务，也不读写飞机文件。"""
+        topic = "/correction_service/status"
+        try:
+            from correction_interfaces.msg import CorrectionStatus
+            from correction_service import INTERFACE_VERSION as correction_version
+
+            required = {"interface_version", "service_available", "service_instance_id",
+                        "config_fingerprint", "window_size", "configured_tag_ids", "tag_search_protocol"}
+            if not required.issubset(CorrectionStatus.get_fields_and_field_types()):
+                raise ValueError("本地校准状态接口缺少必要字段")
+
+            def observe(status: CorrectionStatus) -> None:
+                config = None
+                if (status.interface_version == correction_version and status.service_available
+                        and status.service_instance_id and status.config_fingerprint
+                        and status.window_size > 0 and node.count_publishers(topic) == 1):
+                    config = CalibrationConfig(
+                        frozenset(status.configured_tag_ids), status.window_size,
+                        status.tag_search_protocol,
+                    )
+                self._state.update_calibration(config)
+
+            node.create_subscription(CorrectionStatus, topic, observe, qos)
+        except Exception as exc:
+            self._events.warn("waypoints", f"起飞提示无法核对机载 Tag 配置：{exc}")
 
     def _create_avoidance_backend_entities(self, node: object, rclpy: object) -> dict:
         """创建标准消息可选接入点；任何缺失都不阻止原 ROS 客户端启动。"""

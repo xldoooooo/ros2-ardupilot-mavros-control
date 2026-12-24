@@ -93,6 +93,7 @@ from .raw_frame_panel import RawFramePanel, UpstreamStatusLabel
 from .route_workspace import RouteWorkspace
 from .state import UiAvailability, derive_availability, takeoff_voltage_reason
 from .upstream_panel import UpstreamCommunicationPanel
+from .waypoint_preflight import warn_waypoint_errors
 from .tag_search import SEARCH_PHASES, SEARCH_WARNING, search_tone
 from .waypoint_panel import WaypointPanel
 from .widgets import (
@@ -2133,6 +2134,8 @@ class GroundStationWindow(QMainWindow):
         """复用起飞入口；实机人工确认，上位机倒计时后执行。"""
         if not self._takeoff_preflight_allowed():
             return None
+        if not upstream:
+            warn_waypoint_errors(self)
         altitude = self.operations.takeoff_altitude()
         strategy = self.waypoints.selected_strategy()
         snapshot = self._ros.snapshot()

@@ -118,6 +118,15 @@ class AvoidanceBackendSnapshot:
 
 
 @dataclass(frozen=True)
+class CalibrationConfig:
+    """本次实机会话中校准服务发布的只读配置。"""
+
+    tag_ids: frozenset[int]
+    window_size: int
+    search_protocol: int
+
+
+@dataclass(frozen=True)
 class VehicleSnapshot:
     """来自机载聚合状态接口的飞行器、租约和控制诊断快照。"""
 
@@ -212,6 +221,7 @@ class VehicleSnapshot:
     control_rate_hz: float = 0.0
     max_jitter_ms: float = 0.0
     deadline_miss_count: int = 0
+    calibration_config: CalibrationConfig | None = None
 
     def tag_search_error(self) -> str:
         """只有主动请求额外移动的校准任务需要检查此能力。"""
