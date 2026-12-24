@@ -163,20 +163,11 @@ def test_compact_status_menu_shadow_and_external_entries_are_present() -> None:
     window, _ros = _window(_operational_snapshot(armed=False))
     try:
         assert window.findChild(type(window.connection_label), "windowTitle") is None
-        assert [action.text() for action in window.menuBar().actions()] == [
-            "设置",
-            "帮助",
-        ]
-        assert [action.text() for action in window.settings_menu.actions()[:2]] == [
-            "显示实时日志",
-            "恢复默认布局",
-        ]
-        window.settings_menu.popup(window.mapToGlobal(QPoint(30, 40)))
-        _application().processEvents()
+        assert not window.menuBar().actions()
         assert window.login_autostart_checkbox.isVisible()
         assert window.auto_connect_checkbox.isVisible()
         assert window.reboot_fcu_button.isVisible()
-        window.settings_menu.hide()
+        assert not window.reboot_fcu_button.isEnabled()
         assert window.upstream_panel_button.isVisible()
         assert window.upstream_panel_button.text() == "上位机通讯"
         assert window.camera_panel_button.isVisible()
@@ -727,8 +718,7 @@ def test_module_buttons_follow_snapshots_without_changing_flight_controls() -> N
         buttons = window._module_buttons
         assert all(button.tone == "good" for button in buttons)
         assert window.operations.takeoff_button.isEnabled()
-        menu = window.menuBar()
-        assert menu.actionGeometry(menu.actions()[-1]).right() < window.window_controls.x()
+        assert window.nav_left.geometry().right() < window.window_controls.x()
         positions = [button.geometry() for button in buttons]
         upstream = replace(upstream, connected=False, connection_failures=2, media_error="存储异常")
         video = replace(video, running=False, state="stopped")

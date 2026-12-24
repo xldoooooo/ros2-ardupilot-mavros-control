@@ -870,6 +870,8 @@ def test_reboot_fcu_confirmation_and_ground_gates() -> None:
         for changes in (
             {"armed": True},
             {"on_ground": False},
+            {"calibration_active": True},
+            {"waypoint_count": 3},
             {"reboot_in_progress": True},
             {"connected": False},
             {"controller_active": True},
@@ -883,6 +885,13 @@ def test_reboot_fcu_confirmation_and_ground_gates() -> None:
         window._refresh()
         assert not window.reboot_fcu_button.isEnabled()
         window._connection_mode = "hardware"
+
+        window._waypoint_running = True
+        window._refresh()
+        assert not window.reboot_fcu_button.isEnabled()
+        window._waypoint_running = False
+        window._refresh()
+        assert window.reboot_fcu_button.isEnabled()
 
         def change_state(*args, **kwargs):
             ros.current_snapshot = replace(snapshot, armed=True)

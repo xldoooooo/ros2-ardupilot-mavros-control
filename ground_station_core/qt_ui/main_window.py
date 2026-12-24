@@ -31,6 +31,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
@@ -40,7 +41,6 @@ from PySide6.QtWidgets import (
     QTextEdit,
     QVBoxLayout,
     QWidget,
-    QWidgetAction,
 )
 
 from ..config import (
@@ -407,12 +407,19 @@ class GroundStationWindow(QMainWindow):
         super().resizeEvent(event)
         self._sync_window_chrome()
         if hasattr(self, "_shortcuts"):
-            # 窄窗优先保留环境标识和完整菜单。
-            compact = event.size().width() < 960
+            # 窄窗缩短页签，保留环境标识和维护入口。
+            compact = event.size().width() < 1060
             if self.station_identity.title.isHidden() != compact:
                 self.station_identity.title.setHidden(compact)
-                self.menuBar().setStyleSheet("QMenuBar::item { padding: 5px 3px; }" if compact else "")
-                self.menuBar().setCornerWidget(self.station_identity, Qt.Corner.TopLeftCorner)
+                self.station_identity.layout().activate()
+                self.nav_left.layout().setSpacing(3 if compact else 8)
+                self.nav_left.setStyleSheet("QCheckBox, QPushButton { font-size: 12px; }" if compact else "")
+                self.nav_left.layout().activate()
+                for button, short in zip(self._page_buttons.values(), ("飞行", "通讯", "相机", "文件", "校准")):
+                    button.setText(short if compact else button.accessibleName())
+                self.window_controls.layout().setSpacing(1 if compact else 3)
+                self.menuBar().setCornerWidget(self.nav_left, Qt.Corner.TopLeftCorner)
+                self.menuBar().setCornerWidget(self.window_controls, Qt.Corner.TopRightCorner)
             self._sync_shortcut_focus(None, QApplication.focusWidget())
             self._size_log()
 
@@ -627,7 +634,7 @@ class GroundStationWindow(QMainWindow):
             bar.setValue(bar.maximum())
 
     def _build_menu_bar(self) -> None:
-        """构建设置/帮助菜单与右上角窗口控制条。"""
+        """构建环境、启动偏好、维护和页面导航条。"""
         menu_bar = self.menuBar()
         menu_bar.setNativeMenuBar(False)
         menu_bar.setProperty("environment", "none")
@@ -635,25 +642,24 @@ class GroundStationWindow(QMainWindow):
         menu_bar.installEventFilter(self)
         self._drag_menu_bar = menu_bar
         self.station_identity = StationIdentity(self.connection_label)
-        menu_bar.setCornerWidget(self.station_identity, Qt.Corner.TopLeftCorner)
-
-        self.settings_menu = menu_bar.addMenu("设置")
+        self.nav_left = QWidget()
+        self.nav_left.setObjectName("navLeft")
+        left = QHBoxLayout(self.nav_left)
+        left.setContentsMargins(0, 0, 0, 0)
+        left.setSpacing(8)
+        left.addWidget(self.station_identity)
+        # 低频操作保留在顶栏空白处的右键菜单，不占用导航宽度。
+        context = QMenu(menu_bar)
+        menu_bar.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        menu_bar.customContextMenuRequested.connect(lambda pos: context.popup(menu_bar.mapToGlobal(pos)))
         self.show_log_action = QAction("显示实时日志", self)
         self.show_log_action.setCheckable(True)
         self.show_log_action.setChecked(True)
         self.show_log_action.toggled.connect(self._set_log_visible)
-        self.settings_menu.addAction(self.show_log_action)
-        reset_layout_action = QAction("恢复默认布局", self)
-        reset_layout_action.triggered.connect(self._reset_layout)
-        self.settings_menu.addAction(reset_layout_action)
-
-        help_menu = menu_bar.addMenu("帮助")
-        shortcut_action = QAction("键盘控制说明", self)
-        shortcut_action.triggered.connect(self._show_shortcut_help)
-        help_menu.addAction(shortcut_action)
-        about_action = QAction("关于地面站", self)
-        about_action.triggered.connect(self._show_about)
-        help_menu.addAction(about_action)
+        context.addAction(self.show_log_action)
+        context.addAction("恢复默认布局", self._reset_layout)
+        context.addAction("键盘控制说明", self._show_shortcut_help)
+        context.addAction("关于地面站", self._show_about)
 
         controls = QWidget()
         controls.setObjectName("windowControlStrip")
@@ -669,7 +675,7 @@ class GroundStationWindow(QMainWindow):
         self.login_autostart_checkbox.setChecked(autostart_path().is_file())
         self.login_autostart_checkbox.toggled.connect(self._set_login_autostart)
 
-        self.auto_connect_checkbox = QCheckBox("自动连接飞机")
+        self.auto_connect_checkbox = QCheckBox("自动连接")
         self.auto_connect_checkbox.setObjectName("autoConnectAircraftCheckbox")
         self.auto_connect_checkbox.setToolTip(
             "启动及运行期间自动连接实机，使用原点齿轮中的坐标申请控制租约、配置消息频率和原点；"
@@ -680,12 +686,17 @@ class GroundStationWindow(QMainWindow):
         )
         self.auto_connect_checkbox.toggled.connect(self._set_auto_connect_hardware)
         self.operations.origin_changed.connect(self._save_startup_preferences)
-        self.settings_menu.addSeparator()
-        for pref in (self.login_autostart_checkbox, self.auto_connect_checkbox):
-            pref.setContentsMargins(12, 6, 12, 6)
-            action = QWidgetAction(self.settings_menu)
-            action.setDefaultWidget(pref)
-            self.settings_menu.addAction(action)
+        left.addWidget(self.login_autostart_checkbox)
+        left.addWidget(self.auto_connect_checkbox)
+        self.reboot_fcu_button = QPushButton("重启飞控")
+        self.reboot_fcu_button.setProperty("role", "danger")
+        self.reboot_fcu_button.setProperty("compact", True)
+        self.reboot_fcu_button.setToolTip("仅实机已落地、未解锁、待机且无任务时允许重启，需再次确认")
+        self.reboot_fcu_button.setEnabled(False)
+        self.reboot_fcu_button.clicked.connect(self._reboot_fcu)
+        left.addWidget(self.reboot_fcu_button)
+        menu_bar.setCornerWidget(self.nav_left, Qt.Corner.TopLeftCorner)
+
         self._page_buttons = {}
         for key, label, tooltip, callback in (
             ("flight", "飞行控制", "返回航点、飞行预览与手动操纵", self._show_flight),
@@ -695,6 +706,7 @@ class GroundStationWindow(QMainWindow):
             ("correction", "标记校准", "标记配置、滑窗校准与定位诊断", self._open_correction_panel),
         ):
             button = QPushButton(label) if key == "flight" else ModuleButton(label)
+            button.setAccessibleName(label)
             button.setObjectName("fileManagerButton" if key == "files" else f"{key}PanelButton")
             button.setProperty("compact", True)
             button.setCheckable(True)
@@ -712,14 +724,6 @@ class GroundStationWindow(QMainWindow):
         self.camera_panel_button = self._page_buttons["camera"]
         self.file_manager_button = self._page_buttons["files"]
         self.correction_panel_button = self._page_buttons["correction"]
-        self.reboot_fcu_button = QPushButton("重启机载飞控")
-        self.reboot_fcu_button.setProperty("role", "danger")
-        self.reboot_fcu_button.setProperty("compact", True)
-        self.reboot_fcu_button.clicked.connect(self._reboot_fcu)
-        self.settings_menu.addSeparator()
-        maintenance = QWidgetAction(self.settings_menu)
-        maintenance.setDefaultWidget(self.reboot_fcu_button)
-        self.settings_menu.addAction(maintenance)
         self.exit_button = QPushButton("退出")
         self.exit_button.setObjectName("exitButton")
         self.exit_button.setProperty("role", "danger")
@@ -2121,10 +2125,20 @@ class GroundStationWindow(QMainWindow):
                 )
             self._last_navigation_notice = notice
 
+    def _can_reboot_fcu(self, snapshot: VehicleSnapshot, availability: UiAvailability) -> bool:
+        """仅对实机维护入口追加任务互锁，不改变导航切换等共用条件。"""
+        return (
+            availability.reboot_fcu and not self._pending_commands
+            and not snapshot.calibration_active and not snapshot.waypoint_count
+            and self._waypoint_confirmation is None and self._upstream_countdown is None
+            and not self._hardware_maintenance_active
+        )
+
     def _reboot_fcu(self) -> None:
         """默认取消的危险操作确认；确认期间状态变化必须重新门控。"""
-        self._refresh()
-        if not self._availability.reboot_fcu or self._pending_commands:
+        snapshot = self._ros.snapshot()
+        if not self._can_reboot_fcu(snapshot, self._flight_availability(snapshot)):
+            self._refresh()
             return
         if not self._confirm_action(
             "重启机载飞控",
@@ -2133,8 +2147,9 @@ class GroundStationWindow(QMainWindow):
             critical=True,
         ):
             return
-        self._refresh()
-        if not self._availability.reboot_fcu or self._pending_commands:
+        snapshot = self._ros.snapshot()
+        if not self._can_reboot_fcu(snapshot, self._flight_availability(snapshot)):
+            self._refresh()
             return
         self._pending_commands.add("reboot_fcu")
         self.activity_banner.set_message(
@@ -2759,6 +2774,7 @@ class GroundStationWindow(QMainWindow):
         )
         self._availability = self._flight_availability(snapshot)
         self._check_waypoint_confirmation(snapshot, self._availability)
+        self.reboot_fcu_button.setEnabled(self._can_reboot_fcu(snapshot, self._availability))
         route_locked = self._inspection_active() or self._waypoint_confirmation is not None
         if route_locked:
             # 仅锁定编辑和手动提交，组合序列仍使用原有 waypoint_send 判据。
@@ -2784,9 +2800,6 @@ class GroundStationWindow(QMainWindow):
                 closing=self._shutting_down,
                 communication_running=self._communication_busy,
                 communication_cancel_pending=self._communication_cancel_pending,
-            )
-            self.reboot_fcu_button.setEnabled(
-                self._availability.reboot_fcu and not self._pending_commands
             )
             self.exit_button.setEnabled(not self._shutting_down)
             self.waypoints.apply_availability(self._availability, inspection_locked=route_locked)
@@ -3220,7 +3233,7 @@ class GroundStationWindow(QMainWindow):
             label = "清理中"
         if set_text_if_changed(self.connection_label, label):
             # QMenuBar 缓存角部尺寸，文字变化时重新分配菜单空间。
-            self.menuBar().setCornerWidget(self.station_identity, Qt.Corner.TopLeftCorner)
+            self.menuBar().setCornerWidget(self.nav_left, Qt.Corner.TopLeftCorner)
         if self.connection_label.property("environment") != self._connection_mode:
             self._apply_environment_theme(self._connection_mode)
 
