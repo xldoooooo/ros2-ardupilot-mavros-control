@@ -115,6 +115,62 @@ def test_output_jerk_parameter_defaults(avoidance_node):
     assert [value.bool_value for value in values[2:]] == [False, False, False, True, False, False]
 
 
+def test_dob_survives_motion_hover_and_waypoint_cancel_until_control_stops(avoidance_node):
+    """With zero vertical PD demand, the issued Z acceleration measures retained compensation."""
+    from guided_interfaces.msg import ControlStatus, MotionIntent
+    from guided_interfaces.srv import AcquireControl, FlightCommand
+
+    h = avoidance_node
+    hover = FlightCommand.Request.COMMAND_HOVER
+    h.height = .8
+    h.until(lambda: h.status[-1].position.z == h.height)
+    assert h.command(hover).accepted
+    # A sustained measured height error builds a nonzero estimate at zero velocity.
+    pd = 2.236**2 * (h.height - 1.)
+    h.height = 1.
+    h.until(lambda: h.attitudes and _issued_acceleration(h.attitudes[-1])[2] < pd - .1)
+    h.sequence += 1
+    motion = MotionIntent(source_id="avoidance-test", sequence=h.sequence, ttl_ms=3000)
+    motion.header.stamp = h.node.get_clock().now().to_msg()
+    motion.yaw_rate_delta = .1
+    h.motion.publish(motion)
+    h.until(lambda: h.status[-1].control_mode == ControlStatus.MODE_MOTION)
+    h.spin(.1)
+    compensation = _issued_acceleration(h.attitudes[-1])[2]
+    assert compensation < -.1
+
+    # These references all have the measured height. Only horizontal motion changes.
+    assert h.command(hover).accepted
+    h.until(lambda: h.status[-1].control_mode == ControlStatus.MODE_HOVER)
+    assert _issued_acceleration(h.attitudes[-1])[2] == pytest.approx(compensation, abs=1e-5)
+    assert h.execute(strategy=0).accepted
+    h.until(lambda: h.status[-1].control_mode == ControlStatus.MODE_WAYPOINT)
+    assert _issued_acceleration(h.attitudes[-1])[2] == pytest.approx(compensation, abs=1e-5)
+    assert h.command(FlightCommand.Request.COMMAND_CANCEL).accepted
+    h.until(lambda: h.status[-1].control_mode == ControlStatus.MODE_HOVER)
+    assert _issued_acceleration(h.attitudes[-1])[2] == pytest.approx(compensation, abs=1e-5)
+
+    h.leased = False
+    release = h.request(AcquireControl)
+    release.lease_duration_ms, release.release = 3000, True
+    assert h.call(h.lease, release).granted
+    h.until(lambda: h.status[-1].control_mode == ControlStatus.MODE_FAILSAFE_HOLD)
+    assert _issued_acceleration(h.attitudes[-1])[2] == pytest.approx(compensation, abs=1e-5)
+    lease = h.request(AcquireControl)
+    lease.lease_duration_ms = 3000
+    assert h.call(h.lease, lease).granted
+    h.leased = True
+
+    h.state.mode = "LOITER"
+    h.until(lambda: h.status[-1].control_mode == ControlStatus.MODE_IDLE)
+    h.state.mode = "GUIDED"
+    h.until(lambda: h.status[-1].autopilot_mode == "GUIDED")
+    assert h.command(hover).accepted
+    h.until(lambda: h.status[-1].control_mode == ControlStatus.MODE_HOVER)
+    h.spin(.1)
+    assert _issued_acceleration(h.attitudes[-1])[2] == pytest.approx(0., abs=1e-5)
+
+
 @pytest.mark.parametrize("avoidance_node,mode,override", [
     pytest.param(_jerk_test_parameters(mode, override), mode, override,
                  id=f"{mode}-{'override' if override else 'default'}")

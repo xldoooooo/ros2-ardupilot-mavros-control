@@ -302,8 +302,8 @@ private:
     std::uint8_t strategy, std::uint8_t line_protocol, std::uint8_t generator,
     std::uint8_t tracking, std::string & reason) const;
   void publish_avoidance_path();
-  /** Select gains and optionally retain learned disturbance during autonomous planner entry. */
-  void activate_tracking_controller(TrackingControllerType type, bool preserve_observer = false);
+  /** Select gains before changing mode so continuous attitude control retains the observer. */
+  void activate_tracking_controller(TrackingControllerType type);
   void reset_waypoint_reference_state();
   bool waypoint_configuration_change_locked(
     std::uint8_t flight_strategy,

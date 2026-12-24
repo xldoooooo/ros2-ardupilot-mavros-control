@@ -60,6 +60,14 @@ const std::array<std::pair<std::uint32_t, float>, 6> kMessageIntervals{{
   {245U, 2.0F},    // EXTENDED_SYS_STATE
 }};
 
+/** Only these modes issue PD+DOB setpoints. Native takeoff also sets controller_engaged_. */
+bool uses_attitude_control(const std::uint8_t mode)
+{
+  using Status = guided_interfaces::msg::ControlStatus;
+  return mode == Status::MODE_MOTION || mode == Status::MODE_HOVER ||
+         mode == Status::MODE_WAYPOINT || mode == Status::MODE_FAILSAFE_HOLD;
+}
+
 bool finite_waypoint(const guided_interfaces::msg::Waypoint & waypoint)
 {
   return std::isfinite(waypoint.position.x) && std::isfinite(waypoint.position.y) &&
@@ -1415,8 +1423,7 @@ void OnboardControlNode::start_waypoint_task(
       reference_.acceleration.setZero();
       reference_.yaw = yaw_;
       target_yaw_rate_ = 0.0;
-      // Every waypoint strategy needs the compensation learned during the preceding hover.
-      activate_tracking_controller(active_tracking_controller_, true);
+      activate_tracking_controller(active_tracking_controller_);
       control_mode_ = guided_interfaces::msg::ControlStatus::MODE_HOVER;
       waypoint_start_pending_ = true;
       update_waypoint_start(SteadyClock::now());
@@ -1481,8 +1488,7 @@ void OnboardControlNode::activate_waypoint_execution(const CommandIdentity & com
   reference_.acceleration.setZero();
   reference_.yaw = yaw_;
   target_yaw_rate_ = 0.0;
-  // Do not clear the same compensation again after the waypoint start-speed gate.
-  activate_tracking_controller(active_tracking_controller_, true);
+  activate_tracking_controller(active_tracking_controller_);
   if (waypoint_flight_strategy_ == kLineFollow) {
     line_active_ = true;
     line_last_frame_ = SteadyClock::now();
@@ -1540,13 +1546,14 @@ void OnboardControlNode::enter_hover(
   set_status_message(reason, log_level);
 }
 
-/** Optionally preserve the observer while switching the controller gain profile. */
-void OnboardControlNode::activate_tracking_controller(
-  const TrackingControllerType type, const bool preserve_observer)
+/** Retain learned compensation when switching between modes that issue attitude setpoints. */
+void OnboardControlNode::activate_tracking_controller(const TrackingControllerType type)
 {
   const ControllerParameters & profile =
     type == TrackingControllerType::kTrajectoryPdDob ?
     trajectory_controller_parameters_ : controller_parameters_;
+  // Read the outgoing mode. Invalid telemetry cannot be used to rebase the observer.
+  const bool preserve_observer = uses_attitude_control(control_mode_) && velocity_valid_;
   if (!controller_.set_gain_profile(profile, preserve_observer ? &vehicle_.velocity : nullptr)) {
     throw std::runtime_error("无法激活非法 PD+DOB 增益配置");
   }
@@ -2234,11 +2241,7 @@ void OnboardControlNode::control_tick()
 
   const auto reference_finished = SteadyClock::now();
   record_slow_operation("control_reference", reference_started, reference_finished);
-  if (control_mode_ == guided_interfaces::msg::ControlStatus::MODE_MOTION ||
-    control_mode_ == guided_interfaces::msg::ControlStatus::MODE_HOVER ||
-    control_mode_ == guided_interfaces::msg::ControlStatus::MODE_WAYPOINT ||
-    control_mode_ == guided_interfaces::msg::ControlStatus::MODE_FAILSAFE_HOLD)
-  {
+  if (uses_attitude_control(control_mode_)) {
     publish_attitude_setpoint(dt_seconds, lock);
   }
   const auto finished = SteadyClock::now();
@@ -2411,11 +2414,7 @@ void OnboardControlNode::enforce_safety(const SteadyTime & now)
     return;
   }
 
-  const bool raw_control_mode =
-    control_mode_ == guided_interfaces::msg::ControlStatus::MODE_MOTION ||
-    control_mode_ == guided_interfaces::msg::ControlStatus::MODE_HOVER ||
-    control_mode_ == guided_interfaces::msg::ControlStatus::MODE_WAYPOINT ||
-    control_mode_ == guided_interfaces::msg::ControlStatus::MODE_FAILSAFE_HOLD;
+  const bool raw_control_mode = uses_attitude_control(control_mode_);
 
   if (setpoint_conflict_ && raw_control_mode) {
     trigger_failsafe_land("检测到多个姿态 setpoint 发布者");
