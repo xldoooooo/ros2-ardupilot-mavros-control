@@ -1,0 +1,29 @@
+# Short real SITL calibration. Drive a real sensor outage without changing flight commands.
+defaults: {mode: sitl, scene: fuyang, camera: refresh, seed: 42}
+cases:
+  # From camera acquisition the existing startup deadline is 12 s. Cover both sides.
+  - name: shutter
+    experiment:
+      correction: multi
+      disturbances:
+        - {waypoint: 1, action: camera_stop, duration_s: 9}
+    check: {actions: [camera_stop], fresh_recovery: [true], waypoints: 10, jobs: 3, matched: 3, applied: 3, fused: 3, released: 3, landed: true}
+  - name: startup-timeout
+    experiment:
+      correction: multi
+      disturbances:
+        - {waypoint: 1, action: camera_stop, duration_s: 16}
+    expect: failed
+    reason: 未在时限内收到实际图像
+    check: {actions: [camera_stop], landed: true, jobs: 1, accepted: 0, applied: 0, fused: 0, released: 1}
+  - name: timing
+    experiment:
+      correction: multi
+      video: {clock_offset_s: 0.008, delay_s: 0.025}
+      disturbances:
+        - {at_s: 11, action: odin_freeze, duration_s: 0.04}
+        - {event: submitted, action: hide_tags, duration_s: 0.5}
+    replace:
+      waypoints:
+        - {index: 1, x: -0.10, y: 0, z: 1.25, yaw_deg: 0, tag_id: 0, continue_window: false}
+    check: {actions: [odin_freeze, hide_tags], landed: true, waypoints: 1, jobs: 1, seen: [0], applied: 1, fused: 1, released: 1}

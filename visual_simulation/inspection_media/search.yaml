@@ -1,0 +1,24 @@
+# Physical and configured Tag 2 are 0.50 m beyond the nominal print.
+# Plate 2 and the second arrival point stay put. The aisle is clear to +0.60 m.
+defaults: {mode: sitl, scene: fuyang, camera: refresh, seed: 42}
+cases:
+  - name: capture-before-search
+    require_search: true
+    experiment:
+      inspection: true
+      correction: multi
+      shared_camera: true
+      tag_search: true
+      search_forward_clearance_m: 0.60
+      video: {fps: 15}
+    replace:
+      waypoints:
+        - {index: 1, x: -0.10, y: 0, z: 1.25, yaw_deg: 0, inspection: true, tag_id: 0, continue_window: false, photo_no: "A/001"}
+        - {index: 2, x: 5.25, y: 0, z: 1.25, yaw_deg: 0, inspection: true, tag_id: 2, continue_window: true, photo_no: "B/002"}
+      tags:
+        - {id: 0, x: -0.05, y: 0, size: 0.15}
+        - {id: 2, x: 5.80, y: 0, size: 0.15}
+      configured_tags:
+        - {id: 0, x: -0.05, y: 0, size: 0.15}
+        - {id: 2, x: 5.80, y: 0, size: 0.15}
+    check: {terminal: "08", photos: 2, landed: true, waypoints: 2, jobs: 2, applied: 2, matched: 2, fused: 2, released: 2}

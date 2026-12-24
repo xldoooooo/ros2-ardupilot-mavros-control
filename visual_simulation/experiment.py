@@ -6,11 +6,17 @@ from pathlib import Path
 
 import yaml
 
+from .disturbances import validate as validate_disturbances
+
 # Field reference from the saved refresh installation. This is a constant origin
 # convention in the downstream FCU odometry, not another body-frame lever arm.
 REFRESH_OFFSET = [0.085, -0.0315, 0.060]
 DEFAULTS = {
     "strategy": "straight",
+    "shared_camera": False,
+    "shared_recording": False,
+    "native_planner": False,  # Explicit opt-in. Never substitute simulated CHECK_LINE.
+
     "generator": "trapezoidal_profile",
     "tracker": "trajectory_pd_dob",
     "tag_search": False,
@@ -19,6 +25,7 @@ DEFAULTS = {
     "search_dwell_s": 0.5,
     "line_exit_after_s": 0.0,  # Isolated camera failure experiment. Zero leaves it running.
     "correction": "off",
+    "inspection": False,  # Local protocol + synthetic gimbal, available only with SITL.
     "calibration": None,
     "offset": REFRESH_OFFSET,
     "odin": {
@@ -45,6 +52,7 @@ DEFAULTS = {
     },
     "sample": {"speed_m_s": 1.0, "hold_s": 0.5, "pose": None},
     "fault": None,
+    "disturbances": [],  # One-shot SITL sensor interruptions on the FDM clock.
     "shove": None,
     "metrics": [],
     "baseline_hold_s": 0.0,
@@ -87,11 +95,26 @@ def load_experiment(path=None):
             cfg[name].update(values)
         else:
             cfg[name] = values
+    validate_disturbances(cfg["disturbances"])
     if cfg["correction"] is False:  # Plain YAML 'off' is a boolean.
         cfg["correction"] = "off"
     if cfg["correction"] not in ("off", "single", "multi"):
         raise ValueError("correction 仅支持 off / single / multi")
-    if cfg["strategy"] not in ("straight", "line", "line_no_camera", "hover_on_obstacle"):
+    if not isinstance(cfg["inspection"], bool) or (
+        cfg["inspection"] and (cfg["baseline_hold_s"] or cfg["correction"] != "multi")
+    ):
+        raise ValueError("上位机巡检须开启 multi 校准，不能分段悬停")
+    for flag in ("native_planner", "shared_camera", "shared_recording"):
+        if not isinstance(cfg[flag], bool):
+            raise TypeError(f"{flag} 必须是布尔值")
+    if cfg["shared_recording"] and not cfg["shared_camera"]:
+        raise ValueError("共享录像需要 shared_camera")
+    if cfg["strategy"] == "avoid" and not cfg["native_planner"]:
+        raise ValueError("自主避障需要 native_planner")
+    if cfg["native_planner"] and (cfg["correction"] != "off" or cfg["strategy"] not in
+                                  ("avoid", "hover_on_obstacle")):
+        raise ValueError("原生规划仅用于不校准的避障或遇障悬停实验")
+    if cfg["strategy"] not in ("straight", "line", "line_no_camera", "hover_on_obstacle", "avoid"):
         raise ValueError("未知航点实验策略")
     if cfg["generator"] not in ("step_position", "second_order_filter", "trapezoidal_profile",
                                 "jerk_limited_s_curve"):
@@ -109,6 +132,8 @@ def load_experiment(path=None):
     if cfg["fault"] in ("miss_enroute", "lost_on_stop", "search_cancel", "search_odin",
                          "search_camera", "blocked") and not cfg["tag_search"]:
         raise ValueError("寻码故障注入须启用自动寻码")
+    if cfg["fault"] == "preflight_service" and cfg["correction"] == "off":
+        raise ValueError("飞前校准服务故障需要启用校准")
     if cfg["fault"] == "blocked" and cfg["strategy"] != "hover_on_obstacle":
         raise ValueError("阻挡注入须使用遇障悬停")
     exit_s = cfg["line_exit_after_s"]
@@ -166,6 +191,7 @@ def load_experiment(path=None):
         last_time = change[0]
     if cfg["fault"] not in (
         None,
+        "preflight_service",
         "cancel",
         "restart",
         "session",

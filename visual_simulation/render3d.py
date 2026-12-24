@@ -1,0 +1,327 @@
+"""Optional Qt Quick 3D observer. No control, ROS or sensor publication.
+
+A scene unit is one centimetre, so Qt's built-in 100-unit cube has metre
+dimensions at unit scale. The same conversion applies to FCU-local geometry.
+"""
+
+from __future__ import annotations
+
+from itertools import pairwise
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import cv2
+import numpy as np
+from PySide6.QtCore import QUrl, Signal
+from PySide6.QtGui import QMatrix3x3, QQuaternion, QVector3D
+from PySide6.QtQuick3D import QQuick3DGeometry
+from PySide6.QtQuickWidgets import QQuickWidget
+
+from .camera import camera_transform
+from .ground import Ground, tag_extent
+from .scanner import DEFAULT_BODY
+from .scene import line_paths
+
+# ENU to right-handed Qt (+Y up, -Z forward). Optical cameras look down +Z.
+BASIS = np.array([[1, 0, 0], [0, 0, 1], [0, -1, 0]])
+OPTICAL = np.diag([1, -1, -1])
+CENTIMETRES = 100
+
+
+def position(xyz):
+    """Map a world or body-local point to Qt scene units."""
+    return QVector3D(*(CENTIMETRES * (BASIS @ xyz)))
+
+
+def _quaternion(rotation):
+    return QQuaternion.fromRotationMatrix(QMatrix3x3(rotation.flatten().tolist()))
+
+
+def aircraft(pose):
+    """Rotate the FLU airframe once, including all child optics."""
+    if pose is None:
+        return None
+    rotation, center = camera_transform(pose, np.eye(4))
+    return {"at": position(center), "rotation": _quaternion(BASIS @ rotation @ BASIS.T)}
+
+
+def frustum(width, height, k, mount):
+    """Asymmetric pinhole bounds at depth one, including the pixel-centre shift."""
+    fx, fy = k[0][0], k[1][1]
+    cx, cy = k[0][2] + 0.5, k[1][2] + 0.5
+    mount = np.asarray(mount)
+    return {
+        "at": position(mount[:3, 3]),
+        "rotation": _quaternion(BASIS @ mount[:3, :3] @ OPTICAL),
+        "aspect": width / height,
+        "left": -cx / fx,
+        "right": (width - cx) / fx,
+        "top": cy / fy,
+        "bottom": (cy - height) / fy,
+    }
+
+
+def _gimbal(options):
+    # Default optical right, down, forward in a forward-facing FLU mount.
+    rotation, _ = camera_transform([0.0, 0.0, 0.0, *np.radians(options["rpy_deg"])], np.eye(4))
+    mount = np.eye(4)
+    mount[:3, 3] = options["offset"]
+    mount[:3, :3] = rotation @ [[0, 0, 1], [-1, 0, 0], [0, -1, 0]]
+    focal = float(960 / np.tan(np.radians(options["hfov_deg"]) / 2))
+    return frustum(1920, 1080, [[focal, 0, 959.5], [0, focal, 539.5]], mount)
+
+
+def solid(center, size, color, *, shape="#Cube", lit=True):
+    return {
+        "at": position(center),
+        "scale": QVector3D(size[0], size[2], size[1]),
+        "color": color,
+        "shape": shape,
+        "rotation": QQuaternion(),
+        "lit": lit,
+    }
+
+
+def _beam(a, b, width, color):
+    delta = b - a
+    rotate = QQuaternion.rotationTo(QVector3D(1, 0, 0), delta)
+    return {
+        "at": (a + b) * 0.5,
+        "scale": QVector3D(delta.length() / CENTIMETRES, width, width),
+        "rotation": rotate,
+        "shape": "#Cube",
+        "color": color,
+        "lit": False,
+    }
+
+
+def _frustum_edges(camera, color):
+    """A one-metre-length wire frame for each mounted camera."""
+    origin = camera["at"]
+    corners = []
+    for side, edge in (("left", "top"), ("right", "top"), ("right", "bottom"), ("left", "bottom")):
+        ray = QVector3D(camera[side], camera[edge], -1)
+        end = origin + camera["rotation"].rotatedVector(ray) * CENTIMETRES
+        corners.append(end)
+        yield _beam(origin, end, 0.007, color)
+    for a, b in pairwise(corners + [corners[0]]):
+        yield _beam(a, b, 0.007, color)
+
+
+def _body(down, gimbal):
+    yield solid([0, 0, 0], [0.29, 0.18, 0.11], "#203346")
+    yield solid([0.15, 0, 0.015], [0.05, 0.15, 0.07], "#fc6037", lit=False)
+    for x in (-0.18, 0.18):
+        for y in (-0.18, 0.18):
+            yield _beam(position([0, 0, 0]), position([x, y, 0.04]), 0.032, "#203346")
+            yield solid([x, y, 0.06], [0.23, 0.23, 0.015], "#018a83", shape="#Cylinder")
+    yield from _frustum_edges(down, "#009c67")
+    if gimbal:
+        yield from _frustum_edges(gimbal, "#ef8523")
+
+
+def _envelope(world):
+    """Use the same FCU-local bounding spheres as the independent clearance evaluator."""
+    shape = {**DEFAULT_BODY, **world.get("body", {})}
+    hub = shape["hub_xy_m"]
+    yield solid([0, 0, 0], [2 * shape["body_radius_m"]] * 3, "#ec3551", shape="#Sphere", lit=False)
+    for x in (-hub, hub):
+        for y in (-hub, hub):
+            yield solid([x, y, 0], [2 * shape["rotor_radius_m"]] * 3, "#ec3551", shape="#Sphere", lit=False)
+
+
+def _building(boxes):
+    for box in boxes:
+        for block in _structure(box):
+            block["active"] = box.get("active_s")
+            yield block
+
+
+def _structure(item):
+    """Simplified visual rack details inside the declared collision bounds."""
+    x, y, z = item["center"]
+    w, d, h = item["size"]
+    if item.get("kind") != "rack":
+        block = solid([x, y, z], [w, d, h], "#91a6b9")
+        block["fixed"] = item.get("kind") != "wall"
+        yield block
+        return
+    count = max(1, round(w / 2))
+    pitch = w / count
+    height = h / 4
+    for level in range(4):
+        base = z - h / 2 + height * level
+        yield solid([x, y, base + 0.05 * height], [w, d, 0.1 * height], "#da7435")
+        for i in range(count):
+            center = [x - w / 2 + (i + 0.5) * pitch, y, base + 0.47 * height]
+            color = ("#cbac79", "#a0b8c9", "#577b98", "#d7c2a5")[(i + level) % 4]
+            yield solid(center, [0.88 * pitch, 0.92 * d, 0.69 * height], color)
+    for i in range(count + 1):
+        yield solid([x + (w - 0.04 * pitch) * (i / count - 0.5), y, z], [0.04 * pitch, d, h], "#214969")
+
+
+def _bounds(scene):
+    points = [[p["x"], p["y"]] for key in ("waypoints", "tags") for p in scene[key]]
+    for path in line_paths(scene):
+        points.extend(path)
+    for item in scene.get("world", {}).get("boxes", []):
+        center = np.array(item["center"][:2])
+        size = np.array(item["size"][:2])
+        points.extend((center - size / 2, center + size / 2))
+    if bounds := scene["background"].get("bounds"):
+        points.extend((bounds[:2], bounds[2:]))
+    points = points or [[0, 0]]
+    return np.min(points, axis=0) - 1, np.max(points, axis=0) + 1
+
+
+def _guides(scene):
+    z = scene["ground_z"]
+    origin = position([0.0, 0.0, z + 0.03])
+    for axis, color in zip(np.eye(3), ("#ce4149", "#198556", "#2069ce")):
+        yield _beam(origin, origin + position(axis * 0.7), 0.02, color)
+    points = [[p["x"], p["y"], p["z"]] for p in scene["waypoints"]]
+    for point in points:
+        yield solid(point, [0.14] * 3, "#ffc630", shape="#Sphere", lit=False)
+    for i, j in scene.get("segments", pairwise(range(len(points)))):
+        if points[i] != points[j]:
+            yield _beam(position(points[i]), position(points[j]), 0.027, "#148bd1")
+    for tag in scene["tags"]:
+        x, y = tag["x"], tag["y"]
+        h = tag.get("z", z) + 0.002
+        r = tag_extent(tag) * 0.8
+        corners = [position([x + i * r, y + j * r, h]) for i, j in ((1, 1), (1, -1), (-1, -1), (-1, 1))]
+        for a, b in pairwise(corners + [corners[0]]):
+            yield _beam(a, b, 0.015, "#1ba377")
+
+
+def _textures(scene, lower, upper, folder):
+    """Rasterize the same physical ground layers, oversampling each print locally."""
+    floor = Ground(scene)
+    z = scene["ground_z"]
+    tilt = QQuaternion.fromAxisAndAngle(1, 0, 0, -90)
+
+    def plane(name, image, center, scale, rotation=tilt):
+        path = folder / f"{name}.png"
+        if not cv2.imwrite(str(path), image):
+            raise OSError(f"无法生成三维纹理 {path}")
+        return {
+            "at": position(center),
+            "scale": QVector3D(*scale, 1),
+            "rotation": rotation,
+            "url": QUrl.fromLocalFile(str(path)),
+        }
+
+    size = upper - lower
+    pixels = np.ceil(size * min(100, 4096 / max(size))).astype(int)
+    yield plane("floor", floor.map_image([*lower, *upper], *pixels), [*(0.5 * (lower + upper)), z - 0.0005], size)
+    for i, tag in enumerate(scene["tags"]):
+        center = np.array([tag["x"], tag["y"]])
+        half = tag_extent(tag) * 0.72  # Keep the entire print at any yaw.
+        image = floor.map_image([*(center - half), *(center + half)], 512, 512)
+        yield plane(f"tag-{i}", image, [*center, tag.get("z", z)], [2 * half] * 2)
+    for i, target in enumerate(scene.get("world", {}).get("targets", [])):
+        x, y, h = target["center"]
+        w, d, height = target["size"]
+        board = np.full((240, 280, 3), (70, 226, 252), np.uint8)
+        cv2.rectangle(board, (8, 8), (272, 232), (39, 47, 58), 8)
+        cv2.putText(
+            board, str(target["id"]).zfill(2), (36, 171), cv2.FONT_HERSHEY_DUPLEX, 5, (38, 46, 59), 9, cv2.LINE_AA
+        )
+        yield plane(f"target-{i}", board, [x, y - d / 2 - 0.0005, h], [w, height], QQuaternion())
+
+
+class _Vertices(QQuick3DGeometry):
+    """Pack registered points or trajectory line pairs in a single GPU buffer."""
+
+    def __init__(self, primitive):
+        super().__init__()
+        self.samples = None
+        self.setStride(12)  # XYZ float32.
+        self.setPrimitiveType(primitive)
+        self.addAttribute(self.Attribute.Semantic.PositionSemantic, 0, self.Attribute.ComponentType.F32Type)
+
+    def display(self, points):
+        if self.samples is not points:
+            self.samples = points
+            if points is not None and len(points):
+                xyz = (points @ BASIS.T * CENTIMETRES).astype(np.float32)
+                self.setVertexData(xyz.tobytes())
+                self.setBounds(QVector3D(*xyz.min(axis=0)), QVector3D(*xyz.max(axis=0)))
+                self.update()
+        return self if points is not None and len(points) else None
+
+
+class WorldView(QQuickWidget):
+    """Qt Quick observer sharing its physical scene with the dual-camera benchmark."""
+
+    warning = Signal(str)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.folder = None
+        self.setResizeMode(self.ResizeMode.SizeRootObjectToView)
+        self.setSource(QUrl.fromLocalFile(str(Path(__file__).with_name("workbench") / "World.qml")))
+        if self.status() != self.Status.Ready:
+            raise RuntimeError(" ".join(e.toString() for e in self.errors()))
+        self.root = self.rootObject()
+        self.cloud = _Vertices(QQuick3DGeometry.PrimitiveType.Points)
+        self.trajectory = _Vertices(QQuick3DGeometry.PrimitiveType.Lines)
+        self.root.loadErrorChanged.connect(self._asset_error)
+        self.setToolTip("左键旋转 · 右键平移 · 滚轮缩放 · 双击复位。绿框下视，橙框云台，蓝线航线。")
+
+    def _asset_error(self):
+        message = self.root.property("loadError")
+        if message:
+            self.warning.emit(f"GLB 加载失败，显示简化几何  {message}")
+
+    def set_scene(self, scene, camera, *, fit=True):
+        """Refresh physical surfaces independently from the calibration table."""
+        world = scene.get("world", {})
+        down = frustum(camera["width"], camera["height"], camera["K"], camera["T_fcu_camera"])
+        camera_options = world.get("cameras", {}).get("gimbal")
+        gimbal = _gimbal(camera_options) if camera_options else None
+        lower, upper = _bounds(scene)
+        center = position([*(0.5 * (lower + upper)), scene["ground_z"] + 1.5])
+        folder = TemporaryDirectory(prefix="world-textures-")
+        textures = list(_textures(scene, lower, upper, Path(folder.name)))
+        asset = world.get("asset")
+        if asset and not Path(asset).is_file():
+            self.warning.emit(f"GLB 不存在，显示简化几何  {asset}")
+            asset = None
+        labels = [
+            {"at": position([t["x"], t["y"], t.get("z", scene["ground_z"])]), "text": f"Tag {t['id']}"}
+            for t in scene["tags"]
+        ]
+        data = {
+            "labels": labels,
+            "building": list(_building(world.get("boxes", []))),
+            "guides": list(_guides(scene)),
+            "targets": [solid(i["center"], i["size"], "#ffc037") for i in world.get("targets", [])],
+            "origin": position(world.get("origin", [0, 0, 0])),
+            "asset": QUrl.fromLocalFile(asset) if asset else "",
+            "focus": center,
+            "range": float(max(4, max(upper - lower) * 0.88) * CENTIMETRES),
+            "body": list(_body(down, gimbal)),
+            "envelope": list(_envelope(world)) if "lidar" in world else [],
+            "textures": textures,
+            "down": down,
+            "gimbal": gimbal,
+        }
+        self.root.setProperty("scene", data)
+        self.folder = folder
+        if fit:
+            self.root.resetView()
+
+    def set_view(self, mode):
+        self.root.setProperty("mode", mode)
+
+    def planning(self, t, xyz, lines):
+        self.root.setProperty("cursorTime", t)
+        self.root.setProperty("cloud", self.cloud.display(xyz))
+        self.root.setProperty("trajectory", self.trajectory.display(lines))
+
+    def display(self, pose, preview=None, marks=()):
+        """Accept observer poses only. Missing samples hide the aircraft."""
+        self.root.setProperty("vehicle", aircraft(pose))
+        self.root.setProperty("preview", aircraft(preview))
+        self.root.setProperty("marks", list(marks))

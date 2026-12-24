@@ -91,7 +91,11 @@ class Observer(Node):
 
             self.create_subscription(TagObservation, "/correction_service/tag_observation",
                                      self._preview, qos_profile_sensor_data)
-        if experiment["strategy"] == "hover_on_obstacle":
+        if experiment["native_planner"]:
+            from .lidar import Lidar
+
+            self.lidar = Lidar(self, rec)
+        elif experiment["strategy"] == "hover_on_obstacle":
             from guided_interfaces.msg import AvoidanceRequest, AvoidanceResult
 
             self.channel = self.create_publisher(AvoidanceResult, "/onboard_control/avoidance_result", 1)
@@ -241,6 +245,7 @@ class Observer(Node):
             stamp_ns=_stamp(m),
             arrival_ns=time.time_ns(),
             armed=m.armed,
+            on_ground=m.on_ground,
             mode=m.control_mode_label,
             autopilot=m.autopilot_mode,
             detail=m.status_message,

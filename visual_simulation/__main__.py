@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import csv
+import fcntl
+import itertools
 import json
 import sys
+from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -20,17 +24,22 @@ LOCAL = ROOT / "visual_simulation/local"
 
 def run_experiment(mode, scene, camera, experiment, output, seed, *, flight=None, source=None):
     """Run the selected source and recompute metrics from exactly the stored observations."""
-    from .camera import load_camera
+    from .camera import load_camera, scene_camera
 
     opts = load_experiment(experiment)
-    physical = load_camera(camera)
-    assumed = load_camera(opts["calibration"] or physical)
+    scene = load_scene(scene)
+    if mode != "sitl" and any(opts[key] for key in ("inspection", "shared_camera", "native_planner", "disturbances")):
+        raise ValueError("巡检媒体、共享采集、原生规划和事件扰动必须使用隔离 SITL")
+    if opts["native_planner"] and "lidar" not in scene.get("world", {}):
+        raise ValueError("原生规划需要 world.lidar 扫描配置")
+    physical = scene_camera(scene, camera)
+    assumed = load_camera(opts["calibration"] or camera)
     if any(physical[k] != assumed[k] for k in ("width", "height")):
         raise ValueError("实际与算法标定分辨率应相同。请为对应图像尺寸设置算法标定。")
     folder = Path(output).expanduser().resolve()
     spec = {
         "path": str(folder),
-        "scene": load_scene(scene),
+        "scene": scene,
         "camera": physical,
         "calibration": assumed,
         "experiment": opts,
@@ -125,6 +134,29 @@ def _from_log(opt, experiment):
     return 0 if done else 1
 
 
+def _missing_evidence(folder, summary):
+    """Check the actual files referenced by the timeline without loading all poses into RAM."""
+    counts = {"frames": summary["camera"]["frames"], "scans": summary.get("scan_count")}
+    timeline = folder / "timeline.jsonl"
+    try:
+        with timeline.open("rb") as stream:
+            for line in stream:
+                if not line.endswith(b"\n"):
+                    return ["timeline.jsonl 末行不完整"]
+                if not line.startswith((b'{"stream":"frames",', b'{"stream":"scans",')):
+                    continue
+                item = json.loads(line)
+                name = item["stream"]
+                path = Path(item["path"])
+                if path.parent != Path(name) or not (folder / path).stat().st_size:
+                    return [f"记录文件无效 · {path}"]
+                if counts[name] is not None:
+                    counts[name] -= 1
+    except (KeyError, ValueError, OSError, TypeError) as exc:
+        return [str(exc)]
+    return [f"{name} 与指标数量不一致" for name, count in counts.items() if count]
+
+
 def _case_result(case, folder, code):
     """Check the terminal status and any requested protocol evidence separately."""
     manifest, metrics = folder / "manifest.json", folder / "metrics.json"
@@ -137,6 +169,7 @@ def _case_result(case, folder, code):
     if reasons:
         ok = ok and any(reason in (actual.get("error") or "") for reason in reasons)
     evidence = {}
+    missing = [p.name for p in (manifest, metrics) if not p.is_file()]
     if metrics.is_file():
         summary = json.loads(metrics.read_text())
         ok = ok and summary["status"] == actual.get("status")
@@ -155,19 +188,121 @@ def _case_result(case, folder, code):
                 "fused": sum(j["times"]["fused"] is not None for j in jobs),
                 "released": sum(j["camera_released"] is True for j in jobs),
             }
+            if media := actual.get("inspection"):
+                evidence.update(
+                    terminal=media.get("terminal"),
+                    photos=media.get("photos"),
+                    recording_frames=media.get("frames"),
+                    media_drops=media.get("dropped"),
+                )
+                try:
+                    from .inspection_media.__main__ import verify
+
+                    check = verify(
+                        folder, media["terminal"], require_search=case.get("require_search", False)
+                    )
+                    evidence["command_id"] = check["command_id"]
+                    evidence["video_hz"] = check.get("effective_hz")
+                except (ImportError, OSError, TypeError, ValueError, KeyError, RuntimeError) as exc:
+                    missing.append(f"媒体复核失败 · {exc}")
+            if gap := summary.get("clearance"):
+                evidence.update(collision=gap["collision"], clearance_m=gap["clearance_m"])
+            evidence["windows"] = [job.get("window") for job in jobs]
+            evidence["planner"] = bool(actual.get("planner") and next((folder / "scans").glob("*.npy"), None))
+            evidence["fresh_recovery"] = [r["fresh"] for r in summary.get("camera_recovery", [])]
+            evidence["landed"] = summary.get("landed")
+            evidence["ever_armed"] = summary.get("ever_armed")
+            evidence["actions"] = summary.get("disturbances", [])
+            if actual.get("status") == "complete" and not actual.get("preflight"):
+                missing.append("飞前自检")
+        if "camera" in summary:
+            missing.extend(_missing_evidence(folder, summary))
     else:
         ok = False
-    mismatch = {k: v for k, v in case.get("check", {}).items() if evidence.get(k) != v}
+    mismatch = {k: v for k, v in case.get("check", {}).items() if k not in evidence or evidence[k] != v}
+    passed = ok and not mismatch and not missing
     return {
         "name": case["name"],
+        "record": folder.name,
+        "seed": actual.get("seed"),
+        "outcome": ("completed" if expected == "complete" else "expected_failure") if passed else "unmet",
         "code": code,
         "expected": expected,
         "status": actual.get("status"),
         "error": actual.get("error"),
         "evidence": evidence,
+        "evidence_complete": not missing,
+        "missing": missing,
         "unmet": mismatch,
-        "passed": ok and not mismatch,
+        "passed": passed,
     }
+
+
+def _expand(plan):
+    """Use explicit Cartesian axes. Never mutate aliases shared between YAML cases."""
+    axes = plan.get("matrix", {})
+    allowed = {"scene", "camera", "seed", "strategy", "fault", "correction", "generator", "tracker"}
+    if (
+        not isinstance(axes, dict)
+        or axes.keys() - allowed
+        or any(not isinstance(v, list) or not v for v in axes.values())
+    ):
+        raise ValueError("matrix 需要非空的场景、镜头、种子或实验参数数组")
+    defaults = plan.get("defaults", {})
+    for original in plan["cases"]:
+        if not isinstance(defaults, dict) or not isinstance(original, dict):
+            raise TypeError("defaults 和每个实验必须是映射")
+        if not original.get("name") or not isinstance(original["name"], str):
+            raise ValueError("无效实验名")
+        # Resolve checks alongside flight inputs so resumed cases use identical criteria.
+        template = {**defaults, **original}
+        if template.get("expect") == "failed":
+            reasons = template.get("reason")
+            if isinstance(reasons, str):
+                reasons = [reasons]
+            if not isinstance(reasons, list) or not reasons or not all(
+                isinstance(r, str) and r.strip() for r in reasons
+            ):
+                raise ValueError(f"{original['name']} 预期失败时需指定非空 reason")
+        for choice in itertools.product(*axes.values()):
+            case = deepcopy(template)
+            changes = dict(zip(axes, choice))
+            if changes:
+                case["name"] += "".join(f"-{key}-{Path(str(value)).stem}" for key, value in changes.items())
+                for key in ("scene", "camera", "seed"):
+                    if key in changes:
+                        case[key] = changes.pop(key)
+                case["overrides"] = changes
+            yield case
+
+
+def _progress(output, rows):
+    """Keep the outcome of expected protections separate from successful missions."""
+    write_json(output / "batch.json", rows)
+    columns = [
+        "name",
+        "record",
+        "seed",
+        "status",
+        "expected",
+        "outcome",
+        "passed",
+        "evidence_complete",
+        "error",
+    ]
+    temp = output / ".results.tmp"
+    with temp.open("w", newline="", encoding="utf-8-sig") as stream:
+        writer = csv.DictWriter(stream, fieldnames=columns, extrasaction="ignore")
+        writer.writeheader()
+        writer.writerows(rows)
+    temp.replace(output / "results.csv")
+    write_json(
+        output / "summary.json",
+        {
+            key: sum(row.get("outcome") == key for row in rows)
+            for key in ("completed", "expected_failure", "unmet")
+        },
+    )
 
 
 def _batch(path, output, resume=False):
@@ -176,10 +311,17 @@ def _batch(path, output, resume=False):
     plan = yaml.safe_load(path.read_text(encoding="utf-8"))
     if not isinstance(plan, dict) or not isinstance(plan.get("cases"), list) or not plan["cases"]:
         raise ValueError("批处理需要非空 cases 列表")
+    cases = list(_expand(plan))
     names = []
-    for case in plan["cases"]:
+    for case in cases:
         name = case.get("name") if isinstance(case, dict) else None
-        if not isinstance(name, str) or not name or name in {".", ".."} or Path(name).name != name:
+        if (
+            not isinstance(name, str)
+            or not name
+            or name.startswith(".")
+            or name in {"batch.json", "plan.json", "results.csv", "summary.json"}
+            or Path(name).name != name
+        ):
             raise ValueError(f"无效实验名 {name}")
         names.append(name)
     if len(set(names)) != len(names):
@@ -188,6 +330,15 @@ def _batch(path, output, resume=False):
         raise ValueError("续跑需用 --output 指定已有 plan.json 的目录")
     output = output or _destination()
     output.mkdir(parents=True, exist_ok=resume)
+    with (output / ".batch.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise RuntimeError("已有进程正在运行该批次") from exc
+        return _cases(path, plan, cases, names, output, resume)
+
+
+def _cases(path, plan, cases, names, output, resume):
     completed = {}
     if resume and (output / "batch.json").is_file():
         completed = {r["name"]: r for r in json.loads((output / "batch.json").read_text())}
@@ -196,17 +347,35 @@ def _batch(path, output, resume=False):
         raise ValueError("原批处理计划与当前配置不一致，请换用空目录")
     write_json(snapshot, plan)
     report = []
-    for case in plan["cases"]:
+    commands = set()
+    for case in cases:
         name = case["name"]
-        if (output / name).exists():
-            prior = completed.get(name, {})
-            actual = _case_result(case, output / name, prior.get("code"))
-            if not prior.get("passed") or not actual["passed"]:
-                raise ValueError(f"保留未完成或不一致记录 {output / name}，请另存后续跑")
+        prior = completed.get(name, {})
+        previous = prior.get("record", name)
+        if Path(previous).name != previous or previous in ("", ".", ".."):
+            raise ValueError("实验记录目录无效")
+        folder = output / previous
+        if prior.get("passed"):
+            actual = _case_result(case, folder, prior.get("code"))
+            if not actual["passed"]:
+                raise ValueError(f"保留未完成或不一致记录 {folder}，请核实已通过的原始证据")
+            if command := actual["evidence"].get("command_id"):
+                if command in commands:
+                    raise ValueError("批次包含重复的 03 UUID")
+                commands.add(command)
             print(f"沿用已核验记录 · {name}", flush=True)
             report.append(actual)
+            completed[name] = actual
             continue
-        values = {**plan.get("defaults", {}), **case}
+        if folder.exists():
+            # Original paths in manifests and logs must remain valid across retries.
+            number = 2
+            while (output / f"{name}.attempt-{number}").exists():
+                number += 1
+            folder = output / f"{name}.attempt-{number}"
+            print(f"保留此前记录，续跑至 {folder.name}", flush=True)
+        values = deepcopy(case)
+        error = None
         for key in ("scene", "camera", "experiment"):
             if isinstance(values.get(key), str) and Path(values[key]).suffix:
                 values[key] = str(path.parent / values[key])
@@ -218,27 +387,35 @@ def _batch(path, output, resume=False):
                 profile = values["experiment"].get("calibration")
                 if isinstance(profile, str) and Path(profile).suffix:
                     values["experiment"]["calibration"] = str((path.parent / profile).resolve())
+            if values.get("overrides"):
+                values["experiment"] = {**load_experiment(values.get("experiment")), **values["overrides"]}
             code = run_experiment(
                 values.get("mode", "sample"),
                 scene,
                 values.get("camera", "refresh"),
                 values.get("experiment"),
-                output / name,
+                folder,
                 values.get("seed", 42),
             )
         except (TypeError, ValueError, OSError, RuntimeError) as exc:
             print(f"{name} · {exc}", file=sys.stderr)
-            code = 1
-        result = _case_result(case, output / name, code)
+            code, error = 1, str(exc)
+        result = _case_result(case, folder, code)
+        if command := result["evidence"].get("command_id"):
+            if command in commands:
+                result.update(passed=False, outcome="unmet", error="不同案例复用同一个 03 UUID")
+            commands.add(command)
+        if error:
+            result["error"] = error
         report.append(result)
         if not result["passed"]:
             print(f"{name} · 未满足计划要求 {result}", file=sys.stderr)
         # A second interrupt during a resumed run must retain later completed cases.
         completed[name] = result
-        write_json(output / "batch.json", [completed[n] for n in names if n in completed])
+        _progress(output, [completed[n] for n in names if n in completed])
         if code == 130:
             return 130
-    write_json(output / "batch.json", report)
+    _progress(output, report)
     return 0 if report and all(r["passed"] for r in report) else 1
 
 
@@ -267,6 +444,13 @@ def main(args=None):
             command.add_argument("--seed", type=int, default=42)
         else:
             command.add_argument("--record", type=Path)
+    station = commands.add_parser("station", help="V5 隔离巡检 · 初始化后待命，手动执行")
+    station.add_argument("--scene", default="fuyang")
+    station.add_argument("--experiment", default="fuyang")
+    station.add_argument("--seed", type=int, default=42)
+    station.add_argument("--output", type=Path, default=LOCAL / "stations")
+    station.add_argument("--watch", action=argparse.BooleanOptionalAction, default=True)
+    commands.add_parser("watch", help="只读观察 V5 会话").add_argument("path", type=Path)
     batch = commands.add_parser("batch")
     batch.add_argument("plan", type=Path)
     batch.add_argument("--output", type=Path)
@@ -301,6 +485,14 @@ def main(args=None):
         return run_experiment(
             opt.mode, opt.scene, opt.camera, experiment, opt.output or _destination(), opt.seed
         )
+    if opt.action == "station":
+        from .station import run
+
+        return run(opt.output, opt.scene, opt.experiment, opt.seed, opt.watch)
+    if opt.action == "watch":
+        from .station import watch
+
+        return watch(opt.path)
     if opt.action == "batch":
         return _batch(opt.plan, opt.output, opt.resume)
     if opt.action == "workbench":

@@ -36,6 +36,9 @@ class Mission:
         self.telemetry = None
         self.gated = self.cleaning = self.faulted = self.shoved = False
         self.hold_start = None
+        self.media = None
+        self.disconnected = False
+        self.sorties = 0
 
     def wait(self, predicate, timeout, label):
         """Collect evidence continuously while the original control chain progresses."""
@@ -67,6 +70,8 @@ class Mission:
         )
         self.rec.event("mission", result.message, command=result.command, success=result.success)
         print(f"{self.rec.seconds():7.2f} s   {result.command}   {result.message}", flush=True)
+        if self.media:
+            self.media.result(result)
         if not result.success:
             raise RuntimeError(result.message)
         return result
@@ -178,13 +183,19 @@ class Mission:
         angles = [ext.installation_roll_rad, ext.installation_pitch_rad, ext.installation_yaw_rad]
         if math.dist(origin, self.options["offset"]) > 1e-6 or any(angles):
             raise RuntimeError("模拟 Odin 原点或安装角与闭环输入约定不一致")
-        if (
-            not ext.odin_session_id
-            or ext.correction_valid
-            or ext.revision
-            or ext.final_sample_correction_valid
+        if self.options["correction"] != "off" and (
+            "tag" not in self.stack.processes or self.node.count_services("/correction_service/start") != 1
+            or not self.node.tag or not self.node.tag.service_available or self.node.tag.active
+            or self.node.tag.application_state == self.node.tag.APPLICATION_UNKNOWN
         ):
-            raise RuntimeError("飞前 Odin 会话或修正状态与空初始条件不符")
+            raise RuntimeError("校准服务忙、不可用或应用结果未知")
+        if not ext.odin_session_id or not ext.odin_available or not ext.final_sample_available:
+            raise RuntimeError("飞前 Odin 会话或最终样本不可用")
+        if self.gated and ext.odin_session_id != self.rec.manifest["preflight"]["session"]:
+            raise RuntimeError("飞前 Odin 会话已变化，请重建仿真")
+        if not self.sorties and (ext.correction_valid or ext.revision or ext.final_sample_correction_valid
+                                 or (self.node.tag and self.node.tag.window_count)):
+            raise RuntimeError("飞前 Odin 会话、滑窗或修正状态与空初始条件不符")
         gates = verify_sockets(self.stack.processes, self.ctrl, self.node)
         gates.update(
             offset=origin,
@@ -200,49 +211,15 @@ class Mission:
             valid=self.node.extnav.correction_valid,
             window_size=self.node.tag.window_count if self.node.tag else None,
         )
+        if self.media:
+            gates.update(inspection_endpoint=self.media.endpoint)
         self.rec.update(preflight=gates)
         self.rec.event("preflight", "仅回环、231、仿真端点、独立真值、外部定位参数与控制权已核实")
         self.gated = True
 
-    def execute(self):
-        """Lock the selected strategy, generator and tracker from takeoff through landing."""
-        from ground_station_core.models import (
-            WaypointFlightStrategy,
-            WaypointReferenceGenerator,
-            WaypointTrackingController,
-        )
-        from ground_station_core.waypoint_io import Waypoint
-
+    def start(self):
+        """Start the single isolated graph and return at rest with no pending task."""
         mode = self.options["correction"]
-        points = []
-        calibrated = False
-        for row in self.node.points:
-            selected = row.get("tag_id") is not None and (
-                mode == "multi" or (mode == "single" and not calibrated)
-            )
-            points.append(
-                Waypoint(
-                    float(row["x"]),
-                    float(row["y"]),
-                    float(row["z"]),
-                    math.radians(row.get("yaw_deg", 0)),
-                    is_calibration=selected,
-                    calibration_tag_id=row["tag_id"] if selected else 0,
-                    continue_window=selected and bool(row.get("continue_window")),
-                )
-            )
-            calibrated |= selected
-        if not points or (mode != "off" and not calibrated):
-            raise ValueError("SITL 需要航点，启用校准还需至少一个指定 tag_id 的航点")
-        if self.options["baseline_hold_s"] and mode != "off":
-            raise ValueError("首点分段悬停仅用于无校准对照，校准任务须保留完整滑窗")
-        strategy = self.options["strategy"]
-        profile = (
-            WaypointFlightStrategy.LINE_FOLLOW if strategy.startswith("line")
-            else WaypointFlightStrategy[strategy.upper()],
-            WaypointReferenceGenerator[self.options["generator"].upper()],
-            WaypointTrackingController[self.options["tracker"].upper()],
-        )
         self.ctrl.start(domain_id=DOMAIN, discovery_range="LOCALHOST")
         self.node.feed.start(self.stack.start_simulator())
         self.wait(lambda: self.node.feed.last, 12, "独立 FDM")
@@ -266,7 +243,17 @@ class Mission:
             65,
             "推力模式和控制权",
         )
-        self.finish(self.ctrl.request_set_rates(), 25)
+        try:
+            self.finish(self.ctrl.request_set_rates(), 25)
+        except RuntimeError as exc:
+            if "频率配置" not in str(exc) or self.ctrl.snapshot().armed:
+                raise
+            # MAVROS can time out while the FCU is initializing under concurrent load.
+            # Retry only the idempotent rate setup, never a flight request.
+            verify_sockets(self.stack.processes, self.ctrl, self.node)
+            self.rec.event("rate_retry", str(exc))
+            print(f"警告 · {exc}，已核实端点，重新配置一次频率", flush=True)
+            self.finish(self.ctrl.request_set_rates(), 25)
         self.wait(
             lambda: (
                 self.ctrl.snapshot().local_position_valid
@@ -285,10 +272,65 @@ class Mission:
         ):
             raise RuntimeError("新实验必须以空窗口和无修正的 Odin session 开始")
         self.wait(lambda: self.telemetry.prearm, 60, "ArduCopter 飞前自检")
+        if self.options["fault"] == "preflight_service":
+            self.rec.event("service_outage", "飞前停止本轮隔离校准服务")
+            self.stack.stop("tag")
         if self.options["tag_search"]:
             self.wait(lambda: getattr(self.node.status, "tag_search_protocol", 0) == 1,
                       10, "机载与校准服务双端自动寻码能力")
+        if self.options["native_planner"]:
+            self.wait(lambda: self.ctrl.snapshot().avoidance_ready, 30, "原生规划和点云就绪")
         self._gate()
+
+    def execute(self):
+        """Lock the selected strategy, generator and tracker from takeoff through landing."""
+        from ground_station_core.models import (
+            WaypointFlightStrategy,
+            WaypointReferenceGenerator,
+            WaypointTrackingController,
+        )
+        from ground_station_core.waypoint_io import Waypoint
+
+        mode = self.options["correction"]
+        points = []
+        calibrated = False
+        for row in self.node.points:
+            selected = row.get("tag_id") is not None and (
+                mode == "multi" or (mode == "single" and not calibrated)
+            )
+            points.append(
+                Waypoint(
+                    float(row["x"]),
+                    float(row["y"]),
+                    float(row["z"]),
+                    math.radians(row.get("yaw_deg", 0)),
+                    is_inspection=row.get("inspection", False),
+                    is_calibration=selected,
+                    calibration_tag_id=row["tag_id"] if selected else 0,
+                    continue_window=selected and bool(row.get("continue_window")),
+                )
+            )
+            calibrated |= selected
+        if not points or (mode != "off" and not calibrated):
+            raise ValueError("SITL 需要航点，启用校准还需至少一个指定 tag_id 的航点")
+        if self.options["baseline_hold_s"] and mode != "off":
+            raise ValueError("首点分段悬停仅用于无校准对照，校准任务须保留完整滑窗")
+        strategy = self.options["strategy"]
+        profile = (
+            WaypointFlightStrategy.LINE_FOLLOW if strategy.startswith("line")
+            else WaypointFlightStrategy[strategy.upper()],
+            WaypointReferenceGenerator[self.options["generator"].upper()],
+            WaypointTrackingController[self.options["tracker"].upper()],
+        )
+        if self.options["native_planner"] and "lidar" not in self.rec.manifest["scene"].get("world", {}):
+            raise ValueError("原生规划需要 world.lidar 扫描配置")
+        if self.options["inspection"]:
+            from ..inspection_media import Inspection
+
+            self.media = Inspection(self.rec, self.node)
+            points = self.media.route.waypoints
+            self.node.feed.gimbal = self.media.sample
+        self.start()
         if strategy != "straight":
             error = self.ctrl.snapshot().strategy_error(profile[0])
             if error:
@@ -319,16 +361,33 @@ class Mission:
             distance = sum(math.dist(a[:3], b[:3]) for a, b in itertools.pairwise(points))
             timeout = 75 + 8 * distance + 15 * len(points) + 125 * sum(p.is_calibration for p in points)
             search = {"tag_search": True} if self.options["tag_search"] else {}
-            self.finish(self.ctrl.request_waypoints(tuple(points), *profile, **search), timeout)
+            if self.media:
+                search["photo_nos"] = self.media.route.photo_nos
+            ticket = self.ctrl.request_waypoints(tuple(points), *profile, **search)
+            if self.media:
+                self.media.bind(ticket)
+            self.rec.event("submitted", "已提交执行副本", ticket=ticket, profile=profile,
+                           points=[p._asdict() for p in points], **search)
+            self.finish(ticket, timeout)
         # Retain end-of-mission evidence while the original final-point hold is active.
         settled = time.monotonic()
         self.wait(lambda: time.monotonic() - settled > 1.0, 3, "终点保持")
         self.finish(self.ctrl.request_land(), 65)
-        self.wait(lambda: not self.ctrl.snapshot().armed, 10, "SITL 降落确认")
+        self.wait(lambda: self.ctrl.snapshot().on_ground and not self.ctrl.snapshot().armed, 10, "SITL 降落确认")
 
     def close(self):
         self.cleaning = True
-        if self.gated and self.ctrl.snapshot().armed:
+        if self.disconnected:
+            self.ctrl.release_control()
+            self.rec.event("lease_lost", "地面端断开，已停止续租，不代发控制命令")
+            if self.ctrl.snapshot().armed:
+                try:
+                    self.wait(lambda: not self.ctrl.snapshot().armed and self.ctrl.snapshot().on_ground,
+                              65, "失联保护降落")
+                    self.rec.event("landed", "机载保护已落地")
+                except (RuntimeError, OSError) as exc:
+                    self.rec.event("cleanup", str(exc))
+        elif self.gated and self.ctrl.snapshot().armed:
             try:
                 # Observe any actual LAND response to the fault before requesting cleanup.
                 deadline = time.monotonic() + 3
@@ -364,6 +423,12 @@ def run(spec):
     from .observer import Observer
 
     ap = spec.pop("ardupilot")
+    station_fd = spec.pop("station_fd", None)
+    session = spec.pop("station_id", None)
+    from ..experiment import load_experiment
+
+    # Validate again at the process boundary, including defaults of optional sensors.
+    spec["experiment"] = load_experiment(spec["experiment"])
     rec = Recorder(**spec)
     os.environ.update(ROS_HOME=str(rec.path / "ros"), ROS_LOG_DIR=str(rec.path / "logs"))
     if rec.manifest["experiment"]["fault"] in ("late_result", "delay_raw"):
@@ -383,6 +448,8 @@ def run(spec):
     print(f"本机隔离 SITL · {rec.path}", flush=True)
     try:
         write_configs(rec)
+        if station_fd is not None:
+            rec.update(driver="v5", reproduce=None)
         stack = Stack(rec, ap)
         rclpy.init(args=[], domain_id=DOMAIN, signal_handler_options=rclpy.SignalHandlerOptions.NO)
         obs = Observer(rec)
@@ -391,7 +458,16 @@ def run(spec):
         spin = threading.Thread(target=monitor, daemon=True)
         spin.start()
         mission = Mission(rec, stack, obs)
-        mission.execute()
+        if station_fd is None:
+            mission.execute()
+        else:
+            from .station_link import serve
+
+            try:
+                status, error = serve(mission, station_fd, session)
+            except (StopRequested, ConnectionError):
+                mission.disconnected = True
+                raise StopRequested from None
     except StopRequested:
         error, status = "收到停止请求", "cancelled"
         rec.event("cancelled", error)
@@ -405,7 +481,13 @@ def run(spec):
     finally:
         try:
             if mission:
+                landed = mission.ctrl.snapshot().on_ground and not mission.ctrl.snapshot().armed
                 mission.close()
+                if mission.media:
+                    summary = mission.media.finish(landed=landed, error=error)
+                    rec.update(inspection=summary, flight_status=status)
+                    if summary["terminal"] != "08":
+                        status, error = "failed", error or summary["error"] or "巡检交付失败"
             if stack:
                 stack.close()
             if obs and obs.feed.threads:

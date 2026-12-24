@@ -1,0 +1,13 @@
+# Compact native-planner test inside the simulation profile's search bounds.
+version: 1
+name: aisle
+waypoints:
+  - {x: 0, y: 0, z: 1.25}
+  - {x: 4, y: 0, z: 1.25}
+world:
+  lidar: {offset: [0.10, 0, 0.02], rpy_deg: [0, 0, 0], fov_deg: [110, 70], step_deg: 2, range_m: 12, noise_m: 0, hz: 10}
+  body: {hub_xy_m: 0.16, rotor_radius_m: 0.14, body_radius_m: 0.15}
+  boxes:
+    - {id: rack-left, kind: rack, center: [2, 2.5, 2], size: [10, 1, 4]}
+    - {id: rack-right, kind: rack, center: [2, -2.5, 2], size: [10, 1, 4]}
+    - {id: east, kind: wall, center: [6, 0, 2], size: [0.2, 6, 4]}

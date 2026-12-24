@@ -153,7 +153,7 @@ def _job(record, job, entries, stop):
         before = [r["t"] for r in reference if r["t"] < applied and r["calibration"]]
         after = [r["t"] for r in reference if r["t"] >= applied and r["calibration"]]
         raw = record.at("raw", applied, 0.020) or record.at("raw_held", applied, 0.020)
-        if raw:
+        if raw and "bias" in raw:
             expected = true_correction(raw["bias"], record.manifest["experiment"]["offset"])
             estimate = active["transform"]
             error.update(
@@ -226,6 +226,11 @@ def _waypoints(record, events):
     points = record.manifest["scene"]["waypoints"]
     active, result, start = None, [], None
     for e in events:
+        if e["stage"] == "submitted" and "request" in e:
+            # A resident station may fly several different edited routes.
+            points = e["points"]
+            active = None
+            continue
         leg = e["stage"] == "leg"
         if not leg and not (e.get("command") == "waypoints" and e.get("final")):
             continue
@@ -269,6 +274,9 @@ def _invariants(record):
             observation = raw[stamp]
             if name == "raw":
                 # Undo the injected bias independently of the active extnav status.
+                if "bias" not in row:
+                    ambiguous += 1
+                    continue
                 expected = truth[stamp]["pose"]
                 actual = extnav_pose(row["pose"], offset, true_correction(row["bias"], offset))
             else:

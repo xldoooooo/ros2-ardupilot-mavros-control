@@ -1,0 +1,40 @@
+# P0. Keep validation.md's original lens for the standard-scene comparisons.
+defaults: {mode: sitl, scene: standard, camera: refresh, seed: 42}
+cases:
+  - name: standard
+    experiment: &single
+      correction: single
+      odin: {bias: [0, 0.20, 0]}
+      video: {rectify: false}
+    check: &first {waypoints: 5, seen: [0], matched: 1, fused: 1, released: 1}
+  - name: multi
+    experiment: {<<: *single, correction: multi}
+    check: {waypoints: 5, seen: [0, 1, 2], matched: 5, fused: 5, released: 5}
+  # The tag13 and faults plans use rectified images. Preserve their existing checks.
+  - name: three-tags
+    scene: tag13
+    experiment: {correction: multi, odin: {bias: [0, 0.12, 0], drift_m: [0, 0.006, 0]}}
+    check: {waypoints: 3, jobs: 3, seen: [0, 1, 2], matched: 3, fused: 3, released: 3}
+  - name: occluded
+    experiment: {correction: single, fault: timeout, odin: {bias: [0, 0.20, 0]}}
+    replace:
+      occluders:
+        - {points: [[-0.2,-0.2],[0.2,-0.2],[0.2,0.2],[-0.2,0.2]], color: [200,200,200]}
+    expect: failed
+    reason: 未识别到预期 Tag 0
+    check: &missing {seen: [], accepted: 0, applied: 0, released: 1}
+  - name: timeout
+    experiment: {correction: single, video: {drop: 1.0}}
+    expect: failed
+    reason: 未在时限内收到实际图像
+    check: *missing
+  # Only the exposure frequency changes. Detector selection remains independent.
+  - name: standard-15
+    experiment: {<<: *single, video: {rectify: false, fps: 15}}
+    check: *first
+  - name: standard-30
+    experiment: {<<: *single, video: {rectify: false, fps: 30}}
+    check: *first
+  - name: standard-60
+    experiment: {<<: *single, video: {rectify: false, fps: 60}}
+    check: *first

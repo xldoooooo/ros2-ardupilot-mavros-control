@@ -19,7 +19,7 @@ import yaml
 from ..experiment import load_experiment
 from ..line.audit import camera_intervals, camera_window
 from ..phases import _range, _state, motion
-from ..recording import Recording
+from ..recording import Recording, batch_records
 
 MOVING = ("forward", "backward")
 # Same 20 ms alignment budget as the platform. Do not differentiate across a dropout.
@@ -247,7 +247,8 @@ def score(record, batch):
         if r["source_t"] is None or r["job"] not in names or r["source_t"] < names[r["job"]]
     ]
     data = {
-        "trial": record.path.name,
+        "trial": batch.get("name", record.path.name),
+        "record": record.path.name,
         "result": m["status"],
         "reason": m.get("error"),
         "expected": batch["passed"],
@@ -405,9 +406,9 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     rows = [
-        score(Recording(path / trial["name"]), trial)
-        for path in args.batches
-        for trial in json.loads((path / "batch.json").read_text())
+        score(Recording(path), trial)
+        for root in args.batches
+        for trial, path in batch_records(root)
     ]
     output = args.output
     output.parent.mkdir(parents=True, exist_ok=True)

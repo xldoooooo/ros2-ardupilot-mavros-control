@@ -16,6 +16,7 @@ git archive "$revision" src ground_station_core config/aircraft/simulation proje
     tar -xf - -C "$work/standalone"
 cp -a "$ap/Tools/autotest" "$work/ardupilot/Tools/"
 cp "$ap/build/sitl/bin/arducopter" "$work/ardupilot/build/sitl/bin/"
+cp visual_simulation/sitl/legacy_gate.py "$work/home/"
 cd "$work/standalone"
 # No inherited AMENT, CMake, Python or site-specific airframe overlays.
 clean=(env -i HOME="$work/home" USER="$USER" LANG=C.UTF-8 PATH=/usr/local/bin:/usr/bin:/bin)
@@ -53,6 +54,7 @@ install -m 755 .venv/lib/python*/site-packages/MAVProxy/mavproxy.py .venv/bin/
     source install/local_setup.bash
     .venv/bin/python -c "import importlib.util as u; assert not u.find_spec(\"visual_simulation\") and not u.find_spec(\"matplotlib\"); import guided_interfaces; print(guided_interfaces.__path__)"
     # Keep a parent for Xvfb, whose ready signal is suppressed when its parent is PID 1.
-    xvfb-run -a .venv/bin/python -u tests/flight/sitl_avoidance_scenarios.py --scenario straight --output "$HOME/straight.json"
+    xvfb-run -a .venv/bin/python -u "$HOME/legacy_gate.py" tests/flight/sitl_avoidance_scenarios.py --scenario straight --output "$HOME/straight.json"
+    test -s "$HOME/gate.json"
     test -s "$HOME/straight.json"
 ' | tee "$work/straight.log"

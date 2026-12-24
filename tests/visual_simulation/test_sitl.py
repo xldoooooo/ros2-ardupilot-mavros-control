@@ -60,6 +60,10 @@ def test_both_fcu_endpoint_owners_and_no_remote_links_or_media(monkeypatch):
     with pytest.raises(RuntimeError, match="归属"):
         isolation.verify_sockets(processes, ctrl, node)
     processes["sitl"].pid = 12
+    rows[-1] = rows[-1].replace("32123", "32124")
+    with pytest.raises(RuntimeError, match="归属"):
+        isolation.verify_sockets(processes, ctrl, node)
+    rows[-1] = rows[-1].replace("32124", "32123")
     rows.append("0 0 127.0.0.1:4000 192.0.2.1:7900")
     with pytest.raises(RuntimeError, match="非回环"):
         isolation.verify_sockets(processes, ctrl, node)

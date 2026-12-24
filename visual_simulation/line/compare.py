@@ -11,7 +11,7 @@ import numpy as np
 import yaml
 
 from ..comparison import _fingerprint
-from ..recording import Recording
+from ..recording import Recording, batch_records
 from .audit import camera_intervals, camera_window, handovers, inspect
 from .score import KEYS, evaluate
 
@@ -186,9 +186,9 @@ def save(path, rows):
             writer.writerow({k: f"{v:.9g}" if isinstance(v, float) else v for k, v in row.items()})
 
 
-def fault_check(batch, item):
+def fault_check(path, item):
     """Corroborate a single-Tag fault outcome with actual camera and controller lifetimes."""
-    record = Recording(batch / item["name"])
+    record = Recording(path)
     events = record.streams["line"]
     owners = camera_intervals(record)
     jobs = json.loads((record.path / "metrics.json").read_text()).get("jobs", [])
@@ -317,6 +317,16 @@ def report(pairs, repeats, output):
         save(output / (filename + ".csv"), rows)
 
 
+def _trials(root):
+    """Support both resumable batches and the original directories of loose recordings."""
+    if (root / "batch.json").is_file():
+        for item, path in batch_records(root):
+            yield item["name"], path
+    else:
+        for path in sorted(root.glob("*/metrics.json")):
+            yield path.parent.name, path.parent
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--prior", type=Path, required=True)
@@ -330,24 +340,23 @@ def main():
         if path.is_file():
             repeats.append(json.loads(path.read_text()))
         else:
-            repeats.append([evaluate(p.parent) for p in sorted(path.glob("*/metrics.json"))])
+            repeats.append([evaluate(folder) for _, folder in _trials(path)])
     indexed = {}
     for root in args.batches:
-        for path in sorted(root.glob("*/metrics.json")):
-            name, _, side = path.parent.name.rpartition("-")
+        for case, path in _trials(root):
+            name, _, side = case.rpartition("-")
             if side not in ("straight", "line"):
                 continue
             records = indexed.setdefault(name, {})
             if side in records:
                 raise ValueError(f"同组重复 {name}-{side}，请保留单次对照并将复跑单独比较")
-            records[side] = trial(path.parent)
+            records[side] = trial(path)
     pairs = {k: (v["straight"], v["line"]) for k, v in indexed.items() if len(v) == 2}
     if not pairs or len(pairs) != len(indexed):
         parser.error(f"请给出成对记录，缺失 {sorted(set(indexed) - set(pairs))}")
     report(pairs, repeats, args.output)
     if args.faults:
-        batch = json.loads((args.faults / "batch.json").read_text())
-        rows = [fault_check(args.faults, item) for item in batch]
+        rows = [fault_check(path, item) for item, path in batch_records(args.faults)]
         save(args.output / "faults.csv", rows)
         spec = Path(__file__).parents[1] / "experiments/line-faults.yaml"
         expected = sorted(case["name"] for case in yaml.safe_load(spec.read_text())["cases"])

@@ -126,7 +126,7 @@ def write_configs(rec):
         "device": "/dev/visual_simulation_no_uvc",
         "width": str(c["width"]),
         "height": str(c["height"]),
-        "fps": "60",
+        "fps": str(max(1, round(experiment["video"]["fps"]))) if experiment["shared_camera"] else "60",
         "pixel_format": "mjpeg",
         "frame_id": "virtual_camera_optical",
         "image_topic": general["topics"]["camera_image"],

@@ -103,9 +103,17 @@ class CameraView(QWidget):
         self._request(key, _read, (record.path / frame["path"],), caption,
                       frame.get("annotations") or {}, results)
 
-    def video(self, replay, index):
+    def photo(self, path, meta):
+        exposure = meta["exposure"]
+        caption = f'成品 · #{exposure["frame"]} · {exposure["t"]:.4f} s'
+        self._request(("photo", path), _read, (path,), caption, {}, [])
+
+    def video(self, replay, index, exposure=None):
         key = ("video", id(replay), index)
-        self._request(key, _video, (replay, index), f"#{index}   ·   {replay.times[index]:.4f} s", {}, [])
+        caption = f"#{index}   ·   {replay.times[index]:.4f} s"
+        if exposure:
+            caption = f'录像 · #{exposure["frame"]} · {exposure["t"]:.4f} s · PTS {exposure["pts_ms"]} ms'
+        self._request(key, _video, (replay, index), caption, {}, [])
 
     def _request(self, key, fn, args, title, geometry, results):
         self.target = key
@@ -138,8 +146,8 @@ class CameraView(QWidget):
         # During playback, show completed images from this source with their
         # own timestamps and a catch-up indicator instead of starving the view.
         key = data[0]
-        same_video = key[0] == "video" and self.target and key[:2] == self.target[:2]
-        if self.target == key or (same_video and self.playing):
+        same_source = key[0] in ("video", "preview") and self.target and key[:2] == self.target[:2]
+        if self.target == key or (same_source and self.playing):
             try:
                 self.picture, geometry, elapsed = future.result()
                 self.shown = data

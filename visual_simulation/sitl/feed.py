@@ -13,6 +13,7 @@ from sensor_msgs.msg import CompressedImage
 
 from ..camera import Renderer
 from ..coordinates import from_sitl, quaternion
+from ..disturbances import Schedule
 from ..frames import store_frame
 from ..sensors import Exposures, Odin
 from .clock import SampleClock
@@ -31,11 +32,14 @@ class Feed:
 
     def __init__(self, node, rec):
         self.rec = rec
+        self.node = node
         self.cfg = rec.manifest["experiment"]
+        self.schedule = Schedule(rec)
         self.renderer = Renderer(rec.manifest["scene"], rec.manifest["image_camera"])
         self.blind = None
         self.occluded = self.camera_stopped = False
-        if self.cfg["fault"] in ("miss_enroute", "lost_on_stop"):
+        if (self.cfg["fault"] in ("miss_enroute", "lost_on_stop") or rec.manifest.get("driver") == "v5"
+                or any(item["action"] == "hide_tags" for item in self.cfg["disturbances"])):
             scene = dict(rec.manifest["scene"], tags=[])
             self.blind = Renderer(scene, rec.manifest["image_camera"])
             self.occluded = self.cfg["fault"] == "miss_enroute"
@@ -50,7 +54,7 @@ class Feed:
         self.threads = []
         self.error = None
         self.clock = SampleClock()
-        self.last = None
+        self.last = self.gimbal = self.shared = self.scan = None
         self.block_until = 0.0
         self.delay_until = 0.0
         self.delivered = 0
@@ -60,6 +64,10 @@ class Feed:
     def start(self, channel):
         """Separate producers share only truth-derived exposure jobs and ROS publishers."""
         self.channel = channel
+        if self.cfg["shared_camera"]:
+            from .shared import SharedCamera
+
+            self.shared = SharedCamera(self.rec, self.node)
         for target in (self._physics, self._camera):
             worker = threading.Thread(target=self._worker, args=(target,), daemon=True)
             self.threads.append(worker)
@@ -81,7 +89,7 @@ class Feed:
         while not self.stop.is_set():
             now = time.time_ns()
             while pending and pending[0][0] <= now:
-                _, stamp, observation = heapq.heappop(pending)
+                _, stamp, observation, exposure_pose = heapq.heappop(pending)
                 if self.delay_until:
                     # A stalled latest-only channel must not flood the EKF with a
                     # quarter-second of old poses at the instant delivery resumes.
@@ -97,11 +105,17 @@ class Feed:
                     self.delay_until = 0.0
                     self.rec.event("delivery_resumed", "重新交付新 raw，积压样本已丢弃", stamp_ns=stamp)
                 self._raw(stamp, *observation)
+                if self.cfg["native_planner"]:
+                    # The deployed FCU-centred local estimate includes the fixed Odin origin.
+                    estimate = list(observation[0]["pose"])
+                    for axis, offset in enumerate(self.cfg["offset"]):
+                        estimate[axis] += offset
+                    self.scan = (stamp, exposure_pose, estimate)
             try:
                 data = self.channel.recv(4096)
             except TimeoutError:
                 continue
-            receipt, seq = HEADER.unpack_from(data)
+            receipt, monotonic_ns, seq = HEADER.unpack_from(data)
             packet = json.loads(data[HEADER.size :])
             self.gaps += max(0, seq - previous - 1)
             previous = seq
@@ -118,6 +132,7 @@ class Feed:
                 source_s=source,
                 stamp_ns=stamp,
                 arrival_ns=receipt,
+                monotonic_ns=monotonic_ns,
                 clock="SITL",
                 pose=pose,
                 velocity=velocity,
@@ -126,7 +141,10 @@ class Feed:
                 speed=self.clock.speed,
             )
             self.last = (source, pose, receipt)
-            observed = self.odin.sample(source, pose, velocity, gyro)
+            if self.gimbal:
+                self.gimbal(source, pose, stamp, receipt)
+            self.schedule.tick(source, t, self.node.waypoint)
+            observed = self.schedule.odin(self.odin.sample(source, pose, velocity, gyro))
             if self.block_until > time.monotonic():
                 observed = None
             if valid != (observed is not None):
@@ -136,18 +154,19 @@ class Feed:
                     self.rec.append("raw", t, valid=False, stamp_ns=stamp, arrival_ns=receipt)
             if observed is not None:
                 due = stamp + round(self.cfg["odin"]["delay_s"] * 1e9)
-                heapq.heappush(pending, (due, stamp, observed))
+                heapq.heappush(pending, (due, stamp, observed, pose))
             exposure = self.exposures.due(source)
             if exposure is None:
                 continue
-            if self.camera_stopped:
+            if self.camera_stopped or "camera_stop" in self.schedule.until:
                 self.rec.append("drops", t, **exposure, reason="camera_stopped")
             elif exposure["lost"] or self.jobs.full():
                 self.backpressure += int(not exposure["lost"])
                 self.rec.append("drops", t, **exposure, reason="model" if exposure["lost"] else "render")
             else:
                 exposure["dropped"] += self.backpressure
-                self.jobs.put_nowait((pose, exposure, t, stamp, self.clock.speed, source, self.occluded))
+                blind = self.occluded or "hide_tags" in self.schedule.until
+                self.jobs.put_nowait((pose, exposure, t, stamp, self.clock.speed, source, blind))
 
     def _raw(self, stamp, raw, injection):
         """Publish only deployable fields; injection and truth never enter the ROS input."""
@@ -189,7 +208,10 @@ class Feed:
                 self.frames[row["stamp_ns"]] = (row["frame"], row["t"])
                 emitted = time.time_ns()
                 subscribed = self.images.get_subscription_count() > 0
-                if subscribed:
+                if self.shared:
+                    self.shared.offer(row, data)
+                    row["shared"] = True
+                elif subscribed:
                     self.images.publish(msg)
                 self.rec.append(
                     "frames",
@@ -221,5 +243,7 @@ class Feed:
         self.stop.set()
         for worker in self.threads:
             worker.join()
+        if self.shared:
+            self.shared.close()
         self.channel.close()
         self.rec.update(fdm_gaps=self.gaps, odin_sent=self.delivered, frames_sent=self.frame_count)

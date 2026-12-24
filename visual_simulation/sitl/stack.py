@@ -116,7 +116,7 @@ class Stack:
         )
         experiment = self.rec.manifest["experiment"]
         options = []
-        env = os.environ.copy()
+        env = self.camera_env()
         if experiment["strategy"] == "line_no_camera":
             # Even a locally customized YAML must not start a physical camera in this case.
             options = ["-p", "line_follow_worker:=''", "-p", "line_follow_preload:=false"]
@@ -156,14 +156,61 @@ class Stack:
             ],
             env=env,
         )
+        if experiment["native_planner"]:
+            self.start_planner()
         if self.rec.manifest["experiment"]["correction"] != "off":
             self.start_tag()
+
+    def start_planner(self):
+        """An explicitly built bridge and the external native dual-tree planner only."""
+        marker = self.ws / "planner-root"
+        if not marker.is_file():
+            raise RuntimeError("请使用 VISUAL_SIM_AVOIDANCE=1 bash visual_simulation/build_sitl.sh 构建")
+        planner = Path(marker.read_text().strip())
+        config = self.ws / "config/aircraft/simulation/avoidance/planner.yaml"
+        binary = planner / "install/path_planning/lib/path_planning/path_planning_node"
+        bridge = self.ws / "install/avoidance_bridge/lib/avoidance_bridge/avoidance_bridge_node"
+        self.rec.update(
+            planner={
+                "executable": str(binary),
+                "sha256": sha256(binary),
+                "bridge_sha256": sha256(bridge),
+                "config_sha256": sha256(config),
+                "frame": "map",
+                "mode": "identity",
+                "cloud": "/simulation/scan",
+            }
+        )
+        self.spawn(
+            "planner",
+            [
+                "/usr/bin/bash",
+                "-ec",
+                """
+source "$1/install/local_setup.bash"
+source "$VISUAL_SIM_STACK/install/local_setup.bash"
+exec ros2 launch avoidance_bridge avoidance.launch.py coordinate_mode:=identity \
+    config:="$2" cloud:=/simulation/scan odom:=/mavros/local_position/odom
+""",
+                "planner",
+                planner,
+                config,
+            ],
+            cwd=self.ws,
+        )
+
+    def camera_env(self):
+        """Use the session-local virtual capture address in both vision readers."""
+        env = os.environ.copy()
+        if self.rec.manifest["experiment"]["shared_camera"]:
+            env["VISUAL_SIM_SHARED_CAMERA"] = str(self.config / "correction")
+        return env
 
     def start_tag(self):
         self.spawn(
             "tag",
             [sys.executable, "-m", "visual_simulation.sitl.calibration", str(self.config / "correction")],
-            cwd=ROOT,
+            cwd=ROOT, env=self.camera_env(),
         )
 
     def check(self):

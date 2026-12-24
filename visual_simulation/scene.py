@@ -24,6 +24,10 @@ TAG_FAMILIES = {"tag16h5": 30, "tag25h9": 35, "tag36h10": 2320, "tag36h11": 587}
 
 def _asset_paths(scene, base, *, saving):
     """Resolve against the scene file, including when saving a copy elsewhere."""
+    world = scene.get("world", {})
+    if world.get("asset"):
+        path = Path(world["asset"]).expanduser()
+        world["asset"] = os.path.relpath(path, base) if saving else str((base / path).resolve())
     for layer in (scene["background"], *scene["tags"], *scene.get("configured_tags", [])):
         for key in ("texture", "editable_texture"):
             if not layer.get(key):
@@ -207,11 +211,61 @@ def line_paths(scene) -> list[np.ndarray]:
     return result
 
 
+def _validate_world(world):
+    """The optional model is decorative. Collision and camera geometry are metric."""
+    def vector(values, key, positive=False):
+        if not isinstance(values, list) or len(values) != 3:
+            raise ValueError(f"world.{key} 需要三个分量")
+        for value in values:
+            _number(value, key, positive=positive)
+
+    if not isinstance(world, dict):
+        raise TypeError("world 须为对象")
+    vector(world.get("origin", [0, 0, 0]), "origin")
+    if world.get("asset") and Path(world["asset"]).suffix.lower() != ".glb":
+        raise ValueError("world.asset 需要本地 GLB 文件")
+    for group in ("boxes", "targets"):
+        ids = set()
+        for item in world.get(group, []):
+            if not item.get("id") or item["id"] in ids:
+                raise ValueError(f"world.{group} 需要唯一且非空的 id")
+            ids.add(item["id"])
+            vector(item.get("center"), "center")
+            vector(item.get("size"), "size", positive=True)
+            if "active_s" in item:
+                interval = item["active_s"]
+                if (not isinstance(interval, list) or len(interval) != 2
+                        or not 0 <= _number(interval[0], "开始秒") < _number(interval[1], "结束秒")):
+                    raise ValueError("active_s 需要递增的非负秒数区间")
+    for key, value in world.get("body", {}).items():
+        if key not in {"hub_xy_m", "rotor_radius_m", "body_radius_m"}:
+            raise ValueError(f"未知包络参数 {key}")
+        _number(value, key, positive=True)
+    if "lidar" in world:
+        lidar = world["lidar"]
+        vector(lidar.get("offset"), "lidar.offset")
+        vector(lidar.get("rpy_deg"), "lidar.rpy_deg")
+        for key in ("step_deg", "range_m", "hz"):
+            _number(lidar.get(key), key, positive=True)
+        fov = lidar.get("fov_deg")
+        if (not isinstance(fov, list) or len(fov) != 2
+                or not lidar["step_deg"] <= _number(fov[0], "水平视场") <= 360
+                or not lidar["step_deg"] <= _number(fov[1], "垂直视场") <= 180
+                or _number(lidar.get("noise_m"), "noise_m") < 0):
+            raise ValueError("雷达视场、步长或测距噪声无效")
+    for name, camera in world.get("cameras", {}).items():
+        vector(camera.get("offset"), f"{name}.offset")
+        vector(camera.get("rpy_deg"), f"{name}.rpy_deg")
+        if name == "gimbal" and not 0 < _number(camera.get("hfov_deg"), "hfov_deg") < 180:
+            raise ValueError("云台水平视场角应在 0 到 180 度之间")
+
+
 def validate_scene(scene) -> None:
     """Check geometry independently of assets, SITL and the calibration table."""
     if scene.get("version", 1) != 1:
         raise ValueError(f"不支持的场景版本 {scene['version']}")
     _number(scene.get("ground_z", 0), "ground_z")
+    _validate_world(scene.get("world", {}))
     for key in ("waypoints", "segments", "tags", "configured_tags", "occluders", "lines"):
         if not isinstance(scene.get(key, []), list):
             raise TypeError(f"{key} 须为列表，空列表请写 []")
@@ -219,6 +273,8 @@ def validate_scene(scene) -> None:
         for key in ("x", "y", "z"):
             _number(point.get(key), f"waypoints.{key}")
         _number(point.get("yaw_deg", 0), "waypoints.yaw_deg")
+        if not isinstance(point.get("inspection", False), bool):
+            raise TypeError("inspection 应为 true 或 false")
         if point.get("tag_id") is not None:
             _index(point["tag_id"], 2**31, "tag_id")
         if not isinstance(point.get("continue_window", False), bool):

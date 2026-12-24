@@ -13,6 +13,7 @@ from ..ground import Ground
 from ..line.overlay import virtual_segment
 from ..metrics import truth_xy
 from ..scene import line_paths, segment_paths
+from .planning import PlanningReplay
 from .ui import ACCENT, INK, STREAMS, button, combo, image_bgr, label, row
 
 # Split observed paths across missing telemetry instead of smoothing over a dropout.
@@ -20,7 +21,7 @@ GAP_S = .25
 LAYERS = {
     "background": "底图纹理", "grid": "坐标网格", "waypoints": "航点与航段",
     "lines": "地面线段", "tags": "Tag", "occluders": "遮挡物", "fov": "相机视场",
-    "extension": "巡线延长线",
+    "extension": "巡线延长线", "boxes": "碰撞体", "targets": "巡检目标",
     **{key: item[0] for key, item in STREAMS.items()},
 }
 
@@ -109,6 +110,9 @@ class MapView(QWidget):
         self.t = 0.
         self.fov = []
         self.active = ("waypoints", -1)
+        self.read_only = False
+        self.preview = None
+        self.planning = PlanningReplay()
         self.grabbed = None
         self.ruler_points = []
         self.drag_start = None
@@ -213,6 +217,10 @@ class MapView(QWidget):
 
     def display(self, t, rows, fov, other_rows=None):
         self.t, self.rows, self.fov = t, rows, fov
+        try:
+            self.planning.seek(self.record, t)
+        except (ValueError, OSError, TypeError, KeyError, IndexError, AttributeError, EOFError) as exc:
+            self.warning.emit(f"点云或规划数据不可用  {exc}")
         self.other_rows = other_rows or {}
         self.origins = {}
         flight = self.record is not None and self.record.manifest["mode"] == "flight"
@@ -261,6 +269,10 @@ class MapView(QWidget):
         points = [[p["x"], p["y"]] for key in ("waypoints", "tags") for p in self.scene[key]]
         for path in self.paths:
             points.extend(path)
+        for layer in ("boxes", "targets"):
+            for item in self.scene.get("world", {}).get(layer, []):
+                center, size = np.array(item["center"][:2]), np.array(item["size"][:2])
+                points.extend((center - size / 2, center + size / 2))
         for item in self.scene["occluders"]:
             points.extend(item["points"])
         bounds = self.scene["background"].get("bounds")
@@ -305,9 +317,13 @@ class MapView(QWidget):
 
     def _handles(self):
         """Only show and move the selected layer, so coincident Tag/waypoint centres are unambiguous."""
-        if self.record is not None or self.scene is None:
+        if self.read_only or self.record is not None or self.scene is None:
             return
         layer, _ = self.active
+        if layer in ("boxes", "targets") and self.visible_layer(layer):
+            for i, item in enumerate(self.scene.get("world", {}).get(layer, [])):
+                yield (layer, i, 0), item["center"][:2]
+            return
         if layer not in ("waypoints", "tags", "lines", "occluders") or not self.visible_layer(layer):
             return
         for i, item in enumerate(self.scene[layer]):
@@ -353,7 +369,7 @@ class MapView(QWidget):
         self.drag_start = point
         self.drag_origin = self.centre.copy()
         self.grabbed = None
-        if event.button() == Qt.MouseButton.LeftButton and self.record is None:
+        if event.button() == Qt.MouseButton.LeftButton and self.record is None and not self.read_only:
             if event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
                 self.grabbed = "pose"
             else:
@@ -392,7 +408,7 @@ class MapView(QWidget):
         self.update()
 
     def mouseDoubleClickEvent(self, event):
-        if self.record is None and not self.measure.isChecked():
+        if self.record is None and not self.read_only and not self.measure.isChecked():
             self.moved.emit(*self.world(event.position()))
             self.drag_start = None
             self.grabbed = None
@@ -419,6 +435,28 @@ class MapView(QWidget):
         return tick
 
     def _geometry(self, p):
+        for layer, edge, fill in (("boxes", "#677d96", "#475b80a0"), ("targets", "#be7825", "#80ffb738")):
+            if not self.visible_layer(layer):
+                continue
+            p.setPen(QPen(QColor(edge), 1))
+            p.setBrush(QColor(fill))
+            for obj in self.scene.get("world", {}).get(layer, []):
+                active = obj.get("active_s")
+                if self.record and active and not active[0] <= self.t < active[1]:
+                    continue
+                center, size = np.array(obj["center"][:2]), np.array(obj["size"][:2])
+                p.drawRect(QRectF(self.screen(center - size / 2), self.screen(center + size / 2)).normalized())
+        if self.planning.xyz is not None:
+            p.setPen(QPen(QColor("#00abc5"), 2))
+            p.drawPoints(QPolygonF([self.screen(point) for point in self.planning.xyz]))
+        if self.planning.lines is not None:
+            p.setPen(QPen(QColor("#ce36b2"), 3))
+            for a, b in self.planning.lines.reshape(-1, 2, 3):
+                p.drawLine(self.screen(a), self.screen(b))
+        if self.preview is not None:
+            pos = self.screen(self.preview)
+            _arrow(p, pos, self.preview[5], 13, "#994174c1")
+            _chip(p, pos + QPointF(10, 0), "预览", color=ACCENT)
         # Scene waypoints are not evidence of the real mission plan.
         if self.visible_layer("waypoints") and not (self.record and self.record.manifest.get("flight")):
             for a, b in segment_paths(self.scene):

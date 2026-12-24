@@ -1,0 +1,62 @@
+# Keep 02/03, gimbal and flight active. Each run must really fail and deliver a single 0D.
+defaults: {mode: sitl, scene: fuyang, camera: refresh, seed: 42}
+cases:
+  - name: preflight-unavailable
+    experiment: {inspection: true, correction: multi, fault: preflight_service}
+    expect: failed
+    reason: 校准服务忙、不可用或应用结果未知
+    check: {terminal: 0D, photos: 0, recording_frames: 0, waypoints: 0, jobs: 0, fused: 0, ever_armed: false}
+  - name: hidden-tag
+    experiment: {inspection: true, correction: multi, fault: timeout}
+    replace:
+      occluders:
+        - {points: [[-0.25, -0.2], [0.15, -0.2], [0.15, 0.2], [-0.25, 0.2]], color: [196, 208, 210]}
+    expect: failed
+    reason: 未识别到预期 Tag 0
+    check: {terminal: 0D, photos: 1, landed: true, seen: [], accepted: 0, applied: 0, fused: 0, released: 1}
+  - name: odin-interrupted
+    experiment: {inspection: true, correction: multi, fault: session_after, odin: {bias: [0, 0.20, 0]}}
+    expect: failed
+    # The raw hold and the corrected velocity guards run in the same control tick.
+    # Either source can hit its age limit first. Both must withhold fusion.
+    reason: [原始Odin位姿/速度无效或超时, 修正后 extnav 速度不可用]
+    check: {terminal: 0D, photos: 1, landed: true, sessions: 2, applied: 1, matched: 1, released: 1, fused: 0, waypoints: 0}
+  - name: downcam-disconnected
+    experiment: {inspection: true, correction: multi, video: {drop: 1.0}}
+    expect: failed
+    reason: 未在时限内收到实际图像
+    check: {terminal: 0D, photos: 1, landed: true, seen: [], accepted: 0, applied: 0, fused: 0, released: 1}
+  - name: hover-takeover
+    experiment: {inspection: true, correction: multi, fault: cancel}
+    expect: failed
+    reason: 悬停命令
+    check: {terminal: 0D, photos: 1, landed: true, outcomes: [stopped_before_commit], applied: 0, fused: 0, released: 1}
+  - name: undeliverable-photo
+    # The second identifier is legal protocol data but exceeds the production
+    # filename byte limit after URL escaping. Keep the first 09 and refuse 08.
+    experiment: {inspection: true, correction: multi}
+    replace:
+      waypoints:
+        - {index: 1, x: -0.10, y: 0, z: 1.25, yaw_deg: 0, inspection: true, tag_id: 0, continue_window: false, photo_no: "A/001"}
+        - index: 2
+          x: 5.25
+          y: 0
+          z: 1.25
+          yaw_deg: 0
+          inspection: true
+          tag_id: 2
+          continue_window: true
+          photo_no: "第二个巡检点的独立照片编号故意超出地面媒体库存储时的文件名单项长度限制"
+    expect: failed
+    reason: 云台照片入库失败
+    check: {terminal: 0D, photos: 1, landed: true, waypoints: 2, applied: 2, matched: 2, released: 2, fused: 2}
+  - name: reject-after-takeoff
+    # Leave all physical tags and the 02 payload intact. The onboard service
+    # checks the calibration table before accepting the waypoint command.
+    experiment: {inspection: true, correction: multi}
+    replace:
+      configured_tags:
+        - {id: 0, x: -0.05, y: 0, size: 0.15}
+    expect: failed
+    reason: 航点 2 使用未知 Tag 2
+    check: {terminal: 0D, photos: 0, landed: true, waypoints: 0, jobs: 0, applied: 0, fused: 0}

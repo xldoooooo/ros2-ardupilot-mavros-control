@@ -1,0 +1,23 @@
+# Each case runs in a fresh PID, IPC and network namespace at real time.
+defaults: {mode: sitl, scene: fuyang, camera: refresh, seed: 42}
+cases:
+  - name: nominal
+    experiment: fuyang
+    check: &three {windows: [[0], [0, 2], [0, 2, 4]], waypoints: 10, jobs: 3, seen: [0, 2, 4], matched: 3, fused: 3, released: 3}
+  - name: occluded
+    experiment: {correction: multi, fault: timeout}
+    replace:
+      occluders:
+        - {points: [[-0.25,-0.2],[0.15,-0.2],[0.15,0.2],[-0.25,0.2]], color: [196,208,210]}
+    expect: failed
+    reason: 未识别到预期 Tag 0
+    check: {seen: [], accepted: 0, applied: 0, fused: 0, released: 1}
+  - name: drift-off
+    experiment: &drift {correction: "off", odin: {bias: [0, 0.12, 0]}}
+    check: {waypoints: 10, jobs: 0, applied: 0}
+  - name: drift-first
+    experiment: {<<: *drift, correction: single}
+    check: {waypoints: 10, jobs: 1, seen: [0], matched: 1, fused: 1, released: 1}
+  - name: drift-three
+    experiment: {<<: *drift, correction: multi}
+    check: *three

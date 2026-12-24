@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Virtual compressed camera for the production line estimator.
+"""Virtual ROS or shared camera for the production line estimator.
 
 The input boundary is the camera calibration, ROS image and private controller
 socket. The experiment record is write-only. No truth or scene is loaded here.
@@ -8,6 +8,7 @@ socket. The experiment record is write-only. No truth or scene is loaded here.
 import json
 import os
 import socket
+import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -70,27 +71,38 @@ def receive(sock, node, images, log):
     exit_after = float(os.environ.get("LINE_EXIT_AFTER_S", "0"))
     log.write(event="open", ns=since)
     while True:
-        rclpy.spin_once(node, timeout_sec=0.01)
+        if node is None:
+            frame = images.latest()
+        else:
+            rclpy.spin_once(node, timeout_sec=0.01)
+            frame = images.pop() if images else None
         state = drain(sock, log, state)
         now = time.time_ns()
         if exit_after and now >= since + exit_after * 1.0e9:
             log.write(event="injected_exit", ns=now)
             return
-        if not images:
+        if frame is None:
             if now - last > 300_000_000:
                 send(sock, {"status": "巡线图像中断"})
                 last = now
             continue
-        message = images.pop()
         last = now
-        stamp = message.header.stamp.sec * 1_000_000_000 + message.header.stamp.nanosec
-        if stamp < since or state is None or not limit.accept(stamp):
+        if node is None:
+            # Production Reader has already selected a frame at the requested cadence.
+            stamp, pixels = frame.stamp_ns, frame.gray
+        else:
+            stamp = frame.header.stamp.sec * 1_000_000_000 + frame.header.stamp.nanosec
+            pixels = frame.data
+        if stamp < since or state is None or (node is not None and not limit.accept(stamp)):
             continue
         if not 0 <= now - stamp <= FRAME_AGE_NS:
             send(sock, {"status": "巡线图像过期或时钟异常"})
-            log.write(stamp_ns=stamp, ready_ns=now, reason="图像过期或时钟异常", sent=False)
+            identity = {"metrics": {"sequence": frame.sequence, "mono_ns": frame.mono_ns}} if node is None else {}
+            log.write(stamp_ns=stamp, ready_ns=now, reason="图像过期或时钟异常", sent=False, **identity)
             continue
-        reply, metrics = observe(log.vision, state, message.data, stamp)
+        reply, metrics = observe(log.vision, state, pixels, stamp)
+        if node is None:
+            metrics.update(sequence=frame.sequence, mono_ns=frame.mono_ns)
         ready = time.time_ns()
         sent = ready - stamp <= FRAME_AGE_NS and send(sock, reply)
         log.write(stamp_ns=stamp, ready_ns=ready, reply=reply, metrics=metrics, sent=sent)
@@ -113,6 +125,26 @@ def main(sock):
     calibration = yaml.safe_load(Path(os.environ["LINE_ALGORITHM_CAMERA"]).read_text())
     vision = pipeline(calibration, json.loads(os.environ["LINE_SETTINGS"]))
     if not sock.recv(1, socket.MSG_PEEK):
+        return
+    if shared := os.environ.get("VISUAL_SIM_SHARED_CAMERA"):
+        from contextlib import closing
+
+        from correction_service.config import load_camera_profile
+
+        from line_follow.camera import Camera
+
+        # This file is directly executed by the controller in an isolated overlay.
+        sys.path.append(str(Path(__file__).resolve().parents[2]))
+        from visual_simulation.sitl.shared import virtual_profile
+
+        profile = virtual_profile(load_camera_profile(shared))
+        with Path(os.environ["LINE_INPUT_TRACE"]).open("a", encoding="utf-8") as output:
+            log = Inputs(vision, output)
+            with closing(Camera(profile, vision.settings.processing_rate_hz)) as camera:
+                try:
+                    receive(sock, None, camera, log)
+                finally:
+                    log.write(event="close", ns=time.time_ns())
         return
     rclpy.init(domain_id=231)
     node = rclpy.create_node("line_camera_reader", enable_rosout=False, start_parameter_services=False)

@@ -11,7 +11,7 @@ import time
 
 # SIM_JSON_Master.cpp, first ride-along instance. PWM data are never selected.
 MASTER = ("127.0.0.1", 9012)
-HEADER = struct.Struct("<QI")  # receipt Unix ns, FDM packet ordinal
+HEADER = struct.Struct("<QQI")  # Receipt Unix ns, monotonic ns, FDM packet ordinal.
 
 
 def pump(channel):
@@ -31,7 +31,7 @@ def pump(channel):
             if peer[0] != "127.0.0.1":
                 raise RuntimeError("non-local JSON peer")
             try:
-                channel.send(HEADER.pack(receipt, ordinal) + payload)
+                channel.send(HEADER.pack(receipt, time.monotonic_ns(), ordinal) + payload)
             except BlockingIOError:
                 # Ordinal gaps are counted by the recorder, never replayed as fresh data.
                 pass

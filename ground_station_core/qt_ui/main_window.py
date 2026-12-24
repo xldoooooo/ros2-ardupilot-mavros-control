@@ -658,6 +658,8 @@ class GroundStationWindow(QMainWindow):
         self.show_log_action.toggled.connect(self._set_log_visible)
         context.addAction(self.show_log_action)
         context.addAction("恢复默认布局", self._reset_layout)
+        if not getattr(self._environment, "simulation_only", False):
+            context.addAction("高保真巡检仿真…", self._inspection_station)
         context.addAction("键盘控制说明", self._show_shortcut_help)
         context.addAction("关于地面站", self._show_about)
 
@@ -917,6 +919,11 @@ class GroundStationWindow(QMainWindow):
     def _connect_signals(self) -> None:
         """连接面板意图、线程桥和主窗口业务槽。"""
         self.operations.simulation_requested.connect(self._initialize_simulation)
+        if not getattr(self._environment, "simulation_only", False):
+            button = self.operations.simulation_button
+            button.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            button.customContextMenuRequested.connect(self._simulation_menu)
+            button.setAccessibleDescription("单击启动轻量仿真，右键选择高保真巡检仿真")
         self.operations.hardware_requested.connect(self._initialize_hardware)
         self.operations.communication_test_requested.connect(
             self._test_hardware_communication
@@ -1089,6 +1096,23 @@ class GroundStationWindow(QMainWindow):
         self._auto_connect_next_attempt = time.monotonic() + self._AUTO_CONNECT_INTERVAL_MS / 1000
         self._events.info("startup", f"自动尝试连接实机服务；原点={self.operations.origin()}")
         self._connect_hardware_workflow()
+
+    def _simulation_menu(self, position) -> None:
+        """按需加载开发机仿真工作台，普通启动不依赖视觉平台。"""
+        button = self.operations.simulation_button
+        menu = QMenu(self)
+        menu.addAction("轻量仿真 · 定时校准和样例媒体", self._initialize_simulation)
+        menu.addAction("高保真巡检 · 隔离视觉闭环…", self._inspection_station)
+        menu.exec(button.mapToGlobal(position))
+
+    def _inspection_station(self) -> None:
+        """只允许从空闲 V5 切换，关闭外部通讯前先确认本轮设置。"""
+        try:
+            from visual_simulation.station import choose_session
+
+            choose_session(self)
+        except (ImportError, OSError, ValueError, RuntimeError) as exc:
+            self.activity_banner.set_message(f"巡检仿真不可用 · {exc}", LogLevel.WARN)
 
     def _initialize_simulation(self) -> None:
         """选择本地仿真工作流；SITL 使用自身 Home，不写 GUI 缓存原点。"""
@@ -3442,6 +3466,8 @@ class GroundStationWindow(QMainWindow):
 
     def finalize_process_exit(self) -> CleanupReport:
         """Qt 事件循环返回前的同步兜底；正常退出时直接复用已有结果。"""
+        if window := getattr(self, "_inspection_window", None):
+            window.finalize_process_exit()
         self._dispose_tools()
         if not self._shutting_down:
             self.preview.shutdown()

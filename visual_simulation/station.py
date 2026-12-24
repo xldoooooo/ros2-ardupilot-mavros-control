@@ -1,0 +1,414 @@
+"""V5 with an isolated simulation backend and a detachable read-only workbench."""
+
+import json
+import math
+import subprocess
+import sys
+from pathlib import Path
+
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QFileDialog,
+    QFormLayout,
+    QLabel,
+    QMenu,
+    QPushButton,
+)
+
+from ground_station_core.event_log import EventLog, LogLevel
+from ground_station_core.qt_ui.main_window import GroundStationWindow
+from ground_station_core.qt_ui.preview_scene import SceneFrame
+from ground_station_core.qt_ui.preview_tags import PreviewTags
+from ground_station_core.qt_ui.theme import apply_theme
+from ground_station_core.upstream.journal import RawFrameJournal
+from ground_station_core.upstream.models import UpstreamConnectionSnapshot
+from ground_station_core.waypoint_io import Waypoint
+
+from .recording import ROOT
+from .scene import line_paths
+from .session import Session
+
+
+class _Offline:
+    """No saved URL, sample media, polling thread or upstream transport in manual mode."""
+
+    def __init__(self):
+        self.journal = RawFrameJournal()
+
+    def snapshot(self):
+        return UpstreamConnectionSnapshot("", "", False, False, "未启用", "仅限隔离巡检")
+
+    def start(self):
+        pass
+
+    def stop(self, timeout=0):
+        pass
+
+    def reset_runtime(self):
+        pass
+
+    def observe_result(self, result):
+        pass
+
+    def observe_vehicle(self, *args, **kwargs):
+        return False
+
+
+class _LocalScene:
+    """Use the inherited telemetry only. Never open a second host DDS subscriber."""
+
+    odin = None
+
+    def __init__(self, session, show_truth):
+        self.session = session
+        self.show_truth = show_truth
+
+    def refresh(self, *args, **kwargs):
+        if self.session.ready and self.show_truth.isChecked() and self.session.truth:
+            return SceneFrame(cloud=(tuple(self.session.truth[1][:3]),))
+        return SceneFrame()
+
+    def close(self):
+        pass
+
+
+def _read_tags(path):
+    """Use the same schema with and without the ROS overlay on the desktop."""
+    try:
+        from correction_service.config import parse_tag_csv
+    except ModuleNotFoundError:
+        from correction_service.correction_service.config import parse_tag_csv
+    return parse_tag_csv(path.read_text(encoding="utf-8-sig"))
+
+
+class _Tags(PreviewTags):
+    def __init__(self, session):
+        super().__init__()
+        self.session = session
+
+    def _load_simulation(self):
+        """Read only the session-local effective file, never the lightweight demo table."""
+        if not self.session.ready:
+            return
+        try:
+            path = self.session.path / "config/correction/tag_pose.csv"
+            self._simulation = True
+            if self.source != str(path) or self.modified != path.stat().st_mtime_ns:
+                self.table = _read_tags(path)
+                self.modified = path.stat().st_mtime_ns
+                self.source = str(path)
+                self.reason = "仿真算法缓存 · 不代表物理位置"
+        except (ImportError, OSError, ValueError) as exc:
+            self.invalidate()
+            self.reason = f"仿真标记缓存不可用 · {exc}"
+
+
+class StationWindow(GroundStationWindow):
+    """Keep the real V5 editor, flight controls, gating, submission and task feedback."""
+
+    def __init__(self, session, watch=True):
+        self.session = session
+        self.open_on_ready = watch
+        self.owner = None
+        super().__init__(
+            ros_controller=session,
+            environment=session,
+            upstream_service=_Offline(),
+            event_log=EventLog(),
+            startup_preferences_path=session.root / "station.json",
+        )
+        self.setWindowTitle("V5 · 隔离巡检仿真")
+        self._auto_connect_timer.stop()
+        self.auto_connect_checkbox.hide()
+        self.login_autostart_checkbox.hide()
+        self.reboot_fcu_button.hide()
+        self.operations.hardware_slot.hide()
+        self.operations.communication_test_button.hide()
+        self.operations.origin_settings_button.hide()
+        self.operations.simulation_button.setText("启动巡检仿真")
+        self.operations.takeoff_altitude_input.setDecimals(2)
+        for key, button in self._page_buttons.items():
+            if key != "flight":
+                button.hide()
+        self.view_button = QPushButton("打开工作台")
+        self.view_button.clicked.connect(session.open_workbench)
+        self.replay_button = QPushButton("回放本轮")
+        self.replay_button.clicked.connect(self._replay)
+        self.sim_options = QPushButton("仿真选项")
+        menu = QMenu(self.sim_options)
+        menu.addAction("为当前航线指定 Tag CSV…", self._import_tags)
+        menu.addAction("撤销指定，使用航线表或会话缓存", self._clear_tags)
+        menu.addSeparator()
+        for label, action in (
+            ("遮挡 Tag", "hide_tags"),
+            ("暂停下视", "camera_stop"),
+            ("冻结 Odin", "odin_freeze"),
+            ("中断 Odin", "odin_outage"),
+        ):
+            menu.addAction(label + " 2 秒", lambda checked=False, key=action: self._inject(key))
+        self.sim_options.setMenu(menu)
+        self.bound_route = self.bound_tags = None
+        truth = QCheckBox("真值点")
+        for button in (self.view_button, self.replay_button, self.sim_options, truth):
+            self.nav_left.layout().addWidget(button)
+        self.preview._scene = _LocalScene(session, truth)
+        self.preview.tags = _Tags(session)
+        truth.toggled.connect(self.preview.layer_actions["cloud"].setChecked)
+        panel = self.waypoints
+        for index in range(1, panel.strategy_combo.count()):
+            panel.strategy_combo.model().item(index).setEnabled(False)
+        panel.tag_search.hide()
+        rows = session.scene["waypoints"]
+        if rows:
+            self.operations.takeoff_altitude_input.setValue(rows[0]["z"])
+        panel.replace_waypoints(
+            tuple(
+                Waypoint(
+                    p["x"],
+                    p["y"],
+                    p["z"],
+                    math.radians(p.get("yaw_deg", 0)),
+                    p.get("inspection", False),
+                    p.get("tag_id") is not None,
+                    p.get("tag_id") or 0,
+                    p.get("continue_window", False),
+                )
+                for p in rows
+            ),
+            session.scene["name"],
+        )
+        self._timer.timeout.connect(self._observe)
+        self._observe()
+
+    def _on_shutdown_done(self, report):
+        if self.owner:
+            self.owner.setEnabled(True)
+            self.owner.show()
+            self.owner._timer.start()
+            self.owner._auto_connect_timer.start()
+            self.owner.activity_banner.set_message("已退出隔离仿真，上位机连接保持关闭", LogLevel.INFO)
+            self.owner._upstream.start()
+            self.owner._inspection_window = None
+        super()._on_shutdown_done(report)
+
+    def _auto_connect_hardware(self):
+        """Disallow a deferred auto-connect callback even if a saved preference changes."""
+
+    def _can_switch_avoidance_backend(self, snapshot):
+        return False
+
+    def _can_switch_navigation(self, snapshot):
+        return False
+
+    def _show_page(self, key):
+        if key == "flight":
+            super()._show_page(key)
+
+    def _inject(self, action):
+        try:
+            self.session._send("inject", action=action, duration_s=2)
+            self.activity_banner.set_message(f"仿真扰动 · {action} 2 秒", LogLevel.WARN)
+        except ValueError as exc:
+            self.activity_banner.set_message(str(exc), LogLevel.WARN)
+
+    def _import_tags(self):
+        path, _ = QFileDialog.getOpenFileName(self, "绑定本轮航线的仿真算法表", "", "Tag CSV (*.csv)")
+        if not path:
+            return
+        try:
+            table = _read_tags(Path(path))
+            self.bound_tags = {
+                k: (v.x, v.y, v.z, math.degrees(v.yaw_rad), v.size_m) for k, v in table.items()
+            }
+            self.bound_route = self.waypoints.waypoints
+            self.sim_options.setText(f"仿真表 · {len(table)} 码")
+            self.activity_banner.set_message(f"仅对当前航线生效 · {path}", LogLevel.INFO)
+        except (ImportError, ValueError, OSError) as exc:
+            self._clear_tags()
+            self.activity_banner.set_message(str(exc), LogLevel.WARN)
+
+    def _clear_tags(self):
+        self.bound_route = self.bound_tags = None
+        self.sim_options.setText("仿真选项")
+
+    def _route_tags(self):
+        if self.bound_route is not None:
+            if self.bound_route == self.waypoints.waypoints:
+                return self.bound_tags
+            self._clear_tags()
+            self.activity_banner.set_message("航点已改动，已撤销本轮指定的 Tag 表", LogLevel.WARN)
+        route = getattr(self.waypoints, "route", None)
+        return route.tags if route else {}
+
+    def _send_waypoints(self, *args, **kwargs):
+        self.session.tags = self._route_tags()
+        return super()._send_waypoints(*args, **kwargs)
+
+    def _on_environment_done(self, success, message):
+        super()._on_environment_done(success, message)
+        self._observe()
+        if success and self.open_on_ready:
+            self.session.open_workbench()
+
+    def _on_cleanup_done(self, report):
+        self._clear_tags()
+        self._pending_commands.clear()
+        self._active_waypoint_ticket = None
+        self._waypoint_running = False
+        super()._on_cleanup_done(report)
+
+    def _observe(self):
+        """Coalesce editor updates. Loss of the observer cannot cancel or start a command."""
+        session, panel = self.session, self.waypoints
+        self.view_button.setEnabled(session.ready)
+        self.sim_options.setEnabled(session.ready)
+        self.replay_button.setEnabled(
+            bool(session.path and not session.worker and (session.path / "manifest.json").exists())
+        )
+        if session.ready:
+            row = panel.table.currentRow() if panel.table.selectedIndexes() else None
+            profile = (
+                panel.selected_strategy(),
+                panel.selected_reference_generator(),
+                panel.selected_tracking_controller(),
+            )
+            try:
+                session.observe(panel.waypoints, row, profile, self._route_tags())
+            except (OSError, ValueError) as exc:
+                self.activity_banner.set_message(f"观察快照写入失败 · {exc}", LogLevel.WARN)
+
+    def _replay(self):
+        subprocess.Popen(
+            [sys.executable, "-m", "visual_simulation", "workbench", "--record", str(self.session.path)],
+            cwd=ROOT,
+            stdin=subprocess.DEVNULL,
+        )
+
+
+def run(root, scene, experiment, seed, watch):
+    """Launch exclusively in simulation mode, without bootstrapping real services."""
+    app = QApplication.instance() or QApplication([])
+    apply_theme(app)
+    window = StationWindow(Session(root, scene, experiment, seed), watch)
+    window.show()
+    QTimer.singleShot(0, window._initialize_simulation)
+    try:
+        return app.exec()
+    finally:
+        window.finalize_process_exit()
+
+
+def watch(path):
+    """Attach after a restart using two small atomic snapshots. No command endpoint."""
+    from .workbench.window import WorkbenchWindow
+
+    path = Path(path)
+    manifest = json.loads((path / "manifest.json").read_text())
+    session = manifest["station_id"]
+    # Freeze survey geometry once. Changing the route must not move segment-linked tape.
+    physical = dict(manifest["scene"])
+    physical["lines"] = [
+        dict(points=points.tolist(), **{k: line[k] for k in ("color", "width") if k in line})
+        for line, points in zip(physical["lines"], line_paths(physical))
+    ]
+    physical.pop("segments", None)
+    app = QApplication.instance() or QApplication([])
+    window = WorkbenchWindow(scene=manifest["scene"], camera=manifest["camera"])
+    window.attach_session()
+    window.show()
+    revision = -1
+    selected = None
+
+    def refresh():
+        nonlocal revision, selected
+        if window.session_paused():
+            return
+        try:
+            draft, view = (json.loads((path / name).read_text()) for name in ("draft.json", "view.json"))
+            if draft["session"] != session or view["session"] != session:
+                raise ValueError("快照不属于当前会话")
+            if json.loads((path / "manifest.json").read_text())["status"] != "running":
+                window.update_session(status="会话已结束 · 可回放本轮记录")
+                timer.stop()
+                return
+            scene = None
+            if draft["revision"] > revision:
+                revision, selected = draft["revision"], draft["selected"]
+                scene = dict(physical, waypoints=draft["points"])
+            pose = view["truth"][1] if view["truth"] else None
+            window.update_session(
+                scene, pose, selected, f"{session[:8]} · 草稿 {revision} · {view['detail']}"
+            )
+        except (KeyError, OSError, ValueError) as exc:
+            window.update_session(status=f"观察数据不可用 · {exc}")
+
+    timer = QTimer(window)
+    timer.timeout.connect(refresh)
+    timer.start(100)
+    return app.exec()
+
+
+def choose_session(owner):
+    """Transfer an idle V5 window to a simulation-only backend with no saved transports."""
+
+    def idle():
+        return not (
+            owner._environment_active
+            or owner._workflow_busy
+            or owner._communication_busy
+            or owner._pending_commands
+            or owner._ros.ready
+            or owner._shutting_down
+            or owner.auto_connect_checkbox.isChecked()
+            or owner._upstream_sequence
+        )
+
+    if not idle():
+        raise ValueError("请先停止已有会话、关闭实机自动连接")
+    dialog = QDialog(owner)
+    dialog.setWindowTitle("初始化高保真巡检仿真")
+    layout = QFormLayout(dialog)
+    scenes, profiles = QComboBox(), QComboBox()
+    scenes.addItems(["fuyang", "standard", "tag13"])
+    profiles.addItem("无注入偏差", "fuyang")
+    profiles.addItem("横向 +0.20 m", "multi")
+    layout.addRow("场景", scenes)
+    layout.addRow("机型和镜头", QLabel("ArduCopter + · refresh 1920 × 1200"))
+    layout.addRow("定位误差", profiles)
+    observer = QCheckBox("就绪后打开三维工作台")
+    observer.setChecked(True)
+    layout.addRow(observer)
+    layout.addRow(
+        QLabel(
+            "此操作将断开上位机，仅启用本机隔离 SITL。\n手动起降与发点，生产视觉校准。媒体和外部通讯关闭。"
+        )
+    )
+    buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+    buttons.accepted.connect(dialog.accept)
+    buttons.rejected.connect(dialog.reject)
+    layout.addRow(buttons)
+    if not dialog.exec() or not idle():
+        return
+    session = Session(ROOT / "visual_simulation/local/stations", scenes.currentText(), profiles.currentData())
+    if not owner._upstream.stop():
+        raise RuntimeError("上位机或轻量媒体尚未停止")
+    try:
+        owner._dispose_tools()
+        child = StationWindow(session, observer.isChecked())
+    except Exception:
+        owner._upstream.start()
+        raise
+    owner._auto_connect_timer.stop()
+    owner._timer.stop()
+    owner.setEnabled(False)
+    owner.hide()
+    child.owner = owner
+    owner._inspection_window = child
+    child.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+    child.show()
+    child._initialize_simulation()

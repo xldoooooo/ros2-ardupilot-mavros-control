@@ -232,6 +232,65 @@ def synchronization(recording):
         }
 
 
+def _timing(rows):
+    """Separate physics cadence from reception bursts and record which wall clock was available."""
+    if len(rows) < 2 or any("source_s" not in r or "arrival_ns" not in r for r in rows):
+        return None
+    clock = "monotonic_ns" if all("monotonic_ns" in r for r in rows) else "arrival_ns"
+    span = (rows[-1][clock] - rows[0][clock]) / 1e9
+    source = np.array([r["source_s"] for r in rows])
+    elapsed = float(source[-1] - source[0])
+    return {
+        "clock": clock,
+        "source_s": elapsed,
+        "wall_s": span,
+        "ratio": elapsed / span if span > 0 else None,
+        "source_ms": stats(np.diff(source) * 1000),
+        "arrival_ms": stats(np.diff([r[clock] for r in rows]) / 1e6),
+    }
+
+
+def _holds(recording, waypoints):
+    """Report physical error during final hold separately from the leg transition and landing."""
+    rows = recording.streams.get("truth", [])
+    ends = []
+    for e in recording.streams.get("events", []):
+        if e["stage"] != "command" or not e.get("command"):
+            continue
+        if e["command"] == "waypoints" and e.get("final"):
+            leg = next((w for w in waypoints if w["t"] == e["t"]), None)
+            if leg:
+                ends.append({"start_s": e["t"], "target": leg["target"][:3]})
+        elif ends and "end_s" not in ends[-1]:
+            ends[-1]["end_s"] = e["t"]
+    for hold in ends:
+        start = bisect_left(rows, hold["start_s"], key=TIME)
+        stop = bisect_left(rows, hold.get("end_s", float("inf")), key=TIME)
+        x, y, z = hold["target"]
+        hold["xy_m"] = stats(hypot(r["pose"][0] - x, r["pose"][1] - y) for r in rows[start:stop])
+        hold["vertical_m"] = stats(abs(r["pose"][2] - z) for r in rows[start:stop])
+    return ends
+
+
+def _camera_recovery(streams):
+    """Use exposure times, not the later detector output, to reject stale samples after recovery."""
+    recoveries = []
+    for event in streams.get("events", []):
+        if event["stage"] != "disturbance_end" or event["detail"] != "camera_stop":
+            continue
+        end = event["t"]
+        samples = [r for r in streams.get("results", []) if r.get("valid") and r["t"] >= end]
+        recoveries.append(
+            {
+                "resumed_s": end,
+                "accepted": len(samples),
+                "fresh": bool(samples)
+                and all(r.get("source_t") is not None and r["source_t"] >= end for r in samples),
+            }
+        )
+    return recoveries
+
+
 def evaluate(recording):
     """Pure recomputation from a stored record, also used by the live workbench."""
     curves = series(recording)
@@ -259,6 +318,33 @@ def evaluate(recording):
         from .phases import phases
 
         metrics.update(phases(recording))
+        metrics["camera_recovery"] = _camera_recovery(recording.streams)
+        metrics["timing"] = _timing(recording.streams.get("truth", []))
+        metrics["scan_count"] = len(recording.streams.get("scans", []))
+        metrics["disturbances"] = [
+            event["detail"]
+            for event in recording.streams.get("events", [])
+            if event["stage"] == "disturbance"
+        ]
+        metrics["final_holds"] = _holds(recording, metrics["waypoints"])
+        statuses = recording.streams.get("status", [])
+        if statuses:
+            last = statuses[-1]
+            metrics["ever_armed"] = any(row["armed"] for row in statuses)
+            metrics["landed"] = not last["armed"] and last.get("on_ground")
+            if metrics["landed"]:
+                physical = recording.at("truth", last["t"], MAX_ALIGNMENT_S)
+                metrics["ground_position_m"] = physical["pose"][:3] if physical else None
+        world = recording.manifest["scene"].get("world")
+        if world and world.get("boxes") and recording.manifest["status"] != "running":
+            from .scanner import clearance, planned_clearance
+
+            metrics["clearance"] = clearance(
+                recording.streams.get("truth"), world["boxes"], world.get("body")
+            )
+            metrics["planned_clearance"] = planned_clearance(
+                recording.streams.get("plans", []), world["boxes"]
+            )
         metrics["resolution"] = resolution(recording.streams.get("truth", []))
         samples = list(synchronization(recording))
         distances = [
@@ -284,7 +370,15 @@ def export(recording, path):
     """Export numeric curves and events without replacing the original recording."""
     target = Path(path)
     target.mkdir(parents=True, exist_ok=True)
-    write_json(target / "metrics.json", evaluate(recording))
+    summary = evaluate(recording)
+    write_json(target / "metrics.json", summary)
+    inventory = recording.path / "media/inventory.json"
+    if inventory.is_file():
+        write_json(target / "media.json", json.loads(inventory.read_text()))
+    if summary.get("waypoints"):
+        _csv(target / "waypoints.csv", ["waypoint", "t_s", "true_xy_m", "approach_xy_m"],
+             ((r["waypoint"] + 1, r["t"], r.get("truth", {}).get("xy_m"),
+               r.get("approach_truth", {}).get("xy_m")) for r in summary["waypoints"]))
     _csv(
         target / "series.csv",
         ["series", "t_s", "value_SI"],

@@ -1,0 +1,3 @@
+# Real production Tag detector and EKF, no deliberate odometry or lens error.
+correction: multi
+video: {residual_px: 0}

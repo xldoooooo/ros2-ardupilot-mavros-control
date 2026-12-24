@@ -46,7 +46,7 @@ def local_env():
     }
 
 
-def launch(spec):
+def spawn(spec, *, control=None):
     """Pass resolved inputs to a worker in private network, IPC, mount and PID namespaces."""
     env = local_env()
     base = Path(os.environ.get("ARDUPILOT_ROOT", ROOT.parent / "ardupilot")).expanduser().resolve()
@@ -72,11 +72,27 @@ def launch(spec):
         "sitl",
         sys.executable,
     ]
-    process = subprocess.Popen(cmd, cwd=ROOT, env=env, stdin=subprocess.PIPE, start_new_session=True)
+    inherited = ()
+    if control is not None:
+        inherited = (control.fileno(),)
+        spec["station_fd"] = control.fileno()
+    process = subprocess.Popen(cmd, cwd=ROOT, env=env, stdin=subprocess.PIPE,
+                               start_new_session=True, pass_fds=inherited)
     # A closed pipe, including a disappearing GUI, requests orderly simulation shutdown.
     try:
         process.stdin.write((json.dumps(spec, allow_nan=False) + "\n").encode())
         process.stdin.flush()
+    except BaseException:
+        process.stdin.close()
+        process.wait()
+        raise
+    return process
+
+
+def launch(spec):
+    """Run an autonomous experiment. No station command channel is inherited."""
+    process = spawn(spec)
+    try:
         return process.wait()
     except KeyboardInterrupt:
         process.stdin.close()
@@ -120,19 +136,16 @@ def verify_sockets(processes, controller, node):
     ):
         raise RuntimeError("仿真 ROS context 不匹配")
     links = subprocess.check_output(["ss", "-Hntp", "state", "established"], text=True)
-    # Check MAVROS and the SITL telemetry/parameter link in both directions.
-    for key, port, port_column in (
-        ("sitl", 5762, 2),
-        ("mavros", 5762, 3),
-        ("sitl", 5760, 2),
-        ("telemetry", 5760, 3),
-    ):
-        pid = os.getpid() if key == "telemetry" else processes[key].pid
-        if not any(
-            f"pid={pid}," in row and row.split()[port_column] == f"127.0.0.1:{port}"
-            for row in links.splitlines()
-        ):
-            raise RuntimeError(f"未核实 {key} 端点或归属进程 {pid}\n{links}")
+    # Match the *same* connection in both directions, including the ephemeral port.
+    for port, peer in ((5762, processes["mavros"].pid), (5760, os.getpid())):
+        address = f"127.0.0.1:{port}"
+        servers = [row for row in links.splitlines() if row.split()[2] == address]
+        clients = [row for row in links.splitlines() if row.split()[3] == address]
+        if (len(servers) != 1 or len(clients) != 1
+                or f'pid={processes["sitl"].pid},' not in servers[0]
+                or f"pid={peer}," not in clients[0]
+                or servers[0].split()[3] != clients[0].split()[2]):
+            raise RuntimeError(f"未核实 {address} 唯一端点或归属进程\n{links}")
     datagrams = subprocess.check_output(["ss", "-Hnup", "state", "established"], text=True)
     for kind, connections in (("TCP", links), ("UDP", datagrams)):
         for line in connections.splitlines():

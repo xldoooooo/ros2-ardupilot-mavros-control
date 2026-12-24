@@ -1,0 +1,19 @@
+# Independent restarts with separate command UUIDs and media roots.
+defaults: {mode: sitl, scene: fuyang, camera: refresh, seed: 42}
+cases:
+  - name: round-one
+    experiment: &profile {inspection: true, correction: multi}
+    check: &evidence
+      terminal: "08"
+      photos: 10
+      landed: true
+      waypoints: 10
+      jobs: 3
+      seen: [0, 2, 4]
+      applied: 3
+      matched: 3
+      fused: 3
+      released: 3
+  - name: round-two
+    experiment: *profile
+    check: *evidence

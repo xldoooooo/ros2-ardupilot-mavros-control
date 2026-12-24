@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
 
 from ..camera import load_camera
 from ..experiment import load_experiment
+from ..sitl.isolation import workspace
 from .editor import ConfigDialog
 from .ui import button, combo, decimal, label, row
 
@@ -25,7 +26,28 @@ PLATFORM = Path(__file__).resolve().parents[1]
 RUNS = PLATFORM / "local" / "runs"
 EXPERIMENTS = PLATFORM / "experiments"
 CORRECTION = {"off": "无修正", "single": "仅首次 Tag", "multi": "多 Tag 滑窗"}
-STRATEGY = {"straight": "直线", "line": "巡线", "line_no_camera": "巡线 · 未启动相机"}
+STRATEGY = {"straight": "直线", "line": "巡线", "line_no_camera": "巡线 · 未启动相机",
+            "hover_on_obstacle": "遇障悬停 · 模拟 CHECK_LINE", "native_hover": "遇障悬停 · 原生规划",
+            "avoid": "自主避障 · 原生规划"}
+
+
+def strategy_key(options):
+    """Label simulated CHECK_LINE separately from the native planner."""
+    strategy = options.get("strategy", "straight")
+    if strategy == "hover_on_obstacle" and options.get("native_planner"):
+        return "native_hover"
+    return strategy
+
+
+def planner_available():
+    """Check the selected overlay. The isolated launch still verifies actual services."""
+    root = workspace()
+    try:
+        planner = Path((root / "planner-root").read_text(encoding="utf8").strip())
+    except (OSError, ValueError):
+        return False
+    return ((planner / "install/path_planning/lib/path_planning/path_planning_node").is_file()
+            and (root / "install/avoidance_bridge/lib/avoidance_bridge/avoidance_bridge_node").is_file())
 
 
 def _presets():
@@ -55,6 +77,10 @@ class Settings(QDialog):
         self.seed.setValue(seed)
         self.correction = combo(CORRECTION.values())
         self.strategy = combo(STRATEGY.values())
+        if not planner_available():
+            for key in ("native_hover", "avoid"):
+                self.strategy.model().item(tuple(STRATEGY).index(key)).setEnabled(False)
+            self.strategy.setToolTip("未找到原生规划器与桥，请用 VISUAL_SIM_AVOIDANCE=1 构建隔离副本。")
         self.calibration = QLineEdit()
         self.calibration.setPlaceholderText("留空与渲染镜头一致，也可填 standard 或 refresh")
         self.rectify = QCheckBox("去畸变")
@@ -101,7 +127,7 @@ class Settings(QDialog):
         elif calibration is not None and not isinstance(calibration, str):
             raise ValueError("算法标定需要镜头名称、文件路径或内嵌档案")
         self.options = options
-        self.strategy.setCurrentIndex(list(STRATEGY).index(options.get("strategy", "straight")))
+        self.strategy.setCurrentIndex(list(STRATEGY).index(strategy_key(options)))
         self.correction.setCurrentIndex(list(CORRECTION).index(options["correction"]))
         self.calibration_label = calibration or ""
         self.calibration.setText(self.calibration_label)
@@ -125,7 +151,9 @@ class Settings(QDialog):
 
     def updated(self):
         cfg = deepcopy(self.options)
-        cfg["strategy"] = tuple(STRATEGY)[self.strategy.currentIndex()]
+        choice = tuple(STRATEGY)[self.strategy.currentIndex()]
+        cfg["native_planner"] = choice in ("native_hover", "avoid")
+        cfg["strategy"] = "hover_on_obstacle" if choice == "native_hover" else choice
         if cfg["strategy"] != "line":
             cfg["line_exit_after_s"] = 0.
         cfg["correction"] = tuple(CORRECTION)[self.correction.currentIndex()]

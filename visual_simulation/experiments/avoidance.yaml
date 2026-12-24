@@ -1,0 +1,36 @@
+defaults: {mode: sitl, scene: aisle, camera: refresh, seed: 42}
+cases:
+  - name: clear
+    experiment: &line {strategy: hover_on_obstacle, native_planner: true}
+    check: &safe {waypoints: 2, planner: true, collision: false, landed: true}
+  - name: avoid
+    experiment: {strategy: avoid, native_planner: true}
+    replace:
+      world:
+        lidar: &lidar {offset: [0.10, 0, 0.02], rpy_deg: [0, 0, 0], fov_deg: [110, 70], step_deg: 2, range_m: 12, noise_m: 0, hz: 10}
+        boxes:
+          - &left {id: rack-left, kind: rack, center: [2, 2.5, 2], size: [10, 1, 4]}
+          - &right {id: rack-right, kind: rack, center: [2, -2.5, 2], size: [10, 1, 4]}
+          - &east {id: east, kind: wall, center: [6, 0, 2], size: [0.2, 6, 4]}
+          - &column {id: pole, kind: column, center: [2.5, 0, 1.5], size: [0.36, 0.36, 3]}
+    check: *safe
+  - name: recover
+    experiment: *line
+    replace:
+      world:
+        lidar: *lidar
+        boxes:
+          - *left
+          - *right
+          - *east
+          - {<<: *column, active_s: [21, 25]}
+    check: *safe
+  - name: blocked
+    experiment: *line
+    replace:
+      world:
+        lidar: *lidar
+        boxes: [*left, *right, *east, *column]
+    expect: failed
+    reason: 超时
+    check: {planner: true, collision: false, landed: true}

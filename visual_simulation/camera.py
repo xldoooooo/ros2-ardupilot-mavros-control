@@ -20,8 +20,18 @@ import yaml
 from .ground import SKY, Ground, clip_polygon, map_image, tag_extent, tag_image
 from .scene import DEFAULT_WIDTH, tag_corners
 
-__all__ = ["Projection", "Renderer", "camera_transform", "image_camera", "load_camera", "map_image",
-           "tag_extent", "tag_image", "validate_effects"]
+__all__ = [
+    "Projection",
+    "Renderer",
+    "camera_transform",
+    "image_camera",
+    "load_camera",
+    "map_image",
+    "scene_camera",
+    "tag_extent",
+    "tag_image",
+    "validate_effects",
+]
 
 CAMERAS = Path(__file__).with_name("cameras")
 # The final fixed-point OpenCV maps have 1/32 px quantization. Interpolate the
@@ -65,6 +75,20 @@ def load_camera(name_or_path="refresh") -> dict:
         raise ValueError("T_fcu_camera 应为相机光学系到 FCU 的 4×4 刚体变换")
     profile.update(K=k.tolist(), D=d.tolist(), T_fcu_camera=mount.tolist())
     return profile
+
+
+def scene_camera(scene, camera):
+    """Override only the physical mount. Keep the algorithm's calibration independent."""
+    lens = load_camera(camera)
+    down = scene.get("world", {}).get("cameras", {}).get("down")
+    if down:
+        # Zero angles point forward. Optical right, down, forward are -Y, -Z, X in FLU.
+        optical = np.array([[0, 0, 1, 0], [-1, 0, 0, 0], [0, -1, 0, 0], [0, 0, 0, 1]])
+        rotation, offset = camera_transform([*down["offset"], *np.radians(down["rpy_deg"])], optical)
+        mount = np.eye(4)
+        mount[:3, :3], mount[:3, 3] = rotation, offset
+        lens["T_fcu_camera"] = mount.tolist()
+    return lens
 
 
 def image_camera(lens, video):

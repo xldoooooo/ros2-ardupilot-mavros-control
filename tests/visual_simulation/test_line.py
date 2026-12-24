@@ -16,7 +16,13 @@ from visual_simulation.camera import load_camera
 from visual_simulation.experiment import load_experiment
 from visual_simulation.line.audit import residual
 from visual_simulation.line.collect import append_line
-from visual_simulation.line.compare import compare, profile, report, stream_timing
+from visual_simulation.line.compare import (
+    _trials,
+    compare,
+    profile,
+    report,
+    stream_timing,
+)
 from visual_simulation.line.overlay import image_result, status, virtual_segment
 from visual_simulation.line.plan import expand
 from visual_simulation.line.replay import verify
@@ -24,6 +30,24 @@ from visual_simulation.line.ros_input import Inputs, observe, pipeline
 from visual_simulation.line.score import KEYS, coverage
 from visual_simulation.recording import Recorder, Recording
 from visual_simulation.scene import load_scene, validate_scene
+
+
+def test_pairing_uses_selected_attempt_without_renaming_a_case(tmp_path):
+    for name in ("aisle-straight", "aisle-line", "aisle-line.attempt-2"):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "metrics.json").touch()
+    assert len(list(_trials(tmp_path))) == 3
+    index = tmp_path / "batch.json"
+    cases = [{"name": "aisle-straight"}, {"name": "aisle-line", "record": "aisle-line.attempt-2"}]
+    index.write_text(json.dumps(cases))
+    assert list(_trials(tmp_path)) == [
+        ("aisle-straight", tmp_path / "aisle-straight"),
+        ("aisle-line", tmp_path / "aisle-line.attempt-2"),
+    ]
+    cases[1]["record"] = "../stale"
+    index.write_text(json.dumps(cases))
+    with pytest.raises(ValueError, match="记录目录"):
+        list(_trials(tmp_path))
 
 
 def test_delivery_gap_can_be_invisible_in_source_time():

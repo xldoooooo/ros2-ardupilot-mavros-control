@@ -1,0 +1,8 @@
+# Explicit two-stop commissioning case. The production fuyang profile needs point 3.
+name: 两点仿真巡检
+route_ids: ["short"]
+point_overrides:
+  - point_index: 1
+    calibration: {tag_id: 0, continue_window: false}
+  - point_index: 2
+    calibration: {tag_id: 2, continue_window: true}

@@ -29,17 +29,20 @@ from .ui import button, combo, decimal, label, row
 
 LAYERS = {
     "waypoints": "航点", "lines": "黑线", "tags": "Tag", "occluders": "遮挡",
-    "segments": "航段", "configured_tags": "校准表",
+    "segments": "航段", "configured_tags": "校准表", "boxes": "碰撞体", "targets": "巡检目标",
 }
 COLUMNS = {
     "waypoints": {"x": "X · m", "y": "Y · m", "z": "Z · m", "yaw_deg": "航向 °",
-                  "tag_id": "校准 ID", "continue_window": "沿窗"},
+                  "tag_id": "校准 ID", "continue_window": "沿窗", "inspection": "巡检"},
     "lines": {"segment": "航段 #", "start": "起点 / 距离", "end": "终点 / 距离", "width": "宽 m",
               "offset": "左偏 m", "bend": "弯曲 m", "points": "折线坐标"},
     "tags": {"id": "ID", "x": "X · m", "y": "Y · m", "size": "边长 m", "yaw_deg": "朝向 °",
              "family": "家族", "occlusion": "遮挡率", "texture": "纹理"},
     "occluders": {"points": "顶点列表 [x, y] · m", "color": "颜色 [B, G, R]"},
     "segments": {0: "起点 #", 1: "终点 #"},
+    "boxes": {"id": "ID", "kind": "种类", "center": "中心 [X,Y,Z]", "size": "尺寸 [X,Y,Z]",
+              "active_s": "生效 [起,止) s"},
+    "targets": {"id": "ID", "center": "中心 [X,Y,Z]", "size": "尺寸 [X,Y,Z]"},
 }
 COLUMNS["configured_tags"] = COLUMNS["tags"]
 # Unspecified layer data stays implicit until the first edit.
@@ -50,6 +53,8 @@ HINTS = {
     "occluders": "地面多边形至少三个点。拖动顶点可改变大小。",
     "segments": "航点编号从 0 开始。缺省按相邻航点连线。",
     "configured_tags": "独立编辑服务使用的 Tag 表。恢复跟随后按实际布置生成。",
+    "boxes": "种类 rack / wall / column。中心与尺寸用米。二维拖动只改 XY，独立 GLB 和目标不随动。",
+    "targets": "合成目标中心和尺寸用米。移动目标不改变任务航点。",
 }
 
 
@@ -235,7 +240,13 @@ class SceneTable(QWidget):
             return scene.get(self.layer, deepcopy(scene["tags"]))
         if self.layer == "segments":
             return scene.get("segments", [[i, i+1] for i in range(len(scene["waypoints"])-1)])
+        if self.layer in ("boxes", "targets"):
+            return scene.get("world", {}).get(self.layer, [])
         return scene[self.layer]
+
+    def _store(self, scene, items):
+        owner = scene.setdefault("world", {}) if self.layer in ("boxes", "targets") else scene
+        owner[self.layer] = items
 
     def set_scene(self, scene):
         self.scene = self.saved = scene
@@ -289,7 +300,7 @@ class SceneTable(QWidget):
         self.reset.setEnabled(layer in self.scene)
         self.undo.setEnabled(bool(self.undo_stack))
         self.redo.setEnabled(bool(self.redo_stack))
-        prefix = "自动跟随  ·  " if layer not in self.scene else ""
+        prefix = "自动跟随  ·  " if layer in ("segments", "configured_tags") and layer not in self.scene else ""
         self.hint.setText(prefix + HINTS[layer])
         index = self.table.currentRow() if select is None else select
         with QSignalBlocker(self.table):
@@ -320,8 +331,9 @@ class SceneTable(QWidget):
         key = list(COLUMNS[layer])[col]
         value = self.table.item(index, col).text().strip()
         result = deepcopy(self.scene)
-        result[layer] = self._items(result)
-        item = result[layer][index]
+        items = self._items(result)
+        self._store(result, items)
+        item = items[index]
         try:
             if not value and layer != "segments":
                 item.pop(key, None)
@@ -354,12 +366,18 @@ class SceneTable(QWidget):
             used = {tag["id"] for tag in objects}
             tag_id = next(i for i in range(len(used)+1) if i not in used)
             item = {"id": tag_id, "x": x, "y": y, "size": .15, "family": "tag36h11", "yaw_deg": 0}
+        elif layer in ("boxes", "targets"):
+            ids = {obj["id"] for obj in objects}
+            number = next(k for k in range(1, len(ids)+2) if k not in ids)
+            item = {"id": number, "center": [x, y, 1.], "size": [.35, .02, .3]}
+            if layer == "boxes":
+                item.update(kind="column", size=[.25, .25, 2.])
         elif layer == "occluders":
             item = {"points": [[x-.1,y-.1], [x+.1,y-.1], [x+.1,y+.1], [x-.1,y+.1]],
                         "color": [150, 150, 150]}
         else:
             item = [0, 1]
-        result[layer] = [*objects, item]
+        self._store(result, [*objects, item])
         self.commit(result, select=len(objects))
 
     def duplicate(self):
@@ -367,15 +385,20 @@ class SceneTable(QWidget):
         if index >= 0:
             result = deepcopy(self.scene)
             items = self._items(result)
-            result[self.layer] = [*items, deepcopy(items[index])]
+            obj = deepcopy(items[index])
+            if self.layer in ("boxes", "targets"):
+                ids = {item["id"] for item in items}
+                obj["id"] = next(k for k in range(1, len(ids)+2) if k not in ids)
+            self._store(result, [*items, obj])
             self.commit(result, select=len(items))
 
     def delete(self):
         index = self.table.currentRow()
         if index >= 0:
             result = deepcopy(self.scene)
-            result[self.layer] = self._items(result)
-            del result[self.layer][index]
+            items = self._items(result)
+            del items[index]
+            self._store(result, items)
             self.commit(result)
 
     def restore_default(self):
@@ -386,10 +409,13 @@ class SceneTable(QWidget):
     def move_object(self, layer, index, vertex, xy):
         """Move a handle while retaining the original waypoint/distance representation."""
         result = deepcopy(self.scene)
-        item = result[layer][index]
+        owner = result["world"] if layer in ("boxes", "targets") else result
+        item = owner[layer][index]
         xy = [round(float(value), 5) for value in xy]
         if layer in ("tags", "waypoints"):
             item["x"], item["y"] = xy
+        elif layer in ("boxes", "targets"):
+            item["center"][:2] = xy
         elif "points" in item:
             item["points"][vertex] = xy
         else:

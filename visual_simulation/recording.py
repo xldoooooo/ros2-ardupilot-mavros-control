@@ -37,6 +37,18 @@ def write_json(path, data):
     temp.replace(path)
 
 
+def batch_records(root):
+    """Follow the batch's selected attempt while retaining each logical case name."""
+    rows = json.loads((root / "batch.json").read_text())
+    if not rows:
+        raise ValueError("批次尚无结果")
+    for row in rows:
+        name = row.get("record", row["name"])
+        if not isinstance(name, str) or not name or name.startswith(".") or Path(name).name != name:
+            raise ValueError(f"记录目录无效 {name}")
+        yield row, root / name
+
+
 def revision():
     """Record the commit and a content fingerprint of this checkout during development."""
     try:
@@ -73,6 +85,7 @@ class Recorder:
             raise FileExistsError(f"记录目录非空，拒绝覆盖 {self.path}")
         (self.path / "frames").mkdir()
         self._lock = threading.Lock()
+        self.stages = set()
         self._stream = (self.path / "timeline.jsonl").open("x", encoding="utf-8", buffering=1)
         sources = {
             obj[key]
@@ -80,6 +93,9 @@ class Recorder:
             for key in ("texture", "editable_texture")
             if obj.get(key)
         }
+        model = scene.get("world", {}).get("asset")
+        if model and Path(model).is_file():
+            sources.add(model)
         versions = {str(p): sha256(p) for p in sorted(sources)}
         save_scene(scene, self.path / "scene.yaml")
         # Snapshot file paths are portable. Input textures are referenced by hash.
@@ -140,6 +156,7 @@ class Recorder:
 
     def event(self, stage, detail, **fields):
         self.append("events", fields.pop("t", self.seconds()), stage=stage, detail=detail, **fields)
+        self.stages.add(stage)
 
     def close(self, status, **fields):
         self._stream.close()

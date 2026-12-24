@@ -1,6 +1,6 @@
 """Supply a virtual camera lease to the production correction node.
 
-This process receives only calibration, ROS images, raw odometry and protocol
+This process receives only calibration, virtual images, raw odometry and protocol
 messages. It never imports a scene, renderer, error generator or truth stream.
 """
 
@@ -20,6 +20,7 @@ from .isolation import workspace
 sys.path.insert(0, str(workspace() / "correction_service"))
 from correction_service.geometry import configured_tag_from_standard
 from correction_service.node import CorrectionServiceNode
+from correction_service.shared_camera import Reader
 
 
 class VirtualCamera:
@@ -66,21 +67,50 @@ class _ObservedDetector:
         self.last = self.detector.detect_compressed(data, tags)
         return self.last
 
+    def detect(self, gray, tags):
+        self.last = self.detector.detect(gray, tags)
+        return self.last
+
+
+class _SharedReader(Reader):
+    """Record the formal job's lease without changing the shared read or selection."""
+
+    def __init__(self, publish, profile, **options):
+        super().__init__(profile, **options)
+        self.publish = publish
+        self.publish("camera", "申请共享虚拟相机", action="open")
+
+    def close(self):
+        super().close()
+        if hasattr(self, "publish"):
+            self.publish("camera", "释放共享虚拟相机", action="release")
+            delay = float(os.environ.get("VISUAL_SIM_RELEASE_DELAY", "0"))
+            if delay > 0:
+                time.sleep(delay)
+
 
 class CalibrationNode(CorrectionServiceNode):
     """Attach read-only evidence to the unmodified FIRST/NEXT transaction."""
 
-    # Both the watch and the job use the isolated JPEG feed, never a UVC device.
-    virtual_camera = True
-
     def __init__(self, directory):
+        # Select the production shared reader for both precheck and formal capture.
+        shared = os.environ.get("VISUAL_SIM_SHARED_CAMERA")
+        if shared and os.path.realpath(shared) != os.path.realpath(directory):
+            raise RuntimeError("共享下视与校准档案不属于同一会话")
+        self.virtual_camera = not shared
         super().__init__(parameter_overrides=[Parameter("config_dir", value=directory)])
+        if shared:
+            from .shared import virtual_profile
+
+            self.config = virtual_profile(self.config)
         if not self.config.detection.roi_enabled:
             raise ValueError("虚拟 MJPEG 输入需要原分辨率 JPEG 检测路径")
         self._detector = _ObservedDetector(self._detector)
         self.trace = self.create_publisher(String, "/visual_simulation/observations", 100)
 
     def camera_factory(self, *args, **kwargs):
+        if not self.virtual_camera:
+            return _SharedReader(self._emit, *args, **kwargs)
         return VirtualCamera(self._emit)
 
     def _emit(self, stage, detail, **data):
@@ -111,6 +141,8 @@ class CalibrationNode(CorrectionServiceNode):
             "roi": batch.roi_used,
             "seen_ids": list(map(int, batch.marker_ids)),
         }
+        if not self.virtual_camera:
+            quality.update(sequence=image.sequence, mono_ns=image.mono_ns)
         estimate = {}
         if batch.detections:
             detection = batch.detections[0]

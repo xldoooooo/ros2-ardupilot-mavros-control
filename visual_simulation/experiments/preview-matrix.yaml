@@ -1,0 +1,8 @@
+# No flight services. Four small deterministic exposure jobs for checking a batch host.
+defaults: {mode: sample, camera: refresh}
+matrix: {scene: [fuyang, standard], seed: [42, 43]}
+cases:
+  - name: camera
+    experiment:
+      sample: {pose: [0, 0, 1.25, 0, 0, 0], hold_s: 0.5}
+      video: {fps: 10, jitter_s: 0.005, residual_px: 0}

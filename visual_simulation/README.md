@@ -1,4 +1,6 @@
-# 下视视觉仿真与闭环评测
+# 巡检飞行仿真与下视闭环评测
+
+**[十点巡检与无界面批处理](integration.md)** 支持隔离 V5 手动飞行、只读三维工作台、本机 02/03 自动巡检、共享下视、原生避障、故障注入及中断续跑。直接运行 `.venv/bin/python -m visual_simulation station` 进入 V5 待命。首次飞行先按下文构建。
 
 在开发机编辑平面地面、预览虚拟相机，可选已知轨迹、实飞日志或本机 ArduPilot SITL 生成记录。闭环使用项目航点策略、MAVROS、机载 PD+DOB、生产 extnav 桥和 Tag 校准服务。黑线在直线策略下只参与成像和标注，也可用于[巡线对照](line/README.md)。
 
@@ -40,6 +42,8 @@ d=$v/local/demo
 
 | 场景 | 布置 |
 | --- | --- |
+| [fuyang](scenes/fuyang.yaml) | 合成四层十点通道，[巡检 CSV](scenes/fuyang.csv)、独立物理码和算法表、云台目标 |
+| [aisle](scenes/aisle.yaml) | 4 m 点云与原生规划用例，见[避障批次](experiments/avoidance.yaml) |
 | [standard](scenes/standard.yaml) | 0、3、6 m 三码往返，航点依次开启 FIRST、NEXT、NEXT、FIRST、NEXT |
 | [broken](scenes/broken.yaml) | 13 m，仅有 [0.4, 1.2]、[4, 4.15]、[7.2, 11.6] m 三段，无 Tag |
 | [tags](scenes/tags.yaml) | 纯 Tag，中心位于 0、5.06、13.22 m |
@@ -82,7 +86,7 @@ d=$v/local/research
 
 - [基线](experiments/baselines.yaml)含零偏、横向和沿向偏差、正负航向、组合、重复保持及独立侧向受力。[轴向](experiments/axes.yaml)另有原地转向、升高、错误表值、不同首点和慢融合。[故障](experiments/faults.yaml)按实际终态、拒绝原因与指定证据判定。`status=failed` 与 `passed=true` 同时出现表示观测到预期保护。
 - [时间配对](experiments/timing.yaml)在 400 ms 交付延迟下只改变相机时钟。第二例复现实测风险，即使服务接受样本，曝光与 raw 仍可能相差约 350 ms。可在导出的 `synchronization.csv` 核对。
-- [航线](experiments/routes.yaml)覆盖长缺线、重获、全程无黑线、真实纹理成败及[复合扰动](experiments/stress.yaml)。批处理逐项写入 `batch.json`。续跑时使用原计划、相同 `--output` 和 `--resume`。保留所有原记录，若中断的子目录仍在，先另存它再续跑。
+- [航线](experiments/routes.yaml)覆盖长缺线、重获、全程无黑线、真实纹理成败及[复合扰动](experiments/stress.yaml)。批处理逐项写入 `batch.json`。续跑时使用原计划、相同 `--output` 和 `--resume`。保留所有原记录，未完成案例自动写入新目录 `.attempt-N`，以批次清单中的 `record` 为准。
 - `compare` 以首条记录为参照。用同一命令纳入全部重复记录才能计入其波动。数值、图表和完整阶段指标见 `comparison.csv`、`comparison.json` 和 PNG。实验保存原始时间戳、输出、事件、配置、哈希和 `manifest.json` 中的 `reproduce` 命令。本地原片、纹理、构建和记录均不提交。
 
 ## 维护和验证
