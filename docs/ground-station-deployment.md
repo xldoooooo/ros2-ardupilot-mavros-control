@@ -1,6 +1,8 @@
 <!-- 从空白 Ubuntu 地面机安装桌面、媒体与本地仿真。 -->
 # 新地面站部署（Ubuntu 24.04 / ROS 2 Jazzy）
 
+项目只维护 HP 笔记本和新 mini（mini2）两台地面站。旧 mini 已退役，不再参与同步、部署或验收。
+
 ## 桌面与构建依赖
 
 按 [ROS 2 Jazzy 安装说明](https://docs.ros.org/en/jazzy/Installation/Ubuntu-Install-Debs.html)配置软件源。下列命令适用于两版共存。只运行 V5 时，可将 `ros-jazzy-desktop` 替换为 `ros-jazzy-ros-base ros-jazzy-cv-bridge ros-jazzy-image-transport`，其余依赖保持不变。

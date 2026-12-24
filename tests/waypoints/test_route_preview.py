@@ -317,7 +317,7 @@ def test_reverse_lookup_unlinked_and_multiple_points_with_same_tag(preview, clie
     )
     preview.set_waypoints(route)
     preview.set_selected(3)
-    preview.tag_layer.setChecked(True)
+    assert preview.tag_layer.isChecked()
     preview.update_snapshot(_SAMPLE, "hardware", HARDWARE_DOMAIN_ID)
     request = client.request_tags.call_args.kwargs
     assert request["save"] is False and request["service_instance_id"] == "id"
@@ -441,6 +441,7 @@ def test_ground_tags_before_calibration_and_after_alignment(preview, client):
 def test_stale_callbacks_wrong_domains_and_unverified_alignment(preview, client):
     preview.set_waypoints([Waypoint(0, 0, 1, 0, False, True, 7)])
     preview.set_selected(0)
+    preview.tag_layer.setChecked(False)
     preview.update_snapshot(_SAMPLE, "hardware", HARDWARE_DOMAIN_ID)
     preview.tag_layer.trigger()
     preview.update_snapshot(_SAMPLE, "simulation", HARDWARE_DOMAIN_ID)
@@ -478,6 +479,7 @@ def test_read_failure_retry_and_unexpected_instance_preserve_waypoints(preview, 
     route = (Waypoint(-2.125, 0, 1, 0, False, True, 7),)
     preview.set_waypoints(route)
     preview.set_selected(0)
+    preview.tag_layer.setChecked(False)
     preview.details_action.trigger()
     for payload, expected in (
         ({**_REPLY, "service_instance_id": "other"}, "实例或版本不一致"),
@@ -511,7 +513,7 @@ def test_aircraft_attitude_uses_whole_map_rotation_and_rejects_invalid_transform
 def test_layers_persist_without_carrying_follow_session_or_tag_client(preview):
     """图层偏好允许跨窗口，飞行跟随、客户端和轨迹仅属于本轮。"""
     assert set(preview.layer_actions) == {"grid", "plan", "history", "avoidance", "obstacles", "tags", "cloud"}
-    assert {key for key, item in preview.layer_actions.items() if not item.isChecked()} == {"cloud", "tags"}
+    assert {key for key, item in preview.layer_actions.items() if not item.isChecked()} == {"cloud"}
     assert not preview.locate_action.isEnabled() and not preview.follow_action.isEnabled()
     sample = replace(_SAMPLE, roll=0.21, pitch=-0.12, yaw=1.15)
     preview.update_snapshot(sample, "simulation")
@@ -524,7 +526,7 @@ def test_layers_persist_without_carrying_follow_session_or_tag_client(preview):
     try:
         assert second.canvas.layers == preview.canvas.layers
         assert not second.canvas.layers["grid"] and second.canvas.layers["cloud"]
-        assert second.tag_layer.isChecked()
+        assert not second.tag_layer.isChecked()
         assert not second.canvas.following and not second.canvas.trace and second.tags.table == {}
     finally:
         second.shutdown()

@@ -104,7 +104,7 @@ class RouteCanvas(QWidget):
         self.scene: SceneFrame | None = None
         self.layers = {
             "grid": True, "plan": True, "history": True,
-            "obstacles": True, "avoidance": True, "cloud": False,
+            "obstacles": True, "avoidance": True, "tags": True, "cloud": False,
         }
         self.following = False
         self._cameras = {"3D": WorldCamera(False), "俯视": WorldCamera(True)}
