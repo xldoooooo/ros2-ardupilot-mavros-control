@@ -465,6 +465,7 @@ private:
   double relative_home_altitude_{0.0};
   SteadyTime last_relative_altitude_time_{}, takeoff_height_wait_started_{};
   bool takeoff_waiting_for_height_{false}, takeoff_request_accepted_{false};
+  TakeoffWindow takeoff_window_;
 
   // Optional vision never owns a flight client or the original waypoint vector.
   struct LineEvent
@@ -781,6 +782,7 @@ private:
   rclcpp::Subscription<mavros_msgs::msg::ExtendedState>::SharedPtr extended_state_subscription_;
   rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr pose_subscription_;
   rclcpp::Subscription<geometry_msgs::msg::TwistStamped>::SharedPtr velocity_subscription_;
+  rclcpp::Subscription<mavros_msgs::msg::AttitudeTarget>::SharedPtr thrust_feedback_subscription_;
   rclcpp::Subscription<sensor_msgs::msg::BatteryState>::SharedPtr battery_subscription_;
   rclcpp::Subscription<std_msgs::msg::Float64>::SharedPtr relative_altitude_subscription_;
   rclcpp::Subscription<geographic_msgs::msg::GeoPointStamped>::SharedPtr

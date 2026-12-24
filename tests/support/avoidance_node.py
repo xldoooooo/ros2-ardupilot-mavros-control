@@ -97,6 +97,7 @@ def avoidance_node(tmp_path, monkeypatch, request):
             pose.pose.position.z, pose.pose.orientation.w = self.height, 1.
             self.pubs["local_position/pose"].publish(pose)
             twist = TwistStamped()
+            twist.header.stamp = self.node.get_clock().now().to_msg()
             twist.twist.linear.x = self.velocity_x
             twist.twist.linear.z = self.velocity_z
             self.pubs["local_position/velocity_local"].publish(twist)

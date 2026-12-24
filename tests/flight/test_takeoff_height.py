@@ -57,6 +57,37 @@ def request_takeoff(h, target):
     return request, h.call(h.flight, request)
 
 
+@pytest.mark.parametrize("valid", [True, False])
+def test_takeoff_matches_fresh_thrust_or_uses_original_hover(takeoff_node, valid):
+    """A stale stream must neither seed the observer nor hold up the first command."""
+    from mavros_msgs.msg import AttitudeTarget
+    h = takeoff_node
+    feedback = h.node.create_publisher(AttitudeTarget, h.mavros + "/setpoint_raw/target_attitude", 1)
+
+    def publish_thrust():
+        target = AttitudeTarget(thrust=.20)
+        target.header.stamp = h.node.get_clock().now().to_msg()
+        if not valid:
+            target.header.stamp.sec -= 1
+        feedback.publish(target)
+
+    h.height = 0.
+    h.spin(.15)
+    _, response = request_takeoff(h, .5)
+    assert response.accepted, response.message
+    h.until(lambda: bool(h.takeoffs))
+    timer = h.node.create_timer(.02, publish_thrust)
+    try:
+        h.spin(.9)
+        assert not h.attitudes
+        h.height = .5
+        h.until(lambda: bool(h.attitudes))
+        assert h.attitudes[0].thrust == pytest.approx(.20 if valid else .22)
+    finally:
+        h.node.destroy_timer(timer)
+        h.node.destroy_publisher(feedback)
+
+
 @pytest.mark.parametrize("frame,start_z,target,expected_local_z", [
     ("odom", 1.2, 1.7, 1.7),
     ("odom", -.7, -.2, -.2),

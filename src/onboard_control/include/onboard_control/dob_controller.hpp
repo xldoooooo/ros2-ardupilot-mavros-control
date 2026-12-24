@@ -4,6 +4,9 @@
  */
 #pragma once
 
+#include <deque>
+#include <optional>
+
 #include <Eigen/Core>
 #include <Eigen/Geometry>
 
@@ -59,6 +62,37 @@ struct ControlOutput
   bool valid{false};
 };
 
+/** 只收集本次原生起飞的推力与垂速，时间均为同一单调时钟的秒数。 */
+class TakeoffWindow
+{
+public:
+  // 最多容忍三帧 50 Hz 推力回读间隔。
+  static constexpr double kMaxGap = 0.06;
+  void add_thrust(double time, double thrust);
+  void add_velocity(double time, double velocity);
+
+  struct Estimate
+  {
+    double input_z;
+    double disturbance_z;
+    double half_spread_z;  // 前后半窗估计差的一半，用于限制首拍配平修正。
+  };
+  std::optional<Estimate> estimate(double now, const ControllerParameters & parameters) const;
+
+private:
+  struct Sample
+  {
+    double time;
+    double velocity;
+    double thrust;
+  };
+  std::deque<Sample> samples_;
+  double filter_start_{-1.0};
+  double last_time_{-1.0};
+  double last_thrust_{0.0};
+  double filtered_{0.0};
+};
+
 /** 唯一生产 PD+DOB 实现；所有持续控制模式均调用该类。 */
 class DobController
 {
@@ -67,6 +101,9 @@ public:
 
   /** Clear observer history when releasing control or making a discontinuous control transition. */
   void reset();
+
+  /** 仅原生起飞转悬停时调用；窗口无效时沿用原始初始化。 */
+  bool start_takeoff_handover(const TakeoffWindow & window, double now);
 
   /** Rotate observer and acceleration history when the horizontal world axes change. */
   void rotate_horizontal_frame(double yaw_delta) noexcept;
@@ -99,6 +136,13 @@ private:
   Eigen::Vector3d observer_state_{Eigen::Vector3d::Zero()};
   Eigen::Vector3d disturbance_{Eigen::Vector3d::Zero()};
   Eigen::Vector3d previous_input_{Eigen::Vector3d::Zero()};
+  struct Handover
+  {
+    TakeoffWindow::Estimate estimate;
+    double elapsed{0.0};
+    double correction{0.0};
+  };
+  std::optional<Handover> handover_;
 };
 
 }  // namespace onboard_control

@@ -47,6 +47,9 @@ constexpr double kMaximumTakeoffRiseMeters = 20.0;
 constexpr double kTakeoffHeightEpsilonMeters = 1.0e-6;
 // Keep the existing 10 cm native-takeoff handover allowance above the minimum climb.
 constexpr double kTakeoffHandoverAllowanceMeters = 0.1;
+// 原生起飞按近水平估计，倾角导致的垂直投影损失超过 1% 时回退。
+constexpr double kMinTakeoffVerticalProjection = 0.99;
+constexpr std::uint32_t kAttitudeTargetId = 83U;  // 可选回读，不参与必需遥测就绪判断。
 
 // These streams also restore the Home-relative altitude needed after each arming.
 const std::array<std::pair<std::uint32_t, float>, 6> kMessageIntervals{{
@@ -344,6 +347,24 @@ OnboardControlNode::OnboardControlNode(const rclcpp::NodeOptions & options)
     mavros_prefix_ + "/local_position/velocity_local", rclcpp::SensorDataQoS().keep_last(1),
     std::bind(&OnboardControlNode::on_velocity, this, std::placeholders::_1, std::placeholders::_2),
     telemetry_subscription_options_);
+  thrust_feedback_subscription_ = create_subscription<mavros_msgs::msg::AttitudeTarget>(
+    mavros_prefix_ + "/setpoint_raw/target_attitude", rclcpp::SensorDataQoS().keep_last(1),
+    [this](mavros_msgs::msg::AttitudeTarget::ConstSharedPtr message) {
+      std::lock_guard<std::recursive_mutex> lock(mutex_);
+      if (active_task_ != ActiveTask::kTakeoff || !takeoff_request_accepted_ || !armed_) {
+        return;
+      }
+      if ((message->type_mask & mavros_msgs::msg::AttitudeTarget::IGNORE_THRUST) ||
+        !pose_valid_ || std::cos(roll_) * std::cos(pitch_) < kMinTakeoffVerticalProjection ||
+        std::abs((this->now() - rclcpp::Time(message->header.stamp)).seconds()) > TakeoffWindow::kMaxGap)
+      {
+        takeoff_window_ = TakeoffWindow{};
+        return;
+      }
+      takeoff_window_.add_thrust(
+        std::chrono::duration<double>(SteadyClock::now() - active_task_started_).count(),
+        message->thrust);
+    }, telemetry_subscription_options_);
   battery_subscription_ = create_subscription<sensor_msgs::msg::BatteryState>(
     mavros_prefix_ + "/battery", rclcpp::SensorDataQoS().keep_last(1),
     std::bind(&OnboardControlNode::on_battery, this, std::placeholders::_1), telemetry_subscription_options_);
@@ -602,6 +623,15 @@ void OnboardControlNode::on_velocity(const geometry_msgs::msg::TwistStamped::Sha
     message->twist.linear.x, message->twist.linear.y, message->twist.linear.z);
   velocity_valid_ = vehicle_.velocity.allFinite();
   last_velocity_time_ = SteadyClock::now();
+  if (active_task_ == ActiveTask::kTakeoff && takeoff_request_accepted_ && armed_) {
+    if (std::abs((this->now() - rclcpp::Time(message->header.stamp)).seconds()) > TakeoffWindow::kMaxGap) {
+      takeoff_window_ = TakeoffWindow{};
+    } else {
+      takeoff_window_.add_velocity(
+        std::chrono::duration<double>(last_velocity_time_ - active_task_started_).count(),
+        vehicle_.velocity.z());
+    }
+  }
   record_receive(velocity_diagnostic_, info, message->header.stamp, entered, acquired);
   if (pending_fault_diagnostic_ && !post_fault_velocity_) {
     post_fault_velocity_ = velocity_diagnostic_;
@@ -1362,6 +1392,7 @@ void OnboardControlNode::start_takeoff(
   takeoff_altitude_ = altitude;
   takeoff_waiting_for_height_ = false;
   takeoff_request_accepted_ = false;
+  takeoff_window_ = TakeoffWindow{};
   control_mode_ = guided_interfaces::msg::ControlStatus::MODE_TAKEOFF;
   controller_engaged_ = true;
   clear_failsafe_locked();
@@ -1948,6 +1979,11 @@ void OnboardControlNode::send_next_message_rate()
         true, "飞控已接受 MAVLink 本地位置/姿态/IMU 100 Hz 与电池状态 1 Hz 配置请求");
     }
     set_status_message("MAVLink 遥测消息频率配置请求已被飞控接受");
+    // 独立请求可选流，拒绝或无应答都不阻塞原有遥测和起飞流程。
+    auto feedback = std::make_shared<mavros_msgs::srv::MessageInterval::Request>();
+    feedback->message_id = kAttitudeTargetId;
+    feedback->message_rate = 50.0F;
+    message_interval_client_->async_send_request(feedback);
     return;
   }
 
@@ -2203,6 +2239,13 @@ void OnboardControlNode::control_tick()
       enter_hover("起飞完成，机载 PD+DOB 已进入悬停");
       // 起飞服务只负责把飞机送入安全高度，最终请求高度仍由同一 PD+DOB 精确保持。
       reference_.position.z() = takeoff_target_local_z_;
+      const double elapsed = std::chrono::duration<double>(now - active_task_started_).count();
+      if (velocity_valid_ && controller_.start_takeoff_handover(takeoff_window_, elapsed)) {
+        RCLCPP_INFO(get_logger(), "起飞推力窗口有效，进入平滑接管");
+      } else {
+        set_status_message(
+          "起飞推力或垂速窗口无效，已按原方式进入悬停", StatusLogLevel::kWarn);
+      }
       publish_result(
         completed, guided_interfaces::msg::CommandResult::STATUS_SUCCEEDED, true,
         "起飞成功，机载 PD+DOB 已进入悬停");

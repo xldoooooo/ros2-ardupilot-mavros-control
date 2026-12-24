@@ -96,7 +96,8 @@ def test_onboard_reports_telemetry_and_confirms_origin_and_land() -> None:
 
     def configure_interval(request, response):
         interval_requests.append((request.message_id, request.message_rate))
-        response.success = True
+        # 可选推力回读被拒绝时，必需遥测仍应正常就绪。
+        response.success = request.message_id != 83
         return response
 
     def set_mode(request, response):
@@ -180,12 +181,13 @@ def test_onboard_reports_telemetry_and_confirms_origin_and_land() -> None:
         publish_state(True)
         assert spin_until(lambda: any(status.fcu_connected for status in statuses))
         # 绝对起飞目标Z还需 GLOBAL_POSITION_INT(33) 提供 Home 相对高度。
-        expected_messages = {1, 31, 32, 33, 105, 245}
+        expected_messages = {1, 31, 32, 33, 83, 105, 245}
         assert spin_until(lambda: expected_messages <= {
             message_id for message_id, _rate in interval_requests
         })
         assert {message_id for message_id, _rate in interval_requests} == expected_messages
         assert dict(interval_requests)[33] == pytest.approx(5.0)
+        assert dict(interval_requests)[83] == pytest.approx(50.0)
         assert dict(interval_requests)[245] == pytest.approx(2.0)
 
         assert spin_until(

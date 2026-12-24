@@ -11,6 +11,137 @@
 namespace onboard_control
 {
 
+/** Generate timestamped native takeoff telemetry with a known velocity slope. */
+static TakeoffWindow takeoff_window(double thrust, double acceleration = 0.0)
+{
+  TakeoffWindow window;
+  for (int i = 0; i <= 80; ++i) {
+    const double t = i * .01;
+    if (i % 2 == 0) {
+      window.add_thrust(t, thrust);
+    }
+    window.add_velocity(t, acceleration * t);
+  }
+  return window;
+}
+
+TEST(DobController, TakeoffUsesFilteredThrustAndTimeWeightedInput)
+{
+  ControllerParameters p;
+  p.hover_throttle = .25;
+  auto window = takeoff_window(.25);
+  // A rising raw throttle step should not appear instantly at the motor output.
+  window.add_thrust(.82, .30);
+  window.add_velocity(.82, .01);
+  const auto estimate = window.estimate(.82, p);
+  ASSERT_TRUE(estimate);
+  const double tau = 1. / (4. * M_PI);
+  const double input = p.gravity * (p.thrust_ratio - 1.) / .75 * .05 * .02 / (2. * tau + .02);
+  EXPECT_NEAR(estimate->input_z, input, 1.e-9);
+  // Nonuniform intervals must contribute in proportion to their duration.
+  window.add_velocity(.835, .02);
+  const auto end = window.estimate(.835, p);
+  ASSERT_TRUE(end);
+  const double integral = input * .01 + (input + end->input_z) * .0075;
+  EXPECT_NEAR(end->disturbance_z, (.02 - integral) / (.835 - .63), 1.e-9);
+}
+
+TEST(DobController, TakeoffRejectsIncompleteStaleBrokenOrImplausibleData)
+{
+  ControllerParameters p;
+  EXPECT_FALSE(TakeoffWindow{}.estimate(.8, p));
+  auto window = takeoff_window(p.hover_throttle);
+  EXPECT_FALSE(window.estimate(.87, p));
+  window.add_thrust(.9, p.hover_throttle);
+  window.add_velocity(.9, 0.);
+  EXPECT_FALSE(window.estimate(.9, p));
+  window = takeoff_window(p.hover_throttle);
+  window.add_thrust(.81, std::nan(""));
+  EXPECT_FALSE(window.estimate(.81, p));
+  EXPECT_FALSE(takeoff_window(p.hover_throttle, p.max_disturbance + 1.).estimate(.8, p));
+  EXPECT_FALSE(takeoff_window(.01).estimate(.8, p));
+}
+
+TEST(DobController, TakeoffSeedsOnlyZAndFadesWithoutChangingGains)
+{
+  ControllerParameters p;
+  p.observer_z = 0.;  // Freeze the estimate so the residual can be checked independently.
+  DobController controller(p);
+  ASSERT_TRUE(controller.set_hover_throttle(.25));
+  ASSERT_TRUE(controller.start_takeoff_handover(takeoff_window(.23, .1), .8));
+  VehicleKinematics state;
+  state.velocity.x() = .1;
+  ControlReference ref;
+  ref.position.z() = .1;
+  const double input = -.02 * p.gravity / .25;
+  const double disturbance = .1 - input;
+  const double nominal = p.wn_z * p.wn_z * .1 - disturbance;
+  for (int i = 0; i <= 20; ++i) {
+    const auto output = controller.compute(state, ref, .01);
+    ASSERT_TRUE(output.valid);
+    EXPECT_NEAR(output.disturbance.z(), disturbance, 1.e-9);
+    const double s = i / 20.;
+    EXPECT_NEAR(output.acceleration.z(), input + (nominal - input) * s * s * (3. - 2. * s), 1.e-9);
+    if (i == 0) {
+      const auto cold = DobController(p).compute(state, ref, .01);
+      EXPECT_DOUBLE_EQ(output.acceleration.x(), cold.acceleration.x());
+    }
+  }
+}
+
+TEST(DobController, TakeoffRetainsAppliedInputButDropsResidualOnSwitchOrReset)
+{
+  ControllerParameters p;
+  DobController controller(p);
+  const auto window = takeoff_window(.36, .1);
+  ASSERT_TRUE(controller.start_takeoff_handover(window, .8));
+  const VehicleKinematics state;
+  const auto first = controller.compute(state, {}, .01);
+  EXPECT_NEAR(first.thrust, .36, 1.e-9);
+  ASSERT_TRUE(controller.set_gain_profile(p, &state.velocity));
+  const auto second = controller.compute(state, {}, .01);
+  const double expected = (first.disturbance.z() - .01 * p.observer_z * first.acceleration.z()) /
+    (1. + .01 * p.observer_z);
+  EXPECT_NEAR(second.disturbance.z(), expected, 1.e-9);
+  EXPECT_NEAR(second.acceleration.z(), -expected, 1.e-9);
+  ASSERT_TRUE(controller.start_takeoff_handover(window, .8));
+  controller.reset();
+  EXPECT_DOUBLE_EQ(controller.compute(state, {}, .01).thrust, p.hover_throttle);
+}
+
+TEST(DobController, ConflictingHalfWindowsDoNotInjectAnExtraBrakingCommand)
+{
+  ControllerParameters p;
+  TakeoffWindow window;
+  // The first half suggests increasing disturbance, the second suggests the opposite.
+  for (int i = 0; i <= 80; ++i) {
+    const double t = .01 * i;
+    window.add_thrust(t, p.hover_throttle);
+    window.add_velocity(t, t < .7 ? 2. * (t - .7) : .7 - t);
+  }
+  const auto estimate = window.estimate(.8, p);
+  ASSERT_TRUE(estimate);
+  ASSERT_GT(estimate->disturbance_z, 0.);
+  DobController controller(p);
+  ASSERT_TRUE(controller.start_takeoff_handover(window, .8));
+  VehicleKinematics state;
+  state.velocity.z() = -.1;
+  ControlReference ref;
+  ref.velocity = state.velocity;
+  const auto output = controller.compute(state, ref, .01);
+  EXPECT_NEAR(output.thrust, p.hover_throttle, 1.e-9);
+  EXPECT_NEAR(output.disturbance.z(), 0., 1.e-9);
+
+  // Just beyond the matching range the residual must start at zero continuously.
+  controller.reset();
+  ASSERT_TRUE(controller.start_takeoff_handover(window, .8));
+  const double upper = estimate->disturbance_z + estimate->half_spread_z;
+  ref.position.z() = (upper + .001) / (p.wn_z * p.wn_z);
+  const auto limited = controller.compute(state, ref, .01);
+  EXPECT_NEAR(limited.disturbance.z(), upper, 1.e-9);
+  EXPECT_NEAR(limited.thrust, p.hover_throttle, 1.e-9);
+}
+
 TEST(DobController, HoverProducesLevelFiniteOutput)
 {
   DobController controller(ControllerParameters{});
