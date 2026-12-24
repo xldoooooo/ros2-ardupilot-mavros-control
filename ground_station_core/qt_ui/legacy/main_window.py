@@ -88,7 +88,7 @@ from .log_panel import LogPanel
 from .operations_panel import OperationsPanel
 from ..state import derive_availability, takeoff_voltage_reason
 from .upstream_panel import UpstreamCommunicationPanel
-from ..waypoint_preflight import warn_waypoint_errors
+from ..waypoint_preflight import inspection_error, warn_waypoint_errors
 from ..tag_search import SEARCH_WARNING
 from .waypoint_panel import WaypointPanel
 from .widgets import (
@@ -1394,14 +1394,17 @@ class GroundStationWindow(QMainWindow):
             strategy=self.waypoints.selected_strategy(),
             reference_generator=self.waypoints.selected_reference_generator(),
             tracking_controller=self.waypoints.selected_tracking_controller(),
+            tag_search=self.waypoints.tag_search.isChecked(),
         )
         try:
+            if reason := inspection_error(self, sequence, snapshot):
+                raise ValueError(reason)
             sequence.waypoints = validate_waypoint_task(
                 values, coordinate_frame=snapshot.navigation_frame, strategy=sequence.strategy,
             )
             # 03 使用实际执行副本，原始 02 列表可能还没有插入校准点。
             sequence.tag_search = validate_tag_search(
-                snapshot, sequence.waypoints, self.waypoints.tag_search.isChecked()
+                snapshot, sequence.waypoints, sequence.tag_search
             )
         except ValueError as exc:
             self._reject_upstream_command(command, str(exc))
@@ -1985,7 +1988,8 @@ class GroundStationWindow(QMainWindow):
         snapshot = self._ros.snapshot()
         simulation = self._connection_mode == "simulation"
         if not simulation:
-            search = upstream and self._upstream_sequence and self._upstream_sequence.tag_search
+            sequence = self._upstream_sequence if upstream else None
+            search = sequence and sequence.tag_search
             if not self._confirm_action(
                 "确认起飞",
                 f"飞行器将尝试切换 GUIDED、武装并起飞至 {snapshot.navigation_frame} 系 Z={altitude:.1f} m。\n"
@@ -1999,6 +2003,15 @@ class GroundStationWindow(QMainWindow):
             # 确认/倒计时期间仍在接收遥测，须复核连接恢复状态与落地电压。
             if not self._takeoff_preflight_allowed():
                 return None
+            # 倒计时期间可能首次收到机载标记表，须在起飞入队前复核同一巡检。
+            if sequence is not None and sequence.kind == "inspection":
+                if self._upstream_sequence is not sequence:
+                    return None
+                if reason := inspection_error(self, sequence, self._ros.snapshot()):
+                    self._abort_upstream_sequence(reason)
+                    self.waypoints.set_result(reason, running=False)
+                    self._refresh()
+                    return None
             actor = "上位机倒计时结束，自动" if upstream else "操作者确认"
             self._events.warn(
                 "upstream" if upstream else "operator",

@@ -1,4 +1,4 @@
-"""两版地面站共用的手动起飞航点提示。仅核对当前航线，不参与起飞准入或任务提交。"""
+"""两版地面站共用的航点检查。手动起飞只提示，巡检按实际执行副本在地面拒绝。"""
 
 from __future__ import annotations
 
@@ -66,7 +66,7 @@ def waypoint_errors(
         tag_id = point.calibration_tag_id
         required.add(tag_id)
         if trusted and snapshot.navigation_frame == "map":
-            errors.append(f"{label} · 校准点只支持 odom，当前为 map。")
+            errors.append(f"{label} · 校准点仅支持 odom，当前为 map。")
         if strategy is WaypointFlightStrategy.AVOID:
             errors.append(f"{label} · 自主避障不支持校准点。")
         if tags:
@@ -91,12 +91,26 @@ def waypoint_errors(
     if search and required and trusted:
         # 机载协议 0 也可能只是校准心跳暂时中断，不能据此判断实机不兼容。
         if simulation and snapshot.tag_search_protocol == 0:
-            errors.append("仿真等待校准不支持自动寻码。")
+            errors.append("自动寻码协议不兼容，仿真等待校准不支持自动寻码。")
         elif snapshot.tag_search_protocol not in (0, TAG_SEARCH_PROTOCOL):
             errors.append("机载自动寻码协议不兼容。")
         if config and config.search_protocol != TAG_SEARCH_PROTOCOL:
             errors.append("校准服务不支持当前自动寻码协议。")
     return errors
+
+
+def inspection_error(window, sequence, snapshot: VehicleSnapshot) -> str:
+    """按 03 实际执行副本检查。适配航线只用机载缓存，不套用编辑表的 Tag。"""
+    route = getattr(window.waypoints, "route", None) if window._upstream_route is None else None
+    errors = waypoint_errors(
+        sequence.waypoints, snapshot, strategy=sequence.strategy,
+        generator=sequence.reference_generator, controller=sequence.tracking_controller,
+        search=sequence.tag_search, simulation=window._connection_mode == "simulation",
+        tags=route.tags if route else {},
+    )
+    if not errors:
+        return ""
+    return f"03 巡检航点预检失败（{len(errors)} 项），未发送起飞请求：" + "；".join(errors)
 
 
 def warn_waypoint_errors(window) -> None:

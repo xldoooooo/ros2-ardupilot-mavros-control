@@ -149,3 +149,75 @@ def test_long_warning_scrolls_and_does_not_block_simulation():
         assert [name for name, _ in ros.calls] == ["takeoff"]
     finally:
         _close_window(window)
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("late_config", [False, True])
+def test_inspection_rejects_adapted_route_before_queue(legacy, late_config, tmp_path):
+    """原始 02 不含校准点，03 必须检查适配副本及倒计时中新收到的机载配置。"""
+    from ground_station_core.qt_ui.legacy.main_window import GroundStationWindow as LegacyWindow
+    from ground_station_core.upstream.mapping import parse_command
+
+    snapshot = replace(_operational_snapshot(armed=False), on_ground=True)
+    missing_tags = replace(snapshot, calibration_config=_CONFIG)
+    initial = snapshot if late_config else missing_tags
+    if legacy:
+        factory = partial(LegacyWindow, startup_preferences_path=tmp_path / "startup.json")
+        with patch("tests.support.qt.GroundStationWindow", factory):
+            window, ros = _window(initial)
+    else:
+        window, ros = _window(initial)
+
+    def countdown(*args, **kwargs):
+        ros.current_snapshot = missing_tags
+        return True
+
+    try:
+        window._environment_active = True
+        window._connection_mode = "hardware"
+        window._show_notice = Mock()
+        window._confirm_action = Mock(side_effect=countdown)
+        window._handle_upstream_command(parse_command({
+            "clientNo": "UAV01001", "commandNo": "02",
+            "taskPoints": [{"index": 1, "x": 1, "y": 0, "z": 1, "forwardAngle": 0,
+                            "cameraAngle": 0, "photoNo": 1}],
+        }, "UAV01001"))
+        assert not any(point.is_calibration for point in window.waypoints.waypoints)
+        execute = parse_command({"clientNo": "UAV01001", "commandNo": "03"}, "UAV01001")
+        window._handle_upstream_command(execute)
+        assert window._confirm_action.call_count == int(late_config)
+        window._show_notice.assert_not_called()
+        assert not ros.calls and window._upstream_sequence is None and not window._pending_commands
+        messages = [e.message for e in window.event_log.snapshot()
+                    if e.source == "upstream" and "03 巡检航点预检失败" in e.message]
+        assert len(messages) == 1 and "航点 #2" in messages[0] and "Tag 8" in messages[0]
+        assert "Tag 7" in messages[0] and "Tag 1" in messages[0]
+        # 配置未知不作失败推断，也不残留上次拒绝的组合锁。
+        ros.current_snapshot = snapshot
+        window._confirm_action = Mock(return_value=True)
+        window._handle_upstream_command(execute)
+        assert [name for name, _ in ros.calls] == ["takeoff"]
+    finally:
+        _close_window(window)
+
+
+def test_inspection_blocks_invalid_altitude_but_standalone_takeoff_ignores_route():
+    from ground_station_core.upstream.mapping import parse_command
+
+    window, ros = _window(_operational_snapshot(armed=False))
+    try:
+        window._initialize_simulation()
+        window.waypoints.replace_waypoints((_POINT._replace(z=0.), _POINT._replace(z=51.)), "高度")
+        window._show_notice = Mock()
+        for number in ("03", "01"):
+            window._handle_upstream_command(parse_command(
+                {"clientNo": "UAV01001", "type": 1, "commandNo": number}, "UAV01001",
+            ))
+            if number == "03":
+                assert not ros.calls and window._upstream_sequence is None
+                assert any("航点 #1" in e.message and "航点 #2" in e.message
+                           for e in window.event_log.snapshot() if e.source == "upstream")
+        window._show_notice.assert_not_called()
+        assert [name for name, _ in ros.calls] == ["takeoff"]
+    finally:
+        _close_window(window)
