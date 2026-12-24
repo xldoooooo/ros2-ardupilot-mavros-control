@@ -143,6 +143,11 @@ def test_native_subscription_receives_real_dds_and_releases_context():
         while publisher.get_subscription_count() and time.monotonic() < deadline:
             time.sleep(.02)
         assert publisher.get_subscription_count() == 0
+        # An owner can release before the receiver even enters its first spin.
+        for _ in range(12):
+            receiver.start('/native_capture_test/raw', '/', context.get_domain_id(), False)
+            receiver.close()
+            assert not receiver.running
     finally:
         receiver.close()
         receiver.shutdown()

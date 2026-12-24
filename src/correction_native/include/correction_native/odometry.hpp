@@ -1,6 +1,7 @@
 // Full-rate native Odin history, fault notifications and on-demand Python snapshots.
 #pragma once
 #include <array>
+#include <atomic>
 #include <deque>
 #include <functional>
 #include <mutex>
@@ -70,6 +71,7 @@ class OdometryCapture {
   rclcpp::Node::SharedPtr node_;
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr subscription_;
   std::shared_ptr<rclcpp::executors::SingleThreadedExecutor> executor_;
+  std::atomic<bool> stopping_{false};
   std::thread thread_;
 };
 // Preserve complete ROS messages only for samples actually requested by Python.

@@ -86,9 +86,13 @@ void OdometryCapture::start(const std::string &topic, const std::string &ns, std
           const auto arrival = node_->now().nanoseconds();
           add(std::move(message), arrival, monotonic);
         });
+    stopping_ = false;
     thread_ = std::thread([this]() {
       try {
-        executor_->spin();
+        // An immediate cancel can precede spin() and be lost. Keep a separate
+        // stop flag and bound the wait if cancellation races with spin_once().
+        while (!stopping_ && context_->is_valid())
+          executor_->spin_once(std::chrono::milliseconds(100));
       } catch (const std::exception &error) {
         {
           std::lock_guard<std::mutex> lock(mutex_);
@@ -105,6 +109,7 @@ void OdometryCapture::start(const std::string &topic, const std::string &ns, std
 
 // Join callbacks and remove every high-rate resource while retaining only DDS discovery.
 void OdometryCapture::close() {
+  stopping_ = true;
   if (executor_) executor_->cancel();
   if (thread_.joinable()) thread_.join();
   subscription_.reset();
