@@ -121,7 +121,7 @@ class Frame:
 
 
 class Reader:
-    """Pull one newest frame at a time. Closing this socket releases only this lease."""
+    """Pull the newest frame. Disable both payloads for a metadata-only flight lease."""
 
     def __init__(self, profile, *, hz=0., gray=True, jpeg=False):
         self.shape = profile.camera.height, profile.camera.width
@@ -216,7 +216,8 @@ class Source:
                 key, hz, gray, jpeg = _REQUEST.unpack(_read(sock, _REQUEST.size))
                 if key != _identity(self.profile):
                     raise ValueError("共享下视相机标定或镜头参数不一致")
-                if not 0 <= hz <= 1000 or not (jpeg or gray):
+                # A flight lease needs only the frame header, even when nobody needs pixels.
+                if not 0 <= hz <= 1000:
                     raise ValueError("无效的相机选帧参数")
                 after = time.monotonic_ns()
                 while sock.recv(1) == b"?":

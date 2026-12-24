@@ -38,7 +38,7 @@ from .media_status import ElidedLabel
 
 _C = active_theme.COLORS
 _STATES = {
-    "disabled": ("关闭", "muted"), "standby": ("待机", "accent"),
+    "disabled": ("录像关闭", "muted"), "standby": ("待机", "accent"),
     "starting": ("启动中", "accent"), "recording": ("录制中", "success"),
     "error": ("异常", "danger"), "offline": ("离线", "muted"),
 }
@@ -365,7 +365,10 @@ class DowncamPage(QWidget):
         self.enabled.setChecked(self.settings.get("enabled", False))
         self.elapsed.setText(_elapsed(data["duration_s"]) if aircraft else "--:--:--")
         if aircraft:
-            self.format.setText(f"{data['fps']:.1f} fps   ·   {data['width']} × {data['height']}")
+            rate = f"{data['fps']:.1f} fps"
+            if data.get("camera_held") and state != "recording":
+                rate = "相机已开流"
+            self.format.setText(f"{rate}   ·   {data['width']} × {data['height']}")
             total, free = data["total_bytes"], data["free_bytes"]
             used = data.get("used_bytes", total - free)
             self.disk.setText(f"磁盘已用  {human_size(used)}")

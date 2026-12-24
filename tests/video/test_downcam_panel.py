@@ -51,6 +51,9 @@ def test_downcam_tabs_local_service_and_reconnect(tmp_path, monkeypatch, module)
         assert dialog.days.value() == 30 and dialog.quota.value() == 50
         dialog.days.setValue(40)
         assert dialog.changes() == {"days": 40}
+        data.update(camera_held=True)
+        page._poll()
+        assert "相机已开流" in page.format.text() and "录像关闭" in page.state_label.text()
         page.enabled.click()
         _wait_for(lambda: store.settings["enabled"] and not page.busy)
         page._poll()

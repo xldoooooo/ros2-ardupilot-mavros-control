@@ -1,4 +1,4 @@
-"""Record original down-facing MJPEG packets independently of control and ground clients."""
+"""Keep the shared downcam open in flight and optionally record its MJPEG packets."""
 
 import logging
 import threading
@@ -15,6 +15,7 @@ from scripts.diagnostics.record_downcam import Video
 GROUND_REPORTS = 2
 TELEMETRY_TIMEOUT = 4.0  # Warn on loss, never infer a landing from silence.
 FRAME_TIMEOUT = 3.0  # Covers UVC startup, control readback and the source's stall timeout.
+LEASE_PERIOD = .5  # Poll metadata well inside the shared camera's 3 s client timeout.
 AIRBORNE = (ExtendedState.LANDED_STATE_IN_AIR, ExtendedState.LANDED_STATE_TAKEOFF,
             ExtendedState.LANDED_STATE_LANDING)
 
@@ -30,6 +31,9 @@ class Recorder:
         self._ground_reports = 0
         self._last_report = 0.
         self._stop = threading.Event()
+        self._keeper = threading.Thread(target=self._keep_camera, name='downcam-lease', daemon=True)
+        self._held_flight = None
+        self._camera_error = ''
         self._worker = threading.Thread(target=self._run, name='downcam-writer', daemon=True)
         self._storage = {'total_bytes': 0, 'free_bytes': 0, 'recording_bytes': 0, 'error': ''}
         self._error = ''
@@ -39,11 +43,13 @@ class Recorder:
         self._frames = 0
 
     def start(self):
+        self._keeper.start()
         self._worker.start()
 
     def close(self):
         """Flush the index and metadata on normal service shutdown."""
         self._stop.set()
+        self._keeper.join()
         self._worker.join()
 
     def landed_state(self, state):
@@ -65,6 +71,32 @@ class Recorder:
             return
         self._last_report = now
 
+    def _keep_camera(self):
+        """Hold one metadata-only connection across mode changes and recorder failures."""
+        while not self._stop.is_set():
+            flight = self._flight
+            if flight is None:
+                self._camera_error = ''
+                self._stop.wait(.1)
+                continue
+            try:
+                with closing(Reader(self.profile, gray=False, jpeg=False)) as reader:
+                    while not self._stop.is_set() and self._flight == flight:
+                        # The source owns UVC startup, lens verification and stall detection.
+                        if reader.latest() is not None:
+                            self._held_flight = flight
+                            self._camera_error = ''
+                            self._stop.wait(LEASE_PERIOD)
+            except (OSError, RuntimeError, ValueError) as exc:
+                error = f'下视相机保活中断，正在重连：{exc}'
+                if error != self._camera_error:
+                    logging.getLogger(__name__).warning(error)
+                self._camera_error = error
+            finally:
+                self._held_flight = None
+            if self._flight == flight:
+                self._stop.wait(1.)  # Back off after a device or socket failure.
+
     def _requested(self):
         return self._flight if self.store.settings['enabled'] else None
 
@@ -76,20 +108,25 @@ class Recorder:
         started, last = self._started, self._last_frame
         storage = self._storage
         error = self._error or storage.get('error', '')
+        flight = self._flight
+        airborne = flight is not None
         state = 'disabled'
+        if (airborne or settings['enabled']) and (
+                not self._last_report or now - self._last_report > TELEMETRY_TIMEOUT):
+            error = error or '未收到飞控起降状态' + ('，继续录像' if last else '')
         if settings['enabled']:
             state = 'standby'
-            if not self._last_report or now - self._last_report > TELEMETRY_TIMEOUT:
-                error = error or '未收到飞控起降状态' + ('，继续录像' if last else '')
             if last is not None:
                 if now - last > FRAME_TIMEOUT:
                     error = error or '录像写入停滞'
                 else:
                     state = 'recording'
-            elif self._flight is not None:
+            elif airborne:
                 state = 'starting'
         return dict(storage, aircraft_id=self.store.aircraft_id, settings=settings,
-                    state='error' if error else state, error=error,
+                    camera_held=airborne and self._held_flight == flight,
+                    state='error' if error else state,
+                    error=error or (self._camera_error if airborne else ''),
                     duration_s=now - started if started is not None else 0.,
                     fps=self._fps if last and now - last < FRAME_TIMEOUT else 0.,
                     width=camera.width, height=camera.height)

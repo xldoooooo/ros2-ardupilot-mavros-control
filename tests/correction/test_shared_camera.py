@@ -99,6 +99,30 @@ def test_latest_only_shared_gray_consumers_and_recording(profile, monkeypatch):
 
 
 @pytest.mark.integration
+def test_flight_lease_survives_line_and_tag_handoffs(profile, monkeypatch):
+    """A flight holds the source without decoding or copying pixels between consumers."""
+    from line_follow.camera import Camera
+
+    monkeypatch.setattr(camera, "IDLE_S", .1)
+    jpeg = packet()
+    with stream(profile) as source, closing(camera.Reader(profile, gray=False, jpeg=False)) as lease:
+        assert lease.latest() is None
+        first = offer(source, 1, jpeg)
+        header = lease.latest()
+        assert header.sequence == 1 and not header.jpeg and header.gray is None and first.gray is None
+        with closing(Camera(profile, 15)) as line:
+            assert line.latest() is None
+            offer(source, 2, jpeg)
+            assert line.latest().gray is not None
+        assert not source.done.wait(.3)
+        with closing(camera.Reader(profile, hz=10)) as tag:
+            assert tag.latest() is None
+            offer(source, 3, jpeg)
+            assert tag.latest().sequence == 3
+        assert lease.latest().sequence == 3
+
+
+@pytest.mark.integration
 def test_bad_calibration_outage_and_new_stream(profile):
     """An incompatible reader fails alone. Restart never returns a frame of the old stream."""
     jpeg = packet()
