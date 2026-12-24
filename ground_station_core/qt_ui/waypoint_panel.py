@@ -473,10 +473,6 @@ class WaypointPanel(QWidget):
         compact.addWidget(self.property_tag)
         card.content_layout.addWidget(self.properties_row)
         self.table.compact_changed.connect(self._sync_properties)
-        self.selected_detail = QLabel()
-        self.selected_detail.setObjectName("mutedLabel")
-        self.selected_detail.setWordWrap(True)
-        card.content_layout.addWidget(self.selected_detail)
 
         self.controls_row = QWidget()
         controls = QHBoxLayout(self.controls_row)
@@ -942,13 +938,9 @@ class WaypointPanel(QWidget):
         self.expand_button.setVisible(self._tools_visible and self.table.compact)
         self.properties_row.setVisible(self._tools_visible and compact and valid)
         self.properties_row.setEnabled(self._editing_enabled)
-        self.selected_detail.setVisible(
-            self._tools_visible and not compact and valid and self._waypoints[row].is_calibration
-        )
         if not valid:
             return
         point = self._waypoints[row]
-        self.selected_detail.setText(f"点 {row + 1}  ·  {self.table.item(row, 9).toolTip()}")
         self.properties_label.setText(f"点 {row + 1}")
         for name, check in self.property_checks.items():
             check.setChecked(getattr(point, name))
@@ -960,14 +952,13 @@ class WaypointPanel(QWidget):
         """明确手动上传和导出的唯一对象。"""
         self._source = source
         lock = "可编辑" if self._editing_enabled else "只读"
-        fields = (source if source != "本地" else "", "" if self._editing_enabled else lock)
-        self.source_label.setText(" · ".join(filter(None, fields)))
+        self.source_label.setText("" if self._editing_enabled else lock)
         self.source_label.setVisible(self._tools_visible and bool(self.source_label.text()))
         detail = f"{source} · {len(self._waypoints)} 点 · {lock}"
         self.source_label.setToolTip(detail)
         action = "编辑" if self._editing_enabled else "只读"
         opened = self.tools_button.isChecked()
-        self.tools_button.setText("返回列表" if opened else f"{source.partition(' ')[0]} {action} ▸")
+        self.tools_button.setText("返回列表" if opened else f"{action} ▸")
         hint = "收起工具，返回活动列表" if opened else "展开航点工具、导入与导出"
         self.tools_button.setToolTip(detail + "\n" + hint)
 

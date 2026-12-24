@@ -520,11 +520,12 @@ class GroundStationWindow(QMainWindow):
         self.main_splitter.setChildrenCollapsible(False)
         self.main_splitter.splitterMoved.connect(self._remember_log_size)
         self.waypoints = WaypointPanel()
-        self.workspace = RouteWorkspace(self.waypoints, self.operations.manual_panel, self.operations.manual_card)
+        self.workspace = RouteWorkspace(self.waypoints, self.operations.manual_panel, self.operations.manual_button)
         self.workspace_splitter = self.workspace.splitter
         self.preview = self.workspace.preview
         self.preview.pose_source = getattr(self._ros, "preview_samples", None)
-        self.manual_button = self.workspace.tabs.button(3)
+        self.manual_button = self.operations.manual_button
+        self.manual_button.clicked.connect(self._toggle_manual_panel)
 
         self.log_panel = LogPanel(self._events)
         self.frame_panel = RawFramePanel(self._upstream.journal)
@@ -853,6 +854,12 @@ class GroundStationWindow(QMainWindow):
     def _show_flight(self) -> None:
         self._show_page("flight")
 
+    def _toggle_manual_panel(self, checked: bool) -> None:
+        """从工具页点击常驻手动按钮时，直接返回飞行页并展开手动面板。"""
+        manual = checked or self._active_page != "flight"
+        self._show_flight()
+        self.workspace.show_page(3 if manual else 0)
+
     def _open_camera_panel(self) -> None:
         self._show_page("camera")
 
@@ -959,7 +966,7 @@ class GroundStationWindow(QMainWindow):
                 shortcut.setEnabled(enabled)
         hover = self.operations.hover_button
         show_key = enabled and hover.isEnabled() and self.width() >= 1000
-        set_text_if_changed(hover, "制动并悬停  SPACE" if show_key else "制动并悬停")
+        set_text_if_changed(hover, "制动  SPACE" if show_key else "制动")
         set_text_if_changed(
             self.operations.keyboard_hint,
             "键盘快捷键已启用" if enabled else "点击卡片空白处使用快捷键",

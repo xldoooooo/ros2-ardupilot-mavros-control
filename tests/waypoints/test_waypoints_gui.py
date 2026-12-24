@@ -355,7 +355,11 @@ def test_waypoint_responsive_two_column_splitters() -> None:
         left, right = window.workspace_splitter.sizes()
         assert .54 < left / (left + right) < .56
         assert window.height() >= 1000
-        assert window.manual_button.isVisible() and not window.workspace.tabs.button(1).isVisible()
+        actions = window.operations.action_card.layout()
+        assert window.manual_button.isVisible()
+        assert [actions.itemAt(i).widget().text().split()[0] for i in range(actions.count())] == [
+            "起飞", "制动", "手动", "降落"
+        ]
         assert window.workspace.splitter.y() == 0
         assert window.log_panel.isVisible() and window.show_log_action.isChecked()
         window._reset_layout()
@@ -374,10 +378,10 @@ def test_waypoint_responsive_two_column_splitters() -> None:
             assert window.operations.width() >= 650
             window.manual_button.click()
             assert window.operations.manual_panel.isVisible()
-            assert window.workspace.tabs.button(0).isVisible()
+            assert window.manual_button.isChecked()
             assert window.operations.hover_button.isVisible()
             assert window.operations.land_button.isVisible()
-            window.workspace.show_page(0)
+            window.manual_button.click()
             assert window.waypoints.width() > 380
             assert window.log_panel.height() >= window.log_panel.minimumHeight()
     finally:
@@ -577,7 +581,6 @@ def test_waypoint_editor_actions_units_and_strategy_popup_remain_usable() -> Non
         panel.add_button.click()
         assert len(panel.waypoints) == 2
         assert panel.table.alternatingRowColors()
-        assert panel.selected_detail.isHidden()
         assert panel.source_label.isHidden() and not panel.source_label.text()
         for button in (panel.add_button, panel.up_button, panel.down_button,
                        panel.remove_button, panel.clear_button,
@@ -908,7 +911,7 @@ def test_table_distinguishes_selection_target_calibration_and_completion() -> No
         assert banner.message_label.text() == "正在前往航点 4 / 6"
         window.manual_button.click()
         assert not table._pulse.isActive()
-        window.workspace.tabs.button(0).click()
+        window.manual_button.click()
         assert table._pulse.isActive()
 
         ros.current_snapshot = replace(flying, calibration_active=True)
@@ -1151,24 +1154,24 @@ def test_offline_comparison_pages_do_not_restage_or_upload() -> None:
         workspace = window.workspace
         panel = window.waypoints
         received = panel.waypoints
-        assert all(workspace.tabs.button(i).isVisible() for i in range(4))
+        assert workspace.splitter.y() == 0 and not panel.source_label.text()
         assert workspace.original.table.alternatingRowColors()
         assert workspace.execution.table.alternatingRowColors()
         route = window._upstream_route
         assert route is not None
         changed = []
         panel.waypoints_changed.connect(changed.append)
-        workspace.tabs.button(1).click()
+        workspace.show_page(1)
         assert "index 9" in workspace.original.mapping.text()
         assert "photoNo p9" in workspace.original.mapping.text()
-        workspace.tabs.button(2).click()
+        workspace.show_page(2)
         assert window.preview.canvas.points == route.waypoints
         window.preview.row_selected.emit(1)
         assert workspace.execution.table.currentRow() == 1
         assert "本地插入" in workspace.execution.mapping.text()
         window.manual_button.click()
         assert window.preview.canvas.points == received
-        workspace.tabs.button(0).click()
+        window.manual_button.click()
         assert not changed and not ros.calls and not window._environment.preview_modes
         assert panel.waypoints == received and window._upstream_route is route
 
@@ -1187,7 +1190,6 @@ def test_offline_comparison_pages_do_not_restage_or_upload() -> None:
         assert window._upstream_route is None
         assert "请重发 02" in workspace.notice.text()
         workspace.show_page(2)
-        assert "历史" in workspace.tabs.button(2).text()
         assert window.preview.canvas.points == route.waypoints
         assert panel.waypoints[0].x == 5.0
         window._handle_upstream_command(parse_command(

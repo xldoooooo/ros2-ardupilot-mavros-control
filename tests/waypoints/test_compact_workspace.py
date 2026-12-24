@@ -166,7 +166,7 @@ def test_compact_long_values_only_scroll_inside_the_table() -> None:
     """长坐标与大号 Tag 使表格出现横向滚动时，外层策略和执行按钮不随之平移。"""
     window, ros = _window(_operational_snapshot(armed=True))
     try:
-        window.resize(911, 512)
+        window.resize(911, 480)
         window._initialize_simulation()
         panel = window.waypoints
         point = Waypoint(-9999.12, 9999.99, 1, 0, True, True, 2147483647, True)

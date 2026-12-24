@@ -292,14 +292,14 @@ class OperationsPanel(QWidget):
                 grid.addWidget(self.environment_card, 0, 0, 1, 2)
                 grid.addWidget(self.action_card, 1, 1)
                 self.activity_row.addWidget(self.engineering_toggle)
-            for button in (self.takeoff_button, self.hover_button, self.land_button):
+            for button in self.flight_actions:
                 button.setProperty("tallAction", tall)
                 repolish(button)
-        # 预留 SPACE 提示宽度，焦点进出编辑器时三个按钮保持原位。
-        action_width = min(140, width // 13) if tall else 88
-        self.takeoff_button.setFixedWidth(action_width)
-        self.land_button.setFixedWidth(action_width)
-        self.hover_button.setFixedWidth(action_width + 80 if self.window().width() >= 1000 else 112)
+        # 预留 SPACE 提示宽度，避免焦点变化导致按钮移动。
+        action_width = min(112, width // 16) if tall else 72
+        for button in self.flight_actions:
+            extra = 48 if button is self.hover_button and self.window().width() >= 1000 else 0
+            button.setFixedWidth(action_width + extra)
 
     def eventFilter(self, watched, event):  # noqa: N802
         """手动面板与常驻飞行条的宽度独立变化。"""
@@ -470,7 +470,11 @@ class OperationsPanel(QWidget):
         actions = QHBoxLayout(self.action_card)
         actions.setContentsMargins(5, 3, 5, 3)
         actions.setSpacing(6)
-        for button in (self.takeoff_button, self.hover_button, self.land_button):
+        self.manual_button = QPushButton("手动")
+        self.manual_button.setCheckable(True)
+        self.manual_button.setProperty("viewTab", True)
+        self.flight_actions = (self.takeoff_button, self.hover_button, self.manual_button, self.land_button)
+        for button in self.flight_actions:
             button.setProperty("flightAction", True)
             button.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Expanding)
             actions.addWidget(button)
@@ -648,7 +652,7 @@ class OperationsPanel(QWidget):
         card.content_layout.addWidget(self.manual_status_chip_group)
 
         self.hover_button = self._button(
-            "制动并悬停", "success", "hoverButton"
+            "制动", "success", "hoverButton"
         )
         self.hover_button.setToolTip(_HOVER_TOOLTIP)
         self.hover_button.setProperty("baseToolTip", _HOVER_TOOLTIP)

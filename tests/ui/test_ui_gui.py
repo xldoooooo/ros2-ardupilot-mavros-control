@@ -501,14 +501,15 @@ def test_header_uses_authoritative_pose_and_takeoff_gate_in_both_sessions() -> N
                     assert controls.action_card.x() > controls.environment_card.geometry().right()
                 else:
                     assert controls.action_card.y() == controls.flight_card.y()
-                actions = (controls.takeoff_button, controls.hover_button, controls.land_button)
+                actions = (controls.takeoff_button, controls.hover_button, controls.manual_button, controls.land_button)
                 for button in actions:
                     assert button.height() == (FLIGHT_ACTION_MAX_HEIGHT if tall else FLIGHT_ACTION_HEIGHT)
                     assert button.width() >= button.sizeHint().width()
                     assert button.visibleRegion().contains(button.rect().center())
-                assert actions[0].width() == actions[2].width() < actions[1].width()
+                assert actions[0].width() == actions[2].width() == actions[3].width() <= actions[1].width()
                 assert actions[0].geometry().right() < actions[1].x()
                 assert actions[1].geometry().right() < actions[2].x()
+                assert actions[2].geometry().right() < actions[3].x()
             if mode == "hardware":
                 ros.current_snapshot = replace(state, battery_valid=True, battery_voltage=20.0)
                 window._refresh()
@@ -661,7 +662,7 @@ def test_log_and_active_calibration_remain_visible_on_short_desktop() -> None:
             assert "1/2" in panel.progress_summary
         window.manual_button.click()
         _application().processEvents()
-        back = window.workspace.tabs.button(0)
+        back = window.manual_button
         assert back.isVisible() and "等待融合结果" in back.toolTip()
         assert [action for action, _ in ros.calls] == ["waypoints"]
     finally:
