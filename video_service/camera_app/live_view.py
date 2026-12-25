@@ -1,4 +1,4 @@
-"""两版摄像头共用的下视直播。后台只保留最近一帧，Qt 在实际视频矩形内叠图。"""
+"""两版摄像头共用的双路直播。后台只保留最近一帧，Qt 在实际视频矩形内叠图。"""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from contextlib import closing
 from http.client import HTTPConnection, HTTPException
 from urllib.parse import urlsplit
 
-from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
+from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, QUrl
 from PySide6.QtGui import (
     QColor,
     QFont,
@@ -22,7 +22,10 @@ from PySide6.QtGui import (
     QPixmap,
     QPolygonF,
 )
+from PySide6.QtMultimedia import QMediaPlayer
+from PySide6.QtMultimediaWidgets import QVideoWidget
 from PySide6.QtWidgets import (
+    QStackedWidget,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -36,6 +39,7 @@ from ground_station_core.qt_ui import active_theme
 from video_service.downcam_live import LINE, TAG, read_frame
 
 from .media_status import ElidedLabel
+from .relay_status import preview_notice
 
 
 def media_icon(action: str) -> QIcon:
@@ -290,13 +294,13 @@ class VideoCanvas(QWidget):
                 painter.drawText(label, Qt.AlignmentFlag.AlignCenter, text)
 
 
-class DowncamPreview(QFrame):
-    """只在用户点击播放后申请共享采集。停止预览不修改录像开关。"""
+class LiveCard(QFrame):
+    """共用直播布局和播放开关。发现只在点击播放后启动。"""
 
-    def __init__(self, get_client):
+    def __init__(self, name, get_client, surface):
         super().__init__()
+        self.name = name
         self.get_client = get_client
-        self.stream = None
         self.identity = None
         self.last = 0.
         self.setObjectName('previewCard')
@@ -304,7 +308,7 @@ class DowncamPreview(QFrame):
         layout.setContentsMargins(10, 10, 10, 10)
         layout.setSpacing(8)
         header = QHBoxLayout()
-        title = QLabel('下视相机')
+        title = QLabel(name + '相机')
         title.setObjectName('cardTitle')
         header.addWidget(title)
         self.state = QLabel('未播放')
@@ -315,9 +319,148 @@ class DowncamPreview(QFrame):
         self.aircraft.setObjectName('mutedLabel')
         header.addWidget(self.aircraft)
         layout.addLayout(header)
-        self.canvas = VideoCanvas()
-        layout.addWidget(self.canvas, 1)
-        controls = QHBoxLayout()
+        layout.addWidget(surface, 1)
+        self.controls = controls = QHBoxLayout()
+        self.notice = ElidedLabel()
+        self.notice.setObjectName('mutedLabel')
+        controls.addWidget(self.notice, 1)
+        self.play = QPushButton()
+        self.play.setObjectName('liveButton')
+        self.play.setToolTip(f'播放{name}直播')
+        self.play.setIcon(media_icon('play'))
+        self.play.setAccessibleName(f'播放或停止{name}预览')
+        self.play.setProperty('role', 'primary')
+        self.play.clicked.connect(self._toggle)
+        controls.addWidget(self.play)
+        layout.addLayout(controls)
+        self.poll = QTimer(self, interval=500)
+        self.poll.timeout.connect(self._discover)
+
+    def _toggle(self):
+        if self.poll.isActive():
+            self.shutdown()
+        else:
+            self.notice.clear()
+            self.state.setText('连接中')
+            self.play.setIcon(media_icon('stop'))
+            self.play.setToolTip(f'停止{self.name}预览')
+            self.poll.start()
+            self.started = time.monotonic()
+            self._discover()
+
+    def hideEvent(self, event):
+        self.shutdown()
+        super().hideEvent(event)
+
+    def shutdown(self, error=''):
+        self.poll.stop()
+        self.identity = None
+        self.last = 0.
+        self.aircraft.clear()
+        self.play.setIcon(media_icon('play'))
+        self.play.setToolTip(f'播放{self.name}直播')
+        self.state.setText('未播放')
+        self.notice.setText(error)
+
+
+class InspectionPreview(LiveCard):
+    """只读机载通告。播放期间锁定发布端和地址，不跟随切机。"""
+
+    def __init__(self, get_client):
+        stack = QStackedWidget()
+        stack.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
+        stack.addWidget(IdlePreview())
+        super().__init__('巡检', get_client, stack)
+        self.stack = stack
+        self.player = None
+
+    def _discover(self):
+        try:
+            client = self.get_client()
+            data = client.status() if client else {}
+            if not data.get('service_available'):
+                if self.identity or data.get('last_error') or time.monotonic() - self.started > 6:
+                    self.shutdown(data.get('last_error') or '未发现巡检服务')
+                return
+            if data.get('interface_version') != '3.2':
+                return self.shutdown('巡检视频接口版本不兼容')
+            if not data.get('running'):
+                return self.shutdown('巡检未开流，请在巡检设置中检查真机摄像头')
+            url = data.get('rtsp_url', '')
+            address = urlsplit(url)
+            if address.scheme != 'rtsp' or not address.hostname or address.port == 0:
+                return self.shutdown('巡检服务未提供有效播放地址')
+            identity = (data.get('publisher'), url)
+            if self.identity and self.identity != identity:
+                return self.shutdown('巡检来源已变更，请重新播放')
+            if not self.identity:
+                self.identity = identity
+                # VideoStatus 没有飞机编号。仅识别项目的 /uavNNN/rectified 路径。
+                parts = address.path.strip('/').split('/')
+                self.source = (parts[0] if len(parts) == 2 and parts[1] == 'rectified'
+                               and parts[0].startswith('uav') and parts[0][3:].isdigit()
+                               else address.hostname)
+                self.aircraft.setText(self.source)
+                self._start(url)
+                return
+            now = time.monotonic()
+            if not self.last and now - self.since > 10:
+                self.shutdown('巡检首帧超时，请检查地面中继')
+            elif self.last and now - self.last > 2:
+                self.shutdown('巡检图传中断')
+            elif self.last and now - self.since >= 1:
+                self.aircraft.setText(f'{self.source}    {self.frames / (now - self.since):.1f} fps')
+                self.frames, self.since = 0, now
+                self.notice.setText(preview_notice(url)[0])
+        except Exception as exc:
+            self.shutdown(str(exc))
+
+    def _start(self, url):
+        """每次播放创建独立的视频输出，旧会话的迟到帧不能覆盖占位图。"""
+        self.since, self.frames = time.monotonic(), 0
+        self.video = QVideoWidget()
+        self.video.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
+        self.stack.addWidget(self.video)
+        self.player = QMediaPlayer(self.video)
+        self.player.setVideoOutput(self.video)
+        self.video.videoSink().videoFrameChanged.connect(self._frame)
+        self.player.errorOccurred.connect(self._failed)
+        self.player.setSource(QUrl(url))
+        self.player.play()
+
+    def _failed(self, error, detail):
+        if self.player and self.sender() == self.player:
+            self.shutdown(detail or '巡检播放失败')
+
+    def _frame(self, frame):
+        if not self.player or self.sender() != self.video.videoSink() or not frame.isValid():
+            return
+        if not self.last:
+            self.stack.setCurrentWidget(self.video)
+            self.state.setText('直播中')
+            self.since = time.monotonic()
+        self.frames += 1
+        self.last = time.monotonic()
+
+    def shutdown(self, error=''):
+        super().shutdown(error)
+        if self.player:
+            player, self.player = self.player, None
+            self.stack.setCurrentIndex(0)
+            player.stop()
+            player.setVideoOutput(None)
+            self.stack.removeWidget(self.video)
+            self.video.deleteLater()
+
+
+class DowncamPreview(LiveCard):
+    """停止预览不修改录像开关。"""
+
+    def __init__(self, get_client):
+        canvas = VideoCanvas()
+        super().__init__('下视', get_client, canvas)
+        self.canvas = canvas
+        self.stream = None
         self.line = QPushButton('巡线')
         self.line.setObjectName('trackLayer')
         self.tag = QPushButton('Tag')
@@ -327,21 +470,7 @@ class DowncamPreview(QFrame):
             button.setAccessibleName(button.text() + "独立观测")
             button.setToolTip('独立检测，仅供观察，不参与飞行控制')
             button.toggled.connect(self._layers)
-            controls.addWidget(button)
-        self.notice = ElidedLabel()
-        self.notice.setObjectName('mutedLabel')
-        controls.addWidget(self.notice, 1)
-        self.play = QPushButton()
-        self.play.setObjectName('liveButton')
-        self.play.setToolTip('播放下视直播')
-        self.play.setIcon(media_icon('play'))
-        self.play.setAccessibleName('播放或停止下视预览')
-        self.play.setProperty('role', 'primary')
-        self.play.clicked.connect(self._toggle)
-        controls.addWidget(self.play)
-        layout.addLayout(controls)
-        self.poll = QTimer(self, interval=500)
-        self.poll.timeout.connect(self._discover)
+            self.controls.insertWidget(self.controls.count() - 2, button)
         self.paint_timer = QTimer(self, interval=16)
         self.paint_timer.timeout.connect(self._refresh)
         self._layers()
@@ -353,18 +482,6 @@ class DowncamPreview(QFrame):
             self.canvas.mask = self.mask
             self.canvas.update()
             self._describe(self.canvas.meta)
-
-    def _toggle(self):
-        if self.poll.isActive():
-            self.shutdown()
-        else:
-            self.notice.clear()
-            self.state.setText('连接中')
-            self.play.setIcon(media_icon('stop'))
-            self.play.setToolTip('停止下视预览')
-            self.poll.start()
-            self.started = time.monotonic()
-            self._discover()
 
     def _discover(self):
         """播放期间核对航机与服务实例，不跟随重启、失联或跨机切换。"""
@@ -430,20 +547,10 @@ class DowncamPreview(QFrame):
         self.canvas.present(image, meta, self.mask)
         self._describe(meta)
 
-    def hideEvent(self, event):
-        self.shutdown()
-        super().hideEvent(event)
-
     def shutdown(self, error=''):
-        self.poll.stop()
+        super().shutdown(error)
         self.paint_timer.stop()
         if self.stream:
             self.stream.close()
-        self.stream = self.identity = None
-        self.last = 0.
-        self.aircraft.clear()
+        self.stream = None
         self.canvas.present(QImage(), {}, 0)
-        self.play.setIcon(media_icon('play'))
-        self.play.setToolTip('播放下视直播')
-        self.state.setText('未播放')
-        self.notice.setText(error)

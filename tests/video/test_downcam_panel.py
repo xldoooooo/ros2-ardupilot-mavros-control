@@ -219,3 +219,78 @@ for i in range(300):
         app.processEvents()
         server.shutdown()
         server.server_close()
+
+
+@pytest.mark.parametrize("module", [panel, legacy_panel])
+def test_inspection_discovery_does_not_consume_test_address(module, monkeypatch):
+    """两版按通告播放，手填地址独立。来源变更、切页不会继续旧会话。"""
+    app = QApplication.instance() or QApplication([])
+    monkeypatch.setattr(module.GroundMediaStatus, "refresh", lambda self: None)
+    ros = _FakeOnboardVideoClient()
+    window = module.CameraPanelWindow(auto_bootstrap=False, onboard_client=ros)
+    tabs = window.camera_tabs
+    live = tabs.inspection
+    calls = []
+    monkeypatch.setattr(live, "_start", calls.append)
+    window.show()
+    app.processEvents()
+    try:
+        assert tabs.tabText(3) == "RTSP 测试"
+        assert not window.rtsp_url_input.isVisible()
+        window.rtsp_url_input.setText("rtsp://diagnostic/manual")
+        url = "rtsp://ground:8554/uav003/rectified"
+        ros.current_status.update(rtsp_url=url, publisher=b"first")
+        live.play.click()
+        assert calls == [url] and live.aircraft.text() == "uav003"
+        ros.current_status.update(publisher=b"second")
+        live._discover()
+        assert not live.poll.isActive() and "变更" in live.notice.text()
+        ros.current_status.update(running=False)
+        live.play.click()
+        assert calls == [url] and "未开流" in live.notice.text()
+        ros.current_status.update(running=True)
+        live.play.click()
+        tabs.setCurrentWidget(tabs.test_page)
+        assert not live.poll.isActive()
+        assert window.rtsp_url_input.isVisible()
+        assert window.rtsp_url_input.text() == "rtsp://diagnostic/manual"
+        assert not ros.state_requests and not ros.snapshot_requests
+    finally:
+        window.close()
+        window.deleteLater()
+        app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+
+def test_rtsp_report_separates_tcp_from_decode_and_redacts_secrets():
+    """本地端口返回 404。复制的是已测目标，地址草稿和凭据不能进入记录。"""
+    from PySide6.QtNetwork import QHostAddress, QTcpServer
+
+    app = QApplication.instance() or QApplication([])
+    window = panel.CameraPanelWindow(auto_bootstrap=False)
+    diagnostics = window.diagnostics
+    server = QTcpServer()
+    assert server.listen(QHostAddress.SpecialAddress.LocalHost, 0)
+    address = f"127.0.0.1:{server.serverPort()}"
+    try:
+        diagnostics.start(f"rtsp://{address}/missing?token=secret")
+        _wait_for(server.hasPendingConnections)
+        peer = server.nextPendingConnection()
+        _wait_for(peer.canReadLine)
+        assert peer.readLine().startsWith(b"DESCRIBE ")
+        peer.write(b"RTSP/1.0 404 Not Found\r\nCSeq: 1\r\n\r\n")
+        _wait_for(lambda: "404" in diagnostics.summary)
+        assert "TCP 可达" in diagnostics.summary and "解码成功" not in diagnostics.summary
+        window.rtsp_url_input.setText("rtsp://other/draft")
+        assert "原地址" in diagnostics.result.text()
+        diagnostics.copy.click()
+        report = app.clipboard().text()
+        assert "/missing" in report and "secret" not in report and "draft" not in report
+        diagnostics.start(f"rtsp://user:password@{address}/stream?key=secret")
+        diagnostics.copy.click()
+        report = app.clipboard().text()
+        assert "/stream" in report and "password" not in report and "secret" not in report
+    finally:
+        server.close()
+        window.close()
+        window.deleteLater()
+        app.sendPostedEvents(None, QEvent.Type.DeferredDelete)

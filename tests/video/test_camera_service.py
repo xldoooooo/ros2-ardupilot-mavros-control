@@ -528,7 +528,6 @@ def test_panel_close_does_not_send_camera_stop(tmp_path: Path) -> None:
     window._ensure_preview = preview_urls.append  # type: ignore[method-assign]
     custom_url = "rtsp://example.test:8554/operator-selected"
     window.rtsp_url_input.setText(custom_url)
-    window._mark_url_edited(custom_url)
     window._apply_status(
         {
             "state": "running",
@@ -935,7 +934,7 @@ def test_snapshot_names_include_time_source_and_original_photo_no(tmp_path: Path
 def test_panel_modes_gate_commands_but_keep_manual_viewer_available(
     tmp_path: Path,
 ) -> None:
-    """三模式只改变命令目标和本机配置门控，RTSP 查看器始终可用。"""
+    """切换来源只改变命令目标和本机配置门控，RTSP 查看器始终可用。"""
     application = _application()
     onboard = _FakeOnboardVideoClient()
     window = CameraPanelWindow(
@@ -960,12 +959,11 @@ def test_panel_modes_gate_commands_but_keep_manual_viewer_available(
     assert window.start_button.isEnabled()
 
     window.rtsp_url_input.clear()
-    window._url_user_edited = False
     window.source_combo.setCurrentIndex(window.source_combo.findData(SourceMode.ONBOARD.value))
     application.processEvents()
     assert window.source_mode is SourceMode.ONBOARD
     assert not window.device_group.isEnabled()
-    assert window.rtsp_url_input.text() == "rtsp://aircraft.test:8554/camera"
+    assert not window.rtsp_url_input.text()
     assert window.rtsp_url_input.isEnabled()
     assert window.play_pause_button.isEnabled()
     window.start_button.click()
@@ -977,13 +975,11 @@ def test_panel_modes_gate_commands_but_keep_manual_viewer_available(
     assert onboard.state_requests == [True, False]
     assert onboard.snapshot_requests == 1
 
-    window.source_combo.setCurrentIndex(window.source_combo.findData(SourceMode.EXTERNAL.value))
-    application.processEvents()
-    assert not window.start_button.isEnabled()
-    assert not window.stop_button.isEnabled()
-    assert not window.snapshot_button.isEnabled()
-    assert not window.storage_group.isEnabled()
+    assert window.source_combo.count() == 2
+    window.camera_tabs.setCurrentWidget(window.camera_tabs.test_page)
     assert window.rtsp_url_input.isEnabled()
+    assert not window.start_button.isVisible()
+    assert window.source_mode is SourceMode.ONBOARD
 
     window.close()
     assert onboard.closed == 1
@@ -1035,7 +1031,6 @@ def test_typed_rtsp_url_survives_config_poll_stop_and_backend_failure(
     )
     custom = "rtsp://viewer.example:9554/manual"
     window.rtsp_url_input.setText(custom)
-    window._mark_url_edited(custom)
     window.ip_input.setText("10.0.0.2")
     window.port_input.setValue(18554)
     window.path_input.setText("publisher")
@@ -1083,7 +1078,7 @@ def test_preview_icons_copy_validation_and_accessibility(tmp_path: Path) -> None
     window.rtsp_url_input.setText("http://example.test/not-rtsp")
     window._toggle_preview()
     assert not window.player.source().isValid()
-    assert "rtsp://" in window.operation_message.text()
+    assert "rtsp://" in window.player_notice.text()
     valid = "rtsp://example.test:8554/path"
     window.rtsp_url_input.setText(valid)
     window._copy_rtsp_url()
@@ -1211,7 +1206,7 @@ def test_small_preview_reserves_controls_with_video_and_media_details(size, monk
         assert window.ground_media_status.height() < 90
         assert "录像已知不完整" in window.ground_media_status.summary.text()
         assert window.ground_media_status.alert.isVisible()
-        window.camera_tabs.setCurrentIndex(0)
+        window.camera_tabs.setCurrentWidget(window.camera_tabs.test_page)
         for state in ("black", "video", "details"):
             if state == "video":
                 image = QImage(1920, 1080, QImage.Format.Format_RGB32)
@@ -1222,7 +1217,7 @@ def test_small_preview_reserves_controls_with_video_and_media_details(size, monk
                 window.camera_tabs.setCurrentIndex(2)
                 window.ground_media_status.details_button.click()
                 assert window.ground_media_status.details.isVisible()
-                window.camera_tabs.setCurrentIndex(0)
+                window.camera_tabs.setCurrentWidget(window.camera_tabs.test_page)
             application.processEvents()
             surface_bottom = window.preview_stack.mapTo(window, QPoint()).y() + window.preview_stack.height()
             assert surface_bottom <= window.rtsp_url_input.mapTo(window, QPoint()).y()

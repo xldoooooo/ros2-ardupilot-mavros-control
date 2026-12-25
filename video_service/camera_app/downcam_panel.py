@@ -34,7 +34,7 @@ from PySide6.QtWidgets import (
 from ground_station_core.qt_ui import active_theme
 from video_service.file_manager_app import MediaClient, human_size
 
-from .live_view import DowncamPreview
+from .live_view import DowncamPreview, InspectionPreview
 from .media_status import ElidedLabel
 
 _C = active_theme.COLORS
@@ -56,7 +56,7 @@ def _elapsed(value):
 class CameraTabs(QTabWidget):
     """保留原云台控件、播放器和草稿，直播与录像管理按需发现机载服务。"""
 
-    def __init__(self, gimbal, get_client, settings):
+    def __init__(self, test_page, get_client, settings):
         super().__init__()
         self.setStyleSheet(f"""
             QLabel#cardTitle {{ font-weight: 700; font-size: 14px; }}
@@ -93,14 +93,18 @@ class CameraTabs(QTabWidget):
         row.setContentsMargins(8, 8, 8, 8)
         row.setSpacing(8)
         self.preview = DowncamPreview(get_client)
-        row.addWidget(gimbal, 1)
+        self.inspection = InspectionPreview(get_client)
+        row.addWidget(self.inspection, 1)
         row.addWidget(self.preview, 1)
         self.addTab(live, "双路直播")
         self.downcam = DowncamPage(get_client)
         self.addTab(self.downcam, "下视录像")
         self.addTab(settings, "巡检设置")
+        self.test_page = test_page
+        self.addTab(test_page, "RTSP 测试")
 
     def shutdown(self):
+        self.inspection.shutdown()
         self.preview.shutdown()
         self.downcam.shutdown()
 

@@ -189,7 +189,7 @@ class OnboardVideoClient:
             node.create_subscription(
                 VideoStatus,
                 "/video_service/status",
-                self._ingest_status,
+                lambda msg: self._ingest_status(msg, node.get_publishers_info_by_topic("/video_service/status")),
                 transient_status,
             )
             capture_publisher = node.create_publisher(
@@ -299,7 +299,7 @@ class OnboardVideoClient:
                 except Exception:
                     pass
 
-    def _ingest_status(self, message: Any) -> None:
+    def _ingest_status(self, message: Any, info: Any) -> None:
         """只缓存视频状态；不修改面板地址输入或任何飞行状态。"""
         snapshot = {
             "interface_version": str(message.interface_version),
@@ -314,6 +314,12 @@ class OnboardVideoClient:
             "last_image_path": str(message.last_image_path),
             "last_error": str(message.last_error),
         }
+        # Jazzy 消息回调不提供 GID。仅用唯一发布端的发现信息标识本次来源。
+        if len(info) == 1:
+            snapshot["publisher"] = bytes(info[0].endpoint_gid)
+        else:
+            snapshot.update(service_available=False, running=False, rtsp_url="",
+                            last_error="检测到多个巡检服务，请仅连接目标飞机" if info else "")
         with self._lock:
             self._status = snapshot
             self._status_received_monotonic = time.monotonic()

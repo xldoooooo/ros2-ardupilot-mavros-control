@@ -1,4 +1,4 @@
-"""独立摄像头面板：三种视频源共用手填 RTSP 预览器。"""
+"""摄像头工作区。双路自动发现、录像、设备设置和独立 RTSP 测试。"""
 
 from __future__ import annotations
 
@@ -60,6 +60,7 @@ from .ipc import CameraServiceClient
 from .legacy_media_status import GroundMediaStatus
 from .live_view import IdlePreview, PlayerNotice, media_icon
 from .relay_status import preview_notice
+from .rtsp_test import PullDiagnostics
 
 SERVICE_SCRIPT = VIDEO_SERVICE_ROOT / "camera_service.py"
 DESKTOP_APPLICATION_NAME = "ROS 2 ArduPilot Camera Panel"
@@ -68,11 +69,10 @@ PREVIEW_FRAME_TIMEOUT_SECONDS = 1.5
 
 
 class SourceMode(str, Enum):
-    """面板命令目标；预览器始终只读取地址框中的 RTSP。"""
+    """面板命令目标；与直播和测试独立。"""
 
     LOCAL = "local"
     ONBOARD = "onboard"
-    EXTERNAL = "external"
 
 
 class NoWheelComboBox(QComboBox):
@@ -208,7 +208,7 @@ class _PanelBridge(QObject):
 
 
 class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
-    """本机、真机或指定 RTSP 的配置、命令和独立预览窗口。"""
+    """双路直播、设备控制和独立 RTSP 测试窗口。"""
 
     def __init__(
         self,
@@ -218,7 +218,7 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
         auto_bootstrap: bool = True,
         parent: QWidget | None = None,
     ) -> None:
-        """创建三模式控制、可缩放预览和独立后台状态组件。"""
+        """创建设备控制、可缩放预览和独立后台状态组件。"""
         super().__init__(parent)
         self.client = client or CameraServiceClient()
         self._onboard_client = onboard_client
@@ -231,7 +231,6 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
         self._onboard_status: dict[str, Any] = {}
         self._all_modes: list[dict[str, Any]] = []
         self._active_preview_url = ""
-        self._url_user_edited = False
         self._action_busy = False
         self._stopping_camera = False
         self._clock: Callable[[], float] = time.monotonic
@@ -315,7 +314,7 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
         layout.setContentsMargins(10, 10, 10, 10)
         layout.setSpacing(8)
         heading = QHBoxLayout()
-        title = QLabel("巡检相机")
+        title = QLabel("本机拉流测试")
         title.setObjectName("cardTitle")
         heading.addWidget(title)
         self.playback_status = QLabel("未播放")
@@ -357,7 +356,7 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
         url_row = QHBoxLayout()
         self.rtsp_url_input = QLineEdit()
         self.rtsp_url_input.setObjectName("rtspUrlInput")
-        self.rtsp_url_input.setAccessibleName("巡检 RTSP 地址")
+        self.rtsp_url_input.setAccessibleName("测试 RTSP 地址")
         self.rtsp_url_input.setPlaceholderText("rtsp://主机:端口/路径")
         self.play_pause_button = QPushButton()
         self._play_icon = media_icon("play")
@@ -375,6 +374,8 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
         url_row.addWidget(self.copy_url_button)
         url_row.addWidget(self.play_pause_button)
         layout.addLayout(url_row)
+        self.diagnostics = PullDiagnostics(self)
+        layout.addWidget(self.diagnostics)
 
         self.relay_status_label = QLabel()
         self.relay_status_label.setWordWrap(True)
@@ -402,13 +403,10 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
         self.source_combo = NoWheelComboBox()
         self.source_combo.addItem("本机摄像头", SourceMode.LOCAL.value)
         self.source_combo.addItem("真机摄像头", SourceMode.ONBOARD.value)
-        self.source_combo.addItem("指定 RTSP", SourceMode.EXTERNAL.value)
-        self.fetch_onboard_url_button = QPushButton("读取真机地址")
         self.source_status_label = QLabel("本机后台状态待获取")
         self.source_status_label.setObjectName("mutedLabel")
         self.source_status_label.setWordWrap(True)
         source_layout.addWidget(self.source_combo, 0, 0)
-        source_layout.addWidget(self.fetch_onboard_url_button, 0, 1)
         source_layout.addWidget(self.source_status_label, 1, 0, 1, 2)
         layout.addWidget(source_group)
 
@@ -494,7 +492,7 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
         return scroll
 
     def _connect_signals(self) -> None:
-        """连接三模式命令、后台动作和独立播放器控制。"""
+        """连接设备命令、后台动作和独立播放器控制。"""
         self.start_button.clicked.connect(self._start_camera)
         self.stop_button.clicked.connect(self._stop_camera)
         self.snapshot_button.clicked.connect(self._save_snapshot)
@@ -503,8 +501,6 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
         self.device_combo.currentIndexChanged.connect(self._device_changed)
         self.codec_combo.currentIndexChanged.connect(self._filter_modes)
         self.source_combo.currentIndexChanged.connect(self._source_changed)
-        self.fetch_onboard_url_button.clicked.connect(self._fill_onboard_url)
-        self.rtsp_url_input.textEdited.connect(self._mark_url_edited)
         self.play_pause_button.clicked.connect(self._toggle_preview)
         self.copy_url_button.clicked.connect(self._copy_rtsp_url)
         self.video_browse_button.clicked.connect(
@@ -515,8 +511,20 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
         )
         self.preview_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Space), self)
         self.preview_shortcut.setContext(Qt.ShortcutContext.WindowShortcut)
-        self.preview_shortcut.activated.connect(self._toggle_preview)
-        self.camera_tabs.currentChanged.connect(lambda index: self.preview_shortcut.setEnabled(index == 0))
+        self.preview_shortcut.activated.connect(self._play_current_tab)
+        self.camera_tabs.currentChanged.connect(self._tab_changed)
+
+    def _play_current_tab(self):
+        if self.camera_tabs.currentIndex() == 0:
+            self.camera_tabs.inspection.play.click()
+        elif self.camera_tabs.currentWidget() == self.camera_tabs.test_page:
+            self._toggle_preview()
+
+    def _tab_changed(self, index):
+        testing = self.camera_tabs.currentWidget() == self.camera_tabs.test_page
+        self.preview_shortcut.setEnabled(index == 0 or testing)
+        if not testing and self._active_preview_url:
+            self._stop_preview("")
 
     def _configure_player(self) -> None:
         """使用 PySide6 FFmpeg 后端拉流，并只统计实际播放帧。"""
@@ -691,13 +699,6 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
                     f"{self._onboard_status.get('interface_version') or '--'}"
                 ),
             )
-        if (
-            not self._url_user_edited
-            and not self.rtsp_url_input.text().strip()
-            and self._onboard_status.get("service_available")
-            and self._onboard_status.get("rtsp_url")
-        ):
-            self._set_rtsp_url(str(self._onboard_status["rtsp_url"]))
         self._refresh_source_status()
         self._refresh_controls()
 
@@ -781,9 +782,6 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
         if isinstance(config, dict) and not self._config_loaded:
             self._populate_configuration(config)
             self._config_loaded = True
-        suggested_url = str(status.get("rtsp_url", ""))
-        if suggested_url and not self._url_user_edited and not self.rtsp_url_input.text().strip():
-            self._set_rtsp_url(suggested_url)
         error = str(status.get("last_error", ""))
         if error and str(status.get("state", "")) == "error":
             self.operation_message.setText(error)
@@ -918,7 +916,6 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
             group.setEnabled(editable)
         mode_ready = self.mode_combo.count() > 0
         self.apply_button.setEnabled(editable and mode_ready)
-        self.fetch_onboard_url_button.setEnabled(mode is SourceMode.ONBOARD)
 
         if mode is SourceMode.LOCAL:
             self.start_button.setText("开启本机摄像头")
@@ -941,19 +938,12 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
                 and bool(self._onboard_status.get("running", False))
                 and not self._action_busy
             )
-        else:
-            self.start_button.setText("开启摄像头")
-            self.stop_button.setText("关闭摄像头")
-            self.start_button.setEnabled(False)
-            self.stop_button.setEnabled(False)
-            self.snapshot_button.setEnabled(False)
         self.rtsp_url_input.setEnabled(True)
         self.play_pause_button.setEnabled(True)
         self.copy_url_button.setEnabled(True)
 
     def _source_changed(self) -> None:
-        """切换来源只卸载预览并重置统计，绝不发送停止命令。"""
-        self._stop_preview("")
+        """切换命令目标不改变独立测试地址。"""
         if self.source_mode is SourceMode.ONBOARD:
             self._ensure_onboard_client()
             self._poll_onboard_status()
@@ -977,18 +967,6 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
             return None
         return self._onboard_client
 
-    def _fill_onboard_url(self) -> None:
-        """显式用最新且未过期的 VideoStatus 地址填入查看器。"""
-        self._poll_onboard_status()
-        status = self._onboard_status
-        url = str(status.get("rtsp_url", ""))
-        if not status.get("service_available") or not url:
-            self.operation_message.setText("尚未收到可用的真机视频地址，请稍后重试。")
-            return
-        self._set_rtsp_url(url)
-        self._url_user_edited = False
-        self.operation_message.setText("已读取真机 RTSP 地址；点击播放开始预览。")
-
     def _refresh_source_status(self) -> None:
         """展示当前命令目标状态，不把它当作播放器状态。"""
         if self.source_mode is SourceMode.LOCAL:
@@ -1000,18 +978,16 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
             self.source_status_label.setText(
                 f"真机视频服务：{state}" + (f" · {error}" if error else "")
             )
-        else:
-            self.source_status_label.setText("指定 RTSP 仅提供预览，不发送摄像头命令。")
 
     def _toggle_preview(self) -> None:
         """播放中暂停；暂停同地址恢复；新地址彻底重建后播放。"""
-        if self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+        url = self.rtsp_url_input.text().strip()
+        if url == self._active_preview_url and self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
             self.player.pause()
             return
-        url = self.rtsp_url_input.text().strip()
         error = self._validate_rtsp_url(url)
         if error:
-            self._show_idle_preview(error)
+            self._stop_preview(error)
             return
         if (
             self.player.playbackState() == QMediaPlayer.PlaybackState.PausedState
@@ -1022,8 +998,9 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
         if self.player.source().isValid() or self._active_preview_url:
             self._recreate_player()
         self._active_preview_url = url
+        self.diagnostics.start(url)
         self._reset_playback_metrics()
-        self._show_idle_preview("正在连接 RTSP；收到首个有效视频帧后显示画面。")
+        self._show_idle_preview("")
         self.player.setSource(QUrl(url))
         self.player.play()
 
@@ -1034,7 +1011,7 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
 
     def _reconnect_preview(self) -> None:
         """显式重建当前地址的播放器，不触碰摄像头进程。"""
-        url = self.rtsp_url_input.text().strip() or self._active_preview_url
+        url = self.rtsp_url_input.text().strip()
         self._recreate_player()
         self._active_preview_url = ""
         self._set_rtsp_url(url)
@@ -1049,21 +1026,22 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
             self.player.setSource(QUrl())
         self._active_preview_url = ""
         self._reset_playback_metrics()
+        self.diagnostics.reset()
         self._show_idle_preview(message)
         self._sync_play_button()
 
     def _player_error(self, _error: QMediaPlayer.Error, message: str) -> None:
         """预览错误只显示在面板，不改变推流、录像或飞行状态。"""
         self._last_preview_frame_at = None
-        self._show_idle_preview(
-            f"RTSP 预览暂不可用：{message}；摄像头后台不受影响。"
-        )
+        self._show_idle_preview(f"RTSP 拉流失败：{message}")
+        self.diagnostics.update_state("拉流失败")
 
     def _player_media_status_changed(self, status: QMediaPlayer.MediaStatus) -> None:
         """媒体状态不代表已有画面；只有有效 sink 帧可以暴露原生 surface。"""
         if status == QMediaPlayer.MediaStatus.LoadingMedia:
             self._last_preview_frame_at = None
-            self._show_idle_preview("正在连接 RTSP；等待有效视频帧。")
+            self._show_idle_preview("")
+            self.playback_status.setText("连接中")
         elif (
             status == QMediaPlayer.MediaStatus.StalledMedia
             and self.player.playbackState()
@@ -1071,13 +1049,16 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
         ):
             self._last_preview_frame_at = None
             self._show_idle_preview("RTSP 数据已中断，等待恢复。")
+            self.diagnostics.update_state("数据中断")
         elif status in {
             QMediaPlayer.MediaStatus.NoMedia,
             QMediaPlayer.MediaStatus.InvalidMedia,
             QMediaPlayer.MediaStatus.EndOfMedia,
         }:
             self._last_preview_frame_at = None
-            self._show_idle_preview("RTSP 当前没有可显示的视频画面。")
+            if status == QMediaPlayer.MediaStatus.EndOfMedia:
+                self.diagnostics.update_state("流已结束")
+            self._show_idle_preview("")
         elif (
             status
             in {
@@ -1086,7 +1067,9 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
             }
             and self._last_preview_frame_at is None
         ):
-            self._show_idle_preview("RTSP 已连接；等待首个有效视频帧。")
+            self._show_idle_preview("")
+            self.playback_status.setText("连接中")
+            self.diagnostics.update_state("媒体已加载，等待解码")
 
     def _player_state_changed(self, state: QMediaPlayer.PlaybackState) -> None:
         """用单调时钟累计真正处于 Playing 的时间区间。"""
@@ -1107,6 +1090,7 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
         ):
             self._last_preview_frame_at = None
             self._show_idle_preview("RTSP 播放已停止。")
+            self.diagnostics.update_state("播放停止")
         self._sync_play_button()
         self._refresh_playback_metrics()
 
@@ -1121,6 +1105,8 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
             return
 
         self._last_preview_frame_at = self._clock()
+        if state != QMediaPlayer.PlaybackState.StoppedState:
+            self.diagnostics.frame(frame)
         if (
             self._active_preview_url
             and state != QMediaPlayer.PlaybackState.StoppedState
@@ -1141,6 +1127,7 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
 
     def _refresh_playback_metrics(self) -> None:
         """刷新播放指标，并在播放中断帧时切回不透明占位。"""
+        self.diagnostics.check_first_frame()
         elapsed = self._played_time()
         self.elapsed_value.setText(self._format_elapsed(elapsed))
         average = self._preview_frame_count / elapsed if elapsed > 0.0 else 0.0
@@ -1154,6 +1141,7 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
         ):
             self._last_preview_frame_at = None
             self._show_idle_preview("RTSP 超时未收到新画面。")
+            self.diagnostics.update_state("画面中断")
 
     def _reset_playback_metrics(self) -> None:
         """新地址或模式切换时重置本窗口统计。"""
@@ -1186,10 +1174,6 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
         self.device_path_label.setText(str(self.device_combo.currentData() or "—"))
         if self._config_loaded and self.source_mode is SourceMode.LOCAL:
             self._request_probe()
-
-    def _mark_url_edited(self, _text: str) -> None:
-        """记录人工编辑，后续本机或真机状态不得覆盖。"""
-        self._url_user_edited = True
 
     def _set_rtsp_url(self, url: str) -> None:
         """程序化填值不伪装成人工编辑。"""
@@ -1240,7 +1224,8 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
             return "请输入 RTSP 拉流地址"
         try:
             parsed = urlsplit(url)
-            _ = parsed.port
+            if parsed.port == 0:
+                return "RTSP 端口必须大于零"
         except ValueError as exc:
             return f"RTSP 地址无效：{exc}"
         if parsed.scheme.lower() != "rtsp" or not parsed.hostname:
@@ -1273,6 +1258,7 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
     def closeEvent(self, event: Any) -> None:  # noqa: N802 - Qt API
         """关窗只停预览、轮询和客户端 context，绝不发送摄像头停止。"""
         self.camera_tabs.shutdown()
+        self.diagnostics.reset()
         self._poll_timer.stop()
         self._metrics_timer.stop()
         self._dispose_player()

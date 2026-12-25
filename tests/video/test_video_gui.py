@@ -33,6 +33,7 @@ def test_camera_page_keeps_preview_and_opens_embedded_media(monkeypatch) -> None
         assert not hasattr(camera, "outer_window_frame")
         camera._onboard_client = client
         camera.source_combo.setCurrentIndex(camera.source_combo.findData("onboard"))
+        camera.camera_tabs.setCurrentWidget(camera.camera_tabs.test_page)
         camera.rtsp_url_input.setText("offline")
         player = camera.player
         assert camera.hasFocus()
