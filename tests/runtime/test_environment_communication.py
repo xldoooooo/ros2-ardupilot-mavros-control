@@ -8,6 +8,7 @@ from pathlib import Path
 import threading
 import time
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -427,9 +428,16 @@ def test_simulation_parallelizes_safe_startup_and_uses_sim_only_fast_param_check
     initializer._wait_thrust_mode = lambda *_args: None
     initializer._wait_control_authority = lambda *_args: None
     initializer._wait_local_position = lambda *_args: None
-    initializer._wait_ticket = lambda *_args: SimpleNamespace(
-        success=True, message="ok"
-    )
+    if not use_rviz:
+        # V5 首次配置时 MAVROS 服务还未被发现，重试后就绪。
+        ros.wait_for_result = Mock(
+            side_effect=[
+                None,  # 尚无终态时继续等同一条命令。
+                SimpleNamespace(success=False, message="MAVROS 消息频率服务尚未就绪"),
+                SimpleNamespace(success=True, message="ok"),
+            ]
+        )
+        monkeypatch.setattr(initializer._cancel_event, "wait", lambda _delay: False)
 
     messages = []
     # 启动规划服务的具体命令另测；此处确认两版都保留默认避障演示。
@@ -465,8 +473,41 @@ def test_simulation_parallelizes_safe_startup_and_uses_sim_only_fast_param_check
         assert stable_calls == [("mavros_sim", 1.0), ("rviz", 0.2)]
     else:
         assert stable_calls == [("mavros_sim", 1.0)]
-    assert ("set_rates", None) in ros.calls
+    assert ros.calls.count(("set_rates", None)) == (1 if use_rviz else 2)
     assert all(name != "set_gp_origin" for name, _argument in ros.calls)
+
+
+def test_simulation_rate_retries_share_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    """持续未就绪时，等待结果和两次请求间的暂停都计入原有 25 秒。"""
+    ros = _SimulationRos(EventLog())
+    initializer = EnvironmentInitializer(ros, _SimulationSupervisor())
+    clock = Mock()
+    clock.monotonic.return_value = 0.0
+    monkeypatch.setattr("ground_station_core.environment.time", clock)
+
+    def advance(seconds: float) -> None:
+        clock.monotonic.return_value += seconds
+
+    def not_ready(ticket: int, timeout: float) -> object:
+        advance(timeout)
+        return SimpleNamespace(success=False, message="MAVROS 消息频率服务尚未就绪")
+
+    monkeypatch.setattr(initializer._cancel_event, "wait", advance)
+    ros.wait_for_result = not_ready
+    with pytest.raises(RuntimeError, match="消息频率配置等待超时"):
+        initializer._configure_simulation_rates(lambda *_: None)
+    assert clock.monotonic() == pytest.approx(25.0)
+    assert len(ros.calls) > 1
+
+
+def test_simulation_rate_rejection_is_final() -> None:
+    """拒绝配置等其他错误须原样返回，不能重试。"""
+    ros = _SimulationRos(EventLog())
+    initializer = EnvironmentInitializer(ros, _SimulationSupervisor())
+    ros.wait_for_result = Mock(return_value=SimpleNamespace(success=False, message="配置被拒绝"))
+    with pytest.raises(RuntimeError, match="配置被拒绝"):
+        initializer._configure_simulation_rates(lambda *_: None)
+    assert ros.calls == [("set_rates", None)]
 
 
 def test_native_preview_never_starts_or_recovers_an_external_window() -> None:

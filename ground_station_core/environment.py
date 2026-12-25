@@ -551,11 +551,7 @@ class EnvironmentInitializer:
         self._publish_status(
             status, LogLevel.INFO, "4/5 正在由机载服务配置消息频率并等待 EKF..."
         )
-        rate_result = self._wait_ticket(self._ros.request_set_rates(), 25.0)
-        if rate_result is None:
-            raise RuntimeError("消息频率配置等待超时")
-        if not rate_result.success:
-            raise RuntimeError(rate_result.message)
+        self._configure_simulation_rates(status)
         # 故意不调用 set_gp_origin：SITL Home 与 GUI 缓存经纬高通常不一致，
         # 写入错误原点会使 /mavros/local_position 偏移数百万米。
         self._wait_local_position(45.0, onboard)
@@ -572,6 +568,34 @@ class EnvironmentInitializer:
         if avoidance_ready:
             message += "避障演示已就绪；"
         return message + f"日志目录: {self._supervisor.log_directory}"
+
+    def _configure_simulation_rates(self, status: StatusCallback) -> None:
+        """仿真并行启动时，飞控连接可能早于 MAVROS 服务发现。"""
+        deadline = time.monotonic() + 25.0  # 所有请求和重试间隔共用原超时。
+        ticket = None
+        retrying = False
+        while (remaining := deadline - time.monotonic()) > 0:
+            self._check_cancelled()
+            if ticket is None:
+                ticket = self._ros.request_set_rates()
+                continue
+            result = self._ros.wait_for_result(ticket, timeout=min(0.2, remaining))
+            if result is None:
+                continue
+            if result.success:
+                return
+            if result.message != "MAVROS 消息频率服务尚未就绪":
+                raise RuntimeError(result.message)
+            if not retrying:
+                self._publish_status(
+                    status, LogLevel.WARN, f"{result.message}，仿真启动将自动重试"
+                )
+                retrying = True
+            ticket = None
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                self._cancel_event.wait(min(0.5, remaining))
+        raise RuntimeError("消息频率配置等待超时")
 
     def _start_simulation_avoidance_demo(self, status: StatusCallback) -> bool:
         """自动准备本地几何扫描和真实规划服务；组件缺失不阻断原直线仿真。"""
