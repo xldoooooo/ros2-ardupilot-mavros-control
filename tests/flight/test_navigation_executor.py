@@ -186,14 +186,15 @@ def test_odom_without_driver_preserves_local_waypoints(navigation_node):
     h.until(lambda: abs(h.status[-1].target_yaw + .5) < 1.e-6)
 
 
-def test_ground_navigation_switch_failure_restores_readiness(navigation_node):
+@pytest.mark.parametrize("target", ["map", "odom"])
+def test_ground_navigation_switch_failure_restores_readiness(navigation_node, target):
     """A worker's atomic failure marker clears pending state and permits a later retry."""
     from guided_interfaces.srv import SetNavigationMode
 
     h = navigation_node
     h.until(lambda: h.status[-1].on_ground and h.navigation.service_is_ready())
     request = h.request(SetNavigationMode)
-    request.ttl_ms, request.mode = 3000, "map"
+    request.ttl_ms, request.mode = 3000, target
     assert h.call(h.navigation, request).accepted
     h.until(lambda: h.marker.exists() and not h.status[-1].navigation_ready)
     pending = h.failure_marker.with_suffix(".pending")
@@ -204,7 +205,7 @@ def test_ground_navigation_switch_failure_restores_readiness(navigation_node):
     assert "synthetic worker restart failure" in h.status[-1].status_message
     assert h.status[-1].navigation_frame == "odom"
     request = h.request(SetNavigationMode)
-    request.ttl_ms, request.mode = 3000, "map"
+    request.ttl_ms, request.mode = 3000, target
     assert h.call(h.navigation, request).accepted
     assert not h.failure_marker.exists()
     assert not h.arm_calls

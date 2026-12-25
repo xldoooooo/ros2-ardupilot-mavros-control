@@ -100,6 +100,7 @@ from .module_status import (
 from .operations_panel import OperationsPanel
 from .raw_frame_panel import RawFramePanel, UpstreamActivity
 from .route_workspace import RouteWorkspace
+from .navigation_restart import NavigationRestartMixin
 from .state import UiAvailability, derive_availability, takeoff_voltage_reason
 from .upstream_panel import UpstreamCommunicationPanel
 from .waypoint_preflight import inspection_error, warn_waypoint_errors
@@ -160,13 +161,11 @@ class _WaypointConfirmation:
     dialog: QMessageBox | None = None
 
 
-class GroundStationWindow(QMainWindow):
+class GroundStationWindow(NavigationRestartMixin, QMainWindow):
     """地面站单窗口入口；持续飞控仍完全位于机载 C++ 服务。"""
 
     _REFRESH_INTERVAL_MS = 100
     _SHADOW_MARGIN = 14
-    # Odin startup and map loading can take over a minute on the onboard computer.
-    _NAVIGATION_RESTART_TIMEOUT_SECONDS = 120.0
     # 上位机操作保留取消机会，超时后自动执行。
     _UPSTREAM_COUNTDOWN_SECONDS = 3
     # 自动连接仅低频重试；每次完整工作流自身已有逐步超时和状态日志。
@@ -408,12 +407,20 @@ class GroundStationWindow(QMainWindow):
         self._sync_window_chrome()
         if hasattr(self, "_shortcuts"):
             # 窄窗缩短页签，保留环境标识和维护入口。
-            compact = event.size().width() < 1060
+            compact = event.size().width() < 1170
             if self.station_identity.title.isHidden() != compact:
                 self.station_identity.title.setHidden(compact)
                 self.station_identity.layout().activate()
-                self.nav_left.layout().setSpacing(3 if compact else 8)
-                self.nav_left.setStyleSheet("QCheckBox, QPushButton { font-size: 12px; }" if compact else "")
+                self.nav_left.layout().setSpacing(2 if compact else 8)
+                self.login_autostart_checkbox.setText("自启" if compact else "开机自启")
+                self.auto_connect_checkbox.setText("自连" if compact else "自动连接")
+                self.nav_left.setStyleSheet(
+                    "QCheckBox, QPushButton { font-size: 12px; } QPushButton { padding: 0 3px; }"
+                    if compact else ""
+                )
+                self.window_controls.setStyleSheet(
+                    'QPushButton[compact="true"] { padding: 0 7px; }' if compact else ""
+                )
                 self.nav_left.layout().activate()
                 for button, short in zip(self._page_buttons.values(), ("飞行", "通讯", "相机", "文件", "校准")):
                     button.setText(short if compact else button.accessibleName())
@@ -697,6 +704,8 @@ class GroundStationWindow(QMainWindow):
         self.reboot_fcu_button.setEnabled(False)
         self.reboot_fcu_button.clicked.connect(self._reboot_fcu)
         left.addWidget(self.reboot_fcu_button)
+        self.restart_onboard_button = self._make_restart_onboard_button()
+        left.addWidget(self.restart_onboard_button)
         menu_bar.setCornerWidget(self.nav_left, Qt.Corner.TopLeftCorner)
 
         self._page_buttons = {}
@@ -1997,39 +2006,6 @@ class GroundStationWindow(QMainWindow):
             "operator", f"手动操纵坐标系切换为「{label}」：{detail}"
         )
 
-    def _switch_navigation_mode(self) -> None:
-        """Confirm a ground-only onboard restart while preserving waypoint numbers."""
-        snapshot = self._ros.snapshot()
-        target = "map" if self.navigation_switch.isChecked() else "odom"
-        self.navigation_switch.setChecked(snapshot.navigation_frame == "map")
-        if not self._can_switch_navigation(snapshot):
-            return
-        if not self._confirm_action(
-            "切换任务坐标系",
-            f"确认切换到 {target}？\n\n机载控制服务、Odin 和正在运行的避障节点将退出后重启。"
-            "请等待连接恢复并重新取得控制权。航点数值保持不变，"
-            f"恢复后按 {target} 原点解释。map 模式要求已有重定位地图。",
-        ):
-            return
-        if not self._can_switch_navigation(self._ros.snapshot()):
-            return
-        self._navigation_switch_target = target
-        self._navigation_switch_started = time.monotonic()
-        self._pending_commands.add("navigation_mode")
-        message = f"正在切换到 {target}：等待机载退出、重启和控制权恢复…"
-        self._events.warn("navigation", message)
-        self.activity_banner.set_message(message, LogLevel.WARN, state="busy")
-        self._ros.request_navigation_mode(target)
-        self._refresh()
-
-    def _can_switch_navigation(self, snapshot: VehicleSnapshot) -> bool:
-        """Allow switching only for an idle, disarmed hardware session on ground."""
-        return bool(
-            self._connection_mode == "hardware" and self._availability.reboot_fcu
-            and not self._pending_commands and self._navigation_switch_target is None
-            and snapshot.on_ground and not snapshot.armed and not snapshot.controller_active
-        )
-
     def _avoidance_backend_snapshot(self) -> AvoidanceBackendSnapshot:
         """允许旧客户端或缺失可选接口的环境照常运行 CPU 界面。"""
         reader = getattr(self._ros, "avoidance_backend_snapshot", None)
@@ -2089,34 +2065,12 @@ class GroundStationWindow(QMainWindow):
 
     def _refresh_navigation(self, snapshot: VehicleSnapshot) -> None:
         """Follow the actual frame and wait for restart plus lease recovery."""
-        target = self._navigation_switch_target
-        if target is not None:
-            elapsed = time.monotonic() - self._navigation_switch_started
-            if elapsed > 1.0 and snapshot.status_message.startswith("定位切换失败："):
-                self._navigation_switch_target = None
-                self._pending_commands.discard("navigation_mode")
-                self._events.warn("navigation", snapshot.status_message)
-                self.activity_banner.set_message(snapshot.status_message, LogLevel.WARN)
-            elif (elapsed > 1.0 and snapshot.onboard_available
-                    and snapshot.navigation_frame == target and snapshot.control_authority):
-                self._navigation_switch_target = None
-                self._pending_commands.discard("navigation_mode")
-                message = f"已恢复 {target} 机载连接与控制权；航点数值保持不变"
-                self._events.info("navigation", message)
-                self.activity_banner.set_message(message, LogLevel.INFO, state="success")
-            elif elapsed > self._NAVIGATION_RESTART_TIMEOUT_SECONDS:
-                self._navigation_switch_target = None
-                self._pending_commands.discard("navigation_mode")
-                message = "等待导航模式切换恢复超时，请检查机载服务；当前界面继续按真实状态显示"
-                self._events.warn("navigation", message)
-                self.activity_banner.set_message(message, LogLevel.WARN)
-        self.navigation_switch.setChecked(snapshot.navigation_frame == "map")
-        self.navigation_switch.setEnabled(self._can_switch_navigation(snapshot))
+        self._refresh_navigation_restart(snapshot)
         detail = snapshot.navigation_detail or ("定位已就绪" if snapshot.navigation_ready else "定位未就绪")
         label = (f"{snapshot.navigation_frame} · {'就绪' if snapshot.navigation_ready else '未就绪'}"
                  if snapshot.onboard_available else "坐标系 · 等待连接")
         if self._navigation_switch_target:
-            label = f"切换 {self._navigation_switch_target}…"
+            label = "重启机载服务…" if self._restart_same_mode else f"切换 {self._navigation_switch_target}…"
         elif snapshot.onboard_available and not snapshot.local_position_valid:
             label = f"{snapshot.navigation_frame} · 等待定位"
             detail = "飞控本地定位无效"

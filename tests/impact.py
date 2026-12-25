@@ -116,6 +116,7 @@ RULES = {
     "ground_station_core/upstream/mapping.py": ("upstream", "flight"),
     "ground_station_core/qt_ui/main_window.py": ("ground-gui",),
     "ground_station_core/qt_ui/module_status.py": ("ground-gui",),
+    "ground_station_core/qt_ui/navigation_restart.py": ("ground-gui",),
     "ground_station_core/qt_ui/operations_panel.py": ("ground-gui",),
     "ground_station_core/qt_ui/flight_details.py": ("ground-gui",),
     "ground_station_core/qt_ui/state.py": ("ground-gui",),

@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from ground_station_core.models import VehicleSnapshot
+from ground_station_core.models import CommandResult, VehicleSnapshot
 from ground_station_core.ros_controller import GroundStationRosController, task_waypoint_to_local
 from ground_station_core.waypoint_io import Waypoint
 from tests.support.qt import _close_window, _operational_snapshot, _window
@@ -89,3 +89,70 @@ def test_navigation_restart_acceptance_has_a_service_result() -> None:
     result = controller.results_after(0)[-1]
     assert result.success and result.final and result.command == "navigation_mode"
     assert not pending
+
+
+@pytest.mark.parametrize("legacy,frame", [(False, "odom"), (True, "map")])
+def test_restart_onboard_waits_for_reconnection(monkeypatch, legacy, frame):
+    """Restart in place, never hot-reboot the FCU or accept old status as recovery."""
+    if legacy:
+        from ground_station_core.qt_ui.legacy.main_window import GroundStationWindow
+        monkeypatch.setattr("tests.support.qt.GroundStationWindow", GroundStationWindow)
+    idle = replace(_operational_snapshot(armed=False), on_ground=True, navigation_frame=frame)
+    window, ros = _window(idle)
+    ros.request_navigation_mode = lambda mode: ros._record("navigation_mode", mode)
+    try:
+        button = window.restart_onboard_button
+        assert button.isVisible() and not button.isEnabled()
+        window._environment_active = True
+        window._connection_mode = "hardware"
+        for change in (dict(armed=True), dict(on_ground=False), dict(calibration_active=True),
+                       dict(waypoint_count=1), dict(control_authority=False), dict(local_position_valid=False)):
+            ros.current_snapshot = replace(idle, **change)
+            window._refresh()
+            assert not button.isEnabled()
+        ros.current_snapshot = idle
+        window._refresh()
+        assert button.isEnabled()
+        window._confirm_action = lambda *args, **kwargs: False
+        button.click()
+
+        def change_state(*args, **kwargs):
+            ros.current_snapshot = replace(idle, armed=True)
+            return True
+
+        window._confirm_action = change_state
+        button.click()
+        assert not ros.calls
+        ros.current_snapshot = idle
+        window._refresh()
+        window._confirm_action = lambda *args, **kwargs: True
+        button.click()
+        assert ros.calls == [("navigation_mode", frame)]
+        ros.results.append(CommandResult(1, 1, "navigation_mode", True, "重启中"))
+        window._navigation_switch_started -= 3
+        window._refresh()
+        window._refresh()
+        assert window._navigation_switch_target == frame
+        assert not button.isEnabled() and not window.reboot_fcu_button.isEnabled()
+        ros.current_snapshot = (replace(idle, lease_active=False, control_authority=False) if legacy
+                                else replace(idle, onboard_available=False, connected=False))
+        window._refresh()
+        ros.current_snapshot = replace(idle, control_authority=False)
+        window._refresh()
+        assert window._navigation_switch_target == frame
+        ros.current_snapshot = replace(idle, navigation_ready=False)
+        window._refresh()
+        assert window._navigation_switch_target == frame
+        ros.current_snapshot = idle
+        window._refresh()
+        window._refresh()
+        assert window._navigation_switch_target is None
+        assert button.isEnabled()
+        button.click()
+        window._navigation_switch_started -= 3
+        ros.current_snapshot = replace(idle, status_message="定位切换失败：Tag active")
+        window._refresh()
+        assert window._navigation_switch_target is None
+        assert "Tag active" in window.activity_banner.message_label.text()
+    finally:
+        _close_window(window)
