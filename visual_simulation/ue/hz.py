@@ -37,7 +37,7 @@ $u='F:\Epic Games\UE_5.9\Engine'
 """
 # Only source roots and generated farm assets participate. Engine files, saved
 # worlds and arbitrary user files never enter the transport.
-SOURCES = ("StrawberrySim.uproject", "Config", "Source", "Content/Farm", "Content/Python/farm_material.py",
+SOURCES = ("StrawberrySim.uproject", "Config", "Source", "Content/Farm", "Content/Explore", "Content/Python/farm_material.py",
            "Plugins/Strawberry/Source",
            "Plugins/Strawberry/Strawberry.uplugin", "Plugins/Strawberry/Shaders")
 IGNORED = {"Binaries", "Saved", "Intermediate", "DerivedDataCache", "__pycache__"}
@@ -94,6 +94,9 @@ def files_at(root, roots):
                 continue
             if relative.parts[0] in ("fuyang", "jiande"):
                 if not FARM_DATA.fullmatch(relative.as_posix()):
+                    continue
+            elif relative.parts[:2] == ("Content", "Explore"):
+                if file.suffix not in {".jpg", ".otf"} and file.name != "OFL.txt":
                     continue
             elif file.suffix not in SOURCE_TYPES:
                 continue

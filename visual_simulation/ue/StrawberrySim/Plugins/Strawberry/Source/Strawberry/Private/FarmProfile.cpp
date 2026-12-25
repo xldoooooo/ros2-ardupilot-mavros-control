@@ -7,7 +7,24 @@ namespace
 // UE parses the first occurrence of each value. Explicit overrides precede all defaults.
 FString ExpandFarmProfile()
 {
-    const TCHAR* Cmd = FCommandLine::Get();
+    FString Args = FCommandLine::Get();
+    // Only a marked, portable sample has a menu on a bare EXE launch.
+    // Explicit command lines (including every offline job) keep their old semantics.
+#if !WITH_EDITOR
+    const FString Launch = Args.TrimStartAndEnd().TrimQuotes();
+    if ((Launch.IsEmpty() || Launch.Equals(FApp::GetProjectName(), ESearchCase::IgnoreCase)) &&
+        FPaths::FileExists(FPaths::ProjectDir() / TEXT("../Explore.cmd")))
+        Args = TEXT("-Explore");
+#endif
+    if (FParse::Param(*Args, TEXT("Explore")))
+    {
+        for (const TCHAR* Key : {TEXT("Research"), TEXT("Detail"), TEXT("LightTest"), TEXT("PathReference")})
+            if (FParse::Param(*Args, Key)) return {};
+        for (const TCHAR* Key : {TEXT("StatePort="), TEXT("Sensors="), TEXT("Shots="), TEXT("Sequence=")})
+            if (Args.Contains(Key)) return {};
+        Args += TEXT(" -Sample -Farm=fuyang -FarmProfile=Service -View=stroll -FarmReplay=demo -Warmup=48");
+    }
+    const TCHAR* Cmd = *Args;
     FString Profile;
     if (!FParse::Value(Cmd, TEXT("FarmProfile="), Profile)) return Cmd;
     const bool Live = Profile.Equals(TEXT("Live"), ESearchCase::IgnoreCase);

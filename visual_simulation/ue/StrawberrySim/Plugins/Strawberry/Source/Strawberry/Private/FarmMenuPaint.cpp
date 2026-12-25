@@ -1,0 +1,562 @@
+// Full-screen Slate art direction for the sample. Content lives on a 1920x1080
+// design grid. Photos crop to fill, while text and hit regions scale together.
+#include "SFarmMenu.h"
+#include "Fonts/FontMeasure.h"
+#include "Framework/Application/SlateApplication.h"
+#include "Rendering/DrawElements.h"
+#include "Rendering/SlateRenderer.h"
+#include "Styling/CoreStyle.h"
+
+namespace
+{
+struct FArea
+{
+    float X, Y, W, H;
+    FSlateRect Bounds() const { return FSlateRect(X, Y, X + W, Y + H); }
+};
+
+FLinearColor Ink(uint32 RGB, float Alpha = 1)
+{
+    auto C = FLinearColor::FromSRGBColor(FColor(RGB >> 16, (RGB >> 8) & 255, RGB & 255));
+    C.A = Alpha;
+    return C;
+}
+
+const FLinearColor White = Ink(0xFAFBFC);
+const FLinearColor Silver = Ink(0xC3CCD2);
+const FLinearColor Dim = Ink(0x9FA9B0);
+const FLinearColor Berry = Ink(0xE61E43);
+const FLinearColor Panel = Ink(0x1D2329, .96f);
+const FLinearColor Hover = Ink(0x3A444D);
+const FLinearColor Hair = Ink(0xD7E3E9, .18f);
+}
+
+class FFarmPainter
+{
+    using A = EFarmAction;
+    using P = EFarmPage;
+    using G = FFarmSettings;
+    const SFarmMenu& Menu;
+    const FFarmExplore& S;
+    const FGeometry& Geo;
+    FSlateWindowElementList& Out;
+    int32 Layer;
+    float Scale;
+    FVector2f Origin;
+    FArea Full;
+    float Ease;
+    const FSlateBrush* Solid = FCoreStyle::Get().GetBrush(TEXT("WhiteBrush"));
+    TSharedRef<FSlateFontMeasure> Measure = FSlateApplication::Get().GetRenderer()->GetFontMeasureService();
+
+    FPaintGeometry Rect(FArea R) const
+    {
+        return Geo.ToPaintGeometry(FVector2f(R.W, R.H),
+            FSlateLayoutTransform(Scale, Origin + Scale * FVector2f(R.X, R.Y)));
+    }
+
+    void Box(FArea R, FLinearColor C)
+    {
+        if (R.W > 0 && R.H > 0)
+            FSlateDrawElement::MakeBox(Out, ++Layer, Rect(R), Solid, ESlateDrawEffect::None, C);
+    }
+
+    void Line(float X, float Y, std::initializer_list<FVector2f> Points, FLinearColor C, float Weight = 2)
+    {
+        TArray<FVector2f> Path;
+        for (auto V : Points) Path.Add(V);
+        FSlateDrawElement::MakeLines(Out, ++Layer, Rect({X,Y,48,48}), MoveTemp(Path), ESlateDrawEffect::None, C, true, Weight);
+    }
+
+    void Fade(FArea R, FLinearColor Top, FLinearColor Bottom)
+    {
+        TArray<FSlateGradientStop> Stops;
+        Stops.Emplace(FVector2f(0, 0), Top);
+        Stops.Emplace(FVector2f(0, R.H), Bottom);
+        FSlateDrawElement::MakeGradient(Out, ++Layer, Rect(R), MoveTemp(Stops), Orient_Horizontal);
+    }
+
+    // Use a clip instead of stretching or baking a crop for each aspect ratio.
+    void Photo(FArea R, const TCHAR* Name, float Brightness = 1, float Zoom = 1)
+    {
+        const FSlateBrush* Brush = Menu.Brushes.Find(FName(Name));
+        if (!Brush) return Box(R, Panel);
+        const float W = FMath::Max(R.W, R.H * 16.f / 9) * Zoom;
+        const float H = W * 9 / 16;
+        FArea Frame{R.X + (R.W-W)/2, R.Y + (R.H-H)/2, W, H};
+        Out.PushClip(FSlateClippingZone(Rect(R)));
+        FSlateDrawElement::MakeBox(Out, ++Layer, Rect(Frame), Brush, ESlateDrawEffect::None,
+                                    FLinearColor(Brightness, Brightness, Brightness, 1));
+        Out.PopClip();
+    }
+
+    void Blur(float Strength)
+    {
+        const FVector2f Screen(Geo.GetAbsoluteSize());
+        Out.PushClip(FSlateClippingZone(Geo));
+        FSlateDrawElement::MakePostProcessBlur(Out, ++Layer, Geo.ToPaintGeometry(),
+            FVector4f(19, Strength, FMath::CeilToFloat(Screen.X / 4), FMath::CeilToFloat(Screen.Y / 4)), 4);
+        Out.PopClip();
+    }
+
+    // Y is the visual centre of a single line. Align is 0, 0.5 or 1.
+    void Label(float X, float Y, const FString& Text, float Size, FLinearColor Color = White,
+               bool Bold = false, float Align = 0, int32 Spacing = 0)
+    {
+        FSlateFontInfo Font(Menu.Fonts, Size * .75f, Bold ? TEXT("Bold") : TEXT("Regular"));
+        Font.LetterSpacing = Spacing;
+        const FVector2f Extent(Measure->Measure(Text, Font));
+        FArea R{X - Extent.X * Align, Y - Extent.Y / 2, Extent.X + 3, Extent.Y + 2};
+        FSlateDrawElement::MakeText(Out, ++Layer, Rect(R), Text, Font, ESlateDrawEffect::None, Color);
+    }
+
+    bool Hit(FArea R, A Action, int32 Index = 0, bool Default = false)
+    {
+        const int32 I = Menu.Zones.Add({R.Bounds(), Action, Index});
+        if (Default && Menu.bNeedFocus) Menu.Focused = I;
+        return Menu.Focused == I;
+    }
+
+    void Arrow(float X, float Y, bool Left = false, FLinearColor C = White)
+    {
+        const float Dir = Left ? -7.f : 7.f;
+        Line(X, Y, {{0,-8},{Dir,0},{0,8}}, C, 2.4f);
+    }
+
+    void Icon(float X, float Y, int32 Id, FLinearColor C = White)
+    {
+        switch (Id)
+        {
+        case 0:
+            Line(X,Y,{{0,11},{12,1},{24,11}},C);
+            Line(X,Y,{{3,9},{3,22},{10,22},{10,15},{14,15},{14,22},{21,22},{21,9}},C);
+            break;
+        case 1:
+            Line(X,Y,{{1,18},{1,4},{8,1},{16,5},{23,2},{23,18},{16,22},{8,18},{1,21},{1,17}},C);
+            Line(X,Y,{{8,1},{8,18}},C); Line(X,Y,{{16,5},{16,22}},C);
+            break;
+        case 2:
+            Line(X,Y,{{3,3},{21,21}},C); Line(X,Y,{{3,21},{21,3}},C);
+            for (float DX : {0.f,17.f}) for (float DY : {0.f,17.f})
+                Line(X+DX,Y+DY,{{0,2},{2,0},{5,0},{7,2},{7,5},{5,7},{2,7},{0,5},{0,2}},C);
+            Box({X+9,Y+9,6,6},C);
+            break;
+        case 3:
+            Line(X,Y,{{3,4},{21,4},{23,18},{18,18},{15,15},{9,15},{6,18},{1,18},{3,4}},C);
+            Line(X,Y,{{5,10},{11,10}},C); Line(X,Y,{{8,7},{8,13}},C);
+            Box({X+15,Y+10,2,2},C); Box({X+18,Y+7,2,2},C);
+            break;
+        case 4:
+            for (int32 I = 0; I < 3; ++I)
+            {
+                Line(X,Y+4+8*I,{{0,0},{24,0}},C);
+                Box({X + (I == 1 ? 15.f : 5.f),Y+1+8*I,4,6},C);
+            }
+            break;
+        case 5:
+            Line(X,Y,{{12,2},{2,2},{2,22},{12,22}},C);
+            Line(X,Y,{{8,12},{23,12},{17,6}},C); Line(X,Y,{{23,12},{17,18}},C);
+            break;
+        case 6:
+            Line(X,Y,{{5,2},{21,12},{5,22},{5,2}},C,2.5f);
+            break;
+        case 7:
+            Line(X,Y,{{4,12},{4,9},{1,9},{1,22},{23,22},{23,9},{4,9},{4,6},{8,2},{16,2},{20,6},{20,9}},C);
+            Box({X+11,Y+13,2,5},C);
+            break;
+        case 8:
+            Line(X,Y,{{2,13},{9,20},{22,4}},C,3);
+            break;
+        }
+    }
+
+    void Button(FArea R, const FString& Title, A Action, int32 Index = 0, bool Primary = false, bool Default = false)
+    {
+        const bool Hot = Hit(R, Action, Index, Default);
+        Box(R, Primary ? (Hot ? Ink(0xFF244D) : Berry) : (Hot ? White : Hover));
+        const FLinearColor C = Hot && !Primary ? Panel : White;
+        Label(R.X + R.W/2, R.Y + R.H/2 - 1, Title, 24, C, true, .5f);
+    }
+
+    void Header();
+    void Footer();
+    void Home();
+    void Catalog();
+    void Pause();
+    void Settings();
+    void Lights();
+    void Hud();
+    void Loading();
+    void Confirm();
+public:
+    FFarmPainter(const SFarmMenu& Widget, const FGeometry& InGeo, FSlateWindowElementList& Elements, int32 Z)
+        : Menu(Widget), S(*Widget.App), Geo(InGeo), Out(Elements), Layer(Z)
+    {
+        const FVector2f Size(Geo.GetLocalSize());
+        Scale = FMath::Max(.01f, FMath::Min(Size.X / 1920.f, Size.Y / 1080.f));
+        Origin = Size * .5f - FVector2f(960, 540) * Scale;
+        Full = {-Origin.X / Scale, -Origin.Y / Scale, Size.X / Scale, Size.Y / Scale};
+        Ease = FMath::SmoothStep(0.f, .23f, S.SincePage);
+    }
+    int32 Draw();
+};
+
+int32 SFarmMenu::OnPaint(const FPaintArgs&, const FGeometry& G, const FSlateRect&, FSlateWindowElementList& Out,
+                         int32 Z, const FWidgetStyle&, bool) const
+{
+    Zones.Reset();
+    if (!App) return Z;
+    const int32 Top = FFarmPainter(*this, G, Out, Z).Draw();
+    bNeedFocus = false;
+    return Top;
+}
+
+void FFarmPainter::Header()
+{
+    // A split leaf doubles as the silhouette of a receding aisle.
+    Box({100,52,49,49}, Berry);
+    Line(108,59,{{3,4},{15,12},{15,32},{3,24},{3,4},{27,4},{27,24},{15,32}},White,2.5f);
+    Line(108,59,{{15,12},{27,4}},White,2.5f);
+    Label(168,75,TEXT("莓境"),34,White,true,0,100);
+    Box({269,60,2,30},Hair);
+    Label(295,75,TEXT("植物工厂仿真"),22,Silver,false,0,88);
+    Label(1820,75,TEXT("F U Y A N G    /    0 1"),18,White,true,1,40);
+    const TCHAR* Names[] = {TEXT("主页"),TEXT("场景"),TEXT("飞行器"),TEXT("仿真模式"),TEXT("设置"),TEXT("退出")};
+    const bool Local = S.bPlaying && S.Page != P::Loading;
+    if (Local)
+    {
+        Names[0] = TEXT("场景菜单");
+        Names[1] = TEXT("灯光控制");
+        Names[2] = TEXT("图形设置");
+    }
+    Box({Full.X,135,Full.W,72}, Ink(0x161C23,.87f));
+    const int32 Count = Local ? 3 : 6;
+    for (int32 I = 0; I < Count; ++I)
+    {
+        const P Page = Local ? (I == 0 ? P::Pause : I == 1 ? P::Lights : P::Settings) : P(I);
+        const float W = Local ? 300.f : 1720.f/6;
+        FArea R{100+I*W,135,W,72};
+        const bool Hot = Hit(R, A::Tab, int32(Page));
+        const bool On = Page == S.Page;
+        if (On || Hot) Box(R, On ? Berry : Hover);
+        const float Left = R.X + (R.W - 42 - FCString::Strlen(Names[I])*25) * .5f;
+        Icon(Left,159,Local ? (I == 2 ? 4 : I) : I);
+        Label(Left+42,170,Names[I],25,White,true);
+        if (On) Box({R.X,R.Y+R.H-4,R.W*Ease,4},Ink(0xFF6B81));
+    }
+}
+
+void FFarmPainter::Footer()
+{
+    Box({100,976,1720,1},Hair);
+    auto Hint = [&](float X, float Width, const TCHAR* Key, const TCHAR* Text)
+    {
+        Box({X,1006,Width,32},White);
+        Label(X+Width/2,1021,Key,17,Ink(0x1F2429),true,.5f);
+        Label(X+Width+14,1021,Text,20,Silver);
+    };
+    Hint(100,68,TEXT("Enter"),TEXT("选择"));
+    Hint(270,52,TEXT("Tab"),TEXT("切换"));
+    Hint(428,53,TEXT("Esc"),S.Page == P::Home ? (S.SourceIndex() < 0 ? TEXT("退出") : TEXT("继续体验")) : TEXT("返回"));
+    if (S.MessageTime > 0) Label(1820,1021,S.Message,20,White,false,1);
+    else Label(1820,1021,TEXT("富阳    /    六米样板段"),20,Silver,false,1);
+}
+
+void FFarmPainter::Home()
+{
+    const bool Resume = S.SourceIndex() >= 0;
+    Label(100,272,TEXT("巡检中心"),36,White,true);
+    const FArea Hero{100,323,1112,609};
+    const bool Hot = Hit(Hero,Resume ? A::Continue : A::Start,0,true);
+    Photo(Hero,TEXT("inspect"),1,1+(1-Ease)*.024f);
+    Fade({100,485,1112,447},Ink(0x060B0E,0),Ink(0x06090C,.98f));
+    Box({132,353,174,40},Ink(0x10171D,.86f));
+    Box({132,353,5,40},Berry);
+    Label(219,372,TEXT("场景    /    01"),19,White,true,.5f);
+    Label(149,705,TEXT("富阳 · 六米样板段"),53,White,true);
+    Label(150,770,Resume ? FString::Printf(TEXT("%s     /     %.2f s"), S.CameraName(S.Camera), S.SourceTime()) :
+          TEXT("六层立体栽培     /     巡检四旋翼"),24,Silver);
+    Box({100,837,1112,95},Hot ? Berry : Ink(0x252D35));
+    Icon(150,873,6);
+    Label(201,883,Resume ? TEXT("继续体验") : TEXT("快速开始"),31,White,true);
+    Label(1150,883,Resume ? S.CameraName(S.Camera) : S.Cards(P::Modes)[S.Selected[2]].Label,22,White,false,1);
+    Arrow(1171,884);
+    if (Resume) Button({946,736,221,58},TEXT("重新开始"),A::Start);
+
+    auto Tile = [&](float Y, const TCHAR* PhotoId, int32 IconId, const TCHAR* Text, const TCHAR* Value)
+    {
+        const bool Active = Hit({1232,Y,588,295}, A::Tab, IconId);
+        Photo({1232,Y,588,217},PhotoId,Active ? 1 : .78f);
+        Box({1232,Y+217,588,78},Active ? Berry : Panel);
+        Icon(1262,Y+244,IconId);
+        Label(1302,Y+255,Text,25,White,true);
+        Label(1756,Y+255,Value,20,Active ? White : Silver,false,1);
+        Arrow(1783,Y+256);
+    };
+    Tile(323,TEXT("craft"),2,TEXT("飞行器"),S.Cards(P::Aircraft)[S.Selected[1]].Label);
+    Tile(637,TEXT("truss"),3,TEXT("仿真模式"),S.Cards(P::Modes)[S.Selected[2]].Label);
+}
+
+
+void FFarmPainter::Catalog()
+{
+    const bool Scene = S.Page == P::Scenes;
+    const bool Air = S.Page == P::Aircraft;
+    const int32 Slot = int32(S.Page)-int32(P::Scenes);
+    const auto& Cards = S.Cards(S.Page);
+    const int32 Selected = S.Selected[Slot];
+    int32 Units = Cards.Num();
+    for (const auto& Card : Cards) Units += int32(Card.Available);
+    Label(100,272,Scene ? TEXT("选择场景") : Air ? TEXT("选择飞行器") : TEXT("选择仿真模式"),36,White,true);
+    Label(1820,277,Scene ? TEXT("场景库") : Air ? TEXT("机库") : TEXT("仿真模式"),21,Silver,false,1);
+    float X = 100;
+    for (int32 I = 0; I < Cards.Num(); ++I)
+    {
+        const auto& Card = Cards[I];
+        const bool On = I == Selected;
+        const bool Can = Card.Available;
+        const float W = (1720.f - 16 * (Cards.Num()-1)) * (Can ? 2 : 1) /
+                        Units;
+        const FArea R{X,323,W,480};
+        const bool Hot = Can && Hit(R,A::Card,I,On);
+        Photo({X,323,W,393},Card.Image,Can ? 1.f : .24f,1 + .02f * (1-Ease));
+        if (!Can)
+        {
+            Box({X,323,W,393},Ink(0x161E28,.46f));
+            Box({X+20,343,152,43},Ink(0x11161C,.9f));
+            Icon(X+34,352,7,Silver);
+            Label(X+72,363,TEXT("即将开放"),19,Silver,true);
+        }
+        else
+        {
+            Fade({X,592,W,124},Ink(0x10141A,0),Ink(0x10141A,.82f));
+            Label(X+27,676,Card.Subtitle,22,White);
+        }
+        Box({X,716,W,87},On || Hot ? Berry : (Can ? Panel : Ink(0x272F35,.9f)));
+        if (Can) Icon(X+26,748,Slot+1);
+        Label(X+(Can?68.f:25.f),758,Card.Label,Can ? 29 : 25,Can ? White : Dim,true);
+        if (Hot || On) Icon(X+W-54,746,On ? 8 : 6);
+        X += W+16;
+    }
+    Box({100,822,1720,2},Hair);
+    Box({100,822,1720*Ease/Cards.Num(),3},Berry);
+    Label(100,870,Cards[Selected].Label,31,White,true);
+    const TCHAR* Info = Scene ? TEXT("浙江 · 富阳      /      6 m 样板通道      /      双侧六层      /      13 路照明") :
+                        Air ? TEXT("模型外廓约 595 × 595 × 215 mm      /      下视相机      /      云台相机") :
+                        Selected == 0 ? TEXT("用键鼠穿行于两侧种植架间。暂停回放后仍可自由移动。") :
+                                        TEXT("沿记录路线巡检，镜头自动追随飞行器。结束后可继续探索。");
+    Label(100,920,Info,22,Silver);
+    Button({1470,856,350,75},Scene || Air ? TEXT("选择仿真模式") : TEXT("开始体验"),
+           Scene || Air ? A::Tab : A::Start,int32(P::Modes),true);
+}
+
+void FFarmPainter::Pause()
+{
+    Label(100,272,TEXT("巡检控制"),36,White,true);
+    auto Row = [&](int32 I, const TCHAR* Title, A Action, int32 Index, const TCHAR* Key)
+    {
+        const float Y = 324.f + 77*I;
+        const FArea R{100,Y,494,70};
+        const bool Hot = Hit(R,Action,Index,I == 0);
+        Box(R,Hot ? Berry : Panel);
+        Label(128,Y+34,Title,25,White,true);
+        if (*Key) Label(563,Y+34,Key,20,Hot ? White : Silver,false,1);
+        else Arrow(555,Y+35);
+    };
+    Row(0,TEXT("继续仿真"),A::Continue,0,TEXT("Esc"));
+    Row(1,S.bEnded ? TEXT("从头播放") : S.bPaused ? TEXT("继续播放") : TEXT("暂停播放"),A::Pause,0,TEXT("空格"));
+    Row(2,TEXT("重新播放"),A::Replay,0,TEXT(""));
+    Row(3,TEXT("灯光控制"),A::Lights,0,TEXT(""));
+    Row(4,TEXT("图形设置"),A::Tab,int32(P::Settings),TEXT(""));
+    Row(5,TEXT("返回主菜单"),A::Home,0,TEXT(""));
+    Row(6,TEXT("退出程序"),A::Tab,int32(P::Quit),TEXT(""));
+    Label(656,272,TEXT("观察视角"),28,White,true);
+    Label(1820,274,TEXT("F2    切换镜头"),20,Silver,false,1);
+    const TCHAR* Views[] = {TEXT("aisle"),TEXT("reverse"),TEXT("inspect"),TEXT("craft")};
+    for (int32 I = 0; I < int32(EFarmCamera::Count); ++I)
+    {
+        const float X = 656.f + 590 * (I % 2), Y = 324.f + 275 * (I/2);
+        const bool Current = I == int32(S.Camera);
+        const bool Hot = Hit({X,Y,574,257},A::Camera,I);
+        Photo({X,Y,574,196},Views[I],Hot || Current ? .95f : .55f);
+        Box({X,Y+196,574,61},Hot || Current ? Berry : Panel);
+        Label(X+25,Y+225,S.CameraName(EFarmCamera(I)),23,White,true);
+        if (Current) Icon(X+522,Y+214,8);
+        else if (Hot) Arrow(X+532,Y+226);
+    }
+    Label(100,915,S.bEnded ? TEXT("巡检结束") : TEXT("回放已暂停"),22,White,true);
+    Label(274,915,FString::Printf(TEXT("%05.2f s"),S.SourceTime()),21,Silver,true);
+    Box({399,914,1305,4},Hair);
+    Box({399,914,1305*S.Progress(),4},Berry);
+    Box({398+1305*S.Progress(),908,4,16},White);
+    Label(1820,915,TEXT("11.00 s"),21,Silver,true,1);
+}
+
+void FFarmPainter::Settings()
+{
+    Label(100,272,TEXT("设置"),36,White,true);
+    const TCHAR* Groups[] = {TEXT("图形质量"),TEXT("显示与性能"),TEXT("镜头效果"),TEXT("操作说明")};
+    for (int32 I = 0; I < 4; ++I)
+    {
+        const float Y = 324.f + I * 77;
+        const bool Hot = Hit({100,Y,338,70},A::Category,I);
+        const bool On = I == S.Category;
+        Box({100,Y,338,70},Hot ? Hover : Panel);
+        if (On) Box({100,Y,6,70},Berry);
+        Label(134,Y+34,Groups[I],24,On || Hot ? White : Silver,true);
+        if (On) Arrow(397,Y+35);
+    }
+    if (S.Category == 3)
+    {
+        const TCHAR* Keys[] = {TEXT("W A S D"),TEXT("鼠标"),TEXT("Q / E"),TEXT("Shift"),TEXT("滚轮"),
+                               TEXT("空格"),TEXT("F1"),TEXT("F2"),TEXT("Esc"),TEXT("方向键"),TEXT("Enter"),TEXT("右键")};
+        const TCHAR* Labels[] = {TEXT("前后左右移动"),TEXT("转动视角"),TEXT("下降 / 上升"),TEXT("按住加速"),
+                                 TEXT("调整移动速度"),TEXT("暂停 / 继续 / 重播"),TEXT("显示或隐藏状态"),
+                                 TEXT("切换摄影模式"),TEXT("场景菜单 / 返回"),TEXT("选择 / 调节"),TEXT("确认"),TEXT("返回上一级")};
+        Box({462,324,1358,523},Panel);
+        for (int32 I=0; I<12; ++I)
+        {
+            const float X = I<6 ? 504.f : 1170.f;
+            const float Y = 379.f + (I%6)*82;
+            Box({X,Y-24,138,48},Hover);
+            Label(X+69,Y-1,Keys[I],21,White,true,.5f);
+            Label(X+167,Y-1,Labels[I],24);
+        }
+        Label(462,901,TEXT("自由视角只移动观察相机。暂停后仍可飞行观察。"),22,Silver);
+        Button({1560,866,260,68},TEXT("返回"),A::Back,0,true,true);
+        return;
+    }
+
+    const int32 First[] = {G::Preset,G::Display,G::Focus,G::Count};
+    int32 Detail = First[S.Category];
+    for (int32 Id = First[S.Category]; Id < First[S.Category+1]; ++Id)
+    {
+        const float Y = 324.f + (Id-First[S.Category])*72;
+        const auto& Field = G::Field(Id);
+        const bool Hot = Hit({462,Y,766,67},A::Setting,Id,Id == First[S.Category]);
+        if (Hot) Detail = Id;
+        Box({462,Y,766,67},Hot ? Berry : Panel);
+        Label(489,Y+32,Field.Title,23,White,Hot);
+        Arrow(899,Y+34,true);
+        Arrow(1192,Y+34);
+        Label(1046,Y+32,Field.Options[S.Draft.Value[Id]],22,White,true,.5f);
+    }
+
+    const auto& Field = G::Field(Detail);
+    Box({1252,324,568,499},Panel);
+    Photo({1252,324,568,226},S.Category==2 ? TEXT("truss") : S.Category==1 ? TEXT("craft") : TEXT("inspect"));
+    Label(1283,605,Field.Title,27,White,true);
+    TArray<FString> Lines;
+    FString(Field.Hint).ParseIntoArrayLines(Lines);
+    for (int32 I=0; I<Lines.Num(); ++I) Label(1283,662+I*36,Lines[I],21,Silver);
+    Box({1283,752,501,1},Hair);
+    Label(1283,785,TEXT("默认值"),19,Dim);
+    Label(1789,785,Field.Options[Field.Default],21,White,true,1);
+    Label(462,901,TEXT("左右方向键或滚轮调节"),20,Silver);
+    Button({948,866,292,68},TEXT("恢复默认值"),A::Defaults);
+    Button({1252,866,260,68},TEXT("取消"),A::Back);
+    Button({1524,866,296,68},TEXT("应用并保存"),A::Apply,0,true);
+}
+
+void FFarmPainter::Lights()
+{
+    Label(100,272,TEXT("分层照明"),36,White,true);
+    auto Dimmer = [&](int32 I, float X, float Y, const FString& Title)
+    {
+        const bool Hot = Hit({X,Y,420,63},A::Circuit,I,I==0);
+        const float Level = S.Level(I);
+        Box({X,Y,420,63},Hot ? Berry : Panel);
+        Label(X+23,Y+30,Title,21,White,true);
+        Box({X+115,Y+30,113,4},Hair);
+        Box({X+115,Y+30,113*Level,4},Hot ? White : Berry);
+        Arrow(X+274,Y+32,true);
+        Arrow(X+389,Y+32);
+        Label(X+332,Y+30,FString::Printf(TEXT("%.0f%%"),100*Level),21,White,true,.5f);
+    };
+    for (int32 I=0; I<12; ++I)
+        Dimmer(I,100+438*(I/6),324+70*(I%6),FString::Printf(TEXT("%s %d"),I<6 ? TEXT("左") : TEXT("右"),1+I%6));
+    Dimmer(12,100,744,TEXT("顶灯"));
+    Label(545,775,TEXT("滚轮或方向键调节，立即生效"),21,Silver);
+    Button({100,866,137,68},TEXT("全开"),A::LightAll,1);
+    Button({248,866,137,68},TEXT("全关"),A::LightAll);
+    Button({396,866,294,68},TEXT("恢复巡检照明"),A::ResetLights);
+    Button({701,866,257,68},TEXT("返回场景"),A::Continue,0,true);
+}
+
+void FFarmPainter::Hud()
+{
+    if (S.bHUD)
+    {
+        Box({56,48,411,111},Ink(0x0E1419,.82f));
+        Box({56,48,5,111},Berry);
+        Label(84,81,S.CameraName(S.Camera),24,White,true);
+        Label(439,81,S.bEnded ? TEXT("巡检结束") : S.bPaused ? TEXT("已暂停") : TEXT("播放中"),20,White,false,1);
+        Label(84,126,FString::Printf(TEXT("%.2f / 11.00 s"),S.SourceTime()),19,Silver);
+        if (S.Camera == EFarmCamera::Free)
+            Label(439,126,FString::Printf(TEXT("%.2f m/s"),S.Speed),19,Silver,false,1);
+        Box({56,159,411*S.Progress(),4},Berry);
+    }
+    if (S.bHUD || S.Applied.Value[G::Stats])
+    {
+        Box({1536,48,328,58},Ink(0x0E1419,.82f));
+        Label(1700,76,FString::Printf(TEXT("%.1f FPS     /     %.1f ms"),1000/FMath::Max(.1f,S.FrameMs),S.FrameMs),
+              21,White,true,.5f);
+    }
+    if (S.MessageTime > 0)
+    {
+        const float W = FMath::Clamp(25.f*S.Message.Len()+52,244.f,900.f);
+        Box({960-W/2,955,W,58},Ink(0x0D1218,.9f));
+        Box({960-W/2,955,4,58},Berry);
+        Label(960,983,S.Message,21,White,true,.5f);
+    }
+}
+
+void FFarmPainter::Loading()
+{
+    Photo(Full,TEXT("inspect"),.77f);
+    Fade(Full,Ink(0x080F15,.24f),Ink(0x0A1017,.97f));
+    Label(116,755,TEXT("浙江    /    富阳"),23,Silver,true);
+    Label(113,830,TEXT("六米样板段"),52,White,true);
+    Label(116,910,TEXT("正在准备场景与光照，首次加载可能需要一至两分钟"),23);
+    Label(1802,910,S.CameraName(S.Camera),23,White,true,1);
+    Box({116,967,1688,4},Hair);
+    Box({116+1378 * (.5f - .5f*FMath::Cos(S.SincePage*3)),967,310,4},Berry);
+}
+
+void FFarmPainter::Confirm()
+{
+    Box({554,364,812,352},Panel);
+    Box({554,364,812,5},Berry);
+    Label(611,444,TEXT("退出程序？"),35,White,true);
+    Label(611,515,TEXT("当前体验将结束。已应用的图形设置会保留。"),23,Silver);
+    Button({611,596,337,70},TEXT("取消"),A::Back,0,false,true);
+    Button({970,596,337,70},TEXT("退出"),A::Quit,0,true);
+}
+
+int32 FFarmPainter::Draw()
+{
+    if (S.Page == P::World) { Hud(); return Layer; }
+    if (S.Page == P::Loading) { Loading(); return Layer; }
+    if (!S.bPlaying) Photo(Full,TEXT("row"),.55f);
+    if (S.Page != P::Lights) Blur(S.bPlaying ? 2.f : 5.f);
+    if (S.Page == P::Lights)
+    {
+        Box({Full.X,Full.Y,1000-Full.X,Full.H},Ink(0x0B1117,.72f));
+        Box({1000,Full.Y,Full.W+Full.X-1000,218-Full.Y},Ink(0x0B1117,.72f));
+        Box({1000,965,Full.W+Full.X-1000,Full.H+Full.Y-965},Ink(0x0B1117,.72f));
+    }
+    else Box(Full, Ink(0x0B1117,S.bPlaying ? .71f : .86f));
+    if (S.Page == P::Quit) { Confirm(); return Layer; }
+    Header();
+    switch (S.Page)
+    {
+    case P::Home: Home(); break;
+    case P::Scenes: case P::Aircraft: case P::Modes: Catalog(); break;
+    case P::Settings: Settings(); break;
+    case P::Pause: Pause(); break;
+    case P::Lights: Lights(); break;
+    default: break;
+    }
+    Footer();
+    if (Ease < 1) Box(Full,Ink(0x0A1017,.45f*(1-Ease)));
+    return Layer;
+}

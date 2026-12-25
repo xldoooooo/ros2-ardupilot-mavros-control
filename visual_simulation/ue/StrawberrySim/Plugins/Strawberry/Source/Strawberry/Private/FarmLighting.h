@@ -17,6 +17,7 @@ public:
     float Reduction(int32 Group, double X) const;
     void Lens(int32 Group, UMaterialInstanceDynamic* Material);
     bool Set(const FString& Group, double Value);
+    float Level(int32 Group) const { return Groups[Group].Value; }
     void Test(int32 Index);
     void Save(const FString& Path) const;
     static FString Name(int32 Group);

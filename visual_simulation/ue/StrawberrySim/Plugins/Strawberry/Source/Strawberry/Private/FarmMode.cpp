@@ -1,6 +1,7 @@
 // Standalone viewer. A fixed sequence advances by source sample, a live viewer
 // consumes one complete message at a time and never integrates a new state.
 #include "FarmMode.h"
+#include "FarmExplore.h"
 #include "FarmProfile.h"
 #include "FarmState.h"
 #include "FarmOptics.h"
@@ -38,6 +39,18 @@ void AFarmMode::StartPlay()
     SetActorHiddenInGame(false);
     SetActorTickEnabled(true);
     const TCHAR* Cmd = FarmArguments();
+    if (Cmd && FParse::Param(Cmd, TEXT("Explore")))
+    {
+        Explore = MakeShared<FFarmExplore>(*this);
+        Explore->Open();
+        return;
+    }
+    InitializeScene();
+}
+
+void AFarmMode::InitializeScene()
+{
+    const TCHAR* Cmd = FarmArguments();
     if (!Cmd) return Stop(false);
 #if !WITH_EDITOR
     if (FParse::Param(Cmd, TEXT("PathReference")))
@@ -46,7 +59,7 @@ void AFarmMode::StartPlay()
         return Stop(false);
     }
 #endif
-    FString Folder = FPaths::ProjectDir() / TEXT("FarmData");
+    FString Folder = FPaths::ProjectDir() / (Explore ? TEXT("../data") : TEXT("FarmData"));
     Farm = TEXT("fuyang");
     View = TEXT("follow");
     Output = FPaths::ProjectSavedDir() / TEXT("Farm");
@@ -83,6 +96,7 @@ void AFarmMode::StartPlay()
         return Stop(false);
     }
     FPaths::NormalizeDirectoryName(Folder);
+    if (Explore) Folder = FPaths::ConvertRelativePathToFull(Folder);
     IFileManager::Get().MakeDirectory(*Output, true);
     UE_LOG(LogFarm, Display, TEXT("Site=%s view=%s data=%s output=%s"), *Farm, *View, *Folder, *Output);
     auto Set = [](const TCHAR* Key, int32 Value)
@@ -381,7 +395,7 @@ void AFarmMode::StartPlay()
         if (bResearch) GetWorld()->GetGameViewport()->bDisableWorldRendering = true;
     }
     else if (bResearch) return Stop(false);
-    FString Sample, Samples;
+    FString Sample, Samples = Explore ? FPaths::ProjectDir() / TEXT("../samples") : FString();
     if (FParse::Value(Cmd, TEXT("StatePort="), Port))
     {
         if (Port < 1 || Port > 65535) return Stop(false);
@@ -389,9 +403,15 @@ void AFarmMode::StartPlay()
     else if (FParse::Value(Cmd, TEXT("FarmReplay="), Sample))
     {
         FParse::Value(Cmd, TEXT("Samples="), Samples);
+        if (Explore) Samples = FPaths::ConvertRelativePathToFull(Samples);
         if (!OpenReplay(Samples / Sample)) return Stop(false);
         if (Stride < 1 || !Replay.IsValidIndex(Start)) return Stop(false);
         if (Frames == 0) Frames = FMath::DivideAndRoundUp(Replay.Num() - Start, Stride);
+    }
+    if (Explore)
+    {
+        if (Replay.IsEmpty()) return Stop(false);
+        return;
     }
     FString List;
     if (FParse::Value(Cmd, TEXT("Sequence="), List, false))
@@ -534,6 +554,11 @@ void AFarmMode::Tick(float Delta)
     Super::Tick(Delta);
     if (LodTrace) LodTrace->Frame = INDEX_NONE;
     if (bFinished) return;
+    if (Explore)
+    {
+        Explore->Update(Delta);
+        return;
+    }
     if (Optics && !Optics->Pump()) return Stop(false);
     if (ViewportWriter && !ViewportWriter->Pump()) return Stop(false);
     if (PendingShot != INDEX_NONE) return;
@@ -605,13 +630,7 @@ void AFarmMode::Tick(float Delta)
     CpuMs = (FPlatformTime::Seconds() - Now) * 1000;
     if (Warmup > 0)
     {
-        if (Warmup == 1 && SavedBuildBudget.IsSet())
-        {
-            auto* Budget = IConsoleManager::Get().FindConsoleVariable(TEXT("r.RayTracing.Geometry.MaxBuiltPrimitivesPerFrame"));
-            Budget->Set(SavedBuildBudget.GetValue(), ECVF_SetByCode);
-            SavedBuildBudget.Reset();
-        }
-        --Warmup;
+        WarmupStep();
         return;
     }
     if (bPriming)
@@ -645,6 +664,17 @@ void AFarmMode::Tick(float Delta)
     Warmup = Settle;
     Hold = 0;
     if (Frames > 0 && Step >= Frames) bStopping = true;
+}
+
+void AFarmMode::WarmupStep()
+{
+    if (Warmup == 1 && SavedBuildBudget.IsSet())
+    {
+        auto* Budget = IConsoleManager::Get().FindConsoleVariable(TEXT("r.RayTracing.Geometry.MaxBuiltPrimitivesPerFrame"));
+        Budget->Set(SavedBuildBudget.GetValue(), ECVF_SetByCode);
+        SavedBuildBudget.Reset();
+    }
+    --Warmup;
 }
 
 void AFarmMode::Record(const FFarmFrame& Frame)
@@ -684,6 +714,11 @@ void AFarmMode::Stop(bool Success)
 
 void AFarmMode::EndPlay(const EEndPlayReason::Type Reason)
 {
+    if (Explore)
+    {
+        Explore->Close();
+        Explore.Reset();
+    }
     if (!Metrics.IsEmpty())
         FFileHelper::SaveStringToFile(Metrics, *(Output / TEXT("frames.csv")), FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM);
     if (Optics) Optics->Finish();

@@ -1,4 +1,4 @@
-// Data-driven visual observer. No flight, input or production service code.
+// Data-driven visual observer. Interactive viewing never controls a vehicle.
 #pragma once
 
 #include "CoreMinimal.h"
@@ -15,6 +15,7 @@ class ACameraActor;
 class FReceiver;
 class FOptics;
 class FFarmLodTrace;
+class FFarmExplore;
 
 struct FFarmFrame
 {
@@ -42,6 +43,13 @@ public:
     virtual void EndPlay(const EEndPlayReason::Type Reason) override;
 
 private:
+    friend class FFarmExplore;
+    friend class FFarmTour;
+    TSharedPtr<FFarmExplore> Explore;
+    void InitializeScene();
+    void WarmupStep();
+    void PositionObserver(const FFarmFrame& Frame);
+    void SettleMotion();
     TOptional<int32> SavedBuildBudget;
     bool Import(const FString& Folder);
     bool OpenReplay(const FString& Stem);

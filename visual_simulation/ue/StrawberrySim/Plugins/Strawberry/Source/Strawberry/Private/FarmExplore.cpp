@@ -1,0 +1,446 @@
+// Local, replay-only interaction. The solver interface and both calibrated
+// cameras never enter this path.
+#include "FarmExplore.h"
+#include "FarmMode.h"
+#include "SFarmMenu.h"
+#include "FarmTour.h"
+#include "Camera/CameraActor.h"
+#include "Camera/CameraComponent.h"
+#include "Components/StaticMeshComponent.h"
+#include "Engine/GameViewportClient.h"
+#include "Engine/World.h"
+#include "GameFramework/PlayerController.h"
+#include "GameFramework/PlayerInput.h"
+
+const TArray<FFarmCard>& FFarmExplore::Cards(EFarmPage Collection)
+{
+    static const TArray<FFarmCard> Scenes = {
+        {TEXT("fuyang"), TEXT("富阳 · 六米样板段"), TEXT("双侧六层栽培架"), TEXT("aisle"), true},
+        {TEXT("fuyang-full"), TEXT("富阳全厂"), TEXT("即将开放"), TEXT("row"), false},
+        {TEXT("jiande"), TEXT("建德全厂"), TEXT("即将开放"), TEXT("truss"), false}
+    };
+    static const TArray<FFarmCard> Aircraft = {
+        {TEXT("quad"), TEXT("巡检四旋翼"), TEXT("全包围护框"), TEXT("craft"), true},
+        {TEXT("payload"), TEXT("载荷配置"), TEXT("即将开放"), TEXT("reverse"), false},
+        {TEXT("optics"), TEXT("传感器配置"), TEXT("即将开放"), TEXT("inspect"), false}
+    };
+    static const TArray<FFarmCard> Modes = {
+        {TEXT("free"), TEXT("自由探索"), TEXT("独立控制观察相机"), TEXT("row"), true},
+        {TEXT("stroll"), TEXT("自动巡检"), TEXT("沿巡检路线移动"), TEXT("inspect"), true, EFarmCamera::Stroll},
+        {TEXT("pilot"), TEXT("手动驾驶"), TEXT("即将开放"), TEXT("craft"), false},
+        {TEXT("sitl"), TEXT("SITL 联调"), TEXT("即将开放"), TEXT("aisle"), false}
+    };
+    if (Collection == EFarmPage::Scenes) return Scenes;
+    if (Collection == EFarmPage::Aircraft) return Aircraft;
+    return Modes;
+}
+
+const TCHAR* FFarmExplore::CameraName(EFarmCamera View)
+{
+    static const TCHAR* const Titles[] = {TEXT("自由视角"), TEXT("无人机跟随"), TEXT("自动巡检"), TEXT("环绕摄影")};
+    return Titles[int32(View)];
+}
+
+void FFarmExplore::Open()
+{
+    Controller = Farm.GetWorld()->GetFirstPlayerController();
+    if (!Controller || !Farm.GetWorld()->GetGameViewport()) return Farm.Stop(false);
+    // Development builds bind F1/F2 to wireframe and unlit. Only the interactive
+    // player's copy should release those keys, never the editor or sensor run.
+    if (Controller->PlayerInput)
+        Controller->PlayerInput->DebugExecBindings.RemoveAll([](const FKeyBind& Bind)
+        {
+            return Bind.Key == EKeys::F1 || Bind.Key == EKeys::F2;
+        });
+    Farm.AddTickPrerequisiteActor(Controller);
+    SettingsPath = FPaths::ProjectSavedDir() / TEXT("Explore.json");
+    const TCHAR* Cmd = FCommandLine::Get();
+    if (FParse::Param(Cmd, TEXT("ExploreCheck")) && FParse::Param(Cmd, TEXT("RenderOffscreen")) &&
+        FParse::Value(Cmd, TEXT("FarmOutput="), Farm.Output))
+    {
+        SettingsPath = Farm.Output / TEXT("Explore.json");
+        Tour = MakeShared<FFarmTour>();
+    }
+    if (!FParse::Param(Cmd, TEXT("ExploreDefaults")) && !Applied.Read(SettingsPath))
+        Notice(TEXT("部分设置无法读取，已使用默认值"));
+    if (!Tour && !FParse::Param(Cmd, TEXT("RenderOffscreen"))) Applied.ApplyDisplay();
+    Menu = SNew(SFarmMenu, this);
+    Farm.GetWorld()->GetGameViewport()->AddViewportWidgetContent(Menu.ToSharedRef(), 20);
+    Show(EFarmPage::Home);
+}
+
+void FFarmExplore::Close()
+{
+    if (Menu)
+    {
+        Menu->Detach();
+        if (auto* Viewport = Farm.GetWorld()->GetGameViewport())
+        {
+            Viewport->RemoveViewportWidgetContent(Menu.ToSharedRef());
+            Viewport->bDisableWorldRendering = false;
+        }
+        Menu.Reset();
+    }
+}
+
+void FFarmExplore::Show(EFarmPage To)
+{
+    Page = To;
+    SincePage = 0;
+    Velocity = FVector::ZeroVector;
+    Menu->Refresh();
+    const bool World = Page == EFarmPage::World;
+    auto* Viewport = Farm.GetWorld()->GetGameViewport();
+    Viewport->bDisableWorldRendering = !bPlaying || !bLoaded;
+    if (World || Page == EFarmPage::Loading) Applied.ApplyRendering();
+    else if (auto* Rate = IConsoleManager::Get().FindConsoleVariable(TEXT("t.MaxFPS")))
+        Rate->Set(bPlaying ? 30 : 60, ECVF_SetByCode);
+    Menu->SetVisibility(World ? EVisibility::HitTestInvisible : EVisibility::Visible);
+    Controller->bShowMouseCursor = !World;
+    if (World)
+    {
+        Controller->SetInputMode(FInputModeGameOnly().SetConsumeCaptureMouseDown(true));
+        // Ignore the warp that occurs when the cursor is re-captured.
+        Controller->FlushPressedKeys();
+    }
+    else
+    {
+        FInputModeUIOnly UI;
+        UI.SetLockMouseToViewportBehavior(EMouseLockMode::DoNotLock);
+        UI.SetWidgetToFocus(Menu);
+        Controller->SetInputMode(UI);
+    }
+    UE_LOG(LogFarm, Display, TEXT("Explore page=%d camera=%d index=%d paused=%d"), int32(Page),
+           int32(Camera), Farm.Step, bPaused);
+}
+
+void FFarmExplore::Notice(const FString& Label)
+{
+    Message = Label;
+    MessageTime = 2.4f;
+}
+
+void FFarmExplore::Back()
+{
+    if (Page == EFarmPage::Loading) return;
+    if (Page == EFarmPage::Quit) return Show(QuitFrom);
+    if (Page == EFarmPage::Home)
+    {
+        if (bLoaded) return Act(EFarmAction::Continue);
+        QuitFrom = Page;
+        return Show(EFarmPage::Quit);
+    }
+    if (Page == EFarmPage::World) return Show(EFarmPage::Pause);
+    if (Page == EFarmPage::Pause) return Show(EFarmPage::World);
+    Show(bPlaying ? EFarmPage::Pause : EFarmPage::Home);
+}
+
+void FFarmExplore::Act(EFarmAction Action, int32 Index, int32 Direction)
+{
+    using A = EFarmAction;
+    using P = EFarmPage;
+    switch (Action)
+    {
+    case A::Tab:
+        if (P(Index) == P::Quit) QuitFrom = Page;
+        if (P(Index) == P::Settings)
+        {
+            Draft = Applied;
+            Category = 0;
+        }
+        return Show(P(Index));
+    case A::Card:
+    {
+        const int32 Slot = int32(Page) - int32(P::Scenes);
+        const auto& Choices = Cards(Page);
+        if (Slot < 0 || Slot >= 3 || !Choices.IsValidIndex(Index) || !Choices[Index].Available) return;
+        Selected[Slot] = Index;
+        if (Page == P::Modes) return Start();
+        return Show(P::Modes);
+    }
+    case A::Start: return Start();
+    case A::Continue:
+        if (!bLoaded) return;
+        if (!bPlaying) Farm.ResetViewHistory();
+        bPlaying = true;
+        return Show(P::World);
+    case A::Camera:
+        SetCamera(EFarmCamera(Index));
+        return Show(P::World);
+    case A::Pause:
+        if (bEnded) Restart();
+        else bPaused = !bPaused;
+        Notice(bPaused ? TEXT("仿真已暂停") : TEXT("正在播放"));
+        if (Page != P::World) Show(P::World);
+        return;
+    case A::Replay:
+        Restart();
+        Notice(TEXT("已从起点重新播放"));
+        return Show(P::World);
+    case A::Lights: return Show(P::Lights);
+    case A::Home:
+        bPlaying = false;
+        return Show(P::Home);
+    case A::Back: return Back();
+    case A::Quit:
+        FPlatformMisc::RequestExit(false);
+        return;
+    case A::Category:
+        Category = Index;
+        Menu->Refresh();
+        return;
+    case A::Setting:
+        Draft.Change(Index, Direction);
+        return;
+    case A::Apply:
+    {
+        const bool Resize = Applied.Value[FFarmSettings::Display] != Draft.Value[FFarmSettings::Display] ||
+                            Applied.Value[FFarmSettings::Resolution] != Draft.Value[FFarmSettings::Resolution];
+        Applied = Draft;
+        if (Resize && !FParse::Param(FCommandLine::Get(), TEXT("RenderOffscreen"))) Applied.ApplyDisplay();
+        if (bLoaded) Configure();
+        Notice(Applied.Write(SettingsPath) ? TEXT("设置已应用并保存") : TEXT("已应用，配置文件写入失败"));
+        return Back();
+    }
+    case A::Defaults:
+        Draft = FFarmSettings();
+        return Notice(TEXT("已重置，应用后生效"));
+    case A::Circuit:
+        Farm.Lighting.Set(FFarmLighting::Name(Index), FMath::Clamp(Level(Index) + Direction * .05f, 0.f, 1.f));
+        break;
+    case A::LightAll:
+        Farm.Lighting.Set(TEXT("All"), Index);
+        break;
+    case A::ResetLights:
+        for (int32 I = 0; I < InitialLight.Num(); ++I)
+            Farm.Lighting.Set(FFarmLighting::Name(I), InitialLight[I]);
+        break;
+    }
+    Farm.ResetViewHistory();
+}
+
+void FFarmExplore::Start()
+{
+    bPlaying = true;
+    Camera = Cards(EFarmPage::Modes)[Selected[2]].Camera;
+    UE_LOG(LogFarm, Display, TEXT("Explore scene=%s aircraft=%s mode=%s"),
+           Cards(EFarmPage::Scenes)[Selected[0]].Id, Cards(EFarmPage::Aircraft)[Selected[1]].Id,
+           Cards(EFarmPage::Modes)[Selected[2]].Id);
+    if (!bLoaded)
+    {
+        // Present the loading plate before the first synchronous mesh import.
+        LoadDelay = 3;
+        return Show(EFarmPage::Loading);
+    }
+    Restart();
+    SetCamera(Camera);
+    Show(EFarmPage::World);
+}
+
+void FFarmExplore::Load()
+{
+    if (LoadDelay > 0)
+    {
+        if (--LoadDelay > 0) return;
+        Farm.InitializeScene();
+        if (Farm.bFinished) return;
+        for (int32 I = 0; I <= FFarmLighting::Roof; ++I) InitialLight.Add(Level(I));
+        bLoaded = true;
+        Configure();
+        Restart();
+        SetCamera(Camera);
+        Farm.GetWorld()->GetGameViewport()->bDisableWorldRendering = false;
+    }
+    Observe(0);
+    if (Farm.Warmup > 0)
+    {
+        Farm.WarmupStep();
+        return;
+    }
+    Show(EFarmPage::World);
+    Notice(TEXT("Esc  打开菜单        F1  状态信息        F2  切换镜头"));
+}
+
+void FFarmExplore::Configure()
+{
+    Applied.ApplyRendering();
+    // Only the plant components are affected. 0 restores distance-driven LOD.
+    static constexpr int32 Lod[] = {2, 0, 1};
+    for (auto& Patch : Farm.WindPatches)
+        Patch.Mesh->SetForcedLodModel(Lod[Applied.Value[FFarmSettings::Plants]]);
+    Farm.ResetViewHistory();
+}
+
+float FFarmExplore::Level(int32 Index) const { return Farm.Lighting.Level(Index); }
+float FFarmExplore::Progress() const
+{
+    return Farm.Replay.Num() > 1 ? float(Farm.Step) / (Farm.Replay.Num() - 1) : 0;
+}
+int32 FFarmExplore::SourceIndex() const { return bLoaded ? Farm.Step : INDEX_NONE; }
+double FFarmExplore::SourceTime() const { return bLoaded ? Farm.Replay[Farm.Step].Time : 0; }
+
+void FFarmExplore::ApplyPose()
+{
+    const auto& Frame = Farm.Replay[Farm.Step];
+    if (!Farm.Apply(Frame, MakeArrayView(Farm.Sparse).Slice(Frame.Offset, Frame.Count * 20)))
+        Farm.Stop(false);
+    bHoldVelocity = true;
+}
+
+void FFarmExplore::Restart()
+{
+    Farm.Step = 0;
+    Farm.LastIndex = INDEX_NONE;
+    for (auto& Patch : Farm.WindPatches) Patch.ActiveThrough = INDEX_NONE;
+    Budget = Angle = 0;
+    bPaused = bEnded = Farm.Replay.Num() <= 1;
+    ApplyPose();
+}
+
+// Advance at most one source state per render. Never accumulate menu or pause time.
+void FFarmExplore::Advance(float Dt)
+{
+    if (!bPaused && !bEnded)
+    {
+        const int32 Next = Farm.Step + 1;
+        const double Interval = Farm.Replay[Next].Time - SourceTime();
+        Budget += Dt;
+        if (Budget >= Interval)
+        {
+            Budget = FMath::Clamp(Budget - Interval, 0., FMath::Max(0., Interval));
+            Farm.Step = Next;
+            ApplyPose();
+            if (Next + 1 == Farm.Replay.Num())
+            {
+                bPaused = bEnded = true;
+                Notice(TEXT("巡检结束     空格  重新播放     F2  切换镜头"));
+            }
+            return;
+        }
+    }
+    if (bHoldVelocity)
+    {
+        Farm.SettleMotion();
+        bHoldVelocity = false;
+    }
+}
+
+void FFarmExplore::SetCamera(EFarmCamera Next)
+{
+    Camera = Next;
+    if (Camera == EFarmCamera::Free)
+    {
+        Farm.View = TEXT("free");
+        if (Page == EFarmPage::Loading || !bPlaying || Page == EFarmPage::Home || Page == EFarmPage::Modes)
+        {
+            Eye = FVector(432, 5, 163);
+            Look = FRotator(-3, -3, 0);
+        }
+        else
+        {
+            Eye = Farm.Observer->GetActorLocation();
+            Look = Farm.Observer->GetActorRotation();
+        }
+    }
+    else if (Camera == EFarmCamera::Stroll) Farm.View = TEXT("stroll");
+    else if (Camera == EFarmCamera::Follow) Farm.View = TEXT("follow");
+    else
+    {
+        Angle = 0;
+        Farm.View = TEXT("orbit");
+    }
+    Farm.SetLens();
+    Observe(0);
+    Notice(CameraName(Camera));
+}
+
+void FFarmExplore::Move(float Dt, const FVector& Axis, const FVector2D& Mouse, bool Fast)
+{
+    Look.Yaw = FRotator::NormalizeAxis(Look.Yaw + Mouse.X * .17);
+    Look.Pitch = FMath::Clamp(Look.Pitch + Mouse.Y * .17, -88., 88.);
+    const FVector Right = FRotator(0, Look.Yaw, 0).RotateVector(FVector::RightVector);
+    const FVector Direction = Look.Vector() * Axis.X + Right * Axis.Y + FVector::UpVector * Axis.Z;
+    const FVector Goal = Direction.GetSafeNormal() * Speed * (Fast ? 260. : 100.);
+    // Integrate the velocity filter exactly so stopping distance is independent of FPS.
+    constexpr double Response = 16; // per second
+    const double Weight = 1. - FMath::Exp(-Response * Dt);
+    Eye += Goal * Dt + (Velocity - Goal) * (Weight / Response);
+    Velocity += (Goal - Velocity) * Weight;
+    // Limit travel to the short bay without adding collisions to research meshes.
+    Eye = Eye.BoundToBox(FVector(385, -106, 8), FVector(1015, 106, 320));
+}
+
+void FFarmExplore::Observe(float Dt)
+{
+    auto* CameraComponent = Farm.Observer->GetCameraComponent();
+    if (Camera == EFarmCamera::Free)
+    {
+        Farm.Observer->SetActorLocationAndRotation(Eye, Look);
+        CameraComponent->SetFieldOfView(78);
+    }
+    else if (Camera == EFarmCamera::Orbit)
+    {
+        if (!bPaused) Angle += Dt * .55;
+        const FVector Center = Farm.Replay[Farm.Step].Position;
+        // An elevated ellipse avoids intersecting the rotor ring in a one-metre aisle.
+        const FVector Offset(83 * FMath::Cos(Angle), 34 * FMath::Sin(Angle), 43);
+        Farm.Observer->SetActorLocationAndRotation(Center + Offset, (-Offset).Rotation());
+        CameraComponent->SetFieldOfView(76);
+        CameraComponent->PostProcessSettings.DepthOfFieldFocalDistance = Offset.Size();
+    }
+    else Farm.PositionObserver(Farm.Replay[Farm.Step]);
+}
+
+void FFarmExplore::Key(FKey Button)
+{
+    if (Button == EKeys::Escape) return Back();
+    if (Page != EFarmPage::World) return;
+    if (Button == EKeys::F1) bHUD = !bHUD;
+    if (Button == EKeys::F2) SetCamera(EFarmCamera((int32(Camera) + 1) % int32(EFarmCamera::Count)));
+    if (Button == EKeys::SpaceBar) Act(EFarmAction::Pause);
+    if (Camera != EFarmCamera::Free) return;
+    if (Button == EKeys::MouseScrollUp || Button == EKeys::MouseScrollDown)
+    {
+        Speed = FMath::Clamp(Speed * (Button == EKeys::MouseScrollUp ? 1.25f : .8f), .1f, 4.f);
+        Notice(FString::Printf(TEXT("移动速度   %.2f m/s"), Speed));
+    }
+}
+
+void FFarmExplore::Update(float Delta)
+{
+    const float Dt = FMath::Clamp(Delta, 0.f, .1f);
+    SincePage += Dt;
+    MessageTime -= Dt;
+    FrameMs = FMath::Lerp(FrameMs, Delta * 1000.f, 1.f - FMath::Exp(-6.f * Dt));
+    if (Tour) Tour->Tick(*this);
+    if (Farm.bFinished) return;
+    if (Page == EFarmPage::Loading) return Load();
+    if (Page != EFarmPage::World)
+    {
+        if (bLoaded && bHoldVelocity)
+        {
+            Farm.SettleMotion();
+            bHoldVelocity = false;
+        }
+        return;
+    }
+    for (FKey Button : {EKeys::Escape, EKeys::SpaceBar, EKeys::F1, EKeys::F2, EKeys::MouseScrollUp, EKeys::MouseScrollDown})
+        if (Controller->WasInputKeyJustPressed(Button)) Key(Button);
+    if (Page != EFarmPage::World) return;
+    Advance(Dt);
+    if (Camera == EFarmCamera::Free)
+    {
+        auto Down = [&](FKey Button) -> int32 { return Controller->IsInputKeyDown(Button); };
+        FVector Axis(Down(EKeys::W) - Down(EKeys::S), Down(EKeys::D) - Down(EKeys::A), Down(EKeys::E) - Down(EKeys::Q));
+        float X = 0, Y = 0;
+        // UE's processed axis includes a 0.07 sensitivity and mouse smoothing.
+        // Raw counts already accumulate over the frame. Do not scale by Delta.
+        if (SincePage > Dt && Controller->PlayerInput)
+        {
+            X = Controller->PlayerInput->GetRawKeyValue(EKeys::MouseX);
+            Y = Controller->PlayerInput->GetRawKeyValue(EKeys::MouseY);
+        }
+        Move(Dt, Axis, FVector2D(X, Y), Down(EKeys::LeftShift) || Down(EKeys::RightShift));
+    }
+    Observe(Dt);
+}

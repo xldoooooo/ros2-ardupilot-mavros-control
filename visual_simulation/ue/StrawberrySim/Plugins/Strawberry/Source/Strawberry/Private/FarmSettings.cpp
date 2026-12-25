@@ -1,0 +1,120 @@
+// Per-session visual controls. Service is the unmodified six-metre lighting baseline.
+#include "FarmSettings.h"
+#include "FarmMode.h"
+#include "GameFramework/GameUserSettings.h"
+#include "Serialization/JsonSerializer.h"
+
+const FFarmChoice& FFarmSettings::Field(int32 Id)
+{
+    static const TArray<FString> Toggle = {TEXT("关闭"), TEXT("开启")};
+    static const FFarmChoice Fields[] = {
+        {TEXT("preset"), TEXT("画质预设"), TEXT("巡检原画沿用已验收的照明和反射。\n均衡与流畅会降低内部渲染分辨率。"),
+         {TEXT("流畅"), TEXT("均衡"), TEXT("巡检原画"), TEXT("自定义")}, 2},
+        {TEXT("scale"), TEXT("渲染比例"), TEXT("只调整三维画面的渲染分辨率。\n菜单和文字保持输出分辨率。"),
+         {TEXT("50%"), TEXT("67%"), TEXT("80%"), TEXT("90%"), TEXT("100%")}, 4},
+        {TEXT("gi"), TEXT("Lumen 全局光照"), TEXT("间接光照影响层架下方的明暗。\n关闭后，阴影中的细节会减少。"), Toggle, 1},
+        {TEXT("hardware"), TEXT("Lumen 硬件光追"), TEXT("只切换 Lumen 的光线追踪路径。\n动态网格建议开启。灯具仍使用光追。"), Toggle, 1},
+        {TEXT("reflection"), TEXT("反射质量"), TEXT("巡检原画使用半分辨率光追反射。\n全分辨率需要更多显存和算力。"),
+         {TEXT("关闭"), TEXT("屏幕空间"), TEXT("Lumen 标准"), TEXT("Lumen 精细")}, 2},
+        {TEXT("shadows"), TEXT("灯光与阴影"), TEXT("调整植物灯直接光和阴影的采样密度。\n高档保留原画的全分辨率采样。"),
+         {TEXT("低"), TEXT("中"), TEXT("高")}, 2},
+        {TEXT("plants"), TEXT("植被细节"), TEXT("自动根据观察距离选择模型细节。\n精简固定为较低细节，适合远看。"),
+         {TEXT("精简"), TEXT("自动"), TEXT("精细")}, 1},
+        {TEXT("display"), TEXT("显示模式"), TEXT("无边框全屏跟随桌面分辨率。\n切换显示模式时画面可能短暂变黑。"),
+         {TEXT("窗口"), TEXT("无边框全屏"), TEXT("全屏")}, 0},
+        {TEXT("resolution"), TEXT("分辨率"), TEXT("窗口和全屏模式下生效。\n高分辨率建议搭配较低渲染比例。"),
+         {TEXT("1280 × 720"), TEXT("1600 × 900"), TEXT("1920 × 1080"), TEXT("2560 × 1440"), TEXT("3840 × 2160")}, 2},
+        {TEXT("limit"), TEXT("帧率上限"), TEXT("限制每秒绘制的帧数。\n实际帧率取决于场景和硬件负载。"),
+         {TEXT("30 FPS"), TEXT("45 FPS"), TEXT("60 FPS"), TEXT("90 FPS"), TEXT("120 FPS"), TEXT("不限")}, 2},
+        {TEXT("vsync"), TEXT("垂直同步"), TEXT("将画面提交与显示器刷新同步，\n减少撕裂，可能增加输入延迟。"), Toggle, 0},
+        {TEXT("stats"), TEXT("显示帧率与帧时间"), TEXT("在场景右上角显示平滑帧率和帧时间。\n按 F1 还可查看拍摄模式与进度。"), Toggle, 0},
+        {TEXT("focus"), TEXT("景深"), TEXT("巡检和环绕镜头对焦于观察目标。\n自由视角保持清晰，便于检查细节。"), Toggle, 1},
+        {TEXT("bloom"), TEXT("泛光"), TEXT("控制 LED 灯条和反光表面周围的光晕。"), Toggle, 1},
+        {TEXT("fog"), TEXT("体积雾"), TEXT("模拟厂房空气对光线的散射。\n关闭可降低部分渲染负载。"), Toggle, 1}
+    };
+    static_assert(UE_ARRAY_COUNT(Fields) == Count);
+    return Fields[Id];
+}
+
+FFarmSettings::FFarmSettings()
+{
+    for (int32 I = 0; I < Count; ++I) Value[I] = Field(I).Default;
+}
+
+void FFarmSettings::Change(int32 Id, int32 Direction)
+{
+    const int32 N = Id == Preset ? 3 : Field(Id).Options.Num();
+    if (Id == Preset && Value[Id] == 3) Value[Id] = Direction > 0 ? -1 : 3;
+    Value[Id] = (Value[Id] + N + Direction) % N;
+    if (Id == Preset)
+    {
+        const int32 Level = Value[Preset];
+        for (int32 I = Scale; I <= Plants; ++I) Value[I] = Field(I).Default;
+        for (int32 I = Focus; I <= Fog; ++I) Value[I] = Field(I).Default;
+        Value[Scale] = Level == 2 ? 4 : Level + 1;
+        Value[Shadows] = Level;
+        if (!Level) Value[Reflections] = 1;
+    }
+    else if (Id <= Plants || Id >= Focus) Value[Preset] = 3;
+}
+
+bool FFarmSettings::Read(const FString& Path)
+{
+    FString Json;
+    TSharedPtr<FJsonObject> Object;
+    if (!FPaths::FileExists(Path)) return true;
+    if (!FFileHelper::LoadFileToString(Json, *Path) ||
+        !FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Json), Object) || !Object) return false;
+    bool Valid = true;
+    for (int32 I = 0; I < Count; ++I)
+    {
+        int32 Index;
+        if (Object->TryGetNumberField(Field(I).Key, Index) && Field(I).Options.IsValidIndex(Index))
+            Value[I] = Index;
+        else Valid = false;
+    }
+    return Valid;
+}
+
+bool FFarmSettings::Write(const FString& Path) const
+{
+    auto Root = MakeShared<FJsonObject>();
+    for (int32 I = 0; I < Count; ++I) Root->SetNumberField(Field(I).Key, Value[I]);
+    FString Json;
+    return FJsonSerializer::Serialize(Root, TJsonWriterFactory<>::Create(&Json)) &&
+           FFileHelper::SaveStringToFile(Json, *Path, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM);
+}
+
+void FFarmSettings::ApplyDisplay() const
+{
+    static constexpr int32 Width[] = {1280, 1600, 1920, 2560, 3840};
+    static constexpr EWindowMode::Type Modes[] = {EWindowMode::Windowed, EWindowMode::WindowedFullscreen,
+                                                  EWindowMode::Fullscreen};
+    int32 W = Width[Value[Resolution]];
+    UGameUserSettings::RequestResolutionChange(W, W * 9 / 16, Modes[Value[Display]], false);
+}
+
+// Keep the GI probe clamp, surface cache, exposure, ray visibility and light levels intact.
+void FFarmSettings::ApplyRendering() const
+{
+    auto Set = [](const TCHAR* Name, int32 V)
+    {
+        if (auto* C = IConsoleManager::Get().FindConsoleVariable(Name)) C->Set(V, ECVF_SetByCode);
+        else UE_LOG(LogFarm, Warning, TEXT("No interactive renderer option %s"), Name);
+    };
+    static constexpr int32 Rates[] = {30, 45, 60, 90, 120, 0};
+    static constexpr int32 Scales[] = {50, 67, 80, 90, 100};
+    Set(TEXT("t.MaxFPS"), Rates[Value[Limit]]);
+    Set(TEXT("r.VSync"), Value[VSync]);
+    Set(TEXT("r.ScreenPercentage"), Scales[Value[Scale]]);
+    Set(TEXT("r.DynamicGlobalIlluminationMethod"), Value[GI]);
+    Set(TEXT("r.Lumen.HardwareRayTracing"), Value[Hardware]);
+    Set(TEXT("r.ReflectionMethod"), Value[Reflections] >= 2 ? 1 : Value[Reflections] * 2);
+    Set(TEXT("r.Lumen.Reflections.DownsampleFactor"), Value[Reflections] == 3 ? 1 : 2);
+    Set(TEXT("r.MegaLights.DownsampleMode"), 2 - Value[Shadows]);
+    Set(TEXT("r.DepthOfFieldQuality"), Value[Focus] * 2);
+    Set(TEXT("r.BloomQuality"), Value[Bloom] * 5);
+    Set(TEXT("r.VolumetricFog"), Value[Fog]);
+    UE_LOG(LogFarm, Display, TEXT("Interactive preset=%d scale=%d GI=%d HW=%d mirror=%d direct=%d plants=%d"),
+           Value[Preset], Scales[Value[Scale]], Value[GI], Value[Hardware], Value[Reflections], Value[Shadows], Value[Plants]);
+}

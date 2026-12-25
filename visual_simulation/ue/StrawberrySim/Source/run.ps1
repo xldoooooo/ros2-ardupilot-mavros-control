@@ -113,7 +113,11 @@ if ($Capture -or $Game) {
         $Samples = "$Runs\dist\$Game\Windows\samples"
         if (!(Test-Path "$Data\fuyang\sample\scene.json")) { throw 'Missing packaged sample data' }
     }
-    $Render = @('-windowed', "-FarmData=$Data", "-Samples=$Samples", "-FarmOutput=$Output")
+    $Render = @('-windowed', "-FarmOutput=$Output")
+    # Exercise the same package-relative paths as a double click, without any shared fallback.
+    if (!($Game -and ($Options -contains '-Explore'))) {
+        $Render += @("-FarmData=$Data", "-Samples=$Samples")
+    }
     # UE takes the first matching option. Do not mask explicit 4K capture dimensions.
     if (!($Options -match '^-ResX=')) { $Render += '-ResX=1920' }
     if (!($Options -match '^-ResY=')) { $Render += '-ResY=1080' }
@@ -156,6 +160,10 @@ if ($Package) {
             foreach ($FileName in 'demo.jsonl','demo.bin') { Copy-Item "F:\UE\Task8\samples\$FileName" "$Root\samples" }
             Copy-Item "$Project\Source\Sample.cmd" "$Root\Show.cmd"
             Copy-Item "$Project\Source\PlaySample.cmd" $Root
+            if ($Options -contains '-Explore') {
+                Copy-Item "$Project\Source\Explore.cmd" $Root
+                Copy-Item "$Project\Content\Explore\OFL.txt" "$Root\Explore-Fonts.txt"
+            }
             $WindowScript = $WindowScript.Replace("'-Detail'", "'-Sample'").Replace("'-View=follow'", "'-View=stroll'")
         } else {
             Copy-Item "$Project\Source\Show.cmd" "$Root\Show.cmd"

@@ -6,6 +6,18 @@
 
 ## 富阳六米样板独立运行
 
+交互版在 Windows 目录双击 `Explore.cmd`，选择“快速开始”，或通过“场景 → 富阳 · 六米样板段”选择自由探索、自动巡检。首次进入三维场景要载入网格和 DX12 管线。返回主页后，“继续体验”保留当前进度、相机和暂停状态，关闭程序后只保留已应用的图形设置。
+
+| 操作 | 按键 |
+| --- | --- |
+| 自由视角移动、转向 | WASD、鼠标。Q 下降，E 上升，Shift 加速，滚轮调速 |
+| 暂停、继续、末帧重播 | 空格。暂停时可继续移动自由相机 |
+| 状态和摄影 | F1 开关 HUD，F2 依次切换自由、跟随、自动巡检、环绕 |
+| 场景菜单 | Esc 打开或关闭。进入菜单时自动冻结回放，关闭时保持此前的暂停选择 |
+| 菜单操作 | 单击或 Tab、方向键和 Enter。左右箭头或滚轮调数值，右键或 Esc 返回 |
+
+“巡检原画”沿用 Service 的照明、探针限制和原生比例。“均衡”和“流畅”降低内部分辨率及直接光采样密度。Lumen 硬件光追开关只影响 Lumen，植物灯继续使用 MegaLights。窗口与全屏切换时可能短暂黑屏，无边框跟随桌面。图形设置应用后写入 `StrawberrySim/Saved/Explore.json`。显示异常时运行 `Explore.cmd -ExploreDefaults`，进入设置后应用默认值。场景菜单中的左右六层和顶灯立即调光，“恢复巡检照明”还原载入时的 13 路值。自由相机有样板边界，可穿过局部模型，不能用于检验飞行净空。
+
 在 Windows 解包后保留整个 `Windows` 目录。双击 `PlaySample.cmd`，按 1920 × 1080 播放 661 帧眼高巡检。双击 `Show.cmd` 可换固定视角、灯光或交互档。`Alt+F4` 关闭当前画面。首次启动需要载入网格并建立 DX12 管线，回放按源时间限速，低于 60 FPS 时耗时会超过 11 秒。
 
 样板读取包内 `data/fuyang/sample`、上一层的纹理和 `samples/demo.jsonl`、`samples/demo.bin`，无需整厂数据或编辑器。保留原生科研模式的独立入口。下文中的整厂与双路命令供后续开发使用，样板包只包含富阳六米段。
@@ -35,6 +47,10 @@ light=(-Temporal -Mega -Bounce -FloorOcclusion -BedOcclusion -Overlap)
 show=(-Detail "${light[@]}" -Realtime)
 peak=("${light[@]}" -LumenReflections -HitLighting -ResX=3840 -ResY=2160 -ForceRes)
 run_farm_hz --run "build-$id" --data "$data" --build
+# 交互版带图形菜单，同时保留 PlaySample.cmd。验收走独立包自己的 data 和 samples。
+run_farm_hz --run "explore-$id" --package Win64 -- -Sample -Explore
+run_farm_hz --run "tour-$id" --game "explore-$id" -- -Explore -ExploreCheck -NoScreenMessages -ForceRes
+# 以下为原回放包和基准测试。
 run_farm_hz --run "sample-$id" --package Win64 -- -Sample
 run_farm_hz --run "check-$id" --game "sample-$id" --measure -- -Sample -Farm=fuyang \
   -FarmProfile=Service -View=stroll -FarmReplay=demo -Paced -Warmup=90 -SaveEvery=73 \
@@ -148,6 +164,8 @@ bash tests/run.sh --tests tests/visual_simulation
 
 ## 改动位置
 
+- 交互层在 [FarmExplore.cpp](StrawberrySim/Plugins/Strawberry/Source/Strawberry/Private/FarmExplore.cpp)。`Cards` 分开登记场景、飞行器和模式，首版只装载富阳样板自带的四旋翼。新增内容时登记名称、预览、可用性及观察镜头，并在加载端接入相应数据。菜单绘制、命中与键盘操作分别查 `FarmMenuPaint.cpp` 和 `SFarmMenu.cpp`，画质选项查 `FarmSettings.cpp`。预览为 UE 渲染原帧的 JPEG，字体为 Noto Sans CJK SC 的常规及粗体子集，见 [OFL](StrawberrySim/Content/Explore/OFL.txt)。新增中文时同步补齐两套字形。
+- `FarmTour.cpp` 在显式 `-Explore -ExploreCheck -RenderOffscreen -FarmOutput=...` 下通过 Slate 点击和 UE 控制器事件复验回放，另存测试配置。成功标志为日志中的 `ExploreCheck passed` 和退出码 0。该检查不接管桌面，不能测量物理键鼠延迟。普通自动化、科研相机和状态流无需传入 `-Explore`。
 - [export.py](export.py) 导出原生网格和印刷层。[presentation.py](presentation.py) 按根部将植株分块，在 [botany.py](botany.py) 调整株型、叶片与花序，在 [fruit.py](fruit.py) 调整萼片与籽窝。三档都保留 UV1、关节和扭转臂。
 - [industrial.py](industrial.py) 统一构建灯具与矩形光源的尺寸和朝向。[bounce.py](bounce.py) 生成分组反射系数。[airframe.py](airframe.py) 在原机体枢轴上增加装配细节。[surface.py](surface.py) 生成颜色、高度、粗糙度和透光图集。
 - [C++ 插件](StrawberrySim/Plugins/Strawberry/Source/Strawberry/Private) 中 FarmGeometry 加载数据，FarmMesh 构建共享网格和分级，FarmLighting 管理灯组，FarmState 处理姿态、相位与风，FarmOptics 独立投影和异步读回。FarmMode 驱动回放，FarmTiming 记录游戏线程、渲染线程和 GPU 阶段。

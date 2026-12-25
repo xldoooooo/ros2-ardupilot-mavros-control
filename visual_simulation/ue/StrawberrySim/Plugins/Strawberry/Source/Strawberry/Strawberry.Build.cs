@@ -9,7 +9,8 @@ public class Strawberry : ModuleRules
         PublicDependencyModuleNames.AddRange(new[] { "Core", "CoreUObject", "Engine" });
         PrivateDependencyModuleNames.AddRange(new[] {
             "ProceduralMeshComponent", "Json", "ImageWrapper", "ImageCore", "Sockets",
-            "Networking", "RenderCore", "RHI", "MeshDescription", "StaticMeshDescription"
+            "Networking", "RenderCore", "RHI", "MeshDescription", "StaticMeshDescription",
+            "Slate", "SlateCore", "InputCore"
         });
     }
 }

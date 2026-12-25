@@ -12,6 +12,18 @@ def test_sync_conflicts_do_not_overwrite_edits():
             hz.changed({"mesh": "new"}, {"mesh": "elsewhere"}, baseline)
 
 
+def test_explore_previews_and_fonts_are_scoped_to_the_menu(tmp_path):
+    """Stage the Chinese typefaces and local UE stills, not unrelated project media."""
+    for folder in ("Content/Explore", "Content/Farm"):
+        target = tmp_path / folder
+        target.mkdir(parents=True)
+        for name in ("aisle.jpg", "Bold.otf", "OFL.txt", "notes.txt", "original.mp4", "demo.bin"):
+            (target / name).write_bytes(b"fixture")
+    assert set(hz.files_at(tmp_path, hz.SOURCES)) == {
+        "Content/Explore/aisle.jpg", "Content/Explore/Bold.otf", "Content/Explore/OFL.txt"
+    }
+
+
 def test_only_generated_data_is_synced(tmp_path):
     farm = tmp_path / "jiande"
     (farm / "detail").mkdir(parents=True)

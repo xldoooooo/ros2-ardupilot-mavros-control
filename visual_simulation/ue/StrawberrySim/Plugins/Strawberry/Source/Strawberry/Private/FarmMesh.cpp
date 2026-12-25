@@ -74,6 +74,12 @@ UStaticMesh* BuildFarmMesh(const TArray<const FProcMeshSection*>& Levels, UMater
     // The editor derives the imported name. In a game the third argument is an overlay.
     Mesh->GetStaticMaterials().Emplace(Surface, PrimarySlot);
     if (Layer) Mesh->GetStaticMaterials().Emplace(Layer, SecondSlot);
+#if !WITH_EDITORONLY_DATA
+    // The editor computes this during mesh build. In a cooked game use the
+    // same default as UStaticMesh::AddMaterial for our resident runtime atlases.
+    for (auto& Material : Mesh->GetStaticMaterials())
+        Material.UVChannelData = FMeshUVChannelInfo(1.f);
+#endif
     UStaticMesh::FBuildMeshDescriptionsParams Params;
     Params.bMarkPackageDirty = false;
     Params.bFastBuild = true;

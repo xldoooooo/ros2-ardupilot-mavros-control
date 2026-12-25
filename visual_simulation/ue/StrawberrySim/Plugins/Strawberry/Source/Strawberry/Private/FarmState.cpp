@@ -148,7 +148,20 @@ bool AFarmMode::Apply(const FFarmFrame& Frame, TArrayView<const uint8> Records)
         Pair.Value->SetWorldLocationAndRotation(Target + Frame.Rotation.RotateVector(Pivots[Pair.Key]),
                                                 Frame.Rotation * Local);
     }
-    // Same observer transforms as the Qt reference. Only this camera follows the aircraft.
+    if (!Explore) PositionObserver(Frame);
+    return true;
+}
+
+// A held pose must not keep writing the preceding frame's velocity into TSR.
+void AFarmMode::SettleMotion()
+{
+    UploadMotion(Previous, Motion);
+}
+
+// Shared camera tracks. Moving the observer never advances the physical source.
+void AFarmMode::PositionObserver(const FFarmFrame& Frame)
+{
+    const FVector Target = Frame.Position;
     FVector Eye = Target + FVector(-216.657706, 0, 38.202599);
     FVector Aim = Target;
     float Fov = 92.641057f;
@@ -344,7 +357,6 @@ bool AFarmMode::Apply(const FFarmFrame& Frame, TArrayView<const uint8> Records)
     }
     Observer->SetActorLocationAndRotation(Eye, (Aim - Eye).Rotation());
     Observer->GetCameraComponent()->SetFieldOfView(Fov);
-    return true;
 }
 
 FReceiver::~FReceiver()
