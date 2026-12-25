@@ -15,7 +15,6 @@ from PySide6.QtCore import QObject, QProcess, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (
     QColor,
     QKeySequence,
-    QPainter,
     QPalette,
     QShortcut,
     QShowEvent,
@@ -61,7 +60,7 @@ from .config import (
 from .controller import CameraServiceError
 from .downcam_panel import CameraTabs
 from .ipc import CameraServiceClient
-from .live_view import PlayerNotice, media_icon
+from .live_view import IdlePreview, PlayerNotice, media_icon
 from .media_status import ElidedLabel, GroundMediaStatus
 from .relay_status import preview_notice
 
@@ -95,20 +94,7 @@ class NoWheelSpinBox(QSpinBox):
         event.ignore()
 
 
-class OpaqueBlackPreview(QLabel):
-    """无视频时逐像素绘制纯黑，避免样式或原生子窗口留下透明孔洞。"""
-
-    def __init__(self) -> None:
-        super().__init__("")
-        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
-
-    def paintEvent(self, event: Any) -> None:  # noqa: N802 - Qt API
-        """始终覆盖整个脏区；预览状态文字只允许显示在黑区之外。"""
-        painter = QPainter(self)
-        painter.fillRect(event.rect(), Qt.GlobalColor.black)
-
-
-# 独立运行和嵌入工作区使用同一主题。播放区在未收到有效帧前必须保持不透明黑色。
+# 独立运行和嵌入工作区使用同一主题。播放区在未收到有效帧前必须保持不透明。
 _CAMERA_STYLES = f"""
 QWidget#cameraPanelRoot, QWidget#cameraSettings {{
     background: {COLORS["background"]};
@@ -128,7 +114,7 @@ QPushButton#iconButton {{
     min-width: {FIELD_HEIGHT}px; max-width: {FIELD_HEIGHT}px; padding-left: 0; padding-right: 0;
 }}
 QLabel#deviceFeedback {{ color: {COLORS["accent"]}; }}
-QWidget#videoSurface, QLabel#previewPlaceholder {{ background: #000000; }}
+QWidget#videoSurface {{ background: #000000; }}
 QLineEdit#rtspUrlInput {{ color: {COLORS["accent"]}; background: {COLORS["surface_alt"]}; }}
 """
 PANEL_STYLE_SHEET = STYLE_SHEET + _CAMERA_STYLES
@@ -258,15 +244,14 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
         self.preview_stack.setMinimumSize(1, 1)
         self.preview_stack.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
         # QVideoWidget 内部包含原生 QWindow；没有有效帧时始终用普通、
-        # 不透明的黑色 QWidget 完整遮住它，提示信息放到预览区外。
+        # 不透明的 QWidget 完整遮住它，提示信息放到预览区外。
         black_palette = self.preview_stack.palette()
         black_palette.setColor(QPalette.ColorRole.Window, QColor("#000000"))
         self.preview_stack.setPalette(black_palette)
         self.preview_stack.setAutoFillBackground(True)
-        self.preview_placeholder = OpaqueBlackPreview()
+        self.preview_placeholder = IdlePreview()
         self.preview_placeholder.setObjectName("previewPlaceholder")
         self.preview_placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.preview_placeholder.setPalette(black_palette)
         self.preview_placeholder.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
         self.video_widget = QVideoWidget()
         self.video_widget.setObjectName("videoSurface")
@@ -1075,7 +1060,7 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
         error = self._validate_rtsp_url(url)
         if error:
             self.operation_message.setText(error)
-            self._show_black_preview(error)
+            self._show_idle_preview(error)
             return
         if (
             self.player.playbackState() == QMediaPlayer.PlaybackState.PausedState
@@ -1087,7 +1072,7 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
             self._recreate_player()
         self._active_preview_url = url
         self._reset_playback_metrics()
-        self._show_black_preview("正在连接 RTSP；收到首个有效视频帧后显示画面。")
+        self._show_idle_preview("正在连接 RTSP；收到首个有效视频帧后显示画面。")
         self.player.setSource(QUrl(url))
         self.player.play()
 
@@ -1113,13 +1098,13 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
             self.player.setSource(QUrl())
         self._active_preview_url = ""
         self._reset_playback_metrics()
-        self._show_black_preview(message)
+        self._show_idle_preview(message)
         self._sync_play_button()
 
     def _player_error(self, _error: QMediaPlayer.Error, message: str) -> None:
         """预览错误只显示在面板，不改变推流、录像或飞行状态。"""
         self._last_preview_frame_at = None
-        self._show_black_preview(
+        self._show_idle_preview(
             f"RTSP 预览暂不可用：{message}；摄像头后台不受影响。"
         )
 
@@ -1127,21 +1112,21 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
         """媒体状态不代表已有画面；只有有效 sink 帧可以暴露原生 surface。"""
         if status == QMediaPlayer.MediaStatus.LoadingMedia:
             self._last_preview_frame_at = None
-            self._show_black_preview("正在连接 RTSP；等待有效视频帧。")
+            self._show_idle_preview("正在连接 RTSP；等待有效视频帧。")
         elif (
             status == QMediaPlayer.MediaStatus.StalledMedia
             and self.player.playbackState()
             != QMediaPlayer.PlaybackState.PausedState
         ):
             self._last_preview_frame_at = None
-            self._show_black_preview("RTSP 数据已中断，预览区保持纯黑并等待恢复。")
+            self._show_idle_preview("RTSP 数据已中断，等待恢复。")
         elif status in {
             QMediaPlayer.MediaStatus.NoMedia,
             QMediaPlayer.MediaStatus.InvalidMedia,
             QMediaPlayer.MediaStatus.EndOfMedia,
         }:
             self._last_preview_frame_at = None
-            self._show_black_preview("RTSP 当前没有可显示的视频画面。")
+            self._show_idle_preview("RTSP 当前没有可显示的视频画面。")
         elif (
             status
             in {
@@ -1150,7 +1135,7 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
             }
             and self._last_preview_frame_at is None
         ):
-            self._show_black_preview("RTSP 已连接；等待首个有效视频帧。")
+            self._show_idle_preview("RTSP 已连接；等待首个有效视频帧。")
 
     def _player_state_changed(self, state: QMediaPlayer.PlaybackState) -> None:
         """用单调时钟累计真正处于 Playing 的时间区间。"""
@@ -1170,18 +1155,18 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
             and self._active_preview_url
         ):
             self._last_preview_frame_at = None
-            self._show_black_preview("RTSP 播放已停止。")
+            self._show_idle_preview("RTSP 播放已停止。")
         self._sync_play_button()
         self._refresh_playback_metrics()
 
     def _count_video_frame(self, frame: Any) -> None:
-        """首个有效帧才显示原生 surface；无效帧立即恢复纯黑。"""
+        """首个有效帧才显示原生 surface；无效帧立即恢复占位图。"""
         valid = bool(frame.isValid()) if hasattr(frame, "isValid") else bool(frame)
         state = self.player.playbackState()
         if not valid:
             if state != QMediaPlayer.PlaybackState.PausedState:
                 self._last_preview_frame_at = None
-                self._show_black_preview("RTSP 当前没有有效视频帧。")
+                self._show_idle_preview("RTSP 当前没有有效视频帧。")
             return
 
         self._last_preview_frame_at = self._clock()
@@ -1204,7 +1189,7 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
         return self._played_seconds + current
 
     def _refresh_playback_metrics(self) -> None:
-        """刷新播放指标，并在播放中断帧时切回不透明黑色占位。"""
+        """刷新播放指标，并在播放中断帧时切回不透明占位。"""
         elapsed = self._played_time()
         self.elapsed_value.setText(self._format_elapsed(elapsed))
         average = self._preview_frame_count / elapsed if elapsed > 0.0 else 0.0
@@ -1217,7 +1202,7 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
             > PREVIEW_FRAME_TIMEOUT_SECONDS
         ):
             self._last_preview_frame_at = None
-            self._show_black_preview("RTSP 超时未收到新画面，预览区保持纯黑。")
+            self._show_idle_preview("RTSP 超时未收到新画面。")
 
     def _reset_playback_metrics(self) -> None:
         """新地址或模式切换时重置本窗口统计。"""
@@ -1227,7 +1212,7 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
         self._last_preview_frame_at = None
         self._refresh_playback_metrics()
 
-    def _show_black_preview(self, message: str = "") -> None:
+    def _show_idle_preview(self, message: str = "") -> None:
         """隐藏原生视频子窗口，并在预览区外展示状态说明。"""
         self.preview_placeholder.clear()
         self.video_widget.hide()

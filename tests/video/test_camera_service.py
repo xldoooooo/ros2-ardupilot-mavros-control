@@ -17,7 +17,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
 from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
-from PySide6.QtGui import QColor, QPalette, QWheelEvent
+from PySide6.QtGui import QColor, QWheelEvent
 from PySide6.QtMultimedia import QMediaPlayer
 from PySide6.QtWidgets import QApplication, QLabel
 
@@ -675,7 +675,7 @@ def test_preview_recreates_player_before_reusing_same_rtsp_url(
     application.processEvents()
 
 
-def test_unavailable_preview_is_opaque_black_until_first_valid_frame(
+def test_unavailable_preview_is_opaque_until_first_valid_frame(
     tmp_path: Path,
 ) -> None:
     """媒体已加载不等于有画面；首帧前必须隐藏原生视频 surface。"""
@@ -692,13 +692,12 @@ def test_unavailable_preview_is_opaque_black_until_first_valid_frame(
     assert window.preview_placeholder.testAttribute(
         Qt.WidgetAttribute.WA_OpaquePaintEvent
     )
-    assert (
-        window.preview_placeholder.palette().color(QPalette.ColorRole.Window)
-        == QColor("#000000")
-    )
-    rendered = window.preview_placeholder.grab().toImage()
-    center = rendered.pixelColor(rendered.width() // 2, rendered.height() // 2)
-    assert center == QColor(0, 0, 0, 255)
+    for surface in (window.preview_placeholder, window.camera_tabs.preview.canvas):
+        rendered = surface.grab().toImage()
+        center = rendered.pixelColor(rendered.width() // 2, rendered.height() // 2)
+        corner = rendered.pixelColor(2, 2)
+        assert corner.alpha() == center.alpha() == 255
+        assert corner.lightness() > 220 and center.lightness() < corner.lightness()
     assert not window.video_widget.isVisible()
 
     for status in (
@@ -716,10 +715,10 @@ def test_unavailable_preview_is_opaque_black_until_first_valid_frame(
     application.processEvents()
 
 
-def test_preview_frame_watchdog_blacks_out_disconnect_but_preserves_pause(
+def test_preview_frame_watchdog_clears_disconnect_but_preserves_pause(
     tmp_path: Path,
 ) -> None:
-    """播放断帧会纯黑，暂停则无限期保留最后一个有效画面。"""
+    """播放断帧显示占位图，暂停则无限期保留最后一个有效画面。"""
     application = _application()
     window = CameraPanelWindow(
         client=CameraServiceClient(paths=_runtime_paths(tmp_path)),

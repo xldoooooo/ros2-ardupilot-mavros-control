@@ -16,6 +16,7 @@ from PySide6.QtGui import (
     QFont,
     QIcon,
     QImage,
+    QLinearGradient,
     QPainter,
     QPen,
     QPixmap,
@@ -187,6 +188,45 @@ class PlayerNotice(ElidedLabel):
         self.setVisible(bool(text))
 
 
+def paint_idle(painter, rect):
+    """两路共用不透明底与取景框，连接状态由标题栏显示。"""
+    background = QLinearGradient(0, 0, 0, max(1, rect.height()))
+    background.setColorAt(0, QColor('#f4f8fc'))
+    background.setColorAt(1, QColor('#e5eef7'))
+    painter.fillRect(rect, background)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.translate(QRectF(rect).center())
+    scale = min(1.25, min(rect.width(), rect.height()) / 320)
+    if scale <= 0:
+        return
+    painter.scale(scale, scale)
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(QColor('#dceaf6'))
+    painter.drawEllipse(QPointF(), 46, 46)
+    pen = QPen(QColor('#719aba'), 2.5)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    painter.setPen(pen)
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    for _ in range(4):
+        painter.drawLine(-23, -23, -13, -23)
+        painter.drawLine(-23, -23, -23, -13)
+        painter.rotate(90)
+    painter.drawEllipse(QPointF(), 14, 14)
+    painter.setBrush(pen.color())
+    painter.drawEllipse(QPointF(), 5, 5)
+
+
+class IdlePreview(QLabel):
+    """完整遮住巡检原生视频窗口，避免断流后残留旧帧。"""
+
+    def __init__(self):
+        super().__init__()
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
+
+    def paintEvent(self, event):
+        paint_idle(QPainter(self), self.rect())
+
+
 class VideoCanvas(QWidget):
     """用归一化坐标绘制可见线段和 Tag 四角，黑边不参与坐标换算。"""
 
@@ -203,9 +243,10 @@ class VideoCanvas(QWidget):
 
     def paintEvent(self, event):
         painter = QPainter(self)
-        painter.fillRect(self.rect(), Qt.GlobalColor.black)
         if self.image.isNull():
+            paint_idle(painter, self.rect())
             return
+        painter.fillRect(self.rect(), Qt.GlobalColor.black)
         size = self.image.size().scaled(self.size(), Qt.AspectRatioMode.KeepAspectRatio)
         area = QRectF(0, 0, size.width(), size.height())
         area.moveCenter(QRectF(self.rect()).center())
