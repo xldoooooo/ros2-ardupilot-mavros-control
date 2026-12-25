@@ -17,6 +17,7 @@
 #include "Components/StaticMeshComponent.h"
 #include "RenderingThread.h"
 #include "RHICommandList.h"
+#include "RHIGlobals.h"
 #include "UnrealClient.h"
 #if WITH_EDITOR
 #include "ShaderCompiler.h"
@@ -114,6 +115,15 @@ void AFarmMode::InitializeScene()
         // Overlapping strips and reflectors can overflow the shared light-link pool
         // even with just six metres of shelves. A dropped tile shows as a dark block.
         Set(TEXT("r.Forward.MaxCulledLightsPerCell"), 128);
+        // Switching aircraft and LODs in the six-metre sample can keep more
+        // than 1.5 GiB resident. This is a cache budget, not a reservation.
+        if (bSample && GRHIGlobals.GpuInfo.DedicatedVideoMemory >= (12ull << 30))
+        {
+            constexpr auto Pool = TEXT("r.RayTracing.ResidentGeometryMemoryPoolSizeInMB");
+            constexpr int32 SampleBudgetMiB = 2048;
+            auto* Size = IConsoleManager::Get().FindConsoleVariable(Pool);
+            if (Size && Size->GetInt() < SampleBudgetMiB) Set(Pool, SampleBudgetMiB);
+        }
     }
     int32 Scale = 100;
     FParse::Value(Cmd, TEXT("Scale="), Scale);
@@ -268,6 +278,7 @@ void AFarmMode::InitializeScene()
                               TEXT("r.MegaLights.DownsampleMode"), TEXT("r.MegaLights.NumSamplesPerPixel"),
                               TEXT("r.MegaLights.Spatial.NumSamples"), TEXT("r.MegaLights.Spatial.MaxDisocclusionFrames"),
                               TEXT("r.RayTracing.Geometry.StaticMeshes.WPO"), TEXT("r.RayTracing.UseReferenceBasedResidency"),
+                              TEXT("r.RayTracing.ResidentGeometryMemoryPoolSizeInMB"), TEXT("r.RayTracing.ShowOnScreenWarnings"),
                               TEXT("r.RayTracing.NonBlockingPipelineCreation"),
                               TEXT("r.Forward.MaxCulledLightsPerCell"),
                               TEXT("r.Forward.WorldLightGrid.ClipmapWorldExtent"),
@@ -519,7 +530,7 @@ void AFarmMode::SetLens()
     const bool Hidden = View == TEXT("canopy") || View == TEXT("berries") || View == TEXT("skin") ||
                         View == TEXT("portrait") || View == TEXT("truss") || View == TEXT("harvest") ||
                         View == TEXT("blossom") || View == TEXT("calyx") || View == TEXT("lights") ||
-                        View == TEXT("diodes") || View == TEXT("seeds") ||
+                        View == TEXT("diodes") || View == TEXT("tubes") || View == TEXT("seeds") ||
                         View == TEXT("row") || View == TEXT("bench") || View == TEXT("reverse") ||
                         View == TEXT("fruitrow") || View == TEXT("upstage");
     for (auto& Pair : Body) Pair.Value->SetVisibility(!Hidden);
@@ -625,6 +636,7 @@ void AFarmMode::Tick(float Delta)
         if (View == TEXT("drone") || View == TEXT("lens"))
             Frame.Position = FVector(bSample ? 630 : -10, 0, 125);
         if (View == TEXT("aisle")) Frame.Position = FVector(bSample ? 625 : 300, 0, 175);
+        if (View == TEXT("uplook")) Frame.Position = FVector(668, 0, 161);
         if (View == TEXT("canopy")) Frame.Position = FVector(610, 0, 225);
     }
     const bool Static = StaticWarmup > 0;

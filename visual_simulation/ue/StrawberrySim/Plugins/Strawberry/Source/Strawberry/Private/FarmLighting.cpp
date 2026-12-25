@@ -1,5 +1,5 @@
-// Each physical diffuser has one co-located UE rectangular light. Optional baked
-// indirect sources contain only energy reflected by the static room and racks.
+// Each diffuser has a downward source. A bank of round tubes also illuminates
+// its mounting surface. Optional baked reflectors use the same circuit levels.
 #include "FarmLighting.h"
 #include "FarmProfile.h"
 #include "FarmMode.h"
@@ -23,6 +23,29 @@ FLinearColor Spectrum(bool Ceiling, float Mix)
     // Relative RGB at the light source. More red supplement below the cool ceiling.
     return Ceiling ? FLinearColor(.88f - .13f * Mix, .94f - .052f * Mix, 1)
                    : FLinearColor(1, .925f - .142f * Mix, .98f - .08f * Mix);
+}
+
+// The opal arc wraps above horizontal. Combine the three upward lobes into
+// one shadowed area source just above the spines, clear of their opaque backs.
+URectLightComponent* ShoulderLight(AFarmMode* Owner, const FVector& P, float Width,
+                                   float Height, float Span, FLinearColor Colour)
+{
+    auto* Light = NewObject<URectLightComponent>(Owner);
+    Light->SetMobility(EComponentMobility::Movable);
+    const auto Rotation = FRotationMatrix::MakeFromXY(FVector::UpVector, FVector::ForwardVector);
+    Light->SetWorldLocationAndRotation(100 * P + FVector(0, 0, 100 * Height + .1), Rotation.Rotator());
+    Light->SetIntensityUnits(ELightUnits::Candelas);
+    Light->SetSourceWidth(100 * Width);
+    Light->SetSourceHeight(100 * Span);
+    Light->SetAttenuationRadius(50 * Width + 20);
+    Light->SetLightColor(Colour, true);
+    Light->SetSpecularScale(0);
+    Light->SetIndirectLightingIntensity(0);
+    Light->SetVolumetricScatteringIntensity(0);
+    Light->SetCastShadows(true);
+    Light->SetIntensity(0);
+    Light->RegisterComponent();
+    return Light;
 }
 
 // Only the actual fixtures scatter into the air. A blackout must also extinguish the volume.
@@ -64,8 +87,8 @@ FString FFarmLighting::Name(int32 Group)
     return FString::Printf(TEXT("%c%d"), Group < 6 ? 'L' : 'R', Group % 6 + 1);
 }
 
-// A service lighting preset leaves adjacent bays on standby. Attenuate each
-// driver as a unit. The 13 circuit sliders still multiply every lamp they own.
+// A service lighting preset leaves adjacent bays on standby. Drive() blends
+// out this loss near full power, for both direct lights and visible diffusers.
 void FFarmLighting::WorkLights(const FJsonObject& Scene)
 {
     const TCHAR* Cmd = FarmArguments();
@@ -90,7 +113,7 @@ void FFarmLighting::WorkLights(const FJsonObject& Scene)
         if (Bays.ContainsByPredicate([X](const auto& B) { return X >= B.Min && X <= B.Max; })) continue;
         const float Loss = .955f * (1.f - FMath::Exp(-.62f * FMath::Square(float(X - Centre))));
         Bays.Add(FCircuit::FBay{X - Half, X + Half, Loss});
-        UE_LOG(LogFarm, Display, TEXT("Bay driver %s X=%.3f relative=%.5f"), *Name(Group), X, 1.f - Loss);
+        UE_LOG(LogFarm, Display, TEXT("Bay driver %s X=%.3f standby=%.5f"), *Name(Group), X, 1.f - Loss);
     }
 }
 
@@ -110,10 +133,20 @@ void FFarmLighting::Drive(int32 Group, float Value)
 {
     auto& Circuit = Groups[Group];
     Circuit.Value = Value;
+    // Keep the inspection distribution at working levels. At 100% every bay
+    // reaches rated power, including the short runs at the ends of the aisle.
+    const float Loss = 1.f - FMath::SmoothStep(.38f, 1.f, Value);
     for (const auto& Item : Circuit.Sources)
-        Item.Key->SetIntensity(Value * Item.Value);
+    {
+        const float Cd = Value * Item.RatedCd * (1.f - Loss * Item.Reduction);
+        Item.Light->SetIntensity(Cd);
+        if (Item.Shoulder) Item.Shoulder->SetIntensity(Cd * ShoulderScale);
+    }
     for (auto* LensMaterial : Circuit.Lenses)
+    {
+        LensMaterial->SetScalarParameterValue(TEXT("BayLoss"), Loss);
         LensMaterial->SetScalarParameterValue(TEXT("Drive"), Value * Circuit.Luminance);
+    }
 }
 
 // Combine the transport coefficients in linear units, never the exposed pixel values.
@@ -170,7 +203,7 @@ void FFarmLighting::Save(const FString& Path) const
     {
         const auto& C = Groups[I];
         double Candela = 0;
-        for (const auto& Item : C.Sources) Candela += Item.Key->Intensity;
+        for (const auto& Item : C.Sources) Candela += Item.Light->Intensity;
         const double Drive = C.Lenses.IsEmpty() ? 0 : C.Lenses[0]->K2_GetScalarParameterValue(TEXT("Drive"));
         Report += FString::Printf(TEXT("%s,%.5f,%.4f,%d,%d,%.4f,%.4f\n"), *Name(I), C.Value,
                                   C.Value * C.Luminance, C.Sources.Num(), C.Lenses.Num(), Candela, Drive);
@@ -187,10 +220,24 @@ bool FFarmLighting::Load(AFarmMode* Owner, const FJsonObject& Scene, const FStri
     float RackCd = 125.f, TopCd = Showcase ? 780.f : 360.f;
     FParse::Value(Cmd, TEXT("RackCd="), RackCd);
     FParse::Value(Cmd, TEXT("TopCd="), TopCd);
+    // The rect is the photometric source. Meter the visible opal cover
+    // separately so the camera can resolve its chips without reducing crop lux.
+    const bool Tubes = Showcase && Scene.HasField(TEXT("fixtures")) &&
+        Scene.GetArrayField(TEXT("fixtures")).ContainsByPredicate([](const auto& Value)
+        {
+            return Value->AsObject()->HasField(TEXT("shoulder_span"));
+        });
+    float Cover = 1.f;
+    if (Tubes) FParse::Value(Cmd, TEXT("Opal="), Cover);
+    if (!FMath::IsFinite(Cover) || Cover < 0 || Cover > 1) return false;
     float Factor = Showcase ? 1.12f : 1.f, Throw = 3.2f, InnerThrow = 1.35f;
     FString Json;
     TSharedPtr<FJsonObject> Bake;
     const bool UseBounce = FParse::Param(Cmd, TEXT("Bounce"));
+    float Shoulder = 0;
+    if (Tubes && !UseBounce) FParse::Value(Cmd, TEXT("Shoulder="), Shoulder);
+    if (!FMath::IsFinite(Shoulder) || Shoulder < 0 || Shoulder > 1) return false;
+    ShoulderScale = 3 * Shoulder; // One lobe for all three tubes on a crossbar.
     if (UseBounce && FFileHelper::LoadFileToString(Json, *(GeometryPath / TEXT("bounce.json"))) &&
         FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Json), Bake) && Bake.IsValid())
     {
@@ -291,7 +338,7 @@ bool FFarmLighting::Load(AFarmMode* Owner, const FJsonObject& Scene, const FStri
                 if (Group < 0 || Group > Roof) return false;
                 const bool Top = Group == Roof;
                 const float Power = Top ? TopCd : RackCd;
-                Groups[Group].Luminance = DarkLens ? 0.f : Power / Height;
+                Groups[Group].Luminance = DarkLens ? 0.f : Power / Height * (Top ? 1.f : Cover);
                 // Match the two illumination radii used in the transport solve.
                 const bool Outer = FMath::Abs(P.Y) - Half < .14;
                 Light->SetAttenuationRadius(Top ? 600 : 100 * (Outer ? Throw : InnerThrow));
@@ -303,9 +350,12 @@ bool FFarmLighting::Load(AFarmMode* Owner, const FJsonObject& Scene, const FStri
                 Light->SetCastVolumetricShadow(Density > 0);
                 // Keep the sensor calibration. Presentation lighting uses linear RGB at the source.
                 Light->SetLightColor(Spectrum(Top, Mix), Showcase);
-                const float Rated = Power * Width * (1.f - Reduction(Group, P.X));
-                Light->SetIntensity(Rated);
-                Groups[Group].Sources.Emplace(Light, Rated);
+                Light->SetIntensity(0);
+                FCircuit::FSource Source{Light, Power * Width, Reduction(Group, P.X)};
+                float Span = 0;
+                if (!Top && ShoulderScale > 0 && Info.TryGetNumberField(TEXT("shoulder_span"), Span) && Span > 0)
+                    Source.Shoulder = ShoulderLight(Owner, P, Width, Height, Span, Spectrum(false, Mix));
+                Groups[Group].Sources.Add(Source);
             }
             Light->RegisterComponent();
         }

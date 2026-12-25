@@ -26,10 +26,17 @@ private:
     struct FCircuit
     {
         struct FBay { double Min, Max; float Reduction; };
+        struct FSource
+        {
+            URectLightComponent* Light;
+            float RatedCd;
+            float Reduction;
+            URectLightComponent* Shoulder = nullptr;
+        };
         TArray<FBay> Bays;
         float Value = 1;
         float Luminance = 0;
-        TArray<TPair<URectLightComponent*, float>> Sources;
+        TArray<FSource> Sources;
         TArray<UMaterialInstanceDynamic*> Lenses;
     };
     struct FReflector
@@ -38,6 +45,7 @@ private:
         TArray<TPair<int32, FLinearColor>> Inputs;
     };
     FCircuit Groups[Roof + 1];
+    float ShoulderScale = 0;
     TArray<FReflector> Reflectors;
     void Drive(int32 Group, float Value);
     void Reflect();

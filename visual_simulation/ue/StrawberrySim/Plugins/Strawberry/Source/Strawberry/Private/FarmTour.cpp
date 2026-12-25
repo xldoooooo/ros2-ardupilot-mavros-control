@@ -356,6 +356,32 @@ void FFarmTour::Tick(FFarmExplore& S)
     case 124: case 133: case 142: Shot(*(FString(TEXT("world")) + Farm.AirframeId)); break;
     case 143: S.Key(EKeys::SpaceBar); break;
     case 144: Ok = !S.bPaused && Farm.Step > Held; break;
+    // Compare real menu changes at a fixed exposure and paused source pose.
+    case 145:
+        Held = Farm.Step;
+        S.Key(EKeys::SpaceBar);
+        Farm.View = TEXT("uplook");
+        Farm.PositionObserver(Farm.Replay[Held]);
+        S.SetCamera(EFarmCamera::Free);
+        S.MessageTime = 0;
+        break;
+    case 146: case 151: case 156: case 161:
+    {
+        if (Wait < 56) return; // Settle the Lumen and exposure histories after switching.
+        Ok = S.Page == P::World && S.bPaused && Farm.Step == Held;
+        const TCHAR* Name = Stage == 146 ? TEXT("rack-default") : Stage == 151 ? TEXT("rack-full") :
+                            Stage == 156 ? TEXT("rack-off") : TEXT("rack-restored");
+        for (int32 I = 0; I < S.InitialLight.Num(); ++I)
+            Ok &= S.Level(I) == (Stage == 151 ? 1.f : Stage == 156 ? 0.f : S.InitialLight[I]);
+        Farm.Lighting.Save(Farm.Output / (FString(Name) + TEXT(".csv")));
+        Shot(Name);
+        break;
+    }
+    case 147: case 152: case 157: S.Back(); break;
+    case 148: case 153: case 158: Ok = Click(A::Lights); break;
+    case 149: case 154: Ok = Click(A::LightAll,Stage == 149 ? 1 : 0); break;
+    case 159: Ok = Click(A::ResetLights); break;
+    case 150: case 155: case 160: Ok = Click(A::Continue); break;
     default:
         UE_LOG(LogFarm, Display, TEXT("ExploreCheck passed, final source index=%d"), Farm.Step);
         return Farm.Stop(true);

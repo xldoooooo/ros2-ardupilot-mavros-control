@@ -1,6 +1,6 @@
 """UE presentation geometry for the plant factory, authored in ENU metres.
 The original hall's pivots, optical targets, floor rails and collision proxies
-stay in the rig. A diffuser and its physical light share one rectangle.
+stay in the rig. Lights follow the projected apertures of their diffusers.
 """
 
 from itertools import pairwise
@@ -11,10 +11,11 @@ import numpy as np
 
 from .hard_surface import Mesh, _grid, _unit
 
-# Datum at the crop lip. Higher shelves illuminate the plants immediately below.
-_BED_DEPTH = .152
-_LED_Y = (.030, .211, .530)
-_LENS_EDGE = 10  # Light.ush shares subpixel coverage with the adjacent 5 mm acrylic edge.
+# Measured from the aisle edge. The three close-set fixtures sit below the
+# cross rail, like the Fuyang film. Diameters and clip lengths are photo estimates.
+_LED_Y = (.030, .150, .270)
+_TUBE_RADIUS = .013
+_DROP = .046  # Deck underside to the lowest point of the diffuser, metres.
 SAMPLE = (4., 10.)  # Cut through two bays. Doors remain clear of the trimmed rack.
 SAMPLE_ENDS = (3.2, 10.8)
 _TOP = 12  # Six independently dimmable levels on either side, then the roof.
@@ -134,72 +135,95 @@ def _lead(m, a, y, z):
     m.box((x, y + .109, z + .018), (.020, .022, .018), "duct")
 
 
-def _light(m, x, y, z, width, group):
-    """Mount a strip. Each rectangular source covers its diffuser's lower face."""
-    overhead = group == _TOP
-    depth = .060 if overhead else .022
-    m.lights.append({"group": group, "center": [x, m.sign * (y + m.edge), z + m.z],
+def _ceiling_light(m, x, y, z, width):
+    """The workshop ceiling retains its flat, separately switched white panel."""
+    depth = .060
+    m.lights.append({"group": _TOP, "center": [x, m.sign * (y + m.edge), z + m.z],
                      "width": width, "height": depth})
     a, b = x - width / 2, x + width / 2
     front, rear = y - depth / 2, y + depth / 2
-    if overhead:
-        _channel(m, a - .006, b + .006, y, z + .012, depth + .008, .014, "duct", .002)
-    else:
-        # A rib on each shoulder takes the spring clip. Leave the light opening unobstructed.
-        shoulder = [(11, 5), (16, 3), (19, 4), (21, 7), (21, 10), (18, 11),
-                    (21, 13), (21, 16), (18, 19)]
-        section = shoulder + [(-d, h) for d, h in reversed(shoulder)]
-        _fold(m, a - .002, b + .002, (y, z), section, "duct")
-    # Keep a single underside. Side faces receive the same dimmer for distant filtering.
+    _channel(m, a - .006, b + .006, y, z + .012, depth + .008, .014, "duct", .002)
     for start, stop, side in ((a, b, front), (b, a, rear)):
         m.quad([(start, side, z), (stop, side, z), (stop, side, z + .005), (start, side, z + .005)],
-               "offwhite", kind=0 if overhead else _LENS_EDGE, group=group)
-    # Map the diode pitch at 16 chips per 20 cm, without wrapping into adjacent tiles.
-    count = 1 if overhead else int(np.ceil(width / .2))
-    for i in range(count):
-        left, right = (a, b) if overhead else (a + i * .2, min(b, a + (i + 1) * .2))
-        end_uv = 1. if overhead else (right - left) / .2
-        m.quad([(left, rear, z), (right, rear, z), (right, front, z), (left, front, z)],
-               "lamp" if overhead else "grow", kind=2, group=group,
-               uv=[(0, 1), (end_uv, 1), (end_uv, 0), (0, 0)])
+               "offwhite", group=_TOP)
+    m.quad([(a, rear, z), (b, rear, z), (b, front, z), (a, front, z)], "lamp", kind=2, group=_TOP)
     for end, sign in ((a, -1), (b, 1)):
-        length = .014 if overhead else .017
-        start, stop = sorted((end, end + sign * length))
-        _channel(m, start, stop, y, z + .0105, depth + (.010 if overhead else .026), .021,
-                 "offwhite", .004, .0016)
+        start, stop = sorted((end, end + sign * .014))
+        _channel(m, start, stop, y, z + .0105, depth + .010, .021, "offwhite", .004, .0016)
         edge = [(end, front, z), (end, rear, z), (end, rear, z + .0016), (end, front, z + .0016)]
         m.quad(edge[::sign], "offwhite")
-    if overhead:
-        for at in (x - width * .31, x + width * .31):
-            m.box((at, y, z + .0195), (.016, depth + .013, .007), "metal")
-            for d in (-1, 1):
-                m.box((at, y + d * (depth / 2 + .0048), z + .011), (.016, .002, .014), "patina")
-        m.tube([(a - .014, y, z + .011), (a - .022, y, z + .011)], .0043, "ink")
-        connection = x - .75 + .046
-        m.box((connection, y, z + .069), (.018, .027, .029), "duct")
-        m.tube(_curve((a - .022, y, z + .011), (a - .075, y, z + .011),
-                      (connection + .042, y, z + .069), (connection, y, z + .069)),
-               .0035, "rubber", caps=False)
-    else:
-        jaw = [(19, 11), (22, 9), (24, 10), (24, 17), (21, 21.6)]
-        clip = jaw + [(-d, h) for d, h in reversed(jaw)]
-        for at in (x - width * .31, x + width * .31):
-            _fold(m, at - .011, at + .011, (y, z), clip, "shutter", kind=0, pitch=.22)
-        _lead(m, a, y, z)
-
-
-def _lamp_bank(m, a, b, z, group, depth):
-    """A transverse feeder and three independently housed strips per bay."""
-    x, width = (a + b) / 2, b - a - .110
-    # The clip seats and distribution trunk meet the underside of the deck.
-    m.box((a + .024, depth / 2, z + .026), (.017, depth - .044, .011), "wire")
-    saddle = [(17, 28), (12, 28), (9, 21), (-9, 21), (-12, 28), (-17, 28)]
     for at in (x - width * .31, x + width * .31):
-        _fold(m, .006, depth - .016, (at, z), saddle[::-1], "shutter", across=True, kind=0, pitch=.22)
-        for dy in (.078, .352, depth - .078):
-            m.tube([(at, dy, z + .017), (at, dy, z + .021)], .005, "metal", 6)
+        m.box((at, y, z + .0195), (.016, depth + .013, .007), "metal")
+        for d in (-1, 1):
+            m.box((at, y + d * (depth / 2 + .0048), z + .011), (.016, .002, .014), "patina")
+    m.tube([(a - .014, y, z + .011), (a - .022, y, z + .011)], .0043, "ink")
+    connection = x - .75 + .046
+    m.box((connection, y, z + .069), (.018, .027, .029), "duct")
+    m.tube(_curve((a - .022, y, z + .011), (a - .075, y, z + .011),
+                  (connection + .042, y, z + .069), (connection, y, z + .069)),
+           .0035, "rubber", caps=False)
+
+
+def _grow_tube(m, x, y, z, width, group):
+    """Extrude an opal lens and solid spine. The downward light spans the projected diameter."""
+    r = _TUBE_RADIUS
+    a, b = x - width / 2, x + width / 2
+    axis = z + r
+    m.lights.append({"group": group, "center": [x, m.sign * (y + m.edge), z + m.z],
+                     "width": width, "height": 2 * r})
+
+    # Roll the luminous surface past both tangents, so the side stays lit at eye level.
+    # The back and lens share the seam. UV0 repeats every 16 chips (200 mm) along X.
+    seam = 5 * pi / 8
+    for glow, angle in ((True, np.linspace(-seam, seam, 21)), (False, np.linspace(seam, tau - seam, 13))):
+        normal = np.column_stack((np.zeros_like(angle), -np.sin(angle), -np.cos(angle)))
+        # The opal shoulder transmits less than the centre. A zero in UV1.y
+        # continues to identify the flat lights in existing and research data.
+        flux = .68 + .32 * np.cos(angle)
+        circuit = np.column_stack((np.full_like(angle, group), flux)) if glow else None
+        ring = np.empty((2, len(angle), 3))
+        ring[..., 1:] = (y, axis) + r * normal[:, 1:]
+        uv = np.empty((*ring.shape[:2], 2))
+        uv[..., 1] = np.linspace(0., 1., len(angle))
+        for i in range(int(np.ceil(width / .2)) if glow else 1):
+            left, right = (a + i * .2, min(b, a + (i + 1) * .2)) if glow else (a, b)
+            ring[:, :, 0] = np.array([left, right])[:, None]
+            uv[0, :, 0] = 0.
+            uv[1, :, 0] = (right - left) / .2 if glow else 1.
+            m.add(ring, normal, uv, "grow" if glow else "tray", _grid(2, len(angle)),
+                  kind=2 if glow else 0, group=group, uv1=circuit)
+
+    for end, sign in ((a, -1), (b, 1)):
+        m.tube([(end, y, axis), (end + sign * .014, y, axis)], r + .0006, "tray", 24)
+        m.tube([(end + sign * .001, y, axis), (end + sign * .003, y, axis)], r + .001, "duct", 24)
+    # Two suspension clips grip the unlit spine, leaving air visible above the tube.
+    clip = [(13, 18), (14, 20), (9, 26), (8, 35), (6, 37), (-6, 37),
+            (-8, 35), (-9, 26), (-14, 20), (-13, 18)]
+    for at in (x - width * .31, x + width * .31):
+        _fold(m, at - .009, at + .009, (y, z), clip, "duct")
+        m.box((at, y, z + .031), (.014, .015, .014), "offwhite")
+    _lead(m, a, y, z)
+
+
+def _lamp_bank(m, a, b, deck, group):
+    """Three parallel tubes near the aisle, dropped from two crossbars per bay."""
+    x, width = (a + b) / 2, b - a - .110
+    z = deck - _DROP
+    # Connect the glands to a common transverse trunk just behind the post.
+    stop = _LED_Y[-1] + .123
+    m.box((a + .024, stop / 2, z + .031), (.017, stop - .044, .012), "wire")
+    for dy in (.084, stop - .036):
+        m.box((a + .024, dy, deck - .005), (.014, .015, .010), "duct")
+    saddle = [(17, 46), (12, 46), (9, 37), (-9, 37), (-12, 46), (-17, 46)]
+    for at in (x - width * .31, x + width * .31):
+        _fold(m, .006, stop, (at, z), saddle[::-1], "shutter", across=True, kind=0, pitch=.22)
+        for dy in (.084, stop - .036):
+            m.tube([(at, dy, z + .033), (at, dy, z + .037)], .005, "metal", 6)
     for y in _LED_Y:
-        _light(m, x, y, z, width, group)
+        _grow_tube(m, x, y, z, width, group)
+        # One shallow return lobe for the bank, centred over the middle tube.
+        if y == _LED_Y[1]:
+            m.lights[-1]["shoulder_span"] = _LED_Y[-1] - _LED_Y[0] + 2 * _LED_Y[0]
 
 
 def _fibres(m, patches, rng):
@@ -861,7 +885,7 @@ def _ceiling(m, bounds, sample):
         for dy in (-.57, .57):
             m.tube([(x - .16, dy, .160), (x - .14, dy, .160)], .046, "metal", 16)
             m.tube([(x - .15, dy, .203), (x - .15, dy, .228)], .005, "metal")
-        _light(m, x + .75, .15, .035, 1.220, _TOP)
+        _ceiling_light(m, x + .75, .15, .035, 1.220)
         for dx in (-.3782, .3782):
             m.box((x + .75 + dx, .15, .142), (.012, .025, .171), "metal")
 
@@ -912,7 +936,7 @@ def industrial_meshes(hall, crop, *, sample=False):
                     m.box(((a + b) / 2, depth / 2, -.04), (b - a, depth, .010), "duct")
                 if row > 0:
                     group = row - 1 + (0 if side == "north" else 6)
-                    _lamp_bank(m, a, b, -_BED_DEPTH if shelf else -.073, group, depth)
+                    _lamp_bank(m, a, b, -.1245 if shelf else -.045, group)
         else:
             continue
         meshes[name] = m.finish()

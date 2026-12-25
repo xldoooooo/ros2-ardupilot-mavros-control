@@ -31,7 +31,7 @@
 
 应用显示模式或分辨率变更时有 15 秒确认时间。按 Esc、点“还原”或倒计时结束都会退回之前的显示设置，其他改动仍在草稿中。无边框全屏跟随桌面。确认应用后写入 `StrawberrySim/Saved/Explore.json`。显示异常时运行 `Explore.cmd -ExploreDefaults`，进入设置后应用默认值。
 
-“场景菜单 → 灯光控制”可拖动左右各六层及顶灯的滑块，步长 1%，左右箭头或滚轮每次 5%。调光立即生效，“恢复巡检照明”还原加载时的 13 路值。照明只在当前会话生效。自由相机有样板边界，可穿过局部模型，不能用于检验飞行净空。
+“场景菜单 → 灯光控制”可拖动左右各六层及顶灯的滑块，步长 1%，左右箭头或滚轮每次 5%。巡检档保留通道分区调光。将任一路拉到 100% 时，该路从通道首端到末端都达到满功率。“全开”同时开启 13 路，“恢复巡检照明”还原加载时的亮度。照明只在当前会话生效。自由相机有样板边界，可穿过局部模型，不能用于检验飞行净空。
 
 锁定的图片卡片可点开说明。两处全厂、更多机型、载荷与传感器、手动驾驶和 SITL 联调分列在场景、飞行器和仿真模式中。“设置 → 扩展功能”包含场景编辑、高级环境和物理设置。这些入口不加载新资源、不启动求解器、不连接飞控。
 
@@ -69,6 +69,9 @@ run_farm_hz --run "build-$id" --data "$data" --build
 # 交互版带图形菜单，同时保留 PlaySample.cmd。验收走独立包自己的 data 和 samples。
 run_farm_hz --run "explore-$id" --package Win64 -- -Sample -Explore
 run_farm_hz --run "tour-$id" --game "explore-$id" -- -Explore -ExploreCheck -NoScreenMessages -ForceRes
+# 对照自由视角仰视、斜看灯管和人眼高度。移除 -Levels 可复拍默认巡检档。
+run_farm_hz --run "tubes-$id" --game "explore-$id" -- -Sample -FarmProfile=Service \
+  -Shots=uplook+tubes+walk -Levels=1+1+1+1+1+1+1+1+1+1+1+1+1 -Warmup=84 -Settle=48 -ForceRes
 # 仅在三维机库拍摄各机体的相同角度，无需加载厂房。
 run_farm_hz --run "hangar-$id" --game "explore-$id" -- -Explore -ExploreCheck -HangarCheck -NoScreenMessages -ForceRes
 # 以下为原回放包和基准测试。
@@ -81,7 +84,7 @@ run_farm_hz --run "bay-$id" --capture -- -Sample "${light[@]}" -Warmup=50 \
 run_farm_hz --run "lights-$id" --capture -- -Sample "${light[@]}" -LightTest -View=lights -Warmup=58
 ```
 
-[hz.py](hz.py) 固定经 enp5s0 直连并核对主机密钥和两端地址。同步工程和数据前按本机、远端、上次共同 SHA-256 判断变更。保存本机的 `StrawberrySim/Saved` 同步记录，双端冲突先人工合并。远端独有文件会保留。修改 [Shader](StrawberrySim/Plugins/Strawberry/Shaders) 或 [材质图](StrawberrySim/Content/Python/farm_material.py) 后，单独执行 `run_farm_hz --run "mat-$id" --materials` 生成并回收六个材质。只更新新机型光学材质可在命令末尾加 `-- -AircraftMaterials`。已保存的 uasset 可以直接使用。
+[hz.py](hz.py) 固定经 enp5s0 直连并核对主机密钥和两端地址。同步工程和数据前按本机、远端、上次共同 SHA-256 判断变更。保存本机的 `StrawberrySim/Saved` 同步记录，双端冲突先人工合并。远端独有文件会保留。修改 [Shader](StrawberrySim/Plugins/Strawberry/Shaders) 或 [材质图](StrawberrySim/Content/Python/farm_material.py) 后，单独执行 `run_farm_hz --run "mat-$id" --materials` 生成并回收六个材质。只更新机型光学材质可在命令末尾加 `-- -AircraftMaterials`，只更新灯具所在的 `M_Farm` 可加 `-- -FixtureMaterials`。已保存的 uasset 可以直接使用。
 
 [run.ps1](StrawberrySim/Source/run.ps1) 增量编译 Editor，在真实 DX12 设备上离屏渲染。核对 `render.rc`、`render.log` 中的适配器和 LogFarm、`options.txt`、`frames.csv` 以及原图。连接中断后可用 `run_farm_hz --get --run "bay-$id"` 取回已完成轮次。上传全厂数据后重跑下列命令。
 
@@ -102,7 +105,7 @@ run_farm_hz --run "peak-$id" --capture --measure -- -Detail "${peak[@]}" \
 | --- | --- |
 | `-Sample` 或 `-Detail` | 六米样板或整厂展示。默认加载原生场景。`-Slice` 是样板别名 |
 | `-View=aisle`、`canopy`、`berries`、`drone` | 分别核对通道、果叶、微距和机体。静帧不加回放。多个静态机位可用 `-Shots=` 和加号连接 |
-| `-View=harvest`、`skin`、`calyx`、`blossom`、`lens`、`diodes` | 灯下果簇、籽窝、萼片、花心、光学组件、灯珠。展示曝光固定为 −7.1 EV 偏移 |
+| `-View=harvest`、`skin`、`calyx`、`blossom`、`lens`、`diodes` | 灯下果簇、籽窝、萼片、花心、光学组件、灯珠。手动曝光偏移由展示档确定，Service 为 −6.72 EV |
 | `-View=follow`、`glide`、`wind` | 跟机、推近再拉远、固定观察叶片和槽壁。建议配合 `-FarmReplay=demo`。展示桨叶默认按 `-Shutter=.01` 秒积分 |
 | `-Mega -Bounce -FloorOcclusion -BedOcclusion` | 实体矩形光源用 MegaLights 光追阴影，叠加静态表面反射光。地面、天花、槽面及架底的反射源也计算遮挡 |
 | `-Realtime`、`-LightDownsample=1` | 实时档调整 LOD 距离和灯光采样。可独立选择灯光采样网格 0 全像素、1 横向二分、2 双向二分。主视口仍按原分辨率生成 |
@@ -114,6 +117,10 @@ run_farm_hz --run "peak-$id" --capture --measure -- -Detail "${peak[@]}" \
 | `-Paced -Stride=2` | 按时间戳每两个离线源状态曝光一次。实时数据流逐条消费，测不限帧吞吐时两个参数都省略 |
 
 在运行窗口按波浪号键打开控制台。`Farm.Light R3 0.35` 只改右侧第三层，`Farm.Light Top 0` 关闭车间灯，`Farm.Light All 1` 全开。面向通道正 X 时左为北、右为南，层号自下而上。命令行可传 `-Only=R3`、`-Only=Top`、`-Only=None` 或 `-Levels=1+1+1+1+1+1+1+1+.35+1+1+1+0`。顺序为 L1～L6、R1～R6、Top。
+
+富阳样板的展示灯具按现场录像估计尺寸。每侧每层三排圆管，直径约 26 mm，中心距 120 mm，灯罩最低点在底板下方 46 mm。修改布局后要重导样板和回光数据。`-RackCd` 控制每米下照强度，`-Opal` 控制可见灯罩的亮度系数。圆管中间一条的 `shoulder_span` 标记同一排三管共用的上散光范围，`-Shoulder` 调整向安装面散出的比例。它随本层一起调光，预计算回光档不追加这道光。以上参数用于展示画面的相对亮度匹配，未经照度计标定。
+
+`-ExploreCheck` 末段在同一暂停帧保存 `rack-default`、`rack-full`、`rack-off`、`rack-restored` 四组 PNG 与灯光表。双侧仰视或换机时可用 `stat RayTracingGeometry` 分别检查请求量和驻留量。样板对专用显存至少 12 GiB 的显卡将几何缓存预算下限设为 2 GiB，保留更大的既有值。
 
 `-LightTest` 固定机位和曝光，0～38 帧依次对每组关灯、半亮、全亮，其余组保持全亮。39～51 帧依次单开，52 帧全关。每帧可对照 `lighting_XX.csv` 的光源强度与灯面驱动。间接光在导出时按灯组追踪到静态支架、墙和槽体，记录线性传递系数。运行时按开度合成反射面光源。叶片、果实、飞机不进入静态烘焙，真实场景中的动态多次反射仍是这种近似的局限。
 

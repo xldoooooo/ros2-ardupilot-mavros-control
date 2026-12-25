@@ -21,7 +21,7 @@ def bay():
 
 
 def test_light_rectangles_match_visible_diffusers(bay):
-    """Every light covers exactly its own visible aperture, including the two half-bays."""
+    """Match each rectangular source to the downward projection of one real diffuser."""
     hall, meshes, lamps = bay
     circuits = []
     triangles = []
@@ -34,13 +34,15 @@ def test_light_rectangles_match_visible_diffusers(bay):
         if not len(glass):
             continue
         assert np.all(v[glass, 13] == 2)
-        assert np.all(v[glass, 5] == -1)
         assert np.all(np.ptp(v[glass, 8], axis=1) == 0)
-        if part.name != "roof":
-            edge = v[v[:, 13] == 10]
-            assert set(edge[:, 8]) == set(v[glass[:, 0], 8])
-            assert np.all(np.abs(edge[:, 4]) == 1)
-            np.testing.assert_allclose(np.ptp(edge[:, 2]), .005, atol=1e-6)
+        if part.name == "roof":
+            assert np.all(v[glass, 5] == -1)
+            assert np.all(v[glass, 9] == 0)
+        else:
+            tube = v[v[:, 13] == 2]
+            assert (tube[:, 9] > .5).all()
+            assert (tube[:, 5] > 0).any()  # Emitting arc extends above both side tangents.
+            np.testing.assert_allclose(tube[:, 3], 0)
         circuits.extend(v[glass[:, 0], 8])
         triangles.extend(v[glass, :3] + part.center)
     tri = np.asarray(triangles, dtype=float)
@@ -55,16 +57,41 @@ def test_light_rectangles_match_visible_diffusers(bay):
             assert (position[1] > 0) == (group < 6)
             assert int((position[2] - .235) // .5) == group % 6
         assert 4 <= position[0] - size[0] / 2 < position[0] + size[0] / 2 <= 10
-        keep = np.all(abs(center - position) <= size / 2 + 2e-6, axis=1)
+        keep = np.all(abs(center[:, :2] - position[:2]) <= size[:2] / 2 + 2e-6, axis=1)
+        keep &= abs(center[:, 2] - position[2]) <= size[1] + 2e-6
         assert np.all(np.asarray(circuits)[keep] == group)
         covered[keep] += 1
         shape = tri[keep]
+        if group != 12:
+            radius = .013
+            axis = position[1:] + [0, radius]
+            np.testing.assert_allclose(np.linalg.norm(shape[:, :, 1:] - axis, axis=2), radius, atol=1e-6)
+            # Only the lower hemisphere contributes to the projected area.
+            shape = shape[shape[:, :, 2].max(axis=1) <= axis[1] + 2e-6]
+            shape[:, :, 2] = position[2]
         np.testing.assert_allclose(shape.min(axis=(0, 1)), position - size / 2, atol=2e-6)
         np.testing.assert_allclose(shape.max(axis=(0, 1)), position + size / 2, atol=2e-6)
         a, b, c = shape.transpose(1, 0, 2)
         area = -np.cross(b - a, c - a)[:, 2].sum() / 2
         assert np.isclose(area, size[0] * size[1], rtol=1e-5)
     assert np.all(covered == 1)
+
+
+def test_grow_tubes_hang_below_each_shelf(bay):
+    """Both racks have three close, equally spaced runs projecting below each deck."""
+    _, _, lamps = bay
+    for group in range(12):
+        tier = group % 6
+        deck = .235 + (tier + 1) * .5 - (.045 if tier == 5 else .1245)
+        row = np.array([light["center"] for light in lamps if light["group"] == group])
+        for x in np.unique(row[:, 0]):
+            bank = row[row[:, 0] == x]
+            np.testing.assert_allclose(np.sort(abs(bank[:, 1])), [.53, .65, .77])
+            np.testing.assert_allclose(deck - bank[:, 2], .046)
+            shoulder, = (light for light in lamps if light["group"] == group
+                         and light["center"][0] == x and "shoulder_span" in light)
+            np.testing.assert_allclose(shoulder["center"], bank.mean(axis=0))
+            assert np.isclose(shoulder["shoulder_span"], .30)
 
 
 def test_light_clearance_and_ceiling_returns(bay):

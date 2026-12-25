@@ -309,6 +309,19 @@ void AFarmMode::PositionObserver(const FFarmFrame& Frame)
         Aim = FVector(615, -56, 157);
         Fov = 69;
     }
+    // Repeatable free-camera checks for the underside and grazing lens brightness.
+    else if (View == TEXT("uplook"))
+    {
+        Eye = FVector(476, 1, 107);
+        Aim = FVector(676, -3, 229);
+        Fov = 78;
+    }
+    else if (View == TEXT("tubes"))
+    {
+        Eye = FVector(599, 13, 127);
+        Aim = FVector(700, -53, 159);
+        Fov = 58;
+    }
     else if (View == TEXT("wind"))
     {
         Eye = FVector(636, -24, 117.5);

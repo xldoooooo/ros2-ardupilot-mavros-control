@@ -113,6 +113,7 @@ function Invoke-Viewer([string]$Stage, [string[]]$Flags) {
 if ($Materials) {
     $Flags = @('-run=pythonscript', '-AllowCommandletRendering', "-script=$Project\Content\Python\farm_material.py")
     if ($Options -contains '-AircraftMaterials') { $Flags += '-AircraftMaterials' }
+    if ($Options -contains '-FixtureMaterials') { $Flags += '-FixtureMaterials' }
     Invoke-Viewer 'materials' $Flags
 }
 if ($Capture -or $Game) {

@@ -163,6 +163,7 @@ def build(name):
             put(custom(-180, "return Shade.r;", 1, Shade=node("VertexColor", -1100, -200)), "AMBIENT_OCCLUSION")
             put(custom(160, (SHADERS / "Light.ush").read_text(), Albedo=atlas, Detail=relief, Kind=kind,
                        Coord=uv(0, 60), V=node("CameraVectorWS", -1180, 230),
+                       Circuit=uv(1, 60), BayLoss=scalar("BayLoss", 1, 760),
                        RayLamp=scalar("RayLamp", 1, 445), CardLamp=scalar("CardLamp", 1, 610),
                        Drive=scalar("Drive", 0, 110), Spectrum=node("VectorParameter", -1280, 275,
                            parameter_name="Spectrum", default_value=ue.LinearColor(1, .925, .98, 1))), "EMISSIVE_COLOR")
@@ -180,5 +181,7 @@ def build(name):
 models = ("Farm", "Plant", "Berry", "Glass", "Shutter", "Optics")
 if "-AircraftMaterials" in ue.SystemLibrary.get_command_line():
     models = ("Optics",)
+elif "-FixtureMaterials" in ue.SystemLibrary.get_command_line():
+    models = ("Farm",)
 for model in models:
     build(model)
