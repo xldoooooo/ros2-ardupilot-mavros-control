@@ -5,8 +5,11 @@
 #include "FarmMode.h"
 #include "SFarmMenu.h"
 #include "Camera/CameraActor.h"
+#include "Components/StaticMeshComponent.h"
 #include "Engine/GameViewportClient.h"
+#include "Engine/TextureRenderTarget2D.h"
 #include "Engine/World.h"
+#include "ImageUtils.h"
 #include "GameFramework/PlayerController.h"
 #include "InputKeyEventArgs.h"
 #include "UnrealClient.h"
@@ -36,6 +39,57 @@ bool OptionIs(const TCHAR* Name, float Value)
 }
 }
 
+// Capture unadorned catalogue stills from the same live model used by Slate.
+void FFarmTour::Photograph(FFarmExplore& S)
+{
+    using A = EFarmAction;
+    struct FPose { const TCHAR* Label; float Yaw, Pitch, Distance; };
+    const FPose Views[] = {
+        {TEXT("card"),28,26,130}, {TEXT("nose"),11,9,68}, {TEXT("side"),90,3,103},
+        {TEXT("rear"),176,-14,65}, {TEXT("base"),0,-85,146}, {TEXT("top"),0,85,146},
+        {TEXT("guard"),33,15,147}, {TEXT("ports"),165,30,73}, {TEXT("aft"),148,37,132},
+        {TEXT("motor"),28,18,59}, {TEXT("motorSide"),29,-14,59},
+        {TEXT("boom"),62,27,129}, {TEXT("hero"),37,32,130}
+    };
+    const int32 Span = UE_ARRAY_COUNT(Views) + 3;
+    const int32 Index = Stage / Span, Step = Stage % Span;
+    if (Index == 3)
+    {
+        UE_LOG(LogFarm, Display, TEXT("ExploreCheck passed, photographed 3 aircraft"));
+        return S.Farm.Stop(true);
+    }
+    if (Step == 0) S.Act(A::Tab,int32(EFarmPage::Aircraft));
+    else if (Step == 1)
+    {
+        S.Act(A::Card,Index);
+        if (!S.Model.Image()) return S.Farm.Stop(false);
+    }
+    else if (Step == Span - 1)
+    {
+        const auto Name = FString::Printf(TEXT("inspect%s.png"), S.Aircraft().Id);
+        FScreenshotRequest::RequestScreenshot(S.Farm.Output / Name, true, false);
+    }
+    if (Step >= 2 && Step < Span-1)
+    {
+        FImage Still;
+        auto* Target = Cast<UTextureRenderTarget2D>(S.Model.Image()->GetResourceObject());
+        if (!Target || !FImageUtils::GetRenderTargetImage(Target,Still)) return S.Farm.Stop(false);
+        for (FColor& Pixel : Still.AsBGRA8()) Pixel.A = 255;
+        const auto Name = FString::Printf(TEXT("quad%s-%s.png"),S.Aircraft().Id,Views[Step-2].Label);
+        if (!FImageUtils::SaveImageByExtension(*(S.Farm.Output / Name),Still,-1)) return S.Farm.Stop(false);
+    }
+    if (Step > 0 && Step < Span-2)
+    {
+        const auto& View = Views[Step-1];
+        S.Model.Azimuth = View.Yaw;
+        S.Model.Elevation = View.Pitch;
+        S.Model.Distance = View.Distance;
+        S.Model.Rotate(0,0);
+    }
+    ++Stage;
+    Wait = 0;
+}
+
 void FFarmTour::Tick(FFarmExplore& S)
 {
     using A = EFarmAction;
@@ -44,6 +98,11 @@ void FFarmTour::Tick(FFarmExplore& S)
     auto& Farm = S.Farm;
     if (S.Page == P::Loading || FScreenshotRequest::IsScreenshotRequested()) return;
     if (++Wait < 6 || S.SincePage < .27f) return;
+    if (FParse::Param(FCommandLine::Get(),TEXT("HangarCheck")))
+    {
+        if (S.Page == P::Inspect && S.Model.Pending()) return;
+        return Photograph(S);
+    }
     auto Shot = [&](const TCHAR* Name)
     {
         FScreenshotRequest::RequestScreenshot(Farm.Output / (FString(Name) + TEXT(".png")), true, false);
@@ -190,7 +249,7 @@ void FFarmTour::Tick(FFarmExplore& S)
     case 66: Ok = Click(A::Back) && S.Model.Image(); break;
     case 67: Ok = Click(A::ResetSpin) && !S.Model.bAuto && S.Model.Azimuth == 32; break;
     case 68: Ok = Click(A::Back) && !S.Model.Image() && Farm.Step == Held; break;
-    case 69: Ok = Click(A::Card); break;
+    case 69: Ok = Click(A::Tab,int32(P::Modes)); break;
     case 70: Shot(TEXT("modes")); break;
     // Locked entries can only show a description. They must preserve selection.
     case 71: Ok = Click(A::Info,2); break;
@@ -200,12 +259,14 @@ void FFarmTour::Tick(FFarmExplore& S)
     case 75: Shot(TEXT("sitl")); break;
     case 76: Ok = Click(A::Back) && S.Page == P::Modes && S.Selected[2] == 1; break;
     case 77: Ok = Click(A::Tab,int32(P::Scenes)); break;
-    case 78: case 83: Ok = Click(A::Info,1); break;
+    case 78: Ok = Click(A::Info,1); break;
     case 79: case 81: case 84: case 86: case 91: case 94: case 96:
         Ok = S.Page == P::Details && Click(A::Back); break;
-    case 80: case 85: case 95: Ok = Click(A::Info,2); break;
+    case 80: case 95: Ok = Click(A::Info,2); break;
     case 82: Ok = Click(A::Tab,int32(P::Aircraft)); break;
-    case 87: Ok = Click(A::Tab,int32(P::Settings)) && S.Selected[0] == 0 && S.Selected[1] == 0; break;
+    case 83: Ok = Click(A::Info,3); break;
+    case 85: Ok = Click(A::Info,4); break;
+    case 87: Ok = Click(A::Tab,int32(P::Settings)) && S.Selected[0] == 0 && Farm.AirframeId == S.Aircraft().Id; break;
     case 88: Ok = Click(A::Category,4); break;
     case 89: Shot(TEXT("extensions")); break;
     case 90: Ok = Click(A::Info,0); break;
@@ -256,6 +317,45 @@ void FFarmTour::Tick(FFarmExplore& S)
         break;
     }
     case 114: Ok = S.Page == P::World && Farm.Step > Held; Shot(TEXT("restored")); break;
+    case 115:
+        if (Farm.Step < 146 && !S.bEnded) return;
+        Held = Farm.Step;
+        S.Key(EKeys::SpaceBar);
+        S.SetCamera(EFarmCamera::Free);
+        S.bHUD = false;
+        break;
+    case 116: case 125: case 134: S.Back(); break;
+    case 117: case 126: case 135: Ok = Click(A::Home); break;
+    case 118: case 127: case 136: Ok = Click(A::Tab,int32(P::Aircraft)); break;
+    case 119: Ok = Click(A::Card,2); break;
+    case 128: Ok = Click(A::Card,0); break;
+    case 137: Ok = Click(A::Card,1); break;
+    case 120: case 129: case 138: Ok = S.Model.Image() && Click(A::Back); break;
+    case 121: case 130: case 139: Ok = Click(A::Tab,int32(P::Home)); break;
+    case 122: case 131: case 140: Ok = Click(A::Continue); break;
+    // Refit on the held source state, then compare all three at one camera pose.
+    case 123: case 132: case 141:
+    {
+        const bool Twin = Stage == 123;
+        const auto& Frame = Farm.Replay[Held];
+        Ok = Farm.Step == Held && S.bPaused && S.Page == P::World &&
+             Farm.AirframeId == (Twin ? TEXT("04") : Stage == 132 ? TEXT("01") : TEXT("03")) &&
+             Farm.Body.Num() == (Twin ? 7 : 6) && Farm.Body.Contains(TEXT("gimbal2")) == Twin;
+        for (const auto& Part : Farm.Body)
+        {
+            if (!Part.Key.StartsWith(TEXT("gimbal"))) continue;
+            const auto Pivot = Frame.Position + Frame.Rotation.RotateVector(Farm.Pivots[Part.Key]);
+            Ok &= Part.Value->GetComponentLocation().Equals(Pivot,.001) &&
+                  Part.Value->GetComponentQuat().Equals(Frame.Rotation * Frame.Gimbal,1.e-5);
+        }
+        S.Eye = Frame.Position + Frame.Rotation.RotateVector(FVector(64,30,33));
+        S.Look = (Frame.Position + FVector(0,0,3) - S.Eye).Rotation();
+        S.MessageTime = 0;
+        break;
+    }
+    case 124: case 133: case 142: Shot(*(FString(TEXT("world")) + Farm.AirframeId)); break;
+    case 143: S.Key(EKeys::SpaceBar); break;
+    case 144: Ok = !S.bPaused && Farm.Step > Held; break;
     default:
         UE_LOG(LogFarm, Display, TEXT("ExploreCheck passed, final source index=%d"), Farm.Step);
         return Farm.Stop(true);

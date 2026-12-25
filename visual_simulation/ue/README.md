@@ -17,6 +17,16 @@
 | 场景菜单 | Esc 打开或关闭。进入菜单时自动冻结回放，关闭时保持此前的暂停选择 |
 | 菜单操作 | 单击或 Tab、方向键和 Enter。左右箭头或滚轮调数值，右键或 Esc 返回 |
 
+在“飞行器”选卡片即选中该机型并打开三维预览。首次启动交互版默认 03，可用 `Explore.cmd -Airframe=01` 或 `-Airframe=04` 预选。换机时按 Esc 返回主菜单，选择机型，再回主页点“继续体验”，保留回放帧和暂停状态。“选择仿真模式”会从头开始。
+
+| 型号 | 外观与视角 |
+| --- | --- |
+| 01 | 原样板的侧置单云台、原护框、数传和电池接头。原回放命令默认使用此机型 |
+| 03 | [ODIN1](https://www.manifoldtech.cn/products/odin1/) 前窗、顶置单云台、直斜撑和弯折护框、封闭电池尾盖、充电座、圆形开关及两根无线网卡天线 |
+| 04 | 以 03 为基础，增加对称朝外的第二云台，移除两根外露天线 |
+
+03、04 是按实拍估计安装尺寸的外观模型。两个云台在各自的转轴上跟随回放的俯仰和滚转补偿。机型选择不改变碰撞体、动力学、下视及原云台科研相机的外参或路数。04 的第二个云台没有独立图像输出。
+
 “巡检原画”沿用 Service 的照明、探针限制和原生比例。“均衡”和“流畅”降低内部分辨率及直接光采样密度。Lumen 硬件光追开关只影响 Lumen，植物灯继续使用 MegaLights。图形质量、显示与性能、镜头效果可分别调整。“显示帧率与帧时间”可在关闭 HUD 时保留右上角读数。P95 表示最近至多 90 个场景帧中 95% 的耗时不超过该值，统计排除加载和菜单。
 
 应用显示模式或分辨率变更时有 15 秒确认时间。按 Esc、点“还原”或倒计时结束都会退回之前的显示设置，其他改动仍在草稿中。无边框全屏跟随桌面。确认应用后写入 `StrawberrySim/Saved/Explore.json`。显示异常时运行 `Explore.cmd -ExploreDefaults`，进入设置后应用默认值。
@@ -31,7 +41,7 @@
 
 ## 从六米样板开始
 
-在 Ubuntu 仓库根目录使用[项目仿真环境](../README.md)。[prepare.sh](prepare.sh) 安装 SciPy、EmbreeX，编译原植株求解器，导出渲染资产。样板只生成富阳 x=4～10 m 双侧六层及一架飞机，厂房端门移至截面外。仍使用整厂的器官编号、坐标原点和回放文件。外部资产来源及尺寸见[扫描材质清单](scans/README.md)。
+在 Ubuntu 仓库根目录使用[项目仿真环境](../README.md)。[prepare.sh](prepare.sh) 安装 SciPy、EmbreeX，编译原植株求解器，导出渲染资产。样板生成富阳 x=4～10 m 双侧六层与三套可替换机体，厂房端门移至截面外。仍使用整厂的器官编号、坐标原点和回放文件。外部资产来源及尺寸见[扫描材质清单](scans/README.md)。
 
 ```bash
 p=.venv/bin/python
@@ -40,6 +50,8 @@ out="$PWD/visual_simulation/local/ue-runs"
 samples="$PWD/agent/codex/task8-hz-de258a5/Task8/samples"
 bash visual_simulation/ue/prepare.sh "$data" sample
 ```
+
+已有样板只需更新机体时运行 `$p -m visual_simulation.ue.export --airframes --output "$data"`，只写 `fuyang/aircraft/{03,04}/`。01 仍由原样板的 `sample/scene.json` 和 `sample/geometry.bin` 提供。
 
 样板完成后运行 `bash visual_simulation/ue/prepare.sh "$data" full`，生成两地的 `detail/`、科研原生网格、静态遮蔽和两档隔离实验计划。只需原生数据可单独运行 `$p -m visual_simulation.ue.export --farm fuyang --output "$data"`。旧版数据缺少灯具表和距离分级，需要重新生成。引擎、私人实拍和回放资料包均不入库。`demo` 和 `flight` 各包含一对 JSONL、BIN，均为富阳。没有资料包时用[实时状态流](bridge.md)从求解器产生两地演示。
 
@@ -57,6 +69,8 @@ run_farm_hz --run "build-$id" --data "$data" --build
 # 交互版带图形菜单，同时保留 PlaySample.cmd。验收走独立包自己的 data 和 samples。
 run_farm_hz --run "explore-$id" --package Win64 -- -Sample -Explore
 run_farm_hz --run "tour-$id" --game "explore-$id" -- -Explore -ExploreCheck -NoScreenMessages -ForceRes
+# 仅在三维机库拍摄各机体的相同角度，无需加载厂房。
+run_farm_hz --run "hangar-$id" --game "explore-$id" -- -Explore -ExploreCheck -HangarCheck -NoScreenMessages -ForceRes
 # 以下为原回放包和基准测试。
 run_farm_hz --run "sample-$id" --package Win64 -- -Sample
 run_farm_hz --run "check-$id" --game "sample-$id" --measure -- -Sample -Farm=fuyang \
@@ -67,7 +81,7 @@ run_farm_hz --run "bay-$id" --capture -- -Sample "${light[@]}" -Warmup=50 \
 run_farm_hz --run "lights-$id" --capture -- -Sample "${light[@]}" -LightTest -View=lights -Warmup=58
 ```
 
-[hz.py](hz.py) 固定经 enp5s0 直连并核对主机密钥和两端地址。同步工程和数据前按本机、远端、上次共同 SHA-256 判断变更。保存本机的 `StrawberrySim/Saved` 同步记录，双端冲突先人工合并。远端独有文件会保留。修改 [Shader](StrawberrySim/Plugins/Strawberry/Shaders) 或 [材质图](StrawberrySim/Content/Python/farm_material.py) 后，单独执行 `run_farm_hz --run "mat-$id" --materials` 生成并回收五个材质。已保存的 uasset 可以直接使用。
+[hz.py](hz.py) 固定经 enp5s0 直连并核对主机密钥和两端地址。同步工程和数据前按本机、远端、上次共同 SHA-256 判断变更。保存本机的 `StrawberrySim/Saved` 同步记录，双端冲突先人工合并。远端独有文件会保留。修改 [Shader](StrawberrySim/Plugins/Strawberry/Shaders) 或 [材质图](StrawberrySim/Content/Python/farm_material.py) 后，单独执行 `run_farm_hz --run "mat-$id" --materials` 生成并回收六个材质。只更新新机型光学材质可在命令末尾加 `-- -AircraftMaterials`。已保存的 uasset 可以直接使用。
 
 [run.ps1](StrawberrySim/Source/run.ps1) 增量编译 Editor，在真实 DX12 设备上离屏渲染。核对 `render.rc`、`render.log` 中的适配器和 LogFarm、`options.txt`、`frames.csv` 以及原图。连接中断后可用 `run_farm_hz --get --run "bay-$id"` 取回已完成轮次。上传全厂数据后重跑下列命令。
 
@@ -171,12 +185,12 @@ bash tests/run.sh --tests tests/visual_simulation
 
 ## 改动位置
 
-- 交互层在 [FarmExplore.cpp](StrawberrySim/Plugins/Strawberry/Source/Strawberry/Private/FarmExplore.cpp)。`Cards` 分开登记场景、飞行器、模式和扩展功能，首版只装载富阳样板自带的四旋翼。新增内容时登记名称、预览、可用性及观察镜头，并在加载端接入相应数据。菜单绘制、命中与键盘操作分别查 `FarmMenuPaint.cpp` 和 `SFarmMenu.cpp`，画质选项查 `FarmSettings.cpp`。卡片底图为 UE 渲染原帧的 JPEG，字体为 Noto Sans CJK SC 的常规及粗体子集，见 [OFL](StrawberrySim/Content/Explore/OFL.txt)。新增中文时同步补齐两套字形。
+- 交互层在 [FarmExplore.cpp](StrawberrySim/Plugins/Strawberry/Source/Strawberry/Private/FarmExplore.cpp)。`Cards` 分开登记场景、飞行器、模式和扩展功能，选定机型由机库和样板共用。新增内容时登记名称、预览、可用性及观察镜头，并在加载端接入相应数据。菜单绘制、命中与键盘操作分别查 `FarmMenuPaint.cpp` 和 `SFarmMenu.cpp`，画质选项查 `FarmSettings.cpp`。卡片底图为 UE 渲染原帧的 JPEG，字体为 Noto Sans CJK SC 的常规及粗体子集，见 [OFL](StrawberrySim/Content/Explore/OFL.txt)。新增中文时同步补齐两套字形。
 - 扩展注册使用 `FFarmCard`。以 `Id` 区分资源，`Image` 关联 `SFarmMenu::Construct` 加载的预览，`Camera` 指定模式的首个观察机位。尚未接入的条目设为 `Available=false` 并提供 `Description`，点击只触发 `Info`，返回保留原页面、焦点和选择。设置中的工具登记在 `Cards(EFarmPage::Settings)`，当前只展示说明。后续要启用新内容，还需在 `FFarmExplore::Act` 接入工具动作或在 `Start/Load` 接入对应的场景、机体与状态源。
-- [FarmTurntable.cpp](StrawberrySim/Plugins/Strawberry/Source/Strawberry/Private/FarmTurntable.cpp) 在独立灯组下按需捕捉机体。几何读取在 `FarmGeometry.cpp`，只按偏移取样板的机体、云台及四组静止桨叶。机库和回放没有共用的姿态或相机。
+- [FarmTurntable.cpp](StrawberrySim/Plugins/Strawberry/Source/Strawberry/Private/FarmTurntable.cpp) 在独立灯组下按需捕捉机体。几何读取在 `FarmGeometry.cpp`，按偏移读取机身、云台和四组桨叶，完整校验后再换装。`M_Optics` 区分光学玻璃和透明桨叶，只有机库使用 `Studio.ush` 描述的棚灯反射。机库和回放没有共用的姿态或相机。
 - `FarmTour.cpp` 在显式 `-Explore -ExploreCheck -RenderOffscreen -FarmOutput=...` 下通过 Slate 点击、拖动、滚轮和 UE 控制器事件复验机库、灯光、回放、设置及预留入口，另存测试配置。成功标志为日志中的 `ExploreCheck passed` 和退出码 0。该检查不接管桌面，显示切换仅验证确认和还原逻辑。窗口模式、系统 DPI 及物理键鼠延迟需在桌面验证。普通自动化、科研相机和状态流无需传入 `-Explore`。
 - [export.py](export.py) 导出原生网格和印刷层。[presentation.py](presentation.py) 按根部将植株分块，在 [botany.py](botany.py) 调整株型、叶片与花序，在 [fruit.py](fruit.py) 调整萼片与籽窝。三档都保留 UV1、关节和扭转臂。
-- [industrial.py](industrial.py) 统一构建灯具与矩形光源的尺寸和朝向。[bounce.py](bounce.py) 生成分组反射系数。[airframe.py](airframe.py) 在原机体枢轴上增加装配细节。[surface.py](surface.py) 生成颜色、高度、粗糙度和透光图集。
+- [industrial.py](industrial.py) 统一构建灯具与矩形光源的尺寸和朝向。[bounce.py](bounce.py) 生成分组反射系数。[airframe.py](airframe.py) 保留 01 并提供共用装配方法。[airframe03.py](airframe03.py) 生成 03 和 04，局部坐标为前、左、上，部件用毫米建模后以米导出。[surface.py](surface.py) 生成颜色、高度、粗糙度和透光图集。
 - [C++ 插件](StrawberrySim/Plugins/Strawberry/Source/Strawberry/Private) 中 FarmGeometry 加载数据，FarmMesh 构建共享网格和分级，FarmLighting 管理灯组，FarmState 处理姿态、相位与风，FarmOptics 独立投影和异步读回。FarmMode 驱动回放，FarmTiming 记录游戏线程、渲染线程和 GPU 阶段。
 - [bridge.py](bridge.py) 和 [Qt 适配器](../workbench/unreal.py) 仅传状态。[sensor.py](sensor.py) 管理本机图像回传。隔离 SITL 使用显式 `video.backend: ue`，旧计划的默认后端不变。
 

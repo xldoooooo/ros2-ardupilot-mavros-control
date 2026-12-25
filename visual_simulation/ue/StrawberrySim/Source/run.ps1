@@ -111,7 +111,9 @@ function Invoke-Viewer([string]$Stage, [string[]]$Flags) {
     if ($Code) {exit $Code}
 }
 if ($Materials) {
-    Invoke-Viewer 'materials' @('-run=pythonscript', '-AllowCommandletRendering', "-script=$Project\Content\Python\farm_material.py")
+    $Flags = @('-run=pythonscript', '-AllowCommandletRendering', "-script=$Project\Content\Python\farm_material.py")
+    if ($Options -contains '-AircraftMaterials') { $Flags += '-AircraftMaterials' }
+    Invoke-Viewer 'materials' $Flags
 }
 if ($Capture -or $Game) {
     $Data = "$Runs\data"
@@ -169,6 +171,13 @@ if ($Package) {
             Copy-Item "$Project\Source\Sample.cmd" "$Root\Show.cmd"
             Copy-Item "$Project\Source\PlaySample.cmd" $Root
             if ($Options -contains '-Explore') {
+                foreach ($Model in '03','04') {
+                    $Target = "$Farm\aircraft\$Model"
+                    New-Item -ItemType Directory -Path $Target -Force | Out-Null
+                    foreach ($FileName in 'scene.json','geometry.bin') {
+                        Copy-Item "$Source\aircraft\$Model\$FileName" $Target
+                    }
+                }
                 Copy-Item "$Project\Source\Explore.cmd" $Root
                 Copy-Item "$Project\Content\Explore\OFL.txt" "$Root\Explore-Fonts.txt"
             }

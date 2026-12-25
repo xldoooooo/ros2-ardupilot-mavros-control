@@ -91,6 +91,8 @@ def export(farm, output, *, detail=False, sample=False):
     aircraft = Rig(checked_asset(world, "aircraft"))
     directory = Path(output) / farm
     directory.mkdir(parents=True, exist_ok=True)
+    if sample and farm == "fuyang":
+        export_airframes(output, aircraft)
     parts, meshes = [], []
 
     def add(part, texture, body=False, first=0):
@@ -153,11 +155,16 @@ def _native_lamps(parts, meshes):
 
 def _geometry(directory, hall, crop, parts, meshes, fixtures=None):
     """Store independent indexed prototypes in the loader's little-endian format."""
-    directory.mkdir(parents=True, exist_ok=True)
     manifest = {"organ_count": len(hall.organs), "half_width": crop["aisle_width_m"] / 2,
                 "pitch": crop["pitch_m"], "first_lip": crop["first_lip_m"], "meshes": [], "parts": parts}
     if fixtures is not None:
         manifest["fixtures"] = fixtures
+    return _write_geometry(directory, manifest, meshes)
+
+
+def _write_geometry(directory, manifest, meshes):
+    """Store the same mesh and index format for rooms and standalone aircraft."""
+    directory.mkdir(parents=True, exist_ok=True)
     with (directory / "geometry.bin").open("wb") as stream:
         for vertices, indices in meshes:
             manifest["meshes"].append({"offset": stream.tell(), "vertices": len(vertices), "indices": len(indices)})
@@ -168,11 +175,37 @@ def _geometry(directory, hall, crop, parts, meshes, fixtures=None):
     return path
 
 
+def export_airframes(output, aircraft=None):
+    """Export 03 and 04 without rebuilding the accepted room or its original 01."""
+    from .airframe03 import components
+
+    if aircraft is None:
+        from ..scene import load_scene
+
+        aircraft = Rig(checked_asset(load_scene("strawberry_fuyang")["world"], "aircraft"))
+    folder = Path(output) / "fuyang" / "aircraft"
+    for model in ("03", "04"):
+        parts, meshes = [], []
+        for name, (pivot, mesh) in components(aircraft, model).items():
+            parts.append({"name": name, "center": (pivot / 1000).tolist(), "mesh": len(meshes),
+                          "body": True, "texture": "aircraft.jpg", "begin": 0, "count": 0})
+            meshes.append(mesh)
+        _write_geometry(folder / model, {"model": model, "meshes": [], "parts": parts}, meshes)
+    return folder
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--farm", choices=("fuyang", "jiande"), default="fuyang")
     scope = parser.add_mutually_exclusive_group()
     scope.add_argument("--detail", action="store_true", help="另生成展示档三档植株、精细机体与真实灯具")
     scope.add_argument("--sample", action="store_true", help="仅生成富阳 x=4~10m 展示样板")
+    scope.add_argument("--airframes", action="store_true", help="仅生成样板 03/04 机体，保留 01 和原厂房数据")
     parser.add_argument("--output", required=True, type=Path, help="资产根目录，下级目录按场地命名")
-    print(export(**vars(parser.parse_args())))
+    args = vars(parser.parse_args())
+    if args.pop("airframes"):
+        if args["farm"] != "fuyang":
+            parser.error("独立机体仅用于富阳样板")
+        print(export_airframes(args["output"]))
+    else:
+        print(export(**args))

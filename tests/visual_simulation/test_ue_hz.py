@@ -25,6 +25,14 @@ def test_explore_previews_and_fonts_are_scoped_to_the_menu(tmp_path):
 
 
 def test_only_generated_data_is_synced(tmp_path):
+    for model in ("01", "03", "04", "other"):
+        folder = tmp_path / "fuyang" / "aircraft" / model
+        folder.mkdir(parents=True)
+        for item in ("geometry.bin", "scene.json", "private.jpg"):
+            (folder / item).write_bytes(b"fixture")
+    assert set(hz.files_at(tmp_path, ("fuyang",))) == {
+        f"fuyang/aircraft/{model}/{item}" for model in ("03", "04") for item in ("geometry.bin", "scene.json")
+    }
     farm = tmp_path / "jiande"
     (farm / "detail").mkdir(parents=True)
     for name in ("geometry.bin", "detail/scene.json", "hall-relief.png", "private.jpg", "bake.json"):

@@ -40,11 +40,13 @@ const TArray<FFarmCard>& FFarmExplore::Cards(EFarmPage Collection)
          TEXT("建德的厂房布局和巡检路线需要单独接入。\n预览使用富阳样板占位。")}
     };
     static const TArray<FFarmCard> Aircraft = {
-        {TEXT("quad"), TEXT("巡检四旋翼"), TEXT("全包围护框"), TEXT("craft"), true},
+        {TEXT("01"), TEXT("01   原型机"), TEXT("侧置单云台   /   外置电池接头"), TEXT("quad01"), true},
+        {TEXT("03"), TEXT("03   巡检机"), TEXT("ODIN1   /   顶置单云台"), TEXT("quad03"), true},
+        {TEXT("04"), TEXT("04   双云台巡检机"), TEXT("ODIN1   /   对称双云台"), TEXT("quad04"), true},
         {TEXT("models"), TEXT("更多机型"), TEXT("即将开放"), TEXT("reverse"), false, EFarmCamera::Free,
-         TEXT("其他机型需配套机体几何、旋翼枢轴和状态定义。\n当前可查看巡检四旋翼的三维模型。")},
+         TEXT("现有 01、03 和 04 共用巡检回放。\n其他机型需接入几何、旋翼枢轴和状态定义。")},
         {TEXT("payload"), TEXT("载荷与传感器"), TEXT("即将开放"), TEXT("inspect"), false, EFarmCamera::Free,
-         TEXT("预留挂载与标定配置。当前使用下视与云台双相机。\n在机库中观察模型不会改变相机内参。")}
+         TEXT("当前科研接口保留下视与云台两路相机。\n04 增加外观和云台运动，不改变图像输出。")}
     };
     static const TArray<FFarmCard> Modes = {
         {TEXT("free"), TEXT("自由探索"), TEXT("独立控制观察相机"), TEXT("row"), true},
@@ -90,6 +92,13 @@ void FFarmExplore::Open()
     Farm.AddTickPrerequisiteActor(Controller);
     SettingsPath = FPaths::ProjectSavedDir() / TEXT("Explore.json");
     const TCHAR* Cmd = FCommandLine::Get();
+    FString Requested;
+    if (FParse::Value(Cmd,TEXT("Airframe="),Requested))
+    {
+        const int32 Index = Cards(EFarmPage::Aircraft).IndexOfByPredicate(
+            [&](const FFarmCard& Entry) { return Entry.Available && Entry.Id == Requested; });
+        if (Index != INDEX_NONE) Selected[1] = Index;
+    }
     if (FParse::Param(Cmd, TEXT("ExploreCheck")) && FParse::Param(Cmd, TEXT("RenderOffscreen")) &&
         FParse::Value(Cmd, TEXT("FarmOutput="), Farm.Output))
     {
@@ -192,7 +201,7 @@ void FFarmExplore::Act(EFarmAction Action, int32 Index, int32 Direction)
     {
         FString Folder = FPaths::ProjectDir() / TEXT("../data");
         FParse::Value(FarmArguments(), TEXT("FarmData="), Folder);
-        if (!Model.Open(*Farm.GetWorld(), FPaths::ConvertRelativePathToFull(Folder) / TEXT("fuyang")))
+        if (!Model.Open(*Farm.GetWorld(), FPaths::ConvertRelativePathToFull(Folder) / TEXT("fuyang"), Aircraft().Id))
             return Notice(TEXT("三维预览不可用，请检查样板文件"));
         return Show(P::Inspect);
     }
@@ -216,12 +225,21 @@ void FFarmExplore::Act(EFarmAction Action, int32 Index, int32 Direction)
         if (Slot < 0 || Slot >= 3 || !Choices.IsValidIndex(Index) || !Choices[Index].Available) return;
         Selected[Slot] = Index;
         if (Page == P::Modes) return Start();
+        if (Page == P::Aircraft) return Act(A::Inspect);
         return Show(P::Modes);
     }
     case A::Start: return Start();
     case A::Continue:
         if (!bLoaded) return;
-        if (!bPlaying) Farm.ResetViewHistory();
+        if (!bPlaying)
+        {
+            if (Farm.AirframeId != Aircraft().Id)
+            {
+                if (!FitAircraft()) return;
+                ApplyPose();
+            }
+            Farm.ResetViewHistory();
+        }
         bPlaying = true;
         return Show(P::World);
     case A::Camera:
@@ -310,8 +328,21 @@ void FFarmExplore::CommitSettings()
     Notice(Applied.Write(SettingsPath) ? TEXT("设置已应用并保存") : TEXT("已应用，配置文件写入失败"));
 }
 
+// Replace the exterior at the held pose. No seek, new state sample or lens change.
+bool FFarmExplore::FitAircraft()
+{
+    if (Farm.AirframeId == Aircraft().Id) return true;
+    if (!Farm.SelectAirframe(Aircraft().Id))
+    {
+        Notice(TEXT("无法载入机型，请检查模型文件或选择其他机型"));
+        return false;
+    }
+    return true;
+}
+
 void FFarmExplore::Start()
 {
+    if (bLoaded && !FitAircraft()) return;
     bPlaying = true;
     Camera = Cards(EFarmPage::Modes)[Selected[2]].Camera;
     UE_LOG(LogFarm, Display, TEXT("Explore scene=%s aircraft=%s mode=%s"),
@@ -338,6 +369,10 @@ void FFarmExplore::Load()
         for (int32 I = 0; I <= FFarmLighting::Roof; ++I) InitialLight.Add(Level(I));
         bLoaded = true;
         Configure();
+        // A partial data copy can still use the 01 embedded in the room.
+        // Complete the normal camera and warmup sequence before showing it.
+        bFallback = !FitAircraft();
+        if (bFallback) Selected[1] = 0;
         Restart();
         SetCamera(Camera);
         Farm.GetWorld()->GetGameViewport()->bDisableWorldRendering = false;
@@ -349,7 +384,8 @@ void FFarmExplore::Load()
         return;
     }
     Show(EFarmPage::World);
-    Notice(TEXT("Esc  打开菜单        F1  状态信息        F2  切换镜头"));
+    Notice(bFallback ? TEXT("机体文件不可用，已恢复 01。可返回机库重新选择。") :
+                       TEXT("Esc  打开菜单        F1  状态信息        F2  切换镜头"));
 }
 
 void FFarmExplore::Configure()

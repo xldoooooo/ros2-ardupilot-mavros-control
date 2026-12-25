@@ -52,6 +52,9 @@ private:
     void SettleMotion();
     TOptional<int32> SavedBuildBudget;
     bool Import(const FString& Folder);
+    bool SelectAirframe(const FString& Model);
+    FString AircraftFolder;
+    FString AirframeId = TEXT("01");
     bool OpenReplay(const FString& Stem);
     bool Apply(const FFarmFrame& Frame, TArrayView<const uint8> Records);
     void Shutter(const FFarmFrame& Frame);

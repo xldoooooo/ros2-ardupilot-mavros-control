@@ -3,21 +3,23 @@
 #include "FarmTurntable.h"
 #include "Components/RectLightComponent.h"
 #include "Components/SceneCaptureComponent2D.h"
+#include "Components/StaticMeshComponent.h"
 #include "Engine/TextureRenderTarget2D.h"
 #include "Engine/World.h"
 #include "GameFramework/Actor.h"
+#include "Materials/Material.h"
 
 namespace
 {
 const FVector StandCenter(0, 5000, 200); // Outside the sample; no light reaches the bay.
 }
 
-bool FFarmTurntable::Open(UWorld& World, const FString& Folder)
+bool FFarmTurntable::Open(UWorld& World, const FString& Folder, const FString& Model)
 {
     auto* Actor = World.SpawnActor<AActor>();
     if (!Actor) return false;
     Stand = Actor;
-    if (!LoadModel(*Actor, Folder, StandCenter))
+    if (!LoadModel(*Actor, Folder, Model, StandCenter))
     {
         Close();
         return false;
@@ -35,10 +37,12 @@ bool FFarmTurntable::Open(UWorld& World, const FString& Folder)
         Lamp->SetCastShadows(false);
         Lamp->RegisterComponent();
     };
-    Source({94,-73,106}, 1700, {1,.93f,.85f});
-    Source({28,95,48}, 920, {.78f,.88f,1});
-    Source({-99,-18,52}, 1800, {.72f,.83f,1});
-    Source({8,-10,-107}, 310, {.88f,.90f,1});
+    Source({118,-65,90}, 940, {1,.93f,.85f});
+    Source({-25,105,47}, 435, {.78f,.88f,1});
+    Source({-117,-61,32}, 880, {.72f,.83f,1});
+    Source({8,-10,-107}, 175, {.88f,.90f,1});
+    // A low strip light is reflected by the vertical sensor windows.
+    Source({117,-108,-55}, 43, {.82f,.91f,1});
 
     Capture = NewObject<USceneCaptureComponent2D>(Actor);
     Capture->bCaptureEveryFrame = false;
@@ -52,6 +56,7 @@ bool FFarmTurntable::Open(UWorld& World, const FString& Folder)
     Capture->FOVAngle = 42;
     Capture->MaxViewDistanceOverride = 300;
     Capture->SetShowFlagSettings({
+        {TEXT("Translucency"),true}, {TEXT("SeparateTranslucency"),true},
         {TEXT("MotionBlur"),false}, {TEXT("DepthOfField"),false}, {TEXT("TemporalAA"),false},
         {TEXT("Fog"),false}, {TEXT("Bloom"),false}, {TEXT("SkyAtmosphere"),false}
     });
@@ -87,6 +92,7 @@ void FFarmTurntable::Close()
     if (Stand.IsValid()) Stand->Destroy();
     Stand.Reset();
     Capture = nullptr;
+    Backdrop = nullptr;
 }
 
 void FFarmTurntable::Reset()
@@ -107,8 +113,23 @@ void FFarmTurntable::Update(float Delta)
         Dirty = FMath::Max(Dirty,1);
     }
     if (!Dirty) return;
+    // Keep the last redraw pending while first-use shaders or PSOs compile.
+    // Otherwise a missing translucent section can persist until the next drag.
+    if (Dirty == 1 && !bAuto)
+    {
+        TInlineComponentArray<UStaticMeshComponent*> Parts(Stand.Get());
+        for (const auto* Part : Parts)
+        {
+            if (Part->IsPSOPrecaching()) return;
+#if WITH_EDITOR
+            for (auto* Material : Part->GetMaterials())
+                if (Material && Material->GetMaterial()->IsCompiling()) return;
+#endif
+        }
+    }
     --Dirty;
     const FVector Ray = FRotator(Elevation, Azimuth, 0).Vector();
+    Backdrop->SetWorldLocationAndRotation(StandCenter - Ray * 66, Ray.Rotation());
     Capture->SetWorldLocationAndRotation(StandCenter + Ray * Distance, (-Ray).Rotation());
     Capture->CaptureScene();
 }

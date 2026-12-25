@@ -1,0 +1,11 @@
+// The isolated turntable has no sky or reflection capture. Sample a softbox
+// environment along the reflected ray there only. In the factory use UE lighting.
+[branch] if (dot(Origin, Origin) == 0) return float3(0,0,0);
+float3 r = normalize(PointCm - Origin + 120 * reflect(-V,N));
+float fresnel = .04 + .96 * pow(1 - saturate(dot(N,V)),5);
+float sky = 52 + 165 * smoothstep(-.65,.85,r.z);
+float rim = 1 - smoothstep(.018,.052,abs(r.z + .16 * r.y - .69));
+float top = (1 - smoothstep(.12,.32,abs(r.x + .64))) * smoothstep(.05,.73,r.z);
+float strip = 1 - smoothstep(.009,.045,abs(r.y - .27 * r.z + .39));
+float key = strip * smoothstep(.36,.73,r.x);
+return fresnel * ((sky + top*540 + key*1280) * float3(.81,.90,1) + rim * 3200);

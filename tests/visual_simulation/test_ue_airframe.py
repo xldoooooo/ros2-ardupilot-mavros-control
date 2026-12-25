@@ -1,5 +1,7 @@
 """Verify the UE aircraft shell, calibrated lens centres and swept blade UVs."""
 
+import json
+
 import numpy as np
 import pytest
 
@@ -9,6 +11,7 @@ from visual_simulation.factory.rig import Rig
 from visual_simulation.factory.textures import crop_palette
 from visual_simulation.scene import load_scene
 from visual_simulation.ue.airframe import BLADE, EXPOSURE, GLASS, aircraft_meshes
+from visual_simulation.ue.export import export_airframes
 
 
 @pytest.fixture(scope="module")
@@ -70,6 +73,67 @@ def test_gimbal_clears_fixed_faces_during_levelling(aircraft):
     t = np.clip(-np.sum(edge * tri, axis=2) / np.sum(edge**2, axis=2), 0, 1)
     distance = np.linalg.norm(tri + t[..., None] * edge, axis=2).min(axis=1)
     assert np.all(np.where(inside, height, distance) > radius)
+
+
+@pytest.mark.parametrize("model", ["03", "04"])
+def test_interchangeable_airframes(aircraft, tmp_path, model):
+    """Read the actual UE buffers and compare every motor against 01."""
+    _, rig, original = aircraft
+    root = export_airframes(tmp_path, rig) / model
+    scene = json.loads((root / "scene.json").read_text())
+    assert scene["model"] == model
+    assert not (tmp_path / "fuyang/sample").exists()
+    parts = {p["name"]: p for p in scene["parts"] if p["body"]}
+    assert set(parts) == set(original) | ({"gimbal2"} if model == "04" else set())
+    pivots = {p.name: p.center for p in rig.parts}
+    with (root / "geometry.bin").open("rb") as stream:
+        for name, part in parts.items():
+            mesh = scene["meshes"][part["mesh"]]
+            assert stream.tell() == mesh["offset"]
+            v = np.fromfile(stream, "<f4", mesh["vertices"] * 14).reshape(-1, 14)
+            faces = np.fromfile(stream, "<u4", mesh["indices"]).reshape(-1, 3)
+            assert np.isfinite(v).all() and faces.max() < len(v)
+            np.testing.assert_allclose(np.linalg.norm(v[:, 3:6], axis=1), 1, atol=1e-6)
+            a, b, c = v[faces, :3].transpose(1, 0, 2)
+            assert np.all((np.cross(b-a, c-a) * v[faces, 3:6].mean(axis=1)).sum(axis=1) > 0)
+            assert not np.ptp((8 * v[faces, 6:8]).astype(int), axis=1).any()
+            if name.startswith("rotor"):
+                np.testing.assert_allclose(part["center"], pivots[name])
+                np.testing.assert_array_equal(v[:, :6], original[name][0][:, :6])
+                np.testing.assert_array_equal(v[:, 8:], original[name][0][:, 8:])
+                np.testing.assert_array_equal(faces.ravel(), original[name][1].ravel())
+            elif name.startswith("gimbal"):
+                side = -1 if name == "gimbal" else 1
+                np.testing.assert_allclose(part["center"], [.008, side * .031, .102])
+                # Both optical axes should point horizontally outwards at rest.
+                lens = v[v[:, 13] == GLASS]
+                assert (lens[:, 4] * side > 0).all()
+                np.testing.assert_allclose(lens[:, 2].mean(), 0, atol=1e-6)
+            else:
+                # Front glass is planar and segmented, with no exposed lead or
+                # dangling connector at the rear. Only 03 carries the two whips.
+                glass = v[(v[:, 13] == GLASS) & np.isclose(v[:, 0], .08424)]
+                np.testing.assert_allclose(np.ptp(glass[:, 1:3], axis=0), [.09715, .0594], atol=1e-6)
+                assert (glass[:, 3] == 1).all()
+                np.testing.assert_allclose(glass[abs(glass[:, 2] - .058) < 1e-7, 1],
+                                           [-.03, .0043, .03435], atol=1e-6)
+                # The motor band reflects grey but uses a black coating,
+                # independently of the silver shaft nut and red clamps.
+                for key, center in pivots.items():
+                    if not key.startswith("rotor"):
+                        continue
+                    radius = np.linalg.norm(v[:, :2] - center[:2], axis=1)
+                    band = v[np.isclose(radius, .02) & np.isclose(v[:, 2], .0086)]
+                    assert len(band) and np.all(band[:, 13] == 0)
+                    cells = (8 * band[:, 6:8]).astype(int) @ [1, 8]
+                    assert (cells == list(crop_palette()).index("camera")).all()
+                    np.testing.assert_allclose(band[:, 5], 0)
+                tips = v[(v[:, 0] < -.175) & (v[:, 0] > -.19) & (abs(v[:, 1]) < .01)]
+                if model == "03":
+                    assert tips[:, 1].min() < 0 < tips[:, 1].max() and tips[:, 2].min() > 0
+                else:
+                    assert not len(tips)
+        assert not stream.read(1)
 
 
 def test_shutter_uv_matches_blade_edges(aircraft):

@@ -185,7 +185,9 @@ class _Parts(Mesh):
                 # The front camera barrel fills the central bore. Leave both sides open so
                 # the iris is visible through the glass instead of a flat panel behind it.
                 grid = _grid(len(u), len(v)).reshape(-1, 6)
-                pitch = PITCH.get(tile, 96)
+                # A radial cut cannot wrap across two atlas cells. Fit the full
+                # face when the new down-camera deck exceeds one weave repeat.
+                pitch = max(PITCH.get(tile, 96), size[a], size[b])
                 uv = 0.5 + np.dstack(np.meshgrid(u, v, indexing="ij")) / pitch
                 self.add(xyz, normal @ axes, uv, tile, np.delete(grid, len(grid) // 2, axis=0), kind=kind)
                 corner = np.arctan2(core[b], core[a])

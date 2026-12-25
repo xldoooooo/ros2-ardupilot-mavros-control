@@ -144,7 +144,8 @@ bool AFarmMode::Apply(const FFarmFrame& Frame, TArrayView<const uint8> Records)
             if (Id < 0 || Id > 3) return false;
             Local = FQuat(FVector::UpVector, -Frame.Phase[Id]);
         }
-        if (Pair.Key == TEXT("gimbal")) Local = Frame.Gimbal;
+        // Both exterior yokes stabilise in body axes. The research lens is independent.
+        if (Pair.Key == TEXT("gimbal") || Pair.Key == TEXT("gimbal2")) Local = Frame.Gimbal;
         Pair.Value->SetWorldLocationAndRotation(Target + Frame.Rotation.RotateVector(Pivots[Pair.Key]),
                                                 Frame.Rotation * Local);
     }

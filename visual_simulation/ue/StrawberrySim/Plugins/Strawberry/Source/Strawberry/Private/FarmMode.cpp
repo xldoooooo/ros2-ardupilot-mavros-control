@@ -358,6 +358,13 @@ void AFarmMode::InitializeScene()
     if (FParse::Param(Cmd, TEXT("TraceLOD"))) LodTrace = FSceneViewExtensions::NewExtension<FFarmLodTrace>();
     if (!Player || (Farm != TEXT("fuyang") && Farm != TEXT("jiande")) || !Import(Folder / Farm))
         return Stop(false);
+    AircraftFolder = Folder / Farm;
+    FString Model;
+    if (!Explore && FParse::Value(Cmd,TEXT("Airframe="),Model) && !SelectAirframe(Model))
+    {
+        UE_LOG(LogFarm, Error, TEXT("Airframe %s unavailable for this sample"), *Model);
+        return Stop(false);
+    }
 #if WITH_EDITOR
     // Regenerated materials may still have a default grey shader on the first shot.
     if (GShaderCompilingManager) GShaderCompilingManager->FinishAllCompilation();

@@ -1,5 +1,6 @@
 """Build the farm's UE material graphs from tracked HLSL and physical maps.
-Only the diffuser emits. All other surfaces rely on the scene's lighting.
+Only the diffuser emits in the room. The detached catalogue capture uses
+a separate reflection environment for its transparent optical surfaces.
 """
 
 from pathlib import Path
@@ -21,14 +22,14 @@ def build(name):
     else:
         material = tools.create_asset("M_" + name, "/Game/Farm", ue.Material, ue.MaterialFactoryNew())
     moving = name in ("Plant", "Berry")
-    material.set_editor_property("two_sided", name != "Glass")
-    material.set_editor_property("tangent_space_normal", name in ("Glass", "Shutter"))
+    material.set_editor_property("two_sided", name not in ("Glass", "Optics"))
+    material.set_editor_property("tangent_space_normal", name in ("Glass", "Optics", "Shutter"))
     material.set_editor_property("dithered_lod_transition", moving)
     if name == "Plant":
         material.set_editor_property("shading_model", ue.MaterialShadingModel.MSM_TWO_SIDED_FOLIAGE)
     elif name == "Berry":
         material.set_editor_property("shading_model", ue.MaterialShadingModel.MSM_SUBSURFACE)
-    elif name in ("Glass", "Shutter"):
+    elif name in ("Glass", "Optics", "Shutter"):
         material.set_editor_property("blend_mode", ue.BlendMode.BLEND_TRANSLUCENT)
         material.set_editor_property("translucency_lighting_mode", ue.TranslucencyLightingMode.TLM_SURFACE_PER_PIXEL_LIGHTING)
 
@@ -75,6 +76,20 @@ def build(name):
         put(custom(-300, "return .18 + .48 * pow(1 - saturate(dot(N,V)), 4);", 1,
                    N=node("PixelNormalWS", -1260, -300), V=node("CameraVectorWS", -1260, -165)), "OPACITY")
         put(scalar("Specular", .18, -10), "SPECULAR")
+    elif name == "Optics":
+        # Zero for a coated sensor window, one for a smoked resin propeller.
+        resin = scalar("Resin", 0, -960)
+        normal = node("PixelNormalWS", -1260, -300)
+        view = node("CameraVectorWS", -1260, -165)
+        put(custom(-700, "return lerp(float3(.011,.018,.027),float3(.16,.167,.176),P);", P=resin), "BASE_COLOR")
+        put(scalar("Gloss", .07, -550), "ROUGHNESS")
+        put(custom(-300, "return lerp(.23,.34,P) + .45 * pow(1 - saturate(dot(N,V)), 4);", 1,
+                   P=resin, N=normal, V=view), "OPACITY")
+        put(scalar("Specular", .55, -10), "SPECULAR")
+        put(custom(300, (SHADERS / "Studio.ush").read_text(), N=normal, V=view,
+                   PointCm=node("WorldPosition", -1580, 180),
+                   Origin=node("VectorParameter", -1280, 360, parameter_name="StudioOrigin",
+                               default_value=ue.LinearColor(0, 0, 0, 1))), "EMISSIVE_COLOR")
     elif name == "Shutter":
         put(atlas, "BASE_COLOR")
         put(custom(-800, "return Relief.g;", 1, Relief=relief), "ROUGHNESS")
@@ -162,5 +177,8 @@ def build(name):
         raise RuntimeError(path)
 
 
-for model in ("Farm", "Plant", "Berry", "Glass", "Shutter"):
+models = ("Farm", "Plant", "Berry", "Glass", "Shutter", "Optics")
+if "-AircraftMaterials" in ue.SystemLibrary.get_command_line():
+    models = ("Optics",)
+for model in models:
     build(model)

@@ -65,11 +65,12 @@ public:
     void SetLevel(int32 Index, float Value);
     int32 ConfirmSeconds() const;
     const FFarmCard& Info() const;
+    const FFarmCard& Aircraft() const { return Cards(EFarmPage::Aircraft)[Selected[1]]; }
     FFarmTurntable Model;
 
     EFarmPage Page = EFarmPage::Home;
     EFarmCamera Camera = EFarmCamera::Free;
-    int32 Selected[3] = {}; // Scene, aircraft and mode are separate selections.
+    int32 Selected[3] = {0, 1, 0}; // Free exploration with 03. CLI playback stays on 01.
     int32 Category = 0;
     FFarmSettings Applied, Draft;
     bool bPlaying = false, bPaused = false, bEnded = false, bHUD = false;
@@ -90,13 +91,14 @@ private:
     double ConfirmUntil = 0;
     FString SettingsPath;
     TArray<float> InitialLight;
-    bool bLoaded = false, bHoldVelocity = false;
+    bool bLoaded = false, bHoldVelocity = false, bFallback = false;
     int32 LoadDelay = 0;
     double Budget = 0, Angle = 0;
     FVector Eye, Velocity = FVector::ZeroVector;
     FRotator Look;
     void Show(EFarmPage To);
     void Start();
+    bool FitAircraft();
     void Load();
     void Configure();
     void CommitSettings();

@@ -45,6 +45,7 @@ SOURCE_TYPES = {".uproject", ".uplugin", ".cs", ".ini", ".cpp", ".h", ".ush", ".
                 ".uasset", ".umap"}
 # Only the generated optical layers and metric meshes produced by export.py and bake.py.
 FARM_DATA = re.compile(
+    r"fuyang/aircraft/(03|04)/(geometry\.bin|scene\.json)|"
     r"(fuyang|jiande)/(((?:sample|detail)/)?(geometry\.bin|scene\.json|bounce\.json)|static\.bin|"
     r"(aircraft|hall)\.jpg|(aircraft|hall|berries|slab)-(fine|relief)\.png|slab\.jpg|bracket\.png|(plate|tag|tape)-\d+\.png)"
 )

@@ -79,7 +79,15 @@ class FFarmPainter
     // Use a clip instead of stretching or baking a crop for each aspect ratio.
     void Photo(FArea R, const TCHAR* Name, float Brightness = 1, float Zoom = 1)
     {
-        const FSlateBrush* Brush = Menu.Brushes.Find(FName(Name));
+        FName Key(Name);
+        // Wide shots with a visible aircraft must follow the selected model,
+        // even before the room loads. Keep the original two stills for 01.
+        if (Key == TEXT("inspect") || Key == TEXT("craft"))
+        {
+            const FName Shot(*(FString(TEXT("flight")) + S.Aircraft().Id));
+            if (Menu.Brushes.Contains(Shot)) Key = Shot;
+        }
+        const FSlateBrush* Brush = Menu.Brushes.Find(Key);
         if (!Brush) return Box(R, Panel);
         const float W = FMath::Max(R.W, R.H * 16.f / 9) * Zoom;
         const float H = W * 9 / 16;
@@ -285,7 +293,7 @@ void FFarmPainter::Home()
     Label(219,372,TEXT("场景    /    01"),19,White,true,.5f);
     Label(149,705,TEXT("富阳 · 六米样板段"),53,White,true);
     Label(150,770,Resume ? FString::Printf(TEXT("%s     /     %.2f s"), S.CameraName(S.Camera), S.SourceTime()) :
-          TEXT("六层立体栽培     /     巡检四旋翼"),24,Silver);
+          FString(TEXT("六层立体栽培     /     ")) + S.Aircraft().Label,24,Silver);
     Box({100,837,1112,95},Hot ? Berry : Ink(0x252D35));
     Icon(150,873,6);
     Label(201,883,Resume ? TEXT("继续体验") : TEXT("快速开始"),31,White,true);
@@ -303,7 +311,7 @@ void FFarmPainter::Home()
         Label(1756,Y+255,Value,20,Active ? White : Silver,false,1);
         Arrow(1783,Y+256);
     };
-    Tile(323,TEXT("craft"),2,TEXT("飞行器"),S.Cards(P::Aircraft)[S.Selected[1]].Label);
+    Tile(323,S.Aircraft().Image,2,TEXT("飞行器"),S.Aircraft().Label);
     Tile(637,TEXT("truss"),3,TEXT("仿真模式"),S.Cards(P::Modes)[S.Selected[2]].Label);
 }
 
@@ -315,19 +323,49 @@ void FFarmPainter::Catalog()
     const int32 Slot = int32(S.Page)-int32(P::Scenes);
     const auto& Cards = S.Cards(S.Page);
     const int32 Selected = S.Selected[Slot];
-    int32 Units = Cards.Num();
-    for (const auto& Card : Cards) Units += int32(Card.Available);
+    // Keep the three actual models at the same scale. Their extension
+    // entries use the strip below the photographs.
+    int32 Units = 0, Count = 0;
+    for (const auto& Card : Cards)
+        if (!Air || Card.Available)
+        {
+            ++Count;
+            Units += Card.Available ? 2 : 1;
+        }
     Label(100,272,Scene ? TEXT("选择场景") : Air ? TEXT("选择飞行器") : TEXT("选择仿真模式"),36,White,true);
     Label(1820,277,Scene ? TEXT("场景库") : Air ? TEXT("机库") : TEXT("仿真模式"),21,Silver,false,1);
     float X = 100;
+    float Extra = 100;
     Box({100,822,1720,2},Hair);
     for (int32 I = 0; I < Cards.Num(); ++I)
     {
         const auto& Card = Cards[I];
         const bool On = I == Selected;
         const bool Can = Card.Available;
-        const float W = (1720.f - 16 * (Cards.Num()-1)) * (Can ? 2 : 1) /
-                        Units;
+        if (Air && !Can)
+        {
+            const bool Hot = Hit({Extra,750,382,54},A::Info,I);
+            Box({Extra,750,382,54}, Hot ? Hover : Panel);
+            Icon(Extra+20,764,7,Silver);
+            Label(Extra+62,776,Card.Label,21,Hot ? White : Silver,true);
+            Label(Extra+357,776,Hot ? TEXT("查看说明") : Card.Subtitle,18,Hot ? White : Dim,false,1);
+            Extra += 398;
+            continue;
+        }
+        const float W = (1720.f - 16 * (Count-1)) * (Can ? 2 : 1) / Units;
+        if (Air)
+        {
+            const bool Hot = Hit({X,323,W,411},A::Card,I,On);
+            Photo({X,323,W,316},Card.Image,.86f+.14f*Emphasis,1+.032f*Emphasis);
+            Fade({X,323,W,316},Ink(0x3A4C5E,.25f),Ink(0x111922,.04f));
+            Box({X,639,W,95},On ? Berry : Hot ? Hover : Panel);
+            Label(X+27,665,Card.Label,28,White,true);
+            Label(X+27,705,Card.Subtitle,20,On ? White : Silver);
+            if (On) Icon(X+W-56,673,8);
+            else Arrow(X+W-45,687);
+            X += W+16;
+            continue;
+        }
         const FArea R{X,323,W,480};
         const bool Hot = Hit(R,Can ? A::Card : A::Info,I,On);
         Photo({X,323,W,393},Card.Image,Can ? 1.f : .24f+.2f*Emphasis,1 + .02f * (1-Ease)+.024f*Emphasis);
@@ -353,7 +391,7 @@ void FFarmPainter::Catalog()
     }
     Label(100,870,Cards[Selected].Label,31,White,true);
     const TCHAR* Info = Scene ? TEXT("浙江 · 富阳      /      6 m 样板通道      /      双侧六层      /      13 路照明") :
-                        Air ? TEXT("模型外廓约 595 × 595 × 215 mm      /      下视相机      /      云台相机") :
+                        Air ? TEXT("选择机型可旋转查看。继续体验时将保留当前回放进度。") :
                         Selected == 0 ? TEXT("用键鼠穿行于两侧种植架间。暂停回放后仍可自由移动。") :
                                         TEXT("沿记录路线巡检，镜头自动追随飞行器。结束后可继续探索。");
     Label(100,920,Info,22,Silver);
@@ -625,25 +663,29 @@ void FFarmPainter::Inspect()
         FSlateDrawElement::MakeBox(Out,++Layer,Rect(View),Brush,ESlateDrawEffect::IgnoreTextureAlpha,White);
     Fade(View,Ink(0x263039,.28f),Ink(0x10161D,.05f));
     Box({100,301,1120,2},Hot ? Berry : Hair);
-    Label(128,338,TEXT("QUAD    /    01"),18,Silver,true,0,120);
+    Label(128,338,FString(TEXT("QUAD    /    ")) + S.Aircraft().Id,18,Silver,true,0,120);
     Label(1194,338,FString::Printf(TEXT("方位  %.0f°     俯仰  %.0f°"), S.Model.Azimuth, S.Model.Elevation),19,Silver,false,1);
     Button({126,878,216,57},S.Model.bAuto ? TEXT("停止旋转") : TEXT("自动旋转"),A::AutoSpin,0,false,true);
     Button({355,878,152,57},TEXT("复位"),A::ResetSpin);
     Label(1194,914,FString::Printf(TEXT("%.2f m"),S.Model.Distance/100),22,Silver,true,1);
     Box({1244,301,576,660},Panel);
-    Label(1282,373,TEXT("巡检四旋翼"),35,White,true);
-    Label(1282,436,TEXT("全包围护框    /    三叶旋翼"),23,Silver);
+    const FString Model = S.Aircraft().Id;
+    Label(1282,373,S.Aircraft().Label,35,White,true);
+    Label(1282,436,S.Aircraft().Subtitle,23,Silver);
     auto Spec = [&](float Y,const TCHAR* Name,const TCHAR* Value)
     {
         Box({1282,Y-37,500,1},Hair);
         Label(1282,Y,Name,21,Dim);
         Label(1782,Y,Value,22,White,true,1);
     };
-    Spec(537,TEXT("模型外廓"),TEXT("595 × 595 × 215 mm"));
-    Spec(622,TEXT("电机轴距"),TEXT("453 mm"));
-    Spec(707,TEXT("下视相机"),TEXT("1920 × 1200"));
-    Spec(792,TEXT("云台相机"),TEXT("1920 × 1080"));
-    Button({1282,865,500,66},TEXT("返回机库"),A::Back,0,true);
+    Spec(528,TEXT("模型外廓"),Model == TEXT("01") ? TEXT("595 × 595 × 215 mm") : TEXT("595 × 595 × 236 mm"));
+    Spec(598,TEXT("电机轴距"),TEXT("453 mm"));
+    Spec(668,TEXT("下视相机"),TEXT("1920 × 1200"));
+    Spec(738,TEXT("云台相机"),TEXT("1920 × 1080"));
+    Spec(808,TEXT("机体配置"),Model == TEXT("04") ? TEXT("双云台    /    无外露天线") :
+         Model == TEXT("03") ? TEXT("单云台    /    外露双天线") : TEXT("单云台    /    独立数传"));
+    Button({1282,865,206,66},TEXT("返回机库"),A::Back);
+    Button({1500,865,282,66},TEXT("选择仿真模式"),A::Tab,int32(P::Modes),true);
 }
 
 void FFarmPainter::Details()
