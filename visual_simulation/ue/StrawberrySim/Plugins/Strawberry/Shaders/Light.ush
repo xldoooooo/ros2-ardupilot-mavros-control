@@ -1,0 +1,29 @@
+// Integrate an approximate strip contribution between the individual fixtures.
+// Nearby movable lights add specular lobes and cast shadows.
+float3 P = PointCm * 0.01;
+float3 N = normalize(PixelN);
+float3 V = normalize(ViewDir);
+float slot = round(Kind.y);
+bool leaf = slot == 3, berry = slot == 4;
+float ledHeight = frac((P.z - Lip + .13) / Pitch) * Pitch - .13;
+float nearRail = abs(P.y) - Aisle;
+float dz = max(.025, Pitch - .15 - ledHeight);
+float3 L = normalize(float3(.04, sign(P.y) * (.09 - nearRail), dz));
+float strip = saturate((abs(P.y) - .23) / .26) * saturate((3.28 - P.z) * 6);
+float direct = strip * saturate(1 - abs(nearRail - .14) * 1.45) / (1 + 6 * dz * dz);
+float3 bounce = lerp(float3(.39,.44,.51), float3(.32,.34,.26),
+                     saturate(nearRail * 2 + .15));
+float3 radiance = bounce * (.55 + .45 * saturate(.55 + N.z));
+float occlusion = lerp(1, .63, saturate(nearRail * 2.5));
+float wrapped = saturate(.76 * dot(N,L) + .24);
+float transmission = leaf ? .58 * Relief.b : berry ? .24 * Relief.b : .032;
+radiance += float3(1.15,1.07,1.11) * direct * (wrapped + transmission * saturate(-dot(N,L)));
+if (leaf) occlusion *= .60 + .56 * smoothstep(-.06,.23,ledHeight);
+float3 indirect = Albedo * radiance * occlusion;
+float3 H = normalize(L + V);
+float sparkle = pow(saturate(dot(N,H)), berry ? 86 : 38);
+indirect += direct * sparkle * (berry ? .28 : leaf ? .046 : .036);
+if (berry) indirect += direct * Albedo * float3(.32,.08,.05) * Relief.b;
+if (slot == 1) indirect += .105 * saturate(reflect(-V,N).z);
+if (slot == 2) return Albedo * float3(3.7,3.4,3.55);
+return indirect * Shade.r;

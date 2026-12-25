@@ -190,7 +190,7 @@ class Delivery:
                     "scenario": self.scenario, "timings": self.media.timings}
 
 
-def run(root, scene, events, responses, *, fps=FPS, backend="opencv"):
+def run(root, scene, events, responses, *, fps=FPS, backend="opencv", channel=None):
     """Keep all blocking pipe, file and network operations off the physics loop."""
     cv2.setNumThreads(1)
     peer = media = None
@@ -206,6 +206,10 @@ def run(root, scene, events, responses, *, fps=FPS, backend="opencv"):
                     from ..egl import SideCamera
 
                     sensor = SideCamera(scene)
+                elif backend == "ue":
+                    from ..ue.sensor import SideCamera
+
+                    sensor = SideCamera(scene, channel)
                 media = Storage(root, root.name + "-" + str(time.time_ns()), scene["world"], sensor, fps)
                 if peer is None:
                     peer = LocalPeer(root, scene)

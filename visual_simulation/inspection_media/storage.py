@@ -76,11 +76,16 @@ class Storage:
         started = time.perf_counter()
         if hasattr(self.sensor, "factory"):
             self.sensor.factory.inputs = sample.pop("drive", [])
-        image, visible = self.sensor.render(sample["pose"], sample.get("t", 0.0))
-        rendered = time.perf_counter()
-        ok, jpeg = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, 92])
-        if not ok:
-            raise RuntimeError("云台 JPEG 编码失败")
+        if hasattr(self.sensor, "expose"):
+            # UE returns a JPEG. The video and photo must retain exactly these bytes.
+            jpeg, visible = self.sensor.expose(sample["frame"], sample["pose"], sample["t"])
+            rendered = time.perf_counter()
+        else:
+            image, visible = self.sensor.render(sample["pose"], sample.get("t", 0.0))
+            rendered = time.perf_counter()
+            ok, jpeg = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, 92])
+            if not ok:
+                raise RuntimeError("云台 JPEG 编码失败")
         if self.start is None:
             self.start = sample["source_s"]
         pts = round((sample["source_s"] - self.start) * 1000)

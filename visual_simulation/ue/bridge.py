@@ -1,0 +1,129 @@
+"""One-way loopback state feed for the Unreal observer, without a Qt or ROS runtime.
+Each message is self-contained so a display cursor can move in either direction.
+"""
+
+import argparse
+import json
+import math
+import socket
+import struct
+import time
+from itertools import chain
+from pathlib import Path
+
+import numpy as np
+
+from ..factory import checked_asset
+from ..factory.rig import Motion, Rig
+from ..scene import load_scene
+
+# Same 20-byte rows as the offline bin files. Keep the ENU displacement and twist in SI units.
+ORGAN = np.dtype([("id", "<u4"), ("delta", "<f4", 4)])
+SITES = ("fuyang", "jiande")  # Different GLBs and global organ indices.
+PORT = 18785  # IPv4 loopback only, never a flight command port.
+
+
+def _packet(site, header, payload, sensor):
+    """Replace file offsets with inline data. TCP readers must handle partial reads."""
+    if site not in SITES or header.get("scene", site) != site:
+        raise ValueError("场景与植株绑定不一致")
+    if len(payload) != header["count"] * ORGAN.itemsize:
+        raise ValueError("植株状态数据不完整")
+    header = dict(header, scene=site, offset_bytes=0)
+    if sensor is not None:
+        header["sensor"] = sensor
+    data = json.dumps(header, allow_nan=False, separators=(",", ":")).encode()
+    return struct.pack("<I", len(data)) + data + payload
+
+
+def state_packet(site, frame, row, motion, *, sensor=None):
+    """Pair the drive pose with its exact physics state, never with a newer observer pose."""
+    table = motion.pack()
+    active = np.flatnonzero(table.any(axis=1))
+    changes = np.empty(len(active), dtype=ORGAN)
+    changes["id"], changes["delta"] = active, table[active]
+    header = dict(frame=frame, t=row["t"], pose=row["pose"], count=len(active), **motion.diagnostics())
+    if row.get("outputs") is not None:
+        header["outputs"] = row["outputs"]
+    return _packet(site, header, changes.tobytes(), sensor)
+
+
+def replay_packets(path, site, *, sensor=None):
+    """Read an indexed sample pair incrementally. The original unlabelled set is Fuyang."""
+    with path.open(encoding="utf-8") as lines, path.with_suffix(".bin").open("rb") as data:
+        for line in lines:
+            row = json.loads(line)
+            if row.get("scene", "fuyang") != site:
+                raise ValueError("不能跨场景使用器官编号，无场景字段的资料包仅适用于富阳")
+            offset, count = row["offset_bytes"], row["count"]
+            if count < 0 or offset < 0 or offset % ORGAN.itemsize:
+                raise ValueError("无效植株状态索引")
+            data.seek(offset)
+            yield row["t"], _packet(site, row, data.read(count * ORGAN.itemsize), sensor)
+
+
+def drive_packets(world, rows):
+    """Run every input in sequence, including pre-roll and invalidation of missing samples."""
+    site = world["crop"]["site"]
+    motion = Motion(world, Rig(checked_asset(world, "hall"), world.get("origin", [0, 0, 0])))
+    for index, row in enumerate(rows):
+        motion.advance(row)
+        if row.get("valid", True) and row.get("pose") is not None:
+            yield row["t"], state_packet(site, index, row, motion)
+
+
+def serve(packets, port, speed):
+    """Pace a single display from the first recorded time. Backpressure never skips physics."""
+    packets = iter(packets)
+    first = next(packets, None)
+    if first is None:
+        raise ValueError("没有可播放的状态")
+    with socket.create_server(("127.0.0.1", port), backlog=1) as server:
+        print(f"等候 UE 连接 127.0.0.1:{server.getsockname()[1]}", flush=True)
+        connection, _ = server.accept()
+        with connection:
+            connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            started = time.monotonic()
+            for count, (t, packet) in enumerate(chain((first,), packets), 1):
+                delay = (t - first[0]) / speed - (time.monotonic() - started)
+                if delay > 0:
+                    time.sleep(delay)
+                connection.sendall(packet)
+            print(f"已发送 {count} 帧状态")
+
+
+def main():
+    """Play a packaged sample, an existing local recording, or the synthetic 11 s demo."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--scene", choices=SITES, default="fuyang")
+    parser.add_argument("--port", type=int, default=PORT)
+    parser.add_argument("--speed", type=float, default=1.0)
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--replay", type=Path, help="离线 .jsonl 样本及同名 .bin")
+    source.add_argument("--record", type=Path, help="已有工作台记录目录，按 drive 流复算")
+    args = parser.parse_args()
+    if not 0 < args.port <= 65535 or not math.isfinite(args.speed) or args.speed <= 0:
+        parser.error("需要有效 TCP 端口和正的播放倍速")
+    try:
+        if args.replay:
+            packets = replay_packets(args.replay, args.scene)
+        elif args.record:
+            from ..recording import Recording
+
+            record = Recording(args.record)
+            world = load_scene(record.manifest["scene"])["world"]
+            if world["crop"]["site"] != args.scene:
+                parser.error("记录场景与 --scene 不符")
+            packets = drive_packets(world, record.streams.get("drive") or record.streams[record.pose_stream])
+        else:
+            from ..factory.evaluate import demonstration
+
+            world = load_scene("strawberry_" + args.scene)["world"]
+            packets = drive_packets(world, (demonstration(world, i / 60) for i in range(661)))
+        serve(packets, args.port, args.speed)
+    except (OSError, KeyError, ValueError, RuntimeError) as exc:
+        parser.error(f"状态发送失败  {exc}")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,141 @@
+"""Export the two metric factory rigs and optical layers for Unreal.
+
+Keep the original 14-float Rig vertex format and ENU winding. The viewer
+alone converts to centimetres and switches handedness.
+"""
+
+import argparse
+import json
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+from ..factory import checked_asset
+from ..factory.rig import Part, Rig, brackets
+from ..ground import Ground
+from ..inspection_media.gimbal import _face, _plate
+from .detail import fruit_meshes
+from .surface import refine
+
+# Slots 0..4 are the existing GLB surfaces. UV1 is reserved for plant joints.
+SLAB, PRINT = 5, 6
+UV = ((0, 0), (1, 0), (1, 1), (0, 1))  # TL, TR, BR, BL in the source image.
+
+
+def _quad_mesh(faces, surface):
+    """Build flat faces with declared outward normals without mirroring their prints."""
+    vertices = np.zeros((4 * len(faces), 14), dtype="<f4")
+    indices = []
+    center = np.mean([xyz for xyz, _ in faces], axis=(0, 1))
+    for i, (xyz, normal) in enumerate(faces):
+        start = 4 * i
+        quad = vertices[start:start + 4]
+        quad[:, :3] = xyz - center
+        quad[:, 3:6] = normal
+        quad[:, 6:8] = UV
+        quad[:, 13] = surface
+        order = np.array([0, 1, 2, 0, 2, 3])
+        if np.dot(np.cross(xyz[1] - xyz[0], xyz[2] - xyz[0]), normal) < 0:
+            order = order[::-1]
+        indices.extend(order + start)
+    return center, (vertices, np.array(indices, dtype="<u4"))
+
+
+def _layers(ground, directory):
+    """Recreate the physical layers from the same sources as the EGL cameras."""
+    scene = ground.scene
+    world = scene["world"]
+
+    def floor(xy, z):
+        return np.column_stack((xy, np.full(4, z))), (0, 0, 1)
+
+    def paint(name, bgr):
+        path = directory / f"{name}.png"
+        if not cv2.imwrite(str(path), bgr):
+            raise OSError(f"无法写入贴图 {path}")
+        return path.name
+
+    background = scene["background"]
+    xmin, ymin, xmax, ymax = background["bounds"]
+    xy = [[xmin, ymax], [xmax, ymax], [xmax, ymin], [xmin, ymin]]
+    (directory / "slab.jpg").write_bytes(Path(background["texture"]).read_bytes())
+    # Lower the slab by a sheet thickness to keep prints exactly on the calibrated plane.
+    yield "slab", "slab.jpg", [floor(xy, ground.z - 0.0003)], SLAB
+    for n, (band, color) in enumerate(ground.tape):
+        name = f"tape-{n}"
+        faces = [floor(band[[i, i + 1, -i - 2, -i - 1]], ground.z) for i in range(len(band) // 2 - 1)]
+        yield name, paint(name, np.full((2, 2, 3), color, "u1")), faces, PRINT
+    for tag, (marker, paper, z) in zip(scene["tags"], ground.papers, strict=True):
+        name = f"tag-{tag['id']}"
+        yield name, paint(name, marker), [floor(paper, z)], PRINT
+    for target in world["targets"]:
+        name = f"plate-{target['id']}"
+        xyz = _face(np.array(target["center"], float), target["size"], 1, -1)
+        yield name, paint(name, _plate(target["id"])), [(xyz, (0, -1, 0))], PRINT
+    texture = paint("bracket", np.full((2, 2, 3), (105, 94, 81), "u1"))
+    for n, (center, size) in enumerate(brackets(world)):
+        faces = [
+            (_face(np.array(center), size, axis, sign), normal * sign)
+            for axis, normal in enumerate(np.eye(3))
+            for sign in (-1, 1)
+        ]
+        yield f"bracket-{n}", texture, faces, 0
+
+
+def export(farm, output, *, detail=False):
+    """Write shared prototypes once and preserve all per-instance organ offsets."""
+    ground = Ground(f"strawberry_{farm}")
+    world = ground.scene["world"]
+    crop = world["crop"]
+    hall = Rig(checked_asset(world, "hall"), world["origin"])
+    aircraft = Rig(checked_asset(world, "aircraft"))
+    directory = Path(output) / farm
+    directory.mkdir(parents=True, exist_ok=True)
+    parts, meshes = [], []
+
+    def add(part, texture, body=False, first=0):
+        parts.append({"name": part.name, "mesh": first + part.mesh, "center": part.center.tolist(),
+                          "begin": part.begin, "count": part.count, "texture": texture, "body": body})
+
+    for role, rig in (("hall", hall), ("aircraft", aircraft)):
+        texture = f"{role}.jpg"
+        (directory / texture).write_bytes(rig.atlas)
+        refine(rig.atlas, directory, aircraft=role == "aircraft")
+        for part in rig.parts:
+            add(part, texture, role == "aircraft", len(meshes))
+        meshes.extend(rig.meshes)
+    for name, texture, faces, surface in _layers(ground, directory):
+        center, mesh = _quad_mesh(faces, surface)
+        add(Part(name, len(meshes), center, 0, 0), texture)
+        meshes.append(mesh)
+
+    path = _geometry(directory, hall, crop, parts, meshes)
+    if detail:
+        # Keep the research mesh intact and reuse the same texture and print files.
+        meshes[:len(hall.meshes)] = fruit_meshes(hall)
+        _geometry(directory / "detail", hall, crop, parts, meshes)
+    return path
+
+
+def _geometry(directory, hall, crop, parts, meshes):
+    """Store independent indexed prototypes in the loader's little-endian format."""
+    directory.mkdir(parents=True, exist_ok=True)
+    manifest = {"organ_count": len(hall.organs), "half_width": crop["aisle_width_m"] / 2,
+                "pitch": crop["pitch_m"], "first_lip": crop["first_lip_m"], "meshes": [], "parts": parts}
+    with (directory / "geometry.bin").open("wb") as stream:
+        for vertices, indices in meshes:
+            manifest["meshes"].append({"offset": stream.tell(), "vertices": len(vertices), "indices": len(indices)})
+            stream.write(vertices.astype("<f4", copy=False).tobytes())
+            stream.write(indices.astype("<u4", copy=False).tobytes())
+    path = directory / "scene.json"
+    path.write_text(json.dumps(manifest, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    return path
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--farm", choices=("fuyang", "jiande"), default="fuyang")
+    parser.add_argument("--detail", action="store_true", help="演示微距细分果体与萼片，科研和碰撞保留原始几何")
+    parser.add_argument("--output", required=True, type=Path, help="资产根目录，下级目录按场地命名")
+    print(export(**vars(parser.parse_args())))

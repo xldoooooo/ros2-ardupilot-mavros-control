@@ -1,0 +1,9 @@
+// Recover the height gradient in the actual surface plane, including mirrored UVs.
+float3 n = normalize(Parameters.TangentToWorld[2].xyz);
+float3 x = ddx(PointCm), y = ddy(PointCm);
+float3 a = cross(y, n), b = cross(n, x);
+float det = dot(x, a);
+float height = Detail.r * (Kind.y == 4 ? .07 : Kind.y == 3 ? .055 : .009);
+float3 grad = sign(det) * (ddx(height) * a + ddy(height) * b);
+float3 normal = normalize(max(abs(det),1.e-9) * n - grad);
+return mul(Parameters.TangentToWorld, normal);

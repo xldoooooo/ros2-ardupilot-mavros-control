@@ -33,6 +33,8 @@ def run_experiment(mode, scene, camera, experiment, output, seed, *, flight=None
         mode != "sitl" or scene.get("world", {}).get("model") != "factory"
     ):
         raise ValueError("EGL 传感器仅用于携带工厂模型的隔离 SITL")
+    if opts["video"]["backend"] == "ue" and (mode != "sitl" or not scene.get("world", {}).get("crop")):
+        raise ValueError("UE 传感器仅用于草莓工厂的隔离 SITL")
     if mode != "sitl" and any(opts[key] for key in ("inspection", "shared_camera", "native_planner", "disturbances")):
         raise ValueError("巡检媒体、共享采集、原生规划和事件扰动必须使用隔离 SITL")
     if opts["native_planner"] and "lidar" not in scene.get("world", {}):

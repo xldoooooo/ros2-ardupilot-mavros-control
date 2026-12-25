@@ -1,0 +1,5 @@
+// Mirror only after evaluating the original ENU lever and twist.
+int key = int(round(First + Joint.x));
+float4 motion = StateTex.Load(int3(key & 255, key >> 8, 0));
+float3 torsion = float3(Lever, Kind.x);
+return Joint.y * (motion.xyz + torsion * motion.w) * float3(100, -100, 100);

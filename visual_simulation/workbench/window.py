@@ -260,6 +260,8 @@ class WorkbenchWindow(QMainWindow):
         self.map_panel, map_box = panel()
         self.world = WorldPanel(self.map)
         self.world.warning.connect(self.warn)
+        if self.world.unreal:
+            self.world.unreal.stopped.connect(self._finish_close)
         map_box.addWidget(self.world, 1)
         self.transport = Transport()
         self.image = CameraView()
@@ -755,6 +757,8 @@ class WorkbenchWindow(QMainWindow):
             self.warn(f"无法回放实拍录像  {exc}")
             return False
         self._leave_replay()
+        if self.world.unreal:
+            self.world.unreal.stop()
         self.video = source
         self.controls()
         self.transport.set_range(source.times, [], source.times[-1])
@@ -1138,10 +1142,15 @@ class WorkbenchWindow(QMainWindow):
             return
         self.closing = True
         self.transport.pause()
+        if self.world.unreal:
+            self.world.unreal.stop()
         if self.experiment.running or self.rviz.running:
             event.ignore()
             self.rviz.stop()
             self.stop_run()
+            return
+        if self.world.unreal and self.world.unreal.running:
+            event.ignore()
             return
         self.image.shutdown()
         self.gimbal.capture.shutdown()

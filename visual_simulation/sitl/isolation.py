@@ -49,6 +49,12 @@ def local_env():
 def spawn(spec, *, control=None):
     """Pass resolved inputs to a worker in private network, IPC, mount and PID namespaces."""
     env = local_env()
+    if spec["experiment"]["video"]["backend"] == "ue":
+        # Only forward local file paths, never the desktop/SSH observer port.
+        for key in ("VISUAL_SIM_UE", "VISUAL_SIM_UE_DATA"):
+            if not os.environ.get(key):
+                raise ValueError(f"UE 传感器需要指定本机路径 {key}")
+            env[key] = str(Path(os.environ[key]).expanduser().resolve(strict=True))
     base = Path(os.environ.get("ARDUPILOT_ROOT", ROOT.parent / "ardupilot")).expanduser().resolve()
     if not (base / "build/sitl/bin/arducopter").is_file():
         raise FileNotFoundError(f"缺少本地 ArduCopter SITL，请设置 ARDUPILOT_ROOT，当前为 {base}")

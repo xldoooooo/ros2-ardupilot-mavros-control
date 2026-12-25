@@ -157,10 +157,15 @@ def load_experiment(path=None):
         raise ValueError("视觉退出注入只支持已启用巡线相机的非负秒数")
     _vector(cfg["offset"], 3)
     odin, video = cfg["odin"], cfg["video"]
-    if video["backend"] not in ("opencv", "egl"):
-        raise ValueError("video.backend 仅支持 opencv 或 egl")
-    if video["backend"] == "egl" and (not video["rectify"] or video["residual_px"] != 0):
-        raise ValueError("EGL 传感器必须显式指定 rectify: true, residual_px: 0")
+    if video["backend"] not in ("opencv", "egl", "ue"):
+        raise ValueError("video.backend 仅支持 opencv、egl 或 ue")
+    if video["backend"] in ("egl", "ue") and (not video["rectify"] or video["residual_px"] != 0):
+        raise ValueError(f"{video['backend'].upper()} 传感器必须显式指定 rectify: true, residual_px: 0")
+    if video["backend"] == "ue" and (
+        video["effects"] or cfg["fault"] in ("miss_enroute", "lost_on_stop")
+        or any(event["action"] == "hide_tags" for event in cfg["disturbances"])
+    ):
+        raise ValueError("UE 直传原始 JPEG，目前不支持额外图像效果或隐藏 Tag")
     from .camera import validate_effects
 
     validate_effects(video["effects"])

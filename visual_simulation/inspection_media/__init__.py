@@ -36,12 +36,17 @@ class Inspection:
         context = multiprocessing.get_context("spawn")
         self.events = context.Queue(maxsize=self.fps + _EVENT_RESERVE)
         self.responses, sender = context.Pipe(duplex=False)
+        backend = cfg["video"]["backend"]
+        # The child keeps its WebSocket as its only network connection.
+        channel = node.feed.renderer.gimbal_pipe(context) if backend == "ue" else None
         self.child = context.Process(
             target=run, args=(self.base, rec.manifest["scene"], self.events, sender),
-            kwargs={"fps": self.fps, "backend": cfg["video"]["backend"]},
+            kwargs={"fps": self.fps, "backend": backend, "channel": channel},
         )
         self.child.start()
         sender.close()
+        if channel:
+            channel.close()
         try:
             self.begin()
             qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)

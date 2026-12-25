@@ -4,6 +4,8 @@
 
 **[工业厂房和草莓工厂](factory/README.md)** 内置参数化叶丛、分层补光与四旋翼。先用 `.venv/bin/python -m visual_simulation.factory.dynamics --build` 构建可选的 C++17 植株求解器，再用 `.venv/bin/python -m visual_simulation workbench --scene strawberry_fuyang` 打开。三维机体视角可点「演示」和「气流」。运行无需 Blender。见[动态建模与复测](realism.md)和[二期验收](phase2-results.md)。
 
+**[UE 5.9 草莓工厂](ue/README.md)** 可独立回放富阳与建德动态场景，也可由工作台发送状态。提供 Windows DX12 渲染、双机复跑及两路科研相机核验方法。UE 为可选项，原有 Qt、EGL、OpenCV 与无显示入口继续可用。
+
 在开发机编辑平面地面、预览虚拟相机，可选已知轨迹、实飞日志或本机 ArduPilot SITL 生成记录。闭环使用项目航点策略、MAVROS、机载 PD+DOB、生产 extnav 桥和 Tag 校准服务。黑线在直线策略下只参与成像和标注，也可用于[巡线对照](line/README.md)。
 
 **[飞到第三个 Tag 和实飞回放](examples.md)**。在「场景 → 13.22 米 · 飞到第三个 Tag」选择不校准、仅首码、逐码或无注入误差对照。镜头默认去畸变，角点残差设为 0.25 px，可在「实验设置」改为 0 或切回原始镜头。用「回放 → 本机示例」查看已生成记录，或在编辑状态导入本机飞控 BIN。

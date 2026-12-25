@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import time
 from math import radians
 
@@ -56,6 +57,7 @@ class WorldPanel(QWidget):
         self.rows = {}
         self.tracks = None
         self.live_drive = None
+        self.clock = 0.
         self.dirty = self.fit = True
         self.mode = combo(["二维", "自由", "跟随", "俯视", "侧视", "下视", "云台", "机体"],
                           tip="三维下视为理想针孔预览。原始记录和镜头效果在右侧。")
@@ -83,6 +85,15 @@ class WorldPanel(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         toolbar = row(self.mode, self.cutaway, self.annotations, self.envelope, self.wind, self.demo, self.hint)
+        self.unreal = None
+        if os.getenv("VISUAL_SIM_UE") or os.getenv("VISUAL_SIM_UE_PORT"):
+            try:
+                from .unreal import UnrealPreview
+
+                self.unreal = UnrealPreview(self)
+                toolbar.addWidget(self.unreal.button)
+            except ImportError as exc:
+                QTimer.singleShot(0, lambda reason=str(exc): self.warning.emit(f"UE 观察不可用  {reason}"))
         self.map_controls = QWidget()
         self.map_controls.setLayout(self.map.toolbar)
         self.map.toolbar.setContentsMargins(0, 0, 0, 0)
@@ -108,6 +119,8 @@ class WorldPanel(QWidget):
 
     def set_scene(self, scene, camera, *, fit=True):
         self.demo.setChecked(False)
+        if self.unreal:
+            self.unreal.configure(scene.get("world", {}))
         if self.scene is None or self.scene.get("name") != scene["name"]:
             self.envelope.setChecked("lidar" in scene.get("world", {}))
         self.scene, self.camera = scene, camera
@@ -202,6 +215,8 @@ class WorldPanel(QWidget):
             return
         self.world.display(pose)
         self.world.animate(pose, t, timeline=self.samples)
+        if self.unreal:
+            self.unreal.present()
         rpm = self.world.farm.motion.plants.rpm
         self.hint.setText(f"合成演示 · {t:.1f} s · {np.mean(rpm):.0f} RPM")
 
@@ -215,6 +230,7 @@ class WorldPanel(QWidget):
             self.plan_info.show()
         else:
             self.plan_info.hide()
+        self.clock = self.map.t if t is None else t
         if self.stack.currentWidget() is self.world:
             from ..render3d import solid
 
@@ -233,9 +249,7 @@ class WorldPanel(QWidget):
                 self.tracks = self.map.tracks
                 self.world.tracks(_track(self.map.record), _track(self.map.other))
                 self._hint()
-            clock = self.map.t if self.map.record or self.map.read_only else -1
-            if t is not None:
-                clock = t
+            clock = self.clock if self.map.record or self.map.read_only or t is not None else -1
             if clock >= 0 and self.world.farm and pose is not None:
                 self.world.animate(pose, clock, record=self.map.record, timeline=self.live_drive)
                 status = self.world.farm.motion.plants
@@ -243,3 +257,5 @@ class WorldPanel(QWidget):
                 self.hint.setText(f"电机 {source[status.source]} · {np.mean(status.rpm):.0f} RPM")
             self.world.planning(clock, self.map.planning.xyz,
                                 self.map.planning.lines)
+        if self.unreal:
+            self.unreal.present()

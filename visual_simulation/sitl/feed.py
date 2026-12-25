@@ -35,8 +35,15 @@ class Feed:
         self.node = node
         self.cfg = rec.manifest["experiment"]
         self.schedule = Schedule(rec)
-        self.gpu = self.cfg["video"]["backend"] == "egl"
-        if self.gpu:
+        backend = self.cfg["video"]["backend"]
+        self.gpu = backend in ("egl", "ue")
+        self.ue = backend == "ue"
+        if self.ue:
+            from ..ue.sensor import Downcam
+
+            self.renderer = Downcam(rec.manifest["scene"], rec.manifest["image_camera"],
+                                    rec.path, self.cfg["inspection"])
+        elif self.gpu:
             from ..egl import Downcam
 
             self.renderer = Downcam(rec.manifest["scene"], rec.manifest["image_camera"])
@@ -61,7 +68,7 @@ class Feed:
         # retimestamp, and leave the existing camera age check in force.
         fast = max([self.cfg["video"]["fps"], *(v for _, v in self.cfg["video"]["fps_changes"])]) > 30
         self.jobs = queue.Queue(maxsize=8 if fast else 4)
-        # EGL owns a thread-affine context. CPU remapping can overlap JPEG.
+        # Keep a single owner for the EGL context or UE solver. JPEG can overlap.
         workers = 1 if self.gpu else (4 if fast else 3)
         self.pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="downcam")
         # Context stays on its one owner. JPEG and annotations can overlap the next draw.
@@ -70,7 +77,7 @@ class Feed:
         rec.update(downcam_pipeline={"workers": workers, "encoders": 2 if self.gpu else 0,
                                      "capacity": self.jobs.maxsize})
         if self.gpu:
-            rec.update(egl_device=device)
+            rec.update(**{f"{backend}_device": device})
         self.finished = threading.Event()
         self.stop = threading.Event()
         self.threads = []
@@ -205,7 +212,8 @@ class Feed:
                 blind = self.occluded or "hide_tags" in self.schedule.until
                 exposure["queued"] = self.jobs.qsize()
                 queued = time.monotonic_ns()
-                raw = self.pool.submit(self._draw, pose, t, blind, self.drive, queued) if self.gpu else None
+                raw = self.pool.submit(self._draw, pose, t, blind, self.drive, queued,
+                                       exposure["frame"]) if self.gpu else None
                 future = (self.encoding or self.pool).submit(self._render, pose, exposure, t, stamp,
                                                              self.clock.speed, source, blind, queued, raw)
                 self.drive = []
@@ -227,13 +235,13 @@ class Feed:
                     estimate[axis] += offset
                 self.scan = (stamp, pose, estimate)
 
-    def _draw(self, pose, t, blind, drive, queued_ns):
-        """Capture an owned BGR array and the diagnostics for exactly that frame."""
+    def _draw(self, pose, t, blind, drive, queued_ns, number):
+        """Capture the pixels or original JPEG and diagnostics of this exposure."""
         self.renderer.hide = blind
         self.renderer.factory.inputs = drive
         wait_s = (time.monotonic_ns() - queued_ns) * 1e-9
         start = time.perf_counter()
-        frame = self.renderer._image(pose, t)
+        frame = self.renderer.expose(number, pose, t) if self.ue else self.renderer._image(pose, t)
         return (frame, start, time.perf_counter()), self.renderer.gpu_times, wait_s
 
     def _render(self, pose, exposure, t, stamp, speed, source, blind, queued_ns, raw):
