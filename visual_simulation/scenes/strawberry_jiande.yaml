@@ -29,6 +29,17 @@ lines:
 world:
   origin: [0, 0, 0]
   model: factory
+  quality: realtime
+  exposure: 0.76
+  stabilization: 0.9
+  observer_shutter_s: 0.008333333
+  dynamics:
+    hover_rpm: 6000
+    motor_tau_s: 0.038
+    ambient_m_s: [0, 0, 0]
+    fan_m_s: 0.0
+    stiffness: 1.0
+    turbulence: 0.16
   asset: ../factory/jiande/hall.glb
   body: {hub_xy_m: 0.16, rotor_radius_m: 0.14, body_radius_m: 0.15}
   # Synthetic except for pitch and the working assumption about clear aisle width.

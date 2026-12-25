@@ -416,6 +416,38 @@ def watch(path):
     timer = QTimer(window)
     timer.timeout.connect(refresh)
     timer.start(100)
+    # Follow the same append-only simulation samples as playback. Never change
+    # station polling, command receipts or the control lease to pace a viewer.
+    if physical.get("world", {}).get("crop"):
+        panel = window.world
+        panel.live_drive = []
+        cursor = 0
+
+        def animate():
+            nonlocal cursor
+            if not timer.isActive():
+                clock.stop()
+                return
+            try:
+                size = len(panel.live_drive)
+                with (path / "timeline.jsonl").open("rb") as stream:
+                    stream.seek(cursor)
+                    for line in stream:
+                        if not line.endswith(b"\n"):
+                            break
+                        if line.startswith(b'{"stream":"drive",'):
+                            panel.live_drive.append(json.loads(line))
+                        cursor += len(line)
+                if len(panel.live_drive) > size and not window.session_paused() and panel.mode.currentIndex():
+                    sample = panel.live_drive[-1]
+                    panel.display(sample["pose"], {"truth": sample}, panel.preview, sample["t"])
+            except (OSError, ValueError) as exc:
+                window.warn(f"读取气流记录失败  {exc}")
+                clock.stop()
+
+        clock = QTimer(window)
+        clock.timeout.connect(animate)
+        clock.start(16)
     return app.exec()
 
 

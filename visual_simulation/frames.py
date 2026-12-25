@@ -27,7 +27,8 @@ def encode(renderer, pose, effects, seed, *, mjpeg=False, t=0.0, timing=None):
     return "png", encoded.tobytes()
 
 
-def store_frame(recorder, renderer, pose, exposure, t, sample_ns, *, mjpeg=False, defer_write=False):
+def store_frame(recorder, renderer, pose, exposure, t, sample_ns, *, mjpeg=False, defer_write=False,
+                prepared=None):
     """Keep physical capture time distinct from an intentionally skewed clock."""
     manifest = recorder.manifest
     opts = manifest["experiment"]["video"]
@@ -35,8 +36,17 @@ def store_frame(recorder, renderer, pose, exposure, t, sample_ns, *, mjpeg=False
     stamp = sample_ns + round(opts["clock_offset_s"] * 1e9)
     start = time.perf_counter()
     timing = {}
-    encoding, data = encode(renderer, pose, opts["effects"], manifest["seed"] + number,
-                            mjpeg=mjpeg, t=t, timing=timing)
+    if prepared is None:
+        encoding, data = encode(renderer, pose, opts["effects"], manifest["seed"] + number,
+                                mjpeg=mjpeg, t=t, timing=timing)
+    else:
+        # Count from the start of EGL drawing through the end of JPEG, including handoff.
+        frame, start, ready = prepared
+        encoding = "jpeg"
+        data = renderer.jpeg(pose, effects=opts["effects"], seed=manifest["seed"] + number,
+                             frame=frame, t=t, timing=timing)
+        timing["image_s"] += ready - start
+        timing["encode_wait_s"] = time.perf_counter() - start - timing["image_s"] - timing["jpeg_s"]
     elapsed = time.perf_counter() - start
     path = f"frames/{number:07}.{encoding}"
     if not defer_write:

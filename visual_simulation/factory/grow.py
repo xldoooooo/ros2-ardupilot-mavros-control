@@ -1,236 +1,188 @@
-"""Blender mesh recipes for synthetic vertical farming equipment and strawberry plants.
+"""Blender mesh recipes for the synthetic vertical farming equipment.
 
-The two walls use separate linked meshes for repeated modules. Plant segments are
-fitted to the same world-space bounds used by the simulator's ray and sweep tests.
+One linked mesh per design. Dimensions are local ENU metres. Fibre supports,
+irrigation lines, fixings and fans are visual detail inside the existing boxes.
 """
 
 import random
-from math import cos, pi, sin
+from itertools import pairwise
+from math import cos, sin, tau
 
 from mathutils import Vector
+from plants import foliage
 
 X, Y, Z = (Vector(v) for v in ((1, 0, 0), (0, 1, 0), (0, 0, 1)))
 
 
-def _leaf(mesh, root, angle, length, slope, tile, rng, *, coarse=False):
-    """Fold and curl both sides along a raised central vein and indent the margins."""
-    u = X * cos(angle) + Y * sin(angle)
-    v = Z.cross(u)
-    bend, curl = rng.uniform(0.2, 0.52), rng.uniform(-0.19, 0.19)
-    width = rng.uniform(0.36, 0.52)
-    steps = 4 if coarse else 12
-    prev = None
-    for i in range(steps + 1):
-        f = i / steps
-        mid = root + length * (u * f + Z * (slope * f + bend * f * (1 - f)) + v * (curl * f * f))
-        radius = length * width * max(0.034, sin(pi * f) ** 0.56) * (0.82 if i % 2 == 0 else 1.0)
-        p = [mid + radius * (v * sign + Z * (0.21 + 0.11 * sin(f * 2 * pi))) for sign in (-1, 1)]
-        if prev:
-            a, b = 1 - (i - 1) / steps, 1 - f
-            mesh.quad((prev[0], p[0], mid, prev[1]), tile, ((0, a), (0, b), (0.5, b), (0.5, a)))
-            mesh.quad((prev[1], mid, p[1], prev[2]), tile, ((0.5, a), (0.5, b), (1, b), (1, a)))
-        prev = p[0], mid, p[1]
-
-
-def _stem(mesh, start, end, radius=0.0018):
-    """Two intersecting ribbons stay visible from either side with few triangles."""
-    axis = (end - start).normalized()
-    edge = axis.orthogonal().normalized() * radius
-    for offset in (edge, axis.cross(edge)):
-        mesh.quad((start - offset, end - offset, end + offset, start + offset), "stalk")
-
-
-def _berry(mesh, crown, radius, color, rng):
-    """Taper a seeded surface from its shoulders to a rounded tip under a green calyx."""
-    lean = X * rng.uniform(-0.28, 0.28) + Y * rng.uniform(-0.24, 0.24)
-    count = 9
-    profile = ((0, 0.19), (0.09, 0.76), (0.29, 1.0), (0.49, 0.87), (0.73, 0.59), (0.92, 0.32), (1.0, 0.055))
-    previous, start = None, 0.0
-    height = radius * rng.uniform(2.15, 2.75)
-    for f, width in profile:
-        mid = crown + (lean - Z) * (height * f)
-        ring = [
-            mid + (X * cos(2 * pi * i / count) + Y * sin(2 * pi * i / count)) * (radius * width)
-            for i in range(count)
-        ]
-        if previous:
-            for j, point in enumerate(ring):
-                a, b = j / count, (j + 1) / count
-                k = (j + 1) % count
-                mesh.quad(
-                    (previous[j], point, ring[k], previous[k]), color, ((a, start), (a, f), (b, f), (b, start))
-                )
-        previous, start = ring, f
-    for i in range(5):
-        angle = 2 * pi * i / 5
-        u = X * cos(angle) + Y * sin(angle)
-        v = Z.cross(u)
-        mesh.quad(
-            (
-                crown + Z * 0.003,
-                crown + (u * 0.62 - v * 0.27) * radius,
-                crown + (u * 1.15 - Z * 0.34) * radius,
-                crown + (u * 0.62 + v * 0.27) * radius,
-            ),
-            "foliar1",
-        )
-
-
-def _blossom(mesh, center, side):
-    """A tilted five-petal flower faces the open aisle."""
-    normal = (-side * Y + 0.62 * Z).normalized()
-    up = normal.cross(X)
-    for i in range(5):
-        angle = i * 2 * pi / 5
-        u = X * cos(angle) + up * sin(angle)
-        v = normal.cross(u)
-        mesh.quad(
-            (
-                center,
-                center + u * 0.009 - v * 0.006,
-                center + u * 0.015 + normal * 0.003,
-                center + u * 0.009 + v * 0.006,
-            ),
-            "petal",
-        )
-    mesh.tube(center, center + normal * 0.004, 0.0043, "bud", 6)
-
-
-def foliage(mesh, box, options):
-    """Build berry clusters and compound blades in a staggered two-row plant bed."""
-    side = 1 if box["center"][1] > 0 else -1
-    rng = random.Random(f"{options['seed']}:{side}:{box['variant']}")
-    length = box["size"][0]
-    plants = max(3, round(length / 0.235))
-    for i in range(plants):
-        x = length * ((i + 0.5) / plants - 0.5) + rng.uniform(-0.018, 0.018)
-        base = X * x + side * Y * 0.10
-        # A low, fruit-bearing outer row and a second row receiving the grow lights.
-        for shoot in range(6):
-            angle = -side * pi * 0.5 + (shoot % 3 - 1) * 1.18 + rng.uniform(-0.31, 0.31)
-            near = shoot < 3
-            height = rng.uniform(0.026, 0.144) if near else rng.uniform(0.095, 0.185)
-            source = base if near else base + side * Y * 0.174
-            junction = source + Z * height + (X * cos(angle) + Y * sin(angle)) * 0.085
-            _stem(mesh, source, junction)
-            for branch in (-1, 0, 1):
-                tilt = rng.uniform(-0.72, 0.68)
-                size = rng.uniform(0.115, 0.164) * (1 if not branch else 0.85)
-                shade = rng.choice((0, 1, 2, 3)) if near else rng.choice((1, 3))
-                _leaf(
-                    mesh,
-                    junction,
-                    angle + branch * 1.24,
-                    size,
-                    tilt,
-                    f"foliar{shade}",
-                    rng,
-                    coarse=not near or (branch != 0 and shoot != 1),
-                )
-        bend = base + Vector((rng.uniform(-0.05, 0.05), -0.248 * side, 0.048))
-        _stem(mesh, base, bend)
-        for fruit in range(rng.randint(2, 4)):
-            offset = (fruit - 1) * 0.038
-            crown = bend + Vector((offset, -side * rng.uniform(0.064, 0.077), -rng.uniform(0.017, 0.083)))
-            _stem(mesh, bend, crown, 0.0012)
-            stage = rng.choices(("ripe", "blush", "greenfruit"), weights=(0.53, 0.23, 0.24))[0]
-            _berry(
-                mesh,
-                crown,
-                rng.uniform(0.018, 0.025) if stage == "ripe" else rng.uniform(0.013, 0.021),
-                stage,
-                rng,
-            )
-        if rng.random() < 0.78:
-            flower = base + Vector((-0.056, -0.263 * side, rng.uniform(0.057, 0.15)))
-            _stem(mesh, base, flower)
-            _blossom(mesh, flower, side)
-
-
 def _strip(m, x, y, z, length, color):
-    """Two parallel grow tubes and their aluminium clips."""
-    m.block((x, y, z), (length, 0.064, 0.027), "metal")
+    """A backed strip with cooling fins, end clips, dual lamps and a recessed diffuser."""
+    m.block((x, y, z + 0.004), (length, 0.065, 0.013), "metal")
+    for offset in (-0.024, 0, 0.024):
+        m.block((x, y + offset, z + 0.013), (length, 0.003, 0.007), "duct")
     for offset in (-0.016, 0.016):
-        m.block((x, y + offset, z - 0.013), (length * 0.985, 0.018, 0.017), color)
+        m.block((x, y + offset, z - 0.009), (length - 0.026, 0.022, 0.015), color)
+    for s in (-1, 1):
+        m.block((x + s * (length / 2 - 0.009), y, z), (0.018, 0.068, 0.033), "patina")
+
+
+def _hose(m, points, radius, tile="supply"):
+    for a, b in pairwise(points):
+        m.tube(a, b, radius, tile, 6)
 
 
 def trough(m, box, options):
+    """Recess a nutrient tray and round feed pipe behind a steel support and drip loops."""
     w, d, h = box["size"]
     sign = 1 if box["center"][1] > 0 else -1
-    if box["kind"] == "trough":
-        m.block((0, 0, 0.016), (w, d, 0.102), "tray", top="earth")
-        for side in (-1, 1):
-            m.block((0, side * (d / 2 - 0.017), h / 2 - 0.012), (w, 0.034, 0.024), "tray")
-        m.block((0, 0, -0.035), (w, d, 0.034), "duct")
-        m.tube(
-            (-w / 2, -sign * (d / 2 - 0.086), -0.018),
-            (w / 2, -sign * (d / 2 - 0.086), -0.018),
-            0.049,
-            "offwhite",
-        )
+    bed = box["kind"] == "trough"
+    front = -sign * d / 2
+    if bed:
+        # Set the tray itself back from the posts. Even a zero-intrusion
+        # cluster needs room to hang between the pipe and the aisle edge.
+        m.block((0, sign * 0.0475, 0.024), (w, d - 0.095, 0.086), "supply", top="earth")
+        m.block((0, sign * 0.034, -0.026), (w, d - 0.068, 0.014), "tray")
+        for offset in (0.095, d - 0.018):
+            m.block((0, front + sign * offset, 0.032), (w, 0.035, 0.088), "tray")
+        y = front + sign * 0.090
+        m.tube((-w / 2, y, 0.052), (w / 2, y, 0.052), 0.024, "tray", 16)
+        m.tube((-w / 2, y + sign * 0.03, -0.042), (w / 2, y + sign * 0.03, -0.042), 0.013, "duct")
+        m.block((0, front + sign * 0.074, -0.011), (w, 0.01, 0.042), "patina")
+        m.block((0, front + sign * 0.071, -0.028), (w, 0.006, 0.006), "metal")
     else:
-        m.block((0, 0, 0.011), (w, d, 0.014), "metal")
+        m.block((0, 0, 0.013), (w, d, 0.012), "metal")
+
     for i in range(box["bays"]):
         length = w / box["bays"]
         x = (i + 0.5) * length - w / 2
         for offset in (0.067, 0.23, d - 0.13):
-            color = "grow" if options["site"] == "fuyang" and i % 5 == 2 else "lamp"
-            _strip(m, x, sign * (offset - d / 2), -h / 2 + 0.022, length - 0.038, color)
-        if box["kind"] == "trough":
-            # Short loops of irrigation cable along the near side.
-            for u in (-0.29, 0.03, 0.37):
-                a = Vector((x + length * u, sign * (0.016 - d / 2), -0.02))
-                b = a + X * 0.042 - Z * 0.05
-                _stem(m, a, b, 0.003)
-                _stem(m, b, a + X * 0.12, 0.003)
+            color = "grow" if options["site"] == "fuyang" else "lamp"
+            _strip(m, x, front + sign * offset, -h / 2 + 0.0165, length - 0.038, color)
+        if not bed:
+            continue
+        for offset in (0.052, d - 0.052):
+            m.block((x - length / 2 + 0.015, front + sign * offset, -0.042), (0.029, 0.104, 0.024), "steel")
+        m.block((x, front + sign * 0.069, 0.005), (0.044, 0.014, 0.012), "patina")
+        m.tube((x, front + sign * 0.065, 0.005), (x, front + sign * 0.061, 0.005), 0.004, "metal", 6)
+        x0 = x - length * 0.48
+        point = Vector((x0, front + sign * 0.090, 0.052))
+        m.tube(point - X * 0.012, point + X * 0.012, 0.026, "duct", 12)
+        # Flexible drip loops and their fasteners. The long run remains inside the lip.
+        rng = random.Random(f"{i}/{sign}")
+        for u in (-0.34, -0.12, 0.06, 0.29):
+            a = Vector((x + length * u, front + sign * 0.090, 0.066))
+            b = a + X * rng.uniform(0.045, 0.093) - Y * sign * 0.034 - Z * 0.103
+            c = b + X * rng.uniform(0.06, 0.12) + Y * sign * 0.019 + Z * 0.058
+            _hose(m, (a, a + X * 0.023 - Y * sign * 0.028 - Z * 0.008, b, c), 0.0024)
+            m.block(b, (0.012, 0.01, 0.012), "metal")
+        start = Vector((x0, front + sign * 0.066, -h / 2 + 0.018))
+        _hose(m, (start, start - X * 0.018 + Y * sign * 0.05, start + Y * sign * 0.158), 0.0035)
+        # Exposed growing medium is rough even when looking lengthwise down a shelf.
+        for _ in range(round(19 * length)):
+            p = Vector(
+                (x + rng.uniform(-0.48, 0.48) * length, front + sign * rng.uniform(0.13, d - 0.05), 0.066)
+            )
+            a = X * rng.uniform(0.004, 0.012)
+            b = Y * rng.uniform(0.003, 0.009)
+            c = p + Z * rng.uniform(0.003, 0.008)
+            m.quad((p - a - b, p + a - b, c + a * 0.38, c - a * 0.25), "earth")
+            m.quad((p + a + b, p - a + b, c - a * 0.25, c + a * 0.38), "earth")
 
 
 def post(m, box, options):
+    """Folded channel, gusset plates and paired hex heads at each shelf."""
     w, d, h = box["size"]
-    m.block((0, 0, 0), (w * 0.87, d * 0.82, h), "offwhite")
+    s = 1 if box["center"][1] > 0 else -1
+    face = -s * (d / 2 - 0.004)
+    m.block((0, face, 0), (w, 0.003, h), "patina")
+    for side in (-1, 1):
+        m.block((side * (w / 2 - 0.002), s * 0.002, 0), (0.004, d - 0.004, h), "duct")
     m.block((0, 0, 0.015 - h / 2), (w, d, 0.03), "metal")
     for i in range(options["levels"]):
         z = options["first_lip_m"] + options["pitch_m"] * i - h / 2
-        m.block((0, 0, z - 0.061), (w, d, 0.091), "tray")
-        for dz in (0.011, 0.041):
-            m.block((0, 0, z + dz), (0.011, d * 0.89, 0.018), "inlet")
+        m.block((0, face, z - 0.061), (w, 0.005, 0.098), "patina")
+        for dz in (-0.086, -0.032):
+            a = Vector((0, face, z + dz))
+            m.tube(a, a - Y * s * 0.004, 0.0052, "metal", 6)
+        for j in range(5):
+            m.block((0, face - s * 0.0015, z + 0.026 + j * 0.066), (0.007, 0.001, 0.014), "inlet")
 
 
 def blower(m, box, options):
-    """Circular turquoise air movers, front grilles and galvanized perimeter frames."""
+    """Open fan intake with concentric guard, hub, cradle, supply and return plumbing."""
     w, d, h = box["size"]
     for side in (-1, 1):
-        m.block((0, side * (d / 2 - 0.021), 0), (w, 0.042, h), "metal")
+        y = side * (d / 2 - 0.032)
+        for x in (-0.098, 0.098):
+            m.block((x, y, 0.005), (0.034, 0.034, h - 0.01), "patina")
+            m.block((x, y, 0.005 - h / 2), (0.069, 0.064, 0.010), "metal")
+            m.tube((x - 0.025, y, -h / 2 + 0.008), (x - 0.025, y, -h / 2 + 0.015), 0.006, "steel", 6)
+        m.block((0, y, h / 2 - 0.015), (w, 0.033, 0.03), "duct")
     radius = min(0.181, d * 0.38)
     for i in range(options["levels"]):
         z = options["first_lip_m"] + options["pitch_m"] * i - h / 2 + 0.185
         m.block((0, 0, z - radius - 0.028), (w * 0.97, d, 0.045), "duct")
         for start, end, r, mat in (
-            (-0.44, 0.47, radius, "icefan"),
-            (-0.49, -0.43, radius * 0.85, "icefan"),
-            (-0.51, -0.48, radius * 0.62, "offwhite"),
-            (-0.522, -0.51, radius * 0.5, "inlet"),
+            (-0.07, 0.12, radius, "icefan"),
+            (-0.077, -0.067, radius * 0.9, "inlet"),
+            (-0.12, -0.07, radius * 0.24, "metal"),
+            (-0.128, -0.12, radius * 0.26, "tray"),
         ):
-            m.tube((start * w, 0, z), (end * w, 0, z), r, mat, 20)
+            m.tube((start, 0, z), (end, 0, z), r, mat, 24)
+        previous = None
+        for j in range(25):
+            radial = Y * cos(tau * j / 24) + Z * sin(tau * j / 24)
+            p = Vector((-0.124, 0, z)) + radial * radius
+            q = Vector((-0.074, 0, z)) + radial * radius
+            if previous:
+                m.quad((previous[0], p, q, previous[1]), "icefan")
+                m.bar(previous[0], p, 0.011, "tray")
+            if j % 4 == 0:
+                m.tube((-0.12, 0, z), p, 0.003, "duct", 6)
+            previous = p, q
         for j in range(-3, 4):
-            m.block((-0.524 * w, 0, z + radius * 0.115 * j), (0.008, radius * 0.75, 0.006), "tray")
+            m.block((-0.131, 0, z + radius * 0.049 * j), (0.005, radius * 0.31, 0.004), "inlet")
+        # Inlet motor and water manifold behind the front assembly.
+        m.block((0.05, 0, z - 0.025), (0.147, d * 0.7, 0.183), "supply")
+        m.tube((0.056, d * 0.35, z), (0.056, d * 0.35, z + 0.181), 0.024, "metal")
+    _hose(
+        m,
+        (
+            (0.05, -d * 0.4, h / 2 - 0.021),
+            (0.05, -d * 0.4, 0.095 - h / 2),
+            (0.007, -d * 0.4, 0.071 - h / 2),
+            (-0.012, -d * 0.4, 0.056 - h / 2),
+            (-0.012, -d * 0.4, 0.024 - h / 2),
+        ),
+        0.019,
+    )
+    m.block((-0.012, -d * 0.4, 0.012 - h / 2), (0.055, 0.055, 0.024), "duct")
 
 
 def rail(m, box):
+    """Wear bands, recessed fasteners and an open section at each end of the rail."""
     w, d, h = box["size"]
-    m.block((0, 0, 0), (w, d, h), "metal", top="offwhite")
-    if box["kind"] == "rail":
-        for i in range(round(w * 2)):
-            x = i / 2 - w / 2 + 0.135
-            m.tube((x, 0, 0.015), (x, 0, 0.019), 0.009, "steel", 6)
+    if box["kind"] == "return":
+        # Recess the end rail inside the corner mitres.
+        m.tube((0, -d / 2 + 0.021, 0), (0, d / 2 - 0.021, 0), h / 2, "patina", 16)
+        for side in (-1, 1):
+            m.tube((0, side * (d / 2 - 0.036), 0), (0, side * d / 2, 0), 0.021, "metal", 16)
+        return
+    m.block((0, 0, h / 2 - 0.003), (w, d - 0.006, 0.006), "metal", top="tray")
+    for side in (-1, 1):
+        m.block((0, side * (d / 2 - 0.002), -0.002), (w, 0.004, h - 0.004), "metal")
+        m.block((0, side * (d / 2 - 0.006), h / 2 - 0.001), (w, 0.002, 0.002), "duct")
+    for i in range(round(w * 2)):
+        x = i / 2 - w / 2 + 0.135
+        m.tube((x, 0, 0.015), (x, 0, 0.019), 0.0081, "duct", 12)
+        m.tube((x, 0, 0.019), (x, 0, 0.02), 0.0054, "metal", 6)
 
 
 def room(m, box):
-    """Insulated clean-room panels, diffusers and overhead white strips."""
+    """Clean-room seams, glazing, distribution cabinet, sensors and overhead services."""
     w, d, h = box["size"]
     if box["kind"] == "ceiling":
         m.block((0, 0, h * 0.33), (w, d, h * 0.34), "duct")
-        n = round(w / 3)
+        n = max(1, round(w / 3))
         for i in range(n):
             x = w * ((i + 0.5) / n - 0.5)
             m.block((x, 0, -0.015), (0.087, d, 0.057), "metal")
@@ -239,52 +191,42 @@ def room(m, box):
                 m.block((x + 0.41, j * 0.062 - 0.186, -0.009), (0.47, 0.046, 0.052), "duct")
             _strip(m, x - 0.77, 0.15, -0.073, 1.24, "lamp")
             m.block((x + 0.42, 0.01, -0.084), (0.018, 0.021, 0.17), "pipe")
+            for dy in (-0.57, 0.57):
+                m.tube((x - 1.5, dy, 0.006), (x + 1.5, dy, 0.006), 0.045, "duct", 12)
+                m.tube((x + 0.54, dy, 0.006), (x + 0.589, dy, 0.006), 0.049, "metal", 12)
     elif w < d:
         m.block((0, 0, 0), (w * 0.67, d, h), "wall")
-        m.block((0, 0, -0.32), (w * 0.98, 1.9, 2.6), "concrete")
-        m.block((0, 0, -0.24), (w, 0.63, 0.96), "window")
+        m.block((0, 0, -0.32), (w * 0.85, 1.9, 2.6), "concrete")
+        for y in (-0.46, 0.46):
+            m.block((0, y, -0.31), (w * 0.89, 0.905, 2.49), "tray")
+            m.block((0, y, 0.04), (w * 0.91, 0.715, 0.853), "inlet")
+            m.block((0, y, 0.04), (w * 0.93, 0.681, 0.819), "window")
+            m.block((0, y * 0.28, -0.44), (w * 0.96, 0.084, 0.025), "metal")
+        m.block((0, -1.31, 0.06), (w, 0.48, 0.64), "metal", front="danger")
+        for y in (-1.44, -1.39, -1.34):
+            m.tube((0, y, 0.33), (0, y, h / 2), 0.012, "wire")
+        m.block((0, 1.15, -0.22), (w * 0.96, 0.135, 0.18), "inlet")
+        m.block((0, 1.15, -0.211), (w, 0.084, 0.026), "ice")
     else:
-        m.block((0, 0, 0), (w, d, h), "wall")
+        m.block((0, 0, 0), (w, d * 0.9, h), "wall")
+        for i in range(round(w)):
+            m.block((i + 0.5 - w / 2, 0, 0), (0.005, d, h), "duct")
 
 
 def equipment(m, box, options):
-    """Generate a local-space prototype and tightly fit it to its measured proxy."""
+    """Fit each assembly to its nominal static proxy without moving its origin."""
     kind = box["kind"]
+    if kind == "foliage":
+        foliage(m, box, options)
+        return
     if kind in ("rail", "return"):
         rail(m, box)
     elif kind in ("wall", "ceiling"):
         room(m, box)
     else:
-        {"trough": trough, "light": trough, "post": post, "blower": blower, "foliage": foliage}[kind](
-            m, box, options
-        )
-    if kind == "foliage":
-        side = 1 if box["center"][1] > 0 else -1
-        # Limit berry overhang before fitting the whole canopy to the sampled clearance.
-        for p in m.xyz:
-            p.y = side * max(-0.241, side * p.y)
+        {"trough": trough, "light": trough, "post": post, "blower": blower}[kind](m, box, options)
     mins = Vector([min(p[i] for p in m.xyz) for i in range(3)])
     maxs = Vector([max(p[i] for p in m.xyz) for i in range(3)])
     center = (mins + maxs) / 2
     scale = [box["size"][i] / (maxs[i] - mins[i]) for i in range(3)]
     m.xyz = [Vector([(p[i] - center[i]) * scale[i] for i in range(3)]) for p in m.xyz]
-
-
-def guards(m, hub):
-    """Rounded propeller guards, a dark sensor tower and red motor collars."""
-    for sx in (-1, 1):
-        for sy in (-1, 1):
-            center = Vector((sx * hub, sy * hub, 0))
-            m.tube(center + Z * 0.002, center + Z * 0.018, 0.025, "red", 12)
-            for j in range(20):
-                a, b = j * pi / 10, (j + 1) * pi / 10
-                p = center + 0.133 * (X * cos(a) + Y * sin(a))
-                q = center + 0.133 * (X * cos(b) + Y * sin(b))
-                for z in (-0.012, 0.030):
-                    m.bar(p + Z * z, q + Z * z, 0.004, "carbon")
-                if j % 5 == 0:
-                    m.block(p + Z * 0.009, (0.004, 0.004, 0.044), "ink")
-                    m.bar(center - Z * 0.014, p - Z * 0.011, 0.004, "carbon")
-    m.block((0, 0, 0.079), (0.104, 0.096, 0.025), "ink", top="battery")
-    for i in range(12):
-        m.block((-0.044 + i * 0.008, 0, 0.094), (0.005, 0.088, 0.007), "metal")

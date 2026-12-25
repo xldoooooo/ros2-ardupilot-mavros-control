@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import quote
 
 import av
@@ -54,21 +55,27 @@ class Storage:
         self.start = None
         self.inventory = []
         self.timings = {"packet_capacity": PACKET_CAPACITY, "packet_high_water": 0}
+        self.photos = ThreadPoolExecutor(max_workers=1, thread_name_prefix="gimbal-photo")
+        if sensor is not None:
+            self._start()
 
     def _start(self):
         """Keep the camera stream on an inherited pipe into the CPU relay."""
         with (self.root / "relay.log").open("xb") as log:
             self.encoder = subprocess.Popen(
-                [sys.executable, "-m", "visual_simulation.inspection_media.relay", str(self.root)],
+                [sys.executable, "-m", "visual_simulation.inspection_media.relay", str(self.root), str(self.fps)],
                 stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT,
             )
-        self.writer = PacketWriter(self.root, self.encoder.stdin, self.fps)
 
     def frame(self, sample):
         """Use the same MJPEG packet as the original photo and video source."""
         if self.encoder is None:
             self._start()
+        if self.writer is None:
+            self.writer = PacketWriter(self.root, self.encoder.stdin, self.fps)
         started = time.perf_counter()
+        if hasattr(self.sensor, "factory"):
+            self.sensor.factory.inputs = sample.pop("drive", [])
         image, visible = self.sensor.render(sample["pose"], sample.get("t", 0.0))
         rendered = time.perf_counter()
         ok, jpeg = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, 92])
@@ -184,6 +191,7 @@ class Storage:
         return record
 
     def close(self):
+        self.photos.shutdown()
         if self.encoder and self.encoder.poll() is None:
             self.encoder.kill()
             self.encoder.wait()

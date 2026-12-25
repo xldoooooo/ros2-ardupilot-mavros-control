@@ -1,10 +1,11 @@
-"""Optional Blender-free headless renderer for the factory exporter's static GLB.
+"""Optional Blender-free headless renderer for static and rigged factory assets.
 
 The desktop uses Qt. This probe uses the same metre-space mesh and calibrated
 camera frames without starting a GUI, a display server or a control client.
 """
 
 import importlib.util
+import time
 from pathlib import Path
 
 import cv2
@@ -90,9 +91,60 @@ class Factory:
         self.renderer = self.device.renderer
         if any(name in self.renderer.lower() for name in ("llvmpipe", "softpipe", "swrast", "software")):
             raise RuntimeError(f"非 GPU 渲染器 {self.renderer}")
-        _upload_glb(self.device, asset, np.asarray(world.get("origin", [0, 0, 0])))
+        self.motion = self.inputs = None
+        self.physics_ms = 0.
+        if world.get("crop") and world.get("quality") != "light":
+            self._farm(asset)
+        else:
+            _upload_glb(self.device, asset, np.asarray(world.get("origin", [0, 0, 0])))
         self.dynamic = [b for b in world["boxes"] if "active_s" in b or "velocity_m_s" in b]
         self._overlay(Ground(self.scene))
+
+    def _farm(self, asset):
+        """Keep instance deformation on the GPU. Never modify the print or plate layers."""
+        from ..factory.rig import Motion, Rig
+
+        crop = self.world["crop"]
+        self.rig = rig = Rig(asset, self.world.get("origin", [0, 0, 0]))
+        if not rig.organs:
+            raise ValueError("旧草莓资产没有形变权重，请重新导出或设置 world.quality 为 light")
+        self.motion = Motion(self.world, rig)
+        sheet = cv2.imdecode(np.frombuffer(rig.atlas, "u1"), cv2.IMREAD_COLOR)
+        path = Path(__file__).parent
+        self.device.farm(self.device.texture(sheet), (path / "crop.vert").read_text(),
+                         (path / "crop.frag").read_text(), crop["pitch_m"], crop["first_lip_m"],
+                         crop["levels"], crop["aisle_width_m"] / 2, self.world.get("exposure", 1.))
+        for vertices, indices in rig.meshes:
+            self.device.prototype(vertices, indices)
+        boxes = {box["id"]: box for box in self.world["boxes"]}
+        for part in rig.parts:
+            box = boxes[part.name]
+            margin = .14 if part.count else 0.
+            self.device.instance(part.mesh, part.begin if part.count else -1, box["center"],
+                                 np.array(box["size"])*.5 + margin)
+        # The blower housing is fixed. The seven pitched vanes rotate on its X axis.
+        fan = np.zeros((7, 4, 14), "f4")
+        for i, angle in enumerate(np.arange(7)*np.pi*2/7):
+            c, s = np.cos(angle), np.sin(angle)
+            fan[i, :, 0] = [-.006, -.006, .006, .006]
+            fan[i, :, 1:3] = np.array([[.04, -.027], [.14, -.016], [.14, .043], [.04, .026]]) @ [[c,s],[-s,c]]
+            fan[i, :, 3] = -1
+            fan[i, :, 6:8] = (UV + [2, 7]) / 8
+        self.device.prototype(fan.reshape(-1, 14), np.concatenate([QUAD + 4*i for i in range(7)]))
+        for tier in range(crop["levels"]):
+            for side in (-1, 1):
+                center = [crop["start_x_m"]-.23, side*(crop["aisle_width_m"]+crop["rack_depth_m"])/2,
+                          crop["first_lip_m"] + tier*crop["pitch_m"] + .185]
+                self.device.instance(len(rig.meshes), -2, center, [.01,.16,.16])
+
+    def optics(self, camera, pose):
+        mount, k, w, h = self.lenses[camera]
+        if camera == "gimbal" and self.motion:
+            from ..factory.rig import suspension
+
+            mount = mount.copy()
+            mount[:3, :3] = suspension(pose, self.world) @ mount[:3, :3]
+        return mount, k, w, h
 
     def _overlay(self, ground):
         """Use the physical floor, tape, prints and plates. No configured_tag data."""
@@ -114,6 +166,15 @@ class Factory:
             plate = _face(np.array(target["center"], float), target["size"], 1, -1)
             self.plates.append((target["id"], plate.mean(axis=0)))
             self.device.mesh(self.device.texture(_plate(target["id"])), np.column_stack((plate, UV)), QUAD, i)
+        if self.motion:
+            from ..factory.rig import brackets
+
+            texture = self.device.texture(np.full((2, 2, 3), (105, 94, 81), "u1"))
+            for center, size in brackets(self.world):
+                for axis in range(3):
+                    for sign in (-1, 1):
+                        face = _face(np.array(center), size, axis, sign)
+                        self.device.mesh(texture, np.column_stack((face, UV)), QUAD)
         self.print_count = len(ground.papers)
         for marker, paper, z in ground.papers:
             floor(marker, paper, z)
@@ -125,7 +186,19 @@ class Factory:
 
     def capture(self, camera, pose, t=0.0, hide=False):
         """Return a physical BGR exposure, GPU draw ms and synchronous readback ms."""
-        mount, k, w, h = self.lenses[camera]
+        mount, k, w, h = self.optics(camera, pose)
+        if self.motion:
+            start = time.perf_counter()
+            if self.inputs is None:
+                self.motion.advance({"pose": pose, "t": t})
+            else:
+                for sample in self.inputs:
+                    self.motion.advance(sample)
+                self.inputs = None
+            eye = camera_transform(pose, mount)[1]
+            angle = self.motion.clock * self.motion.plants.params.fan_m_s * 4*np.pi
+            self.device.motion(self.motion.pack(), eye, pose[:3], angle)
+            self.physics_ms = (time.perf_counter() - start) * 1000
         quads = [_face(np.array(b["center"], float), b["size"], axis, sign)
                  for b in boxes_at(self.dynamic, t) for axis in range(3) for sign in (-1, 1)]
         matrix = camera_matrix(pose, mount, k, w, h)
@@ -134,7 +207,7 @@ class Factory:
 
     def visible_plates(self, pose):
         """Only a plate whose centre survived depth testing can count as visible."""
-        mount, k, width, height = self.lenses["gimbal"]
+        mount, k, width, height = self.optics("gimbal", pose)
         axes, origin = camera_transform(pose, mount)
         visible = {}
         for i, (number, center) in enumerate(self.plates, 1):
@@ -148,7 +221,7 @@ class Factory:
 
 
 class Downcam(Renderer):
-    """Keep the normal frames, effects, JPEG and annotation contract on one EGL thread."""
+    """Draw on a single context owner. Each returned BGR array can be encoded independently."""
 
     def __init__(self, scene, lens):
         super().__init__(scene, lens)
@@ -164,6 +237,9 @@ class Downcam(Renderer):
     def _image(self, pose, t):
         frame, draw, read = self.factory.capture("down", pose, t, hide=self.hide)
         self.gpu_times = {"gpu_draw_s": draw * .001, "gpu_read_s": read * .001}
+        if self.factory.motion:
+            self.gpu_times.update(self.factory.motion.diagnostics(), physics_ms=self.factory.physics_ms,
+                                  shadow_ms=self.factory.device.shadow_ms)
         return frame
 
     def close(self):
@@ -180,4 +256,7 @@ class SideCamera(Gimbal):
     def render(self, pose, t=0.0):
         frame, draw, read = self.factory.capture("gimbal", pose, t)
         self.gpu_times = {"gpu_draw_ms": draw, "gpu_read_ms": read}
+        if self.factory.motion:
+            self.gpu_times.update(self.factory.motion.diagnostics(), physics_ms=self.factory.physics_ms,
+                                  shadow_ms=self.factory.device.shadow_ms)
         return frame, self.factory.visible_plates(pose)

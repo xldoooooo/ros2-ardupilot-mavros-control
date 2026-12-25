@@ -12,6 +12,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import deque
 from dataclasses import asdict
 from pathlib import Path
 
@@ -252,6 +253,10 @@ class Telemetry:
         self.heartbeat = False
         self.prearm = False
         self.sim_messages = 0
+        self.motors = bool(rec.manifest["scene"].get("world", {}).get("crop"))
+        # FDM arrives in batches. A newer telemetry packet may already have
+        # arrived when the consumer processes an earlier receipt.
+        self.esc, self.pwm = deque(maxlen=64), deque(maxlen=64)
         self.mav = self.link.mav
         self.next_poll = 0.0
         self.mavlink = mavutil.mavlink
@@ -277,6 +282,18 @@ class Telemetry:
         self.reader.join()
         self.link.close()
 
+    def motor_sample(self, receipt):
+        """Prefer a recent four-channel ESC sample. Ignore unimplemented SITL zero RPM."""
+        data = {}
+        for name, history in (("outputs", self.pwm), ("rpm", self.esc)):
+            for arrival, values in reversed(tuple(history)):
+                if arrival <= receipt:
+                    if receipt - arrival < 250_000_000:
+                        data[name] = values
+                        data[name + "_arrival_ns"] = arrival
+                    break
+        return data
+
     def _service(self):
         """Handle telemetry from the loopback-only link, including parameter readback."""
         while (message := self.link.recv_match(blocking=False)) is not None:
@@ -289,6 +306,11 @@ class Telemetry:
                 ):
                     raise RuntimeError("SITL 心跳来源与本地 ArduCopter 不一致")
                 self.heartbeat = True
+                if self.motors:
+                    for message_id in (self.mavlink.MAVLINK_MSG_ID_SERVO_OUTPUT_RAW,
+                                       self.mavlink.MAVLINK_MSG_ID_ESC_TELEMETRY_1_TO_4):
+                        self.mav.command_long_send(1, 1, self.mavlink.MAV_CMD_SET_MESSAGE_INTERVAL,
+                                                   0, message_id, 10000, 0, 0, 0, 0, 0)
                 self.mav.command_long_send(
                     1,
                     1,
@@ -315,6 +337,13 @@ class Telemetry:
                     0,
                     0,
                 )
+            elif self.motors and kind == "SERVO_OUTPUT_RAW" and message.port == 0:
+                self.pwm.append((time.time_ns(), [getattr(message, f"servo{i}_raw") for i in range(1, 5)]))
+            elif self.motors and kind == "ESC_TELEMETRY_1_TO_4":
+                # This SITL build publishes an all-zero ESC placeholder even in flight.
+                # Only accept stops once this stream has shown real nonzero speeds.
+                if self.esc or any(message.rpm):
+                    self.esc.append((time.time_ns(), list(message.rpm)))
             elif kind == "SYS_STATUS":
                 self.prearm = bool(
                     message.onboard_control_sensors_health

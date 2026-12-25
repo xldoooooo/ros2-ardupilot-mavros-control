@@ -137,6 +137,11 @@ def _envelope(world):
     for x in (-hub, hub):
         for y in (-hub, hub):
             yield solid([x, y, 0], [2 * shape["rotor_radius_m"]] * 3, "#ec3551", shape="#Sphere", lit=False)
+    if world.get("crop"):
+        from .factory.propeller import guard_rails
+
+        for _, center, size in guard_rails(shape):
+            yield solid(center, size, "#ffac39", lit=False)
 
 
 def _section(box):
@@ -227,6 +232,7 @@ def _textures(scene, lower, upper, folder):
             raise OSError(f"无法生成三维纹理 {path}")
         return {
             "plate": name.startswith("target-"),
+            "ground": name == "floor",
             "at": position(center),
             "scale": QVector3D(*scale, 1),
             "rotation": rotation,
@@ -279,6 +285,8 @@ class WorldView(QQuickWidget):
         self.folder = None
         self.dynamic = []
         self.dynamic_time = -1.
+        self.farm = None
+        self.wind = [_Vertices(QQuick3DGeometry.PrimitiveType.Lines) for _ in range(4)]
         self.setResizeMode(self.ResizeMode.SizeRootObjectToView)
         self.setSource(QUrl.fromLocalFile(str(Path(__file__).with_name("workbench") / "World.qml")))
         if self.status() != self.Status.Ready:
@@ -350,7 +358,21 @@ class WorldView(QQuickWidget):
             "down": down,
             "gimbal": gimbal,
         }
+        farm = None
+        if world.get("crop") and asset and world.get("quality") != "light":
+            from .factory.quick import Greenhouse
+            from .factory.rig import brackets
+
+            try:
+                farm = Greenhouse(world, asset, plane, Path(folder.name))
+                data["crop"] = farm.data
+                data["targets"].extend(solid(c, s, "#707a82") for c, s in brackets(world))
+            except (OSError, KeyError, RuntimeError, ValueError) as exc:
+                self.warning.emit(f"动态效果不可用，保留静态模型  {exc}")
         self.root.setProperty("scene", data)
+        self.farm = farm
+        self.root.setProperty("windGlyphs", [])
+        self.root.setProperty("rotors", [])
         self.folder = folder
         if fit:
             self.root.resetView()
@@ -373,8 +395,39 @@ class WorldView(QQuickWidget):
         self.root.setProperty("cloud", self.cloud.display(xyz))
         self.root.setProperty("trajectory", self.trajectory.display(lines))
 
+    def animate(self, pose, t, *, record=None, inputs=None, timeline=None):
+        """Use the same recorded drive stream as EGL, including pre-roll before a seek."""
+        if not self.farm or pose is None:
+            return
+        motion = self.farm.motion
+        if record is not None:
+            timeline = record.streams.get("drive") or record.streams.get(record.pose_stream, [])
+        if timeline is not None:
+            motion.seek(timeline, t)
+        else:
+            motion.advance(inputs or {"pose": pose, "t": t})
+        self.farm.sync(self.root, pose)
+        if self.root.property("windDebug"):
+            diagrams = [buf.display(data) for buf, data in zip(self.wind, self.farm.vectors())]
+            points = np.linspace(0, np.pi*2, 65)
+            radius = motion.plants.radius
+            circle = np.column_stack((np.cos(points), np.sin(points), np.zeros_like(points))) * radius
+            rotation, center = camera_transform(pose, np.eye(4))
+            # Illustrate the Gaussian wake width (one sigma), not a contact boundary.
+            rings = [circle + hub for hub in motion.plants.hubs]
+            if motion.plants.rpm.max() > 10:
+                for depth in (.25, .5, .75):
+                    spread = .81 + .15*depth/radius
+                    rings.extend(circle * spread + hub - [0, 0, depth] for hub in motion.plants.hubs)
+            rings = np.asarray(rings)
+            lines = np.stack((rings[:, :-1], rings[:, 1:]), axis=2).reshape(-1, 3)
+            diagrams.append(self.wind[3].display(lines @ rotation.T + center))
+            self.root.setProperty("windGlyphs", diagrams)
+
     def display(self, pose, preview=None, marks=()):
         """Accept observer poses only. Missing samples hide the aircraft."""
         self.root.setProperty("vehicle", aircraft(pose))
+        if self.farm and pose is not None and self.farm.motion.plants.t is None:
+            self.farm.sync(self.root, pose)
         self.root.setProperty("preview", aircraft(preview))
         self.root.setProperty("marks", list(marks))

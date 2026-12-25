@@ -152,6 +152,8 @@ def _measure(views, names, frames, samples):
         for name in names:
             view = views[name]
             view.display(pose)
+            if view.farm:
+                view.animate(pose, (i+6)/60)
             begin = time.perf_counter()
             image = view.grabFramebuffer()
             read = time.perf_counter()
@@ -201,7 +203,8 @@ def benchmark(app, output, frames, scene_name="fuyang"):
     camera = image_camera(scene_camera(scene, "refresh"), camera_options)
     source = revision()
     source.update(
-        scene=sha256(SCENES / f"{scene_name}.yaml"), qml=sha256(Path(__file__).with_name("workbench") / "World.qml")
+        scene=sha256(Path(scene_name) if Path(scene_name).is_file() else SCENES / f"{scene_name}.yaml"),
+        qml=sha256(Path(__file__).with_name("workbench") / "World.qml")
     )
     result = {
         "source": source,
@@ -247,7 +250,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--frames", type=int, default=120)
-    parser.add_argument("--scene", default="fuyang", choices=sorted(p.stem for p in SCENES.glob("*.yaml")))
+    parser.add_argument("--scene", default="fuyang", help="场景名或导出后的 YAML")
     args = parser.parse_args()
     if args.frames < 2:
         parser.error("--frames 至少为 2")

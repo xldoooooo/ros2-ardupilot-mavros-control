@@ -84,6 +84,8 @@ def _rounds(path, base, manifest):
                 "jpeg_ms",
                 "gpu_draw_ms",
                 "gpu_read_ms",
+                "physics_ms",
+                "shadow_ms",
                 "total_ms",
                 "event_queue",
                 "packet_queue",
@@ -314,6 +316,7 @@ def _trace(path, manifest, jobs, gap):
     streams = defaultdict(list)
     active = []
     deliveries = []
+    render_cost = defaultdict(list)
     frames = {}
     keys = (
         "truth",
@@ -337,6 +340,9 @@ def _trace(path, manifest, jobs, gap):
             name = row["stream"]
             if name == "frames":
                 deliveries.append(row.get("arrival_ns"))
+                for field in ("physics_ms", "shadow_ms"):
+                    if field in row:
+                        render_cost[field].append(row[field])
                 if manifest["experiment"].get("tag_search"):
                     frames[(row["frame"], row["stamp_ns"])] = {
                         "t": row["t"],
@@ -427,6 +433,7 @@ def _trace(path, manifest, jobs, gap):
     return {
         "curves": trace,
         "tracking": timing,
+        "render_cost": {field: stats(values) for field, values in render_cost.items()},
         "odin_delivery": odin_delivery(streams["raw"]),
         "geometry": surface,
         "crossing": _crossing(path, world, streams),

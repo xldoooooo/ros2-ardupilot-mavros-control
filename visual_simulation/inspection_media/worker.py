@@ -34,6 +34,7 @@ class Delivery:
         self.uuid = peer.execute["id"]
         self.ticket = self.landing = self.waypoints = None
         self.requested, self.pending = {}, []
+        self.saving = None
         self.errors = []
         self.active = self.started = False
         self.projector = UpstreamStatusProjector(
@@ -80,9 +81,18 @@ class Delivery:
         self.requested[row] = request
         self.pending.append(request)
 
+    def advance(self, rows):
+        """Simulate pre-roll without exposing or recording any image."""
+        motion = self.media.sensor.factory.motion
+        if motion:
+            for row in rows:
+                motion.advance(row)
+
     def frame(self, sample):
         """Use the next actual exposure after each received request, never a stale frame."""
         jpeg = self.media.frame(sample)
+        # At most one capture is being verified. Keep 09s ordered on the peer thread.
+        self._collect_photo(wait=bool(self.pending))
         if not self.pending:
             return
         request = self.pending[0]
@@ -97,10 +107,26 @@ class Delivery:
         metadata = dict(request, command_id=self.uuid, point_no=point, exposure=identity)
         last = not any(point.is_inspection for point in self.peer.route.waypoints[row:])
         late = last and self.scenario == "late_photo"
+        job = self.media.photos.submit(
+            self.media.photo, metadata, jpeg, defer=late, corrupt=last and self.scenario == "failed_photo")
+        self.saving = job, request, late
+
+    def _collect_photo(self, *, wait):
+        """Publish a photo only after the original inbox and processing checks complete."""
+        if self.saving is None:
+            return
+        job, request, late = self.saving
+        if not wait and not job.done():
+            return
+        self.saving = None
+        row = request["waypoint_index"]
         try:
-            record = self.media.photo(metadata, jpeg, defer=late, corrupt=last and self.scenario == "failed_photo")
+            record = job.result()
         except RejectedTransfer as exc:
             self.rejected = str(exc)
+            return
+        except Exception as exc:  # noqa: BLE001 - preserve 0D and keep recording after a photo failure.
+            self.errors.append(f"照片处理失败 {exc}")
             return
         if late:
             self.late = record["id"]
@@ -113,6 +139,7 @@ class Delivery:
 
     def finish(self, state):
         """Separate flight completion, media availability and actual wire observations."""
+        self._collect_photo(wait=True)
         dropped = state["dropped"]
         meta = {"command_id": self.uuid, "source_id": SOURCE, "mission_sequence": self.ticket}
         try:

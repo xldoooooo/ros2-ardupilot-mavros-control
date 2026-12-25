@@ -71,7 +71,7 @@ def bounds(path):
 def mesh_buffers(path):
     """Use the same embedded geometry for EGL and independent mesh diagnostics."""
     meta = glb_header(path)
-    blob = path.read_bytes()
+    blob = Path(path).read_bytes()
     offset = 20 + struct.unpack_from("<I", blob, 12)[0]
     size, kind = struct.unpack_from("<I4s", blob, offset)
     if kind != b"BIN\0" or size + offset + 8 != len(blob):
@@ -98,16 +98,27 @@ def mesh_buffers(path):
 def airframe_sections(path):
     """Partition whole triangles by their lowest FLU height, retaining each full face."""
     meta, _, read = mesh_buffers(path)
-    node, = meta["nodes"]
-    if node["name"] != "airframe" or node.keys() & {"matrix", "rotation", "scale", "children"}:
-        raise ValueError("需要平移后的独立 airframe 网格")
     faces = []
-    for primitive in meta["meshes"][node["mesh"]]["primitives"]:
-        if primitive.get("mode", 4) != 4:
-            raise ValueError("机体需要三角面")
-        points = read(primitive["attributes"]["POSITION"]) + node.get("translation", 0)
-        xyz = points[:, [0, 2, 1]] * [1, -1, 1]
-        faces.append(xyz[read(primitive["indices"]).reshape(-1, 3)])
+    for node in meta["nodes"]:
+        if node.keys() & {"matrix", "rotation", "scale", "children"}:
+            raise ValueError("机体组件仅支持平移")
+        x, z, ny = node.get("translation", (0, 0, 0))
+        center = np.array([x, -ny, z])
+        for primitive in meta["meshes"][node["mesh"]]["primitives"]:
+            if primitive.get("mode", 4) != 4:
+                raise ValueError("机体需要三角面")
+            points = read(primitive["attributes"]["POSITION"])
+            xyz = points[:, [0, 2, 1]] * [1, -1, 1]
+            if node["name"].startswith("rotor"):
+                radius = np.linalg.norm(xyz[:, :2], axis=1).max()
+                yield center + [-radius, -radius, xyz[:, 2].min()], center + [radius, radius, xyz[:, 2].max()]
+            elif node["name"] == "gimbal":
+                radius = np.linalg.norm(xyz, axis=1).max()
+                yield center - radius, center + radius
+            elif node["name"] == "airframe":
+                faces.append((xyz + center)[read(primitive["indices"]).reshape(-1, 3)])
+            else:
+                raise ValueError("未知机体组件")
     triangles = np.vstack(faces)
     # Twenty-millimetre bins separate the landing gear from rotors. This
     # affects tightness only. Every face remains inside one enclosing box.

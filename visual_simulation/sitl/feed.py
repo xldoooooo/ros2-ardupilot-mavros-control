@@ -64,8 +64,11 @@ class Feed:
         # EGL owns a thread-affine context. CPU remapping can overlap JPEG.
         workers = 1 if self.gpu else (4 if fast else 3)
         self.pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="downcam")
+        # Context stays on its one owner. JPEG and annotations can overlap the next draw.
+        self.encoding = ThreadPoolExecutor(max_workers=2, thread_name_prefix="jpeg") if self.gpu else None
         device = self.pool.submit(self.renderer.prepare).result()
-        rec.update(downcam_pipeline={"workers": workers, "capacity": self.jobs.maxsize})
+        rec.update(downcam_pipeline={"workers": workers, "encoders": 2 if self.gpu else 0,
+                                     "capacity": self.jobs.maxsize})
         if self.gpu:
             rec.update(egl_device=device)
         self.finished = threading.Event()
@@ -74,6 +77,11 @@ class Feed:
         self.error = None
         self.clock = SampleClock()
         self.last = self.gimbal = self.shared = self.scan = None
+        self.motor_sample = None
+        self.crop = bool(rec.manifest["scene"].get("world", {}).get("crop"))
+        self.drive = []
+        self.drive_slot = -1
+        self.lidar_drive = None
         self.block_until = 0.0
         self.delay_until = 0.0
         self.delivered = 0
@@ -159,8 +167,19 @@ class Feed:
                 speed=self.clock.speed,
             )
             self.last = (source, pose, receipt)
+            # One causal input stream shared by the observer, both cameras and replay.
+            drive = None
+            if self.crop and int(source * 60) > self.drive_slot:
+                self.drive_slot = int(source * 60)
+                motors = self.motor_sample(receipt) if self.motor_sample else {}
+                drive = dict(t=t, source_s=source, pose=pose, **motors)
+                self.rec.append("drive", **drive)
+                if self.lidar_drive is not None:
+                    self.lidar_drive.append(drive)
+                if self.gpu:
+                    self.drive.append(drive)
             if self.gimbal:
-                self.gimbal(source, pose, stamp, receipt)
+                self.gimbal(source, pose, stamp, receipt, drive if self.gpu else None)
             self.schedule.tick(source, t, self.node.waypoint)
             observed = self.schedule.odin(self.odin.sample(source, pose, velocity, gyro))
             if self.block_until > time.monotonic():
@@ -185,8 +204,11 @@ class Feed:
                 exposure["dropped"] += self.backpressure
                 blind = self.occluded or "hide_tags" in self.schedule.until
                 exposure["queued"] = self.jobs.qsize()
-                future = self.pool.submit(self._render, pose, exposure, t, stamp, self.clock.speed,
-                                          source, blind, time.monotonic_ns())
+                queued = time.monotonic_ns()
+                raw = self.pool.submit(self._draw, pose, t, blind, self.drive, queued) if self.gpu else None
+                future = (self.encoding or self.pool).submit(self._render, pose, exposure, t, stamp,
+                                                             self.clock.speed, source, blind, queued, raw)
+                self.drive = []
                 self.jobs.put_nowait(future)
 
     def _receipts(self, *, finish=False):
@@ -205,15 +227,26 @@ class Feed:
                     estimate[axis] += offset
                 self.scan = (stamp, pose, estimate)
 
-    def _render(self, pose, exposure, t, stamp, speed, source, blind, queued_ns):
+    def _draw(self, pose, t, blind, drive, queued_ns):
+        """Capture an owned BGR array and the diagnostics for exactly that frame."""
+        self.renderer.hide = blind
+        self.renderer.factory.inputs = drive
+        wait_s = (time.monotonic_ns() - queued_ns) * 1e-9
+        start = time.perf_counter()
+        frame = self.renderer._image(pose, t)
+        return (frame, start, time.perf_counter()), self.renderer.gpu_times, wait_s
+
+    def _render(self, pose, exposure, t, stamp, speed, source, blind, queued_ns, raw):
         """Process in parallel. Workers never publish or wait for the next FDM sample."""
         renderer = self.blind if blind and not self.gpu else self.renderer
-        if self.gpu:
-            renderer.hide = blind
+        prepared = None
         wait_s = (time.monotonic_ns() - queued_ns) * 1e-9
-        row, data = store_frame(self.rec, renderer, pose, exposure, t, stamp, mjpeg=True, defer_write=True)
         if self.gpu:
-            row.update(renderer.gpu_times)
+            prepared, timings, wait_s = raw.result()
+        row, data = store_frame(self.rec, renderer, pose, exposure, t, stamp, mjpeg=True, defer_write=True,
+                                prepared=prepared)
+        if self.gpu:
+            row.update(timings)
             if blind:
                 row["annotations"] = self.blind.annotations(pose, t=t)
         row.update(speed=speed, source_s=source, occluded=blind, render_wait_s=wait_s)
@@ -279,6 +312,7 @@ class Feed:
         for worker in self.threads:
             worker.join()
         if self.gpu:
+            self.encoding.shutdown()
             self.pool.submit(self.renderer.close).result()
         self.pool.shutdown()
         if self.shared:

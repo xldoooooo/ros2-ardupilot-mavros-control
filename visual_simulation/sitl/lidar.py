@@ -1,6 +1,7 @@
 """Publish synthetic registered XYZ returns to the native CPU planner, without simulated replies."""
 
 import time
+from collections import deque
 
 import numpy as np
 from rclpy.qos import qos_profile_sensor_data
@@ -20,6 +21,15 @@ class Lidar:
         world = rec.manifest["scene"]["world"]
         self.mount = world["lidar"]
         self.boxes = world["boxes"]
+        self.motion = None
+        if world.get("crop") and world.get("quality") != "light":
+            from ..factory import checked_asset
+            from ..factory.contact import Survey
+            from ..factory.rig import Motion, Rig
+
+            rig = Rig(checked_asset(world, "hall"), world.get("origin", [0, 0, 0]))
+            self.motion, self.survey = Motion(world, rig), Survey(world, rig)
+            self.drive = node.feed.lidar_drive = deque()
         self.rng = np.random.default_rng([rec.manifest["seed"], 2])
         self.grid = rays(*self.mount["fov_deg"], self.mount["step_deg"])
         self.node = node
@@ -38,7 +48,12 @@ class Lidar:
         stamp, pose, estimate = sample
         self.previous = stamp
         t = self.rec.seconds(stamp)
-        boxes = boxes_at(self.boxes, t)
+        if self.motion:
+            while self.drive and self.drive[0]["t"] <= t:
+                self.motion.advance(self.drive.popleft())
+            boxes = self.survey.boxes(t, self.motion.pack())
+        else:
+            boxes = boxes_at(self.boxes, t)
         names = [b["id"] for b in boxes]
         if names != self.objects:
             self.rec.event("geometry", "扫描场景更新", t=t, objects=names)

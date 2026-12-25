@@ -220,16 +220,16 @@ document.addEventListener("click",event=>{
 })
 function performanceTables(){
   const measured=rows.filter(r=>r.down)
-  by("performance").innerHTML=table(["批次 / 案例","后端","下视 Hz","下视帧 / 缺","延迟","订阅帧","订阅时延迟","云台 Hz","云台帧 / 缺","控制周期","诊断间隔","跳号 / 超期","ROS 到达","图像","读回","JPEG","写盘"],measured.map(r=>{
+  by("performance").innerHTML=table(["批次 / 案例","后端","下视 Hz","下视帧 / 缺","延迟","订阅帧","订阅时延迟","云台 Hz","云台帧 / 缺","控制周期","诊断间隔","跳号 / 超期","ROS 到达","图像","物理与上传","绘制","其中阴影","读回","JPEG","写盘"],measured.map(r=>{
     const c=r.down,m=r.media,t=r.tracking||{}, freq=m.map(o=>o.hz).filter(Number.isFinite)
     return tr([detailLink(r),e(r.opts.video.backend||"opencv"),n(c.effective_hz,3),c.frames+" / "+c.dropped,pair(c.latency_ms),e(r.active_latency_ms?.samples),pair(r.active_latency_ms),
       freq.length?n(Math.min(...freq),3):"—",m.length?m.reduce((a,v)=>a+v.frames,0)+" / "+m.reduce((a,v)=>a+v.dropped,0):"—",
       pair(t.controller_period_ms),pair(t.tracking_interval_ms),e(t.sequence_breaks)+" / "+e(t.deadline_count_last),pair(t.arrival_ms),
-      pair(c.image_ms),pair(c.gpu_read_ms),pair(c.jpeg_ms),pair(c.write_ms)])
+      pair(c.image_ms),pair(r.render_cost?.physics_ms),pair(c.gpu_draw_ms),pair(r.render_cost?.shadow_ms),pair(c.gpu_read_ms),pair(c.jpeg_ms),pair(c.write_ms)])
   }))
-  by("gimbal").innerHTML=table(["案例","轮","Hz","帧 / 缺","绘制","读回","JPEG","曝光至编码","排队","写入","曝光至封装","积压峰值"],measured.flatMap(r=>r.media.map((m,i)=>{
+  by("gimbal").innerHTML=table(["案例","轮","Hz","帧 / 缺","成像","物理与上传","绘制","其中阴影","读回","JPEG","曝光至编码","排队","写入","曝光至封装","积压峰值"],measured.flatMap(r=>r.media.map((m,i)=>{
     const t=m.timings
-    return tr([detailLink(r),i+1,n(m.hz,3),e(m.frames)+" / "+e(m.dropped),pair(t.render_ms),pair(t.gpu_read_ms),pair(t.jpeg_ms),
+    return tr([detailLink(r),i+1,n(m.hz,3),e(m.frames)+" / "+e(m.dropped),pair(t.render_ms),pair(t.physics_ms),pair(t.gpu_draw_ms),pair(t.shadow_ms),pair(t.gpu_read_ms),pair(t.jpeg_ms),
       pair(t.exposure_to_encoder_ms),pair(t.queue_ms),pair(t.write_ms),pair(t.exposure_to_mux_ms),e(t.event_queue?.max)+" / "+e(t.packet_queue?.max)])
   })))
   by("performance").innerHTML+='<h3>主机交付间隔与实时倍率</h3><p class="note">下视按进入发布或归档前的时间，云台按写入封装管道后的时间计数。平均 Hz 达标可能伴随阻塞和集中交付。对齐预算来自物理采样周期和时钟映射误差。</p>'+table(

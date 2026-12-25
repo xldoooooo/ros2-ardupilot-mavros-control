@@ -49,6 +49,14 @@ def cameras():
     crop = deepcopy(full)
     crop.update(name="fuyang-crop-full", scene="strawberry_fuyang")
     yield crop
+    light = deepcopy(crop)
+    light["name"] = "fuyang-light"
+    light["experiment"]["video"]["backend"] = "opencv"
+    yield light
+    crop60 = deepcopy(crop)
+    crop60["name"] = "fuyang-crop-60"
+    crop60["experiment"]["gimbal_fps"] = crop60["experiment"]["video"]["fps"] = 60
+    yield crop60
 
 
 def boundary():

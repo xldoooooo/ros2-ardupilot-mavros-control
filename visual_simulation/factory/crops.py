@@ -1,6 +1,7 @@
 """Expand a synthetic hydroponic aisle into deterministic, metre-scale proxies."""
 
 import random
+from math import ceil
 
 
 def beds(options):
@@ -22,6 +23,10 @@ def beds(options):
     ):
         raise ValueError("草莓通道、货架和侵入参数不匹配")
     width = length / bays
+    # Bound per-mesh skinning data even for long custom spans. The supporting
+    # posts, tray lengths and number of structural bays remain independent.
+    segments = bays * ceil(width / 2.4)
+    patch = length / segments
     edge = aisle / 2
     lip = float(options["first_lip_m"])
     top = lip + pitch * levels - 0.035
@@ -52,7 +57,7 @@ def beds(options):
         for row in range(levels):
             z = lip + row * pitch
             yield box(f"bed-{side}-{row}", "trough", (mid, y, z - 0.076), (length, depth, 0.152), bays=bays)
-            for i in range(bays):
+            for i in range(segments):
                 # Each linked Blender mesh reaches its outer leaf or fruit at this sample's limit.
                 variant = rng.randrange(5)
                 intrusion = low + (high - low) * variant / 4
@@ -61,8 +66,8 @@ def beds(options):
                 yield box(
                     f"crop-{side}-{row}-{i}",
                     "foliage",
-                    (left + width * (i + 0.5), cy, z + 0.093),
-                    (width, span, 0.388),
+                    (left + patch * (i + 0.5), cy, z + 0.093),
+                    (patch, span, 0.388),
                     variant=variant,
                 )
         yield box(f"lights-{side}", "light", (mid, y, top - 0.019), (length, depth, 0.038), bays=bays)

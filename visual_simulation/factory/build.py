@@ -49,7 +49,21 @@ def verify(world):
             raise ValueError(f"{box['id']} GLB 范围偏离标称碰撞体 {actual.tolist()}")
     if model:
         raise ValueError(f"多余网格 {list(model)}")
-    return bounds(checked_asset(world, "aircraft"))
+    hull = checked_asset(world, "aircraft")
+    sections = bounds(hull)
+    if "rotor1" in sections:
+        from . import glb_header
+        from .propeller import HEIGHT_M, MOTORS
+
+        offsets = {n["name"]: n.get("translation", [0, 0, 0]) for n in glb_header(hull)["nodes"]}
+        h = world["body"]["hub_xy_m"]
+        for i, (sx, sy, _) in enumerate(MOTORS, 1):
+            if not np.allclose(offsets[f"rotor{i}"], [sx*h, HEIGHT_M, -sy*h], atol=1e-6):
+                raise ValueError(f"旋翼 {i} 轴心与机架不符")
+        x, y, z = world["cameras"]["gimbal"]["offset"]
+        if not np.allclose(offsets["gimbal"], [x, z, -y], atol=1e-6):
+            raise ValueError("云台中心与标定不符")
+    return sections
 
 
 def build(source, target, blender):
@@ -118,7 +132,7 @@ def main():
     parser.add_argument("--scene", default="factory")
     output = parser.add_mutually_exclusive_group()
     output.add_argument("--output", type=Path, help="生成独立 YAML 和模型的新目录。省略时更新场景旁的资产。")
-    output.add_argument("--preview", type=Path, help="直接导入现有 GLB，以 Cycles CPU 输出离线预览 PNG。")
+    output.add_argument("--preview", type=Path, help="直接导入现有 GLB，以 Cycles 输出离线预览 PNG。")
     parser.add_argument("--blender", default=shutil.which("blender") or HERE.parent / "local/blender/blender")
     args = parser.parse_args()
     if args.preview:

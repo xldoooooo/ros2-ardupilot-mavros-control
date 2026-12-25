@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import time
 from math import radians
 
 import numpy as np
-from PySide6.QtCore import Signal
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import QStackedWidget, QVBoxLayout, QWidget
 
 from .map_view import GAP_S
@@ -54,6 +55,7 @@ class WorldPanel(QWidget):
         self.pose = self.preview = None
         self.rows = {}
         self.tracks = None
+        self.live_drive = None
         self.dirty = self.fit = True
         self.mode = combo(["二维", "自由", "跟随", "俯视", "侧视", "下视", "云台", "机体"],
                           tip="三维下视为理想针孔预览。原始记录和镜头效果在右侧。")
@@ -67,13 +69,20 @@ class WorldPanel(QWidget):
         self.annotations.setChecked(True)
         self.annotations.toggled.connect(self._hint)
         self.annotations.hide()
-        self.envelope = button("包络", checkable=True, tip="净空评估使用的机身及旋翼包围球")
+        self.envelope = button("包络", checkable=True, tip="红色为主判据五球，橙色为草莓场景追加的护栏检查盒")
         self.envelope.hide()
+        self.wind = button("气流", checkable=True, tip="青色风速、橙色受力、粉色位移、蓝色桨盘与尾流宽度，仅观察画面")
+        self.wind.hide()
+        self.demo = button("演示", checkable=True, tip="11 秒合成气流演示，不连接飞行进程，不修改场景")
+        self.demo.hide()
+        self.demo.toggled.connect(self._demo)
+        self.timer = QTimer(self, timerType=Qt.TimerType.PreciseTimer)
+        self.timer.timeout.connect(self._step)
         self.stack = QStackedWidget()
         self.stack.addWidget(map_view)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        toolbar = row(self.mode, self.cutaway, self.annotations, self.envelope, self.hint)
+        toolbar = row(self.mode, self.cutaway, self.annotations, self.envelope, self.wind, self.demo, self.hint)
         self.map_controls = QWidget()
         self.map_controls.setLayout(self.map.toolbar)
         self.map.toolbar.setContentsMargins(0, 0, 0, 0)
@@ -98,6 +107,7 @@ class WorldPanel(QWidget):
         self.hint.setText(text)
 
     def set_scene(self, scene, camera, *, fit=True):
+        self.demo.setChecked(False)
         if self.scene is None or self.scene.get("name") != scene["name"]:
             self.envelope.setChecked("lidar" in scene.get("world", {}))
         self.scene, self.camera = scene, camera
@@ -109,12 +119,15 @@ class WorldPanel(QWidget):
     def refresh(self):
         """Report unsupported graphics or missing digital assets without closing 2D."""
         if self.mode.currentIndex() == 0:
+            self.demo.setChecked(False)
+            self.demo.hide()
             self.stack.setCurrentWidget(self.map)
             self.map_controls.show()
             self.hint.hide()
             self.cutaway.hide()
             self.annotations.hide()
             self.envelope.hide()
+            self.wind.hide()
             return
         if self.mode.currentText() == "云台" and not self.mode.model().item(6).isEnabled():
             self.mode.setCurrentIndex(1)
@@ -135,6 +148,7 @@ class WorldPanel(QWidget):
                 self.cutaway.toggled.connect(lambda active: self.world.root.setProperty("cutaway", active))
                 self.annotations.toggled.connect(lambda active: self.world.root.setProperty("annotations", active))
                 self.envelope.toggled.connect(lambda active: self.world.root.setProperty("envelope", active))
+                self.wind.toggled.connect(self._wind_changed)
                 self.world.root.setProperty("envelope", self.envelope.isChecked())
                 self.stack.addWidget(view)
             if self.dirty:
@@ -147,12 +161,49 @@ class WorldPanel(QWidget):
             onboard = self.mode.currentText() in ("下视", "云台")
             self.annotations.setVisible(not onboard)
             self.envelope.setVisible(not onboard)
+            self.wind.setVisible(not onboard and self.world.farm is not None)
             self._hint()
             self.hint.show()
             self.display(self.pose, self.rows, self.preview)
         except (ImportError, RuntimeError, ValueError, TypeError, OSError, KeyError, AttributeError) as exc:
             self.mode.setCurrentIndex(0)
             self.warning.emit(f"三维观察不可用，已保留二维和下视  {exc}")
+
+    def _wind_changed(self, enabled):
+        self.world.root.setProperty("windDebug", enabled)
+        self.display(self.pose, self.rows, self.preview)
+
+    def _demo(self, enabled):
+        """Run a local observer timeline. It cannot submit poses to the session."""
+        if enabled:
+            from ..factory.evaluate import demonstration
+
+            self.samples = [demonstration(self.scene["world"], i/60) for i in range(661)]
+            self.started = time.perf_counter()
+            self.timer.start(16)
+            self._step()
+        else:
+            self.timer.stop()
+            farm = self.world.farm
+            farm.motion.seek([], 0.)
+            farm.last = None
+            self.world.root.setProperty("windGlyphs", [])
+            self._hint()
+            self.display(self.pose, self.rows, self.preview)
+
+    def _step(self):
+        t = time.perf_counter() - self.started
+        if t >= 11:
+            self.demo.setChecked(False)
+            return
+        sample = self.samples[int(t*60)]
+        pose = sample["pose"]
+        if self.world.farm.last == sample["t"] and self.world.farm.motion.rows is self.samples:
+            return
+        self.world.display(pose)
+        self.world.animate(pose, t, timeline=self.samples)
+        rpm = self.world.farm.motion.plants.rpm
+        self.hint.setText(f"合成演示 · {t:.1f} s · {np.mean(rpm):.0f} RPM")
 
     def display(self, pose, rows, preview=None, t=None):
         self.pose, self.rows, self.preview = pose, rows, preview
@@ -167,6 +218,14 @@ class WorldPanel(QWidget):
         if self.stack.currentWidget() is self.world:
             from ..render3d import solid
 
+            editor = self.world.farm is not None and not (self.map.record or self.map.read_only)
+            self.demo.setVisible(editor)
+            if self.demo.isChecked():
+                if editor:
+                    self._step()
+                else:
+                    self.demo.setChecked(False)
+                return
             marks = [solid(value["pose"][:3], [.07] * 3, STREAMS[key][1], shape="#Sphere", lit=False)
                      for key, value in rows.items() if value and key != "truth" and self.map.visible_layer(key)]
             self.world.display(pose, preview, marks)
@@ -177,5 +236,10 @@ class WorldPanel(QWidget):
             clock = self.map.t if self.map.record or self.map.read_only else -1
             if t is not None:
                 clock = t
+            if clock >= 0 and self.world.farm and pose is not None:
+                self.world.animate(pose, clock, record=self.map.record, timeline=self.live_drive)
+                status = self.world.farm.motion.plants
+                source = {"rpm": "转速", "pwm": "PWM 估算", "estimate": "高度估算", "missing": "缺失"}
+                self.hint.setText(f"电机 {source[status.source]} · {np.mean(status.rpm):.0f} RPM")
             self.world.planning(clock, self.map.planning.xyz,
                                 self.map.planning.lines)

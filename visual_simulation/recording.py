@@ -64,7 +64,13 @@ def revision():
         if relative.parts[0] != "local":
             digest.update(str(relative).encode())
             digest.update(path.read_bytes())
-    return {"git": commit, "python_sha256": digest.hexdigest()}
+    graphics = hashlib.sha256()
+    for path in sorted(source.glob("*/*")):
+        if path.parent.name in ("workbench", "factory", "egl") and path.suffix in (
+                ".qml", ".vert", ".frag", ".h", ".cpp"):
+            graphics.update(str(path.relative_to(source)).encode())
+            graphics.update(path.read_bytes())
+    return {"git": commit, "python_sha256": digest.hexdigest(), "graphics_sha256": graphics.hexdigest()}
 
 
 class Recorder:

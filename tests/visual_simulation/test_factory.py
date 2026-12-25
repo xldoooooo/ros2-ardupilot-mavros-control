@@ -47,9 +47,22 @@ def test_factory_static_bounds_and_envelope(name):
     h = body["hub_xy_m"]
     centers = [[0, 0, 0]] + [[x, y, 0] for x in (-h, h) for y in (-h, h)]
     radii = [body["body_radius_m"]] + [body["rotor_radius_m"]] * 4
-    vertices = dict(_mesh_points(checked_asset(world, "aircraft")))["airframe"]
-    distances = np.linalg.norm(vertices[:, None] - centers, axis=2)
-    assert np.all(np.any(distances <= radii, axis=1))
+    sections = dict(_mesh_points(checked_asset(world, "aircraft")))
+    if "crop" in world:
+        from visual_simulation.factory.propeller import MOTORS, guard_rails
+
+        assert set(sections) == {"airframe", "gimbal", "rotor1", "rotor2", "rotor3", "rotor4"}
+        for i, (sx, sy, _) in enumerate(MOTORS, 1):
+            radial = np.linalg.norm(sections[f"rotor{i}"][:, :2] - [sx*h, sy*h], axis=1)
+            assert .9 * radii[1] <= radial.max() < radii[1]
+    for component, vertices in sections.items():
+        distances = np.linalg.norm(vertices[:, None] - centers, axis=2)
+        inside = np.any(distances <= radii, axis=1)
+        if component == "airframe" and "crop" in world:
+            # The straight couplers bridge gaps the original five spheres miss.
+            for _, center, size in guard_rails(body):
+                inside |= (np.abs(vertices-center) <= np.array(size)/2).all(axis=1)
+        assert inside.all(), component
 
 
 @pytest.mark.parametrize(("site", "width"), [("jiande", 0.9), ("fuyang", 1.0)])
@@ -75,6 +88,10 @@ def test_planting_clearance_and_replay(site, width, tmp_path):
     cfg.update(aisle_width_m=1.2, rack_depth_m=0.6, encroachment_m=[0.025, 0.025])
     sample = next(b for b in load_scene(scene)["world"]["boxes"] if b["kind"] == "foliage")
     assert sample["center"][1] - sample["size"][1] / 2 == pytest.approx(0.575)
+    for intrusion in (0., .09):
+        cfg.update(encroachment_m=[intrusion, intrusion])
+        patches = [b for b in load_scene(scene)["world"]["boxes"] if b["kind"] == "foliage"]
+        assert all(abs(b["center"][1])-b["size"][1]/2 == pytest.approx(.6-intrusion) for b in patches)
 
 
 def test_factory_distinguishes_moving_obstacles_and_stale_assets():
@@ -89,3 +106,32 @@ def test_factory_distinguishes_moving_obstacles_and_stale_assets():
     world["cameras"]["down"]["offset"][0] += 0.01
     with pytest.raises(ValueError, match="重新生成"):
         checked_asset(world, "aircraft")
+
+
+def test_label_culling_preserves_occlusion_and_encoding():
+    """The upper return leg sees six tiers. Only occluders of prints or tape affect labels."""
+    from visual_simulation.camera import (
+        Projection,
+        Renderer,
+        _line_labels,
+        _tag_labels,
+        _with_obstacles,
+        image_camera,
+        scene_camera,
+    )
+
+    scene = load_scene("strawberry_fuyang")
+    scene["world"]["boxes"].append(
+        {"id": "moving", "center": [0, 0, 0.4], "size": [0.09] * 3, "velocity_m_s": [0.1, 0, 0]}
+    )
+    lens = image_camera(scene_camera(scene, "refresh"), {"rectify": True, "residual_px": 0})
+    renderer = Renderer(scene, lens)
+    for pose in ([-0.1, 0, 2.75, 0, 0, 0], [5.25, -0.03, 1.25, 0.04, 0, 1.2]):
+        projection = Projection(pose, lens, 0)
+        footprint, _ = projection.footprint()
+        full = _with_obstacles(renderer.ground, projection, 0, footprint)
+        labels = renderer.annotations(pose)
+        assert labels["tags"] == _tag_labels(projection, full, footprint)
+        assert labels["lines"] == _line_labels(projection, full, footprint)
+    frame = renderer._image(pose, 0)
+    assert renderer.jpeg(pose, frame=frame) == renderer.jpeg(pose)

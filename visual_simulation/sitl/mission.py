@@ -239,6 +239,7 @@ class Mission:
         self.node.feed.start(self.stack.start_simulator())
         self.wait(lambda: self.node.feed.last, 12, "独立 FDM")
         self.telemetry = Telemetry(self.rec)
+        self.node.feed.motor_sample = self.telemetry.motor_sample
         self.wait(lambda: self.telemetry.heartbeat, 15, "SITL 心跳")
         self.stack.start_ros()
         self.ctrl.enable_control()

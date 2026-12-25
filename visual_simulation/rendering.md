@@ -69,6 +69,8 @@ CPU 为进程 CPU 时间/墙钟，一核 100%。RSS 为进程累计峰值。GPU 
 
 ## 工厂三维与无显示 EGL
 
+草莓场景的动态路径见[三维实测](realism.md)。默认 `world.quality: realtime`，两端读取 GLB 的第二套 UV、程序图集和相同的器官位移表。Qt 使用自定义材质，EGL 使用分层局部阴影和近似高光。工业场景与 `world.quality: light` 保留静态路径。选择 OpenCV 后使用简化盒体。以下二期测量保留原始版本及口径。
+
 [建模和布局](factory/README.md)说明桌面交互、视锥、包络、观察层隐藏与 GLB 生成。三种画面来源须分开使用。
 
 - Blender 仅离线建模和输出 Cycles 预览。工作台以 Qt Quick 3D 显示 GLB、照明、环境光遮蔽和观察标注。工作台的二维预览使用几何投影。

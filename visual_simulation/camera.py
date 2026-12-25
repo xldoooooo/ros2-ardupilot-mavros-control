@@ -395,7 +395,7 @@ def _encode(frame, quality):
     return data
 
 
-def _with_obstacles(ground, projection, t, footprint=None):
+def _with_obstacles(ground, projection, t, footprint=None, *, labels_only=False):
     """Project opaque box silhouettes onto the ground, before lens distortion.
 
     A flat colour proxy models occlusion, independent of the desktop GLB materials.
@@ -410,8 +410,15 @@ def _with_obstacles(ground, projection, t, footprint=None):
     eye = projection.center
     hull = np.vstack((eye[:2], footprint))
     lower, upper = hull.min(axis=0), hull.max(axis=0)
+    near, far = lower, upper
+    if labels_only:
+        # A box outside the hull of the eye, tag papers and tape centrelines
+        # cannot occlude any annotation. Keep the full hull for actual images.
+        marks = np.vstack([eye[:2], *ground.paths, *ground.paper_bounds])
+        near = np.maximum(lower, marks.min(axis=0))
+        far = np.minimum(upper, marks.max(axis=0))
     covers = []
-    for lo, hi in ground.nearby_boxes(np.r_[lower, ground.z], np.r_[upper, eye[2]], t):
+    for lo, hi in ground.nearby_boxes(np.r_[near, ground.z], np.r_[far, eye[2]], t):
         if lo[2] >= eye[2] or hi[2] <= ground.z:
             continue
         xy = np.array([[lo[0], lo[1]], [hi[0], lo[1]], [hi[0], hi[1]], [lo[0], hi[1]]])
@@ -460,10 +467,11 @@ class Renderer:
                 return cv2.imdecode(_encode(frame, effects["jpeg_quality"]), cv2.IMREAD_COLOR)
         return frame
 
-    def jpeg(self, pose, *, effects=None, seed=0, t=0.0, timing=None) -> bytes:
+    def jpeg(self, pose, *, effects=None, seed=0, t=0.0, timing=None, frame=None) -> bytes:
         """Encode once for the production MJPEG handoff without a decode/re-encode."""
         start = time.perf_counter()
-        frame = self._image(pose, t)
+        if frame is None:
+            frame = self._image(pose, t)
         options = {} if effects is None else effects
         image = _effects(frame, options, seed)
         generated = time.perf_counter()
@@ -481,7 +489,7 @@ class Renderer:
         projection = Projection(pose, self.camera, self.ground.z)
         footprint, clipped = projection.footprint()
         valid = len(footprint) >= 3
-        ground = _with_obstacles(self.ground, projection, t, footprint)
+        ground = _with_obstacles(self.ground, projection, t, footprint, labels_only=True)
         return {"valid": valid, "footprint": footprint.tolist(), "footprint_clipped": clipped,
                 "tags": _tag_labels(projection, ground, footprint) if valid else [],
                 "lines": _line_labels(projection, ground, footprint) if valid else []}

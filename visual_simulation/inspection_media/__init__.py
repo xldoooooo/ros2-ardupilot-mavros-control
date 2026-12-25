@@ -65,6 +65,7 @@ class Inspection:
             self.root = self.base / f"round-{self.round:02d}"
             self.root.mkdir()
         self.events.put(("begin", (self.root, scenario)), timeout=5)
+        self.drive = []
         info = self._receive(30)
         if info.get("error"):
             raise RuntimeError(info["error"])
@@ -140,8 +141,13 @@ class Inspection:
         self._post("capture", request)
         self.capture_ns = request["arrival_ns"]
 
-    def sample(self, source, pose, stamp, receipt):
+    def sample(self, source, pose, stamp, receipt, drive=None):
         """Schedule one exposure per source-clock slot without waiting for the encoder."""
+        if drive is not None and not self.closed:
+            self.drive.append(drive)
+            if not self.active and len(self.drive) >= 6:
+                self._post("advance", self.drive)
+                self.drive = []
         if not self.active or self.closed:
             return
         if self.start is None:
@@ -163,8 +169,10 @@ class Inspection:
             self.overload += 1
             return
         self._post("frame", {"frame": slot, "source_s": source, "pose": pose, "sample_ns": stamp,
+                                "drive": self.drive,
                                 "arrival_ns": receipt, "t": self.rec.seconds(stamp),
                                 "event_queue": depth, "posted_ns": time.time_ns()})
+        self.drive = []
 
     def finish(self, *, landed, error):
         """Wait for delivery after the flight outcome is known, including failed flights."""

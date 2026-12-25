@@ -6,6 +6,7 @@
 #include <GL/gl.h>
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
+#include <pybind11/stl.h>
 
 #include <algorithm>
 #include <chrono>
@@ -16,12 +17,14 @@ namespace py = pybind11;
 using Clock = std::chrono::steady_clock;
 template <class T> using Array = py::array_t<T, py::array::c_style | py::array::forcecast>;
 
-namespace {
 void require(bool ok, const char *message) {
     if (!ok)
         throw std::runtime_error(message);
 }
 
+#include "canopy.h"
+
+namespace {
 struct Context {
     EGLDisplay display = EGL_NO_DISPLAY;
     EGLContext context = EGL_NO_CONTEXT;
@@ -41,6 +44,8 @@ struct Context {
 
 class Renderer {
     Context ctx;
+    Canopy crop;
+    Vector eye{}, body{};
     int width, height;
     std::vector<GLuint> lists;
     std::vector<GLuint> textures;
@@ -50,6 +55,32 @@ class Renderer {
     }
 
   public:
+    void farm(int atlas, const std::string &vs, const std::string &fs, float pitch,
+              float lip, float levels, float edge, float gain) {
+        check_current();
+        crop.init(textures.at(atlas), vs, fs, pitch, lip, levels, edge, gain);
+    }
+
+    void prototype(const Array<float> &vertices, const Array<unsigned> &indices) {
+        check_current();
+        crop.add(vertices, indices);
+    }
+
+    void instance(int id, int base, Vector center, Vector half) {
+        crop.meshes.at(id);
+        crop.instances.push_back({id, base, center, half});
+    }
+
+    void motion(const Array<float> &values, Vector camera, Vector vehicle, float fan) {
+        check_current();
+        eye = camera;
+        body = vehicle;
+        crop.fanAngle = fan;
+        crop.state(values);
+    }
+
+    double shadow_ms() const { return crop.shade_ms; }
+
     // Select an explicit EGL device. Reject software renderers in the Python probe.
     Renderer(int w, int h, int index) : width(w), height(h) {
         auto devices = reinterpret_cast<PFNEGLQUERYDEVICESEXTPROC>(eglGetProcAddress("eglQueryDevicesEXT"));
@@ -161,10 +192,14 @@ class Renderer {
             glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
             glEnable(GL_TEXTURE_2D);
             glColor3f(1, 1, 1);
+            crop.draw(matrix.data(), eye.data(), body.data(), w, h);
             // Persistent covers follow the switchable marker layer in the display lists.
-            for (size_t i = 0; i < lists.size(); ++i)
+            for (size_t i = 0; i < lists.size(); ++i) {
                 if (i < lists.size() - covers - skip || i >= lists.size() - covers)
                     glCallList(lists[i]);
+                // The first list is the slab. Printed marks retain their calibrated contrast.
+                if (i == 0 && crop.floor) glUseProgram(0);
+            }
             glStencilFunc(GL_ALWAYS, 0, 255);
             glDisable(GL_TEXTURE_2D);
             glColor3ub(130, 111, 97);
@@ -202,6 +237,11 @@ PYBIND11_MODULE(_warehouse, m) {
         .def(py::init<int, int, int>())
         .def_property_readonly("renderer", &Renderer::renderer)
         .def("texture", &Renderer::texture)
+        .def("farm", &Renderer::farm)
+        .def("prototype", &Renderer::prototype)
+        .def("instance", &Renderer::instance)
+        .def("motion", &Renderer::motion)
+        .def_property_readonly("shadow_ms", &Renderer::shadow_ms)
         .def("mesh", &Renderer::mesh, py::arg("image"), py::arg("vertices"), py::arg("indices"),
              py::arg("label") = 0)
         .def("capture", &Renderer::capture)

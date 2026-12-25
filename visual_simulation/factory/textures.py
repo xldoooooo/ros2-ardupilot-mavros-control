@@ -220,69 +220,106 @@ def floor(bounds, boxes):
 
 def crop_palette():
     """Keep the same atlas packing for the growth room's own materials."""
-    tiles = {k: v for i, (k, v) in enumerate(PALETTE.items()) if i < 48}
+    extra = {
+        "carton0": ("whitefruit", "ded4a7"),
+        "carton1": ("oldleaf", "837138"),
+        "carton2": ("supply", "363937"),
+        "carton3": ("patina", "d2d0c2"),
+    }
+    tiles = dict(extra.get(k, (k, v)) for i, (k, v) in enumerate(PALETTE.items()) if i < 48)
     tiles.update(
         {
-            "foliar0": "599428",
-            "foliar1": "428126",
-            "foliar2": "83b439",
-            "foliar3": "367323",
-            "ripe": "ed2815",
-            "blush": "ee6831",
-            "greenfruit": "caca61",
-            "petal": "fffdf4",
-            "stalk": "78a029",
-            "earth": "423129",
-            "icefan": "56c3b6",
-            "grow": "ffe3ea",
-            "tray": "f2f3eb",
-            "duct": "cbd1cf",
-            "bud": "f8c42b",
-            "inlet": "565e63",
+            "foliar0": "486929",
+            "foliar1": "284c22",
+            "foliar2": "74a239",
+            "foliar3": "375c2b",
+            "ripe": "c81e19",
+            "blush": "df5432",
+            "greenfruit": "b9bf64",
+            "petal": "f8f5df",
+            "stalk": "85a245",
+            "earth": "382f27",
+            "icefan": "66b6a8",
+            "grow": "f9e6ed",
+            "tray": "dfdfd2",
+            "duct": "afb3b0",
+            "bud": "db9e23",
+            "inlet": "343637",
         }
     )
     return tiles
 
 
+def _achenes(base, shade, x, y, name, rng):
+    """Bake a depressed seed pocket, raised achene and wax rim into each latitude band."""
+    shade -= 0.18 * (y - 0.45) ** 2 + 0.19 * np.exp(-((y / 0.14) ** 2))
+    shade += 0.034 * np.sin(17 * x + 9 * y)
+    if name == "blush":
+        pale = np.clip(1.23 - 2.1 * y + 0.084 * np.cos(x * 23), 0, 1)
+        base = base * (1 - pale[..., None]) + pale[..., None] * (147, 194, 214)
+    image = base * shade[..., None]
+    for j in range(11):
+        count = round(7 + 13 * np.sin(np.pi * (j + 1) / 12))
+        for i in range(count):
+            xx = round((i + 0.27 + 0.43 * (j % 2) + rng.uniform(-0.16, 0.16)) * TILE / count)
+            yy = round((j + 0.61) * TILE / 11 + rng.uniform(-4, 4))
+            patch = image[max(yy - 10, 0) : yy + 11, max(xx - 6, 0) : xx + 7]
+            v, u = np.mgrid[: patch.shape[0], : patch.shape[1]]
+            v = v + max(yy - 10, 0) - yy
+            u = u + max(xx - 6, 0) - xx + rng.uniform(-0.13, 0.13) * v
+            r2 = (u / 3.5) ** 2 + (v / 5.9) ** 2
+            ring = np.exp(-1.3 * (r2 - 1.7) ** 2)
+            patch *= (1 - 0.25 * np.exp(-r2) + 0.10 * ring * v / 6)[..., None]
+            kernel = np.exp(-(((u / 1.85) ** 2 + (v / 4.1) ** 2) ** 2))[..., None]
+            seed = np.array((83, 151, 231) if name == "ripe" else (80, 151, 169))
+            patch[:] = patch * (1 - kernel) + seed * kernel * rng.uniform(0.8, 1.13)
+            patch += (np.exp(-1.1 * (u - 0.7) ** 2 - (v + 1.8) ** 2) * 94)[..., None]
+    return np.clip(image, 0, 255).astype(np.uint8)
+
+
 def botanical_tile(name, color, rng):
-    """Veins follow the folded 3-D leaf. Dimpled achenes follow the fruit's latitude UVs."""
+    """Veins follow the midrib. Surface wear and grow diodes stay inside atlas gutters."""
     base = np.frombuffer(bytes.fromhex(color), np.uint8)[::-1]
     y, x = np.mgrid[:TILE, :TILE] / (TILE - 1)
-    shade = rng.normal(1.0, 0.024, (TILE, TILE))
-    if name.startswith("foliar"):
+    shade = rng.normal(1.0, 0.025, (TILE, TILE))
+    if name.startswith("foliar") or name == "oldleaf":
         distance = np.abs(2 * x - 1)
-        shade += 0.18 * y - 0.11 * distance + 0.05 * np.cos(13 * y)
-        shade += 0.32 * np.exp(-((distance / 0.024) ** 2))
-        along = 5.7 * (y + 0.46 * distance + 0.08 * distance**2)
+        shade += 0.11 * y - 0.21 * distance + 0.04 * np.cos(13 * y)
+        shade += 0.47 * np.exp(-((distance / 0.023) ** 2))
+        along = 7.2 * (y + 0.35 * distance + 0.028 * np.sin(distance * np.pi))
         branch = np.abs(along - np.round(along))
-        shade += 0.27 * np.exp(-((branch / 0.039) ** 2)) - 0.08 * np.cos(2 * np.pi * along)
+        shade += 0.32 * np.exp(-((branch / 0.043) ** 2)) - 0.11 * np.cos(2 * np.pi * along)
         secondary = 3.5 * np.sin(3 * along) + distance * 40 + along * 5
         shade += 0.06 * np.sin(2 * secondary) + 0.05 * np.sin(7 * distance + y * 40)
-    if name in ("ripe", "blush", "greenfruit"):
-        shade -= 0.25 * (y - 0.45) ** 2
-        base = np.broadcast_to(base, (TILE, TILE, 3))
-        if name == "blush":
-            pale = (y < 0.6) * np.clip(1.25 - 2.1 * y, 0, 1)
-            base = base * (1 - pale[..., None]) + pale[..., None] * (114, 207, 215)
-        a = np.clip(base * shade[..., None], 0, 255).astype(np.uint8)
-        for j in range(10):
-            count = round(11 + 9 * np.sin(np.pi * j / 10))
-            for i in range(count):
-                xx = round((i + 0.25 + 0.5 * (j % 2)) * TILE / count)
-                yy = round((j + 0.5) * TILE / 10 + rng.uniform(-3, 3))
-                cv2.ellipse(
-                    a, (xx, yy), (4, 7), 0, 0, 360, (15, 42, 148) if name == "ripe" else (34, 99, 135), -1
-                )
-                cv2.ellipse(a, (xx, yy), (2, 4), 12, 0, 360, (67, 180, 226), -1)
-                cv2.circle(a, (xx + 1, yy + 5), 1, (183, 218, 243), -1)
-        return a
+        grain = cv2.resize(rng.normal(0, 1, (17, 17)), (TILE, TILE), interpolation=cv2.INTER_CUBIC)
+        shade += grain * 0.086 + 0.08 * np.sin(42 * distance - along * 5)
+        if name == "oldleaf":
+            # Chlorotic edges and spots break up uniform green runs.
+            pale = np.clip(distance**2 + grain * 0.36, 0, 1)
+            base = (1 - pale[..., None]) * (39, 93, 71) + pale[..., None] * (59, 139, 172)
+            shade -= np.clip((grain - 1) * 0.8, 0, 0.58)
+    if name in ("ripe", "blush", "greenfruit", "whitefruit"):
+        return _achenes(base, shade, x, y, name, rng)
     if name == "grow":
-        shade -= 0.24 * (np.abs(x - 0.5) * 2) ** 6
-        shade += np.sin(y * 44) * 0.1
+        row = np.minimum(abs(y - 0.27), abs(y - 0.73))
+        gap = np.abs(np.mod(x * 36, 1) - 0.5)
+        shade -= 0.23 + 0.4 * (np.abs(y - 0.5) * 2) ** 8
+        shade += np.exp(-((gap / 0.25) ** 4 + (row / 0.12) ** 4)) * 0.4
     if name == "earth":
-        shade += rng.normal(0, 0.22, shade.shape)
-    if name == "tray":
-        shade -= 0.12 * np.exp(-(((y - 0.055) / 0.02) ** 2)) + 0.15 * y**4
+        shade += rng.normal(0, 0.22, shade.shape) + cv2.resize(rng.normal(0, 0.38, (92, 92)), (TILE, TILE))
+        for _ in range(170):
+            center = tuple(int(k) for k in rng.integers(0, TILE, 2))
+            cv2.ellipse(shade, center, (3, 1), rng.uniform(0, 180), 0, 360, rng.uniform(1.1, 2.9), -1)
+    if name in ("tray", "duct", "patina"):
+        shade -= 0.10 * np.exp(-(((y - 0.055) / 0.045) ** 2)) + 0.075 * y**4
+        shade += rng.normal(0, 0.013, (TILE, 1))
+        if name in ("tray", "patina"):
+            stains = cv2.resize(rng.random((8, 54)), (TILE, TILE), interpolation=cv2.INTER_CUBIC)
+            damage = cv2.resize(rng.random((45, 135)), (TILE, TILE))
+            rust = np.clip((stains + damage * 0.54 - 0.9) * 1.8, 0, 1) * (y**3 + 0.18)
+            if name == "tray":
+                rust *= 0.43
+            base = base - rust[..., None] * (116, 97, 68)
     return np.clip(base * shade[..., None], 0, 255).astype(np.uint8)
 
 
@@ -301,7 +338,16 @@ def epoxy(bounds, options):
     slab -= 72 * np.exp(-(((y - edge - 0.22) / 0.28) ** 2))
     slab -= 34 * np.exp(-(((y - 0.19) / 0.038) ** 2))
     slab -= 20 * (np.mod(x, 2.8) < 0.009)
-    result = np.clip(slab[..., None] + (162, 144, 132), 0, 255).astype(np.uint8)
+    # Low-frequency water stains and contact marks from stationary rack feet.
+    for period, gain in ((5, 1.8), (23, 2.4), (117, 3.2)):
+        field = rng.normal(0, gain, (1 + h // period, 1 + w // period))
+        slab += cv2.resize(field, (w, h), interpolation=cv2.INTER_CUBIC)
+    spacing = options["length_m"] / options["bays"]
+    dx = np.mod(x - options["start_x_m"] + spacing / 2, spacing) - spacing / 2
+    slab -= 37 * np.exp(-((dx / 0.1) ** 2 + ((y - edge - 0.015) / 0.13) ** 2))
+    slab -= 16 * np.clip(field.mean() + cv2.resize(field, (w, h)) - 2, 0, 1) * np.minimum(y * 2.4, 1)
+    level = (159, 147, 138) if options["site"] == "fuyang" else (122, 107, 98)
+    result = np.clip(slab[..., None] + level, 0, 255).astype(np.uint8)
     for _ in range(760):
         ix = int(rng.uniform(0, w))
         iy = int(h / 2 + rng.choice((-1, 1)) * pp * rng.uniform(0.21, edge))

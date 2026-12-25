@@ -67,6 +67,12 @@ print(observe(frame))
 
 `result(frame, output_ns, kind, estimate, quality, reason)` 关联源帧、时间戳和时钟。`kind` 是字符串，`estimate` 为对象，`quality` 记录置信度或质量指标，有 `reason` 时为无效。离线例子的 `clock=replay_system` 是回放执行时的时钟，不能与历史采集时间相减估计处理延迟。工作台读取旁置结果会校验帧号和源戳。一般类型可提供 `estimate.label`，详情保留全部字段。新增可视化只改 [image_view.py](workbench/image_view.py)。生产 Tag 返回 ID、Tag 到相机的测量矩阵、角点、轴和重投影，`valid` 表示该帧通过实际采样条件。
 
+## 动态工厂的源时钟
+
+草莓 SITL 记录在 `timeline.jsonl` 增加 `drive`。每个 1/60 秒源时段取首个可用 FDM 样本，`t` 为记录秒，`source_s` 为物理源秒。姿态为 ENU 米、弧度，四个电机按输出号排列。优先读取 `rpm`，其次用 `outputs` 的 PWM 微秒值估计，均没有时按高度和可用的解锁状态估计。旧记录只用自身姿态，界面标明估算或缺失。
+
+两相机各自消化曝光前的全部源行，物理步长为 1/120 s。动态 EGL 的 `frames` 和 `media/gimbal.jsonl` 存 `plant_source_s`、`motor_source`、`phase_rad`、`rpm`、`max_bend_m`、`physics_ms`、`shadow_ms`。渲染总时长包含阴影。下视原有 `render_s` 从实际生成开始计至 JPEG 完成，包含并行编码交接等待 `encode_wait_s`。这些字段供观察和核对，算法仍接收原图及既有相机信息。暂停不推进，倒退时恢复检查点并按源顺序积分。见[模型和验证](factory/physics.md)。
+
 ## 扰动和评价的接入点
 
 - [experiment.py](experiment.py) 定义默认值与输入校验。`odin.bias`、`drift_s`、`drift_m`、`turn_rad`、`noise` 均为水平两项与航向一项，分别对应常偏、每秒、每米、每弧度累计转角及高斯标准差。`jumps` 每项为 `[时刻, dx, dy, yaw_deg]`，`outages` 用左闭右开区间。闭环按 FDM 源秒调度。位置漂移与机体系速度独立，跳变不会构造虚假速度脉冲。

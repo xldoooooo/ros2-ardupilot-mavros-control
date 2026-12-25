@@ -7,7 +7,7 @@ checking the exported bounds and cutting away the near side in the observer.
 import json
 import random
 import sys
-from math import cos, pi, sin
+from math import ceil, cos, pi, sin
 from pathlib import Path
 
 import bpy
@@ -16,13 +16,18 @@ from mathutils import Vector
 AXES = [Vector(v) for v in ((1, 0, 0), (0, 1, 0), (0, 0, 1))]
 STEEL = {"steel", "metal", "enamel", "safety", "shutter", "pipe", "fan", "camera"}
 LIT = {"red", "green", "lamp", "ice", "grow"}
+FRUITS = {"ripe", "blush", "greenfruit", "whitefruit"}
+GREENS = {"foliar0", "foliar1", "foliar2", "foliar3", "oldleaf", "petal", "stalk", "bud"}
 
 
 def materials(path):
     """Use standard glTF PBR nodes only. All material textures are embedded."""
     image = bpy.data.images.load(str(path))
     result = []
-    for name, roughness, metal in (("Paint", 0.78, 0.0), ("Alloy", 0.4, 0.35), ("Lamp", 0.25, 0.12)):
+    surfaces = [("Paint", 0.78, 0.0), ("Alloy", 0.4, 0.35), ("Lamp", 0.25, 0.12)]
+    if "ripe" in tiles:
+        surfaces.extend([("Canopy", 0.54, 0.0), ("Berry", 0.28, 0.0)])
+    for name, roughness, metal in surfaces:
         material = bpy.data.materials.new(name)
         material.use_nodes = True
         nodes = material.node_tree
@@ -41,12 +46,20 @@ def materials(path):
 
 
 class Mesh:
-    """Build flat-shaded faces in one mesh instead of many thousands of draw calls."""
+    """Batch a complete assembly, optionally carrying flexible plant organs."""
 
     def __init__(self, name, origin=(0, 0, 0)):
         self.name = name
         self.origin = Vector(origin)
         self.xyz, self.faces, self.uv, self.mats = [], [], [], []
+        self.organs, self.weights = [], []
+
+    def bind(self, weights):
+        """Attach the last face corners to the current organ before fitting to the bed."""
+        if isinstance(weights, (int, float)):
+            weights = [weights] * (len(self.xyz) - len(self.weights))
+        k = len(self.organs)
+        self.weights.extend((k, weight) for weight in weights)
 
     def quad(self, points, tile, uv=((0, 1), (1, 1), (1, 0), (0, 0))):
         n = len(self.xyz)
@@ -55,7 +68,10 @@ class Mesh:
         row, col = divmod(tiles[tile], 8)
         # Keep filtering inside the tile, including the first few mip levels.
         self.uv.extend(((col + 0.025 + 0.95 * u) / 8, 1 - (row + 0.025 + 0.95 * v) / 8) for u, v in uv)
-        self.mats.append(2 if tile in LIT else int(tile in STEEL))
+        if tile in FRUITS or tile in GREENS:
+            self.mats.append(4 if tile in FRUITS else 3)
+        else:
+            self.mats.append(2 if tile in LIT else int(tile in STEEL))
 
     def block(self, center, size, tile, *, front=None, top=None, axes=AXES):
         c = Vector(center)
@@ -68,7 +84,19 @@ class Mesh:
             (x, y, z, top),
             (x, -y, -z, None),
         ):
-            self.quad((c + d - a - b, c + d + a - b, c + d + a + b, c + d - a + b), t or tile)
+            # Atlas wrapping is local to a tile. Split long panel faces in
+            # metres to avoid stretching a single sample over the whole hall.
+            face = t or tile
+            if "ripe" in tiles and face in ("earth", "wall", "tray", "duct", "patina", "metal", "offwhite"):
+                pitch = 0.31 if face == "earth" else 1.08
+                na, nb = max(1, ceil(a.length * 2 / pitch)), max(1, ceil(b.length * 2 / pitch))
+                da, db = a * (2 / na), b * (2 / nb)
+                for i in range(na):
+                    for j in range(nb):
+                        p = c + d - a - b + da * i + db * j
+                        self.quad((p, p + da, p + da + db, p + db), face)
+            else:
+                self.quad((c + d - a - b, c + d + a - b, c + d + a + b, c + d - a + b), face)
 
     def bar(self, start, end, width, tile, depth=None):
         a, b = Vector(start), Vector(end)
@@ -85,7 +113,16 @@ class Mesh:
         ring = [(u * cos(i * 2 * pi / count) + v * sin(i * 2 * pi / count)) * radius for i in range(count)]
         for i, p in enumerate(ring):
             q = ring[(i + 1) % count]
-            self.quad((a + p, a + q, b + q, b + p), tile)
+            if "ripe" in tiles and (b - a).length > 1:
+                nsteps = ceil((b - a).length)
+                s, t = i / count, (i + 1) / count
+                for j in range(nsteps):
+                    start, end = a.lerp(b, j / nsteps), a.lerp(b, (j + 1) / nsteps)
+                    self.quad(
+                        (start + p, start + q, end + q, end + p), tile, ((0, s), (0, t), (1, t), (1, s))
+                    )
+            else:
+                self.quad((a + p, a + q, b + q, b + p), tile)
         for i in range(0, count, 2):
             p, q, r = ring[i], ring[i + 1], ring[(i + 2) % count]
             self.quad((a, a + r, a + q, a + p), tile)
@@ -93,12 +130,36 @@ class Mesh:
 
     def add(self):
         mesh = bpy.data.meshes.new(self.name)
-        mesh.from_pydata(self.xyz, [], self.faces)
+        if self.organs:
+            # Weld within a shoot for continuous normals across serrations and fruit seams.
+            # Texture seams remain independent because both UV layers are per face corner.
+            if len(self.organs) > 128 or len(self.weights) != len(self.xyz):
+                raise ValueError(f"Invalid organ count or unbound vertices in {self.name}")
+            unique, vertices, faces = {}, [], []
+            for face, material in zip(self.faces, self.mats):
+                indices = []
+                for i in face:
+                    key = (tuple(self.xyz[i]), self.weights[i], material)
+                    if key not in unique:
+                        unique[key] = len(vertices)
+                        vertices.append(self.xyz[i])
+                    indices.append(unique[key])
+                faces.append(indices)
+            mesh.from_pydata(vertices, [], faces)
+            mesh.polygons.foreach_set("use_smooth", [True] * len(faces))
+            mesh["organs"] = json.dumps(self.organs, separators=(",", ":"))
+        else:
+            mesh.from_pydata(self.xyz, [], self.faces)
         for material in palette:
             mesh.materials.append(material)
         mesh.polygons.foreach_set("material_index", self.mats)
         uv = mesh.uv_layers.new(name="Atlas")
         uv.data.foreach_set("uv", [f for p in self.uv for f in p])
+        if self.organs:
+            # glTF flips V on export. Readers receive (zero-based organ id, tip weight).
+            bind = mesh.uv_layers.new(name="Flex")
+            bind.data.foreach_set("uv", [f for k, weight in self.weights for f in (k, 1 - weight)])
+            mesh.uv_layers.active_index = 0
         mesh.update()
         obj = bpy.data.objects.new(self.name, mesh)
         bpy.context.scene.collection.objects.link(obj)
@@ -358,6 +419,12 @@ def plant_parts(world, grow):
             mesh.add()
             continue
         key = box["kind"], tuple(box["size"]), box["center"][1] < 0, box.get("variant")
+        if box["kind"] == "foliage":
+            # Retain the original five intrusion classes, alternate botanical
+            # meshes even where neighbouring bays sample the same clearance.
+            level, segment = map(int, name.split("-")[-2:])
+            box = dict(box, variant=box["variant"] + 5 * ((level + segment) % 2))
+            key += (box["variant"],)
         if key not in prototypes:
             mesh = Mesh(name)
             grow.equipment(mesh, box, world["crop"])
@@ -393,11 +460,14 @@ def export(job):
                 mesh.add()
         else:
             palette = materials(folder / "hull.jpg")
-            mesh = Mesh("airframe")
-            aircraft(mesh, world)
             if world.get("crop"):
-                grow.guards(mesh, world["body"]["hub_xy_m"])
-            mesh.add()
+                from aircraft import build
+
+                build(Mesh, world)
+            else:
+                mesh = Mesh("airframe")
+                aircraft(mesh, world)
+                mesh.add()
         bpy.ops.export_scene.gltf(
             filepath=str(folder / f"{role}.glb"),
             export_format="GLB",

@@ -16,11 +16,12 @@
 - 选二维可量距、拖动物体或编辑表格。比较两次记录时，三维绿色为 A，紫色为 B，显示各自主位姿流的已记录路径。姿态缺测或间隔超过二维地图的阈值时分段。仅在工作台观察层使用这些数据。时间定位、净空跳转和事件检索与二维共用。
 - `fuyang` 延续轻量程序化场景。两种场景的航线与地面标记相同。厂房版本采用独立实物外观、左侧伸出的云台、立柱和木箱，不能把两个场景的运行差异全归因于模型面数。
 
-## 两条草莓栽培通道
+## 草莓工厂的两套参数
 
 [建德](../scenes/strawberry_jiande.yaml)和[富阳](../scenes/strawberry_fuyang.yaml)依据现场图的可见结构生成。用白色栽培槽、分层灯带、青绿色风机、灰蓝地坪、双导轨和带桨罩的机体模拟通道内视野。检出内容只含程序化模型和材质。没有使用现场照片贴图、测绘点云或生产地图。
 
 ```bash
+.venv/bin/python -m visual_simulation.factory.dynamics --build
 .venv/bin/python -m visual_simulation workbench --scene strawberry_jiande
 .venv/bin/python -m visual_simulation workbench --scene strawberry_fuyang
 .venv/bin/python -m visual_simulation.factory.build --scene strawberry_jiande --output visual_simulation/local/planting
@@ -32,9 +33,11 @@
 - [几何生成器](crops.py)按 `seed` 为每排每层每跨独立选取一种植株模块。每段叶片和果实整体向通道内的最大伸出量在 `encroachment_m` 指定区间取五档，默认 12–55 mm，设置 `[0,0]` 可检查完全不外伸的布局。每段存在空隙，碰撞与简化射线使用保守的段包围盒。默认 192 个植株盒，栽培槽、立柱、风机等另计。生成的行在碰撞体表只读。保存 YAML 时仅保留生成参数和手工对象。
 - [栽培建模](grow.py)构造曲面三出叶、叶脉、花、果梗、不同成熟度的草莓、供液管路和灯具。相同模块链接同一张网格，glTF 节点平移后与碰撞盒中心重合。Qt 和 EGL 使用表面三角形。叶隙的可见性、亮度和色彩会与盒状简化相机不同。贴图循环使用，不能据此评估真实成熟度、病斑或果量。
 
+编辑时切换到「机体」或「跟随」并点「演示」，即可观察 11 秒的升速、悬停、掠过与停桨，演示仅改变三维视图。打开「气流」查看风速、受力、位移与桨盘下方一倍高斯宽度。红色球体是原净空判据，橙色护栏盒用于辅助检查。设备依赖、录制命令与结果见[动态验收](../realism.md)。详细设计见[植株与材质](botany.md)、[旋翼与相机](aircraft.md)和[气流模型](physics.md)。
+
 ## 修改布局并导出
 
-只有重新制作资产和离线预览需要 Blender。可用系统包管理器安装 `sudo apt install blender`，或者放在 `visual_simulation/local/blender/blender`。脚本先查 PATH，可传 `--blender /path/to/blender`。本机验证版本为 Blender 4.0.2，需启用标准 glTF 2.0 插件。脚本以工厂设置在后台独立运行，不向项目 Python 安装 bpy。
+只有重新制作资产和离线预览需要 Blender。可用系统包管理器安装 `sudo apt install blender`，或者放在 `visual_simulation/local/blender/blender`。脚本先查 PATH，可传 `--blender /path/to/blender`。本机验证过 Blender 4.0.2，离线 OptiX 参考图使用 4.2.9，需启用标准 glTF 2.0 插件。脚本以工厂设置在后台独立运行，不向项目 Python 安装 bpy。
 
 ```bash
 p=visual_simulation/local/new-hall
@@ -45,7 +48,7 @@ p=visual_simulation/local/new-hall
 .venv/bin/python -m visual_simulation.factory.build --scene "$p/factory.yaml" --preview "$p/preview.png"
 ```
 
-`--output` 创建含 YAML 的新目录。省略时会更新配置所指向的 `hall.glb`、`aircraft.glb` 及 `slab.jpg`。工作台单独另存 YAML 会保留原资源引用。建新布局应先按示例导出独立副本。`--preview` 仅读取现有模型并用 Cycles CPU 渲染首点附近的静态画面，光源与 Qt 观察光照独立。
+`--output` 创建含 YAML 的新目录。省略时会更新配置所指向的 `hall.glb`、`aircraft.glb` 及 `slab.jpg`。工作台单独另存 YAML 会保留原资源引用。建新布局应先按示例导出独立副本。`--preview` 仅读取现有模型，用 Cycles 依次尝试 OptiX、CUDA 与 CPU。光源与 Qt 观察光照独立，支持[指定机位、旋翼快门和植株形变](aircraft.md)。
 
 [建模入口](build.py)读取同一份 YAML，生成[材质图集和地坪](textures.py)，调用 [Blender 建模脚本](blender.py)。脚本为各碰撞体创建一张带名称的网格，按面分配涂装、金属与发光材质。彩色图集嵌入 GLB，纸箱和设备的印刷图案循环使用，条形纹样不承载业务标识。地坪绘入接缝、磨损、警戒线和静态接触阴影。Qt 在此基础上叠加实时环境光遮蔽。货架中的空隙、顶棚管线、灯管、门窗和电机细节仅用于展示。
 
@@ -57,7 +60,7 @@ p=visual_simulation/local/new-hall
 | 障碍 | column、obstacle 分别生成立柱和木箱。含 `active_s` 或 `velocity_m_s` 的对象由运行时按记录秒数绘制，生效区间左闭右开，速度为 ENU 米每秒 |
 | 机体和相机 | `world.body` 定义净空球，`world.cameras` 定义 FLU 米制偏置和角度制旋转。机体示例以固定机架为基础，改变安装位姿或旋翼尺寸后需重新检查包络 |
 
-[Qt 映射](../render3d.py)将 ENU 米转换成厘米 `(x,z,-y) × 100`。Blender 顶点使用 ENU 并减去 `world.origin`，导出为 Y 轴向上的 glTF 米制坐标。Qt 加回原点平移。机体几何使用 FCU 局部 FLU，随记录姿态整体刚性变换。静态碰撞始终取 YAML 的保守整块包围盒。几何相机可以透过空货位，简化射线和净空判定仍按整排外包体处理。编辑态改动静态几何后，工作台会提示 GLB 签名失效并切回简化外观，地坪上的接触阴影和警戒线至重新生成时才更新。
+[Qt 映射](../render3d.py)将 ENU 米转换成厘米 `(x,z,-y) × 100`。Blender 顶点使用 ENU 并减去 `world.origin`，导出为 Y 轴向上的 glTF 米制坐标。Qt 加回原点平移。机体几何使用 FCU 局部 FLU，草莓场景另挂四个局部桨轴和云台。静态碰撞的主判据使用 YAML 保守包围盒。几何相机可以透过空货位，简化射线和净空判定仍按整排外包体处理。编辑态改动静态几何后，工作台会提示 GLB 签名失效并切回简化外观，地坪上的接触阴影和警戒线至重新生成时才更新。
 
 ## 验证
 
@@ -72,7 +75,7 @@ QT_ENABLE_HIGHDPI_SCALING=0 QT_SCALE_FACTOR=1 .venv/bin/python -m visual_simulat
 | 场景 | 静态节点数 | 共享去重后网格数 | 静态三角形数（展开实例） | 飞机三角形数 |
 | --- | ---: | ---: | ---: | ---: |
 | factory | 9 | 9 | 37,572 | 2,384 |
-| strawberry_jiande | 251 | 25 | 1,567,366 | 5,036 |
-| strawberry_fuyang | 251 | 25 | 1,581,794 | 5,036 |
+| strawberry_jiande | 251 | 35 | 2,937,362 | 23,420 |
+| strawberry_fuyang | 251 | 35 | 2,943,278 | 23,420 |
 
-本机 RTX 3080、Qt 6.11.1 实测，三个场景的下视和云台切换观察标注前后，最大通道差值均为 0。下视 1920 × 1200、零残差针孔投影，首点、偏航 +90°、升高至 2.75 m 时，实测 Tag 0 四角最大误差分别为 1.02、0.76、0.91 px。另将通道从 4 m 加宽到 5 m，每排从 14 跨四层改为 12 跨三层，调整木箱、立柱、目标和模型原点至 `[3.4,-0.8,0.2]`，重导出后九个包围盒仍与场景一致。另加沿 +Y 移动的障碍，1 s 出现，3 s 已移动 1.2 m，5 s 消失。这些检查覆盖模型与观察器，不评价闭环吞吐或实机效果。
+以下数值为二期历史对照。RTX 3080、Qt 6.11.1 实测，三个场景的下视和云台切换观察标注前后，最大通道差值均为 0。下视 1920 × 1200、零残差针孔投影，首点、偏航 +90°、升高至 2.75 m 时，实测 Tag 0 四角最大误差分别为 1.02、0.76、0.91 px。另将通道从 4 m 加宽到 5 m，每排从 14 跨四层改为 12 跨三层，调整木箱、立柱、目标和模型原点至 `[3.4,-0.8,0.2]`，重导出后九个包围盒仍与场景一致。另加沿 +Y 移动的障碍，1 s 出现，3 s 已移动 1.2 m，5 s 消失。这些检查覆盖模型与观察器，不评价闭环吞吐或实机效果。
