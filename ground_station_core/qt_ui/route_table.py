@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..waypoint_io import Waypoint
-from .theme import COLORS
+from .theme import COLORS, CONTROL_HEIGHT
 
 # 任务属性列不依赖可见标题；切换布局不移动底层单元格。
 BOOLEAN_FIELDS = {5: "is_inspection", 6: "is_calibration", 8: "continue_window"}
@@ -160,9 +160,12 @@ class RouteTable(QTableWidget):
         for column in BOOLEAN_FIELDS:
             self.setItemDelegateForColumn(column, checks)
         self.setWordWrap(False)
-        self.verticalHeader().hide()
-        # 最小值固定；动态调大 Qt 会给已有行写入单独高度，阻止宽屏恢复默认行高。
-        self.verticalHeader().setMinimumSectionSize(22)
+        # 航点行与编辑控件等高，窗口和航线长度只影响可见行数。
+        rows = self.verticalHeader()
+        rows.hide()
+        rows.setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
+        rows.setMinimumSectionSize(CONTROL_HEIGHT)
+        rows.setDefaultSectionSize(CONTROL_HEIGHT)
         header = self.horizontalHeader()
         header.setMinimumSectionSize(28)
         header.setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
@@ -266,12 +269,12 @@ class RouteTable(QTableWidget):
                 cell.setForeground(QColor(COLORS["muted"]))
                 summary = kind.replace(" + ", "+")
                 if point.is_calibration:
-                    summary += f" · {rule}\nTag {point.calibration_tag_id}"
+                    summary += f" · {rule} · Tag {point.calibration_tag_id}"
                 cell.setData(Qt.ItemDataRole.UserRole, (rule, summary))
                 cell.setText(summary if self.compact else rule)
 
     def set_dense(self, dense: bool) -> None:
-        """短屏保持单行航点，按实际字体留出复选框和数字编辑器所需高度。"""
+        """短屏只压缩表头和列间距，保留完整的航点行。"""
         if dense == self._dense:
             return
         self._dense = dense
@@ -300,7 +303,7 @@ class RouteTable(QTableWidget):
     def _fit(self) -> None:
         """只调整列几何。输入 Tag 期间保持该列可见，以免 Qt 结束编辑。"""
         width = self.viewport().width()
-        # 矮屏若再把任务折成两行，会挤掉下一目标。超长数值只让表内横向滚动。
+        # 矮屏保留全部列，超长数值只让表内横向滚动。
         compact = not self._dense and width < sum(self._widths) + (10 if self.compact else 0)
         if self.state() == self.State.EditingState and self.currentColumn() == 7:
             compact = False
@@ -315,17 +318,9 @@ class RouteTable(QTableWidget):
                     cell.setText(cell.data(Qt.ItemDataRole.UserRole)[int(compact)])
             self.compact_changed.emit(compact)
         widths = self._widths.copy()
-        # 宽裕时增大点击区域，长列表仍保持紧凑。
-        height = max(30, self.fontMetrics().height() + 10,
-                     min(42, self.viewport().height() // max(6, self.rowCount())))
-        if self._dense:
-            height = max(22, self.fontMetrics().height() + 3)
         if compact:
             widths[5:9] = [0] * 4
-            widths[9] = max(self.fontMetrics().horizontalAdvance("巡检+校准 · 重开") + 14,
-                            self._widths[7] + self.fontMetrics().horizontalAdvance("Tag "))
-            height = max(48, self.fontMetrics().lineSpacing() * 2 + 10)
-        self.verticalHeader().setDefaultSectionSize(height)
+            widths[9] = self._widths[7] + self.fontMetrics().horizontalAdvance("巡检+校准 · 重开 · Tag ")
         label_width = self.fontMetrics().horizontalAdvance("已完成") + 8
         self.show_status_text = width - sum(widths) >= label_width
         if self.show_status_text:

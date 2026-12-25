@@ -142,13 +142,13 @@ def test_compact_editor_and_parameters_keep_inputs_across_resize() -> None:
         panel.parameters_button.click()
         QTest.qWait(40)
         assert _visible(panel.table.viewport())
-        dense_height = panel.table.rowHeight(0)
+        row_height = panel.table.rowHeight(0)
         window.resize(1280, 720)
         QTest.qWait(40)
         assert not panel.tools_button.isVisible()
         assert _visible(panel.x_input) and panel.x_input.value() == -2.5
         assert _visible(panel.import_button) and _visible(panel.strategy_combo)
-        assert panel.table.rowHeight(0) > dense_height
+        assert panel.table.rowHeight(0) == row_height
         assert all(not panel.table.isColumnHidden(column) for column in (1, 2, 3))
         panel.x_input.setFocus()
         panel.x_input.selectAll()
@@ -158,6 +158,26 @@ def test_compact_editor_and_parameters_keep_inputs_across_resize() -> None:
         assert _visible(panel.x_input) and panel.x_input.hasFocus()
         assert panel.x_input.cleanText() == "-"
         assert not ros.calls
+    finally:
+        _close_window(window)
+
+
+def test_waypoint_row_height_stays_fixed_when_route_length_changes() -> None:
+    """同一窗口增减航点只改变滚动范围，已有行和新行保持等高。"""
+    window, _ = _window(_operational_snapshot(armed=False))
+    try:
+        window.resize(1600, 1020)
+        window._initialize_simulation()
+        panel = window.waypoints
+        points = tuple(Waypoint(i, 0, 1, 0) for i in range(26))
+        panel.replace_waypoints(points[:4], "短航线")
+        QTest.qWait(40)
+        table = panel.table
+        height = table.rowHeight(0)
+        for route in (points, points[:4]):
+            panel.replace_waypoints(route, "测试")
+            QTest.qWait(40)
+            assert {table.rowHeight(i) for i in range(len(route))} == {height}
     finally:
         _close_window(window)
 
