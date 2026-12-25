@@ -27,7 +27,7 @@ const FFarmChoice& FFarmSettings::Field(int32 Id)
         {TEXT("limit"), TEXT("帧率上限"), TEXT("限制每秒绘制的帧数。\n实际帧率取决于场景和硬件负载。"),
          {TEXT("30 FPS"), TEXT("45 FPS"), TEXT("60 FPS"), TEXT("90 FPS"), TEXT("120 FPS"), TEXT("不限")}, 2},
         {TEXT("vsync"), TEXT("垂直同步"), TEXT("将画面提交与显示器刷新同步，\n减少撕裂，可能增加输入延迟。"), Toggle, 0},
-        {TEXT("stats"), TEXT("显示帧率与帧时间"), TEXT("在场景右上角显示平滑帧率和帧时间。\n按 F1 还可查看拍摄模式与进度。"), Toggle, 0},
+        {TEXT("stats"), TEXT("显示帧率与帧时间"), TEXT("在场景右上角常驻显示帧率和帧时间。\nF1 可查看最近 90 帧的曲线与 P95。"), Toggle, 0},
         {TEXT("focus"), TEXT("景深"), TEXT("巡检和环绕镜头对焦于观察目标。\n自由视角保持清晰，便于检查细节。"), Toggle, 1},
         {TEXT("bloom"), TEXT("泛光"), TEXT("控制 LED 灯条和反光表面周围的光晕。"), Toggle, 1},
         {TEXT("fog"), TEXT("体积雾"), TEXT("模拟厂房空气对光线的散射。\n关闭可降低部分渲染负载。"), Toggle, 1}

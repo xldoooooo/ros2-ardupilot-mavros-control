@@ -3,6 +3,7 @@
 
 #include "CoreMinimal.h"
 #include "FarmSettings.h"
+#include "FarmTurntable.h"
 #include "InputCoreTypes.h"
 
 class AFarmMode;
@@ -10,12 +11,17 @@ class APlayerController;
 class SFarmMenu;
 class FFarmTour;
 
-enum class EFarmPage { Home, Scenes, Aircraft, Modes, Settings, Quit, Pause, Lights, Loading, World };
+enum class EFarmPage
+{
+    Home, Scenes, Aircraft, Modes, Settings, Quit, Pause, Lights, Loading, World,
+    Inspect, KeepDisplay, Details
+};
 enum class EFarmCamera { Free, Follow, Stroll, Orbit, Count };
 enum class EFarmAction
 {
     Tab, Card, Start, Continue, Camera, Pause, Replay, Lights, Home, Back, Quit,
-    Category, Setting, Apply, Defaults, Circuit, ResetLights, LightAll
+    Category, Setting, Apply, Defaults, Circuit, ResetLights, LightAll,
+    Inspect, AutoSpin, ResetSpin, Keep, Info, Spin
 };
 
 struct FFarmCard
@@ -26,6 +32,18 @@ struct FFarmCard
     const TCHAR* Image;
     bool Available;
     EFarmCamera Camera = EFarmCamera::Free;
+    const TCHAR* Description = nullptr;
+};
+
+// Only the observation viewport contributes to the frame-time history.
+struct FFarmTimings
+{
+    static constexpr int32 Capacity = 90;
+    float History[Capacity] = {};
+    int32 Size = 0, Next = 0;
+    float Smooth = 0, P95 = 0, Elapsed = 0;
+    void Reset() { *this = FFarmTimings{}; }
+    void Sample(float Seconds);
 };
 
 class FFarmExplore
@@ -44,6 +62,10 @@ public:
     float Progress() const;
     int32 SourceIndex() const;
     double SourceTime() const;
+    void SetLevel(int32 Index, float Value);
+    int32 ConfirmSeconds() const;
+    const FFarmCard& Info() const;
+    FFarmTurntable Model;
 
     EFarmPage Page = EFarmPage::Home;
     EFarmCamera Camera = EFarmCamera::Free;
@@ -52,7 +74,8 @@ public:
     FFarmSettings Applied, Draft;
     bool bPlaying = false, bPaused = false, bEnded = false, bHUD = false;
     float Speed = 1.2f; // m/s, an indoor walking pace.
-    float FrameMs = 0, SincePage = 0, MessageTime = 0;
+    FFarmTimings Timings;
+    float SincePage = 0, MessageTime = 0;
     FString Message;
 
 private:
@@ -62,6 +85,9 @@ private:
     TSharedPtr<SFarmMenu> Menu;
     TSharedPtr<FFarmTour> Tour;
     EFarmPage QuitFrom = EFarmPage::Home;
+    EFarmPage InfoFrom = EFarmPage::Home;
+    int32 InfoIndex = 0;
+    double ConfirmUntil = 0;
     FString SettingsPath;
     TArray<float> InitialLight;
     bool bLoaded = false, bHoldVelocity = false;
@@ -73,6 +99,8 @@ private:
     void Start();
     void Load();
     void Configure();
+    void CommitSettings();
+    void RevertDisplay();
     void Notice(const FString& Label);
     void Restart();
     void SetCamera(EFarmCamera Next);

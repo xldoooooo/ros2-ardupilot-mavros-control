@@ -43,8 +43,19 @@ void SFarmMenu::Construct(const FArguments&, FFarmExplore* Session)
 
 void SFarmMenu::Refresh()
 {
+    const int32 Previous = Focused;
     Focused = Pressed = INDEX_NONE;
-    bNeedFocus = true;
+    if (App->Page == EFarmPage::Details || App->Page == EFarmPage::Quit)
+        ReturnFocus = Previous;
+    else if (ReturnFocus != INDEX_NONE)
+    {
+        Focused = ReturnFocus;
+        ReturnFocus = INDEX_NONE;
+    }
+    bDragging = false;
+    bNeedFocus = Focused == INDEX_NONE;
+    Emphasis.Reset();
+    LastPaint = 0;
     Zones.Reset();
     Invalidate(EInvalidateWidgetReason::Paint);
 }
@@ -59,6 +70,11 @@ int32 SFarmMenu::At(const FGeometry& G, const FPointerEvent& Event) const
 
 FReply SFarmMenu::OnMouseMove(const FGeometry& G, const FPointerEvent& E)
 {
+    if (bDragging)
+    {
+        Drag(FarmPointer(G, E));
+        return FReply::Handled();
+    }
     if (!E.GetCursorDelta().IsNearlyZero())
     {
         Focused = At(G, E);
@@ -69,12 +85,52 @@ FReply SFarmMenu::OnMouseMove(const FGeometry& G, const FPointerEvent& E)
 
 FReply SFarmMenu::OnMouseButtonDown(const FGeometry& G, const FPointerEvent& E)
 {
-    if (E.GetEffectingButton() == EKeys::LeftMouseButton) Pressed = Focused = At(G, E);
+    if (E.GetEffectingButton() == EKeys::LeftMouseButton)
+    {
+        Pressed = Focused = At(G, E);
+        if (Zones.IsValidIndex(Pressed))
+        {
+            LastDrag = FarmPointer(G, E);
+            const auto& Target = Zones[Pressed];
+            const float Offset = LastDrag.X - Target.Rect.Left;
+            if (Target.Action == EFarmAction::Spin ||
+                (Target.Action == EFarmAction::Circuit && Offset >= 96 && Offset <= 244))
+            {
+                bDragging = true;
+                Drag(LastDrag);
+                return FReply::Handled().SetUserFocus(AsShared()).CaptureMouse(AsShared());
+            }
+        }
+    }
     return FReply::Handled().SetUserFocus(AsShared());
+}
+
+void SFarmMenu::Drag(FVector2f Point)
+{
+    if (!App || !Zones.IsValidIndex(Pressed)) return;
+    const auto& Target = Zones[Pressed];
+    if (Target.Action == EFarmAction::Spin)
+        App->Model.Rotate(Point.X - LastDrag.X, Point.Y - LastDrag.Y);
+    else if (Target.Action == EFarmAction::Circuit)
+        App->SetLevel(Target.Index, FMath::RoundToFloat((Point.X - Target.Rect.Left - 115) * 100 / 113) / 100);
+    LastDrag = Point;
+}
+
+void SFarmMenu::OnMouseCaptureLost(const FCaptureLostEvent&)
+{
+    bDragging = false;
+    Pressed = INDEX_NONE;
 }
 
 FReply SFarmMenu::OnMouseButtonUp(const FGeometry& G, const FPointerEvent& E)
 {
+    if (bDragging)
+    {
+        Drag(FarmPointer(G, E));
+        bDragging = false;
+        Pressed = INDEX_NONE;
+        return FReply::Handled().ReleaseMouseCapture();
+    }
     if (E.GetEffectingButton() == EKeys::RightMouseButton && App) App->Back();
     if (E.GetEffectingButton() == EKeys::LeftMouseButton && Pressed != INDEX_NONE && At(G, E) == Pressed)
         Choose(Pressed, 1, true, FarmPointer(G, E).X);
@@ -85,6 +141,8 @@ FReply SFarmMenu::OnMouseButtonUp(const FGeometry& G, const FPointerEvent& E)
 FReply SFarmMenu::OnMouseWheel(const FGeometry& G, const FPointerEvent& E)
 {
     const int32 Slot = At(G, E);
+    if (App && Zones.IsValidIndex(Slot) && Zones[Slot].Action == EFarmAction::Spin)
+        App->Model.Zoom(E.GetWheelDelta());
     if (Zones.IsValidIndex(Slot) && (Zones[Slot].Action == EFarmAction::Setting || Zones[Slot].Action == EFarmAction::Circuit))
         Choose(Slot, E.GetWheelDelta() > 0 ? 1 : -1);
     return FReply::Handled();
@@ -131,6 +189,12 @@ FReply SFarmMenu::OnKeyDown(const FGeometry&, const FKeyEvent& Event)
     if (Key == EKeys::Escape || Key == EKeys::BackSpace)
     {
         if (!Event.IsRepeat()) App->Back();
+    }
+    else if (App->Page == EFarmPage::Inspect && (Key == EKeys::Left || Key == EKeys::Right ||
+             Key == EKeys::Up || Key == EKeys::Down))
+    {
+        App->Model.Rotate(Key == EKeys::Left ? -25 : Key == EKeys::Right ? 25 : 0,
+                          Key == EKeys::Up ? 20 : Key == EKeys::Down ? -20 : 0);
     }
     else if (Key == EKeys::SpaceBar && App->Page == EFarmPage::Pause)
     {

@@ -2,6 +2,7 @@
 // cameras never enter this path.
 #include "FarmExplore.h"
 #include "FarmMode.h"
+#include "FarmProfile.h"
 #include "SFarmMenu.h"
 #include "FarmTour.h"
 #include "Camera/CameraActor.h"
@@ -12,28 +13,62 @@
 #include "GameFramework/PlayerController.h"
 #include "GameFramework/PlayerInput.h"
 
+void FFarmTimings::Sample(float Seconds)
+{
+    if (Seconds <= 0) return;
+    const float Ms = Seconds * 1000;
+    Smooth = Size ? FMath::Lerp(Smooth, Ms, 1.f - FMath::Exp(-6.f * Seconds)) : Ms;
+    History[Next] = Ms;
+    Next = (Next + 1) % Capacity;
+    Size = FMath::Min(Size + 1, Capacity);
+    Elapsed += Seconds;
+    if (Elapsed < .25f && Size > 1) return;
+    Elapsed = 0;
+    float Recent[Capacity];
+    FMemory::Memcpy(Recent, History, Size * sizeof(float));
+    Algo::Sort(MakeArrayView(Recent, Size));
+    P95 = Recent[FMath::CeilToInt(.95f * Size) - 1];
+}
+
 const TArray<FFarmCard>& FFarmExplore::Cards(EFarmPage Collection)
 {
     static const TArray<FFarmCard> Scenes = {
         {TEXT("fuyang"), TEXT("富阳 · 六米样板段"), TEXT("双侧六层栽培架"), TEXT("aisle"), true},
-        {TEXT("fuyang-full"), TEXT("富阳全厂"), TEXT("即将开放"), TEXT("row"), false},
-        {TEXT("jiande"), TEXT("建德全厂"), TEXT("即将开放"), TEXT("truss"), false}
+        {TEXT("fuyang-full"), TEXT("富阳全厂"), TEXT("即将开放"), TEXT("row"), false, EFarmCamera::Free,
+         TEXT("完整厂房将包含多条栽培通道和设备区。\n当前包仅包含富阳六米样板及其回放。")},
+        {TEXT("jiande"), TEXT("建德全厂"), TEXT("即将开放"), TEXT("truss"), false, EFarmCamera::Free,
+         TEXT("建德的厂房布局和巡检路线需要单独接入。\n预览使用富阳样板占位。")}
     };
     static const TArray<FFarmCard> Aircraft = {
         {TEXT("quad"), TEXT("巡检四旋翼"), TEXT("全包围护框"), TEXT("craft"), true},
-        {TEXT("payload"), TEXT("载荷配置"), TEXT("即将开放"), TEXT("reverse"), false},
-        {TEXT("optics"), TEXT("传感器配置"), TEXT("即将开放"), TEXT("inspect"), false}
+        {TEXT("models"), TEXT("更多机型"), TEXT("即将开放"), TEXT("reverse"), false, EFarmCamera::Free,
+         TEXT("其他机型需配套机体几何、旋翼枢轴和状态定义。\n当前可查看巡检四旋翼的三维模型。")},
+        {TEXT("payload"), TEXT("载荷与传感器"), TEXT("即将开放"), TEXT("inspect"), false, EFarmCamera::Free,
+         TEXT("预留挂载与标定配置。当前使用下视与云台双相机。\n在机库中观察模型不会改变相机内参。")}
     };
     static const TArray<FFarmCard> Modes = {
         {TEXT("free"), TEXT("自由探索"), TEXT("独立控制观察相机"), TEXT("row"), true},
         {TEXT("stroll"), TEXT("自动巡检"), TEXT("沿巡检路线移动"), TEXT("inspect"), true, EFarmCamera::Stroll},
-        {TEXT("pilot"), TEXT("手动驾驶"), TEXT("即将开放"), TEXT("craft"), false},
-        {TEXT("sitl"), TEXT("SITL 联调"), TEXT("即将开放"), TEXT("aisle"), false}
+        {TEXT("pilot"), TEXT("手动驾驶"), TEXT("即将开放"), TEXT("craft"), false, EFarmCamera::Free,
+         TEXT("此处预留仿真飞行输入与飞行状态显示。\n自由探索中的键鼠只控制观察相机。")},
+        {TEXT("sitl"), TEXT("SITL 联调"), TEXT("即将开放"), TEXT("aisle"), false, EFarmCamera::Free,
+         TEXT("预留隔离的软件在环状态流和仿真控制入口。\n当前交互程序只读取本地回放，不连接飞控。")}
+    };
+    static const TArray<FFarmCard> Tools = {
+        {TEXT("editor"), TEXT("场景编辑"), TEXT("即将开放"), TEXT("aisle"), false, EFarmCamera::Free,
+         TEXT("预留栽培架、灯具及设备的布局编辑。\n当前样板的几何和器官编号固定。")},
+        {TEXT("environment"), TEXT("高级环境"), TEXT("即将开放"), TEXT("truss"), false, EFarmCamera::Free,
+         TEXT("预留风场和环境状态设置。\n现可在场景菜单调光，在镜头效果中调整体积雾。")},
+        {TEXT("physics"), TEXT("物理设置"), TEXT("即将开放"), TEXT("row"), false, EFarmCamera::Free,
+         TEXT("预留求解步长、气动与植株响应参数。\n当前回放沿用记录的旋翼相位和植株形变。")}
     };
     if (Collection == EFarmPage::Scenes) return Scenes;
     if (Collection == EFarmPage::Aircraft) return Aircraft;
+    if (Collection == EFarmPage::Settings) return Tools;
     return Modes;
 }
+
+const FFarmCard& FFarmExplore::Info() const { return Cards(InfoFrom)[InfoIndex]; }
 
 const TCHAR* FFarmExplore::CameraName(EFarmCamera View)
 {
@@ -61,16 +96,17 @@ void FFarmExplore::Open()
         SettingsPath = Farm.Output / TEXT("Explore.json");
         Tour = MakeShared<FFarmTour>();
     }
-    if (!FParse::Param(Cmd, TEXT("ExploreDefaults")) && !Applied.Read(SettingsPath))
-        Notice(TEXT("部分设置无法读取，已使用默认值"));
+    const bool ReadOK = FParse::Param(Cmd, TEXT("ExploreDefaults")) || Applied.Read(SettingsPath);
     if (!Tour && !FParse::Param(Cmd, TEXT("RenderOffscreen"))) Applied.ApplyDisplay();
     Menu = SNew(SFarmMenu, this);
     Farm.GetWorld()->GetGameViewport()->AddViewportWidgetContent(Menu.ToSharedRef(), 20);
     Show(EFarmPage::Home);
+    if (!ReadOK) Notice(TEXT("部分设置无法读取，已使用默认值"));
 }
 
 void FFarmExplore::Close()
 {
+    Model.Close();
     if (Menu)
     {
         Menu->Detach();
@@ -85,6 +121,8 @@ void FFarmExplore::Close()
 
 void FFarmExplore::Show(EFarmPage To)
 {
+    if (To != EFarmPage::Inspect && To != EFarmPage::Quit && Model.Image()) Model.Close();
+    if (To != EFarmPage::World) MessageTime = 0;
     Page = To;
     SincePage = 0;
     Velocity = FVector::ZeroVector;
@@ -99,6 +137,7 @@ void FFarmExplore::Show(EFarmPage To)
     Controller->bShowMouseCursor = !World;
     if (World)
     {
+        Timings.Reset();
         Controller->SetInputMode(FInputModeGameOnly().SetConsumeCaptureMouseDown(true));
         // Ignore the warp that occurs when the cursor is re-captured.
         Controller->FlushPressedKeys();
@@ -122,6 +161,9 @@ void FFarmExplore::Notice(const FString& Label)
 
 void FFarmExplore::Back()
 {
+    if (Page == EFarmPage::Details) return Show(InfoFrom);
+    if (Page == EFarmPage::Inspect) return Show(EFarmPage::Aircraft);
+    if (Page == EFarmPage::KeepDisplay) return RevertDisplay();
     if (Page == EFarmPage::Loading) return;
     if (Page == EFarmPage::Quit) return Show(QuitFrom);
     if (Page == EFarmPage::Home)
@@ -141,6 +183,24 @@ void FFarmExplore::Act(EFarmAction Action, int32 Index, int32 Direction)
     using P = EFarmPage;
     switch (Action)
     {
+    case A::Info:
+        if (!Cards(Page).IsValidIndex(Index) || Cards(Page)[Index].Available) return;
+        InfoFrom = Page;
+        InfoIndex = Index;
+        return Show(P::Details);
+    case A::Inspect:
+    {
+        FString Folder = FPaths::ProjectDir() / TEXT("../data");
+        FParse::Value(FarmArguments(), TEXT("FarmData="), Folder);
+        if (!Model.Open(*Farm.GetWorld(), FPaths::ConvertRelativePathToFull(Folder) / TEXT("fuyang")))
+            return Notice(TEXT("三维预览不可用，请检查样板文件"));
+        return Show(P::Inspect);
+    }
+    case A::AutoSpin:
+    case A::Spin:
+        Model.bAuto = !Model.bAuto;
+        return;
+    case A::ResetSpin: return Model.Reset();
     case A::Tab:
         if (P(Index) == P::Quit) QuitFrom = Page;
         if (P(Index) == P::Settings)
@@ -187,6 +247,7 @@ void FFarmExplore::Act(EFarmAction Action, int32 Index, int32 Direction)
         return;
     case A::Category:
         Category = Index;
+        SincePage = 0;
         Menu->Refresh();
         return;
     case A::Setting:
@@ -196,18 +257,17 @@ void FFarmExplore::Act(EFarmAction Action, int32 Index, int32 Direction)
     {
         const bool Resize = Applied.Value[FFarmSettings::Display] != Draft.Value[FFarmSettings::Display] ||
                             Applied.Value[FFarmSettings::Resolution] != Draft.Value[FFarmSettings::Resolution];
-        Applied = Draft;
-        if (Resize && !FParse::Param(FCommandLine::Get(), TEXT("RenderOffscreen"))) Applied.ApplyDisplay();
-        if (bLoaded) Configure();
-        Notice(Applied.Write(SettingsPath) ? TEXT("设置已应用并保存") : TEXT("已应用，配置文件写入失败"));
-        return Back();
+        if (!Resize) return CommitSettings();
+        if (!FParse::Param(FCommandLine::Get(), TEXT("RenderOffscreen"))) Draft.ApplyDisplay();
+        ConfirmUntil = FPlatformTime::Seconds() + 15;
+        return Show(P::KeepDisplay);
     }
+    case A::Keep: return CommitSettings();
     case A::Defaults:
         Draft = FFarmSettings();
         return Notice(TEXT("已重置，应用后生效"));
     case A::Circuit:
-        Farm.Lighting.Set(FFarmLighting::Name(Index), FMath::Clamp(Level(Index) + Direction * .05f, 0.f, 1.f));
-        break;
+        return SetLevel(Index, Level(Index) + Direction * .05f);
     case A::LightAll:
         Farm.Lighting.Set(TEXT("All"), Index);
         break;
@@ -217,6 +277,37 @@ void FFarmExplore::Act(EFarmAction Action, int32 Index, int32 Direction)
         break;
     }
     Farm.ResetViewHistory();
+}
+
+void FFarmExplore::SetLevel(int32 Index, float Value)
+{
+    if (Index < 0 || Index > FFarmLighting::Roof) return;
+    Value = FMath::Clamp(Value, 0.f, 1.f);
+    if (FMath::IsNearlyEqual(Level(Index), Value)) return;
+    Farm.Lighting.Set(FFarmLighting::Name(Index), Value);
+    Farm.ResetViewHistory();
+}
+
+int32 FFarmExplore::ConfirmSeconds() const
+{
+    return FMath::Max(0, FMath::CeilToInt(ConfirmUntil - FPlatformTime::Seconds()));
+}
+
+void FFarmExplore::RevertDisplay()
+{
+    if (!FParse::Param(FCommandLine::Get(), TEXT("RenderOffscreen"))) Applied.ApplyDisplay();
+    Draft.Value[FFarmSettings::Display] = Applied.Value[FFarmSettings::Display];
+    Draft.Value[FFarmSettings::Resolution] = Applied.Value[FFarmSettings::Resolution];
+    Show(EFarmPage::Settings);
+    Notice(TEXT("显示模式和分辨率已还原"));
+}
+
+void FFarmExplore::CommitSettings()
+{
+    Applied = Draft;
+    if (bLoaded) Configure();
+    Show(bPlaying ? EFarmPage::Pause : EFarmPage::Home);
+    Notice(Applied.Write(SettingsPath) ? TEXT("设置已应用并保存") : TEXT("已应用，配置文件写入失败"));
 }
 
 void FFarmExplore::Start()
@@ -395,7 +486,11 @@ void FFarmExplore::Key(FKey Button)
 {
     if (Button == EKeys::Escape) return Back();
     if (Page != EFarmPage::World) return;
-    if (Button == EKeys::F1) bHUD = !bHUD;
+    if (Button == EKeys::F1)
+    {
+        bHUD = !bHUD;
+        if (!Applied.Value[FFarmSettings::Stats]) Timings.Reset();
+    }
     if (Button == EKeys::F2) SetCamera(EFarmCamera((int32(Camera) + 1) % int32(EFarmCamera::Count)));
     if (Button == EKeys::SpaceBar) Act(EFarmAction::Pause);
     if (Camera != EFarmCamera::Free) return;
@@ -411,9 +506,12 @@ void FFarmExplore::Update(float Delta)
     const float Dt = FMath::Clamp(Delta, 0.f, .1f);
     SincePage += Dt;
     MessageTime -= Dt;
-    FrameMs = FMath::Lerp(FrameMs, Delta * 1000.f, 1.f - FMath::Exp(-6.f * Dt));
+    if (Page == EFarmPage::World && SincePage > Dt && (bHUD || Applied.Value[FFarmSettings::Stats]))
+        Timings.Sample(Delta);
     if (Tour) Tour->Tick(*this);
     if (Farm.bFinished) return;
+    if (Page == EFarmPage::KeepDisplay && !ConfirmSeconds()) return RevertDisplay();
+    if (Page == EFarmPage::Inspect) return Model.Update(Dt);
     if (Page == EFarmPage::Loading) return Load();
     if (Page != EFarmPage::World)
     {

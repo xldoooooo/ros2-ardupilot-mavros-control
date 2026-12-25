@@ -522,6 +522,7 @@ void AFarmMode::SetLens()
 // Actor notification alone does not discard the preceding exposure's TSR and lighting history.
 void AFarmMode::ResetViewHistory()
 {
+    if (!Observer) return; // A console dimmer may run while the menu is open.
     Observer->GetCameraComponent()->NotifyCameraCut();
     auto* Player = GetWorld()->GetFirstPlayerController();
     if (Player && Player->PlayerCameraManager) Player->PlayerCameraManager->SetGameCameraCutThisFrame();

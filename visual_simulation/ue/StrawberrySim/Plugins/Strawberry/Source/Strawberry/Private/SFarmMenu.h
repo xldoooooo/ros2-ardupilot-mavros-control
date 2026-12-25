@@ -20,6 +20,7 @@ public:
     virtual FReply OnMouseMove(const FGeometry&, const FPointerEvent&) override;
     virtual FReply OnMouseButtonDown(const FGeometry&, const FPointerEvent&) override;
     virtual FReply OnMouseButtonUp(const FGeometry&, const FPointerEvent&) override;
+    virtual void OnMouseCaptureLost(const FCaptureLostEvent&) override;
     virtual FReply OnMouseWheel(const FGeometry&, const FPointerEvent&) override;
     virtual FReply OnKeyDown(const FGeometry&, const FKeyEvent&) override;
     void Refresh();
@@ -40,8 +41,14 @@ private:
     TSharedPtr<FCompositeFont> Fonts;
     FFarmExplore* App = nullptr;
     mutable int32 Focused = INDEX_NONE;
+    int32 ReturnFocus = INDEX_NONE;
+    mutable TArray<float> Emphasis;
+    mutable float LastPaint = 0;
     mutable bool bNeedFocus = true;
     int32 Pressed = INDEX_NONE;
+    bool bDragging = false;
+    FVector2f LastDrag = FVector2f::ZeroVector;
+    void Drag(FVector2f Point);
     int32 At(const FGeometry&, const FPointerEvent&) const;
     void Choose(int32 Slot, int32 Direction, bool CheckSide = false, float X = 0);
 };

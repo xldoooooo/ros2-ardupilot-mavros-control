@@ -3,6 +3,7 @@
 #include "FarmProfile.h"
 #include "FarmNanite.h"
 #include "FarmMesh.h"
+#include "FarmTurntable.h"
 #include "ImageCore.h"
 #include "Components/StaticMeshComponent.h"
 #include "Engine/StaticMesh.h"
@@ -32,11 +33,13 @@ FVector FromENU(const float* V)
 }
 
 // The GLB winding maps to UE's clockwise winding after the Y reflection.
-bool DecodeMesh(const FJsonObject& Info, const TArray64<uint8>& Data, FProcMeshSection& Section)
+bool DecodeMesh(const FJsonObject& Info, const TArray64<uint8>& Data, FProcMeshSection& Section, int64 Base = 0)
 {
     // Individual patches use 32-bit indices. Their combined archive can exceed 2 GiB.
     int64 Offset;
     if (!Info.TryGetNumberField(TEXT("offset"), Offset)) return false;
+    if (Offset < Base) return false;
+    Offset -= Base;
     const int32 Vertices = Info.GetIntegerField(TEXT("vertices"));
     const int32 Indices = Info.GetIntegerField(TEXT("indices"));
     if (Offset < 0 || Offset % 4 || Vertices <= 0 || Indices <= 0 || Indices % 3 ||
@@ -146,6 +149,65 @@ UTexture2D* StateTable(int32 Rows)
     Result->UpdateResource();
     return Result;
 }
+}
+
+// Read just the aircraft sections by offset. The menu must not load the hall,
+// alter the replay's rotor state or keep a second copy of the complete bay.
+bool FFarmTurntable::LoadModel(AActor& Stand, const FString& Folder, const FVector& Center)
+{
+    const FString Root = Folder / TEXT("sample");
+    TUniquePtr<FArchive> File(IFileManager::Get().CreateFileReader(*(Root / TEXT("geometry.bin"))));
+    FString Json;
+    TSharedPtr<FJsonObject> Scene;
+    if (!File || !FFileHelper::LoadFileToString(Json, *(Root / TEXT("scene.json"))) ||
+        !FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Json), Scene) || !Scene) return false;
+    auto* Solid = LoadObject<UMaterialInterface>(nullptr, TEXT("/Game/Farm/M_Farm.M_Farm"));
+    auto* Glass = LoadObject<UMaterialInterface>(nullptr, TEXT("/Game/Farm/M_Glass.M_Glass"));
+    UTexture2D* Atlas = LoadTexture(Folder / TEXT("aircraft-fine.png"), true, true);
+    UTexture2D* Relief = LoadTexture(Folder / TEXT("aircraft-relief.png"), false, true);
+    if (!Solid || !Glass || !Atlas || !Relief) return false;
+    auto* Skin = UMaterialInstanceDynamic::Create(Solid, &Stand);
+    Skin->SetTextureParameterValue(TEXT("Atlas"), Atlas);
+    Skin->SetTextureParameterValue(TEXT("Relief"), Relief);
+    const auto& Meshes = Scene->GetArrayField(TEXT("meshes"));
+    int32 Loaded = 0;
+    int64 Read = 0;
+    for (const auto& V : Scene->GetArrayField(TEXT("parts")))
+    {
+        const auto& Part = *V->AsObject();
+        if (!Part.GetBoolField(TEXT("body"))) continue;
+        const int32 Index = Part.GetIntegerField(TEXT("mesh"));
+        if (!Meshes.IsValidIndex(Index)) return false;
+        const auto& Info = *Meshes[Index]->AsObject();
+        int64 Base;
+        if (!Info.TryGetNumberField(TEXT("offset"), Base)) return false;
+        const int64 Size = int64(Info.GetIntegerField(TEXT("vertices"))) * Columns * 4 +
+                           int64(Info.GetIntegerField(TEXT("indices"))) * 4;
+        if (Size <= 0 || Base < 0 || Size > File->TotalSize() - Base) return false;
+        TArray64<uint8> Bytes;
+        Bytes.SetNumUninitialized(Size);
+        File->Seek(Base);
+        File->Serialize(Bytes.GetData(), Size);
+        FProcMeshSection Section;
+        if (File->IsError() || !DecodeMesh(Info, Bytes, Section, Base)) return false;
+        const bool Rotor = Part.GetStringField(TEXT("name")).StartsWith(TEXT("rotor"));
+        if (Rotor) Section = Subset(Section, 9);
+        auto* Mesh = Rotor ? BuildFarmMesh({&Section}, Skin) : BuildFarmMesh({&Section}, Skin, 7, Glass);
+        if (!Mesh) return false;
+        const auto& XYZ = Part.GetArrayField(TEXT("center"));
+        if (XYZ.Num() != 3) return false;
+        auto* Item = NewObject<UStaticMeshComponent>(&Stand);
+        Item->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+        Item->SetVisibleInRayTracing(false);
+        Item->SetStaticMesh(Mesh);
+        Item->SetMaterial(0, Skin);
+        Item->SetWorldLocation(Center + 100 * FVector(XYZ[0]->AsNumber(), -XYZ[1]->AsNumber(), XYZ[2]->AsNumber()));
+        Item->RegisterComponent();
+        ++Loaded;
+        Read += Size;
+    }
+    UE_LOG(LogFarm, Display, TEXT("Aircraft preview read %lld bytes for %d components"), Read, Loaded);
+    return Loaded == 6;
 }
 
 // Load only local simulation assets. All distances are converted once at this boundary.

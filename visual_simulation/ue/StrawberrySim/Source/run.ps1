@@ -83,9 +83,17 @@ public static class FarmGpuScheduler {
         }
     }
     $Process.WaitForExit()
-    Set-Content "$Output\render.rc" $Process.ExitCode
+    $Status = $Process.ExitCode
+    # A packaged game can exit normally even when the test aborted early.
+    if (!$Status -and $Flags -contains '-ExploreCheck' -and
+        (!(Test-Path "$Output\render.log") -or
+         !(Select-String -LiteralPath "$Output\render.log" -SimpleMatch 'ExploreCheck passed' -Quiet))) {
+        Write-Warning 'ExploreCheck did not reach the end of the interactive tour.'
+        $Status = 2
+    }
+    Set-Content "$Output\render.rc" $Status
     if (Test-Path "$Output\render.log") {Get-Content "$Output\render.log" -Tail 6}
-    if ($Process.ExitCode) {exit $Process.ExitCode}
+    if ($Status) {exit $Status}
 }
 
 function Invoke-Viewer([string]$Stage, [string[]]$Flags) {
