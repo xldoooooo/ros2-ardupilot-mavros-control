@@ -8,6 +8,7 @@ from sensor_msgs.msg import PointCloud2, PointField
 
 from guided_interfaces.msg import AvoidanceResult
 
+from ..geometry import boxes_at
 from ..scanner import rays, scan
 
 
@@ -37,7 +38,7 @@ class Lidar:
         stamp, pose, estimate = sample
         self.previous = stamp
         t = self.rec.seconds(stamp)
-        boxes = [b for b in self.boxes if "active_s" not in b or b["active_s"][0] <= t < b["active_s"][1]]
+        boxes = boxes_at(self.boxes, t)
         names = [b["id"] for b in boxes]
         if names != self.objects:
             self.rec.event("geometry", "扫描场景更新", t=t, objects=names)

@@ -26,6 +26,9 @@ DEFAULTS = {
     "line_exit_after_s": 0.0,  # Isolated camera failure experiment. Zero leaves it running.
     "correction": "off",
     "inspection": False,  # Local protocol + synthetic gimbal, available only with SITL.
+    "inspection_rounds": [],  # Ordered sorties sharing one flight graph and odometry session.
+    "gimbal_fps": 30,  # Independent virtual side camera, always 1920 x 1080.
+    "cruise_m_s": None,  # An optional per-run straight speed limit, never written to stored profiles.
     "calibration": None,
     "offset": REFRESH_OFFSET,
     "odin": {
@@ -40,6 +43,7 @@ DEFAULTS = {
         "wave": None,
     },
     "video": {
+        "backend": "opencv",
         "rectify": True,
         "residual_px": 0.25,  # Synthetic maximum shift at the four ideal corners.
         "fps": 10.0,
@@ -104,6 +108,16 @@ def load_experiment(path=None):
         cfg["inspection"] and (cfg["baseline_hold_s"] or cfg["correction"] != "multi")
     ):
         raise ValueError("上位机巡检须开启 multi 校准，不能分段悬停")
+    if cfg["inspection_rounds"] != []:
+        from .inspection_media.rounds import validate_rounds
+
+        validate_rounds(cfg)
+    if cfg["gimbal_fps"] not in (30, 60) or (cfg["gimbal_fps"] == 60 and not cfg["inspection"]):
+        raise ValueError("云台支持 30 Hz 或巡检模式下的 60 Hz")
+    speed = cfg["cruise_m_s"]
+    if speed is not None and (cfg["strategy"] != "straight" or isinstance(speed, bool)
+                              or not 0 < speed <= 1.0):
+        raise ValueError("巡航速度仅支持直线且不得超过仿真档案的 1 m/s")
     for flag in ("native_planner", "shared_camera", "shared_recording"):
         if not isinstance(cfg[flag], bool):
             raise TypeError(f"{flag} 必须是布尔值")
@@ -111,6 +125,8 @@ def load_experiment(path=None):
         raise ValueError("共享录像需要 shared_camera")
     if cfg["strategy"] == "avoid" and not cfg["native_planner"]:
         raise ValueError("自主避障需要 native_planner")
+    if cfg["inspection"] and cfg["strategy"] == "hover_on_obstacle" and not cfg["native_planner"]:
+        raise ValueError("上位机巡检不得使用模拟 CHECK_LINE 应答，请单独运行原生遇障悬停")
     if cfg["native_planner"] and (cfg["correction"] != "off" or cfg["strategy"] not in
                                   ("avoid", "hover_on_obstacle")):
         raise ValueError("原生规划仅用于不校准的避障或遇障悬停实验")
@@ -141,11 +157,15 @@ def load_experiment(path=None):
         raise ValueError("视觉退出注入只支持已启用巡线相机的非负秒数")
     _vector(cfg["offset"], 3)
     odin, video = cfg["odin"], cfg["video"]
+    if video["backend"] not in ("opencv", "egl"):
+        raise ValueError("video.backend 仅支持 opencv 或 egl")
+    if video["backend"] == "egl" and (not video["rectify"] or video["residual_px"] != 0):
+        raise ValueError("EGL 传感器必须显式指定 rectify: true, residual_px: 0")
     from .camera import validate_effects
 
     validate_effects(video["effects"])
     if not isinstance(video["rectify"], bool):
-        raise ValueError("video.rectify 需要 true 或 false")
+        raise ValueError("video.rectify 需要 true 或 false")  # noqa: TRY004 - YAML validation uses ValueError.
     residual = video["residual_px"]
     if (isinstance(residual, bool) or not isinstance(residual, (int, float))
             or not 0 <= residual < math.inf):
@@ -214,6 +234,6 @@ def load_experiment(path=None):
             raise ValueError("受力时长须为正数，触发延迟须非负")
         if cfg["correction"] == "off" and not cfg["baseline_hold_s"]:
             raise ValueError("无校准受力对照需要设置 baseline_hold_s")
-    if not isinstance(cfg["metrics"], list) or set(cfg["metrics"]) - {"cross_track"}:
+    if not isinstance(cfg["metrics"], list) or set(cfg["metrics"]) - {"cross_track", "startup_calls"}:
         raise ValueError("未知扩展指标")
     return cfg

@@ -13,7 +13,7 @@ import time
 from geometry_msgs.msg import PoseStamped, TwistStamped
 from nav_msgs.msg import Odometry
 from rclpy.node import Node
-from rclpy.qos import qos_profile_sensor_data
+from rclpy.qos import QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from std_msgs.msg import String
 
 from correction_interfaces.msg import (
@@ -75,9 +75,12 @@ class Observer(Node):
             ("/mavros/local_position/velocity_local", "ekf_velocity"),
         ):
             self.create_subscription(TwistStamped, topic, self._velocity(stream), qos_profile_sensor_data)
+        # Recorder only. Drain bounded observer stalls without changing any
+        # control subscriber, blocking the publisher or filling gaps synthetically.
+        diagnostic_qos = QoSProfile(depth=64, reliability=ReliabilityPolicy.BEST_EFFORT)
         for cls, topic, callback, qos in (
             (ControlStatus, "/onboard_control/status", self._status, qos_profile_sensor_data),
-            (TrackingSample, "/onboard_control/tracking_sample", self._tracking, qos_profile_sensor_data),
+            (TrackingSample, "/onboard_control/tracking_sample", self._tracking, diagnostic_qos),
             (CommandResult, "/onboard_control/command_result", self._command, 50),
             (ExtnavCorrectionStatus, "/extnav/correction_status", self._correction, 32),
             (CorrectionStatus, "/correction_service/status", self._tag, 32),
@@ -225,6 +228,7 @@ class Observer(Node):
             attitude=_rpy(msg.attitude),
             acceleration=_vec(msg.controller_acceleration),
             monotonic_s=msg.monotonic_s,
+            dt_s=msg.dt_s,
             pose_age_s=msg.pose_age_s,
             velocity_age_s=msg.velocity_age_s,
             calibration=msg.calibration_active,

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import csv
 import fcntl
+import hashlib
 import itertools
 import json
 import sys
@@ -28,6 +29,10 @@ def run_experiment(mode, scene, camera, experiment, output, seed, *, flight=None
 
     opts = load_experiment(experiment)
     scene = load_scene(scene)
+    if opts["video"]["backend"] == "egl" and (
+        mode != "sitl" or scene.get("world", {}).get("model") != "factory"
+    ):
+        raise ValueError("EGL 传感器仅用于携带工厂模型的隔离 SITL")
     if mode != "sitl" and any(opts[key] for key in ("inspection", "shared_camera", "native_planner", "disturbances")):
         raise ValueError("巡检媒体、共享采集、原生规划和事件扰动必须使用隔离 SITL")
     if opts["native_planner"] and "lidar" not in scene.get("world", {}):
@@ -79,8 +84,19 @@ def run_experiment(mode, scene, camera, experiment, output, seed, *, flight=None
         from .sitl.isolation import launch
 
         code = launch(spec)
-        if not (folder / "manifest.json").exists():
+        manifest = folder / "manifest.json"
+        if not manifest.exists():
             return code or 1
+        # Only the parent which waited for this namespace can conclude that
+        # an unfinished manifest belongs to an exited worker.
+        state = json.loads(manifest.read_text())
+        if state.get("status") == "running":
+            import time
+
+            state.update(status="interrupted", finished_ns=time.time_ns(),
+                         error=f"隔离进程异常退出，返回码 {code}，缺少终态与清理回执")
+            write_json(manifest, state)
+            code = code or 1
     recording = Recording(folder)
     summary = evaluate(recording)
     write_json(folder / "metrics.json", summary)
@@ -134,15 +150,26 @@ def _from_log(opt, experiment):
     return 0 if done else 1
 
 
-def _missing_evidence(folder, summary):
+def _missing_evidence(folder, summary, evidence, recheck):
     """Check the actual files referenced by the timeline without loading all poses into RAM."""
     counts = {"frames": summary["camera"]["frames"], "scans": summary.get("scan_count")}
+    line_events = []
+    ready = segments = 0
     timeline = folder / "timeline.jsonl"
     try:
         with timeline.open("rb") as stream:
             for line in stream:
                 if not line.endswith(b"\n"):
                     return ["timeline.jsonl 末行不完整"]
+                if line.startswith(b'{"stream":"events",') and b'"stage":"line_' in line:
+                    line_events.append(json.loads(line))
+                    continue
+                if line.startswith(b'{"stream":"plans",'):
+                    plan = json.loads(line)
+                    if plan["ready"]:
+                        ready += 1
+                        segments += len(plan["segments"])
+                    continue
                 if not line.startswith((b'{"stream":"frames",', b'{"stream":"scans",')):
                     continue
                 item = json.loads(line)
@@ -150,14 +177,38 @@ def _missing_evidence(folder, summary):
                 path = Path(item["path"])
                 if path.parent != Path(name) or not (folder / path).stat().st_size:
                     return [f"记录文件无效 · {path}"]
+                if recheck and item.get("sha256"):
+                    from .recording import sha256
+
+                    if sha256(folder / path) != item["sha256"]:
+                        return [f"记录文件摘要不一致 · {path}"]
                 if counts[name] is not None:
                     counts[name] -= 1
     except (KeyError, ValueError, OSError, TypeError) as exc:
         return [str(exc)]
+    if evidence.get("planner"):
+        evidence.update(planner=bool(ready), ready_plans=ready, segments=segments)
+    if line_events:
+        from .line.collect import reacquisitions
+
+        evidence["line_reacquired"] = bool(next(reacquisitions(line_events), None))
     return [f"{name} 与指标数量不一致" for name, count in counts.items() if count]
 
 
-def _case_result(case, folder, code):
+def _case_result(case, folder, code, *, recheck=False):
+    """A damaged record must not suppress later independent experiments."""
+    try:
+        return _inspect_case(case, folder, code, recheck)
+    except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError) as exc:
+        return {
+            "name": case["name"], "record": folder.name, "seed": case.get("seed"),
+            "outcome": "incomplete", "code": code, "expected": case.get("expect", "complete"),
+            "status": None, "error": str(exc), "evidence": {}, "evidence_complete": False,
+            "missing": [f"无法核实记录 · {exc}"], "unmet": {}, "passed": False,
+        }
+
+
+def _inspect_case(case, folder, code, recheck):
     """Check the terminal status and any requested protocol evidence separately."""
     manifest, metrics = folder / "manifest.json", folder / "metrics.json"
     actual = json.loads(manifest.read_text()) if manifest.is_file() else {}
@@ -170,6 +221,8 @@ def _case_result(case, folder, code):
         ok = ok and any(reason in (actual.get("error") or "") for reason in reasons)
     evidence = {}
     missing = [p.name for p in (manifest, metrics) if not p.is_file()]
+    if actual.get("status") in ("running", "interrupted"):
+        missing.append(f"隔离进程未正常结束（返回码 {code}）")
     if metrics.is_file():
         summary = json.loads(metrics.read_text())
         ok = ok and summary["status"] == actual.get("status")
@@ -188,20 +241,29 @@ def _case_result(case, folder, code):
                 "fused": sum(j["times"]["fused"] is not None for j in jobs),
                 "released": sum(j["camera_released"] is True for j in jobs),
             }
+            if actual.get("experiment", {}).get("inspection") and not actual.get("inspection"):
+                missing.append("巡检业务终态与媒体记录")
             if media := actual.get("inspection"):
                 evidence.update(
                     terminal=media.get("terminal"),
                     photos=media.get("photos"),
                     recording_frames=media.get("frames"),
                     media_drops=media.get("dropped"),
+                    rounds=media.get("rounds", 1),
+                    terminals=media.get("terminals", [media.get("terminal")]),
                 )
                 try:
-                    from .inspection_media.__main__ import verify
+                    from .inspection_media.__main__ import MissedTarget, verify
 
-                    check = verify(
-                        folder, media["terminal"], require_search=case.get("require_search", False)
-                    )
+                    try:
+                        check = verify(
+                            folder, media["terminal"], require_search=case.get("require_search", False)
+                        )
+                    except MissedTarget as exc:
+                        check = exc.result
+                        evidence["visibility_error"] = str(exc)
                     evidence["command_id"] = check["command_id"]
+                    evidence["command_ids"] = check.get("command_ids", [check["command_id"]])
                     evidence["video_hz"] = check.get("effective_hz")
                 except (ImportError, OSError, TypeError, ValueError, KeyError, RuntimeError) as exc:
                     missing.append(f"媒体复核失败 · {exc}")
@@ -213,19 +275,27 @@ def _case_result(case, folder, code):
             evidence["landed"] = summary.get("landed")
             evidence["ever_armed"] = summary.get("ever_armed")
             evidence["actions"] = summary.get("disturbances", [])
+            evidence["downcam_drops"] = summary["camera"]["dropped"] if "camera" in summary else None
             if actual.get("status") == "complete" and not actual.get("preflight"):
                 missing.append("飞前自检")
         if "camera" in summary:
-            missing.extend(_missing_evidence(folder, summary))
+            missing.extend(_missing_evidence(folder, summary, evidence, recheck))
+        cfg = actual.get("experiment", {})
+        if (cfg.get("native_planner") and actual.get("status") == "complete"
+                and (not evidence.get("planner") or (cfg["strategy"] == "avoid" and not evidence.get("segments")))):
+            missing.append("原生规划回执或有效轨迹")
     else:
         ok = False
     mismatch = {k: v for k, v in case.get("check", {}).items() if k not in evidence or evidence[k] != v}
+    if "visibility_error" in evidence:
+        mismatch["visibility_error"] = None
     passed = ok and not mismatch and not missing
+    outcome = "completed" if expected == "complete" else "expected_failure"
     return {
         "name": case["name"],
         "record": folder.name,
         "seed": actual.get("seed"),
-        "outcome": ("completed" if expected == "complete" else "expected_failure") if passed else "unmet",
+        "outcome": outcome if passed else ("incomplete" if missing else "unmet"),
         "code": code,
         "expected": expected,
         "status": actual.get("status"),
@@ -300,7 +370,7 @@ def _progress(output, rows):
         output / "summary.json",
         {
             key: sum(row.get("outcome") == key for row in rows)
-            for key in ("completed", "expected_failure", "unmet")
+            for key in ("completed", "expected_failure", "unmet", "incomplete")
         },
     )
 
@@ -338,6 +408,42 @@ def _batch(path, output, resume=False):
         return _cases(path, plan, cases, names, output, resume)
 
 
+def _resolve(path, case):
+    """Fingerprint resolved YAML inputs, including external camera and experiment files."""
+    from .camera import load_camera, scene_camera
+
+    values = deepcopy(case)
+    for key in ("scene", "camera", "experiment"):
+        if isinstance(values.get(key), str) and Path(values[key]).suffix:
+            values[key] = str(path.parent / values[key])
+    scene = load_scene(values.get("scene", "standard"))
+    for layer, data in values.get("replace", {}).items():
+        scene[layer] = data
+    if isinstance(values.get("experiment"), dict):
+        profile = values["experiment"].get("calibration")
+        if isinstance(profile, str) and Path(profile).suffix:
+            values["experiment"]["calibration"] = str((path.parent / profile).resolve())
+    if values.get("overrides"):
+        values["experiment"] = {**load_experiment(values.get("experiment")), **values["overrides"]}
+    cfg = load_experiment(values.get("experiment"))
+    camera = values.get("camera", "refresh")
+    inputs = [load_scene(scene), cfg, scene_camera(scene, camera), load_camera(cfg["calibration"] or camera)]
+    fingerprint = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
+    return values, scene, fingerprint
+
+
+def _previous_inputs(folder):
+    """Verify legacy folders against what was actually flown, including lens distortion."""
+    try:
+        m = json.loads((folder / "manifest.json").read_text())
+        sensor = folder / "sensor_calibration.yaml"
+        calibration = yaml.safe_load(sensor.read_text()) if sensor.is_file() else m["calibration"]
+        inputs = [m["scene"], m["experiment"], m["camera"], calibration]
+        return hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
+    except (OSError, KeyError, ValueError, TypeError, yaml.YAMLError) as exc:
+        raise ValueError(f"无法核实早期输入 {folder}，原记录已保留") from exc
+
+
 def _cases(path, plan, cases, names, output, resume):
     completed = {}
     if resume and (output / "batch.json").is_file():
@@ -356,10 +462,21 @@ def _cases(path, plan, cases, names, output, resume):
             raise ValueError("实验记录目录无效")
         folder = output / previous
         if prior.get("passed"):
-            actual = _case_result(case, folder, prior.get("code"))
+            from .recording import sha256
+
+            _, _, fingerprint = _resolve(path, case)
+            if (prior.get("input_sha256") or _previous_inputs(folder)) != fingerprint:
+                raise ValueError(f"{name} 引用的场景、镜头或配置不一致，保留记录，请使用新批次")
+            actual = _case_result(case, folder, prior.get("code"), recheck=True)
+            actual["input_sha256"] = fingerprint
+            if actual["passed"]:
+                manifest = json.loads((folder / "manifest.json").read_text())
+                if any(not Path(src).is_file() or sha256(src) != digest
+                       for src, digest in manifest.get("assets", {}).items()):
+                    raise ValueError(f"{name} 资产发生变更，保留记录，请使用新批次")
             if not actual["passed"]:
                 raise ValueError(f"保留未完成或不一致记录 {folder}，请核实已通过的原始证据")
-            if command := actual["evidence"].get("command_id"):
+            for command in actual["evidence"].get("command_ids", []):
                 if command in commands:
                     raise ValueError("批次包含重复的 03 UUID")
                 commands.add(command)
@@ -374,21 +491,10 @@ def _cases(path, plan, cases, names, output, resume):
                 number += 1
             folder = output / f"{name}.attempt-{number}"
             print(f"保留此前记录，续跑至 {folder.name}", flush=True)
-        values = deepcopy(case)
         error = None
-        for key in ("scene", "camera", "experiment"):
-            if isinstance(values.get(key), str) and Path(values[key]).suffix:
-                values[key] = str(path.parent / values[key])
+        fingerprint = None
         try:
-            scene = load_scene(values.get("scene", "standard"))
-            for layer, data in values.get("replace", {}).items():
-                scene[layer] = data
-            if isinstance(values.get("experiment"), dict):
-                profile = values["experiment"].get("calibration")
-                if isinstance(profile, str) and Path(profile).suffix:
-                    values["experiment"]["calibration"] = str((path.parent / profile).resolve())
-            if values.get("overrides"):
-                values["experiment"] = {**load_experiment(values.get("experiment")), **values["overrides"]}
+            values, scene, fingerprint = _resolve(path, case)
             code = run_experiment(
                 values.get("mode", "sample"),
                 scene,
@@ -401,7 +507,8 @@ def _cases(path, plan, cases, names, output, resume):
             print(f"{name} · {exc}", file=sys.stderr)
             code, error = 1, str(exc)
         result = _case_result(case, folder, code)
-        if command := result["evidence"].get("command_id"):
+        result["input_sha256"] = fingerprint
+        for command in result["evidence"].get("command_ids", []):
             if command in commands:
                 result.update(passed=False, outcome="unmet", error="不同案例复用同一个 03 UUID")
             commands.add(command)

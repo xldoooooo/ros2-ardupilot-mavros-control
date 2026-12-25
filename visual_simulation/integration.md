@@ -17,7 +17,7 @@ env -u DISPLAY -u WAYLAND_DISPLAY .venv/bin/python -m visual_simulation batch "$
 .venv/bin/python -m visual_simulation.inspection_media "$d/paired"/round-{one,two}
 ```
 
-第一条批次只测固定姿态曝光。后两条各自启动隔离飞控和本机 WebSocket，执行 02/03、起飞、到点抓拍、校准、降落与媒体交付。十点批次约需七分钟。每轮使用新进程和独立媒体目录，不复用 03 UUID。要转入后台可用 `nohup env -u DISPLAY -u WAYLAND_DISPLAY .venv/bin/python -m visual_simulation batch "$v/experiments/inspection.yaml" --output "$d/manual" >"$d/manual.log" 2>&1 </dev/null &`。建议串行，不在同一主机同时编译和跑多组编码。
+第一条批次只测固定姿态曝光。后两条各自启动隔离飞控和本机 WebSocket，执行 02/03、起飞、到点抓拍、校准、降落与媒体交付。十点批次约需七分钟。该计划每轮使用新进程和独立媒体目录，不复用 03 UUID。若要在同一套飞控、定位、校准服务与上位机连接上连续运行，改用 [resident.yaml](inspection_media/resident.yaml) 或 [recovery.yaml](inspection_media/recovery.yaml)，详细操作见[综合验收](phase2-results.md)。要转入后台可用 `nohup env -u DISPLAY -u WAYLAND_DISPLAY .venv/bin/python -m visual_simulation batch "$v/experiments/inspection.yaml" --output "$d/manual" >"$d/manual.log" 2>&1 </dev/null &`。建议串行，不在同一主机同时编译和跑多组编码。
 
 | 目的 | 计划或入口 |
 | --- | --- |
@@ -27,14 +27,15 @@ env -u DISPLAY -u WAYLAND_DISPLAY .venv/bin/python -m visual_simulation batch "$
 | 按航点、事件、源时刻扰动，独立验证报戳和传输延迟 | [interruptions.yaml](experiments/interruptions.yaml) |
 | 巡检拒绝、接管、传感器/照片失败、寻码期间不重拍 | [协议、抓拍、成品及复核](inspection_media/README.md) |
 | 原生点云绕柱、遇障等待、移除后恢复、封堵保护 | [avoidance.yaml](experiments/avoidance.yaml)，先按下文构建 |
+| 常驻多轮、双路成像和大批次 | [后台计划与报告](phase2-results.md)、[建模与布局](factory/README.md) |
 | 单机结果与保真度边界 | [验收与实测](integration-results.md)、[三维性能](rendering.md) |
 
 ### 批次与证据
 
 `defaults` 提供运行参数和验收判据的默认值，`cases` 中每例有唯一名称。同名字段整体覆盖，单例指定 `check` 时须写全该例判据。`replace` 整体替换场景指定层。可选 `matrix` 将每例与所列轴做笛卡尔积。支持 `scene`、`camera`、`seed`、`strategy`、`fault`、`correction`、`generator`、`tracker`。相对配置路径以计划文件为基准。镜头选择与机型绑定，不跨机复用外参。
 
-- `batch.json` 按例保留期望、终态、证据、缺项和实际目录 `record`。`results.csv` 方便筛选，`summary.json` 分开统计任务完成、符合预期的失败和未达要求。只有 `completed` 计入完成数。`expect: failed` 必须提供非空的 `reason`，建议同时用 `check` 核对保护动作，例如 `landed: true`、`fused: 0`。原因可为可接受原因列表，不能用进程报错代替保护。退出码 0 表示全部符合预期，1 表示未满足，130 表示中断。
-- 中断后原命令加 `--resume`，指定相同 `--output`。目录锁阻止并发写入。核对原计划、已通过记录的状态和指标，媒体批次额外复算文件摘要及解码 PTS。失败或中断的目录原样保留，新尝试使用 `.attempt-2` 等后缀。输入文件、代码或原生构建变化后应使用新目录，计划核对不覆盖外部引用文件的全部变化。
+- `batch.json` 按例保留期望、终态、证据、缺项和实际目录 `record`。`results.csv` 方便筛选，`summary.json` 分开统计完成、符合预期的失败、未达要求和证据不全。只有 `completed` 计入完成数。`expect: failed` 必须提供非空的 `reason`，建议同时用 `check` 核对保护动作，例如 `landed: true`、`fused: 0`。原因可为可接受原因列表，不能用进程报错代替保护。退出码 0 表示全部符合预期，1 表示未满足，130 表示中断。
+- 中断后原命令加 `--resume`，指定相同 `--output`。目录锁阻止并发写入。核对原计划、解析后的场景与镜头、实验配置、资产摘要以及已通过记录的状态、指标和下视原片。媒体批次额外复算文件摘要及解码 PTS。旧版未存摘要的原片只检查文件及计数。失败或中断的目录原样保留，新尝试使用 `.attempt-2` 等后缀。输入文件、代码或原生构建变化后应使用新目录，计划核对不覆盖外部引用文件的全部变化。
 - 单例保存 `manifest.json`、有效场景/镜头/算法/实验 YAML、`timeline.jsonl`、下视原片、服务日志、飞行票据、BIN 和 `metrics.json`。自动实验有 `reproduce` 命令。V5 的交互节奏需人工复现，`executions`、`task_results` 和时间线记录多次执行。查看 `timing.clock`，新数据用单调时钟，旧数据仅能按接收 Unix 时间估算。读回命令如下。
 
 ```bash
@@ -48,7 +49,7 @@ r="$d/paired/round-two"
 
 ## 用 V5 手动飞行
 
-1. 运行 `.venv/bin/python -m visual_simulation station --scene fuyang`。也可在未连接、无任务且关闭自动实机连接的 V5 右击「初始化仿真」或顶栏，选「高保真巡检」。将停止当前上位机模块。退出仿真后原界面恢复，需手动重连。直接入口不启动外部通讯。当前支持 refresh 下视档案、odom 直线和逐码校准，其他策略从独立批次启动。
+1. 运行 `.venv/bin/python -m visual_simulation station --scene fuyang`。也可在未连接、无任务且关闭自动实机连接的 V5 右击「初始化仿真」或顶栏，选「高保真巡检」。将停止当前上位机模块。退出仿真后原界面恢复，需手动重连。直接入口不启动外部通讯。支持 refresh 下视、直线、巡线与自动寻码。可另启动原生规划会话做遇障悬停与自主避障。组合限制和锁定规则见 [V5 手动策略](station.md)。
 2. 自检完成后静置待命。场景有两排货架、三个物理码、独立的 `configured_tags` 和十个目标。可编辑、排序和导入[显式巡检 CSV](scenes/fuyang.csv)。五列手工 CSV 保持普通航点。本机富阳航线只作布局参考，未用现场标记表声明真值。V5 自动预览不拍摄、不寻码、不开校准任务。
 3. 「仿真选项」可为当前航线指定六列 `tag_pose.csv`，表头 `tag_id,x,y,z,yaw_deg,size_m`。手动指定优先于航线附表。修改航点撤销该绑定。发送时按本次所需 ID、服务实例、窗口版本保存到本轮目录并读回。没有表时用仿真缓存。移动场景实物码不会同步改独立表。
 4. 选择生成器和跟踪器，手动起飞，获得悬停和控制权后发点。前三点为 FIRST 0、NEXT 2、NEXT 4。末点保持，手动降落，等待停桨与接地。可在同一会话再飞。主动停止或关闭保存记录。重启建立新物理世界。V5 手动链没有自动上位机媒体，巡检成品走后台专用计划。
@@ -58,6 +59,7 @@ r="$d/paired/round-two"
 
 - [会话](session.py)只向本轮继承的 UNIX 顺序包套接字发送带会话号及递增序号的固定命令。[隔离端](sitl/station_link.py)用现有地面控制器。工作台只读原子快照，按会话和递增修订号取完整草稿。V5 消失时停止续租，不接替操作。实验入口与人工入口互斥。
 - [启动检查](sitl/isolation.py)限制 PID、IPC、网络、挂载和发现域。只有回环、231、LOCALHOST。核实本轮 5760/5762 双向地址与进程、GPS 关闭、外部定位源、推力和 `simulation_calibration=false`，飞前核对服务、原点与窗口。唯一上位机例外为受控媒体子进程中的本轮回环连接。无物理相机、实机地址、现场媒体或公网发布。
+- [Odin 发布](sitl/odometry.py)使用隔离区内的独立 ROS 进程。继承的本地顺序包套接字只传源时间戳、测量位姿、速度与角速度。按源戳确认发布调用返回后才计入记录，回执不能证明订阅端已收到。报告分别统计排队、ROS 调用和交付间隔。
 - [扰动](disturbances.py)的 `disturbances` 每项用 `at_s`（FDM 秒）、`waypoint`（从 1 开始）或 `event`（记录器首次发出的阶段名）触发一次。填写正数 `duration_s` 和 `action`，选择 `odin_freeze`、`odin_outage`、`camera_stop`、`hide_tags`。冻结保持读数、更新时间戳，中断不送包。V5 人工扰动持续 2 秒，取 `manual_injection.replay` 加入下次计划。原有 `odin` 漂移/跳变、`video` 丢帧/时钟/延迟、`shove` 侧向动力学受力仍单独生效。仅在仿真中使用。
 - 原生避障先准备[外部 CPU 规划器](../src/avoidance_bridge/README.md)，设 `AVOIDANCE_WORKSPACE` 或使用同级 `dyn_small_obs_avoidance-ros2`。运行 `VISUAL_SIM_AVOIDANCE=1 bash visual_simulation/build_sitl.sh`，再跑避障计划。未构建时显式失败。`native_planner: true` 仅支持关闭校准的 `avoid` 和 `hover_on_obstacle`。普通 CHECK_LINE 演示与原生规划分开。
 - [扫描](scanner.py)用真值及外参求射线首交，再按估计位置注册。真值不直接送入规划器。规划中心净空按各次下发时的活动几何及最多 20 ms 间距采样，单独报告。实际按相邻真值样本间机身和四个旋翼球心的弦段扫掠，负值为穿入。动态盒体用 `active_s` 半开区间。碰撞只记账，未模拟接触后的物理响应。

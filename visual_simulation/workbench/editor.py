@@ -8,7 +8,7 @@ from copy import deepcopy
 
 import numpy as np
 import yaml
-from PySide6.QtCore import QSignalBlocker, Signal
+from PySide6.QtCore import QSignalBlocker, Qt, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -24,7 +24,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..scene import generate_lines, load_scene, segment_paths
+from ..scene import editable_scene, generate_lines, load_scene, segment_paths
 from .ui import button, combo, decimal, label, row
 
 LAYERS = {
@@ -41,7 +41,7 @@ COLUMNS = {
     "occluders": {"points": "顶点列表 [x, y] · m", "color": "颜色 [B, G, R]"},
     "segments": {0: "起点 #", 1: "终点 #"},
     "boxes": {"id": "ID", "kind": "种类", "center": "中心 [X,Y,Z]", "size": "尺寸 [X,Y,Z]",
-              "active_s": "生效 [起,止) s"},
+              "active_s": "生效 [起,止) s", "velocity_m_s": "速度 m/s", "bays": "货架跨数", "levels": "层数"},
     "targets": {"id": "ID", "center": "中心 [X,Y,Z]", "size": "尺寸 [X,Y,Z]"},
 }
 COLUMNS["configured_tags"] = COLUMNS["tags"]
@@ -49,11 +49,11 @@ COLUMNS["configured_tags"] = COLUMNS["tags"]
 HINTS = {
     "waypoints": "校准 ID 留空为普通航点。沿窗填 true / false。",
     "lines": "起终点可填 [x, y]，指定航段后填米数。空列表即无黑线。",
-    "tags": "朝向是官方图案上方。遮挡率为 0 到 1。",
+    "tags": "实物变动不改校准表。朝向是图案上方。遮挡率为 0 到 1。",
     "occluders": "地面多边形至少三个点。拖动顶点可改变大小。",
     "segments": "航点编号从 0 开始。缺省按相邻航点连线。",
-    "configured_tags": "独立编辑服务使用的 Tag 表。恢复跟随后按实际布置生成。",
-    "boxes": "种类 rack / wall / column。中心与尺寸用米。二维拖动只改 XY，独立 GLB 和目标不随动。",
+    "configured_tags": "服务使用独立坐标。按实物更新只复制一次当前布置。",
+    "boxes": "中心与尺寸用米，速度填 [vx,vy,vz]。修改厂房静态布置后需重新生成模型和地坪。",
     "targets": "合成目标中心和尺寸用米。移动目标不改变任务航点。",
 }
 
@@ -263,7 +263,13 @@ class SceneTable(QWidget):
             self.warning.emit(str(exc))
             self.refresh()
             return False
+        if valid["tags"] != self.scene["tags"] and "configured_tags" not in valid:
+            # Legacy scenes default to their initial layout. A physical edit
+            # must not silently teach the service the new true coordinates.
+            valid["configured_tags"] = deepcopy(self.scene.get("configured_tags", self.scene["tags"]))
         if valid == self.scene:
+            if self.layer == "boxes" and proposal != self.scene and self.scene.get("world", {}).get("crop"):
+                self.warning.emit("生成的栽培架和植株由场景 YAML 的 world.crop 控制")
             self.refresh()
             return True
         self.undo_stack.append(self.scene)
@@ -285,8 +291,12 @@ class SceneTable(QWidget):
     def _emit_selection(self):
         index = self.table.currentRow()
         self.selection.emit(self.layer, index)
+        generated = (index >= 0 and self.layer == "boxes"
+                     and self._items(self.scene)[index].get("generated") == "crop")
         for widget in (self.copy, self.remove, self.locate):
-            widget.setEnabled(index >= 0)
+            widget.setEnabled(index >= 0 and not generated)
+        if self.layer == "boxes":
+            self.hint.setText("栽培架和植株由「场景 YAML」中的 world.crop 生成。" if generated else HINTS["boxes"])
 
     def refresh(self, *_args, select=None):
         """Rebuild a small editable table from the current scene layer."""
@@ -297,10 +307,11 @@ class SceneTable(QWidget):
         self.generate.setVisible(layer == "lines")
         self.locate.setVisible(layer in ("waypoints", "tags", "configured_tags"))
         self.reset.setVisible(layer in ("segments", "configured_tags"))
+        self.reset.setText("按实物更新" if layer == "configured_tags" else "恢复跟随")
         self.reset.setEnabled(layer in self.scene)
         self.undo.setEnabled(bool(self.undo_stack))
         self.redo.setEnabled(bool(self.redo_stack))
-        prefix = "自动跟随  ·  " if layer in ("segments", "configured_tags") and layer not in self.scene else ""
+        prefix = "自动跟随  ·  " if layer == "segments" and layer not in self.scene else ""
         self.hint.setText(prefix + HINTS[layer])
         index = self.table.currentRow() if select is None else select
         with QSignalBlocker(self.table):
@@ -315,6 +326,8 @@ class SceneTable(QWidget):
                     value = item[key] if layer == "segments" else item.get(key)
                     text = "" if value is None else (value if isinstance(value, str) else json.dumps(value))
                     cell = QTableWidgetItem(text)
+                    if layer == "boxes" and item.get("generated") == "crop":
+                        cell.setFlags(cell.flags() & ~Qt.ItemFlag.ItemIsEditable)
                     cell.setToolTip(f"{key}   {text}")
                     table.setItem(i, j, cell)
             table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
@@ -377,8 +390,16 @@ class SceneTable(QWidget):
                         "color": [150, 150, 150]}
         else:
             item = [0, 1]
-        self._store(result, [*objects, item])
-        self.commit(result, select=len(objects))
+        self._append_item(result, objects, item)
+
+    def _append_item(self, result, items, item):
+        # Derived planting objects always follow editable obstacles when load_scene expands a recipe.
+        index = len(items)
+        if self.layer == "boxes":
+            index = next((i for i, obj in enumerate(items) if obj.get("generated") == "crop"), index)
+        items.insert(index, item)
+        self._store(result, items)
+        self.commit(result, select=index)
 
     def duplicate(self):
         index = self.table.currentRow()
@@ -389,8 +410,7 @@ class SceneTable(QWidget):
             if self.layer in ("boxes", "targets"):
                 ids = {item["id"] for item in items}
                 obj["id"] = next(k for k in range(1, len(ids)+2) if k not in ids)
-            self._store(result, [*items, obj])
-            self.commit(result, select=len(items))
+            self._append_item(result, items, obj)
 
     def delete(self):
         index = self.table.currentRow()
@@ -433,7 +453,7 @@ class SceneTable(QWidget):
             self.go_to.emit(self._items(self.scene)[index])
 
     def edit_yaml(self):
-        dialog = ConfigDialog(self, "场景配置 · YAML", self.scene, load_scene,
+        dialog = ConfigDialog(self, "场景配置 · YAML", editable_scene(self.scene), load_scene,
                               "距离用米，角度用度。外部纹理建议使用绝对路径。保存副本时会重算纹理相对路径。")
         if dialog.exec():
             self.commit(dialog.value)

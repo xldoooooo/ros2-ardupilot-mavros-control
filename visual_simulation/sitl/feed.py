@@ -6,15 +6,15 @@ import queue
 import threading
 import time
 import traceback
+from concurrent.futures import ThreadPoolExecutor, wait
 
-from nav_msgs.msg import Odometry
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import CompressedImage
 
 from ..camera import Renderer
-from ..coordinates import from_sitl, quaternion
+from ..coordinates import from_sitl
 from ..disturbances import Schedule
-from ..frames import store_frame
+from ..frames import FrameArchive, store_frame
 from ..sensors import Exposures, Odin
 from .clock import SampleClock
 from .tap import HEADER
@@ -35,7 +35,13 @@ class Feed:
         self.node = node
         self.cfg = rec.manifest["experiment"]
         self.schedule = Schedule(rec)
-        self.renderer = Renderer(rec.manifest["scene"], rec.manifest["image_camera"])
+        self.gpu = self.cfg["video"]["backend"] == "egl"
+        if self.gpu:
+            from ..egl import Downcam
+
+            self.renderer = Downcam(rec.manifest["scene"], rec.manifest["image_camera"])
+        else:
+            self.renderer = Renderer(rec.manifest["scene"], rec.manifest["image_camera"])
         self.blind = None
         self.occluded = self.camera_stopped = False
         if (self.cfg["fault"] in ("miss_enroute", "lost_on_stop") or rec.manifest.get("driver") == "v5"
@@ -45,11 +51,24 @@ class Feed:
             self.occluded = self.cfg["fault"] == "miss_enroute"
         self.odin = Odin(self.cfg, rec.manifest["seed"])
         self.exposures = Exposures(self.cfg["video"], rec.manifest["seed"])
-        self.odom = node.create_publisher(Odometry, "/odin1/odometry_highfreq", qos_profile_sensor_data)
+        self.odom = None
         self.images = node.create_publisher(
             CompressedImage, "/correction_service/image_raw/compressed", qos_profile_sensor_data
         )
-        self.jobs = queue.Queue(maxsize=1)
+        # Keep a bounded number of real exposures, retaining their timestamps and order.
+        # Preserve the four-slot 30 Hz backlog in *time* at 60 Hz. A 116 ms
+        # burst at 60 Hz previously dropped two exposures. Never backfill or
+        # retimestamp, and leave the existing camera age check in force.
+        fast = max([self.cfg["video"]["fps"], *(v for _, v in self.cfg["video"]["fps_changes"])]) > 30
+        self.jobs = queue.Queue(maxsize=8 if fast else 4)
+        # EGL owns a thread-affine context. CPU remapping can overlap JPEG.
+        workers = 1 if self.gpu else (4 if fast else 3)
+        self.pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="downcam")
+        device = self.pool.submit(self.renderer.prepare).result()
+        rec.update(downcam_pipeline={"workers": workers, "capacity": self.jobs.maxsize})
+        if self.gpu:
+            rec.update(egl_device=device)
+        self.finished = threading.Event()
         self.stop = threading.Event()
         self.threads = []
         self.error = None
@@ -68,6 +87,7 @@ class Feed:
             from .shared import SharedCamera
 
             self.shared = SharedCamera(self.rec, self.node)
+        self.archive = FrameArchive(self.rec)
         for target in (self._physics, self._camera):
             worker = threading.Thread(target=self._worker, args=(target,), daemon=True)
             self.threads.append(worker)
@@ -79,6 +99,9 @@ class Feed:
         except Exception:  # noqa: BLE001 - propagate to the mission thread for orderly shutdown.
             self.error = traceback.format_exc()
             self.stop.set()
+        finally:
+            if target == self._physics:
+                self.finished.set()
 
     def _physics(self):
         self.channel.settimeout(0.002)
@@ -104,13 +127,8 @@ class Feed:
                         continue
                     self.delay_until = 0.0
                     self.rec.event("delivery_resumed", "重新交付新 raw，积压样本已丢弃", stamp_ns=stamp)
-                self._raw(stamp, *observation)
-                if self.cfg["native_planner"]:
-                    # The deployed FCU-centred local estimate includes the fixed Odin origin.
-                    estimate = list(observation[0]["pose"])
-                    for axis, offset in enumerate(self.cfg["offset"]):
-                        estimate[axis] += offset
-                    self.scan = (stamp, exposure_pose, estimate)
+                self.odom.submit(stamp, observation, exposure_pose)
+            self._receipts()
             try:
                 data = self.channel.recv(4096)
             except TimeoutError:
@@ -166,84 +184,106 @@ class Feed:
             else:
                 exposure["dropped"] += self.backpressure
                 blind = self.occluded or "hide_tags" in self.schedule.until
-                self.jobs.put_nowait((pose, exposure, t, stamp, self.clock.speed, source, blind))
+                exposure["queued"] = self.jobs.qsize()
+                future = self.pool.submit(self._render, pose, exposure, t, stamp, self.clock.speed,
+                                          source, blind, time.monotonic_ns())
+                self.jobs.put_nowait(future)
 
-    def _raw(self, stamp, raw, injection):
-        """Publish only deployable fields; injection and truth never enter the ROS input."""
-        msg = Odometry()
-        _stamp(msg, stamp)
-        msg.header.frame_id, msg.child_frame_id = "odom", "fcu"
-        position, q = msg.pose.pose.position, msg.pose.pose.orientation
-        position.x, position.y, position.z = raw["pose"][:3]
-        q.x, q.y, q.z, q.w = quaternion(*raw["pose"][3:])
-        v, w = msg.twist.twist.linear, msg.twist.twist.angular
-        v.x, v.y, v.z = raw["velocity"]
-        w.x, w.y, w.z = raw["gyro"]
-        emitted = time.time_ns()
-        self.odom.publish(msg)
-        self.rec.append(
-            "raw",
-            self.rec.seconds(stamp),
-            **raw,
-            **injection,
-            stamp_ns=stamp,
-            arrival_ns=emitted,
-            clock="system",
-            valid=True,
-        )
-        self.delivered += 1
+    def _receipts(self, *, finish=False):
+        """Release a scan pose only after the corresponding ROS publish returns."""
+        for stamp, (raw, injection), pose, emitted, published in self.odom.receipts(finish=finish):
+            self.rec.append(
+                "raw", self.rec.seconds(stamp), **raw, **injection,
+                stamp_ns=stamp, arrival_ns=emitted, published_ns=published,
+                clock="system", valid=True,
+            )
+            self.delivered += 1
+            if self.cfg["native_planner"]:
+                # The deployed FCU-centred estimate includes the fixed Odin origin.
+                estimate = list(raw["pose"])
+                for axis, offset in enumerate(self.cfg["offset"]):
+                    estimate[axis] += offset
+                self.scan = (stamp, pose, estimate)
+
+    def _render(self, pose, exposure, t, stamp, speed, source, blind, queued_ns):
+        """Process in parallel. Workers never publish or wait for the next FDM sample."""
+        renderer = self.blind if blind and not self.gpu else self.renderer
+        if self.gpu:
+            renderer.hide = blind
+        wait_s = (time.monotonic_ns() - queued_ns) * 1e-9
+        row, data = store_frame(self.rec, renderer, pose, exposure, t, stamp, mjpeg=True, defer_write=True)
+        if self.gpu:
+            row.update(renderer.gpu_times)
+            if blind:
+                row["annotations"] = self.blind.annotations(pose, t=t)
+        row.update(speed=speed, source_s=source, occluded=blind, render_wait_s=wait_s)
+        return row, data
+
+    def _publish(self, row, data):
+        start = time.perf_counter()
+        subscribed = self.images.get_subscription_count() > 0
+        self.frames[row["stamp_ns"]] = (row["frame"], row["t"])
+        if self.shared:
+            row["shared"] = True
+            emitted = time.time_ns()
+            if not self.shared.offer(row, data):
+                self.frames.pop(row["stamp_ns"], None)
+                self.rec.append("drops", row["t"], frame=row["frame"], missed=row["missed"],
+                                reason="downcam_stale")
+                return
+        elif subscribed:
+            msg = CompressedImage()
+            msg.header.frame_id = "virtual_camera_optical"
+            _stamp(msg, row["stamp_ns"])
+            msg.format = "jpeg"
+            msg.data = data
+            emitted = time.time_ns()
+            self.images.publish(msg)
+        else:
+            emitted = time.time_ns()
+        row.update(arrival_ns=emitted, subscribed=subscribed, latency_s=(emitted - row["sample_ns"]) * 1e-9,
+                   publish_s=time.perf_counter() - start)
+        self.archive.submit(row, data)
+        self.frame_count += 1
 
     def _camera(self):
-        """Schedule independent delivery, retaining the original reported capture stamp."""
+        """Deliver actual exposures in order, except for explicit transport jitter."""
         pending = []
-        while not self.stop.is_set():
+        future = None
+        while True:
             now = time.time_ns()
             while pending and pending[0][0] <= now:
                 _, _, row, data = heapq.heappop(pending)
-                msg = CompressedImage()
-                msg.header.frame_id = "virtual_camera_optical"
-                _stamp(msg, row["stamp_ns"])
-                msg.format = "jpeg"
-                msg.data = data
-                self.frames[row["stamp_ns"]] = (row["frame"], row["t"])
-                emitted = time.time_ns()
-                subscribed = self.images.get_subscription_count() > 0
-                if self.shared:
-                    self.shared.offer(row, data)
-                    row["shared"] = True
-                elif subscribed:
-                    self.images.publish(msg)
-                self.rec.append(
-                    "frames",
-                    **row,
-                    arrival_ns=emitted,
-                    subscribed=subscribed,
-                    latency_s=(emitted - row["sample_ns"]) * 1e-9,
-                )
-                self.frame_count += 1
+                self._publish(row, data)
+            if future is None and self.finished.is_set() and self.jobs.empty():
+                break
+            # A deliberate transport delay can expire while the next image renders.
+            timeout = min(0.01, (pending[0][0] - now) * 1e-9) if pending else 0.01
             try:
-                pose, exposure, t, stamp, speed, source, occluded = self.jobs.get(timeout=0.005)
+                if future is None:
+                    future = self.jobs.get(timeout=timeout)
+                    continue
+                if not future.done() and not wait([future], timeout=timeout).done:
+                    continue
             except queue.Empty:
                 continue
-            renderer = self.blind if occluded else self.renderer
-            row, data = store_frame(self.rec, renderer, pose, exposure, t, stamp, mjpeg=True)
-            row.update(speed=speed, source_s=source, occluded=occluded)
-            # Requested transport time is a capture-to-delivery target. If rendering
-            # takes longer, retain actual latency rather than forging an earlier arrival.
-            due = stamp + round(exposure["delay_s"] * 1e9)
+            row, data = future.result()
+            future = None
+            due = row["sample_ns"] + round(row["delay_s"] * 1e9)
             heapq.heappush(pending, (due, row["frame"], row, data))
-        # Termination can interrupt a requested transport delay or a queued render.
         for _, number, row, _ in pending:
             self.rec.append("drops", row["t"], frame=number, missed=row["missed"], reason="shutdown")
-        while not self.jobs.empty():
-            _, exposure, t, *_ = self.jobs.get_nowait()
-            self.rec.append("drops", t, **exposure, reason="shutdown")
 
     def close(self):
         self.stop.set()
         for worker in self.threads:
             worker.join()
+        if self.gpu:
+            self.pool.submit(self.renderer.close).result()
+        self.pool.shutdown()
         if self.shared:
             self.shared.close()
         self.channel.close()
+        self.archive.close()
+        self._receipts(finish=True)
         self.rec.update(fdm_gaps=self.gaps, odin_sent=self.delivered, frames_sent=self.frame_count)

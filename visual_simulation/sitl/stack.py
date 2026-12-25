@@ -115,12 +115,13 @@ class Stack:
             ],
         )
         experiment = self.rec.manifest["experiment"]
-        options = []
+        # Ignore configured physical camera workers, even for non-line profiles.
+        options = ["-p", "line_follow_worker:=''", "-p", "line_follow_preload:=false"]
         env = self.camera_env()
-        if experiment["strategy"] == "line_no_camera":
-            # Even a locally customized YAML must not start a physical camera in this case.
-            options = ["-p", "line_follow_worker:=''", "-p", "line_follow_preload:=false"]
-        if experiment["strategy"] == "line":
+        # V5 may choose straight or line at takeoff. Both need a safe virtual
+        # worker configured before the onboard process starts.
+        visual_station = self.rec.manifest.get("driver") == "v5" and not experiment["native_planner"]
+        if experiment["strategy"] == "line" or visual_station:
             from line_follow.config import load_settings
 
             adapter = ROOT / "visual_simulation/line/ros_input.py"

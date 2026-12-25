@@ -1,0 +1,102 @@
+"""Isolated virtual Odin publisher, with timestamped acknowledgements.
+
+DDS discovery can block a publish under the Python GIL. Keep that call out of
+the FDM and image producer while preserving every measurement and its age.
+"""
+
+import select
+import socket
+import struct
+import sys
+import time
+from collections import deque
+
+from .isolation import DOMAIN, check_network
+
+# Only simulated device outputs cross this boundary. No truth pose or metadata.
+MEASUREMENT = struct.Struct("<Q12d")  # Source ns, xyz/rpy, linear velocity, gyro.
+RECEIPT = struct.Struct("<QQQ")  # Source, call start, call return (Unix ns).
+
+
+class Publisher:
+    """One inherited local message socket. Never count a send as a ROS publish."""
+
+    def __init__(self, stack):
+        self.pending = deque()
+        self.channel, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        try:
+            with peer:
+                stack.spawn(
+                    "odin",
+                    [sys.executable, "-m", "visual_simulation.sitl.odometry", peer.fileno()],
+                    pass_fds=(peer.fileno(),),
+                )
+            self.channel.settimeout(10)
+            if self.channel.recv(16) != b"ready":
+                raise RuntimeError("模拟 Odin 初始化失败，见 logs/odin.log")
+            self.channel.settimeout(2)
+        except BaseException:
+            self.channel.close()
+            raise
+
+    def submit(self, stamp, observation, pose):
+        raw, _ = observation
+        payload = MEASUREMENT.pack(stamp, *raw["pose"], *raw["velocity"], *raw["gyro"])
+        # A stalled peer must fail the run, not deadlock on two full buffers.
+        if len(self.pending) >= 400:  # One second of 400 Hz measurements.
+            raise RuntimeError("模拟 Odin 发布积压超过一秒")
+        if self.channel.send(payload) != len(payload):
+            raise RuntimeError("模拟 Odin 消息不完整")
+        self.pending.append((stamp, observation, pose))
+
+    def receipts(self, *, finish=False):
+        while self.pending and (finish or select.select([self.channel], [], [], 0)[0]):
+            packet = self.channel.recv(RECEIPT.size + 1)
+            if len(packet) != RECEIPT.size:
+                raise RuntimeError("模拟 Odin 发布进程已退出或回执不完整")
+            stamp, entered, returned = RECEIPT.unpack(packet)
+            expected, observation, pose = self.pending.popleft()
+            if stamp != expected:
+                raise RuntimeError("模拟 Odin 回执与曝光不一致")
+            yield stamp, observation, pose, entered, returned
+
+
+def serve(channel):
+    """Write production sensor fields to ROS and acknowledge in source order."""
+    import rclpy
+    from nav_msgs.msg import Odometry
+    from rclpy.qos import qos_profile_sensor_data
+
+    from ..coordinates import quaternion
+
+    rclpy.init(args=[], domain_id=DOMAIN, signal_handler_options=rclpy.SignalHandlerOptions.NO)
+    node = rclpy.create_node("simulation_odin")
+    try:
+        odom = node.create_publisher(Odometry, "/odin1/odometry_highfreq", qos_profile_sensor_data)
+        channel.send(b"ready")
+        while packet := channel.recv(MEASUREMENT.size + 1):
+            stamp, *data = MEASUREMENT.unpack(packet)
+            msg = Odometry()
+            msg.header.stamp.sec, msg.header.stamp.nanosec = divmod(stamp, 1_000_000_000)
+            msg.header.frame_id, msg.child_frame_id = "odom", "fcu"
+            position, q = msg.pose.pose.position, msg.pose.pose.orientation
+            position.x, position.y, position.z = data[:3]
+            q.x, q.y, q.z, q.w = quaternion(*data[3:6])
+            v, w = msg.twist.twist.linear, msg.twist.twist.angular
+            v.x, v.y, v.z = data[6:9]
+            w.x, w.y, w.z = data[9:12]
+            entered = time.time_ns()
+            odom.publish(msg)
+            channel.send(RECEIPT.pack(stamp, entered, time.time_ns()))
+    finally:
+        node.destroy_node()
+        rclpy.shutdown()
+
+
+if __name__ == "__main__":
+    check_network()
+    with socket.socket(fileno=int(sys.argv[1])) as sock:
+        try:
+            serve(sock)
+        except KeyboardInterrupt:
+            pass

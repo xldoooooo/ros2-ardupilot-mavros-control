@@ -227,3 +227,15 @@ def test_matrix_inherits_checks_on_run_and_resume(tmp_path):
     plan.write_text("defaults: {expect: failed}\ncases: [{name: missing-cause}]")
     with pytest.raises(ValueError, match="reason"):
         cli._batch(plan, tmp_path / "invalid")
+
+
+def test_resume_rejects_changed_external_inputs(tmp_path):
+    plan = tmp_path / "plan.yaml"
+    settings = tmp_path / "params.yaml"
+    settings.write_text("sample: {pose: [0, 0, 1, 0, 0, 0]}")
+    plan.write_text("cases: [{name: single, experiment: params.yaml}]")
+    output = tmp_path / "run"
+    assert cli._batch(plan, output) == 0
+    settings.write_text("sample: {pose: [0, 0, 2, 0, 0, 0]}")
+    with pytest.raises(ValueError, match="不一致"):
+        cli._batch(plan, output, resume=True)

@@ -1,0 +1,177 @@
+"""Exercise V5 option gates, receipts and operator lifetime with no vehicle or ROS worker."""
+
+import json
+import socket
+from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from ground_station_core.config import INTERFACE_VERSION
+from ground_station_core.models import VehicleSnapshot
+from ground_station_core.waypoint_io import Waypoint
+from visual_simulation import session
+from visual_simulation.sitl import station_link as link
+
+
+def _snapshot(strategy):
+    return VehicleSnapshot(
+        onboard_available=True, interface_version=INTERFACE_VERSION,
+        line_follow_protocol=1, tag_search_protocol=1, armed=True, control_authority=True,
+        waypoint_configuration_locked=True, flight_strategy=link.Strategy(strategy),
+        locked_reference_generator=link.Generator.TRAPEZOIDAL_PROFILE,
+        locked_tracking_controller=link.Tracker.TRAJECTORY_PD_DOB, avoidance_ready=True,
+    )
+
+
+def test_observer_clock_belongs_to_one_coherent_draft(tmp_path):
+    from visual_simulation.station import _read_preview
+
+    visual = session.Session(tmp_path)
+    visual.id, visual.path = "run", tmp_path
+    visual.elapsed, visual.draft, visual.revision = 3.25, None, 0
+    visual.observe([], None, (0, 2, 1), {}, search=False)
+    first = (tmp_path / "draft.json").read_text()
+    visual.observe([], None, (3, 2, 1), {}, search=True)
+    draft, view = _read_preview(tmp_path, "run", 1)
+    assert draft["revision"] == view["revision"] == 2 and view["time"] == 3.25
+    assert draft["search"] and not visual.number
+    with pytest.raises(ValueError, match="会话"):
+        _read_preview(tmp_path, "other", 0)
+    (tmp_path / "draft.json").write_text(first)
+    assert _read_preview(tmp_path, "run", 0) is None
+    (tmp_path / "view.json").write_text(json.dumps(dict(view, revision=1)))
+    assert _read_preview(tmp_path, "run", 2) is None
+
+
+def test_preview_cannot_open_a_host_client_on_a_stale_mode(tmp_path, monkeypatch):
+    from ground_station_core.config import HARDWARE_DOMAIN_ID
+    from ground_station_core.qt_ui import preview_tags
+    from visual_simulation.station import _Tags
+
+    client = Mock()
+    monkeypatch.setattr(preview_tags, "_client_for_hardware", client)
+    visual = session.Session(tmp_path)
+    visual.ready = True
+    tags = _Tags(visual)
+    tags.source, tags.table = "previous", {4: object()}
+    tags.refresh(replace(_snapshot(0), connected=True), "hardware", HARDWARE_DOMAIN_ID)
+    assert not tags.source and not tags.table
+    client.assert_not_called()
+
+
+def test_only_native_lidar_sessions_may_select_planner_controls(tmp_path):
+    with pytest.raises(ValueError, match="原生规划"):
+        session.Session(tmp_path, "aisle", {"strategy": "hover_on_obstacle", "correction": "multi"})
+    native = {"strategy": "hover_on_obstacle", "native_planner": True}
+    with pytest.raises(ValueError, match="lidar"):
+        session.Session(tmp_path, "tag13", native)
+    allowed = session.Session(tmp_path, "aisle", native).strategies
+    assert set(allowed) == {"straight", "avoid", "hover_on_obstacle"}
+    assert link.check_profile([0, 2, 1], allowed, _snapshot(0), armed=True) == link.Strategy.STRAIGHT
+    for strategy in (1, 2):
+        snapshot = _snapshot(strategy)
+        assert link.check_profile([strategy, 2, 1], allowed, snapshot, armed=True) == strategy
+        for bad in ((3, 2, 1), (strategy, 0, 1), (strategy, 2, 0), (strategy, 4, 1)):
+            with pytest.raises(ValueError):
+                link.check_profile(bad, allowed, snapshot)
+        with pytest.raises(ValueError, match="就绪"):
+            link.check_profile([strategy, 2, 1], allowed, replace(snapshot, avoidance_ready=False))
+    visual = session.Session(tmp_path, "aisle", native)
+    mission = Mock(options=visual.options)
+    mission.rec.manifest = {"scene": visual.scene, "planner": {"backend": "cpu"}}
+    mission.stack.processes = {"planner": object()}
+    mission.node.lidar.previous = None
+    with pytest.raises(ValueError, match="扫描"):
+        link._ready(mission, [1, 2, 1], _snapshot(1))
+    mission.node.lidar.previous = 42
+    link._ready(mission, [1, 2, 1], _snapshot(1))
+
+
+def test_visual_waypoints_recheck_search_availability_and_lock(tmp_path, monkeypatch):
+    visual = session.Session(tmp_path)
+    assert set(visual.strategies) == {"straight", "line"}
+    snapshot = _snapshot(3)
+    mission = Mock(options=visual.options)
+    mission.rec.manifest = {"scene": visual.scene, "line_sources": {"worker.py": "test"}}
+    mission.rec.update.side_effect = mission.rec.manifest.update
+    mission.node.tag = SimpleNamespace(
+        service_available=True, application_state=0, APPLICATION_UNKNOWN=9, active=False,
+        automatic_owner="", tag_search_protocol=1, configured_tag_ids=[4],
+    )
+    mission.node.count_services.return_value = 1
+    mission.ctrl.snapshot.return_value = snapshot
+    command = {
+        "op": "waypoints", "number": 3, "profile": [3, 2, 1], "search": True, "photo_nos": [], "tags": {},
+        "points": [list(Waypoint(1, 0, 1.25, 0, is_calibration=True, calibration_tag_id=4))],
+    }
+    monkeypatch.setattr(link, "verify_sockets", lambda *_: None)
+    left, right = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    with left, right:
+        with pytest.raises(ValueError, match="锁定"):
+            link._dispatch(mission, dict(command, profile=[0, 2, 1]), left)
+        mission.node.tag.tag_search_protocol = 0
+        with pytest.raises(ValueError, match="寻码"):
+            link._dispatch(mission, command, left)
+        mission.node.tag.tag_search_protocol = 1
+        mission.node.count_services.return_value = 0
+        with pytest.raises(ValueError, match="校准服务"):
+            link._dispatch(mission, command, left)
+        mission.ctrl.request_waypoints.assert_not_called()
+        mission.node.count_services.return_value = 1
+        link._dispatch(mission, command, left)
+        assert mission.ctrl.request_waypoints.call_args.kwargs["tag_search"] is True
+        assert mission.rec.manifest["executions"][0]["points"][0]["tag_id"] == 4
+
+
+def test_disconnect_during_preflight_rejects_buffered_takeoff(tmp_path):
+    visual = session.Session(tmp_path)
+    mission = Mock(options=visual.options)
+    mission.rec.manifest = {"scene": visual.scene}
+    mission.ctrl.snapshot.return_value = replace(_snapshot(0), armed=False)
+    left, right = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    with left, right:
+        right.send(b"queued")
+        mission._gate.side_effect = right.close
+        with pytest.raises(ConnectionError, match="断开"):
+            link._dispatch(mission, {"op": "takeoff", "profile": [0, 2, 1], "height": 1.25}, left)
+        mission.ctrl.request_takeoff.assert_not_called()
+
+
+def test_active_stop_signals_a_pending_gate_and_reaches_the_command_loop_once(tmp_path):
+    visual = session.Session(tmp_path)
+    visual.id, visual.ready, visual.worker = "test", True, Mock()
+    left, right = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    with left, right:
+        visual.channel = left
+        assert visual.cleanup().success and visual.cleanup().success
+        with pytest.raises(ConnectionError, match="断开"):
+            link._require_owner(right)
+        assert json.loads(right.recv(1024)) == {"session": "test", "number": 1, "op": "stop"}
+        assert right.recv(1024) == b""
+        right.send(b"final receipts still accepted")
+        assert left.recv(1024) == b"final receipts still accepted"
+
+
+def test_worker_failure_shows_final_reason_and_cleans_observer(tmp_path, monkeypatch):
+    visual = session.Session(tmp_path)
+    worker = Mock()
+    viewer = Mock()
+    viewer.poll.return_value = None
+    visual.viewer = viewer
+
+    def spawn(spec, *, control):
+        def finish():
+            visual.path.mkdir()
+            (visual.path / "manifest.json").write_text(json.dumps({"error": "缺少校准服务"}))
+        worker.wait.side_effect = finish
+        return worker
+
+    monkeypatch.setattr(session, "spawn", spawn)
+    done = Mock()
+    assert visual.initialize_simulation(Mock(), done)
+    visual.thread.join(3)
+    done.assert_called_once_with(False, "缺少校准服务")
+    viewer.terminate.assert_called_once()
+    assert not visual.ready and not visual.worker and not visual.viewer

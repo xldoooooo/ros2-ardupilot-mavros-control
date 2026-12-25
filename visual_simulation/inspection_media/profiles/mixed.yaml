@@ -1,0 +1,13 @@
+# Real ground-station adapter inserts a non-business waypoint between 02 points.
+name: 普通点、纯校准与巡检寻码
+route_ids: ["mixed"]
+point_overrides:
+  - point_index: 1
+    is_inspection: false
+  - point_index: 2
+    calibration: {tag_id: 2, continue_window: true}
+insert_points:
+  - after_point: 1
+    position: [-0.10, 0, 1.25]
+    is_inspection: false
+    calibration: {tag_id: 0, continue_window: false}

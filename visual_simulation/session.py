@@ -28,7 +28,7 @@ from .experiment import load_experiment
 from .recording import ROOT, write_json
 from .scene import load_scene
 from .sitl.isolation import DOMAIN, spawn
-from .sitl.station_link import route_rows
+from .sitl.station_link import check_profile, route_rows, strategies
 
 
 def decode_snapshot(data):
@@ -62,15 +62,14 @@ class Session:
         self.root = Path(root).resolve()
         self.scene = load_scene(scene)
         self.options = load_experiment(experiment)
+        # In V5 this provisions the protocol only. A move always requires the
+        # operator's explicit checkbox for this particular waypoint submission.
+        if experiment in ("fuyang", "multi"):
+            self.options["tag_search"] = True
         self.seed = seed
-        if (
-            self.options["inspection"]
-            or self.options["strategy"] != "straight"
-            or self.options["tag_search"]
-            or self.options["correction"] != "multi"
-        ):
-            raise ValueError("V5 联动仅允许人工直线任务，逐码校准且关闭自动寻码")
+        self.strategies = strategies(self.options, self.scene)
         self.path = self.channel = self.worker = self.viewer = None
+        self.thread = None
         self.lock = threading.RLock()
         self._snapshot = VehicleSnapshot()
         self._results = deque(maxlen=2048)
@@ -79,6 +78,7 @@ class Session:
         self.error = ""
         self.tags = {}
         self.truth = None
+        self.elapsed = 0.0
 
     def snapshot(self):
         return self._snapshot
@@ -90,7 +90,7 @@ class Session:
     def initialize_simulation(self, status, done):
         """Create one fresh, named namespace. A second click cannot start another."""
         with self.lock:
-            if self.busy or self.worker is not None:
+            if self.busy or self.worker is not None or (self.thread and self.thread.is_alive()):
                 return False
             self.busy = True
             self.stopping = False
@@ -98,8 +98,10 @@ class Session:
             self.id = uuid4().hex
             self.path = self.root / self.id
             self.draft = None
+            self.tags = {}
             self.revision = self.number = 0
             self.truth = None
+            self.elapsed = 0.0
             self._results.clear()
             self._snapshot = VehicleSnapshot()
             self.thread = threading.Thread(target=self._run, args=(status, done), daemon=True)
@@ -109,8 +111,8 @@ class Session:
     def _run(self, status, done):
         """Receive display data outside the Qt thread, retaining every command outcome."""
         notified = False
-        status(LogLevel.INFO, f"隔离 SITL · 等待 EKF/视觉/飞前自检 · {self.path}")
         try:
+            status(LogLevel.INFO, f"隔离 SITL · 等待 EKF/传感器/飞前自检 · {self.path}")
             lens = load_camera("refresh")
             spec = {
                 "path": str(self.path),
@@ -135,28 +137,39 @@ class Session:
                 with self.lock:
                     self._snapshot = snapshot
                     self.truth = frame["truth"]
+                    self.elapsed = frame["time"]
                     for row in frame["results"]:
                         self.sequence += 1
                         self._results.append(CommandResult(**dict(row, sequence=self.sequence)))
                 if not notified and not self.stopping:
                     self.ready = notified = True
                     self.busy = False
-                    done(True, f"隔离仿真就绪 · 直线 / 生产校准 · 媒体关闭 · {self.path}")
-            if not self.stopping:
-                manifest = json.loads((self.path / "manifest.json").read_text())
-                self.error = manifest.get("error") or "仿真进程意外断开"
+                    choices = " / ".join(item.label for item in self.strategies.values())
+                    done(True, f"隔离仿真就绪 · {choices} · 上位机关闭 · {self.path}")
         except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
             self.error = f"仿真连接失败 · {exc}"
         finally:
-            self.ready = False
-            if self.channel:
-                self.channel.close()
+            with self.lock:
+                self.ready = False
+                if self.channel:
+                    self.channel.close()
             if self.worker:
                 self.worker.stdin.close()
                 self.worker.wait()
-            self._snapshot = VehicleSnapshot()
-            self.worker = None
-            self.busy = False
+                # The peer closes before the worker writes the terminal manifest.
+                if not self.stopping and not self.error:
+                    try:
+                        manifest = json.loads((self.path / "manifest.json").read_text())
+                        self.error = manifest.get("error") or "仿真进程意外断开"
+                    except (OSError, ValueError) as exc:
+                        self.error = f"仿真断开，终态记录不可用 · {exc}"
+            self._close_viewer()
+            with self.lock:
+                self._snapshot = VehicleSnapshot()
+                self.truth = None
+                self.channel = None
+                self.worker = None
+                self.busy = False
             if self.error and not self.stopping:
                 done(False, self.error)
 
@@ -173,9 +186,15 @@ class Session:
             return self.number
 
     def request_takeoff(self, height, *profile):
+        check_profile(profile, self.strategies, self.snapshot())
         return self._send("takeoff", height=height, profile=profile)
 
     def request_waypoints(self, points, *args, tag_search=False):
+        check_profile(args[:3], self.strategies, self.snapshot(), armed=True)
+        if self.options["native_planner"] and any(point.is_calibration for point in points):
+            raise ValueError("原生规划会话不支持校准航点")
+        if tag_search and not self.options["tag_search"]:
+            raise ValueError("本轮未启用自动寻码能力")
         return self._send(
             "waypoints",
             points=points,
@@ -194,61 +213,85 @@ class Session:
     def adjust_velocity(self, *velocity):
         return self._send("motion", velocity=velocity)
 
-    def observe(self, points, selected, profile, tags):
+    def observe(self, points, selected, profile, tags, *, search=False):
         """Publish a replaceable full draft. Preview data never enters the command queue."""
         draft = {
             "points": route_rows(points),
             "selected": selected,
             "profile": profile,
-            "tags": tags,
+            "search": search,
+            "tags": dict(tags),
             "frame": "odom",
         }
         if self.draft != draft:
             self.revision += 1
             write_json(self.path / "draft.json", dict(draft, session=self.id, revision=self.revision))
             self.draft = draft
-        snapshot = self.snapshot()
+        with self.lock:
+            snapshot, truth, elapsed = self._snapshot, self.truth, self.elapsed
         write_json(
             self.path / "view.json",
             {
                 "session": self.id,
-                "truth": self.truth,
+                "revision": self.revision,
+                "flight_strategy": snapshot.flight_strategy,
+                "search_phase": snapshot.tag_search_phase,
+                "truth": truth,
+                "time": elapsed,
                 "armed": snapshot.armed,
                 "detail": snapshot.calibration_detail or snapshot.status_message,
             },
         )
 
     def open_workbench(self):
-        if not self.ready or (self.viewer and self.viewer.poll() is None):
-            return
-        self.viewer = subprocess.Popen(
-            [sys.executable, "-m", "visual_simulation", "watch", str(self.path)],
-            cwd=ROOT,
-            stdin=subprocess.DEVNULL,
-        )
+        with self.lock:
+            if not self.ready or self.stopping or (self.viewer and self.viewer.poll() is None):
+                return
+            self.viewer = subprocess.Popen(
+                [sys.executable, "-m", "visual_simulation", "watch", str(self.path)],
+                cwd=ROOT,
+                stdin=subprocess.DEVNULL,
+            )
+
+    def _close_viewer(self):
+        """An observer attached to a previous world must not block a fresh session."""
+        with self.lock:
+            viewer, self.viewer = self.viewer, None
+        if viewer and viewer.poll() is None:
+            viewer.terminate()
+            try:
+                viewer.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                viewer.kill()
+                viewer.wait()
 
     def cleanup(self):
         """Only stop our namespace. Never run the host-wide legacy process cleanup."""
         errors = []
         with self.lock:
+            first_request = not self.stopping
             self.stopping = True
-            worker = self.worker
-            if worker:
+            worker, thread = self.worker, self.thread
+            if worker and first_request:
                 try:
                     if self.ready:
                         self._send("stop")
+                        # Make cancellation visible to a pending slow preflight
+                        # before it dispatches any older queued request.
+                        self.channel.shutdown(socket.SHUT_WR)
                     else:
                         worker.stdin.close()
-                except ValueError as exc:
+                except (OSError, ValueError) as exc:
+                    worker.stdin.close()
                     errors.append(str(exc))
-        if hasattr(self, "thread"):
-            self.thread.join(75)
-            if self.thread.is_alive() and worker:
+        if thread:
+            thread.join(75)
+            if thread.is_alive() and worker:
                 worker.kill()
-                self.thread.join(5)
+                thread.join(5)
                 errors.append("隔离仿真清理超时，已终止所属命名空间")
         return CleanupReport(managed_stopped=int(worker is not None), errors=tuple(errors))
 
     def stop(self):
-        if self.worker:
+        if self.worker or self.busy:
             self.cleanup()

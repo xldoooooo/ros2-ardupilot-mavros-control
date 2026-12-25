@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import csv
+import itertools
 import json
-from bisect import bisect_left
-from collections import defaultdict
+from bisect import bisect_left, bisect_right
+from collections import Counter, defaultdict
 from math import degrees, hypot
 from pathlib import Path
 
@@ -36,18 +37,43 @@ def truth_xy(recording, t):
 
 
 def _legs(r):
+    """Index first progress crossings within each submitted route, in execution order."""
     rows = r.streams.get("reference", [])
+    events = r.streams.get("events", [])
+    executions = r.manifest.get("executions", [])
+    size = len(rows), len(events), len(executions)
     cache = getattr(r, "_legs", None)
-    if cache is None or cache[0] != len(rows):
-        index = defaultdict(list)
-        for row in rows:
-            leg, progress = row.get("waypoint"), row.get("progress")
-            if leg is None or leg < 0 or progress is None:
-                continue
-            entries = index[leg]
-            if not entries or progress > entries[-1][0]:
-                entries.append((progress, row["t"]))
-        r._legs = (len(rows), index)
+    if cache is not None and cache[0] == size:
+        return cache[1]
+    scene = r.manifest["scene"]["waypoints"]
+    sent = [e for e in events if e["stage"] == "submitted"]
+    starts = [e["t"] for e in sent]
+    routes = [e.get("points", []) for e in sent]
+    if executions:
+        # V5 may edit the next route after landing. Missing submission times
+        # leave the execution ordinal ambiguous, even if the coordinates agree.
+        if [e["ticket"] for e in executions] != [e.get("ticket") for e in sent]:
+            return [], [], {}
+        routes = [e["points"] for e in executions]
+    elif not sent:
+        starts, routes = [float("-inf")], [scene]  # Samples and legacy single flights.
+    elif r.manifest.get("experiment", {}).get("baseline_hold_s"):
+        # The segmented baseline submits the first point separately. The
+        # subsequent reference retains full-route indices via leg_offset.
+        starts[0] = float("-inf")
+        routes[0] = [*scene[:1], *routes[0]]
+    index = defaultdict(list)
+    for row in rows:
+        leg, progress = row.get("waypoint"), row.get("progress")
+        if leg is None or leg < 0 or progress is None:
+            continue
+        execution = bisect_right(starts, row["t"]) - 1
+        if execution < 0:
+            continue
+        entries = index[execution, leg]
+        if not entries or progress > entries[-1][0]:
+            entries.append((progress, row["t"]))
+    r._legs = size, (starts, routes, index)
     return r._legs[1]
 
 
@@ -59,15 +85,21 @@ def aligned_time(source, other, t, by_progress=False):
     a = source.at("reference", t)
     if not a or a.get("progress") is None:
         return None
+    starts, source_routes, _ = _legs(source)
+    _, other_routes, index = _legs(other)
+    execution = bisect_right(starts, t) - 1
+    if execution < 0 or execution >= len(other_routes) or a["t"] < starts[execution]:
+        return None
     leg = a["waypoint"]
-    # Correspondence requires the same directed endpoints, not just nearest XY.
-    routes = [r.manifest["scene"]["waypoints"] for r in (source, other)]
+    # Tickets are local to one run. Compare the same ordinal and both
+    # directed endpoints of the actual routes, even for repeated flights.
+    routes = source_routes[execution], other_routes[execution]
     if not 0 <= leg < min(map(len, routes)):
         return None
     for i in range(max(0, leg - 1), leg + 1):
         if any(abs(routes[0][i][k] - routes[1][i][k]) > 1e-6 for k in ("x", "y", "z")):
             return None
-    rows = _legs(other).get(leg, [])
+    rows = index.get((execution, leg), [])
     p = a["progress"]
     if not rows or p < rows[0][0] or p > rows[-1][0]:
         return None
@@ -191,6 +223,58 @@ def _camera(streams):
         "effective_hz": (len(frames) - 1) / span if span > 0 else None,
         "render_ms": stats(row["render_s"] * 1000 for row in frames),
         "latency_ms": stats(row["latency_s"] * 1000 for row in frames),
+        "drop_causes": dict(Counter(row.get("reason", "unknown") for row in dropped)),
+        "missed_ticks": sum(row.get("missed", 0) for row in [*frames, *dropped]),
+        "queue": stats(row.get("queued") for row in frames),
+        "archive_depth": stats(row.get("archive_depth") for row in frames),
+        "subscriber_frames": sum(bool(r.get("subscribed")) for r in frames),
+        "shared_frames": sum(bool(r.get("shared")) for r in frames),
+        "active_latency_ms": stats(r["latency_s"] * 1000 for r in frames
+                                   if r.get("subscribed") or r.get("shared")),
+        **{
+            key + "_ms": stats(row[key + "_s"] * 1000 for row in frames if key + "_s" in row)
+            for key in ("image", "jpeg", "write", "annotation", "archive_wait",
+                        "render_wait", "publish", "gpu_draw", "gpu_read")
+        },
+    }
+
+
+def odin_delivery(rows):
+    """Separate source age, publish call time and the age on return from ROS."""
+    return {
+        name: stats((row[end] - row[begin]) * 1e-6 for row in rows
+                    if row.get("valid", True) and begin in row and end in row)
+        for name, begin, end in (
+            ("age_ms", "stamp_ns", "arrival_ns"),
+            ("publish_ms", "arrival_ns", "published_ns"),
+            ("return_age_ms", "stamp_ns", "published_ns"),
+        )
+    }
+
+
+def _control(streams):
+    """Use the onboard tracking clock. Preserve intervals across landings separately."""
+    rows = streams.get("control", [])
+    ticks = [row for row in rows if "monotonic_s" in row]
+    statuses = streams.get("status", [])
+    landed = [b["t"] for a, b in itertools.pairwise(statuses)
+              if a.get("armed") and not b.get("armed") and b.get("on_ground")]
+    periods, turns = [], []
+    for a, b in itertools.pairwise(ticks):
+        dst = turns if any(a["t"] < t <= b["t"] for t in landed) else periods
+        dst.append((b["monotonic_s"] - a["monotonic_s"]) * 1000)
+    # Reference and feedback are split from the same TrackingSample message.
+    seq = [r["seq"] for r in streams.get("reference", []) if "seq" in r]
+    return {
+        "tracking_interval_ms": stats(periods),
+        "controller_period_ms": stats(row["dt_s"] * 1000 for row in rows if "dt_s" in row),
+        "deadline_count_last": statuses[-1].get("deadlines") if statuses else None,
+        "peak_jitter_ms": max((s["jitter_ms"] for s in statuses if "jitter_ms" in s), default=None),
+        "across_landings_ms": stats(turns),
+        "sequence_breaks": sum(b != a + 1 for a, b in itertools.pairwise(seq)) if len(seq) > 1 else None,
+        "pose_age_ms": stats(row["pose_age_s"] * 1000 for row in rows if "pose_age_s" in row),
+        "arrival_ms": stats((row["arrival_ns"] - row["stamp_ns"]) / 1e6 for row in rows
+                            if "arrival_ns" in row and "stamp_ns" in row),
     }
 
 
@@ -320,6 +404,8 @@ def evaluate(recording):
         metrics.update(phases(recording))
         metrics["camera_recovery"] = _camera_recovery(recording.streams)
         metrics["timing"] = _timing(recording.streams.get("truth", []))
+        metrics["control"] = _control(recording.streams)
+        metrics["odin_delivery"] = odin_delivery(recording.streams.get("raw", []))
         metrics["scan_count"] = len(recording.streams.get("scans", []))
         metrics["disturbances"] = [
             event["detail"]
@@ -342,6 +428,12 @@ def evaluate(recording):
             metrics["clearance"] = clearance(
                 recording.streams.get("truth"), world["boxes"], world.get("body")
             )
+            gap = metrics["clearance"]
+            if gap and gap["collision"] and world.get("model") == "factory":
+                from .scanner import contact_bounds
+
+                gap["mesh_check"] = contact_bounds(recording.streams["truth"], world, gap,
+                                                   recording.manifest.get("assets", {}))
             metrics["planned_clearance"] = planned_clearance(
                 recording.streams.get("plans", []), world["boxes"]
             )
@@ -375,6 +467,13 @@ def export(recording, path):
     inventory = recording.path / "media/inventory.json"
     if inventory.is_file():
         write_json(target / "media.json", json.loads(inventory.read_text()))
+    if rounds := recording.manifest.get("inspections"):
+        deliveries = {}
+        for index, item in enumerate(rounds, 1):
+            name = f"media/round-{index:02d}"
+            inventory = recording.path / name / "inventory.json"
+            deliveries[name] = {"summary": item, "files": json.loads(inventory.read_text()) if inventory.is_file() else None}
+        write_json(target / "media.json", deliveries)
     if summary.get("waypoints"):
         _csv(target / "waypoints.csv", ["waypoint", "t_s", "true_xy_m", "approach_xy_m"],
              ((r["waypoint"] + 1, r["t"], r.get("truth", {}).get("xy_m"),

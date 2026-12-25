@@ -194,17 +194,18 @@ def _measure(views, names, frames, samples):
     }
 
 
-def benchmark(app, output, frames):
+def benchmark(app, output, frames, scene_name="fuyang"):
     """Measure independent views, both cameras and both cameras with observation."""
     camera_options = {"rectify": True, "residual_px": 0.0}
-    scene = load_scene("fuyang")
+    scene = load_scene(scene_name)
     camera = image_camera(scene_camera(scene, "refresh"), camera_options)
     source = revision()
     source.update(
-        scene=sha256(SCENES / "fuyang.yaml"), qml=sha256(Path(__file__).with_name("workbench") / "World.qml")
+        scene=sha256(SCENES / f"{scene_name}.yaml"), qml=sha256(Path(__file__).with_name("workbench") / "World.qml")
     )
     result = {
         "source": source,
+        "scene": scene_name,
         "camera": camera,
         "platform": app.platformName(),
         "display": os.environ.get("DISPLAY"),
@@ -220,9 +221,12 @@ def benchmark(app, output, frames):
     try:
         for name in SIZES:
             views[name] = _view(name, scene, camera)
-            result["views"][name] = _motion(views[name], name, output)
+            result["views"][name] = probe = _motion(views[name], name, output)
+            if scene.get("world", {}).get("model") == "factory":
+                probe["imported"] = bool(views[name].root.property("imported"))
+                probe["valid"] &= probe["imported"]
         if not all(v["valid"] for v in result["views"].values()):
-            result["error"] = "缺少硬件渲染设备、输出分辨率错误、纯色或姿态变化后画面没有更新"
+            result["error"] = "缺少硬件渲染设备、GLB 导入失败、输出分辨率错误、纯色或姿态变化后画面没有更新"
             return result
         result["geometry"] = _geometry(views["down"], scene, camera)
         if any(not row["detected"] for row in result["geometry"]):
@@ -243,6 +247,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--frames", type=int, default=120)
+    parser.add_argument("--scene", default="fuyang", choices=sorted(p.stem for p in SCENES.glob("*.yaml")))
     args = parser.parse_args()
     if args.frames < 2:
         parser.error("--frames 至少为 2")
@@ -250,7 +255,7 @@ def main():
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     args.output.mkdir(parents=True)
     app = QApplication.instance() or QApplication([])
-    result = benchmark(app, args.output, args.frames)
+    result = benchmark(app, args.output, args.frames, args.scene)
     report = json.dumps(result, indent=2, ensure_ascii=False)
     (args.output / "benchmark.json").write_text(report + "\n", encoding="utf-8")
     print(report)

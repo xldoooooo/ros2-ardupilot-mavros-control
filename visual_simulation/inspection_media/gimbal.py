@@ -10,6 +10,7 @@ import cv2
 import numpy as np
 
 from ..camera import camera_transform
+from ..geometry import boxes_at
 
 WIDTH, HEIGHT = 1920, 1080  # Physical gimbal pixels, independent of Qt.
 FPS = 30                    # Sampled on the SITL source clock.
@@ -95,9 +96,10 @@ class Gimbal:
         self.mount[:3, 3] = offset
         f = WIDTH / (2 * math.tan(math.radians(mount["hfov_deg"]) / 2))
         self.k = np.array([[f, 0, WIDTH/2], [0, f, HEIGHT/2], [0, 0, 1]])
-        self.faces, self.layers = [], []
+        self.faces, self.layers, self.dynamic = [], [], []
         signs = []
         for box in world["boxes"]:
+            start = len(self.faces)
             center = np.array(box["center"], dtype=float)
             size = np.array(box["size"])
             for axis in range(3):
@@ -110,6 +112,8 @@ class Gimbal:
                     self.faces.append(_face(xyz, extent, 1, 1))
                     signs.append(1 if xyz[1] > center[1] else -1)
                     self.layers.append((color, None, None))
+            if "active_s" in box or "velocity_m_s" in box:
+                self.dynamic.append((box, slice(start, len(self.faces))))
         for target in world["targets"]:
             self.faces.append(_face(np.array(target["center"], float), target["size"], 1, -1))
             self.layers.append(((50, 60, 70), _plate(target["id"]), target["id"]))
@@ -125,19 +129,29 @@ class Gimbal:
                     'camera_matrix': {"data": self.k.ravel().tolist()},
                     'distortion_coefficients': {"data": [0.0] * 5}}
 
-    def render(self, pose):
+    def render(self, pose, t=0.0):
         """Project geometry and return BGR plus target centres visible after occlusion."""
         rotation, origin = camera_transform(pose, self.mount)
-        faces = (self.faces - origin) @ rotation @ self.k.T
+        relative = self.faces - origin
+        distances = self.positions - origin[self.axes]
+        for box, section in self.dynamic:
+            current = boxes_at([box], t)
+            if current:
+                change = np.subtract(current[0]["center"], box["center"])
+                relative[section] += change
+                distances[section] += change[self.axes[section]]
+            else:
+                distances[section] = 0  # Discard every face of an inactive obstacle.
+        faces = relative @ rotation @ self.k.T
         x, y, depth = faces.transpose(2, 0, 1)
         visible = ((depth >= _NEAR).any(1) & (x >= 0).any(1) & (y >= 0).any(1)
                    & (x < WIDTH*depth).any(1) & (y < HEIGHT*depth).any(1))
-        visible &= self.signs * (origin[self.axes] - self.positions) > 0
+        visible &= self.signs * distances < 0
         order = np.flatnonzero(visible)
         # Stable coplanar order keeps printed rack details on their backing face.
         # For long racks the projected *mean* depth depends on FCU yaw and
         # can incorrectly move the backing ahead of its printed plates.
-        distance = np.abs(self.positions[order] - origin[self.axes[order]])
+        distance = np.abs(distances[order])
         order = order[np.argsort(-distance, kind="stable")]
         frame = np.full((HEIGHT, WIDTH, 3), 201, np.uint8)
         targets = {}

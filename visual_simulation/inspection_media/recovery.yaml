@@ -1,0 +1,24 @@
+# The damaged transfer is the only planned 0D. No flight failure permits a relaunch.
+defaults: {mode: sitl, scene: fuyang, camera: refresh, seed: 42}
+cases:
+  - name: recovery
+    experiment: {inspection: true, correction: multi, inspection_rounds: [reconnect, failed_photo, late_photo]}
+    replace:
+      waypoints:
+        - {index: 1, x: -0.10, y: 0, z: 1.25, yaw_deg: 0, inspection: true, tag_id: 0, continue_window: false, photo_no: "A/001"}
+        - {index: 2, x: 5.25, y: 0, z: 1.25, yaw_deg: 0, inspection: true, tag_id: 2, continue_window: true, photo_no: "B/002"}
+    check:
+      rounds: 3
+      terminals: ["08", "0D", "08"]
+      photos: 5
+      landed: true
+      instances: 1
+      sessions: 1
+      waypoints: 6
+      jobs: 6
+      seen: [0, 2]
+      applied: 6
+      matched: 6
+      fused: 6
+      released: 6
+      windows: [[0], [0, 2], [0], [0, 2], [0], [0, 2]]

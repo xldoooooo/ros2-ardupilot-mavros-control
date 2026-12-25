@@ -21,8 +21,46 @@ class Route:
 
 def _media_routes(record, events):
     """Join a received 02 to the submitted 03 by session and ticket, never by point count."""
-    inspection = record.manifest["inspection"]
-    saved = json.loads((record.path / "media/route.json").read_text(encoding="utf8"))
+    summary = record.manifest["inspection"]
+    root = record.path / "media"
+    if "inspections" not in record.manifest:
+        saved = json.loads((root / "route.json").read_text(encoding="utf8"))
+        yield from _round_routes(saved, summary, events)
+        return
+    rounds = record.manifest["inspections"]
+    if (len(rounds) != summary["rounds"]
+            or [r["command_id"] for r in rounds] != summary["command_ids"]):
+        raise ValueError("常驻巡检轮次与任务编号不符")
+    starts = [e for e in record.streams["events"] if e["stage"] == "inspection"]
+    previous_end, identities = -1.0, set()
+    for i, row in enumerate(rounds, 1):
+        folder = root / f"round-{i:02d}"
+        route, wire = folder / "route.json", folder / "wire.jsonl"
+        if (row["round"] != i or row["directory"] != str(folder.relative_to(record.path))
+                or not folder.resolve().is_relative_to(record.path.resolve())
+                or any(p.resolve().parent != folder.resolve() for p in (route, wire))):
+            raise ValueError(f"第 {i} 轮航线目录不符")
+        saved = json.loads(route.read_text(encoding="utf8"))
+        messages = [json.loads(line) for line in wire.read_text(encoding="utf8").splitlines()]
+        commands = [m["frame"]["data"] for m in messages if m["receiver"] == "station"]
+        # A reconnect may change the client port. The 02/03 pair and session must survive it.
+        received, = (e for e in starts if e["round"] == i)
+        endpoint = row["endpoint"]
+        if (len(commands) != 2 or commands[0] != saved["payload"] or commands[1]["commandNo"] != "03"
+                or not commands[1]["id"] == row["command_id"] == endpoint["command_id"]
+                or any(not c["id"] or c["clientNo"] != endpoint["client"] or c["type"] != 1 for c in commands)
+                or any(received["endpoint"][k] != endpoint[k] for k in ("command_id", "client"))
+                or not previous_end < row["start_t"] <= received["t"] < row["end_t"]):
+            raise ValueError(f"第 {i} 轮 02/03 记录与会话不符")
+        identities.update(c["id"] for c in commands)
+        if len(identities) != 2 * i:
+            raise ValueError("不同轮次复用了 02/03 身份")
+        previous_end = row["end_t"]
+        yield from _round_routes(saved, row, events, f"第 {i} 轮 · ", received["t"])
+
+
+def _round_routes(saved, inspection, events, label="", first=0.0):
+    """Preserve actual submission times and separately named point/photo identifiers."""
     payload = saved["payload"]
     if payload["commandNo"] != "02" or payload["clientNo"] != inspection["endpoint"]["client"]:
         raise ValueError("02 原航线不属于本轮会话")
@@ -38,13 +76,15 @@ def _media_routes(record, events):
         }
         for p in payload["taskPoints"]
     ]
-    yield "02 原航线", 0.0, original
+    # The first route covers the initial cursor before any handshake is logged.
+    yield label + "02 原航线", 0.0 if inspection.get("round", 1) == 1 else first, original
     if inspection["ticket"] is None:
         return
     (submitted,) = (e for e in events if e["ticket"] == inspection["ticket"])
     points = saved["points"]
     sent = [{k: v for k, v in p.items() if k not in ("pointNo", "photoNo")} for p in points]
-    if sent != submitted["points"] or [p["photoNo"] for p in points] != submitted["photo_nos"]:
+    if (not first <= submitted["t"] <= inspection.get("end_t", float("inf"))
+            or sent != submitted["points"] or [p["photoNo"] for p in points] != submitted["photo_nos"]):
         raise ValueError("02 适配副本与 03 实际提交不符")
     executed = [
         {
@@ -60,7 +100,7 @@ def _media_routes(record, events):
         }
         for p in points
     ]
-    yield f"03 执行 #{submitted['ticket']}", submitted["t"], executed
+    yield label + f"03 执行 #{submitted['ticket']}", submitted["t"], executed
 
 
 def _station_routes(record, events, scene):

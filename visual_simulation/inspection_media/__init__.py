@@ -7,10 +7,8 @@ import time
 
 from ..recording import write_json
 from ..sitl.isolation import check_namespace
-from .gimbal import FPS
 
 # Leave room for capture and lifecycle events even if encoding stalls for a second.
-_FRAME_BACKLOG = FPS
 _EVENT_RESERVE = 64
 
 
@@ -26,33 +24,59 @@ class Inspection:
         from .worker import run
 
         self.rec = rec
-        self.root = rec.path / "media"
-        self.root.mkdir()
-        self.ticket = self.start = None
-        self.slot, self.dropped = -1, 0
-        self.active = self.running = self.closed = False
-        self.error = None
-        self.capture_ns = 0
+        self.base = rec.path / "media"
+        self.base.mkdir()
+        self.node = node
+        cfg = rec.manifest["experiment"]
+        self.plan = cfg["inspection_rounds"]
+        self.fps = cfg["gimbal_fps"]
+        self.closed = True
+        self.round = 0
+        self.last_control = -1
         context = multiprocessing.get_context("spawn")
-        self.events = context.Queue(maxsize=_FRAME_BACKLOG + _EVENT_RESERVE)
+        self.events = context.Queue(maxsize=self.fps + _EVENT_RESERVE)
         self.responses, sender = context.Pipe(duplex=False)
-        self.child = context.Process(target=run, args=(self.root, rec.manifest["scene"], self.events, sender))
+        self.child = context.Process(
+            target=run, args=(self.base, rec.manifest["scene"], self.events, sender),
+            kwargs={"fps": self.fps, "backend": cfg["video"]["backend"]},
+        )
         self.child.start()
         sender.close()
         try:
-            info = self._receive(30)
-            if info.get("error"):
-                raise RuntimeError(info["error"])
-            self.route, self._endpoint = info["route"], info["endpoint"]
-            rec.event("inspection", "本轮隔离 WebSocket 已接收 02、03", endpoint=self.endpoint)
+            self.begin()
             qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
             node.create_subscription(VideoControl, "/video_service/control", self._control, qos)
             node.create_subscription(VideoCapture, "/video_service/capture", self._capture, 256)
             node.create_subscription(ControlStatus, "/onboard_control/status", self._status,
                                      qos_profile_sensor_data)
         except Exception:
-            self._close()
+            self.close()
             raise
+
+    def begin(self):
+        """Retain all ROS subscriptions and the local server across successive 02/03 pairs."""
+        if not self.closed:
+            raise RuntimeError("前轮尚未结束")
+        self.started = self.rec.seconds()
+        scenario = self.plan[self.round] if self.plan else "normal"
+        self.round += 1
+        self.root = self.base
+        if self.plan:
+            self.root = self.base / f"round-{self.round:02d}"
+            self.root.mkdir()
+        self.events.put(("begin", (self.root, scenario)), timeout=5)
+        info = self._receive(30)
+        if info.get("error"):
+            raise RuntimeError(info["error"])
+        self.route, self._endpoint = info["route"], info["endpoint"]
+        self.ticket = self.start = None
+        self.slot, self.dropped = -1, 0
+        self.overload = self.source_drops = self.high_water = 0
+        self.error = None
+        self.capture_ns = 0
+        self.active = self.running = self.closed = False
+        self.rec.event("inspection", "本轮隔离 WebSocket 已接收 02、03", endpoint=self.endpoint,
+                       round=self.round, scenario=scenario)
 
     @property
     def endpoint(self):
@@ -60,9 +84,11 @@ class Inspection:
         peer = self._endpoint
         links = subprocess.check_output(["ss", "-Hntp", "state", "established"], text=True)
         required = [f"127.0.0.1:{peer[key]}" for key in ("port", "client_port")]
-        rows = [row.split()[2:4] for row in links.splitlines() if f"pid={self.child.pid}," in row]
+        related = [row for row in links.splitlines()
+                   if required[0] in row.split()[2:4] or f"pid={self.child.pid}," in row]
+        rows = [row.split()[2:4] for row in related if f"pid={self.child.pid}," in row]
         if (peer["pid"] != self.child.pid or peer["address"] != "127.0.0.1"
-                or required not in rows or required[::-1] not in rows):
+                or len(related) != 2 or required not in rows or required[::-1] not in rows):
             raise RuntimeError("未核实本轮 WebSocket 双端归属")
         return dict(peer)
 
@@ -88,19 +114,24 @@ class Inspection:
             self._post("result", result)
 
     def _status(self, msg):
-        if (not self.running and msg.control_mode == msg.MODE_WAYPOINT
+        if (not self.closed and not self.running and msg.control_mode == msg.MODE_WAYPOINT
                 and msg.active_command_sequence == self.ticket):
             self._post("running", self.ticket)
             self.running = True
 
     def _control(self, msg):
-        if msg.source_id == "onboard-flight" and msg.enabled != self.active:
+        if self.closed or msg.source_id != "onboard-flight" or msg.sequence <= self.last_control:
+            return
+        self.last_control = msg.sequence
+        if msg.enabled != self.active:
             self.rec.event("video_control", msg.reason, enabled=msg.enabled, sequence=msg.sequence,
                            stamp_ns=msg.header.stamp.sec * 10**9 + msg.header.stamp.nanosec)
             self._post("control", msg.enabled)
             self.active = msg.enabled
 
     def _capture(self, msg):
+        if self.closed:
+            return
         request = {key: getattr(msg, key) for key in (
             "kind", "waypoint_index", "source_id", "mission_sequence", "photo_no", "sequence")}
         request.update(arrival_ns=time.time_ns(),
@@ -115,20 +146,25 @@ class Inspection:
             return
         if self.start is None:
             self.start = source
-        slot = int((source - self.start) * FPS)
+        slot = int((source - self.start) * self.fps)
         if slot <= self.slot:
             return
+        self.source_drops += slot - self.slot - 1
         self.dropped += slot - self.slot - 1
         self.slot = slot
+        depth = self.events.qsize()
+        self.high_water = max(self.high_water, depth)
         # Reserve the first eligible exposure after a capture request even
         # when live encoding is behind. Never reuse a buffered pre-arrival frame.
         if self.capture_ns and stamp >= self.capture_ns:
             self.capture_ns = 0
-        elif self.events.qsize() >= _FRAME_BACKLOG:
+        elif depth >= self.fps:
             self.dropped += 1
+            self.overload += 1
             return
         self._post("frame", {"frame": slot, "source_s": source, "pose": pose, "sample_ns": stamp,
-                                "arrival_ns": receipt, "t": self.rec.seconds(stamp)})
+                                "arrival_ns": receipt, "t": self.rec.seconds(stamp),
+                                "event_queue": depth, "posted_ns": time.time_ns()})
 
     def finish(self, *, landed, error):
         """Wait for delivery after the flight outcome is known, including failed flights."""
@@ -139,8 +175,15 @@ class Inspection:
             summary = self._receive(120)
         except (OSError, EOFError, queue.Full, TimeoutError) as exc:
             summary = {"terminal": None, "error": f"媒体交付结果未知 {exc}"}
-        finally:
-            self._close()
+        directory = str(self.root.relative_to(self.rec.path))
+        summary.update(directory=directory, inventory=directory + "/inventory.json",
+                       protocol=directory + "/wire.jsonl", round=self.round, start_t=self.started,
+                       end_t=self.rec.seconds(), source_drops=self.source_drops, overload=self.overload,
+                       event_high_water=self.high_water, event_capacity=self.fps, fps=self.fps, slots=self.slot + 1)
+        if self.node.extnav and self.node.tag:
+            ext = self.node.extnav
+            summary.update(session=ext.odin_session_id, revision=ext.revision,
+                           service_instance=self.node.tag.service_instance_id)
         write_json(self.root / "summary.json", summary)
         detail = summary.get("error") or "媒体已交付"
         if self.dropped:
@@ -149,7 +192,11 @@ class Inspection:
         self.rec.event("delivery", detail, **summary)
         return summary
 
-    def _close(self):
+    def close(self):
+        try:
+            self.events.put(("close", None), timeout=1)
+        except queue.Full:
+            pass
         self.responses.close()
         self.events.cancel_join_thread()
         self.events.close()

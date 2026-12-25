@@ -64,6 +64,14 @@ def write_configs(rec):
         shutil.copyfile(profile / "simulation" / source, root / Path(source).name)
     m = rec.manifest
     experiment, scene, c = m["experiment"], m["scene"], m["calibration"]
+    if experiment.get("cruise_m_s") is not None:
+        control = root / "control.yaml"
+        data = yaml.safe_load(control.read_text())
+        ros = data["/**"]["ros__parameters"]
+        if experiment["cruise_m_s"] > ros["straight_max_velocity_xy"]:
+            raise ValueError("试验速度高于被测版本的仿真默认限速")
+        ros["straight_max_velocity_xy"] = float(experiment["cruise_m_s"])
+        _save(control, data)
     params = fcu_parameters(experiment)
     (root / "sitl.parm").write_text("".join(f"{k} {v}\n" for k, v in params.items()))
     x, y, z = experiment["offset"]

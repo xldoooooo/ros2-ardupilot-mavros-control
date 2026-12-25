@@ -1,0 +1,66 @@
+# ENU metres. Regenerate the display meshes and concrete floor with factory/build.py.
+version: 1
+name: strawberry_jiande
+ground_z: 0
+background: {texture: ../factory/jiande/slab.jpg, bounds: [-3.3, -2, 33.3, 2]}
+waypoints:
+  - {index: 1, x: -0.10, y: 0, z: 1.25, yaw_deg: 0, inspection: true, tag_id: 0, continue_window: false}
+  - {index: 2, x: 5.25, y: 0, z: 1.25, yaw_deg: 0, inspection: true, tag_id: 2, continue_window: true}
+  - {index: 3, x: 20.42, y: 0, z: 1.25, yaw_deg: 0, inspection: true, tag_id: 4, continue_window: true}
+  - {index: 4, x: 28.61, y: 0, z: 1.25, yaw_deg: 0, inspection: true}
+  - {index: 5, x: 28.61, y: 0, z: 1.75, yaw_deg: 0, inspection: true}
+  - {index: 6, x: -0.05, y: 0, z: 1.75, yaw_deg: 0, inspection: true}
+  - {index: 7, x: -0.05, y: 0, z: 2.25, yaw_deg: 0, inspection: true}
+  - {index: 8, x: 29.95, y: 0, z: 2.25, yaw_deg: 0, inspection: true}
+  - {index: 9, x: 29.95, y: 0, z: 2.75, yaw_deg: 0, inspection: true}
+  - {index: 10, x: -0.05, y: 0, z: 2.75, yaw_deg: 0, inspection: true}
+tags:
+  - {id: 0, x: -0.05, y: 0, size: 0.15}
+  - {id: 2, x: 5.30, y: 0, size: 0.15}
+  - {id: 4, x: 20.47, y: 0, size: 0.15}
+configured_tags:
+  - {id: 0, x: -0.05, y: 0, size: 0.15}
+  - {id: 2, x: 5.30, y: 0, size: 0.15}
+  - {id: 4, x: 20.47, y: 0, size: 0.15}
+lines:
+  - {start: [0.1, 0], end: [5.15, 0]}
+  - {start: [5.45, 0], end: [20.32, 0]}
+  - {start: [20.62, 0], end: [30, 0]}
+world:
+  origin: [0, 0, 0]
+  model: factory
+  asset: ../factory/jiande/hall.glb
+  body: {hub_xy_m: 0.16, rotor_radius_m: 0.14, body_radius_m: 0.15}
+  # Synthetic except for pitch and the working assumption about clear aisle width.
+  crop:
+    site: jiande
+    aisle_width_m: 0.9
+    rack_depth_m: 0.70
+    length_m: 32
+    start_x_m: -1
+    bays: 16
+    pitch_m: 0.50
+    levels: 6
+    first_lip_m: 0.235
+    seed: 219
+    encroachment_m: [0.012, 0.055]
+  boxes:
+    - {id: west, kind: wall, center: [-3.15, 0, 1.75], size: [0.30, 4, 3.5]}
+    - {id: east, kind: wall, center: [33.15, 0, 1.75], size: [0.30, 4, 3.5]}
+    - {id: north, kind: wall, center: [15, 1.85, 1.75], size: [36, 0.30, 3.5]}
+    - {id: south, kind: wall, center: [15, -1.85, 1.75], size: [36, 0.30, 3.5]}
+    - {id: roof, kind: ceiling, center: [15, 0, 3.67], size: [36, 3.4, 0.34]}
+  targets:
+    - {id: 1, center: [-0.10, 0.398, 1.25], size: [0.045, 0.006, 0.045]}
+    - {id: 2, center: [5.25, 0.398, 1.25], size: [0.045, 0.006, 0.045]}
+    - {id: 3, center: [20.42, 0.398, 1.25], size: [0.045, 0.006, 0.045]}
+    - {id: 4, center: [28.61, 0.398, 1.25], size: [0.045, 0.006, 0.045]}
+    - {id: 5, center: [28.61, 0.398, 1.75], size: [0.045, 0.006, 0.045]}
+    - {id: 6, center: [-0.05, 0.398, 1.75], size: [0.045, 0.006, 0.045]}
+    - {id: 7, center: [-0.05, 0.398, 2.25], size: [0.045, 0.006, 0.045]}
+    - {id: 8, center: [29.95, 0.398, 2.25], size: [0.045, 0.006, 0.045]}
+    - {id: 9, center: [29.95, 0.398, 2.75], size: [0.045, 0.006, 0.045]}
+    - {id: 10, center: [-0.05, 0.398, 2.75], size: [0.045, 0.006, 0.045]}
+  cameras:
+    down: {offset: [0.107, 0, -0.015], rpy_deg: [0, 90, 0]}
+    gimbal: {offset: [0, 0.081, 0.016], rpy_deg: [0, 0, 90], hfov_deg: 70}

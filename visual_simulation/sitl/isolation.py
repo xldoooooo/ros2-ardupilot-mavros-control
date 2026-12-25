@@ -111,9 +111,15 @@ def launch(spec):
 
 def check_namespace():
     """Reject a direct or polluted worker invocation before importing ROS."""
+    if os.getpid() != 1:
+        raise RuntimeError("只允许在隔离的本机 SITL 工作进程中使用该入口")
+    check_network()
+
+
+def check_network():
+    """Child processes share the verified, loopback-only network but are not PID 1."""
     if (
-        os.getpid() != 1
-        or os.getuid() != 0
+        os.getuid() != 0
         or [name for _, name in socket.if_nameindex()] != ["lo"]
         or subprocess.check_output(["ip", "route"]).strip()
         or os.environ.get("ROS_DOMAIN_ID") != str(DOMAIN)

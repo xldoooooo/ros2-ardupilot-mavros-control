@@ -18,7 +18,10 @@ from PySide6.QtQuick3D import QQuick3DGeometry
 from PySide6.QtQuickWidgets import QQuickWidget
 
 from .camera import camera_transform
+from .factory import checked_asset, fixed_boxes
+from .geometry import boxes_at
 from .ground import Ground, tag_extent
+from .inspection_media.gimbal import HEIGHT, WIDTH, _plate
 from .scanner import DEFAULT_BODY
 from .scene import line_paths
 
@@ -67,8 +70,8 @@ def _gimbal(options):
     mount = np.eye(4)
     mount[:3, 3] = options["offset"]
     mount[:3, :3] = rotation @ [[0, 0, 1], [-1, 0, 0], [0, -1, 0]]
-    focal = float(960 / np.tan(np.radians(options["hfov_deg"]) / 2))
-    return frustum(1920, 1080, [[focal, 0, 959.5], [0, focal, 539.5]], mount)
+    focal = float((WIDTH / 2) / np.tan(np.radians(options["hfov_deg"]) / 2))
+    return frustum(WIDTH, HEIGHT, [[focal, 0, WIDTH / 2], [0, focal, HEIGHT / 2]], mount)
 
 
 def solid(center, size, color, *, shape="#Cube", lit=True):
@@ -108,13 +111,19 @@ def _frustum_edges(camera, color):
         yield _beam(a, b, 0.007, color)
 
 
-def _body(down, gimbal):
+def _body(world):
+    shape = {**DEFAULT_BODY, **world.get("body", {})}
+    hub = shape["hub_xy_m"]
+    diameter = 2 * shape["rotor_radius_m"]
     yield solid([0, 0, 0], [0.29, 0.18, 0.11], "#203346")
     yield solid([0.15, 0, 0.015], [0.05, 0.15, 0.07], "#fc6037", lit=False)
-    for x in (-0.18, 0.18):
-        for y in (-0.18, 0.18):
+    for x in (-hub, hub):
+        for y in (-hub, hub):
             yield _beam(position([0, 0, 0]), position([x, y, 0.04]), 0.032, "#203346")
-            yield solid([x, y, 0.06], [0.23, 0.23, 0.015], "#018a83", shape="#Cylinder")
+            yield solid([x, y, 0.06], [diameter, diameter, 0.015], "#018a83", shape="#Cylinder")
+
+
+def _optics(down, gimbal):
     yield from _frustum_edges(down, "#009c67")
     if gimbal:
         yield from _frustum_edges(gimbal, "#ef8523")
@@ -130,10 +139,21 @@ def _envelope(world):
             yield solid([x, y, 0], [2 * shape["rotor_radius_m"]] * 3, "#ec3551", shape="#Sphere", lit=False)
 
 
+def _section(box):
+    kind = box.get("kind")
+    aisle = kind in ("rack", "foliage", "post", "trough", "blower", "light")
+    return {"aisle": aisle, "roof": kind == "ceiling", "fixed": not aisle and kind != "wall"}
+
+
+def _section_key(box):
+    # RuntimeLoader strips names. Match a translated mesh by its centre rounded to millimetres.
+    return ",".join(str(int(np.floor(v*1000 + .51))) for v in BASIS @ box["center"])
+
+
 def _building(boxes):
     for box in boxes:
         for block in _structure(box):
-            block["active"] = box.get("active_s")
+            block.update(_section(box))
             yield block
 
 
@@ -142,9 +162,8 @@ def _structure(item):
     x, y, z = item["center"]
     w, d, h = item["size"]
     if item.get("kind") != "rack":
-        block = solid([x, y, z], [w, d, h], "#91a6b9")
-        block["fixed"] = item.get("kind") != "wall"
-        yield block
+        color = "#628337" if item.get("kind") == "foliage" else "#91a6b9"
+        yield solid([x, y, z], [w, d, h], color)
         return
     count = max(1, round(w / 2))
     pitch = w / count
@@ -169,6 +188,8 @@ def _bounds(scene):
         size = np.array(item["size"][:2])
         points.extend((center - size / 2, center + size / 2))
     if bounds := scene["background"].get("bounds"):
+        if scene.get("world", {}).get("model") == "factory":
+            return np.array(bounds[:2]), np.array(bounds[2:])
         points.extend((bounds[:2], bounds[2:]))
     points = points or [[0, 0]]
     return np.min(points, axis=0) - 1, np.max(points, axis=0) + 1
@@ -205,6 +226,7 @@ def _textures(scene, lower, upper, folder):
         if not cv2.imwrite(str(path), image):
             raise OSError(f"无法生成三维纹理 {path}")
         return {
+            "plate": name.startswith("target-"),
             "at": position(center),
             "scale": QVector3D(*scale, 1),
             "rotation": rotation,
@@ -222,11 +244,7 @@ def _textures(scene, lower, upper, folder):
     for i, target in enumerate(scene.get("world", {}).get("targets", [])):
         x, y, h = target["center"]
         w, d, height = target["size"]
-        board = np.full((240, 280, 3), (70, 226, 252), np.uint8)
-        cv2.rectangle(board, (8, 8), (272, 232), (39, 47, 58), 8)
-        cv2.putText(
-            board, str(target["id"]).zfill(2), (36, 171), cv2.FONT_HERSHEY_DUPLEX, 5, (38, 46, 59), 9, cv2.LINE_AA
-        )
+        board = _plate(target["id"])
         yield plane(f"target-{i}", board, [x, y - d / 2 - 0.0005, h], [w, height], QQuaternion())
 
 
@@ -259,6 +277,8 @@ class WorldView(QQuickWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.folder = None
+        self.dynamic = []
+        self.dynamic_time = -1.
         self.setResizeMode(self.ResizeMode.SizeRootObjectToView)
         self.setSource(QUrl.fromLocalFile(str(Path(__file__).with_name("workbench") / "World.qml")))
         if self.status() != self.Status.Ready:
@@ -266,6 +286,8 @@ class WorldView(QQuickWidget):
         self.root = self.rootObject()
         self.cloud = _Vertices(QQuick3DGeometry.PrimitiveType.Points)
         self.trajectory = _Vertices(QQuick3DGeometry.PrimitiveType.Lines)
+        self.track_a = _Vertices(QQuick3DGeometry.PrimitiveType.Lines)
+        self.track_b = _Vertices(QQuick3DGeometry.PrimitiveType.Lines)
         self.root.loadErrorChanged.connect(self._asset_error)
         self.setToolTip("左键旋转 · 右键平移 · 滚轮缩放 · 双击复位。绿框下视，橙框云台，蓝线航线。")
 
@@ -285,24 +307,45 @@ class WorldView(QQuickWidget):
         folder = TemporaryDirectory(prefix="world-textures-")
         textures = list(_textures(scene, lower, upper, Path(folder.name)))
         asset = world.get("asset")
-        if asset and not Path(asset).is_file():
+        factory = world.get("model") == "factory"
+        plane = None
+        if factory:
+            try:
+                asset = checked_asset(world, "hall")
+            except (KeyError, ValueError, TypeError) as exc:
+                self.warning.emit(f"厂房已切换到简化几何  {exc}")
+                asset = None
+            try:
+                plane = checked_asset(world, "aircraft")
+            except (KeyError, ValueError, TypeError) as exc:
+                self.warning.emit(f"飞机已切换到简化几何  {exc}")
+        elif asset and not Path(asset).is_file():
             self.warning.emit(f"GLB 不存在，显示简化几何  {asset}")
             asset = None
+        static = fixed_boxes(world)
+        self.dynamic = [b for b in world.get("boxes", []) if b.get("active_s") or b.get("velocity_m_s")]
+        self.dynamic_time = -1.
+        self.root.setProperty("moving", list(_building(self.dynamic)))
         labels = [
             {"at": position([t["x"], t["y"], t.get("z", scene["ground_z"])]), "text": f"Tag {t['id']}"}
             for t in scene["tags"]
         ]
         data = {
             "labels": labels,
-            "building": list(_building(world.get("boxes", []))),
+            "building": list(_building(static)),
+            "factory": bool(factory and asset),
+            "plants": bool(world.get("crop")),
+            "sections": {_section_key(b): _section(b) for b in static},
             "guides": list(_guides(scene)),
-            "targets": [solid(i["center"], i["size"], "#ffc037") for i in world.get("targets", [])],
+            "targets": [solid(i["center"], i["size"], "#26364a") for i in world.get("targets", [])],
             "origin": position(world.get("origin", [0, 0, 0])),
-            "asset": QUrl.fromLocalFile(asset) if asset else "",
+            "asset": QUrl.fromLocalFile(str(asset)) if asset else "",
+            "plane": QUrl.fromLocalFile(str(plane)) if plane else "",
             "focus": center,
             "range": float(max(4, max(upper - lower) * 0.88) * CENTIMETRES),
-            "body": list(_body(down, gimbal)),
-            "envelope": list(_envelope(world)) if "lidar" in world else [],
+            "body": list(_body(world)),
+            "frusta": list(_optics(down, gimbal)),
+            "envelope": list(_envelope(world)),
             "textures": textures,
             "down": down,
             "gimbal": gimbal,
@@ -313,10 +356,20 @@ class WorldView(QQuickWidget):
             self.root.resetView()
 
     def set_view(self, mode):
+        changed = self.root.property("mode") != mode
         self.root.setProperty("mode", mode)
+        if changed and mode == "机体":
+            self.root.resetView()
+
+    def tracks(self, a, b):
+        self.root.setProperty("trackA", self.track_a.display(a))
+        self.root.setProperty("trackB", self.track_b.display(b))
 
     def planning(self, t, xyz, lines):
-        self.root.setProperty("cursorTime", t)
+        if self.dynamic and self.dynamic_time != t:
+            moving = boxes_at(self.dynamic, t) if t >= 0 else self.dynamic
+            self.root.setProperty("moving", list(_building(moving)))
+            self.dynamic_time = t
         self.root.setProperty("cloud", self.cloud.display(xyz))
         self.root.setProperty("trajectory", self.trajectory.display(lines))
 

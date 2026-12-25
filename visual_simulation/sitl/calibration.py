@@ -183,6 +183,9 @@ class CalibrationNode(CorrectionServiceNode):
 
 def main():
     """Run the same service worker threads and native odometry matcher as deployment."""
+    from .isolation import check_network
+
+    check_network()
     if not hasattr(CorrectionServiceNode, "camera_factory"):
         raise RuntimeError("校准服务缺少相机适配入口，请重新构建本地实验副本")
     # Leave the context valid until the original camera and odometry workers close.

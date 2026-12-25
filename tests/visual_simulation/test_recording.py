@@ -99,6 +99,26 @@ def test_time_and_progress_alignment_respects_return_and_bounds(tmp_path):
     assert aligned_time(a, b, 4.25, True) is None
 
 
+def test_progress_uses_each_submitted_route_and_its_execution_order(tmp_path):
+    outbound = [{"x": x, "y": 0, "z": 1.25} for x in (0, 4)]
+    inbound = list(reversed(outbound))
+    for name, speed, first_ticket in (("a", 1, 3), ("b", 2, 9)):
+        rec = _recorder(tmp_path / name)
+        for n, points in enumerate((outbound, inbound, outbound)):
+            rec.event("submitted", "route", t=10 * n * speed, points=points, ticket=first_ticket + n)
+            for p in (0, 0.5, 1):
+                rec.append("reference", (10 * n + p) * speed, waypoint=1, progress=p)
+        rec.close("complete")
+    a, b = Recording(tmp_path / "a"), Recording(tmp_path / "b")
+    assert aligned_time(a, b, 10.5, True) == 21
+    assert aligned_time(a, b, 20.5, True) == 41
+    b.streams["events"][1]["points"].reverse()
+    assert aligned_time(a, b, 10.5, True) is None
+    b.streams["events"].pop()
+    b.streams["reference"] = b.streams["reference"][:-3]
+    assert aligned_time(a, b, 20.5, True) is None
+
+
 def test_sub_resolution_repeat_spread_and_unmatched_route():
     rows = [
         {

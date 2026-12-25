@@ -21,6 +21,10 @@ from PySide6.QtWidgets import (
 )
 
 from ground_station_core.event_log import EventLog, LogLevel
+from ground_station_core.models import (
+    WaypointReferenceGenerator,
+    WaypointTrackingController,
+)
 from ground_station_core.qt_ui.main_window import GroundStationWindow
 from ground_station_core.qt_ui.preview_scene import SceneFrame
 from ground_station_core.qt_ui.preview_tags import PreviewTags
@@ -29,6 +33,7 @@ from ground_station_core.upstream.journal import RawFrameJournal
 from ground_station_core.upstream.models import UpstreamConnectionSnapshot
 from ground_station_core.waypoint_io import Waypoint
 
+from .experiment import load_experiment
 from .recording import ROOT
 from .scene import line_paths
 from .session import Session
@@ -91,9 +96,20 @@ class _Tags(PreviewTags):
         super().__init__()
         self.session = session
 
+    def refresh(self, snapshot, mode, domain_id):
+        """Do not enter the parent class's hardware-client path, even on a stale UI tick."""
+        if (not self.session.ready or mode != "simulation" or domain_id != self.session.domain_id
+                or snapshot.navigation_frame != "odom"):
+            self.invalidate()
+            self.reason = "等待本轮隔离仿真就绪"
+            return
+        self._load_simulation()
+
     def _load_simulation(self):
         """Read only the session-local effective file, never the lightweight demo table."""
-        if not self.session.ready:
+        if self.session.options["native_planner"]:
+            self.invalidate()
+            self.reason = "原生规划会话未启用校准"
             return
         try:
             path = self.session.path / "config/correction/tag_pose.csv"
@@ -141,9 +157,10 @@ class StationWindow(GroundStationWindow):
         self.replay_button.clicked.connect(self._replay)
         self.sim_options = QPushButton("仿真选项")
         menu = QMenu(self.sim_options)
-        menu.addAction("为当前航线指定 Tag CSV…", self._import_tags)
-        menu.addAction("撤销指定，使用航线表或会话缓存", self._clear_tags)
-        menu.addSeparator()
+        if not session.options["native_planner"]:
+            menu.addAction("为当前航线指定 Tag CSV…", self._import_tags)
+            menu.addAction("撤销指定，使用航线表或会话缓存", self._clear_tags)
+            menu.addSeparator()
         for label, action in (
             ("遮挡 Tag", "hide_tags"),
             ("暂停下视", "camera_stop"),
@@ -160,9 +177,21 @@ class StationWindow(GroundStationWindow):
         self.preview.tags = _Tags(session)
         truth.toggled.connect(self.preview.layer_actions["cloud"].setChecked)
         panel = self.waypoints
-        for index in range(1, panel.strategy_combo.count()):
-            panel.strategy_combo.model().item(index).setEnabled(False)
-        panel.tag_search.hide()
+        for index in range(panel.strategy_combo.count()):
+            item = panel.strategy_combo.model().item(index)
+            if panel.strategy_combo.itemData(index) not in session.strategies.values():
+                item.setEnabled(False)
+                item.setToolTip("请结束会话并重新选择视觉或原生规划环境")
+        options = session.options
+        panel.reference_combo.setCurrentIndex(WaypointReferenceGenerator[options["generator"].upper()].value)
+        panel.tracking_combo.setCurrentIndex(WaypointTrackingController[options["tracker"].upper()].value)
+        panel.strategy_combo.setCurrentIndex(session.strategies[options["strategy"]].value)
+        if not options["tag_search"]:
+            panel.tag_search.hide()
+        else:
+            panel.tag_search.setToolTip(
+                f"仅本次提交有效，实际移动受机载限制。允许前方净空 {options['search_forward_clearance_m']:.2f} m。"
+            )
         rows = session.scene["waypoints"]
         if rows:
             self.operations.takeoff_altitude_input.setValue(rows[0]["z"])
@@ -198,6 +227,18 @@ class StationWindow(GroundStationWindow):
 
     def _auto_connect_hardware(self):
         """Disallow a deferred auto-connect callback even if a saved preference changes."""
+
+    def _initialize_hardware(self):
+        """Never let a queued or programmatic hardware-button signal leave the local session."""
+
+    def _test_hardware_communication(self):
+        """This window has no physical communication endpoints."""
+
+    def _initialize_simulation(self):
+        if self.session.busy or self.session.worker or self._workflow_busy or self._shutting_down:
+            self.activity_banner.set_message("请先结束当前隔离会话", LogLevel.WARN)
+            return
+        super()._initialize_simulation()
 
     def _can_switch_avoidance_backend(self, snapshot):
         return False
@@ -245,21 +286,35 @@ class StationWindow(GroundStationWindow):
         route = getattr(self.waypoints, "route", None)
         return route.tags if route else {}
 
-    def _send_waypoints(self, *args, **kwargs):
-        self.session.tags = self._route_tags()
-        return super()._send_waypoints(*args, **kwargs)
+    def _send_waypoints(self, waypoints, *args, **kwargs):
+        points = tuple(waypoints)
+        if self.session.options["native_planner"] and any(getattr(p, "is_calibration", False) for p in points):
+            self.activity_banner.set_message("原生规划不能提交校准航点，请使用视觉会话", LogLevel.WARN)
+            return None
+        self.session.tags = self._route_tags() if points == self.waypoints.waypoints else {}
+        try:
+            return super()._send_waypoints(points, *args, **kwargs)
+        finally:
+            self.session.tags = {}
 
     def _on_environment_done(self, success, message):
+        if not success:
+            self._reset_session()
         super()._on_environment_done(success, message)
         self._observe()
         if success and self.open_on_ready:
             self.session.open_workbench()
 
-    def _on_cleanup_done(self, report):
+    def _reset_session(self):
         self._clear_tags()
+        self.preview.tags.invalidate()
         self._pending_commands.clear()
         self._active_waypoint_ticket = None
         self._waypoint_running = False
+        self.waypoints.tag_search.setChecked(False)
+
+    def _on_cleanup_done(self, report):
+        self._reset_session()
         super()._on_cleanup_done(report)
 
     def _observe(self):
@@ -278,7 +333,7 @@ class StationWindow(GroundStationWindow):
                 panel.selected_tracking_controller(),
             )
             try:
-                session.observe(panel.waypoints, row, profile, self._route_tags())
+                session.observe(panel.waypoints, row, profile, self._route_tags(), search=panel.tag_search.isChecked())
             except (OSError, ValueError) as exc:
                 self.activity_banner.set_message(f"观察快照写入失败 · {exc}", LogLevel.WARN)
 
@@ -301,6 +356,16 @@ def run(root, scene, experiment, seed, watch):
         return app.exec()
     finally:
         window.finalize_process_exit()
+
+
+def _read_preview(path, session, revision):
+    """Coalesce the two independently replaced snapshots without rolling back the editor."""
+    draft, view = (json.loads((path / name).read_text()) for name in ("draft.json", "view.json"))
+    if draft["session"] != session or view["session"] != session:
+        raise ValueError("快照不属于当前会话")
+    if draft["revision"] < revision or view.get("revision", draft["revision"]) != draft["revision"]:
+        return None
+    return draft, view
 
 
 def watch(path):
@@ -329,20 +394,21 @@ def watch(path):
         if window.session_paused():
             return
         try:
-            draft, view = (json.loads((path / name).read_text()) for name in ("draft.json", "view.json"))
-            if draft["session"] != session or view["session"] != session:
-                raise ValueError("快照不属于当前会话")
             if json.loads((path / "manifest.json").read_text())["status"] != "running":
                 window.update_session(status="会话已结束 · 可回放本轮记录")
                 timer.stop()
                 return
+            pair = _read_preview(path, session, revision)
+            if pair is None:
+                return
+            draft, view = pair
             scene = None
             if draft["revision"] > revision:
                 revision, selected = draft["revision"], draft["selected"]
                 scene = dict(physical, waypoints=draft["points"])
             pose = view["truth"][1] if view["truth"] else None
             window.update_session(
-                scene, pose, selected, f"{session[:8]} · 草稿 {revision} · {view['detail']}"
+                scene, pose, selected, f"{session[:8]} · 草稿 {revision} · {view['detail']}", t=view.get("time", 0)
             )
         except (KeyError, OSError, ValueError) as exc:
             window.update_session(status=f"观察数据不可用 · {exc}")
@@ -358,7 +424,11 @@ def choose_session(owner):
 
     def idle():
         return not (
-            owner._environment_active
+            getattr(owner, "_inspection_window", None)
+            or getattr(owner._environment, "simulation_only", False)
+            or owner._ros.snapshot().armed
+            or owner._ros.snapshot().control_authority
+            or owner._environment_active
             or owner._workflow_busy
             or owner._communication_busy
             or owner._pending_commands
@@ -373,13 +443,25 @@ def choose_session(owner):
     dialog = QDialog(owner)
     dialog.setWindowTitle("初始化高保真巡检仿真")
     layout = QFormLayout(dialog)
-    scenes, profiles = QComboBox(), QComboBox()
-    scenes.addItems(["fuyang", "standard", "tag13"])
+    scenes, profiles, backend = QComboBox(), QComboBox(), QComboBox()
+    backend.addItem("视觉 · 直线 / 巡线 / 逐码校准", False)
+    backend.addItem("原生规划 · 遇障悬停 / 自主避障 / 直线对照", True)
+    layout.addRow("会话能力", backend)
     profiles.addItem("无注入偏差", "fuyang")
     profiles.addItem("横向 +0.20 m", "multi")
     layout.addRow("场景", scenes)
+    egl = QCheckBox("EGL · GLB 成像，零残差针孔")
+    egl.setToolTip("需要已构建的 EGL 模块和硬件设备。未选时沿用 OpenCV。")
+    layout.addRow("下视成像", egl)
     layout.addRow("机型和镜头", QLabel("ArduCopter + · refresh 1920 × 1200"))
     layout.addRow("定位误差", profiles)
+    search = QCheckBox("启用寻码协议，发点时逐次选择")
+    search.setChecked(True)
+    shared = QCheckBox("使用共享下视采集")
+    layout.addRow(search)
+    layout.addRow(shared)
+    hint = QLabel()
+    layout.addRow(hint)
     observer = QCheckBox("就绪后打开三维工作台")
     observer.setChecked(True)
     layout.addRow(observer)
@@ -392,9 +474,46 @@ def choose_session(owner):
     buttons.accepted.connect(dialog.accept)
     buttons.rejected.connect(dialog.reject)
     layout.addRow(buttons)
+
+    models = ["factory", "strawberry_jiande", "strawberry_fuyang"]
+
+    def select_sensor(name):
+        supported = name in models
+        egl.setEnabled(supported)
+        if not supported:
+            egl.setChecked(False)
+
+    scenes.currentTextChanged.connect(select_sensor)
+
+    def capabilities():
+        from .workbench.settings import planner_available
+
+        native = backend.currentData()
+        scenes.clear()
+        scenes.addItems(["aisle"] if native else ["fuyang", "standard", "tag13", *models])
+        search.setEnabled(not native)
+        shared.setEnabled(not native)
+        available = not native or planner_available()
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(available)
+        if not available:
+            hint.setText("需以 VISUAL_SIM_AVOIDANCE=1 构建规划器和桥")
+        elif native:
+            hint.setText("点云与原生规划 · 不支持校准和寻码，直线对照不避障")
+        else:
+            hint.setText("odom 绝对航点 · 默认前方额外净空 0 m")
+
+    backend.currentIndexChanged.connect(capabilities)
+    capabilities()
     if not dialog.exec() or not idle():
         return
-    session = Session(ROOT / "visual_simulation/local/stations", scenes.currentText(), profiles.currentData())
+    options = load_experiment(profiles.currentData())
+    if backend.currentData():
+        options.update(native_planner=True, strategy="hover_on_obstacle", correction="off")
+    else:
+        options.update(tag_search=search.isChecked(), shared_camera=shared.isChecked())
+        if egl.isChecked():
+            options["video"].update(backend="egl", rectify=True, residual_px=0)
+    session = Session(ROOT / "visual_simulation/local/stations", scenes.currentText(), options)
     if not owner._upstream.stop():
         raise RuntimeError("上位机或轻量媒体尚未停止")
     try:

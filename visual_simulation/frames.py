@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
+import queue
+import threading
 import time
 from bisect import bisect_left
 from dataclasses import dataclass
@@ -13,28 +16,36 @@ import cv2
 import numpy as np
 
 
-def encode(renderer, pose, effects, seed, *, mjpeg=False):
+def encode(renderer, pose, effects, seed, *, mjpeg=False, t=0.0, timing=None):
     """Produce one encoded frame. Never re-compress a frame for recording."""
     if mjpeg or effects.get("jpeg_quality"):
-        return "jpeg", renderer.jpeg(pose, effects=effects, seed=seed)
-    image = renderer.render(pose, effects=effects, seed=seed)
+        return "jpeg", renderer.jpeg(pose, effects=effects, seed=seed, t=t, timing=timing)
+    image = renderer.render(pose, effects=effects, seed=seed, t=t)
     ok, encoded = cv2.imencode(".png", image)
     if not ok:
         raise RuntimeError("PNG 编码失败")
     return "png", encoded.tobytes()
 
 
-def store_frame(recorder, renderer, pose, exposure, t, sample_ns, *, mjpeg=False):
+def store_frame(recorder, renderer, pose, exposure, t, sample_ns, *, mjpeg=False, defer_write=False):
     """Keep physical capture time distinct from an intentionally skewed clock."""
     manifest = recorder.manifest
     opts = manifest["experiment"]["video"]
     number = exposure["frame"]
     stamp = sample_ns + round(opts["clock_offset_s"] * 1e9)
     start = time.perf_counter()
-    encoding, data = encode(renderer, pose, opts["effects"], manifest["seed"] + number, mjpeg=mjpeg)
+    timing = {}
+    encoding, data = encode(renderer, pose, opts["effects"], manifest["seed"] + number,
+                            mjpeg=mjpeg, t=t, timing=timing)
     elapsed = time.perf_counter() - start
     path = f"frames/{number:07}.{encoding}"
-    (recorder.path / path).write_bytes(data)
+    if not defer_write:
+        io_start = time.perf_counter()
+        (recorder.path / path).write_bytes(data)
+        timing["write_s"] = time.perf_counter() - io_start
+    start = time.perf_counter()
+    annotations = renderer.annotations(pose, t=t)
+    timing["annotation_s"] = time.perf_counter() - start
     row = dict(
         t=t,
         **exposure,
@@ -43,14 +54,59 @@ def store_frame(recorder, renderer, pose, exposure, t, sample_ns, *, mjpeg=False
         clock="system" if mjpeg else "sample",
         encoding=encoding,
         path=path,
+        sha256=hashlib.sha256(data).hexdigest(),
         width=renderer.camera["width"],
         height=renderer.camera["height"],
         rectified=renderer.camera.get("rectified", False),
         calibration="calibration.yaml",
         render_s=elapsed,
-        annotations=renderer.annotations(pose),
+        annotations=annotations,
+        **timing,
     )
     return row, data
+
+
+class FrameArchive:
+    """Commit a JPEG before its timeline entry, off the sensor delivery thread."""
+
+    def __init__(self, rec):
+        self.rec = rec
+        # A measured 156 ms filesystem stall spans ten 60 Hz exposures.
+        self.pending = queue.Queue(maxsize=16)
+        self.error = None
+        self.thread = threading.Thread(target=self._write, name="downcam-disk", daemon=True)
+        self.thread.start()
+
+    def _send(self, item):
+        while self.thread.is_alive():
+            try:
+                self.pending.put(item, timeout=0.2)
+                return
+            except queue.Full:
+                continue  # Backpressure eventually counts as a source drop.
+        raise RuntimeError(f"下视存档失败 {self.error}") from self.error
+
+    def submit(self, row, data):
+        row["archive_depth"] = self.pending.qsize()
+        self._send((row, data, time.monotonic_ns()))
+
+    def _write(self):
+        try:
+            while (item := self.pending.get()) is not None:
+                row, data, queued = item
+                start = time.monotonic_ns()
+                (self.rec.path / row["path"]).write_bytes(data)
+                row.update(write_s=(time.monotonic_ns() - start) * 1e-9,
+                           archive_wait_s=(start - queued) * 1e-9)
+                self.rec.append("frames", **row)
+        except Exception as exc:  # noqa: BLE001 - re-raised by the producer or on close.
+            self.error = exc
+
+    def close(self):
+        self._send(None)
+        self.thread.join()
+        if self.error:
+            raise RuntimeError(f"下视存档失败 {self.error}") from self.error
 
 
 @dataclass(frozen=True)
@@ -130,10 +186,22 @@ def inputs(recording, max_delta_s=0.020, max_age_s=0.2):
         }
         for p in scene.get("configured_tags", scene["tags"])
     )
+    changes = iter(sorted((e for e in recording.streams.get("events", [])
+                           if e["stage"] == "tag_cache" and e.get("csv")), key=lambda e: e["t"]))
+    change = next(changes, None)
     threshold = round(max_delta_s * 1e9)
     last = -1
     for row in sorted(recording.streams.get("frames", ()), key=lambda o: o["arrival_ns"]):
         stamp, arrival = row["stamp_ns"], row["arrival_ns"]
+        # Only use a table after V5 has confirmed the service readback.
+        while change and arrival >= recording.manifest["started_ns"] + round(change["t"] * 1e9):
+            import csv
+            import io
+
+            table = tuple(dict(id=int(p["tag_id"]), size=float(p["size_m"]),
+                               **{k: float(p[k]) for k in ("x", "y", "z", "yaw_deg")})
+                          for p in csv.DictReader(io.StringIO(change["csv"])))
+            change = next(changes, None)
         # Match the production policy for repeated and non-monotonic images.
         if stamp <= last:
             continue

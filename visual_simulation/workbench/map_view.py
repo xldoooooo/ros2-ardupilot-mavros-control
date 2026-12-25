@@ -9,6 +9,7 @@ from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen, QPolygonF
 from PySide6.QtWidgets import QMenu, QWidget
 
+from ..geometry import boxes_at
 from ..ground import Ground
 from ..line.overlay import virtual_segment
 from ..metrics import truth_xy
@@ -440,10 +441,8 @@ class MapView(QWidget):
                 continue
             p.setPen(QPen(QColor(edge), 1))
             p.setBrush(QColor(fill))
-            for obj in self.scene.get("world", {}).get(layer, []):
-                active = obj.get("active_s")
-                if self.record and active and not active[0] <= self.t < active[1]:
-                    continue
+            objects = self.scene.get("world", {}).get(layer, [])
+            for obj in boxes_at(objects, self.t) if self.record or self.read_only else objects:
                 center, size = np.array(obj["center"][:2]), np.array(obj["size"][:2])
                 p.drawRect(QRectF(self.screen(center - size / 2), self.screen(center + size / 2)).normalized())
         if self.planning.xyz is not None:

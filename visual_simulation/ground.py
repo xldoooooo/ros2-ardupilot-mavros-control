@@ -174,6 +174,18 @@ class Ground:
     def __init__(self, scene):
         self.scene = load_scene(scene)
         self.z = self.scene["ground_z"]
+        self.moving_boxes = []
+        self.static_bounds = None
+        fixed = []
+        for box in self.scene.get("world", {}).get("boxes", []):
+            if "active_s" in box or "velocity_m_s" in box:
+                self.moving_boxes.append(box)
+            else:
+                fixed.append(box)
+        if fixed:
+            centers = np.asarray([b["center"] for b in fixed])
+            half = np.asarray([b["size"] for b in fixed]) * 0.5
+            self.static_bounds = centers - half, centers + half
         background = self.scene["background"]
         self.color = tuple(background.get("color", [221, 221, 221]))
         self.texture = None
@@ -207,6 +219,20 @@ class Ground:
                 self.covers.append((cover, (236, 236, 236)))
         for obj in self.scene["occluders"]:
             self.covers.append((np.array(obj["points"], dtype=float), tuple(obj.get("color", self.color))))
+
+    def nearby_boxes(self, lower, upper, t):
+        """Cull distant static plant bays before projecting their silhouettes."""
+        from .geometry import boxes_at
+
+        if self.static_bounds is not None:
+            lo, hi = self.static_bounds
+            for i in np.flatnonzero(np.all((lo <= upper) & (hi >= lower), axis=1)):
+                yield lo[i], hi[i]
+        for box in boxes_at(self.moving_boxes, t):
+            half = np.asarray(box["size"]) * 0.5
+            lo, hi = box["center"] - half, box["center"] + half
+            if np.all((lo <= upper) & (hi >= lower)):
+                yield lo, hi
 
     def draw(self, matrix, width, height, vertical=None):
         """Draw the rectified view, allowing parallel planes for raised prints."""

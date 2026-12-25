@@ -1,0 +1,78 @@
+# 合成厂房与离线建模
+
+`factory` 将[米制场景](../scenes/factory.yaml)中的静态碰撞体建成厂房、货架、托盘、纸箱及设备。模型与材质为本项目程序生成的样例，未使用现场测绘或第三方素材。内含 [厂房 GLB](hall.glb)、[飞机 GLB](aircraft.glb)及[混凝土地坪](slab.jpg)，总计约 4.6 MiB。运行工作台和批处理均无需 Blender。
+
+## 在工作台查看
+
+按[平台说明](../README.md)安装工作台依赖。在仓库根目录运行以下命令。
+
+```bash
+.venv/bin/python -m visual_simulation workbench --scene factory
+.venv/bin/python -m visual_simulation workbench --scene fuyang
+```
+
+- `factory` 打开三维自由视角。左键环绕，右键平移，滚轮缩放，双击复位。剖面隐藏屋顶和近侧墙体、货架，俯视只移除屋顶。跟随从后方看通道，机体视角可绕飞机转动。「标注」控制航线、轨迹、点云和视锥，「包络」显示机身和旋翼的净空评估球。
+- 在「航点」表选中行后点「移至此点」，或编辑 FCU 位姿。切换下视、云台检查光轴和遮挡。两个几何相机均隐藏机身、计划、标注和真值轨迹，保留厂房、实物印刷品与动态障碍。记录的下视和云台原始帧从[回放入口](../rendering.md)查看。
+- 选二维可量距、拖动物体或编辑表格。比较两次记录时，三维绿色为 A，紫色为 B，显示各自主位姿流的已记录路径。姿态缺测或间隔超过二维地图的阈值时分段。仅在工作台观察层使用这些数据。时间定位、净空跳转和事件检索与二维共用。
+- `fuyang` 延续轻量程序化场景。两种场景的航线与地面标记相同。厂房版本采用独立实物外观、左侧伸出的云台、立柱和木箱，不能把两个场景的运行差异全归因于模型面数。
+
+## 两条草莓栽培通道
+
+[建德](../scenes/strawberry_jiande.yaml)和[富阳](../scenes/strawberry_fuyang.yaml)依据现场图的可见结构生成。用白色栽培槽、分层灯带、青绿色风机、灰蓝地坪、双导轨和带桨罩的机体模拟通道内视野。检出内容只含程序化模型和材质。没有使用现场照片贴图、测绘点云或生产地图。
+
+```bash
+.venv/bin/python -m visual_simulation workbench --scene strawberry_jiande
+.venv/bin/python -m visual_simulation workbench --scene strawberry_fuyang
+.venv/bin/python -m visual_simulation.factory.build --scene strawberry_jiande --output visual_simulation/local/planting
+```
+
+当前按两排架的**结构净通道宽度**理解现场给出的 0.90 m 和 1.00 m，层距均为 0.50 m。其余尺寸、灯光、植株分布和安装偏置取合成值。通道宽与架深独立，若现场口径不同，可在副本的「场景 YAML」中分别修改 `world.crop.aisle_width_m` 和 `rack_depth_m`，再导出对应资产。巡检小牌独立设置为 45 mm，随宽度调整时需同步修改 `world.targets` 中的 Y。十点航线、黑线及地面 Tag 不随货架移动。
+
+- `start_x_m` 和 `length_m` 确定两排架覆盖的 X 范围。每排 `bays` 跨，`levels` 层。第一层槽口高度为 `first_lip_m`，之后每层递增 `pitch_m`。默认从 −1 m 到 31 m，每 2 m 一跨，六层。
+- [几何生成器](crops.py)按 `seed` 为每排每层每跨独立选取一种植株模块。每段叶片和果实整体向通道内的最大伸出量在 `encroachment_m` 指定区间取五档，默认 12–55 mm，设置 `[0,0]` 可检查完全不外伸的布局。每段存在空隙，碰撞与简化射线使用保守的段包围盒。默认 192 个植株盒，栽培槽、立柱、风机等另计。生成的行在碰撞体表只读。保存 YAML 时仅保留生成参数和手工对象。
+- [栽培建模](grow.py)构造曲面三出叶、叶脉、花、果梗、不同成熟度的草莓、供液管路和灯具。相同模块链接同一张网格，glTF 节点平移后与碰撞盒中心重合。Qt 和 EGL 使用表面三角形。叶隙的可见性、亮度和色彩会与盒状简化相机不同。贴图循环使用，不能据此评估真实成熟度、病斑或果量。
+
+## 修改布局并导出
+
+只有重新制作资产和离线预览需要 Blender。可用系统包管理器安装 `sudo apt install blender`，或者放在 `visual_simulation/local/blender/blender`。脚本先查 PATH，可传 `--blender /path/to/blender`。本机验证版本为 Blender 4.0.2，需启用标准 glTF 2.0 插件。脚本以工厂设置在后台独立运行，不向项目 Python 安装 bpy。
+
+```bash
+p=visual_simulation/local/new-hall
+.venv/bin/python -m visual_simulation.factory.build --scene factory --output "$p"
+# 在工作台修改并保存这个独立副本
+.venv/bin/python -m visual_simulation workbench --scene "$p/factory.yaml"
+.venv/bin/python -m visual_simulation.factory.build --scene "$p/factory.yaml"
+.venv/bin/python -m visual_simulation.factory.build --scene "$p/factory.yaml" --preview "$p/preview.png"
+```
+
+`--output` 创建含 YAML 的新目录。省略时会更新配置所指向的 `hall.glb`、`aircraft.glb` 及 `slab.jpg`。工作台单独另存 YAML 会保留原资源引用。建新布局应先按示例导出独立副本。`--preview` 仅读取现有模型并用 Cycles CPU 渲染首点附近的静态画面，光源与 Qt 观察光照独立。
+
+[建模入口](build.py)读取同一份 YAML，生成[材质图集和地坪](textures.py)，调用 [Blender 建模脚本](blender.py)。脚本为各碰撞体创建一张带名称的网格，按面分配涂装、金属与发光材质。彩色图集嵌入 GLB，纸箱和设备的印刷图案循环使用，条形纹样不承载业务标识。地坪绘入接缝、磨损、警戒线和静态接触阴影。Qt 在此基础上叠加实时环境光遮蔽。货架中的空隙、顶棚管线、灯管、门窗和电机细节仅用于展示。
+
+| 修改目标 | 场景字段与单位 |
+| --- | --- |
+| 厂房尺寸 | `world.boxes` 中四面 wall 和 ceiling 的 center、size，地坪 `background.bounds` 按 xmin、ymin、xmax、ymax 设置 |
+| 货架与通道 | 每排一个 kind 为 rack 的对象，X 为长度，Y 为深度，Z 为高度，bays 和 levels 控制跨数与层数。内侧净宽由两排内边缘的 Y 差确定 |
+| 真值目标 | `world.targets` 的 center 与 size，牌面朝 −Y。不会自动挪动航点或校准表 |
+| 障碍 | column、obstacle 分别生成立柱和木箱。含 `active_s` 或 `velocity_m_s` 的对象由运行时按记录秒数绘制，生效区间左闭右开，速度为 ENU 米每秒 |
+| 机体和相机 | `world.body` 定义净空球，`world.cameras` 定义 FLU 米制偏置和角度制旋转。机体示例以固定机架为基础，改变安装位姿或旋翼尺寸后需重新检查包络 |
+
+[Qt 映射](../render3d.py)将 ENU 米转换成厘米 `(x,z,-y) × 100`。Blender 顶点使用 ENU 并减去 `world.origin`，导出为 Y 轴向上的 glTF 米制坐标。Qt 加回原点平移。机体几何使用 FCU 局部 FLU，随记录姿态整体刚性变换。静态碰撞始终取 YAML 的保守整块包围盒。几何相机可以透过空货位，简化射线和净空判定仍按整排外包体处理。编辑态改动静态几何后，工作台会提示 GLB 签名失效并切回简化外观，地坪上的接触阴影和警戒线至重新生成时才更新。
+
+## 验证
+
+```bash
+bash tests/run.sh --tests tests/visual_simulation/test_factory.py tests/visual_simulation/test_render3d.py
+QT_ENABLE_HIGHDPI_SCALING=0 QT_SCALE_FACTOR=1 .venv/bin/python -m visual_simulation.factory.capture \
+    --output visual_simulation/local/factory-frames
+```
+
+第一条无需 Blender 或图形设备，直接解析二进制顶点，核查三个场景所有静态网格的 ENU 范围、飞机顶点与五个净空球的关系及布局失效提示。第二条需图形桌面，读取 Qt 帧缓冲，保存全景、通道、近景、机体、视锥、两相机、轻量对照与 `capture.json`。指定 `--scene strawberry_jiande` 或 `--scene strawberry_fuyang` 并更换输出目录可检查草莓场景，另存通道内跟随和侧视叶丛。导出的模型统计如下，未计运行时叠加的地面和巡检小牌。
+
+| 场景 | 静态节点数 | 共享去重后网格数 | 静态三角形数（展开实例） | 飞机三角形数 |
+| --- | ---: | ---: | ---: | ---: |
+| factory | 9 | 9 | 37,572 | 2,384 |
+| strawberry_jiande | 251 | 25 | 1,567,366 | 5,036 |
+| strawberry_fuyang | 251 | 25 | 1,581,794 | 5,036 |
+
+本机 RTX 3080、Qt 6.11.1 实测，三个场景的下视和云台切换观察标注前后，最大通道差值均为 0。下视 1920 × 1200、零残差针孔投影，首点、偏航 +90°、升高至 2.75 m 时，实测 Tag 0 四角最大误差分别为 1.02、0.76、0.91 px。另将通道从 4 m 加宽到 5 m，每排从 14 跨四层改为 12 跨三层，调整木箱、立柱、目标和模型原点至 `[3.4,-0.8,0.2]`，重导出后九个包围盒仍与场景一致。另加沿 +Y 移动的障碍，1 s 出现，3 s 已移动 1.2 m，5 s 消失。这些检查覆盖模型与观察器，不评价闭环吞吐或实机效果。

@@ -27,10 +27,10 @@ def _line_coordinates(estimate):
     return True
 
 
-def _render(renderer, pose, effects, seed):
+def _render(renderer, pose, effects, seed, t=0.0):
     started = perf_counter()
-    pixels = renderer.render(pose, effects=effects, seed=seed)
-    return image_bgr(pixels), renderer.annotations(pose), perf_counter() - started
+    pixels = renderer.render(pose, effects=effects, seed=seed, t=t)
+    return image_bgr(pixels), renderer.annotations(pose, t=t), perf_counter() - started
 
 
 def _read(path):
@@ -87,11 +87,11 @@ class CameraView(QWidget):
         self.caption.setText(note)
         self.update()
 
-    def preview(self, renderer, pose, effects, seed):
-        key = ("preview", id(renderer), *pose, repr(effects), seed)
+    def preview(self, renderer, pose, effects, seed, t=0.0):
+        key = ("preview", id(renderer), *pose, repr(effects), seed, t)
         camera = renderer.camera
         lens = f"去畸变 · {camera['residual_px']:.3g} px" if camera.get("rectified") else "原始镜头"
-        self._request(key, _render, (renderer, pose, effects, seed), f"预览 · {lens}", {}, [])
+        self._request(key, _render, (renderer, pose, effects, seed, t), f"预览 · {lens}", {}, [])
 
     def recorded(self, record, frame, results):
         key = (record.path, frame["frame"])

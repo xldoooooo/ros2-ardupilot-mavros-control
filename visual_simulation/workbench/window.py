@@ -328,6 +328,7 @@ class WorkbenchWindow(QMainWindow):
         self.evidence.filtered.connect(self._filter_events)
         self.alignment.currentIndexChanged.connect(self.align)
         self.mode.currentIndexChanged.connect(self.controls)
+        self.world.mode.currentIndexChanged.connect(self._view_tip)
         self.experiment.message.connect(self.evidence.log.appendPlainText)
         self.rviz.message.connect(self.evidence.log.appendPlainText)
         self.experiment.ended.connect(self._done)
@@ -374,7 +375,7 @@ class WorkbenchWindow(QMainWindow):
     def session_paused(self):
         return self.live_freeze.isChecked()
 
-    def update_session(self, scene=None, pose=None, selected=None, status=""):
+    def update_session(self, scene=None, pose=None, selected=None, status="", t=None):
         """Refresh a complete draft or a telemetry tick without entering the experiment path."""
         if not self.attached or self.session_paused():
             return
@@ -393,7 +394,7 @@ class WorkbenchWindow(QMainWindow):
         observe = preview if preview is not None else pose
         rows = {"truth": {"pose": pose}} if pose is not None else {}
         self.map.preview = preview
-        self.world.display(pose, rows, preview)
+        self.world.display(pose, rows, preview, t)
         if preview is not None:
             point = self.map.scene["waypoints"][selected]
             flags = "巡检" if point.get("inspection") else "普通"
@@ -407,10 +408,10 @@ class WorkbenchWindow(QMainWindow):
         if observe is not None and self.renderer:
             footprint = Projection(observe, self.renderer.camera, self.map.scene["ground_z"]).footprint()[0]
             self.image.playing = True
-            self.image.preview(self.renderer, observe, self.options["video"]["effects"], self.seed)
+            self.image.preview(self.renderer, observe, self.options["video"]["effects"], self.seed, t or 0.0)
         else:
             self.image.clear("缺少位姿或场景资源")
-        self.map.display(0., rows, footprint)
+        self.map.display(0. if t is None else t, rows, footprint)
 
     def controls(self):
         """Keep the running, frozen, playback, raw footage and editing modes distinct."""
@@ -456,7 +457,7 @@ class WorkbenchWindow(QMainWindow):
                 action = STRATEGY[strategy_key(self.options)] + " · " + action
             name = self.editor.scene["name"] + (" *" if self.editor.dirty else "")
             self.context.setText(f"{name}    /    {self.camera['name']}    ·    {opts}    ·    {action}")
-            self.tip.setText("滚轮缩放  ·  拖动空白处平移  ·  选择表格图层后拖动控制点  ·  双击或 Shift + 拖动设置 FCU 位置")
+            self._view_tip()
         elif video:
             self.badge.setText("实拍回放")
             self.context.setText(str(self.video.path))
@@ -490,6 +491,17 @@ class WorkbenchWindow(QMainWindow):
         if self.other:
             description.append(f"B    {self.other.path}")
         self.context.setToolTip("\n".join(description))
+
+    def _view_tip(self):
+        if not self.editing:
+            return
+        mode = self.world.mode.currentText()
+        if mode == "二维":
+            self.tip.setText("滚轮缩放  ·  拖动空白处平移  ·  选择表格图层后拖动控制点  ·  双击或 Shift + 拖动设置 FCU 位置")
+        elif mode in ("跟随", "下视", "云台"):
+            self.tip.setText("编辑 FCU 位姿或在航点表选「移至此点」切换观察位置。三维相机只作几何预览。")
+        else:
+            self.tip.setText("自由和机体视角左键旋转  ·  自由、侧视、俯视右键平移  ·  滚轮缩放  ·  双击复位")
 
     def warn(self, message):
         self.message.setText(str(message))
@@ -546,6 +558,8 @@ class WorkbenchWindow(QMainWindow):
         self.editor.set_scene(scene)
         self.map.fit()
         self.home()
+        if scene.get("world", {}).get("model") == "factory":
+            self.world.mode.setCurrentText("自由")
         return True
 
     def save(self, *, as_copy=False, path=None, draft=False):
@@ -1019,6 +1033,10 @@ class WorkbenchWindow(QMainWindow):
         try:
             mode = ("sample", "sitl", "sample")[self.mode.currentIndex()]
             options = load_experiment(self.options)
+            if options["video"]["backend"] == "egl" and (
+                flight or mode != "sitl" or self.editor.scene.get("world", {}).get("model") != "factory"
+            ):
+                raise ValueError("EGL 成像需选择工厂 GLB 场景和 SITL，其他模式请取消 EGL。")
             if not flight and options["native_planner"]:
                 if "lidar" not in self.editor.scene.get("world", {}):
                     raise ValueError("原生规划实验需要配置 world.lidar，例如 aisle 场景。")

@@ -1,4 +1,4 @@
-"""One loopback WebSocket pair for a single simulated 02/03 exchange.
+"""One loopback WebSocket server, sequential simulated 02/03 exchanges.
 
 The peer has no address configuration and accepts only its own subscription.
 Wire evidence is logged at the receiver, including after a transport retry.
@@ -44,8 +44,8 @@ def parse_frame(frame, client, expected):
 def prepare_route(command, scene, root):
     """Freeze the original 02, effective profile and actual 03 execution copy."""
     route_id = command.raw_payload["routeId"]
-    if route_id == "short":
-        profile = Path(__file__).with_name("profiles") / "short.yaml"
+    if route_id in ("short", "mixed"):
+        profile = Path(__file__).with_name("profiles") / f"{route_id}.yaml"
     elif route_id == "fuyang":
         profile = ROOT / "config/ground/route_profiles/round2.yaml"
     else:
@@ -57,6 +57,8 @@ def prepare_route(command, scene, root):
     route = adapt_route(command.waypoints, command.point_indexes, command.photo_nos, route_id,
                         directory=directory)
     for row, point in zip(scene["waypoints"], route.waypoints, strict=True):
+        if row.get("inserted") and [row[key] for key in "xyz"] != [point.x, point.y, point.z]:
+            raise ValueError("适配插入点位置与场景不一致")
         actual = point.calibration_tag_id if point.is_calibration else None
         if (row.get("tag_id") != actual or row.get("continue_window", False) != point.continue_window
                 or row.get("inspection", False) != point.is_inspection):
@@ -78,29 +80,50 @@ class LocalPeer:
                 or os.environ.get("ROS_DOMAIN_ID") != "231"
                 or os.environ.get("ROS_AUTOMATIC_DISCOVERY_RANGE") != "LOCALHOST"):
             raise RuntimeError("本机模拟上位机仅允许在隔离网络运行")
-        self.root = root
         self.client = "SITL-" + uuid4().hex
         self.uri_path = "/" + uuid4().hex
-        points = scene["waypoints"]
+        self.server = serve(self._serve, "127.0.0.1", 0, compression=None, close_timeout=2)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.station = self.log = None
+        self.disconnect_on_terminal = False
+        try:
+            self.begin(root, scene)
+        except Exception:
+            self.close()
+            raise
+
+    def begin(self, root, scene):
+        """Start a fresh subscription only after the previous terminal was observed."""
+        if self.station:
+            if not self.terminal or not self.observed.empty():
+                raise RuntimeError("前轮未可靠交付，禁止复用上位机会话")
+            self.station.close()
+            self.log.close()
+        self.root = root
+        # Insertions belong to the local adaptation profile only. Never send
+        # them in the upstream 02, even if their execution pose is known.
+        points = [p for p in scene["waypoints"] if not p.get("inserted")]
+        route = "short" if len(points) == 2 else "fuyang"
+        if len(points) != len(scene["waypoints"]):
+            route = "mixed"
         self.stage, self.execute = [
             {"commandNo": number, "clientNo": self.client, "type": 1,
                  "id": str(uuid4()), "timestamp": time.time_ns() // 1_000_000}
             for number in ("02", "03")
         ]
         self.stage.update(
-            routeId="short" if len(points) == 2 else "fuyang",
+            routeId=route,
             taskPoints=[{"index": p["index"], "x": p["x"], "y": p["y"], "z": p["z"],
                              "forwardAngle": p.get("yaw_deg", 0), "cameraAngle": 0,
                              "photoNo": p.get("photo_no", p["index"])} for p in points],
         )
         self.commands_sent = False
+        self.executing = False
         self.observed = queue.Queue()
         self.terminal = self.generated = None
         self.reports = []
         self.log = (root / "wire.jsonl").open("x", encoding="utf8", buffering=1)
-        self.server = serve(self._serve, "127.0.0.1", 0, compression=None, close_timeout=2)
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
-        self.thread.start()
         self.station = None
         try:
             self._connect()
@@ -108,13 +131,11 @@ class LocalPeer:
             self.route = prepare_route(command, scene, root)
             self.publish(make_status(self.client, "02", command_id=command.command_id, flight_type=1))
             self._receive(self.execute)
+            self.executing = True
         except Exception as exc:
-            try:
-                if self.station:
-                    self.publish(make_status(self.client, "0D", {"reason": "航线未被接受"},
-                                             command_id=self.stage["id"], flight_type=1))
-            finally:
-                self.close()
+            if self.station:
+                self.publish(make_status(self.client, "0D", {"reason": "航线未被接受"},
+                                         command_id=self.stage["id"], flight_type=1))
             raise RuntimeError(f"隔离上位机建立任务失败: {exc}") from exc
 
     def _log(self, receiver, frame):
@@ -126,7 +147,8 @@ class LocalPeer:
         if socket.remote_address[0] != "127.0.0.1" or socket.request.path != self.uri_path:
             return
         subscription = decode_object(socket.recv(timeout=5))
-        if subscription != subscribe_envelope(self.client):
+        if (not self.station or socket.remote_address != self.station.local_address
+                or subscription != subscribe_envelope(self.client)):
             return
         self._log("peer", subscription)
         initial = not self.commands_sent
@@ -139,7 +161,7 @@ class LocalPeer:
             if frame != publish_envelope(self.client, data) or data.get("type") != 1:
                 return
             self._log("peer", frame)
-            self.observed.put(frame)
+            self.observed.put((socket.remote_address, frame))
             if initial and data.get("uavStatus") == "02" and data.get("id") == self.stage["id"]:
                 initial = False
                 socket.send(json.dumps({"type": "BROADCAST", "topic": subscription["topic"], "data": self.execute}))
@@ -167,16 +189,33 @@ class LocalPeer:
     def publish(self, data):
         """Retain the terminal before sending. Observation is local evidence, not a wire ACK."""
         code = data.get("uavStatus")
+        staging = (code or data.get("commandNo")) == "02" or code == "0D" and not self.executing
+        expected = self.stage if staging else self.execute
+        if (data.get("clientNo") != self.client or data.get("type") != 1
+                or data.get("id") != expected["id"]):
+            raise RuntimeError("拒绝非当前 02/03 的业务回执")
+        if self.generated and code not in ("08", "0D") and not (self.terminal == "08" and code == "09"):
+            raise RuntimeError("已终止轮次不接受该回执")
         if code in {"08", "0D"}:
             if self.generated is not None:
                 raise RuntimeError("一轮只能生成一个业务终态")
             write_json(self.root / "terminal.json", {"payload": data, "delivered": False})
             self.generated = code
+            if self.disconnect_on_terminal:
+                self.station.close()
+                self.disconnect_on_terminal = False
         envelope = publish_envelope(self.client, data)
         for attempt in range(2):
             try:
                 self.station.send(json.dumps(envelope))
-                if self.observed.get(timeout=5) != envelope:
+                # A late observation from the old connection cannot acknowledge
+                # a retry, or become the next command's local observation.
+                deadline = time.monotonic() + 5
+                while True:
+                    address, frame = self.observed.get(timeout=max(0, deadline - time.monotonic()))
+                    if address == self.station.local_address:
+                        break
+                if frame != envelope:
                     raise RuntimeError("上位机接收与发送不一致")
                 break
             except (ConnectionClosed, queue.Empty):
@@ -184,6 +223,12 @@ class LocalPeer:
                     raise RuntimeError("本轮上位机重连补发失败")
                 self.station.close()
                 self._connect()
+                if code in {"08", "0D"}:
+                    # Recover only this round's persisted terminal, never another UUID.
+                    saved = json.loads((self.root / "terminal.json").read_text())
+                    if saved != {"payload": data, "delivered": False}:
+                        raise RuntimeError("待发终态与当前任务不符")
+                    envelope = publish_envelope(self.client, saved["payload"])
         if code in {"08", "0D"}:
             write_json(self.root / "terminal.json", {"payload": data, "delivered": True})
             self.terminal = code
@@ -196,4 +241,5 @@ class LocalPeer:
             self.station.close()
         self.server.shutdown()
         self.thread.join()
-        self.log.close()
+        if self.log:
+            self.log.close()

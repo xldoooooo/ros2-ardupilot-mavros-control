@@ -2,6 +2,8 @@
 
 **[十点巡检与无界面批处理](integration.md)** 支持隔离 V5 手动飞行、只读三维工作台、本机 02/03 自动巡检、共享下视、原生避障、故障注入及中断续跑。直接运行 `.venv/bin/python -m visual_simulation station` 进入 V5 待命。首次飞行先按下文构建。
 
+**[工业厂房和草莓工厂](factory/README.md)** 可用 `.venv/bin/python -m visual_simulation workbench --scene strawberry_fuyang` 打开。内置两种通道宽度、参数化叶丛和飞机。已导出的场景无需 Blender。见[双路成像、常驻多轮、批量报告与验收](phase2-results.md)。
+
 在开发机编辑平面地面、预览虚拟相机，可选已知轨迹、实飞日志或本机 ArduPilot SITL 生成记录。闭环使用项目航点策略、MAVROS、机载 PD+DOB、生产 extnav 桥和 Tag 校准服务。黑线在直线策略下只参与成像和标注，也可用于[巡线对照](line/README.md)。
 
 **[飞到第三个 Tag 和实飞回放](examples.md)**。在「场景 → 13.22 米 · 飞到第三个 Tag」选择不校准、仅首码、逐码或无注入误差对照。镜头默认去畸变，角点残差设为 0.25 px，可在「实验设置」改为 0 或切回原始镜头。用「回放 → 本机示例」查看已生成记录，或在编辑状态导入本机飞控 BIN。
@@ -20,6 +22,7 @@
 
 - **仅核心**。本机为 Ubuntu 24.04、Python 3.12。使用系统 NumPy、PyYAML 和带 ArUco 的 OpenCV 4.6，可安装 `python3-venv python3-numpy python3-yaml python3-opencv`。仓库没有环境时用 `python3 -m venv --system-site-packages .venv`。核心不会导入 ROS、Qt、PyAV 或 MAVLink。
 - **界面、实拍视频与闭环**。沿用项目 [requirements-gui.txt](../requirements-gui.txt)，执行 `.venv/bin/python -m pip install -r requirements-gui.txt`。避免替换系统 OpenCV，以便与生产扩展共用 ABI。对照图另用 `python3-matplotlib fonts-noto-cjk`，缺少时仍导出 JSON 和 CSV。
+- **可选依赖**。主机采样需 `python3-psutil`。无显示工厂双相机需 `g++ python3-dev libegl-dev libgl-dev pybind11-dev` 及支持 EGL 设备的驱动，执行 `bash visual_simulation/egl/build.sh`。只有离线建模需要 Blender。详见[成像路径](rendering.md)。
 - **闭环构建**。按[开发机依赖](../docs/ground-station-deployment.md)准备 ROS 2 Jazzy、MAVROS、GeographicLib、colcon 及[校准服务的原生依赖](../correction_service/README.md)。安装 `util-linux iproute2`，确认当前主机允许创建用户、网络、挂载、IPC、PID 命名空间。ArduPilot 源码默认为同级 `../ardupilot`，可设 `ARDUPILOT_ROOT`。在该源码目录运行 `./waf configure --board sitl` 和 `./waf copter`。无需地面站、媒体服务或设备连接。
 - **三维观察**。可选 ROS Jazzy RViz2、`tf2_ros` 和 `visualization_msgs`，只读取记录，在独立图中发布 `visual_world` 下的两套机体 TF 和 Marker。缺少显示会话或 RViz2 时可继续用二维视图。原轻量入口的隔离复验另需 `xvfb xauth`。
 

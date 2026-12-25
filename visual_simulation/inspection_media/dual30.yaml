@@ -1,0 +1,19 @@
+# Both 1920-pixel cameras must keep their full source cadence, without filling gaps.
+defaults: {mode: sitl, scene: fuyang, camera: refresh, seed: 42}
+cases:
+  - name: full30
+    experiment: {inspection: true, correction: multi, video: {fps: 30}}
+    check:
+      terminal: "08"
+      photos: 10
+      landed: true
+      waypoints: 10
+      jobs: 3
+      windows: [[0], [0, 2], [0, 2, 4]]
+      seen: [0, 2, 4]
+      applied: 3
+      matched: 3
+      fused: 3
+      released: 3
+      downcam_drops: 0
+      media_drops: 0

@@ -4,10 +4,33 @@ from __future__ import annotations
 
 from math import radians
 
+import numpy as np
 from PySide6.QtCore import Signal
 from PySide6.QtWidgets import QStackedWidget, QVBoxLayout, QWidget
 
+from .map_view import GAP_S
 from .ui import STREAMS, button, combo, label, row
+
+
+def _track(record):
+    """Reduce an observer trajectory to line pairs. Never join missing samples."""
+    if not record:
+        return None
+    rows = record.streams.get(record.pose_stream, [])
+    result = []
+    last = previous = None
+    for sample in rows:
+        if not sample.get("valid", True) or sample.get("pose") is None:
+            last = previous = None
+            continue
+        p = sample["pose"][:3]
+        if last is None or sample["t"] - previous > GAP_S:
+            last = p
+        elif sum((a - b)**2 for a, b in zip(last, p)) > .01**2:
+            result.extend((last, p))
+            last = p
+        previous = sample["t"]
+    return np.array(result) if result else None
 
 
 def preview_pose(scene, index, delta=(0, 0, 0, 0)):
@@ -30,20 +53,27 @@ class WorldPanel(QWidget):
         self.world = self.scene = self.camera = None
         self.pose = self.preview = None
         self.rows = {}
+        self.tracks = None
         self.dirty = self.fit = True
-        self.mode = combo(["二维", "自由", "跟随", "俯视", "侧视", "下视", "云台"],
+        self.mode = combo(["二维", "自由", "跟随", "俯视", "侧视", "下视", "云台", "机体"],
                           tip="三维下视为理想针孔预览。原始记录和镜头效果在右侧。")
         self.mode.currentIndexChanged.connect(self.refresh)
         self.hint = label("蓝线计划 · 黄点航点 · 绿框下视 · 橙框云台")
         self.hint.hide()
-        self.cutaway = button("剖面", checkable=True, tip="自由和侧视时隐藏近侧货架与墙体。仅影响三维观察。")
+        self.cutaway = button("剖面", checkable=True, tip="移除屋顶，侧视和自由时同时隐藏近侧货架及墙体")
         self.cutaway.setChecked(True)
         self.cutaway.hide()
+        self.annotations = button("标注", checkable=True, tip="航点、相机视锥、轨迹与点云，仅在观察视角可见")
+        self.annotations.setChecked(True)
+        self.annotations.toggled.connect(self._hint)
+        self.annotations.hide()
+        self.envelope = button("包络", checkable=True, tip="净空评估使用的机身及旋翼包围球")
+        self.envelope.hide()
         self.stack = QStackedWidget()
         self.stack.addWidget(map_view)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        toolbar = row(self.mode, self.cutaway, self.hint)
+        toolbar = row(self.mode, self.cutaway, self.annotations, self.envelope, self.hint)
         self.map_controls = QWidget()
         self.map_controls.setLayout(self.map.toolbar)
         self.map.toolbar.setContentsMargins(0, 0, 0, 0)
@@ -56,7 +86,20 @@ class WorldPanel(QWidget):
         self.plan_info.hide()
         layout.addWidget(self.plan_info)
 
+    def _hint(self):
+        if self.mode.currentText() in ("下视", "云台"):
+            text = "几何预览 · 理想针孔"
+        elif not self.annotations.isChecked():
+            text = "仅几何外观"
+        elif self.map.other:
+            text = "轨迹 A 绿 · B 紫"
+        else:
+            text = "蓝线计划 · 绿框下视 · 橙框云台"
+        self.hint.setText(text)
+
     def set_scene(self, scene, camera, *, fit=True):
+        if self.scene is None or self.scene.get("name") != scene["name"]:
+            self.envelope.setChecked("lidar" in scene.get("world", {}))
         self.scene, self.camera = scene, camera
         self.dirty, self.fit = True, fit
         self.mode.model().item(6).setEnabled("gimbal" in scene.get("world", {}).get("cameras", {}))
@@ -70,6 +113,8 @@ class WorldPanel(QWidget):
             self.map_controls.show()
             self.hint.hide()
             self.cutaway.hide()
+            self.annotations.hide()
+            self.envelope.hide()
             return
         if self.mode.currentText() == "云台" and not self.mode.model().item(6).isEnabled():
             self.mode.setCurrentIndex(1)
@@ -88,6 +133,9 @@ class WorldPanel(QWidget):
                 self.world = view
                 self.world.warning.connect(self.warning)
                 self.cutaway.toggled.connect(lambda active: self.world.root.setProperty("cutaway", active))
+                self.annotations.toggled.connect(lambda active: self.world.root.setProperty("annotations", active))
+                self.envelope.toggled.connect(lambda active: self.world.root.setProperty("envelope", active))
+                self.world.root.setProperty("envelope", self.envelope.isChecked())
                 self.stack.addWidget(view)
             if self.dirty:
                 self.world.set_scene(self.scene, self.camera, fit=self.fit)
@@ -95,16 +143,18 @@ class WorldPanel(QWidget):
             self.world.set_view(self.mode.currentText())
             self.stack.setCurrentWidget(self.world)
             self.map_controls.hide()
-            self.cutaway.setVisible(self.mode.currentText() in ("自由", "侧视"))
+            self.cutaway.setVisible(self.mode.currentText() in ("自由", "侧视", "俯视"))
             onboard = self.mode.currentText() in ("下视", "云台")
-            self.hint.setText("几何预览 · 理想针孔" if onboard else "蓝线计划 · 黄点航点 · 绿框下视 · 橙框云台")
+            self.annotations.setVisible(not onboard)
+            self.envelope.setVisible(not onboard)
+            self._hint()
             self.hint.show()
             self.display(self.pose, self.rows, self.preview)
         except (ImportError, RuntimeError, ValueError, TypeError, OSError, KeyError, AttributeError) as exc:
             self.mode.setCurrentIndex(0)
             self.warning.emit(f"三维观察不可用，已保留二维和下视  {exc}")
 
-    def display(self, pose, rows, preview=None):
+    def display(self, pose, rows, preview=None, t=None):
         self.pose, self.rows, self.preview = pose, rows, preview
         planning = self.map.planning
         if self.map.record and self.map.record.streams.get("scans"):
@@ -120,5 +170,12 @@ class WorldPanel(QWidget):
             marks = [solid(value["pose"][:3], [.07] * 3, STREAMS[key][1], shape="#Sphere", lit=False)
                      for key, value in rows.items() if value and key != "truth" and self.map.visible_layer(key)]
             self.world.display(pose, preview, marks)
-            self.world.planning(self.map.t if self.map.record else -1, self.map.planning.xyz,
+            if self.tracks is not self.map.tracks:
+                self.tracks = self.map.tracks
+                self.world.tracks(_track(self.map.record), _track(self.map.other))
+                self._hint()
+            clock = self.map.t if self.map.record or self.map.read_only else -1
+            if t is not None:
+                clock = t
+            self.world.planning(clock, self.map.planning.xyz,
                                 self.map.planning.lines)

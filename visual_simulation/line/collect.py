@@ -38,6 +38,25 @@ def decisions(directory):
                     yield json.loads(line.split(" ", 1)[1])
 
 
+def reacquisitions(events):
+    """Require actual adoption before and after a visual gap on the same leg."""
+    previous = missing = None
+    for row in events:
+        key = tuple(row.get(k) for k in ("session", "task", "segment", "revision"))
+        stage = row["stage"]
+        if stage in ("line_first", "line_reacquired") and "frame" in row:
+            if (stage == "line_reacquired" and missing and previous == key
+                    and row["frame"] > missing["frame"] and row["source_t"] > missing["source_t"]):
+                yield {"lost_s": missing["t"], "adopted_s": row["t"],
+                       "lost_frame": missing["frame"], "adopted_frame": row["frame"]}
+            previous, missing = key, None
+        elif (stage == "line_extension" and previous == key
+              and "未见黑线" in row["detail"] and "frame" in row):
+            missing = row
+        elif stage in ("line_start", "line_stop", "line_calibration_hold", "line_applied", "line_fused"):
+            previous = missing = None
+
+
 def trace(path):
     """A killed optional sensor may leave one partial write at the end."""
     if path.is_file():

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import copy
 import math
+import time
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from itertools import pairwise
@@ -394,6 +395,45 @@ def _encode(frame, quality):
     return data
 
 
+def _with_obstacles(ground, projection, t, footprint=None):
+    """Project opaque box silhouettes onto the ground, before lens distortion.
+
+    A flat colour proxy models occlusion, independent of the desktop GLB materials.
+    """
+    boxes = ground.scene.get("world", {}).get("boxes")
+    if not boxes or not projection.valid:
+        return ground
+    if footprint is None:
+        footprint, _ = projection.footprint()
+    if len(footprint) < 3:
+        return ground
+    eye = projection.center
+    hull = np.vstack((eye[:2], footprint))
+    lower, upper = hull.min(axis=0), hull.max(axis=0)
+    covers = []
+    for lo, hi in ground.nearby_boxes(np.r_[lower, ground.z], np.r_[upper, eye[2]], t):
+        if lo[2] >= eye[2] or hi[2] <= ground.z:
+            continue
+        xy = np.array([[lo[0], lo[1]], [hi[0], lo[1]], [hi[0], hi[1]], [lo[0], hi[1]]])
+        # Only rays between the print plane and the camera can hide the floor.
+        height = projection.height_agl
+        z = np.array([max(lo[2], ground.z), min(hi[2], eye[2] - height * 1e-5)])
+        scale = height / (eye[2] - z)
+        projected = eye[:2] + (xy - eye[:2]) * scale[:, None, None]
+        polygon = cv2.convexHull(projected.reshape(-1, 2).astype(np.float32)).reshape(-1, 2).astype(float)
+        for axis in range(2):
+            for sign, edge in ((1, lower[axis]), (-1, upper[axis])):
+                if len(polygon) >= 3:
+                    polygon = clip_polygon(polygon, sign * (polygon[:, axis] - edge))
+        if len(polygon) >= 3:
+            covers.append((polygon, (97, 111, 130)))
+    if not covers:
+        return ground
+    layer = copy.copy(ground)
+    layer.covers = ground.covers + covers
+    return layer
+
+
 class Renderer:
     """Use the physical calibration and the true pose only, never a corrected pose."""
 
@@ -402,30 +442,46 @@ class Renderer:
         self.scene = self.ground.scene
         self.camera = load_camera(camera)
 
-    def render(self, pose, *, effects=None, seed=0):
+    def _image(self, pose, t):
+        projection = Projection(pose, self.camera, self.ground.z)
+        return projection.frame(_with_obstacles(self.ground, projection, t))
+
+    def prepare(self):
+        """Build the immutable distortion map before the real-time stream starts."""
+        camera = self.camera
+        _lens(camera["width"], camera["height"], tuple(np.ravel(camera["K"])), tuple(camera["D"]))
+
+    def render(self, pose, *, effects=None, seed=0, t=0.0):
         """Return a uint8 BGR frame, including one JPEG round trip if requested."""
-        frame = Projection(pose, self.camera, self.ground.z).frame(self.ground)
+        frame = self._image(pose, t)
         if effects is not None:
             frame = _effects(frame, effects, seed)
             if effects.get("jpeg_quality", 0):
                 return cv2.imdecode(_encode(frame, effects["jpeg_quality"]), cv2.IMREAD_COLOR)
         return frame
 
-    def jpeg(self, pose, *, effects=None, seed=0) -> bytes:
+    def jpeg(self, pose, *, effects=None, seed=0, t=0.0, timing=None) -> bytes:
         """Encode once for the production MJPEG handoff without a decode/re-encode."""
-        frame = Projection(pose, self.camera, self.ground.z).frame(self.ground)
+        start = time.perf_counter()
+        frame = self._image(pose, t)
         options = {} if effects is None else effects
-        return _encode(_effects(frame, options, seed), options.get("jpeg_quality") or 95).tobytes()
+        image = _effects(frame, options, seed)
+        generated = time.perf_counter()
+        data = _encode(image, options.get("jpeg_quality") or 95).tobytes()
+        if timing is not None:
+            timing.update(image_s=generated - start, jpeg_s=time.perf_counter() - generated)
+        return data
 
     def map_image(self, bounds, width, height):
         """Project the same layers into a top-down map."""
         return self.ground.map_image(bounds, width, height)
 
-    def annotations(self, pose):
+    def annotations(self, pose, *, t=0.0):
         """Return geometric labels independent of blur, compression and detection."""
         projection = Projection(pose, self.camera, self.ground.z)
         footprint, clipped = projection.footprint()
         valid = len(footprint) >= 3
+        ground = _with_obstacles(self.ground, projection, t, footprint)
         return {"valid": valid, "footprint": footprint.tolist(), "footprint_clipped": clipped,
-                "tags": _tag_labels(projection, self.ground, footprint) if valid else [],
-                "lines": _line_labels(projection, self.ground, footprint) if valid else []}
+                "tags": _tag_labels(projection, ground, footprint) if valid else [],
+                "lines": _line_labels(projection, ground, footprint) if valid else []}

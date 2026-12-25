@@ -1,10 +1,10 @@
 """Private camera feed, production rectification, ingestion and file verification."""
 
 import json
+import os
 import subprocess
 import sys
 import time
-from fractions import Fraction
 from urllib.parse import quote
 
 import av
@@ -14,28 +14,46 @@ import yaml
 from video_service.media_store import MediaStore, atomic_json, file_hash
 
 from .gimbal import FPS, HEIGHT, WIDTH, Gimbal
+from .pipe import PACKET_CAPACITY, PacketWriter
 
-# Matroska timestamps preserve gaps at millisecond precision.
-_TIMEBASE = Fraction(1, 1000)
 _AIRCRAFT = "sitl"
+
+
+class RejectedTransfer(RuntimeError):
+    """The verifier rejected a deliberately truncated transfer."""
+
+
+def _decode_video(video, timestamps):
+    """Check the actual file before registration, including all decoded PTS."""
+    with av.open(str(video)) as source:
+        count = 0
+        for frame, pts in zip(source.decode(video=0), timestamps, strict=True):
+            if ((frame.width, frame.height) != (WIDTH, HEIGHT)
+                    or round(frame.pts * frame.time_base * 1000) != pts):
+                raise RuntimeError("云台录像尺寸或时间轴与曝光记录不符")
+            count += 1
+        if not count:
+            raise RuntimeError("云台录像没有可解码帧")
 
 
 class Storage:
     """Own a unique media root, with no network publication or saved camera profile."""
 
-    def __init__(self, root, session, world):
+    def __init__(self, root, session, world, sensor=None, fps=FPS):
+        self.fps = fps
         self.root, self.session = root, session
-        self.sensor = Gimbal(world)
+        self.sensor = sensor or Gimbal(world)
         lens = root / "intrinsics.yaml"
         lens.write_text(yaml.safe_dump(self.sensor.intrinsics()), encoding="utf8")
         self.store = MediaStore(root, 0, lens)
         self.timeline = (root / "gimbal.jsonl").open("x", encoding="utf8", buffering=1)
         self.inbox = root / "inbox" / _AIRCRAFT
         self.inbox.mkdir()
-        self.encoder = self.muxer = None
+        self.encoder = self.writer = None
         self.pts = []
         self.start = None
         self.inventory = []
+        self.timings = {"packet_capacity": PACKET_CAPACITY, "packet_high_water": 0}
 
     def _start(self):
         """Keep the camera stream on an inherited pipe into the CPU relay."""
@@ -44,18 +62,14 @@ class Storage:
                 [sys.executable, "-m", "visual_simulation.inspection_media.relay", str(self.root)],
                 stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT,
             )
-        self.muxer = av.open(self.encoder.stdin, mode="w", format="matroska")
-        self.stream = self.muxer.add_stream("mjpeg", rate=FPS)
-        self.stream.width, self.stream.height = WIDTH, HEIGHT
-        self.stream.pix_fmt = "yuvj420p"
-        self.stream.time_base = _TIMEBASE
+        self.writer = PacketWriter(self.root, self.encoder.stdin, self.fps)
 
     def frame(self, sample):
         """Use the same MJPEG packet as the original photo and video source."""
         if self.encoder is None:
             self._start()
         started = time.perf_counter()
-        image, visible = self.sensor.render(sample["pose"])
+        image, visible = self.sensor.render(sample["pose"], sample.get("t", 0.0))
         rendered = time.perf_counter()
         ok, jpeg = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, 92])
         if not ok:
@@ -65,31 +79,55 @@ class Storage:
         pts = round((sample["source_s"] - self.start) * 1000)
         if self.pts and pts <= self.pts[-1]:
             raise ValueError("云台原始时间倒退")
-        packet = av.Packet(jpeg)
-        packet.stream = self.stream
-        packet.pts = packet.dts = pts
-        packet.time_base = _TIMEBASE
-        self.muxer.mux(packet)
+        encoded = time.perf_counter()
+        encoded_ns = time.time_ns()
+        size = self.writer.send(sample["frame"], pts, jpeg, encoded_ns)
         self.pts.append(pts)
         sample.update(pts_ms=pts, visible=visible, render_ms=(rendered-started)*1000,
-                      encoded_ns=time.time_ns(), total_ms=(time.perf_counter()-started)*1000)
+                      jpeg_ms=(encoded-rendered)*1000, jpeg_bytes=jpeg.nbytes,
+                      packet_queue=size, queue_put_ms=(time.perf_counter()-encoded)*1000,
+                      encoded_ns=encoded_ns, total_ms=(time.perf_counter()-started)*1000)
+        if hasattr(self.sensor, "gpu_times"):
+            sample.update(self.sensor.gpu_times)
+            self.timings["renderer"] = self.sensor.factory.renderer
         self.timeline.write(json.dumps(sample) + "\n")
         return jpeg
 
-    def photo(self, metadata, jpeg):
+    def photo(self, metadata, jpeg, *, defer=False, corrupt=False):
         """Verify the original via the real inbox, then process and verify the output."""
         key = f"photo-{metadata['sequence']}"
         path = self.inbox / (key + ".jpg")
+        started = time.perf_counter()
         path.write_bytes(jpeg)
         filename = key + "-" + quote(metadata["photo_no"], safe="") + ".jpg"
         atomic_json(path.with_suffix(".json"), {"id": key, "aircraft_id": _AIRCRAFT,
                     "session_id": self.session, "kind": "photo", "metadata": metadata,
                     "original_filename": filename, "filename": path.name, "size": path.stat().st_size,
                     "sha256": file_hash(path)})
-        if self.store.ingest_pending() != [{"id": key, "state": "ingested"}]:
-            raise RuntimeError(f"云台照片入库失败 {key}")
+        if corrupt:
+            # A truncated transfer must be rejected by the actual inbox verifier.
+            with path.open("r+b") as original:
+                original.truncate(jpeg.nbytes // 2)
+        result = self.store.ingest_pending()
+        if result != [{"id": key, "state": "ingested"}]:
+            if (corrupt and len(result) == 1 and result[0].get("state") == "error"
+                    and result[0].get("error") == "Payload size or SHA-256 mismatch"):
+                raise RejectedTransfer(f"云台照片入库失败 {key}: {result[0]['error']}")
+            raise RuntimeError(f"云台照片入库失败 {key}: {result}")
+        timing = {"ingest_ms": (time.perf_counter()-started)*1000}
+        self.timings.setdefault("photos", {})[key] = timing
+        if defer:
+            return self.store.get(key)
+        return self.process_photo(key)
+
+    def process_photo(self, key):
+        """Publish a verified original after the requested processing delay."""
+        started = time.perf_counter()
         self.store.process_pending()
-        return self._publish(key)
+        result = self._publish(key)
+        self.timings["photos"][key].update(process_ms=(time.perf_counter()-started)*1000,
+                                          ready_ns=time.time_ns())
+        return result
 
     def _publish(self, key):
         record = self.store.get(key)
@@ -105,39 +143,51 @@ class Storage:
         self.inventory.append(record)
         return record
 
-    def finalize(self, metadata, drops):
+    def finalize(self, metadata, drops, *, corrupt=False):
         """Check every decoded PTS, including missing frames. Never fill a gap."""
         if not self.encoder or not self.pts:
             raise RuntimeError("未收到本轮云台帧")
-        self.muxer.close()
-        self.muxer = None
+        started = time.perf_counter()
+        self.writer.finish()
+        self.timings["packet_high_water"] = self.writer.high_water
         self.encoder.stdin.close()
         if self.encoder.wait(timeout=30):
             raise RuntimeError("云台录像处理失败，见 relay.log")
         video = self.root / "processing.mp4"
-        with av.open(str(video)) as source:
-            count = 0
-            for frame, pts in zip(source.decode(video=0), self.pts, strict=True):
-                if ((frame.width, frame.height) != (WIDTH, HEIGHT)
-                        or round(frame.pts * frame.time_base * 1000) != pts):
-                    raise RuntimeError("云台录像尺寸或时间轴与曝光记录不符")
-                count += 1
-            if count == 0:
-                raise RuntimeError("云台录像没有可解码帧")
+        drained = time.perf_counter()
+        with video.open("rb") as stream:
+            os.fsync(stream.fileno())
+        synced = time.perf_counter()
+        if corrupt:
+            # Preserve and validate the sender copy. Only the new local
+            # received file loses its media packets and index.
+            _decode_video(video, self.pts)
+            self.timings["original_sha256"] = file_hash(video)
+            with video.open("rb") as src, (self.root / "received.mp4").open("xb") as dst:
+                dst.write(src.read(32))
+            video = self.root / "received.mp4"
+        try:
+            _decode_video(video, self.pts)
+        except av.error.InvalidDataError as exc:
+            if corrupt:
+                raise RejectedTransfer("云台录像接收残片不可解码") from exc
+            raise
         if drops:
             metadata.update(state="incomplete", error=f"云台缺失 {drops} 帧")
+        decoded = time.perf_counter()
         key = self.store.register_processed(video, _AIRCRAFT, self.session, metadata)
-        return self._publish(key)
+        record = self._publish(key)
+        self.timings.update(relay_drain_ms=(drained-started)*1000, video_fsync_ms=(synced-drained)*1000,
+                            video_decode_ms=(decoded-synced)*1000, video_ready_ns=time.time_ns(),
+                            video_ingest_ms=(time.perf_counter()-decoded)*1000,
+                            video_bytes=record["processed_size"])
+        return record
 
     def close(self):
-        try:
-            if self.muxer:
-                self.muxer.close()
-        finally:
-            if self.encoder and self.encoder.poll() is None:
-                self.encoder.kill()
-                self.encoder.wait()
-            if self.encoder:
-                self.encoder.stdin.close()
-            self.timeline.close()
-            self.store.close()
+        if self.encoder and self.encoder.poll() is None:
+            self.encoder.kill()
+            self.encoder.wait()
+        if self.encoder:
+            self.encoder.stdin.close()
+        self.timeline.close()
+        self.store.close()

@@ -16,8 +16,9 @@ from ground_station_core.upstream.protocol import make_status
 from ground_station_core.upstream.status_projector import UpstreamStatusProjector
 
 from ..recording import write_json
+from .gimbal import FPS
 from .peer import LocalPeer
-from .storage import Storage
+from .storage import RejectedTransfer, Storage
 
 SOURCE = "visual-isolated-sitl"  # Ground controller in sitl.mission.
 
@@ -25,8 +26,11 @@ SOURCE = "visual-isolated-sitl"  # Ground controller in sitl.mission.
 class Delivery:
     """A single execution ticket, a single recording, one capture per inspection stop."""
 
-    def __init__(self, peer, media):
+    def __init__(self, peer, media, scenario="normal"):
         self.peer, self.media = peer, media
+        self.scenario, self.late = scenario, None
+        self.rejected = None
+        self.peer.disconnect_on_terminal = scenario == "reconnect"
         self.uuid = peer.execute["id"]
         self.ticket = self.landing = self.waypoints = None
         self.requested, self.pending = {}, []
@@ -87,29 +91,40 @@ class Delivery:
         self.pending.pop(0)
         row = request["waypoint_index"]
         point = self.peer.route.point_indexes[row - 1]
-        metadata = dict(request, command_id=self.uuid, point_no=point, exposure=sample,
-                        target_visible=point in sample["visible"])
-        record = self.media.photo(metadata, jpeg)
+        # Keep truth in the evaluation timeline only. The business path sees the
+        # same exposure identity even if the target was completely occluded.
+        identity = {key: sample[key] for key in ("frame", "t") if key in sample}
+        metadata = dict(request, command_id=self.uuid, point_no=point, exposure=identity)
+        last = not any(point.is_inspection for point in self.peer.route.waypoints[row:])
+        late = last and self.scenario == "late_photo"
+        try:
+            record = self.media.photo(metadata, jpeg, defer=late, corrupt=last and self.scenario == "failed_photo")
+        except RejectedTransfer as exc:
+            self.rejected = str(exc)
+            return
+        if late:
+            self.late = record["id"]
         self.projector.observe_video_capture(VideoCaptureEvent(
             event_sequence=row, source_id=SOURCE, command_sequence=request["sequence"],
             success=True, kind=request["kind"], mission_sequence=self.ticket, waypoint_index=row,
             photo_no=request["photo_no"], path=record["original_path"], message="云台照片已入库",
         ))
         self.projector.observe_ground_media(tuple(self.media.inventory))
-        if not metadata["target_visible"]:
-            self.errors.append(f"巡检点 {point} 目标中心未入镜")
 
     def finish(self, state):
         """Separate flight completion, media availability and actual wire observations."""
         dropped = state["dropped"]
         meta = {"command_id": self.uuid, "source_id": SOURCE, "mission_sequence": self.ticket}
         try:
-            self.media.finalize(meta, dropped)
+            self.media.finalize(meta, dropped, corrupt=self.scenario == "failed_video")
+        except RejectedTransfer as exc:
+            self.rejected = str(exc)
         except Exception as exc:  # noqa: BLE001 - a failed relay must produce 0D.
             self.errors.append(f"录像处理失败 {exc}")
         points = self.peer.route
         expected = [str(index) for p, index in zip(points.waypoints, points.point_indexes) if p.is_inspection]
-        if self.peer.reports != expected:
+        due = expected[:-1] if self.late or (self.rejected and self.scenario == "failed_photo") else expected
+        if self.peer.reports != due:
             self.errors.append(f"照片顺序或数量异常 {self.peer.reports}，预期 {expected}")
         success = all(r and r.final and r.success for r in (self.waypoints, self.landing))
         if not state["landed"] or not success:
@@ -117,7 +132,7 @@ class Delivery:
         if self.active or not self.started:
             self.errors.append("缺少机载录像停止或任务执行事件")
         write_json(self.media.root / "inventory.json", self.media.inventory)
-        if state["error"] or self.errors:
+        if state["error"] or self.errors or self.rejected:
             self.projector.cancel_inspection()
             reason = (failure_summary(state["error"], "waypoints") if state["error"]
                       else "巡检交付失败")
@@ -127,29 +142,58 @@ class Delivery:
             self.projector.observe_ground_media(tuple(self.media.inventory))
             self.projector.begin_landing(self.landing.ticket, self.uuid)
             self.projector.observe_result(self.landing)
+            if self.late:
+                # The original was acknowledged at capture time. Complete its
+                # processing after 08, while still bound to the original 03.
+                try:
+                    self.media.process_photo(self.late)
+                    write_json(self.media.root / "inventory.json", self.media.inventory)
+                    self.projector.observe_ground_media(tuple(self.media.inventory))
+                except Exception as exc:  # noqa: BLE001 - 08 is immutable after delivery.
+                    self.errors.append(f"迟到照片处理失败 {exc}")
+                if self.peer.reports != expected:
+                    self.errors.append("迟到照片未回报")
         if not self.peer.terminal:
             self.errors.append("未核实本轮业务终态送达")
-        return {"terminal": self.peer.terminal, "error": state["error"] or "；".join(self.errors),
+        return {"terminal": self.peer.terminal, "error": state["error"] or "；".join(self.errors) or self.rejected or "",
+                    "rejected_transfer_only": bool(self.rejected and not self.errors and not state["error"]),
                     "photos": len(self.peer.reports), "point_nos": self.peer.reports,
                     "frames": len(self.media.pts), "dropped": dropped, "command_id": self.uuid,
                     "ticket": self.ticket, "landed": state["landed"], "endpoint": self.peer.endpoint,
-                    "inventory": "media/inventory.json", "protocol": "media/wire.jsonl"}
+                    "scenario": self.scenario, "timings": self.media.timings}
 
 
-def run(root, scene, events, responses):
+def run(root, scene, events, responses, *, fps=FPS, backend="opencv"):
     """Keep all blocking pipe, file and network operations off the physics loop."""
     cv2.setNumThreads(1)
     peer = media = None
     try:
-        media = Storage(root, root.name + "-" + str(time.time_ns()), scene["world"])
-        peer = LocalPeer(root, scene)
-        delivery = Delivery(peer, media)
-        responses.send({"route": peer.route, "endpoint": peer.endpoint})
         while True:
             action, data = events.get()
-            if action == "finish":
-                responses.send(delivery.finish(data))
+            if action == "close":
                 break
+            if action == "begin":
+                root, scenario = data
+                sensor = None
+                if backend == "egl":
+                    from ..egl import SideCamera
+
+                    sensor = SideCamera(scene)
+                media = Storage(root, root.name + "-" + str(time.time_ns()), scene["world"], sensor, fps)
+                if peer is None:
+                    peer = LocalPeer(root, scene)
+                else:
+                    peer.begin(root, scene)
+                delivery = Delivery(peer, media, scenario)
+                responses.send({"route": peer.route, "endpoint": peer.endpoint})
+                continue
+            if action == "finish":
+                summary = delivery.finish(data)
+                media.close()
+                # Release the thread-bound EGL context before creating the next one.
+                sensor = delivery = media = None
+                responses.send(summary)
+                continue
             try:
                 getattr(delivery, action)(data)
             except Exception as exc:  # noqa: BLE001 - preserve media failures without blocking the flight.

@@ -12,7 +12,25 @@ import numpy as np
 from ground_station_core.upstream.mapping import parse_command
 
 from ..recording import sha256
-from .gimbal import HEIGHT, WIDTH
+from .gimbal import FPS, HEIGHT, WIDTH
+from .rounds import REJECTED, aggregate
+
+
+class MissedTarget(ValueError):
+    """Protocol and files checked out, but the camera missed a required target."""
+
+    def __init__(self, result, missed):
+        super().__init__(f"目标中心未入镜 {missed}，保留原业务终态")
+        self.result = result
+
+
+def _visible(result):
+    """Test visibility only after checking all rounds and decoding all media."""
+    missed = [(r["directory"], p["point"]) for r in result.get("inspections", [result])
+              for p in r["photos"] if not p["visible"]]
+    if missed:
+        raise MissedTarget(result, missed)
+    return result
 
 
 def _require(condition, message):
@@ -30,8 +48,23 @@ def _wire(root, route, summary):
     _require(commands[0] == route["payload"] and commands[1]["id"] == summary["command_id"],
              "收发命令与执行快照不匹配")
     _require(all(parse_command(c, client).flight_type == 1 for c in commands), "命令类型异常")
-    reports = [r["frame"]["data"] for r in messages
-               if r["receiver"] == "peer" and r["frame"]["type"] == "PUBLISH"]
+    reports, photos, seen = [], [], set()
+    for item in messages:
+        if item["receiver"] != "peer" or item["frame"]["type"] != "PUBLISH":
+            continue
+        data = item["frame"]["data"]
+        if data.get("uavStatus") in {"07", "08", "09", "0D"}:
+            # A transport retry carries the *identical* payload, including its
+            # original timestamp. Distinct business events must not be merged.
+            key = json.dumps(data, sort_keys=True)
+            if key in seen:
+                continue
+            seen.add(key)
+        reports.append(data)
+        if data.get("uavStatus") == "09":
+            photos.append((item["arrival_ns"], data["data"]))
+    _require([r["commandNo"] for r in reports if "commandNo" in r] == ["02", "03"],
+             "缺少 02/03 接收确认或重复执行")
     for row in reports:
         code = row.get("uavStatus", row.get("commandNo"))
         expected_id = commands[0 if code == "02" else 1]["id"]
@@ -41,25 +74,38 @@ def _wire(root, route, summary):
     endings = [r for r in reports if r.get("uavStatus") in ("08", "0D")]
     _require(terminal["delivered"] and endings and all(r == terminal["payload"] for r in endings)
              and terminal["payload"]["uavStatus"] == summary["terminal"], "业务终态互斥或送达检查失败")
-    photos = [(r["arrival_ns"], r["frame"]["data"]["data"]) for r in messages
-              if r["receiver"] == "peer" and r["frame"]["type"] == "PUBLISH"
-              and r["frame"]["data"].get("uavStatus") == "09"]
     _require([p["pointNo"] for _, p in photos] == summary["point_nos"]
              and len(photos) == summary["photos"], "09 收包记录与汇总不一致")
+    scenario = summary.get("scenario")
+    if scenario == "reconnect":
+        subscriptions = [i for i, r in enumerate(messages) if r["frame"]["type"] == "SUBSCRIBE"]
+        _require(len(subscriptions) == 2
+                 and all(r["frame"].get("data") in endings for r in messages[subscriptions[-1]+1:])
+                 and subscriptions[-1] < len(messages)-1
+                 and statuses[-2:] == ["07", "08"], "未观察到 07 后断线重连补发 08")
+    if scenario == "late_photo":
+        _require(statuses[-2:] == ["08", "09"], "缺少 08 后迟到照片")
+    if "video_ready_ns" in summary.get("timings", {}) and summary["terminal"] == "08":
+        received = min(m["arrival_ns"] for m in messages if m["frame"].get("data") in endings)
+        _require(received >= summary["timings"]["video_ready_ns"], "08 早于录像核验完成")
     return statuses, photos, terminal["payload"]["data"]
 
 
-def _flight(record, frames):
+def _flight(record, frames, summary):
     """Read only evidence streams, never load a full-length 400 Hz record into memory."""
     exposures = {r["sample_ns"]: r for r in frames}
     _require(len(exposures) == len(frames), "重复云台曝光")
     events = []
     last_status = {}
+    start = summary.get("start_t", -math.inf)
+    end = summary.get("end_t", math.inf)
     with (record / "timeline.jsonl").open("rb") as timeline:
         for line in timeline:
             if b'"truth"' not in line and b'"events"' not in line and b'"status"' not in line:
                 continue
             item = json.loads(line)
+            if not start <= item["t"] <= end:
+                continue
             if item["stream"] == "status":
                 last_status = item
             if item["stream"] == "events":
@@ -83,12 +129,27 @@ def _quantiles(values):
     return dict(zip(("median", "p95", "max"), np.percentile(values, [50, 95, 100]).round(3), strict=True))
 
 
-def verify(record, expected="08", *, require_search=False):
+def _verify_rejected_video(root, summary):
+    """Prove that the transfer was incomplete and that decoding really fails."""
+    original, fragment = root / "processing.mp4", root / "received.mp4"
+    with original.open("rb") as stream:
+        _require(0 < fragment.stat().st_size < original.stat().st_size
+                 and fragment.stat().st_size == 32 and fragment.read_bytes() == stream.read(32)
+                 and sha256(original) == summary["timings"]["original_sha256"]
+                 and "接收残片不可解码" in summary["error"] and summary["rejected_transfer_only"],
+                 "录像残片、原片摘要或拒绝原因不符")
+    try:
+        with av.open(str(fragment)) as stream:
+            next(stream.decode(video=0), None)
+    except av.error.InvalidDataError:
+        return original
+    raise ValueError("未复现录像接收残片解码失败")
+
+
+def _verify_round(record, manifest, root, summary, expected, require_search):
     """Rejoin capture callbacks, exposures, media records and on-wire payloads by identity."""
-    root = record / "media"
-    summary = json.loads((root / "summary.json").read_text())
-    manifest = json.loads((record / "manifest.json").read_text())
-    _require(summary["terminal"] == expected and summary == manifest["inspection"], "终态或记录摘要不匹配")
+    _require(summary["terminal"] == expected and summary == json.loads((root / "summary.json").read_text()),
+             "终态或记录摘要不匹配")
     route = json.loads((root / "route.json").read_text())
     profile, = (root / "profile").glob("*.yaml")
     _require(route["profile_sha256"] == sha256(profile), "适配档案已变更")
@@ -96,8 +157,19 @@ def verify(record, expected="08", *, require_search=False):
     frames = [json.loads(line) for line in (root / "gimbal.jsonl").read_text().splitlines()]
     _require(len(frames) == summary["frames"], "曝光数量不符")
     by_frame = {r["frame"]: r for r in frames}
-    events, last_status = _flight(record, frames)
+    events, last_status = _flight(record, frames, summary)
     captures = [e for e in events if e["stage"] == "gimbal_capture"]
+    if frames:
+        fps = manifest["experiment"].get("gimbal_fps", FPS)
+        _require(summary.get("fps", FPS) == fps, "云台配置与记录频率不符")
+        numbers = [r["frame"] for r in frames]
+        _require(len(by_frame) == len(frames) and sorted(numbers) == numbers
+                 and numbers == [int((r["source_s"]-frames[0]["source_s"])*fps) for r in frames],
+                 "云台帧号与源时钟不符")
+    if "slots" in summary:
+        _require(summary["slots"] == summary["dropped"] + len(frames)
+                 and summary["dropped"] == summary["overload"] + summary["source_drops"],
+                 "曝光时隙与丢帧统计不一致")
     if summary["ticket"] is not None:
         submission, = (e for e in events if e["stage"] == "submitted")
         sent = [{key: value for key, value in item.items() if key not in {"pointNo", "photoNo"}}
@@ -132,12 +204,18 @@ def verify(record, expected="08", *, require_search=False):
         keys = ("mission_sequence", "source_id", "waypoint_index", "photo_no", "stamp_ns", "arrival_ns")
         _require(all(request[k] == meta[k] for k in keys) and meta["photo_no"] == point["photoNo"]
                  and photo["pointNo"] == str(point["pointNo"]) == str(meta["point_no"]), "照片与原点号不一致")
-        exposure = meta["exposure"]
+        # Older recordings carried the evaluation payload inside photo metadata.
+        identity = meta["exposure"]
+        exposure = by_frame[identity["frame"]]
+        _require(identity in (exposure, {"t": exposure["t"], "frame": exposure["frame"]}),
+                 "照片曝光时刻与云台记录不一致")
         if require_search and meta["waypoint_index"] == index:
             _require(exposure["t"] <= motion["t"], "抓拍晚于寻码移动")
-        _require(exposure == by_frame[exposure["frame"]] and request["arrival_ns"] <= exposure["sample_ns"],
+        _require(request["arrival_ns"] <= exposure["sample_ns"],
                  "照片引用过期或未知曝光")
         _require(received_ns >= exposure["encoded_ns"], "09 早于原片生成")
+        if timing := summary.get("timings", {}).get("photos", {}).get(entry["id"]):
+            _require(received_ns >= timing["ready_ns"], "09 早于成品就绪")
         for prefix, digest in (("internal", entry["sha256"]), ("public", entry["processed_sha256"])):
             path = _file(root / prefix, entry["ftp_path"], digest)
             image = cv2.imread(str(path))
@@ -146,19 +224,35 @@ def verify(record, expected="08", *, require_search=False):
         checklist.append({"point": photo["pointNo"], "photo": meta["photo_no"], "frame": exposure["frame"],
                           "request_to_09_ms": round((received_ns - request["arrival_ns"]) / 1e6, 3),
                           "error_m": round(distance, 5), "visible": photo["pointNo"] in exposure["visible"]})
-    if expected == "08":
+    failed_photo = summary.get("scenario") == "failed_photo"
+    failed_video = summary.get("scenario") == "failed_video"
+    videos = [root / "public" / e["ftp_path"].lstrip("/") for e in entries if e["kind"] == "video"]
+    if expected == "08" or failed_photo or failed_video:
         successful = [e["command"] for e in events if e["stage"] == "mission" and e["success"]]
         ordered = [str(p["pointNo"]) for p in route["points"] if p["is_inspection"]]
         _require(successful[-3:] == ["takeoff", "waypoints", "land"] and summary["landed"]
                  and last_status["armed"] is False and last_status["on_ground"] is not False
                  and manifest["preflight"]["simulation_calibration"] is False, "缺少成功起降或真实校准配置")
-        _require([p["point"] for p in checklist] == ordered and len(captures) == len(ordered)
-                 and all(p["visible"] for p in checklist), "巡检目标遗漏或重复")
-        _require("03" in statuses and frames and terminal["videoPath"] in inventory, "缺少巡检或录像证据")
-    for entry in entries:
-        if entry["kind"] != "video":
-            continue
-        path = root / "public" / entry["ftp_path"].lstrip("/")
+        if failed_photo:
+            bad, = (root / "inbox/sitl").glob("*.json")
+            transfer = json.loads(bad.read_text())
+            _require("Payload size or SHA-256 mismatch" in summary["error"]
+                     and transfer["metadata"]["command_id"] == summary["command_id"]
+                     and str(transfer["metadata"]["point_no"]) == ordered[-1]
+                     and transfer["size"] > bad.with_suffix(".jpg").stat().st_size,
+                     "缺少末图入库失败及实际残片证据")
+        due = ordered[:-1] if failed_photo else ordered
+        _require([p["point"] for p in checklist] == due and len(captures) == len(ordered),
+                 "抓拍遗漏或重复")
+        if failed_video:
+            _require(expected == "0D" and not videos, "接收残片仍发布了录像或成功终态")
+            videos.append(_verify_rejected_video(root, summary))
+        _require("03" in statuses and frames and len(videos) == 1,
+                 "缺少巡检或录像证据")
+        if expected == "08":
+            _require(inventory[terminal["videoPath"]]["kind"] == "video" and not summary["error"],
+                     "巡检回执没有指向可用录像")
+    for path in videos:
         with av.open(str(path)) as source:
             for frame, exposure in zip(source.decode(video=0), frames, strict=True):
                 _require((frame.width, frame.height) == (WIDTH, HEIGHT)
@@ -172,10 +266,69 @@ def verify(record, expected="08", *, require_search=False):
             "jpeg_pipe_ms": _quantiles([r["total_ms"] - r["render_ms"] for r in frames]),
             "exposure_to_pipe_ms": _quantiles([(r["encoded_ns"]-r["sample_ns"])/1e6 for r in frames]),
         }
+        if "timings" in summary:
+            rows = [json.loads(l) for l in (root / "pipe.jsonl").read_text().splitlines()]
+            _require(all((a["frame"], a["pts_ms"]) == (b["frame"], b["pts_ms"])
+                         for a, b in zip(frames, rows, strict=True)), "管道输入和曝光顺序不一致")
+            timing.pop("jpeg_pipe_ms")
+            timing.update(
+                jpeg_ms=_quantiles([r["jpeg_ms"] for r in frames]),
+                event_high_water=summary["event_high_water"],
+                packet_high_water=summary["timings"]["packet_high_water"],
+                packet_wait_ms=_quantiles([r["queue_ms"] for r in rows]),
+                mux_ms=_quantiles([r["write_ms"] for r in rows]),
+                exposure_to_jpeg_ms=timing["exposure_to_pipe_ms"],
+                exposure_to_pipe_ms=_quantiles([(b["muxed_ns"] - a["sample_ns"]) / 1e6
+                                                for a, b in zip(frames, rows)]),
+            )
     return {"record": str(record), "command_id": summary["command_id"], "statuses": statuses,
+            "stage_id": route["payload"]["id"], "ticket": summary["ticket"],
+            "directory": str(root.relative_to(record)),
             "photos": checklist, "frames": len(frames), "dropped": summary["dropped"],
             "terminal_reason": terminal.get("reason"), "last_status": last_status,
             "search": [e["phase"] for e in phases], **timing}
+
+
+def verify(record, expected="08", *, require_search=False):
+    """Verify one old-style flight or all resident sorties, with independent identities."""
+    root = record / "media"
+    manifest = json.loads((record / "manifest.json").read_text())
+    summary = manifest["inspection"]
+    _require(expected in {"08", "0D"} and summary["terminal"] == expected, "巡检终态不符")
+    plan = manifest["experiment"].get("inspection_rounds", [])
+    if not plan:
+        result = _verify_round(record, manifest, root, summary, expected, require_search)
+        result["command_ids"] = [result["command_id"]]
+        return _visible(result)
+    rows = manifest["inspections"]
+    _require([r["scenario"] for r in rows] == plan and aggregate(rows) == summary
+             and json.loads((root / "summary.json").read_text()) == summary, "多轮计划或聚合记录不符")
+    gates = manifest["preflights"]
+    checks = []
+    for number, (row, gate) in enumerate(zip(rows, gates, strict=True), 1):
+        path = root / f"round-{number:02d}"
+        _require(row["round"] == number and row["directory"] == str(path.relative_to(record))
+                 and row["start_t"] < row["end_t"] and gate["simulation_calibration"] is False
+                 and gate["window_size"] == 0 and gate["session"] == row["session"]
+                 and gate["inspection_endpoint"]["command_id"] == row["command_id"],
+                 "缺少对应轮次空窗口或端点核验")
+        if number > 1:
+            previous = rows[number-2]
+            _require(row["start_t"] > previous["end_t"] and row["ticket"] > previous["ticket"]
+                     and gate["revision"] == previous["revision"]
+                     and gate["sources"] == gates[0]["sources"]
+                     and row["service_instance"] == previous["service_instance"]
+                     and row["session"] == previous["session"]
+                     and all(row["endpoint"][k] == previous["endpoint"][k] for k in ("pid", "client", "port")),
+                     "飞控或定位会话变化，票据或时间串轮")
+        terminal = "0D" if row["scenario"] in REJECTED else "08"
+        checked = _verify_round(record, manifest, path, row, terminal, require_search)
+        _require(checked["last_status"]["on_ground"] is True, "多轮任务缺少落地证据")
+        checks.append(checked)
+    ids = [r[k] for r in checks for k in ("stage_id", "command_id")]
+    _require(len(set(ids)) == len(ids), "不同轮次复用 02/03 UUID")
+    return _visible({"record": str(record), **summary, "command_id": checks[-1]["command_id"],
+                     "effective_hz": min(r["effective_hz"] for r in checks), "inspections": checks})
 
 
 def main():
@@ -186,7 +339,8 @@ def main():
     parser.add_argument("--require-search", action="store_true", help="复核共享下视、搜索移动与重拍")
     args = parser.parse_args()
     results = [verify(path, args.expected, require_search=args.require_search) for path in args.records]
-    _require(len({r["command_id"] for r in results}) == len(results), "不同轮次复用同一个 03 UUID")
+    ids = [identity for row in results for identity in row["command_ids"]]
+    _require(len(set(ids)) == len(ids), "不同轮次复用同一个 03 UUID")
     print(json.dumps(results, ensure_ascii=False, indent=2))
 
 

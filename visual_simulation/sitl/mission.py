@@ -37,6 +37,7 @@ class Mission:
         self.gated = self.cleaning = self.faulted = self.shoved = False
         self.hold_start = None
         self.media = None
+        self.inspections = []
         self.disconnected = False
         self.sorties = 0
 
@@ -68,7 +69,7 @@ class Mission:
         result = self.wait(
             lambda: self.ctrl.wait_for_result(ticket, timeout=0.001), timeout, f"命令 {ticket}"
         )
-        self.rec.event("mission", result.message, command=result.command, success=result.success)
+        self.rec.event("mission", result.message, command=result.command, ticket=ticket, success=result.success)
         print(f"{self.rec.seconds():7.2f} s   {result.command}   {result.message}", flush=True)
         if self.media:
             self.media.result(result)
@@ -133,6 +134,8 @@ class Mission:
             "waypoint_arrival_speed_tolerance",
             "pose_timeout_seconds",
         ]
+        if self.options["cruise_m_s"] is not None:
+            names.append("straight_max_velocity_xy")
         if self.options["tag_search"]:
             names.extend(("tag_search_speed_mps", "tag_search_acceleration_mps2", "tag_search_limit_m",
                           "tag_search_margin_m", "tag_search_observe_seconds", "tag_search_timeout_seconds",
@@ -150,6 +153,9 @@ class Mission:
         ):
             raise RuntimeError("未确认关闭机载演示校准")
         onboard = {k: v.double_value for k, v in zip(names[1:], values[1:])}
+        if (self.options["cruise_m_s"] is not None
+                and onboard["straight_max_velocity_xy"] != self.options["cruise_m_s"]):
+            raise RuntimeError("直线速度限制回读不符")
         if self.options["tag_search"]:
             if (getattr(self.node.status, "tag_search_protocol", 0) != 1
                     or getattr(self.node.tag, "tag_search_protocol", 0) != 1):
@@ -213,6 +219,12 @@ class Mission:
         )
         if self.media:
             gates.update(inspection_endpoint=self.media.endpoint)
+            if self.media.plan:
+                if self.sorties and (self.node.tag.window_count or not snap.on_ground or snap.armed
+                                     or self.node.tag.automatic_owner
+                                     or ext.revision != self.inspections[-1]["revision"]):
+                    raise RuntimeError("前轮巡检尚未可靠复位，禁止起飞")
+                self.rec.update(preflights=[*self.rec.manifest.get("preflights", []), gates])
         self.rec.update(preflight=gates)
         self.rec.event("preflight", "仅回环、231、仿真端点、独立真值、外部定位参数与控制权已核实")
         self.gated = True
@@ -221,6 +233,9 @@ class Mission:
         """Start the single isolated graph and return at rest with no pending task."""
         mode = self.options["correction"]
         self.ctrl.start(domain_id=DOMAIN, discovery_range="LOCALHOST")
+        from .odometry import Publisher
+
+        self.node.feed.odom = Publisher(self.stack)
         self.node.feed.start(self.stack.start_simulator())
         self.wait(lambda: self.node.feed.last, 12, "独立 FDM")
         self.telemetry = Telemetry(self.rec)
@@ -331,6 +346,49 @@ class Mission:
             points = self.media.route.waypoints
             self.node.feed.gimbal = self.media.sample
         self.start()
+        if self.media and self.media.plan:
+            self._inspect_repeatedly(profile)
+        else:
+            self._fly(points, profile)
+
+    def _complete_delivery(self, landed, error):
+        """Record each business outcome separately from the outcome of the flight."""
+        from ..inspection_media.rounds import save_round
+
+        summary = self.media.finish(landed=landed, error=error)
+        if self.media.plan:
+            save_round(self.rec, self.inspections, summary)
+        else:
+            self.rec.update(inspection=summary)
+        return summary
+
+    def _inspect_repeatedly(self, profile):
+        """Keep the controller, flight stack, Odin and WebSocket server alive between tasks."""
+        from ..inspection_media.rounds import REJECTED, prepare_relaunch
+
+        for scenario in self.media.plan:
+            if self.sorties:
+                prepare_relaunch(self)
+                self.media.begin()
+                self._gate()
+            self._fly(self.media.route.waypoints, profile)
+            snapshot = self.ctrl.snapshot()
+            landed = snapshot.on_ground and not snapshot.armed
+            summary = self._complete_delivery(landed, None)
+            if not landed:
+                raise RuntimeError("上轮未落地停桨，禁止复飞")
+            if scenario in REJECTED:
+                expected = sum(p.is_inspection for p in self.media.route.waypoints)
+                if (summary["terminal"] != "0D" or not summary["rejected_transfer_only"]
+                        or summary["photos"] != expected - int(scenario == "failed_photo")):
+                    raise RuntimeError(f"未确认预期的媒体接收失败 {scenario}")
+            elif summary["terminal"] != "08" or summary["error"]:
+                raise RuntimeError(summary["error"] or "巡检交付失败")
+            self.sorties += 1
+
+    def _fly(self, points, profile):
+        """Execute one flight from takeoff to confirmed disarm without replacing the controller."""
+        strategy = self.options["strategy"]
         if strategy != "straight":
             error = self.ctrl.snapshot().strategy_error(profile[0])
             if error:
@@ -452,6 +510,10 @@ def run(spec):
             rec.update(driver="v5", reproduce=None)
         stack = Stack(rec, ap)
         rclpy.init(args=[], domain_id=DOMAIN, signal_handler_options=rclpy.SignalHandlerOptions.NO)
+        if "startup_calls" in rec.manifest["experiment"]["metrics"]:
+            from .diagnostics import startup_calls
+
+            startup_calls(rec)
         obs = Observer(rec)
         executor = SingleThreadedExecutor()
         executor.add_node(obs)
@@ -482,16 +544,35 @@ def run(spec):
         try:
             if mission:
                 landed = mission.ctrl.snapshot().on_ground and not mission.ctrl.snapshot().armed
-                mission.close()
-                if mission.media:
-                    summary = mission.media.finish(landed=landed, error=error)
-                    rec.update(inspection=summary, flight_status=status)
-                    if summary["terminal"] != "08":
-                        status, error = "failed", error or summary["error"] or "巡检交付失败"
-            if stack:
-                stack.close()
-            if obs and obs.feed.threads:
-                obs.feed.close()
+                try:
+                    mission.close()
+                    if mission.media:
+                        rec.update(flight_status=status)
+                        if not mission.media.closed:
+                            summary = mission._complete_delivery(landed, error)
+                            if (summary["terminal"] != "08" or summary["error"]) and status != "cancelled":
+                                status, error = "failed", error or summary["error"] or "巡检交付失败"
+                except Exception as exc:  # noqa: BLE001 - preserve the cause and still shut down the stack.
+                    traceback.print_exc()
+                    status, error = "failed", error or str(exc)
+                    rec.event("cleanup", str(exc))
+                finally:
+                    if mission.media:
+                        mission.media.close()
+            # The odometry child must acknowledge the tail of the stream
+            # even after the last FDM packet. Always reap it on errors.
+            try:
+                if stack:
+                    for name in reversed(list(stack.processes)):
+                        if name != "odin":
+                            stack.stop(name)
+                if obs and obs.feed.threads:
+                    obs.feed.close()
+            finally:
+                if obs and obs.feed.odom:
+                    obs.feed.odom.channel.close()
+                if stack:
+                    stack.close()
             if executor:
                 executor.shutdown()
             if spin:
@@ -500,7 +581,8 @@ def run(spec):
                 obs.destroy_node()
             if rclpy.ok():
                 rclpy.shutdown()
-            if rec.manifest["experiment"]["strategy"].startswith("line") and obs:
+            if obs and (rec.manifest["experiment"]["strategy"].startswith("line")
+                        or (station_fd is not None and (rec.path / "logs/line-input.jsonl").is_file())):
                 from ..line.collect import append_line
                 append_line(rec, obs.feed.frames)
         except Exception as exc:  # noqa: BLE001 - preserve both the primary and cleanup errors.

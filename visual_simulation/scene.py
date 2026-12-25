@@ -77,6 +77,12 @@ def load_scene(name_or_path="standard") -> dict:
     scene.setdefault("background", {})
     for key in ("waypoints", "lines", "tags", "occluders"):
         scene.setdefault(key, [])
+    world = scene.get("world")
+    if isinstance(world, dict) and "crop" in world:
+        from .factory.crops import beds
+
+        authored = [b for b in world.get("boxes", []) if b.get("generated") != "crop"]
+        world["boxes"] = [*authored, *beds(world["crop"])]
     validate_scene(scene)
     scene["lines"] = _line_specs(scene)
     _asset_paths(scene, base, saving=False)
@@ -93,6 +99,7 @@ def save_scene(scene, path) -> None:
     """Save editable geometry and portable paths without changing the live scene."""
     target = Path(path).expanduser()
     snapshot = load_scene(scene)
+    snapshot = editable_scene(snapshot)
     _asset_paths(snapshot, target.parent, saving=True)
     if target.suffix.lower() == ".json":
         data = json.dumps(snapshot, indent=2, ensure_ascii=False, allow_nan=False)
@@ -100,6 +107,15 @@ def save_scene(scene, path) -> None:
         data = yaml.safe_dump(snapshot, sort_keys=False, allow_unicode=True)
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(data, encoding="utf-8")
+
+
+def editable_scene(scene):
+    """Keep procedural planting parameters, not hundreds of derived AABBs, in the YAML editor."""
+    world = scene.get("world", {})
+    if world.get("crop"):
+        boxes = [b for b in world["boxes"] if b.get("generated") != "crop"]
+        return dict(scene, world=dict(world, boxes=boxes))
+    return scene
 
 
 def _number(value, name, *, positive=False):
@@ -232,6 +248,10 @@ def _validate_world(world):
             ids.add(item["id"])
             vector(item.get("center"), "center")
             vector(item.get("size"), "size", positive=True)
+            if "velocity_m_s" in item:
+                if group != "boxes":
+                    raise ValueError("移动几何仅支持 world.boxes")
+                vector(item["velocity_m_s"], "velocity_m_s")
             if "active_s" in item:
                 interval = item["active_s"]
                 if (not isinstance(interval, list) or len(interval) != 2
@@ -273,6 +293,8 @@ def validate_scene(scene) -> None:
         for key in ("x", "y", "z"):
             _number(point.get(key), f"waypoints.{key}")
         _number(point.get("yaw_deg", 0), "waypoints.yaw_deg")
+        if not isinstance(point.get("inserted", False), bool):
+            raise TypeError("inserted 应为 true 或 false")
         if not isinstance(point.get("inspection", False), bool):
             raise TypeError("inspection 应为 true 或 false")
         if point.get("tag_id") is not None:

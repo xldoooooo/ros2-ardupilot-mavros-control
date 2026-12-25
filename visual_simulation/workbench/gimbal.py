@@ -59,18 +59,20 @@ class GimbalPanel(QFrame):
         layout.addLayout(self.capture.toolbar)
         layout.addWidget(self.capture, 1)
         layout.addWidget(self.capture.caption)
-        self.video = None
+        self.videos = []
         self.reset()
 
     def reset(self):
         self.hide()
         self.capture.clear()
-        if self.video:
-            self.video.close()
+        for video, *_ in self.videos:
+            video.close()
+        self.videos.clear()
         self.video = self.current = None
         self.products.clear()
         self.products.addItem("跟随录像")
         self.times, self.exposures, self.indices = [], [], {}
+        self.starts = []
         self.capture.info.setEnabled(False)
 
     def load(self, record):
@@ -79,38 +81,61 @@ class GimbalPanel(QFrame):
         inspection = record.manifest.get("inspection")
         if not inspection:
             return
-        root = record.path / "media"
+        rows = record.manifest.get("inspections", [inspection])
+        errors = []
+        for i, row in enumerate(rows, 1):
+            label = ""
+            root = record.path / "media"
+            if "inspections" in record.manifest:
+                label = f'第 {i} 轮 · '
+                root /= f"round-{i:02d}"
+                if (row.get("directory") != str(root.relative_to(record.path))
+                        or not root.resolve().is_relative_to(record.path.resolve())):
+                    errors.append(label + "云台目录与轮次不匹配")
+                    continue
+            try:
+                errors.extend(label + message for message in self._round(root, row, label))
+            except MEDIA_ERRORS as exc:
+                errors.append(label + str(exc))
+        if errors:
+            self.warning.emit("云台回放受限  " + " · ".join(errors))
+        self.setVisible(bool(self.videos) or self.products.count() > 1)
+
+    def _round(self, root, inspection, label):
+        """Index each independent PTS sequence on the common exposure clock."""
+        before = self.products.count()
+        has_video = False
         try:
             items = json.loads((root / "inventory.json").read_text(encoding="utf8"))
             if not isinstance(items, list):
                 raise TypeError("云台成品清单格式错误")
         except MEDIA_ERRORS as exc:
-            self.warning.emit(f"缺少云台成品清单  {exc}")
-            return
+            return [f"缺少云台成品清单  {exc}"]
         errors = []
         for item in items:
             try:
                 path = _product(root, item, inspection)
                 if item["kind"] == "video":
-                    self._video(root, path)
+                    if has_video:
+                        raise ValueError("同一任务存在多个录像，无法合并时间轴")
+                    self._video(root, path, inspection)
+                    has_video = True
                     if item["state"] == "incomplete":
                         errors.append("云台录像缺段")
                 elif item["kind"] == "image":
                     meta = item["metadata"]
                     if not isfinite(meta["exposure"]["t"]) or not isinstance(meta["exposure"]["frame"], int):
                         raise ValueError("照片曝光时刻缺失")
-                    self.products.addItem(f'点 {meta["point_no"]} · 照片 {meta["photo_no"]}', (path, meta))
+                    self.products.addItem(label + f'点 {meta["point_no"]} · 照片 {meta["photo_no"]}', (path, meta))
             except MEDIA_ERRORS as exc:
                 errors.append(str(exc))
-        if not self.video:
+        if not has_video and inspection.get("frames"):
             errors.append("没有可用的本轮云台录像")
-        if self.products.count()-1 != inspection.get("photos", 0):
+        if self.products.count()-before != inspection.get("photos", 0):
             errors.append("可用照片数与本轮交付记录不一致")
-        if errors:
-            self.warning.emit("云台回放受限  " + " · ".join(errors))
-        self.setVisible(self.video is not None or self.products.count() > 1)
+        return errors
 
-    def _video(self, root, path):
+    def _video(self, root, path, inspection):
         with (root / "gimbal.jsonl").open(encoding="utf8") as stream:
             rows = [json.loads(line) for line in stream]
         if not all(isinstance(r["frame"], int) and isinstance(r["pts_ms"], int) for r in rows):
@@ -119,8 +144,8 @@ class GimbalPanel(QFrame):
         if (len(times) < 2 or not all(map(isfinite, times))
                 or any(x >= y for x, y in itertools.pairwise(times))):
             raise ValueError("云台曝光记录缺失或时间倒退")
-        if self.video:
-            raise ValueError("同一任务存在多个录像，无法合并时间轴")
+        if self.times and self.times[-1] >= times[0]:
+            raise ValueError("多轮云台曝光时间重叠")
         video = FlightReplay(path)
         indices = {}
         try:
@@ -135,9 +160,12 @@ class GimbalPanel(QFrame):
         except MEDIA_ERRORS:
             video.close()
             raise
-        self.times, self.exposures, self.indices, self.video = times, rows, indices, video
         # Same gap rule as the down-facing view, using the measured cadence.
-        self.max_age = 1.5 * median(y-x for x, y in itertools.pairwise(times))
+        max_age = 1.5 * median(y-x for x, y in itertools.pairwise(times))
+        self.times.extend(times)
+        self.exposures.extend(rows)
+        self.starts.append(times[0])
+        self.videos.append((video, indices, max_age, inspection))
 
     def select(self, index):
         photo = self.products.itemData(index)
@@ -152,11 +180,23 @@ class GimbalPanel(QFrame):
         photo = self.products.currentData()
         if photo and photo[1]["exposure"]["t"] == t:
             path, self.current = photo
+            # Truth is joined only in the offline inspector. Check the round
+            # as frame numbers and PTS both restart on every launch.
+            i = bisect_right(self.times, t) - 1
+            k = bisect_right(self.starts, t) - 1
+            if (i >= 0 and k >= 0 and self.times[i] == t
+                    and self.videos[k][3]["command_id"] == self.current["command_id"]
+                    and self.exposures[i]["frame"] == self.current["exposure"]["frame"]):
+                self.current = dict(self.current, exposure=self.exposures[i])
             self.capture.photo(path, self.current)
         else:
             with QSignalBlocker(self.products):
                 self.products.setCurrentIndex(0)
             i = bisect_right(self.times, t) - 1
+            inspection = {}
+            if self.starts and i >= 0:
+                k = bisect_right(self.starts, t) - 1
+                self.video, self.indices, self.max_age, inspection = self.videos[k]
             if i < 0 or t - self.times[i] > self.max_age:
                 self.capture.clear("此时刻无云台曝光")
                 return
@@ -165,7 +205,9 @@ class GimbalPanel(QFrame):
             if index is None:
                 self.capture.clear(f'录像缺少 PTS {sample["pts_ms"]} ms')
                 return
-            self.current = {"exposure": sample, "video": self.video.metadata(index), "age_s": t-self.times[i]}
+            self.current = {"exposure": sample, "video": self.video.metadata(index), "age_s": t-self.times[i],
+                            "round": inspection.get("round", 1), "command_id": inspection.get("command_id"),
+                            "mission_sequence": inspection.get("ticket")}
             self.capture.playing = self.transport.timer.isActive()
             self.capture.video(self.video, index, sample)
         self.capture.info.setEnabled(True)

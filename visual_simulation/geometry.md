@@ -42,7 +42,7 @@ YAML 和 JSON 均可。长度为米，角度字段以 `_deg` 标识。世界系 
 | `segments` | 可选航点索引对，编号从 0 起，缺省按相邻航点连线。供地图与沿程黑线定位，飞行顺序由 waypoints 决定 |
 | `lines` | 下表三种定义可混用，默认宽 0.015 m。正 offset 向行进方向左侧偏移，正 bend 令中点再向左弯，单位均为米 |
 | `tags` | 场景中真实布置。给 id、x、y、size，z 缺省为地面，yaw_deg 缺省为 0。size 量编码最外黑边，不含纸张。occlusion 从纸张右边遮盖指定比例，0 到 1 |
-| `configured_tags` | 可选的独立校准表。省略时跟随真实布置。测试测量误差时整表复制后修改其中的位置、朝向或边长 |
+| `configured_tags` | 可选的独立校准表。批处理省略时按该次输入的初始实物布置生成。要测试错位，明确写出独立坐标。工作台首次移动、增删实物会保留改动前的表 |
 | `occluders` | `points` 是世界 XY 多边形，覆盖线和 Tag，`color` 为 BGR 三通道颜色 |
 | `background` | `color` 设纯底色及图外填色。可选 `texture` 加 `bounds: [xmin,ymin,xmax,ymax]`，以外边界定位，第一像素中心在左上角内侧半像素 |
 

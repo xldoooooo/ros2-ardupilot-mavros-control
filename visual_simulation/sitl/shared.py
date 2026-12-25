@@ -103,13 +103,14 @@ class SharedCamera:
         seq = row["frame"]
         if seq <= self.last:
             self.rec.event("downcam_stale", "共享下视丢弃迟到帧", frame=seq)
-            return
+            return False
         self.received += 1
         self.missing += seq - self.last - 1
         self.last = seq
         mono = time.monotonic_ns() - (time.time_ns() - row["sample_ns"])
         row["mono_ns"] = mono
         self.source.offer(Frame(seq, mono, row["stamp_ns"], data), (self.received, 0, self.missing))
+        return True
 
     def close(self):
         """Finish muxing before closing the session's shared socket."""

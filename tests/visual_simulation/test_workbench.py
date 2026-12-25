@@ -81,11 +81,16 @@ def test_scene_controls_drag_validate_and_round_trip(window, tmp_path):
     QTest.mouseRelease(w.map, Qt.MouseButton.LeftButton, pos=target)
     assert w.editor.scene["tags"][1]["y"] == pytest.approx(.25, abs=.01)
     assert w.editor.scene["waypoints"][1]["y"] == 0
+    assert w.editor.scene["configured_tags"][1]["y"] == 0
     w.editor.select("configured_tags", 1)
+    w.editor.reset.click()
+    assert w.editor.table.item(1, 2).text() == str(w.editor.scene["tags"][1]["y"])
+    w.editor.undo.click()
+    assert w.editor.scene["configured_tags"][1]["y"] == 0
     w.editor.table.item(1, 2).setText("0.123")
     assert w.editor.scene["configured_tags"][1]["y"] == .123
     w.editor.undo.click()
-    assert "configured_tags" not in w.editor.scene
+    assert w.editor.scene["configured_tags"][1]["y"] == 0
     w.editor.redo.click()
     w.editor.select("lines", 0)
     w.editor.table.item(0, 3).setText("-1")
@@ -130,6 +135,11 @@ def test_generation_and_settings_do_not_drop_advanced_keys(window):
     assert result["calibration"] == "refresh"
     assert result["odin"]["outages"] == profile["odin"]["outages"]
     assert profile["odin"]["bias"][1] == .2
+    gpu = Settings(w, profile, 42)
+    gpu.gpu.setChecked(True)
+    assert gpu.updated()["video"]["backend"] == "egl"
+    assert gpu.updated()["video"]["rectify"] and gpu.updated()["video"]["residual_px"] == 0
+    assert not gpu.residual.isEnabled()
     profile["calibration"] = load_camera("standard")
     form.populate(profile)
     assert form.updated() == profile

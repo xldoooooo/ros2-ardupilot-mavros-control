@@ -14,15 +14,87 @@ import time
 from dataclasses import asdict
 from pathlib import Path
 
+from ground_station_core.models import (
+    WaypointFlightStrategy as Strategy,
+)
+from ground_station_core.models import (
+    WaypointReferenceGenerator as Generator,
+)
+from ground_station_core.models import (
+    WaypointTrackingController as Tracker,
+)
+
 from .isolation import verify_sockets
+
+
+def strategies(options, scene):
+    """Bind the available flight strategies to one explicitly provisioned sensor stack."""
+    if options["video"]["backend"] == "egl" and scene.get("world", {}).get("model") != "factory":
+        raise ValueError("EGL 需要工厂 GLB 场景")
+    if options["inspection"] or options["baseline_hold_s"]:
+        raise ValueError("V5 不能与自动巡检或分段实验同时控制")
+    if options["native_planner"]:
+        if options["correction"] != "off" or options["tag_search"]:
+            raise ValueError("V5 原生规划会话不支持校准或自动寻码")
+        if "lidar" not in scene.get("world", {}):
+            raise ValueError("V5 原生规划需要 world.lidar 扫描场景")
+        # A straight run on identical geometry is an explicit operator selection.
+        allowed = {
+            "hover_on_obstacle": Strategy.HOVER_ON_OBSTACLE,
+            "avoid": Strategy.AVOID,
+            "straight": Strategy.STRAIGHT,
+        }
+    else:
+        if options["correction"] != "multi":
+            raise ValueError("V5 视觉会话需要 multi 服务，校准与否按航点指定")
+        allowed = {"straight": Strategy.STRAIGHT, "line": Strategy.LINE_FOLLOW}
+    if options["strategy"] not in allowed:
+        raise ValueError("V5 巡线需要真实视觉适配器，避障和遇障悬停需要原生规划")
+    return allowed
+
+
+def check_profile(profile, allowed, snapshot, *, armed=False):
+    """Validate before UI submission and again in the isolated worker."""
+    if len(profile) != 3 or any(isinstance(value, bool) or not isinstance(value, int) for value in profile):
+        raise ValueError("需要合法的策略、生成器与跟踪器")
+    strategy, generator, tracker = (kind(value) for kind, value in zip((Strategy, Generator, Tracker), profile))
+    if strategy not in allowed.values() or generator == Generator.PLANNER_TRAJECTORY:
+        raise ValueError("当前仿真会话不支持该策略或生成器")
+    if strategy.requires_avoidance and (
+        tracker != Tracker.TRAJECTORY_PD_DOB or generator == Generator.STEP_POSITION
+        or (strategy == Strategy.AVOID and generator != Generator.TRAPEZOIDAL_PROFILE)
+    ):
+        raise ValueError("避障须使用连续参考和轨迹跟踪，自主避障仅接受梯形偏航参考")
+    if snapshot.navigation_frame != "odom":
+        raise ValueError("V5 隔离会话只支持 odom 绝对坐标")
+    if error := snapshot.strategy_error(strategy):
+        raise ValueError(error)
+    if armed and (not snapshot.waypoint_configuration_locked or tuple(profile) != (
+        snapshot.flight_strategy, snapshot.locked_reference_generator, snapshot.locked_tracking_controller,
+    )):
+        raise ValueError("飞行配置与机载锁定策略、生成器或跟踪器不符")
+    return strategy
+
+
+def _ready(mission, profile, snapshot, *, armed=False, search=False):
+    """Do not accept a demo CHECK_LINE reply, a missing camera, or stale search capability."""
+    manifest = mission.rec.manifest
+    strategy = check_profile(profile, strategies(mission.options, manifest["scene"]), snapshot, armed=armed)
+    if strategy.requires_avoidance:
+        lidar = getattr(mission.node, "lidar", None)
+        if not manifest.get("planner") or "planner" not in mission.stack.processes or not getattr(lidar, "previous", None):
+            raise ValueError("未确认原生规划器和本轮真实扫描输入")
+    if strategy == Strategy.LINE_FOLLOW and not manifest.get("line_sources"):
+        raise ValueError("仿真巡线视觉未就绪")
+    if search:
+        if not mission.options["tag_search"] or getattr(mission.node.tag, "tag_search_protocol", 0) != 1:
+            raise ValueError("本轮未启用自动寻码或校准服务未就绪")
+        if error := snapshot.tag_search_error():
+            raise ValueError(error)
 
 
 def _configure(mission, points, tags, number):
     """Use the simulation service's own save and readback transaction before dispatch."""
-    from correction_service.config import parse_tag_csv
-
-    from correction_interfaces.srv import ConfigureTags
-
     node = mission.node
     required = {p.calibration_tag_id for p in points if p.is_calibration}
     if not required:
@@ -30,7 +102,9 @@ def _configure(mission, points, tags, number):
             raise ValueError("无校准任务不能修改 Tag 表")
         return
     status = node.tag
-    if not status or not status.service_available or status.active or status.automatic_owner:
+    if (not status or not status.service_available or status.active or status.automatic_owner
+            or status.application_state == status.APPLICATION_UNKNOWN
+            or node.count_services("/correction_service/start") != 1):
         raise ValueError("仿真校准服务未就绪或正忙")
     if not tags:
         if not required.issubset(status.configured_tag_ids):
@@ -39,6 +113,10 @@ def _configure(mission, points, tags, number):
         return
     if required != set(map(int, tags)):
         raise ValueError("航线必须完整指定本次所需 Tag")
+    from correction_service.config import parse_tag_csv
+
+    from correction_interfaces.srv import ConfigureTags
+
     data = io.StringIO()
     writer = csv.writer(data)
     writer.writerow(("tag_id", "x", "y", "z", "yaw_deg", "size_m"))
@@ -100,19 +178,31 @@ def route_rows(points):
     ]
 
 
-def _dispatch(mission, command):
+def _require_owner(channel):
+    """A disconnected V5 may have left requests buffered during a slow service call."""
+    poll = select.poll()
+    poll.register(channel, select.POLLRDHUP)
+    if poll.poll(0):
+        raise ConnectionError("V5 已断开，停止投递控制命令")
+
+
+def _dispatch(mission, command, channel):
     """Keep motion requests on the production V5 controller. Never dispatch arbitrary RPC."""
-    from ground_station_core.models import WaypointFlightStrategy
+    from ground_station_core.ros_controller import (
+        validate_tag_search,
+        validate_waypoint_task,
+    )
     from ground_station_core.waypoint_io import Waypoint
 
     ctrl, node, rec = mission.ctrl, mission.node, mission.rec
+    _require_owner(channel)
     op = command["op"]
     if op == "takeoff":
         if ctrl.snapshot().armed:
             raise ValueError("已在执行飞行，拒绝重复起飞")
         mission._gate()
-        if command["profile"][0] != WaypointFlightStrategy.STRAIGHT:
-            raise ValueError("联动场景仅开启直线策略，请使用独立实验验证巡线和避障")
+        _ready(mission, command["profile"], ctrl.snapshot())
+        _require_owner(channel)
         return ctrl.request_takeoff(command["height"], *command["profile"])
     if op == "land":
         return ctrl.request_land()
@@ -122,12 +212,17 @@ def _dispatch(mission, command):
         return ctrl.adjust_velocity(*command["velocity"])
     if op != "waypoints":
         raise ValueError("隔离区不支持该操作")
-    points = tuple(Waypoint(*p) for p in command["points"])
-    if command["profile"][0] != WaypointFlightStrategy.STRAIGHT or command["search"]:
-        raise ValueError("联动只支持直线和不寻码任务")
     before = ctrl.snapshot()
     if not before.armed or not before.control_authority or before.navigation_frame != "odom":
         raise ValueError("须先起飞并持有控制权，使用 odom 航点")
+    profile = command["profile"]
+    _ready(mission, profile, before, armed=True, search=command["search"])
+    points = validate_waypoint_task(
+        (Waypoint(*p) for p in command["points"]), coordinate_frame="odom", strategy=profile[0],
+    )
+    if mission.options["native_planner"] and any(p.is_calibration for p in points):
+        raise ValueError("V5 原生规划会话不能提交校准航点")
+    search = validate_tag_search(before, points, command["search"])
     verify_sockets(mission.stack.processes, ctrl, node)
     _configure(mission, points, command["tags"], command["number"])
     after = ctrl.snapshot()
@@ -138,7 +233,9 @@ def _dispatch(mission, command):
         or before.active_command_sequence != after.active_command_sequence
     ):
         raise ValueError("核对标记时任务或租约发生变化")
-    ticket = ctrl.request_waypoints(points, *command["profile"], command["photo_nos"])
+    _ready(mission, profile, after, armed=True, search=search)
+    _require_owner(channel)
+    ticket = ctrl.request_waypoints(points, *profile, command["photo_nos"], tag_search=search)
     node.points = route_rows(points)
     node.waypoint, node.last_leg = -1, None
     rec.event("submitted", "V5 提交执行副本", ticket=ticket, request=command, points=node.points)
@@ -154,8 +251,9 @@ def _dispatch(mission, command):
 def serve(mission, fd, session):
     """Return complete telemetry snapshots and ordered receipts, until STOP or parent EOF."""
     ctrl, rec, node = mission.ctrl, mission.rec, mission.node
-    if not session or mission.options["inspection"] or mission.options["strategy"] != "straight":
-        raise ValueError("自动巡检和 V5 不能同时控制")
+    if not session:
+        raise ValueError("缺少 V5 会话标识")
+    allowed = strategies(mission.options, rec.manifest["scene"])
     rec.update(station_id=session, driver="v5", reproduce=None)
     channel = socket.socket(fileno=fd)
     last = sequence = 0
@@ -165,7 +263,7 @@ def serve(mission, fd, session):
     next_frame = 0
     try:
         mission.start()
-        rec.event("ready", "V5 就绪，等待人工操作", station_id=session)
+        rec.event("ready", "V5 就绪，等待人工操作", station_id=session, strategies=list(allowed))
         while True:
             mission.stack.check()
             if node.feed.error or mission.telemetry.error:
@@ -190,10 +288,10 @@ def serve(mission, fd, session):
                         return "cancelled", "V5 在飞行或命令执行中结束会话"
                     return "complete", None
                 try:
-                    ticket = _dispatch(mission, request)
+                    ticket = _dispatch(mission, request, channel)
                     if ticket is not None:
                         tickets[ticket] = last
-                    rec.event("request", request["op"], ticket=ticket, number=last)
+                    rec.event("request", request["op"], ticket=ticket, number=last, profile=request.get("profile"))
                 except (ValueError, RuntimeError, TimeoutError) as exc:
                     rec.event("rejected", str(exc), request=request)
                     rejection = {

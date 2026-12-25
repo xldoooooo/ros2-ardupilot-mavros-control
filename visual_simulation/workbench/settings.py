@@ -83,10 +83,13 @@ class Settings(QDialog):
             self.strategy.setToolTip("未找到原生规划器与桥，请用 VISUAL_SIM_AVOIDANCE=1 构建隔离副本。")
         self.calibration = QLineEdit()
         self.calibration.setPlaceholderText("留空与渲染镜头一致，也可填 standard 或 refresh")
+        self.gpu = QCheckBox("EGL")
+        self.gpu.setToolTip("隔离 SITL · 工厂 GLB 成像。选择后使用零残差针孔。编辑预览仍为几何投影。")
         self.rectify = QCheckBox("去畸变")
         self.residual = decimal(.25, 0, 32766, .05, 3)
         self.residual.setSuffix(" px")
         self.rectify.toggled.connect(self.residual.setEnabled)
+        self.gpu.toggled.connect(self._backend)
         self.residual.setToolTip("理想像素网格四角的最大偏移。0 为理想去畸变，原本无畸变的镜头保持不变。")
         self.bias = [decimal(0, -1000, 1000, .01, 4) for _ in range(3)]
         self.drift = [decimal(0, -1000, 1000, .001, 5) for _ in range(3)]
@@ -102,7 +105,7 @@ class Settings(QDialog):
         form.addRow("航点策略 · 仅 SITL", self.strategy)
         form.addRow("Tag 校准 · 仅 SITL", self.correction)
         form.addRow("算法标定", row(self.calibration, button("选择", self.profile)))
-        form.addRow("镜头输出", row(self.rectify, label("角点残差"), self.residual))
+        form.addRow("镜头输出", row(self.gpu, self.rectify, label("角点残差"), self.residual))
         form.addRow("Odin 初偏 X / Y / 航向", row(*self.bias))
         form.addRow("每秒漂移 X / Y / 航向", row(*self.drift))
         form.addRow("帧率 Hz / 延迟 s / 丢帧率", row(self.rate, self.delay, self.drop))
@@ -119,6 +122,13 @@ class Settings(QDialog):
         layout.addLayout(row(button("完整配置", self.advanced), None, button("取消", self.reject),
                              button("应用", self.accept, name="primary")))
         self.populate(options)
+
+    def _backend(self, gpu):
+        if gpu:
+            self.rectify.setChecked(True)
+            self.residual.setValue(0)
+        self.rectify.setEnabled(not gpu)
+        self.residual.setEnabled(not gpu and self.rectify.isChecked())
 
     def populate(self, options):
         calibration = options["calibration"]
@@ -138,6 +148,8 @@ class Settings(QDialog):
         self.rectify.setChecked(video["rectify"])
         self.residual.setEnabled(video["rectify"])
         self.residual.setValue(video["residual_px"])
+        self.gpu.setChecked(video.get("backend") == "egl")
+        self._backend(self.gpu.isChecked())
         self.rate.setValue(video["fps"])
         self.delay.setValue(video["delay_s"])
         self.drop.setValue(video["drop"])
@@ -166,6 +178,9 @@ class Settings(QDialog):
                 cfg["calibration"] = str(path.resolve())
         # Respect untouched precision and optional keys from an imported profile.
         video = cfg["video"]
+        video["backend"] = "egl" if self.gpu.isChecked() else "opencv"
+        if self.gpu.isChecked():
+            video["residual_px"] = 0
         video["rectify"] = self.rectify.isChecked()
         effects = video["effects"]
         for group, key, field in (

@@ -5,6 +5,7 @@ import math
 import numpy as np
 
 from .camera import camera_transform
+from .geometry import boxes_at
 
 # Synthetic geometry only. Four circular blade sweeps are bounded by spheres.
 DEFAULT_BODY = {"hub_xy_m": 0.16, "rotor_radius_m": 0.14, "body_radius_m": 0.15}
@@ -25,19 +26,23 @@ def rays(horizontal=110, vertical=70, step=1):
 def first_hits(origin, directions, boxes):
     """Intersect finite axis-aligned boxes. Parallel rays on a face remain valid."""
     nearest = np.full(len(directions), np.inf)
-    parallel = np.abs(directions) < 1e-12
+    # Use one slab at a time. Repeated Nx3 reductions dominated scans through
+    # hundreds of growing bays. Parallel rays must stay valid on the slab edge.
+    parallel = np.abs(directions.T) < 1e-12
+    inverse = np.divide(1.0, directions.T, where=~parallel, out=np.zeros_like(directions.T, dtype=float))
     for box in boxes:
         half = np.asarray(box["size"]) / 2
         delta = np.subtract(box["center"], origin)
-        with np.errstate(divide="ignore", invalid="ignore"):
-            a = (delta - half) / directions
-            b = (delta + half) / directions
-        enter = np.where(parallel, -np.inf, np.minimum(a, b)).max(axis=1)
-        leave = np.where(parallel, np.inf, np.maximum(a, b)).min(axis=1)
-        missed = np.any(parallel & (np.abs(delta) > half), axis=1)
+        enter, leave = -np.inf, np.inf
+        for axis in range(3):
+            low, high = delta[axis] - half[axis], delta[axis] + half[axis]
+            a, b = low * inverse[axis], high * inverse[axis]
+            outside = low > 0 or high < 0
+            start = np.where(parallel[axis], np.inf if outside else -np.inf, np.minimum(a, b))
+            stop = np.where(parallel[axis], -np.inf if outside else np.inf, np.maximum(a, b))
+            enter, leave = np.maximum(enter, start), np.minimum(leave, stop)
         hit = np.where(enter > 0, enter, leave)
-        valid = (leave >= enter) & (hit > 0) & ~missed
-        np.minimum(nearest, hit, where=valid, out=nearest)
+        np.minimum(nearest, hit, where=(leave >= enter) & (hit > 0), out=nearest)
     return nearest
 
 
@@ -52,7 +57,9 @@ def scan(pose, estimate, directions, boxes, mount, rng):
     keep = (distances <= mount["range_m"]) & np.isfinite(distances)
     ranges = distances[keep] + rng.normal(0, mount["noise_m"], keep.sum())
     estimated, center = camera_transform(estimate, transform)
-    return (center + (directions[keep] * ranges[:, None]) @ estimated.T).astype("<f4")
+    valid = (ranges > 0) & (ranges <= mount["range_m"])
+    local_hits = directions[keep][valid] * ranges[valid, None]
+    return (center + local_hits @ estimated.T).astype("<f4")
 
 
 def _signed(delta, half):
@@ -90,6 +97,40 @@ def _minimum(points, box, radius, times):
     return {"box": box["id"], "clearance_m": float(best - radius), "t": float(when)}
 
 
+def _tip_witness(box, hubs, times, forward, left, radius):
+    """Find points inside a box on the synthetic tip circle at actual FDM poses.
+
+    Positive evidence only. No phase, blade flex or contact dynamics are modelled.
+    """
+    from .factory.propeller import HEIGHT_M, TIP
+
+    begin, end = box.get("active_s", (0, math.inf))
+    centers = np.asarray(box["center"]) + (times[:, None] - begin) * box.get("velocity_m_s", [0, 0, 0])
+    half = np.asarray(box["size"]) / 2
+    origin = hubs + HEIGHT_M * np.cross(forward, left)
+    reach = math.hypot(TIP[0] * radius, TIP[2])
+    delta = origin - centers
+    active = (times >= begin) & (times < end) if "active_s" in box else np.ones(len(times), bool)
+    indices = np.flatnonzero(active & (_signed(delta, half) <= reach))
+    # Any point inside is a witness. Sampling cannot rule out contact between
+    # angles or poses. Bound the temporary tensor even on long stationary runs.
+    angle = np.deg2rad(np.arange(0, 360, 5))[:, None]
+    x, y = reach * np.cos(angle), reach * np.sin(angle)
+    count, best = 0, None
+    for start in range(0, len(indices), 1024):
+        sub = indices[start:start + 1024]
+        tip = x * forward[sub, None] + y * left[sub, None] + delta[sub, None]
+        signed = _signed(tip, half)
+        count += int(np.count_nonzero(signed.min(axis=1) < 0))
+        i, j = np.unravel_index(signed.argmin(), signed.shape)
+        if signed[i, j] < 0 and (not best or signed[i, j] < best["signed_m"]):
+            k = sub[i]
+            best = {"t": float(times[k]), "signed_m": float(signed[i, j]),
+                    "tip_enu_m": (tip[i, j] + centers[k]).tolist(),
+                    "center_enu_m": centers[k].tolist(), "radius_m": reach}
+    return dict(best, samples=count) if best else None
+
+
 def clearance(rows, boxes, model=None):
     """Sweep the tilted FCU and four rotor envelopes between actual truth samples."""
     if not rows or not boxes:
@@ -106,16 +147,45 @@ def clearance(rows, boxes, model=None):
     for x, y in ((1, 1), (1, -1), (-1, 1), (-1, -1)):
         hub = center + shape["hub_xy_m"] * (x * forward + y * left)
         parts.append((f"rotor {x},{y}", hub, shape["rotor_radius_m"]))
+    # Reject only boxes that cannot improve either minimum or touch any part.
+    bounds = {name: (track.min(axis=0), track.max(axis=0)) for name, track, _ in parts}
+    kinds = {}
+    center_gap = np.inf
     values = []
     for box in boxes:
-        active = np.ones(len(times), dtype=bool)
+        begin, end = box.get("active_s", (0, np.inf))
+        active = times
         if "active_s" in box:
-            begin, end = box["active_s"]
-            active = (times >= begin) & (times < end)
-        if active.any():
-            for part, track, radius in parts:
-                row = _minimum(track[active], box, radius, times[active])
-                values.append(dict(row, part=part, radius_m=radius))
+            if begin > times[-1] or end <= times[0]:
+                continue
+            # Retain contact even if the entire active interval lies between two poses.
+            start = max(begin, times[0])
+            stop = min(np.nextafter(end, -np.inf), times[-1])
+            active = np.unique(np.r_[start, times[(times > start) & (times < stop)], stop])
+        box_half = np.asarray(box["size"]) * 0.5
+        kind = box.get("kind", "obstacle")
+        for part, track, radius in parts:
+            original = track
+            if not box.get("velocity_m_s"):
+                lo, hi = bounds[part]
+                delta = np.maximum(lo - box["center"], box["center"] - hi) - box_half
+                # A lower bound on signed distance from any point on any chord.
+                lower = delta.max() - radius
+                limit = max(0, kinds.get(kind, np.inf), center_gap if part == "fcu" else -np.inf)
+                if lower > limit:
+                    continue
+            if active is not times:
+                track = np.column_stack([np.interp(active, times, axis) for axis in track.T])
+            if velocity := box.get("velocity_m_s"):
+                # Relative motion turns both moving paths into a single linear sweep.
+                track = track - (active[:, None] - begin) * np.asarray(velocity)
+            row = _minimum(track, box, radius, active)
+            if row["clearance_m"] <= 0 and part != "fcu":
+                row["tip_witness"] = _tip_witness(box, original, times, forward, left, radius)
+            values.append(dict(row, part=part, radius_m=radius))
+            kinds[kind] = min(kinds.get(kind, np.inf), row["clearance_m"])
+            if part == "fcu":
+                center_gap = min(center_gap, row["clearance_m"])
     if not values:
         return None
     nearest = min(values, key=lambda row: row["clearance_m"])
@@ -126,14 +196,15 @@ def clearance(rows, boxes, model=None):
         collision=nearest["clearance_m"] <= 0,
         samples=len(rows),
         envelope=shape,
+        by_kind_m=kinds,
         contacts=[v for v in values if v["clearance_m"] <= 0],
     )
 
 
-def planned_clearance(plans, boxes, interval=0.02):
+def planned_clearance(plans, boxes, interval=0.02, *, extrapolate=False):
     """Sample native map-frame cubics at <=20 ms, including both endpoints.
 
-    Compare each independent prediction against the objects visible when planned.
+    Compare against activated objects, optionally advancing them in offline replay.
     A replanned path is never spliced onto the end of a superseded trajectory.
     """
     nearest = None
@@ -150,12 +221,17 @@ def planned_clearance(plans, boxes, interval=0.02):
             coefficients = np.array([segment[k] for k in "xyz"])
             points = np.polynomial.polynomial.polyval(times, coefficients.T).T
             samples += len(points)
-            for box in boxes:
-                if "active_s" in box:
-                    start, stop = box["active_s"]
-                    if not start <= plan["t"] < stop:
-                        continue
-                distances = _signed(points - box["center"], np.asarray(box["size"]) / 2)
+            for box in boxes_at(boxes, plan["t"]):
+                relative = points - box["center"]
+                if extrapolate:
+                    ahead = elapsed + times
+                    if velocity := box.get("velocity_m_s"):
+                        relative -= ahead[:, None] * velocity
+                    if "active_s" in box:
+                        relative = relative[plan["t"] + ahead < box["active_s"][1]]
+                        if not len(relative):
+                            continue
+                distances = _signed(relative, np.asarray(box["size"]) / 2)
                 i = distances.argmin()
                 if nearest is None or distances[i] < nearest["center_m"]:
                     nearest = {
@@ -169,3 +245,61 @@ def planned_clearance(plans, boxes, interval=0.02):
     if nearest:
         nearest.update(samples=samples, max_interval_s=interval)
     return nearest
+
+
+def contact_bounds(rows, world, summary, assets):
+    """Independently test sphere alerts against the exported aircraft's local box.
+
+    Separation of enclosing boxes rules out mesh contact in this interpolation.
+    Overlap is inconclusive and never changes the primary safety verdict.
+    """
+    from .factory import airframe_sections, checked_asset
+    from .recording import sha256
+
+    try:
+        asset = checked_asset(world, "aircraft")
+        if sha256(asset) != assets.get(str(asset)):
+            return {"error": "机体资产与记录不一致"}
+        sections = list(airframe_sections(asset))
+    except (KeyError, ValueError, OSError) as exc:
+        return {"error": str(exc)}
+    t = np.asarray([r["t"] for r in rows])
+    p = np.asarray([r["pose"] for r in rows])
+    if len(t) < 2:
+        return {"error": "缺少相邻真值样本"}
+    sr, sp, sy = np.sin(p[:, 3:]).T
+    cr, cp, cy = np.cos(p[:, 3:]).T
+    forward = np.column_stack((cy*cp, sy*cp, -sp))
+    left = np.column_stack((cy*sp*sr - sy*cr, sy*sp*sr + cy*cr, cp*sr))
+    rotation = np.stack((forward, left, np.cross(forward, left)), axis=2)
+    # Linear translation and wrapped Euler interpolation between truth poses.
+    turns = np.abs(np.diff(np.unwrap(p[:, 3:], axis=0), axis=0)).sum(axis=1)
+    envelopes = []
+    for lo, hi in sections:
+        center = p[:, :3] + rotation @ ((lo + hi) / 2)
+        half = np.abs(rotation) @ ((hi - lo) / 2)
+        # At most half of the interval rotation from the nearer endpoint.
+        radius = np.linalg.norm(np.maximum(abs(lo), abs(hi)))
+        envelopes.append((center-half, center+half, radius * turns[:, None] / 2))
+    details = []
+    for box in world["boxes"]:
+        if not any(c["box"] == box["id"] for c in summary["contacts"]):
+            continue
+        start, stop = box.get("active_s", (0, math.inf))
+        active = (t[:-1] < stop) & (t[1:] >= start) if "active_s" in box else np.ones(len(t)-1, bool)
+        velocity = np.asarray(box.get("velocity_m_s", (0, 0, 0)))
+        offset = box["center"] + (t[:, None] - start) * velocity
+        # Linear translations stay inside their endpoints' componentwise hull.
+        gap = np.full(len(t)-1, np.inf)
+        for lower, upper, spin in envelopes:
+            low, high = lower - offset, upper - offset
+            below = np.minimum(low[:-1], low[1:])
+            above = np.maximum(high[:-1], high[1:])
+            separation = np.maximum(below, -above) - spin - np.asarray(box["size"]) / 2
+            gap = np.minimum(gap, separation.max(axis=1))
+        i = np.where(active, gap, np.inf).argmin()
+        if active[i]:
+            details.append({"box": box["id"], "t": float(t[i]), "lower_bound_m": float(gap[i]),
+                            "separated": bool(gap[i] > 0)})
+    return {"local_flu_m": np.asarray(sections).tolist(), "checks": details,
+            "max_step_s": float(np.diff(t).max())}

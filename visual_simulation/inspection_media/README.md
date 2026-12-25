@@ -7,26 +7,78 @@ m=visual_simulation/inspection_media
 d=visual_simulation/local/inspection
 env -u DISPLAY -u WAYLAND_DISPLAY .venv/bin/python -m visual_simulation batch "$m/short.yaml" --output "$d/short"
 env -u DISPLAY -u WAYLAND_DISPLAY .venv/bin/python -m visual_simulation batch "$m/batch.yaml" --output "$d/full"
+env -u DISPLAY -u WAYLAND_DISPLAY .venv/bin/python -m visual_simulation batch "$m/recovery.yaml" --output "$d/recovery"
+env -u DISPLAY -u WAYLAND_DISPLAY .venv/bin/python -m visual_simulation batch "$m/failed-video.yaml" --output "$d/failed-video"
+env -u DISPLAY -u WAYLAND_DISPLAY .venv/bin/python -m visual_simulation batch "$m/resident.yaml" --output "$d/resident"
 env -u DISPLAY -u WAYLAND_DISPLAY .venv/bin/python -m visual_simulation batch "$m/faults.yaml" --output "$d/faults"
 env -u DISPLAY -u WAYLAND_DISPLAY .venv/bin/python -m visual_simulation batch "$m/search.yaml" --output "$d/search"
 .venv/bin/python -m visual_simulation.inspection_media "$d/short/first-two" "$d/full"/round-{one,two}
-.venv/bin/python -m visual_simulation.inspection_media --expected 0D "$d/faults"/{hidden-tag,odin-interrupted,downcam-disconnected,hover-takeover,undeliverable-photo,reject-after-takeoff}
+.venv/bin/python -m visual_simulation.inspection_media "$d/recovery/recovery" "$d/resident/resident"
+.venv/bin/python -m visual_simulation.inspection_media --expected 0D "$d/faults"/{preflight-unavailable,hidden-tag,odin-interrupted,downcam-disconnected,hover-takeover,undeliverable-photo,reject-after-takeoff}
 .venv/bin/python -m visual_simulation.inspection_media --require-search "$d/search/capture-before-search"
 ```
 
-- `inspection: true` 要求 `mode: sitl`、`correction: multi`。先验证单独的[两点档案](profiles/short.yaml)。[十点计划](batch.yaml)按原始业务点号套用 [fuyang 适配](../../config/ground/route_profiles/round2.yaml)，每轮独立启动 SITL、WebSocket、编码和媒体库。两轮间允许复用飞控票据数字，03 UUID 和存储目录必须不同。此计划未测同一套常驻飞控连续两轮。
-- [异常计划](faults.yaml)先在飞前关闭隔离校准服务，核实无解锁、无曝光与单一 0D，再依次遮挡首码、中断 Odin、切断下视和发出悬停接管。首点由机载端到点时触发一次照片，组合结果应为单一 0D。交付故障给第二点超长照片编号，验证生产媒体库在文件名超长时拒绝入库，航点和降落已完成时也应发 0D。第六例保留物理码和 02，仅在校准表保留 Tag 0。验证起飞后机载端以第 2 点使用未知 Tag 2 拒绝航线，零张照片且最终落地。未到点的预检错误也可生成 0D，须根据 `batch.json` 的原因、采样、融合和照片证据区分。查看 `media/summary.json` 的 landed 可知正常任务是否确认落地，最终保护或清理后是否落地查 `metrics.json` 的 landed。
+- `inspection: true` 要求 `mode: sitl`、`correction: multi`。先验证单独的[两点档案](profiles/short.yaml)。[十点计划](batch.yaml)按原始业务点号套用 [fuyang 适配](../../config/ground/route_profiles/round2.yaml)，每轮独立启动 SITL、WebSocket、编码和媒体库。两轮间允许复用飞控票据数字，03 UUID 和存储目录必须不同。常驻飞控另用下方计划。
+- [异常计划](faults.yaml)先在飞前关闭隔离校准服务，核实无解锁、无曝光与单一 0D，再依次遮挡首码、中断 Odin、切断下视和发出悬停接管。首点由机载端到点时触发一次照片，组合结果应为单一 0D。交付故障给第二点超长照片编号，验证生产媒体库在文件名超长时拒绝入库，航点和降落已完成时也应发 0D。最后一例保留物理码和 02，仅在校准表保留 Tag 0。验证起飞后机载端以第 2 点使用未知 Tag 2 拒绝航线，零张照片且最终落地。未到点的预检错误也可生成 0D，须根据 `batch.json` 的原因、采样、融合和照片证据区分。查看 `media/summary.json` 的 landed 可知正常任务是否确认落地，最终保护或清理后是否落地查 `metrics.json` 的 landed。
 - [组合寻码](search.yaml)保留前两点和目标位置，第二枚物理码和配置表均沿 +X 移动 0.50 m。机载第一次到达即触发拍照，之后移动寻码、停车复核均不能触发重拍。复核工具加 `--require-search` 检查共享下视、搜索移动、停车复核、拍照时序和每个原始编号的独立归属。
 - [复核工具](__main__.py)只读记录，按曝光时间连接动力学真值。它检查 02/03 与照片、抓拍票据、曝光帧、文件摘要及录像逐帧 PTS，报告采集频率、耗时、终态原因和最后的飞控状态。拍摄误差取曝光时 FCU 位置至航点的三维距离。`request_to_09_ms` 从收到机载抓拍请求计到本机对端收到 09。预计终态不符或证据缺失时退出码非零。预期失败另用批次核对具体原因。出现 `dropped` 时，交付可解码但缺段的影片并告警，帧率未达标。
+
+## 同一飞控多轮起降
+
+[常驻十点计划](resident.yaml)在同一 SITL、MAVROS、机载控制、地面控制器、校准服务、Odin 会话和本机上位机进程内飞两轮。每轮重新订阅专用服务、收取新 02/03，使用新票据、媒体库、编码器和输出目录。整段真值、下视和控制记录沿同一条时间轴连续采样。云台录像每轮从 PTS 零开始，[工作台](../workbench/gimbal.py)按曝光时刻切换文件，轮间无曝光处留空。
+
+给 `experiment` 设置 `inspection_rounds` 列表可指定顺序。默认空列表保留单轮行为。[恢复计划](recovery.yaml)连续执行下列后三种场景，第二轮明确失败，第三轮另发新指令。批次按计划核对 `["08", "0D", "08"]`。传输故障不能用同轮的 08 代替，任一意外飞行错误会中止后续架次。
+
+| 场景 | 真实执行与验收 |
+| --- | --- |
+| `normal` | 逐点交付照片并核对成品录像 |
+| `reconnect` | 07 后持久化终态并关闭 WebSocket，从该轮待发记录重连补发一次 08，确认 03 没有重复执行 |
+| `failed_photo` | 仅截短隔离收件箱中的最后一张照片，保留原长度和摘要，生产入库校验应拒绝，已送达照片保持有效 |
+| `failed_video` | 编码器正常收尾并逐帧核对原件，仅向接收副本写入前 32 字节，实测解码失败后禁止发布录像，保留已交付的照片 |
+| `late_photo` | 末图原片先入库，等成品录像回报 08 后再校正并交付末图，只补发所属 03 的 09 |
+
+[复飞检查](rounds.py)要求上轮已可靠落地停桨，飞控端点、控制权、Odin 身份、最终样本和修订号均可确认。通过隔离服务按实例和修订号清空校准滑窗并读回，保留有效的 extnav 修正。再次起飞前重复飞前门控。查看 `preflights`、`inspection_reset` 事件、`manifest.inspections` 和各轮 `media/round-NN/`。聚合的 `inspection.terminal` 是末轮终态，`inspection.terminals` 是完整序列。
+
+离线接口 `verify(folder, expected, require_search=False)` 接受记录目录 Path 和预期末轮终态。多轮按计划分别核验身份、时序、媒体与落地，返回全轮 `command_ids`、末轮 `command_id`、逐轮 `inspections` 和最低实测 `effective_hz`。单轮保留原有结果字段。
 
 ## 数据边界
 
 [Inspection](__init__.py)只在网络、IPC、进程空间隔离且 ROS 域 231、LOCALHOST 校验通过后运行。它监听机载视频控制、抓拍和任务状态。仅原实验驱动提交航点。媒体子进程通过独立队列接收曝光和任务事件，没有 ROS 控制权。任务预检查验 WebSocket 两端的回环地址、端口和本轮子进程 PID。禁用代理和外部传输。观察端查看 `media/public` 下的文件，路径按该目录为虚拟下载根解析。无 FTP、远程上传、RTSP 或现场地址。
 
-- [peer.py](peer.py)在本轮专用回环端口完成订阅和真实 WebSocket 收发。复用地面站解析器与适配器，校验主题、编号、UUID、类型及内容。修改模拟业务输入时，在场景航点填写 `index` 和可选 `photo_no`。编号默认值取 index，文件名对 photoNo 独立转义。模拟上位机只允许本轮 02 和 03，连接断开后允许同端点重连补发一次，不重复执行。此入口没有接入现场端点，也不恢复旧进程的待发终态。
-- [gimbal.py](gimbal.py)按 SITL 时间以 30 Hz 生成 1920×1080 相机。使用场景中轴对齐盒体、朝 −Y 的实体标牌和 `world.cameras.gimbal` 外参及水平视场角，独立于下视。曝光只取实际物理样本。目标可见表示标牌中心在图像内且未被前景挡住。当前为固定朝向、无畸变、简化表面遮挡的合成镜头，未标定实机光学、运动模糊或云台响应。沿用协议对 cameraAngle 的处理。
-- [storage.py](storage.py)将同一曝光的 MJPEG 包用于抓拍和录像输入。生产 [CPU 中继](../../video_service/relay_cpu.py)从管道编码 H.264。照片走 [MediaStore](../../video_service/media_store.py) 原片哈希核验、入库和校正。处理结果必须可读才交给[状态投影器](../../ground_station_core/upstream/status_projector.py)。未加载样片插件。[worker.py](worker.py)在完成航点、可靠降落、实际照片回执和录像逐帧验证后送出 08，失败走 0D。本批按即时照片处理，未覆盖 FTP 延迟照片、机载补传和超时后重建。
+- [peer.py](peer.py)在本次仿真专用回环端口完成订阅和真实 WebSocket 收发。复用地面站解析器与适配器，校验主题、编号、UUID、类型及内容。修改模拟业务输入时，在场景航点填写 `index` 和可选 `photo_no`。编号默认值取 index，文件名对 photoNo 独立转义。模拟上位机只允许本轮 02 和 03，连接断开后允许同端点重连补发一次，不重复执行。此入口没有接入现场端点，也不恢复旧进程的待发终态。
+- [gimbal.py](gimbal.py)按 SITL 时间以 `gimbal_fps`（默认 30 Hz，也可选 60 Hz）生成 1920×1080 相机。按曝光时刻解析场景内运动与显隐的轴对齐盒体，使用朝 −Y 的实体标牌和 `world.cameras.gimbal` 外参及水平视场角，独立于下视。曝光只取实际物理样本。目标可见表示标牌中心在图像内且未被前景挡住。当前为固定朝向、无畸变、简化表面遮挡的合成镜头，未标定实机光学、运动模糊或云台响应。沿用协议对 cameraAngle 的处理。
+- [storage.py](storage.py)将同一曝光的 MJPEG 包用于抓拍和录像输入。生产 [CPU 中继](../../video_service/relay_cpu.py)从管道编码 H.264。照片走 [MediaStore](../../video_service/media_store.py) 原片哈希核验、入库和校正。处理结果必须可读才交给[状态投影器](../../ground_station_core/upstream/status_projector.py)。未加载样片插件。[worker.py](worker.py)在完成航点、可靠降落、实际照片回执和录像逐帧验证后送出 08，失败走 0D。迟到照片仅延迟本机校正和回报，未覆盖现场 FTP、机载补传和超时后重建。
+
+[生产通信服务](../../ground_station_core/upstream/service.py)的 07/09 待发队列在内存中，08/0D 另存待发清单，同 URL 和编号才能恢复。仿真端没有读取生产清单的权限入口，只在存活的本机服务内读取本轮未送达的终态。原始收包日志保留所有重复，复核对 07、08、09、0D 仅合并全部字段和时间戳都相同的传输重试。两条内容不同的终态会导致复核失败。连接边界不保证网络恰好一次，仿真未验证重启或断电恢复。
 
 ## 证据目录
 
 每轮 `media/` 独立保存 `route.json`、`profile/`、`wire.jsonl`、`terminal.json` 和 `summary.json`。消息按接收端记时。终态先落盘，收到本机对端的观测后标记 delivered，协议没有业务 ACK。`gimbal.jsonl` 保存帧号、真实位姿、FDM 源秒、采样与到达纳秒、编码完成时刻、视频 PTS 和入镜目标。`inventory.json` 把成品与原图、03、飞行票据、抓拍事件和曝光关联。原片在 `internal/`，成品在 `public/`，另保留 `projector.log`、`relay.log` 等诊断文件。
+
+旧单轮记录仍按原位置加载。早期 `status` 未存 `on_ground` 时复核保留空值，成功任务仍须有解除武装和可靠降落回执。新常驻记录必须逐轮看到落地标志和停桨。没有逐帧管道日志的旧版只报告合并的 JPEG 与写入耗时。
+
+## 编码积压和耗时
+
+按[旧版双相机第一轮](../integration-results.md)录像起点对齐 30 Hz 时隙，135 个缺失时隙均能找到 FDM 样本。47.03～52.10、64.10～65.13、81.67～89.07 秒分别缺 39、7、89 帧。最后一段及前 2 秒、后 1 秒内，渲染中位数 9.29 ms，JPEG 加写入中位数 35.37 ms，两者合计均值 47.26 ms。旧日志不能进一步区分编码与管道阻塞。
+
+[独立写线程](pipe.py)接收有界 JPEG 队列，保留曝光顺序和原始 PTS。压缩包保留 150 帧空间，覆盖历史单段缺失 89 帧及旧队列 30 帧余量。写端持续阻塞时仍可能达到上限。飞控采样路径只投递位姿，曝光排队达到 30 帧时保留抓拍机会并对缺帧计数。不会补帧或重写时间轴。
+
+- `gimbal.jsonl` 记录曝光与调度时间、待处理队列深度、生成耗时、JPEG 耗时和字节数、写队列深度与投递耗时。
+- `pipe.jsonl` 按帧号及 PTS 记录等待、写管道耗时、完成纳秒和当时可见的 MP4 文件长度。编码器内部有缓冲，此长度不能证明对应帧已经落盘。
+- 各轮 `summary.json` 分列 `source_drops` 与 `overload`，记录队列峰值、照片入库及处理、录像排空及 fsync、解码、入库和就绪时间。可播放缺段明示告警。按源时钟统计的有效帧率应另与 `dropped`、实时倍率及交付延迟对照。
+
+## 常驻、故障与独立成像验收
+
+[resident.yaml](resident.yaml) 在一个案例内执行两次十点巡检。[recovery.yaml](recovery.yaml) 在同一会话内先断线补发，再截断最后一张入库照片，第三次推迟最终 09 到 08 之后。[rounds.py](rounds.py) 要求上一轮接地停桨、原飞控与服务端点仍在、修正最终样本及 Odin 会话匹配。只清空采样窗口，保留已经生效的定位修正。每轮重新下达 02、03，生成独立 UUID，校验航点任务票据单调增加并按 `media/round-NN/` 保存媒体、回执与航线。目录中的照片编号可以跨轮重复。对所有轮次核查 `terminals`，只读最后一次终态会遗漏中间的失败。
+
+```bash
+v=visual_simulation
+d="$v/local/resident-$(date +%s)"
+.venv/bin/python -m visual_simulation batch "$v/inspection_media/resident.yaml" --output "$d"
+.venv/bin/python -m visual_simulation.inspection_media "$d/resident"
+.venv/bin/python -m visual_simulation workbench --record "$d/resident"
+```
+
+业务照片只携带曝光秒数与帧号。回放按所属轮次、票据和曝光关联相机元数据。目标中心是否被挡只参与独立评价，不能改变抓拍或业务回执。复核先验证文件、解码尺寸、时间戳与身份，再判定目标入镜。可用 `.venv/bin/python -m visual_simulation.campaign occlusion` 生成反例计划，执行方式见[批次说明](../phase2-results.md)。该例要求正常交付，但视觉上应被判为未通过。[录像接收故障](failed-video.yaml)保留发送端原件 `processing.mp4` 与接收端残片 `received.mp4`。复核时要求前者可逐帧解码且摘要、尺寸和 PTS 均正确，后者能复现解码错误且未发布录像。该例验证本机模拟接收链路的拒收和续轮。未验证生产端跨进程恢复、录像重建或真实上位机互通。
+
+[mixed.yaml](mixed.yaml) 在 02 中只发送两个原始点。第一点由 [mixed 适配](profiles/mixed.yaml) 改为普通点，之后插入 Tag 0 纯校准点，末点兼有巡检、校准与寻码。场景中 `inserted: true` 描述预期插入后的执行副本，不进入 02。适配由生产 `adapt_route` 执行。复核要求三航点、两次融合、一张照片，并用时间线核实抓拍早于实际搜索移动。

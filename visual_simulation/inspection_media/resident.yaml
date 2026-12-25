@@ -1,0 +1,22 @@
+# A single FCU, controller, Odin session and local WebSocket server over both ten-point tasks.
+defaults: {mode: sitl, scene: fuyang, camera: refresh, seed: 42}
+cases:
+  - name: resident
+    experiment: {inspection: true, correction: multi, video: {fps: 30}, inspection_rounds: [normal, normal]}
+    check:
+      rounds: 2
+      downcam_drops: 0
+      media_drops: 0
+      terminals: ["08", "08"]
+      photos: 20
+      landed: true
+      instances: 1
+      sessions: 1
+      waypoints: 20
+      jobs: 6
+      seen: [0, 2, 4]
+      applied: 6
+      matched: 6
+      fused: 6
+      released: 6
+      windows: [[0], [0, 2], [0, 2, 4], [0], [0, 2], [0, 2, 4]]

@@ -8,7 +8,7 @@
 ```
 
 - 自由视角左键旋转，右键平移，滚轮缩放，双击复位。侧视和自由的「剖面」只隐藏近侧简化货架和墙体。俯视保留完整几何。右侧 OpenCV 下视仍使用记录的镜头效果，三维「下视」「云台」是独立针孔预览。
-- 二维地图可拖动碰撞体、巡检目标和 Tag，表格编辑中心及尺寸。独立 GLB、碰撞几何和目标不会互相跟随。带 `configured_tags` 的场景单独维护算法表。V5 会话内禁用工作台编辑和实验启动，选点和预览偏差只改变观察端，冻结期间飞行继续。
+- 二维地图可拖动碰撞体、巡检目标和 Tag，表格编辑中心及尺寸。独立 GLB、碰撞几何和目标不会互相跟随。工作台首次改动实物 Tag 时保留编辑前的校准表，旧场景也如此。若要同步，切至「校准表」点「按实物更新」。V5 会话内禁用工作台编辑和实验启动，选点和预览偏差只改变观察端，冻结期间飞行继续。
 - 带 `media/inventory.json` 的巡检回放中，右下的「A · 云台」显示本轮成品。选照片将 A 的主光标定位至该帧曝光时刻，联动下视、轨迹和曲线。切回「跟随录像」或拖动时间轴按 `media/gimbal.jsonl` 的曝光时刻取上一帧，再用精确 PTS 匹配 MP4。下视与云台各自显示帧号及采样时间，间隔过大、帧丢失、文件摘要不符或跨轮票据不匹配时保留缺口与告警。详情显示点号、03、任务票据、曝光和位姿。比较两轮时云台固定为 A。
 - [三维适配](render3d.py)使用 ENU 米到 Qt 厘米的变换 `(x,z,-y)×100`。下视物理外参来自 `scene_camera`，光学右下前转为 Qt 右上后，非对称视锥按 K 与像素中心计算。绿、橙线分别标出下视和云台的 1 m 深截面。机体示意色块不参与净空计算。可选 `world.asset` 是 Y 向上、米制的本地 GLB，`world.origin` 是其原点在 ENU 中的位置。缺失或加载失败显示简化几何。GLB 成功加载时替代简化建筑。Qt Quick 3D 不可用时保留二维。
 - [工作台](workbench/window.py)只将记录或草稿传给 [World.qml](workbench/World.qml)。回放按 A 的姿态流更新，EKF、raw、extnav 和参考使用图例色彩，详细轨迹和误差放大留在二维。三维针孔预览不参与生产检测或媒体交付。原片和录像按[云台回放](workbench/gimbal.py)读取。
@@ -65,4 +65,40 @@ CPU 为进程 CPU 时间/墙钟，一核 100%。RSS 为进程累计峰值。GPU 
 
 ## 选型
 
-桌面三维观察可继续采用 Qt Quick 3D。关闭显示环境变量后，Qt offscreen 没有 RHI 设备，三路返回指定尺寸的纯色帧，移动前后变化量均为零。此配置的无显示三维未通过。无显示批处理继续使用 OpenCV 下视和独立合成云台。另测 `env -u DISPLAY -u WAYLAND_DISPLAY eglinfo -B`，surfaceless EGL 可识别 RTX 3080。可以进一步评估受控 EGL 或 OGRE 2，但尚无该路径的双相机读回、时序和精度证据。
+桌面三维观察可继续采用 Qt Quick 3D。关闭显示环境变量后，Qt offscreen 没有 RHI 设备，三路返回指定尺寸的纯色帧，移动前后变化量均为零。此配置的无显示三维未通过。无显示批处理可用默认 OpenCV 下视和独立合成云台，或采用以下经过单独验收的 EGL 路径。
+
+## 工厂三维与无显示 EGL
+
+[建模和布局](factory/README.md)说明桌面交互、视锥、包络、观察层隐藏与 GLB 生成。三种画面来源须分开使用。
+
+- Blender 仅离线建模和输出 Cycles 预览。工作台以 Qt Quick 3D 显示 GLB、照明、环境光遮蔽和观察标注。工作台的二维预览使用几何投影。
+- [EGL 相机](egl/__init__.py)在隔离进程内向当前线程持有的本地 pbuffer 绘制 GLB 三角形、图集、地坪、标记、巡检小牌和移动盒体。[设备模块](egl/device.cpp)以深度缓冲决定遮挡，模板缓冲检查实际最前方的牌面，读回 BGR。没有 Qt 的观察标注、机体、实时环境光遮蔽和完整 PBR 光照。下视与云台的位姿都来自对应曝光时刻的真值，生产算法只接收传感器数据。碰撞和简化射线仍用保守盒。
+- EGL 模式需要工厂资产、已校正的针孔镜头和零残差。工作台的「实验设置」勾选 EGL 可选此组合。默认 OpenCV 路径保留镜头畸变、标定误差等实验，独立于 GPU。显式指定 EGL 后若能力缺失会中止该例，避免混用两种成像结果。
+
+按[可选依赖](README.md#按需安装)准备头文件、编译器及 EGL 驱动。只需在开发机单独构建该模块，产物放在忽略的 `visual_simulation/local/egl`，不进入 ROS overlay。
+
+```bash
+bash visual_simulation/egl/build.sh
+d=visual_simulation/local/bench-$(date +%s)
+env -u DISPLAY -u WAYLAND_DISPLAY .venv/bin/python -m visual_simulation.egl --scene factory --count 360 --output "$d/egl"
+for scale in 1 2; do
+    QT_ENABLE_HIGHDPI_SCALING=0 QT_SCALE_FACTOR=$scale .venv/bin/python -m visual_simulation.render_bench --scene factory --frames 60 --output "$d/qt-$scale"
+done
+env -u DISPLAY -u WAYLAND_DISPLAY .venv/bin/python -m visual_simulation.render_bench --scene factory --frames 15 --output "$d/check-qt-offscreen"
+```
+
+最后一条用于单独排查 Qt 纯色帧，本机返回失败。EGL 验收检查实际设备、两路尺寸、动态范围、移动后像素变化和三个姿态的 AprilTag ID 与角点对应。读回计时含同步等待。成对吞吐包含两次独立 JPEG 编码，不含飞行。完整飞行和时延分布另见[本轮验收](phase2-results.md)。
+
+### 固定姿态的遮挡、射线和配准对照
+
+```bash
+d=visual_simulation/local/alignment-$(date +%s)
+for scene in factory strawberry_jiande strawberry_fuyang; do
+    env -u DISPLAY -u WAYLAND_DISPLAY .venv/bin/python -m visual_simulation.egl \
+        --scene "$scene" --count 3 --alignment --output "$d/$scene"
+done
+```
+
+布局变更后传入导出的 YAML 路径。每次会写入 `bench.json`、原始相机画面、24 cm 挡板对照 `alignment-1..3.png` 和较窄挡板 `partial-1..3.png`。这三对短采样只用于核对几何。两个挡板独立沿 X 平移，首个时刻位于视线侧边，第二个时刻穿过镜头至首块目标牌中心的射线，第三个时刻移除。要求深度测试读到的目标 ID 依次为可见、遮挡、可见，核对实际像素变化和移除后射线恢复。近距离全遮挡可能恰好为单色，单色帧不用于证明渲染可用。局部遮挡必须仍有画面内容。
+
+同姿态将一束验证射线的原点放到云台光心，独立计算挡板迎光面的交点，再将定位估计沿 X 偏移 +0.12 m。点云配准应随之平移，视觉几何和机体净空不动。此处使用专用探针，正常规划仍使用 `world.lidar` 的安装和视场。包围盒射线覆盖结构和叶丛，巡检印刷品不参与测距。目标牌中心可见性由实际渲染的图元和深度决定。

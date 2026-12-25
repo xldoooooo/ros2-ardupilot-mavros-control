@@ -96,6 +96,9 @@ class Recorder:
         model = scene.get("world", {}).get("asset")
         if model and Path(model).is_file():
             sources.add(model)
+            aircraft = Path(model).with_name("aircraft.glb")
+            if scene["world"].get("model") == "factory" and aircraft.is_file():
+                sources.add(str(aircraft))
         versions = {str(p): sha256(p) for p in sorted(sources)}
         save_scene(scene, self.path / "scene.yaml")
         # Snapshot file paths are portable. Input textures are referenced by hash.

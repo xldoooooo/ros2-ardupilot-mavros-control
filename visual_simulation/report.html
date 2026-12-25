@@ -1,0 +1,298 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>巡检飞行 · 隔离仿真验证</title>
+<style>
+:root{--navy:#112d3c;--ink:#173141;--teal:#13755f;--muted:#55707e;--rule:#d4e1e4;--red:#a13129;--paper:#f2f6f6}
+*{box-sizing:border-box}
+body{margin:0;color:var(--ink);background:var(--paper);font:15px/1.62 system-ui,"Noto Sans CJK SC",sans-serif;font-variant-numeric:tabular-nums}
+main,.wrap{width:min(1420px,96vw);margin:auto}
+header{background:var(--navy);color:#fff;padding:32px 0 25px}
+h1{font-size:clamp(25px,3.4vw,43px);letter-spacing:.035em;margin:5px 0}
+h2{font-size:23px;line-height:1.4;margin:0 0 14px}
+h3{margin:17px 0 8px;font-size:17px}
+p{margin:.4em 0 1em}
+small,.note{font-size:13px;color:var(--muted)}
+header .meta{color:#8cdbc7;letter-spacing:2px;font-weight:600}
+header p{margin:0;color:#d1e4ed}
+nav{position:sticky;top:0;z-index:2;border-bottom:1px solid var(--rule);background:white}
+nav .wrap{display:flex;gap:26px;overflow:auto;white-space:nowrap}
+nav a{display:block;text-decoration:none;padding:11px 0;color:var(--ink);font-weight:600}
+section{margin:18px 0;padding:22px 24px;background:#fff;border:1px solid var(--rule);border-radius:10px;scroll-margin-top:62px}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(136px,1fr));gap:10px;margin:18px 0}
+.stat{background:#fff;border:1px solid var(--rule);border-top:3px solid var(--teal);padding:16px;border-radius:8px}
+.stat b{font-size:28px;display:block;line-height:1.4}
+.ok{color:#006448;background:#daf1e7}.expected{background:#e3edfb;color:#244c8e}.fail{background:#ffe4df;color:var(--red)}.none{background:#f2ebcf;color:#6f5400}
+.badge{display:inline-block;font-size:12px;padding:3px 7px;border-radius:5px;font-weight:600;white-space:nowrap}
+.scroll{overflow:auto;max-height:560px}
+table{width:100%;border-collapse:separate;border-spacing:0;text-align:left;font-size:13px}
+th,td{padding:9px 11px;border-bottom:1px solid #e7edef;vertical-align:top}
+th{position:sticky;top:0;z-index:1;white-space:nowrap;background:#e9f0f2;color:#395563}
+td{white-space:nowrap}
+td.wraptext{white-space:normal;min-width:240px;overflow-wrap:anywhere}
+tr.selected td{background:#e5f3ef}
+tr[data-index]{cursor:pointer}
+tr[data-index]:hover td{background:#f1f7f8}
+a{color:#006681;text-underline-offset:3px}
+button,select,input{background:#fff;border:1px solid #aac2ca;border-radius:6px;padding:7px 11px;font:inherit;color:var(--ink);max-width:100%}
+button{cursor:pointer;font-weight:600}
+button:hover{background:#eff6f9}
+.controls{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-bottom:14px}
+.grid{display:grid;gap:18px;grid-template-columns:repeat(auto-fit,minmax(min(460px,100%),1fr))}
+.grid>div{min-width:0}
+svg{width:100%;display:block;background:#fafcfd;border:1px solid #e5edf0;border-radius:7px}
+svg text{font:12px system-ui;fill:#50646e}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:380px;overflow:auto;background:#f3f7f8;border-radius:6px;padding:14px;font-size:13px}
+details{margin:12px 0}
+summary{cursor:pointer;color:#235466;font-weight:600}
+video{width:100%;max-height:430px;background:#102d3c;border-radius:7px}
+.gallery{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(305px,100%),1fr));gap:16px}
+figure{margin:0}
+figure img{aspect-ratio:16/10;width:100%;object-fit:contain;display:block;background:#edf2f3;border-radius:5px}
+figcaption{font-size:13px;padding-top:5px}
+.key{display:inline-block;width:11px;height:11px;border-radius:3px}
+.heat td{text-align:center}
+@media(max-width:680px){section{padding:14px 11px}.stat{padding:10px}nav .wrap{gap:18px}}
+@media print{nav,.controls{display:none}section{break-inside:avoid}.scroll{max-height:none;overflow:visible}main,.wrap{width:100%}}
+</style>
+<header><div class="wrap"><div class="meta">SITL　 /　 LOCALHOST　 /　 ENU</div>
+<h1>巡检飞行仿真验证</h1><p>动力学、双路成像、生产视觉与巡检交付的本机隔离实验。记录只用于研发验证。</p></div></header>
+<nav><div class="wrap"><a href="#summary">结论</a><a href="#table">批次</a><a href="#detail">单例与回放</a><a href="#speed">性能</a><a href="#bounds">边界实验</a><a href="#model">模型与联动</a><a href="#gallery">现场参考建模</a></div></nav>
+<main>
+<div class="stats" id="counts"></div>
+<section id="summary"><h2>验收口径</h2><div id="notes"></div>
+<p class="note">成功率按已选批次的实际任务回执统计，场景含主动故障注入。协议成功、完整落地、图像入镜和交付帧率分别核对。预期保护表示命中计划规定的失败原因和证据。自主 LAND 还要求飞行中进入 LAND、最终确认接地停桨且未观察到降落命令。旧批次按原门槛保留，另列实际缺帧。结果缺失记为 —。</p></section>
+<section id="table"><h2>批次结果</h2>
+<div class="controls"><input id="filter" type="search" aria-label="搜索案例" placeholder="搜索场景、案例或错误"><select id="select" aria-label="按结论筛选"></select><span id="match" class="note"></span></div>
+<div id="cases"></div></section>
+<section id="detail"><h2>单例与回放</h2><div class="controls"><select id="jump" aria-label="选择案例"></select><a id="files">记录目录</a><a id="metrics">原始指标</a><a id="manifest">运行清单</a></div><div id="evidence"></div></section>
+<section id="speed"><h2>双路性能与控制周期</h2>
+<p class="note">按原始时轴统计。成对数字表示 P95 / 最大值，耗时单位 ms。多轮云台取最低有效频率。控制周期来自机载 dt_s，诊断间隔来自相邻 TrackingSample，停桨跨轮间隔单列。诊断跳号不等于飞控漏控。</p>
+<p class="note">下视 Hz 统计虚拟相机产生的有效帧。订阅列只计当时存在 ROS 订阅者或进入共享源的帧，正式检测、采纳数另看校准与巡线。云台按曝光时轴和实际交付帧统计。旧数据的编码时刻可能包含管道写入。</p>
+<div id="performance"></div><h3>云台逐轮交付</h3><div id="gimbal"></div>
+<h3>资源与写盘</h3><p class="note">1 Hz 采样。CPU 100% 代表单核，进程树 RSS 含重复共享页，GPU 和显存是整卡读数。写盘按进程计数器差分，缓冲写入会影响归属时刻。</p><div id="resources"></div>
+<h3>独立渲染检查</h3><div id="renders"></div></section>
+<section id="bounds"><h2>漂移、寻码与校准</h2><div id="matrix"></div><div id="safety"></div></section>
+<section id="model"><h2>联动与实测对照</h2><div id="extra"></div></section>
+<section id="gallery"><h2>合成场景与观测画面</h2><div class="gallery" id="pictures"></div></section>
+</main>
+<script id="records" type="application/json">__DATA__</script>
+<script>
+"use strict";
+const D=JSON.parse(document.getElementById("records").textContent), rows=D.cases
+const by=id=>document.getElementById(id)
+const e=v=>String(v??"—").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))
+const n=(v,d=2)=>Number.isFinite(v)?v.toFixed(d):"—"
+const percent=(a,b)=>b?n(100*a/b,1)+"%":"—"
+const mm=x=>x==null?"—":n(x*1000,1)
+const pair=o=>o?n(o.p95)+" / "+n(o.max):"—"
+const link=(url,text)=>'<a href="'+e(url)+'">'+e(text)+'</a>'
+const json=(title,obj)=>'<details><summary>'+e(title)+'</summary><pre>'+e(JSON.stringify(obj,null,2))+'</pre></details>'
+const col=(v,style="")=>'<td class="'+style+'">'+v+'</td>'
+const tr=(fields,attr="")=>'<tr '+attr+'>'+fields.map(a=>Array.isArray(a)?col(...a):col(a)).join("")+'</tr>'
+function table(headers,body,style=""){
+  if(!body.length)return '<p class="note">此项暂无记录</p>'
+  return '<div class="scroll"><table class="'+style+'"><thead><tr>'+headers.map(x=>'<th>'+e(x)+'</th>').join("")+'</tr></thead><tbody>'+body.join("")+'</tbody></table></div>'
+}
+const verdicts={completed:["通过","ok"],expected_failure:["预期保护","expected"],unmet:["未通过","fail"],incomplete:["缺证","none"]}
+const badge=k=>'<span class="badge '+verdicts[k][1]+'">'+verdicts[k][0]+'</span>'
+const label=r=>r.group+" / "+r.name
+const detailLink=r=>'<a href="#detail" data-go="'+rows.indexOf(r)+'">'+e(label(r))+'</a>'
+const count=k=>rows.filter(r=>r.verdict===k).length
+const media=rows.flatMap(r=>r.media||[])
+const accepted=media.filter(r=>r.terminal==="08").length
+const finished=rows.filter(r=>r.mode==="sitl"&&r.status==="complete"&&r.landed).length
+const stats=[["独立案例",rows.length],["完成并通过",count("completed")],["预期保护",count("expected_failure")],["未通过",count("unmet")],["证据不全",count("incomplete")],["SITL 完成且落地",percent(finished,rows.filter(r=>r.mode==="sitl").length)],["巡检 08 / 全轮",accepted+" / "+media.length],["巡检业务成功率",percent(accepted,media.length)]]
+by("counts").innerHTML=stats.map(([title,v])=>'<div class="stat"><small>'+title+'</small><b>'+v+'</b></div>').join("")
+const notes=D.extra.insights?.data||[]
+by("notes").innerHTML=notes.map(s=>'<h3>'+e(s.title)+'</h3><p>'+e(s.text)+'</p>').join("")
+by("select").innerHTML='<option value="">全部结论</option>'+Object.entries(verdicts).map(([k,v])=>'<option value="'+k+'">'+v[0]+'</option>').join("")
+by("jump").innerHTML=rows.map((r,i)=>'<option value="'+i+'">'+e(label(r))+'</option>').join("")
+function issue(r){
+  const keys=Object.keys(r.unmet||{}).map(k=>k+" 预期 "+JSON.stringify(r.unmet[k])+"，得到 "+JSON.stringify(r.evidence?.[k]))
+  return [r.error,...r.missing,...keys].filter(Boolean).join(" · ")
+}
+function list(){
+  const q=by("filter").value.trim().toLowerCase(), value=by("select").value
+  const items=rows.filter(r=>(!value||r.verdict===value)&&[r.scene,label(r),issue(r)].join(" ").toLowerCase().includes(q))
+  by("match").textContent=items.length+" / "+rows.length+" 例"
+  by("cases").innerHTML=table(["批次 / 案例","原计划","场景 · 镜头","种子","状态","落地","融合 / 作业","回执","缺帧 下 / 云","错误或未满足的检查"],items.map(r=>tr([
+    detailLink(r),badge(r.verdict),e(r.scene)+" · "+e(r.camera),e(r.seed),e(r.status),e(r.landing?.label),
+    r.handovers?r.handovers.filter(h=>h.fused!=null).length+" / "+r.handovers.length:"—",e(r.media?.map(m=>m.terminal).join(" → ")||"—"),
+    [e(r.down?.dropped)+" / "+(r.media?.length?r.media.map(m=>e(m.dropped)).join("+"):"—"),r.down?.dropped||r.media?.some(m=>m.dropped)?"fail":""],
+    [e(issue(r)||"—"),"wraptext"]], 'data-index="'+rows.indexOf(r)+'"'+(rows.indexOf(r)===+by("jump").value?' class="selected"':''))))
+}
+by("filter").oninput=list
+by("select").onchange=list
+function plot(title,series,unit){
+  const values=series.flatMap(a=>a[1]).filter(p=>Number.isFinite(p[1]))
+  if(!values.length)return ""
+  const times=values.map(p=>p[0]),y=values.map(p=>p[1])
+  const min=Math.min(0,...y),max=Math.max(0.01,...y),start=Math.min(...times),end=Math.max(...times)
+  const X=x=>58+482*(x-start)/(end-start||1),Y=y=>12+170*(max-y)/(max-min)
+  let s='<div><h3>'+title+'</h3><svg role="img" aria-label="'+title+'" viewBox="0 0 556 217">'
+  for(let i=0;i<=4;i++){
+    const y=12+170*i/4,t=start+(end-start)*i/4
+    s+='<path d="M58 '+y+'H540" stroke="#dbe6e8"/><text text-anchor="end" x="53" y="'+(y+4)+'">'+n(max-(max-min)*i/4,unit==="mm"?1:2)+'</text>'
+    s+='<text text-anchor="middle" x="'+X(t)+'" y="201">'+n(t,1)+'</text>'
+  }
+  for(const [name,points,color] of series){
+    let path="",last=null
+    for(const [x,y] of points){
+      if(y==null){last=null;continue}
+      path+=(last===null||x-last>Math.max(.25,3*(end-start)/points.length)?"M":"L")+n(X(x))+" "+n(Y(y))
+      last=x
+    }
+    s+='<path fill="none" stroke="'+color+'" stroke-width="1.7" d="'+path+'"><title>'+e(name)+'</title></path>'
+  }
+  return s+'</svg><small>'+series.map(([name,,color])=>'<span class="key" style="background:'+color+'"></span> '+e(name)).join("　")+"　纵轴 "+unit+"　时间 s</small></div>"
+}
+function view(i){
+  const r=rows[i]
+  if(!r)return
+  by("jump").value=i
+  by("files").href=r.path+"/"
+  for(const suffix of ["metrics","manifest"])by(suffix).href=r.path+"/"+suffix+".json"
+  let s=badge(r.verdict)+"　"+e(r.scene)+" · seed "+e(r.seed)+" · "+n(r.duration,1)+" s · "+e(r.stack?.revision?.slice(0,8))
+  if(issue(r))s+='<p>'+e(issue(r))+'</p>'
+  if(r.opts?.metrics?.includes("startup_calls"))s+='<p>启动调用跟踪会阻塞业务线程。仅用于排障，请勿用此例评估性能。</p>'
+  const c=r.curves
+  if(c){
+    s+='<div class="grid">'+plot("实际位置随时间",["东 X","北 Y","高 Z"].map((name,k)=>[name,c.position.map(p=>[p[0],p[k+1]]),["#187562","#2765ae","#c17522"][k]]),"m")
+    s+=plot("水平误差随时间",[["Odin 去固定偏移",c.raw,"#a56415"],["外部定位",c.extnav,"#118279"],["参考",c.reference,"#315da8"]],"mm")+'</div>'
+    s+='<p class="note">图形按显示宽度抽样，数值表使用原始数据。参考坐标换基会影响与物理真值的直接比较。寻码过程　'+e(r.search.join(" → ")||"无记录")+'</p>'
+  }
+  if(r.prechecks?.length){
+    s+='<h3>预检与实际曝光</h3><p class="note">按服务回报时的阶段分组。匹配曝光须同时命中帧号和报戳。四角仅统计具有唯一同 ID 标注的曝光，检测列取服务实际回报。示例链接打开该阶段投影入框角数最多的第一张原图。</p>'
+    s+=table(["阶段","Tag","开始 s","回报","匹配曝光","检测到","四角入框 / 可核对","示例帧","曝光 s","示例角数","示例检测"],r.prechecks.map(v=>tr([e(v.phase),e(v.tag),n(v.start_s,3),v.replies,v.linked,v.detected,v.matched?v.full+" / "+v.matched:"—",v.path?link(r.path+"/"+v.path,v.frame):"—",n(v.source_s,3),e(v.corners),v.visible==null?"—":v.visible?"是":"否"])))
+  }
+  if(r.line){
+    s+='<h3>巡线交接</h3><p>机载采用 '+e(r.line.adopted)+' 次，图像 '+e(r.line.images)+' 帧，未匹配 '+e(r.line.unmatched)+' 帧。下表要求同一任务和航段内，曾采用、未见黑线、采用更新曝光三项连续成立。</p>'
+    s+=table(["失线 s","再次采用 s","间隔 s","失线帧","采用帧"],(r.reacquired||[]).map(v=>tr([n(v.lost_s,3),n(v.adopted_s,3),n(v.adopted_s-v.lost_s,3),v.lost_frame,v.adopted_frame])))
+  }
+  if(r.crossing){
+    const a=r.crossing
+    s+='<h3>移动障碍与制动时序</h3><p>规划中心最小间隔按发出时刻的场景为 '+mm(r.planned?.center_m)+' mm，离线按各段时间推进已激活的障碍后为 '+mm(a.extrapolated?.center_m)+' mm。实际飞控中心最小间隔为 '+mm(r.clearance?.center_m)+' mm。</p>'
+    s+=plot("飞控中心至移动箱体表面，负值表示进入",a.objects.map(v=>[v.box,v.samples,"#a85324"]),"mm")
+    s+=table(["障碍","有回波 / 可核对扫描","首 / 末回波 s","盒内采样","首 / 末入盒样本 s"],a.objects.map(v=>tr([e(v.box),v.scans?v.hits+" / "+v.scans:"—",n(v.first,3)+" / "+n(v.last,3),v.inside,n(v.entry,3)+" / "+n(v.exit,3)])))
+    s+='<p class="note">只核对无噪声且配准位姿与真值一致的原始点云，取落在盒面 0.01 mm 内的点。无法由此确定规划器中的占据状态。入盒采样不代替连续包络检查，离线外推不向飞行回路提供信息。</p>'
+    s+=table(["制动等待 s","实际水平速度 m/s","机载回执"],a.waits.map(v=>tr([n(v.t,3),n(v.speed,3),e(v.detail)])))
+    s+=table(["规划时间 s","请求","序列","状态","状态变化"],a.transitions.map(v=>tr([n(v.t,3),e(v.request),e(v.sequence),e(v.status),e(v.detail)])))
+  }
+  if(r.geometry?.tips.length){
+    s+='<h3>合成桨尖扫掠与障碍物重叠</h3><p>取记录姿态及模型桨尖中心，每 5° 采样。表中点位于盒内，表示桨尖扫掠可触及。没有测量瞬时桨相位或发生接触后的受力。</p>'
+    s+=table(["物体","旋翼","最深样本 s","向内 mm","姿态数","桨尖 ENU m"],r.geometry.tips.map(v=>{
+      const w=v.tip_witness
+      return tr([e(v.box),e(v.part),n(w.t,3),mm(-w.signed_m),e(w.samples),e(w.tip_enu_m.map(x=>n(x,4)).join(", "))])
+    }))
+  }
+  if(r.geometry?.mesh){
+    s+='<h3>独立机体外包盒复核</h3><p>判据仍使用原球包络。以下是导出机体随姿态运动的包围盒间隔下界，正值排除该项穿模，非正值仍需细查。</p>'
+    s+=table(["对象","时刻 s","间隔下界 mm"],(r.geometry.mesh.checks||[]).map(v=>tr([e(v.box),n(v.t,3),mm(v.lower_bound_m)])))
+    s+=json("各类障碍物净空与复核依据",r.geometry)
+  }
+  if(r.handovers?.length){
+    s+='<h3>校准交接</h3>'+table(["Tag","滑窗","采纳","结果","生效 s","融合 s","实际峰移 mm","横移 ΔY mm","参考变化 mm","DOB 变化","样本间隔 ms"],r.handovers.map(h=>tr([e(h.tag),e(h.window?.join("/")),e(h.accepted),e(h.outcome),n(h.active,3),n(h.fused,3),mm(h.physical?.peak_xy_m),mm(h.physical?.dy_m),n(h.reference_mm,3),n(h.dob_delta,5),n(h.interval_ms)])))
+    s+='<p class="note">实际位移取校准保持区间。参考与 DOB 变化取生效时刻前后相邻且序号连续的消息，含正常跟踪运动，不能仅凭变化量判定换基故障。</p>'
+  }
+  if(r.waypoints?.length)s+='<h3>逐点停车误差</h3>'+table(["到达顺序","时刻 s","目标 ENU m","入点水平 mm","完成水平 mm","垂向 mm","航向 °"],r.waypoints.map((w,i)=>tr([i+1,n(w.t,3),e(w.target?.slice(0,3).join(", ")),mm(w.approach_truth?.xy_m),mm(w.truth?.xy_m),mm(w.truth?.z_m),n(w.truth?.yaw_deg,3)])))
+  for(const [idx,m] of (r.media||[]).entries()){
+    s+='<h3>第 '+(idx+1)+' 轮 · '+e(m.terminal)+' · 票据 '+e(m.ticket)+'</h3><p>'+e(m.scenario)+'　'+n(m.hz,3)+' Hz　'+m.frames+' 帧　缺 '+e(m.dropped)+' 帧　照片 '+e(m.photos)+' 张　'+link(m.path+"/","交付目录")+'</p>'
+    if(m.error)s+='<p>'+e(m.error)+'</p>'
+    if(m.sender_video)s+='<p>'+link(m.sender_video,"查看模拟发送端原件（未交付）")+'</p>'
+    for(const url of m.videos)s+='<video controls preload="none" src="'+e(url)+'"></video>'+link(url,"单独打开成品录像")
+    s+=json("云台曝光、交付与编解码明细",m)
+  }
+  if(r.reproduce)s+='<h3>从仓库根目录复跑</h3><pre>'+e(r.reproduce)+'</pre>'
+  s+=json("实验参数与版本",{scene:r.scene,camera:r.camera,renderer:r.renderer,experiment:r.opts,stack:r.stack,code:r.code})
+  s+=json("完整时序、校准、净空与证据",{down:r.down,delivery:r.delivery,timing:r.timing,resolution:r.resolution,tracking:r.tracking,odin:r.odin_delivery,usage:r.resources,sync:r.sync,errors:r.errors,clearance:r.clearance,planned:r.planned,reset:r.resets,landing:r.landing,proof:r.evidence})
+  by("evidence").innerHTML=s
+  list()
+}
+by("jump").onchange=event=>view(+event.target.value)
+document.addEventListener("click",event=>{
+  const node=event.target.closest("[data-go],[data-index]")
+  if(!node)return
+  event.preventDefault()
+  view(+(node.dataset.go??node.dataset.index))
+  by("detail").scrollIntoView()
+})
+function performanceTables(){
+  const measured=rows.filter(r=>r.down)
+  by("performance").innerHTML=table(["批次 / 案例","后端","下视 Hz","下视帧 / 缺","延迟","订阅帧","订阅时延迟","云台 Hz","云台帧 / 缺","控制周期","诊断间隔","跳号 / 超期","ROS 到达","图像","读回","JPEG","写盘"],measured.map(r=>{
+    const c=r.down,m=r.media,t=r.tracking||{}, freq=m.map(o=>o.hz).filter(Number.isFinite)
+    return tr([detailLink(r),e(r.opts.video.backend||"opencv"),n(c.effective_hz,3),c.frames+" / "+c.dropped,pair(c.latency_ms),e(r.active_latency_ms?.samples),pair(r.active_latency_ms),
+      freq.length?n(Math.min(...freq),3):"—",m.length?m.reduce((a,v)=>a+v.frames,0)+" / "+m.reduce((a,v)=>a+v.dropped,0):"—",
+      pair(t.controller_period_ms),pair(t.tracking_interval_ms),e(t.sequence_breaks)+" / "+e(t.deadline_count_last),pair(t.arrival_ms),
+      pair(c.image_ms),pair(c.gpu_read_ms),pair(c.jpeg_ms),pair(c.write_ms)])
+  }))
+  by("gimbal").innerHTML=table(["案例","轮","Hz","帧 / 缺","绘制","读回","JPEG","曝光至编码","排队","写入","曝光至封装","积压峰值"],measured.flatMap(r=>r.media.map((m,i)=>{
+    const t=m.timings
+    return tr([detailLink(r),i+1,n(m.hz,3),e(m.frames)+" / "+e(m.dropped),pair(t.render_ms),pair(t.gpu_read_ms),pair(t.jpeg_ms),
+      pair(t.exposure_to_encoder_ms),pair(t.queue_ms),pair(t.write_ms),pair(t.exposure_to_mux_ms),e(t.event_queue?.max)+" / "+e(t.packet_queue?.max)])
+  })))
+  by("performance").innerHTML+='<h3>主机交付间隔与实时倍率</h3><p class="note">下视按进入发布或归档前的时间，云台按写入封装管道后的时间计数。平均 Hz 达标可能伴随阻塞和集中交付。对齐预算来自物理采样周期和时钟映射误差。</p>'+table(
+    ["案例","实时倍率","物理采样","对齐预算","下视 Hz","下视间隔","云台最低 Hz","云台最大间隔"],measured.map(r=>{
+      const rates=r.media.map(m=>m.timings.mux_cadence?.hz).filter(Number.isFinite)
+      const gaps=r.media.map(m=>m.timings.mux_cadence?.interval_ms?.max).filter(Number.isFinite)
+      return tr([detailLink(r),n(r.timing?.ratio,5),pair(r.timing?.source_ms),n(1000*r.resolution?.alignment_s),n(r.delivery?.hz,3),pair(r.delivery?.interval_ms),rates.length?n(Math.min(...rates),3):"—",gaps.length?n(Math.max(...gaps)):"—"])
+    }))
+  by("performance").innerHTML+='<h3>模拟 Odin 发布</h3><p class="note">输出前年龄包含有意延迟和排队。发布调用返回并不保证订阅端已经收到消息。</p>'+table(
+    ["案例","输出前年龄","ROS 发布调用","返回时年龄"],measured.filter(r=>r.odin_delivery?.age_ms).map(r=>tr([
+    detailLink(r),pair(r.odin_delivery.age_ms),pair(r.odin_delivery.publish_ms),pair(r.odin_delivery.return_age_ms)])))
+  by("resources").innerHTML=table(["案例","采样数","最大空档 s","CPU %","RSS MiB","GPU %","显存 MiB","写 MiB/s","整机 CPU %"],measured.filter(r=>r.resources?.cpu_pct).map(r=>
+    tr([detailLink(r),r.resources.cpu_pct.samples,n(r.resources.longest_gap_s),...["cpu_pct","rss_mib","gpu_pct","gpu_mib","write_mib_s","host_cpu_pct"].map(k=>pair(r.resources[k]))])))
+  by("renders").innerHTML=table(["平台","场景","设备","主视图 Hz","双路 Hz","双路与主视图 Hz","角点最大 px","结论"],D.bench.map(b=>{
+    const m=b.result,c=m.cases||{}
+    const corners=m.tag_checks?.map(t=>t.nearest_corner_max_px)||m.geometry?.flatMap(t=>t.error_px||[])||[]
+    return tr([link(b.path,b.name),e(m.scene),e(m.renderer||m.views?.down.device),n(c.main?.fps),n(m.paired_hz??c["down+gimbal"]?.fps),n(c["main+down+gimbal"]?.fps),
+      corners.length?n(Math.max(...corners),3):"—",m.error?[e(m.error),"wraptext"]:badge("completed")])
+  }))
+}
+function bounds(){
+  const trials=rows.filter(r=>r.name.startsWith("drift-")&&r.opts)
+  const axis=[...new Set(trials.map(r=>r.opts.odin.drift_m[0]))].sort((a,b)=>a-b)
+  by("matrix").innerHTML='<p class="note">沿程 X 漂移，单位 mm/m。颜色表示实际正常完成且落地的比例，数字为成功数 / 试验数。包含命中预期保护但未完成的任务，只汇总 drift 系列。</p>'+
+    table(["自动寻码",...axis.map(x=>n(1000*x,0))],axis.length?[false,true].map(flag=>{
+      const cells=axis.map(dx=>{
+        const group=trials.filter(r=>r.opts.odin.drift_m[0]===dx&&r.opts.tag_search===flag)
+        const ok=group.filter(r=>r.status==="complete"&&r.landed).length
+        return group.length?['<a href="#detail" data-go="'+rows.indexOf(group[0])+'">'+ok+" / "+group.length+"</a>",ok===group.length?"ok":ok?"none":"fail"]:"—"
+      })
+      return tr([flag?"开启":"关闭",...cells])
+    }):[],"heat")
+  const selected=rows.filter(r=>r.handovers)
+  by("safety").innerHTML='<h3>停车、校准与障碍物</h3><p class="note">误差与净空单位 mm。规划净空为发出时冻结障碍的轨迹中心采样值。实际净空为倾斜机体与旋翼球包络的连续扫掠值，非刚体接触实测。</p>'+table(
+    ["案例","修正","末个已完成点水平","峰值横移 |ΔY|","报戳错时峰值 ms","曝光错时峰值 ms","巡线采纳 / 图像","规划中心净空","实际球净空","最近物体","时刻 s"],selected.map(r=>{
+      const v=r.handovers.map(h=>h.physical?.dy_m).filter(Number.isFinite).map(Math.abs)
+      return tr([detailLink(r),e(r.opts.correction),mm(r.waypoints.at(-1)?.truth?.xy_m),v.length?mm(Math.max(...v)):"—",n(r.sync?.reported_delta_ms?.max),n(r.sync?.exposure_delta_ms?.max),
+        r.line?r.line.adopted+" / "+r.line.images:"—",mm(r.planned?.center_m),[mm(r.clearance?.clearance_m),r.clearance?.collision?"fail":""],e(r.clearance?.box),n(r.clearance?.t,3)])
+    }))
+}
+function model(){
+  let s=""
+  const station=D.extra.summary?.data
+  if(Array.isArray(station))s+='<h3>V5 实际窗口</h3>'+table(["模式","任务","落地","模拟校准","扫描","规划","轨迹","净空 mm","巡线采纳","寻码阶段","会话"],station.map(r=>tr([
+    e(r.mode),e(r.status),r.landed==null?"—":r.landed?"是":"否",e(r.sim_cal),e(r.scans),e(r.plans),e(r.trajectories),mm(r.clearance?.clearance_m),e(r.line?.adopted),[e(r.phases?.join(" → ")),"wraptext"],e(r.session)])))
+  const shots=D.extra.fidelity?.data?.sorties
+  if(shots)s+='<h3>独立航次对照</h3><p class="note">使用各航次主 EKF 的估计运动。未提供外部绝对位置真值，无法据此证明绝对精度。</p>'+table(["分组","文件","航次","制动样本","距离中位 m","时长中位 s","VISP 间隔 P95 / 最大 ms"],shots.map(r=>tr([
+    e(r.split),e(r.file),e(r.number),e(r.motion?.brake?.distance_m?.samples),n(r.motion?.brake?.distance_m?.median,3),n(r.motion?.brake?.duration_s?.median,3),pair(r.visp_interval_ms)])))
+  const optics=D.extra.optics?.data
+  if(optics?.field_tags&&optics.simulation_tags){
+    s+='<h3>下视采样 · '+e(optics.aircraft)+'</h3><p class="note">不同采样负载的观测分布。成对值为 P95 / 最大。采样匹配只核对报戳，不能证明曝光时间同步。</p>'
+    s+=table(["来源","作业","采纳帧","报戳匹配 ms","重投影 px","解码 ms"],[["现场存档",optics.field_tags],["仿真",optics.simulation_tags]].map(([name,t])=>tr([
+      name,e(t.jobs?.length),e(t.accepted),pair(t.odom_match_error_ms),pair(t.reprojection_error_px),pair(t.decode_time_ms)])))
+    s+=table(["巡线航次","分组","帧","有效 Hz","间隔 ms"],Object.entries(optics.line||{}).filter(([,t])=>t.flight).map(([group,t])=>tr([
+      e(t.flight),e(group),e(t.frames),n(t.effective_hz),pair(t.interval_ms)])))
+  }
+  for(const [key,v] of Object.entries(D.extra))s+=link(v.path,key)+"　"
+  by("extra").innerHTML=s||"未附加独立记录"
+  by("pictures").innerHTML=D.gallery.map(([title,url])=>'<figure><a href="'+e(url)+'"><img loading="lazy" src="'+e(url)+'" alt="'+e(title)+'"></a><figcaption>'+e(title)+'</figcaption></figure>').join("")
+}
+performanceTables()
+bounds()
+model()
+view(Math.max(0,rows.findIndex(r=>r.media?.length>1)))
+</script>
+</html>
