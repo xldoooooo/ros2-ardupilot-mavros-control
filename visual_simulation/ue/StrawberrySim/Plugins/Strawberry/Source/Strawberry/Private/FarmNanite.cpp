@@ -4,47 +4,23 @@
 #include "Engine/StaticMesh.h"
 #include "MeshDescription.h"
 #include "ProceduralMeshComponent.h"
-#include "StaticMeshAttributes.h"
+#include "FarmMesh.h"
 #include "StaticMeshCompiler.h"
 
 UStaticMesh* BuildRackMesh(const FProcMeshSection& Section, UMaterialInterface* Material)
 {
     FMeshDescription Desc;
-    FStaticMeshAttributes Attributes(Desc);
-    Attributes.Register();
-    auto UV = Attributes.GetVertexInstanceUVs();
-    auto Normals = Attributes.GetVertexInstanceNormals();
-    auto Tangents = Attributes.GetVertexInstanceTangents();
-    auto Signs = Attributes.GetVertexInstanceBinormalSigns();
-    auto Colors = Attributes.GetVertexInstanceColors();
-    auto Points = Attributes.GetVertexPositions();
-    UV.SetNumChannels(4);
-    const FPolygonGroupID Group = Desc.CreatePolygonGroup();
-    Attributes.GetPolygonGroupMaterialSlotNames()[Group] = TEXT("Rack");
-    for (const FProcMeshVertex& V : Section.ProcVertexBuffer)
-    {
-        const FVertexID Id = Desc.CreateVertex();
-        Points[Id] = FVector3f(V.Position);
-        const FVertexInstanceID Corner = Desc.CreateVertexInstance(Id);
-        Normals[Corner] = FVector3f(V.Normal);
-        Tangents[Corner] = FVector3f(V.Tangent.TangentX);
-        Signs[Corner] = 1;
-        Colors[Corner] = FVector4f(V.Color.R, V.Color.G, V.Color.B, V.Color.A) / 255.f;
-        UV.Set(Corner, 0, FVector2f(V.UV0));
-        UV.Set(Corner, 1, FVector2f(V.UV1));
-        UV.Set(Corner, 2, FVector2f(V.UV2));
-        UV.Set(Corner, 3, FVector2f(V.UV3));
-    }
-    const auto& Indices = Section.ProcIndexBuffer;
-    for (int32 I = 0; I < Indices.Num(); I += 3)
-    {
-        FVertexInstanceID Triangle[] = {
-            FVertexInstanceID(Indices[I]), FVertexInstanceID(Indices[I+1]), FVertexInstanceID(Indices[I+2])};
-        Desc.CreateTriangle(Group, Triangle);
-    }
+    DescribeFarmMesh(Section, Desc);
     UStaticMesh* Mesh = NewObject<UStaticMesh>(GetTransientPackage(), NAME_None, RF_Transient);
-    Mesh->GetStaticMaterials().Add(FStaticMaterial(Material, TEXT("Rack"), TEXT("Rack")));
-    Mesh->GetNaniteSettings().bEnabled = true;
+    Mesh->GetStaticMaterials().Add(FStaticMaterial(Material, TEXT("Surface"), TEXT("Surface")));
+    auto& Settings = Mesh->GetNaniteSettings();
+    Settings.bEnabled = true;
+    // UV1 and UV3 contain circuit and surface indices. Blending them changes the material.
+    Settings.bLerpUVs = false;
+    Settings.PositionPrecision = 6; // 0.156 mm steps preserve the rolled rack edges.
+    // Ray-traced shadows must see the same cables and pipe couplings as the raster pass.
+    Settings.FallbackTarget = ENaniteFallbackTarget::PercentTriangles;
+    Settings.FallbackPercentTriangles = 1.f;
     UStaticMesh::FBuildMeshDescriptionsParams Params;
     Params.bMarkPackageDirty = false;
     Params.bUseHashAsGuid = true;

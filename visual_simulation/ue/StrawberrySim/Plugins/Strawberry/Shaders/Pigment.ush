@@ -1,0 +1,18 @@
+// Stable differences in chlorophyll and ripeness across repeated modules.
+// First + Joint.x is the per-organ identity shared by all views and all LODs.
+float id = First + round(Joint.x);
+float x = frac(.1031 * id);
+x = frac((x + 33.33) * x * 13.71) - .5;
+float3 tint = Kind.y == 4 ? float3(.22,.41,.30) : float3(.43,.29,.22);
+float3 pigment = Albedo * (1 + x * tint);
+// Correct the blade, not the white petals, sepals or the nutrient line.
+float cell = dot(floor(Coord * 8), float2(1,8));
+if (Kind.y == 3 && cell >= 48 && cell <= 51)
+{
+    // Preserve detail at the yellow tip and in pale interveinal tissue.
+    float shoulder = lerp(1.18,.83,smoothstep(.05,.26,Albedo.g));
+    float3 cooler = float3(.77,.60,.44) * lerp(1.22,.72,smoothstep(.04,.22,Albedo.g));
+    if (cell == 51) cooler *= float3(.92,.97,1.09);
+    pigment *= lerp(1, lerp(float3(.97,.69,.39) * shoulder, cooler, Cool), Exhibit);
+}
+return saturate(pigment);

@@ -15,7 +15,6 @@ from ..factory import checked_asset
 from ..factory.rig import Part, Rig, brackets
 from ..ground import Ground
 from ..inspection_media.gimbal import _face, _plate
-from .detail import fruit_meshes
 from .surface import refine
 
 # Slots 0..4 are the existing GLB surfaces. UV1 is reserved for plant joints.
@@ -83,7 +82,7 @@ def _layers(ground, directory):
         yield f"bracket-{n}", texture, faces, 0
 
 
-def export(farm, output, *, detail=False):
+def export(farm, output, *, detail=False, sample=False):
     """Write shared prototypes once and preserve all per-instance organ offsets."""
     ground = Ground(f"strawberry_{farm}")
     world = ground.scene["world"]
@@ -110,19 +109,55 @@ def export(farm, output, *, detail=False):
         add(Part(name, len(meshes), center, 0, 0), texture)
         meshes.append(mesh)
 
-    path = _geometry(directory, hall, crop, parts, meshes)
-    if detail:
-        # Keep the research mesh intact and reuse the same texture and print files.
-        meshes[:len(hall.meshes)] = fruit_meshes(hall)
-        _geometry(directory / "detail", hall, crop, parts, meshes)
-    return path
+    if sample or detail:
+        from .presentation import build
+        from .surface import refine_berries, refine_slab
+
+        refine_berries(directory)
+        refine_slab(directory, ground.scene)
+
+        if sample and farm != "fuyang":
+            raise ValueError("六米样板仅适用于富阳")
+        shown, prototypes, lights = build(hall, aircraft, crop, parts, meshes, sample=sample)
+        target = directory / ("sample" if sample else "detail")
+        path = _geometry(target, hall, crop, shown, prototypes, lights)
+        if sample:
+            return path
+    return _geometry(directory, hall, crop, parts, meshes, _native_lamps(parts, meshes))
 
 
-def _geometry(directory, hall, crop, parts, meshes):
+def _native_lamps(parts, meshes):
+    """Measure the paired strips on the legacy sensor mesh without rewriting its UVs."""
+    lamps = []
+    for part in parts:
+        name = part["name"]
+        if name == "roof":
+            group = 12
+        elif name.startswith(("lights-", "bed-")):
+            kind, side, *level = name.split("-")
+            shelf = 5 if kind == "lights" else int(level[0]) - 1
+            # The native GLB also has unused lower covers below the first tier.
+            group = shelf + (6 if side == "south" else 0) if shelf >= 0 else -1
+        else:
+            continue
+        part["group"] = group
+        if group < 0:
+            continue
+        v, _ = meshes[part["mesh"]]
+        bottom = v[(v[:, 13] == 2) & (v[:, 5] < -.98), :3] + np.array(part["center"])
+        for bank in bottom.reshape(-1, 8, 3):
+            width, height, _ = np.ptp(bank, axis=0)
+            lamps.append({"group": group, "center": bank.mean(axis=0).tolist(), "width": width, "height": height})
+    return lamps
+
+
+def _geometry(directory, hall, crop, parts, meshes, fixtures=None):
     """Store independent indexed prototypes in the loader's little-endian format."""
     directory.mkdir(parents=True, exist_ok=True)
     manifest = {"organ_count": len(hall.organs), "half_width": crop["aisle_width_m"] / 2,
                 "pitch": crop["pitch_m"], "first_lip": crop["first_lip_m"], "meshes": [], "parts": parts}
+    if fixtures is not None:
+        manifest["fixtures"] = fixtures
     with (directory / "geometry.bin").open("wb") as stream:
         for vertices, indices in meshes:
             manifest["meshes"].append({"offset": stream.tell(), "vertices": len(vertices), "indices": len(indices)})
@@ -136,6 +171,8 @@ def _geometry(directory, hall, crop, parts, meshes):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--farm", choices=("fuyang", "jiande"), default="fuyang")
-    parser.add_argument("--detail", action="store_true", help="演示微距细分果体与萼片，科研和碰撞保留原始几何")
+    scope = parser.add_mutually_exclusive_group()
+    scope.add_argument("--detail", action="store_true", help="另生成展示档三档植株、精细机体与真实灯具")
+    scope.add_argument("--sample", action="store_true", help="仅生成富阳 x=4~10m 展示样板")
     parser.add_argument("--output", required=True, type=Path, help="资产根目录，下级目录按场地命名")
     print(export(**vars(parser.parse_args())))

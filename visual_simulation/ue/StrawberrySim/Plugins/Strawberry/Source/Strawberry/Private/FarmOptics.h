@@ -10,16 +10,18 @@ class FOptics
 {
 public:
     FOptics(AFarmMode* Owner, const FString& Output);
-    void Add(bool Down, const TMap<FString, TObjectPtr<UProceduralMeshComponent>>& Body);
+    void Add(bool Down, const TMap<FString, TObjectPtr<UStaticMeshComponent>>& Body);
+    void SaveViewport(FViewport* Viewport, int32 Index, double Time);
     bool Expose(const FFarmFrame& Frame, bool Warm, bool Save, TSharedPtr<FReceiver> Peer);
     bool Pump();
     bool Pending() const { return !Jobs.IsEmpty(); }
-    bool Backlogged() const { return Jobs.Num() + Lenses.Num() > Capacity; }
+    bool Backlogged() const { return Lenses.IsEmpty() ? Jobs.Num() >= ScreenCapacity : Jobs.Num() + Lenses.Num() > Capacity; }
     void Finish();
 
 private:
-    // Each staging texture holds ~9 MB. Reserve all requested lenses together.
+    // Separate rings for physical cameras and lossless observer exports.
     static constexpr int32 Capacity = 24;
+    int32 ScreenCapacity = 8;
     AFarmMode* Owner;
     FString Folder, Results;
     TMap<FString, USceneCaptureComponent2D*> Lenses;

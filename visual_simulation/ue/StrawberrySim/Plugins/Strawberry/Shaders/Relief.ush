@@ -1,9 +1,52 @@
-// Recover the height gradient in the actual surface plane, including mirrored UVs.
+// Surface gradients in cm avoid inventing UV tangents across seams and mirrored shells.
 float3 n = normalize(Parameters.TangentToWorld[2].xyz);
 float3 x = ddx(PointCm), y = ddy(PointCm);
+// Rotate smooth shading with the deformed triangle before adding microscopic relief.
+float3 rest = cross(ddx(RestCm), ddy(RestCm));
+float3 bent = cross(x, y);
+rest *= rsqrt(max(dot(rest, rest), 1.e-20));
+bent *= rsqrt(max(dot(bent, bent), 1.e-20));
+float3 v = cross(rest, bent);
+float3 dn = cross(v, n);
+n = normalize(n + dn + cross(v, dn) / max(1 + dot(rest, bent), 1.e-4));
 float3 a = cross(y, n), b = cross(n, x);
 float det = dot(x, a);
-float height = Detail.r * (Kind.y == 4 ? .07 : Kind.y == 3 ? .055 : .009);
-float3 grad = sign(det) * (ddx(height) * a + ddy(height) * b);
-float3 normal = normalize(max(abs(det),1.e-9) * n - grad);
-return mul(Parameters.TangentToWorld, normal);
+float3 grad;
+#if !FARM_SKIN
+float cell = dot(floor(Coord * 8), float2(1,8));
+float scale = Kind.y == 5 ? .18 : Kind.y == 3 ? .075 : .008;
+#if FARM_PLANT
+if (cell >= 48 && cell <= 51) scale = lerp(scale, .125, Exhibit);
+#else
+// Displacement range in cm. The height channels are calibrated per scan.
+if (Hall > 0)
+{
+    if (cell == 1 || cell == 2 || cell == 10) scale = .012;
+    if (cell == 11 || cell == 40 || (cell >= 28 && cell <= 31)) scale = .016;
+    if (cell == 20 || cell == 23) scale = .025;
+    if (cell == 16 || cell == 57) scale = .25;
+}
+#endif
+float height = Detail.r * scale;
+grad = sign(det) * (ddx(height) * a + ddy(height) * b);
+#endif
+#if FARM_SKIN || FARM_PLANT
+// Centre small veins on each visible pixel instead of sharing the quad's slope.
+// Gradients still need to be evaluated outside the per-tile branch.
+float2 du = ddx(Coord), dv = ddy(Coord);
+#if FARM_PLANT
+float sampleScale = cell == 62 ? .075 : scale;
+[branch] if (cell == 62 || (Centered > 0 && cell >= 48 && cell <= 51))
+#else
+float sampleScale = .035;
+#endif
+{
+    float hx = Texture2DSampleGrad(Heights, HeightsSampler, Coord + .5 * du, du, dv).r
+             - Texture2DSampleGrad(Heights, HeightsSampler, Coord - .5 * du, du, dv).r;
+    float hy = Texture2DSampleGrad(Heights, HeightsSampler, Coord + .5 * dv, du, dv).r
+             - Texture2DSampleGrad(Heights, HeightsSampler, Coord - .5 * dv, du, dv).r;
+    grad = sign(det) * sampleScale * (hx * a + hy * b);
+}
+#endif
+float3 normal = normalize(max(abs(det), 1.e-9) * n - grad);
+return normal * Parameters.TwoSidedSign;

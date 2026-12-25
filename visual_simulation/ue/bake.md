@@ -1,4 +1,4 @@
-# 厂房静态顶点遮蔽
+# 科研原生几何的静态顶点遮蔽
 
 [bake.py](bake.py) 在 Ubuntu 离线追踪原始三角面，给实时材质提供每个静态顶点的线性可见度。它只计算环境遮蔽和条灯直射遮蔽，未求解全局多次反弹，也未调用 Lightmass。动态阴影仍由运行时负责。
 
@@ -18,7 +18,7 @@ bash tests/run.sh --tests tests/visual_simulation/test_ue_bake.py
 
 建德换用 `jiande` 并单独生成。切换布局、重新导出模型或改动静态光源后复烘。保留 JSON 返回的 `scene_sha256`、`geometry_sha256` 和结果 `sha256` 以便逐份核验。两地文件即使字节数相同，也不能混用。
 
-UE 启动时加 `-Baked`，[导入代码](StrawberrySim/Plugins/Strawberry/Source/Strawberry/Private/FarmGeometry.cpp) 从所选场地的贴图目录读取 `static.bin`，日志输出 `Baked rigid vertices=632276`。使用 `-Detail` 时如果静态几何也改变，就用细分版目录作烘焙输入，输出仍放在场地贴图目录。省略 `-Baked` 可在同机位对照。
+UE 启动时加 `-Baked`，[导入代码](StrawberrySim/Plugins/Strawberry/Source/Strawberry/Private/FarmGeometry.cpp) 从所选场地的贴图目录读取 `static.bin`，日志输出 `Baked rigid vertices=632276`。省略 `-Baked` 可在同机位对照。展示模式 `-Sample` 和 `-Detail` 不读取这张表，使用[按灯组线性合成](README.md#画面光照和运动)的 `-Bounce`。
 
 ## 数据边界
 

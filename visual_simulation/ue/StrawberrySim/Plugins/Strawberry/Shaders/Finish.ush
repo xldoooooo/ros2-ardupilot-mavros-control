@@ -1,0 +1,47 @@
+// Smudges spanning several formed parts must remain continuous at atlas seams.
+// Only the showcase hall receives this finish. The slab and tags have their own maps.
+float3 colour = Albedo;
+float rough = Relief.g;
+float cell = dot(floor(Coord * 8),float2(1,8));
+bool zinc = cell == 1 || cell == 2 || cell == 10;
+bool rim = cell == 11 || cell == 28 || cell == 30 || cell == 31;
+bool liner = cell == 40 || cell == 29 || cell == 17;
+bool shell = cell == 9 || cell == 60 || cell == 61 || cell == 45;
+[branch] if (Hall * Wear > 0 && (zinc || rim || liner || shell))
+{
+    // Bilinear, smooth value noise with no periodic repeats within the facility.
+    struct FWash
+    {
+        float Noise(float2 p)
+        {
+            float2 f = frac(p);
+            f = f * f * (3 - 2 * f);
+            float4 i = dot(floor(p), float2(1, 349)) + float4(0,1,349,350);
+            float4 h = frac(i * .1031);
+            h *= h + 33.33;
+            h = frac(h * (h + h));
+            float2 q = lerp(h.xz,h.yw,f.x);
+            return lerp(q.x,q.y,f.y);
+        }
+    } wash;
+    // Oblique projection follows both the uprights and the cross members.
+    float3 cm = WorldCm;
+    float2 p = float2(cm.x + .81 * cm.y, cm.z - .53 * cm.y);
+    float spread = wash.Noise(p * .021);
+    float wipe = wash.Noise(float2(.045,.23) * p + 8.31);
+    float deposit = wash.Noise(float2(.42,.058) * p + .21);
+    float mottle = smoothstep(.42,.83,.38 * spread + .36 * wipe + .26 * deposit);
+    float low = 1 - smoothstep(4,58,cm.z);
+    float ledge = saturate(Parameters.TangentToWorld[2].z);
+    float damp = liner ? smoothstep(.54,.88,.62 * deposit + .38 * spread) : 0;
+    float wear = Wear * Hall * (shell ? .58 : 1);
+    // Zinc changes reflectivity over a handled strip. On PVC the newest
+    // stream is a little smoother and the dry mineral border stays dull.
+    float dust = mottle * (.7 + .68 * low + .39 * ledge);
+    float shade = (zinc ? .19 : .12) * (spread - .50);
+    colour *= 1 + wear * (shade - dust * float3(.115,.133,.169) - damp * .10);
+    rough += wear * ((zinc ? .10 : .063) * dust + .082 * (wipe - .5) - .135 * damp);
+}
+// The inner face of the observation window is polished over a frosted backing.
+float minimum = Hall > 0 && cell == 12 ? .052 : .13;
+return float4(saturate(colour),clamp(rough,minimum,.95));

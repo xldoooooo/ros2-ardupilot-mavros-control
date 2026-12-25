@@ -1,13 +1,15 @@
 // Rectified sensors, GPU staging and asynchronous delivery of source-numbered images.
 #include "FarmOptics.h"
+#include "FarmProfile.h"
 #include "Async/Async.h"
 #include "Components/SceneCaptureComponent2D.h"
 #include "Engine/TextureRenderTarget2D.h"
 #include "Engine/World.h"
 #include "ImageUtils.h"
-#include "ProceduralMeshComponent.h"
+#include "Components/StaticMeshComponent.h"
 #include "RHIGPUReadback.h"
 #include "RenderingThread.h"
+#include "UnrealClient.h"
 
 struct FReadout
 {
@@ -16,6 +18,7 @@ struct FReadout
     bool Mapping = false;
     TAtomic<bool> Mapped{false};
     FIntPoint Size;
+    EPixelFormat Format = PF_B8G8R8A8;
     FString Sensor;
     int32 Frame;
     bool Save;
@@ -28,13 +31,13 @@ FOptics::FOptics(AFarmMode* Game, const FString& Output) : Owner(Game), Folder(O
 {
     Results = TEXT("sensor,frame,t,request_s,readback_ms,encode_ms,deliver_ms,done_s\n");
     // A temporal observer must not silently change the native research stream.
-    const TCHAR* Cmd = FCommandLine::Get();
+    const TCHAR* Cmd = FarmArguments();
     Temporal = FParse::Param(Cmd, TEXT("SensorTemporal")) ||
                (FParse::Param(Cmd, TEXT("Research")) && FParse::Param(Cmd, TEXT("Temporal")));
 }
 
 // Off-centre reversed-Z projection. OpenCV pixel centres start at (0,0), UE at (.5,.5).
-void FOptics::Add(bool Down, const TMap<FString, TObjectPtr<UProceduralMeshComponent>>& Body)
+void FOptics::Add(bool Down, const TMap<FString, TObjectPtr<UStaticMeshComponent>>& Body)
 {
     constexpr int32 W = 1920;
     const int32 H = Down ? 1200 : 1080;
@@ -65,19 +68,28 @@ void FOptics::Add(bool Down, const TMap<FString, TObjectPtr<UProceduralMeshCompo
     });
     Lens->LODDistanceFactor = Down ? 1.3f : 1.f;
     Lens->MaxViewDistanceOverride = Down ? 650.f : 400.f;
+    const TCHAR* Cmd = FarmArguments();
+    const bool Mega = FParse::Param(Cmd, TEXT("Mega"));
+    // A capture without an RT scene receives the emitters but loses the leaf shadows.
+    Lens->bUseRayTracingIfEnabled = Mega || FParse::Param(Cmd, TEXT("RayShadows")) ||
+                                    FParse::Param(Cmd, TEXT("Lumen")) || FParse::Param(Cmd, TEXT("LumenReflections"));
     auto& Post = Lens->PostProcessSettings;
+    Post.bOverride_bMegaLights = true;
+    Post.bMegaLights = Mega;
     Post.bOverride_AutoExposureMethod = true;
     Post.AutoExposureMethod = AEM_Manual;
     Post.bOverride_AutoExposureApplyPhysicalCameraExposure = true;
     Post.AutoExposureApplyPhysicalCameraExposure = false;
     Post.bOverride_AutoExposureBias = true;
     // The lateral lens faces the LEDs and white plate stock directly.
-    Post.AutoExposureBias = Down ? .1f : -1.f;
+    Post.AutoExposureBias = Down ? -7.9f : -8.65f;
+    FParse::Value(Cmd, Down ? TEXT("DownEV=") : TEXT("GimbalEV="), Post.AutoExposureBias);
     Lens->PostProcessBlendWeight = 1.f;
     for (auto& Pair : Body) Lens->HideComponent(Pair.Value);
     Lens->RegisterComponent();
-    UE_LOG(LogFarm, Display, TEXT("Sensor %dx%d AA=%d TemporalAA=%d Bloom=%d"), W, H,
-        int32(Lens->ShowFlags.AntiAliasing), int32(Lens->ShowFlags.TemporalAA), int32(Lens->ShowFlags.Bloom));
+    UE_LOG(LogFarm, Display, TEXT("Sensor %dx%d AA=%d TemporalAA=%d Bloom=%d RT=%d Mega=%d EV=%.2f"), W, H,
+        int32(Lens->ShowFlags.AntiAliasing), int32(Lens->ShowFlags.TemporalAA), int32(Lens->ShowFlags.Bloom),
+        int32(Lens->bUseRayTracingIfEnabled), int32(Mega), Post.AutoExposureBias);
     Lenses.Add(Down ? TEXT("down") : TEXT("gimbal"), Lens);
 }
 
@@ -129,7 +141,40 @@ bool FOptics::Expose(const FFarmFrame& Frame, bool Warm, bool Save, TSharedPtr<F
     return true;
 }
 
-// Map only signalled staging buffers. Each encoder owns its tight BGRA copy.
+// This runs after the main view's canvas flush, just before UE handles screenshots.
+// Keep the original backbuffer and camera history. No second view is rendered.
+void FOptics::SaveViewport(FViewport* Viewport, int32 Index, double Time)
+{
+    auto Job = MakeShared<FReadout>();
+    Job->Size = Viewport->GetSizeXY();
+    // Enough CPU encoders to absorb PNG latency without allocating more
+    // staging memory than eight UHD frames (~256 MiB).
+    ScreenCapacity = FMath::Clamp(8 * 3840 * 2160 / FMath::Max(Job->Size.X * Job->Size.Y, 1), 2, 18);
+    Job->Frame = Index;
+    Job->Sensor = TEXT("main");
+    Job->Start = FPlatformTime::Seconds();
+    Job->Source = Time;
+    Job->Save = true;
+    Jobs.Add(Job);
+    ENQUEUE_RENDER_COMMAND(FarmViewportReadback)([Viewport, Job](FRHICommandListImmediate& Cmd)
+    {
+        FRHITexture* Buffer = Viewport->GetRenderTargetTexture();
+        if (Buffer) Job->Format = Buffer->GetFormat();
+        if (!Buffer || Buffer->GetSizeX() != uint32(Job->Size.X) || Buffer->GetSizeY() != uint32(Job->Size.Y) ||
+            (Job->Format != PF_B8G8R8A8 && Job->Format != PF_R8G8B8A8 && Job->Format != PF_A2B10G10R10))
+        {
+            UE_LOG(LogFarm, Error, TEXT("Unexpected offscreen backbuffer. Use -SyncScreenshot for HDR or resizing."));
+            Job->Mapped.Store(true);
+            return;
+        }
+        Cmd.Transition(FRHITransitionInfo(Buffer, ERHIAccess::Unknown, ERHIAccess::CopySrc));
+        Job->Staging.EnqueueCopy(Cmd, Buffer);
+        Cmd.Transition(FRHITransitionInfo(Buffer, ERHIAccess::CopySrc, ERHIAccess::RTV));
+        Job->Enqueued.Store(true);
+    });
+}
+
+// Map only signalled staging buffers. Each encoder owns its tight 32-bit copy.
 bool FOptics::Pump()
 {
     for (int32 I = 0; I < Jobs.Num();)
@@ -138,7 +183,13 @@ bool FOptics::Pump()
         if (Job->Mapped.Load())
         {
             if (!Job->Worker.IsValid()) return false;
-            if (!Job->Worker.IsReady()) {++I; continue;}
+            if (!Job->Worker.IsReady())
+            {
+                // A repeated engine tick advances TSR even on a held camera.
+                // Only wait on an independent file encoder, never a GPU job or socket.
+                if (Job->Sensor != TEXT("main") || !Backlogged()) {++I; continue;}
+                Job->Worker.Wait();
+            }
             if (!Job->Worker.Get()) return false;
             Results += FString::Printf(TEXT("%s,%d,%.9f,%.9f,%.5f,%.5f,%.5f,%.9f\n"),
                 *Job->Sensor, Job->Frame, Job->Source, Job->Start, 1000 * (Job->Copy - Job->Start),
@@ -162,11 +213,24 @@ bool FOptics::Pump()
             Job->Copy = FPlatformTime::Seconds();
             Job->Worker = Async(EAsyncExecution::ThreadPool, [Job, Pixels = MoveTemp(Pixels), Out]() mutable
             {
-                for (FColor& Pixel : Pixels) Pixel.A = 255;
+                // Match ReadPixels' RHI conversion exactly, including 10-bit rounding.
+                for (FColor& Pixel : Pixels)
+                {
+                    if (Job->Format == PF_A2B10G10R10)
+                    {
+                        const uint32 Word = Pixel.ToPackedARGB();
+                        Pixel = FColor::MakeRequantizeFrom1010102(Word & 1023, (Word >> 10) & 1023,
+                                                                   (Word >> 20) & 1023, 3);
+                    }
+                    else if (Job->Format == PF_R8G8B8A8)
+                        Swap(Pixel.R, Pixel.B);
+                    Pixel.A = 255;
+                }
                 FImageView Image(Pixels.GetData(), Job->Size.X, Job->Size.Y);
                 TArray64<uint8> Bytes;
                 const bool Png = Job->Save && !Job->Peer;
-                if (!FImageUtils::CompressImage(Bytes, Png ? TEXT("png") : TEXT("jpg"), Image, Png ? 0 : 92))
+                const int32 Level = Job->Sensor == TEXT("main") ? -1 : 0; // UE uses negative PNG zlib levels.
+                if (!FImageUtils::CompressImage(Bytes, Png ? TEXT("png") : TEXT("jpg"), Image, Png ? Level : 92))
                     return false;
                 Job->Encoded = FPlatformTime::Seconds();
                 if (Job->Save)
@@ -187,6 +251,9 @@ bool FOptics::Pump()
 
 void FOptics::Finish()
 {
-    FFileHelper::SaveStringToFile(Results, *(Folder / TEXT("delivery.csv")), FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM);
-    UE_LOG(LogFarm, Display, TEXT("Sensor readback drops=%d pending=%d"), Dropped, Jobs.Num());
+    const bool Main = Lenses.IsEmpty();
+    const auto* Name = Main ? TEXT("observer.csv") : TEXT("delivery.csv");
+    FFileHelper::SaveStringToFile(Results, *(Folder / Name), FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM);
+    UE_LOG(LogFarm, Display, TEXT("%s readback drops=%d pending=%d"), Main ? TEXT("Observer") : TEXT("Sensor"),
+           Dropped, Jobs.Num());
 }

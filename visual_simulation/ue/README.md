@@ -1,59 +1,90 @@
 # UE 5.9 草莓工厂
 
-[StrawberrySim](StrawberrySim/StrawberrySim.uproject) 从项目 GLB 和物理状态构建富阳、建德两个六层厂房。独立观察窗、云台、下视共享场景和形变，分别渲染。UE 只负责成像。Qt、EGL、OpenCV、无显示实验和机载程序都不依赖 UE。
+[StrawberrySim](StrawberrySim/StrawberrySim.uproject) 从 GLB 和物理状态构建富阳、建德两个六层厂房。UE 负责三视角成像。Qt、EGL、OpenCV、无显示实验和机载程序继续独立运行。
 
-![富阳厂房，演示第 192 帧](preview.jpg)
+![富阳厂房，UE 实时渲染](preview.jpg)
 
-## 准备数据
+## 富阳六米样板独立运行
 
-从仓库根目录运行。Ubuntu 使用[项目仿真环境](../README.md)，C++17、OpenCV 和 NumPy。静态遮蔽另用 SciPy 与 EmbreeX。脚本构建植株求解器，分别导出两地原生和细分网格、贴图、静态遮蔽及两份隔离实验计划。开发时请使用独立的输出目录。
+在 Windows 解包后保留整个 `Windows` 目录。双击 `PlaySample.cmd`，按 1920 × 1080 播放 661 帧眼高巡检。双击 `Show.cmd` 可换固定视角、灯光或交互档。`Alt+F4` 关闭当前画面。首次启动需要载入网格并建立 DX12 管线，回放按源时间限速，低于 60 FPS 时耗时会超过 11 秒。
+
+样板读取包内 `data/fuyang/sample`、上一层的纹理和 `samples/demo.jsonl`、`samples/demo.bin`，无需整厂数据或编辑器。保留原生科研模式的独立入口。下文中的整厂与双路命令供后续开发使用，样板包只包含富阳六米段。
+
+## 从六米样板开始
+
+在 Ubuntu 仓库根目录使用[项目仿真环境](../README.md)。[prepare.sh](prepare.sh) 安装 SciPy、EmbreeX，编译原植株求解器，导出渲染资产。样板只生成富阳 x=4～10 m 双侧六层及一架飞机，厂房端门移至截面外。仍使用整厂的器官编号、坐标原点和回放文件。外部资产来源及尺寸见[扫描材质清单](scans/README.md)。
 
 ```bash
 p=.venv/bin/python
 data="$PWD/visual_simulation/local/ue-farm"
 out="$PWD/visual_simulation/local/ue-runs"
 samples="$PWD/agent/codex/task8-hz-de258a5/Task8/samples"
-bash visual_simulation/ue/prepare.sh "$data"
+bash visual_simulation/ue/prepare.sh "$data" sample
 ```
 
-仅需原生网格时可直接运行 `$p -m visual_simulation.ue.export --farm fuyang --output "$data"`，省略烘焙及细分开关。项目未携带 UE 引擎、实拍媒体或第三方素材包。只读样本目录包含 `demo` 和 `flight` 各一对 JSONL、BIN，均为富阳。没有资料包时可用[实时状态流](bridge.md)从求解器生成两地演示。
+样板完成后运行 `bash visual_simulation/ue/prepare.sh "$data" full`，生成两地的 `detail/`、科研原生网格、静态遮蔽和两档隔离实验计划。只需原生数据可单独运行 `$p -m visual_simulation.ue.export --farm fuyang --output "$data"`。旧版数据缺少灯具表和距离分级，需要重新生成。引擎、私人实拍和回放资料包均不入库。`demo` 和 `flight` 各包含一对 JSONL、BIN，均为富阳。没有资料包时用[实时状态流](bridge.md)从求解器产生两地演示。
 
-## HZ 编译、回放和回传
+## 在 HZ 编译和渲染
 
-HZ 使用 F 盘 UE 5.9、MSVC 14.50.35737 与 Windows SDK 10.0.26100。只读资料位于 `F:\UE\Task8`，工程在 `F:\UE\Projects\StrawberrySim`，结果在 `F:\UE\Benchmarks\Task8`。每轮使用不同的名称。
+HZ 采用 UE 5.9、MSVC 14.50.35737 和 Windows SDK 10.0.26100，工程位于 `F:\UE\Projects\StrawberrySim`。只读样本在 `F:\UE\Task8\samples`，每轮取唯一名称，输出到 `F:\UE\Benchmarks\Task8`。
 
 ```bash
 run_farm_hz() { "$p" -m visual_simulation.ue.hz --output "$out" "$@"; }
 id=$(date +%Y%m%d-%H%M%S)
-run_farm_hz --data "$data" --run "build-$id" --build
-run_farm_hz --run "hover-$id" --capture -- -FarmReplay=demo -StartFrame=192 -RunFrames=1 \
-   -Detail -Baked -Temporal -AisleShadows -SaveEvery=1 -Warmup=80
-run_farm_hz --run "flight-$id" --capture -- -FarmReplay=flight -Detail -Baked -Temporal -AisleShadows
-run_farm_hz --run "jiande-$id" --capture -- -Farm=jiande -View=aisle -Detail -Baked -Temporal \
-   -RunFrames=1 -SaveEvery=1
+light=(-Temporal -Mega -Bounce -FloorOcclusion -BedOcclusion -Overlap)
+show=(-Detail "${light[@]}" -Realtime)
+peak=("${light[@]}" -LumenReflections -HitLighting -ResX=3840 -ResY=2160 -ForceRes)
+run_farm_hz --run "build-$id" --data "$data" --build
+run_farm_hz --run "sample-$id" --package Win64 -- -Sample
+run_farm_hz --run "check-$id" --game "sample-$id" --measure -- -Sample -Farm=fuyang \
+  -FarmProfile=Service -View=stroll -FarmReplay=demo -Paced -Warmup=90 -SaveEvery=73 \
+  -TraceLOD -DesktopTrace -NoScreenMessages -ForceRes
+run_farm_hz --run "bay-$id" --capture -- -Sample "${light[@]}" -Warmup=50 \
+  -Shots=canopy+berries+drone+aisle+truss+wind+lens+lights+skin+portrait+harvest+blossom+calyx+diodes
+run_farm_hz --run "lights-$id" --capture -- -Sample "${light[@]}" -LightTest -View=lights -Warmup=58
 ```
 
-[hz.py](hz.py) 每次核对路由 enp5s0、10.10.10.1 → 10.10.10.2、固定主机密钥、主机名和 F 盘文件。任何预检失败即停止远端写入。它按 SHA-256 比较白名单路径，保留远端独有文件，冲突时先手动合并。上次共同哈希在 `StrawberrySim/Saved`。不传 Saved、DDC、Intermediate、Binaries 或现场图库。改过 [Shader](StrawberrySim/Plugins/Strawberry/Shaders) 后用 `run_farm_hz --run "mat-$id" --materials` 在编辑器中重建两个可编辑材质并校验回传。已经保存的材质可直接编译和打包。
+[hz.py](hz.py) 固定经 enp5s0 直连并核对主机密钥和两端地址。同步工程和数据前按本机、远端、上次共同 SHA-256 判断变更。保存本机的 `StrawberrySim/Saved` 同步记录，双端冲突先人工合并。远端独有文件会保留。修改 [Shader](StrawberrySim/Plugins/Strawberry/Shaders) 或 [材质图](StrawberrySim/Content/Python/farm_material.py) 后，单独执行 `run_farm_hz --run "mat-$id" --materials` 生成并回收五个材质。已保存的 uasset 可以直接使用。
 
-[run.ps1](StrawberrySim/Source/run.ps1) 渲染前增量编译 Editor，用真实 DX12 离屏执行。每轮会取回参数、退出码、构建及渲染日志、帧时、原图。连接中断后可用 `run_farm_hz --get --run "hover-$id"` 补取已完成轮次。核对 `render.rc`、`LogFarm`、实际适配器、图像内容和帧数。无截图时测吞吐，逐帧 PNG 的耗时含压缩写盘。
-
-### 机位和画质
-
-| 开关 | 效果 |
-| --- | --- |
-| `-View=aisle / canopy / drone` | 与 Qt 通道、果叶、机体的固定机位对比。分别选择一个值，静态图不传回放参数 |
-| `-View=berries / follow` | 微距或跟随。默认跟随。观察窗的景深、曝光与科研相机独立 |
-| `-Slice` | 只加载中心在 x=4～10 m 的植株块，跨区的刚性架体保留 |
-| `-Detail -Baked -Temporal -AisleShadows` | 展示档细分果皮与萼片，读取[烘焙遮蔽](bake.md)，主画面 TSR，整条通道近场动态投影。科研关窗模式拒绝细分几何 |
-| `-Lumen / -RackNanite / -NoLeafShadows` | 分别对照 Lumen、编辑器中刚性结构 Nanite、关闭动态叶影。程序网格的距离场和反射有局限 |
-| `-StartFrame=192 -RunFrames=1 -SaveEvery=1` | 选择起点、源状态数、保存步长。默认读取到末尾，不存图片 |
-| `-Sequence=0+192+660` | 指定源帧，可前后跳转。时间不连续时清空镜头历史。重复帧号的静帧名称相同 |
-| `-Paced -Stride=2` | 按记录时间曝光，60 Hz 状态每两条取一张。离线样本已计算全部物理步，实时接口独立消费每条 drive |
-
-生成无声演示视频需要 FFmpeg。先在完整 661 帧上启用 `-SaveEvery=1`，单独存档。保留 PNG 和帧时 CSV。
+[run.ps1](StrawberrySim/Source/run.ps1) 增量编译 Editor，在真实 DX12 设备上离屏渲染。核对 `render.rc`、`render.log` 中的适配器和 LogFarm、`options.txt`、`frames.csv` 以及原图。连接中断后可用 `run_farm_hz --get --run "bay-$id"` 取回已完成轮次。上传全厂数据后重跑下列命令。
 
 ```bash
-run_farm_hz --run "movie-$id" --capture -- -FarmReplay=demo -Detail -Baked -Temporal -AisleShadows -SaveEvery=1
+run_farm_hz --data "$data" --run "hover-$id" --capture -- "${show[@]}" \
+  -FarmReplay=demo -StartFrame=192 -RunFrames=1 -SaveEvery=1 -Warmup=90
+run_farm_hz --run "flight-$id" --capture -- "${show[@]}" -FarmReplay=flight
+run_farm_hz --run "jiande-$id" --capture -- "${show[@]}" -Farm=jiande -Shots=aisle+drone
+run_farm_hz --run "peak-$id" --capture --measure -- -Detail "${peak[@]}" \
+  -FarmReplay=demo -View=follow -Prime -Warmup=90 -FarmTiming
+```
+
+## 画面、光照和运动
+
+展示参数集中在 [FarmProfile.cpp](StrawberrySim/Plugins/Strawberry/Source/Strawberry/Private/FarmProfile.cpp)。`Service` 用分区调光、刚性物体表面缓存和探针单次亮度上限 0.42 控制漂移光斑。`Gallery` 用全亮灯架，`Live` 用可随各路调光的预计算回光。显式数值选项优先。路径追踪参考限编辑器，选择展示档后加 `-PathReference`。复现固定机位时可用 `-Sample -FarmProfile=Service -FarmReplay=demo -View=stroll -RepeatPose -StartFrame=146 -Warmup=96 -RunFrames=49 -SaveEvery=3`，重复拍摄保留源帧号，PNG 按渲染步编号。
+
+| 开关 | 作用 |
+| --- | --- |
+| `-Sample` 或 `-Detail` | 六米样板或整厂展示。默认加载原生场景。`-Slice` 是样板别名 |
+| `-View=aisle`、`canopy`、`berries`、`drone` | 分别核对通道、果叶、微距和机体。静帧不加回放。多个静态机位可用 `-Shots=` 和加号连接 |
+| `-View=harvest`、`skin`、`calyx`、`blossom`、`lens`、`diodes` | 灯下果簇、籽窝、萼片、花心、光学组件、灯珠。展示曝光固定为 −7.1 EV 偏移 |
+| `-View=follow`、`glide`、`wind` | 跟机、推近再拉远、固定观察叶片和槽壁。建议配合 `-FarmReplay=demo`。展示桨叶默认按 `-Shutter=.01` 秒积分 |
+| `-Mega -Bounce -FloorOcclusion -BedOcclusion` | 实体矩形光源用 MegaLights 光追阴影，叠加静态表面反射光。地面、天花、槽面及架底的反射源也计算遮挡 |
+| `-Realtime`、`-LightDownsample=1` | 实时档调整 LOD 距离和灯光采样。可独立选择灯光采样网格 0 全像素、1 横向二分、2 双向二分。主视口仍按原分辨率生成 |
+| `-LumenReflections -HitLighting` | 保留分组反射源，镜面改用 Lumen 命中点着色。动态 GI 对照改用 `-Mega -Lumen -HitLighting` 并移除 `-Bounce` |
+| `-VSM -SeparatePasses`、`-RackNanite` | 前一组替换 `-Mega` 检查虚拟阴影，后一项只在编辑器中给刚性架体生成 Nanite。动态叶片保留普通网格 |
+| `-TraceLOD` | 输出 `lod.csv`，按三个观察者自己的眼位、投影和包围球记录各分块的屏幕分级。可见性剔除和过渡还要看原图 |
+| `-Sequence=0+192+193+324+660` | 指定源帧。跳转时重置时间历史。`-Settle=16` 让每个离散帧独立收敛，连续运动测试省略它 |
+| `-StartFrame=192 -RunFrames=1 -SaveEvery=1` | 选择起点、源状态数和存图步长。默认读取至末尾，不落图 |
+| `-Paced -Stride=2` | 按时间戳每两个离线源状态曝光一次。实时数据流逐条消费，测不限帧吞吐时两个参数都省略 |
+
+在运行窗口按波浪号键打开控制台。`Farm.Light R3 0.35` 只改右侧第三层，`Farm.Light Top 0` 关闭车间灯，`Farm.Light All 1` 全开。面向通道正 X 时左为北、右为南，层号自下而上。命令行可传 `-Only=R3`、`-Only=Top`、`-Only=None` 或 `-Levels=1+1+1+1+1+1+1+1+.35+1+1+1+0`。顺序为 L1～L6、R1～R6、Top。
+
+`-LightTest` 固定机位和曝光，0～38 帧依次对每组关灯、半亮、全亮，其余组保持全亮。39～51 帧依次单开，52 帧全关。每帧可对照 `lighting_XX.csv` 的光源强度与灯面驱动。间接光在导出时按灯组追踪到静态支架、墙和槽体，记录线性传递系数。运行时按开度合成反射面光源。叶片、果实、飞机不进入静态烘焙，真实场景中的动态多次反射仍是这种近似的局限。
+
+连续运动保留 661 帧 PNG，按源顺序转成无声视频。下例为单层照明，移除 `-Only=R3` 可复测全灯。把 `wind` 换成 `glide` 可核对分级过渡。每次换新轮次，录像耗时含压缩和写盘，性能另见[GPU 核验](gpu.md)。
+
+```bash
+run_farm_hz --run "movie-$id" --capture -- -Sample "${light[@]}" \
+  -FarmReplay=demo -View=wind -Only=R3 -Warmup=90 -SaveEvery=1
 ffmpeg -framerate 60 -start_number 0 -i "$out/movie-$id/main_%06d.png" \
   -c:v libx264 -preset fast -crf 15 -pix_fmt yuv420p -movflags +faststart -an "$out/movie-$id/demo.mp4"
 ```
@@ -84,11 +115,11 @@ $p -m visual_simulation.ue.optics "$samples/flight.jsonl" "$out/native-$id" \
 
 ```bash
 run_farm_hz --run "windows-$id" --package Win64
-run_farm_hz --run "win-replay-$id" --game "windows-$id" -- -FarmReplay=demo -Detail -Baked -Temporal -AisleShadows
+run_farm_hz --run "win-replay-$id" --game "windows-$id" -- -FarmReplay=demo "${show[@]}"
 run_farm_hz --run "linux-$id" --package Linux
 ```
 
-两种架构可独立打包。第二条命令复测第一条已归档的 Win64 版本，后续源码改动须重新打包才能生效。HZ 使用 UAT BuildCookRun，输出到 `F:\UE\Benchmarks\Task8\dist\轮次名` 并将对应架构的 tar 和日志取回。Windows 进入该轮次的 `Windows` 子目录运行 `Show.cmd`。可将两地数据目录 `data` 和只读样本目录 `samples` 放在启动脚本旁边。缺少本地副本时脚本读取 HZ 上述 F 盘路径。仅内部使用，游戏运行库和只读样本不提交 Git。
+两个打包目标单独执行。第二条命令复测第一条已归档的 Win64 版本，后续源码改动须重新打包才能生效。HZ 使用 UAT BuildCookRun，输出到 `F:\UE\Benchmarks\Task8\dist\轮次名` 并将对应架构的 tar 和日志取回。Windows 进入该轮次的 `Windows` 子目录运行 `Show.cmd`。用 `TestWindow.cmd` 在已登录的 HZ 桌面采集 1080p 窗口帧间隔，保持窗口可见并等待两轮回放结束。可将两地数据目录 `data` 和只读样本目录 `samples` 放在启动脚本旁边。缺少本地副本时脚本读取 HZ 上述 F 盘路径。仅内部使用，游戏运行库和只读样本不提交 Git。
 
 Linux 打包需要 Launcher 中 UE 5.9 的 Linux 目标平台和匹配的 v26 SDK。仅有 clang 不能完成编译。先确认 `Engine\Binaries\Linux\UnrealGame.target` 存在。Ubuntu 取回后将 Linux.tar 解到新目录，选择实际的 Linux 游戏二进制，必要时补执行位。
 
@@ -117,11 +148,14 @@ bash tests/run.sh --tests tests/visual_simulation
 
 ## 改动位置
 
-- [export.py](export.py) 读取原始模型、印刷层和器官表。[surface.py](surface.py) 生成颜色和线性高度、粗糙度、透光图集。[detail.py](detail.py) 细分展示用果实，保留 UV 缝、关节和扭转臂。
-- [C++ 运行插件](StrawberrySim/Plugins/Strawberry/Source/Strawberry/Private) 的 FarmGeometry 构建场景和照明，FarmState 处理坐标、时序和运动，FarmOptics 独立投影、读回和异步编码，FarmMode 驱动回放。[材质脚本](StrawberrySim/Content/Python/farm_material.py) 连接着色器与材质参数。
-- [bridge.py](bridge.py) 和 [Qt 适配器](../workbench/unreal.py) 仅传状态。[sensor.py](sensor.py) 管理本机图像回传。SITL 使用显式 `video.backend: ue`，旧计划的默认后端不变。
+- [export.py](export.py) 导出原生网格和印刷层。[presentation.py](presentation.py) 按根部将植株分块，在 [botany.py](botany.py) 调整株型、叶片与花序，在 [fruit.py](fruit.py) 调整萼片与籽窝。三档都保留 UV1、关节和扭转臂。
+- [industrial.py](industrial.py) 统一构建灯具与矩形光源的尺寸和朝向。[bounce.py](bounce.py) 生成分组反射系数。[airframe.py](airframe.py) 在原机体枢轴上增加装配细节。[surface.py](surface.py) 生成颜色、高度、粗糙度和透光图集。
+- [C++ 插件](StrawberrySim/Plugins/Strawberry/Source/Strawberry/Private) 中 FarmGeometry 加载数据，FarmMesh 构建共享网格和分级，FarmLighting 管理灯组，FarmState 处理姿态、相位与风，FarmOptics 独立投影和异步读回。FarmMode 驱动回放，FarmTiming 记录游戏线程、渲染线程和 GPU 阶段。
+- [bridge.py](bridge.py) 和 [Qt 适配器](../workbench/unreal.py) 仅传状态。[sensor.py](sensor.py) 管理本机图像回传。隔离 SITL 使用显式 `video.backend: ue`，旧计划的默认后端不变。
 
-## 结果边界
+## 旧版全厂结果边界
+
+以下为上轮工程的历史记录。本轮六米样板的交互窗口和整厂性能需分别验证。
 
 2026-12-25，HZ，UE 5.9.0，Win64 Development，RX 9070 XT。下表用 11 秒、661 个源状态的演示，预热后不存截图。主画质档和三视角的主画面都为 1080p。三视角使用原始几何、动态灯影和主画面 TSR。双路为原生像素，30 Hz 从源序列间隔曝光，首尾均计入。
 

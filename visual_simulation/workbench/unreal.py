@@ -72,9 +72,10 @@ class UnrealPreview(QTcpServer):
                 data = Path(os.environ["VISUAL_SIM_UE_DATA"]).expanduser().resolve()
                 if not data.is_dir():
                     raise ValueError(f"UE 资产目录不存在  {data}")
-                self.process.start(str(Path(binary).expanduser().resolve()), [
-                    f"-StatePort={self.serverPort()}", f"-Farm={self.site}", f"-FarmData={data}",
-                ])
+                args = [f"-StatePort={self.serverPort()}", f"-Farm={self.site}", f"-FarmData={data}"]
+                if (data / self.site / "detail" / "scene.json").is_file():
+                    args.extend(["-Detail", "-FarmProfile=Live"])
+                self.process.start(str(Path(binary).expanduser().resolve()), args)
         except (KeyError, OSError, ValueError) as exc:
             self.stop(f"无法启动 UE 观察  {exc}")
 

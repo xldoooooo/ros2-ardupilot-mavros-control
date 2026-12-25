@@ -45,8 +45,8 @@ SOURCE_TYPES = {".uproject", ".uplugin", ".cs", ".ini", ".cpp", ".h", ".ush", ".
                 ".uasset", ".umap"}
 # Only the generated optical layers and metric meshes produced by export.py and bake.py.
 FARM_DATA = re.compile(
-    r"(fuyang|jiande)/((detail/)?(geometry\.bin|scene\.json)|static\.bin|"
-    r"(aircraft|hall)(\.jpg|-(fine|relief)\.png)|slab\.jpg|bracket\.png|(plate|tag|tape)-\d+\.png)"
+    r"(fuyang|jiande)/(((?:sample|detail)/)?(geometry\.bin|scene\.json|bounce\.json)|static\.bin|"
+    r"(aircraft|hall)\.jpg|(aircraft|hall|berries|slab)-(fine|relief)\.png|slab\.jpg|bracket\.png|(plate|tag|tape)-\d+\.png)"
 )
 
 
@@ -160,6 +160,8 @@ def fetch(source, dest, items, base):
             if digest(file) != h:
                 raise RuntimeError(n)
             (dest / n).parent.mkdir(exist_ok=True, parents=True)
+            # Windows SFTP assigns executable bits to binary materials and images.
+            file.chmod(0o644)
             file.replace(dest / n)
 
 
@@ -232,6 +234,8 @@ def main():
     parser.add_argument("--build", action="store_true")
     parser.add_argument("--materials", action="store_true")
     parser.add_argument("--capture", action="store_true")
+    parser.add_argument("--measure", action="store_true", help="Collect per-process GPU counters during capture")
+    parser.add_argument("--window", action="store_true", help="Render to a real window and record Present events when measuring")
     parser.add_argument("--package", choices=("Linux", "Win64"))
     parser.add_argument("--game", help="Capture a previously packaged Win64 run, without rebuilding the editor")
     parser.add_argument("--tunnel", type=int)
@@ -245,6 +249,8 @@ def main():
         parser.error("--game requires --run and is an independent capture")
     if (args.get or args.build or args.materials or args.capture or args.package) and not args.run:
         parser.error("provide --run")
+    if (args.measure or args.window) and not (args.capture or args.game):
+        parser.error("measurement and window switches require --capture or --game")
     preflight()
     if args.get:
         return collect(args.run, args.output)
@@ -255,7 +261,7 @@ def main():
         sync(args.data, BENCH + "/data", ("fuyang", "jiande"), state.with_name("data.json"))
     if not args.run:
         return
-    switches = " ".join("-" + k for k in ("build", "materials", "capture") if getattr(args, k))
+    switches = " ".join("-" + k for k in ("build", "materials", "capture", "measure", "window") if getattr(args, k))
     if args.package:
         switches += f" -Package {args.package}"
     if args.game:

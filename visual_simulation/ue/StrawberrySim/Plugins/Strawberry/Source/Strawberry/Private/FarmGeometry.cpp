@@ -1,10 +1,12 @@
 // Decode the shared metre-scale Rig prototypes. Preserve UV1 for every instance.
 #include "FarmMode.h"
+#include "FarmProfile.h"
 #include "FarmNanite.h"
+#include "FarmMesh.h"
+#include "ImageCore.h"
 #include "Components/StaticMeshComponent.h"
 #include "Engine/StaticMesh.h"
-#include "Components/PointLightComponent.h"
-#include "Components/RectLightComponent.h"
+#include "StaticMeshResources.h"
 #include "Dom/JsonObject.h"
 #include "Engine/Texture2D.h"
 #include "ImageUtils.h"
@@ -17,19 +19,28 @@ namespace
 constexpr int32 TableWidth = 256; // Matches Canopy.ush and Rig.LUT_WIDTH.
 constexpr int32 Columns = 14; // Position, normal, UV0, UV1, lever and surface ID.
 
+bool IsFruitLens(const FString& Lens)
+{
+    return Lens == TEXT("berries") || Lens == TEXT("calyx") || Lens == TEXT("seeds") ||
+           Lens == TEXT("skin") || Lens == TEXT("truss") || Lens == TEXT("portrait") ||
+           Lens == TEXT("harvest");
+}
+
 FVector FromENU(const float* V)
 {
     return FVector(V[0], -V[1], V[2]);
 }
 
 // The GLB winding maps to UE's clockwise winding after the Y reflection.
-bool DecodeMesh(const FJsonObject& Info, const TArray<uint8>& Data, FProcMeshSection& Section)
+bool DecodeMesh(const FJsonObject& Info, const TArray64<uint8>& Data, FProcMeshSection& Section)
 {
-    const int32 Offset = Info.GetIntegerField(TEXT("offset"));
+    // Individual patches use 32-bit indices. Their combined archive can exceed 2 GiB.
+    int64 Offset;
+    if (!Info.TryGetNumberField(TEXT("offset"), Offset)) return false;
     const int32 Vertices = Info.GetIntegerField(TEXT("vertices"));
     const int32 Indices = Info.GetIntegerField(TEXT("indices"));
     if (Offset < 0 || Offset % 4 || Vertices <= 0 || Indices <= 0 || Indices % 3 ||
-        Offset + int64(Vertices) * Columns * 4 + int64(Indices) * 4 > Data.Num()) return false;
+        int64(Vertices) * Columns * 4 + int64(Indices) * 4 > Data.Num() - Offset) return false;
     const float* V = reinterpret_cast<const float*>(Data.GetData() + Offset);
     Section.ProcVertexBuffer.SetNum(Vertices);
     for (FProcMeshVertex& Vertex : Section.ProcVertexBuffer)
@@ -53,46 +64,225 @@ bool DecodeMesh(const FJsonObject& Info, const TArray<uint8>& Data, FProcMeshSec
 }
 }
 
+namespace
+{
+// The package contains no cooked farm textures. Supply real linear-light mips for
+// oblique trays and shrinking foliage, stopping before neighbouring tiles bleed.
+UTexture2D* LoadTexture(const FString& Path, bool SRGB, bool Atlas)
+{
+    FImage Pixels;
+    if (!FImageUtils::LoadImage(*Path, Pixels)) return nullptr;
+    Pixels.GammaSpace = SRGB ? EGammaSpace::sRGB : EGammaSpace::Linear;
+    Pixels.ChangeFormat(ERawImageFormat::BGRA8, Pixels.GammaSpace);
+    UTexture2D* Texture = UTexture2D::CreateTransient(Pixels.SizeX, Pixels.SizeY, PF_B8G8R8A8, NAME_None, Pixels.RawData);
+    if (!Texture) return nullptr;
+    Texture->SRGB = SRGB;
+    // Preserve the diode pitch and slab grain under highly oblique views.
+    Texture->LODGroup = TEXTUREGROUP_World;
+    Texture->Filter = Atlas ? TF_Default : TF_Trilinear;
+    Texture->AddressX = Texture->AddressY = TA_Clamp;
+    if (Atlas)
+    {
+        // The 8 x 8 atlases have a 2.5% border. Keep at least 32 texels per cell.
+        const int32 MinWidth = Pixels.SizeX == Pixels.SizeY ? 256 : 128;
+        while (Pixels.SizeX > MinWidth && Pixels.SizeY > 64)
+        {
+            FImageCore::ResizeImageInPlace(Pixels, Pixels.SizeX / 2, Pixels.SizeY / 2);
+            auto* Mip = new FTexture2DMipMap();
+            Mip->SizeX = Pixels.SizeX;
+            Mip->SizeY = Pixels.SizeY;
+            Mip->SizeZ = 1;
+            Mip->BulkData.Lock(LOCK_READ_WRITE);
+            void* Ptr = Mip->BulkData.Realloc(Pixels.RawData.Num());
+            FMemory::Memcpy(Ptr, Pixels.RawData.GetData(), Pixels.RawData.Num());
+            Mip->BulkData.Unlock();
+            Texture->GetPlatformData()->Mips.Add(Mip);
+        }
+    }
+    Texture->UpdateResource();
+    return Texture;
+}
+
+// UV0 moves to a 4096x2048 tile per ripeness. UV1 is always the physics binding.
+void BerryUV(FProcMeshSection& Section)
+{
+    for (auto& Vertex : Section.ProcVertexBuffer)
+    {
+        if (Vertex.UV3.Y != 4) continue;
+        const FVector2D P = Vertex.UV0 * 8;
+        const int32 U = FMath::FloorToInt(P.X);
+        const int32 V = FMath::FloorToInt(P.Y);
+        const int32 Cell = V * 8 + U == 24 ? 3 : V * 8 + U - 52;
+        Vertex.UV0 = .5 * FVector2D(P.X - U + (Cell % 2), P.Y - V + (Cell / 2));
+    }
+}
+
+// Separate the rotating solid blades and the exposure-integrated translucent surface.
+FProcMeshSection Subset(const FProcMeshSection& Source, int32 Slot)
+{
+    FProcMeshSection Out;
+    TArray<int32> Remap;
+    Remap.Init(INDEX_NONE, Source.ProcVertexBuffer.Num());
+    for (uint32 Id : Source.ProcIndexBuffer)
+    {
+        const auto& V = Source.ProcVertexBuffer[Id];
+        const int32 Kind = int32(V.UV3.Y);
+        if (Kind != Slot) continue;
+        if (Remap[Id] == INDEX_NONE)
+        {
+            Remap[Id] = Out.ProcVertexBuffer.Add(V);
+            Out.SectionLocalBox += V.Position;
+        }
+        Out.ProcIndexBuffer.Add(Remap[Id]);
+    }
+    return Out;
+}
+
+UTexture2D* StateTable(int32 Rows)
+{
+    UTexture2D* Result = UTexture2D::CreateTransient(TableWidth, Rows, PF_A32B32G32R32F);
+    Result->SRGB = false;
+    Result->Filter = TF_Nearest;
+    Result->UpdateResource();
+    return Result;
+}
+}
+
 // Load only local simulation assets. All distances are converted once at this boundary.
 bool AFarmMode::Import(const FString& Folder)
 {
     FString Json;
-    TArray<uint8> Data;
+    TArray64<uint8> Data;
     TSharedPtr<FJsonObject> Scene;
-    const FString Geometry = FParse::Param(FCommandLine::Get(), TEXT("Detail")) ? Folder / TEXT("detail") : Folder;
+    const TCHAR* Cmd = FarmArguments();
+    const FString Geometry = bSample ? Folder / TEXT("sample") : bShowcase ? Folder / TEXT("detail") : Folder;
     if (!FFileHelper::LoadFileToString(Json, *(Geometry / TEXT("scene.json"))) ||
         !FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Json), Scene) ||
         !FFileHelper::LoadFileToArray(Data, *(Geometry / TEXT("geometry.bin")))) return false;
-    UMaterialInterface* Solid = LoadObject<UMaterialInterface>(nullptr, TEXT("/Game/Farm/M_Farm.M_Farm"));
-    UMaterialInterface* Plant = LoadObject<UMaterialInterface>(nullptr, TEXT("/Game/Farm/M_Plant.M_Plant"));
-    if (!Solid || !Plant) return false;
-    const float Half = Scene->GetNumberField(TEXT("half_width"));
+    auto MaterialAt = [](const FString& Label)
+    {
+        return LoadObject<UMaterialInterface>(nullptr, *(TEXT("/Game/Farm/M_") + Label + TEXT(".M_") + Label));
+    };
+    auto* Solid = MaterialAt(TEXT("Farm"));
+    auto* Plant = MaterialAt(TEXT("Plant"));
+    auto* Berry = MaterialAt(TEXT("Berry"));
+    auto* Glass = MaterialAt(TEXT("Glass"));
+    auto* Disc = MaterialAt(TEXT("Shutter"));
+    if (!Solid || !Plant || !Berry || !Glass || !Disc) return false;
     Organs = Scene->GetIntegerField(TEXT("organ_count"));
     if (Organs <= 0 || Organs > 1000000) return false;
     const int32 Rows = FMath::DivideAndRoundUp(Organs, TableWidth);
     Motion.SetNumZeroed(TableWidth * Rows);
-    Table = UTexture2D::CreateTransient(TableWidth, Rows, PF_A32B32G32R32F);
-    Table->SRGB = false;
-    Table->Filter = TF_Nearest;
-    Table->UpdateResource();
+    Table = StateTable(Rows);
+    Previous = StateTable(Rows);
 
+    const auto& Descriptions = Scene->GetArrayField(TEXT("meshes"));
     TArray<FProcMeshSection> Meshes;
-    for (const auto& Value : Scene->GetArrayField(TEXT("meshes")))
+    Meshes.SetNum(Descriptions.Num());
+    auto Retrieve = [&](int32 Index) -> FProcMeshSection*
     {
-        if (!DecodeMesh(*Value->AsObject(), Data, Meshes.AddDefaulted_GetRef())) return false;
-    }
-    const bool Slice = FParse::Param(FCommandLine::Get(), TEXT("Slice"));
-    const bool LeafShadows = !FParse::Param(FCommandLine::Get(), TEXT("NoLeafShadows"));
+        if (!Meshes.IsValidIndex(Index)) return nullptr;
+        auto& Section = Meshes[Index];
+        if (!Section.ProcVertexBuffer.Num() && !DecodeMesh(*Descriptions[Index]->AsObject(), Data, Section))
+            return nullptr;
+        return &Section;
+    };
+    const bool LeafShadows = !FParse::Param(Cmd, TEXT("NoLeafShadows"));
+    const bool Cards = bShowcase && FParse::Param(Cmd, TEXT("SurfaceCards"));
+    int32 CardCount = 0;
+    // Sub-pixel achenes belong in the packed atlas during a walk or an inspection.
+    // Only load their tessellated prototype and large texture for close photography.
+    bool Relief = FParse::Param(Cmd, TEXT("FruitRelief"));
+    for (const FString& Lens : Shots)
+        Relief |= IsFruitLens(Lens);
+    const bool HiFruit = bShowcase && (Relief || IsFruitLens(View)) &&
+                         FPaths::FileExists(Folder / TEXT("berries-fine.png"));
+    const bool TrackWind = FParse::Param(Cmd, TEXT("RayWind")) || FParse::Param(Cmd, TEXT("Mega")) ||
+                           FParse::Param(Cmd, TEXT("PathReference")) ||
+                           FParse::Param(Cmd, TEXT("RayShadows")) || FParse::Param(Cmd, TEXT("Lumen")) ||
+                           FParse::Param(Cmd, TEXT("LumenReflections"));
+    const bool AlwaysUpdate = FParse::Param(Cmd, TEXT("RayWind"));
+    if (TrackWind && !AlwaysUpdate) OrganPatch.Init(INDEX_NONE, Organs);
+    TMap<int32, TSet<int32>> PatchJoints;
+    TMap<int32, UStaticMesh*> Patches;
     TMap<FString, UTexture2D*> Textures;
-    TMap<FString, UMaterialInstanceDynamic*> Rigid;
+    TMap<FString, UMaterialInstanceDynamic*> Surfaces;
+    float LeafScatter = 1, LeafCool = 0, LeafSpecular = .17f, Wear = 0;
+    if (bShowcase)
+    {
+        FParse::Value(Cmd, TEXT("LeafScatter="), LeafScatter);
+        FParse::Value(Cmd, TEXT("LeafCool="), LeafCool);
+        FParse::Value(Cmd, TEXT("LeafSpecular="), LeafSpecular);
+        FParse::Value(Cmd, TEXT("Wear="), Wear);
+        UE_LOG(LogFarm, Display, TEXT("Foliage transmission=%.2f cool=%.2f specular=%.3f"),
+               LeafScatter, LeafCool, LeafSpecular);
+    }
+    auto MakeSurface = [&](UMaterialInterface* Parent, const FString& Image, int32 Instance)
+        -> UMaterialInstanceDynamic*
+    {
+        const FString Key = FString::Printf(TEXT("%s:%s:%d"), *Parent->GetName(), *Image, Instance);
+        if (auto* Cached = Surfaces.FindRef(Key)) return Cached;
+        const FString Base = FPaths::GetBaseFilename(Image);
+        const bool Atlas = Base == TEXT("hall") || Base == TEXT("aircraft") || Base == TEXT("berries")
+                           || (bShowcase && Base == TEXT("slab"));
+        auto Load = [&](const FString& File, bool SRGB)
+        {
+            UTexture2D*& Texture = Textures.FindOrAdd(File);
+            if (!Texture) Texture = LoadTexture(Folder / File, SRGB, Atlas);
+            return Texture;
+        };
+        UTexture2D* Color = Load(Atlas ? Base + TEXT("-fine.png") : Image, true);
+        if (!Color) return nullptr;
+        auto* Material = UMaterialInstanceDynamic::Create(Parent, this);
+        Material->SetTextureParameterValue(TEXT("Atlas"), Color);
+        if (bShowcase && Base == TEXT("hall") && Parent == Solid)
+        {
+            Material->SetScalarParameterValue(TEXT("Hall"), Farm == TEXT("jiande") ? 1.6f : 1.f);
+            Material->SetScalarParameterValue(TEXT("Wear"), Wear);
+        }
+        UTexture2D* Layer = nullptr;
+        if (Atlas) Layer = Load(Base + TEXT("-relief.png"), false);
+        else
+        {
+            UTexture2D*& Flat = Textures.FindOrAdd(TEXT("_flat"));
+            if (!Flat)
+            {
+                static constexpr uint8 Pixel[] = {0, 145, 128, 255};
+                Flat = UTexture2D::CreateTransient(1, 1, PF_B8G8R8A8, NAME_None, Pixel);
+                Flat->SRGB = false;
+                Flat->UpdateResource();
+            }
+            Layer = Flat;
+        }
+        if (!Layer) return nullptr;
+        Material->SetTextureParameterValue(TEXT("Relief"), Layer);
+        if (Parent == Plant || Parent == Berry)
+        {
+            Material->SetScalarParameterValue(TEXT("Exhibit"), bShowcase ? 1.f : 0.f);
+            if (bShowcase && Parent == Plant)
+            {
+                Material->SetScalarParameterValue(TEXT("LeafSpecular"), LeafSpecular);
+                Material->SetScalarParameterValue(TEXT("LeafScatter"), LeafScatter);
+                Material->SetScalarParameterValue(TEXT("LeafCool"), LeafCool);
+                Material->SetScalarParameterValue(TEXT("Centered"), FParse::Param(Cmd, TEXT("SmoothLeaves")) ? 1.f : 0.f);
+            }
+            Material->SetTextureParameterValue(TEXT("Motion"), Table);
+            Material->SetTextureParameterValue(TEXT("Previous"), Previous);
+            Material->SetScalarParameterValue(TEXT("First"), Instance);
+        }
+        Surfaces.Add(Key, Material);
+        return Material;
+    };
     TArray<uint8> Baked;
     int32 ShadeIndex = 0;
-    if (FParse::Param(FCommandLine::Get(), TEXT("Baked")) &&
+    if (FParse::Param(Cmd, TEXT("Baked")) && !bShowcase &&
         !FFileHelper::LoadFileToArray(Baked, *(Folder / TEXT("static.bin")))) return false;
 #if WITH_EDITOR
     TMap<int32, UStaticMesh*> Racks;
-    const bool Nanite = FParse::Param(FCommandLine::Get(), TEXT("RackNanite"));
+    const bool Nanite = FParse::Param(Cmd, TEXT("RackNanite"));
 #endif
+    TMap<int32, UStaticMesh*> Rigid;
+    if (bShowcase) Lighting.WorkLights(*Scene);
     int32 Total = 0, Blocks = 0;
     for (const auto& Value : Scene->GetArrayField(TEXT("parts")))
     {
@@ -105,77 +295,105 @@ bool AFarmMode::Import(const FString& Folder)
         const int32 Count = Part.GetIntegerField(TEXT("count"));
         const int32 Mesh = Part.GetIntegerField(TEXT("mesh"));
         if (!Meshes.IsValidIndex(Mesh) || Begin < 0 || Count < 0 || int64(Begin) + Count > Organs) return false;
-        // Rigid beds span the entire hall. Keep their structure in the short prototype.
-        if (Count && Slice && (Center.X < 4 || Center.X > 10)) continue;
         const FString Image = Part.GetStringField(TEXT("texture"));
         if (Image != FPaths::GetCleanFilename(Image)) return false;
-        UMaterialInstanceDynamic* Material = Count ? nullptr : Rigid.FindRef(Image);
-        if (!Material)
+        if (Count)
         {
-            const FString Base = FPaths::GetBaseFilename(Image);
-            const FString Fine = Base + TEXT("-fine.png");
-            const FString Relief = Base + TEXT("-relief.png");
-            const bool Detailed = FPaths::FileExists(Folder / Fine);
-            auto Load = [&](const FString& Key, bool SRGB) -> UTexture2D*
+            bool Foliage = false;
+            Part.TryGetBoolField(TEXT("foliage"), Foliage);
+            auto* Leaves = MakeSurface(Plant, Image, Begin);
+            auto* Fruit = Foliage ? nullptr : MakeSurface(Berry, HiFruit ? TEXT("berries.png") : Image, Begin);
+            if (!Leaves || (!Foliage && !Fruit)) return false;
+            UStaticMesh*& Patch = Patches.FindOrAdd(Mesh);
+            if (!Patch)
             {
-                UTexture2D*& Tex = Textures.FindOrAdd(Key);
-                if (!Tex)
+                TArray<int32> Indices{Mesh};
+                if (Part.HasField(TEXT("lods")))
+                    for (const auto& Level : Part.GetArrayField(TEXT("lods"))) Indices.Add(int32(Level->AsNumber()));
+                if (bShowcase && !HiFruit && !Foliage && Indices.Num() == 3) Indices.RemoveAt(0);
+                TArray<const FProcMeshSection*> Levels;
+                for (int32 Index : Indices)
                 {
-                    Tex = FImageUtils::ImportFileAsTexture2D(Folder / Key);
-                    if (Tex)
-                    {
-                        Tex->SRGB = SRGB;
-                        Tex->AddressX = Tex->AddressY = TA_Clamp;
-                        Tex->UpdateResource();
-                    }
+                    auto* Level = Retrieve(Index);
+                    if (!Level) return false;
+                    if (HiFruit && !Foliage) BerryUV(*Level);
+                    Levels.Add(Level);
                 }
-                return Tex;
-            };
-            UTexture2D* Color = Load(Detailed ? Fine : Image, true);
-            if (!Color) return false;
-            Material = UMaterialInstanceDynamic::Create(Count ? Plant : Solid, this);
-            Material->SetTextureParameterValue(TEXT("Atlas"), Color);
-            if (Detailed)
-            {
-                UTexture2D* Layer = Load(Relief, false);
-                if (!Layer) return false;
-                Material->SetTextureParameterValue(TEXT("Relief"), Layer);
+                if (!OrganPatch.IsEmpty())
+                {
+                    auto& Joints = PatchJoints.Add(Mesh);
+                    for (const auto& V : Levels[0]->ProcVertexBuffer)
+                        Joints.Add(FMath::RoundToInt(V.UV1.X));
+                }
+                Patch = Foliage ? BuildFarmMesh(Levels, Plant) : BuildFarmMesh(Levels, Plant, 4, Berry);
+                if (!Patch) return false;
+                if (Patches.Num() == 1 && Levels.Num() == 3)
+                {
+                    const auto* LODs = Patch->GetRenderData()->ScreenSize;
+                    UE_LOG(LogFarm, Display, TEXT("First plant screen sizes=%.3f %.3f"), LODs[1].Default, LODs[2].Default);
+                }
+                for (int32 Index : Indices) Meshes[Index] = FProcMeshSection();
             }
-            else
+            auto* Canopy = NewObject<UStaticMeshComponent>(this);
+            Canopy->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+            Canopy->SetStaticMesh(Patch);
+            Canopy->SetMaterial(0, Leaves);
+            if (Fruit) Canopy->SetMaterial(1, Fruit);
+            Canopy->SetCastShadow(LeafShadows);
+            Canopy->SetEvaluateWorldPositionOffset(true);
+            Canopy->SetBoundsScale(FarmBoundsScale);
+            Canopy->SetWorldLocation(100 * Center);
+            Canopy->RegisterComponent();
+            if (LodTrace) LodTrace->Add(Id, Canopy);
+            // UE 5.9 ignores this setter until registration has created the scene proxy.
+            if (AlwaysUpdate) Canopy->SetEvaluateWorldPositionOffsetInRayTracing(true);
+            if (!OrganPatch.IsEmpty())
             {
-                static constexpr uint8 Pixel[] = {0, 145, 128, 255};
-                UTexture2D* Flat = UTexture2D::CreateTransient(1, 1, PF_B8G8R8A8, NAME_None, Pixel);
-                Flat->SRGB = false;
-                Flat->UpdateResource();
-                Material->SetTextureParameterValue(TEXT("Relief"), Flat);
+                const int32 Index = WindPatches.Add(FWindPatch{Canopy});
+                for (int32 Joint : PatchJoints.FindChecked(Mesh))
+                {
+                    if (Joint < 0 || Joint >= Count || OrganPatch[Begin + Joint] != INDEX_NONE) return false;
+                    OrganPatch[Begin + Joint] = Index;
+                }
             }
-            Material->SetScalarParameterValue(TEXT("Aisle"), Half);
-            Material->SetScalarParameterValue(TEXT("Pitch"), Scene->GetNumberField(TEXT("pitch")));
-            Material->SetScalarParameterValue(TEXT("Lip"), Scene->GetNumberField(TEXT("first_lip")));
-            if (Count)
-            {
-                Material->SetTextureParameterValue(TEXT("Motion"), Table);
-                Material->SetScalarParameterValue(TEXT("First"), Begin);
-                ++Blocks;
-            }
-            else Rigid.Add(Image, Material);
+            ++Blocks;
+            Total += Patch->GetRenderData()->LODResources[0].GetNumTriangles();
+            continue;
         }
-        FProcMeshSection& Section = Meshes[Mesh];
-        if (!Baked.IsEmpty() && !Aircraft && !Count)
+        auto* Section = Retrieve(Mesh);
+        if (!Section) return false;
+        int32 Group = INDEX_NONE;
+        if (Id.StartsWith(TEXT("bed-")) || Id.StartsWith(TEXT("lights-")) || Id == TEXT("roof"))
         {
-            // Static irradiance is per instance. A shared prototype is copied at registration.
-            if (Section.ProcVertexBuffer.Num() > Baked.Num() - ShadeIndex) return false;
-            for (auto& V : Section.ProcVertexBuffer)
+            for (const auto& V : Section->ProcVertexBuffer)
+                if (V.UV3.Y == 2) { Group = FMath::RoundToInt(V.UV1.X); break; }
+            if (Group > FFarmLighting::Roof || Group < INDEX_NONE) return false;
+            if (!bShowcase && Part.HasField(TEXT("group"))) Group = Part.GetIntegerField(TEXT("group"));
+            // Rigid diffuser vertices have no twist lever. Reuse its free Z
+            // channel for the exact driver loss, leaving all organ UVs untouched.
+            if (Group >= 0 && Group <= FFarmLighting::Roof)
+                for (auto& V : Section->ProcVertexBuffer)
+                    if (V.UV3.Y == 2 || V.UV3.Y == 10)
+                        V.UV3.X = Lighting.Reduction(Group, Center.X + V.Position.X * .01);
+        }
+        auto* Material = MakeSurface(Solid, Image, Group);
+        if (!Material) return false;
+        if (Group != INDEX_NONE) Lighting.Lens(Group, Material);
+        if (!Baked.IsEmpty() && !Aircraft)
+        {
+            if (Section->ProcVertexBuffer.Num() > Baked.Num() - ShadeIndex) return false;
+            for (auto& V : Section->ProcVertexBuffer)
             {
                 const uint8 AO = Baked[ShadeIndex++];
                 V.Color = FColor(AO, AO, AO, 255);
             }
         }
+        Total += Section->ProcIndexBuffer.Num() / 3;
 #if WITH_EDITOR
-        if (Nanite && !Aircraft && !Count && Image == TEXT("hall.jpg"))
+        if (Nanite && !Aircraft && Image == TEXT("hall.jpg"))
         {
             UStaticMesh*& Rack = Racks.FindOrAdd(Mesh);
-            if (!Rack || !Baked.IsEmpty()) Rack = BuildRackMesh(Section, Material->GetMaterial());
+            if (!Rack || !Baked.IsEmpty()) Rack = BuildRackMesh(*Section, Solid);
             if (!Rack) return false;
             auto* Static = NewObject<UStaticMeshComponent>(this);
             Static->SetCollisionEnabled(ECollisionEnabled::NoCollision);
@@ -183,91 +401,59 @@ bool AFarmMode::Import(const FString& Folder)
             Static->SetMaterial(0, Material);
             Static->SetWorldLocation(100 * Center);
             Static->RegisterComponent();
-            Total += Section.ProcIndexBuffer.Num() / 3;
             continue;
         }
 #endif
-        auto* Component = NewObject<UProceduralMeshComponent>(this);
+        UStaticMesh* Shape = nullptr;
+        const bool Rotor = Aircraft && bShowcase && Id.StartsWith(TEXT("rotor"));
+        if (Rotor)
+        {
+            auto* FilmMaterial = MakeSurface(Disc, Image, Discs.Num());
+            if (!FilmMaterial) return false;
+            const auto BladePart = Subset(*Section, 9);
+            const auto FilmPart = Subset(*Section, 8);
+            Shape = BuildFarmMesh({&BladePart}, Material);
+            auto* Spinning = BuildFarmMesh({&FilmPart}, FilmMaterial);
+            if (!Spinning) return false;
+            Blades.Add(Id, Shape);
+            Discs.Add(Id, Spinning);
+        }
+        else
+        {
+            auto*& Prototype = Rigid.FindOrAdd(Mesh);
+            if (!Prototype || !Baked.IsEmpty())
+            {
+                if (Aircraft && bShowcase)
+                    Prototype = BuildFarmMesh({Section}, Solid, 7, Glass);
+                else
+                    Prototype = BuildFarmMesh({Section}, Solid);
+                if (Cards && !Aircraft && Prototype) CardCount += BuildFarmCards(Prototype);
+            }
+            Shape = Prototype;
+        }
+        if (!Shape) return false;
+        auto* Component = NewObject<UStaticMeshComponent>(this);
         Component->SetCollisionEnabled(ECollisionEnabled::NoCollision);
-        Component->SetCastShadow(!Count || LeafShadows);
-        Component->SetProcMeshSection(0, Meshes[Mesh]);
-        Component->SetMaterial(0, Material);
+        if (!Aircraft) Component->SetMobility(EComponentMobility::Static);
+        Component->SetStaticMesh(Shape);
+        if (!Rotor) Component->SetMaterial(0, Material);
         Component->SetWorldLocation(100 * Center);
-        if (Count) Component->SetBoundsScale(1.2f);
         Component->RegisterComponent();
         if (Aircraft)
         {
             Body.Add(Id, Component);
             Pivots.Add(Id, 100 * Center);
         }
-        Total += Meshes[Mesh].ProcIndexBuffer.Num() / 3;
     }
     if (ShadeIndex != Baked.Num()) return false;
-    UE_LOG(LogFarm, Display, TEXT("Baked rigid vertices=%d"), ShadeIndex);
+    if (Cards) UE_LOG(LogFarm, Display, TEXT("Lumen rigid cards=%d"), CardCount);
+    UE_LOG(LogFarm, Display, TEXT("Baked rigid vertices=%d, patches=%d, berry atlas=%d"), ShadeIndex, Patches.Num(), HiFruit);
 #if WITH_EDITOR
     UE_LOG(LogFarm, Display, TEXT("Nanite rigid prototypes=%d"), Racks.Num());
 #endif
-    Lighting(Half);
-    UE_LOG(LogFarm, Display, TEXT("Imported %d triangles, %d organs, %d blocks, %d aircraft nodes, %d textures"),
+    if (!Lighting.Load(this, *Scene, Geometry)) return false;
+    Lighting.Save(Output / TEXT("lighting.csv"));
+    UE_LOG(LogFarm, Display, TEXT("Imported %d triangles at LOD0, %d organs, %d blocks, %d aircraft nodes, %d textures"),
            Total, Organs, Blocks, Body.Num(), Textures.Num());
     return Body.Num() == 6;
-}
-
-// Local lights complement the strip field. Do not bake moving objects into a lightmap.
-void AFarmMode::Lighting(float Half)
-{
-    for (int32 X = -1; X <= 31; X += 2)
-    {
-        auto* Light = NewObject<UPointLightComponent>(this);
-        Light->SetWorldLocation(FVector(100 * X, 0, 324));
-        Light->SetMobility(EComponentMobility::Movable);
-        Light->SetIntensityUnits(ELightUnits::Candelas);
-        Light->SetIntensity(4.8f);
-        Light->SetAttenuationRadius(420);
-        Light->SetSourceRadius(6);
-        Light->SetSourceLength(130);
-        Light->SetCastShadows(false);
-        Light->SetLightColor(FLinearColor(.84f,.90f,1.0f));
-        Light->RegisterComponent();
-    }
-    // Cool spill from the two stacks lifts the motor housings and carbon guards.
-    for (int32 X = 0; X < 32; X += 2)
-    {
-        auto* Fill = NewObject<UPointLightComponent>(this);
-        Fill->SetWorldLocation(FVector(X * 100, (X % 4 ? -1 : 1) * (100 * Half - 9), 183));
-        Fill->SetMobility(EComponentMobility::Movable);
-        Fill->SetIntensityUnits(ELightUnits::Candelas);
-        Fill->SetIntensity(.86f);
-        Fill->SetSourceLength(129);
-        Fill->SetSourceRadius(12);
-        Fill->SetAttenuationRadius(215);
-        Fill->SetCastShadows(false);
-        Fill->SetLightColor(FLinearColor(.86f,.95f,1.f));
-        Fill->RegisterComponent();
-    }
-    // Extend the two close-up fixtures along the aisle in the highest quality
-    // preset. Fade distant shadow maps independently for each observer.
-    const bool AisleShadows = FParse::Param(FCommandLine::Get(), TEXT("AisleShadows"));
-    for (int32 X = AisleShadows ? 225 : 625; X <= (AisleShadows ? 3025 : 625); X += 400)
-    {
-        for (int32 Side : {-1, 1})
-        {
-            auto* Key = NewObject<URectLightComponent>(this);
-            Key->SetWorldLocationAndRotation(FVector(X, Side * (100 * Half - 17), 275), FRotator(-78, Side * 90, 0));
-            Key->SetMobility(EComponentMobility::Movable);
-            Key->SetIntensityUnits(ELightUnits::Candelas);
-            Key->SetIntensity(3.8f);
-            Key->SetSourceWidth(154);
-            Key->SetSourceHeight(7);
-            Key->SetAttenuationRadius(335);
-            if (AisleShadows)
-            {
-                Key->SetMaxDrawDistance(800);
-                Key->SetMaxDistanceFadeRange(200);
-            }
-            Key->SetCastShadows(true);
-            Key->SetLightColor(FLinearColor(1.f, .94f, .97f));
-            Key->RegisterComponent();
-        }
-    }
 }

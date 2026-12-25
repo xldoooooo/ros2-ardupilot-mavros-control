@@ -3,12 +3,18 @@
 
 #include "CoreMinimal.h"
 #include "GameFramework/GameModeBase.h"
+#include "FarmLighting.h"
+#include "FarmTiming.h"
+#include "RHIResources.h"
 #include "FarmMode.generated.h"
 
-class UProceduralMeshComponent;
+class UMaterialInstanceDynamic;
+class UStaticMesh;
+class UStaticMeshComponent;
 class ACameraActor;
 class FReceiver;
 class FOptics;
+class FFarmLodTrace;
 
 struct FFarmFrame
 {
@@ -29,32 +35,71 @@ class AFarmMode : public AGameModeBase
     GENERATED_BODY()
 public:
     AFarmMode();
+    FFarmLighting Lighting;
+    void ResetViewHistory();
     virtual void StartPlay() override;
     virtual void Tick(float Delta) override;
     virtual void EndPlay(const EEndPlayReason::Type Reason) override;
 
 private:
+    TOptional<int32> SavedBuildBudget;
     bool Import(const FString& Folder);
     bool OpenReplay(const FString& Stem);
     bool Apply(const FFarmFrame& Frame, TArrayView<const uint8> Records);
-    void Lighting(float AisleWidth);
+    void Shutter(const FFarmFrame& Frame);
+    void SetLens();
+    FFarmTiming Timing;
     void Record(const FFarmFrame& Frame);
     void Stop(bool Success);
 
     UPROPERTY()
     TObjectPtr<UTexture2D> Table;
     UPROPERTY()
+    TObjectPtr<UTexture2D> Previous;
+    UPROPERTY()
+    TMap<FString, TObjectPtr<UStaticMesh>> Discs;
+    UPROPERTY()
+    TMap<FString, TObjectPtr<UStaticMesh>> Blades;
+    UPROPERTY()
     TObjectPtr<ACameraActor> Observer;
     UPROPERTY()
-    TMap<FString, TObjectPtr<UProceduralMeshComponent>> Body;
+    TMap<FString, TObjectPtr<UStaticMeshComponent>> Body;
 
     TMap<FString, FVector> Pivots;
     TSharedPtr<FReceiver> Receiver;
     TSharedPtr<FOptics> Optics;
+    TSharedPtr<FOptics> ViewportWriter;
+    FGPUFenceRHIRef PreviousViewport;
+    bool bQueuePair = false;
+    bool bRepeatPose = false;
+    int32 StaticWarmup = 0;
+    int32 PendingShot = INDEX_NONE;
+    double PendingTime = 0;
+    bool bVerifyReadback = false;
+    void CaptureObserver(FViewport* Viewport);
+    TSharedPtr<FFarmLodTrace, ESPMode::ThreadSafe> LodTrace;
     TArray<FFarmFrame> Replay;
     TArray<uint8> Sparse;
     TArray<FVector4f> Motion;
+    // Every joint belongs to one small canopy patch. At zero displacement its
+    // original triangle acceleration structure is exact and can be shared.
+    struct FWindPatch
+    {
+        UStaticMeshComponent* Mesh;
+        int32 ActiveThrough = -1;
+        bool Deformed = false;
+    };
+    TArray<FWindPatch> WindPatches;
+    TArray<int32> OrganPatch;
     FString Farm, Output, View, Metrics;
+    TArray<FString> Shots;
+    int32 Settle = 0, Hold = 0;
+    bool bSample = false, bShowcase = false, bLightTest = false;
+    int32 Rewarm = 0;
+    bool bPriming = false;
+    float ShutterSeconds = 1.f / 120.f; // Half of a 60 Hz frame.
+    double Exposure = -8.65;
+    int32 LastIndex = INDEX_NONE;
     TArray<int32> Sequence;
     int32 ReadbackWaitTicks = 0;
     int32 Port = 0, Organs = 0, Warmup = 0, Step = 0, Frames = 0, Start = 0, Stride = 1, Still = 0;

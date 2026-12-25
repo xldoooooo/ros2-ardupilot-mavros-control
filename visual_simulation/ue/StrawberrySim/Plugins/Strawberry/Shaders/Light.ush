@@ -1,29 +1,32 @@
-// Integrate an approximate strip contribution between the individual fixtures.
-// Nearby movable lights add specular lobes and cast shadows.
-float3 P = PointCm * 0.01;
-float3 N = normalize(PixelN);
-float3 V = normalize(ViewDir);
-float slot = round(Kind.y);
-bool leaf = slot == 3, berry = slot == 4;
-float ledHeight = frac((P.z - Lip + .13) / Pitch) * Pitch - .13;
-float nearRail = abs(P.y) - Aisle;
-float dz = max(.025, Pitch - .15 - ledHeight);
-float3 L = normalize(float3(.04, sign(P.y) * (.09 - nearRail), dz));
-float strip = saturate((abs(P.y) - .23) / .26) * saturate((3.28 - P.z) * 6);
-float direct = strip * saturate(1 - abs(nearRail - .14) * 1.45) / (1 + 6 * dz * dz);
-float3 bounce = lerp(float3(.39,.44,.51), float3(.32,.34,.26),
-                     saturate(nearRail * 2 + .15));
-float3 radiance = bounce * (.55 + .45 * saturate(.55 + N.z));
-float occlusion = lerp(1, .63, saturate(nearRail * 2.5));
-float wrapped = saturate(.76 * dot(N,L) + .24);
-float transmission = leaf ? .58 * Relief.b : berry ? .24 * Relief.b : .032;
-radiance += float3(1.15,1.07,1.11) * direct * (wrapped + transmission * saturate(-dot(N,L)));
-if (leaf) occlusion *= .60 + .56 * smoothstep(-.06,.23,ledHeight);
-float3 indirect = Albedo * radiance * occlusion;
-float3 H = normalize(L + V);
-float sparkle = pow(saturate(dot(N,H)), berry ? 86 : 38);
-indirect += direct * sparkle * (berry ? .28 : leaf ? .046 : .036);
-if (berry) indirect += direct * Albedo * float3(.32,.08,.05) * Relief.b;
-if (slot == 1) indirect += .105 * saturate(reflect(-V,N).z);
-if (slot == 2) return Albedo * float3(3.7,3.4,3.55);
-return indirect * Shade.r;
+// Luminous face in cd/m². The matched movable Rect Light illuminates the scene.
+if (Kind.y != 2 && Kind.y != 10) return 0;
+// Rect lights already account for direct illumination. A single high-radiance
+// hit on a diode must not light a diffuse probe a second time. The surface
+// cache integrates large patches, separately from direct HWRT hits.
+#if LUMEN_CARD_CAPTURE
+Drive *= CardLamp;
+#elif RAYHITGROUPSHADER && !PATH_TRACING
+Drive *= RayLamp;
+#endif
+float3 tint = Spectrum.rgb * (1 - saturate(Kind.x));
+bool edge = Kind.y == 10;
+float cell = dot(floor(Coord * 8), float2(1, 8));
+if (!edge && cell != 59) return Drive * tint * Albedo;
+
+// Width perpendicular to the strip in pixels, taking the atlas gutter out.
+// At grazing angles a subpixel diffuser can fall between all raster samples.
+float2 uv = Coord * (8 / .95);
+float2 dx = ddx(uv), dy = ddy(uv);
+float span = 1 / max(length(float2(dx.y, dy.y)), 1.e-5);
+float face = 22 * max(0., -V.z), side = 5 * abs(V.y);
+float width = edge ? span * face / max(side, 1.e-5) : span;
+float blend = 1 - smoothstep(.8, 2.5, width);
+
+// Share flux across the visible 22 mm face and 5 mm acrylic edge.
+// The mean is the integral of linear sRGB * the chip mask over one 16-chip tile.
+float3 mean = float3(.26854,.24661,.24405);
+float3 filtered = mean * (face / max(face + side, 1.e-5));
+float3 chips = Albedo * (2.406 * lerp(.025, 1, Detail.b));
+float pitch = 1 / max(16 * length(float2(dx.x, dy.x)), 1.e-5);
+float3 sharp = edge ? 0 : lerp(mean, chips, smoothstep(.7, 2., pitch));
+return Drive * tint * lerp(sharp, filtered, blend);

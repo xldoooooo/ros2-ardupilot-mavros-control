@@ -1,0 +1,21 @@
+// Values in blade periods, 120 degrees apiece. The two edges are at distinct
+// signed heights above the plane of the rotor, in metres.
+float2 edge = Sector.xx + float2(Sector.y, -Sector.y);
+float3 n = normalize(Parameters.TangentToWorld[2].xyz);
+float3 x = ddx(PointCm), y = ddy(PointCm);
+float3 across = cross(n, V);
+float det = dot(n, cross(x, y));
+float facing = dot(n, V);
+// Lift the camera ray from the disk plane to each edge and evaluate the local
+// phase there. Use the geometric normal so a banked or inverted rotor still works.
+float2 slope = ddx(edge) * dot(across, y) - ddy(edge) * dot(across, x);
+float denom = max(abs(det) * max(abs(facing), .09), 1.e-10);
+edge += (100 * HeightM) * slope * (sign(det * facing) / denom);
+
+// Edge order can reverse with blade pitch. Integrate the periodic interval over
+// the full exposure, including whole and fractional blade passages.
+float width = saturate(abs(edge.x - edge.y));
+float a = max(edge.x, edge.y) - .5 * Sweep;
+float b = a + Sweep;
+float area = (floor(b) - floor(a)) * width + min(frac(b), width) - min(frac(a), width);
+return saturate(area / max(Sweep, .00001));

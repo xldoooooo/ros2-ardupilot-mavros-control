@@ -2,10 +2,12 @@
 #include "FarmState.h"
 #include "Camera/CameraActor.h"
 #include "Camera/CameraComponent.h"
+#include "Components/StaticMeshComponent.h"
 #include "Dom/JsonObject.h"
 #include "Engine/Texture2D.h"
 #include "IPAddress.h"
-#include "ProceduralMeshComponent.h"
+#include "Materials/MaterialInstanceDynamic.h"
+#include "Engine/StaticMesh.h"
 #include "Serialization/JsonSerializer.h"
 #include "SocketSubsystem.h"
 
@@ -68,10 +70,41 @@ bool AFarmMode::OpenReplay(const FString& Stem)
     return Replay.Num() > 0;
 }
 
+namespace
+{
+void UploadMotion(UTexture2D* Table, const TArray<FVector4f>& Data)
+{
+    auto* Copy = new TArray<FVector4f>(Data);
+    const int32 Width = Table->GetSizeX();
+    auto* Area = new FUpdateTextureRegion2D(0, 0, 0, 0, Width, Table->GetSizeY());
+    Table->UpdateTextureRegions(0, 1, Area, Width * sizeof(FVector4f), sizeof(FVector4f),
+        reinterpret_cast<uint8*>(Copy->GetData()),
+        [Copy, Area](uint8*, const FUpdateTextureRegion2D*) {delete Copy; delete Area;});
+}
+}
+
+// Integrate the three blade silhouettes over the exposure around the true shaft phase.
+void AFarmMode::Shutter(const FFarmFrame& Frame)
+{
+    for (const auto& Disc : Discs)
+    {
+        const int32 Id = FCString::Atoi(*Disc.Key.Right(1)) - 1;
+        const float Sweep = FMath::Abs(Frame.RPM[Id]) * ShutterSeconds / 20.f;
+        const bool Blur = Sweep >= .025f;
+        auto* Rotor = Body[Disc.Key].Get();
+        UStaticMesh* Shape = Blur ? Disc.Value.Get() : Blades[Disc.Key].Get();
+        if (Rotor->GetStaticMesh() != Shape) Rotor->SetStaticMesh(Shape);
+        if (Blur)
+            CastChecked<UMaterialInstanceDynamic>(Shape->GetMaterial(0))->SetScalarParameterValue(TEXT("Sweep"), Sweep);
+    }
+}
+
 // Clear then scatter, including after a seek. GPU work owns its upload until completion.
 bool AFarmMode::Apply(const FFarmFrame& Frame, TArrayView<const uint8> Records)
 {
     if (Frame.Count > Organs || Records.Num() != Frame.Count * RecordBytes) return false;
+    const bool Cut = LastIndex == INDEX_NONE || (Frame.Index != LastIndex && Frame.Index != LastIndex + Stride);
+    if (!Cut) UploadMotion(Previous, Motion);
     FMemory::Memzero(Motion.GetData(), Motion.Num() * sizeof(FVector4f));
     for (int32 Offset = 0; Offset < Records.Num(); Offset += RecordBytes)
     {
@@ -79,13 +112,27 @@ bool AFarmMode::Apply(const FFarmFrame& Frame, TArrayView<const uint8> Records)
         FMemory::Memcpy(&Id, Records.GetData() + Offset, sizeof(Id));
         if (Id >= uint32(Organs)) return false;
         FMemory::Memcpy(&Motion[Id], Records.GetData() + Offset + sizeof(Id), sizeof(FVector4f));
+        // Keep a moving patch allocated across brief gaps in the sparse list.
+        if (!OrganPatch.IsEmpty() && OrganPatch[Id] != INDEX_NONE)
+            WindPatches[OrganPatch[Id]].ActiveThrough = Step + 12;
     }
-    auto* Copy = new TArray<FVector4f>(Motion);
-    const int32 Width = Table->GetSizeX();
-    auto* Area = new FUpdateTextureRegion2D(0, 0, 0, 0, Width, Table->GetSizeY());
-    Table->UpdateTextureRegions(0, 1, Area, Width * sizeof(FVector4f), sizeof(FVector4f),
-        reinterpret_cast<uint8*>(Copy->GetData()),
-        [Copy, Area](uint8*, const FUpdateTextureRegion2D*) {delete Copy; delete Area;});
+    for (auto& Patch : WindPatches)
+    {
+        const bool Active = Step <= Patch.ActiveThrough;
+        if (Active != Patch.Deformed)
+        {
+            Patch.Mesh->SetEvaluateWorldPositionOffsetInRayTracing(Active);
+            Patch.Deformed = Active;
+        }
+    }
+    if (Cut)
+    {
+        UploadMotion(Previous, Motion);
+        ResetViewHistory();
+    }
+    UploadMotion(Table, Motion);
+    LastIndex = Frame.Index;
+    Shutter(Frame);
 
     const FVector Target = Frame.Position;
     for (auto& Pair : Body)
@@ -105,7 +152,83 @@ bool AFarmMode::Apply(const FFarmFrame& Frame, TArrayView<const uint8> Records)
     FVector Eye = Target + FVector(-216.657706, 0, 38.202599);
     FVector Aim = Target;
     float Fov = 92.641057f;
-    if (View == TEXT("drone"))
+    // Keep the observer at adult eye height for like-for-like lighting studies.
+    // These poses are independent of the two calibrated, aircraft-mounted cameras.
+    if (View == TEXT("walk"))
+    {
+        Eye = FVector(421, -7, 163);
+        Aim = FVector(771, 6, 158);
+        Fov = 80;
+    }
+    else if (View == TEXT("row"))
+    {
+        Eye = FVector(469, 19, 163);
+        Aim = FVector(615, -48, 153);
+        Fov = 68;
+    }
+    else if (View == TEXT("bench"))
+    {
+        Eye = FVector(551, 17, 163);
+        Aim = FVector(609, -68, 130);
+        Fov = 61;
+    }
+    else if (View == TEXT("reverse"))
+    {
+        Eye = FVector(915, -18, 163);
+        Aim = FVector(744, 48, 168);
+        Fov = 72;
+    }
+    else if (View == TEXT("arrival"))
+    {
+        // Keep both the plant in the foreground and the hovering inspection craft in view.
+        Eye = FVector(453, 23, 155);
+        Aim = FVector(620, -43, 147);
+        Fov = 61;
+    }
+    else if (View == TEXT("return"))
+    {
+        Eye = FVector(815, 24, 176);
+        Aim = FVector(645, -42, 144);
+        Fov = 58;
+    }
+    else if (View == TEXT("stroll"))
+    {
+        // An observer walking down the bay looks up as the aircraft moves past.
+        // All camera motion is keyed to source time, including pauses and seeks.
+        const double T = FMath::Clamp(Frame.Time / 11., 0., 1.);
+        const double X = 406 + 340 * T;
+        const double Phase = 2 * UE_DOUBLE_PI * (X - 406) / 87;
+        Eye = FVector(X, 15 - 27 * T + 1.15 * FMath::Sin(Phase), 163 + .52 * FMath::Cos(2 * Phase));
+        const double Look = FMath::SmoothStep(.025, .35, T) * (1 - FMath::SmoothStep(.66, .98, T));
+        const double Turn = FMath::SmoothStep(.45, .65, T);
+        // Look farther down the second row as the aircraft passes. At 61 degrees
+        // the rotor guards then stay within the frame at both ends of the walk.
+        const FVector Row(X + 142 + 62 * Turn, -51 + 105 * Turn, 134 + 35 * Turn);
+        Aim = FMath::Lerp(Row, Target, Look);
+        Fov = 61;
+        auto& Post = Observer->GetCameraComponent()->PostProcessSettings;
+        Post.DepthOfFieldFocalDistance = float((Aim - Eye).Size());
+        Post.DepthOfFieldFstop = 3.5f;
+    }
+    else if (View == TEXT("fruitrow"))
+    {
+        Eye = FVector(526, 19, 157);
+        Aim = FVector(624, -42, 129);
+        Fov = 46;
+    }
+    else if (View == TEXT("crossing"))
+    {
+        Eye = FVector(493, -16, 168);
+        Aim = FVector(697, 8, 148);
+        Fov = 62;
+    }
+    else if (View == TEXT("upstage"))
+    {
+        Eye = FVector(773, 17, 157);
+        Aim = FVector(603, -44, 187);
+        Fov = 52;
+    }
+    else if (View == TEXT("drone"))
     {
         Eye = Target + FVector(74.789749, 24.300663, 55.063338);
         Fov = 70.005978f;
@@ -121,6 +244,98 @@ bool AFarmMode::Apply(const FFarmFrame& Frame, TArrayView<const uint8> Records)
         Eye = FVector(447.876167, -26.075363, 114.782178);
         Aim = FVector(431.876135, -49.575365, 123.482180);
         Fov = 40.34131f;
+    }
+    else if (View == TEXT("skin"))
+    {
+        // Check grazing highlights at the surface without depth-of-field filtering.
+        Eye = FVector(442.2, -36.8, 124.5);
+        Aim = FVector(433.5, -48.25, 122.15);
+        Fov = 14;
+    }
+    else if (View == TEXT("seeds"))
+    {
+        // Look down across the shoulder and keep the calyx in a portrait frame.
+        Eye = FVector(439.4, -37.4, 132.8);
+        Aim = FVector(433.37, -48.75, 122.91);
+        Fov = 7.6f;
+    }
+    else if (View == TEXT("portrait"))
+    {
+        Eye = FVector(650, -34, 220);
+        Aim = FVector(620, -48, 216);
+        Fov = 34;
+    }
+    else if (View == TEXT("truss"))
+    {
+        Eye = FVector(645, -23, 228);
+        Aim = FVector(617, -49, 220);
+        Fov = 49;
+    }
+    else if (View == TEXT("harvest"))
+    {
+        Eye = FVector(594, -32.5, 212);
+        Aim = FVector(620, -44, 218.2);
+        Fov = 42;
+    }
+    else if (View == TEXT("blossom"))
+    {
+        Eye = FVector(598.5, -28, 239.4);
+        Aim = FVector(601.22, -50.61, 238.08);
+        Fov = 24;
+    }
+    else if (View == TEXT("calyx"))
+    {
+        Eye = FVector(440, -37, 130.5);
+        Aim = FVector(433, -49, 123.15);
+        Fov = 17;
+    }
+    else if (View == TEXT("diodes"))
+    {
+        Eye = FVector(594, -34, 144);
+        Aim = FVector(615, -56, 157);
+        Fov = 69;
+    }
+    else if (View == TEXT("wind"))
+    {
+        Eye = FVector(636, -24, 117.5);
+        Aim = FVector(636, -56, 122);
+        Fov = 62;
+    }
+    else if (View == TEXT("orbit"))
+    {
+        // Clear the propellers while pulling back, then cross the aisle during the pass.
+        const double T = FMath::Clamp(Frame.Time / 11.0, 0., 1.);
+        const double Pull = FMath::SmoothStep(0., .34, T);
+        const double Arc = FMath::SmoothStep(.28, 1., T);
+        Eye = Target + FVector(45 + 44 * Pull - 24 * Arc, 14 + 15 * Pull - 50 * Arc,
+                               15 + 37 * Pull - 50 * Arc);
+        Aim = Target + FVector(9 - 9 * Pull + 4 * Arc, 0, 3 - 3 * Pull);
+        Fov = float(40 + 16 * Pull + 5 * Arc);
+        auto& Post = Observer->GetCameraComponent()->PostProcessSettings;
+        Post.DepthOfFieldFocalDistance = float((Aim - Eye).Size());
+        Post.DepthOfFieldFstop = float(5.6 + 3 * Pull);
+    }
+    else if (View == TEXT("glide"))
+    {
+        // Slow down over the truss, then open the lens as we clear the next bay.
+        const double T = FMath::Sin(.5 * UE_DOUBLE_PI * FMath::Clamp(Frame.Time / 5.5 - 1, -1., 1.));
+        const double T2 = T * T;
+        Eye = FVector(621 + T * (.15 + .85 * T2) * (350.5 + 76.5 * T), -20 + 38 * T2, 220.5 + 30 * T2);
+        Aim = FVector(621, -48.6, 217.0);
+        Fov = 51 + 41 * T2 * (.4 + .6 * T2);
+        Observer->GetCameraComponent()->PostProcessSettings.DepthOfFieldFocalDistance = (Aim - Eye).Size() - 1;
+    }
+    else if (View == TEXT("lens"))
+    {
+        Eye = Target + FVector(45, 14, 15);
+        Aim = Target + FVector(9, 0, 3);
+        Fov = 40;
+    }
+    else if (View == TEXT("lights"))
+    {
+        Eye = FVector(350, 0, 165);
+        Aim = FVector(740, 0, 165);
+        Fov = 109;
     }
     else if (View == TEXT("follow"))
     {

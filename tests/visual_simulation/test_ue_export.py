@@ -9,7 +9,6 @@ import pytest
 from visual_simulation.factory import checked_asset
 from visual_simulation.factory.rig import Rig
 from visual_simulation.ground import Ground
-from visual_simulation.ue.detail import fruit_meshes
 from visual_simulation.ue.export import export
 
 
@@ -35,6 +34,21 @@ def test_factory_export(farm, tmp_path):
     ground = Ground(f"strawberry_{farm}")
     world = ground.scene["world"]
     assert 2 * manifest["half_width"] == world["crop"]["aisle_width_m"]
+    # Native luminaires contain two paired tubes. The lower unused covers have no source.
+    lights = manifest["fixtures"]
+    assert {light["group"] for light in lights} == set(range(13))
+    assert parts["bed-north-0"]["group"] == parts["bed-south-0"]["group"] == -1
+    for part in parts.values():
+        if part.get("group", -1) < 0:
+            continue
+        v, _ = meshes[part["mesh"]]
+        covers = v[(v[:, 13] == 2) & (v[:, 5] == -1), :3] + part["center"]
+        banks = covers.reshape(-1, 8, 3)
+        emitters = [lamp for lamp in lights if lamp["group"] == part["group"]]
+        np.testing.assert_allclose([lamp["center"] for lamp in emitters], banks.mean(axis=1))
+        np.testing.assert_allclose(
+            [(lamp["width"], lamp["height"]) for lamp in emitters], np.ptp(banks[:, :, :2], axis=1)
+        )
     first = 0
     for role in ("hall", "aircraft"):
         rig = Rig(checked_asset(world, role), world["origin"] if role == "hall" else (0, 0, 0))
@@ -71,39 +85,3 @@ def test_factory_export(farm, tmp_path):
         a, b, c = corners[indices.reshape(-1, 3)].transpose(1, 0, 2)
         assert np.all(np.cross(b - a, c - a)[:, 2] > 0)
         np.testing.assert_array_equal(cv2.imread(str(path.parent / part["texture"])), img)
-
-
-def test_fruit_detail_keeps_anchors_winding_and_twist():
-    """The skin seam has two atlas samples but one moving position and normal."""
-    world = Ground("strawberry_fuyang").scene["world"]
-    hall = Rig(checked_asset(world, "hall"), world["origin"])
-    refined = fruit_meshes(hall)
-    for i, ((base, original), (vertices, indices)) in enumerate(zip(hall.meshes, refined, strict=True)):
-        np.testing.assert_array_equal(vertices[:len(base)], base)
-        if 4 not in base[:, 13]:
-            np.testing.assert_array_equal(indices, original)
-            continue
-        mid = vertices[len(base):]
-        assert set(mid[:, 13]) == {3, 4}
-        assert np.all(mid[:, 9] == 1)
-        faces = indices.reshape(-1, 3)
-        changed = faces[faces.max(axis=1) >= len(base)]
-        assert np.all(np.ptp(vertices[changed, 8], axis=1) == 0)
-        a, b, c = vertices[changed, :3].transpose(1, 0, 2)
-        assert np.all((np.cross(b - a, c - a) * vertices[changed, 3:6].mean(axis=1)).sum(axis=1) > 0)
-
-        part = next(p for p in hall.parts if p.mesh == i)
-        organs = hall.organs[part.begin:part.begin + part.count]
-        joints = mid[:, 8].astype(int)
-        assert all(organs[j][0] == "fruit" for j in np.unique(joints))
-        roots = np.float32([o[1] - part.center for o in organs])
-        axes = np.float32([o[2] - part.center for o in organs]) - roots
-        axes /= np.linalg.norm(axes, axis=1, keepdims=True)
-        arms = np.cross(axes[joints], mid[:, :3] - roots[joints])
-        np.testing.assert_array_equal(mid[:, 10:13], arms)
-
-        berry = mid[mid[:, 13] == 4]
-        tile_u = (berry[:, 6] * 8) % 1
-        edges = berry[np.isclose(abs(tile_u - 0.5), 0.475)]
-        _, copies = np.unique(np.delete(edges, 6, axis=1), axis=0, return_counts=True)
-        assert len(copies) and np.all(copies == 2)

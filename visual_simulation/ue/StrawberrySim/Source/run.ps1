@@ -2,6 +2,7 @@
 param(
     [Parameter(Mandatory)][ValidatePattern('^[A-Za-z0-9_-]+$')][string]$Name,
     [switch]$Build, [switch]$Materials, [switch]$Capture,
+    [switch]$Measure, [switch]$Window,
     [ValidateSet("Linux","Win64")][string]$Package,
     [ValidatePattern('^[A-Za-z0-9_-]+$')][string]$Game,
     [string[]]$Options = @()
@@ -15,6 +16,12 @@ $Output = Join-Path $Runs $Name
 $App = "$Engine\Binaries\Win64\UnrealEditor-Cmd.exe"
 $File = "$Project\StrawberrySim.uproject"
 New-Item -ItemType Directory $Output | Out-Null
+if ($Window -and (Get-Process -Id $PID).SessionId -eq 0) {
+    $Message = 'DXGI presentation requires an interactive desktop. Start TestWindow.cmd in the HZ desktop session.'
+    $Message | Out-File -Encoding utf8 "$Output\desktop-required.txt"
+    Set-Content "$Output\render.rc" 3
+    throw $Message
+}
 
 # Incremental UBT also detects a source change following an unsuccessful compile.
 if ($Build -or $Materials -or $Capture) {
@@ -25,12 +32,71 @@ if ($Build -or $Materials -or $Capture) {
     if ($LASTEXITCODE) {exit $LASTEXITCODE}
 }
 
-# RenderOffscreen keeps the actual D3D12 device even in the SSH session.
+# Keep the process handle open to tie ETW, WDDM and exit status to the actual UE PID.
+function Invoke-Render([string]$Executable, [string[]]$Flags) {
+    if (!$Window) {
+        $Flags += '-RenderOffscreen'
+        if ($Flags -notcontains '-SharedGpu') { $Flags += '-SharedGpu' }
+    }
+    $Flags | Out-File -Encoding utf8 "$Output\options.txt"
+    $Process = Start-Process -FilePath $Executable -ArgumentList $Flags -PassThru -WorkingDirectory (Split-Path $Executable) `
+        -RedirectStandardOutput "$Output\render-stdout.log" -RedirectStandardError "$Output\render-stderr.log"
+    $null = $Process.Handle
+    # An offscreen render shares the desktop's adapter. Change only this process's
+    # WDDM priority class. It can still fill the GPU when no foreground work is ready.
+    if ($Flags -contains '-SharedGpu') {
+        try {
+            Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class FarmGpuScheduler {
+    [DllImport("gdi32.dll")] public static extern int D3DKMTGetProcessSchedulingPriorityClass(IntPtr h, out int value);
+    [DllImport("gdi32.dll")] public static extern int D3DKMTSetProcessSchedulingPriorityClass(IntPtr h, int value);
+}
+'@
+            $before = $after = 0
+            # STATUS_INVALID_PARAMETER until the process first opens a WDDM adapter.
+            # Give up only the scheduling hint if initialization stalls.
+            $wait = [Diagnostics.Stopwatch]::StartNew()
+            do {
+                $query = [FarmGpuScheduler]::D3DKMTGetProcessSchedulingPriorityClass($Process.Handle, [ref]$before)
+            } while ($query -eq -1073741811 -and $wait.Elapsed.TotalSeconds -lt 15 -and !$Process.WaitForExit(100))
+            if ($query -ne 0) { throw "WDDM class query failed ($query)" }
+            # D3DKMT_SCHEDULINGPRIORITYCLASS_BELOW_NORMAL = 1. Do not promote an idle process.
+            $set = [FarmGpuScheduler]::D3DKMTSetProcessSchedulingPriorityClass($Process.Handle, [Math]::Min($before, 1))
+            $verify = [FarmGpuScheduler]::D3DKMTGetProcessSchedulingPriorityClass($Process.Handle, [ref]$after)
+            "pid=$($Process.Id) before=$before after=$after set=$set query=$verify" |
+                Set-Content -LiteralPath "$Output\scheduling.txt"
+            if ($set -or $verify -or $after -gt 1) { throw "WDDM scheduling change not verified" }
+        } catch {
+            Write-Warning "Shared GPU scheduling unavailable: $_"
+            $_ | Out-File -Encoding utf8 "$Output\scheduling-error.log"
+        }
+    }
+    if ($Measure) {
+        try {
+            & "$PSScriptRoot\MeasureGpu.ps1" -TargetPid $Process.Id -Directory $Output -Present:$Window `
+                -Desktop:($Flags -contains '-DesktopTrace')
+        } catch {
+            $_ | Out-File -Encoding utf8 "$Output\measure-error.log"
+            Write-Warning $_
+        }
+    }
+    $Process.WaitForExit()
+    Set-Content "$Output\render.rc" $Process.ExitCode
+    if (Test-Path "$Output\render.log") {Get-Content "$Output\render.log" -Tail 6}
+    if ($Process.ExitCode) {exit $Process.ExitCode}
+}
+
 function Invoke-Viewer([string]$Stage, [string[]]$Flags) {
-    $ArgsList = @($File, '-unattended', '-NoSplash', '-NoSound', '-NoP4', '-dx12', '-RenderOffscreen',
+    $ArgsList = @($File, '-unattended', '-NoSplash', '-NoSound', '-NoP4', '-dx12',
         '-NoLoadingScreen', '-stdout', '-FullStdOutLogOutput', "-abslog=$Output\$Stage.log",
         '-NoLiveCoding', '-NoMessaging', '-NoTrace', '-DisablePlugins=ModelContextProtocol,UdpMessaging,TcpMessaging')
-    & $App @ArgsList @Flags > "$Output\$Stage-stdout.log"
+    if ($Stage -eq 'render') {
+        Invoke-Render $App ($ArgsList + $Flags)
+        return
+    }
+    & $App @ArgsList '-RenderOffscreen' @Flags > "$Output\$Stage-stdout.log"
     $Code = $LASTEXITCODE
     Set-Content "$Output\$Stage.rc" $Code
     Get-Content "$Output\$Stage.log" -Tail 6
@@ -40,23 +106,25 @@ if ($Materials) {
     Invoke-Viewer 'materials' @('-run=pythonscript', '-AllowCommandletRendering', "-script=$Project\Content\Python\farm_material.py")
 }
 if ($Capture -or $Game) {
-    $Render = @('-windowed', '-ResX=1920', '-ResY=1080', "-FarmData=$Runs\data",
-        '-Samples=F:\UE\Task8\samples', "-FarmOutput=$Output") + $Options
+    $Data = "$Runs\data"
+    $Samples = 'F:\UE\Task8\samples'
+    if ($Game -and ($Options -contains '-Sample')) {
+        $Data = "$Runs\dist\$Game\Windows\data"
+        $Samples = "$Runs\dist\$Game\Windows\samples"
+        if (!(Test-Path "$Data\fuyang\sample\scene.json")) { throw 'Missing packaged sample data' }
+    }
+    $Render = @('-windowed', "-FarmData=$Data", "-Samples=$Samples", "-FarmOutput=$Output")
+    # UE takes the first matching option. Do not mask explicit 4K capture dimensions.
+    if (!($Options -match '^-ResX=')) { $Render += '-ResX=1920' }
+    if (!($Options -match '^-ResY=')) { $Render += '-ResY=1080' }
+    $Render += $Options
     if ($Game) {
         $Exe = "$Runs\dist\$Game\Windows\StrawberrySim\Binaries\Win64\StrawberrySim.exe"
-        $Render += @('-dx12', '-RenderOffscreen', '-unattended', '-NoSound', '-NoSplash', '-NoMessaging',
+        $Render += @('-dx12', '-unattended', '-NoSound', '-NoSplash', '-NoMessaging',
             '-NoTrace', '-DisablePlugins=ModelContextProtocol,UdpMessaging,TcpMessaging', "-abslog=$Output\render.log")
+        Invoke-Render $Exe $Render
     } else {
-        $Render = @('-game') + $Render
-    }
-    $Render | Out-File -Encoding utf8 "$Output\options.txt"
-    if ($Game) {
-        # GUI programs detach from ordinary PowerShell pipelines in a remote session.
-        $Process = Start-Process -FilePath $Exe -ArgumentList $Render -PassThru -Wait -WorkingDirectory (Split-Path $Exe)
-        Set-Content "$Output\render.rc" $Process.ExitCode
-        if ($Process.ExitCode) {exit $Process.ExitCode}
-    } else {
-        Invoke-Viewer 'render' $Render
+        Invoke-Viewer 'render' (@('-game') + $Render)
     }
 }
 if ($Package) {
@@ -72,7 +140,27 @@ if ($Package) {
     Get-Content "$Output\package.log" -Tail 10
     if ($Code) {exit $Code}
     if ($Package -eq 'Win64') {
-        Copy-Item "$Project\Source\Show.cmd" "$Destination\Windows\Show.cmd"
+        $Root = "$Destination\Windows"
+        $WindowScript = (Get-Content "$Project\Source\TestWindow.cmd" -Raw).Replace('@ARCHIVE@', $Name)
+        if ($Options -contains '-Sample') {
+            # The short bay is a self-contained archive. Never include another hall or a full flight.
+            $Source = "$Runs\data\fuyang"
+            $Farm = "$Root\data\fuyang"
+            New-Item -ItemType Directory -Path "$Farm\sample","$Root\samples" -Force | Out-Null
+            Get-ChildItem -Path $Source -File | Where-Object {
+                $_.Name -match '^((aircraft|hall|slab)(\.jpg|-(fine|relief)\.png)|berries-(fine|relief)\.png|bracket\.png|(plate|tag|tape)-\d+\.png)$'
+            } | Copy-Item -Destination $Farm
+            foreach ($FileName in 'scene.json','geometry.bin','bounce.json') {
+                Copy-Item "$Source\sample\$FileName" "$Farm\sample"
+            }
+            foreach ($FileName in 'demo.jsonl','demo.bin') { Copy-Item "F:\UE\Task8\samples\$FileName" "$Root\samples" }
+            Copy-Item "$Project\Source\Sample.cmd" "$Root\Show.cmd"
+            Copy-Item "$Project\Source\PlaySample.cmd" $Root
+            $WindowScript = $WindowScript.Replace("'-Detail'", "'-Sample'").Replace("'-View=follow'", "'-View=stroll'")
+        } else {
+            Copy-Item "$Project\Source\Show.cmd" "$Root\Show.cmd"
+        }
+        $WindowScript | Set-Content -Encoding ascii "$Root\TestWindow.cmd"
     }
     # Transfer only the staged game. Each architecture uses its native product.
     tar -cf "$Output\$Package.tar" -C $Destination .

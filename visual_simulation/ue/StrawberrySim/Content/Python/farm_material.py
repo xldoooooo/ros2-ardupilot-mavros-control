@@ -1,5 +1,5 @@
-"""Generate editable UE material graphs from versioned shader snippets.
-Rigid surfaces never access the organ table. Run in the Python commandlet.
+"""Build the farm's UE material graphs from tracked HLSL and physical maps.
+Only the diffuser emits. All other surfaces rely on the scene's lighting.
 """
 
 from pathlib import Path
@@ -10,17 +10,27 @@ LIB = ue.MaterialEditingLibrary
 SHADERS = Path(ue.Paths.convert_relative_path_to_full(ue.Paths.project_plugins_dir())) / "Strawberry/Shaders"
 
 
-def build(name, moving):
-    """Connect the physical surface, near-field lighting and optional deformation."""
+def build(name):
+    """Install a fully editable material with only the inputs its optical model uses."""
     tools = ue.AssetToolsHelpers.get_asset_tools()
     assets = ue.EditorAssetLibrary
-    path = "/Game/Farm/" + name
+    path = "/Game/Farm/M_" + name
     if assets.does_asset_exist(path):
         material = ue.load_asset(path)
         LIB.delete_all_material_expressions(material)
     else:
-        material = tools.create_asset(name, "/Game/Farm", ue.Material, ue.MaterialFactoryNew())
-    material.set_editor_property("two_sided", True)
+        material = tools.create_asset("M_" + name, "/Game/Farm", ue.Material, ue.MaterialFactoryNew())
+    moving = name in ("Plant", "Berry")
+    material.set_editor_property("two_sided", name != "Glass")
+    material.set_editor_property("tangent_space_normal", name in ("Glass", "Shutter"))
+    material.set_editor_property("dithered_lod_transition", moving)
+    if name == "Plant":
+        material.set_editor_property("shading_model", ue.MaterialShadingModel.MSM_TWO_SIDED_FOLIAGE)
+    elif name == "Berry":
+        material.set_editor_property("shading_model", ue.MaterialShadingModel.MSM_SUBSURFACE)
+    elif name in ("Glass", "Shutter"):
+        material.set_editor_property("blend_mode", ue.BlendMode.BLEND_TRANSLUCENT)
+        material.set_editor_property("translucency_lighting_mode", ue.TranslucencyLightingMode.TLM_SURFACE_PER_PIXEL_LIGHTING)
 
     def node(kind, x, y, **attrs):
         obj = LIB.create_material_expression(material, getattr(ue, "MaterialExpression" + kind), x, y)
@@ -32,17 +42,20 @@ def build(name, moving):
         if not LIB.connect_material_property(src, "", getattr(ue.MaterialProperty, "MP_" + channel)):
             raise RuntimeError(channel)
 
+    def connect(src, dest, pin):
+        if not LIB.connect_material_expressions(src, "", dest, pin):
+            raise RuntimeError(f"Cannot connect {src.get_name()} to {pin}")
+
     def custom(y, code, size=3, **inputs):
         fields = []
         for key in inputs:
             field = ue.CustomInput()
             field.set_editor_property("input_name", key)
             fields.append(field)
-        op = node("Custom", -510, y, code=code, inputs=fields,
+        op = node("Custom", -560, y, code=code, inputs=fields,
                   output_type=getattr(ue.CustomMaterialOutputType, f"CMOT_FLOAT{size}"))
         for key, src in inputs.items():
-            if not LIB.connect_material_expressions(src, "", op, key):
-                raise RuntimeError(f"Cannot connect {src.get_name()} to {key}")
+            connect(src, op, key)
         return op
 
     def scalar(key, value, y):
@@ -52,29 +65,102 @@ def build(name, moving):
         return node("TextureCoordinate", -1600, y, coordinate_index=index)
 
     default = ue.load_asset("/Engine/EngineResources/DefaultTexture")
-    atlas = node("TextureSampleParameter2D", -1700, -1100, parameter_name="Atlas", texture=default)
+    atlas = node("TextureSampleParameter2D", -1740, -1100, parameter_name="Atlas", texture=default)
     relief = node("TextureSampleParameter2D", -1320, -1100, parameter_name="Relief", texture=default)
-    point = node("WorldPosition", -1300, -680)
     kind = uv(3, -400)
-    put(atlas, "BASE_COLOR")
-    shade = node("VertexColor", -1310, 1050)
-    put(custom(1040, "return Shade.r;", 1, Shade=shade), "AMBIENT_OCCLUSION")
-    put(custom(-650, "return Kind.y == 1 ? .78 : .01;", 1, Kind=kind), "METALLIC")
-    put(custom(-850, "return clamp(Relief.g,.16,.91);", 1, Relief=relief), "ROUGHNESS")
-    put(custom(-400, (SHADERS / "Relief.ush").read_text(),
-               Detail=relief, Kind=kind, PointCm=point), "NORMAL")
-    put(custom(10, (SHADERS / "Light.ush").read_text(), Albedo=atlas, Shade=shade, Relief=relief, PointCm=point,
-               PixelN=node("PixelNormalWS", -1520, -170), ViewDir=node("CameraVectorWS", -1520, -50),
-               Kind=kind, Aisle=scalar("Aisle", .5, 80), Lip=scalar("Lip", .235, 220),
-               Pitch=scalar("Pitch", .5, 360)), "EMISSIVE_COLOR")
-    if moving:
-        table = node("TextureObjectParameter", -1320, 680, parameter_name="Motion", texture=default)
-        put(custom(660, (SHADERS / "Canopy.ush").read_text(), StateTex=table, First=scalar("First", 0, 540),
-                   Joint=uv(1, 660), Lever=uv(2, 800), Kind=kind), "WORLD_POSITION_OFFSET")
+    offsets = ue.WorldPositionIncludedOffsets
+    if name == "Glass":
+        put(custom(-700, "return float3(.006,.020,.044);"), "BASE_COLOR")
+        put(scalar("Gloss", .13, -550), "ROUGHNESS")
+        put(custom(-300, "return .18 + .48 * pow(1 - saturate(dot(N,V)), 4);", 1,
+                   N=node("PixelNormalWS", -1260, -300), V=node("CameraVectorWS", -1260, -165)), "OPACITY")
+        put(scalar("Specular", .18, -10), "SPECULAR")
+    elif name == "Shutter":
+        put(atlas, "BASE_COLOR")
+        put(custom(-800, "return Relief.g;", 1, Relief=relief), "ROUGHNESS")
+        put(custom(-300, (SHADERS / "Shutter.ush").read_text(), 1,
+                   Sector=uv(1, -120), Sweep=scalar("Sweep", 1, 20), HeightM=uv(2, 160),
+                   PointCm=node("WorldPosition", -1300, -680, world_position_shader_offset=offsets.WPT_CAMERA_RELATIVE),
+                   V=node("CameraVectorWS", -1260, -395)), "OPACITY")
+    else:
+        coord = uv(0, -515)
+        if moving:
+            exhibit = scalar("Exhibit", 0, 330)
+        else:
+            hall = scalar("Hall", 0, 450)
+        if name == "Plant":
+            put(custom(-850, """float cell = dot(floor(Coord * 8),float2(1,8));
+                       return clamp(Relief.g - ((cell >= 48 && cell <= 51) ? .072 * Exhibit : 0),.19,.95);""",
+                       1, Relief=relief, Exhibit=exhibit, Coord=coord), "ROUGHNESS")
+        elif moving:
+            put(custom(-850, "return clamp(Relief.g,.13,.95);", 1, Relief=relief), "ROUGHNESS")
+        point = node("WorldPosition", -1300, -680, world_position_shader_offset=offsets.WPT_CAMERA_RELATIVE)
+        rest = node("WorldPosition", -1300, -565,
+                    world_position_shader_offset=offsets.WPT_CAMERA_RELATIVE_NO_OFFSETS) if moving else point
+        normal = (SHADERS / "Relief.ush").read_text()
+        inputs = {}
+        if moving:
+            inputs["Heights"] = node("TextureObjectParameter", -1830, -680, parameter_name="Relief", texture=default)
+            if name == "Plant":
+                inputs.update(Detail=relief, Exhibit=exhibit, Centered=scalar("Centered", 0, -310))
+        else:
+            inputs.update(Detail=relief, Hall=hall)
+        code = (f"#define FARM_SKIN {int(name == 'Berry')}\n#define FARM_PLANT {int(name == 'Plant')}\n"
+                f"{normal}\n#undef FARM_PLANT\n#undef FARM_SKIN\n")
+        put(custom(-400, code, Kind=kind, Coord=coord, PointCm=point, RestCm=rest, **inputs), "NORMAL")
+        if moving:
+            first = scalar("First", 0, 480)
+            joint = uv(1, 650)
+            lever = uv(2, 800)
+            pigment = custom(-1200, (SHADERS / "Pigment.ush").read_text(),
+                             Albedo=atlas, First=first, Joint=joint, Kind=kind, Coord=coord, Exhibit=exhibit,
+                             Cool=scalar("LeafCool", 0, -1380))
+            put(pigment, "BASE_COLOR")
+            if name == "Plant":
+                put(custom(-180, """float3 baseline = Albedo * float3(1.1,1.0,.72) * 1.22;
+                           float tile = dot(floor(Coord * 8),float2(1,8));
+                           float gain = tile >= 48 && tile <= 51 ? Scatter : 1;
+                           float3 thin = Pigment * float3(1.36,1.21,.69) * gain;
+                           return saturate(lerp(baseline,thin,Exhibit) * Relief.b);""",
+                           Albedo=atlas, Relief=relief, Pigment=pigment, Exhibit=exhibit, Coord=coord,
+                           Scatter=scalar("LeafScatter", 1, -42)), "SUBSURFACE_COLOR")
+                put(scalar("LeafSpecular", .25, 110), "SPECULAR")
+            else:
+                put(custom(-180, "return Albedo * float3(1,.6,.46) * Relief.b;",
+                           Albedo=atlas, Relief=relief), "SUBSURFACE_COLOR")
+                put(custom(100, "return 1 - Relief.b * .65;", 1, Relief=relief), "OPACITY")
+                put(scalar("SkinSpecular", .50, 260), "SPECULAR")
+            # Velocity pass needs the preceding solved pose as well as the current one.
+            switch = node("PreviousFrameSwitch", -185, 740)
+            for y, key, pin in ((650, "Motion", "Current Frame"), (1140, "Previous", "Previous Frame")):
+                table = node("TextureObjectParameter", -1320, y, parameter_name=key, texture=default)
+                offset = custom(y, (SHADERS / "Canopy.ush").read_text(), StateTex=table, First=first,
+                                Joint=joint, Lever=lever, Kind=kind)
+                connect(offset, switch, pin)
+            put(switch, "WORLD_POSITION_OFFSET")
+        else:
+            finish = custom(-1330, (SHADERS / "Finish.ush").read_text(), 4, Albedo=atlas,
+                            Relief=relief, Coord=coord, Hall=hall, Wear=scalar("Wear", 0, -1470),
+                            WorldCm=node("WorldPosition", -1580, -1320))
+            put(custom(-1060, "return Finish.rgb;", Finish=finish), "BASE_COLOR")
+            put(custom(-850, "return Finish.a;", 1, Finish=finish), "ROUGHNESS")
+            put(custom(-600, "return Kind.y == 1 ? .78 : .005;", 1, Kind=kind), "METALLIC")
+            put(custom(-180, "return Shade.r;", 1, Shade=node("VertexColor", -1100, -200)), "AMBIENT_OCCLUSION")
+            put(custom(160, (SHADERS / "Light.ush").read_text(), Albedo=atlas, Detail=relief, Kind=kind,
+                       Coord=uv(0, 60), V=node("CameraVectorWS", -1180, 230),
+                       RayLamp=scalar("RayLamp", 1, 445), CardLamp=scalar("CardLamp", 1, 610),
+                       Drive=scalar("Drive", 0, 110), Spectrum=node("VectorParameter", -1280, 275,
+                           parameter_name="Spectrum", default_value=ue.LinearColor(1, .925, .98, 1))), "EMISSIVE_COLOR")
+
+    if name == "Farm":
+        # Editor-generated Nanite racks require a compiled material permutation.
+        LIB.set_base_material_usage(material, ue.MaterialUsage.MATUSAGE_NANITE, True)
+        if not LIB.has_material_usage(material, ue.MaterialUsage.MATUSAGE_NANITE):
+            raise RuntimeError("Nanite usage missing on the rack material")
     LIB.recompile_material(material)
     if not assets.save_loaded_asset(material, False):
         raise RuntimeError(path)
 
 
-build("M_Farm", False)
-build("M_Plant", True)
+for model in ("Farm", "Plant", "Berry", "Glass", "Shutter"):
+    build(model)
