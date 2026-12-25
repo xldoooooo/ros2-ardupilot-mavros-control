@@ -1140,7 +1140,8 @@ def test_playback_metrics_freeze_on_pause_and_ignore_service_metrics(
 
     window.player = real_player
     labels = {label.text() for label in window.findChildren(QLabel)}
-    assert {"播放时长", "平均帧数"}.issubset(labels)
+    assert window.elapsed_value.toolTip() == "播放时长"
+    assert window.fps_value.toolTip() == "平均帧数"
     assert {"当前录像", "已采集帧", "录制时长", "实测平均"}.isdisjoint(labels)
     window.close()
     window.deleteLater()
@@ -1205,10 +1206,13 @@ def test_small_preview_reserves_controls_with_video_and_media_details(size, monk
     window.show()
     application.processEvents()
     try:
+        window.camera_tabs.setCurrentIndex(2)
+        application.processEvents()
         assert not window.ground_media_status.details.isVisible()
         assert window.ground_media_status.height() < 90
         assert "录像已知不完整" in window.ground_media_status.summary.text()
         assert window.ground_media_status.alert.isVisible()
+        window.camera_tabs.setCurrentIndex(0)
         for state in ("black", "video", "details"):
             if state == "video":
                 image = QImage(1920, 1080, QImage.Format.Format_RGB32)
@@ -1216,7 +1220,10 @@ def test_small_preview_reserves_controls_with_video_and_media_details(size, monk
                 window.video_sink.setVideoFrame(QVideoFrame(image))
                 window.preview_stack.setCurrentWidget(window.video_widget)
             elif state == "details":
+                window.camera_tabs.setCurrentIndex(2)
                 window.ground_media_status.details_button.click()
+                assert window.ground_media_status.details.isVisible()
+                window.camera_tabs.setCurrentIndex(0)
             application.processEvents()
             surface_bottom = window.preview_stack.mapTo(window, QPoint()).y() + window.preview_stack.height()
             assert surface_bottom <= window.rtsp_url_input.mapTo(window, QPoint()).y()
@@ -1241,6 +1248,7 @@ def test_panel_preserves_draft_and_separates_viewer_from_device_status(tmp_path:
     window._poll_timer.stop()
     try:
         window.show()
+        window.camera_tabs.setCurrentIndex(2)
         window._service_ready = True
         config = _camera_config(tmp_path).to_dict()
         window._apply_status({"state": "stopped", "config": config})

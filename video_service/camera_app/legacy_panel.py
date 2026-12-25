@@ -41,7 +41,6 @@ from PySide6.QtWidgets import (
     QSizePolicy,
     QSpinBox,
     QStackedWidget,
-    QStyle,
     QVBoxLayout,
     QWidget,
 )
@@ -51,16 +50,16 @@ from ground_station_core.qt_ui.window_chrome import ShadowWindowChromeMixin
 from .config import (
     CODEC_LABELS,
     CONTAINER_LABELS,
-    CameraConfig,
     VIDEO_SERVICE_ROOT,
+    CameraConfig,
     format_fps,
 )
 from .controller import CameraServiceError
 from .downcam_panel import CameraTabs
 from .ipc import CameraServiceClient
-from .relay_status import preview_notice
 from .legacy_media_status import GroundMediaStatus
-
+from .live_view import PlayerNotice, media_icon
+from .relay_status import preview_notice
 
 SERVICE_SCRIPT = VIDEO_SERVICE_ROOT / "camera_service.py"
 DESKTOP_APPLICATION_NAME = "ROS 2 ArduPilot Camera Panel"
@@ -280,7 +279,7 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
         return SourceMode(str(self.source_combo.currentData()))
 
     def _build_ui(self) -> None:
-        """构建顶部命令、左侧预览和右侧本机发布配置。"""
+        """双路预览和独立的设备设置页。"""
         root_widget = QWidget()
         root_widget.setObjectName("cameraPanelRoot")
         self.setCentralWidget(root_widget)
@@ -316,12 +315,8 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
         self.ground_media_status = GroundMediaStatus(self)
         body_layout.addWidget(self.ground_media_status)
 
-        content = QHBoxLayout()
-        content.setSpacing(10)
-        content.addWidget(self._build_preview_card(), 7)
-        content.addWidget(self._build_settings_scroll(), 4)
-        body_layout.addLayout(content, 1)
-        self.camera_tabs = CameraTabs(body, self._ensure_onboard_client)
+        body_layout.addWidget(self._build_settings_scroll(), 1)
+        self.camera_tabs = CameraTabs(self._build_preview_card(), self._ensure_onboard_client, body)
         root.addWidget(self.camera_tabs, 1)
         self._sync_window_chrome()
 
@@ -332,9 +327,23 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
         layout = QVBoxLayout(card)
         layout.setContentsMargins(10, 10, 10, 10)
         layout.setSpacing(8)
-        title = QLabel("RTSP 实时画面")
-        title.setStyleSheet("font-size: 11pt; font-weight: 700;")
-        layout.addWidget(title)
+        heading = QHBoxLayout()
+        title = QLabel("巡检相机")
+        title.setObjectName("cardTitle")
+        heading.addWidget(title)
+        self.playback_status = QLabel("未播放")
+        self.playback_status.setObjectName("playbackStatus")
+        heading.addWidget(self.playback_status)
+        heading.addStretch(1)
+        self.elapsed_value = QLabel("00:00:00")
+        self.fps_value = QLabel("0.0 fps")
+        for label, widget in (("播放时长", self.elapsed_value), ("平均帧数", self.fps_value)):
+            widget.setToolTip(label)
+            widget.setObjectName("mutedLabel")
+            widget.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            heading.addSpacing(6)
+            heading.addWidget(widget)
+        layout.addLayout(heading)
 
         self.preview_stack = QStackedWidget()
         self.preview_stack.setObjectName("videoSurface")
@@ -360,12 +369,15 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
         layout.addWidget(self.preview_stack, 1)
 
         url_row = QHBoxLayout()
-        url_row.addWidget(QLabel("拉流地址"))
         self.rtsp_url_input = QLineEdit()
         self.rtsp_url_input.setObjectName("rtspUrlInput")
+        self.rtsp_url_input.setAccessibleName("巡检 RTSP 地址")
         self.rtsp_url_input.setPlaceholderText("rtsp://主机:端口/路径")
         self.play_pause_button = QPushButton()
-        self.play_pause_button.setObjectName("iconButton")
+        self._play_icon = media_icon("play")
+        self._pause_icon = media_icon("pause")
+        self.play_pause_button.setObjectName("liveButton")
+        self.play_pause_button.setProperty("role", "primary")
         self.play_pause_button.setToolTip("播放 RTSP（空格键）")
         self.play_pause_button.setAccessibleName("播放或暂停 RTSP")
         self.copy_url_button = QPushButton()
@@ -374,8 +386,8 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
         self.copy_url_button.setToolTip("复制 RTSP 拉流地址")
         self.copy_url_button.setAccessibleName("复制 RTSP 拉流地址")
         url_row.addWidget(self.rtsp_url_input, 1)
-        url_row.addWidget(self.play_pause_button)
         url_row.addWidget(self.copy_url_button)
+        url_row.addWidget(self.play_pause_button)
         layout.addLayout(url_row)
 
         self.relay_status_label = QLabel()
@@ -384,20 +396,8 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
         self.relay_status_label.setVisible(False)
         layout.addWidget(self.relay_status_label)
 
-        metrics = QGridLayout()
-        metrics.setHorizontalSpacing(18)
-        self.elapsed_value = QLabel("00:00:00")
-        self.fps_value = QLabel("0.0 fps")
-        for column, (label, widget) in enumerate(
-            (("播放时长", self.elapsed_value), ("平均帧数", self.fps_value))
-        ):
-            heading = QLabel(label)
-            heading.setObjectName("mutedLabel")
-            widget.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-            metrics.addWidget(heading, 0, column * 2)
-            metrics.addWidget(widget, 0, column * 2 + 1)
-            metrics.setColumnStretch(column * 2 + 1, 1)
-        layout.addLayout(metrics)
+        self.player_notice = PlayerNotice()
+        layout.addWidget(self.player_notice)
         return card
 
     def _build_settings_scroll(self) -> QScrollArea:
@@ -967,7 +967,7 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
 
     def _source_changed(self) -> None:
         """切换来源只卸载预览并重置统计，绝不发送停止命令。"""
-        self._stop_preview("输入 RTSP 地址后点击播放")
+        self._stop_preview("")
         if self.source_mode is SourceMode.ONBOARD:
             self._ensure_onboard_client()
             self._poll_onboard_status()
@@ -1138,8 +1138,11 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
         if (
             self._active_preview_url
             and state != QMediaPlayer.PlaybackState.StoppedState
+            and self.preview_stack.currentWidget() is not self.video_widget
         ):
             self.preview_stack.setCurrentWidget(self.video_widget)
+            self.player_notice.setText("")
+            self._sync_play_button()
         if state == QMediaPlayer.PlaybackState.PlayingState:
             self._preview_frame_count += 1
 
@@ -1181,14 +1184,15 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
         self.preview_stack.setCurrentWidget(self.preview_placeholder)
         self.preview_placeholder.show()
         self.preview_stack.update()
-        if message:
-            self.operation_message.setText(message)
+        self.playback_status.setText("无画面" if self._active_preview_url else "未播放")
+        self.player_notice.setText(message)
 
     def _sync_play_button(self) -> None:
         """同步无文本媒体图标、提示和辅助功能名称。"""
         playing = self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
-        standard = QStyle.StandardPixmap.SP_MediaPause if playing else QStyle.StandardPixmap.SP_MediaPlay
-        self.play_pause_button.setIcon(self.style().standardIcon(standard))
+        if self.preview_stack.currentWidget() is self.video_widget:
+            self.playback_status.setText("直播中" if playing else "已暂停")
+        self.play_pause_button.setIcon(self._pause_icon if playing else self._play_icon)
         self.play_pause_button.setToolTip("暂停 RTSP（空格键）" if playing else "播放 RTSP（空格键）")
 
     def _device_changed(self) -> None:

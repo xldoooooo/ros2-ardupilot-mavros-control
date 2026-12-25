@@ -11,16 +11,12 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from PySide6.QtCore import QObject, QPointF, QProcess, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QObject, QProcess, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (
     QColor,
-    QIcon,
     QKeySequence,
     QPainter,
     QPalette,
-    QPen,
-    QPixmap,
-    QPolygonF,
     QShortcut,
     QShowEvent,
 )
@@ -65,6 +61,7 @@ from .config import (
 from .controller import CameraServiceError
 from .downcam_panel import CameraTabs
 from .ipc import CameraServiceClient
+from .live_view import PlayerNotice, media_icon
 from .media_status import ElidedLabel, GroundMediaStatus
 from .relay_status import preview_notice
 
@@ -213,7 +210,7 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
         return SourceMode(str(self.source_combo.currentData()))
 
     def _build_ui(self) -> None:
-        """播放区独占左栏，右侧设备与媒体独立滚动，操作回执跟随控制区。"""
+        """直播双栏等宽；设备与媒体滚动区保留未提交的设置。"""
         root_widget = QWidget()
         root_widget.setObjectName("cameraPanelRoot")
         self.setCentralWidget(root_widget)
@@ -223,14 +220,9 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
         if not self._embedded:
             root.addWidget(self._build_window_title_bar("摄像头与直播"))
 
-        body = QWidget()
-        content = QHBoxLayout(body)
-        content.setContentsMargins(8, 8, 8, 8)
-        content.setSpacing(8)
-        content.addWidget(self._build_preview_card(), 13)
+        preview = self._build_preview_card()
         self.settings_scroll = self._build_settings_scroll()
-        content.addWidget(self.settings_scroll, 7)
-        self.camera_tabs = CameraTabs(body, self._ensure_onboard_client)
+        self.camera_tabs = CameraTabs(preview, self._ensure_onboard_client, self.settings_scroll)
         root.addWidget(self.camera_tabs, 1)
         if not self._embedded:
             self._sync_window_chrome()
@@ -243,7 +235,7 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
         layout.setContentsMargins(10, 10, 10, 10)
         layout.setSpacing(8)
         heading = QHBoxLayout()
-        title = QLabel("实时画面")
+        title = QLabel("巡检相机")
         title.setObjectName("cardTitle")
         heading.addWidget(title)
         self.playback_status = QLabel("未播放")
@@ -253,12 +245,10 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
         self.elapsed_value = QLabel("00:00:00")
         self.fps_value = QLabel("0.0 fps")
         for label, widget in (("播放时长", self.elapsed_value), ("平均帧数", self.fps_value)):
-            caption = QLabel(label)
-            caption.setObjectName("mutedLabel")
-            widget.setObjectName("metricValue")
+            widget.setToolTip(label)
+            widget.setObjectName("mutedLabel")
             widget.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
             heading.addSpacing(6)
-            heading.addWidget(caption)
             heading.addWidget(widget)
         layout.addLayout(heading)
 
@@ -286,28 +276,28 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
         layout.addWidget(self.preview_stack, 1)
 
         url_row = QHBoxLayout()
-        url_row.addWidget(QLabel("RTSP 地址"))
         self.rtsp_url_input = QLineEdit()
         self.rtsp_url_input.setObjectName("rtspUrlInput")
+        self.rtsp_url_input.setAccessibleName("巡检 RTSP 地址")
         self.rtsp_url_input.setPlaceholderText("rtsp://主机:端口/路径")
-        self._play_icon = self._media_icon("play")
-        self._pause_icon = self._media_icon("pause")
         self.play_pause_button = QPushButton()
-        self.play_pause_button.setObjectName("iconButton")
+        self._play_icon = media_icon("play")
+        self._pause_icon = media_icon("pause")
+        self.play_pause_button.setObjectName("liveButton")
+        self.play_pause_button.setProperty("role", "primary")
         self.play_pause_button.setToolTip("播放 RTSP（空格键）")
         self.play_pause_button.setAccessibleName("播放或暂停 RTSP")
         self.copy_url_button = QPushButton()
         self.copy_url_button.setObjectName("iconButton")
-        self.copy_url_button.setIcon(self._media_icon("copy"))
+        self.copy_url_button.setIcon(media_icon("copy"))
         self.copy_url_button.setToolTip("复制 RTSP 拉流地址")
         self.copy_url_button.setAccessibleName("复制 RTSP 拉流地址")
         url_row.addWidget(self.rtsp_url_input, 1)
-        url_row.addWidget(self.play_pause_button)
         url_row.addWidget(self.copy_url_button)
+        url_row.addWidget(self.play_pause_button)
         layout.addLayout(url_row)
 
-        self.player_notice = ElidedLabel("输入 RTSP 地址后点击播放，也可按空格键。")
-        self.player_notice.setObjectName("mutedLabel")
+        self.player_notice = PlayerNotice()
         layout.addWidget(self.player_notice)
         self.relay_status_label = ElidedLabel()
         self.relay_status_label.setObjectName("mediaAlert")
@@ -384,7 +374,7 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
         form_widget = QWidget()
         form_widget.setObjectName("cameraSettings")
         layout = QVBoxLayout(form_widget)
-        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setContentsMargins(8, 8, 8, 8)
         layout.setSpacing(8)
         layout.addWidget(self._build_source_card())
 
@@ -1008,7 +998,7 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
 
     def _source_changed(self) -> None:
         """切换来源只卸载预览并重置统计，绝不发送停止命令。"""
-        self._stop_preview("输入 RTSP 地址后点击播放，也可按空格键。")
+        self._stop_preview("")
         if not self._action_busy:
             self.operation_message.setText("已切换来源，设备开关状态保持不变。")
         if self.source_mode is SourceMode.ONBOARD:
@@ -1245,8 +1235,7 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
         self.preview_placeholder.show()
         self.preview_stack.update()
         self.playback_status.setText("无画面" if self._active_preview_url else "未播放")
-        if message:
-            self.player_notice.setText(message)
+        self.player_notice.setText(message)
 
     def _refresh_viewing_address(self) -> None:
         """编辑框可能已有新地址，实时画面仍属于原播放会话。"""
@@ -1254,14 +1243,14 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
             self.player_notice.setText(
                 "当前画面仍来自原地址，重新播放后切换地址。"
                 if self.rtsp_url_input.text().strip() != self._active_preview_url
-                else "空格键切换播放和暂停。"
+                else ""
             )
 
     def _sync_play_button(self) -> None:
         """同步无文本媒体图标、提示和辅助功能名称。"""
         playing = self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
         if self.preview_stack.currentWidget() is self.video_widget:
-            self.playback_status.setText("播放中" if playing else "已暂停")
+            self.playback_status.setText("直播中" if playing else "已暂停")
         self.play_pause_button.setIcon(self._pause_icon if playing else self._play_icon)
         self.play_pause_button.setToolTip("暂停 RTSP（空格键）" if playing else "播放 RTSP（空格键）")
 
@@ -1337,30 +1326,6 @@ class CameraPanelWindow(ShadowWindowChromeMixin, QMainWindow):
         if parsed.scheme.lower() != "rtsp" or not parsed.hostname:
             return "拉流地址必须是包含主机名的 rtsp:// URL"
         return ""
-
-    @staticmethod
-    def _media_icon(action: str) -> QIcon:
-        """使用主题色绘制等比例图标，避免桌面图标主题造成尺寸和颜色差异。"""
-        pixmap = QPixmap(48, 48)
-        pixmap.setDevicePixelRatio(3.0)
-        pixmap.fill(Qt.GlobalColor.transparent)
-        painter = QPainter(pixmap)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        color = QColor(COLORS["accent"])
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(color)
-        if action == "play":
-            painter.drawPolygon(QPolygonF([QPointF(3, 1.5), QPointF(14, 8), QPointF(3, 14.5)]))
-        elif action == "pause":
-            painter.drawRoundedRect(3, 2, 4, 12, 1, 1)
-            painter.drawRoundedRect(9, 2, 4, 12, 1, 1)
-        else:
-            painter.setPen(QPen(color, 1.4))
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawRoundedRect(5, 2, 9, 10, 1, 1)
-            painter.drawPolyline(QPolygonF([QPointF(3, 5), QPointF(2, 5), QPointF(2, 15), QPointF(11, 15)]))
-        painter.end()
-        return QIcon(pixmap)
 
     @staticmethod
     def _format_elapsed(seconds: float) -> str:

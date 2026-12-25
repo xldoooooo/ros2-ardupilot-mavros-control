@@ -121,3 +121,101 @@ def test_downcam_discovery_ignores_stale_and_ambiguous():
     assert "多架" in client.downcam_status()["error"]
     client.STATUS_STALE_SECONDS = 0
     assert not client.downcam_status().get("aircraft_id")
+
+
+def test_live_layers_match_capture_and_expire():
+    """只附带该帧之前的有效观测，关掉一个图层不改变另一个。"""
+    from video_service.downcam_live import LINE, TAG, Observations
+
+    layers = Observations()
+    layers.configure(LINE | TAG)
+    layers.history[LINE].extend([(100_000_000, []), (160_000_000, ['next'])])
+    layers.history[TAG].append((100_000_000, [2]))
+    assert layers.for_frame(99_000_000) == {'mask': 3}
+    assert layers.for_frame(150_000_000) == {'mask': 3, 'line': [], 'tag': [2]}
+    layers.configure(TAG)
+    assert layers.for_frame(165_000_000) == {'mask': 2, 'tag': [2]}
+    layers.configure(LINE | TAG)
+    assert 'line' not in layers.for_frame(170_000_000)
+    assert layers.for_frame(300_000_000) == {'mask': 3}
+
+
+def test_live_video_independent_layers_and_session_cleanup(monkeypatch):
+    """经实际 HTTP、解码与画布验证双路开关、宽高比与切机释放；替身只产生测试帧。"""
+    import sys
+    from video_service import downcam_api
+    from video_service.camera_app.live_view import DowncamPreview
+
+    # 仅替换独立工作进程的输入源，绝不触碰设备或飞行任务。
+    program = """
+import av, os, select, sys
+from fractions import Fraction
+from video_service.downcam_live import send_frame
+enc = av.CodecContext.create('libx264','w')
+enc.width, enc.height = 160, 100
+enc.pix_fmt = 'yuv420p'
+enc.time_base = Fraction(1,30)
+enc.options = {'tune':'zerolatency', 'preset':'ultrafast'}
+enc.open()
+mask = 0
+for i in range(300):
+    if select.select([0], [], [], .03)[0]:
+        value = os.read(0,1)
+        if not value: break
+        mask = value[0]
+    meta = {'mask':mask, 'hardware':True}
+    if mask & 1: meta['line'] = [[[.25,.1],[.25,.9]]]
+    if mask & 2: meta['tag'] = [[2, [[.5,.3],[.75,.3],[.75,.7],[.5,.7]]]]
+    frame = av.VideoFrame(160,100,'yuv420p')
+    for plane in frame.planes: plane.update(bytes([128])*plane.buffer_size)
+    frame.pts = i
+    for packet in enc.encode(frame):
+        send_frame(sys.stdout.buffer,meta,bytes(packet))
+"""
+    popen = downcam_api.subprocess.Popen
+
+    def fake_worker(args, **kwargs):
+        assert args[-1] == 'video_service.downcam_live'
+        return popen([sys.executable, '-u', '-c', program], **kwargs)
+
+    app = QApplication.instance() or QApplication([])
+    monkeypatch.setattr(downcam_api, 'subprocess', SimpleNamespace(Popen=fake_worker, PIPE=-1))
+    server = DowncamServer(None, '127.0.0.1')
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    ros = _FakeOnboardVideoClient()
+    state = dict(aircraft_id='uav003', live_version=1,
+                 api_url=f'http://127.0.0.1:{server.server_port}{server.prefix}')
+    ros.downcam_status = state.copy
+    preview = DowncamPreview(lambda: ros)
+    preview.resize(500, 500)
+    preview.show()
+    try:
+        assert server.worker is None
+        preview.play.click()
+        session = preview.stream
+        _wait_for(lambda: preview.last > 0)
+        assert preview.canvas.meta['mask'] == 0
+        preview.line.click()
+        _wait_for(lambda: preview.canvas.meta.get('mask') == 1)
+        preview.tag.click()
+        _wait_for(lambda: preview.canvas.meta.get('mask') == 3)
+        assert preview.stream is session
+        image = preview.canvas.grab().toImage()
+        x, y = image.width() // 4, image.height() // 2
+        assert image.pixelColor(x, y).green() > 200
+        assert image.pixelColor(x, 0).green() == 0
+        assert image.pixelColor(2*x, y).blue() > 200
+        preview.line.click()
+        assert preview.canvas.grab().toImage().pixelColor(x, y).green() < 180
+        _wait_for(lambda: preview.canvas.meta.get('mask') == 2)
+        assert 'line' not in preview.canvas.meta and preview.canvas.meta['tag']
+        state['aircraft_id'] = 'uav002'
+        preview._discover()
+        assert preview.stream is None and preview.canvas.image.isNull()
+        _wait_for(lambda: server.worker is None)
+        assert not ros.state_requests and not ros.snapshot_requests
+    finally:
+        preview.close()
+        app.processEvents()
+        server.shutdown()
+        server.server_close()

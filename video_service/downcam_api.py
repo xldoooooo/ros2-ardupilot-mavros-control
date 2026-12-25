@@ -1,8 +1,13 @@
-"""Serve aircraft-local downcam settings and finalized originals to the camera panel."""
+"""Serve live downcam frames, recording settings and finalized originals."""
 
 import json
+import os
 import secrets
+import select
 import shutil
+import subprocess
+import sys
+import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 from zipfile import ZipFile
@@ -14,7 +19,19 @@ class DowncamServer(ThreadingHTTPServer):
     def __init__(self, store, host=''):
         self.store = store
         self.prefix = '/' + secrets.token_urlsafe(24)
+        self.live_lock = threading.Lock()
+        self.viewer = None
+        self.worker = None
         super().__init__((host, 0), _Handler)
+
+    def set_layers(self, viewer, mask):
+        """Only the current viewer can change its independent detectors."""
+        with self.live_lock:
+            if not self.worker or not self.viewer or self.viewer != viewer:
+                raise ValueError('下视预览已结束')
+            if type(mask) is not int or not 0 <= mask <= 3:
+                raise ValueError('无效的图层选择')
+            os.write(self.worker.stdin.fileno(), bytes([mask]))
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -45,7 +62,9 @@ class _Handler(BaseHTTPRequestHandler):
             data = json.loads(self.rfile.read(length))
             if not isinstance(data, dict):
                 return self._json({'error': '无效的录像请求'})
-            if path == self.server.prefix + '/api/settings':
+            if path == self.server.prefix + '/api/layers':
+                self.server.set_layers(data.get('viewer'), data.get('mask'))
+            elif path == self.server.prefix + '/api/settings':
                 store.configure(data)
             elif path == self.server.prefix + '/api/keep':
                 store.protect(data.get('id'), data.get('protected'))
@@ -57,10 +76,55 @@ class _Handler(BaseHTTPRequestHandler):
         except (OSError, ValueError) as exc:
             self._json({'error': str(exc)})
 
+    def _live(self):
+        """Bound encoder load to one viewer. A blocked viewer cannot stall recording."""
+        server = self.server
+        with server.live_lock:
+            if server.worker is not None:
+                return self.send_error(409, 'Downcam preview busy')
+            worker = subprocess.Popen(
+                [sys.executable, '-u', '-m', 'video_service.downcam_live'],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            )
+            os.set_blocking(worker.stdin.fileno(), False)
+            server.worker = worker
+            server.viewer = secrets.token_urlsafe(16)
+        try:
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/octet-stream')
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('X-Viewer', server.viewer)
+            self.end_headers()
+            self.connection.settimeout(3)
+            while True:
+                ready, _, _ = select.select([worker.stdout, self.connection], [], [], 10)
+                if worker.stdout not in ready or self.connection in ready:
+                    break
+                block = os.read(worker.stdout.fileno(), 65536)
+                if not block:
+                    break
+                self.wfile.write(block)
+        except OSError:
+            pass
+        finally:
+            with server.live_lock:
+                server.viewer = None
+                worker.stdin.close()
+                worker.stdout.close()
+            try:
+                worker.wait(timeout=4)
+            except subprocess.TimeoutExpired:
+                worker.kill()
+                worker.wait()
+            with server.live_lock:
+                server.worker = None
+
     def do_GET(self):
         """Pin the flight for the transfer without queuing a second copy on the aircraft."""
         url = urlsplit(self.path)
         store = self.server.store
+        if url.path == self.server.prefix + '/api/live':
+            return self._live()
         if url.path == self.server.prefix + '/api/flights':
             try:
                 self._json({'flights': store.records()})

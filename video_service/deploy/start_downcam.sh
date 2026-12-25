@@ -10,6 +10,9 @@ runtime_source_setup install/local_setup.bash
 export PYTHONPATH="$PWD/correction_service:$PWD:${PYTHONPATH:-}"
 if [[ "${1:-}" == --check ]]; then
     command -v v4l2-ctl >/dev/null
+    if ! command -v ffmpeg >/dev/null; then
+        echo '未安装 FFmpeg，下视直播不可用，录像仍可使用。' >&2
+    fi
     exec .venv/bin/python - <<'PY'
 import av
 from video_service.downcam_node import config_dir, load_camera_profile

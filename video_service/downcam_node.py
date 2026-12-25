@@ -51,7 +51,7 @@ def run(aircraft, root):
                 url = f'http://{host}:{server.server_port}{server.prefix}'
             except OSError:
                 logging.getLogger(__name__).exception('下视文件服务暂不可用')
-        publisher.publish(String(data=json.dumps(dict(recorder.status(), api_url=url))))
+        publisher.publish(String(data=json.dumps(dict(recorder.status(), api_url=url, live_version=1))))
 
     node.create_timer(1., publish)
     recorder.start()

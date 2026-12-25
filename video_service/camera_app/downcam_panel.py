@@ -34,6 +34,7 @@ from PySide6.QtWidgets import (
 from ground_station_core.qt_ui import active_theme
 from video_service.file_manager_app import MediaClient, human_size
 
+from .live_view import DowncamPreview
 from .media_status import ElidedLabel
 
 _C = active_theme.COLORS
@@ -53,11 +54,28 @@ def _elapsed(value):
 
 
 class CameraTabs(QTabWidget):
-    """保留原云台控件、播放器和草稿，首次进入下视页才发现机载服务。"""
+    """保留原云台控件、播放器和草稿，直播与录像管理按需发现机载服务。"""
 
-    def __init__(self, gimbal, get_client):
+    def __init__(self, gimbal, get_client, settings):
         super().__init__()
         self.setStyleSheet(f"""
+            QLabel#cardTitle {{ font-weight: 700; font-size: 14px; }}
+            QLabel#playbackStatus {{
+                background: {_C['surface_alt']}; color: {_C['accent']};
+                font-weight: 600; padding: 2px 8px; border-radius: 3px;
+            }}
+            QPushButton#liveButton {{
+                min-width: 36px; max-width: 36px; padding-left: 0; padding-right: 0;
+                color: white; background: {_C['accent']}; border-color: {_C['accent']};
+            }}
+            QPushButton#liveButton:hover {{ background: {_C['accent_hover']}; }}
+            QPushButton[layer="true"] {{ padding-left: 16px; padding-right: 16px; }}
+            QPushButton[layer="true"]:checked {{
+                background: {_C['accent']}; color: white; border-color: {_C['accent']};
+            }}
+            QPushButton#trackLayer:checked {{
+                background: {_C['success']}; border-color: {_C['success']};
+            }}
             QTabWidget::pane {{ border: none; }}
             QTabWidget::tab-bar {{ left: 8px; }}
             QTabBar::tab {{
@@ -70,11 +88,20 @@ class CameraTabs(QTabWidget):
                 font-weight: 700;
             }}
         """)
-        self.addTab(gimbal, "云台摄像头")
+        live = QWidget()
+        row = QHBoxLayout(live)
+        row.setContentsMargins(8, 8, 8, 8)
+        row.setSpacing(8)
+        self.preview = DowncamPreview(get_client)
+        row.addWidget(gimbal, 1)
+        row.addWidget(self.preview, 1)
+        self.addTab(live, "双路直播")
         self.downcam = DowncamPage(get_client)
-        self.addTab(self.downcam, "下视摄像头")
+        self.addTab(self.downcam, "下视录像")
+        self.addTab(settings, "巡检设置")
 
     def shutdown(self):
+        self.preview.shutdown()
         self.downcam.shutdown()
 
 
