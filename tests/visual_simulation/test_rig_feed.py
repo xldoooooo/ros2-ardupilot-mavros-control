@@ -1,7 +1,5 @@
 """Exercise isolated camera scheduling and consumers using synthetic pixels, without a GPU or FCU."""
 
-import ctypes
-import errno
 import hashlib
 import json
 import os
@@ -543,29 +541,6 @@ def test_slow_jpeg_commit_does_not_stop_navigation_or_other_cameras(monkeypatch,
         assert not feed.error and not media.dropped and len(media.received) == count * 3
         assert [seq for name, seq in media.received if name == "down"] == list(range(count))
     assert len(Recording(tmp_path).streams["frames"]) == count
-
-
-@pytest.mark.parametrize("error", [errno.EOPNOTSUPP, errno.EIO])
-def test_writeback_preserves_bytes_but_never_hides_io_failure(error, tmp_path, monkeypatch, capsys):
-    def fail(fd, offset, length, flags):
-        assert os.fstat(fd).st_size == 4
-        assert (offset, length, flags) == (0, 0, 2)
-        ctypes.set_errno(error)
-        return -1
-
-    with _feed(monkeypatch, tmp_path, _config(_rig()), _Egl()) as (feed, _, _):
-        lane = feed.rig.channels["down"]
-        lane.writeback = fail
-        path = tmp_path / "test.jpeg"
-        if error == errno.EIO:
-            with pytest.raises(OSError) as exc:
-                lane._write_original(path, b"test")
-            assert exc.value.errno == error
-        else:
-            lane._write_original(path, b"test")
-            assert lane.writeback is None
-            assert "无法提前写回" in capsys.readouterr().out
-        assert path.read_bytes() == b"test"
 
 
 def test_index_failure_cannot_settle_twice_or_report_success(monkeypatch, tmp_path):

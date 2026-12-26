@@ -4,14 +4,10 @@ The FDM producer only submits bounded jobs. One render owner advances the
 physical state. Each camera validates and delivers original JPEGs independently.
 """
 
-import ctypes
-import errno
 import hashlib
 import heapq
 import json
-import os
 import queue
-import sys
 import threading
 import time
 from collections import Counter
@@ -28,21 +24,6 @@ from .rig_outputs import CameraTopics, MjpegStream, PreviewReaders
 
 # Match the existing UE loopback socket timeout; control never waits for it.
 REPLY_TIMEOUT_S = 30
-# Linux SYNC_FILE_RANGE_WRITE starts writeback, without either WAIT flag.
-START_WRITEBACK = 2
-
-
-def _writeback_api():
-    """Use Linux asynchronous writeback without flushing unrelated files or evicting cached originals."""
-    submit = None
-    if sys.platform == "linux":
-        submit = getattr(ctypes.CDLL(None, use_errno=True), "sync_file_range", None)
-    if submit:
-        submit.argtypes = (ctypes.c_int, ctypes.c_int64, ctypes.c_int64, ctypes.c_uint)
-        submit.restype = ctypes.c_int
-    else:
-        print("警告 · 当前系统无提前写回接口，原片仍保存，可能增加积压", flush=True)
-    return submit
 
 
 def _distribution(samples):
@@ -72,7 +53,6 @@ class _Channel:
         self.deliverer = threading.Thread(target=self._deliver, name="deliver-" + self.name, daemon=True)
         # Storage pressure can retain compressed originals, never decoded RGB.
         self.archive = queue.Queue(maxsize=archive_capacity(camera))
-        self.writeback = _writeback_api() if rig.feed.ue else None
         self.writer = threading.Thread(target=self._archive, name="save-" + self.name, daemon=True)
         self.archive_peak = 0
         self.archive_wait, self.writes = [], []
@@ -252,23 +232,6 @@ class _Channel:
             except Exception as exc:  # noqa: BLE001 - settle this slot and report the failed lane.
                 self._fail(row, media, exc)
 
-    def _write_original(self, path, jpeg):
-        """Start writeback before a multi-GiB dirty burst can stall all lanes together."""
-        with path.open("xb") as stream:
-            stream.write(jpeg)
-            if not self.writeback:
-                return
-            # Retain the cached bytes for the media reader. No durability claim.
-            stream.flush()
-            if self.writeback(stream.fileno(), 0, 0, START_WRITEBACK) < 0:
-                error = ctypes.get_errno()
-                if error == errno.EINTR:
-                    return
-                if error not in (errno.ENOSYS, errno.EOPNOTSUPP, errno.EINVAL, errno.EPERM):
-                    raise OSError(error, os.strerror(error))
-                self.writeback = None
-                print(f"警告 · {self.name} 无法提前写回，原片仍保存，可能增加积压 · {os.strerror(error)}", flush=True)
-
     def _store(self, row, media, pose, jpeg, nav):
         """Publish timing and labels only after the original is available to readers."""
         feed = self.rig.feed
@@ -279,7 +242,9 @@ class _Channel:
             row["retention"] = "events"
         else:
             start = time.monotonic_ns()
-            self._write_original(self.rig.rec.path / row["path"], jpeg)
+            # Submit buffered writes. Per-JPEG writeback stalls allocation on a saturated SSD.
+            with (self.rig.rec.path / row["path"]).open("xb") as stream:
+                stream.write(jpeg)
             row.update(saved_ns=time.time_ns(), write_s=(time.monotonic_ns() - start) * 1e-9)
             self.writes.append(row["write_s"] * 1000)
         if self.down:
@@ -315,7 +280,6 @@ class _Channel:
             "drops": dict(self.dropped), "out_of_order": self.out_of_order,
             "capacity": self.capacity, "peak": self.peak, "error": self.disabled,
             "archive_capacity": self.archive.maxsize, "archive_peak": self.archive_peak,
-            "early_writeback": self.writeback is not None,
             "archive_wait_ms": _distribution(self.archive_wait), "write_ms": _distribution(self.writes),
             "effective_hz": float(1000 / intervals.mean()) if intervals.size and intervals.mean() > 0 else None,
             "interval_ms": _distribution(intervals), "latency_ms": _distribution(self.latencies),
