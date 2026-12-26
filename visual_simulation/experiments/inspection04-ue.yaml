@@ -1,0 +1,11 @@
+# Full-size 30 Hz cameras. Mega 1 halves the lighting grid only.
+# Requires matching native geometry and a protocol 2 Linux executable.
+strategy: line
+shared_camera: true
+correction: multi
+tag_search: true
+search_forward_clearance_m: 0.6
+inspection: true
+camera_rig: "04"
+sensors: all
+video: {backend: ue, ue_mega: 1}
