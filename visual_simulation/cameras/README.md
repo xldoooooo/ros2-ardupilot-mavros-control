@@ -1,0 +1,69 @@
+# 多相机装配与曝光
+
+在仓库根目录用 [camera_rig.py](../camera_rig.py) 校验、冻结装配或生成双方都能读取的光学样例。下列命令不启动 UE、ROS 或 SITL。示例的时隙数只表示计划曝光次数。
+
+```bash
+p=.venv/bin/python
+out=$(mktemp -d visual_simulation/local/cameras-XXXXXXXX)
+"$p" -m visual_simulation.camera_rig --examples "$out"
+"$p" -m visual_simulation.camera_rig "$out/04/camera_rig.json" --sensors down,gimbal_right
+"$p" -m visual_simulation.camera_rig 04 --save "$out/frozen.json"
+"$p" -m visual_simulation.camera_rig "$out/frozen.json"
+bash tests/run.sh --tests tests/visual_simulation/test_camera_rig.py
+```
+
+| 预设 | 科研镜头和来源 |
+| --- | --- |
+| [01](01/camera_rig.json)、[03](03/camera_rig.json) | `down` 与 `gimbal`。保留原单云台 +Y 光心 (0, 0.081, 0.016) m。03 展示部件 `gimbal` 实际在 −Y，旧科研通道单独挂 `legacy_left` |
+| [04](04/camera_rig.json) | `down`、`gimbal_left`、`gimbal_right`，默认各 30 Hz。左侧挂 `gimbal2`，右侧挂 `gimbal`。两侧各有独立关节和标定 |
+| [04-fixed](04-fixed/camera_rig.json) | 另在世界坐标 (−1.5, 0, 1.4) m 加一台选配 `gate`，水平向东，随飞行器运动时保持原位 |
+| `$out/04-mixed` | 将 04 下视频率设为 60 Hz，两侧各 30 Hz。通过修改单个实例生成 |
+
+下视取自 [refresh](refresh.yaml)，1920×1200，FCU 前 107 mm、下 15 mm，安装为机械估计。两侧型号均为 1920×1080、水平视角 70° 的合成镜头。04 按 [airframe03.py](../ue/airframe03.py) 的估算几何取两处枢轴 (0.008, ±0.031, 0.102) m。镜筒光心相对各自枢轴沿外侧再移 17 mm。平飞零位的光心为 (0.008, ±0.048, 0.102) m。关节只转动镜筒和这段 17 mm 杆臂。该估算不能当成实机测量。
+
+## 编辑与冻结
+
+编辑格式为 UTF-8 JSON。顶层必含 `schema_version=1`、`rig_id`、`aircraft_id` 字符串（保留前导零）和 `profiles`、`mounts`、`instances` 三个对象数组。各类 ID 独立唯一，使用英文字母、数字、下划线或非首位短横线。可选 `scene_parents` 声明运动组件 ID 数组。`world` 与 `body` 是内置父级。`all` 选择全部启用实例，显式测试子集可以传逗号分隔的 ID。旧命令 `both` 仍由原双路协议处理，不能与装配混用。
+
+1. 编辑预设或从 `editable_rig(source)` 得到独立草稿。复制镜头必须分配新 ID。复制关节时也要给它新的 `mount_id`，共享同一挂载的镜头始终共用关节。
+2. `load_rig(source)` 可读预设名、文件或字典。[校验器](schema.py) 检查父链、矩阵、原生标定、裁切范围和路径，返回带 `resolved` 和 `rig_hash` 的副本。调用 `save_rig(source, path)` 将它保存并重新读回校验。
+3. UE 编辑另存时移除顶层 `resolved` 和 `rig_hash`，保留原始字段。Ubuntu 再冻结，按 ID 对照前后 `resolved` 和摘要。带旧摘要或不一致展开参数的文件会被拒绝。运行时 `CameraRig` 持有独立快照，原文件与外部副本的编辑不改变已开飞的装配。
+
+`resolved` 为逐实例的生效配置数组，包含未启用项。传入 UE 科研模式的是冻结文件，具体协议见[状态桥](../ue/bridge.md)。`rig_hash` 是除自身外的配置 SHA-256。计算时按各自 ID 排序四个对象数组，以 15 位有效数字归一化 JSON 浮点数，整数值按整数编码，键排序并紧凑序列化。用本机校验器生成摘要。型号中的 `source` 仅注明来历，标定直接写入 JSON，运行不访问原标定目录。
+
+## 字段与单位
+
+矩阵按行存储，左乘列向量。`T_parent_child` 将子坐标变到父坐标。世界 ENU、机体 FLU、光学系右/下/前。长度 m，时间 s，角度 rad，字段后缀另有说明的除外。UE 边界才转换厘米和手系。
+
+| 对象 | 字段与默认值 |
+| --- | --- |
+| 型号 | `profile_id`，原生整数 `width,height`。优先无斜切的 `K` 3×3（px）。没有 K 时用 `focal_length_mm` 与 `sensor_width_mm` 或 `hfov_deg` (0, 180) 推导，假定方形像素。冲突给出提示。`distortion_model=plumb_bob`，`D=[k1,k2,p1,p2,k3]` 默认全零 |
+| 镜头设置 | 型号默认值可在实例同名字段覆盖。`output_mode=rectified` 或 `raw`。`reference_ev=-8.65`（refresh 为 −7.9），`exposure_us=8333.333`，`gain=1`，`white_balance_k=6500`，`focus_m=1`，`aperture=0` 关闭景深，正值为光圈数。`jpeg_quality=92` 可取 1 到 100。曝光时间不能长于一帧 |
+| 挂载 | `mount_id,parent_id,T_parent_mount`。父级可为机体、世界、其他挂载或已声明的场景组件。可选静态误差 `T_install_error` 右乘基座，仅作用物理侧。两者均为 4×4 刚体变换 |
+| 关节 | 不设 `joint` 时固定。设为对象时 `mode=stabilized` 反向补偿俯仰和滚转，也可选 `manual`。本地 X、Y 依次对应滚转、俯仰，关节矩阵 `Rx(r) Ry(p)`。`home_rad=[0,0]`，`limits_rad` 每轴默认 ±π/6 并包含零位。`stabilization=0.9` 可取 0 到 1。`response_s` 一阶时间常数与 `max_rate_rad_s` 每轴速率上限均默认 0，即关闭该项。04 使用 0.04 s、π rad/s |
+| 实例 | `camera_id,profile_id,mount_id,T_mount_camera`。用途 `role=monitor`、`navigation` 或 `inspection`。`enabled,required` 均默认 true。禁用必需镜头时 `all` 拒绝运行，改为选配需显式取消 `required` |
+| 时钟 | `fps=30` 可为非整数，`phase_ns=0` 为非负整数，`sync_group=mission` 共用时间原点，`seed=0`。曝光时钟和故障随机数按实例独立 |
+| 标定 | `physical` 与 `algorithm` 按需覆盖型号的 `K,D`。给定宽高时必须等于原生尺寸。算法可单独覆盖 `T_fcu_camera`。物理位姿由挂载链解算，算法只使用名义标定。独立场地支架的零位变换以挂载根为准，不能用于 FCU 导航 |
+| 输出网格 | `crop=[x,y,w,h]` 从原生像素取整矩形，默认整幅。`output_size=[宽,高]` 默认裁切尺寸。按像素中心缩放，例如 `cx'=(cx-x+0.5)×宽/w-0.5`。焦距同比缩放，裁切按比例减小有效感光宽。原始 D 不随缩放改变，校正输出和相应算法的有效 D 为零。原始 D 仍保存在 `physical` |
+| 输出 | `outputs.preview,record,snapshot,stream,ros` 默认 false。`codec=h264` 或 `mjpeg`，`bitrate_bps=8000000` 用于 H.264。`path={camera_id}` 是媒体 cameras 目录下的相对目录，支持用斜杠分层，每段用字母、数字、下划线、短横线，不同通道不得重名。示例已显式启用录像等用途 |
+| 扰动 | `effects.noise_std` 为 8 位通道高斯噪声标准差。`rolling_shutter_s` 为从上到下读出时长，不超过周期。`delay_s`、`jitter_s` 为交付延时与均匀抖动半宽，负总延时截为零。`drop` 为模拟丢帧概率。均默认 0 |
+
+## 接入与复查
+
+```python
+from visual_simulation.camera_rig import CameraRig, ExposureClock
+
+rig = CameraRig("04")
+settings = rig.cameras
+clock = ExposureClock(settings)
+pose = [0, 0, 1.25, 0, 0, 0]
+matrices = rig.poses(pose, t=0)
+for slot in clock.due(0):
+    print(slot, matrices[slot["camera_id"]])
+```
+
+- 每个源时刻只调一次 `poses`。可传 `commands={挂载ID: [roll,pitch]}` 和 `parents={场景ID: T_world_parent}`。指令覆盖零位设定，自动模式仍叠加补偿。返回各路 `T_world_camera`，`gimbals` 记录实际相对姿态的 ZYX 欧拉角。默认缺父级报错。批处理用 `allow_missing=True` 时需逐项处理 `unavailable`，严禁把缺失镜头当作成功。
+- 闭环用 `exposed_poses(pose, source_s, drive)` 消化自上次调用以来全部 60 Hz 物理源。夹在两个源样本之间的曝光临时解算姿态，沿用上一次云台指令。停用、增开或积压图像均不改变后续关节历史。
+- [曝光调度](exposure.py) 用序号乘有理周期并舍入到最近纳秒。相位在组原点之后，`ExposureClock(settings, group_origins=...)` 可指定各组整数纳秒原点。`due(now_ns, active=...)` 只返回截至该时刻新到期的订阅槽，省略 `active` 按全选计划采集。无需求时传空集合，恢复订阅不补帧。停表不重复。跳转先 `clock.seek(now_ns)` 换会话，另用 `rig.restore(checkpoint)` 恢复关节，再顺序消化源记录。
+- EGL 对曝光和增益作相对响应，白平衡、薄透镜景深是近似。滚动快门以曝光中点为参考，按光学系角速度重投影，在 4 px 网格插值，不模拟逐行平移、运动物体重遮挡或多次曝光积分。读出与噪声在 JPEG 前执行，UE 原始 JPEG 链路拒绝重复处理。传输延时、抖动和丢帧由 `delivery` 按相机 ID、种子和曝光时间生成。实际积压另计。各后端是否达到实时须看对应采集记录。
+- `--examples` 的 `source.jsonl/.bin` 是无器官位移的 600 帧合成光学记录。`projection.json` 含左右不同的参考标靶、地面 Tag 角点和图像内像素，`null` 表示该点在相机背后或画外。参考点仅用于数学比对，不会更改原场景几何。源帧 60、180、300、420、540 依次检查静止、滚转、俯仰、换向、仅右云台动作。两份 `schedule.jsonl` 给出 [0, 10 s) 应曝光时间和对应变换。六个错误样例及预期错误见 `invalid/` 与 `summary.json`。

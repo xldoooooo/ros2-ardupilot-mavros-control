@@ -1,0 +1,141 @@
+{
+  "schema_version": 1,
+  "rig_id": "inspection-03",
+  "aircraft_id": "03",
+  "profiles": [
+    {
+      "profile_id": "refresh",
+      "width": 1920,
+      "height": 1200,
+      "K": [
+        [2259.150232686555, 0.0, 948.3535790818033],
+        [0.0, 2259.4920794374293, 596.3627214345703],
+        [0.0, 0.0, 1.0]
+      ],
+      "D": [-0.5477167652984403, 0.4090910337589189, 0.00045505143305834856, 0.0016883956791355055, -0.273873050870248],
+      "distortion_model": "plumb_bob",
+      "output_mode": "rectified",
+      "reference_ev": -7.9,
+      "exposure_us": 8333.333,
+      "gain": 1,
+      "white_balance_k": 6500,
+      "aperture": 0,
+      "focus_m": 1,
+      "jpeg_quality": 92,
+      "fps": 30,
+      "source": "refresh.yaml"
+    },
+    {
+      "profile_id": "lateral70",
+      "width": 1920,
+      "height": 1080,
+      "K": [
+        [1371.0220864724301, 0, 960],
+        [0, 1371.0220864724301, 540],
+        [0, 0, 1]
+      ],
+      "D": [0, 0, 0, 0, 0],
+      "distortion_model": "plumb_bob",
+      "output_mode": "rectified",
+      "reference_ev": -8.65,
+      "exposure_us": 8333.333,
+      "gain": 1,
+      "white_balance_k": 6500,
+      "aperture": 0,
+      "focus_m": 1,
+      "jpeg_quality": 92,
+      "fps": 30,
+      "source": "synthetic-hfov70"
+    }
+  ],
+  "mounts": [
+    {
+      "mount_id": "belly",
+      "parent_id": "body",
+      "T_parent_mount": [
+        [1, 0, 0, 0.107],
+        [0, 1, 0, 0],
+        [0, 0, 1, -0.015],
+        [0, 0, 0, 1]
+      ]
+    },
+    {
+      "mount_id": "legacy_left",
+      "parent_id": "body",
+      "T_parent_mount": [
+        [1, 0, 0, 0],
+        [0, 1, 0, 0.081],
+        [0, 0, 1, 0.016],
+        [0, 0, 0, 1]
+      ],
+      "joint": {
+        "mode": "stabilized",
+        "stabilization": 0.9,
+        "limits_rad": [
+          [-0.5235987755982988, 0.5235987755982988],
+          [-0.5235987755982988, 0.5235987755982988]
+        ],
+        "max_rate_rad_s": 0,
+        "response_s": 0
+      }
+    }
+  ],
+  "instances": [
+    {
+      "camera_id": "down",
+      "profile_id": "refresh",
+      "mount_id": "belly",
+      "T_mount_camera": [
+        [0, -1, 0, 0],
+        [-1, 0, 0, 0],
+        [0, 0, -1, 0],
+        [0, 0, 0, 1]
+      ],
+      "role": "navigation",
+      "enabled": true,
+      "required": true,
+      "fps": 30,
+      "phase_ns": 0,
+      "sync_group": "mission",
+      "seed": 212,
+      "outputs": {
+        "preview": true,
+        "record": true,
+        "snapshot": false,
+        "stream": false,
+        "ros": true,
+        "codec": "h264",
+        "bitrate_bps": 8000000,
+        "path": "{camera_id}"
+      }
+    },
+    {
+      "camera_id": "gimbal",
+      "profile_id": "lateral70",
+      "mount_id": "legacy_left",
+      "T_mount_camera": [
+        [1, 0, 0, 0],
+        [0, 0, 1, 0],
+        [0, -1, 0, 0],
+        [0, 0, 0, 1]
+      ],
+      "role": "inspection",
+      "enabled": true,
+      "required": true,
+      "fps": 30,
+      "phase_ns": 0,
+      "sync_group": "mission",
+      "seed": 301,
+      "outputs": {
+        "preview": true,
+        "record": true,
+        "snapshot": true,
+        "stream": false,
+        "ros": false,
+        "codec": "h264",
+        "bitrate_bps": 8000000,
+        "path": "{camera_id}"
+      }
+    }
+  ]
+}
