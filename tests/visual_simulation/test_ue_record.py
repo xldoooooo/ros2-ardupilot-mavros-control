@@ -341,10 +341,12 @@ def test_replay_rejects_broken_digest_or_rehashed_bad_index(tmp_path, flight, fi
         list(multicam.samples(root, "fuyang", "04"))
 
 
-def test_sensor_directory_checks_each_digest_once_before_connecting(tmp_path, flight, monkeypatch):
+@pytest.mark.parametrize("extra_reply", [False, True])
+def test_sensor_directory_checks_each_digest_once_before_connecting(tmp_path, flight, monkeypatch, extra_reply):
     root, output = tmp_path / "out", tmp_path / "session"
     info = record.export(flight, root, max_bin_bytes=40)
     checked = []
+    errors = {"wrong_route": 1} if extra_reply else {}
 
     def digest(file):
         checked.append(file.name)
@@ -353,11 +355,13 @@ def test_sensor_directory_checks_each_digest_once_before_connecting(tmp_path, fl
     def session(site, layout_hash, rig, sensors, folder, session_id, **opts):
         assert sorted(checked) == sorted(info["sha256"])
         assert site == "fuyang" and layout_hash == info["layout_hash"] and folder == output
-        return nullcontext(session_id)
+        return nullcontext(SimpleNamespace(session_id=session_id, statistics=lambda: {
+            "session_errors": errors, "required_errors": {}, "optional_errors": {}}))
 
-    def deliver(session_id, states, folder):
+    def deliver(mux, states, folder):
+        session_id = mux.session_id
         assert [(r["frame"], r["session_id"]) for r, _ in states] == [(i, session_id) for i in range(1, 5)]
-        return {"session_id": session_id}
+        return {"session_id": session_id, "transport": {"session_errors": {}}}
 
     monkeypatch.setattr(record, "sha256", digest)
     monkeypatch.setattr(multicam, "session", session)
@@ -368,8 +372,14 @@ def test_sensor_directory_checks_each_digest_once_before_connecting(tmp_path, fl
         sensor.main()
     assert not output.exists()
     monkeypatch.setattr(sys, "argv", [*cmd, "--camera-rig", "04"])
-    sensor.main()
+    if extra_reply:
+        with pytest.raises(SystemExit) as error:
+            sensor.main()
+        assert error.value.code != 0
+    else:
+        sensor.main()
     summary = json.loads((output / "delivery.json").read_text())
+    assert summary["transport"]["session_errors"] == errors
     assert summary["recorded_source"]["volumes"] == 2
     assert summary["recorded_source"]["session_id"] == "s" != summary["session_id"]
     assert len(checked) == len(info["sha256"])

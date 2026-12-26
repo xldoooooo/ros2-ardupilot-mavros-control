@@ -358,6 +358,46 @@ def test_full_transport_lane_reports_loss_then_resumes(monkeypatch, tmp_path):
         assert ("gate", 1) in media.received
 
 
+@pytest.mark.parametrize("late", [False, True])
+def test_ue_extra_reply_fails_settlement_without_inventing_a_camera_loss(monkeypatch, tmp_path, late):
+    backend = _Async()
+    errors = {}
+    backend.mux = SimpleNamespace(statistics=lambda: {
+        "session_errors": dict(errors), "required_errors": {}, "optional_errors": {}})
+    with _feed(monkeypatch, tmp_path, _config(_rig(), "ue"), backend) as (feed, media, _):
+        _sample(feed, 0)
+        if not late:
+            errors["wrong_route"] = 1
+        feed.rig.drain_media()
+        assert len(media.received) == 3 and not media.dropped
+        if late:
+            assert not feed.error
+            errors["wrong_route"] = 1
+        else:
+            assert "wrong_route" in feed.error and media.error == feed.error
+    manifest = json.loads((tmp_path / "manifest.json").read_text())
+    assert manifest["status"] == "failed"
+    capture = manifest["rig_capture"]
+    assert capture["ue_transport"]["session_errors"] == {"wrong_route": 1}
+    assert all(not row["missing"] for row in capture["cameras"].values())
+
+
+def test_ue_model_drop_is_not_a_transport_discrepancy(monkeypatch, tmp_path):
+    rig = _rig()
+    rig["instances"][0]["effects"] = {"drop": 1}
+    backend = _Async()
+    backend.mux = SimpleNamespace(statistics=lambda: {
+        "submitted": {"down": 1}, "received": {"down": 1},
+        "session_errors": {}, "required_errors": {}, "optional_errors": {}})
+    with _feed(monkeypatch, tmp_path, _config(rig, "ue"), backend) as (feed, media, _):
+        _sample(feed, 0)
+        feed.rig.drain_media()
+        assert not feed.error and media.dropped == [("down", 0, "model")]
+    capture = feed.rec.manifest["rig_capture"]
+    assert capture["cameras"]["down"]["drops"] == {"model": 1}
+    assert capture["ue_transport"]["received"] == {"down": 1}
+
+
 def test_missing_optional_mount_keeps_other_cameras(monkeypatch, tmp_path):
     rig = _rig("04-fixed")
     rig["scene_parents"] = ["moving_target"]

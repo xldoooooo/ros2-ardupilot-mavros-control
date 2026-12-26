@@ -58,9 +58,13 @@ out=$(mktemp -d visual_simulation/local/rig-XXXXXXXX)
 
 `metrics.json` 的 `rig_capture` 逐路给出期望数、解码数、交付数、未订阅数、各类损失、队列峰值、延迟和连续交付间隔分布，`worst` 定位最差时刻及姿态。全程间隔包括采集窗口之间的停顿。业务录像的共同窗口和逐帧 PTS 另查媒体索引。
 
+UE 另核对 `transport.json` 和 `rig_capture.ue_transport`。干净结束时各路 `submitted` 与 `received` 相等，`errors` 和 `abandoned` 为空。`outstanding` 是仍在途的 `pending` 加断开时未应答的各路 `abandoned` 之和。可正确归序的回包只计入 `reordered`。必需相机或无法归属的会话错误会阻止核验通过，选配相机异常单列警告。额外错包和重复包无需虚构缺帧，接收后模拟的丢包只查曝光索引的 `model`。旧版记录需把 `captures.csv` 和曝光索引按会话、相机、序号、源帧和曝光纳秒交叉核对，仅凭旧版 `outstanding` 为零无法排除断连。
+
+离线 `delivery.json` 的 `latency_ms` 从计划曝光计到 UE 回包收齐。SITL 的 `latency_ms` 从实际取样计到交付，包含解码校验。下视算法另有时间匹配和检测耗时，完整回包数不能证明它已用上每帧。
+
 定向测试使用合成数据，覆盖多路阻塞与错路、停飞和媒体收尾、虚拟 Odin 套接字积压及原片一致性，无需启动飞控或 GPU。第二项在独立命名空间内用真实 ROS 2 订阅和 HTTP 客户端校验三路图片、标定及读回字节。系统拒绝创建命名空间时跳过该项。
 
 ```bash
-bash tests/run.sh --tests tests/visual_simulation/test_rig_feed.py
+bash tests/run.sh --tests tests/visual_simulation/test_{rig_feed,ue_multicam,ue_record}.py
 bash tests/run.sh --tests tests/visual_simulation/test_rig_subscribers.py
 ```

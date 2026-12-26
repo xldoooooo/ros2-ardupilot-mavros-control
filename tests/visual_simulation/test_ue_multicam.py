@@ -16,6 +16,7 @@ from visual_simulation.ue.optics_samples import write_pair
 from visual_simulation.ue.transport import (
     MAX_JPEG,
     Multiplexer,
+    check_delivery,
     check_ready,
     read_message,
 )
@@ -51,12 +52,13 @@ def _reply(camera, index, data=None, **changes):
 
 
 @contextmanager
-def _peer(capacity=4):
+def _peer(capacity=4, *, optional=False):
     """A local stream with no flight stack and no listening port."""
     local, remote = socket.socketpair()
     with local, remote, local.makefile("rb") as source:
         remote.sendall(_wire(READY))
-        mux = Multiplexer(local, source, SITE, LAYOUT, RIG, SPECS, "current", capacity=capacity)
+        cameras = {k: dict(c, required=not optional or k == "down") for k, c in SPECS.items()}
+        mux = Multiplexer(local, source, SITE, LAYOUT, RIG, cameras, "current", capacity=capacity)
         try:
             yield mux, remote
         finally:
@@ -105,6 +107,65 @@ def test_slow_optional_lens_and_reconnect():
         remote.sendall(_reply("down", 0, session_id="previous") + _reply("down", 0) + _reply("side", 0))
         assert all(result.result(2)[0] == _jpeg() for result in group.values())
         assert mux.errors == {"stale_session": 1}
+
+
+def test_disconnect_preserves_unanswered_exposures_after_shutdown():
+    with _peer() as (mux, remote):
+        group = mux.submit(_row(0), b"")
+        remote.sendall(_reply("down", 0))
+        remote.shutdown(socket.SHUT_WR)
+        assert group["down"].result(2)[0] == _jpeg()
+        with pytest.raises(ConnectionError):
+            group["side"].result(2)
+    audit = mux.statistics()
+    assert audit["pending"] == 0 and audit["outstanding"] == 1
+    assert audit["submitted"] == {"down": 1, "side": 1}
+    assert audit["received"] == {"down": 1} and audit["abandoned"] == {"side": 1}
+    assert audit["required_errors"] == {"side": {"abandoned": 1}}
+    with pytest.raises(RuntimeError, match="abandoned"):
+        check_delivery(audit)
+
+
+def test_unannounced_reply_before_valid_group_is_not_a_clean_delivery():
+    with _peer() as (mux, remote):
+        group = mux.submit(_row(0), b"")
+        remote.sendall(_reply("foreign", 0) + _reply("side", 0) + _reply("down", 0))
+        assert all(f.result(2)[0] == _jpeg() for f in group.values())
+    audit = mux.statistics()
+    assert audit["submitted"] == audit["received"] and not audit["outstanding"]
+    assert audit["session_errors"] == {"wrong_route": 1}
+    with pytest.raises(RuntimeError, match="wrong_route"):
+        check_delivery(audit)
+
+
+@pytest.mark.parametrize("optional", [True, False])
+def test_extra_duplicate_cannot_displace_another_lens(optional):
+    with _peer(optional=optional) as (mux, remote):
+        group = mux.submit(_row(0), b"")
+        remote.sendall(_reply("side", 0) + _reply("side", 0, _jpeg(80)) + _reply("down", 0))
+        assert all(f.result(2)[0] == _jpeg() for f in group.values())
+    audit = mux.statistics()
+    assert audit["received"] == audit["submitted"] and not audit["abandoned"]
+    assert audit["errors"] == {"duplicate": 1} and not audit["session_errors"]
+    if optional:
+        with pytest.warns(RuntimeWarning, match="选配.*duplicate"):
+            check_delivery(audit)
+    else:
+        with pytest.raises(RuntimeError, match="必需.*duplicate"):
+            check_delivery(audit)
+
+
+def test_clean_close_allows_idle_gaps_and_out_of_order_valid_replies():
+    with _peer() as (mux, remote):
+        groups = [mux.submit(_row(i), b"") for i in (0, 4)]
+        remote.sendall(b"".join(_reply(name, i) for i in (4, 0) for name in SPECS))
+        for group in groups:
+            assert all(f.result(2)[0] == _jpeg() for f in group.values())
+    audit = mux.statistics()
+    assert audit["submitted"] == audit["received"] == {"down": 2, "side": 2}
+    assert audit["reordered"] == {"down": 1, "side": 1}
+    assert not audit["errors"] and not audit["outstanding"] and not audit["abandoned"]
+    check_delivery(audit)
 
 
 @pytest.mark.parametrize("bad", [

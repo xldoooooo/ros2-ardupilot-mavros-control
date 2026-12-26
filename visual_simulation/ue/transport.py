@@ -10,6 +10,7 @@ import struct
 import sys
 import threading
 import time
+import warnings
 from collections import Counter
 from concurrent.futures import Future
 
@@ -78,6 +79,14 @@ def check_ready(header, payload, site, layout_hash, rig_hash, cameras):
         raise ValueError(f"UE 实例、原始/校正模式或尺寸不匹配 {actual}")
 
 
+def check_delivery(stats):
+    """Validate settled wire traffic separately from intentional post-receive sensor losses."""
+    if optional := stats["optional_errors"]:
+        warnings.warn(f"UE 选配相机回包异常 {optional}", RuntimeWarning)
+    if stats["session_errors"] or stats["required_errors"]:
+        raise RuntimeError(f"UE 回包核验失败，会话 {stats['session_errors']}，必需相机 {stats['required_errors']}")
+
+
 class Multiplexer:
     """Own a session's pending futures, with independent bounds for each lens."""
 
@@ -90,6 +99,9 @@ class Multiplexer:
         self.lock = threading.Lock()
         self.sent, self.last, self.received = {}, {}, {}
         self.peak, self.depth, self.errors, self.reordered = Counter(), Counter(), Counter(), Counter()
+        self.submitted, self.abandoned = Counter(), Counter()
+        self.session_errors = Counter()
+        self.camera_errors = {name: Counter() for name in cameras}
         self.failure = None
         self.closed = False
         check_ready(*read_message(stream), site, layout_hash, rig_hash, cameras)
@@ -103,6 +115,11 @@ class Multiplexer:
         connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDTIMEO, timeout)
         self.reader = threading.Thread(target=self._receive, name="ue-replies", daemon=True)
         self.reader.start()
+
+    def _reject(self, reason, name=None):
+        """Called under the pending lock. Unannounced IDs cannot be assigned to an optional lens."""
+        self.errors[reason] += 1
+        self.camera_errors.get(name, self.session_errors)[reason] += 1
 
     def submit(self, row, payload, diagnostics=None):
         """Send one physical snapshot, returning handles without awaiting any image."""
@@ -125,7 +142,7 @@ class Multiplexer:
                 future = group[name] = Future()
                 if self.depth[name] >= self.capacity:
                     future.set_exception(BufferError(f"UE {name} 在途队列已满"))
-                    self.errors["queue_full"] += 1
+                    self._reject("queue_full", name)
                 else:
                     accepted.append(event)
             if not accepted:
@@ -135,6 +152,7 @@ class Multiplexer:
             for event in accepted:
                 name, seq = event["camera_id"], event["seq"]
                 self.sent[name] = seq
+                self.submitted[name] += 1
                 self.depth[name] += 1
                 self.peak[name] = max(self.peak[name], self.depth[name])
                 self.pending[name, seq] = (group[name], row["frame"], event["exposure_ns"], started,
@@ -151,20 +169,22 @@ class Multiplexer:
             while True:
                 header, data = read_message(self.stream)
                 received = time.monotonic_ns()
-                if header.get("session_id") != self.session_id:
-                    self.errors["stale_session"] += 1
-                    continue
                 name, seq = header.get("camera_id"), header.get("seq")
-                if not isinstance(name, str) or type(seq) is not int:
-                    raise ValueError("UE 回包缺少实例或整数序号")
                 with self.lock:
-                    pending = self.pending.pop((name, seq), None)
-                    if pending:
-                        self.depth[name] -= 1
-                if pending is None:
-                    self.errors["duplicate" if 0 <= seq <= self.sent.get(name, -1) else "wrong_route"] += 1
-                    continue
+                    if header.get("session_id") != self.session_id:
+                        self._reject("stale_session", name if isinstance(name, str) else None)
+                        continue
+                    if not isinstance(name, str) or type(seq) is not int:
+                        # The complete packet was consumed. A malformed ID cannot
+                        # settle any exposure but does not break stream framing.
+                        self._reject("wrong_route", name if isinstance(name, str) else None)
+                        continue
+                    pending = self.pending.get((name, seq))
+                    if pending is None:
+                        self._reject("duplicate" if 0 <= seq <= self.sent.get(name, -1) else "wrong_route", name)
+                        continue
                 future, frame, exposure_ns, started, diagnostics = pending
+                error = None
                 try:
                     lens = self.cameras[name]
                     size = (lens["width"], lens["height"])
@@ -177,31 +197,49 @@ class Multiplexer:
                     if jpeg_dimensions(data) != size:
                         raise ValueError(f"UE {name}/{seq} JPEG 实际尺寸不符")
                 except ValueError as exc:
-                    self.errors["invalid"] += 1
-                    future.set_exception(exc)
+                    error = exc
+                with self.lock:
+                    # A concurrent send failure may already have settled this future.
+                    if self.pending.pop((name, seq), None) is None:
+                        continue
+                    self.depth[name] -= 1
+                    if error:
+                        self._reject("invalid", name)
+                    else:
+                        self.reordered[name] += int(seq < self.last.get(name, -1))
+                        self.last[name] = max(seq, self.last.get(name, -1))
+                        self.received[name] = self.received.get(name, 0) + 1
+                if error:
+                    future.set_exception(error)
                     continue
-                self.reordered[name] += int(seq < self.last.get(name, -1))
-                self.last[name] = max(seq, self.last.get(name, -1))
-                self.received[name] = self.received.get(name, 0) + 1
                 future.set_result((data, dict(diagnostics, ue_sent_ns=started, ue_received_ns=received,
                                               ue_roundtrip_ms=(received - started) * 1e-6)))
         except (OSError, TypeError, ValueError, KeyError, struct.error) as exc:
             self._fail(exc)
 
-    def _fail(self, error):
+    def _fail(self, error, *, closing=False):
         with self.lock:
             if self.closed:
                 return
-            self.failure = error
+            if closing:
+                self.closed = True
+            elif self.failure:
+                return
+            else:
+                self.failure = error
+                if not isinstance(error, OSError):
+                    self._reject("protocol")
             outstanding, self.pending = self.pending, {}
             self.depth.clear()
+            for name, _ in outstanding:
+                self.abandoned[name] += 1
+                self._reject("abandoned", name)
         for future, *_ in outstanding.values():
             future.set_exception(error)
 
     def close(self):
         """Shutdown wakes a blocked reader and releases any outstanding consumers."""
-        self._fail(ConnectionError("UE 会话已结束"))
-        self.closed = True
+        self._fail(ConnectionError("UE 会话已结束"), closing=True)
         try:
             self.connection.shutdown(socket.SHUT_RDWR)
         except OSError:
@@ -209,6 +247,17 @@ class Multiplexer:
         self.reader.join()
 
     def statistics(self):
-        """Count only validated replies. Gaps in requested sequences can reflect idle cameras."""
-        return {"received": dict(self.received), "peak": dict(self.peak), "errors": dict(self.errors),
-                    "reordered": dict(self.reordered), "outstanding": len(self.pending)}
+        """Keep unresolved requests visible after shutdown. Sequence gaps can reflect idle cameras."""
+        with self.lock:
+            required, optional = {}, {}
+            for name, errors in self.camera_errors.items():
+                if errors:
+                    target = required if self.cameras[name].get("required", True) else optional
+                    target[name] = dict(errors)
+            return {
+                "submitted": dict(self.submitted), "received": dict(self.received), "peak": dict(self.peak),
+                "errors": dict(self.errors), "session_errors": dict(self.session_errors),
+                "required_errors": required, "optional_errors": optional, "reordered": dict(self.reordered),
+                "pending": len(self.pending), "abandoned": dict(self.abandoned),
+                "outstanding": len(self.pending) + sum(self.abandoned.values()),
+            }

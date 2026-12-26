@@ -510,6 +510,21 @@ class RigFeed:
                 stream.flush()
             except (OSError, RuntimeError, ValueError) as exc:
                 self.fatal(media, exc)
+        self._audit_transport(media)
+
+    def _audit_transport(self, media):
+        """Rejected wire traffic may never produce a camera job or a media drop."""
+        mux = getattr(self.backend, "mux", None)
+        if mux is None:
+            return None
+        from ..ue.transport import check_delivery
+
+        stats = mux.statistics()
+        try:
+            check_delivery(stats)
+        except RuntimeError as exc:
+            self.fatal(media, exc)
+        return stats
 
     def finish_recording(self):
         """Release planned acquisition only after the final, confirmed landing and video stop."""
@@ -533,9 +548,12 @@ class RigFeed:
                 self.fatal(self.media, exc)
             disabled = [c["camera_id"] for c in self.feed.cfg["camera_rig"]["resolved"]
                         if c["camera_id"] not in self.channels]
-            self.rec.update(rig_capture={
+            capture = {
                 "origin_source_ns": self.origin_ns, "disabled": disabled,
                 "idle_since": self.idle_since,
                 "exposure_writer": self.log.stats(),
                 "cameras": {name: ch.summary() for name, ch in self.channels.items()},
-            })
+            }
+            if transport := self._audit_transport(self.media):
+                capture["ue_transport"] = transport
+            self.rec.update(rig_capture=capture)

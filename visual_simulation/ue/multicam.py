@@ -18,7 +18,7 @@ from ..factory import signature
 from ..recording import sha256, write_json
 from .bridge import replay_states, state_parts
 from .record import Replay
-from .transport import Multiplexer
+from .transport import Multiplexer, check_delivery
 
 # Each capture includes the optical settings actually requested from the renderer.
 SETTINGS = ("exposure_us", "gain", "white_balance_k", "aperture", "focus_m", "jpeg_quality")
@@ -298,5 +298,9 @@ def replay_rig(args, output):
         report = deliver(mux, chain((first,), states), output)
     if isinstance(source, Replay):
         report["recorded_source"] = source.provenance()
-        write_json(output / "delivery.json", report)
+    # Finish the reader before certifying the report. Extra replies can arrive
+    # after the last expected JPEG, including while the archive drains.
+    report["transport"] = mux.statistics()
+    write_json(output / "delivery.json", report)
+    check_delivery(report["transport"])
     return report
