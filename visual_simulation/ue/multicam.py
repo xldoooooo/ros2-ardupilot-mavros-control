@@ -1,0 +1,240 @@
+"""Native per-instance UE capture, shared by source-file replay and isolated SITL.
+
+A source state advances the plant solver once. Lenses consume immutable world
+transforms. The image transport owns no flight or mission commands.
+"""
+
+import json
+import os
+import time
+from contextlib import ExitStack, contextmanager
+from itertools import islice
+from pathlib import Path
+
+from ..camera_rig import CameraRig, ExposureClock
+from ..cameras.schema import load_rig, save_rig, select, transform
+from ..factory import signature
+from ..recording import sha256, write_json
+from .bridge import replay_states, state_parts
+from .transport import Multiplexer
+
+# Each capture includes the optical settings actually requested from the renderer.
+SETTINGS = ("exposure_us", "gain", "white_balance_k", "aperture", "focus_m", "jpeg_quality")
+
+
+def legacy_layout(site):
+    """Only the unmodified single-aisle exports lack a layout digest."""
+    return f"legacy-{site}-v1"
+
+
+def request(row, site, layout_hash, rig_hash, session_id, captures, lenses):
+    """Attach V2 identity without duplicating calibration or physical state per lens."""
+    if row.get("scene", site) != site or "sensor" in row:
+        raise ValueError("旧镜头请求或场地不匹配，不能用于多路采集")
+    if row.get("layout_hash", layout_hash) != layout_hash or row.get("rig_hash", rig_hash) != rig_hash:
+        raise ValueError("回放的布局版本或装配摘要与科研输入不一致")
+    group = []
+    ids = set()
+    for event in captures:
+        name = event["camera_id"]
+        if name not in lenses or name in ids:
+            raise ValueError(f"同帧相机 {name} 未启用或重复，检查源频率和步长")
+        ids.add(name)
+        values = {k: lenses[name][k] for k in SETTINGS}
+        group.append(dict(event, **values))
+    return dict(row, scene=site, layout_hash=layout_hash, protocol_version=2, session_id=session_id,
+                rig_hash=rig_hash, captures=group, camera_ids=list(lenses), offset_bytes=0)
+
+
+def _recorded(row, device, lenses, clock):
+    """A captured V2 schedule is authoritative, including gaps and off-tick poses."""
+    if row.get("rig_hash") != device.rig_hash or not row.get("session_id"):
+        raise ValueError("实录曝光缺少会话或与冻结装配不符")
+    if type(row.get("source_ns")) is not int or row["source_ns"] < 0:
+        raise ValueError("实录曝光缺少有效的相对源时刻")
+    group = []
+    for event in row["captures"]:
+        name, seq = event["camera_id"], event["seq"]
+        if name not in lenses:
+            if name not in clock.periods:
+                raise ValueError(f"实录出现未知镜头 {name}")
+            continue
+        if (type(seq) is not int or seq < 0 or event["exposure_ns"] != clock.time_ns(name, seq)
+                or event["exposure_ns"] > row["source_ns"]):
+            raise ValueError(f"实录 {name}/{seq} 曝光时间不符")
+        if any(event.get(k, lenses[name][k]) != lenses[name][k] for k in SETTINGS):
+            raise ValueError(f"实录 {name}/{seq} 光学设置与装配不符")
+        transform(event["T_world_camera"], f"{name}/{seq} 实录光心")
+        group.append(event)
+    return group
+
+
+def samples(path, site, rig, sensors="all", *, start=0, count=None, stride=1,
+            layout_hash=None, session_id=None):
+    """Recompute poses causally, including pre-roll, and group due lenses by source sample.
+
+    start/count/stride refer to source rows. A new schedule starts at the first
+    selected row. A recorded one retains its original indices and timestamps.
+    """
+    if start < 0 or stride < 1 or (count is not None and count <= 0):
+        raise ValueError("无效的回放范围")
+    device = CameraRig(rig, sensors)
+    lenses = device.cameras
+    clock = ExposureClock(lenses)
+    recorded_clock = ExposureClock({c["camera_id"]: c for c in device.snapshot["resolved"] if c["enabled"]})
+    session_id = session_id or clock.session_id
+    stop = None if count is None else start + count * stride
+    origin = previous = None
+    recorded = source_session = None
+    for i, (row, payload) in enumerate(islice(replay_states(Path(path), site), stop)):
+        if (row.get("protocol_version", 2) != 2 or "sensor" in row
+                or ("protocol_version" in row) != ("captures" in row)):
+            raise ValueError("不能把旧镜头请求当作协议 2 状态")
+        if i == 0:
+            recorded, source_session = "captures" in row, row.get("session_id")
+        if ("captures" in row) != recorded or row.get("session_id") != source_session:
+            raise ValueError("回放混合了不同协议或会话")
+        if row.get("layout_hash", legacy_layout(site)) != (layout_hash or legacy_layout(site)):
+            raise ValueError(f"记录与数据布局不一致，源帧 {row['frame']}")
+        if previous is not None and row["frame"] <= previous:
+            raise ValueError("回放帧号重复或倒退，跳转需重开会话")
+        previous = row["frame"]
+        if recorded:
+            if i >= start and not (i - start) % stride:
+                events = _recorded(row, device, lenses, recorded_clock)
+                yield request(row, site, layout_hash or legacy_layout(site), device.rig_hash,
+                              session_id, events, lenses), payload
+            continue
+        poses = device.poses(row["pose"], row["t"], row.get("commands"), row.get("parents"))
+        if i < start or (i - start) % stride:
+            continue
+        if origin is None:
+            origin = row["t"]
+        source_ns = round((row["t"] - origin) * 1e9)
+        events = clock.due(source_ns)
+        for event in events:
+            event["T_world_camera"] = poses[event["camera_id"]].tolist()
+        row.update(source_ns=source_ns, gimbals=device.gimbals)
+        yield request(row, site, layout_hash or legacy_layout(site), device.rig_hash,
+                      session_id, events, lenses), payload
+
+
+def check_data(site, layout_hash, world=None):
+    """Reject stale or partially copied native meshes, static lighting and organ tables."""
+    if not os.getenv("VISUAL_SIM_UE_DATA"):
+        raise ValueError("请指定 VISUAL_SIM_UE_DATA 原生数据目录")
+    folder = Path(os.environ["VISUAL_SIM_UE_DATA"]).expanduser() / site
+    meta = json.loads((folder / "scene.json").read_text(encoding="utf-8"))
+    if (meta.get("farm", site) != site or meta.get("layout_hash", legacy_layout(site)) != layout_hash):
+        raise ValueError(f"{site} 原生层布局不匹配，请按本次冻结布局重新导出并烘焙")
+    if "layout_hash" in meta:
+        if world and signature(world, "hall") != meta["hall_hash"]:
+            raise ValueError("场景几何或植株原型版本与 UE 不同")
+        for name, key in (("geometry.bin", "geometry_sha256"), ("organs.bin", "organ_hash")):
+            if sha256(folder / name) != meta[key]:
+                raise ValueError(f"原生层 {name} 摘要错误")
+        bake = json.loads((folder / "bake.json").read_text(encoding="utf-8"))
+        if (bake["scene_sha256"] != sha256(folder / "scene.json")
+                or bake["geometry_sha256"] != meta["geometry_sha256"]
+                or bake["sha256"] != sha256(folder / "static.bin")):
+            raise ValueError("UE 光照与当前几何版本不匹配")
+
+
+@contextmanager
+def session(site, layout_hash, rig, sensors, output, session_id, *, port=None, observer=False, mega=False, world=None):
+    """Open one verified capture channel shared by all enabled camera instances."""
+    from .sensor import viewer
+
+    if port is None:
+        check_data(site, layout_hash, world)
+    lenses = select(rig, sensors)
+    for key, camera in lenses.items():
+        if any(camera["effects"][k] for k in ("noise_std", "rolling_shutter_s")):
+            raise ValueError(f"UE 原片不支持 {key} 的噪声或滚动快门设置，请用 EGL 进行读出实验")
+    snapshot = output / "camera_rig.json"
+    if snapshot.exists():
+        if load_rig(snapshot)["rig_hash"] != rig["rig_hash"]:
+            raise ValueError("当前会话已冻结其他装配")
+    else:
+        save_rig(rig, snapshot)
+    names = "all" if sensors == "all" else ",".join(lenses)
+    with viewer(site, names, output, port, camera_rig=snapshot, observer=observer, mega=mega) as channel:
+        mux = Multiplexer(channel.connection, channel.stream, site, layout_hash, rig["rig_hash"],
+                          lenses, session_id)
+        try:
+            yield mux
+        finally:
+            mux.close()
+            write_json(output / "transport.json", mux.statistics())
+    if port is None and (output / "ue.rc").read_text().strip() != "0":
+        raise RuntimeError(f"UE 退出异常，见 {output / 'ue.log'}")
+
+
+class Backend:
+    """SITL capture worker. The socket receiver completes each camera's own future."""
+
+    def __init__(self, scene, rig, sensors, output, session_id):
+        self.scene, self.rig, self.sensors = scene, load_rig(rig), sensors
+        self.output, self.session_id = Path(output).resolve(), session_id
+        self.stack = ExitStack()
+
+    def prepare(self):
+        """Bind the scene and assembly before any exposure or mission start."""
+        from ..layout import layout_hash
+        from ..scene import load_scene
+        from .sensor import Exposure
+
+        world = self.scene["world"]
+        self.site = site = world["crop"]["site"]
+        if "layout" in world:
+            self.layout = layout_hash(world["layout"])
+            if self.scene["layout_hash"] != self.layout:
+                raise ValueError("装配期间场地已更改，请重新导出")
+        else:
+            stock = load_scene("strawberry_" + site)
+            if any(self.scene[k] != stock[k] for k in ("lines", "tags", "ground_z", "occluders", "background")):
+                raise ValueError("单廊科研原生层与当前标记不匹配")
+            self.layout = legacy_layout(site)
+        self.motion = Exposure(self.scene).motion
+        self.mux = self.stack.enter_context(session(site, self.layout, self.rig, self.sensors, self.output,
+                                                    self.session_id, world=world))
+        return "UE Vulkan V2"
+
+    def submit(self, frame, pose, t, drive, captures, gyro, *, gimbals=None):
+        """Advance the entire drive prefix once, including intervals without an exposure."""
+        started = time.perf_counter()
+        for sample in drive:
+            self.motion.advance(sample)
+        solved = time.perf_counter()
+        row, payload = state_parts(frame, {"pose": pose, "t": t}, self.motion)
+        if gimbals is not None:
+            row["gimbals"] = gimbals
+        packet = request(row, self.site, self.layout, self.rig["rig_hash"], self.session_id,
+                         captures, self.mux.cameras)
+        timing = {k: row[k] for k in ("rpm", "phase_rad", "motor_source", "plant_source_s", "max_bend_m")}
+        timing.update(physics_ms=(solved - started) * 1000, ue_pack_ms=(time.perf_counter() - solved) * 1000)
+        return self.mux.submit(packet, payload, timing)
+
+    def close(self):
+        self.stack.close()
+
+
+def replay_rig(args, output):
+    """Validate source identity before starting a local renderer or accepting an offline peer."""
+    from uuid import uuid4
+
+    from .replay_delivery import deliver
+
+    rig = load_rig(args.camera_rig)
+    for key, camera in select(rig, args.sensors).items():
+        if any(camera["effects"][k] for k in ("delay_s", "jitter_s", "drop")):
+            raise ValueError(f"离线 UE 原片采集不模拟 {key} 的链路故障，请在隔离 SITL 中设置")
+    with args.replay.open(encoding="utf-8") as file:
+        first = json.loads(next(file, "{}"))
+    layout = first.get("layout_hash", legacy_layout(args.farm))
+    session_id = str(uuid4())
+    states = samples(args.replay, args.farm, rig, args.sensors, start=args.start, count=args.count,
+                     stride=args.stride, layout_hash=layout, session_id=session_id)
+    with session(args.farm, layout, rig, args.sensors, output, session_id, port=args.port,
+                 observer=args.observer, mega=args.mega) as mux:
+        return deliver(mux, states, output)

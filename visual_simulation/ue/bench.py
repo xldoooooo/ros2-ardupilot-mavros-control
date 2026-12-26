@@ -3,6 +3,7 @@
 import argparse
 import csv
 import json
+from collections import Counter
 from pathlib import Path
 
 import numpy as np
@@ -48,7 +49,21 @@ def summarize(folder):
     flags = options.read_text(encoding="utf-8-sig").splitlines() if options.exists() else []
     names = {r["sensor"] for r in delivered}
     sensors = next((arg.partition("=")[2] for arg in flags if arg.startswith("-Sensors=")), None)
-    if sensors == "both":
+    multi = (folder / "captures.csv").is_file() or any(f.startswith("-CameraRig=") for f in flags)
+    expected = {}
+    if multi:
+        # A disabled, unsubscribed or slower lens is not due on every render row.
+        # Use the producer's schedule, including drops in the SITL exposure log.
+        if (folder / "exposures.jsonl").is_file():
+            with (folder / "exposures.jsonl").open(encoding="utf-8") as log:
+                expected = Counter(json.loads(line)["camera_id"] for line in log)
+        elif (folder / "delivery.json").is_file():
+            summary = json.loads((folder / "delivery.json").read_text(encoding="utf-8"))
+            expected = {k: c["expected"] for k, c in summary.get("cameras", {}).items()}
+        names.update(expected)
+        if sensors and sensors != "all":
+            names.update(sensors.split(","))
+    elif sensors == "both":
         names.update(("down", "gimbal"))
     elif sensors:
         names.add(sensors)
@@ -61,9 +76,11 @@ def summarize(folder):
         stats = cadence(done)
         stats["latency_ms"] = distribution(1000 * (done - starts))
         stats["reordered"] = int(np.count_nonzero(np.diff(starts) < 0))
-        if not live:
-            from collections import Counter
-
+        if name in expected:
+            stats["expected"] = expected[name]
+            stats["missing"] = max(0, expected[name] - len(stream))
+            stats["extra"] = max(0, len(stream) - expected[name])
+        elif not live and not multi:
             sent = Counter(r["frame"] for r in rows)
             got = Counter(r["frame"] for r in stream)
             stats["missing"] = sum((sent - got).values())

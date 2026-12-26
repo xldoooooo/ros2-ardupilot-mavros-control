@@ -163,6 +163,15 @@ def test_distinguish_unretained_originals_from_drops(tmp_path, flight):
     assert sum("path" in json.loads(line) for line in rows.splitlines()) == 4
 
 
+def test_joint_source_clock_must_match_corresponding_truth(tmp_path, flight):
+    path = flight / "timeline.jsonl"
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    rows[-1]["source_s"] = 1.032  # Previous drive, 2 ms before the actual exposure.
+    _write(path, rows)
+    with pytest.raises(ValueError, match="云台源帧"):
+        record.export(flight, tmp_path / "out")
+
+
 def test_frame_budget_split_starts_with_a_self_contained_snapshot(tmp_path, flight, monkeypatch):
     monkeypatch.setattr(record, "MAX_FRAMES", 3)
     out = tmp_path / "out"

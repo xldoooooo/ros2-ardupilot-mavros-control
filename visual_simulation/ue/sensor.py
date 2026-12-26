@@ -1,5 +1,5 @@
 """Loopback UE sensor requests for offline replay and the isolated SITL worker.
-A single viewer owns both projections. The command and odometry paths never
+A single viewer owns all projections. The command and odometry paths never
 wait on this transport. Only original JPEGs cross into the vision pipeline.
 """
 
@@ -23,7 +23,7 @@ import numpy as np
 from ..camera import Renderer, load_camera
 from ..factory import checked_asset
 from ..factory.rig import Motion, Rig
-from ..inspection_media.gimbal import Gimbal, _plate
+from ..inspection_media.gimbal import Gimbal, PlateReader
 from ..scene import load_scene
 from .bridge import SITES, replay_packets, state_packet
 
@@ -96,7 +96,7 @@ class Channel:
 
 
 @contextmanager
-def viewer(site, sensors, output, port=None):
+def viewer(site, sensors, output, port=None, *, camera_rig=None, observer=False, mega=False):
     """Launch Linux Vulkan or wait for an explicitly requested loopback replay peer."""
     with socket.create_server(("127.0.0.1", port or 0), backlog=1) as server:
         address = server.getsockname()[1]
@@ -110,9 +110,16 @@ def viewer(site, sensors, output, port=None):
                 if not (data / site / "scene.json").is_file():
                     raise FileNotFoundError(f"请先导出 {site} 到 {data}")
                 args = [str(executable), "-vulkan", "-RenderOffscreen", "-unattended", "-nosound",
-                        "-NoSplash", "-Research", f"-Farm={site}", f"-Sensors={sensors}",
+                        "-NoSplash", f"-Farm={site}", f"-Sensors={sensors}",
                         f"-FarmData={data}", f"-StatePort={address}", f"-FarmOutput={output}",
                         f"-abslog={output / 'ue.log'}"]
+                if not observer:
+                    args.append("-Research")
+                if mega:
+                    args.extend(("-Mega", "-LightDownsample=0"))
+                if camera_rig:
+                    args.append(f"-CameraRig={camera_rig}")
+                (output / "options.txt").write_text("\n".join(args[1:]) + "\n", encoding="utf-8")
                 if os.getuid() == 0:
                     # SITL is PID 1 as mapped root. Keep its private network and drop
                     # namespace privileges for Unreal, restoring the host user's UID.
@@ -239,10 +246,7 @@ class SideCamera(Gimbal):
         super().__init__(scene["world"])
         self.factory = Exposure(scene)
         self.channel = channel
-        # White number panel inside each physical print, excluding the blue banner.
-        self.templates = {item["id"]: cv2.resize(cv2.cvtColor(_plate(item["id"])[84:283, 12:338],
-                                                              cv2.COLOR_BGR2GRAY), (50, 31))
-                          for item in scene["world"]["targets"]}
+        self.reader = PlateReader(scene["world"]["targets"])
 
     def _request(self, packet):
         self.channel.send_bytes(packet)
@@ -255,36 +259,7 @@ class SideCamera(Gimbal):
         return np.frombuffer(data, np.uint8), self.visible(gray)
 
     def visible(self, gray):
-        """Score actual printed digits in the image, without projected target truth."""
-        _, mask = cv2.threshold(gray, 0, 255, cv2.THRESH_OTSU)
-        found = self._plates(gray, mask)
-        if not found:
-            # Specular wash can put the whole panel above Otsu's split. The
-            # LED-facing panel retained its border at levels 229..251 in JPEG.
-            found = self._plates(gray, cv2.inRange(gray, 235, 255))
-        return found
-
-    def _plates(self, gray, mask):
-        """Rectify convex panels and check the actual ink against the same templates."""
-        found = {}
-        dst = np.float32([[0, 0], [49, 0], [49, 30], [0, 30]])
-        for contour in cv2.findContours(mask, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)[0]:
-            if cv2.contourArea(contour) < 50 * 31 / 4:
-                continue  # Less than half of the reference's linear resolution.
-            quad = cv2.approxPolyDP(contour, cv2.arcLength(contour, True) * 0.025, True).reshape(-1, 2)
-            if len(quad) != 4 or not cv2.isContourConvex(quad):
-                continue
-            center = quad.mean(axis=0)
-            x, y = (quad - center).T
-            pixels = np.float32(quad[np.argsort(np.arctan2(y, x))])
-            patch = cv2.warpPerspective(gray, cv2.getPerspectiveTransform(pixels, dst), (50, 31))
-            scores = {n: cv2.matchTemplate(patch, ref, cv2.TM_CCOEFF_NORMED)[0, 0]
-                      for n, ref in self.templates.items()}
-            best = max(scores, key=scores.get)
-            # The ten baseline prints scored 0.65..0.90, unrelated quads at most 0.03.
-            if scores[best] > 0.5:
-                found[best] = (center * 4).tolist()
-        return found
+        return self.reader.visible(gray)
 
 
 def _summary(rows):
@@ -361,17 +336,25 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--replay", type=Path, required=True, help="配对 jsonl 与 bin，输入 jsonl 路径")
     parser.add_argument("--farm", choices=SITES, default="fuyang")
-    parser.add_argument("--sensors", choices=(*SIZES, "both"), default="both")
+    parser.add_argument("--camera-rig", help="协议 2 的装配文件或预设，例如 04")
+    parser.add_argument("--sensors", help="旧版 down/gimbal/both，装配模式 all 或逗号分隔的实例 ID")
+    parser.add_argument("--observer", action="store_true", help="同时绘制主视角，单独统计并发负载")
+    parser.add_argument("--mega", action="store_true", help="本机原分辨率 MegaLights 光照对照实验")
     parser.add_argument("--start", type=int, default=0, help="起始源行，从 0 计")
     parser.add_argument("--stride", type=int, default=1, help="相机按 N 个源状态曝光一次")
-    parser.add_argument("--count", type=int, help="每相机最多回传张数，默认到文件末尾")
+    parser.add_argument("--count", type=int, help="按步长选取的源行数，装配模式再按各实例时钟曝光")
     parser.add_argument("--port", type=int, help="手动连接至回环端口，省略则启动本机 UE")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
+    args.sensors = args.sensors or ("all" if args.camera_rig else "both")
+    if not args.camera_rig and args.sensors not in (*SIZES, "both"):
+        parser.error("多实例 ID 或 all 需要 --camera-rig")
     if args.start < 0 or args.stride < 1 or (args.count is not None and args.count < 1):
         parser.error("无效的源行或曝光范围")
     if args.port is not None and not 0 < args.port <= 65535:
         parser.error("端口须为 1 至 65535")
+    if args.port is not None and (args.mega or args.observer):
+        parser.error("手动接收端需在 UE 启动参数中配置光照和观察窗")
     try:
         if not args.replay.is_file() or not args.replay.with_suffix(".bin").is_file():
             raise FileNotFoundError("回放文件不全")
@@ -379,9 +362,16 @@ def main():
         output.mkdir(parents=True, exist_ok=True)
         if any(output.iterdir()):
             raise FileExistsError(f"输出目录非空 {output}")
-        with viewer(args.farm, args.sensors, output, args.port) as channel:
-            summary = replay(channel, args.replay, args.farm, args.sensors, output,
-                             start=args.start, count=args.count, stride=args.stride)
+        if args.camera_rig:
+            from .multicam import replay_rig
+
+            summary = replay_rig(args, output)
+        else:
+            with viewer(args.farm, args.sensors, output, args.port, observer=args.observer, mega=args.mega) as channel:
+                summary = replay(channel, args.replay, args.farm, args.sensors, output,
+                                 start=args.start, count=args.count, stride=args.stride)
+        if args.port is None and (output / "ue.rc").read_text().strip() != "0":
+            raise RuntimeError("UE 退出异常，已保留交付记录与 ue.rc")
         print(json.dumps(summary, indent=2))
     except (ValueError, OSError, RuntimeError, KeyError) as exc:
         parser.error(f"UE 图像回读失败  {exc}")

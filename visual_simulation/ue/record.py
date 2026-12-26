@@ -74,7 +74,8 @@ def _source(record, events, origin):
                 raise ValueError(f"drive 无效或与真值不符 {frame}")
             tick, drive = drive, next(drives, None)
         if joint and joint["frame"] <= frame:
-            if joint["frame"] != frame or joint["t"] != t:
+            if (joint["frame"] != frame or joint["t"] != t
+                    or joint.get("source_s", truth["source_s"]) != truth["source_s"]):
                 raise ValueError(f"云台源帧或时间不符 {frame}")
             sample, joint = joint, next(joints, None)
         captures = []
