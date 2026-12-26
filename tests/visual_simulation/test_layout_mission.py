@@ -28,6 +28,28 @@ from visual_simulation.sitl.station_link import (
 )
 
 
+def test_shared_rig_ready_before_first_simulator_packet(monkeypatch):
+    """A slow camera setup after spawn can overflow even a warmed renderer's input queue."""
+    from visual_simulation.sitl.feed import Feed
+
+    mission = Mission.__new__(Mission)
+    mission.options = {"correction": "multi"}
+    mission.ctrl, mission.stack = Mock(), Mock()
+    feed = Feed.__new__(Feed)
+    mission.node = SimpleNamespace(feed=feed)
+    feed.rig, feed.shared, feed.cfg = object(), None, {"shared_camera": True}
+    feed.rec, feed.node = Mock(), mission.node
+    camera = Mock()
+    monkeypatch.setattr("visual_simulation.sitl.shared.SharedCamera", camera)
+    monkeypatch.setattr("visual_simulation.sitl.odometry.Publisher", Mock())
+    mission.stack.start_simulator.side_effect = RuntimeError("simulator unavailable")
+    with pytest.raises(RuntimeError, match="simulator unavailable"):
+        mission.start()
+    assert feed.shared is camera.return_value
+    feed.prepare_shared()
+    camera.assert_called_once_with(feed.rec, feed.node)
+
+
 def _layout():
     """Two camera events, two calibration-only stops and a single continuous return."""
     rows = [

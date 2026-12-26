@@ -87,6 +87,8 @@ class Stack:
     def spawn(self, name, args, **kwargs):
         """Capture exact command line, process identity and a separate log per component."""
         command = list(map(str, args))
+        # Never hold up the FDM consumer hashing an already running SITL binary.
+        digest = sha256(command[0])
         with (self.logs / f"{name}.log").open("ab") as log:
             p = subprocess.Popen(
                 command,
@@ -97,7 +99,7 @@ class Stack:
                 **kwargs,
             )
         self.processes[name] = p
-        self.commands[name] = {"command": command, "pid": p.pid, "sha256": sha256(command[0])}
+        self.commands[name] = {"command": command, "pid": p.pid, "sha256": digest}
         return p
 
     def start_simulator(self):

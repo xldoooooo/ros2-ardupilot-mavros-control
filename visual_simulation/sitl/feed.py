@@ -82,6 +82,7 @@ class Feed:
         self.finished = threading.Event()
         self.stop = threading.Event()
         self.threads = []
+        self.channel = self.archive = None
         self.error = None
         self.clock = SampleClock()
         self.last = self.gimbal = self.shared = self.scan = None
@@ -116,13 +117,17 @@ class Feed:
         if self.gpu:
             self.rec.update(**{f"{backend}_device": device})
 
-    def start(self, channel):
-        """Separate producers share only truth-derived exposure jobs and ROS publishers."""
-        self.channel = channel
-        if self.cfg["shared_camera"]:
+    def prepare_shared(self):
+        """Load the real shared source, recorder and ROS types once, before the first rig tick."""
+        if self.cfg["shared_camera"] and self.shared is None:
             from .shared import SharedCamera
 
             self.shared = SharedCamera(self.rec, self.node)
+
+    def start(self, channel):
+        """Separate producers share only truth-derived exposure jobs and ROS publishers."""
+        self.channel = channel
+        self.prepare_shared()
         self.archive = None if self.rig else FrameArchive(self.rec)
         targets = (self._physics,) if self.rig else (self._physics, self._camera)
         for target in targets:
@@ -395,8 +400,10 @@ class Feed:
             self.pool.shutdown()
         if self.shared:
             self.shared.close()
-        self.channel.close()
+        if self.channel is not None:
+            self.channel.close()
         if self.archive:
             self.archive.close()
-        self._receipts(finish=True)
+        if self.odom is not None:
+            self._receipts(finish=True)
         self.rec.update(fdm_gaps=self.gaps, odin_sent=self.delivered, frames_sent=self.frame_count)

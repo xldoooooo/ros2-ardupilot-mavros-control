@@ -246,6 +246,9 @@ class Mission:
         from .odometry import Publisher
 
         self.node.feed.odom = Publisher(self.stack)
+        if self.node.feed.rig:
+            # The isolated tap starts accumulating real ticks as soon as SITL runs.
+            self.node.feed.prepare_shared()
         self.node.feed.start(self.stack.start_simulator())
         self.wait(lambda: self.node.feed.last, 12, "独立 FDM")
         self.telemetry = Telemetry(self.rec)
@@ -644,7 +647,7 @@ def run(spec):
                 if name != "odin":
                     with cleanup_step():
                         stack.stop(name)
-        if obs and obs.feed.threads:
+        if obs and (obs.feed.threads or obs.feed.rig):
             with cleanup_step():
                 obs.feed.close()
         if obs and obs.feed.rig and obs.feed.error:
