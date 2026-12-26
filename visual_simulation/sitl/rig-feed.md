@@ -24,6 +24,12 @@ out=$(mktemp -d visual_simulation/local/rig-XXXXXXXX)
 - 巡检窗口内，登记的录像和抓拍镜头共用一次曝光。非巡检模式下，启用录像或抓拍的镜头计划采集并存原图。仅预览的镜头按订阅出图。落地停桨、控制退出和最后一轮录像结束后，等最后一个图像读者退出，再停止新增曝光。在途请求照常结算。
 - `rig_retention` 默认 `full`。磁盘压力复测可显式设为 `events`，持续保存全部下视和三路录像，其他录像镜头仅在抓拍事件保留原始 JPEG。其余帧仍做解码、尺寸及摘要校验，在 `exposures.jsonl` 标为 `retention=events`，由[媒体索引](../inspection_media/README.md)按序号和 PTS 读视频。该模式不能作为逐帧原件交付。
 
+## 磁盘抖动与收尾
+
+相机完成投递后，按路把压缩原片放入独立写入队列，容量为两秒曝光数，至少四张。队列已满时该帧记为 `archive_overload`。时间线和曝光索引各有 8 MiB 独立队列。结算前等待本轮在途交付和日志写完。积压溢出、写入失败或必需镜头异常都会保留错误。这里的写完指数据已交给文件系统，不保证断电持久性。
+
+多相机模式把 ArduPilot 运行文件和 ROS 诊断写入本轮隔离的内存盘。正常收尾和受控异常收尾会在进程退出后复制到 `sitl/`、`logs/`，并在 `manifest.json` 的 `runtime_files` 中登记文件数、字节数和错误。强制杀掉隔离进程可能丢失尚未复制的诊断，优先用一次 Ctrl+C。保护降落后用同一帧的着地和停桨状态结算，原始故障仍然保留。
+
 ## 订阅
 
 [可选输出](rig_outputs.py)只在本轮私有命名空间内发布，使用 ROS 域 231、仅回环网络和隔离共享内存。实时地址查 `manifest.json` 的 `rig_pipeline.cameras`。不向主机 ROS 图或现场服务转发。
@@ -45,7 +51,9 @@ out=$(mktemp -d visual_simulation/local/rig-XXXXXXXX)
 | `source_s`、`frame` | 原生 FDM 秒和源帧序号。同步关节角见时间线 `rig` 流，机体 FLU、弧度 |
 | `exposure_ns`、`source_ns`、`sample_delta_ns` | 相对首个有效 FDM 样本的计划曝光、实际取样及其差值。绝对源时基见 `rig_capture.origin_source_ns` |
 | `sample_ns`、`stamp_ns`、`t` | 系统时钟拟合的取样时间、可注入偏移的算法时间戳、距记录开始的取样秒数 |
+| `fdm_arrival_ns` | 收到实际 FDM 样本的系统时间。业务抓拍同时检查取样时间和实际到达时间，拒绝等待写入的旧曝光 |
 | `queued_ns`、`received_ns`、`validated_ns`、`arrival_ns`、`saved_ns` | 系统纳秒的入队、取得 JPEG、解码核验、交付和原片写完。UE 的 `ue_sent_ns` 和 `ue_received_ns` 用单调时钟，不能与系统时间直接相减 |
+| `archive_depth`、`archive_wait_s`、`write_s` | 进入写入队列前的积压张数、排队秒数、原片写入秒数。与导航投递时延分开看 |
 | `status`、`reason` | `ok` 或 `drop`。源空档、主动中断、模拟丢包、过载、过期、错路和关闭时未到期的帧有独立原因或错误详情。不回填缺失帧 |
 
 `metrics.json` 的 `rig_capture` 逐路给出期望数、解码数、交付数、未订阅数、各类损失、队列峰值、延迟和连续交付间隔分布，`worst` 定位最差时刻及姿态。全程间隔包括采集窗口之间的停顿。业务录像的共同窗口和逐帧 PTS 另查媒体索引。

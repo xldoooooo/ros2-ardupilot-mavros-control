@@ -70,6 +70,26 @@ archive=/data/archives/b-images-example-001.tar
 
 `restore` 默认恢复此包全部缺片。仅给 `--camera` 选择该相机，单独给 `--seq` 选择包内各相机的同号曝光。序号从零起算，上例恢复到记录目录的 `rig_frames/gimbal_left/0000043.jpeg`，下视则写入 `frames/`。所有选中路径在创建文件前先核对，已存在的同内容文件跳过，同名异内容保留并报错。输出汇总的 `verified` 是整包原片数，`selected`、`restored` 和 `skipped` 分别计入选、补回与跳过的张数。完整原片复核前应依次恢复所有分包。
 
+若原包已由 Ubuntu 存放在 HZ 的 `F:\UE\Exchange\Task9\from-ubuntu`，可在获准使用双机直连网线时先运行[单文件交换工具](../ue/exchange.py)。用可信本地记录的清单读取已知 SHA-256，再按同名文件回取。此步骤需要通过[有线连接和主机预检](../ue/README.md)。`record` 沿用上面的本机记录目录。
+
+```bash
+name=b-images-example-001.tar
+sha=$(.venv/bin/python - "$record" "$name" <<'PY'
+import sys
+from pathlib import Path
+from visual_simulation.inspection_media.originals import load_archive
+
+entry, = (p for p in load_archive(Path(sys.argv[1])).archives if p["name"] == sys.argv[2])
+print(entry["sha256"])
+PY
+)
+archive="visual_simulation/local/ue-exchange/from-ubuntu/$name"
+.venv/bin/python -m visual_simulation.ue.exchange pull --own-archive "$sha" "$name" &&
+    .venv/bin/python -m visual_simulation.inspection_media.originals verify "$record" "$archive"
+```
+
+`--own-archive` 仅接受一个小写 `b-images-批次-NNN.tar` 文件名和 64 位小写十六进制摘要。HZ 原件须先匹配该摘要，本机临时下载复核通过才会发布。同名同内容直接复用，异内容拒绝覆盖。普通 `pull` 继续只从 `from-hz` 取件。下载后仍需按上面的 `restore` 命令将所需原片补回记录目录。
+
 ## 同一飞控多轮起降
 
 [常驻十点计划](resident.yaml)在同一 SITL、MAVROS、机载控制、地面控制器、校准服务、Odin 会话和本机上位机进程内飞两轮。每轮重新订阅专用服务、收取新 02/03，使用新票据、媒体库、编码器和输出目录。整段真值、下视和控制记录沿同一条时间轴连续采样。云台录像每轮从 PTS 零开始，[工作台](../workbench/gimbal.py)按曝光时刻切换文件，轮间无曝光处留空。

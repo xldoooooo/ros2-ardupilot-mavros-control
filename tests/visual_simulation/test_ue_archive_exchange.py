@@ -1,0 +1,160 @@
+"""Exercise the fixed HZ producer-directory recovery path with a simulated cable only."""
+
+import hashlib
+import shlex
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from visual_simulation.ue import exchange
+
+_NAME = "b-images-fuyang-01-a12bc34-001.tar"
+_DATA = b"synthetic archive fixture"
+_SHA = hashlib.sha256(_DATA).hexdigest()
+
+
+@pytest.fixture
+def cable(tmp_path, monkeypatch):
+    """Replace every HZ entry point, including host and strict key preflight."""
+    link = Mock()
+    link.ps.return_value = SimpleNamespace(stdout=_SHA + "\n")
+    monkeypatch.setattr(exchange, "LOCAL", tmp_path)
+    for method in ("preflight", "ps", "sftp"):
+        monkeypatch.setattr(exchange.hz, method, getattr(link, method))
+    return link
+
+
+def test_exchange_own_archive_verifies_before_download_and_repeated_pull(tmp_path, cable, capsys):
+    local = tmp_path / "from-ubuntu" / _NAME
+    remote = f"{exchange.REMOTE}/from-ubuntu/{_NAME}"
+
+    def receive(lines):
+        line, = lines
+        method, source, destination = shlex.split(line)
+        assert method == "get" and source == "/" + remote
+        temp = Path(destination)
+        assert temp.name == _NAME and temp.parent.parent == local.parent
+        assert not local.exists()
+        temp.write_bytes(_DATA)
+
+    cable.sftp.side_effect = receive
+    exchange.main(["pull", "--own-archive", _SHA, _NAME])
+    assert capsys.readouterr().out.strip() == f"{_SHA} {_NAME}"
+    assert [call[0] for call in cable.mock_calls] == ["preflight", "ps", "sftp"]
+    script, = cable.ps.call_args.args
+    assert f"$target='{remote}'" in script and "ReparsePoint" in script and "-Algorithm SHA256" in script
+    assert "New-Item" not in script
+    assert local.read_bytes() == _DATA and local.stat().st_mode & 0o777 == 0o600
+    assert not (tmp_path / "from-hz").exists()
+    assert exchange.transfer("pull", _NAME, own_archive=_SHA) == _SHA
+    assert cable.preflight.call_count == 2 and cable.ps.call_count == 2
+    cable.sftp.assert_called_once()
+
+
+@pytest.mark.parametrize("name", [
+    "b-images-invalid.tar", "b-images-test-01.tar", "b-images-test-1234.tar", "b-images-test-001.zip",
+    "b-images-Test-001.tar", "b-other-test-001.tar", "b-images-...-001.tar", "b-images-001.tar",
+    "../" + _NAME, "from-ubuntu/" + _NAME, _NAME + ".partial", _NAME + "\n",
+])
+def test_exchange_rejects_unscoped_recovery_names(cable, name):
+    with pytest.raises(ValueError):
+        exchange.transfer("pull", name, own_archive=_SHA)
+    assert not cable.mock_calls
+
+
+@pytest.mark.parametrize("digest", ["", "1"*63, "2"*65, "z"*64, "A"*64, _SHA + "\n", " " + _SHA])
+def test_exchange_rejects_noncanonical_known_digest(cable, digest):
+    with pytest.raises(ValueError):
+        exchange.transfer("pull", _NAME, own_archive=digest)
+    assert not cable.mock_calls
+
+
+def test_exchange_recovery_is_pull_only_and_still_requires_cable(cable):
+    for argv in (["push", "--own-archive", _SHA, _NAME], ["pull", "--own", _SHA, _NAME],
+                 ["pull", "--own-archive", _SHA, _NAME, "other.tar"],
+                 ["pull", "--own-archive", _SHA, "--own-archive", _SHA, _NAME]):
+        with pytest.raises(SystemExit) as error:
+            exchange.main(argv)
+        assert error.value.code == 2
+    assert not cable.mock_calls
+    cable.preflight.side_effect = RuntimeError("wrong host")
+    with pytest.raises(RuntimeError, match="wrong host"):
+        exchange.transfer("pull", _NAME, own_archive=_SHA)
+    cable.ps.assert_not_called()
+    cable.sftp.assert_not_called()
+
+
+def test_exchange_refuses_wrong_remote_or_local_before_sftp(tmp_path, cable):
+    local = tmp_path / "from-ubuntu" / _NAME
+    local.parent.mkdir()
+    local.write_bytes(_DATA)
+    cable.ps.return_value.stdout = "0"*64
+    with pytest.raises(RuntimeError, match="SHA-256"):
+        exchange.transfer("pull", _NAME, own_archive=_SHA)
+    cable.ps.return_value.stdout = ""
+    with pytest.raises(FileNotFoundError):
+        exchange.transfer("pull", _NAME, own_archive=_SHA)
+    cable.ps.return_value.stdout = _SHA
+    local.write_bytes(b"retained")
+    with pytest.raises(FileExistsError):
+        exchange.transfer("pull", _NAME, own_archive=_SHA)
+    assert local.read_bytes() == b"retained"
+    cable.sftp.assert_not_called()
+
+
+def test_exchange_rejects_existing_symlink_or_directory_without_connecting(tmp_path, cable):
+    local = tmp_path / "from-ubuntu" / _NAME
+    local.parent.mkdir()
+    local.symlink_to(tmp_path / "missing")
+    with pytest.raises(ValueError, match="符号链接"):
+        exchange.transfer("pull", _NAME, own_archive=_SHA)
+    other = local.with_name(_NAME.replace("001", "002"))
+    other.mkdir()
+    with pytest.raises(FileExistsError):
+        exchange.transfer("pull", other.name, own_archive=_SHA)
+    assert not cable.mock_calls
+
+
+@pytest.mark.parametrize("fault", ["truncated", "symlink", "concurrent"])
+def test_exchange_never_publishes_unverified_or_replaces_another_receiver(tmp_path, cable, fault):
+    local = tmp_path / "from-ubuntu" / _NAME
+
+    def receive(lines):
+        temp = Path(shlex.split(lines[0])[-1])
+        if fault == "concurrent":
+            temp.write_bytes(_DATA)
+            local.write_bytes(b"concurrent receiver")
+        elif fault == "symlink":
+            other = tmp_path / "unrelated"
+            other.write_bytes(_DATA)
+            temp.symlink_to(other)
+        else:
+            temp.write_bytes(_DATA[:4])
+
+    cable.sftp.side_effect = receive
+    with pytest.raises(FileExistsError if fault == "concurrent" else RuntimeError):
+        exchange.transfer("pull", _NAME, own_archive=_SHA)
+    if fault == "concurrent":
+        assert local.read_bytes() == b"concurrent receiver"
+    else:
+        assert not local.exists() and not local.is_symlink()
+
+
+def test_exchange_push_still_uses_ubuntu_and_default_pull_still_uses_hz(tmp_path, cable):
+    local = tmp_path / "from-ubuntu" / _NAME
+    local.parent.mkdir()
+    local.write_bytes(_DATA)
+    cable.ps.return_value.stdout = ""
+    assert exchange.transfer("push", _NAME) == _SHA
+    put, = cable.sftp.call_args.args[0]
+    assert put.startswith(f'put "{local}" "/{exchange.REMOTE}/from-ubuntu/{_NAME}.')
+    assert "[IO.File]::Move" in cable.ps.call_args.args[0]
+    assert _SHA in cable.ps.call_args.args[0]
+    cable.ps.return_value.stdout = _SHA
+    cable.sftp.side_effect = lambda lines: Path(shlex.split(lines[0])[-1]).write_bytes(_DATA)
+    assert exchange.transfer("pull", _NAME) == _SHA
+    get, = cable.sftp.call_args.args[0]
+    assert get.startswith(f'get "/{exchange.REMOTE}/from-hz/{_NAME}"')
+    assert (tmp_path / "from-hz" / _NAME).read_bytes() == _DATA
