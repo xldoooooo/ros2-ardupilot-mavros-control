@@ -210,6 +210,24 @@ class AsyncLines:
             }
 
 
+def _archive_roots(folder):
+    """Accept empty, distinct camera archive directories on separate storage."""
+    device = folder.stat().st_dev
+    names = set()
+    identities = set()
+    for item in folder.iterdir():
+        if (item.name not in ("rig_frames", "frames") or item.is_symlink() or not item.is_dir()
+                or not os.path.ismount(item) or any(item.iterdir())):
+            return set()
+        entry = item.stat()
+        key = entry.st_dev, entry.st_ino
+        if entry.st_dev == device or key in identities:
+            return set()
+        names.add(item.name)
+        identities.add(key)
+    return names
+
+
 def output_directory(path, mode, experiment, *, create=False):
     """Validate before launch and recheck in the writer before creating any files."""
     requested = Path(path).expanduser()
@@ -218,18 +236,17 @@ def output_directory(path, mode, experiment, *, create=False):
         folder.mkdir(parents=True, exist_ok=True)
     if not folder.exists():
         return folder
-    entries = folder.iterdir()
-    item = next(entries, None)
-    if item is None:
-        return folder
-    # Only allow a dedicated, empty archive filesystem at this exact path.
-    if (mode == "sitl" and experiment.get("camera_rig") and requested.absolute() == folder
-            and item.name == "rig_frames" and next(entries, None) is None
-            and not item.is_symlink() and item.is_dir() and os.path.ismount(item)
-            and item.stat().st_dev != folder.stat().st_dev and not any(item.iterdir())):
-        return folder
-    kind = "记录" if create else "实验"
-    raise FileExistsError(f"{kind}目录非空，拒绝覆盖 {folder}")
+    # An existing frames/ is allowed only as the second, independently validated mount.
+    mounts = set()
+    if any(folder.iterdir()):
+        if mode == "sitl" and experiment.get("camera_rig") and requested.absolute() == folder:
+            mounts = _archive_roots(folder)
+        if "rig_frames" not in mounts:
+            kind = "记录" if create else "实验"
+            raise FileExistsError(f"{kind}目录非空，拒绝覆盖 {folder}")
+    if create and "frames" not in mounts:
+        (folder / "frames").mkdir()
+    return folder
 
 
 class Recorder:
@@ -255,7 +272,6 @@ class Recorder:
         if view["rectified"] and not rig:
             calibration = dict(calibration, D=[0.] * len(calibration["D"]))
         self.path = output_directory(path, mode, experiment, create=True)
-        (self.path / "frames").mkdir()
         self._lock = threading.Lock()
         self.stages = set()
         timeline = self.path / "timeline.jsonl"

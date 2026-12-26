@@ -93,6 +93,40 @@ def test_rig_archive_mount_rejects_other_outputs(tmp_path, monkeypatch, case):
         output_directory(folder, mode, {} if case == "single" else {"camera_rig": "04"})
 
 
+def test_navigation_archive_requires_a_distinct_empty_mount(tmp_path, monkeypatch):
+    """The navigation and auxiliary mounts may share storage but never the same directory."""
+    down, side = tmp_path / "frames", tmp_path / "rig_frames"
+    down.mkdir()
+    config = {"camera_rig": "04", "video": {"backend": "egl"}}
+    _archive_mount(monkeypatch, down)
+    with pytest.raises(FileExistsError):
+        output_directory(tmp_path, "sitl", config)
+    side.mkdir()
+    _archive_mount(monkeypatch, side)
+    # The two directories still need independent mounts.
+    with pytest.raises(FileExistsError):
+        output_directory(tmp_path, "sitl", config)
+    monkeypatch.setattr(os.path, "ismount", lambda path: path in (down, side))
+    assert output_directory(tmp_path, "sitl", config) == tmp_path
+    with monkeypatch.context() as patch:
+        real_stat = Path.stat
+
+        def aliased(path, **kwargs):
+            return real_stat(side if path == down else path, **kwargs)
+
+        patch.setattr(Path, "stat", aliased)
+        with pytest.raises(FileExistsError):
+            output_directory(tmp_path, "sitl", config)
+    (down / "prior").write_bytes(b"keep")
+    with pytest.raises(FileExistsError):
+        Recorder(tmp_path, load_scene("broken"), {}, {}, load_experiment(config), 42, "sitl")
+    assert (down / "prior").read_bytes() == b"keep"
+    (down / "prior").unlink()
+    rec = Recorder(tmp_path, load_scene("broken"), {}, {}, load_experiment(config), 42, "sitl")
+    rec.close("complete")
+    assert not any(down.iterdir()) and not any(side.iterdir())
+
+
 def test_incremental_reader_ties_incomplete_and_invalid_rows(tmp_path):
     rec = _recorder(tmp_path)
     rec.append("s", 0.2, key="last")
