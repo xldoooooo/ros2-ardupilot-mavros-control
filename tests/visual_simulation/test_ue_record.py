@@ -140,3 +140,34 @@ def test_mismatches_do_not_publish_partial_replays(tmp_path, flight, field):
     with pytest.raises(ValueError):
         record.export(flight, tmp_path / "out")
     assert not (tmp_path / "out").exists()
+
+
+def test_distinguish_unretained_originals_from_drops(tmp_path, flight):
+    path = flight / "exposures.jsonl"
+    events = [json.loads(line) for line in path.read_text().splitlines()]
+    events[0]["retention"] = "events"
+    events[1].update(status="drop", reason="overload", error="private diagnostic")
+    for event in events[:2]:
+        (flight / event["path"]).unlink()
+    _write(path, events)
+    manifest = json.loads((flight / "manifest.json").read_text())
+    manifest["rig_capture"]["cameras"][events[1]["camera_id"]]["delivered"] = 1
+    write_json(flight / "manifest.json", manifest)
+    out = tmp_path / "out"
+    stats = record.export(flight, out)["cameras"]
+    assert stats[events[0]["camera_id"]]["events_only"] == 1
+    assert stats[events[1]["camera_id"]]["dropped"] == 1
+    assert sum(row["verified_originals"] for row in stats.values()) == 4
+    rows = (out / "frames.jsonl").read_text()
+    assert "private diagnostic" not in rows
+    assert sum("path" in json.loads(line) for line in rows.splitlines()) == 4
+
+
+def test_frame_budget_split_starts_with_a_self_contained_snapshot(tmp_path, flight, monkeypatch):
+    monkeypatch.setattr(record, "MAX_FRAMES", 3)
+    out = tmp_path / "out"
+    summary = record.export(flight, out)
+    assert [v["frames"] for v in summary["volumes"]] == [3, 2]
+    first, raw = next(replay_states(out / "replay-002.jsonl", "fuyang"))
+    assert first["frame"] == 0 and first["t"] == 2.034 and first["offset_bytes"] == 0
+    assert first["plant_source_s"] == 1.032 and np.frombuffer(raw, ORGAN)["delta"][0, 0] == 3

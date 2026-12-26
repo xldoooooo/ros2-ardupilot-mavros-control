@@ -61,6 +61,36 @@ def test_fourth_camera_fixed_in_world_and_side_ids_match_model():
         np.testing.assert_allclose(backward[name][:3, 2], [0, -sign, 0], atol=1e-12)
 
 
+def test_body_poses_use_recorded_rotations_without_advancing_joint_history():
+    draft = editable_rig("04-fixed")
+    # Chain a moving child mount and an installation error, both in the parent frame.
+    child = np.eye(4)
+    child[:3, 3] = [.02, .001, -.003]
+    draft["mounts"].append({"mount_id": "child", "parent_id": "gimbal", "T_parent_mount": child.tolist()})
+    draft["mounts"][1]["T_install_error"] = child.tolist()
+    draft["instances"][2]["mount_id"] = "child"
+    rig = CameraRig(draft)
+    pose = [.12, -.9, 1.28, .24, -.12, .7]
+    world = rig.poses(pose, 4., {"gimbal": [.06, .12]})
+    body = rig.body_poses()
+    assert set(body) == {"down", "gimbal_left", "gimbal_right"}
+    assert abs(rig.gimbals["gimbal2"][2]) > 1e-3  # The cross term produces non-zero ZYX yaw.
+    for name, optical in body.items():
+        rotation, center = camera_transform(pose, optical)
+        np.testing.assert_allclose(rotation, world[name][:3, :3], atol=1e-14)
+        np.testing.assert_allclose(center, world[name][:3, 3], atol=1e-14)
+    recorded = deepcopy(rig.gimbals)
+    rig.poses(LEVEL, 5.)
+    current = deepcopy(rig.gimbals)
+    restored = rig.body_poses(recorded)
+    assert rig.gimbals == current != recorded
+    np.testing.assert_array_equal(restored["gimbal_right"], body["gimbal_right"])
+    restored["gimbal_right"][:] = 0
+    np.testing.assert_array_equal(rig.body_poses(recorded)["gimbal_right"], body["gimbal_right"])
+    with pytest.raises(ValueError, match="云台"):
+        rig.body_poses({"gimbal": [1., 2.]})
+
+
 def test_parent_chain_and_motion_remain_separate_from_body():
     draft = editable_rig("04-fixed")
     draft["scene_parents"] = ["cart"]
@@ -134,6 +164,41 @@ def test_camera_demand_and_dropped_views_do_not_set_the_gimbal_clock():
     anchored = commanded.exposed_poses(LEVEL, 0., control)
     held = commanded.exposed_poses(LEVEL, .005, [])
     np.testing.assert_array_equal(held["gimbal_right"], anchored["gimbal_right"])
+
+
+def test_rolling_rates_follow_drive_history_across_long_gaps_and_replay():
+    draft = editable_rig("04-fixed")
+    for instance in draft["instances"]:
+        if instance["camera_id"] in ("down", "gate", "gimbal_right"):
+            instance["effects"] = {"rolling_shutter_s": .01}
+    rig = CameraRig(draft)
+    rig.poses(LEVEL)
+    assert set(rig.rates) == {"down", "gate", "gimbal_right"}
+    np.testing.assert_array_equal(rig.rates["down"], np.zeros(3))
+    # Long idle interval followed by a short turn. Down optical +Z is world -Z.
+    drive = [{"source_s": 3., "pose": LEVEL},
+             {"source_s": 3.01, "pose": [*LEVEL[:5], .02]}]
+    rig.exposed_poses(drive[1]["pose"], 3.01, drive)
+    turn = rig.rates
+    np.testing.assert_allclose(turn["down"], [0, 0, -2.], atol=1e-11)
+    np.testing.assert_allclose(turn["gimbal_right"], [0, -2., 0], atol=1e-11)
+    np.testing.assert_array_equal(turn["gate"], np.zeros(3))
+    rig.exposed_poses([*LEVEL[:5], .015], 3.015, [])
+    np.testing.assert_allclose(rig.rates["down"], [0, 0, 1.], atol=1e-10)
+    saved = rig.checkpoint()
+    rig.exposed_poses([*LEVEL[:5], .02], 3.01, [])
+    np.testing.assert_array_equal(rig.rates["down"], turn["down"])
+    rig.exposed_poses([*LEVEL[:5], .020001], 3.011, [])
+    np.testing.assert_allclose(rig.rates["down"], [0, 0, -.001], atol=1e-10)
+    rig.poses([*LEVEL[:5], .04], 3.02)
+    np.testing.assert_allclose(rig.rates["down"], [0, 0, -2.], atol=1e-11)
+    rig.restore(saved)
+    np.testing.assert_allclose(rig.rates["down"], [0, 0, 1.], atol=1e-10)
+    rig.poses([*LEVEL[:5], .04], 3.02)
+    np.testing.assert_allclose(rig.rates["down"], [0, 0, -2.], atol=1e-11)
+    np.testing.assert_allclose(turn["down"], [0, 0, -2.], atol=1e-11)
+    rig.reset()
+    assert not rig.rates
 
 
 def test_initial_angle_and_static_install_bias_do_not_enter_estimator():

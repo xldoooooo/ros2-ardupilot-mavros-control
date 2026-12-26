@@ -64,6 +64,25 @@ for slot in clock.due(0):
 
 - 每个源时刻只调一次 `poses`。可传 `commands={挂载ID: [roll,pitch]}` 和 `parents={场景ID: T_world_parent}`。指令覆盖零位设定，自动模式仍叠加补偿。返回各路 `T_world_camera`，`gimbals` 记录实际相对姿态的 ZYX 欧拉角。默认缺父级报错。批处理用 `allow_missing=True` 时需逐项处理 `unavailable`，严禁把缺失镜头当作成功。
 - 闭环用 `exposed_poses(pose, source_s, drive)` 消化自上次调用以来全部 60 Hz 物理源。夹在两个源样本之间的曝光临时解算姿态，沿用上一次云台指令。停用、增开或积压图像均不改变后续关节历史。
+- 回放用 `body_poses(gimbals)` 从实录关节恢复机载镜头的 `T_fcu_camera`。以挂载 ID 查找实际旋转的 ZYX 欧拉角 `[roll,pitch,yaw]`。缺少的关节取机械零位，省略整个参数时读取当前关节。此接口跳过世界和外部支架，不积分、不改写关节历史。
+- 仅为启用滚动快门的镜头计算 `rates[camera_id]`，单位 rad/s。角速度取相邻物理源的光学姿态差，包含云台运动。临时曝光用本次姿态与最近驱动差分，首个样本为零。停止订阅后重新开图也沿用物理时钟。
 - [曝光调度](exposure.py) 用序号乘有理周期并舍入到最近纳秒。相位在组原点之后，`ExposureClock(settings, group_origins=...)` 可指定各组整数纳秒原点。`due(now_ns, active=...)` 只返回截至该时刻新到期的订阅槽，省略 `active` 按全选计划采集。无需求时传空集合，恢复订阅不补帧。停表不重复。跳转先 `clock.seek(now_ns)` 换会话，另用 `rig.restore(checkpoint)` 恢复关节，再顺序消化源记录。
 - EGL 对曝光和增益作相对响应，白平衡、薄透镜景深是近似。滚动快门以曝光中点为参考，按光学系角速度重投影，在 4 px 网格插值，不模拟逐行平移、运动物体重遮挡或多次曝光积分。读出与噪声在 JPEG 前执行，UE 原始 JPEG 链路拒绝重复处理。传输延时、抖动和丢帧由 `delivery` 按相机 ID、种子和曝光时间生成。实际积压另计。各后端是否达到实时须看对应采集记录。
 - `--examples` 的 `source.jsonl/.bin` 是无器官位移的 600 帧合成光学记录。`projection.json` 含左右不同的参考标靶、地面 Tag 角点和图像内像素，`null` 表示该点在相机背后或画外。参考点仅用于数学比对，不会更改原场景几何。源帧 60、180、300、420、540 依次检查静止、滚转、俯仰、换向、仅右云台动作。两份 `schedule.jsonl` 给出 [0, 10 s) 应曝光时间和对应变换。六个错误样例及预期错误见 `invalid/` 与 `summary.json`。
+
+## 从多廊航次导出观察回放
+
+使用已结束的多廊 SITL 航次、相同版本的场地资产和[植株求解器](../factory/physics.md)。`record` 是航次目录，`out` 是尚不存在的输出目录。[导出器](../ue/record.py) 逐条推进物理源，独立复算云台，与曝光记录核对源时刻、光心变换、转速、桨相位和植株偏转峰值，并校验保留原片的长度与 SHA-256。发生版本或资料冲突时不会发布半成品。
+
+```bash
+.venv/bin/python -m visual_simulation.ue.record "$record" --output "$out"
+.venv/bin/python -m visual_simulation.ue.bridge --scene fuyang --replay "$out/replay.jsonl"
+```
+
+在 [UE 观察窗](../ue/bridge.md) 用相同场地和布局连接状态桥，或直接加载 `-Samples=<输出目录> -FarmReplay=replay`。每卷独立可读，默认到 1 GiB 稀疏表或 12 万帧换卷。可用 `--max-bin-bytes` 限制每卷二进制字节数。按 `summary.json` 的 `volumes` 依次加载，卷内帧号从零开始，全局帧号和航次时间连续。观察记录不嵌成像请求，也不复制 JPEG。
+
+| 文件 | 核查方式 |
+| --- | --- |
+| `replay.jsonl` 与 `replay.bin` | 原始 FDM 序号是 `source_frame`。`source_s` 为位姿源时刻，`plant_source_s` 为已积分的最近物理时刻，`gimbal_source_s` 为最近实录关节时刻。两次驱动之间的曝光保留真实位姿，复用同一稀疏表。每帧可独立跳转。 |
+| `frames.jsonl` | 各路 `camera_id,seq` 唯一。`frame` 为原始 FDM 序号，按 `volume,observer_frame` 查对应卷内状态，或按 `global_frame` 跨卷定位。`path` 相对原航次目录。投递失败或只保留抓拍时省略路径。 |
+| `summary.json` | 场地、装配和输出文件摘要，每路成功、丢失、仅抓拍、已核验原片和未订阅数。转廊 `start_t,end_t` 来自航点实测到达时间，缺少记录时为空。 |

@@ -107,6 +107,16 @@ def _scan_grid(width, height, intrinsics, distortion):
     return rays.astype(np.float32), (y + .5) / height - .5
 
 
+def optical_rate(previous, current, dt):
+    """Mean angular velocity in optical axes, including any movement of the joint."""
+    delta = previous.T @ current
+    # Rodrigues rounds small rotations to zero. The skew part tends to the rotation vector.
+    if delta.trace() > 3 - 1e-8:
+        skew = delta - delta.T
+        return np.array([skew[2, 1], skew[0, 2], skew[1, 0]]) / (2 * dt)
+    return cv2.Rodrigues(delta)[0].ravel() / dt
+
+
 def _rolling(image, camera, angular_velocity):
     """Reproject row rays for constant optical angular rate about the lens centre."""
     rate = np.asarray(angular_velocity, dtype=float)

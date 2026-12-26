@@ -13,7 +13,7 @@ from pathlib import Path
 import numpy as np
 
 from .camera import camera_transform
-from .cameras.exposure import ExposureClock, delivery, readout
+from .cameras.exposure import ExposureClock, delivery, optical_rate, readout
 from .cameras.schema import cameras, editable_rig, load_rig, save_rig, select, transform
 
 __all__ = ["CameraRig", "ExposureClock", "cameras", "delivery", "editable_rig", "load_rig", "readout", "save_rig"]
@@ -58,6 +58,7 @@ class CameraRig:
         self._cameras = select(self._rig, sensors)
         self._lenses = {key: (c["mount_id"], np.array(c["T_mount_camera"], float))
                         for key, c in self._cameras.items()}
+        self._rolling = [name for name, c in self._cameras.items() if c["effects"]["rolling_shutter_s"]]
         self._mounts = {}
         active = {mount for mount, _ in self._lenses.values()}
         for row in reversed(self._rig["mounts"]):
@@ -85,26 +86,75 @@ class CameraRig:
         self._last = None
         self._angles = {}
         self._commands = {}
+        self._history = {}
         self.gimbals = {}
         self.unavailable = {}
+        self.rates = {}
 
     def checkpoint(self):
         """Save joint history beside a physics checkpoint before seeking a replay."""
         return (self.rig_hash, set(self._lenses), self._last, deepcopy(self._angles),
-                deepcopy(self._commands), deepcopy(self.gimbals), self.unavailable.copy())
+                deepcopy(self._commands), deepcopy(self.gimbals), self.unavailable.copy(),
+                deepcopy(self._history), deepcopy(self.rates))
 
     def restore(self, checkpoint):
         """Restore only a checkpoint from this assembly and selection."""
-        digest, selection, last, angles, commands, gimbals, unavailable = checkpoint
+        digest, selection, last, angles, commands, gimbals, unavailable, history, rates = checkpoint
         if digest != self.rig_hash or selection != self._lenses.keys():
             raise ValueError("云台检查点与当前装配或选择不符")
         self._last, self._angles, self.gimbals = last, deepcopy(angles), deepcopy(gimbals)
         self._commands = deepcopy(commands)
         self.unavailable = unavailable.copy()
+        self._history, self.rates = deepcopy(history), deepcopy(rates)
 
     def poses(self, pose, t=0., commands=None, parents=None, *, allow_missing=False):
         """Return ENU-from-optical transforms. With allow_missing, inspect unavailable by ID."""
         return self._solve(pose, t, commands, parents, allow_missing, advance=True)
+
+    def body_poses(self, gimbals=None):
+        """Reconstruct body-from-optical transforms from joint telemetry without integrating.
+        Non-body mounts are omitted. Missing samples use the neutral mechanical rotation.
+        """
+        if gimbals is None:
+            gimbals = self.gimbals
+        if not isinstance(gimbals, dict):
+            raise TypeError("云台实录须按挂载 ID 给出")
+        body = {"body": np.eye(4)}
+        for name, (parent, offset, joint) in self._mounts.items():
+            if parent not in body:
+                continue
+            base = body[parent] @ offset
+            if joint and name in gimbals:
+                angles = np.asarray(gimbals[name], dtype=float)
+                if angles.shape != (3,) or not np.isfinite(angles).all():
+                    raise ValueError(f"云台 {name} 实录需要三个有限的 ZYX 欧拉角 [roll, pitch, yaw]")
+                # Telemetry is the actual ZYX orientation, not the controller's two-axis command.
+                rotation, _ = camera_transform([0., 0., 0., *angles], body["body"])
+                base[:3, :3] = base[:3, :3] @ rotation
+            body[name] = base
+        return self._optical(body)
+
+    def _optical(self, transforms):
+        return {name: transforms[mount] @ optical for name, (mount, optical) in self._lenses.items()
+                if mount in transforms}
+
+    def _readout_rates(self, poses, dt, advance):
+        """Use consecutive drive samples, even after a camera has had no subscribers."""
+        history, rates = {}, {}
+        for name in self._rolling:
+            if name not in poses:
+                continue
+            rotation = poses[name][:3, :3]
+            if name in self._history:
+                last, rate = self._history[name]
+                rates[name] = optical_rate(last, rotation, dt) if dt else rate.copy()
+            else:
+                rates[name] = np.zeros(3)
+            if advance:
+                history[name] = (rotation.copy(), rates[name].copy())
+        if advance:
+            self._history = history
+        self.rates = rates
 
     def exposed_poses(self, pose, source_s, drive, parents=None, *, allow_missing=False):
         """Consume every drive tick. An off-tick exposure must not change the next joint state."""
@@ -157,13 +207,15 @@ class CameraRig:
                 base[:3, :3] = base[:3, :3] @ rotation
                 gimbals[name] = _rpy(rotation)
             world[name] = base
+        poses = self._optical(world)
+        if self._rolling:
+            self._readout_rates(poses, dt, advance)
         if advance:
             self._last, self._angles = t, joints
             self._commands = deepcopy(commands) if commands else {}
         self.gimbals = gimbals
         self.unavailable = {k: missing[m] for k, (m, _) in self._lenses.items() if m in missing}
-        return {name: world[mount] @ optical for name, (mount, optical) in self._lenses.items()
-                if mount in world}
+        return poses
 
 
 def main():
