@@ -79,6 +79,35 @@ def test_capacity_includes_inflight_utf8_and_drains_admitted_prefix(tmp_path, mo
     assert stats["rejected"] == 1 and stats["written"] == 2
 
 
+def test_bulk_line_history_after_shutdown_preserves_every_row(tmp_path, monkeypatch):
+    """A bulk import after landing can outrun the same finite writer many times."""
+    rec = _recorder(tmp_path)
+    rec._stream.capacity = 128
+    entered, release = _block_disk(monkeypatch, rec._stream)
+    rec.append("truth", 0)
+    assert entered.wait(2)
+    rec.end_live()
+    started = threading.Event()
+
+    def replay():
+        for i in range(50):
+            rec.append("line", i, event="observed", frame=i)
+            started.set()
+
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        future = worker.submit(replay)
+        try:
+            assert started.wait(2)
+            assert not future.done()
+        finally:
+            release.set()
+        future.result(timeout=3)
+    rec.close("complete")
+    assert [r["frame"] for r in iter_streams(tmp_path, "line")] == list(range(50))
+    stats = rec.manifest["timeline_writer"]
+    assert stats["peak_bytes"] <= 128 and stats["written"] == 51 and not stats["rejected"]
+
+
 def test_disk_failure_does_not_interrupt_cleanup_or_publish_success(tmp_path, monkeypatch):
     rec = _recorder(tmp_path)
     monkeypatch.setattr(rec._stream._file, "write", lambda data: len(data) - 1)

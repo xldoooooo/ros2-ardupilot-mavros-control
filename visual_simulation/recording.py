@@ -124,12 +124,14 @@ class AsyncLines:
         self._worker = threading.Thread(target=self._run, name=self.path.stem + "-writer", daemon=True)
         self._worker.start()
 
-    def write(self, line):
+    def write(self, line, *, wait=False):
         """Admit one serialized line, counting UTF-8 bytes and retaining a valid prefix on overflow."""
         if not line.endswith("\n"):
             raise ValueError("记录行缺少换行符")
         data = line.encode("utf-8")
         with self._changed:
+            if wait and len(data) <= self.capacity:
+                self._changed.wait_for(lambda: self._closing or self._pending_bytes + len(data) <= self.capacity)
             if not self._closing and self._pending_bytes + len(data) > self.capacity:
                 self.error = f"{self.path.name} 待写入量超过 {self.capacity} 字节"
                 self._closing = True
@@ -232,6 +234,7 @@ class Recorder:
         self.stages = set()
         timeline = self.path / "timeline.jsonl"
         self._async = bool(rig and mode == "sitl")
+        self._offline = False
         if not self._async:
             self._stream = timeline.open("x", encoding="utf-8", buffering=1)
         sources = {
@@ -310,7 +313,7 @@ class Recorder:
         )
         if self._async:
             try:
-                self._stream.write(line + "\n")
+                self._stream.write(line + "\n", wait=self._offline)
             except RuntimeError:
                 # A failed audit must not interrupt odometry or recursive cleanup events.
                 # Mission supervision, flush and close all observe the latched error.
@@ -323,6 +326,10 @@ class Recorder:
     @property
     def timeline_error(self):
         return self._stream.error if self._async else None
+
+    def end_live(self):
+        """After all real-time producers stop, allow bulk log imports to wait for space."""
+        self._offline = True
 
     def flush(self):
         """Make all observations through this call visible before a synchronous read."""

@@ -19,14 +19,12 @@ import numpy as np
 
 from ..camera_rig import CameraRig, ExposureClock, delivery, readout
 from ..geometry import boxes_at
+from ..inspection_media.pipe import PACKET_CAPACITY
 from ..recording import AsyncLines
 from .rig_outputs import CameraTopics, MjpegStream, PreviewReaders
 
 # Keep rendering bounded independently of the filesystem and modelled transport delay.
 BUFFER_S = .25
-# ext4 journal commits stalled all three JPEG writers for over 800 ms at once.
-# Absorb two consecutive stalls as encoded packets, never as raw image buffers.
-ARCHIVE_S = 2.
 # Match the existing UE loopback socket timeout; control never waits for it.
 REPLY_TIMEOUT_S = 30
 
@@ -58,7 +56,9 @@ class _Channel:
         self.jobs = queue.Queue(maxsize=self.capacity)
         self.encoders = ThreadPoolExecutor(2, thread_name_prefix="jpeg-" + self.name)
         self.deliverer = threading.Thread(target=self._deliver, name="deliver-" + self.name, daemon=True)
-        self.archive = queue.Queue(maxsize=max(4, math.ceil(camera["fps"] * ARCHIVE_S)))
+        # A 2.28 s filesystem stall filled 60 slots at 30 Hz. Match the bounded
+        # media reorder window, retaining only compressed JPEGs in this queue.
+        self.archive = queue.Queue(maxsize=PACKET_CAPACITY)
         self.writer = threading.Thread(target=self._archive, name="save-" + self.name, daemon=True)
         self.archive_peak = 0
         self.archive_wait, self.writes = [], []

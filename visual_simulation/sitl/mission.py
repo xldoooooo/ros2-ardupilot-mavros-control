@@ -666,6 +666,8 @@ def run(spec):
         if stack:
             with cleanup_step():
                 stack.archive()
+        # Replaying a whole flight's line decisions can exceed the live queue in milliseconds.
+        rec.end_live()
         with cleanup_step():
             if obs and (rec.manifest["experiment"]["strategy"].startswith("line")
                         or (station_fd is not None and (rec.path / "logs/line-input.jsonl").is_file())):

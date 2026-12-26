@@ -153,6 +153,7 @@ def test_worker_tail_failure_preserves_first_error_and_archive_order(tmp_path, m
     graph.close.side_effect = lambda: ordering.append("stopped")
     ros.shutdown.side_effect = lambda: ordering.append("ros_done")
     graph.archive.side_effect = lambda: ordering.append("archived")
+    rec.end_live = lambda: ordering.append("end_live")
     monkeypatch.setattr(sys, "path", sys.path.copy())
     monkeypatch.setenv("ROS_LOG_DIR", "old")
     monkeypatch.setenv("ROS_HOME", "old")
@@ -170,7 +171,7 @@ def test_worker_tail_failure_preserves_first_error_and_archive_order(tmp_path, m
     monkeypatch.setattr("cv2.setNumThreads", Mock())
     assert mission.run({"ardupilot": "unused", "experiment": rec.manifest["experiment"]}) == 1
     assert os.environ["ROS_LOG_DIR"] == str(graph.logs)
-    assert ordering == ["stopped", "ros_done", "archived", "line"]
+    assert ordering == ["stopped", "ros_done", "archived", "end_live", "line"]
     if initial:
         assert initial in (graph.logs / "exception.log").read_text()
     rec.close.assert_called_once_with("failed", error=initial or "exposure flush")

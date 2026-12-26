@@ -450,7 +450,7 @@ def test_native_clock_keeps_odin_while_required_reply_blocks_and_fails(monkeypat
 
 
 def test_slow_jpeg_commit_does_not_stop_navigation_or_other_cameras(monkeypatch, tmp_path):
-    """Hold a real archive open through more than one complete render queue."""
+    """Reproduce a stalled write plus the 60 queued and nine rejected downcam images."""
     entered, release, sent = threading.Event(), threading.Event(), queue.Queue()
     normal = Path.open
 
@@ -463,7 +463,7 @@ def test_slow_jpeg_commit_does_not_stop_navigation_or_other_cameras(monkeypatch,
     with _feed(monkeypatch, tmp_path, _config(_rig()), _Egl()) as (feed, media, _):
         monkeypatch.setattr(Path, "open", slow_open)
         feed.images.publish = sent.put_nowait
-        count = feed.rig.channels["down"].capacity + 2
+        count = 1 + 60 + 9
         try:
             _sample(feed, 0)
             assert entered.wait(3)
