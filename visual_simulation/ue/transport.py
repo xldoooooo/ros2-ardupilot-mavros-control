@@ -4,7 +4,9 @@ The producer owns send order. Encoders may complete in any order. The table of
 outstanding exposures is the only source of authority for accepting images.
 """
 
+import io
 import json
+import select
 import socket
 import struct
 import sys
@@ -21,7 +23,28 @@ from .bridge import MAX_HEADER, _packet
 MAX_JPEG = 16 * 1024 * 1024
 # Bound sends independently of the potentially idle receive thread.
 SEND_TIMEOUT_S = 30
+# Check for local cancellation even when the peer has sent only part of a JPEG.
+STOP_POLL_S = 0.2
 SOF = frozenset((0xc0, 0xc1, 0xc2, 0xc3, 0xc5, 0xc6, 0xc7, 0xc9, 0xca, 0xcb, 0xcd, 0xce, 0xcf))
+
+
+class _ReplyInput(io.RawIOBase):
+    """Keep a single buffer across the timed handshake and interruptible replies."""
+
+    def __init__(self, connection):
+        self.connection = connection
+        self.stop = threading.Event()
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        # WinSock shutdown need not interrupt an outstanding blocking recv.
+        # Only this thread reads the socket. A quiet interval is never EOF.
+        while not self.stop.is_set():
+            if self.connection.gettimeout() is not None or select.select([self.connection], [], [], STOP_POLL_S)[0]:
+                return self.connection.recv_into(buffer)
+        return 0
 
 
 def _exact(stream, size):
@@ -90,8 +113,8 @@ def check_delivery(stats):
 class Multiplexer:
     """Own a session's pending futures, with independent bounds for each lens."""
 
-    def __init__(self, connection, stream, site, layout_hash, rig_hash, cameras, session_id, *, capacity=16):
-        self.connection, self.stream = connection, stream
+    def __init__(self, connection, site, layout_hash, rig_hash, cameras, session_id, *, capacity=16):
+        self.connection = connection
         self.site, self.layout_hash = site, layout_hash
         self.rig_hash, self.cameras, self.session_id = rig_hash, cameras, session_id
         self.capacity = capacity
@@ -104,7 +127,8 @@ class Multiplexer:
         self.camera_errors = {name: Counter() for name in cameras}
         self.failure = None
         self.closed = False
-        check_ready(*read_message(stream), site, layout_hash, rig_hash, cameras)
+        self.stream = io.BufferedReader(_ReplyInput(connection))
+        check_ready(*read_message(self.stream), site, layout_hash, rig_hash, cameras)
         # Pausing a workbench or waiting for a consumer is not a camera timeout.
         # The consumer bounds each requested exposure separately.
         connection.settimeout(None)
@@ -238,13 +262,15 @@ class Multiplexer:
             future.set_exception(error)
 
     def close(self):
-        """Shutdown wakes a blocked reader and releases any outstanding consumers."""
+        """Cancel pending reads and settle outstanding exposures before returning."""
         self._fail(ConnectionError("UE 会话已结束"), closing=True)
+        self.stream.raw.stop.set()
         try:
             self.connection.shutdown(socket.SHUT_RDWR)
         except OSError:
             pass
         self.reader.join()
+        self.stream.close()
 
     def statistics(self):
         """Keep unresolved requests visible after shutdown. Sequence gaps can reflect idle cameras."""

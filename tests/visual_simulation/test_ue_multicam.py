@@ -4,6 +4,7 @@ import io
 import json
 import socket
 import struct
+import threading
 from contextlib import contextmanager
 
 import cv2
@@ -55,10 +56,10 @@ def _reply(camera, index, data=None, **changes):
 def _peer(capacity=4, *, optional=False):
     """A local stream with no flight stack and no listening port."""
     local, remote = socket.socketpair()
-    with local, remote, local.makefile("rb") as source:
+    with local, remote:
         remote.sendall(_wire(READY))
         cameras = {k: dict(c, required=not optional or k == "down") for k, c in SPECS.items()}
-        mux = Multiplexer(local, source, SITE, LAYOUT, RIG, cameras, "current", capacity=capacity)
+        mux = Multiplexer(local, SITE, LAYOUT, RIG, cameras, "current", capacity=capacity)
         try:
             yield mux, remote
         finally:
@@ -124,6 +125,39 @@ def test_disconnect_preserves_unanswered_exposures_after_shutdown():
     assert audit["required_errors"] == {"side": {"abandoned": 1}}
     with pytest.raises(RuntimeError, match="abandoned"):
         check_delivery(audit)
+
+
+@pytest.mark.parametrize("cut", [0, 2, 15, -1])
+def test_close_when_shutdown_does_not_wake_socket(monkeypatch, cut):
+    """WinSock can leave the read pending even after a successful shutdown."""
+    monkeypatch.setattr(socket.socket, "shutdown", lambda *args: None)
+    with _peer() as (mux, remote):
+        group = mux.submit(_row(0), b"")
+        remote.sendall(_reply("down", 0) + _reply("side", 0)[:cut])
+        group["down"].result(2)
+        closer = threading.Thread(target=mux.close, daemon=True)
+        closer.start()
+        try:
+            closer.join(2)
+            assert not closer.is_alive() and not mux.reader.is_alive()
+        finally:
+            remote.close()
+            closer.join(2)
+        with pytest.raises(ConnectionError):
+            group["side"].result(2)
+    assert mux.statistics()["abandoned"] == {"side": 1}
+
+
+def test_pause_during_payload_preserves_framing():
+    with _peer() as (mux, remote):
+        group = mux.submit(_row(0), b"")
+        payload = _reply("side", 0)
+        remote.sendall(payload[:-1])
+        with pytest.raises(TimeoutError):
+            group["side"].result(0.5)
+        remote.sendall(payload[-1:] + _reply("down", 0))
+        assert all(f.result(2)[0] == _jpeg() for f in group.values())
+    assert not mux.statistics()["errors"]
 
 
 def test_unannounced_reply_before_valid_group_is_not_a_clean_delivery():

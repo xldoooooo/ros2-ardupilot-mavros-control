@@ -208,8 +208,7 @@ def session(site, layout_hash, rig, sensors, output, session_id, *, port=None, o
         save_rig(rig, snapshot)
     names = "all" if sensors == "all" else ",".join(lenses)
     with viewer(site, names, output, port, camera_rig=snapshot, observer=observer, mega=mega) as channel:
-        mux = Multiplexer(channel.connection, channel.stream, site, layout_hash, rig["rig_hash"],
-                          lenses, session_id)
+        mux = Multiplexer(channel.connection, site, layout_hash, rig["rig_hash"], lenses, session_id)
         try:
             yield mux
         finally:
