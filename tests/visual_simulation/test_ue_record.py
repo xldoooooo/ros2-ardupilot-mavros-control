@@ -3,6 +3,7 @@
 import json
 import struct
 import sys
+import tarfile
 from contextlib import nullcontext
 from types import SimpleNamespace
 
@@ -165,6 +166,86 @@ def test_distinguish_unretained_originals_from_drops(tmp_path, flight):
     rows = (out / "frames.jsonl").read_text()
     assert "private diagnostic" not in rows
     assert sum("path" in json.loads(line) for line in rows.splitlines()) == 4
+
+
+@pytest.fixture
+def verified_image(tmp_path, flight):
+    """Verify one real USTAR image. Five other exposures have only local originals."""
+    if sys.platform == "win32":
+        pytest.skip("归档核验依赖 POSIX 目录文件描述符")
+    import cv2
+
+    from visual_simulation.inspection_media.originals import verify_volumes
+
+    log = flight / "exposures.jsonl"
+    events = list(map(json.loads, log.read_text().splitlines()))
+    image = events[0]
+    path = flight / image["path"]
+    assert cv2.imwrite(str(path), np.zeros((image["height"], image["width"]), "u1"))
+    image.update(sha256=sha256(path), jpeg_bytes=path.stat().st_size)
+    _write(log, events)
+    volume = tmp_path / "b-images-test.tar"
+    index, note = flight / "b-images-test.json", tmp_path / "handoff.json"
+    write_json(index, {"version": 1, "files": [{k: image[k] for k in ("path", "sha256", "camera_id", "seq")}]})
+    binding = {"rig_hash": image["rig_hash"], "exposures_sha256": sha256(log)}
+    scene = json.loads((flight / "manifest.json").read_text())["scene"]
+    write_json(note, dict(binding, index_sha256=sha256(index), layout_hash=scene["layout_hash"]))
+    with tarfile.open(volume, "w:", format=tarfile.USTAR_FORMAT) as tar:
+        tar.add(note, note.name)
+        tar.add(index, index.name)
+        tar.add(path, image["path"])
+    slot = {image["camera_id"]: image["seq"]}
+    part = dict(name=volume.name, index=index.name, index_sha256=sha256(index), count=1,
+                first=slot, last=slot, bytes=volume.stat().st_size, sha256=sha256(volume))
+    write_json(flight / "original-archive.json", dict(binding, version=1, scope="synthetic-jpeg", archives=[part]))
+    return verify_volumes(flight, [volume]), path
+
+
+def test_archived_original_requires_verified_bytes_and_only_when_missing(tmp_path, flight, verified_image):
+    proof, image = verified_image
+    local = record.export(flight, tmp_path / "local", originals=proof)
+    assert all("verified_from_archive" not in camera for camera in local["cameras"].values())
+    image.unlink()
+    out = tmp_path / "out"
+    with pytest.raises(FileNotFoundError):
+        record.export(flight, out)
+    with pytest.raises(ValueError, match="VerifiedOriginals"):
+        record.export(flight, out, originals=proof.catalog)
+    report = record.export(flight, out, originals=proof)
+    assert report["sha256"] == local["sha256"]
+    assert report["cameras"][image.parent.name]["verified_from_archive"] == 1
+    assert sum(c["verified_originals"] for c in report["cameras"].values()) == 6
+    assert not image.exists()
+
+
+@pytest.mark.parametrize("fault", ["damaged", "directory", "link", "parent_link", "root_alias",
+                                   "unarchived", "jpeg_bytes", "sha256"])
+def test_verified_archive_cannot_mask_bad_files_or_identity(tmp_path, flight, verified_image, fault):
+    proof, image = verified_image
+    data = image.read_bytes()
+    image.unlink()
+    if fault == "damaged":
+        image.write_bytes(bytes(len(data)))
+    elif fault == "directory":
+        image.mkdir()
+    elif fault == "link":
+        image.symlink_to(tmp_path / "missing")
+    elif fault == "parent_link":
+        real = image.parent.rename(tmp_path / "elsewhere")
+        image.parent.symlink_to(real, target_is_directory=True)
+    elif fault == "root_alias":
+        flight = flight / "frames" / ".."
+    elif fault == "unarchived":
+        (flight / "frames/0000001.jpeg").unlink()
+    else:
+        log = flight / "exposures.jsonl"
+        events = list(map(json.loads, log.read_text().splitlines()))
+        events[0][fault] = len(data) + 1 if fault == "jpeg_bytes" else "0" * 64
+        _write(log, events)
+    out = tmp_path / "out"
+    with pytest.raises((OSError, ValueError)):
+        record.export(flight, out, originals=proof)
+    assert not out.exists()
 
 
 def test_joint_source_clock_must_match_corresponding_truth(tmp_path, flight, monkeypatch):

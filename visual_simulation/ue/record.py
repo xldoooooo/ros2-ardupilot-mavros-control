@@ -8,6 +8,7 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import sqlite3
 from contextlib import ExitStack, closing
 from pathlib import Path
@@ -287,7 +288,30 @@ class _Volumes:
         return {"volume": volume["stem"], "observer_frame": local, "global_frame": self.total - 1}
 
 
-def _validate(event, spec, clock, header, poses, record, stats):
+def _verify_original(record, event, originals):
+    """Return the verified volume for a missing JPEG. Local bytes always take precedence."""
+    name, size, digest = event["path"], event["jpeg_bytes"], event["sha256"]
+    path = record / name
+    if originals is None:
+        valid = path.stat().st_size == size and sha256(path) == digest
+    else:
+        from ..inspection_media.originals import _read
+
+        # Open each component without following links. Only a missing entry
+        # permits an archive lookup, never a read, size or digest failure.
+        try:
+            stream = _read(path)
+        except FileNotFoundError:
+            return originals.require(record, name, event["camera_id"], event["seq"], digest, size)
+        with stream:
+            valid = (os.fstat(stream.fileno()).st_size == size
+                     and hashlib.file_digest(stream, "sha256").hexdigest() == digest)
+    if not valid:
+        raise ValueError(f"原片长度或摘要不符 {name}")
+    return None
+
+
+def _validate(event, spec, clock, header, poses, record, stats, originals):
     """Check true sample time, optical transform, physics, and the original JPEG if retained."""
     name, seq = event["camera_id"], event["seq"]
     if (seq < 0 or clock.time_ns(name, seq) != event["exposure_ns"]
@@ -312,14 +336,13 @@ def _validate(event, spec, clock, header, poses, record, stats):
     if event.get("retention") == "events":
         stats["events_only"] += 1
     else:
-        file = record / path
-        if file.stat().st_size != event["jpeg_bytes"] or sha256(file) != event["sha256"]:
-            raise ValueError(f"原片长度或摘要不符 {name} {seq}")
+        if _verify_original(record, event, originals) is not None:
+            stats["verified_from_archive"] = stats.get("verified_from_archive", 0) + 1
         stats["verified_originals"] += 1
     stats["ok"] += 1
 
 
-def _replay(record, source, rig, motion, world, metadata, origin, volumes, index):
+def _replay(record, source, rig, motion, world, metadata, origin, volumes, index, originals):
     """Recompute drive dynamics once and compare the actual exposures against that state."""
     specs = rig.cameras
     external = set(rig.snapshot.get("scene_parents", []))
@@ -359,7 +382,7 @@ def _replay(record, source, rig, motion, world, metadata, origin, volumes, index
             name = event["camera_id"]
             if name not in specs:
                 raise ValueError(f"不在本航次的相机 {name}")
-            _validate(event, specs[name], clock, header, poses, record, stats[name])
+            _validate(event, specs[name], clock, header, poses, record, stats[name], originals)
             row = {k: event[k] for k in INDEX if k in event}
             if event["status"] != "ok" or event.get("retention") == "events":
                 row.pop("path", None)
@@ -382,9 +405,16 @@ def _transitions(record, scene):
             for crossing in scene["inspection_plan"]["transitions"]]
 
 
-def export(record, output, *, max_bin_bytes=DEFAULT_BIN):
-    """Publish an observer replay only after verifying the entire recording and its sources."""
+def export(record, output, *, max_bin_bytes=DEFAULT_BIN, originals=None):
+    """Verify the full recording before publishing. Missing originals require an in-memory
+    VerifiedOriginals from inspection_media.originals.verify_volumes for this recording.
+    """
     record, output = Path(record), Path(output)
+    if originals is not None:
+        from ..inspection_media.originals import VerifiedOriginals
+
+        if type(originals) is not VerifiedOriginals or record.absolute() != originals.record:
+            raise ValueError("需要本航次实测的 VerifiedOriginals 和无别名的记录路径")
     if output.exists() or not ORGAN.itemsize <= max_bin_bytes <= MAX_BIN:
         raise ValueError("请使用新目录，分卷上限为 20 至 2147483647 字节")
     manifest = json.loads((record / "manifest.json").read_text())
@@ -426,7 +456,7 @@ def export(record, output, *, max_bin_bytes=DEFAULT_BIN):
               (directory / "frames.jsonl").open("x", encoding="utf-8") as index):
             volumes = _Volumes(directory, stack, max_bin_bytes)
             source = _source(truths, drives, joints, events, origin)
-            report = _replay(record, source, rig, motion, world, meta, origin, volumes, index)
+            report = _replay(record, source, rig, motion, world, meta, origin, volumes, index, originals)
         for name, stats in report["cameras"].items():
             measured = capture["cameras"][name]
             if stats["ok"] + stats["dropped"] != measured["expected"] or stats["ok"] != measured["delivered"]:
