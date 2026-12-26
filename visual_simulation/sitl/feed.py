@@ -141,6 +141,7 @@ class Feed:
                 self.finished.set()
 
     def _physics(self):
+        """Advance from every native tick and account for delays before camera admission."""
         if self.rig:
             self.channel.setsockopt(socket.SOL_SOCKET, socket.SO_RCVTIMEO, struct.pack("@ll", 0, FDM_TIMEOUT_US))
         else:
@@ -148,6 +149,9 @@ class Feed:
         # 400 Hz receipts carry their own publish timestamps. One poll per
         # sample suffices on the rig path. Keep the planner's timing unchanged.
         coalesce = self.rig and not self.cfg["native_planner"]
+        # Accumulate only time spent receiving an already available packet.
+        # Waiting for the next real FDM tick is not scheduling latency.
+        read_ns = submit_ns = 0
         previous = -1
         valid = True
         pending = []
@@ -170,10 +174,16 @@ class Feed:
                         continue
                     self.delay_until = 0.0
                     self.rec.event("delivery_resumed", "重新交付新 raw，积压样本已丢弃", stamp_ns=stamp)
+                if coalesce:
+                    begin = time.monotonic_ns()
                 self.odom.submit(stamp, observation, exposure_pose)
+                if coalesce:
+                    submit_ns += time.monotonic_ns() - begin
             if not coalesce:
                 self._receipts()
             try:
+                if coalesce:
+                    begin = time.monotonic_ns()
                 data = self.channel.recv(4096)
             except (TimeoutError, BlockingIOError):
                 if coalesce:
@@ -181,6 +191,8 @@ class Feed:
                 continue
             receipt, monotonic_ns, seq = HEADER.unpack_from(data)
             dequeued = time.time_ns()
+            if coalesce:
+                read_ns += max(0, time.monotonic_ns() - max(begin, monotonic_ns))
             packet = json.loads(data[HEADER.size :])
             self.gaps += max(0, seq - previous - 1)
             previous = seq
@@ -188,8 +200,17 @@ class Feed:
             stamp = self.clock.observe(source, receipt)
             if stamp is None or seq % DECIMATION:
                 continue
+            timing = {}
             if coalesce:
+                begin = time.monotonic_ns()
                 self._receipts()
+                timing = {
+                    "tap_read_ns": read_ns,
+                    "odin_submit_ns": submit_ns,
+                    "odin_receipts_ns": time.monotonic_ns() - begin,
+                    "fdm_cpu_ns": time.thread_time_ns(),
+                }
+                read_ns = submit_ns = 0
             pose, velocity, gyro = from_sitl(packet, (0.0, 0.0, ground))
             t = self.rec.seconds(stamp)
             self.rec.append(
@@ -207,6 +228,7 @@ class Feed:
                 gyro=gyro,
                 quaternion_frd=packet["quaternion"],
                 speed=self.clock.speed,
+                **timing,
             )
             self.last = (source, pose, receipt)
             # Plants and all rig joints integrate the same causal history, even with no crop.

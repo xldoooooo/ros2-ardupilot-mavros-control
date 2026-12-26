@@ -549,6 +549,10 @@ def run(spec):
 
     # Validate again at the process boundary, including defaults of optional sensors.
     spec["experiment"] = load_experiment(spec["experiment"])
+    if spec["experiment"]["camera_rig"]:
+        # The default 5 ms interpreter slice spans six 1200 Hz FDM ticks.
+        # Confine shorter slices to this private, multithreaded sensor worker.
+        sys.setswitchinterval(min(sys.getswitchinterval(), 1 / 1200))
     rec = Recorder(**spec)
     if rec.manifest["experiment"]["fault"] in ("late_result", "delay_raw"):
         os.environ["VISUAL_SIM_RELEASE_DELAY"] = (

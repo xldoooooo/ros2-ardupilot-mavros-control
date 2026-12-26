@@ -487,6 +487,8 @@ def test_native_clock_keeps_odin_while_required_reply_blocks_and_fails(monkeypat
     truth = Recording(tmp_path).streams["truth"]
     assert len(truth) == len(odom)
     assert all(sample["dequeued_ns"] >= sample["arrival_ns"] for sample in truth)
+    assert all(sample[k] >= 0 for sample in truth for k in ("tap_read_ns", "odin_submit_ns", "odin_receipts_ns"))
+    assert truth[-1]["fdm_cpu_ns"] >= truth[0]["fdm_cpu_ns"] > 0
 
 
 def test_slow_jpeg_commit_does_not_stop_navigation_or_other_cameras(monkeypatch, tmp_path):
