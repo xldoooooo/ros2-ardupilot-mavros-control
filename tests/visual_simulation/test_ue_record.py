@@ -167,13 +167,24 @@ def test_distinguish_unretained_originals_from_drops(tmp_path, flight):
     assert sum("path" in json.loads(line) for line in rows.splitlines()) == 4
 
 
-def test_joint_source_clock_must_match_corresponding_truth(tmp_path, flight):
+def test_joint_source_clock_must_match_corresponding_truth(tmp_path, flight, monkeypatch):
     path = flight / "timeline.jsonl"
     rows = [json.loads(line) for line in path.read_text().splitlines()]
     rows[-1]["source_s"] = 1.032  # Previous drive, 2 ms before the actual exposure.
     _write(path, rows)
+    # Keep the readers alive. On Windows a suspended SQLite cursor locks the
+    # temporary index, replacing the original clock error with WinError 32.
+    readers = []
+    for reader in (record.iter_streams, record._sort_exposures):
+        def track(*args, reader=reader):
+            readers.append(reader(*args))
+            return readers[-1]
+
+        monkeypatch.setattr(record, reader.__name__, track)
     with pytest.raises(ValueError, match="云台源帧"):
         record.export(flight, tmp_path / "out")
+    assert readers and all(reader.gi_frame is None for reader in readers)
+    assert list(tmp_path.iterdir()) == [flight]
 
 
 def test_frame_budget_split_starts_with_a_self_contained_snapshot(tmp_path, flight, monkeypatch):

@@ -212,17 +212,17 @@ def _sort_exposures(db, record):
                 except sqlite3.IntegrityError as exc:
                     raise ValueError(f"曝光重复 {row['camera_id']} {row['seq']}") from exc
                 offset += len(line)
-        for offset, in db.execute("SELECT offset FROM exposures ORDER BY frame,ns,camera"):
-            lines.seek(offset)
-            yield json.loads(lines.readline())
+        with closing(db.execute("SELECT offset FROM exposures ORDER BY frame,ns,camera")) as offsets:
+            for offset, in offsets:
+                lines.seek(offset)
+                yield json.loads(lines.readline())
 
 
-def _source(record, events, origin):
+def _source(truths, drives, joints, events, origin):
     """Join the asynchronous rig log back to its FDM sample, including off-tick exposures."""
-    drives, joints = iter_streams(record, "drive"), iter_streams(record, "rig")
     drive, joint, event = next(drives, None), next(joints, None), next(events, None)
     last = None
-    for truth in iter_streams(record, "truth"):
+    for truth in truths:
         frame, t = truth["seq"], truth["t"]
         if last and (frame <= last["seq"] or t <= last["t"] or truth["source_s"] <= last["source_s"]):
             raise ValueError(f"源时间重复或倒退 {frame}")
@@ -319,7 +319,7 @@ def _validate(event, spec, clock, header, poses, record, stats):
     stats["ok"] += 1
 
 
-def _replay(record, events, rig, motion, world, metadata, origin, volumes, index):
+def _replay(record, source, rig, motion, world, metadata, origin, volumes, index):
     """Recompute drive dynamics once and compare the actual exposures against that state."""
     specs = rig.cameras
     external = set(rig.snapshot.get("scene_parents", []))
@@ -329,7 +329,7 @@ def _replay(record, events, rig, motion, world, metadata, origin, volumes, index
     drives = samples = 0
     peak = 0.
     gimbals, joint_source = {}, None
-    for truth, tick, sample, captures in _source(record, events, origin):
+    for truth, tick, sample, captures in source:
         t, source_s = truth["t"], truth["source_s"]
         poses, parents = {}, {}
         for box in boxes_at(boxes, t):
@@ -415,10 +415,18 @@ def export(record, output, *, max_bin_bytes=DEFAULT_BIN):
     with TemporaryDirectory(dir=output.parent) as tmp:
         directory = Path(tmp) / "data"
         directory.mkdir()
-        with (closing(sqlite3.connect(Path(tmp) / "index.db")) as db, ExitStack() as stack,
+        # A validation traceback can retain suspended readers. Close the exposure
+        # cursor before the database, or Windows cannot remove the temporary index.
+        with (closing(sqlite3.connect(Path(tmp) / "index.db")) as db,
+              closing(_sort_exposures(db, record)) as events,
+              closing(iter_streams(record, "truth")) as truths,
+              closing(iter_streams(record, "drive")) as drives,
+              closing(iter_streams(record, "rig")) as joints,
+              ExitStack() as stack,
               (directory / "frames.jsonl").open("x", encoding="utf-8") as index):
             volumes = _Volumes(directory, stack, max_bin_bytes)
-            report = _replay(record, _sort_exposures(db, record), rig, motion, world, meta, origin, volumes, index)
+            source = _source(truths, drives, joints, events, origin)
+            report = _replay(record, source, rig, motion, world, meta, origin, volumes, index)
         for name, stats in report["cameras"].items():
             measured = capture["cameras"][name]
             if stats["ok"] + stats["dropped"] != measured["expected"] or stats["ok"] != measured["delivered"]:
