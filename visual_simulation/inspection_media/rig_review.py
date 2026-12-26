@@ -11,6 +11,7 @@ import cv2
 from ..camera_rig import ExposureClock, cameras
 from ..recording import sha256
 from .gimbal import PlateReader
+from .originals import check_record, verify_original
 from .rig_video import frame_path
 from .storage import _decode_video, _verify_rejected_photo, _verify_rejected_video
 
@@ -29,7 +30,7 @@ def _asset(root, filename, digest=None):
     return path
 
 
-def _frames(record, name, camera, path, summary, clock, selected, samples, session, transient):
+def _frames(record, name, camera, path, summary, clock, selected, samples, session, transient, originals):
     """Read in source order. Keep one small FDM reference per shared exposure."""
     pts = []
     base = first = last = None
@@ -54,8 +55,8 @@ def _frames(record, name, camera, path, summary, clock, selected, samples, sessi
                          f"{name} 不能省略原片")
                 transient[name, seq] = row["sha256"]
             if row.get("retention") != "events" or (name, seq) in selected:
-                raw = _asset(record, source, row["sha256"])
-                _require(raw.stat().st_size == row["jpeg_bytes"], f"{name} JPEG 长度不符 {seq}")
+                # Checkpoint originals must remain accessible in the local record.
+                verify_original(record, row, None if (name, seq) in selected else originals)
             stamp = row["sample_ns"]
             ref = {key: row[key] for key in ("sample_ns", "frame", "source_s", "t")}
             if "fdm_arrival_ns" in row:
@@ -98,8 +99,9 @@ def _stress_hashes(record, transient, session, rig_hash):
     _require(not transient, "压力复测缺少对应曝光记录")
 
 
-def tracks(record, root, manifest, summary, route):
+def tracks(record, root, manifest, summary, route, *, originals=None):
     """Verify the full rig before checking the one legacy projection of each event."""
+    check_record(record, originals)
     cfg = manifest["experiment"]
     retention = cfg.get("rig_retention", "full")
     _require(retention == summary.get("rig_retention", "full") and retention in ("full", "events"),
@@ -161,7 +163,8 @@ def tracks(record, root, manifest, summary, route):
                              and item["sha256"] == item["processed_sha256"], f"{name} 抓拍尺寸或摘要异常")
             index = _asset(root, data["frames_path"])
             _require(index == directory / "frames.jsonl", f"{name} 录像索引错路")
-            pts, session = _frames(record, name, camera, index, summary, clock, selected, samples, session, transient)
+            pts, session = _frames(record, name, camera, index, summary, clock, selected, samples,
+                                   session, transient, originals)
             _require(len(pts) == data["written"] == data["expected"] - data["missing"], f"{name} 帧数不符")
             if required:
                 _require(data["expected"] == data["received"] == data["posted"] == len(pts) > 0

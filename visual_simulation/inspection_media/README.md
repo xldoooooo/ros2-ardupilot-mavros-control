@@ -68,7 +68,18 @@ archive=/data/archives/b-images-example-001.tar
 
 `verify` 只读。两种操作都会校验整份记录的本地索引和曝光日志，再核验指定包的全部字节、交接说明、索引副本和逐张原片的 SHA-256。只接收清单登记的普通文件，拒绝越界路径、重复项、链接及额外内容。工具仅访问本机文件，无网络传输。
 
-`restore` 默认恢复此包全部缺片。仅给 `--camera` 选择该相机，单独给 `--seq` 选择包内各相机的同号曝光。序号从零起算，上例恢复到记录目录的 `rig_frames/gimbal_left/0000043.jpeg`，下视则写入 `frames/`。所有选中路径在创建文件前先核对，已存在的同内容文件跳过，同名异内容保留并报错。输出汇总的 `verified` 是整包原片数，`selected`、`restored` 和 `skipped` 分别计入选、补回与跳过的张数。完整原片复核前应依次恢复所有分包。
+`restore` 默认恢复此包全部缺片。仅给 `--camera` 选择该相机，单独给 `--seq` 选择包内各相机的同号曝光。序号从零起算，上例恢复到记录目录的 `rig_frames/gimbal_left/0000043.jpeg`，下视则写入 `frames/`。所有选中路径在创建文件前先核对，已存在的同内容文件跳过，同名异内容保留并报错。输出汇总的 `verified` 是整包原片数，`selected`、`restored` 和 `skipped` 分别计入选、补回与跳过的张数。恢复后可照常使用本机原片。
+
+如果存储空间紧张，可以直接传原名 TAR 所在的文件夹。验证器逐卷读取清单内全部数据，在本次进程内复用校验结果。现场仍需保留抓拍原件及相应曝光的本地 JPEG。只有文件缺失时才查分卷，损坏的本地文件或路径别名会报错。回放摘要的 `verified_from_archive` 单列从分卷核对的原片数，已计入 `verified_originals`。
+
+```bash
+.venv/bin/python -m visual_simulation.inspection_media "$record" --original-volumes /data/archives
+.venv/bin/python -m visual_simulation.ue.record "$record" --output /data/new-replay --original-volumes /data/archives
+```
+
+若各卷位于不同介质，Python 接口 `originals.verify_volumes(record, volumes)` 接受按清单顺序依次提供本地路径的迭代器。取下一卷前已经关闭上一卷。完成后把返回对象作为 `originals=` 传给 `inspection_media.__main__.verify` 和 `ue.record.export`。单独的清单、先前的校验收据均不能替代这一步。
+
+允许在曝光日志仍在增长时把已封存的原片交接为分卷。此时每卷描述与卷内 `handoff.json` 同时写 `exposures_prefix_bytes` 和 `exposures_prefix_sha256`，绑定截至完整换行的日志前缀。每条分卷曝光都须在前缀内。结算后的总清单始终绑定完整日志的 `exposures_sha256`。
 
 若原包已由 Ubuntu 存放在 HZ 的 `F:\UE\Exchange\Task9\from-ubuntu`，可在获准使用双机直连网线时先运行[单文件交换工具](../ue/exchange.py)。用可信本地记录的清单读取已知 SHA-256，再按同名文件回取。此步骤需要通过[有线连接和主机预检](../ue/README.md)。`record` 沿用上面的本机记录目录。
 
@@ -88,7 +99,7 @@ archive="visual_simulation/local/ue-exchange/from-ubuntu/$name"
     .venv/bin/python -m visual_simulation.inspection_media.originals verify "$record" "$archive"
 ```
 
-`--own-archive` 仅接受一个小写 `b-images-批次-NNN.tar` 文件名和 64 位小写十六进制摘要。HZ 原件须先匹配该摘要，本机临时下载复核通过才会发布。同名同内容直接复用，异内容拒绝覆盖。普通 `pull` 继续只从 `from-hz` 取件。下载后仍需按上面的 `restore` 命令将所需原片补回记录目录。
+`--own-archive` 仅接受一个小写 `b-images-批次-NNN.tar` 文件名和 64 位小写十六进制摘要。HZ 原件须先匹配该摘要，本机临时下载复核通过才会发布。同名同内容直接复用，异内容拒绝覆盖。普通 `pull` 继续只从 `from-hz` 取件。下载后可直接核验，或按上面的 `restore` 命令将所需原片补回记录目录。
 
 ### 多路写入积压
 

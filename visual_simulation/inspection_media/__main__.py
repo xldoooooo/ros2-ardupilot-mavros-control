@@ -13,6 +13,7 @@ from ground_station_core.upstream.mapping import parse_command
 
 from ..recording import sha256
 from .gimbal import FPS, HEIGHT, WIDTH
+from .originals import verify_volumes
 from .rounds import REJECTED, aggregate
 from .storage import _verify_rejected_photo, _verify_rejected_video
 
@@ -136,7 +137,7 @@ def _quantiles(values):
     return dict(zip(("median", "p95", "max"), np.percentile(values, [50, 95, 100]).round(3), strict=True))
 
 
-def _verify_round(record, manifest, root, summary, expected, require_search):
+def _verify_round(record, manifest, root, summary, expected, require_search, originals):
     """Rejoin capture callbacks, exposures, media records and on-wire payloads by identity."""
     _require(summary["terminal"] == expected and summary == json.loads((root / "summary.json").read_text()),
              "终态或记录摘要不匹配")
@@ -148,7 +149,7 @@ def _verify_round(record, manifest, root, summary, expected, require_search):
     if rig:
         from .rig_review import receipts, tracks
 
-        frames, evidence = tracks(record, root, manifest, summary, route)
+        frames, evidence = tracks(record, root, manifest, summary, route, originals=originals)
     else:
         frames = [json.loads(line) for line in (root / "gimbal.jsonl").read_text().splitlines()]
         _require(len(frames) == summary["frames"], "曝光数量不符")
@@ -293,15 +294,16 @@ def _verify_round(record, manifest, root, summary, expected, require_search):
             "search": [e["phase"] for e in phases], **timing}
 
 
-def verify(record, expected="08", *, require_search=False):
+def verify(record, expected="08", *, require_search=False, originals=None):
     """Verify one old-style flight or all resident sorties, with independent identities."""
     root = record / "media"
     manifest = json.loads((record / "manifest.json").read_text())
     summary = manifest["inspection"]
     _require(expected in {"08", "0D"} and summary["terminal"] == expected, "巡检终态不符")
+    _require(originals is None or summary.get("rig_hash"), "原片分卷只能用于多相机记录")
     plan = manifest["experiment"].get("inspection_rounds", [])
     if not plan:
-        result = _verify_round(record, manifest, root, summary, expected, require_search)
+        result = _verify_round(record, manifest, root, summary, expected, require_search, originals)
         result["command_ids"] = [result["command_id"]]
         return _visible(result)
     rows = manifest["inspections"]
@@ -326,7 +328,7 @@ def verify(record, expected="08", *, require_search=False):
                      and all(row["endpoint"][k] == previous["endpoint"][k] for k in ("pid", "client", "port")),
                      "飞控或定位会话变化，票据或时间串轮")
         terminal = "0D" if row["scenario"] in REJECTED else "08"
-        checked = _verify_round(record, manifest, path, row, terminal, require_search)
+        checked = _verify_round(record, manifest, path, row, terminal, require_search, originals)
         _require(checked["last_status"]["on_ground"] is True, "多轮任务缺少落地证据")
         checks.append(checked)
     ids = [r[k] for r in checks for k in ("stage_id", "command_id")]
@@ -341,8 +343,12 @@ def main():
     parser.add_argument("records", type=Path, nargs="+")
     parser.add_argument("--expected", choices=["08", "0D"], default="08")
     parser.add_argument("--require-search", action="store_true", help="复核共享下视、搜索移动与重拍")
+    parser.add_argument("--original-volumes", type=Path, help="按清单逐字节复核本地原片 TAR 分卷，可免解包")
     args = parser.parse_args()
-    results = [verify(path, args.expected, require_search=args.require_search) for path in args.records]
+    results = []
+    for path in args.records:
+        originals = verify_volumes(path, args.original_volumes) if args.original_volumes else None
+        results.append(verify(path, args.expected, require_search=args.require_search, originals=originals))
     ids = [identity for row in results for identity in row["command_ids"]]
     _require(len(set(ids)) == len(ids), "不同轮次复用同一个 03 UUID")
     print(json.dumps(results, ensure_ascii=False, indent=2))

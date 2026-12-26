@@ -8,7 +8,6 @@ import argparse
 import hashlib
 import json
 import math
-import os
 import sqlite3
 from contextlib import ExitStack, closing
 from pathlib import Path
@@ -20,6 +19,7 @@ from ..camera_rig import CameraRig, ExposureClock
 from ..factory import checked_asset, signature
 from ..factory.rig import Motion, Rig
 from ..geometry import boxes_at
+from ..inspection_media.originals import check_record, verify_original, verify_volumes
 from ..layout import layout_digests
 from ..recording import iter_streams, sha256, write_json
 from .bridge import MAX_HEADER, MAX_ORGANS, ORGAN, SITES, state_parts
@@ -288,29 +288,6 @@ class _Volumes:
         return {"volume": volume["stem"], "observer_frame": local, "global_frame": self.total - 1}
 
 
-def _verify_original(record, event, originals):
-    """Return the verified volume for a missing JPEG. Local bytes always take precedence."""
-    name, size, digest = event["path"], event["jpeg_bytes"], event["sha256"]
-    path = record / name
-    if originals is None:
-        valid = path.stat().st_size == size and sha256(path) == digest
-    else:
-        from ..inspection_media.originals import _read
-
-        # Open each component without following links. Only a missing entry
-        # permits an archive lookup, never a read, size or digest failure.
-        try:
-            stream = _read(path)
-        except FileNotFoundError:
-            return originals.require(record, name, event["camera_id"], event["seq"], digest, size)
-        with stream:
-            valid = (os.fstat(stream.fileno()).st_size == size
-                     and hashlib.file_digest(stream, "sha256").hexdigest() == digest)
-    if not valid:
-        raise ValueError(f"原片长度或摘要不符 {name}")
-    return None
-
-
 def _validate(event, spec, clock, header, poses, record, stats, originals):
     """Check true sample time, optical transform, physics, and the original JPEG if retained."""
     name, seq = event["camera_id"], event["seq"]
@@ -336,7 +313,7 @@ def _validate(event, spec, clock, header, poses, record, stats, originals):
     if event.get("retention") == "events":
         stats["events_only"] += 1
     else:
-        if _verify_original(record, event, originals) is not None:
+        if verify_original(record, event, originals) is not None:
             stats["verified_from_archive"] = stats.get("verified_from_archive", 0) + 1
         stats["verified_originals"] += 1
     stats["ok"] += 1
@@ -410,11 +387,7 @@ def export(record, output, *, max_bin_bytes=DEFAULT_BIN, originals=None):
     VerifiedOriginals from inspection_media.originals.verify_volumes for this recording.
     """
     record, output = Path(record), Path(output)
-    if originals is not None:
-        from ..inspection_media.originals import VerifiedOriginals
-
-        if type(originals) is not VerifiedOriginals or record.absolute() != originals.record:
-            raise ValueError("需要本航次实测的 VerifiedOriginals 和无别名的记录路径")
+    check_record(record, originals)
     if output.exists() or not ORGAN.itemsize <= max_bin_bytes <= MAX_BIN:
         raise ValueError("请使用新目录，分卷上限为 20 至 2147483647 字节")
     manifest = json.loads((record / "manifest.json").read_text())
@@ -478,9 +451,11 @@ def main():
     parser.add_argument("record", type=Path, help="已结束的多廊 SITL 航次目录")
     parser.add_argument("--output", type=Path, required=True, help="新的观察回放目录")
     parser.add_argument("--max-bin-bytes", type=int, default=DEFAULT_BIN, help="每卷稀疏表字节上限")
+    parser.add_argument("--original-volumes", type=Path, help="按清单逐字节复核本地原片 TAR 分卷，可免解包")
     args = parser.parse_args()
     try:
-        report = export(args.record, args.output, max_bin_bytes=args.max_bin_bytes)
+        originals = verify_volumes(args.record, args.original_volumes) if args.original_volumes else None
+        report = export(args.record, args.output, max_bin_bytes=args.max_bin_bytes, originals=originals)
     except (OSError, TypeError, KeyError, RuntimeError, ValueError, sqlite3.Error) as exc:
         parser.error(f"航次导出失败 {exc}")
     print(json.dumps(report, ensure_ascii=False))

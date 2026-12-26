@@ -178,6 +178,32 @@ def test_verify_volumes_requires_exact_catalog_order(package, order):
         verify_volumes(record, (volumes[i] for i in order))
 
 
+def test_movie_source_uses_verified_directory_only_for_non_event_frames(package):
+    from visual_simulation.camera_rig import ExposureClock, cameras
+    from visual_simulation.inspection_media.rig_review import _frames
+
+    record, first, _, members, _ = package
+    _second_volume(package, seal_second=True)
+    proof = verify_volumes(record, first.parent)
+    path, data = members[2]
+    clock = ExposureClock(cameras("04"))
+    camera = {**cameras("04")["down"], "width": 8, "height": 8}
+    row = dict(path=path, camera_id="down", seq=0, width=8, height=8, sha256=_sha(data),
+               jpeg_bytes=len(data), rig_hash=proof.catalog.rig_hash, session_id="local-test",
+               pts_ms=0, exposure_ns=0, frame=4, sample_ns=9, t=0, source_s=0., source_ns=0, sample_delta_ns=0)
+    index = record / "movie.jsonl"
+    index.write_bytes(_encode(row))
+    summary = dict(rig_hash=row["rig_hash"], per_camera={"down": dict(missing=0, first_seq=0, last_seq=0)})
+    args = record, "down", camera, index, summary, clock
+    assert _frames(*args, {}, {}, None, None, proof) == ([0], "local-test")
+    with pytest.raises(FileNotFoundError):
+        _frames(*args, {("down", 0): row}, {}, None, None, proof)
+    (record / path).parent.mkdir()
+    (record / path).write_bytes(bytes(len(data)))
+    with pytest.raises(ValueError, match="摘要"):
+        _frames(*args, {}, {}, None, None, proof)
+
+
 def test_verified_originals_bind_every_argument_and_never_read_cached_results(package):
     record, first, _, members, _ = package
     verified = verify_volumes(record, [first])

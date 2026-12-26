@@ -282,6 +282,9 @@ class VerifiedOriginals:
         catalog = load_archive(record)
         root = Path(record).resolve()
         sizes = {}
+        if isinstance(volumes, (str, Path)):
+            folder = Path(volumes)
+            volumes = (folder / part["name"] for part in catalog.archives)
         for part, volume in zip(catalog.archives, volumes, strict=True):
             path = Path(volume)
             _require(path.name == part["name"], f"分卷名称或顺序不符，预期 {part['name']}")
@@ -309,8 +312,33 @@ class VerifiedOriginals:
 
 
 def verify_volumes(record, volumes) -> VerifiedOriginals:
-    """Verify local volumes in catalog order without restoring or caching any files."""
+    """Verify a directory or an ordered iterable of volumes without restoring any files."""
     return VerifiedOriginals(record, volumes)
+
+
+def check_record(record, originals):
+    """Reject a catalog, another session or an alias passed in place of verified bytes."""
+    if originals is not None and (type(originals) is not VerifiedOriginals
+                                  or Path(record).absolute() != originals.record):
+        raise ValueError("需要本航次实测的 VerifiedOriginals 和无别名的记录路径")
+
+
+def verify_original(record, row, originals=None):
+    """Check the local source first. Only a missing entry permits a verified volume lookup."""
+    name, size, digest = row["path"], row["jpeg_bytes"], row["sha256"]
+    path = Path(name)
+    _require(not path.is_absolute() and ".." not in path.parts, f"原片路径异常 {name}")
+    try:
+        stream = _read(record / path)
+    except FileNotFoundError:
+        if originals is None:
+            raise
+        check_record(record, originals)
+        return originals.require(record, name, row["camera_id"], row["seq"], digest, size)
+    with stream:
+        _require(os.fstat(stream.fileno()).st_size == size
+                 and hashlib.file_digest(stream, "sha256").hexdigest() == digest, f"原片长度或摘要不符 {name}")
+    return None
 
 
 def _restore(record, stream, selected, offsets):
