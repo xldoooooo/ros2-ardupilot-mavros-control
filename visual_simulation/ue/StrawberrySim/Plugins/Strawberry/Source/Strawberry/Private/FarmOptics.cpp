@@ -8,6 +8,7 @@
 #include "Components/SceneCaptureComponent2D.h"
 #include "Engine/TextureRenderTarget2D.h"
 #include "Engine/World.h"
+#include "HAL/FileManager.h"
 #include "ImageUtils.h"
 #include "Components/StaticMeshComponent.h"
 #include "RHIGPUReadback.h"
@@ -33,9 +34,58 @@ struct FReadout
     TFuture<bool> Worker;
 };
 
+// Only Pump on the game thread appends completed jobs. Each file has at
+// most one writer. A delayed disk operation never stalls a live exposure.
+bool FOptics::FDeliveryLog::Flush(const FString& Directory, const TCHAR* Name, bool Final)
+{
+    if (Writing.IsValid())
+    {
+        if (!Final && !Writing.IsReady()) return true;
+        Failed = !Writing.Consume();
+    }
+    if (Failed) return false;
+    if (!Final && Rows.Len() < 256 * 1024) return true;
+    if (!Staged && Rows.IsEmpty()) return true;
+
+    const FString Path = Directory / Name;
+    const FString Temp = Path + TEXT(".partial");
+    if (!Rows.IsEmpty())
+    {
+        auto Write = [Chunk = MoveTemp(Rows), Temp, Append = Staged]()
+        {
+            if (FFileHelper::SaveStringToFile(Chunk, *Temp, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM,
+                                            &IFileManager::Get(), Append ? FILEWRITE_Append : FILEWRITE_None))
+                return true;
+            UE_LOG(LogFarm, Error, TEXT("Cannot write delivery log %s"), *Temp);
+            return false;
+        };
+        Staged = true;
+        if (!Final)
+        {
+            Writing = Async(EAsyncExecution::ThreadPool, MoveTemp(Write));
+            return true;
+        }
+        if (!Write()) return false;
+    }
+    if (Final && !IFileManager::Get().Move(*Path, *Temp))
+    {
+        UE_LOG(LogFarm, Error, TEXT("Cannot publish delivery log %s"), *Path);
+        return false;
+    }
+    return true;
+}
+
+bool FOptics::FlushLogs(bool Final)
+{
+    // Drain both writers on shutdown, even if one file has failed.
+    const bool Delivered = Results.Flush(Folder, Lenses.IsEmpty() ? TEXT("observer.csv") : TEXT("delivery.csv"), Final);
+    const bool Captured = CaptureResults.Flush(Folder, TEXT("captures.csv"), Final);
+    return Delivered && Captured;
+}
+
 FOptics::FOptics(AFarmMode* Game, const FString& Output) : Owner(Game), Folder(Output)
 {
-    Results = TEXT("sensor,frame,t,request_s,readback_ms,encode_ms,deliver_ms,done_s\n");
+    Results.Rows = TEXT("sensor,frame,t,request_s,readback_ms,encode_ms,deliver_ms,done_s\n");
     // A temporal observer must not silently change the native research stream.
     const TCHAR* Cmd = FarmArguments();
     Temporal = FParse::Param(Cmd, TEXT("SensorTemporal")) ||
@@ -334,15 +384,15 @@ bool FOptics::Pump()
                 Job->Worker.Wait();
             }
             if (!Job->Worker.Get()) return false;
-            Results += FString::Printf(TEXT("%s,%d,%.9f,%.9f,%.5f,%.5f,%.5f,%.9f\n"),
+            Results.Rows += FString::Printf(TEXT("%s,%d,%.9f,%.9f,%.5f,%.5f,%.5f,%.9f\n"),
                 *Job->Sensor, Job->Frame, Job->Source, Job->Start, 1000 * (Job->Copy - Job->Start),
                 1000 * (Job->Encoded - Job->Copy), 1000 * (Job->Done - Job->Encoded), Job->Done);
             if (Job->Capture)
             {
                 const FFarmCapture& C = Job->Capture.GetValue();
-                if (CaptureResults.IsEmpty())
-                    CaptureResults = TEXT("session_id,rig_hash,camera_id,seq,frame,exposure_ns,width,height,mode,queue,bytes,request_s,readback_s,encoded_s,done_s,x_cm,y_cm,z_cm,qx,qy,qz,qw\n");
-                CaptureResults += FString::Printf(
+                if (!CaptureResults.Staged && CaptureResults.Rows.IsEmpty())
+                    CaptureResults.Rows = TEXT("session_id,rig_hash,camera_id,seq,frame,exposure_ns,width,height,mode,queue,bytes,request_s,readback_s,encoded_s,done_s,x_cm,y_cm,z_cm,qx,qy,qz,qw\n");
+                CaptureResults.Rows += FString::Printf(
                     TEXT("%s,%s,%s,%lld,%d,%lld,%d,%d,%s,%d,%lld,%.9f,%.9f,%.9f,%.9f,%.7f,%.7f,%.7f,%.10f,%.10f,%.10f,%.10f\n"),
                     *C.SessionId, *C.RigHash, *C.Camera.Id, C.Seq, C.Frame, C.ExposureNs, C.Camera.Width,
                     C.Camera.Height, *C.Camera.OutputMode, Job->Depth, Job->ByteCount, Job->Start,
@@ -411,16 +461,13 @@ bool FOptics::Pump()
             Job->Mapped.Store(true);
         });
     }
-    return true;
+    return FlushLogs(false);
 }
 
 void FOptics::Finish()
 {
     const bool Main = Lenses.IsEmpty();
-    const auto* Name = Main ? TEXT("observer.csv") : TEXT("delivery.csv");
-    FFileHelper::SaveStringToFile(Results, *(Folder / Name), FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM);
-    if (!CaptureResults.IsEmpty())
-        FFileHelper::SaveStringToFile(CaptureResults, *(Folder / TEXT("captures.csv")), FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM);
+    if (!FlushLogs(true)) UE_LOG(LogFarm, Error, TEXT("Incomplete delivery logs in %s"), *Folder);
     UE_LOG(LogFarm, Display, TEXT("%s readback drops=%d pending=%d"), Main ? TEXT("Observer") : TEXT("Sensor"),
            Dropped, Jobs.Num());
     Release();

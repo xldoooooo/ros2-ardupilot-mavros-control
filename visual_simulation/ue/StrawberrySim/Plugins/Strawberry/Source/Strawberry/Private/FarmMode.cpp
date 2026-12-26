@@ -165,6 +165,8 @@ void AFarmMode::InitializeScene()
             Set(TEXT("r.MegaLights.ScreenTraces"), 0);
         if (bShowcase)
         {
+            // The shutter integrates a diffuse resin blade. Specular alone goes dark while spinning.
+            if (!bResearch) Set(TEXT("r.MegaLights.FrontLayerTranslucency.SpecularOnly"), 0);
             // Newly revealed leaves and walls have no valid temporal lighting history.
             int32 Samples = 12;
             FParse::Value(Cmd, TEXT("LightFilter="), Samples);

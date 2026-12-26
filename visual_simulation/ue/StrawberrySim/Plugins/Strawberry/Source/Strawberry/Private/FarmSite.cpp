@@ -370,6 +370,24 @@ bool FFarmSite::Build(AFarmMode& Owner, FString& Error)
     Leaves->SetScalarParameterValue(TEXT("LeafSpecular"), Specular);
     Leaves->SetScalarParameterValue(TEXT("LeafCool"), Cool);
     Leaves->SetScalarParameterValue(TEXT("Centered"), 1);
+    // The site shares one leaf MID. Leave it unchanged for mixed-crop layouts.
+    if (Map.Farm == TEXT("fuyang") && Map.Species == TEXT("strawberry") &&
+        FParse::Param(FarmArguments(), TEXT("Explore")) && !FParse::Param(FarmArguments(), TEXT("Research")) &&
+        !Map.Racks.ContainsByPredicate([](const FFarmMapRack& Rack)
+        {
+            return !Rack.Species.IsEmpty() && Rack.Species != TEXT("strawberry");
+        }))
+    {
+        float Palette = 1.f;
+        FParse::Value(FarmArguments(), TEXT("LeafPalette="), Palette);
+        Palette = FMath::Clamp(Palette,0.f,1.f);
+        Leaves->SetScalarParameterValue(TEXT("LeafPalette"), Palette);
+        // Narrow the pale blade's excess transmission without changing reflection.
+        float Pale = .88f;
+        FParse::Value(FarmArguments(), TEXT("LeafPaleScatter="), Pale);
+        Leaves->SetScalarParameterValue(TEXT("LeafPaleScatter"),
+                                       FMath::Lerp(1.f, FMath::Clamp(Pale,.8f,1.f), Palette));
+    }
     if (bRecorded && IsRayTracingEnabled() && FParse::Param(FarmArguments(),TEXT("Explore")) &&
         !FParse::Param(FarmArguments(),TEXT("Research")) && !FParse::Param(FarmArguments(),TEXT("NoSiteMotionRT")))
     {

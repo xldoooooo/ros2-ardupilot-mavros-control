@@ -22,7 +22,7 @@ def build(name):
     else:
         material = tools.create_asset("M_" + name, "/Game/Farm", ue.Material, ue.MaterialFactoryNew())
     moving = name in ("Plant", "Berry")
-    material.set_editor_property("two_sided", name not in ("Glass", "Optics"))
+    material.set_editor_property("two_sided", name not in ("Glass", "Optics", "Shutter"))
     material.set_editor_property("tangent_space_normal", name in ("Glass", "Optics", "Shutter"))
     material.set_editor_property("dithered_lod_transition", moving)
     if name == "Plant":
@@ -91,12 +91,19 @@ def build(name):
                    Origin=node("VectorParameter", -1280, 360, parameter_name="StudioOrigin",
                                default_value=ue.LinearColor(0, 0, 0, 1))), "EMISSIVE_COLOR")
     elif name == "Shutter":
-        put(atlas, "BASE_COLOR")
-        put(custom(-800, "return Relief.g;", 1, Relief=relief), "ROUGHNESS")
-        put(custom(-300, (SHADERS / "Shutter.ush").read_text(), 1,
-                   Sector=uv(1, -120), Sweep=scalar("Sweep", 1, 20), HeightM=uv(2, 160),
-                   PointCm=node("WorldPosition", -1300, -680, world_position_shader_offset=offsets.WPT_CAMERA_RELATIVE),
-                   V=node("CameraVectorWS", -1260, -395)), "OPACITY")
+        material.set_editor_property("shading_model", ue.MaterialShadingModel.MSM_DEFAULT_LIT)
+        resin = scalar("Resin", 0, -960)
+        put(custom(-1150, "return lerp(Atlas,float3(.16,.167,.176),P);", Atlas=atlas, P=resin), "BASE_COLOR")
+        put(custom(-920, "return lerp(clamp(Relief.g,.13,.95),.14,P);", 1, Relief=relief, P=resin), "ROUGHNESS")
+        put(custom(-730, "return lerp(.50,.55,P);", 1, P=resin), "SPECULAR")
+        profile = node("TextureObjectParameter", -1740, 680, parameter_name="Profile", texture=default)
+        image = custom(-200, (SHADERS / "Shutter.ush").read_text(), 4,
+                       PointXY=uv(1,-90), PointZR=uv(2,40), Kind=kind, Profile=profile,
+                       Sweep=scalar("Sweep", 1, 180), HalfZ=scalar("HalfZ", 5, 330), Resin=resin,
+                       V=node("CameraVectorWS", -1340, -350), SceneZ=node("SceneDepth", -1320, 500),
+                       PixelZ=node("PixelDepth", -1320, 630))
+        put(custom(100, "return Image.xyz;", Image=image), "NORMAL")
+        put(custom(300, "return Image.w;", 1, Image=image), "OPACITY")
     else:
         coord = uv(0, -515)
         if moving:
@@ -129,16 +136,20 @@ def build(name):
             lever = uv(2, 800)
             pigment = custom(-1200, (SHADERS / "Pigment.ush").read_text(),
                              Albedo=atlas, First=first, Joint=joint, Kind=kind, Coord=coord, Exhibit=exhibit,
-                             Cool=scalar("LeafCool", 0, -1380))
+                             Cool=scalar("LeafCool", 0, -1380),
+                             LeafPalette=scalar("LeafPalette", 0, -1510))
             put(pigment, "BASE_COLOR")
             if name == "Plant":
                 put(custom(-180, """float3 baseline = Albedo * float3(1.1,1.0,.72) * 1.22;
                            float tile = dot(floor(Coord * 8),float2(1,8));
                            float gain = tile >= 48 && tile <= 51 ? Scatter : 1;
+                           if (tile == 50 && (Kind.y == 3 || Kind.y == 13))
+                               gain *= PaleFactor;
                            float3 thin = Pigment * float3(1.36,1.21,.69) * gain;
                            return saturate(lerp(baseline,thin,Exhibit) * Relief.b * (Kind.y == 13 ? 1.13 : 1));""",
                            Albedo=atlas, Relief=relief, Pigment=pigment, Exhibit=exhibit, Coord=coord,
-                           Kind=kind, Scatter=scalar("LeafScatter", 1, -42)), "SUBSURFACE_COLOR")
+                           Kind=kind, Scatter=scalar("LeafScatter", 1, -42),
+                           PaleFactor=scalar("LeafPaleScatter", 1, -188)), "SUBSURFACE_COLOR")
                 put(custom(110, "return Spec * (Kind.y == 13 ? .78 : 1);", 1,
                            Kind=kind, Spec=scalar("LeafSpecular", .25, 110)), "SPECULAR")
             else:
@@ -215,13 +226,17 @@ def build_print():
 
 
 models = ("Farm", "Plant", "Berry", "Glass", "Shutter", "Optics")
-if "-AircraftMaterials" in ue.SystemLibrary.get_command_line():
+if "-ShutterMaterial" in ue.SystemLibrary.get_command_line():
+    models = ("Shutter",)
+elif "-AircraftMaterials" in ue.SystemLibrary.get_command_line():
     models = ("Optics",)
 elif "-FixtureMaterials" in ue.SystemLibrary.get_command_line():
     models = ("Farm",)
+elif "-CropMaterials" in ue.SystemLibrary.get_command_line():
+    models = ("Plant", "Berry")
 elif "-SiteMaterials" in ue.SystemLibrary.get_command_line():
     models = ("Farm", "Plant", "Berry")
-if "Plant" in models:
+if "Plant" in models and "Farm" in models:
     build_print()
 for model in models:
     build(model)

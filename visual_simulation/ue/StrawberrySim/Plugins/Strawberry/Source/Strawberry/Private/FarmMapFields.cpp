@@ -174,8 +174,12 @@ void SFarmMapEditor::BuildFields()
     else if (Page == Panel::Inspection)
     {
         Calibration();
-        Option(TEXT("巡检方向"), M.Direction == TEXT("reverse"), {TEXT("正向"), TEXT("反向")}, C::Navigation,
-               [&M](double V) { M.Direction = V == 0 ? TEXT("forward") : TEXT("reverse"); });
+        const int32 Facing = M.Direction == TEXT("fixed_east") ? 2 : M.Direction == TEXT("reverse") ? 1 : 0;
+        Option(TEXT("巡检方向"), Facing, {TEXT("正向"), TEXT("反向"), TEXT("机头朝东")}, C::Navigation,
+               [&M](double V)
+               {
+                   M.Direction = V == 2 ? TEXT("fixed_east") : V == 1 ? TEXT("reverse") : TEXT("forward");
+               });
         Option(TEXT("校准方式"), M.Calibration == TEXT("continue"), {TEXT("首点"), TEXT("连续")}, C::Navigation,
                [&M](double V) { M.Calibration = V == 0 ? TEXT("first") : TEXT("continue"); });
         for (const auto Kind : {K::Aisle, K::Line, K::Tag, K::Pad, K::Target})

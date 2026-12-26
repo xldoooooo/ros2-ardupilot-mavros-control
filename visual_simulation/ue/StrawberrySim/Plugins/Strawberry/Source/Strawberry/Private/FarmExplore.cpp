@@ -1,5 +1,6 @@
 // Local playback and read-only observation share the same free camera.
 #include "FarmExplore.h"
+#include "FarmFilm.h"
 #include "FarmMode.h"
 #include "FarmProfile.h"
 #include "FarmSite.h"
@@ -101,16 +102,38 @@ void FFarmExplore::Open()
         if (Index != INDEX_NONE) Selected[1] = Index;
     }
     UserRoot = FPaths::ConvertRelativePathToFull(FPaths::ProjectSavedDir());
-    if (FParse::Param(Cmd, TEXT("ExploreCheck")) && FParse::Param(Cmd, TEXT("RenderOffscreen")) &&
-        FParse::Value(Cmd, TEXT("FarmOutput="), Farm.Output))
+    const bool IsCheck = FParse::Param(Cmd, TEXT("ExploreCheck")) && FParse::Param(Cmd, TEXT("RenderOffscreen")) &&
+        FParse::Value(Cmd, TEXT("FarmOutput="), Farm.Output);
+    FString JourneyPhase, JourneyRoot;
+    const bool HasPhase = FParse::Value(Cmd,TEXT("RigJourney="),JourneyPhase);
+    const bool HasRoot = FParse::Value(Cmd,TEXT("RigJourneyRoot="),JourneyRoot);
+    if ((HasPhase || HasRoot) && (!HasPhase || !HasRoot || !IsCheck || FParse::Param(Cmd,TEXT("MapCheck")) ||
+        !BeginRigJourney(JourneyPhase, JourneyRoot)))
+        return Farm.Stop(false);
+    if (IsCheck)
     {
         SettingsPath = Farm.Output / TEXT("Explore.json");
-        UserRoot = Farm.Output;
+        if (!RigJourney) UserRoot = Farm.Output;
         if (FParse::Param(Cmd, TEXT("MapCheck"))) CheckMode = TEXT("map");
         else if (FParse::Param(Cmd, TEXT("RigCheck"))) CheckMode = TEXT("rig");
         else if (FParse::Param(Cmd, TEXT("SiteCheck"))) CheckMode = TEXT("site");
         else if (FParse::Param(Cmd, TEXT("ObserveCheck"))) CheckMode = TEXT("observe");
         else Tour = MakeShared<FFarmTour>();
+    }
+    const FString FilmMode = FFarmFilm::Request(Cmd);
+    if (!FilmMode.IsEmpty())
+    {
+        FString Name;
+        if (CheckMode != TEXT("site") || FParse::Param(Cmd, TEXT("Observe")) ||
+            FParse::Param(Cmd, TEXT("ObserveCheck")) || FParse::Param(Cmd, TEXT("DensityLegacy")) ||
+            FParse::Param(Cmd, TEXT("ReferenceCheck")) || FParse::Param(Cmd, TEXT("WindCheck")) ||
+            (FParse::Value(Cmd, TEXT("Site="), Name) && Name != TEXT("fuyang") && Name != TEXT("jiande")) ||
+            (!Requested.IsEmpty() && Cards(EFarmPage::Aircraft)[Selected[1]].Id != Requested))
+        {
+            UE_LOG(LogFarm, Error, TEXT("FarmFilm needs an offline SiteCheck, a valid site and a local aircraft."));
+            return Farm.Stop(false);
+        }
+        if (Requested.IsEmpty()) Selected[1] = 2; // 04, as in the local dual-gimbal recording.
     }
     const bool ReadOK = FParse::Param(Cmd, TEXT("ExploreDefaults")) || Applied.Read(SettingsPath);
     if (FParse::Param(Cmd, TEXT("SiteMaximum"))) Applied.SelectPreset(4);
@@ -135,7 +158,7 @@ void FFarmExplore::Open()
         Selected[2] = External ? 3 : 1;
         Start();
     }
-    if (CheckMode == TEXT("rig"))
+    if (CheckMode == TEXT("rig") && !RigJourney)
     {
         if (Requested.IsEmpty()) Selected[1] = 2;
         bShowRig = true;
@@ -299,7 +322,11 @@ void FFarmExplore::Act(EFarmAction Action, int32 Index, int32 Direction)
     case A::Pause:
         if (Site && Site->bExternal) return Notice(TEXT("仅观察，播放由控制端操作"));
         if (bEnded) Restart();
-        else bPaused = !bPaused;
+        else
+        {
+            if (bPaused && WalkingRoute() && Site->Time >= Site->Walk.Duration()) Site->Time = 0;
+            bPaused = !bPaused;
+        }
         Notice(bPaused ? TEXT("仿真已暂停") : TEXT("正在播放"));
         if (Page != P::World) Show(P::World);
         return;
@@ -431,6 +458,8 @@ void FFarmExplore::Start()
                 Show(EFarmPage::Scenes);
                 return Notice(Error);
             }
+            if (CheckMode == TEXT("site") && !FFarmFilm::Bind(FCommandLine::Get(), *Next))
+                return Farm.Stop(false);
             if (External)
             {
                 if (!Next->Scene)
@@ -537,6 +566,12 @@ void FFarmExplore::Load()
     if (!bFirstView) { bFirstView = true; Record(TEXT("first_view")); }
     if (Farm.Warmup > 0)
     {
+        if (Events && (!Site || !Site->bExternal) && FParse::Param(FCommandLine::Get(), TEXT("ExploreWarmupTrace")))
+            Record(TEXT("warmup_tick"));
+        // Interactive loading holds a single pose instead of reapplying it on
+        // every warmup tick. Match the final shutter state before settling.
+        if (Farm.Warmup == 16 && (!Site || !Site->bExternal) && Farm.Replay.IsValidIndex(Farm.Step))
+            Farm.Shutter(Farm.Replay[Farm.Step]);
         Farm.WarmupStep();
         return;
     }
@@ -562,10 +597,21 @@ float FFarmExplore::Level(int32 Index) const
 {
     return Site ? Site->Lights.Level(LightAisle, Index) : Farm.Lighting.Level(Index);
 }
+// Timed eye-level inspection is independent of the aircraft's take-off delay.
+bool FFarmExplore::WalkingRoute() const
+{
+    return Site && !Site->bExternal && Camera == EFarmCamera::Stroll;
+}
+
+double FFarmExplore::ViewTime() const
+{
+    return WalkingRoute() ? Site->Time : SourceTime();
+}
+
 float FFarmExplore::Progress() const
 {
     if (Site && Site->bExternal) return 0;
-    if (Site && !Site->bRecorded) return Site->Time / Site->Walk.Duration();
+    if (Site && (!Site->bRecorded || WalkingRoute())) return Site->Time / Site->Walk.Duration();
     return Farm.Replay.Num() > 1 ? float(Farm.Step) / (Farm.Replay.Num() - 1) : 0;
 }
 int32 FFarmExplore::SourceIndex() const { return bLoaded ? Farm.Replay[Farm.Step].Index : INDEX_NONE; }
@@ -578,7 +624,7 @@ double FFarmExplore::SourceTime() const
 double FFarmExplore::Duration() const
 {
     if (Site && Site->bExternal) return 0;
-    return Site && !Site->bRecorded ? Site->Walk.Duration() : bLoaded ? Farm.Replay.Last().Time : 0;
+    return Site && (!Site->bRecorded || WalkingRoute()) ? Site->Walk.Duration() : bLoaded ? Farm.Replay.Last().Time : 0;
 }
 
 bool FFarmExplore::CanContinue() const
@@ -649,6 +695,17 @@ void FFarmExplore::Advance(float Dt)
         }
         if (bHoldVelocity) { Farm.SettleMotion(); bHoldVelocity = false; }
         return;
+    }
+    // The pose budget below is always evaluated in source time. Pausing or
+    // finishing the local walk must not seek or re-time the recording.
+    if (!bPaused && !bEnded && WalkingRoute())
+    {
+        Site->Time = FMath::Min(Site->Time + Dt, Site->Walk.Duration());
+        if (Site->Time >= Site->Walk.Duration())
+        {
+            bPaused = true;
+            Notice(TEXT("漫游结束     空格  重新漫游     F2  切换镜头"));
+        }
     }
     if (!bPaused && !bEnded)
     {
@@ -732,7 +789,7 @@ void FFarmExplore::Observe(float Dt)
     }
     else if (Site)
     {
-        const auto Shot = Camera == EFarmCamera::Stroll && !Site->bRecorded
+        const auto Shot = WalkingRoute()
             ? Site->Walk.Tour(Site->Time)
             : Site->Walk.Track(Farm.Replay, Farm.Step, Camera, Site->bRecorded ? -1 : Site->Time);
         Farm.Observer->SetActorLocationAndRotation(Shot.Eye, Shot.Look);
@@ -795,6 +852,7 @@ void FFarmExplore::Update(float Delta)
         PollObserver();
         if (Farm.bFinished) return;
     }
+    if (RigJourney && CheckRigJourney()) return;
     if (RigEditor) return UpdateRig(Dt);
     if (MapEditor) return UpdateMap();
     if (bShowRig && Page == EFarmPage::World)

@@ -57,6 +57,7 @@ public:
 
 private:
     friend class FFarmRigPainter;
+    friend class FFarmExplore; // Offscreen rig journey uses the same Slate hit regions as the editor.
     enum class EView { Assembly, Grid, Pair, Solo, Overlay };
     enum class ECommand
     {

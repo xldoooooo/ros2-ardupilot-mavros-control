@@ -65,8 +65,12 @@ void SFarmRigEditor::Construct(const FArguments&, FFarmRigEditorArgs In)
         FactoryOffsets.Add(Draft.Parent(I), Draft.Local());
     }
     Draft.Selected = 0;
-    if (FPaths::FileExists(ActivePath) && !Draft.Load(ActivePath,Host.Aircraft,Error,true))
-        Notify(TEXT("上次方案读取失败，已保留原文件  ") + Error,true);
+    if (FPaths::FileExists(ActivePath))
+    {
+        if (Draft.Load(ActivePath,Host.Aircraft,Error,true))
+            Notify(TEXT("已自动加载上次应用的装配  ") + FPaths::GetCleanFilename(ActivePath));
+        else Notify(TEXT("上次方案读取失败，已保留原文件  ") + Error,true);
+    }
     Refresh();
 }
 
@@ -453,7 +457,8 @@ void SFarmRigEditor::Confirm()
         }
         const FString File = Name + TEXT(".json");
         if (!Draft.Save(Host.UserFolder / File,false,PromptError)) return;
-        Notify(TEXT("已另存到  ") + File);
+        Notify(TEXT("已另存副本  ") + File +
+               (Draft.Changed() ? TEXT("    要在下次启动时自动加载，请应用装配。") : TEXT("")));
     }
     else if (Prompt == EPrompt::Apply)
     {
@@ -785,12 +790,20 @@ FReply SFarmRigEditor::OnKeyDown(const FGeometry&, const FKeyEvent& Event)
         {
             if (!Event.IsRepeat())
             {
-                if (Prompt == EPrompt::Mount && Zones.IsValidIndex(Focused))
-                    Dispatch(Zones[Focused].Cmd,Zones[Focused].Index);
+                if (Zones.IsValidIndex(Focused))
+                {
+                    const FZone Target = Zones[Focused];
+                    Dispatch(Target.Cmd,Target.Index);
+                }
                 else Confirm();
             }
         }
-        else if (Key == EKeys::Tab && !Zones.IsEmpty()) Focused = (Focused+1)%Zones.Num();
+        else if (Key == EKeys::Tab && !Zones.IsEmpty())
+        {
+            const int32 N = Zones.Num();
+            if (Focused == INDEX_NONE) Focused = Event.IsShiftDown() ? N-1 : 0;
+            else Focused = (Focused+N+(Event.IsShiftDown() ? -1 : 1))%N;
+        }
         else if (Ctrl && Key == EKeys::A) bReplace = true;
         else if (Ctrl && Key == EKeys::C) FPlatformApplicationMisc::ClipboardCopy(*Input);
         else if (Ctrl && Key == EKeys::V)
