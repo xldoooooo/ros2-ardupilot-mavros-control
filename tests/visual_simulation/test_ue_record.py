@@ -299,8 +299,77 @@ def test_native_snapshot_binds_a_replay_to_the_recorded_mesh(tmp_path, flight, m
     for mismatch in ({"mesh_version": 3}, {"hall_hash": "other"}):
         with pytest.raises(ValueError, match="原生几何版本"):
             multicam.check_data("fuyang", layout, recorded=summary | mismatch)
+        with pytest.raises(ValueError, match="原生几何版本"):
+            multicam.check_data("fuyang", layout, recorded=mismatch)
+    for key in ("mesh_version", "hall_hash"):
+        with pytest.warns(RuntimeWarning, match="旧回放"):
+            multicam.check_data("fuyang", layout, recorded={key: summary[key]})
     with pytest.warns(RuntimeWarning, match="旧回放"):
         multicam.check_data("fuyang", layout, recorded={"layout_hash": layout})
+    # A standalone pair has no replay summary. Reject its declaration before creating a viewer.
+    source = tmp_path / "bad.jsonl"
+    state = {"frame": 0, "t": 0, "pose": [0]*6, "count": 0, "offset_bytes": 0, "layout_hash": layout}
+    _write(source, [{**state, "mesh_version": 3}])
+    source.with_suffix(".bin").write_bytes(b"")
+    monkeypatch.setattr(sensor, "viewer", lambda *a, **kw: pytest.fail("viewer started with stale geometry"))
+    args = SimpleNamespace(farm="fuyang", replay=source, camera_rig="04", sensors="all", start=0,
+                           count=None, stride=1, port=None, observer=False, mega=None)
+    with pytest.raises(ValueError, match="mesh_version"):
+        multicam.replay_rig(args, tmp_path)
+    args.replay = tmp_path / "fixed.jsonl"
+    _write(args.replay, [state])
+    args.replay.with_suffix(".bin").write_bytes(b"")
+    write_json(tmp_path / "plan.json", {"mesh_version": 3, "source_sha256": sha256(args.replay)})
+    with pytest.raises(ValueError, match="mesh_version"):
+        multicam.replay_rig(args, tmp_path)
+
+
+def test_missing_geometry_keeps_legacy_provenance(tmp_path, flight):
+    root = tmp_path / "out"
+    summary = record.export(flight, root)
+    del summary["mesh_version"], summary["hall_hash"]
+    write_json(root / "summary.json", summary)
+    replay = record.Replay(root, "fuyang")
+    known = {"mesh_version": 2, "hall_hash": "scene"}
+    states = list(multicam.samples(replay, "fuyang", "04", geometry=known))
+    assert len(states) == summary["state_count"]
+    assert not known.keys() & replay.provenance().keys()
+    assert all(not known.keys() & row.keys() for row, _ in states)
+
+
+def test_replay_export_rejects_conflicting_native_geometry(tmp_path, flight):
+    scene = json.loads((flight / "manifest.json").read_text())["scene"]
+    write_json(flight / "native.json", {"layout_hash": scene["layout_hash"], "mesh_version": 3})
+    with pytest.raises(ValueError, match="mesh_version"):
+        record.export(flight, tmp_path / "wrong")
+    assert not (tmp_path / "wrong").exists()
+
+
+@pytest.mark.parametrize(("file", "field", "value"), [
+    ("replay-002.jsonl", "mesh_version", 3), ("frames.jsonl", "hall_hash", "other"),
+])
+def test_optional_geometry_must_agree_across_volumes(tmp_path, flight, file, field, value):
+    root = tmp_path / "out"
+    info = record.export(flight, root, max_bin_bytes=40)
+    rows = list(map(json.loads, (root / file).read_text().splitlines()))
+    rows[-1][field] = value
+    _write(root / file, rows)
+    info["sha256"][file] = sha256(root / file)
+    write_json(root / "summary.json", info)
+    with pytest.raises(ValueError, match=field):
+        list(record.Replay(root, "fuyang").states(count=1))
+
+
+def test_paired_file_replay_binds_late_geometry_without_changing_packets(tmp_path):
+    source = tmp_path / "poses.jsonl"
+    source.with_suffix(".bin").write_bytes(b"")
+    rows = [{"frame": i, "t": i/30, "pose": [0]*6, "count": 0, "offset_bytes": 0} for i in range(2)]
+    rows[1]["mesh_version"] = 2
+    _write(source, rows)
+    states = multicam.samples(source, "fuyang", "04", geometry={"mesh_version": 3})
+    assert "mesh_version" not in next(states)[0]
+    with pytest.raises(ValueError, match="mesh_version"):
+        next(states)
 
 
 def test_replay_one_session_through_split_with_off_tick_exposure(tmp_path, flight, monkeypatch):

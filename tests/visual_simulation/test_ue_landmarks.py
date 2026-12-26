@@ -128,6 +128,9 @@ def test_frozen_reference_is_separate_and_missing_exposure_remains_in_denominato
     assert data["expected"] == 1 and data["paired"] == 0
     assert data["ue"]["missing"] == 1 and data["ue"]["vs_research_px"] is None
     assert data["egl"]["measured"] == 1 and data["egl"]["vs_research_px"]["median"] > 600
+    write_json(ue / "native.json", {"mesh_version": 3})
+    with pytest.raises(ValueError, match="mesh_version"):
+        score(plan, ue, egl, native, tmp_path / "wrong-mesh")
     write_json(ue / "native.json", {"geometry_sha256": "other"})
     with pytest.raises(ValueError, match="其他原生场景"):
         score(plan, ue, egl, native, tmp_path / "wrong-geometry")

@@ -24,6 +24,7 @@ from ..inspection_plan import pixels, pose
 from ..metrics import stats
 from ..recording import sha256, write_json
 from ..scene import load_scene, tag_corners
+from ..ue.bridge import world_geometry
 from ..ue.multicam import legacy_layout, samples
 from ..ue.record import Replay
 from . import RigCamera
@@ -40,7 +41,8 @@ def _states(scene, rig, args):
     if args.replay:
         site = world["crop"]["site"]
         yield from samples(args.replay, site, rig.snapshot, args.sensors or "all",
-                           start=args.start, count=args.count, layout_hash=scene.get("layout_hash", legacy_layout(site)))
+                           start=args.start, count=args.count, layout_hash=scene.get("layout_hash", legacy_layout(site)),
+                           geometry=world_geometry(world) if "layout" in world else None)
         return
     clock = ExposureClock(rig.cameras)
     if args.checkpoints:
@@ -249,6 +251,8 @@ def run(args, check_marker):
         result.update(mode=mode, scene=scene["name"], renderer=backend.renderer, rig_hash=rig.rig_hash,
                       layout_hash=scene.get("layout_hash", legacy_layout(world["crop"]["site"])),
                       hall_sha256=hall_sha256, start=args.start, transport_simulated=False)
+    if "layout" in world:
+        result.update(world_geometry(world))
     if isinstance(args.replay, Replay):
         result.update(recorded_source=args.replay.provenance())
     elif args.replay:

@@ -20,6 +20,7 @@ from ..layout import aisle_specs
 from ..metrics import stats
 from ..recording import write_json
 from ..scene import load_scene, tag_corners
+from .bridge import world_geometry
 from .multicam import legacy_layout
 from .optics_capture import capture_index, decode
 
@@ -308,7 +309,7 @@ def evaluate(samples, native, reconstructed=None, *, farm="fuyang", step=1, came
     farm = scene["world"]["crop"]["site"]
     cameras, states, records, result = capture_index(
         Path(samples), folders, camera_rig, sensors, scene.get("layout_hash", legacy_layout(farm)),
-        farm, start, count, stride,
+        farm, start, count, stride, geometry=world_geometry(scene["world"]) if "layout" in scene["world"] else None,
     )
     result.update(farm=farm, step=step, opencv=cv.__version__, calibration={})
     if decoded:

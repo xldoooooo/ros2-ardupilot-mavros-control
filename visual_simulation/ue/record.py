@@ -16,13 +16,21 @@ from tempfile import TemporaryDirectory
 import numpy as np
 
 from ..camera_rig import CameraRig, ExposureClock
-from ..factory import checked_asset, signature
+from ..factory import checked_asset
 from ..factory.rig import Motion, Rig
 from ..geometry import boxes_at
 from ..inspection_media.originals import check_record, verify_original, verify_volumes
 from ..layout import layout_digests
 from ..recording import iter_streams, sha256, write_json
-from .bridge import MAX_HEADER, MAX_ORGANS, ORGAN, SITES, state_parts
+from .bridge import (
+    MAX_HEADER,
+    MAX_ORGANS,
+    ORGAN,
+    SITES,
+    bind_geometry,
+    state_parts,
+    world_geometry,
+)
 
 # UE loads both files into memory. Offsets and TArray lengths are signed int32.
 MAX_BIN = (1 << 31) - 1
@@ -48,6 +56,7 @@ class Replay:
         raw = (self.root / "summary.json").read_bytes()
         self.summary = info = json.loads(raw)
         self.summary_sha256 = hashlib.sha256(raw).hexdigest()
+        bind_geometry({}, info)
         ids = info["camera_ids"]
         if (type(info["schema_version"]) is not int or info["schema_version"] != 1
                 or not info["volumes"] or site not in SITES or site != info["scene"]
@@ -152,8 +161,10 @@ class Replay:
         if previous["drive_index"] + 1 != info["drive_count"] or joints != info["joint_count"]:
             raise ValueError("分卷的物理驱动或关节样本总数不符")
 
-    def states(self, *, start=0, count=None, stride=1):
+    def states(self, *, start=0, count=None, stride=1, geometry=None):
         """Join the sorted exposure log on global state, even across a shared drive tick."""
+        geometry = {} if geometry is None else geometry
+        bind_geometry(geometry, self.summary)
         total = self.summary["state_count"]
         stop = total if count is None else start + (count - 1) * stride + 1
         if start < 0 or stride < 1 or not start < stop <= total:
@@ -167,8 +178,10 @@ class Replay:
             events = map(json.loads, lines)
             event = next(events, None)
             for row, payload in self._states(start, stop, stride):
+                bind_geometry(geometry, row)
                 group = {}
                 while event is not None and event["global_frame"] <= row["frame"]:
+                    bind_geometry(geometry, event)
                     name = event["camera_id"]
                     if (name not in cameras or any(event[k] != row[k] for k in fields)
                             or any(type(event[k]) is not int for k in ("frame", "observer_frame", "global_frame",
@@ -400,6 +413,15 @@ def export(record, output, *, max_bin_bytes=DEFAULT_BIN, originals=None):
     if (site not in SITES or site != layout["farm"] or scene["layout_hash"] != digests["layout_hash"]
             or world["crop"]["binding_hash"] != digests["binding_hash"]):
         raise ValueError("场地版本或器官绑定不符")
+    geometry = world_geometry(world)
+    bind_geometry(geometry, manifest)
+    bind_geometry(geometry, scene)
+    native = record / "native.json"
+    if native.is_file():
+        captured = json.loads(native.read_bytes())
+        if captured.get("layout_hash", scene["layout_hash"]) != scene["layout_hash"]:
+            raise ValueError("UE 采集布局与航次不符")
+        bind_geometry(geometry, captured)
     rig = CameraRig(record / "camera_rig.json", manifest["experiment"]["sensors"])
     pipeline = manifest["rig_pipeline"]
     if rig.rig_hash != manifest["rig_hash"] or set(rig.cameras) != set(pipeline["cameras"]):
@@ -439,8 +461,7 @@ def export(record, output, *, max_bin_bytes=DEFAULT_BIN, originals=None):
         code = {k: manifest["code"].get(k) for k in ("git", "python_sha256", "graphics_sha256")}
         report.update(meta, schema_version=1, flight_status=manifest.get("flight_status", manifest["status"]),
                       origin_source_ns=origin, recording_code=code, layout_digests=digests, hall_sha256=digest,
-                      mesh_version=world["crop"].get("mesh_version", 1), hall_hash=signature(world, "hall"),
-                      transitions=_transitions(record, scene), sha256=files)
+                      transitions=_transitions(record, scene), sha256=files, **geometry)
         write_json(directory / "summary.json", report)
         directory.rename(output)
     return report

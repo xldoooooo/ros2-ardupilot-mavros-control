@@ -14,12 +14,14 @@ import numpy as np
 from ..camera_rig import CameraRig, ExposureClock
 from ..cameras.schema import transform
 from ..recording import sha256
+from .bridge import bind_geometry
 
 # Legacy UE archives use the source number. EGL archives use seven-digit seq.
 _IMAGE = re.compile(r"(.+)_(\d{6,})\.(png|jpe?g)", re.IGNORECASE)
 
 
-def _identity(row, layout_hash, rig_hash):
+def _identity(row, layout_hash, rig_hash, geometry):
+    bind_geometry(geometry, row)
     for key, value in (("layout_hash", layout_hash), ("rig_hash", rig_hash)):
         if row.get(key, value) != value:
             raise ValueError(f"{key} 与本次评分的布局或装配不一致")
@@ -29,7 +31,7 @@ def _camera(row):
     return row.get("camera_id", row.get("sensor"))
 
 
-def _index(folder, cameras, rig, layout_hash, source_hash):
+def _index(folder, cameras, rig, layout_hash, source_hash, geometry):
     """Index an entire delivery ledger before reading pixels, including failures."""
     if not folder.is_dir():
         raise ValueError(f"缺少原图目录 {folder}")
@@ -39,10 +41,12 @@ def _index(folder, cameras, rig, layout_hash, source_hash):
     snapshot = folder / "camera_rig.json"
     if snapshot.is_file() and CameraRig(snapshot, list(cameras)).rig_hash != rig.rig_hash:
         raise ValueError(f"{folder} 的 rig_hash 与本次装配不一致")
-    for filename in ("bench.json", "delivery.json"):
+    for filename in ("bench.json", "delivery.json", "native.json"):
         if (path := folder / filename).exists():
             data = json.loads(path.read_text(encoding="utf-8"))
-            _identity(data, layout_hash, rig.rig_hash)
+            _identity(data, layout_hash, rig.rig_hash, geometry)
+            if "recorded_source" in data:
+                bind_geometry(geometry, data["recorded_source"])
             if "session_id" in data:
                 sessions.add(data["session_id"])
             if source_hash and data.get("source_sha256", source_hash) != source_hash:
@@ -68,7 +72,7 @@ def _index(folder, cameras, rig, layout_hash, source_hash):
     with ledger.open(encoding="utf-8") as stream:
         for row in map(json.loads, stream):
             name, frame = _camera(row), row["frame"]
-            _identity(row, layout_hash, rig.rig_hash)
+            _identity(row, layout_hash, rig.rig_hash, geometry)
             if name not in enabled:
                 raise ValueError(f"{ledger} 中的相机 {name} 未启用或不在装配中")
             if name not in cameras:
@@ -153,7 +157,7 @@ def _source_rows(samples, delivery):
         yield rows[frame]
 
 
-def capture_index(samples, folders, rig_source, sensors, layout_hash, farm, start, count, stride):
+def capture_index(samples, folders, rig_source, sensors, layout_hash, farm, start, count, stride, *, geometry=None):
     """Rebuild the causal camera poses and select the actual scheduled exposures."""
     if start < 0 or (count is not None and count < 1) or stride < 1:
         raise ValueError("回放范围无效")
@@ -164,8 +168,11 @@ def capture_index(samples, folders, rig_source, sensors, layout_hash, farm, star
     digest = sha256(samples)
     delivery = samples.name == "delivery.jsonl"
     records, archives = {}, {}
+    known = {}
+    if geometry is not None:
+        bind_geometry(known, geometry)
     for mode, folder in folders.items():
-        records[mode], archives[mode] = _index(folder, cameras, rig, layout_hash, None if delivery else digest)
+        records[mode], archives[mode] = _index(folder, cameras, rig, layout_hash, None if delivery else digest, known)
     requested = set().union(*records.values())
     explicit = bool(start or count is not None or stride != 1)
     # V1 requested every selected state. V2 advances a separate rational clock for each lens.
@@ -182,7 +189,7 @@ def capture_index(samples, folders, rig_source, sensors, layout_hash, farm, star
         frame, t = state["frame"], state["t"]
         if state.get("scene", farm) != farm:
             raise ValueError(f"源帧 {frame} 场地不一致")
-        _identity(state, layout_hash, rig.rig_hash)
+        _identity(state, layout_hash, rig.rig_hash, known)
         # Pre-roll every state, including states where no file was saved.
         poses = {} if delivery else rig.poses(state["pose"], t, state.get("commands"),
                                               state.get("parents"), allow_missing=True)
@@ -204,6 +211,7 @@ def capture_index(samples, folders, rig_source, sensors, layout_hash, farm, star
         else:
             events = [{"camera_id": name} for name in cameras if frame in observed[name]]
         for event in events:
+            bind_geometry(known, event)
             name = _camera(event)
             if name not in cameras:
                 continue

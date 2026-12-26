@@ -20,6 +20,7 @@ from ..inspection_plan import pixels
 from ..layout import layout_hash, load_layout
 from ..metrics import stats
 from ..recording import sha256, write_json
+from .bridge import bind_geometry
 from .multicam import request
 from .optics_capture import capture_index, decode
 
@@ -313,8 +314,11 @@ def _source(plan, ue, egl, native):
     for name, key in (("fixed.jsonl", "source"), ("fixed.bin", "payload"), ("points.csv", "points")):
         if sha256(plan / name) != meta[f"{key}_sha256"]:
             raise ValueError(f"固定姿态文件摘要不符 {name}")
-    if any(scene[k] != meta[k] for k in ("layout_hash", "farm", "layout_id", "revision", "mesh_version")):
+    if any(scene[k] != meta[k] for k in ("layout_hash", "farm", "layout_id", "revision")):
         raise ValueError("UE 原生场景与 Qt 布局版本不一致")
+    geometry = {}
+    bind_geometry(geometry, scene)
+    bind_geometry(geometry, meta)
     if (scene["pitch"], scene["first_lip"]) != (.5, .235):
         raise ValueError("立柱插值仅支持 500 mm 层距和 235 mm 首层架唇")
     if bench["hall_sha256"] != meta["native_glb_sha256"] or bench["payload_sha256"] != meta["payload_sha256"]:
@@ -325,7 +329,8 @@ def _source(plan, ue, egl, native):
         rows = list(csv.DictReader(stream))
     folders = {"ue": ue, "egl": egl}
     cameras, states, records, run = capture_index(
-        plan / "fixed.jsonl", folders, plan / "camera_rig.json", "all", meta["layout_hash"], meta["farm"], 0, None, 1
+        plan / "fixed.jsonl", folders, plan / "camera_rig.json", "all", meta["layout_hash"], meta["farm"], 0, None, 1,
+        geometry=geometry,
     )
     if run["rig_hash"] != meta["rig_hash"] or run["rig_hash"] != CameraRig("04").rig_hash:
         raise ValueError("装配并非准备阶段使用的固定 04")

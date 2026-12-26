@@ -168,6 +168,19 @@ def test_bench_advances_each_source_tick_once_with_independent_shutters(monkeypa
     assert exposures == [(4, 2_000_000), (7, 52_000_000), (10, 102_000_000)]
 
 
+def test_egl_replay_checks_mesh_even_when_layout_matches(tmp_path):
+    from visual_simulation.egl import rig_bench
+
+    path = tmp_path / "fixed.jsonl"
+    state = {"frame": 0, "t": 0, "count": 0, "offset_bytes": 0, "layout_hash": "same", "mesh_version": 2}
+    path.write_text(json.dumps(state) + "\n")
+    path.with_suffix(".bin").write_bytes(b"")
+    args = SimpleNamespace(start=0, count=1, sensors="all", replay=path)
+    scene = {"world": {"layout": {}, "crop": {"site": "fuyang", "mesh_version": 3}}, "layout_hash": "same"}
+    with pytest.raises(ValueError, match="mesh_version"):
+        list(rig_bench._states(scene, CameraRig(), args))
+
+
 def test_bench_preserves_fifo_jpegs_while_optional_lens_is_unavailable(tmp_path, monkeypatch):
     from visual_simulation.egl import rig_bench
 

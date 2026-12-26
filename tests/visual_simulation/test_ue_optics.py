@@ -157,6 +157,23 @@ def test_archive_identity_and_integrity(tmp_path, change, error):
         evaluate(path, tmp_path)
 
 
+@pytest.mark.parametrize("ledger", ["native.json", "delivery.json", "bench.json", "delivery.jsonl", "flight.jsonl"])
+def test_score_rejects_mixed_mesh_revisions_before_reading_images(tmp_path, ledger, monkeypatch):
+    world = {"crop": {"mesh_version": 3, "site": "fuyang"}, "layout": {}}
+    scene = {"layout_hash": "same-layout", "world": world}
+    monkeypatch.setattr("visual_simulation.ue.optics.load_scene", lambda _: scene)
+    source = _states(tmp_path, {0: [0]*6})
+    (tmp_path / "native.json").write_text(json.dumps({"mesh_version": 3}))
+    data = {"mesh_version": 2}
+    if ledger in ("delivery.json", "bench.json"):
+        data = {"recorded_source": data}
+    elif ledger.endswith(".jsonl"):
+        data.update(camera_id="down", frame=0, pose=[0]*6, t=0)
+    (tmp_path / ledger).write_text(json.dumps(data) + "\n")
+    with pytest.raises(ValueError, match="mesh_version"):
+        evaluate(source, tmp_path, camera_rig="04", sensors="down")
+
+
 def test_reversed_aisle_matches_the_actual_print_on_each_side(tmp_path):
     layout = Path(__file__).resolve().parents[2] / "visual_simulation/layouts/pair-reverse-lettuce.json"
     scene = load_scene(layout)

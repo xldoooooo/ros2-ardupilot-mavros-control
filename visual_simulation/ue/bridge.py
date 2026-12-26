@@ -13,7 +13,7 @@ from pathlib import Path
 
 import numpy as np
 
-from ..factory import checked_asset
+from ..factory import checked_asset, signature
 from ..factory.rig import Motion, Rig
 from ..scene import load_scene
 
@@ -29,6 +29,25 @@ MAX_HEADER = 65536
 MAX_ORGANS = 1_000_000
 OBSERVER_FIELDS = frozenset(("session_id", "source", "paused", "playback_speed", "layout_hash",
                              "layout_id", "layout_revision", "camera_ids", "rig_hash", "gimbals", "gimbal_source_s"))
+
+
+def world_geometry(world):
+    """Two mesh revisions can share every layout digest, including the organ binding."""
+    return {"mesh_version": world["crop"].get("mesh_version", 1), "hall_hash": signature(world, "hall")}
+
+
+def bind_geometry(known, source):
+    """Collect only declared geometry identifiers in a private, per-replay dictionary."""
+    if not isinstance(source, dict):
+        raise ValueError("原生几何身份需要 JSON 对象")  # noqa: TRY004 - malformed input file
+    for key in ("mesh_version", "hall_hash"):
+        if key not in source:
+            continue
+        value = source[key]
+        if ((key == "mesh_version" and (type(value) is not int or value < 1))
+                or (key == "hall_hash" and (not isinstance(value, str) or not value))
+                or known.setdefault(key, value) != value):
+            raise ValueError(f"原生几何版本不一致或无效 {key}，请核对回放与场地数据")
 
 
 def _packet(site, header, payload, sensor):
@@ -70,20 +89,24 @@ def state_packet(site, frame, row, motion, *, sensor=None, observer=None):
     return _packet(site, header, changes, sensor)
 
 
-def replay_states(path, site):
+def replay_states(path, site, *, geometry=None):
     """Read one legacy file pair or the chronological states of a verified export."""
     path = Path(path)
     if path.is_dir():
         from .record import Replay
 
-        for row, payload, _ in Replay(path, site).states():
+        for row, payload, _ in Replay(path, site).states(geometry=geometry):
             yield row, payload
         return
+    geometry = {} if geometry is None else geometry
     with path.open(encoding="utf-8") as lines, path.with_suffix(".bin").open("rb") as data:
         for line in lines:
             row = json.loads(line)
             if row.get("scene", "fuyang") != site:
                 raise ValueError("不能跨场景使用器官编号，无场景字段的资料包仅适用于富阳")
+            bind_geometry(geometry, row)
+            for event in row.get("captures", ()):
+                bind_geometry(geometry, event)
             offset, count = row["offset_bytes"], row["count"]
             if (type(count) is not int or type(offset) is not int or not 0 <= count <= MAX_ORGANS
                     or offset < 0 or offset % ORGAN.itemsize):

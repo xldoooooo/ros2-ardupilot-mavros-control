@@ -14,9 +14,8 @@ from pathlib import Path
 
 from ..camera_rig import CameraRig, ExposureClock
 from ..cameras.schema import load_rig, save_rig, select, transform
-from ..factory import signature
 from ..recording import sha256, write_json
-from .bridge import replay_states, state_parts
+from .bridge import bind_geometry, replay_states, state_parts, world_geometry
 from .record import Replay
 from .transport import Multiplexer, check_delivery
 
@@ -71,7 +70,7 @@ def _recorded(row, device, lenses, clock):
     return group
 
 
-def _indexed(source, site, device, lenses, clock, layout_hash, session_id, start, count, stride):
+def _indexed(source, site, device, lenses, clock, layout_hash, session_id, start, count, stride, geometry):
     """Only the separate exposure index authorizes a camera request for a recorded flight."""
     info = source.summary
     if site != info["scene"] or (layout_hash is not None and layout_hash != info["layout_hash"]):
@@ -83,7 +82,7 @@ def _indexed(source, site, device, lenses, clock, layout_hash, session_id, start
     for name in lenses:
         if missing := info["cameras"][name]["dropped"]:
             warnings.warn(f"原航次 {name} 有 {missing} 次丢帧，离线回放不会补图", RuntimeWarning)
-    for row, payload, group in source.states(start=start, count=count, stride=stride):
+    for row, payload, group in source.states(start=start, count=count, stride=stride, geometry=geometry):
         captures = []
         for name, event in group.items():
             if name not in lenses:
@@ -101,7 +100,7 @@ def _indexed(source, site, device, lenses, clock, layout_hash, session_id, start
 
 
 def samples(path, site, rig, sensors="all", *, start=0, count=None, stride=1,
-            layout_hash=None, session_id=None):
+            layout_hash=None, session_id=None, geometry=None):
     """Replay an indexed directory or one file pair. Ranges always count source states.
     Recorded requests keep their original indices and times. Only unlabelled
     trajectories require causal pose integration and a new exposure epoch.
@@ -115,12 +114,13 @@ def samples(path, site, rig, sensors="all", *, start=0, count=None, stride=1,
     session_id = session_id or clock.session_id
     if isinstance(path, Replay) or Path(path).is_dir():
         source = path if isinstance(path, Replay) else Replay(path, site)
-        yield from _indexed(source, site, device, lenses, recorded_clock, layout_hash, session_id, start, count, stride)
+        yield from _indexed(source, site, device, lenses, recorded_clock, layout_hash, session_id,
+                            start, count, stride, geometry)
         return
     stop = None if count is None else start + count * stride
     origin = previous = None
     recorded = source_session = None
-    for i, (row, payload) in enumerate(islice(replay_states(Path(path), site), stop)):
+    for i, (row, payload) in enumerate(islice(replay_states(Path(path), site, geometry=geometry), stop)):
         if (row.get("protocol_version", 2) != 2 or "sensor" in row
                 or ("protocol_version" in row) != ("captures" in row)):
             raise ValueError("不能把旧镜头请求当作协议 2 状态")
@@ -164,15 +164,17 @@ def check_data(site, layout_hash, world=None, *, recorded=None):
     if (meta.get("farm", site) != site or meta.get("layout_hash", legacy_layout(site)) != layout_hash):
         raise ValueError(f"{site} 原生层布局不匹配，请按本次冻结布局重新导出并烘焙")
     if "layout_hash" in meta:
-        if world and signature(world, "hall") != meta["hall_hash"]:
-            raise ValueError("场景几何或植株原型版本与 UE 不同")
+        target = {}
+        bind_geometry(target, meta)
+        target.setdefault("mesh_version", 1)  # Native revision 1 predates the mesh_version key.
+        if "hall_hash" not in target:
+            raise ValueError("原生场地缺少 hall_hash")
+        if world:
+            bind_geometry(target, world_geometry(world))
         if recorded is not None:
-            # A mesh revision can change the fixtures without editing the portable layout.
-            if "hall_hash" not in recorded:
-                warnings.warn("旧回放不含原生几何版本，请另核对原航次的 GLB 摘要", RuntimeWarning)
-            elif (recorded["hall_hash"] != meta["hall_hash"]
-                  or recorded["mesh_version"] != meta.get("mesh_version", 1)):
-                raise ValueError("分卷回放的原生几何版本与 UE 不同，请用原航次的场地数据")
+            bind_geometry(target, recorded)
+            if target.keys() - recorded.keys():
+                warnings.warn("旧回放缺少部分原生几何信息，请另核对原航次的 GLB 摘要", RuntimeWarning)
         for name, key in (("geometry.bin", "geometry_sha256"), ("organs.bin", "organ_hash")):
             if sha256(folder / name) != meta[key]:
                 raise ValueError(f"原生层 {name} 摘要错误")
@@ -189,12 +191,15 @@ def check_data(site, layout_hash, world=None, *, recorded=None):
 @contextmanager
 def session(site, layout_hash, rig, sensors, output, session_id, *, port=None, observer=False, mega=None,
             world=None, recorded=None):
-    """Open one verified capture channel shared by all enabled camera instances."""
+    """Open one verified channel. A replay shares a private geometry binding with its reader."""
     from .sensor import viewer
 
     if port is None:
         native = check_data(site, layout_hash, world, recorded=recorded)
         if native:
+            if recorded is not None:
+                # The streaming reader may encounter its first declaration in a later row.
+                bind_geometry(recorded, native)
             write_json(output / "native.json", dict(native, mega=mega, observer=observer))
     lenses = select(rig, sensors)
     for key, camera in lenses.items():
@@ -286,14 +291,23 @@ def replay_rig(args, output):
         with source.open(encoding="utf-8") as file:
             layout = json.loads(next(file, "{}")).get("layout_hash", legacy_layout(args.farm))
     session_id = str(uuid4())
+    # Keep validation state separate from the immutable source summary and wire packets.
+    geometry = {}
+    # Static landmark pairs predate geometry fields in replay rows. Their hash-bound
+    # plan still declares the Qt mesh revision and must agree before any render.
+    if args.replay.name == "fixed.jsonl" and (plan := args.replay.with_name("plan.json")).is_file():
+        metadata = json.loads(plan.read_bytes())
+        if "source_sha256" in metadata and metadata["source_sha256"] != sha256(args.replay):
+            raise ValueError("固定姿态记录与 plan.json 摘要不符")
+        bind_geometry(geometry, metadata)
     states = samples(source, args.farm, rig, args.sensors, start=args.start, count=args.count,
-                     stride=args.stride, layout_hash=layout, session_id=session_id)
+                     stride=args.stride, layout_hash=layout, session_id=session_id, geometry=geometry)
     first = next(states, None)
     if first is None:
         raise ValueError("所选范围没有回放状态")
     with session(args.farm, layout, rig, args.sensors, output, session_id, port=args.port,
                  observer=args.observer, mega=args.mega,
-                 recorded=source.summary if isinstance(source, Replay) else None) as mux:
+                 recorded=geometry) as mux:
         report = deliver(mux, chain((first,), states), output)
     if isinstance(source, Replay):
         report["recorded_source"] = source.provenance()
