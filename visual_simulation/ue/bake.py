@@ -24,7 +24,7 @@ def _static(folder):
     manifest = (folder / "scene.json").read_bytes()
     scene = json.loads(manifest)
     data = (folder / "geometry.bin").read_bytes()
-    points, normals, slots, indices = [], [], [], []
+    points, normals, slots, indices, tiers = [], [], [], [], []
     first = 0
     for part in scene["parts"]:
         if part["body"] or part["count"]:
@@ -37,6 +37,7 @@ def _static(folder):
             raise ValueError(f"{part['name']} 三角形索引越界")
         points.append(vertices[:, :3] + np.float32(part["center"]))
         normals.append(vertices[:, 3:6])
+        tiers.append((len(vertices), part.get("pitch_m", scene["pitch"])))
         slot = vertices[:, 13].astype("i1")
         # Reserve the required byte range even for the entire fan assembly.
         if part["name"].startswith(("fan", "blade", "rotor")):
@@ -48,8 +49,15 @@ def _static(folder):
         first += len(vertices)
     if not first:
         raise ValueError("没有可烘焙的静态顶点")
+    # A mixed layout can have a different spacing on each rack. Preserve the
+    # original scalar calculation for uniform layouts and the archived assets.
+    pitch = scene["pitch"]
+    if any(value != pitch for _, value in tiers):
+        pitch = np.concatenate([np.full(n, value, "f4") for n, value in tiers])
     hashes = {"scene_sha256": hashlib.sha256(manifest).hexdigest(), "geometry_sha256": hashlib.sha256(data).hexdigest()}
-    return np.vstack(points), np.vstack(normals), np.concatenate(slots), np.vstack(indices), scene["pitch"], hashes
+    if hashes["geometry_sha256"] != scene.get("geometry_sha256", hashes["geometry_sha256"]):
+        raise ValueError("几何摘要与场地清单不符，请重新导出")
+    return np.vstack(points), np.vstack(normals), np.concatenate(slots), np.vstack(indices), pitch, hashes
 
 
 def _ambient(scene, origin, normal, radius):
@@ -102,11 +110,12 @@ def bake(folder: Path, output: Path):
     from embreex.rtcore_scene import EmbreeScene
     from scipy.spatial import cKDTree
 
-    if output.resolve() in {(folder / name).resolve() for name in ("scene.json", "geometry.bin")}:
+    if output.resolve() in {(folder / name).resolve() for name in ("scene.json", "geometry.bin", "organs.bin")}:
         raise ValueError("烘焙输出不可覆盖输入")
     started = time.perf_counter()
     points, normals, slots, faces, pitch, hashes = _static(folder)
-    if not np.isfinite(points).all() or not np.isfinite(normals).all() or not 0 < pitch < math.inf:
+    if (not np.isfinite(points).all() or not np.isfinite(normals).all()
+            or not np.isfinite(pitch).all() or np.min(pitch) <= 0):
         raise ValueError("静态几何或层距无效")
     scene = EmbreeScene()
     if len(faces):
@@ -128,9 +137,10 @@ def bake(folder: Path, output: Path):
         n = normals[ids]
         origin = points[ids] + n * BIAS
         before = time.perf_counter()
-        ambient = _ambient(scene, origin, n, 0.45 * pitch)
+        spacing = pitch[ids] if isinstance(pitch, np.ndarray) else pitch
+        ambient = _ambient(scene, origin, n, 0.45 * spacing)
         after = time.perf_counter()
-        shadow = _shadows(scene, origin, n, pitch, lights, area)
+        shadow = _shadows(scene, origin, n, spacing, lights, area)
         ambient_s += after - before
         shadow_s += time.perf_counter() - after
         ambient_sum += float(ambient.sum())

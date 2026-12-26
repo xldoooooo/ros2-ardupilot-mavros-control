@@ -14,6 +14,7 @@ from visual_simulation.factory import checked_asset, multihall
 from visual_simulation.factory.build import verify
 from visual_simulation.factory.dynamics import _binary
 from visual_simulation.factory.evaluate import demonstration
+from visual_simulation.factory.native_check import verify_native
 from visual_simulation.factory.prototypes import _repeat_bays
 from visual_simulation.factory.rig import Motion, Rig
 from visual_simulation.ground import Ground
@@ -44,6 +45,7 @@ def scene(tmp_path, monkeypatch):
 
 def test_shared_rack_geometry_and_binding(scene):
     world = scene["world"]
+    assert multihall.world_from_layout(mixed())["asset"] == world["asset"]
     assert not Path(world["asset"]).exists()
     verify(world)
     rig = Rig(checked_asset(world, "hall"))
@@ -141,6 +143,18 @@ def test_native_export_matches_rig_and_ground(scene, tmp_path, monkeypatch):
         v = np.frombuffer(binary, "<f4", mesh["vertices"] * 14, mesh["offset"]).reshape(-1, 14)
         assert np.all(v[:, 4] == plate["normal_y"])
         assert np.sign(v[0, 0] - v[1, 0]) == plate["normal_y"]
+    first = verify_native(layout, tmp_path)
+    assert first["static_sha256"] is None and first["max_delta_m"]["tag"] < 1e-6
+    assert first["targets"] == len(scene["world"]["targets"])
+    with pytest.raises(ValueError, match="mesh-version"):
+        verify_native(layout, tmp_path, mesh_version=1)
+    patch = path.parent / "tape-patch-0.png"
+    damaged = cv2.imread(str(patch))
+    damaged[0, 0, 0] ^= 1
+    assert cv2.imwrite(str(patch), damaged)
+    with pytest.raises(ValueError, match="tape-patch-0"):
+        verify_native(layout, tmp_path)
+    assert cv2.imread(str(patch))[0, 0, 0] == damaged[0, 0, 0]
 
 
 @pytest.mark.skipif(not _binary().is_file(), reason="请先构建植株动力学库")

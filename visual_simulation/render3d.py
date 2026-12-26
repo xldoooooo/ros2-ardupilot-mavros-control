@@ -222,7 +222,12 @@ def _guides(scene):
 
 def _textures(scene, lower, upper, folder):
     """Rasterize the same physical ground layers, oversampling each print locally."""
-    floor = Ground(scene)
+    # V5 and playback can overlay a different route. Its waypoints must never
+    # be interpreted as edits to the frozen L1 survey when drawing textures.
+    physical = scene
+    if scene.get("layout_hash"):
+        physical = {k: scene[k] for k in ("ground_z", "background", "lines", "tags", "occluders")}
+    floor = Ground(physical)
     z = scene["ground_z"]
     tilt = QQuaternion.fromAxisAndAngle(1, 0, 0, -90)
 
@@ -251,7 +256,10 @@ def _textures(scene, lower, upper, folder):
         x, y, h = target["center"]
         w, d, height = target["size"]
         board = _plate(target["id"])
-        yield plane(f"target-{i}", board, [x, y - d / 2 - 0.0005, h], [w, height], QQuaternion())
+        # A Qt +Z rectangle faces ENU -Y. Reverse both normal and reading order on the opposite rack.
+        normal = target.get("normal_y", -1)
+        rotation = QQuaternion.fromAxisAndAngle(0, 1, 0, 180) if normal > 0 else QQuaternion()
+        yield plane(f"target-{i}", board, [x, y + normal * (d/2 + 0.0005), h], [w, height], rotation)
 
 
 class _Vertices(QQuick3DGeometry):

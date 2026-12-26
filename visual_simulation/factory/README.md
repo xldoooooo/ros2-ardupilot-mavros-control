@@ -35,9 +35,41 @@
 
 编辑时切换到「机体」或「跟随」并点「演示」，即可观察 11 秒的升速、悬停、掠过与停桨，演示仅改变三维视图。打开「气流」查看风速、受力、位移与桨盘下方一倍高斯宽度。红色球体是原净空判据，橙色护栏盒用于辅助检查。设备依赖、录制命令与结果见[动态验收](../realism.md)。详细设计见[植株与材质](botany.md)、[旋翼与相机](aircraft.md)和[气流模型](physics.md)。
 
+## 多廊原生场地
+
+[L1 布局](../layouts/README.md)以每排的西端、中心 Y、跨数和层距定义结构。富阳默认 5 道、每排 30 m，建德默认 5 道、每排 40 m。地坪、封端、导轨、灯具、支架、牌面和植株均由同一份布局生成。新布局的导轨起于西侧架端，起降区与横向联络道单独留空。旧单廊的导轨位置和告警保持原样。
+
+[物理展开](multihall.py)和[架面分配](crops.py)让中间架排由相邻两道共用，每个临廊面逐层布株。每面的株数取架长乘每米株数后取最近整数，恰好居中时取偶数，最少一株。每段最多八株，尾段按实际余数截取完整的冠和器官。[网格装配](prototypes.py)复用已入库的米制模板，一次变换顶点、法向、根、尖和受风面积。布局结构变化会派生独立的 `local/multihall/<hall_hash>/` 缓存。只改路线或印刷退化时复用原生架体。
+
+局部 `rack.crop` 可覆盖全场预设。[生菜、罗勒和番茄幼苗](nursery.py)的叶形、用色及气动参数均为未标定的合成近似。生菜按大叶模态响应，罗勒和番茄幼苗按小叶模态响应。三者均无果实。此处株高、外伸和净空只描述模拟布局。
+
+在仓库根目录执行下列命令导出一份全新的富阳数据。建德替换 `site` 即可。自定义例改 `plan` 并按文件内的 `farm` 选择子目录。烘焙使用项目环境的 embreex 和 scipy。
+
+```bash
+p=.venv/bin/python
+site=fuyang
+plan=visual_simulation/layouts/$site.json
+data=visual_simulation/local/native-$(date +%s)
+"$p" -m visual_simulation.factory.dynamics --build
+"$p" -m visual_simulation.ue.export --layout "$plan" --output "$data"
+"$p" -m visual_simulation.ue.bake --folder "$data/$site" --output "$data/$site/static.bin" > "$data/$site/bake.json"
+"$p" -m visual_simulation.ue.export --layout "$plan" --output "$data" --verify
+```
+
+`--verify` 只读核查数据根。它按布局重读 Qt 与 EGL 共用的 Rig，比较全部网格、全局器官、静态盒、牌面、线段、Tag 黑边四角、缺陷贴图及灯具。JSON 的 `max_delta_m` 按对象给出 ENU 各轴最大绝对偏差。若存在烘焙文件，要求其长度及三份摘要都对应当前导出。未烘焙时 `static_sha256` 为空，启动 UE 科研采集前仍需烘焙。投影和闭环另行核验。
+
+| 原生文件 | 约定 |
+| --- | --- |
+| `scene.json` | 记录各项摘要、几何版本、架排、层位、朝向、作物与灯组。每个有器官的部件使用从 `begin` 起、长度为 `count` 的连续全局 ID |
+| `geometry.bin` | 每个原型一份 14 个 float32 的顶点流及 uint32 三角索引，小端。局部关节号加 `begin` 绑定到全局表 |
+| `organs.bin` | ID 从 0 开始。每项 44 字节，小端 `uint32` 类型后跟 10 个 `float32`，依次为 ENU 根、静止尖、单位法向及面积 m²。类型顺序由 `organ_kinds` 给出 |
+| `static.bin` | 每个静态实例顶点一字节可见度，植物和机体单独处理。自定义层距按所在架排取值 |
+
+多廊 `mesh_version=2` 保持整条供液管和纵梁在跨间连续，按排安装对应层数的风机与立柱支件。旧多廊归档的原生清单未写此字段时按 1 读取。重导这类归档需在 `--layout` 命令加 `--mesh-version 1`，并使用新目录。展开后的旧记录保留 `world.crop.mesh_version`。只给 L1 输入时默认使用最新几何。不同修订的 `hall_hash`、原生网格及烘焙结果须分别核验。旧单廊与 6 米样板继续使用原入口。
+
 ## 修改布局并导出
 
-只有重新制作资产和离线预览需要 Blender。可用系统包管理器安装 `sudo apt install blender`，或者放在 `visual_simulation/local/blender/blender`。脚本先查 PATH，可传 `--blender /path/to/blender`。本机验证过 Blender 4.0.2，离线 OptiX 参考图使用 4.2.9，需启用标准 glTF 2.0 插件。脚本以工厂设置在后台独立运行，不向项目 Python 安装 bpy。
+重新制作单廊模板资产和离线 Cycles 预览需要 Blender。可用系统包管理器安装 `sudo apt install blender`，或者放在 `visual_simulation/local/blender/blender`。脚本先查 PATH，可传 `--blender /path/to/blender`。本机验证过 Blender 4.0.2，离线 OptiX 参考图使用 4.2.9，需启用标准 glTF 2.0 插件。脚本以工厂设置在后台独立运行，不向项目 Python 安装 bpy。
 
 ```bash
 p=visual_simulation/local/new-hall

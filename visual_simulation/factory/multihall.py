@@ -41,12 +41,13 @@ def _template_hash(site):
 
 def world_from_layout(layout, *, mesh_version=None):
     """Share archived aircraft parameters, keeping new rows and plant IDs local to this plan."""
-    from ..layout import aisle_specs, layout_digests
+    from ..layout import aisle_specs, layout_digests, load_layout
     from ..scene import load_scene
 
+    # The in-memory builder and an exported JSON snapshot must use the same
+    # numeric spelling (e.g. 2 and 2.0) for all content-addressed assets.
+    layout = load_layout(layout)
     site = layout["farm"]
-    if site not in ("fuyang", "jiande"):
-        raise ValueError(f"未知工厂 {site}")
     if mesh_version is None:
         mesh_version = MESH_VERSION
     if type(mesh_version) is not int or mesh_version not in (1, MESH_VERSION):
@@ -70,8 +71,9 @@ def world_from_layout(layout, *, mesh_version=None):
 
 def background_from_layout(layout):
     """Cache a clean floor. Printed marks and defects remain independent optical layers."""
-    from ..layout import aisle_specs
+    from ..layout import aisle_specs, load_layout
 
+    layout = load_layout(layout)
     hall = layout["hall"]
     bounds = [hall["west_x_m"], hall["south_y_m"], hall["east_x_m"], hall["north_y_m"]]
     lanes = aisle_specs(layout)

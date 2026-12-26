@@ -173,8 +173,8 @@ def _static_clearance(rows, boxes, shape):
             if i:
                 x, y = HUBS[i - 1]
                 part = f"rotor {x},{y}"
-            row = dict(box=box["id"], clearance_m=float(distance - radius),
-                       t=float(t), part=part, radius_m=radius)
+            row = {"box": box["id"], "clearance_m": float(distance - radius),
+                   "t": float(t), "part": part, "radius_m": radius}
             if i and row["clearance_m"] <= 0:
                 hits = []
                 for start in range(0, len(poses), AUDIT_CHUNK):
@@ -190,13 +190,27 @@ def _static_clearance(rows, boxes, shape):
     return _verdict(rows, values, kinds, shape)
 
 
+def _can_improve(hulls, box, margin, limit):
+    """Prune a static box only if every chord is outside its expanded bounds."""
+    left, right = hulls
+    lo, hi = box["center"] - margin, box["center"] + margin
+    # A tie cannot improve an existing positive minimum. Preserve every
+    # potential contact when checking the zero boundary, including tangency.
+    less = np.less if limit > 0 else np.less_equal
+    near = less(left[0], hi[0]) & less(lo[0], right[0])
+    for axis in (1, 2):
+        near &= less(left[axis], hi[axis]) & less(lo[axis], right[axis])
+    return near.any()
+
+
 def clearance(rows, boxes, model=None):
     """Sweep the tilted FCU and four rotor envelopes between actual truth samples."""
     if not rows or not boxes:
         return None
     shape = {**DEFAULT_BODY, **(model or {})}
-    if (any(b.get("generated") == "layout" for b in boxes)
-            and all("active_s" not in b and "velocity_m_s" not in b for b in boxes)):
+    layout = (any(b.get("generated") == "layout" for b in boxes)
+              and all("active_s" not in b and "velocity_m_s" not in b for b in boxes))
+    if layout:
         result = _static_clearance(rows, boxes, shape)
         if result is not None:
             return result
@@ -210,6 +224,13 @@ def clearance(rows, boxes, model=None):
         parts.append((f"rotor {x},{y}", hub, shape["rotor_radius_m"]))
     # Reject only boxes that cannot improve either minimum or touch any part.
     bounds = {name: (track.min(axis=0), track.max(axis=0)) for name, track, _ in parts}
+    # Portable editor path when the optional native library has not yet been
+    # built. Avoid another pair of full trajectory arrays on long recordings.
+    hulls = {}
+    if layout and 1 < len(rows) <= AUDIT_CHUNK:
+        for name, track, _ in parts:
+            hulls[name] = (np.minimum(track[:-1], track[1:]).T.copy(),
+                           np.maximum(track[:-1], track[1:]).T.copy())
     kinds = {}
     center_gap = np.inf
     values = []
@@ -234,6 +255,8 @@ def clearance(rows, boxes, model=None):
                 lower = delta.max() - radius
                 limit = max(0, kinds.get(kind, np.inf), center_gap if part == "fcu" else -np.inf)
                 if lower > limit:
+                    continue
+                if hulls and np.isfinite(limit) and not _can_improve(hulls[part], box, box_half + radius + limit, limit):
                     continue
             if active is not times:
                 track = np.column_stack([np.interp(active, times, axis) for axis in track.T])

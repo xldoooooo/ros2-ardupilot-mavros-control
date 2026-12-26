@@ -21,6 +21,13 @@ render_egl --scene strawberry_jiande --camera-rig 04-fixed --sensors down,gate -
 render_egl --scene strawberry_fuyang --count 90 --output "$d/legacy"
 ```
 
+默认的 [镜头与队列测试](../../tests/visual_simulation/test_egl_rig.py) 只跑 CPU。已构建原生模块的 GPU 主机可显式打开倾斜视角回归，核对原始 BGR 上的胶带、Tag 白边、隐藏印纸、立体遮挡和恢复。
+
+```bash
+env -u DISPLAY -u WAYLAND_DISPLAY VISUAL_SIM_EGL_TEST=1 \
+    bash tests/run.sh --tests tests/visual_simulation/test_egl_rig.py
+```
+
 替换为 `--farm jiande` 可复跑建德。双路可选 `01` 或 `03`，四路用 `04-fixed`。`--sensors` 只选择已启用的实例，省略即采集全部启用项。多路模式的 `--count` 数源记录行，原双路模式数图像对。
 
 | 多路输入 | 时间和用途 |
@@ -35,4 +42,5 @@ render_egl --scene strawberry_fuyang --count 90 --output "$d/legacy"
 
 - [镜头](lens.py)按生效 K 和 D 投影。`raw` 对扩大的针孔图做一次逆映射，`rectified` 要求输出 D 为零。曝光比例为 `exposure_us / 8333.333 × gain × 2^(reference_ev − 基准)`，refresh 基准 −7.9，其余 −8.65。采用相对 6500 K 的三波长黑体近似与 2.2 伽马响应。没有曝光期运动积分。
 - 正光圈数启用深度读回、薄透镜弥散圈和 1 至 16 像素分档高斯模糊。未配置有效感光宽时假设 6.4 mm。该近似不能模拟遮挡边缘的完整光束传播。畸变、调色和景深会增加耗时。实时入口可用 `defer_lens=True` 将这些 CPU 工作留给对应编码线程，随后只执行一次滚动快门和读出噪声。
+- 地坪与同高的胶带、纸张、污损、遮盖在深度测试下按材质顺序合成颜色，再由原始地坪几何写一次深度，避免各个三角形独立舍入导致斜视时断线。抬高的纸张及立体物体保留各自的几何深度。修改或更新 `device.cpp` 后必须重建本机模块。
 - [原生绘制](device.cpp)保留独立颜色、深度和可见性检验。距离机体沿 X 不超过 0.30 m 的近邻镜头共用该源状态下、以机体为中心的 4 m 灯光阴影图。每排两侧按层分带，单带 128 像素，高度受设备纹理上限约束。单视锥内最多为 255 个牌面分配模板值。深度模板只说明编号中心未被遮挡，属于离线评分信息。实际读号用 [PlateReader](../inspection_media/gimbal.py)，输入为 JPEG 和全部待选编号。

@@ -57,6 +57,19 @@ def test_grouped_separation_matches_complete_chord_matrix():
     assert _closest(lo, hi, bottom, top, distance[i, j]) is None
 
 
+def test_editor_without_native_library_preserves_all_contacts(monkeypatch):
+    """Keep tangencies and collisions that occur only between two clear endpoints."""
+    monkeypatch.setattr("visual_simulation.scanner._static_clearance", lambda *args: None)
+    points = [(-2., 0.), (2., 0.), (2., 1.6), (-2., 1.6)]
+    rows = [{"t": i, "pose": [x, y, 1., 0., 0., 0.]} for i, (x, y) in enumerate(points)]
+    boxes = [{"id": str(i), "kind": "test", "center": [x, y, 1.], "size": [.2, .2, 1.]}
+             for i, (x, y) in enumerate([(0., .7), (0., .1), (0., .4), (0., 1.57), (-1., 2.8)])]
+    expected = clearance(rows, boxes)
+    actual = clearance(rows, [dict(box, generated="layout") for box in boxes])
+    assert expected["collision"]
+    assert expected == actual
+
+
 @pytest.mark.skipif(not _binary().is_file(), reason="请先构建静态扫掠库")
 def test_foliage_travel_independent_guard_and_second_aisle(tmp_path, monkeypatch):
     monkeypatch.setattr(multihall, "CACHE", tmp_path)

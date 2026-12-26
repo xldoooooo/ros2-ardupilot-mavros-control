@@ -4,6 +4,7 @@ Plant limits are derived from the same local vertex weights as Rig.deformed.
 An overlapping conservative hull is inconclusive. It cannot clear a sphere alert.
 """
 
+import hashlib
 from functools import lru_cache
 from itertools import islice
 
@@ -62,9 +63,15 @@ def _vehicle(path, mtime):
     """Include all 04 vertices, both gimbal spheres and the full blade sweep."""
     from ..ue.airframe03 import components
 
-    bounds = {}
-    for name, (pivot, (vertices, _)) in components(Rig(path), "04").items():
+    bounds, pivots = {}, {}
+    digest = hashlib.sha256()
+    for name, (pivot, (vertices, indices)) in components(Rig(path), "04").items():
+        # Match export_airframes byte order. A shell revision must be visible
+        # in the secondary audit even when all five sphere radii are unchanged.
+        digest.update(vertices.astype("<f4", copy=False).tobytes())
+        digest.update(indices.astype("<u4", copy=False).tobytes())
         center = np.float64(pivot) / 1000
+        pivots[name] = center.tolist()
         p = vertices[:, :3].astype(float)
         low, high = p.min(axis=0), p.max(axis=0)
         if name.startswith("rotor"):
@@ -75,7 +82,8 @@ def _vehicle(path, mtime):
             low[:] = -high[:]
         bounds[name] = np.array([low, high]) + center
     limits = np.stack(list(bounds.values()))
-    return limits[:, 0].min(axis=0) - ROUNDING_M, limits[:, 1].max(axis=0) + ROUNDING_M
+    return (limits[:, 0].min(axis=0) - ROUNDING_M, limits[:, 1].max(axis=0) + ROUNDING_M,
+            digest.hexdigest(), pivots)
 
 
 def _chords(pose, low, high):
@@ -121,7 +129,7 @@ def vehicle_sweep(rows, world, boxes):
     if any("velocity_m_s" in b or "active_s" in b for b in boxes):
         return {"separated": False, "error": "独立包络检查只支持静态架体和有界植株"}
     path = checked_asset(world, "aircraft")
-    low, high = _vehicle(path, path.stat().st_mtime_ns)
+    low, high, digest, pivots = _vehicle(path, path.stat().st_mtime_ns)
     center = np.array([b["center"] for b in boxes])
     half = np.array([b["size"] for b in boxes]) / 2 + ROUNDING_M
     bottom, top = center - half, center + half
@@ -139,4 +147,4 @@ def vehicle_sweep(rows, world, boxes):
             best, j, k = hit
             result = {"box": boxes[k]["id"], "interval_s": times[j:j + 2].tolist(), "sample_index": int(i + j)}
     return dict(**result, lower_bound_m=best, separated=best > 0, max_step_s=step,
-                local_flu_m=np.stack((low, high)).tolist())
+                local_flu_m=np.stack((low, high)).tolist(), geometry_sha256=digest, pivot_flu_m=pivots)

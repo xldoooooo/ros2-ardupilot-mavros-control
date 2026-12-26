@@ -47,7 +47,7 @@ def _quad_mesh(faces, surface):
     return center, (vertices, np.array(indices, dtype="<u4"))
 
 
-def _layers(ground, directory):
+def _layers(ground, directory, *, read_only=False):
     """Recreate the physical layers from the same sources as the EGL cameras."""
     scene = ground.scene
     world = scene["world"]
@@ -57,14 +57,22 @@ def _layers(ground, directory):
 
     def paint(name, bgr):
         path = directory / f"{name}.png"
-        if not cv2.imwrite(str(path), bgr):
+        if read_only:
+            if not np.array_equal(cv2.imread(str(path), cv2.IMREAD_UNCHANGED), bgr):
+                raise ValueError(f"原生贴图与实物层不符 {path.name}")
+        elif not cv2.imwrite(str(path), bgr):
             raise OSError(f"无法写入贴图 {path}")
         return path.name
 
     background = scene["background"]
     xmin, ymin, xmax, ymax = background["bounds"]
     xy = [[xmin, ymax], [xmax, ymax], [xmax, ymin], [xmin, ymin]]
-    (directory / "slab.jpg").write_bytes(Path(background["texture"]).read_bytes())
+    slab = Path(background["texture"]).read_bytes()
+    if read_only:
+        if (directory / "slab.jpg").read_bytes() != slab:
+            raise ValueError("原生地坪与布局不符")
+    else:
+        (directory / "slab.jpg").write_bytes(slab)
     # Lower the slab by a sheet thickness to keep prints exactly on the calibrated plane.
     yield "slab", "slab.jpg", [floor(xy, ground.z - 0.0003)], SLAB
     for n, (band, color) in enumerate(ground.tape):
@@ -288,9 +296,20 @@ if __name__ == "__main__":
     scope.add_argument("--detail", action="store_true", help="另生成展示档三档植株、精细机体与真实灯具")
     scope.add_argument("--sample", action="store_true", help="仅生成富阳 x=4~10m 展示样板")
     scope.add_argument("--airframes", action="store_true", help="仅生成样板 03/04 机体，保留 01 和原厂房数据")
+    scope.add_argument("--verify", action="store_true", help="按布局复核已有原生数据和烘焙摘要，不改写数据根目录")
     parser.add_argument("--output", required=True, type=Path, help="资产根目录，下级目录按场地命名")
     args = vars(parser.parse_args())
-    if args.pop("airframes"):
+    if args.pop("verify"):
+        from ..factory.native_check import verify_native
+
+        if args["layout"] is None:
+            parser.error("--verify 需要 --layout 作为核验依据")
+        try:
+            report = verify_native(args["layout"], args["output"], args["farm"], args["mesh_version"])
+        except (OSError, KeyError, ValueError, IndexError, TypeError) as exc:
+            parser.error(str(exc))
+        print(json.dumps(report, indent=2, allow_nan=False))
+    elif args.pop("airframes"):
         if args["farm"] == "jiande" or args["layout"] is not None or args["mesh_version"] is not None:
             parser.error("独立机体仅用于富阳样板")
         print(export_airframes(args["output"]))
