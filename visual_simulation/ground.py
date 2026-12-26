@@ -272,6 +272,12 @@ class Ground:
                 self.covers.append((cover, (236, 236, 236)))
         for obj in self.scene["occluders"]:
             self.covers.append((np.array(obj["points"], dtype=float), tuple(obj.get("color", self.color))))
+        # Per-mark bounds let the label projector reject entire neighbouring
+        # aisles before constructing object silhouettes. Geometry is immutable.
+        marks = [*self.paths, *self.paper_bounds]
+        self.mark_lo = np.array([p.min(axis=0) for p in marks]).reshape(-1, 2)
+        self.mark_hi = np.array([p.max(axis=0) for p in marks]).reshape(-1, 2)
+        self.raised_prints = any(tag.get("z", self.z) != self.z for tag in self.scene["tags"])
 
     def _underlay(self, corners, width, height):
         """Worn tape exposes the floor sampled at that location, not a camera overlay."""

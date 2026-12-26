@@ -135,3 +135,29 @@ def test_label_culling_preserves_occlusion_and_encoding():
         assert labels["lines"] == _line_labels(projection, full, footprint)
     frame = renderer._image(pose, 0)
     assert renderer.jpeg(pose, frame=frame) == renderer.jpeg(pose)
+
+
+def test_multi_aisle_camera_rejects_only_irrelevant_silhouettes():
+    """High-altitude labels must stay identical to the uncropped occlusion model."""
+    from visual_simulation.camera import (
+        Projection,
+        Renderer,
+        _line_labels,
+        _tag_labels,
+        _with_obstacles,
+        image_camera,
+        load_camera,
+    )
+    from visual_simulation.layout import default_layout, layout_scene
+
+    scene = layout_scene(default_layout("fuyang", 3, bays=3))
+    lens = image_camera(load_camera("refresh"), {"rectify": True, "residual_px": 0})
+    renderer = Renderer(scene, lens)
+    for pose in ([4.5, 1.7, 2.9, .02, .01, np.pi], [1, 1.7, 2.9, 0, 0, .2],
+                 [4.5, .88, 2.45, 0, 0, np.pi / 2]):
+        projection = Projection(pose, lens, 0)
+        footprint, _ = projection.footprint()
+        full = _with_obstacles(renderer.ground, projection, 0, footprint)
+        labels = renderer.annotations(pose)
+        assert labels["tags"] == _tag_labels(projection, full, footprint)
+        assert labels["lines"] == _line_labels(projection, full, footprint)

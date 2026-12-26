@@ -324,7 +324,11 @@ def _tag_labels(projection, ground, footprint):
 def _line_labels(projection, ground, footprint):
     labels = []
     masks = ground.paper_bounds + [polygon for polygon, _ in ground.covers]
-    for index, path in enumerate(ground.paths):
+    lower, upper = footprint.min(axis=0), footprint.max(axis=0)
+    n = len(ground.paths)
+    visible = np.all((ground.mark_lo[:n] <= upper) & (ground.mark_hi[:n] >= lower), axis=1)
+    for index in np.flatnonzero(visible).tolist():
+        path = ground.paths[index]
         width = ground.scene["lines"][index].get("width", DEFAULT_WIDTH)
         for points in _visible_runs(path, footprint, masks + ground.tape_masks.get(index, [])):
             xyz = np.column_stack((points, np.full(len(points), ground.z)))
@@ -423,11 +427,15 @@ def _with_obstacles(ground, projection, t, footprint=None, *, labels_only=False)
     lower, upper = hull.min(axis=0), hull.max(axis=0)
     near, far = lower, upper
     if labels_only:
-        # A box outside the hull of the eye, tag papers and tape centrelines
-        # cannot occlude any annotation. Keep the full hull for actual images.
-        marks = np.vstack([eye[:2], *ground.paths, *ground.paper_bounds])
-        near = np.maximum(lower, marks.min(axis=0))
-        far = np.minimum(upper, marks.max(axis=0))
+        # A box can only occlude an annotation on rays between the eye and a
+        # visible print. Distant parallel aisles otherwise span every rack.
+        relevant = np.all((ground.mark_lo <= upper) & (ground.mark_hi >= lower), axis=1)
+        if ground.raised_prints:
+            relevant[len(ground.paths):] = True
+        if not relevant.any():
+            return ground
+        near = np.maximum(lower, np.minimum(eye[:2], ground.mark_lo[relevant].min(axis=0)))
+        far = np.minimum(upper, np.maximum(eye[:2], ground.mark_hi[relevant].max(axis=0)))
     covers = []
     for lo, hi in ground.nearby_boxes(np.r_[near, ground.z], np.r_[far, eye[2]], t):
         if lo[2] >= eye[2] or hi[2] <= ground.z:
