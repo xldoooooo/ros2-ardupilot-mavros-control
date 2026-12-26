@@ -5,7 +5,7 @@
 namespace
 {
 // UE parses the first occurrence of each value. Explicit overrides precede all defaults.
-FString ExpandFarmProfile()
+FString ExpandFarmProfile(const FString& Site = {})
 {
     FString Args = FCommandLine::Get();
     // Only a marked, portable sample has a menu on a bare EXE launch.
@@ -22,7 +22,17 @@ FString ExpandFarmProfile()
             if (FParse::Param(*Args, Key)) return {};
         for (const TCHAR* Key : {TEXT("StatePort="), TEXT("Sensors="), TEXT("Shots="), TEXT("Sequence=")})
             if (Args.Contains(Key)) return {};
-        Args += TEXT(" -Sample -Farm=fuyang -FarmProfile=Service -View=stroll -FarmReplay=demo -Warmup=48");
+        if (Site.IsEmpty())
+            Args += TEXT(" -Sample -Farm=fuyang -FarmProfile=Service -View=stroll -FarmReplay=demo -Warmup=48");
+        else
+        {
+            // A test archive may have -Sample for the launcher's data lookup.
+            // Local site selection still owns the geometry and replay binding.
+            Args = Args.Replace(TEXT("-Sample "), TEXT(" "), ESearchCase::IgnoreCase);
+            if (Args.EndsWith(TEXT("-Sample"))) Args.LeftChopInline(7);
+            Args = TEXT("-Detail -Farm=") + Site + TEXT(" ") + Args +
+                   TEXT(" -FarmProfile=Service -View=stroll -Warmup=48");
+        }
     }
     const TCHAR* Cmd = *Args;
     FString Profile;
@@ -44,10 +54,17 @@ FString ExpandFarmProfile()
                        TEXT(" -Wear=1.18 -Compact -StageWind -QueuePair");
     if (Service)
     {
+        // Calibrated against the full-height aisle. This does not change the
+        // six-metre Service profile, research capture or individual dimmer levels.
+        if (!Site.IsEmpty())
+            Defaults += TEXT(" -Exposure=-6.77 -TopCd=575 -RackCd=82 -Opal=.27 -RedMix=.46")
+                        TEXT(" -LeafCool=.52 -LeafScatter=3.5 -LeafSpecular=.22 -LensBloom=.33")
+                        TEXT(" -Haze=.048 -Shoulder=.029");
+        else
+            Defaults += TEXT(" -RackCd=88 -Opal=.25 -Shoulder=.021 -TopCd=575 -Exposure=-6.72 -LensBloom=.52 -Haze=.10")
+                        TEXT(" -LeafScatter=2.65 -LeafCool=1 -LeafSpecular=.125 -RedMix=.68");
         // Local driver grouping is part of the service-light demonstration only.
-        Defaults += TEXT(" -RackCd=88 -Opal=.25 -Shoulder=.021 -TopCd=575 -Exposure=-6.72 -LensBloom=.52 -Haze=.10")
-                    TEXT(" -LeafScatter=2.65 -LeafCool=1 -LeafSpecular=.125 -RedMix=.68")
-                    TEXT(" -WorkBay=6.89 -RayLamp=.48 -ProbeLimit=.42")
+        Defaults += TEXT(" -WorkBay=6.89 -RayLamp=.48 -ProbeLimit=.42")
                     TEXT(" -Levels=.49+.61+.69+.74+.65+.53+.55+.50+.65+.55+.46+.41+.79");
     }
     else
@@ -70,7 +87,8 @@ FString ExpandFarmProfile()
         {
             Defaults += TEXT(" -Lumen -HitLighting -WorldShadows -FineGI -SerialGI -RackGrid")
                         TEXT(" -HalfMirror -Mirror=.22 -LowQueue -SurfaceCards");
-            Defaults += Service ? TEXT(" -DiffuseBoost=1.045") : TEXT(" -DiffuseBoost=1.38");
+            if (!Service) Defaults += TEXT(" -DiffuseBoost=1.38");
+            else Defaults += Site.IsEmpty() ? TEXT(" -DiffuseBoost=1.045") : TEXT(" -DiffuseBoost=1.23");
             int32 Height = 1080;
             FParse::Value(Cmd, TEXT("ResY="), Height);
             if (Height > 1440) Defaults += TEXT(" -LightDownsample=1");
@@ -82,8 +100,20 @@ FString ExpandFarmProfile()
 }
 }
 
+static FString& CurrentFarmProfile()
+{
+    static FString Args = ExpandFarmProfile();
+    return Args;
+}
+
+void SelectFarmSite(const FString& Name)
+{
+    check(IsInGameThread());
+    CurrentFarmProfile() = ExpandFarmProfile(Name);
+}
+
 const TCHAR* FarmArguments()
 {
-    static const FString Args = ExpandFarmProfile();
+    const FString& Args = CurrentFarmProfile();
     return Args.IsEmpty() ? nullptr : *Args;
 }

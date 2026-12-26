@@ -404,6 +404,7 @@ void AFarmMode::InitializeScene()
     }
 #endif
     SetLens();
+    if (Explore && !Replay.IsEmpty()) return;
     FString Sensors, RigFile;
     const bool HasRig = FParse::Value(Cmd, TEXT("CameraRig="), RigFile);
     if (FParse::Value(Cmd, TEXT("Sensors="), Sensors, false))

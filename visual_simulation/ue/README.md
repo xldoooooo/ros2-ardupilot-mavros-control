@@ -1,12 +1,21 @@
 # UE 5.9 草莓工厂
 
-[StrawberrySim](StrawberrySim/StrawberrySim.uproject) 从 GLB 和物理状态构建富阳、建德两个六层厂房。UE 负责三视角成像。Qt、EGL、OpenCV、无显示实验和机载程序继续独立运行。
+[StrawberrySim](StrawberrySim/StrawberrySim.uproject) 从 GLB 和物理状态构建富阳、建德两个六层厂房。UE 负责场景展示和按装配实例成像。Qt、EGL、OpenCV、无显示实验和机载程序继续独立运行。
 
 ![富阳厂房，UE 实时渲染](preview.jpg)
 
+## 两厂全场与独立运行
+
+将整套 Windows 包放到可写目录，双击 `Explore.cmd`。在“场景”中选择富阳全厂、建德全厂或六米样板。随包的全场版提供场景编辑、装配预览和本地回放。运行时无需 UE 编辑器、Python 或仿真服务。选择“外部观察”才会等待本机只读状态源。
+
+- 在“设置 → 场景设置”里查看俯视图、调整栽培架、作物和标记。“新建与示例”提供两厂及小型示例。编辑与保存作用于副本，应用时重新校验布局。
+- 在“飞行器 → 传感器与载荷”里调整镜头和支架。详见[装配与预览](rig-editor.md)。
+- 选择“最高画质”，单独设置输出分辨率，进入全厂后在“灯光控制”中选择全厂、全开。全开只改灯路。默认富阳每米 5 株，长势 0.5，画质预设不会改株距或长势。
+- 参见[全场数据、分卷回放与复验](full-site.md)、[展示模型库](site_art.md)、[作物](crops.md)及[字体子集](menu_fonts.md)。
+
 ## 富阳六米样板独立运行
 
-交互版在 Windows 目录双击 `Explore.cmd`，选择“快速开始”，或通过“场景 → 富阳 · 六米样板段”选择自由探索、自动巡检。首次进入三维场景要载入网格和 DX12 管线。返回主页后，“继续体验”保留当前进度、相机和暂停状态，关闭程序后只保留已应用的图形设置。
+交互版在 Windows 目录双击 `Explore.cmd`，选择“快速开始”，或通过“场景 → 富阳 · 六米样板段”选择自由探索、自动巡检。首次进入三维场景要载入网格和 DX12 管线。返回主页后，“继续体验”保留当前进度、相机和暂停状态，退出后保留已应用的图形设置以及另存的布局和装配方案。
 
 | 操作 | 按键 |
 | --- | --- |
@@ -25,19 +34,19 @@
 | 03 | [ODIN1](https://www.manifoldtech.cn/products/odin1/) 前窗、顶置单云台、直斜撑和弯折护框、封闭电池尾盖、充电座、圆形开关及两根无线网卡天线 |
 | 04 | 以 03 为基础，增加对称朝外的第二云台，移除两根外露天线 |
 
-03、04 是按实拍估计安装尺寸的外观模型。两个云台在各自的转轴上跟随回放的俯仰和滚转补偿。机型选择不改变碰撞体、动力学、下视及原云台科研相机的外参或路数。04 的第二个云台没有独立图像输出。
+03、04 是按实拍估计安装尺寸的外观模型。机型选择不改变碰撞体、动力学和科研相机的标定。配套 04 方案将 gimbal2 和 gimbal 分别绑定到 gimbal_left 和 gimbal_right，另有独立下视 down。新版回放优先采用源关节姿态。传统样板缺少独立关节记录时仍使用原补偿。
 
-“巡检原画”沿用 Service 的照明、探针限制和原生比例。“均衡”和“流畅”降低内部分辨率及直接光采样密度。Lumen 硬件光追开关只影响 Lumen，植物灯继续使用 MegaLights。图形质量、显示与性能、镜头效果可分别调整。“显示帧率与帧时间”可在关闭 HUD 时保留右上角读数。P95 表示最近至多 90 个场景帧中 95% 的耗时不超过该值，统计排除加载和菜单。
+“巡检原画”沿用六米 Service 的照明、探针限制和原生比例。全厂使用单独的展示照明参数。“最高画质”使用全分辨率反射和精细植被。“均衡”和“流畅”降低内部分辨率及直接光采样密度。Lumen 硬件光追开关只影响 Lumen，植物灯继续使用 MegaLights。图形质量、显示与性能、镜头效果可分别调整。“显示帧率与帧时间”可在关闭 HUD 时保留右上角读数。P95 表示最近至多 90 个场景帧中 95% 的耗时不超过该值，统计排除加载和菜单。
 
-应用显示模式或分辨率变更时有 15 秒确认时间。按 Esc、点“还原”或倒计时结束都会退回之前的显示设置，其他改动仍在草稿中。无边框全屏跟随桌面。确认应用后写入 `StrawberrySim/Saved/Explore.json`。显示异常时运行 `Explore.cmd -ExploreDefaults`，进入设置后应用默认值。
+应用显示模式或分辨率变更时有 15 秒确认时间。按 Esc、点“还原”或倒计时结束都会退回之前的显示设置，其他改动仍在草稿中。无边框全屏跟随桌面。确认应用后写入 UE 用户保存目录中的 `Explore.json`。显示异常时运行 `Explore.cmd -ExploreDefaults`，进入设置后应用默认值。
 
 “场景菜单 → 灯光控制”可拖动左右各六层及顶灯的滑块，步长 1%，左右箭头或滚轮每次 5%。巡检档保留通道分区调光。将任一路拉到 100% 时，该路从通道首端到末端都达到满功率。“全开”同时开启 13 路，“恢复巡检照明”还原加载时的亮度。照明只在当前会话生效。自由相机有样板边界，可穿过局部模型，不能用于检验飞行净空。
 
-锁定的图片卡片可点开说明。两处全厂、更多机型、载荷与传感器、手动驾驶和 SITL 联调分列在场景、飞行器和仿真模式中。“设置 → 扩展功能”包含场景编辑、高级环境和物理设置。这些入口不加载新资源、不启动求解器、不连接飞控。
+锁定的卡片可点开说明。手动驾驶、高级环境和物理设置仍为预留入口。展示程序不会启动求解器或连接飞控。
 
 在 Windows 解包后保留整个 `Windows` 目录。双击 `PlaySample.cmd`，按 1920 × 1080 播放 661 帧眼高巡检。双击 `Show.cmd` 可换固定视角、灯光或交互档。`Alt+F4` 关闭当前画面。首次启动需要载入网格并建立 DX12 管线，回放按源时间限速，低于 60 FPS 时耗时会超过 11 秒。
 
-样板读取包内 `data/fuyang/sample`、上一层的纹理和 `samples/demo.jsonl`、`samples/demo.bin`，无需整厂数据或编辑器。保留原生科研模式的独立入口。下文中的整厂与双路命令供后续开发使用，样板包只包含富阳六米段。
+样板读取包内 `data/fuyang/sample`、上一层的纹理和 `samples/demo.jsonl`、`samples/demo.bin`，无需整厂数据或编辑器。保留原生科研模式的独立入口。仅带 `-Sample -Explore` 的旧样板包只含六米段，另加 `-Sites` 才将全场展示库和配套数据一并归档。
 
 ## 从六米样板开始
 
@@ -240,7 +249,7 @@ bash tests/run.sh --tests tests/visual_simulation
 ## 改动位置
 
 - 交互层在 [FarmExplore.cpp](StrawberrySim/Plugins/Strawberry/Source/Strawberry/Private/FarmExplore.cpp)。`Cards` 分开登记场景、飞行器、模式和扩展功能，选定机型由机库和样板共用。新增内容时登记名称、预览、可用性及观察镜头，并在加载端接入相应数据。菜单绘制、命中与键盘操作分别查 `FarmMenuPaint.cpp` 和 `SFarmMenu.cpp`，画质选项查 `FarmSettings.cpp`。卡片底图为 UE 渲染原帧的 JPEG，字体为 Noto Sans CJK SC 的常规及粗体子集，见 [OFL](StrawberrySim/Content/Explore/OFL.txt)。新增中文时同步补齐两套字形。
-- 扩展注册使用 `FFarmCard`。以 `Id` 区分资源，`Image` 关联 `SFarmMenu::Construct` 加载的预览，`Camera` 指定模式的首个观察机位。尚未接入的条目设为 `Available=false` 并提供 `Description`，点击只触发 `Info`，返回保留原页面、焦点和选择。设置中的工具登记在 `Cards(EFarmPage::Settings)`，当前只展示说明。后续要启用新内容，还需在 `FFarmExplore::Act` 接入工具动作或在 `Start/Load` 接入对应的场景、机体与状态源。
+- 扩展注册使用 `FFarmCard`。以 `Id` 区分资源，`Image` 关联 `SFarmMenu::Construct` 加载的预览，`Camera` 指定模式的首个观察机位。尚未接入的条目设为 `Available=false` 并提供 `Description`，点击只触发 `Info`，返回保留原页面、焦点和选择。设置中的工具登记在 `Cards(EFarmPage::Settings)`，场景设置和装配由各自的编辑器接管。后续要启用新内容，还需在 `FFarmExplore::Act` 接入工具动作或在 `Start/Load` 接入对应的场景、机体与状态源。
 - [FarmTurntable.cpp](StrawberrySim/Plugins/Strawberry/Source/Strawberry/Private/FarmTurntable.cpp) 在独立灯组下按需捕捉机体。几何读取在 `FarmGeometry.cpp`，按偏移读取机身、云台和四组桨叶，完整校验后再换装。`M_Optics` 区分光学玻璃和透明桨叶，只有机库使用 `Studio.ush` 描述的棚灯反射。机库和回放没有共用的姿态或相机。
 - `FarmTour.cpp` 在显式 `-Explore -ExploreCheck -RenderOffscreen -FarmOutput=...` 下通过 Slate 点击、拖动、滚轮和 UE 控制器事件复验机库、灯光、回放、设置及预留入口，另存测试配置。成功标志为日志中的 `ExploreCheck passed` 和退出码 0。该检查不接管桌面，显示切换仅验证确认和还原逻辑。窗口模式、系统 DPI 及物理键鼠延迟需在桌面验证。普通自动化、科研相机和状态流无需传入 `-Explore`。
 - [export.py](export.py) 导出原生网格和印刷层。[presentation.py](presentation.py) 按根部将植株分块，在 [botany.py](botany.py) 调整株型、叶片与花序，在 [fruit.py](fruit.py) 调整萼片与籽窝。三档都保留 UV1、关节和扭转臂。

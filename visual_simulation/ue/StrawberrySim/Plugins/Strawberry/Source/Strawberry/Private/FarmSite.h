@@ -1,0 +1,68 @@
+// The local viewer owns the lifetime of a single configurable farm.
+#pragma once
+
+#include "FarmAmbient.h"
+#include "FarmMap.h"
+#include "FarmSiteLights.h"
+#include "FarmWalk.h"
+
+class FFarmRecording;
+class AFarmMode;
+class AActor;
+class UInstancedStaticMeshComponent;
+class UMaterialInterface;
+
+class FFarmSite
+{
+public:
+    bool Prepare(const FString& Data, const FString& File, FString& Error);
+    bool Import(AFarmMode& Owner);
+    void Close();
+    void Configure(int32 Lod);
+    void Update(AFarmMode& Owner, const FVector& Eye, TConstArrayView<FVector> Cameras);
+    TMap<FString,FTransform> Anchors() const;
+    FFarmMap Map;
+    FFarmWalk Walk;
+    FFarmSiteLights Lights;
+    double Time = 0;
+    bool bRecorded = false, bExternal = false;
+    FString Aisle, Field, Path, DataRoot, Status;
+    TSharedPtr<FJsonObject> Scene;
+    TSharedPtr<FFarmRecording> Recording;
+
+private:
+    bool Airframe(AFarmMode& Owner, UMaterialInterface* Skin);
+    bool Build(AFarmMode& Owner, FString& Error);
+    FFarmAmbient Ambient;
+    TWeakObjectPtr<AActor> StaticRoot;
+    // A ray tracing instance selects one mesh LOD for an entire ISM. Keep
+    // each patch in exactly one single-LOD batch for every camera.
+    struct FCrop
+    {
+        struct FPatch
+        {
+            FTransform Placement;
+            FVector Center;
+            float Radius, Base;
+            int32 Level = INDEX_NONE, Slot = INDEX_NONE, Batch = INDEX_NONE;
+        };
+        struct FBatch
+        {
+            TWeakObjectPtr<UInstancedStaticMeshComponent> Component;
+            TArray<int32> Members, Arriving;
+            int32 Model = INDEX_NONE;
+        };
+        TArray<FPatch> Patches;
+        TArray<FVector2f> JointLimits;
+        TArray<FBatch> Levels; // First four static; subsequent pages each reuse a model in 0..3.
+        int32 MotionBatch(int32 Level, int32 Capacity);
+    };
+    struct FMotionPass;
+    TSharedPtr<FMotionPass> TraceMotion;
+    bool UpdateCrops(const FVector& Eye, TConstArrayView<FVector> Cameras, float Projection, bool Cut,
+                     TConstArrayView<FVector4f> Motion, bool NewFrame);
+    TArray<FCrop> Crops;
+    TArray<FVector,TInlineAllocator<5>> CropEyes;
+    int32 ForcedCropLevel = 0, CropStep = INDEX_NONE;
+    float CropProjection = 0;
+};

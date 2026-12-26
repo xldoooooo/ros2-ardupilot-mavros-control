@@ -1,0 +1,227 @@
+"""Round-trip the display kit and check its clearances in the installed frame."""
+
+import json
+
+import cv2
+import numpy as np
+import pytest
+
+from visual_simulation.ue.hard_surface import Mesh
+from visual_simulation.ue.industrial import _channel
+from visual_simulation.ue.site_art import export_site
+
+
+@pytest.fixture(scope="module")
+def kit(tmp_path_factory):
+    root = tmp_path_factory.mktemp("site-art")
+    path = export_site(root)
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    assert manifest["library"] == "site-art-v1" and manifest["units"] == "m"
+    data = (path.parent / "geometry.bin").read_bytes()
+    offset, meshes = 0, []
+    for item in manifest["meshes"]:
+        assert item["offset"] == offset
+        v = np.frombuffer(data, "<f4", 14 * item["vertices"], offset).reshape(-1, 14)
+        offset += v.nbytes
+        ids = np.frombuffer(data, "<u4", item["indices"], offset)
+        offset += ids.nbytes
+        assert ids.size % 3 == 0 and ids.max() < len(v)
+        assert np.isfinite(v).all()
+        meshes.append((v, ids))
+    assert offset == len(data)
+    parts = {}
+    for part in manifest["parts"]:
+        assert part["name"] not in parts
+        parts[part["name"]] = part, [meshes[i] for i in (part["mesh"], *part["lods"])]
+    return path.parent, parts
+
+
+def test_cross_section_perimeter_uses_only_the_rolled_profile():
+    """X is assigned per band after the YZ perimeter has been measured."""
+    m = Mesh()
+    _channel(m, -1., 1., -.255, -.096, .007, .026, "tray", .0014, .0007)
+    v, _ = m.finish()
+    profile = v[:34:2]
+    distance = np.linalg.norm(np.diff(profile[:, 1:3], axis=0), axis=1)
+    width = v[1, 0] - v[0, 0]
+    uv = profile[:, 7] * 8 / .95
+    np.testing.assert_allclose(np.diff(uv), distance / width, atol=1.e-6)
+
+
+def test_display_library_is_separate_and_never_replaces_an_existing_site(kit):
+    folder, parts = kit
+    with pytest.raises(FileExistsError):
+        export_site(folder.parent)
+    assert {p.name for p in folder.iterdir()} == {"scene.json", "geometry.bin", "slab-fine.png", "slab-relief.png"}
+    assert {"deck", "cap", "end", "fan", "wall", "door", "roof", "rail", "return",
+            "post", "foot", "post05", "post01", "cleat", "riser", "power", "tray"} <= parts.keys()
+    for name, (part, levels) in parts.items():
+        assert part["center"] == [0, 0, 0] and not part["body"]
+        if name.startswith("crop-"):
+            continue
+        assert not part["count"]
+        for v, ids in levels:
+            t = ids.reshape(-1, 3)
+            a, b, c = v[t, :3].transpose(1, 0, 2)
+            n = v[t, 3:6].mean(axis=1)
+            assert np.all(np.sum(np.cross(b - a, c - a) * n, axis=1) > 0), name
+            np.testing.assert_allclose(np.linalg.norm(v[:, 3:6], axis=1), 1., atol=1.e-6)
+            if part["texture"] == "hall.jpg":
+                uv = v[:, 6:8] * 8
+                assert np.all(np.ptp(np.floor(uv[t]), axis=1) == 0)
+                assert abs(uv % 1 - .5).max() <= .475001
+
+
+@pytest.mark.parametrize("suffix, depth, first, pitch", [
+    ("", .350, .030, .120), ("-55", .275, .016, .120),
+    ("-50", .250, .016, .1075), ("-45", .225, .016, .095),
+])
+def test_tubes_keep_their_diameter_and_circuit_at_all_distances(kit, suffix, depth, first, pitch):
+    _, parts = kit
+    part, levels = parts["lamp" + suffix]
+    assert len(levels) == 3
+    assert len(part["fixtures"]) == 3
+    for i, fixture in enumerate(part["fixtures"]):
+        y = first + i * pitch
+        assert fixture["outer"] is (i == 0)
+        np.testing.assert_allclose(fixture["center"], [0, y, -.046])
+        assert fixture["height"] == .026 and fixture["width"] == pytest.approx(1.890)
+        assert fixture["group"] == 0
+        if i == 1:
+            assert fixture["shoulder_span"] == pytest.approx(2 * (first + pitch))
+        for v, _ in levels:
+            p = v[(v[:, 13] == 2) & (abs(v[:, 1] - y) < .04)]
+            assert np.all(p[:, 9] > .5)
+            np.testing.assert_allclose(np.ptp(p[:, :2], axis=0), [1.890, .026], atol=1.e-6)
+            radius = np.linalg.norm(p[:, 1:3] - [y, -.033], axis=1)
+            np.testing.assert_allclose(radius, .013, atol=1.e-6)
+    for v, _ in levels + parts["power" + suffix][1]:
+        assert v[:, 1].min() >= 0 and v[:, 1].max() < depth
+        # The cable gland seats through the rear web. Neither the cable tray
+        # nor the emitting assembly can pass through the upright or the cleat.
+        at_column = (abs(v[:, 0]) > .978) & (v[:, 1] < .044)
+        assert np.all(v[at_column, 1] >= .0429)
+    # Hiding the optional harness must leave all emitting surfaces in place.
+    assert {name for name, (_, levels) in parts.items() if (levels[0][0][:, 13] == 2).any()} == {
+        "lamp", "lamp-55", "lamp-50", "lamp-45", "ceiling"}
+    top, = parts["ceiling"][0]["fixtures"]
+    np.testing.assert_allclose(top["center"], [.75, .15, -.191])
+
+
+def test_shared_rack_joins_without_crossing_the_other_face(kit):
+    _, parts = kit
+    for name in ("lamp", "power", "post", "riser", "cleat", "tray",
+                 "bed", "bed-1", "bed-2", "irrigation", "irrigation-1", "irrigation-2"):
+        for v, _ in parts[name][1]:
+            assert v[:, 1].min() >= 0 and v[:, 1].max() < .35, name
+    assert parts["fan"][1][0][0][:, 0].min() >= -.28
+    assert parts["fan"][1][0][0][:, 0].max() <= 0
+    # The standard 3.20 m post and the variable-height 50 and 10 cm stamps
+    # have the same two slots at every 50 mm step.
+    for name, height in (("post", 3.2), ("post05", .5), ("post01", .1)):
+        v, _ = parts[name][1][0]
+        assert v[:, 2].max() == pytest.approx(height)
+        punched = v[(v[:, 1] > .0013) & (v[:, 1] < .0035) & (abs(v[:, 0]) < .016)]
+        assert len(np.unique((punched[:, 2] / .05).astype(int))) == round(height / .05)
+
+
+def test_crops_stay_clear_of_the_assembled_post_and_white_fruit_support(kit):
+    _, parts = kit
+    for species in ("strawberry", "lettuce", "tomato"):
+        for seed in range(9):
+            bindings = []
+            for tier in range(3):
+                name = f"crop-{species}-{tier}-{seed}"
+                part, levels = parts[name]
+                assert len(levels) == 4
+                assert part["count"] == len(part["joints"]) > 0
+                bindings.append(part["joints"])
+                count = 2 + seed % 2 if species == "strawberry" else 2
+                assert len(part["plants"]) == (1 if seed >= 6 else count)
+                for v, _ in levels:
+                    x, y, z = v[:, :3].T
+                    assert y.min() >= -.055
+                    assert z.max() <= (.287 if species == "strawberry" else .220)
+                    assert np.all((v[:, 8] >= 0) & (v[:, 8] < part["count"]))
+                    edge = .125 if seed >= 6 else .25
+                    assert not ((abs(abs(x) - edge) < .022) & (y >= 0) & (y < .044)).any()
+                    if species == "strawberry":
+                        assert np.min(np.hypot(y - .082, z + .022)) >= .022
+            assert bindings[0] == bindings[1] == bindings[2]
+
+
+@pytest.mark.parametrize("channel", ["fine", "relief"])
+def test_epoxy_has_a_shared_edge_for_every_pair_of_neighbours(kit, channel):
+    folder, _ = kit
+    atlas = cv2.imread(str(folder / f"slab-{channel}.png"))
+    for row in np.vsplit(atlas, 2):
+        tiles = [a[16:-16, 16:-16] for a in np.hsplit(row, 3)]
+        for a in tiles:
+            for b in tiles:
+                np.testing.assert_array_equal(a[0], b[-1])
+                np.testing.assert_array_equal(a[:, 0], b[:, -1])
+        assert not np.array_equal(tiles[0], tiles[1])
+
+
+def test_damp_patches_close_before_the_tile_edge(kit):
+    folder, _ = kit
+    atlas = cv2.imread(str(folder / "slab-relief.png"))
+    for row in np.vsplit(atlas, 2):
+        for tile in np.hsplit(row, 3):
+            # Average the grain over 6 cm to distinguish a pool from one
+            # smooth fleck. A dry strip prevents a sliced highlight at a join.
+            rough = tile[16:-16, 16:-16, 1]
+            wet = cv2.GaussianBlur(rough, (21, 21), 5) < 110
+            assert wet.any()
+            assert not wet[:20].any() and not wet[-20:].any()
+            assert not wet[:, :20].any() and not wet[:, -20:].any()
+
+
+def _check_coverage(mesh, axis, normal, limit, samples):
+    """Project the room-facing triangles onto the two axes of the join."""
+    v, ids = mesh
+    faces = v[ids.reshape(-1, 3)]
+    front = (normal * faces[:, :, axis + 3] > .99) & (abs(faces[:, :, axis]) < limit)
+    a = np.delete(faces[front.all(axis=1), :, :3], axis, axis=2)
+    direction = np.roll(a, -1, axis=1) - a
+    for point in samples:
+        delta = point - a
+        side = direction[:, :, 0] * delta[:, :, 1] - direction[:, :, 1] * delta[:, :, 0]
+        assert ((side >= -1.e-9).all(axis=1) | (side <= 1.e-9).all(axis=1)).any(), point
+
+
+def test_recessed_doors_and_perpendicular_wall_ends_close_at_the_hall_boundary(kit):
+    _, parts = kit
+    # Check both door leaves and the two shorter returns under the cabinets.
+    door = parts["door"][1][0]
+    sill = [(x, y) for x in (-.100, -.068, -.038, -.001) for y in (-.85, -.18, .18, .85)]
+    sill += [(x, y) for x in (-.052, -.024, -.001) for y in (-1.20, 1.20)]
+    _check_coverage(door, 2, 1, .041, sill)
+    wall = parts["wall"][1][0]
+    ends = [(x, z) for x in (-.9995, .9995) for z in (.12, .30, 1.55, 2.40, 3.43)]
+    _check_coverage(wall, 1, -1, .0001, ends)
+
+
+def test_floor_and_track_endpoints_are_clear_of_the_print_plane(kit):
+    folder, parts = kit
+    floor = cv2.imread(str(folder / "slab-fine.png"))
+    surface = cv2.imread(str(folder / "slab-relief.png"))
+    assert floor.shape == surface.shape
+    rows = np.split(floor, 2)
+    assert rows[0].mean() > rows[1].mean() + 20
+    assert surface[:, :, 1].std() > 10
+    for suffix in ("", "-1", "-2"):
+        for row, site in enumerate(("floor", "floor-jiande")):
+            v, _ = parts[site + suffix][1][0]
+            np.testing.assert_allclose(v[:, 2], -.0003)
+            np.testing.assert_allclose(np.ptp(v[:, :2], axis=0), (2.8, 1.7))
+            assert np.all((v[:, 7] * 2).astype(int) == row)
+    rail, _ = parts["rail"][1][0]
+    np.testing.assert_allclose(np.ptp(rail[:, :3], axis=0), [2., .045, .035])
+    turn, _ = parts["return"][1][0]
+    assert turn[:, 0].min() > 0 and turn[:, 0].max() <= .090001
+    assert turn[:, 2].min() > -1.e-6 and turn[:, 2].max() <= .035001
+    for sign in (-1, 1):
+        seam = turn[(turn[:, 0] > .08999) & (turn[:, 1] * sign > 0), 1:3]
+        np.testing.assert_allclose(np.ptp(seam, axis=0), [.045, .035], atol=1.e-6)
+        np.testing.assert_allclose(np.mean(seam, axis=0), [sign * .19, .0175], atol=.001)

@@ -1,0 +1,297 @@
+// Life cycle and reproducible viewport checks for the local player's worlds.
+#include "FarmExplore.h"
+#include "FarmSite.h"
+#include "FarmMode.h"
+#include "FarmMesh.h"
+#include "FarmProfile.h"
+#include "Camera/CameraActor.h"
+#include "Camera/CameraComponent.h"
+#include "Components/StaticMeshComponent.h"
+#include "Engine/GameViewportClient.h"
+#include "Engine/World.h"
+#include "GameFramework/PlayerController.h"
+#include "UnrealClient.h"
+
+void FFarmExplore::FinishCheck()
+{
+    // Shipping builds omit the log. Only an explicit end-of-test signal may
+    // mark the run complete; a normal early window close must still fail.
+    Farm.Stop(FFileHelper::SaveStringToFile(TEXT("passed\n"), *(Farm.Output / TEXT("explore-check.txt")),
+                                          FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM));
+}
+
+void FFarmExplore::Unload()
+{
+    if (!bLoaded) return;
+    Record(TEXT("unload_begin"));
+    Live.Reset();
+    LiveFirst = LiveStart = LiveLast = LiveRetry = 0;
+    LiveConnections = LiveFrames = LiveEvents = 0;
+    bLinked = bCheckedHold = false;
+    PendingLink = {};
+    LiveLog.Reset();
+    CloseRig();
+    if (Site) Site->Close();
+    Site.Reset();
+    Farm.GetWorld()->GetGameViewport()->bDisableWorldRendering = true;
+    Controller->SetViewTarget(&Farm);
+    if (Farm.Observer) Farm.Observer->Destroy();
+    Farm.Observer = nullptr;
+    Farm.LodTrace.Reset();
+    TInlineComponentArray<UActorComponent*> Parts(&Farm);
+    for (auto* Part : Parts)
+        if (IsValid(Part) && !PersistentComponents.Contains(Part)) Part->DestroyComponent();
+    PersistentComponents.Reset();
+    Farm.Lighting = FFarmLighting();
+    Farm.Discs.Reset();
+    Farm.Blades.Reset();
+    Farm.Body.Reset();
+    Farm.Pivots.Reset();
+    Farm.AirframeId = TEXT("01");
+    Farm.Table = Farm.Previous = nullptr;
+    Farm.OrganPatch.Empty();
+    Farm.WindPatches.Empty();
+    Farm.Motion.Empty();
+    Farm.Sparse.Empty();
+    Farm.Replay.Empty();
+    Farm.LayoutHash.Reset();
+    Farm.LastIndex = INDEX_NONE;
+    Farm.Step = Farm.Frames = Farm.Start = Farm.Organs = 0;
+    Farm.Stride = 1;
+    InitialLight.Reset();
+    LightAisle = INDEX_NONE;
+    LightPage = 0;
+    bLoaded = bPlaying = bPaused = bEnded = bHoldVelocity = false;
+    // Retire large transient textures and RT geometry before allocating a new room.
+    CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
+    Record(TEXT("unload_end"));
+}
+
+// ENU metres in, UE centimetres out. Groups 0/1/2 are entry/middle/last.
+// Normal inputs use the first aisle's West, East, Y+Width/2 and level 3 lip.
+// Old 08: use West=5, East=7, NorthFace=.5 and ThirdLip=1.235 for its central bay.
+// Advance is relative to the fitted pose. For neighbouring frames use .015*(frame-3).
+static FFarmWalkShot FarmDensityPose(bool bJiande, int32 Group, double West, double East,
+                                     double NorthFace, double ThirdLip, double Advance = 0.)
+{
+    struct FReference
+    {
+        double Depth, Side, Rise, Pitch, Yaw;
+    };
+    // The six fits use a 78-degree pinhole camera with no roll. The estimates
+    // are derived from aisle vanishing points and adjacent board spacing.
+    constexpr FReference Table[] =
+    {
+        {1.98, .7212, .7003, -16.0644, -10.6581},
+        {2.02, .5561, .6871, -18.0567,   1.7979},
+        {2.39, .4962, .6443, -12.6363,   6.1877},
+        {1.76, .5188, .9512, -32.8296,   5.0983},
+        {1.48, .5023, .4595, -23.8272,   4.5877},
+        {1.35, .3953, .5085, -15.4422,   5.4813},
+    };
+    const int32 K = FMath::Clamp(Group, 0, 2);
+    const auto& R = Table[(bJiande ? 3 : 0) + K];
+    const int32 Last = FMath::Max(0, FMath::RoundToInt((East-West)*.5) - 1);
+    const int32 Bay = K == 0 ? FMath::Min(1, Last) : K == 1 ? Last / 2 : Last;
+    const double Center = West + 2 * Bay + 1;
+    FFarmWalkShot Shot;
+    Shot.Eye = FVector(Center - R.Depth + Advance, R.Side - NorthFace, ThirdLip + R.Rise) * 100.;
+    Shot.Look = FRotator(R.Pitch, R.Yaw, 0);
+    Shot.Fov = 78.f;
+    Shot.Focus = float(FVector::Distance(Shot.Eye, 100. * FVector(Center, -NorthFace-.04375, ThirdLip+.18775)));
+    Shot.Aisle = TEXT("A01");
+    return Shot;
+}
+
+
+// These are reference-matched inspection views, separate from scientific cameras.
+void FFarmExplore::CheckDensity()
+{
+    const TCHAR* Cmd = FCommandLine::Get();
+    const bool Legacy = FParse::Param(Cmd, TEXT("DensityLegacy"));
+    const bool Sequence = FParse::Param(Cmd, TEXT("DensityMotion"));
+    if (Legacy == !!Site || !bLoaded || Page != EFarmPage::World) return Farm.Stop(false);
+    if (FScreenshotRequest::IsScreenshotRequested()) return;
+    if (CheckStep >= (Sequence ? 21 : 3))
+    {
+        UE_LOG(LogFarm,Display,TEXT("ExploreCheck passed, matched views=%d legacy=%d"), CheckStep, Legacy);
+        return FinishCheck();
+    }
+    const int32 Group = Sequence ? CheckStep/7 : CheckStep;
+    const double Advance = Sequence ? .015 * ((CheckStep%7)-3) : 0;
+    if (!CheckWait)
+    {
+        FString Requested;
+        FParse::Value(Cmd,TEXT("Site="), Requested);
+        bool Jiande = Requested == TEXT("jiande");
+        double West=5, East=7, Face=.5, Lip=1.235;
+        if (Site)
+        {
+            const auto& A = Site->Map.Aisles[0];
+            const int32 R = Site->Map.RackIndex(A.NorthRack);
+            if (!Site->Map.Racks.IsValidIndex(R)) return Farm.Stop(false);
+            const auto& Rack = Site->Map.Racks[R];
+            Jiande = Site->Map.Farm == TEXT("jiande");
+            West=A.West;
+            East=A.East;
+            Face=A.Y+A.Width*.5;
+            Lip=Rack.FirstLip+2*Rack.Pitch;
+        }
+        const auto Shot = FarmDensityPose(Jiande, Group, West, East, Face, Lip, Advance);
+        Camera = EFarmCamera::Free;
+        Farm.View = TEXT("free");
+        Farm.SetLens();
+        Eye = Shot.Eye;
+        Look = Shot.Look;
+        Farm.Observer->GetCameraComponent()->PostProcessSettings.DepthOfFieldFocalDistance = Shot.Focus;
+        bHUD = false;
+        MessageTime = 0;
+        bPaused = true;
+        if (!Sequence || CheckStep%7 == 0) Farm.ResetViewHistory();
+        UE_LOG(LogFarm,Display,TEXT("Matched view=%d site=%s vigor=%.3f eye_cm=%s look=%s focus=%.2f"),
+           CheckStep, Jiande ? TEXT("jiande") : TEXT("fuyang"), Site ? Site->Map.Display.Vigor : -1.,
+           *Eye.ToString(), *Look.ToString(), Shot.Focus);
+    }
+    if (bHoldVelocity) { Farm.SettleMotion(); bHoldVelocity = false; }
+    Observe(0);
+    if (++CheckWait < (Sequence && CheckStep%7 != 0 ? 2 : 32)) return;
+    const FString Name = FString::Printf(TEXT("site-%02d.png"), CheckStep++);
+    FScreenshotRequest::RequestScreenshot(Farm.Output / Name, false, false);
+    CheckWait = 0;
+}
+
+void FFarmExplore::CheckSite()
+{
+    if (FParse::Param(FCommandLine::Get(),TEXT("DensityCheck"))) return CheckDensity();
+    if (!Site || !bLoaded || Page != EFarmPage::World) return Farm.Stop(false);
+    if (CheckFilm()) return;
+    if (FScreenshotRequest::IsScreenshotRequested()) return;
+    const TCHAR* Cmd = FCommandLine::Get();
+    int32 Frames = 26;
+    FParse::Value(Cmd, TEXT("SiteSettle="), Frames);
+    const auto& Aisles = Site->Map.Aisles;
+    const int32 Count = Aisles.Num();
+    int32 Length = Count + 10;
+    FParse::Value(Cmd, TEXT("SiteViews="), Length);
+    const bool Reference = FParse::Param(Cmd, TEXT("ReferenceCheck"));
+    // Measured closed-loop snapshots at peak bending and adjacent settled states.
+    const bool Wind = FParse::Param(Cmd,TEXT("WindCheck"));
+    if (Wind)
+    {
+        if (!Site->bRecorded || Farm.Replay.Num() != 43420 ||
+            Farm.Replay[0].SessionId != TEXT("591dddf6-b88b-4600-8205-3d25830a3a8a"))
+            return Farm.Stop(false);
+        Length = 9;
+    }
+    if (CheckStep >= Length)
+    {
+        if (!Site->Lights.Valid()) return Farm.Stop(false);
+        UE_LOG(LogFarm, Display, TEXT("ExploreCheck passed, site=%s views=%d recorded=%d"),
+               *Site->Map.LayoutId, CheckStep, Site->bRecorded);
+        return FinishCheck();
+    }
+    if (!CheckWait)
+    {
+        bHUD = false;
+        MessageTime = 0;
+        bPaused = true;
+        const auto& A = Aisles[CheckStep % Count];
+        const double TargetX = 100*(A.West + A.East)*.5;
+        Camera = EFarmCamera::Free;
+        Eye = FVector(100*(A.West+.42), -100*A.Y, 161);
+        Look = FRotator(-4,0,0);
+        if (Reference)
+        {
+            // Free camera fit to the aisle in the user-provided video. The XY
+            // coordinates below are UE centimetres. The scientific rig is untouched.
+            Eye = FVector(749.46,-1.09,163.33);
+            Look = FRotator(-9.64,1.135,1.9);
+            FParse::Value(Cmd,TEXT("RefX="),Eye.X);
+            FParse::Value(Cmd,TEXT("RefY="),Eye.Y);
+            FParse::Value(Cmd,TEXT("RefZ="),Eye.Z);
+            FParse::Value(Cmd,TEXT("RefPitch="),Look.Pitch);
+            FParse::Value(Cmd,TEXT("RefYaw="),Look.Yaw);
+            FParse::Value(Cmd,TEXT("RefRoll="),Look.Roll);
+            double StepCm = 600;
+            FParse::Value(Cmd,TEXT("RefStep="),StepCm);
+            Eye.X += CheckStep*StepCm;
+        }
+        else if (Wind)
+        {
+            static const FVector Points[] = {{450.723,-340,41.229}, {649.56,-340,45.47}, {278.064,0,36.52}};
+            static const FRotator Angles[] = {{-10.668,79.665,0}, {-11.61,-78.716,0}, {-12.33,77.985,0}};
+            Eye = Points[CheckStep/3];
+            Look = Angles[CheckStep/3];
+        }
+        else if (CheckStep >= Count)
+        {
+            const auto& First = Aisles[0];
+            Eye = FVector(TargetX, -100*First.Y, 161);
+            switch (CheckStep - Count)
+            {
+            case 0: Look = FRotator(-15,-60,0); break;
+            case 1: Look = FRotator(18,50,0); break;
+            case 2: Eye.X = 100*(First.East-.8); Look = FRotator(-4,155,0); break;
+            case 3: Eye.X = 100*(First.East+.95); Look = FRotator(-8,-90,0); break;
+            case 4: Eye.X = 100*(First.West-1.2); Look = FRotator(-8,-90,0); break;
+            case 5:
+                if (!Site->Map.Tags.IsEmpty())
+                {
+                    const auto Centre = Site->Map.World(Site->Map.Tags[0]);
+                    Eye = FVector(100*Centre.X,-100*Centre.Y,67);
+                }
+                Look = FRotator(-90,0,0);
+                break;
+            case 6: Camera = EFarmCamera::Follow; break;
+            case 7: Camera = EFarmCamera::Orbit; break;
+            case 8: Camera = EFarmCamera::Stroll; Site->Time = .35*Site->Walk.Duration(); break;
+            default: Camera = EFarmCamera::Stroll; Site->Time = Site->Walk.Duration(); break;
+            }
+        }
+        if (Site->bRecorded)
+        {
+            Farm.Step = FMath::Clamp(FMath::RoundToInt((Farm.Replay.Num()-1)*double(CheckStep)/FMath::Max(1,Length-1)),
+                                    0, Farm.Replay.Num()-1);
+            if (Wind)
+            {
+                static constexpr int32 FramesAt[] = {38746,39030,39433,37128,37259,37780,9958,10770,11066};
+                Farm.Step = FramesAt[CheckStep];
+            }
+            ApplyPose();
+        }
+        Farm.View = Camera == EFarmCamera::Free ? TEXT("free") : TEXT("stroll");
+        Farm.SetLens();
+        if (Wind)
+        {
+            static constexpr float Focus[] = {56.72f,52.17f,52.f};
+            Farm.Observer->GetCameraComponent()->PostProcessSettings.DepthOfFieldFocalDistance = Focus[CheckStep/3];
+        }
+        Farm.ResetViewHistory();
+    }
+    if (bHoldVelocity && CheckWait) { Farm.SettleMotion(); bHoldVelocity = false; }
+    Observe(0);
+    if (Reference)
+    {
+        auto* Lens = Farm.Observer->GetCameraComponent();
+        float Fov = 34.3591f, Focus = 255.f;
+        FParse::Value(Cmd,TEXT("RefFov="),Fov);
+        FParse::Value(Cmd,TEXT("RefFocus="),Focus);
+        Lens->bOverrideAspectRatioAxisConstraint = true;
+        Lens->SetAspectRatioAxisConstraint(AspectRatio_MaintainXFOV);
+        Lens->SetFieldOfView(Fov);
+        Lens->PostProcessSettings.DepthOfFieldFocalDistance = Focus;
+        if (!CheckWait)
+            UE_LOG(LogFarm, Display, TEXT("Reference view=%d plants/m=%.3f vigor=%.3f lights=%.3f eye_cm=%s look=%s hfov=%.4f focus_cm=%.2f"),
+                CheckStep, Site->Map.PlantsPerM, Site->Map.Display.Vigor, Site->Lights.Level(INDEX_NONE,INDEX_NONE),
+                *Eye.ToString(), *Look.ToString(), Fov, Focus);
+    }
+    if (Events) Record(TEXT("frame"));
+    if (++CheckWait < FMath::Max(3, Frames)) return;
+    const FString Name = FString::Printf(TEXT("site-%02d.png"), CheckStep);
+    const auto Where = Farm.Observer->GetActorLocation();
+    UE_LOG(LogFarm,Display,TEXT("Site view=%d camera=%d aisle=%s frame=%d xyz_cm=%.2f,%.2f,%.2f"),
+           CheckStep, int32(Camera), *Site->Aisle, Farm.Step, Where.X, -Where.Y, Where.Z);
+    FScreenshotRequest::RequestScreenshot(Farm.Output / Name, false, false);
+    ++CheckStep;
+    CheckWait = 0;
+}

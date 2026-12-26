@@ -94,7 +94,8 @@ def _channel(m, a, b, y, z, depth, height, tile, radius=.0014, bevel=0.):
     xyz[:, :, 1:] = np.vstack((yz, yz[0]))[:, None]
     n = np.column_stack((np.zeros(len(xyz)), np.vstack((normal, normal[0]))))
     uv = np.zeros((len(xyz), 2, 2))
-    perimeter = np.r_[0, np.cumsum(np.linalg.norm(np.diff(xyz[:, 0], axis=0), axis=1))]
+    # Only the YZ section exists before the sweep assigns X to each band.
+    perimeter = np.r_[0, np.cumsum(np.linalg.norm(np.diff(xyz[:, 0, 1:], axis=0), axis=1))]
     bands = max(1, round((b - a) / .36))
     # Keep the grain round on the narrow front rail and the diffuser housings.
     width = (b - a - 2 * bevel) / bands
@@ -121,18 +122,19 @@ def _channel(m, a, b, y, z, depth, height, tile, radius=.0014, bevel=0.):
         m.add(cap, (direction, 0, 0), .5 + (flat - (y, z)) / (depth, height), tile, fan[:, ::direction])
 
 
-def _lead(m, a, y, z):
-    """Feed the transverse splitter through a gland and a 52 mm radius cable bend."""
+def _lead(m, a, y, z, reach=1., *, recessed=False):
+    """Feed the transverse splitter. A shared shelf has less room for the last lead."""
     # Angle the gland towards the raceway so the cord clears the front upright.
-    end = np.array((a - .021, y + .020, z + .012))
-    m.tube([end + (.009, -.012, 0), end], .0052, "ink", 8)
+    end = np.array((a - .021, y + .020 * reach, z + .012))
+    m.tube([end + (.009, -.012 * np.sign(reach), 0), end], .0052, "ink", 8)
     turn = np.linspace(np.arcsin(.6), 0., 7)
-    bend = end + .052 * np.column_stack((.8 - np.cos(turn), .6 - np.sin(turn), np.zeros_like(turn)))
+    radius = .041 if recessed else .052
+    bend = end + radius * np.column_stack((.8 - np.cos(turn), reach * (.6 - np.sin(turn)), np.zeros_like(turn)))
     x, h = bend[-1, 0], z + .012
-    m.tube(np.vstack((bend, (x, y + .071, h))), .0031, "rubber", 7, caps=False)
-    m.tube([(x, y + .070, h), (x, y + .110, h)], .0074, "ink", 10)
-    m.tube([(x, y + .077, h), (x, y + .088, h)], .0092, "wire", 8)
-    m.box((x, y + .109, z + .018), (.020, .022, .018), "duct")
+    m.tube(np.vstack((bend, (x, y + .071 * reach, h))), .0031, "rubber", 7, caps=False)
+    m.tube([(x, y + .070 * reach, h), (x, y + .110 * reach, h)], .0074, "ink", 10)
+    m.tube([(x, y + .077 * reach, h), (x, y + .088 * reach, h)], .0092, "wire", 8)
+    m.box((x, y + .109 * reach, z + .018), (.020, .022, .018), "duct")
 
 
 def _ceiling_light(m, x, y, z, width):
@@ -164,7 +166,7 @@ def _ceiling_light(m, x, y, z, width):
            .0035, "rubber", caps=False)
 
 
-def _grow_tube(m, x, y, z, width, group):
+def _grow_tube(m, x, y, z, width, group, *, wiring=None, reach=1., lod=0):
     """Extrude an opal lens and solid spine. The downward light spans the projected diameter."""
     r = _TUBE_RADIUS
     a, b = x - width / 2, x + width / 2
@@ -175,7 +177,10 @@ def _grow_tube(m, x, y, z, width, group):
     # Roll the luminous surface past both tangents, so the side stays lit at eye level.
     # The back and lens share the seam. UV0 repeats every 16 chips (200 mm) along X.
     seam = 5 * pi / 8
-    for glow, angle in ((True, np.linspace(-seam, seam, 21)), (False, np.linspace(seam, tau - seam, 13))):
+    arc = np.linspace(-seam, seam, 21 if lod == 0 else 11)
+    if lod == 2:
+        arc = np.array([-seam, -pi / 2, -pi / 4, 0, pi / 4, pi / 2, seam])
+    for glow, angle in ((True, arc), (False, np.linspace(seam, tau - seam, (13, 7, 5)[lod]))):
         normal = np.column_stack((np.zeros_like(angle), -np.sin(angle), -np.cos(angle)))
         # The opal shoulder transmits less than the centre. A zero in UV1.y
         # continues to identify the flat lights in existing and research data.
@@ -194,36 +199,49 @@ def _grow_tube(m, x, y, z, width, group):
                   kind=2 if glow else 0, group=group, uv1=circuit)
 
     for end, sign in ((a, -1), (b, 1)):
-        m.tube([(end, y, axis), (end + sign * .014, y, axis)], r + .0006, "tray", 24)
-        m.tube([(end + sign * .001, y, axis), (end + sign * .003, y, axis)], r + .001, "duct", 24)
+        m.tube([(end, y, axis), (end + sign * .014, y, axis)], r + .0006, "tray", (24, 12, 8)[lod])
+        if lod == 0:
+            m.tube([(end + sign * .001, y, axis), (end + sign * .003, y, axis)], r + .001, "duct", 24)
     # Two suspension clips grip the unlit spine, leaving air visible above the tube.
     clip = [(13, 18), (14, 20), (9, 26), (8, 35), (6, 37), (-6, 37),
             (-8, 35), (-9, 26), (-14, 20), (-13, 18)]
     for at in (x - width * .31, x + width * .31):
-        _fold(m, at - .009, at + .009, (y, z), clip, "duct")
+        if lod < 2:
+            _fold(m, at - .009, at + .009, (y, z), clip, "duct")
         m.box((at, y, z + .031), (.014, .015, .014), "offwhite")
-    _lead(m, a, y, z)
+    _lead(wiring if wiring is not None else m, a, y, z, reach, recessed=wiring is not None)
 
 
-def _lamp_bank(m, a, b, deck, group):
+def _lamp_bank(m, a, b, deck, group, *, wiring=None, depth=None, lod=0, lanes=_LED_Y):
     """Three parallel tubes near the aisle, dropped from two crossbars per bay."""
     x, width = (a + b) / 2, b - a - .110
     z = deck - _DROP
     # Connect the glands to a common transverse trunk just behind the post.
-    stop = _LED_Y[-1] + .123
-    m.box((a + .024, stop / 2, z + .031), (.017, stop - .044, .012), "wire")
+    stop = lanes[-1] + .123
+    if depth is not None:
+        stop = min(stop, depth - .005)
+    feed = wiring if wiring is not None else m
+    # The detachable harness must clear both the 44 mm column and its cleat.
+    splitter = a + (.035 if wiring is not None else .024)
+    feed.box((splitter, stop / 2, z + .031), (.017, stop - .044, .012), "wire")
     for dy in (.084, stop - .036):
-        m.box((a + .024, dy, deck - .005), (.014, .015, .010), "duct")
+        feed.box((splitter, dy, deck - .005), (.014, .015, .010), "duct")
     saddle = [(17, 46), (12, 46), (9, 37), (-9, 37), (-12, 46), (-17, 46)]
     for at in (x - width * .31, x + width * .31):
         _fold(m, .006, stop, (at, z), saddle[::-1], "shutter", across=True, kind=0, pitch=.22)
         for dy in (.084, stop - .036):
             m.tube([(at, dy, z + .033), (at, dy, z + .037)], .005, "metal", 6)
-    for y in _LED_Y:
-        _grow_tube(m, x, y, z, width, group)
+    for i, y in enumerate(lanes):
+        reach = 1. if depth is None else min(1., (stop - .013 - y) / .110)
+        if lanes != _LED_Y:
+            # On narrow racks the rear lead turns forwards. Keep its connector
+            # and the middle lead on opposite sides of the cable tray.
+            distance = (.5 * (lanes[2] - lanes[1]) - .015) / .109
+            reach = (.60, distance, -distance)[i]
+        _grow_tube(m, x, y, z, width, group, wiring=feed, reach=reach, lod=lod)
         # One shallow return lobe for the bank, centred over the middle tube.
-        if y == _LED_Y[1]:
-            m.lights[-1]["shoulder_span"] = _LED_Y[-1] - _LED_Y[0] + 2 * _LED_Y[0]
+        if y == lanes[1]:
+            m.lights[-1]["shoulder_span"] = lanes[-1] + lanes[0]
 
 
 def _fibres(m, patches, rng):
@@ -505,13 +523,16 @@ def _hose_path(length, route, rng, reverse):
     return _curve((0, 63, -71), (0, 63, -42), (length, 48, -51), (length, 89, -51), 22)
 
 
-def _dripper(m, x, spread, rng, bay):
+def _dripper(m, x, spread, rng, bay, *, lod=0):
     """A pressure barb, flexible loop and inlet all terminate on solid couplers."""
     y = .063
-    m.tube([(x, y, -.089), (x, y, -.081)], .0055, "ink", 8)
-    m.tube([(x, y, -.083), (x, y, -.076)], .0085, "ink", 12)
-    m.tube([(x, y, -.080), (x, y, -.078)], .0093, "wire", 12, kind=0)
-    m.tube([(x, y, -.076), (x, y, -.071)], .0035, "rubber", 8)
+    if lod == 0:
+        m.tube([(x, y, -.089), (x, y, -.081)], .0055, "ink", 8)
+        m.tube([(x, y, -.083), (x, y, -.076)], .0085, "ink", 12)
+        m.tube([(x, y, -.080), (x, y, -.078)], .0093, "wire", 12, kind=0)
+        m.tube([(x, y, -.076), (x, y, -.071)], .0035, "rubber", 8)
+    else:
+        m.tube([(x, y, -.089), (x, y, -.071)], .006, "ink", 6)
     end = x + spread
     # Consume one bay draw as before. Shape fitting must not move later sockets or labels.
     route = rng.choices(("coil", "front", "arc", "rear"), weights=(16, 30, 33, 21))[0]
@@ -519,10 +540,13 @@ def _dripper(m, x, spread, rng, bay):
     reverse = x - bay > .135 and local.random() < .5  # Clear the shutoff valve at the start of a bay.
     path = _hose_path(abs(spread) * 1000, route, local, reverse)
     path[:, 0] *= np.sign(spread)
-    m.tube((x, 0, 0) + path * .001, .0021, "rubber", 7, caps=False)
-    m.tube([(end, .088, -.051), (end, .112, -.051)], .0037, "ink", 8)
-    m.tube([(end, .091, -.051), (end, .097, -.051)], .0048, "rubber", 8)
-    m.tube([(end, .104, -.051), (end, .112, -.051)], .0075, "duct", 10)
+    if lod:
+        path = path[np.rint(np.linspace(0, len(path) - 1, 12 if lod == 1 else 7)).astype(int)]
+    m.tube((x, 0, 0) + path * .001, .0021, "rubber", (7, 5, 4)[lod], caps=False)
+    m.tube([(end, .088, -.051), (end, .112, -.051)], .0037, "ink", 8 if not lod else 5)
+    if not lod:
+        m.tube([(end, .091, -.051), (end, .097, -.051)], .0048, "rubber", 8)
+        m.tube([(end, .104, -.051), (end, .112, -.051)], .0075, "duct", 10)
     return end
 
 

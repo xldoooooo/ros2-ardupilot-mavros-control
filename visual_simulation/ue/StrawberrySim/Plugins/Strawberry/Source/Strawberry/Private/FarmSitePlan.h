@@ -1,0 +1,26 @@
+// A placement references one immutable part of the site-art-v1 library.
+#pragma once
+
+#include "CoreMinimal.h"
+
+struct FFarmMap;
+
+struct FFarmSiteInstance
+{
+    FString Name;
+    FTransform Placement = FTransform::Identity; // local UE centimetres to world UE centimetres
+    int32 Aisle = INDEX_NONE, Rack = INDEX_NONE, Level = INDEX_NONE;
+    bool bNorth = false; // north rack's south face, local +Y points into the rack in ENU
+    int32 Bay = INDEX_NONE, Patch = INDEX_NONE; // zero-based from west, Patch within Bay
+    // West-to-east ordinal within one face and level. Local X is reversed on
+    // the south rack, so match individual roots by transformed position.
+    int32 FirstPlant = INDEX_NONE, PlantCount = 0;
+};
+
+// The decal painter samples the very same slab atlas column at worn edges.
+int32 FarmFloorVariant(int32 Seed, int32 IX, int32 IY);
+
+// Requires a validated map with resolved aisle extents. Never changes the map.
+// The extended kit contains narrow lamp banks and single-plant clusters.
+bool MakeFarmSitePlan(const FFarmMap& Map, TArray<FFarmSiteInstance>& Instances, FString& Error,
+                      bool bExtended = false, bool bFuyangKit = false);

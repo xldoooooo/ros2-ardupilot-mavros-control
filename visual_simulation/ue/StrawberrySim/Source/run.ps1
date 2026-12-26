@@ -2,7 +2,7 @@
 param(
     [Parameter(Mandatory)][ValidatePattern('^[A-Za-z0-9_-]+$')][string]$Name,
     [switch]$Build, [switch]$Materials, [switch]$Capture,
-    [switch]$Measure, [switch]$Window,
+    [switch]$Measure, [switch]$Window, [switch]$LinuxShipping, [switch]$WinShipping,
     [ValidateSet("Linux","Win64")][string]$Package,
     [ValidatePattern('^[A-Za-z0-9_-]+$')][string]$Game,
     [string[]]$Options = @(),
@@ -86,9 +86,11 @@ public static class FarmGpuScheduler {
     $Process.WaitForExit()
     $Status = $Process.ExitCode
     # A packaged game can exit normally even when the test aborted early.
+    $Passed = "$Output\explore-check.txt"
     if (!$Status -and $Flags -contains '-ExploreCheck' -and
-        (!(Test-Path "$Output\render.log") -or
-         !(Select-String -LiteralPath "$Output\render.log" -SimpleMatch 'ExploreCheck passed' -Quiet))) {
+        !((Test-Path $Passed) -and (Get-Content -LiteralPath $Passed -Raw).Trim() -eq 'passed') -and
+        !((Test-Path "$Output\render.log") -and
+          (Select-String -LiteralPath "$Output\render.log" -SimpleMatch 'ExploreCheck passed' -Quiet))) {
         Write-Warning 'ExploreCheck did not reach the end of the interactive tour.'
         $Status = 2
     }
@@ -113,8 +115,10 @@ function Invoke-Viewer([string]$Stage, [string[]]$Flags) {
 }
 if ($Materials) {
     $Flags = @('-run=pythonscript', '-AllowCommandletRendering', "-script=$Project\Content\Python\farm_material.py")
+    if ($Options -contains '-SiteMaterials') { $Flags += '-SiteMaterials' }
     if ($Options -contains '-AircraftMaterials') { $Flags += '-AircraftMaterials' }
     if ($Options -contains '-FixtureMaterials') { $Flags += '-FixtureMaterials' }
+    if ($Options -contains '-ShutterMaterial') { $Flags += '-ShutterMaterial' }
     Invoke-Viewer 'materials' $Flags
 }
 if ($Capture -or $Game) {
@@ -137,6 +141,9 @@ if ($Capture -or $Game) {
     $Render += $Options
     if ($Game) {
         $Exe = "$Runs\dist\$Game\Windows\StrawberrySim\Binaries\Win64\StrawberrySim.exe"
+        if (!(Test-Path -LiteralPath $Exe)) {
+            $Exe = Join-Path (Split-Path $Exe) 'StrawberrySim-Win64-Shipping.exe'
+        }
         $Render += @('-dx12', '-unattended', '-NoSound', '-NoSplash', '-NoMessaging',
             '-NoTrace', '-DisablePlugins=ModelContextProtocol,UdpMessaging,TcpMessaging', "-abslog=$Output\render.log")
         Invoke-Render $Exe $Render
@@ -145,15 +152,25 @@ if ($Capture -or $Game) {
     }
 }
 if ($Package) {
+    if (($Options -contains '-Sites') -and
+        ($Package -ne 'Win64' -or $Options -notcontains '-Sample' -or $Options -notcontains '-Explore')) {
+        throw 'Use -Sites with Win64 -Sample -Explore'
+    }
     $Destination = Join-Path "$Runs\dist" $Name
     if (Test-Path $Destination) {throw 'Archive already exists'}
-    $Cook = @('BuildCookRun', "-project=$File", '-nop4', "-platform=$Package", '-clientconfig=Development',
+    if ($LinuxShipping -and $Package -ne 'Linux') { throw 'LinuxShipping requires -Package Linux' }
+    if ($WinShipping -and $Package -ne 'Win64') { throw 'WinShipping requires -Package Win64' }
+    $Config = if ($LinuxShipping -or $WinShipping) { 'Shipping' } else { 'Development' }
+    $Cook = @('BuildCookRun', "-project=$File", '-nop4', "-platform=$Package", "-clientconfig=$Config",
         '-map=/Engine/Maps/Entry', '-build', '-cook', '-pak', '-stage', '-archive', "-archivedirectory=$Destination",
         '-nodebuginfo', '-unattended', '-utf8output')
     if ($Package -eq 'Win64') { $Cook += '-ubtargs=-CompilerVersion=14.50.35737' }
     & "$Engine\Build\BatchFiles\RunUAT.bat" @Cook > "$Output\package.log"
     $Code = $LASTEXITCODE
-    Set-Content "$Output\package.rc" $Code
+    Set-Content "$Output\cook.rc" $Code
+    # A successful cook is only the first step. Keep a failure indicator
+    # until the data, launchers and transfer archive are all complete.
+    Set-Content "$Output\package.rc" $(if ($Code) { $Code } else { 1 })
     Get-Content "$Output\package.log" -Tail 10
     if ($Code) {exit $Code}
     if ($Package -eq 'Win64') {
@@ -183,6 +200,10 @@ if ($Package) {
                         Copy-Item "$Source\aircraft\$Model\$FileName" $Target
                     }
                 }
+                if ($Options -contains '-Sites') {
+                    & 'F:\UE\Workspace\Env9\Scripts\python.exe' -B "$PSScriptRoot\site_data.py" "$Runs\data" $Root
+                    if ($LASTEXITCODE) { throw 'Failed to verify and stage site data' }
+                }
                 Copy-Item "$Project\Source\Explore.cmd" $Root
                 Copy-Item "$Project\Content\Explore\OFL.txt" "$Root\Explore-Fonts.txt"
             }
@@ -194,7 +215,12 @@ if ($Package) {
         $WindowScript | Set-Content -Encoding ascii "$Root\TestWindow.cmd"
     }
     # Transfer only the staged game. Each architecture uses its native product.
-    tar -cf "$Output\$Package.tar" -C $Destination .
+    if ($Package -eq 'Linux') {
+        & 'F:\UE\Workspace\Env9\Scripts\python.exe' -B "$PSScriptRoot\linux_tar.py" $Destination "$Output\Linux.tar"
+    } else {
+        tar -cf "$Output\$Package.tar" -C $Destination .
+    }
     if ($LASTEXITCODE) {exit $LASTEXITCODE}
+    Set-Content "$Output\package.rc" 0
 }
 exit 0

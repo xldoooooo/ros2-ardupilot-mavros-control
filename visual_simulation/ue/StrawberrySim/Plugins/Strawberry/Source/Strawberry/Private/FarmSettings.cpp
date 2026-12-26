@@ -8,8 +8,8 @@ const FFarmChoice& FFarmSettings::Field(int32 Id)
 {
     static const TArray<FString> Toggle = {TEXT("关闭"), TEXT("开启")};
     static const FFarmChoice Fields[] = {
-        {TEXT("preset"), TEXT("画质预设"), TEXT("巡检原画沿用已验收的照明和反射。\n均衡与流畅会降低内部渲染分辨率。"),
-         {TEXT("流畅"), TEXT("均衡"), TEXT("巡检原画"), TEXT("自定义")}, 2},
+        {TEXT("preset"), TEXT("画质预设"), TEXT("最高画质使用全分辨率反射和精细植被。\n巡检原画保留原版照明，自动调整植被细节。"),
+         {TEXT("流畅"), TEXT("均衡"), TEXT("巡检原画"), TEXT("自定义"), TEXT("最高画质")}, 2},
         {TEXT("scale"), TEXT("渲染比例"), TEXT("只调整三维画面的渲染分辨率。\n菜单和文字保持输出分辨率。"),
          {TEXT("50%"), TEXT("67%"), TEXT("80%"), TEXT("90%"), TEXT("100%")}, 4},
         {TEXT("gi"), TEXT("Lumen 全局光照"), TEXT("间接光照影响层架下方的明暗。\n关闭后，阴影中的细节会减少。"), Toggle, 1},
@@ -41,21 +41,34 @@ FFarmSettings::FFarmSettings()
     for (int32 I = 0; I < Count; ++I) Value[I] = Field(I).Default;
 }
 
+void FFarmSettings::SelectPreset(int32 Level)
+{
+    // Index 3 remains the custom state in existing Explore.json files.
+    if (Level < 0 || Level == 3 || Level > 4) return;
+    Value[Preset] = Level;
+    for (int32 I = Scale; I <= Plants; ++I) Value[I] = Field(I).Default;
+    for (int32 I = Focus; I <= Fog; ++I) Value[I] = Field(I).Default;
+    Value[Scale] = Level >= 2 ? 4 : Level + 1;
+    Value[Shadows] = FMath::Min(Level, 2);
+    if (!Level) Value[Reflections] = 1;
+    if (Level == 4)
+    {
+        Value[Reflections] = 3;
+        Value[Plants] = 2;
+    }
+}
+
 void FFarmSettings::Change(int32 Id, int32 Direction)
 {
-    const int32 N = Id == Preset ? 3 : Field(Id).Options.Num();
-    if (Id == Preset && Value[Id] == 3) Value[Id] = Direction > 0 ? -1 : 3;
-    Value[Id] = (Value[Id] + N + Direction) % N;
+    const int32 N = Field(Id).Options.Num();
+    int32 Next = (Value[Id] + N + Direction) % N;
     if (Id == Preset)
     {
-        const int32 Level = Value[Preset];
-        for (int32 I = Scale; I <= Plants; ++I) Value[I] = Field(I).Default;
-        for (int32 I = Focus; I <= Fog; ++I) Value[I] = Field(I).Default;
-        Value[Scale] = Level == 2 ? 4 : Level + 1;
-        Value[Shadows] = Level;
-        if (!Level) Value[Reflections] = 1;
+        if (Next == 3) Next += Direction;
+        return SelectPreset(Next);
     }
-    else if (Id <= Plants || Id >= Focus) Value[Preset] = 3;
+    Value[Id] = Next;
+    if (Id <= Plants || Id >= Focus) Value[Preset] = 3;
 }
 
 bool FFarmSettings::Read(const FString& Path)

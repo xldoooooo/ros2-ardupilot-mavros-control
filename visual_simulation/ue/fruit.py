@@ -209,15 +209,18 @@ def _socket_uv(seeds, rims):
 
 
 @cache
-def _pattern(tile, lod):
+def _pattern(tile, lod, aisle=False):
     """Share one immutable topology and relief field per ripeness and level."""
-    count, rows = ((32, 2), (26, 16), (12, 8))[lod]
+    if aisle:
+        count, rows = ((20, 12), (10, 6), (7, 3), (5, 2))[lod]
+    else:
+        count, rows = ((32, 2), (26, 16), (12, 8))[lod]
     u = np.linspace(0, 1, count + 1)
     v = 0.5 - 0.5 * np.cos(np.pi * np.arange(1, rows + 1) / (rows + 1))
-    if lod == 0:
+    if lod == 0 and not aisle:
         v = [0.003, 0.997]
     uv = np.stack(np.meshgrid(u, v), axis=-1).reshape(-1, 2)
-    if lod == 0:
+    if lod == 0 and not aisle:
         seeds = achene_positions(tile)
         uv, faces, relief = _dimples(seeds, _socket_uv(seeds, uv))
     else:
@@ -235,16 +238,16 @@ def _pattern(tile, lod):
         )
     )
     uv = np.vstack((uv, np.column_stack((end_u, np.zeros(count))), np.column_stack((end_u, np.ones(count)))))
-    if lod == 0:
+    if lod == 0 and not aisle:
         relief = np.vstack((relief, np.zeros((count * 2, 4))))
         return uv, faces, relief
     return uv, faces, None
 
 
-def _skin(tile, lod, length, rng, pigment, girth):
+def _skin(tile, lod, length, rng, pigment, girth, aisle=False):
     """An off-round shoulder leads into a taper and a softly rounded tip."""
     # Keep the fitted axis and shoulder profile, but match the sockets to the visible skin.
-    uv, faces, relief = _pattern(pigment, lod)
+    uv, faces, relief = _pattern(pigment, lod, aisle)
     u, v = uv.T
     if relief is not None:
         u = u + relief[:, 3]
@@ -256,7 +259,11 @@ def _skin(tile, lod, length, rng, pigment, girth):
     # UC Davis, California harvests, doi:10.25338/B8V308 (CC0).
     # 1,609 caliper pairs give H/W P10/50/90 of 0.91/1.06/1.22. Scanned
     # profiles support lowering the widest section by 5–9% of fitted height.
-    if tile == "ripe":
+    if aisle:
+        # Mixed trusses along the gutter have a broad pale shoulder and
+        # a tapered end. Keep the fitted pedicel-to-tip length at every age.
+        shoulder = 0.22 + 0.082 * np.cos(skew)
+    elif tile == "ripe":
         slender = (spread - 1.53) / (2.17 - 1.53)
         length = min(length, 2 + 0.70 * slender**2.6)
         taper += 0.68 * (1 - slender)
@@ -273,16 +280,19 @@ def _skin(tile, lod, length, rng, pigment, girth):
         # kernels relative to their material samples or changing either pole.
         f = f + f * (1 - f) * (0.081 * np.sin(3 * a + phase + 7 * f) + 0.078 * np.sin(2 * a - 5 * f + end))
         a = a + 0.047 * np.sin(2 * a + 7 * f + skew) + 0.031 * np.sin(3 * a - 14 * f + end)
-        if tile == "ripe" and lod < 2:
+        if aisle or (tile == "ripe" and lod < 2):
             # Spread out the tip rings. On the coarsest mesh keep the ring at maximum girth.
             f = f / (1 + shoulder * (1 - f))
-        r = np.sqrt(f * (1 - f)) * (1.28 + 1.78 * (1 - f) ** spread + taper * f**4)
+        if aisle:
+            r = np.sqrt(f * (1 - f)) * (1.13 + 1.88 * (1 - f) ** (0.88 * spread) + 0.49 * taper * f**4)
+        else:
+            r = np.sqrt(f * (1 - f)) * (1.28 + 1.78 * (1 - f) ** spread + taper * f**4)
         r *= 1 + broad * np.cos(2 * a + phase) + 0.029 * np.sin(3 * a + 0.86 * f + skew)
         r *= 1 + 0.013 * np.sin(5 * a - f * 4 + end) + 0.007 * np.sin(8 * a + f * 6)
         r *= 1 + waist * (f - 0.23) * f
         r *= girth
         z = -length * f * (1 - 0.39 * np.exp(-f * 21))
-        if tile == "ripe":
+        if aisle or tile == "ripe":
             z -= length * shoulder * f * (1 - f)
         z += 0.055 * np.cos(3 * a + phase) * f * np.exp(1 - f / 0.19) / 0.19 * (1 - f)
         z += 0.063 * np.cos(a + phase) * np.sin(np.pi * f) * (1 - 0.65 * f)
@@ -298,10 +308,15 @@ def _skin(tile, lod, length, rng, pigment, girth):
         normal = _unit(np.cross(dv + relief[:, 2:3] * normal, du + relief[:, 1:2] * normal))
     normal[v == 0] = (0, 0, 1)
     normal[v == 1] = (0, 0, -1)
+    if aisle and tile == "blush":
+        # Progress from creamy white shoulders to a pink or coral tip.
+        # The shared UV pattern is cached. Keep the remap local to this berry.
+        uv = uv.copy()
+        uv[:, 1] -= (0.52 + 0.24 * np.sin(phase)) * v * (1 - v)
     return p, normal, _uv(pigment, uv), faces
 
 
-def _calyx(lod, rng):
+def _calyx(lod, rng, *, outer_only=False):
     """Alternate broad sepals and smaller bracts, curling each about its midrib."""
     rows, cols = ((16, 7), (6, 3), (3, 2))[lod]
     count = int(rng.integers(5, 7)) * 2
@@ -343,6 +358,11 @@ def _calyx(lod, rng):
     lengthwise = 1 - s + 0.19 * np.cos(3 * heading) * s * (1 - s)
     uv = np.stack((0.5 + 0.5 * across, lengthwise), axis=-1)
     coords = np.where(short[..., None], _uv(CALYX[1], uv), _uv(CALYX[0], uv))
+    if outer_only:
+        # Keep the long outer sepals as a five- or six-point star for the
+        # middle aisle view, sharing the near mesh's angles and curvature.
+        points, normals, coords = points[::2], normals[::2], coords[::2]
+        count //= 2
     faces = (_grid(rows, cols)[None, :] + (np.arange(count) * rows * cols)[:, None]).ravel()
     blades = (points.reshape(-1, 3), normals.reshape(-1, 3), coords.reshape(-1, 2), faces)
     if lod == 0:
@@ -415,10 +435,11 @@ def _ripening(crown, radius, root):
     return "greenfruit", 0.84
 
 
-def berry_mesh(crown, axis, radius, tile, joint, root, tip, lod=0, seed=0, *, clustered=False):
+def berry_mesh(crown, axis, radius, tile, joint, root, tip, lod=0, seed=0, *, clustered=False, aisle=False):
     """Return local ENU Rig vertices and flat indices for one weighted fruit.
 
     Axis supplies the unloaded crown-to-tip vector in metres. Root and tip define the joint.
+    The four aisle levels share the skin profile but leave achene relief to the atlas.
     """
     rng = np.random.default_rng(seed)
     z = _unit(-np.asarray(axis, dtype=float))
@@ -427,8 +448,12 @@ def berry_mesh(crown, axis, radius, tile, joint, root, tip, lod=0, seed=0, *, cl
     pigment, girth = tile, 1.0
     if tile == "ripe" and clustered:
         pigment, girth = _ripening(crown, radius, root)
-    skin = _skin(tile, lod, np.linalg.norm(axis) / radius, rng, pigment, girth)
-    layers = [skin, *_calyx(lod, rng)]
+    skin = _skin(tile, lod, np.linalg.norm(axis) / radius, rng, pigment, girth, aisle)
+    layers = [skin]
+    if not aisle or lod < 2:
+        layers.extend(_calyx(lod + int(aisle), rng))
+    elif lod == 2:
+        layers.extend(_calyx(2, rng, outer_only=True))
     vertices = np.zeros((sum(len(layer[0]) for layer in layers), 14), dtype="<f4")
     indices, start = [], 0
     for points, normals, uv, faces in layers:

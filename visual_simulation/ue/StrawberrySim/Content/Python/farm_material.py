@@ -105,8 +105,8 @@ def build(name):
             hall = scalar("Hall", 0, 450)
         if name == "Plant":
             put(custom(-850, """float cell = dot(floor(Coord * 8),float2(1,8));
-                       return clamp(Relief.g - ((cell >= 48 && cell <= 51) ? .072 * Exhibit : 0),.19,.95);""",
-                       1, Relief=relief, Exhibit=exhibit, Coord=coord), "ROUGHNESS")
+                       return clamp(Relief.g + (Kind.y == 13 ? .07 : 0) - ((cell >= 48 && cell <= 51) ? .072 * Exhibit : 0),.19,.95);""",
+                       1, Relief=relief, Exhibit=exhibit, Coord=coord, Kind=kind), "ROUGHNESS")
         elif moving:
             put(custom(-850, "return clamp(Relief.g,.13,.95);", 1, Relief=relief), "ROUGHNESS")
         point = node("WorldPosition", -1300, -680, world_position_shader_offset=offsets.WPT_CAMERA_RELATIVE)
@@ -136,10 +136,11 @@ def build(name):
                            float tile = dot(floor(Coord * 8),float2(1,8));
                            float gain = tile >= 48 && tile <= 51 ? Scatter : 1;
                            float3 thin = Pigment * float3(1.36,1.21,.69) * gain;
-                           return saturate(lerp(baseline,thin,Exhibit) * Relief.b);""",
+                           return saturate(lerp(baseline,thin,Exhibit) * Relief.b * (Kind.y == 13 ? 1.13 : 1));""",
                            Albedo=atlas, Relief=relief, Pigment=pigment, Exhibit=exhibit, Coord=coord,
-                           Scatter=scalar("LeafScatter", 1, -42)), "SUBSURFACE_COLOR")
-                put(scalar("LeafSpecular", .25, 110), "SPECULAR")
+                           Kind=kind, Scatter=scalar("LeafScatter", 1, -42)), "SUBSURFACE_COLOR")
+                put(custom(110, "return Spec * (Kind.y == 13 ? .78 : 1);", 1,
+                           Kind=kind, Spec=scalar("LeafSpecular", .25, 110)), "SPECULAR")
             else:
                 put(custom(-180, "return Albedo * float3(1,.6,.46) * Relief.b;",
                            Albedo=atlas, Relief=relief), "SUBSURFACE_COLOR")
@@ -147,10 +148,12 @@ def build(name):
                 put(scalar("SkinSpecular", .50, 260), "SPECULAR")
             # Velocity pass needs the preceding solved pose as well as the current one.
             switch = node("PreviousFrameSwitch", -185, 740)
+            cluster = node("PerInstanceCustomData", -1740, 900, data_index=0)
+            indices = node("TextureObjectParameter", -1740, 1140, parameter_name="Indices", texture=default)
             for y, key, pin in ((650, "Motion", "Current Frame"), (1140, "Previous", "Previous Frame")):
                 table = node("TextureObjectParameter", -1320, y, parameter_name=key, texture=default)
                 offset = custom(y, (SHADERS / "Canopy.ush").read_text(), StateTex=table, First=first,
-                                Joint=joint, Lever=lever, Kind=kind)
+                                Joint=joint, Lever=lever, Kind=kind, Cluster=cluster, Indices=indices)
                 connect(offset, switch, pin)
             put(switch, "WORLD_POSITION_OFFSET")
         else:
@@ -173,7 +176,40 @@ def build(name):
         LIB.set_base_material_usage(material, ue.MaterialUsage.MATUSAGE_NANITE, True)
         if not LIB.has_material_usage(material, ue.MaterialUsage.MATUSAGE_NANITE):
             raise RuntimeError("Nanite usage missing on the rack material")
+    if moving or name == "Farm":
+        LIB.set_base_material_usage(material, ue.MaterialUsage.MATUSAGE_INSTANCED_STATIC_MESHES, True)
     LIB.recompile_material(material)
+    if not assets.save_loaded_asset(material, False):
+        raise RuntimeError(path)
+
+
+def build_print():
+    """Lit floor prints and signs with actual holes over the visible slab."""
+    library = ue.MaterialEditingLibrary
+    assets = ue.EditorAssetLibrary
+    path = "/Game/Farm/M_Print"
+    if assets.does_asset_exist(path):
+        material = ue.load_asset(path)
+        library.delete_all_material_expressions(material)
+    else:
+        material = ue.AssetToolsHelpers.get_asset_tools().create_asset(
+            "M_Print", "/Game/Farm", ue.Material, ue.MaterialFactoryNew())
+    material.set_editor_property("blend_mode", ue.BlendMode.BLEND_MASKED)
+    material.set_editor_property("opacity_mask_clip_value", 0.5)
+    material.set_editor_property("two_sided", True)
+    atlas = library.create_material_expression(material, ue.MaterialExpressionTextureSampleParameter2D, -640, -240)
+    atlas.set_editor_property("texture", ue.load_asset("/Engine/EngineResources/DefaultTexture"))
+    atlas.set_editor_property("parameter_name", "Atlas")
+    rough = library.create_material_expression(material, ue.MaterialExpressionScalarParameter, -460, 80)
+    rough.set_editor_property("parameter_name", "Roughness")
+    rough.set_editor_property("default_value", 145 / 255)
+    prop = ue.MaterialProperty
+    for source, channel, target in ((atlas, "", prop.MP_BASE_COLOR),
+                                    (atlas, "A", prop.MP_OPACITY_MASK),
+                                    (rough, "", prop.MP_ROUGHNESS)):
+        if not library.connect_material_property(source, channel, target):
+            raise RuntimeError(f"M_Print connection failed for {target}")
+    library.recompile_material(material)
     if not assets.save_loaded_asset(material, False):
         raise RuntimeError(path)
 
@@ -183,5 +219,9 @@ if "-AircraftMaterials" in ue.SystemLibrary.get_command_line():
     models = ("Optics",)
 elif "-FixtureMaterials" in ue.SystemLibrary.get_command_line():
     models = ("Farm",)
+elif "-SiteMaterials" in ue.SystemLibrary.get_command_line():
+    models = ("Farm", "Plant", "Berry")
+if "Plant" in models:
+    build_print()
 for model in models:
     build(model)

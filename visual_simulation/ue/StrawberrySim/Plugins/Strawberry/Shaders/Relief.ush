@@ -14,7 +14,7 @@ float det = dot(x, a);
 float3 grad;
 #if !FARM_SKIN
 float cell = dot(floor(Coord * 8), float2(1,8));
-float scale = Kind.y == 5 ? .18 : Kind.y == 3 ? .075 : .008;
+float scale = Kind.y == 5 ? .18 : (Kind.y == 3 || Kind.y == 13) ? .075 : .008;
 #if FARM_PLANT
 if (cell >= 48 && cell <= 51) scale = lerp(scale, .125, Exhibit);
 #else
