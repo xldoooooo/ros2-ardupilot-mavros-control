@@ -7,6 +7,7 @@ physical state. Each camera validates and delivers original JPEGs independently.
 import hashlib
 import heapq
 import json
+import multiprocessing
 import queue
 import threading
 import time
@@ -30,6 +31,69 @@ def _distribution(samples):
     if len(samples):
         return dict(zip(("median", "p95", "p99", "max"),
                         np.percentile(samples, [50, 95, 99, 100]).tolist()))
+
+
+def _project_labels(pipe, renderer, blind):
+    """Own the frozen CPU renderers. No camera pixels or flight interfaces enter this process."""
+    with pipe:
+        while True:
+            try:
+                pose, t, occluded = pipe.recv()
+            except EOFError:
+                return
+            try:
+                selected = blind if occluded else renderer
+                if selected is None:
+                    raise ValueError("缺少遮挡标注场景")
+                started = time.monotonic_ns()
+                labels = selected.annotations(pose, t=t)
+                elapsed = time.monotonic_ns() - started
+            except Exception as exc:  # noqa: BLE001 - the archive must settle the failed exposure.
+                pipe.send((None, f"{type(exc).__name__} {exc}"))
+            else:
+                pipe.send((labels, elapsed))
+
+
+class _AnnotationWorker:
+    """One synchronous caller, the UE navigation archive. Leave the flight GIL to the live streams."""
+
+    def __init__(self, renderer, blind):
+        context = multiprocessing.get_context("spawn")
+        self.pipe, peer = context.Pipe()
+        self.process = context.Process(target=_project_labels, args=(peer, renderer, blind),
+                                       name="rig-annotations", daemon=True)
+        try:
+            with peer:
+                self.process.start()
+            # Warm both existing renderers before the FDM clock starts. This also
+            # verifies that the child received the fully resolved scene and lens.
+            for occluded, selected in ((False, renderer), (True, blind)):
+                if selected is not None:
+                    self.project([0., 0., selected.ground.z + 1., 0., 0., 0.], 0., occluded)
+        except BaseException:
+            self.close()
+            raise
+
+    def project(self, pose, t, occluded):
+        try:
+            self.pipe.send((pose, t, occluded))
+            labels, duration = self.pipe.recv()
+        except (EOFError, OSError) as exc:
+            raise RuntimeError("UE 下视标注进程连接中断") from exc
+        if labels is None:
+            raise RuntimeError(f"UE 下视标注失败 {duration}")
+        return labels, duration
+
+    def close(self):
+        if self.pipe.closed:
+            return
+        self.pipe.close()
+        if self.process.pid is not None:
+            self.process.join()
+        code = self.process.exitcode
+        self.process.close()
+        if code:
+            raise RuntimeError(f"UE 下视标注进程异常退出 {code}")
 
 
 class _Channel:
@@ -56,6 +120,7 @@ class _Channel:
         self.writer = threading.Thread(target=self._archive, name="save-" + self.name, daemon=True)
         self.archive_peak = 0
         self.archive_wait, self.writes = [], []
+        self.annotation_compute, self.annotation_wait = [], []
         self.expected = self.idle = self.peak = self.decoded = self.out_of_order = 0
         self.last = -1
         self.dropped = Counter()
@@ -248,10 +313,19 @@ class _Channel:
             row.update(saved_ns=time.time_ns(), write_s=(time.monotonic_ns() - start) * 1e-9)
             self.writes.append(row["write_s"] * 1000)
         if self.down:
-            labels = feed.blind if row["occluded"] else feed.renderer
-            started = time.monotonic_ns()
-            nav["annotations"] = labels.annotations(pose, t=row["t"])
-            nav.update(annotation_s=(time.monotonic_ns() - started) * 1e-9,
+            if self.rig.annotator is not None:
+                started = time.monotonic_ns()
+                nav["annotations"], compute = self.rig.annotator.project(pose, row["t"], row["occluded"])
+                elapsed = time.monotonic_ns() - started
+                nav.update(annotation_compute_s=compute * 1e-9, annotation_wait_s=(elapsed - compute) * 1e-9)
+                self.annotation_compute.append(compute * 1e-6)
+                self.annotation_wait.append((elapsed - compute) * 1e-6)
+            else:
+                labels = feed.blind if row["occluded"] else feed.renderer
+                started = time.monotonic_ns()
+                nav["annotations"] = labels.annotations(pose, t=row["t"])
+                elapsed = time.monotonic_ns() - started
+            nav.update(annotation_s=elapsed * 1e-9,
                        write_s=row["write_s"], saved_ns=row["saved_ns"],
                        archive_depth=row["archive_depth"], archive_wait_s=row["archive_wait_s"])
             for key in ("gpu_draw", "gpu_read"):
@@ -274,7 +348,7 @@ class _Channel:
 
     def summary(self):
         intervals = np.diff(self.arrivals) * 1e-6
-        return {
+        summary = {
             "expected": self.expected, "delivered": len(self.arrivals), "decoded": self.decoded,
             "missing": self.expected - len(self.arrivals), "unsubscribed": self.idle,
             "drops": dict(self.dropped), "out_of_order": self.out_of_order,
@@ -285,6 +359,10 @@ class _Channel:
             "interval_ms": _distribution(intervals), "latency_ms": _distribution(self.latencies),
             "source_offset_ms": _distribution(self.offsets), "worst": self.worst,
         }
+        if self.down and self.rig.annotator is not None:
+            summary.update(annotation_compute_ms=_distribution(self.annotation_compute),
+                           annotation_wait_ms=_distribution(self.annotation_wait))
+        return summary
 
     def close(self):
         self.encoders.shutdown()
@@ -318,9 +396,12 @@ class RigFeed:
         self.log = AsyncLines(self.rec.path / "exposures.jsonl")
         self.owner = ThreadPoolExecutor(1, thread_name_prefix="rig-render")
         self.backend = None
+        self.annotator = None
         parents = set(feed.cfg["camera_rig"].get("scene_parents", []))
         self.parents = [b for b in self.scene["world"].get("boxes", []) if b["id"] in parents]
         try:
+            if feed.ue:
+                self.annotator = _AnnotationWorker(feed.renderer, feed.blind)
             device = self.owner.submit(self._prepare).result()
             routes = {}
             for name, camera in self.rig.cameras.items():
@@ -341,6 +422,8 @@ class RigFeed:
             if previews and feed.cfg.get("rig_retention") != "events":
                 self.previews = PreviewReaders(self.rec.path, previews)
             pipeline = {"session_id": self.clock.session_id, "exposures": "exposures.jsonl", "cameras": routes}
+            if self.annotator is not None:
+                pipeline["annotation_pid"] = self.annotator.process.pid
             self.rec.update(rig_pipeline=pipeline, **{feed.cfg["video"]["backend"] + "_device": device})
         except Exception:
             self.close()
@@ -537,6 +620,11 @@ class RigFeed:
                 self.owner.submit(self.backend.close).result()
         finally:
             self.owner.shutdown()
+            if self.annotator is not None:
+                try:
+                    self.annotator.close()
+                except RuntimeError as exc:
+                    self.fatal(self.media, exc)
             try:
                 self.log.close()
             except RuntimeError as exc:

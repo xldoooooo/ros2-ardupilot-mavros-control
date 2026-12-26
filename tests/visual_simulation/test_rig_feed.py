@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import multiprocessing
 import os
 import queue
 import socket
@@ -17,14 +18,14 @@ import numpy as np
 import pytest
 
 from visual_simulation.__main__ import _expand, _resolve
-from visual_simulation.camera import load_camera, scene_camera
+from visual_simulation.camera import Renderer, load_camera, scene_camera
 from visual_simulation.camera_rig import editable_rig, load_rig
 from visual_simulation.experiment import load_experiment, navigation_lenses
 from visual_simulation.recording import Recorder, Recording, write_json
 from visual_simulation.scene import load_scene
 from visual_simulation.sitl.feed import Feed
 from visual_simulation.sitl.odometry import MAX_PENDING, MEASUREMENT, RECEIPT, Publisher
-from visual_simulation.sitl.rig_feed import RigFeed
+from visual_simulation.sitl.rig_feed import RigFeed, _AnnotationWorker
 from visual_simulation.sitl.rig_outputs import CameraTopics, MjpegStream, PreviewReaders
 from visual_simulation.sitl.tap import HEADER, PACKET_SIZE, burst_reader
 
@@ -213,6 +214,7 @@ def test_one_physics_snapshot_and_one_jpeg_per_source_tick(monkeypatch, tmp_path
     rig = _rig()
     rig["instances"][0]["fps"] = 60
     with _feed(monkeypatch, tmp_path, _config(rig), backend) as (feed, media, messages):
+        assert feed.rig.annotator is None
         for i in range(5):
             _sample(feed, i)
         feed.rig.drain_media()
@@ -324,6 +326,78 @@ class _Async(_Egl):
             name = item["camera_id"]
             results[name] = self.blocked if name == self.block and item["seq"] == 0 else ready
         return results
+
+
+def test_annotation_worker_matches_frozen_renderers_including_blind_and_moving_cover():
+    scene = load_scene("standard")
+    scene["configured_tags"] = scene["tags"]
+    scene["world"] = {"boxes": [{"id": "cover", "center": [0, 0, .5], "size": [.2, .2, .15],
+                                  "active_s": [.75, 2.]}]}
+    regular = Renderer(scene, "standard")
+    blind = Renderer(dict(scene, tags=[]), "standard")
+    pose = [0, 0, 1.5, 0, 0, 0]
+    worker = _AnnotationWorker(regular, blind)
+    try:
+        pid = worker.process.pid
+        assert pid != os.getpid() and worker.process.is_alive()
+        with pytest.raises(RuntimeError, match="标注失败.*位姿"):
+            worker.project([1, 2], 0., False)
+        original, _ = worker.project(pose, .5, False)
+        covered, _ = worker.project(pose, 1., False)
+        hidden, _ = worker.project(pose, .5, True)
+        assert original == regular.annotations(pose, t=.5)
+        assert covered == regular.annotations(pose, t=1.)
+        assert hidden == blind.annotations(pose, t=.5)
+        assert original["tags"] and original["lines"] and not hidden["tags"]
+        assert original != covered
+    finally:
+        worker.close()
+    assert worker.pipe.closed and pid not in {child.pid for child in multiprocessing.active_children()}
+
+
+def test_annotation_worker_reaps_child_on_warmup_failure():
+    renderer = Renderer("tags", "standard")
+    renderer.camera["K"][0][0] = 0  # Simulate a malformed snapshot reaching the child.
+    children = set(multiprocessing.active_children())
+    with pytest.raises(RuntimeError, match="标注失败"):
+        _AnnotationWorker(renderer, None)
+    assert not set(multiprocessing.active_children()) - children
+
+
+def test_ue_down_archive_preserves_labels_bytes_and_reports_worker_wait(monkeypatch, tmp_path):
+    rig = _rig()
+    rig["instances"][0]["fps"] = 60
+    backend = _Async()
+    with _feed(monkeypatch, tmp_path, _config(rig, "ue"), backend) as (feed, media, _):
+        worker = feed.rig.annotator
+        assert worker.process.pid == feed.rec.manifest["rig_pipeline"]["annotation_pid"]
+        for slot in range(5):
+            _sample(feed, slot)
+        feed.rig.drain_media()
+        assert not feed.error and not media.dropped and len(media.received) == 11
+    assert worker.pipe.closed
+    frames = Recording(tmp_path).streams["frames"]
+    assert [row["seq"] for row in frames] == list(range(5))
+    for row in frames:
+        assert row["annotations"] == feed.renderer.annotations([0, 0, 1, 0, 0, 0], t=row["t"])
+        assert (tmp_path / row["path"]).read_bytes() == backend.image
+        assert row["annotation_s"] == pytest.approx(row["annotation_compute_s"] + row["annotation_wait_s"])
+        assert row["annotation_wait_s"] >= 0
+    summary = feed.rec.manifest["rig_capture"]["cameras"]
+    assert summary["down"]["annotation_wait_ms"]["max"] == pytest.approx(
+        max(row["annotation_wait_s"] for row in frames) * 1000)
+    assert "annotation_wait_ms" not in summary["gimbal_left"]
+
+
+def test_annotation_worker_disconnect_settles_only_failed_down_archive(monkeypatch, tmp_path):
+    with _feed(monkeypatch, tmp_path, _config(_rig(), "ue"), _Async()) as (feed, media, _):
+        feed.rig.annotator.close()
+        _sample(feed, 0)
+        feed.rig.drain_media()
+        assert "标注进程连接中断" in feed.error and not feed.rig.pending_media
+        assert media.dropped == [("down", 0, "camera_error")]
+        assert sorted(media.received) == [("gimbal_left", 0), ("gimbal_right", 0)]
+    assert feed.rec.manifest["status"] == "failed"
 
 
 def test_bad_optional_reply_is_isolated_while_down_advances(monkeypatch, tmp_path):
