@@ -7,8 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from ..recording import write_json
 from .gimbal import PlateReader
-from .handoff import check_sync
-from .pipe import PACKET_CAPACITY
+from .handoff import archive_capacity, check_sync
 from .rig_video import Track, original
 from .storage import RejectedTransfer
 
@@ -23,6 +22,7 @@ class RigStorage:
 
     def __init__(self, root, record, scene, cameras, rig_hash):
         self.root, self.record, self.cameras = root, record, cameras
+        self.group_limit = max(archive_capacity(c) for c in cameras.values())
         self.rig_hash = rig_hash
         self.plan_hash = scene.get("inspection_plan", {}).get("plan_hash")
         self.targets = {p["index"]: p.get("target_ids", {}) for p in scene["waypoints"]}
@@ -86,7 +86,7 @@ class RigStorage:
             return None
         group = self.pending.setdefault(exposure, {})
         group[name] = row
-        if len(self.pending) > PACKET_CAPACITY:
+        if len(self.pending) > self.group_limit:
             del self.pending[min(self.pending)]
         if not self.paired.issubset(group):
             return None

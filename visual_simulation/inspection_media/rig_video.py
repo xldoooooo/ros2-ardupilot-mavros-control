@@ -12,7 +12,7 @@ from pathlib import Path
 import av
 import numpy as np
 
-from .pipe import PACKET_CAPACITY
+from .handoff import archive_capacity
 from .storage import _AIRCRAFT, RejectedTransfer, Storage, _decode_video
 
 # Milliseconds are exactly representable in both the MJPEG and H.264 containers.
@@ -96,10 +96,10 @@ class Track:
                       "video_path": None, "video_sha256": None, "output_mode": camera["output_mode"],
                       "encoder": None, "codec": outputs["codec"], "fps": camera["fps"],
                       "width": camera["width"], "height": camera["height"],
-                      "queue_capacity": PACKET_CAPACITY, "queue_peak": 0, "overload": 0}
+                      "queue_capacity": archive_capacity(camera), "queue_peak": 0, "overload": 0}
         if outputs["record"]:
             self._prepare(outputs)
-        self.queue = queue.Queue(maxsize=PACKET_CAPACITY)
+        self.queue = queue.Queue(maxsize=self.stats["queue_capacity"])
         self.worker = threading.Thread(target=self._run, name=f"record-{self.name}", daemon=True)
         self.worker.start()
 

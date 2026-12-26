@@ -9,6 +9,23 @@ import threading
 from collections import Counter
 from itertools import combinations
 
+# Keep the real-time work limit independent of storage. The measured full-site
+# writeback stall filled 150 slots and rejected another 167 JPEGs at 30 Hz.
+RENDER_BUFFER_S = .25
+ARCHIVE_BUFFER_S = 15
+
+
+def render_capacity(camera):
+    """Bound outstanding render work, including configured delivery delays."""
+    effects = camera["effects"]
+    span = RENDER_BUFFER_S + effects["delay_s"] + effects["jitter_s"]
+    return max(4, math.ceil(camera["fps"] * span))
+
+
+def archive_capacity(camera):
+    """Keep the same bounded writeback interval at both 30 and 60 Hz."""
+    return math.ceil(camera["fps"] * ARCHIVE_BUFFER_S)
+
 
 def check_sync(cameras):
     """Reject required capture pairs whose exposure times can never agree."""
@@ -35,9 +52,6 @@ class Handoff:
     """Keep independent clocks, reorder buffers and loss accounting for one sortie."""
 
     def __init__(self, cameras, rig_hash, post):
-        from .pipe import PACKET_CAPACITY
-
-        self.capacity = PACKET_CAPACITY
         self.rig_hash, self.post = rig_hash, post
         self.lock = threading.Lock()
         self.session = None
@@ -48,7 +62,11 @@ class Handoff:
             if not any(camera["outputs"][key] for key in ("record", "snapshot")):
                 continue
             self.pending[name] = {}
+            # One active write and one reservation before admission. A full
+            # disk queue must not evict an older, still valid in-flight frame.
+            limit = archive_capacity(camera) + render_capacity(camera) + 2
             self.stats[name] = {"expected": 0, "received": 0, "posted": 0, "duplicates": 0, "wrong_route": 0,
+                                "pending_capacity": limit,
                                 "out_of_order": 0, "pending_peak": 0, "first_seq": None, "last_seq": None,
                                 "required": camera["required"], "losses": Counter()}
 
@@ -73,7 +91,7 @@ class Handoff:
                 stats["losses"]["source_gap"] += gap
             stats["last_seq"] = seq
             stats["expected"] += 1
-            if len(pending) >= self.capacity:
+            if len(pending) >= stats["pending_capacity"]:
                 stats["losses"]["reorder_full"] += 1
                 del pending[next(iter(pending))]
                 self._flush(pending, stats)

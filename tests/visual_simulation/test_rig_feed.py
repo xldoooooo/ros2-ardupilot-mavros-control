@@ -1,5 +1,7 @@
 """Exercise isolated camera scheduling and consumers using synthetic pixels, without a GPU or FCU."""
 
+import ctypes
+import errno
 import hashlib
 import json
 import os
@@ -199,10 +201,10 @@ def _feed(monkeypatch, tmp_path, cfg, backend):
         assert backend.released
 
 
-def _sample(feed, slot, *, stopped=False):
+def _sample(feed, slot, *, stopped=False, age_s=2):
     t = slot / 60
     # Fit a causal, already-due sample time, without sleeping or touching a live clock bridge.
-    stamp = feed.rec.started_ns - 2_000_000_000 + round(t * 1e9)
+    stamp = feed.rec.started_ns - round(age_s * 1e9) + round(t * 1e9)
     pose = [0, 0, 1, 0, 0, 0]
     drive = {"slot": slot, "source_s": t, "pose": pose}
     feed.rig.sample(slot, t, pose, t, stamp, 1, [0, 0, 0], drive, stopped=stopped)
@@ -511,7 +513,7 @@ def test_native_clock_keeps_odin_while_required_reply_blocks_and_fails(monkeypat
 
 
 def test_slow_jpeg_commit_does_not_stop_navigation_or_other_cameras(monkeypatch, tmp_path):
-    """Reproduce a stalled write plus the 60 queued and nine rejected downcam images."""
+    """Reproduce a stalled write with the 150 queued and 167 rejected downcam images."""
     entered, release, sent = threading.Event(), threading.Event(), queue.Queue()
     normal = Path.open
 
@@ -524,13 +526,14 @@ def test_slow_jpeg_commit_does_not_stop_navigation_or_other_cameras(monkeypatch,
     with _feed(monkeypatch, tmp_path, _config(_rig()), _Egl()) as (feed, media, _):
         monkeypatch.setattr(Path, "open", slow_open)
         feed.images.publish = sent.put_nowait
-        count = 1 + 60 + 9
+        count = 1 + 150 + 167
+        age_s = count / 30  # The last simulated exposure must already be due.
         try:
-            _sample(feed, 0)
+            _sample(feed, 0, age_s=age_s)
             assert entered.wait(3)
             sent.get(timeout=3)
             for i in range(1, count):
-                _sample(feed, i * 2)
+                _sample(feed, i * 2, age_s=age_s)
                 sent.get(timeout=3)
             assert ("down", 0) not in media.received
             assert ("gimbal_left", 0) in media.received
@@ -540,6 +543,29 @@ def test_slow_jpeg_commit_does_not_stop_navigation_or_other_cameras(monkeypatch,
         assert not feed.error and not media.dropped and len(media.received) == count * 3
         assert [seq for name, seq in media.received if name == "down"] == list(range(count))
     assert len(Recording(tmp_path).streams["frames"]) == count
+
+
+@pytest.mark.parametrize("error", [errno.EOPNOTSUPP, errno.EIO])
+def test_writeback_preserves_bytes_but_never_hides_io_failure(error, tmp_path, monkeypatch, capsys):
+    def fail(fd, offset, length, flags):
+        assert os.fstat(fd).st_size == 4
+        assert (offset, length, flags) == (0, 0, 2)
+        ctypes.set_errno(error)
+        return -1
+
+    with _feed(monkeypatch, tmp_path, _config(_rig()), _Egl()) as (feed, _, _):
+        lane = feed.rig.channels["down"]
+        lane.writeback = fail
+        path = tmp_path / "test.jpeg"
+        if error == errno.EIO:
+            with pytest.raises(OSError) as exc:
+                lane._write_original(path, b"test")
+            assert exc.value.errno == error
+        else:
+            lane._write_original(path, b"test")
+            assert lane.writeback is None
+            assert "无法提前写回" in capsys.readouterr().out
+        assert path.read_bytes() == b"test"
 
 
 def test_index_failure_cannot_settle_twice_or_report_success(monkeypatch, tmp_path):

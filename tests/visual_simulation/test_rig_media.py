@@ -20,7 +20,12 @@ from visual_simulation.camera_rig import ExposureClock, cameras, editable_rig, l
 from visual_simulation.inspection_media import Inspection, rig_video
 from visual_simulation.inspection_media.__main__ import _wire
 from visual_simulation.inspection_media.gimbal import PlateReader, _plate
-from visual_simulation.inspection_media.handoff import Handoff, check_sync
+from visual_simulation.inspection_media.handoff import (
+    Handoff,
+    archive_capacity,
+    check_sync,
+    render_capacity,
+)
 from visual_simulation.inspection_media.rig import RigStorage
 from visual_simulation.inspection_media.rig_review import receipts, tracks
 from visual_simulation.inspection_media.worker import SOURCE, Delivery, run
@@ -51,6 +56,27 @@ def test_handoff_recovers_order_and_counts_tail_loss():
     assert stats["wrong_route"] == stats["duplicates"] == 1
     assert stats["out_of_order"] >= 1
     assert stats["losses"] == {"model": 1, "missing_reply": 2}
+
+
+@pytest.mark.parametrize("fps", [30, 60])
+def test_handoff_accounts_for_writer_and_rendering_without_evicting_saved_images(fps):
+    """Reproduce full 04 writeback queues. A reservation can precede a storage rejection."""
+    active = cameras("04")
+    active["down"]["fps"] = fps
+    sink = Handoff(active, "rig", lambda row: True)
+    assert archive_capacity(active["down"]) >= 150 + 167
+    assert render_capacity(active["down"]) == (8 if fps == 30 else 15)
+    count = archive_capacity(active["down"]) + render_capacity(active["down"]) + 2
+    rows = [{"camera_id": "down", "session_id": "test", "rig_hash": "rig", "seq": i, "frame": i,
+             "exposure_ns": i, "sample_ns": i} for i in range(count)]
+    for row in rows:
+        sink.expect(row)
+    sink.receive(rows[-1], "archive_overload")
+    for row in rows[:-1]:
+        sink.receive(row)
+    stats = sink.finish()["down"]
+    assert stats["posted"] == count - 1 and not stats["duplicates"]
+    assert stats["losses"] == {"archive_overload": 1}
 
 
 def test_plate_reader_uses_pixels_and_distinguishes_three_digits():
@@ -111,6 +137,7 @@ def test_capture_backlog_preserves_later_groups_and_never_borrows_a_different_st
 
     def delivery():
         rig = object.__new__(RigStorage)
+        rig.group_limit = archive_capacity(cameras("04")["down"])
         rig.tracks = {n: SimpleNamespace(submit=recorded.append) for n in ("L", "R", "down")}
         rig.primary, rig.snapshot, rig.paired, rig.pending = "L", {"L", "R"}, set(rig.tracks), {}
         rig.photos, rig.photo = SimpleNamespace(submit=submit), None
