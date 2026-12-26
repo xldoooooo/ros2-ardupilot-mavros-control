@@ -35,8 +35,13 @@ def test_all_tag_cells_decode_with_physical_corner_order(library):
     if detector:
         detect = detector(dictionary).detectMarkers
     else:
+        # These prints are already binary. OpenCV 4.6 can return an extra inset
+        # contour for the same code if it combines several threshold windows.
+        params = cv2.aruco.DetectorParameters_create()
+        params.adaptiveThreshWinSizeMax = params.adaptiveThreshWinSizeMin
+
         def detect(image):
-            return cv2.aruco.detectMarkers(image, dictionary)
+            return cv2.aruco.detectMarkers(image, dictionary, parameters=params)
 
     for number, mark in enumerate(cells):
         paper = np.pad(mark, 1, constant_values=1).repeat(32, axis=0).repeat(32, axis=1) * 255
