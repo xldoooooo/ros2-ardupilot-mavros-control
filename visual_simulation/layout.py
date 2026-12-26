@@ -319,8 +319,8 @@ def _check_route(layout, aisles, markers):
         raise ValueError("不支持的 route.version，需要版本 1")
     if not isinstance(ids, list) or len(ids) != len(aisles) or set(ids) != aisles.keys():
         raise ValueError("route.aisle_ids 需要按巡检顺序列出每条走廊，一道一次")
-    if route["direction"] not in ("forward", "reverse") or route["calibration"] not in ("first", "continue"):
-        raise ValueError("route.direction 需为 forward 或 reverse，calibration 需为 first 或 continue")
+    if route["direction"] not in ("forward", "reverse", "fixed_east") or route["calibration"] not in ("first", "continue"):
+        raise ValueError("route.direction 需为 forward、reverse 或 fixed_east，calibration 需为 first 或 continue")
     if "levels" in route:
         levels = route["levels"]
         if (not isinstance(levels, list) or not levels or not all(_count(v) for v in levels)

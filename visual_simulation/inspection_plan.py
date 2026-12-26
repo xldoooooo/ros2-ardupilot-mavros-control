@@ -273,7 +273,9 @@ def build_plan(layout, rig=None):
             pair = _cells(layout, lane, racks, level)
             cells.extend(pair)
             direction = 1 if side == "west" else -1
-            facing = -direction if route.get("direction") == "reverse" else direction
+            # Holding +X between tiers avoids the lateral excursion after a 180° turn.
+            # Travel still alternates, and the physical camera side follows heading.
+            facing = {"forward": direction, "reverse": -direction, "fixed_east": 1}[route["direction"]]
             yaw = 0 if facing > 0 else -180
             z = sum(c["z"] for c in pair) / 2 - z_offset
             meta = dict(aisle_id=lane_id, level=level, direction=direction)
@@ -297,8 +299,9 @@ def build_plan(layout, rig=None):
         # through the current aisle, never a lateral shortcut through the racks.
         if side == "east" and not (next_lane and lane["east_open"] and next_lane["east_open"]
                                    and staging_tags(next_lane, side)):
-            add("turn_back", limits[side], y, TRANSIT_Z, -180, aisle_id=lane_id)
-            add("return_pass", limits["west"], y, TRANSIT_Z, -180, aisle_id=lane_id)
+            heading = 0 if route["direction"] == "fixed_east" else -180
+            add("turn_back", limits[side], y, TRANSIT_Z, heading, aisle_id=lane_id)
+            add("return_pass", limits["west"], y, TRANSIT_Z, heading, aisle_id=lane_id)
             side = "west"
         departure = add("crossing" if next_lane else "return", staging[side], y, TRANSIT_Z,
                         0 if side == "west" else -180, aisle_id=lane_id)

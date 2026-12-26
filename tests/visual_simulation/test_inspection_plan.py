@@ -1,11 +1,17 @@
 """Exercise the frozen multi-aisle plan, edits and V5 safety checks without a controller."""
 
 from copy import deepcopy
+from pathlib import Path
 
 import pytest
 
 from visual_simulation.inspection_plan import build_plan, check_path, preflight
-from visual_simulation.layout import default_layout, layout_scene, load_layout
+from visual_simulation.layout import (
+    default_layout,
+    layout_digests,
+    layout_scene,
+    load_layout,
+)
 
 
 @pytest.mark.parametrize("farm,length", [("fuyang", 30), ("jiande", 40)])
@@ -49,6 +55,30 @@ def test_minimal_and_reversed_paths_do_not_reassign_physical_ids():
         assert old["target_ids"]["gimbal_left"] == new["target_ids"]["gimbal_right"]
         assert old["yaw_deg"] == 0 and new["yaw_deg"] == -180
     assert forward["plan_hash"] != reverse["plan_hash"]
+
+
+def test_fixed_east_changes_heading_and_lens_assignment_only():
+    layout = default_layout("jiande")
+    original = build_plan(layout)
+    hashes = layout_digests(layout)
+    layout["revision"] = 2
+    layout["route"]["direction"] = "fixed_east"
+    assert load_layout(Path(__file__).parents[2] / "visual_simulation/layouts/jiande-04.json") == layout
+    plan = build_plan(layout)
+    revised = layout_digests(layout)
+    for key in ("binding_hash", "appearance_hash", "sensor_hash"):
+        assert hashes[key] == revised[key]
+    assert original["plan_hash"] != plan["plan_hash"]
+    assert original["calibrations"] == plan["calibrations"]
+    assert original["transitions"] == plan["transitions"]
+    for old, new in zip(original["waypoints"], plan["waypoints"], strict=True):
+        assert new["yaw_deg"] == 0
+        assert all(new[key] == value for key, value in old.items() if key not in ("yaw_deg", "target_ids"))
+    for old, new in zip(original["targets"], plan["targets"], strict=True):
+        assert old["id"] == new["id"] and old["center"] == new["center"]
+        assert new["camera_id"] == ("gimbal_left" if new["face"] == "north" else "gimbal_right")
+    layout["route"]["levels"] = [1, 2, 3]
+    assert all(r["yaw_deg"] == 0 for r in build_plan(layout)["waypoints"])
 
 
 def test_east_crossing_requires_both_open_ends_and_an_actual_destination_marker():

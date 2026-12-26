@@ -16,6 +16,7 @@ src=visual_simulation/layouts/two.json
 ```
 
 - [富阳](fuyang.json) 架长 30 m，5 道各宽 1.00 m。 [建德](jiande.json) 架长 40 m，5 道各宽 0.90 m。单遍中心线分别为 150 m、200 m。每廊换层往返、联络、校准和返程计入实际航程。
+- [建德 04 修订 2](jiande-04.json) 保留修订 1 的架宽、植物、标记、检查站和通行顺序。廊内机头固定朝东，向西倒飞时左云台仍朝北，右云台仍朝南。入口校准按进场方向执行。切换修订须重生成计划并按布局摘要核对原生数据，旧记录继续用原修订。
 - [两廊](two.json)、[三廊](three.json)、[生菜](lettuce.json) 为 3 跨 × 2 m 的短布局。可用 `"$p" -m visual_simulation.layout --farm jiande --aisles 3 --bays 4 --species tomato --output "$d/new.json"` 创建副本。尺寸和廊数来自任务估算及旧模型初值，端部为推定值，模板的 `sources.measured` 为空。
 - [反向生菜](pair-reverse-lettuce.json) 和 [东端封闭](pair-closed.json) 均为富阳两廊两跨，仅巡检第 2 层。前者机头反向，经东端换廊，后者沿草莓架折回西端换廊。两者各有 4 个检查点、8 个拍摄目标。
 - 用 [错版样例](wrong-version.json) 替换 `$src` 应拒绝并指明 `schema_version`。草稿可用 `save_layout(layout, path, draft=True)` 另存。编辑器以 `load_layout(path, draft=True)` 读回，修复后去除 `draft` 并重新校验。草稿不能派发。
@@ -34,7 +35,7 @@ src=visual_simulation/layouts/two.json
 | `lights`、`rails` | 控制实际灯架和导轨几何。仅供观察的 `presentation` 对象可保存密度、蜂、花瓣等选项，不影响科研输入 |
 | `lines[]` | 字符串 `id`、`aisle_id`，`start/end` 两个 XY 点或 `points` 折线。`width` 默认 0.015 m，`offset` 和 `bend` 沿有向线左侧为正，`color` 为 BGR 三分量 0 至 255。地面层另可放 `occluders[].points` 多边形 |
 | `tags[]`、`configured_tags[]` | 地面中心 `x,y`，`z=0`，`size` 是编码黑框边长，`family` 默认 `tag36h11`，该族整数 ID 为 0 到 586。图案上方 `yaw_deg=0` 朝 +X，90° 朝 +Y。每廊按 `aisle_id` 关联入口码。省略 `configured_tags` 表示随实物更新，显式数组表示独立校准表，允许坐标不同 |
-| `route` | `version=1`，按 `aisle_ids` 访问每廊一次，`levels` 省略时使用全部层位。`direction` 取 `forward/reverse`，`calibration` 取 `continue/first`。可从计划导入完整 `waypoints`，只改 `x,y,z,yaw_deg`，保留顺序、身份、检查点和校准引用 |
+| `route` | `version=1`，按 `aisle_ids` 访问每廊一次，`levels` 省略时使用全部层位。`direction` 取 `forward`（机头随通行方向）、`reverse`（机头反向）或 `fixed_east`（廊内机头固定朝 ENU +X，向西时倒飞）。`calibration` 取 `continue/first`。可从计划导入完整 `waypoints`，只改 `x,y,z,yaw_deg`，保留顺序、身份、检查点和校准引用 |
 | `targets[]` | 可选。用正整数 `id` 覆盖生成标牌的 `center=[x,y,z]` 或 `size=[长,厚,高]`。默认每层首末跨中心各有一对标牌，单跨只设一对。每个拍摄事件对应两块 45 × 6 × 45 mm 的标牌。生成后的 `face=north/south` 按架排位于走廊的哪一侧定义，`normal_y` 指向廊内，机体转向后重新选择相机 |
 
 实物线、码、配置表和地面多边形可用 `anchor="world"`（默认）保持绝对坐标，也可将 `anchor` 设成架排或走廊 ID，按西端中心的局部偏移存储。现场布设、配置表和外观损伤彼此独立。物理标签保留原 `occlusion` 比例。线和码都可加 `"defects": [{"kind":"wear","rect":[0.1,0.2,0.6,0.8],"strength":0.4,"seed":9}]`。类型为 `dust`、`occlusion` 或 `wear`。矩形每轴归一化到 0 至 1，线按起点至终点、左至右，码按黑框左至右、上至下。作用范围及实现见 [defects.py](../defects.py)。
