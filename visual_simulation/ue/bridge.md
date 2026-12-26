@@ -36,6 +36,23 @@ $p -m visual_simulation.ue.bridge --record "$record" --scene jiande
 
 独立发送端从首个有效样本计时，`--speed` 只影响相邻样本发送间隔。依次发送全部有效状态，最后断开。终端统计的是发送量，图像交付和帧率另测。
 
+## 跨卷回放同一航次
+
+将 `--replay` 指向 [ue.record](record.py) 导出的目录，即可按 `summary.json` 中的顺序连续播放。保留目录内的 `frames.jsonl` 和各卷同名的状态、二进制文件。下例中 `record` 指原始航次目录，`replay`、`images` 指待创建的目录。观察和科研采集分开运行。
+
+```bash
+p=.venv/bin/python
+"$p" -m visual_simulation.ue.record "$record" --output "$replay"
+"$p" -m visual_simulation.ue.bridge --scene fuyang --replay "$replay"
+"$p" -m visual_simulation.ue.sensor --farm fuyang --replay "$replay" \
+    --camera-rig "$record/camera_rig.json" --sensors all --output "$images"
+```
+
+- 回放开始前核对场地、版本、总行数、分卷范围、每卷文件及曝光索引的 SHA-256。读取时检查会话、装配、源时刻、器官表偏移和曝光对应关系。整程只建立一次连接。在线 `frame` 使用全局序号，`volume` 与 `observer_frame` 指向原卷和卷内行，`source_frame` 保留原始 FDM 序号。
+- 观察窗每个状态只接收一份物理快照。科研图像按 `frames.jsonl` 中实际成功的曝光读取原 `seq`、`exposure_ns` 和 `T_world_camera`，保留原时钟和光心姿态。未订阅、丢帧及单纯的物理驱动状态不会补拍。重新开始采集会换会话，跨卷时不换。
+- `--start`、`--stride`、`--count` 按全局状态行选取，含没有图像的行。V2 的 `delivery.json` 和 EGL 的 `bench.json` 在 `recorded_source` 中另列原航次全程统计，避免把离线重绘的收图数量当成原闭环结果。
+- 单独传 `replay-002.jsonl` 仍可观察这一卷，卷内编号从零开始。此类观察文件未内嵌曝光请求，科研采集应传整个目录和原装配。旧单文件轨迹、单文件 V2 曝光表及原双路协议的命令保持可用。
+
 ## 跟随工作台
 
 以下两条命令按使用位置二选一。不设置这些环境变量时，工作台不加载 UE 窗口模块，不监听端口。

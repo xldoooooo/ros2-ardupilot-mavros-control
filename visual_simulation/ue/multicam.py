@@ -7,8 +7,9 @@ transforms. The image transport owns no flight or mission commands.
 import json
 import os
 import time
+import warnings
 from contextlib import ExitStack, contextmanager
-from itertools import islice
+from itertools import chain, islice
 from pathlib import Path
 
 from ..camera_rig import CameraRig, ExposureClock
@@ -16,6 +17,7 @@ from ..cameras.schema import load_rig, save_rig, select, transform
 from ..factory import signature
 from ..recording import sha256, write_json
 from .bridge import replay_states, state_parts
+from .record import Replay
 from .transport import Multiplexer
 
 # Each capture includes the optical settings actually requested from the renderer.
@@ -69,12 +71,40 @@ def _recorded(row, device, lenses, clock):
     return group
 
 
+def _indexed(source, site, device, lenses, clock, layout_hash, session_id, start, count, stride):
+    """Only the separate exposure index authorizes a camera request for a recorded flight."""
+    info = source.summary
+    if site != info["scene"] or (layout_hash is not None and layout_hash != info["layout_hash"]):
+        raise ValueError("分卷回放与目标场地或布局不符")
+    recorded = set(info["camera_ids"])
+    if (info["rig_hash"] != device.rig_hash or recorded - clock.periods.keys()
+            or lenses.keys() - recorded):
+        raise ValueError("分卷回放与冻结装配或所选镜头不符")
+    for name in lenses:
+        if missing := info["cameras"][name]["dropped"]:
+            warnings.warn(f"原航次 {name} 有 {missing} 次丢帧，离线回放不会补图", RuntimeWarning)
+    for row, payload, group in source.states(start=start, count=count, stride=stride):
+        captures = []
+        for name, event in group.items():
+            if name not in lenses:
+                continue
+            lens = lenses[name]
+            if (event["width"] != lens["width"] or event["height"] != lens["height"]
+                    or event["rectified"] != (lens["output_mode"] == "rectified")):
+                raise ValueError(f"分卷曝光 {name} 尺寸或校正模式不符")
+            # Never copy the original delivery status, JPEG path or digest into a new reply.
+            capture = {k: event[k] for k in ("camera_id", "seq", "exposure_ns", "T_world_camera")}
+            capture.update(source_frame=row["source_frame"], volume=row["volume"], observer_frame=row["observer_frame"])
+            captures.append(capture)
+        events = _recorded(dict(row, captures=captures), device, lenses, clock)
+        yield request(row, site, info["layout_hash"], device.rig_hash, session_id, events, lenses), payload
+
+
 def samples(path, site, rig, sensors="all", *, start=0, count=None, stride=1,
             layout_hash=None, session_id=None):
-    """Recompute poses causally, including pre-roll, and group due lenses by source sample.
-
-    start/count/stride refer to source rows. A new schedule starts at the first
-    selected row. A recorded one retains its original indices and timestamps.
+    """Replay an indexed directory or one file pair. Ranges always count source states.
+    Recorded requests keep their original indices and times. Only unlabelled
+    trajectories require causal pose integration and a new exposure epoch.
     """
     if start < 0 or stride < 1 or (count is not None and count <= 0):
         raise ValueError("无效的回放范围")
@@ -83,6 +113,10 @@ def samples(path, site, rig, sensors="all", *, start=0, count=None, stride=1,
     clock = ExposureClock(lenses)
     recorded_clock = ExposureClock({c["camera_id"]: c for c in device.snapshot["resolved"] if c["enabled"]})
     session_id = session_id or clock.session_id
+    if isinstance(path, Replay) or Path(path).is_dir():
+        source = path if isinstance(path, Replay) else Replay(path, site)
+        yield from _indexed(source, site, device, lenses, recorded_clock, layout_hash, session_id, start, count, stride)
+        return
     stop = None if count is None else start + count * stride
     origin = previous = None
     recorded = source_session = None
@@ -92,6 +126,8 @@ def samples(path, site, rig, sensors="all", *, start=0, count=None, stride=1,
             raise ValueError("不能把旧镜头请求当作协议 2 状态")
         if i == 0:
             recorded, source_session = "captures" in row, row.get("session_id")
+            if not recorded and "global_frame" in row and "rig_hash" in row:
+                raise ValueError("单卷观察状态不含原始曝光，请将 --replay 指向含 frames.jsonl 的导出目录")
         if ("captures" in row) != recorded or row.get("session_id") != source_session:
             raise ValueError("回放混合了不同协议或会话")
         if row.get("layout_hash", legacy_layout(site)) != (layout_hash or legacy_layout(site)):
@@ -230,12 +266,23 @@ def replay_rig(args, output):
     for key, camera in select(rig, args.sensors).items():
         if any(camera["effects"][k] for k in ("delay_s", "jitter_s", "drop")):
             raise ValueError(f"离线 UE 原片采集不模拟 {key} 的链路故障，请在隔离 SITL 中设置")
-    with args.replay.open(encoding="utf-8") as file:
-        first = json.loads(next(file, "{}"))
-    layout = first.get("layout_hash", legacy_layout(args.farm))
+    if args.replay.is_dir():
+        source = Replay(args.replay, args.farm)
+        layout = source.summary["layout_hash"]
+    else:
+        source = args.replay
+        with source.open(encoding="utf-8") as file:
+            layout = json.loads(next(file, "{}")).get("layout_hash", legacy_layout(args.farm))
     session_id = str(uuid4())
-    states = samples(args.replay, args.farm, rig, args.sensors, start=args.start, count=args.count,
+    states = samples(source, args.farm, rig, args.sensors, start=args.start, count=args.count,
                      stride=args.stride, layout_hash=layout, session_id=session_id)
+    first = next(states, None)
+    if first is None:
+        raise ValueError("所选范围没有回放状态")
     with session(args.farm, layout, rig, args.sensors, output, session_id, port=args.port,
                  observer=args.observer, mega=args.mega) as mux:
-        return deliver(mux, states, output)
+        report = deliver(mux, chain((first,), states), output)
+    if isinstance(source, Replay):
+        report["recorded_source"] = source.provenance()
+        write_json(output / "delivery.json", report)
+    return report

@@ -39,7 +39,7 @@ def _packet(site, header, payload, sensor):
         raise ValueError("植株状态数据不完整")
     header = dict(header, scene=site, offset_bytes=0)
     if sensor is not None:
-        if "protocol_version" in header or "captures" in header:
+        if {"protocol_version", "captures", "rig_hash"} & header.keys():
             raise ValueError("多实例记录需使用 --camera-rig 和明确的实例选择")
         header["sensor"] = sensor
     data = json.dumps(header, allow_nan=False, separators=(",", ":")).encode()
@@ -71,7 +71,14 @@ def state_packet(site, frame, row, motion, *, sensor=None, observer=None):
 
 
 def replay_states(path, site):
-    """Read an indexed sample pair incrementally. The original unlabelled set is Fuyang."""
+    """Read one legacy file pair or the chronological states of a verified export."""
+    path = Path(path)
+    if path.is_dir():
+        from .record import Replay
+
+        for row, payload, _ in Replay(path, site).states():
+            yield row, payload
+        return
     with path.open(encoding="utf-8") as lines, path.with_suffix(".bin").open("rb") as data:
         for line in lines:
             row = json.loads(line)
@@ -90,6 +97,8 @@ def replay_states(path, site):
 
 def replay_packets(path, site, *, sensor=None):
     """Keep the old single-lens request and one-way observer wire formats."""
+    if sensor is not None and Path(path).is_dir():
+        raise ValueError("分卷回放的科研相机需要 --camera-rig，不能使用旧双路协议")
     for row, payload in replay_states(path, site):
         if sensor is None and row.get("protocol_version") == 2:
             row.pop("protocol_version")
@@ -139,7 +148,7 @@ def main():
     parser.add_argument("--port", type=int, default=PORT)
     parser.add_argument("--speed", type=float, default=1.0)
     source = parser.add_mutually_exclusive_group()
-    source.add_argument("--replay", type=Path, help="离线 .jsonl 样本及同名 .bin")
+    source.add_argument("--replay", type=Path, help="离线 .jsonl 与同名 .bin，或 ue.record 导出的分卷目录")
     source.add_argument("--record", type=Path, help="已有工作台记录目录，按 drive 流复算")
     args = parser.parse_args()
     if not 0 < args.port <= 65535 or not math.isfinite(args.speed) or args.speed <= 0:
@@ -161,7 +170,7 @@ def main():
             world = load_scene("strawberry_" + args.scene)["world"]
             packets = drive_packets(world, (demonstration(world, i / 60) for i in range(661)))
         serve(packets, args.port, args.speed)
-    except (OSError, KeyError, ValueError, RuntimeError) as exc:
+    except (OSError, KeyError, TypeError, ValueError, RuntimeError) as exc:
         parser.error(f"状态发送失败  {exc}")
 
 

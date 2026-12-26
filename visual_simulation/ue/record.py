@@ -5,7 +5,9 @@ refer to the same sparse plant snapshot. Image requests stay out of the observer
 """
 
 import argparse
+import hashlib
 import json
+import math
 import sqlite3
 from contextlib import ExitStack, closing
 from pathlib import Path
@@ -35,6 +37,161 @@ INDEX = ("camera_id", "seq", "frame", "t", "source_s", "source_ns", "sample_delt
 
 def _json(row):
     return json.dumps(row, allow_nan=False, separators=(",", ":"))
+
+
+class Replay:
+    """One verified source session. The file boundary never advances a physical clock."""
+
+    def __init__(self, root, site):
+        self.root = Path(root)
+        raw = (self.root / "summary.json").read_bytes()
+        self.summary = info = json.loads(raw)
+        self.summary_sha256 = hashlib.sha256(raw).hexdigest()
+        ids = info["camera_ids"]
+        if (type(info["schema_version"]) is not int or info["schema_version"] != 1
+                or not info["volumes"] or site not in SITES or site != info["scene"]
+                or info["layout_hash"] != info["layout_digests"]["layout_hash"]
+                or not info["session_id"] or not info["rig_hash"] or not info["layout_hash"]
+                or not ids or len(ids) != len(set(ids)) or set(ids) != info["cameras"].keys()
+                or any(type(info[k]) is not int for k in ("origin_source_ns", "state_count",
+                                                          "drive_count", "joint_count", "layout_revision"))):
+            raise ValueError("分卷回放的版本、场地、会话或装配清单不符")
+        start, last_t = 0, -math.inf
+        files = ["frames.jsonl"]
+        for i, volume in enumerate(info["volumes"], 1):
+            stem = "replay" if i == 1 else f"replay-{i:03}"
+            length = volume["bin_bytes"]
+            if (volume["stem"] != stem or type(volume["global_start"]) is not int or volume["global_start"] != start
+                    or type(volume["frames"]) is not int or not 0 < volume["frames"] <= MAX_FRAMES
+                    or not last_t < volume["start_t"] <= volume["end_t"] < math.inf
+                    or type(length) is not int or not 0 <= length <= MAX_BIN or length % ORGAN.itemsize
+                    or (self.root / f"{stem}.bin").stat().st_size != length):
+                raise ValueError(f"分卷 {stem} 的起点、时间或字节数不连续")
+            start += volume["frames"]
+            last_t = volume["end_t"]
+            files.extend([f"{stem}.jsonl", f"{stem}.bin"])
+        if start != info["state_count"]:
+            raise ValueError("分卷总帧数与清单不符")
+        # Check each file once before a receiver can consume an unverified payload.
+        for name in files:
+            if sha256(self.root / name) != info["sha256"].get(name):
+                raise ValueError(f"分卷回放 {name} 摘要不符")
+
+    def provenance(self):
+        """Original whole-flight counts are distinct from a selected rerender's deliveries."""
+        return {"summary_sha256": self.summary_sha256, "volumes": len(self.summary["volumes"]),
+                **{k: self.summary[k] for k in ("session_id", "state_count", "origin_source_ns", "cameras")}}
+
+    def _states(self, start, stop, stride):
+        """Read each header once. Seek only selected snapshots and reuse the current one."""
+        info = self.summary
+        identity = ("scene", "session_id", "layout_id", "layout_revision", "layout_hash", "rig_hash", "camera_ids")
+        previous = last_payload = None
+        joints = 0
+        for volume in info["volumes"]:
+            stem = volume["stem"]
+            end, cached_offset = 0, None
+            with ((self.root / f"{stem}.jsonl").open("rb") as lines,
+                  (self.root / f"{stem}.bin").open("rb") as data):
+                for local in range(volume["frames"]):
+                    line = lines.readline(MAX_HEADER + 1)
+                    if not line.endswith(b"\n"):
+                        raise ValueError(f"分卷 {stem} 缺行或状态头过长 {local}")
+                    row = json.loads(line)
+                    frame = volume["global_start"] + local
+                    if (any(row.get(k) != info[k] for k in identity) or row["frame"] != local
+                            or row["global_frame"] != frame or {"sensor", "captures", "protocol_version"} & row.keys()
+                            or any(type(row[k]) is not int for k in ("frame", "global_frame", "drive_index",
+                                                                    "source_frame", "source_ns", "count",
+                                                                    "offset_bytes"))):
+                        raise ValueError(f"分卷 {stem} 帧 {local} 的身份或帧号不符")
+                    t, source, joint = row["t"], row["source_s"], row["gimbal_source_s"]
+                    if (not math.isfinite(t) or not math.isfinite(source)
+                            or row["source_ns"] != round(source * 1e9) - info["origin_source_ns"]
+                            or row["source_ns"] < 0 or (local == 0 and t != volume["start_t"])
+                            or (joint is not None and not joint <= source)
+                            or (previous and joint != source and (joint != previous["gimbal_source_s"]
+                                                                 or row["gimbals"] != previous["gimbals"]))
+                            or (previous and any(row[k] <= previous[k] for k in
+                                                ("t", "source_ns", "source_frame")))):
+                        raise ValueError(f"分卷 {stem} 帧 {local} 的源时刻不符或倒退")
+                    joints += int(joint == source)
+                    prior = previous["drive_index"] if previous else -1
+                    same = previous is not None and row["drive_index"] == prior
+                    if same:
+                        if any(row[k] != previous[k] for k in (*PHYSICS, "count")):
+                            raise ValueError(f"同一物理源的状态不符 {frame}")
+                    elif row["drive_index"] != prior + 1 or row["plant_source_s"] != source:
+                        raise ValueError(f"物理源时刻或驱动序号不连续 {frame}")
+                    # An off-tick exposure shares an offset inside one volume. At a
+                    # split the entire snapshot is written again at the new byte zero.
+                    offset = previous["offset_bytes"] if same and local else end
+                    end = offset + row["count"] * ORGAN.itemsize
+                    if (row["offset_bytes"] != offset or not 0 <= row["count"] <= MAX_ORGANS
+                            or end > volume["bin_bytes"]):
+                        raise ValueError(f"分卷 {stem} 帧 {local} 的植株偏移或长度不符")
+                    selected = start <= frame < stop and (frame - start) % stride == 0
+                    boundary = (same and not local) or local == volume["frames"] - 1
+                    if (selected or boundary) and cached_offset != (offset, end):
+                        data.seek(offset)
+                        payload = data.read(end - offset)
+                        if len(payload) != end - offset:
+                            raise ValueError(f"分卷 {stem} 植株数据不完整")
+                        cached_offset = (offset, end)
+                    if same and not local and last_payload != payload:
+                        raise ValueError(f"分卷 {stem} 首个重复物理快照发生变化")
+                    if local == volume["frames"] - 1:
+                        last_payload = payload
+                    row.update(volume=stem, observer_frame=local, frame=frame)
+                    previous = row
+                    yield row, payload if selected else None
+                if lines.read(1) or end != volume["bin_bytes"] or previous["t"] != volume["end_t"]:
+                    raise ValueError(f"分卷 {stem} 末尾、字节数或终点时刻不符")
+        if previous["drive_index"] + 1 != info["drive_count"] or joints != info["joint_count"]:
+            raise ValueError("分卷的物理驱动或关节样本总数不符")
+
+    def states(self, *, start=0, count=None, stride=1):
+        """Join the sorted exposure log on global state, even across a shared drive tick."""
+        total = self.summary["state_count"]
+        stop = total if count is None else start + (count - 1) * stride + 1
+        if start < 0 or stride < 1 or not start < stop <= total:
+            raise ValueError("回放范围超出分卷状态总数")
+        cameras = self.summary["cameras"]
+        stats = {key: {"ok": 0, "dropped": 0} for key in cameras}
+        last_seq = dict.fromkeys(cameras, -1)
+        fields = ("volume", "observer_frame", "global_frame", "source_ns", "source_s", "plant_source_s", "t")
+        prior_ns = -1
+        with (self.root / "frames.jsonl").open("rb") as lines:
+            events = map(json.loads, lines)
+            event = next(events, None)
+            for row, payload in self._states(start, stop, stride):
+                group = {}
+                while event is not None and event["global_frame"] <= row["frame"]:
+                    name = event["camera_id"]
+                    if (name not in cameras or any(event[k] != row[k] for k in fields)
+                            or any(type(event[k]) is not int for k in ("frame", "observer_frame", "global_frame",
+                                                                      "source_ns", "seq", "exposure_ns",
+                                                                      "sample_delta_ns"))
+                            or event["frame"] != row["source_frame"]
+                            or event.get("session_id", row["session_id"]) != row["session_id"]
+                            or event["seq"] <= last_seq[name] or event["exposure_ns"] <= prior_ns
+                            or event["sample_delta_ns"] != row["source_ns"] - event["exposure_ns"]
+                            or event["sample_delta_ns"] < 0 or event["status"] not in ("ok", "drop")):
+                        raise ValueError(f"分卷曝光索引、会话或序号错误 {name} 帧 {row['frame']}")
+                    last_seq[name] = event["seq"]
+                    if event["status"] == "ok":
+                        if name in group or row["gimbal_source_s"] != row["source_s"]:
+                            raise ValueError(f"同一状态重复曝光或缺少实录关节 {name} 帧 {row['frame']}")
+                        group[name] = event
+                        stats[name]["ok"] += 1
+                    else:
+                        stats[name]["dropped"] += 1
+                    event = next(events, None)
+                prior_ns = row["source_ns"]
+                if payload is not None:
+                    yield row, payload, group
+        if event is not None or any(stats[k][f] != cameras[k][f] for k in cameras for f in ("ok", "dropped")):
+            raise ValueError("分卷曝光索引有未匹配项或总数不符")
 
 
 def _sort_exposures(db, record):

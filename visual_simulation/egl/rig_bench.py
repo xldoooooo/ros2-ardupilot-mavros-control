@@ -12,6 +12,7 @@ import warnings
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing
+from copy import copy
 
 import cv2
 import numpy as np
@@ -24,6 +25,7 @@ from ..metrics import stats
 from ..recording import sha256, write_json
 from ..scene import load_scene, tag_corners
 from ..ue.multicam import legacy_layout, samples
+from ..ue.record import Replay
 from . import RigCamera
 
 # The archived demo and the observer advance on a 60 Hz source clock.
@@ -36,8 +38,9 @@ def _states(scene, rig, args):
     """Yield a drive prefix, a frozen checkpoint, or the exact UE organ payload."""
     world = scene["world"]
     if args.replay:
-        yield from samples(args.replay, world["crop"]["site"], rig.snapshot, args.sensors or "all",
-                           start=args.start, count=args.count, layout_hash=scene.get("layout_hash"))
+        site = world["crop"]["site"]
+        yield from samples(args.replay, site, rig.snapshot, args.sensors or "all",
+                           start=args.start, count=args.count, layout_hash=scene.get("layout_hash", legacy_layout(site)))
         return
     clock = ExposureClock(rig.cameras)
     if args.checkpoints:
@@ -217,6 +220,14 @@ def run(args, check_marker):
 
         prepare(world)
     rig = CameraRig(args.camera_rig, args.sensors or "all")
+    hall_sha256 = sha256(world["asset"])
+    if args.replay and args.replay.is_dir():
+        args = copy(args)
+        args.replay = Replay(args.replay, world["crop"]["site"])
+        if (args.replay.summary["rig_hash"] != rig.rig_hash
+                or args.replay.summary["layout_hash"] != scene.get("layout_hash")
+                or args.replay.summary["hall_sha256"] != hall_sha256):
+            raise ValueError("分卷回放的装配、布局或场地 GLB 与当前场景不符")
     args.output.mkdir(parents=True, exist_ok=False)
     write_json(args.output / "camera_rig.json", rig.snapshot)
     mode = "static_checkpoints" if args.checkpoints else "replay" if args.replay else "synthetic_60hz"
@@ -226,8 +237,10 @@ def run(args, check_marker):
             result = _measure(backend, rig, args, log, check_marker)
         result.update(mode=mode, scene=scene["name"], renderer=backend.renderer, rig_hash=rig.rig_hash,
                       layout_hash=scene.get("layout_hash", legacy_layout(world["crop"]["site"])),
-                      hall_sha256=sha256(world["asset"]), start=args.start, transport_simulated=False)
-    if args.replay:
+                      hall_sha256=hall_sha256, start=args.start, transport_simulated=False)
+    if isinstance(args.replay, Replay):
+        result.update(recorded_source=args.replay.provenance())
+    elif args.replay:
         result.update(source_sha256=sha256(args.replay), payload_sha256=sha256(args.replay.with_suffix(".bin")))
     write_json(args.output / "bench.json", result)
     print(f"{backend.renderer} · {mode} · {result['source_rows']} 行 · {result['wall_s']:.3f}s · {args.output}")

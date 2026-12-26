@@ -336,7 +336,8 @@ def replay(channel, source, site, sensors, output, *, start=0, count=None, strid
 def main():
     """Exercise a sample stream independently of Qt, SITL, the mission stack and ROS."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--replay", type=Path, required=True, help="配对 jsonl 与 bin，输入 jsonl 路径")
+    parser.add_argument("--replay", type=Path, required=True,
+                        help="配对的 jsonl 路径，或 ue.record 导出的分卷目录（需 --camera-rig）")
     parser.add_argument("--farm", choices=SITES, default="fuyang")
     parser.add_argument("--camera-rig", help="协议 2 的装配文件或预设，例如 04")
     parser.add_argument("--sensors", help="旧版 down/gimbal/both，装配模式 all 或逗号分隔的实例 ID")
@@ -344,8 +345,8 @@ def main():
     parser.add_argument("--mega", nargs="?", const=0, type=int, choices=(0, 1),
                         help="本机 MegaLights 光照实验，0 原网格，1 半分辨率光照网格")
     parser.add_argument("--start", type=int, default=0, help="起始源行，从 0 计")
-    parser.add_argument("--stride", type=int, default=1, help="相机按 N 个源状态曝光一次")
-    parser.add_argument("--count", type=int, help="按步长选取的源行数，装配模式再按各实例时钟曝光")
+    parser.add_argument("--stride", type=int, default=1, help="每 N 个源状态取一个，实录保持原始时隙")
+    parser.add_argument("--count", type=int, help="按步长选取的源行数，跨卷连续计数")
     parser.add_argument("--port", type=int, help="手动连接至回环端口，省略则启动本机 UE")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
@@ -359,8 +360,15 @@ def main():
     if args.port is not None and (args.mega is not None or args.observer):
         parser.error("手动接收端需在 UE 启动参数中配置光照和观察窗")
     try:
-        if not args.replay.is_file() or not args.replay.with_suffix(".bin").is_file():
+        if args.replay.is_dir():
+            if not args.camera_rig:
+                raise ValueError("分卷回放需要 --camera-rig，不能使用旧双路协议")
+        elif not args.replay.is_file() or not args.replay.with_suffix(".bin").is_file():
             raise FileNotFoundError("回放文件不全")
+        elif not args.camera_rig:
+            with args.replay.open(encoding="utf-8") as source:
+                if {"captures", "protocol_version", "rig_hash"} & json.loads(next(source, "{}")).keys():
+                    raise ValueError("多实例记录需要 --camera-rig，不能使用旧双路协议")
         output = args.output.resolve()
         output.mkdir(parents=True, exist_ok=True)
         if any(output.iterdir()):
@@ -376,7 +384,7 @@ def main():
         if args.port is None and (output / "ue.rc").read_text().strip() != "0":
             raise RuntimeError("UE 退出异常，已保留交付记录与 ue.rc")
         print(json.dumps(summary, indent=2))
-    except (ValueError, OSError, RuntimeError, KeyError) as exc:
+    except (ValueError, TypeError, OSError, RuntimeError, KeyError) as exc:
         parser.error(f"UE 图像回读失败  {exc}")
 
 

@@ -1,6 +1,10 @@
 """Check causal export, file boundaries and identity against an asynchronous 04 recording."""
 
 import json
+import struct
+import sys
+from contextlib import nullcontext
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -8,8 +12,8 @@ import pytest
 from visual_simulation.camera_rig import CameraRig, ExposureClock
 from visual_simulation.layout import default_layout, layout_digests
 from visual_simulation.recording import sha256, write_json
-from visual_simulation.ue import record
-from visual_simulation.ue.bridge import ORGAN, replay_states
+from visual_simulation.ue import multicam, record, replay_delivery, sensor
+from visual_simulation.ue.bridge import ORGAN, replay_packets, replay_states
 
 
 class _Plant:
@@ -180,3 +184,167 @@ def test_frame_budget_split_starts_with_a_self_contained_snapshot(tmp_path, flig
     first, raw = next(replay_states(out / "replay-002.jsonl", "fuyang"))
     assert first["frame"] == 0 and first["t"] == 2.034 and first["offset_bytes"] == 0
     assert first["plant_source_s"] == 1.032 and np.frombuffer(raw, ORGAN)["delta"][0, 0] == 3
+
+
+def test_replay_one_session_through_split_with_off_tick_exposure(tmp_path, flight, monkeypatch):
+    """A new volume can begin with a camera exposure between two physical ticks."""
+    from visual_simulation.egl.rig_bench import _states
+
+    monkeypatch.setattr(record, "MAX_FRAMES", 3)
+    root = tmp_path / "out"
+    info = record.export(flight, root)
+    observer = []
+    for t, packet in replay_packets(root, "fuyang"):
+        size, = struct.unpack_from("<I", packet)
+        row = json.loads(packet[4:4+size])
+        assert not {"sensor", "captures", "protocol_version"} & row.keys()
+        assert row["frame"] == row["global_frame"] == len(observer)
+        assert row["offset_bytes"] == 0 and row["session_id"] == info["session_id"]
+        assert t == row["t"] and len(packet[4+size:]) == ORGAN.itemsize
+        observer.append(row)
+    assert [row["observer_frame"] for row in observer] == [0, 1, 2, 0, 1]
+    assert [row["source_ns"] for row in observer] == [0, 16_000_000, 32_000_000, 34_000_000, 50_000_000]
+    # No new pose integration, even when seeking directly into a later volume.
+    monkeypatch.setattr(CameraRig, "poses", lambda *a, **kw: pytest.fail("unexpected re-integration"))
+    states = list(multicam.samples(root, "fuyang", "04", session_id="new"))
+    assert [len(r["captures"]) for r, _ in states] == [3, 0, 0, 3, 0]
+    assert {r["session_id"] for r, _ in states} == {"new"}
+    assert states[2][1] == states[3][1]
+    saved = next(r for r in map(json.loads, (root / "frames.jsonl").read_text().splitlines())
+                 if r["camera_id"] == "gimbal_right" and r["seq"] == 1)
+    args = SimpleNamespace(replay=root, start=3, count=1, sensors="gimbal_right")
+    scene = json.loads((flight / "manifest.json").read_text())["scene"]
+    (sought, payload), = _states(scene, CameraRig(), args)
+    assert sought["session_id"] not in ("s", "new") and sought["frame"] == 3
+    assert sought["source_ns"] == 34_000_000 and payload == states[3][1]
+    capture, = sought["captures"]
+    assert capture["seq"] == 1 and capture["exposure_ns"] == 33_333_333
+    assert capture["source_frame"] == 176 and capture["T_world_camera"] == saved["T_world_camera"]
+    assert not {"path", "sha256", "status"} & capture.keys()
+    assert [r["frame"] for r, _ in multicam.samples(root, "fuyang", "04", stride=3)] == [0, 3]
+    with pytest.raises(ValueError, match="超出"):
+        list(multicam.samples(root, "fuyang", "04", start=4, count=2))
+
+
+def test_directory_preserves_drops_and_unsubscribed_gaps(tmp_path, flight):
+    path = flight / "exposures.jsonl"
+    events = [json.loads(line) for line in path.read_text().splitlines()]
+    missed = events.pop()
+    drop = events[0]
+    drop.update(status="drop", reason="overload")
+    drop.pop("T_world_camera")
+    _write(path, events)
+    manifest = json.loads((flight / "manifest.json").read_text())
+    counters = manifest["rig_capture"]["cameras"]
+    counters[missed["camera_id"]].update(expected=1, delivered=1, unsubscribed=1)
+    counters[drop["camera_id"]]["delivered"] -= 1
+    write_json(flight / "manifest.json", manifest)
+    root = tmp_path / "out"
+    record.export(flight, root, max_bin_bytes=20)
+    with pytest.warns(RuntimeWarning, match="丢帧"):
+        rows = list(multicam.samples(root, "fuyang", "04"))
+    assert [(q["camera_id"], q["seq"]) for row, _ in rows for q in row["captures"]] == [
+        (e["camera_id"], e["seq"]) for e in reversed(events) if e["status"] == "ok"]
+
+
+def test_rehashed_boundary_must_preserve_last_drive_payload(tmp_path, flight, monkeypatch):
+    monkeypatch.setattr(record, "MAX_FRAMES", 3)
+    root = tmp_path / "out"
+    info = record.export(flight, root)
+    binary = root / "replay-002.bin"
+    damaged = bytearray(binary.read_bytes())
+    damaged[5] ^= 1
+    binary.write_bytes(damaged)
+    info["sha256"][binary.name] = sha256(binary)
+    write_json(root / "summary.json", info)
+    with pytest.raises(ValueError, match="重复物理快照"):
+        list(multicam.samples(root, "fuyang", "04", start=3, count=1))
+
+
+def test_directory_rejects_wrong_scene_rig_and_v1(tmp_path, flight):
+    root = tmp_path / "out"
+    record.export(flight, root, max_bin_bytes=40)
+    with pytest.raises(ValueError, match="场地"):
+        next(replay_states(root, "jiande"))
+    with pytest.raises(ValueError, match="布局"):
+        next(multicam.samples(root, "fuyang", "04", layout_hash="other"))
+    with pytest.raises(ValueError, match="装配"):
+        next(multicam.samples(root, "fuyang", "03"))
+    for path in (root, root / "replay.jsonl"):
+        with pytest.raises(ValueError, match="camera-rig"):
+            next(replay_packets(path, "fuyang", sensor="down"))
+    with pytest.raises(ValueError, match="导出目录"):
+        next(multicam.samples(root / "replay.jsonl", "fuyang", "04"))
+
+
+@pytest.mark.parametrize(("file", "field"), [
+    ("summary.json", "global_start"), ("summary.json", "state_count"), ("summary.json", "wrong_stem"),
+    ("replay-002.bin", None), ("replay-002.jsonl", None), ("frames.jsonl", None),
+    ("replay-002.jsonl", "session_id"), ("replay-002.jsonl", "layout_hash"), ("replay-002.jsonl", "rig_hash"),
+    ("replay-002.jsonl", "frame"), ("replay-002.jsonl", "global_frame"), ("replay-002.jsonl", "source_ns"),
+    ("replay-002.jsonl", "offset_bytes"), ("replay-002.jsonl", "t"), ("replay-002.jsonl", "drive_index"),
+    ("replay-002.jsonl", "source_frame"), ("replay-002.jsonl", "gimbal_source_s"),
+    ("frames.jsonl", "observer_frame"), ("frames.jsonl", "volume"), ("frames.jsonl", "frame"),
+    ("frames.jsonl", "exposure_ns"), ("frames.jsonl", "seq"), ("frames.jsonl", "T_world_camera"),
+    ("frames.jsonl", "missing"),
+])
+def test_replay_rejects_broken_digest_or_rehashed_bad_index(tmp_path, flight, file, field):
+    root = tmp_path / "out"
+    info = record.export(flight, root, max_bin_bytes=40)
+    path = root / file
+    if field is None:
+        data = path.read_bytes()
+        path.write_bytes(bytes([data[0] ^ 1]) + data[1:])
+    elif file == "summary.json":
+        if field == "wrong_stem":
+            info["volumes"][1]["stem"] = "../foreign"
+        elif field == "global_start":
+            info["volumes"][1][field] = 0
+        else:
+            info[field] += 1
+    else:
+        rows = list(map(json.loads, path.read_text().splitlines()))
+        if field == "missing":
+            rows.pop()
+        else:
+            row = rows[-1] if file == "frames.jsonl" else rows[0]
+            row[field] = {"frame": -1, "T_world_camera": [], "offset_bytes": 20}.get(field, 0)
+        _write(path, rows)
+        info["sha256"][file] = sha256(path)
+    write_json(root / "summary.json", info)
+    with pytest.raises(ValueError):
+        list(multicam.samples(root, "fuyang", "04"))
+
+
+def test_sensor_directory_checks_each_digest_once_before_connecting(tmp_path, flight, monkeypatch):
+    root, output = tmp_path / "out", tmp_path / "session"
+    info = record.export(flight, root, max_bin_bytes=40)
+    checked = []
+
+    def digest(file):
+        checked.append(file.name)
+        return sha256(file)
+
+    def session(site, layout_hash, rig, sensors, folder, session_id, **opts):
+        assert sorted(checked) == sorted(info["sha256"])
+        assert site == "fuyang" and layout_hash == info["layout_hash"] and folder == output
+        return nullcontext(session_id)
+
+    def deliver(session_id, states, folder):
+        assert [(r["frame"], r["session_id"]) for r, _ in states] == [(i, session_id) for i in range(1, 5)]
+        return {"session_id": session_id}
+
+    monkeypatch.setattr(record, "sha256", digest)
+    monkeypatch.setattr(multicam, "session", session)
+    monkeypatch.setattr(replay_delivery, "deliver", deliver)
+    cmd = ["sensor", "--replay", str(root), "--port", "18786", "--output", str(output), "--start", "1"]
+    monkeypatch.setattr(sys, "argv", cmd)
+    with pytest.raises(SystemExit):
+        sensor.main()
+    assert not output.exists()
+    monkeypatch.setattr(sys, "argv", [*cmd, "--camera-rig", "04"])
+    sensor.main()
+    summary = json.loads((output / "delivery.json").read_text())
+    assert summary["recorded_source"]["volumes"] == 2
+    assert summary["recorded_source"]["session_id"] == "s" != summary["session_id"]
+    assert len(checked) == len(info["sha256"])
