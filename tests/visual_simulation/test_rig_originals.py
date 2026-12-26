@@ -6,12 +6,18 @@ import json
 import subprocess
 import sys
 import tarfile
+from pathlib import Path
 
 import cv2
 import numpy as np
 import pytest
 
-from visual_simulation.inspection_media.originals import load_archive, process
+from visual_simulation.inspection_media.originals import (
+    VerifiedOriginals,
+    load_archive,
+    process,
+    verify_volumes,
+)
 
 
 def _encode(value):
@@ -80,10 +86,7 @@ def _seal(part, members, prefix):
     members[0] = "handoff.json", _encode({**note, **fields})
 
 
-@pytest.mark.parametrize("seal_second", [False, True])
-def test_mixed_archive_binds_complete_log_and_sealed_parts(package, seal_second, monkeypatch):
-    from visual_simulation.inspection_media import originals
-
+def _second_volume(package, seal_second=False):
     record, tar, catalog, members, pack = package
     log = record / "exposures.jsonl"
     lines = log.read_bytes().splitlines(keepends=True)
@@ -105,6 +108,16 @@ def test_mixed_archive_binds_complete_log_and_sealed_parts(package, seal_second,
     if seal_second:
         _seal(part, entries, b"".join(lines))
     pack(target=other, descriptor=part, entries=entries)
+    return other, row, len(data)
+
+
+@pytest.mark.parametrize("seal_second", [False, True])
+def test_mixed_archive_binds_complete_log_and_sealed_parts(package, seal_second, monkeypatch):
+    from visual_simulation.inspection_media import originals
+
+    record, tar, *_ = package
+    log = record / "exposures.jsonl"
+    other, row, _ = _second_volume(package, seal_second)
     reads = []
     read = originals._read
 
@@ -119,9 +132,68 @@ def test_mixed_archive_binds_complete_log_and_sealed_parts(package, seal_second,
     assert process("verify", record, other)["verified"] == 1
     assert reads == [log, log]
     # Changing only the suffix must still invalidate the catalog as a whole.
-    log.write_bytes(b"".join(lines) + _encode(dict(row, seq=9, path="frames/0000010.jpeg")))
+    log.write_bytes(log.read_bytes() + _encode(dict(row, seq=9, path="frames/0000010.jpeg")))
     with pytest.raises(ValueError, match="曝光日志摘要"):
         load_archive(record)
+
+
+def test_verified_originals_release_each_volume_before_requesting_the_next(package, monkeypatch):
+    from visual_simulation.inspection_media import originals
+
+    record, first, _, members, _ = package
+    second, row, size = _second_volume(package)
+    read, opened = originals._read, {}
+
+    def track(path):
+        opened[path] = read(path)
+        return opened[path]
+
+    def volumes():
+        assert opened[record / "exposures.jsonl"].closed
+        for path in (first, second):
+            yield path
+            assert opened[path].closed
+            path.rename(path.with_suffix(".detached"))
+
+    monkeypatch.setattr(originals, "_read", track)
+    verified = verify_volumes(record, volumes())
+    assert isinstance(verified, VerifiedOriginals) and verified.record == record.resolve()
+    name, data = members[2]
+    assert verified.require(record, name, "down", 0, _sha(data), len(data)) == first.name
+    assert verified.require(record, row["path"], "down", 8, row["sha256"], size) == second.name
+    with pytest.raises(AttributeError):
+        verified.record = record.parent
+    with pytest.raises(TypeError):
+        verified.catalog.files[name] = None
+    with pytest.raises(TypeError):
+        verified.catalog.archives[0]["first"]["down"] = 12
+    assert not (record / "frames").exists()
+
+
+@pytest.mark.parametrize("order", [(), (0,), (1, 0), (0, 0), (0, 1, 0)])
+def test_verify_volumes_requires_exact_catalog_order(package, order):
+    record, first, *_ = package
+    volumes = first, _second_volume(package)[0]
+    with pytest.raises(ValueError):
+        verify_volumes(record, (volumes[i] for i in order))
+
+
+def test_verified_originals_bind_every_argument_and_never_read_cached_results(package):
+    record, first, _, members, _ = package
+    verified = verify_volumes(record, [first])
+    name, data = members[2]
+    args = [record, name, "down", 0, _sha(data), len(data)]
+    for index, wrong in ((0, record.parent), (1, Path(name)), (1, "./" + name), (2, "gimbal_left"),
+                         (3, 1), (3, False), (4, "f"*64), (5, len(data)-1), (5, float(len(data)))):
+        with pytest.raises(ValueError):
+            verified.require(*args[:index], wrong, *args[index+1:])
+    # A genuine but unarchived log row has no proof of its JPEG bytes.
+    other = json.loads((record / "exposures.jsonl").read_bytes().splitlines()[-1])
+    with pytest.raises(ValueError):
+        verified.require(record, other["path"], "down", 8, other["sha256"], len(data))
+    first.write_bytes(first.read_bytes().replace(data, bytes(len(data)), 1))
+    with pytest.raises(ValueError, match="原片摘要"):
+        verify_volumes(record, [first])
 
 
 @pytest.mark.parametrize("fault", ["missing_length", "missing_sha", "zero", "boolean", "float", "bad_sha",

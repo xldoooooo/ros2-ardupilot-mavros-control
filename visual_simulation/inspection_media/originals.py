@@ -11,9 +11,11 @@ import os
 import re
 import stat
 import tarfile
+from collections.abc import Mapping, Sequence
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
+from types import MappingProxyType
 
 _BLOCK = tarfile.BLOCKSIZE
 _CHUNK = 1024 * 1024  # Bound streaming reads, including of a malformed TAR body.
@@ -37,8 +39,8 @@ class Original:
 class ArchiveIndex:
     """Validated local catalog. No archive needs to be mounted to read this."""
 
-    archives: list[dict]
-    files: dict[str, Original]
+    archives: Sequence[Mapping]
+    files: Mapping[str, Original]
     rig_hash: str
     exposures_sha256: str
     layout_hash: str | None
@@ -257,6 +259,58 @@ def _scan(stream, part, catalog, selected):
     _require(not expected, f"TAR 缺少 {len(expected)} 个成员")
     _require(total.hexdigest() == part["sha256"], "TAR 整包摘要不符")
     return offsets
+
+
+def _freeze(value):
+    """Freeze the small JSON descriptors, including per-camera sequence ranges."""
+    if isinstance(value, dict):
+        return MappingProxyType({key: _freeze(item) for key, item in value.items()})
+    if isinstance(value, list):
+        return tuple(map(_freeze, value))
+    return value
+
+
+@dataclass(frozen=True, slots=True, init=False)
+class VerifiedOriginals:
+    """In-memory evidence from one complete, ordered pass over the actual volumes."""
+
+    record: Path
+    catalog: ArchiveIndex
+    _sizes: Mapping[str, int]
+
+    def __init__(self, record, volumes):
+        catalog = load_archive(record)
+        root = Path(record).resolve()
+        sizes = {}
+        for part, volume in zip(catalog.archives, volumes, strict=True):
+            path = Path(volume)
+            _require(path.name == part["name"], f"分卷名称或顺序不符，预期 {part['name']}")
+            # The caller may unmount this volume as soon as its iterator resumes.
+            with _read(path) as stream:
+                offsets = _scan(stream, part, catalog, catalog.files)
+            sizes.update((name, size) for name, (_, size) in offsets.items())
+        _require(sizes.keys() == catalog.files.keys(), "实测原片与分卷清单不符")
+        frozen = replace(catalog, archives=_freeze(catalog.archives), files=MappingProxyType(catalog.files))
+        object.__setattr__(self, "record", root)
+        object.__setattr__(self, "catalog", frozen)
+        object.__setattr__(self, "_sizes", MappingProxyType(sizes))
+
+    def require(self, record, name, camera, seq, sha256, size):
+        """Return the verified volume only for an exact exposure in this recording."""
+        try:
+            root = Path(record).resolve()
+        except (TypeError, OSError, RuntimeError) as exc:
+            raise ValueError("记录路径无效") from exc
+        item = self.catalog.files.get(name) if isinstance(name, str) else None
+        _require(root == self.record and item is not None and item.camera_id == camera
+                 and type(seq) is int and seq == item.seq and sha256 == item.sha256
+                 and type(size) is int and size == self._sizes[name], f"未核实该记录的原片 {name}")
+        return item.archive
+
+
+def verify_volumes(record, volumes) -> VerifiedOriginals:
+    """Verify local volumes in catalog order without restoring or caching any files."""
+    return VerifiedOriginals(record, volumes)
 
 
 def _restore(record, stream, selected, offsets):
