@@ -5,6 +5,9 @@ fixture exercises the archive digest, not decoding or physical coverage.
 """
 
 import json
+import shutil
+import subprocess
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -292,8 +295,6 @@ def test_opt_in_event_retention_allows_pts_without_inventing_a_jpeg(demo):
 
 
 def test_resident_rounds_reject_receipts_from_an_earlier_flight(demo):
-    import shutil
-
     manifest = json.loads((demo / "manifest.json").read_text())
     summary = manifest.pop("inspection")
     manifest["inspections"] = [{**summary, "start_t": 0, "end_t": 2.01}, {**summary, "start_t": 2.02, "end_t": 3}]
@@ -462,3 +463,40 @@ def test_damaged_movie_cannot_stand_in_for_an_archived_jpeg(demo):
     script = (demo.parent / "review/run-0/frames-0.js").read_text()
     assert '"archive":"b-images-unit.tar"' in script
     assert "video.mp4" not in script
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="Node.js unavailable for the browser logic test")
+def test_seek_targets_the_indexed_frame_across_mp4_timescales():
+    """Exercise the page's metadata and cached video paths without a browser or decoder."""
+    script = Path(review.__file__).with_name("review.js")
+    # Native 16 kHz tracks represent 33 ms exactly. At 15,360 ticks/s the same
+    # frame starts at 33.0078125 ms, so seeking to 33.000 ms shows the previous one.
+    probe = r"""
+const assert = require("assert").strict, vm = require("vm");
+const video = {duration: 8/30, getAttribute: key => video[key]};
+const parts = {video, img:{}, p:{}, ".file-status":{}, "figcaption span":{}};
+const panel = {querySelector: key => parts[key]};
+const document = {getElementById: () => ({children:[panel]}), addEventListener() {}};
+const page = vm.createContext({document});
+vm.runInContext(require("fs").readFileSync(process.argv[1], "utf8"), page);
+vm.runInContext("record={legacy:false}; revision=1;", page);
+for (const archived of [true,false]) {
+  for (const seq of [1,2,0,7,6,4,5]) {
+    const pts = Math.round(seq*1000/30);
+    const row = {seq, pts, video:"preview.mp4", archive:archived ? "b-images-test.tar" : null};
+    page.cameraView("gimbal_left", row, 0, 1);
+    if (!video.readyState) { video.readyState=1; video.onloadedmetadata(); }
+    for (const rate of [16000,15360]) {
+      const start = n => Math.round(Math.round(n*1000/30)*rate/1000) / rate;
+      assert(video.currentTime >= start(seq) && video.currentTime < start(seq+1));
+    }
+    video.onseeked();
+    assert(!video.hidden && parts.img.hidden);
+    assert(parts["figcaption span"].textContent.includes("PTS "+pts+" ms"));
+    assert.strictEqual(parts[".file-status"].hidden, !archived);
+  }
+}
+page.cameraView("gimbal_left", {seq:10, pts:333, video:"preview.mp4"}, 0, 1);
+assert(video.hidden && parts.p.textContent.includes("长度不足"));
+"""
+    subprocess.run(["node", "-e", probe, str(script)], check=True)

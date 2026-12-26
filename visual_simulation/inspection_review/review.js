@@ -330,16 +330,28 @@ function cameraView(key, row, i, token) {
     };
     img.onkeydown = e => { if (e.key === "Enter") img.click(); };
   } else if (row.video && row.pts != null) {
-    const show = () => {
+    const seekFrame = () => {
       if (revision !== token) return;
+      const start = row.pts / 1000;
+      if (Number.isFinite(video.duration) && start >= video.duration) {
+        message.textContent = "录像长度不足，无法定位该曝光";
+        return;
+      }
+      // Integer millisecond PTS may round down from a fractional container tick.
+      // Seek inside that millisecond so the preceding frame cannot be displayed.
+      const offset = Number.isFinite(video.duration) ? Math.min(.0005,(video.duration-start)/2) : .0005;
+      video.currentTime = start + offset;
+    };
+    const show = () => {
+      if (revision !== token || video.seeking) return;
       message.hidden = true;
       video.hidden = false;
     };
     video.onseeked = show;
     video.onerror = () => { if (revision === token) message.textContent = "无法预览录像，请用本地播放器打开"; };
-    video.onloadedmetadata = () => { video.currentTime = row.pts/1000; };
+    video.onloadedmetadata = seekFrame;
     if (video.getAttribute("src") !== row.video) video.src = row.video;
-    else if (video.readyState >= 1) video.currentTime = row.pts/1000;
+    else if (video.readyState >= 1) seekFrame();
     label.textContent = `录像 · PTS ${row.pts} ms · #${row.seq}` + (record.legacy ? ` · Δ ${num(row.delta,2)} ms` : "");
   } else {
     message.textContent = row.archive ? "此刻原片已离线，未找到可核对的录像帧" : "缺少图像文件";
