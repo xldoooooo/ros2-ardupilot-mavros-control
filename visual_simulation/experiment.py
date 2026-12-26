@@ -30,7 +30,7 @@ DEFAULTS = {
     "gimbal_fps": 30,  # Independent virtual side camera, always 1920 x 1080.
     "camera_rig": None,  # A versioned rig selects the multi-instance path explicitly.
     "sensors": "all",
-    "rig_retention": "full",  # Only repeat stress runs may opt into event-only side originals.
+    "rig_retention": "full",  # Only repeat stress runs may omit non-capture originals.
     "cruise_m_s": None,  # An optional per-run straight speed limit, never written to stored profiles.
     "calibration": None,
     "offset": REFRESH_OFFSET,
@@ -172,10 +172,11 @@ def load_experiment(path=None, *, camera_rig=None, sensors=None, backend=None):
         cfg["camera_rig"] = camera_rig
     if sensors is not None:
         cfg["sensors"] = sensors
-    if cfg["rig_retention"] not in ("full", "events"):
-        raise ValueError("rig_retention 仅支持 full 或 events")
-    if cfg["rig_retention"] == "events" and (cfg["camera_rig"] is None or not cfg["inspection"]):
-        raise ValueError("rig_retention: events 仅用于已开启 camera_rig 和巡检录像的复测")
+    retention = cfg["rig_retention"]
+    if retention not in ("full", "events", "checkpoints"):
+        raise ValueError("rig_retention 仅支持 full、events 或 checkpoints")
+    if retention != "full" and (cfg["camera_rig"] is None or not cfg["inspection"]):
+        raise ValueError(f"rig_retention: {retention} 仅用于已开启 camera_rig 和巡检录像的复测")
     if cfg["camera_rig"] is not None:
         _configure_rig(cfg, data.get("video", {}))
     elif cfg["sensors"] != "all" or sensors is not None:

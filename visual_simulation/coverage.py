@@ -633,6 +633,9 @@ def review_record(path, *, output_dir=None):
     timeline = _timeline(root)
     resident = bool(manifest.get("inspections"))
     summaries = manifest.get("inspections") or [manifest.get("inspection", {})]
+    # Original counts describe inspected targets, not the continuous image stream.
+    mode = manifest["experiment"].get("rig_retention", "full")
+    scope = {"rig_retention": mode, "stress_only": True} if mode != "full" else {}
     if output_dir:
         output_dir = Path(output_dir)
         output_dir.mkdir(parents=True, exist_ok=True)
@@ -642,7 +645,7 @@ def review_record(path, *, output_dir=None):
         result = _round(
             root, manifest, metrics, summary, timeline, output_dir / filename if output_dir else None
         )
-        result.update(mesh_version=world["crop"]["mesh_version"], models_sha256=models)
+        result.update(mesh_version=world["crop"]["mesh_version"], models_sha256=models, **scope)
         if manifest.get("status") != "complete":
             result["errors"].append("记录未正常完成")
             result["passed"] = False
@@ -666,6 +669,7 @@ def review_record(path, *, output_dir=None):
         rounds=results,
         errors=errors,
         passed=not errors and all(r["passed"] for r in results),
+        **scope,
         **{k: check[k] for k in ("layout_hash", "plan_hash", "rig_hash")},
     )
 

@@ -13,6 +13,7 @@ from pathlib import Path
 import numpy as np
 
 from ..camera_rig import ExposureClock
+from ..inspection_media.handoff import jpeg_receipt, transient_jpeg
 from ..inspection_media.rig_video import frame_path
 from ..metrics import MAX_ALIGNMENT_S
 from ..recording import iter_streams, sha256
@@ -218,6 +219,7 @@ class Exposure:
     sample_delta_ms: float | None = None
     saved_ms: float | None = None
     retained_event: bool = False
+    checkpoint_bytes: int | None = None
     source_s: float | None = None
     segments: list | None = None
     archive: str | None = None
@@ -242,7 +244,7 @@ class Exposure:
         return row
 
 
-def _candidates(root, output, specs, digest, session_id, events_only, issues, archived):
+def _candidates(root, output, specs, digest, session_id, retention, issues, archived):
     """Resolve exposure identities, local paths and archive registrations in log order."""
     clock = ExposureClock(specs)
     required = ("camera_id", "session_id", "exposure_ns", "seq", "t", "status", "frame")
@@ -253,7 +255,8 @@ def _candidates(root, output, specs, digest, session_id, events_only, issues, ar
         ns, t = row["exposure_ns"], row["t"]
         error, path, external, file = None, None, None, None
         seq = row["seq"]
-        clipped = events_only and row.get("retention") == "events" and spec and spec["role"] != "navigation"
+        mode = row.get("retention", "full")
+        clipped = mode != "full"
         if not spec or row.get("rig_hash") != digest or not session or (session_id and session_id != session):
             error = "相机、会话或装配摘要不符"
         elif type(seq) is not int or seq < 0 or clock.time_ns(key, seq) != ns:
@@ -264,6 +267,10 @@ def _candidates(root, output, specs, digest, session_id, events_only, issues, ar
             error = "源端记录丢失或错过曝光"
         elif not row.get("sha256"):
             error = "曝光原片摘要缺失"
+        elif clipped and (mode != retention or not transient_jpeg(mode, spec)):
+            error = "曝光与录像原片保留策略不符"
+        elif mode == "checkpoints" and not jpeg_receipt(row):
+            error = "压力复测缺少有效的 JPEG 字节数或摘要"
         elif (row.get("width"), row.get("height")) != (spec["width"], spec["height"]):
             error = "相机尺寸不符"
         else:
@@ -301,7 +308,9 @@ def _candidates(root, output, specs, digest, session_id, events_only, issues, ar
             session,
             row.get("sha256"),
         )
-        cap.retained_event = bool(clipped)
+        cap.retained_event = clipped
+        if mode == "checkpoints" and not error:
+            cap.checkpoint_bytes = row["jpeg_bytes"]
         if external:
             cap.archive, cap.restore_path = external.archive, external.path
         cap.source_s = row.get("source_s")
@@ -312,11 +321,11 @@ def _candidates(root, output, specs, digest, session_id, events_only, issues, ar
         yield key, cap, file, spec
 
 
-def exposures(root, output, specs, digest, session_id, verify, events_only, issues, archived=None):
+def exposures(root, output, specs, digest, session_id, verify, retention, issues, archived=None):
     """Validate identities before joining channels; ambiguity cannot pick a winning file."""
     cameras = {key: [] for key in specs}
     sessions = {}
-    rows = _candidates(root, output, specs, digest, session_id, events_only, issues, archived)
+    rows = _candidates(root, output, specs, digest, session_id, retention, issues, archived)
     for key, cap in checked_frames(rows, verify):
         stamps, serials = sessions.setdefault((cap.session, key), ({}, {}))
         for index, identity in ((stamps, cap.ns), (serials, cap.seq)):

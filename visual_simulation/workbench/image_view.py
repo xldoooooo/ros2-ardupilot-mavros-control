@@ -129,10 +129,11 @@ class CameraView(QWidget):
         args = (path, frame["sha256"], (frame["width"], frame["height"]))
         self._request(key, _read, args, caption, {}, [])
 
-    def rig_video(self, movie, frame):
+    def rig_video(self, movie, frame, results=None):
         """A timestamp belongs to a camera and a single recording round."""
         caption = f'录像 · #{frame["seq"]} · {frame["t"]:.4f} s'
-        self._request(("video", id(movie), frame["seq"]), _video, (movie, frame), caption, {}, [])
+        self._request(("video", id(movie), frame["seq"]), _video, (movie, frame), caption,
+                      frame.get("annotations") or {}, results or [])
 
     def photo(self, path, meta):
         exposure = meta["exposure"]

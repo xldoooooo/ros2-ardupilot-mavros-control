@@ -133,7 +133,9 @@ function changeRound() {
     kpi("五球最小净空", g.clearance_m == null ? "—" : num(1000*g.clearance_m,3),"mm",g.collision?"bad":"") +
     kpi("实时倍率",num(record.timing.ratio,5),"×");
   const messages = unique([warning, ...record.warnings, record.error, sortie.error, ...record.capture_issues, ...sortie.receipt_issues,
-    record.events_only ? "压力复测仅保留下视全量原片和侧路抓拍。侧路普通帧按录像 PTS 定位。" : null,
+    record.rig_retention === "checkpoints" ?
+      "压力复测仅在检查点保留三路原片。录像时段的普通帧按 PTS 定位，覆盖结果仅适用于复测，不能用作全量原片验收。" :
+      record.events_only ? "压力复测仅保留下视全量原片和侧路抓拍。侧路普通帧按录像 PTS 定位。" : null,
     sortie.gates.recording === false ? "录像核账异常，请查看采集与交付。" : null,
     sortie.gates.receipts === false ? "检查点核验异常，请查看抓拍清单。" : null,
     sortie.gates.line === false ? "巡线存在有控制机会却零采用的检查区间，详见检查范围。" : null,

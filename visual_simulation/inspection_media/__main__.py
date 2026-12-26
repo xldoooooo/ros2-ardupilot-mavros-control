@@ -201,6 +201,8 @@ def _verify_round(record, manifest, root, summary, expected, require_search, ori
         rates = [c["effective_hz"] for c in summary["per_camera"].values()
                  if c["required"] and c.get("effective_hz")]
         return {"record": str(record), "command_id": summary["command_id"], "statuses": statuses,
+                "rig_retention": summary.get("rig_retention", "full"),
+                "stress_only": summary.get("rig_retention", "full") != "full",
                 "stage_id": route["payload"]["id"], "ticket": summary["ticket"],
                 "directory": str(root.relative_to(record)),
                 "photos": [p for p in checklist if p["request_to_09_ms"] is not None],

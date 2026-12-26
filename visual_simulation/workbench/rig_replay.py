@@ -46,7 +46,10 @@ class ExposureMovie:
         self.offsets = {}
         with self.frames.open("rb") as stream:
             for line in stream:
-                seq = json.loads(line)["seq"]
+                sample = json.loads(line)
+                seq = sample["seq"]
+                if not self.offsets:
+                    self.first_ns = sample["exposure_ns"]
                 if seq in self.offsets:
                     raise ValueError(f"录像索引重复曝光 #{seq}")
                 self.offsets[seq] = stream.tell() - len(line)
@@ -77,7 +80,7 @@ class ExposureMovie:
             if any(sample[k] != frame[k] for k in identity):
                 raise ValueError("录像索引与原曝光身份不符")
             pts = sample["pts_ms"]
-            if pts not in self.pts:
+            if pts not in self.pts or pts != round((sample["exposure_ns"] - self.first_ns) / 1e6):
                 raise ValueError(f"录像缺少 PTS {pts} ms")
             pixels = self.video.read(self.pts[pts])
             if pixels.shape[1::-1] != (frame["width"], frame["height"]):
@@ -99,7 +102,8 @@ class ExposureIndex:
         self.plan_hash = record.manifest["scene"].get("inspection_plan", {}).get("plan_hash")
         self.cameras = cameras(options["camera_rig"], options.get("sensors", "all"))
         self.clock = ExposureClock(self.cameras)
-        self.event_only = options.get("rig_retention") == "events"
+        self.retention = options.get("rig_retention", "full")
+        self.event_only = self.retention in ("events", "checkpoints")
         self.movies = {name: [] for name in self.cameras}
         self.session = record.manifest.get("rig_pipeline", {}).get("session_id")
         self.rows = {name: [] for name in self.cameras}
@@ -149,10 +153,13 @@ class ExposureIndex:
             raise ValueError(problem)
 
     def validate(self, name, frame):
+        from ..inspection_media.handoff import transient_jpeg
         from ..inspection_media.rig_video import frame_path
 
         camera = self.cameras[name]
+        mode = frame.get("retention", "full")
         if (frame["camera_id"] != name or frame["rig_hash"] != self.rig_hash
+                or (mode != "full" and (mode != self.retention or not transient_jpeg(mode, camera)))
                 or frame["session_id"] != self.session
                 or frame["exposure_ns"] != self.clock.time_ns(name, frame["seq"])
                 or (frame["width"], frame["height"]) != (camera["width"], camera["height"])
@@ -160,6 +167,9 @@ class ExposureIndex:
                 or not isinstance(frame["sha256"], str) or len(frame["sha256"]) != 64):
             raise ValueError(f"{name} 原片与装配、曝光或通道不符")
         return self.path(frame["path"])
+
+    def movie_at(self, name, t):
+        return next((movie for movie in self.movies[name] if movie.start <= t <= movie.end), None)
 
     def at(self, name, t, photo=None):
         """Resolve one causal exposure. Failed slots break continuity explicitly."""
@@ -385,12 +395,12 @@ class RigPanel(QFrame):
                 if current:
                     view.playing = self.transport.timer.isActive() or self.transport.freeze.isChecked()
                     if not self.event and self.source.currentIndex():
-                        movie = next((m for m in self.index.movies[name] if m.start <= t <= m.end), None)
+                        movie = self.index.movie_at(name, t)
                         if not movie:
                             view.clear("复测录像尚未归档" if self.index.event_only else "此时刻无录像")
                             continue
                         view.rig_video(movie, current[1])
-                    elif not self.event and current[1].get("retention") == "events":
+                    elif not self.event and current[1].get("retention") in ("events", "checkpoints"):
                         view.clear("此复测仅保存事件原片，请选录像")
                         continue
                     else:

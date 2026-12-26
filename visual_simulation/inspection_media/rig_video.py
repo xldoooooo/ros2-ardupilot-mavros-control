@@ -30,9 +30,10 @@ def original(record, row, *, capture=False):
     path = (record / row["path"]).resolve()
     if not path.is_relative_to(record.resolve()) or Path(row["path"]).is_absolute():
         raise ValueError(f"曝光原片路径越界 {row['path']}")
-    transient = row.get("retention") == "events"
+    transient = row.get("retention") in ("events", "checkpoints")
     payload = row.pop("_jpeg") if transient else path.read_bytes()
     if (not payload.startswith(b"\xff\xd8") or not payload.endswith(b"\xff\xd9")
+            or (row.get("retention") == "checkpoints" and row.get("jpeg_bytes") != len(payload))
             or hashlib.sha256(payload).hexdigest() != row["sha256"]):
         raise ValueError(f"损坏的曝光原片 {row['path']}")
     if transient and capture:

@@ -227,6 +227,8 @@ def inputs(recording, max_delta_s=0.020, max_age_s=0.2):
         path = (recording.path / row["path"]).resolve()
         if not path.is_relative_to(recording.path / "frames"):
             raise ValueError("图像路径超出当前记录")
+        if row.get("retention") == "checkpoints" and not path.is_file():
+            raise ValueError(f"压力复测未保留逐帧下视原片，算法回放需要 rig_retention: full 或 events · {row['path']}")
         image = cv2.imread(str(path))
         if image is None or image.shape[:2] != (row["height"], row["width"]):
             raise ValueError(f"记录缺少图像或尺寸不符 {row['path']}")

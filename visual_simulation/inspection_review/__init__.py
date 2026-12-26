@@ -265,6 +265,9 @@ def _checkpoints(scene, events, by_time, checks, required):
                     receipt = event["images"].get(key)
                     if row and row.archive:
                         row.error = "抓拍要求本机保留原片，归档登记无法替代"
+                    if row and row.checkpoint_bytes and not (receipt and receipt["path"]):
+                        row.error = "压力复测缺少检查点原片，录像无法替代"
+                        row.video = row.pts_ms = None
                     if (
                         not receipt
                         or not row
@@ -501,13 +504,18 @@ def _record(root, source, output, number, profile, verify):
     legacy = not rig
     specs = select(load_rig(rig), cfg.get("sensors", "all")) if rig else {}
     session_id = manifest.get("rig_pipeline", {}).get("session_id")
-    events_only = cfg.get("rig_retention") == "events"
+    retention = cfg.get("rig_retention", "full")
     issues = []
+    if retention == "checkpoints" and (legacy or cfg.get("inspection") is not True):
+        issues.append("checkpoints 仅用于多路巡检录像复测")
+    for summary in manifest.get("inspections") or [manifest.get("inspection") or {}]:
+        if (retention == "checkpoints") != (summary.get("rig_retention") == "checkpoints"):
+            issues.append("巡检录像与曝光原片保留策略不符")
     archived, inventory = _archive(root, output, issues) if not legacy else (None, None)
     cameras = (
         {}
         if legacy
-        else exposures(root, output, specs, rig["rig_hash"], session_id, verify, events_only, issues, archived)
+        else exposures(root, output, specs, rig["rig_hash"], session_id, verify, retention, issues, archived)
     )
     del archived  # Drop the large path-to-digest index before scoring coverage.
     positions = {(row.t, row.frame): None for rows in cameras.values() for row in rows}
@@ -572,7 +580,8 @@ def _record(root, source, output, number, profile, verify):
         "aircraft": rig.get("aircraft_id"),
         "plan_hash": plan.get("plan_hash"),
         "legacy": legacy,
-        "events_only": events_only,
+        "events_only": retention in ("events", "checkpoints"),
+        "rig_retention": retention,
         "verify_images": verify,
         "backend": cfg.get("video", {}).get("backend"),
         "status": manifest["status"],

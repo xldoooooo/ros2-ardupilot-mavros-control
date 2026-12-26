@@ -19,6 +19,7 @@ from ..camera_rig import CameraRig, ExposureClock
 from ..factory import checked_asset
 from ..factory.rig import Motion, Rig
 from ..geometry import boxes_at
+from ..inspection_media.handoff import jpeg_receipt, transient_jpeg
 from ..inspection_media.originals import check_record, verify_original, verify_volumes
 from ..layout import layout_digests
 from ..recording import iter_streams, sha256, write_json
@@ -301,7 +302,7 @@ class _Volumes:
         return {"volume": volume["stem"], "observer_frame": local, "global_frame": self.total - 1}
 
 
-def _validate(event, spec, clock, header, poses, record, stats, originals):
+def _validate(event, spec, clock, header, poses, record, stats, originals, retention):
     """Check true sample time, optical transform, physics, and the original JPEG if retained."""
     name, seq = event["camera_id"], event["seq"]
     if (seq < 0 or clock.time_ns(name, seq) != event["exposure_ns"]
@@ -323,7 +324,14 @@ def _validate(event, spec, clock, header, poses, record, stats, originals):
     path = f"{folder}/{seq+1:07d}.jpeg"
     if event["path"] != path or not event["sha256"]:
         raise ValueError(f"原片路径或摘要不符 {name} {seq}")
-    if event.get("retention") == "events":
+    mode = event.get("retention", "full")
+    if mode != "full":
+        # Old events exports predate the manifest field. Never infer checkpoints.
+        policy = "events" if retention is None else retention
+        if mode != policy or not transient_jpeg(mode, spec) or not jpeg_receipt(event):
+            raise ValueError(f"原片保留策略、字节数或摘要不符 {name} {seq}")
+        # Event JPEGs are audited by inspection_media. This export checks no
+        # transient bytes and never counts an exposure digest as an original.
         stats["events_only"] += 1
     else:
         if verify_original(record, event, originals) is not None:
@@ -332,7 +340,7 @@ def _validate(event, spec, clock, header, poses, record, stats, originals):
     stats["ok"] += 1
 
 
-def _replay(record, source, rig, motion, world, metadata, origin, volumes, index, originals):
+def _replay(record, source, rig, motion, world, metadata, origin, volumes, index, originals, retention):
     """Recompute drive dynamics once and compare the actual exposures against that state."""
     specs = rig.cameras
     external = set(rig.snapshot.get("scene_parents", []))
@@ -372,9 +380,9 @@ def _replay(record, source, rig, motion, world, metadata, origin, volumes, index
             name = event["camera_id"]
             if name not in specs:
                 raise ValueError(f"不在本航次的相机 {name}")
-            _validate(event, specs[name], clock, header, poses, record, stats[name], originals)
+            _validate(event, specs[name], clock, header, poses, record, stats[name], originals, retention)
             row = {k: event[k] for k in INDEX if k in event}
-            if event["status"] != "ok" or event.get("retention") == "events":
+            if event["status"] != "ok" or event.get("retention", "full") != "full":
                 row.pop("path", None)
             row.update(**position, plant_source_s=header["plant_source_s"])
             index.write(_json(row) + "\n")
@@ -423,6 +431,9 @@ def export(record, output, *, max_bin_bytes=DEFAULT_BIN, originals=None):
             raise ValueError("UE 采集布局与航次不符")
         bind_geometry(geometry, captured)
     rig = CameraRig(record / "camera_rig.json", manifest["experiment"]["sensors"])
+    retention = manifest["experiment"].get("rig_retention")
+    if retention == "checkpoints" and manifest["experiment"].get("inspection") is not True:
+        raise ValueError("checkpoints 仅用于巡检录像复测")
     pipeline = manifest["rig_pipeline"]
     if rig.rig_hash != manifest["rig_hash"] or set(rig.cameras) != set(pipeline["cameras"]):
         raise ValueError("航次装配或相机列表不符")
@@ -451,7 +462,9 @@ def export(record, output, *, max_bin_bytes=DEFAULT_BIN, originals=None):
               (directory / "frames.jsonl").open("x", encoding="utf-8") as index):
             volumes = _Volumes(directory, stack, max_bin_bytes)
             source = _source(truths, drives, joints, events, origin)
-            report = _replay(record, source, rig, motion, world, meta, origin, volumes, index, originals)
+            report = _replay(record, source, rig, motion, world, meta, origin, volumes, index, originals, retention)
+        if retention is not None:
+            report["rig_retention"] = retention
         for name, stats in report["cameras"].items():
             measured = capture["cameras"][name]
             if stats["ok"] + stats["dropped"] != measured["expected"] or stats["ok"] != measured["delivered"]:

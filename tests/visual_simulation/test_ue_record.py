@@ -168,6 +168,36 @@ def test_distinguish_unretained_originals_from_drops(tmp_path, flight):
     assert sum("path" in json.loads(line) for line in rows.splitlines()) == 4
 
 
+@pytest.mark.parametrize("fault", [None, "not_enabled", "digest", "bytes"])
+def test_checkpoint_down_is_distinct_from_a_verified_original(tmp_path, flight, fault):
+    manifest = json.loads((flight / "manifest.json").read_text())
+    manifest["experiment"].update(inspection=True, rig_retention="full" if fault == "not_enabled" else "checkpoints")
+    write_json(flight / "manifest.json", manifest)
+    path = flight / "exposures.jsonl"
+    rows = [json.loads(r) for r in path.read_text().splitlines()]
+    event = next(row for row in rows if row["camera_id"] == "down")
+    event["retention"] = "checkpoints"
+    (flight / event["path"]).unlink()
+    if fault == "digest":
+        event["sha256"] = "opaque"
+    if fault == "bytes":
+        event.pop("jpeg_bytes")
+    _write(path, rows)
+    out = tmp_path / "out"
+    if fault:
+        with pytest.raises(ValueError, match="原片保留策略"):
+            record.export(flight, out)
+        assert not out.exists()
+        return
+    summary = record.export(flight, out)
+    stats = summary["cameras"]["down"]
+    assert summary["rig_retention"] == "checkpoints"
+    assert stats["ok"] == 2 and stats["events_only"] == stats["verified_originals"] == 1
+    index = [json.loads(line) for line in (out / "frames.jsonl").read_text().splitlines()]
+    item, = (row for row in index if row.get("retention") == "checkpoints")
+    assert "path" not in item and item["sha256"] == event["sha256"] and item["jpeg_bytes"] == event["jpeg_bytes"]
+
+
 @pytest.fixture
 def verified_image(tmp_path, flight):
     """Verify one real USTAR image. Five other exposures have only local originals."""

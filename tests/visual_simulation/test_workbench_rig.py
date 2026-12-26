@@ -235,7 +235,8 @@ def test_mounted_views_follow_recorded_optical_centres_and_never_attach_a_tripod
         app.processEvents()
 
 
-def test_event_only_recording_uses_exact_per_camera_pts(tmp_path):
+@pytest.mark.parametrize("mode,name,channel", [("events", "gimbal_left", 1), ("checkpoints", "down", 0)])
+def test_event_only_recording_uses_exact_per_camera_pts(tmp_path, mode, name, channel):
     """Exercise a real local MJPEG stream with missing raw frames and a deliberate PTS mismatch."""
     from fractions import Fraction
 
@@ -244,16 +245,20 @@ def test_event_only_recording_uses_exact_per_camera_pts(tmp_path):
     path = tmp_path / "compact"
     event = _record(path)
     manifest = json.loads((path / "manifest.json").read_text())
-    manifest["experiment"]["rig_retention"] = "events"
+    manifest["experiment"]["rig_retention"] = mode
     write_json(path / "manifest.json", manifest)
-    name = "gimbal_left"
     rows = [json.loads(line) for line in (path / "exposures.jsonl").read_text().splitlines()]
+    for row in rows:
+        if row["camera_id"] == name:
+            row["retention"] = mode
+    (path / "exposures.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
     rows = [r for r in rows if r["camera_id"] == name]
+    width, height = rows[0]["width"], rows[0]["height"]
     folder = path / "media"
     video = folder / "left.mkv"
     with av.open(str(video), "w") as container:
         track = container.add_stream("mjpeg", rate=30)
-        track.width, track.height, track.pix_fmt = 1920, 1080, "yuvj420p"
+        track.width, track.height, track.pix_fmt = width, height, "yuvj420p"
         track.time_base = Fraction(1, 1000)
         for row in rows:
             target = path / row["path"]
@@ -264,7 +269,8 @@ def test_event_only_recording_uses_exact_per_camera_pts(tmp_path):
             container.mux(packet)
             if row["seq"] != 1:
                 target.unlink()
-    rows[-1]["pts_ms"] += 1
+    # The down camera must also reject a valid PTS belonging to another exposure.
+    rows[-1]["pts_ms"] = 0 if mode == "checkpoints" else rows[-1]["pts_ms"] + 1
     frames = folder / "left.jsonl"
     frames.write_text("".join(json.dumps(r) + "\n" for r in rows))
     summary = json.loads((folder / "summary.json").read_text())
@@ -276,9 +282,9 @@ def test_event_only_recording_uses_exact_per_camera_pts(tmp_path):
     list(index.add_round(folder, manifest["inspection"]))
     movie, = index.movies[name]
     try:
-        assert index.event_only
-        assert movie.read(index.at(name, 1.)[1]).shape == (1080, 1920, 3)
-        assert movie.read(index.at(name, 1. + 1/30)[1])[0, 0, 1] > 180
+        assert index.event_only and index.movie_at(name, 1.) is movie
+        assert movie.read(index.at(name, 1.)[1]).shape == (height, width, 3)
+        assert movie.read(index.at(name, 1. + 1/30)[1])[0, 0, channel] > 180
         with pytest.raises(ValueError, match="PTS"):
             movie.read(index.at(name, 1. + 2/30)[1])
         exposure = index.at(name, 1. + 1/30, index.events[event["event_id"]])

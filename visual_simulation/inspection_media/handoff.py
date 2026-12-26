@@ -1,10 +1,11 @@
 """Track scheduled rig exposures across out-of-order delivery and the recording gate.
 
-Descriptors carry JPEGs only in event-retention stress tests. No video encoder,
+Descriptors carry JPEGs only in opt-in stress tests. No video encoder,
 disk read, socket operation or photo ACK can block the simulation here.
 """
 
 import math
+import re
 import threading
 from collections import Counter
 from itertools import combinations
@@ -13,6 +14,19 @@ from itertools import combinations
 # writeback stall filled 150 slots and rejected another 167 JPEGs at 30 Hz.
 RENDER_BUFFER_S = .25
 ARCHIVE_BUFFER_S = 15
+
+
+def transient_jpeg(mode, camera):
+    """Only inside a recording window. The events policy always keeps navigation."""
+    return camera["outputs"]["record"] and (
+        mode == "checkpoints" or (mode == "events" and camera["role"] != "navigation"))
+
+
+def jpeg_receipt(row):
+    """Check the minimum evidence for an exposure without a permanent JPEG."""
+    digest, size = row.get("sha256"), row.get("jpeg_bytes")
+    return (isinstance(digest, str) and re.fullmatch("[0-9a-f]{64}", digest) is not None
+            and type(size) is int and size > 0)
 
 
 def render_capacity(camera):

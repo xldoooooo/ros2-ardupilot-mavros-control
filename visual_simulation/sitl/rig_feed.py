@@ -19,7 +19,7 @@ import numpy as np
 
 from ..camera_rig import CameraRig, ExposureClock, delivery, readout
 from ..geometry import boxes_at
-from ..inspection_media.handoff import archive_capacity, render_capacity
+from ..inspection_media.handoff import archive_capacity, render_capacity, transient_jpeg
 from ..recording import AsyncLines
 from .rig_outputs import CameraTopics, MjpegStream, PreviewReaders
 
@@ -298,13 +298,13 @@ class _Channel:
                 self._fail(row, media, exc)
 
     def _store(self, row, media, pose, jpeg, nav):
-        """Publish timing and labels only after the original is available to readers."""
+        """Publish timing and labels after choosing file or direct JPEG handoff."""
         feed = self.rig.feed
         self.archive_wait.append(row["archive_wait_s"] * 1000)
-        if (not self.down and media is not None and self.outputs["record"]
-                and feed.cfg.get("rig_retention") == "events"):
+        retention = feed.cfg.get("rig_retention", "full")
+        if media is not None and transient_jpeg(retention, self.camera):
             # Repeat stress tests only. The media writer keeps exact JPEGs at capture events.
-            row["retention"] = "events"
+            row["retention"] = retention
         else:
             start = time.monotonic_ns()
             # Submit buffered writes. Per-JPEG writeback stalls allocation on a saturated SSD.
@@ -325,8 +325,11 @@ class _Channel:
                 started = time.monotonic_ns()
                 nav["annotations"] = labels.annotations(pose, t=row["t"])
                 elapsed = time.monotonic_ns() - started
+            if "retention" in row:
+                nav["retention"] = row["retention"]
+            else:
+                nav.update(write_s=row["write_s"], saved_ns=row["saved_ns"])
             nav.update(annotation_s=elapsed * 1e-9,
-                       write_s=row["write_s"], saved_ns=row["saved_ns"],
                        archive_depth=row["archive_depth"], archive_wait_s=row["archive_wait_s"])
             for key in ("gpu_draw", "gpu_read"):
                 if key + "_ms" in row:
@@ -419,7 +422,7 @@ class RigFeed:
                 if channel.stream:
                     route["stream"] = channel.stream.url
             previews = [name for name, ch in self.channels.items() if not ch.down and ch.outputs["preview"]]
-            if previews and feed.cfg.get("rig_retention") != "events":
+            if previews and feed.cfg.get("rig_retention", "full") == "full":
                 self.previews = PreviewReaders(self.rec.path, previews)
             pipeline = {"session_id": self.clock.session_id, "exposures": "exposures.jsonl", "cameras": routes}
             if self.annotator is not None:

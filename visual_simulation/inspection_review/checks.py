@@ -172,6 +172,9 @@ def video_product(name, item, folder, output, stamps, rig_hash):
                 or cap.frame != row.get("frame")
                 or cap.session != row.get("session_id")
                 or cap.digest != row.get("sha256")
+                or (cap.checkpoint_bytes is not None and (
+                    row.get("retention") != "checkpoints" or cap.checkpoint_bytes != row.get("jpeg_bytes")
+                ))
                 or cap.t != row.get("t")
                 or cap.source_s != row.get("source_s")
                 or row.get("camera_id") != name
@@ -184,7 +187,7 @@ def video_product(name, item, folder, output, stamps, rig_hash):
                 mismatches += 1
                 if first_bad is None:
                     first_bad = row.get("t")
-            elif (cap.retained_event or (cap.archive and movie_verified)) and not cap.path:
+            elif movie_verified and (cap.retained_event or cap.archive) and not cap.path:
                 cap.pts_ms, cap.video = pts, video_url
             prev_seq, prev_pts = seq, pts
             count += 1
@@ -260,8 +263,8 @@ def gates(record, sortie):
         business = False
     checked = bool(pts) and all(p["id"] and not p["receipt_errors"] for p in pts)
     captured = None if legacy else not record["capture_issues"] and not record["failures"]
-    if captured and record.get("original_archive", {}).get("offline"):
-        captured = None  # The local index matched. The remote original bytes were not checked.
+    if captured and (record.get("original_archive", {}).get("offline") or record.get("rig_retention") == "checkpoints"):
+        captured = None  # Video and digest checks do not establish complete local JPEG coverage.
     result = {
         "business": business,
         "clearance": None if g.get("clearance_m") is None else not g.get("collision") and g["clearance_m"] > 0,

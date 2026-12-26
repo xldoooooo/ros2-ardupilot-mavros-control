@@ -11,6 +11,7 @@ import cv2
 from ..camera_rig import ExposureClock, cameras
 from ..recording import sha256
 from .gimbal import PlateReader
+from .handoff import jpeg_receipt, transient_jpeg
 from .originals import check_record, verify_original
 from .rig_video import frame_path
 from .storage import _decode_video, _verify_rejected_photo, _verify_rejected_video
@@ -50,11 +51,13 @@ def _frames(record, name, camera, path, summary, clock, selected, samples, sessi
                      and (last is None or seq > last) and ns == clock.time_ns(name, seq)
                      and row["source_ns"] - ns == row["sample_delta_ns"]
                      and row["pts_ms"] == round((ns - base) / 1e6), f"{name} 曝光身份、时钟或尺寸异常 {seq}")
-            if row.get("retention") == "events":
-                _require(transient is not None and camera["role"] != "navigation" and camera["outputs"]["record"],
+            mode = row.get("retention", "full")
+            if mode != "full":
+                _require(transient is not None and mode == summary["rig_retention"]
+                         and transient_jpeg(mode, camera) and jpeg_receipt(row),
                          f"{name} 不能省略原片")
-                transient[name, seq] = row["sha256"]
-            if row.get("retention") != "events" or (name, seq) in selected:
+                transient[name, seq] = (row["sha256"], row["jpeg_bytes"], ns, row["frame"], row["sample_ns"])
+            if mode == "full" or (name, seq) in selected:
                 # Checkpoint originals must remain accessible in the local record.
                 verify_original(record, row, None if (name, seq) in selected else originals)
             stamp = row["sample_ns"]
@@ -86,17 +89,27 @@ def _frames(record, name, camera, path, summary, clock, selected, samples, sessi
     return pts, session
 
 
-def _stress_hashes(record, transient, session, rig_hash):
+def _stress_hashes(record, transient, session, rig_hash, retention, active):
     """In stress runs only, corroborate ephemeral JPEG hashes with the capture log."""
     with (record / "exposures.jsonl").open() as stream:
         for line in stream:
             row = json.loads(line)
             key = row["camera_id"], row["seq"]
             if key in transient:
-                _require(row["status"] == "ok" and row["retention"] == "events"
+                expected = transient[key]
+                _require(expected is not None and row["status"] == "ok" and row.get("retention") == retention
                          and row["rig_hash"] == rig_hash and row["session_id"] == session
-                         and row["sha256"] == transient.pop(key), f"压力复测曝光摘要不符 {key}")
-    _require(not transient, "压力复测缺少对应曝光记录")
+                         and row["sha256"] == expected[0], f"压力复测曝光重复或摘要不符 {key}")
+                if retention == "checkpoints":
+                    camera = active[row["camera_id"]]
+                    values = row.get("jpeg_bytes"), row["exposure_ns"], row["frame"], row["sample_ns"]
+                    _require(jpeg_receipt(row) and expected[1:] == values
+                             and row["path"] == frame_path(camera, row["seq"])
+                             and all(row[k] == camera[k] for k in ("width", "height"))
+                             and not (row.get("lost") or row.get("missed")),
+                             f"压力复测曝光字节数或源帧不符 {key}")
+                transient[key] = None  # A second log entry must not disappear after a successful match.
+    _require(not any(transient.values()), "压力复测缺少对应曝光记录")
 
 
 def tracks(record, root, manifest, summary, route, *, originals=None):
@@ -104,9 +117,9 @@ def tracks(record, root, manifest, summary, route, *, originals=None):
     check_record(record, originals)
     cfg = manifest["experiment"]
     retention = cfg.get("rig_retention", "full")
-    _require(retention == summary.get("rig_retention", "full") and retention in ("full", "events"),
+    _require(retention == summary.get("rig_retention", "full") and retention in ("full", "events", "checkpoints"),
              "录像与原片保留策略不符")
-    transient = {} if retention == "events" else None
+    transient = {} if retention != "full" else None
     active = cameras(cfg["camera_rig"], cfg["sensors"])
     clock = ExposureClock(active)
     wanted = {name for name, c in active.items() if c["outputs"]["record"] or c["outputs"]["snapshot"]}
@@ -186,7 +199,7 @@ def tracks(record, root, manifest, summary, route, *, originals=None):
             _require(job.result() == summary["per_camera"][name]["decoded"], f"{name} 解码数量不符")
     _require(not selected, "抓拍与相应通道逐帧索引无法匹配")
     if transient:
-        _stress_hashes(record, transient, session, summary["rig_hash"])
+        _stress_hashes(record, transient, session, summary["rig_hash"], retention, active)
     _require(summary["frames"] == summary["per_camera"][summary["primary_camera"]]["written"], "主录像帧数不符")
     _require(sum(c["missing"] for c in summary["per_camera"].values()) == summary["dropped"], "录像丢帧统计不符")
     return list(samples.values()), (active, inventories, events)

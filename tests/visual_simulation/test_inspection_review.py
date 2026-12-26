@@ -423,6 +423,44 @@ def test_opt_in_event_retention_allows_pts_without_inventing_a_jpeg(demo):
     assert "rig_frames/gimbal_left/0000002.jpeg" not in script
 
 
+@pytest.mark.parametrize("fault", [None, "missing_down", "wrong_size", "bad_movie", "wrong_mode"])
+def test_checkpoint_retention_never_claims_full_original_coverage(demo, fault):
+    manifest = json.loads((demo / "manifest.json").read_text())
+    manifest["experiment"].update(inspection=True, rig_retention="checkpoints")
+    manifest["inspection"]["rig_retention"] = "checkpoints"
+    write_json(demo / "manifest.json", manifest)
+    exposures = demo / "exposures.jsonl"
+    rows = [json.loads(row) for row in exposures.read_text().splitlines()]
+    for row in rows:
+        source = demo / row["path"]
+        row.update(retention="checkpoints", jpeg_bytes=source.stat().st_size)
+        if row["seq"] or (row["camera_id"] == "down" and fault == "missing_down"):
+            source.unlink()
+    lines(exposures, rows)
+    for name in manifest["inspection"]["per_camera"]:
+        folder = demo / "media/cameras" / name
+        track = [row for row in rows if row["camera_id"] == name]
+        if name == "down":
+            if fault == "wrong_size":
+                track[1]["jpeg_bytes"] += 1
+            if fault == "wrong_mode":
+                track[1]["retention"] = "events"
+            if fault == "bad_movie":
+                (folder / "video.mp4").write_bytes(b"corrupt")
+        lines(folder / "frames.jsonl", track)
+    report = generate(demo, verify=True)
+    gates = report["rounds"][0]["gates"]
+    if fault:
+        assert report["failures"] and gates["capture"] is False
+        assert gates["receipts" if fault == "missing_down" else "recording"] is False
+    else:
+        assert report["rig_retention"] == "checkpoints" and not report["failures"]
+        assert gates["capture"] is None and gates["receipts"] and gates["recording"]
+        assert all(c["originals"] == 1 and c["available"] == 2 for c in report["camera"].values())
+        script = (demo.parent / "review/run-0/frames-0.js").read_text()
+        assert script.count('"pts":33') == 3 and "frames/0000002.jpeg" not in script
+
+
 def test_resident_rounds_reject_receipts_from_an_earlier_flight(demo):
     manifest = json.loads((demo / "manifest.json").read_text())
     summary = manifest.pop("inspection")

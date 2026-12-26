@@ -8,6 +8,7 @@ import time
 
 from ..recording import write_json
 from ..sitl.isolation import check_namespace
+from .handoff import transient_jpeg
 
 # Leave room for capture and lifecycle events even if encoding stalls for a second.
 _EVENT_RESERVE = 64
@@ -211,9 +212,9 @@ class Inspection:
 
     def offer(self, row, jpeg):
         """Full runs share the file. Repeat stress runs can forward transient JPEGs."""
-        if row.get("retention") == "events":
+        if row.get("retention", "full") != "full":
             cam = self.cameras[row["camera_id"]]
-            if self.retention != "events" or cam["role"] == "navigation" or not cam["outputs"]["record"]:
+            if row["retention"] != self.retention or not transient_jpeg(self.retention, cam):
                 raise ValueError(f"不允许省略 {row['camera_id']} 原片")
             row = dict(row, _jpeg=jpeg)
         self.handoff.receive(row)

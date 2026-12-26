@@ -1085,7 +1085,17 @@ class WorkbenchWindow(QMainWindow):
             if line := image_result(source, frame):
                 results = [r for r in results if r.get("kind") != "line"] + [line]
             self.frame_details = {"capture": frame, "results": results}
-            self.image.recorded(source, frame, results)
+            if frame.get("retention") == "checkpoints" and not (source.path / frame["path"]).is_file():
+                index = self.rig_panel.index if source is self.record else None
+                movie = index.movie_at(frame["camera_id"], frame["t"]) if index else None
+                if index and self.rig_panel.event:
+                    self.image.clear("检查点下视原片缺失")
+                elif movie:
+                    self.image.rig_video(movie, frame, results)
+                else:
+                    self.image.clear("复测普通帧未留原片，请在 A 路回放归档录像")
+            else:
+                self.image.recorded(source, frame, results)
             self._performance(source, frame)
         else:
             self.image.clear("B 无对应时刻" if image_t is None else "此时刻无有效图像")

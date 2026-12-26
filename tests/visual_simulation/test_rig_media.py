@@ -17,6 +17,8 @@ import pytest
 
 from ground_station_core.models import CommandResult
 from visual_simulation.camera_rig import ExposureClock, cameras, editable_rig, load_rig
+from visual_simulation.experiment import load_experiment
+from visual_simulation.frames import inputs
 from visual_simulation.inspection_media import Inspection, rig_video
 from visual_simulation.inspection_media.__main__ import _wire
 from visual_simulation.inspection_media.gimbal import PlateReader, _plate
@@ -32,6 +34,7 @@ from visual_simulation.inspection_media.worker import SOURCE, Delivery, run
 from visual_simulation.recording import ROOT
 from visual_simulation.scene import load_scene
 from visual_simulation.sitl.isolation import check_namespace, local_env
+from visual_simulation.sitl.rig_feed import _Channel
 
 
 def test_handoff_recovers_order_and_counts_tail_loss():
@@ -99,6 +102,128 @@ def test_event_retention_requires_explicit_opt_in_and_full_navigation():
     media.retention = "events"
     with pytest.raises(ValueError, match="不允许省略"):
         media.offer({"camera_id": "down", "retention": "events"}, b"")
+    with pytest.raises(ValueError, match="不允许省略"):
+        media.offer({"camera_id": "down", "retention": "checkpoints"}, b"")
+    media.retention = "checkpoints"
+    media.cameras["down"]["outputs"]["record"] = False
+    with pytest.raises(ValueError, match="不允许省略"):
+        media.offer({"camera_id": "down", "retention": "checkpoints"}, b"")
+
+
+def test_checkpoints_requires_inspection_and_navigation_recording():
+    cfg = {"rig_retention": "checkpoints", "inspection": True, "correction": "multi", "video": {"backend": "ue"}}
+    with pytest.raises(ValueError, match="rig_retention"):
+        load_experiment(cfg)
+    with pytest.raises(ValueError, match="rig_retention"):
+        load_experiment(dict(cfg, camera_rig="04", inspection=False))
+    with pytest.raises(ValueError, match="inspection"):
+        load_experiment(dict(cfg, camera_rig="04", sensors="down"))
+    rig = editable_rig("04")
+    rig["instances"][0]["outputs"]["record"] = False
+    with pytest.raises(ValueError, match="同步录像"):
+        load_experiment(dict(cfg, camera_rig=rig))
+
+
+@pytest.mark.parametrize("mode", ["full", "events", "checkpoints"])
+def test_mixed_rate_originals_video_and_receipts(tmp_path, mode):
+    """Use real JPEGs, lane writers and MJPEG movies without ROS, networking or a renderer."""
+    spec = editable_rig("04")
+    for c in spec["instances"]:
+        c["output_size"] = [160, 96]
+        c["outputs"].update(ros=False, codec="mjpeg")
+        if c["role"] == "navigation":
+            c["fps"] = 60
+    cfg = load_experiment({"camera_rig": spec, "rig_retention": mode, "inspection": True,
+                           "correction": "multi", "video": {"backend": "ue"}})
+    active, digest = cameras(cfg["camera_rig"]), cfg["camera_rig"]["rig_hash"]
+    clock = ExposureClock(active)
+    nav, delivered, exposures, packets = [], [], [], []
+
+    def complete(row, media, status, *, jpeg):
+        exposures.append(dict(row, status=status))
+        if media:
+            media.offer(row, jpeg)
+
+    feed = SimpleNamespace(cfg=cfg, renderer=SimpleNamespace(annotations=lambda *_a, **_k: {}),
+                           _publish=lambda _row, jpeg: delivered.append(jpeg) is None)
+    rec = SimpleNamespace(path=tmp_path, append=lambda _stream, **row: nav.append(row))
+    source = SimpleNamespace(rec=rec, feed=feed, complete=complete, annotator=None)
+    media = object.__new__(Inspection)
+    media.cameras, media.retention = active, mode
+    media.handoff = Handoff(active, digest, lambda row: packets.append(row) is None)
+    lanes = {n: _Channel(source, c) for n, c in active.items()}
+    try:
+        for i in range(6):
+            for row in clock.due(clock.time_ns("down", i)):
+                name = row["camera_id"]
+                jpeg = cv2.imencode(".jpg", np.full((96, 160, 3), 10*i + len(name), np.uint8))[1].tobytes()
+                row.update(frame=i, t=i/60, source_s=i/60, source_ns=row["exposure_ns"], sample_delta_ns=0,
+                           session_id=clock.session_id, rig_hash=digest, sample_ns=i, stamp_ns=i,
+                           width=160, height=96, queued=0, occluded=False, T_world_camera=np.eye(4).tolist(),
+                           sha256=hashlib.sha256(jpeg).hexdigest(), jpeg_bytes=len(jpeg))
+                if i < 5:
+                    media.expect(row)
+                lanes[name]._publish(row, media if i < 5 else None, None, jpeg)
+    finally:
+        for lane in lanes.values():
+            lane.close()
+    assert len(delivered) == len(nav) == 6 and len(packets) == 11
+    assert len({row["sha256"] for row in packets}) == len(packets)
+    for i, row in enumerate(nav):
+        assert row["seq"] == row["source_frame"] == i and row["frame"] == i + 1
+        assert row["sha256"] == hashlib.sha256(delivered[i]).hexdigest() and row["jpeg_bytes"] == len(delivered[i])
+        if mode == "checkpoints" and i < 5:
+            assert row["retention"] == mode and "saved_ns" not in row and "write_s" not in row
+            assert not (tmp_path / row["path"]).exists()
+        else:
+            assert "saved_ns" in row and (tmp_path / row["path"]).read_bytes() == delivered[i]
+    path = tmp_path / "exposures.jsonl"
+    path.write_text("".join(json.dumps(r) + "\n" for r in exposures))
+    root = tmp_path / "media"
+    root.mkdir()
+    scene = {"waypoints": [{"index": 1}], "world": {"targets": []}}
+    mission = {"mission_sequence": 1, "command_id": "synthetic"}
+    request = dict(mission, sequence=1, waypoint_index=1, photo_no="CP1", arrival_ns=2)
+    rig = RigStorage(root, tmp_path, scene, active, digest)
+    try:
+        for packet in sorted(packets, key=lambda p: p["frame"]):
+            group = rig.frame(packet, request)
+            if group:
+                rig.photo(request, group)
+                request = None
+        rig.finalize(mission, media.handoff.finish())
+        (root / "inventory.json").write_text(json.dumps(rig.inventory))
+        summary = dict(rig.summary(), terminal="08", command_id="synthetic", ticket=1, frames=3, rig_retention=mode)
+    finally:
+        rig.close()
+    manifest = {"experiment": cfg, "scene": scene, "rig_pipeline": {"session_id": clock.session_id}}
+    samples, (_, _, shots) = tracks(tmp_path, root, manifest, summary, {})
+    assert len(samples) == 5 and len(shots) == 1 and shots[0]["images"].keys() == active.keys()
+    for name, image in shots[0]["images"].items():
+        assert image["frame"] == 2 and image["pts_ms"] == 33
+        assert summary["per_camera"][name]["decoded"] == (5 if name == "down" else 3)
+        assert (tmp_path / image["path"]).read_bytes() == (root / image["original_path"]).read_bytes()
+    assert len(list((tmp_path / "frames").glob("*.jpeg"))) == (2 if mode == "checkpoints" else 6)
+    assert len(list((tmp_path / "rig_frames").glob("*/*.jpeg"))) == (6 if mode == "full" else 2)
+    if mode == "checkpoints":
+        source = SimpleNamespace(path=tmp_path, streams={"frames": nav}, manifest={"scene": {"tags": []}})
+        with pytest.raises(ValueError, match="逐帧下视原片"):
+            next(inputs(source))
+        original = path.read_text()
+        down = next(row for row in exposures if row["camera_id"] == "down" and not row["seq"])
+        path.write_text(original + json.dumps(down) + "\n")
+        with pytest.raises(ValueError, match="曝光重复"):
+            tracks(tmp_path, root, manifest, summary, {})
+        path.write_text(original.replace(json.dumps(down), json.dumps(dict(down, jpeg_bytes=1))))
+        with pytest.raises(ValueError, match="字节数"):
+            tracks(tmp_path, root, manifest, summary, {})
+        path.write_text(original.replace(json.dumps(down) + "\n", ""))
+        with pytest.raises(ValueError, match="缺少对应曝光"):
+            tracks(tmp_path, root, manifest, summary, {})
+        path.write_text(original)
+        (tmp_path / nav[2]["path"]).unlink()
+        with pytest.raises(FileNotFoundError):
+            tracks(tmp_path, root, manifest, summary, {})
 
 
 def test_ipc_burst_cannot_starve_another_camera():
