@@ -15,6 +15,7 @@ from ..geometry import boxes_at
 WIDTH, HEIGHT = 1920, 1080  # Physical gimbal pixels, independent of Qt.
 FPS = 30                    # Sampled on the SITL source clock.
 _NEAR = 0.01                # Clip faces crossing the optical centre (m).
+_GLARE = 235                # Saturated number panels keep their perimeter above this level.
 
 
 def _plate(number):
@@ -183,6 +184,19 @@ class Gimbal:
         return frame, targets
 
 
+def panel_masks(gray, *, measure=False):
+    """Separate white print from the blue header under both dim and bright LEDs."""
+    split, global_mask = cv2.threshold(gray, 0, 255, cv2.THRESH_OTSU)
+    # In a dark aisle, Otsu can merge the banner with the paper while the
+    # highlight mask loses the paper entirely. Try the intervening light band.
+    base = int(split) + 1
+    middle = (base + _GLARE) // 2
+    # For a known visible panel a stray bright header pixel can bias its box.
+    levels = (middle, base, _GLARE) if measure else (base, _GLARE, middle)
+    for level in dict.fromkeys(levels):
+        yield global_mask if level == base else cv2.inRange(gray, level, 255)
+
+
 class PlateReader:
     """Read physical number panels from the actual camera pixels, without target poses."""
 
@@ -191,6 +205,11 @@ class PlateReader:
         self.templates = {item["id"]: cv2.resize(cv2.cvtColor(_plate(item["id"])[84:283, 12:338],
                                                               cv2.COLOR_BGR2GRAY), (50, 31))
                           for item in targets}
+        if self.templates:
+            self._ids = tuple(self.templates)
+            bank = np.array(list(self.templates.values()), dtype=np.float32).reshape(len(self._ids), -1)
+            bank -= bank.mean(axis=1, keepdims=True)
+            self._unit = bank / np.linalg.norm(bank, axis=1, keepdims=True)
 
     def detect(self, jpeg):
         """Use a half-resolution decode at checkpoints so three-digit panels stay legible."""
@@ -203,13 +222,10 @@ class PlateReader:
         """Score actual printed digits in the image, without projected target truth."""
         if not self.templates:
             return {}
-        _, mask = cv2.threshold(gray, 0, 255, cv2.THRESH_OTSU)
-        found = self._plates(gray, mask)
-        if not found:
-            # Specular wash can put the whole panel above Otsu's split. The
-            # LED-facing panel retained its border at levels 229..251 in JPEG.
-            found = self._plates(gray, cv2.inRange(gray, 235, 255))
-        return {number: (center * scale).tolist() for number, center in found.items()}
+        for mask in panel_masks(gray):
+            if found := self._plates(gray, mask):
+                return {number: (center * scale).tolist() for number, center in found.items()}
+        return {}
 
     def _plates(self, gray, mask):
         """Rectify convex panels and check the actual ink against the same templates."""
@@ -225,10 +241,13 @@ class PlateReader:
             x, y = (quad - center).T
             pixels = np.float32(quad[np.argsort(np.arctan2(y, x))])
             patch = cv2.warpPerspective(gray, cv2.getPerspectiveTransform(pixels, dst), (50, 31))
-            scores = {n: cv2.matchTemplate(patch, ref, cv2.TM_CCOEFF_NORMED)[0, 0]
-                      for n, ref in self.templates.items()}
-            best = max(scores, key=scores.get)
+            # Every candidate has the same patch norm. Rank all centred templates
+            # in one pass, then apply the original OpenCV test to the winner.
+            ink = patch.ravel().astype(np.float32)
+            ink -= ink.mean()
+            best = self._ids[np.argmax(np.einsum("ij,j->i", self._unit, ink))]
+            score = cv2.matchTemplate(patch, self.templates[best], cv2.TM_CCOEFF_NORMED)[0, 0]
             # The ten baseline prints scored 0.65..0.90, unrelated quads at most 0.03.
-            if scores[best] > 0.5:
+            if score > 0.5:
                 found[best] = center
         return found

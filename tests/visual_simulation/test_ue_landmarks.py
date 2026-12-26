@@ -26,6 +26,35 @@ def test_moving_board_is_read_from_ink_before_association():
         assert _match(dict(row, object_id="12"), seen) is None
 
 
+@pytest.mark.parametrize("number", [70, 118])
+def test_half_jpeg_and_full_edges_when_banner_merges_with_paper(number):
+    """A dark background and a bright board defeat both the old masks."""
+    reader = PlateReader([{"id": i} for i in range(1, 121)])
+    image = np.full((540, 960), 25, np.uint8)
+    image[:, :420] = 130
+    ink = cv.resize(cv.cvtColor(_plate(number), cv.COLOR_BGR2GRAY), (162, 162))
+    image[91:253, 470:632] = cv.convertScaleAbs(ink, alpha=.7, beta=43)
+    jpeg = cv.imencode(".jpg", image, [cv.IMWRITE_JPEG_QUALITY, 92])[1]
+    half = cv.imdecode(jpeg, cv.IMREAD_REDUCED_GRAYSCALE_2)
+    assert not reader._plates(half, cv.threshold(half, 0, 255, cv.THRESH_OTSU)[1])
+    assert not reader._plates(half, cv.inRange(half, 235, 255))
+    assert set(reader.detect(jpeg)) == {number}
+    seen = _boards(cv.imdecode(jpeg, cv.IMREAD_GRAYSCALE), reader)
+    assert set(seen["half"]) == set(seen["read"]) == set(seen["target"]) == {number}
+    corners = [[469.5, 90.5], [631.5, 90.5], [631.5, 252.5], [469.5, 252.5]]
+    np.testing.assert_allclose(seen["target"][number], corners, atol=1)
+
+
+def test_blank_panel_and_dark_scene_have_no_readable_number():
+    reader = PlateReader([{"id": i} for i in range(1, 121)])
+    image = np.full((480, 640), 2, np.uint8)
+    for value in (2, 210, 254):
+        image[200:300, 137:274] = value
+        jpeg = cv.imencode(".jpg", image)[1]
+        assert not reader.detect(jpeg)
+        assert not _boards(cv.imdecode(jpeg, cv.IMREAD_GRAYSCALE), reader)["target"]
+
+
 def test_tape_orientation_ambiguity_and_missing_contrast():
     image = np.full((850, 640), 62, np.uint8)
     image[:288, 150:177] = 6

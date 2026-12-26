@@ -15,7 +15,7 @@ import numpy as np
 
 from ..camera_rig import CameraRig, ExposureClock
 from ..field.survey import markers
-from ..inspection_media.gimbal import PlateReader
+from ..inspection_media.gimbal import PlateReader, panel_masks
 from ..inspection_plan import pixels
 from ..layout import layout_hash, load_layout
 from ..metrics import stats
@@ -117,12 +117,13 @@ def prepare(qt, layout, output):
     return meta
 
 
-def _edge(profile, guess, radius, sign):
-    """Find the strongest signed transition between pixel centres in a 1-D band."""
+def _edge(profile, guess, radius, sign=None):
+    """Locate a tape step of known sign or an unsigned edge across several scanlines."""
     lo, hi = round(guess - radius), round(guess + radius)
-    if lo < 0 or hi >= len(profile) or lo >= hi:
+    if lo < 0 or hi >= profile.shape[-1] or lo >= hi:
         return None
-    gradient = sign * np.diff(profile[lo:hi + 1])
+    diff = np.diff(profile[..., lo:hi + 1].astype(float))
+    gradient = np.abs(diff).mean(axis=0) if sign is None else sign * diff
     peak = int(np.argmax(gradient))
     if gradient[peak] <= 0:
         return None
@@ -134,16 +135,29 @@ def _board(image, box):
     x, y, w, h = box
     # The printed white panel is 327 × 204 inside a 350 × 300 bitmap.
     # Its proportions only seed an edge search within half a dark border.
-    horizontal = image[y + 3:y + h - 3, :].mean(axis=0)
-    vertical = image[:, x + 3:x + w - 3].mean(axis=1)
+    horizontal = image[y + 3:y + h - 3, :]
+    vertical = image[:, x + 3:x + w - 3].T
     dx, dy = w / 327, h / 204
-    left = _edge(horizontal, x - .5 - 12 * dx, 6 * dx, -1)
-    right = _edge(horizontal, x + w - .5 + 11 * dx, 6 * dx, 1)
-    top = _edge(vertical, y - .5 - 85 * dy, 6 * dy, -1)
-    bottom = _edge(vertical, y + h - .5 + 11 * dy, 6 * dy, 1)
+    # A shaded rack behind the print may be darker than its printed border.
+    left = _edge(horizontal, x - .5 - 12 * dx, 6 * dx)
+    right = _edge(horizontal, x + w - .5 + 11 * dx, 6 * dx)
+    top = _edge(vertical, y - .5 - 85 * dy, 6 * dy)
+    bottom = _edge(vertical, y + h - .5 + 11 * dy, 6 * dy)
     if None in (left, right, top, bottom):
         return None
     return [[left, top], [right, top], [right, bottom], [left, bottom]]
+
+
+def _panel_boxes(mask):
+    """Skip tiny highlights before tracing the candidate white paper boundaries."""
+    _, labels, regions, _ = cv.connectedComponentsWithStats(mask)
+    for index in np.flatnonzero(regions[:, cv.CC_STAT_HEIGHT] >= 30):
+        x, y, w, h = map(int, regions[index, :4])
+        if index and 1.15 < w / h < 1.65:
+            region = (labels[y:y + h, x:x + w] == index).astype(np.uint8)
+            outlines = cv.findContours(region, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE)[0]
+            if any(cv.contourArea(c) >= .8 * w * h for c in outlines):
+                yield x, y, w, h
 
 
 def _boards(image, reader):
@@ -152,12 +166,8 @@ def _boards(image, reader):
     visible = half or reader.visible(image, scale=1)
     found, boxes = {}, {}
     if visible:
-        for threshold in (cv.threshold(image, 0, 255, cv.THRESH_OTSU)[0], 234):
-            mask = cv.inRange(image, int(threshold) + 1, 255)
-            for contour in cv.findContours(mask, cv.RETR_LIST, cv.CHAIN_APPROX_SIMPLE)[0]:
-                x, y, w, h = cv.boundingRect(contour)
-                if h < 30 or not 1.15 < w / h < 1.65 or cv.contourArea(contour) < .8 * w * h:
-                    continue
+        for mask in panel_masks(image, measure=True):
+            for x, y, w, h in _panel_boxes(mask):
                 for number, center in visible.items():
                     delta = np.array(center) - [x + (w - 1) / 2, y + (h - 1) / 2]
                     if number not in found and np.linalg.norm(delta) < .05 * h:

@@ -114,6 +114,7 @@ archive="visual_simulation/local/ue-exchange/from-ubuntu/$name"
 
 - [peer.py](peer.py)在本次仿真专用回环端口完成订阅和真实 WebSocket 收发。复用地面站解析器与适配器，校验主题、编号、UUID、类型及内容。修改模拟业务输入时，在场景航点填写 `index` 和可选 `photo_no`。编号默认值取 index，文件名对 photoNo 独立转义。模拟上位机只允许本轮 02 和 03，连接断开后允许同端点重连补发一次，不重复执行。此入口没有接入现场端点，也不恢复旧进程的待发终态。
 - [gimbal.py](gimbal.py)按 SITL 时间以 `gimbal_fps`（默认 30 Hz，也可选 60 Hz）生成 1920×1080 相机。按曝光时刻解析场景内运动与显隐的轴对齐盒体，使用朝 −Y 的实体标牌和 `world.cameras.gimbal` 外参及水平视场角，独立于下视。曝光只取实际物理样本。目标可见表示标牌中心在图像内且未被前景挡住。当前为固定朝向、无畸变、简化表面遮挡的合成镜头，未标定实机光学、运动模糊或云台响应。沿用协议对 cameraAngle 的处理。
+- 多镜头抓拍由 [PlateReader](gimbal.py) 直接半尺寸解码 JPEG，整幅搜索白色数字区。按全图 Otsu、灰度 235 以上高亮区依次尝试。两者均未读出时，在两条分割线中间再分一次，处理蓝色标题栏并入白纸、纸面又低于高亮区的情况。各次都取原始灰度的四边形透视校正结果，在相同的整套编号模板上计算相关性。模板中心化后批量排序，获胜者仍须满足 OpenCV `TM_CCOEFF_NORMED > 0.5`。不按航点缩小模板表，匹配结果在读号后与任务要求核对。原图测角另见[固定机位核验](../ue/landmarks.md)。
 - [storage.py](storage.py)将同一曝光的 MJPEG 包用于抓拍和录像输入。生产 [CPU 中继](../../video_service/relay_cpu.py)从管道编码 H.264。照片走 [MediaStore](../../video_service/media_store.py) 原片哈希核验、入库和校正。处理结果必须可读才交给[状态投影器](../../ground_station_core/upstream/status_projector.py)。未加载样片插件。[worker.py](worker.py)在完成航点、可靠降落、实际照片回执和录像逐帧验证后送出 08，失败走 0D。迟到照片仅延迟本机校正和回报，未覆盖现场 FTP、机载补传和超时后重建。
 
 [生产通信服务](../../ground_station_core/upstream/service.py)的 07/09 待发队列在内存中，08/0D 另存待发清单，同 URL 和编号才能恢复。仿真端没有读取生产清单的权限入口，只在存活的本机服务内读取本轮未送达的终态。原始收包日志保留所有重复，复核对 07、08、09、0D 仅合并全部字段和时间戳都相同的传输重试。两条内容不同的终态会导致复核失败。连接边界不保证网络恰好一次，仿真未验证重启或断电恢复。
