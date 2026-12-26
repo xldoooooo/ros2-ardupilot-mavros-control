@@ -57,10 +57,12 @@ def _measurements(run):
             add(prefix + ".overshoot_m", leg.get("overshoot_m"), "xyz_m")
             add(prefix + ".nominal_settle_s", leg.get("nominal_settle_s"), "alignment_s")
             add(prefix + ".first_fresh_line_s", leg.get("first_fresh_line_s"), "alignment_s")
+            distribution(prefix + ".line_reacquisition_s", leg.get("line_reacquisition_s"), "alignment_s")
             distribution(prefix + ".lateral_abs_m", leg.get("lateral_abs_m"), "xy_m", ("rms", "p95", "max"))
-            for key, budget in (("xy_m", "xy_m"), ("height_abs_m", "z_m"), ("yaw_abs_deg", "attitude_deg")):
-                distribution(prefix + ".tracking." + key, leg.get("tracking", {}).get(key), budget,
-                             ("rms", "p95", "max"))
+            for source in ("tracking", "ekf"):
+                for key, budget in (("xy_m", "xy_m"), ("height_abs_m", "z_m"), ("yaw_abs_deg", "attitude_deg")):
+                    distribution(f"{prefix}.{source}.{key}", leg.get(source, {}).get(key), budget,
+                                 ("rms", "p95", "max"))
         for capture in run["captures"]:
             if capture["ticket"] == execution["ticket"] and capture["resolved"]:
                 name = f"execution.{i}.waypoint.{capture['waypoint_index']}.capture"

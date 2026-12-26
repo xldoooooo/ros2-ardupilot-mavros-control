@@ -97,6 +97,52 @@ def test_legacy_exposure_directed_axis_reader_mismatch_and_lock(tmp_path):
     assert not audit(tmp_path)["captures"][0]["resolved"]
 
 
+def test_segment_ekf_and_reacquisition_require_aligned_evidence(tmp_path):
+    _record(tmp_path)
+    with (tmp_path / "timeline.jsonl").open("a") as out:
+        def emit(**row):
+            out.write(json.dumps(row) + "\n")
+
+        # FDM is at (0.75, 0.04, 1) between the 120 and 130 ms samples.
+        emit(stream="ekf", t=0.125, pose=[0.75, 0.12, 1.05, 0, 0, np.radians(359)])
+        emit(stream="ekf", t=0.135, valid=False)
+        for segment, start, loss, recovered in ((2, 0.04, 0.09, 0.11), (2, 0.12, 0.14, 0.19),
+                                                 (1, 0.21, 0.22, 0.28)):
+            for stage, t in (("line_first", start), ("line_extension", loss), ("line_reacquired", recovered)):
+                emit(stream="events", stage=stage, detail="未见黑线", t=t, source_t=t - 0.005,
+                     task=1, session="test", revision=2, segment=segment, frame=round(t * 100))
+
+    report = audit(tmp_path)
+    first, second = report["executions"][0]["segments"]
+    assert first["line_reacquisition_s"] is None and "ekf" not in first
+    assert len(report["reacquisitions"]) == 3
+    gap = second["line_reacquisition_s"]
+    assert gap["samples"] == 1 and gap["max_t_s"] == 0.19
+    assert gap["median"] == pytest.approx(0.05)
+    ekf = second["ekf"]
+    assert ekf["ekf_samples"] == 2 and ekf["unresolved"] == 1
+    assert ekf["xy_m"]["rms"] == pytest.approx(0.08)
+    assert ekf["height_abs_m"]["p95"] == pytest.approx(0.05)
+    assert ekf["yaw_abs_deg"]["max"] == pytest.approx(1)
+    assert second["tracking"]["xy_m"]["rms"] == pytest.approx(0.04)
+
+    runs = [deepcopy(report) for _ in range(4)]
+    for i, run in enumerate(runs):
+        run["identity"]["started_ns"] += i
+    prefix = "execution.1.waypoint.2."
+    metrics = compare(runs[:2], runs[2:])["metrics"]
+    assert metrics[prefix + "ekf.height_abs_m.p95"]["discrimination"] == 2 * report["resolution"]["z_m"]
+    key = prefix + "line_reacquisition_s.max"
+    assert metrics[key]["discrimination"] == 2 * report["resolution"]["alignment_s"]
+    # A duplicate adoption stamp and frame cannot establish a unique leg.
+    with (tmp_path / "timeline.jsonl").open("a") as out:
+        emit(stream="events", stage="line_reacquired", segment=1, frame=19, t=0.19, source_t=0.185)
+    repeated = audit(tmp_path)
+    assert repeated["executions"][0]["segments"][1]["line_reacquisition_s"] is None
+    runs[-1]["executions"] = repeated["executions"]
+    assert compare(runs[:2], runs[2:])["metrics"][key]["change"] == "not_comparable"
+
+
 def test_group_requires_distinct_like_inputs_and_both_resolution_budgets(tmp_path):
     _record(tmp_path)
     one = audit(tmp_path)

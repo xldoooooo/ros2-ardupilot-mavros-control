@@ -331,7 +331,7 @@ def _settled(times, position, velocity, goal, limits):
 
 
 def _segment(record, start, stop, previous, target):
-    """Score approach on the directed segment. Report reference and FDM errors separately."""
+    """Keep nominal path, controller reference and EKF errors against FDM separate."""
     track = _range(record.streams["truth"], start, stop)
     if not track:
         return {"samples": 0}
@@ -360,20 +360,23 @@ def _segment(record, start, stop, previous, target):
         if length:
             beyond = (position - goal[:3]) @ (axis / length)
             result["overshoot_m"] = max(0.0, float(beyond.max()))
-    rows = _range(record.streams["reference"], start, stop)
-    if rows:
+    for stream, key in (("reference", "tracking"), ("ekf", "ekf")):
+        rows = _range(record.streams[stream], start, stop)
+        if not rows:
+            continue
         t, xy, yaw, _, valid = _error_arrays(source, rows, (0.0, 0.0))
-        z = np.fromiter((r["pose"][2] for r in rows), dtype=float) - np.interp(t, times, poses[:, 2])
-        result["tracking"] = {
-            "reference_samples": len(t), "unresolved": int((~valid).sum()),
+        height = np.fromiter((r["pose"][2] for r, ok in zip(rows, valid, strict=True) if ok), dtype=float)
+        z = height - np.interp(t[valid], times, poses[:, 2])
+        result[key] = {
+            f"{stream}_samples": len(t), "unresolved": int((~valid).sum()),
             "xy_m": _distribution(xy[valid], t[valid]),
-            "height_abs_m": _distribution(np.abs(z[valid]), t[valid]),
+            "height_abs_m": _distribution(np.abs(z), t[valid]),
             "yaw_abs_deg": _distribution(np.abs(np.degrees(yaw[valid])), t[valid]),
         }
     return result
 
 
-def _executions(record, summary, adopted):
+def _executions(record, summary, adopted, gaps):
     """Bound each ticket independently, including multiple flights on one resident graph."""
     events = record.streams["events"]
     jobs = [j["times"]["start"] for j in summary.get("jobs", [])]
@@ -406,11 +409,15 @@ def _executions(record, summary, adopted):
             adoption = next((row for row in _range(adopted, start, approach)
                              if row["segment"] == index + 1 and row["source_t"] is not None
                              and row["source_t"] >= start), None)
+            recovered = [g for g in gaps if g.get("segment") == index + 1
+                         and start <= g["lost_s"] <= g["adopted_s"] < approach]
             segments.append({
                 "waypoint_index": index + 1, "start_s": start, "end_s": end, "approach_end_s": approach,
                 **{k: target.get(k) for k in ("kind", "aisle_id", "level", "direction", "tag_id", "photo_no")},
                 "target": [target[k] for k in "xyz"] + [target.get("yaw_deg", 0)],
                 "first_fresh_line_s": adoption["t"] - start if adoption else None,
+                "line_reacquisition_s": _distribution([g["duration_s"] for g in recovered],
+                                                      [g["adopted_s"] for g in recovered]),
                 **_segment(record, start, approach, previous, target),
             })
         yield {"ticket": ticket, "profile": profile, "requested": len(points), "terminal": final,
@@ -498,6 +505,12 @@ def audit(path):
     gaps = list(reacquisitions(events))
     for gap in gaps:
         gap["duration_s"] = gap["adopted_s"] - gap["lost_s"]
+        # The line task counter is independent of the command ticket. Recover
+        # the leg only from an unambiguous adoption event on the recording clock.
+        matches = [e for e in _range(events, gap["adopted_s"], gap["adopted_s"])
+                   if e["stage"] == "line_reacquired" and e.get("frame") == gap["adopted_frame"]]
+        if len(matches) == 1:
+            gap["segment"] = matches[0].get("segment")
     return {
         "schema": 1, "record": record.path.name, "status": record.manifest["status"],
         "identity": _identity(record.manifest, events), "resolution": resolution,
@@ -520,7 +533,7 @@ def audit(path):
             "fused": sum(j["times"].get("fused") is not None for j in jobs),
             "released": sum(j["camera_released"] is True for j in jobs),
         },
-        "reacquisitions": gaps, "executions": list(_executions(record, summary, adopted)),
+        "reacquisitions": gaps, "executions": list(_executions(record, summary, adopted, gaps)),
         "captures": list(_captures(record)), "failures": summary.get("failures"),
         "landing": _landing(record.streams["status"], events, record.manifest),
     }
