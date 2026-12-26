@@ -4,7 +4,7 @@
 
 解包保留整个 Windows 目录。双击 `Explore.cmd`，从「场景」选富阳全厂、建德全厂或富阳六米样板段。全厂模板采用 6 排架、5 廊、6 层。富阳每廊 30 m、净宽 1.00 m，建德每廊 40 m、净宽 0.90 m。初始层距 0.50 m。尺寸、灯位、房间边界是参考布局的估计值，布局文件的 sources 列出来源。
 
-- 「自动巡检」在没有飞行记录时沿独立参观路线观察，机体停在起降区。存在匹配的记录时，观察镜头按记录运动。按 F2 切换自由、跟随、巡检和环绕。空格暂停或从末帧重放。自由镜头只供查看，不能作为飞行净空判据。
+- 本地全厂的「自动巡检」沿独立平视路线穿过五廊，进度条显示参观时间。停机等待不会阻塞参观。机体有匹配记录时继续按原状态顺序回放，无记录时停在起降区。按 F2 切换自由、跟随、巡检和环绕。切至跟随或环绕会回到机体视角和记录时间。空格暂停，再按恢复。参观结束后按空格从参观入口继续，重放操作可同时回到记录起点。自由镜头只供查看，不能作为飞行净空判据。
 - 「场景设置」从模板建立副本。默认富阳每米 5 株、长势 0.5。只调展示长势或滴水、走线、蜜蜂与花瓣时保持原有器官绑定。改变株距、几何或实验参数后，需要重建同一布局版本的原生数据和回放。选择模板直接应用可保留原始 ID 与修订号。
 - 「外部观察」只连接 `127.0.0.1:18785`。使用配套的布局和器官表。接收 9B 观察流并显示源时间、廊号、连接与暂停状态。断开时保持最后的画面，自动等待重连，不回退到样板。不提供飞行控制，科研采集由控制端独立管理。
 - 「传感器与载荷」在本地副本中编辑。01 和 03 可查看下视与单云台，04 可查看下视和左右云台，另可增加独立实例。详见[操作说明](rig-editor.md)。预览画面与科研回包分开。
@@ -64,6 +64,22 @@ $layout = "$runs\dist\$name\Windows\data\layouts\three-clean.json"
     "-LayoutFile=$layout",'-Airframe=04','-WalkCheck','-RecordingAudit','-SiteViews=6'))
 ~~~
 
-参考镜头为独立观察相机，位置以 UE 厘米计，角度以度计。可覆盖 `RefY`、`RefPitch`、`RefYaw`、`RefRoll`、`RefFov` 和 `RefFocus`，逐视图沿 X 轴移动 `RefStep` 厘米。检查时使用固定水平视场，避免竖屏自动裁切。原始标定保持不变。`-RecordingAudit` 产生逐帧时间、条数和数据 CRC 的 `volumes.csv`，另含各卷交界的往返读取。可直接与单卷导出比对。
+地图的巡检方向支持正向、反向和机头朝东（`fixed_east`）。机头朝东只约定巡检腿的朝向，东端校准仍按入口方向。独立漫游沿行走方向观察，跟拍按绑定回放读取机体姿态。改动巡检方向后请重新核验计划、布局修订和对应回放。
 
-连续画面使用 `-FarmFilm=tour -FilmFPS=30 -FilmSettle=24`，按相同的全场入口运行。输出 PNG 序列与时间表。`follow`、`stroll` 和 `orbit` 用于有匹配源状态的布局。用 `-FilmStart`、`-FilmEnd` 和 `-FilmStride` 选择帧。导出速度不代表实际显示帧率。桌面计时使用已登录会话中的 `-Window -Measure` 和 `-DesktopTrace`，保持应用前台可见。
+参考镜头为独立观察相机，位置以 UE 厘米计，角度以度计。可覆盖 `RefY`、`RefPitch`、`RefYaw`、`RefRoll`、`RefFov`、`RefFocus`（厘米）和 `RefFStop`（展示光圈 1–32），逐视图沿 X 轴移动 `RefStep` 厘米。检查时使用固定水平视场，避免竖屏自动裁切。原始标定保持不变。`-RecordingAudit` 产生逐帧时间、条数和数据 CRC 的 `volumes.csv`，另含各卷交界的往返读取。可直接与单卷导出比对。
+
+## 从主视口导出连续画面
+
+漫游使用 `-FarmFilm=tour`，只沿可通行的路径移动观察镜头。即使目录中有录制文件，机体也保持停放，导出表不借用飞行会话。离线跟拍、机侧移动镜头和环绕分别用 `follow`、`stroll`、`orbit`，需要同布局的 04 记录。外部实时会话不接受离线导出参数。
+
+~~~powershell
+$film = $site + @('-Site=fuyang','-Airframe=04','-FilmField=fuyang','-FilmFPS=30','-FilmSettle=24')
+& $run -Runs $runs -Game $name -Name "tour-$id" -Options ($film + '-FarmFilm=tour')
+$record = Get-Content "$runs/dist/$name/Windows/data/fields/fuyang/summary.json" -Raw | ConvertFrom-Json
+& $run -Runs $runs -Game $name -Name "follow-$id" -Options ($film + @(
+    '-FarmFilm=follow',"-FilmSession=$($record.session_id)",'-FilmStart=0','-FilmEnd=599'))
+~~~
+
+性能复跑可在上述离线命令后附加 `-FilmBench`。保持观察路线、时间步、预热和输出尺寸，禁用主画面读回、PNG 压缩及保存。检查 `film-bench.csv` 的空文件名列与相机姿态，勿把计时输出当作影片。开发构建可再附加 `-FarmTiming` 采集每帧的 `passes.csv`，或在另一轮附加 `-FarmPassTree=90` 记录输出编号 90 对应的 GPU 工作树。两种采样分开执行。用 `-ExploreTiming -ExploreWarmupTrace` 另外追踪预热帧。
+
+正常录制时检查 `explore-check.txt`、`film.csv`、`observer.csv` 和从 0 递增的 `main_*.png`。出现 `film.partial.csv` 表示导出未完成。首尾索引均包含在内，漫游按相机帧编号，跟拍按跨卷连续的状态编号。缺省按源时间取最近状态，首尾锁定。只有观察相机可在相邻状态间平滑，机体、桨相位、稀疏器官和原始曝光均按所选源状态读取。显式 `-FilmStride=1` 可导出范围中每个原始状态，按 `source_s` 编码可变帧率视频才能保留源时间。导出速度不代表实际显示帧率。桌面计时使用已登录会话中的 `-Window -Measure` 和 `-DesktopTrace`，保持应用前台可见。

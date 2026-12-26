@@ -556,7 +556,7 @@ void FFarmRigPainter::Prompt()
         break;
     case Dialog::Save:
         Title=TEXT("另存装配方案");
-        Hint=TEXT("输入文件名，方案将以 JSON 格式保存在个人目录");
+        Hint=TEXT("输入文件名，另存 JSON 副本。要在下次启动时自动加载，请应用装配。");
         Second=FPaths::ConvertRelativePathToFull(UI.Host.UserFolder);
         OK=TEXT("保存副本");
         break;
@@ -572,7 +572,9 @@ void FFarmRigPainter::Prompt()
         break;
     case Dialog::Apply:
         Title=TEXT("应用这份装配方案？");
-        Hint=FString::Printf(TEXT("将重建本地预览镜头并保存当前装配。已选预览 %d 路。"),UI.Streams.Num());
+        Hint=UI.Host.bInScene ?
+            FString::Printf(TEXT("重建 %d 路本地预览镜头并保存装配。下次打开此机型时自动加载。"),UI.Streams.Num()) :
+            FString::Printf(TEXT("保存当前装配，已选 %d 路本地预览。下次打开此机型时自动加载。"),UI.Streams.Num());
         Second=TEXT("当前飞行记录保持不变。科研采集、媒体路由与标定变更须在新仿真会话中生效。");
         OK=TEXT("应用并保存");
         break;
@@ -616,7 +618,24 @@ void FFarmRigPainter::Prompt()
         Box({Start+Before,Field.Y+13,2,34},Mint);
         Out.PopClip();
     }
-    if (!Second.IsEmpty()) Label(Left+38,Top+(TextInput?244:169),Second,18,Text,false,0,732);
+    if (UI.Prompt==Dialog::Save)
+    {
+        // Keep the destination folder visible, including a long per-run path.
+        const FSlateFontInfo Font(UI.Fonts,13.5f,TEXT("Regular"));
+        int32 Split=0;
+        if (Measure->Measure(Second,Font).X>720)
+        {
+            const int32 Mid=Second.Len()/2;
+            for (int32 I=1; I<Second.Len(); ++I)
+                if (Second[I-1]==TEXT('/') && (!Split || FMath::Abs(I-Mid)<FMath::Abs(Split-Mid)))
+                    Split=I;
+        }
+        if (Split) Label(Left+38,Top+237,Second.Left(Split),18,Text,false,0,728);
+        const FString Tail=Second.Mid(Split);
+        const bool RightAlign=Measure->Measure(Tail,Font).X>728;
+        Label(RightAlign?Right-38:Left+38,Top+(Split?266:244),Tail,18,Text,false,RightAlign?1:0,728);
+    }
+    else if (!Second.IsEmpty()) Label(Left+38,Top+169,Second,18,Text,false,0,732);
     if (HasList)
     {
         const float Start=Top+(Mount?155:230);

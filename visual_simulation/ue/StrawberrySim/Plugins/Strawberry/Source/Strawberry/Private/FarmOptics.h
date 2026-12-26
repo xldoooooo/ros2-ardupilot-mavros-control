@@ -2,6 +2,7 @@
 #pragma once
 
 #include "FarmState.h"
+#include "Async/Future.h"
 
 class USceneCaptureComponent2D;
 class UTextureRenderTarget2D;
@@ -32,7 +33,17 @@ private:
     int32 Capacity() const { return FMath::Max(24, Lenses.Num() * 2); }
     int32 ScreenCapacity = 8;
     AFarmMode* Owner;
-    FString Folder, Results, CaptureResults;
+    FString Folder;
+    struct FDeliveryLog
+    {
+        FString Rows;
+        TFuture<bool> Writing;
+        bool Staged = false;
+        bool Failed = false;
+        bool Flush(const FString& Directory, const TCHAR* Name, bool Final);
+    };
+    FDeliveryLog Results, CaptureResults;
+    bool FlushLogs(bool Final);
     TMap<FString, TSharedPtr<FFarmLens>> Lenses;
     TArray<TSharedPtr<FReadout>> Jobs;
     bool Temporal;

@@ -14,6 +14,11 @@ if ((Kind.y == 3 || Kind.y == 13) && cell >= 48 && cell <= 51)
     float3 cooler = float3(.77,.60,.44) * lerp(1.22,.72,smoothstep(.04,.22,Albedo.g));
     if (cell == 51) cooler *= float3(.92,.97,1.09);
     pigment *= lerp(1, lerp(float3(.97,.69,.39) * shoulder, cooler, Cool), Exhibit);
+    // The four hall-fine foliage tiles span nearly 4:1 in median linear green.
+    // Scale each entire blade by (.12 / tileMedianG)^.4 to narrow that range
+    // while retaining its vein contrast, hue and front-to-back differences.
+    float gain = cell == 48 ? 0.901 : cell == 49 ? 1.238 : cell == 50 ? 0.714 : 1.056;
+    pigment *= lerp(1., gain, saturate(LeafPalette * Exhibit));
     if (Kind.y == 13)
         pigment = lerp(pigment, dot(pigment, float3(.213,.715,.072)), .09) * float3(1.24,1.16,1.28);
 }

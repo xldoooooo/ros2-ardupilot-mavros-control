@@ -1,21 +1,144 @@
-// Values in blade periods, 120 degrees apiece. The two edges are at distinct
-// signed heights above the plane of the rotor, in metres.
-float2 edge = Sector.xx + float2(Sector.y, -Sector.y);
-float3 n = normalize(Parameters.TangentToWorld[2].xyz);
-float3 x = ddx(PointCm), y = ddy(PointCm);
-float3 across = cross(n, V);
-float det = dot(n, cross(x, y));
-float facing = dot(n, V);
-// Lift the camera ray from the disk plane to each edge and evaluate the local
-// phase there. Use the geometric normal so a banked or inverted rotor still works.
-float2 slope = ddx(edge) * dot(across, y) - ddy(edge) * dot(across, x);
-float denom = max(abs(det) * max(abs(facing), .09), 1.e-10);
-edge += (100 * HeightM) * slope * (sign(det * facing) / denom);
+// The shaft-local frame already carries the source phase. Rotate no second time.
+// Recover two angular intervals cut out by the viewing ray, then integrate their
+// periodic union across the shutter. Units: FLU mm, and periods of 120 degrees.
+struct FBladeCoverage
+{
+    float Integral(float2 range, float time)
+    {
+        float width = saturate(range.y - range.x);
+        float a = range.y - .5 * time;
+        float b = a + time;
+        float area = (floor(b) - floor(a)) * width + min(frac(b), width) - min(frac(a), width);
+        return saturate(area / time);
+    }
+    float Combined(float2 a, float2 b, float time)
+    {
+        if (a.y - a.x >= 1 || b.y - b.x >= 1) return 1;
+        b += floor(a.x - b.x);
+        float sum = Integral(a,time) + Integral(b,time);
+        sum -= Integral(float2(max(a.x,b.x),min(a.y,b.y)),time);
+        sum -= Integral(float2(max(a.x,b.x+1),min(a.y,b.y+1)),time);
+        return saturate(sum);
+    }
+    void ClipRange(float a, float b, inout float2 segment)
+    {
+        if (a < 0 && b < 0) segment.y = -1;
+        else if (a < 0) segment.x = max(segment.x,a/(a-b));
+        else if (b < 0) segment.y = min(segment.y,a/(a-b));
+    }
+    float2 Limits(float angle, float4 shape, float r, float z)
+    {
+        // The camber and thickness terms follow the source airfoil's section.
+        float pitch = .5 * (shape.w - shape.z);
+        float eta = clamp((z - .5 * (shape.w + shape.z)) / pitch, -1, 1);
+        float ratio = r * sin(2.094395102 * shape.y) / pitch;
+        float roundness = saturate(1 - eta * eta);
+        float center = angle - shape.x + shape.y * (.061 * ratio * roundness - eta);
+        float span = shape.y * .067 * abs(ratio) * sqrt(roundness);
+        return center + float2(-span,span);
+    }
+    float3 PitchNormal(float2 axis, float4 shape, float r)
+    {
+        float lengthMM = 2 * r * sin(2.094395102 * shape.y);
+        return normalize(float3(axis.yx * (shape.w - shape.z), max(.001,lengthMM)));
+    }
+} shutter;
 
-// Edge order can reverse with blade pitch. Integrate the periodic interval over
-// the full exposure, including whole and fractional blade passages.
-float width = saturate(abs(edge.x - edge.y));
-float a = max(edge.x, edge.y) - .5 * Sweep;
-float b = a + Sweep;
-float area = (floor(b) - floor(a)) * width + min(frac(b), width) - min(frac(a), width);
-return saturate(area / max(Sweep, .00001));
+float3 eye = float3(dot(V, Parameters.TangentToWorld[0].xyz),
+                    dot(V, Parameters.TangentToWorld[1].xyz),
+                    dot(V, Parameters.TangentToWorld[2].xyz));
+float3 ray = float3(-eye.x, eye.y, -eye.z);
+float2 pos = PointXY;
+float z = PointZR.x;
+float radius = PointZR.y;
+float inner = Kind.x;
+float duration = max(Sweep, 1.e-5);
+float scale = (255./256.) / max(radius - inner, .001);
+float plane = length(ray.xy);
+float3 normalTS = float3(0,0,1);
+float alpha = 0;
+[branch] if (plane < .002)
+{
+    float r = length(pos);
+    if (r < inner || r > radius) return float4(normalTS,0);
+    float4 shape = Texture2DSampleLevel(Profile,ProfileSampler,float2((r-inner)*scale+.5/256.,.5),0);
+    float angle = atan2(pos.y,pos.x) * .477464829 - shape.x;
+    alpha = shutter.Integral(angle + float2(-shape.y,shape.y),duration);
+    normalTS = shutter.PitchNormal(pos/r,shape,r);
+}
+else
+{
+    float2 ax = ray.xy / plane;
+    float x = dot(pos,ax);
+    float side = dot(pos,float2(-ax.y,ax.x));
+    if (abs(side) >= radius) return float4(normalTS,0);
+    float slope = ray.z / plane;
+    float baseZ = z - x * slope;
+    float limit = sqrt(max(0,radius*radius-side*side));
+    float inv = rcp(max(abs(slope),1.e-8));
+    float t0 = max(-limit,(-HalfZ - sign(slope)*baseZ)*inv);
+    float t1 = min( limit,( HalfZ - sign(slope)*baseZ)*inv);
+    // Stop on the opaque housing or motor, even if it is inside the proxy.
+    t1 = min(t1,x + plane * max(0,SceneZ-PixelZ) * 10 / max(.05,abs(dot(V,ResolvedView.ViewForward))));
+    if (t0 >= t1) return float4(normalTS,0);
+    float split = clamp(0,t0,t1);
+    float base = atan2(ax.y,ax.x);
+    float2 front = 0, back = 0;
+    float best = -1;
+    // A steep ray traverses far fewer radial stations. Keep the short path cheap.
+    int count = abs(ray.z) > .25 ? 4 : 8;
+    [loop] for (int halfRay = 0; halfRay < 2; ++halfRay)
+    {
+        float start = halfRay == 0 ? t0 : split;
+        float end = halfRay == 0 ? split : t1;
+        if (start >= end) continue;
+        float2 region = float2(100,-100);
+        float4 a = 0;
+        float3 prev = 0;
+        [loop] for (int i = 0; i <= count; ++i)
+        {
+            float t = lerp(start,end,float(i)/count);
+            float r = length(float2(t,side));
+            float height = baseZ + t * slope;
+            float4 b = Texture2DSampleLevel(Profile,ProfileSampler,
+                                            float2((r-inner)*scale+.5/256.,.5),0);
+            float3 curr = float3(r,height,(base + atan2(side,t)) * .477464829);
+            [branch] if (i > 0)
+            {
+                float2 part = float2(0,1);
+                shutter.ClipRange(prev.x-inner,curr.x-inner,part);
+                shutter.ClipRange(prev.y-min(a.z,a.w),curr.y-min(b.z,b.w),part);
+                shutter.ClipRange(max(a.z,a.w)-prev.y,max(b.z,b.w)-curr.y,part);
+                [branch] if (part.x <= part.y)
+                {
+                    float3 p = lerp(prev,curr,part.x);
+                    float3 q = lerp(prev,curr,part.y);
+                    float2 u = shutter.Limits(p.z,lerp(a,b,part.x),p.x,p.y);
+                    float2 v = shutter.Limits(q.z,lerp(a,b,part.y),q.x,q.y);
+                    float2 span = float2(min(u.x,v.x),max(u.y,v.y));
+                    region = float2(min(region.x,span.x),max(region.y,span.y));
+                    // Weight a representative pitched surface by the contributing
+                    // phase interval. No lighting term is added to the coverage.
+                    float score = shutter.Integral(span,duration);
+                    if (score > best)
+                    {
+                        best = score;
+                        float along = t + (.5*(part.x+part.y)-1) * (end-start) / count;
+                        float2 axis = normalize(along*ax + side*float2(-ax.y,ax.x));
+                        normalTS = shutter.PitchNormal(axis,.5*(a+b),.5*(p.x+q.x));
+                    }
+                }
+            }
+            a = b;
+            prev = curr;
+        }
+        if (region.y <= region.x) region = 0;
+        if (halfRay == 0) front = region;
+        else back = region;
+    }
+    alpha = shutter.Combined(front,back,duration);
+}
+normalTS *= dot(normalTS,eye)<0 ? -1 : 1;
+float facing = saturate(dot(normalTS,eye));
+float resin = .34 + .45 * pow(1-facing,4);
+return float4(normalTS,alpha * lerp(1,resin,Resin));

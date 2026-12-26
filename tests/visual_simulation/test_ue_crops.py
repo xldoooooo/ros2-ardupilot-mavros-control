@@ -45,7 +45,7 @@ def test_same_crown_gets_more_leaves_without_changing_the_spring_table(species):
         measurements.append((meta["leaf_count"], meta["leaf_area_m2"]))
         if density == 0:
             baseline = meta
-        for field in ("plants", "joints", "flowers", "berries"):
+        for field in ("plants", "joints", "flowers", "decorative_flowers", "berries"):
             assert meta[field] == baseline[field]
         assert len(levels) == 4
         assert np.all(np.diff([len(i) for v, i in levels]) < 0)
@@ -87,7 +87,9 @@ def test_leaf_is_a_sealed_shell_after_downwash():
 @pytest.mark.parametrize("overhang", [0.012, 0.055])
 def test_weighted_fruit_remains_attached_and_flower_centres_are_on_the_dome(overhang):
     levels, meta = crop_patch(seed=1, overhang=overhang)
-    assert meta["flowers"] and len(meta["berries"]) > 2
+    assert meta["flowers"] and meta["decorative_flowers"] and len(meta["berries"]) > 2
+    for key, kind in (("flowers", "flower"), ("decorative_flowers", "fruit")):
+        assert all(meta["joints"][bloom["joint"]]["kind"] == kind for bloom in meta[key])
     assert meta["overhang_m"] <= overhang
     reference = None
     for lod, (vertices, idx) in enumerate(levels):
@@ -106,7 +108,7 @@ def test_weighted_fruit_remains_attached_and_flower_centres_are_on_the_dome(over
             np.testing.assert_allclose(starts, reference, atol=1e-7)
         reference = starts
         if lod < 2:
-            for flower in meta["flowers"]:
+            for flower in meta["flowers"] + meta["decorative_flowers"]:
                 dome = vertices[(tile == TILES.index("bud")) & (vertices[:, 8] == flower["joint"])]
                 nearest = dome[np.linalg.norm(dome[:, :3] - flower["center"], axis=1).argmin()]
                 np.testing.assert_allclose(nearest[:3], flower["center"], atol=1e-5)
@@ -135,3 +137,93 @@ def test_crown_spacing_and_seeded_variation():
 def test_reject_invalid_crop_dimensions(params):
     with pytest.raises(ValueError):
         crop_patch(**params)
+
+
+def test_blade_detail_preserves_placement_attachments_and_far_meshes():
+    close, reference = crop_patch("strawberry", 1., 1, detailed_edges=True)
+    light, reduced = crop_patch("strawberry", 1., 1, detailed_edges=False)
+    for key in ("plants", "joints", "berries", "flowers", "decorative_flowers", "leaf_count"):
+        assert reference[key] == reduced[key]
+    assert reference["leaf_area_m2"] == pytest.approx(reduced["leaf_area_m2"], rel=.04)
+    for lod, ((fine, fi), (coarse, ci)) in enumerate(zip(close, light, strict=True)):
+        if lod < 2:
+            assert fi.size > ci.size
+            assert (fine[:, 13] == 13).sum() > (coarse[:, 13] == 13).sum()
+            _check_mesh(fine, fi, reference)
+            _check_mesh(coarse, ci, reduced)
+        else:
+            np.testing.assert_array_equal(fine, coarse)
+            np.testing.assert_array_equal(fi, ci)
+
+
+def test_full_trifoliates_retain_both_upright_and_outward_growth():
+    # Evaluate a real one-metre pair. The 2+3 crown arrangement must stay
+    # inside the original 287 mm envelope and leave room for the return pipe.
+    crowns = []
+    tiers = []
+    established = {}
+    for d in (0., .5, 1.):
+        leaves, area, count = [], 0., 0
+        for seed in (0, 1):
+            levels, meta = crop_patch("strawberry", d, seed)
+            if d == 0.:
+                crowns.append(meta["plants"])
+            assert meta["plants"] == crowns[seed]
+            assert meta["leaf_count"] % 3 == 0
+            count += meta["leaf_count"]
+            area += meta["leaf_area_m2"]
+            for v, idx in levels:
+                assert v[:, 2].max() <= .287 and v[:, 1].min() >= -.055
+                assert np.min((v[:, 1] - .082)**2 + (v[:, 2] + .022)**2) >= .022**2
+            v = levels[0][0]
+            cell = (v[:, 6:8] * 8).astype(int) @ [1, 8]
+            back = v[(cell >= 48) & (cell <= 51) & (v[:, 13] == 13)]
+            leaves.append(back)
+            # Added shoots must preserve the entire established crown,
+            # even when two trifoliates share the same spring.
+            for joint in np.unique(back[:, 8]):
+                rows = back[back[:, 8] == joint]
+                if d == 0.5:
+                    established[seed, joint] = rows
+                if d == 1.0:
+                    prior = established[seed, joint]
+                    np.testing.assert_array_equal(rows[:len(prior)], prior)
+        tiers.append((count, area))
+    assert sum(map(len, crowns)) == 5
+    assert np.all(np.diff(tiers, axis=0) > 0)
+    blades = np.concatenate(leaves)
+    assert np.quantile(blades[:, 2], .90) > .245
+    assert np.any((blades[:, 1] < -.015) & (blades[:, 2] > .08))
+
+
+def test_thin_rim_on_a_compressed_single_crown():
+    levels, meta = crop_patch(seed=6, length=0.25, density=1., overhang=0.012)
+    assert len(meta["plants"]) == 1
+    for vertices, indices in levels:
+        assert vertices[:, 1].min() >= -0.012
+        _check_mesh(vertices, indices, meta)
+
+
+@pytest.mark.parametrize("overhang,seed,density", [(0.030, 5, 0.5), (0.047, 1, 1.0)])
+def test_fruit_and_flower_edges_miss_blades_on_narrow_shelves(overhang, seed, density):
+    from embreex.mesh_construction import TriangleMesh
+    from embreex.rtcore_scene import EmbreeScene
+
+    levels, stats = crop_patch(seed=seed, overhang=overhang, density=density)
+    assert stats["overhang_m"] <= overhang
+    for vertices, indices in levels:
+        faces = indices.reshape(-1, 3)
+        v = vertices[faces[:, 0]]
+        tile = np.floor(v[:, 6:8] * 8) @ [1, 8]
+        kind = v[:, 13]
+        leaves = (kind == 3) & np.isin(tile, [TILES.index(f"foliar{i}") for i in range(4)])
+        organs = (kind == 4) | (tile == TILES.index("petal"))
+        assert leaves.any() and organs.any()
+        scene = EmbreeScene()
+        TriangleMesh(scene, np.ascontiguousarray(vertices[:, :3]), faces[leaves].astype("i4"))
+        tri = faces[organs]
+        edges = np.stack((tri, np.roll(tri, -1, axis=1)), axis=2).reshape(-1, 2)
+        p, q = vertices[edges, :3].transpose(1, 0, 2)
+        hits = scene.run(np.ascontiguousarray(p), np.ascontiguousarray(q - p),
+                         dists=np.full(len(p), 0.999, dtype="f4"), query="OCCLUDED")
+        assert (hits < 0).all()

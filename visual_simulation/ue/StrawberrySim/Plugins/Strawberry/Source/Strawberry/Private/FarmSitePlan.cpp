@@ -23,6 +23,24 @@ static uint32 Mix(uint32 X)
     return X ^ (X >> 16);
 }
 
+// A pair of neighbouring, repeated crowns is more noticeable than a single
+// recurrence. Avoid periodic ABC strips when only three variants of each
+// plant count fit. Earlier entries in the row have already replaced Below.
+static double RepeatCost(const TArray<int32>& Below, int32 K, int32 Option, uint32 Key)
+{
+    constexpr int32 Penalty[] = {6, 3, 2, 1};
+    double Cost = double(Mix(Key + uint32(Option))) / 2147483648.;
+    for (int32 I = 0; I < UE_ARRAY_COUNT(Penalty); ++I)
+    {
+        const int32 Earlier = K - 2 * (I + 1);
+        if (Earlier < 0) break;
+        if (Below[Earlier] != Option) continue;
+        Cost += Penalty[I];
+        if (Earlier > 0 && Below[Earlier - 1] == Below[K - 1]) Cost += 5.;
+    }
+    return Cost;
+}
+
 static FString Variant(const TCHAR* Base, int32 Index)
 {
     return Index == 0 ? FString(Base) : FString::Printf(TEXT("%s-%d"), Base, Index);
@@ -226,7 +244,8 @@ struct FBuilder
         const double PlantZ = CropHeight / (Berry ? .287 : .220);
         const double Lift = (PlantZ - 1.) * (Berry ? .006 : .055);
         const double Vigor = Map.Display.Vigor * 2.;
-        const int32 Low = FMath::FloorToInt(Vigor);
+        const bool Fuyang = Extended && Berry && Map.Farm == TEXT("fuyang");
+        const bool Jiande = Extended && Berry && Map.Farm == TEXT("jiande");
 
         // Round on the whole face, not on each bay, so short bays do not
         // accumulate a density error. A strawberry cluster carries 2 or 3
@@ -261,6 +280,15 @@ struct FBuilder
                 const int32 Start = Instances.Num();
                 const double X = (B + .5) * R.BayLength;
                 const uint32 Local = Mix(Mix(Seed ^ uint32(L)) ^ uint32(B));
+                // Vigor .5 represents the observed site. The endpoints always
+                // select the same sparse and full crowns, without moving roots.
+                const double Along = (B + .5) / R.Bays;
+                double Standard = 1.;
+                if (Jiande) Standard = .26 + .39 * Along * Along;
+                if (Fuyang && R.Levels == 6)
+                    Standard = L == 0 ? .50 : L == 1 ? .80 : L == 5 ? 1.30 : 1.;
+                const double Growth = Vigor <= 1. ? Standard * Vigor : Standard + (Vigor - 1.) * (2. - Standard);
+                const int32 Low = FMath::FloorToInt(Growth);
                 const int32 Style = int32(Local % 3u);
                 Put(Berry ? Variant(TEXT("bed"), Style) : FString(TEXT("tray")), Point(X, Edge), Lip, Yaw, Size);
                 if (Map.Display.Drip)
@@ -293,11 +321,19 @@ struct FBuilder
                     const int32 Base = Single ? 6 : Berry ? Count - 2 : 0;
                     const int32 Step = !Single && Berry ? 2 : 1;
                     int32 V = INDEX_NONE;
+                    double Best = DBL_MAX;
                     for (int32 Try = 0; Try < Choices; ++Try)
                     {
                         const int32 Offset = (Key & 0x100u) ? Try : Choices - Try;
                         const int32 Option = Base + Step * ((int32(Key % uint32(Choices)) + Offset) % Choices);
-                        if (Option == PreviousBay || Option == Below[K]) continue;
+                        if (Option == Below[K]) continue;
+                        if (Extended && Berry && !Single)
+                        {
+                            const double Cost = RepeatCost(Below, K, Option, Key);
+                            if (Cost < Best) { V = Option; Best = Cost; }
+                            continue;
+                        }
+                        if (Option == PreviousBay) continue;
                         V = Option;
                         // At least one variant remains after the two hard
                         // exclusions, even for an odd number of nursery cells.
@@ -305,7 +341,12 @@ struct FBuilder
                     }
                     Below[K] = V;
                     PreviousCluster = V;
-                    const int32 Tier = Low + (double(Mix(Key)) / 4294967296. < Vigor - Low ? 1 : 0);
+                    // Stagger the thresholds within a bay so adjacent patches
+                    // do not all change at once. Never depend on time or LOD.
+                    const double Phase = Fuyang || Jiande ?
+                        FMath::Frac(double(Local) / 4294967296. + (K - From) * .381966011250105) :
+                        double(Mix(Key)) / 4294967296.;
+                    const int32 Tier = Low + (Phase < Growth - Low ? 1 : 0);
                     const FString Name = FString::Printf(TEXT("crop-%s-%d-%d"), *Crop, Tier, V);
                     const double Centre = B * R.BayLength + Margin + (K - From) * Pitch;
                     auto& Plant = Put(Name, Point(Centre, Inset), Lip + Lift, Yaw, PlantScale);

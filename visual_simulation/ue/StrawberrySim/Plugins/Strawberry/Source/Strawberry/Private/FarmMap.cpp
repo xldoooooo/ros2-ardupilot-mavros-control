@@ -369,8 +369,8 @@ void FFarmMap::Validate()
                                  : TEXT("东端封板空间不足，须大于 1.54 m"));
     }
     if (RouteVersion != 1) Flag({}, TEXT("仅支持 route.version 1，请重建路线"));
-    if (!Direction.Equals(TEXT("forward")) && !Direction.Equals(TEXT("reverse")))
-        Flag({}, TEXT("巡检方向无效，请重新选择正向或反向"));
+    if (Direction != TEXT("forward") && Direction != TEXT("reverse") && Direction != TEXT("fixed_east"))
+        Flag({}, TEXT("巡检方向无效，请选择正向、反向或机头朝东"));
     if (!Calibration.Equals(TEXT("first")) && !Calibration.Equals(TEXT("continue")))
         Flag({}, TEXT("校准方式无效，请重新选择首点或连续"));
     TSet<int32> CheckedLevels;

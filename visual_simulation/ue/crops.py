@@ -14,6 +14,7 @@ from .botany import TILES, PlantMesh, X, Y, Z, _curve, _flower, _tube, _unit, st
 from .fruit import berry_mesh
 
 SOIL = -0.006
+_HANGING_CLEARANCE = 0.052
 GOLDEN_ANGLE = pi * (3 - 5**0.5)
 SPACING = {"strawberry": 0.20, "lettuce": 0.25, "tomato": 0.25}
 
@@ -23,7 +24,7 @@ def _ray(angle):
 
 
 @cache
-def _samples(size, lod, detailed_edges=True):
+def _samples(size, lod, detailed_edges=True, rounded=False):
     # Keep both shoulders at the farthest level. A single interior section
     # would turn each rounded leaf into a narrow diamond.
     full = size[0] if size[1] != 7 else (size[0] + 1) // 2
@@ -35,6 +36,10 @@ def _samples(size, lod, detailed_edges=True):
     if size[1] == 7:
         if detailed_edges and lod == 1:
             r = np.arange(full)
+            # A folded shoulder needs an intermediate sample between
+            # the midrib and either edge where fruit is visible.
+            if rounded:
+                cols = 5
         r = np.arange(size[0]) if detailed_edges and lod == 0 else 2 * r
     c = np.rint(np.linspace(0, size[1] - 1, cols)).astype(int)
     return np.ix_(r, c)
@@ -45,8 +50,8 @@ def _probe_edges(rows, cols):
     """Trace the silhouette and both diagonals of each cell at every level."""
     grid = np.arange(rows * cols).reshape(rows, cols)
     probes = []
-    for lod in range(4):
-        p = grid[_samples(grid.shape, lod)]
+    for lod, rounded in ((0, False), (1, False), (1, True), (2, False), (3, False)):
+        p = grid[_samples(grid.shape, lod, rounded=rounded)]
         for a, b in ((p[:-1], p[1:]), (p[:, :-1], p[:, 1:]), (p[:-1, :-1], p[1:, 1:]), (p[:-1, 1:], p[1:, :-1])):
             probes.append(np.column_stack((a.ravel(), b.ravel())))
     return np.unique(np.concatenate(probes), axis=0).T
@@ -175,7 +180,28 @@ def _turns(span, anchor, half, lo, hi, elevations):
     return anchor + paths * limit[:, None], cost, limit
 
 
-def _folds(xyz, row, shape, lateral, droop):
+# Positions along the four scanned laminae, in normalised V from tip
+# to petiole. On each side, two sections cross the major veins at 31%
+# and 69% of the half width. The toothed margins have their own rhythm.
+_RIBS = {
+    "foliar0": ((.081, .177, .309, .435, .565, .719, .847), (.053, .201, .315, .425, .555, .687),
+                (.123, .245, .365, .499, .637, .761, .865), (.081, .165, .255, .363, .489, .635, .771)),
+    "foliar1": ((.143, .267, .413, .571, .725, .851), (.127, .287, .421, .583, .755),
+                (.175, .313, .463, .607, .749, .869), (.115, .211, .325, .463, .613, .771)),
+    "foliar2": ((.139, .315, .459, .607, .745, .861), (.077, .211, .325, .467, .621, .779),
+                (.091, .249, .377, .499, .643, .765, .869), (.043, .163, .373, .507, .647, .781)),
+    "foliar3": ((.225, .369, .519, .665), (.083, .263, .379, .529),
+                (.197, .335, .495, .655, .805), (.095, .239, .373, .529, .701)),
+}
+
+
+def _pads(tile, side, j, v):
+    centers = _RIBS[tile][j - 1 + (2 if side == 1 else 0)]
+    distance = np.abs(v[:, None] - centers).min(axis=1)
+    return 0.32 - np.exp(-(distance / 0.027)**2)
+
+
+def _folds(xyz, row, shape, lateral, droop, tile):
     """Roll the two halves of a blade around its curved midrib.
 
     The scaffold already has the bent vein and its primary twist. Half rows
@@ -204,48 +230,69 @@ def _folds(xyz, row, shape, lateral, droop):
     # sends the margin through a preceding row.
     length = np.linalg.norm(center[-1] - center[0])
     center += (length * f - (center - center[0]) @ along)[:, None] * along
-    turn = 0.52 * lateral + 0.36 * sin(6.8 * shape)
+    turn = 0.38 * lateral + 0.31 * sin(6.8 * shape)
     angle = turn * (0.30 + 0.70 * high) + 0.25 * np.sin(5.8 * f + 3.4 * shape)
     s, c = np.sin(angle)[:, None], np.cos(angle)[:, None]
     right, up = c * right + s * up, c * up - s * right
 
     # Follow real peaks, not the inner cuts, to interpolate a full shoulder.
     extent = 0.5 * np.linalg.norm(xyz[::2, -1] - xyz[::2, 0], axis=1)
-    width = np.interp(t, t[::4], extent) * (0.98 if droop else 1.03)
+    width = np.interp(t, t[::4], extent) * (0.96 if droop else 1.03)
+    # The lamina meets the petiolule and terminal tooth nearly flat.
+    # A deep cup there can roll the two shoulders through the thin rim.
+    taper = np.minimum(1., width / 0.003)
+    # Stagger the two sets of serrations, keeping the leaf tip and base fixed.
+    # Secondary veins emerge at different heights on the midrib. At the
+    # shoulder they run obliquely towards a tooth and then fan out.
     wave = 0.25 * tau * np.arange(n)
+    skew = 0.58 * high * np.sin(7 * t + 2 * shape)
+    lead = (0.078 + 0.016 * sin(7.3 * shape)) * high
     rise = 0.5 + 0.5 * np.sin(5.3 * f + 3.7 * shape)
-    opening = 0.36 + 0.30 * rise + 0.11 * cos(9.1 * shape)
-    curl = (0.65 + 0.63 * (1 - rise) + 0.24 * sin(5.6 * shape)) * (0.49 + 0.51 * high)
+    opening = 0.26 + 0.24 * rise + 0.088 * cos(9.1 * shape)
+    curl = (0.53 + 0.51 * (1 - rise) + 0.22 * sin(5.6 * shape)) * (0.49 + 0.51 * high)
     # Side veins run forward. Between neighbouring veins the tissue billows
     # up in a rounded pad. A narrow groove terminates at each tooth.
     # Limit the relief by vein spacing as well as width, so neighbouring
     # pads cannot double back on a wide, strongly curved shoulder.
     relief_scale = np.minimum(width, 13.0 * length * np.gradient(f))
     cuts = np.array([0.0, 0.31, 0.69, 1.])
+    sweep = lead[:, None] * (1. - (1. - cuts)**1.4)
+    # Stagger the two inner sections along each vein. Near the truss,
+    # shorter offsets leave room for the buds between the petiolules.
+    slope = np.clip((center[0, 2] - 0.088) / 0.038, 0., 1.)
+    sweep += slope * high[:, None] * [0., -0.04, 0.046, 0.]
     out = np.empty((n, 7, 3))
     out[:, 3] = center
     for side in (-1, 1):
         point = center.copy()
-        phase = wave + side * 0.34 * high * np.sin(6 * t + 2 * shape)
+        phase = wave + side * skew + 0.36 * high * np.sin(12 * f + 3 * shape)
         groove = (0.5 + 0.5 * np.cos(phase)) ** 2.5
-        depth = (0.106 + 0.021 * np.cos(17 * f + 4 * shape + side)) * high ** 0.45
+        depth = (0.125 + 0.026 * np.cos(17 * f + 4 * shape + side)) * high ** 0.45
         for j, reach in enumerate(cuts[1:], 1):
             a = 0.5 * (reach + cuts[j - 1])
             tilt = opening - curl * a**1.6 + side * 0.12 * np.sin(4.2 * f + shape)
+            tilt *= taper
             ray = right * (side * np.cos(tilt))[:, None] + up * np.sin(tilt)[:, None]
             r = width * (reach - cuts[j - 1])
             point += ray * r[:, None]
-            advance = 0.035 * high * min(1., reach / 0.69) * length
+            advance = sweep[:, j] * length
             margin = width * depth * groove * reach**4
-            fold = (0.45 - groove) * (0.074 if j < 3 else 0.052)
-            fold += (0.078 * np.sin(15 * f + 4 * shape + side)) * reach**4
+            if j < 3:
+                # Use the same longitudinal coordinate as the surface.
+                pads = _pads(tile, side, j, 1 - f - advance / length)
+                fold = (0.027 if j == 1 else 0.030) * pads * high**0.5
+            else:
+                channel = (0.5 + 0.5 * np.cos(phase))**2
+                fold = (0.4 - channel) * 0.032
+                fold *= 0.92 + 0.22 * np.sin(10 * f + shape * 11 + side)
+            fold += (0.067 * np.sin(15 * f + 4 * shape + side)) * reach**4
             relief = relief_scale * fold * high**0.5
             out[:, 3 + side * j] = point + along * advance[:, None] - ray * margin[:, None] + up * relief[:, None]
     u = np.r_[-cuts[:0:-1], cuts][None, :]
-    return out, f[:, None], 0.5 * (u + 1), 1 - f[:, None] - 0.035 * high[:, None] * np.minimum(1., np.abs(u) / 0.69)
+    return out, f[:, None], 0.5 * (u + 1), 1 - f[:, None] - np.c_[sweep[:, :0:-1], sweep]
 
 
-def _midrib(mesh, joint, xyz, weight, thickness):
+def _midrib(mesh, joint, xyz, weight, thickness, section_axis):
     """A narrow raised rib on the shaded face follows the blade's full bend."""
     center = xyz.shape[1] // 2
     spine = xyz[:, center]
@@ -256,7 +303,7 @@ def _midrib(mesh, joint, xyz, weight, thickness):
     # The shoulders enter the lamina. Taper before the narrow terminal tooth.
     width = 0.00014 + 0.00054 * (1 - t)
     rise = thickness * (0.5 + 0.3 * np.sin(pi * t))
-    bottom = spine + outward * rise[:, None]
+    bottom = spine - section_axis * rise[:, None]
     spread = side * width[:, None]
     foot = bottom - (0.35 * thickness) * outward
     crest = bottom + 0.63 * width[:, None] * outward
@@ -280,6 +327,14 @@ class _Crop:
         self.trusses = None
         self.leaf_count = 0
         self.leaf_area = 0.0
+
+    @property
+    def leaf_room(self):
+        # A raised truss occupies the route over the lip. Keep the
+        # blades behind it even when part of the aisle is still clear.
+        if self.trusses and self.overhang < _HANGING_CLEARANCE:
+            return 0.
+        return self.overhang
 
     def joint(self, kind, root, tip):
         self.joints.append({"kind": kind, "root": root.tolist(), "tip": tip.tolist()})
@@ -306,7 +361,7 @@ class _Crop:
 
     def blade(self, joint, xyz, weight, tile, u, v, thickness):
         """Decimate the same folded blade and preserve the sampled terminal tip."""
-        xyz, scale = _fit_blade(xyz, self.half, self.depth, self.overhang, self.height, self.trusses)
+        xyz, scale = _fit_blade(xyz, self.half, self.depth, self.leaf_room, self.height, self.trusses)
         self.leaf_count += 1
         size = xyz.shape[:2]
         axis = None
@@ -316,17 +371,18 @@ class _Crop:
             chord = (xyz[-1, 3] - xyz[0, 3]) / scale**2
             across = xyz[:, -1] - xyz[:, 0]
             axis = _unit(np.cross(chord, across))
+        rounded = size[1] == 7 and xyz[..., 2].min() < 0.045 and xyz[..., 1].min() < 0.075
         u, v, weight = (np.broadcast_to(a, size) for a in (u, v, weight))
         for mesh in self.meshes:
             lod = mesh.lod
-            use = _samples(size, lod, self.detailed_edges)
+            use = _samples(size, lod, self.detailed_edges, rounded)
             points = xyz[use]
             w, x, y = weight[use], u[use], v[use]
-            surface = mesh.blade(joint, points, w, tile, x, y, thickness if lod < 2 else 0,
-                                 section_axis=axis[use[0].ravel()] if axis is not None else None)
+            normal = axis[use[0].ravel()] if axis is not None and lod < 2 else None
+            surface = mesh.blade(joint, points, w, tile, x, y, thickness if lod < 2 else 0, section_axis=normal)
             if lod == 0:
                 if self.detailed_edges:
-                    _midrib(mesh, joint, points, w, thickness)
+                    _midrib(mesh, joint, points, w, thickness, normal)
                 front, faces = surface
                 a, b, c = front[faces.reshape(-1, 3), :3].transpose(1, 0, 2)
                 self.leaf_area += float(np.linalg.norm(np.cross(b - a, c - a), axis=1).sum() / 2)
@@ -360,7 +416,7 @@ def _truss(crop, root, x, rng, branch, pose):
     hand = rng.choice((-1, 1))
     # Leave the spring axis fitted to this crown. The older, heavier fruits
     # draw the stalk over the gutter. With no clearance the cyme stays inboard.
-    hanging = crop.overhang >= 0.052
+    hanging = crop.overhang >= _HANGING_CLEARANCE
     limit = crop.half - 0.106
     base[0] = np.clip(root[0] + 0.23 * (x - root[0]), -limit, limit)
     if hanging:
@@ -580,23 +636,38 @@ def _crown(crop, root, seed):
     return root, rng, vigor, heading, springs
 
 
-def _strawberry(crop, density, root, rng, vigor, heading, springs):
-    flush = max(0.0, 2 * density - 1)
-    shoots = max(3, round((3.0 + 12.5 * density - 4.0 * density**2) * vigor))
-    # A young rosette spreads over the bed before its older leaves hang into
-    # the aisle. Above the outer whorl, new shoots fan upward into the light.
-    age = np.clip(0.28 + 0.74 * (1 - (1-density)**2) + 0.85 * (vigor - 1) + 4 * (0.157 - root[1]), 0, 1)
-    for k in range(shoots):
+def _shoots(growth, vigor):
+    # The established whorl is complete at half growth. A mature crown
+    # then produces a few more staggered outer shoots.
+    count = 3.0 + 12.5 * growth - 4.0 * growth**2 + max(0., 2 * growth - 1)
+    return max(3, round(count * vigor))
+
+
+def _strawberry(crop, full, root, rng, vigor, heading, springs):
+    established = _shoots(0.5, vigor)
+    for k in range(_shoots(full, vigor)):
+        # Retain every established leaf in the full crown. Additional
+        # trifoliates share the same springs as the original rosette.
+        extra = k - established
+        density = min(full, 0.5) if extra < 0 else full
+        flush = max(0.0, 2 * density - 1)
+        age = np.clip(0.28 + 0.74 * (1 - (1 - density)**2) + 0.85 * (vigor - 1) + 4 * (0.157 - root[1]), 0, 1)
         j = springs[k % len(springs)]
         angle = heading + k * GOLDEN_ANGLE + rng.uniform(-0.18, 0.18)
         # Mature crowns send out a second, staggered low shoot.
         if k == 7:
             angle = -heading + (0.40 if heading < 0 else -0.40)
         droop = k in (0, 7) or (cos(angle) > 0.74 and k % 3 == 0)
+        if extra in (0, 2):
+            angle = -0.45 * heading + 0.65 * cos(5 * heading + 20 * root[1] + 1.7 * extra)
+            droop = True
+        elif extra == 1:
+            angle = 0.78 * heading + 0.55 * sin(angle)
+            droop = False
         outward = _ray(angle)
         reach = rng.uniform(0.070, 0.119) * vigor
         height = rng.uniform(0.092, 0.174) * vigor
-        forward = k in (5, 8) and not droop
+        forward = k in (5, 8) and not droop and extra < 0
         if droop:
             reach = root[1] - rng.uniform(0.001, 0.020) + (density - 0.5) * 0.044 - (1 - age) * 0.081
             reach = max(0.025, reach)
@@ -604,11 +675,39 @@ def _strawberry(crop, density, root, rng, vigor, heading, springs):
         else:
             height += 0.049 + 0.042 * sin(2.4 * angle + 1.2) - 0.042 * (1 - density)**2
             height = min(0.222, height + 0.014 * flush)
+            if extra >= 3:
+                height = 0.217 + 0.006 * sin(7 * angle)
+            if extra == 1:
+                height = 0.194 + 0.031 * sin(4 * angle + 1.2)
+                reach += 0.031
             if forward:
                 # The outward-facing whorl sits below the upright heart.
                 # Avoid concentrating every new blade under the lamps.
                 reach += 0.022 * density
                 height += (0.122 - height) * (0.78 * density)
+        if k == 0 and density < 0.5:
+            young = 1. - 2 * density
+            # A sparse rosette still has a low, spreading outer whorl.
+            reach += young * ((root[1] - 0.021) - reach)
+            height += young * ((0.061 + 0.007 * sin(4 * heading)) - height)
+        # As the crown spreads, stagger the two sets of outer leaves.
+        # One reaches out above the truss, the other fans down beside it.
+        trailing = forward and k == 8
+        if trailing:
+            reach += age * (root[1] + 0.053 - reach)
+            height += age * (0.082 - height)
+        if k == 7:
+            reach += age * 0.036
+            height += age * 0.010
+        # In narrow aisles the truss sits on the shelf. Carry the outer
+        # whorls above it and reserve room between each fork and the lip.
+        recess = max(0., 0.055 - crop.leaf_room) * min(1., 2 * density)
+        if crop.half < 0.19:
+            # A single crown shares its lateral clearance with the riser.
+            recess *= 1.25
+        if droop or trailing:
+            height += recess * 1.2
+            reach = max(0.025, reach - 0.64 * recess)
         fork = root + reach * outward + Z * height * (0.85 + 0.23 * density)
         if crop.trusses:
             # The three petiolules leave this node together. A node close
@@ -621,7 +720,11 @@ def _strawberry(crop, density, root, rng, vigor, heading, springs):
             fork[2] = np.clip(fork[2], 0.049, 0.236)
         clearance = 0.102 if fork[1] < 0.145 else 0.066
         fork[0] = np.clip(fork[0], -crop.half + clearance, crop.half - clearance)
-        fork[1] = np.clip(fork[1], 0.012, crop.depth - 0.062)
+        fork[1] = np.clip(fork[1], 0.012 + 1.1 * recess, crop.depth - 0.062)
+        # Front leaves sharing a narrow opening need more lateral space.
+        # Fade out the correction inside the rack and on young rosettes.
+        fan = np.clip((0.038 - fork[1]) / 0.018, 0., 1.) * np.clip((age - 0.76) / 0.19, 0., 1.)
+        fan *= np.clip((crop.leaf_room - 0.026) / 0.026, 0., 1.) * age
         d = fork - root
         points = (root, root + 0.46 * d[2] * Z, root + 0.65 * d + 0.027 * Z, fork)
         crop.stem(j, points, rng.uniform(0.0016, 0.0023), 0, 0.35)
@@ -633,13 +736,42 @@ def _strawberry(crop, density, root, rng, vigor, heading, springs):
             rise = rng.uniform(-0.057, 0.068)
             if droop and ray[1] < -0.25:
                 rise = -fork[2] - age * rng.uniform(0.047, 0.102) + (1 - age) * 0.12
+            if k == 0 and density < 0.5 and ray[1] < -0.25:
+                rise += (1 - 2 * density) * (-0.004 + 0.012 * sin(3 * angle + 2 * lateral) - rise)
             if not droop:
                 rise += 0.029 + (0.013 if not lateral else -0.007) + 0.010 * flush
-            end = fork + size * side * ray + rise * Z
+            if trailing and ray[1] < -0.25:
+                rise += age * (-0.115 - 0.030 * lateral - rise)
+            if droop and lateral and rise < -0.045:
+                drape = min(1., 2 * density) * age
+                arc = sin(4.7 * angle + 0.7 * k + lateral * 3.5)
+                rise += drape * 0.28 * (-fork[2] - 0.031 + 0.025 * arc - rise)
+                ray = _unit(ray + drape * 0.37 * lateral * X)
+            if (trailing or k in (0, 7)) and fan > 0:
+                if not lateral and rise < -0.075:
+                    # Leave space for fruit between the low outer whorls.
+                    # The raised whorl needs only a small turn beside them.
+                    unfold = fan * (0.2 if k == 7 else 1.)
+                    stagger = sin(3.2 * angle + 1.1 * k + 1.8)
+                    ray = _unit(ray + unfold * (-0.95 * stagger * X + 0.08 * Y))
+                    aim = -0.112 + 0.062 * stagger
+                    rise += unfold * 0.8 * (aim - rise)
+                elif lateral and k == 0 and ray[1] < 0.16:
+                    tilt = sin(3.4 * angle + 0.75 * k + 1.6 * lateral)
+                    ray = _unit(ray + fan * (0.12 * lateral * X - 0.38 * Y))
+                    rise += fan * 0.73 * (-0.128 + 0.037 * tilt - rise)
+                    side *= 1 + 0.07 * fan
+            if droop or trailing:
+                rise += recess
+            # Limit the whole chord, including vertical drop. Otherwise
+            # gravity can nearly double the apparent leaflet length.
+            length = size * side
+            scale = min(1., (0.19 - 0.004 * abs(lateral)) / np.hypot(length, rise)) if droop else 1.
+            end = fork + scale * (length * ray + rise * Z)
             start = fork + 0.007 * ray + 0.003 * Z
             crop.stem(j, (fork, fork + 0.002 * Z, start - 0.002 * ray, start), 0.00115, 0.35, 0.4, short=True)
             xyz, row, _, _, shape = strawberry_blade(start, end, rng, droop)
-            xyz, row, u, v = _folds(xyz, row, shape, lateral, droop)
+            xyz, row, u, v = _folds(xyz, row, shape, lateral, droop, tile)
             crop.blade(j, xyz, 0.4 + 0.6 * row, tile, u, v, 0.00016)
 
 

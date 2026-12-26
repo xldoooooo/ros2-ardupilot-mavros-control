@@ -156,6 +156,117 @@ UTexture2D* StateTable(int32 Rows)
 
 namespace FarmLibrary
 {
+// Keep the solid spinning hardware in the same shaft frame as its blade carrier.
+// The covered material is evaluated once on entry to a closed, outward-facing shell.
+UStaticMesh* BuildExposedRotor(const FProcMeshSection& Source, UMaterialInterface* Skin,
+                               UMaterialInstanceDynamic* Film, bool Resin)
+{
+    struct FKnot { double Radius; FVector4f Value; };
+    TArray<FKnot> Knots;
+    for (const auto& V : Source.ProcVertexBuffer)
+    {
+        // UV1 on the positive X meridian is (-centre, half-chord), in blade periods.
+        if (V.UV3.Y == 8 && V.Position.X > 0 && FMath::Abs(V.Position.Y) < 1.e-6)
+            Knots.Add({V.Position.X * 10, FVector4f(-V.UV1.X, V.UV1.Y, V.UV2.X * 1000, V.UV2.Y * 1000)});
+    }
+    if (Knots.Num() < 2 || !Film || !Skin) return nullptr;
+    Knots.Sort([](const FKnot& A, const FKnot& B) { return A.Radius < B.Radius; });
+    const double Start = Knots[0].Radius, End = Knots.Last().Radius;
+    if (!(End > Start && Start > 0)) return nullptr;
+    constexpr int32 Entries = 256;
+    TArray<FVector4f> Values;
+    Values.Reserve(Entries);
+    int32 J = 1;
+    double Extent = 0;
+    for (int32 I = 0; I < Entries; ++I)
+    {
+        const double Radius = FMath::Lerp(Start, End, I / double(Entries - 1));
+        while (J + 1 < Knots.Num() && Knots[J].Radius < Radius) ++J;
+        const FKnot& A = Knots[J-1];
+        const FKnot& B = Knots[J];
+        if (!(B.Radius > A.Radius)) return nullptr;
+        const float U = float((Radius - A.Radius) / (B.Radius - A.Radius));
+        const FVector4f Value = A.Value + U * (B.Value - A.Value);
+        Values.Add(Value);
+        Extent = FMath::Max(Extent, double(FMath::Max(FMath::Abs(Value.Z), FMath::Abs(Value.W))));
+    }
+    if (!(Extent > 0)) return nullptr;
+    const TConstArrayView64<uint8> Bytes(reinterpret_cast<const uint8*>(Values.GetData()),
+                                        Values.Num() * sizeof(FVector4f));
+    auto* Profile = UTexture2D::CreateTransient(Entries, 1, PF_A32B32G32R32F, NAME_None, Bytes);
+    if (!Profile) return nullptr;
+    Profile->SRGB = false;
+    Profile->Filter = TF_Bilinear;
+    Profile->AddressX = Profile->AddressY = TA_Clamp;
+    Profile->UpdateResource();
+    Film->SetTextureParameterValue(TEXT("Profile"), Profile);
+    Film->SetScalarParameterValue(TEXT("Resin"), Resin ? 1.f : 0.f);
+    const double HalfZ = FMath::CeilToDouble(Extent + .2);
+    Film->SetScalarParameterValue(TEXT("HalfZ"), float(HalfZ));
+
+    FProcMeshSection Carrier;
+    TArray<int32> Remap;
+    Remap.Init(INDEX_NONE, Source.ProcVertexBuffer.Num());
+    for (uint32 Id : Source.ProcIndexBuffer)
+    {
+        const auto& V = Source.ProcVertexBuffer[Id];
+        if (V.UV3.Y != 9) continue;
+        const int32 Tile = FMath::FloorToInt(V.UV0.X * 8) + 8 * FMath::FloorToInt(V.UV0.Y * 8);
+        if (Tile == 46) continue; // Only the three wings become part of the shutter integral.
+        if (Remap[Id] == INDEX_NONE)
+        {
+            Remap[Id] = Carrier.ProcVertexBuffer.Add(V);
+            if (Resin) Carrier.ProcVertexBuffer.Last().UV3.Y = 1;
+            Carrier.SectionLocalBox += V.Position;
+        }
+        Carrier.ProcIndexBuffer.Add(Remap[Id]);
+    }
+    if (Carrier.ProcIndexBuffer.IsEmpty() || Carrier.ProcIndexBuffer.Num() % 3) return nullptr;
+    // FLU millimetres in UV1/2. A constant basis recovers shaft-local viewing rays
+    // after the component transform, including inversion and a moving observer.
+    auto Add = [&](double X, double Y, double Z) -> uint32
+    {
+        auto& V = Carrier.ProcVertexBuffer.AddDefaulted_GetRef();
+        V.Position = FVector(X, -Y, Z) * .1;
+        V.Normal = FVector::UpVector;
+        V.Tangent = FProcMeshTangent(FVector::ForwardVector, false);
+        V.UV0 = FVector2D(6.5,5.5) / 8;
+        V.UV1 = FVector2D(X, Y);
+        V.UV2 = FVector2D(Z, End);
+        V.UV3 = FVector2D(Start, 8);
+        Carrier.SectionLocalBox += V.Position;
+        return Carrier.ProcVertexBuffer.Num() - 1;
+    };
+    const uint32 Bottom = Add(0, 0, -HalfZ);
+    const uint32 Top = Add(0, 0, HalfZ);
+    constexpr uint32 Sides = 96;
+    const double R = End / FMath::Cos(UE_DOUBLE_PI / Sides) + .001;
+    for (uint32 I = 0; I < Sides; ++I)
+    {
+        const double Angle = I * (2 * UE_DOUBLE_PI / Sides);
+        const double X = R * FMath::Cos(Angle), Y = R * FMath::Sin(Angle);
+        Add(X, Y, -HalfZ);
+        Add(X, Y, HalfZ);
+    }
+    for (uint32 I = 0; I < Sides; ++I)
+    {
+        const uint32 A = Top + 1 + 2 * I;
+        const uint32 B = Top + 1 + 2 * ((I + 1) % Sides);
+        Carrier.ProcIndexBuffer.Append({Bottom, B, A, Top, A+1, B+1, A, B, B+1, A, B+1, A+1});
+    }
+    UStaticMesh* Rotor = BuildFarmMesh({&Carrier}, Skin, 8, Film);
+    if (!Rotor) return nullptr;
+    // The bounding volume is not an opaque rotor. Keep the hardware's
+    // shadows, but exclude the view-dependent shutter integral from TLAS.
+    for (auto& Section : Rotor->GetRenderData()->LODResources[0].Sections)
+    {
+        if (Section.MaterialIndex != 1) continue;
+        Section.bCastShadow = false;
+        Section.bVisibleInRayTracing = false;
+    }
+    return Rotor;
+}
+
 struct FAircraftNode
 {
     FString Id;
@@ -227,9 +338,8 @@ bool ReadAircraft(AActor& Owner, const FString& Folder, const FString& Model,
         const bool Rotor = Id.StartsWith(TEXT("rotor"));
         if (Rotor && Films)
         {
-            const auto Film = Subset(Section, 8);
             auto* Shutter = LoadObject<UMaterialInterface>(nullptr, TEXT("/Game/Farm/M_Shutter.M_Shutter"));
-            if (!Shutter || Film.ProcIndexBuffer.IsEmpty()) return false;
+            if (!Shutter) return false;
             auto* Material = UMaterialInstanceDynamic::Create(Shutter, &Owner);
             for (const TCHAR* Param : {TEXT("Atlas"), TEXT("Relief")})
             {
@@ -237,7 +347,7 @@ bool ReadAircraft(AActor& Owner, const FString& Folder, const FString& Model,
                 if (!Skin->GetTextureParameterValue(FMaterialParameterInfo(Param), Texture) || !Texture) return false;
                 Material->SetTextureParameterValue(Param, Texture);
             }
-            auto* Blur = BuildFarmMesh({&Film}, Material);
+            auto* Blur = BuildExposedRotor(Section, Skin, Material, !Original);
             if (!Blur) return false;
             Films->Add(Id, Blur);
         }
@@ -334,8 +444,7 @@ bool FFarmSite::Airframe(AFarmMode& Owner, UMaterialInterface* Skin)
     return Owner.Discs.Num() == 4 && Owner.Body.Num() == 6;
 }
 
-// Commit the replacement only after the complete model is ready. Identical
-// rotor profiles use the same four calibrated shutter integrals as 01.
+// Commit stationary and moving geometry, including model-specific hardware, together.
 bool AFarmMode::SelectAirframe(const FString& Model)
 {
     if (Model == AirframeId) return true;
@@ -344,9 +453,12 @@ bool AFarmMode::SelectAirframe(const FString& Model)
     auto* Skin = Body[TEXT("airframe")]->GetMaterial(0);
     TArray<FAircraftNode> Nodes;
     const FString Folder = Site ? Explore->Site->DataRoot / TEXT("fuyang") : AircraftFolder;
-    if (!ReadAircraft(*this, Folder, Model, Skin, Nodes)) return false;
+    TMap<FString, TObjectPtr<UStaticMesh>> NewDiscs;
+    if (!ReadAircraft(*this, Folder, Model, Skin, Nodes, FVector::ZeroVector, nullptr, &NewDiscs)
+        || NewDiscs.Num() != 4) return false;
     for (const auto& Node : Nodes)
         if (Node.Id.StartsWith(TEXT("rotor")) && !Pivots[Node.Id].Equals(Node.Pivot,.001)) return false;
+    Discs = MoveTemp(NewDiscs);
     for (auto& Pair : Body) Pair.Value->DestroyComponent();
     Body.Reset();
     Pivots.Reset();
@@ -633,9 +745,8 @@ bool AFarmMode::Import(const FString& Folder)
             auto* FilmMaterial = MakeSurface(Disc, Image, Discs.Num());
             if (!FilmMaterial) return false;
             const auto BladePart = Subset(*Section, 9);
-            const auto FilmPart = Subset(*Section, 8);
             Shape = BuildFarmMesh({&BladePart}, Material);
-            auto* Spinning = BuildFarmMesh({&FilmPart}, FilmMaterial);
+            auto* Spinning = BuildExposedRotor(*Section, Material, FilmMaterial, false);
             if (!Spinning) return false;
             Blades.Add(Id, Shape);
             Discs.Add(Id, Spinning);

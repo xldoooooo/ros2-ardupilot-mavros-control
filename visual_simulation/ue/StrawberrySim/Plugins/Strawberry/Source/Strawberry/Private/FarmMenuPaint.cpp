@@ -293,7 +293,7 @@ void FFarmPainter::Home()
     Box({132,353,5,40},Berry);
     Label(219,372,FString::Printf(TEXT("场景    /    %02d"),S.Selected[0]+1),19,White,true,.5f);
     Label(149,705,S.SceneName(),S.SceneName().Len()>20 ? 40 : 53,White,true);
-    Label(150,770,Resume ? FString::Printf(TEXT("%s     /     %.2f s"), S.CameraName(S.Camera), S.SourceTime()) :
+    Label(150,770,Resume ? FString::Printf(TEXT("%s     /     %.2f s"), S.CameraName(S.Camera), S.ViewTime()) :
           FString(S.MapPath.IsEmpty() ? S.Cards(P::Scenes)[S.Selected[0]].Subtitle : TEXT("自定义场景")) + TEXT("     /     ") + S.Aircraft().Label,24,Silver);
     Box({100,837,1112,95},Hot ? Berry : Ink(0x252D35));
     Icon(150,873,6);
@@ -455,7 +455,7 @@ void FFarmPainter::Pause()
         else if (Hot) Arrow(X+532,Y+226);
     }
     Label(100,931,S.bEnded ? TEXT("巡检结束") : TEXT("观察暂停"),20,White,true);
-    Label(274,931,FString::Printf(TEXT("%05.2f s"),S.SourceTime()),21,Silver,true);
+    Label(274,931,FString::Printf(TEXT("%05.2f s"),S.ViewTime()),21,Silver,true);
     Box({399,930,1305,4},Hair);
     Box({399,930,1305*S.Progress(),4},Berry);
     Box({398+1305*S.Progress(),924,4,16},White);
@@ -606,7 +606,7 @@ void FFarmPainter::Hud()
         Label(439,81,S.bEnded ? TEXT("巡检结束") : S.bPaused ? TEXT("已暂停") : TEXT("播放中"),20,White,false,1);
         const bool Live = S.Site && S.Site->bExternal;
         Label(84,126,Live ? FString::Printf(TEXT("#%d    %.3f s"), S.SourceIndex(), S.SourceTime()) :
-            FString::Printf(TEXT("%.2f / %.2f s"),S.SourceTime(),S.Duration()),19,Silver);
+            FString::Printf(TEXT("%.2f / %.2f s"),S.ViewTime(),S.Duration()),19,Silver);
         if (S.Camera == EFarmCamera::Free)
             Label(439,126,FString::Printf(TEXT("%.2f m/s"),S.Speed),19,Silver,false,1);
         if (!Live) Box({56,159,411*S.Progress(),4},Berry);

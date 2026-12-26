@@ -119,16 +119,21 @@ void UploadMotion(UTexture2D* Table, const TArray<FVector4f>& Data)
 // Integrate the three blade silhouettes over the exposure around the true shaft phase.
 void AFarmMode::Shutter(const FFarmFrame& Frame)
 {
+    // Exercise the actual translucent draw during unused pre-roll. Scheduling
+    // PSOs without drawing left the first two exposures empty on D3D12.
+    // Keep the recorded phase, speed and shutter. Restore the ordinary mesh
+    // for the final settling frames, before any output is eligible.
+    const bool PreRoll = bShowcase && !bResearch && !Port && !bRepeatPose && !Step && Warmup > 16;
     for (const auto& Disc : Discs)
     {
         const int32 Id = FCString::Atoi(*Disc.Key.Right(1)) - 1;
         const float Sweep = FMath::Abs(Frame.RPM[Id]) * ShutterSeconds / 20.f;
-        const bool Blur = Sweep >= .025f;
+        const bool Blur = PreRoll || Sweep >= .025f;
         auto* Rotor = Body[Disc.Key].Get();
         UStaticMesh* Shape = Blur ? Disc.Value.Get() : Blades[Disc.Key].Get();
         if (Rotor->GetStaticMesh() != Shape) Rotor->SetStaticMesh(Shape);
         if (Blur)
-            CastChecked<UMaterialInstanceDynamic>(Shape->GetMaterial(0))->SetScalarParameterValue(TEXT("Sweep"), Sweep);
+            CastChecked<UMaterialInstanceDynamic>(Shape->GetMaterial(1))->SetScalarParameterValue(TEXT("Sweep"), Sweep);
     }
 }
 

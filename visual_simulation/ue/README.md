@@ -128,6 +128,15 @@ run_farm_hz --run "lights-$id" --capture -- -Sample "${light[@]}" -LightTest -Vi
 
 [hz.py](hz.py) 固定经 enp5s0 直连并核对主机密钥和两端地址。同步工程和数据前按本机、远端、上次共同 SHA-256 判断变更。保存本机的 `StrawberrySim/Saved` 同步记录，双端冲突先人工合并。远端独有文件会保留。修改 [Shader](StrawberrySim/Plugins/Strawberry/Shaders) 或 [材质图](StrawberrySim/Content/Python/farm_material.py) 后，单独执行 `run_farm_hz --run "mat-$id" --materials` 生成并回收六个材质。只更新机型光学材质可在命令末尾加 `-- -AircraftMaterials`，只更新灯具所在的 `M_Farm` 可加 `-- -FixtureMaterials`。已保存的 uasset 可以直接使用。
 
+HZ 本地修改作物或旋翼材质时，可只重建涉及的材质图。各次运行使用单独轮次名，在项目根目录执行。先按上文定义 `$run` 和本批次的 `$runs`。
+
+~~~powershell
+& $run -Runs $runs -Name "crop-mat-$id" -Materials -Options @('-CropMaterials')
+& $run -Runs $runs -Name "shutter-mat-$id" -Materials -Options @('-ShutterMaterial')
+~~~
+
+前一条生成 `M_Plant` 和 `M_Berry`，后一条生成 `M_Shutter`。只有展示模式预置桨盘并开启前层漫反射，科研输出不使用该桨盘。
+
 [run.ps1](StrawberrySim/Source/run.ps1) 增量编译 Editor，在真实 DX12 设备上离屏渲染。核对 `render.rc`、`render.log` 中的适配器和 LogFarm、`options.txt`、`frames.csv` 以及原图。连接中断后可用 `run_farm_hz --get --run "bay-$id"` 取回已完成轮次。上传全厂数据后重跑下列命令。
 
 ```bash
@@ -189,7 +198,7 @@ $args9 = @('-Farm=fuyang',"-CameraRig=$clip\camera_rig.json",'-Sensors=all',
 & $run -Runs $runs -Name "four-$id" -Game $game -Options $args9
 ```
 
-省略 `-Research` 即保留主画面。另开一轮加 `-SaveEvery=1` 保存原生 PNG。离线无存图时计时至 JPEG 编码完成。每个镜头独立保留渲染目标、历史、偏心投影与曝光。校正图直接按生效的 K 渲染，原始畸变图用加宽视野和五系数反向采样。检查 `render.rc`、`render.log`、`frames.csv`、`delivery.csv` 和 `captures.csv`，按会话、镜头 ID 和序号对齐，禁止按完成顺序推断曝光顺序。队列深度含当前请求。GPU 提交到可读的延迟包括排队和渲染，不能当作纯 GPU 耗时。
+省略 `-Research` 即保留主画面。另开一轮加 `-SaveEvery=1` 保存原生 PNG。离线无存图时计时至 JPEG 编码完成。每个镜头独立保留渲染目标、历史、偏心投影与曝光。校正图直接按生效的 K 渲染，原始畸变图用加宽视野和五系数反向采样。检查 `render.rc`、`render.log`、`frames.csv`、`delivery.csv` 和 `captures.csv`，按会话、镜头 ID 和序号对齐，禁止按完成顺序推断曝光顺序。队列深度含当前请求。长录制每累计约 26 万个字符就把时序行异步追加到各自的 `.csv.partial` 文件，结束时发布正式 CSV。验收时同时检查退出码、帧号完整性和未完成文件。GPU 提交到可读的延迟包括排队和渲染，不能当作纯 GPU 耗时。
 
 `-Sensors=down` 生成 1920×1200 下视，`-Sensors=gimbal` 生成 1920×1080 云台，`-Sensors=both` 同时请求。加 `-Research` 关闭主视角的世界渲染。相机默认无时域抗锯齿，传 `-SensorTemporal` 比较时域重建。关窗时 `-Temporal` 同样作用于相机。三视角并发时单独的 `-Temporal` 只切换主视角。原生和重建均使用 100% 渲染比例。
 

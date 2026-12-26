@@ -69,6 +69,8 @@ public:
     float Progress() const;
     int32 SourceIndex() const;
     double SourceTime() const;
+    double ViewTime() const;
+    bool WalkingRoute() const;
     void SetLevel(int32 Index, float Value);
     int32 ConfirmSeconds() const;
     const FFarmCard& Info() const;
@@ -106,6 +108,9 @@ private:
     TSharedPtr<SFarmMapEditor> MapEditor;
     TSharedPtr<SFarmRigEditor> RigEditor;
     TSharedPtr<FFarmRigPreview> Preview;
+    TSharedPtr<struct FFarmRigJourney> RigJourney;
+    bool BeginRigJourney(const FString& Phase, const FString& Root);
+    bool CheckRigJourney();
     FString UserRoot, CheckMode, ActivePath;
     int32 CheckStep = 0, CheckWait = 0, Photographed = INDEX_NONE;
     bool bApplyMap = false, bEnterRig = false, bCloseRig = false;

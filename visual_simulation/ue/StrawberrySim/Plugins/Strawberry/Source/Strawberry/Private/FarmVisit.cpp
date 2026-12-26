@@ -280,10 +280,13 @@ void FFarmExplore::CheckSite()
         Lens->SetAspectRatioAxisConstraint(AspectRatio_MaintainXFOV);
         Lens->SetFieldOfView(Fov);
         Lens->PostProcessSettings.DepthOfFieldFocalDistance = Focus;
+        float Aperture = 0;
+        if (FParse::Value(Cmd,TEXT("RefFStop="),Aperture) && Aperture >= 1 && Aperture <= 32)
+            Lens->PostProcessSettings.DepthOfFieldFstop = Aperture;
         if (!CheckWait)
-            UE_LOG(LogFarm, Display, TEXT("Reference view=%d plants/m=%.3f vigor=%.3f lights=%.3f eye_cm=%s look=%s hfov=%.4f focus_cm=%.2f"),
+            UE_LOG(LogFarm, Display, TEXT("Reference view=%d plants/m=%.3f vigor=%.3f lights=%.3f eye_cm=%s look=%s hfov=%.4f focus_cm=%.2f f_stop=%.2f"),
                 CheckStep, Site->Map.PlantsPerM, Site->Map.Display.Vigor, Site->Lights.Level(INDEX_NONE,INDEX_NONE),
-                *Eye.ToString(), *Look.ToString(), Fov, Focus);
+                *Eye.ToString(), *Look.ToString(), Fov, Focus, Lens->PostProcessSettings.DepthOfFieldFstop);
     }
     if (Events) Record(TEXT("frame"));
     if (++CheckWait < FMath::Max(3, Frames)) return;

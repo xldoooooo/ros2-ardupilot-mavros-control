@@ -169,7 +169,7 @@ void FFarmExplore::UpdateRig(float Dt)
         Preview->Update();
         if (Viewing) Observe(Dt);
     }
-    if (CheckMode != TEXT("rig")) return;
+    if (CheckMode != TEXT("rig") || RigJourney) return;
     if (FScreenshotRequest::IsScreenshotRequested() || ++CheckWait < (Viewing ? 21 : 7)) return;
     CheckWait = 0;
     if (CheckStep == SFarmRigEditor::CheckCount)
