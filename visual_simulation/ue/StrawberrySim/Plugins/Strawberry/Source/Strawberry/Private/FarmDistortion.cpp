@@ -24,6 +24,32 @@ class FFarmRawPS : public FGlobalShader
 IMPLEMENT_GLOBAL_SHADER(FFarmRawPS, "/Project/Private/FarmRaw.usf", "RawPS", SF_Pixel);
 
 // Invert near the optical axis. Reject a folding or non-convergent field before allocating targets.
+bool FFarmDistortion::Unproject(const FFarmCamera& C, const FVector2D& Pixel, FVector2D& P)
+{
+    const FVector2D D((Pixel.X - C.Cx) / C.Fx, (Pixel.Y - C.Cy) / C.Fy);
+    P = D;
+    if (C.OutputMode == TEXT("rectified")) return !P.ContainsNaN();
+    if (C.OutputMode != TEXT("raw") || C.D.Num() != 5) return false;
+    for (int32 Iteration = 0; Iteration < 10; ++Iteration)
+    {
+        const double X = P.X, Y = P.Y, R = P.SizeSquared();
+        const double S = 1 + R * (C.D[0] + R * (C.D[1] + R * C.D[4]));
+        const double K = 2 * (C.D[0] + R * (2 * C.D[1] + 3 * R * C.D[4]));
+        const double A = C.D[2], B = C.D[3];
+        const FVector2D Error = S * P + FVector2D(2 * A * X * Y + B * (R + 2 * X * X),
+                                                   2 * B * X * Y + A * (R + 2 * Y * Y)) - D;
+        const double XX = S + K * X * X + 2 * A * Y + 6 * B * X;
+        const double XY = K * X * Y + 2 * A * X + 2 * B * Y;
+        const double YY = S + K * Y * Y + 6 * A * Y + 2 * B * X;
+        const double Det = XX * YY - XY * XY;
+        if (!FMath::IsFinite(Det) || XX <= 0 || Det <= 1.e-6) return false;
+        if (Error.SizeSquared() < 1.e-18) break;
+        if (Iteration == 9) return false;
+        P -= FVector2D(YY * Error.X - XY * Error.Y, XX * Error.Y - XY * Error.X) / Det;
+    }
+    return true;
+}
+
 bool FFarmDistortion::Init(const FFarmCamera& C)
 {
     Size = FIntPoint(C.Width, C.Height);
@@ -45,25 +71,8 @@ bool FFarmDistortion::Init(const FFarmCamera& C)
     for (int32 J = 0; J <= 64; ++J)
     {
         const FVector2D Pixel(I * (C.Width - 1.) / 64., J * (C.Height - 1.) / 64.);
-        const FVector2D D((Pixel.X - C.Cx) / C.Fx, (Pixel.Y - C.Cy) / C.Fy);
-        FVector2D P = D;
-        for (int32 Iteration = 0; Iteration < 10; ++Iteration)
-        {
-            const double X = P.X, Y = P.Y, R = P.SizeSquared();
-            const double S = 1 + R * (C.D[0] + R * (C.D[1] + R * C.D[4]));
-            const double K = 2 * (C.D[0] + R * (2 * C.D[1] + 3 * R * C.D[4]));
-            const double A = C.D[2], B = C.D[3];
-            const FVector2D Error = S * P + FVector2D(2 * A * X * Y + B * (R + 2 * X * X),
-                                                       2 * B * X * Y + A * (R + 2 * Y * Y)) - D;
-            const double XX = S + K * X * X + 2 * A * Y + 6 * B * X;
-            const double XY = K * X * Y + 2 * A * X + 2 * B * Y;
-            const double YY = S + K * Y * Y + 6 * A * Y + 2 * B * X;
-            const double Det = XX * YY - XY * XY;
-            if (!FMath::IsFinite(Det) || XX <= 0 || Det <= 1.e-6) return false;
-            if (Error.SizeSquared() < 1.e-18) break;
-            if (Iteration == 9) return false;
-            P -= FVector2D(YY * Error.X - XY * Error.Y, XX * Error.Y - XY * Error.X) / Det;
-        }
+        FVector2D P;
+        if (!Unproject(C, Pixel, P)) return false;
         const double U = P.X * C.Fx + C.Cx, V = P.Y * C.Fy + C.Cy;
         Margin.X = FMath::Max3(Margin.X, -U, U - (C.Width - 1));
         Margin.Y = FMath::Max3(Margin.Y, -V, V - (C.Height - 1));

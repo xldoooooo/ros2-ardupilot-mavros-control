@@ -1,6 +1,7 @@
 // Full-screen Slate art direction for the sample. Content lives on a 1920x1080
 // design grid. Photos crop to fill, while text and hit regions scale together.
 #include "SFarmMenu.h"
+#include "FarmSite.h"
 #include "Fonts/FontMeasure.h"
 #include "Framework/Application/SlateApplication.h"
 #include "Rendering/DrawElements.h"
@@ -275,31 +276,31 @@ void FFarmPainter::Footer()
     };
     Hint(100,68,TEXT("Enter"),TEXT("选择"));
     Hint(270,52,TEXT("Tab"),TEXT("切换"));
-    Hint(428,53,TEXT("Esc"),S.Page == P::Home ? (S.SourceIndex() < 0 ? TEXT("退出") : TEXT("继续体验")) : TEXT("返回"));
+    Hint(428,53,TEXT("Esc"),S.Page == P::Home ? (!S.CanContinue() ? TEXT("退出") : TEXT("继续体验")) : TEXT("返回"));
     if (S.MessageTime > 0) Label(1820,1021,S.Message,20,White,false,1);
-    else Label(1820,1021,TEXT("富阳    /    六米样板段"),20,Silver,false,1);
+    else Label(1820,1021,S.SourceStatus(),20,Silver,false,1);
 }
 
 void FFarmPainter::Home()
 {
-    const bool Resume = S.SourceIndex() >= 0;
+    const bool Resume = S.CanContinue();
     Label(100,272,TEXT("巡检中心"),36,White,true);
     const FArea Hero{100,323,1112,609};
     const bool Hot = Hit(Hero,Resume ? A::Continue : A::Start,0,true);
-    Photo(Hero,TEXT("inspect"),1,1+(1-Ease)*.024f+.012f*Emphasis);
+    Photo(Hero,S.Selected[0] ? S.Cards(P::Scenes)[S.Selected[0]].Image : TEXT("inspect"),1,1+(1-Ease)*.024f+.012f*Emphasis);
     Fade({100,485,1112,447},Ink(0x060B0E,0),Ink(0x06090C,.98f));
     Box({132,353,174,40},Ink(0x10171D,.86f));
     Box({132,353,5,40},Berry);
-    Label(219,372,TEXT("场景    /    01"),19,White,true,.5f);
-    Label(149,705,TEXT("富阳 · 六米样板段"),53,White,true);
+    Label(219,372,FString::Printf(TEXT("场景    /    %02d"),S.Selected[0]+1),19,White,true,.5f);
+    Label(149,705,S.SceneName(),S.SceneName().Len()>20 ? 40 : 53,White,true);
     Label(150,770,Resume ? FString::Printf(TEXT("%s     /     %.2f s"), S.CameraName(S.Camera), S.SourceTime()) :
-          FString(TEXT("六层立体栽培     /     ")) + S.Aircraft().Label,24,Silver);
+          FString(S.MapPath.IsEmpty() ? S.Cards(P::Scenes)[S.Selected[0]].Subtitle : TEXT("自定义场景")) + TEXT("     /     ") + S.Aircraft().Label,24,Silver);
     Box({100,837,1112,95},Hot ? Berry : Ink(0x252D35));
     Icon(150,873,6);
     Label(201,883,Resume ? TEXT("继续体验") : TEXT("快速开始"),31,White,true);
     Label(1150,883,Resume ? S.CameraName(S.Camera) : S.Cards(P::Modes)[S.Selected[2]].Label,22,White,false,1);
     Arrow(1171,884);
-    if (Resume) Button({946,736,221,58},TEXT("重新开始"),A::Start);
+    if (Resume && (!S.Site || !S.Site->bExternal)) Button({946,736,221,58},TEXT("重新开始"),A::Start);
 
     auto Tile = [&](float Y, const TCHAR* PhotoId, int32 IconId, const TCHAR* Text, const TCHAR* Value)
     {
@@ -325,12 +326,16 @@ void FFarmPainter::Catalog()
     const int32 Selected = S.Selected[Slot];
     // Keep the three actual models at the same scale. Their extension
     // entries use the strip below the photographs.
+    auto Available = [&](const FFarmCard& Card)
+    {
+        return Card.Available && (S.Page != P::Modes || FCString::Strcmp(Card.Id,TEXT("observe")) || S.CanObserve());
+    };
     int32 Units = 0, Count = 0;
     for (const auto& Card : Cards)
         if (!Air || Card.Available)
         {
             ++Count;
-            Units += Card.Available ? 2 : 1;
+            Units += Available(Card) ? 2 : 1;
         }
     Label(100,272,Scene ? TEXT("选择场景") : Air ? TEXT("选择飞行器") : TEXT("选择仿真模式"),36,White,true);
     Label(1820,277,Scene ? TEXT("场景库") : Air ? TEXT("机库") : TEXT("仿真模式"),21,Silver,false,1);
@@ -341,14 +346,15 @@ void FFarmPainter::Catalog()
     {
         const auto& Card = Cards[I];
         const bool On = I == Selected;
-        const bool Can = Card.Available;
+        const bool Can = Available(Card);
         if (Air && !Can)
         {
-            const bool Hot = Hit({Extra,750,382,54},A::Info,I);
+            const bool Rig = I == 4;
+            const bool Hot = Hit({Extra,750,382,54},Rig ? A::Rig : A::Info,I);
             Box({Extra,750,382,54}, Hot ? Hover : Panel);
-            Icon(Extra+20,764,7,Silver);
+            Icon(Extra+20,764,Rig ? 2 : 7,Silver);
             Label(Extra+62,776,Card.Label,21,Hot ? White : Silver,true);
-            Label(Extra+357,776,Hot ? TEXT("查看说明") : Card.Subtitle,18,Hot ? White : Dim,false,1);
+            Label(Extra+357,776,Hot && !Rig ? TEXT("查看说明") : Card.Subtitle,18,Hot ? White : Dim,false,1);
             Extra += 398;
             continue;
         }
@@ -375,7 +381,7 @@ void FFarmPainter::Catalog()
             Box({X,323,W,393},Ink(0x161E28,.46f));
             Box({X+20,343,152,43},Ink(0x11161C,.9f));
             Icon(X+34,352,7,Silver);
-            Label(X+72,363,TEXT("即将开放"),19,Silver,true);
+            Label(X+72,363,Card.Available ? TEXT("需选全场") : TEXT("即将开放"),19,Silver,true);
         }
         else
         {
@@ -389,12 +395,15 @@ void FFarmPainter::Catalog()
         if (!Can && Hot) Label(X+W-22,758,TEXT("说明"),18,Silver,false,1);
         X += W+16;
     }
-    Label(100,870,Cards[Selected].Label,31,White,true);
-    const TCHAR* Info = Scene ? TEXT("浙江 · 富阳      /      6 m 样板通道      /      双侧六层      /      13 路照明") :
+    Label(100,870,Scene ? S.SceneName() : FString(Cards[Selected].Label),31,White,true);
+    const TCHAR* Info = Scene ? Selected == 0 ? TEXT("浙江 · 富阳      /      6 m 样板通道      /      双侧六层      /      13 路照明") :
+                        Selected == 1 ? TEXT("每排 15 跨      /      六层      /      净宽 1.00 m      /      估计布局") :
+                                        TEXT("每排 20 跨      /      六层      /      净宽 0.90 m      /      估计布局") :
                         Air ? TEXT("选择机型可旋转查看。继续体验时将保留当前回放进度。") :
                         Selected == 0 ? TEXT("用键鼠穿行于两侧种植架间。暂停回放后仍可自由移动。") :
-                                        TEXT("沿记录路线巡检，镜头自动追随飞行器。结束后可继续探索。");
+                                        TEXT("跟随配套回放巡检。未配对回放时，仅观察相机沿通道巡游。");
     Label(100,920,Info,22,Silver);
+    if (Scene) Button({1160,856,292,75},TEXT("场景设置"),A::Map);
     if (Air) Button({1160,856,292,75},TEXT("三维预览"),A::Inspect);
     Button({1470,856,350,75},Scene || Air ? TEXT("选择仿真模式") : TEXT("开始体验"),
            Scene || Air ? A::Tab : A::Start,int32(P::Modes),true);
@@ -414,12 +423,23 @@ void FFarmPainter::Pause()
         else Arrow(555,Y+35);
     };
     Row(0,TEXT("继续仿真"),A::Continue,0,TEXT("Esc"));
-    Row(1,S.bEnded ? TEXT("从头播放") : S.bPaused ? TEXT("继续播放") : TEXT("暂停播放"),A::Pause,0,TEXT("空格"));
-    Row(2,TEXT("重新播放"),A::Replay,0,TEXT(""));
+    const bool ReadOnly = S.Site && S.Site->bExternal;
+    if (ReadOnly)
+    {
+        Row(1,TEXT("外部时钟"),A::Pause,0,TEXT("只读"));
+        Row(2,TEXT("查看连接状态"),A::Continue,0,TEXT(""));
+    }
+    else
+    {
+        Row(1,S.bEnded ? TEXT("从头播放") : S.bPaused ? TEXT("继续播放") : TEXT("暂停播放"),A::Pause,0,TEXT("空格"));
+        Row(2,TEXT("重新播放"),A::Replay,0,TEXT(""));
+    }
     Row(3,TEXT("灯光控制"),A::Lights,0,TEXT(""));
     Row(4,TEXT("图形设置"),A::Tab,int32(P::Settings),TEXT(""));
     Row(5,TEXT("返回主菜单"),A::Home,0,TEXT(""));
     Row(6,TEXT("退出程序"),A::Tab,int32(P::Quit),TEXT(""));
+    Button({100,863,240,47},TEXT("场景设置"),A::Map);
+    Button({354,863,240,47},TEXT("传感器与载荷"),A::Rig);
     Label(656,272,TEXT("观察视角"),28,White,true);
     Label(1820,274,TEXT("F2    切换镜头"),20,Silver,false,1);
     const TCHAR* Views[] = {TEXT("aisle"),TEXT("reverse"),TEXT("inspect"),TEXT("craft")};
@@ -434,12 +454,12 @@ void FFarmPainter::Pause()
         if (Current) Icon(X+522,Y+214,8);
         else if (Hot) Arrow(X+532,Y+226);
     }
-    Label(100,915,S.bEnded ? TEXT("巡检结束") : TEXT("回放已暂停"),22,White,true);
-    Label(274,915,FString::Printf(TEXT("%05.2f s"),S.SourceTime()),21,Silver,true);
-    Box({399,914,1305,4},Hair);
-    Box({399,914,1305*S.Progress(),4},Berry);
-    Box({398+1305*S.Progress(),908,4,16},White);
-    Label(1820,915,TEXT("11.00 s"),21,Silver,true,1);
+    Label(100,931,S.bEnded ? TEXT("巡检结束") : TEXT("观察暂停"),20,White,true);
+    Label(274,931,FString::Printf(TEXT("%05.2f s"),S.SourceTime()),21,Silver,true);
+    Box({399,930,1305,4},Hair);
+    Box({399,930,1305*S.Progress(),4},Berry);
+    Box({398+1305*S.Progress(),924,4,16},White);
+    Label(1820,931,FString::Printf(TEXT("%.2f s"),S.Duration()),21,Silver,true,1);
 }
 
 void FFarmPainter::Settings()
@@ -462,8 +482,8 @@ void FFarmPainter::Settings()
         for (int32 I = 0; I < Tools.Num(); ++I)
         {
             const float X = 462.f + 458.f*I;
-            const bool Hot = Hit({X,324,442,448},A::Info,I,I==0);
-            Photo({X,324,442,366},Tools[I].Image,.2f+.24f*Emphasis,1+.024f*Emphasis);
+            const bool Hot = Hit({X,324,442,448},Tools[I].Available ? A::Map : A::Info,I,I==0);
+            Photo({X,324,442,366},Tools[I].Image,Tools[I].Available ? .92f : .2f+.24f*Emphasis,1+.024f*Emphasis);
             Box({X+22,346,158,43},Panel);
             Icon(X+35,355,7,Silver);
             Label(X+72,366,Tools[I].Subtitle,19,Silver,true);
@@ -543,9 +563,32 @@ void FFarmPainter::Lights()
         Arrow(X+389,Y+32);
         Label(X+332,Y+30,FString::Printf(TEXT("%.0f%%"),100*Level),21,White,true,.5f);
     };
-    for (int32 I=0; I<12; ++I)
-        Dimmer(I,100+438*(I/6),324+70*(I%6),FString::Printf(TEXT("%s %d"),I<6 ? TEXT("左") : TEXT("右"),1+I%6));
-    Dimmer(12,100,744,TEXT("顶灯"));
+    const int32 Count = S.Site ? S.Site->Lights.Count(S.LightAisle) : 13;
+    const int32 South = S.Site ? S.Site->Lights.SouthCount(S.LightAisle) : 6;
+    const int32 North = FMath::Max(0, Count-South-1);
+    const int32 Start = S.LightPage*6;
+    if (S.Site)
+    {
+        const auto& Aisles = S.Site->Map.Aisles;
+        Label(1020,272,TEXT("调整范围"),26,White,true);
+        for (int32 I = INDEX_NONE; I < Aisles.Num(); ++I)
+        {
+            const int32 N = I+1;
+            Button({1020.f+170*(N%4),324.f+76*(N/4),158,64},
+                   I < 0 ? FString(TEXT("全场")) : Aisles[I].Id,A::Bank,I,I == S.LightAisle);
+        }
+        if (Start > 0) Button({540,240,142,54},TEXT("上一页"),A::BankPage,S.LightPage-1);
+        if (Start+6 < FMath::Max(South,North))
+            Button({696,240,142,54},TEXT("下一页"),A::BankPage,S.LightPage+1);
+        Label(1020,782,Count ? TEXT("全场百分比显示各廊平均值") : TEXT("当前方案已关闭照明设备"),20,Silver);
+    }
+    for (int32 I=Start; I<Start+6; ++I)
+    {
+        const float Y = 324+70*(I-Start);
+        if (I<South) Dimmer(I,100,Y,FString::Printf(TEXT("%s %d"),S.Site ? TEXT("南") : TEXT("左"),I+1));
+        if (I<North) Dimmer(South+I,538,Y,FString::Printf(TEXT("%s %d"),S.Site ? TEXT("北") : TEXT("右"),I+1));
+    }
+    if (Count) Dimmer(Count-1,100,744,TEXT("顶灯"));
     Label(545,775,TEXT("拖动滑块或使用滚轮，立即生效"),21,Silver);
     Button({100,866,137,68},TEXT("全开"),A::LightAll,1);
     Button({248,866,137,68},TEXT("全关"),A::LightAll);
@@ -559,12 +602,24 @@ void FFarmPainter::Hud()
     {
         Box({56,48,411,111},Ink(0x0E1419,.82f));
         Box({56,48,5,111},Berry);
-        Label(84,81,S.CameraName(S.Camera),24,White,true);
+        Label(84,81,S.Site && S.Site->bExternal ? TEXT("外部观察") : S.CameraName(S.Camera),24,White,true);
         Label(439,81,S.bEnded ? TEXT("巡检结束") : S.bPaused ? TEXT("已暂停") : TEXT("播放中"),20,White,false,1);
-        Label(84,126,FString::Printf(TEXT("%.2f / 11.00 s"),S.SourceTime()),19,Silver);
+        const bool Live = S.Site && S.Site->bExternal;
+        Label(84,126,Live ? FString::Printf(TEXT("#%d    %.3f s"), S.SourceIndex(), S.SourceTime()) :
+            FString::Printf(TEXT("%.2f / %.2f s"),S.SourceTime(),S.Duration()),19,Silver);
         if (S.Camera == EFarmCamera::Free)
             Label(439,126,FString::Printf(TEXT("%.2f m/s"),S.Speed),19,Silver,false,1);
-        Box({56,159,411*S.Progress(),4},Berry);
+        if (!Live) Box({56,159,411*S.Progress(),4},Berry);
+        if (S.Site)
+        {
+            Box({56,168,Live ? 670.f : 510.f,50},Ink(0x0E1419,.82f));
+            Label(84,193,S.SourceStatus(),19,White);
+        }
+    }
+    else if (S.Site && S.Site->bExternal)
+    {
+        Box({56,48,720,50},Ink(0x0E1419,.82f));
+        Label(78,73,S.SourceStatus(),19,White);
     }
     const auto& T = S.Timings;
     if ((S.bHUD || S.Applied.Value[G::Stats]) && T.Size)
@@ -602,8 +657,8 @@ void FFarmPainter::Loading()
 {
     Photo(Full,TEXT("inspect"),.77f);
     Fade(Full,Ink(0x080F15,.24f),Ink(0x0A1017,.97f));
-    Label(116,755,TEXT("浙江    /    富阳"),23,Silver,true);
-    Label(113,830,TEXT("六米样板段"),52,White,true);
+    Label(116,755,S.Selected[0] == 2 ? TEXT("浙江    /    建德") : TEXT("浙江    /    富阳"),23,Silver,true);
+    Label(113,830,S.SceneName(),52,White,true);
     Label(116,910,TEXT("正在准备场景与光照，首次加载可能需要一至两分钟"),23);
     Label(1802,910,S.CameraName(S.Camera),23,White,true,1);
     Box({116,967,1688,4},Hair);
@@ -684,6 +739,7 @@ void FFarmPainter::Inspect()
     Spec(738,TEXT("云台相机"),TEXT("1920 × 1080"));
     Spec(808,TEXT("机体配置"),Model == TEXT("04") ? TEXT("双云台    /    无外露天线") :
          Model == TEXT("03") ? TEXT("单云台    /    外露双天线") : TEXT("单云台    /    独立数传"));
+    Button({523,878,270,57},TEXT("传感器与载荷"),A::Rig);
     Button({1282,865,206,66},TEXT("返回机库"),A::Back);
     Button({1500,865,282,66},TEXT("选择仿真模式"),A::Tab,int32(P::Modes),true);
 }

@@ -23,6 +23,7 @@ struct FFarmSettings
     int32 Value[Count];
     static const FFarmChoice& Field(int32 Id);
     FFarmSettings();
+    void SelectPreset(int32 Level);
     void Change(int32 Id, int32 Direction);
     bool Read(const FString& Path);
     bool Write(const FString& Path) const;

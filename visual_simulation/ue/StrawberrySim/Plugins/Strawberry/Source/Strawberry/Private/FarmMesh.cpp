@@ -94,7 +94,14 @@ UStaticMesh* BuildFarmMesh(const TArray<const FProcMeshSection*>& Levels, UMater
         Sources.Add(&Data[I]);
     }
     if (!Mesh->BuildFromMeshDescriptions(Sources, Params)) return nullptr;
-    if (Levels.Num() == 3 || Levels.Num() == 2)
+    if (Levels.Num() == 4)
+    {
+        auto* DataLod = Mesh->GetRenderData();
+        DataLod->ScreenSize[1].Default = .62f;
+        DataLod->ScreenSize[2].Default = .22f;
+        DataLod->ScreenSize[3].Default = .085f;
+    }
+    else if (Levels.Num() == 3 || Levels.Num() == 2)
     {
         // UE compares projected patch diameter with image height. Derive the cutoff
         // from a 32 mm fruit, independent of extra rear shoots widening the patch.

@@ -27,7 +27,7 @@ void SFarmMenu::Construct(const FArguments&, FFarmExplore* Session)
                                           EFontHinting::Default, EFontLoadingPolicy::LazyLoad);
     Fonts->DefaultTypeface.AppendFont(TEXT("Bold"), Root / TEXT("Bold.otf"),
                                       EFontHinting::Default, EFontLoadingPolicy::LazyLoad);
-    for (const TCHAR* Name : {TEXT("inspect"), TEXT("aisle"), TEXT("truss"), TEXT("craft"), TEXT("row"), TEXT("reverse"),
+    for (const TCHAR* Name : {TEXT("inspect"), TEXT("aisle"), TEXT("truss"), TEXT("craft"), TEXT("row"), TEXT("fuyang"), TEXT("jiande"), TEXT("reverse"),
                               TEXT("quad01"), TEXT("quad03"), TEXT("quad04"), TEXT("flight03"), TEXT("flight04")})
     {
         if (UTexture2D* Photo = FImageUtils::ImportFileAsTexture2D(Root / (FString(Name) + TEXT(".jpg"))))

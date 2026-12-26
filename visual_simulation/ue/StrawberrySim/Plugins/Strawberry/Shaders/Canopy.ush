@@ -1,5 +1,14 @@
 // Mirror only after evaluating the original ENU lever and twist.
 int key = int(round(First + Joint.x));
+// Positive bases identify a placed cluster. Each entry addresses a solved
+// organ in its own aisle. The sign encodes the half-turn of the rack face.
+if (Cluster != 0)
+{
+    int entry = int(round(abs(Cluster) - 1 + Joint.x));
+    key = int(round(Indices.Load(int3(entry & 255, entry >> 8, 0)).r));
+    if (key < 0) return 0;
+}
 float4 motion = StateTex.Load(int3(key & 255, key >> 8, 0));
 float3 torsion = float3(Lever, Kind.x);
+if (Cluster < 0) torsion.xy *= -1;
 return Joint.y * (motion.xyz + torsion * motion.w) * float3(100, -100, 100);

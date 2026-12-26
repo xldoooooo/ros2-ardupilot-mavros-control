@@ -2,6 +2,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "Async/Future.h"
 #include "FarmSettings.h"
 #include "FarmTurntable.h"
 #include "InputCoreTypes.h"
@@ -10,6 +11,12 @@ class AFarmMode;
 class APlayerController;
 class SFarmMenu;
 class FFarmTour;
+class SFarmMapEditor;
+class SFarmRigEditor;
+class FFarmRigPreview;
+class FFarmSite;
+class FFarmRecording;
+class FReceiver;
 
 enum class EFarmPage
 {
@@ -21,7 +28,7 @@ enum class EFarmAction
 {
     Tab, Card, Start, Continue, Camera, Pause, Replay, Lights, Home, Back, Quit,
     Category, Setting, Apply, Defaults, Circuit, ResetLights, LightAll,
-    Inspect, AutoSpin, ResetSpin, Keep, Info, Spin
+    Inspect, AutoSpin, ResetSpin, Keep, Info, Spin, Map, Rig, Bank, BankPage
 };
 
 struct FFarmCard
@@ -67,6 +74,17 @@ public:
     const FFarmCard& Info() const;
     const FFarmCard& Aircraft() const { return Cards(EFarmPage::Aircraft)[Selected[1]]; }
     FFarmTurntable Model;
+    TSharedPtr<FFarmSite> Site, PendingSite;
+    TFuture<TSharedPtr<FFarmRecording>> PendingIndex;
+    FString MapPath;
+    FString DataRoot() const;
+    FString SceneName() const;
+    bool CanContinue() const;
+    FString SourceStatus() const;
+    bool CanObserve() const { return Selected[0] != 0 || !MapPath.IsEmpty(); }
+    FString StreamStatus() const;
+    double Duration() const;
+    int32 LightAisle = INDEX_NONE, LightPage = 0;
 
     EFarmPage Page = EFarmPage::Home;
     EFarmCamera Camera = EFarmCamera::Free;
@@ -85,6 +103,20 @@ private:
     APlayerController* Controller = nullptr;
     TSharedPtr<SFarmMenu> Menu;
     TSharedPtr<FFarmTour> Tour;
+    TSharedPtr<SFarmMapEditor> MapEditor;
+    TSharedPtr<SFarmRigEditor> RigEditor;
+    TSharedPtr<FFarmRigPreview> Preview;
+    FString UserRoot, CheckMode, ActivePath;
+    int32 CheckStep = 0, CheckWait = 0, Photographed = INDEX_NONE;
+    bool bApplyMap = false, bEnterRig = false, bCloseRig = false;
+    bool bRigInScene = false, bShowRig = false;
+    void OpenRig(bool bInScene, bool bPreview = false);
+    void CloseRig();
+    void UpdateRig(float Dt);
+    void OpenMap();
+    void CloseMap();
+    void UpdateMap();
+    void FocusEditor(TSharedRef<SWidget> Widget);
     EFarmPage QuitFrom = EFarmPage::Home;
     EFarmPage InfoFrom = EFarmPage::Home;
     int32 InfoIndex = 0;
@@ -98,6 +130,26 @@ private:
     FRotator Look;
     void Show(EFarmPage To);
     void Start();
+    void EnterSite(TSharedPtr<FFarmSite> Next);
+    void PlaySelection();
+    void Unload();
+    TSharedPtr<class FFarmEventLog> Events;
+    void Record(const TCHAR* Name);
+    bool bMenuReady = false, bFirstView = false, bPreviewTiming = false;
+    void FinishCheck();
+    void CheckSite();
+    void CheckDensity();
+    TSharedPtr<class FFarmFilm> Film;
+    bool CheckFilm();
+    void PollObserver();
+    TSharedPtr<FReceiver> Live;
+    TFuture<TSharedPtr<FReceiver>> PendingLink;
+    double LiveStart = 0, LiveFirst = 0, LiveRetry = 0, LiveLast = 0;
+    bool bCheckedHold = false;
+    int32 LiveConnections = 0, LiveFrames = 0, LiveEvents = 0;
+    bool bLinked = false;
+    FString LiveLog;
+    TSet<TWeakObjectPtr<UActorComponent>> PersistentComponents;
     bool FitAircraft();
     void Load();
     void Configure();

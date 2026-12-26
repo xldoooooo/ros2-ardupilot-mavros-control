@@ -1,0 +1,36 @@
+// Presentation-only site lighting. Open, add all diffusers, then update before drawing.
+#pragma once
+
+#include "CoreMinimal.h"
+
+class AActor;
+class FJsonObject;
+class UMaterialInstanceDynamic;
+struct FFarmMap;
+struct FFarmSiteInstance;
+
+class FFarmSiteLights
+{
+public:
+    FFarmSiteLights();
+    ~FFarmSiteLights();
+
+    bool Open(AActor& Owner, const FFarmMap& Map);
+    void Add(const FFarmSiteInstance& Instance, UMaterialInstanceDynamic* Material, const FJsonObject& Part);
+    bool Valid() const;
+    // World centimetres. Include each active preview so it receives the same lighting as the observer.
+    void Update(const FVector& Eye, TConstArrayView<FVector> Others = {});
+    void Close();
+
+    // Local circuits: south bottom to top, north bottom to top, then ceiling.
+    // Aisle -1 uses maximum heights and skips missing layers. Circuit -1 selects all.
+    int32 Count(int32 Aisle) const;
+    int32 SouthCount(int32 Aisle) const;
+    float Level(int32 Aisle, int32 Circuit) const; // Mean for a multi-circuit selection.
+    void Set(int32 Aisle, int32 Circuit, float Value);
+    void Reset();
+
+private:
+    struct FState;
+    TUniquePtr<FState> State;
+};

@@ -1,8 +1,12 @@
-// Local, replay-only interaction. The solver interface and both calibrated
-// cameras never enter this path.
+// Local playback and read-only observation share the same free camera.
 #include "FarmExplore.h"
 #include "FarmMode.h"
 #include "FarmProfile.h"
+#include "FarmSite.h"
+#include "FarmRecording.h"
+#include "Async/Async.h"
+#include "FarmRigPreview.h"
+#include "UnrealClient.h"
 #include "SFarmMenu.h"
 #include "FarmTour.h"
 #include "Camera/CameraActor.h"
@@ -34,10 +38,8 @@ const TArray<FFarmCard>& FFarmExplore::Cards(EFarmPage Collection)
 {
     static const TArray<FFarmCard> Scenes = {
         {TEXT("fuyang"), TEXT("富阳 · 六米样板段"), TEXT("双侧六层栽培架"), TEXT("aisle"), true},
-        {TEXT("fuyang-full"), TEXT("富阳全厂"), TEXT("即将开放"), TEXT("row"), false, EFarmCamera::Free,
-         TEXT("完整厂房将包含多条栽培通道和设备区。\n当前包仅包含富阳六米样板及其回放。")},
-        {TEXT("jiande"), TEXT("建德全厂"), TEXT("即将开放"), TEXT("truss"), false, EFarmCamera::Free,
-         TEXT("建德的厂房布局和巡检路线需要单独接入。\n预览使用富阳样板占位。")}
+        {TEXT("fuyang-full"), TEXT("富阳全厂"), TEXT("五廊 · 每廊 30 m"), TEXT("fuyang"), true},
+        {TEXT("jiande"), TEXT("建德全厂"), TEXT("五廊 · 每廊 40 m"), TEXT("jiande"), true}
     };
     static const TArray<FFarmCard> Aircraft = {
         {TEXT("01"), TEXT("01   原型机"), TEXT("侧置单云台   /   外置电池接头"), TEXT("quad01"), true},
@@ -45,20 +47,18 @@ const TArray<FFarmCard>& FFarmExplore::Cards(EFarmPage Collection)
         {TEXT("04"), TEXT("04   双云台巡检机"), TEXT("ODIN1   /   对称双云台"), TEXT("quad04"), true},
         {TEXT("models"), TEXT("更多机型"), TEXT("即将开放"), TEXT("reverse"), false, EFarmCamera::Free,
          TEXT("现有 01、03 和 04 共用巡检回放。\n其他机型需接入几何、旋翼枢轴和状态定义。")},
-        {TEXT("payload"), TEXT("载荷与传感器"), TEXT("即将开放"), TEXT("inspect"), false, EFarmCamera::Free,
-         TEXT("当前科研接口保留下视与云台两路相机。\n04 增加外观和云台运动，不改变图像输出。")}
+        {TEXT("payload"), TEXT("传感器与载荷"), TEXT("装配与预览"), TEXT("inspect"), false}
     };
     static const TArray<FFarmCard> Modes = {
         {TEXT("free"), TEXT("自由探索"), TEXT("独立控制观察相机"), TEXT("row"), true},
         {TEXT("stroll"), TEXT("自动巡检"), TEXT("沿巡检路线移动"), TEXT("inspect"), true, EFarmCamera::Stroll},
         {TEXT("pilot"), TEXT("手动驾驶"), TEXT("即将开放"), TEXT("craft"), false, EFarmCamera::Free,
          TEXT("此处预留仿真飞行输入与飞行状态显示。\n自由探索中的键鼠只控制观察相机。")},
-        {TEXT("sitl"), TEXT("SITL 联调"), TEXT("即将开放"), TEXT("aisle"), false, EFarmCamera::Free,
-         TEXT("预留隔离的软件在环状态流和仿真控制入口。\n当前交互程序只读取本地回放，不连接飞控。")}
+        {TEXT("observe"), TEXT("外部观察"), TEXT("只读   /   127.0.0.1"), TEXT("fuyang"), true, EFarmCamera::Stroll,
+         TEXT("请先选择全厂或已绑定的布局，再进入外部观察。\n只读取本机 18785 端口的状态，播放由控制端管理。")}
     };
     static const TArray<FFarmCard> Tools = {
-        {TEXT("editor"), TEXT("场景编辑"), TEXT("即将开放"), TEXT("aisle"), false, EFarmCamera::Free,
-         TEXT("预留栽培架、灯具及设备的布局编辑。\n当前样板的几何和器官编号固定。")},
+        {TEXT("editor"), TEXT("场景设置"), TEXT("布局与作物"), TEXT("aisle"), true},
         {TEXT("environment"), TEXT("高级环境"), TEXT("即将开放"), TEXT("truss"), false, EFarmCamera::Free,
          TEXT("预留风场和环境状态设置。\n现可在场景菜单调光，在镜头效果中调整体积雾。")},
         {TEXT("physics"), TEXT("物理设置"), TEXT("即将开放"), TEXT("row"), false, EFarmCamera::Free,
@@ -80,6 +80,7 @@ const TCHAR* FFarmExplore::CameraName(EFarmCamera View)
 
 void FFarmExplore::Open()
 {
+    Record(TEXT("app_open"));
     Controller = Farm.GetWorld()->GetFirstPlayerController();
     if (!Controller || !Farm.GetWorld()->GetGameViewport()) return Farm.Stop(false);
     // Development builds bind F1/F2 to wireframe and unlit. Only the interactive
@@ -99,23 +100,59 @@ void FFarmExplore::Open()
             [&](const FFarmCard& Entry) { return Entry.Available && Entry.Id == Requested; });
         if (Index != INDEX_NONE) Selected[1] = Index;
     }
+    UserRoot = FPaths::ConvertRelativePathToFull(FPaths::ProjectSavedDir());
     if (FParse::Param(Cmd, TEXT("ExploreCheck")) && FParse::Param(Cmd, TEXT("RenderOffscreen")) &&
         FParse::Value(Cmd, TEXT("FarmOutput="), Farm.Output))
     {
         SettingsPath = Farm.Output / TEXT("Explore.json");
-        Tour = MakeShared<FFarmTour>();
+        UserRoot = Farm.Output;
+        if (FParse::Param(Cmd, TEXT("MapCheck"))) CheckMode = TEXT("map");
+        else if (FParse::Param(Cmd, TEXT("RigCheck"))) CheckMode = TEXT("rig");
+        else if (FParse::Param(Cmd, TEXT("SiteCheck"))) CheckMode = TEXT("site");
+        else if (FParse::Param(Cmd, TEXT("ObserveCheck"))) CheckMode = TEXT("observe");
+        else Tour = MakeShared<FFarmTour>();
     }
     const bool ReadOK = FParse::Param(Cmd, TEXT("ExploreDefaults")) || Applied.Read(SettingsPath);
+    if (FParse::Param(Cmd, TEXT("SiteMaximum"))) Applied.SelectPreset(4);
     if (!Tour && !FParse::Param(Cmd, TEXT("RenderOffscreen"))) Applied.ApplyDisplay();
     Menu = SNew(SFarmMenu, this);
     Farm.GetWorld()->GetGameViewport()->AddViewportWidgetContent(Menu.ToSharedRef(), 20);
     Show(EFarmPage::Home);
+    if (CheckMode == TEXT("map")) OpenMap();
+    FString SceneFile;
+    if (FParse::Value(Cmd, TEXT("LayoutFile="), SceneFile))
+    {
+        MapPath = FPaths::ConvertRelativePathToFull(SceneFile);
+        bApplyMap = true;
+    }
+    const bool External = CheckMode == TEXT("observe") || FParse::Param(Cmd, TEXT("Observe"));
+    if (CheckMode == TEXT("site") || External)
+    {
+        FString Name;
+        FParse::Value(Cmd, TEXT("Site="), Name);
+        Selected[0] = Name == TEXT("jiande") ? 2 : 1;
+        if (!External && FParse::Param(Cmd,TEXT("DensityLegacy"))) Selected[0] = 0;
+        Selected[2] = External ? 3 : 1;
+        Start();
+    }
+    if (CheckMode == TEXT("rig"))
+    {
+        if (Requested.IsEmpty()) Selected[1] = 2;
+        bShowRig = true;
+        Start();
+    }
     if (!ReadOK) Notice(TEXT("部分设置无法读取，已使用默认值"));
 }
 
 void FFarmExplore::Close()
 {
+    Record(TEXT("close"));
+    if (PendingIndex.IsValid()) PendingIndex.Wait();
+    Live.Reset();
+    CloseRig();
+    CloseMap();
     Model.Close();
+    if (Site) Site->Close();
     if (Menu)
     {
         Menu->Detach();
@@ -132,7 +169,12 @@ void FFarmExplore::Show(EFarmPage To)
 {
     if (To != EFarmPage::Inspect && To != EFarmPage::Quit && Model.Image()) Model.Close();
     if (To != EFarmPage::World) MessageTime = 0;
+    if (To == EFarmPage::World && Page != EFarmPage::Loading && Page != To) Record(TEXT("resume"));
     Page = To;
+    if (Page == EFarmPage::Home) Record(TEXT("home"));
+    if (Page == EFarmPage::Lights) Record(TEXT("lights"));
+    if (Page == EFarmPage::Pause) Record(TEXT("pause_menu"));
+    if (Page == EFarmPage::Inspect) Record(TEXT("hangar"));
     SincePage = 0;
     Velocity = FVector::ZeroVector;
     Menu->Refresh();
@@ -177,7 +219,7 @@ void FFarmExplore::Back()
     if (Page == EFarmPage::Quit) return Show(QuitFrom);
     if (Page == EFarmPage::Home)
     {
-        if (bLoaded) return Act(EFarmAction::Continue);
+        if (CanContinue()) return Act(EFarmAction::Continue);
         QuitFrom = Page;
         return Show(EFarmPage::Quit);
     }
@@ -192,8 +234,11 @@ void FFarmExplore::Act(EFarmAction Action, int32 Index, int32 Direction)
     using P = EFarmPage;
     switch (Action)
     {
+    case A::Map: return OpenMap();
+    case A::Rig: return OpenRig(bPlaying && bLoaded);
     case A::Info:
-        if (!Cards(Page).IsValidIndex(Index) || Cards(Page)[Index].Available) return;
+        if (!Cards(Page).IsValidIndex(Index) ||
+            (Cards(Page)[Index].Available && !(Page == P::Modes && Index == 3 && !CanObserve()))) return;
         InfoFrom = Page;
         InfoIndex = Index;
         return Show(P::Details);
@@ -224,13 +269,19 @@ void FFarmExplore::Act(EFarmAction Action, int32 Index, int32 Direction)
         const auto& Choices = Cards(Page);
         if (Slot < 0 || Slot >= 3 || !Choices.IsValidIndex(Index) || !Choices[Index].Available) return;
         Selected[Slot] = Index;
+        if (Slot == 0)
+        {
+            MapPath.Reset();
+            bApplyMap = false;
+            if (!CanObserve() && Selected[2] == 3) Selected[2] = 0;
+        }
         if (Page == P::Modes) return Start();
         if (Page == P::Aircraft) return Act(A::Inspect);
         return Show(P::Modes);
     }
     case A::Start: return Start();
     case A::Continue:
-        if (!bLoaded) return;
+        if (!CanContinue()) return Start();
         if (!bPlaying)
         {
             if (Farm.AirframeId != Aircraft().Id)
@@ -246,12 +297,14 @@ void FFarmExplore::Act(EFarmAction Action, int32 Index, int32 Direction)
         SetCamera(EFarmCamera(Index));
         return Show(P::World);
     case A::Pause:
+        if (Site && Site->bExternal) return Notice(TEXT("仅观察，播放由控制端操作"));
         if (bEnded) Restart();
         else bPaused = !bPaused;
         Notice(bPaused ? TEXT("仿真已暂停") : TEXT("正在播放"));
         if (Page != P::World) Show(P::World);
         return;
     case A::Replay:
+        if (Site && Site->bExternal) return Notice(TEXT("仅观察，播放由控制端操作"));
         Restart();
         Notice(TEXT("已从起点重新播放"));
         return Show(P::World);
@@ -261,6 +314,7 @@ void FFarmExplore::Act(EFarmAction Action, int32 Index, int32 Direction)
         return Show(P::Home);
     case A::Back: return Back();
     case A::Quit:
+        Record(TEXT("quit"));
         FPlatformMisc::RequestExit(false);
         return;
     case A::Category:
@@ -284,13 +338,26 @@ void FFarmExplore::Act(EFarmAction Action, int32 Index, int32 Direction)
     case A::Defaults:
         Draft = FFarmSettings();
         return Notice(TEXT("已重置，应用后生效"));
+    case A::Bank:
+        if (Site && (Index == INDEX_NONE || Site->Map.Aisles.IsValidIndex(Index)))
+        {
+            LightAisle = Index;
+            LightPage = 0;
+            Menu->Refresh();
+        }
+        return;
+    case A::BankPage:
+        if (Site) { LightPage = FMath::Max(0, Index); Menu->Refresh(); }
+        return;
     case A::Circuit:
         return SetLevel(Index, Level(Index) + Direction * .05f);
     case A::LightAll:
-        Farm.Lighting.Set(TEXT("All"), Index);
+        if (Site) Site->Lights.Set(LightAisle, INDEX_NONE, Index);
+        else Farm.Lighting.Set(TEXT("All"), Index);
         break;
     case A::ResetLights:
-        for (int32 I = 0; I < InitialLight.Num(); ++I)
+        if (Site) Site->Lights.Reset();
+        else for (int32 I = 0; I < InitialLight.Num(); ++I)
             Farm.Lighting.Set(FFarmLighting::Name(I), InitialLight[I]);
         break;
     }
@@ -299,10 +366,11 @@ void FFarmExplore::Act(EFarmAction Action, int32 Index, int32 Direction)
 
 void FFarmExplore::SetLevel(int32 Index, float Value)
 {
-    if (Index < 0 || Index > FFarmLighting::Roof) return;
+    if (Index < 0 || Index >= (Site ? Site->Lights.Count(LightAisle) : FFarmLighting::Roof+1)) return;
     Value = FMath::Clamp(Value, 0.f, 1.f);
     if (FMath::IsNearlyEqual(Level(Index), Value)) return;
-    Farm.Lighting.Set(FFarmLighting::Name(Index), Value);
+    if (Site) Site->Lights.Set(LightAisle, Index, Value);
+    else Farm.Lighting.Set(FFarmLighting::Name(Index), Value);
     Farm.ResetViewHistory();
 }
 
@@ -342,6 +410,72 @@ bool FFarmExplore::FitAircraft()
 
 void FFarmExplore::Start()
 {
+    Record(TEXT("start"));
+    bFirstView = false;
+    FString Path = MapPath;
+    if (Path.IsEmpty() && Selected[0])
+        Path = DataRoot() / TEXT("layouts") / (Selected[0] == 2 ? TEXT("jiande.json") : TEXT("fuyang.json"));
+    const bool External = Selected[2] == 3;
+    if (External && Path.IsEmpty()) return Notice(TEXT("请先选择全厂或已绑定的布局"));
+    if (!bLoaded || ActivePath != Path || bApplyMap || (Site && External != Site->bExternal))
+    {
+        TSharedPtr<FFarmSite> Next;
+        if (!Path.IsEmpty())
+        {
+            Next = MakeShared<FFarmSite>();
+            FString Error;
+            if (!Next->Prepare(DataRoot(), Path, Error))
+            {
+                UE_LOG(LogFarm, Error, TEXT("Site selection failed: %s"), *Error);
+                if (!CheckMode.IsEmpty()) return Farm.Stop(false);
+                Show(EFarmPage::Scenes);
+                return Notice(Error);
+            }
+            if (External)
+            {
+                if (!Next->Scene)
+                {
+                    if (!CheckMode.IsEmpty()) return Farm.Stop(false);
+                    Show(EFarmPage::Scenes);
+                    return Notice(TEXT("当前布局缺少配套器官表，请导入相同版本的场地数据"));
+                }
+                Next->bExternal = Next->bRecorded = true;
+                Next->Status = TEXT("只读 · 等待首帧");
+                bHUD = true;
+            }
+            else if (Next->bRecorded)
+            {
+                // Keep the last world intact until every volume's index is valid.
+                Record(TEXT("index_begin"));
+                PendingIndex = Async(EAsyncExecution::ThreadPool,
+                    [Field=Next->Field, Name=Next->Map.Farm, Layout=Next->Map.LayoutId,
+                     Version=Next->Map.Revision, Hash=Next->Scene->GetStringField(TEXT("layout_hash")),
+                     Organs=Next->Scene->GetIntegerField(TEXT("organ_count"))]()
+                    {
+                        return FFarmRecording::Open(Field, Name, Layout, Version, Hash, Organs);
+                    });
+                PendingSite = MoveTemp(Next);
+                return Show(EFarmPage::Loading);
+            }
+        }
+        return EnterSite(MoveTemp(Next));
+    }
+    PlaySelection();
+}
+
+void FFarmExplore::EnterSite(TSharedPtr<FFarmSite> Next)
+{
+    if (bLoaded) Unload();
+    ActivePath = Next ? Next->Path : FString();
+    if (Next) Selected[0] = Next->Map.Farm == TEXT("jiande") ? 2 : 1;
+    Site = MoveTemp(Next);
+    bApplyMap = false;
+    SelectFarmSite(Site ? Site->Map.Farm : FString());
+    PlaySelection();
+}
+
+void FFarmExplore::PlaySelection()
+{
     if (bLoaded && !FitAircraft()) return;
     bPlaying = true;
     Camera = Cards(EFarmPage::Modes)[Selected[2]].Camera;
@@ -357,17 +491,39 @@ void FFarmExplore::Start()
     Restart();
     SetCamera(Camera);
     Show(EFarmPage::World);
+    Record(TEXT("control_ready"));
 }
 
 void FFarmExplore::Load()
 {
+    if (PendingSite)
+    {
+        if (!PendingIndex.IsReady()) return;
+        Record(TEXT("index_end"));
+        PendingSite->Recording = PendingIndex.Get();
+        if (!PendingSite->Recording)
+        {
+            UE_LOG(LogFarm, Error, TEXT("Inconsistent replay at %s"), *PendingSite->Field);
+            PendingSite.Reset();
+            if (!CheckMode.IsEmpty()) return Farm.Stop(false);
+            Show(EFarmPage::Scenes);
+            return Notice(TEXT("回放分卷不完整或版本不一致，请检查场景数据"));
+        }
+        return EnterSite(MoveTemp(PendingSite));
+    }
     if (LoadDelay > 0)
     {
         if (--LoadDelay > 0) return;
+        TInlineComponentArray<UActorComponent*> Originals(&Farm);
+        for (auto* Part : Originals) PersistentComponents.Add(Part);
+        Record(TEXT("import_begin"));
         Farm.InitializeScene();
+        Record(TEXT("import_end"));
         if (Farm.bFinished) return;
-        for (int32 I = 0; I <= FFarmLighting::Roof; ++I) InitialLight.Add(Level(I));
+        if (!Site) for (int32 I = 0; I <= FFarmLighting::Roof; ++I) InitialLight.Add(Level(I));
         bLoaded = true;
+        if (Site && FParse::Param(FCommandLine::Get(), TEXT("SiteFullLights")))
+            Site->Lights.Set(INDEX_NONE, INDEX_NONE, 1.f);
         Configure();
         // A partial data copy can still use the 01 embedded in the room.
         // Complete the normal camera and warmup sequence before showing it.
@@ -378,12 +534,15 @@ void FFarmExplore::Load()
         Farm.GetWorld()->GetGameViewport()->bDisableWorldRendering = false;
     }
     Observe(0);
+    if (!bFirstView) { bFirstView = true; Record(TEXT("first_view")); }
     if (Farm.Warmup > 0)
     {
         Farm.WarmupStep();
         return;
     }
+    Record(TEXT("warmup_end"));
     Show(EFarmPage::World);
+    Record(TEXT("control_ready"));
     Notice(bFallback ? TEXT("机体文件不可用，已恢复 01。可返回机库重新选择。") :
                        TEXT("Esc  打开菜单        F1  状态信息        F2  切换镜头"));
 }
@@ -393,40 +552,104 @@ void FFarmExplore::Configure()
     Applied.ApplyRendering();
     // Only the plant components are affected. 0 restores distance-driven LOD.
     static constexpr int32 Lod[] = {2, 0, 1};
+    if (Site) Site->Configure(Lod[Applied.Value[FFarmSettings::Plants]]);
     for (auto& Patch : Farm.WindPatches)
         Patch.Mesh->SetForcedLodModel(Lod[Applied.Value[FFarmSettings::Plants]]);
     Farm.ResetViewHistory();
 }
 
-float FFarmExplore::Level(int32 Index) const { return Farm.Lighting.Level(Index); }
+float FFarmExplore::Level(int32 Index) const
+{
+    return Site ? Site->Lights.Level(LightAisle, Index) : Farm.Lighting.Level(Index);
+}
 float FFarmExplore::Progress() const
 {
+    if (Site && Site->bExternal) return 0;
+    if (Site && !Site->bRecorded) return Site->Time / Site->Walk.Duration();
     return Farm.Replay.Num() > 1 ? float(Farm.Step) / (Farm.Replay.Num() - 1) : 0;
 }
-int32 FFarmExplore::SourceIndex() const { return bLoaded ? Farm.Step : INDEX_NONE; }
-double FFarmExplore::SourceTime() const { return bLoaded ? Farm.Replay[Farm.Step].Time : 0; }
+int32 FFarmExplore::SourceIndex() const { return bLoaded ? Farm.Replay[Farm.Step].Index : INDEX_NONE; }
+double FFarmExplore::SourceTime() const
+{
+    if (Site && !Site->bRecorded) return Site->Time;
+    return bLoaded ? Farm.Replay[Farm.Step].Time : 0;
+}
+
+double FFarmExplore::Duration() const
+{
+    if (Site && Site->bExternal) return 0;
+    return Site && !Site->bRecorded ? Site->Walk.Duration() : bLoaded ? Farm.Replay.Last().Time : 0;
+}
+
+bool FFarmExplore::CanContinue() const
+{
+    if (!bLoaded || bApplyMap || (Site && Site->bExternal != (Selected[2] == 3))) return false;
+    if (!MapPath.IsEmpty()) return MapPath == ActivePath;
+    return Site ? Selected[0] == (Site->Map.Farm == TEXT("jiande") ? 2 : 1) &&
+                  FPaths::GetBaseFilename(ActivePath) == Site->Map.Farm : !Selected[0];
+}
+
+FString FFarmExplore::SceneName() const
+{
+    if (!MapPath.IsEmpty()) return FPaths::GetBaseFilename(MapPath).Left(26);
+    return Cards(EFarmPage::Scenes)[Selected[0]].Label;
+}
+
+FString FFarmExplore::SourceStatus() const
+{
+    if (!Site || !bPlaying) return SceneName();
+    if (Site->bExternal) return StreamStatus();
+    const FString FarmName = Site->Map.Farm == TEXT("jiande") ? TEXT("建德") : TEXT("富阳");
+    return FarmName + TEXT("    /    ") + Site->Status + TEXT("    ") + Site->Aisle;
+}
 
 void FFarmExplore::ApplyPose()
 {
     const auto& Frame = Farm.Replay[Farm.Step];
-    if (!Farm.Apply(Frame, MakeArrayView(Farm.Sparse).Slice(Frame.Offset, Frame.Count * 20)))
-        Farm.Stop(false);
+    TConstArrayView<uint8> Values;
+    if (Site && Site->Recording)
+    {
+        if (!Site->Recording->Payload(Frame, Values)) return Farm.Stop(false);
+    }
+    else Values = MakeArrayView(Farm.Sparse).Slice(Frame.Offset, Frame.Count * 20);
+    if (!Farm.Apply(Frame, Values)) return Farm.Stop(false);
     bHoldVelocity = true;
 }
 
 void FFarmExplore::Restart()
 {
+    if (Site && Site->bExternal)
+    {
+        if (!LiveFrames)
+        {
+            for (auto& Part : Farm.Body) Part.Value->SetHiddenInGame(true);
+            bPaused = true;
+        }
+        return;
+    }
     Farm.Step = 0;
     Farm.LastIndex = INDEX_NONE;
     for (auto& Patch : Farm.WindPatches) Patch.ActiveThrough = INDEX_NONE;
     Budget = Angle = 0;
-    bPaused = bEnded = Farm.Replay.Num() <= 1;
+    if (Site) Site->Time = 0;
+    bPaused = bEnded = !Site && Farm.Replay.Num() <= 1;
     ApplyPose();
 }
 
 // Advance at most one source state per render. Never accumulate menu or pause time.
 void FFarmExplore::Advance(float Dt)
 {
+    if (Site && Site->bExternal) return;
+    if (Site && !Site->bRecorded)
+    {
+        if (!bPaused && !bEnded)
+        {
+            Site->Time = FMath::Min(Site->Time + Dt, Site->Walk.Duration());
+            bPaused = bEnded = Site->Time >= Site->Walk.Duration();
+        }
+        if (bHoldVelocity) { Farm.SettleMotion(); bHoldVelocity = false; }
+        return;
+    }
     if (!bPaused && !bEnded)
     {
         const int32 Next = Farm.Step + 1;
@@ -455,13 +678,14 @@ void FFarmExplore::Advance(float Dt)
 void FFarmExplore::SetCamera(EFarmCamera Next)
 {
     Camera = Next;
+    Record(TEXT("camera"));
     if (Camera == EFarmCamera::Free)
     {
         Farm.View = TEXT("free");
         if (Page == EFarmPage::Loading || !bPlaying || Page == EFarmPage::Home || Page == EFarmPage::Modes)
         {
-            Eye = FVector(432, 5, 163);
-            Look = FRotator(-3, -3, 0);
+            Eye = Site ? Site->Walk.Tour(0).Eye : FVector(432, 5, 163);
+            Look = Site ? Site->Walk.Tour(0).Look : FRotator(-3, -3, 0);
         }
         else
         {
@@ -491,10 +715,11 @@ void FFarmExplore::Move(float Dt, const FVector& Axis, const FVector2D& Mouse, b
     // Integrate the velocity filter exactly so stopping distance is independent of FPS.
     constexpr double Response = 16; // per second
     const double Weight = 1. - FMath::Exp(-Response * Dt);
-    Eye += Goal * Dt + (Velocity - Goal) * (Weight / Response);
+    const FVector Dest = Eye + Goal * Dt + (Velocity - Goal) * (Weight / Response);
+    Eye = Site ? Site->Walk.Move(Eye, Dest) : Dest;
     Velocity += (Goal - Velocity) * Weight;
     // Limit travel to the short bay without adding collisions to research meshes.
-    Eye = Eye.BoundToBox(FVector(385, -106, 8), FVector(1015, 106, 320));
+    if (!Site) Eye = Eye.BoundToBox(FVector(385, -106, 8), FVector(1015, 106, 320));
 }
 
 void FFarmExplore::Observe(float Dt)
@@ -504,6 +729,15 @@ void FFarmExplore::Observe(float Dt)
     {
         Farm.Observer->SetActorLocationAndRotation(Eye, Look);
         CameraComponent->SetFieldOfView(78);
+    }
+    else if (Site)
+    {
+        const auto Shot = Camera == EFarmCamera::Stroll && !Site->bRecorded
+            ? Site->Walk.Tour(Site->Time)
+            : Site->Walk.Track(Farm.Replay, Farm.Step, Camera, Site->bRecorded ? -1 : Site->Time);
+        Farm.Observer->SetActorLocationAndRotation(Shot.Eye, Shot.Look);
+        CameraComponent->SetFieldOfView(Shot.Fov);
+        CameraComponent->PostProcessSettings.DepthOfFieldFocalDistance = Shot.Focus;
     }
     else if (Camera == EFarmCamera::Orbit)
     {
@@ -516,6 +750,12 @@ void FFarmExplore::Observe(float Dt)
         CameraComponent->PostProcessSettings.DepthOfFieldFocalDistance = Offset.Size();
     }
     else Farm.PositionObserver(Farm.Replay[Farm.Step]);
+    if (Site)
+    {
+        TConstArrayView<FVector> Cameras;
+        if (Preview) Cameras = Preview->Eyes();
+        Site->Update(Farm, Farm.Observer->GetActorLocation(), Cameras);
+    }
 }
 
 void FFarmExplore::Key(FKey Button)
@@ -541,14 +781,35 @@ void FFarmExplore::Update(float Delta)
 {
     const float Dt = FMath::Clamp(Delta, 0.f, .1f);
     SincePage += Dt;
+    if (Events && !bMenuReady && Page == EFarmPage::Home && Menu &&
+        Menu->GetCachedGeometry().GetLocalSize().X > 0)
+    {
+        bMenuReady = true;
+        Record(TEXT("menu_ready"));
+    }
     MessageTime -= Dt;
     if (Page == EFarmPage::World && SincePage > Dt && (bHUD || Applied.Value[FFarmSettings::Stats]))
         Timings.Sample(Delta);
+    if (Site && Site->bExternal && bLoaded && Page != EFarmPage::Loading)
+    {
+        PollObserver();
+        if (Farm.bFinished) return;
+    }
+    if (RigEditor) return UpdateRig(Dt);
+    if (MapEditor) return UpdateMap();
+    if (bShowRig && Page == EFarmPage::World)
+    {
+        bShowRig = false;
+        OpenRig(true, CheckMode != TEXT("rig"));
+        if (!RigEditor && CheckMode == TEXT("rig")) Farm.Stop(false);
+        return;
+    }
     if (Tour) Tour->Tick(*this);
     if (Farm.bFinished) return;
     if (Page == EFarmPage::KeepDisplay && !ConfirmSeconds()) return RevertDisplay();
     if (Page == EFarmPage::Inspect) return Model.Update(Dt);
     if (Page == EFarmPage::Loading) return Load();
+    if (CheckMode == TEXT("site")) return CheckSite();
     if (Page != EFarmPage::World)
     {
         if (bLoaded && bHoldVelocity)
@@ -577,4 +838,5 @@ void FFarmExplore::Update(float Delta)
         Move(Dt, Axis, FVector2D(X, Y), Down(EKeys::LeftShift) || Down(EKeys::RightShift));
     }
     Observe(Dt);
+    if (Events) Record(TEXT("frame"));
 }

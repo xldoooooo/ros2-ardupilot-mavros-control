@@ -7,10 +7,12 @@ public class Strawberry : ModuleRules
     {
         PCHUsage = PCHUsageMode.UseExplicitOrSharedPCHs;
         PublicDependencyModuleNames.AddRange(new[] { "Core", "CoreUObject", "Engine" });
+        if (Target.Platform == UnrealTargetPlatform.Win64)
+            PublicSystemLibraries.Add("dxgi.lib");
         PrivateDependencyModuleNames.AddRange(new[] {
             "ProceduralMeshComponent", "Json", "ImageWrapper", "ImageCore", "Sockets",
             "Networking", "RenderCore", "RHI", "MeshDescription", "StaticMeshDescription",
-            "Slate", "SlateCore", "InputCore"
+            "Slate", "SlateCore", "InputCore", "ApplicationCore", "OpenSSL"
         });
     }
 }

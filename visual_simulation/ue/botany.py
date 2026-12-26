@@ -56,36 +56,12 @@ def _blade_faces(vertices, indices):
     return cells.ravel()
 
 
-class _Patch:
+class PlantMesh:
     """Collect indexed surface grids and preserve the solver's per-organ layout."""
 
-    def __init__(self, vertices, lod, roots, tips, organs, poses):
+    def __init__(self, lod):
         self.lod = lod
-        self.poses = []
-        self.pose_joints = []
-        self.crowns = []
-        self.rear_stems = []
-        self.profile = iter(poses) if poses is not None else None
-        self.roots, self.tips = roots, tips
-        # Project gravity onto each petiole's bending plane. Use the physical
-        # travel limit from dynamics._organs only to size a clearance envelope.
-        self.axes = _unit(tips - roots)
-        reach = np.minimum(0.42 * np.linalg.norm(tips - roots, axis=1), 0.073)
-        travel = reach * [0.80 if o[0] == "leaf" else 0.68 for o in organs]
-        self.push = (self.axes * self.axes[:, 2:] - Z) * travel[:, None]
-        self.drop = np.maximum(-self.push[:, 2], 0.77 * reach)
-        self.twist = np.array([0.65 if o[0] == "leaf" else 0.39 for o in organs])
-        self.lo = vertices[:, :3].min(axis=0)
-        self.hi = vertices[:, :3].max(axis=0)
         self.vertices, self.faces, self.offset = [], [], 0
-        skins = vertices[vertices[:, 13] == 4]
-        self.fruit = []
-        self.trusses = []
-        for j in np.unique(skins[:, 8]):
-            p = skins[skins[:, 8] == j, :3]
-            center, top = p[:, :2].mean(axis=0), p[:, 2].max()
-            self.fruit.append((center, top, np.ptp(p[:, :2], axis=0).max() / 2))
-            self.trusses.append((roots[int(j)], center, top))
 
     def add(self, vertices, indices):
         self.vertices.append(vertices)
@@ -122,6 +98,48 @@ class _Patch:
             indices = _blade_faces(block.reshape(-1, 14), indices)
         self.add(block.reshape(-1, 14), indices)
 
+    def blade(self, joint, xyz, weight, tile, u, v, thickness, *, section_axis=None):
+        """Give a blade two distinct faces and weld a strip around the entire rim.
+
+        The same local offset is applied across each cross section so narrow
+        teeth cannot cross at the tip. The edge reuses the actual vertex
+        positions and bend weights on both sides, including after a twist.
+        """
+        if not thickness:
+            self.grid(joint, xyz, weight, tile, u, v, blade=True)
+            return None
+        rows, cols = xyz.shape[:2]
+        if section_axis is None:
+            tangent = np.gradient(xyz[:, cols // 2], axis=0)
+            section_axis = _unit(np.cross(tangent, xyz[:, -1] - xyz[:, 0]))
+        axis = section_axis
+        # Thicker at the raised midrib, thinner on the outer lamina.
+        midrib = 1 - np.abs(np.linspace(-1, 1, cols))
+        taper = np.sin(np.linspace(0, pi, rows))[:, None]
+        offset = 0.5 * thickness * axis[:, None] * (1 + 0.6 * taper * midrib)[..., None]
+        self.grid(joint, xyz + offset, weight, tile, u, v, blade=True)
+        front = self.vertices[-1]
+        faces = self.faces[-1] - (self.offset - len(front))
+        back = front.copy()
+        back[:, :3] = (xyz - offset).reshape(-1, 3)
+        back[:, 3:6] *= -1
+        back[:, 13] = 13
+        self.add(back, faces.reshape(-1, 3)[:, ::-1].ravel())
+        grid = np.arange(len(front)).reshape(rows, cols)
+        edge = np.r_[grid[:-1, 0], grid[-1, :-1], grid[:0:-1, -1], grid[0, ::-1]]
+        rim = np.stack((front[edge], back[edge]), axis=1)
+        # Average the two *unit* edge normals. A short notch adjoining a long
+        # tooth would otherwise inherit a normal pointing back into the leaf.
+        segments = np.diff(rim[:, 0, :3], axis=0)
+        downward = rim[:, 1, :3] - rim[:, 0, :3]
+        outward = _unit(_unit(np.cross(downward, np.vstack((segments, segments[0])))) +
+                        _unit(np.cross(downward, np.vstack((segments[-1], segments)))))
+        rim[:, :, 3:6] = outward[:, None]
+        rim[:, :, 13] = 3
+        side = _triangles(len(edge), 2).reshape(-1, 3)[:, ::-1].ravel()
+        self.add(rim.reshape(-1, 14), side)
+        return front, faces
+
     def bind(self, roots, tips):
         """Use the exact deformation axes of Rig, independently of the render LOD."""
         vertices = np.concatenate(self.vertices)
@@ -129,6 +147,37 @@ class _Patch:
         axes = _unit(tips - roots)
         vertices[:, 10:13] = np.cross(axes[joint], vertices[:, :3] - roots[joint])
         return vertices, np.concatenate(self.faces)
+
+
+class _Patch(PlantMesh):
+    """Resolve the six-metre sample's original GLB anchors and contact envelopes."""
+
+    def __init__(self, vertices, lod, roots, tips, organs, poses):
+        super().__init__(lod)
+        self.poses = []
+        self.pose_joints = []
+        self.crowns = []
+        self.rear_stems = []
+        self.profile = iter(poses) if poses is not None else None
+        self.roots, self.tips = roots, tips
+        # Project gravity onto each petiole's bending plane. Use the physical
+        # travel limit from dynamics._organs only to size a clearance envelope.
+        self.axes = _unit(tips - roots)
+        reach = np.minimum(0.42 * np.linalg.norm(tips - roots, axis=1), 0.073)
+        travel = reach * [0.80 if o[0] == "leaf" else 0.68 for o in organs]
+        self.push = (self.axes * self.axes[:, 2:] - Z) * travel[:, None]
+        self.drop = np.maximum(-self.push[:, 2], 0.77 * reach)
+        self.twist = np.array([0.65 if o[0] == "leaf" else 0.39 for o in organs])
+        self.lo = vertices[:, :3].min(axis=0)
+        self.hi = vertices[:, :3].max(axis=0)
+        skins = vertices[vertices[:, 13] == 4]
+        self.fruit = []
+        self.trusses = []
+        for j in np.unique(skins[:, 8]):
+            p = skins[skins[:, 8] == j, :3]
+            center, top = p[:, :2].mean(axis=0), p[:, 2].max()
+            self.fruit.append((center, top, np.ptp(p[:, :2], axis=0).max() / 2))
+            self.trusses.append((roots[int(j)], center, top))
 
     def orient(self, j, xyz, side, contact, f):
         """Select a rest orientation clear of nearby berries, also allowing for downwash."""
@@ -611,9 +660,9 @@ def _stem(
             _trichomes(mesh, j, rings[-6:], weights[-6:], rng, 6200)
 
 
-def _leaflet(mesh, j, a, b, tile, rng, drooping, side, contact, under=False):
+def strawberry_blade(a, b, rng, drooping, side=1, contact=0, *, patch=None, under=False):
     """Grow an obovate blade with an irregular, inward-cut serrated margin."""
-    lod = mesh.lod
+    lod = patch.lod if patch is not None else 0
     rear = side * a[1] - contact > 0.18
     delta = b - a
     length = np.linalg.norm(delta)
@@ -628,14 +677,15 @@ def _leaflet(mesh, j, a, b, tile, rng, drooping, side, contact, under=False):
         bend += 0.03
 
     # Allow more curl and a deeper cup as blades open above the runners.
-    free = np.clip((a[2] - LIP - 0.069) / 0.079, 0, 1)
+    lip = LIP if patch is not None else 0
+    free = np.clip((a[2] - lip - 0.069) / 0.079, 0, 1)
     if drooping:
         free *= 0.35 * np.clip(1.05 + delta[2] / length, 0, 1)
     if under:
         # A folded rosette behind the rack must fit the back wall and post.
         clearance = min(
-            a[0] - mesh.lo[0] - 0.028,
-            mesh.hi[0] - a[0] - 0.028,
+            a[0] - patch.lo[0] - 0.028,
+            patch.hi[0] - a[0] - 0.028,
             contact + 0.624 - side * a[1],
         )
         free *= np.clip((clearance / length - 0.50) / 0.50, 0, 1)
@@ -649,6 +699,11 @@ def _leaflet(mesh, j, a, b, tile, rng, drooping, side, contact, under=False):
     width_steps = (6, 4, 2)[lod]
     if under:
         n, width_steps = ((4 * teeth, 4), (2 * teeth, 2), (5, 2))[lod]
+    if patch is None:
+        # A full bay is seen at walking distance. Sample every dent and crest,
+        # keeping the midrib and two transverse folds instead of subpixel hairs.
+        teeth = 9 + round(shape)
+        n, width_steps = 2 * teeth, 4
     t = np.linspace(0, 1, n + 1)[:, None]
     u = np.linspace(-1, 1, width_steps + 1)[None, :]
     theta = pi * t
@@ -740,13 +795,20 @@ def _leaflet(mesh, j, a, b, tile, rng, drooping, side, contact, under=False):
     if not drooping:
         recess = (0.84 + 0.11 * shape) * f * (1 - f) ** 2 * np.exp(-3.8 * f) * span**2
         xyz -= recess[..., None] * delta
+    return xyz, row, 0.5 * (u + 1), 1 - f, shape
+
+
+def _leaflet(mesh, j, a, b, tile, rng, drooping, side, contact, under=False):
+    xyz, row, u, v, shape = strawberry_blade(
+        a, b, rng, drooping, side, contact, patch=mesh, under=under
+    )
     mesh.settle(j, xyz, side, contact, row, under)
     weight = 0.4 + 0.6 * row
-    mesh.grid(j, xyz, weight, tile, 0.5 * (u + 1), 1 - f, blade=True)
-    if lod == 0 and not rear and not under:
+    mesh.grid(j, xyz, weight, tile, u, v, blade=True)
+    if mesh.lod == 0 and side * a[1] - contact <= 0.18 and not under:
         if shape > 0.24 and (side * xyz[..., 1]).min() - contact < 0.113:
             _fringe(mesh, j, xyz, weight, 21, int((shape + 1) * 65536))
-        path = xyz[:, width_steps // 2]
+        path = xyz[:, xyz.shape[1] // 2]
         _tube(mesh, j, path[::4], 0.00050 * (1 - 0.82 * row[::4, 0]), weight[::4, 0], 4)
 
 

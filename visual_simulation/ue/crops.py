@@ -1,0 +1,800 @@
+"""Full-hall planting modules in local ENU metres, facing the negative Y aisle.
+
+The tray lip is Z=0. The same crown, flower and fruit anchors feed every
+screen size. Only the tessellation and subpixel details change with distance.
+These are presentation assets. The simulator supplies the organ states.
+"""
+
+from functools import cache
+from math import cos, floor, pi, sin, tau
+
+import numpy as np
+
+from .botany import TILES, PlantMesh, X, Y, Z, _curve, _flower, _tube, _unit, strawberry_blade
+from .fruit import berry_mesh
+
+SOIL = -0.006
+GOLDEN_ANGLE = pi * (3 - 5**0.5)
+SPACING = {"strawberry": 0.20, "lettuce": 0.25, "tomato": 0.25}
+
+
+def _ray(angle):
+    return np.array([sin(angle), -cos(angle), 0.0])
+
+
+@cache
+def _samples(size, lod, detailed_edges=True):
+    # Keep both shoulders at the farthest level. A single interior section
+    # would turn each rounded leaf into a narrow diamond.
+    full = size[0] if size[1] != 7 else (size[0] + 1) // 2
+    rows = (full, min(10, (full + 1) // 2), 5, 4)[lod]
+    cols = (size[1], 3, 3, 2)[lod]
+    r = np.rint(np.linspace(0, full - 1, rows)).astype(int)
+    # A uniform half-rate sample hits only the troughs of the saw teeth.
+    # Keep consecutive crests and notches around the widest shoulders.
+    if size[1] == 7:
+        if detailed_edges and lod == 1:
+            r = np.arange(full)
+        r = np.arange(size[0]) if detailed_edges and lod == 0 else 2 * r
+    c = np.rint(np.linspace(0, size[1] - 1, cols)).astype(int)
+    return np.ix_(r, c)
+
+
+@cache
+def _probe_edges(rows, cols):
+    """Trace the silhouette and both diagonals of each cell at every level."""
+    grid = np.arange(rows * cols).reshape(rows, cols)
+    probes = []
+    for lod in range(4):
+        p = grid[_samples(grid.shape, lod)]
+        for a, b in ((p[:-1], p[1:]), (p[:, :-1], p[:, 1:]), (p[:-1, :-1], p[1:, 1:]), (p[:-1, 1:], p[1:, :-1])):
+            probes.append(np.column_stack((a.ravel(), b.ravel())))
+    return np.unique(np.concatenate(probes), axis=0).T
+
+
+class _Trusses:
+    """Reserve the actual berries, blossoms and pedicels before placing leaves."""
+
+    def __init__(self, mesh, flowers, buds, berries):
+        from embreex.mesh_construction import TriangleMesh
+        from embreex.rtcore_scene import EmbreeScene
+
+        v = np.concatenate(mesh.vertices)
+        faces = np.concatenate(mesh.faces).reshape(-1, 3)
+        tile = np.floor(v[:, 6:8] * 8) @ [1, 8]
+        stalk = tile == TILES.index("stalk")
+        # Leave room for leaf thickness, the coarser mesh and small deformations.
+        xyz = v[:, :3] + v[:, 3:6] * np.where(stalk, 0.0032, 0.0024)[:, None]
+        self.lower, self.upper = xyz.min(axis=0), xyz.max(axis=0)
+        self.limits = [(np.asarray(f["center"]), 0.023) for f in flowers]
+        self.limits.extend((p, 0.012) for p in buds)
+        self.limits.extend((np.asarray(b["center"]), 0.020) for b in berries)
+        self.scene = EmbreeScene()
+        TriangleMesh(self.scene, np.ascontiguousarray(xyz, dtype="f4"), faces.astype("i4"))
+        self.importance = np.where(stalk[faces[:, 0]], 0.45, 8.0)
+
+    def cost(self, poses, grid):
+        a, b = _probe_edges(*grid)
+        start = np.ascontiguousarray(poses[:, a].reshape(-1, 3), dtype="f4")
+        delta = np.ascontiguousarray(poses[:, b].reshape(-1, 3) - start, dtype="f4")
+        hits = self.scene.run(start, delta, dists=np.ones(len(start), "f4"), query="INTERSECT")
+        score = np.where(hits < 0, 0.0, self.importance[hits]).reshape(len(poses), -1)
+        penalty = score.max(axis=1) + 0.045 * score.sum(axis=1)
+        if len(poses) > 4:
+            viable = np.flatnonzero(penalty < penalty.min() + 4)
+        else:
+            viable = np.arange(len(poses))
+        points = poses[viable]
+        # Also sample the broad cells of the two distant leaves. A tiny
+        # blossom can lie entirely inside a coarse triangle.
+        coarse = np.arange(np.prod(grid)).reshape(grid)[_samples(grid, 2)]
+        left = points[:, coarse[:, :-1].ravel()]
+        right = points[:, coarse[:, 1:].ravel()]
+        samples = np.concatenate((points, (left + right) * 0.5), axis=1)
+        for center, radius in self.limits:
+            # Leave the pollen dome and its approach clear even if a whole
+            # petal would fit inside an unusually wide cell.
+            r2 = np.sum((samples - center) ** 2, axis=2).min(axis=1)
+            penalty[viable] += 8.0 * np.maximum(0, 1 - r2 / radius**2)
+        return penalty
+
+
+def _fit_blade(xyz, half, depth, overhang, height, trusses):
+    """Keep a whole blade curved at the slot, upright and supply pipe."""
+    anchor = xyz[0, xyz.shape[1] // 2].copy()
+    span = xyz - anchor
+    lo = np.array([-half - 0.044, -overhang + 0.001, -0.086])
+    hi = np.array([half + 0.044, depth + 0.026, height - 0.001])
+    # Rotate the hanging blade above the lip. A linear lift by sample index
+    # would fold the very closely spaced rows at the rounded tip backwards.
+    if xyz[..., 2].min() < 0.022 and xyz[..., 1].min() < 0.082:
+        across = _unit(np.cross(Z, span[-1, xyz.shape[1] // 2]))
+        forward = np.cross(across, Z)
+        a = np.linspace(0, 1.32, 17)[:, None, None]
+        s, c = np.sin(a), np.cos(a)
+        along, z = span @ forward, span[..., 2]
+        turn = (along * (c - 1) - z * s)[..., None] * forward + (along * s + z * (c - 1))[..., None] * Z
+        trial = xyz + turn
+        floor_z = 0.022 + 3.35 * np.minimum(0, trial[..., 1] + 0.006)
+        penalty = np.maximum(0, floor_z - trial[..., 2]).max(axis=(1, 2))
+        span += turn[np.argmin(penalty + a.ravel() * 0.001)]
+    # A shoot on the seam can open sideways behind a post. Try the cheapest
+    # turn first. Only test additional pitch angles on intersecting blades.
+    paths, cost, scales = _turns(span, anchor, half, lo, hi, np.zeros(1))
+    pick = cost.argmin()
+    best = paths[pick]
+    if (trusses and (best.min(axis=0) < trusses.upper).all() and
+            (best.max(axis=0) > trusses.lower).all() and trusses.cost(best[None], xyz.shape[:2])[0]):
+        elevations = np.array([0, -.12, .12, -.25, .25, -.40, .40, -.65, .65, -.93, .93])
+        low = best[:, 2].min()
+        paths, cost, scales = _turns(span, anchor, half, lo, hi, elevations)
+        if low < 0:
+            # Keep a hanging trifoliate over the lip whenever a clear pose
+            # exists there, instead of lifting all lower blades into a row.
+            cost += 0.52 * np.clip((paths[:, :, 2].min(axis=1) - low) / 0.045, 0, 1)
+        pick = (cost + trusses.cost(paths, xyz.shape[:2])).argmin()
+        best = paths[pick]
+    return best.reshape(xyz.shape), scales[pick]
+
+
+def _turns(span, anchor, half, lo, hi, elevations):
+    """Bound rotations of the blade as a whole, leaving its petiolule attached."""
+    angles = np.array([0, -.25, .25, -.55, .55, -.86, .86, -1.22, 1.22, -1.65, 1.65, -2.1, 2.1])
+    s, c = np.sin(angles), np.cos(angles)
+    turns = np.tile(np.eye(3), (len(angles), 1, 1))
+    turns[:, 0, 0], turns[:, 0, 1], turns[:, 1, 0], turns[:, 1, 1] = c, s, -s, c
+    tangent = span[-1, span.shape[1] // 2]
+    direction = _unit(tangent * [1, 1, 0])
+    a = elevations[:, None]
+    s, c = np.sin(a), np.cos(a)
+    points = span.reshape(-1, 3)
+    along, z = points @ direction, points[:, 2]
+    rise = (along * (c - 1) - z * s)[..., None] * direction + (along * s + z * (c - 1))[..., None] * Z
+    paths = ((points + rise)[:, None] @ turns).reshape(-1, len(points), 3)
+    upper = (hi - anchor) / np.maximum(1e-9, paths.max(axis=1))
+    lower = (anchor - lo) / np.maximum(1e-9, -paths.min(axis=1))
+    limit = np.minimum(1.0, np.minimum(upper, lower))
+    gap = 0.067 if half < 0.19 else 0.041
+    front = 0.092 if half < 0.19 else 0.078
+    near = paths[:, :, 1] * limit[:, 1:2] + anchor[1] < front
+    if near.any():
+        x = np.where(near, paths[:, :, 0], 0)
+        if abs(anchor[0]) < half - gap - 0.005:
+            limit[:, 0] = np.minimum(limit[:, 0], (half - gap - anchor[0]) / np.maximum(1e-9, x.max(axis=1)))
+            limit[:, 0] = np.minimum(limit[:, 0], (half - gap + anchor[0]) / np.maximum(1e-9, -x.min(axis=1)))
+        else:
+            limit[:, 1] = np.minimum(limit[:, 1], (anchor[1] - front) / np.maximum(1e-9, -paths[:, :, 1].min(axis=1)))
+    if anchor[2] > 0.023 and paths[:, :, 2].min() + anchor[2] < 0.022:
+        # The turn around a post may bring a hanging tip back over the pipe.
+        y = paths[:, :, 1] * limit[:, 1:2] + anchor[1]
+        floor_z = 0.022 + 3.35 * np.minimum(0, y + 0.006)
+        lower = (anchor[2] - floor_z) / np.maximum(1e-9, -paths[:, :, 2])
+        limit[:, 2] = np.minimum(limit[:, 2], lower.min(axis=1))
+    distortion = (1 - limit) ** 2 / np.maximum(0.02, limit)
+    cost = (0.19 * abs(angles) + 0.32 * abs(a)).ravel() + distortion.sum(axis=1)
+    return anchor + paths * limit[:, None], cost, limit
+
+
+def _folds(xyz, row, shape, lateral, droop):
+    """Roll the two halves of a blade around its curved midrib.
+
+    The scaffold already has the bent vein and its primary twist. Half rows
+    round the crenations. Arc-length sections keep the shoulders broad while
+    changing the inclination, rather than stretching triangles vertically.
+    """
+    n = len(row) * 2 - 1
+
+    def refine(a):
+        mid = np.empty((n, 3))
+        mid[::2] = a
+        mid[1::2] = (a[:-1] + a[1:]) * 0.5
+        mid[1::2] -= (np.diff(np.gradient(a, axis=0), axis=0)) * 0.125
+        return mid
+
+    center = refine(xyz[:, 2])
+    along = _unit(center[-1] - center[0])
+    cross = refine(xyz[:, 3] - xyz[:, 1])
+    up = _unit(np.cross(along, cross))
+    right = _unit(np.cross(up, along))
+    t = np.linspace(0, 1, n)
+    f = np.interp(t, t[::2], row.ravel())
+    f = 0.31 * f + 0.69 * t
+    high = np.sin(pi * f)
+    # Parameterize cross sections on the chord so a sharp bend never
+    # sends the margin through a preceding row.
+    length = np.linalg.norm(center[-1] - center[0])
+    center += (length * f - (center - center[0]) @ along)[:, None] * along
+    turn = 0.52 * lateral + 0.36 * sin(6.8 * shape)
+    angle = turn * (0.30 + 0.70 * high) + 0.25 * np.sin(5.8 * f + 3.4 * shape)
+    s, c = np.sin(angle)[:, None], np.cos(angle)[:, None]
+    right, up = c * right + s * up, c * up - s * right
+
+    # Follow real peaks, not the inner cuts, to interpolate a full shoulder.
+    extent = 0.5 * np.linalg.norm(xyz[::2, -1] - xyz[::2, 0], axis=1)
+    width = np.interp(t, t[::4], extent) * (0.98 if droop else 1.03)
+    wave = 0.25 * tau * np.arange(n)
+    rise = 0.5 + 0.5 * np.sin(5.3 * f + 3.7 * shape)
+    opening = 0.36 + 0.30 * rise + 0.11 * cos(9.1 * shape)
+    curl = (0.65 + 0.63 * (1 - rise) + 0.24 * sin(5.6 * shape)) * (0.49 + 0.51 * high)
+    # Side veins run forward. Between neighbouring veins the tissue billows
+    # up in a rounded pad. A narrow groove terminates at each tooth.
+    # Limit the relief by vein spacing as well as width, so neighbouring
+    # pads cannot double back on a wide, strongly curved shoulder.
+    relief_scale = np.minimum(width, 13.0 * length * np.gradient(f))
+    cuts = np.array([0.0, 0.31, 0.69, 1.])
+    out = np.empty((n, 7, 3))
+    out[:, 3] = center
+    for side in (-1, 1):
+        point = center.copy()
+        phase = wave + side * 0.34 * high * np.sin(6 * t + 2 * shape)
+        groove = (0.5 + 0.5 * np.cos(phase)) ** 2.5
+        depth = (0.106 + 0.021 * np.cos(17 * f + 4 * shape + side)) * high ** 0.45
+        for j, reach in enumerate(cuts[1:], 1):
+            a = 0.5 * (reach + cuts[j - 1])
+            tilt = opening - curl * a**1.6 + side * 0.12 * np.sin(4.2 * f + shape)
+            ray = right * (side * np.cos(tilt))[:, None] + up * np.sin(tilt)[:, None]
+            r = width * (reach - cuts[j - 1])
+            point += ray * r[:, None]
+            advance = 0.035 * high * min(1., reach / 0.69) * length
+            margin = width * depth * groove * reach**4
+            fold = (0.45 - groove) * (0.074 if j < 3 else 0.052)
+            fold += (0.078 * np.sin(15 * f + 4 * shape + side)) * reach**4
+            relief = relief_scale * fold * high**0.5
+            out[:, 3 + side * j] = point + along * advance[:, None] - ray * margin[:, None] + up * relief[:, None]
+    u = np.r_[-cuts[:0:-1], cuts][None, :]
+    return out, f[:, None], 0.5 * (u + 1), 1 - f[:, None] - 0.035 * high[:, None] * np.minimum(1., np.abs(u) / 0.69)
+
+
+def _midrib(mesh, joint, xyz, weight, thickness):
+    """A narrow raised rib on the shaded face follows the blade's full bend."""
+    center = xyz.shape[1] // 2
+    spine = xyz[:, center]
+    along = np.gradient(spine, axis=0)
+    outward = _unit(np.cross(xyz[:, -1] - xyz[:, 0], along))
+    side = _unit(np.cross(outward, along))
+    t = np.linspace(0., 1., len(spine))
+    # The shoulders enter the lamina. Taper before the narrow terminal tooth.
+    width = 0.00014 + 0.00054 * (1 - t)
+    rise = thickness * (0.5 + 0.3 * np.sin(pi * t))
+    bottom = spine + outward * rise[:, None]
+    spread = side * width[:, None]
+    foot = bottom - (0.35 * thickness) * outward
+    crest = bottom + 0.63 * width[:, None] * outward
+    rib = np.stack((foot - spread, crest, foot + spread), axis=1)
+    mesh.grid(joint, rib[1:-2], weight[1:-2, center, None], "stalk", t[1:-2, None],
+              np.array([[0.28, 0.50, 0.72]]))
+
+
+class _Crop:
+    def __init__(self, length, depth, overhang, height, detailed_edges):
+        self.detailed_edges = detailed_edges
+        self.half, self.depth = length / 2, depth
+        self.overhang, self.height = overhang, height
+        self.meshes = [PlantMesh(lod) for lod in range(4)]
+        self.joints = []
+        self.plants = []
+        self.flowers = []
+        self.decorative_flowers = []
+        self.berries = []
+        self.buds = []
+        self.trusses = None
+        self.leaf_count = 0
+        self.leaf_area = 0.0
+
+    def joint(self, kind, root, tip):
+        self.joints.append({"kind": kind, "root": root.tolist(), "tip": tip.tolist()})
+        return len(self.joints) - 1
+
+    def stem(self, joint, points, radius, begin, end, *, short=False):
+        """Sweep the stem past both attachment centres at all distances."""
+        for mesh in self.meshes:
+            lod = mesh.lod
+            steps = (2, 1, 1, 1)[lod] if short else (6, 4, 2, 1)[lod]
+            t = np.linspace(0, 1, steps + 1)
+            p = _curve(*points, t[:, None])
+            weights = begin + (end - begin) * t
+            r = radius * (1 - 0.32 * t + 0.17 * t**7)
+            if lod >= 2 and (short or lod == 3):
+                # Preserve the branch connections after the cylindrical
+                # section shrinks below one screen pixel.
+                chord = _unit(p[-1] - p[0])
+                outward = _unit(np.cross(chord, Y if abs(chord[1]) < 0.9 else X))
+                strip = p[:, None] + r[:, None, None] * np.array([-outward, outward])
+                mesh.grid(joint, strip, weights[:, None], "stalk", t[:, None], np.array([0.25, 0.75]))
+            else:
+                _tube(mesh, joint, p, r, weights, (5, 4, 3)[lod])
+
+    def blade(self, joint, xyz, weight, tile, u, v, thickness):
+        """Decimate the same folded blade and preserve the sampled terminal tip."""
+        xyz, scale = _fit_blade(xyz, self.half, self.depth, self.overhang, self.height, self.trusses)
+        self.leaf_count += 1
+        size = xyz.shape[:2]
+        axis = None
+        if size[1] == 7:
+            # Extrapolate across the teeth in the original section plane.
+            # A squeezed shoot still follows that plane after fitting.
+            chord = (xyz[-1, 3] - xyz[0, 3]) / scale**2
+            across = xyz[:, -1] - xyz[:, 0]
+            axis = _unit(np.cross(chord, across))
+        u, v, weight = (np.broadcast_to(a, size) for a in (u, v, weight))
+        for mesh in self.meshes:
+            lod = mesh.lod
+            use = _samples(size, lod, self.detailed_edges)
+            points = xyz[use]
+            w, x, y = weight[use], u[use], v[use]
+            surface = mesh.blade(joint, points, w, tile, x, y, thickness if lod < 2 else 0,
+                                 section_axis=axis[use[0].ravel()] if axis is not None else None)
+            if lod == 0:
+                if self.detailed_edges:
+                    _midrib(mesh, joint, points, w, thickness)
+                front, faces = surface
+                a, b, c = front[faces.reshape(-1, 3), :3].transpose(1, 0, 2)
+                self.leaf_area += float(np.linalg.norm(np.cross(b - a, c - a), axis=1).sum() / 2)
+
+    def finish(self):
+        roots = np.float32([j["root"] for j in self.joints])
+        tips = np.float32([j["tip"] for j in self.joints])
+        levels = [mesh.bind(roots, tips) for mesh in self.meshes]
+        for f in self.flowers + self.decorative_flowers:
+            j = f["joint"]
+            axis = _unit(tips[j] - roots[j])
+            f["lever"] = np.cross(axis, np.asarray(f["center"]) - roots[j]).tolist()
+        return levels, {
+            "plants": self.plants,
+            "joints": self.joints,
+            "flowers": self.flowers,
+            "decorative_flowers": self.decorative_flowers,
+            "berries": self.berries,
+            "leaf_count": self.leaf_count,
+            "leaf_area_m2": self.leaf_area,
+            "overhang_m": max(0.0, -min(float(v[:, 1].min()) for v, _ in levels)),
+        }
+
+
+def _truss(crop, root, x, rng, branch, pose):
+    """A loaded, forked cyme. All daughter pedicels share their parent's spring."""
+    base = np.array([x, 0.017, rng.uniform(0.062, 0.096)])
+    count = rng.integers(1, 5)
+    phase = rng.uniform(0.37, 1.19)
+    joint = crop.joint("fruit", root, base - 0.05 * Y - 0.126 * Z)
+    hand = rng.choice((-1, 1))
+    # Leave the spring axis fitted to this crown. The older, heavier fruits
+    # draw the stalk over the gutter. With no clearance the cyme stays inboard.
+    hanging = crop.overhang >= 0.052
+    limit = crop.half - 0.106
+    base[0] = np.clip(root[0] + 0.23 * (x - root[0]), -limit, limit)
+    if hanging:
+        base[2] -= 0.008
+    else:
+        base += 0.070 * Y + 0.105 * Z
+    forks = []
+    slant = pose.uniform(-0.012, 0.012)
+    stagger = pose.uniform(0.008, 0.026)
+    for side in (hand, -hand):
+        across = (side * branch.uniform(0.012, 0.026) + 0.34 * slant) * X
+        fork = base + across + branch.uniform(-0.014, 0.001) * Z
+        fork[1] = branch.uniform(-0.016, -0.007) if hanging else branch.uniform(0.052, 0.063)
+        if hanging:
+            fork[2] = pose.uniform(0.019, 0.044) + (0.006 if side != hand else 0)
+        forks.append(fork)
+
+    drop = branch.uniform(-0.015, 0.013) if hanging else branch.uniform(-0.011, 0.008)
+    # A short inflorescence can sit just over the lip, even beside one
+    # whose primary fruit already hangs below the fascia.
+    if hanging:
+        drop += pose.uniform(-0.003, 0.027)
+        base[2] += 0.52 * max(0., drop)
+    _fork_stem(crop, joint, (root, root + 0.088 * Z, base + 0.044 * Y + 0.037 * Z, base), 0.0024, 0, 0.31)
+    for fork in forks:
+        if hanging:
+            fork[2] += 0.91 * max(0., drop)
+        bend = base + 0.83 * (fork[0] - base[0]) * X - 0.023 * Y + 0.004 * Z
+        _fork_stem(crop, joint, (base, bend, fork + 0.017 * Z, fork), 0.0020, 0.31, 0.51)
+    previous = []
+    for q in range(count + 2):
+        # Only the original pedicels advance the crown RNG. Additional
+        # daughter branches cannot change the leaf poses or spring table.
+        draw = rng if q < count else branch
+        stage = np.clip(phase - q * draw.uniform(0.145, 0.198), 0, 1)
+        tile = ("greenfruit", "whitefruit", "blush", "ripe")[int(np.searchsorted([0.20, 0.68, 0.98], stage))]
+        radius = (0.0104 + 0.0081 * stage**0.73) * draw.uniform(0.87, 1.08)
+        side = hand if q % 2 == 0 else -hand
+        spread = side * ((0.016 + 0.003 * stage, 0.045, 0.013)[q // 2] + draw.uniform(-0.003, 0.004))
+        spread += (1.0, 0.42, -0.33)[q // 2] * slant
+        axis = _unit([draw.uniform(-0.26, 0.26) + 0.10 * side, draw.uniform(-0.23, 0.13), -0.71 - 0.4 * stage])
+        axis *= radius * draw.uniform(2.28, 2.75)
+        z = -0.055 - 0.015 * stage + drop + draw.uniform(-0.007, 0.007)
+        z += (0.0, 0.034, 0.069)[q // 2] + (stagger if q % 2 else 0)
+        if q >= 2 and hanging:
+            z -= max(0.0, drop * (0.28 if q < 4 else 0.8))
+        seed = int(draw.integers(2**31))
+        if hanging:
+            # Stagger the youngest pair in depth, leaving a passage behind
+            # them for the long, weight-bearing pedicels.
+            y = (-0.025, -0.030, -0.040)[q // 2] + branch.uniform(-0.008, 0.008)
+            y = np.clip(y, -crop.overhang + 0.001 + 1.33 * radius, -0.002 - 1.18 * radius)
+        else:
+            y = (0.051, 0.036, 0.021)[q // 2] + branch.uniform(-0.005, 0.005)
+            z += 0.127
+        center = np.array([base[0] + spread, y, z])
+        # Ripening siblings push one another apart across a fork. Keep the
+        # lower fruit where gravity placed it, lifting the lighter neighbour.
+        for other, size in previous:
+            gap = (radius + size) * 1.08
+            distance2 = np.sum((center[:2] - other[:2]) ** 2)
+            if distance2 < gap**2:
+                rise = 1.23 * (gap**2 - distance2) ** 0.5
+                if abs(center[2] - other[2]) < rise:
+                    center[2] = other[2] + rise
+        previous.append((center, radius))
+        crown = center - 0.40 * axis
+        fork = forks[q % 2] if q < 4 else base
+        bend = fork + (crown - fork) * [0.52, 0.48, 0.19]
+        bend += pose.uniform(-0.005, 0.009) * side * X + pose.uniform(0.002, 0.013) * Z
+        if hanging:
+            bend += (0.007 if q < 2 else -0.003) * Y
+        neck = crown - 0.22 * axis + 0.006 * Z
+        crop.stem(joint, (fork, bend, neck, crown), 0.00126 + radius * 0.023, 0.51 if q < 4 else 0.31, 1)
+        crop.berries.append({"center": center.tolist(), "stage": tile, "joint": joint})
+        for mesh in crop.meshes:
+            mesh.add(*berry_mesh(crown, axis, radius, tile, joint, root, np.asarray(crop.joints[joint]["tip"]),
+                                 mesh.lod, seed, aisle=True))
+
+    # Partly opened buds on the lower fork droop between the fruit stems.
+    for k in range(pose.integers(1, 3)):
+        fork = forks[k]
+        side = hand if k == 0 else -hand
+        tip = fork + side * pose.uniform(0.012, 0.024) * X - pose.uniform(0.014, 0.022) * Y
+        tip += pose.uniform(-0.004, 0.011) * Z
+        normal = _unit([0.47 * side, -0.32, -1])
+        _floret(crop, root, joint, fork, 0.51, tip, normal, pose.uniform(0.006, 0.009),
+                pose.integers(2**31), True, False)
+
+    # The outer orders of a mixed truss are still flowering. They move
+    # with the fruit spring and are not independent bee landing targets.
+    buds = branch.integers(1, 4)
+    opened = branch.random() < 0.83
+    for k in range(buds + int(opened)):
+        bud = k >= int(opened) and not (k == 1 and count >= 3 and phase < 0.91)
+        side = hand * (-1 if k % 2 else 1)
+        tip = base + side * (0.027 + k * 0.011 + branch.uniform(-0.007, 0.008)) * X
+        tip[1] = branch.uniform(-0.035, -0.027) if hanging else branch.uniform(0.044, 0.065)
+        tip[2] += branch.uniform(0.030, 0.060) - 0.011 * (k % 3)
+        normal = _unit([branch.uniform(-0.94, 0.94), -1, branch.uniform(-0.38, 0.96)])
+        if bud:
+            normal = _unit(normal - 0.6 * Z)
+        else:
+            # The two sides of a flowering spray face away from the crown
+            # as well as out of the canopy, visible from either end of a row.
+            outward = np.sign(tip[0] - root[0]) if not k else side
+            normal = _unit([outward * pose.uniform(0.73, 1.62), -1, normal[2] + 0.22])
+            if k:
+                tip[2] = min(0.251, tip[2] + 0.031)
+        radius = branch.uniform(0.005, 0.008) if bud else branch.uniform(0.0133, 0.0169)
+        _floret(crop, root, joint, base, 0.31, tip, normal, radius, branch.integers(2**31), bud, False)
+
+
+def _fork_stem(crop, joint, points, radius, start, end):
+    """Close the hollow cut at each fork under its thinner daughter stalks."""
+    crop.stem(joint, points, radius, start, end)
+    for mesh in crop.meshes[:3]:
+        # Use the actual swept end ring, including its UV seam. At the far
+        # level the branches are ribbons already touching along the centre.
+        stem = mesh.vertices[-1]
+        rim = stem[stem[:, 9] == np.float32(end), :3]
+        center = np.broadcast_to(points[-1], rim.shape)
+        cap = np.stack((rim, center))
+        normal = _unit(np.cross(center[0] - rim[0], rim[1] - rim[0]))
+        mesh.grid(joint, cap, end, "stalk", np.linspace(0, 1, len(rim))[None], np.array([[0.2], [0.8]]),
+                  np.broadcast_to(normal, cap.shape), pole=True)
+
+
+def _floret(crop, root, joint, node, start, tip, normal, radius, seed, bud, landing):
+    """Grow a bud or open flower on a pedicel sharing its exact terminal weight."""
+    weight = 0.94 if landing else 0.75
+    bend = node + 0.46 * (tip - node) + (0.014 if bud else 0.022) * Z
+    neck = tip - (0.009 if bud else 0.016) * normal
+    crop.stem(joint, (node, bend, neck, tip), 0.00093 if bud else 0.00131, start, weight, short=bud)
+    if bud:
+        crop.buds.append(tip + 0.55 * radius * normal)
+    else:
+        flower = {"center": (tip + 0.32 * radius * normal).tolist(), "normal": normal.tolist(),
+                  "weight": weight, "joint": joint}
+        if landing:
+            crop.flowers.append(flower)
+        else:
+            crop.decorative_flowers.append(flower)
+
+    for mesh in crop.meshes:
+        # A green floral cup encloses the cut end of the pedicel. It bridges
+        # the opening under the dome when the five sepals are simplified.
+        u = _unit(np.cross(Z, normal))
+        theta = np.linspace(0, tau, (8, 6, 5, 4)[mesh.lod])[:, None]
+        outward = np.cos(theta) * u - np.sin(theta) * np.cross(normal, u)
+        girth = np.array([0.026, 0.44, 0.0])[:, None, None]
+        height = np.array([-0.26, -0.047, 0.142])[:, None, None]
+        cup = tip + radius * (girth * outward + height * normal)
+        cup_normals = np.stack((_unit(outward - 1.5 * normal), outward, np.broadcast_to(normal, outward.shape)))
+        mesh.grid(joint, cup, weight, "stalk", theta.T / tau, (height[..., 0] + 0.26) / 0.402, cup_normals, pole=True)
+        if mesh.lod < 2:
+            corolla = PlantMesh(2 if bud else mesh.lod + 1)
+            _flower(corolla, joint, root, tip, normal, radius / 1.12, bud, np.random.default_rng(seed), weight)
+            mesh.add(np.concatenate(corolla.vertices), np.concatenate(corolla.faces))
+        else:
+            theta = np.linspace(0, tau, 11 if mesh.lod == 2 and not bud else 6)[:, None]
+            edge = np.cos(theta) * u + np.sin(theta) * np.cross(normal, u)
+            if bud:
+                section = np.array([0.14, 0.49, 0.04])[:, None, None]
+                h = np.array([0.0, 0.66, 1.14])[:, None, None]
+                cap = tip + radius * (section * edge + h * normal)
+                mesh.grid(joint, cap, weight, "foliar0", theta.T / tau, 1 - h[..., 0] / 1.14)
+            else:
+                rim = (0.87 + 0.13 * np.cos(5 * theta)) * edge
+                p = tip + radius * (rim + 0.13 * normal)
+                inner = tip + 0.002 * edge
+                mesh.grid(joint, np.stack((inner, p)), weight, "petal", theta.T / tau, np.array([[0.1], [0.9]]))
+                outer = tip + radius * 0.35 * edge
+                pole = tip + radius * (0.018 * edge + 0.32 * normal)
+                mesh.grid(joint, np.stack((pole, outer)), weight, "bud", theta.T / tau, np.array([[0.9], [0.25]]))
+
+
+def _bloom(crop, root, rng, branch):
+    """Split the flower stalk below the bee-accessible receptacle."""
+    tip = np.array([np.clip(root[0] + rng.uniform(-0.070, 0.068), -crop.half + 0.065, crop.half - 0.065),
+                    rng.uniform(max(0.006, 0.022 - crop.overhang), 0.068), rng.uniform(0.117, 0.223)])
+    normal = _unit([rng.uniform(-0.61, 0.61), -1, rng.uniform(0.21, 1.34)])
+    joint = crop.joint("flower", root, tip)
+    radius = rng.uniform(0.0118, 0.0165)
+    seed = rng.integers(2**31)
+    fork = 0.26 * root + 0.74 * tip - 0.013 * Z
+    _fork_stem(crop, joint, (root, root + 0.079 * Z, fork + 0.017 * Y, fork), 0.00156, 0, 0.52)
+    _floret(crop, root, joint, fork, 0.52, tip, normal, radius, seed, False, True)
+    hand = branch.choice((-1, 1))
+    for i in range(branch.integers(2, 4)):
+        bud = i > 0 or branch.random() < 0.60
+        side = hand * (-1 if i % 2 else 1)
+        if abs(tip[0] + side * 0.043) > crop.half - 0.060:
+            side = -side
+        point = tip + side * branch.uniform(0.032, 0.043) * X
+        point[1] = max(0.023 - crop.overhang, point[1] - branch.uniform(0.028, 0.059))
+        point[2] -= 0.025 * i + branch.uniform(-0.002, 0.015)
+        direction = _unit([branch.uniform(-0.69, 0.69), -1, branch.uniform(-0.80, 1.37)])
+        size = branch.uniform(0.005, 0.008) if bud else branch.uniform(0.0118, 0.0159)
+        _floret(crop, root, joint, fork, 0.52, point, direction, size, branch.integers(2**31), bud, not bud)
+
+
+def _crown(crop, root, seed):
+    """Register all trusses first so a neighbouring plant can grow around them."""
+    rng = np.random.default_rng(seed)
+    branch = np.random.default_rng((*seed, 631))
+    vigor = rng.uniform(0.84, 1.14)
+    heading = rng.uniform(-0.67, 0.67)
+    springs = [crop.joint("leaf", root, root + _ray(heading + k * GOLDEN_ANGLE) * 0.128 + 0.148 * Z)
+               for k in range(3)]
+    if rng.random() < 0.72:
+        goal = root[0] - np.sign(heading) * rng.uniform(0.048, 0.092)
+        _truss(crop, root, np.clip(goal, -crop.half + 0.106, crop.half - 0.106), rng, branch,
+               np.random.default_rng((*seed, 907)))
+    if rng.random() < 0.32:
+        _bloom(crop, root, rng, branch)
+    return root, rng, vigor, heading, springs
+
+
+def _strawberry(crop, density, root, rng, vigor, heading, springs):
+    flush = max(0.0, 2 * density - 1)
+    shoots = max(3, round((3.0 + 12.5 * density - 4.0 * density**2) * vigor))
+    # A young rosette spreads over the bed before its older leaves hang into
+    # the aisle. Above the outer whorl, new shoots fan upward into the light.
+    age = np.clip(0.28 + 0.74 * (1 - (1-density)**2) + 0.85 * (vigor - 1) + 4 * (0.157 - root[1]), 0, 1)
+    for k in range(shoots):
+        j = springs[k % len(springs)]
+        angle = heading + k * GOLDEN_ANGLE + rng.uniform(-0.18, 0.18)
+        # Mature crowns send out a second, staggered low shoot.
+        if k == 7:
+            angle = -heading + (0.40 if heading < 0 else -0.40)
+        droop = k in (0, 7) or (cos(angle) > 0.74 and k % 3 == 0)
+        outward = _ray(angle)
+        reach = rng.uniform(0.070, 0.119) * vigor
+        height = rng.uniform(0.092, 0.174) * vigor
+        forward = k in (5, 8) and not droop
+        if droop:
+            reach = root[1] - rng.uniform(0.001, 0.020) + (density - 0.5) * 0.044 - (1 - age) * 0.081
+            reach = max(0.025, reach)
+            height = rng.uniform(0.064, 0.098) + (1 - age) * 0.062
+        else:
+            height += 0.049 + 0.042 * sin(2.4 * angle + 1.2) - 0.042 * (1 - density)**2
+            height = min(0.222, height + 0.014 * flush)
+            if forward:
+                # The outward-facing whorl sits below the upright heart.
+                # Avoid concentrating every new blade under the lamps.
+                reach += 0.022 * density
+                height += (0.122 - height) * (0.78 * density)
+        fork = root + reach * outward + Z * height * (0.85 + 0.23 * density)
+        if crop.trusses:
+            # The three petiolules leave this node together. A node close
+            # to a bud cannot be freed by rotating blades about their tips.
+            for center, radius in crop.trusses.limits:
+                delta = fork - center
+                distance = np.linalg.norm(delta)
+                if distance < radius + 0.015:
+                    fork += _unit(delta) * (radius + 0.015 - distance)
+            fork[2] = np.clip(fork[2], 0.049, 0.236)
+        clearance = 0.102 if fork[1] < 0.145 else 0.066
+        fork[0] = np.clip(fork[0], -crop.half + clearance, crop.half - clearance)
+        fork[1] = np.clip(fork[1], 0.012, crop.depth - 0.062)
+        d = fork - root
+        points = (root, root + 0.46 * d[2] * Z, root + 0.65 * d + 0.027 * Z, fork)
+        crop.stem(j, points, rng.uniform(0.0016, 0.0023), 0, 0.35)
+        tile = rng.choice(("foliar0", "foliar1", "foliar3") if droop else ("foliar0", "foliar1", "foliar2", "foliar3"))
+        size = rng.uniform(0.094, 0.130) * (0.675 + 0.46 * density * (2 - density)) * vigor
+        for lateral in (-1, 0, 1):
+            ray = _ray(angle + lateral * rng.uniform(0.82, 1.21))
+            side = 0.88 if lateral else 1
+            rise = rng.uniform(-0.057, 0.068)
+            if droop and ray[1] < -0.25:
+                rise = -fork[2] - age * rng.uniform(0.047, 0.102) + (1 - age) * 0.12
+            if not droop:
+                rise += 0.029 + (0.013 if not lateral else -0.007) + 0.010 * flush
+            end = fork + size * side * ray + rise * Z
+            start = fork + 0.007 * ray + 0.003 * Z
+            crop.stem(j, (fork, fork + 0.002 * Z, start - 0.002 * ray, start), 0.00115, 0.35, 0.4, short=True)
+            xyz, row, _, _, shape = strawberry_blade(start, end, rng, droop)
+            xyz, row, u, v = _folds(xyz, row, shape, lateral, droop)
+            crop.blade(j, xyz, 0.4 + 0.6 * row, tile, u, v, 0.00016)
+
+
+def _plug(crop, root, spacing, depth, nursery):
+    """Taper the cell around a recessed plug and keep the tray stationary."""
+    tile = "rubber" if nursery else "tray"
+    for mesh in crop.meshes:
+        steps = (16, 8, 4, 4)[mesh.lod]
+        t = np.linspace(0, 1, steps + 1)
+        angle = pi / 4 - tau * t
+        radial = np.stack((np.cos(angle), np.sin(angle), np.zeros_like(t)), axis=1)
+        rect = radial / np.max(np.abs(radial), axis=1, keepdims=True)
+        edge = rect * [0.5 * spacing - 0.0008, 0.5 * depth - 0.0008, 0]
+        lip = root + edge + 0.012 * Z
+        if mesh.lod >= 2:
+            # Fill the distant opening beneath the seedling.
+            points = np.stack([root + edge * 0.86 - 0.049 * Z, lip, root + 0.001 * radial])
+            mesh.grid(0, points, 0, tile, t, np.linspace(0, 1, 3)[:, None])
+            continue
+        opening = (rect if nursery else radial) * min(0.024, spacing * 0.34, depth * 0.34)
+        rings = np.stack([
+            root + edge * 0.82 - 0.049 * Z,
+            root + edge * 0.94 + 0.005 * Z,
+            lip,
+            root + 1.17 * opening + 0.012 * Z,
+            root + opening + 0.016 * Z,
+            root + 0.86 * opening,
+        ])
+        # Blend equal-angle tangents at the outside bevel, whose return is
+        # much shorter than the top of the tray.
+        tangent = _unit(np.diff(rings, axis=0))
+        along = np.vstack([tangent[:1], tangent[1:] + tangent[:-1], tangent[-1:]])
+        normals = _unit(np.cross(along, np.gradient(rings, axis=1)))
+        mesh.grid(0, rings, 0, tile, t, np.linspace(0, 1, len(rings))[:, None], normals)
+        plug = np.stack([rings[-1], root + 0.0004 * radial + Z * 0.001])
+        mesh.grid(0, plug, 0, "earth", t, np.array([[0.9], [0.1]]))
+
+
+def _lettuce(crop, root, density, seed):
+    """Build a rosette from splayed outer leaves to cupped inner growth."""
+    rng = np.random.default_rng(seed)
+    joint = crop.joint("leaf", root, root + 0.15 * Z)
+    crown = root + 0.031 * Z
+    crop.stem(joint, (root, root + 0.011 * Z, crown - 0.007 * Z, crown), 0.008, 0, 0.12)
+    count = int(rng.integers(8, 11)) + round(6 * density)
+    heading = rng.uniform(0, tau)
+    size = (0.78 + 0.32 * density) * rng.uniform(0.90, 1.10)
+    t = np.linspace(0, 1, 15)[:, None]
+    u = np.linspace(-1, 1, 5)[None, :]
+    for k in range(count):
+        age = 1 - k / count
+        heading += GOLDEN_ANGLE + rng.uniform(-0.18, 0.18)
+        ray = _ray(heading)
+        side = np.cross(Z, ray)
+        length = rng.uniform(0.176, 0.204) * size * (0.54 + 0.46 * age)
+        turn = (0.52 + 2.13 * age) * rng.uniform(0.92, 1.06)
+        theta = turn * t
+        # Constant curvature joins the thin base to the broad ruffled edge.
+        centre = crown + (length / turn) * ((1 - np.cos(theta))[..., None] * ray + np.sin(theta)[..., None] * Z)
+        normal = np.sin(theta)[..., None] * Z - np.cos(theta)[..., None] * ray
+        lobe = (0.20 + 0.34 * t) * (0.035 + (4 * t * (1 - t)) ** 0.56)
+        wave = np.sin(34 * t + 3 * u + heading) + 0.56 * np.sin(21 * t - 4 * u)
+        r = length * lobe * (1 + 0.14 * wave * u**4)
+        cup = 0.43 * u**2 + 0.09 * u * np.sin(6 * t + heading) + 0.16 * wave * u**4
+        xyz = centre + (r * u)[..., None] * side + (r * cup)[..., None] * normal
+        tile = "foliar2" if age < 0.57 or rng.random() < 0.28 else "foliar0"
+        crop.blade(joint, xyz, 0.12 + 0.88 * t, tile, 0.5 + 0.5 * u, 1 - t, 0.00052)
+
+
+def _tomato(crop, root, density, seed):
+    """Pair smooth cotyledons below alternating, lobed true leaves."""
+    rng = np.random.default_rng(seed)
+    axis = np.array([*rng.uniform(-0.016, 0.016, 2), rng.uniform(0.104, 0.149)])
+    size = 0.82 + density * 0.265
+    stem = axis * size
+    joint = crop.joint("small", root, root + axis)
+    crop.stem(joint, (root, root + stem / 3, root + 2 * stem / 3, root + stem), 0.0021, 0, 1)
+    heading = rng.uniform(0, tau)
+    count = 2 + round(2 * density)
+    t = np.linspace(0, 1, 9)[:, None]
+    u = np.array([[-1, 0, 1]])
+    for k in range(count + 1):
+        height = 0.38 if k == 0 else 0.52 + 0.48 * k / count
+        node = root + height * stem
+        angle = heading + k * GOLDEN_ANGLE
+        if k:
+            fork = node + size * (_ray(angle) * rng.uniform(0.018, 0.030) + Z * 0.017)
+            crop.stem(joint, (node, node + 0.009 * Z, fork - 0.006 * _ray(angle), fork),
+                       0.0012, height, height, short=True)
+            offsets = (-1.31, 0, 1.31) if k != count else (0,)
+        else:
+            fork = node
+            offsets = (0, pi)
+        for offset in offsets:
+            ray = _ray(angle + offset + rng.uniform(-0.11, 0.11))
+            side = np.cross(Z, ray)
+            length = size * rng.uniform(0.042, 0.062)
+            length *= 0.72 if k and offset else 1.0
+            rise = t * rng.uniform(-0.27, 0.35) + 0.172 * np.sin(pi * t)
+            if k == count:
+                rise += 0.48 * t
+            width = (0.022 + np.sin(pi * t) ** 0.75) * (0.306 if k else 0.164)
+            if k:
+                width *= 1 + 0.28 * np.cos(6 * pi * t + 0.3)
+            curl = 0.20 * np.abs(u) + 0.27 * u * np.sin(7 * t + heading)
+            xyz = fork + length * (t[..., None] * ray + (width * u)[..., None] * side
+                                   + (rise + width * curl)[..., None] * Z)
+            tile = rng.choice(("foliar1", "foliar3", "foliar0")) if k else "foliar2"
+            crop.blade(joint, xyz, height + 0.40 * (1 - height) * t, tile, 0.5 + 0.5 * u, 1 - t, 0.00024)
+
+
+def crop_patch(crop="strawberry", density=0.5, seed=0, length=0.5, depth=0.35, spacing=None, overhang=0.055,
+               *, detailed_edges=True):
+    """Return four (v14, uint32) mesh levels and a JSON-ready placement table."""
+    if crop not in SPACING:
+        raise ValueError(f"Unknown crop {crop}")
+    spacing = SPACING[crop] if spacing is None else spacing
+    if not (0 <= density <= 1 and 0 <= overhang <= 0.2 and 0.20 <= depth <= 1 and 0.25 <= length <= 2):
+        raise ValueError("Invalid crop module dimensions or density")
+    if not (0.05 <= spacing <= length and isinstance(seed, int) and seed >= 0):
+        raise ValueError("Invalid planting distance or seed")
+    batch = _Crop(length, depth, overhang, 0.287 if crop == "strawberry" else 0.22,
+                  detailed_edges and crop == "strawberry")
+    # Two crowns and three crowns alternate at 20 cm pitch in the 50 cm kit.
+    # The two neighbouring half-spacings add up exactly at a module boundary.
+    count = floor(length / spacing + (0.5 if seed % 2 else 0))
+    xs = (np.arange(count) - (count - 1) / 2) * spacing
+    rows = 3 if crop == "tomato" else 1
+    cell_depth = (depth - 0.09) / rows
+    crowns = []
+    for i, x in enumerate(xs):
+        key = (seed, i)
+        y = 0.080 + 0.5 * (depth - 0.09)
+        if crop == "strawberry":
+            y = np.random.default_rng([*key, 0, 273]).uniform(0.122, min(0.192, depth - 0.067))
+        root = np.array([x, y, SOIL])
+        batch.plants.append(root.tolist())
+        if crop == "strawberry":
+            crowns.append(_crown(batch, root, key))
+            continue
+        # Nursery plants occupy only the central cell of a 3 x 3 plug
+        # unit. Empty cells do not create placeholder physics joints.
+        cell_width = spacing / rows
+        for row in range(rows):
+            for col in range(rows):
+                dx = (col - rows // 2) * cell_width
+                dy = (row - rows // 2) * cell_depth
+                _plug(batch, root + X * dx + Y * dy, cell_width, cell_depth, crop == "tomato")
+        grow = _lettuce if crop == "lettuce" else _tomato
+        grow(batch, root, density, key)
+    if crowns and batch.meshes[0].vertices:
+        batch.trusses = _Trusses(batch.meshes[0], batch.flowers + batch.decorative_flowers,
+                               batch.buds, batch.berries)
+    for crown in crowns:
+        _strawberry(batch, density, *crown)
+    levels, stats = batch.finish()
+    stats.update(crop=crop, density=density, seed=seed, spacing_m=spacing)
+    return levels, stats

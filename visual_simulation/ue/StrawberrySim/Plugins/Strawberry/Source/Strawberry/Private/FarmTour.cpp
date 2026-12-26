@@ -56,7 +56,7 @@ void FFarmTour::Photograph(FFarmExplore& S)
     if (Index == 3)
     {
         UE_LOG(LogFarm, Display, TEXT("ExploreCheck passed, photographed 3 aircraft"));
-        return S.Farm.Stop(true);
+        return S.FinishCheck();
     }
     if (Step == 0) S.Act(A::Tab,int32(EFarmPage::Aircraft));
     else if (Step == 1)
@@ -259,17 +259,30 @@ void FFarmTour::Tick(FFarmExplore& S)
     case 75: Shot(TEXT("sitl")); break;
     case 76: Ok = Click(A::Back) && S.Page == P::Modes && S.Selected[2] == 1; break;
     case 77: Ok = Click(A::Tab,int32(P::Scenes)); break;
-    case 78: Ok = Click(A::Info,1); break;
-    case 79: case 81: case 84: case 86: case 91: case 94: case 96:
+    case 78: Ok = Click(A::Card,1) && S.Page == P::Modes && S.Selected[0] == 1; break;
+    case 79: Ok = Click(A::Tab,int32(P::Scenes)); break;
+    case 80: Ok = Click(A::Card,2) && S.Page == P::Modes && S.Selected[0] == 2; break;
+    case 81:
+        // Wait for the scene cards to be painted after changing tabs.
+        if (S.Page == P::Modes && Click(A::Tab,int32(P::Scenes)) && S.Page == P::Scenes)
+        {
+            Wait = 0;
+            return;
+        }
+        Ok = S.Page == P::Scenes && Click(A::Card,0) && S.Selected[0] == 0 && S.Page == P::Modes;
+        break;
+    case 84: case 94: case 96:
         Ok = S.Page == P::Details && Click(A::Back); break;
-    case 80: case 95: Ok = Click(A::Info,2); break;
+    case 95: Ok = Click(A::Info,2); break;
     case 82: Ok = Click(A::Tab,int32(P::Aircraft)); break;
     case 83: Ok = Click(A::Info,3); break;
-    case 85: Ok = Click(A::Info,4); break;
+    case 85: Ok = Click(A::Inspect); break;
+    case 86: Ok = S.Page == P::Inspect && Click(A::Back); break;
     case 87: Ok = Click(A::Tab,int32(P::Settings)) && S.Selected[0] == 0 && Farm.AirframeId == S.Aircraft().Id; break;
     case 88: Ok = Click(A::Category,4); break;
     case 89: Shot(TEXT("extensions")); break;
-    case 90: Ok = Click(A::Info,0); break;
+    case 90: Ok = Click(A::Info,2); break;
+    case 91: Ok = S.Page == P::Details && Click(A::Back); break;
     case 92: Ok = Click(A::Info,1); break;
     case 93: Shot(TEXT("environment")); break;
     // Offscreen mode tests the transaction, never a physical monitor mode switch.
@@ -384,7 +397,7 @@ void FFarmTour::Tick(FFarmExplore& S)
     case 150: case 155: case 160: Ok = Click(A::Continue); break;
     default:
         UE_LOG(LogFarm, Display, TEXT("ExploreCheck passed, final source index=%d"), Farm.Step);
-        return Farm.Stop(true);
+        return S.FinishCheck();
     }
     UE_LOG(LogFarm, Display, TEXT("ExploreCheck stage=%d page=%d frame=%d ok=%d"), Stage,int32(S.Page),Farm.Step,Ok);
     if (!Ok) return Farm.Stop(false);

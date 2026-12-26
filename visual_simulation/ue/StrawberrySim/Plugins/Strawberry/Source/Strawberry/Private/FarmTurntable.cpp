@@ -8,6 +8,7 @@
 #include "Engine/World.h"
 #include "GameFramework/Actor.h"
 #include "Materials/Material.h"
+#include "ProceduralMeshComponent.h"
 
 namespace
 {
@@ -88,6 +89,8 @@ bool FFarmTurntable::Open(UWorld& World, const FString& Folder, const FString& M
 
 void FFarmTurntable::Close()
 {
+    PartMap.Reset();
+    Shapes.Reset();
     Brush.SetResourceObject(nullptr);
     if (Stand.IsValid()) Stand->Destroy();
     Stand.Reset();
@@ -146,4 +149,121 @@ void FFarmTurntable::Zoom(float Ticks)
 {
     Distance = FMath::Clamp(Distance * FMath::Pow(.9f,Ticks),52.f,210.f);
     Dirty = FMath::Max(Dirty,1);
+}
+
+bool FFarmTurntable::Project(const FVector& Point, FVector2f& UV) const
+{
+    if (!Stand.IsValid() || !Capture || !Capture->TextureTarget) return false;
+    const FVector Local = Capture->GetComponentTransform().InverseTransformPosition(StandCenter + Point);
+    if (Local.X < 1) return false;
+    const double Aspect = double(Capture->TextureTarget->SizeX) / Capture->TextureTarget->SizeY;
+    const double Scale = .5 / (Local.X * FMath::Tan(FMath::DegreesToRadians(.5 * Capture->FOVAngle)));
+    UV = FVector2f(.5 + Scale * Local.Y, .5 - Scale * Aspect * Local.Z);
+    return !UV.ContainsNaN();
+}
+
+bool FFarmTurntable::Unproject(const FVector2f& UV, FVector& Eye, FVector& Direction) const
+{
+    if (!Stand.IsValid() || !Capture || !Capture->TextureTarget) return false;
+    const double Aspect = double(Capture->TextureTarget->SizeX) / Capture->TextureTarget->SizeY;
+    const double Span = 2 * FMath::Tan(FMath::DegreesToRadians(.5 * Capture->FOVAngle));
+    Eye = Capture->GetComponentLocation() - StandCenter;
+    Direction = Capture->GetComponentQuat().RotateVector(
+        FVector(1, Span * (UV.X - .5), Span * (.5 - UV.Y) / Aspect)).GetSafeNormal();
+    return true;
+}
+
+// A runtime static mesh can discard its CPU indices in a cooked build. Keep
+// only opaque studio triangles, grouped in small bounds, for the lifetime of
+// the hangar. This never enables collision in the simulator.
+void FFarmTurntable::CacheTriangles(const FString& Part, const FProcMeshSection& Section)
+{
+    auto& Mesh = Shapes.Add(Part);
+    Mesh.Vertices.Reserve(Section.ProcVertexBuffer.Num());
+    for (const auto& V : Section.ProcVertexBuffer) Mesh.Vertices.Add(FVector3f(V.Position));
+    const auto& Index = Section.ProcIndexBuffer;
+    for (int32 I = 0; I + 2 < Index.Num(); I += 3)
+    {
+        if (Section.ProcVertexBuffer[Index[I]].UV3.Y == 7) continue;
+        if (Mesh.Indices.Num() % FStudioMesh::Chunk == 0) Mesh.Bounds.Emplace(ForceInit);
+        Mesh.Indices.Append(Index.GetData() + I, 3);
+        for (int32 J = I; J < I + 3; ++J) Mesh.Bounds.Last() += FVector(Mesh.Vertices[Index[J]]);
+    }
+}
+
+void FFarmTurntable::PosePart(const FString& Part, const FTransform& Pose)
+{
+    UStaticMeshComponent* Component = PartMap.FindRef(Part);
+    if (!Stand.IsValid() || !Component) return;
+    const FVector Centre = StandCenter + Pose.GetTranslation();
+    if (Component->GetComponentLocation().Equals(Centre, .0001) &&
+        Component->GetComponentQuat().Equals(Pose.GetRotation(), .00001)) return;
+    Component->SetWorldLocationAndRotation(Centre, Pose.GetRotation());
+    Dirty = FMath::Max(Dirty, 1);
+}
+
+bool FFarmTurntable::Trace(const FVector& From, const FVector& To, FVector& Hit, FString& Name,
+                           const FString& Ignore) const
+{
+    if (!Stand.IsValid()) return false;
+    double Best = FVector::DistSquared(From, To);
+    bool Found = false;
+    for (const auto& Pair : Shapes)
+    {
+        const auto* Part = PartMap.FindRef(Pair.Key);
+        if (!Part || Pair.Key == Ignore) continue;
+        const auto& Pose = Part->GetComponentTransform();
+        const FVector Start = Pose.InverseTransformPosition(StandCenter + From);
+        const FVector End = Pose.InverseTransformPosition(StandCenter + To);
+        const auto& Mesh = Pair.Value;
+        const auto& V = Mesh.Vertices;
+        const auto& Indices = Mesh.Indices;
+        for (int32 I = 0; I < Mesh.Bounds.Num(); ++I)
+        {
+            if (!FMath::LineBoxIntersection(Mesh.Bounds[I], Start, End, End - Start)) continue;
+            const int32 Limit = FMath::Min((I + 1) * FStudioMesh::Chunk, Indices.Num());
+            for (int32 J = I * FStudioMesh::Chunk; J < Limit; J += 3)
+            {
+                FVector Point, Normal;
+                if (!FMath::SegmentTriangleIntersection(Start, End, FVector(V[Indices[J]]),
+                    FVector(V[Indices[J+1]]), FVector(V[Indices[J+2]]), Point, Normal)) continue;
+                const double D = FVector::DistSquared(Start, Point);
+                if (D >= Best) continue;
+                Best = D;
+                Hit = Pose.TransformPosition(Point) - StandCenter;
+                Name = Pair.Key;
+                Found = true;
+            }
+        }
+    }
+    return Found;
+}
+
+bool FFarmTurntable::Intersects(const FVector& Centre, double Radius, FString& Name, const FString& Ignore) const
+{
+    if (!Stand.IsValid()) return false;
+    for (const auto& Pair : Shapes)
+    {
+        const auto* Part = PartMap.FindRef(Pair.Key);
+        if (!Part || Pair.Key == Ignore) continue;
+        const FVector P = Part->GetComponentTransform().InverseTransformPosition(StandCenter + Centre);
+        const auto& Mesh = Pair.Value;
+        const auto& V = Mesh.Vertices;
+        const auto& Indices = Mesh.Indices;
+        for (int32 I = 0; I < Mesh.Bounds.Num(); ++I)
+        {
+            if (Mesh.Bounds[I].ComputeSquaredDistanceToPoint(P) > Radius * Radius) continue;
+            const int32 Limit = FMath::Min((I + 1) * FStudioMesh::Chunk, Indices.Num());
+            for (int32 J = I * FStudioMesh::Chunk; J < Limit; J += 3)
+            {
+                const FVector A(V[Indices[J]]), B(V[Indices[J+1]]), C(V[Indices[J+2]]);
+                if (FVector::CrossProduct(B-A, C-A).IsNearlyZero()) continue;
+                const FVector Q = FMath::ClosestPointOnTriangleToPoint(P, A, B, C);
+                if (FVector::DistSquared(P, Q) > Radius * Radius) continue;
+                Name = Pair.Key;
+                return true;
+            }
+        }
+    }
+    return false;
 }

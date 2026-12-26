@@ -1,5 +1,8 @@
 // Decode the shared metre-scale Rig prototypes. Preserve UV1 for every instance.
 #include "FarmMode.h"
+#include "FarmExplore.h"
+#include "FarmLibrary.h"
+#include "FarmSite.h"
 #include "FarmProfile.h"
 #include "FarmNanite.h"
 #include "FarmMesh.h"
@@ -15,7 +18,7 @@
 #include "ProceduralMeshComponent.h"
 #include "Serialization/JsonSerializer.h"
 
-namespace
+namespace FarmLibrary
 {
 constexpr int32 TableWidth = 256; // Matches Canopy.ush and Rig.LUT_WIDTH.
 constexpr int32 Columns = 14; // Position, normal, UV0, UV1, lever and surface ID.
@@ -33,7 +36,7 @@ FVector FromENU(const float* V)
 }
 
 // The GLB winding maps to UE's clockwise winding after the Y reflection.
-bool DecodeMesh(const FJsonObject& Info, const TArray64<uint8>& Data, FProcMeshSection& Section, int64 Base = 0)
+bool DecodeMesh(const FJsonObject& Info, const TArray64<uint8>& Data, FProcMeshSection& Section, int64 Base)
 {
     // Individual patches use 32-bit indices. Their combined archive can exceed 2 GiB.
     int64 Offset;
@@ -67,7 +70,7 @@ bool DecodeMesh(const FJsonObject& Info, const TArray64<uint8>& Data, FProcMeshS
 }
 }
 
-namespace
+namespace FarmLibrary
 {
 // The package contains no cooked farm textures. Supply real linear-light mips for
 // oblique trays and shrinking foliage, stopping before neighbouring tiles bleed.
@@ -151,7 +154,7 @@ UTexture2D* StateTable(int32 Rows)
 }
 }
 
-namespace
+namespace FarmLibrary
 {
 struct FAircraftNode
 {
@@ -163,7 +166,9 @@ struct FAircraftNode
 // Read only body sections. 01 stays in the original sample. 03 and 04 carry
 // their own airframe and optical pivots and share the original atlas.
 bool ReadAircraft(AActor& Owner, const FString& Folder, const FString& Model,
-                  UMaterialInterface* Skin, TArray<FAircraftNode>& Result, FVector Studio = FVector::ZeroVector)
+                  UMaterialInterface* Skin, TArray<FAircraftNode>& Result, FVector Studio = FVector::ZeroVector,
+                  FFarmTurntable* StudioModel = nullptr,
+                  TMap<FString, TObjectPtr<UStaticMesh>>* Films = nullptr)
 {
     if (Model != TEXT("01") && Model != TEXT("03") && Model != TEXT("04")) return false;
     const bool Original = Model == TEXT("01");
@@ -220,7 +225,24 @@ bool ReadAircraft(AActor& Owner, const FString& Folder, const FString& Model,
         const FString Id = Part.GetStringField(TEXT("name"));
         if (!Expected.Remove(Id)) return false;
         const bool Rotor = Id.StartsWith(TEXT("rotor"));
+        if (Rotor && Films)
+        {
+            const auto Film = Subset(Section, 8);
+            auto* Shutter = LoadObject<UMaterialInterface>(nullptr, TEXT("/Game/Farm/M_Shutter.M_Shutter"));
+            if (!Shutter || Film.ProcIndexBuffer.IsEmpty()) return false;
+            auto* Material = UMaterialInstanceDynamic::Create(Shutter, &Owner);
+            for (const TCHAR* Param : {TEXT("Atlas"), TEXT("Relief")})
+            {
+                UTexture* Texture = nullptr;
+                if (!Skin->GetTextureParameterValue(FMaterialParameterInfo(Param), Texture) || !Texture) return false;
+                Material->SetTextureParameterValue(Param, Texture);
+            }
+            auto* Blur = BuildFarmMesh({&Film}, Material);
+            if (!Blur) return false;
+            Films->Add(Id, Blur);
+        }
         if (Rotor) Section = Subset(Section, 9);
+        if (StudioModel) StudioModel->CacheTriangles(Id, Section);
         if (Rotor && !Original)
         {
             // Only the three resin wings use a translucent section. The hub,
@@ -246,6 +268,8 @@ bool ReadAircraft(AActor& Owner, const FString& Folder, const FString& Model,
 }
 }
 
+using namespace FarmLibrary;
+
 bool FFarmTurntable::LoadModel(AActor& Owner, const FString& Folder, const FString& Model, const FVector& Center)
 {
     auto* Solid = LoadObject<UMaterialInterface>(nullptr, TEXT("/Game/Farm/M_Farm.M_Farm"));
@@ -256,7 +280,7 @@ bool FFarmTurntable::LoadModel(AActor& Owner, const FString& Folder, const FStri
     Skin->SetTextureParameterValue(TEXT("Atlas"), Atlas);
     Skin->SetTextureParameterValue(TEXT("Relief"), Relief);
     TArray<FAircraftNode> Nodes;
-    if (!ReadAircraft(Owner, Folder, Model, Skin, Nodes, Center)) return false;
+    if (!ReadAircraft(Owner, Folder, Model, Skin, Nodes, Center, this)) return false;
     for (const auto& Node : Nodes)
     {
         auto* Item = NewObject<UStaticMeshComponent>(&Owner);
@@ -266,6 +290,7 @@ bool FFarmTurntable::LoadModel(AActor& Owner, const FString& Folder, const FStri
         Item->SetMaterial(0, Skin);
         Item->SetWorldLocation(Center + Node.Pivot);
         Item->RegisterComponent();
+        PartMap.Add(Node.Id, Item);
     }
     // A matte sweep behind the model gives clear parts an opaque background
     // at every elevation, including views straight up through the propellers.
@@ -289,15 +314,37 @@ bool FFarmTurntable::LoadModel(AActor& Owner, const FString& Folder, const FStri
     return true;
 }
 
+bool FFarmSite::Airframe(AFarmMode& Owner, UMaterialInterface* Skin)
+{
+    TArray<FAircraftNode> Nodes;
+    if (!ReadAircraft(Owner, DataRoot / TEXT("fuyang"), TEXT("01"), Skin, Nodes,
+                      FVector::ZeroVector, nullptr, &Owner.Discs)) return false;
+    for (const auto& Node : Nodes)
+    {
+        auto* Part = NewObject<UStaticMeshComponent>(&Owner);
+        Part->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+        Part->SetStaticMesh(Node.Mesh);
+        if (Node.Id.StartsWith(TEXT("rotor"))) Owner.Blades.Add(Node.Id, Node.Mesh);
+        else Part->SetMaterial(0, Skin);
+        Part->RegisterComponent();
+        Owner.Body.Add(Node.Id, Part);
+        Owner.Pivots.Add(Node.Id, Node.Pivot);
+    }
+    Owner.AirframeId = TEXT("01");
+    return Owner.Discs.Num() == 4 && Owner.Body.Num() == 6;
+}
+
 // Commit the replacement only after the complete model is ready. Identical
 // rotor profiles use the same four calibrated shutter integrals as 01.
 bool AFarmMode::SelectAirframe(const FString& Model)
 {
     if (Model == AirframeId) return true;
-    if (!bSample || bResearch || Farm != TEXT("fuyang") || !Body.Contains(TEXT("airframe"))) return false;
+    const bool Site = Explore && Explore->Site;
+    if ((!Site && (!bSample || Farm != TEXT("fuyang"))) || bResearch || !Body.Contains(TEXT("airframe"))) return false;
     auto* Skin = Body[TEXT("airframe")]->GetMaterial(0);
     TArray<FAircraftNode> Nodes;
-    if (!ReadAircraft(*this, AircraftFolder, Model, Skin, Nodes)) return false;
+    const FString Folder = Site ? Explore->Site->DataRoot / TEXT("fuyang") : AircraftFolder;
+    if (!ReadAircraft(*this, Folder, Model, Skin, Nodes)) return false;
     for (const auto& Node : Nodes)
         if (Node.Id.StartsWith(TEXT("rotor")) && !Pivots[Node.Id].Equals(Node.Pivot,.001)) return false;
     for (auto& Pair : Body) Pair.Value->DestroyComponent();
@@ -323,6 +370,7 @@ bool AFarmMode::SelectAirframe(const FString& Model)
 // Load only local simulation assets. All distances are converted once at this boundary.
 bool AFarmMode::Import(const FString& Folder)
 {
+    if (Explore && Explore->Site) return Explore->Site->Import(*this);
     FString Json;
     TArray64<uint8> Data;
     TSharedPtr<FJsonObject> Scene;
