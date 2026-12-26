@@ -153,23 +153,36 @@ function filtered(point) {
     (!by("level").value || String(point.level) === by("level").value) &&
     (!face || (point.faces[lens] ? point.faces[lens] === face : Object.values(point.faces).includes(face)));
 }
-function filterPoints() {
+function filterPoints(keepMoment = false) {
   const accepted = sortie.points.filter(filtered);
-  options("point",accepted.map(p => [p.index, `${String(p.index).padStart(2,"0")} · ${p.photo_no}`]), "选择检查点");
+  const noMatch = sortie.points.length > 0 && !accepted.length;
+  options("point",accepted.map(p => [p.index, `${String(p.index).padStart(2,"0")} · ${p.photo_no}`]),
+    noMatch ? "无匹配检查点" : "选择检查点");
   const lens = by("lens").value;
   [...by("film").children].forEach((f,i) => f.classList.toggle("focused",cameraIDs[i] === lens));
-  tab = "points";
+  if (!keepMoment) tab = "points";
+  // Lens changes affect the list and focus only. A filtered-out stop can still
+  // be the displayed exposure, including while a frame block is loading.
+  if (keepMoment || noMatch) {
+    if (selected && !accepted.includes(selected)) {
+      by("point").insertAdjacentHTML("beforeend",
+        `<option disabled data-current value="${+selected.index}">${esc(selected.photo_no)} · 筛选外</option>`);
+    }
+    by("point").value = selected?.index ?? "";
+    renderEvents();
+    return;
+  }
   const pick = accepted.find(p => p.index === selected?.index) || accepted.find(p => p.t != null) || accepted[0];
   if (pick) selectPoint(pick.index);
   else {
     selected = null;
     renderEvents();
-    if (sortie.points.length) showMissing("筛选条件下没有计划检查点");
-    else seek(0);
+    seek(0);
   }
 }
 function selectPoint(index) {
   selected = sortie.points.find(p => p.index === index);
+  by("point").querySelector("[data-current]")?.remove();
   by("point").value = selected?.index ?? "";
   renderEvents();
   if (selected?.group != null) seek(selected.group);
@@ -219,13 +232,17 @@ function renderEvents(limit=80) {
     b.textContent = names[b.dataset.tab] + " " + lists[b.dataset.tab].length;
   });
   const rows = lists[tab];
+  let placeholder = "没有符合条件的记录";
+  if (tab === "points") placeholder = sortie.points.length ?
+    "当前相机和范围没有匹配的检查点，保留原定位。" : "本轮没有检查点记录。";
+  if (tab === "issues" && by("lens").value) placeholder = "所选相机没有匹配的异常记录。";
   by("list").innerHTML = rows.slice(0,limit).map((row,i) => {
     const active = row.index != null && row.index === selected?.index;
     const seekTo = row.index != null ? `data-point="${+row.index}"` : row.group != null ?
       `data-group="${+row.group}"` : row.t != null ? `data-time="${+row.t}"` : "disabled";
     return `<button class="${active ? "active" : ""}" ${seekTo}><span>${String(i+1).padStart(2,"0")}</span>
       <span><b>${esc(row.title)}</b><small>${esc(row.detail)}</small></span>${tag(row.badge || "异常",row.tone ?? "bad")}</button>`;
-  }).join("") || empty("没有符合条件的记录");
+  }).join("") || empty(placeholder);
   if (rows.length > limit) by("list").innerHTML += `<button data-more="${limit + 80}">继续查看</button>`;
   const current = by("list").querySelector(".active");
   if (current) by("list").scrollTop = Math.max(0,current.offsetTop - by("list").offsetTop - by("list").clientHeight/2);
@@ -404,6 +421,7 @@ function atTime(t) {
 }
 function freeSeek() {
   selected = null;
+  by("point").querySelector("[data-current]")?.remove();
   by("point").value = "";
   by("list").querySelector(".active")?.classList.remove("active");
 }
@@ -445,11 +463,12 @@ function selectCell(cell, camera) {
   const best = camera ? [camera,cell.witnesses[camera]] :
     Object.entries(cell.witnesses || {}).sort((a,b)=>b[1].length_m-a[1].length_m)[0];
   by("lens").value = best ? best[0] : "";
-  filterPoints();
   if (best) {
     freeSeek();
+    tab = "points";
+    filterPoints(true);
     seek(best[1].group);
-  }
+  } else filterPoints();
   by("viewer").scrollIntoView();
 }
 function coverageTable() {
@@ -589,10 +608,11 @@ by("farm").onchange = changeFarm;
 by("run").onchange = changeRun;
 by("round").onchange = changeRound;
 by("point").onchange = () => by("point").value ? selectPoint(nav("point")) : freeSeek();
-for (const id of ["lane","face","level","lens"]) by(id).onchange = filterPoints;
+for (const id of ["lane","face","level"]) by(id).onchange = () => filterPoints();
+by("lens").onchange = () => filterPoints(true);
 by("clear").onclick = () => {
   for (const id of ["lane","face","level","lens"]) by(id).value = "";
-  filterPoints();
+  filterPoints(true);
 };
 by("slider").oninput = () => { freeSeek(); seek(nav("slider")); };
 by("back").onclick = () => { freeSeek(); seek(position-1); };

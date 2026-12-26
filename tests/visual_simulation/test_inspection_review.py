@@ -504,6 +504,70 @@ assert(video.hidden && parts.p.textContent.includes("长度不足"));
     subprocess.run(["node", "-e", probe, str(script)], check=True)
 
 
+@pytest.mark.skipif(not shutil.which("node"), reason="Node.js unavailable for the browser logic test")
+def test_camera_focus_preserves_exposure_and_filters_the_active_list():
+    """Run the actual change handler against synthetic camera, point, turn and failure controls."""
+    script = Path(review.__file__).with_name("review.js")
+    probe = r"""
+const assert = require("assert").strict, vm = require("vm");
+const nodes = new Map(), document = new EventTarget();
+const el = document.getElementById = id => {
+  if (!nodes.has(id)) nodes.set(id, {value:"", innerHTML:""});
+  return nodes.get(id);
+};
+function styled() {
+  const classes = new Set();
+  return {classes,classList:{toggle:(name,on)=>on ? classes.add(name) : classes.delete(name)}};
+}
+const tabs = ["points","turns","issues"].map(tab=>({...styled(),dataset:{tab}}));
+document.querySelectorAll = selector => { assert.equal(selector,"[data-tab]"); return tabs; };
+const panels = el("film").children = [styled(),styled(),styled()];
+el("point").insertAdjacentHTML = (_,html)=>el("point").innerHTML += html;
+el("list").querySelector = selector => {
+  assert.equal(selector,".active");
+  return el("list").innerHTML.includes('class="active"') ? {offsetTop:12} : null;
+};
+const page = vm.createContext({document});
+const run = source => vm.runInContext(source,page);
+run(require("fs").readFileSync(process.argv[1],"utf8"));
+run(`
+  record={rounds:[{}],failures:[{camera_id:"right",seq:9,group:23,t:8,reason:"lost"}],capture_issues:[]};
+  sortie={points:[{index:4,group:11,t:4,photo_no:"A-N-1",aisle_id:"A",level:1,faces:{left:"north",right:"south"}}],
+    clearance:{},coverage:{transitions:[{from_aisle:"A",to_aisle:"B",start_t:8}]},products:{},receipt_issues:[]};
+  cameraIDs=["left","down","right"];position=23;revision=5;selected=null;
+`);
+el("slider").value=23;
+el("time").textContent="00:08.000";
+function focus(camera) {
+  const prior = run("[position,revision,tab,selected]");
+  el("lens").value=camera;el("lens").onchange();
+  assert.deepEqual(run("[position,revision,tab,selected]"),prior);
+  assert.equal(el("slider").value,23);
+  assert.equal(el("time").textContent,"00:08.000");
+  assert.deepEqual(panels.map(p=>p.classes.has("focused")),["left","down","right"].map(k=>k===camera));
+}
+run('tab="turns"'); focus("right");
+assert(el("list").innerHTML.includes("A → B"));
+run('tab="issues"'); focus("right");
+assert(el("list").innerHTML.includes('data-group="23"'));
+focus("down"); assert(el("list").innerHTML.includes("没有匹配的异常记录"));
+el("clear").onclick();
+assert.equal(run("tab"),"issues");
+assert.equal(run("revision"),5);
+assert(el("list").innerHTML.includes("lost"));
+run('tab="points"'); el("lane").value="A";el("face").value="north";el("level").value="1";
+focus("right");assert(el("list").innerHTML.includes("没有匹配的检查点"));
+run("selected=sortie.points[0]");focus("right");
+assert(el("point").innerHTML.includes("筛选外") && el("point").value==4);
+focus("left");
+assert(!el("point").innerHTML.includes("筛选外") && el("point").value==4);
+assert(el("list").innerHTML.includes('class="active"'));
+run("selected=null; sortie.points=[]");focus("right");
+assert(el("list").innerHTML.includes("本轮没有检查点记录"));
+"""
+    subprocess.run(["node", "-e", probe, str(script)], check=True)
+
+
 def test_bounded_image_workers_preserve_source_order(monkeypatch):
     """Force the second decoder to finish first, without relying on sleep timing."""
     monkeypatch.setattr(evidence, "_workers", lambda: 2)
