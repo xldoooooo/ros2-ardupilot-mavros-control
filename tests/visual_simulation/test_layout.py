@@ -16,6 +16,7 @@ from visual_simulation.layout import (
     layout_changes,
     layout_digests,
     layout_hash,
+    layout_scene,
     load_layout,
     resolve_markers,
     save_layout,
@@ -43,6 +44,15 @@ def test_exchange_templates_and_landmarks(name, farm, n, bays, species):
     for i, aisle in enumerate(report["aisles"]):
         assert report["racks"][i + 1]["id"] == aisle["north_rack"]
         assert aisle["center_y_m"] == pytest.approx(i * (aisle["width_m"] + 0.7))
+
+
+def test_archived_expanded_scene_preserves_mesh_revision():
+    layout = default_layout("fuyang", 2, bays=2)
+    archived = layout_scene(layout, mesh_version=1)
+    assert load_scene(archived)["world"]["crop"]["mesh_version"] == 1
+    assert editable_scene(archived) == layout
+    with pytest.raises(ValueError, match="几何版本"):
+        layout_scene(layout, mesh_version=-1)
 
 
 def test_editor_round_trip_keeps_local_anchors_and_independent_calibration(tmp_path):

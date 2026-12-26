@@ -74,13 +74,13 @@ def test_edited_racks_markers_and_paired_stops():
     inspected = build_plan(layout)
     assert inspected["waypoints"][1]["x"] == pytest.approx(1 - 0.107)
     assert inspected["cells"][10]["z"] == pytest.approx(inspected["cells"][11]["z"])
-    layout["targets"] = [dict(id=1, center=[3.1, 0.42, 0.46]), dict(id=2, center=[3.1, -0.42, 0.46])]
+    layout["targets"] = [{"id": 1, "center": [3.1, 0.42, 0.46]}, {"id": 2, "center": [3.1, -0.42, 0.46]}]
     updated = build_plan(layout)
     assert updated["checkpoints"][0]["x"] == 3.1
     layout["targets"][1]["center"][0] -= 0.9
     with pytest.raises(ValueError, match="越出"):
         build_plan(layout)
-    layout["targets"] = [dict(id=999, size=[0.04, 0.006, 0.04])]
+    layout["targets"] = [{"id": 999, "size": [0.04, 0.006, 0.04]}]
     with pytest.raises(ValueError):
         build_plan(layout)
 
@@ -103,7 +103,7 @@ def test_plan_edits_cannot_delete_an_end_gate_or_relabel_a_connection():
 
 def test_manual_sweep_never_shortcuts_across_racks_or_uses_stale_references():
     scene = layout_scene(default_layout(aisles=2, bays=1))
-    a = dict(x=3, y=0, z=1.25, yaw_deg=0)
+    a = {"x": 3, "y": 0, "z": 1.25, "yaw_deg": 0}
     b = dict(a, y=1.7)
     with pytest.raises(ValueError, match="净空不足"):
         check_path(scene, [b], start=a)
@@ -119,3 +119,11 @@ def test_manual_sweep_never_shortcuts_across_racks_or_uses_stale_references():
             changed["world"][key][0]["center"][2] += 0.01
         with pytest.raises(ValueError, match="航线|标牌"):
             preflight(changed)
+
+
+def test_frozen_native_mesh_version_is_checked_independently_of_editor_default():
+    scene = layout_scene(default_layout(aisles=1, bays=1), mesh_version=1)
+    assert preflight(scene)["plan_hash"] == scene["inspection_plan"]["plan_hash"]
+    scene["world"]["crop"]["mesh_version"] = 999
+    with pytest.raises(ValueError, match="几何版本"):
+        preflight(scene)

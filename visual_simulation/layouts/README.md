@@ -17,6 +17,7 @@ src=visual_simulation/layouts/two.json
 
 - [富阳](fuyang.json) 架长 30 m，5 道各宽 1.00 m。 [建德](jiande.json) 架长 40 m，5 道各宽 0.90 m。单遍中心线分别为 150 m、200 m。每廊换层往返、联络、校准和返程计入实际航程。
 - [两廊](two.json)、[三廊](three.json)、[生菜](lettuce.json) 为 3 跨 × 2 m 的短布局。可用 `"$p" -m visual_simulation.layout --farm jiande --aisles 3 --bays 4 --species tomato --output "$d/new.json"` 创建副本。尺寸和廊数来自任务估算及旧模型初值，端部为推定值，模板的 `sources.measured` 为空。
+- [反向生菜](pair-reverse-lettuce.json) 和 [东端封闭](pair-closed.json) 均为富阳两廊两跨，仅巡检第 2 层。前者机头反向，经东端换廊，后者沿草莓架折回西端换廊。两者各有 4 个检查点、8 个拍摄目标。
 - 用 [错版样例](wrong-version.json) 替换 `$src` 应拒绝并指明 `schema_version`。草稿可用 `save_layout(layout, path, draft=True)` 另存。编辑器以 `load_layout(path, draft=True)` 读回，修复后去除 `draft` 并重新校验。草稿不能派发。
 
 ## 交换字段
