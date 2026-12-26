@@ -6,6 +6,10 @@
 #include "Camera/CameraActor.h"
 #include "Misc/FileHelper.h"
 #include "RHI.h"
+#include "EngineModule.h"
+#include "RenderCommandFence.h"
+#include "RendererInterface.h"
+#include "RenderingThread.h"
 
 #if PLATFORM_WINDOWS
 #include "Windows/WindowsHWrapper.h"
@@ -15,11 +19,50 @@
 #include "Windows/HideWindowsPlatformTypes.h"
 #endif
 
+// Optional audit of actual pre-upscale rects, including any additional views.
+// The renderer writes plain samples only. No per-frame GPU readback or I/O.
+struct FFarmViewTrace
+{
+    struct FSample
+    {
+        uint64 Stamp;
+        FIntPoint Size;
+        double M00, M11;
+    };
+    TArray<FSample> Rows;
+    FDelegateHandle Handle;
+    FString Options = TEXT("qpc,gi,hwrt,cache,cache_side,cache_updates,world_grid,probe_spacing,probe_side,")
+                      TEXT("megalights,light_downsample,light_spp,mirror_divisor,")
+                      TEXT("light_level,light_min,light_max,light_count,plants_per_m,vigor\n");
+
+    void Capture(FPostOpaqueRenderParameters& View)
+    {
+        Rows.Add({FPlatformTime::Cycles64(), View.ViewportRect.Size(), View.ProjMatrix.M[0][0], View.ProjMatrix.M[1][1]});
+    }
+
+    void Save(const FString& File) const
+    {
+        FString Views(TEXT("qpc,width,height,m00,m11\n"));
+        Views.Reserve(Rows.Num() * 60);
+        for (const FSample& V : Rows)
+            Views += FString::Printf(TEXT("%llu,%d,%d,%.8f,%.8f\n"), V.Stamp, V.Size.X, V.Size.Y, V.M00, V.M11);
+        auto Write = [&](const TCHAR* Name, const FString& Csv)
+        {
+            const FString Path = FPaths::GetPath(File) / FPaths::GetCleanFilename(File).Replace(TEXT("explore-events"), Name);
+            if (!FFileHelper::SaveStringToFile(Csv, *Path, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM))
+                UE_LOG(LogFarm, Error, TEXT("Could not write render trace %s"), *Path);
+        };
+        Write(TEXT("explore-views"), Views);
+        Write(TEXT("explore-cvars"), Options);
+    }
+};
+
 class FFarmEventLog
 {
 public:
     FString Buffer = TEXT("qpc,event,scene,aisle,camera,frame,eye_x_cm,eye_y_cm,eye_z_cm,scale,aa,vsync,max_fps,dynamic_res,quality,lights,budget_mib,usage_mib,shared_budget_mib,shared_mib,source_s\n");
     FString File;
+    TSharedPtr<FFarmViewTrace, ESPMode::ThreadSafe> Trace;
     int32 Scale = 0, AA = 0, VSync = 0, Rate = 0, Dynamic = 0;
     double Budget = -1, Local = -1, OtherBudget = -1, Shared = -1, Last = -1;
 #if PLATFORM_WINDOWS
@@ -33,6 +76,16 @@ public:
         if (FPaths::FileExists(File))
             File = Folder / FString::Printf(TEXT("explore-events-%llu.csv"), FPlatformTime::Cycles64());
         Buffer.Reserve(512 * 1024);
+        if (FParse::Param(FCommandLine::Get(), TEXT("ExploreViewTrace")))
+        {
+            Trace = MakeShared<FFarmViewTrace>();
+            Trace->Rows.Reserve(8192);
+            ENQUEUE_RENDER_COMMAND(StartFarmViewTrace)([Data=Trace, Renderer=&GetRendererModule()](FRHICommandListImmediate&)
+            {
+                Data->Handle = Renderer->RegisterPostOpaqueRenderDelegate(
+                    FPostOpaqueRenderDelegate::CreateSP(Data.ToSharedRef(), &FFarmViewTrace::Capture));
+            });
+        }
 #if PLATFORM_WINDOWS
         // Some drivers enumerate the same PCI ID more than once. Ask the
         // rendering device for its actual locally unique adapter identifier.
@@ -45,7 +98,20 @@ public:
                Adapter.IsValid(), *GRHIAdapterName, *File);
 #endif
     }
-    void Sample(bool Force)
+    ~FFarmEventLog()
+    {
+        if (!Trace) return;
+        ENQUEUE_RENDER_COMMAND(EndFarmViewTrace)([Data=Trace, Renderer=&GetRendererModule()](FRHICommandListImmediate&)
+        {
+            Renderer->RemovePostOpaqueRenderDelegate(Data->Handle);
+        });
+        FRenderCommandFence Fence;
+        Fence.BeginFence();
+        Fence.Wait();
+        Trace->Save(File);
+    }
+
+    void Sample(bool Force, const FFarmSite* Site)
     {
         const double Now = FPlatformTime::Seconds();
         if (!Force && Now-Last < .25) return;
@@ -60,6 +126,42 @@ public:
         VSync = Read(TEXT("r.VSync"));
         Rate = Read(TEXT("t.MaxFPS"));
         Dynamic = Read(TEXT("r.DynamicRes.OperationMode"));
+        if (Trace)
+        {
+            Trace->Options += FString::Printf(TEXT("%llu"), FPlatformTime::Cycles64());
+            for (const TCHAR* CVar : {
+                 TEXT("r.DynamicGlobalIlluminationMethod"), TEXT("r.Lumen.HardwareRayTracing"),
+                 TEXT("r.Lumen.ScreenProbeGather.RadianceCache"),
+                 TEXT("r.Lumen.ScreenProbeGather.RadianceCache.ProbeResolution"),
+                 TEXT("r.Lumen.ScreenProbeGather.RadianceCache.NumProbesToTraceBudget"),
+                 TEXT("r.Forward.WorldLightGrid.Resolution"),
+                 TEXT("r.Lumen.ScreenProbeGather.DownsampleFactor"),
+                 TEXT("r.Lumen.ScreenProbeGather.TracingOctahedronResolution"),
+                 TEXT("r.MegaLights.Allowed"), TEXT("r.MegaLights.DownsampleMode"),
+                 TEXT("r.MegaLights.NumSamplesPerPixel"), TEXT("r.Lumen.Reflections.DownsampleFactor")})
+                Trace->Options += FString::Printf(TEXT(",%d"), Read(CVar));
+            // Read actual dimmer values. The event's lights field is only the UI selection.
+            int32 Count = 0;
+            double Sum = 0, Min = 1., Max = 0.;
+            if (Site)
+            {
+                for (int32 A = 0; A < Site->Map.Aisles.Num(); ++A)
+                {
+                    const int32 Circuits = Site->Lights.Count(A);
+                    for (int32 I = 0; I < Circuits; ++I)
+                    {
+                        const double Level = Site->Lights.Level(A, I);
+                        Sum += Level;
+                        Min = FMath::Min(Min, Level);
+                        Max = FMath::Max(Max, Level);
+                        ++Count;
+                    }
+                }
+            }
+            Trace->Options += FString::Printf(TEXT(",%.6f,%.6f,%.6f,%d,%.6f,%.6f\n"),
+                Count ? Sum / Count : -1., Count ? Min : -1., Count ? Max : -1., Count,
+                Count ? Site->Map.PlantsPerM : -1., Count ? Site->Map.Display.Vigor : -1.);
+        }
 #if PLATFORM_WINDOWS
         if (Adapter)
         {
@@ -91,7 +193,7 @@ void FFarmExplore::Record(const TCHAR* Name)
         Events = MakeShared<FFarmEventLog>(Folder);
     }
     auto& T = *Events;
-    T.Sample(FCString::Strcmp(Name,TEXT("frame")) != 0);
+    T.Sample(FCString::Strcmp(Name,TEXT("frame")) != 0, bLoaded ? Site.Get() : nullptr);
     const bool Valid = bLoaded && Farm.Replay.IsValidIndex(Farm.Step);
     const FVector P = Farm.Observer ? Farm.Observer->GetActorLocation() : FVector::ZeroVector;
     const FString Scene = Site ? Site->Map.LayoutId.Replace(TEXT(","),TEXT("_")) :

@@ -441,7 +441,9 @@ void FFarmPainter::Pause()
     Button({100,863,240,47},TEXT("场景设置"),A::Map);
     Button({354,863,240,47},TEXT("传感器与载荷"),A::Rig);
     Label(656,272,TEXT("观察视角"),28,White,true);
-    Label(1820,274,TEXT("F2    切换镜头"),20,Silver,false,1);
+    Label(1820,274,S.CanFrameAisle() ? TEXT("F3    富阳参考机位        F2    切换镜头") :
+          S.LocalPlayback() ? TEXT("R    切换回放速度        F2    切换镜头") :
+          TEXT("F2    切换镜头"),20,Silver,false,1);
     const TCHAR* Views[] = {TEXT("aisle"),TEXT("reverse"),TEXT("inspect"),TEXT("craft")};
     for (int32 I = 0; I < int32(EFarmCamera::Count); ++I)
     {
@@ -511,7 +513,7 @@ void FFarmPainter::Settings()
             Label(X+69,Y-1,Keys[I],21,White,true,.5f);
             Label(X+167,Y-1,Labels[I],24);
         }
-        Label(462,901,TEXT("自由视角只移动观察相机。暂停后仍可飞行观察。"),22,Silver);
+        Label(462,901,TEXT("自由视角暂停后仍可移动。富阳模板用 F3 切换参考机位。R 切换本地回放速度。"),22,Silver);
         Button({1560,866,260,68},TEXT("返回"),A::Back,0,true,true);
         return;
     }
@@ -614,6 +616,8 @@ void FFarmPainter::Hud()
         {
             Box({56,168,Live ? 670.f : 510.f,50},Ink(0x0E1419,.82f));
             Label(84,193,S.SourceStatus(),19,White);
+            if (S.LocalPlayback())
+                Label(541,193,S.bRealtimeReplay ? TEXT("R   原速") : TEXT("R   逐帧"),19,Silver,false,1);
         }
     }
     else if (S.Site && S.Site->bExternal)

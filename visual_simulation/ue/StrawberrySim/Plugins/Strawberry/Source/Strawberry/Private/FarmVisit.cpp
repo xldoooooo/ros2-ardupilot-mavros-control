@@ -154,6 +154,7 @@ void FFarmExplore::CheckDensity()
     }
     if (bHoldVelocity) { Farm.SettleMotion(); bHoldVelocity = false; }
     Observe(0);
+    if (Events) Record(TEXT("frame"));
     if (++CheckWait < (Sequence && CheckStep%7 != 0 ? 2 : 32)) return;
     const FString Name = FString::Printf(TEXT("site-%02d.png"), CheckStep++);
     FScreenshotRequest::RequestScreenshot(Farm.Output / Name, false, false);
@@ -174,8 +175,14 @@ void FFarmExplore::CheckSite()
     int32 Length = Count + 10;
     FParse::Value(Cmd, TEXT("SiteViews="), Length);
     const bool Reference = FParse::Param(Cmd, TEXT("ReferenceCheck"));
+    const bool AisleKeys = FParse::Param(Cmd, TEXT("AisleKeyCheck"));
     // Measured closed-loop snapshots at peak bending and adjacent settled states.
     const bool Wind = FParse::Param(Cmd,TEXT("WindCheck"));
+    if (AisleKeys)
+    {
+        if (Wind || Reference) return Farm.Stop(false);
+        Length = 4;
+    }
     if (Wind)
     {
         if (!Site->bRecorded || Farm.Replay.Num() != 43420 ||
@@ -190,7 +197,29 @@ void FFarmExplore::CheckSite()
                *Site->Map.LayoutId, CheckStep, Site->bRecorded);
         return FinishCheck();
     }
-    if (!CheckWait)
+    if (AisleKeys && !CheckWait)
+    {
+        // Exercise the same input handler and lens restoration as the live viewer.
+        if (!CheckStep)
+        {
+            bHUD = false;
+            bPaused = true;
+            SetCamera(EFarmCamera::Free);
+            if (!CanFrameAisle()) return Farm.Stop(false);
+        }
+        else Key(EKeys::F3);
+        MessageTime = 0;
+        const auto* Lens = Farm.Observer->GetCameraComponent();
+        constexpr int32 Order[] = {0, 1, 3, 0};
+        if (FramedAisle != Order[CheckStep] ||
+            (FramedAisle && (Lens->PostProcessSettings.DepthOfFieldFstop != 9.f ||
+                             Lens->PostProcessSettings.DepthOfFieldFocalDistance != 255.f)) ||
+            (CheckStep == 3 && (!Eye.Equals(ReturnEye) || !Look.Equals(ReturnLook) ||
+                                Lens->bOverrideAspectRatioAxisConstraint || Lens->FieldOfView != 78.f ||
+                                Lens->PostProcessSettings.DepthOfFieldFocalDistance != 0.f)))
+            return Farm.Stop(false);
+    }
+    else if (!CheckWait)
     {
         bHUD = false;
         MessageTime = 0;

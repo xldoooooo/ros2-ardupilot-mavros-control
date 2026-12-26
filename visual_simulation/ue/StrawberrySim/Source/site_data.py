@@ -59,6 +59,15 @@ def _check_summary(report, scene, key):
             or report.get("scene") != scene["farm"]
             or report.get("generator_version", scene["generator_version"]) != scene["generator_version"]):
         raise ValueError(f"{key} incompatible replay summary")
+    # Unchanged planting layouts can be exported against different hall geometry.
+    mesh = scene.get("mesh_version", 1)
+    if "mesh_version" in report and (
+            not _integer(mesh) or not mesh or not _integer(report["mesh_version"]) or report["mesh_version"] != mesh):
+        raise ValueError(f"{key} incompatible mesh version")
+    if "hall_hash" in report and (
+            not isinstance(report["hall_hash"], str) or not re.fullmatch("[0-9a-f]{64}", report["hall_hash"])
+            or report["hall_hash"] != scene.get("hall_hash")):
+        raise ValueError(f"{key} incompatible hall hash")
     digests = report.get("layout_digests", {})
     if not isinstance(digests, dict) or any(k not in scene or scene[k] != v for k, v in digests.items()):
         raise ValueError(f"{key} mismatched layout digests")
@@ -219,6 +228,7 @@ def _collect(source, output):
         if scene.get("organ_stride", 44) != 44 or organs.stat().st_size != scene["organ_count"] * 44:
             raise ValueError(f"{key} missing or incomplete organs")
         summary = fields[key] = {k: scene[k] for k in ("layout_id", "revision", "layout_hash", "organ_count")}
+        summary.update({k: scene[k] for k in ("mesh_version", "hall_hash") if k in scene})
         summary.update(_replay(source / prefix, scene, include))
     with (output / "site-manifest.json").open("x", encoding="utf-8") as out:
         json.dump(dict(schema_version=1, fields=fields, files=files), out, indent=2)

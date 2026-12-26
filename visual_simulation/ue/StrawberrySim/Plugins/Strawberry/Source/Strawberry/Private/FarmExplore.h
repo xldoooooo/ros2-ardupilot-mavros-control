@@ -71,6 +71,8 @@ public:
     double SourceTime() const;
     double ViewTime() const;
     bool WalkingRoute() const;
+    bool LocalPlayback() const;
+    bool CanFrameAisle() const;
     void SetLevel(int32 Index, float Value);
     int32 ConfirmSeconds() const;
     const FFarmCard& Info() const;
@@ -94,6 +96,7 @@ public:
     int32 Category = 0;
     FFarmSettings Applied, Draft;
     bool bPlaying = false, bPaused = false, bEnded = false, bHUD = false;
+    bool bRealtimeReplay = false;
     float Speed = 1.2f; // m/s, an indoor walking pace.
     FFarmTimings Timings;
     float SincePage = 0, MessageTime = 0;
@@ -133,6 +136,10 @@ private:
     double Budget = 0, Angle = 0;
     FVector Eye, Velocity = FVector::ZeroVector;
     FRotator Look;
+    int32 FramedAisle = 0;
+    FVector ReturnEye = FVector::ZeroVector;
+    FRotator ReturnLook = FRotator::ZeroRotator;
+    void FrameAisle();
     void Show(EFarmPage To);
     void Start();
     void EnterSite(TSharedPtr<FFarmSite> Next);
