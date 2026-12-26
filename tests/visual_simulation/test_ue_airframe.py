@@ -75,6 +75,26 @@ def test_gimbal_clears_fixed_faces_during_levelling(aircraft):
     assert np.all(np.where(inside, height, distance) > radius)
 
 
+def _check_guard_clearance(fixed, faces, hub, rotor):
+    """Cut through the guard at the blade plane, including the long edges between its end caps."""
+    heights = fixed[faces, 2] - hub[2]
+    cuts = (heights.min(axis=1) < 0) & (heights.max(axis=1) > 0)
+    tri = fixed[faces[cuts], :3] - hub
+    other = np.roll(tri, -1, axis=1)
+    crossed = (tri[:, :, 2] < 0) != (other[:, :, 2] < 0)
+    start = tri[crossed]
+    edge = other[crossed] - start
+    section = start[:, :2] - edge[:, :2] * (start[:, 2:] / edge[:, 2:])
+    a, b = section[::2], section[1::2]
+    # Exclude the 21 mm hub and blade attachment zone.
+    film = rotor[rotor[:, 13] == EXPOSURE, :2]
+    radii = np.linalg.norm(film, axis=1)
+    away = np.maximum(np.linalg.norm(a, axis=1), np.linalg.norm(b, axis=1)) > .021
+    delta = b[away] - a[away]
+    t = np.clip(-(a[away] * delta).sum(axis=1) / np.maximum((delta**2).sum(axis=1), 1e-20), 0, 1)
+    assert np.linalg.norm(a[away] + t[:, None] * delta, axis=1).min() > radii.max()
+
+
 @pytest.mark.parametrize("model", ["03", "04"])
 def test_interchangeable_airframes(aircraft, tmp_path, model):
     """Read the actual UE buffers and compare every motor against 01."""
@@ -122,6 +142,7 @@ def test_interchangeable_airframes(aircraft, tmp_path, model):
                 for key, center in pivots.items():
                     if not key.startswith("rotor"):
                         continue
+                    _check_guard_clearance(v, faces, center, original[key][0])
                     radius = np.linalg.norm(v[:, :2] - center[:2], axis=1)
                     band = v[np.isclose(radius, .02) & np.isclose(v[:, 2], .0086)]
                     assert len(band) and np.all(band[:, 13] == 0)

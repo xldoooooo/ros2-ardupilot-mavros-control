@@ -522,14 +522,15 @@ def _bridge(m, half, rim):
                     "ink",
                     16,
                 )
-        for pos in (-span, 0, span):
-            m.shell(
-                center + pos * side + (low + high) * 0.5 * Z,
-                (7.6, 7, high - low),
-                "ink",
-                1,
-                (a, side, Z),
-            )
+        # _guard already joins both ends with round spacers. A second square
+        # spacer at either joint would intrude into the swept blade tips.
+        m.shell(
+            center + (low + high) * 0.5 * Z,
+            (7.6, 7, high - low),
+            "ink",
+            1,
+            (a, side, Z),
+        )
 
 
 def components(rig, model):
