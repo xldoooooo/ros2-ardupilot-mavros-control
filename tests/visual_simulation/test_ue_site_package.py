@@ -130,6 +130,36 @@ def _reject(data, tmp_path):
     assert not (out / "data/site").exists()
 
 
+@pytest.mark.parametrize("changes", [
+    {"mesh_version": 2}, {"hall_hash": "e" * 64}, {"mesh_version": True},
+    {"mesh_version": 3.0}, {"hall_hash": None},
+])
+def test_same_layout_does_not_permit_another_hall(data, tmp_path, changes):
+    folder = data / "fields/fuyang"
+    scene = dict(_read(folder / "scene.json"), mesh_version=3, hall_hash="d" * 64)
+    _write(folder / "scene.json", scene)
+    report = dict(_record(folder, 2), mesh_version=3, hall_hash=scene["hall_hash"])
+    report.update(changes)
+    _write(folder / "summary.json", report)
+    _reject(data, tmp_path)
+
+
+def test_matching_hall_and_older_recording_without_hall_fields(data, tmp_path):
+    for key in ("fuyang", "jiande"):
+        folder = data / "fields" / key
+        scene = dict(_read(folder / "scene.json"), mesh_version=3, hall_hash="d" * 64)
+        _write(folder / "scene.json", scene)
+        report = _record(folder, 2)
+        if key == "fuyang":
+            report.update(mesh_version=3, hall_hash=scene["hall_hash"])
+        _write(folder / "summary.json", report)
+    package = tmp_path / "portable"
+    site_data.stage(data, package)
+    fields = _read(package / "data/site-manifest.json")["fields"]
+    assert fields["fuyang"]["mesh_version"] == 3 and fields["fuyang"]["hall_hash"] == "d" * 64
+    assert fields["jiande"]["states"] == 8
+
+
 @pytest.mark.parametrize("stem", ["../private", r"..\private", r"C:\files\secret", r"\\srv\file",
                                   "replay:alternate", "replay-001", "replay-2", "replay-003", "replay"])
 def test_volume_stems_are_not_user_paths(data, tmp_path, stem):

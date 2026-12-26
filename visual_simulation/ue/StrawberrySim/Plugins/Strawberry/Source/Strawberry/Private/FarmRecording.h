@@ -3,13 +3,15 @@
 
 #include "FarmMode.h"
 
+class FJsonObject;
+
 class FFarmRecording
 {
 public:
     // Called by a worker before the old scene is retired. Only the small pose
     // index stays in memory. Sparse organ states are read on demand.
     static TSharedPtr<FFarmRecording> Open(const FString& Folder, const FString& Farm,
-        const FString& Layout, int32 Revision, const FString& Hash, int32 Organs);
+        const FJsonObject& Scene);
     TArray<FFarmFrame> Frames;
     bool Audit(const FString& Folder);
     bool Payload(const FFarmFrame& Frame, TConstArrayView<uint8>& Data);

@@ -128,6 +128,22 @@ void FFarmSettings::ApplyRendering() const
     Set(TEXT("r.DepthOfFieldQuality"), Value[Focus] * 2);
     Set(TEXT("r.BloomQuality"), Value[Bloom] * 5);
     Set(TEXT("r.VolumetricFog"), Value[Fog]);
+    // Reproducible viewer-only profiling in Shipping. Never store these
+    // overrides in a user's quality preset or in the engine configuration.
+    const TCHAR* Cmd = FCommandLine::Get();
+    if (FParse::Param(Cmd, TEXT("ExploreTiming")))
+    {
+        int32 Updates;
+        if (FParse::Value(Cmd, TEXT("ExploreProbeUpdates="), Updates) && Updates >= 8 && Updates <= 350)
+            Set(TEXT("r.Lumen.ScreenProbeGather.RadianceCache.NumProbesToTraceBudget"), Updates);
+        if (FParse::Param(Cmd, TEXT("ExploreGrid32")))
+            Set(TEXT("r.Forward.WorldLightGrid.Resolution"), 32);
+        // Respect an explicit diagnostic grid after applying the preset.
+        // The generated profile's implicit 4K setting is not an override.
+        int32 Grid;
+        if (FParse::Value(Cmd, TEXT("LightDownsample="), Grid) && Grid >= 0 && Grid <= 2)
+            Set(TEXT("r.MegaLights.DownsampleMode"), Grid);
+    }
     UE_LOG(LogFarm, Display, TEXT("Interactive preset=%d scale=%d GI=%d HW=%d mirror=%d direct=%d plants=%d"),
            Value[Preset], Scales[Value[Scale]], Value[GI], Value[Hardware], Value[Reflections], Value[Shadows], Value[Plants]);
 }

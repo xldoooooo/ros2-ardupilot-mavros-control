@@ -57,6 +57,18 @@ def _probe_edges(rows, cols):
     return np.unique(np.concatenate(probes), axis=0).T
 
 
+@cache
+def _blade_probes(shape):
+    blocks = []
+    grid = np.arange(np.prod(shape)).reshape(shape)
+    for lod, rounded in ((0, False), (1, False), (1, True), (2, False), (3, False)):
+        p = grid[_samples(shape, lod, rounded=rounded)]
+        a, b, c, d = p[:-1, :-1], p[:-1, 1:], p[1:, :-1], p[1:, 1:]
+        for tri in ((a, b, d), (a, d, c)):
+            blocks.append(np.stack(tri, axis=-1).reshape(-1, 3))
+    return np.concatenate(blocks).astype("i4")
+
+
 class _Trusses:
     """Reserve the actual berries, blossoms and pedicels before placing leaves."""
 
@@ -77,6 +89,29 @@ class _Trusses:
         self.scene = EmbreeScene()
         TriangleMesh(self.scene, np.ascontiguousarray(xyz, dtype="f4"), faces.astype("i4"))
         self.importance = np.where(stalk[faces[:, 0]], 0.45, 8.0)
+
+        # The large triangles of the distant leaf can contain an entire
+        # pedicel, including its cross section, between two sample edges.
+        branch = faces[stalk[faces[:, 0]] & (v[faces[:, 0], 9] > 0.1)]
+        edges = np.stack((branch, np.roll(branch, 1, axis=1)), axis=2).reshape(-1, 2)
+        indices = np.unique(np.sort(edges, axis=1), axis=0)
+        self.ends = v[indices, :3]
+        self.lo = self.ends.min(axis=1)
+        self.hi = self.ends.max(axis=1)
+
+    def crosses(self, blade, shape):
+        from embreex.mesh_construction import TriangleMesh
+        from embreex.rtcore_scene import EmbreeScene
+
+        overlap = (self.hi >= blade.min(axis=0)) & (self.lo <= blade.max(axis=0))
+        edges = self.ends[overlap.all(axis=1)]
+        if not len(edges):
+            return False
+        scene = EmbreeScene()
+        TriangleMesh(scene, np.ascontiguousarray(blade, dtype="f4"), _blade_probes(shape))
+        a, b = edges.transpose(1, 0, 2)
+        return (scene.run(np.ascontiguousarray(a, dtype="f4"), np.ascontiguousarray(b - a, dtype="f4"),
+                          dists=np.full(len(edges), .999, "f4"), query="OCCLUDED") >= 0).any()
 
     def cost(self, poses, grid):
         a, b = _probe_edges(*grid)
@@ -137,8 +172,19 @@ def _fit_blade(xyz, half, depth, overhang, height, trusses):
             # Keep a hanging trifoliate over the lip whenever a clear pose
             # exists there, instead of lifting all lower blades into a row.
             cost += 0.52 * np.clip((paths[:, :, 2].min(axis=1) - low) / 0.045, 0, 1)
-        pick = (cost + trusses.cost(paths, xyz.shape[:2])).argmin()
+        total = cost + trusses.cost(paths, xyz.shape[:2])
+        pick = total.argmin()
         best = paths[pick]
+        # Hanging stalks leave room for a second swing over the lip.
+        # On the shelf that space is reserved for the fruit itself.
+        if overhang >= _HANGING_CLEARANCE and trusses.crosses(best, xyz.shape[:2]):
+            for alt in np.argsort(total, kind="stable")[1:40]:
+                if total[alt] > total[pick] + 3.2:
+                    break
+                if not trusses.crosses(paths[alt], xyz.shape[:2]):
+                    pick = alt
+                    best = paths[pick]
+                    break
     return best.reshape(xyz.shape), scales[pick]
 
 
@@ -266,8 +312,8 @@ def _folds(xyz, row, shape, lateral, droop, tile):
     for side in (-1, 1):
         point = center.copy()
         phase = wave + side * skew + 0.36 * high * np.sin(12 * f + 3 * shape)
-        groove = (0.5 + 0.5 * np.cos(phase)) ** 2.5
-        depth = (0.125 + 0.026 * np.cos(17 * f + 4 * shape + side)) * high ** 0.45
+        groove = (0.5 + 0.5 * np.cos(phase)) ** 1.81
+        depth = (0.15 + 0.028 * np.cos(17 * f + 4 * shape + side)) * high ** 0.45
         for j, reach in enumerate(cuts[1:], 1):
             a = 0.5 * (reach + cuts[j - 1])
             tilt = opening - curl * a**1.6 + side * 0.12 * np.sin(4.2 * f + shape)
@@ -276,6 +322,9 @@ def _folds(xyz, row, shape, lateral, droop, tile):
             r = width * (reach - cuts[j - 1])
             point += ray * r[:, None]
             advance = sweep[:, j] * length
+            if j == 3:
+                # Leave the shoulders fixed and round the two flanks of each tooth.
+                advance += 0.005 * length * high * np.sin(phase)
             margin = width * depth * groove * reach**4
             if j < 3:
                 # Use the same longitudinal coordinate as the surface.
@@ -283,7 +332,7 @@ def _folds(xyz, row, shape, lateral, droop, tile):
                 fold = (0.027 if j == 1 else 0.030) * pads * high**0.5
             else:
                 channel = (0.5 + 0.5 * np.cos(phase))**2
-                fold = (0.4 - channel) * 0.032
+                fold = (0.4 - channel) * 0.042
                 fold *= 0.92 + 0.22 * np.sin(10 * f + shape * 11 + side)
             fold += (0.067 * np.sin(15 * f + 4 * shape + side)) * reach**4
             relief = relief_scale * fold * high**0.5
@@ -345,6 +394,10 @@ class _Crop:
         for mesh in self.meshes:
             lod = mesh.lod
             steps = (2, 1, 1, 1)[lod] if short else (6, 4, 2, 1)[lod]
+            # At the far level a straight chord to a low fork can cut the
+            # tray rim. Retain the middle of that petiole over the gutter.
+            if lod == 3 and not short and points[0][2] < 0 and points[-1][2] < 0.049 and points[-1][1] < 0.10:
+                steps = 2
             t = np.linspace(0, 1, steps + 1)
             p = _curve(*points, t[:, None])
             weights = begin + (end - begin) * t
@@ -371,7 +424,7 @@ class _Crop:
             chord = (xyz[-1, 3] - xyz[0, 3]) / scale**2
             across = xyz[:, -1] - xyz[:, 0]
             axis = _unit(np.cross(chord, across))
-        rounded = size[1] == 7 and xyz[..., 2].min() < 0.045 and xyz[..., 1].min() < 0.075
+        rounded = size[1] == 7 and xyz[..., 2].min() < 0.033 and xyz[..., 1].min() < 0.075
         u, v, weight = (np.broadcast_to(a, size) for a in (u, v, weight))
         for mesh in self.meshes:
             lod = mesh.lod
@@ -709,6 +762,14 @@ def _strawberry(crop, full, root, rng, vigor, heading, springs):
             height += recess * 1.2
             reach = max(0.025, reach - 0.64 * recess)
         fork = root + reach * outward + Z * height * (0.85 + 0.23 * density)
+        # Mature outer petioles bow below the upright heart. Stagger the
+        # forks along the slot before testing them against fruit and buds.
+        spread = 0.
+        if k == 7 or trailing or extra in (0, 2):
+            spread = np.clip((0.056 - fork[1]) / 0.041, 0., 1.) * np.clip((age - 0.68) / 0.270, 0., 1.)
+            spread *= np.clip((crop.leaf_room - 0.040) / 0.012, 0., 1.)
+            swing = sin(3.2 * angle + 1.1 * k + 0.88)
+            fork += spread * (0.047 * swing * X - 0.019 * Y - (0.045 + 0.010 * swing) * Z)
         if crop.trusses:
             # The three petiolules leave this node together. A node close
             # to a bud cannot be freed by rotating blades about their tips.
@@ -717,10 +778,10 @@ def _strawberry(crop, full, root, rng, vigor, heading, springs):
                 distance = np.linalg.norm(delta)
                 if distance < radius + 0.015:
                     fork += _unit(delta) * (radius + 0.015 - distance)
-            fork[2] = np.clip(fork[2], 0.049, 0.236)
+            fork[2] = np.clip(fork[2], 0.049 - 0.018 * spread, 0.236)
         clearance = 0.102 if fork[1] < 0.145 else 0.066
         fork[0] = np.clip(fork[0], -crop.half + clearance, crop.half - clearance)
-        fork[1] = np.clip(fork[1], 0.012 + 1.1 * recess, crop.depth - 0.062)
+        fork[1] = np.clip(fork[1], 0.012 + 1.1 * recess - 0.011 * spread, crop.depth - 0.062)
         # Front leaves sharing a narrow opening need more lateral space.
         # Fade out the correction inside the rack and on young rosettes.
         fan = np.clip((0.038 - fork[1]) / 0.018, 0., 1.) * np.clip((age - 0.76) / 0.19, 0., 1.)
@@ -761,6 +822,12 @@ def _strawberry(crop, full, root, rng, vigor, heading, springs):
                     ray = _unit(ray + fan * (0.12 * lateral * X - 0.38 * Y))
                     rise += fan * 0.73 * (-0.128 + 0.037 * tilt - rise)
                     side *= 1 + 0.07 * fan
+            # Open the leaflets sideways as the petiole turns over the lip.
+            if spread > 0. and rise < -0.05:
+                shift = sin(3.2 * angle + 2.37 * k + 1.5 * lateral)
+                ray = _unit(ray + spread * ((-0.53 * shift + 0.45 * lateral) * X - 0.15 * Y))
+                rise += spread * 0.78 * (-0.133 + 0.029 * shift - rise)
+                side *= 1 + 0.04 * spread
             if droop or trailing:
                 rise += recess
             # Limit the whole chord, including vertical drop. Otherwise

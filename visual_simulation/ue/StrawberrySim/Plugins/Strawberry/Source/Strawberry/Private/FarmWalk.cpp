@@ -17,6 +17,15 @@ double Ease(double T)
     return U * U * (3. - 2. * U);
 }
 
+// C1 lower bound on min(Value, Limit). Outside the band it is exact.
+// At equal arguments the maximum correction is Band/4. A zero band is safe.
+double SoftLimit(double Value, double Limit, double Band)
+{
+    const double Gap = FMath::Abs(Value - Limit);
+    const double Upper = FMath::Min(Value, Limit);
+    return Gap < Band ? Upper - FMath::Square(Band - Gap) / (4. * Band) : Upper;
+}
+
 // Integral of smoothstep. Velocity and acceleration match at both ends.
 double Ramp(double T)
 {
@@ -401,6 +410,7 @@ FFarmWalkShot FFarmWalk::Track(TConstArrayView<FFarmFrame> Replay, int32 Step, E
     };
     FVector2D Offset;
     double Lift = 37.;
+    const bool Follow = Mode == EFarmCamera::Follow;
     const bool Orbit = Mode == EFarmCamera::Orbit;
     const bool Side = Mode == EFarmCamera::Stroll;
     if (Orbit)
@@ -426,10 +436,19 @@ FFarmWalkShot FFarmWalk::Track(TConstArrayView<FFarmFrame> Replay, int32 Step, E
         // nine lookups to the nearest frames causes visible yaw steps in turns.
         // Integrate headings over their actual time intervals, not frame count.
         constexpr double Window = .58, Preview = 1.45;
+        const double PullBand = Follow ? .16 : 0.;
         const double Lateral = Side ? 23. * FMath::Sin(T * .31) : 7.;
         const double Arm = Side ? -131. : -157.;
         FVector2D Heading = FVector2D::ZeroVector;
-        double Dolly = 1.;
+        // The current sample already caps the arm at zero penalty. A narrow aisle
+        // can limit this extension before the nominal full length is reached.
+        double Extension = 1.;
+        if (Follow)
+        {
+            const auto Now = XY(Frame.Rotation.GetForwardVector()).GetSafeNormal();
+            Extension = Reach(XY(Target), Now * Arm + LeftNormal(Now) * Lateral);
+        }
+        double Dolly = Extension;
         int32 First = Step;
         while (First > 0 && Replay[First-1].Time >= T - Preview) --First;
         for (int32 I = First; I < Replay.Num() && Replay[I].Time <= T + Preview; ++I)
@@ -448,10 +467,16 @@ FFarmWalkShot FFarmWalk::Track(TConstArrayView<FFarmFrame> Replay, int32 Step, E
             // envelope spreads a short corner constraint across the approach
             // and release, instead of suddenly climbing over a rotor at the lip.
             const double Penalty = FMath::Square(Dt / Preview);
-            if (Penalty >= Dolly) continue;
+            // Leave room for the largest possible reduction before pruning this sample.
+            if (Penalty >= Dolly + .25 * PullBand) continue;
             const double SideArm = Side ? 23. * FMath::Sin(F.Time * .31) : 7.;
             const auto Desired = Forward * Arm + LeftNormal(Forward) * SideArm;
-            Dolly = FMath::Min(Dolly, Reach(XY(F.Position), Desired) + Penalty);
+            const double Available = Reach(XY(F.Position), Desired);
+            if (Available >= Extension) continue;
+            // Ease each candidate once. Band <= min(PullBand, Available, Extension - Available)
+            // keeps the current sample and the preview endpoints exact, independent of sample density.
+            const double Band = 4. * PullBand * Available * (Extension - Available);
+            Dolly = FMath::Min(Dolly, SoftLimit(Available + Penalty, Extension, Band));
         }
         if (Heading.SizeSquared() < 1.e-8) Heading = XY(Frame.Rotation.GetForwardVector());
         Heading = Heading.GetSafeNormal();
@@ -463,7 +488,9 @@ FFarmWalkShot FFarmWalk::Track(TConstArrayView<FFarmFrame> Replay, int32 Step, E
     if (Orbit) Offset *= Reach(XY(Target), Offset);
     const double Distance = Offset.Size();
     if (!Orbit) Lift = FMath::Lerp(87., Lift, Ease((Distance - 31.) / (Side ? 96. : 119.)));
-    const double Z = FMath::Clamp(Target.Z + Lift, Min.Z, Max.Z);
+    // Soften the ceiling contact without ever moving through the overhead clearance.
+    const double Z = Follow ? FMath::Max(Min.Z, SoftLimit(Target.Z + Lift, Max.Z, 10.))
+                            : FMath::Clamp(Target.Z + Lift, Min.Z, Max.Z);
     FFarmWalkShot Shot;
     Shot.Eye = FVector(XY(Target) + Offset, Z);
     const FVector Sight = Target - Shot.Eye;

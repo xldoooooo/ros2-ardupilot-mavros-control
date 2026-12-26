@@ -2,13 +2,45 @@
 // own file even when the global session spans more than two GiB.
 #include "FarmRecording.h"
 #include "FarmState.h"
+#include "Async/ParallelFor.h"
+#include "Misc/CommandLine.h"
 #include "Misc/FileHelper.h"
 #include "Serialization/JsonSerializer.h"
 
+// The planting layout can stay identical after a hall mesh revision.
+// Legacy summaries lack these fields. Check each one when supplied.
+static bool SameHall(const FJsonObject& Summary, const FJsonObject& Scene)
+{
+    if (Summary.HasField(TEXT("mesh_version")))
+    {
+        double Expected = 1, Actual = 0;
+        if (Scene.HasField(TEXT("mesh_version")) &&
+            (!Scene.HasTypedField<EJson::Number>(TEXT("mesh_version")) ||
+             !Scene.TryGetNumberField(TEXT("mesh_version"), Expected))) return false;
+        if (!Summary.HasTypedField<EJson::Number>(TEXT("mesh_version")) ||
+            !Summary.TryGetNumberField(TEXT("mesh_version"), Actual) || Actual != Expected ||
+            Actual < 1 || Actual > MAX_int32 || int32(Actual) != Actual) return false;
+    }
+    if (Summary.HasField(TEXT("hall_hash")))
+    {
+        FString Expected, Actual;
+        if (!Scene.TryGetStringField(TEXT("hall_hash"), Expected) || Expected.Len() != 64 ||
+            !Summary.TryGetStringField(TEXT("hall_hash"), Actual) ||
+            !Actual.Equals(Expected, ESearchCase::CaseSensitive)) return false;
+    }
+    return true;
+}
+
 TSharedPtr<FFarmRecording> FFarmRecording::Open(const FString& Folder, const FString& Farm,
-    const FString& Layout, int32 Revision, const FString& Hash, int32 Organs)
+    const FJsonObject& Scene)
 {
     const double Started = FPlatformTime::Seconds();
+    FString Layout, Hash;
+    int32 Revision = 0, Organs = 0;
+    if (!Scene.TryGetStringField(TEXT("layout_id"), Layout) ||
+        !Scene.TryGetStringField(TEXT("layout_hash"), Hash) ||
+        !Scene.TryGetNumberField(TEXT("revision"), Revision) ||
+        !Scene.TryGetNumberField(TEXT("organ_count"), Organs) || Organs < 0) return nullptr;
     auto Result = MakeShared<FFarmRecording>();
     auto& Index = Result->Frames;
     auto& Files = IFileManager::Get();
@@ -23,19 +55,34 @@ TSharedPtr<FFarmRecording> FFarmRecording::Open(const FString& Folder, const FSt
             !FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Text), Root) || !Root ||
             !Root->TryGetArrayField(TEXT("volumes"), List) || List->IsEmpty() ||
             !Root->TryGetNumberField(TEXT("state_count"), Total) || Total <= 0) return nullptr;
+        if (!SameHall(*Root, Scene))
+        {
+            UE_LOG(LogFarm, Error, TEXT("Incompatible hall or mesh in %s"), *Summary);
+            return nullptr;
+        }
     }
+    struct FPart
+    {
+        FString Header;
+        int32 Length = 0;
+        double Start = 0, End = 0;
+        TArray<FFarmFrame> Rows;
+        bool bValid = false;
+    };
     const int32 Count = List ? List->Num() : 1;
+    if (!List && Files.FileExists(*(Folder / TEXT("replay-002.jsonl")))) return nullptr;
+    TArray<FPart> Parts;
+    Parts.SetNum(Count);
+    int32 First = 0;
     for (int32 V = 0; V < Count; ++V)
     {
         // Derive file names locally. Never follow an arbitrary path in a manifest.
+        auto& Part = Parts[V];
         const FString Stem = V ? FString::Printf(TEXT("replay-%03d"), V+1) : TEXT("replay");
-        const FString Header = Folder / (Stem + TEXT(".jsonl"));
+        Part.Header = Folder / (Stem + TEXT(".jsonl"));
         const FString Binary = Folder / (Stem + TEXT(".bin"));
         const int64 Bytes = Files.FileSize(*Binary);
-        if (Bytes < 0 || Bytes > MAX_int32 || Bytes % 20 || Files.FileSize(*Header) <= 0) return nullptr;
-        const int32 First = Index.Num();
-        int32 Length = 0;
-        double Start = 0, End = 0;
+        if (Bytes < 0 || Bytes > MAX_int32 || Bytes % 20 || Files.FileSize(*Part.Header) <= 0) return nullptr;
         if (List)
         {
             const TSharedPtr<FJsonObject>* Spec;
@@ -46,41 +93,81 @@ TSharedPtr<FFarmRecording> FFarmRecording::Open(const FString& Folder, const FSt
                 !(*Spec)->TryGetStringField(TEXT("stem"), Name) || Name != Stem ||
                 !(*Spec)->TryGetNumberField(TEXT("global_start"), Origin) || Origin != First ||
                 !(*Spec)->TryGetNumberField(TEXT("bin_bytes"), Size) || Size != Bytes ||
-                !(*Spec)->TryGetNumberField(TEXT("frames"), Length) || Length <= 0 || Length > Total - First ||
-                !(*Spec)->TryGetNumberField(TEXT("start_t"), Start) ||
-                !(*Spec)->TryGetNumberField(TEXT("end_t"), End)) return nullptr;
+                !(*Spec)->TryGetNumberField(TEXT("frames"), Part.Length) ||
+                Part.Length <= 0 || Part.Length > Total - First ||
+                !(*Spec)->TryGetNumberField(TEXT("start_t"), Part.Start) ||
+                !(*Spec)->TryGetNumberField(TEXT("end_t"), Part.End) ||
+                !FMath::IsFinite(Part.Start) || !FMath::IsFinite(Part.End)) return nullptr;
         }
+        Result->Volumes.Add(FVolume{Binary, First, First+Part.Length-1, Bytes});
+        First += Part.Length;
+    }
+    if (List && First != Total) return nullptr;
+
+    // Workers only mutate their own index. Don't allocate from an unchecked
+    // manifest total or concatenate a partial session on a failed read.
+    auto SameSession = [](const FFarmFrame& A, const FFarmFrame& B)
+    {
+        return A.SessionId == B.SessionId && A.RigHash == B.RigHash && A.CameraIds == B.CameraIds;
+    };
+    auto Load = [&](int32 V)
+    {
+        auto& Part = Parts[V];
+        const auto& Volume = Result->Volumes[V];
+        auto& Rows = Part.Rows;
+        Rows.Reserve(FMath::Min(Part.Length, 65536));
         bool Valid = true;
         int64 Covered = 0;
         auto Parse = [&](FStringView Line)
         {
             if (!Valid) return;
-            const int32 Global = Index.Num();
-            auto& F = Index.AddDefaulted_GetRef();
-            if (!ReadHeader(FString(Line), Farm, F) || F.Index != Global-First ||
-                F.LayoutId != Layout || F.LayoutRevision != Revision || F.LayoutHash != Hash ||
-                F.SessionId.IsEmpty() || F.SessionId != Index[0].SessionId || F.RigHash != Index[0].RigHash ||
-                F.CameraIds != Index[0].CameraIds || (Global && F.Time < Index[Global-1].Time) ||
-                F.Count > Organs || int64(F.Offset) + 20*F.Count > Bytes)
+            const int32 I = Rows.Num();
+            if (List && I >= Part.Length)
             {
-                UE_LOG(LogFarm, Error, TEXT("Invalid recorded state %s at global frame %d"), *Header, Global);
                 Valid = false;
                 return;
             }
-            F.Index = Global;
+            auto& F = Rows.AddDefaulted_GetRef();
+            if (!ReadHeader(FString(Line), Farm, F) || F.Index != I ||
+                F.LayoutId != Layout || F.LayoutRevision != Revision || F.LayoutHash != Hash ||
+                F.SessionId.IsEmpty() || (I && (!SameSession(F, Rows[0]) || F.Time < Rows[I-1].Time)) ||
+                F.Count > Organs || int64(F.Offset) + 20*F.Count > Volume.Bytes)
+            {
+                UE_LOG(LogFarm, Error, TEXT("Invalid recorded state %s at global frame %d"),
+                       *Part.Header, Volume.First+I);
+                Valid = false;
+                return;
+            }
+            F.Index = Volume.First + I;
             // Several poses may refer to the very same sparse snapshot.
             Covered = FMath::Max(Covered, int64(F.Offset) + 20*F.Count);
         };
-        if (!FFileHelper::LoadFileToStringWithLineVisitor(*Header, Parse) || !Valid ||
-            Index.Num() <= First || Covered != Bytes ||
-            (List && (Index.Num()-First != Length || FMath::Abs(Index[First].Time-Start) > 1.e-7 ||
-                      FMath::Abs(Index.Last().Time-End) > 1.e-7))) return nullptr;
-        Result->Volumes.Add(FVolume{Binary, First, Index.Num()-1, Bytes});
+        Part.bValid = FFileHelper::LoadFileToStringWithLineVisitor(*Part.Header, Parse) &&
+            Valid && !Rows.IsEmpty() && Covered == Volume.Bytes &&
+            (!List || (Rows.Num() == Part.Length && FMath::Abs(Rows[0].Time-Part.Start) <= 1.e-7 &&
+                       FMath::Abs(Rows.Last().Time-Part.End) <= 1.e-7));
+    };
+    const int32 Lanes = FParse::Param(FCommandLine::Get(), TEXT("SerialReplayIndex")) ? 1 : FMath::Min(6, Count);
+    ParallelFor(Lanes, [&](int32 Lane)
+    {
+        for (int32 V = Lane; V < Count; V += Lanes) Load(V);
+    }, EParallelForFlags::BackgroundPriority);
+    for (int32 V = 0; V < Count; ++V)
+    {
+        const auto& Rows = Parts[V].Rows;
+        if (!Parts[V].bValid || (V && (!SameSession(Rows[0], Parts[0].Rows[0]) ||
+                                      Rows[0].Time < Parts[V-1].Rows.Last().Time)))
+        {
+            UE_LOG(LogFarm, Error, TEXT("Invalid recording volume or seam %s"), *Parts[V].Header);
+            return nullptr;
+        }
     }
-    if ((List && Index.Num() != Total) || (!List && Files.FileExists(*(Folder / TEXT("replay-002.jsonl")))))
-        return nullptr;
-    UE_LOG(LogFarm, Display, TEXT("Indexed session %s states=%d volumes=%d seconds=%.3f"),
-           *Index[0].SessionId, Index.Num(), Count, FPlatformTime::Seconds()-Started);
+    Index = MoveTemp(Parts[0].Rows);
+    if (!List) Result->Volumes[0].Last = Index.Num()-1;
+    if (Count > 1) Index.Reserve(Total);
+    for (int32 V = 1; V < Count; ++V) Index.Append(MoveTemp(Parts[V].Rows));
+    UE_LOG(LogFarm, Display, TEXT("Indexed session %s states=%d volumes=%d seconds=%.3f lanes=%d"),
+           *Index[0].SessionId, Index.Num(), Count, FPlatformTime::Seconds()-Started, Lanes);
     return Result;
 }
 

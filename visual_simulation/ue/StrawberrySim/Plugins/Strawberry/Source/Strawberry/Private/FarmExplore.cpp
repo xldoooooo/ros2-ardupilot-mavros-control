@@ -81,6 +81,7 @@ const TCHAR* FFarmExplore::CameraName(EFarmCamera View)
 
 void FFarmExplore::Open()
 {
+    bRealtimeReplay = FParse::Param(FCommandLine::Get(), TEXT("ExploreRealtime"));
     Record(TEXT("app_open"));
     Controller = Farm.GetWorld()->GetFirstPlayerController();
     if (!Controller || !Farm.GetWorld()->GetGameViewport()) return Farm.Stop(false);
@@ -477,11 +478,9 @@ void FFarmExplore::Start()
                 // Keep the last world intact until every volume's index is valid.
                 Record(TEXT("index_begin"));
                 PendingIndex = Async(EAsyncExecution::ThreadPool,
-                    [Field=Next->Field, Name=Next->Map.Farm, Layout=Next->Map.LayoutId,
-                     Version=Next->Map.Revision, Hash=Next->Scene->GetStringField(TEXT("layout_hash")),
-                     Organs=Next->Scene->GetIntegerField(TEXT("organ_count"))]()
+                    [Field=Next->Field, Name=Next->Map.Farm, Scene=Next->Scene]()
                     {
-                        return FFarmRecording::Open(Field, Name, Layout, Version, Hash, Organs);
+                        return FFarmRecording::Open(Field, Name, *Scene);
                     });
                 PendingSite = MoveTemp(Next);
                 return Show(EFarmPage::Loading);
@@ -603,6 +602,11 @@ bool FFarmExplore::WalkingRoute() const
     return Site && !Site->bExternal && Camera == EFarmCamera::Stroll;
 }
 
+bool FFarmExplore::LocalPlayback() const
+{
+    return Site && Site->bRecorded && !Site->bExternal && !WalkingRoute() && !RigEditor;
+}
+
 double FFarmExplore::ViewTime() const
 {
     return WalkingRoute() ? Site->Time : SourceTime();
@@ -675,6 +679,7 @@ void FFarmExplore::Restart()
     }
     Farm.Step = 0;
     Farm.LastIndex = INDEX_NONE;
+    if (Site && Site->bRecorded) Farm.Stride = 1;
     for (auto& Patch : Farm.WindPatches) Patch.ActiveThrough = INDEX_NONE;
     Budget = Angle = 0;
     if (Site) Site->Time = 0;
@@ -682,7 +687,8 @@ void FFarmExplore::Restart()
     ApplyPose();
 }
 
-// Advance at most one source state per render. Never accumulate menu or pause time.
+// The default checks every state. Optional local playback selects the latest
+// recorded pose due this frame. Neither clock accumulates menu or pause time.
 void FFarmExplore::Advance(float Dt)
 {
     if (Site && Site->bExternal) return;
@@ -707,17 +713,30 @@ void FFarmExplore::Advance(float Dt)
             Notice(TEXT("漫游结束     空格  重新漫游     F2  切换镜头"));
         }
     }
-    if (!bPaused && !bEnded)
+    // A recording may contain only the initial pose. Its end must not
+    // truncate the independent aisle tour or access a nonexistent next pose.
+    if (!WalkingRoute() && Farm.Step + 1 >= Farm.Replay.Num()) bPaused = bEnded = true;
+    if (!bPaused && !bEnded && Farm.Step + 1 < Farm.Replay.Num())
     {
-        const int32 Next = Farm.Step + 1;
-        const double Interval = Farm.Replay[Next].Time - SourceTime();
+        int32 Next = Farm.Step + 1;
+        const double Current = SourceTime();
+        const double Interval = Farm.Replay[Next].Time - Current;
         Budget += Dt;
         if (Budget >= Interval)
         {
-            Budget = FMath::Clamp(Budget - Interval, 0., FMath::Max(0., Interval));
+            if (bRealtimeReplay && LocalPlayback())
+            {
+                const double Target = Current + Budget;
+                while (Next + 1 < Farm.Replay.Num() && Farm.Replay[Next + 1].Time <= Target) ++Next;
+                Budget = FMath::Max(0., Target - Farm.Replay[Next].Time);
+            }
+            else Budget = FMath::Clamp(Budget - Interval, 0., FMath::Max(0., Interval));
+            // Match the film player. Consecutive presentations can be several
+            // source samples apart without a camera cut or LOD history reset.
+            if (Site && Site->bRecorded) Farm.Stride = Next - Farm.Step;
             Farm.Step = Next;
             ApplyPose();
-            if (Next + 1 == Farm.Replay.Num())
+            if (Next + 1 == Farm.Replay.Num() && !WalkingRoute())
             {
                 bPaused = bEnded = true;
                 Notice(TEXT("巡检结束     空格  重新播放     F2  切换镜头"));
@@ -734,6 +753,7 @@ void FFarmExplore::Advance(float Dt)
 
 void FFarmExplore::SetCamera(EFarmCamera Next)
 {
+    FramedAisle = 0;
     Camera = Next;
     Record(TEXT("camera"));
     if (Camera == EFarmCamera::Free)
@@ -762,6 +782,44 @@ void FFarmExplore::SetCamera(EFarmCamera Next)
     Notice(CameraName(Camera));
 }
 
+bool FFarmExplore::CanFrameAisle() const
+{
+    return Camera == EFarmCamera::Free && Site && !Site->bExternal && MapPath.IsEmpty() &&
+           Site->Map.LayoutId == TEXT("fuyang-strawberry-5x15") && Site->Map.Revision == 1;
+}
+
+void FFarmExplore::FrameAisle()
+{
+    if (!CanFrameAisle()) return;
+    // Only the viewing camera moves. No pause, plant, lighting or quality change.
+    const int32 Next = FramedAisle == 0 ? 1 : FramedAisle == 1 ? 3 : 0;
+    if (Next)
+    {
+        const FVector Point(949.46, Next == 1 ? -1.09 : -341.09, 144.);
+        if (Site->Walk.Aisle(Point) != (Next == 1 ? TEXT("A01") : TEXT("A03"))) return;
+        if (!FramedAisle)
+        {
+            ReturnEye = Eye;
+            ReturnLook = Look;
+        }
+        Eye = Point;
+        Look = FRotator(-9.64, 1.135, 1.90);
+    }
+    else
+    {
+        Eye = ReturnEye;
+        Look = ReturnLook;
+        Farm.SetLens();
+    }
+    FramedAisle = Next;
+    Velocity = FVector::ZeroVector;
+    Farm.ResetViewHistory();
+    Observe(0);
+    Record(Next == 1 ? TEXT("reference_a01") : Next == 3 ? TEXT("reference_a03") : TEXT("reference_return"));
+    Notice(Next == 1 ? TEXT("富阳  A01    F3  切到第三廊") :
+           Next == 3 ? TEXT("富阳  A03    F3  返回原位置") : TEXT("已返回原位置"));
+}
+
 void FFarmExplore::Move(float Dt, const FVector& Axis, const FVector2D& Mouse, bool Fast)
 {
     Look.Yaw = FRotator::NormalizeAxis(Look.Yaw + Mouse.X * .17);
@@ -785,7 +843,20 @@ void FFarmExplore::Observe(float Dt)
     if (Camera == EFarmCamera::Free)
     {
         Farm.Observer->SetActorLocationAndRotation(Eye, Look);
-        CameraComponent->SetFieldOfView(78);
+        if (FramedAisle)
+        {
+            // Preserve the portrait reference's vertical coverage in any window.
+            int32 Width = 0, Height = 0;
+            Controller->GetViewportSize(Width, Height);
+            const double Aspect = Width > 0 && Height > 0 ? double(Width) / Height : 16. / 9.;
+            const double HalfY = FMath::Tan(FMath::DegreesToRadians(34.3591 * .5)) * (16. / 9.);
+            CameraComponent->bOverrideAspectRatioAxisConstraint = true;
+            CameraComponent->SetAspectRatioAxisConstraint(AspectRatio_MaintainXFOV);
+            CameraComponent->SetFieldOfView(float(FMath::RadiansToDegrees(2. * FMath::Atan(HalfY * Aspect))));
+            CameraComponent->PostProcessSettings.DepthOfFieldFocalDistance = 255.f;
+            CameraComponent->PostProcessSettings.DepthOfFieldFstop = 9.f;
+        }
+        else CameraComponent->SetFieldOfView(78);
     }
     else if (Site)
     {
@@ -825,6 +896,14 @@ void FFarmExplore::Key(FKey Button)
         if (!Applied.Value[FFarmSettings::Stats]) Timings.Reset();
     }
     if (Button == EKeys::F2) SetCamera(EFarmCamera((int32(Camera) + 1) % int32(EFarmCamera::Count)));
+    if (Button == EKeys::F3) FrameAisle();
+    if (Button == EKeys::R && LocalPlayback())
+    {
+        bRealtimeReplay = !bRealtimeReplay;
+        Budget = 0;
+        Record(bRealtimeReplay ? TEXT("replay_realtime") : TEXT("replay_all"));
+        Notice(bRealtimeReplay ? TEXT("按记录时间播放    R  切换逐帧") : TEXT("逐帧播放    R  切换原速"));
+    }
     if (Button == EKeys::SpaceBar) Act(EFarmAction::Pause);
     if (Camera != EFarmCamera::Free) return;
     if (Button == EKeys::MouseScrollUp || Button == EKeys::MouseScrollDown)
@@ -877,10 +956,10 @@ void FFarmExplore::Update(float Delta)
         }
         return;
     }
-    for (FKey Button : {EKeys::Escape, EKeys::SpaceBar, EKeys::F1, EKeys::F2, EKeys::MouseScrollUp, EKeys::MouseScrollDown})
+    for (FKey Button : {EKeys::Escape, EKeys::SpaceBar, EKeys::F1, EKeys::F2, EKeys::F3, EKeys::R, EKeys::MouseScrollUp, EKeys::MouseScrollDown})
         if (Controller->WasInputKeyJustPressed(Button)) Key(Button);
     if (Page != EFarmPage::World) return;
-    Advance(Dt);
+    Advance(bRealtimeReplay && LocalPlayback() ? FMath::Max(0.f, Delta) : Dt);
     if (Camera == EFarmCamera::Free)
     {
         auto Down = [&](FKey Button) -> int32 { return Controller->IsInputKeyDown(Button); };
