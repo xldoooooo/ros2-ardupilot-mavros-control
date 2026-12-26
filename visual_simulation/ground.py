@@ -12,6 +12,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from . import defects
 from .scene import (
     DEFAULT_WIDTH,
     line_paths,
@@ -99,7 +100,7 @@ def _paint(image, polygon, color):
         cv2.fillPoly(image, [grid], color, lineType=cv2.LINE_AA, shift=8)
 
 
-def _paint_tape(image, polygon, color):
+def _paint_tape(image, polygon, color, patch=None):
     """Integrate narrow strips over pixel areas instead of expanding both edges."""
     if not len(polygon):
         return
@@ -117,8 +118,14 @@ def _paint_tape(image, polygon, color):
     cv2.erode(mask, np.ones((2, 2), np.uint8), dst=mask)
     alpha = cv2.resize(mask, (w, h), interpolation=cv2.INTER_AREA).astype(np.float32) / 255
     roi = image[y:y + h, x:x + w]
-    ink = np.empty_like(roi)
-    cv2.rectangle(ink, (0, 0), (w, h), color, cv2.FILLED)
+    if patch is None:
+        ink = np.empty_like(roi)
+        cv2.rectangle(ink, (0, 0), (w, h), color, cv2.FILLED)
+    else:
+        texture, matrix, corners = patch
+        local = np.array([[1, 0, -x], [0, 1, -y], [0, 0, 1]])
+        transform = local @ matrix @ _tile_to_world(texture.shape[1], texture.shape[0], corners)
+        ink = cv2.warpPerspective(texture, transform, (w, h), borderMode=cv2.BORDER_REPLICATE)
     cv2.blendLinear(roi, ink, 1 - alpha, alpha, dst=roi)
 
 
@@ -143,6 +150,12 @@ def _pixel_to_plane(image, corners):
     x = (corners[1] - corners[0]) / width
     y = (corners[3] - corners[0]) / height
     return np.vstack((np.column_stack((x, y, corners[0] + 0.5 * (x + y))), [0, 0, 1]))
+
+
+def _tile_to_world(width, height, corners):
+    """Mitered tape ends need all four corners, with the same edge UVs as EGL and UE."""
+    pixels = np.float32([[0, 0], [width, 0], [width, height], [0, height]]) - .5
+    return cv2.getPerspectiveTransform(pixels, corners.astype("f4"))
 
 
 def _print(image, texture, corners, matrix):
@@ -196,22 +209,43 @@ class Ground:
             self.texture_to_world = _pixel_to_plane(self.texture, corners)
         self.paths = line_paths(self.scene)
         self.tape = []
+        self.tape_patches = []
+        self.tape_masks = {}
+        self.tag_masks = {}
+        self.print_weight = {"lines": {}, "tags": {}}
         self.papers = []
         self.covers = []
         # A documentary mosaic already contains tape and prints. Its geometry
         # is still useful for evaluation, without painting a second copy.
         baked = background.get("baked", False)
+        if baked and any(defects.active(obj) for obj in (*self.scene["lines"], *self.scene["tags"])):
+            raise ValueError("底图已包含实物标记，需先提供 editable_texture 才能独立设置缺陷")
         if not baked:
-            for line, path in zip(self.scene["lines"], self.paths):
+            for index, (line, path) in enumerate(zip(self.scene["lines"], self.paths)):
                 half = line.get("width", DEFAULT_WIDTH) / 2
+                if defects.active(line):
+                    masks, retained = [], 0.
+                    for texture, corners, weight, cuts in defects.tape_patches(line, path, 2 * half, self._underlay):
+                        self.tape_patches.append((texture, corners))
+                        retained += weight
+                        masks.extend(cuts)
+                    self.tape_masks[index] = masks
+                    self.print_weight["lines"][index] = retained
+                    continue
                 for band in _tape_bands(path, half):
                     self.tape.append((band, tuple(line.get("color", [12, 12, 12]))))
         self.paper_bounds = []
-        for tag in self.scene["tags"]:
+        for index, tag in enumerate(self.scene["tags"]):
             paper = tag_corners(dict(tag, size=tag_extent(tag)))[:, :2]
             self.paper_bounds.append(paper)
             if not baked:
-                self.papers.append((tag_image(tag), paper, tag.get("z", self.z)))
+                marker = tag_image(tag)
+                if defects.active(tag):
+                    marker, weight, cuts = defects.damaged_print(tag, marker, tag["size"] / tag_extent(tag))
+                    self.print_weight["tags"][index] = weight
+                    square = tag_corners(tag)[:, :2]
+                    self.tag_masks[index] = [(defects.rectangle(square, rect), None) for rect in cuts]
+                self.papers.append((marker, paper, tag.get("z", self.z)))
             ratio = tag.get("occlusion", 0)
             if ratio:
                 tl, tr, br, bl = paper
@@ -219,6 +253,14 @@ class Ground:
                 self.covers.append((cover, (236, 236, 236)))
         for obj in self.scene["occluders"]:
             self.covers.append((np.array(obj["points"], dtype=float), tuple(obj.get("color", self.color))))
+
+    def _underlay(self, corners, width, height):
+        """Worn tape exposes the floor sampled at that location, not a camera overlay."""
+        if self.texture is None:
+            return np.full((height, width, 3), self.color, np.uint8)
+        transform = np.linalg.solve(self.texture_to_world, _tile_to_world(width, height, corners))
+        return cv2.warpPerspective(self.texture, transform, (width, height),
+                                   flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderValue=self.color)
 
     def nearby_boxes(self, lower, upper, t):
         """Cull distant static plant bays before projecting their silhouettes."""
@@ -244,6 +286,8 @@ class Ground:
             cv2.rectangle(frame, (0, 0), (width, height), self.color, cv2.FILLED)
         for polygon, color in self.tape:
             _paint_tape(frame, _project_polygon(polygon, matrix), color)
+        for texture, corners in self.tape_patches:
+            _paint_tape(frame, _project_polygon(corners, matrix), None, (texture, matrix, corners))
         for marker, paper, z in self.papers:
             plane = matrix
             if vertical is not None and z != self.z:

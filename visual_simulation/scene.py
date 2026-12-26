@@ -22,6 +22,12 @@ DEFAULT_WIDTH = 0.015  # Measured tape width (m).
 TAG_FAMILIES = {"tag16h5": 30, "tag25h9": 35, "tag36h10": 2320, "tag36h11": 587}
 
 
+def read_document(path):
+    """Accept UE's optional UTF-8 BOM and parse exponent-form JSON numbers as numbers."""
+    data = path.read_text(encoding="utf-8-sig")
+    return json.loads(data) if path.suffix.lower() == ".json" else yaml.safe_load(data)
+
+
 def _asset_paths(scene, base, *, saving):
     """Resolve against the scene file, including when saving a copy elsewhere."""
     world = scene.get("world", {})
@@ -68,9 +74,25 @@ def load_scene(name_or_path="standard") -> dict:
         path = Path(name_or_path).expanduser()
         if not path.exists() and path.name == str(path) and not path.suffix:
             path = SCENES / f"{path}.yaml"
-        scene, base = yaml.safe_load(path.read_text(encoding="utf-8")), path.parent
+        scene, base = read_document(path), path.parent
     if not isinstance(scene, dict):
         raise TypeError("场景须为 YAML 或 JSON 对象")
+    if "schema_version" in scene or "layout_id" in scene or "racks" in scene:
+        from .layout import layout_scene
+
+        return layout_scene(scene)
+    if isinstance(scene.get("world"), dict) and "layout" in scene["world"]:
+        from .layout import layout_scene, scene_layout
+
+        # A layout has a single source of truth. Never substitute single-aisle
+        # beds for the shared rows or silently keep a route from an old revision.
+        if scene.get("version") != 1:
+            raise ValueError(f"不支持的场景版本 {scene.get('version')}")
+        rebuilt = layout_scene(scene_layout(scene))
+        for key in ("body", "boxes", "crop", "origin"):
+            if scene["world"].get(key) != rebuilt["world"].get(key):
+                raise ValueError(f"world.{key} 与布局不符，请编辑布局后重新生成物理场景")
+        return rebuilt
     scene.setdefault("version", 1)
     scene.setdefault("name", "untitled")
     scene.setdefault("ground_z", 0.0)
@@ -100,6 +122,11 @@ def save_scene(scene, path) -> None:
     target = Path(path).expanduser()
     snapshot = load_scene(scene)
     snapshot = editable_scene(snapshot)
+    if "schema_version" in snapshot:
+        from .layout import save_layout
+
+        save_layout(snapshot, target)
+        return
     _asset_paths(snapshot, target.parent, saving=True)
     if target.suffix.lower() == ".json":
         data = json.dumps(snapshot, indent=2, ensure_ascii=False, allow_nan=False)
@@ -112,6 +139,10 @@ def save_scene(scene, path) -> None:
 def editable_scene(scene):
     """Keep procedural planting parameters, not hundreds of derived AABBs, in the YAML editor."""
     world = scene.get("world", {})
+    if "layout" in world:
+        from .layout import scene_layout
+
+        return scene_layout(scene)
     if world.get("crop"):
         boxes = [b for b in world["boxes"] if b.get("generated") != "crop"]
         return dict(scene, world=dict(world, boxes=boxes))
@@ -289,6 +320,11 @@ def validate_scene(scene) -> None:
     for key in ("waypoints", "segments", "tags", "configured_tags", "occluders", "lines"):
         if not isinstance(scene.get(key, []), list):
             raise TypeError(f"{key} 须为列表，空列表请写 []")
+    for obj in (*scene.get("tags", []), *_line_specs(scene)):
+        if "defects" in obj:
+            from .defects import validate_defects
+
+            validate_defects(obj)
     for point in scene.get("waypoints", []):
         for key in ("x", "y", "z"):
             _number(point.get(key), f"waypoints.{key}")

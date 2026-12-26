@@ -260,8 +260,14 @@ def _tag_occlusion(corners, covers):
     basis = np.vstack((corners[1] - corners[0], corners[3] - corners[0]))
     to_grid = np.linalg.inv(basis) * side
     mask = np.zeros((side, side), np.uint8)
-    for cover, _ in covers:
+    for cover, color in covers:
         polygon = (cover - corners[0]) @ to_grid - 0.5
+        if color is None:
+            # Baked cuts are axis-aligned on the encoded square. fillPoly would
+            # include the last texel edge, adding one spurious row and column.
+            (x, y), (end_x, end_y) = np.rint(polygon[[0, 2]] + .5).astype(int)
+            mask[y:end_y, x:end_x] = 1
+            continue
         cv2.fillPoly(mask, [np.rint(polygon).astype(np.int32)], 1)
     return cv2.countNonZero(mask) / mask.size
 
@@ -269,7 +275,7 @@ def _tag_occlusion(corners, covers):
 def _tag_labels(projection, ground, footprint):
     """Keep only real in-sensor corners when a print is partially in view."""
     tags = []
-    for tag in ground.scene["tags"]:
+    for index, tag in enumerate(ground.scene["tags"]):
         corners = tag_corners(dict(tag, z=tag.get("z", ground.z)))
         # A radial polynomial can fold distant points back into the image.
         # Test intersection with the sensor's inverse rays in world space first.
@@ -288,9 +294,12 @@ def _tag_labels(projection, ground, footprint):
         pixels = projection.project(corners)
         extent = np.array([projection.width, projection.height])
         inside &= ((pixels >= -0.5) & (pixels < extent - 0.5)).all(axis=1)
-        occlusion = _tag_occlusion(xy, ground.covers)
+        covers = ground.covers + ground.tag_masks.get(index, [])
+        occlusion = _tag_occlusion(xy, covers)
         label = {"id": tag["id"], "corners": [], "axes": [], "in_frame": bool(inside.all()),
                  "occlusion": occlusion, "visible": occlusion < 1.0}
+        if index in ground.print_weight["tags"]:
+            label["print_weight"] = ground.print_weight["tags"][index]
         tags.append(label)
         if not inside.all():
             # Never connect clipped corners into a false quadrilateral. Keep
@@ -298,7 +307,7 @@ def _tag_labels(projection, ground, footprint):
             label["visible_corners"] = [
                 {"index": i, "pixel": pixels[i].tolist()} for i, ok in enumerate(inside)
                 if ok and not any(cv2.pointPolygonTest(poly.astype(np.float32), tuple(xy[i]), False) >= 0
-                                  for poly, _ in ground.covers)
+                                  for poly, _ in covers)
             ]
             continue
         center = corners.mean(axis=0)
@@ -317,7 +326,7 @@ def _line_labels(projection, ground, footprint):
     masks = ground.paper_bounds + [polygon for polygon, _ in ground.covers]
     for index, path in enumerate(ground.paths):
         width = ground.scene["lines"][index].get("width", DEFAULT_WIDTH)
-        for points in _visible_runs(path, footprint, masks):
+        for points in _visible_runs(path, footprint, masks + ground.tape_masks.get(index, [])):
             xyz = np.column_stack((points, np.full(len(points), ground.z)))
             pixels = projection.project(xyz)
             if projection.d.any():
@@ -334,6 +343,8 @@ def _line_labels(projection, ground, footprint):
             labels.append({"index": index, "width": width, "points": points.tolist(),
                            "pixels": pixels.tolist(),
                            "length_m": float(np.linalg.norm(np.diff(points, axis=0), axis=1).sum())})
+            if index in ground.print_weight["lines"]:
+                labels[-1]["print_weight"] = ground.print_weight["lines"][index]
     return labels
 
 
