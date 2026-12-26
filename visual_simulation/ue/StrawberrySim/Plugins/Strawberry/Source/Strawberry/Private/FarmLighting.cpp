@@ -257,7 +257,14 @@ bool FFarmLighting::Load(AFarmMode* Owner, const FJsonObject& Scene, const FStri
     FParse::Value(Cmd, TEXT("InnerThrow="), InnerThrow);
     float Density = 0;
     if (Showcase) FParse::Value(Cmd, TEXT("Haze="), Density);
-    const bool Fast = FParse::Param(Cmd, TEXT("Realtime")) || FParse::Param(Cmd, TEXT("Research"));
+    // All views of a native rig must illuminate the same scene. Starting an
+    // observer or changing the shadow renderer cannot add extra occluders.
+    FString Rig;
+    const bool Sensors = !Showcase && (FParse::Param(Cmd, TEXT("Research")) ||
+                                      FParse::Value(Cmd, TEXT("CameraRig="), Rig));
+    const bool Fast = FParse::Param(Cmd, TEXT("Realtime")) || Sensors;
+    const bool AllShadows = !Fast || (!Sensors && FParse::Param(Cmd, TEXT("Mega")));
+    UE_LOG(LogFarm, Display, TEXT("Fixture shadows: native=%d inner=%d outer=1 roof=1"), Sensors, AllShadows);
     // Diagnostic isolation of emissive hits. The actual rectangular lights keep their power.
     const bool DarkLens = Showcase && FParse::Param(Cmd, TEXT("DarkLens"));
     const float Half = Scene.GetNumberField(TEXT("half_width"));
@@ -347,7 +354,7 @@ bool FFarmLighting::Load(AFarmMode* Owner, const FJsonObject& Scene, const FStri
                 Light->SetShadowSlopeBias(.38f);
                 Light->ContactShadowLengthInWS = true;
                 Light->ContactShadowLength = 2.8f;
-                Light->SetCastShadows(!Fast || Outer || Top || FParse::Param(Cmd, TEXT("Mega")));
+                Light->SetCastShadows(AllShadows || Outer || Top);
                 Light->SetCastVolumetricShadow(Density > 0);
                 // Keep the sensor calibration. Presentation lighting uses linear RGB at the source.
                 Light->SetLightColor(Spectrum(Top, Mix), Showcase);
