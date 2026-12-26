@@ -66,6 +66,7 @@ bool ReadCamera(const FJsonObject& Row, FFarmCapture& Shot)
     const TSharedPtr<FJsonObject>* Physical = nullptr;
     double K[3][3];
     Lens.D.SetNumZeroed(5);
+    Row.TryGetNumberField(TEXT("reference_ev"), Lens.ReferenceEV);
     if (!Row.TryGetStringField(TEXT("camera_id"), Lens.Id) || Lens.Id.IsEmpty() ||
         !Row.TryGetNumberField(TEXT("width"), Lens.Width) || Lens.Width <= 0 ||
         !Row.TryGetNumberField(TEXT("height"), Lens.Height) || Lens.Height <= 0 ||

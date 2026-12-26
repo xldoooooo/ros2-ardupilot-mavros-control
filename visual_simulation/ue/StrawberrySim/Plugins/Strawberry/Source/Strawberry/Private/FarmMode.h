@@ -27,6 +27,7 @@ struct FFarmCamera
     TArray<double> D;
     // Nominal 1/120 s, unity gain, daylight. Zero aperture disables depth of field.
     double ExposureUs = 8333.333, Gain = 1, WhiteBalanceK = 6500, Aperture = 0, FocusM = 1;
+    double ReferenceEV = -8.65; // Native manual exposure bias at nominal shutter and gain.
 };
 
 // A readback job owns this identity and pose even after the next state arrives.

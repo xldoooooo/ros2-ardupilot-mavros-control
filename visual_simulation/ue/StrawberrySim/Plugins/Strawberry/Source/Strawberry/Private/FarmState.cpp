@@ -78,7 +78,7 @@ bool ReadHeader(const FString& Line, const FString& Farm, FFarmFrame& Frame, con
         {
             double Angles[3];
             if (!VectorFields(**Joints, *Pair.Key, Angles, 3)) return false;
-            Frame.Gimbals.Add(Pair.Key, FarmAttitude(Angles[0], Angles[1], Angles[2]));
+            Frame.Gimbals.Add(FString(*Pair.Key), FarmAttitude(Angles[0], Angles[1], Angles[2]));
         }
     }
     if (Rig) return Rig->ReadCaptures(*Row, Frame);
