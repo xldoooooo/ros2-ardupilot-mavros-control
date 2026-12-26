@@ -13,6 +13,7 @@ class UStaticMesh;
 class UStaticMeshComponent;
 class ACameraActor;
 class FReceiver;
+struct FFarmRig;
 class FOptics;
 class FFarmLodTrace;
 class FFarmExplore;
@@ -50,6 +51,12 @@ struct FFarmFrame
     FVector4d Phase = FVector4d(0, 0, 0, 0);
     int32 Offset = 0, Count = 0;
     FString Sensor;
+    FString LayoutHash, SessionId, SourceKind, LayoutId, RigHash;
+    int32 LayoutRevision = 0;
+    TArray<FString> CameraIds;
+    TMap<FString, FQuat> Gimbals;
+    bool bPaused = false;
+    double PlaybackSpeed = 1;
     bool bMulti = false;
     TArray<FFarmCapture> Captures;
 };
@@ -103,6 +110,8 @@ private:
     TMap<FString, TObjectPtr<UStaticMeshComponent>> Body;
 
     TMap<FString, FVector> Pivots;
+    FString LayoutHash;
+    TSharedPtr<FFarmRig> CameraRig;
     TSharedPtr<FReceiver> Receiver;
     TSharedPtr<FOptics> Optics;
     TSharedPtr<FOptics> ViewportWriter;

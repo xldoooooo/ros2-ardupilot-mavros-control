@@ -18,18 +18,27 @@ namespace
 constexpr int32 RecordBytes = 20; // uint32 global index, ENU displacement XYZ and twist.
 constexpr double Limit = UE_DOUBLE_PI / 6; // Mechanical leveller limit in radians.
 
-FQuat Attitude(double R, double P, double Y)
+bool VectorFields(const FJsonObject& Row, const TCHAR* Field, double* Out, int32 Count)
+{
+    const TArray<TSharedPtr<FJsonValue>>* Values = nullptr;
+    if (!Row.TryGetArrayField(Field, Values) || Values->Num() != Count) return false;
+    for (int32 I = 0; I < Count; ++I)
+        if (!(*Values)[I]->TryGetNumber(Out[I]) || !FMath::IsFinite(Out[I])) return false;
+    return true;
+}
+}
+
+FQuat FarmAttitude(double R, double P, double Y)
 {
     // S Rz Ry Rx S in UE's left-handed world, S = diag(1,-1,1).
     return FQuat(FVector::UpVector, -Y) * FQuat(FVector::RightVector, P) *
            FQuat(FVector::ForwardVector, -R);
 }
-}
 
-bool ReadHeader(const FString& Line, const FString& Farm, FFarmFrame& Frame)
+bool ReadHeader(const FString& Line, const FString& Farm, FFarmFrame& Frame, const FFarmRig* Rig)
 {
     TSharedPtr<FJsonObject> Row;
-    if (!FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Line), Row)) return false;
+    if (!FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Line), Row) || !Row) return false;
     FString Site(TEXT("fuyang"));
     Row->TryGetStringField(TEXT("scene"), Site);
     if (Site != Farm) return false;
@@ -38,22 +47,42 @@ bool ReadHeader(const FString& Line, const FString& Farm, FFarmFrame& Frame)
         !Row->TryGetNumberField(TEXT("plant_source_s"), Frame.Source) ||
         !Row->TryGetNumberField(TEXT("offset_bytes"), Frame.Offset) ||
         !Row->TryGetNumberField(TEXT("count"), Frame.Count)) return false;
-    if (Frame.Count < 0 || Frame.Count > 1000000 || Frame.Offset < 0 || Frame.Offset % RecordBytes) return false;
-    const auto& Pose = Row->GetArrayField(TEXT("pose"));
-    const auto& Phases = Row->GetArrayField(TEXT("phase_rad"));
-    const auto& Speeds = Row->GetArrayField(TEXT("rpm"));
-    if (Pose.Num() != 6 || Phases.Num() != 4 || Speeds.Num() != 4) return false;
-    Frame.Position = 100 * FVector(Pose[0]->AsNumber(), -Pose[1]->AsNumber(), Pose[2]->AsNumber());
-    const double R = Pose[3]->AsNumber(), P = Pose[4]->AsNumber();
-    Frame.Rotation = Attitude(R, P, Pose[5]->AsNumber());
-    Frame.Gimbal = Attitude(.9 * FMath::Clamp(R, -Limit, Limit), .9 * FMath::Clamp(P, -Limit, Limit), 0).Inverse();
+    if (Frame.Index < 0 || Frame.Count < 0 || Frame.Count > 1000000 || Frame.Offset < 0 ||
+        Frame.Offset % RecordBytes || !FMath::IsFinite(Frame.Time) || !FMath::IsFinite(Frame.Source)) return false;
+    double Pose[6], Phases[4], Speeds[4];
+    if (!VectorFields(*Row, TEXT("pose"), Pose, 6) || !VectorFields(*Row, TEXT("phase_rad"), Phases, 4) ||
+        !VectorFields(*Row, TEXT("rpm"), Speeds, 4)) return false;
+    Frame.Position = 100 * FVector(Pose[0], -Pose[1], Pose[2]);
+    const double R = Pose[3], P = Pose[4];
+    Frame.Rotation = FarmAttitude(R, P, Pose[5]);
+    Frame.Gimbal = FarmAttitude(.9 * FMath::Clamp(R, -Limit, Limit), .9 * FMath::Clamp(P, -Limit, Limit), 0).Inverse();
     for (int32 I = 0; I < 4; ++I)
     {
-        Frame.Phase[I] = Phases[I]->AsNumber();
-        Frame.RPM[I] = Speeds[I]->AsNumber();
+        Frame.Phase[I] = Phases[I];
+        Frame.RPM[I] = Speeds[I];
     }
     Row->TryGetStringField(TEXT("sensor"), Frame.Sensor);
-    return true;
+    Row->TryGetStringField(TEXT("layout_hash"), Frame.LayoutHash);
+    Row->TryGetStringField(TEXT("layout_id"), Frame.LayoutId);
+    Row->TryGetNumberField(TEXT("layout_revision"), Frame.LayoutRevision);
+    Row->TryGetStringField(TEXT("session_id"), Frame.SessionId);
+    Row->TryGetStringField(TEXT("rig_hash"), Frame.RigHash);
+    Row->TryGetStringField(TEXT("source"), Frame.SourceKind);
+    Row->TryGetBoolField(TEXT("paused"), Frame.bPaused);
+    Row->TryGetNumberField(TEXT("playback_speed"), Frame.PlaybackSpeed);
+    Row->TryGetStringArrayField(TEXT("camera_ids"), Frame.CameraIds);
+    const TSharedPtr<FJsonObject>* Joints = nullptr;
+    if (Row->TryGetObjectField(TEXT("gimbals"), Joints))
+    {
+        for (const auto& Pair : (*Joints)->Values)
+        {
+            double Angles[3];
+            if (!VectorFields(**Joints, *Pair.Key, Angles, 3)) return false;
+            Frame.Gimbals.Add(Pair.Key, FarmAttitude(Angles[0], Angles[1], Angles[2]));
+        }
+    }
+    if (Rig) return Rig->ReadCaptures(*Row, Frame);
+    return !Row->HasField(TEXT("protocol_version")) && !Row->HasField(TEXT("captures"));
 }
 
 bool AFarmMode::OpenReplay(const FString& Stem)
@@ -65,7 +94,9 @@ bool AFarmMode::OpenReplay(const FString& Stem)
     for (const FString& Line : Lines)
     {
         FFarmFrame& F = Replay.AddDefaulted_GetRef();
-        if (!ReadHeader(Line, Farm, F) || F.Index != Replay.Num() - 1 ||
+        if (!ReadHeader(Line, Farm, F, CameraRig.Get()) || F.Index != Replay.Num() - 1 ||
+            (!F.LayoutHash.IsEmpty() && F.LayoutHash != LayoutHash) ||
+            (F.LayoutHash.IsEmpty() && !LayoutHash.IsEmpty() && !LayoutHash.StartsWith(TEXT("legacy-"))) ||
             int64(F.Offset) + F.Count * RecordBytes > Sparse.Num()) return false;
     }
     UE_LOG(LogFarm, Display, TEXT("Loaded %d source states from %s"), Replay.Num(), *Stem);
@@ -147,7 +178,8 @@ bool AFarmMode::Apply(const FFarmFrame& Frame, TArrayView<const uint8> Records)
             Local = FQuat(FVector::UpVector, -Frame.Phase[Id]);
         }
         // Both exterior yokes stabilise in body axes. The research lens is independent.
-        if (Pair.Key == TEXT("gimbal") || Pair.Key == TEXT("gimbal2")) Local = Frame.Gimbal;
+        if (const FQuat* Joint = Frame.Gimbals.Find(Pair.Key)) Local = *Joint;
+        else if (Pair.Key == TEXT("gimbal") || Pair.Key == TEXT("gimbal2")) Local = Frame.Gimbal;
         Pair.Value->SetWorldLocationAndRotation(Target + Frame.Rotation.RotateVector(Pivots[Pair.Key]),
                                                 Frame.Rotation * Local);
     }
@@ -410,7 +442,8 @@ int32 FReceiver::Poll(const FString& Farm, FFarmFrame& Frame, TArray<uint8>& Pay
         {
             const FUTF8ToTCHAR Text(reinterpret_cast<const ANSICHAR*>(Buffer.GetData() + 4), HeaderBytes);
             Pending = FFarmFrame();
-            if (!ReadHeader(FString(Text.Length(), Text.Get()), Farm, Pending) || Pending.Offset != 0) return -2;
+            if (!ReadHeader(FString(Text.Length(), Text.Get()), Farm, Pending, CameraRig.Get()) ||
+                Pending.Offset != 0) return -2;
             const int32 Bytes = Pending.Count * RecordBytes;
             if (Buffer.Num() >= 4 + HeaderBytes + Bytes)
             {

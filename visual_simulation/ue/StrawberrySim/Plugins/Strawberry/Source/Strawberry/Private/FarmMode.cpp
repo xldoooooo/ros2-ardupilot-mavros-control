@@ -369,6 +369,7 @@ void AFarmMode::InitializeScene()
     if (FParse::Param(Cmd, TEXT("TraceLOD"))) LodTrace = FSceneViewExtensions::NewExtension<FFarmLodTrace>();
     if (!Player || (Farm != TEXT("fuyang") && Farm != TEXT("jiande")) || !Import(Folder / Farm))
         return Stop(false);
+    if (LayoutHash.IsEmpty()) LayoutHash = TEXT("legacy-") + Farm + TEXT("-v1");
     AircraftFolder = Folder / Farm;
     FString Model;
     if (!Explore && FParse::Value(Cmd,TEXT("Airframe="),Model) && !SelectAirframe(Model))
@@ -403,16 +404,33 @@ void AFarmMode::InitializeScene()
     }
 #endif
     SetLens();
-    FString Sensors;
-    if (FParse::Value(Cmd, TEXT("Sensors="), Sensors))
+    FString Sensors, RigFile;
+    const bool HasRig = FParse::Value(Cmd, TEXT("CameraRig="), RigFile);
+    if (FParse::Value(Cmd, TEXT("Sensors="), Sensors, false))
     {
         Optics = MakeShared<FOptics>(this, Output);
-        if (Sensors == TEXT("down") || Sensors == TEXT("both")) Optics->Add(true, Body);
-        if (Sensors == TEXT("gimbal") || Sensors == TEXT("both")) Optics->Add(false, Body);
-        if (Sensors != TEXT("down") && Sensors != TEXT("gimbal") && Sensors != TEXT("both")) return Stop(false);
+        if (HasRig)
+        {
+            CameraRig = MakeShared<FFarmRig>();
+            if (bShowcase || !CameraRig->Load(RigFile, Sensors))
+            {
+                UE_LOG(LogFarm, Error, TEXT("Use a frozen camera_rig.json, enabled IDs and native data: %s"), *RigFile);
+                return Stop(false);
+            }
+            for (const auto& Pair : CameraRig->Cameras)
+                if (!Optics->Add(Pair.Value, Body)) return Stop(false);
+            UE_LOG(LogFarm, Display, TEXT("Camera protocol 2, %d lenses, rig=%s layout=%s"),
+                CameraRig->Cameras.Num(), *CameraRig->Hash, *LayoutHash);
+        }
+        else
+        {
+            if (Sensors == TEXT("down") || Sensors == TEXT("both")) Optics->Add(true, Body);
+            if (Sensors == TEXT("gimbal") || Sensors == TEXT("both")) Optics->Add(false, Body);
+            if (Sensors != TEXT("down") && Sensors != TEXT("gimbal") && Sensors != TEXT("both")) return Stop(false);
+        }
         if (bResearch) GetWorld()->GetGameViewport()->bDisableWorldRendering = true;
     }
-    else if (bResearch) return Stop(false);
+    else if (bResearch || HasRig) return Stop(false);
     FString Sample, Samples = Explore ? FPaths::ProjectDir() / TEXT("../samples") : FString();
     if (FParse::Value(Cmd, TEXT("StatePort="), Port))
     {
@@ -425,6 +443,11 @@ void AFarmMode::InitializeScene()
         if (!OpenReplay(Samples / Sample)) return Stop(false);
         if (Stride < 1 || !Replay.IsValidIndex(Start)) return Stop(false);
         if (Frames == 0) Frames = FMath::DivideAndRoundUp(Replay.Num() - Start, Stride);
+    }
+    else if (HasRig)
+    {
+        UE_LOG(LogFarm, Error, TEXT("A camera rig requires -StatePort or a version 2 -FarmReplay."));
+        return Stop(false);
     }
     if (Explore)
     {
@@ -587,9 +610,10 @@ void AFarmMode::Tick(float Delta)
             Timing.Finished()) Stop(true);
         return;
     }
-    // Hold the offline cursor until the entire exposure fits. This wait is
-    // visible in wall_s. Never throttle a live source or skip a physical state.
-    if ((!Port && Optics && Optics->Backlogged()) || (ViewportWriter && ViewportWriter->Backlogged()))
+    // Leave queued V2 packets on the socket until a whole exposure group fits.
+    // Only the image worker sees this backpressure. The flight clock runs independently.
+    if (((!Port || CameraRig) && Optics && Optics->Backlogged()) ||
+        (ViewportWriter && ViewportWriter->Backlogged()))
     {
         ++ReadbackWaitTicks;
         return;
@@ -601,6 +625,7 @@ void AFarmMode::Tick(float Delta)
     {
         Receiver = MakeShared<FReceiver>();
         if (!Receiver->Connect(Port)) return Stop(false);
+        if (CameraRig && !Receiver->Announce(Farm, LayoutHash, CameraRig)) return Stop(false);
     }
     if (Receiver)
     {
@@ -608,6 +633,11 @@ void AFarmMode::Tick(float Delta)
         if (Result == 0) return;
         if (Result == -1 && Step > 0) {bStopping = true; return;}
         if (Result < 0 || (!Frame.Sensor.IsEmpty() && !Optics)) return Stop(false);
+        if (Frame.LayoutHash.IsEmpty() ? !LayoutHash.StartsWith(TEXT("legacy-")) : Frame.LayoutHash != LayoutHash)
+        {
+            UE_LOG(LogFarm, Error, TEXT("State layout '%s' does not match '%s'"), *Frame.LayoutHash, *LayoutHash);
+            return Stop(false);
+        }
     }
     else if (!Replay.IsEmpty())
     {
@@ -639,6 +669,16 @@ void AFarmMode::Tick(float Delta)
         if (View == TEXT("uplook")) Frame.Position = FVector(668, 0, 161);
         if (View == TEXT("canopy")) Frame.Position = FVector(610, 0, 225);
     }
+    if (CameraRig && Warmup > 0 && !Frame.bMulti)
+    {
+        Frame.bMulti = true;
+        Frame.Captures = CameraRig->Neutral;
+        for (FFarmCapture& Shot : Frame.Captures)
+        {
+            Shot.Position = Frame.Position + Frame.Rotation.RotateVector(Shot.Position);
+            Shot.Rotation = Frame.Rotation * Shot.Rotation;
+        }
+    }
     const bool Static = StaticWarmup > 0;
     if (Static) Frame.Count = 0;
     if ((!bRepeatPose || LastIndex == INDEX_NONE) &&
@@ -646,7 +686,7 @@ void AFarmMode::Tick(float Delta)
     if (Static && --StaticWarmup == 0) LastIndex = INDEX_NONE;
     if (LodTrace && !Warmup && !bPriming) LodTrace->Frame = Frame.Index;
     if (Optics && !Optics->Expose(Frame, Warmup > 0, Still > 0 && Step % Still == 0,
-                                  Frame.Sensor.IsEmpty() ? nullptr : Receiver)) return Stop(false);
+                                  Frame.bMulti || !Frame.Sensor.IsEmpty() ? Receiver : nullptr)) return Stop(false);
     CpuMs = (FPlatformTime::Seconds() - Now) * 1000;
     if (Warmup > 0)
     {
