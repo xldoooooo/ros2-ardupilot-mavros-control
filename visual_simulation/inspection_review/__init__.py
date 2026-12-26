@@ -21,6 +21,7 @@ from .evidence import (
     Exposure,
     camera_stats,
     check_original,
+    checked_frames,
     exposures,
     group_exposures,
     local_file,
@@ -73,11 +74,11 @@ def _archive(root, output, issues):
 def _legacy(root, output, down, verify, manifest):
     """Read the original gimbal PTS and stills. Never invent a second gimbal."""
     lens = manifest["camera"]
-    cameras = {"down": []}
-    for row in down:
-        path, error = check_original(root, row["path"], row["sha256"], lens["width"], lens["height"], verify)
-        cameras["down"].append(
-            Exposure(
+
+    def candidates():
+        for row in down:
+            path, error = check_original(root, row["path"], row["sha256"], lens["width"], lens["height"], False)
+            cap = Exposure(
                 row["t"],
                 round(row["t"] * 1e9),
                 row["frame"],
@@ -87,9 +88,11 @@ def _legacy(root, output, down, verify, manifest):
                 1000 * row["latency_s"] if row["latency_s"] is not None else None,
                 row["queued"],
                 row["arrival_ns"],
+                digest=row["sha256"],
             )
-        )
-    return cameras
+            yield "down", cap, path, lens
+
+    return {"down": [cap for _, cap in checked_frames(candidates(), verify)]}
 
 
 def _gimbal(folder, output, summary, cameras):

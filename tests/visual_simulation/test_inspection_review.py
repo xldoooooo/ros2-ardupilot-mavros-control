@@ -8,6 +8,7 @@ import json
 import shutil
 import subprocess
 from pathlib import Path
+from threading import Event
 
 import cv2
 import numpy as np
@@ -15,6 +16,7 @@ import pytest
 
 from visual_simulation import inspection_review as review
 from visual_simulation.camera_rig import cameras, editable_rig, load_rig
+from visual_simulation.inspection_review import evidence
 from visual_simulation.inspection_review.evidence import Exposure, group_exposures
 from visual_simulation.recording import sha256, write_json
 
@@ -500,3 +502,66 @@ page.cameraView("gimbal_left", {seq:10, pts:333, video:"preview.mp4"}, 0, 1);
 assert(video.hidden && parts.p.textContent.includes("长度不足"));
 """
     subprocess.run(["node", "-e", probe, str(script)], check=True)
+
+
+def test_bounded_image_workers_preserve_source_order(monkeypatch):
+    """Force the second decoder to finish first, without relying on sleep timing."""
+    monkeypatch.setattr(evidence, "_workers", lambda: 2)
+    second = Event()
+    requested = []
+
+    def records():
+        for seq in range(10):
+            requested.append(seq)
+            cap = Exposure(0, 0, seq, seq, "photo", None, None, None, None)
+            yield "down", cap, Path(str(seq)), {"width": 96, "height": 60}
+
+    def decode(path, digest, width, height):
+        if path.name == "0":
+            assert second.wait(5)
+        if path.name == "1":
+            second.set()
+            return "bad JPEG"
+        return None
+
+    monkeypatch.setattr(evidence, "_jpeg_error", decode)
+    stream = evidence.checked_frames(records(), True)
+    _, first = next(stream)
+    assert first.seq == 0 and not first.error
+    assert requested == list(range(4))
+    remaining = [cap for _, cap in stream]
+    assert [cap.seq for cap in remaining] == list(range(1, 10))
+    assert remaining[0].error == "bad JPEG" and remaining[0].path is None
+
+
+def test_worker_error_precedes_later_malformed_index(monkeypatch):
+    def rows():
+        cap = Exposure(0, 0, 0, 1, "photo", None, None, None, None)
+        yield "down", cap, Path("fake"), {"width": 96, "height": 60}
+        raise ValueError("later index failure")
+
+    def broken(*args):
+        raise OSError("earlier decoder failure")
+
+    monkeypatch.setattr(evidence, "_jpeg_error", broken)
+    with pytest.raises(OSError, match="earlier decoder"):
+        list(evidence.checked_frames(rows(), True))
+    with pytest.raises(ValueError, match="later index"):
+        list(evidence.checked_frames(rows(), False))
+
+
+def test_parallel_verification_matches_one_worker_with_mixed_sources(demo, monkeypatch):
+    """Verify only local files. Compare output with an archive, a missing file and a bad JPEG."""
+    archived_frame(demo)
+    (demo / "rig_frames/gimbal_left/0000002.jpeg").unlink()
+    (demo / "frames/0000002.jpeg").write_bytes(b"invalid")
+    results = []
+    for n in (1, 3):
+        monkeypatch.setattr(evidence, "_workers", lambda n=n: n)
+        page = review.generate([demo], demo.parent / f"thread-{n}", verify_images=True)
+        out = page.parent / "run-0"
+        results.append(((out / "summary.json").read_bytes(), (out / "frames-0.js").read_bytes()))
+    assert results[0] == results[1]
+    record = json.loads(results[0][0])
+    assert record["original_archive"]["offline"] == 1
+    assert len(record["failures"]) == 2

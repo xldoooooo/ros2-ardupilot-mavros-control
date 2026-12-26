@@ -1,8 +1,10 @@
 """Offline evidence on the recorded clock. Only display traces are decimated."""
 
+import os
 from array import array
 from bisect import bisect_left
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from itertools import pairwise
 from math import isfinite
@@ -129,20 +131,71 @@ def local_file(root, name, suffixes=()):
     return path if path.is_file() else None
 
 
+def _jpeg_error(path, digest, width, height):
+    """Read and fully decode one local image. Never return its pixels to the queue."""
+    import cv2
+
+    if not digest or sha256(path) != digest:
+        return "原片摘要缺失或不符"
+    decoded = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
+    if decoded is None or decoded.shape[:2] != (height, width):
+        return "原片解码或尺寸异常"
+    return None
+
+
 def check_original(root, name, digest, width, height, verify):
     """Optionally check original JPEG bytes and dimensions without saving any conversion."""
     path = local_file(root, name, (".jpg", ".jpeg"))
     if path is None:
         return None, "原片缺失或路径越界"
-    if verify:
-        import cv2
-
-        if not digest or sha256(path) != digest:
-            return None, "原片摘要缺失或不符"
-        decoded = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
-        if decoded is None or decoded.shape[:2] != (height, width):
-            return None, "原片解码或尺寸异常"
+    if verify and (error := _jpeg_error(path, digest, width, height)):
+        return None, error
     return path, None
+
+
+def _workers():
+    """Respect CPU affinity. Sixteen active grayscale decodes use about 32 MiB at 2 MP."""
+    available = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
+    return min(16, available)
+
+
+def checked_frames(records, verify):
+    """Check local files concurrently, releasing results and exceptions in input order."""
+    if not verify:
+        for key, cap, _, _ in records:
+            yield key, cap
+        return
+
+    workers = _workers()
+    pending = deque()
+
+    def take():
+        key, cap, future = pending.popleft()
+        if future is not None and (error := future.result()):
+            cap.path, cap.error = None, error
+        return key, cap
+
+    # Executor.map on Python 3.12 would submit an entire multi-hour flight up front.
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="jpeg-review") as pool:
+        rows = iter(records)
+        while True:
+            try:
+                key, cap, path, spec = next(rows)
+            except StopIteration:
+                break
+            except Exception:
+                # A later malformed row must not hide an earlier worker's exception.
+                while pending:
+                    yield take()
+                raise
+            job = None
+            if path is not None:
+                job = pool.submit(_jpeg_error, path, cap.digest, spec["width"], spec["height"])
+            pending.append((key, cap, job))
+            if len(pending) >= 2 * workers:
+                yield take()
+        while pending:
+            yield take()
 
 
 @dataclass(slots=True)
@@ -189,18 +242,16 @@ class Exposure:
         return row
 
 
-def exposures(root, output, specs, digest, session_id, verify, events_only, issues, archived=None):
-    """Validate identities before joining channels; ambiguity cannot pick a winning file."""
+def _candidates(root, output, specs, digest, session_id, events_only, issues, archived):
+    """Resolve exposure identities, local paths and archive registrations in log order."""
     clock = ExposureClock(specs)
-    cameras = {key: [] for key in specs}
-    sessions = {}
     required = ("camera_id", "session_id", "exposure_ns", "seq", "t", "status", "frame")
     for row in rows_of(root / "exposures.jsonl", issues, required):
         key = row["camera_id"]
         spec = specs.get(key)
         session = row["session_id"]
         ns, t = row["exposure_ns"], row["t"]
-        error, path, external = None, None, None
+        error, path, external, file = None, None, None, None
         seq = row["seq"]
         clipped = events_only and row.get("retention") == "events" and spec and spec["role"] != "navigation"
         if not spec or row.get("rig_hash") != digest or not session or (session_id and session_id != session):
@@ -220,7 +271,7 @@ def exposures(root, output, specs, digest, session_id, verify, events_only, issu
                 error = "原片路径与相机或序号不符"
             elif not clipped:
                 file, error = check_original(
-                    root, row.get("path"), row.get("sha256"), spec["width"], spec["height"], verify
+                    root, row.get("path"), row.get("sha256"), spec["width"], spec["height"], False
                 )
                 if file:
                     path = _link(file, output)
@@ -258,8 +309,17 @@ def exposures(root, output, specs, digest, session_id, verify, events_only, issu
             cap.sample_delta_ms = row["sample_delta_ns"] / 1e6
         if row.get("saved_ns") is not None and row.get("sample_ns") is not None:
             cap.saved_ms = (row["saved_ns"] - row["sample_ns"]) / 1e6
-        stamps, serials = sessions.setdefault((session, key), ({}, {}))
-        for index, identity in ((stamps, ns), (serials, cap.seq)):
+        yield key, cap, file, spec
+
+
+def exposures(root, output, specs, digest, session_id, verify, events_only, issues, archived=None):
+    """Validate identities before joining channels; ambiguity cannot pick a winning file."""
+    cameras = {key: [] for key in specs}
+    sessions = {}
+    rows = _candidates(root, output, specs, digest, session_id, events_only, issues, archived)
+    for key, cap in checked_frames(rows, verify):
+        stamps, serials = sessions.setdefault((cap.session, key), ({}, {}))
+        for index, identity in ((stamps, cap.ns), (serials, cap.seq)):
             other = index.setdefault(identity, cap)
             if other is not cap:
                 cap.error = other.error = "曝光或序号重复"
