@@ -17,6 +17,28 @@ class FOptics;
 class FFarmLodTrace;
 class FFarmExplore;
 
+// Frozen physical output. Intrinsics refer to OpenCV pixel centres at the output size.
+struct FFarmCamera
+{
+    FString Id, OutputMode;
+    int32 Width = 0, Height = 0, Quality = 92;
+    double Fx = 0, Fy = 0, Cx = 0, Cy = 0;
+    TArray<double> D;
+    // Nominal 1/120 s, unity gain, daylight. Zero aperture disables depth of field.
+    double ExposureUs = 8333.333, Gain = 1, WhiteBalanceK = 6500, Aperture = 0, FocusM = 1;
+};
+
+// A readback job owns this identity and pose even after the next state arrives.
+struct FFarmCapture
+{
+    FFarmCamera Camera;
+    FString SessionId, RigHash;
+    int64 Seq = 0, ExposureNs = 0;
+    int32 Frame = 0;
+    FVector Position = FVector::ZeroVector; // UE world centimetres, optical centre.
+    FQuat Rotation = FQuat::Identity; // UE forward X, up Z. All joints already applied.
+};
+
 struct FFarmFrame
 {
     int32 Index = 0;
@@ -28,6 +50,8 @@ struct FFarmFrame
     FVector4d Phase = FVector4d(0, 0, 0, 0);
     int32 Offset = 0, Count = 0;
     FString Sensor;
+    bool bMulti = false;
+    TArray<FFarmCapture> Captures;
 };
 
 UCLASS()
@@ -45,6 +69,8 @@ public:
 private:
     friend class FFarmExplore;
     friend class FFarmTour;
+    friend class FFarmSite;
+    friend class FFarmRigPreview;
     TSharedPtr<FFarmExplore> Explore;
     void InitializeScene();
     void WarmupStep();

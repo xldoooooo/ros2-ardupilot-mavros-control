@@ -8,6 +8,8 @@
 #include "IPAddress.h"
 #include "Materials/MaterialInstanceDynamic.h"
 #include "Engine/StaticMesh.h"
+#include "Misc/ScopeLock.h"
+#include "Policies/CondensedJsonPrintPolicy.h"
 #include "Serialization/JsonSerializer.h"
 #include "SocketSubsystem.h"
 
@@ -428,20 +430,57 @@ int32 FReceiver::Poll(const FString& Farm, FFarmFrame& Frame, TArray<uint8>& Pay
     }
 }
 
+bool FReceiver::Write(const uint8* Data, int32 Size)
+{
+    while (Size > 0)
+    {
+        int32 Sent = 0;
+        if (!Socket->Wait(ESocketWaitConditions::WaitForWrite, FTimespan::FromSeconds(10)) ||
+            !Socket->Send(Data, Size, Sent) || Sent <= 0) return false;
+        Size -= Sent;
+        Data += Sent;
+    }
+    return true;
+}
+
 bool FReceiver::Send(uint32 Index, TArrayView<const uint8> Jpeg)
 {
-    uint32 Header[] = {Index, uint32(Jpeg.Num())};
-    auto Write = [&](const uint8* P, int32 N)
-    {
-        while (N > 0)
-        {
-            int32 Sent = 0;
-            if (!Socket->Wait(ESocketWaitConditions::WaitForWrite, FTimespan::FromSeconds(10)) ||
-                !Socket->Send(P, N, Sent) || Sent <= 0) return false;
-            N -= Sent;
-            P += Sent;
-        }
-        return true;
-    };
-    return Write(reinterpret_cast<uint8*>(Header), sizeof(Header)) && Write(Jpeg.GetData(), Jpeg.Num());
+    const uint32 Header[] = {Index, uint32(Jpeg.Num())};
+    FScopeLock Lock(&WriteMutex);
+    return Write(reinterpret_cast<const uint8*>(Header), sizeof(Header)) && Write(Jpeg.GetData(), Jpeg.Num());
+}
+
+bool FReceiver::SendJson(const TSharedRef<FJsonObject>& Header, TArrayView<const uint8> Payload)
+{
+    FString Json;
+    Header->SetNumberField(TEXT("protocol_version"), 2);
+    Header->SetNumberField(TEXT("payload_bytes"), Payload.Num());
+    if (!FJsonSerializer::Serialize(Header, TJsonWriterFactory<TCHAR, TCondensedJsonPrintPolicy<TCHAR>>::Create(&Json)))
+        return false;
+    const FTCHARToUTF8 Utf8(*Json);
+    const uint32 Size = Utf8.Length();
+    if (!Size || Size > 65536) return false;
+    FScopeLock Lock(&WriteMutex);
+    return Write(reinterpret_cast<const uint8*>(&Size), sizeof(Size)) &&
+           Write(reinterpret_cast<const uint8*>(Utf8.Get()), Size) &&
+           Write(Payload.GetData(), Payload.Num());
+}
+
+// Echo the submitted exposure, never the game thread's current frame or clock.
+bool FReceiver::Send(const FFarmCapture& Capture, TArrayView<const uint8> Jpeg, const FString& Error)
+{
+    if (Jpeg.IsEmpty() == Error.IsEmpty() || Jpeg.Num() > 16 * 1024 * 1024) return false;
+    auto Header = MakeShared<FJsonObject>();
+    Header->SetStringField(TEXT("session_id"), Capture.SessionId);
+    Header->SetStringField(TEXT("rig_hash"), Capture.RigHash);
+    Header->SetStringField(TEXT("camera_id"), Capture.Camera.Id);
+    Header->SetNumberField(TEXT("seq"), double(Capture.Seq));
+    Header->SetNumberField(TEXT("frame"), Capture.Frame);
+    Header->SetNumberField(TEXT("exposure_ns"), double(Capture.ExposureNs));
+    Header->SetNumberField(TEXT("width"), Capture.Camera.Width);
+    Header->SetNumberField(TEXT("height"), Capture.Camera.Height);
+    Header->SetStringField(TEXT("encoding"), TEXT("jpeg"));
+    Header->SetStringField(TEXT("status"), Error.IsEmpty() ? TEXT("ok") : TEXT("error"));
+    if (!Error.IsEmpty()) Header->SetStringField(TEXT("error"), Error);
+    return SendJson(Header, Jpeg);
 }
