@@ -4,6 +4,7 @@ Physical bounds, organ locations and the glTF share exactly the same fit.
 """
 
 import json
+import math
 import struct
 from pathlib import Path
 
@@ -118,6 +119,53 @@ def _fit(v, organs, size):
     return fitted
 
 
+def _roof(v, f, box, layout):
+    """Keep the original room fit. Repeat complete twin-strip fixtures at FarmSitePlan stations."""
+    from ..layout import aisle_specs
+
+    # Each pair has two downward quads. Include the backing, three cooling
+    # fins and both end clips from grow._strip, without the nearby HVAC ducts.
+    lamp = v[:, 13] == SURFACES.index("Lamp")
+    banks = v[lamp & (v[:, 5] < -.98), :3].reshape(-1, 8, 3)
+    if not len(banks):
+        raise ValueError("原生屋顶模板缺少双灯带")
+    sample = np.abs(banks[:, :, 0].mean(axis=1)).argmin()
+    old = np.zeros(len(f), bool)
+    for i, bank in enumerate(banks):
+        low = bank.min(axis=0) - [.016, .009, .001]
+        high = bank.max(axis=0) + [.016, .009, .035]
+        inside = ((v[:, :3] >= low) & (v[:, :3] <= high)).all(axis=1)[f]
+        selected = inside.all(axis=1)
+        if (inside.any(axis=1) != selected).any():
+            raise ValueError("原生屋顶灯具含跨界三角面")
+        old |= selected
+        if i == sample:
+            unit, indices = _subset(v, f, selected)
+
+    # The original lights define none of the six outer planes of this mesh.
+    # Only the shell and HVAC use the room scale. All strip faces are axial.
+    shell, faces = _subset(v, f, ~old)
+    _fit(shell, [], box["size"])
+    length = box["size"][0]
+    count = max(1, math.floor(length / 3 + .5))  # Positive UE RoundToInt.
+    pitch = length / count
+    bottom = banks[sample, :, :2].astype(float)
+    scale = [1.22 * pitch / 3, .060] / np.ptp(bottom, axis=0)
+    unit[:, :2] = (unit[:, :2] - bottom.mean(axis=0)) * scale
+    points, triangles = [shell], [faces]
+    offset = len(shell)
+    for aisle in aisle_specs(layout):
+        y = aisle["center_y_m"] + .15 - box["center"][1]
+        for j in range(count):
+            x = (j + .75) * pitch - length / 2
+            block = unit.copy()
+            block[:, :2] += [x, y]
+            points.append(block)
+            triangles.append(indices + offset)
+            offset += len(unit)
+    return np.vstack(points), np.vstack(triangles)
+
+
 class _Writer:
     """Write the same embedded, translation-only glTF subset as the offline Blender export."""
 
@@ -225,9 +273,12 @@ def build_hall(world, source, output):
                 v, f = _repeat_bays(v, f, box["bays"], version)
             elif version >= 2 and tier is not None:
                 v, f = _repeat_tiers(v, f, box["kind"], tier)
+            if version >= 3 and box["kind"] == "ceiling":
+                v, f = _roof(v, f, box, layout)
+            else:
+                organs = _fit(v, organs, box["size"])
             if not layout["lights"]:
                 v[v[:, 13] == 2, 13] = 0
-            organs = _fit(v, organs, box["size"])
             cache[key] = glb.mesh(box["id"], v, f, organs)
         point = np.subtract(box["center"], world["origin"])
         glb.doc["nodes"].append({"name": box["id"], "mesh": cache[key], "translation": _gltf(point).tolist()})
