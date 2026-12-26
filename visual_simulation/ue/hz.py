@@ -8,8 +8,10 @@ import argparse
 import base64
 import hashlib
 import json
+import os
 import re
 import subprocess
+import sys
 import tarfile
 import tempfile
 from pathlib import Path
@@ -25,6 +27,8 @@ LINK = [
 ]
 BENCH = "F:/UE/Benchmarks/Task8"
 REMOTE = "F:/UE/Projects/StrawberrySim"
+# The station listens on its host loopback. No SITL namespace is forwarded.
+OBSERVER_FORWARD = "127.0.0.1:18785:127.0.0.1:18785"
 GUARD = r"""
 $ErrorActionPreference='Stop'
 $ProgressPreference='SilentlyContinue'
@@ -232,7 +236,8 @@ def collect(name, output):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--observer-only", action="store_true", help="Forward only the Qt observer on 18785, without syncing files")
+    parser.add_argument("--output", type=Path)
     parser.add_argument("--data", type=Path, help="Only the generated farm data, no private media")
     parser.add_argument("--run", help="Unique directory for this run")
     parser.add_argument("--build", action="store_true")
@@ -246,6 +251,16 @@ def main():
     parser.add_argument("--get", action="store_true", help="Only collect an existing --run")
     parser.add_argument("args", nargs=argparse.REMAINDER)
     args = parser.parse_args()
+    if args.observer_only:
+        if sys.argv[1:] != ["--observer-only"]:
+            parser.error("--observer-only must be used alone")
+        preflight()
+        # Replace this process so closing the terminal cannot orphan the forward.
+        print("启动 HZ 观察隧道 · 127.0.0.1:18785 · Ctrl+C 关闭", flush=True)
+        return os.execvp("ssh", ["ssh", "-T", "-N", *LINK, "-o", "ExitOnForwardFailure=yes",
+                                 "-R", OBSERVER_FORWARD, HOST])
+    if args.output is None:
+        parser.error("provide --output")
     if args.run and not re.fullmatch(r"[A-Za-z0-9_-]+", args.run):
         parser.error("invalid run name")
     if args.game and (not re.fullmatch(r"[A-Za-z0-9_-]+", args.game) or not args.run or

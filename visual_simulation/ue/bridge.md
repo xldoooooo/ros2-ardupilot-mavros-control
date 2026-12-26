@@ -21,7 +21,13 @@ $p -m visual_simulation.ue.bridge --record "$record" --scene jiande
 "$ue" -Farm=fuyang -FarmData="$data" -StatePort=18785
 ```
 
-使用 HZ 时，先完成指定网线直连预检、工程构建和资产同步，另一个终端改用[双机入口](hz.py)。它通过 SSH 反向转发同一回环端口，保留主机密钥和身份检查。每轮使用新目录。该模式在 HZ 离屏渲染，结束后回传记录。
+使用 HZ 的现有独立包时，在发送端开始监听后开第二个终端。下列命令核实直连网卡、主机身份和密钥，只在 HZ 回环地址转发到 Ubuntu 的同一观察端口，不运行远程工程、不写入任何副本。保持终端开启，在 HZ 的仿真模式中选择相同场地和布局，连接 `127.0.0.1:18785`。先关闭观察窗，再用 Ctrl+C 结束隧道。
+
+```bash
+.venv/bin/python -m visual_simulation.ue.hz --observer-only
+```
+
+旧工程离屏采集另用[双机入口](hz.py)的 `--capture` 模式。该命令会先同步旧副本，须提前协调工程和设备使用时段。每轮使用新目录。结束后回传记录。
 
 ```bash
 .venv/bin/python -m visual_simulation.ue.hz --output "$output" \
@@ -39,14 +45,18 @@ $p -m visual_simulation.ue.bridge --record "$record" --scene jiande
 VISUAL_SIM_UE="$ue" VISUAL_SIM_UE_DATA="$data" \
     .venv/bin/python -m visual_simulation workbench --scene strawberry_fuyang
 
-# HZ 或手动启动的接收端。先点 UE，等显示端口后再用上面的双机入口。
-VISUAL_SIM_UE_PORT=18785 \
+# 现有 HZ 包。先点 UE，等显示端口后再用上面的 --observer-only。
+env -u VISUAL_SIM_UE -u VISUAL_SIM_UE_DATA VISUAL_SIM_UE_PORT=18785 \
     .venv/bin/python -m visual_simulation workbench --record "$record"
 ```
+
+Ubuntu 本地建议使用匹配的 Linux Shipping 包。Development 包可能自行开启引擎追踪端口，即使禁用消息插件，也应在只有回环接口的独立网络命名空间中启动。科研相机由隔离 SITL 的进程管理，勿将其端口或飞控端点转发到 HZ。
 
 在富阳或建德动态场景的地图工具栏点「UE」。连接后显示「UE 已连」，可调整编辑位姿、在 Qt 三维里点「演示」，或通过工作台记录的时间轴暂停、变速、倒退和跳转。二维模式也可回放记录。UE 使用已导出的场景，编辑静态模型、标牌或地面后需重新导出并同步资产。再次点「UE」或关窗断开状态流。本机启动的程序若仍未退出，工作台随后向该子进程发终止信号。外部程序只断开 TCP。
 
 [Qt 适配器](../workbench/unreal.py)优先复用三维观察器的 [Motion](../factory/rig.py)。二维回放按同一算法求解。每次按光标选择不晚于它的最后一条 `drive`，位姿、四桨相位、转速和器官表取自同一个源样本。无 `drive` 的旧记录退回已有位姿流，电机状态可能是估算值。停表时不积分，倒退从检查点恢复，跳转仍计算其间所有物理步。网络积压时只合并尚未交给 TCP 的观察快照，不能拿它衡量科研相机是否丢帧。
+
+观察连接没有定时心跳。加载和暂停期间允许长期没有数据。TCP 关闭后，Qt 显示「UE 待重连」并保留同一端口。确认隧道和场地后重新连接，发送端会重发当前完整状态。核对 `session_id`、`source`、`camera_ids`、`rig_hash`、`layout_hash`、`paused` 和 `playback_speed`。旧样本可能没有全部字段。切换场地前先断开观察窗，用新场地的原生数据和配套回放重开。
 
 ## 接收格式
 
