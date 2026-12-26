@@ -55,6 +55,7 @@ def test_paused_disk_keeps_producers_independent_and_flush_preserves_fifo(tmp_pa
     rec.close("complete")
     stats = rec.manifest["timeline_writer"]
     assert stats["accepted"] == stats["written"] == 4
+    assert stats["writes"] == 3  # First row, two waiting rows, then the post-flush event.
     assert stats["peak_rows"] == 3 and stats["rejected"] == 0 and stats["error"] is None
     assert stats["written_bytes"] == (tmp_path / "timeline.jsonl").stat().st_size
 

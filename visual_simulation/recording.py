@@ -14,7 +14,7 @@ import subprocess
 import threading
 import time
 from bisect import bisect_right, insort_right
-from collections import defaultdict, deque
+from collections import defaultdict
 from operator import itemgetter
 from pathlib import Path
 
@@ -112,10 +112,11 @@ class AsyncLines:
     def __init__(self, path, *, capacity=LINE_CAPACITY):
         self.path = Path(path)
         self.capacity = capacity
-        self._queue = deque()
+        self._queue = []
         self._changed = threading.Condition()
         self._closing = self._done = False
         self._accepted = self._written = self._rejected = 0
+        self._writes = 0
         self._pending_bytes = self._peak_bytes = self._peak_rows = self._written_bytes = 0
         self._max_write_ns = 0
         self.error = None
@@ -145,7 +146,7 @@ class AsyncLines:
             self._accepted += 1
             self._pending_bytes += len(data)
             self._peak_bytes = max(self._peak_bytes, self._pending_bytes)
-            self._peak_rows = max(self._peak_rows, len(self._queue))
+            self._peak_rows = max(self._peak_rows, self._accepted - self._written)
             if len(self._queue) == 1:
                 self._changed.notify_all()
 
@@ -157,16 +158,21 @@ class AsyncLines:
                         self._changed.wait_for(lambda: self._queue or self._closing)
                         if not self._queue:
                             return
-                        data = self._queue[0]
+                        # Do not wait to fill a batch. After a disk stall, avoid one
+                        # syscall and thread handoff per queued high-rate sample.
+                        batch, self._queue = self._queue, []
+                    count = len(batch)
+                    data = b"".join(batch)
+                    del batch
                     start = time.perf_counter_ns()
                     if stream.write(data) != len(data):
                         raise OSError("记录行写入不完整")
                     elapsed = time.perf_counter_ns() - start
                     with self._changed:
-                        self._queue.popleft()
                         self._pending_bytes -= len(data)
                         self._written_bytes += len(data)
-                        self._written += 1
+                        self._written += count
+                        self._writes += 1
                         self._max_write_ns = max(self._max_write_ns, elapsed)
                         self._changed.notify_all()
         except Exception as exc:  # noqa: BLE001 - surface background failures to producers and settlement.
@@ -198,7 +204,7 @@ class AsyncLines:
             return {
                 "capacity_bytes": self.capacity, "peak_bytes": self._peak_bytes, "peak_rows": self._peak_rows,
                 "accepted": self._accepted, "written": self._written, "rejected": self._rejected,
-                "written_bytes": self._written_bytes, "max_write_ms": self._max_write_ns / 1e6,
+                "writes": self._writes, "written_bytes": self._written_bytes, "max_write_ms": self._max_write_ns / 1e6,
                 "error": self.error,
             }
 
