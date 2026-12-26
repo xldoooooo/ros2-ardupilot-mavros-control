@@ -27,6 +27,8 @@ bash tests/run.sh --tests tests/visual_simulation/test_ue_landmarks.py
 
 默认每厂 540 点合为 95 个独立姿态，左右各 70 张，下视 25 张。跨机位瞬移只用于静态标定。不要把这段序列当作可飞路线或用它测动态时延。两组都读取 `fixed.jsonl`、`fixed.bin` 和 `camera_rig.json`。请求只含姿态、物理状态和相机时隙，空载荷表示没有植株形变。参考坐标单独写入 `points.csv`，不传入像素检测器。采集保留完整输出目录。
 
+复测旧网格时，给 `workbench.projection`、`egl` 和 `ue.export` 的多廊命令加相同的 `--mesh-version`，并指向该次烘焙的数据根目录。保持原装配、采集帧和曝光参数不变。新版多廊 UE 在本机采集时写入 `native.json`。评分会核对它与原生场景的摘要。旧记录缺此文件时，`verified_capture` 为假，需要外部交接清单核对。
+
 ## 怎么读结果
 
 - `plan.json` 记录工作台表、装配、布局、GLB、回放和独立点表的摘要。`score` 核对两份交付清单、原片、UE 返回码、布局版本及 EGL 使用的 GLB 摘要，同时记录指定原生场景的文件与几何摘要。原生资产本身的完整性按[导出核验](../factory/README.md)检查。

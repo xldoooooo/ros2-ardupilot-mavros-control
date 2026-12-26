@@ -212,18 +212,29 @@ def run(args, check_marker):
         raise ValueError("离屏验收须移除 DISPLAY 与 WAYLAND_DISPLAY")
     cv2.setNumThreads(1)
     scene = load_scene(args.scene or "strawberry_fuyang")
-    world = scene["world"]
-    if not world.get("crop"):
+    if not scene.get("world", {}).get("crop"):
         raise ValueError("多实例离线对照需要原生种植场景")
+    version = args.mesh_version
+    if args.replay and args.replay.is_dir():
+        args = copy(args)
+        args.replay = Replay(args.replay, scene["world"]["crop"]["site"])
+        if version is None:
+            version = args.replay.summary.get("mesh_version")
+    if version is not None:
+        from ..layout import layout_scene
+
+        if "layout" not in scene["world"]:
+            raise ValueError("--mesh-version 仅用于多廊布局")
+        if scene["world"]["crop"]["mesh_version"] != version:
+            scene = layout_scene(scene["world"]["layout"], mesh_version=version)
+    world = scene["world"]
     if world.get("layout"):
         from ..factory.multihall import prepare
 
         prepare(world)
     rig = CameraRig(args.camera_rig, args.sensors or "all")
     hall_sha256 = sha256(world["asset"])
-    if args.replay and args.replay.is_dir():
-        args = copy(args)
-        args.replay = Replay(args.replay, world["crop"]["site"])
+    if isinstance(args.replay, Replay):
         if (args.replay.summary["rig_hash"] != rig.rig_hash
                 or args.replay.summary["layout_hash"] != scene.get("layout_hash")
                 or args.replay.summary["hall_sha256"] != hall_sha256):

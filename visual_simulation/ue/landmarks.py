@@ -327,6 +327,15 @@ def _source(plan, ue, egl, native):
         raise ValueError("曝光或点位分母与计划不一致")
     native_id = {k: scene[k] for k in ("geometry_sha256", "hall_hash", "organ_hash")}
     native_id.update(scene_sha256=sha256(native))
+    # Previous captures carry the external scene digest only in their handoff notes.
+    snapshot = ue / "native.json"
+    native_id["verified_capture"] = snapshot.is_file()
+    if snapshot.is_file():
+        captured = read(snapshot)
+        for key in ("geometry_sha256", "hall_hash", "organ_hash", "scene_sha256"):
+            if captured[key] != native_id[key]:
+                raise ValueError(f"UE 采集使用了其他原生场景 {key}")
+        native_id.update({k: captured[k] for k in ("mega", "observer", "static_sha256")})
     return meta, rows, cameras, states, records, {"run": run, "native": native_id}
 
 

@@ -101,6 +101,7 @@ def bench(scene, destination, index, count, alignment=False):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--scene")
+    parser.add_argument("--mesh-version", type=int, help="多廊 L1 布局的原生几何版本，分卷回放默认沿用实录")
     parser.add_argument("--device", type=int, default=0)
     parser.add_argument("--count", type=int, help="双路命令为图像对数，多实例为源状态行数")
     parser.add_argument("--output", type=Path, required=True)
@@ -109,7 +110,7 @@ if __name__ == "__main__":
     parser.add_argument("--sensors", help="all 或用逗号分隔的实例 ID")
     parser.add_argument("--start", type=int, default=0, help="第一个源状态行号，从 0 开始")
     source = parser.add_mutually_exclusive_group()
-    source.add_argument("--replay", type=Path, help="UE 同名 jsonl/bin 记录，指定 jsonl")
+    source.add_argument("--replay", type=Path, help="UE 同名 jsonl/bin 记录的 jsonl，或 ue.record 导出的目录")
     source.add_argument("--checkpoints", action="store_true", help="对各计划拍照和校准位姿独立静态成像")
     args = parser.parse_args()
     if args.start < 0 or (args.count is not None and args.count < 1):
@@ -121,6 +122,6 @@ if __name__ == "__main__":
 
         run(args, _marker)
     else:
-        if args.sensors or args.start or args.replay or args.checkpoints:
+        if args.sensors or args.start or args.replay or args.checkpoints or args.mesh_version is not None:
             parser.error("此模式需要 --camera-rig，不能退回旧双路")
         bench(args.scene or "factory", args.output, args.device, args.count or 120, args.alignment)

@@ -57,7 +57,7 @@ def flight(tmp_path, monkeypatch):
     capture = {name: {"expected": 2, "delivered": 2, "unsubscribed": 0} for name in rig.cameras}
     crossings = [{"start_index": 3, "end_index": 4, "from_aisle": "A01", "to_aisle": "A02"}]
     world = {"layout": layout, "origin": [0, 0, 0],
-             "crop": {"site": "fuyang", "binding_hash": digests["binding_hash"]}}
+             "crop": {"site": "fuyang", "mesh_version": 2, "binding_hash": digests["binding_hash"]}}
     manifest = {"status": "complete", "mode": "sitl", "assets": {str(hall): sha256(hall)},
                 "code": {}, "rig_hash": rig.rig_hash, "experiment": {"sensors": "all"},
                 "scene": {"world": world, "layout_hash": digests["layout_hash"],
@@ -184,6 +184,31 @@ def test_frame_budget_split_starts_with_a_self_contained_snapshot(tmp_path, flig
     first, raw = next(replay_states(out / "replay-002.jsonl", "fuyang"))
     assert first["frame"] == 0 and first["t"] == 2.034 and first["offset_bytes"] == 0
     assert first["plant_source_s"] == 1.032 and np.frombuffer(raw, ORGAN)["delta"][0, 0] == 3
+
+
+def test_native_snapshot_binds_a_replay_to_the_recorded_mesh(tmp_path, flight, monkeypatch):
+    """Two sets of roof fixtures share a layout but may not share a lighting bake."""
+    summary = record.export(flight, tmp_path / "replay")
+    assert summary["mesh_version"] == 2
+    folder = tmp_path / "fuyang"
+    folder.mkdir()
+    monkeypatch.setenv("VISUAL_SIM_UE_DATA", str(tmp_path))
+    for file in ("geometry.bin", "organs.bin", "static.bin"):
+        (folder / file).write_bytes(file.encode())
+    layout = summary["layout_hash"]
+    geo = sha256(folder / "geometry.bin")
+    write_json(folder / "scene.json", {"farm": "fuyang", "layout_hash": layout, "mesh_version": 2,
+                                      "hall_hash": summary["hall_hash"], "geometry_sha256": geo,
+                                      "organ_hash": sha256(folder / "organs.bin")})
+    scene = sha256(folder / "scene.json")
+    write_json(folder / "bake.json", {"scene_sha256": scene, "geometry_sha256": geo,
+                                     "sha256": sha256(folder / "static.bin")})
+    assert multicam.check_data("fuyang", layout, recorded=summary)["scene_sha256"] == scene
+    for mismatch in ({"mesh_version": 3}, {"hall_hash": "other"}):
+        with pytest.raises(ValueError, match="原生几何版本"):
+            multicam.check_data("fuyang", layout, recorded=summary | mismatch)
+    with pytest.warns(RuntimeWarning, match="旧回放"):
+        multicam.check_data("fuyang", layout, recorded={"layout_hash": layout})
 
 
 def test_replay_one_session_through_split_with_off_tick_exposure(tmp_path, flight, monkeypatch):

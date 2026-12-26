@@ -16,7 +16,7 @@ from tempfile import TemporaryDirectory
 import numpy as np
 
 from ..camera_rig import CameraRig, ExposureClock
-from ..factory import checked_asset
+from ..factory import checked_asset, signature
 from ..factory.rig import Motion, Rig
 from ..geometry import boxes_at
 from ..layout import layout_digests
@@ -80,6 +80,7 @@ class Replay:
     def provenance(self):
         """Original whole-flight counts are distinct from a selected rerender's deliveries."""
         return {"summary_sha256": self.summary_sha256, "volumes": len(self.summary["volumes"]),
+                **{k: self.summary[k] for k in ("mesh_version", "hall_hash", "hall_sha256") if k in self.summary},
                 **{k: self.summary[k] for k in ("session_id", "state_count", "origin_source_ns", "cameras")}}
 
     def _states(self, start, stop, stride):
@@ -427,6 +428,7 @@ def export(record, output, *, max_bin_bytes=DEFAULT_BIN):
         code = {k: manifest["code"].get(k) for k in ("git", "python_sha256", "graphics_sha256")}
         report.update(meta, schema_version=1, flight_status=manifest.get("flight_status", manifest["status"]),
                       origin_source_ns=origin, recording_code=code, layout_digests=digests, hall_sha256=digest,
+                      mesh_version=world["crop"].get("mesh_version", 1), hall_hash=signature(world, "hall"),
                       transitions=_transitions(record, scene), sha256=files)
         write_json(directory / "summary.json", report)
         directory.rename(output)

@@ -155,7 +155,7 @@ def samples(path, site, rig, sensors="all", *, start=0, count=None, stride=1,
                       session_id, events, lenses), payload
 
 
-def check_data(site, layout_hash, world=None):
+def check_data(site, layout_hash, world=None, *, recorded=None):
     """Reject stale or partially copied native meshes, static lighting and organ tables."""
     if not os.getenv("VISUAL_SIM_UE_DATA"):
         raise ValueError("请指定 VISUAL_SIM_UE_DATA 原生数据目录")
@@ -166,6 +166,13 @@ def check_data(site, layout_hash, world=None):
     if "layout_hash" in meta:
         if world and signature(world, "hall") != meta["hall_hash"]:
             raise ValueError("场景几何或植株原型版本与 UE 不同")
+        if recorded is not None:
+            # A mesh revision can change the fixtures without editing the portable layout.
+            if "hall_hash" not in recorded:
+                warnings.warn("旧回放不含原生几何版本，请另核对原航次的 GLB 摘要", RuntimeWarning)
+            elif (recorded["hall_hash"] != meta["hall_hash"]
+                  or recorded["mesh_version"] != meta.get("mesh_version", 1)):
+                raise ValueError("分卷回放的原生几何版本与 UE 不同，请用原航次的场地数据")
         for name, key in (("geometry.bin", "geometry_sha256"), ("organs.bin", "organ_hash")):
             if sha256(folder / name) != meta[key]:
                 raise ValueError(f"原生层 {name} 摘要错误")
@@ -174,15 +181,21 @@ def check_data(site, layout_hash, world=None):
                 or bake["geometry_sha256"] != meta["geometry_sha256"]
                 or bake["sha256"] != sha256(folder / "static.bin")):
             raise ValueError("UE 光照与当前几何版本不匹配")
+        return dict(scene_sha256=bake["scene_sha256"], static_sha256=bake["sha256"],
+                    mesh_version=meta.get("mesh_version", 1),
+                    **{k: meta[k] for k in ("layout_hash", "hall_hash", "geometry_sha256", "organ_hash")})
 
 
 @contextmanager
-def session(site, layout_hash, rig, sensors, output, session_id, *, port=None, observer=False, mega=None, world=None):
+def session(site, layout_hash, rig, sensors, output, session_id, *, port=None, observer=False, mega=None,
+            world=None, recorded=None):
     """Open one verified capture channel shared by all enabled camera instances."""
     from .sensor import viewer
 
     if port is None:
-        check_data(site, layout_hash, world)
+        native = check_data(site, layout_hash, world, recorded=recorded)
+        if native:
+            write_json(output / "native.json", dict(native, mega=mega, observer=observer))
     lenses = select(rig, sensors)
     for key, camera in lenses.items():
         if any(camera["effects"][k] for k in ("noise_std", "rolling_shutter_s")):
@@ -280,7 +293,8 @@ def replay_rig(args, output):
     if first is None:
         raise ValueError("所选范围没有回放状态")
     with session(args.farm, layout, rig, args.sensors, output, session_id, port=args.port,
-                 observer=args.observer, mega=args.mega) as mux:
+                 observer=args.observer, mega=args.mega,
+                 recorded=source.summary if isinstance(source, Replay) else None) as mux:
         report = deliver(mux, chain((first,), states), output)
     if isinstance(source, Replay):
         report["recorded_source"] = source.provenance()

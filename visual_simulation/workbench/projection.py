@@ -229,10 +229,10 @@ def _maxima(rows):
     return {key: max((float(row[key]) for row in rows if row[key] is not None), default=None) for key in _ERRORS}
 
 
-def export(layout, output):
+def export(layout, output, *, mesh_version=None):
     """Write a new map and landmark table with its matching pose and asset hashes."""
     output = Path(output)
-    scene = layout_scene(layout)
+    scene = layout_scene(layout, mesh_version=mesh_version)
     world = scene["world"]
     layout = world["layout"]
     output.mkdir(parents=True, exist_ok=False)
@@ -277,11 +277,12 @@ def export(layout, output):
 def main():
     parser = argparse.ArgumentParser(description="生成 04 静态同名点的 Qt、UE 模型与科研投影参考表")
     parser.add_argument("layout", type=Path, help="L1 多廊布局")
+    parser.add_argument("--mesh-version", type=int, help="复核指定原生几何版本，省略时使用最新版")
     parser.add_argument("--output", type=Path, required=True, help="输出至新目录")
     args = parser.parse_args()
     cv2.setNumThreads(1)
     try:
-        info = export(args.layout, args.output)
+        info = export(args.layout, args.output, mesh_version=args.mesh_version)
     except (ValueError, TypeError, KeyError, OSError) as exc:
         parser.error(str(exc))
     fields = ("farm", "samples", "groups", "maxima", "audit_sha256")

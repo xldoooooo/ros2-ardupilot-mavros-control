@@ -52,6 +52,7 @@ p=.venv/bin/python
 - 观察窗每个状态只接收一份物理快照。科研图像按 `frames.jsonl` 中实际成功的曝光读取原 `seq`、`exposure_ns` 和 `T_world_camera`，保留原时钟和光心姿态。未订阅、丢帧及单纯的物理驱动状态不会补拍。重新开始采集会换会话，跨卷时不换。
 - `--start`、`--stride`、`--count` 按全局状态行选取，含没有图像的行。V2 的 `delivery.json` 和 EGL 的 `bench.json` 在 `recorded_source` 中另列原航次全程统计，避免把离线重绘的收图数量当成原闭环结果。
 - 单独传 `replay-002.jsonl` 仍可观察这一卷，卷内编号从零开始。此类观察文件未内嵌曝光请求，科研采集应传整个目录和原装配。旧单文件轨迹、单文件 V2 曝光表及原双路协议的命令保持可用。
+- 同一 L1 布局允许有多版原生网格。新版分卷清单保存 `mesh_version`、`hall_hash` 与 GLB 的 `hall_sha256`。本机 UE 校验实际几何和烘焙，输出 `native.json`。EGL 按航次版本生成网格并核对 GLB。旧清单不含版本时按原航次清单的 `scene.world.crop.mesh_version` 准备 UE 数据，EGL 加 `--mesh-version` 指定该版本。
 
 ## 跟随工作台
 
