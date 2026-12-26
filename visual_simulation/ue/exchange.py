@@ -12,8 +12,9 @@ from . import hz
 # Both endpoints use the producer's name, independent of the direction of SFTP.
 LOCAL = Path(__file__).resolve().parents[1] / "local/ue-exchange"
 REMOTE = "F:/UE/Exchange/Task9"
-# The only delivery Ubuntu may retrieve from its own producer directory.
+# Ubuntu can recover only named synthetic originals or dual-site replay deliveries.
 _ORIGINALS = re.compile(r"b-images-[a-z0-9]+(?:-[a-z0-9]+)*-[0-9]{3}\.tar")
+_REPLAY = re.compile(r"b-(?:fuyang|jiande)-(?:record|complete)-[0-9a-f]{7}\.tar")
 
 
 def _file(name, producer):
@@ -45,17 +46,22 @@ if (Test-Path -LiteralPath $target) {{
 """).stdout.strip()
 
 
-def transfer(action, name, *, own_archive=None):
+def transfer(action, name, *, own_archive=None, own_replay=None):
     """Publish only verified bytes. A matching repeat is a no-op, a conflict is an error."""
     if action not in ("push", "pull"):
         raise ValueError("仅允许 push 或 pull")
     upload = action == "push"
-    restore = own_archive is not None
+    if own_archive is not None and own_replay is not None:
+        raise ValueError("一次只能取回一种交付")
+    expected = own_archive if own_replay is None else own_replay
+    restore = expected is not None
     if restore:
-        if upload or not _ORIGINALS.fullmatch(name):
+        if own_archive is not None and (upload or not _ORIGINALS.fullmatch(name)):
             raise ValueError("--own-archive 仅允许 pull 单个 b-images-批次-序号.tar 原片包，序号须为三位数字")
-        if not isinstance(own_archive, str) or not re.fullmatch(r"[a-f0-9]{64}", own_archive):
-            raise ValueError("--own-archive 需要本轮原片清单中 64 位小写十六进制的 SHA-256")
+        if own_replay is not None and (upload or not _REPLAY.fullmatch(name)):
+            raise ValueError("--own-replay 仅允许 pull 双厂的 record 或 complete 回放 TAR，提交号须为七位")
+        if not isinstance(expected, str) or not re.fullmatch(r"[a-f0-9]{64}", expected):
+            raise ValueError("取回交付需要清单中的 64 位小写十六进制 SHA-256")
     local, remote = _file(name, "from-ubuntu" if upload or restore else "from-hz")
     if local.exists() and not local.is_file():
         raise FileExistsError(f"交付位置已有非普通文件，拒绝覆盖 {local}")
@@ -63,8 +69,8 @@ def transfer(action, name, *, own_archive=None):
     there = _remote_hash(remote)
     if not upload and not there:
         raise FileNotFoundError(remote)
-    if restore and there != own_archive:
-        raise RuntimeError(f"HZ 原片包 SHA-256 与本轮清单不符，未下载 {name}")
+    if restore and there != expected:
+        raise RuntimeError(f"HZ 交付包 SHA-256 与本轮清单不符，未下载 {name}")
     here = hz.digest(local) if local.is_file() else ""
     source, target = (here, there) if upload else (there, here)
     if not source:
@@ -97,13 +103,17 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("action", choices=("push", "pull"))
     parser.add_argument("name", help="交付目录中的单个文件名，不含路径")
-    parser.add_argument("--own-archive", metavar="SHA256", action="append",
-                        help="按本轮清单的 SHA-256 取回 Ubuntu 已交付的单个合成原片 TAR")
+    recovery = parser.add_mutually_exclusive_group()
+    recovery.add_argument("--own-archive", metavar="SHA256", action="append",
+                          help="按本轮清单的 SHA-256 取回 Ubuntu 已交付的单个合成原片 TAR")
+    recovery.add_argument("--own-replay", metavar="SHA256", action="append",
+                          help="按交付收据的 SHA-256 取回 Ubuntu 已交付的双厂回放 TAR")
     args = parser.parse_args(argv)
-    if args.own_archive and len(args.own_archive) != 1:
-        parser.error("--own-archive 只能指定一次")
+    if len(args.own_archive or args.own_replay or []) > 1:
+        parser.error("取回交付只能指定一次摘要")
     try:
-        digest = transfer(args.action, args.name, own_archive=args.own_archive[0] if args.own_archive else None)
+        digest = transfer(args.action, args.name, own_archive=args.own_archive[0] if args.own_archive else None,
+                          own_replay=args.own_replay[0] if args.own_replay else None)
     except ValueError as exc:
         parser.error(str(exc))
     except (OSError, RuntimeError) as exc:

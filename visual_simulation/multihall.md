@@ -78,6 +78,16 @@ run="$work/$backend"
 - 用浏览器打开 `$work/review/index.html`。可向[离线页命令](inspection_review/README.md)同时传多厂或多轮目录。移动页面时保留它与记录的相对路径。录制时已存盘的检查点、逐帧曝光和媒体摘要分别核验。
 - 用 `"$p" -m visual_simulation workbench --record "$run"` 查看同源时间线。交给独立 UE 观察器的内容为同版布局、装配、原生数据和 `$work/record`，见[状态桥与断开恢复](ue/bridge.md)。原始记录目录含本机路径与诊断，不能当作交接包整体外发。
 
+### 从交换区复核已交接的回放
+
+双厂回放可从 HZ 的 `from-ubuntu` 目录按具名收据取回。用交接时保存的完整 SHA-256 赋给 `sha`，将收据中的文件名赋给 `name`。只接受 `b-<fuyang 或 jiande>-<complete 或 record>-<七位提交号>.tar`。常规 `pull` 仍读取 `from-hz`。合成 JPEG 分卷另用[原片取回](inspection_media/README.md)流程。
+
+```bash
+"$p" -m visual_simulation.ue.exchange pull --own-replay "$sha" "$name"
+```
+
+工具检查网线、主机、远端摘要与临时文件，保留本机同名异内容的文件。下载到 `visual_simulation/local/ue-exchange/from-ubuntu` 后不会自动解包。先核对 `handoff.json` 中的会话、场地、标定和逐件摘要，再放入新目录复播。回放包可能包含失败记录，取回校验只证明内容一致。
+
 ## 对照和故障复测
 
 将 `src` 改为 [two.json](layouts/two.json)、[反向生菜](layouts/pair-reverse-lettuce.json)或[单端联通](layouts/pair-closed.json)分别验证转廊。不同布局需重新生成和核验原生层。非草莓材质和作物动力学没有现场标定。以下变体均在实验副本上设置，验收与默认全程分开统计。

@@ -71,9 +71,39 @@ def test_exchange_rejects_noncanonical_known_digest(cable, digest):
     assert not cable.mock_calls
 
 
+@pytest.mark.parametrize("name", ["b-jiande-record-a12bc34.tar", "b-fuyang-complete-f3cc461.tar"])
+def test_exchange_replay_uses_its_own_name_scope_and_pins_remote_digest(tmp_path, cable, name):
+    with pytest.raises(ValueError):
+        exchange.transfer("pull", name, own_archive=_SHA)
+    with pytest.raises(ValueError):
+        exchange.transfer("pull", name, own_replay=_SHA, own_archive=_SHA)
+    for other in (_NAME, "b-fuyang-record-123.tar", "b-other-record-a12bc34.tar", name + ".partial"):
+        with pytest.raises(ValueError):
+            exchange.transfer("pull", other, own_replay=_SHA)
+    with pytest.raises(ValueError):
+        exchange.transfer("push", name, own_replay=_SHA)
+    assert not cable.mock_calls
+    with pytest.raises(RuntimeError, match="SHA-256"):
+        exchange.transfer("pull", name, own_replay="0"*64)
+    cable.sftp.assert_not_called()
+
+    def receive(lines):
+        method, source, target = shlex.split(lines[0])
+        assert method == "get" and source == f"/{exchange.REMOTE}/from-ubuntu/{name}"
+        Path(target).write_bytes(_DATA)
+
+    cable.sftp.side_effect = receive
+    exchange.main(["pull", "--own-replay", _SHA, name])
+    assert (tmp_path / "from-ubuntu" / name).read_bytes() == _DATA
+    assert exchange.transfer("pull", name, own_replay=_SHA) == _SHA
+    cable.sftp.assert_called_once()
+
+
 def test_exchange_recovery_is_pull_only_and_still_requires_cable(cable):
     for argv in (["push", "--own-archive", _SHA, _NAME], ["pull", "--own", _SHA, _NAME],
                  ["pull", "--own-archive", _SHA, _NAME, "other.tar"],
+                 ["pull", "--own-replay", _SHA, "--own-archive", _SHA, _NAME],
+                 ["pull", "--own-replay", _SHA, "--own-replay", _SHA, _NAME],
                  ["pull", "--own-archive", _SHA, "--own-archive", _SHA, _NAME]):
         with pytest.raises(SystemExit) as error:
             exchange.main(argv)
