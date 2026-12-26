@@ -47,7 +47,15 @@ class Renderer {
     Canopy crop;
     Vector eye{}, body{};
     int width, height;
-    std::vector<GLuint> lists;
+    struct Layer {
+        GLuint list;
+        int label;
+        Instance bounds;
+        bool ground;
+    };
+    std::vector<Layer> lists;
+    // Stencil indices belong to the current view, never to a particular aisle.
+    std::array<int, 256> labels{};
     std::vector<GLuint> textures;
 
     void check_current() const {
@@ -66,17 +74,34 @@ class Renderer {
         crop.add(vertices, indices);
     }
 
-    void instance(int id, int base, Vector center, Vector half) {
+    void racks(const std::vector<std::array<float, 5>> &rows, bool lamps) {
+        check_current();
+        crop.layout(rows, lamps);
+    }
+
+    void instance(int id, int base, Vector center, Vector half, int rack) {
         crop.meshes.at(id);
-        crop.instances.push_back({id, base, center, half});
+        require(rack >= -1 && rack < int(crop.racks.size()), "unknown rack id");
+        crop.instances.push_back({id, base, center, half, rack});
     }
 
     void motion(const Array<float> &values, Vector camera, Vector vehicle, float fan) {
         check_current();
         eye = camera;
         body = vehicle;
+        crop.shadowX = eye[0];
         crop.fanAngle = fan;
         crop.state(values);
+    }
+
+    // Camera-dependent lighting uses the actual eye. Nearby lenses share only the
+    // vehicle-centred four-metre light map, and never a colour or depth image.
+    void view(Vector camera) {
+        check_current();
+        eye = camera;
+        float anchor = std::abs(eye[0] - body[0]) <= .30f ? body[0] : eye[0];
+        if (anchor != crop.shadowX) crop.shadowReady = false;
+        crop.shadowX = anchor;
     }
 
     double shadow_ms() const { return crop.shade_ms; }
@@ -153,7 +178,7 @@ class Renderer {
     }
 
     // The factory exporter emits immutable indexed triangles. Cache them once.
-    void mesh(int texture, const Array<float> &vertices, const Array<unsigned> &indices, int label) {
+    void mesh(int texture, const Array<float> &vertices, const Array<unsigned> &indices, int label, bool ground) {
         check_current();
         require(vertices.ndim() == 2 && vertices.shape(1) == 5 && indices.size() > 0 &&
                     indices.size() % 3 == 0,
@@ -162,19 +187,28 @@ class Renderer {
         GLuint image = textures.at(texture);
         require(id && *std::max_element(indices.data(), indices.data() + indices.size()) < vertices.shape(0),
                 "invalid mesh");
+        Vector lower{INFINITY, INFINITY, INFINITY}, upper{-INFINITY, -INFINITY, -INFINITY};
         glNewList(id, GL_COMPILE);
-        glStencilFunc(GL_ALWAYS, label, 255);
         glBindTexture(GL_TEXTURE_2D, image);
         glBegin(GL_TRIANGLES);
         for (py::ssize_t i = 0; i < indices.size(); ++i) {
             const auto v = vertices.data() + 5 * indices.data()[i];
+            for (int k = 0; k < 3; k++) {
+                lower[k] = std::min(lower[k], v[k]);
+                upper[k] = std::max(upper[k], v[k]);
+            }
             glTexCoord2fv(v + 3);
             glVertex3fv(v);
         }
         glEnd();
         glEndList();
         require(glGetError() == GL_NO_ERROR, "triangle upload failed");
-        lists.push_back(id);
+        Instance bounds{};
+        for (int k = 0; k < 3; k++) {
+            bounds.position[k] = (lower[k] + upper[k]) / 2;
+            bounds.half[k] = (upper[k] - lower[k]) / 2 + 1e-5f;
+        }
+        lists.push_back({id, label, bounds, ground});
     }
 
     // Positive camera Y goes down and row zero is read first, so no CPU flip.
@@ -194,11 +228,41 @@ class Renderer {
             glColor3f(1, 1, 1);
             crop.draw(matrix.data(), eye.data(), body.data(), w, h);
             // Persistent covers follow the switchable marker layer in the display lists.
+            auto visible = [&](size_t i) {
+                return (i < lists.size() - covers - skip || i >= lists.size() - covers) &&
+                       lists[i].bounds.visible(matrix.data());
+            };
+            // The slab, tape, paper and stains share a plane. Writing depth for each
+            // triangulation would quantize the same surface differently at a tilt.
+            // Test against real geometry, composite the ink, then commit depth once.
+            const Layer *slab = nullptr;
+            glStencilFunc(GL_ALWAYS, 0, 255);
+            glDepthMask(GL_FALSE);
             for (size_t i = 0; i < lists.size(); ++i) {
-                if (i < lists.size() - covers - skip || i >= lists.size() - covers)
-                    glCallList(lists[i]);
-                // The first list is the slab. Printed marks retain their calibrated contrast.
-                if (i == 0 && crop.floor) glUseProgram(0);
+                if (!lists[i].ground) continue;
+                if (visible(i)) glCallList(lists[i].list);
+                if (!slab) {
+                    slab = &lists[i];
+                    if (crop.floor) glUseProgram(0);  // Keep calibrated print contrast.
+                }
+            }
+            glDepthMask(GL_TRUE);
+            if (slab) {
+                glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+                glCallList(slab->list);
+                glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+            }
+            size_t used = 0;
+            for (size_t i = 0; i < lists.size(); ++i) {
+                const auto &layer = lists[i];
+                if (!layer.ground && visible(i)) {
+                    if (layer.label) {
+                        require(++used < labels.size(), "over 255 target centres in a single EGL frustum");
+                        labels[used] = layer.label;
+                    }
+                    glStencilFunc(GL_ALWAYS, layer.label ? int(used) : 0, 255);
+                    glCallList(layer.list);
+                }
             }
             glStencilFunc(GL_ALWAYS, 0, 255);
             glDisable(GL_TEXTURE_2D);
@@ -220,6 +284,19 @@ class Renderer {
         return py::make_tuple(pixels, Ms(rendered - begin).count(), Ms(end - rendered).count());
     }
 
+    // Read the actual front surface only when depth of field is requested.
+    Array<float> depth(int w, int h) const {
+        check_current();
+        require(w > 0 && w <= width && h > 0 && h <= height, "invalid depth extent");
+        Array<float> data({h, w});
+        {
+            py::gil_scoped_release release;
+            glReadPixels(0, 0, w, h, GL_DEPTH_COMPONENT, GL_FLOAT, data.mutable_data());
+        }
+        require(glGetError() == GL_NO_ERROR, "EGL depth readback failed");
+        return data;
+    }
+
     // Resolve the frontmost surface at a projected plate centre, including moving occluders.
     int label(int x, int y) const {
         check_current();
@@ -227,7 +304,7 @@ class Renderer {
         unsigned char value = 0;
         glReadPixels(x, y, 1, 1, GL_STENCIL_INDEX, GL_UNSIGNED_BYTE, &value);
         require(glGetError() == GL_NO_ERROR, "EGL stencil readback failed");
-        return value;
+        return labels[value];
     }
 };
 } // namespace
@@ -239,11 +316,15 @@ PYBIND11_MODULE(_warehouse, m) {
         .def("texture", &Renderer::texture)
         .def("farm", &Renderer::farm)
         .def("prototype", &Renderer::prototype)
-        .def("instance", &Renderer::instance)
+        .def("racks", &Renderer::racks)
+        .def("instance", &Renderer::instance, py::arg("id"), py::arg("base"), py::arg("center"),
+             py::arg("half"), py::arg("rack") = -1)
         .def("motion", &Renderer::motion)
+        .def("view", &Renderer::view)
+        .def("depth", &Renderer::depth)
         .def_property_readonly("shadow_ms", &Renderer::shadow_ms)
         .def("mesh", &Renderer::mesh, py::arg("image"), py::arg("vertices"), py::arg("indices"),
-             py::arg("label") = 0)
+             py::arg("label") = 0, py::arg("ground") = false)
         .def("capture", &Renderer::capture)
         .def("label", &Renderer::label);
 }

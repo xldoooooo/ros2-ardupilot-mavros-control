@@ -1,4 +1,4 @@
-"""Render both calibrated viewpoints without a display and check the actual pixels."""
+"""Render calibrated viewpoints without a display and check the actual pixels."""
 
 import argparse
 import os
@@ -100,10 +100,27 @@ def bench(scene, destination, index, count, alignment=False):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--scene", default="factory")
+    parser.add_argument("--scene")
     parser.add_argument("--device", type=int, default=0)
-    parser.add_argument("--count", type=int, default=120)
+    parser.add_argument("--count", type=int, help="双路命令为图像对数，多实例为源状态行数")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--alignment", action="store_true", help="核对首点同姿态的遮挡、配准点云和机体净空")
+    parser.add_argument("--camera-rig", help="版本 1 装配文件或预设名，默认使用旧双路")
+    parser.add_argument("--sensors", help="all 或用逗号分隔的实例 ID")
+    parser.add_argument("--start", type=int, default=0, help="第一个源状态行号，从 0 开始")
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--replay", type=Path, help="UE 同名 jsonl/bin 记录，指定 jsonl")
+    source.add_argument("--checkpoints", action="store_true", help="对各计划拍照和校准位姿独立静态成像")
     args = parser.parse_args()
-    bench(args.scene, args.output, args.device, args.count, args.alignment)
+    if args.start < 0 or (args.count is not None and args.count < 1):
+        parser.error("起始行须非负，计数须为正")
+    if args.camera_rig:
+        if args.alignment or (args.checkpoints and (args.start or args.count)):
+            parser.error("多实例不支持 --alignment，--checkpoints 必须核对完整计划")
+        from .rig_bench import run
+
+        run(args, _marker)
+    else:
+        if args.sensors or args.start or args.replay or args.checkpoints:
+            parser.error("此模式需要 --camera-rig，不能退回旧双路")
+        bench(args.scene or "factory", args.output, args.device, args.count or 120, args.alignment)

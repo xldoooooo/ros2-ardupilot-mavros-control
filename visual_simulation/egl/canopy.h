@@ -36,6 +36,7 @@ GLuint program(const char *vertex, const char *fragment) {
 struct Instance {
     int prototype, base;
     Vector position, half;
+    int rack = -1;
     bool visible(const double *matrix) const {
         for (int axis = 0; axis < 3; ++axis) {
             for (int sign : {-1, 1}) {
@@ -58,6 +59,16 @@ struct Canopy {
     };
     std::vector<Mesh> meshes;
     std::vector<Instance> instances;
+    struct Rack {
+        float y, half, lip, pitch, levels;
+        int strip;  // First row in the two-sided tier atlas.
+    };
+    std::vector<Rack> racks;
+    // The single-aisle map has 12 bands. Keep the same texel pitch on every rack.
+    static constexpr int Width = 1536, TierPixels = 128;
+    int strips = 0;
+    bool lamps = true, shadowReady = false;
+    float shadowX = 0;
     GLuint atlas, lookup, depth, fbo, lighting = 0, shadow, floor = 0;
     float fanAngle = 0;
     int rows = 0;
@@ -85,15 +96,17 @@ struct Canopy {
             out vec4 color;
             uniform sampler2D slab;
             uniform vec3 eye, body;
-            uniform float edge;
+            uniform vec2 edges;
+            uniform bool noLamps;
             void main() {
                 vec3 base = texture(slab,uv).rgb;
                 vec3 d = p - body;
                 vec3 ray = (p-eye)/max(.015,eye.z-p.z);
-                float reflection = abs(abs(p.y+.58*ray.y)-edge);
+                float y = p.y+.58*ray.y;
+                float reflection = min(abs(y-edges.x),abs(y-edges.y));
                 float wet = pow(clamp(base.g*1.3,0.,1.),2.);
                 float occlusion = exp(-dot(d.xy,d.xy)/(.033+.027*abs(d.z)));
-                float beam = .20*exp(-reflection*reflection*80.)*wet;
+                float beam = noLamps ? 0. : .20*exp(-reflection*reflection*80.)*wet;
                 color = vec4(base*(1.-.36*occlusion) + vec3(1.,.96,.98)*beam,1.);
             })");
         shadow = program(vs.c_str(), "#version 330\nvoid main(){}");
@@ -108,7 +121,7 @@ struct Canopy {
         }
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_MODE, GL_COMPARE_REF_TO_TEXTURE);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_FUNC, GL_LEQUAL);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, 1536, 1536, 0, GL_DEPTH_COMPONENT, GL_FLOAT, nullptr);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, Width, Width, 0, GL_DEPTH_COMPONENT, GL_FLOAT, nullptr);
         glGenFramebuffers(1, &fbo);
         glBindFramebuffer(GL_FRAMEBUFFER, fbo);
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, depth, 0);
@@ -116,6 +129,25 @@ struct Canopy {
         glDrawBuffer(GL_NONE);
         require(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE, "incomplete shadow map");
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    }
+
+    // A world-space row may have two distinct planted faces and its own tier spacing.
+    void layout(const std::vector<std::array<float, 5>> &rows, bool lights) {
+        require(lighting && racks.empty() && !rows.empty(), "invalid EGL rack layout");
+        lamps = lights;
+        GLint limit = 0;
+        glGetIntegerv(GL_MAX_TEXTURE_SIZE, &limit);
+        for (auto [y, half, lip, pitch, count] : rows) {
+            require(half > 0 && pitch > 0 && count >= 1 && count <= limit && std::floor(count) == count,
+                    "invalid EGL rack dimensions");
+            racks.push_back({y, half, lip, pitch, count, strips});
+            strips += 2 * int(count);
+            require(strips <= limit / TierPixels, "EGL rack tiers exceed the device shadow texture limit");
+        }
+        glBindTexture(GL_TEXTURE_2D, depth);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, Width, strips * TierPixels, 0,
+                     GL_DEPTH_COMPONENT, GL_FLOAT, nullptr);
+        require(glGetError() == GL_NO_ERROR, "EGL rack shadow allocation failed");
     }
 
     void add(const Array<float> &v, const Array<unsigned> &indices) {
@@ -143,6 +175,7 @@ struct Canopy {
 
     void state(const Array<float> &wind) {
         require(wind.ndim() == 2 && wind.shape(1) == 4 && wind.shape(0) % 256 == 0, "invalid crop LUT");
+        shadowReady = false;
         glBindTexture(GL_TEXTURE_2D, lookup);
         if (rows != wind.shape(0) / 256) {
             rows = wind.shape(0) / 256;
@@ -162,16 +195,22 @@ struct Canopy {
         std::copy_n(matrix, 16, clip);
         for (GLuint pass : {shadow, lighting}) {
             bool cast = pass == shadow;
+            if (cast && (shadowReady || !lamps)) {
+                shade_ms = 0;
+                continue;
+            }
             glUseProgram(pass);
             auto uniform = [pass](const char *key) {return glGetUniformLocation(pass, key);};
             glUniform1i(uniform("isDepth"), cast);
             glUniform1i(uniform("windMap"), 1);
             glUniform4f(uniform("farm"), pitch, lip, levels, edge);
             glUniform3fv(uniform("eye"), 1, eye);
+            glUniform1f(uniform("shadowOffset"), shadowX - eye[0]);
+            glUniform1i(uniform("noLamps"), !lamps);
             glUniform1f(uniform("fanAngle"), fanAngle);
             if (cast) {
                 glBindFramebuffer(GL_FRAMEBUFFER, fbo);
-                glViewport(0, 0, 1536, 1536);
+                glViewport(0, 0, Width, strips ? strips * TierPixels : Width);
                 glClear(GL_DEPTH_BUFFER_BIT);
             } else {
                 glBindFramebuffer(GL_FRAMEBUFFER, 0);
@@ -187,9 +226,23 @@ struct Canopy {
             }
             GLint base = uniform("base");
             GLint center = uniform("center");
+            GLint farm = uniform("farm");
+            GLint rack = uniform("rack");
+            int active = -2;
             for (auto &item : instances) {
-                if (cast ? (item.base < 0 || std::abs(item.position[0] - eye[0]) > 2 + item.half[0])
+                if (cast ? (item.base < 0 || std::abs(item.position[0] - shadowX) > 2 + item.half[0])
                          : !item.visible(matrix)) continue;
+                if (active != item.rack) {
+                    active = item.rack;
+                    if (active == -1) {
+                        glUniform4f(farm, pitch, lip, levels, edge);
+                        glUniform3f(rack, 0, 0, strips ? -1.f : 0.f);
+                    } else {
+                        const auto &r = racks[active];
+                        glUniform4f(farm, r.pitch, r.lip, r.levels, r.half);
+                        glUniform3f(rack, r.y, float(r.strip), 1.f / strips);
+                    }
+                }
                 glUniform1i(base, item.base);
                 glUniform3fv(center, 1, item.position.data());
                 auto &mesh = meshes[item.prototype];
@@ -199,6 +252,7 @@ struct Canopy {
             if (cast) {
                 glFinish();
                 shade_ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+                shadowReady = true;
             }
         }
         glActiveTexture(GL_TEXTURE2);
@@ -207,7 +261,27 @@ struct Canopy {
         glUseProgram(floor);
         glUniform3fv(glGetUniformLocation(floor, "eye"), 1, eye);
         glUniform3fv(glGetUniformLocation(floor, "body"), 1, body);
-        glUniform1f(glGetUniformLocation(floor, "edge"), edge);
+        // The two nearest rack faces bound the illuminated floor of this corridor.
+        float south = -edge, north = edge;
+        if (!racks.empty()) {
+            float a = INFINITY, b = INFINITY;
+            for (const auto &r : racks) {
+                for (float face : {r.y - r.half, r.y + r.half}) {
+                    float d = std::abs(face - eye[1]);
+                    if (d < a) {
+                        b = a;
+                        north = south;
+                        a = d;
+                        south = face;
+                    } else if (d < b) {
+                        b = d;
+                        north = face;
+                    }
+                }
+            }
+        }
+        glUniform2f(glGetUniformLocation(floor, "edges"), south, north);
+        glUniform1i(glGetUniformLocation(floor, "noLamps"), !lamps);
         glBindVertexArray(0);
     }
 };

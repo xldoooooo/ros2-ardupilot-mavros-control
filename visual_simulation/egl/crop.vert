@@ -9,6 +9,9 @@ uniform sampler2D windMap;
 uniform mat4 clip;
 uniform vec3 center, eye;
 uniform vec4 farm;
+// Rack centre, atlas strip base, reciprocal strip count. Zero keeps the single aisle.
+uniform vec3 rack;
+uniform float shadowOffset;
 uniform int base;
 uniform float fanAngle;
 uniform bool isDepth;
@@ -34,9 +37,11 @@ void main() {
     float tier = base >= 0 ? round((center.z-farm.y-.093)/farm.x)
                            : floor((point.z-farm.y+.13)/farm.x);
     float z = point.z-farm.y-tier* farm.x;
-    float strip = tier + step(0.,point.y)*farm.z;
-    lightCoord = vec3((point.x-eye.x-.16*z)/4. + .5,
-                      (strip + clamp((abs(point.y)-farm.w+.23-.22*z)/.8,.001,.999))/(2.*farm.z),
+    float lateral = rack.z > 0. ? farm.w-abs(point.y-rack.x) : abs(point.y)-farm.w;
+    float strip = rack.y + tier + step(rack.x,point.y)*farm.z;
+    float rows = rack.z > 0. ? rack.z : 1./(2.*farm.z);
+    lightCoord = vec3((point.x-eye.x-shadowOffset-.16*z)/4. + .5,
+                      (strip + clamp((lateral+.23-.22*z)/.8,.001,.999))*rows,
                       .7 - z/farm.x);
     gl_Position = isDepth ? vec4(lightCoord*2.-1.,1.) : clip*vec4(point,1.);
 }

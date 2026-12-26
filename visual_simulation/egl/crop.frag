@@ -6,6 +6,8 @@ flat in int material;
 uniform sampler2D atlas;
 uniform sampler2DShadow shadowMap;
 uniform vec4 farm;
+uniform vec3 rack;
+uniform bool noLamps;
 uniform float gain;
 uniform vec3 eye, body;
 out vec4 color;
@@ -14,16 +16,19 @@ void main() {
     vec3 V = normalize(eye - point);
     vec3 N = normalize(n);
     if (dot(V, N)<0.) N = -N;
-    float lateral = abs(point.y) - farm.w;
+    float lateral = rack.z > 0. ? farm.w-abs(point.y-rack.x) : abs(point.y)-farm.w;
+    float side = rack.z > 0. ? sign(rack.x-point.y) : sign(point.y);
     float h = mod(point.z - farm.y + .13, farm.x) - .13;
     float lamp = farm.x - .15 - h;
     float dy = .07 - lateral;
-    vec3 L = normalize(vec3(.065, sign(point.y)*dy, max(.04,lamp)));
+    vec3 L = normalize(vec3(.065, side*dy, max(.04,lamp)));
     float visibility = 1.;
-    if (abs(lightCoord.x-.5)<.5 && abs(lateral)<.46 && lightCoord.z>0. && lightCoord.z<1.) {
+    if (!noLamps && rack.z >= 0. && abs(lightCoord.x-.5)<.5 && abs(lateral)<.46 &&
+        lightCoord.z>0. && lightCoord.z<1.) {
         float pcf = 0.;
+        vec2 texel = 1. / vec2(textureSize(shadowMap, 0));
         for (int x=-1;x<=1;x++) for (int y=-1;y<=1;y++)
-            pcf += texture(shadowMap, lightCoord + vec3(vec2(x,y)/1536.,-.010));
+            pcf += texture(shadowMap, lightCoord + vec3(vec2(x,y)*texel,-.010));
         visibility -= (1.-pcf/9.) * smoothstep(0.,.125,.5-abs(lightCoord.x));
     }
     float back = clamp(dot(-N,L),0.,1.);
@@ -42,6 +47,7 @@ void main() {
     lit += spec * visibility * pow(max(0.,dot(N,normalize(L+V))), material==4 ? 52. : 25.);
     lit *= ao;
     if (material==2) lit = linear * 2.0;
+    if (noLamps) lit = linear * (.47 + .27*max(N.z,0.));
     vec3 delta = point-body;
     float d = dot(delta.xy,delta.xy);
     if (delta.z < 0.) lit *= 1. - .35*exp(-d/(.046+.024*abs(delta.z)));
