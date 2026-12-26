@@ -49,6 +49,7 @@ QT_QPA_PLATFORM=offscreen .venv/bin/python -m visual_simulation.workbench.projec
 - 在三维「云台」视角选择左右机载实例。观察器按实际光心、镜头朝向和关节实录绘制视锥。固定相机可从多路原片和录像查看。
 - 核对[装配约定](../cameras/README.md)时，03 预设的展示部件 `gimbal` 在 −Y，旧科研通道 `gimbal` 通过 `legacy_left` 固定在 +Y。04 左路 `gimbal_left` 接 +Y 的 `gimbal2`，右路 `gimbal_right` 接 −Y 的 `gimbal`。04 枢轴和光心均为仿真估计，不能作为实机标定。
 - 「演示」只播放合成运动。按[观察桥说明](../ue/bridge.md)设置环境变量后可连接 UE。远端观察断开时，工作台会显示原回环端口，可在该端口重连。切换厂房或布局后应核对观察数据版本再连接。回放的暂停、倍速、跳转和冻结只影响显示。
+- 本机启动多廊原生观察窗时使用 `-Mega -LightDownsample=1`，使整厂灯光使用独立的半分辨率光照网格。展示数据仍走 `-Detail -FarmProfile=Live`。观察窗关闭后若进程非零退出，核对最后的 `frames.csv`，不要用发送端进度代替接收帧数。
 - [V5 手动会话](../station.md)的视觉后端也可选择双厂或导入布局。勾选 EGL 后可选 01、03 或 04 装配。操作员提交的航线单独保存，标线和标记保留原位。该模式关闭上位机媒体业务。
 
 ## 编辑与预览

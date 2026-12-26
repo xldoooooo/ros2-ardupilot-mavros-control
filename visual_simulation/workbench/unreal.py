@@ -163,6 +163,10 @@ class UnrealPreview(QTcpServer):
                         f"-FarmData={data}"]
                 if observer_data(data, self.site, self.panel.scene.get("layout_hash")):
                     args.extend(["-Detail", "-FarmProfile=Live"])
+                elif self.panel.scene.get("layout_hash"):
+                    # Full halls otherwise render every rack light on every observation.
+                    # Use the native 04 lighting grid without changing camera resolution.
+                    args.extend(["-Mega", "-LightDownsample=1"])
                 self.process.start(str(Path(binary).expanduser().resolve()), args)
         except (KeyError, OSError, ValueError, TypeError, RuntimeError) as exc:
             self.stop(f"无法启动 UE 观察  {exc}")
@@ -182,6 +186,8 @@ class UnrealPreview(QTcpServer):
         self.grace.stop()
         if self.button.isChecked():
             self.stop(f"UE 观察窗退出  {code}" if code else "")
+        elif code:
+            self.panel.warning.emit(f"UE 观察窗收尾异常，退出码 {code}。请核查最后一批观察帧。")
         self.button.setEnabled(True)
         self.stopped.emit()
 

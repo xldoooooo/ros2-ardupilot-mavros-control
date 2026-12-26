@@ -191,6 +191,31 @@ def test_observer_rejects_stale_physical_binding(tmp_path):
             observer_data(tmp_path, name, digest)
 
 
+def test_local_observer_selects_matching_light_mode_and_reports_failed_close(bench, tmp_path, monkeypatch):
+    """A detailed layer retains its own live profile. Only native halls use the 04 grid."""
+    link = bench.world.unreal
+    scene = bench.world.scene
+    folder = tmp_path / scene["world"]["crop"]["site"]
+    detail = folder / "detail"
+    detail.mkdir(parents=True)
+    launches, warnings = [], []
+    metadata = json.dumps({"layout_hash": scene["layout_hash"]})
+    monkeypatch.setenv("VISUAL_SIM_UE", str(tmp_path / "viewer"))
+    monkeypatch.setenv("VISUAL_SIM_UE_DATA", str(tmp_path))
+    monkeypatch.setattr(link.process, "start", lambda binary, args: launches.append(args))
+    monkeypatch.setattr("visual_simulation.workbench.unreal.checked_asset", lambda *args: tmp_path)
+    link.panel.warning.connect(warnings.append)
+    for layer in (folder, detail):
+        (layer / "scene.json").write_text(metadata)
+        link.button.setChecked(True)
+        link.stop()
+    assert launches[0][-2:] == ["-Mega", "-LightDownsample=1"]
+    assert launches[1][-2:] == ["-Detail", "-FarmProfile=Live"]
+    assert "-Mega" not in launches[1]
+    link._finished(143)
+    assert "143" in warnings[-1] and link.button.isEnabled()
+
+
 def test_incomplete_inspection_assembly_cannot_reach_the_process_launcher(bench, monkeypatch):
     """Exercise the same geometry, coverage and assembly checks as the private worker."""
     config = load_experiment("inspection04", camera_rig="03")
