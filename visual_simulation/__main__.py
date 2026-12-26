@@ -559,7 +559,7 @@ def main(args=None):
             command.add_argument("--experiment")
             if name == "run":
                 command.add_argument("--mode", choices=("sample", "sitl"), default="sample")
-                command.add_argument("--camera-rig", help="多相机配置文件或预设 01、03、04、04-fixed")
+                command.add_argument("--camera-rig", help="多相机配置文件或预设 01、03、04、04-ue、04-fixed")
                 command.add_argument("--sensors", help="装配中的 all 或逗号分隔的实例 ID")
                 command.add_argument("--backend", choices=("egl", "ue"), help="隔离 SITL 的成像后端")
             command.add_argument("--rectify", action=argparse.BooleanOptionalAction,

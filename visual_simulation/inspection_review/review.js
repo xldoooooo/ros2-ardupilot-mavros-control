@@ -136,6 +136,8 @@ function changeRound() {
     record.events_only ? "压力复测仅保留下视全量原片和侧路抓拍。侧路普通帧按录像 PTS 定位。" : null,
     sortie.gates.recording === false ? "录像核账异常，请查看采集与交付。" : null,
     sortie.gates.receipts === false ? "检查点核验异常，请查看抓拍清单。" : null,
+    sortie.gates.line === false ? "巡线存在有控制机会却零采用的检查区间，详见检查范围。" : null,
+    sortie.gates.line === null && c.line_audit?.sections?.length !== 0 ? "巡线区间证据不足，采用情况待核。" : null,
     g.collision ? `包络侵入 · ${g.box} / ${g.part} · ${num(g.t,3)} s。单独核对桨尖与几何证据。` : null,
     g.plant_travel?.contacts?.length ? `植株全行程预警 ${g.plant_travel.contacts.length} 条，详见校准与净空。` : null,
     g.airframe_04?.separated === false ? "04 整机保守下界未能确认分离，原判定保留。" : null,
@@ -225,6 +227,13 @@ function issues() {
   for (const p of sortie.points.filter(p => p.valid === false))
     problems.push({title:p.photo_no,detail:p.errors.join(" · ") || "检查点无效",t:p.t});
   for (const error of sortie.coverage.errors || []) problems.push({title:"覆盖",detail:error});
+  for (const {section, legs} of lineSections(sortie.coverage.line_audit)) {
+    if (section.status === "adopted") continue;
+    const zero = section.status === "zero_adoption";
+    problems.push({title:`巡线 · ${section.aisle_id} · 第 ${section.level} 层`,
+      detail:"航段 " + section.segments.join("、") + (zero ? " · 有控制机会" : " · 证据不足"),
+      t:legs.find(s=>Number.isFinite(s?.start_t))?.start_t, badge:zero ? "零采用" : "待核",tone:zero ? "bad" : "warn"});
+  }
   for (const gap of sortie.coverage.trajectory_gaps || [])
     problems.push({title:"真值中断",detail:`${time(gap.start_t)} – ${time(gap.end_t)} · ${num(gap.distance_m,3)} m`,t:gap.start_t});
   for (const error of sortie.receipt_issues) problems.push({title:"事件回执",detail:error});
@@ -500,12 +509,49 @@ function selectCell(cell, camera) {
   } else filterPoints();
   by("viewer").scrollIntoView();
 }
+function lineSections(audit) {
+  if (!Array.isArray(audit?.sections)) return [];
+  const index = new Map((audit.segments || []).map(s=>[s.segment,s]));
+  return audit.sections.map(section=>({section,legs:section.segments.map(id=>index.get(id))}));
+}
+function lineReport(audit) {
+  const title = "<h3>巡线采用 · 架面检查区间</h3>";
+  if (!Array.isArray(audit?.sections)) return title + empty("区间证据缺失，采用情况待核。");
+  const state = s => s.status === "adopted" ? tag("已采用","good") :
+    s.status === "zero_adoption" ? tag("零采用","bad") : tag("证据不足","warn");
+  const counts = ["inputs","valid","matched_valid","opportunities","adopted"];
+  const labels = ["原始输入","有效","匹配有效","控制机会","实际采用"];
+  const rows = lineSections(audit).map(({section,legs})=>{
+    // A missing command window makes its section total unknown, never zero.
+    const totals = counts.map(k => legs.length && legs.every(s=>Number.isFinite(s?.[k])) ?
+      legs.reduce((n,s)=>n+s[k],0) : "—");
+    return [esc(section.aisle_id),esc(section.level),state(section),...totals,
+      esc(section.segments.join("、")),jump(legs[0]?.start_t),jump(legs.at(-1)?.end_t)];
+  });
+  const summary = rows.length ?
+    table(["走廊","层","区间判定",...labels,"航段","开始","结束"],rows) :
+    empty("本轮没有需要巡线的连续检查点区间。单个检查点和短距离进出不设区间采用要求。");
+  const details = (audit.segments || []).map(s=>[
+    esc(s.segment),esc(s.aisle_id),esc(s.level),s.core ? "检查" : "进出或返程",state(s),
+    ...counts.map(k=>esc(s[k])),esc(s.observed),esc(s.unverified_decisions),jump(s.start_t),jump(s.end_t)]);
+  return title + summary +
+    '<p class="note">同廊同层、同向连续检查点之间按整个区间判断是否采用。进出及返程另列。' +
+    '有效指已发送且有几何结果。控制机会要求曝光匹配，同一任务、航段、会话与修订下有后续决策。' +
+    '其中带几何结果的计为匹配有效，实际采用还需核实控制回执。航段计数不全时合计显示为 —。</p>' +
+    (details.length ? "<details><summary>巡线逐段明细</summary>" +
+      table(["航段","走廊","层","范围","航段状态",...labels,"控制观测","未核实观测","开始","结束"],details) +
+      "</details>" : "");
+}
 function coverageTable() {
   const c = sortie.coverage, cells = c.cells || [];
   const names = {business:"08 与落地", clearance:"五球净空", coverage:"覆盖",
-                 receipts:"抓拍核账", recording:"录像核账", capture:"采集核账"};
-  by("gates").innerHTML = Object.entries(sortie.gates).map(([k,ok]) =>
-    tag(names[k] + (ok == null ? " · 待核" : ok ? " ✓" : " · 异常"),ok == null ? "" : ok ? "good" : "bad")).join("");
+                 receipts:"抓拍核账", recording:"录像核账", capture:"采集核账", line:"巡线采用"};
+  by("gates").innerHTML = Object.entries(sortie.gates).map(([k,ok]) => {
+    if (k === "line" && ok === false) return tag("巡线 · 有零采用区间","bad");
+    if (k === "line" && ok == null && c.line_audit?.sections?.length === 0) return tag("巡线 · 无适用区间","");
+    return tag(names[k] + (ok == null ? " · 待核" : ok ? " ✓" : " · 异常"),ok == null ? "" : ok ? "good" : "bad");
+  }).join("");
+  by("lineAudit").innerHTML = "line_audit" in c ? lineReport(c.line_audit) : "";
   for (const id of ["passes","cellDetails"])
     by(id).parentElement.hidden = !cells.length;
   by("transfers").innerHTML = c.transitions?.length ? '<h3>换廊与恢复</h3>' +
@@ -540,7 +586,7 @@ function coverageTable() {
     })]);
   }
   by("cover").innerHTML = table(["走廊","架排","架面",...levels.map(l=>"第 "+l+" 层")],heat,"heat");
-  by("passes").innerHTML = table(["走廊","贯穿方向","进入","离开","采用实测线","重获","最大横向偏差 m","累计覆盖长度 m"],
+  by("passes").innerHTML = table(["走廊","贯穿方向","进入","离开","全廊采用实测线","重获","最大横向偏差 m","累计覆盖长度 m"],
     c.aisles.flatMap(lane=>(lane.passes?.length ? lane.passes : [{}]).map(p=>[
       esc(lane.aisle_id),p.direction===1?"向东":p.direction===-1?"向西":"—",
       jump(p.start_t),jump(p.end_t),esc(p.line_observed),jump(p.recovered_t),

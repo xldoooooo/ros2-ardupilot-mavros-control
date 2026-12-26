@@ -1,4 +1,5 @@
-# Full-size 30 Hz cameras. Mega 1 halves the lighting grid only.
+# Full-size 30 Hz cameras. Mega 2 halves both axes of the lighting grid only.
+# The dedicated down-facing exposure retains dark tape contrast below the aisle lights.
 # Requires matching native geometry and a protocol 2 Linux executable.
 strategy: line
 shared_camera: true
@@ -6,6 +7,6 @@ correction: multi
 tag_search: true
 search_forward_clearance_m: 0.6
 inspection: true
-camera_rig: "04"
+camera_rig: "04-ue"
 sensors: all
-video: {backend: ue, ue_mega: 1}
+video: {backend: ue, ue_mega: 2}

@@ -184,6 +184,8 @@ def test_synchronized_receipts_and_file_only_chunks(demo, monkeypatch):
     report = generate(demo, True)
     assert sha256(demo / "manifest.json") == before
     assert all(report["rounds"][0]["gates"].values())
+    assert "line" not in report["rounds"][0]["gates"]
+    assert "line_audit" not in report["rounds"][0]["coverage"]
     assert report["frames"]["count"] == 2
     assert report["periods"]["p99"] == pytest.approx(19.9)
     assert report["periods"]["at"] == 2
@@ -196,6 +198,74 @@ def test_synchronized_receipts_and_file_only_chunks(demo, monkeypatch):
     assert "polyline" in (output / "run-0" / "coverage-1.svg").read_text()
     with pytest.raises(FileExistsError):
         review.generate([demo], output)
+
+
+@pytest.mark.parametrize(
+    "status,verdict", [("adopted", True), ("zero_adoption", False), ("unknown", None), (None, None)]
+)
+def test_line_adoption_is_independent_of_complete_coverage(demo, status, verdict):
+    path = demo / "coverage.json"
+    score = json.loads(path.read_text())
+    section = {"aisle_id": "A1", "level": 2, "segments": [4], "status": status}
+    score["line_audit"] = {
+        "segments": [{"segment": 4, "core": bool(status), "status": status or "zero_adoption"}],
+        "sections": [section] if status else [],
+        "zero_adoption": [section] if verdict is False else [],
+        "each_section_has_adoption": verdict,
+    }
+    write_json(path, score)
+    sortie = generate(demo)["rounds"][0]
+    assert sortie["coverage"]["line_audit"] == score["line_audit"]
+    assert sortie["gates"].pop("line") is verdict
+    assert all(sortie["gates"].values())
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="Node.js unavailable for the browser logic test")
+def test_line_sections_render_totals_and_missing_windows_without_counting_entry():
+    """Exercise the real coverage panel and issue navigation, including an incomplete flight."""
+    probe = r"""
+const assert = require("assert").strict, vm = require("vm"), nodes = {};
+const document = new EventTarget();
+document.getElementById = id => nodes[id] ??= {parentElement:{}};
+const page = vm.createContext({document});
+const run = js => vm.runInContext(js,page);
+run(require("fs").readFileSync(process.argv[1],"utf8"));
+run('record={failures:[],capture_issues:[]}; sortie={points:[],clearance:{},products:{},receipt_issues:[]};');
+const entry = {segment:3,core:false,status:"adopted",inputs:500,adopted:99};
+const leg = {segment:4,core:true,status:"zero_adoption",inputs:12,valid:8,matched_valid:5,
+  opportunities:7,adopted:0,start_t:4,end_t:8};
+const section = {aisle_id:"A1",level:2,segments:[4,5],status:"zero_adoption"};
+page.audit = {segments:[entry,leg,{...leg,segment:5,start_t:8,end_t:12},{segment:6,core:true,status:"unknown"}],
+  sections:[section,{...section,level:3,segments:[6],status:"unknown"}]};
+run('sortie.gates={coverage:true,line:false}; sortie.coverage={line_audit:audit}; coverageTable();');
+assert.match(nodes.gates.innerHTML,/覆盖 ✓.*巡线 · 有零采用区间/);
+const summary = nodes.lineAudit.innerHTML.split("<details>")[0];
+assert.match(summary,/零采用.*<td>24<\/td><td>16<\/td><td>10<\/td><td>14<\/td><td>0<\/td>/);
+assert.match(summary,/证据不足.*<td>—<\/td>/);
+assert(summary.includes('data-time="4"') && summary.includes('data-time="12"'));
+assert.equal(run("issues().length"),2);
+assert.match(run("issues()[0].title"),/A1 · 第 2 层/);
+assert.equal(run("issues()[0].t"),4);
+assert.equal(run("issues()[1].t"),undefined);
+page.audit.sections = [{...section,segments:[5,6],status:"unknown"}];
+run("sortie.gates.line=null; coverageTable();");
+assert.match(nodes.gates.innerHTML,/巡线采用 · 待核/);
+assert.match(nodes.lineAudit.innerHTML,/证据不足.*<td>—<\/td>/);
+assert.equal(run("issues()[0].badge"),"待核");
+page.audit.segments[2] = {...leg,segment:5,status:"adopted",adopted:1};
+page.audit.sections = [{...section,status:"adopted"}];
+run("sortie.gates.line=true; coverageTable();");
+assert.match(nodes.gates.innerHTML,/巡线采用 ✓/);
+assert.equal(run("issues().length"),0);
+page.audit = {segments:[entry],sections:[]};
+run("sortie.coverage.line_audit=audit; sortie.gates.line=null; coverageTable();");
+assert.match(nodes.gates.innerHTML,/无适用区间/);
+assert.equal(run("issues().length"),0);
+run("sortie.coverage={}; delete sortie.gates.line; coverageTable();");
+assert.equal(nodes.lineAudit.innerHTML,"");
+assert(!nodes.gates.innerHTML.includes("巡线"));
+"""
+    subprocess.run(["node", "-e", probe, str(Path(review.__file__).with_name("review.js"))], check=True)
 
 
 def test_08_does_not_mask_missing_files_or_shrunk_coverage(demo):

@@ -70,6 +70,7 @@ def coverage_rows(plan, score):
         "covered_length_m",
         "distance_m",
         "trajectory_gaps",
+        "line_audit",
         "clearance",
         "pad_error_m",
         "originals_expected",
@@ -261,7 +262,7 @@ def gates(record, sortie):
     captured = None if legacy else not record["capture_issues"] and not record["failures"]
     if captured and record.get("original_archive", {}).get("offline"):
         captured = None  # The local index matched. The remote original bytes were not checked.
-    return {
+    result = {
         "business": business,
         "clearance": None if g.get("clearance_m") is None else not g.get("collision") and g["clearance_m"] > 0,
         "coverage": sortie["coverage"].get("passed"),
@@ -271,3 +272,9 @@ def gates(record, sortie):
         else all(not p["issues"] for p in products.values() if p.get("required")),
         "capture": captured,
     }
+    if "line_audit" in sortie["coverage"]:
+        # Only the scorer's checkpoint-to-checkpoint sections decide this gate.
+        audit = sortie["coverage"]["line_audit"]
+        verdict = audit.get("each_section_has_adoption") if isinstance(audit, dict) else None
+        result["line"] = verdict if isinstance(verdict, bool) else None
+    return result

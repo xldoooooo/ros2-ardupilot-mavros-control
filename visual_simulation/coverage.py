@@ -28,6 +28,7 @@ from .inspection_plan import (
     plate_corners,
     preflight,
 )
+from .line.sections import LineEvidence
 from .recording import iter_streams, sha256, write_json
 from .visibility import Sightlines
 
@@ -317,18 +318,24 @@ def evaluate_coverage(
     session=None,
     verify=None,
     revisions=None,
+    line_evidence=None,
 ):
     """Score the supplied physical evidence. Only review_record also checks files and terminal status."""
     plan = scene["inspection_plan"]
     data, rig, photos = samples(drive), _rig(rig), list(photos)
     line = [r for r in line if r["event"] == "observed"]
     stamps = dict.fromkeys(r["frame_ns"] for r in line) if refs is not None else {}
+    if line_evidence is not None:
+        stamps.update(dict.fromkeys(r[1] for r in line_evidence.images))
     cells, selected, stats = _exposures(
         scene, rig, exposures, photos, data[:, 0].copy(), refs, session, emit, stamps
     )
     checks, errors = _checkpoints(plan, rig, photos, selected, data, verify)
-    adopted = _join_line(plan, line, stamps, revisions, errors) if refs is not None else line
+    adopted = _join_line(plan, line, stamps.copy(), revisions, errors) if refs is not None else line
     result = trajectory(scene, data, checks["checkpoints"], adopted)
+    if line_evidence is not None:
+        # A geometric pass or a transfer recovery is not proof of following every inspection leg.
+        result["line_audit"] = line_evidence.score(plan, result["aisles"], stamps, adopted, revisions or {})
     errors.extend(result["errors"])
     for name, stat in stats.items():
         if stat["invalid"] or stat["missing"] or not stat["valid"]:
@@ -381,11 +388,14 @@ def _join_line(plan, line, stamps, revisions, errors):
 def _timeline(root):
     """Compact the original truth stream once, even for a resident multi-round session."""
     poses, refs, adopted = array("d"), array("q"), []
-    for row in iter_streams(root, {"truth", "line"}):
+    evidence = LineEvidence()
+    for row in iter_streams(root, {"truth", "line", "line_image", "events"}):
         if row["stream"] == "truth":
             poses.extend((row["t"], *row["pose"]))
             refs.extend((row["seq"], row["stamp_ns"], round(row["source_s"] * 1e9)))
-        elif row["event"] == "observed":
+            continue
+        evidence.add(row)
+        if row["stream"] == "line" and row["event"] == "observed":
             adopted.append(
                 {
                     k: row[k]
@@ -404,7 +414,7 @@ def _timeline(root):
                     )
                 }
             )
-    return np.frombuffer(poses, np.float64).reshape(-1, 7), np.frombuffer(refs, np.int64).reshape(-1, 3), adopted
+    return np.frombuffer(poses, np.float64).reshape(-1, 7), np.frombuffer(refs, np.int64).reshape(-1, 3), adopted, evidence
 
 
 def _child(root, base, relative):
@@ -504,7 +514,7 @@ def _round(root, manifest, metrics, summary, timeline, ledger):
     errors = []
     plan = scene["inspection_plan"]
     start, end = summary.get("start_t", 0.0), summary.get("end_t", np.inf)
-    data, refs, line = timeline
+    data, refs, line, evidence = timeline
     lo, hi = data[:, 0].searchsorted(start), data[:, 0].searchsorted(end, side="right")
     tracks = summary.get("per_camera", {})
     events = list(_stream(media / "events.jsonl", errors))
@@ -541,6 +551,8 @@ def _round(root, manifest, metrics, summary, timeline, ledger):
             refs=refs[lo:hi],
             session=manifest.get("rig_pipeline", {}).get("session_id"),
             revisions=revisions,
+            line_evidence=evidence.during(start, end, summary.get("ticket"))
+            if manifest["experiment"].get("strategy") == "line" else None,
             emit=emit if stream else None,
             verify=lambda im: _verify_original(root, media, im),
         )

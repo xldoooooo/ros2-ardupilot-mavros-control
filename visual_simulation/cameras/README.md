@@ -16,8 +16,24 @@ bash tests/run.sh --tests tests/visual_simulation/test_camera_rig.py
 | --- | --- |
 | [01](01/camera_rig.json)、[03](03/camera_rig.json) | `down` 与 `gimbal`。保留原单云台 +Y 光心 (0, 0.081, 0.016) m。03 展示部件 `gimbal` 实际在 −Y，旧科研通道单独挂 `legacy_left` |
 | [04](04/camera_rig.json) | `down`、`gimbal_left`、`gimbal_right`，默认各 30 Hz。左侧挂 `gimbal2`，右侧挂 `gimbal`。两侧各有独立关节和标定 |
+| [04-ue](04-ue/camera_rig.json) | 与 04 同装配。仅将下视曝光从 8333.333 缩短至 2564.884 µs，用于两厂 UE 原生架灯下的黑线巡检。侧视和算法标定保持原值 |
 | [04-fixed](04-fixed/camera_rig.json) | 另在世界坐标 (−1.5, 0, 1.4) m 加一台选配 `gate`，水平向东，随飞行器运动时保持原位 |
 | `$out/04-mixed` | 将 04 下视频率设为 60 Hz，两侧各 30 Hz。通过修改单个实例生成 |
+
+UE 异频实验可直接从 `04-ue` 派生，保留下视短曝光并重算 `rig_hash`。在上面的目录中生成一份新文件，预检、成像和回放均用同一份装配。
+
+```bash
+"$p" - "$out/04-ue-mixed.json" <<'PY'
+import sys
+from visual_simulation.camera_rig import editable_rig, save_rig
+
+rig = editable_rig("04-ue")
+rig["rig_id"] = "inspection-04-mixed"
+down = next(c for c in rig["instances"] if c["camera_id"] == "down")
+down["fps"] = 60
+print(save_rig(rig, sys.argv[1])["rig_hash"])
+PY
+```
 
 下视取自 [refresh](refresh.yaml)，1920×1200，FCU 前 107 mm、下 15 mm，安装为机械估计。两侧型号均为 1920×1080、水平视角 70° 的合成镜头。04 按 [airframe03.py](../ue/airframe03.py) 的估算几何取两处枢轴 (0.008, ±0.031, 0.102) m。镜筒光心相对各自枢轴沿外侧再移 17 mm。平飞零位的光心为 (0.008, ±0.048, 0.102) m。关节只转动镜筒和这段 17 mm 杆臂。该估算不能当成实机测量。
 

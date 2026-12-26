@@ -4,38 +4,38 @@
 
 ## 选图和冻结任务
 
-[富阳](layouts/fuyang.json)每廊 15 跨共 30 米，[建德](layouts/jiande.json)每廊 20 跨共 40 米。两厂各五廊、两侧、六层。架长和廊数取自需求估计，净宽、层距和建筑边界沿用模型或由布局推导，均未现场量测。两端联络道和起降区不计入架长。旧 `strawberry_fuyang`、`strawberry_jiande` 继续使用原单廊。
+[富阳](layouts/fuyang.json)每廊 15 跨共 30 米，[建德 04](layouts/jiande-04.json)每廊 20 跨共 40 米。两厂各五廊、两侧、六层。架长和廊数取自需求估计，净宽、层距和建筑边界沿用模型或由布局推导，均未现场量测。两端联络道和起降区不计入架长。建德第 2 版西行时机头仍朝东，左右云台按实际姿态匹配架面。[第 1 版](layouts/jiande.json)保留原转向作对照。旧 `strawberry_fuyang`、`strawberry_jiande` 继续使用原单廊。
 
-每次选一套场地和后端，在仓库根目录执行。下例创建独立工作目录，建德改为 `farm=jiande`。自定义场景把 `src` 换成 HZ 或 Qt 导出的 L1 JSON，`farm` 跟随文件的同名字段。只编辑时可用[工作台](workbench/README.md#多廊巡检布局)，未通过检查的草稿不能派发。
+每次选一套场地和后端，在仓库根目录执行。下例创建独立工作目录，建德改为 `farm=jiande`，Linux Vulkan 改为 `backend=ue`。先选后端再冻结装配，避免用显式的 `--camera-rig` 覆盖实验预设中的曝光。自定义场景把 `src` 换成 HZ 或 Qt 导出的 L1 JSON，`farm` 跟随文件的同名字段。只编辑时可用[工作台](workbench/README.md#多廊巡检布局)，未通过检查的草稿不能派发。
 
 ```bash
 p=.venv/bin/python
 v=visual_simulation
 farm=fuyang
+backend=egl
 src="$v/layouts/$farm.json"
+if [ "$farm" = jiande ]; then src="$v/layouts/jiande-04.json"; fi
+case "$backend" in
+  egl) experiment=inspection04; rig=04 ;;
+  ue) experiment=inspection04-ue; rig=04-ue ;;
+  *) echo "未知后端 $backend" >&2; exit 1 ;;
+esac
 mkdir -p "$v/local"
 work=$(mktemp -d "$PWD/$v/local/${farm}-XXXXXXXX")
 "$p" -m visual_simulation.layout "$src" --output "$work/layout.json" --anchors "$work/anchors.json"
-"$p" -m visual_simulation.inspection_plan "$work/layout.json" --camera-rig 04 --output "$work/plan.json"
-"$p" -m visual_simulation.camera_rig 04 --save "$work/camera_rig.json"
+"$p" -m visual_simulation.inspection_plan "$work/layout.json" --camera-rig "$rig" --output "$work/plan.json"
+"$p" -m visual_simulation.camera_rig "$rig" --save "$work/camera_rig.json"
 ```
 
 检查 `plan.json` 中的 `aisles`、`legs`、`checkpoints`、`calibrations` 和 `transitions`。两厂默认各有 60 个架面层位单元。每层首尾各一个双侧拍摄点，默认也是 60 个事件，两个数字分别来自架面和拍摄计划。一次事件由左右各一张业务原片与同刻下视索引组成。单跨布局、部分启用层位和非默认视野要按实际生成结果核账。
 
 ## 选择成像后端
 
-EGL 使用 [inspection04](experiments/inspection04.yaml)。旧十点和三路巡检使用不同装配与任务，比较时保持同一场地、计划、控制构建和种子。
-
-```bash
-experiment=inspection04
-backend=egl
-```
+EGL 使用 [inspection04](experiments/inspection04.yaml)，可直接跳到下一节。旧十点和三路巡检使用不同装配与任务，比较时保持同一场地、计划、控制构建和种子。
 
 Linux Vulkan 使用匹配的协议 2 可执行文件和原生数据。先把 `VISUAL_SIM_UE` 设为本机打包后的可执行文件绝对路径。按下列命令从同一布局生成并核验数据。烘焙依赖见[烘焙说明](ue/bake.md)。已有匹配版本时可直接指定数据根目录并用最后一条核验命令。
 
 ```bash
-experiment=inspection04-ue
-backend=ue
 test -x "$VISUAL_SIM_UE"
 export VISUAL_SIM_UE
 export VISUAL_SIM_UE_DATA="$work/native"
@@ -45,7 +45,7 @@ dir="$VISUAL_SIM_UE_DATA/$farm"
 "$p" -m visual_simulation.ue.export --verify --layout "$work/layout.json" --output "$VISUAL_SIM_UE_DATA"
 ```
 
-[inspection04-ue](experiments/inspection04-ue.yaml) 用 `video.ue_mega` 指定科研相机的 MegaLights 光照网格。0 为全网格，1 横向二分，2 横纵各二分。离线采集的 `--mega` 接受相同编号。各档下视仍为 1920×1200，左右仍各 1920×1080，各 30 Hz。光照档改变后应复核低照、遮挡及角点误差。要跑常规 UE 渲染，使用 `experiment=inspection04` 并指定 `backend=ue`。UE 启动失败或资产不匹配时保留错误并排查，不能把另一次 EGL 的结果记到 UE 名下。
+[inspection04-ue](experiments/inspection04-ue.yaml) 用 `video.ue_mega` 指定科研相机的 MegaLights 光照网格。0 为全网格，1 横向二分，2 横纵各二分。离线采集的 `--mega` 接受相同编号。各档下视仍为 1920×1200，左右仍各 1920×1080，各 30 Hz。光照档改变后应复核低照、遮挡及角点误差。[04-ue](cameras/04-ue/camera_rig.json) 只调整下视曝光到 2564.884 µs，避免灯下深色胶带过亮。保留 `backend=ue` 并在冻结之前改为 `experiment=inspection04`、`rig=04` 可复跑全光照网格和原曝光。UE 启动失败或资产不匹配时保留错误并排查，不能把另一次 EGL 的结果记到 UE 名下。
 
 ## 完成一次连续任务
 
@@ -72,6 +72,7 @@ run="$work/$backend"
 
 - [装配与时序](sitl/rig-feed.md)在 `exposures.jsonl` 按会话、相机和序号记录。业务区间按 `media/summary.json` 的分路期望数、接收数、解码数和媒体索引核算。下视在导航准备和收尾阶段也可能有额外曝光。不能简单要求全记录三路总数相同。
 - [覆盖核验](coverage.py)使用连续真值、实际采用的线、入口校准、原片、相机视锥和场景盒体遮挡。架面区间沿标牌高度评价。该指标没有逐像素重建所有动叶造成的细小遮挡。有效换廊需要前廊出界、实际连接轨迹、下一廊入界、校准、恢复巡线和后续有效抓拍。
+- [逐段巡线](line/sections.py)结果在 `coverage.json` 的 `line_audit` 中。每次过廊按航段分别列输入、有效观测、控制机会和实际采用。若同层首末检查点间的连续区间有机会但全程零采用，会单独标出。单个检查点不形成区间，证据不足时保留未知。几何覆盖与业务终态都不能证明持续巡线。
 - 五球与扩展包络告警均保留。必要时用[完整机架和动态植株复核](factory/physics.md#多廊-04-轨迹复核)检查几何分离，不能用复核值改写原判。异常航次可用 `inspection_media --expected 0D` 查看拒收证据，`coverage` 会保留未完成区间并返回失败。
 - [控制审计](flight_audit.py)分开核查控制周期、定位链、VISP、照片时刻和校准交接。配对比较用 `--baseline` 和 `--candidate` 分列相同输入的多次记录。进程组 RSS 含共享页，GPU 使用率和显存为整卡读数。
 - 用浏览器打开 `$work/review/index.html`。可向[离线页命令](inspection_review/README.md)同时传多厂或多轮目录。移动页面时保留它与记录的相对路径。录制时已存盘的检查点、逐帧曝光和媒体摘要分别核验。
@@ -83,7 +84,7 @@ run="$work/$backend"
 
 | 变体 | 设置或复核位置 |
 | --- | --- |
-| 下视 60 Hz，左右各 30 Hz | 用 [camera_rig --examples](cameras/README.md) 的 `04-mixed/camera_rig.json` 替代装配，同时用于预检和启动 |
+| 下视 60 Hz，左右各 30 Hz | 冻结前将 `rig` 指向[异频装配](cameras/README.md)，EGL 用 `04-mixed/camera_rig.json`，UE 用 `04-ue-mixed.json`，预检和启动使用同一文件 |
 | 常驻和媒体恢复 | 在实验 YAML 顶层加 `inspection_rounds: [normal, normal]`，或 `[failed_video, normal]`。按 `media/round-NN` 和各轮票据检查 [重启边界](inspection_media/README.md#常驻故障与独立成像验收) |
 | 重复负载 | `rig_retention: events` 保留下视全部原片、双侧事件原片和全部录像。全量原片验收用默认 `full` |
 | 退化与恢复 | 按[退化实验](defects.md)运行相同源姿态和相同闭环路线，分别统计干净、轻度、重度及恢复结果 |

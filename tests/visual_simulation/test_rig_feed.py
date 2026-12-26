@@ -42,6 +42,16 @@ def _config(rig, backend="egl", **kwargs):
                             "correction": "multi", **kwargs})
 
 
+def test_ue_inspection_changes_only_navigation_exposure_in_rig():
+    standard = editable_rig("04")
+    assert load_experiment("inspection04")["camera_rig"] == load_rig(standard)
+    down, = [lens for lens in standard["instances"] if lens["role"] == "navigation"]
+    down["exposure_us"] = 2564.884
+    ue = load_experiment("inspection04-ue")
+    assert ue["camera_rig"] == load_rig("04-ue") == load_rig(standard)
+    assert ue["video"]["backend"] == "ue" and ue["video"]["ue_mega"] == 2
+
+
 def test_snapshot_and_relative_batch_inputs(tmp_path):
     rig = _rig()
     down = rig["instances"][0]

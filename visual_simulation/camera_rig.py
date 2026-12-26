@@ -221,7 +221,7 @@ class CameraRig:
 def main():
     """Validate or freeze a portable camera rig without starting UE, ROS or SITL."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("rig", nargs="?", default="04", help="01、03、04、04-fixed 或 camera_rig.json 路径")
+    parser.add_argument("rig", nargs="?", default="04", help="01、03、04、04-ue、04-fixed 或 camera_rig.json 路径")
     parser.add_argument("--save", type=Path, help="另存带 resolved 与 rig_hash 的冻结配置")
     parser.add_argument("--sensors", default="all", help="all 或逗号分隔的相机 ID")
     parser.add_argument("--examples", type=Path, help="在新目录生成全部预设、错误样例、投影对照和 10 秒曝光表")
