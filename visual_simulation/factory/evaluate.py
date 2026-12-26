@@ -20,12 +20,22 @@ def demonstration(world, t):
     cfg = world["crop"]
     x = cfg["start_x_m"] + 3.75 * cfg["length_m"] / cfg["bays"]
     z = cfg["first_lip_m"] + min(cfg["levels"] - 1, 2) * cfg["pitch_m"]
+    start, travel, y, dz = x - 0.16, 2.8, 0.083, 0.40
+    if world.get("layout"):
+        from ..layout import aisle_specs
+
+        lane = aisle_specs(world["layout"])[0]
+        length = lane["end_x_m"] - lane["start_x_m"]
+        travel = min(travel, length * .75)
+        start = min(start, lane["start_x_m"] + (length - travel) / 2)
+        y = lane["center_y_m"]
+        dz = min(dz, cfg["pitch_m"] * .70)
     # Zero slope at both ends of a 2.8 m pass. No lateral step when the motors stop.
     u = np.clip((t - 4.0) / 2.6, 0, 1)
-    pos = x - 0.16 + 2.8 * u * u * (3 - 2 * u)
+    pos = start + travel * u * u * (3 - 2 * u)
     amplitude = 0.5 - 0.5 * math.cos(math.pi * max(0.0, min(1.0, (t - 0.5) / 1.4, (8 - t) / 1.1)))
     rpm = world.get("dynamics", {}).get("hover_rpm", 6000)
-    pose = [float(pos), 0.083, z + 0.40, 0.0, float(0.035 * math.sin(2 * math.pi * u)), 0.0]
+    pose = [float(pos), y, z + dz, 0.0, float(0.035 * math.sin(2 * math.pi * u)), 0.0]
     return {"t": t, "pose": pose, "rpm": [amplitude * rpm * f for f in (1.002, 0.993, 1.007, 0.998)]}
 
 

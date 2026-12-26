@@ -15,13 +15,23 @@ from . import mesh_buffers
 
 LUT_WIDTH = 256  # RGBA32F texels per row, also used in both vertex shaders.
 SURFACES = ("Paint", "Alloy", "Lamp", "Canopy", "Berry")
+CACHE_BYTES = 128 << 20  # Limit reverse-seek checkpoints on a complete factory mission.
 
 
 def brackets(world):
     """Extend the backs of the removable inspection plates to the tray rail."""
     crop = world["crop"]
+    racks = {r["id"]: r for r in world.get("layout", {}).get("racks", [])}
     for plate in world.get("targets", []):
         x, y, z = plate["center"]
+        if racks:
+            row = racks[plate["rack_id"]]
+            sign = plate["normal_y"]
+            support = row["y"] + sign * (row["depth_m"] / 2 - 0.08)
+            shelf = row["first_lip_m"] + (plate["level"] - 1) * row["pitch_m"] - 0.055
+            yield [x, y - sign * 0.006, (shelf + z) * 0.5], [0.011, 0.007, abs(z - shelf) + 0.006]
+            yield [x, (support + y) * 0.5, shelf], [0.011, abs(support - y), 0.006]
+            continue
         support = crop["aisle_width_m"] / 2 + 0.08
         lip = crop["first_lip_m"]
         shelf = lip + round((z - lip) / crop["pitch_m"]) * crop["pitch_m"] - 0.055
@@ -125,20 +135,28 @@ class Motion:
     def __init__(self, world, rig):
         from .dynamics import Dynamics
 
-        self.plants = Dynamics(world, rig.organs)
+        self.plants = Dynamics(world, rig.organs, rig.parts)
         self.buffer = np.zeros(((len(rig.organs) + LUT_WIDTH - 1) // LUT_WIDTH * LUT_WIDTH, 4), "f4")
+        self._ids = np.empty(len(rig.organs), np.int32)
+        self.active_indices = self._ids[:0]
+        self._peak = np.zeros(1, "f4")
+        self._packed = False
         self.clock = 0.0
         self.rows = None
         self.cache = {0: (self.plants.checkpoint(), self.clock)}
+        self._stride, self._bytes = 300, 0
         self.index = 0
 
     def pack(self):
-        n = len(self.plants.displacement)
-        self.buffer[:n, :3] = self.plants.displacement
-        self.buffer[:n, 3] = self.plants.twist
+        """Collect EGL pixels and a sorted global index for the same UE frame."""
+        if not self._packed:
+            count = self.plants.pack(self.buffer, self._ids, self._peak)
+            self.active_indices = self._ids[:count]
+            self._packed = True
         return self.buffer
 
     def advance(self, row):
+        self._packed = False
         self.clock = row.get("source_s", row["t"])
         if not row.get("valid", True) or row.get("pose") is None:
             self.plants.reset()
@@ -152,6 +170,7 @@ class Motion:
         end = bisect_right(rows, t, key=itemgetter("t"))
         if rows is not self.rows:
             self.cache = {0: self.cache[0]}
+            self._stride, self._bytes = 300, 0
             self.rows, self.index = rows, -1
         if self.index == end:
             return
@@ -159,19 +178,34 @@ class Motion:
         if self.index > end or self.index < start:
             state, self.clock = self.cache[start]
             self.plants.restore(state)
+            self._packed = False
             self.index = start
         while self.index < end:
             self.advance(rows[self.index])
             self.index += 1
-            if self.index % 300 == 0:
-                self.cache[self.index] = self.plants.checkpoint(), self.clock
+            if self.index % self._stride == 0 and self.index not in self.cache:
+                snapshot = self.plants.checkpoint()
+                self.cache[self.index] = snapshot, self.clock
+                self._bytes += self._size(snapshot)
+                # Keep coverage of the whole mission. Only checkpoint spacing
+                # changes, every seek still integrates every intervening row.
+                while self._bytes > CACHE_BYTES:
+                    self._stride *= 2
+                    for i in list(self.cache):
+                        if i % self._stride:
+                            self._bytes -= self._size(self.cache.pop(i)[0])
+
+    @staticmethod
+    def _size(snapshot):
+        return sum(x.nbytes for x in snapshot if isinstance(x, np.ndarray))
 
     def diagnostics(self):
         p = self.plants
+        self.pack()
         return {
             "motor_source": p.source,
             "rpm": np.asarray(p.rpm).tolist(),
             "phase_rad": np.asarray(p.phase).tolist(),
             "plant_source_s": self.clock,
-            "max_bend_m": float(np.linalg.norm(p.displacement, axis=1).max()),
+            "max_bend_m": float(self._peak[0]),
         }

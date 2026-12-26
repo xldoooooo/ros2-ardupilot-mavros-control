@@ -5,13 +5,14 @@ alone converts to centimetres and switches handedness.
 """
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
 
 import cv2
 import numpy as np
 
-from ..factory import checked_asset
+from ..factory import checked_asset, signature
 from ..factory.rig import Part, Rig, brackets
 from ..ground import Ground
 from ..inspection_media.gimbal import _face, _plate
@@ -20,6 +21,11 @@ from .surface import refine
 # Slots 0..4 are the existing GLB surfaces. UV1 is reserved for plant joints.
 SLAB, PRINT = 5, 6
 UV = ((0, 0), (1, 0), (1, 1), (0, 1))  # TL, TR, BR, BL in the source image.
+# One little-endian ID-addressed record per real organ. The sparse state
+# packet indexes these rows, never the optional display-only leaves.
+ORGAN_KINDS = ("leaf", "small", "flower", "fruit")
+ORGAN_DTYPE = np.dtype([("kind", "<u4"), ("root", "<f4", 3), ("tip", "<f4", 3),
+                        ("normal", "<f4", 3), ("area", "<f4")])
 
 
 def _quad_mesh(faces, surface):
@@ -65,13 +71,24 @@ def _layers(ground, directory):
         name = f"tape-{n}"
         faces = [floor(band[[i, i + 1, -i - 2, -i - 1]], ground.z) for i in range(len(band) // 2 - 1)]
         yield name, paint(name, np.full((2, 2, 3), color, "u1")), faces, PRINT
+    for n, (texture, corners) in enumerate(ground.tape_patches):
+        name = f"tape-patch-{n}"
+        yield name, paint(name, texture), [floor(corners, ground.z - .0001)], PRINT
     for tag, (marker, paper, z) in zip(scene["tags"], ground.papers, strict=True):
         name = f"tag-{tag['id']}"
         yield name, paint(name, marker), [floor(paper, z)], PRINT
+    for n, (polygon, color) in enumerate(ground.covers):
+        if len(polygon) != 4 or any(tag.get("z", ground.z) != ground.z for tag in scene["tags"]):
+            raise ValueError("UE 的平面遮挡物需四个角，所有 Tag 须在地坪高度")
+        name = f"cover-{n}"
+        yield name, paint(name, np.full((2, 2, 3), color, "u1")), [floor(polygon, ground.z + .0001)], PRINT
     for target in world["targets"]:
         name = f"plate-{target['id']}"
-        xyz = _face(np.array(target["center"], float), target["size"], 1, -1)
-        yield name, paint(name, _plate(target["id"])), [(xyz, (0, -1, 0))], PRINT
+        sign = target.get("normal_y", -1)
+        xyz = _face(np.array(target["center"], float), target["size"], 1, sign)
+        if sign == 1:
+            xyz = xyz[[1, 0, 3, 2]]  # Text reads left to right from the opposite aisle face.
+        yield name, paint(name, _plate(target["id"])), [(xyz, (0, sign, 0))], PRINT
     texture = paint("bracket", np.full((2, 2, 3), (105, 94, 81), "u1"))
     for n, (center, size) in enumerate(brackets(world)):
         faces = [
@@ -82,9 +99,22 @@ def _layers(ground, directory):
         yield f"bracket-{n}", texture, faces, 0
 
 
-def export(farm, output, *, detail=False, sample=False):
+def export(farm, output, *, detail=False, sample=False, layout=None):
     """Write shared prototypes once and preserve all per-instance organ offsets."""
-    ground = Ground(f"strawberry_{farm}")
+    if layout is not None:
+        from ..layout import load_layout
+
+        layout = load_layout(layout)
+        if sample or detail:
+            raise ValueError("自定义布局使用原生科研层，不能套用旧展示资产")
+        if farm is not None and layout["farm"] != farm:
+            raise ValueError("布局场地与 --farm 不一致")
+        farm = layout["farm"]
+        directory = Path(output) / farm
+        if directory.exists() and any(directory.iterdir()):
+            raise FileExistsError(f"请给新布局使用独立空目录 {directory}")
+    farm = farm or "fuyang"
+    ground = Ground(layout if layout is not None else f"strawberry_{farm}")
     world = ground.scene["world"]
     crop = world["crop"]
     hall = Rig(checked_asset(world, "hall"), world["origin"])
@@ -125,16 +155,50 @@ def export(farm, output, *, detail=False, sample=False):
         path = _geometry(target, hall, crop, shown, prototypes, lights)
         if sample:
             return path
-    return _geometry(directory, hall, crop, parts, meshes, _native_lamps(parts, meshes))
+    metadata = {}
+    if layout is not None:
+        metadata = _layout_index(directory, hall, world, parts)
+    return _geometry(directory, hall, crop, parts, meshes, _native_lamps(parts, meshes, layout), **metadata)
 
 
-def _native_lamps(parts, meshes):
+def _layout_index(directory, hall, world, parts):
+    """Publish the rig's physical ranges before the final geometry manifest."""
+    from ..layout import layout_digests
+
+    layout = world["layout"]
+    table = np.empty(len(hall.organs), dtype=ORGAN_DTYPE)
+    for i, (kind, root, tip, normal, area) in enumerate(hall.organs):
+        table[i] = (ORGAN_KINDS.index(kind), root, tip, normal, area)
+    (directory / "organs.bin").write_bytes(table.tobytes())
+    boxes = {box["id"]: box for box in world["boxes"]}
+    for part in parts:
+        if box := boxes.get(part["name"]):
+            for key in ("rack_id", "aisle_id", "level", "normal_y", "species", "plants"):
+                if key in box:
+                    part[key] = box[key]
+            if part.get("species", "strawberry") != "strawberry":
+                part["foliage"] = True  # Non-fruiting crops have no berry material pass.
+    return dict(farm=layout["farm"], layout_id=layout["layout_id"], revision=layout["revision"],
+                generator_version=layout["generator_version"], **layout_digests(layout),
+                hall_hash=signature(world, "hall"), organ_hash=hashlib.sha256(table).hexdigest(),
+                organ_stride=ORGAN_DTYPE.itemsize, organ_kinds=ORGAN_KINDS)
+
+
+def _native_lamps(parts, meshes, layout=None):
     """Measure the paired strips on the legacy sensor mesh without rewriting its UVs."""
+    racks = {r["id"]: r for r in layout["racks"]} if layout else {}
     lamps = []
     for part in parts:
         name = part["name"]
         if name == "roof":
             group = 12
+        elif "rack_id" in part and name.startswith(("lights-", "bed-")):
+            # The display has six fixed drivers per side. Additional levels
+            # share the highest driver. Each physical fixture stays separate.
+            shelf = part["level"] - (1 if name.startswith("lights-") else 2)
+            group = min(5, shelf)
+            if shelf >= 0 and part["rack_id"] == layout["aisles"][0]["south_rack"]:
+                group += 6
         elif name.startswith(("lights-", "bed-")):
             kind, side, *level = name.split("-")
             shelf = 5 if kind == "lights" else int(level[0]) - 1
@@ -150,15 +214,19 @@ def _native_lamps(parts, meshes):
         for bank in bottom.reshape(-1, 8, 3):
             width, height, _ = np.ptp(bank, axis=0)
             lamps.append({"group": group, "center": bank.mean(axis=0).tolist(), "width": width, "height": height})
+            if "rack_id" in part:
+                row = racks[part["rack_id"]]
+                lamps[-1]["outer"] = row["depth_m"] / 2 - abs(lamps[-1]["center"][1] - row["y"]) < .14
     return lamps
 
 
-def _geometry(directory, hall, crop, parts, meshes, fixtures=None):
+def _geometry(directory, hall, crop, parts, meshes, fixtures=None, **metadata):
     """Store independent indexed prototypes in the loader's little-endian format."""
     manifest = {"organ_count": len(hall.organs), "half_width": crop["aisle_width_m"] / 2,
                 "pitch": crop["pitch_m"], "first_lip": crop["first_lip_m"], "meshes": [], "parts": parts}
     if fixtures is not None:
         manifest["fixtures"] = fixtures
+    manifest.update(metadata)
     return _write_geometry(directory, manifest, meshes)
 
 
@@ -170,6 +238,9 @@ def _write_geometry(directory, manifest, meshes):
             manifest["meshes"].append({"offset": stream.tell(), "vertices": len(vertices), "indices": len(indices)})
             stream.write(vertices.astype("<f4", copy=False).tobytes())
             stream.write(indices.astype("<u4", copy=False).tobytes())
+    if "layout_hash" in manifest:
+        with (directory / "geometry.bin").open("rb") as stream:
+            manifest["geometry_sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
     path = directory / "scene.json"
     path.write_text(json.dumps(manifest, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     return path
@@ -196,7 +267,8 @@ def export_airframes(output, aircraft=None):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--farm", choices=("fuyang", "jiande"), default="fuyang")
+    parser.add_argument("--farm", choices=("fuyang", "jiande"), help="默认富阳，自定义布局时按文件选择")
+    parser.add_argument("--layout", type=Path, help="导出一份独立的定版多廊布局")
     scope = parser.add_mutually_exclusive_group()
     scope.add_argument("--detail", action="store_true", help="另生成展示档三档植株、精细机体与真实灯具")
     scope.add_argument("--sample", action="store_true", help="仅生成富阳 x=4~10m 展示样板")
@@ -204,7 +276,7 @@ if __name__ == "__main__":
     parser.add_argument("--output", required=True, type=Path, help="资产根目录，下级目录按场地命名")
     args = vars(parser.parse_args())
     if args.pop("airframes"):
-        if args["farm"] != "fuyang":
+        if args["farm"] == "jiande" or args["layout"] is not None:
             parser.error("独立机体仅用于富阳样板")
         print(export_airframes(args["output"]))
     else:

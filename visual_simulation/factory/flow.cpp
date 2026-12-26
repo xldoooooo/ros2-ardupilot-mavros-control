@@ -21,6 +21,10 @@ struct Vec {
 struct Organ {
     Vec tip, normal, stem;
     float drag, inv_mass, omega2, damping, limit, length, fruit, fan;
+    float face_y, normal_y;
+};
+struct Block {
+    float min_x, max_x, forced, moving;
 };
 struct State {
     Vec bend, velocity, wind, force;
@@ -39,12 +43,13 @@ struct World {
     float radius, edge, ground, turbulence, seed, dt, convection;
     float spin[4];
 };
-static_assert(sizeof(Organ) == 17 * sizeof(float) && sizeof(State) == 14 * sizeof(float));
+static_assert(sizeof(Organ) == 19 * sizeof(float) && sizeof(State) == 14 * sizeof(float));
+static_assert(sizeof(Block) == 4 * sizeof(float));
 static_assert(sizeof(Wake) == 22 * sizeof(float) && sizeof(World) == 14 * sizeof(float));
 
 // Sample an earlier disk position. Delay is based on nominal convection so
 // the wake arrives after spin-up and persists briefly after a rotor stops.
-Vec jet(const World &w, const Wake *history, int count, int head, Vec point) {
+Vec jet(const World &w, const Wake *history, int count, int head, Vec point, const Organ &o) {
     const auto &current = history[head];
     Vec sum{};
     float speed2 = 0;
@@ -85,7 +90,7 @@ Vec jet(const World &w, const Wake *history, int count, int head, Vec point) {
     // Merge overlapping jets by dynamic pressure, keeping cancellations.
     if (sum.norm2() > speed2) sum = sum * std::sqrt(speed2 / sum.norm2());
     // Attenuate penetration beyond the tray edge and divert normal flow.
-    float depth = (std::abs(point.y) - w.edge) / w.radius;
+    float depth = (o.normal_y ? (o.face_y - point.y) * o.normal_y : std::abs(point.y) - w.edge) / w.radius;
     float blockage = std::clamp((depth + 0.6f) * 0.56f, 0.f, 0.85f);
     sum.z -= 0.32f * std::abs(sum.y) * blockage;
     sum.y *= 1.f - blockage;
@@ -158,8 +163,8 @@ void respond(const Organ &o, State &s, float dt) {
 
 // Evaluate the near field once per fixed physics tick. Continue every residual
 // vibration outside it until both energy and displacement become negligible.
-extern "C" void plant_step(std::size_t n, const Organ *organs, State *state, const World *world,
-                           const Wake *history, int count, int head, float t) {
+extern "C" void plant_step_v2(std::size_t n, const Organ *organs, State *state, const World *world,
+                           const Wake *history, int count, int head, float t, Block *blocks, std::size_t span) {
     const World &w = *world;
     float left = history[head].rotors[0].hub.x;
     float right = left;
@@ -174,23 +179,56 @@ extern "C" void plant_step(std::size_t n, const Organ *organs, State *state, con
     }
     // Finite axial support along the aisle, with a smooth outer fade.
     const float extent = 15.f * w.radius;
-    for (std::size_t i = 0; i < n; ++i) {
-        State &s = state[i];
-        const Organ &o = organs[i];
-        float outside = std::max(left - o.tip.x, o.tip.x - right);
-        bool wake = powered && outside < extent;
-        Vec wind = w.background;
-        wind.x += o.fan;
-        if (wake) {
-            float fade = std::min(1.f, (extent - outside) / (3.f * w.radius));
-            wind = wind + jet(w, history, count, head, o.tip + s.bend) * fade;
+    // The existing wake support is finite in X. Skip only wholly quiescent
+    // spans outside it. Forced spans and residual motion are always integrated.
+    for (std::size_t first = 0; first < n; first += span) {
+        Block &block = blocks[first / span];
+        bool near = powered && std::max(left - block.max_x, block.min_x - right) < extent;
+        if (!block.forced && !block.moving && !near) continue;
+        block.moving = 0;
+        const auto end = std::min(first + span, n);
+        for (std::size_t i = first; i < end; ++i) {
+            State &s = state[i];
+            const Organ &o = organs[i];
+            float outside = std::max(left - o.tip.x, o.tip.x - right);
+            bool wake = powered && outside < extent;
+            Vec wind = w.background;
+            wind.x += o.fan;
+            if (wake) {
+                float fade = std::min(1.f, (extent - outside) / (3.f * w.radius));
+                wind = wind + jet(w, history, count, head, o.tip + s.bend, o) * fade;
+            }
+            if (wind.norm2() == 0.f && s.bend.norm2() < 1.e-14f && s.velocity.norm2() < 1.e-12f
+                && std::abs(s.twist) < 1.e-6f && std::abs(s.twist_rate) < 1.e-5f) {
+                if (s.wind.norm2() != 0.f || s.bend.norm2() != 0.f || s.twist != 0.f) s = {};
+                continue;
+            }
+            s.wind = gust(o.tip, wind, t, w);
+            respond(o, s, w.dt);
+            block.moving = 1;
         }
-        if (wind.norm2() == 0.f && s.bend.norm2() < 1.e-14f && s.velocity.norm2() < 1.e-12f
-            && std::abs(s.twist) < 1.e-6f && std::abs(s.twist_rate) < 1.e-5f) {
-            if (s.wind.norm2() != 0.f || s.bend.norm2() != 0.f || s.twist != 0.f) s = {};
-            continue;
-        }
-        s.wind = gust(o.tip, wind, t, w);
-        respond(o, s, w.dt);
     }
+}
+
+// Collect dense EGL data, sparse UE indices and the peak in one pass.
+extern "C" std::size_t plant_pack(std::size_t n, const State *state, const Block *blocks, std::size_t span,
+                                  float *pixels, std::int32_t *ids, float *peak) {
+    std::size_t count = 0;
+    float largest = 0;
+    for (std::size_t first = 0; first < n; first += span) {
+        if (!blocks[first / span].moving) continue;
+        const auto end = std::min(first + span, n);
+        for (std::size_t i = first; i < end; ++i) {
+            const auto &s = state[i];
+            if (s.bend.x == 0 && s.bend.y == 0 && s.bend.z == 0 && s.twist == 0) continue;
+            ids[count++] = static_cast<std::int32_t>(i);
+            pixels[4 * i] = s.bend.x;
+            pixels[4 * i + 1] = s.bend.y;
+            pixels[4 * i + 2] = s.bend.z;
+            pixels[4 * i + 3] = s.twist;
+            largest = std::max(largest, s.bend.norm2());
+        }
+    }
+    *peak = std::sqrt(largest);
+    return count;
 }

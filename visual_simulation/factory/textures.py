@@ -329,27 +329,51 @@ def epoxy(bounds, options):
     pp = min(180, int(6400 / max(xmax - xmin, ymax - ymin)))
     w, h = round((xmax - xmin) * pp), round((ymax - ymin) * pp)
     y, x = np.ogrid[:h, :w]
-    y = np.abs(ymax - y / pp)
+    y = ymax - y / pp
     x = xmin + x / pp
     rng = np.random.default_rng(options["seed"])
-    edge = options["aisle_width_m"] / 2
+    if lanes := options.get("lanes"):
+        # Fade the rails and planting shadows at the physical ends. A connector
+        # must not show a ghost rail across the free floor used by the camera.
+        centers = np.array([lane["center_y_m"] for lane in lanes])
+        distances = abs(y - centers)
+        lane_id = distances.argmin(axis=1)
+        y = distances[np.arange(h), lane_id, None]
+        edge = np.array([lane["width_m"] / 2 for lane in lanes])[lane_id, None]
+        left, right = lanes[0]["start_x_m"], lanes[0]["end_x_m"]
+        run = np.clip(1 + 5 * np.minimum(x - left, right - x), 0, 1)
+    else:
+        y = np.abs(y)
+        edge = options["aisle_width_m"] / 2
+        left = options["start_x_m"]
+        right = left + options["length_m"]
+        run = 1
     slab = rng.normal(0, 2.7, (h, w)) + np.sin(x * 3.14) * 4
-    slab += 12 * np.exp(-(((y - edge * 0.64) / 0.18) ** 2))
-    slab -= 72 * np.exp(-(((y - edge - 0.22) / 0.28) ** 2))
-    slab -= 34 * np.exp(-(((y - 0.19) / 0.038) ** 2))
+    slab += 12 * np.exp(-(((y - edge * 0.64) / 0.18) ** 2)) * run
+    slab -= 72 * np.exp(-(((y - edge - 0.22) / 0.28) ** 2)) * run
+    if options.get("rails", True):
+        slab -= 34 * np.exp(-(((y - 0.19) / 0.038) ** 2)) * run
     slab -= 20 * (np.mod(x, 2.8) < 0.009)
     # Low-frequency water stains and contact marks from stationary rack feet.
     for period, gain in ((5, 1.8), (23, 2.4), (117, 3.2)):
         field = rng.normal(0, gain, (1 + h // period, 1 + w // period))
         slab += cv2.resize(field, (w, h), interpolation=cv2.INTER_CUBIC)
-    spacing = options["length_m"] / options["bays"]
-    dx = np.mod(x - options["start_x_m"] + spacing / 2, spacing) - spacing / 2
-    slab -= 37 * np.exp(-((dx / 0.1) ** 2 + ((y - edge - 0.015) / 0.13) ** 2))
+    spacing = (right - left) / options["bays"]
+    dx = np.mod(x - left + spacing / 2, spacing) - spacing / 2
+    slab -= 37 * np.exp(-((dx / 0.1) ** 2 + ((y - edge - 0.015) / 0.13) ** 2)) * run
     slab -= 16 * np.clip(field.mean() + cv2.resize(field, (w, h)) - 2, 0, 1) * np.minimum(y * 2.4, 1)
     level = (159, 147, 138) if options["site"] == "fuyang" else (122, 107, 98)
-    result = np.clip(slab[..., None] + level, 0, 255).astype(np.uint8)
-    for _ in range(760):
-        ix = int(rng.uniform(0, w))
-        iy = int(h / 2 + rng.choice((-1, 1)) * pp * rng.uniform(0.21, edge))
+    result = np.empty((h, w, 3), np.uint8)
+    for channel, value in enumerate(level):
+        result[:, :, channel] = np.clip(slab + value, 0, 255)
+    for _ in range(760 * len(lanes) if lanes else 760):
+        if lanes:
+            lane = lanes[rng.integers(len(lanes))]
+            ix = int((rng.uniform(left, right) - xmin) * pp)
+            cy, half = (ymax - lane["center_y_m"]) * pp, lane["width_m"] / 2
+        else:
+            ix = int(rng.uniform(0, w))
+            cy, half = h / 2, edge
+        iy = int(cy + rng.choice((-1, 1)) * pp * rng.uniform(0.21, half))
         cv2.circle(result, (ix, iy), int(rng.integers(1, 3)), (70, 110, 126), -1)
     return result

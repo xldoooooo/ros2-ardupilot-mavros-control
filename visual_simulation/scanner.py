@@ -9,6 +9,8 @@ from .geometry import boxes_at
 
 # Synthetic geometry only. Four circular blade sweeps are bounded by spheres.
 DEFAULT_BODY = {"hub_xy_m": 0.16, "rotor_radius_m": 0.14, "body_radius_m": 0.15}
+HUBS = ((1, 1), (1, -1), (-1, 1), (-1, -1))  # Keep historical tie order for simultaneous contacts.
+AUDIT_CHUNK = 16384  # Bound independent mesh and blade verification over long inspections.
 
 
 def rays(horizontal=110, vertical=70, step=1):
@@ -131,20 +133,79 @@ def _tip_witness(box, hubs, times, forward, left, radius):
     return dict(best, samples=count) if best else None
 
 
+def _axes(poses):
+    sr, sp, sy = np.sin(poses[:, 3:]).T
+    cr, cp, cy = np.cos(poses[:, 3:]).T
+    forward = np.column_stack((cy * cp, sy * cp, -sp))
+    left = np.column_stack((cy * sp * sr - sy * cr, sy * sp * sr + cy * cr, cp * sr))
+    return forward, left
+
+
+def _static_clearance(rows, boxes, shape):
+    """Sweep a long, static aisle plan through a hierarchy of exact trajectory hulls."""
+    import ctypes
+
+    from .factory.dynamics import _binary
+
+    path = _binary()
+    if not path.is_file():
+        return None  # The portable NumPy path also works in a standalone editor.
+    sweep = ctypes.CDLL(str(path)).sweep_static
+    array = np.ctypeslib.ndpointer(np.float64, ndim=2, flags=("C_CONTIGUOUS", "ALIGNED"))
+    sweep.argtypes = [array, ctypes.c_size_t, array, ctypes.c_size_t, ctypes.c_double, ctypes.c_double, array]
+    sweep.restype = ctypes.c_int
+    poses = np.fromiter(((r["t"], *r["pose"]) for r in rows), dtype=(np.float64, 7), count=len(rows))
+    fixed = np.array([[*b["center"], *b["size"]] for b in boxes], dtype=np.float64)
+    if fixed.shape != (len(boxes), 6) or not np.isfinite(poses).all() or not np.isfinite(fixed).all():
+        raise ValueError("扫掠检查需要有限的位姿和三维盒")
+    fixed[:, 3:] *= .5
+    results = np.empty((5, len(boxes), 2))
+    arm = shape["hub_xy_m"]
+    for i, (x, y) in enumerate(((0, 0), *HUBS)):
+        if sweep(poses, len(poses), fixed, len(fixed), x * arm, y * arm, results[i]):
+            raise RuntimeError("静态扫掠失败，未核验航线")
+    kinds, values = {}, []
+    for j, box in enumerate(boxes):
+        kind = box.get("kind", "obstacle")
+        for i, (distance, t) in enumerate(results[:, j]):
+            radius = shape["rotor_radius_m" if i else "body_radius_m"]
+            part = "fcu"
+            if i:
+                x, y = HUBS[i - 1]
+                part = f"rotor {x},{y}"
+            row = dict(box=box["id"], clearance_m=float(distance - radius),
+                       t=float(t), part=part, radius_m=radius)
+            if i and row["clearance_m"] <= 0:
+                hits = []
+                for start in range(0, len(poses), AUDIT_CHUNK):
+                    block = poses[start:start + AUDIT_CHUNK]
+                    fwd, left = _axes(block[:, 1:])
+                    hub = block[:, 1:4] + arm * (x * fwd + y * left)
+                    if hit := _tip_witness(box, hub, block[:, 0], fwd, left, radius):
+                        hits.append(hit)
+                row["tip_witness"] = (dict(min(hits, key=lambda h: h["signed_m"]),
+                                           samples=sum(h["samples"] for h in hits)) if hits else None)
+            values.append(row)
+            kinds[kind] = min(kinds.get(kind, np.inf), row["clearance_m"])
+    return _verdict(rows, values, kinds, shape)
+
+
 def clearance(rows, boxes, model=None):
     """Sweep the tilted FCU and four rotor envelopes between actual truth samples."""
     if not rows or not boxes:
         return None
     shape = {**DEFAULT_BODY, **(model or {})}
+    if (any(b.get("generated") == "layout" for b in boxes)
+            and all("active_s" not in b and "velocity_m_s" not in b for b in boxes)):
+        result = _static_clearance(rows, boxes, shape)
+        if result is not None:
+            return result
     times = np.array([r["t"] for r in rows])
     poses = np.array([r["pose"] for r in rows])
     center = poses[:, :3]
-    sr, sp, sy = np.sin(poses[:, 3:]).T
-    cr, cp, cy = np.cos(poses[:, 3:]).T
-    forward = np.column_stack((cy * cp, sy * cp, -sp))
-    left = np.column_stack((cy * sp * sr - sy * cr, sy * sp * sr + cy * cr, cp * sr))
+    forward, left = _axes(poses)
     parts = [("fcu", center, shape["body_radius_m"])]
-    for x, y in ((1, 1), (1, -1), (-1, 1), (-1, -1)):
+    for x, y in HUBS:
         hub = center + shape["hub_xy_m"] * (x * forward + y * left)
         parts.append((f"rotor {x},{y}", hub, shape["rotor_radius_m"]))
     # Reject only boxes that cannot improve either minimum or touch any part.
@@ -186,6 +247,11 @@ def clearance(rows, boxes, model=None):
             kinds[kind] = min(kinds.get(kind, np.inf), row["clearance_m"])
             if part == "fcu":
                 center_gap = min(center_gap, row["clearance_m"])
+    return _verdict(rows, values, kinds, shape)
+
+
+def _verdict(rows, values, kinds, shape):
+    """Never use the auxiliary blade witness to suppress an envelope collision."""
     if not values:
         return None
     nearest = min(values, key=lambda row: row["clearance_m"])
@@ -263,14 +329,30 @@ def contact_bounds(rows, world, summary, assets):
         sections = list(airframe_sections(asset))
     except (KeyError, ValueError, OSError) as exc:
         return {"error": str(exc)}
+    from .factory.contact import collision_boxes
+
+    contacts = {row["box"] for row in summary["contacts"]}
+    boxes = [box for box in collision_boxes(world) if box["id"] in contacts]
+    if len(rows) < 2:
+        return {"error": "缺少相邻真值样本"}
+    best = {}
+    max_step = 0.
+    # One shared endpoint keeps every inter-block chord in the independent audit.
+    for i in range(0, len(rows) - 1, AUDIT_CHUNK):
+        details, step = _bounds_block(rows[i:i + AUDIT_CHUNK + 1], boxes, sections)
+        max_step = max(max_step, step)
+        for row in details:
+            key = row["box"]
+            if key not in best or row["lower_bound_m"] < best[key]["lower_bound_m"]:
+                best[key] = row
+    return {"local_flu_m": np.asarray(sections).tolist(), "checks": list(best.values()),
+            "max_step_s": max_step}
+
+
+def _bounds_block(rows, boxes, sections):
     t = np.asarray([r["t"] for r in rows])
     p = np.asarray([r["pose"] for r in rows])
-    if len(t) < 2:
-        return {"error": "缺少相邻真值样本"}
-    sr, sp, sy = np.sin(p[:, 3:]).T
-    cr, cp, cy = np.cos(p[:, 3:]).T
-    forward = np.column_stack((cy*cp, sy*cp, -sp))
-    left = np.column_stack((cy*sp*sr - sy*cr, sy*sp*sr + cy*cr, cp*sr))
+    forward, left = _axes(p)
     rotation = np.stack((forward, left, np.cross(forward, left)), axis=2)
     # Linear translation and wrapped Euler interpolation between truth poses.
     turns = np.abs(np.diff(np.unwrap(p[:, 3:], axis=0), axis=0)).sum(axis=1)
@@ -282,9 +364,7 @@ def contact_bounds(rows, world, summary, assets):
         radius = np.linalg.norm(np.maximum(abs(lo), abs(hi)))
         envelopes.append((center-half, center+half, radius * turns[:, None] / 2))
     details = []
-    for box in world["boxes"]:
-        if not any(c["box"] == box["id"] for c in summary["contacts"]):
-            continue
+    for box in boxes:
         start, stop = box.get("active_s", (0, math.inf))
         active = (t[:-1] < stop) & (t[1:] >= start) if "active_s" in box else np.ones(len(t)-1, bool)
         velocity = np.asarray(box.get("velocity_m_s", (0, 0, 0)))
@@ -301,5 +381,4 @@ def contact_bounds(rows, world, summary, assets):
         if active[i]:
             details.append({"box": box["id"], "t": float(t[i]), "lower_bound_m": float(gap[i]),
                             "separated": bool(gap[i] > 0)})
-    return {"local_flu_m": np.asarray(sections).tolist(), "checks": details,
-            "max_step_s": float(np.diff(t).max())}
+    return details, float(np.diff(t).max())

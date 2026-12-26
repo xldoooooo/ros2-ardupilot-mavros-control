@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "farm": "fuyang",
+  "layout_id": "fuyang-strawberry-2x2-closed",
+  "revision": 1,
+  "generator_version": "farm-layout-v1",
+  "units": "m",
+  "origin": [0, 0, 0],
+  "seed": 802,
+  "sources": {"length": "synthetic", "aisles": "synthetic", "width": "legacy_model", "pitch": "legacy_model", "hall": "inferred", "measured": []},
+  "racks": [
+    {"id": "R01", "x": 2.0, "y": -0.85, "yaw_deg": 0, "bays": 2, "bay_length_m": 2.0, "depth_m": 0.7, "levels": 6, "first_lip_m": 0.235, "pitch_m": 0.5},
+    {"id": "R02", "x": 2.0, "y": 0.85, "yaw_deg": 0, "bays": 2, "bay_length_m": 2.0, "depth_m": 0.7, "levels": 6, "first_lip_m": 0.235, "pitch_m": 0.5},
+    {"id": "R03", "x": 2.0, "y": 2.55, "yaw_deg": 0, "bays": 2, "bay_length_m": 2.0, "depth_m": 0.7, "levels": 6, "first_lip_m": 0.235, "pitch_m": 0.5}
+  ],
+  "aisles": [
+    {"id": "A01", "south_rack": "R01", "north_rack": "R02", "west_open": true, "east_open": false},
+    {"id": "A02", "south_rack": "R02", "north_rack": "R03", "west_open": true, "east_open": false}
+  ],
+  "hall": {"west_x_m": -2.0, "east_x_m": 10.0, "south_y_m": -1.7, "north_y_m": 3.4, "height_m": 3.5},
+  "pad": {"x": 0.0, "y": 0.0, "radius_m": 0.6},
+  "crop": {"species": "strawberry", "height_m": 0.287, "encroachment_m": [0.012, 0.055], "plants_per_m": 5},
+  "rails": true,
+  "lights": true,
+  "tags": [
+    {"id": 0, "x": 1.0, "y": 0.0, "size": 0.15, "yaw_deg": 0, "aisle_id": "A01", "anchor": "world"},
+    {"id": 1, "x": 1.0, "y": 1.7, "size": 0.15, "yaw_deg": 0, "aisle_id": "A02", "anchor": "world"}
+  ],
+  "configured_tags": [
+    {"id": 0, "x": 1.0, "y": 0.0, "size": 0.15, "yaw_deg": 0, "aisle_id": "A01", "anchor": "world"},
+    {"id": 1, "x": 1.0, "y": 1.7, "size": 0.15, "yaw_deg": 0, "aisle_id": "A02", "anchor": "world"}
+  ],
+  "lines": [
+    {"id": "A01-L1", "start": [-0.25, 0.0], "end": [0.85, 0.0], "width": 0.015, "aisle_id": "A01", "anchor": "world"},
+    {"id": "A01-L2", "start": [1.15, 0.0], "end": [6.6, 0.0], "width": 0.015, "aisle_id": "A01", "anchor": "world"},
+    {"id": "A02-L1", "start": [-0.25, 1.7], "end": [0.85, 1.7], "width": 0.015, "aisle_id": "A02", "anchor": "world"},
+    {"id": "A02-L2", "start": [1.15, 1.7], "end": [6.6, 1.7], "width": 0.015, "aisle_id": "A02", "anchor": "world"}
+  ],
+  "occluders": [],
+  "route": {"version": 1, "aisle_ids": ["A01", "A02"], "direction": "forward", "calibration": "continue", "levels": [2]}
+}

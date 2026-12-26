@@ -21,10 +21,12 @@ from .propeller import HEIGHT_M, MOTORS, TIP
 
 HZ = 120  # Physics only. Never derive this step from the display or camera rate.
 WAKE = 65  # 0.533 s history covers the entire near field at nominal convection.
+SPAN = 32  # Contiguous organ rows in each wake support test.
 G = 9.80665  # m/s²
 DIRECTION = np.array([s for _, _, s in MOTORS])
 IDENTITY = np.eye(4)
 FLOW = Path(__file__).with_name("flow.cpp")
+SWEEP = FLOW.with_name("sweep.cpp")  # Native static path audit shares the same optional build.
 BUILD = ".venv/bin/python -m visual_simulation.factory.dynamics --build"
 # Reference modal mass [kg], frequency [Hz], damping ratio, drag coefficient.
 # Fruit frequency is replaced per pedicel using the gravity pendulum below.
@@ -67,7 +69,7 @@ class Physics:
 
 def _binary():
     """An incompatible table layout must never reach an older native function."""
-    version = hashlib.sha256(FLOW.read_bytes()).hexdigest()[:16]
+    version = hashlib.sha256(FLOW.read_bytes() + SWEEP.read_bytes()).hexdigest()[:16]
     return FLOW.parents[1] / "local" / "flow" / f"wake-{version}.so"
 
 
@@ -78,7 +80,7 @@ def build():
     with TemporaryDirectory(dir=path.parent) as tmp:
         output = Path(tmp) / path.name
         subprocess.run(
-            ["g++", "-std=c++17", "-Wall", "-Wextra", "-O3", "-fPIC", "-shared", FLOW, "-o", output],
+            ["g++", "-std=c++17", "-Wall", "-Wextra", "-O3", "-fPIC", "-shared", FLOW, SWEEP, "-o", output],
             check=True,
         )
         output.replace(path)
@@ -88,12 +90,27 @@ def build():
 @cache
 def _step():
     try:
-        fn = ctypes.CDLL(str(_binary())).plant_step
+        fn = ctypes.CDLL(str(_binary())).plant_step_v2
     except (OSError, AttributeError) as exc:
         raise RuntimeError(f"缺少当前版本的植株动力学库，请运行 {BUILD}") from exc
     buffer = np.ctypeslib.ndpointer(np.float32, flags=("C_CONTIGUOUS", "ALIGNED"))
-    fn.argtypes = [ctypes.c_size_t, buffer, buffer, buffer, buffer, ctypes.c_int, ctypes.c_int, ctypes.c_float]
+    fn.argtypes = [ctypes.c_size_t, buffer, buffer, buffer, buffer, ctypes.c_int, ctypes.c_int, ctypes.c_float,
+                   buffer, ctypes.c_size_t]
     fn.restype = None
+    return fn
+
+
+@cache
+def _pack():
+    """The two entry points operate on the same versioned native tables."""
+    try:
+        fn = ctypes.CDLL(str(_binary())).plant_pack
+    except (OSError, AttributeError) as exc:
+        raise RuntimeError(f"缺少当前版本的植株动力学库，请运行 {BUILD}") from exc
+    buffer = np.ctypeslib.ndpointer(np.float32, flags=("C_CONTIGUOUS", "ALIGNED"))
+    ids = np.ctypeslib.ndpointer(np.int32, flags=("C_CONTIGUOUS", "ALIGNED", "WRITEABLE"))
+    fn.argtypes = [ctypes.c_size_t, buffer, buffer, ctypes.c_size_t, buffer, ids, buffer]
+    fn.restype = ctypes.c_size_t
     return fn
 
 
@@ -110,10 +127,10 @@ def _fans(tips, crop, speed):
     return np.where(dx > 0, speed * 0.17 / width * np.exp(-0.5 * (dy**2 + dz**2) / width**2), 0)
 
 
-def _organs(organs, crop, p):
+def _organs(organs, crop, p, layout, parts):
     """Prepare the immutable Organ table once. No nearest-plant search per frame."""
     if not len(organs):
-        return np.empty((0, 17), np.float32)
+        return np.empty((0, 19), np.float32)
     kind, root, tip, normal, area = zip(*organs)
     root, tip, normal, area = map(np.asarray, (root, tip, normal, area))
     arm = tip - root
@@ -126,11 +143,33 @@ def _organs(organs, crop, p):
     omega2 = np.where(fruit, G / length + 12.0 * p.stiffness, (2 * np.pi * freq) ** 2 * p.stiffness)
     coeff = 0.5 * p.rho * cd * area
     limit = np.minimum(0.42 * length, 0.073)  # Finite travel, m. Root weight is zero.
+    fan = _fans(tip, crop, p.fan_m_s)
+    face = np.zeros((len(organs), 2))
+    if layout:
+        racks = {r["id"]: r for r in layout["racks"]}
+        def assign(sl, rack, sign):
+            face[sl] = (rack["y"] + sign * rack["depth_m"] / 2, sign)
+            if p.fan_m_s:
+                local = tip[sl] - [0, rack["y"], 0]
+                fan[sl] = _fans(local, dict(rack, start_x_m=rack["x"], aisle_width_m=0, rack_depth_m=0),
+                                p.fan_m_s)
+        for part, box in parts:
+            if part.count:
+                assign(slice(part.begin, part.begin + part.count), racks[box["rack_id"]], box["normal_y"])
+        # Standalone wind probes may have no GLB binding. Associate their roots
+        # with the nearest planted rack face instead of defaulting to aisle 1.
+        if not face[:, 1].any():
+            faces = [(r, s) for r in racks.values() for s in (-1, 1)]
+            nearest = np.argmin([np.abs(root[:, 1] - (r["y"] + s * r["depth_m"] / 2)) for r, s in faces], axis=0)
+            for idx, (rack, sign) in enumerate(faces):
+                assign(nearest == idx, rack, sign)
+        if not np.all(np.abs(face[:, 1]) == 1):
+            raise ValueError("多廊植株与架面绑定不完整")
     data = np.column_stack((
         tip, normal / n[:, None], arm / length[:, None], coeff, 1 / mass, omega2,
-        2 * damping * p.damping * np.sqrt(omega2), limit, length, fruit, _fans(tip, crop, p.fan_m_s),
+        2 * damping * p.damping * np.sqrt(omega2), limit, length, fruit, fan, face,
     )).astype(np.float32)
-    if data.shape != (len(organs), 17) or not np.isfinite(data).all():
+    if data.shape != (len(organs), 19) or not np.isfinite(data).all():
         raise ValueError("无效植株器官参数")
     return data
 
@@ -145,7 +184,7 @@ def _input(values, size):
 class Dynamics:
     """Drive one set of visible organs from timestamped six-DoF samples, independent of rendering."""
 
-    def __init__(self, world, organs):
+    def __init__(self, world, organs, parts=()):
         self.params = p = Physics(**world.get("dynamics", {}))
         body, crop = world.get("body", {}), world.get("crop", {})
         self.radius = math.hypot(TIP[0] * body.get("rotor_radius_m", 0.14), TIP[2])
@@ -157,9 +196,16 @@ class Dynamics:
             p.turbulence, float(int(crop.get("seed", 0)) % 65521), 1 / HZ,
             self._v_hover * 1.38, *DIRECTION,
         ])
-        self._organs = _organs(organs, crop, p)
+        boxes = {b["id"]: b for b in world.get("boxes", [])}
+        self._organs = _organs(organs, crop, p, world.get("layout"),
+                               ((part, boxes[part.name]) for part in parts))
+        starts = np.arange(0, len(organs), SPAN, dtype=int)
+        self._blocks = np.zeros((len(starts), 4), "f4")
         if len(organs):
             _step()  # Probe optional dependency before allocating the renderer.
+            self._blocks[:, 0] = np.minimum.reduceat(self._organs[:, 0], starts)
+            self._blocks[:, 1] = np.maximum.reduceat(self._organs[:, 0], starts)
+            self._blocks[:, 2] = bool(any(p.ambient_m_s) or p.fan_m_s)
         self._state = np.zeros((len(organs), 14), "f4")
         self._history = np.zeros((WAKE, 22), "f4")
         self.reset()
@@ -186,10 +232,23 @@ class Dynamics:
         p = self.params
         return p.thrust_scale * p.mass_kg * G / 4 * (self.rpm / p.hover_rpm) ** 2
 
+    def pack(self, pixels, ids, peak):
+        """Populate reusable dense and sparse output arrays without per-frame temporaries."""
+        n = len(self._state)
+        if (pixels.ndim != 2 or pixels.shape[0] < n or pixels.shape[1] != 4
+                or ids.shape != (n,) or peak.shape != (1,) or not peak.flags.writeable):
+            raise ValueError("植株输出缓冲区尺寸不符")
+        pixels.fill(0)
+        if not n:
+            peak.fill(0)
+            return 0
+        return _pack()(n, self._state, self._blocks, SPAN, pixels, ids, peak)
+
     def reset(self):
         """Discard history at a recording boundary. To seek within a segment, restore then replay."""
         self._state.fill(0)
         self._history.fill(0)
+        self._blocks[:, 3] = 0
         self.t, self._epoch, self._tick = None, 0.0, 0
         self.phase = np.zeros(4)
         self.rpm = np.zeros(4)
@@ -213,6 +272,8 @@ class Dynamics:
         self._history[:] = history
         self._state.fill(0)
         self._state[active] = state
+        self._blocks[:, 3] = 0
+        self._blocks[active // SPAN, 3] = 1
 
     def _speed(self, z, rpm, outputs, armed):
         """Prefer measured rpm. Map PWM through the SITL thrust curve at reference voltage."""
@@ -247,7 +308,7 @@ class Dynamics:
         rotors[:, 3] = rpm * (self._v_hover * math.sqrt(self.params.thrust_scale) / self.params.hover_rpm)
         if self._tick:
             _step()(len(self._state), self._organs, self._state, self._world, self._history,
-                    WAKE, head, self._tick / HZ)
+                    WAKE, head, self._tick / HZ, self._blocks, SPAN)
 
     def advance(self, t, pose, rpm=None, outputs=None, armed=None):
         """Interpolate each source segment, never advancing on a paused timestamp.

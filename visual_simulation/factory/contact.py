@@ -12,6 +12,28 @@ from ..scanner import _signed, first_hits
 from .propeller import guard_rails
 
 
+def collision_boxes(world):
+    """Include the actual brackets and boards on both sides of a new aisle."""
+    from .rig import brackets
+
+    boxes = world["boxes"]
+    if not world.get("layout"):
+        return boxes
+    plates = [dict(id=f"plate-{t['id']}", kind="target", center=t["center"], size=t["size"])
+              for t in world.get("targets", [])]
+    mounts = [dict(id=f"bracket-{i}", kind="bracket", center=center, size=size)
+              for i, (center, size) in enumerate(brackets(world))]
+    return [*boxes, *plates, *mounts]
+
+
+def swept_clearance(scene, rows):
+    """Keep the original five-sphere verdict for every truth sample and inter-sample chord."""
+    from ..scanner import clearance
+
+    world = scene["world"]
+    return clearance(rows, collision_boxes(world), world.get("body"))
+
+
 def _intersection(origin, direction, xyz, faces):
     """Two-sided Möller–Trumbore. Keep the nearest positive hit only."""
     a, b, c = xyz[faces].transpose(1, 0, 2)

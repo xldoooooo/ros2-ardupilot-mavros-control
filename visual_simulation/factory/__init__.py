@@ -42,6 +42,10 @@ def glb_header(path):
 def checked_asset(world, role):
     """Prevent an edited collision layout from silently retaining a stale mesh."""
     path = Path(world["asset"])
+    if world.get("layout") and not (path.is_file() and path.with_name("aircraft.glb").is_file()):
+        from .multihall import prepare
+
+        prepare(world)
     if role == "aircraft":
         path = path.with_name("aircraft.glb")
     try:
