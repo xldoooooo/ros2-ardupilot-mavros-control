@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shlex
 import struct
 import subprocess
@@ -209,8 +210,30 @@ class AsyncLines:
             }
 
 
+def output_directory(path, mode, experiment, *, create=False):
+    """Validate before launch and recheck in the writer before creating any files."""
+    requested = Path(path).expanduser()
+    folder = requested.resolve()
+    if create:
+        folder.mkdir(parents=True, exist_ok=True)
+    if not folder.exists():
+        return folder
+    entries = folder.iterdir()
+    item = next(entries, None)
+    if item is None:
+        return folder
+    # Only allow a dedicated, empty archive filesystem at this exact path.
+    if (mode == "sitl" and experiment.get("camera_rig") and requested.absolute() == folder
+            and item.name == "rig_frames" and next(entries, None) is None
+            and not item.is_symlink() and item.is_dir() and os.path.ismount(item)
+            and item.stat().st_dev != folder.stat().st_dev and not any(item.iterdir())):
+        return folder
+    kind = "记录" if create else "实验"
+    raise FileExistsError(f"{kind}目录非空，拒绝覆盖 {folder}")
+
+
 class Recorder:
-    """Save effective inputs and output rows in an initially empty experiment directory."""
+    """Save effective inputs and output rows in a new experiment directory."""
 
     def __init__(self, path, scene, camera, calibration, experiment, seed, mode, flight=None):
         from .camera import image_camera
@@ -231,10 +254,7 @@ class Recorder:
         original = calibration
         if view["rectified"] and not rig:
             calibration = dict(calibration, D=[0.] * len(calibration["D"]))
-        self.path = Path(path).expanduser().resolve()
-        self.path.mkdir(parents=True, exist_ok=True)
-        if any(self.path.iterdir()):
-            raise FileExistsError(f"记录目录非空，拒绝覆盖 {self.path}")
+        self.path = output_directory(path, mode, experiment, create=True)
         (self.path / "frames").mkdir()
         self._lock = threading.Lock()
         self.stages = set()

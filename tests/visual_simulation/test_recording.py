@@ -1,14 +1,17 @@
 """Streaming records, metrics, directed alignment and offline CLI smoke tests."""
 
 import json
+import os
+import stat
 import subprocess
 import sys
+from pathlib import Path
 
 import numpy as np
 import pytest
 import yaml
 
-from visual_simulation.__main__ import _batch
+from visual_simulation.__main__ import _batch, run_experiment
 from visual_simulation.camera import load_camera
 from visual_simulation.comparison import _fingerprint, _verdict
 from visual_simulation.experiment import load_experiment
@@ -18,6 +21,7 @@ from visual_simulation.recording import (
     Recorder,
     Recording,
     iter_streams,
+    output_directory,
     write_json,
 )
 from visual_simulation.scene import load_scene
@@ -26,6 +30,67 @@ from visual_simulation.scene import load_scene
 def _recorder(path):
     profile = load_camera("standard")
     return Recorder(path, load_scene("broken"), profile, profile, load_experiment(), 42, "sample")
+
+
+def _archive_mount(monkeypatch, archive, *, mounted=True, separate=True):
+    """Model the two mount checks independently without changing the host filesystem."""
+    original = Path.stat
+
+    def fake_stat(path, **kwargs):
+        info = original(path, **kwargs)
+        if path != archive or not separate:
+            return info
+        fields = list(info)
+        fields[stat.ST_DEV] += 1
+        return os.stat_result(fields)
+
+    monkeypatch.setattr(Path, "stat", fake_stat)
+    monkeypatch.setattr(os.path, "ismount", lambda path: mounted and path == archive)
+
+
+def test_rig_archive_mount_rechecked_before_recording(tmp_path, monkeypatch):
+    archive = tmp_path / "rig_frames"
+    archive.mkdir()
+    _archive_mount(monkeypatch, archive)
+    cfg = {"camera_rig": "04", "video": {"backend": "egl"}}
+
+    def launch(spec):
+        # An unexpected writer arrived after CLI validation, before the worker opened the recording.
+        (archive / "prior").write_bytes(b"keep")
+        Recorder(**spec)
+
+    monkeypatch.setattr("visual_simulation.sitl.isolation.launch", launch)
+    with pytest.raises(FileExistsError, match="记录目录非空"):
+        run_experiment("sitl", "factory", "refresh", cfg, tmp_path, 42)
+    assert list(tmp_path.iterdir()) == [archive] and (archive / "prior").read_bytes() == b"keep"
+    (archive / "prior").unlink()
+    rec = Recorder(tmp_path, load_scene("broken"), {}, {}, load_experiment(cfg), 42, "sitl")
+    rec.close("complete")
+    assert (tmp_path / "manifest.json").is_file() and not any(archive.iterdir())
+
+
+@pytest.mark.parametrize("case", ["unmounted", "same_device", "file", "link", "alias", "wrong_name", "extra",
+                                  "sample", "flight", "single"])
+def test_rig_archive_mount_rejects_other_outputs(tmp_path, monkeypatch, case):
+    folder = tmp_path / "output"
+    folder.mkdir()
+    archive = folder / ("Rig_frames" if case == "wrong_name" else "rig_frames")
+    if case == "link":
+        (tmp_path / "empty").mkdir()
+        archive.symlink_to(tmp_path / "empty")
+    elif case == "file":
+        archive.touch()
+    else:
+        archive.mkdir()
+    if case == "extra":
+        (folder / ".hidden").touch()
+    if case == "alias":
+        (tmp_path / "alias").symlink_to(folder)
+        folder = tmp_path / "alias"
+    _archive_mount(monkeypatch, archive, mounted=case != "unmounted", separate=case != "same_device")
+    mode = case if case in ("sample", "flight") else "sitl"
+    with pytest.raises(FileExistsError, match="实验目录非空"):
+        output_directory(folder, mode, {} if case == "single" else {"camera_rig": "04"})
 
 
 def test_incremental_reader_ties_incomplete_and_invalid_rows(tmp_path):

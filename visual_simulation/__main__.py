@@ -17,7 +17,7 @@ import yaml
 
 from .experiment import experiment_fields, load_experiment, navigation_lenses
 from .metrics import evaluate, export
-from .recording import ROOT, Recorder, Recording, write_json
+from .recording import ROOT, Recorder, Recording, output_directory, write_json
 from .scene import generate_lines, load_scene, save_scene
 
 LOCAL = ROOT / "visual_simulation/local"
@@ -46,7 +46,7 @@ def run_experiment(mode, scene, camera, experiment, output, seed, *, flight=None
         assumed = load_camera(opts["calibration"] or camera)
     if any(physical[k] != assumed[k] for k in ("width", "height")):
         raise ValueError("实际与算法标定分辨率应相同。请为对应图像尺寸设置算法标定。")
-    folder = Path(output).expanduser().resolve()
+    folder = output_directory(output, mode, opts)
     spec = {
         "path": str(folder),
         "scene": scene,
@@ -56,8 +56,6 @@ def run_experiment(mode, scene, camera, experiment, output, seed, *, flight=None
         "seed": seed,
         "mode": mode,
     }
-    if folder.exists() and any(folder.iterdir()):
-        raise FileExistsError(f"实验目录非空，拒绝覆盖 {folder}")
     if seed < 0 or mode not in ("sample", "sitl", "flight"):
         raise ValueError("种子应为非负整数，模式需为 sample、flight 或 sitl")
     if mode in ("sample", "flight"):
