@@ -116,6 +116,8 @@ function changeRound() {
     sortie.gates.recording === false ? "录像核账异常，请查看采集与交付。" : null,
     sortie.gates.receipts === false ? "检查点核验异常，请查看抓拍清单。" : null,
     g.collision ? `包络侵入 · ${g.box} / ${g.part} · ${num(g.t,3)} s。单独核对桨尖与几何证据。` : null,
+    g.plant_travel?.contacts?.length ? `植株全行程预警 ${g.plant_travel.contacts.length} 条，详见校准与净空。` : null,
+    g.airframe_04?.separated === false ? "04 整机保守下界未能确认分离，原判定保留。" : null,
     c.passed === false ? "覆盖未达标，请查看检查范围。" : null,
     record.failures.length ? `发现 ${record.failures.length} 个曝光异常，请查看异常列表。` : null]).filter(Boolean);
   by("warnings").innerHTML = messages.length ? `<p>${messages.map(esc).join("　·　")}</p>` : "";
@@ -193,6 +195,12 @@ function issues() {
   const g = sortie.clearance;
   const problems = [];
   if (g.collision) problems.push({title:"最小净空 · " + g.box,detail:`${num(g.clearance_m*1000,3)} mm · ${g.part}`,t:g.t});
+  for (const v of g.plant_travel?.contacts || [])
+    problems.push({title:"植株 · " + v.box,detail:`${num(v.clearance_m*1000,3)} mm · ${v.part} · ${time(v.t)}`,
+      t:v.t,badge:"预警",tone:"warn"});
+  const a = g.airframe_04;
+  if (a?.separated === false) problems.push({title:"04 整机 · " + a.box,
+    detail:`保守下界 ${num(a.lower_bound_m*1000,3)} mm`,t:a.interval_s?.[0],badge:"预警",tone:"warn"});
   for (const p of sortie.points.filter(p => p.valid === false))
     problems.push({title:p.photo_no,detail:p.errors.join(" · ") || "检查点无效",t:p.t});
   for (const error of sortie.coverage.errors || []) problems.push({title:"覆盖",detail:error});
@@ -524,6 +532,46 @@ function coverageTable() {
     (gaps.length ? table(["未完成范围","缺口 X","有效曝光"],gaps.map(cell =>
       [esc(cell.cell_id || cell.aisle_id),esc(ranges(cell.gaps)),esc(cell.frames)])) : "");
 }
+function clearancePanel(g, audit, url) {
+  const interval = span => span?.map(jump).join(" – ") || "—";
+  const nearest = gaps => {
+    if (!gaps) return "—";
+    const [name,value] = Object.entries(gaps).sort((a,b)=>a[1]-b[1])[0];
+    return `${esc(name)} · ${num(value*1000,3)} mm`;
+  };
+  let html = g.clearance_m == null ? empty("无净空记录") :
+    table(["部件","对象","五球净空 mm","时刻","桨尖见证"],(g.contacts?.length ? g.contacts : [g]).map(v =>
+      [esc(v.part),esc(v.box),tag(num(v.clearance_m*1000,3),v.clearance_m <= 0 ? "bad" : "good"),
+        jump(v.t),v.tip_witness ? "有" : "未记录"])) +
+    '<p class="note">负净空保留原碰撞告警。包络侵入与桨尖实际接触分别判断，未记录见证时请打开原始指标查看网格复核。</p>';
+  const h = g.plant_travel, a = g.airframe_04;
+  if (h || a) {
+    html += table(["保守检查","界限 mm","最近对象","时刻或区间","原判定"],[
+      ["叶片全行程与五球净空",num(h?.clearance_m*1000,3),esc(h?.box),jump(h?.t),
+       h ? (h.collision ? tag("需几何复核","warn") : "分离") : "—"],
+      ["04 整机保守下界",num(a?.lower_bound_m*1000,3),esc(a?.box),interval(a?.interval_s),
+       a ? (a.separated ? "分离" : tag("需几何复核","warn")) : "—"]]);
+  }
+  if (h?.contacts?.length) {
+    html += `<h3>植株全行程预警 · ${h.contacts.length} 条</h3>` +
+      table(["对象","五球部件","原净空 mm","预警时刻","桨尖见证","该时刻复核 · 最近组件与轴向间隙"],
+        h.contacts.map(v=>{
+          const event = audit?.reviewed[v.box]?.review.find(r=>r.t===v.t && r.part===v.part);
+          return [esc(v.box),esc(v.part),tag(num(v.clearance_m*1000,3),"warn"),jump(v.t),
+            v.tip_witness ? "有" : "未记录",nearest(event?.component_min_m)];
+        }));
+  }
+  if (audit) {
+    const rows = Object.entries(audit.reviewed).sort((a,b)=>a[1].min_axis_gap_m-b[1].min_axis_gap_m);
+    html += `<h3>04 独立几何复核 · 整次记录</h3><div class="row">${audit.all_chords_separated ?
+        tag("报告确认全部姿态弦分离","good") : tag("仍有区间未能确认分离","warn")}
+        <span>真值姿态弦 ${audit.truth_chords} 条 · 候选对象 ${rows.length} 个</span>${link(url,"原始复核文件")}</div>
+      <p class="note">轴向间隙仅适用于各对象的候选区间。预警时刻与最小间隙时段可能不同。非正值表示无法确认分离。复核不改变原告警、覆盖评分或验收判定。</p>`;
+    if (rows.length) html += table(["对象","候选弦数","未确认弦数","最近组件与最小轴向间隙","最小间隙区间"],
+      rows.map(([box,r])=>[esc(box),r.chords,r.unresolved_chords,nearest(r.component_min_m),interval(r.interval_s)]));
+  }
+  return html;
+}
 function renderSections() {
   coverageTable();
   by("ledger").innerHTML = table(["航点","拍摄事件","定位","曝光 ns","相机与原片","标牌","见证像素","SHA-256","核验"],sortie.points.flatMap(p =>
@@ -579,20 +627,7 @@ function renderSections() {
   by("calibration").innerHTML = table(["Tag","模式","看到","校准窗口","触发","应用","匹配","融合","相机释放","结果"],
     record.jobs.filter(j=>inRound(j.times?.start)).map(j => [esc(j.tag_id),esc(j.operation),esc(j.seen?.join(" / ")),esc(j.window?.join(" → ")),
       jump(j.times?.start),jump(j.times?.active),esc(j.identity_matched),jump(j.times?.fused),esc(j.camera_released),esc(j.outcome)]));
-  const g = sortie.clearance;
-  by("clearance").innerHTML = g.clearance_m == null ? empty("无净空记录") :
-    table(["部件","对象","五球净空 mm","时刻","桨尖见证"],(g.contacts?.length ? g.contacts : [g]).map(v =>
-      [esc(v.part),esc(v.box),tag(num(v.clearance_m*1000,3),v.clearance_m <= 0 ? "bad" : "good"),
-        jump(v.t),v.tip_witness ? "有" : "未记录"])) +
-    '<p class="note">负净空保留原碰撞告警。包络侵入与桨尖实际接触分别判断，未记录见证时请打开原始指标查看网格复核。</p>';
-  if (g.plant_travel || g.airframe_04) {
-    const h = g.plant_travel, a = g.airframe_04;
-    by("clearance").innerHTML += table(["扩展复核","界限 mm","最近对象","定位","结论"],[
-      ["叶片全行程与五球净空",num(h?.clearance_m*1000,3),esc(h?.box),jump(h?.t),
-       h ? (h.collision ? tag("需几何复核","warn") : "分离") : "—"],
-      ["04 整机保守下界",num(a?.lower_bound_m*1000,3),esc(a?.box),jump(a?.interval_s?.[0]),
-       a ? (a.separated ? "分离" : tag("需几何复核","warn")) : "—"]]);
-  }
+  by("clearance").innerHTML = clearancePanel(sortie.clearance,record.geometry_audit,record.links["geometry-audit.json"]);
   by("mission").innerHTML = table(["时刻","事件","票据","策略 / 生成 / 跟踪","锁定","解锁","在地","保护动作"],
     sortie.changes.map(row=>[jump(row.t),row.stage==="submitted"?"任务下发":"状态变化",esc(row.ticket),
       esc((row.profile || [row.strategy,row.locked_generator,row.locked_tracker]).join(" / ")),

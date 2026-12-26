@@ -1,10 +1,66 @@
 """Audit plan denominators, video indexes and capture receipts without modifying a run."""
 
 from collections import Counter
+from math import isfinite
+from pathlib import Path
 
 from ..recording import sha256
-from ..report import _link
+from ..report import _link, _read
 from .evidence import local_file, rows_of
+
+
+def geometry_audit(root, manifest, metrics, aircraft):
+    """Bind the independent 04 replay to this complete run, without changing any gate."""
+    from ..layout import layout_hash
+
+    path = root / "geometry-audit.json"
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("复核文件必须是记录内的普通文件")
+    data = _read(path)
+    scene = manifest["scene"]
+    world = scene["world"]
+    if aircraft != "04" or data["record"] != root.name or data["status"] != manifest["status"]:
+        raise ValueError("机型、记录名或状态不符")
+    if data["layout_hash"] != scene["layout_hash"] or scene["layout_hash"] != layout_hash(world["layout"]):
+        raise ValueError("布局摘要不符")
+    hall = Path(world["asset"]).name
+    assets = [digest for name, digest in manifest["assets"].items() if Path(name).name == hall]
+    if data["source"] != manifest["code"] or assets != [data["hall_sha256"]]:
+        raise ValueError("复核源码或厂房模型与记录不符")
+    for name in ("manifest.json", "metrics.json", "timeline.jsonl"):
+        source = root / name
+        if source.is_symlink() or not source.is_file() or sha256(source) != data[source.stem + "_sha256"]:
+            raise ValueError(f"{name} 缺失或摘要不符")
+
+    # Coverage may clip the first and last samples. The independent replay uses the full metrics.
+    original = metrics["clearance"]
+    total = data["truth_chords"]
+    if data["original"] != original or type(total) is not int or total < 1 or total != original["samples"] - 1:
+        raise ValueError("原始净空或真值区间数不符")
+    alerts = original["contacts"] + original["plant_travel"]["contacts"]
+    expected = Counter((a["box"], a["part"], a["t"]) for a in alerts)
+    observed = Counter()
+    unresolved = 0
+    for box, row in data["reviewed"].items():
+        count, pending = row["chords"], row["unresolved_chords"]
+        start, end = row["interval_s"]
+        gaps = row["component_min_m"]
+        if not (
+            type(count) is int and type(pending) is int and 0 < count <= total and 0 <= pending <= count
+            and isfinite(start) and isfinite(end) and start < end
+            and gaps and all(isfinite(v) for v in gaps.values())
+            and min(gaps.values()) == row["min_axis_gap_m"] and (min(gaps.values()) <= 0) == bool(pending)
+        ):
+            raise ValueError(f"{box} 复核区间或部件间隙无效")
+        unresolved += pending
+        for event in row["review"]:
+            values = event["component_min_m"]
+            if values.keys() != gaps.keys() or not all(isfinite(v) and v >= gaps[k] for k, v in values.items()):
+                raise ValueError(f"{box} 告警时刻的部件间隙无效")
+            observed[box, event["part"], event["t"]] += 1
+    if expected != observed or data["all_chords_separated"] is not (unresolved == 0):
+        raise ValueError("复核对象、告警时刻或分离结论不符")
+    return {key: data[key] for key in ("truth_chords", "all_chords_separated", "reviewed")}
 
 
 def coverage_rows(plan, score):

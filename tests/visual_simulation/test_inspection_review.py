@@ -214,6 +214,63 @@ def test_08_does_not_mask_missing_files_or_shrunk_coverage(demo):
     assert "摘要" in sortie["products"]["gimbal_left"]["issues"][0]
 
 
+def _geometry(root):
+    """Two conservative contacts on one plant, with a separate candidate-interval minimum."""
+    from visual_simulation.layout import layout_hash
+
+    manifest = json.loads((root / "manifest.json").read_text())
+    scene = manifest["scene"]
+    scene["world"]["asset"] = "hall.glb"
+    scene["layout_hash"] = layout_hash(scene["world"]["layout"])
+    manifest.update(code={"git": "demo"}, assets={"hall.glb": "12" * 32})
+    write_json(root / "manifest.json", manifest)
+    contacts = [{"box": "R1", "clearance_m": -0.003, "t": t, "part": part}
+                for t, part in [(2, "rotor A"), (2.01, "rotor B")]]
+    g = {
+        "clearance_m": 0.03, "collision": False, "t": 2, "samples": 3, "contacts": [],
+        "plant_travel": {**contacts[0], "collision": True, "contacts": contacts},
+        "airframe_04": {"box": "R1", "separated": False, "lower_bound_m": -0.002, "interval_s": [2.02, 2.023]},
+    }
+    write_json(root / "metrics.json", {"clearance": g})
+    score = json.loads((root / "coverage.json").read_text())
+    score.update(passed=False, clearance={**g, "samples": 2}, errors=["需复核"])
+    write_json(root / "coverage.json", score)
+    return {
+        "record": root.name, "status": "complete", "source": manifest["code"], "layout_hash": scene["layout_hash"],
+        "original": g, "truth_chords": 2, "all_chords_separated": True, "hall_sha256": "12" * 32,
+        "manifest_sha256": sha256(root / "manifest.json"), "metrics_sha256": sha256(root / "metrics.json"),
+        "timeline_sha256": sha256(root / "timeline.jsonl"),
+        "reviewed": {"R1": {
+            "chords": 2, "unresolved_chords": 0, "interval_s": [2.025, 2.028],
+            "min_axis_gap_m": 0.033, "component_min_m": {"airframe": 0.033, "rotor1": 0.04},
+            "review": [{"part": a["part"], "t": a["t"], "component_min_m": {"airframe": 0.05, "rotor1": 0.041}}
+                       for a in contacts],
+        }},
+    }
+
+
+@pytest.mark.parametrize("bad", [None, "json", "record", "layout_hash", "metrics_sha256", "manifest_sha256",
+                                 "timeline_sha256", "event", "all_chords_separated"])
+def test_geometry_is_bound_to_the_whole_run_and_cannot_upgrade_coverage(demo, bad):
+    audit = _geometry(demo)
+    if bad == "event":
+        audit["reviewed"]["R1"]["review"].pop()
+    elif bad:
+        audit[bad] = False if bad == "all_chords_separated" else "other"
+    (demo / "geometry-audit.json").write_text("{" if bad == "json" else json.dumps(audit))
+    result = generate(demo)
+    sortie = result["rounds"][0]
+    assert sortie["gates"]["clearance"] is True and sortie["gates"]["coverage"] is False
+    assert sortie["coverage"]["errors"] == ["需复核"]
+    assert sortie["clearance"]["plant_travel"] == audit["original"]["plant_travel"]
+    if bad:
+        assert "geometry_audit" not in result and "geometry-audit.json" not in result["links"]
+        assert any("几何复核未采用" in message for message in result["warnings"])
+    else:
+        assert result["geometry_audit"]["reviewed"] == audit["reviewed"]
+        assert result["links"]["geometry-audit.json"].endswith("/geometry-audit.json")
+
+
 @pytest.mark.parametrize("bad", ["duplicate", "outside", "wrong_role", "no_event", "wrong_time"])
 def test_ambiguous_or_wrong_event_cannot_be_accepted(demo, bad):
     path = demo / "media/events.jsonl"

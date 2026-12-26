@@ -15,6 +15,7 @@ from .checks import (
     capture_issues,
     coverage_rows,
     gates,
+    geometry_audit,
     video_product,
 )
 from .evidence import (
@@ -608,6 +609,15 @@ def _record(root, source, output, number, profile, verify):
             )
     for sortie in rounds:
         sortie["gates"] = gates(result, sortie)
+    proof = root / "geometry-audit.json"
+    if proof.exists() or proof.is_symlink():
+        try:
+            audit = geometry_audit(root, manifest, metrics, result["aircraft"])
+            json.dumps(audit, allow_nan=False)
+            result["geometry_audit"] = audit
+            links[proof.name] = _asset(root, proof.name, output)
+        except (ValueError, TypeError, KeyError, AttributeError, OSError, OverflowError, RecursionError) as exc:
+            warnings.append(f"几何复核未采用 · {exc}。仍显示原始净空与告警。")
     write_json(dest / "summary.json", result)
     _script(dest / "data.js", "reviewCase", number, dict(result, maps=maps, trace=trace))
     return {key: result[key] for key in ("name", "farm", "backend", "layout", "aircraft")}
