@@ -15,6 +15,7 @@ const empty = message => `<p class="empty">${esc(message)}</p>`;
 const time = t => Number.isFinite(t) ? `${String(Math.floor(t/60)).padStart(2,"0")}:${(t%60).toFixed(3).padStart(6,"0")}` : "—";
 const nav = key => Number(by(key).value);
 let catalog, record, sortie, runID, tab, cameraIDs, selected, position, trace, revision = 0;
+let openingLink;
 
 // Cache only a few time ranges. A late load must never repaint a different selection.
 const chunks = new Map(), loading = new Map();
@@ -51,11 +52,23 @@ function options(id, entries, first) {
 function reviewCatalog(entries) {
   catalog = entries;
   options("farm", unique(entries.map(e => e.farm)).map(f => [f, farmName(f)]));
-  changeFarm();
+  // Resolve links against the local catalog only. Names never form script paths.
+  const params = new URLSearchParams(location.search);
+  if (params.has("run") || params.has("point")) {
+    const matches = entries.filter(e => e.name === params.get("run"));
+    if (matches.length === 1) {
+      by("farm").value = matches[0].farm;
+      openingLink = {id: entries.indexOf(matches[0]), point: params.get("point")};
+    } else {
+      openingLink = {warning: "链接中的记录不存在或同名，已显示默认记录。"};
+    }
+  }
+  changeFarm(openingLink?.id);
 }
-function changeFarm() {
+function changeFarm(preferred) {
   options("run", catalog.flatMap((r,i) => r.farm !== by("farm").value ? [] :
     [[i, [r.batch, r.name, r.backend?.toUpperCase()].filter(Boolean).join(" · ")]]));
+  if (Number.isInteger(preferred)) by("run").value = preferred;
   changeRun();
 }
 function changeRun() {
@@ -71,6 +84,7 @@ function changeRun() {
 function reviewCase(id, data) {
   if (id !== runID) return;
   if (data.unavailable) {
+    openingLink = null;
     by("round").hidden = true;
     by("notice").textContent = [data.name,data.outcome,data.unavailable].filter(Boolean).join(" · ");
     return;
@@ -88,6 +102,13 @@ function changeRound() {
   revision++;
   selected = null;
   sortie = record.rounds[nav("round")];
+  const request = openingLink;
+  openingLink = null;
+  let warning = request?.warning;
+  if (request?.id === runID && request.point != null) {
+    selected = sortie.points.find(p => String(p.index) === request.point);
+    if (!selected) warning = "链接中的航点不在本轮冻结计划中，已显示默认位置。";
+  }
   const [first,stop] = sortie.frame_range;
   trace = record.trace.filter(p => inRound(p[0]));
   by("notice").hidden = true;
@@ -111,7 +132,7 @@ function changeRound() {
     (record.legacy ? kpi("校准作业",record.jobs.length) : kpi("有效换廊",count("transitions"))) +
     kpi("五球最小净空", g.clearance_m == null ? "—" : num(1000*g.clearance_m,3),"mm",g.collision?"bad":"") +
     kpi("实时倍率",num(record.timing.ratio,5),"×");
-  const messages = unique([...record.warnings, record.error, sortie.error, ...record.capture_issues, ...sortie.receipt_issues,
+  const messages = unique([warning, ...record.warnings, record.error, sortie.error, ...record.capture_issues, ...sortie.receipt_issues,
     record.events_only ? "压力复测仅保留下视全量原片和侧路抓拍。侧路普通帧按录像 PTS 定位。" : null,
     sortie.gates.recording === false ? "录像核账异常，请查看采集与交付。" : null,
     sortie.gates.receipts === false ? "检查点核验异常，请查看抓拍清单。" : null,
