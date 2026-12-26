@@ -4,7 +4,6 @@ DDS discovery can block a publish under the Python GIL. Keep that call out of
 the FDM and image producer while preserving every measurement and its age.
 """
 
-import select
 import socket
 import struct
 import sys
@@ -20,6 +19,8 @@ RECEIPT = struct.Struct("<QQQ")  # Source, call start, call return (Unix ns).
 # packet slots during DDS discovery. Reserve room for the same bounded burst.
 MAX_PENDING = 400
 BURST_BUFFER = 1 << 20
+# Keep the two-second shutdown and send limit without a Python poll per packet.
+SOCKET_TIMEOUT = struct.pack("@ll", 2, 0)
 
 
 class Publisher:
@@ -40,7 +41,11 @@ class Publisher:
             self.channel.settimeout(10)
             if self.channel.recv(16) != b"ready":
                 raise RuntimeError("模拟 Odin 初始化失败，见 logs/odin.log")
-            self.channel.settimeout(2)
+            # At 400 Hz a select and two timeout polls per receipt repeatedly
+            # surrender the FDM thread to JPEG workers. Use the kernel timer.
+            self.channel.setblocking(True)
+            self.channel.setsockopt(socket.SOL_SOCKET, socket.SO_SNDTIMEO, SOCKET_TIMEOUT)
+            self.channel.setsockopt(socket.SOL_SOCKET, socket.SO_RCVTIMEO, SOCKET_TIMEOUT)
         except BaseException:
             self.channel.close()
             raise
@@ -51,13 +56,24 @@ class Publisher:
         # A stalled peer must fail the run, not deadlock on two full buffers.
         if len(self.pending) >= MAX_PENDING:
             raise RuntimeError("模拟 Odin 发布积压超过一秒")
-        if self.channel.send(payload) != len(payload):
+        try:
+            sent = self.channel.send(payload)
+        except BlockingIOError as exc:
+            raise TimeoutError("模拟 Odin 发送超时") from exc
+        if sent != len(payload):
             raise RuntimeError("模拟 Odin 消息不完整")
         self.pending.append((stamp, observation, pose))
 
     def receipts(self, *, finish=False):
-        while self.pending and (finish or select.select([self.channel], [], [], 0)[0]):
-            packet = self.channel.recv(RECEIPT.size + 1)
+        """Drain only ready confirmations during flight. Wait for the rest at shutdown."""
+        flags = 0 if finish else socket.MSG_DONTWAIT
+        while self.pending:
+            try:
+                packet = self.channel.recv(RECEIPT.size + 1, flags)
+            except BlockingIOError as exc:
+                if finish:
+                    raise TimeoutError("模拟 Odin 发布回执超时") from exc
+                return
             if len(packet) != RECEIPT.size:
                 raise RuntimeError("模拟 Odin 发布进程已退出或回执不完整")
             stamp, entered, returned = RECEIPT.unpack(packet)

@@ -587,7 +587,12 @@ def test_private_odin_socket_buffers_a_discovery_stall_but_keeps_hard_cap():
             assert MEASUREMENT.unpack(peer.recv(MEASUREMENT.size))[0] == i
         with pytest.raises(RuntimeError, match="积压"):
             publisher.submit(MAX_PENDING, observation, [])
-        for i in range(MAX_PENDING):
+        for i in range(3):
+            peer.send(RECEIPT.pack(i, i + 1, i + 2))
+        # A live poll must leave the outstanding samples intact.
+        assert [r[0] for r in publisher.receipts()] == [0, 1, 2]
+        assert len(publisher.pending) == MAX_PENDING - 3
+        for i in range(3, MAX_PENDING):
             peer.send(RECEIPT.pack(i, i + 1, i + 2))
             assert next(publisher.receipts(finish=True))[0] == i
         assert not publisher.pending
