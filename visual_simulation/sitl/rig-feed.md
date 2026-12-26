@@ -12,7 +12,9 @@ out=$(mktemp -d visual_simulation/local/rig-XXXXXXXX)
 "$p" -m visual_simulation workbench --record "$out"
 ```
 
-按一次 Ctrl+C 请求本轮清理，等仿真侧处理保护和记录收尾。再次运行使用新的空目录。UE 需先准备匹配的协议 2 可执行文件和原生数据，设置 `VISUAL_SIM_UE`、`VISUAL_SIM_UE_DATA` 后选择 `--backend ue`。对照实验保持相同布局、装配、任务和种子。
+按一次 Ctrl+C 请求本轮停止。请等待保护降落、录像核验和日志回拷完成。各环节保留自己的超时，启动器不再在 65 秒后强停。等待期间再次按 Ctrl+C 会强制停止本轮隔离进程，可能丢失未回拷的诊断和未完成的媒体。`profile_run` 收到的 SIGINT 或 SIGTERM 都按此顺序转交本轮命令。再次运行使用新的空目录。
+
+UE 需先准备匹配的协议 2 可执行文件和原生数据，设置 `VISUAL_SIM_UE`、`VISUAL_SIM_UE_DATA` 后选择 `--backend ue`。对照实验保持相同布局、装配、任务和种子。
 
 ## 配置和数据流
 

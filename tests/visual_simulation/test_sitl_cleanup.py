@@ -1,13 +1,80 @@
 """Use fake workers to verify isolated log storage and post-fault landing evidence."""
 
 import os
+import signal
 import sys
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 
-from visual_simulation.sitl import mission, stack
+from visual_simulation import profile_run
+from visual_simulation.sitl import isolation, mission, stack
+
+
+@pytest.mark.parametrize("force", [False, True])
+def test_launch_waits_for_archive_until_explicit_second_interrupt(monkeypatch, capsys, force):
+    proc = Mock(returncode=None)
+    proc.poll.side_effect = lambda: proc.returncode
+
+    def wait():  # A launcher timeout would interrupt a valid long media drain.
+        if proc.wait.call_count == 1:
+            raise KeyboardInterrupt
+        proc.stdin.close.assert_called()
+        if force and proc.wait.call_count == 2:
+            raise KeyboardInterrupt
+        proc.returncode = -9 if force else 130
+        return proc.returncode
+
+    proc.wait.side_effect = wait
+    monkeypatch.setattr(isolation, "spawn", lambda spec: proc)
+    assert isolation.launch({}) == 130
+    assert proc.kill.call_count == int(force)
+    assert proc.wait.call_count == 2 + int(force)
+    proc.send_signal.assert_not_called()
+    message = capsys.readouterr().err
+    assert "日志回拷" in message and "再次按 Ctrl+C" in message
+    assert ("已强制停止" in message) is force
+
+
+@pytest.mark.parametrize("requests", [
+    (signal.SIGINT,), (signal.SIGTERM,),
+    (signal.SIGTERM, signal.SIGINT), (signal.SIGINT, signal.SIGTERM),
+])
+def test_profiler_forwards_each_interrupt_only_to_its_cli(tmp_path, monkeypatch, requests):
+    previous = dict.fromkeys((signal.SIGINT, signal.SIGTERM), signal.SIG_IGN)
+    handlers = previous.copy()
+
+    def install(sig, handler):
+        old, handlers[sig] = handlers[sig], handler
+        return old
+
+    def interrupt(index):
+        sig = requests[index]
+        handlers[sig](sig, None)
+
+    proc = Mock(returncode=None, pid=77)
+    proc.poll.side_effect = lambda: proc.returncode
+
+    def wait():
+        if len(requests) == 2 and proc.wait.call_count == 1:
+            interrupt(1)
+        proc.returncode = 130
+        return proc.returncode
+
+    proc.wait.side_effect = wait
+    start = Mock(return_value=proc)
+    monkeypatch.setattr(profile_run, "signal", SimpleNamespace(
+        SIGINT=signal.SIGINT, SIGTERM=signal.SIGTERM, signal=install, default_int_handler=signal.default_int_handler))
+    monkeypatch.setattr(profile_run, "subprocess", SimpleNamespace(Popen=start))
+    monkeypatch.setitem(sys.modules, "psutil", Mock())
+    monkeypatch.setattr(profile_run, "sample", lambda *_: interrupt(0))
+    monkeypatch.setattr(sys, "argv", ["profile_run", str(tmp_path / "profile.jsonl"), "run", "--mode", "sitl"])
+    assert profile_run.main() == 130
+    assert start.call_args.kwargs["start_new_session"] is True
+    assert proc.send_signal.call_args_list == [call(signal.SIGINT)] * len(requests)
+    proc.kill.assert_not_called()
+    assert handlers == previous
 
 
 def _rec(tmp_path):

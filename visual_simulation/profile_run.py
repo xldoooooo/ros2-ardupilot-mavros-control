@@ -11,6 +11,7 @@ import signal
 import subprocess
 import sys
 import time
+from contextlib import ExitStack
 from pathlib import Path
 
 
@@ -95,13 +96,12 @@ def main():
         env.pop(key, None)
     opts.record.parent.mkdir(parents=True, exist_ok=True)
 
-    def interrupt(signum, frame):
-        raise KeyboardInterrupt
-
-    signal.signal(signal.SIGTERM, interrupt)
     previous = {}
     psutil.cpu_percent()
-    with opts.record.open("x", encoding="utf-8") as stream:
+    with opts.record.open("x", encoding="utf-8") as stream, ExitStack() as handlers:
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            old = signal.signal(sig, signal.default_int_handler)
+            handlers.callback(signal.signal, sig, old)
         process = subprocess.Popen(
             [sys.executable, "-m", "visual_simulation", *opts.command],
             env=env,
@@ -120,16 +120,18 @@ def main():
                 last = now
                 time.sleep(max(0, 1 - (time.monotonic() - now)))
         except KeyboardInterrupt:
-            # Only the CLI should request shutdown of its isolated namespace.
-            signal.signal(signal.SIGINT, signal.SIG_IGN)
-            signal.signal(signal.SIGTERM, signal.SIG_IGN)
-            if process.poll() is None:
-                process.send_signal(signal.SIGINT)
-            return process.wait()
+            pass
         finally:
             if process.poll() is None:
-                process.send_signal(signal.SIGINT)
-                process.wait()
+                # Forward each request only to our CLI. It alone owns unshare
+                # and can distinguish orderly shutdown from a second interrupt.
+                try:
+                    process.send_signal(signal.SIGINT)
+                    process.wait()
+                except KeyboardInterrupt:
+                    if process.poll() is None:
+                        process.send_signal(signal.SIGINT)
+                        process.wait()
         return process.returncode
 
 

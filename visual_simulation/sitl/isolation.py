@@ -101,11 +101,16 @@ def launch(spec):
     try:
         return process.wait()
     except KeyboardInterrupt:
-        process.stdin.close()
         try:
-            return process.wait(timeout=65)
-        except (KeyboardInterrupt, subprocess.TimeoutExpired):
+            process.stdin.close()
+            # LAND and media verification have separate deadlines. Archiving can
+            # take longer still and must not be cut short by a launcher timer.
+            print("已请求停止本轮 SITL，正在等待保护降落、录像核验和日志回拷。"
+                  "再次按 Ctrl+C 将强制中止，可能丢失记录。", file=sys.stderr, flush=True)
+            return process.wait()
+        except KeyboardInterrupt:
             process.kill()  # unshare --kill-child owns this fresh namespace.
+            print("再次收到中止请求，已强制停止本轮隔离 SITL。", file=sys.stderr, flush=True)
             process.wait()
             return 130
     finally:
