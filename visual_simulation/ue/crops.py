@@ -389,7 +389,7 @@ class _Crop:
         self.joints.append({"kind": kind, "root": root.tolist(), "tip": tip.tolist()})
         return len(self.joints) - 1
 
-    def stem(self, joint, points, radius, begin, end, *, short=False):
+    def stem(self, joint, points, radius, begin, end, *, short=False, close=False):
         """Sweep the stem past both attachment centres at all distances."""
         for mesh in self.meshes:
             lod = mesh.lod
@@ -411,6 +411,8 @@ class _Crop:
                 mesh.grid(joint, strip, weights[:, None], "stalk", t[:, None], np.array([0.25, 0.75]))
             else:
                 _tube(mesh, joint, p, r, weights, (5, 4, 3)[lod])
+                if close:
+                    _stem_cap(mesh, joint, points[-1], end)
 
     def blade(self, joint, xyz, weight, tile, u, v, thickness):
         """Decimate the same folded blade and preserve the sampled terminal tip."""
@@ -546,8 +548,24 @@ def _truss(crop, root, x, rng, branch, pose):
         crop.stem(joint, (fork, bend, neck, crown), 0.00126 + radius * 0.023, 0.51 if q < 4 else 0.31, 1)
         crop.berries.append({"center": center.tolist(), "stage": tile, "joint": joint})
         for mesh in crop.meshes:
-            mesh.add(*berry_mesh(crown, axis, radius, tile, joint, root, np.asarray(crop.joints[joint]["tip"]),
-                                 mesh.lod, seed, aisle=True))
+            berry, indices = berry_mesh(crown, axis, radius, tile, joint, root,
+                                        np.asarray(crop.joints[joint]["tip"]), mesh.lod, seed, aisle=True)
+            if hanging and count > 1 and q in (2, 3) and stage < 0.50:
+                # Later fruit swell beneath the full-sized calyx. Narrow the
+                # skin about its own axis and round the tip beyond the 40%
+                # landmark without moving the crown or the branch.
+                gap = 0.45 * (1 - stage / 0.50)
+                skin = berry[:, 13] == 4
+                d = berry[skin, :3] - crown
+                normal = berry[skin, 3:6]
+                t = (d @ axis) / (axis @ axis)
+                tip = np.maximum(0., t - 0.40)
+                berry[skin, :3] = crown + (1 - gap) * d + np.outer(gap * (t - 1.4 * tip**2), axis)
+                # Inverse-transpose of the radial and axial shape derivatives.
+                axial = (1 - 2.8 * gap * tip)[:, None]
+                along = np.outer(normal @ axis, axis) / (axis @ axis)
+                berry[skin, 3:6] = _unit(axial * normal + (1 - gap - axial) * along)
+            mesh.add(berry, indices)
 
     # Partly opened buds on the lower fork droop between the fruit stems.
     for k in range(pose.integers(1, 3)):
@@ -583,19 +601,22 @@ def _truss(crop, root, x, rng, branch, pose):
         _floret(crop, root, joint, base, 0.31, tip, normal, radius, branch.integers(2**31), bud, False)
 
 
+def _stem_cap(mesh, joint, tip, end):
+    """Bridge the hollow end ring to its weighted attachment point."""
+    stem = mesh.vertices[-1]
+    rim = stem[stem[:, 9] == np.float32(end), :3]
+    center = np.broadcast_to(tip, rim.shape)
+    cap = np.stack((rim, center))
+    normal = _unit(np.cross(center[0] - rim[0], rim[1] - rim[0]))
+    mesh.grid(joint, cap, end, "stalk", np.linspace(0, 1, len(rim))[None], np.array([[0.2], [0.8]]),
+              np.broadcast_to(normal, cap.shape), pole=True)
+
+
 def _fork_stem(crop, joint, points, radius, start, end):
     """Close the hollow cut at each fork under its thinner daughter stalks."""
     crop.stem(joint, points, radius, start, end)
     for mesh in crop.meshes[:3]:
-        # Use the actual swept end ring, including its UV seam. At the far
-        # level the branches are ribbons already touching along the centre.
-        stem = mesh.vertices[-1]
-        rim = stem[stem[:, 9] == np.float32(end), :3]
-        center = np.broadcast_to(points[-1], rim.shape)
-        cap = np.stack((rim, center))
-        normal = _unit(np.cross(center[0] - rim[0], rim[1] - rim[0]))
-        mesh.grid(joint, cap, end, "stalk", np.linspace(0, 1, len(rim))[None], np.array([[0.2], [0.8]]),
-                  np.broadcast_to(normal, cap.shape), pole=True)
+        _stem_cap(mesh, joint, points[-1], end)
 
 
 def _floret(crop, root, joint, node, start, tip, normal, radius, seed, bud, landing):
@@ -743,6 +764,15 @@ def _strawberry(crop, full, root, rng, vigor, heading, springs):
             # A sparse rosette still has a low, spreading outer whorl.
             reach += young * ((root[1] - 0.021) - reach)
             height += young * ((0.061 + 0.007 * sin(4 * heading)) - height)
+        # On young crowns, shorten the two lateral petioles. The low fan
+        # opens over the substrate while the other stays above the heart.
+        juvenile = max(0., 1 - 2 * density) if k in (1, 2) else 0.
+        if juvenile:
+            turn = -1.25 if k == 1 else 0.28
+            angle += juvenile * (turn - 0.3 * heading)
+            outward = _ray(angle)
+            reach *= 1 - 0.7 * juvenile
+            height += juvenile * ((0.064 if k == 1 else 0.11) - 0.7 * height)
         # As the crown spreads, stagger the two sets of outer leaves.
         # One reaches out above the truss, the other fans down beside it.
         trailing = forward and k == 8
@@ -788,7 +818,7 @@ def _strawberry(crop, full, root, rng, vigor, heading, springs):
         fan *= np.clip((crop.leaf_room - 0.026) / 0.026, 0., 1.) * age
         d = fork - root
         points = (root, root + 0.46 * d[2] * Z, root + 0.65 * d + 0.027 * Z, fork)
-        crop.stem(j, points, rng.uniform(0.0016, 0.0023), 0, 0.35)
+        crop.stem(j, points, rng.uniform(0.0016, 0.0023), 0, 0.35, close=full < 0.5)
         tile = rng.choice(("foliar0", "foliar1", "foliar3") if droop else ("foliar0", "foliar1", "foliar2", "foliar3"))
         size = rng.uniform(0.094, 0.130) * (0.675 + 0.46 * density * (2 - density)) * vigor
         for lateral in (-1, 0, 1):
@@ -801,6 +831,10 @@ def _strawberry(crop, full, root, rng, vigor, heading, springs):
                 rise += (1 - 2 * density) * (-0.004 + 0.012 * sin(3 * angle + 2 * lateral) - rise)
             if not droop:
                 rise += 0.029 + (0.013 if not lateral else -0.007) + 0.010 * flush
+            if juvenile:
+                # Open the folded leaflet into a broader, shallower fan.
+                rise += juvenile * ((-0.01 if k == 1 else 0.015) - 0.5 * rise)
+                side *= 1 + 0.5 * juvenile
             if trailing and ray[1] < -0.25:
                 rise += age * (-0.115 - 0.030 * lateral - rise)
             if droop and lateral and rise < -0.045:
@@ -836,7 +870,8 @@ def _strawberry(crop, full, root, rng, vigor, heading, springs):
             scale = min(1., (0.19 - 0.004 * abs(lateral)) / np.hypot(length, rise)) if droop else 1.
             end = fork + scale * (length * ray + rise * Z)
             start = fork + 0.007 * ray + 0.003 * Z
-            crop.stem(j, (fork, fork + 0.002 * Z, start - 0.002 * ray, start), 0.00115, 0.35, 0.4, short=True)
+            crop.stem(j, (fork, fork + 0.002 * Z, start - 0.002 * ray, start),
+                      0.00115, 0.35, 0.4, short=True, close=full < 0.5)
             xyz, row, _, _, shape = strawberry_blade(start, end, rng, droop)
             xyz, row, u, v = _folds(xyz, row, shape, lateral, droop, tile)
             crop.blade(j, xyz, 0.4 + 0.6 * row, tile, u, v, 0.00016)

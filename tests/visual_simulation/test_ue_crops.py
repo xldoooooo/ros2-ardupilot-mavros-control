@@ -84,6 +84,26 @@ def test_leaf_is_a_sealed_shell_after_downwash():
         assert len(np.unique(edges, axis=0)) == len(edges)
 
 
+def test_sparse_crown_closes_each_tubular_petiole_at_the_branch_weight():
+    levels, data = crop_patch(density=0, seed=1)
+    leaves = [k for k, joint in enumerate(data["joints"]) if joint["kind"] == "leaf"]
+    blades = data["leaf_count"]
+    assert blades > 0 and blades % 3 == 0
+    for lod, (v, indices) in enumerate(levels[:3]):
+        faces = indices.reshape(-1, 3)
+        first = v[faces[:, 0]]
+        tile = np.floor(first[:, 6:8] * 8) @ [1, 8]
+        stalks = faces[np.isin(first[:, 8], leaves) & (tile == TILES.index("stalk"))]
+        # Only the end cap keeps all three vertices at the attachment weight.
+        # Short petiolules use a strip at LOD 2 and need no cap there.
+        for weight, count in ((0.35, blades // 3), (0.4, blades if lod < 2 else 0)):
+            caps = stalks[(v[stalks, 9] == weight).all(axis=1)]
+            assert len(caps) == count * (5 - lod)
+            for positions in (v[:, :3], _move(v)):
+                a, b, c = positions[caps].transpose(1, 0, 2)
+                assert np.all(np.linalg.norm(np.cross(b - a, c - a), axis=1) > 0)
+
+
 @pytest.mark.parametrize("overhang", [0.012, 0.055])
 def test_weighted_fruit_remains_attached_and_flower_centres_are_on_the_dome(overhang):
     levels, meta = crop_patch(seed=1, overhang=overhang)

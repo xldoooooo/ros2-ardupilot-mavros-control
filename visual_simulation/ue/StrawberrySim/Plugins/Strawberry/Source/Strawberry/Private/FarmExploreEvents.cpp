@@ -33,6 +33,7 @@ struct FFarmViewTrace
     FDelegateHandle Handle;
     FString Options = TEXT("qpc,gi,hwrt,cache,cache_side,cache_updates,world_grid,probe_spacing,probe_side,")
                       TEXT("megalights,light_downsample,light_spp,mirror_divisor,")
+                      TEXT("sort_probe_tiles,async_light_samples,trace_group,async_rdg,async_lumen,async_diffuse,")
                       TEXT("light_level,light_min,light_max,light_count,plants_per_m,vigor\n");
 
     void Capture(FPostOpaqueRenderParameters& View)
@@ -138,7 +139,12 @@ public:
                  TEXT("r.Lumen.ScreenProbeGather.DownsampleFactor"),
                  TEXT("r.Lumen.ScreenProbeGather.TracingOctahedronResolution"),
                  TEXT("r.MegaLights.Allowed"), TEXT("r.MegaLights.DownsampleMode"),
-                 TEXT("r.MegaLights.NumSamplesPerPixel"), TEXT("r.Lumen.Reflections.DownsampleFactor")})
+                 TEXT("r.MegaLights.NumSamplesPerPixel"), TEXT("r.Lumen.Reflections.DownsampleFactor"),
+                 TEXT("r.Lumen.RadianceCache.SortTraceTiles"),
+                 TEXT("r.MegaLights.AsyncCompute.GenerateSamples"),
+                 TEXT("r.MegaLights.TraceCompaction.ThreadGroupSize"),
+                 TEXT("r.RDG.AsyncCompute"), TEXT("r.Lumen.AsyncCompute"),
+                 TEXT("r.Lumen.DiffuseIndirect.AsyncCompute")})
                 Trace->Options += FString::Printf(TEXT(",%d"), Read(CVar));
             // Read actual dimmer values. The event's lights field is only the UI selection.
             int32 Count = 0;

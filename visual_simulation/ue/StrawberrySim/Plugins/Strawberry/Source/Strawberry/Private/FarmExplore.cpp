@@ -159,6 +159,15 @@ void FFarmExplore::Open()
         Selected[2] = External ? 3 : 1;
         Start();
     }
+    else if (!IsCheck && !FParse::Param(Cmd,TEXT("RenderOffscreen")) && MapPath.IsEmpty() &&
+             FParse::Param(Cmd,TEXT("ExploreAisle")))
+    {
+        // The dedicated launcher enters the same local scene as the three cards.
+        Selected[0] = 1;
+        Selected[2] = 0;
+        Start();
+        bOpenAisle = Page == EFarmPage::Loading;
+    }
     if (CheckMode == TEXT("rig") && !RigJourney)
     {
         if (Requested.IsEmpty()) Selected[1] = 2;
@@ -533,6 +542,7 @@ void FFarmExplore::Load()
         {
             UE_LOG(LogFarm, Error, TEXT("Inconsistent replay at %s"), *PendingSite->Field);
             PendingSite.Reset();
+            bOpenAisle = false;
             if (!CheckMode.IsEmpty()) return Farm.Stop(false);
             Show(EFarmPage::Scenes);
             return Notice(TEXT("回放分卷不完整或版本不一致，请检查场景数据"));
@@ -548,6 +558,21 @@ void FFarmExplore::Load()
         Farm.InitializeScene();
         Record(TEXT("import_end"));
         if (Farm.bFinished) return;
+        // Apply the hall profile to the observer only. Leave the rig cameras alone.
+        if (Site && Site->Map.Farm == TEXT("fuyang"))
+        {
+            auto& Post = Farm.Observer->GetCameraComponent()->PostProcessSettings;
+            if (Post.bOverride_FilmToe && Post.bOverride_FilmSlope)
+            {
+                const TCHAR* Args = FarmArguments();
+                float Value;
+                if (FParse::Value(Args,TEXT("SiteToe="),Value) && Value >= .3f && Value <= .75f)
+                    Post.FilmToe = Value;
+                if (FParse::Value(Args,TEXT("SiteSlope="),Value) && Value >= .62f && Value <= .95f)
+                    Post.FilmSlope = Value;
+                UE_LOG(LogFarm,Display,TEXT("Aisle film response %.3f/%.3f"), Post.FilmToe, Post.FilmSlope);
+            }
+        }
         if (!Site) for (int32 I = 0; I <= FFarmLighting::Roof; ++I) InitialLight.Add(Level(I));
         bLoaded = true;
         if (Site && FParse::Param(FCommandLine::Get(), TEXT("SiteFullLights")))
@@ -559,6 +584,13 @@ void FFarmExplore::Load()
         if (bFallback) Selected[1] = 0;
         Restart();
         SetCamera(Camera);
+        if (bOpenAisle && CanFrameAisle())
+        {
+            // Apply only on first entry. Later room changes use their own lighting.
+            Site->Lights.Set(INDEX_NONE, INDEX_NONE, 1.f);
+            FrameAisle(true);
+        }
+        bOpenAisle = false;
         Farm.GetWorld()->GetGameViewport()->bDisableWorldRendering = false;
     }
     Observe(0);
@@ -788,11 +820,11 @@ bool FFarmExplore::CanFrameAisle() const
            Site->Map.LayoutId == TEXT("fuyang-strawberry-5x15") && Site->Map.Revision == 1;
 }
 
-void FFarmExplore::FrameAisle()
+void FFarmExplore::FrameAisle(bool ThirdOnEntry)
 {
     if (!CanFrameAisle()) return;
     // Only the viewing camera moves. No pause, plant, lighting or quality change.
-    const int32 Next = FramedAisle == 0 ? 1 : FramedAisle == 1 ? 3 : 0;
+    const int32 Next = ThirdOnEntry || FramedAisle == 1 ? 3 : (FramedAisle == 0 ? 1 : 0);
     if (Next)
     {
         const FVector Point(949.46, Next == 1 ? -1.09 : -341.09, 144.);

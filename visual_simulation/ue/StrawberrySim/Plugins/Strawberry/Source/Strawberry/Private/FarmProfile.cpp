@@ -57,14 +57,23 @@ FString ExpandFarmProfile(const FString& Site = {})
         // Calibrated against the full-height aisle. This does not change the
         // six-metre Service profile, research capture or individual dimmer levels.
         if (!Site.IsEmpty())
-            Defaults += TEXT(" -Exposure=-6.77 -TopCd=575 -RackCd=82 -Opal=.27 -RedMix=.46")
-                        TEXT(" -LeafCool=.52 -LeafScatter=3.5 -LeafSpecular=.22 -LensBloom=.33")
-                        TEXT(" -Haze=.048 -Shoulder=.029");
+        {
+            // Keep the actual rack illumination. Calibrate the visible diffuser,
+            // ceiling contribution and reflected light separately for each hall.
+            if (Site == TEXT("fuyang"))
+                Defaults += TEXT(" -TopCd=130 -Opal=.135 -LeafPaleScatter=.8 -LeafScatter=2.5")
+                            TEXT(" -SiteToe=.53 -SiteSlope=.755");
+            else
+                Defaults += TEXT(" -TopCd=575 -Opal=.27 -LeafScatter=3.5");
+            Defaults += TEXT(" -Exposure=-6.77 -RackCd=82 -RedMix=.46 -LeafCool=.52")
+                        TEXT(" -LeafSpecular=.22 -LensBloom=.33 -Haze=.048 -Shoulder=.029");
+        }
         else
             Defaults += TEXT(" -RackCd=88 -Opal=.25 -Shoulder=.021 -TopCd=575 -Exposure=-6.72 -LensBloom=.52 -Haze=.10")
                         TEXT(" -LeafScatter=2.65 -LeafCool=1 -LeafSpecular=.125 -RedMix=.68");
         // Local driver grouping is part of the service-light demonstration only.
-        Defaults += TEXT(" -WorkBay=6.89 -RayLamp=.48 -ProbeLimit=.42")
+        Defaults += Site == TEXT("fuyang") ? TEXT(" -ProbeLimit=.6") : TEXT(" -ProbeLimit=.42");
+        Defaults += TEXT(" -WorkBay=6.89 -RayLamp=.48")
                     TEXT(" -Levels=.49+.61+.69+.74+.65+.53+.55+.50+.65+.55+.46+.41+.79");
     }
     else
@@ -88,6 +97,7 @@ FString ExpandFarmProfile(const FString& Site = {})
             Defaults += TEXT(" -Lumen -HitLighting -WorldShadows -FineGI -SerialGI -RackGrid")
                         TEXT(" -HalfMirror -Mirror=.22 -LowQueue -SurfaceCards");
             if (!Service) Defaults += TEXT(" -DiffuseBoost=1.38");
+            else if (Site == TEXT("fuyang")) Defaults += TEXT(" -DiffuseBoost=1.52");
             else Defaults += Site.IsEmpty() ? TEXT(" -DiffuseBoost=1.045") : TEXT(" -DiffuseBoost=1.23");
             int32 Height = 1080;
             FParse::Value(Cmd, TEXT("ResY="), Height);

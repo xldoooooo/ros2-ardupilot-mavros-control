@@ -128,16 +128,30 @@ void FFarmSettings::ApplyRendering() const
     Set(TEXT("r.DepthOfFieldQuality"), Value[Focus] * 2);
     Set(TEXT("r.BloomQuality"), Value[Bloom] * 5);
     Set(TEXT("r.VolumetricFog"), Value[Fog]);
-    // Reproducible viewer-only profiling in Shipping. Never store these
-    // overrides in a user's quality preset or in the engine configuration.
+    // The optional viewer budget lasts for this process only. It never
+    // changes the saved preset, screen percentage or scientific cameras.
     const TCHAR* Cmd = FCommandLine::Get();
+    int32 Updates;
+    if (FParse::Param(Cmd, TEXT("Explore")) && !FParse::Param(Cmd, TEXT("Research")) &&
+        FParse::Value(Cmd, TEXT("ExploreProbeUpdates="), Updates) && Updates >= 8 && Updates <= 350)
+        Set(TEXT("r.Lumen.ScreenProbeGather.RadianceCache.NumProbesToTraceBudget"), Updates);
+    // Keep diagnostic overrides separate from the optional viewer budget.
     if (FParse::Param(Cmd, TEXT("ExploreTiming")))
     {
-        int32 Updates;
-        if (FParse::Value(Cmd, TEXT("ExploreProbeUpdates="), Updates) && Updates >= 8 && Updates <= 350)
-            Set(TEXT("r.Lumen.ScreenProbeGather.RadianceCache.NumProbesToTraceBudget"), Updates);
         if (FParse::Param(Cmd, TEXT("ExploreGrid32")))
             Set(TEXT("r.Forward.WorldLightGrid.Resolution"), 32);
+#if PLATFORM_WINDOWS
+        // Per-process work ordering trials for the opt-in Windows viewer.
+        if (!GIsEditor && FParse::Param(Cmd, TEXT("Explore")) && !FParse::Param(Cmd, TEXT("Research")))
+        {
+            if (FParse::Param(Cmd, TEXT("ExploreSortTraceTiles")))
+                Set(TEXT("r.Lumen.RadianceCache.SortTraceTiles"), 1);
+            if (FParse::Param(Cmd, TEXT("ExploreAsyncLumen")))
+                Set(TEXT("r.Lumen.AsyncCompute"), 1);
+            if (FParse::Param(Cmd, TEXT("ExploreTraceGroup16")))
+                Set(TEXT("r.MegaLights.TraceCompaction.ThreadGroupSize"), 16);
+        }
+#endif
         // Respect an explicit diagnostic grid after applying the preset.
         // The generated profile's implicit 4K setting is not an override.
         int32 Grid;

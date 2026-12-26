@@ -204,6 +204,8 @@ if ($Package) {
                 if ($Options -contains '-Sites') {
                     & 'F:\UE\Workspace\Env9\Scripts\python.exe' -B "$PSScriptRoot\site_data.py" "$Runs\data" $Root
                     if ($LASTEXITCODE) { throw 'Failed to verify and stage site data' }
+                    Copy-Item "$Project\Source\Fuyang.cmd" $Root
+                    Copy-Item "$Project\Source\ExploreFast.cmd" $Root
                 }
                 Copy-Item "$Project\Source\Explore.cmd" $Root
                 Copy-Item "$Project\Content\Explore\OFL.txt" "$Root\Explore-Fonts.txt"

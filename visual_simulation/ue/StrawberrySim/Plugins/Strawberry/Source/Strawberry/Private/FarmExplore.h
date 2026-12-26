@@ -137,9 +137,10 @@ private:
     FVector Eye, Velocity = FVector::ZeroVector;
     FRotator Look;
     int32 FramedAisle = 0;
+    bool bOpenAisle = false;
     FVector ReturnEye = FVector::ZeroVector;
     FRotator ReturnLook = FRotator::ZeroRotator;
-    void FrameAisle();
+    void FrameAisle(bool ThirdOnEntry = false);
     void Show(EFarmPage To);
     void Start();
     void EnterSite(TSharedPtr<FFarmSite> Next);
