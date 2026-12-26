@@ -4,6 +4,9 @@ The slave protocol is synchronous. A dedicated process immediately clocks
 the next frame, independently of consumers. SIM_JSON_MASTER=0 is mandatory.
 """
 
+import ctypes
+import errno
+import os
 import socket
 import struct
 import sys
@@ -12,6 +15,29 @@ import time
 # SIM_JSON_Master.cpp, first ride-along instance. PWM data are never selected.
 MASTER = ("127.0.0.1", 9012)
 HEADER = struct.Struct("<QQI")  # Receipt Unix ns, monotonic ns, FDM packet ordinal.
+PACKET_SIZE = 4096  # Maximum SITL JSON payload before the local receipt header.
+
+
+def burst_reader(channel):
+    """Drain ready local packets one at a time, without waiting for a future tick."""
+    # Reacquiring the GIL for every packet in a 1200 Hz burst can cost more
+    # than the tick itself. Hold it only for the nonblocking Linux syscall.
+    recv = ctypes.PyDLL(None, use_errno=True).recv
+    recv.argtypes = (ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int)
+    recv.restype = ctypes.c_ssize_t
+    buffer = ctypes.create_string_buffer(PACKET_SIZE + HEADER.size)
+
+    def read():
+        n = recv(channel.fileno(), buffer, len(buffer), socket.MSG_DONTWAIT)
+        if n >= 0:
+            return buffer[:n]
+        error = ctypes.get_errno()
+        if error not in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
+            raise OSError(error, os.strerror(error))
+        # A genuinely idle tap still releases the GIL and uses SO_RCVTIMEO.
+        return channel.recv(len(buffer))
+
+    return read
 
 
 def pump(channel):
@@ -24,7 +50,7 @@ def pump(channel):
         while True:
             stream.sendto(struct.pack("<HHI32x", 18458, 1200, ordinal), MASTER)
             try:
-                payload, peer = stream.recvfrom(4096)
+                payload, peer = stream.recvfrom(PACKET_SIZE)
             except TimeoutError:
                 continue
             receipt = time.time_ns()

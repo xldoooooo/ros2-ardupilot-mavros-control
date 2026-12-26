@@ -26,7 +26,7 @@ from visual_simulation.sitl.feed import Feed
 from visual_simulation.sitl.odometry import MAX_PENDING, MEASUREMENT, RECEIPT, Publisher
 from visual_simulation.sitl.rig_feed import RigFeed
 from visual_simulation.sitl.rig_outputs import CameraTopics, MjpegStream, PreviewReaders
-from visual_simulation.sitl.tap import HEADER
+from visual_simulation.sitl.tap import HEADER, PACKET_SIZE, burst_reader
 
 
 def _rig(name="04"):
@@ -448,6 +448,24 @@ def test_rolling_readout_uses_intermediate_physics_ticks(monkeypatch, tmp_path):
     assert rates[0] == 0. and rates[33_333_333] == pytest.approx(6.)
 
 
+def test_fdm_burst_reader_keeps_each_timestamp_and_returns_to_normal_idle_timeout():
+    channel, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+    with channel, peer:
+        channel.settimeout(.005)
+        read = burst_reader(channel)
+        batch = [HEADER.pack(100 + i, 10 + i, i) + bytes([i]) * size
+                 for i, size in enumerate((PACKET_SIZE, 5, 256))]
+        for packet in batch:
+            peer.send(packet)
+        assert [read() for _ in batch] == batch
+        with pytest.raises(TimeoutError):
+            read()
+        peer.send(batch[0])
+        assert read() == batch[0]
+    with pytest.raises(OSError):
+        read()
+
+
 def test_native_clock_keeps_odin_while_required_reply_blocks_and_fails(monkeypatch, tmp_path):
     """Exercise the actual feed loop and clock fit with local FDM datagrams only."""
     backend = _Async("down")
@@ -455,7 +473,7 @@ def test_native_clock_keeps_odin_while_required_reply_blocks_and_fails(monkeypat
         sequence = iter(range(301))
         odom, polls = [], []
 
-        def receive(size):
+        def receive():
             seq = next(sequence, None)
             if seq is None:
                 feed.stop.set()
@@ -471,7 +489,8 @@ def test_native_clock_keeps_odin_while_required_reply_blocks_and_fails(monkeypat
             return []
 
         feed.odom = SimpleNamespace(submit=lambda *args: odom.append(args), receipts=receipts)
-        feed.channel = SimpleNamespace(recv=receive, setsockopt=lambda *args: None)
+        feed.channel = SimpleNamespace(setsockopt=lambda *args: None)
+        monkeypatch.setattr("visual_simulation.sitl.feed.burst_reader", lambda channel: receive)
         try:
             feed._physics()
             assert len(odom) == 41 and not backend.blocked.done()

@@ -19,7 +19,7 @@ from ..disturbances import Schedule
 from ..frames import FrameArchive, store_frame
 from ..sensors import Exposures, Odin
 from .clock import SampleClock
-from .tap import HEADER
+from .tap import HEADER, PACKET_SIZE, burst_reader
 
 # Every third default 1,200 Hz FDM tick corresponds to the Odin 400 Hz stream.
 DECIMATION = 3
@@ -149,6 +149,7 @@ class Feed:
         # 400 Hz receipts carry their own publish timestamps. One poll per
         # sample suffices on the rig path. Keep the planner's timing unchanged.
         coalesce = self.rig and not self.cfg["native_planner"]
+        read_burst = burst_reader(self.channel) if coalesce else None
         # Accumulate only time spent receiving an already available packet.
         # Waiting for the next real FDM tick is not scheduling latency.
         read_ns = submit_ns = 0
@@ -184,7 +185,9 @@ class Feed:
             try:
                 if coalesce:
                     begin = time.monotonic_ns()
-                data = self.channel.recv(4096)
+                    data = read_burst()
+                else:
+                    data = self.channel.recv(PACKET_SIZE + HEADER.size)
             except (TimeoutError, BlockingIOError):
                 if coalesce:
                     self._receipts()
