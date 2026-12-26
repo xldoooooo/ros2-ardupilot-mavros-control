@@ -35,6 +35,13 @@
 .venv/bin/python -m visual_simulation workbench --scene visual_simulation/layouts/fuyang.json
 ```
 
+核对 04 固定姿态时，用以下命令生成俯视图、`audit.csv` 同名点表和 `summary.json` 位姿与摘要。建德改用 `jiande.json` 并指定另一新目录。这里核对静态几何，原片实测由 [ue.landmarks](../ue/landmarks.py) 读取该目录后执行。
+
+```bash
+QT_QPA_PLATFORM=offscreen .venv/bin/python -m visual_simulation.workbench.projection \
+    visual_simulation/layouts/fuyang.json --output visual_simulation/local/projection-fuyang
+```
+
 - 俯视图中 R 表示架排，A 表示通道，橙点是巡检标牌，虚线圈是起降区。各层共用同一平面位置，选择航点行后显示该点的任务序号和高度。架排西端控制点只沿 Y 移动，架长、层距、跨数与端部连通性在表格中修改。
 - 在「黑线」或「Tag」表编辑世界坐标、通道和锚点。保存时按锚点换算局部坐标。「外观退化」可设置磨损、灰尘与遮挡，物理外观不会写入校准表。L1 省略 `configured_tags` 时校准跟随实物，单独修改校准表后独立保存。「恢复跟随」会删除独立校准表。
 - 「巡检布局」可一次改动相互依赖的对象。点击「检查影响」查看受影响的架面、标记与衍生数据，修复无效引用后应用。未完成的方案用「保存草稿」保留，之后从「打开布局或草稿」恢复。草稿不能启动实验。普通保存写入 L1 原始布局，内置示例默认另存副本。
