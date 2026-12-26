@@ -14,7 +14,7 @@ import subprocess
 import threading
 import time
 from bisect import bisect_right, insort_right
-from collections import defaultdict
+from collections import defaultdict, deque
 from operator import itemgetter
 from pathlib import Path
 
@@ -23,6 +23,8 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 SCHEMA = 1  # Breaking changes require a new version.
 TIME = itemgetter("t")
+# Include the line in the write syscall, even when a filesystem journal stalls.
+LINE_CAPACITY = 8 * 1024 * 1024
 
 
 def sha256(path):
@@ -104,6 +106,101 @@ def revision():
     return {"git": commit, "python_sha256": digest.hexdigest(), "graphics_sha256": graphics.hexdigest()}
 
 
+class AsyncLines:
+    """Write complete UTF-8 lines in admission order without blocking producers on disk."""
+
+    def __init__(self, path, *, capacity=LINE_CAPACITY):
+        self.path = Path(path)
+        self.capacity = capacity
+        self._queue = deque()
+        self._changed = threading.Condition()
+        self._closing = self._done = False
+        self._accepted = self._written = self._rejected = 0
+        self._pending_bytes = self._peak_bytes = self._peak_rows = self._written_bytes = 0
+        self._max_write_ns = 0
+        self.error = None
+        # Raw writes expose each completed line immediately to the live reader.
+        self._file = self.path.open("xb", buffering=0)
+        self._worker = threading.Thread(target=self._run, name=self.path.stem + "-writer", daemon=True)
+        self._worker.start()
+
+    def write(self, line):
+        """Admit one serialized line, counting UTF-8 bytes and retaining a valid prefix on overflow."""
+        if not line.endswith("\n"):
+            raise ValueError("记录行缺少换行符")
+        data = line.encode("utf-8")
+        with self._changed:
+            if not self._closing and self._pending_bytes + len(data) > self.capacity:
+                self.error = f"{self.path.name} 待写入量超过 {self.capacity} 字节"
+                self._closing = True
+                self._changed.notify_all()
+            if self._closing:
+                self._rejected += 1
+                if self.error:
+                    raise RuntimeError(self.error)
+                raise ValueError(f"{self.path.name} 已关闭")
+            self._queue.append(data)
+            self._accepted += 1
+            self._pending_bytes += len(data)
+            self._peak_bytes = max(self._peak_bytes, self._pending_bytes)
+            self._peak_rows = max(self._peak_rows, len(self._queue))
+            if len(self._queue) == 1:
+                self._changed.notify_all()
+
+    def _run(self):
+        try:
+            with self._file as stream:
+                while True:
+                    with self._changed:
+                        self._changed.wait_for(lambda: self._queue or self._closing)
+                        if not self._queue:
+                            return
+                        data = self._queue[0]
+                    start = time.perf_counter_ns()
+                    if stream.write(data) != len(data):
+                        raise OSError("记录行写入不完整")
+                    elapsed = time.perf_counter_ns() - start
+                    with self._changed:
+                        self._queue.popleft()
+                        self._pending_bytes -= len(data)
+                        self._written_bytes += len(data)
+                        self._written += 1
+                        self._max_write_ns = max(self._max_write_ns, elapsed)
+                        self._changed.notify_all()
+        except Exception as exc:  # noqa: BLE001 - surface background failures to producers and settlement.
+            with self._changed:
+                self.error = f"{self.path.name} 写入失败 {exc}"
+                self._closing = True
+        finally:
+            with self._changed:
+                self._done = True
+                self._changed.notify_all()
+
+    def flush(self):
+        """Wait for the admitted prefix only, even if other producers are still appending."""
+        with self._changed:
+            target = self._accepted
+            self._changed.wait_for(lambda: self._written >= target or self._done)
+            if self.error:
+                raise RuntimeError(self.error)
+
+    def close(self):
+        with self._changed:
+            self._closing = True
+            self._changed.notify_all()
+        self._worker.join()
+        self.flush()
+
+    def stats(self):
+        with self._changed:
+            return {
+                "capacity_bytes": self.capacity, "peak_bytes": self._peak_bytes, "peak_rows": self._peak_rows,
+                "accepted": self._accepted, "written": self._written, "rejected": self._rejected,
+                "written_bytes": self._written_bytes, "max_write_ms": self._max_write_ns / 1e6,
+                "error": self.error,
+            }
+
+
 class Recorder:
     """Save effective inputs and output rows in an initially empty experiment directory."""
 
@@ -133,7 +230,10 @@ class Recorder:
         (self.path / "frames").mkdir()
         self._lock = threading.Lock()
         self.stages = set()
-        self._stream = (self.path / "timeline.jsonl").open("x", encoding="utf-8", buffering=1)
+        timeline = self.path / "timeline.jsonl"
+        self._async = bool(rig and mode == "sitl")
+        if not self._async:
+            self._stream = timeline.open("x", encoding="utf-8", buffering=1)
         sources = {
             obj[key]
             for obj in [scene["background"], *scene["tags"]]
@@ -192,6 +292,8 @@ class Recorder:
         if flight:
             self.manifest["flight"] = flight
         self.update()
+        if self._async:
+            self._stream = AsyncLines(timeline)
 
     def update(self, **fields):
         """Publish manifest status independent of the timeline."""
@@ -206,15 +308,42 @@ class Recorder:
         line = json.dumps(
             dict(stream=stream, t=t, **fields), allow_nan=False, ensure_ascii=False, separators=(",", ":")
         )
+        if self._async:
+            try:
+                self._stream.write(line + "\n")
+            except RuntimeError:
+                # A failed audit must not interrupt odometry or recursive cleanup events.
+                # Mission supervision, flush and close all observe the latched error.
+                if not self.timeline_error:
+                    raise
+        else:
+            with self._lock:
+                self._stream.write(line + "\n")
+
+    @property
+    def timeline_error(self):
+        return self._stream.error if self._async else None
+
+    def flush(self):
+        """Make all observations through this call visible before a synchronous read."""
         with self._lock:
-            self._stream.write(line + "\n")
+            self._stream.flush()
 
     def event(self, stage, detail, **fields):
         self.append("events", fields.pop("t", self.seconds()), stage=stage, detail=detail, **fields)
         self.stages.add(stage)
 
     def close(self, status, **fields):
-        self._stream.close()
+        try:
+            self._stream.close()
+        except RuntimeError:
+            if not self.timeline_error:
+                raise
+            fields["error"] = fields.get("error") or self.timeline_error
+            self.update(status="failed", finished_ns=time.time_ns(), timeline_writer=self._stream.stats(), **fields)
+            raise
+        if self._async:
+            fields["timeline_writer"] = self._stream.stats()
         self.update(status=status, finished_ns=time.time_ns(), **fields)
 
 

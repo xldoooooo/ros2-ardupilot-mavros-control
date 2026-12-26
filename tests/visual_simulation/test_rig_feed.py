@@ -3,11 +3,13 @@
 import hashlib
 import json
 import os
+import queue
 import socket
 import threading
 from collections import defaultdict
 from concurrent.futures import Future
 from contextlib import contextmanager
+from pathlib import Path
 from types import SimpleNamespace
 
 import cv2
@@ -447,6 +449,38 @@ def test_native_clock_keeps_odin_while_required_reply_blocks_and_fails(monkeypat
     assert all(sample["dequeued_ns"] >= sample["arrival_ns"] for sample in truth)
 
 
+def test_slow_jpeg_commit_does_not_stop_navigation_or_other_cameras(monkeypatch, tmp_path):
+    """Hold a real archive open through more than one complete render queue."""
+    entered, release, sent = threading.Event(), threading.Event(), queue.Queue()
+    normal = Path.open
+
+    def slow_open(path, *args, **kwargs):
+        if path == tmp_path / "frames/0000001.jpeg" and args == ("xb",):
+            entered.set()
+            assert release.wait(8)
+        return normal(path, *args, **kwargs)
+
+    with _feed(monkeypatch, tmp_path, _config(_rig()), _Egl()) as (feed, media, _):
+        monkeypatch.setattr(Path, "open", slow_open)
+        feed.images.publish = sent.put_nowait
+        count = feed.rig.channels["down"].capacity + 2
+        try:
+            _sample(feed, 0)
+            assert entered.wait(3)
+            sent.get(timeout=3)
+            for i in range(1, count):
+                _sample(feed, i * 2)
+                sent.get(timeout=3)
+            assert ("down", 0) not in media.received
+            assert ("gimbal_left", 0) in media.received
+        finally:
+            release.set()
+        feed.rig.drain_media()
+        assert not feed.error and not media.dropped and len(media.received) == count * 3
+        assert [seq for name, seq in media.received if name == "down"] == list(range(count))
+    assert len(Recording(tmp_path).streams["frames"]) == count
+
+
 def test_index_failure_cannot_settle_twice_or_report_success(monkeypatch, tmp_path):
     with _feed(monkeypatch, tmp_path, _config(_rig()), _Egl()) as (feed, media, _):
         feed.rig.log.close()
@@ -455,6 +489,20 @@ def test_index_failure_cannot_settle_twice_or_report_success(monkeypatch, tmp_pa
         assert feed.error and media.error and not media.received
         assert not feed.rig.pending_media
         assert all(channel.deliverer.is_alive() for channel in feed.rig.channels.values())
+
+
+def test_archive_write_error_reaches_terminal_check_without_overwriting(tmp_path, monkeypatch):
+    with _feed(monkeypatch, tmp_path, _config(_rig()), _Egl()) as (feed, media, _):
+        path = tmp_path / "rig_frames/gimbal_left/0000001.jpeg"
+        path.write_bytes(b"prior original")
+        _sample(feed, 0)
+        feed.rig.drain_media()
+        assert path.read_bytes() == b"prior original"
+        assert feed.error and "gimbal_left" in feed.error
+        assert media.dropped == [("gimbal_left", 0, "camera_error")]
+        assert sorted(media.received) == [("down", 0), ("gimbal_right", 0)]
+        assert feed.rig.log.stats()["written"] == 3
+        assert not feed.rig.pending_media
 
 
 def test_last_landing_waits_for_camera_users_then_stops_recording(monkeypatch, tmp_path):

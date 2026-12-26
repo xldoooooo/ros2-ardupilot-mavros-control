@@ -43,6 +43,8 @@ experiment:
 
 每轮以 `media/` 或 `media/round-NN/` 为根。用 `.venv/bin/python -m visual_simulation.inspection_media <记录目录>` [复核](rig_review.py)。
 
+抓拍按动力学样本时刻和收到该样本的实际时刻共同筛选。原片稍后入库时，仍按源曝光及其所属的请求窗口配对。上个检查点没有同刻曝光时，不能借用下个检查点的画面。复核输出中 `request_to_sample_ms` 为触发至采样，`arrival_to_offer_ms` 为各路图像送达至媒体投递，`request_to_09_ms` 为触发至实收回执。各路 `pts_ms` 对应独立录像时间轴。若保护退出后照片才入库，已有原片但未收到 09 的事件列在 `unreported_captures`，不计入交付数。
+
 | 文件 | 关联方式 |
 | --- | --- |
 | `events.jsonl` | `event_id` 由本轮 03 UUID 和抓拍序号组成。`images` 以相机 ID 为键。`path` 相对整份记录，`original_path` 相对本轮根。左右分别核对 SHA-256、`media_id` 和曝光，`down` 只引用下视帧。实际像素判号结果 `read_from_pixels` 与目标中心可见性分列，仅供离线评价 |

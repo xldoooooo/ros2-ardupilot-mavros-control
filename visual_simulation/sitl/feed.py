@@ -235,7 +235,7 @@ class Feed:
                 due = stamp + round(self.cfg["odin"]["delay_s"] * 1e9)
                 heapq.heappush(pending, (due, stamp, observed, pose))
             if self.rig:
-                self.rig.sample(seq, source, pose, t, stamp, self.clock.speed, gyro, drive,
+                self.rig.sample(seq, source, pose, t, stamp, self.clock.speed, gyro, drive, arrival=receipt,
                                 blind=self.occluded or "hide_tags" in self.schedule.until,
                                 stopped=self.camera_stopped or "camera_stop" in self.schedule.until)
                 continue

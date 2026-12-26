@@ -116,6 +116,8 @@ def _flight(record, frames, summary):
                 if sample:
                     if summary.get("rig_hash"):
                         matched = sample["frame"] == item["seq"] and sample["source_s"] == item["source_s"]
+                        if "fdm_arrival_ns" in sample:
+                            matched = matched and sample["fdm_arrival_ns"] == item["arrival_ns"]
                         sample["pose"] = item["pose"]
                     else:
                         matched = all(sample[k] == item[k] for k in ("source_s", "arrival_ns", "pose"))
@@ -199,7 +201,9 @@ def _verify_round(record, manifest, root, summary, expected, require_search):
                  if c["required"] and c.get("effective_hz")]
         return {"record": str(record), "command_id": summary["command_id"], "statuses": statuses,
                 "stage_id": route["payload"]["id"], "ticket": summary["ticket"],
-                "directory": str(root.relative_to(record)), "photos": checklist,
+                "directory": str(root.relative_to(record)),
+                "photos": [p for p in checklist if p["request_to_09_ms"] is not None],
+                "unreported_captures": [p for p in checklist if p["request_to_09_ms"] is None],
                 "frames": summary["frames"], "dropped": summary["dropped"],
                 "terminal_reason": terminal.get("reason"), "last_status": last_status,
                 "search": [e["phase"] for e in phases], "effective_hz": min(rates, default=0),

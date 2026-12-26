@@ -181,9 +181,14 @@ def test_old_profiles_keep_original_02_and_local_insertions(tmp_path, name):
 def test_camera_error_aborts_execution_but_allows_cleanup_observation(monkeypatch):
     mission = Mission.__new__(Mission)
     mission.node = SimpleNamespace(feed=SimpleNamespace(error="camera failure"))
+    mission.rec = SimpleNamespace(timeline_error=None)
     mission.stack, mission.telemetry, mission.cleaning = Mock(), None, False
     monkeypatch.setattr("select.select", lambda *_: ([], [], []))
     with pytest.raises(RuntimeError, match="camera failure"):
+        mission.wait(lambda: True, 1, "本轮任务")
+    mission.node.feed.error = None
+    mission.rec.timeline_error = "timeline failure"
+    with pytest.raises(RuntimeError, match="timeline failure"):
         mission.wait(lambda: True, 1, "本轮任务")
     mission.cleaning = True
     assert mission.wait(lambda: True, 1, "确认降落")

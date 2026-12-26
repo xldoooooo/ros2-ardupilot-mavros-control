@@ -3,6 +3,7 @@
 import json
 import math
 from concurrent.futures import ThreadPoolExecutor
+from itertools import pairwise
 from pathlib import Path
 
 import cv2
@@ -57,13 +58,17 @@ def _frames(record, name, camera, path, summary, clock, selected, samples, sessi
                 _require(raw.stat().st_size == row["jpeg_bytes"], f"{name} JPEG 长度不符 {seq}")
             stamp = row["sample_ns"]
             ref = {key: row[key] for key in ("sample_ns", "frame", "source_s", "t")}
+            if "fdm_arrival_ns" in row:
+                ref["fdm_arrival_ns"] = row["fdm_arrival_ns"]
             _require(samples.setdefault(stamp, ref) == ref, f"同刻动力学样本不一致 {name} {seq}")
             image = selected.pop((name, seq), None)
             if image:
                 _require(all(image[k] == row[k] for k in ("camera_id", "exposure_ns", "sample_ns", "t", "frame",
                                                           "rig_hash", "session_id", "path", "sha256", "T_world_camera"))
+                         and all(image.get(k) == row.get(k) for k in ("fdm_arrival_ns", "arrival_ns", "posted_ns"))
                          and ("visible" not in row or image.get("visible") == row["visible"]),
                          f"抓拍与录像曝光不符 {name} {seq}")
+                image["pts_ms"] = row["pts_ms"]  # Join the verified lane-local PTS for this offline report.
             pts.append(row["pts_ms"])
             total_bytes += row["jpeg_bytes"]
             last = seq
@@ -199,9 +204,19 @@ def receipts(root, summary, manifest, route, photos, terminal, captures, samples
             if active[name]["outputs"]["snapshot"]:
                 n = sum(item["kind"] == "image" for item in inventories[name].values())
                 _require(summary["photos_by_camera"][name] == n == len(events), f"{name} 抓拍库存数量不符")
+    deadlines = {a["sequence"]: b["arrival_ns"] for a, b in pairwise(captures)}
+    reports = {report["pointNo"]: (time_ns, report) for time_ns, report in photos}
+    points = [str(e["point_no"]) for e in events]
+    # A flight abort can clear the projector while already captured originals
+    # finish ingestion. Preserve the evidence without turning it into an ACK.
+    abort = summary["terminal"] == "0D" and not summary.get("rejected_transfer_only")
+    _require(len(reports) == len(photos) and len(set(points)) == len(points)
+             and list(reports) == [p for p in points if not abort or p in reports],
+             "09 与实际拍摄事件不匹配")
     checklist = []
-    for event, (received, report) in zip(events, photos, strict=True):
+    for event in events:
         index, point = event["waypoint_index"], event["point_no"]
+        received, report = reports.get(str(point), (None, None))
         expected = route["points"][index - 1]
         request, = (r for r in captures if r["sequence"] == event["sequence"])
         keys = ("mission_sequence", "source_id", "waypoint_index", "photo_no", "stamp_ns", "arrival_ns")
@@ -209,14 +224,17 @@ def receipts(root, summary, manifest, route, photos, terminal, captures, samples
         _require(all(request[k] == event[k] for k in keys) and event["target_ids"] == targets
                  and all(event[k] == summary[k] for k in ("command_id", "plan_hash", "rig_hash"))
                  and event["event_id"] == f"{summary['command_id']}:{request['sequence']}"
-                 and event["photo_no"] == expected["photoNo"] and str(point) == report["pointNo"]
+                 and event["photo_no"] == expected["photoNo"]
                  and point == expected["pointNo"] and required <= event["images"].keys(),
                  f"抓拍复核缺少航点、事件或相机 {point}")
         target_ids = targets or {primary: point}
         read_from_pixels, raw = {}, set()
         key = event["images"][primary]
         for name, image in event["images"].items():
-            _require(image["sample_ns"] >= request["arrival_ns"] and image["exposure_ns"] == event["exposure_ns"]
+            fdm = image.get("fdm_arrival_ns", image["sample_ns"])
+            _require(request["arrival_ns"] <= min(fdm, image["sample_ns"])
+                     and image["sample_ns"] < deadlines.get(request["sequence"], math.inf)
+                     and image["exposure_ns"] == event["exposure_ns"]
                      and all(image[k] == key[k] for k in ("sample_ns", "frame", "session_id")),
                      f"{name} 抓拍时刻异常 {point}")
             if active[name]["outputs"]["snapshot"]:
@@ -233,7 +251,7 @@ def receipts(root, summary, manifest, route, photos, terminal, captures, samples
                 if name in target_ids:
                     # Score actual ink independently of the renderer's depth visibility.
                     read_from_pixels[name] = target_ids[name] in reader.detect(path.read_bytes())
-                if name == primary:
+                if name == primary and report is not None:
                     _require(report["pointPic"] == item["ftp_path"]
                              and received >= summary["timings"]["photos"][item["id"]]["ready_ns"],
                              f"09 早于成品或照片路径不符 {point}")
@@ -241,7 +259,11 @@ def receipts(root, summary, manifest, route, photos, terminal, captures, samples
                    for name, target in target_ids.items()}
         position = truth[key["sample_ns"]][:3]
         checklist.append({"point": str(point), "photo": event["photo_no"], "frame": key["frame"],
-                          "request_to_09_ms": (received - request["arrival_ns"]) / 1e6,
+                          "request_to_sample_ms": (key["sample_ns"] - request["arrival_ns"]) / 1e6,
+                          "arrival_to_offer_ms": {n: (r["posted_ns"] - r["arrival_ns"]) / 1e6
+                                                  for n, r in event["images"].items() if "posted_ns" in r},
+                          "pts_ms": {n: r["pts_ms"] for n, r in event["images"].items()},
+                          "request_to_09_ms": (received - request["arrival_ns"]) / 1e6 if received else None,
                           "error_m": math.dist(position, [expected[k] for k in "xyz"]),
                           "visible": all(visible.values()), "cameras": visible, "read_from_pixels": read_from_pixels})
     return checklist

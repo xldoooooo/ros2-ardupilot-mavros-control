@@ -19,10 +19,14 @@ import numpy as np
 
 from ..camera_rig import CameraRig, ExposureClock, delivery, readout
 from ..geometry import boxes_at
+from ..recording import AsyncLines
 from .rig_outputs import CameraTopics, MjpegStream, PreviewReaders
 
-# Preserve room for the 156 ms disk stalls measured on this host, plus modelled delay.
+# Keep rendering bounded independently of the filesystem and modelled transport delay.
 BUFFER_S = .25
+# ext4 journal commits stalled all three JPEG writers for over 800 ms at once.
+# Absorb two consecutive stalls as encoded packets, never as raw image buffers.
+ARCHIVE_S = 2.
 # Match the existing UE loopback socket timeout; control never waits for it.
 REPLY_TIMEOUT_S = 30
 
@@ -54,12 +58,17 @@ class _Channel:
         self.jobs = queue.Queue(maxsize=self.capacity)
         self.encoders = ThreadPoolExecutor(2, thread_name_prefix="jpeg-" + self.name)
         self.deliverer = threading.Thread(target=self._deliver, name="deliver-" + self.name, daemon=True)
+        self.archive = queue.Queue(maxsize=max(4, math.ceil(camera["fps"] * ARCHIVE_S)))
+        self.writer = threading.Thread(target=self._archive, name="save-" + self.name, daemon=True)
+        self.archive_peak = 0
+        self.archive_wait, self.writes = [], []
         self.expected = self.idle = self.peak = self.decoded = self.out_of_order = 0
         self.last = -1
         self.dropped = Counter()
         self.arrivals, self.latencies, self.offsets = [], [], []
         self.worst = {}
         self.disabled = None
+        self.writer.start()
         self.deliverer.start()
 
     def subscribed(self):
@@ -196,9 +205,14 @@ class _Channel:
     def _publish(self, row, media, pose, jpeg):
         """Only pixels and algorithm intrinsics cross the ROS boundary, never audit labels."""
         feed = self.rig.feed
+        # This is the sole producer. Reserve storage before reporting a delivery.
+        if self.archive.full():
+            self.rig.drop(row, media, "archive_overload")
+            return
         now = time.time_ns()
         row.update(arrival_ns=now, latency_s=(now - row["sample_ns"]) * 1e-9,
                    path=f"{self.folder}/{row['seq'] + 1:07d}.jpeg")
+        nav = None
         if self.down:
             # The production shared reader and legacy frame archive use 1-based numbers.
             nav = dict(row, frame=row["seq"] + 1, source_frame=row["frame"], calibration="calibration.yaml")
@@ -210,6 +224,24 @@ class _Channel:
             row["published"] = self.topics.publish(row["stamp_ns"], jpeg)
         if self.stream:
             self.stream.publish(row, jpeg)
+        row["archive_depth"] = self.archive.qsize()
+        self.archive_peak = max(self.archive_peak, row["archive_depth"] + 1)
+        self.archive.put_nowait((row, media, pose, jpeg, nav, time.monotonic_ns()))
+
+    def _archive(self):
+        """Commit independently of camera delivery. Never offer a partial file to media."""
+        while (job := self.archive.get()) is not None:
+            row, media, pose, jpeg, nav, queued = job
+            try:
+                row["archive_wait_s"] = (time.monotonic_ns() - queued) * 1e-9
+                self._store(row, media, pose, jpeg, nav)
+            except Exception as exc:  # noqa: BLE001 - settle this slot and report the failed lane.
+                self._fail(row, media, exc)
+
+    def _store(self, row, media, pose, jpeg, nav):
+        """Publish timing and labels only after the original is available to readers."""
+        feed = self.rig.feed
+        self.archive_wait.append(row["archive_wait_s"] * 1000)
         if (not self.down and media is not None and self.outputs["record"]
                 and feed.cfg.get("rig_retention") == "events"):
             # Repeat stress tests only. The media writer keeps exact JPEGs at capture events.
@@ -219,12 +251,14 @@ class _Channel:
             with (self.rig.rec.path / row["path"]).open("xb") as stream:
                 stream.write(jpeg)
             row.update(saved_ns=time.time_ns(), write_s=(time.monotonic_ns() - start) * 1e-9)
+            self.writes.append(row["write_s"] * 1000)
         if self.down:
             labels = feed.blind if row["occluded"] else feed.renderer
             started = time.monotonic_ns()
             nav["annotations"] = labels.annotations(pose, t=row["t"])
             nav.update(annotation_s=(time.monotonic_ns() - started) * 1e-9,
-                       write_s=row["write_s"], saved_ns=row["saved_ns"])
+                       write_s=row["write_s"], saved_ns=row["saved_ns"],
+                       archive_depth=row["archive_depth"], archive_wait_s=row["archive_wait_s"])
             for key in ("gpu_draw", "gpu_read"):
                 if key + "_ms" in row:
                     nav[key + "_s"] = row[key + "_ms"] * .001
@@ -250,6 +284,8 @@ class _Channel:
             "missing": self.expected - len(self.arrivals), "unsubscribed": self.idle,
             "drops": dict(self.dropped), "out_of_order": self.out_of_order,
             "capacity": self.capacity, "peak": self.peak, "error": self.disabled,
+            "archive_capacity": self.archive.maxsize, "archive_peak": self.archive_peak,
+            "archive_wait_ms": _distribution(self.archive_wait), "write_ms": _distribution(self.writes),
             "effective_hz": float(1000 / intervals.mean()) if intervals.size and intervals.mean() > 0 else None,
             "interval_ms": _distribution(intervals), "latency_ms": _distribution(self.latencies),
             "source_offset_ms": _distribution(self.offsets), "worst": self.worst,
@@ -260,6 +296,9 @@ class _Channel:
         if self.deliverer.is_alive():
             self.jobs.put(None)
         self.deliverer.join()
+        if self.writer.is_alive():
+            self.archive.put(None)
+        self.writer.join()
         if self.stream:
             self.stream.close()
 
@@ -281,8 +320,7 @@ class RigFeed:
         self.drained = threading.Condition()
         self.pending_media = Counter()
         self.channels = {}
-        self.lock = threading.Lock()
-        self.log = (self.rec.path / "exposures.jsonl").open("x", encoding="utf-8", buffering=1)
+        self.log = AsyncLines(self.rec.path / "exposures.jsonl")
         self.owner = ThreadPoolExecutor(1, thread_name_prefix="rig-render")
         self.backend = None
         parents = set(feed.cfg["camera_rig"].get("scene_parents", []))
@@ -292,7 +330,8 @@ class RigFeed:
             routes = {}
             for name, camera in self.rig.cameras.items():
                 channel = self.channels[name] = _Channel(self, camera)
-                route = routes[name] = {"capacity": channel.capacity, "folder": channel.folder}
+                route = routes[name] = {"capacity": channel.capacity, "folder": channel.folder,
+                                        "archive_capacity": channel.archive.maxsize}
                 error = getattr(self.backend, "errors", {}).get(name)
                 if error:
                     if camera["required"]:
@@ -325,7 +364,7 @@ class RigFeed:
         self.backend.warmup()  # Allocate every target before starting the source clock.
         return self.backend.renderer
 
-    def sample(self, frame, source, pose, t, stamp, speed, gyro, drive, *, blind=False, stopped=False):
+    def sample(self, frame, source, pose, t, stamp, speed, gyro, drive, *, arrival=None, blind=False, stopped=False):
         """Group all exposures at this FDM tick without interpolating over lost samples."""
         if self.idle_since is not None:
             return
@@ -357,7 +396,8 @@ class RigFeed:
                 c = channel.camera
                 delay, lost = delivery(c, row["exposure_ns"])
                 row.update(frame=frame, source_s=source, source_ns=now, sample_delta_ns=now - row["exposure_ns"],
-                           t=t, speed=speed, sample_ns=stamp, clock="system", encoding="jpeg",
+                           t=t, speed=speed, sample_ns=stamp, fdm_arrival_ns=stamp if arrival is None else arrival,
+                           clock="system", encoding="jpeg",
                            session_id=self.clock.session_id, rig_hash=self.rig.rig_hash,
                            width=c["width"], height=c["height"], fps=c["fps"], missed=0, lost=lost,
                            rectified=c["output_mode"] == "rectified", occluded=blind,
@@ -434,8 +474,7 @@ class RigFeed:
         """Keep each index row atomic and wait only at the media settlement boundary."""
         try:
             line = json.dumps(dict(row, status=status, **details), separators=(",", ":"), allow_nan=False)
-            with self.lock:
-                self.log.write(line + "\n")
+            self.log.write(line + "\n")
             if media is not None:
                 if status == "ok":
                     media.offer(row, jpeg)
@@ -461,9 +500,16 @@ class RigFeed:
             while self.pending_media:
                 self.drained.wait(timeout=1.)
                 for name in list(self.pending_media):
-                    if not self.channels[name].deliverer.is_alive():
+                    lane = self.channels[name]
+                    if not lane.deliverer.is_alive() or not lane.writer.is_alive():
                         missing = self.pending_media.pop(name)
                         self.fatal(media, RuntimeError(f"{name} 交付线程已退出，缺失 {missing} 帧"))
+        # Settle the admitted prefix before 08. Later non-recorded snapshots are independent.
+        for stream in (self.log, self.rec):
+            try:
+                stream.flush()
+            except (OSError, RuntimeError, ValueError) as exc:
+                self.fatal(media, exc)
 
     def finish_recording(self):
         """Release planned acquisition only after the final, confirmed landing and video stop."""
@@ -481,11 +527,15 @@ class RigFeed:
                 self.owner.submit(self.backend.close).result()
         finally:
             self.owner.shutdown()
-            self.log.close()
+            try:
+                self.log.close()
+            except RuntimeError as exc:
+                self.fatal(self.media, exc)
             disabled = [c["camera_id"] for c in self.feed.cfg["camera_rig"]["resolved"]
                         if c["camera_id"] not in self.channels]
             self.rec.update(rig_capture={
                 "origin_source_ns": self.origin_ns, "disabled": disabled,
                 "idle_since": self.idle_since,
+                "exposure_writer": self.log.stats(),
                 "cameras": {name: ch.summary() for name, ch in self.channels.items()},
             })

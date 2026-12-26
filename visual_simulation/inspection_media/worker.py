@@ -6,6 +6,7 @@ returning the validated execution copy is the final media evidence.
 
 import time
 import traceback
+from collections import deque
 
 import cv2
 
@@ -18,7 +19,7 @@ from ground_station_core.upstream.status_projector import UpstreamStatusProjecto
 from ..recording import write_json
 from .gimbal import FPS
 from .peer import LocalPeer
-from .rig import RigStorage
+from .rig import RigStorage, capture_time
 from .storage import RejectedTransfer, Storage
 
 SOURCE = "visual-isolated-sitl"  # Ground controller in sitl.mission.
@@ -36,6 +37,7 @@ class Delivery:
         self.ticket = self.landing = self.waypoints = None
         self.requested, self.pending = {}, []
         self.saving = None
+        self.ready = deque()  # At most one immutable group per distinct route checkpoint.
         self.errors = []
         self.active = self.started = False
         self.projector = UpstreamStatusProjector(
@@ -91,16 +93,25 @@ class Delivery:
 
     def frame(self, sample):
         """Use the next actual exposure after each received request, never a stale frame."""
-        if isinstance(self.media, RigStorage):
+        rig = isinstance(self.media, RigStorage)
+        if rig:
             jpeg = self.media.frame(sample, self.pending[0] if self.pending else None)
             if jpeg is None:
                 self._collect_photo(wait=False)
                 return
             sample = jpeg[self.media.primary]
+            # The per-camera handoff is ordered, so an assembled later group
+            # proves there can be no more complete groups in the older window.
+            while len(self.pending) > 1 and sample["sample_ns"] >= self.pending[1]["arrival_ns"]:
+                expired = self.pending.pop(0)
+                self.errors.append(f"检查点 {expired['waypoint_index']} 至下次拍摄前无完整同刻曝光")
+            if any(capture_time(jpeg[n]) < self.pending[0]["arrival_ns"] for n in self.media.paired):
+                self._collect_photo(wait=False)
+                return
         else:
             jpeg = self.media.frame(sample)
-        # At most one capture is being verified. Keep 09s ordered on the peer thread.
-        self._collect_photo(wait=bool(self.pending))
+        # A stalled photo fsync must not block subsequent recorder submissions.
+        self._collect_photo(wait=not rig and bool(self.pending))
         if not self.pending:
             return
         request = self.pending[0]
@@ -115,18 +126,27 @@ class Delivery:
         metadata = dict(request, command_id=self.uuid, point_no=point, exposure=identity)
         last = not any(point.is_inspection for point in self.peer.route.waypoints[row:])
         late = last and self.scenario == "late_photo"
-        job = self.media.photos.submit(
-            self.media.photo, metadata, jpeg, defer=late, corrupt=last and self.scenario == "failed_photo")
-        self.saving = job, request, late
+        self.ready.append((request, metadata, jpeg, late, last and self.scenario == "failed_photo"))
+        self._start_photo()
+
+    def _start_photo(self):
+        if self.saving is None and self.ready:
+            request, metadata, payload, late, corrupt = self.ready.popleft()
+            job = self.media.photos.submit(self.media.photo, metadata, payload, defer=late, corrupt=corrupt)
+            self.saving = job, request, late
 
     def _collect_photo(self, *, wait):
         """Publish a photo only after the original inbox and processing checks complete."""
-        if self.saving is None:
-            return
-        job, request, late = self.saving
-        if not wait and not job.done():
-            return
-        self.saving = None
+        while self.saving is not None:
+            job, request, late = self.saving
+            if not wait and not job.done():
+                return
+            self.saving = None
+            self._publish_photo(job, request, late)
+            self._start_photo()
+
+    def _publish_photo(self, job, request, late):
+        """Keep one active inventory transaction and deliver 09s in request order."""
         row = request["waypoint_index"]
         try:
             record = job.result()

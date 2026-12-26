@@ -152,10 +152,10 @@ class Inspection:
             return
         self.last_control = msg.sequence
         if msg.enabled != self.active:
-            self.rec.event("video_control", msg.reason, enabled=msg.enabled, sequence=msg.sequence,
-                           stamp_ns=msg.header.stamp.sec * 10**9 + msg.header.stamp.nanosec)
             self._post("control", msg.enabled)
             self.active = msg.enabled
+            self.rec.event("video_control", msg.reason, enabled=msg.enabled, sequence=msg.sequence,
+                           stamp_ns=msg.header.stamp.sec * 10**9 + msg.header.stamp.nanosec)
 
     def _capture(self, msg):
         if self.closed:
@@ -164,9 +164,11 @@ class Inspection:
             "kind", "waypoint_index", "source_id", "mission_sequence", "photo_no", "sequence")}
         request.update(arrival_ns=time.time_ns(),
                        stamp_ns=msg.header.stamp.sec * 10**9 + msg.header.stamp.nanosec)
-        self.rec.event("gimbal_capture", "机载到点抓拍", **request)
+        # A slow recording journal must not let later camera callbacks overtake
+        # their capture request on the media FIFO.
         self._post("capture", request)
         self.capture_ns = request["arrival_ns"]
+        self.rec.event("gimbal_capture", "机载到点抓拍", **request)
 
     def sample(self, source, pose, stamp, receipt, drive=None):
         """Schedule one exposure per source-clock slot without waiting for the encoder."""

@@ -6,10 +6,12 @@ import json
 import math
 import os
 import queue
+import shutil
 import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections import deque
@@ -29,12 +31,58 @@ class Stack:
         self.ap = Path(ardupilot)
         self.ws = workspace()
         self.config = rec.path / "config"
-        self.logs = rec.path / "logs"
-        self.logs.mkdir()
-        self.fdm = rec.path / "sitl"
-        self.fdm.mkdir()
         self.processes = {}
         self.commands = {}
+        self.runtime = rec.path
+        if rec.manifest["experiment"].get("camera_rig"):
+            # isolation._BOOT mounts a fresh tmpfs here. Keep FCU and diagnostic
+            # writes off the filesystem receiving the three full-rate cameras.
+            check_namespace()
+            self.runtime = Path(tempfile.mkdtemp(prefix="visual-sitl-", dir="/dev/shm"))
+            rec.update(runtime_files={"storage": "private_tmpfs", "archived": False})
+        self.logs = self.runtime / "logs"
+        self.logs.mkdir()
+        self.fdm = self.runtime / "sitl"
+        self.fdm.mkdir()
+
+    def archive(self):
+        """Restore the normal recording layout after all log writers have stopped."""
+        if self.runtime == self.rec.path:
+            return
+        if self.processes:
+            raise RuntimeError("仿真子进程尚未停止，不能归档运行日志")
+        files = size = 0
+        errors = []
+        for source in sorted(self.runtime.rglob("*")):
+            relative = source.relative_to(self.runtime)
+            target = self.rec.path / relative
+            try:
+                if source.is_symlink() or target.is_symlink() or not target.resolve().is_relative_to(self.rec.path):
+                    raise OSError("不支持链接或超出本轮目录的路径")
+                if source.is_dir():
+                    # Startup diagnostics and exception.log may already be here.
+                    target.mkdir(exist_ok=True)
+                    continue
+                if not source.is_file():
+                    raise OSError("不支持的运行文件类型")
+                with source.open("rb") as src:
+                    dst = target.open("xb")
+                    try:
+                        with dst:
+                            shutil.copyfileobj(src, dst, length=1024 * 1024)
+                            length = dst.tell()
+                    except OSError:
+                        # Do not let append_line or replay ingest a truncated file.
+                        target.unlink(missing_ok=True)
+                        raise
+                size += length
+                files += 1
+            except OSError as exc:
+                errors.append(f"{relative}: {exc}")
+        self.rec.update(runtime_files={"storage": "private_tmpfs", "archived": not errors,
+                                       "files": files, "bytes": size, "errors": errors})
+        if errors:
+            raise RuntimeError(f"隔离仿真日志归档失败 {len(errors)} 项，首项 {errors[0]}")
 
     def spawn(self, name, args, **kwargs):
         """Capture exact command line, process identity and a separate log per component."""
@@ -218,11 +266,12 @@ exec ros2 launch avoidance_bridge avoidance.launch.py coordinate_mode:=identity 
     def check(self):
         for name, process in self.processes.items():
             if process.poll() is not None:
-                raise RuntimeError(f"{name} 已退出，详见 {self.logs / (name + '.log')}")
+                raise RuntimeError(f"{name} 已退出，详见 {self.rec.path / 'logs' / (name + '.log')}")
 
     def stop(self, name):
-        p = self.processes.pop(name)
+        p = self.processes[name]
         if p.poll() is not None:
+            del self.processes[name]
             return
         p.send_signal(signal.SIGINT)
         try:
@@ -231,6 +280,7 @@ exec ros2 launch avoidance_bridge avoidance.launch.py coordinate_mode:=identity 
             p.kill()
             p.wait()
             self.rec.event("cleanup", f"已结束未退出的仿真子进程 {name}")
+        del self.processes[name]
 
     def close(self):
         # Stop SITL while the JSON pump still supplies its clock.

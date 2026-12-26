@@ -1,0 +1,96 @@
+"""Keep multi-camera audit writes off the FDM path and reject incomplete records."""
+
+import json
+import threading
+from concurrent.futures import ThreadPoolExecutor
+
+import pytest
+
+from visual_simulation.experiment import load_experiment
+from visual_simulation.recording import AsyncLines, Recorder, iter_streams
+from visual_simulation.scene import load_scene
+
+
+def _recorder(path):
+    config = load_experiment({"camera_rig": "04", "video": {"backend": "egl"}})
+    return Recorder(path, load_scene("broken"), {}, {}, config, 42, "sitl")
+
+
+def _block_disk(monkeypatch, writer):
+    entered, release = threading.Event(), threading.Event()
+    original = writer._file.write
+
+    def write(data):
+        entered.set()
+        assert release.wait(5)
+        return original(data)
+
+    monkeypatch.setattr(writer._file, "write", write)
+    return entered, release
+
+
+def test_paused_disk_keeps_producers_independent_and_flush_preserves_fifo(tmp_path, monkeypatch):
+    rec = _recorder(tmp_path)
+    entered, release = _block_disk(monkeypatch, rec._stream)
+    stamp = rec.started_ns + 7
+    pose = [1, 2, 3]
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        try:
+            rec.append("truth", 0.2, stamp_ns=stamp, pose=pose)
+            assert entered.wait(2)
+            pose.clear()
+            worker.submit(rec.event, "landing", "准备降落", t=0.1).result(timeout=2)
+            rec.append("truth", 0.3, stamp_ns=stamp + 1)
+            assert rec._stream.stats()["written"] == 0
+            barrier = worker.submit(rec.flush)
+        finally:
+            release.set()
+        barrier.result(timeout=2)
+    assert list(iter_streams(tmp_path, {"truth", "events"})) == [
+        {"stream": "truth", "t": 0.2, "stamp_ns": stamp, "pose": [1, 2, 3]},
+        {"stream": "events", "t": 0.1, "stage": "landing", "detail": "准备降落"},
+        {"stream": "truth", "t": 0.3, "stamp_ns": stamp + 1},
+    ]
+    rec.event("landed", "结束")
+    rec.close("complete")
+    stats = rec.manifest["timeline_writer"]
+    assert stats["accepted"] == stats["written"] == 4
+    assert stats["peak_rows"] == 3 and stats["rejected"] == 0 and stats["error"] is None
+    assert stats["written_bytes"] == (tmp_path / "timeline.jsonl").stat().st_size
+
+
+def test_capacity_includes_inflight_utf8_and_drains_admitted_prefix(tmp_path, monkeypatch):
+    path = tmp_path / "audit.jsonl"
+    writer = AsyncLines(path, capacity=6)
+    entered, release = _block_disk(monkeypatch, writer)
+    try:
+        writer.write("北\n")
+        assert entered.wait(2)
+        writer.write("1\n")
+        with pytest.raises(RuntimeError, match="超过 6 字节"):
+            writer.write("2\n")
+    finally:
+        release.set()
+    with pytest.raises(RuntimeError, match="超过 6 字节"):
+        writer.close()
+    assert path.read_text() == "北\n1\n"
+    stats = writer.stats()
+    assert stats["peak_bytes"] == stats["written_bytes"] == 6
+    assert stats["rejected"] == 1 and stats["written"] == 2
+
+
+def test_disk_failure_does_not_interrupt_cleanup_or_publish_success(tmp_path, monkeypatch):
+    rec = _recorder(tmp_path)
+    monkeypatch.setattr(rec._stream._file, "write", lambda data: len(data) - 1)
+    rec.event("video_control", "录制")
+    with pytest.raises(RuntimeError, match="写入不完整"):
+        rec.flush()
+    assert rec.timeline_error
+    rec.event("cleanup", "回收仿真进程")
+    with pytest.raises(RuntimeError, match="写入不完整"):
+        rec.close("complete")
+    manifest = json.loads((tmp_path / "manifest.json").read_text())
+    assert manifest["status"] == "failed"
+    assert manifest["error"] == manifest["timeline_writer"]["error"] == rec.timeline_error
+    assert manifest["timeline_writer"]["written"] == 0
+    assert manifest["timeline_writer"]["rejected"] == 1

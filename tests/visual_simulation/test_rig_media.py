@@ -7,7 +7,9 @@ import os
 import queue
 import subprocess
 import sys
+from collections import deque
 from pathlib import Path
+from types import SimpleNamespace
 
 import cv2
 import numpy as np
@@ -19,8 +21,9 @@ from visual_simulation.inspection_media import Inspection, rig_video
 from visual_simulation.inspection_media.__main__ import _wire
 from visual_simulation.inspection_media.gimbal import PlateReader, _plate
 from visual_simulation.inspection_media.handoff import Handoff, check_sync
+from visual_simulation.inspection_media.rig import RigStorage
 from visual_simulation.inspection_media.rig_review import receipts, tracks
-from visual_simulation.inspection_media.worker import SOURCE, run
+from visual_simulation.inspection_media.worker import SOURCE, Delivery, run
 from visual_simulation.recording import ROOT
 from visual_simulation.scene import load_scene
 from visual_simulation.sitl.isolation import check_namespace, local_env
@@ -98,6 +101,48 @@ def test_only_mandatory_capture_clocks_need_a_common_exposure():
         check_sync(active)
 
 
+def test_capture_backlog_preserves_later_groups_and_never_borrows_a_different_stop():
+    """Simulate a slow lane, a stalled photo transaction and two outstanding requests."""
+    submitted, recorded = [], []
+
+    def submit(_photo, metadata, group, **_options):
+        submitted.append((metadata["waypoint_index"], group["L"]["frame"]))
+        return SimpleNamespace(done=lambda: False)
+
+    def delivery():
+        rig = object.__new__(RigStorage)
+        rig.tracks = {n: SimpleNamespace(submit=recorded.append) for n in ("L", "R", "down")}
+        rig.primary, rig.snapshot, rig.paired, rig.pending = "L", {"L", "R"}, set(rig.tracks), {}
+        rig.photos, rig.photo = SimpleNamespace(submit=submit), None
+        sink = object.__new__(Delivery)
+        sink.media, sink.scenario, sink.uuid = rig, "normal", "test"
+        sink.peer = SimpleNamespace(route=SimpleNamespace(point_indexes=[1, 2], waypoints=[]))
+        sink.pending = [{"waypoint_index": 1, "arrival_ns": 9}, {"waypoint_index": 2, "arrival_ns": 19}]
+        sink.ready, sink.saving, sink.errors = deque(), None, []
+        sink._publish_photo = lambda *_: None
+        return sink
+
+    def frame(sink, name, stamp, fdm=None):
+        sink.frame({"camera_id": name, "frame": stamp, "sample_ns": stamp, "exposure_ns": stamp,
+                    "fdm_arrival_ns": stamp if fdm is None else fdm, "posted_ns": 1000})
+
+    sink = delivery()
+    for name in ("L", "R", "down"):
+        frame(sink, name, 9, fdm=8)  # Clock fit leads actual reception before the trigger.
+    assert not submitted
+    for name in ("L", "R", "down"):
+        frame(sink, name, 10)
+        frame(sink, name, 20)
+    assert submitted == [(1, 10)] and len(sink.ready) == 1 and not sink.errors
+    sink._collect_photo(wait=True)
+    assert submitted == [(1, 10), (2, 20)] and len(recorded) == 9
+    sink = delivery()
+    submitted.clear()
+    for name in ("L", "R", "down"):
+        frame(sink, name, 20)
+    assert submitted == [(2, 20)] and "检查点 1" in sink.errors[0]
+
+
 def test_cpu_h264_keeps_missing_exposure_gap(tmp_path, monkeypatch):
     """Exercise the actual software fallback and the timestamps of an incomplete MP4."""
     movie = rig_video._movie
@@ -168,7 +213,7 @@ def _exercise(record, *, stress=False):
                 images[name, row["seq"]] = jpeg
             else:
                 path.write_bytes(jpeg)
-            row.update(session_id=clock.session_id, rig_hash=rig["rig_hash"], frame=i, t=i/60,
+            row.update(session_id=clock.session_id, rig_hash=rig["rig_hash"], frame=i, t=i/60, fdm_arrival_ns=i,
                        sample_ns=i, stamp_ns=i, source_s=i/60, arrival_ns=i + 10, source_ns=row["exposure_ns"],
                        sample_delta_ns=0, sha256=hashlib.sha256(jpeg).hexdigest(), path=str(path.relative_to(record)),
                        width=cam["width"], height=cam["height"], T_world_camera=np.eye(4).tolist())
@@ -194,7 +239,9 @@ def _exercise(record, *, stress=False):
         media.cameras, media.handoff, media.retention = active, sink, "events" if stress else "full"
         for command in (("begin", (directory, mode)), ("bind", ticket), ("running", ticket), ("control", True)):
             events.put(command)
-        for row in frames:
+        # In the stress run one complete camera arrives after both capture commands.
+        ordered = sorted(frames, key=lambda r: r["camera_id"] == "gimbal_right") if stress else frames
+        for row in ordered:
             name = row["camera_id"]
             if row["frame"] in (1, 3) and name == "down":
                 j = (row["frame"] + 1) // 2
@@ -271,6 +318,13 @@ def _exercise(record, *, stress=False):
         sample["pose"] = [0, 0, 0]
     points = receipts(folder, summary, manifest, route, reports, terminal, normal_requests, samples, evidence)
     assert all(p["read_from_pixels"] == {"gimbal_left": True, "gimbal_right": True} for p in points)
+    assert [set(p["pts_ms"].values()) for p in points] == [{33}, {67}]
+    assert [p["request_to_sample_ms"] for p in points] == [1e-6, 1e-6]
+    partial = receipts(folder, dict(summary, terminal="0D"), manifest, route, reports[:1], terminal,
+                       normal_requests, samples, evidence)
+    assert partial[1]["request_to_09_ms"] is None
+    with pytest.raises(ValueError, match="09"):
+        receipts(folder, summary, manifest, route, reports[:1], terminal, normal_requests, samples, evidence)
     assert len(samples) == 5 and [e["images"]["down"]["frame"] for e in shots] == [2, 4]
     assert all(set(e["images"]) == {"down", "gimbal_left", "gimbal_right"} for e in shots)
     assert all(len({image["exposure_ns"] for image in e["images"].values()}) == 1 for e in shots)

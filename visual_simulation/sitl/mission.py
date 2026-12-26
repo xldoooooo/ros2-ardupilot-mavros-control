@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 import traceback
+from contextlib import contextmanager
 
 from ..recording import Recorder, write_json
 from .isolation import DOMAIN, check_namespace, verify_sockets, workspace
@@ -50,8 +51,8 @@ class Mission:
             self.stack.check()
             # A failed camera aborts the task, but cannot suppress the cleanup
             # landing or observation of the onboard LAND response.
-            if self.node.feed.error and not self.cleaning:
-                raise RuntimeError(self.node.feed.error)
+            if not self.cleaning and (error := self.node.feed.error or self.rec.timeline_error):
+                raise RuntimeError(error)
             if self.telemetry and self.telemetry.error:
                 raise self.telemetry.error
             if not self.cleaning:
@@ -64,7 +65,7 @@ class Mission:
         raise TimeoutError(
             f"{label} 超时，{snapshot.status_message} {snapshot.failsafe_reason}，"
             f"模式 {snapshot.autopilot_mode}，连接 {snapshot.connected}，"
-            f"定位 {snapshot.local_position_valid}，服务日志见 {self.stack.logs}"
+            f"定位 {snapshot.local_position_valid}，服务日志见 {self.rec.path / 'logs'}"
         )
 
     def finish(self, ticket, timeout=60):
@@ -365,7 +366,7 @@ class Mission:
         """Record each business outcome separately from the outcome of the flight."""
         from ..inspection_media.rounds import save_round
 
-        summary = self.media.finish(landed=landed, error=error or self.node.feed.error)
+        summary = self.media.finish(landed=landed, error=error or self.node.feed.error or self.rec.timeline_error)
         if self.media.plan:
             save_round(self.rec, self.inspections, summary)
         else:
@@ -443,17 +444,22 @@ class Mission:
         settled = time.monotonic()
         self.wait(lambda: time.monotonic() - settled > 1.0, 3, "终点保持")
         self.finish(self.ctrl.request_land(), 65)
-        self.wait(lambda: self.ctrl.snapshot().on_ground and not self.ctrl.snapshot().armed, 10, "SITL 降落确认")
+        self.wait(self._landed, 10, "SITL 降落确认")
+
+    def _landed(self):
+        """Require both ground and disarm in the same controller observation."""
+        snapshot = self.ctrl.snapshot()
+        return snapshot.on_ground and not snapshot.armed
 
     def close(self):
+        """Observe fault recovery, then freeze the landing evidence before stopping ROS."""
         self.cleaning = True
         if self.disconnected:
             self.ctrl.release_control()
             self.rec.event("lease_lost", "地面端断开，已停止续租，不代发控制命令")
             if self.ctrl.snapshot().armed:
                 try:
-                    self.wait(lambda: not self.ctrl.snapshot().armed and self.ctrl.snapshot().on_ground,
-                              65, "失联保护降落")
+                    self.wait(self._landed, 65, "失联保护降落")
                     self.rec.event("landed", "机载保护已落地")
                 except (RuntimeError, OSError) as exc:
                     self.rec.event("cleanup", str(exc))
@@ -466,13 +472,18 @@ class Mission:
                     5,
                     "退出前保护观察",
                 )
-                if self.ctrl.snapshot().armed:
-                    if self.ctrl.snapshot().autopilot_mode != "LAND":
-                        self.finish(self.ctrl.request_land(), 50)
-                    self.wait(lambda: not self.ctrl.snapshot().armed, 50, "保护降落确认")
+                snapshot = self.ctrl.snapshot()
+                if snapshot.armed and snapshot.autopilot_mode != "LAND":
+                    self.finish(self.ctrl.request_land(), 50)
+            except (RuntimeError, OSError, ValueError) as exc:
+                self.rec.event("cleanup", str(exc))
+            try:
+                # A rejected cleanup command can coincide with an onboard LAND.
+                self.wait(self._landed, 50, "保护降落确认")
                 self.rec.event("landed", "SITL 已确认落地")
             except (RuntimeError, OSError, ValueError) as exc:
                 self.rec.event("cleanup", str(exc))
+        landed = self._landed()
         self.ctrl.stop()
         write_json(
             self.rec.path / "controller.json",
@@ -480,6 +491,7 @@ class Mission:
         )
         if self.telemetry:
             self.telemetry.close()
+        return landed
 
 
 def layout_preflight(scene, options):
@@ -538,7 +550,6 @@ def run(spec):
     # Validate again at the process boundary, including defaults of optional sensors.
     spec["experiment"] = load_experiment(spec["experiment"])
     rec = Recorder(**spec)
-    os.environ.update(ROS_HOME=str(rec.path / "ros"), ROS_LOG_DIR=str(rec.path / "logs"))
     if rec.manifest["experiment"]["fault"] in ("late_result", "delay_raw"):
         os.environ["VISUAL_SIM_RELEASE_DELAY"] = (
             "0.5" if rec.manifest["experiment"]["fault"] == "late_result" else "0.04"
@@ -553,6 +564,18 @@ def run(spec):
 
     stack = obs = executor = spin = mission = None
     status, error = "complete", None
+
+    @contextmanager
+    def cleanup_step():
+        """A failed media or camera shutdown must not skip FCU and log cleanup."""
+        nonlocal status, error
+        try:
+            yield
+        except Exception as exc:  # noqa: BLE001 - preserve the primary cause and continue cleanup.
+            traceback.print_exc()
+            status, error = "failed", error or str(exc)
+            rec.event("cleanup", str(exc))
+
     print(f"本机隔离 SITL · {rec.path}", flush=True)
     try:
         _check_layout(rec)
@@ -560,6 +583,7 @@ def run(spec):
         if station_fd is not None:
             rec.update(driver="v5", reproduce=None)
         stack = Stack(rec, ap)
+        os.environ.update(ROS_HOME=str(rec.path / "ros"), ROS_LOG_DIR=str(stack.logs))
         rclpy.init(args=[], domain_id=DOMAIN, signal_handler_options=rclpy.SignalHandlerOptions.NO)
         if "startup_calls" in rec.manifest["experiment"]["metrics"]:
             from .diagnostics import startup_calls
@@ -587,63 +611,66 @@ def run(spec):
     except Exception as exc:  # noqa: BLE001 - the isolated worker must persist its terminal state.
         status, error = "failed", str(exc)
         rec.event("failed", error)
-        log = rec.path / "logs" / "exception.log"
-        log.parent.mkdir(exist_ok=True)
-        log.write_text(traceback.format_exc(), encoding="utf-8")
-        print(f"实验中止 · {error}  详情见 {log}", file=sys.stderr)
+        log = (stack.logs if stack else rec.path / "logs") / "exception.log"
+        with cleanup_step():
+            log.parent.mkdir(exist_ok=True)
+            log.write_text(traceback.format_exc(), encoding="utf-8")
+        print(f"实验中止 · {error}  详情见 {rec.path / 'logs' / log.name}", file=sys.stderr)
     finally:
-        try:
-            if mission:
-                landed = mission.ctrl.snapshot().on_ground and not mission.ctrl.snapshot().armed
-                try:
-                    mission.close()
-                    if mission.media:
-                        rec.update(flight_status=status)
-                        if not mission.media.closed:
-                            # The controller is stopped. Do not generate idle video
-                            # while the media process verifies the final recording.
-                            if landed and obs.feed.rig and not mission.media.active:
-                                obs.feed.rig.finish_recording()
-                            summary = mission._complete_delivery(landed, error)
-                            if (summary["terminal"] != "08" or summary["error"]) and status != "cancelled":
-                                status, error = "failed", error or summary["error"] or "巡检交付失败"
-                except Exception as exc:  # noqa: BLE001 - preserve the cause and still shut down the stack.
-                    traceback.print_exc()
-                    status, error = "failed", error or str(exc)
-                    rec.event("cleanup", str(exc))
-                finally:
-                    if mission.media:
-                        mission.media.close()
-            # The odometry child must acknowledge the tail of the stream
-            # even after the last FDM packet. Always reap it on errors.
-            try:
-                if stack:
-                    for name in reversed(list(stack.processes)):
-                        if name != "odin":
-                            stack.stop(name)
-                if obs and obs.feed.threads:
-                    obs.feed.close()
-            finally:
-                if obs and obs.feed.odom:
-                    obs.feed.odom.channel.close()
-                if stack:
-                    stack.close()
-            if executor:
+        if mission:
+            landed = False
+            with cleanup_step():
+                landed = mission.close()
+            if mission.media:
+                with cleanup_step():
+                    rec.update(flight_status=status)
+                if not mission.media.closed:
+                    if landed and obs.feed.rig and not mission.media.active:
+                        with cleanup_step():
+                            obs.feed.rig.finish_recording()
+                    with cleanup_step():
+                        summary = mission._complete_delivery(landed, error)
+                        if (summary["terminal"] != "08" or summary["error"]) and status != "cancelled":
+                            status, error = "failed", error or summary["error"] or "巡检交付失败"
+                with cleanup_step():
+                    mission.media.close()
+        # The odometry child must acknowledge the tail after the final FDM packet.
+        if stack:
+            for name in reversed(list(stack.processes)):
+                if name != "odin":
+                    with cleanup_step():
+                        stack.stop(name)
+        if obs and obs.feed.threads:
+            with cleanup_step():
+                obs.feed.close()
+        if obs and obs.feed.rig and obs.feed.error:
+            status, error = "failed", error or obs.feed.error
+        if obs and obs.feed.odom:
+            with cleanup_step():
+                obs.feed.odom.channel.close()
+        if stack:
+            with cleanup_step():
+                stack.close()
+        if executor:
+            with cleanup_step():
                 executor.shutdown()
-            if spin:
+        if spin:
+            with cleanup_step():
                 spin.join()
-            if obs:
+        if obs:
+            with cleanup_step():
                 obs.destroy_node()
-            if rclpy.ok():
+        if rclpy.ok():
+            with cleanup_step():
                 rclpy.shutdown()
+        if stack:
+            with cleanup_step():
+                stack.archive()
+        with cleanup_step():
             if obs and (rec.manifest["experiment"]["strategy"].startswith("line")
                         or (station_fd is not None and (rec.path / "logs/line-input.jsonl").is_file())):
                 from ..line.collect import append_line
                 append_line(rec, obs.feed.frames)
-        except Exception as exc:  # noqa: BLE001 - preserve both the primary and cleanup errors.
-            traceback.print_exc()
-            status, error = "failed", error or str(exc)
-            rec.event("cleanup", str(exc))
         rec.close(status, error=error)
     return {"complete": 0, "failed": 1, "cancelled": 130}[status]
 

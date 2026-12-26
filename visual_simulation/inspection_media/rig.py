@@ -13,6 +13,11 @@ from .rig_video import Track, original
 from .storage import RejectedTransfer
 
 
+def capture_time(row):
+    """A fitted SITL sample clock can lead the actual receipt of its source tick."""
+    return min(row["sample_ns"], row.get("fdm_arrival_ns", row.get("queued_ns", row["sample_ns"])))
+
+
 class RigStorage:
     """Keep legacy 09/08 messages single-valued and retain a separate per-camera ledger."""
 
@@ -76,7 +81,7 @@ class RigStorage:
                 raise
             self._optional(name, exc)
             return None
-        if (not request or row["sample_ns"] < request["arrival_ns"]
+        if (not request or capture_time(row) < request["arrival_ns"]
                 or name not in self.paired | self.snapshot):
             return None
         group = self.pending.setdefault(exposure, {})
@@ -85,7 +90,11 @@ class RigStorage:
             del self.pending[min(self.pending)]
         if not self.paired.issubset(group):
             return None
-        self.pending.clear()
+        # A slow archive can deliver one lane several requests late. Preserve
+        # partial groups for newer requests that faster cameras already posted.
+        self.pending = {ns: partial for ns, partial in self.pending.items() if ns > exposure}
+        if any(capture_time(group[n]) < request["arrival_ns"] for n in self.paired):
+            return None
         return group
 
     def photo(self, metadata, group, *, defer=False, corrupt=False):
@@ -101,7 +110,8 @@ class RigStorage:
             track = self.tracks[name]
             row = dict(group[name])
             try:
-                if (row["rig_hash"] != self.rig_hash or any(row[key] != reference[key] for key in
+                if (capture_time(row) < metadata["arrival_ns"] or row["rig_hash"] != self.rig_hash
+                        or any(row[key] != reference[key] for key in
                         ("exposure_ns", "session_id", "sample_ns", "frame"))):
                     raise ValueError(f"{name} 非同刻曝光或装配不符")
                 data = original(self.record, row, capture=True)
