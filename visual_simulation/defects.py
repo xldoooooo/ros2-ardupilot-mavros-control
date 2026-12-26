@@ -5,6 +5,7 @@ The parser can be used on a machine without OpenCV or a graphics context.
 """
 
 import math
+from itertools import pairwise
 
 import numpy as np
 
@@ -14,6 +15,8 @@ KINDS = ("dust", "wear", "occlusion")
 # Keep the ribbon in independently uploadable textures, including 40 m runs.
 TEXELS_PER_M = 1600
 TILE_PX = 8192
+# The reference route carries a 108 mm light cut and a 1.08 m heavy cut.
+PRESET_SPAN_M = 3.6
 
 
 def validate_defects(obj):
@@ -44,11 +47,27 @@ def validate_defects(obj):
             raise ValueError(f"{name}.seed 需要非负整数")
 
 
-def preset(target, heavy, seed=42, kinds=KINDS):
+def tape_length(line, scene=None):
+    """Resolve a directed segment, including its bends, in the editor's current scene."""
+    from .scene import line_paths
+
+    if "segment" in line and not scene:
+        return abs(line["end"] - line["start"])
+    path = line_paths(dict(scene or {}, lines=[line]))[0]
+    return float(np.linalg.norm(np.diff(path, axis=0), axis=1).sum())
+
+
+def preset(target, heavy, seed=42, kinds=KINDS, *, length_m=None):
     """Localized damage leaves clear tape for acquisition and recovery on the same leg."""
     if target == "line":
         opaque = [.4, 0., .7, 1.] if heavy else [.5, 0., .53, .7]
         extent = [.35, 0., .75, 1.]
+        # Preserve the physical size and position relative to the test exposure
+        # on 30–40 m aisles. Authored UVs are never rescaled on load.
+        if length_m and length_m > PRESET_SPAN_M:
+            for rect in (opaque, extent):
+                for i in (0, 2):
+                    rect[i] = round(.55 + (rect[i] - .55) * PRESET_SPAN_M / length_m, 9)
     else:
         opaque = [.43, 0., .98, 1.] if heavy else [.29, .31, .36, .38]
         extent = [0., 0., 1., 1.]
@@ -146,7 +165,7 @@ def _spans(path, width):
     u = np.r_[0., np.cumsum(length)] / length.sum()
     left, right = offset_path(path, width / 2), offset_path(path, -width / 2)
     members = {}
-    for i, (a, b) in enumerate(zip(path, path[1:])):
+    for i, (a, b) in enumerate(pairwise(path)):
         key = (tuple(a), tuple(b))
         if key[::-1] in members:
             members[key[::-1]][1].append((u[i+1], u[i]))
@@ -176,9 +195,9 @@ def tape_patches(line, path, width, substrate):
             for a, b in intervals:
                 start, stop = a + (b - a) * np.array([j, j+1]) / count
                 fraction += abs(stop - start)
-                for region in _regions(line, start, stop):
-                    if region not in regions:
-                        regions.append(region)
+                for item, rect in _regions(line, start, stop):
+                    if len(intervals) == 1 or not any(item is other and rect == r for other, r in regions):
+                        regions.append((item, rect))
             base = None
             if any(item["kind"] == "wear" for item, _ in regions):
                 base = substrate(points, cols, rows)

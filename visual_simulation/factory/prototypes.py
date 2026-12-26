@@ -10,7 +10,7 @@ from pathlib import Path
 import numpy as np
 
 from . import fixed_boxes, glb_header, signature
-from .rig import Rig, SURFACES
+from .rig import SURFACES, Rig
 
 CROWNS = 8  # The archived two-metre growth templates each contain eight plants.
 BAYS = 16  # Structural drawings in the original 32 m GLBs use two-metre bays.
@@ -26,12 +26,20 @@ def _subset(v, f, mask):
     return v[used], dense.astype("<u4").reshape(-1, 3)
 
 
-def _repeat_bays(v, f, bays):
+def _repeat_bays(v, f, bays, mesh_version):
     """Retain single long tray members and repeat clips, lamps and hoses per bay."""
     if bays == BAYS:
         return v, f
     x = v[f, 0]
-    long = np.ptp(x, axis=1) > 2.001
+    width = np.ptp(x, axis=1)
+    long = width > 2.001
+    if mesh_version >= 2:
+        # Blender cuts continuous longitudinal faces for UV tiling, independently
+        # of the bay pitch. Include each such strip and both end caps just once.
+        ends = (np.abs(x) >= BAYS - 1e-5).any(axis=1)
+        long |= ends
+        for span in np.unique(width[ends & (width > 1e-5)]):
+            long |= np.isclose(width, span, rtol=0, atol=1e-5)
     local = np.clip(((x.mean(axis=1) + BAYS) * .5).astype(int), 0, BAYS - 1)
     points, faces = [], []
     offset = 0
@@ -47,6 +55,31 @@ def _repeat_bays(v, f, bays):
         faces.append(ix + offset)
         offset += len(block)
     return np.vstack(points), np.vstack(faces)
+
+
+def _repeat_tiers(v, f, kind, tier):
+    """Keep the frame, feet and end caps. Install one fan or gusset set per tier."""
+    lip, pitch, levels = tier
+    if tier == (.235, .5, 6):
+        return v, f
+    # Local datums in grow.blower and grow.post. The source is 3.20 m high.
+    source = v[:, 2] + 1.6
+    top = lip + levels * pitch - .035
+    z = source[f]
+    low = .15 if kind == "blower" else .08
+    middle = z.mean(axis=1)
+    stations = (np.ptp(z, axis=1) < .50) & (middle > low) & (middle < low + 3)
+    frame, faces = _subset(v, f, ~stations)
+    frame[:, 2] = np.interp(frame[:, 2] + 1.6, [0, .12, 3.15, 3.20], [0, .12, top - .05, top])
+    template, ix = _subset(v, f, stations & (middle < low + .5))
+    template[:, 2] += 1.6 + lip - .235
+    points, triangles = [frame], [faces]
+    for i in range(levels):
+        block = template.copy()
+        block[:, 2] += i * pitch
+        points.append(block)
+        triangles.append(ix + len(frame) + i * len(block))
+    return np.vstack(points), np.vstack(triangles)
 
 
 def _partial_bed(v, f, organs, count):
@@ -97,7 +130,7 @@ class _Writer:
         self.doc["images"][0]["bufferView"] = self._view(rig.atlas)
 
     def _view(self, data):
-        info = dict(buffer=0, byteOffset=len(self.bin), byteLength=len(data))
+        info = {"buffer": 0, "byteOffset": len(self.bin), "byteLength": len(data)}
         self.bin.extend(data)
         self.bin.extend(b"\x00" * (-len(self.bin) % 4))
         self.doc["bufferViews"].append(info)
@@ -105,9 +138,9 @@ class _Writer:
 
     def _array(self, values, position=False):
         n = values.shape[1] if values.ndim == 2 else 1
-        item = dict(bufferView=self._view(values.tobytes()), count=len(values),
-                    componentType=5126 if values.dtype.kind == "f" else 5125,
-                    type="SCALAR" if n == 1 else f"VEC{n}")
+        item = {"bufferView": self._view(values.tobytes()), "count": len(values),
+                    "componentType": 5126 if values.dtype.kind == "f" else 5125,
+                    "type": "SCALAR" if n == 1 else f"VEC{n}"}
         if position:
             item.update(min=values.min(axis=0).tolist(), max=values.max(axis=0).tolist())
         self.doc["accessors"].append(item)
@@ -115,19 +148,19 @@ class _Writer:
 
     def mesh(self, name, v, f, organs):
         """Keep distinct material primitives, indexing UV1 by the local joint number."""
-        mesh = dict(name=name, primitives=[])
+        mesh = {"name": name, "primitives": []}
         if organs:
             mesh["extras"] = {"organs": json.dumps(organs, separators=(",", ":"), allow_nan=False)}
         slots = v[f[:, 0], 13].astype(int)
         for slot in np.unique(slots):
             block, ix = _subset(v, f, slots == slot)
-            attrs = dict(POSITION=self._array(_gltf(block[:, :3]), True),
-                         NORMAL=self._array(_gltf(block[:, 3:6])),
-                         TEXCOORD_0=self._array(block[:, 6:8]))
+            attrs = {"POSITION": self._array(_gltf(block[:, :3]), True),
+                         "NORMAL": self._array(_gltf(block[:, 3:6])),
+                         "TEXCOORD_0": self._array(block[:, 6:8])}
             if organs:
                 attrs["TEXCOORD_1"] = self._array(block[:, 8:10])
-            mesh["primitives"].append(dict(attributes=attrs, indices=self._array(ix.ravel()),
-                                           material=self.material[slot]))
+            mesh["primitives"].append({"attributes": attrs, "indices": self._array(ix.ravel()),
+                                           "material": self.material[slot]})
         self.doc["meshes"].append(mesh)
         return len(self.doc["meshes"]) - 1
 
@@ -151,6 +184,8 @@ def build_hall(world, source, output):
     rig = Rig(source)
     glb = _Writer(source, rig)
     layout = world["layout"]
+    version = world["crop"]["mesh_version"]
+    tiers = {r["id"]: (r["first_lip_m"], r["pitch_m"], r["levels"]) for r in layout["racks"]}
     source_world = load_scene("strawberry_" + layout["farm"])["world"]
     parts = {p.name: p.mesh for p in rig.parts}
     patches = {}
@@ -173,7 +208,8 @@ def build_hall(world, source, output):
     for box in fixed_boxes(world):
         idx = template(box)
         species = box.get("species")
-        key = idx, tuple(box["size"]), box.get("bays"), box.get("plants"), species
+        tier = tiers.get(box.get("rack_id")) if box["kind"] in ("blower", "post") else None
+        key = idx, tuple(box["size"]), box.get("bays"), box.get("plants"), species, tier
         if key not in cache:
             v, ix = rig.meshes[idx]
             v, f = v.copy(), ix.reshape(-1, 3)
@@ -186,11 +222,13 @@ def build_hall(world, source, output):
 
                 v, f, organs = nursery(box, layout["seed"])
             elif box["kind"] in ("trough", "light"):
-                v, f = _repeat_bays(v, f, box["bays"])
+                v, f = _repeat_bays(v, f, box["bays"], version)
+            elif version >= 2 and tier is not None:
+                v, f = _repeat_tiers(v, f, box["kind"], tier)
             if not layout["lights"]:
                 v[v[:, 13] == 2, 13] = 0
             organs = _fit(v, organs, box["size"])
             cache[key] = glb.mesh(box["id"], v, f, organs)
         point = np.subtract(box["center"], world["origin"])
-        glb.doc["nodes"].append(dict(name=box["id"], mesh=cache[key], translation=_gltf(point).tolist()))
+        glb.doc["nodes"].append({"name": box["id"], "mesh": cache[key], "translation": _gltf(point).tolist()})
     glb.write(world, output)

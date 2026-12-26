@@ -99,8 +99,10 @@ def _layers(ground, directory):
         yield f"bracket-{n}", texture, faces, 0
 
 
-def export(farm, output, *, detail=False, sample=False, layout=None):
+def export(farm, output, *, detail=False, sample=False, layout=None, mesh_version=None):
     """Write shared prototypes once and preserve all per-instance organ offsets."""
+    if mesh_version is not None and layout is None:
+        raise ValueError("--mesh-version 仅用于多廊归档数据")
     if layout is not None:
         from ..layout import load_layout
 
@@ -114,7 +116,12 @@ def export(farm, output, *, detail=False, sample=False, layout=None):
         if directory.exists() and any(directory.iterdir()):
             raise FileExistsError(f"请给新布局使用独立空目录 {directory}")
     farm = farm or "fuyang"
-    ground = Ground(layout if layout is not None else f"strawberry_{farm}")
+    source = layout if layout is not None else f"strawberry_{farm}"
+    if mesh_version is not None:
+        from ..layout import layout_scene
+
+        source = layout_scene(layout, mesh_version=mesh_version)
+    ground = Ground(source)
     world = ground.scene["world"]
     crop = world["crop"]
     hall = Rig(checked_asset(world, "hall"), world["origin"])
@@ -171,14 +178,21 @@ def _layout_index(directory, hall, world, parts):
         table[i] = (ORGAN_KINDS.index(kind), root, tip, normal, area)
     (directory / "organs.bin").write_bytes(table.tobytes())
     boxes = {box["id"]: box for box in world["boxes"]}
+    tiers = {r["id"]: r for r in layout["racks"]}
+    version = world["crop"]["mesh_version"]
     for part in parts:
         if box := boxes.get(part["name"]):
             for key in ("rack_id", "aisle_id", "level", "normal_y", "species", "plants"):
                 if key in box:
                     part[key] = box[key]
+            if version >= 2 and "rack_id" in box:
+                rack = tiers[box["rack_id"]]
+                for key in ("first_lip_m", "pitch_m", "levels"):
+                    part[key] = rack[key]
             if part.get("species", "strawberry") != "strawberry":
                 part["foliage"] = True  # Non-fruiting crops have no berry material pass.
-    return dict(farm=layout["farm"], layout_id=layout["layout_id"], revision=layout["revision"],
+    metadata = {"mesh_version": version} if version >= 2 else {}
+    return dict(farm=layout["farm"], layout_id=layout["layout_id"], revision=layout["revision"], **metadata,
                 generator_version=layout["generator_version"], **layout_digests(layout),
                 hall_hash=signature(world, "hall"), organ_hash=hashlib.sha256(table).hexdigest(),
                 organ_stride=ORGAN_DTYPE.itemsize, organ_kinds=ORGAN_KINDS)
@@ -269,6 +283,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--farm", choices=("fuyang", "jiande"), help="默认富阳，自定义布局时按文件选择")
     parser.add_argument("--layout", type=Path, help="导出一份独立的定版多廊布局")
+    parser.add_argument("--mesh-version", type=int, help="按归档指定原生几何版本，省略时用最新版")
     scope = parser.add_mutually_exclusive_group()
     scope.add_argument("--detail", action="store_true", help="另生成展示档三档植株、精细机体与真实灯具")
     scope.add_argument("--sample", action="store_true", help="仅生成富阳 x=4~10m 展示样板")
@@ -276,7 +291,7 @@ if __name__ == "__main__":
     parser.add_argument("--output", required=True, type=Path, help="资产根目录，下级目录按场地命名")
     args = vars(parser.parse_args())
     if args.pop("airframes"):
-        if args["farm"] == "jiande" or args["layout"] is not None:
+        if args["farm"] == "jiande" or args["layout"] is not None or args["mesh_version"] is not None:
             parser.error("独立机体仅用于富阳样板")
         print(export_airframes(args["output"]))
     else:

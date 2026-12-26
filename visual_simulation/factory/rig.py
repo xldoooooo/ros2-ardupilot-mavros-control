@@ -132,9 +132,10 @@ class Rig:
 class Motion:
     """Advance by FDM input, never by render interval. Cache sparse states for seeking."""
 
-    def __init__(self, world, rig):
+    def __init__(self, world, rig, *, camera_rig=None):
         from .dynamics import Dynamics
 
+        self.camera_rig = camera_rig
         self.plants = Dynamics(world, rig.organs, rig.parts)
         self.buffer = np.zeros(((len(rig.organs) + LUT_WIDTH - 1) // LUT_WIDTH * LUT_WIDTH, 4), "f4")
         self._ids = np.empty(len(rig.organs), np.int32)
@@ -143,7 +144,7 @@ class Motion:
         self._packed = False
         self.clock = 0.0
         self.rows = None
-        self.cache = {0: (self.plants.checkpoint(), self.clock)}
+        self.cache = {0: (self.plants.checkpoint(), self.clock, self._camera_state())}
         self._stride, self._bytes = 300, 0
         self.index = 0
 
@@ -160,10 +161,21 @@ class Motion:
         self.clock = row.get("source_s", row["t"])
         if not row.get("valid", True) or row.get("pose") is None:
             self.plants.reset()
+            if self.camera_rig:
+                self.camera_rig.reset()
             return
+        if self.camera_rig:
+            previous = self.plants.t
+            if previous is not None and not 0 <= self.clock - previous <= self.plants.params.reset_gap_s:
+                self.camera_rig.reset()
+            self.camera_rig.poses(row["pose"], self.clock, row.get("commands"), row.get("parents"),
+                                  allow_missing=True)
         self.plants.advance(
             self.clock, row["pose"], rpm=row.get("rpm"), outputs=row.get("outputs"), armed=row.get("armed")
         )
+
+    def _camera_state(self):
+        return self.camera_rig.checkpoint() if self.camera_rig else None
 
     def seek(self, rows, t):
         """Replay recorded source samples even when the display skipped frames."""
@@ -176,8 +188,10 @@ class Motion:
             return
         start = max(i for i in self.cache if i <= end)
         if self.index > end or self.index < start:
-            state, self.clock = self.cache[start]
+            state, self.clock, camera = self.cache[start]
             self.plants.restore(state)
+            if self.camera_rig:
+                self.camera_rig.restore(camera)
             self._packed = False
             self.index = start
         while self.index < end:
@@ -185,7 +199,7 @@ class Motion:
             self.index += 1
             if self.index % self._stride == 0 and self.index not in self.cache:
                 snapshot = self.plants.checkpoint()
-                self.cache[self.index] = snapshot, self.clock
+                self.cache[self.index] = snapshot, self.clock, self._camera_state()
                 self._bytes += self._size(snapshot)
                 # Keep coverage of the whole mission. Only checkpoint spacing
                 # changes, every seek still integrates every intervening row.

@@ -55,12 +55,22 @@ def tag_texture(tag):
 
 def geometry_signature(scene):
     """Identify baked features by actual geometry, independent of asset location."""
+    def physical_mark(mark):
+        # Empty editor fields and disabled patches leave baked pixels unchanged.
+        result = dict(mark)
+        defects = [d for d in result.pop("defects", []) if d.get("strength", 1) > 0]
+        if defects:
+            result["defects"] = defects
+        return result
+
     tags = []
     for tag in scene.get("tags", []):
-        physical = {k: v for k, v in tag.items() if k not in ("texture_id", "texture_family")}
+        physical = physical_mark(tag)
+        physical.pop("texture_id", None)
+        physical.pop("texture_family", None)
         physical["texture"] = Path(tag_texture(tag) or "").name
         tags.append(physical)
-    lines = _line_specs(scene)
+    lines = [physical_mark(line) for line in _line_specs(scene)]
     # Sub-nanometre interpolation differences across NumPy builds are not edits.
     geometry = [tags, lines, [path.round(9).tolist() for path in line_paths(scene)]]
     return hashlib.sha256(json.dumps(geometry, sort_keys=True).encode()).hexdigest()
@@ -88,7 +98,8 @@ def load_scene(name_or_path="standard") -> dict:
         # beds for the shared rows or silently keep a route from an old revision.
         if scene.get("version") != 1:
             raise ValueError(f"不支持的场景版本 {scene.get('version')}")
-        rebuilt = layout_scene(scene_layout(scene))
+        # Preserve the archived mesh revision when replaying an expanded scene.
+        rebuilt = layout_scene(scene_layout(scene), mesh_version=scene["world"]["crop"].get("mesh_version"))
         for key in ("body", "boxes", "crop", "origin"):
             if scene["world"].get(key) != rebuilt["world"].get(key):
                 raise ValueError(f"world.{key} 与布局不符，请编辑布局后重新生成物理场景")

@@ -70,6 +70,8 @@ def build(source, target, blender):
     """Stage and validate the generated assets before replacing a scene's files."""
     scene = load_scene(source)
     world = scene["world"]
+    if world.get("layout"):
+        raise ValueError("多廊布局直接生成原生缓存，请用 visual_simulation.ue.export --layout 导出")
     if world.get("model") != "factory":
         raise ValueError("仅支持以 factory 为模板的场景")
     if target:

@@ -8,9 +8,12 @@ This measures metres on the facade, not individual leaves or biomass.
 from __future__ import annotations
 
 from collections import Counter
+from itertools import pairwise
 
+import cv2
 import numpy as np
 
+from .camera import LENS_STRIDE, _inverse_lens
 from .geometry import boxes_at
 from .inspection_plan import PLATE_SIZE, SIDE_CAMERAS
 
@@ -53,6 +56,57 @@ def _clip(projection, eyes, cell, width, height):
     return lo, hi
 
 
+class _Aperture:
+    """The actual sensor outline in overscanned pinhole coordinates, including raw lenses."""
+
+    def __init__(self, camera):
+        self.k = np.array(camera["K"], dtype=float)
+        w, h = self.size = camera["width"], camera["height"]
+        d = np.asarray(camera["D"], float)
+        self.outline = None
+        if d.any():
+            # Match the inverse distortion mesh used by the native lens. A
+            # distorted image of a straight line can cross an edge more than once.
+            corners = np.array([[0, 0], [w, 0], [w, h], [0, h], [0, 0]])
+            border = np.vstack([np.linspace(a, b, int(np.ceil(abs(b - a).max() / LENS_STRIDE)), endpoint=False)
+                                for a, b in pairwise(corners)])
+            rectified = _inverse_lens(border, self.k, d)
+            if not np.isfinite(rectified).all():
+                raise ValueError(f'{camera["camera_id"]} 镜头畸变在图像边缘不可逆')
+            minimum = rectified.min(axis=0)
+            self.k[:2, 2] -= minimum
+            self.outline = np.float32(rectified - minimum)
+            self.size = self.outline.max(axis=0)
+
+    def sections(self, projection, eye, cell, lo, hi):
+        """Split at all boundary intersections, then test each remaining interval separately."""
+        if self.outline is None:
+            return [(float(lo), float(hi))]
+        q = projection @ ([0, cell["plane_y_m"], cell["z"]] - eye)
+        slope = projection[:, 0]
+        # The image of a world line lies on (q cross slope) in the ideal grid.
+        equation = np.cross(q, slope)
+        distance = self.outline @ equation[:2] + equation[2]
+        crossing = np.flatnonzero((distance >= 0) != (np.roll(distance, -1) >= 0))
+        points = [float(lo), float(hi)]
+        for i in crossing:
+            j = (i + 1) % len(distance)
+            fraction = distance[i] / (distance[i] - distance[j])
+            pixel = self.outline[i] + fraction * (self.outline[j] - self.outline[i])
+            div = slope[:2] - slope[2] * pixel
+            k = np.argmax(abs(div))
+            if div[k]:
+                x = (q[2] * pixel[k] - q[k]) / div[k]
+                if lo < x < hi:
+                    points.append(float(x))
+        parts = []
+        for a, b in pairwise(sorted(points)):
+            mid = q + (a + b) / 2 * slope
+            if b > a and mid[2] > 0 and cv2.pointPolygonTest(self.outline, tuple(mid[:2] / mid[2]), False) >= 0:
+                parts.append((a, b))
+        return parts
+
+
 def _subtract(parts, origin, y, z, bounds):
     """Project one box onto the survey line. Y and Z first constrain ray fraction u."""
     low, high = bounds
@@ -90,7 +144,7 @@ class Sightlines:
 
     def __init__(self, scene, cameras):
         plan = scene["inspection_plan"]
-        self.cameras = cameras
+        self.apertures = {name: _Aperture(cameras[name]) for name in SIDE_CAMERAS}
         self.lanes = {a["aisle_id"]: a for a in plan["aisles"]}
         self.cells = []
         for spec in plan["cells"]:
@@ -116,15 +170,14 @@ class Sightlines:
         if not rows:
             return
         name = rows[0]["camera_id"]
-        camera = self.cameras[name]
         if name not in SIDE_CAMERAS or any(row["camera_id"] != name for row in rows):
             raise ValueError("架面曝光批次须来自同一个侧向相机")
-        if np.any(camera["D"]):
-            raise ValueError(f"{name} 的连续架面区间需要校正图像或无畸变镜头")
+        aperture = self.apertures[name]
         poses = np.array([r["T_world_camera"] for r in rows], float)
         eyes = poses[:, :3, 3]
-        projection = camera["K"] @ poses[:, :3, :3].transpose(0, 2, 1)
+        projection = aperture.k @ poses[:, :3, :3].transpose(0, 2, 1)
         ledger = [[] for _ in rows]
+        outside = [[] for _ in rows]
         for cell in self.cells:
             lane, y = self.lanes[cell["aisle_id"]], cell["plane_y_m"]
             # A rack is opaque from its back. The actual optical axis determines the
@@ -135,7 +188,7 @@ class Sightlines:
             index = np.flatnonzero(choose)
             if not len(index):
                 continue
-            lo, hi = _clip(projection[index], eyes[index], cell, camera["width"], camera["height"])
+            lo, hi = _clip(projection[index], eyes[index], cell, *aperture.size)
             good = lo < hi
             if not good.any():
                 continue
@@ -143,12 +196,19 @@ class Sightlines:
             blockers = self._occluders(eyes[index], cell, lo, hi)
             for i, x0, x1 in zip(index, lo, hi, strict=True):
                 when = rows[i]["t"]
-                parts = [(float(x0), float(x1))]
+                parts = aperture.sections(projection[i], eyes[i], cell, x0, x1)
                 for box in blockers:
                     parts = _subtract(parts, eyes[i], y, cell["z"], box)
                 for box in boxes_at(self.moving, when):
                     parts = _subtract(parts, eyes[i], y, cell["z"], _bounds(box))
                 if not parts:
+                    continue
+                # On a yaw turnaround a single near-tangential glimpse from
+                # outside the end plane can span an entire aisle. Preserve it
+                # for replay, but it cannot replace the in-aisle inspection.
+                segments = [[cell["cell_id"], float(a), float(b)] for a, b in parts]
+                if not cell["start_x_m"] <= eyes[i, 0] <= cell["end_x_m"]:
+                    outside[i].extend(segments)
                     continue
                 cell["frames"] += 1
                 cell["by_camera"][name] += 1
@@ -157,12 +217,12 @@ class Sightlines:
                 if cell["last_t"] is None or when > cell["last_t"]:
                     cell["last_t"] = when
                 cell["segments"].extend(parts)
-                ledger[i].extend([cell["cell_id"], float(a), float(b)] for a, b in parts)
+                ledger[i].extend(segments)
             cell.update(intervals(cell["segments"], cell["start_x_m"], cell["end_x_m"]))
         if emit:
-            for row, segments in zip(rows, ledger, strict=True):
+            for row, segments, other in zip(rows, ledger, outside, strict=True):
                 keys = ("camera_id", "seq", "t", "frame", "exposure_ns")
-                emit(dict(segments=segments, **{k: row[k] for k in keys}))
+                emit(dict(segments=segments, outside_segments=other, **{k: row[k] for k in keys}))
 
     def results(self):
         """Retain the denominator and exact missing positions even for wholly unseen cells."""

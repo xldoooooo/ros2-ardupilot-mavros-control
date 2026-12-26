@@ -425,14 +425,14 @@ def layout_changes(before, after):
     return messages
 
 
-def layout_scene(layout):
+def layout_scene(layout, *, mesh_version=None):
     """Expand a portable snapshot to the existing simulation and editor scene format."""
     from .factory.multihall import background_from_layout, world_from_layout
     from .inspection_plan import build_plan
 
     layout = load_layout(layout)
     plan = build_plan(layout)
-    world = world_from_layout(layout)
+    world = world_from_layout(layout, mesh_version=mesh_version)
     world["targets"] = deepcopy(plan["targets"])
     markers = resolve_markers(layout)
     if "configured_tags" not in layout:

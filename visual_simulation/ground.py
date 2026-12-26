@@ -100,7 +100,7 @@ def _paint(image, polygon, color):
         cv2.fillPoly(image, [grid], color, lineType=cv2.LINE_AA, shift=8)
 
 
-def _paint_tape(image, polygon, color, patch=None):
+def _paint_tape(image, polygon, color, layers=(), matrix=None):
     """Integrate narrow strips over pixel areas instead of expanding both edges."""
     if not len(polygon):
         return
@@ -118,14 +118,15 @@ def _paint_tape(image, polygon, color, patch=None):
     cv2.erode(mask, np.ones((2, 2), np.uint8), dst=mask)
     alpha = cv2.resize(mask, (w, h), interpolation=cv2.INTER_AREA).astype(np.float32) / 255
     roi = image[y:y + h, x:x + w]
-    if patch is None:
-        ink = np.empty_like(roi)
-        cv2.rectangle(ink, (0, 0), (w, h), color, cv2.FILLED)
-    else:
-        texture, matrix, corners = patch
-        local = np.array([[1, 0, -x], [0, 1, -y], [0, 0, 1]])
-        transform = local @ matrix @ _tile_to_world(texture.shape[1], texture.shape[0], corners)
-        ink = cv2.warpPerspective(texture, transform, (w, h), borderMode=cv2.BORDER_REPLICATE)
+    ink = np.empty_like(roi)
+    cv2.rectangle(ink, (0, 0), (w, h), color, cv2.FILLED)
+    if layers:
+        local = np.array([[1, 0, -x], [0, 1, -y], [0, 0, 1]]) @ matrix
+        # Keep a single edge mask for the original ribbon. Rasterizing individual
+        # tiles changes edge coverage at grazing angles even far from the defect.
+        for texture, transform in layers:
+            cv2.warpPerspective(texture, local @ transform, (w, h), dst=ink,
+                                borderMode=cv2.BORDER_TRANSPARENT)
     cv2.blendLinear(roi, ink, 1 - alpha, alpha, dst=roi)
 
 
@@ -156,6 +157,18 @@ def _tile_to_world(width, height, corners):
     """Mitered tape ends need all four corners, with the same edge UVs as EGL and UE."""
     pixels = np.float32([[0, 0], [width, 0], [width, height], [0, height]]) - .5
     return cv2.getPerspectiveTransform(pixels, corners.astype("f4"))
+
+
+def _marked_layer(texture, corners, color):
+    """Limit the CPU repaint to material changes, retaining interpolation neighbours."""
+    x, y, w, h = cv2.boundingRect(np.any(texture != np.uint8(color), axis=2).astype("u1"))
+    if not w or not h:
+        return None
+    # Extend across the tape edge to colour pixels with fractional coverage.
+    padded = cv2.copyMakeBorder(texture, 3, 3, 1, 1, cv2.BORDER_REPLICATE)
+    crop = padded[y:y + h + 6, x:x + w + 2].copy()
+    origin = np.array([[1, 0, x - 1], [0, 1, y - 3], [0, 0, 1]])
+    return crop, _tile_to_world(texture.shape[1], texture.shape[0], corners) @ origin
 
 
 def _print(image, texture, corners, matrix):
@@ -210,6 +223,7 @@ class Ground:
         self.paths = line_paths(self.scene)
         self.tape = []
         self.tape_patches = []
+        self._marked_tape = []
         self.tape_masks = {}
         self.tag_masks = {}
         self.print_weight = {"lines": {}, "tags": {}}
@@ -223,17 +237,22 @@ class Ground:
         if not baked:
             for index, (line, path) in enumerate(zip(self.scene["lines"], self.paths)):
                 half = line.get("width", DEFAULT_WIDTH) / 2
+                color = tuple(line.get("color", [12, 12, 12]))
                 if defects.active(line):
-                    masks, retained = [], 0.
+                    masks, retained, layers = [], 0., []
                     for texture, corners, weight, cuts in defects.tape_patches(line, path, 2 * half, self._underlay):
                         self.tape_patches.append((texture, corners))
+                        if layer := _marked_layer(texture, corners, color):
+                            layers.append(layer)
                         retained += weight
                         masks.extend(cuts)
+                    for band in _tape_bands(path, half):
+                        self._marked_tape.append((band, color, layers))
                     self.tape_masks[index] = masks
                     self.print_weight["lines"][index] = retained
                     continue
                 for band in _tape_bands(path, half):
-                    self.tape.append((band, tuple(line.get("color", [12, 12, 12]))))
+                    self.tape.append((band, color))
         self.paper_bounds = []
         for index, tag in enumerate(self.scene["tags"]):
             paper = tag_corners(dict(tag, size=tag_extent(tag)))[:, :2]
@@ -286,8 +305,8 @@ class Ground:
             cv2.rectangle(frame, (0, 0), (width, height), self.color, cv2.FILLED)
         for polygon, color in self.tape:
             _paint_tape(frame, _project_polygon(polygon, matrix), color)
-        for texture, corners in self.tape_patches:
-            _paint_tape(frame, _project_polygon(corners, matrix), None, (texture, matrix, corners))
+        for polygon, color, layers in self._marked_tape:
+            _paint_tape(frame, _project_polygon(polygon, matrix), color, layers, matrix)
         for marker, paper, z in self.papers:
             plane = matrix
             if vertical is not None and z != self.z:

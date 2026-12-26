@@ -19,19 +19,28 @@ def collision_boxes(world):
     boxes = world["boxes"]
     if not world.get("layout"):
         return boxes
-    plates = [dict(id=f"plate-{t['id']}", kind="target", center=t["center"], size=t["size"])
+    plates = [{"id": f"plate-{t['id']}", "kind": "target", "center": t["center"], "size": t["size"]}
               for t in world.get("targets", [])]
-    mounts = [dict(id=f"bracket-{i}", kind="bracket", center=center, size=size)
+    mounts = [{"id": f"bracket-{i}", "kind": "bracket", "center": center, "size": size}
               for i, (center, size) in enumerate(brackets(world))]
     return [*boxes, *plates, *mounts]
 
 
 def swept_clearance(scene, rows):
-    """Keep the original five-sphere verdict for every truth sample and inter-sample chord."""
+    """Keep the original five-sphere verdict and add two independent layout checks."""
     from ..scanner import clearance
 
     world = scene["world"]
-    return clearance(rows, collision_boxes(world), world.get("body"))
+    boxes = collision_boxes(world)
+    result = clearance(rows, boxes, world.get("body"))
+    if result and world.get("layout"):
+        from .envelopes import full_travel_boxes, vehicle_sweep
+
+        expanded = full_travel_boxes(world, boxes)
+        canopy = [box for box in expanded if box["kind"] == "foliage"]
+        result["plant_travel"] = clearance(rows, canopy, world["body"])
+        result["airframe_04"] = vehicle_sweep(rows, world, expanded)
+    return result
 
 
 def _intersection(origin, direction, xyz, faces):
@@ -56,15 +65,17 @@ class Survey:
     def __init__(self, world, rig):
         self.world, self.rig = world, rig
         self.parts = {part.name: part for part in rig.parts if part.count}
-        self.fixed = [b for b in world["boxes"] if b["kind"] != "foliage"]
+        self.objects = collision_boxes(world)
+        self.fixed = [b for b in self.objects if b["kind"] != "foliage"]
         self.edge = world["crop"]["aisle_width_m"] / 2
+        self.racks = {r["id"]: r for r in world.get("layout", {}).get("racks", [])}
         self.fruit = np.array([o[0] == "fruit" for o in rig.organs])
 
     def boxes(self, t, data):
         """Update only moving patches. Retain the scanner's existing coarse per-bay resolution."""
         dynamic = np.any(data != 0, axis=1)
         result = []
-        for box in boxes_at(self.world["boxes"], t):
+        for box in boxes_at(self.objects, t):
             part = self.parts.get(box["id"])
             if part and dynamic[part.begin : part.begin + part.count].any():
                 vertices, _ = self.rig.deformed(part, data)
@@ -93,13 +104,18 @@ class Survey:
         """Closest per-organ AABB against five spheres and four rotated rail envelopes."""
         bounds = {"soft": [], "fruit": [], "rigid": []}
         overhang = -np.inf
-        for box in boxes_at(self.world["boxes"], t):
+        for box in boxes_at(self.objects, t):
             part = self.parts.get(box["id"])
             if not part:
                 bounds["rigid"].append((box["center"], np.array(box["size"]) * 0.5))
                 continue
             xyz, _ = self.rig.deformed(part, data)
-            overhang = max(overhang, self.edge - np.min(np.abs(xyz[:, 1])))
+            if self.racks:
+                rack = self.racks[box["rack_id"]]
+                depth = box["normal_y"] * (xyz[:, 1] - rack["y"]) - rack["depth_m"] / 2
+                overhang = max(overhang, depth.max())
+            else:
+                overhang = max(overhang, self.edge - np.min(np.abs(xyz[:, 1])))
             vertices, _ = self.rig.meshes[part.mesh]
             group = vertices[:, 8].astype(int)
             lo = np.full((part.count, 3), np.inf)
@@ -114,6 +130,9 @@ class Survey:
         hubs = [[h * i, h * j, 0.0] for i in (-1, 1) for j in (-1, 1)]
         result = {"intrusion_m": float(overhang)}
         for kind, boxes in bounds.items():
+            if not boxes:
+                result[kind + "_m"] = None
+                continue
             points, sizes = np.array(boxes).transpose(1, 0, 2)
             distance = _signed(center - points, sizes) - body["body_radius_m"]
             for axis in hubs:

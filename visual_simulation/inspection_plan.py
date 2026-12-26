@@ -174,6 +174,32 @@ def _check_views(rows, targets, tags, rig):
                 raise ValueError(f'{target["cell_id"]} 标牌 {ident} 越出 {name}，请复核层距、外参与航点')
 
 
+def _check_obstructions(scene, plan, rig):
+    """Test nominal corner and centre rays against structures, plants, brackets and other prints."""
+    from .factory.contact import collision_boxes
+    from .scanner import first_hits
+
+    boxes = collision_boxes(scene["world"])
+    centers = np.array([b["center"] for b in boxes])
+    half = np.array([b["size"] for b in boxes]) / 2
+    targets = {t["id"]: t for t in plan["targets"]}
+    for row in plan["checkpoints"]:
+        cameras = rig.poses(pose(row))
+        for name, ident in row["target_ids"].items():
+            target = targets[ident]
+            origin = cameras[name][:3, 3]
+            corners = plate_corners(target)
+            if (origin[1] - corners[0, 1]) * target["normal_y"] <= 0:
+                raise ValueError(f'{target["cell_id"]} 标牌 {ident} 背向镜头 {name}')
+            lo, hi = np.minimum(origin, corners.min(axis=0)), np.maximum(origin, corners.max(axis=0))
+            candidates = np.flatnonzero(((centers - half <= hi) & (centers + half >= lo)).all(axis=1))
+            objects = [boxes[i] for i in candidates if boxes[i]["id"] != f"plate-{ident}"]
+            rays = np.vstack((corners, corners.mean(axis=0))) - origin
+            lengths = np.linalg.norm(rays, axis=1)
+            if (first_hits(origin, rays / lengths[:, None], objects) <= lengths).any():
+                raise ValueError(f'{target["cell_id"]} 标牌 {ident} 在 {name} 方向受遮挡')
+
+
 def build_plan(layout, rig=None):
     """Freeze one connected task, including the expected calibration and image ledger."""
     layout = load_layout(layout)
@@ -359,6 +385,11 @@ def check_path(scene, rows, *, start=None, landing=False, search=False):
     if result["collision"]:
         raise ValueError(f'航段净空不足 {result["part"]} 对 {result["box"]} '
                          f'{1000 * result["clearance_m"]:.2f} mm，请调整航点或布局')
+    if (result.get("plant_travel") or {}).get("collision"):
+        raise ValueError(f'植株全行程保守净空不足 {result["plant_travel"]["box"]}，请调整航段')
+    if not result.get("airframe_04", {}).get("separated", True):
+        bound = result["airframe_04"]
+        raise ValueError(f'04 实体转动包络保守净空不足 {bound.get("box", bound.get("error"))}，请复核航段')
     # The scanner's time is the fractional path index for this static check.
     result["path_index"] = result.pop("t")
     return result
@@ -385,10 +416,13 @@ def preflight(scene, rig=None):
             continue
         if objects != scene.get(key, []):
             raise ValueError(f"{key} 与布局不符，请重新生成印刷层和任务")
-    expected = world_from_layout(layout)
+    # Replaying a frozen v1 record must use its own supported mesh version,
+    # never the current editor default. Unknown versions are rejected upstream.
+    expected = world_from_layout(layout, mesh_version=world.get("crop", {}).get("mesh_version"))
     for key in ("body", "crop", "boxes", "origin"):
         if expected[key] != world.get(key):
             raise ValueError(f"厂房 {key} 或碰撞模型已改变，请重新生成并预检")
+    _check_obstructions(scene, plan, rig)
     clearance = check_path(scene, plan["waypoints"], landing=True, search=True)
     return dict(layout_hash=scene["layout_hash"], rig_hash=rig.rig_hash, plan_hash=plan["plan_hash"],
                 clearance=clearance, route_length_m=plan["route_length_m"], cells=len(plan["cells"]),

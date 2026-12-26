@@ -100,6 +100,12 @@ def mesh_buffers(path):
 
 
 def airframe_sections(path):
+    """Return the complete set of aircraft section bounds in FLU metres."""
+    for _, bounds in labelled_sections(path):
+        yield bounds
+
+
+def labelled_sections(path):
     """Partition whole triangles by their lowest FLU height, retaining each full face."""
     meta, _, read = mesh_buffers(path)
     faces = []
@@ -115,10 +121,12 @@ def airframe_sections(path):
             xyz = points[:, [0, 2, 1]] * [1, -1, 1]
             if node["name"].startswith("rotor"):
                 radius = np.linalg.norm(xyz[:, :2], axis=1).max()
-                yield center + [-radius, -radius, xyz[:, 2].min()], center + [radius, radius, xyz[:, 2].max()]
+                low = center + [-radius, -radius, xyz[:, 2].min()]
+                high = center + [radius, radius, xyz[:, 2].max()]
+                yield node["name"], (low, high)
             elif node["name"] == "gimbal":
                 radius = np.linalg.norm(xyz, axis=1).max()
-                yield center - radius, center + radius
+                yield "gimbal", (center - radius, center + radius)
             elif node["name"] == "airframe":
                 faces.append((xyz + center)[read(primitive["indices"]).reshape(-1, 3)])
             else:
@@ -129,4 +137,4 @@ def airframe_sections(path):
     bins = np.floor(triangles[:, :, 2].min(axis=1) / .020)
     for tag in np.unique(bins):
         cloud = triangles[bins == tag].reshape(-1, 3)
-        yield cloud.min(axis=0), cloud.max(axis=0)
+        yield "airframe", (cloud.min(axis=0), cloud.max(axis=0))

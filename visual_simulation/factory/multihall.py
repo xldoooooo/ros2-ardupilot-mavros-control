@@ -15,8 +15,8 @@ from .crops import layout_beds
 
 HERE = Path(__file__).resolve().parent
 CACHE = HERE.parent / "local" / "multihall"
-# Invalidate existing generated meshes if the physical prototype recipe changes.
-MESH_VERSION = 1
+# v2 keeps UV-subdivided tray members continuous across custom bay boundaries.
+MESH_VERSION = 2
 
 
 def _room(hall):
@@ -26,10 +26,10 @@ def _room(hall):
     w, d = right - left, top - bottom
     x, y = (left + right) / 2, (bottom + top) / 2
     for key, cx in (("west", left - .15), ("east", right + .15)):
-        yield dict(id=key, kind="wall", center=[cx, y, height / 2], size=[.3, d + .6, height])
+        yield {"id": key, "kind": "wall", "center": [cx, y, height / 2], "size": [.3, d + .6, height]}
     for key, cy in (("south", bottom - .15), ("north", top + .15)):
-        yield dict(id=key, kind="wall", center=[x, cy, height / 2], size=[w, .3, height])
-    yield dict(id="roof", kind="ceiling", center=[x, y, height + .17], size=[w, d, .34])
+        yield {"id": key, "kind": "wall", "center": [x, cy, height / 2], "size": [w, .3, height]}
+    yield {"id": "roof", "kind": "ceiling", "center": [x, y, height + .17], "size": [w, d, .34]}
 
 
 @lru_cache(maxsize=2)
@@ -39,7 +39,7 @@ def _template_hash(site):
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
-def world_from_layout(layout):
+def world_from_layout(layout, *, mesh_version=None):
     """Share archived aircraft parameters, keeping new rows and plant IDs local to this plan."""
     from ..layout import aisle_specs, layout_digests
     from ..scene import load_scene
@@ -47,6 +47,10 @@ def world_from_layout(layout):
     site = layout["farm"]
     if site not in ("fuyang", "jiande"):
         raise ValueError(f"未知工厂 {site}")
+    if mesh_version is None:
+        mesh_version = MESH_VERSION
+    if type(mesh_version) is not int or mesh_version not in (1, MESH_VERSION):
+        raise ValueError(f"未知原生几何版本 {mesh_version}")
     world = load_scene("strawberry_" + site)["world"]
     lane = aisle_specs(layout)[0]
     first = layout["racks"][0]
@@ -57,7 +61,7 @@ def world_from_layout(layout):
                 pitch_m=first["pitch_m"], levels=first["levels"], bays=first["bays"],
                 start_x_m=lane["start_x_m"], length_m=lane["end_x_m"] - lane["start_x_m"],
                 aisle_width_m=lane["width_m"], template_sha256=_template_hash(site),
-                mesh_version=MESH_VERSION, binding_hash=layout_digests(layout)["binding_hash"])
+                mesh_version=mesh_version, binding_hash=layout_digests(layout)["binding_hash"])
     world.update(layout=layout, origin=layout["origin"], crop=crop, targets=[],
                  boxes=[*_room(layout["hall"]), *layout_beds(layout)])
     world["asset"] = str(CACHE / signature(world, "hall") / "hall.glb")
@@ -71,8 +75,8 @@ def background_from_layout(layout):
     hall = layout["hall"]
     bounds = [hall["west_x_m"], hall["south_y_m"], hall["east_x_m"], hall["north_y_m"]]
     lanes = aisle_specs(layout)
-    floor = dict(seed=layout["seed"], site=layout["farm"], rails=layout["rails"],
-                 bays=layout["racks"][0]["bays"], lanes=lanes)
+    floor = {"seed": layout["seed"], "site": layout["farm"], "rails": layout["rails"],
+                 "bays": layout["racks"][0]["bays"], "lanes": lanes}
     digest = hashlib.sha256(json.dumps([bounds, floor], sort_keys=True).encode()).hexdigest()
     path = CACHE / "floors" / f"{digest}.jpg"
     if not path.exists():
@@ -86,7 +90,7 @@ def background_from_layout(layout):
             if not cv2.imwrite(str(temp), epoxy(bounds, floor)):
                 raise OSError(f"无法生成地坪 {path}")
             temp.replace(path)
-    return dict(texture=str(path), bounds=bounds)
+    return {"texture": str(path), "bounds": bounds}
 
 
 def prepare(world):

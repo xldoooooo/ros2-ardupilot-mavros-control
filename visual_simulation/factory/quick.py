@@ -7,9 +7,11 @@ from PySide6.QtCore import QSize, QUrl
 from PySide6.QtGui import QVector3D
 from PySide6.QtQuick3D import QQuick3DGeometry, QQuick3DTextureData
 
+from ..camera import camera_transform
+from ..camera_rig import CameraRig
 from ..render3d import BASIS, _quaternion, _section, position
 from .propeller import HEIGHT_M, MOTORS, TIP
-from .rig import LUT_WIDTH, Motion, Rig, suspension
+from .rig import LUT_WIDTH, Motion, Part, Rig, suspension
 
 
 def _geometry(vertices, triangles):
@@ -38,6 +40,25 @@ def _geometry(vertices, triangles):
     return mesh
 
 
+def _aircraft(path, model):
+    """Use the exported FLU pivots. Qt renders swept blades with its own shader."""
+    rig = Rig(path)
+    if model in ("03", "04"):
+        from ..ue.airframe import BLADE, EXPOSURE, GLASS
+        from ..ue.airframe03 import components
+
+        parts = components(rig, model)
+        rig.meshes, rig.parts = [], []
+        for name, (pivot, (v, indices)) in parts.items():
+            faces = indices.reshape(-1, 3)
+            faces = faces[v[faces[:, 0], 13] != EXPOSURE]
+            v[v[:, 13] == BLADE, 13] = 0
+            v[v[:, 13] == GLASS, 13] = 1
+            rig.parts.append(Part(name, len(rig.meshes), np.asarray(pivot) / 1000, 0, 0))
+            rig.meshes.append((v, faces.ravel().astype("<u4")))
+    return rig
+
+
 class Greenhouse:
     """No timer. The caller owns transport, including pause and random access."""
 
@@ -46,7 +67,10 @@ class Greenhouse:
         self.rig = Rig(hall, world.get("origin", [0, 0, 0]))
         if not self.rig.organs:
             raise ValueError("旧模型没有植株绑定")
-        self.motion = Motion(world, self.rig)
+        assembly = world.get("camera_rig", "04" if world.get("layout") else None)
+        camera = CameraRig(assembly, world.get("sensors", "all")) if assembly else None
+        model = camera.snapshot["aircraft_id"] if camera else "01"
+        self.motion = Motion(world, self.rig, camera_rig=camera)
         self.texture = texture = QQuick3DTextureData()
         texture.setFormat(texture.Format.RGBA32F)
         texture.setSize(QSize(LUT_WIDTH, len(self.motion.buffer) // LUT_WIDTH))
@@ -57,7 +81,7 @@ class Greenhouse:
         self.data = {
             "wind": texture,
             "hall": self._models(self.rig, folder / "farm.jpg", boxes),
-            "hull": self._models(Rig(plane), folder / "frame.jpg") if plane else [],
+            "hull": self._models(_aircraft(plane, model), folder / "frame.jpg") if plane else [],
             "exposure": world.get("exposure", 1.0),
             "pitch": crop["pitch_m"],
             "lip": crop["first_lip_m"],
@@ -80,6 +104,7 @@ class Greenhouse:
                 "atlas": atlas,
                 "rotor": -1,
                 "gimbal": part.name == "gimbal",
+                "gimbal2": part.name == "gimbal2",
             }
             if boxes:
                 item.update(_section(boxes[part.name]))
@@ -89,6 +114,12 @@ class Greenhouse:
         return result
 
     def _fans(self, crop):
+        if self.world.get("layout"):
+            return [
+                position([r["x"] - .23, r["y"], r["first_lip_m"] + i * r["pitch_m"] + .185])
+                for r in self.world["layout"]["racks"]
+                for i in range(r["levels"])
+            ]
         y = (crop["aisle_width_m"] + crop["rack_depth_m"]) / 2
         x = crop["start_x_m"] - 0.23
         return [
@@ -120,8 +151,13 @@ class Greenhouse:
                     "diameter": 2 * radius,
                 }
             )
-        level = suspension(pose, self.world)
-        root.setProperty("stabilizer", _quaternion(BASIS @ level @ BASIS.T))
+        joints = driver.camera_rig.gimbals if driver.camera_rig else {}
+        for prop, name in (("stabilizer", "gimbal"), ("stabilizer2", "gimbal2")):
+            level = suspension(pose, self.world)
+            angles = joints.get(name, joints.get("legacy_left"))
+            if angles is not None:
+                level = camera_transform([0, 0, 0, *angles], np.eye(4))[0]
+            root.setProperty(prop, _quaternion(BASIS @ level @ BASIS.T))
         root.setProperty("rotors", outputs)
         root.setProperty("fanDegrees", (driver.clock * plants.params.fan_m_s * 720) % 360)
         root.setProperty("running", bool(max(plants.rpm) > 10))
