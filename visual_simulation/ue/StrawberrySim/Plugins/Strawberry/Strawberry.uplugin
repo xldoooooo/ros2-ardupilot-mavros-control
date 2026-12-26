@@ -5,7 +5,7 @@
     "FriendlyName": "Strawberry Farm",
     "Category": "Simulation",
     "Modules": [
-        { "Name": "Strawberry", "Type": "Runtime", "LoadingPhase": "Default" }
+        { "Name": "Strawberry", "Type": "Runtime", "LoadingPhase": "PostConfigInit" }
     ],
     "Plugins": [
         { "Name": "ProceduralMeshComponent", "Enabled": true }

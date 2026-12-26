@@ -168,6 +168,20 @@ ffmpeg -framerate 60 -start_number 0 -i "$out/movie-$id/main_%06d.png" \
 
 ## 双路、工作台和 Linux
 
+### 按装配方案成像
+
+任务 9 的多路入口读取带 `resolved` 和 `rig_hash` 的冻结装配、同版本原生几何及逐时刻曝光表。原双路入口保持独立。`all` 选择已启用的相机，也可传逗号分隔的 ID 列表，记录中的到期镜头须与其匹配。多路科研原图不能使用 `-Detail` 或 `-Sample`。
+
+```powershell
+# $clip 中包含同一轮的 camera_rig.json、demo.jsonl 和 demo.bin。$runs\data 是配套原生几何。
+$args9 = @('-Farm=fuyang',"-CameraRig=$clip\camera_rig.json",'-Sensors=all',
+           "-Samples=$clip",'-FarmReplay=demo','-RunFrames=600','-Warmup=60','-ForceRes')
+& $run -Runs $runs -Name "three-$id" -Capture -Options ($args9 + '-Research')
+& $run -Runs $runs -Name "four-$id" -Game $game -Options $args9
+```
+
+省略 `-Research` 即保留主画面。另开一轮加 `-SaveEvery=1` 保存原生 PNG。离线无存图时计时至 JPEG 编码完成。每个镜头独立保留渲染目标、历史、偏心投影与曝光。校正图直接按生效的 K 渲染，原始畸变图用加宽视野和五系数反向采样。检查 `render.rc`、`render.log`、`frames.csv`、`delivery.csv` 和 `captures.csv`，按会话、镜头 ID 和序号对齐，禁止按完成顺序推断曝光顺序。队列深度含当前请求。GPU 提交到可读的延迟包括排队和渲染，不能当作纯 GPU 耗时。
+
 `-Sensors=down` 生成 1920×1200 下视，`-Sensors=gimbal` 生成 1920×1080 云台，`-Sensors=both` 同时请求。加 `-Research` 关闭主视角的世界渲染。相机默认无时域抗锯齿，传 `-SensorTemporal` 比较时域重建。关窗时 `-Temporal` 同样作用于相机。三视角并发时单独的 `-Temporal` 只切换主视角。原生和重建均使用 100% 渲染比例。
 
 ```bash

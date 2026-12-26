@@ -340,7 +340,8 @@ bool FFarmLighting::Load(AFarmMode* Owner, const FJsonObject& Scene, const FStri
                 const float Power = Top ? TopCd : RackCd;
                 Groups[Group].Luminance = DarkLens ? 0.f : Power / Height * (Top ? 1.f : Cover);
                 // Match the two illumination radii used in the transport solve.
-                const bool Outer = FMath::Abs(P.Y) - Half < .14;
+                bool Outer = FMath::Abs(P.Y) - Half < .14;
+                Info.TryGetBoolField(TEXT("outer"), Outer); // Multi-aisle fixtures carry the local side.
                 Light->SetAttenuationRadius(Top ? 600 : 100 * (Outer ? Throw : InnerThrow));
                 Light->SetShadowBias(.24f);
                 Light->SetShadowSlopeBias(.38f);

@@ -331,6 +331,8 @@ bool AFarmMode::Import(const FString& Folder)
     if (!FFileHelper::LoadFileToString(Json, *(Geometry / TEXT("scene.json"))) ||
         !FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Json), Scene) ||
         !FFileHelper::LoadFileToArray(Data, *(Geometry / TEXT("geometry.bin")))) return false;
+    LayoutHash.Reset();
+    Scene->TryGetStringField(TEXT("layout_hash"), LayoutHash);
     auto MaterialAt = [](const FString& Label)
     {
         return LoadObject<UMaterialInterface>(nullptr, *(TEXT("/Game/Farm/M_") + Label + TEXT(".M_") + Label));

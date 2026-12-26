@@ -1,0 +1,31 @@
+// Inverse map measured pixel centres to the camera's own ideal image.
+// Coefficients follow OpenCV plumb_bob [k1,k2,p1,p2,k3].
+#include "/Engine/Public/Platform.ush"
+
+Texture2D Ideal;
+SamplerState IdealSampler;
+float4 Intrinsics;
+float4 Coefficients;
+float4 Padded;
+float K3;
+
+void RawPS(float4 Position : SV_POSITION, out float4 OutColor : SV_Target0)
+{
+    float2 d = (Position.xy - .5 - Intrinsics.zw) / Intrinsics.xy;
+    float2 p = d;
+    float a = Coefficients.z, b = Coefficients.w;
+    [unroll]
+    for (int i = 0; i < 9; ++i)
+    {
+        float r = dot(p, p);
+        float s = 1 + r * (Coefficients.x + r * (Coefficients.y + r * K3));
+        float k = 2 * (Coefficients.x + r * (2 * Coefficients.y + 3 * r * K3));
+        float2 e = s * p + 2 * p.x * p.y * float2(a, b) + (r + 2 * p * p) * float2(b, a) - d;
+        float xx = s + k * p.x * p.x + 2 * a * p.y + 6 * b * p.x;
+        float xy = k * p.x * p.y + 2 * a * p.x + 2 * b * p.y;
+        float yy = s + k * p.y * p.y + 6 * a * p.y + 2 * b * p.x;
+        p -= float2(yy * e.x - xy * e.y, xx * e.y - xy * e.x) / (xx * yy - xy * xy);
+    }
+    float2 uv = (p * Intrinsics.xy + Intrinsics.zw + Padded.xy + .5) * Padded.zw;
+    OutColor = float4(Ideal.SampleLevel(IdealSampler, uv, 0).rgb, 1);
+}

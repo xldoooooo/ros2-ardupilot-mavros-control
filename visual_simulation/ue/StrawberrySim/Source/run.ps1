@@ -128,7 +128,8 @@ if ($Capture -or $Game) {
     $Render = @('-windowed', "-FarmOutput=$Output")
     # Exercise the same package-relative paths as a double click, without any shared fallback.
     if (!($Game -and ($Options -contains '-Explore'))) {
-        $Render += @("-FarmData=$Data", "-Samples=$Samples")
+        if (!($Options -match '^-FarmData=')) { $Render += "-FarmData=$Data" }
+        if (!($Options -match '^-Samples=')) { $Render += "-Samples=$Samples" }
     }
     # UE takes the first matching option. Do not mask explicit 4K capture dimensions.
     if (!($Options -match '^-ResX=')) { $Render += '-ResX=1920' }

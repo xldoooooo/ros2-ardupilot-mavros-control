@@ -1,32 +1,40 @@
-// Each physical lens owns its own view state and native render target.
+// Each physical lens owns its own view history and native output.
 #pragma once
 
 #include "FarmState.h"
 
 class USceneCaptureComponent2D;
+class UTextureRenderTarget2D;
 struct FReadout;
+struct FFarmLens;
 
 class FOptics
 {
 public:
     FOptics(AFarmMode* Owner, const FString& Output);
     void Add(bool Down, const TMap<FString, TObjectPtr<UStaticMeshComponent>>& Body);
+    bool Add(const FFarmCamera& Camera, const TMap<FString, TObjectPtr<UStaticMeshComponent>>& Body);
     void SaveViewport(FViewport* Viewport, int32 Index, double Time);
     bool Expose(const FFarmFrame& Frame, bool Warm, bool Save, TSharedPtr<FReceiver> Peer);
+    // Local observation reuses exactly the same projection; it needs no CPU copy until a snapshot.
+    UTextureRenderTarget2D* Preview(const FFarmCapture& Capture, bool bCut);
     bool Pump();
     bool Pending() const { return !Jobs.IsEmpty(); }
-    bool Backlogged() const { return Lenses.IsEmpty() ? Jobs.Num() >= ScreenCapacity : Jobs.Num() + Lenses.Num() > Capacity; }
+    bool Backlogged() const;
     void Finish();
+    void Release();
 
 private:
-    // Separate rings for physical cameras and lossless observer exports.
-    static constexpr int32 Capacity = 24;
+    bool Register(const FFarmCamera& Camera, const TMap<FString, TObjectPtr<UStaticMeshComponent>>& Body,
+                  bool Legacy, bool Down);
+    bool Request(const FFarmCapture& Capture, double Time, bool Warm, bool Save,
+                 const TSharedPtr<FReceiver>& Peer);
+    int32 Capacity() const { return FMath::Max(24, Lenses.Num() * 2); }
     int32 ScreenCapacity = 8;
     AFarmMode* Owner;
-    FString Folder, Results;
-    TMap<FString, USceneCaptureComponent2D*> Lenses;
+    FString Folder, Results, CaptureResults;
+    TMap<FString, TSharedPtr<FFarmLens>> Lenses;
     TArray<TSharedPtr<FReadout>> Jobs;
-    TMap<FString, double> Previous;
     bool Temporal;
     int32 Dropped = 0;
 };
