@@ -7,7 +7,7 @@ import time
 from math import radians
 
 import numpy as np
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import QSignalBlocker, Qt, QTimer, Signal
 from PySide6.QtWidgets import QStackedWidget, QVBoxLayout, QWidget
 
 from .map_view import GAP_S
@@ -48,20 +48,27 @@ class WorldPanel(QWidget):
     """Load Qt Quick 3D only on demand. Keep all flight actions outside the viewer."""
 
     warning = Signal(str)
+    demo_pose = Signal(object, float)
 
     def __init__(self, map_view):
         super().__init__()
         self.map = map_view
-        self.world = self.scene = self.camera = None
+        self.world = self.scene = self.camera = self.camera_rig = None
+        self.assembly = self.optics_state = None
+        self.sensors = "all"
         self.pose = self.preview = None
         self.rows = {}
         self.tracks = None
         self.live_drive = None
+        self.demo_sample = None
         self.clock = 0.
         self.dirty = self.fit = True
         self.mode = combo(["二维", "自由", "跟随", "俯视", "侧视", "下视", "云台", "机体"],
                           tip="三维下视为理想针孔预览。原始记录和镜头效果在右侧。")
         self.mode.currentIndexChanged.connect(self.refresh)
+        self.optic = combo([], tip="按装配的相机 ID 切换云台，镜头位置和视场来自当前关节及标定")
+        self.optic.hide()
+        self.optic.activated.connect(self.refresh)
         self.hint = label("蓝线计划 · 黄点航点 · 绿框下视 · 橙框云台")
         self.hint.hide()
         self.cutaway = button("剖面", checkable=True, tip="移除屋顶，侧视和自由时同时隐藏近侧货架及墙体")
@@ -84,7 +91,7 @@ class WorldPanel(QWidget):
         self.stack.addWidget(map_view)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        toolbar = row(self.mode, self.cutaway, self.annotations, self.envelope, self.wind, self.demo, self.hint)
+        toolbar = row(self.mode, self.optic, self.cutaway, self.annotations, self.envelope, self.wind, self.demo, self.hint)
         self.unreal = None
         if os.getenv("VISUAL_SIM_UE") or os.getenv("VISUAL_SIM_UE_PORT"):
             try:
@@ -117,23 +124,50 @@ class WorldPanel(QWidget):
             text = "蓝线计划 · 绿框下视 · 橙框云台"
         self.hint.setText(text)
 
-    def set_scene(self, scene, camera, *, fit=True):
+    def set_scene(self, scene, camera, *, fit=True, rig=None, sensors="all"):
         self.demo.setChecked(False)
         if self.unreal:
             self.unreal.configure(scene.get("world", {}))
+        if self.scene and self.scene.get("world") != scene.get("world"):
+            self.pose = self.preview = self.tracks = None
+            self.rows = {}
+            self.clock = 0.
         if self.scene is None or self.scene.get("name") != scene["name"]:
             self.envelope.setChecked("lidar" in scene.get("world", {}))
-        self.scene, self.camera = scene, camera
+        self.scene, self.camera, self.camera_rig = scene, camera, rig
         self.dirty, self.fit = True, fit
-        self.mode.model().item(6).setEnabled("gimbal" in scene.get("world", {}).get("cameras", {}))
+        self.sensors, self.assembly, self.optics_state = sensors, None, None
+        mounted = "gimbal" in scene.get("world", {}).get("cameras", {})
+        with QSignalBlocker(self.optic):
+            previous = self.optic.currentText()
+            self.optic.clear()
+            if rig:
+                from ..camera_rig import CameraRig
+
+                self.assembly = CameraRig(rig, sensors)
+                self.cameras = self.assembly.cameras
+                for name in self.assembly.body_poses():
+                    if self.cameras[name]["role"] == "inspection":
+                        self.optic.addItem(name)
+                if previous:
+                    self.optic.setCurrentText(previous)
+                mounted = self.optic.count() > 0
+        self.mode.model().item(6).setEnabled(mounted)
         if self.mode.currentIndex():
             self.refresh()
+        else:
+            self.demo.setVisible(self._can_demo())
+
+    def _can_demo(self):
+        return bool(self.scene and self.scene.get("world", {}).get("crop")
+                    and not self.map.record and not self.map.read_only)
 
     def refresh(self):
         """Report unsupported graphics or missing digital assets without closing 2D."""
+        self.optic.setVisible(self.mode.currentText() == "云台" and self.optic.count() > 0)
         if self.mode.currentIndex() == 0:
             self.demo.setChecked(False)
-            self.demo.hide()
+            self.demo.setVisible(self._can_demo())
             self.stack.setCurrentWidget(self.map)
             self.map_controls.show()
             self.hint.hide()
@@ -165,7 +199,13 @@ class WorldPanel(QWidget):
                 self.world.root.setProperty("envelope", self.envelope.isChecked())
                 self.stack.addWidget(view)
             if self.dirty:
-                self.world.set_scene(self.scene, self.camera, fit=self.fit)
+                # Aircraft meshes follow the selected assembly without editing the portable survey.
+                scene = self.scene
+                if self.camera_rig and "world" in scene:
+                    scene = dict(scene, world=dict(scene["world"], camera_rig=self.camera_rig, sensors=self.sensors))
+                self.world.root.setProperty("mountedOptic", None)
+                self.world.root.setProperty("mountedFrusta", None)
+                self.world.set_scene(scene, self.camera, fit=self.fit)
                 self.dirty = False
             self.world.set_view(self.mode.currentText())
             self.stack.setCurrentWidget(self.world)
@@ -186,22 +226,67 @@ class WorldPanel(QWidget):
         self.world.root.setProperty("windDebug", enabled)
         self.display(self.pose, self.rows, self.preview)
 
+    def _sync_mounts(self, pose, clock):
+        """Resolve physical camera centres and frusta once per changed joint state."""
+        if not self.assembly:
+            return
+        from ..render3d import _frustum_edges, frustum
+
+        sample = self.map.record.at("rig", clock, max_age=None) if self.map.record and clock >= 0 else None
+        if sample and sample.get("gimbals"):
+            joints = sample["gimbals"]
+        elif clock >= 0 and self.world.farm and self.world.farm.motion.camera_rig:
+            joints = self.world.farm.motion.camera_rig.gimbals
+        else:
+            self.assembly.reset()
+            if pose is not None:
+                self.assembly.poses(pose, allow_missing=True)
+            joints = self.assembly.gimbals
+        current = self.optic.currentText()
+        state = (current, joints)
+        if self.optics_state == state:
+            return
+        try:
+            transforms = self.assembly.body_poses(joints)
+        except (TypeError, ValueError) as exc:
+            self.optics_state = None
+            self.mode.setCurrentIndex(0)
+            self.warning.emit(f"三维云台实录无效，已保留二维与独立原片  {exc}")
+            return
+        self.optics_state = state
+        guides = []
+        for name, transform in transforms.items():
+            camera = self.cameras[name]
+            lens = frustum(camera["width"], camera["height"], camera["K"], transform)
+            if name == current:
+                # The solved pose already contains the joint rotation and lever arm.
+                self.world.root.setProperty("mountedOptic", lens)
+            color = "#009c67" if camera["role"] == "navigation" else "#ef8523"
+            guides.extend(_frustum_edges(lens, color))
+        self.world.root.setProperty("mountedFrusta", guides)
+
     def _demo(self, enabled):
         """Run a local observer timeline. It cannot submit poses to the session."""
         if enabled:
             from ..factory.evaluate import demonstration
 
             self.samples = [demonstration(self.scene["world"], i/60) for i in range(661)]
+            self.demo_sample = None
             self.started = time.perf_counter()
             self.timer.start(16)
             self._step()
         else:
             self.timer.stop()
-            farm = self.world.farm
-            farm.motion.seek([], 0.)
-            farm.last = None
-            self.world.root.setProperty("windGlyphs", [])
+            self.demo_sample = None
+            if self.world and self.world.farm:
+                self.world.farm.motion.seek([], 0.)
+                self.world.farm.last = None
+                self.world.root.setProperty("windGlyphs", [])
+            if self.unreal and self.unreal.motion:
+                self.unreal.motion.seek([], 0.)
             self._hint()
+            if self.pose is not None and not self.map.record and not self.map.read_only:
+                self.demo_pose.emit(self.pose, 0.)
             self.display(self.pose, self.rows, self.preview)
 
     def _step(self):
@@ -211,17 +296,28 @@ class WorldPanel(QWidget):
             return
         sample = self.samples[int(t*60)]
         pose = sample["pose"]
-        if self.world.farm.last == sample["t"] and self.world.farm.motion.rows is self.samples:
+        if self.demo_sample is sample:
             return
-        self.world.display(pose)
-        self.world.animate(pose, t, timeline=self.samples)
+        self.demo_sample = sample
+        self.clock = sample["t"]
+        self.demo_pose.emit(pose, self.clock)
+        if self.stack.currentWidget() is self.world and self.world.farm:
+            self.world.display(pose)
+            self.world.animate(pose, self.clock, timeline=self.samples)
+            self._sync_mounts(pose, self.clock)
         if self.unreal:
             self.unreal.present()
-        rpm = self.world.farm.motion.plants.rpm
+        rpm = sample["rpm"]
         self.hint.setText(f"合成演示 · {t:.1f} s · {np.mean(rpm):.0f} RPM")
 
     def display(self, pose, rows, preview=None, t=None):
         self.pose, self.rows, self.preview = pose, rows, preview
+        if self.demo.isChecked():
+            if self._can_demo():
+                self._step()
+            else:
+                self.demo.setChecked(False)
+            return
         planning = self.map.planning
         if self.map.record and self.map.record.streams.get("scans"):
             count = "缺测" if planning.xyz is None else f'{len(planning.xyz)} 点 · {planning.scan["t"]:.3f} s'
@@ -234,14 +330,7 @@ class WorldPanel(QWidget):
         if self.stack.currentWidget() is self.world:
             from ..render3d import solid
 
-            editor = self.world.farm is not None and not (self.map.record or self.map.read_only)
-            self.demo.setVisible(editor)
-            if self.demo.isChecked():
-                if editor:
-                    self._step()
-                else:
-                    self.demo.setChecked(False)
-                return
+            self.demo.setVisible(self.world.farm is not None and self._can_demo())
             marks = [solid(value["pose"][:3], [.07] * 3, STREAMS[key][1], shape="#Sphere", lit=False)
                      for key, value in rows.items() if value and key != "truth" and self.map.visible_layer(key)]
             self.world.display(pose, preview, marks)
@@ -257,5 +346,6 @@ class WorldPanel(QWidget):
                 self.hint.setText(f"电机 {source[status.source]} · {np.mean(status.rpm):.0f} RPM")
             self.world.planning(clock, self.map.planning.xyz,
                                 self.map.planning.lines)
+            self._sync_mounts(preview if preview is not None else pose, -1 if preview is not None else clock)
         if self.unreal:
             self.unreal.present()

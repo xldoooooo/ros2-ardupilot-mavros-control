@@ -1,0 +1,213 @@
+"""Audit plan denominators, video indexes and capture receipts without modifying a run."""
+
+from collections import Counter
+
+from ..recording import sha256
+from ..report import _link
+from .evidence import local_file, rows_of
+
+
+def coverage_rows(plan, score):
+    """Keep every planned identifier, even when the scorer omitted a row."""
+    keys = (
+        "passed",
+        "covered_length_m",
+        "distance_m",
+        "trajectory_gaps",
+        "clearance",
+        "pad_error_m",
+        "originals_expected",
+        "valid_originals",
+        "valid_checkpoints",
+        "duplicates",
+        "wrong_aisle",
+        "visibility_model",
+        "calibrations",
+        "exposures",
+        "scope",
+    )
+    result = {k: score[k] for k in keys if k in score}
+    result["planned_length_m"] = plan.get("planned_length_m")
+    errors = list(score.get("errors") or [])
+    for field, key in (
+        ("aisles", "aisle_id"),
+        ("cells", "cell_id"),
+        ("transitions", "id"),
+        ("checkpoints", "index"),
+    ):
+        planned, actual = plan.get(field, []), score.get(field, [])
+        counts = Counter(row[key] for row in actual)
+        if score and counts != Counter(row[key] for row in planned):
+            errors.append(f"{field} 评分对象缺失、重复或与计划不符")
+        unique = {r[key]: r for r in actual if counts[r[key]] == 1}
+        result[field] = []
+        for item in planned:
+            # Coordinates and directions are frozen before flight. Never adopt shorter extents.
+            measured = unique.get(item[key], {})
+            result[field].append({**measured, **item})
+    result["errors"] = errors
+    if errors:
+        result["passed"] = False
+    return result
+
+
+def video_product(name, item, folder, output, stamps, rig_hash):
+    """Reconcile indexed PTS, source identities and actual MP4 bytes with the recorder."""
+    fields = (
+        "expected",
+        "received",
+        "written",
+        "decoded",
+        "missing",
+        "duplicates",
+        "out_of_order",
+        "wrong_route",
+        "video_sha256",
+        "encoder",
+        "queue_peak",
+        "error",
+        "effective_hz",
+        "max_gap_ms",
+        "source_hz",
+        "overload",
+        "required",
+        "first_seq",
+        "last_seq",
+    )
+    product = {k: item.get(k) for k in fields}
+    issues = []
+    video = local_file(folder, item.get("video_path"), (".mp4", ".mkv"))
+    frames = local_file(folder, item.get("frames_path"), (".jsonl",))
+    directory = folder / "cameras" / name
+    if video and not video.is_relative_to(directory):
+        video = None
+        issues.append("成品录像错路")
+    if frames and frames != directory / "frames.jsonl":
+        frames = None
+        issues.append("录像索引错路")
+    if not video:
+        issues.append("录像文件缺失或路径越界")
+    elif not item.get("video_sha256") or sha256(video) != item["video_sha256"]:
+        issues.append("录像摘要缺失或不符")
+    if not frames:
+        issues.append("逐帧索引缺失或路径越界")
+    if item.get("error"):
+        issues.append(str(item["error"]))
+    if any(item.get(k) for k in ("missing", "duplicates", "out_of_order", "wrong_route", "overload")):
+        issues.append("录像回执包含丢失、重复、逆序、错路或过载")
+    count = 0
+    base_ns = prev_pts = prev_seq = None
+    video_url = _link(video, output) if video else None
+    mismatches = 0
+    first_bad = None
+    if frames:
+        for row in rows_of(frames, issues, ("camera_id", "seq", "exposure_ns", "frame", "pts_ms")):
+            ns, seq, pts = row.get("exposure_ns"), row.get("seq"), row.get("pts_ms")
+            if base_ns is None:
+                base_ns = ns
+            candidates = stamps.get(ns, [])
+            cap = candidates[0][2].get(name) if len(candidates) == 1 else None
+            if (
+                not cap
+                or cap.error
+                or cap.seq != seq
+                or cap.frame != row.get("frame")
+                or cap.session != row.get("session_id")
+                or cap.digest != row.get("sha256")
+                or cap.t != row.get("t")
+                or cap.source_s != row.get("source_s")
+                or row.get("camera_id") != name
+                or row.get("rig_hash") != rig_hash
+                or pts is None
+                or pts != round((ns - base_ns) / 1e6)
+                or (prev_pts is not None and pts <= prev_pts)
+                or (prev_seq is not None and seq != prev_seq + 1)
+            ):
+                mismatches += 1
+                if first_bad is None:
+                    first_bad = row.get("t")
+            elif cap.retained_event and not cap.path:
+                cap.pts_ms, cap.video = pts, video_url
+            prev_seq, prev_pts = seq, pts
+            count += 1
+    if not count or any(item.get(k) != count for k in ("expected", "received", "written", "decoded")):
+        issues.append("应收、实收、写入、解码和逐帧索引数量不匹配或为空")
+    if mismatches:
+        issues.append(f"{mismatches} 条索引与曝光、序号或 PTS 不符")
+    product.update(
+        video=video_url,
+        frames=_link(frames, output) if frames else None,
+        checked=count,
+        issues=issues,
+        first_bad=first_bad,
+    )
+    return product
+
+
+def attach_visibility(path, score, stamps, warnings):
+    """Index the widest in-aisle witness by cell and camera, with no out-of-aisle credit."""
+    cells = {cell["cell_id"]: cell for cell in score.get("cells", [])}
+    dependencies = ("camera_id", "exposure_ns", "seq", "frame", "segments")
+    mismatched = 0
+    for row in rows_of(path, warnings, dependencies):
+        camera = row["camera_id"]
+        rows = stamps.get(row["exposure_ns"], [])
+        cap = rows[0][2].get(camera) if len(rows) == 1 else None
+        if not cap or (cap.frame, cap.seq) != (row["frame"], row["seq"]):
+            mismatched += 1
+            continue
+        if cap.error:
+            continue
+        cap.segments = []
+        for ident, a, b in row["segments"]:
+            if ident not in cells or a >= b:
+                mismatched += 1
+                continue
+            cap.segments.append([ident, round(a, 4), round(b, 4)])
+            witnesses = cells[ident].setdefault("witnesses", {})
+            if camera not in witnesses or b - a > witnesses[camera]["length_m"]:
+                witnesses[camera] = {"group": rows[0][0], "seq": cap.seq, "length_m": b - a, "t": cap.t}
+    if mismatched:
+        warnings.append(f"{mismatched} 条可见区间无法关联曝光，已跳过")
+
+
+def capture_issues(cameras, specs, capture):
+    """Use the source's demand count. Unsubscribed slots are not missing frames."""
+    issues = []
+    sources = capture.get("cameras", {})
+    for name, stats in cameras.items():
+        source = sources.get(name, {})
+        required = specs.get(name, {}).get("required")
+        if required and not source:
+            issues.append(f"{name} 缺少采集回执")
+        if required and not stats["available"]:
+            issues.append(f"{name} 没有可用原片")
+        if source and any(source.get(k) != stats["available"] for k in ("expected", "delivered", "decoded")):
+            issues.append(f"{name} 应收、交付、解码和可用索引数量不匹配")
+        if source.get("missing") or source.get("drops") or source.get("error"):
+            issues.append(f"{name} 采集回执记录了缺帧或异常")
+        if source.get("out_of_order") or stats["out_of_order"]:
+            issues.append(f"{name} 曝光到达逆序")
+    return issues
+
+
+def gates(record, sortie):
+    """Expose independent evidence; 08 alone is not an overall acceptance verdict."""
+    g = sortie.get("clearance") or {}
+    legacy = record["legacy"]
+    pts = sortie["points"]
+    products = sortie["products"]
+    business = sortie["terminal"] == "08" and sortie["landed"] if sortie.get("terminal") else None
+    if record["landed"] is False:
+        business = False
+    checked = bool(pts) and all(p["id"] and not p["receipt_errors"] for p in pts)
+    return {
+        "business": business,
+        "clearance": None if g.get("clearance_m") is None else not g.get("collision") and g["clearance_m"] > 0,
+        "coverage": sortie["coverage"].get("passed"),
+        "receipts": checked and not sortie["receipt_issues"] if pts else None,
+        "recording": None
+        if legacy or not products
+        else all(not p["issues"] for p in products.values() if p.get("required")),
+        "capture": None if legacy else not record["capture_issues"] and not record["failures"],
+    }

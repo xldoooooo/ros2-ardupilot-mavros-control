@@ -32,7 +32,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..camera import Projection, Renderer, image_camera, load_camera, scene_camera
-from ..experiment import load_experiment
+from ..experiment import load_experiment, navigation_lenses
 from ..field import FlightReplay
 from ..frames import read_results
 from ..line.overlay import image_result
@@ -45,6 +45,7 @@ from .gimbal import GimbalPanel
 from .image_view import CameraView
 from .map_view import MapView, prepare_track
 from .processes import Child, prepare_run, run_name
+from .rig_replay import RigPanel
 from .routes import compare_routes, replay_routes
 from .settings import (
     CORRECTION,
@@ -60,6 +61,7 @@ from .ui import STREAMS, STYLE, button, combo, decimal, details, label, panel, r
 from .world_panel import WorldPanel, preview_pose
 
 FILE_ERRORS = (OSError, ValueError, TypeError, IndexError, KeyError, AttributeError, yaml.YAMLError)
+LAYOUTS = PLATFORM / "layouts"  # Built-ins are templates. Save edited plans under a new name.
 
 
 def _summary(text):
@@ -176,6 +178,14 @@ class WorkbenchWindow(QMainWindow):
         self.badge = label("编辑预览", "badge")
         self.scenes = button("场景")
         scenes = QMenu(self.scenes)
+        factories = scenes.addMenu("全场巡检")
+        for name, title in (("fuyang", "富阳 · 五廊"), ("jiande", "建德 · 五廊"),
+                            ("two", "两廊 · 换廊验证"), ("three", "三廊 · 自定义示例"),
+                            ("lettuce", "生菜 · 合成预设")):
+            factories.addAction(title, lambda _=False, n=name: self.load_scene(LAYOUTS / f"{n}.json"))
+        factories.addSeparator()
+        factories.addAction("打开布局或草稿…", self.pick_layout)
+        scenes.addSeparator()
         for path in sorted(SCENES.glob("*.yaml")):
             scenes.addAction(path.stem, lambda _=False, p=path: self.load_scene(p.stem))
         scenes.addSeparator()
@@ -264,6 +274,11 @@ class WorkbenchWindow(QMainWindow):
             self.world.unreal.stopped.connect(self._finish_close)
         map_box.addWidget(self.world, 1)
         self.transport = Transport()
+        if self.world.unreal:
+            self.world.unreal.transport = self.transport
+            # A seek pauses and changes time together. Publish the final cursor only.
+            self.transport.playback.connect(self.world.unreal.present, Qt.ConnectionType.QueuedConnection)
+            self.transport.realtime.connect(self.world.unreal.present, Qt.ConnectionType.QueuedConnection)
         self.image = CameraView()
         image_panel, image_box = panel()
         image_box.addLayout(self.image.toolbar)
@@ -273,6 +288,10 @@ class WorkbenchWindow(QMainWindow):
         self.gimbal.warning.connect(self.warn)
         cameras = _split(image_panel, self.gimbal, [260, 260], Qt.Orientation.Vertical)
         self.gimbal.hide()
+        self.rig_panel = RigPanel(self.transport)
+        self.rig_panel.warning.connect(self.warn)
+        cameras.addWidget(self.rig_panel)
+        cameras.setStretchFactor(2, 1)
         upper = _split(self.map_panel, cameras, [910, 590])
 
         self.pose = PosePanel()
@@ -312,6 +331,7 @@ class WorkbenchWindow(QMainWindow):
         self.map.moved.connect(lambda x, y: self.pose.move([x, y, *self.pose.pose()[2:]]))
         self.pose.home.clicked.connect(self.home)
         self.pose.moved.connect(self.preview)
+        self.world.demo_pose.connect(self._demo_preview)
         self.image.preview_ready.connect(self.preview_ready)
         self.image.info.clicked.connect(self.inspect_frame)
         self.image.source.currentIndexChanged.connect(self.redraw)
@@ -357,10 +377,16 @@ class WorkbenchWindow(QMainWindow):
     def editing(self):
         return not self.attached and self.record is None and self.video is None and self.pending is None
 
-    def attach_session(self):
+    def attach_session(self, manifest=None):
         """Lock this instance to local observation, with no experiment or control actions."""
         self.attached = True
         self.map.read_only = True
+        self.world.demo.setChecked(False)
+        self.world.demo.hide()
+        if manifest:
+            self.options = manifest["experiment"]
+            if self.world.unreal:
+                self.world.unreal.bind(self.options, manifest["station_id"])
         for shortcut in self.findChildren(QShortcut):
             shortcut.setEnabled(False)
         for widget in (self.start, self.stop, self.mode, self.scenes, self.history, self.settings, self.export,
@@ -368,11 +394,15 @@ class WorkbenchWindow(QMainWindow):
             widget.hide()
         self.live_controls.show()
         self._session_badge()
-        self.world.mode.setCurrentIndex(1)
+        if not self.map.scene.get("layout_hash"):
+            self.world.mode.setCurrentIndex(1)
         self.setWindowTitle("巡检仿真 · 只读工作台")
 
     def _session_badge(self):
         self.badge.setText("冻结观察 · 后台继续飞行" if self.session_paused() else "会话观察 · 只读")
+        if self.world.unreal:
+            self.world.unreal.live_pause = self.session_paused()
+            self.world.unreal.present()
 
     def session_paused(self):
         return self.live_freeze.isChecked()
@@ -383,10 +413,16 @@ class WorkbenchWindow(QMainWindow):
             return
         if scene is not None:
             self.map.set_scene(scene)
-            camera = image_camera(scene_camera(scene, self.camera), self.options["video"])
-            self.world.set_scene(scene, camera)
+            camera = self._preview_camera(scene)
+            self.world.set_scene(scene, camera, rig=self.options.get("camera_rig"),
+                                 sensors=self.options.get("sensors", "all"))
             try:
-                self.renderer = Renderer(scene, camera)
+                # Route drafts do not change a frozen factory's ground, camera or collision boxes.
+                if scene.get("layout_hash") and scene["layout_hash"] == self.editor.scene.get("layout_hash"):
+                    if self.renderer is None or self.renderer.camera != camera:
+                        self.renderer = Renderer(self.editor.scene, camera)
+                else:
+                    self.renderer = Renderer(scene, camera)
             except FILE_ERRORS as exc:
                 self.renderer = None
                 self.warn(f"预览不可用  {exc}")
@@ -442,7 +478,7 @@ class WorkbenchWindow(QMainWindow):
         self.alignment.setVisible(self.other is not None)
         self.match.setVisible(self.other is not None)
         self.transport.setVisible(replaying or video)
-        self.image.lens.setVisible(self.editing)
+        self.image.lens.setVisible(self.editing and not self.options.get("camera_rig"))
         self.image.info.setVisible(video or replaying)
         self.image.source.setVisible(self.other is not None)
         self.image.overlay.setVisible(not video)
@@ -453,12 +489,17 @@ class WorkbenchWindow(QMainWindow):
         if self.editing:
             self.badge.setText("编辑预览")
             opts = f"种子 {self.seed}   ·   {self.options['video']['fps']:g} Hz"
+            if rig := self.options.get("camera_rig"):
+                opts += f"   ·   {rig['aircraft_id']} / {rig['rig_hash'][:8]}"
             action = ("已知轨迹，未运行 EKF 和校准服务", CORRECTION[self.options["correction"]],
                       "固定当前位姿，未运行 EKF 和校准服务")[self.mode.currentIndex()]
             if self.mode.currentIndex() == 1:
                 action = STRATEGY[strategy_key(self.options)] + " · " + action
             name = self.editor.scene["name"] + (" *" if self.editor.dirty else "")
-            self.context.setText(f"{name}    /    {self.camera['name']}    ·    {opts}    ·    {action}")
+            if layout := self.editor.scene.get("world", {}).get("layout"):
+                name += f"   ·   {len(layout['aisles'])} 廊   ·   修订 {layout['revision']}"
+            lens = rig["rig_id"] if rig else self.camera["name"]
+            self.context.setText(f"{name}    /    {lens}    ·    {opts}    ·    {action}")
             self._view_tip()
         elif video:
             self.badge.setText("实拍回放")
@@ -526,6 +567,24 @@ class WorkbenchWindow(QMainWindow):
             if path:
                 self.load_scene(path)
 
+    def pick_layout(self):
+        """Open even an invalid draft for repair, without replacing the current scene."""
+        if self.pending is not None:
+            return
+        path, _ = QFileDialog.getOpenFileName(self, "打开巡检布局", str(LAYOUTS), "布局 (*.json *.yaml *.yml)")
+        if path:
+            from ..layout import load_layout
+            from .editor import LayoutDialog
+
+            try:
+                layout = load_layout(path, draft=True)
+                dialog = LayoutDialog(self, layout)
+                if dialog.exec() and self.load_scene(dialog.value):
+                    self.editor.saved = None
+                    self.controls()
+            except FILE_ERRORS as exc:
+                self.warn(f"无法读取巡检布局  {exc}")
+
     def load_tag_example(self, case):
         """Load the same inputs as the batch runner, leaving launch to the operator."""
         try:
@@ -544,6 +603,8 @@ class WorkbenchWindow(QMainWindow):
             self.warn(f"无法载入示例  {exc}")
 
     def load_scene(self, source):
+        if self.pending is not None or self.attached:
+            return False
         try:
             scene = load_scene(source)
         except FILE_ERRORS as exc:
@@ -555,12 +616,14 @@ class WorkbenchWindow(QMainWindow):
         self.scene_path = None
         if not isinstance(source, dict) and Path(source).is_file():
             path = Path(source).resolve()
-            if not (path.parent / "manifest.json").exists() and path.parent != SCENES:
+            if not (path.parent / "manifest.json").exists() and path.parent not in (SCENES, LAYOUTS):
                 self.scene_path = path
+        if scene.get("layout_hash"):
+            self.world.mode.setCurrentIndex(0)
         self.editor.set_scene(scene)
         self.map.fit()
         self.home()
-        if scene.get("world", {}).get("model") == "factory":
+        if scene.get("world", {}).get("model") == "factory" and not scene.get("layout_hash"):
             self.world.mode.setCurrentText("自由")
         return True
 
@@ -575,7 +638,8 @@ class WorkbenchWindow(QMainWindow):
         if not path and draft and not as_copy:
             path = self.scene_path
         if not path:
-            path, _ = QFileDialog.getSaveFileName(self, "保存场景副本", f"{source['name']}.yaml",
+            suffix = "json" if source.get("layout_hash") else "yaml"
+            path, _ = QFileDialog.getSaveFileName(self, "保存场景副本", f"{source['name']}.{suffix}",
                                                   "场景 (*.yaml *.yml *.json)")
         if not path:
             return False
@@ -615,21 +679,31 @@ class WorkbenchWindow(QMainWindow):
         dialog = Settings(self, self.options, self.seed)
         if dialog.exec():
             self.options = dialog.options
+            if self.options["camera_rig"] or self.options["inspection"]:
+                self.mode.setCurrentIndex(1)
             self.seed = self.editor.seed = dialog.seed.value()
             self._scene_changed(self.editor.scene)
+
+    def _preview_camera(self, scene):
+        """Honor a navigation instance's own mount and output grid when one is selected."""
+        lens = navigation_lenses(self.options)[0] if self.options.get("camera_rig") else scene_camera(scene, self.camera)
+        return image_camera(lens, self.options["video"])
 
     def _scene_changed(self, scene):
         self.banner.hide()
         self.map.set_scene(scene, reset=False)
         self.controls()
         try:
-            self.renderer = Renderer(scene, image_camera(scene_camera(scene, self.camera), self.options["video"]))
+            self.renderer = Renderer(scene, self._preview_camera(scene))
         except FILE_ERRORS as exc:
             self.renderer = None
             self.image.clear(str(exc))
             self.warn(str(exc))
         self.world.set_scene(scene, self.renderer.camera if self.renderer else self.camera,
-                             fit=not self.editor.dirty)
+                             fit=not self.editor.dirty, rig=self.options.get("camera_rig"),
+                             sensors=self.options.get("sensors", "all"))
+        if self.world.unreal:
+            self.world.unreal.bind(self.options)
         self.preview(self.pose.pose())
 
     def home(self):
@@ -643,6 +717,7 @@ class WorkbenchWindow(QMainWindow):
     def preview(self, pose):
         if not self.editing:
             return
+        self.world.demo.setChecked(False)
         camera = self.renderer.camera if self.renderer else self.camera
         footprint, _ = Projection(pose, camera, self.editor.scene["ground_z"]).footprint()
         self.map.display(0., {"truth": {"pose": pose}}, footprint)
@@ -650,8 +725,20 @@ class WorkbenchWindow(QMainWindow):
         if self.renderer:
             self.image.preview(self.renderer, pose, self.options["video"]["effects"], self.seed)
 
+    def _demo_preview(self, pose, t):
+        """Display the synthetic sample without mutating the editor pose or its saved route."""
+        if not self.editing:
+            return
+        self.image.playing = self.world.demo.isChecked()
+        self.map.display(t, {"truth": {"pose": pose}}, [])
+        if self.renderer:
+            self.image.preview(self.renderer, pose, self.options["video"]["effects"], self.seed, t)
+
     def preview_ready(self, annotations, elapsed):
         if not self.editing:
+            return
+        if self.world.demo.isChecked():
+            self.performance.setText(f"演示 · {self.world.clock:.2f} s")
             return
         self.map.display(0., {"truth": {"pose": self.pose.pose()}}, annotations["footprint"])
         self.performance.setText(f"单帧渲染与标注  {elapsed*1000:.1f} ms")
@@ -661,7 +748,10 @@ class WorkbenchWindow(QMainWindow):
             return
         self._leave_replay()
         self.map.set_scene(self.editor.scene)
-        self.world.set_scene(self.editor.scene, self.renderer.camera if self.renderer else self.camera)
+        self.world.set_scene(self.editor.scene, self.renderer.camera if self.renderer else self.camera,
+                             rig=self.options.get("camera_rig"), sensors=self.options.get("sensors", "all"))
+        if self.world.unreal:
+            self.world.unreal.bind(self.options)
         self.controls()
         self.preview(self.pose.pose())
 
@@ -671,7 +761,7 @@ class WorkbenchWindow(QMainWindow):
         manifest = self.record.manifest
         self.camera = load_camera(manifest["camera"])
         self.options = load_experiment(manifest["experiment"])
-        if "image_camera" not in manifest:
+        if "image_camera" not in manifest and not self.options.get("camera_rig"):
             self.options["video"]["rectify"] = False
         if self.options["calibration"]:
             sensor = self.record.path / "sensor_calibration.yaml"
@@ -689,6 +779,11 @@ class WorkbenchWindow(QMainWindow):
         self.rviz.stop()
         self.image.clear()
         self.gimbal.reset()
+        self.rig_panel.reset()
+        self.transport.set_range([], [], 0.)
+        with QSignalBlocker(self.transport):
+            self.transport.move(0.)
+        self.transport.live(False)
         self.routes = []
         self.route_mode.hide()
         self.route_info.hide()
@@ -768,7 +863,10 @@ class WorkbenchWindow(QMainWindow):
 
     def _load_products(self, record):
         """Make clearance and media evidence independently seekable after validation."""
-        self.gimbal.load(record)
+        if record.manifest["experiment"].get("camera_rig"):
+            self.rig_panel.load(record)
+        else:
+            self.gimbal.load(record)
         try:
             self.routes = replay_routes(record, self.map.scene)
             if self.routes:
@@ -798,14 +896,33 @@ class WorkbenchWindow(QMainWindow):
             record = Recording(_directory(path))
             scene = load_scene(record.manifest["scene"])
             load_camera(record.manifest["camera"])
+            layout_hash = record.manifest.get("layout_hash", record.manifest["scene"].get("layout_hash"))
+            if layout_hash and layout_hash != scene.get("layout_hash"):
+                raise ValueError("记录布局摘要与场地快照不匹配")
+            options = record.manifest["experiment"]
+            rig = options.get("camera_rig")
+            if rig is not None or record.manifest.get("rig_hash"):
+                from ..camera_rig import CameraRig
+
+                if not isinstance(rig, dict) or not rig.get("rig_hash"):
+                    raise ValueError("记录缺少冻结的相机装配，不能使用当前预设替代")
+                assembly = CameraRig(rig, options.get("sensors", "all"))
+                if record.manifest.get("rig_hash", assembly.rig_hash) != assembly.rig_hash:
+                    raise ValueError("记录相机摘要与装配快照不匹配")
         except FILE_ERRORS as exc:
             self.warn(f"无法载入记录  {exc}")
             return False
         self._leave_replay()
         self.record = record
         self.map.set_scene(scene)
-        self.world.set_scene(scene, record.manifest.get("image_camera", record.manifest["camera"]))
-        if not live:
+        self.world.set_scene(scene, record.manifest.get("image_camera", record.manifest["camera"]),
+                             rig=rig, sensors=options.get("sensors", "all"))
+        if self.world.unreal:
+            self.world.unreal.bind(options, record.manifest.get("station_id"))
+        if live:
+            owned = self.pending is not None and self.pending.resolve() == record.path.resolve()
+            self.rig_panel.load(record, live=True, owned=owned)
+        else:
             self._load_products(record)
         if record.changed_assets():
             self.warn("纹理缺失或版本有变化，原始图像仍可回放。复现实验前请核对素材哈希。")
@@ -908,7 +1025,8 @@ class WorkbenchWindow(QMainWindow):
         scene = self.routes[selected - 1 if selected else active].scene
         if self.map.scene is not scene:
             self.map.set_scene(scene, reset=False)
-            self.world.set_scene(scene, self.world.camera, fit=False)
+            self.world.set_scene(scene, self.world.camera, fit=False, rig=self.world.camera_rig,
+                                 sensors=self.world.sensors)
 
     def display(self, t):
         """The cursor is always in A seconds. Match B by time or by a directed leg."""
@@ -930,6 +1048,7 @@ class WorkbenchWindow(QMainWindow):
             other_t = aligned_time(self.record, self.other, t, bool(self.alignment.currentIndex()))
             self.match.setText("B 无匹配" if other_t is None else f"B {other_t:.3f} s")
         self.gimbal.display(t)
+        self.rig_panel.display(t)
         self.trace.display(t)
         self.evidence.display(t, other_t)
         rows = {k: self.record.at(k, t) for k in STREAMS}
@@ -946,6 +1065,19 @@ class WorkbenchWindow(QMainWindow):
         else:
             source, image_t = self.record, t
         frame = _frame_at(source, image_t)
+        if source is self.record and self.rig_panel.index and frame is not None:
+            try:
+                name = frame["camera_id"]
+                if self.rig_panel.index.cameras[name]["role"] != "navigation":
+                    raise ValueError("下视帧来源不符")
+                self.rig_panel.index.validate(name, frame)
+                if self.rig_panel.event:
+                    expected = self.rig_panel.event[1]["images"][name]
+                    if any(frame[k] != expected[k] for k in ("exposure_ns", "seq", "sha256", "sample_ns")):
+                        raise ValueError("抓拍与下视帧非同次曝光")
+            except (ImportError, *FILE_ERRORS) as exc:
+                frame = None
+                self.warn(f"下视原片受限  {exc}")
         self.image.info.setEnabled(frame is not None)
         self.frame_details = None
         if frame and frame.get("path"):
@@ -1036,11 +1168,20 @@ class WorkbenchWindow(QMainWindow):
             return
         try:
             mode = ("sample", "sitl", "sample")[self.mode.currentIndex()]
+            self.world.demo.setChecked(False)
             options = load_experiment(self.options)
             if options["video"]["backend"] == "egl" and (
                 flight or mode != "sitl" or self.editor.scene.get("world", {}).get("model") != "factory"
             ):
                 raise ValueError("EGL 成像需选择工厂 GLB 场景和 SITL，其他模式请取消 EGL。")
+            if options["video"]["backend"] == "ue" and (
+                flight or mode != "sitl" or not self.editor.scene.get("world", {}).get("crop")
+            ):
+                raise ValueError("UE 科研成像需要本地 SITL 和已导出的种植场景。")
+            if mode == "sitl" and self.editor.scene.get("layout_hash"):
+                from ..sitl.mission import layout_preflight
+
+                layout_preflight(self.editor.scene, options)
             if not flight and options["native_planner"]:
                 if "lidar" not in self.editor.scene.get("world", {}):
                     raise ValueError("原生规划实验需要配置 world.lidar，例如 aisle 场景。")
@@ -1050,7 +1191,8 @@ class WorkbenchWindow(QMainWindow):
                 options = load_experiment({"video": options["video"], "calibration": options["calibration"]})
             elif mode == "sample":
                 options["sample"]["pose"] = self.pose.pose() if self.mode.currentIndex() == 2 else None
-            output, args = prepare_run(self.editor.scene, self.camera, mode, options, self.seed, flight=flight)
+            camera = navigation_lenses(options)[0] if options.get("camera_rig") else self.camera
+            output, args = prepare_run(self.editor.scene, camera, mode, options, self.seed, flight=flight)
             self.experiment.launch(args)
         except (RuntimeError, *FILE_ERRORS) as exc:
             self.warn(str(exc))
@@ -1155,6 +1297,7 @@ class WorkbenchWindow(QMainWindow):
         self.image.shutdown()
         self.gimbal.capture.shutdown()
         self.gimbal.reset()
+        self.rig_panel.reset()
         self.plot_worker.shutdown(wait=True, cancel_futures=True)
         if self.video:
             self.video.close()

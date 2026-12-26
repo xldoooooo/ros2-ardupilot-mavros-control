@@ -49,6 +49,7 @@ class Transport(QWidget):
 
     changed = Signal(float)
     realtime = Signal(bool)
+    playback = Signal()
 
     def __init__(self):
         super().__init__()
@@ -62,6 +63,7 @@ class Transport(QWidget):
         self.speed = combo(["0.1×", "0.25×", "0.5×", "1×", "2×", "4×", "8×"])
         self.speed.setCurrentIndex(3)
         self.speed.currentIndexChanged.connect(self.anchor)
+        self.speed.currentIndexChanged.connect(self.playback)
         self.freeze = button("跟随实时", self.switch_live, checkable=True,
                              tip="取消跟随后只冻结显示，后台实验继续运行")
         self.prev_event = button("上个事件", lambda: self.step(-1, event=True))
@@ -129,8 +131,11 @@ class Transport(QWidget):
         self.changed.emit(self.t)
 
     def pause(self):
+        active = self.timer.isActive()
         self.timer.stop()
         self.play.setText("播放")
+        if active:
+            self.playback.emit()
 
     def seek(self, t):
         self.detach()
@@ -151,12 +156,14 @@ class Transport(QWidget):
         self.anchor()
         self.timer.start()
         self.play.setText("暂停")
+        self.playback.emit()
 
     def advance(self):
         speed = float(self.speed.currentText()[:-1])
-        self.move(self.from_time + (time.monotonic()-self.started)*speed)
-        if self.t >= self.duration:
+        target = self.from_time + (time.monotonic()-self.started)*speed
+        if target >= self.duration:
             self.pause()
+        self.move(target)
 
     def step(self, direction, *, event=False):
         times = self.events if event else self.frames

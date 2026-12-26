@@ -124,10 +124,10 @@ def replay_routes(record, scene):
         source = _station_routes(record, events, scene)
     else:
         return []
-    lines = [
+    lines = scene["lines"] if scene.get("layout_hash") else [
         dict(
             points=points.tolist(),
-            **{k: line[k] for k in ("color", "width") if k in line},
+            **{k: line[k] for k in ("color", "width", "defects") if k in line},
         )
         for line, points in zip(scene["lines"], line_paths(scene), strict=True)
     ]

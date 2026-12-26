@@ -16,7 +16,9 @@ Item {
     property var trackB: null
     property string mode: "自由"
     property var active: preview || vehicle
-    property var optics: mode === "下视" ? scene.down : mode === "云台" ? scene.gimbal : null
+    property var mountedOptic: null
+    property var mountedFrusta: null
+    property var optics: mode === "下视" ? scene.down : mode === "云台" ? (mountedOptic || scene.gimbal) : null
     property bool onboard: optics !== null && optics !== undefined
     property bool cutaway: true
     property bool annotations: true
@@ -30,6 +32,7 @@ Item {
     property bool imported: !!crop || (!!scene.factory && loader.status === RuntimeLoader.Success)
     property var rotors: []
     property quaternion stabilizer: Qt.quaternion(1,0,0,0)
+    property quaternion stabilizer2: Qt.quaternion(1,0,0,0)
     property real fanDegrees: 0
     property bool running: false
     property var windGlyphs: []
@@ -142,7 +145,8 @@ Item {
             delegate: Assembly {
                 property var prop: modelData.rotor >= 0 ? root.rotors[modelData.rotor] : null
                 property real halfAngle: prop ? prop.degrees*Math.PI/360 : 0
-                rotation: modelData.gimbal ? root.stabilizer :
+                rotation: modelData.gimbal2 ? root.stabilizer2 :
+                          modelData.gimbal ? root.stabilizer :
                           Qt.quaternion(Math.cos(halfAngle),0,Math.sin(halfAngle),0)
                 opacity: prop ? 1-prop.blend : 1
                 visible: opacity > 0
@@ -179,7 +183,7 @@ Item {
             materials: DefaultMaterial { lighting: DefaultMaterial.NoLighting; diffuseColor: "#66ff86" }
         }
         Repeater3D {
-            model: root.annotations && !root.onboard ? root.scene.frusta : []
+            model: root.annotations && !root.onboard ? (root.mountedFrusta || root.scene.frusta) : []
             delegate: Solid {}
         }
     }
@@ -245,8 +249,8 @@ Item {
                 id: sensor
                 position: root.onboard ? root.optics.at : Qt.vector3d(0, 0, 0)
                 rotation: !root.onboard ? Qt.quaternion(1, 0, 0, 0) :
-                          root.crop && root.mode === "云台" ? root.stabilizer.times(root.optics.rotation)
-                                                          : root.optics.rotation
+                          root.crop && root.mode === "云台" && !root.mountedOptic
+                              ? root.stabilizer.times(root.optics.rotation) : root.optics.rotation
                 clipNear: 2
                 clipFar: 10000
                 left: root.onboard ? root.optics.left * clipNear : -1

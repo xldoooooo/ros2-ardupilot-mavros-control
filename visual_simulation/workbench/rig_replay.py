@@ -1,0 +1,403 @@
+"""Replay a frozen assembly's original JPEGs on the common exposure clock.
+
+The navigation channel stays in the existing algorithm view. A pair of
+selectable channels follows it without duplicating either media or detections.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from bisect import bisect_right, insort_right
+from fractions import Fraction
+from math import isfinite
+from operator import itemgetter
+from pathlib import Path
+from threading import Lock
+
+from PySide6.QtCore import QSignalBlocker, QTimer, Signal
+from PySide6.QtWidgets import QFrame, QVBoxLayout
+
+from ..camera_rig import ExposureClock, cameras
+from ..field import FlightReplay
+from ..recording import sha256
+from .image_view import CameraView
+from .ui import button, combo, details, label, panel, row
+
+READ_ERRORS = (ImportError, KeyError, OSError, ValueError, TypeError, IndexError, AttributeError)
+
+
+class ExposureMovie:
+    """Map the actual camera sequence to its recorded PTS, with no nominal-rate resampling."""
+
+    def __init__(self, folder, stream, inspection, index):
+        self.path = index.path(stream["video_path"], folder)
+        self.digest = stream["video_sha256"]
+        self.frames = index.path(stream["frames_path"], folder)
+        self.start = inspection.get("start_t", float("-inf"))
+        self.end = inspection.get("end_t", float("inf"))
+        self.lock = Lock()
+        self.video = self.error = None
+
+    def _open(self):
+        """Only the camera's decoding worker reads or hashes a full recording."""
+        if sha256(self.path) != self.digest:
+            raise ValueError(f"录像摘要不符  {self.path.name}")
+        self.offsets = {}
+        with self.frames.open("rb") as stream:
+            for line in stream:
+                seq = json.loads(line)["seq"]
+                if seq in self.offsets:
+                    raise ValueError(f"录像索引重复曝光 #{seq}")
+                self.offsets[seq] = stream.tell() - len(line)
+        self.video = FlightReplay(self.path)
+        self.pts = {}
+        for i in range(len(self.video)):
+            meta = self.video.metadata(i)
+            stamp = round(meta["pts"] * Fraction(meta["time_base"]) * 1000)
+            if stamp in self.pts:
+                raise ValueError(f"录像 PTS 重复 {stamp} ms")
+            self.pts[stamp] = i
+
+    def read(self, frame):
+        with self.lock:
+            if not self.video and not self.error:
+                try:
+                    self._open()
+                except READ_ERRORS as exc:
+                    self.error = str(exc)
+            if self.error:
+                raise ValueError(self.error)
+            if frame["seq"] not in self.offsets:
+                raise ValueError(f'录像缺少曝光 #{frame["seq"]}')
+            with self.frames.open("rb") as stream:
+                stream.seek(self.offsets[frame["seq"]])
+                sample = json.loads(stream.readline())
+            identity = ("camera_id", "seq", "exposure_ns", "sha256", "session_id", "rig_hash")
+            if any(sample[k] != frame[k] for k in identity):
+                raise ValueError("录像索引与原曝光身份不符")
+            pts = sample["pts_ms"]
+            if pts not in self.pts:
+                raise ValueError(f"录像缺少 PTS {pts} ms")
+            pixels = self.video.read(self.pts[pts])
+            if pixels.shape[1::-1] != (frame["width"], frame["height"]):
+                raise ValueError("录像像素尺寸与装配不符")
+            return pixels
+
+    def close(self):
+        if self.video:
+            self.video.close()
+
+
+class ExposureIndex:
+    """Store cursor keys and byte offsets only. Rows can arrive out of time order."""
+
+    def __init__(self, record):
+        self.root = record.path.resolve()
+        options = record.manifest["experiment"]
+        self.rig_hash = options["camera_rig"]["rig_hash"]
+        self.plan_hash = record.manifest["scene"].get("inspection_plan", {}).get("plan_hash")
+        self.cameras = cameras(options["camera_rig"], options.get("sensors", "all"))
+        self.clock = ExposureClock(self.cameras)
+        self.event_only = options.get("rig_retention") == "events"
+        self.movies = {name: [] for name in self.cameras}
+        self.session = record.manifest.get("rig_pipeline", {}).get("session_id")
+        self.rows = {name: [] for name in self.cameras}
+        self.offsets = {}
+        self.events = {}
+
+    def path(self, relative, folder=None):
+        result = ((folder or self.root) / relative).resolve()
+        if Path(relative).is_absolute() or not result.is_relative_to(self.root):
+            raise ValueError(f"多路媒体路径越出当前记录  {relative}")
+        return result
+
+    def refresh(self, source="exposures.jsonl", channel=None):
+        path = self.path(source)
+        if channel is None and not path.exists():
+            return
+        problem = None
+        with path.open("rb") as stream:
+            offset = self.offsets.get(path, 0)
+            stream.seek(offset)
+            for line in stream:
+                if not line.endswith(b"\n"):
+                    break
+                start, offset = offset, offset + len(line)
+                self.offsets[path] = offset
+                try:
+                    data = json.loads(line)
+                    name = data["camera_id"]
+                    if name not in self.rows or channel and channel != name:
+                        raise ValueError(f"曝光索引错路  {name}")
+                    if not isfinite(data["t"]) or type(data["seq"]) is not int or data["seq"] < 0:
+                        raise ValueError(f"{name} 曝光时间或序号错误")
+                    if self.session is None:
+                        self.session = data["session_id"]
+                except (KeyError, ValueError, TypeError) as exc:
+                    # An incomplete final row is retried. A broken row cannot hide later channels.
+                    if problem is None:
+                        problem = f"{path.name} +{start}  {exc}"
+                    continue
+                item = (data["t"], data["seq"], path, start)
+                rows = self.rows[name]
+                if not rows or rows[-1] < item:
+                    rows.append(item)
+                else:
+                    insort_right(rows, item)
+        if problem:
+            raise ValueError(problem)
+
+    def validate(self, name, frame):
+        from ..inspection_media.rig_video import frame_path
+
+        camera = self.cameras[name]
+        if (frame["camera_id"] != name or frame["rig_hash"] != self.rig_hash
+                or frame["session_id"] != self.session
+                or frame["exposure_ns"] != self.clock.time_ns(name, frame["seq"])
+                or (frame["width"], frame["height"]) != (camera["width"], camera["height"])
+                or frame["path"] != frame_path(camera, frame["seq"])
+                or not isinstance(frame["sha256"], str) or len(frame["sha256"]) != 64):
+            raise ValueError(f"{name} 原片与装配、曝光或通道不符")
+        return self.path(frame["path"])
+
+    def at(self, name, t, photo=None):
+        """Resolve one causal exposure. Failed slots break continuity explicitly."""
+        rows = self.rows[name]
+        i = bisect_right(rows, t, key=itemgetter(0)) - 1
+        if i < 0 or t - rows[i][0] > 1.5 / self.cameras[name]["fps"]:
+            return None
+        _, seq, path, offset = rows[i]
+        if i and rows[i-1][:2] == rows[i][:2]:
+            raise ValueError(f"{name} 重复曝光 #{seq}")
+        with path.open("rb") as stream:
+            stream.seek(offset)
+            frame = json.loads(stream.readline())
+        if frame.get("status", "ok") != "ok":
+            raise ValueError(f"{name} 缺帧 #{seq} · {frame.get('reason', '未收到原片')}")
+        original = self.validate(name, frame)
+        if photo:
+            folder, event = photo
+            image = event["images"].get(name)
+            if not image:
+                return None
+            if any(image[k] != frame[k] for k in ("camera_id", "seq", "frame", "exposure_ns", "sample_ns",
+                                                 "t", "rig_hash", "session_id", "path", "sha256")):
+                raise ValueError(f"{name} 抓拍与曝光索引不符")
+            original = self.path(image["original_path"], folder)
+        return original, frame
+
+    def add_round(self, root, inspection):
+        """A business event is one index entry, even if it has several photographs."""
+        summary = json.loads(self.path("summary.json", root).read_text(encoding="utf-8"))
+        if (summary["rig_hash"] != self.rig_hash or summary.get("plan_hash") != self.plan_hash
+                or summary["command_id"] != inspection["command_id"]):
+            raise ValueError("多路媒体与本轮装配、布局或业务命令不符")
+        for name, stream in summary.get("per_camera", {}).items():
+            if stream.get("frames_path") and not (self.root / "exposures.jsonl").exists():
+                self.refresh(self.path(stream["frames_path"], root).relative_to(self.root), name)
+            if stream.get("video_path"):
+                self.movies[name].append(ExposureMovie(root, stream, inspection, self))
+        with self.path("events.jsonl", root).open(encoding="utf-8") as stream:
+            for line in stream:
+                item = json.loads(line)
+                eid = item["event_id"]
+                if (not eid or eid in self.events or item["command_id"] != inspection["command_id"]
+                        or item["rig_hash"] != self.rig_hash or item.get("plan_hash") != self.plan_hash):
+                    raise ValueError(f"抓拍事件重复或来源错误  {eid}")
+                stamps = {(f["exposure_ns"], f["sample_ns"], f["t"]) for f in item["images"].values()}
+                if len(stamps) != 1 or next(iter(stamps))[0] != item["exposure_ns"]:
+                    raise ValueError(f"抓拍来自不同时刻  {eid}")
+                self.events[eid] = (root, item)
+                yield next(iter(stamps))[2], item
+
+
+class RigPanel(QFrame):
+    """Display two independent channels at a time, including optional fixed observers."""
+
+    warning = Signal(str)
+
+    def __init__(self, transport):
+        super().__init__()
+        self.transport = transport
+        self.setObjectName("panel")
+        self.photos = combo([], tip="选择抓拍事件，同步跳转到该次曝光。拖动主时间轴后继续跟随原片。")
+        self.photos.activated.connect(self._select_photo)
+        self.source = combo(["原片", "录像"], tip="录像按每台相机独立的 PTS 精确解码，抓拍事件始终读取原片。")
+        self.source.activated.connect(lambda: self.display(self.transport.t))
+        self.preview = button("实时预览", checkable=True, tip="仅订阅当前两路画面，不影响下视算法与计划录像")
+        self.preview.clicked.connect(self._toggle_live)
+        self.preview_files = set()
+        self.heartbeat = QTimer(self, interval=1000)  # The worker expires abandoned subscriptions after 5 s.
+        self.heartbeat.timeout.connect(self._subscribe)
+        self.transport.realtime.connect(self._subscribe)
+        self.slots = row()
+        self.views = []
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(8, 6, 8, 6)
+        layout.setSpacing(3)
+        layout.addLayout(row(label("A · 多路曝光", "section"), self.photos, None, self.source, self.preview))
+        layout.addLayout(self.slots, 1)
+        self.reset()
+
+    def reset(self):
+        self.heartbeat.stop()
+        self._subscribe()
+        self.hide()
+        self.photos.clear()
+        self.photos.addItem("跟随时间轴")
+        for widget, _, view in self.views:
+            view.shutdown()
+            self.slots.removeWidget(widget)
+            widget.deleteLater()
+        self.views.clear()
+        if getattr(self, "index", None):
+            for movies in self.index.movies.values():
+                for movie in movies:
+                    movie.close()
+        self.index = self.event = None
+
+    def load(self, record, *, live=False, owned=False):
+        self.reset()
+        if not record.manifest["experiment"].get("camera_rig"):
+            return
+        try:
+            self.index = ExposureIndex(record)
+            self.index.refresh()
+        except READ_ERRORS as exc:
+            self.warning.emit(f"多路索引读取受限  {exc}")
+        if not self.index:
+            return
+        options = self.index.cameras
+        names = [name for name, c in options.items() if c["role"] != "navigation"
+                 and (not live or c["outputs"]["preview"])]
+        if not names:
+            return
+        if not live and (inspection := record.manifest.get("inspection")):
+            for i, current in enumerate(record.manifest.get("inspections", [inspection]), 1):
+                folder = self.index.root / "media"
+                title = ""
+                if "inspections" in record.manifest:
+                    folder /= f"round-{i:02d}"
+                    title = f"第 {i} 轮 · "
+                try:
+                    for t, event in self.index.add_round(folder, current):
+                        name = title + f'点 {event["point_no"]} · {event["photo_no"]}'
+                        self.photos.addItem(name, (t, event["event_id"]))
+                except READ_ERRORS as exc:
+                    self.warning.emit(f"{title}抓拍索引受限  {exc}")
+        self.source.setCurrentIndex(int(self.index.event_only))
+        self.source.setVisible(any(self.index.movies.values()))
+        self.preview.setChecked(True)
+        self.preview.setVisible(live and not self.index.event_only)
+        for i in range(min(2, len(names))):
+            widget, box = panel(name="channel", padding=0)
+            select = combo(names, tip="选择相机 ID，同一实例只显示一次")
+            select.setCurrentIndex(i)
+            select.activated.connect(lambda _index, item=select: self._switch(item))
+            view = CameraView(selector=select)
+            view.setMinimumSize(150, 90)
+            view.warning.connect(self.warning)
+            view.info.clicked.connect(lambda _checked=False, item=select: self._inspect(item.currentText()))
+            box.addLayout(view.toolbar)
+            box.addWidget(view, 1)
+            box.addWidget(view.caption)
+            self.slots.addWidget(widget, 1)
+            self.views.append((widget, select, view))
+        self.show()
+        if live and owned and not self.index.event_only:
+            self.heartbeat.start()
+            self._subscribe()
+
+    def _subscribe(self):
+        """Signal demand for this workbench's own live process only. Archives are read-only."""
+        wanted = set()
+        if (self.heartbeat.isActive() and self.transport.freeze.isChecked()
+                and self.isVisible() and self.preview.isChecked()):
+            wanted = {self.index.root / f".preview-{selector.currentText()}" for _, selector, _ in self.views}
+        for path in self.preview_files - wanted:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError as exc:
+                self.warning.emit(f"取消实时预览失败，等待订阅过期  {exc}")
+        self.preview_files.intersection_update(wanted)
+        for path in wanted:
+            try:
+                if path in self.preview_files:
+                    os.utime(path, follow_symlinks=False)
+                else:
+                    path.touch(exist_ok=False)
+                    self.preview_files.add(path)
+            except OSError as exc:
+                self.warning.emit(f"实时预览订阅受限  {exc}")
+
+    def _toggle_live(self):
+        self._subscribe()
+        self.display(self.transport.t)
+
+    def _select_photo(self, index):
+        data = self.photos.itemData(index)
+        self.transport.seek(data[0] if data else self.transport.t)
+
+    def _switch(self, selected):
+        other = [c for _, c, _ in self.views if c is not selected]
+        if other and other[0].currentIndex() == selected.currentIndex():
+            other[0].setCurrentIndex(next(i for i in range(selected.count()) if i != selected.currentIndex()))
+        self._subscribe()
+        self.display(self.transport.t)
+
+    def _inspect(self, name):
+        self.transport.detach()
+        self.transport.pause()
+        try:
+            value = self.index.at(name, self.transport.t, self.event)
+            if value:
+                payload = {"exposure": value[1], "event": self.event[1] if self.event else None}
+                details(self, name, json.dumps(payload, ensure_ascii=False, indent=2))
+        except READ_ERRORS as exc:
+            self.warning.emit(str(exc))
+
+    def display(self, t):
+        if not self.index or self.isHidden():
+            return
+        if self.transport.freeze.isChecked() and (not self.preview.isChecked() or self.index.event_only):
+            for _, _, view in self.views:
+                view.info.setEnabled(False)
+                view.clear("复测录像尚未归档" if self.index.event_only else "实时预览已关闭")
+            return
+        data = self.photos.currentData()
+        self.event = None
+        if data and data[0] == t:
+            self.event = self.index.events[data[1]]
+        elif data:
+            with QSignalBlocker(self.photos):
+                self.photos.setCurrentIndex(0)
+        if self.transport.is_live:
+            try:
+                self.index.refresh()
+            except READ_ERRORS as exc:
+                self.warning.emit(f"曝光索引受限  {exc}")
+        for _, selector, view in self.views:
+            name = selector.currentText()
+            view.info.setEnabled(False)
+            try:
+                current = self.index.at(name, t, self.event)
+                if current:
+                    view.playing = self.transport.timer.isActive() or self.transport.freeze.isChecked()
+                    if not self.event and self.source.currentIndex():
+                        movie = next((m for m in self.index.movies[name] if m.start <= t <= m.end), None)
+                        if not movie:
+                            view.clear("复测录像尚未归档" if self.index.event_only else "此时刻无录像")
+                            continue
+                        view.rig_video(movie, current[1])
+                    elif not self.event and current[1].get("retention") == "events":
+                        view.clear("此复测仅保存事件原片，请选录像")
+                        continue
+                    else:
+                        view.rig_frame(*current, photo=self.event is not None)
+                    view.info.setEnabled(True)
+                else:
+                    view.clear(f"{name} 此时刻无曝光")
+            except READ_ERRORS as exc:
+                view.clear(str(exc))
+                self.warning.emit(str(exc))

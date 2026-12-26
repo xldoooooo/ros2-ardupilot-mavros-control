@@ -1,0 +1,587 @@
+"""Build a browser-only inspection review. Original evidence stays in the recording."""
+
+import json
+import shutil
+from bisect import bisect_left, bisect_right
+from collections import Counter, defaultdict
+from pathlib import Path
+
+from ..cameras.schema import load_rig, select
+from ..inspection_media.rig_video import frame_path
+from ..recording import batch_records, write_json
+from ..report import _lines, _link, _read
+from .checks import (
+    attach_visibility,
+    capture_issues,
+    coverage_rows,
+    gates,
+    video_product,
+)
+from .evidence import (
+    Exposure,
+    camera_stats,
+    check_original,
+    exposures,
+    group_exposures,
+    local_file,
+    rows_of,
+    timeline,
+    usage,
+)
+from .map import plot
+
+# At 30 Hz this is 16 seconds. The browser requests only the selected block.
+CHUNK_SIZE = 480
+ASSETS = ("index.html", "review.js", "review.css")
+
+
+def _asset(folder, name, output, suffixes=()):
+    """Only include local references under the selected run or media directory."""
+    asset = local_file(folder, name, suffixes)
+    return _link(asset, output) if asset else None
+
+
+def _legacy(root, output, down, verify, manifest):
+    """Read the original gimbal PTS and stills. Never invent a second gimbal."""
+    lens = manifest["camera"]
+    cameras = {"down": []}
+    for row in down:
+        path, error = check_original(root, row["path"], row["sha256"], lens["width"], lens["height"], verify)
+        cameras["down"].append(
+            Exposure(
+                row["t"],
+                round(row["t"] * 1e9),
+                row["frame"],
+                row["frame"],
+                _link(path, output) if path else None,
+                error,
+                1000 * row["latency_s"] if row["latency_s"] is not None else None,
+                row["queued"],
+                row["arrival_ns"],
+            )
+        )
+    return cameras
+
+
+def _gimbal(folder, output, summary, cameras):
+    """Associate the original JPEG by command, ticket and independent frame number."""
+    events, photos = [], {}
+    video = None
+    for item in _read(folder / "inventory.json", []):
+        name = item["ftp_path"].lstrip("/")
+        meta = item["metadata"]
+        if meta.get("command_id") != summary.get("command_id") or meta.get("mission_sequence") != summary.get(
+            "ticket"
+        ):
+            continue
+        if item["kind"] == "video":
+            video = _asset(folder, "public/" + name, output, (".mp4",))
+        elif item["kind"] == "image":
+            capture = meta["exposure"]
+            path, error = check_original(folder, "internal/" + name, item["sha256"], 1920, 1080, True)
+            photos[capture["frame"]] = (_link(path, output) if path else None, error)
+            events.append(
+                {
+                    "waypoint_index": meta["waypoint_index"],
+                    "photo_no": meta["photo_no"],
+                    "event_id": item["id"],
+                    "t": capture["t"],
+                    "errors": [error] if error else [],
+                }
+            )
+    for row in _lines(folder / "gimbal.jsonl"):
+        path, error = photos.get(row["frame"], (None, None if video else "无云台录像"))
+        cameras.setdefault("gimbal", []).append(
+            Exposure(
+                row["t"],
+                round(row["source_s"] * 1e9),
+                row["frame"],
+                row["frame"],
+                path,
+                error,
+                (row["encoded_ns"] - row["sample_ns"]) / 1e6,
+                row.get("packet_queue"),
+                row["encoded_ns"],
+                summary.get("command_id", ""),
+                pts_ms=row["pts_ms"],
+                video=video,
+            )
+        )
+    return events, {
+        "gimbal": {
+            "video": video,
+            "expected": summary.get("slots"),
+            "received": summary.get("frames"),
+            "missing": summary.get("dropped"),
+        }
+    }
+
+
+def _media(root, folder, output, summary, specs, rig_hash, plan_hash, stamps, issues):
+    """Read the v2 per-camera receipts and validate every original event image."""
+    products = {}
+    receipts = summary.get("per_camera") or {}
+    for name, spec in specs.items():
+        if not spec["outputs"]["record"]:
+            continue
+        item = receipts.get(name) or {}
+        product = video_product(name, item, folder, output, stamps, rig_hash)
+        product["required"] = spec["required"]
+        products[name] = product
+    events = []
+    records = list(
+        rows_of(folder / "events.jsonl", issues, ("event_id", "exposure_ns", "waypoint_index", "photo_no"))
+    )
+    ids = Counter(r["event_id"] for r in records)
+    event_times = Counter(r["exposure_ns"] for r in records)
+    for row in records:
+        errors, images = [], {}
+        if row.get("command_id") != summary.get("command_id") or row.get("mission_sequence") != summary.get(
+            "ticket"
+        ):
+            errors.append("抓拍不属于本轮 03")
+        if row.get("plan_hash") != plan_hash or row.get("rig_hash") != rig_hash:
+            errors.append("抓拍引用的航线或装配摘要不符")
+        if str(row.get("point_no")) != str(row.get("waypoint_index")):
+            errors.append("航点编号不符")
+        if not row["event_id"] or row["exposure_ns"] is None:
+            errors.append("事件标识或曝光时刻缺失")
+        if ids[row["event_id"]] > 1 or event_times[row["exposure_ns"]] > 1:
+            errors.append("同一事件或曝光重复入账")
+        for key, image in row.get("images", {}).items():
+            spec = specs.get(key)
+            if (
+                not spec
+                or key != image.get("camera_id")
+                or image.get("rig_hash") != rig_hash
+                or image.get("exposure_ns") != row.get("exposure_ns")
+                or type(image.get("seq")) is not int
+                or image.get("path") != frame_path(spec, image["seq"])
+            ):
+                errors.append(f"{key} 抓拍路由或曝光错误")
+                continue
+            # The down image is archived once in the record's frames/ outside media/.
+            scope, name = (
+                (folder, image.get("original_path")) if spec["outputs"]["snapshot"] else (root, image.get("path"))
+            )
+            if spec["outputs"]["snapshot"]:
+                original = local_file(folder, name, (".jpeg", ".jpg"))
+                if not original or not original.is_relative_to(folder / "cameras" / key):
+                    errors.append(f"{key} 原片不在本路目录或已缺失")
+                    continue
+                # Event-only capture still archives the source JPEG for this exact exposure.
+                _, source_error = check_original(
+                    root, image["path"], image.get("sha256"), spec["width"], spec["height"], True
+                )
+                if source_error:
+                    errors.append(f"{key} 源图 {source_error}")
+            path, error = check_original(scope, name, image.get("sha256"), spec["width"], spec["height"], True)
+            if error:
+                errors.append(f"{key} {error}")
+            images[key] = {
+                "seq": image.get("seq"),
+                "session": image.get("session_id"),
+                "frame": image.get("frame"),
+                "sha256": image.get("sha256"),
+                "path": _link(path, output) if path else None,
+            }
+        events.append(
+            {
+                "waypoint_index": row["waypoint_index"],
+                "photo_no": row["photo_no"],
+                "target_ids": row.get("target_ids"),
+                "event_id": row["event_id"],
+                "ns": row["exposure_ns"],
+                "images": images,
+                "errors": errors,
+            }
+        )
+    return events, products
+
+
+def _checkpoints(scene, events, by_time, checks, required):
+    """Use the frozen checkpoint list as denominator, including missing and repeated events."""
+    plan = scene.get("inspection_plan") or {}
+    points = plan.get("checkpoints") or [p for p in scene.get("waypoints", []) if p.get("inspection")]
+    targets = {p["id"]: p for p in plan.get("targets", [])}
+    measured = {p["index"]: p for p in checks}
+    for point in points:
+        index = point["index"]
+        rows = [e for e in events if e["waypoint_index"] == index]
+        event = rows[0] if len(rows) == 1 else {}
+        result = measured.get(index, {})
+        errors = list(event.get("errors", []))
+        faces = {
+            name: targets[ident]["face"] for name, ident in point.get("target_ids", {}).items() if ident in targets
+        }
+        if len(rows) != 1:
+            errors.append("缺少抓拍" if not rows else f"重复抓拍 {len(rows)} 次")
+        if event and point.get("photo_no") and str(point["photo_no"]) != str(event["photo_no"]):
+            errors.append("照片编号不符")
+        if event and point.get("target_ids") and point["target_ids"] != event.get("target_ids"):
+            errors.append("计划标牌与抓拍回执不匹配")
+        t, group_id = event.get("t"), None
+        if event.get("ns") is not None:
+            candidates = by_time.get(event["ns"], [])
+            if len(candidates) != 1:
+                errors.append("曝光时刻缺失或不唯一")
+            else:
+                group_id, t, group = candidates[0]
+                for key in sorted(set(faces) | required | set(event["images"])):
+                    row = group.get(key)
+                    receipt = event["images"].get(key)
+                    if (
+                        not receipt
+                        or not row
+                        or row.error
+                        or row.seq != receipt["seq"]
+                        or row.frame != receipt["frame"]
+                        or row.digest != receipt["sha256"]
+                        or row.session != receipt["session"]
+                    ):
+                        errors.append(f"{key} 与原曝光索引不符")
+                    elif row.retained_event and receipt["path"]:
+                        row.path = receipt["path"]
+        receipt_errors = errors
+        errors = list(dict.fromkeys([*receipt_errors, *result.get("errors", [])]))
+        details = {
+            k: {
+                field: row.get(field)
+                for field in ("valid", "target_id", "cell_id", "witness_px", "corners_px", "visible_method")
+            }
+            for k, row in result.get("images", {}).items()
+        }
+        yield {
+            "index": index,
+            "aisle_id": point.get("aisle_id"),
+            "level": point.get("level"),
+            "photo_no": point.get("photo_no") or event.get("photo_no", str(index)),
+            "faces": faces,
+            "targets": point.get("target_ids"),
+            "x": point.get("x"),
+            "y": point.get("y"),
+            "z": point.get("z"),
+            "valid": False if errors else result.get("valid"),
+            "errors": errors,
+            "t": t,
+            "group": group_id,
+            "id": event.get("event_id"),
+            "images": event.get("images", {}),
+            "receipt_errors": receipt_errors,
+            "details": details,
+            "exposure_ns": event.get("ns"),
+        }
+
+
+def _coverage(root, dest, plan, warnings):
+    """Preserve the trajectory scorer's own verdict. Missing evidence stays ungraded."""
+    if not plan:
+        return {}
+    try:
+        data = _read(root / "coverage.json")
+        if data is None:
+            from ..coverage import review_record
+
+            data = review_record(root, output_dir=dest)
+            write_json(dest / "coverage.json", data)
+        if data.get("plan_hash") and data["plan_hash"] != plan.get("plan_hash"):
+            raise ValueError("覆盖结果与冻结计划摘要不符")
+        return data
+    except ImportError:
+        warnings.append("未安装覆盖核验模块。下列计数反映原片归档情况，通廊、换廊和架面覆盖尚未评分。")
+        return {}
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
+        warnings.append(f"覆盖未核验 · {exc}")
+        return {}
+
+
+def _script(path, callback, *args):
+    """Use a local classic script, which works under file:// without a web server."""
+    payload = json.dumps(args, allow_nan=False, ensure_ascii=False, separators=(",", ":")).replace("<", r"\u003c")
+    path.write_text(f"{callback}({payload[1:-1]});\n", encoding="utf-8")
+
+
+def _chunks(groups, positions, destination, number):
+    """Write an index for fast binary search and load media references on demand."""
+    index = []
+    for start in range(0, len(groups), CHUNK_SIZE):
+        block = groups[start : start + CHUNK_SIZE]
+        rows = []
+        for t, ns, group in block:
+            key = (t, next(iter(group.values())).frame)
+            rows.append([t, ns, {name: row.preview(t) for name, row in group.items()}, positions.get(key)])
+        _script(destination / f"frames-{len(index)}.js", "reviewChunk", number, len(index), rows)
+        index.append(block[0][0])
+    return {"count": len(groups), "size": CHUNK_SIZE, "times": index}
+
+
+def _maps(scene, groups, trace, changes, rounds, metrics, dest):
+    """Clip each resident interval and use the same transform in standalone and browser views."""
+    maps = []
+    for i, sortie in enumerate(rounds, 1):
+        lo = sortie["start_t"] if len(rounds) > 1 else None
+        hi = sortie["end_t"] if len(rounds) > 1 else None
+        start = lo if lo is not None else -float("inf")
+        end = hi if hi is not None else float("inf")
+        first = bisect_left(groups, start, key=lambda r: r[0])
+        stop = bisect_right(groups, end, key=lambda r: r[0])
+        sortie["frame_range"] = [first, stop]
+        for p in sortie["points"]:
+            if p["t"] is not None and not start <= p["t"] <= end:
+                p["valid"], p["group"], p["t"] = False, None, None
+                p["errors"].append("抓拍曝光越出本轮时间")
+                p["receipt_errors"].append("抓拍曝光越出本轮时间")
+        clearance = sortie["coverage"].get("clearance") or (metrics.get("clearance") if len(rounds) == 1 else None)
+        sortie["clearance"] = clearance or {}
+        sortie["changes"] = [row for row in changes if start <= row["t"] <= end]
+        route = [r for r in trace if start <= r[0] <= end]
+        svg, transform = plot(scene, route, sortie["coverage"], sortie["clearance"])
+        (dest / f"coverage-{i}.svg").write_text(svg, encoding="utf-8")
+        sortie["transform"] = transform
+        maps.append(svg)
+    return maps
+
+
+def _rounds(root, output, manifest, rig, specs, cameras, coverage, score_dir, warnings):
+    """Join the planned inventory and archived camera products within each command."""
+    legacy = not rig
+    scene = manifest["scene"]
+    plan = scene.get("inspection_plan") or {}
+    required = {
+        name
+        for name, spec in specs.items()
+        if spec["required"] and (spec["outputs"]["snapshot"] or spec["role"] == "navigation")
+    }
+    if "rounds" in coverage:
+        warnings.extend(coverage.get("errors", []))
+    rounds = []
+    stamps = defaultdict(list)
+    groups = group_exposures(cameras, False) if not legacy else []
+    for index, (t, ns, group) in enumerate(groups):
+        stamps[ns].append((index, t, group))
+    for i, summary in enumerate(manifest.get("inspections") or [manifest.get("inspection") or {}], 1):
+        media = root / "media"
+        if manifest.get("inspections"):
+            media /= f"round-{i:02d}"
+        if not media.resolve().is_relative_to(root):
+            raise ValueError("媒体目录越出当前记录")
+        receipt_issues = []
+        events, products = (
+            _gimbal(media, output, summary, cameras)
+            if legacy
+            else _media(
+                root, media, output, summary, specs, rig["rig_hash"], plan.get("plan_hash"), stamps, receipt_issues
+            )
+        )
+        score = coverage if "rounds" not in coverage else next(iter(coverage["rounds"][i - 1 : i]), {})
+        identities = {
+            "rig_hash": rig.get("rig_hash"),
+            "plan_hash": plan.get("plan_hash"),
+            "layout_hash": scene.get("layout_hash"),
+            "ticket": summary.get("ticket"),
+            "command_id": summary.get("command_id"),
+        }
+        if any(k in score and score[k] != v for k, v in identities.items()):
+            warnings.append(f"第 {i} 轮覆盖结果与记录的身份不符，停止采用")
+            score = {}
+        measured = coverage_rows(plan, score)
+        points = list(_checkpoints(scene, events, stamps, measured.pop("checkpoints"), required))
+        if len(events) != len(points) or summary.get("photos") != len(points):
+            receipt_issues.append("抓拍回执、事件与检查点总数不符")
+        if not legacy:
+            if summary.get("rig_hash") != rig["rig_hash"] or summary.get("plan_hash") != plan.get("plan_hash"):
+                receipt_issues.append("媒体清单与冻结装配或计划不符")
+            for name, spec in specs.items():
+                if (
+                    spec["required"]
+                    and spec["outputs"]["snapshot"]
+                    and (summary.get("photos_by_camera") or {}).get(name) != len(points)
+                ):
+                    receipt_issues.append(f"{name} 原片回执与计划数量不符")
+        fields = (
+            "ticket",
+            "command_id",
+            "start_t",
+            "end_t",
+            "terminal",
+            "error",
+            "photos",
+            "landed",
+            "scenario",
+            "photos_by_camera",
+            "max_capture_skew_ns",
+        )
+        rounds.append(
+            dict(
+                {k: summary.get(k) for k in fields},
+                products=products,
+                points=points,
+                receipt_issues=receipt_issues,
+                coverage=measured,
+                links={
+                    file: _asset(media, file, output)
+                    for file in ("events.jsonl", "summary.json", "wire.jsonl", "inventory.json", "route.json")
+                },
+            )
+        )
+        if score.get("visibility_path"):
+            visibility = local_file(score_dir, score["visibility_path"], (".jsonl",))
+            if visibility:
+                attach_visibility(visibility, measured, stamps, warnings)
+                rounds[-1]["links"]["visibility.jsonl"] = _link(visibility, output)
+            else:
+                warnings.append("未找到覆盖评分列出的逐帧可见区间")
+    return rounds, groups
+
+
+def _record(root, source, output, number, profile, verify):
+    """Summarize a single run, retaining each resident sortie's independent receipts."""
+    manifest = _read(root / "manifest.json")
+    if not manifest and source:
+        # A selected but incomplete batch attempt must remain selectable.
+        failed = {
+            "name": root.name,
+            "farm": source.get("farm") or "待核记录",
+            "outcome": source.get("outcome"),
+            "unavailable": "缺少 manifest.json，无法核对轨迹、曝光和业务回执",
+        }
+        dest = output / f"run-{number}"
+        dest.mkdir()
+        write_json(dest / "summary.json", failed)
+        _script(dest / "data.js", "reviewCase", number, failed)
+        return failed
+    if not manifest or manifest.get("mode") != "sitl":
+        raise ValueError(f"需要隔离 SITL 记录 · {root.name}")
+    metrics = _read(root / "metrics.json", {})
+    scene, cfg = manifest["scene"], manifest["experiment"]
+    plan = scene.get("inspection_plan") or {}
+    world = scene.get("world") or {}
+    layout = world.get("layout") or {}
+    warnings = list(source.get("missing", []))
+    rig = _read(root / "camera_rig.json") or cfg.get("camera_rig") or {}
+    if rig and (not isinstance(rig, dict) or not rig.get("resolved") or not rig.get("rig_hash")):
+        raise ValueError(f"装配没有冻结或缺少摘要 · {root.name}")
+    if manifest.get("rig_hash") and rig.get("rig_hash") != manifest["rig_hash"]:
+        raise ValueError("装配与记录摘要不匹配")
+    legacy = not rig
+    specs = select(load_rig(rig), cfg.get("sensors", "all")) if rig else {}
+    session_id = manifest.get("rig_pipeline", {}).get("session_id")
+    events_only = cfg.get("rig_retention") == "events"
+    issues = []
+    cameras = (
+        {} if legacy else exposures(root, output, specs, rig["rig_hash"], session_id, verify, events_only, issues)
+    )
+    positions = {(row.t, row.frame): None for rows in cameras.values() for row in rows}
+    if (root / "timeline.jsonl").is_file():
+        trace, period, down, failures, changes = timeline(root, legacy, positions)
+    else:
+        trace, period, down, failures, changes = [], None, [], [], []
+        warnings.append("时间线文件缺失")
+    if legacy:
+        cameras = _legacy(root, output, down, verify, manifest)
+    dest = output / f"run-{number}"
+    dest.mkdir()
+    coverage = _coverage(root, dest, plan, warnings)
+    score_dir = dest if (dest / "coverage.json").is_file() else root
+    rounds, groups = _rounds(root, output, manifest, rig, specs, cameras, coverage, score_dir, warnings)
+    if legacy:
+        groups = group_exposures(cameras, True)
+    for index, (t, ns, group) in enumerate(groups):
+        for name, cap in group.items():
+            if cap.retained_event and not cap.path and not cap.video and not cap.error:
+                cap.error = "压力复测帧没有对应录像"
+            if cap.error:
+                failures.append({"group": index, "t": t, "camera_id": name, "seq": cap.seq, "reason": cap.error})
+    maps = _maps(scene, groups, trace, changes, rounds, metrics, dest)
+    if not metrics:
+        warnings.append("原记录缺少 metrics.json")
+    if not groups:
+        warnings.append("没有可核对的曝光记录")
+    if not trace:
+        warnings.append("没有可核对的真值轨迹")
+    if not manifest.get("finished_ns"):
+        warnings.append("本次记录未正常收尾")
+    if metrics.get("status") and metrics["status"] != manifest["status"]:
+        warnings.append("记录与指标状态不一致")
+    links = {
+        file: _asset(root, file, output)
+        for file in (
+            "manifest.json",
+            "metrics.json",
+            "exposures.jsonl",
+            "camera_rig.json",
+            "timeline.jsonl",
+            "flight-audit.json",
+            "experiment.yaml",
+            "scene.yaml",
+            "inspection_plan.json",
+        )
+    }
+    links["coverage.json"] = _asset(score_dir, "coverage.json", output)
+    if profile and profile.is_file() and not profile.is_symlink():
+        links["profile.jsonl"] = _link(profile, output)
+    result = {
+        "name": root.name,
+        "farm": layout.get("farm") or world.get("crop", {}).get("site") or scene.get("name") or "其他场地",
+        "mode": manifest["mode"],
+        "git": manifest.get("code", {}).get("git"),
+        "seed": manifest.get("seed"),
+        "layout": layout.get("layout_id"),
+        "layout_hash": scene.get("layout_hash"),
+        "planned": {k: len(plan.get(k, [])) for k in ("aisles", "transitions", "cells", "checkpoints")},
+        "rig_hash": rig.get("rig_hash"),
+        "aircraft": rig.get("aircraft_id"),
+        "plan_hash": plan.get("plan_hash"),
+        "legacy": legacy,
+        "events_only": events_only,
+        "verify_images": verify,
+        "backend": cfg.get("video", {}).get("backend"),
+        "status": manifest["status"],
+        "error": manifest.get("error"),
+        "outcome": source.get("outcome"),
+        "links": links,
+        "warnings": warnings,
+        "rounds": rounds,
+        "controls": metrics.get("control", {}),
+        "periods": period,
+        "timing": metrics.get("timing") or {},
+        "landed": metrics.get("landed"),
+        "clearance": metrics.get("clearance") or {},
+        "jobs": metrics.get("jobs", []),
+        "resources": usage(profile, manifest, warnings),
+        "failures": failures,
+        "capture": manifest.get("rig_capture", {}),
+        "camera": {key: camera_stats(rows) for key, rows in cameras.items()},
+        "frames": _chunks(groups, positions, dest, number),
+    }
+    result["capture_issues"] = [] if legacy else issues + capture_issues(result["camera"], specs, result["capture"])
+    for sortie in rounds:
+        sortie["gates"] = gates(result, sortie)
+    write_json(dest / "summary.json", result)
+    _script(dest / "data.js", "reviewCase", number, dict(result, maps=maps, trace=trace))
+    return {key: result[key] for key in ("name", "farm", "backend", "layout", "aircraft")}
+
+
+def generate(records, output, *, verify_images=False):
+    """Produce a new offline report directory, never editing or copying original runs."""
+    output = Path(output).expanduser().resolve()
+    if output.exists() and (not output.is_dir() or any(output.iterdir())):
+        raise FileExistsError(f"请选择空目录 · {output}")
+    output.mkdir(parents=True, exist_ok=True)
+    catalog = []
+    for location in records:
+        path = Path(location).expanduser().resolve()
+        rows = batch_records(path) if (path / "batch.json").is_file() else [({}, path)]
+        profile = path.with_name(path.name + "-profile.jsonl")
+        for source, root in rows:
+            print(f"读取 {path.name} / {root.name}", flush=True)
+            if not root.resolve().is_relative_to(path):
+                raise ValueError("批次记录不在所选目录中")
+            entry = _record(root.resolve(), source, output, len(catalog), profile, verify_images)
+            catalog.append(dict(entry, batch=None if path == root else path.name))
+    if not catalog:
+        raise ValueError("未指定记录")
+    _script(output / "catalog.js", "reviewCatalog", catalog)
+    for name in ASSETS:
+        shutil.copyfile(Path(__file__).with_name(name), output / name)
+    return output / "index.html"

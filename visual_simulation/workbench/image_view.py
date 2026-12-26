@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
 from math import isfinite
 from time import perf_counter
 
 import cv2
+import numpy as np
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import QWidget
@@ -33,10 +35,18 @@ def _render(renderer, pose, effects, seed, t=0.0):
     return image_bgr(pixels), renderer.annotations(pose, t=t), perf_counter() - started
 
 
-def _read(path):
-    pixels = cv2.imread(str(path))
+def _read(path, digest=None, size=None):
+    if digest is None:
+        pixels = cv2.imread(str(path))
+    else:
+        data = path.read_bytes()
+        if sha256(data).hexdigest() != digest:
+            raise ValueError(f"曝光原片摘要不符  {path.name}")
+        pixels = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
     if pixels is None:
         raise OSError(f"无法读取记录帧 {path}")
+    if size and pixels.shape[1::-1] != size:
+        raise ValueError(f"曝光像素尺寸不符  {path.name}")
     return image_bgr(pixels), None, None
 
 
@@ -50,17 +60,22 @@ class CameraView(QWidget):
     preview_ready = Signal(object, float)
     warning = Signal(str)
 
-    def __init__(self):
+    def __init__(self, *, selector=None):
         super().__init__()
         self.setMinimumSize(230, 160)
         self.overlay = combo(["原始画面", "几何投影", "算法结果", "投影 + 结果"])
-        self.overlay.setCurrentIndex(1)
+        self.overlay.setCurrentIndex(1 if selector is None else 0)
         self.overlay.currentIndexChanged.connect(self.redraw)
-        self.source = combo(["A", "B"], tip="比较时选择时间轴对应的图像来源")
-        self.source.hide()
-        self.lens = button("镜头")
         self.info = button("帧详情", tip="原始时间戳、有效性、估计与质量")
-        self.toolbar = row(label("下视相机", "section"), None, self.source, self.overlay, self.lens, self.info)
+        if selector is None:
+            self.source = combo(["A", "B"], tip="比较时选择时间轴对应的图像来源")
+            self.source.hide()
+            self.lens = button("镜头")
+            self.toolbar = row(label("下视相机", "section"), None, self.source, self.overlay, self.lens, self.info)
+        else:
+            self.overlay.setParent(self)
+            self.overlay.hide()
+            self.toolbar = row(selector, None, self.info)
         self.caption = label("等待画面")
         self.caption.setMinimumWidth(1)
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="visual-camera")
@@ -100,8 +115,24 @@ class CameraView(QWidget):
             caption = "虚拟投影 · " + caption
         view = record.manifest.get("image_camera", {})
         caption += f" · 去畸变 {view.get('residual_px', 0):.3g} px" if frame.get("rectified") else " · 原始镜头"
-        self._request(key, _read, (record.path / frame["path"],), caption,
+        args = (record.path / frame["path"],)
+        if frame.get("rig_hash"):
+            args = (*args, frame["sha256"], (frame["width"], frame["height"]))
+        self._request(key, _read, args, caption,
                       frame.get("annotations") or {}, results)
+
+    def rig_frame(self, path, frame, *, photo=False):
+        """Decode a single camera's original JPEG. Do not fall back to a neighbouring channel."""
+        title = "抓拍" if photo else "原片"
+        caption = f'{title} · #{frame["seq"]} · {frame["t"]:.4f} s'
+        key = ("rig", frame["camera_id"], path, frame["sha256"], photo)
+        args = (path, frame["sha256"], (frame["width"], frame["height"]))
+        self._request(key, _read, args, caption, {}, [])
+
+    def rig_video(self, movie, frame):
+        """A timestamp belongs to a camera and a single recording round."""
+        caption = f'录像 · #{frame["seq"]} · {frame["t"]:.4f} s'
+        self._request(("video", id(movie), frame["seq"]), _video, (movie, frame), caption, {}, [])
 
     def photo(self, path, meta):
         exposure = meta["exposure"]
@@ -146,7 +177,7 @@ class CameraView(QWidget):
         # During playback, show completed images from this source with their
         # own timestamps and a catch-up indicator instead of starving the view.
         key = data[0]
-        same_source = key[0] in ("video", "preview") and self.target and key[:2] == self.target[:2]
+        same_source = key[0] in ("video", "preview", "rig") and self.target and key[:2] == self.target[:2]
         if self.target == key or (same_source and self.playing):
             try:
                 self.picture, geometry, elapsed = future.result()
@@ -156,7 +187,7 @@ class CameraView(QWidget):
                     data[-2] = geometry
                     self.preview_ready.emit(geometry, elapsed)
                 self.redraw()
-            except (RuntimeError, ValueError, TypeError, OSError, IndexError, cv2.error) as exc:
+            except (RuntimeError, ValueError, TypeError, OSError, IndexError, KeyError, cv2.error) as exc:
                 self.clear(str(exc))
                 self.warning.emit(str(exc))
         if self.next is not None:

@@ -1,0 +1,319 @@
+"""Exercise rig editor round-trips and source-frame replay with generated test patterns."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from copy import deepcopy
+from types import SimpleNamespace
+
+import cv2
+import numpy as np
+import pytest
+from PySide6.QtGui import QVector3D
+from PySide6.QtWidgets import QApplication
+
+from tests.visual_simulation.test_workbench import until
+from visual_simulation.camera import load_camera
+from visual_simulation.camera_rig import ExposureClock, cameras, load_rig
+from visual_simulation.experiment import load_experiment
+from visual_simulation.inspection_media.rig_video import frame_path
+from visual_simulation.recording import Recorder, Recording, write_json
+from visual_simulation.scene import load_scene
+from visual_simulation.workbench.rig_replay import ExposureIndex
+from visual_simulation.workbench.settings import Settings
+from visual_simulation.workbench.window import WorkbenchWindow
+
+
+def _record(path, *, live=False):
+    cfg = load_experiment("inspection04")
+    rig = cfg["camera_rig"]
+    scene, lens = load_scene("standard"), load_camera("refresh")
+    writer = Recorder(path, scene, lens, lens, cfg, 42, "sample")
+    active = cameras(rig)
+    clock = ExposureClock(active)
+    writer.update(rig_pipeline={"session_id": clock.session_id})
+    media = path / "media"
+    media.mkdir()
+    images = {}
+    with (path / "exposures.jsonl").open("w") as stream:
+        for seq in range(3):
+            stamp = 1. + seq/30
+            writer.append("truth", t=stamp, pose=[0, 0, 1.25, 0, 0, 0], velocity=[0, 0, 0])
+            for i, (name, camera) in enumerate(active.items()):
+                image = np.zeros((camera["height"], camera["width"], 3), np.uint8)
+                image[:, :, i] = 128 + seq * 60
+                data = cv2.imencode(".jpg", image)[1].tobytes()
+                target = frame_path(camera, seq)
+                item = {"camera_id": name, "seq": seq, "frame": seq*4, "t": stamp, "fps": camera["fps"],
+                        "exposure_ns": clock.time_ns(name, seq), "sample_ns": round(stamp*1e9), "path": target,
+                        "sha256": hashlib.sha256(data).hexdigest(), "session_id": clock.session_id,
+                        "rig_hash": rig["rig_hash"], "width": camera["width"], "height": camera["height"]}
+                if seq == 2 and name == "gimbal_right":
+                    stream.write(json.dumps(dict(item, status="drop", reason="test_drop"))+"\n")
+                    continue
+                destination = path / target
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_bytes(data)
+                stream.write(json.dumps(dict(item, status="ok"))+"\n")
+                if name == "down":
+                    writer.append("frames", **dict(item, frame=seq+1, source_frame=item["frame"]))
+                if seq == 1:
+                    images[name] = dict(item, original_path="../" + target)
+    command = "qt-rig"
+    event = {"event_id": command+":1", "command_id": command, "point_no": 4, "photo_no": "A01-L01-B01",
+             "exposure_ns": clock.time_ns("down", 1), "rig_hash": rig["rig_hash"], "images": images}
+    (media / "events.jsonl").write_text(json.dumps(event) + "\n")
+    write_json(media / "summary.json", {"command_id": command, "rig_hash": rig["rig_hash"]})
+    inspection = {"command_id": command, "endpoint": {"client": "qt"}, "ticket": None}
+    write_json(media / "route.json", {"payload": {"commandNo": "02", "clientNo": "qt", "taskPoints": []}})
+    writer.close("running" if live else "complete", inspection=inspection)
+    return event
+
+
+def test_settings_preserve_frozen_assembly_and_require_one_backend(tmp_path, monkeypatch):
+    app = QApplication.instance() or QApplication([])
+    cfg = load_experiment("inspection04")
+    form = Settings(None, cfg, 42)
+    form.show()
+    app.processEvents()
+    assert form.updated() == cfg
+    assert not form.rate.isEnabled() and not form.calibration.isEnabled()
+    form.ue.click()
+    assert not form.gpu.isChecked()
+    assert form.updated()["video"]["backend"] == "ue"
+    form.rig.setCurrentText("04-fixed")
+    changed = form.updated()
+    assert "gate" in cameras(changed["camera_rig"])
+    path = tmp_path / "camera_rig.json"
+    monkeypatch.setattr("visual_simulation.workbench.settings.QFileDialog.getSaveFileName", lambda *_a: (str(path), ""))
+    form.export_rig()
+    assert load_rig(path) == changed["camera_rig"]
+    form.rig.setCurrentText("01")
+    monkeypatch.setattr("visual_simulation.workbench.settings.QFileDialog.getOpenFileName", lambda *_a: (str(path), ""))
+    form.open_rig()
+    assert form.updated() == changed
+    form.ue.click()
+    with pytest.raises(ValueError, match="backend"):
+        form.updated()
+    form.rig.setCurrentIndex(0)
+    assert form.rate.isEnabled() and form.updated()["camera_rig"] is None
+    assert cfg == load_experiment("inspection04")
+    form.close()
+
+
+def test_two_side_originals_share_capture_event_and_never_substitute_a_missing_frame(tmp_path, monkeypatch):
+    monkeypatch.delenv("VISUAL_SIM_UE", raising=False)
+    monkeypatch.delenv("VISUAL_SIM_UE_PORT", raising=False)
+    app = QApplication.instance() or QApplication([])
+    event = _record(tmp_path / "session")
+    w = WorkbenchWindow(record=tmp_path / "session")
+    try:
+        w.resize(1500, 920)
+        w.show()
+        app.processEvents()
+        panel = w.rig_panel
+        assert not panel.isHidden() and len(panel.views) == 2
+        assert panel.photos.count() == 2
+        panel.photos.setCurrentIndex(1)
+        panel._select_photo(1)
+        frames = [w.image, *[view for _, _, view in panel.views]]
+        until(lambda: all(v.shown and v.shown[0] == v.target for v in frames))
+        assert w.transport.t == event["images"]["down"]["t"]
+        assert w.frame_details["capture"]["seq"] == 1
+        assert panel.event[1] == event
+        assert [v.picture.height() for v in frames] == [1200, 1080, 1080]
+        for i, view in enumerate(frames):
+            color = view.picture.pixelColor(0, 0)
+            assert (color.blue(), color.green(), color.red())[i] > 180
+        w.transport.seek(1. + 2/30)
+        assert not panel.event and not panel.photos.currentIndex()
+        assert "test_drop" in frames[-1].note and not frames[-1].picture
+        original = tmp_path / "session" / event["images"]["gimbal_left"]["path"]
+        original.write_bytes(b"test-corrupt")
+        w.transport.seek(1.)
+        until(lambda: all(v.shown and v.shown[0] == v.target for v in frames))
+        w.transport.seek(1. + 1/30)
+        until(lambda: "摘要" in frames[1].note)
+        assert frames[2].picture
+        assert w.load_scene("standard") and not panel.views and panel.index is None
+    finally:
+        w.close()
+        app.processEvents()
+
+
+def test_partial_live_rows_and_wrong_channels_are_never_displayed(tmp_path):
+    path = tmp_path / "rig"
+    event = _record(path, live=True)
+    source = path / "exposures.jsonl"
+    content = source.read_bytes()
+    source.write_bytes(content[:-2])
+    index = ExposureIndex(Recording(path))
+    index.refresh()
+    assert len(index.rows["gimbal_right"]) == 2
+    with source.open("ab") as stream:
+        stream.write(content[-2:])
+    index.refresh()
+    assert len(index.rows["gimbal_right"]) == 3
+    with pytest.raises(ValueError, match="缺帧"):
+        index.at("gimbal_right", 1. + 2/30)
+    image = event["images"]["gimbal_left"]
+    with pytest.raises(ValueError, match="通道"):
+        index.validate("gimbal_right", image)
+    with pytest.raises(ValueError, match="越出"):
+        index.path("../other-run/original.jpeg")
+    broken = deepcopy(event)
+    broken["images"]["gimbal_left"]["sample_ns"] += 1
+    with pytest.raises(ValueError, match="抓拍"):
+        index.at("gimbal_left", image["t"], (path / "media", broken))
+    source.write_bytes(b'{"camera_id":"unknown"}\n' + content)
+    salvaged = ExposureIndex(Recording(path))
+    with pytest.raises(ValueError, match="错路"):
+        salvaged.refresh()
+    assert salvaged.at("gimbal_left", image["t"])[1]["sha256"] == image["sha256"]
+
+
+def test_reject_stale_layout_rig_and_invalid_sensor_selection_without_losing_the_previous_view(tmp_path, monkeypatch):
+    monkeypatch.delenv("VISUAL_SIM_UE", raising=False)
+    monkeypatch.delenv("VISUAL_SIM_UE_PORT", raising=False)
+    app = QApplication.instance() or QApplication([])
+    path = tmp_path / "session"
+    _record(path)
+    window = WorkbenchWindow(record=path)
+    try:
+        original = window.record
+        index = window.rig_panel.index
+        assert original and index
+        options = original.manifest["experiment"]
+        for changes in ({"rig_hash": "stale"}, {"layout_hash": "stale"},
+                        {"experiment": dict(options, camera_rig="04")},
+                        {"experiment": dict(options, sensors=["absent"])}):
+            write_json(path / "manifest.json", dict(original.manifest, **changes))
+            assert not window.open_record(path)
+            assert window.record is original and window.rig_panel.index is index
+    finally:
+        window.close()
+        app.processEvents()
+
+
+def test_mounted_views_follow_recorded_optical_centres_and_never_attach_a_tripod(monkeypatch):
+    """Exercise the Qt transforms before requiring a GPU-backed Quick window."""
+    monkeypatch.delenv("VISUAL_SIM_UE", raising=False)
+    monkeypatch.delenv("VISUAL_SIM_UE_PORT", raising=False)
+    app = QApplication.instance() or QApplication([])
+    window = WorkbenchWindow()
+    panel = window.world
+    captured = {}
+    try:
+        window.options = load_experiment(camera_rig="04-fixed", backend="egl")
+        window._scene_changed(window.editor.scene)
+        assert [panel.optic.itemText(i) for i in range(panel.optic.count())] == ["gimbal_left", "gimbal_right"]
+        panel.world = SimpleNamespace(root=SimpleNamespace(setProperty=captured.__setitem__), farm=None)
+        for side, label in [(-1, "gimbal_left"), (1, "gimbal_right")]:
+            panel.optic.setCurrentText(label)
+            panel._sync_mounts([0.] * 6, -1)
+            lens = captured["mountedOptic"]
+            assert lens["at"].z() == pytest.approx(side * 4.8)
+            assert lens["rotation"].rotatedVector(QVector3D(0, 0, -1)).z() == pytest.approx(side)
+            assert len(captured["mountedFrusta"]) == 24
+        samples = {"gimbals": {"gimbal": [.3, 0, 0]}}
+        panel.map.record = SimpleNamespace(at=lambda *_a, **_k: samples)
+        panel._sync_mounts([0.] * 6, 2.)
+        assert captured["mountedOptic"]["at"] != lens["at"]
+        warnings = []
+        panel.warning.connect(warnings.append)
+        samples["gimbals"] = {"gimbal": [1]}
+        panel._sync_mounts([0.] * 6, 3.)
+        assert warnings and "云台实录" in warnings[0]
+    finally:
+        panel.world = panel.map.record = None
+        window.close()
+        app.processEvents()
+
+
+def test_event_only_recording_uses_exact_per_camera_pts(tmp_path):
+    """Exercise a real local MJPEG stream with missing raw frames and a deliberate PTS mismatch."""
+    from fractions import Fraction
+
+    import av
+
+    path = tmp_path / "compact"
+    event = _record(path)
+    manifest = json.loads((path / "manifest.json").read_text())
+    manifest["experiment"]["rig_retention"] = "events"
+    write_json(path / "manifest.json", manifest)
+    name = "gimbal_left"
+    rows = [json.loads(line) for line in (path / "exposures.jsonl").read_text().splitlines()]
+    rows = [r for r in rows if r["camera_id"] == name]
+    folder = path / "media"
+    video = folder / "left.mkv"
+    with av.open(str(video), "w") as container:
+        track = container.add_stream("mjpeg", rate=30)
+        track.width, track.height, track.pix_fmt = 1920, 1080, "yuvj420p"
+        track.time_base = Fraction(1, 1000)
+        for row in rows:
+            target = path / row["path"]
+            packet = av.Packet(target.read_bytes())
+            packet.stream = track
+            packet.time_base = Fraction(1, 1000)
+            packet.pts = packet.dts = row["pts_ms"] = round(row["exposure_ns"] / 1e6)
+            container.mux(packet)
+            if row["seq"] != 1:
+                target.unlink()
+    rows[-1]["pts_ms"] += 1
+    frames = folder / "left.jsonl"
+    frames.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    summary = json.loads((folder / "summary.json").read_text())
+    summary["per_camera"] = {name: {"video_path": video.name, "frames_path": frames.name,
+                                    "video_sha256": hashlib.sha256(video.read_bytes()).hexdigest()}}
+    write_json(folder / "summary.json", summary)
+    index = ExposureIndex(Recording(path))
+    index.refresh()
+    list(index.add_round(folder, manifest["inspection"]))
+    movie, = index.movies[name]
+    try:
+        assert index.event_only
+        assert movie.read(index.at(name, 1.)[1]).shape == (1080, 1920, 3)
+        assert movie.read(index.at(name, 1. + 1/30)[1])[0, 0, 1] > 180
+        with pytest.raises(ValueError, match="PTS"):
+            movie.read(index.at(name, 1. + 2/30)[1])
+        exposure = index.at(name, 1. + 1/30, index.events[event["event_id"]])
+        assert exposure[0].is_file()
+    finally:
+        movie.close()
+
+
+def test_live_preview_heartbeat_cannot_write_archives_and_stops_on_freeze(tmp_path, monkeypatch):
+    monkeypatch.delenv("VISUAL_SIM_UE", raising=False)
+    monkeypatch.delenv("VISUAL_SIM_UE_PORT", raising=False)
+    path = tmp_path / "acquisition"
+    _record(path, live=True)
+    app = QApplication.instance() or QApplication([])
+    w = WorkbenchWindow()
+    try:
+        w.show()
+        assert w.open_record(path, live=True)
+        app.processEvents()
+        panel = w.rig_panel
+        panel._subscribe()
+        assert not list(path.glob(".preview-*"))
+        w.pending = path
+        assert w.open_record(path, live=True)
+        app.processEvents()
+        expected = {path / f".preview-{name}" for name in ("gimbal_left", "gimbal_right")}
+        assert panel.preview_files == expected and all(p.read_bytes() == b"" for p in expected)
+        panel.preview.click()
+        assert all(not p.exists() for p in expected)
+        panel.preview.click()
+        assert all(p.exists() for p in expected)
+        w.transport.freeze.click()
+        assert all(not p.exists() for p in expected)
+        w.transport.freeze.click()
+        assert all(p.exists() for p in expected)
+        w.pending = None
+        assert w.load_scene("standard")
+        assert all(not p.exists() for p in expected)
+    finally:
+        w.pending = None
+        w.close()
+        app.processEvents()

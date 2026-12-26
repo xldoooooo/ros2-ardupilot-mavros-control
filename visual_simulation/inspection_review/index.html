@@ -1,0 +1,118 @@
+<!doctype html>
+<!-- Local SITL evidence only. No network, third-party scripts or control endpoint. -->
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; img-src 'self'; media-src 'self'; style-src 'self' 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+  <title>巡检复核 · 隔离仿真</title>
+  <link rel="stylesheet" href="review.css">
+</head>
+<body>
+<header>
+  <div class="wrap head">
+    <div class="brand">
+      <svg width="33" height="33" viewBox="0 0 36 36" fill="none" aria-hidden="true">
+        <rect width="36" height="36" rx="9" fill="#94e2bf"/>
+        <path d="M8 27V10a3 3 0 0 1 6 0v16a3 3 0 0 0 6 0V10a3 3 0 0 1 6 0v16" stroke="#104239" stroke-width="2.4"/>
+        <path d="M22 22l4 5 4-5" stroke="#104239" stroke-width="2.4"/>
+      </svg>
+      <strong>巡检复核</strong><span>SITL · 仅仿真</span>
+    </div>
+    <nav aria-label="页内导航">
+      <a href="#viewer">影像</a><a href="#route">轨迹</a><a href="#coverage">覆盖</a>
+      <a href="#timing">性能</a><a href="#files">证据</a>
+    </nav>
+    <div class="row switches">
+      <select id="farm" aria-label="场地"></select>
+      <select id="run" aria-label="记录"></select>
+      <select id="round" aria-label="轮次"></select>
+    </div>
+  </div>
+</header>
+<main class="wrap">
+  <p id="notice" role="status">正在读取本地记录…</p>
+  <div id="report" hidden>
+    <div class="overview">
+      <div><h1 id="title"></h1><p id="subtitle"></p></div>
+      <div id="kpi"></div>
+    </div>
+    <div id="warnings"></div>
+    <section id="viewer">
+      <div class="row spread">
+        <div class="row"><h2>曝光画面</h2><span id="sync" class="tag"></span><span id="moment"></span></div>
+        <div class="row"><label for="lens">相机</label><select id="lens"></select>
+          <label for="point">检查点</label><select id="point"></select></div>
+      </div>
+      <div id="film"></div>
+      <div class="row timebar">
+        <button id="back" aria-label="上一曝光" title="上一曝光 · ←">◀</button>
+        <output id="time"></output>
+        <input id="slider" type="range" min="0" step="1" aria-label="曝光时间轴">
+        <span id="number"></span>
+        <button id="next" aria-label="下一曝光" title="下一曝光 · →">▶</button>
+      </div>
+      <div class="row spread tiny"><span id="basis"></span><span id="location"></span></div>
+      <div class="row" id="visibility" hidden></div>
+    </section>
+    <div class="workspace">
+      <section id="route">
+        <div class="row spread">
+          <h2>轨迹与高度</h2><div class="row filters">
+            <select id="lane" aria-label="走廊"></select><select id="face" aria-label="架面"></select>
+            <select id="level" aria-label="层位"></select><button id="clear">清除筛选</button>
+          </div>
+        </div>
+        <div id="map"></div>
+        <div class="row legend">
+          <span>飞行轨迹</span><span>计划点位</span><span>换廊</span><span>最小净空</span><span>未走完</span>
+          <a id="svg" target="_blank" rel="noopener">查看轨迹图 ↗</a>
+        </div>
+        <p class="tiny" id="routeNote"></p>
+      </section>
+      <section id="events">
+        <div class="row tabs" aria-label="事件类别">
+          <button data-tab="points">检查点</button><button data-tab="turns">换廊</button>
+          <button data-tab="issues">异常</button>
+        </div>
+        <div id="list"></div>
+      </section>
+    </div>
+    <section id="coverage">
+      <div class="row spread"><h2>检查范围</h2><span id="total"></span></div>
+      <div class="row" id="gates"></div>
+      <div id="cover"></div><div id="gaps"></div>
+      <div id="transfers"></div>
+      <details><summary>各廊贯穿与巡线采用情况</summary><div id="passes"></div></details>
+      <details><summary>各架面曝光与缺口</summary><div id="cellDetails"></div></details>
+      <details><summary>抓拍清单与原片摘要</summary><div id="ledger"></div></details>
+    </section>
+    <section id="timing">
+      <h2>采集与交付</h2><p class="note" id="measurement"></p>
+      <div id="cameras"></div><h3>录像核账</h3><div id="videos"></div>
+      <p class="tiny" id="videoNote"></p>
+      <h3>时序与负载</h3><p class="note" id="clock"></p><div id="stats"></div>
+      <p class="tiny">定位按钮跳到记录时刻最近的曝光，未插帧。CPU 100% 表示一个逻辑核，进程树 RSS 含共享页，显卡指标来自整卡采样。缺少的指标显示为 —。</p>
+    </section>
+    <section>
+      <h2>校准与净空</h2><div id="calibration"></div>
+      <h3>扫掠检查</h3><div id="clearance"></div>
+    </section>
+    <section id="files">
+      <h2>复查依据</h2><div id="versions"></div><div id="links" class="row"></div>
+      <details><summary>下发票据、策略锁与停桨状态</summary><div id="mission"></div></details>
+    </section>
+  </div>
+</main>
+<footer class="wrap">本页只读本地软件仿真记录。模拟落地、业务终态与覆盖结论分开核对，所有结果均未实飞验证。</footer>
+<dialog id="zoom">
+  <div class="row spread"><strong id="detail"></strong>
+    <div class="row"><a id="full" target="_blank" rel="noopener">打开原片 ↗</a>
+      <button id="close">关闭</button></div>
+  </div>
+  <div class="fullsize"><img id="detailImage" alt="曝光原片，单击切换原始尺寸"></div>
+</dialog>
+<script src="review.js"></script>
+<script src="catalog.js"></script>
+</body>
+</html>

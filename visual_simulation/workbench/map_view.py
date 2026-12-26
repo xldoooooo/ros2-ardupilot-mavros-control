@@ -99,6 +99,8 @@ class MapView(QWidget):
         self.scale = 100.0
         self.auto_fit = True
         self.scene = None
+        self.layout_data = None
+        self.lanes = []
         self.ground = None
         self.error = ""
         self.background = None
@@ -169,6 +171,12 @@ class MapView(QWidget):
 
     def set_scene(self, scene, *, reset=True):
         self.scene = scene
+        self.layout_data = scene.get("world", {}).get("layout")
+        if self.layout_data:
+            from ..layout import aisle_specs
+
+            self.lanes = aisle_specs(self.layout_data)
+        self.show_layer["boxes"].setText("架排与厂房" if self.layout_data else LAYERS["boxes"])
         self.paths = line_paths(scene)
         self._prepare_ground()
         if reset:
@@ -181,6 +189,10 @@ class MapView(QWidget):
         if self.scene is None:
             return
         scene = self.scene.copy()
+        if self.layout_data:
+            # Use the resolved print plane only. Hiding a layer or following a V5
+            # route is a view operation, never a proposed layout revision.
+            scene = {k: scene[k] for k in ("ground_z", "background", "tags", "lines", "occluders")}
         if not self.visible_layer("background"):
             scene["background"] = {"color": [244, 242, 239]}
         for key in ("lines", "tags", "occluders"):
@@ -270,10 +282,14 @@ class MapView(QWidget):
         points = [[p["x"], p["y"]] for key in ("waypoints", "tags") for p in self.scene[key]]
         for path in self.paths:
             points.extend(path)
-        for layer in ("boxes", "targets"):
-            for item in self.scene.get("world", {}).get(layer, []):
-                center, size = np.array(item["center"][:2]), np.array(item["size"][:2])
-                points.extend((center - size / 2, center + size / 2))
+        if self.layout_data:
+            hall = self.layout_data["hall"]
+            points.extend(((hall["west_x_m"], hall["south_y_m"]), (hall["east_x_m"], hall["north_y_m"])))
+        else:
+            for layer in ("boxes", "targets"):
+                for item in self.scene.get("world", {}).get(layer, []):
+                    center, size = np.array(item["center"][:2]), np.array(item["size"][:2])
+                    points.extend((center - size / 2, center + size / 2))
         for item in self.scene["occluders"]:
             points.extend(item["points"])
         bounds = self.scene["background"].get("bounds")
@@ -321,6 +337,11 @@ class MapView(QWidget):
         if self.read_only or self.record is not None or self.scene is None:
             return
         layer, _ = self.active
+        if self.layout_data and layer in ("racks", "boxes"):
+            if layer == "racks" and self.visible_layer("boxes"):
+                for i, rack in enumerate(self.layout_data["racks"]):
+                    yield (layer, i, 0), [rack["x"], rack["y"]]
+            return
         if layer in ("boxes", "targets") and self.visible_layer(layer):
             for i, item in enumerate(self.scene.get("world", {}).get(layer, [])):
                 yield (layer, i, 0), item["center"][:2]
@@ -435,16 +456,89 @@ class MapView(QWidget):
                         p.drawLine(self.screen((xmin, k*tick)), self.screen((xmax, k*tick)))
         return tick
 
+    def _floor_plan(self, p):
+        """Draw one footprint per row. Stacked shelves, plants and roof would hide each aisle."""
+        layout = self.layout_data
+        hall = layout["hall"]
+        p.setPen(QPen(QColor("#52677a"), 2))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawRect(QRectF(self.screen((hall["west_x_m"], hall["north_y_m"])),
+                          self.screen((hall["east_x_m"], hall["south_y_m"]))))
+        pad = layout["pad"]
+        radius = pad["radius_m"] * self.scale
+        p.setBrush(QColor("#65e6ffef"))
+        p.setPen(QPen(QColor(ACCENT), 1.5, Qt.PenStyle.DashLine))
+        p.drawEllipse(self.screen((pad["x"], pad["y"])), radius, radius)
+        for i, rack in enumerate(layout["racks"]):
+            selected = ("racks", i) == self.active and not self.record
+            x, y = rack["x"], rack["y"]
+            depth = rack["depth_m"]
+            length = rack["bay_length_m"] * rack["bays"]
+            rect = QRectF(self.screen((x, y + depth/2)), self.screen((x + length, y - depth/2)))
+            p.setPen(QPen(QColor("#056c60" if selected else "#375f57"), 2 if selected else 1))
+            p.setBrush(QColor("#11967c" if selected else "#42745f"))
+            p.drawRect(rect)
+            p.setPen(QPen(QColor("#90d7efe4"), 1))
+            for b in range(1, rack["bays"]):
+                col = rect.x() + b * rack["bay_length_m"] * self.scale
+                p.drawLine(QPointF(col, rect.top()), QPointF(col, rect.bottom()))
+            if rect.height() >= 13:
+                p.setPen(QColor("white"))
+                label_area = QRectF(rect.x(), rect.y(), rect.width()/rack["bays"], rect.height())
+                if label_area.width() >= p.fontMetrics().horizontalAdvance(rack["id"]) + 4:
+                    p.drawText(label_area, Qt.AlignmentFlag.AlignCenter, rack["id"])
+        for i, lane in enumerate(self.lanes):
+            y = lane["center_y_m"]
+            half = lane["width_m"]/2
+            for side, x in (("west_open", lane["start_x_m"]), ("east_open", lane["end_x_m"])):
+                if not lane[side]:
+                    p.setPen(QPen(QColor("#bc3b32"), 4))
+                    p.drawLine(self.screen((x, y-half)), self.screen((x, y+half)))
+            if 2 * half * self.scale > 14:
+                active = ("aisles", i) == self.active and not self.record
+                pos = self.screen((lane["end_x_m"], y)) + QPointF(18, -10)
+                _chip(p, pos, lane["id"], color="white" if active else INK, bg=ACCENT if active else "#edffffff")
+
+    def _route(self, p):
+        """Repeated tier passes share XY. Keep the exact selected index and height visible."""
+        drawn = set()
+        for a, b in segment_paths(self.scene):
+            leg = tuple(a), tuple(b)
+            if leg in drawn:
+                continue
+            drawn.add(leg)
+            p.setPen(QPen(QColor("#bc346694"), 1.4, Qt.PenStyle.DashLine))
+            p.drawLine(self.screen(a), self.screen(b))
+            if math.dist(a, b)*self.scale > 90:
+                _arrow(p, self.screen(a*.67+b*.33), math.atan2(*(b-a)[::-1]), 7, "#32638d")
+        labels = {}
+        for i, wp in enumerate(self.scene["waypoints"]):
+            labels.setdefault((wp["x"], wp["y"]), []).append(i)
+        for point, ids in labels.items():
+            pos = self.screen(point)
+            if not self.layout_data:
+                _chip(p, pos+QPointF(-17, 21), "W" + "/".join(map(str, ids)), color="#234d74")
+            elif self.active[0] == "waypoints" and self.active[1] in ids and not self.record:
+                wp = self.scene["waypoints"][self.active[1]]
+                _chip(p, pos+QPointF(8, -29), f"W{wp.get('index', self.active[1]+1)}  ·  {wp['z']:g} m",
+                      color="white", bg="#255782")
+
     def _geometry(self, p):
         for layer, edge, fill in (("boxes", "#677d96", "#475b80a0"), ("targets", "#be7825", "#80ffb738")):
             if not self.visible_layer(layer):
+                continue
+            if self.layout_data and layer == "boxes":
+                self._floor_plan(p)
                 continue
             p.setPen(QPen(QColor(edge), 1))
             p.setBrush(QColor(fill))
             objects = self.scene.get("world", {}).get(layer, [])
             for obj in boxes_at(objects, self.t) if self.record or self.read_only else objects:
                 center, size = np.array(obj["center"][:2]), np.array(obj["size"][:2])
-                p.drawRect(QRectF(self.screen(center - size / 2), self.screen(center + size / 2)).normalized())
+                if self.layout_data and max(size)*self.scale < 4:
+                    p.drawEllipse(self.screen(center), 1.6, 1.6)
+                else:
+                    p.drawRect(QRectF(self.screen(center - size / 2), self.screen(center + size / 2)).normalized())
         if self.planning.xyz is not None:
             p.setPen(QPen(QColor("#00abc5"), 2))
             p.drawPoints(QPolygonF([self.screen(point) for point in self.planning.xyz]))
@@ -458,21 +552,12 @@ class MapView(QWidget):
             _chip(p, pos + QPointF(10, 0), "预览", color=ACCENT)
         # Scene waypoints are not evidence of the real mission plan.
         if self.visible_layer("waypoints") and not (self.record and self.record.manifest.get("flight")):
-            for a, b in segment_paths(self.scene):
-                p.setPen(QPen(QColor("#a35d7893"), 1.3, Qt.PenStyle.DashLine))
-                p.drawLine(self.screen(a), self.screen(b))
-                if math.dist(a, b)*self.scale > 90:
-                    _arrow(p, self.screen(a*.67+b*.33), math.atan2(*(b-a)[::-1]), 7, "#4f6c89")
-            labels = {}
-            for i, wp in enumerate(self.scene["waypoints"]):
-                labels.setdefault((wp["x"], wp["y"]), []).append(str(i))
-            for point, ids in labels.items():
-                pos = self.screen(point)
-                _chip(p, pos+QPointF(-17, 21), "W" + "/".join(ids), color="#234d74")
+            self._route(p)
         if self.visible_layer("tags"):
             for tag in self.scene["tags"]:
                 pos = self.screen((tag["x"], tag["y"]))
-                _chip(p, pos+QPointF(-18, -45), "T" + str(tag["id"]))
+                offset = QPointF(-61, -11) if self.layout_data else QPointF(-18, -45)
+                _chip(p, pos + offset, "T" + str(tag["id"]))
         if self.visible_layer("fov") and len(self.fov) >= 3:
             p.setPen(QPen(QColor("#098964"), 1.6, Qt.PenStyle.DashLine))
             p.setBrush(QColor("#2600a383"))

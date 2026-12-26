@@ -1,0 +1,343 @@
+"""Offline inspection review using tiny, synthetic receipt fixtures.
+
+There is no vehicle, renderer or video encoder in these tests. The video byte
+fixture exercises the archive digest, not decoding or physical coverage.
+"""
+
+import json
+
+import cv2
+import numpy as np
+import pytest
+
+from visual_simulation import inspection_review as review
+from visual_simulation.camera_rig import cameras, editable_rig, load_rig
+from visual_simulation.inspection_review.evidence import Exposure, group_exposures
+from visual_simulation.recording import sha256, write_json
+
+
+def lines(file, rows):
+    file.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+
+
+@pytest.fixture
+def demo(tmp_path):
+    """Two exposures, one pair of stills, three independent image channels."""
+    root = tmp_path / "富阳 复核"
+    media = root / "media"
+    media.mkdir(parents=True)
+    rig = editable_rig("04")
+    for item in rig["instances"]:
+        item["output_size"] = [96, 60] if item["role"] == "navigation" else [96, 54]
+    rig = load_rig(rig)
+    write_json(root / "camera_rig.json", rig)
+    ids = {"gimbal_left": 1, "gimbal_right": 2}
+    lane = {"aisle_id": "A1", "center_y_m": 0, "start_x_m": 1, "end_x_m": 3, "width_m": 1}
+    point = {
+        "index": 4,
+        "aisle_id": "A1",
+        "level": 2,
+        "photo_no": "A1-B1",
+        "x": 2,
+        "y": 0,
+        "z": 1,
+        "target_ids": ids,
+    }
+    targets = [{"id": 1, "face": "north"}, {"id": 2, "face": "south"}]
+    cells = [
+        {
+            "cell_id": "A1-N",
+            "face": "north",
+            "aisle_id": "A1",
+            "rack_id": "R1",
+            "level": 2,
+            "start_x_m": 1,
+            "end_x_m": 3,
+        }
+    ]
+    plan = {
+        "plan_hash": "frozen",
+        "aisles": [lane],
+        "cells": cells,
+        "transitions": [],
+        "planned_length_m": 2,
+        "checkpoints": [point],
+        "targets": targets,
+    }
+    scene = {"inspection_plan": plan, "world": {"layout": {"farm": "fuyang", "layout_id": "A"}}}
+    coverage = {
+        "passed": True,
+        "plan_hash": "frozen",
+        "aisles": [{**lane, "complete": True}],
+        "checkpoints": [{"index": 4, "valid": True}],
+        "cells": [{**cells[0], "complete": True}],
+    }
+    write_json(root / "coverage.json", coverage)
+    meta = {"command_id": "virtual", "rig_hash": rig["rig_hash"], "plan_hash": "frozen"}
+    event = {
+        **meta,
+        "mission_sequence": 3,
+        "waypoint_index": 4,
+        "point_no": 4,
+        "target_ids": ids,
+        "photo_no": "A1-B1",
+        "exposure_ns": 0,
+        "event_id": "virtual:1",
+        "images": {},
+    }
+    inventory, original, capture = {}, [], {}
+    for offset, (name, lens) in enumerate(cameras(rig).items()):
+        target = media / "cameras" / name
+        target.mkdir(parents=True)
+        frames = root / ("frames" if name == "down" else f"rig_frames/{name}")
+        frames.mkdir(parents=True)
+        width, height = lens["width"], lens["height"]
+        indexed = []
+        for seq in range(2):
+            image = frames / f"{seq + 1:07d}.jpeg"
+            pixels = np.full((height, width, 3), 30 + 30 * offset + seq, dtype=np.uint8)
+            assert cv2.imwrite(str(image), pixels)
+            row = {
+                "seq": seq,
+                "frame": seq + 10,
+                "camera_id": name,
+                "session_id": "s01",
+                "exposure_ns": 33333333 * seq,
+                "arrival_ns": 200000000 + seq * 33000000,
+                "width": width,
+                "height": height,
+                "t": 2 + seq / 30,
+                "status": "ok",
+                "rig_hash": rig["rig_hash"],
+                "path": str(image.relative_to(root)),
+                "sha256": sha256(image),
+                "latency_s": 0.007,
+                "queued": seq,
+                "pts_ms": 33 * seq,
+            }
+            original.append(row)
+            indexed.append(row)
+            if seq == 0:
+                still = target / "original.jpeg"
+                still.write_bytes(image.read_bytes())
+                event["images"][name] = {**row, "original_path": str(still.relative_to(media))}
+        video, index = target / "video.mp4", target / "frames.jsonl"
+        video.write_bytes(b"index-only fixture")
+        lines(index, indexed)
+        inventory[name] = {
+            "expected": 2,
+            "received": 2,
+            "written": 2,
+            "decoded": 2,
+            "video_path": str(video.relative_to(media)),
+            "video_sha256": sha256(video),
+            "frames_path": str(index.relative_to(media)),
+            "required": True,
+        }
+        capture[name] = {"expected": 2, "delivered": 2, "decoded": 2}
+    lines(media / "events.jsonl", [event])
+    lines(root / "exposures.jsonl", original)
+    lines(
+        root / "timeline.jsonl",
+        [{"stream": "truth", "t": t, "pose": [t, 0, 1, 0, 0, 0]} for t in (1, 2, 3)]
+        + [{"stream": "control", "t": t, "dt_s": dt} for t, dt in [(1, 0.01), (2, 0.02)]],
+    )
+    inspection = {
+        **meta,
+        "ticket": 3,
+        "terminal": "08",
+        "photos": 1,
+        "landed": True,
+        "photos_by_camera": {"gimbal_left": 1, "gimbal_right": 1},
+        "per_camera": inventory,
+    }
+    manifest = {
+        "mode": "sitl",
+        "status": "complete",
+        "finished_ns": 10,
+        "started_ns": 1,
+        "inspection": inspection,
+        "scene": scene,
+        "experiment": {},
+        "rig_hash": rig["rig_hash"],
+        "rig_pipeline": {"session_id": "s01"},
+        "rig_capture": {"cameras": capture},
+    }
+    write_json(root / "manifest.json", manifest)
+    write_json(root / "metrics.json", {"clearance": {"clearance_m": 0.03, "collision": False, "t": 2}})
+    return root
+
+
+def generate(root, verify=False):
+    page = review.generate([root], root.parent / "review", verify_images=verify)
+    return json.loads((page.parent / "run-0" / "summary.json").read_text(encoding="utf-8"))
+
+
+def test_synchronized_receipts_and_file_only_chunks(demo, monkeypatch):
+    monkeypatch.setattr(review, "CHUNK_SIZE", 1)
+    before = sha256(demo / "manifest.json")
+    report = generate(demo, True)
+    assert sha256(demo / "manifest.json") == before
+    assert all(report["rounds"][0]["gates"].values())
+    assert report["frames"]["count"] == 2
+    assert report["periods"]["p99"] == pytest.approx(19.9)
+    assert report["periods"]["at"] == 2
+    output = demo.parent / "review"
+    frame = (output / "run-0" / "frames-1.js").read_text()
+    assert frame.startswith("reviewChunk(0,1,") and frame.count("0000002.jpeg") == 3
+    assert str(demo.parent) not in frame and "%20" in frame
+    assert "https:" not in (output / "index.html").read_text()
+    assert "fetch(" not in (output / "review.js").read_text()
+    assert "polyline" in (output / "run-0" / "coverage-1.svg").read_text()
+    with pytest.raises(FileExistsError):
+        review.generate([demo], output)
+
+
+def test_08_does_not_mask_missing_files_or_shrunk_coverage(demo):
+    score = json.loads((demo / "coverage.json").read_text())
+    score["cells"] = []
+    write_json(demo / "coverage.json", score)
+    (demo / "media/cameras/gimbal_left/video.mp4").write_bytes(b"changed")
+    (demo / "rig_frames/gimbal_right/0000001.jpeg").unlink()
+    report = generate(demo)
+    sortie = report["rounds"][0]
+    assert sortie["gates"]["business"] is True
+    assert all(sortie["gates"][k] is False for k in ("coverage", "receipts", "capture", "recording"))
+    assert len(sortie["coverage"]["cells"]) == report["planned"]["cells"] == 1
+    assert not sortie["coverage"]["cells"][0].get("complete")
+    assert report["failures"][0]["group"] == 0
+    assert "摘要" in sortie["products"]["gimbal_left"]["issues"][0]
+
+
+@pytest.mark.parametrize("bad", ["duplicate", "outside", "wrong_role", "no_event", "wrong_time"])
+def test_ambiguous_or_wrong_event_cannot_be_accepted(demo, bad):
+    path = demo / "media/events.jsonl"
+    event = json.loads(path.read_text())
+    left = event["images"]["gimbal_left"]
+    if bad == "outside":
+        left["original_path"] = "../rig_frames/gimbal_left/0000001.jpeg"
+    if bad == "wrong_role":
+        left["camera_id"] = "gimbal_right"
+    if bad == "wrong_time":
+        left["exposure_ns"] += 1
+    lines(path, [event] * {"no_event": 0, "duplicate": 2}.get(bad, 1))
+    sortie = generate(demo)["rounds"][0]
+    assert sortie["points"][0]["valid"] is False
+    assert sortie["points"][0]["errors"]
+    assert not sortie["gates"]["receipts"]
+
+
+def test_mixed_clock_groups_and_legacy_alignment():
+    def image(t, ns, seq, frame, session="A"):
+        return Exposure(t, ns, seq, frame, "local", None, None, None, None, session)
+
+    a = image(1.0, 10, 0, 1)
+    b = image(1.0, 11, 0, 1)
+    c = image(1.0, 10, 0, 1, "B")
+    assert len(group_exposures({"left": [a], "right": [b], "down": [c]}, False)) == 3
+    groups = group_exposures({"down": [a], "right": [image(1.0, 10, 0, 2)]}, False)
+    assert all(r.error and not r.path for r in groups[0][2].values())
+    legacy = group_exposures({"down": [image(1.0, 1, 1, 1)], "gimbal": [image(2.0, 2, 2, 2)]}, True)
+    assert all(ns is None and len(group) == 1 for _, ns, group in legacy)
+
+
+def test_visibility_only_credits_associated_in_aisle_frame(demo):
+    score = json.loads((demo / "coverage.json").read_text())
+    score["visibility_path"] = "visibility.jsonl"
+    write_json(demo / "coverage.json", score)
+    row = {
+        "exposure_ns": 0,
+        "camera_id": "gimbal_left",
+        "seq": 0,
+        "frame": 10,
+        "segments": [["A1-N", 2.0, 2.2]],
+        "outside_segments": [["A1-N", 1, 3]],
+    }
+    lines(demo / "visibility.jsonl", [row, {**row, "seq": 9, "segments": [["A1-N", 1, 3]]}])
+    report = generate(demo)
+    hit = report["rounds"][0]["coverage"]["cells"][0]["witnesses"]["gimbal_left"]
+    assert hit["length_m"] == pytest.approx(0.2) and hit["group"] == 0
+    assert any("无法关联" in warning for warning in report["warnings"])
+
+
+def test_partial_frame_index_does_not_hide_movie_or_other_cameras(demo):
+    path = demo / "media/cameras/gimbal_right/frames.jsonl"
+    path.write_bytes(path.read_bytes() + b'{"camera_i')
+    summary = generate(demo)["rounds"][0]
+    assert summary["gates"]["recording"] is False
+    assert summary["products"]["gimbal_right"]["issues"]
+    assert not summary["products"]["gimbal_left"]["issues"]
+    assert summary["products"]["gimbal_right"]["video"]
+
+
+def test_opt_in_event_retention_allows_pts_without_inventing_a_jpeg(demo):
+    manifest = json.loads((demo / "manifest.json").read_text())
+    manifest["experiment"]["rig_retention"] = "events"
+    write_json(demo / "manifest.json", manifest)
+    exposures = demo / "exposures.jsonl"
+    rows = [json.loads(row) for row in exposures.read_text().splitlines()]
+    for row in rows:
+        if row["camera_id"] != "down":
+            row["retention"] = "events"
+            if row["seq"] == 1:
+                (demo / row["path"]).unlink()
+    lines(exposures, rows)
+    report = generate(demo, verify=True)
+    assert report["events_only"] and not report["failures"]
+    assert report["camera"]["gimbal_left"]["originals"] == 1
+    assert report["camera"]["gimbal_left"]["available"] == 2
+    script = (demo.parent / "review/run-0/frames-0.js").read_text()
+    assert script.count('"pts":33') == 2
+    assert "rig_frames/gimbal_left/0000002.jpeg" not in script
+
+
+def test_resident_rounds_reject_receipts_from_an_earlier_flight(demo):
+    import shutil
+
+    manifest = json.loads((demo / "manifest.json").read_text())
+    summary = manifest.pop("inspection")
+    manifest["inspections"] = [{**summary, "start_t": 0, "end_t": 2.01}, {**summary, "start_t": 2.02, "end_t": 3}]
+    write_json(demo / "manifest.json", manifest)
+    score = json.loads((demo / "coverage.json").read_text())
+    write_json(demo / "coverage.json", {"rounds": [score, score]})
+    original = demo / "media"
+    original.rename(demo / "stage")
+    for i in (1, 2):
+        shutil.copytree(demo / "stage", original / f"round-{i:02}")
+    a, b = generate(demo)["rounds"]
+    assert a["frame_range"] == [0, 1] and b["frame_range"] == [1, 2]
+    assert a["points"][0]["group"] == 0
+    assert b["points"][0]["group"] is None
+    assert b["gates"]["receipts"] is False
+
+
+def test_unreadable_plan_progress_remains_visible_and_ungraded(demo):
+    score = json.loads((demo / "coverage.json").read_text())
+    score["plan_hash"] = "different"
+    write_json(demo / "coverage.json", score)
+    report = generate(demo)
+    assert report["rounds"][0]["gates"]["coverage"] is None
+    assert report["rounds"][0]["points"][0]["valid"] is None
+    assert report["planned"]["checkpoints"] == 1
+    assert any("摘要不符" in item for item in report["warnings"])
+
+
+def test_batch_keeps_missing_attempt_beside_valid_record(demo):
+    root = demo.parent
+    write_json(root / "batch.json", [{"name": "missing", "outcome": "failed"}, {"name": demo.name}])
+    output = root / "summary"
+    review.generate([root], output)
+    failure = json.loads((output / "run-0/summary.json").read_text())
+    assert failure["outcome"] == "failed" and failure["unavailable"]
+    assert (output / "run-1/coverage-1.svg").is_file()
+
+
+def test_wrong_pts_is_a_movie_error_even_when_count_matches(demo):
+    index = demo / "media/cameras/gimbal_left/frames.jsonl"
+    rows = [json.loads(item) for item in index.read_text().splitlines()]
+    rows[-1]["pts_ms"] += 5
+    lines(index, rows)
+    sortie = generate(demo)["rounds"][0]
+    assert sortie["gates"]["recording"] is False
+    assert sortie["products"]["gimbal_left"]["first_bad"] == rows[-1]["t"]
+    assert sortie["gates"]["capture"] is True
