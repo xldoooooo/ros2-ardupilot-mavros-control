@@ -136,7 +136,12 @@ void AFarmMode::Shutter(const FFarmFrame& Frame)
 bool AFarmMode::Apply(const FFarmFrame& Frame, TArrayView<const uint8> Records)
 {
     if (Frame.Count > Organs || Records.Num() != Frame.Count * RecordBytes) return false;
-    const bool Cut = LastIndex == INDEX_NONE || (Frame.Index != LastIndex && Frame.Index != LastIndex + Stride);
+    // V2 live frames carry the original FDM sequence. It advances even between
+    // exposures, and alternating lens groups need not have a fixed stride.
+    const bool LiveCapture = Port && Frame.bMulti && !Frame.SessionId.IsEmpty();
+    const bool Cut = LastIndex == INDEX_NONE || (LiveCapture
+        ? Frame.SessionId != LastCaptureSession || Frame.Time < LastCaptureTime || Frame.Index < LastIndex
+        : Frame.Index != LastIndex && Frame.Index != LastIndex + Stride);
     if (!Cut) UploadMotion(Previous, Motion);
     FMemory::Memzero(Motion.GetData(), Motion.Num() * sizeof(FVector4f));
     for (int32 Offset = 0; Offset < Records.Num(); Offset += RecordBytes)
@@ -165,6 +170,8 @@ bool AFarmMode::Apply(const FFarmFrame& Frame, TArrayView<const uint8> Records)
     }
     UploadMotion(Table, Motion);
     LastIndex = Frame.Index;
+    LastCaptureSession = Frame.SessionId;
+    LastCaptureTime = Frame.Time;
     Shutter(Frame);
 
     const FVector Target = Frame.Position;

@@ -147,6 +147,8 @@ private:
     float ShutterSeconds = 1.f / 120.f; // Half of a 60 Hz frame.
     double Exposure = -8.65;
     int32 LastIndex = INDEX_NONE;
+    FString LastCaptureSession;
+    double LastCaptureTime = 0; // Source time, independent of the renderer's wall clock.
     TArray<int32> Sequence;
     int32 ReadbackWaitTicks = 0;
     int32 Port = 0, Organs = 0, Warmup = 0, Step = 0, Frames = 0, Start = 0, Stride = 1, Still = 0;
