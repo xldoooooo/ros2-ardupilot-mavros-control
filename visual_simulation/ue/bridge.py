@@ -21,34 +21,53 @@ from ..scene import load_scene
 ORGAN = np.dtype([("id", "<u4"), ("delta", "<f4", 4)])
 SITES = ("fuyang", "jiande")  # Different GLBs and global organ indices.
 PORT = 18785  # IPv4 loopback only, never a flight command port.
+# Stay within the native receiver's per-header and sparse-table allocation limits.
+MAX_HEADER = 65536
+MAX_ORGANS = 1_000_000
+OBSERVER_FIELDS = frozenset(("session_id", "source", "paused", "playback_speed", "layout_hash",
+                             "layout_id", "layout_revision", "camera_ids", "rig_hash", "gimbals", "gimbal_source_s"))
 
 
 def _packet(site, header, payload, sensor):
     """Replace file offsets with inline data. TCP readers must handle partial reads."""
     if site not in SITES or header.get("scene", site) != site:
         raise ValueError("场景与植株绑定不一致")
-    if len(payload) != header["count"] * ORGAN.itemsize:
+    if not 0 <= header["count"] <= MAX_ORGANS or len(payload) != header["count"] * ORGAN.itemsize:
         raise ValueError("植株状态数据不完整")
     header = dict(header, scene=site, offset_bytes=0)
     if sensor is not None:
+        if "protocol_version" in header or "captures" in header:
+            raise ValueError("多实例记录需使用 --camera-rig 和明确的实例选择")
         header["sensor"] = sensor
     data = json.dumps(header, allow_nan=False, separators=(",", ":")).encode()
+    if len(data) > MAX_HEADER:
+        raise ValueError("UE 状态头超过 64 KiB，请减少同一时刻的实例或附加字段")
     return struct.pack("<I", len(data)) + data + payload
 
 
-def state_packet(site, frame, row, motion, *, sensor=None):
+def state_parts(frame, row, motion):
     """Pair the drive pose with its exact physics state, never with a newer observer pose."""
     table = motion.pack()
-    active = np.flatnonzero(table.any(axis=1))
+    active = motion.active_indices if hasattr(motion, "active_indices") else np.flatnonzero(table.any(axis=1))
     changes = np.empty(len(active), dtype=ORGAN)
     changes["id"], changes["delta"] = active, table[active]
     header = dict(frame=frame, t=row["t"], pose=row["pose"], count=len(active), **motion.diagnostics())
     if row.get("outputs") is not None:
         header["outputs"] = row["outputs"]
-    return _packet(site, header, changes.tobytes(), sensor)
+    return header, changes.tobytes()
 
 
-def replay_packets(path, site, *, sensor=None):
+def state_packet(site, frame, row, motion, *, sensor=None, observer=None):
+    """Keep observer metadata separate from physical state and camera requests."""
+    header, changes = state_parts(frame, row, motion)
+    if observer:
+        if sensor or observer.keys() - OBSERVER_FIELDS:
+            raise ValueError("观察字段不能覆盖物理状态或发送相机请求")
+        header.update(observer)
+    return _packet(site, header, changes, sensor)
+
+
+def replay_states(path, site):
     """Read an indexed sample pair incrementally. The original unlabelled set is Fuyang."""
     with path.open(encoding="utf-8") as lines, path.with_suffix(".bin").open("rb") as data:
         for line in lines:
@@ -56,20 +75,38 @@ def replay_packets(path, site, *, sensor=None):
             if row.get("scene", "fuyang") != site:
                 raise ValueError("不能跨场景使用器官编号，无场景字段的资料包仅适用于富阳")
             offset, count = row["offset_bytes"], row["count"]
-            if count < 0 or offset < 0 or offset % ORGAN.itemsize:
+            if (type(count) is not int or type(offset) is not int or not 0 <= count <= MAX_ORGANS
+                    or offset < 0 or offset % ORGAN.itemsize):
                 raise ValueError("无效植株状态索引")
             data.seek(offset)
-            yield row["t"], _packet(site, row, data.read(count * ORGAN.itemsize), sensor)
+            payload = data.read(count * ORGAN.itemsize)
+            if len(payload) != count * ORGAN.itemsize:
+                raise ValueError("植株状态数据不完整")
+            yield row, payload
+
+
+def replay_packets(path, site, *, sensor=None):
+    """Keep the old single-lens request and one-way observer wire formats."""
+    for row, payload in replay_states(path, site):
+        if sensor is None and row.get("protocol_version") == 2:
+            row.pop("protocol_version")
+            row.pop("captures", None)
+        yield row["t"], _packet(site, row, payload, sensor)
 
 
 def drive_packets(world, rows):
     """Run every input in sequence, including pre-roll and invalidation of missing samples."""
     site = world["crop"]["site"]
     motion = Motion(world, Rig(checked_asset(world, "hall"), world.get("origin", [0, 0, 0])))
+    observer = {}
+    if "layout" in world:
+        from ..layout import layout_hash
+
+        observer["layout_hash"] = layout_hash(world["layout"])
     for index, row in enumerate(rows):
         motion.advance(row)
         if row.get("valid", True) and row.get("pose") is not None:
-            yield row["t"], state_packet(site, index, row, motion)
+            yield row["t"], state_packet(site, index, row, motion, observer=observer)
 
 
 def serve(packets, port, speed):
