@@ -1,17 +1,18 @@
-# One HZ build or capture. Inputs are read-only outside StrawberrySim and Task8.
+# One HZ build or capture. Different checkouts can use independent data and run roots.
 param(
     [Parameter(Mandatory)][ValidatePattern('^[A-Za-z0-9_-]+$')][string]$Name,
     [switch]$Build, [switch]$Materials, [switch]$Capture,
     [switch]$Measure, [switch]$Window,
     [ValidateSet("Linux","Win64")][string]$Package,
     [ValidatePattern('^[A-Za-z0-9_-]+$')][string]$Game,
-    [string[]]$Options = @()
+    [string[]]$Options = @(),
+    [ValidateNotNullOrEmpty()][string]$Runs = 'F:\UE\Benchmarks\Task8'
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $Project = (Resolve-Path "$PSScriptRoot\..").Path
 $Engine = 'F:\Epic Games\UE_5.9\Engine'
-$Runs = 'F:\UE\Benchmarks\Task8'
+$Runs = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Runs)
 $Output = Join-Path $Runs $Name
 $App = "$Engine\Binaries\Win64\UnrealEditor-Cmd.exe"
 $File = "$Project\StrawberrySim.uproject"
@@ -156,7 +157,9 @@ if ($Package) {
     if ($Code) {exit $Code}
     if ($Package -eq 'Win64') {
         $Root = "$Destination\Windows"
+        # A desktop re-test must use the checkout and archive that built the package.
         $WindowScript = (Get-Content "$Project\Source\TestWindow.cmd" -Raw).Replace('@ARCHIVE@', $Name)
+        $WindowScript = $WindowScript.Replace('@RUNNER@', $PSCommandPath).Replace('@RUNS@', $Runs)
         if ($Options -contains '-Sample') {
             # The short bay is a self-contained archive. Never include another hall or a full flight.
             $Source = "$Runs\data\fuyang"
@@ -184,7 +187,8 @@ if ($Package) {
             }
             $WindowScript = $WindowScript.Replace("'-Detail'", "'-Sample'").Replace("'-View=follow'", "'-View=stroll'")
         } else {
-            Copy-Item "$Project\Source\Show.cmd" "$Root\Show.cmd"
+            $Show = Get-Content "$Project\Source\Show.cmd" -Raw
+            $Show.Replace('@RUNS@', $Runs) | Set-Content -Encoding ascii "$Root\Show.cmd"
         }
         $WindowScript | Set-Content -Encoding ascii "$Root\TestWindow.cmd"
     }

@@ -55,9 +55,42 @@ bash visual_simulation/ue/prepare.sh "$data" sample
 
 样板完成后运行 `bash visual_simulation/ue/prepare.sh "$data" full`，生成两地的 `detail/`、科研原生网格、静态遮蔽和两档隔离实验计划。只需原生数据可单独运行 `$p -m visual_simulation.ue.export --farm fuyang --output "$data"`。旧版数据缺少灯具表和距离分级，需要重新生成。引擎、私人实拍和回放资料包均不入库。`demo` 和 `flight` 各包含一对 JSONL、BIN，均为富阳。没有资料包时用[实时状态流](bridge.md)从求解器产生两地演示。
 
-## 在 HZ 编译和渲染
+## HZ 原生 Windows 开发
 
-HZ 采用 UE 5.9、MSVC 14.50.35737 和 Windows SDK 10.0.26100，工程位于 `F:\UE\Projects\StrawberrySim`。只读样本在 `F:\UE\Task8\samples`，每轮取唯一名称，输出到 `F:\UE\Benchmarks\Task8`。
+HZ 上的 Git 仓库位于 `F:\UE\Workspace\ros2-ardupilot-sitl-hardware`。使用 UE 5.9、MSVC 14.50.35737、Windows SDK 10.0.26100 和独立的 64 位 CPython 3.12 环境。只读回放在 `F:\UE\Task8\samples`，Blender 可用 `D:\Blender\blender.exe` 直接调用。生成美术数据无需 ROS、WSL 或本机求解器。
+
+从仓库根目录打开 PowerShell。首次配置时，用实际的 Python 3.12 执行 `python -m venv F:\UE\Workspace\Env9`，然后用该环境的 `Scripts\python.exe -m pip install --only-binary=:all: -r visual_simulation\ue\requirements-art.txt`。已经配好的环境无需重建。检查 `python` 是否指向实际解释器，WindowsApps 可能只是启动别名。
+
+```powershell
+$py = 'F:\UE\Workspace\Env9\Scripts\python.exe'
+$id = Get-Date -Format 'yyyyMMdd-HHmmss'
+$runs = "F:\UE\Benchmarks\Task9\Art-$id"
+$run = (Resolve-Path '.\visual_simulation\ue\StrawberrySim\Source\run.ps1').Path
+& .\visual_simulation\ue\prepare-art.ps1 -Site sample -Output "$runs\data" -Python $py
+& $run -Runs $runs -Name "editor-$id" -Capture -Options @('-Sample','-FarmProfile=Service','-Shots=uplook+tubes+walk','-Warmup=84','-Settle=48','-ForceRes')
+& $run -Runs $runs -Name "win-$id" -Package Win64 -Options @('-Sample','-Explore')
+& $run -Runs $runs -Name "tour-$id" -Game "win-$id" -Options @('-Explore','-ExploreCheck','-ForceRes')
+```
+
+[prepare-art.ps1](prepare-art.ps1) 的 `sample` 生成富阳六米段、三机型和分层回光。`-Site fuyang` 或 `-Site jiande` 只处理指定场地，生成原生数据、detail 展示网格、回光和静态烘焙。仿真计划和回放由 Ubuntu 管理。跨平台浮点计算可能引入小量差异，核对网格索引、器官顺序和灯表后，以实际交付包的摘要识别数据版本。
+
+[run.ps1](StrawberrySim/Source/run.ps1) 用 `-Runs` 指定独立的 data、轮次和 dist 根目录。运行名不能重复，逐条检查退出码。窗口脚本引用打包时的工程和输出根，样板 `Explore.cmd` 仍自带运行数据。巡游成功需要 `render.rc` 为 0 且 `render.log` 有 `ExploreCheck passed`。Linux 包使用 `& $run -Runs $runs -Name "linux-$id" -Package Linux`，只交游戏运行库，另配科研原生数据。
+
+### 双机交件
+
+代码按提交和基线 SHA 交接。双机独立开发时可先用 `git bundle create` 交增量，核对 `git bundle verify` 和差异后由 Ubuntu 统一推送。大文件连同场地、数据层、源版本和 SHA-256 交给对端。Ubuntu 侧 [exchange.py](exchange.py) 复用 [hz.py](hz.py) 的有线预检，仅按文件名传送。Ubuntu 根目录为 `visual_simulation/local/ue-exchange`，HZ 根目录为 `F:\UE\Exchange\Task9`。两边均按发送方使用 `from-ubuntu` 和 `from-hz` 子目录。
+
+```bash
+# 先在发送方对应子目录放好具名交付件，示例文件名换成实际批次。
+.venv/bin/python -m visual_simulation.ue.exchange push b-fuyang-802.tar
+.venv/bin/python -m visual_simulation.ue.exchange pull a-linux-abc1234.tar
+```
+
+文件名使用小写字母、数字、短横线或下划线，扩展名为 tar、zip、bundle、json 或 md。接收端校验完才发布。内容相同则跳过，有差异则换批次，命令不解包、不合入、不跨机器同步工作树。
+
+## Ubuntu 远程驱动 HZ
+
+旧运行器使用独立副本 `F:\UE\Projects\StrawberrySim` 和默认输出 `F:\UE\Benchmarks\Task8`。除 `--get` 外，运行前可能同步该副本，包括 `--game`。不要将它指向 HZ 的开发仓库。运行前先协调显卡使用时段，检查双端文件差异。
 
 ```bash
 run_farm_hz() { "$p" -m visual_simulation.ue.hz --output "$out" "$@"; }
@@ -220,4 +253,4 @@ bash tests/run.sh --tests tests/visual_simulation
 
 直连状态模式下，建德由 Ubuntu 单独求解 661 帧，HZ 在 11.00 秒收齐，第 192 帧受扰 1,236 个。另测独立版逐张同步往返 JPEG，30 Hz 每路 331 张全部送达，60 Hz 每路收齐 661 张但仅约 31.64 张/秒，积压约 9.94 秒。跨机观察优先使用状态流。
 
-Ubuntu 使用 RTX 3080，Linux 目标平台未补齐，尚未完成 UE Vulkan 与 ROS 2、SITL、视觉、录像并发验收。Windows 独立跑分、SSH 回包及原 EGL 结果仅适用于各自环境。原五球导轨最小净空 −75.024 mm 与 OpenCV 目标遮挡等未通过项见[前一轮实测](../realism.md)。
+2026-12-26 已用 HZ 的 UE 5.9 Linux 目标和 v26 完成交叉打包，在 Ubuntu RTX 3080 上用 Vulkan SM6 短回放收齐两路各 6 张原生 JPEG。首次运行收尾实测约 27 秒，科研后端关闭连接后最多等待 60 秒让渲染进程退出。复查 `ue.rc`、`ue.log` 与 `delivery.jsonl`，勿把短回放计作实时吞吐或 ROS 2、SITL、视觉、录像并发验收。Windows 独立跑分、SSH 回包及原 EGL 结果仅适用于各自环境。原五球导轨最小净空 −75.024 mm 与 OpenCV 目标遮挡等未通过项见[前一轮实测](../realism.md)。

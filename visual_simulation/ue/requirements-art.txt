@@ -1,0 +1,10 @@
+# Windows x64, CPython 3.12. Optional UE art export, measurements and regression tests.
+numpy==1.26.4
+scipy==1.11.4
+opencv-contrib-python-headless==4.10.0.84
+PyYAML==6.0.2
+Pillow==11.3.0
+embreex==4.4.0.post1
+pytest==8.4.2
+matplotlib==3.9.4
+colorama==0.4.6

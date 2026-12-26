@@ -31,6 +31,8 @@ from .bridge import SITES, replay_packets, state_packet
 REPLY = struct.Struct("<II")  # exposure number, JPEG byte count
 MAX_JPEG = 16 * 1024 * 1024
 SIZES = {"down": (1920, 1200), "gimbal": (1920, 1080)}  # Native width and height.
+# Cold Vulkan teardown took 27 s on the RTX 3080, after the last JPEG was delivered.
+VIEWER_EXIT_GRACE_S = 60
 
 
 def _header(packet):
@@ -140,8 +142,9 @@ def viewer(site, sensors, output, port=None):
         finally:
             if process:
                 try:
-                    code = process.wait(timeout=15)
+                    code = process.wait(timeout=VIEWER_EXIT_GRACE_S)
                 except subprocess.TimeoutExpired:
+                    print(f"警告 · UE 关闭超过 {VIEWER_EXIT_GRACE_S} 秒，将终止该渲染进程", flush=True)
                     process.kill()
                     code = process.wait()
                 (output / "ue.rc").write_text(f"{code}\n")

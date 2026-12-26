@@ -2,7 +2,7 @@
 rem Place next to the packaged game. Prefer portable data over HZ's source directories.
 setlocal
 pushd "%~dp0"
-set "data=F:\UE\Benchmarks\Task8\data"
+set "data=@RUNS@\data"
 set "samples=F:\UE\Task8\samples"
 if exist "data\fuyang\detail\scene.json" set "data=%CD%\data"
 if exist "samples\demo.jsonl" set "samples=%CD%\samples"

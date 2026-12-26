@@ -61,3 +61,53 @@ def test_jpeg_completion_order_and_missing_camera(tmp_path):
     assert report["down"]["missing"] == report["down"]["extra"] == report["down"]["reordered"] == 1
     assert report["gimbal"]["missing"] == 3
     assert report["gimbal"]["interval_ms"] is None
+
+
+def test_exchange_is_scoped_and_immutable(tmp_path, monkeypatch):
+    """Reject path traversal, accidental media and conflicting deliveries before SFTP."""
+    from visual_simulation.ue import exchange
+
+    monkeypatch.setattr(exchange, "LOCAL", tmp_path)
+    monkeypatch.setattr(hz, "preflight", lambda: None)
+    for name in ["../foo.tar", "nested/a.zip", "a'.tar", "aux.tar", "raw.mp4", "a.tar.partial"]:
+        with pytest.raises(ValueError):
+            exchange.transfer("pull", name)
+    outgoing = tmp_path / "from-ubuntu"
+    outgoing.mkdir()
+    payload = outgoing / "data-08.tar"
+    payload.write_bytes(b"archive")
+    (outgoing / "link.tar").symlink_to(payload)
+    with pytest.raises(ValueError):
+        exchange.transfer("push", "link.tar")
+    expected = hz.digest(payload)
+    monkeypatch.setattr(exchange, "_remote_hash", lambda path: expected)
+    assert exchange.transfer("push", payload.name) == expected
+    payload.write_bytes(b"changed")
+    with pytest.raises(FileExistsError):
+        exchange.transfer("push", payload.name)
+
+
+def test_exchange_download_checks_bytes_before_publish(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from visual_simulation.ue import exchange
+
+    monkeypatch.setattr(exchange, "LOCAL", tmp_path)
+    monkeypatch.setattr(hz, "preflight", lambda: None)
+    source = tmp_path / "source"
+    source.write_bytes(b"good")
+    monkeypatch.setattr(exchange, "_remote_hash", lambda path: hz.digest(source))
+    received = tmp_path / "from-hz" / "linux-08.tar"
+
+    def receive(lines):
+        assert lines[0].startswith(f'get "/{exchange.REMOTE}/from-hz/linux-08.tar"')
+        Path(lines[0].split('"')[3]).write_bytes(data)
+
+    monkeypatch.setattr(hz, "sftp", receive)
+    data = b"incomplete"
+    with pytest.raises(RuntimeError, match="校验"):
+        exchange.transfer("pull", received.name)
+    assert not received.exists()
+    data = source.read_bytes()
+    assert exchange.transfer("pull", received.name) == hz.digest(received)
+    assert received.read_bytes() == data
