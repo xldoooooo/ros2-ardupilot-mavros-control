@@ -25,7 +25,7 @@ from ..factory import checked_asset
 from ..factory.rig import Motion, Rig
 from ..inspection_media.gimbal import Gimbal, PlateReader
 from ..scene import load_scene
-from .bridge import SITES, replay_packets, state_packet
+from .bridge import LOCAL_VIEWER_FLAGS, SITES, replay_packets, state_packet
 
 # One complete JPEG per request. A corrupt length must not trigger a multi-GB allocation.
 REPLY = struct.Struct("<II")  # exposure number, JPEG byte count
@@ -110,7 +110,7 @@ def viewer(site, sensors, output, port=None, *, camera_rig=None, observer=False,
                 if not (data / site / "scene.json").is_file():
                     raise FileNotFoundError(f"请先导出 {site} 到 {data}")
                 args = [str(executable), "-vulkan", "-RenderOffscreen", "-unattended", "-nosound",
-                        "-NoSplash", f"-Farm={site}", f"-Sensors={sensors}",
+                        "-NoSplash", *LOCAL_VIEWER_FLAGS, f"-Farm={site}", f"-Sensors={sensors}",
                         f"-FarmData={data}", f"-StatePort={address}", f"-FarmOutput={output}",
                         f"-abslog={output / 'ue.log'}"]
                 if not observer:

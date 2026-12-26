@@ -12,7 +12,7 @@ from PySide6.QtNetwork import QHostAddress, QTcpServer
 
 from ..factory import checked_asset
 from ..factory.rig import Motion, Rig
-from ..ue.bridge import SITES, state_packet
+from ..ue.bridge import LOCAL_VIEWER_FLAGS, SITES, state_packet
 from .ui import button
 
 
@@ -159,7 +159,8 @@ class UnrealPreview(QTcpServer):
                 data = Path(os.environ["VISUAL_SIM_UE_DATA"]).expanduser().resolve()
                 if not data.is_dir():
                     raise ValueError(f"UE 资产目录不存在  {data}")
-                args = [f"-StatePort={self.serverPort()}", f"-Farm={self.site}", f"-FarmData={data}"]
+                args = [*LOCAL_VIEWER_FLAGS, f"-StatePort={self.serverPort()}", f"-Farm={self.site}",
+                        f"-FarmData={data}"]
                 if observer_data(data, self.site, self.panel.scene.get("layout_hash")):
                     args.extend(["-Detail", "-FarmProfile=Live"])
                 self.process.start(str(Path(binary).expanduser().resolve()), args)

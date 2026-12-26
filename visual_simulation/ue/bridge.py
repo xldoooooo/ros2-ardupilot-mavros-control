@@ -21,6 +21,9 @@ from ..scene import load_scene
 ORGAN = np.dtype([("id", "<u4"), ("delta", "<f4", 4)])
 SITES = ("fuyang", "jiande")  # Different GLBs and global organ indices.
 PORT = 18785  # IPv4 loopback only, never a flight command port.
+# Disable unused messaging plugins. Development builds still require a private network.
+LOCAL_VIEWER_FLAGS = ("-NoTrace", "-NoMessaging", "-NoLiveCoding",
+                      "-DisablePlugins=ModelContextProtocol,UdpMessaging,TcpMessaging")
 # Stay within the native receiver's per-header and sparse-table allocation limits.
 MAX_HEADER = 65536
 MAX_ORGANS = 1_000_000
