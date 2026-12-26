@@ -6,6 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import yaml
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
     QApplication,
@@ -15,6 +16,7 @@ from PySide6.QtWidgets import (
     QDialogButtonBox,
     QFileDialog,
     QFormLayout,
+    QHBoxLayout,
     QLabel,
     QMenu,
     QPushButton,
@@ -35,7 +37,7 @@ from ground_station_core.waypoint_io import Waypoint
 
 from .experiment import load_experiment
 from .recording import ROOT
-from .scene import line_paths
+from .scene import line_paths, load_scene
 from .session import Session
 
 
@@ -167,12 +169,24 @@ class StationWindow(GroundStationWindow):
             ("冻结 Odin", "odin_freeze"),
             ("中断 Odin", "odin_outage"),
         ):
-            menu.addAction(label + " 2 秒", lambda checked=False, key=action: self._inject(key))
+            item = menu.addAction(label + " 2 秒", lambda checked=False, key=action: self._inject(key))
+            if action == "hide_tags" and session.options["video"]["backend"] == "ue":
+                item.setEnabled(False)
+                item.setText("遮挡 Tag · UE 直传不支持运行期遮挡")
         self.sim_options.setMenu(menu)
         self.bound_route = self.bound_tags = None
         truth = QCheckBox("真值点")
         for button in (self.view_button, self.replay_button, self.sim_options, truth):
             self.nav_left.layout().addWidget(button)
+        if layout := session.scene.get("world", {}).get("layout"):
+            site = {"fuyang": "富阳", "jiande": "建德"}.get(layout["farm"], layout["farm"])
+            rig = session.options.get("camera_rig")
+            assembly = rig["aircraft_id"] if rig else "refresh"
+            self.survey = QLabel(f"{site} · {len(layout['aisles'])} 廊 · {assembly}")
+            self.survey.setToolTip(f"{layout['layout_id']} · 修订 {layout['revision']}\n"
+                                   f"布局摘要 {session.scene['layout_hash']}\n"
+                                   "手动会话 · 上位机媒体业务已关闭")
+            self.nav_left.layout().addWidget(self.survey)
         self.preview._scene = _LocalScene(session, truth)
         self.preview.tags = _Tags(session)
         truth.toggled.connect(self.preview.layer_actions["cloud"].setChecked)
@@ -251,6 +265,9 @@ class StationWindow(GroundStationWindow):
             super()._show_page(key)
 
     def _inject(self, action):
+        if action == "hide_tags" and self.session.options["video"]["backend"] == "ue":
+            self.activity_banner.set_message("UE 直传不支持运行期遮挡 Tag，请离线编辑退化布局", LogLevel.WARN)
+            return
         try:
             self.session._send("inject", action=action, duration_s=2)
             self.activity_banner.set_message(f"仿真扰动 · {action} 2 秒", LogLevel.WARN)
@@ -377,26 +394,38 @@ def watch(path):
     session = manifest["station_id"]
     # Freeze survey geometry once. Changing the route must not move segment-linked tape.
     physical = dict(manifest["scene"])
-    physical["lines"] = [
-        dict(points=points.tolist(), **{k: line[k] for k in ("color", "width") if k in line})
-        for line, points in zip(physical["lines"], line_paths(physical))
-    ]
+    if not physical.get("layout_hash"):
+        physical["lines"] = [
+            dict(points=points.tolist(), **{k: line[k] for k in ("color", "width", "defects") if k in line})
+            for line, points in zip(physical["lines"], line_paths(physical))
+        ]
     physical.pop("segments", None)
     app = QApplication.instance() or QApplication([])
     window = WorkbenchWindow(scene=manifest["scene"], camera=manifest["camera"])
-    window.attach_session()
+    window.attach_session(manifest)
     window.show()
     revision = -1
     selected = None
+    manifest_stamp = None
 
     def refresh():
-        nonlocal revision, selected
-        if window.session_paused():
-            return
+        nonlocal revision, selected, manifest_stamp
         try:
-            if json.loads((path / "manifest.json").read_text())["status"] != "running":
-                window.update_session(status="会话已结束 · 可回放本轮记录")
-                timer.stop()
+            # A full factory snapshot may contain thousands of boxes. Only
+            # reread it after atomic replacement, even while the viewer is paused.
+            stamp = (path / "manifest.json").stat().st_mtime_ns
+            if stamp != manifest_stamp:
+                latest = json.loads((path / "manifest.json").read_text())
+                if latest["station_id"] != session or latest["scene"].get("layout_hash") != physical.get("layout_hash"):
+                    raise ValueError("会话或布局已更改，请重新打开工作台")
+                if latest["status"] != "running":
+                    timer.stop()
+                    if window.world.unreal:
+                        window.world.unreal.stop()
+                    window.context.setText("会话已结束 · 可回放本轮记录")
+                    return
+                manifest_stamp = stamp
+            if window.session_paused():
                 return
             pair = _read_preview(path, session, revision)
             if pair is None:
@@ -411,6 +440,8 @@ def watch(path):
                 scene, pose, selected, f"{session[:8]} · 草稿 {revision} · {view['detail']}", t=view.get("time", 0)
             )
         except (KeyError, OSError, ValueError) as exc:
+            if window.world.unreal:
+                window.world.unreal.stop()
             window.update_session(status=f"观察数据不可用 · {exc}")
 
     timer = QTimer(window)
@@ -437,10 +468,14 @@ def watch(path):
                             break
                         if line.startswith(b'{"stream":"drive",'):
                             panel.live_drive.append(json.loads(line))
+                        elif panel.unreal and line.startswith(b'{"stream":"rig",'):
+                            panel.unreal.live_rig.append(json.loads(line))
                         cursor += len(line)
-                if len(panel.live_drive) > size and not window.session_paused() and panel.mode.currentIndex():
+                observing = panel.mode.currentIndex() or (panel.unreal and panel.unreal.peer)
+                if len(panel.live_drive) > size and not window.session_paused() and observing:
                     sample = panel.live_drive[-1]
-                    panel.display(sample["pose"], {"truth": sample}, panel.preview, sample["t"])
+                    if sample.get("valid", True) and sample.get("pose") is not None:
+                        panel.display(sample["pose"], {"truth": sample}, panel.preview, sample["t"])
             except (OSError, ValueError) as exc:
                 window.warn(f"读取气流记录失败  {exc}")
                 clock.stop()
@@ -481,11 +516,22 @@ def choose_session(owner):
     layout.addRow("会话能力", backend)
     profiles.addItem("无注入偏差", "fuyang")
     profiles.addItem("横向 +0.20 m", "multi")
-    layout.addRow("场景", scenes)
+    scene_row = QHBoxLayout()
+    scene_row.addWidget(scenes, 1)
+    open_layout = QPushButton("导入布局…")
+    scene_row.addWidget(open_layout)
+    layout.addRow("场景", scene_row)
     egl = QCheckBox("EGL · GLB 成像，零残差针孔")
     egl.setToolTip("需要已构建的 EGL 模块和硬件设备。未选时沿用 OpenCV。")
     layout.addRow("下视成像", egl)
-    layout.addRow("机型和镜头", QLabel("ArduCopter + · refresh 1920 × 1200"))
+    rig = QComboBox()
+    rig.addItem("refresh 1920 × 1200")
+    for key, title in (("01", "01 · 下视与单侧"), ("03", "03 · 下视与单侧"), ("04", "04 · 下视与双侧")):
+        rig.addItem(title, key)
+    rig.setToolTip("选择 EGL 后可启用装配。仅用于手动飞行，关闭上位机媒体业务。")
+    rig.setEnabled(False)
+    egl.toggled.connect(rig.setEnabled)
+    layout.addRow("机型和镜头", rig)
     layout.addRow("定位误差", profiles)
     search = QCheckBox("启用寻码协议，发点时逐次选择")
     search.setChecked(True)
@@ -494,7 +540,7 @@ def choose_session(owner):
     layout.addRow(shared)
     hint = QLabel()
     layout.addRow(hint)
-    observer = QCheckBox("就绪后打开三维工作台")
+    observer = QCheckBox("就绪后打开只读工作台")
     observer.setChecked(True)
     layout.addRow(observer)
     layout.addRow(
@@ -508,14 +554,33 @@ def choose_session(owner):
     layout.addRow(buttons)
 
     models = ["factory", "strawberry_jiande", "strawberry_fuyang"]
+    layouts = ROOT / "visual_simulation/layouts"
 
     def select_sensor(name):
-        supported = name in models
+        supported = name in models or bool(scenes.currentData())
         egl.setEnabled(supported)
         if not supported:
             egl.setChecked(False)
 
     scenes.currentTextChanged.connect(select_sensor)
+
+    def import_layout():
+        path, _ = QFileDialog.getOpenFileName(dialog, "导入巡检布局", str(layouts), "布局 (*.json *.yaml *.yml)")
+        if not path:
+            return
+        try:
+            from .layout import load_layout
+
+            scene = load_scene(load_layout(path))
+        except (OSError, ValueError, TypeError, KeyError, IndexError, yaml.YAMLError) as exc:
+            hint.setText(f"保留当前场景，布局不可用 · {exc}")
+            return
+        name = f'{scene["name"]} · {scene["layout_hash"][:8]}'
+        scenes.addItem(name, str(Path(path).resolve()))
+        scenes.setCurrentIndex(scenes.count()-1)
+        hint.setText(f"已核验布局 · {len(scene['waypoints'])} 个航点 · 仍需检查实际提交的航线")
+
+    open_layout.clicked.connect(import_layout)
 
     def capabilities():
         from .workbench.settings import planner_available
@@ -523,6 +588,11 @@ def choose_session(owner):
         native = backend.currentData()
         scenes.clear()
         scenes.addItems(["aisle"] if native else ["fuyang", "standard", "tag13", *models])
+        open_layout.setEnabled(not native)
+        if not native:
+            for key, title in (("fuyang", "富阳 · 五廊"), ("jiande", "建德 · 五廊"),
+                               ("two", "两廊 · 换廊验证"), ("three", "三廊 · 自定义示例")):
+                scenes.addItem(title, str(layouts / f"{key}.json"))
         search.setEnabled(not native)
         shared.setEnabled(not native)
         available = not native or planner_available()
@@ -538,14 +608,15 @@ def choose_session(owner):
     capabilities()
     if not dialog.exec() or not idle():
         return
-    options = load_experiment(profiles.currentData())
+    assembly = rig.currentData() if egl.isChecked() else None
+    options = load_experiment(profiles.currentData(), camera_rig=assembly, backend="egl" if assembly else None)
     if backend.currentData():
         options.update(native_planner=True, strategy="hover_on_obstacle", correction="off")
     else:
         options.update(tag_search=search.isChecked(), shared_camera=shared.isChecked())
         if egl.isChecked():
             options["video"].update(backend="egl", rectify=True, residual_px=0)
-    session = Session(ROOT / "visual_simulation/local/stations", scenes.currentText(), options)
+    session = Session(ROOT / "visual_simulation/local/stations", scenes.currentData() or scenes.currentText(), options)
     if not owner._upstream.stop():
         raise RuntimeError("上位机或轻量媒体尚未停止")
     try:

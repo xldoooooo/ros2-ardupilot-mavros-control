@@ -1,0 +1,132 @@
+"""Track scheduled rig exposures across out-of-order delivery and the recording gate.
+
+Descriptors carry JPEGs only in event-retention stress tests. No video encoder,
+disk read, socket operation or photo ACK can block the simulation here.
+"""
+
+import math
+import threading
+from collections import Counter
+from itertools import combinations
+
+
+def check_sync(cameras):
+    """Reject required capture pairs whose exposure times can never agree."""
+    from ..cameras.exposure import ExposureClock
+
+    paired = {name: c for name, c in cameras.items()
+              if c["required"] and (c["outputs"]["snapshot"] or c["role"] == "navigation")}
+    clock = ExposureClock(paired)
+    for a, b in combinations(paired, 2):
+        ta, na, da = clock.periods[a]
+        tb, nb, db = clock.periods[b]
+        # In units of 1/(da*db) ns every relative instant is a phase difference
+        # plus a multiple of step. Two rounded timestamps can close at most 1 ns.
+        unit = da * db
+        step = math.gcd(na * db, nb * da)
+        offset = abs(ta - tb) * unit
+        gap = offset % step
+        if min(gap, step - gap) > unit or (na == nb and da == db and 0 < abs(ta - tb) < na // da):
+            raise ValueError(f"{a} 与 {b} 无法同刻曝光，请核对必需路的 fps 和 phase_ns")
+    return set(paired)
+
+
+class Handoff:
+    """Keep independent clocks, reorder buffers and loss accounting for one sortie."""
+
+    def __init__(self, cameras, rig_hash, post):
+        from .pipe import PACKET_CAPACITY
+
+        self.capacity = PACKET_CAPACITY
+        self.rig_hash, self.post = rig_hash, post
+        self.lock = threading.Lock()
+        self.session = None
+        self.error = None
+        self.pending = {}
+        self.stats = {}
+        for name, camera in cameras.items():
+            if not any(camera["outputs"][key] for key in ("record", "snapshot")):
+                continue
+            self.pending[name] = {}
+            self.stats[name] = {"expected": 0, "received": 0, "posted": 0, "duplicates": 0, "wrong_route": 0,
+                                "out_of_order": 0, "pending_peak": 0, "first_seq": None, "last_seq": None,
+                                "required": camera["required"], "losses": Counter()}
+
+    def expect(self, row):
+        """Register source slots at schedule time, including the first and last."""
+        name, seq = row["camera_id"], row["seq"]
+        if name not in self.pending:
+            self.error = f"未配置的媒体相机 {name}"
+            return
+        with self.lock:
+            self.session = self.session or row.get("session_id")
+            pending, stats = self.pending[name], self.stats[name]
+            previous = stats["last_seq"]
+            if previous is None:
+                stats["first_seq"] = seq
+            elif seq <= previous:
+                stats["duplicates"] += 1
+                return
+            elif seq > previous + 1:
+                gap = seq - previous - 1
+                stats["expected"] += gap
+                stats["losses"]["source_gap"] += gap
+            stats["last_seq"] = seq
+            stats["expected"] += 1
+            if len(pending) >= self.capacity:
+                stats["losses"]["reorder_full"] += 1
+                del pending[next(iter(pending))]
+                self._flush(pending, stats)
+            pending[seq] = [row["exposure_ns"], row["sample_ns"], row["frame"], None]
+            stats["pending_peak"] = max(stats["pending_peak"], len(pending))
+
+    def receive(self, row, reason=None):
+        """Match identity before releasing only the ordered prefix of this lane."""
+        name, seq = row["camera_id"], row["seq"]
+        if name not in self.pending:
+            self.error = f"未配置的媒体相机 {name}"
+            return
+        with self.lock:
+            pending, stats = self.pending[name], self.stats[name]
+            slot = pending.get(seq)
+            if not slot or slot[-1] is not None:
+                stats["duplicates"] += 1
+                return
+            if (not row.get("session_id") or self.session != row["session_id"]
+                    or self.rig_hash != row.get("rig_hash")
+                    or slot[:-1] != [row["exposure_ns"], row["sample_ns"], row["frame"]]):
+                stats["wrong_route"] += 1
+                return  # A stale packet must not steal the pending slot.
+            if reason is not None:
+                stats["losses"][reason] += 1
+                del pending[seq]
+            else:
+                stats["received"] += 1
+                stats["out_of_order"] += int(next(iter(pending)) != seq)
+                slot[-1] = dict(row)
+            self._flush(pending, stats)
+
+    def _flush(self, pending, stats):
+        while pending:
+            seq = next(iter(pending))
+            row = pending[seq][-1]
+            if row is None:
+                break
+            del pending[seq]
+            if self.post(row):
+                stats["posted"] += 1
+            else:
+                stats["losses"]["event_queue"] += 1
+
+    def finish(self):
+        """Keep late losses explicit while preserving valid frames after a gap."""
+        with self.lock:
+            for name, pending in self.pending.items():
+                stats = self.stats[name]
+                for seq, slot in list(pending.items()):
+                    if slot[-1] is None:
+                        stats["losses"]["missing_reply"] += 1
+                        del pending[seq]
+                self._flush(pending, stats)
+                stats["losses"] = dict(stats["losses"])
+            return self.stats

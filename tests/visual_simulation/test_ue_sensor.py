@@ -23,6 +23,13 @@ from visual_simulation.ue import sensor
 
 def test_sensor_config_is_opt_in():
     assert load_experiment()["video"]["backend"] == "opencv"
+    assert "ue_mega" not in load_experiment()["video"]
+    for grid in (0, 1):
+        ue = {"backend": "ue", "residual_px": 0, "ue_mega": grid}
+        assert load_experiment({"video": ue})["video"]["ue_mega"] == grid
+    for args in ({"ue_mega": 0}, {"backend": "ue", "ue_mega": True}, {"backend": "ue", "ue_mega": 2}):
+        with pytest.raises(ValueError, match="ue_mega"):
+            load_experiment({"video": args})
     with pytest.raises(ValueError, match="residual_px"):
         load_experiment({"video": {"backend": "ue"}})
     with pytest.raises(ValueError, match="JPEG"):
@@ -105,7 +112,7 @@ def test_two_exposure_clocks_share_one_connection(monkeypatch, tmp_path):
         peer = pool.submit(_peer, server, images)
         connection, _ = server.accept()
         channel = sensor.Channel(connection)
-        monkeypatch.setattr(sensor, "viewer", lambda *args: nullcontext(channel))
+        monkeypatch.setattr(sensor, "viewer", lambda *args, **kwargs: nullcontext(channel))
         with connection, channel.stream, down.stack:
             down.prepare()
             with down.gimbal_pipe(multiprocessing.get_context("spawn")) as pipe:

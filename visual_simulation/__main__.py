@@ -15,7 +15,7 @@ from pathlib import Path
 
 import yaml
 
-from .experiment import load_experiment
+from .experiment import experiment_fields, load_experiment, navigation_lenses
 from .metrics import evaluate, export
 from .recording import ROOT, Recorder, Recording, write_json
 from .scene import generate_lines, load_scene, save_scene
@@ -39,8 +39,11 @@ def run_experiment(mode, scene, camera, experiment, output, seed, *, flight=None
         raise ValueError("巡检媒体、共享采集、原生规划和事件扰动必须使用隔离 SITL")
     if opts["native_planner"] and "lidar" not in scene.get("world", {}):
         raise ValueError("原生规划需要 world.lidar 扫描配置")
-    physical = scene_camera(scene, camera)
-    assumed = load_camera(opts["calibration"] or camera)
+    if opts.get("camera_rig"):
+        physical, assumed = navigation_lenses(opts)
+    else:
+        physical = scene_camera(scene, camera)
+        assumed = load_camera(opts["calibration"] or camera)
     if any(physical[k] != assumed[k] for k in ("width", "height")):
         raise ValueError("实际与算法标定分辨率应相同。请为对应图像尺寸设置算法标定。")
     folder = Path(output).expanduser().resolve()
@@ -99,7 +102,7 @@ def run_experiment(mode, scene, camera, experiment, output, seed, *, flight=None
                          error=f"隔离进程异常退出，返回码 {code}，缺少终态与清理回执")
             write_json(manifest, state)
             code = code or 1
-    recording = Recording(folder)
+    recording = Recording(folder, metrics_only=True)
     summary = evaluate(recording)
     write_json(folder / "metrics.json", summary)
     print(f"{summary['status']} · {summary['camera']['frames']} 帧 · {folder}", flush=True)
@@ -313,7 +316,8 @@ def _inspect_case(case, folder, code, recheck):
 def _expand(plan):
     """Use explicit Cartesian axes. Never mutate aliases shared between YAML cases."""
     axes = plan.get("matrix", {})
-    allowed = {"scene", "camera", "seed", "strategy", "fault", "correction", "generator", "tracker"}
+    allowed = {"scene", "camera", "seed", "strategy", "fault", "correction", "generator", "tracker",
+               "camera_rig", "sensors", "rig_retention"}
     if (
         not isinstance(axes, dict)
         or axes.keys() - allowed
@@ -410,6 +414,14 @@ def _batch(path, output, resume=False):
         return _cases(path, plan, cases, names, output, resume)
 
 
+def _input_digest(scene, experiment, camera, calibration):
+    """Keep optional rig defaults out of the pre-assembly batch identity."""
+    if not experiment.get("camera_rig"):
+        experiment = {k: v for k, v in experiment.items() if k not in ("camera_rig", "sensors", "rig_retention")}
+    inputs = [scene, experiment, camera, calibration]
+    return hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
+
+
 def _resolve(path, case):
     """Fingerprint resolved YAML inputs, including external camera and experiment files."""
     from .camera import load_camera, scene_camera
@@ -421,16 +433,20 @@ def _resolve(path, case):
     scene = load_scene(values.get("scene", "standard"))
     for layer, data in values.get("replace", {}).items():
         scene[layer] = data
-    if isinstance(values.get("experiment"), dict):
-        profile = values["experiment"].get("calibration")
-        if isinstance(profile, str) and Path(profile).suffix:
-            values["experiment"]["calibration"] = str((path.parent / profile).resolve())
-    if values.get("overrides"):
-        values["experiment"] = {**load_experiment(values.get("experiment")), **values["overrides"]}
+    if isinstance(values.get("experiment"), dict) or values.get("overrides"):
+        # A different assembly can have another FPS or output mode. Merge before deriving these.
+        fields = experiment_fields(values.get("experiment"), base=path.parent)
+        fields.update(experiment_fields(values.get("overrides"), base=path.parent))
+        values["experiment"] = fields
     cfg = load_experiment(values.get("experiment"))
     camera = values.get("camera", "refresh")
-    inputs = [load_scene(scene), cfg, scene_camera(scene, camera), load_camera(cfg["calibration"] or camera)]
-    fingerprint = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
+    if cfg.get("camera_rig"):
+        # Submit the validated snapshot even if the editor saves another revision.
+        values["experiment"] = cfg
+        lenses = navigation_lenses(cfg)
+    else:
+        lenses = scene_camera(scene, camera), load_camera(cfg["calibration"] or camera)
+    fingerprint = _input_digest(load_scene(scene), cfg, *lenses)
     return values, scene, fingerprint
 
 
@@ -440,8 +456,7 @@ def _previous_inputs(folder):
         m = json.loads((folder / "manifest.json").read_text())
         sensor = folder / "sensor_calibration.yaml"
         calibration = yaml.safe_load(sensor.read_text()) if sensor.is_file() else m["calibration"]
-        inputs = [m["scene"], m["experiment"], m["camera"], calibration]
-        return hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
+        return _input_digest(m["scene"], m["experiment"], m["camera"], calibration)
     except (OSError, KeyError, ValueError, TypeError, yaml.YAMLError) as exc:
         raise ValueError(f"无法核实早期输入 {folder}，原记录已保留") from exc
 
@@ -546,6 +561,9 @@ def main(args=None):
             command.add_argument("--experiment")
             if name == "run":
                 command.add_argument("--mode", choices=("sample", "sitl"), default="sample")
+                command.add_argument("--camera-rig", help="多相机配置文件或预设 01、03、04、04-fixed")
+                command.add_argument("--sensors", help="装配中的 all 或逗号分隔的实例 ID")
+                command.add_argument("--backend", choices=("egl", "ue"), help="隔离 SITL 的成像后端")
             command.add_argument("--rectify", action=argparse.BooleanOptionalAction,
                                  help="输出去畸变画面，--no-rectify 保留原始镜头畸变")
             command.add_argument("--residual-px", type=float, help="去畸变后角点残差，0 为理想针孔")
@@ -584,7 +602,8 @@ def main(args=None):
     comparison.add_argument("--output", type=Path, required=True)
     opt = parser.parse_args(args)
     if opt.action in ("run", "from-log"):
-        experiment = load_experiment(opt.experiment)
+        experiment = load_experiment(opt.experiment, camera_rig=getattr(opt, "camera_rig", None),
+                                     sensors=getattr(opt, "sensors", None), backend=getattr(opt, "backend", None))
         if opt.rectify is not None:
             experiment["video"]["rectify"] = opt.rectify
         if opt.residual_px is not None:
@@ -631,7 +650,7 @@ def main(args=None):
 
         compare(opt.records, opt.output)
         return 0
-    record = Recording(opt.record)
+    record = Recording(opt.record, metrics_only=opt.action in ("metrics", "export"))
     if opt.action == "metrics":
         print(json.dumps(evaluate(record), indent=2, ensure_ascii=False))
     elif opt.action == "export":

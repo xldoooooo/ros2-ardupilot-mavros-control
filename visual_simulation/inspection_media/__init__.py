@@ -1,5 +1,6 @@
 """Read-only virtual inspection media boundary for the isolated SITL worker."""
 
+import math
 import multiprocessing
 import queue
 import subprocess
@@ -30,18 +31,34 @@ class Inspection:
         cfg = rec.manifest["experiment"]
         self.plan = cfg["inspection_rounds"]
         self.fps = cfg["gimbal_fps"]
+        self.rig = cfg.get("camera_rig")
+        self.retention = cfg.get("rig_retention", "full")
+        self.cameras = None
+        self.capacity = self.fps
+        self.credits = {}
+        context = multiprocessing.get_context("spawn")
+        if self.rig:
+            from ..camera_rig import cameras
+
+            self.cameras = cameras(self.rig, cfg.get("sensors", "all"))
+            # Keep one FIFO for lifecycle ordering, but reserve a second of slots
+            # for each camera so a burst from one cannot starve the others.
+            quotas = {name: math.ceil(c["fps"]) for name, c in self.cameras.items()
+                      if c["outputs"]["record"] or c["outputs"]["snapshot"]}
+            self.credits = {name: context.BoundedSemaphore(size) for name, size in quotas.items()}
+            self.capacity = sum(quotas.values())
         self.closed = True
         self.round = 0
         self.last_control = -1
-        context = multiprocessing.get_context("spawn")
-        self.events = context.Queue(maxsize=self.fps + _EVENT_RESERVE)
+        self.events = context.Queue(maxsize=self.capacity + _EVENT_RESERVE)
         self.responses, sender = context.Pipe(duplex=False)
         backend = cfg["video"]["backend"]
         # The child keeps its WebSocket as its only network connection.
-        channel = node.feed.renderer.gimbal_pipe(context) if backend == "ue" else None
+        channel = node.feed.renderer.gimbal_pipe(context) if backend == "ue" and not self.rig else None
         self.child = context.Process(
             target=run, args=(self.base, rec.manifest["scene"], self.events, sender),
-            kwargs={"fps": self.fps, "backend": backend, "channel": channel},
+            kwargs={"fps": self.fps, "backend": backend, "channel": channel, "cameras": self.cameras,
+                    "rig_hash": self.rig["rig_hash"] if self.rig else None, "credits": self.credits},
         )
         self.child.start()
         sender.close()
@@ -81,6 +98,11 @@ class Inspection:
         self.error = None
         self.capture_ns = 0
         self.active = self.running = self.closed = False
+        if self.rig:
+            from .handoff import Handoff
+
+            self.handoff = Handoff(self.cameras, self.rig["rig_hash"], self._frame)
+            self.node.feed.rig.media = self
         self.rec.event("inspection", "本轮隔离 WebSocket 已接收 02、03", endpoint=self.endpoint,
                        round=self.round, scenario=scenario)
 
@@ -148,6 +170,8 @@ class Inspection:
 
     def sample(self, source, pose, stamp, receipt, drive=None):
         """Schedule one exposure per source-clock slot without waiting for the encoder."""
+        if self.rig:
+            return  # Rig exposures, including the down camera, are scheduled once by Feed.
         if drive is not None and not self.closed:
             self.drive.append(drive)
             if not self.active and len(self.drive) >= 6:
@@ -179,20 +203,68 @@ class Inspection:
                                 "event_queue": depth, "posted_ns": time.time_ns()})
         self.drive = []
 
+    def expect(self, row):
+        """Freeze the recording denominator before the renderer starts."""
+        self.handoff.expect(row)
+
+    def offer(self, row, jpeg):
+        """Full runs share the file. Repeat stress runs can forward transient JPEGs."""
+        if row.get("retention") == "events":
+            cam = self.cameras[row["camera_id"]]
+            if self.retention != "events" or cam["role"] == "navigation" or not cam["outputs"]["record"]:
+                raise ValueError(f"不允许省略 {row['camera_id']} 原片")
+            row = dict(row, _jpeg=jpeg)
+        self.handoff.receive(row)
+
+    def drop(self, row, reason):
+        self.handoff.receive(row, reason)
+
+    def _frame(self, row):
+        """Use this lane's reservation only. Release occurs on dequeue by the child."""
+        depth = self.events.qsize()
+        self.high_water = max(self.high_water, depth)
+        credit = self.credits[row["camera_id"]]
+        if not credit.acquire(False):
+            return False
+        try:
+            self.events.put_nowait(("frame", dict(row, event_queue=depth, posted_ns=time.time_ns())))
+            return True
+        except queue.Full:
+            credit.release()
+            return False
+
     def finish(self, *, landed, error):
         """Wait for delivery after the flight outcome is known, including failed flights."""
         self.closed = True
+        stats = None
+        timeout = 120
+        if self.rig:
+            self.node.feed.rig.drain_media()
+            stats = self.handoff.finish()
+            self.error = self.error or self.handoff.error
+            for stream in stats.values():
+                self.dropped += stream["expected"] - stream["posted"]
+                self.overload += stream["losses"].get("event_queue", 0)
+            self.source_drops = self.dropped - self.overload
+            # Full-length, multi-camera verification decodes every frame after landing.
+            timeout += sum(stream["posted"] for stream in stats.values()) / self.capacity
         try:
             self.events.put(("finish", {"landed": landed, "error": error or self.error,
-                                            "dropped": self.dropped}), timeout=5)
-            summary = self._receive(120)
+                                            "dropped": self.dropped, "channels": stats}), timeout=5)
+            summary = self._receive(timeout)
         except (OSError, EOFError, queue.Full, TimeoutError) as exc:
             summary = {"terminal": None, "error": f"媒体交付结果未知 {exc}"}
         directory = str(self.root.relative_to(self.rec.path))
+        if "primary_camera" in summary:
+            summary["rig_retention"] = self.retention
+            self.fps = summary["per_camera"][summary["primary_camera"]]["fps"]
+            self.overload += sum(track.get("overload", 0) for track in summary["per_camera"].values())
+            self.dropped = summary["dropped"]
         summary.update(directory=directory, inventory=directory + "/inventory.json",
                        protocol=directory + "/wire.jsonl", round=self.round, start_t=self.started,
                        end_t=self.rec.seconds(), source_drops=self.source_drops, overload=self.overload,
-                       event_high_water=self.high_water, event_capacity=self.fps, fps=self.fps, slots=self.slot + 1)
+                       event_high_water=self.high_water, event_capacity=self.capacity, fps=self.fps,
+                       slots=sum(s["expected"] for s in stats.values()) if stats else self.slot + 1)
         if self.node.extnav and self.node.tag:
             ext = self.node.extnav
             summary.update(session=ext.odin_session_id, revision=ext.revision,
@@ -200,7 +272,7 @@ class Inspection:
         write_json(self.root / "summary.json", summary)
         detail = summary.get("error") or "媒体已交付"
         if self.dropped:
-            detail += f"，云台录像缺 {self.dropped} 帧，保留原时间轴"
+            detail += f"，录像缺 {self.dropped} 帧，保留原时间轴"
         print(f"巡检 {summary['terminal']} · {detail}", flush=True)
         self.rec.event("delivery", detail, **summary)
         return summary

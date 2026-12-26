@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import shlex
+import struct
 import subprocess
 import threading
 import time
@@ -35,6 +36,36 @@ def write_json(path, data):
     temp = path.with_suffix(".tmp")
     temp.write_text(json.dumps(data, allow_nan=False, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     temp.replace(path)
+
+
+def _decoder(names):
+    """Skip unselected high-rate payloads before JSON decoding."""
+    selected = {names} if isinstance(names, str) else frozenset(names)
+    # Recorder writes the stream first. Allow other formatting in older records.
+    prefix = b'{"stream":"'
+    wanted = tuple(prefix + name.encode() + b'"' for name in selected)
+
+    def decode(line):
+        if line.startswith(prefix) and not line.startswith(wanted):
+            return None
+        row = json.loads(line)
+        return row if row["stream"] in selected else None
+
+    return decode
+
+
+def iter_streams(path, names):
+    """Yield complete timeline rows in file order, including their stream name."""
+    path = Path(path).expanduser()
+    if path.is_dir():
+        path /= "timeline.jsonl"
+    decode = _decoder(names)
+    with path.open("rb") as f:
+        for line in f:
+            if not line.endswith(b"\n"):
+                break
+            if (row := decode(line)) is not None:
+                yield row
 
 
 def batch_records(root):
@@ -80,10 +111,20 @@ class Recorder:
         from .camera import image_camera
         from .scene import save_scene
 
+        rig = experiment.get("camera_rig")
+        if rig:
+            from .experiment import navigation_lenses
+
+            # V5 and batch runs freeze the same independent pair before writing ROS files.
+            camera, calibration = navigation_lenses(experiment)
+        if scene.get("world", {}).get("layout"):
+            from .factory import checked_asset
+
+            checked_asset(scene["world"], "hall")
         view = image_camera(camera, experiment["video"])
         # Keep the residual a property of the generated image, invisible to the estimator.
         original = calibration
-        if view["rectified"]:
+        if view["rectified"] and not rig:
             calibration = dict(calibration, D=[0.] * len(calibration["D"]))
         self.path = Path(path).expanduser().resolve()
         self.path.mkdir(parents=True, exist_ok=True)
@@ -113,6 +154,9 @@ class Recorder:
             snapshots["sensor_calibration"] = original
         source = "sensor_calibration.yaml" if original != calibration else "calibration.yaml"
         snapshots["experiment"] = dict(experiment, calibration=source)
+        if rig:
+            write_json(self.path / "camera_rig.json", rig)
+            snapshots["experiment"].update(camera_rig="camera_rig.json", calibration=None)
         for name, values in snapshots.items():
             (self.path / f"{name}.yaml").write_text(
                 yaml.safe_dump(values, sort_keys=False, allow_unicode=True), encoding="utf-8"
@@ -143,6 +187,8 @@ class Recorder:
         }
         self.started_ns = time.time_ns()
         self.manifest["started_ns"] = self.started_ns
+        if rig:
+            self.manifest.update(rig_hash=rig["rig_hash"], camera_rig="camera_rig.json")
         if flight:
             self.manifest["flight"] = flight
         self.update()
@@ -172,10 +218,84 @@ class Recorder:
         self.update(status=status, finished_ns=time.time_ns(), **fields)
 
 
-class Recording:
-    """Read and tail an experiment without starting any external processes."""
+class _NumericRow:
+    """Read-only metric inputs. Keep nanosecond stamps integral and poses binary64."""
 
-    def __init__(self, path):
+    __slots__ = ("data", "fields")
+
+    def __init__(self, data, fields):
+        self.data, self.fields = data, fields
+
+    def __getitem__(self, key):
+        unpack, offset = self.fields[key]
+        values = unpack(self.data, offset)
+        return values[0] if len(values) == 1 else list(values)
+
+    def __contains__(self, key):
+        return key in self.fields
+
+    def get(self, key, default=None):
+        if key not in self.fields:
+            return default
+        return self[key]
+
+
+def _metric_pack(scalars, vectors):
+    """Pack regular high-rate rows only. Preserve sparse, invalid and legacy rows as-is."""
+    names = ("t", "stamp_ns", "arrival_ns", *scalars)
+    formats = dict.fromkeys(names, "d")
+    for name in names:
+        if name.endswith("_ns") or name in ("seq", "waypoint"):
+            formats[name] = "q"
+        elif name in ("calibration", "valid"):
+            formats[name] = "?"
+    sizes = {name: 6 if name == "pose" else 3 for name in vectors}
+    formats.update({name: f"{count}d" for name, count in sizes.items()})
+    fields, offset = {}, 0
+    for key, fmt in formats.items():
+        column = struct.Struct("=" + fmt)
+        fields[key] = column.unpack_from, offset
+        offset += column.size
+    pack = struct.Struct("=" + "".join(formats.values())).pack
+    scalar_values = itemgetter(*names)
+
+    def compact(row):
+        try:
+            values = list(scalar_values(row))
+            for key, count in sizes.items():
+                vector = row[key]
+                if len(vector) != count:
+                    return row
+                values.extend(vector)
+            return _NumericRow(pack(*values), fields)
+        except (KeyError, TypeError, struct.error):
+            return row
+
+    return compact
+
+
+# Only the offline metrics reader uses these projections. The timeline and
+# general-purpose Recording keep all streams and all fields for replay.
+_METRIC_PACK = {
+    "truth": _metric_pack(("source_s", "monotonic_ns"), ("pose", "velocity", "gyro")),
+    "raw": _metric_pack(("published_ns", "valid"), ("pose", "velocity", "gyro", "bias")),
+    "corrected": _metric_pack((), ("pose", "velocity", "gyro")),
+    "extnav": _metric_pack((), ("pose",)),
+    "ekf": _metric_pack((), ("pose",)),
+    "reference": _metric_pack(("seq", "waypoint", "calibration"), ("pose",)),
+    "control": _metric_pack(("monotonic_s", "dt_s", "pose_age_s", "thrust", "roll", "pitch", "yaw"),
+                            ("position", "attitude", "velocity", "dob")),
+}
+_METRIC_STREAMS = {*_METRIC_PACK, "raw_held", "events", "results", "matches", "service",
+                   "status", "correction", "frames", "drops", "scans", "plans"}
+
+
+class Recording:
+    """Read and tail a recording. metrics_only retains the full-rate subset used by
+    evaluate() and export() for long SITL runs. Replay uses the complete default view.
+    """
+
+    def __init__(self, path, *, metrics_only=False):
         self.path = Path(path).expanduser().resolve()
         if self.path.name == "manifest.json" and self.path.is_file():
             self.path = self.path.parent
@@ -183,6 +303,7 @@ class Recording:
         self._offset = 0
         self._journals = {}
         self._manifest_mtime = None
+        self._metrics_only = metrics_only
         self.refresh()
 
     @property
@@ -199,18 +320,25 @@ class Recording:
             if self.manifest.get("schema") != SCHEMA:
                 raise ValueError(f"不支持的记录版本 {self.manifest.get('schema')}")
             self._manifest_mtime = mtime
+        compact = self._metrics_only and self.manifest["mode"] == "sitl"
+        decode = _decoder(_METRIC_STREAMS) if compact else json.loads
         with (self.path / "timeline.jsonl").open("rb") as f:
             f.seek(self._offset)
             for line in f:
                 if not line.endswith(b"\n"):
                     break
-                row = json.loads(line)
-                stream = self.streams[row.pop("stream")]
+                row = decode(line)
+                self._offset += len(line)
+                if row is None:
+                    continue
+                name = row.pop("stream")
+                stream = self.streams[name]
+                if compact and name in _METRIC_PACK and row.get("valid", True):
+                    row = _METRIC_PACK[name](row)
                 if stream and row["t"] < stream[-1]["t"]:
                     insort_right(stream, row, key=TIME)
                 else:
                     stream.append(row)
-                self._offset += len(line)
         if self.manifest["mode"] == "sitl":
             from .journal import read_fusion, read_journals
 

@@ -110,15 +110,19 @@ def aligned_time(source, other, t, by_progress=False):
     return lo[1] + (p - lo[0]) * (hi[1] - lo[1]) / (hi[0] - lo[0])
 
 
-def _errors(truth, rows, offset):
+def _trajectory(rows, *, observations=False):
+    """Expand one numeric track without allocating intermediate Python pose lists."""
+    t = np.fromiter((r["t"] for r in rows), dtype=float, count=len(rows))
+    missing = [np.nan] * 6
+    poses = (r["pose"] if not observations or r.get("valid", True) else missing for r in rows)
+    return t, np.fromiter(poses, dtype=(float, 6), count=len(rows))
+
+
+def _error_arrays(source, rows, offset):
     """Interpolate bracketing truth poses only. Never smooth measurement jumps."""
-    if not rows or not truth:
-        return []
-    source_time = np.asarray([r["t"] for r in truth])
-    poses = np.asarray([r["pose"] for r in truth])
-    t = np.asarray([r["t"] for r in rows])
-    obs = np.asarray([r["pose"] if r.get("valid", True) else [np.nan] * 6 for r in rows])
-    index = np.searchsorted(source_time, t).clip(0, len(truth) - 1)
+    source_time, poses = source
+    t, obs = _trajectory(rows, observations=True)
+    index = np.searchsorted(source_time, t).clip(0, len(source_time) - 1)
     left = (index - 1).clip(0)
     gap = np.minimum(source_time[index] - t, t - source_time[left])
     valid = (
@@ -133,63 +137,91 @@ def _errors(truth, rows, offset):
     dx, dy, angle = obs[:, 0] - x, obs[:, 1] - y, wrap(obs[:, 5] - yaw)
     xy = np.hypot(dx, dy)
     local = np.hypot(dx + offset[0], dy + offset[1])
+    return t, xy, angle, local, valid
+
+
+def _errors(truth, rows, offset):
+    """Materialize time series for interactive and sparse report consumers."""
+    if not rows or not truth:
+        return []
+    t, xy, angle, local, valid = _error_arrays(_trajectory(truth), rows, offset)
     return [
         (float(ti), float(e), float(a), float(l)) if ok else (float(ti), None, None, None)
         for ti, e, a, l, ok in zip(t, xy, angle, local, valid)
     ]
 
 
-def series(recording):
-    """Curves use seconds, metres, radians and SI rates. None means no evidence."""
+def _series_rows(recording):
+    """Stream the CSV in curve order, without materializing all time-value pairs."""
     streams = recording.streams
     truth = streams.get("truth", [])
-    result = defaultdict(list)
+    for i, axis in enumerate("xyz"):
+        for row in truth:
+            yield f"physical_{axis}", row["t"], row["pose"][i]
     for row in truth:
-        t = row["t"]
-        for axis, value in zip("xyz", row["pose"]):
-            result[f"physical_{axis}"].append((t, value))
-        result["speed"].append((t, hypot(*row["velocity"]) if "velocity" in row else None))
+        yield "speed", row["t"], hypot(*row["velocity"]) if "velocity" in row else None
+    source = _trajectory(truth) if truth else None
     for name in TRACKS[1:]:
+        rows = streams.get(name)
+        if not rows or source is None:
+            continue
         offset = recording.manifest["experiment"]["offset"] if name == "raw" else (0.0, 0.0)
-        for t, xy, yaw, local in _errors(truth, streams.get(name, []), offset):
-            result[name + "_xy"].append((t, xy))
-            result[name + "_yaw"].append((t, yaw))
-            if name == "raw":
-                result["local_xy"].append((t, local))
-    for row in streams.get("reference", []):
-        for axis, value in zip("xyz", row["pose"]):
-            result[f"reference_{axis}"].append((row["t"], value))
+        times, xy, yaw, local, valid = _error_arrays(source, rows, offset)
+        curves = [(name + "_xy", xy), (name + "_yaw", yaw)]
+        if name == "raw":
+            curves.append(("local_xy", local))
+        for key, values in curves:
+            for t, value, ok in zip(times, values, valid):
+                yield key, float(t), float(value) if ok else None
+    for i, axis in enumerate("xyz"):
+        for row in streams.get("reference", []):
+            yield f"reference_{axis}", row["t"], row["pose"][i]
     if recording.manifest["mode"] == "flight":
-        for row in streams.get("ekf", []):
-            for axis, value in zip("xyz", row["pose"]):
-                result[f"flight_{axis}"].append((row["t"], value))
-            result["flight_speed"].append((row["t"], hypot(*row["velocity"][:2])))
-            for axis, value in zip(("roll", "pitch", "yaw"), row["pose"][3:]):
-                result[f"flight_{axis}"].append((row["t"], value))
-    for row in streams.get("correction", []):
-        for axis, value in zip(("x", "y", "yaw"), row["transform"]):
-            result[f"correction_{axis}"].append((row["t"], value if row["valid"] else None))
+        estimates = streams.get("ekf", [])
+        for i, axis in enumerate("xyz"):
+            for row in estimates:
+                yield f"flight_{axis}", row["t"], row["pose"][i]
+        for row in estimates:
+            yield "flight_speed", row["t"], hypot(*row["velocity"][:2])
+        for i, axis in enumerate(("roll", "pitch", "yaw"), 3):
+            for row in estimates:
+                yield f"flight_{axis}", row["t"], row["pose"][i]
+    for i, axis in enumerate(("x", "y", "yaw")):
+        for row in streams.get("correction", []):
+            yield f"correction_{axis}", row["t"], row["transform"][i] if row["valid"] else None
     for stream, names in (
         ("control", ("thrust", "roll", "pitch", "yaw")),
         ("frames", ("latency_s", "render_s")),
     ):
-        for row in streams.get(stream, []):
-            for name in names:
-                result[name].append((row["t"], row.get(name)))
+        for name in names:
+            for row in streams.get(stream, []):
+                yield name, row["t"], row.get(name)
+
+
+def series(recording):
+    """Curves use seconds, metres, radians and SI rates. None means no evidence."""
+    result = defaultdict(list)
+    for name, t, value in _series_rows(recording):
+        result[name].append((t, value))
     return dict(result)
 
 
 def stats(values):
     """Summarize a finite distribution. No data is never reported as zero error."""
-    a = np.asarray([x for x in values if x is not None], dtype=float)
+    if isinstance(values, np.ndarray) and values.dtype.kind in "fiu":
+        a = np.asarray(values, dtype=float)
+    else:
+        a = np.fromiter((x for x in values if x is not None), dtype=float)
     if not a.size:
         return None
+    p95, p99 = np.percentile(a, [95, 99])
     return {
         "samples": len(a),
         "rms": float(np.sqrt(np.mean(a * a))),
         "min": float(a.min()),
         "median": float(np.median(a)),
-        "p95": float(np.percentile(a, 95)),
+        "p95": float(p95),
+        "p99": float(p99),
         "max": float(a.max()),
     }
 
@@ -375,25 +407,35 @@ def _camera_recovery(streams):
     return recoveries
 
 
+def _error_stats(recording):
+    """Reduce one full-rate track at a time, without building unrelated display curves."""
+    result = {name: {"xy_m": None, "yaw_deg": None} for name in (*TRACKS[1:], "local")}
+    truth = recording.streams.get("truth")
+    if not truth:
+        return result
+    source = _trajectory(truth)
+    for name in TRACKS[1:]:
+        rows = recording.streams.get(name)
+        if not rows:
+            continue
+        offset = recording.manifest["experiment"]["offset"] if name == "raw" else (0.0, 0.0)
+        _, xy, angle, local, valid = _error_arrays(source, rows, offset)
+        yaw = stats(np.abs(np.degrees(angle[valid])))
+        result[name] = {"xy_m": stats(xy[valid]), "yaw_deg": yaw}
+        if name == "raw":
+            result["local"] = {"xy_m": stats(local[valid]), "yaw_deg": yaw}
+    return result
+
+
 def evaluate(recording):
     """Pure recomputation from a stored record, also used by the live workbench."""
-    curves = series(recording)
     metrics = {
         "schema": 1,
         "mode": recording.manifest["mode"],
         "status": recording.manifest["status"],
         "camera": _camera(recording.streams),
-        "errors": {},
+        "errors": _error_stats(recording),
     }
-    for name in (*TRACKS[1:], "local"):
-        metrics["errors"][name] = {
-            "xy_m": stats(e for _, e in curves.get(name + "_xy", [])),
-            "yaw_deg": stats(
-                abs(degrees(e))
-                for _, e in curves.get(("raw" if name == "local" else name) + "_yaw", [])
-                if e is not None
-            ),
-        }
     if recording.manifest["mode"] == "flight":
         metrics["flight"] = recording.manifest["flight"]
     elif "cross_track" in recording.manifest["experiment"]["metrics"]:
@@ -401,6 +443,8 @@ def evaluate(recording):
     if recording.manifest["mode"] == "sitl":
         from .phases import phases
 
+        if "rig_capture" in recording.manifest:
+            metrics["rig_capture"] = recording.manifest["rig_capture"]
         metrics.update(phases(recording))
         metrics["camera_recovery"] = _camera_recovery(recording.streams)
         metrics["timing"] = _timing(recording.streams.get("truth", []))
@@ -423,11 +467,10 @@ def evaluate(recording):
                 metrics["ground_position_m"] = physical["pose"][:3] if physical else None
         world = recording.manifest["scene"].get("world")
         if world and world.get("boxes") and recording.manifest["status"] != "running":
-            from .scanner import clearance, planned_clearance
+            from .factory.contact import swept_clearance
+            from .scanner import planned_clearance
 
-            metrics["clearance"] = clearance(
-                recording.streams.get("truth"), world["boxes"], world.get("body")
-            )
+            metrics["clearance"] = swept_clearance(recording.manifest["scene"], recording.streams.get("truth"))
             gap = metrics["clearance"]
             if gap and gap["collision"] and world.get("model") == "factory":
                 from .scanner import contact_bounds
@@ -481,7 +524,7 @@ def export(recording, path):
     _csv(
         target / "series.csv",
         ["series", "t_s", "value_SI"],
-        ((name, t, v) for name, curve in series(recording).items() for t, v in curve),
+        _series_rows(recording),
     )
     _csv(
         target / "trajectories.csv",

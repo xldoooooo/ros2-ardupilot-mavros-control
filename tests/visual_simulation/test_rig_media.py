@@ -1,0 +1,297 @@
+"""Multi-camera recording tests with synthetic exposures and private business callbacks."""
+
+import hashlib
+import json
+import multiprocessing
+import os
+import queue
+import subprocess
+import sys
+from pathlib import Path
+
+import cv2
+import numpy as np
+import pytest
+
+from ground_station_core.models import CommandResult
+from visual_simulation.camera_rig import ExposureClock, cameras, editable_rig, load_rig
+from visual_simulation.inspection_media import Inspection, rig_video
+from visual_simulation.inspection_media.__main__ import _wire
+from visual_simulation.inspection_media.gimbal import PlateReader, _plate
+from visual_simulation.inspection_media.handoff import Handoff, check_sync
+from visual_simulation.inspection_media.rig_review import receipts, tracks
+from visual_simulation.inspection_media.worker import SOURCE, run
+from visual_simulation.recording import ROOT
+from visual_simulation.scene import load_scene
+from visual_simulation.sitl.isolation import check_namespace, local_env
+
+
+def test_handoff_recovers_order_and_counts_tail_loss():
+    received = []
+    sink = Handoff(cameras("04"), "rig", lambda row: received.append(row["seq"]) is None)
+    rows = [{"camera_id": "down", "session_id": "current", "rig_hash": "rig", "seq": i, "frame": i,
+             "exposure_ns": i, "sample_ns": i} for i in range(8)]
+    for row in rows:
+        sink.expect(row)
+    sink.receive(dict(rows[0], session_id="old"))
+    sink.receive(rows[1])
+    assert not received
+    sink.receive(rows[0])
+    sink.receive(rows[0])
+    sink.receive(rows[2], "model")
+    sink.receive(rows[3])
+    sink.receive(rows[5])
+    sink.receive(rows[6])
+    stats = sink.finish()["down"]
+    assert received == [0, 1, 3, 5, 6]
+    assert stats["expected"] == 8 and stats["posted"] == 5
+    assert stats["wrong_route"] == stats["duplicates"] == 1
+    assert stats["out_of_order"] >= 1
+    assert stats["losses"] == {"model": 1, "missing_reply": 2}
+
+
+def test_plate_reader_uses_pixels_and_distinguishes_three_digits():
+    """Read an actual small face with several visually similar labels in the library."""
+    reader = PlateReader([{"id": n} for n in (1, 10, 100, 108, 109, 120)])
+    frame = np.full((240, 320, 3), 61, np.uint8)
+    for number in (100, 108, 109):
+        frame[40:115, 80:155] = cv2.resize(_plate(number), (75, 75), interpolation=cv2.INTER_AREA)
+        encoded = cv2.imencode(".jpg", frame)[1]
+        assert set(reader.detect(encoded)) == {number}
+    assert not reader.detect(cv2.imencode(".jpg", np.zeros_like(frame))[1])
+
+
+def test_event_retention_requires_explicit_opt_in_and_full_navigation():
+    media = object.__new__(Inspection)
+    media.cameras = cameras("04")
+    media.retention = "full"
+    with pytest.raises(ValueError, match="不允许省略"):
+        media.offer({"camera_id": "gimbal_left", "retention": "events"}, b"")
+    media.retention = "events"
+    with pytest.raises(ValueError, match="不允许省略"):
+        media.offer({"camera_id": "down", "retention": "events"}, b"")
+
+
+def test_ipc_burst_cannot_starve_another_camera():
+    media = object.__new__(Inspection)
+    media.high_water, media.events = 0, queue.Queue()
+    context = multiprocessing.get_context("spawn")
+    media.credits = {n: context.BoundedSemaphore(1) for n in ("down", "side")}
+    assert media._frame({"camera_id": "side"})
+    assert not media._frame({"camera_id": "side"})
+    assert media._frame({"camera_id": "down"})
+
+
+def test_only_mandatory_capture_clocks_need_a_common_exposure():
+    active = cameras("04-fixed")
+    active["gate"]["phase_ns"] = 10_000_000
+    active["down"]["fps"] = 60
+    assert check_sync(active) == {"down", "gimbal_left", "gimbal_right"}
+    active["gimbal_left"]["phase_ns"] = 10_000_000
+    with pytest.raises(ValueError, match="无法同刻曝光"):
+        check_sync(active)
+    # Same phase to within rounded-nanosecond scheduling at a later sequence.
+    active["gimbal_left"]["phase_ns"] = 33_333_333
+    check_sync(active)
+    active["gimbal_right"]["phase_ns"] = 33_333_334
+    with pytest.raises(ValueError, match="无法同刻曝光"):
+        check_sync(active)
+
+
+def test_cpu_h264_keeps_missing_exposure_gap(tmp_path, monkeypatch):
+    """Exercise the actual software fallback and the timestamps of an incomplete MP4."""
+    movie = rig_video._movie
+
+    def no_nvenc(path, camera, codec):
+        if codec == "h264_nvenc":
+            raise ValueError("simulated unavailable encoder")
+        return movie(path, camera, codec)
+
+    monkeypatch.setattr(rig_video, "_movie", no_nvenc)
+    cam = cameras("04")["gimbal_left"]
+    root = tmp_path / "media"
+    track = rig_video.Track(root, tmp_path, "fallback", cam)
+    try:
+        assert track.stats["encoder"] == "libx264" and "NVENC" in track.stats["encoder_warning"]
+        jpeg = cv2.imencode(".jpg", np.zeros((cam["height"], cam["width"], 3), np.uint8))[1].tobytes()
+        for seq in (0, 1, 3):
+            name = rig_video.frame_path(cam, seq)
+            (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+            (tmp_path / name).write_bytes(jpeg)
+            track.submit({"camera_id": cam["camera_id"], "path": name, "seq": seq,
+                          "width": cam["width"], "height": cam["height"], "sha256": hashlib.sha256(jpeg).hexdigest(),
+                          "sample_ns": seq, "arrival_ns": seq + 1, "exposure_ns": round(seq * 1e9 / cam["fps"])})
+        with pytest.raises(ValueError, match="缺失 1"):
+            track.finish({}, {"expected": 4, "wrong_route": 0, "duplicates": 0})
+        assert track.stats["decoded"] == 3 and track.pts == [0, 33, 100]
+        assert track.archive.inventory[-1]["state"] == "incomplete"
+    finally:
+        track.close()
+
+
+def _exercise(record, *, stress=False):
+    """Deliver real 02/03, JPEG, Matroska, inbox and 09/08 on synthetic callbacks only."""
+    class Replies(list):
+        send = list.append
+
+        def close(self):
+            pass
+
+    check_namespace()
+    scene = load_scene("fuyang")
+    scene["waypoints"] = scene["waypoints"][:2]
+    for i, point in enumerate(scene["waypoints"], 1):
+        point["target_ids"] = {"gimbal_left": i, "gimbal_right": i + 2}
+    source = editable_rig("04-fixed")
+    for camera in source["instances"]:
+        camera["outputs"]["codec"] = "mjpeg"
+        if camera["camera_id"] == "down":
+            camera["fps"] = 60
+    rig = load_rig(source)
+    active = cameras(rig)
+    clock = ExposureClock(active)
+    frames, images = [], {}
+    for i in range(5):
+        for row in clock.due(clock.time_ns("down", i)):
+            name = row["camera_id"]
+            cam = active[name]
+            folder = record / ("frames" if name == "down" else "rig_frames/" + name)
+            folder.mkdir(parents=True, exist_ok=True)
+            path = folder / f"{row['seq'] + 1:07d}.jpeg"
+            image = np.full((cam["height"], cam["width"], 3), 42 + i, np.uint8)
+            if name.startswith("gimbal"):
+                label = (1 if i < 4 else 2) + 2 * int(name == "gimbal_right")
+                image[100:200, 140:240] = cv2.resize(_plate(label), (100, 100))
+            jpeg = cv2.imencode(".jpg", image)[1].tobytes()
+            if stress and name != "down":
+                row["retention"] = "events"
+                images[name, row["seq"]] = jpeg
+            else:
+                path.write_bytes(jpeg)
+            row.update(session_id=clock.session_id, rig_hash=rig["rig_hash"], frame=i, t=i/60,
+                       sample_ns=i, stamp_ns=i, source_s=i/60, arrival_ns=i + 10, source_ns=row["exposure_ns"],
+                       sample_delta_ns=0, sha256=hashlib.sha256(jpeg).hexdigest(), path=str(path.relative_to(record)),
+                       width=cam["width"], height=cam["height"], T_world_camera=np.eye(4).tolist())
+            frames.append(row)
+
+    root = record / "media"
+    root.mkdir()
+    context = multiprocessing.get_context("spawn")
+    events, replies = context.Queue(maxsize=64) if stress else queue.Queue(), Replies()
+    normal_requests = []
+    scenarios = ("normal",) if stress else ("normal", "missing", "failed_photo", "failed_video", "late_photo")
+    if stress:
+        (record / "exposures.jsonl").write_text("".join(json.dumps(dict(r, status="ok")) + "\n" for r in frames))
+    for i, scenario in enumerate(scenarios):
+        ticket = i * 3 + 1
+        directory = root / scenario
+        directory.mkdir()
+        mode = "normal" if scenario == "missing" else scenario
+        media = object.__new__(Inspection)
+        media.events, media.high_water = events, 0
+        media.credits = {n: context.BoundedSemaphore(8) for n in active}
+        sink = Handoff(active, rig["rig_hash"], media._frame)
+        media.cameras, media.handoff, media.retention = active, sink, "events" if stress else "full"
+        for command in (("begin", (directory, mode)), ("bind", ticket), ("running", ticket), ("control", True)):
+            events.put(command)
+        for row in frames:
+            name = row["camera_id"]
+            if row["frame"] in (1, 3) and name == "down":
+                j = (row["frame"] + 1) // 2
+                request = {"kind": 2, "waypoint_index": j, "photo_no": str(j), "sequence": j + i * 2,
+                           "source_id": SOURCE, "mission_sequence": ticket, "stamp_ns": j, "arrival_ns": row["sample_ns"]}
+                if scenario == "normal":
+                    normal_requests.append(request)
+                events.put(("capture", request))
+            sink.expect(row)
+            # A broken optional camera must not stall or invalidate a healthy required group.
+            failed = name == "gate" or (scenario == "missing" and name == "gimbal_right" and row["frame"] == 0)
+            if failed:
+                media.drop(row, "model")
+            else:
+                media.offer(row, images.get((name, row["seq"])))
+        events.put(("result", CommandResult(0, ticket, "waypoints", True, "completed")))
+        events.put(("control", False))
+        events.put(("result", CommandResult(1, ticket + 1, "land", True, "landed")))
+        events.put(("finish", {"landed": True, "dropped": 0, "error": None, "channels": sink.finish()}))
+    events.put(("close", None))
+    if stress:
+        # Exercise the actual spill-free IPC path in a child process.
+        receiver, sender = context.Pipe(duplex=False)
+        child = context.Process(target=run, args=(root, scene, events, sender),
+                                kwargs={"cameras": active, "rig_hash": rig["rig_hash"], "credits": media.credits})
+        child.start()
+        sender.close()
+        try:
+            for _ in range(2):
+                assert receiver.poll(15)
+                replies.append(receiver.recv())
+            child.join(15)
+            assert child.exitcode == 0
+            assert all(c.get_value() == 8 for c in media.credits.values())
+        finally:
+            if child.is_alive():
+                child.kill()
+                child.join()
+            receiver.close()
+            events.close()
+            events.join_thread()
+    else:
+        run(root, scene, events, replies, cameras=active, rig_hash=rig["rig_hash"])
+    rows = replies[1::2]
+    expected = ["08"] if stress else ["08", "0D", "0D", "0D", "08"]
+    assert [s["terminal"] for s in rows] == expected, replies
+    assert len({s["command_id"] for s in rows}) == len(rows)
+    summary = rows[0]
+    folder = root / "normal"
+    route = json.loads((folder / "route.json").read_text())
+    statuses, reports, terminal = _wire(folder, route, summary)
+    assert statuses == ["02", "03", "09", "09", "07", "08"]
+    assert summary["photos"] == 2 and summary["photos_by_camera"] == {"gimbal_left": 2, "gimbal_right": 2}
+    assert [summary["per_camera"][n]["decoded"] for n in active] == [5, 3, 3, 0]
+    assert list(summary["optional_errors"]) == ["gate"]
+    manifest = {"scene": scene, "experiment": {"camera_rig": rig, "sensors": "all"}}
+    if stress:
+        summary["rig_retention"] = manifest["experiment"]["rig_retention"] = "events"
+        for name in ("gimbal_left", "gimbal_right"):
+            present = sorted(p.name for p in (record / "rig_frames" / name).glob("*.jpeg"))
+            assert present == ["0000002.jpeg", "0000003.jpeg"]
+    else:
+        assert rows[1]["per_camera"]["gimbal_right"]["missing"] == 1
+        assert rows[2]["rejected_transfer_only"] and rows[3]["rejected_transfer_only"]
+        for scenario, item in zip(scenarios[1:], rows[1:], strict=True):
+            tracks(record, root / scenario, manifest, item, route)
+        fragment = root / "failed_video/cameras/gimbal_left/received.mkv"
+        fragment.write_bytes(b" " * 32)
+        with pytest.raises(ValueError, match="残片"):
+            tracks(record, root / "failed_video", manifest, rows[3], route)
+    samples, evidence = tracks(record, folder, manifest, summary, route)
+    shots = evidence[2]
+    for sample in samples:
+        sample["pose"] = [0, 0, 0]
+    points = receipts(folder, summary, manifest, route, reports, terminal, normal_requests, samples, evidence)
+    assert all(p["read_from_pixels"] == {"gimbal_left": True, "gimbal_right": True} for p in points)
+    assert len(samples) == 5 and [e["images"]["down"]["frame"] for e in shots] == [2, 4]
+    assert all(set(e["images"]) == {"down", "gimbal_left", "gimbal_right"} for e in shots)
+    assert all(len({image["exposure_ns"] for image in e["images"].values()}) == 1 for e in shots)
+    right = folder / shots[0]["images"]["gimbal_right"]["original_path"]
+    left = folder / shots[0]["images"]["gimbal_left"]["original_path"]
+    right.write_bytes(left.read_bytes())
+    with pytest.raises(ValueError, match="摘要"):
+        tracks(record, folder, manifest, summary, route)
+
+
+@pytest.mark.integration
+def test_multicamera_worker_in_private_network(tmp_path):
+    command = [
+        "unshare", "--map-root-user", "--net", "--ipc", "--mount", "--pid", "--fork",
+        "--kill-child", "--mount-proc", "--", "bash", "-ec",
+        'ip link set lo up; mount -t tmpfs -o mode=1777 tmpfs /dev/shm; exec "$@"',
+        "test-rig-media", sys.executable, os.path.abspath(__file__), str(tmp_path),
+    ]
+    subprocess.run(command, check=True, env={**local_env(), "PYTHONPATH": str(ROOT)}, cwd=ROOT, timeout=60)
+
+
+if __name__ == "__main__":
+    _exercise(Path(sys.argv[1]))
+    _exercise(Path(sys.argv[1]) / "stress", stress=True)

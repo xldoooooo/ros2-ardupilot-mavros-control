@@ -16,6 +16,10 @@ from .isolation import DOMAIN, check_network
 # Only simulated device outputs cross this boundary. No truth pose or metadata.
 MEASUREMENT = struct.Struct("<Q12d")  # Source ns, xyz/rpy, linear velocity, gyro.
 RECEIPT = struct.Struct("<QQQ")  # Source, call start, call return (Unix ns).
+# One second of 400 Hz odometry. AF_UNIX poll can block after just 70 default
+# packet slots during DDS discovery. Reserve room for the same bounded burst.
+MAX_PENDING = 400
+BURST_BUFFER = 1 << 20
 
 
 class Publisher:
@@ -26,6 +30,8 @@ class Publisher:
         self.channel, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         try:
             with peer:
+                for endpoint in (self.channel, peer):
+                    endpoint.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, BURST_BUFFER)
                 stack.spawn(
                     "odin",
                     [sys.executable, "-m", "visual_simulation.sitl.odometry", peer.fileno()],
@@ -43,7 +49,7 @@ class Publisher:
         raw, _ = observation
         payload = MEASUREMENT.pack(stamp, *raw["pose"], *raw["velocity"], *raw["gyro"])
         # A stalled peer must fail the run, not deadlock on two full buffers.
-        if len(self.pending) >= 400:  # One second of 400 Hz measurements.
+        if len(self.pending) >= MAX_PENDING:
             raise RuntimeError("模拟 Odin 发布积压超过一秒")
         if self.channel.send(payload) != len(payload):
             raise RuntimeError("模拟 Odin 消息不完整")

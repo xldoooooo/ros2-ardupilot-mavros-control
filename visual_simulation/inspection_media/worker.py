@@ -18,6 +18,7 @@ from ground_station_core.upstream.status_projector import UpstreamStatusProjecto
 from ..recording import write_json
 from .gimbal import FPS
 from .peer import LocalPeer
+from .rig import RigStorage
 from .storage import RejectedTransfer, Storage
 
 SOURCE = "visual-isolated-sitl"  # Ground controller in sitl.mission.
@@ -76,7 +77,7 @@ class Delivery:
                 or request["mission_sequence"] != self.ticket or not 1 <= row <= len(route.waypoints)
                 or not route.waypoints[row-1].is_inspection or request["photo_no"] != route.photo_nos[row-1]):
             raise ValueError(f"非本轮有效抓拍事件 {row}")
-        if row in self.requested:
+        if row in self.requested or any(item["sequence"] == request["sequence"] for item in self.requested.values()):
             raise ValueError(f"机载端重复发出抓拍事件 {row}")
         self.requested[row] = request
         self.pending.append(request)
@@ -90,7 +91,14 @@ class Delivery:
 
     def frame(self, sample):
         """Use the next actual exposure after each received request, never a stale frame."""
-        jpeg = self.media.frame(sample)
+        if isinstance(self.media, RigStorage):
+            jpeg = self.media.frame(sample, self.pending[0] if self.pending else None)
+            if jpeg is None:
+                self._collect_photo(wait=False)
+                return
+            sample = jpeg[self.media.primary]
+        else:
+            jpeg = self.media.frame(sample)
         # At most one capture is being verified. Keep 09s ordered on the peer thread.
         self._collect_photo(wait=bool(self.pending))
         if not self.pending:
@@ -143,7 +151,8 @@ class Delivery:
         dropped = state["dropped"]
         meta = {"command_id": self.uuid, "source_id": SOURCE, "mission_sequence": self.ticket}
         try:
-            self.media.finalize(meta, dropped, corrupt=self.scenario == "failed_video")
+            counts = state["channels"] if isinstance(self.media, RigStorage) else dropped
+            self.media.finalize(meta, counts, corrupt=self.scenario == "failed_video")
         except RejectedTransfer as exc:
             self.rejected = str(exc)
         except Exception as exc:  # noqa: BLE001 - a failed relay must produce 0D.
@@ -187,13 +196,16 @@ class Delivery:
                     "photos": len(self.peer.reports), "point_nos": self.peer.reports,
                     "frames": len(self.media.pts), "dropped": dropped, "command_id": self.uuid,
                     "ticket": self.ticket, "landed": state["landed"], "endpoint": self.peer.endpoint,
-                    "scenario": self.scenario, "timings": self.media.timings}
+                    "scenario": self.scenario, "timings": self.media.timings,
+                    **(self.media.summary() if isinstance(self.media, RigStorage) else {})}
 
 
-def run(root, scene, events, responses, *, fps=FPS, backend="opencv", channel=None):
+def run(root, scene, events, responses, *, fps=FPS, backend="opencv", channel=None, cameras=None,
+        rig_hash=None, credits=None):
     """Keep all blocking pipe, file and network operations off the physics loop."""
     cv2.setNumThreads(1)
     peer = media = None
+    record = root.parent
     try:
         while True:
             action, data = events.get()
@@ -202,7 +214,9 @@ def run(root, scene, events, responses, *, fps=FPS, backend="opencv", channel=No
             if action == "begin":
                 root, scenario = data
                 sensor = None
-                if backend == "egl":
+                if cameras is not None:
+                    media = RigStorage(root, record, scene, cameras, rig_hash)
+                elif backend == "egl":
                     from ..egl import SideCamera
 
                     sensor = SideCamera(scene)
@@ -210,7 +224,8 @@ def run(root, scene, events, responses, *, fps=FPS, backend="opencv", channel=No
                     from ..ue.sensor import SideCamera
 
                     sensor = SideCamera(scene, channel)
-                media = Storage(root, root.name + "-" + str(time.time_ns()), scene["world"], sensor, fps)
+                if cameras is None:
+                    media = Storage(root, root.name + "-" + str(time.time_ns()), scene["world"], sensor, fps)
                 if peer is None:
                     peer = LocalPeer(root, scene)
                 else:
@@ -226,6 +241,8 @@ def run(root, scene, events, responses, *, fps=FPS, backend="opencv", channel=No
                 responses.send(summary)
                 continue
             try:
+                if action == "frame" and credits:
+                    credits[data["camera_id"]].release()
                 getattr(delivery, action)(data)
             except Exception as exc:  # noqa: BLE001 - preserve media failures without blocking the flight.
                 if len(delivery.errors) < 10:

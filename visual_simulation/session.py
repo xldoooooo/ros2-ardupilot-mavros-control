@@ -24,7 +24,7 @@ from ground_station_core.models import (
 from ground_station_core.process_manager import CleanupReport
 
 from .camera import load_camera, scene_camera
-from .experiment import load_experiment
+from .experiment import load_experiment, navigation_lenses
 from .recording import ROOT, write_json
 from .scene import load_scene
 from .sitl.isolation import DOMAIN, spawn
@@ -113,12 +113,17 @@ class Session:
         notified = False
         try:
             status(LogLevel.INFO, f"隔离 SITL · 等待 EKF/传感器/飞前自检 · {self.path}")
-            lens = load_camera("refresh")
+            if self.options["camera_rig"]:
+                physical, assumed = navigation_lenses(self.options)
+            else:
+                lens = load_camera("refresh")
+                physical = scene_camera(self.scene, lens)
+                assumed = load_camera(self.options["calibration"] or lens)
             spec = {
                 "path": str(self.path),
                 "scene": self.scene,
-                "camera": scene_camera(self.scene, lens),
-                "calibration": load_camera(self.options["calibration"] or lens),
+                "camera": physical,
+                "calibration": assumed,
                 "mode": "sitl",
                 "experiment": self.options,
                 "seed": self.seed,

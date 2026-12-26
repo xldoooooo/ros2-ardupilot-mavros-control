@@ -96,7 +96,7 @@ class Channel:
 
 
 @contextmanager
-def viewer(site, sensors, output, port=None, *, camera_rig=None, observer=False, mega=False):
+def viewer(site, sensors, output, port=None, *, camera_rig=None, observer=False, mega=None):
     """Launch Linux Vulkan or wait for an explicitly requested loopback replay peer."""
     with socket.create_server(("127.0.0.1", port or 0), backlog=1) as server:
         address = server.getsockname()[1]
@@ -115,8 +115,8 @@ def viewer(site, sensors, output, port=None, *, camera_rig=None, observer=False,
                         f"-abslog={output / 'ue.log'}"]
                 if not observer:
                     args.append("-Research")
-                if mega:
-                    args.extend(("-Mega", "-LightDownsample=0"))
+                if mega is not None:
+                    args.extend(("-Mega", f"-LightDownsample={mega}"))
                 if camera_rig:
                     args.append(f"-CameraRig={camera_rig}")
                 (output / "options.txt").write_text("\n".join(args[1:]) + "\n", encoding="utf-8")
@@ -192,10 +192,11 @@ class Exposure:
 class Downcam(Renderer):
     """The isolated feed owns the UE process and preserves existing geometric annotations."""
 
-    def __init__(self, scene, lens, output, dual):
+    def __init__(self, scene, lens, output, dual, *, mega=None):
         super().__init__(scene, lens)
         self.output = output
         self.dual = dual
+        self.mega = mega
         self.hide = False
         self.stack = ExitStack()
 
@@ -214,7 +215,8 @@ class Downcam(Renderer):
                        for k in ("boxes", "crop", "targets", "cameras", "stabilization", "quality"))):
             raise ValueError("UE 场景与导出的厂房或印刷层不匹配")
         self.factory = Exposure(self.scene)
-        self.channel = self.stack.enter_context(viewer(site, "both" if self.dual else "down", self.output))
+        self.channel = self.stack.enter_context(viewer(site, "both" if self.dual else "down", self.output,
+                                                       mega=self.mega))
         return self.factory.renderer
 
     def gimbal_pipe(self, context):
@@ -339,7 +341,8 @@ def main():
     parser.add_argument("--camera-rig", help="协议 2 的装配文件或预设，例如 04")
     parser.add_argument("--sensors", help="旧版 down/gimbal/both，装配模式 all 或逗号分隔的实例 ID")
     parser.add_argument("--observer", action="store_true", help="同时绘制主视角，单独统计并发负载")
-    parser.add_argument("--mega", action="store_true", help="本机原分辨率 MegaLights 光照对照实验")
+    parser.add_argument("--mega", nargs="?", const=0, type=int, choices=(0, 1),
+                        help="本机 MegaLights 光照实验，0 原网格，1 半分辨率光照网格")
     parser.add_argument("--start", type=int, default=0, help="起始源行，从 0 计")
     parser.add_argument("--stride", type=int, default=1, help="相机按 N 个源状态曝光一次")
     parser.add_argument("--count", type=int, help="按步长选取的源行数，装配模式再按各实例时钟曝光")
@@ -353,7 +356,7 @@ def main():
         parser.error("无效的源行或曝光范围")
     if args.port is not None and not 0 < args.port <= 65535:
         parser.error("端口须为 1 至 65535")
-    if args.port is not None and (args.mega or args.observer):
+    if args.port is not None and (args.mega is not None or args.observer):
         parser.error("手动接收端需在 UE 启动参数中配置光照和观察窗")
     try:
         if not args.replay.is_file() or not args.replay.with_suffix(".bin").is_file():

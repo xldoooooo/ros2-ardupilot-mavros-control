@@ -186,6 +186,20 @@ def _require_owner(channel):
         raise ConnectionError("V5 已断开，停止投递控制命令")
 
 
+def _check_layout_path(rec, snapshot, rows, *, search=False):
+    """Check actual V5 edits against the frozen room, using the controller's odom pose."""
+    scene = rec.manifest["scene"]
+    if "layout_hash" not in scene:
+        return
+    from ..inspection_plan import check_path
+
+    x, y, z, yaw = snapshot.task_pose
+    start = {"x": x, "y": y, "z": z, "yaw_deg": math.degrees(yaw)}
+    checked = check_path(scene, rows, start=start, search=search)
+    rec.event("path_preflight", "已核对手动航段与布局净空", start=start,
+              layout_hash=scene["layout_hash"], result=checked)
+
+
 def _dispatch(mission, command, channel):
     """Keep motion requests on the production V5 controller. Never dispatch arbitrary RPC."""
     from ground_station_core.ros_controller import (
@@ -197,11 +211,19 @@ def _dispatch(mission, command, channel):
     ctrl, node, rec = mission.ctrl, mission.node, mission.rec
     _require_owner(channel)
     op = command["op"]
+    if op == "inject":
+        if node.feed.ue and command["action"] == "hide_tags":
+            raise ValueError("UE 当前不支持飞行中隐藏 Tag，未施加扰动")
+        node.feed.schedule.inject(command["action"], command["duration_s"])
+        return None
     if op == "takeoff":
         if ctrl.snapshot().armed:
             raise ValueError("已在执行飞行，拒绝重复起飞")
         mission._gate()
-        _ready(mission, command["profile"], ctrl.snapshot())
+        snapshot = ctrl.snapshot()
+        _ready(mission, command["profile"], snapshot)
+        x, y, _, yaw = snapshot.task_pose
+        _check_layout_path(rec, snapshot, [{"x": x, "y": y, "z": command["height"], "yaw_deg": math.degrees(yaw)}])
         _require_owner(channel)
         return ctrl.request_takeoff(command["height"], *command["profile"])
     if op == "land":
@@ -224,6 +246,8 @@ def _dispatch(mission, command, channel):
         raise ValueError("V5 原生规划会话不能提交校准航点")
     search = validate_tag_search(before, points, command["search"])
     verify_sockets(mission.stack.processes, ctrl, node)
+    rows = route_rows(points)
+    _check_layout_path(rec, before, rows, search=search)
     _configure(mission, points, command["tags"], command["number"])
     after = ctrl.snapshot()
     if (
@@ -236,7 +260,7 @@ def _dispatch(mission, command, channel):
     _ready(mission, profile, after, armed=True, search=search)
     _require_owner(channel)
     ticket = ctrl.request_waypoints(points, *profile, command["photo_nos"], tag_search=search)
-    node.points = route_rows(points)
+    node.points = rows
     node.waypoint, node.last_leg = -1, None
     rec.event("submitted", "V5 提交执行副本", ticket=ticket, request=command, points=node.points)
     rec.update(
@@ -246,6 +270,15 @@ def _dispatch(mission, command, channel):
         ]
     )
     return ticket
+
+
+def _display_snapshot(snapshot, tickets):
+    """Map only the UI copy to the same session ticket space as command receipts."""
+    data = asdict(snapshot)
+    # Internal calls such as set_rates consume controller tickets. Unknown or
+    # completed commands must never match an unrelated local waypoint submission.
+    data["active_command_sequence"] = tickets.get(snapshot.active_command_sequence, 0)
+    return data
 
 
 def serve(mission, fd, session):
@@ -276,9 +309,6 @@ def serve(mission, fd, session):
                 if request["session"] != session or request["number"] <= last:
                     raise ValueError("会话 ID 或命令序号无效")
                 last = request["number"]
-                if request["op"] == "inject":
-                    node.feed.schedule.inject(request["action"], request["duration_s"])
-                    continue
                 if request["op"] == "stop":
                     rec.event("stop", "V5 主动停止仿真")
                     for result in outcomes:
@@ -301,8 +331,9 @@ def serve(mission, fd, session):
                         "message": str(exc),
                     }
                     pending.append(rejection)
-                    outcomes.append(rejection)
-                    rec.update(task_results=outcomes)
+                    if request["op"] != "inject":
+                        outcomes.append(rejection)
+                        rec.update(task_results=outcomes)
             if time.monotonic() < next_frame:
                 continue
             next_frame = time.monotonic() + 0.05  # Display rate only, independent of the control lease.
@@ -320,7 +351,7 @@ def serve(mission, fd, session):
                     rec.update(task_results=outcomes)
             frame = {
                 "session": session,
-                "snapshot": asdict(ctrl.snapshot()),
+                "snapshot": _display_snapshot(ctrl.snapshot(), tickets),
                 "results": pending,
                 "truth": node.feed.last,
                 "time": rec.seconds(),

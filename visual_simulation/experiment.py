@@ -28,6 +28,9 @@ DEFAULTS = {
     "inspection": False,  # Local protocol + synthetic gimbal, available only with SITL.
     "inspection_rounds": [],  # Ordered sorties sharing one flight graph and odometry session.
     "gimbal_fps": 30,  # Independent virtual side camera, always 1920 x 1080.
+    "camera_rig": None,  # A versioned rig selects the multi-instance path explicitly.
+    "sensors": "all",
+    "rig_retention": "full",  # Only repeat stress runs may opt into event-only side originals.
     "cruise_m_s": None,  # An optional per-run straight speed limit, never written to stored profiles.
     "calibration": None,
     "offset": REFRESH_OFFSET,
@@ -68,37 +71,115 @@ def _vector(v, length):
         raise ValueError(f"期望 {length} 个有限值，实际为 {v!r}")
 
 
-def load_experiment(path=None):
-    """Merge a full or partial YAML experiment into fresh independent defaults."""
-    cfg = deepcopy(DEFAULTS)
+def navigation_lenses(cfg):
+    """Use separate algorithm and physical calibrations, including the rig's own mount."""
+    from .camera import load_camera
+    from .camera_rig import cameras
+
+    selected = cameras(cfg["camera_rig"], cfg["sensors"])
+    down = next(c for c in selected.values() if c["role"] == "navigation")
+    return load_camera(down["physical"]), load_camera(down["algorithm"])
+
+
+def _configure_rig(cfg, supplied):
+    """Freeze the rig once. Reject legacy knobs that would reprocess an exposure."""
+    from .camera_rig import cameras, load_rig
+
+    rig = cfg["camera_rig"] = load_rig(cfg["camera_rig"])
+    selected = cameras(rig, cfg["sensors"])
+    navigation = [c for c in selected.values() if c["role"] == "navigation"]
+    if len(navigation) != 1 or not navigation[0]["required"]:
+        raise ValueError("隔离 SITL 须选择一台必需的 navigation 下视相机")
+    down = navigation[0]
+    # The original line and Tag services consume a static T_fcu_camera.
+    mounts = {mount["mount_id"]: mount for mount in rig["mounts"]}
+    parent = down["mount_id"]
+    while parent in mounts and "joint" not in mounts[parent]:
+        parent = mounts[parent]["parent_id"]
+    if parent != "body":
+        raise ValueError("navigation 下视相机须刚性固定在机体上，校准链只接收静态机体外参")
+    video = cfg["video"]
+    if video["backend"] not in ("egl", "ue"):
+        raise ValueError("camera_rig 须指定 video.backend 为 egl 或 ue")
+    if cfg["calibration"] is not None:
+        raise ValueError("请在 camera_rig 实例 algorithm 内指定独立标定，不能同时指定 calibration")
+    if any(video[k] for k in ("effects", "fps_changes", "drop", "delay_s", "jitter_s")):
+        raise ValueError("多相机实验请逐实例配置 fps 和 effects，不能重复应用单路视频增强或故障")
+    effective = {"fps": down["fps"], "rectify": down["output_mode"] == "rectified", "residual_px": 0}
+    for key, value in effective.items():
+        if key in supplied and (supplied[key] != value or isinstance(supplied[key], bool) != isinstance(value, bool)):
+            raise ValueError(f"video.{key} 与 camera_rig 下视冲突，应为 {value}")
+    video.update(effective)
+    inspections = [c for c in selected.values() if c["role"] == "inspection"]
+    if cfg["inspection"]:
+        if not any(c["required"] and c["outputs"]["record"] and c["outputs"]["snapshot"] for c in inspections):
+            raise ValueError("上位机巡检须选择可录像及抓拍的必需 inspection 相机")
+        missing = [c["camera_id"] for c in rig["resolved"] if c["required"] and c["camera_id"] not in selected]
+        if missing:
+            raise ValueError(f"上位机巡检未选择必需相机 {missing}")
+        if not down["outputs"]["record"]:
+            raise ValueError("上位机巡检须开启下视同步录像")
+    if video["backend"] == "ue":
+        for name, c in selected.items():
+            if c["effects"]["noise_std"] or c["effects"]["rolling_shutter_s"]:
+                raise ValueError(f"{name} 的噪声和滚动快门仅支持 EGL，UE 直传 JPEG 不二次编码")
+
+
+def experiment_fields(path=None, *, base=None):
+    """Read authored values before changing the rig or deriving video defaults."""
     if path is None:
-        return cfg
-    if isinstance(path, dict):
+        data = {}
+    elif isinstance(path, dict):
         data = deepcopy(path)
     else:
         path = Path(path).expanduser()
         if not path.is_file() and not path.suffix and path.name == str(path):
             path = Path(__file__).with_name("experiments") / f"{path}.yaml"
+        base = path.parent
         data = yaml.safe_load(path.read_text(encoding="utf-8"))
         # Old recording snapshots predate rectification and always contained raw frames.
         if (path.name == "experiment.yaml" and (path.parent / "manifest.json").is_file()
                 and isinstance(data, dict) and isinstance(data.get("video"), dict)):
             data["video"].setdefault("rectify", False)
-        if isinstance(data, dict) and isinstance(data.get("calibration"), str):
-            profile = Path(data["calibration"]).expanduser()
-            if profile.suffix or len(profile.parts) > 1:
-                data["calibration"] = str((path.parent / profile).resolve())
     if not isinstance(data, dict):
         raise TypeError("实验需要 YAML 对象")
+    for key in ("calibration", "camera_rig"):
+        if base is not None and isinstance(data.get(key), str):
+            profile = Path(data[key]).expanduser()
+            if profile.suffix or len(profile.parts) > 1:
+                data[key] = str((base / profile).resolve())
+    return data
+
+
+def load_experiment(path=None, *, camera_rig=None, sensors=None, backend=None):
+    """Merge a full or partial YAML experiment into fresh independent defaults."""
+    cfg = deepcopy(DEFAULTS)
+    data = experiment_fields(path)
     for name, values in data.items():
         if name not in cfg:
             raise ValueError(f"未知实验选项 {name}")
         if name in ("video", "odin", "sample"):
-            if not isinstance(values, dict) or values.keys() - cfg[name].keys():
+            # Keep the optional UE light grid out of legacy experiment fingerprints.
+            options = {"ue_mega"} if name == "video" else set()
+            if not isinstance(values, dict) or values.keys() - cfg[name].keys() - options:
                 raise ValueError(f"{name} 配置无效 {values}")
             cfg[name].update(values)
         else:
             cfg[name] = values
+    if backend is not None:
+        cfg["video"]["backend"] = backend
+    if camera_rig is not None:
+        cfg["camera_rig"] = camera_rig
+    if sensors is not None:
+        cfg["sensors"] = sensors
+    if cfg["rig_retention"] not in ("full", "events"):
+        raise ValueError("rig_retention 仅支持 full 或 events")
+    if cfg["rig_retention"] == "events" and (cfg["camera_rig"] is None or not cfg["inspection"]):
+        raise ValueError("rig_retention: events 仅用于已开启 camera_rig 和巡检录像的复测")
+    if cfg["camera_rig"] is not None:
+        _configure_rig(cfg, data.get("video", {}))
+    elif cfg["sensors"] != "all" or sensors is not None:
+        raise ValueError("选择摄像头实例须显式提供 camera_rig")
     validate_disturbances(cfg["disturbances"])
     if cfg["correction"] is False:  # Plain YAML 'off' is a boolean.
         cfg["correction"] = "off"
@@ -159,7 +240,11 @@ def load_experiment(path=None):
     odin, video = cfg["odin"], cfg["video"]
     if video["backend"] not in ("opencv", "egl", "ue"):
         raise ValueError("video.backend 仅支持 opencv、egl 或 ue")
-    if video["backend"] in ("egl", "ue") and (not video["rectify"] or video["residual_px"] != 0):
+    if "ue_mega" in video and (video["backend"] != "ue" or type(video["ue_mega"]) is not int
+                              or video["ue_mega"] not in (0, 1)):
+        raise ValueError("video.ue_mega 仅支持 UE 的光照网格 0 或 1")
+    if (cfg["camera_rig"] is None and video["backend"] in ("egl", "ue")
+            and (not video["rectify"] or video["residual_px"] != 0)):
         raise ValueError(f"{video['backend'].upper()} 传感器必须显式指定 rectify: true, residual_px: 0")
     if video["backend"] == "ue" and (
         video["effects"] or cfg["fault"] in ("miss_enroute", "lost_on_stop")

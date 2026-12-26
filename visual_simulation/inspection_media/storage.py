@@ -2,10 +2,12 @@
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from urllib.parse import quote
 
 import av
@@ -24,30 +26,81 @@ class RejectedTransfer(RuntimeError):
     """The verifier rejected a deliberately truncated transfer."""
 
 
-def _decode_video(video, timestamps):
+def _verify_rejected_video(root, summary, track=None):
+    """Check sender hash and length, then reproduce the receiver's decode failure."""
+    suffix = ".mkv" if track and track["codec"] == "mjpeg" else ".mp4"
+    original, fragment = root / ("processing" + suffix), root / ("received" + suffix)
+    expected = (track or summary["timings"])["original_sha256"]
+    with original.open("rb") as stream:
+        if not (fragment.stat().st_size == 32 < original.stat().st_size
+                and fragment.read_bytes() == stream.read(32) and file_hash(original) == expected
+                and "接收残片不可解码" in summary["error"] and summary["rejected_transfer_only"]):
+            raise ValueError("录像残片、原片摘要或拒绝原因不符")
+    try:
+        with av.open(str(fragment)) as stream:
+            next(stream.decode(video=0), None)
+    except av.error.InvalidDataError:
+        return original
+    raise ValueError("未复现录像接收残片解码失败")
+
+
+def _verify_rejected_photo(root, summary, point):
+    """Check the actual rejected inbox and its link to the last capture."""
+    bad, = (root / "inbox" / _AIRCRAFT).glob("*.json")
+    transfer = json.loads(bad.read_text())
+    if not ("Payload size or SHA-256 mismatch" in summary["error"]
+            and transfer["metadata"]["command_id"] == summary["command_id"]
+            and str(transfer["metadata"]["point_no"]) == str(point)
+            and transfer["size"] > bad.with_suffix(".jpg").stat().st_size):
+        raise ValueError("缺少末图入库失败及实际残片证据")
+
+
+def _decode_video(video, timestamps, size=(WIDTH, HEIGHT), codec=None, lanes=1):
     """Check the actual file before registration, including all decoded PTS."""
     with av.open(str(video)) as source:
+        stream, = source.streams.video
+        if codec == "h264":
+            # NVENC produces single-slice frames. Share frame-level decoding
+            # across the simultaneous post-flight verification jobs.
+            stream.thread_type = "AUTO"
+            cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
+            stream.codec_context.thread_count = max(1, cpus // lanes)
+        if codec and stream.codec_context.name != codec:
+            raise RuntimeError(f"录像编码不符 {stream.codec_context.name}，应为 {codec}")
         count = 0
-        for frame, pts in zip(source.decode(video=0), timestamps, strict=True):
-            if ((frame.width, frame.height) != (WIDTH, HEIGHT)
-                    or round(frame.pts * frame.time_base * 1000) != pts):
+        for frame, pts in zip(source.decode(stream), timestamps, strict=True):
+            if (frame.width, frame.height) != size or frame.pts is None:
+                raise RuntimeError("云台录像尺寸或时间轴与曝光记录不符")
+            actual = frame.pts * frame.time_base * 1000
+            if (actual if codec else round(actual)) != pts:
                 raise RuntimeError("云台录像尺寸或时间轴与曝光记录不符")
             count += 1
         if not count:
             raise RuntimeError("云台录像没有可解码帧")
+    return count
 
 
 class Storage:
     """Own a unique media root, with no network publication or saved camera profile."""
 
-    def __init__(self, root, session, world, sensor=None, fps=FPS):
+    def __init__(self, root, session, world, sensor=None, fps=FPS, *, camera=None):
         self.fps = fps
         self.root, self.session = root, session
-        self.sensor = sensor or Gimbal(world)
+        self.camera = camera
         lens = root / "intrinsics.yaml"
-        lens.write_text(yaml.safe_dump(self.sensor.intrinsics()), encoding="utf8")
+        if camera is None:
+            self.sensor = sensor or Gimbal(world)
+            intrinsics = self.sensor.intrinsics()
+        else:
+            # The rig supplies actual output pixels and their effective calibration.
+            intrinsics = {"image_width": camera["width"], "image_height": camera["height"],
+                          "distortion_model": "plumb_bob", "output_mode": camera["output_mode"],
+                          "camera_matrix": {"data": [x for row in camera["K"] for x in row]},
+                          "distortion_coefficients": {"data": camera["D"]}}
+        self.size = (intrinsics["image_width"], intrinsics["image_height"])
+        lens.write_text(yaml.safe_dump(intrinsics), encoding="utf8")
         self.store = MediaStore(root, 0, lens)
-        self.timeline = (root / "gimbal.jsonl").open("x", encoding="utf8", buffering=1)
+        self.timeline = None if camera else (root / "gimbal.jsonl").open("x", encoding="utf8", buffering=1)
         self.inbox = root / "inbox" / _AIRCRAFT
         self.inbox.mkdir()
         self.encoder = self.writer = None
@@ -119,7 +172,7 @@ class Storage:
         if corrupt:
             # A truncated transfer must be rejected by the actual inbox verifier.
             with path.open("r+b") as original:
-                original.truncate(jpeg.nbytes // 2)
+                original.truncate(memoryview(jpeg).nbytes // 2)
         result = self.store.ingest_pending()
         if result != [{"id": key, "state": "ingested"}]:
             if (corrupt and len(result) == 1 and result[0].get("state") == "error"
@@ -135,7 +188,16 @@ class Storage:
     def process_photo(self, key):
         """Publish a verified original after the requested processing delay."""
         started = time.perf_counter()
-        self.store.process_pending()
+        if self.camera:
+            # Preserve the requested raw or rectified projection. Running the
+            # legacy alpha-zero rectifier here would change even a zero-D K.
+            original = Path(self.store.get(key)["original_path"])
+            staged = self.root / "staging" / original.name
+            shutil.copyfile(original, staged)
+            self.store.register_processed(staged, _AIRCRAFT, self.session, {"variant": "experiment"},
+                                          kind="image", record_id=key)
+        else:
+            self.store.process_pending()
         result = self._publish(key)
         self.timings["photos"][key].update(process_ms=(time.perf_counter()-started)*1000,
                                           ready_ns=time.time_ns())
@@ -149,7 +211,7 @@ class Storage:
         path = self.root / "public" / filename
         if record["kind"] == "image":
             image = cv2.imread(str(path))
-            if image is None or image.shape[:2] != (HEIGHT, WIDTH):
+            if image is None or image.shape[1::-1] != self.size:
                 raise RuntimeError("云台照片不可读")
         record.update(ftp_path="/" + filename, processed_sha256=file_hash(path))
         self.inventory.append(record)
@@ -202,5 +264,6 @@ class Storage:
             self.encoder.wait()
         if self.encoder:
             self.encoder.stdin.close()
-        self.timeline.close()
+        if self.timeline:
+            self.timeline.close()
         self.store.close()

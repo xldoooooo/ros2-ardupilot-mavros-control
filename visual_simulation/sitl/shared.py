@@ -43,6 +43,8 @@ class SharedCamera:
         self.listener.bind(_address(self.profile))
         self.listener.listen()
         self.listener.settimeout(.1)
+        self.readers = 0
+        self._lock = threading.Lock()
         self.worker = threading.Thread(target=self._serve, daemon=True)
         self.worker.start()
         self.received = self.missing = self.last = 0
@@ -57,7 +59,17 @@ class SharedCamera:
                 sock, _ = self.listener.accept()
             except TimeoutError:
                 continue
-            threading.Thread(target=self.source.serve, args=(sock,), daemon=True).start()
+            with self._lock:
+                self.readers += 1
+            threading.Thread(target=self._serve_reader, args=(sock,), daemon=True).start()
+
+    def _serve_reader(self, sock):
+        """Keep the virtual source live through the last shared camera or recorder lease."""
+        try:
+            self.source.serve(sock)
+        finally:
+            with self._lock:
+                self.readers -= 1
 
     def _record(self, node):
         """Drive keepalive and optional MJPEG muxing from actual SITL landed state."""

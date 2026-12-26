@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 from uuid import uuid4
 
+import yaml
 from websockets.exceptions import ConnectionClosed
 from websockets.sync.client import connect
 from websockets.sync.server import serve
@@ -41,19 +42,69 @@ def parse_frame(frame, client, expected):
     return message
 
 
+def stage_route(scene):
+    """Keep every connector in one 02, but assign photos only to inspection stops."""
+    rows = scene["waypoints"]
+    if "inspection_plan" in scene:
+        plan = scene["inspection_plan"]
+        if (not plan.get("plan_hash") or rows != plan.get("waypoints")
+                or any(row.get("inserted") for row in rows)):
+            raise ValueError("场景航点与冻结的巡检计划不一致，请重新生成计划")
+        route_id = "layout-" + plan["plan_hash"]
+        points = rows
+    else:
+        if "layout_hash" in scene or "layout" in scene.get("world", {}):
+            raise ValueError("布局缺少已预检的巡检计划")
+        # The legacy mixed profile inserts its own calibration-only row.
+        points = [p for p in rows if not p.get("inserted")]
+        route_id = "short" if len(points) == 2 else "fuyang"
+        if len(points) != len(rows):
+            route_id = "mixed"
+    return {
+        "routeId": route_id,
+        "taskPoints": [
+            {"index": p["index"], "x": p["x"], "y": p["y"], "z": p["z"],
+             "forwardAngle": p.get("yaw_deg", 0), "cameraAngle": 0,
+             "photoNo": p.get("photo_no", p["index"])
+             if "inspection_plan" not in scene or p.get("inspection") else ""}
+            for p in points
+        ],
+    }
+
+
+def _layout_profile(scene, route_id):
+    """Describe local behavior with the production adapter's existing YAML schema."""
+    overrides = []
+    for row in scene["waypoints"]:
+        item = {"point_index": row["index"], "is_inspection": row.get("inspection", False)}
+        if row.get("tag_id") is not None:
+            item["calibration"] = {"tag_id": row["tag_id"], "continue_window": row.get("continue_window", False)}
+        overrides.append(item)
+    return {"name": "多廊巡检", "route_ids": [route_id], "point_overrides": overrides}
+
+
 def prepare_route(command, scene, root):
     """Freeze the original 02, effective profile and actual 03 execution copy."""
     route_id = command.raw_payload["routeId"]
-    if route_id in ("short", "mixed"):
+    directory = root / "profile"
+    directory.mkdir()
+    identity = {}
+    if "inspection_plan" in scene:
+        if any(command.raw_payload.get(k) != v for k, v in stage_route(scene).items()):
+            raise ValueError("02 与本次冻结的场地和航点不一致")
+        identity = {"layout_hash": scene["layout_hash"], "plan_hash": scene["inspection_plan"]["plan_hash"]}
+        profile = directory / "layout.yaml"
+        profile.write_text(yaml.safe_dump(_layout_profile(scene, route_id), sort_keys=False, allow_unicode=True),
+                           encoding="utf-8")
+    elif route_id in ("short", "mixed"):
         profile = Path(__file__).with_name("profiles") / f"{route_id}.yaml"
     elif route_id == "fuyang":
         profile = ROOT / "config/ground/route_profiles/round2.yaml"
     else:
         raise ValueError("只允许合成巡检航线")
     # Use the selected profile only. An unrelated local profile cannot shadow it.
-    directory = root / "profile"
-    directory.mkdir()
-    (directory / profile.name).write_bytes(profile.read_bytes())
+    if profile.parent != directory:
+        (directory / profile.name).write_bytes(profile.read_bytes())
     route = adapt_route(command.waypoints, command.point_indexes, command.photo_nos, route_id,
                         directory=directory)
     for row, point in zip(scene["waypoints"], route.waypoints, strict=True):
@@ -64,6 +115,7 @@ def prepare_route(command, scene, root):
                 or row.get("inspection", False) != point.is_inspection):
             raise ValueError("02 适配与测试计划属性不符，停止执行")
     write_json(root / "route.json", {
+        **identity,
         "payload": command.raw_payload, "profile": route.name,
         "profile_sha256": sha256(directory / profile.name),
         "points": [dict(p._asdict(), pointNo=index, photoNo=photo)
@@ -101,23 +153,12 @@ class LocalPeer:
             self.station.close()
             self.log.close()
         self.root = root
-        # Insertions belong to the local adaptation profile only. Never send
-        # them in the upstream 02, even if their execution pose is known.
-        points = [p for p in scene["waypoints"] if not p.get("inserted")]
-        route = "short" if len(points) == 2 else "fuyang"
-        if len(points) != len(scene["waypoints"]):
-            route = "mixed"
         self.stage, self.execute = [
             {"commandNo": number, "clientNo": self.client, "type": 1,
                  "id": str(uuid4()), "timestamp": time.time_ns() // 1_000_000}
             for number in ("02", "03")
         ]
-        self.stage.update(
-            routeId=route,
-            taskPoints=[{"index": p["index"], "x": p["x"], "y": p["y"], "z": p["z"],
-                             "forwardAngle": p.get("yaw_deg", 0), "cameraAngle": 0,
-                             "photoNo": p.get("photo_no", p["index"])} for p in points],
-        )
+        self.stage.update(stage_route(scene))
         self.commands_sent = False
         self.executing = False
         self.observed = queue.Queue()

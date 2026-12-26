@@ -3,6 +3,8 @@
 import heapq
 import json
 import queue
+import socket
+import struct
 import threading
 import time
 import traceback
@@ -21,6 +23,9 @@ from .tap import HEADER
 
 # Every third default 1,200 Hz FDM tick corresponds to the Odin 400 Hz stream.
 DECIMATION = 3
+# Keep the 2 ms wakeup for pending output and orderly stop without polling
+# before every already-queued datagram on the isolated Linux tap.
+FDM_TIMEOUT_US = 2_000
 
 
 def _stamp(msg, stamp_ns):
@@ -38,11 +43,15 @@ class Feed:
         backend = self.cfg["video"]["backend"]
         self.gpu = backend in ("egl", "ue")
         self.ue = backend == "ue"
-        if self.ue:
+        self.rig = None
+        if self.cfg.get("camera_rig"):
+            # Only annotations use the pinhole renderer. Physical pixels come from the rig.
+            self.renderer = Renderer(rec.manifest["scene"], rec.manifest["image_camera"])
+        elif self.ue:
             from ..ue.sensor import Downcam
 
             self.renderer = Downcam(rec.manifest["scene"], rec.manifest["image_camera"],
-                                    rec.path, self.cfg["inspection"])
+                                    rec.path, self.cfg["inspection"], mega=self.cfg["video"].get("ue_mega"))
         elif self.gpu:
             from ..egl import Downcam
 
@@ -54,30 +63,22 @@ class Feed:
         if (self.cfg["fault"] in ("miss_enroute", "lost_on_stop") or rec.manifest.get("driver") == "v5"
                 or any(item["action"] == "hide_tags" for item in self.cfg["disturbances"])):
             scene = dict(rec.manifest["scene"], tags=[])
+            if scene.get("world", {}).get("layout"):
+                # Hide only the physical print. Preserve the controller's entrance map.
+                scene.setdefault("configured_tags", rec.manifest["scene"]["tags"])
             self.blind = Renderer(scene, rec.manifest["image_camera"])
             self.occluded = self.cfg["fault"] == "miss_enroute"
         self.odin = Odin(self.cfg, rec.manifest["seed"])
-        self.exposures = Exposures(self.cfg["video"], rec.manifest["seed"])
         self.odom = None
         self.images = node.create_publisher(
             CompressedImage, "/correction_service/image_raw/compressed", qos_profile_sensor_data
         )
-        # Keep a bounded number of real exposures, retaining their timestamps and order.
-        # Preserve the four-slot 30 Hz backlog in *time* at 60 Hz. A 116 ms
-        # burst at 60 Hz previously dropped two exposures. Never backfill or
-        # retimestamp, and leave the existing camera age check in force.
-        fast = max([self.cfg["video"]["fps"], *(v for _, v in self.cfg["video"]["fps_changes"])]) > 30
-        self.jobs = queue.Queue(maxsize=8 if fast else 4)
-        # Keep a single owner for the EGL context or UE solver. JPEG can overlap.
-        workers = 1 if self.gpu else (4 if fast else 3)
-        self.pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="downcam")
-        # Context stays on its one owner. JPEG and annotations can overlap the next draw.
-        self.encoding = ThreadPoolExecutor(max_workers=2, thread_name_prefix="jpeg") if self.gpu else None
-        device = self.pool.submit(self.renderer.prepare).result()
-        rec.update(downcam_pipeline={"workers": workers, "encoders": 2 if self.gpu else 0,
-                                     "capacity": self.jobs.maxsize})
-        if self.gpu:
-            rec.update(**{f"{backend}_device": device})
+        if self.cfg.get("camera_rig"):
+            from .rig_feed import RigFeed
+
+            self.rig = RigFeed(self)
+        else:
+            self._prepare_single(backend)
         self.finished = threading.Event()
         self.stop = threading.Event()
         self.threads = []
@@ -95,6 +96,26 @@ class Feed:
         self.frames = {}
         self.frame_count = self.backpressure = self.gaps = 0
 
+    def _prepare_single(self, backend):
+        """Keep the original one-camera entry point and its queue limits intact."""
+        self.exposures = Exposures(self.cfg["video"], self.rec.manifest["seed"])
+        # Keep a bounded number of real exposures, retaining their timestamps and order.
+        # Preserve the four-slot 30 Hz backlog in *time* at 60 Hz. A 116 ms
+        # burst at 60 Hz previously dropped two exposures. Never backfill or
+        # retimestamp, and leave the existing camera age check in force.
+        fast = max([self.cfg["video"]["fps"], *(v for _, v in self.cfg["video"]["fps_changes"])]) > 30
+        self.jobs = queue.Queue(maxsize=8 if fast else 4)
+        # Keep a single owner for the EGL context or UE solver. JPEG can overlap.
+        workers = 1 if self.gpu else (4 if fast else 3)
+        self.pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="downcam")
+        # Context stays on its one owner. JPEG and annotations can overlap the next draw.
+        self.encoding = ThreadPoolExecutor(max_workers=2, thread_name_prefix="jpeg") if self.gpu else None
+        device = self.pool.submit(self.renderer.prepare).result()
+        self.rec.update(downcam_pipeline={"workers": workers, "encoders": 2 if self.gpu else 0,
+                                          "capacity": self.jobs.maxsize})
+        if self.gpu:
+            self.rec.update(**{f"{backend}_device": device})
+
     def start(self, channel):
         """Separate producers share only truth-derived exposure jobs and ROS publishers."""
         self.channel = channel
@@ -102,8 +123,9 @@ class Feed:
             from .shared import SharedCamera
 
             self.shared = SharedCamera(self.rec, self.node)
-        self.archive = FrameArchive(self.rec)
-        for target in (self._physics, self._camera):
+        self.archive = None if self.rig else FrameArchive(self.rec)
+        targets = (self._physics,) if self.rig else (self._physics, self._camera)
+        for target in targets:
             worker = threading.Thread(target=self._worker, args=(target,), daemon=True)
             self.threads.append(worker)
             worker.start()
@@ -119,7 +141,13 @@ class Feed:
                 self.finished.set()
 
     def _physics(self):
-        self.channel.settimeout(0.002)
+        if self.rig:
+            self.channel.setsockopt(socket.SOL_SOCKET, socket.SO_RCVTIMEO, struct.pack("@ll", 0, FDM_TIMEOUT_US))
+        else:
+            self.channel.settimeout(FDM_TIMEOUT_US * 1e-6)
+        # 400 Hz receipts carry their own publish timestamps. One poll per
+        # sample suffices on the rig path. Keep the planner's timing unchanged.
+        coalesce = self.rig and not self.cfg["native_planner"]
         previous = -1
         valid = True
         pending = []
@@ -143,12 +171,16 @@ class Feed:
                     self.delay_until = 0.0
                     self.rec.event("delivery_resumed", "重新交付新 raw，积压样本已丢弃", stamp_ns=stamp)
                 self.odom.submit(stamp, observation, exposure_pose)
-            self._receipts()
+            if not coalesce:
+                self._receipts()
             try:
                 data = self.channel.recv(4096)
-            except TimeoutError:
+            except (TimeoutError, BlockingIOError):
+                if coalesce:
+                    self._receipts()
                 continue
             receipt, monotonic_ns, seq = HEADER.unpack_from(data)
+            dequeued = time.time_ns()
             packet = json.loads(data[HEADER.size :])
             self.gaps += max(0, seq - previous - 1)
             previous = seq
@@ -156,6 +188,8 @@ class Feed:
             stamp = self.clock.observe(source, receipt)
             if stamp is None or seq % DECIMATION:
                 continue
+            if coalesce:
+                self._receipts()
             pose, velocity, gyro = from_sitl(packet, (0.0, 0.0, ground))
             t = self.rec.seconds(stamp)
             self.rec.append(
@@ -165,6 +199,7 @@ class Feed:
                 source_s=source,
                 stamp_ns=stamp,
                 arrival_ns=receipt,
+                dequeued_ns=dequeued,
                 monotonic_ns=monotonic_ns,
                 clock="SITL",
                 pose=pose,
@@ -174,18 +209,18 @@ class Feed:
                 speed=self.clock.speed,
             )
             self.last = (source, pose, receipt)
-            # One causal input stream shared by the observer, both cameras and replay.
+            # Plants and all rig joints integrate the same causal history, even with no crop.
             drive = None
-            if self.crop and int(source * 60) > self.drive_slot:
+            if (self.crop or self.rig) and int(source * 60) > self.drive_slot:
                 self.drive_slot = int(source * 60)
                 motors = self.motor_sample(receipt) if self.motor_sample else {}
                 drive = dict(t=t, source_s=source, pose=pose, **motors)
                 self.rec.append("drive", **drive)
                 if self.lidar_drive is not None:
                     self.lidar_drive.append(drive)
-                if self.gpu:
+                if self.gpu and not self.rig:
                     self.drive.append(drive)
-            if self.gimbal:
+            if self.gimbal and not self.rig:
                 self.gimbal(source, pose, stamp, receipt, drive if self.gpu else None)
             self.schedule.tick(source, t, self.node.waypoint)
             observed = self.schedule.odin(self.odin.sample(source, pose, velocity, gyro))
@@ -199,6 +234,11 @@ class Feed:
             if observed is not None:
                 due = stamp + round(self.cfg["odin"]["delay_s"] * 1e9)
                 heapq.heappush(pending, (due, stamp, observed, pose))
+            if self.rig:
+                self.rig.sample(seq, source, pose, t, stamp, self.clock.speed, gyro, drive,
+                                blind=self.occluded or "hide_tags" in self.schedule.until,
+                                stopped=self.camera_stopped or "camera_stop" in self.schedule.until)
+                continue
             exposure = self.exposures.due(source)
             if exposure is None:
                 continue
@@ -271,7 +311,7 @@ class Feed:
                 self.frames.pop(row["stamp_ns"], None)
                 self.rec.append("drops", row["t"], frame=row["frame"], missed=row["missed"],
                                 reason="downcam_stale")
-                return
+                return False
         elif subscribed:
             msg = CompressedImage()
             msg.header.frame_id = "virtual_camera_optical"
@@ -284,8 +324,10 @@ class Feed:
             emitted = time.time_ns()
         row.update(arrival_ns=emitted, subscribed=subscribed, latency_s=(emitted - row["sample_ns"]) * 1e-9,
                    publish_s=time.perf_counter() - start)
-        self.archive.submit(row, data)
+        if self.archive:
+            self.archive.submit(row, data)
         self.frame_count += 1
+        return True
 
     def _camera(self):
         """Deliver actual exposures in order, except for explicit transport jitter."""
@@ -319,13 +361,17 @@ class Feed:
         self.stop.set()
         for worker in self.threads:
             worker.join()
-        if self.gpu:
-            self.encoding.shutdown()
-            self.pool.submit(self.renderer.close).result()
-        self.pool.shutdown()
+        if self.rig:
+            self.rig.close()
+        else:
+            if self.gpu:
+                self.encoding.shutdown()
+                self.pool.submit(self.renderer.close).result()
+            self.pool.shutdown()
         if self.shared:
             self.shared.close()
         self.channel.close()
-        self.archive.close()
+        if self.archive:
+            self.archive.close()
         self._receipts(finish=True)
         self.rec.update(fdm_gaps=self.gaps, odin_sent=self.delivered, frames_sent=self.frame_count)

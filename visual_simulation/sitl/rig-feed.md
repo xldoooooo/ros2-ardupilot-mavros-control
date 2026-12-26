@@ -1,0 +1,58 @@
+# 隔离 SITL 多相机采集
+
+从仓库根目录运行。先按[隔离闭环说明](../README.md#本机隔离闭环)构建本机仿真副本和 EGL，安装[巡检媒体依赖](../inspection_media/README.md)。下面使用[两廊短布局](../layouts/pair-closed.json)和 [04 实验](../experiments/inspection04.yaml)，输出到一个新目录。仅用于软件仿真。
+
+```bash
+p=.venv/bin/python
+out=$(mktemp -d visual_simulation/local/rig-XXXXXXXX)
+"$p" -m visual_simulation run --mode sitl \
+  --scene visual_simulation/layouts/pair-closed.json --experiment inspection04 \
+  --camera-rig 04 --sensors all --backend egl --output "$out"
+"$p" -m visual_simulation metrics --record "$out"
+"$p" -m visual_simulation workbench --record "$out"
+```
+
+按一次 Ctrl+C 请求本轮清理，等仿真侧处理保护和记录收尾。再次运行使用新的空目录。UE 需先准备匹配的协议 2 可执行文件和原生数据，设置 `VISUAL_SIM_UE`、`VISUAL_SIM_UE_DATA` 后选择 `--backend ue`。对照实验保持相同布局、装配、任务和种子。
+
+## 配置和数据流
+
+- 实验可写入 `camera_rig`（预设名用引号，或相对实验文件的 JSON 路径）、`sensors`（`all` 或逗号分隔的 ID）及 `video.backend`。省略装配沿用旧传感器。启动时检查[光学与挂载](../cameras/README.md)，将生效装配保存为 `camera_rig.json`。手动编辑原文件只影响下一次启动。
+- 批处理的 `matrix` 可用 `camera_rig`、`sensors` 和 `rig_retention`。内联装配路径相对计划文件。每个组合先应用覆盖，再推导实际帧率和投影模式。装配内容进入续跑摘要，未指定装配的旧批次沿用原输入摘要。
+- [下视入口](feed.py)要求一台刚性固定于机体的必需导航镜头。派发巡检须选择所有必需相机，录制下视，并至少有一台必需巡检镜头支持录像与抓拍。04 双侧任务还会验证左右通道、目标和路线。子集测试应关闭业务巡检。
+- 下视的物理标定和算法标定分别冻结。修改 `instances[].algorithm` 可模拟标定偏差。每个实例在装配内设定采样频率、畸变模式和故障。旧单路配置若和装配冲突会拒绝启动。EGL 在镜头投影后、JPEG 编码前处理读出噪声和滚动快门。UE 保留收到的 JPEG，不接受这两项二次加工。两端都按实例和曝光时刻计算传输延迟、抖动和丢帧。
+- [调度器](rig_feed.py)从 400 Hz 定位采样轴取到达曝光时刻后的首个有效 FDM 样本。60 Hz 物理输入逐条推进植株和关节。同一源样本共用一份状态，额外曝光只读取当时姿态。每台相机独立限制在途工作，包括排队、读回、编码和延迟交付。控制线程不等图像回包。
+- 巡检窗口内，登记的录像和抓拍镜头共用一次曝光。非巡检模式下，启用录像或抓拍的镜头计划采集并存原图。仅预览的镜头按订阅出图。落地停桨、控制退出和最后一轮录像结束后，等最后一个图像读者退出，再停止新增曝光。在途请求照常结算。
+- `rig_retention` 默认 `full`。磁盘压力复测可显式设为 `events`，持续保存全部下视和三路录像，其他录像镜头仅在抓拍事件保留原始 JPEG。其余帧仍做解码、尺寸及摘要校验，在 `exposures.jsonl` 标为 `retention=events`，由[媒体索引](../inspection_media/README.md)按序号和 PTS 读视频。该模式不能作为逐帧原件交付。
+
+## 订阅
+
+[可选输出](rig_outputs.py)只在本轮私有命名空间内发布，使用 ROS 域 231、仅回环网络和隔离共享内存。实时地址查 `manifest.json` 的 `rig_pipeline.cameras`。不向主机 ROS 图或现场服务转发。
+
+| 开关 | 行为 |
+| --- | --- |
+| `outputs.ros` | 按订阅发布 `/visual_simulation/<ID>/image_raw` 或 `image_rect`、同路径下的 `compressed` 和同级 `camera_info`。原图像为 BGR8，压缩图保留原 JPEG。各路同一次曝光使用同一时间戳及光学坐标系，CameraInfo 只含算法参数。数字开头、含短横线或以 `id_` 开头的 ID 用 `id_` 加 ASCII 十六进制编码 |
+| `outputs.stream` | 只读 MJPEG 路径为 `http://127.0.0.1:<动态端口>/<ID>.mjpg`。每位读者仅取最新帧，分段头含 `X-Sequence` 与 `X-Stamp-Ns` |
+| `outputs.preview` | 允许本机工作台按曝光索引查看同一原件。实时跟随时，工作台在自己启动的记录内刷新空文件 `.preview-<ID>`，5 秒过期。采集侧只检查普通空文件的更新时间。压力复测关闭侧视实时预览 |
+
+原巡线和 Tag 服务仍沿用虚拟共享下视或 `/correction_service/image_raw/compressed`。真实光心、可见性和生成标签只供离线核验。
+
+## 复核
+
+`exposures.jsonl` 按实际完成顺序写入。用 `session_id, camera_id, seq` 定位，从零计数。跨路按 `exposure_ns` 对齐。下视原片位于 `frames/`，其他原片位于 `rig_frames/<ID>/`，文件名是 `seq + 1` 的七位十进制数。保留 `timeline.jsonl` 的旧 `frames.frame` 从一计数约定，其 `source_frame` 对应曝光索引里的 `frame` 和 `truth.seq`。
+
+| 字段 | 时间轴与含义 |
+| --- | --- |
+| `source_s`、`frame` | 原生 FDM 秒和源帧序号。同步关节角见时间线 `rig` 流，机体 FLU、弧度 |
+| `exposure_ns`、`source_ns`、`sample_delta_ns` | 相对首个有效 FDM 样本的计划曝光、实际取样及其差值。绝对源时基见 `rig_capture.origin_source_ns` |
+| `sample_ns`、`stamp_ns`、`t` | 系统时钟拟合的取样时间、可注入偏移的算法时间戳、距记录开始的取样秒数 |
+| `queued_ns`、`received_ns`、`validated_ns`、`arrival_ns`、`saved_ns` | 系统纳秒的入队、取得 JPEG、解码核验、交付和原片写完。UE 的 `ue_sent_ns` 和 `ue_received_ns` 用单调时钟，不能与系统时间直接相减 |
+| `status`、`reason` | `ok` 或 `drop`。源空档、主动中断、模拟丢包、过载、过期、错路和关闭时未到期的帧有独立原因或错误详情。不回填缺失帧 |
+
+`metrics.json` 的 `rig_capture` 逐路给出期望数、解码数、交付数、未订阅数、各类损失、队列峰值、延迟和连续交付间隔分布，`worst` 定位最差时刻及姿态。全程间隔包括采集窗口之间的停顿。业务录像的共同窗口和逐帧 PTS 另查媒体索引。
+
+定向测试使用合成数据，覆盖多路阻塞与错路、停飞和媒体收尾、虚拟 Odin 套接字积压及原片一致性，无需启动飞控或 GPU。第二项在独立命名空间内用真实 ROS 2 订阅和 HTTP 客户端校验三路图片、标定及读回字节。系统拒绝创建命名空间时跳过该项。
+
+```bash
+bash tests/run.sh --tests tests/visual_simulation/test_rig_feed.py
+bash tests/run.sh --tests tests/visual_simulation/test_rig_subscribers.py
+```

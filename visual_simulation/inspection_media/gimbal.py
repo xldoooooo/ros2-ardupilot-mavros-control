@@ -181,3 +181,54 @@ class Gimbal:
             if 0 <= a < WIDTH*c and 0 <= b < HEIGHT*c:
                 targets[number] = (float(a/c), float(b/c))
         return frame, targets
+
+
+class PlateReader:
+    """Read physical number panels from the actual camera pixels, without target poses."""
+
+    def __init__(self, targets):
+        # White number panel inside each physical print, excluding the blue banner.
+        self.templates = {item["id"]: cv2.resize(cv2.cvtColor(_plate(item["id"])[84:283, 12:338],
+                                                              cv2.COLOR_BGR2GRAY), (50, 31))
+                          for item in targets}
+
+    def detect(self, jpeg):
+        """Use a half-resolution decode at checkpoints so three-digit panels stay legible."""
+        gray = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_REDUCED_GRAYSCALE_2)
+        if gray is None:
+            raise ValueError("抓拍原片不可解码")
+        return self.visible(gray, scale=2)
+
+    def visible(self, gray, scale=4):
+        """Score actual printed digits in the image, without projected target truth."""
+        if not self.templates:
+            return {}
+        _, mask = cv2.threshold(gray, 0, 255, cv2.THRESH_OTSU)
+        found = self._plates(gray, mask)
+        if not found:
+            # Specular wash can put the whole panel above Otsu's split. The
+            # LED-facing panel retained its border at levels 229..251 in JPEG.
+            found = self._plates(gray, cv2.inRange(gray, 235, 255))
+        return {number: (center * scale).tolist() for number, center in found.items()}
+
+    def _plates(self, gray, mask):
+        """Rectify convex panels and check the actual ink against the same templates."""
+        found = {}
+        dst = np.float32([[0, 0], [49, 0], [49, 30], [0, 30]])
+        for contour in cv2.findContours(mask, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)[0]:
+            if cv2.contourArea(contour) < 50 * 31 / 4:
+                continue  # Less than half of the reference's linear resolution.
+            quad = cv2.approxPolyDP(contour, cv2.arcLength(contour, True) * 0.025, True).reshape(-1, 2)
+            if len(quad) != 4 or not cv2.isContourConvex(quad):
+                continue
+            center = quad.mean(axis=0)
+            x, y = (quad - center).T
+            pixels = np.float32(quad[np.argsort(np.arctan2(y, x))])
+            patch = cv2.warpPerspective(gray, cv2.getPerspectiveTransform(pixels, dst), (50, 31))
+            scores = {n: cv2.matchTemplate(patch, ref, cv2.TM_CCOEFF_NORMED)[0, 0]
+                      for n, ref in self.templates.items()}
+            best = max(scores, key=scores.get)
+            # The ten baseline prints scored 0.65..0.90, unrelated quads at most 0.03.
+            if scores[best] > 0.5:
+                found[best] = center
+        return found

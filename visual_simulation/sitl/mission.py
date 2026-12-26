@@ -48,7 +48,9 @@ class Mission:
             if not self.cleaning and select.select([sys.stdin], [], [], 0)[0]:
                 raise StopRequested
             self.stack.check()
-            if self.node.feed.error:
+            # A failed camera aborts the task, but cannot suppress the cleanup
+            # landing or observation of the onboard LAND response.
+            if self.node.feed.error and not self.cleaning:
                 raise RuntimeError(self.node.feed.error)
             if self.telemetry and self.telemetry.error:
                 raise self.telemetry.error
@@ -219,6 +221,13 @@ class Mission:
         )
         if self.media:
             gates.update(inspection_endpoint=self.media.endpoint)
+            if "plan_preflight" in self.rec.manifest:
+                configured = sorted(self.node.tag.configured_tag_ids)
+                required = {p.calibration_tag_id for p in self.media.route.waypoints if p.is_calibration}
+                if missing := required.difference(configured):
+                    raise RuntimeError(f"本轮校准服务缺少巡检航点所需 Tag {sorted(missing)}")
+                gates.update(configured_tag_ids=configured, required_tag_ids=sorted(required),
+                             plan_hash=self.rec.manifest["scene"]["inspection_plan"]["plan_hash"])
             if self.media.plan:
                 if self.sorties and (self.node.tag.window_count or not snap.on_ground or snap.armed
                                      or self.node.tag.automatic_owner
@@ -356,7 +365,7 @@ class Mission:
         """Record each business outcome separately from the outcome of the flight."""
         from ..inspection_media.rounds import save_round
 
-        summary = self.media.finish(landed=landed, error=error)
+        summary = self.media.finish(landed=landed, error=error or self.node.feed.error)
         if self.media.plan:
             save_round(self.rec, self.inspections, summary)
         else:
@@ -425,6 +434,8 @@ class Mission:
             ticket = self.ctrl.request_waypoints(tuple(points), *profile, **search)
             if self.media:
                 self.media.bind(ticket)
+            if plan := self.rec.manifest["scene"].get("inspection_plan"):
+                search["plan_hash"] = plan["plan_hash"]
             self.rec.event("submitted", "已提交执行副本", ticket=ticket, profile=profile,
                            points=[p._asdict() for p in points], **search)
             self.finish(ticket, timeout)
@@ -471,6 +482,44 @@ class Mission:
             self.telemetry.close()
 
 
+def layout_preflight(scene, options):
+    """Check the same frozen layout and effective camera selection for Qt and SITL."""
+    if not ("layout_hash" in scene or "layout" in scene.get("world", {}) or "inspection_plan" in scene):
+        return None
+    from ..inspection_plan import SIDE_CAMERAS, preflight
+
+    rig = options.get("camera_rig")
+    if options["inspection"]:
+        from ..camera_rig import cameras
+        from ..inspection_media.handoff import check_sync
+
+        selected = cameras(rig, options["sensors"]) if rig else {}
+        for name in ("down", *SIDE_CAMERAS):
+            camera = selected.get(name)
+            if not camera or not camera["required"] or not camera["outputs"]["record"]:
+                raise ValueError(f"双侧巡检必须启用并录像 {name}")
+            if name in SIDE_CAMERAS and (camera["role"] != "inspection" or not camera["outputs"]["snapshot"]):
+                raise ValueError(f"双侧巡检必须由 {name} 抓拍")
+        check_sync(selected)
+    # A manual session may fly with the original refresh camera only. Its
+    # nominal coverage plan is still checked, without claiming either side was recorded.
+    result = preflight(scene, rig if options["inspection"] else None)
+    if not options["inspection"]:
+        result["planning_rig_hash"] = result.pop("rig_hash")
+    plan = scene["inspection_plan"]
+    if options["tag_search"] and options["search_forward_clearance_m"] > plan["search_forward_clearance_m"]:
+        raise ValueError("前向搜索声明超出布局已核实的净空，请重新核定")
+    return result
+
+
+def _check_layout(rec):
+    """Freeze the coverage denominator before creating the 02 peer."""
+    scene = rec.manifest["scene"]
+    if result := layout_preflight(scene, rec.manifest["experiment"]):
+        rec.update(plan_preflight=result)
+        write_json(rec.path / "inspection_plan.json", scene["inspection_plan"])
+
+
 def run(spec):
     """Use a separate ROS context for monitoring. Only this worker owns the namespace."""
     check_namespace()
@@ -506,6 +555,7 @@ def run(spec):
     status, error = "complete", None
     print(f"本机隔离 SITL · {rec.path}", flush=True)
     try:
+        _check_layout(rec)
         write_configs(rec)
         if station_fd is not None:
             rec.update(driver="v5", reproduce=None)
@@ -550,6 +600,10 @@ def run(spec):
                     if mission.media:
                         rec.update(flight_status=status)
                         if not mission.media.closed:
+                            # The controller is stopped. Do not generate idle video
+                            # while the media process verifies the final recording.
+                            if landed and obs.feed.rig and not mission.media.active:
+                                obs.feed.rig.finish_recording()
                             summary = mission._complete_delivery(landed, error)
                             if (summary["terminal"] != "08" or summary["error"]) and status != "cancelled":
                                 status, error = "failed", error or summary["error"] or "巡检交付失败"

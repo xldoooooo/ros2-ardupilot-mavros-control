@@ -13,7 +13,13 @@ from visual_simulation.camera import load_camera
 from visual_simulation.comparison import _fingerprint, _verdict
 from visual_simulation.experiment import load_experiment
 from visual_simulation.metrics import aligned_time, evaluate, export, series, truth_xy
-from visual_simulation.recording import ROOT, Recorder, Recording, write_json
+from visual_simulation.recording import (
+    ROOT,
+    Recorder,
+    Recording,
+    iter_streams,
+    write_json,
+)
 from visual_simulation.scene import load_scene
 
 
@@ -48,6 +54,57 @@ def test_incremental_reader_ties_incomplete_and_invalid_rows(tmp_path):
     write_json(tmp_path / "manifest.json", {"schema": 999})
     with pytest.raises(ValueError, match="版本"):
         Recording(tmp_path)
+
+
+def test_selected_streams_keep_file_order_and_skip_partial_tail(tmp_path):
+    timeline = tmp_path / "timeline.jsonl"
+    timeline.write_text('{"stream":"raw_held","t":1}\n{"stream":"raw","t":0.2}\n'
+                        '{"t":0.1, "stream": "raw"}\n{"stream":"raw","t":0.3')
+    assert list(iter_streams(tmp_path, {"raw"})) == [
+        {"stream": "raw", "t": 0.2}, {"stream": "raw", "t": 0.1}]
+    assert list(iter_streams(timeline, {"raw_held"})) == [{"stream": "raw_held", "t": 1}]
+
+
+def test_compact_sitl_metrics_preserve_exact_stamps_invalid_rows_and_all_samples(tmp_path):
+    profile = load_camera("standard")
+    rec = Recorder(tmp_path, load_scene("standard"), profile, profile, load_experiment("single"), 7, "sitl")
+    rec.event("session", "new", t=0, valid=False)
+    rec.event("leg", "first", t=0, waypoint=0)
+    for i in (0, 2, 1, 3):
+        t = i * 0.01
+        stamp = rec.started_ns + i * 10_000_000 + 1
+        xy = [t, -t, 1.25]
+        angles = [0.0, 0.0, -0.3 * t]
+        clock = {"stamp_ns": stamp, "arrival_ns": stamp + 119}
+        obs = dict(**clock, pose=xy + angles)
+        moving = dict(**obs, velocity=[1, -1, 0], gyro=[0, 0, -0.3])
+        rec.append("truth", t, **moving, source_s=t, monotonic_ns=stamp + 11)
+        rec.append("raw", t, **moving, valid=True, bias=[t, 0, 0], published_ns=stamp + 128)
+        rec.append("corrected", t, **moving)
+        rec.append("extnav", t, **obs)
+        rec.append("ekf", t, **obs)
+        rec.append("reference", t, **obs, waypoint=0, seq=i, calibration=False)
+        rec.append("control", t, **clock, position=xy, attitude=angles, monotonic_s=t, dt_s=0.01, pose_age_s=t,
+                   thrust=0.3, roll=0.2, pitch=0.1, yaw=0.4, velocity=[1, -1, 0], dob=[0, 0, 0])
+        rec.append("drive", t, pose=xy + angles)
+    rec.append("raw", 0.015, stamp_ns=rec.started_ns + 15_000_000, valid=False)
+    rec.event("leg", "second", t=0.031, waypoint=1)
+    rec.append("frames", 0.03, frame=1, stamp_ns=stamp + 1, sample_ns=stamp, render_s=0.02, latency_s=0.025)
+    rec.append("matches", 0.03, job="a", image_stamp_ns=stamp + 1, source="header", match_ms=1e-6)
+    rec.close("complete")
+    compact, full = Recording(tmp_path, metrics_only=True), Recording(tmp_path)
+    assert "drive" not in compact.streams and len(full.streams["drive"]) == 4
+    assert compact.at("truth", 0.03)["stamp_ns"] == stamp
+    assert compact.at("raw", 0.015) is None
+    summary = evaluate(compact)
+    assert summary == evaluate(full)
+    assert series(compact) == series(full)
+    export(compact, tmp_path / "analysis")
+    assert json.loads((tmp_path / "analysis/metrics.json").read_text()) == summary
+    assert summary["synchronization"]["unresolved"] == 0
+    assert summary["errors"]["raw"]["xy_m"]["samples"] == 4
+    assert summary["invariants"]["corrected"]["matched"] == 4
+    assert summary["control"]["controller_period_ms"]["p99"] == 10.0
 
 
 def test_truth_interpolation_gaps_angles_and_cross_track_toggle(tmp_path):

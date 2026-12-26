@@ -1,0 +1,491 @@
+"""Source-clock camera fan-out for the isolated SITL worker.
+
+The FDM producer only submits bounded jobs. One render owner advances the
+physical state. Each camera validates and delivers original JPEGs independently.
+"""
+
+import hashlib
+import heapq
+import json
+import math
+import queue
+import threading
+import time
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, wait
+
+import cv2
+import numpy as np
+
+from ..camera_rig import CameraRig, ExposureClock, delivery, readout
+from ..geometry import boxes_at
+from .rig_outputs import CameraTopics, MjpegStream, PreviewReaders
+
+# Preserve room for the 156 ms disk stalls measured on this host, plus modelled delay.
+BUFFER_S = .25
+# Match the existing UE loopback socket timeout; control never waits for it.
+REPLY_TIMEOUT_S = 30
+
+
+def _distribution(samples):
+    if len(samples):
+        return dict(zip(("median", "p95", "p99", "max"),
+                        np.percentile(samples, [50, 95, 99, 100]).tolist()))
+
+
+class _Channel:
+    """Bound all in-flight work for this ID, including JPEG workers and delayed deliveries."""
+
+    def __init__(self, rig, camera):
+        self.rig, self.camera = rig, camera
+        self.name = camera["camera_id"]
+        self.down = camera["role"] == "navigation"
+        self.outputs = camera["outputs"]
+        self.record = self.outputs["record"] or self.outputs["snapshot"]
+        self.topics = CameraTopics(rig.feed.node, camera) if self.outputs["ros"] else None
+        self.stream = MjpegStream(self.name) if self.outputs["stream"] else None
+        self.folder = "frames" if self.down else "rig_frames/" + self.name
+        (rig.rec.path / self.folder).mkdir(parents=True, exist_ok=True)
+        effects = camera["effects"]
+        span = BUFFER_S + effects["delay_s"] + effects["jitter_s"]
+        self.capacity = max(4, math.ceil(camera["fps"] * span))
+        self.inflight = 0
+        self.counter = threading.Lock()
+        self.jobs = queue.Queue(maxsize=self.capacity)
+        self.encoders = ThreadPoolExecutor(2, thread_name_prefix="jpeg-" + self.name)
+        self.deliverer = threading.Thread(target=self._deliver, name="deliver-" + self.name, daemon=True)
+        self.expected = self.idle = self.peak = self.decoded = self.out_of_order = 0
+        self.last = -1
+        self.dropped = Counter()
+        self.arrivals, self.latencies, self.offsets = [], [], []
+        self.worst = {}
+        self.disabled = None
+        self.deliverer.start()
+
+    def subscribed(self):
+        """Only enabled readers, a recording window or planned acquisition create demand."""
+        feed = self.rig.feed
+        return ((self.down and (not self.rig.finishing or feed.images.get_subscription_count()
+                                or feed.shared and feed.shared.readers))
+                or (self.record and not feed.cfg["inspection"])
+                or (self.rig.previews and self.name in self.rig.previews.active)
+                or (self.stream and self.stream.readers) or (self.topics and self.topics.subscribed()))
+
+    def admit(self, row, media, reason):
+        """Never block the physics owner on rendering, file IO or media handoff."""
+        with self.counter:
+            self.expected += 1
+            if self.disabled:
+                reason = "disabled_error"
+            if not reason and self.inflight >= self.capacity:
+                reason = "overload"
+            if not reason:
+                row["queued"] = self.inflight
+                self.inflight += 1
+                self.peak = max(self.peak, self.inflight)
+        if reason:
+            self.rig.drop(row, media, reason)
+            return False
+        return True
+
+    def _release(self):
+        with self.counter:
+            self.inflight -= 1
+
+    def _encode(self, batch, row, deadline):
+        """Apply readout only to EGL pixels. Validate UE bytes without transcoding."""
+        timeout = max(0., deadline - time.monotonic()) if self.rig.feed.ue else None
+        results, poses, rates, started = batch.result(timeout=timeout)
+        result = results[self.name]
+        if isinstance(result, Exception):
+            raise result
+        row["T_world_camera"] = poses[self.name].tolist()
+        if self.rig.feed.ue:
+            # A stalled lens has one deadline per exposure, not one wait per queued worker.
+            jpeg, diagnostics = result.result(timeout=max(0., deadline - time.monotonic()))
+            ready = time.time_ns()
+            encoded = ready
+        else:
+            # CPU lens transfer of raw or depth-dependent pixels can overlap the next draw.
+            image, diagnostics = result() if callable(result) else result
+            image = readout(image, self.camera, row["exposure_ns"], rates.get(self.name))
+            ready = time.time_ns()
+            ok, encoded_jpeg = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, self.camera["jpeg_quality"]])
+            if not ok:
+                raise RuntimeError("JPEG 编码失败")
+            jpeg = encoded_jpeg.tobytes()
+            encoded = time.time_ns()
+        for key, value in diagnostics.items():
+            if key in row and value != row[key]:
+                raise ValueError(f"{self.name} 回包 {key} 与请求不符")
+            row[key] = value
+        row.update(received_ns=encoded, image_s=(ready - started) * 1e-9, jpeg_s=(encoded - ready) * 1e-9,
+                   render_wait_s=(started - row["queued_ns"]) * 1e-9, render_s=(encoded - started) * 1e-9,
+                   jpeg_bytes=len(jpeg))
+        if row["lost"]:
+            return None
+        gray = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_GRAYSCALE)
+        if gray is None or gray.shape != (row["height"], row["width"]):
+            raise ValueError(f"{self.name} JPEG 不完整或尺寸错误")
+        row.update(sha256=hashlib.sha256(jpeg).hexdigest(), validated_ns=time.time_ns())
+        return jpeg
+
+    def submit(self, batch, row, media, pose):
+        future = self.encoders.submit(self._encode, batch, row, time.monotonic() + REPLY_TIMEOUT_S)
+        self.jobs.put_nowait((future, row, media, pose))
+
+    def _deliver(self):
+        """Restore sequence order after parallel readback, then apply transport jitter."""
+        pending = []
+        current = None
+        while True:
+            now = time.time_ns()
+            while pending and pending[0][0] <= now:
+                _, _, row, media, pose, jpeg = heapq.heappop(pending)
+                try:
+                    self._publish(row, media, pose, jpeg)
+                except Exception as exc:  # noqa: BLE001 - keep other channels and simulated Odin alive.
+                    self._fail(row, media, exc)
+                finally:
+                    self._release()
+            timeout = max(0, (pending[0][0] - now) * 1e-9) if pending else None
+            if current is None:
+                try:
+                    current = self.jobs.get(timeout=timeout)
+                except queue.Empty:
+                    continue
+                if current is None:
+                    break
+            future, row, media, pose = current
+            if not future.done() and not wait([future], timeout=timeout).done:
+                continue
+            try:
+                jpeg = future.result()
+            except BufferError as exc:
+                # A full transport lane can recover on receipt of a later reply.
+                self.rig.drop(row, media, "transport_overload", error=str(exc))
+                self._release()
+            except Exception as exc:  # noqa: BLE001 - propagate backend and decoder failures by camera ID.
+                self._fail(row, media, exc)
+                self._release()
+            else:
+                if jpeg is None:
+                    self.rig.drop(row, media, "model")
+                    self._release()
+                else:
+                    self.decoded += 1
+                    due = row["sample_ns"] + round(row["delay_s"] * 1e9)
+                    heapq.heappush(pending, (due, row["seq"], row, media, pose, jpeg))
+            current = None
+        for _, _, row, media, _, _ in pending:
+            self.rig.drop(row, media, "shutdown")
+            self._release()
+
+    def _fail(self, row, media, exc):
+        if self.disabled is None:
+            self.disabled = f"{self.name} 已停用，{type(exc).__name__} {exc}"
+            if self.camera["required"]:
+                self.rig.feed.error = self.disabled
+            try:
+                self.rig.rec.event("camera_error", self.disabled, camera_id=self.name, required=self.camera["required"])
+            except (OSError, ValueError) as error:
+                self.rig.fatal(media, error)
+            print(self.disabled, flush=True)
+        self.rig.drop(row, media, "camera_error", error=str(exc))
+
+    def _publish(self, row, media, pose, jpeg):
+        """Only pixels and algorithm intrinsics cross the ROS boundary, never audit labels."""
+        feed = self.rig.feed
+        now = time.time_ns()
+        row.update(arrival_ns=now, latency_s=(now - row["sample_ns"]) * 1e-9,
+                   path=f"{self.folder}/{row['seq'] + 1:07d}.jpeg")
+        if self.down:
+            # The production shared reader and legacy frame archive use 1-based numbers.
+            nav = dict(row, frame=row["seq"] + 1, source_frame=row["frame"], calibration="calibration.yaml")
+            if not feed._publish(nav, jpeg):
+                self.rig.drop(row, media, "downcam_stale")
+                return
+            row.update(arrival_ns=nav["arrival_ns"], latency_s=nav["latency_s"])
+        if self.topics:
+            row["published"] = self.topics.publish(row["stamp_ns"], jpeg)
+        if self.stream:
+            self.stream.publish(row, jpeg)
+        if (not self.down and media is not None and self.outputs["record"]
+                and feed.cfg.get("rig_retention") == "events"):
+            # Repeat stress tests only. The media writer keeps exact JPEGs at capture events.
+            row["retention"] = "events"
+        else:
+            start = time.monotonic_ns()
+            with (self.rig.rec.path / row["path"]).open("xb") as stream:
+                stream.write(jpeg)
+            row.update(saved_ns=time.time_ns(), write_s=(time.monotonic_ns() - start) * 1e-9)
+        if self.down:
+            labels = feed.blind if row["occluded"] else feed.renderer
+            started = time.monotonic_ns()
+            nav["annotations"] = labels.annotations(pose, t=row["t"])
+            nav.update(annotation_s=(time.monotonic_ns() - started) * 1e-9,
+                       write_s=row["write_s"], saved_ns=row["saved_ns"])
+            for key in ("gpu_draw", "gpu_read"):
+                if key + "_ms" in row:
+                    nav[key + "_s"] = row[key + "_ms"] * .001
+            self.rig.rec.append("frames", **nav)
+        values = {"latency_ms": row["latency_s"] * 1000, "queued": row["queued"]}
+        if self.arrivals:
+            values["interval_ms"] = (row["arrival_ns"] - self.arrivals[-1]) * 1e-6
+        for name, value in values.items():
+            if name not in self.worst or value > self.worst[name]["value"]:
+                self.worst[name] = {"value": value, "seq": row["seq"], "frame": row["frame"],
+                                    "t": row["t"], "source_s": row["source_s"], "pose": pose}
+        self.arrivals.append(row["arrival_ns"])
+        self.latencies.append(row["latency_s"] * 1000)
+        self.offsets.append(row["sample_delta_ns"] * 1e-6)
+        self.out_of_order += int(row["seq"] < self.last)
+        self.last = max(self.last, row["seq"])
+        self.rig.complete(row, media, "ok", jpeg=jpeg)
+
+    def summary(self):
+        intervals = np.diff(self.arrivals) * 1e-6
+        return {
+            "expected": self.expected, "delivered": len(self.arrivals), "decoded": self.decoded,
+            "missing": self.expected - len(self.arrivals), "unsubscribed": self.idle,
+            "drops": dict(self.dropped), "out_of_order": self.out_of_order,
+            "capacity": self.capacity, "peak": self.peak, "error": self.disabled,
+            "effective_hz": float(1000 / intervals.mean()) if intervals.size and intervals.mean() > 0 else None,
+            "interval_ms": _distribution(intervals), "latency_ms": _distribution(self.latencies),
+            "source_offset_ms": _distribution(self.offsets), "worst": self.worst,
+        }
+
+    def close(self):
+        self.encoders.shutdown()
+        if self.deliverer.is_alive():
+            self.jobs.put(None)
+        self.deliverer.join()
+        if self.stream:
+            self.stream.close()
+
+
+class RigFeed:
+    """Coordinate a single FDM clock, a thread-affine renderer and independent consumers."""
+
+    def __init__(self, feed):
+        self.feed, self.rec = feed, feed.rec
+        self.scene = self.rec.manifest["scene"]
+        self.rig = CameraRig(feed.cfg["camera_rig"], feed.cfg["sensors"])
+        self.clock = ExposureClock(self.rig.cameras)
+        self.origin_ns = None
+        self.drive = []
+        self.media = None
+        self.previews = None
+        self.finishing = False
+        self.idle_since = None
+        self.drained = threading.Condition()
+        self.pending_media = Counter()
+        self.channels = {}
+        self.lock = threading.Lock()
+        self.log = (self.rec.path / "exposures.jsonl").open("x", encoding="utf-8", buffering=1)
+        self.owner = ThreadPoolExecutor(1, thread_name_prefix="rig-render")
+        self.backend = None
+        parents = set(feed.cfg["camera_rig"].get("scene_parents", []))
+        self.parents = [b for b in self.scene["world"].get("boxes", []) if b["id"] in parents]
+        try:
+            device = self.owner.submit(self._prepare).result()
+            routes = {}
+            for name, camera in self.rig.cameras.items():
+                channel = self.channels[name] = _Channel(self, camera)
+                route = routes[name] = {"capacity": channel.capacity, "folder": channel.folder}
+                error = getattr(self.backend, "errors", {}).get(name)
+                if error:
+                    if camera["required"]:
+                        raise RuntimeError(str(error))
+                    channel.disabled = route["error"] = str(error)
+                    self.rec.event("camera_error", str(error), camera_id=name, required=False)
+                if channel.topics:
+                    route.update(topics=channel.topics.topics, optical_frame=channel.topics.frame_id)
+                if channel.stream:
+                    route["stream"] = channel.stream.url
+            previews = [name for name, ch in self.channels.items() if not ch.down and ch.outputs["preview"]]
+            if previews and feed.cfg.get("rig_retention") != "events":
+                self.previews = PreviewReaders(self.rec.path, previews)
+            pipeline = {"session_id": self.clock.session_id, "exposures": "exposures.jsonl", "cameras": routes}
+            self.rec.update(rig_pipeline=pipeline, **{feed.cfg["video"]["backend"] + "_device": device})
+        except Exception:
+            self.close()
+            raise
+
+    def _prepare(self):
+        if self.feed.ue:
+            from ..ue.multicam import Backend
+
+            self.backend = Backend(self.scene, self.rig.snapshot, self.feed.cfg["sensors"],
+                                   self.rec.path, self.clock.session_id, mega=self.feed.cfg["video"].get("ue_mega"))
+            return self.backend.prepare()
+        from ..egl import RigCamera
+
+        self.backend = RigCamera(self.scene, self.rig.cameras)
+        self.backend.warmup()  # Allocate every target before starting the source clock.
+        return self.backend.renderer
+
+    def sample(self, frame, source, pose, t, stamp, speed, gyro, drive, *, blind=False, stopped=False):
+        """Group all exposures at this FDM tick without interpolating over lost samples."""
+        if self.idle_since is not None:
+            return
+        if drive is not None:
+            self.drive.append(drive)
+        absolute = round(source * 1e9)
+        if self.origin_ns is None:
+            self.origin_ns = absolute
+        now = absolute - self.origin_ns
+        due = self.clock.due(now)
+        if not due:
+            return
+        latest = {e["camera_id"]: e["seq"] for e in due}
+        group = {}
+        with self.drained:
+            active = self.media if self.media and self.media.active and not self.media.closed else None
+            if self.finishing and active is None and not any(ch.subscribed() for ch in self.channels.values()):
+                self.idle_since = t
+                self.drive.clear()
+                self.rec.event("rig_idle", "本轮已停飞，最后一个相机读者已退出", t=t, source_s=source)
+                return
+            for row in due:
+                name = row["camera_id"]
+                channel = self.channels[name]
+                media = active if channel.record else None
+                if media is None and not channel.subscribed():
+                    channel.idle += 1
+                    continue
+                c = channel.camera
+                delay, lost = delivery(c, row["exposure_ns"])
+                row.update(frame=frame, source_s=source, source_ns=now, sample_delta_ns=now - row["exposure_ns"],
+                           t=t, speed=speed, sample_ns=stamp, clock="system", encoding="jpeg",
+                           session_id=self.clock.session_id, rig_hash=self.rig.rig_hash,
+                           width=c["width"], height=c["height"], fps=c["fps"], missed=0, lost=lost,
+                           rectified=c["output_mode"] == "rectified", occluded=blind,
+                           delay_s=delay * 1e-9, queued_ns=time.time_ns(),
+                           stamp_ns=stamp + round(self.feed.cfg["video"]["clock_offset_s"] * 1e9))
+                if media is not None:
+                    try:
+                        media.expect(row)
+                    except Exception as exc:  # noqa: BLE001 - never stop Odin on a media fault.
+                        self.fatal(media, exc)
+                        media = None
+                    else:
+                        self.pending_media[name] += 1
+                reason = None
+                if row["seq"] != latest[name]:
+                    reason = "source_gap"
+                elif stopped and channel.down:
+                    reason = "camera_stopped"
+                if channel.admit(row, media, reason):
+                    group[name] = (channel, row, media)
+        if group:
+            batch = self.owner.submit(self._render, frame, pose, t, self.drive, group, gyro, blind)
+            self.drive = []
+            for channel, row, media in group.values():
+                channel.submit(batch, row, media, pose)
+
+    def _render(self, frame, pose, t, drive, group, gyro, blind):
+        """Integrate the same history once and give each lens its own final optical pose."""
+        started = time.time_ns()
+        parents = {}
+        for box in boxes_at(self.parents, t):
+            transform = np.eye(4)
+            transform[:3, 3] = box["center"]
+            parents[box["id"]] = transform
+        source = next(iter(group.values()))[1]["source_s"]
+        all_poses = self.rig.exposed_poses(pose, source, drive, parents=parents, allow_missing=True)
+        self.rec.append("rig", t, frame=frame, source_s=source, gimbals=self.rig.gimbals)
+        poses = {name: all_poses[name] for name in group if name in all_poses}
+        # Even a batch with only missing mounts must consume its physical input once.
+        if self.feed.ue:
+            captures = [{"camera_id": name, "seq": row["seq"], "exposure_ns": row["exposure_ns"],
+                         "T_world_camera": poses[name].tolist()} for name, (_, row, _) in group.items()
+                        if name in poses]
+            results = self.backend.submit(frame, pose, t, drive, captures, gyro, gimbals=self.rig.gimbals)
+        else:
+            results = self.backend.capture(pose, t, drive, poses, hide=blind, defer_lens=True)
+        for name in group.keys() - poses.keys():
+            results[name] = ValueError(self.rig.unavailable[name])
+        return results, poses, self.rig.rates, started
+
+    def drop(self, row, media, reason, **details):
+        """Separate source loss, injected failures and measured pipeline backpressure."""
+        channel = self.channels[row["camera_id"]]
+        with channel.counter:
+            channel.dropped[reason] += 1
+        if channel.down and reason != "downcam_stale":
+            try:
+                self.rec.append("drops", row["t"], frame=row["seq"] + 1, missed=0, reason=reason,
+                                seq=row["seq"], exposure_ns=row["exposure_ns"], camera_id=channel.name)
+            except (OSError, ValueError) as exc:
+                self.fatal(media, exc)
+        self.complete(row, media, "drop", reason=reason, **details)
+
+    def fatal(self, media, exc):
+        """Make an unavailable audit trail or failed handoff visible to both finalizers."""
+        message = f"相机记录或交付失败 {type(exc).__name__} {exc}"
+        if not self.feed.error:
+            print(message, flush=True)
+            self.feed.error = message
+        if media is not None:
+            media.error = message
+
+    def complete(self, row, media, status, *, jpeg=None, **details):
+        """Keep each index row atomic and wait only at the media settlement boundary."""
+        try:
+            line = json.dumps(dict(row, status=status, **details), separators=(",", ":"), allow_nan=False)
+            with self.lock:
+                self.log.write(line + "\n")
+            if media is not None:
+                if status == "ok":
+                    media.offer(row, jpeg)
+                else:
+                    media.drop(row, details["reason"])
+        except Exception as exc:  # noqa: BLE001 - never retry a possibly committed offer or settle twice.
+            self.fatal(media, exc)
+        finally:
+            if media is not None:
+                with self.drained:
+                    name = row["camera_id"]
+                    self.pending_media[name] -= 1
+                    if not self.pending_media[name]:
+                        del self.pending_media[name]
+                    if not self.pending_media:
+                        self.drained.notify_all()
+
+    def drain_media(self):
+        """Detach a finished round, then wait for its already-registered exposures."""
+        with self.drained:
+            media = self.media
+            self.media = None
+            while self.pending_media:
+                self.drained.wait(timeout=1.)
+                for name in list(self.pending_media):
+                    if not self.channels[name].deliverer.is_alive():
+                        missing = self.pending_media.pop(name)
+                        self.fatal(media, RuntimeError(f"{name} 交付线程已退出，缺失 {missing} 帧"))
+
+    def finish_recording(self):
+        """Release planned acquisition only after the final, confirmed landing and video stop."""
+        with self.drained:
+            self.finishing = True
+
+    def close(self):
+        """Drain camera workers and release the renderer on the owning thread."""
+        try:
+            if self.previews:
+                self.previews.close()
+            for channel in self.channels.values():
+                channel.close()
+            if self.backend is not None:
+                self.owner.submit(self.backend.close).result()
+        finally:
+            self.owner.shutdown()
+            self.log.close()
+            disabled = [c["camera_id"] for c in self.feed.cfg["camera_rig"]["resolved"]
+                        if c["camera_id"] not in self.channels]
+            self.rec.update(rig_capture={
+                "origin_source_ns": self.origin_ns, "disabled": disabled,
+                "idle_since": self.idle_since,
+                "cameras": {name: ch.summary() for name, ch in self.channels.items()},
+            })

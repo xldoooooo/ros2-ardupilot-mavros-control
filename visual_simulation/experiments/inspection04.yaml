@@ -1,0 +1,11 @@
+# Dual-sided visual inspection in an isolated SITL, with one frozen camera assembly.
+# Use --backend ue only with the matching native data and protocol 2 executable.
+strategy: line
+shared_camera: true
+correction: multi
+tag_search: true
+search_forward_clearance_m: 0.6
+inspection: true
+camera_rig: "04"
+sensors: all
+video: {backend: egl}

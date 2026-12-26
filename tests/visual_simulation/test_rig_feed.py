@@ -1,0 +1,505 @@
+"""Exercise isolated camera scheduling and consumers using synthetic pixels, without a GPU or FCU."""
+
+import hashlib
+import json
+import os
+import socket
+import threading
+from collections import defaultdict
+from concurrent.futures import Future
+from contextlib import contextmanager
+from types import SimpleNamespace
+
+import cv2
+import numpy as np
+import pytest
+
+from visual_simulation.__main__ import _expand, _resolve
+from visual_simulation.camera import load_camera, scene_camera
+from visual_simulation.camera_rig import editable_rig, load_rig
+from visual_simulation.experiment import load_experiment, navigation_lenses
+from visual_simulation.recording import Recorder, Recording, write_json
+from visual_simulation.scene import load_scene
+from visual_simulation.sitl.feed import Feed
+from visual_simulation.sitl.odometry import MAX_PENDING, MEASUREMENT, RECEIPT, Publisher
+from visual_simulation.sitl.rig_feed import RigFeed
+from visual_simulation.sitl.rig_outputs import CameraTopics, MjpegStream, PreviewReaders
+from visual_simulation.sitl.tap import HEADER
+
+
+def _rig(name="04"):
+    rig = editable_rig(name)
+    for c in rig["instances"]:
+        c["output_size"] = [160, 96]
+    return rig
+
+
+def _config(rig, backend="egl", **kwargs):
+    return load_experiment({"camera_rig": rig, "video": {"backend": backend}, "inspection": True,
+                            "correction": "multi", **kwargs})
+
+
+def test_snapshot_and_relative_batch_inputs(tmp_path):
+    rig = _rig()
+    down = rig["instances"][0]
+    k = np.array(rig["profiles"][0]["K"])
+    k[0, 0] *= 1.1
+    down.update(algorithm={"K": k.tolist()}, fps=60)
+    write_json(tmp_path / "rig.json", rig)
+    spec = {"camera_rig": "rig.json", "video": {"backend": "ue"}}
+    write_json(tmp_path / "experiment.json", spec)
+    cfg = load_experiment(tmp_path / "experiment.json")
+    values, _, fingerprint = _resolve(tmp_path / "batch.yaml", {"experiment": spec, "scene": "factory"})
+    assert cfg == values["experiment"] == load_experiment(cfg)
+    assert cfg["video"]["fps"] == 60 and cfg["video"]["residual_px"] == 0
+    source, algorithm = navigation_lenses(cfg)
+    assert source["D"][0] != 0 and algorithm["D"] == [0.] * 5
+    assert algorithm["K"][0][0] == pytest.approx(source["K"][0][0] * 1.1)
+    rec = Recorder(tmp_path / "record", load_scene("factory"), {}, {}, cfg, 42, "sitl")
+    rec.close("complete")
+    assert load_experiment(rec.path / "experiment.yaml") == cfg
+    assert rec.manifest["rig_hash"] == load_rig(rec.path / "camera_rig.json")["rig_hash"]
+    assert rec.manifest["calibration"] == algorithm
+    down.update(output_mode="raw")
+    write_json(tmp_path / "rig.json", rig)
+    assert fingerprint != _resolve(tmp_path / "batch.yaml", {"experiment": spec, "scene": "factory"})[-1]
+    assert not load_experiment(tmp_path / "experiment.json")["video"]["rectify"]
+
+
+def test_batch_matrix_refreezes_rig_without_changing_legacy_inputs(tmp_path):
+    rig = _rig()
+    rig["instances"][0].update(fps=60, output_mode="raw")
+    write_json(tmp_path / "mixed.json", rig)
+    plan = {"matrix": {"camera_rig": ["04", "mixed.json"]},
+            "cases": [{"name": "flight", "scene": "factory", "experiment": "inspection04"}]}
+    path = tmp_path / "plan.yaml"
+    base, mixed = [_resolve(path, case) for case in _expand(plan)]
+    assert base[-1] != mixed[-1]
+    assert base[0]["experiment"]["video"]["fps"] == 30
+    video = mixed[0]["experiment"]["video"]
+    assert video["fps"] == 60 and not video["rectify"]
+    _, scene, digest = _resolve(path, {"scene": "standard"})
+    legacy = load_experiment()
+    for key in ("camera_rig", "sensors", "rig_retention"):
+        del legacy[key]
+    original = [load_scene(scene), legacy, scene_camera(scene, "refresh"), load_camera("refresh")]
+    assert digest == hashlib.sha256(json.dumps(original, sort_keys=True).encode()).hexdigest()
+
+
+def test_legacy_conflicts_and_missing_consumers():
+    with pytest.raises(ValueError, match="navigation"):
+        _config("04", sensors="gimbal_left")
+    with pytest.raises(ValueError, match="inspection"):
+        _config("04", sensors="down")
+    with pytest.raises(ValueError, match="gimbal_right"):
+        _config("04", sensors="down,gimbal_left")
+    # Explicit subsets are still valid in a diagnostic, non-business run.
+    assert _config("04", sensors="down", inspection=False)["sensors"] == "down"
+    for mount in ("gimbal", "tripod"):
+        rig = _rig("04-fixed")
+        rig["instances"][0]["mount_id"] = mount
+        with pytest.raises(ValueError, match="静态机体外参"):
+            _config(rig)
+    rig = _rig()
+    rig["instances"][0]["outputs"]["record"] = False
+    with pytest.raises(ValueError, match="同步录像"):
+        _config(rig)
+    with pytest.raises(ValueError, match="camera_rig"):
+        load_experiment({"sensors": "down"})
+    with pytest.raises(ValueError, match="rig_retention"):
+        _config("04", inspection=False, rig_retention="events")
+    with pytest.raises(ValueError, match="rig_retention"):
+        load_experiment({"rig_retention": "events"})
+    with pytest.raises(ValueError, match="backend"):
+        load_experiment({"camera_rig": "04"})
+    with pytest.raises(ValueError, match="冲突"):
+        load_experiment({"camera_rig": "04", "video": {"backend": "egl", "fps": 10}})
+    rig = _rig()
+    rig["instances"][1]["effects"] = {"noise_std": 1}
+    with pytest.raises(ValueError, match="JPEG"):
+        _config(rig, "ue")
+    with pytest.raises(RuntimeError, match="隔离"):
+        MjpegStream("down")
+    with pytest.raises(RuntimeError, match="隔离"):
+        CameraTopics(None, {})
+
+
+class _Media:
+    active = True
+    closed = False
+
+    def __init__(self, root):
+        self.root = root
+        self.expected, self.received, self.dropped = [], [], []
+        self.nav = threading.Event()
+
+    def expect(self, row):
+        self.expected.append((row["camera_id"], row["seq"]))
+
+    def offer(self, row, jpeg):
+        if row.get("retention") != "events":
+            assert jpeg == (self.root / row["path"]).read_bytes()
+        assert hashlib.sha256(jpeg).hexdigest() == row["sha256"]
+        self.received.append((row["camera_id"], row["seq"]))
+        if row["camera_id"] == "down":
+            self.nav.set()
+
+    def drop(self, row, reason):
+        self.dropped.append((row["camera_id"], row["seq"], reason))
+
+
+class _Egl:
+    renderer = "synthetic"
+
+    def __init__(self):
+        self.calls = []
+        self.released = False
+
+    def warmup(self):
+        pass
+
+    def capture(self, pose, t, drive, poses, *, hide, defer_lens):
+        self.calls.append((drive, poses))
+        pixels = {name: (np.full((96, 160, 3), (i + 1) * 50, "u1"), {})
+                  for i, name in enumerate(poses)}
+        if "gimbal_right" in pixels:
+            assert defer_lens
+            image = pixels["gimbal_right"]
+            pixels["gimbal_right"] = lambda: image
+        return pixels
+
+    def close(self):
+        self.released = True
+
+
+@contextmanager
+def _feed(monkeypatch, tmp_path, cfg, backend):
+    def prepare(rig):
+        rig.backend = backend
+        return "synthetic"
+
+    def create_publisher(kind, topic, qos):
+        return SimpleNamespace(get_subscription_count=lambda: 1, publish=messages[topic].append)
+
+    monkeypatch.setattr(RigFeed, "_prepare", prepare)
+    # Publishers are in-memory lists here. The integration test uses a real private graph.
+    monkeypatch.setattr("visual_simulation.sitl.isolation.check_namespace", lambda: None)
+    messages = defaultdict(list)
+    rec = Recorder(tmp_path, load_scene("factory"), {}, {}, cfg, 42, "sitl")
+    feed = Feed(SimpleNamespace(create_publisher=create_publisher, waypoint=0), rec)
+    feed.archive = None
+    media = feed.rig.media = _Media(tmp_path)
+    try:
+        yield feed, media, messages
+    finally:
+        feed.rig.close()
+        rec.close("failed" if feed.error else "complete")
+        assert backend.released
+
+
+def _sample(feed, slot, *, stopped=False):
+    t = slot / 60
+    # Fit a causal, already-due sample time, without sleeping or touching a live clock bridge.
+    stamp = feed.rec.started_ns - 2_000_000_000 + round(t * 1e9)
+    pose = [0, 0, 1, 0, 0, 0]
+    drive = {"slot": slot, "source_s": t, "pose": pose}
+    feed.rig.sample(slot, t, pose, t, stamp, 1, [0, 0, 0], drive, stopped=stopped)
+
+
+def test_one_physics_snapshot_and_one_jpeg_per_source_tick(monkeypatch, tmp_path):
+    backend = _Egl()
+    rig = _rig()
+    rig["instances"][0]["fps"] = 60
+    with _feed(monkeypatch, tmp_path, _config(rig), backend) as (feed, media, messages):
+        for i in range(5):
+            _sample(feed, i)
+        feed.rig.drain_media()
+        assert not feed.error
+        assert len(media.received) == len(media.expected) == 11
+        assert sorted(media.received) == sorted(media.expected)
+        assert len(backend.calls) == 5
+        assert [[d["slot"] for d in drive] for drive, _ in backend.calls] == [[i] for i in range(5)]
+        poses = backend.calls[0][1]
+        assert poses["gimbal_left"][1, 2] == 1 and poses["gimbal_right"][1, 2] == -1
+    rows = [json.loads(line) for line in (tmp_path / "exposures.jsonl").read_text().splitlines()]
+    assert len({row["path"] for row in rows}) == 11
+    assert len({row["sha256"] for row in rows if row["frame"] == 0}) == 3
+    frames = Recording(tmp_path).streams["frames"]
+    assert [x["frame"] for x in frames] == [1, 2, 3, 4, 5]
+    assert [x["seq"] for x in frames] == [0, 1, 2, 3, 4]
+    raw = messages["/correction_service/image_raw/compressed"]
+    extra = messages["/visual_simulation/down/image_rect/compressed"]
+    infos = messages["/visual_simulation/down/camera_info"]
+    assert len(raw) == len(extra) == len(infos) == 5
+    assert bytes(raw[0].data) == bytes(extra[0].data) == (tmp_path / frames[0]["path"]).read_bytes()
+    assert infos[0].header == extra[0].header
+    assert list(infos[0].d) == [0.] * 5
+    assert infos[0].width == 160 and infos[0].height == 96
+    assert list(infos[0].k) == np.ravel(feed.rec.manifest["calibration"]["K"]).tolist()
+
+
+def test_gate_and_drops_do_not_backfill(monkeypatch, tmp_path):
+    rig = _rig()
+    rig["instances"][1]["effects"] = {"drop": 1}
+    backend = _Egl()
+    with _feed(monkeypatch, tmp_path, _config(rig), backend) as (feed, media, _):
+        media.active = False
+        _sample(feed, 0)
+        media.active = True
+        _sample(feed, 2, stopped=True)
+        _sample(feed, 6)
+        feed.rig.drain_media()
+        assert not feed.error
+        assert ("down", 1, "camera_stopped") in media.dropped
+        assert ("gimbal_left", 3, "model") in media.dropped
+        assert ("gimbal_right", 2, "source_gap") in media.dropped
+        assert media.received.count(("gimbal_right", 3)) == 1
+        assert len(media.expected) == len(media.dropped) + len(media.received)
+        assert backend.calls[0][1].keys() == {"down"}
+    stats = feed.rec.manifest["rig_capture"]["cameras"]
+    assert stats["gimbal_left"]["unsubscribed"] == 1
+    assert stats["gimbal_left"]["drops"] == {"model": 2, "source_gap": 1}
+    assert stats["down"]["delivered"] == 2
+
+
+def test_repeat_mode_hands_side_jpegs_to_media_without_saving_twice(monkeypatch, tmp_path):
+    rig = _rig("04-fixed")
+    rig["instances"][-1]["outputs"].update(record=False, snapshot=True)
+    with _feed(monkeypatch, tmp_path, _config(rig, rig_retention="events"), _Egl()) as (feed, media, _):
+        _sample(feed, 0)
+        feed.rig.drain_media()
+        assert not feed.error and len(media.received) == 4
+    for line in (tmp_path / "exposures.jsonl").read_text().splitlines():
+        row = json.loads(line)
+        path = tmp_path / row["path"]
+        if row["camera_id"].startswith("gimbal_"):
+            assert row["retention"] == "events" and "saved_ns" not in row
+            assert not path.exists() and path.name == "0000001.jpeg"
+        else:
+            assert path.exists() and "saved_ns" in row
+
+
+def test_preview_only_camera_responds_to_live_local_request(monkeypatch, tmp_path):
+    flag = tmp_path / ".preview-gimbal_left"
+    flag.touch()
+    assert PreviewReaders.requested(flag)
+    os.utime(flag, (1, 1))
+    assert not PreviewReaders.requested(flag)
+    flag.write_text("payload")
+    assert not PreviewReaders.requested(flag)
+    link = tmp_path / ".preview-gimbal_right"
+    link.symlink_to(flag)
+    flag.write_bytes(b"")
+    assert not PreviewReaders.requested(link)
+    rig = _rig()
+    rig["instances"][1]["outputs"].update(record=False, snapshot=False)
+    backend = _Egl()
+    with _feed(monkeypatch, tmp_path / "run", _config(rig, inspection=False), backend) as (feed, media, _):
+        media.active = False
+        # Freeze the poller for deterministic exposure-boundary checks.
+        feed.rig.previews.close()
+        feed.rig.previews.active = {"gimbal_left"}
+        _sample(feed, 0)
+        feed.rig.previews.active = set()
+        _sample(feed, 2)
+    assert "gimbal_left" in backend.calls[0][1]
+    assert "gimbal_left" not in backend.calls[1][1]
+
+
+class _Async(_Egl):
+    def __init__(self, block="gate"):
+        super().__init__()
+        self.block = block
+        self.blocked = Future()
+        self.image = cv2.imencode(".jpg", np.full((96, 160, 3), 127, "u1"))[1].tobytes()
+
+    def submit(self, frame, pose, t, drive, captures, gyro, *, gimbals):
+        assert set(gimbals) == {"gimbal", "gimbal2"}
+        results = {}
+        for item in captures:
+            ready = Future()
+            ready.set_result((self.image, {}))
+            name = item["camera_id"]
+            results[name] = self.blocked if name == self.block and item["seq"] == 0 else ready
+        return results
+
+
+def test_bad_optional_reply_is_isolated_while_down_advances(monkeypatch, tmp_path):
+    """A corrupt optional camera cannot stall the other reply queues or the producer."""
+    backend = _Async()
+    with _feed(monkeypatch, tmp_path, _config(_rig("04-fixed"), "ue"), backend) as (feed, media, _):
+        try:
+            capacity = feed.rig.channels["gate"].capacity
+            for i in range(capacity + 2):
+                media.nav.clear()
+                _sample(feed, 2 * i)
+                assert media.nav.wait(5) and not backend.blocked.done()
+            assert ("gate", capacity, "overload") in media.dropped
+            assert ("down", capacity + 1) in media.received
+        finally:
+            backend.blocked.set_result((b"not a jpeg", {}))
+        feed.rig.drain_media()
+        assert not feed.error and ("gate", 0, "camera_error") in media.dropped
+        assert ("down", 1) in media.received and ("gimbal_right", 1) in media.received
+        assert (tmp_path / "frames/0000001.jpeg").read_bytes() == backend.image
+
+
+def test_full_transport_lane_reports_loss_then_resumes(monkeypatch, tmp_path):
+    backend = _Async()
+    backend.blocked.set_exception(BufferError("in-flight queue full"))
+    with _feed(monkeypatch, tmp_path, _config(_rig("04-fixed"), "ue"), backend) as (feed, media, _):
+        _sample(feed, 0)
+        _sample(feed, 2)
+        feed.rig.drain_media()
+        assert not feed.error and not feed.rig.channels["gate"].disabled
+        assert media.dropped == [("gate", 0, "transport_overload")]
+        assert ("gate", 1) in media.received
+
+
+def test_missing_optional_mount_keeps_other_cameras(monkeypatch, tmp_path):
+    rig = _rig("04-fixed")
+    rig["scene_parents"] = ["moving_target"]
+    rig["mounts"][-1]["parent_id"] = "moving_target"
+    with _feed(monkeypatch, tmp_path, _config(rig), _Egl()) as (feed, media, _):
+        _sample(feed, 0)
+        feed.rig.drain_media()
+        assert not feed.error and len(media.received) == 3
+        assert "moving_target" in feed.rig.channels["gate"].disabled
+        assert media.dropped == [("gate", 0, "camera_error")]
+
+
+def test_missing_only_due_camera_does_not_erase_drive(monkeypatch, tmp_path):
+    rig = _rig("04-fixed")
+    rig["scene_parents"] = ["moving_target"]
+    rig["mounts"][-1]["parent_id"] = "moving_target"
+    cfg = _config(rig, sensors="down,gate", inspection=False)
+    backend = _Egl()
+    with _feed(monkeypatch, tmp_path, cfg, backend) as (feed, _, _):
+        _sample(feed, 0, stopped=True)
+        _sample(feed, 2)
+        feed.rig.drain_media()
+        assert not feed.error
+    assert [steps[0]["slot"] for steps, _ in backend.calls] == [0, 2]
+    assert [set(poses) for _, poses in backend.calls] == [set(), {"down"}]
+
+
+def test_rolling_readout_uses_intermediate_physics_ticks(monkeypatch, tmp_path):
+    rig = _rig()
+    rig["instances"][0]["effects"] = {"rolling_shutter_s": .001}
+    rates = {}
+
+    def observe(image, camera, exposure_ns, angular_velocity):
+        if camera["camera_id"] == "down":
+            rates[exposure_ns] = np.linalg.norm(angular_velocity)
+        return image
+
+    monkeypatch.setattr("visual_simulation.sitl.rig_feed.readout", observe)
+    with _feed(monkeypatch, tmp_path, _config(rig), _Egl()) as (feed, _, _):
+        for tick, yaw in enumerate((0., .1, 0.)):
+            pose, source = [0., 0., 1., 0., 0., yaw], tick / 60
+            drive = {"pose": pose, "source_s": source}
+            stamp = feed.rec.started_ns - 1_000_000_000 + round(source * 1e9)
+            feed.rig.sample(tick, source, pose, source, stamp, 1, [0., 0., 0.], drive)
+        feed.rig.drain_media()
+        assert not feed.error
+    # Same pose at the two exposures. The intervening turn must affect row readout.
+    assert rates[0] == 0. and rates[33_333_333] == pytest.approx(6.)
+
+
+def test_native_clock_keeps_odin_while_required_reply_blocks_and_fails(monkeypatch, tmp_path):
+    """Exercise the actual feed loop and clock fit with local FDM datagrams only."""
+    backend = _Async("down")
+    with _feed(monkeypatch, tmp_path, _config(_rig(), "ue"), backend) as (feed, media, _):
+        sequence = iter(range(301))
+        odom, polls = [], []
+
+        def receive(size):
+            seq = next(sequence, None)
+            if seq is None:
+                feed.stop.set()
+                raise TimeoutError
+            t = seq / 1200
+            stamp = feed.rec.started_ns - 1_000_000_000 + round(t * 1e9)
+            packet = {"timestamp": t, "position": [0, 0, -1], "velocity": [0, 0, 0],
+                      "quaternion": [1, 0, 0, 0], "imu": {"gyro": [0, 0, 0]}}
+            return HEADER.pack(stamp, stamp, seq) + json.dumps(packet).encode()
+
+        def receipts(**kwargs):
+            polls.append(len(odom))
+            return []
+
+        feed.odom = SimpleNamespace(submit=lambda *args: odom.append(args), receipts=receipts)
+        feed.channel = SimpleNamespace(recv=receive, setsockopt=lambda *args: None)
+        try:
+            feed._physics()
+            assert len(odom) == 41 and not backend.blocked.done()
+            assert polls == list(range(42))  # One per sample and a final idle drain.
+            assert not feed.error and feed.gaps == 0
+        finally:
+            backend.blocked.set_result((backend.image, {"camera_id": "wrong_route"}))
+        feed.rig.drain_media()
+        assert "camera_id" in feed.error
+        assert ("down", 0, "camera_error") in media.dropped
+        assert ("gimbal_left", 3) in media.received and ("gimbal_right", 3) in media.received
+        assert not (tmp_path / "frames/0000001.jpeg").exists()
+    truth = Recording(tmp_path).streams["truth"]
+    assert len(truth) == len(odom)
+    assert all(sample["dequeued_ns"] >= sample["arrival_ns"] for sample in truth)
+
+
+def test_index_failure_cannot_settle_twice_or_report_success(monkeypatch, tmp_path):
+    with _feed(monkeypatch, tmp_path, _config(_rig()), _Egl()) as (feed, media, _):
+        feed.rig.log.close()
+        _sample(feed, 0)
+        feed.rig.drain_media()
+        assert feed.error and media.error and not media.received
+        assert not feed.rig.pending_media
+        assert all(channel.deliverer.is_alive() for channel in feed.rig.channels.values())
+
+
+def test_last_landing_waits_for_camera_users_then_stops_recording(monkeypatch, tmp_path):
+    backend = _Egl()
+    with _feed(monkeypatch, tmp_path, _config(_rig()), backend) as (feed, media, _):
+        feed.images.get_subscription_count = lambda: 0
+        for publisher in feed.rig.channels["down"].topics.publishers.values():
+            publisher.get_subscription_count = lambda: 0
+        _sample(feed, 0)
+        feed.rig.finish_recording()
+        _sample(feed, 2)  # Still registered for video.
+        media.active = False
+        feed.shared = SimpleNamespace(readers=1, offer=lambda row, data: True)
+        _sample(feed, 4)  # Shared reader still needs the downcam.
+        feed.rig.drain_media()
+        feed.shared.readers = 0
+        _sample(feed, 6)
+        _sample(feed, 8)
+        assert feed.rig.idle_since == .1 and not feed.rig.drive
+        assert len(media.received) == 6
+    assert len(backend.calls) == 3
+
+
+def test_private_odin_socket_buffers_a_discovery_stall_but_keeps_hard_cap():
+    """Reproduce the 333 ms ROS discovery pause without any actual DDS participant."""
+    peer = None
+
+    def spawn(name, argv, *, pass_fds):
+        nonlocal peer
+        peer = socket.fromfd(pass_fds[0], socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        peer.send(b"ready")
+
+    publisher = Publisher(SimpleNamespace(spawn=spawn))
+    observation = ({"pose": [0] * 6, "velocity": [0] * 3, "gyro": [0] * 3}, {})
+    with peer, publisher.channel:
+        # No peer read for ceil(0.333 * 400) samples. The old socket stalled at 70.
+        for i in range(134):
+            publisher.submit(i, observation, [])
+        for i in range(MAX_PENDING):
+            if i >= 134:
+                publisher.submit(i, observation, [])
+            assert MEASUREMENT.unpack(peer.recv(MEASUREMENT.size))[0] == i
+        with pytest.raises(RuntimeError, match="积压"):
+            publisher.submit(MAX_PENDING, observation, [])
+        for i in range(MAX_PENDING):
+            peer.send(RECEIPT.pack(i, i + 1, i + 2))
+            assert next(publisher.receipts(finish=True))[0] == i
+        assert not publisher.pending

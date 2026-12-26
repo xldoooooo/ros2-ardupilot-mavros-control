@@ -141,7 +141,7 @@ def check_data(site, layout_hash, world=None):
 
 
 @contextmanager
-def session(site, layout_hash, rig, sensors, output, session_id, *, port=None, observer=False, mega=False, world=None):
+def session(site, layout_hash, rig, sensors, output, session_id, *, port=None, observer=False, mega=None, world=None):
     """Open one verified capture channel shared by all enabled camera instances."""
     from .sensor import viewer
 
@@ -173,9 +173,10 @@ def session(site, layout_hash, rig, sensors, output, session_id, *, port=None, o
 class Backend:
     """SITL capture worker. The socket receiver completes each camera's own future."""
 
-    def __init__(self, scene, rig, sensors, output, session_id):
+    def __init__(self, scene, rig, sensors, output, session_id, *, mega=None):
         self.scene, self.rig, self.sensors = scene, load_rig(rig), sensors
         self.output, self.session_id = Path(output).resolve(), session_id
+        self.mega = mega
         self.stack = ExitStack()
 
     def prepare(self):
@@ -197,7 +198,7 @@ class Backend:
             self.layout = legacy_layout(site)
         self.motion = Exposure(self.scene).motion
         self.mux = self.stack.enter_context(session(site, self.layout, self.rig, self.sensors, self.output,
-                                                    self.session_id, world=world))
+                                                    self.session_id, mega=self.mega, world=world))
         return "UE Vulkan V2"
 
     def submit(self, frame, pose, t, drive, captures, gyro, *, gimbals=None):

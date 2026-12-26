@@ -14,6 +14,7 @@ from ground_station_core.upstream.mapping import parse_command
 from ..recording import sha256
 from .gimbal import FPS, HEIGHT, WIDTH
 from .rounds import REJECTED, aggregate
+from .storage import _verify_rejected_photo, _verify_rejected_video
 
 
 class MissedTarget(ValueError):
@@ -113,8 +114,12 @@ def _flight(record, frames, summary):
             if item["stream"] == "truth":
                 sample = exposures.pop(item["stamp_ns"], None)
                 if sample:
-                    _require(all(sample[k] == item[k] for k in ("source_s", "arrival_ns", "pose")),
-                             f"曝光与动力学真值不符 {sample['frame']}")
+                    if summary.get("rig_hash"):
+                        matched = sample["frame"] == item["seq"] and sample["source_s"] == item["source_s"]
+                        sample["pose"] = item["pose"]
+                    else:
+                        matched = all(sample[k] == item[k] for k in ("source_s", "arrival_ns", "pose"))
+                    _require(matched, f"曝光与动力学真值不符 {sample['frame']}")
     _require(not exposures, "缺少云台曝光时刻的真值")
     return events, {key: last_status.get(key) for key in ("t", "armed", "on_ground", "mode", "autopilot")}
 
@@ -129,23 +134,6 @@ def _quantiles(values):
     return dict(zip(("median", "p95", "max"), np.percentile(values, [50, 95, 100]).round(3), strict=True))
 
 
-def _verify_rejected_video(root, summary):
-    """Prove that the transfer was incomplete and that decoding really fails."""
-    original, fragment = root / "processing.mp4", root / "received.mp4"
-    with original.open("rb") as stream:
-        _require(0 < fragment.stat().st_size < original.stat().st_size
-                 and fragment.stat().st_size == 32 and fragment.read_bytes() == stream.read(32)
-                 and sha256(original) == summary["timings"]["original_sha256"]
-                 and "接收残片不可解码" in summary["error"] and summary["rejected_transfer_only"],
-                 "录像残片、原片摘要或拒绝原因不符")
-    try:
-        with av.open(str(fragment)) as stream:
-            next(stream.decode(video=0), None)
-    except av.error.InvalidDataError:
-        return original
-    raise ValueError("未复现录像接收残片解码失败")
-
-
 def _verify_round(record, manifest, root, summary, expected, require_search):
     """Rejoin capture callbacks, exposures, media records and on-wire payloads by identity."""
     _require(summary["terminal"] == expected and summary == json.loads((root / "summary.json").read_text()),
@@ -154,19 +142,25 @@ def _verify_round(record, manifest, root, summary, expected, require_search):
     profile, = (root / "profile").glob("*.yaml")
     _require(route["profile_sha256"] == sha256(profile), "适配档案已变更")
     statuses, photos, terminal = _wire(root, route, summary)
-    frames = [json.loads(line) for line in (root / "gimbal.jsonl").read_text().splitlines()]
-    _require(len(frames) == summary["frames"], "曝光数量不符")
+    rig = summary.get("rig_hash")
+    if rig:
+        from .rig_review import receipts, tracks
+
+        frames, evidence = tracks(record, root, manifest, summary, route)
+    else:
+        frames = [json.loads(line) for line in (root / "gimbal.jsonl").read_text().splitlines()]
+        _require(len(frames) == summary["frames"], "曝光数量不符")
     by_frame = {r["frame"]: r for r in frames}
     events, last_status = _flight(record, frames, summary)
     captures = [e for e in events if e["stage"] == "gimbal_capture"]
-    if frames:
+    if frames and not rig:
         fps = manifest["experiment"].get("gimbal_fps", FPS)
         _require(summary.get("fps", FPS) == fps, "云台配置与记录频率不符")
         numbers = [r["frame"] for r in frames]
         _require(len(by_frame) == len(frames) and sorted(numbers) == numbers
                  and numbers == [int((r["source_s"]-frames[0]["source_s"])*fps) for r in frames],
                  "云台帧号与源时钟不符")
-    if "slots" in summary:
+    if "slots" in summary and not rig:
         _require(summary["slots"] == summary["dropped"] + len(frames)
                  and summary["dropped"] == summary["overload"] + summary["source_drops"],
                  "曝光时隙与丢帧统计不一致")
@@ -187,6 +181,29 @@ def _verify_round(record, manifest, root, summary, expected, require_search):
         _require(capture["t"] <= motion["t"] and rechecked
                  and manifest.get("shared_downcam", {}).get("offered", 0) > 0,
                  "未确认共享下视寻码或首次到点时机")
+    failed_photo = summary.get("scenario") == "failed_photo"
+    failed_video = summary.get("scenario") == "failed_video"
+    if expected == "08" or failed_photo or failed_video:
+        successful = [e["command"] for e in events if e["stage"] == "mission" and e["success"]]
+        ordered = [str(p["pointNo"]) for p in route["points"] if p["is_inspection"]]
+        _require(successful[-3:] == ["takeoff", "waypoints", "land"] and summary["landed"]
+                 and last_status["armed"] is False and last_status["on_ground"] is not False
+                 and manifest["preflight"]["simulation_calibration"] is False, "缺少成功起降或真实校准配置")
+        due = ordered[:-1] if failed_photo else ordered
+        _require([p["pointNo"] for _, p in photos] == due and len(captures) == len(ordered),
+                 "抓拍遗漏或重复")
+        _require("03" in statuses and frames, "缺少巡检或曝光证据")
+    if rig:
+        checklist = receipts(root, summary, manifest, route, photos, terminal, captures, frames, evidence)
+        rates = [c["effective_hz"] for c in summary["per_camera"].values()
+                 if c["required"] and c.get("effective_hz")]
+        return {"record": str(record), "command_id": summary["command_id"], "statuses": statuses,
+                "stage_id": route["payload"]["id"], "ticket": summary["ticket"],
+                "directory": str(root.relative_to(record)), "photos": checklist,
+                "frames": summary["frames"], "dropped": summary["dropped"],
+                "terminal_reason": terminal.get("reason"), "last_status": last_status,
+                "search": [e["phase"] for e in phases], "effective_hz": min(rates, default=0),
+                "per_camera": summary["per_camera"], "photos_by_camera": summary["photos_by_camera"]}
     entries = json.loads((root / "inventory.json").read_text())
     inventory = {r["ftp_path"]: r for r in entries}
     _require(len(inventory) == len(entries), "重复下载路径")
@@ -224,31 +241,14 @@ def _verify_round(record, manifest, root, summary, expected, require_search):
         checklist.append({"point": photo["pointNo"], "photo": meta["photo_no"], "frame": exposure["frame"],
                           "request_to_09_ms": round((received_ns - request["arrival_ns"]) / 1e6, 3),
                           "error_m": round(distance, 5), "visible": photo["pointNo"] in exposure["visible"]})
-    failed_photo = summary.get("scenario") == "failed_photo"
-    failed_video = summary.get("scenario") == "failed_video"
     videos = [root / "public" / e["ftp_path"].lstrip("/") for e in entries if e["kind"] == "video"]
     if expected == "08" or failed_photo or failed_video:
-        successful = [e["command"] for e in events if e["stage"] == "mission" and e["success"]]
-        ordered = [str(p["pointNo"]) for p in route["points"] if p["is_inspection"]]
-        _require(successful[-3:] == ["takeoff", "waypoints", "land"] and summary["landed"]
-                 and last_status["armed"] is False and last_status["on_ground"] is not False
-                 and manifest["preflight"]["simulation_calibration"] is False, "缺少成功起降或真实校准配置")
         if failed_photo:
-            bad, = (root / "inbox/sitl").glob("*.json")
-            transfer = json.loads(bad.read_text())
-            _require("Payload size or SHA-256 mismatch" in summary["error"]
-                     and transfer["metadata"]["command_id"] == summary["command_id"]
-                     and str(transfer["metadata"]["point_no"]) == ordered[-1]
-                     and transfer["size"] > bad.with_suffix(".jpg").stat().st_size,
-                     "缺少末图入库失败及实际残片证据")
-        due = ordered[:-1] if failed_photo else ordered
-        _require([p["point"] for p in checklist] == due and len(captures) == len(ordered),
-                 "抓拍遗漏或重复")
+            _verify_rejected_photo(root, summary, ordered[-1])
         if failed_video:
             _require(expected == "0D" and not videos, "接收残片仍发布了录像或成功终态")
             videos.append(_verify_rejected_video(root, summary))
-        _require("03" in statuses and frames and len(videos) == 1,
-                 "缺少巡检或录像证据")
+        _require(len(videos) == 1, "缺少录像证据")
         if expected == "08":
             _require(inventory[terminal["videoPath"]]["kind"] == "video" and not summary["error"],
                      "巡检回执没有指向可用录像")

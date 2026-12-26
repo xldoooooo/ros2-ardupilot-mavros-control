@@ -101,6 +101,29 @@ def _reject_wrong_type(folder, scene):
                    for r in reports)
 
 
+def _continuous_layout(folder):
+    """One real 02/03 pair covers both aisles and all transfer waypoints."""
+    from visual_simulation.layout import default_layout, layout_scene
+
+    layout = default_layout("fuyang", 2, bays=2)
+    layout["route"]["levels"] = [2]
+    scene = layout_scene(layout)
+    folder.mkdir()
+    peer = LocalPeer(folder, scene)
+    try:
+        rows = scene["waypoints"]
+        assert len(peer.route.waypoints) == len(rows)
+        assert [p.calibration_tag_id for p in peer.route.waypoints if p.is_calibration] == [0, 1]
+        assert [str(p["photo_no"]) if p["inspection"] else "" for p in rows] == list(peer.route.photo_nos)
+        assert peer.execute["id"] != peer.stage["id"]
+        # No simulated flight in this protocol test. Terminate the actual 03 explicitly.
+        peer.publish(make_status(peer.client, "0D", command_id=peer.execute["id"], flight_type=1))
+    finally:
+        peer.close()
+    wire = [json.loads(line)["frame"] for line in (folder / "wire.jsonl").read_text().splitlines()]
+    assert [f["data"]["commandNo"] for f in wire if f["type"] == "BROADCAST"] == ["02", "03"]
+
+
 def _exercise(root):
     """Inject synthetic callbacks into the media boundary, with no ROS or flight commands."""
     class DisconnectAfterLand(LocalPeer):
@@ -112,6 +135,7 @@ def _exercise(root):
 
     check_namespace()
     cv2.setNumThreads(1)
+    _continuous_layout(root / "multi-aisle")
     scene = load_scene("fuyang")
     scene["waypoints"][0]["photo_no"] = "A/001"
     _reject_wrong_type(root / "wrong-type", scene)

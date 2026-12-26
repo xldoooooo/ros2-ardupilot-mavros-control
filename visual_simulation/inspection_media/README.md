@@ -23,6 +23,35 @@ env -u DISPLAY -u WAYLAND_DISPLAY .venv/bin/python -m visual_simulation batch "$
 - [组合寻码](search.yaml)保留前两点和目标位置，第二枚物理码和配置表均沿 +X 移动 0.50 m。机载第一次到达即触发拍照，之后移动寻码、停车复核均不能触发重拍。复核工具加 `--require-search` 检查共享下视、搜索移动、停车复核、拍照时序和每个原始编号的独立归属。
 - [复核工具](__main__.py)只读记录，按曝光时间连接动力学真值。它检查 02/03 与照片、抓拍票据、曝光帧、文件摘要及录像逐帧 PTS，报告采集频率、耗时、终态原因和最后的飞控状态。拍摄误差取曝光时 FCU 位置至航点的三维距离。`request_to_09_ms` 从收到机载抓拍请求计到本机对端收到 09。预计终态不符或证据缺失时退出码非零。预期失败另用批次核对具体原因。出现 `dropped` 时，交付可解码但缺段的影片并告警，帧率未达标。
 
+## 按摄像头实例录制
+
+在已有隔离 SITL 批次的 `experiment` 中指定[04 双侧装配](../cameras/04/camera_rig.json)。`camera_rig` 也可填装配文件路径。显式选择 `ue` 时需先准备配套的科研成像端。保留旧单云台入口时省略 `camera_rig`。
+
+```yaml
+experiment:
+  inspection: true
+  correction: multi
+  camera_rig: "04"
+  sensors: all
+  rig_retention: full
+  video: {backend: egl}
+```
+
+[采集端](../sitl/rig_feed.py)在录制门控打开时登记各路应曝光序号，复用同一份下视或侧视 JPEG。每台相机有独立的乱序缓冲、进程间投递配额和编码队列。[移交逻辑](handoff.py)先核对会话、装配、相机、序号、源帧和样本时刻。[录像器](rig_video.py)按 `outputs` 选择 H.264/MP4 或 MJPEG/Matroska。H.264 的目标码率由 `bitrate_bps` 指定，飞前实际打开 NVENC，若不可用则明确提示并尝试同尺寸的 libx264。MJPEG 直接封装原始 JPEG，码率随内容和 `jpeg_quality` 变化。抓拍的原片与发布副本保留相同字节，`intrinsics.yaml` 对应实际输出图的 K、D 和 `output_mode`，避免重复校正。
+
+机载触发一次抓拍后，[媒体进程](rig.py)选取请求到达后的首组有效同刻曝光。04 的左右原片分别入库，绑定同一事件和同刻下视索引。混合频率时须存在共同曝光时刻，例如下视 60 Hz、两侧各 30 Hz 且相位为零。缺少共同曝光的请求不能借用旧帧。实际 09 仍每点一条，08 仍只有一个录像路径。按 ID 排序，首个必需且同时启用录像与抓拍的巡检相机作为主路。必需路缺失、错路、重复或录制失败会阻止成功终态，选配路问题在 `optional_errors` 中单列。落地结算前持续采集其余可用相机。
+
+每轮以 `media/` 或 `media/round-NN/` 为根。用 `.venv/bin/python -m visual_simulation.inspection_media <记录目录>` [复核](rig_review.py)。
+
+| 文件 | 关联方式 |
+| --- | --- |
+| `events.jsonl` | `event_id` 由本轮 03 UUID 和抓拍序号组成。`images` 以相机 ID 为键。`path` 相对整份记录，`original_path` 相对本轮根。左右分别核对 SHA-256、`media_id` 和曝光，`down` 只引用下视帧。实际像素判号结果 `read_from_pixels` 与目标中心可见性分列，仅供离线评价 |
+| `cameras/<outputs.path>/frames.jsonl` | `seq` 为相机序号，`frame` 为动力学源帧，`exposure_ns` 为应曝光源时刻，`sample_delta_ns` 为选用样本偏差。保留采样、接收、原片写入、媒体投递及编码提交时刻。视频 `pts_ms` 从本路本轮首个有效曝光起算，按毫秒取整。缺帧留空，解码后核实每帧 PTS 和尺寸 |
+| `summary.json` | `photos` 计 09，`photos_by_camera` 计各路照片。`per_camera` 分列期望、收到、投递、写入、解码、丢失、队列和延迟，给出相对路径 `frames_path`、`video_path` 与 `video_sha256`。`source_hz` 使用源时刻，`effective_hz` 使用实际接收时刻 |
+| `inventory.json` | 根清单等同主路清单，虚拟下载根为主路的 `public/`。各路清单在 `cameras/<outputs.path>/inventory.json`，配套独立的 `internal/`、`public/`。移动记录后按相对路径读取 |
+
+正式交付使用默认 `rig_retention: full`，保留所有原始图像。仅复测磁盘压力时可选 `events`，保留下视全部 JPEG、侧路抓拍原片和各路完整录像。侧路录像区间内的其他 JPEG 在内存验签后交给编码器，`retention: events` 的记录只保证抓拍处有同名文件。其余曝光对照 `exposures.jsonl` 的摘要，用 `seq` 找到 `pts_ms` 后查录像。此模式无法重新逐张核验所有侧路 JPEG 的字节，不能替代全量原片交付。
+
 ## 同一飞控多轮起降
 
 [常驻十点计划](resident.yaml)在同一 SITL、MAVROS、机载控制、地面控制器、校准服务、Odin 会话和本机上位机进程内飞两轮。每轮重新订阅专用服务、收取新 02/03，使用新票据、媒体库、编码器和输出目录。整段真值、下视和控制记录沿同一条时间轴连续采样。云台录像每轮从 PTS 零开始，[工作台](../workbench/gimbal.py)按曝光时刻切换文件，轮间无曝光处留空。
