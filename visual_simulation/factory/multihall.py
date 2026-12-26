@@ -16,7 +16,7 @@ from .crops import layout_beds
 HERE = Path(__file__).resolve().parent
 CACHE = HERE.parent / "local" / "multihall"
 # v2 keeps longitudinal members intact. v3 distributes complete roof lamps by aisle.
-MESH_VERSION = 2
+MESH_VERSION = 3
 
 
 def _room(hall):
@@ -50,7 +50,7 @@ def world_from_layout(layout, *, mesh_version=None):
     site = layout["farm"]
     if mesh_version is None:
         mesh_version = MESH_VERSION
-    if type(mesh_version) is not int or mesh_version not in (1, 2, 3):
+    if type(mesh_version) is not int or mesh_version not in (1, 2, MESH_VERSION):
         raise ValueError(f"未知原生几何版本 {mesh_version}")
     world = load_scene("strawberry_" + site)["world"]
     lane = aisle_specs(layout)[0]

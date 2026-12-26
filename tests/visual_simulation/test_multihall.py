@@ -108,7 +108,8 @@ def test_native_export_matches_rig_and_ground(scene, tmp_path, monkeypatch):
     with pytest.raises(FileExistsError):
         export(None, tmp_path, layout=layout)
     manifest = json.loads(path.read_text())
-    assert manifest["mesh_version"] == 2
+    assert manifest["mesh_version"] == 3
+    assert len([light for light in manifest["fixtures"] if light["group"] == 12]) == 2 * 4
     for key, digest in layout_digests(layout).items():
         assert manifest[key] == digest
     for name, key in (("geometry.bin", "geometry_sha256"), ("organs.bin", "organ_hash")):
