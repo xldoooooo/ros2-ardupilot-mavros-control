@@ -129,13 +129,34 @@ def _add_part(record, part, navigation, files, names):
              f"归档起止序号不符 {name}")
 
 
+def _prefix(document):
+    """A sealed part may bind a complete log prefix instead of the final exposure log."""
+    if "exposures_prefix_bytes" not in document and "exposures_prefix_sha256" not in document:
+        return None
+    size, digest = document.get("exposures_prefix_bytes"), document.get("exposures_prefix_sha256")
+    _require(type(size) is int and size > 0 and isinstance(digest, str) and _DIGEST.fullmatch(digest)
+             and "exposures_sha256" not in document, "曝光日志前缀长度、摘要或绑定方式无效")
+    return size, digest
+
+
 def _exposures(record, catalog, files, navigation, session):
     """Make one streaming pass over the actual session log, including unarchived rows."""
+    limits, checkpoints = {}, {}
+    for part in catalog["archives"]:
+        if prefix := _prefix(part):
+            size, expected = prefix
+            limits[part["name"]] = size
+            _require(checkpoints.setdefault(size, expected) == expected, "相同长度的曝光日志前缀摘要冲突")
     pending = set(files)
     digest = hashlib.sha256()
+    offset = 0
     with _read(record / "exposures.jsonl") as stream:
         for line in stream:
             digest.update(line)
+            offset += len(line)
+            if offset in checkpoints:
+                _require(line.endswith(b"\n") and digest.hexdigest() == checkpoints.pop(offset),
+                         f"曝光日志前缀未换行或摘要不符 {offset}")
             row = _json(line)
             path = _path(row["camera_id"], row["seq"], navigation)
             if path not in files and row.get("path") not in files:
@@ -143,7 +164,9 @@ def _exposures(record, catalog, files, navigation, session):
             _require(path in pending and row["status"] == "ok" and row["path"] == path
                      and row["session_id"] == session and row["rig_hash"] == catalog["rig_hash"]
                      and row["sha256"] == files[path].sha256, f"曝光重复或归档身份不符 {path}")
+            _require(offset <= limits.get(files[path].archive, offset), f"原片超出所属分卷的曝光日志前缀 {path}")
             pending.remove(path)
+    _require(not checkpoints, "曝光日志前缀未落在完整行尾")
     _require(digest.hexdigest() == catalog["exposures_sha256"], "曝光日志摘要不符")
     _require(not pending, f"缺少 {len(pending)} 条归档曝光")
 
@@ -207,8 +230,11 @@ def _scan(stream, part, catalog, selected):
         if name == "handoff.json":
             _require(size <= _CHUNK, "归档交接说明超出文本范围")
             note = _json(take(size))
+            prefix = _prefix(part)
             _require(note.get("rig_hash") == catalog.rig_hash and note.get("index_sha256") == part["index_sha256"]
-                     and note.get("exposures_sha256") == catalog.exposures_sha256 and "layout_hash" in note
+                     and _prefix(note) == prefix
+                     and (prefix is not None or note.get("exposures_sha256") == catalog.exposures_sha256)
+                     and "layout_hash" in note
                      and (catalog.layout_hash is None or note["layout_hash"] == catalog.layout_hash),
                      "归档交接说明与记录不符")
         else:

@@ -53,22 +53,139 @@ def package(tmp_path):
                "rig_hash": manifest["rig_hash"], "exposures_sha256": _sha(log)}
     members = [("handoff.json", _encode(note)), (part["index"], index), *originals[:3]]
 
-    def pack(*, suffix=b""):
+    def pack(*, suffix=b"", target=tar, descriptor=part, entries=members):
         # Also rebind the outer digest of intentionally malicious fixtures. The
         # parser must enforce the inner identities even with a matching digest.
-        with tarfile.open(tar, "w:", format=tarfile.USTAR_FORMAT) as writer:
-            for key, data in members:
+        with tarfile.open(target, "w:", format=tarfile.USTAR_FORMAT) as writer:
+            for key, data in entries:
                 info = key if isinstance(key, tarfile.TarInfo) else tarfile.TarInfo(key)
                 info.size = len(data)
                 writer.addfile(info, io.BytesIO(data))
         if suffix:
-            with tar.open("ab") as stream:
+            with target.open("ab") as stream:
                 stream.write(suffix)
-        part.update(sha256=_sha(tar.read_bytes()), bytes=tar.stat().st_size)
+        descriptor.update(sha256=_sha(target.read_bytes()), bytes=target.stat().st_size)
         (record / "original-archive.json").write_bytes(_encode(catalog))
 
     pack()
     return record, tar, catalog, members, pack
+
+
+def _seal(part, members, prefix):
+    """Bind both the descriptor and its TAR note to the same complete lines."""
+    note = json.loads(members[0][1])
+    note.pop("exposures_sha256")
+    fields = {"exposures_prefix_bytes": len(prefix), "exposures_prefix_sha256": _sha(prefix)}
+    part.update(fields)
+    members[0] = "handoff.json", _encode({**note, **fields})
+
+
+@pytest.mark.parametrize("seal_second", [False, True])
+def test_mixed_archive_binds_complete_log_and_sealed_parts(package, seal_second, monkeypatch):
+    from visual_simulation.inspection_media import originals
+
+    record, tar, catalog, members, pack = package
+    log = record / "exposures.jsonl"
+    lines = log.read_bytes().splitlines(keepends=True)
+    note = json.loads(members[0][1])
+    _seal(catalog["archives"][0], members, b"".join(lines[:3]))
+    pack()
+    # The fourth exposure belongs to a later package, outside the first prefix.
+    row = json.loads(lines[3])
+    file = {k: row[k] for k in ("path", "sha256", "camera_id", "seq")}
+    data = cv2.imencode(".jpg", np.full((8, 8, 3), 103, np.uint8))[1].tobytes()
+    index = _encode({"version": 1, "files": [file]})
+    other = tar.with_name("b-images-test-002.tar")
+    part = {"name": other.name, "index": other.with_suffix(".json").name, "index_sha256": _sha(index),
+            "count": 1, "first": {"down": 8}, "last": {"down": 8}}
+    catalog["archives"].append(part)
+    (record / part["index"]).write_bytes(index)
+    note["index_sha256"] = _sha(index)
+    entries = [("handoff.json", _encode(note)), (part["index"], index), (row["path"], data)]
+    if seal_second:
+        _seal(part, entries, b"".join(lines))
+    pack(target=other, descriptor=part, entries=entries)
+    reads = []
+    read = originals._read
+
+    def counted(path):
+        if path == log:
+            reads.append(path)
+        return read(path)
+
+    monkeypatch.setattr(originals, "_read", counted)
+    assert process("restore", record, tar)["restored"] == 3
+    assert reads == [log]
+    assert process("verify", record, other)["verified"] == 1
+    assert reads == [log, log]
+    # Changing only the suffix must still invalidate the catalog as a whole.
+    log.write_bytes(b"".join(lines) + _encode(dict(row, seq=9, path="frames/0000010.jpeg")))
+    with pytest.raises(ValueError, match="曝光日志摘要"):
+        load_archive(record)
+
+
+@pytest.mark.parametrize("fault", ["missing_length", "missing_sha", "zero", "boolean", "float", "bad_sha",
+                                   "mid_line", "past_eof", "missing_newline", "later_image", "wrong_camera", "wrong_seq"])
+def test_prefix_requires_exact_line_digest_and_all_its_images(package, fault):
+    record, _, catalog, members, pack = package
+    log = record / "exposures.jsonl"
+    lines = log.read_bytes().splitlines(keepends=True)
+    if fault == "missing_newline":
+        lines[-1] = lines[-1].rstrip(b"\n")
+    if fault in ("wrong_camera", "wrong_seq"):
+        row = json.loads(lines[0])
+        if fault == "wrong_camera":
+            row["camera_id"] = "other"
+        else:
+            row["seq"] = 3
+        lines[0] = _encode(row)
+    content = b"".join(lines)
+    log.write_bytes(content)
+    catalog["exposures_sha256"] = _sha(content)
+    part = catalog["archives"][0]
+    prefix = {"mid_line": content[:-2], "later_image": b"".join(lines[:2])}.get(fault, content)
+    _seal(part, members, prefix)
+    if fault == "missing_length":
+        del part["exposures_prefix_bytes"]
+    elif fault == "missing_sha":
+        del part["exposures_prefix_sha256"]
+    elif fault == "bad_sha":
+        part["exposures_prefix_sha256"] = "0"*64
+    elif fault in ("zero", "boolean", "float", "past_eof"):
+        part["exposures_prefix_bytes"] = {"zero": 0, "boolean": True, "float": float(len(content)),
+                                          "past_eof": len(content) + 1}[fault]
+    pack()
+    with pytest.raises(ValueError):
+        load_archive(record)
+
+
+@pytest.mark.parametrize("fault", ["both", "full_only", "bad_length", "bad_digest", "missing_sha",
+                                   "full_plus_prefix", "full_plus_null"])
+def test_handoff_uses_only_its_declared_exposure_binding(package, fault):
+    record, tar, catalog, members, pack = package
+    log = (record / "exposures.jsonl").read_bytes()
+    if not fault.startswith("full_plus"):
+        _seal(catalog["archives"][0], members, log)
+    note = json.loads(members[0][1])
+    if fault in ("both", "full_only"):
+        note["exposures_sha256"] = _sha(log)
+        if fault == "full_only":
+            del note["exposures_prefix_bytes"], note["exposures_prefix_sha256"]
+    elif fault == "bad_length":
+        note["exposures_prefix_bytes"] += 1
+    elif fault == "bad_digest":
+        note["exposures_prefix_sha256"] = "0"*64
+    elif fault == "missing_sha":
+        del note["exposures_prefix_sha256"]
+    elif fault == "full_plus_prefix":
+        note.update(exposures_prefix_bytes=len(log), exposures_prefix_sha256=_sha(log))
+    else:
+        note["exposures_prefix_bytes"] = None
+    members[0] = "handoff.json", _encode(note)
+    pack()
+    with pytest.raises(ValueError):
+        process("restore", record, tar)
+    assert not (record / "frames").exists()
 
 
 def test_cli_verify_restore_and_idempotence(package):
