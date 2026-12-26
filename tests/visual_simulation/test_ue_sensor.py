@@ -24,10 +24,10 @@ from visual_simulation.ue import sensor
 def test_sensor_config_is_opt_in():
     assert load_experiment()["video"]["backend"] == "opencv"
     assert "ue_mega" not in load_experiment()["video"]
-    for grid in (0, 1):
+    for grid in (0, 1, 2):
         ue = {"backend": "ue", "residual_px": 0, "ue_mega": grid}
         assert load_experiment({"video": ue})["video"]["ue_mega"] == grid
-    for args in ({"ue_mega": 0}, {"backend": "ue", "ue_mega": True}, {"backend": "ue", "ue_mega": 2}):
+    for args in ({"ue_mega": 0}, {"backend": "ue", "ue_mega": True}, {"backend": "ue", "ue_mega": 3}):
         with pytest.raises(ValueError, match="ue_mega"):
             load_experiment({"video": args})
     with pytest.raises(ValueError, match="residual_px"):

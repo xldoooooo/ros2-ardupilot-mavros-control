@@ -342,8 +342,8 @@ def main():
     parser.add_argument("--camera-rig", help="协议 2 的装配文件或预设，例如 04")
     parser.add_argument("--sensors", help="旧版 down/gimbal/both，装配模式 all 或逗号分隔的实例 ID")
     parser.add_argument("--observer", action="store_true", help="同时绘制主视角，单独统计并发负载")
-    parser.add_argument("--mega", nargs="?", const=0, type=int, choices=(0, 1),
-                        help="本机 MegaLights 光照实验，0 原网格，1 半分辨率光照网格")
+    parser.add_argument("--mega", nargs="?", const=0, type=int, choices=(0, 1, 2),
+                        help="本机 MegaLights 光照网格，0 原网格，1 横向二分，2 双向二分。相机分辨率不变")
     parser.add_argument("--start", type=int, default=0, help="起始源行，从 0 计")
     parser.add_argument("--stride", type=int, default=1, help="每 N 个源状态取一个，实录保持原始时隙")
     parser.add_argument("--count", type=int, help="按步长选取的源行数，跨卷连续计数")

@@ -45,7 +45,7 @@ dir="$VISUAL_SIM_UE_DATA/$farm"
 "$p" -m visual_simulation.ue.export --verify --layout "$work/layout.json" --output "$VISUAL_SIM_UE_DATA"
 ```
 
-[inspection04-ue](experiments/inspection04-ue.yaml) 设 `video.ue_mega: 1`，对应独立科研通道的半分辨率光照网格。下视仍为 1920×1200，左右仍各 1920×1080，各 30 Hz。该光照档需要单独复核低照、遮挡及角点误差。要跑常规 UE 渲染，使用 `experiment=inspection04` 并指定 `backend=ue`。UE 启动失败或资产不匹配时保留错误并排查，不能把另一次 EGL 的结果记到 UE 名下。
+[inspection04-ue](experiments/inspection04-ue.yaml) 用 `video.ue_mega` 指定科研相机的 MegaLights 光照网格。0 为全网格，1 横向二分，2 横纵各二分。离线采集的 `--mega` 接受相同编号。各档下视仍为 1920×1200，左右仍各 1920×1080，各 30 Hz。光照档改变后应复核低照、遮挡及角点误差。要跑常规 UE 渲染，使用 `experiment=inspection04` 并指定 `backend=ue`。UE 启动失败或资产不匹配时保留错误并排查，不能把另一次 EGL 的结果记到 UE 名下。
 
 ## 完成一次连续任务
 
