@@ -1,0 +1,298 @@
+"""Verify and selectively restore local 9B synthetic JPEG archives.
+
+Only a recording's own exposure log and digest-checked catalog authorize paths.
+No TAR member is passed to an extraction API or used as a filesystem destination.
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import stat
+import tarfile
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+
+_BLOCK = tarfile.BLOCKSIZE
+_CHUNK = 1024 * 1024  # Bound streaming reads, including of a malformed TAR body.
+_DIGEST = re.compile(r"[a-f0-9]{64}")
+_CAMERA = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_-]*")
+_NAME = re.compile(r"b-images-[A-Za-z0-9_-]+\.tar")
+
+
+@dataclass(frozen=True, slots=True)
+class Original:
+    """Identity of a single JPEG in the original recording's coordinate system."""
+
+    path: str
+    sha256: str
+    camera_id: str
+    seq: int
+    archive: str
+
+
+@dataclass(frozen=True, slots=True)
+class ArchiveIndex:
+    """Validated local catalog. No archive needs to be mounted to read this."""
+
+    archives: list[dict]
+    files: dict[str, Original]
+    rig_hash: str
+    exposures_sha256: str
+    layout_hash: str | None
+
+
+def _require(ok, reason):
+    if not ok:
+        raise ValueError(reason)
+
+
+@contextmanager
+def _directory(path, *, create=False):
+    """Pin each directory component without following links, including the record root."""
+    path = Path(os.path.abspath(path))
+    flags = os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW
+    with ExitStack() as stack:
+        fd = None
+        for part in path.parts:
+            try:
+                fd = os.open(part, flags, dir_fd=fd)
+            except FileNotFoundError:
+                if not create:
+                    raise
+                os.mkdir(part, mode=0o700, dir_fd=fd)
+                fd = os.open(part, flags, dir_fd=fd)
+            stack.callback(os.close, fd)
+        yield fd
+
+
+def _read(path):
+    with _directory(path.parent) as parent:
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise ValueError(f"仅支持普通文件 {path}")
+    return os.fdopen(fd, "rb")
+
+
+def _object(pairs):
+    item = dict(pairs)
+    _require(len(item) == len(pairs), "JSON 含重复字段")
+    return item
+
+
+def _json(data):
+    value = json.loads(data.decode("utf-8"), object_pairs_hook=_object)
+    _require(isinstance(value, dict), "需要 JSON 对象")
+    return value
+
+
+def _document(path, digest=None):
+    with _read(path) as stream:
+        data = stream.read()
+    if digest is not None:
+        _require(hashlib.sha256(data).hexdigest() == digest, f"索引摘要不符 {path.name}")
+    return _json(data)
+
+
+def _path(camera, seq, navigation):
+    _require(isinstance(camera, str) and _CAMERA.fullmatch(camera)
+             and type(seq) is int and 0 <= seq < 9_999_999, "相机 ID 或曝光序号无效")
+    folder = "frames" if camera == navigation else f"rig_frames/{camera}"
+    return f"{folder}/{seq+1:07d}.jpeg"
+
+
+def _add_part(record, part, navigation, files, names):
+    """Check one digest-bound sidecar against its declared camera ranges."""
+    name = part["name"]
+    _require(_NAME.fullmatch(name) and name not in names and part["index"] == name[:-4] + ".json",
+             f"归档包名、索引名无效或重复 {name}")
+    names.add(name)
+    _require(all(type(part[k]) is int and part[k] > 0 for k in ("bytes", "count"))
+             and all(_DIGEST.fullmatch(part[k]) for k in ("sha256", "index_sha256")), f"归档摘要无效 {name}")
+    index = _document(record / part["index"], part["index_sha256"])
+    _require(type(index["version"]) is int and index["version"] == 1 and isinstance(index["files"], list)
+             and len(index["files"]) == part["count"], f"索引版本或数量不符 {name}")
+    first, last = {}, {}
+    for row in index["files"]:
+        camera, seq = row["camera_id"], row["seq"]
+        path = _path(camera, seq, navigation)
+        _require(row["path"] == path and path not in files and _DIGEST.fullmatch(row["sha256"]),
+                 f"重复或无效原片路径、摘要 {path}")
+        files[path] = Original(path, row["sha256"], camera, seq, name)
+        first[camera] = min(first.get(camera, seq), seq)
+        last[camera] = max(last.get(camera, seq), seq)
+    _require(part["first"] == first and part["last"] == last
+             and all(type(seq) is int for key in ("first", "last") for seq in part[key].values()),
+             f"归档起止序号不符 {name}")
+
+
+def _exposures(record, catalog, files, navigation, session):
+    """Make one streaming pass over the actual session log, including unarchived rows."""
+    pending = set(files)
+    digest = hashlib.sha256()
+    with _read(record / "exposures.jsonl") as stream:
+        for line in stream:
+            digest.update(line)
+            row = _json(line)
+            path = _path(row["camera_id"], row["seq"], navigation)
+            if path not in files and row.get("path") not in files:
+                continue
+            _require(path in pending and row["status"] == "ok" and row["path"] == path
+                     and row["session_id"] == session and row["rig_hash"] == catalog["rig_hash"]
+                     and row["sha256"] == files[path].sha256, f"曝光重复或归档身份不符 {path}")
+            pending.remove(path)
+    _require(digest.hexdigest() == catalog["exposures_sha256"], "曝光日志摘要不符")
+    _require(not pending, f"缺少 {len(pending)} 条归档曝光")
+
+
+def load_archive(record: Path) -> ArchiveIndex:
+    """Verify the entire catalog against a local SITL record without reading any TARs."""
+    record = Path(record)
+    try:
+        manifest = _document(record / "manifest.json")
+        catalog = _document(record / "original-archive.json")
+        rig_hash = catalog["rig_hash"]
+        session = manifest["rig_pipeline"]["session_id"]
+        _require(type(catalog["version"]) is int and catalog["version"] == 1
+                 and catalog["scope"] == "synthetic-jpeg" and manifest["mode"] == "sitl"
+                 and _DIGEST.fullmatch(rig_hash) and rig_hash == manifest["rig_hash"]
+                 and isinstance(session, str) and session, "仅支持同一装配和会话的 SITL 原片归档")
+        rig = manifest.get("experiment", {}).get("camera_rig") or {}
+        resolved = rig.get("resolved", []) if isinstance(rig, dict) else []
+        navigation = next((c["camera_id"] for c in resolved if c["role"] == "navigation"), "down")
+        files, names = {}, set()
+        archives = catalog["archives"]
+        _require(isinstance(archives, list) and archives, "归档清单为空")
+        for part in archives:
+            _add_part(record, part, navigation, files, names)
+        _exposures(record, catalog, files, navigation, session)
+        return ArchiveIndex(archives, files, rig_hash, catalog["exposures_sha256"],
+                            manifest.get("scene", {}).get("layout_hash"))
+    except (KeyError, TypeError, AttributeError, RecursionError) as exc:
+        raise ValueError(f"归档索引字段无效 {exc}") from exc
+
+
+def _scan(stream, part, catalog, selected):
+    """Read plain USTAR blocks only. Reject aliases, extensions and concatenated archives."""
+    total = hashlib.sha256()
+    expected = {p for p, item in catalog.files.items() if item.archive == part["name"]}
+    expected.update(("handoff.json", part["index"]))
+    offsets = {}
+
+    def take(size):
+        chunk = stream.read(size)
+        _require(len(chunk) == size, "TAR 意外截断")
+        total.update(chunk)
+        return chunk
+
+    length = os.fstat(stream.fileno()).st_size
+    _require(length == part["bytes"] and length % _BLOCK == 0, "TAR 长度不符")
+    while True:
+        header = take(_BLOCK)
+        if header == bytes(_BLOCK):
+            _require(take(_BLOCK) == bytes(_BLOCK), "TAR 结束块无效")
+            while stream.tell() < length:
+                _require(not take(min(_CHUNK, length - stream.tell())).strip(b"\0"), "TAR 存在额外内容")
+            break
+        _require(header[257:265] == tarfile.POSIX_MAGIC, "仅支持未压缩 USTAR")
+        member = tarfile.TarInfo.frombuf(header, "utf-8", "strict")
+        name, size = member.name, member.size
+        _require(member.type in (tarfile.REGTYPE, tarfile.AREGTYPE) and not member.linkname
+                 and 0 < size <= length - stream.tell() and name in expected,
+                 f"TAR 成员重复、未登记或不是普通文件 {name}")
+        expected.remove(name)
+        if name == "handoff.json":
+            _require(size <= _CHUNK, "归档交接说明超出文本范围")
+            note = _json(take(size))
+            _require(note.get("rig_hash") == catalog.rig_hash and note.get("index_sha256") == part["index_sha256"]
+                     and note.get("exposures_sha256") == catalog.exposures_sha256 and "layout_hash" in note
+                     and (catalog.layout_hash is None or note["layout_hash"] == catalog.layout_hash),
+                     "归档交接说明与记录不符")
+        else:
+            if name in selected:
+                offsets[name] = (stream.tell(), size)
+            digest = hashlib.sha256()
+            left, start, end = size, b"", b""
+            while left:
+                chunk = take(min(_CHUNK, left))
+                digest.update(chunk)
+                start = start or chunk[:2]
+                end = end[-1:] + chunk[-2:]
+                left -= len(chunk)
+            if name == part["index"]:
+                _require(digest.hexdigest() == part["index_sha256"], "TAR 内索引副本摘要不符")
+            else:
+                _require(start == b"\xff\xd8" and end.endswith(b"\xff\xd9")
+                         and digest.hexdigest() == catalog.files[name].sha256, f"TAR 原片摘要不符 {name}")
+        _require(not take(-size % _BLOCK).strip(b"\0"), "TAR 填充区无效")
+    _require(not expected, f"TAR 缺少 {len(expected)} 个成员")
+    _require(total.hexdigest() == part["sha256"], "TAR 整包摘要不符")
+    return offsets
+
+
+def _restore(record, stream, selected, offsets):
+    """Check all existing destinations before creating any new JPEG exclusively."""
+    missing = []
+    for name in offsets:
+        try:
+            with _read(record / name) as local:
+                _require(hashlib.file_digest(local, "sha256").hexdigest() == selected[name].sha256,
+                         f"同名文件内容不同，保留原件 {name}")
+        except FileNotFoundError:
+            missing.append(name)
+    for name in missing:
+        path = record / name
+        offset, size = offsets[name]
+        stream.seek(offset)
+        digest = hashlib.sha256()
+        with _directory(path.parent, create=True) as folder:
+            fd = os.open(path.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=folder)
+            with os.fdopen(fd, "wb") as dst:
+                while size:
+                    chunk = stream.read(min(size, _CHUNK))
+                    _require(chunk, f"恢复中归档被截断 {name}")
+                    digest.update(chunk)
+                    dst.write(chunk)
+                    size -= len(chunk)
+        _require(digest.hexdigest() == selected[name].sha256, f"恢复中归档已改变 {name}")
+    return len(missing)
+
+
+def process(action, record, archive, *, camera=None, seq=None):
+    """Verify every byte of one named archive, even for a single-frame restore."""
+    record, archive = Path(record), Path(archive)
+    _require(action in ("verify", "restore"), "操作须为 verify 或 restore")
+    catalog = load_archive(record)
+    part = next((p for p in catalog.archives if p["name"] == archive.name), None)
+    _require(part is not None, "该 TAR 不在本次记录清单中")
+    selected = {p: item for p, item in catalog.files.items() if item.archive == archive.name
+                and (camera is None or camera == item.camera_id) and (seq is None or seq == item.seq)}
+    _require(selected, "该包没有匹配的相机或曝光序号")
+    restored = skipped = 0
+    with _read(archive) as stream:
+        offsets = _scan(stream, part, catalog, selected)
+        if action == "restore":
+            restored = _restore(record, stream, selected, offsets)
+            skipped = len(selected) - restored
+    return {"action": action, "archive": archive.name, "sha256": part["sha256"], "verified": part["count"],
+            "selected": len(selected), "restored": restored, "skipped": skipped}
+
+
+def main():
+    parser = argparse.ArgumentParser(description="核验或恢复本地隔离仿真的原片包")
+    parser.add_argument("action", choices=("verify", "restore"))
+    parser.add_argument("record", type=Path)
+    parser.add_argument("archive", type=Path)
+    parser.add_argument("--camera", help="相机 ID")
+    parser.add_argument("--seq", type=int, help="相机的 0 基曝光序号")
+    try:
+        print(json.dumps(process(**vars(parser.parse_args())), ensure_ascii=False))
+    except (OSError, ValueError, tarfile.TarError, RecursionError) as exc:
+        parser.exit(1, f"原片归档核验或恢复失败 · {exc}\n")
+
+
+if __name__ == "__main__":
+    main()

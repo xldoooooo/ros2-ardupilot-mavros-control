@@ -167,10 +167,12 @@ class Exposure:
     retained_event: bool = False
     source_s: float | None = None
     segments: list | None = None
+    archive: str | None = None
+    restore_path: str | None = None
 
     def preview(self, t):
         """Publish the identity and relative path of this image, never its pixel data."""
-        return {
+        row = {
             "seq": self.seq,
             "frame": self.frame,
             "path": self.path,
@@ -182,9 +184,12 @@ class Exposure:
             "source_s": self.source_s,
             "segments": self.segments,
         }
+        if self.archive:
+            row.update(archive=self.archive, restore_path=self.restore_path, sha256=self.digest)
+        return row
 
 
-def exposures(root, output, specs, digest, session_id, verify, events_only, issues):
+def exposures(root, output, specs, digest, session_id, verify, events_only, issues, archived=None):
     """Validate identities before joining channels; ambiguity cannot pick a winning file."""
     clock = ExposureClock(specs)
     cameras = {key: [] for key in specs}
@@ -195,7 +200,7 @@ def exposures(root, output, specs, digest, session_id, verify, events_only, issu
         spec = specs.get(key)
         session = row["session_id"]
         ns, t = row["exposure_ns"], row["t"]
-        error, path = None, None
+        error, path, external = None, None, None
         seq = row["seq"]
         clipped = events_only and row.get("retention") == "events" and spec and spec["role"] != "navigation"
         if not spec or row.get("rig_hash") != digest or not session or (session_id and session_id != session):
@@ -219,6 +224,19 @@ def exposures(root, output, specs, digest, session_id, verify, events_only, issu
                 )
                 if file:
                     path = _link(file, output)
+                elif archived and row["path"] in archived:
+                    # A damaged local original, symlink or directory must never be
+                    # disguised as an off-host JPEG, even with a valid archive entry.
+                    target = root / row["path"]
+                    original = archived[row["path"]]
+                    if (
+                        not target.exists()
+                        and not target.is_symlink()
+                        and target.resolve() == target
+                        and session == session_id
+                        and (original.camera_id, original.seq, original.sha256) == (key, seq, row["sha256"])
+                    ):
+                        external, error = original, None
         cap = Exposure(
             t,
             ns,
@@ -233,6 +251,8 @@ def exposures(root, output, specs, digest, session_id, verify, events_only, issu
             row.get("sha256"),
         )
         cap.retained_event = bool(clipped)
+        if external:
+            cap.archive, cap.restore_path = external.archive, external.path
         cap.source_s = row.get("source_s")
         if row.get("sample_delta_ns") is not None:
             cap.sample_delta_ms = row["sample_delta_ns"] / 1e6

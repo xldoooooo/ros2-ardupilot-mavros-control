@@ -71,6 +71,8 @@ figcaption{display:flex;justify-content:space-between;align-items:center;gap:5px
 figcaption strong{font-size:13px;font-weight:600;white-space:nowrap}
 figcaption small{margin-left:6px;font-size:11px;font-weight:400;color:#b3d9d0}
 figcaption span{color:#d5e4e2;text-align:right;overflow-wrap:anywhere}
+.file-status{font-size:12px;padding:8px 12px;background:#fff4da;color:#77350e;overflow-wrap:anywhere}
+.file-status code{display:block}
 .timebar{flex-wrap:nowrap;gap:12px}
 .timebar button{background:var(--soft);color:#18463b;border-color:var(--border);line-height:1.4}
 #slider{min-width:30px;flex:1;cursor:pointer;accent-color:#007d6b}

@@ -41,6 +41,35 @@ def _asset(folder, name, output, suffixes=()):
     return _link(asset, output) if asset else None
 
 
+def _archive(root, output, issues):
+    """Load only the local, log-bound archive index. Never open TAR files or contact another host."""
+    path = root / "original-archive.json"
+    if not path.exists() and not path.is_symlink():
+        return None, None
+    try:
+        from ..inspection_media.originals import load_archive
+
+        if path.is_symlink():
+            raise ValueError("清单不能是符号链接")
+        index = load_archive(root)
+        archives = []
+        for item in index.archives:
+            info = {
+                k: item[k] for k in ("name", "sha256", "bytes", "count", "index", "index_sha256", "first", "last")
+            }
+            info["index_link"] = _asset(root, item["index"], output, (".json",))
+            archives.append(info)
+        return index.files, {
+            "index_valid": True,
+            "exposures_sha256": index.exposures_sha256,
+            "archives": archives,
+            "archive_bytes_verified": False,
+        }
+    except (ImportError, ValueError, OSError, KeyError, TypeError) as exc:
+        issues.append(f"原片归档索引无效，所有缺片仍按缺失处理 · {exc}")
+        return None, {"index_valid": False, "archives": [], "archive_bytes_verified": False}
+
+
 def _legacy(root, output, down, verify, manifest):
     """Read the original gimbal PTS and stills. Never invent a second gimbal."""
     lens = manifest["camera"]
@@ -230,6 +259,8 @@ def _checkpoints(scene, events, by_time, checks, required):
                 for key in sorted(set(faces) | required | set(event["images"])):
                     row = group.get(key)
                     receipt = event["images"].get(key)
+                    if row and row.archive:
+                        row.error = "抓拍要求本机保留原片，归档登记无法替代"
                     if (
                         not receipt
                         or not row
@@ -468,9 +499,13 @@ def _record(root, source, output, number, profile, verify):
     session_id = manifest.get("rig_pipeline", {}).get("session_id")
     events_only = cfg.get("rig_retention") == "events"
     issues = []
+    archived, inventory = _archive(root, output, issues) if not legacy else (None, None)
     cameras = (
-        {} if legacy else exposures(root, output, specs, rig["rig_hash"], session_id, verify, events_only, issues)
+        {}
+        if legacy
+        else exposures(root, output, specs, rig["rig_hash"], session_id, verify, events_only, issues, archived)
     )
+    del archived  # Drop the large path-to-digest index before scoring coverage.
     positions = {(row.t, row.frame): None for rows in cameras.values() for row in rows}
     if (root / "timeline.jsonl").is_file():
         trace, period, down, failures, changes = timeline(root, legacy, positions)
@@ -555,6 +590,19 @@ def _record(root, source, output, number, profile, verify):
         "frames": _chunks(groups, positions, dest, number),
     }
     result["capture_issues"] = [] if legacy else issues + capture_issues(result["camera"], specs, result["capture"])
+    if inventory is not None:
+        links["original-archive.json"] = _asset(root, "original-archive.json", output)
+        offline = Counter(r.archive for rows in cameras.values() for r in rows if r.archive)
+        inventory["offline"] = sum(offline.values())
+        for item in inventory["archives"]:
+            item["offline"] = offline[item["name"]]
+        for key, rows in cameras.items():
+            result["camera"][key]["archived"] = sum(bool(r.archive) for r in rows)
+        result["original_archive"] = inventory
+        if inventory["offline"]:
+            warnings.append(
+                f"{inventory['offline']} 张原片仅有离线归档登记。已核对本机索引和曝光日志，未复核归档包及其中的原片。"
+            )
     for sortie in rounds:
         sortie["gates"] = gates(result, sortie)
     write_json(dest / "summary.json", result)

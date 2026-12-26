@@ -52,6 +52,22 @@ experiment:
 
 正式交付使用默认 `rig_retention: full`，保留所有原始图像。仅复测磁盘压力时可选 `events`，保留下视全部 JPEG、侧路抓拍原片和各路完整录像。侧路录像区间内的其他 JPEG 在内存验签后交给编码器，`retention: events` 的记录只保证抓拍处有同名文件。其余曝光对照 `exposures.jsonl` 的摘要，用 `seq` 找到 `pts_ms` 后查录像。此模式无法重新逐张核验所有侧路 JPEG 的字节，不能替代全量原片交付。
 
+### 从离线分包恢复原片
+
+全量记录可将部分 JPEG 无损转存为具名 USTAR 分包。记录目录仍需保留 `manifest.json`、`exposures.jsonl`、`original-archive.json` 及其列出的每个 `b-images-*.json` 索引。分包不必同时在场。将要核验的原名 TAR 放在本机，使用 Ubuntu 的项目 Python 运行[原片工具](originals.py)。下面的文件名和序号应换成本轮清单中的值。
+
+```bash
+record=/data/record
+archive=/data/archives/b-images-example-001.tar
+.venv/bin/python -m visual_simulation.inspection_media.originals verify "$record" "$archive"
+.venv/bin/python -m visual_simulation.inspection_media.originals restore "$record" "$archive" --camera gimbal_left --seq 42
+.venv/bin/python -m visual_simulation.inspection_media.originals restore "$record" "$archive"
+```
+
+`verify` 只读。两种操作都会校验整份记录的本地索引和曝光日志，再核验指定包的全部字节、交接说明、索引副本和逐张原片的 SHA-256。只接收清单登记的普通文件，拒绝越界路径、重复项、链接及额外内容。工具仅访问本机文件，无网络传输。
+
+`restore` 默认恢复此包全部缺片。仅给 `--camera` 选择该相机，单独给 `--seq` 选择包内各相机的同号曝光。序号从零起算，上例恢复到记录目录的 `rig_frames/gimbal_left/0000043.jpeg`，下视则写入 `frames/`。所有选中路径在创建文件前先核对，已存在的同内容文件跳过，同名异内容保留并报错。输出汇总的 `verified` 是整包原片数，`selected`、`restored` 和 `skipped` 分别计入选、补回与跳过的张数。完整原片复核前应依次恢复所有分包。
+
 ## 同一飞控多轮起降
 
 [常驻十点计划](resident.yaml)在同一 SITL、MAVROS、机载控制、地面控制器、校准服务、Odin 会话和本机上位机进程内飞两轮。每轮重新订阅专用服务、收取新 02/03，使用新票据、媒体库、编码器和输出目录。整段真值、下视和控制记录沿同一条时间轴连续采样。云台录像每轮从 PTS 零开始，[工作台](../workbench/gimbal.py)按曝光时刻切换文件，轮间无曝光处留空。

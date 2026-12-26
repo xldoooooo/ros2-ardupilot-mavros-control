@@ -341,3 +341,124 @@ def test_wrong_pts_is_a_movie_error_even_when_count_matches(demo):
     assert sortie["gates"]["recording"] is False
     assert sortie["products"]["gimbal_left"]["first_bad"] == rows[-1]["t"]
     assert sortie["gates"]["capture"] is True
+
+
+def archived_frame(root, *, camera="gimbal_right", seq=1, keep=False):
+    """Register one synthetic JPEG in an absent TAR. Real flight files are never used."""
+    row = next(
+        r
+        for r in map(json.loads, (root / "exposures.jsonl").read_text().splitlines())
+        if r["camera_id"] == camera and r["seq"] == seq
+    )
+    member = {key: row[key] for key in ("path", "sha256", "camera_id", "seq")}
+    index = root / "b-images-unit.json"
+    write_json(index, {"version": 1, "files": [member]})
+    archive = {
+        "name": "b-images-unit.tar",
+        "sha256": "ab" * 32,
+        "bytes": 10240,
+        "count": 1,
+        "first": {camera: seq},
+        "last": {camera: seq},
+        "index": index.name,
+        "index_sha256": sha256(index),
+    }
+    metadata = {
+        "version": 1,
+        "scope": "synthetic-jpeg",
+        "exposures_sha256": sha256(root / "exposures.jsonl"),
+        "rig_hash": row["rig_hash"],
+        "archives": [archive],
+    }
+    write_json(root / "original-archive.json", metadata)
+    if not keep:
+        (root / row["path"]).unlink()
+    return member, metadata
+
+
+def test_verified_archive_index_allows_pts_but_never_claims_local_jpeg_verification(demo):
+    member, _ = archived_frame(demo)
+    report = generate(demo, verify=True)
+    inventory = report["original_archive"]
+    assert inventory["index_valid"] and not inventory["archive_bytes_verified"]
+    assert inventory["exposures_sha256"] == sha256(demo / "exposures.jsonl")
+    assert inventory["offline"] == inventory["archives"][0]["offline"] == 1
+    assert not report["failures"] and not report["capture_issues"]
+    assert report["camera"]["gimbal_right"]["archived"] == 1
+    assert report["camera"]["gimbal_right"]["originals"] == 1
+    gates = report["rounds"][0]["gates"]
+    assert gates["capture"] is None and gates["recording"] and gates["receipts"]
+    script = (demo.parent / "review/run-0/frames-0.js").read_text()
+    chunk = json.loads("[" + script.removeprefix("reviewChunk(").removesuffix(");\n") + "]")[2]
+    frame = chunk[1][2]["gimbal_right"]
+    assert frame["archive"] == "b-images-unit.tar" and frame["restore_path"] == member["path"]
+    assert frame["seq"] == 1 and frame["sha256"] == member["sha256"]
+    assert frame["pts"] == 33 and frame["video"].endswith("/video.mp4") and frame["path"] is None
+
+
+@pytest.mark.parametrize("damage", ["log", "index", "wrong_hash", "wrong_path", "wrong_session", "range"])
+def test_archive_rejects_unbound_or_tampered_member(demo, damage):
+    member, metadata = archived_frame(demo)
+    archive = metadata["archives"][0]
+    if damage == "log":
+        metadata["exposures_sha256"] = "12" * 32
+    if damage == "index":
+        archive["index_sha256"] = "12" * 32
+    if damage == "range":
+        archive["first"] = {"gimbal_right": 0}
+    if damage == "wrong_session":
+        path = demo / "exposures.jsonl"
+        rows = list(map(json.loads, path.read_text().splitlines()))
+        rows[-1]["session_id"] = "foreign"
+        lines(path, rows)
+        metadata["exposures_sha256"] = sha256(path)
+    if damage in ("wrong_hash", "wrong_path"):
+        if damage == "wrong_hash":
+            member["sha256"] = "12" * 32
+        else:
+            member["path"] = "../frames/0000002.jpeg"
+        index = demo / archive["index"]
+        write_json(index, {"version": 1, "files": [member]})
+        archive["index_sha256"] = sha256(index)
+    write_json(demo / "original-archive.json", metadata)
+    report = generate(demo)
+    assert not report["original_archive"]["offline"]
+    assert report["rounds"][0]["gates"]["capture"] is False
+    assert any(r["camera_id"] == "gimbal_right" and r["seq"] == 1 for r in report["failures"])
+
+
+def test_offline_index_cannot_cover_an_unlisted_frame_or_a_missing_checkpoint(demo):
+    archived_frame(demo, camera="down", seq=0)
+    (demo / "rig_frames/gimbal_left/0000002.jpeg").unlink()
+    report = generate(demo)
+    assert report["rounds"][0]["gates"]["receipts"] is False
+    assert report["rounds"][0]["gates"]["capture"] is False
+    assert {(r["camera_id"], r["seq"]) for r in report["failures"]} == {("down", 0), ("gimbal_left", 1)}
+
+
+def test_restored_but_damaged_local_copy_cannot_be_hidden_by_archive(demo):
+    member, _ = archived_frame(demo, keep=True)
+    (demo / member["path"]).write_bytes(b"damaged test image")
+    report = generate(demo, verify=True)
+    assert not report["original_archive"]["offline"]
+    assert "摘要" in report["failures"][0]["reason"]
+    assert report["rounds"][0]["gates"]["capture"] is False
+
+
+def test_valid_original_on_disk_takes_priority_over_archive_registration(demo):
+    archived_frame(demo, keep=True)
+    report = generate(demo, verify=True)
+    assert report["original_archive"]["index_valid"]
+    assert report["original_archive"]["offline"] == 0
+    assert report["camera"]["gimbal_right"]["originals"] == 2
+    assert report["rounds"][0]["gates"]["capture"] is True
+
+
+def test_damaged_movie_cannot_stand_in_for_an_archived_jpeg(demo):
+    archived_frame(demo)
+    (demo / "media/cameras/gimbal_right/video.mp4").write_bytes(b"damaged test movie")
+    report = generate(demo)
+    assert report["rounds"][0]["gates"]["recording"] is False
+    script = (demo.parent / "review/run-0/frames-0.js").read_text()
+    assert '"archive":"b-images-unit.tar"' in script
+    assert "video.mp4" not in script

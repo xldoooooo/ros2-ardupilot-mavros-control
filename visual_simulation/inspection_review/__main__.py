@@ -11,7 +11,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("records", type=Path, nargs="+", help="隔离 SITL 记录或批次目录")
     parser.add_argument("--output", type=Path, required=True, help="新的验收页目录")
-    parser.add_argument("--verify-images", action="store_true", help="额外逐帧复算原片摘要并解码，默认只复核抓拍")
+    parser.add_argument(
+        "--verify-images", action="store_true", help="逐帧复核本机留存 JPEG 的摘要与解码，默认只复核抓拍"
+    )
     args = parser.parse_args()
     try:
         print(generate(args.records, args.output, verify_images=args.verify_images))

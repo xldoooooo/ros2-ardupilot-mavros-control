@@ -89,6 +89,7 @@ def video_product(name, item, folder, output, stamps, rig_hash):
         issues.append("录像文件缺失或路径越界")
     elif not item.get("video_sha256") or sha256(video) != item["video_sha256"]:
         issues.append("录像摘要缺失或不符")
+    movie_verified = not issues
     if not frames:
         issues.append("逐帧索引缺失或路径越界")
     if item.get("error"):
@@ -126,7 +127,7 @@ def video_product(name, item, folder, output, stamps, rig_hash):
                 mismatches += 1
                 if first_bad is None:
                     first_bad = row.get("t")
-            elif cap.retained_event and not cap.path:
+            elif (cap.retained_event or (cap.archive and movie_verified)) and not cap.path:
                 cap.pts_ms, cap.video = pts, video_url
             prev_seq, prev_pts = seq, pts
             count += 1
@@ -201,6 +202,9 @@ def gates(record, sortie):
     if record["landed"] is False:
         business = False
     checked = bool(pts) and all(p["id"] and not p["receipt_errors"] for p in pts)
+    captured = None if legacy else not record["capture_issues"] and not record["failures"]
+    if captured and record.get("original_archive", {}).get("offline"):
+        captured = None  # The local index matched. The remote original bytes were not checked.
     return {
         "business": business,
         "clearance": None if g.get("clearance_m") is None else not g.get("collision") and g["clearance_m"] > 0,
@@ -209,5 +213,5 @@ def gates(record, sortie):
         "recording": None
         if legacy or not products
         else all(not p["issues"] for p in products.values() if p.get("required")),
-        "capture": None if legacy else not record["capture_issues"] and not record["failures"],
+        "capture": captured,
     }

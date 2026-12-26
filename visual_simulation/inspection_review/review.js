@@ -134,7 +134,8 @@ function changeRound() {
   by("film").style.setProperty("--columns",Math.min(3,Math.max(1,cameraIDs.length)));
   by("film").innerHTML = cameraIDs.map(key => `<figure>
     <div class="pixels"><p>读取中…</p><img hidden alt="${esc(key)} 原片"><video hidden muted playsinline></video></div>
-    <figcaption><strong>${esc(lensName(key))}<small>${esc(key)}</small></strong><span></span></figcaption></figure>`).join("");
+    <figcaption><strong>${esc(lensName(key))}<small>${esc(key)}</small></strong><span></span></figcaption>
+    <div class="file-status" hidden></div></figure>`).join("");
   position = first;
   by("slider").min = first;
   by("slider").max = Math.max(first,stop - 1);
@@ -252,6 +253,7 @@ function showMissing(reason) {
     f.querySelector("p").hidden = false;
     f.querySelector("p").textContent = reason;
     f.querySelector("figcaption span").textContent = "—";
+    f.querySelector(".file-status").hidden = true;
   }
 }
 function drawVisibility(group) {
@@ -289,6 +291,13 @@ function cameraView(key, row, i, token) {
   const panel = by("film").children[i];
   const img = panel.querySelector("img"), video = panel.querySelector("video");
   const message = panel.querySelector("p"), label = panel.querySelector("figcaption span");
+  const archived = panel.querySelector(".file-status");
+  archived.hidden = !row?.archive;
+  if (row?.archive) {
+    archived.innerHTML = `<b>原片已离线归档 · 序号 ${esc(row.seq)}</b>
+      <code>${esc(row.archive)}</code><code>恢复至 ${esc(row.restore_path)}</code>`;
+    archived.title = "原片登记的 SHA-256 · " + row.sha256;
+  }
   message.hidden = false;
   img.hidden = video.hidden = true;
   if (!row || row.error) {
@@ -333,7 +342,7 @@ function cameraView(key, row, i, token) {
     else if (video.readyState >= 1) video.currentTime = row.pts/1000;
     label.textContent = `录像 · PTS ${row.pts} ms · #${row.seq}` + (record.legacy ? ` · Δ ${num(row.delta,2)} ms` : "");
   } else {
-    message.textContent = "缺少图像文件";
+    message.textContent = row.archive ? "此刻原片已离线，未找到可核对的录像帧" : "缺少图像文件";
   }
 }
 async function seek(n, t = null) {
@@ -494,12 +503,23 @@ function renderSections() {
   by("measurement").textContent = (record.verify_images ? "对留存原片逐帧核对摘要和解码。" :
     "按曝光索引检查原片路径，另核抓拍原片的摘要与解码。") +
     "采集和性能按整段会话统计，录像只列本轮。未订阅时隙不计缺失。源频率取曝光时刻，交付频率取接收时刻。";
-  const entries = Object.entries(record.camera);
-  by("cameras").innerHTML = table(["相机 ID","应收","实收","解码","缺失","未订阅","曝光索引","可用","原片","逆序",
+  const entries = Object.entries(record.camera), inventory = record.original_archive;
+  by("archives").hidden = !inventory;
+  if (inventory) {
+    const detail = inventory.index_valid ?
+      `有 ${inventory.offline} 张原片仅有离线归档登记。已核对本机索引与曝光日志，未复算归档包和包内原片的摘要。影像区按录像 PTS 预览，可按包名、序号及路径恢复原片。` :
+      "归档索引未通过核对。所有本机缺片都计入异常。";
+    by("archives").innerHTML = '<h3>原片离线归档</h3>' + empty(detail) + (inventory.archives.length ?
+      table(["交接包","索引登记","本机离线","包大小 MiB","逐片索引","包 SHA-256（登记值）"],
+        inventory.archives.map(a=>[esc(a.name),esc(a.count),esc(a.offline),num(a.bytes/1048576,3),
+          link(a.index_link,a.index),`<code>${esc(a.sha256)}</code>`])) : "");
+  }
+  const originalColumns = inventory ? ["索引可用","本机原片","离线归档"] : ["可用","原片"];
+  by("cameras").innerHTML = table(["相机 ID","应收","实收","解码","缺失","未订阅","曝光索引",...originalColumns,"逆序",
     "源 Hz","交付 Hz","队列峰值","最长交付间隔 ms","异常"], entries.map(([name,data])=>{
       const source = record.capture?.cameras?.[name] || {};
       return [esc(name),...["expected","delivered","decoded","missing","unsubscribed"].map(k=>esc(source[k])),
-        esc(data.indexed),esc(data.available),esc(data.originals),esc(data.out_of_order),
+        esc(data.indexed),esc(data.available),esc(data.originals),...(inventory?[esc(data.archived)]:[]),esc(data.out_of_order),
         num(data.source_hz,3),num(data.fps,3),esc(source.peak ?? data.queued?.max),num(data.interval_ms?.max),
         esc(Object.entries(data.errors).map(([k,n])=>`${k} × ${n}`).join(" · ") || "—")];
     }));
