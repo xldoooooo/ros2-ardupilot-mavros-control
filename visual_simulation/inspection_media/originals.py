@@ -5,6 +5,7 @@ No TAR member is passed to an extraction API or used as a filesystem destination
 """
 
 import argparse
+import errno
 import hashlib
 import json
 import os
@@ -22,6 +23,9 @@ _CHUNK = 1024 * 1024  # Bound streaming reads, including of a malformed TAR body
 _DIGEST = re.compile(r"[a-f0-9]{64}")
 _CAMERA = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_-]*")
 _NAME = re.compile(r"b-images-[A-Za-z0-9_-]+\.tar")
+# Only descriptor-relative operations can safely create missing originals.
+_PINNED = (os.open in os.supports_dir_fd and hasattr(os, "O_DIRECTORY")
+           and hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_NONBLOCK"))
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,7 +74,54 @@ def _directory(path, *, create=False):
         yield fd
 
 
+def _local_read(path):
+    """Read a trusted local export without dir_fd. Never use this check for writes."""
+    _require(".." not in path.parts, f"原片路径异常 {path}")
+    path = path.absolute()
+    if os.name == "nt":
+        reserved = getattr(os.path, "isreserved", lambda name: Path(name).is_reserved())
+        _require(re.fullmatch(r"[A-Za-z]:", path.drive) and all(
+            ":" not in part and not part.endswith((" ", ".")) and not reserved(part)
+            for part in path.parts[1:]), f"仅支持本地普通路径 {path}")
+
+    def identities():
+        result = []
+        for part in (*reversed(path.parents), path):
+            try:
+                info = part.lstat()
+            except FileNotFoundError:
+                result.append(None)
+                break
+            valid = stat.S_ISREG if part == path else stat.S_ISDIR
+            _require(valid(info.st_mode) and info.st_ino
+                     and not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT,
+                     f"不支持链接、重解析点或特殊文件 {part}")
+            result.append((info.st_dev, info.st_ino))
+        return result
+
+    # Only a consistently absent entry may fall back to a verified archive.
+    before = identities()
+    changed = f"打开期间路径发生变化 {path}"
+    if before[-1] is None:
+        _require(identities() == before, changed)
+        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), path)
+    try:
+        stream = path.open("rb")
+    except FileNotFoundError as exc:
+        raise ValueError(changed) from exc
+    try:
+        actual = os.fstat(stream.fileno())
+        _require(stat.S_ISREG(actual.st_mode) and (actual.st_dev, actual.st_ino) == before[-1]
+                 and identities() == before, changed)
+        return stream
+    except BaseException:
+        stream.close()
+        raise
+
+
 def _read(path):
+    if not _PINNED:
+        return _local_read(path)
     with _directory(path.parent) as parent:
         fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
     if not stat.S_ISREG(os.fstat(fd).st_mode):
@@ -326,8 +377,11 @@ def check_record(record, originals):
 def verify_original(record, row, originals=None):
     """Check the local source first. Only a missing entry permits a verified volume lookup."""
     name, size, digest = row["path"], row["jpeg_bytes"], row["sha256"]
+    _require(isinstance(name, str), "原片路径须为字符串")
     path = Path(name)
-    _require(not path.is_absolute() and ".." not in path.parts, f"原片路径异常 {name}")
+    _require(not path.anchor and ".." not in path.parts and path.as_posix() == name
+             and ":" not in name and "\\" not in name,
+             f"原片路径异常 {name}")
     try:
         stream = _read(record / path)
     except FileNotFoundError:
@@ -373,6 +427,9 @@ def process(action, record, archive, *, camera=None, seq=None):
     """Verify every byte of one named archive, even for a single-frame restore."""
     record, archive = Path(record), Path(archive)
     _require(action in ("verify", "restore"), "操作须为 verify 或 restore")
+    if action == "restore":
+        _require(_PINNED and os.mkdir in os.supports_dir_fd,
+                 "当前平台仅支持只读核验，请在 Linux 上恢复原片")
     catalog = load_archive(record)
     part = next((p for p in catalog.archives if p["name"] == archive.name), None)
     _require(part is not None, "该 TAR 不在本次记录清单中")

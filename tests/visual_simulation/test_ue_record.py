@@ -201,8 +201,6 @@ def test_checkpoint_down_is_distinct_from_a_verified_original(tmp_path, flight, 
 @pytest.fixture
 def verified_image(tmp_path, flight):
     """Verify one real USTAR image. Five other exposures have only local originals."""
-    if sys.platform == "win32":
-        pytest.skip("归档核验依赖 POSIX 目录文件描述符")
     import cv2
 
     from visual_simulation.inspection_media.originals import verify_volumes
@@ -211,7 +209,9 @@ def verified_image(tmp_path, flight):
     events = list(map(json.loads, log.read_text().splitlines()))
     image = events[0]
     path = flight / image["path"]
-    assert cv2.imwrite(str(path), np.zeros((image["height"], image["width"]), "u1"))
+    ok, jpeg = cv2.imencode(".jpg", np.zeros((image["height"], image["width"]), "u1"))
+    assert ok
+    path.write_bytes(jpeg.tobytes())
     image.update(sha256=sha256(path), jpeg_bytes=path.stat().st_size)
     _write(log, events)
     volume = tmp_path / "b-images-test.tar"
@@ -258,11 +258,17 @@ def test_verified_archive_cannot_mask_bad_files_or_identity(tmp_path, flight, ve
         image.write_bytes(bytes(len(data)))
     elif fault == "directory":
         image.mkdir()
-    elif fault == "link":
-        image.symlink_to(tmp_path / "missing")
-    elif fault == "parent_link":
-        real = image.parent.rename(tmp_path / "elsewhere")
-        image.parent.symlink_to(real, target_is_directory=True)
+    elif fault in ("link", "parent_link"):
+        try:
+            if fault == "link":
+                image.symlink_to(tmp_path / "missing")
+            else:
+                real = image.parent.rename(tmp_path / "elsewhere")
+                image.parent.symlink_to(real, target_is_directory=True)
+        except OSError as exc:
+            if getattr(exc, "winerror", None) == 1314:
+                pytest.skip("当前 Windows 账户无权创建测试符号链接")
+            raise
     elif fault == "root_alias":
         flight = flight / "frames" / ".."
     elif fault == "unarchived":

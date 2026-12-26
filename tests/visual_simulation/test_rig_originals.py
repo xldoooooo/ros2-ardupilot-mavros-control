@@ -3,21 +3,29 @@
 import hashlib
 import io
 import json
+import os
+import stat
 import subprocess
 import sys
 import tarfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import cv2
 import numpy as np
 import pytest
 
+from visual_simulation.inspection_media import originals
 from visual_simulation.inspection_media.originals import (
     VerifiedOriginals,
     load_archive,
     process,
+    verify_original,
     verify_volumes,
 )
+
+# Exercise malformed inputs even where restore is blocked before opening anything.
+_ACTION = "restore" if originals._PINNED and os.mkdir in os.supports_dir_fd else "verify"
 
 
 def _encode(value):
@@ -113,8 +121,6 @@ def _second_volume(package, seal_second=False):
 
 @pytest.mark.parametrize("seal_second", [False, True])
 def test_mixed_archive_binds_complete_log_and_sealed_parts(package, seal_second, monkeypatch):
-    from visual_simulation.inspection_media import originals
-
     record, tar, *_ = package
     log = record / "exposures.jsonl"
     other, row, _ = _second_volume(package, seal_second)
@@ -127,7 +133,8 @@ def test_mixed_archive_binds_complete_log_and_sealed_parts(package, seal_second,
         return read(path)
 
     monkeypatch.setattr(originals, "_read", counted)
-    assert process("restore", record, tar)["restored"] == 3
+    result = process(_ACTION, record, tar)
+    assert result["restored" if _ACTION == "restore" else "verified"] == 3
     assert reads == [log]
     assert process("verify", record, other)["verified"] == 1
     assert reads == [log, log]
@@ -138,8 +145,6 @@ def test_mixed_archive_binds_complete_log_and_sealed_parts(package, seal_second,
 
 
 def test_verified_originals_release_each_volume_before_requesting_the_next(package, monkeypatch):
-    from visual_simulation.inspection_media import originals
-
     record, first, _, members, _ = package
     second, row, size = _second_volume(package)
     read, opened = originals._read, {}
@@ -176,6 +181,59 @@ def test_verify_volumes_requires_exact_catalog_order(package, order):
     volumes = first, _second_volume(package)[0]
     with pytest.raises(ValueError):
         verify_volumes(record, (volumes[i] for i in order))
+
+
+@pytest.mark.parametrize("name", ["D:photo.jpeg", r"\photo.jpeg", "photo.jpeg:alt", "frames/../photo.jpeg"])
+def test_original_rejects_windows_aliases(tmp_path, name):
+    with pytest.raises(ValueError, match="原片路径"):
+        verify_original(tmp_path, {"path": name, "sha256": "0" * 64, "jpeg_bytes": 1})
+
+
+@pytest.mark.parametrize("fault", ["none", "removed", "different_handle", "parent_changed", "junction", "reparse"])
+def test_portable_read_requires_stable_local_files(package, monkeypatch, fault):
+    """Exercise the non-dir_fd reader even on Linux without needing junction privileges."""
+    monkeypatch.setattr(originals, "_PINNED", False)
+    record, volume, _, members, _ = package
+    proof = verify_volumes(record, [volume])
+    name, data = members[2]
+    row = {"path": name, "camera_id": "down", "seq": 0, "sha256": _sha(data), "jpeg_bytes": len(data)}
+    with pytest.raises(ValueError, match="Linux"):
+        process("restore", record, volume)
+    image = record / name
+    assert not image.parent.exists()
+    assert verify_original(record, row, proof) == volume.name
+    image.parent.mkdir()
+    image.write_bytes(data)
+    other = record / "copy.jpeg"
+    other.write_bytes(data)
+    lstat, read = Path.lstat, Path.open
+    opened = []
+
+    def inspect(path):
+        info = lstat(path)
+        if (fault == "junction" and path == image.parent) or (fault == "reparse" and path == image):
+            return SimpleNamespace(st_mode=info.st_mode, st_ino=info.st_ino, st_dev=info.st_dev,
+                                   st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT)
+        if fault == "parent_changed" and opened and path == image.parent:
+            return lstat(record)
+        return info
+
+    def intercept(path, *args, **kwargs):
+        assert path == image
+        if fault == "removed":
+            image.unlink()
+        stream = read(other if fault == "different_handle" else image, *args, **kwargs)
+        opened.append(stream)
+        return stream
+
+    monkeypatch.setattr(Path, "lstat", inspect)
+    monkeypatch.setattr(Path, "open", intercept)
+    if fault == "none":
+        assert verify_original(record, row, proof) is None
+    else:
+        with pytest.raises(ValueError, match="重解析点|路径发生变化"):
+            verify_original(record, row, proof)
+    assert all(stream.closed for stream in opened)
 
 
 def test_movie_source_uses_verified_directory_only_for_non_event_frames(package):
@@ -282,7 +340,7 @@ def test_handoff_uses_only_its_declared_exposure_binding(package, fault):
     members[0] = "handoff.json", _encode(note)
     pack()
     with pytest.raises(ValueError):
-        process("restore", record, tar)
+        process(_ACTION, record, tar)
     assert not (record / "frames").exists()
 
 
@@ -294,7 +352,12 @@ def test_cli_verify_restore_and_idempotence(package):
     command = [sys.executable, "-m", "visual_simulation.inspection_media.originals"]
     for action in ("verify", "restore"):
         result = subprocess.run([*command, action, str(record), str(tar), "--camera", "gimbal_left", "--seq", "4"],
-                                check=True, capture_output=True, text=True)
+                                check=False, capture_output=True, text=True)
+        if action == "restore" and _ACTION == "verify":
+            assert result.returncode and "Linux" in result.stderr
+            assert not (record / "rig_frames").exists()
+            return
+        result.check_returncode()
         row = json.loads(result.stdout)
         assert row["verified"] == 3 and row["selected"] == 1
         assert row["restored"] == int(action == "restore")
@@ -313,6 +376,7 @@ def test_cli_verify_restore_and_idempotence(package):
         process("restore", record, tar, seq=8)
 
 
+@pytest.mark.skipif(_ACTION == "verify", reason="恢复写入需要 POSIX 目录文件描述符")
 def test_conflict_and_symlinks_never_overwrite_or_redirect(package, tmp_path):
     record, tar, _, members, _ = package
     conflict = record / members[-1][0]
@@ -360,7 +424,7 @@ def test_unsafe_or_tampered_member_rejected_before_any_restore(package, attack):
         members[0] = "handoff.json", _encode(dict(json.loads(members[0][1]), rig_hash="f"*64))
     pack(suffix=b"x"*512 if attack == "trailing" else b"")
     with pytest.raises(ValueError):
-        process("restore", record, tar, camera="down", seq=0)
+        process(_ACTION, record, tar, camera="down", seq=0)
     assert not (record / "frames").exists()
 
 
@@ -390,5 +454,5 @@ def test_local_identity_and_catalog_validation(package, attack):
         catalog["scope"] = "unknown"
     (record / "original-archive.json").write_bytes(_encode(catalog))
     with pytest.raises(ValueError):
-        process("restore", record, tar)
+        process(_ACTION, record, tar)
     assert not (record / "frames").exists()
