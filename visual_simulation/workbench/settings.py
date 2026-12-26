@@ -187,7 +187,12 @@ class Settings(QDialog):
             self.rectify.setChecked(navigation[0]["output_mode"] == "rectified")
             self.residual.setValue(0)
             names = [f"{name} {camera['fps']:g} Hz" for name, camera in selected.items()]
-            self.rig_info.setText("  ·  ".join([rig["rig_hash"][:10], *names]))
+            description = "  ·  ".join([rig["rig_hash"][:10], *names])
+            if rig["aircraft_id"] == "03":
+                description += "\n03 预设展示云台在 −Y，旧科研镜头在 +Y。两者安装位置须分别核对。"
+            elif rig["aircraft_id"] == "04":
+                description += "\n04 预设左侧 +Y 用 gimbal2，右侧 −Y 用 gimbal。枢轴和光心均为仿真估计。"
+            self.rig_info.setText(description)
             self.rig_info.setToolTip(rig["rig_hash"])
         self._backend()
         self.error.clear()

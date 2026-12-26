@@ -145,6 +145,7 @@ class StationWindow(GroundStationWindow):
         self.auto_connect_checkbox.hide()
         self.login_autostart_checkbox.hide()
         self.reboot_fcu_button.hide()
+        self.restart_onboard_button.hide()
         self.operations.hardware_slot.hide()
         self.operations.communication_test_button.hide()
         self.operations.origin_settings_button.hide()

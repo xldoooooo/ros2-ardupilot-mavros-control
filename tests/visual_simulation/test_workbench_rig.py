@@ -78,6 +78,10 @@ def test_settings_preserve_frozen_assembly_and_require_one_backend(tmp_path, mon
     form.show()
     app.processEvents()
     assert form.updated() == cfg
+    assert "gimbal2" in form.rig_info.text() and "仿真估计" in form.rig_info.text()
+    form.rig.setCurrentText("03")
+    assert "−Y" in form.rig_info.text() and "旧科研镜头在 +Y" in form.rig_info.text()
+    form.rig.setCurrentText("04")
     assert not form.rate.isEnabled() and not form.calibration.isEnabled()
     form.ue.click()
     assert not form.gpu.isChecked()

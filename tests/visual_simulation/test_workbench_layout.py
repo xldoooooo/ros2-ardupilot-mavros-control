@@ -343,7 +343,7 @@ def test_v5_uses_local_waypoint_transport_and_renders_locked_progress(tmp_path):
 
 
 def test_v5_draft_cannot_move_prints_or_flip_opposite_rack_markers(bench, tmp_path):
-    from visual_simulation.render3d import _bounds, _textures
+    from visual_simulation.render3d import _bounds, _plate_backing, _textures
 
     original = bench.editor.scene
     draft = dict(original, waypoints=[{"x": 0., "y": 0., "z": 1.}])
@@ -356,7 +356,13 @@ def test_v5_draft_cannot_move_prints_or_flip_opposite_rack_markers(bench, tmp_pa
     assert len(plates) == len(targets)
     assert {t["normal_y"] for t in targets} == {-1, 1}
     for plate, target in zip(plates, targets):
-        y = target["center"][1] + target["normal_y"]*(target["size"][1]/2 + .0005)
+        sign, depth = target["normal_y"], target["size"][1]
+        y = target["center"][1] + sign * depth / 2
+        backing = _plate_backing(target)
+        mid = -backing["at"].z() / 100
+        half = backing["scale"].z() / 2
+        assert mid - sign * half == pytest.approx(y - sign * depth)
+        assert sign * (y - mid) > half > 0.
         assert plate["at"].z() == pytest.approx(-100*y)
         assert plate["rotation"].isIdentity() == (target["normal_y"] == -1)
     assert len(bench.editor.scene["waypoints"]) > 1

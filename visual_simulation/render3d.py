@@ -220,6 +220,15 @@ def _guides(scene):
             yield _beam(a, b, 0.015, "#1ba377")
 
 
+def _plate_backing(target):
+    """Recess only the displayed support. Keep the calibrated print and rear face fixed."""
+    x, y, z = target["center"]
+    w, d, h = target["size"]
+    normal = target.get("normal_y", -1)
+    gap = min(0.0005, d / 4)  # Depth separation prevents coplanar flicker even on a thin plate.
+    return solid([x, y - normal * gap / 2, z], [w, d - gap, h], "#26364a")
+
+
 def _textures(scene, lower, upper, folder):
     """Rasterize the same physical ground layers, oversampling each print locally."""
     # V5 and playback can overlay a different route. Its waypoints must never
@@ -259,7 +268,7 @@ def _textures(scene, lower, upper, folder):
         # A Qt +Z rectangle faces ENU -Y. Reverse both normal and reading order on the opposite rack.
         normal = target.get("normal_y", -1)
         rotation = QQuaternion.fromAxisAndAngle(0, 1, 0, 180) if normal > 0 else QQuaternion()
-        yield plane(f"target-{i}", board, [x, y + normal * (d/2 + 0.0005), h], [w, height], rotation)
+        yield plane(f"target-{i}", board, [x, y + normal * d/2, h], [w, height], rotation)
 
 
 class _Vertices(QQuick3DGeometry):
@@ -353,7 +362,7 @@ class WorldView(QQuickWidget):
             "plants": bool(world.get("crop")),
             "sections": {_section_key(b): _section(b) for b in static},
             "guides": list(_guides(scene)),
-            "targets": [solid(i["center"], i["size"], "#26364a") for i in world.get("targets", [])],
+            "targets": [_plate_backing(i) for i in world.get("targets", [])],
             "origin": position(world.get("origin", [0, 0, 0])),
             "asset": QUrl.fromLocalFile(str(asset)) if asset else "",
             "plane": QUrl.fromLocalFile(str(plane)) if plane else "",
