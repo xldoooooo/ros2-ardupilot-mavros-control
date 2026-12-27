@@ -54,7 +54,9 @@ print(save_rig(rig, sys.argv[1])["rig_hash"])
 PY
 ```
 
-在默认 04 上派生的摘要以 `68f590618a0a` 开头。明确指定这个文件时，搭配 `--experiment inspection04-ue --backend ue` 保持标准光照网格 2。若同时用 `inspection04`、`--backend ue` 和显式装配，预检会显示 MegaLights 关闭。只有显式指定 `video.ue_mega: 0` 才会启用全网格，见[双厂复跑](../multihall.md)。
+从 `04-ue` 保留原装配名派生的摘要以 `68f590618a0a` 开头。明确指定这个文件时，搭配 `--experiment inspection04-ue --backend ue` 保持标准光照网格 2。若同时用 `inspection04`、`--backend ue` 和显式装配，预检会显示 MegaLights 关闭。只有显式指定 `video.ue_mega: 0` 才会启用全网格，见[双厂复跑](../multihall.md)。
+
+复现 [EGL 异频对照](../platform-results.md#egl-工程相机)时，改用 `rig = editable_rig("04")`，另设 `rig["rig_id"] = "inspection-04-mixed"`，文件名用 `04-mixed.json`。同样只把下视改为 60 Hz，保留 8333.333 µs 曝光。这样生成的摘要以 `f649b2a4de64` 开头。用 `--experiment inspection04 --backend egl` 和该装配的显式路径运行。
 
 下视取自 [refresh](refresh.yaml)，1920×1200，FCU 前 107 mm、下 15 mm，安装为机械估计。两侧型号均为 1920×1080、水平视角 70° 的合成镜头。04 按 [airframe03.py](../ue/airframe03.py) 的估算几何取两处枢轴 (0.008, ±0.031, 0.102) m。镜筒光心相对各自枢轴沿外侧再移 17 mm。平飞零位的光心为 (0.008, ±0.048, 0.102) m。关节只转动镜筒和这段 17 mm 杆臂。该估算不能当成实机测量。
 
