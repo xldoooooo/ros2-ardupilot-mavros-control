@@ -358,11 +358,14 @@ def test_clean_process_offline_core_without_private_inputs(tmp_path):
     code = """
 import sys
 from visual_simulation.__main__ import main
+from visual_simulation.ue.StrawberrySim.Source import storage_guard
 from visual_simulation.recording import Recording
 from visual_simulation.metrics import evaluate
 from pathlib import Path
 import json
 base = Path(sys.argv[1])
+storage_guard.LOCAL = base
+storage_guard.DB = base / "test.sqlite3"
 folder = base/'sample'
 assert main(['run', '--camera', 'standard', '--scene', 'broken', '--output', str(folder)]) == 0
 assert main(['replay', '--record', str(folder), '--output', str(base/'observations.jsonl')]) == 0

@@ -32,7 +32,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..camera import Projection, Renderer, image_camera, load_camera, scene_camera
-from ..capacity import capture_summary
+from ..capacity import capture_summary, check_storage
 from ..experiment import load_experiment, navigation_lenses
 from ..field import FlightReplay
 from ..frames import read_results
@@ -1388,7 +1388,9 @@ class WorkbenchWindow(QMainWindow):
                 program, args = explorer(self.editor.scene, self.temp.name)
                 text = f"{self.context.text()}\n{program}\n{' '.join(args)}"
             else:
-                text = describe(self._input(), output=RUNS)
+                spec = self._input()
+                check_storage(spec, RUNS)
+                text = describe(spec, output=RUNS)
             details(self, selection + " · 预检", text)
         except (RuntimeError, *FILE_ERRORS) as exc:
             self.warn(f"预检未通过  {exc}")
@@ -1473,6 +1475,7 @@ class WorkbenchWindow(QMainWindow):
             missing = resources(spec)
             if missing:
                 raise ValueError("预检未通过 · " + " · ".join(missing))
+            check_storage(spec, RUNS)
             options = spec["experiment"]
             if options["calibration"]:
                 options["calibration"] = spec["calibration"]

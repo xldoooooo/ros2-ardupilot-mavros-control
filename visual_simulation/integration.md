@@ -41,7 +41,7 @@ plan=visual_simulation/experiments/preview-matrix.yaml
 env -u DISPLAY -u WAYLAND_DISPLAY "$p" -m visual_simulation batch "$plan" --output visual_simulation/local/my-batch
 ```
 
-计划顶层的 `jobs` 指定同时运行的实例上限，默认 1。命令行 `--jobs N` 覆盖计划，续跑时可单独调低并发数。Qt 后台实验按同一计划执行。先用 `--preflight` 看各例有效装配、保留范围、每块盘的新增容量和并发写入量。日志、临时数据与回放另留空间。预检不获取控制锁。
+计划顶层的 `jobs` 指定同时运行的实例上限，默认 1。命令行 `--jobs N` 覆盖计划，续跑时可单独调低并发数。Qt 后台实验按同一计划执行。先用 `--preflight` 看各例有效装配、保留范围、每块盘的新增容量和并发写入量。正常启动和续跑也会在创建新记录前执行[同盘容量检查](storage.md)。并发任务共享预留，检查失败时先核对已结束的记录。预检不获取控制锁。
 
 本机 EGL 开发回归可把下面的计划放在 `visual_simulation/local/pairs.yaml`，再执行 `.venv/bin/python -m visual_simulation batch visual_simulation/local/pairs.yaml --output visual_simulation/local/pairs-01`。默认 `checkpoints`，各路实际曝光、解码、视觉和录像不变。视觉研究选 `events`。正式验收、专项压力测试和数据集制作显式设 `rig_retention: full`，使用 `--jobs 1`。
 

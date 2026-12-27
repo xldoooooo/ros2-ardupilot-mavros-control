@@ -26,6 +26,7 @@ from ..factory.rig import Motion, Rig
 from ..inspection_media.gimbal import Gimbal, PlateReader
 from ..scene import load_scene
 from .bridge import LOCAL_VIEWER_FLAGS, SITES, replay_packets, state_packet
+from .StrawberrySim.Source import storage_guard
 
 # One complete JPEG per request. A corrupt length must not trigger a multi-GB allocation.
 REPLY = struct.Struct("<II")  # exposure number, JPEG byte count
@@ -404,6 +405,28 @@ def replay(channel, source, site, sensors, output, *, start=0, count=None, strid
     return summary
 
 
+def _replay_size(args):
+    """Budget one JPEG per selected camera and state before starting the renderer."""
+    from ..cameras.schema import load_rig, select
+    from ..capacity import _JPEG_BPP
+
+    if args.count:
+        count = args.count
+    else:
+        if args.replay.is_dir():
+            rows = json.loads((args.replay / "summary.json").read_bytes())["state_count"]
+        else:
+            with args.replay.open("rb") as source:
+                rows = sum(1 for _ in source)
+        count = len(range(args.start, rows, args.stride))
+    if args.camera_rig:
+        cameras = select(load_rig(args.camera_rig), args.sensors)
+        pixels = sum(c["width"] * c["height"] for c in cameras.values())
+    else:
+        pixels = sum(w * h for name, (w, h) in SIZES.items() if args.sensors in (name, "both"))
+    return count * (pixels * _JPEG_BPP["ue"] + 4096) + 64 * 2**20
+
+
 def main():
     """Exercise a sample stream independently of Qt, SITL, the mission stack and ROS."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -458,17 +481,18 @@ def main():
                 if {"captures", "protocol_version", "rig_hash"} & json.loads(next(source, "{}")).keys():
                     raise ValueError("多实例记录需要 --camera-rig，不能使用旧双路协议")
         output = args.output.resolve()
-        output.mkdir(parents=True, exist_ok=True)
-        if any(output.iterdir()):
-            raise FileExistsError(f"输出目录非空 {output}")
-        if args.camera_rig:
-            from .multicam import replay_rig
+        with storage_guard.reserve([(output, _replay_size(args))]):
+            output.mkdir(parents=True, exist_ok=True)
+            if any(output.iterdir()):
+                raise FileExistsError(f"输出目录非空 {output}")
+            if args.camera_rig:
+                from .multicam import replay_rig
 
-            summary = replay_rig(args, output)
-        else:
-            with viewer(args.farm, args.sensors, output, args.port, observer=args.observer, mega=args.mega) as channel:
-                summary = replay(channel, args.replay, args.farm, args.sensors, output,
-                                 start=args.start, count=args.count, stride=args.stride)
+                summary = replay_rig(args, output)
+            else:
+                with viewer(args.farm, args.sensors, output, args.port, observer=args.observer, mega=args.mega) as channel:
+                    summary = replay(channel, args.replay, args.farm, args.sensors, output,
+                                     start=args.start, count=args.count, stride=args.stride)
         print(json.dumps(summary, indent=2))
     except (ValueError, TypeError, OSError, RuntimeError, KeyError) as exc:
         parser.error(f"UE 图像回读失败  {exc}")

@@ -14,8 +14,11 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import uuid
 from contextlib import contextmanager
 from pathlib import Path
+
+from .StrawberrySim.Source import storage_guard
 
 PROJECT = Path(__file__).resolve().parent / "StrawberrySim"
 HOST = "desktop-hz"
@@ -88,6 +91,26 @@ def ps(command, *, check=True, tunnel=None, _control=None):
 def sftp(lines, *, _control=None):
     subprocess.run(["sftp", "-q", "-b", "-", *_link(_control), HOST], input="\n".join(lines) + "\n",
                    check=True, text=True, stdout=subprocess.DEVNULL)
+
+
+@contextmanager
+def upload_budget(size, **channel):
+    """The receiving F: drive owns the reservation, even when SFTP uses another process."""
+    token = uuid.uuid4().hex
+    guard = ("& 'F:/UE/Workspace/Env9/Scripts/python.exe' -B -X utf8 "
+             "'F:/UE/Workspace/ros2-ardupilot-sitl-hardware/visual_simulation/ue/"
+             "StrawberrySim/Source/storage_guard.py'")
+    result = ps(f"{guard} --claim {token} --pid 0 --write F:/UE/Exchange {size}\n"
+                "if ($LASTEXITCODE) {throw 'HZ storage preflight failed'}", **channel)
+    if result.stdout:
+        print(result.stdout.strip(), file=sys.stderr)
+    try:
+        yield
+    finally:
+        try:
+            ps(f"{guard} --release {token}\nif ($LASTEXITCODE) {{throw 'HZ release failed'}}", **channel)
+        except (OSError, subprocess.CalledProcessError) as exc:
+            print(f"HZ 容量预留 {token} 未确认释放，最长保留 24 小时 · {exc}", file=sys.stderr)
 
 
 def _verify_route():
@@ -177,13 +200,14 @@ foreach ($name in @(""" + paths + r""")) {
     if (Test-Path -LiteralPath $src) {
         Get-ChildItem -LiteralPath $src -Recurse -File | ForEach-Object {
             $rel=$_.FullName.Substring($root.Length+1).Replace('\','/')
-            $hashes[$rel]=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLower()
+            $hashes[$rel]=@((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLower(), $_.Length)
         }
     }
 }
 ConvertTo-Json -InputObject $hashes -Compress
 """)
-    return json.loads(result.stdout)
+    rows = json.loads(result.stdout)
+    return {n: v[0] for n, v in rows.items()}, {n: v[1] for n, v in rows.items()}
 
 
 def changed(source, target, base):
@@ -200,7 +224,7 @@ def safe_name(name):
     return name
 
 
-def fetch(source, dest, items, base):
+def fetch(source, dest, items, base, sizes):
     """Fetch verified files through a temporary sibling, leaving local edits intact."""
     current = {}
     for n in items:
@@ -212,39 +236,49 @@ def fetch(source, dest, items, base):
     changes = changed(items, current, base)
     if not changes:
         return
-    dest.mkdir(exist_ok=True, parents=True)
-    with tempfile.TemporaryDirectory(dir=dest) as temp:
-        lines = []
-        for n in changes:
-            (Path(temp) / n).parent.mkdir(exist_ok=True, parents=True)
-            lines.append(f'get "/{source}/{n}" "{temp}/{n}"')
-        sftp(lines)
-        for n, h in changes.items():
-            file = Path(temp) / n
-            if digest(file) != h:
-                raise RuntimeError(n)
-            (dest / n).parent.mkdir(exist_ok=True, parents=True)
-            # Windows SFTP assigns executable bits to binary materials and images.
-            file.chmod(0o644)
-            file.replace(dest / n)
+    with storage_guard.reserve([(dest, sum(sizes[n] for n in changes))]):
+        dest.mkdir(exist_ok=True, parents=True)
+        with tempfile.TemporaryDirectory(dir=dest) as temp:
+            _fetch_changes(source, dest, changes, temp)
+
+
+def _fetch_changes(source, dest, changes, temp):
+    """Stage and verify all changes inside the reserved destination."""
+    lines = []
+    for n in changes:
+        (Path(temp) / n).parent.mkdir(exist_ok=True, parents=True)
+        lines.append(f'get "/{source}/{n}" "{temp}/{n}"')
+    sftp(lines)
+    for n, h in changes.items():
+        file = Path(temp) / n
+        if digest(file) != h:
+            raise RuntimeError(n)
+        (dest / n).parent.mkdir(exist_ok=True, parents=True)
+        # Windows SFTP assigns executable bits to binary materials and images.
+        file.chmod(0o644)
+        file.replace(dest / n)
 
 
 def sync(local, remote, roots, state, *, pull=False):
     """Compare two manifests, then recheck each changed path on HZ before copying."""
     state.parent.mkdir(parents=True, exist_ok=True)
     base = json.loads(state.read_text()) if state.exists() else {}
-    here, there = files_at(local, roots), inventory(remote, roots)
+    here = files_at(local, roots)
+    there, sizes = inventory(remote, roots)
     if pull:
         there = {n: h for n, h in there.items() if n.startswith("Content/Farm/") and
                  n.endswith((".umap", ".uasset"))}
-        fetch(remote, local, there, base)
+        fetch(remote, local, there, base, sizes)
         base.update(there)
     else:
         changes = changed(here, there, base)
         print(f"{remote}  {len(changes)}/{len(here)} 待同步，保留 {len(there.keys()-here.keys())} 个远端独有文件",
               flush=True)
         if changes:
-            with tempfile.TemporaryDirectory() as tmp:
+            # Local TAR and remote TAR plus the expanded transfer tree can coexist.
+            size = 10240 + sum((local / n).stat().st_size + 4096 for n in changes)
+            with storage_guard.reserve([(tempfile.gettempdir(), size)]), upload_budget(size * 2), \
+                    tempfile.TemporaryDirectory() as tmp:
                 name = Path(tmp).name
                 archive = Path(tmp) / "source.tar"
                 manifest = Path(tmp) / "check.json"
@@ -285,9 +319,9 @@ Remove-Item -LiteralPath $temp -Recurse
 def collect(name, output):
     """Collect just this run, including failed builds and partially completed captures."""
     root = BENCH + "/" + name
-    files = inventory(root, ["."])
+    files, sizes = inventory(root, ["."])
     fetch(root, output / name, {n: h for n, h in files.items()
-          if n.endswith((".png", ".jpg", ".txt", ".log", ".rc", ".jsonl", ".csv", ".mp4", ".json", ".tar"))}, {})
+          if n.endswith((".png", ".jpg", ".txt", ".log", ".rc", ".jsonl", ".csv", ".mp4", ".json", ".tar"))}, {}, sizes)
 
 
 def main():

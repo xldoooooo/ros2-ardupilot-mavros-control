@@ -129,7 +129,7 @@ def test_exchange_download_checks_bytes_before_publish(tmp_path, monkeypatch):
     monkeypatch.setattr(hz, "preflight", lambda: None)
     source = tmp_path / "source"
     source.write_bytes(b"good")
-    monkeypatch.setattr(exchange, "_remote_hash", lambda path: hz.digest(source))
+    monkeypatch.setattr(exchange, "_remote_hash", lambda path: f"{hz.digest(source)}\n{source.stat().st_size}")
     received = tmp_path / "from-hz" / "linux-08.tar"
 
     def receive(lines):

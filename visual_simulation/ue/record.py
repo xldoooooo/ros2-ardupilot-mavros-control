@@ -20,13 +20,13 @@ from ..factory import checked_asset
 from ..factory.rig import Motion, Rig
 from ..geometry import boxes_at
 from ..inspection_media.handoff import jpeg_receipt, transient_jpeg
-from ..inspection_media.volume_io import local_proof
 from ..inspection_media.originals import (
     add_source_options,
     check_record,
     source_proof,
     verify_original,
 )
+from ..inspection_media.volume_io import local_proof
 from ..layout import layout_digests
 from ..recording import FLIGHT_FIELDS, file_digest, sha256, write_json
 from ..replay import exposure_time_matches, recorded_metrics, recording_inputs
@@ -41,6 +41,7 @@ from .bridge import (
     state_parts,
     valid_replay_source,
 )
+from .StrawberrySim.Source import storage_guard
 
 # UE loads both files into memory. Offsets and TArray lengths are signed int32.
 MAX_BIN = (1 << 31) - 1
@@ -490,8 +491,12 @@ def export(record, output, *, max_bin_bytes=DEFAULT_BIN, originals=None):
         meta["plan_hash"] = identity["plan_hash"]
     capture = manifest["rig_capture"]
     origin = capture["origin_source_ns"]
-    output.parent.mkdir(exist_ok=True, parents=True)
-    with TemporaryDirectory(dir=output.parent) as tmp:
+    # Sparse states, header and indices. Rounds can have very different vegetation motion.
+    exposures = sum(c["expected"] for c in capture["cameras"].values())
+    with ExitStack() as budget:
+        budget.enter_context(storage_guard.reserve([(output, exposures * 65536 + 64 * 2**20)]))
+        output.parent.mkdir(exist_ok=True, parents=True)
+        tmp = budget.enter_context(TemporaryDirectory(dir=output.parent))
         directory = Path(tmp) / "data"
         directory.mkdir()
         with (closing(_sort_exposures(record)) as events,

@@ -23,7 +23,13 @@ from ground_station_core.models import (
 )
 from ground_station_core.process_manager import CleanupReport
 
-from .capacity import capture_line
+from .capacity import (
+    capture_line,
+    check_storage,
+    storage_estimate,
+    storage_guard,
+    writes,
+)
 from .experiment import experiment_fields
 from .preflight import describe, prepare
 from .recording import ROOT, write_json
@@ -84,6 +90,8 @@ class Session:
 
     def summary(self, missing=None):
         """Present the exact inputs that will be handed to the isolated worker."""
+        if not missing:
+            check_storage(self.spec, self.root, manual=True)
         return describe(self.spec, manual=True, output=self.root, missing=missing)
 
     def results_after(self, sequence):
@@ -112,6 +120,18 @@ class Session:
         return True
 
     def _run(self, status, done):
+        """Reserve before opening the station socket, through worker shutdown."""
+        try:
+            requests = writes([storage_estimate(self.spec, self.path, manual=True)])
+            with storage_guard.reserve(requests):
+                self._receive(status, done)
+        except (OSError, ValueError, RuntimeError) as exc:
+            with self.lock:
+                self.error = str(exc)
+                self.busy = False
+            done(False, self.error)
+
+    def _receive(self, status, done):
         """Receive display data outside the Qt thread, retaining every command outcome."""
         notified = False
         try:

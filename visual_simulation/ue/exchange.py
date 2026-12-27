@@ -12,6 +12,7 @@ from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 
 from . import hz
+from .StrawberrySim.Source import storage_guard
 
 # Both endpoints use the producer's name, independent of the direction of SFTP.
 LOCAL = Path(__file__).resolve().parents[1] / "local/ue-exchange"
@@ -105,6 +106,7 @@ foreach ($item in @('{EXCHANGE}','{task_root}',$dir,$target)) {{
 if (Test-Path -LiteralPath $target) {{
     if (!(Test-Path -LiteralPath $target -PathType Leaf)) {{ throw "Not a file $target" }}
     (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash.ToLower()
+    (Get-Item -LiteralPath $target).Length
 }}
 """, **channel).stdout.strip()
 
@@ -137,7 +139,8 @@ def transfer(action, name, *, task=None, own_archive=None, own_replay=None, batc
 def _deliver(local, remote, upload, expected, channel):
     """Recheck the named file on every request, including after an ambiguous previous result."""
     name = local.name
-    there = _remote_hash(remote, **channel)
+    digest, _, length = _remote_hash(remote, **channel).partition("\n")
+    there = digest.strip()
     if not upload and not there:
         raise FileNotFoundError(remote)
     if expected is not None and there != expected:
@@ -152,21 +155,25 @@ def _deliver(local, remote, upload, expected, channel):
         return source
     if upload:
         temp = f"{remote}.{uuid.uuid4().hex}.partial"
-        hz.ps(f"New-Item -ItemType Directory -Path (Split-Path '{remote}') -Force | Out-Null", **channel)
-        hz.sftp([f'put "{local}" "/{temp}"'], **channel)
-        hz.ps(f"""
+        with hz.upload_budget(local.stat().st_size, **channel):
+            hz.ps(f"New-Item -ItemType Directory -Path (Split-Path '{remote}') -Force | Out-Null", **channel)
+            hz.sftp([f'put "{local}" "/{temp}"'], **channel)
+            hz.ps(f"""
 if ((Get-FileHash -LiteralPath '{temp}').Hash -ne '{source}') {{ throw 'Upload hash mismatch' }}
 [IO.File]::Move('{temp}', '{remote}')
 """, **channel)
     else:
-        local.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=local.parent) as stage:
-            temp = Path(stage) / name
-            hz.sftp([f'get "/{remote}" "{temp}"'], **channel)
-            if temp.is_symlink() or not temp.is_file() or hz.digest(temp) != source:
-                raise RuntimeError(f"下载校验失败 {name}")
-            temp.chmod(0o600)
-            os.link(temp, local)  # Atomic and fails if a concurrent receiver already published.
+        if not length.isdecimal():
+            raise ValueError(f"容量预检未通过 · HZ 交付文件大小未知 {name}")
+        with storage_guard.reserve([(local, int(length))]):
+            local.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=local.parent) as stage:
+                temp = Path(stage) / name
+                hz.sftp([f'get "/{remote}" "{temp}"'], **channel)
+                if temp.is_symlink() or not temp.is_file() or hz.digest(temp) != source:
+                    raise RuntimeError(f"下载校验失败 {name}")
+                temp.chmod(0o600)
+                os.link(temp, local)  # Atomic and fails if a concurrent receiver already published.
     return source
 
 

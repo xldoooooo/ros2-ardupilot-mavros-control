@@ -18,13 +18,14 @@ from visual_simulation.ue import exchange
 _NAME = "b-images-fuyang-01-a12bc34-001.tar"
 _DATA = b"synthetic archive fixture"
 _SHA = hashlib.sha256(_DATA).hexdigest()
+_REMOTE_INFO = f"{_SHA}\n{len(_DATA)}"
 
 
 @pytest.fixture
 def cable(tmp_path, monkeypatch):
     """Replace every HZ entry point, including host and strict key preflight."""
     link = Mock()
-    link.ps.return_value = SimpleNamespace(stdout=_SHA + "\n")
+    link.ps.return_value = SimpleNamespace(stdout=_REMOTE_INFO + "\n")
     monkeypatch.setattr(exchange, "LOCAL", tmp_path)
     for method in ("preflight", "ps", "sftp"):
         monkeypatch.setattr(exchange.hz, method, getattr(link, method))
@@ -191,9 +192,11 @@ def test_exchange_push_still_uses_ubuntu_and_default_pull_still_uses_hz(tmp_path
     assert exchange.transfer("push", _NAME) == _SHA
     put, = cable.sftp.call_args.args[0]
     assert put.startswith(f'put "{local}" "/{exchange.REMOTE}/from-ubuntu/{_NAME}.')
-    assert "[IO.File]::Move" in cable.ps.call_args.args[0]
-    assert _SHA in cable.ps.call_args.args[0]
-    cable.ps.return_value.stdout = _SHA
+    assert f"--write F:/UE/Exchange {len(_DATA)}" in cable.ps.call_args_list[1].args[0]
+    assert "[IO.File]::Move" in cable.ps.call_args_list[-2].args[0]
+    assert _SHA in cable.ps.call_args_list[-2].args[0]
+    assert "--release" in cable.ps.call_args.args[0]
+    cable.ps.return_value.stdout = _REMOTE_INFO
     cable.sftp.side_effect = lambda lines: Path(shlex.split(lines[0])[-1]).write_bytes(_DATA)
     assert exchange.transfer("pull", _NAME) == _SHA
     get, = cable.sftp.call_args.args[0]
@@ -216,8 +219,8 @@ def test_task_separates_both_producers_and_preserves_existing_deliveries(tmp_pat
     assert "ReparsePoint" in check and exchange.REMOTE not in check
     put, = cable.sftp.call_args.args[0]
     assert put.startswith(f'put "{local}" "/{remote}/from-ubuntu/{_NAME}.')
-    assert f"'{remote}/from-ubuntu/{_NAME}')" in cable.ps.call_args.args[0]
-    cable.ps.return_value.stdout = _SHA
+    assert f"'{remote}/from-ubuntu/{_NAME}')" in cable.ps.call_args_list[-2].args[0]
+    cable.ps.return_value.stdout = _REMOTE_INFO
     assert exchange.transfer("pull", _NAME, task=10, own_archive=_SHA) == _SHA
     assert f"$target='{remote}/from-ubuntu/{_NAME}'" in cable.ps.call_args.args[0]
     cable.sftp.assert_called_once()
@@ -292,6 +295,8 @@ def batch_cable(tmp_path, monkeypatch):
         else:
             command = script(args)
             op = "hash" if "$target=" in command else "mkdir" if "New-Item" in command else "publish"
+            if "--claim" in command or "--release" in command:
+                op = "claim" if "--claim" in command else "release"
             if op == "hash":
                 assert "ReparsePoint" in command and "Task10/from-ubuntu" in command
                 if state.overlap:
@@ -353,11 +358,11 @@ def test_batch_never_replays_a_lost_publish_reply(batch_cable):
         with pytest.raises(RuntimeError, match="未重投"):
             exchange.transfer("push", _NAME, task=10, batch=batch)
         first, = state.masters
-        assert state.calls == [(first.control, op) for op in ("ls", "hash", "mkdir", "put", "publish")]
+        assert state.calls == [(first.control, op) for op in ("ls", "hash", "claim", "mkdir", "put", "publish", "release")]
         assert exchange.transfer("push", _NAME, task=10, batch=batch) == _SHA
         second = state.masters[1]
         assert first.control != second.control and state.route.call_count == 2
-        assert state.calls[5:] == [(second.control, "ls"), (second.control, "hash")]
+        assert state.calls[7:] == [(second.control, "ls"), (second.control, "hash")]
     for master in state.masters:
         master.terminate.assert_called_once()
         master.__exit__.assert_called_once()

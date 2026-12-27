@@ -10,13 +10,20 @@ import itertools
 import json
 import sys
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, nullcontext
 from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
 
 import yaml
 
+from .capacity import (
+    batch_storage_summary,
+    check_storage,
+    storage_estimate,
+    storage_guard,
+    writes,
+)
 from .experiment import RIG_RETENTION, experiment_fields, load_experiment
 from .inspection_media.volume_io import check_volume_frame, read_jpeg, volume_location
 from .metrics import evaluate, export
@@ -43,7 +50,19 @@ def run_experiment(mode, scene, camera, experiment, output, seed, *, flight=None
     spec["path"] = str(folder)
     if batch is not None:
         spec["batch_jobs"] = batch.jobs
+    if mode == "flight" and source:
+        spec["duration_s"] = source["duration_s"]
     _report_preflight(spec, folder)
+    # The batch parent already owns the reservation for all pending cases.
+    budget = nullcontext() if batch else storage_guard.reserve(writes([storage_estimate(spec, folder)]))
+    spec.pop("duration_s", None)
+    with budget:
+        return _execute(spec, folder, flight, source, batch)
+
+
+def _execute(spec, folder, flight, source, batch):
+    """Keep the reservation until the worker has exited and the metrics are written."""
+    mode, opts = spec["mode"], spec["experiment"]
     if mode in ("sample", "flight"):
         if mode == "flight" and (flight is None or not source):
             raise ValueError("实飞轨迹请用 from-log 导入")
@@ -490,38 +509,43 @@ def _batch(path, output, resume=False, *, preflight=False, jobs=None):
             raise ValueError("续跑需用 --output 指定已有 plan.json 的目录")
         if json.loads((output / "plan.json").read_text()) != plan:
             raise ValueError("原批处理计划与当前配置不一致，请换用空目录")
-    if preflight:
-        from .capacity import batch_storage_summary, storage_estimate
-
-        failures = []
-        estimates = []
-        completed = _completed(output, resume)
-        reserved = _reserved(names, completed)
-        for case in cases:
-            print(f"预检 · {case['name']}", flush=True)
-            try:
-                values, scene, fingerprint = _resolve(path, case)
-                prior = completed.get(case["name"], {})
-                folder = _case_folder(output, case["name"], prior, fingerprint, reserved) if output else None
-                spec = prepare(values.get("mode", "sample"), scene, values["camera"], values["experiment"],
-                               values.get("seed", 42))
-                _report_preflight(spec, folder)
-                if not prior.get("passed"):
-                    estimates.append(storage_estimate(spec, folder))
-            except (TypeError, ValueError, OSError, RuntimeError, yaml.YAMLError) as exc:
-                failures.append(f"{case['name']} · {exc}")
-        if failures:
-            raise ValueError("\n".join(failures))
-        print(batch_storage_summary(estimates, jobs), flush=True)
-        return 0
     output = output or _destination()
-    output.mkdir(parents=True, exist_ok=resume)
-    with (output / ".batch.lock").open("a") as lock:
+    failures = []
+    estimates = []
+    completed = _completed(output, resume)
+    reserved = _reserved(names, completed)
+    for case in cases:
+        if preflight:
+            print(f"预检 · {case['name']}", flush=True)
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            raise RuntimeError("已有进程正在运行该批次") from exc
-        return _cases(path, plan, cases, names, output, resume, jobs)
+            values, scene, fingerprint = _resolve(path, case)
+            prior = completed.get(case["name"], {})
+            folder = _case_folder(output, case["name"], prior, fingerprint, reserved)
+            if not preflight and prior.get("passed"):
+                continue
+            spec = prepare(values.get("mode", "sample"), scene, values["camera"], values["experiment"],
+                           values.get("seed", 42))
+            if preflight:
+                _report_preflight(spec, folder)
+            if not prior.get("passed"):
+                estimates.append(storage_estimate(spec, folder))
+        except (TypeError, ValueError, OSError, RuntimeError, yaml.YAMLError) as exc:
+            failures.append(f"{case['name']} · {exc}")
+    if failures:
+        raise ValueError("\n".join(failures))
+    print(batch_storage_summary(estimates, jobs), flush=True)
+    requests = writes(estimates)
+    if preflight:
+        storage_guard.claim(requests)
+        return 0
+    with storage_guard.reserve(requests):
+        output.mkdir(parents=True, exist_ok=resume)
+        with (output / ".batch.lock").open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise RuntimeError("已有进程正在运行该批次") from exc
+            return _cases(path, plan, cases, names, output, resume, jobs)
 
 
 def _input_digest(scene, experiment, camera, calibration):
@@ -818,6 +842,7 @@ def main(args=None):
             spec = prepare(opt.mode, opt.scene, opt.camera, experiment, opt.seed)
             folder = output_directory(opt.output or _destination(), opt.mode, spec["experiment"])
             _report_preflight(spec, folder)
+            check_storage(spec, folder)
             return 0
         return run_experiment(
             opt.mode, opt.scene, opt.camera, experiment, opt.output or _destination(), opt.seed

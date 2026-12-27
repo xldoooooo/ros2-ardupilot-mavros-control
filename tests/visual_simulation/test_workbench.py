@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sys
 import time
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -377,11 +380,22 @@ def test_clone_sitl_settings_and_inspect_cli_without_starting_it(window, tmp_pat
         w._done(130)
 
 
-@pytest.mark.integration
-def test_launch_and_cancel_only_the_offline_cli(window, tmp_path, monkeypatch):
-    from visual_simulation.workbench import processes
+@pytest.fixture
+def cli_output(tmp_path, monkeypatch):
+    """The real child cannot inherit Python mocks. Prefer an independent test volume."""
+    from visual_simulation.workbench import processes, window
 
-    monkeypatch.setattr(processes, "RUNS", tmp_path)
+    # The slow cancellation trajectory must pass preflight for the full 2.7 GiB run.
+    shm = Path("/dev/shm")
+    parent = shm if shm.is_mount() and shutil.disk_usage(shm).free >= 4 * 2**30 else tmp_path
+    with TemporaryDirectory(dir=parent) as output:
+        monkeypatch.setattr(processes, "RUNS", Path(output))
+        monkeypatch.setattr(window, "RUNS", Path(output))
+        yield
+
+
+@pytest.mark.integration
+def test_launch_and_cancel_only_the_offline_cli(window, cli_output):
     w = window
     w.mode.setCurrentText("定姿样例")
     w.pose.controls[1].setValue(.245)

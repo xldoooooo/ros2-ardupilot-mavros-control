@@ -1,31 +1,43 @@
-"""Advisory storage estimates and live counters for the existing camera pipelines."""
+"""Per-volume camera estimates, launch budgets and live counters."""
 
 import math
 import shutil
 from collections import Counter
 from heapq import nlargest
+from itertools import pairwise
 from pathlib import Path
 
 from .cameras.schema import OUTPUTS, select
 from .inspection_media.handoff import transient_jpeg
 from .recording import ROOT
+from .ue.StrawberrySim.Source import storage_guard
 
 # Upper ends rounded up from the two full-site 04 JPEG archive indices, in bytes per pixel.
 _JPEG_BPP = {"egl": .19, "ue": .40}
 # At 1 m/s, the two routes spent about 3.45 extra seconds per waypoint.
 _STOP_S = 3.45
 _NAV_S = 19  # The downcam ran 558–559 extra frames at 30 Hz outside the video.
+_LOG_BYTES = 64 * 2**20  # Minimum per-record allowance for metadata, logs and indices.
+_MANUAL_S = 30 * 60  # Allow a full-site session when a manual route has no end time.
 
 
-def _single(spec, span):
+def _single(spec, span, seconds):
     """Use the original image grid and the highest scheduled rate for legacy runs."""
     cfg, lens = spec["experiment"], spec["camera"]
     video = cfg["video"]
     fps = max([video["fps"], *(rate for _, rate in video["fps_changes"])])
-    seconds = 60
-    if spec["mode"] == "sample" and (cfg["sample"]["pose"] is not None or not spec["scene"]["waypoints"]):
-        seconds = cfg["sample"]["hold_s"]
-        span = f"定姿 {seconds:g} 秒"
+    if spec["mode"] == "sample":
+        options = cfg["sample"]
+        points = spec["scene"]["waypoints"] if options["pose"] is None else []
+        seconds = max(1, len(points)) * max(.01, options["hold_s"])
+        for a, b in pairwise(points):
+            length = math.dist([a[k] for k in "xyz"], [b[k] for k in "xyz"])
+            yaw = math.radians(b.get("yaw_deg", 0) - a.get("yaw_deg", 0))
+            seconds += max(length / options["speed_m_s"], abs(math.remainder(yaw, math.tau))) + .02
+        span = f"样例约 {seconds:g} 秒"
+    elif "duration_s" in spec:
+        seconds = spec["duration_s"]
+        span = f"回放约 {seconds:g} 秒"
     png = spec["mode"] == "sample" and not video["effects"].get("jpeg_quality")
     bpp = 3 if png else _JPEG_BPP.get(video["backend"], _JPEG_BPP["egl"])
     image = lens["width"] * lens["height"] * bpp
@@ -42,11 +54,12 @@ def _single(spec, span):
 
 
 def _payload(spec, manual):
-    """Estimate one frozen plan or one minute of continuous subscription."""
+    """Estimate one frozen plan or an explicit continuous subscription window."""
     cfg = spec["experiment"]
-    span = "手动时长未定，按持续订阅 1 分钟" if manual else "按持续订阅 1 分钟"
+    seconds = _MANUAL_S if manual else 60
+    span = ("手动时长未定，" if manual else "") + f"按持续订阅 {seconds//60} 分钟"
     if not cfg["camera_rig"]:
-        return _single(spec, span)
+        return _single(spec, span, seconds)
     plan = spec["scene"].get("inspection_plan") if cfg["inspection"] and not manual else None
     if plan:
         rounds = len(cfg["inspection_rounds"]) or 1
@@ -54,7 +67,7 @@ def _payload(spec, manual):
         photos = rounds * len(plan["checkpoints"])
         span = f"约 {seconds / 60:.1f} 分钟录像"
     else:
-        seconds, photos = 60, 0
+        photos = 0
     retention = cfg.get("rig_retention", "full")
     if retention != "full":
         span += f"，{photos} 次抓拍" if plan else "，抓拍原片另计"
@@ -107,19 +120,41 @@ def storage_estimate(spec, output=None, *, manual=False):
     span, sizes, rates = _payload(spec, manual)
     root = Path(output or spec.get("path") or ROOT / "visual_simulation/local/runs").expanduser()
     volumes, issues = {}, []
-    for folder, size in sizes.items():
+    for folder, size in {".": 0, **sizes}.items():
         name = "记录" if folder == "." else folder
+        rate = rates.get(folder, 0)
         try:
             device, free = _volume(root / folder)
         except OSError as exc:
-            issues.append(f"{name} 累计 {_space(size)}，持续写入 {_space(rates[folder])}/s，可用空间未知 · {exc}")
+            issues.append(f"{name} 累计 {_space(size)}，持续写入 {_space(rate)}/s，可用空间未知 · {exc}")
             continue
         entry = volumes.setdefault(device, {"path": root / folder, "names": [], "size": 0, "rate": 0, "free": free})
         entry["names"].append(name)
         entry["size"] += size
-        entry["rate"] += rates[folder]
+        entry["rate"] += rate
         entry["free"] = min(entry["free"], free)
     return span, volumes, issues
+
+
+def writes(estimates):
+    """Reject unknown destinations and include a log allowance on each recording drive."""
+    requests = []
+    for _, volumes, issues in estimates:
+        if issues:
+            raise ValueError("容量预检未通过 · " + " · ".join(issues))
+        for entry in volumes.values():
+            size = entry["size"]
+            if "记录" in entry["names"]:
+                size += _LOG_BYTES
+            if size * 1.25 > entry["free"]:
+                raise ValueError(f"容量预检未通过 · {entry['path']} 可用空间不足")
+            requests.append((entry["path"], size))
+    return requests
+
+
+def check_storage(spec, output, *, manual=False):
+    """Dry check for interactive previews. The actual launcher reserves again."""
+    return storage_guard.claim(writes([storage_estimate(spec, output, manual=manual)]))
 
 
 def _available(need, free):
@@ -131,7 +166,7 @@ def storage_summary(spec, output=None, *, manual=False):
     """Group all destinations on each device so shared archive mounts count free space once."""
     span, volumes, issues = storage_estimate(spec, output, manual=manual)
     content = "原片与录像" if spec["experiment"]["inspection"] else "原片"
-    lines = [f"{content}估算 · {span} · 按仿真时间计算，日志与分卷另计", *issues]
+    lines = [f"{content}估算 · {span} · 按仿真时间计算，预检另计日志和 25% 余量", *issues]
     for entry in volumes.values():
         need, free = entry["size"], entry["free"]
         lines.append(f"{'+'.join(entry['names'])} 累计 {_space(need)}，持续写入 {_space(entry['rate'])}/s，"
