@@ -237,6 +237,56 @@ def test_compact_silhouettes_recede_at_full_vigor_without_scaling_the_tray(kit, 
             assert reach - inset > .008
 
 
+@pytest.mark.parametrize("tier", [0, 1, 2])
+def test_aisle_edge_includes_both_recessed_and_outstretched_fans(kit, tier):
+    _, parts = kit
+    for plants in (2, 3):
+        group = [(p, levels) for name, (p, levels) in parts.items()
+                 if name.startswith(f"crop-strawberry-{tier}-") and len(p["plants"]) == plants]
+        for lod in range(4):
+            reaches = []
+            for part, levels in group:
+                v, _ = levels[lod]
+                # The buds on fruit trusses also sample a green foliar tile.
+                whorl = np.array([j["kind"] == "leaf" for j in part["joints"]])
+                tile = np.floor(v[:, 6:8] * 8) @ [1, 8]
+                blade = whorl[v[:, 8].astype(int)] & (tile >= 48) & (tile <= 51)
+                reaches.append(-v[blade, 1].min())
+            assert min(reaches) < -.009
+            assert .035 < max(reaches) <= .055
+
+
+def test_strawberry_organ_selection_keeps_complete_blades_and_pedicels(kit):
+    _, parts = kit
+    for name, (part, levels) in parts.items():
+        if not name.startswith("crop-strawberry-"):
+            continue
+        spans = part["organ_spans"]
+        assert 0 < len(spans["basal"]) < 255
+        for key in ("flowers", "decorative_flowers", "berries"):
+            assert len(spans[key]) == len(part[key])
+        for lod, (v, indices) in enumerate(levels):
+            # No triangle may bridge the part of a branch omitted by the
+            # display sliders and the stalk or other organs left behind.
+            owners = np.zeros(len(v), dtype=np.int32)
+            label = 0
+            for key, organs in spans.items():
+                for i, levels_by_organ in enumerate(organs):
+                    a, b = levels_by_organ[lod]
+                    assert 0 <= a < b <= len(v) and not owners[a:b].any()
+                    label += 1
+                    owners[a:b] = label
+                    points = v[a:b]
+                    if key == "basal":
+                        assert points[:, 1].min() > .023
+                        assert points[:, 2].max() < .143 and points[:, 2].mean() < .097
+                        assert not np.any(points[:, 13] == 4)
+                    else:
+                        assert np.all(points[:, 8] == part[key][i]["joint"])
+                        assert np.any(points[:, 13] == 4) == (key == "berries")
+            assert not np.ptp(owners[indices.reshape(-1, 3)], axis=1).any()
+
+
 @pytest.mark.parametrize("tier,leaves,area", [(1, 1113, 11.60), (2, 1677, 18.10)])
 def test_outer_leaves_form_gaps_and_groups_without_thinning_the_canopy(kit, tier, leaves, area):
     """Measure the fitted blades, not just the choices made before clearance."""

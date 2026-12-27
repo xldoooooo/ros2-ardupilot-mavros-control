@@ -157,11 +157,112 @@ static bool HarvestProfiles(const TMap<FString, FObject>& Parts, TArray<FFarmHar
             !Other->TryGetNumberField(TEXT("compactness"), Alternate) ||
             !(Compact >= 0. && Compact <= 1. && Alternate >= 0. && Alternate <= 1.)) return false;
         const int32 Plants = 2 + I % 2;
+        auto Setback = [](const FObject& Model, double Shape)
+        {
+            double Metres;
+            return Model->TryGetNumberField(TEXT("setback_m"), Metres)
+                 ? FMath::Clamp(Metres / .074, 0., 1.) : Shape;
+        };
         Out.Add({FMath::Min(1., Fruit->Num() / (3.6 * Plants)),
-                 FMath::Min(1., (Blooms->Num() + Decorative->Num()) / (1.6 * Plants)), Compact, Alternate});
+                 FMath::Min(1., (Blooms->Num() + Decorative->Num()) / (1.6 * Plants)), Compact, Alternate,
+                 Setback(Part, Compact), Setback(Other, Alternate)});
     }
     return true;
 }
+
+// Each organ occupies a contiguous vertex interval from its own pedicel
+// to its tip. Select it once per prototype, before binding bee targets.
+// The four LODs have different intervals but exactly the same organ order.
+struct FSeasonalCrop
+{
+    struct FLevel
+    {
+        TArray<FIntPoint> Basal, Hidden;
+
+        bool Apply(FProcMeshSection& Section) const
+        {
+            auto& Vertices = Section.ProcVertexBuffer;
+            for (int32 Id = 0; Id < Basal.Num(); ++Id)
+            {
+                const auto& Span = Basal[Id];
+                if (Span.Y > Vertices.Num() || Id >= 254) return false;
+                for (int32 I = Span.X; I < Span.Y; ++I) Vertices[I].Color.A = uint8(Id + 1);
+            }
+            if (Hidden.IsEmpty()) return true;
+            TArray<int32> Remap;
+            Remap.SetNumZeroed(Vertices.Num());
+            for (const auto& Span : Hidden)
+            {
+                if (Span.Y > Vertices.Num()) return false;
+                for (int32 I = Span.X; I < Span.Y; ++I) Remap[I] = INDEX_NONE;
+            }
+            int32 Count = 0;
+            for (int32 I = 0; I < Vertices.Num(); ++I)
+            {
+                if (Remap[I] == INDEX_NONE) continue;
+                if (I != Count) Vertices[Count] = Vertices[I];
+                Remap[I] = Count++;
+            }
+            Vertices.SetNum(Count, EAllowShrinking::No);
+            auto& Indices = Section.ProcIndexBuffer;
+            int32 Write = 0;
+            for (int32 I = 0; I < Indices.Num(); I += 3)
+            {
+                const int32 A = Remap[Indices[I]], B = Remap[Indices[I+1]], C = Remap[Indices[I+2]];
+                if (A == INDEX_NONE && B == INDEX_NONE && C == INDEX_NONE) continue;
+                if (A < 0 || B < 0 || C < 0) return false;
+                Indices[Write++] = A;
+                Indices[Write++] = B;
+                Indices[Write++] = C;
+            }
+            Indices.SetNum(Write, EAllowShrinking::No);
+            return Write > 0;
+        }
+    };
+    FLevel Levels[4];
+
+    bool Select(FJsonObject& Part, const FFarmMapDisplay& Display)
+    {
+        const FObject* Spans;
+        if (!Part.TryGetObjectField(TEXT("organ_spans"), Spans)) return false;
+        const double Seed = Part.GetIntegerField(TEXT("seed")) * .7548776662466927;
+        auto Read = [&](const TCHAR* Key, double Rate, double Offset, bool Age = false)
+        {
+            using FList = TArray<TSharedPtr<FJsonValue>>;
+            const FList *Ranges, *Anchors = nullptr;
+            if (!(*Spans)->TryGetArrayField(Key, Ranges) ||
+                (!Age && (!Part.TryGetArrayField(Key, Anchors) || Anchors->Num() != Ranges->Num()))) return false;
+            FList Kept;
+            for (int32 Id = 0; Id < Ranges->Num(); ++Id)
+            {
+                // Distribute thresholds over the branch. Alternate leaf
+                // poses and vigor tiers of one seed retain the same organs.
+                if (!Age && FMath::Frac(Seed + Offset + Id * .61803398875) < 2. * Rate)
+                {
+                    Kept.Add((*Anchors)[Id]);
+                    continue;
+                }
+                const FList* Lods;
+                if (!(*Ranges)[Id]->TryGetArray(Lods) || Lods->Num() != 4) return false;
+                for (int32 L = 0; L < 4; ++L)
+                {
+                    const FList* Pair;
+                    FIntPoint Span;
+                    if (!(*Lods)[L]->TryGetArray(Pair) || Pair->Num() != 2 ||
+                        !(*Pair)[0]->TryGetNumber(Span.X) || !(*Pair)[1]->TryGetNumber(Span.Y) ||
+                        Span.X < 0 || Span.Y <= Span.X) return false;
+                    (Age ? Levels[L].Basal : Levels[L].Hidden).Add(Span);
+                }
+            }
+            if (!Age && Kept.Num() != Anchors->Num()) Part.SetArrayField(Key, MoveTemp(Kept));
+            return true;
+        };
+        return Read(TEXT("basal"), 0., 0., true) &&
+               Read(TEXT("berries"), Display.FruitSet, .163) &&
+               Read(TEXT("flowers"), Display.BloomRate, .431) &&
+               Read(TEXT("decorative_flowers"), Display.BloomRate, .812);
+    }
+};
 
 struct FSurface
 {
@@ -194,7 +295,8 @@ struct FGroup
 
 UStaticMesh* Prototype(const FJsonObject& Part, const FJsonObject& Library,
                        FArchive& Geometry, UMaterialInterface* Parent, UMaterialInterface* Fruit,
-                       int32 SingleLevel = INDEX_NONE, TArray<FVector2f>* Limits = nullptr)
+                       int32 SingleLevel = INDEX_NONE, TArray<FVector2f>* Limits = nullptr,
+                       const FSeasonalCrop* Season = nullptr)
 {
     const auto& Meshes = Library.GetArrayField(TEXT("meshes"));
     TArray<int32> Ids{Part.GetIntegerField(TEXT("mesh"))};
@@ -246,6 +348,7 @@ UStaticMesh* Prototype(const FJsonObject& Part, const FJsonObject& Library,
                 Skin = true;
             }
         }
+        if (Season && !Season->Levels[SingleLevel].Apply(Sections[I])) return nullptr;
         if (Limits)
         {
             // Canopy.ush adds w * (translation + twist * lever). Take the
@@ -449,17 +552,19 @@ bool FFarmSite::Build(AFarmMode& Owner, FString& Error)
     if (Alternates)
         for (auto& Item : Plan)
             if (Item.bAlternateLeaves) Item.Name += TEXT("-leaf");
-    if (Exhibit && FParse::Param(FarmArguments(), TEXT("FarmGrowthAudit")))
-    {
-        FString Csv(TEXT("aisle,rack,north,level,bay,patch,plants,part,leaf_tone,maturity\n"));
-        for (const auto& Item : Plan)
-            if (Item.Name.StartsWith(TEXT("crop-strawberry-")))
-                Csv.Appendf(TEXT("%d,%d,%d,%d,%d,%d,%d,%s,%.6f,%.6f\n"), Item.Aisle, Item.Rack,
-                            int32(Item.bNorth), Item.Level, Item.Bay, Item.Patch, Item.PlantCount,
-                            *Item.Name, Item.CropTone.X, Item.CropTone.Y);
-        if (!FFileHelper::SaveStringToFile(Csv, *(Owner.Output / TEXT("growth.csv")),
-                                          FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM)) return false;
-    }
+    TMap<FString, FSeasonalCrop> Seasons;
+    if (Exhibit)
+        for (const auto& Entry : Parts)
+            if (Entry.Key.StartsWith(TEXT("crop-strawberry-")) && Entry.Value->HasField(TEXT("organ_spans")) &&
+                !Seasons.Add(Entry.Key).Select(*Entry.Value, Map.Display))
+            {
+                Error = TEXT("草莓花果数据不完整  ") + Entry.Key;
+                return false;
+            }
+    const bool Audit = Exhibit && FParse::Param(FarmArguments(), TEXT("FarmGrowthAudit"));
+    FString Csv;
+    if (Audit)
+        Csv = TEXT("aisle,rack,north,level,bay,patch,plants,part,leaf_tone,maturity,berries,flowers,base,inner,leaf_age\n");
     FFarmBinding Binding;
     if (!Binding.Open(Map, Scene.Get(), Field, Error)) return false;
     Owner.Organs = Binding.Organs;
@@ -528,11 +633,23 @@ bool FFarmSite::Build(AFarmMode& Owner, FString& Error)
         {
             float Base = 0;
             if (!Binding.Place(Item, *Part, Base, Error)) return false;
+            if (Audit && Item.Name.StartsWith(TEXT("crop-strawberry-")))
+            {
+                const auto* Season = Seasons.Find(Item.Name);
+                Csv.Appendf(TEXT("%d,%d,%d,%d,%d,%d,%d,%s,%.6f,%.6f,%d,%d,%.0f,%d,%.4f\n"),
+                            Item.Aisle, Item.Rack, int32(Item.bNorth), Item.Level, Item.Bay, Item.Patch,
+                            Item.PlantCount, *Item.Name, Item.CropTone.X, Item.CropTone.Y,
+                            Part->GetArrayField(TEXT("berries")).Num(),
+                            Part->GetArrayField(TEXT("flowers")).Num() + Part->GetArrayField(TEXT("decorative_flowers")).Num(),
+                            Base, Season ? Season->Levels[0].Basal.Num() : 0, Map.Display.LeafAge);
+            }
             Group.Bases.Add(Base);
             Group.Tones.Add(Item.CropTone);
             Group.Circuits.Add(Lights.Index(Item));
         }
     }
+    if (Audit && !FFileHelper::SaveStringToFile(Csv, *(Owner.Output / TEXT("growth.csv")),
+                                               FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM)) return false;
     if (!Lights.Valid()) { Error = TEXT("灯具信息不完整"); return false; }
     const int32 Addresses = Binding.Indices.Num();
     auto* Indices = JointTable(Binding.Indices);
@@ -562,6 +679,7 @@ bool FFarmSite::Build(AFarmMode& Owner, FString& Error)
     Leaves->SetScalarParameterValue(TEXT("LeafScatter"), Scatter);
     Leaves->SetScalarParameterValue(TEXT("LeafSpecular"), Specular);
     Leaves->SetScalarParameterValue(TEXT("LeafCool"), Cool);
+    if (Exhibit) Leaves->SetScalarParameterValue(TEXT("LeafAge"), float(Map.Display.LeafAge));
     if (!FarmRaster())
     {
         float Chroma = .12f;
@@ -645,7 +763,7 @@ bool FFarmSite::Build(AFarmMode& Owner, FString& Error)
                 // Keep the animated MIDs on the mesh, including while all its instances sleep.
                 Mesh = Prototype(*Group.Part, *Library, *Geometry, Crop ? Leaves : Solid,
                                  HasFruit ? Fruit : nullptr, Crop ? Level : INDEX_NONE,
-                                 (Family && TraceMotion) ? &Family->JointLimits : nullptr);
+                                 (Family && TraceMotion) ? &Family->JointLimits : nullptr, Seasons.Find(Name));
                 if (!Mesh) { Error = TEXT("无效网格  ") + Name; return false; }
                 // The low-detail trough seals the service channel with a
                 // single face. Keep the open recess and its occlusion until

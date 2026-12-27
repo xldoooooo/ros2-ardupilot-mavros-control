@@ -22,6 +22,10 @@ bool Contract(const FFarmMap& Base)
         !Rejected([](auto& A){ A.Racks[0].Levels = 5; }) ||
         !Rejected([](auto& A){ A.Racks[0].X += .001; }) ||
         !Rejected([](auto& A){ A.PlantsPerM = 4.5; }) ||
+        !Rejected([](auto& A){ A.Display.FruitSet = -.01; }) ||
+        !Rejected([](auto& A){ A.Display.BloomRate = 1.01; }) ||
+        !Rejected([](auto& A){ A.Display.Ripeness = -.01; }) ||
+        !Rejected([](auto& A){ A.Display.LeafAge = 1.01; }) ||
         !Rejected([](auto& A){ A.East = A.Aisles[0].East + 2.3; }) ||
         !Rejected([](auto& A){ A.Aisles[0].WestOpen = false; }) ||
         !Rejected([](auto& A){ A.Tags[0].Centre.Y = .4; A.Tags[0].Yaw = 45; }) ||
@@ -45,6 +49,7 @@ bool Contract(const FFarmMap& Base)
     // defect keys and draft-only files must never replace a usable snapshot.
     auto Source = MakeShared<FJsonObject>();
     FJsonObject::Duplicate(Base.Root,Source);
+    Source->RemoveField(TEXT("presentation"));
     Source->GetArrayField(TEXT("lines"))[0]->AsObject()->RemoveField(TEXT("width"));
     auto D = MakeShared<FJsonObject>();
     D->SetStringField(TEXT("kind"),TEXT("dust"));
@@ -53,7 +58,8 @@ bool Contract(const FFarmMap& Base)
     FString Error;
     FFarmMap Loaded;
     if (!Loaded.ReadDocument(Source,Error) || Loaded.Tags[0].Defects.Num()!=1 ||
-        Loaded.Lines[0].Width != .015) return false;
+        Loaded.Lines[0].Width != .015 || Loaded.Display.FruitSet != .5 || Loaded.Display.BloomRate != .5 ||
+        Loaded.Display.Ripeness != .5 || Loaded.Display.LeafAge != .15) return false;
     const auto& Defect = Loaded.Tags[0].Defects[0];
     if (Defect.Seed != 0 || Defect.Strength != 1 || !Defect.Min.IsZero() || Defect.Max != FVector2D(1,1)) return false;
     FFarmMap Probe;
@@ -358,6 +364,29 @@ bool SFarmMapEditor::CheckStep(int32 Step, const FString& Output)
         UE_LOG(LogTemp, Display, TEXT("MapCheck core passed layout=%s revisions=%d..%d, 3 aisles, 4 racks, %d targets, %d points"),
                *M.LayoutId,M.Revision,M.Revision+1,M.Derived.Num(),M.PointCount);
         return true;
+    }
+    case 39: return Click(C::Tab,int32(Panel::Crop));
+    case 40: return Click(C::Plus,5) && Click(C::Minus,6) && Click(C::Field,7) && Modal == Dialog::Value;
+    case 41:
+        Type(TEXT("80"));
+        return Modal == Dialog::None && Near(M.Display.FruitSet,.55) &&
+               Near(M.Display.BloomRate,.45) && Near(M.Display.Ripeness,.8);
+    case 42: return Click(C::Minus,8) && Near(M.Display.LeafAge,.1) && !Draft.PendingPhysical && !Draft.LightingPending();
+    case 43:
+        Shot(TEXT("map-crop"));
+        return Click(C::Field,9) && Near(M.Display.FruitSet,.5) && Near(M.Display.BloomRate,.5) &&
+               Near(M.Display.Ripeness,.5) && Near(M.Display.LeafAge,.15);
+    case 44:
+    {
+        const FString File = Output / TEXT("three-crop.json");
+        const FString Identity = M.LayoutId;
+        const int32 OriginalRevision = M.Revision;
+        FFarmMap Saved;
+        FString Error;
+        return Click(C::Undo) && !Draft.PendingPhysical && Write(File,false) && Saved.Read(File,Error) &&
+               Saved.LayoutId == Identity && Saved.Revision == OriginalRevision &&
+               Near(Saved.Display.FruitSet,.55) && Near(Saved.Display.BloomRate,.45) &&
+               Near(Saved.Display.Ripeness,.8) && Near(Saved.Display.LeafAge,.1);
     }
     default: return false;
     }

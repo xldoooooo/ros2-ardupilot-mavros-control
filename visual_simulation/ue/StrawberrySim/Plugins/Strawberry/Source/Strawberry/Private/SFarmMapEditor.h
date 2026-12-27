@@ -32,7 +32,7 @@ class SFarmMapEditor : public SCompoundWidget
         {Group::Example, TEXT("tomato.json"), TEXT("番茄幼苗"), TEXT("幼苗种植示例")}
     };
     static constexpr int32 PresetCount = UE_ARRAY_COUNT(Presets);
-    static constexpr int32 BaseChecks = 39;
+    static constexpr int32 BaseChecks = 45;
 public:
     SLATE_BEGIN_ARGS(SFarmMapEditor) {}
     SLATE_END_ARGS()

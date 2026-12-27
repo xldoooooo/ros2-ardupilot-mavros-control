@@ -298,8 +298,15 @@ void FFarmMap::Validate()
         Flag({}, TEXT("作物参数无效，请检查品种、株距和外伸范围"));
     if (Species.Equals(TEXT("basil")))
         Flag({}, TEXT("本机没有罗勒模型，请选择草莓、生菜或番茄幼苗"));
-    if (Display.Vigor < 0 || Display.Vigor > 1)
-        Flag({}, TEXT("茂盛度须在 0 至 100% 之间"));
+    auto CheckRate = [&](double Value, const TCHAR* Label)
+    {
+        if (!(Value >= 0. && Value <= 1.)) Flag({}, FString(Label) + TEXT("须在 0 至 100% 之间"));
+    };
+    CheckRate(Display.Vigor, TEXT("茂盛度"));
+    CheckRate(Display.FruitSet, TEXT("结果率"));
+    CheckRate(Display.BloomRate, TEXT("开花率"));
+    CheckRate(Display.Ripeness, TEXT("成熟度"));
+    CheckRate(Display.LeafAge, TEXT("老枯叶比例"));
     constexpr double Tip = AirframeWidth / 2, Fan = .28;
     TArray<int32> Order;
     for (int32 I = 0; I < Racks.Num(); ++I) Order.Add(I);

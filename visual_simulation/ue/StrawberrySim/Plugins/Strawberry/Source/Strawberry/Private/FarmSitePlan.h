@@ -23,6 +23,7 @@ struct FFarmSiteInstance
 struct FFarmHarvestProfile
 {
     double Fruit, Flowers, Compact, Alternate;
+    double Setback, AlternateSetback;
 };
 
 // The decal painter samples the very same slab atlas column at worn edges.

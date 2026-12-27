@@ -46,7 +46,8 @@ def build(name, *, still=False):
             raise RuntimeError(channel)
 
     def connect(src, dest, pin):
-        if not LIB.connect_material_expressions(src, "", dest, pin):
+        src, output = src if isinstance(src, tuple) else (src, "")
+        if not LIB.connect_material_expressions(src, output, dest, pin):
             raise RuntimeError(f"Cannot connect {src.get_name()} to {pin}")
 
     def custom(y, code, size=3, **inputs):
@@ -163,12 +164,16 @@ def build(name, *, still=False):
             cluster = node("PerInstanceCustomData", -1740, 900, data_index=0)
             season = node("PerInstanceCustomData", -1740, 1000, data_index=1 if name == "Plant" else 2)
             shade = (SHADERS / "Pigment.ush").read_text()
-            berry = {"BerryTag": node("VertexColor", -1600, -1310)} if name == "Berry" else {}
+            tag = node("VertexColor", -1600, -1310)
+            # The default VertexColor output is RGB. Only alpha preserves
+            # a per-leaf byte without the mesh builder's sRGB conversion.
+            tags = ({"BerryTag": tag} if name == "Berry" else
+                    {"LeafTag": (tag, "A"), "LeafAge": scalar("LeafAge", 0, -1640)})
             surface = custom(-1200, f"#define FARM_SKIN {int(name == 'Berry')}\n{shade}\n#undef FARM_SKIN\n", 4,
                              Albedo=atlas, Relief=relief, Cluster=cluster, Season=season, First=first,
                              Joint=joint, Kind=kind, Coord=coord, Exhibit=exhibit,
                              Cool=scalar("LeafCool", 0, -1380),
-                             LeafPalette=scalar("LeafPalette", 0, -1510), **berry)
+                             LeafPalette=scalar("LeafPalette", 0, -1510), **tags)
             pigment = custom(-1080, "return Surface.rgb;", Surface=surface)
             put(custom(-850, "return Surface.a;", 1, Surface=surface), "ROUGHNESS")
             if name == "Plant":
@@ -209,8 +214,9 @@ def build(name, *, still=False):
                            Kind=kind, Spec=scalar("LeafSpecular", .25, 110)), "SPECULAR")
             else:
                 put(pigment, "BASE_COLOR")
-                put(custom(-180, "return Albedo * float3(1,.6,.46) * Relief.b;",
-                           Albedo=atlas, Relief=relief), "SUBSURFACE_COLOR")
+                put(custom(-180, """float3 pulp = lerp(Albedo,Pigment,saturate(abs(Season)-1));
+                           return pulp * float3(1,.6,.46) * Relief.b;""",
+                           Albedo=atlas, Relief=relief, Pigment=pigment, Season=season), "SUBSURFACE_COLOR")
                 put(custom(100, "return 1 - Relief.b * .65;", 1, Relief=relief), "OPACITY")
                 put(scalar("SkinSpecular", .50, 260), "SPECULAR")
             if moving:

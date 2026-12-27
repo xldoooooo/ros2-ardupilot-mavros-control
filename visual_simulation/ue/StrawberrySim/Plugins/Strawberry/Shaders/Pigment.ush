@@ -42,6 +42,7 @@ float ordinal = round(BerryTag.g * (255. / 32.));
         // Late patches still have an ivory shoulder and a small rosy tip.
         float late = saturate(-Season * 1.25) * (1 - .52 * age * smoothstep(.6,1.,v));
         skin = lerp(skin, pigment.r * float3(1.04,.87,.55), late);
+        skin = lerp(skin, pigment.r * float3(.76,.95,.41), saturate(-1 - Season));
     }
     else if (tile == 24)
     {
@@ -51,8 +52,15 @@ float ordinal = round(BerryTag.g * (255. / 32.));
     }
     else if (tile == 54)
     {
-        // Young green fruit lighten towards straw without turning red.
+        // At the default setting young green fruit only lighten towards straw.
         skin *= 1 + (age - .5) * float3(.34,.11,.48) + warmth * float3(.09,.03,-.07);
+    }
+    // Outside the natural shelf range the ripeness control can advance
+    // even white and green clusters. Keep the shoulder a little paler.
+    if (tile == 24 || tile == 54)
+    {
+        float red = saturate(Season - 1) * smoothstep(-.17, .24, v);
+        skin = lerp(skin, pigment.g * float3(1 + .19 * warmth,.032,.024), red);
     }
     pigment = lerp(pigment, skin, (1 - seed) * (1 - .46 * pocket));
 }
@@ -81,6 +89,30 @@ if ((Kind.y == 3 || Kind.y == 13) && blade)
     // The shelf and its neighbouring plants share a chlorophyll bias.
     // Both transmitted and reflected light use this same pigment.
     pigment *= 1 + site * Season * float3(.29,.155,-.075);
+    // Only low, sheltered blades have a valid byte. Every side and LOD
+    // shares the same id. No additional texture lookup or moving noise.
+    float tag = round(LeafTag * 255.);
+    [branch] if (site * LeafAge > 0 && tag > 0 && tag < 255)
+    {
+        uint h = uint(round(abs(Cluster))) * 1664525u + uint(tag) * 747796405u;
+        h = (h ^ (h >> 16)) * 2246822519u;
+        h ^= h >> 13;
+        [branch] if (float(h & 65535u) < LeafAge * 65536.)
+        {
+            // Lose chlorophyll unevenly, starting at the teeth and tip.
+            // The top 15% of the independent age sample have dry margins.
+            float stage = float(h >> 16) / 65536.;
+            float2 uv = frac(Coord * 8);
+            float edge = max(abs(uv.x * 2 - 1), 1 - uv.y);
+            float fade = edge + .47 * (Relief.r - .59);
+            float yellow = saturate(.30 + .52 * stage + .58 * fade);
+            float dry = smoothstep(.85,1.,stage) * smoothstep(.19,.89,fade);
+            float3 straw = pigment.g * float3(1.40,1.22,.36);
+            float3 brown = pigment.g * float3(1.04,.49,.18);
+            pigment = lerp(lerp(pigment,straw,yellow),brown,dry);
+            rough += .11 * yellow + .14 * dry;
+        }
+    }
     if (Kind.y == 13)
         pigment = lerp(pigment, dot(pigment, float3(.213,.715,.072)), .09) * float3(1.24,1.16,1.28);
 }

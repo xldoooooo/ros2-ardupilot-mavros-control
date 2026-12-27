@@ -576,6 +576,10 @@ class _Crop:
         self.half, self.depth = length / 2, depth
         self.overhang, self.height = overhang, height
         self.compactness = 0.
+        self.setback = 0.
+        # One span per selectable organ in each LOD. The reference axes
+        # and blossom anchors stay identical when a branch is not shown.
+        self.spans = {key: [] for key in ("basal", "berries", "flowers", "decorative_flowers")}
         self.meshes = [PlantMesh(lod) for lod in range(4)]
         self.joints = []
         self.plants = []
@@ -595,7 +599,10 @@ class _Crop:
         if self.trusses and self.overhang < _HANGING_CLEARANCE:
             return 0.
         # A recessed rosette can still carry a truss outside the lip.
-        return self.overhang * (1. - .61 * self.compactness)
+        return self.overhang - self.setback
+
+    def mark(self, key, starts):
+        self.spans[key].append([[a, m.offset] for a, m in zip(starts, self.meshes)])
 
     def joint(self, kind, root, tip):
         self.joints.append({"kind": kind, "root": root.tolist(), "tip": tip.tolist()})
@@ -626,11 +633,17 @@ class _Crop:
                 if close:
                     _stem_cap(mesh, joint, points[-1], end)
 
-    def blade(self, joint, xyz, weight, tile, u, v, thickness, *, sheltered=False, corner=False, raised=False):
+    def blade(self, joint, xyz, weight, tile, u, v, thickness, *, sheltered=False, corner=False, raised=False,
+              basal=False):
         """Decimate the same folded blade and preserve the sampled terminal tip."""
         xyz, scale = _fit_blade(xyz, self.half, self.depth, self.leaf_room, self.height,
                                 self.trusses, self.canopy, sheltered, corner, raised)
         self.leaf_count += 1
+        # Only a complete sheltered leaflet may age. Hanging leaves also
+        # sit low, so neither height nor the shared motion joint suffices.
+        inner = basal and xyz[..., 1].min() > .024 and xyz[..., 2].max() < .142 and xyz[..., 2].mean() < .094
+        if inner:
+            start = [m.offset for m in self.meshes]
         size = xyz.shape[:2]
         axis = None
         if size[1] == 7:
@@ -681,6 +694,8 @@ class _Crop:
                 front, faces = surface
                 a, b, c = front[faces.reshape(-1, 3), :3].transpose(1, 0, 2)
                 self.leaf_area += float(np.linalg.norm(np.cross(b - a, c - a), axis=1).sum() / 2)
+        if inner:
+            self.mark("basal", start)
 
     def finish(self):
         roots = np.float32([j["root"] for j in self.joints])
@@ -785,6 +800,7 @@ def _truss(crop, root, x, rng, branch, pose):
         if hanging:
             bend += (0.007 if q < 2 else -0.003) * Y
         neck = crown - 0.22 * axis + 0.006 * Z
+        starts = [m.offset for m in crop.meshes]
         crop.stem(joint, (fork, bend, neck, crown), 0.00126 + radius * 0.023, 0.51 if q < 4 else 0.31, 1)
         crop.berries.append({"center": center.tolist(), "stage": tile, "joint": joint})
         for mesh in crop.meshes:
@@ -806,6 +822,7 @@ def _truss(crop, root, x, rng, branch, pose):
                 along = np.outer(normal @ axis, axis) / (axis @ axis)
                 berry[skin, 3:6] = _unit(axial * normal + (1 - gap - axial) * along)
             mesh.add(berry, indices)
+        crop.mark("berries", starts)
 
     # Partly opened buds on the lower fork droop between the fruit stems.
     for k in range(pose.integers(1, 3)):
@@ -861,6 +878,8 @@ def _fork_stem(crop, joint, points, radius, start, end):
 
 def _floret(crop, root, joint, node, start, tip, normal, radius, seed, bud, landing):
     """Grow a bud or open flower on a pedicel sharing its exact terminal weight."""
+    if not bud:
+        starts = [m.offset for m in crop.meshes]
     weight = 0.94 if landing else 0.75
     bend = node + 0.46 * (tip - node) + (0.014 if bud else 0.022) * Z
     neck = tip - (0.009 if bud else 0.016) * normal
@@ -906,6 +925,8 @@ def _floret(crop, root, joint, node, start, tip, normal, radius, seed, bud, land
                 outer = tip + radius * 0.35 * edge
                 pole = tip + radius * (0.018 * edge + 0.32 * normal)
                 mesh.grid(joint, np.stack((pole, outer)), weight, "bud", theta.T / tau, np.array([[0.9], [0.25]]))
+    if not bud:
+        crop.mark("flowers" if landing else "decorative_flowers", starts)
 
 
 def _bloom(crop, root, rng, branch):
@@ -1071,6 +1092,10 @@ def _strawberry(crop, full, root, rng, vigor, heading, springs, posture, hanging
             elevation = .130 + .044 * lift - spill * (.055 + .012 * lift)
             fork[1] += mature * (inset + recess - fork[1])
             fork[2] += mature * (elevation + .65 * recess - fork[2])
+        if crop.setback and not basal and not peripheral:
+            # Pull the upper fan back with its petiole before solving
+            # collisions. A turn at the tip alone leaves a clipped hedge.
+            fork[1] += .74 * crop.setback * np.clip((.23 - fork[1]) / .16, 0., 1.)
         if crop.compactness and not basal:
             # Lower the upper petioles before solving clearance. Do not
             # scale a whole tray, its shared seam or its fruit and flowers.
@@ -1096,7 +1121,10 @@ def _strawberry(crop, full, root, rng, vigor, heading, springs, posture, hanging
             clearance = .10 + .008 * bend
             fork[1] = max(fork[1], .156 + .009 * bend)
         fork[0] = np.clip(fork[0], -crop.half + clearance, crop.half - clearance)
-        fork[1] = np.clip(fork[1], 0.012 + 1.1 * recess - 0.011 * spill, crop.depth - 0.062)
+        # A very recessed sparse crown must leave the petiolule and its
+        # anchor inside the permitted volume, even before the mature flush.
+        near = .012 + 1.1 * recess - .011 * spill
+        fork[1] = np.clip(fork[1], max(near, .023 - crop.leaf_room), crop.depth - .062)
         d = fork - root
         points = (root, root + 0.46 * d[2] * Z, root + 0.65 * d + 0.027 * Z, fork)
         crop.stem(j, points, rng.uniform(0.0016, 0.0023), 0, 0.35, close=full < 0.5)
@@ -1170,7 +1198,7 @@ def _strawberry(crop, full, root, rng, vigor, heading, springs, posture, hanging
                 xyz[..., 2] = start[2] + (.42 if not lateral else .64) * (xyz[..., 2] - start[2])
             crop.blade(j, xyz, 0.4 + 0.6 * row, tile, u, v, 0.00016,
                        sheltered=sheltered, corner=outer and lateral == 0,
-                       raised=peripheral and not spill and density >= .5)
+                       raised=peripheral and not spill and density >= .5, basal=basal)
 
 
 def _plug(crop, root, spacing, depth, nursery):
@@ -1282,7 +1310,7 @@ def _tomato(crop, root, density, seed):
 
 
 def crop_patch(crop="strawberry", density=0.5, seed=0, length=0.5, depth=0.35, spacing=None, overhang=0.055,
-               *, detailed_edges=True, leaf_pose=0, compactness=0.):
+               *, detailed_edges=True, leaf_pose=0, compactness=0., setback=None):
     """Build four mesh levels. leaf_pose varies only strawberry foliage, never plant identity."""
     if crop not in SPACING:
         raise ValueError(f"Unknown crop {crop}")
@@ -1295,9 +1323,14 @@ def crop_patch(crop="strawberry", density=0.5, seed=0, length=0.5, depth=0.35, s
         raise ValueError("Invalid leaf pose")
     if not 0 <= compactness <= 1 or (compactness and crop != "strawberry"):
         raise ValueError("Invalid strawberry crown compactness")
+    if setback is None:
+        setback = .61 * compactness * overhang
+    if not 0 <= setback <= overhang + .024 or (setback and crop != "strawberry"):
+        raise ValueError("Invalid strawberry leaf setback")
     batch = _Crop(length, depth, overhang, 0.287 if crop == "strawberry" else 0.22,
                   detailed_edges and crop == "strawberry")
     batch.compactness = compactness
+    batch.setback = setback
     batch.height -= .082 * compactness
     # Two crowns and three crowns alternate at 20 cm pitch in the 50 cm kit.
     # The two neighbouring half-spacings add up exactly at a module boundary.
@@ -1337,5 +1370,7 @@ def crop_patch(crop="strawberry", density=0.5, seed=0, length=0.5, depth=0.35, s
             for crown in crowns:
                 _strawberry(batch, density, *crown, flush_only=newer)
     levels, stats = batch.finish()
+    if crop == "strawberry":
+        stats.update(setback_m=setback, organ_spans=batch.spans)
     stats.update(crop=crop, density=density, seed=seed, spacing_m=spacing)
     return levels, stats

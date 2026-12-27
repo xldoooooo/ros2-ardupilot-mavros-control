@@ -68,7 +68,12 @@ def test_still_graphs_share_pixel_inputs_without_motion_tables(monkeypatch):
         for graph in (moving, still):
             slots = {n.data_index for n in graph.nodes if n.kind is ue.MaterialExpressionPerInstanceCustomData}
             assert slots == {0, 1 if model == "M_Plant" else 2}
-            assert any(node.kind is ue.MaterialExpressionVertexColor for node in graph.nodes) == (model == "M_Berry")
+            colour, = [n for n in graph.nodes if n.kind is ue.MaterialExpressionVertexColor]
+            edges = ue.MaterialEditingLibrary.connect_material_expressions.call_args_list
+            tags = [(channel, pin) for (src, channel, _, pin), _ in edges if src is colour]
+            assert tags == ([("A", "LeafTag")] if model == "M_Plant" else [("", "BerryTag")])
+            age = [n.default_value for n in graph.nodes if n.parameter_name == "LeafAge"]
+            assert age == ([0] if model == "M_Plant" else [])
 
 
 def check_shader(tmp_path, source):
@@ -95,7 +100,7 @@ def test_leaf_and_seed_finish(tmp_path, skin):
         float4 shade(float Cluster, float3 Relief) {{
             float3 Albedo = .22;
             float3 BerryTag = 1;
-            float First = 0, Exhibit = 1, LeafPalette = 1, Cool = 1, Season = 0;
+            float First = 0, Exhibit = 1, LeafPalette = 1, Cool = 1, Season = 0, LeafTag = 1, LeafAge = 0;
             float2 Joint = float2(9,0), Kind = float2(0,FARM_SKIN ? 4 : 3);
             float2 Coord = float2(.05,.78);
             {shader}
@@ -144,7 +149,7 @@ def test_shelf_colour_is_local_to_exhibit_blades_and_skin(tmp_path, skin):
         float4 shade(float Cluster, float Season, float atlasIndex, float transmission) {{
             float3 Albedo = float3(.36,.21,.11), Relief = float3(.56,.38,transmission);
             float3 BerryTag = float3(1,32./255.,1);
-            float First = 0, Exhibit = 1, LeafPalette = 1, Cool = 1;
+            float First = 0, Exhibit = 1, LeafPalette = 1, Cool = 1, LeafTag = 1, LeafAge = 0;
             float2 Joint = float2(7,1), Kind = float2(0,FARM_SKIN ? 4 : 3);
             float2 Coord = (float2(atlasIndex % 8,floor(atlasIndex/8)) + float2(.5,.75)) / 8;
             {shader}
@@ -155,6 +160,56 @@ def test_shelf_colour_is_local_to_exhibit_blades_and_skin(tmp_path, skin):
             return any(a.rgb != b.rgb) && a.a == b.a &&
                    all(shade(0,-1,cell,.42) == shade(0,1,cell,.42)) &&
                    all(shade(76,-1,41,.04) == shade(76,1,41,.04));
+        }}
+    """)
+
+
+@pytest.mark.parametrize("kind", [3, 13])
+def test_only_tagged_sheltered_blades_age_on_both_sides(tmp_path, kind):
+    shader = (SHADERS / "Pigment.ush").read_text(encoding="utf-8")
+    check_shader(tmp_path, f"""
+        #define FARM_SKIN 0
+        float4 shade(float Cluster, float code, float LeafAge, float u, float Exhibit) {{
+            float3 Albedo = float3(.043,.16,.03), Relief = float3(.59,.47,.42);
+            float First = 0, LeafPalette = 1, Cool = 1, Season = 0, LeafTag = code / 255.;
+            float2 Joint = float2(4,1), Kind = float2(0,{kind});
+            float2 Coord = float2(u,6.5) / 8;
+            {shader}
+        }}
+        float main() : SV_Target {{
+            // Leaf 6 of cluster 25 falls in the first 15% and has a dry tip.
+            float4 young = shade(25,6,0,.96,1), dry = shade(25,6,.15,.96,1);
+            float4 middle = shade(25,6,.15,.5,1);
+            return all(young == shade(25,0,1,.96,1)) && all(young == shade(25,255,1,.96,1)) &&
+                   all(dry == shade(-25,6,1,.96,1)) && dry.a > middle.a && middle.a > young.a &&
+                   dry.r > dry.g && dry.g < middle.g && middle.r > young.r &&
+                   all(shade(25,6,1,.96,0) == shade(25,6,0,.96,0)) &&
+                   all(shade(17,1,.15,.96,1) == shade(17,1,0,.96,1)) &&
+                   all(shade(17,1,1,.96,1) != shade(17,1,0,.96,1)) &&
+                   all(shade(0,6,1,.96,1) == shade(0,6,0,.96,1));
+        }}
+    """)
+
+
+@pytest.mark.parametrize("tile,albedo", [(24, ".48,.52,.21"), (52, ".39,.003,.004"),
+                                         (53, ".65,.16,.08"), (54, ".27,.38,.04")])
+def test_ripeness_extremes_preserve_seeds_and_roughness(tmp_path, tile, albedo):
+    shader = (SHADERS / "Pigment.ush").read_text(encoding="utf-8")
+    check_shader(tmp_path, f"""
+        #define FARM_SKIN 1
+        float4 shade(float Season, float transmission, float Exhibit) {{
+            float3 Albedo = float3({albedo}), Relief = float3(.58,.4,transmission);
+            float3 BerryTag = float3(1,32./255.,1);
+            float First = 0, Cluster = 27, LeafPalette = 1;
+            float2 Joint = float2(9,1), Kind = float2(0,4);
+            float2 Coord = (float2({tile % 8},{tile // 8}) + float2(.5,.75)) / 8;
+            {shader}
+        }}
+        float main() : SV_Target {{
+            float4 green = shade(-2,.42,1), red = shade(2,.42,1);
+            return green.r < green.g && red.r > 2 * red.g && green.a == red.a &&
+                   all(shade(-2,.06,1) == shade(2,.06,1)) &&
+                   all(shade(-2,.42,0) == shade(2,.42,0));
         }}
     """)
 

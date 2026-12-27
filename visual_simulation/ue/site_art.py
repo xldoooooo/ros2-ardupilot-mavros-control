@@ -31,6 +31,10 @@ SINGLES = 3
 TRUSS_SEEDS = (14, 219, 116, 393, 112, 35)
 TRUSS_COMPACTNESS = (.64, .06, .93, .72, .12, .36)
 LEAF_COMPACTNESS = (.88, .56, .70, .96, .54, .80)
+# Distance in metres withdrawn from the 55 mm limit. A short crown may
+# reach out and a tall one can leave a strip of exposed substrate.
+LEAF_SETBACK = (.015, .068, .043, .014, .074, .058)
+TRUSS_SETBACK = (.003, .052, .068, .005, .000, .070)
 SLAB_PIXELS = tuple(n - 2 * GUTTER for n in SWATCH)
 
 
@@ -141,7 +145,8 @@ def _plants(*, leaf_pose=0):
                 length = .50 if seed < VARIANTS else .25
                 compact = LEAF_COMPACTNESS[seed] if leaf_pose else 0.
                 levels, metadata = crop_patch(crop=species, density=density, seed=seed, length=length,
-                                              depth=DEPTH / 2, leaf_pose=leaf_pose, compactness=compact)
+                                              depth=DEPTH / 2, leaf_pose=leaf_pose, compactness=compact,
+                                              setback=LEAF_SETBACK[seed] if leaf_pose else 0.)
                 if species == "strawberry" and length == .50:
                     metadata["compactness"] = compact
                 yield f"crop-{species}-{tier}-{seed}{suffix}", levels, metadata
@@ -151,7 +156,8 @@ def _harvest():
     for tier, density in enumerate((0., .5, 1.)):
         for slot, seed in enumerate(TRUSS_SEEDS):
             compact = TRUSS_COMPACTNESS[slot]
-            levels, metadata = crop_patch(seed=seed, density=density, depth=DEPTH / 2, compactness=compact)
+            levels, metadata = crop_patch(seed=seed, density=density, depth=DEPTH / 2, compactness=compact,
+                                          setback=TRUSS_SETBACK[slot])
             metadata["compactness"] = compact
             yield f"crop-strawberry-{tier}-{slot}-truss", levels, metadata
 

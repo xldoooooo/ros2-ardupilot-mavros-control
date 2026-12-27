@@ -43,10 +43,11 @@ static double Band(uint32 Seed, double Metres, double Min, double Max)
 
 struct FStand
 {
-    double Cover = 0., Fruit = 0., Flowers = 0., Compact = 0.;
+    double Cover = 0., Fruit = 0., Flowers = 0., Compact = 0., Setback = 0.;
+    double FruitBoost = 0., BloomBoost = 0.;
     FVector2f Tone = FVector2f::ZeroVector;
 
-    static FStand Sample(uint32 Shelf, double Metres)
+    static FStand Sample(uint32 Shelf, double Metres, const FFarmMapDisplay& Display)
     {
         auto Field = [Metres](uint32 Key)
         {
@@ -58,22 +59,37 @@ struct FStand
         FStand S;
         S.Cover = FMath::Clamp(Field(Shelf), -1., 1.);
         S.Compact = FMath::Clamp(.39 - .81 * S.Cover, 0., 1.);
+        // The aisle edge has its own phase. Low fans can spill over the
+        // lip directly below a neighbouring tall but recessed crown.
+        S.Setback = FMath::Clamp(.46 - .40 * S.Cover - .80 * Field(Shelf ^ 0xbe7358adu), 0., 1.);
         const double Yield = Field(Shelf ^ 0x930df06du);
-        S.Fruit = FMath::Clamp(.46 + .88 * Yield, 0., 1.);
-        S.Flowers = FMath::Clamp(.47 + .75 * Field(Shelf ^ 0xa041712bu), 0., 1.);
+        // Below standard, trim whole pedicels on the assigned prototypes.
+        // Above it, prefer heavier trusses without adding mesh variants.
+        S.FruitBoost = FMath::Max(0., 2. * Display.FruitSet - 1.);
+        S.BloomBoost = FMath::Max(0., 2. * Display.BloomRate - 1.);
+        S.Fruit = FMath::Lerp(FMath::Clamp(.46 + .88 * Yield, 0., 1.), 1., S.FruitBoost);
+        S.Flowers = FMath::Lerp(FMath::Clamp(.47 + .75 * Field(Shelf ^ 0xa041712bu), 0., 1.), 1., S.BloomBoost);
         const double Warmth = .78 * SignedSample(Shelf ^ 0x7cc36b91u)
                             + .33 * Band(Shelf ^ 0x96e8f56bu, Metres, 2., 5.) - .17 * S.Cover;
-        const double Maturity = .33 * Yield + .86 * Field(Shelf ^ 0x5362bcbdu);
-        S.Tone = FVector2f(float(FMath::Clamp(Warmth, -1., 1.)), float(FMath::Clamp(Maturity, -1., 1.)));
+        const double Maturity = FMath::Clamp(.33 * Yield + .86 * Field(Shelf ^ 0x5362bcbdu), -1., 1.);
+        const double Bias = 2. * Display.Ripeness - 1.;
+        S.Tone = FVector2f(float(FMath::Clamp(Warmth, -1., 1.)),
+                           float(2. * Bias + (1. - FMath::Abs(Bias)) * Maturity));
         return S;
+    }
+
+    double Shape(double Height, double Inset) const
+    {
+        return .93 * FMath::Abs(Height-Compact) + 1.15 * FMath::Abs(Inset-Setback);
     }
 
     double Cost(const FFarmHarvestProfile& P) const
     {
         // Score counts per plant so the alternating two- and three-root
         // trays do not dictate the location of the fruiting patches.
-        const double Shape = FMath::Min(FMath::Abs(P.Compact-Compact), FMath::Abs(P.Alternate-Compact));
-        return 2.65 * FMath::Abs(P.Fruit-Fruit) + .85 * FMath::Abs(P.Flowers-Flowers) + 1.05 * Shape;
+        const double Pose = FMath::Min(Shape(P.Compact, P.Setback), Shape(P.Alternate, P.AlternateSetback));
+        return (2.65 + 2. * FruitBoost) * FMath::Abs(P.Fruit-Fruit)
+             + (.85 + 3.8 * BloomBoost) * FMath::Abs(P.Flowers-Flowers) + Pose;
     }
 };
 
@@ -104,8 +120,11 @@ static double HarvestCost(const TArray<int32>& Row, int32 K, int32 Option, uint3
     {
         const int32 J = K - D;
         if (Row[J] != Option) continue;
-        Cost += D == 2 ? 1. : .9 / D;
-        if (J > 0 && Row[J-1] == Row[K-1]) Cost += D <= 12 ? 1. : .35;
+        // Spread the remaining repeats over multiple distances. Discourage
+        // a third equal interval even if the neighbouring pose is different.
+        Cost += 1.3 / (1. + .23 * D);
+        if (J >= D && Row[J-D] == Option) Cost += 1.55;
+        if (J > 0 && Row[J-1] == Row[K-1]) Cost += D <= 12 ? 1.75 : .50;
     }
     return Cost;
 }
@@ -410,10 +429,11 @@ struct FBuilder
                 const FVector PlantScale(PlantX, PlantY, PlantZ);
                 for (int32 K = From; K < To; ++K)
                 {
-                    const uint32 Key = Mix(Local + uint32(K - From) * 0x9e3779b9u);
+                    const uint32 Key = Vary ? Mix(Shelf + uint32(K + 1) * 0x9e3779b9u)
+                                            : Mix(Local + uint32(K - From) * 0x9e3779b9u);
                     const int32 Count = First(K + 1) - First(K);
                     const double Centre = B * R.BayLength + Margin + (K - From) * Pitch;
-                    const FStand Stand = Vary ? FStand::Sample(Shelf, Centre) : FStand{};
+                    const FStand Stand = Vary ? FStand::Sample(Shelf, Centre, Map.Display) : FStand{};
                     // Completed columns already contain this level's variants,
                     // while the current column still holds the level below.
                     const int32 Across = LastFrom + (K - From);
@@ -431,8 +451,21 @@ struct FBuilder
                         if (MixCrops)
                         {
                             if (Option == TwoBelow[K]) continue;
+                            // One post pitch is four half-metre patches.
+                            // Each parity has six choices. Two vertical
+                            // neighbours and the previous pitch exclude at
+                            // most three, leaving a choice even at full set.
+                            if (K >= 4 && Below[K-4] == Option) continue;
                             double Cost = HarvestCost(Below, K, Option, Key);
-                            if (Vary) Cost += Stand.Cost(Profiles[Option]);
+                            if (Vary)
+                            {
+                                const auto& Profile = Profiles[Option];
+                                Cost += Stand.Cost(Profile);
+                                // Even a custom kit without loaded trusses
+                                // must still have a valid placement.
+                                if ((Stand.FruitBoost == 1. && Profile.Fruit == 0.) ||
+                                    (Stand.BloomBoost == 1. && Profile.Flowers == 0.)) Cost += 100.;
+                            }
                             if (Cost < Best) { V = Option; Best = Cost; }
                             continue;
                         }
@@ -467,11 +500,13 @@ struct FBuilder
                     Plant.CropTone = Stand.Tone;
                     if (!Poses.IsEmpty())
                     {
-                        const double Preference = Vary ? FMath::Abs(Profiles[V].Alternate - Stand.Compact)
-                                                       - FMath::Abs(Profiles[V].Compact - Stand.Compact) : 0.;
+                        const double Preference = Vary ? Stand.Shape(Profiles[V].Alternate, Profiles[V].AlternateSetback)
+                                                       - Stand.Shape(Profiles[V].Compact, Profiles[V].Setback) : 0.;
                         Plant.bAlternateLeaves = !Extra && AlternateLeaves(Below, Poses, K, Key, Preference);
                         Poses[K] = Plant.bAlternateLeaves;
                     }
+                    if (!Vary && MixedHarvest && Berry)
+                        Plant.CropTone.Y = float(4. * Map.Display.Ripeness - 2.);
                     Plant.Patch = K - From;
                     Plant.FirstPlant = First(K);
                     Plant.PlantCount = Count;
