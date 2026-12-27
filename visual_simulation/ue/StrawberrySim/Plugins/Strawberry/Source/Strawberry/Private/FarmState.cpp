@@ -574,20 +574,26 @@ int32 FReceiver::Poll(const FString& Farm, FFarmFrame& Frame, TArray<uint8>& Pay
         }
         if (HeaderBytes && Buffer.Num() >= 4 + HeaderBytes)
         {
-            const FUTF8ToTCHAR Text(reinterpret_cast<const ANSICHAR*>(Buffer.GetData() + 4), HeaderBytes);
-            Pending = FFarmFrame();
-            TSharedPtr<FJsonObject> Header;
-            if (!DecodeFarmHeader(FString(Text.Length(), Text.Get()), Farm, Pending, CameraRig.Get(), Header) ||
-                Pending.Offset != 0) return -2;
+            // Sparse payloads often span several reads. Validate the header only once per packet.
+            if (!PendingHeader)
+            {
+                const FUTF8ToTCHAR Text(reinterpret_cast<const ANSICHAR*>(Buffer.GetData() + 4), HeaderBytes);
+                Pending = FFarmFrame();
+                TSharedPtr<FJsonObject> Header;
+                if (!DecodeFarmHeader(FString(Text.Length(), Text.Get()), Farm, Pending, CameraRig.Get(), Header) ||
+                    Pending.Offset != 0) return -2;
+                PendingHeader = MoveTemp(Header);
+            }
             const int32 Bytes = Pending.Count * RecordBytes;
             if (Buffer.Num() >= 4 + HeaderBytes + Bytes)
             {
-                Frame = Pending;
+                Frame = MoveTemp(Pending);
                 Payload.Reset(Bytes);
                 Payload.Append(Buffer.GetData() + 4 + HeaderBytes, Bytes);
                 Buffer.RemoveAt(0, 4 + HeaderBytes + Bytes, EAllowShrinking::No);
                 HeaderBytes = 0;
-                if (ObserverHeader) *ObserverHeader = MoveTemp(Header);
+                if (ObserverHeader) *ObserverHeader = MoveTemp(PendingHeader);
+                else PendingHeader.Reset();
                 return 1;
             }
         }

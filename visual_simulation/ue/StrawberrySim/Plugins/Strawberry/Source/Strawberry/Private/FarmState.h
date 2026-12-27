@@ -56,5 +56,6 @@ private:
     TSharedPtr<FFarmRig> CameraRig;
     TArray<uint8> Buffer;
     int32 HeaderBytes = 0;
+    TSharedPtr<FJsonObject> PendingHeader;
     FFarmFrame Pending;
 };
