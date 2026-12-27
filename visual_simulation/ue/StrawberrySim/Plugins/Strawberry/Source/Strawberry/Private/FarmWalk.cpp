@@ -505,6 +505,26 @@ FFarmWalkShot FFarmWalk::Track(TConstArrayView<FFarmFrame> Replay, int32 Step, E
     return Shot;
 }
 
+bool FFarmWalk::InterpolateTrack(FFarmWalkShot& Shot, const FFarmWalkShot& Next,
+                                 const FVector& Target, double Fraction) const
+{
+    using namespace FarmWalkMath;
+    int32 Face;
+    if (!(Fraction > 0. && Fraction < 1.) || !Clear(Shot.Eye) || !Clear(Next.Eye) ||
+        FVector::DistSquared(Shot.Eye, Next.Eye) > 120. * 120. ||
+        Shot.Look.Quaternion().AngularDistance(Next.Look.Quaternion()) > FMath::DegreesToRadians(25.) ||
+        Sweep(XY(Shot.Eye), XY(Next.Eye - Shot.Eye), Face) < 1.) return false;
+    const auto Eye = FMath::Lerp(Shot.Eye, Next.Eye, Fraction);
+    const auto Sight = Target - Eye;
+    if (Sight.SizeSquared() <= 40. * 40. || Sweep(XY(Eye), XY(Sight), Face) < 1.) return false;
+    // Keep the reference route, including the short arc at +/-180 degrees.
+    Shot.Eye = Eye;
+    Shot.Look += (Next.Look - Shot.Look).GetNormalized() * Fraction;
+    Shot.Focus = FMath::Lerp(Shot.Focus, Next.Focus, float(Fraction));
+    Shot.Fov = FMath::Lerp(Shot.Fov, Next.Fov, float(Fraction));
+    return true;
+}
+
 bool FFarmWalk::Check(const FString& Output, FString& Error, TConstArrayView<FFarmFrame> Replay) const
 {
     using namespace FarmWalkMath;
@@ -516,7 +536,7 @@ bool FFarmWalk::Check(const FString& Output, FString& Error, TConstArrayView<FFa
     }
     FString Rows = TEXT("mode,frame,seconds,aisle,progress,x_cm,y_cm,z_cm,pitch,yaw,hfov,focus_cm,step_cm,step_deg,clear\n");
     FString Legs = TEXT("section,aisle,start_s,end_s,x0_m,y0_m,x1_m,y1_m,length_m,yaw_change_deg\n");
-    int32 Changes = 0, Violations = 0;
+    int32 Changes = 0, Violations = 0, Blended = 0, Held = 0;
     TSet<int32> Covered;
     int32 Last = INDEX_NONE;
     for (const auto& S : Sections)
@@ -586,6 +606,26 @@ bool FFarmWalk::Check(const FString& Output, FString& Error, TConstArrayView<FFa
             const bool Related = I && F.SessionId == Replay[I-1].SessionId && F.Time >= Replay[I-1].Time &&
                                  F.Time - Replay[I-1].Time <= .1;
             const auto Shot = Track(Replay, I, Mode);
+            if (Related && Mode != EFarmCamera::Stroll)
+            {
+                for (double Fraction : {.25, .5, .75})
+                {
+                    auto Between = Prior;
+                    const FVector Target = FMath::Lerp(Replay[I-1].Position, F.Position, Fraction);
+                    if (InterpolateTrack(Between, Shot, Target, Fraction))
+                    {
+                        ++Blended;
+                        const auto Sight = Target - Between.Eye;
+                        if (!Clear(Between.Eye) || FVector::DotProduct(Between.Look.Vector(), Sight.GetSafeNormal()) <= .98 ||
+                            FMath::Abs(Between.Focus - Sight.Size()) > 1.)
+                        {
+                            if (!Violations) Error = FString::Printf(TEXT("镜头 %s 在第 %d 帧之间偏离机体"), Name, I);
+                            ++Violations;
+                        }
+                    }
+                    else ++Held;
+                }
+            }
             CheckShot(Name, Shot, F.Index, F.Time, Related ? &Prior : nullptr, &F);
             Prior = Shot;
         }
@@ -599,5 +639,6 @@ bool FFarmWalk::Check(const FString& Output, FString& Error, TConstArrayView<FFa
         Error = TEXT("无法写入巡游检查记录");
     UE_LOG(LogFarm, Display, TEXT("WalkCheck %s, %.3fs, full aisles %d/%d, changes %d, source states %d, violations %d, %s"),
         *Label, Seconds, Covered.Num(), Lanes.Num(), Changes, Replay.Num(), Violations, Error.IsEmpty() ? TEXT("passed") : *Error);
+    UE_LOG(LogFarm, Display, TEXT("WalkCheck adjacent follow/orbit samples blended=%d held=%d"), Blended, Held);
     return Error.IsEmpty();
 }

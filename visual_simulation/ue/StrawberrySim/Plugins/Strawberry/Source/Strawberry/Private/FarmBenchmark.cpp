@@ -7,6 +7,7 @@
 #include "Algo/BinarySearch.h"
 #include "Camera/CameraActor.h"
 #include "Camera/CameraComponent.h"
+#include "Components/StaticMeshComponent.h"
 #include "Engine/GameViewportClient.h"
 #include "Engine/World.h"
 #include "HAL/PlatformApplicationMisc.h"
@@ -41,7 +42,7 @@ public:
             Site.Map.Seed == (Jiande ? 219 : 802) && Site.Map.PlantsPerM == 5. && Site.Map.Display.Vigor == .5 &&
             Site.Lights.Valid() && (Site.Lights.Level(INDEX_NONE, INDEX_NONE) == 1.f) == bFull &&
             !Frames.IsEmpty() && Frames[0].SessionId == Session && Frames[0].Time <= SourceStart &&
-            Frames.Last().Time >= SourceStart + Length;
+            Frames.Last().Time >= SourceStart + FMath::Max(Length, From + Duration);
     }
 
     // Reuse the walk's collision-tested positions. The free camera looks into both
@@ -67,28 +68,6 @@ public:
         if (Left > 0 || Fruit > 0) return TEXT("left_fruit");
         if (Right > 0) return TEXT("right_leaves");
         return Shot.Aisle.IsEmpty() ? TEXT("cross") : TEXT("long_view");
-    }
-
-    // Smooth only the camera, never the state or its plant motion. At high display
-    // rates adjacent pictures can share a source index without freezing the eye.
-    static FFarmWalkShot Follow(const FFarmWalk& Walk, TConstArrayView<FFarmFrame> Replay,
-                                int32 Step, double Target)
-    {
-        auto Shot = Walk.Track(Replay, Step, EFarmCamera::Follow);
-        const double Start = Replay[Step].Time;
-        if (Step + 1 >= Replay.Num() || Target <= Start) return Shot;
-        const double Span = Replay[Step + 1].Time - Start;
-        if (Span <= 0. || Span > .1) return Shot;
-        const auto Next = Walk.Track(Replay, Step + 1, EFarmCamera::Follow);
-        if (FVector::DistSquared(Shot.Eye, Next.Eye) > 120. * 120. ||
-            Shot.Look.Quaternion().AngularDistance(Next.Look.Quaternion()) > FMath::DegreesToRadians(25.) ||
-            !Walk.Move(Shot.Eye, Next.Eye).Equals(Next.Eye, .01)) return Shot;
-        const double Alpha = (Target - Start) / Span;
-        Shot.Eye = FMath::Lerp(Shot.Eye, Next.Eye, Alpha);
-        Shot.Look += (Next.Look - Shot.Look).GetNormalized() * Alpha;
-        Shot.Focus = FMath::Lerp(Shot.Focus, Next.Focus, float(Alpha));
-        Shot.Fov = FMath::Lerp(Shot.Fov, Next.Fov, float(Alpha));
-        return Shot;
     }
 };
 
@@ -138,8 +117,11 @@ bool FFarmExplore::PrepareBenchmark()
         IFileManager::Get().FindFiles(Prior, *(Output / TEXT("main_*.png")), true, false);
         if (!Prior.IsEmpty() || FPaths::FileExists(Output / TEXT("observer.csv"))) return false;
     }
+    // A separate offscreen clip can follow the free camera past the rewind
+    // through the end of the turn. Timed passes always retain the 64 s limit.
+    const double End = B.CaptureFPS && Route == TEXT("free") ? B.Length + 4. : B.Length;
     if (B.From < 0. || B.Duration < 0. || (!B.CaptureFPS && B.Duration == 0.) ||
-        B.From + B.Duration > B.Length) return false;
+        B.From + B.Duration > End) return false;
     if (B.CaptureFPS) B.Images = FMath::Max(1, FMath::CeilToInt(B.Duration * B.CaptureFPS - 1.e-9));
     CheckMode = TEXT("benchmark");
     Selected[0] = Scene == TEXT("jiande") ? 2 : 1;
@@ -224,7 +206,8 @@ void FFarmExplore::UpdateBenchmark()
         B.Csv = TEXT("qpc,scene,route,lights,pass,elapsed_s,source_s,frame,phase,eye_x_cm,eye_y_cm,eye_z_cm,")
                 TEXT("pitch_deg,yaw_deg,roll_deg,aisle,body_aisle,plant_s,active,stage,mode,rhi_rt,qpc_hz,")
                 TEXT("session,seed,airframe,width,height,quality,scale,cap,ordinal,route_s,offscreen,capture_fps,")
-                TEXT("body_x_cm,body_y_cm,body_z_cm,rpm1,phase1,hfov_deg,focus_cm,exposure_ev,shutter_s,spot\n");
+                TEXT("body_x_cm,body_y_cm,body_z_cm,rpm1,phase1,hfov_deg,focus_cm,exposure_ev,shutter_s,spot,")
+                TEXT("shown_x_cm,shown_y_cm,shown_z_cm,body_fraction\n");
         B.Csv.Reserve(8 * 1024 * 1024);
         B.bReady = true;
     }
@@ -258,16 +241,17 @@ void FFarmExplore::UpdateBenchmark()
     const double Target = B.SourceStart + Time;
     const int32 Next = Algo::UpperBoundBy(Farm.Replay, Target, &FFarmFrame::Time) - 1;
     if (Warm && !B.Tick) Farm.LastIndex = INDEX_NONE; // Rewind invalidates the previous take's motion.
-    if (Next != Farm.Step || Farm.LastIndex == INDEX_NONE)
+    const bool Changed = Next != Farm.Step || Farm.LastIndex == INDEX_NONE;
+    if (Changed)
     {
         Farm.Stride = Farm.LastIndex == INDEX_NONE ? 1 : Next - Farm.Step;
         Farm.Step = Next;
-        ApplyPose();
-        if (Farm.bFinished) return;
     }
     else Settle();
 
     const auto& State = Farm.Replay[Farm.Step];
+    ApplyPose(Target - State.Time, !Changed);
+    if (Farm.bFinished) return;
     const FString Lane = Site->Walk.Aisle(State.Position);
     auto* Lens = Farm.Observer->GetCameraComponent();
     const TCHAR* Phase;
@@ -278,7 +262,7 @@ void FFarmExplore::UpdateBenchmark()
     }
     else
     {
-        const auto Shot = B.Follow(Site->Walk, Farm.Replay, Farm.Step, Target);
+        const auto Shot = TrackedView();
         Phase = Lane.IsEmpty() ? TEXT("cross") : Lane == TEXT("A01") ? TEXT("downwash") : TEXT("return");
         Farm.Observer->SetActorLocationAndRotation(Shot.Eye, Shot.Look);
         Lens->SetFieldOfView(Shot.Fov);
@@ -293,10 +277,16 @@ void FFarmExplore::UpdateBenchmark()
     FVector Mount;
     const bool Spot = Spotlight.Eye(Mount);
     if (Spot != Spotlight.bOn) return Farm.Stop(false);
+    // Audit the placed mesh separately from the immutable source columns.
+    static const FString Root(TEXT("airframe"));
+    const auto* Airframe = Farm.Body.FindRef(Root).Get();
+    if (!Airframe) return Farm.Stop(false);
+    const FVector Shown = Airframe->GetComponentLocation() -
+        Airframe->GetComponentQuat().RotateVector(Farm.Pivots[Root]);
     const TCHAR* Stage = Warm ? TEXT("warmup") : !Run ? TEXT("drain") : Writer ? TEXT("capture") : TEXT("run");
     B.Csv.Appendf(TEXT("%llu,%s,%s,%s,%s,%.9f,%.9f,%d,%s,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%s,%s,%.9f,%d,")
                   TEXT("%s,%s,%d,%.0f,%s,%d,%s,%d,%d,%d,%d,%d,%d,%.9f,%d,%d,")
-                  TEXT("%.5f,%.5f,%.5f,%.6f,%.9f,%.5f,%.5f,%.6f,%.8f,%d\n"),
+                  TEXT("%.5f,%.5f,%.5f,%.6f,%.9f,%.5f,%.5f,%.6f,%.8f,%d,%.5f,%.5f,%.5f,%.9f\n"),
         QPC, *B.Scene, *B.Route, B.bFull ? TEXT("full") : TEXT("default"), B.bHot ? TEXT("hot") : TEXT("cold"),
         Elapsed, State.Time, State.Index, Phase, P.X, P.Y, P.Z, R.Pitch, R.Yaw, R.Roll, *Site->Aisle, *Lane,
         State.Source, State.Count, Stage, FarmRaster() ? TEXT("raster") : TEXT("hardware"), int32(IsRayTracingEnabled()),
@@ -304,7 +294,7 @@ void FFarmExplore::UpdateBenchmark()
         B.Size.X, B.Size.Y, Applied.Value[FFarmSettings::Preset], B.Scale, B.Limit, Run ? B.Ordinal : -1,
         Time, int32(B.bOffscreen), B.CaptureFPS, State.Position.X, State.Position.Y, State.Position.Z,
         State.RPM.X, State.Phase.X, Lens->FieldOfView, Post.DepthOfFieldFocalDistance, Post.AutoExposureBias,
-        Farm.ShutterSeconds, int32(Spot));
+        Farm.ShutterSeconds, int32(Spot), Shown.X, Shown.Y, Shown.Z, BodyFraction);
 
     ++B.Tick;
     if (Run)

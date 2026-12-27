@@ -93,6 +93,7 @@ private:
     FString AirframeId = TEXT("01");
     bool OpenReplay(const FString& Stem);
     bool Apply(const FFarmFrame& Frame, TArrayView<const uint8> Records);
+    bool ApplyBody(const FFarmFrame& Frame);
     void Shutter(const FFarmFrame& Frame);
     void SetLens();
     FFarmTiming Timing;

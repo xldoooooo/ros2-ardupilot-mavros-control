@@ -866,16 +866,67 @@ FString FFarmExplore::SourceStatus() const
     return FarmName + TEXT("    /    ") + Site->Status + TEXT("    ") + Site->Aisle;
 }
 
-void FFarmExplore::ApplyPose()
+// Only the local real-time viewer has a known next pose. Never bridge a
+// discontinuity, extrapolate, or use display poses as input to a camera rig.
+double FFarmExplore::ReplayFraction(double Remainder) const
+{
+    if (!(Remainder > 0.) || !bRealtimeReplay || !LocalPlayback() || Preview || Farm.bResearch ||
+        !Farm.Replay.IsValidIndex(Farm.Step + 1)) return 0.;
+    const auto& A = Farm.Replay[Farm.Step];
+    const auto& B = Farm.Replay[Farm.Step + 1];
+    const double Span = B.Time - A.Time;
+    if (!(Remainder < Span && Span <= .1) || B.Index != A.Index + 1 ||
+        A.SessionId != B.SessionId || A.SourceKind != B.SourceKind || A.LayoutHash != B.LayoutHash ||
+        FVector::DistSquared(A.Position, B.Position) > 120. * 120. ||
+        A.Rotation.AngularDistance(B.Rotation) > FMath::DegreesToRadians(25.)) return 0.;
+    return Remainder / Span;
+}
+
+FFarmWalkShot FFarmExplore::TrackedView()
+{
+    const auto& Walk = Site->Walk;
+    auto Shot = Walk.Track(Farm.Replay, Farm.Step, Camera, Site->bRecorded ? -1 : Site->Time);
+    if (BodyFraction <= 0.) return Shot;
+    const auto Next = Walk.Track(Farm.Replay, Farm.Step + 1, Camera);
+    const FVector Target = FMath::Lerp(Farm.Replay[Farm.Step].Position, Farm.Replay[Farm.Step + 1].Position, BodyFraction);
+    // If a rack blocks interpolation, hold the same complete sample for both.
+    if (!Walk.InterpolateTrack(Shot, Next, Target, BodyFraction)) ApplyPose(0., true);
+    return Shot;
+}
+
+void FFarmExplore::ApplyPose(double Remainder, bool bBodyOnly)
 {
     const auto& Frame = Farm.Replay[Farm.Step];
+    const double Fraction = ReplayFraction(Remainder);
+    if (bBodyOnly && Fraction == BodyFraction) return;
+    BodyFraction = Fraction;
+    // Keep the exact completed source frame, sparse organ data, RPM and shaft
+    // phases. Only the displayed rigid transforms follow the continuous eye.
+    TOptional<FFarmFrame> Display;
+    if (Fraction > 0.)
+    {
+        const auto& Next = Farm.Replay[Farm.Step + 1];
+        auto& Pose = Display.Emplace(Frame);
+        Pose.Position = FMath::Lerp(Frame.Position, Next.Position, Fraction);
+        Pose.Rotation = FQuat::Slerp(Frame.Rotation, Next.Rotation, Fraction);
+        Pose.Gimbal = FQuat::Slerp(Frame.Gimbal, Next.Gimbal, Fraction);
+        for (auto& Pair : Pose.Gimbals)
+            if (const FQuat* Joint = Next.Gimbals.Find(Pair.Key))
+                Pair.Value = FQuat::Slerp(Pair.Value, *Joint, Fraction);
+    }
+    const auto& Shown = Display.IsSet() ? Display.GetValue() : Frame;
+    if (bBodyOnly)
+    {
+        if (!Farm.ApplyBody(Shown)) Farm.Stop(false);
+        return;
+    }
     TConstArrayView<uint8> Values;
     if (Site && Site->Recording)
     {
         if (!Site->Recording->Payload(Frame, Values)) return Farm.Stop(false);
     }
     else Values = MakeArrayView(Farm.Sparse).Slice(Frame.Offset, Frame.Count * 20);
-    if (!Farm.Apply(Frame, Values)) return Farm.Stop(false);
+    if (!Farm.Apply(Shown, Values)) return Farm.Stop(false);
     Spotlight.Apply(Farm.Body, Farm.AirframeId, Frame);
     bHoldVelocity = true;
 }
@@ -949,7 +1000,7 @@ void FFarmExplore::Advance(float Dt)
             // source samples apart without a camera cut or LOD history reset.
             if (Site && Site->bRecorded) Farm.Stride = Next - Farm.Step;
             Farm.Step = Next;
-            ApplyPose();
+            ApplyPose(Budget);
             if (Next + 1 == Farm.Replay.Num() && !WalkingRoute())
             {
                 bPaused = bEnded = true;
@@ -958,6 +1009,7 @@ void FFarmExplore::Advance(float Dt)
             return;
         }
     }
+    if (BodyFraction > 0. || (bRealtimeReplay && LocalPlayback())) ApplyPose(Budget, true);
     if (bHoldVelocity)
     {
         Farm.SettleMotion();
@@ -969,6 +1021,7 @@ void FFarmExplore::SetCamera(EFarmCamera Next)
 {
     FramedAisle = 0;
     Camera = Next;
+    if (BodyFraction > 0. && WalkingRoute()) ApplyPose(0., true);
     Record(TEXT("camera"));
     if (Camera == EFarmCamera::Free)
     {
@@ -1076,7 +1129,7 @@ void FFarmExplore::Observe(float Dt)
     {
         const auto Shot = WalkingRoute()
             ? Site->Walk.Tour(Site->Time)
-            : Site->Walk.Track(Farm.Replay, Farm.Step, Camera, Site->bRecorded ? -1 : Site->Time);
+            : TrackedView();
         Farm.Observer->SetActorLocationAndRotation(Shot.Eye, Shot.Look);
         CameraComponent->SetFieldOfView(Shot.Fov);
         CameraComponent->PostProcessSettings.DepthOfFieldFocalDistance = Shot.Focus;
