@@ -4,6 +4,7 @@
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <GL/gl.h>
+#include <dlfcn.h>
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
@@ -142,6 +143,12 @@ class Renderer {
         require(ctx.context != EGL_NO_CONTEXT &&
                     eglMakeCurrent(ctx.display, ctx.surface, ctx.surface, ctx.context),
                 "EGL makeCurrent failed");
+        // WSL's D3D12 core registers thread destructors that run after eglTerminate.
+        // Keep their code mapped without loading a driver or retaining the EGL context.
+        if (renderer().rfind("D3D12", 0) == 0) {
+            if (void *core = dlopen("libd3d12core.so", RTLD_LAZY | RTLD_NOLOAD | RTLD_NODELETE))
+                dlclose(core);
+        }
         glPixelStorei(GL_PACK_ALIGNMENT, 1);
         glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
         glEnable(GL_DEPTH_TEST);

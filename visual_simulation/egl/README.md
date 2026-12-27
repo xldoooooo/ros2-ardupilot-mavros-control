@@ -6,6 +6,13 @@
 
 使用有桌面 OpenGL、EGL 设备扩展和硬件驱动的 Linux 主机。修改 C++ 或绑定后重建。输出目录须为新路径。
 
+在 HZ 的 WSL2 Ubuntu 中，使用系统 Mesa 的 D3D12 驱动。运行前设置下列变量，隔离 SITL 只在显式选择 `d3d12` 时继承这两项。其他 Linux 主机沿用原驱动。用下文的 GPU 测试确认实际渲染器，默认设备可能是 CPU 的 `llvmpipe`。EGL 不依赖 Vulkan，不能据此判断 Linux UE 的兼容性。
+
+```bash
+export GALLIUM_DRIVER=d3d12
+export MESA_D3D12_DEFAULT_ADAPTER_NAME="RX 9070 XT"
+```
+
 ```bash
 bash visual_simulation/egl/build.sh
 p=.venv/bin/python

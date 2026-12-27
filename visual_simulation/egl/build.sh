@@ -10,5 +10,5 @@ include="$(.venv/bin/python -c 'import sysconfig; print(sysconfig.get_path("incl
 library="$(mktemp "$out/_warehouse.XXXXXXXX.so")"
 trap 'rm -f "$library"' EXIT
 g++ -std=c++17 -Wall -Wextra -fPIC -shared -O3 -fvisibility=hidden -I"$include" \
-    visual_simulation/egl/device.cpp -o "$library" -lEGL -lGL
+    visual_simulation/egl/device.cpp -o "$library" -lEGL -lGL -ldl
 mv "$library" "$out/_warehouse.so"

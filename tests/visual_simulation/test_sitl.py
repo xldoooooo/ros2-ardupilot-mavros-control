@@ -37,6 +37,19 @@ def test_no_inherited_network_options_or_direct_worker(monkeypatch):
         isolation.check_namespace()
 
 
+def test_wsl_egl_only_inherits_explicit_d3d12_selection(monkeypatch):
+    monkeypatch.setenv("GALLIUM_DRIVER", "d3d12")
+    monkeypatch.setenv("MESA_D3D12_DEFAULT_ADAPTER_NAME", "RX 9070 XT")
+    monkeypatch.setenv("LIBGL_DRIVERS_PATH", "/untrusted")
+    env = isolation.local_env()
+    assert env["GALLIUM_DRIVER"] == "d3d12"
+    assert env["MESA_D3D12_DEFAULT_ADAPTER_NAME"] == "RX 9070 XT"
+    assert "LIBGL_DRIVERS_PATH" not in env
+    monkeypatch.setenv("GALLIUM_DRIVER", "llvmpipe")
+    env = isolation.local_env()
+    assert "GALLIUM_DRIVER" not in env and "MESA_D3D12_DEFAULT_ADAPTER_NAME" not in env
+
+
 def test_both_fcu_endpoint_owners_and_no_remote_links_or_media(monkeypatch):
     ctrl = SimpleNamespace(domain_id=231, discovery_range="LOCALHOST")
     node = SimpleNamespace(context=SimpleNamespace(get_domain_id=lambda: 231), get_node_names=list)

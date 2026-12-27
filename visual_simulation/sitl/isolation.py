@@ -88,7 +88,7 @@ def _control_lock():
 
 def local_env():
     """Start with an allowlist. Do not inherit remote DDS peers, host or media profiles."""
-    return {
+    env = {
         "PATH": "/usr/local/bin:/usr/bin:/bin",
         "HOME": os.environ["HOME"],
         "LANG": "C.UTF-8",
@@ -98,6 +98,12 @@ def local_env():
         "PYTHONUNBUFFERED": "1",
         "MAVLINK20": "1",
     }
+    # In WSL, Mesa's headless EGL device otherwise selects llvmpipe.
+    if os.environ.get("GALLIUM_DRIVER") == "d3d12":
+        env["GALLIUM_DRIVER"] = "d3d12"
+        if adapter := os.environ.get("MESA_D3D12_DEFAULT_ADAPTER_NAME"):
+            env["MESA_D3D12_DEFAULT_ADAPTER_NAME"] = adapter
+    return env
 
 
 class BatchWorkers:

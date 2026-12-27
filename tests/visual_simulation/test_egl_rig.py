@@ -3,8 +3,11 @@
 import hashlib
 import json
 import os
+import subprocess
+import sys
 from contextlib import closing
 from io import StringIO
+from pathlib import Path
 from types import SimpleNamespace
 
 import cv2
@@ -214,6 +217,24 @@ def test_bench_preserves_fifo_jpegs_while_optional_lens_is_unavailable(tmp_path,
         data = (tmp_path / row["path"]).read_bytes()
         assert hashlib.sha256(data).hexdigest() == row["sha256"]
         assert np.all(cv2.imdecode(np.frombuffer(data, "u1"), 0) == 10*row["seq"])
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(os.getenv("VISUAL_SIM_EGL_TEST") != "1", reason="需要可选 EGL 设备与本机原生模块")
+def test_egl_worker_can_exit_after_releasing_its_context():
+    """A driver thread destructor can crash after Python reports a successful draw."""
+    script = """
+from concurrent.futures import ThreadPoolExecutor
+from visual_simulation.egl import _native
+
+def probe():
+    device = _native().Renderer(64, 64, 0)
+    return device.renderer
+
+with ThreadPoolExecutor(max_workers=1) as pool:
+    print(pool.submit(probe).result(), flush=True)
+"""
+    subprocess.run([sys.executable, "-c", script], cwd=Path(__file__).resolve().parents[2], check=True)
 
 
 @pytest.mark.integration
