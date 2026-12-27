@@ -17,6 +17,10 @@ import numpy as np
 from ..camera import CAMERAS, load_camera
 from ..recording import write_json
 
+# Shared by the selectors and the package allowlist. Exposure and rate variants are experiments.
+AIRCRAFT_RIGS = ("01", "03", "04")
+RIG_PRESETS = (*AIRCRAFT_RIGS, "04-fixed")
+
 # Keep these defaults aligned with the native UE lenses and the inspection relay.
 OPTICS = {"output_mode": "rectified", "reference_ev": -8.65, "exposure_us": 8333.333, "gain": 1,
           "white_balance_k": 6500, "aperture": 0, "focus_m": 1, "jpeg_quality": 92, "fps": 30}

@@ -29,7 +29,7 @@ from tests.support.qt import _close_window, _operational_snapshot
 from tests.visual_simulation.test_ue_bridge import read_packet
 from tests.visual_simulation.test_workbench import until
 from visual_simulation.camera import load_camera
-from visual_simulation.camera_rig import CameraRig
+from visual_simulation.camera_rig import CameraRig, editable_rig, save_rig
 from visual_simulation.experiment import load_experiment
 from visual_simulation.factory.evaluate import demonstration
 from visual_simulation.layout import load_layout
@@ -215,7 +215,11 @@ def test_v5_selector_preserves_valid_map_after_bad_import_and_resolves_the_selec
     custom = dict(load_layout(LAYOUTS / "three.json"), revision=45, layout_id="v5-edit")
     source.write_text(json.dumps(custom))
     bad.write_text(json.dumps(dict(custom, schema_version=999)))
-    choices = iter((source, bad))
+    assembly = tmp_path / "camera_rig.json"
+    moved = editable_rig("04")
+    next(m for m in moved["mounts"] if m["mount_id"] == "gimbal2")["T_parent_mount"][0][3] += .003
+    frozen = save_rig(moved, assembly)
+    choices = iter((source, bad, assembly, bad))
     monkeypatch.setattr("visual_simulation.station.QFileDialog.getOpenFileName", lambda *_a: (str(next(choices)), ""))
     selected = []
 
@@ -225,6 +229,7 @@ def test_v5_selector_preserves_valid_map_after_bad_import_and_resolves_the_selec
 
     def inspect_dialog(dialog):
         imported = next(b for b in dialog.findChildren(QPushButton) if b.text().startswith("导入布局"))
+        import_rig = next(b for b in dialog.findChildren(QPushButton) if b.text().startswith("导入装配"))
         confirm = next(b for b in dialog.findChildren(QPushButton) if b.text() == "预检")
         review = dialog.findChild(QPlainTextEdit)
         scenes = next(c for c in dialog.findChildren(QComboBox) if c.findData(str(LAYOUTS / "jiande-04.json")) >= 0)
@@ -234,7 +239,7 @@ def test_v5_selector_preserves_valid_map_after_bad_import_and_resolves_the_selec
         rig = next(c for c in dialog.findChildren(QComboBox) if c.findData("04") >= 0)
         backend = next(c for c in dialog.findChildren(QComboBox) if c.findData("egl") >= 0)
         observer = next(b for b in dialog.findChildren(QCheckBox) if "只读工作台" in b.text())
-        assert not rig.isEnabled()
+        assert not rig.isEnabled() and not import_rig.isEnabled()
         imported.click()
         assert scenes.currentData() == str(source) and backend.currentData() == "egl"
         assert rig.isEnabled() and rig.currentData() == "04"
@@ -254,14 +259,24 @@ def test_v5_selector_preserves_valid_map_after_bad_import_and_resolves_the_selec
         assert any("保留当前场景" in label.text() for label in dialog.findChildren(QLabel))
         confirm.click()
         assert "启动" in confirm.text() and not dialog.result()
+        import_rig.click()
+        assert confirm.text() == "预检" and rig.currentData() == frozen
+        assembly.unlink()
+        import_rig.click()
+        assert rig.currentData() == frozen
+        assert any("保留当前装配" in label.text() for label in dialog.findChildren(QLabel))
+        backend.setCurrentIndex(backend.findData("ue"))
+        confirm.click()
+        assert "8333.333" in review.toPlainText() and "对照差异" in review.toPlainText()
         return QDialog.DialogCode.Rejected
 
     monkeypatch.setattr("visual_simulation.station.resources", check_resources)
     monkeypatch.setattr(QDialog, "exec", inspect_dialog)
     try:
         choose_session(owner)
-        assert selected[-1]["experiment"]["camera_rig"]["aircraft_id"] == "01"
-        assert [s["experiment"]["video"]["backend"] for s in selected] == ["egl", "ue", "egl"]
+        assert selected[2]["experiment"]["camera_rig"]["aircraft_id"] == "01"
+        assert selected[-1]["experiment"]["camera_rig"] == frozen
+        assert [s["experiment"]["video"]["backend"] for s in selected] == ["egl", "ue", "egl", "ue"]
         assert not any(s["experiment"]["inspection"] for s in selected)
         assert {s["scene"]["layout_hash"] for s in selected} == {load_scene(source)["layout_hash"]}
     finally:

@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
 
 from ..camera import load_camera
 from ..camera_rig import cameras, editable_rig, load_rig, save_rig
+from ..cameras.schema import RIG_PRESETS
 from ..experiment import (
     EXPERIMENTS,
     load_experiment,
@@ -36,8 +37,6 @@ CORRECTION = {"off": "无修正", "single": "仅首次 Tag", "multi": "多 Tag �
 STRATEGY = {"straight": "直线", "line": "巡线", "line_no_camera": "巡线 · 未启动相机",
             "hover_on_obstacle": "遇障悬停 · 模拟 CHECK_LINE", "native_hover": "遇障悬停 · 原生规划",
             "avoid": "自主避障 · 原生规划"}
-# 04 follows the research backend. Import a snapshot for a fixed comparison.
-RIG_PRESETS = ("01", "03", "04", "04-fixed")
 
 
 def strategy_key(options):

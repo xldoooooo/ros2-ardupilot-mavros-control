@@ -36,6 +36,8 @@ from ground_station_core.upstream.journal import RawFrameJournal
 from ground_station_core.upstream.models import UpstreamConnectionSnapshot
 from ground_station_core.waypoint_io import Waypoint
 
+from .camera import CAMERAS
+from .cameras.schema import AIRCRAFT_RIGS, load_rig
 from .experiment import experiment_fields, inspection04_imaging
 from .layout import LAYOUTS, layout_choices, load_layout
 from .preflight import resources
@@ -576,10 +578,14 @@ def choose_session(owner):
     layout.addRow("科研成像", imaging)
     rig = QComboBox()
     rig.addItem("refresh · 单路下视")
-    for key, title in (("01", "01 · 下视与单侧"), ("03", "03 · 下视与单侧"), ("04", "04 · 下视与双侧")):
-        rig.addItem(title, key)
-    rig.setToolTip("EGL 和 UE 可选装配。多廊 UE 需要装配，04 自动应用对应后端曝光。")
-    layout.addRow("机型和镜头", rig)
+    for key in AIRCRAFT_RIGS:
+        rig.addItem(f"{key} · 下视与{'双侧' if key == '04' else '单侧'}", key)
+    rig.setToolTip("多廊 UE 需要装配。标准 04 跟随成像后端，导入的装配保留原曝光。")
+    rig_row = QHBoxLayout()
+    rig_row.addWidget(rig, 1)
+    open_rig = QPushButton("导入装配…")
+    rig_row.addWidget(open_rig)
+    layout.addRow("机型和镜头", rig_row)
     layout.addRow("定位误差", profiles)
     search = QCheckBox("启用寻码协议，发点时逐次选择")
     search.setChecked(True)
@@ -613,6 +619,11 @@ def choose_session(owner):
         review.hide()
         confirm.setText("预检")
 
+    def enable_rig():
+        enabled = imaging.currentData() != "opencv"
+        rig.setEnabled(enabled)
+        open_rig.setEnabled(enabled)
+
     def select_sensor():
         key = scenes.currentData()
         if not key:
@@ -627,10 +638,10 @@ def choose_session(owner):
             imaging.setCurrentIndex(imaging.findData("opencv"))
         elif (multi and imaging.currentData() == "opencv") or (key == "factory" and imaging.currentData() == "ue"):
             imaging.setCurrentIndex(imaging.findData("egl"))
-        if multi:
+        if multi and not isinstance(rig.currentData(), dict):
             rig.setCurrentIndex(rig.findData("04"))
         shared.setChecked(multi)
-        rig.setEnabled(imaging.currentData() != "opencv")
+        enable_rig()
         hint.setText("点云与原生规划 · 不支持校准和寻码，直线对照不避障" if backend.currentData()
                      else "odom 绝对航点 · 默认前方额外净空 0 m")
         if imaging.currentData() != previous:
@@ -652,6 +663,23 @@ def choose_session(owner):
             scenes.addItem(f"{survey['layout_id']} · r{survey['revision']} · {scene['layout_hash'][:8]}", source)
         scenes.setCurrentIndex(scenes.findData(source))
         hint.setText(f"已导入 {len(scene['waypoints'])} 个航点 · 以预检冻结的修订为准")
+
+    def import_rig():
+        """Keep the selected portable assembly even if its source file changes later."""
+        path, _ = QFileDialog.getOpenFileName(dialog, "导入摄像头装配", str(CAMERAS), "装配 (*.json)")
+        if not path:
+            return
+        invalidate()
+        try:
+            snapshot = load_rig(path)
+        except (OSError, ValueError, TypeError, KeyError, IndexError) as exc:
+            hint.setText(f"保留当前装配，导入失败 · {exc}")
+            return
+        if isinstance(rig.itemData(rig.count()-1), dict):
+            rig.removeItem(rig.count()-1)
+        rig.addItem(f"{snapshot['rig_id']} · {snapshot['rig_hash'][:10]}", snapshot)
+        rig.setCurrentIndex(rig.count()-1)
+        hint.setText("已导入装配，切换成像后端时保留原曝光。请在预检中核对差异。")
 
     def capabilities():
         native = backend.currentData()
@@ -696,8 +724,9 @@ def choose_session(owner):
     search.toggled.connect(invalidate)
     shared.toggled.connect(invalidate)
     open_layout.clicked.connect(import_layout)
+    open_rig.clicked.connect(import_rig)
     scenes.currentIndexChanged.connect(select_sensor)
-    imaging.currentIndexChanged.connect(lambda: rig.setEnabled(imaging.currentData() != "opencv"))
+    imaging.currentIndexChanged.connect(enable_rig)
     backend.currentIndexChanged.connect(capabilities)
     buttons.accepted.connect(preflight_or_start)
     capabilities()

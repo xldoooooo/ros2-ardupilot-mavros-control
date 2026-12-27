@@ -17,11 +17,11 @@ if __name__ == "__main__" and not __package__:
 from visual_simulation import layout as l1
 from visual_simulation.camera import CAMERAS
 from visual_simulation.camera_rig import load_rig
+from visual_simulation.cameras.schema import RIG_PRESETS as RIGS
 from visual_simulation.factory.multihall import world_from_layout
 from visual_simulation.recording import FLIGHT_FIELDS
 from visual_simulation.ue.bridge import bind_geometry, world_geometry
 
-RIGS = ("01", "03", "04", "04-fixed")
 MAX_INT = (1 << 31) - 1  # UE's TArray and binary offsets are signed 32-bit.
 RECORD_BYTES = 20  # One organ index and one four-component displacement.
 IDENTITY = ("scene", "session_id", "rig_hash", "source", "camera_ids")  # Also in legacy replays.

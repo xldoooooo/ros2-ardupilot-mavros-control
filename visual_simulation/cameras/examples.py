@@ -15,7 +15,7 @@ import numpy as np
 from ..recording import write_json
 from ..scene import tag_corners
 from .exposure import NS, ExposureClock
-from .schema import cameras, editable_rig, load_rig, save_rig
+from .schema import RIG_PRESETS, cameras, editable_rig, load_rig, save_rig
 
 # Ten seconds, left-closed and right-open. Include a complete reversal and a
 # separate right-only command with body, ground print and other lenses held fixed.
@@ -104,7 +104,7 @@ def generate_examples(folder):
     if any(root.iterdir()):
         raise FileExistsError(f"请提供新目录以免覆盖已有样例 {root}")
     summary = {"invalid": _invalid(root), "rigs": {}}
-    for key in ("01", "03", "04", "04-ue", "04-fixed", "04-mixed"):
+    for key in (*RIG_PRESETS, "04-ue", "04-mixed"):
         (root / key).mkdir()
         rig = editable_rig("04" if key == "04-mixed" else key)
         if key == "04-mixed":
