@@ -161,10 +161,11 @@ def build(name, *, still=False):
             joint = uv(1, 650)
             # The signed address survives ISM compaction, LOD changes and sleep.
             cluster = node("PerInstanceCustomData", -1740, 900, data_index=0)
+            season = node("PerInstanceCustomData", -1740, 1000, data_index=1 if name == "Plant" else 2)
             shade = (SHADERS / "Pigment.ush").read_text()
             berry = {"BerryTag": node("VertexColor", -1600, -1310)} if name == "Berry" else {}
             surface = custom(-1200, f"#define FARM_SKIN {int(name == 'Berry')}\n{shade}\n#undef FARM_SKIN\n", 4,
-                             Albedo=atlas, Relief=relief, Cluster=cluster, First=first,
+                             Albedo=atlas, Relief=relief, Cluster=cluster, Season=season, First=first,
                              Joint=joint, Kind=kind, Coord=coord, Exhibit=exhibit,
                              Cool=scalar("LeafCool", 0, -1380),
                              LeafPalette=scalar("LeafPalette", 0, -1510), **berry)

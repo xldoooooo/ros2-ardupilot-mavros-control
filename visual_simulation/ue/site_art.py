@@ -26,9 +26,11 @@ GUTTER = 16
 FINISHES = 3
 VARIANTS = 6
 SINGLES = 3
-# Independent reproductive patterns. Keep the original six paired leaf
-# poses intact. Even slots carry two crowns, odd slots carry three.
-TRUSS_SEEDS = (14, 11, 36, 17, 44, 35)
+# Even slots carry two crowns, odd slots three. The middle four are
+# vegetative and flowering-only pairs, the outer two have ripe trusses.
+TRUSS_SEEDS = (14, 219, 116, 393, 112, 35)
+TRUSS_COMPACTNESS = (.64, .06, .93, .72, .12, .36)
+LEAF_COMPACTNESS = (.88, .56, .70, .96, .54, .80)
 SLAB_PIXELS = tuple(n - 2 * GUTTER for n in SWATCH)
 
 
@@ -137,15 +139,20 @@ def _plants(*, leaf_pose=0):
         for tier, density in enumerate((0., .5, 1.)):
             for seed in range(VARIANTS if leaf_pose else VARIANTS + SINGLES):
                 length = .50 if seed < VARIANTS else .25
+                compact = LEAF_COMPACTNESS[seed] if leaf_pose else 0.
                 levels, metadata = crop_patch(crop=species, density=density, seed=seed, length=length,
-                                              depth=DEPTH / 2, leaf_pose=leaf_pose)
+                                              depth=DEPTH / 2, leaf_pose=leaf_pose, compactness=compact)
+                if species == "strawberry" and length == .50:
+                    metadata["compactness"] = compact
                 yield f"crop-{species}-{tier}-{seed}{suffix}", levels, metadata
 
 
 def _harvest():
     for tier, density in enumerate((0., .5, 1.)):
         for slot, seed in enumerate(TRUSS_SEEDS):
-            levels, metadata = crop_patch(seed=seed, density=density, depth=DEPTH / 2)
+            compact = TRUSS_COMPACTNESS[slot]
+            levels, metadata = crop_patch(seed=seed, density=density, depth=DEPTH / 2, compactness=compact)
+            metadata["compactness"] = compact
             yield f"crop-strawberry-{tier}-{slot}-truss", levels, metadata
 
 

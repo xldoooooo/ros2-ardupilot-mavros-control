@@ -22,7 +22,7 @@ float ordinal = round(BerryTag.g * (255. / 32.));
     uint key = uint(abs(Cluster)) * 1664525u + uint(id) * 1013904223u + uint(ordinal) * 747796405u;
     key = (key ^ (key >> 16)) * 2246822519u;
     key ^= key >> 13;
-    float age = float(key & 255u) / 255.;
+    float age = saturate(float(key & 255u) / 255. + .38 * Season);
     float warmth = float((key >> 8) & 255u) / 255. - .5;
     float tile = dot(floor(Coord * 8), float2(1,8));
     // v runs from the calyx to the tip, excluding the atlas gutter. Keep
@@ -39,11 +39,15 @@ float ordinal = round(BerryTag.g * (255. / 32.));
         skin.gb *= 1 - .64 * blush * age * smoothstep(.04,.54,v);
         skin *= 1 + warmth * float3(.18,.52,-.20) - .085 * age;
         skin = lerp(skin, pigment.r * float3(1.13,.89,.61), pale * (.49 + .34 * blush));
+        // Late patches still have an ivory shoulder and a small rosy tip.
+        float late = saturate(-Season * 1.25) * (1 - .52 * age * smoothstep(.6,1.,v));
+        skin = lerp(skin, pigment.r * float3(1.04,.87,.55), late);
     }
     else if (tile == 24)
     {
         float pink = smoothstep(.25, .91, age) * smoothstep(.0, .48, v + .48 * age - .94);
         skin *= float3(1 + .09 * warmth, 1 - .62 * pink, 1 - .43 * pink);
+        skin *= 1 + saturate(-Season) * float3(-.39,-.13,-.31);
     }
     else if (tile == 54)
     {
@@ -74,6 +78,9 @@ if ((Kind.y == 3 || Kind.y == 13) && blade)
     // while retaining its vein contrast, hue and front-to-back differences.
     float gain = cell == 48 ? 0.901 : cell == 49 ? 1.238 : cell == 50 ? 0.714 : 1.056;
     pigment *= lerp(1., gain, saturate(LeafPalette * Exhibit));
+    // The shelf and its neighbouring plants share a chlorophyll bias.
+    // Both transmitted and reflected light use this same pigment.
+    pigment *= 1 + site * Season * float3(.29,.155,-.075);
     if (Kind.y == 13)
         pigment = lerp(pigment, dot(pigment, float3(.213,.715,.072)), .09) * float3(1.24,1.16,1.28);
 }

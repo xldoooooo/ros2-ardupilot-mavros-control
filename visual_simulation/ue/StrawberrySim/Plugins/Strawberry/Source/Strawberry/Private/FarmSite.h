@@ -47,6 +47,7 @@ private:
             FTransform Placement;
             FVector Center;
             float Radius, Base;
+            FVector2f Tone;
             int32 Circuit = INDEX_NONE;
             int32 Level = INDEX_NONE, Slot = INDEX_NONE, Batch = INDEX_NONE;
             bool bDeformed = false;

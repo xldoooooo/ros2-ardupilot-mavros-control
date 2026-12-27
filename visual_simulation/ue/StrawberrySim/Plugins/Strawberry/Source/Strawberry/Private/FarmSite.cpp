@@ -135,6 +135,34 @@ static bool CheckLeafPoses(const FJsonObject& Library, const TMap<FString, FObje
     return true;
 }
 
+// The same flower and fruit anchors persist across the three vigor tiers.
+// Read the actual concentrations once, rather than assigning meanings to
+// seed numbers. Older kits have no compact silhouettes.
+static bool HarvestProfiles(const TMap<FString, FObject>& Parts, TArray<FFarmHarvestProfile>& Out)
+{
+    const auto First = Parts.FindRef(TEXT("crop-strawberry-1-0"));
+    if (!First) return false;
+    if (!First->HasField(TEXT("compactness"))) return true;
+    for (int32 I = 0; I < 12; ++I)
+    {
+        const FString Name = FString::Printf(TEXT("crop-strawberry-1-%d"), I % 6);
+        const auto Part = Parts.FindRef(I < 6 ? Name : Name + TEXT("-truss"));
+        const auto Other = I < 6 ? Parts.FindRef(Name + TEXT("-leaf")) : Part;
+        const TArray<TSharedPtr<FJsonValue>> *Fruit, *Blooms, *Decorative;
+        double Compact, Alternate;
+        if (!Part || !Other || !Part->TryGetArrayField(TEXT("berries"), Fruit) ||
+            !Part->TryGetArrayField(TEXT("flowers"), Blooms) ||
+            !Part->TryGetArrayField(TEXT("decorative_flowers"), Decorative) ||
+            !Part->TryGetNumberField(TEXT("compactness"), Compact) ||
+            !Other->TryGetNumberField(TEXT("compactness"), Alternate) ||
+            !(Compact >= 0. && Compact <= 1. && Alternate >= 0. && Alternate <= 1.)) return false;
+        const int32 Plants = 2 + I % 2;
+        Out.Add({FMath::Min(1., Fruit->Num() / (3.6 * Plants)),
+                 FMath::Min(1., (Blooms->Num() + Decorative->Num()) / (1.6 * Plants)), Compact, Alternate});
+    }
+    return true;
+}
+
 struct FSurface
 {
     UTexture2D* Atlas = nullptr;
@@ -159,6 +187,7 @@ struct FGroup
     FObject Part;
     TArray<FTransform> Transforms;
     TArray<float> Bases;
+    TArray<FVector2f> Tones;
     TArray<int32> Circuits;
     UMaterialInstanceDynamic* Lamp = nullptr;
 };
@@ -409,11 +438,28 @@ bool FFarmSite::Build(AFarmMode& Owner, FString& Error)
     const bool Exhibit = !bExternal && FParse::Param(FarmArguments(), TEXT("Explore")) &&
                          !FParse::Param(FarmArguments(), TEXT("Research"));
     const bool MixCrops = Exhibit && Library->HasField(TEXT("strawberry_truss_seeds"));
+    TArray<FFarmHarvestProfile> Profiles;
+    if (MixCrops && !HarvestProfiles(Parts, Profiles))
+    {
+        Error = TEXT("草莓冠层与花果数据不完整");
+        return false;
+    }
     if (!MakeFarmSitePlan(Map, Plan, Error, Parts.Contains(TEXT("lamp-45")), FuyangKit, false,
-                          []{ return false; }, MixCrops)) return false;
+                          []{ return false; }, MixCrops, Profiles)) return false;
     if (Alternates)
         for (auto& Item : Plan)
             if (Item.bAlternateLeaves) Item.Name += TEXT("-leaf");
+    if (Exhibit && FParse::Param(FarmArguments(), TEXT("FarmGrowthAudit")))
+    {
+        FString Csv(TEXT("aisle,rack,north,level,bay,patch,plants,part,leaf_tone,maturity\n"));
+        for (const auto& Item : Plan)
+            if (Item.Name.StartsWith(TEXT("crop-strawberry-")))
+                Csv.Appendf(TEXT("%d,%d,%d,%d,%d,%d,%d,%s,%.6f,%.6f\n"), Item.Aisle, Item.Rack,
+                            int32(Item.bNorth), Item.Level, Item.Bay, Item.Patch, Item.PlantCount,
+                            *Item.Name, Item.CropTone.X, Item.CropTone.Y);
+        if (!FFileHelper::SaveStringToFile(Csv, *(Owner.Output / TEXT("growth.csv")),
+                                          FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM)) return false;
+    }
     FFarmBinding Binding;
     if (!Binding.Open(Map, Scene.Get(), Field, Error)) return false;
     Owner.Organs = Binding.Organs;
@@ -483,6 +529,7 @@ bool FFarmSite::Build(AFarmMode& Owner, FString& Error)
             float Base = 0;
             if (!Binding.Place(Item, *Part, Base, Error)) return false;
             Group.Bases.Add(Base);
+            Group.Tones.Add(Item.CropTone);
             Group.Circuits.Add(Lights.Index(Item));
         }
     }
@@ -575,13 +622,17 @@ bool FFarmSite::Build(AFarmMode& Owner, FString& Error)
         const auto& Group = Entry.Value;
         const FString Name = Group.Part->GetStringField(TEXT("name"));
         const bool Crop = !Group.Bases.IsEmpty();
-        const bool HasFruit = Name.StartsWith(TEXT("crop-strawberry-"));
+        const bool Strawberry = Name.StartsWith(TEXT("crop-strawberry-"));
+        // Vegetative and flower-only clusters need no berry material slot.
+        const TArray<TSharedPtr<FJsonValue>>* Berries;
+        const bool HasFruit = Strawberry && (!Group.Part->TryGetArrayField(TEXT("berries"), Berries)
+                                             || !Berries->IsEmpty());
         auto* Skin = Group.Lamp ? Group.Lamp : Crop ? RestLeaves : Name.StartsWith(TEXT("floor")) ? Floor : Metal;
         FCrop* Family = Crop ? &Crops.AddDefaulted_GetRef() : nullptr;
         if (Family)
         {
             Family->Levels.SetNum(4);
-            Family->bStrawberry = HasFruit;
+            Family->bStrawberry = Strawberry;
             Family->JointCount = Group.Part->GetIntegerField(TEXT("count"));
             if (TraceMotion) Family->JointLimits.SetNumZeroed(Family->JointCount);
         }
@@ -622,7 +673,7 @@ bool FFarmSite::Build(AFarmMode& Owner, FString& Error)
             if (Crop)
             {
                 Batch->SetRemoveSwap();
-                Batch->SetNumCustomDataFloats(1);
+                Batch->SetNumCustomDataFloats(3);
                 // The runtime setters ignore unregistered or still-empty batches.
                 Batch->bEvaluateWorldPositionOffset = bRecorded && !bRestBatches;
                 Batch->bEvaluateWorldPositionOffsetInRayTracing = false;
@@ -637,7 +688,8 @@ bool FFarmSite::Build(AFarmMode& Owner, FString& Error)
                     {
                         const auto& T = Group.Transforms[I];
                         const float Radius = float(Bounds.SphereRadius * FarmBoundsScale * T.GetMaximumAxisScale());
-                        Family->Patches.Add({T, T.TransformPosition(Bounds.Origin), Radius, Group.Bases[I], Group.Circuits[I]});
+                        Family->Patches.Add({T, T.TransformPosition(Bounds.Origin), Radius, Group.Bases[I],
+                                             Group.Tones[I], Group.Circuits[I]});
                     }
                 }
             }
@@ -701,7 +753,7 @@ int32 FFarmSite::FCrop::MotionBatch(int32 Level, int32 Capacity, bool RayTracing
     Batch->SetCanEverAffectNavigation(false);
     Batch->SetStaticMesh(Base->GetStaticMesh());
     Batch->SetRemoveSwap();
-    Batch->SetNumCustomDataFloats(1);
+    Batch->SetNumCustomDataFloats(3);
     Batch->bEvaluateWorldPositionOffset = true;
     Batch->bEvaluateWorldPositionOffsetInRayTracing = RayTracing;
     Batch->SetBoundsScale(FarmBoundsScale);
@@ -761,7 +813,7 @@ bool FFarmSite::UpdateCrops(const FVector& Eye, TConstArrayView<FVector> Cameras
     int32 Moves = 0;
     int32 Active = 0, Pages = 0, Pool = 0, Largest = 0;
     TArray<FTransform> Places;
-    TArray<float> Bases;
+    TArray<float> InstanceData;
     TArray<int32,TInlineAllocator<32>> PendingMotion;
     for (auto& Family : Crops)
     {
@@ -862,17 +914,21 @@ bool FFarmSite::UpdateCrops(const FVector& Eye, TConstArrayView<FVector> Cameras
             {
                 const int32 First = Level.Members.Num();
                 Places.Reset(Level.Arriving.Num());
-                Bases.Reset(Level.Arriving.Num());
+                InstanceData.Reset(3 * Level.Arriving.Num());
                 for (int32 I : Level.Arriving)
                 {
                     auto& Patch = Family.Patches[I];
                     Patch.Slot = Level.Members.Add(I);
                     Places.Add(Patch.Placement);
-                    Bases.Add(Patch.Base);
+                    // Keep the motion address exact. The two independent
+                    // tints follow the patch through swaps, LOD and sleep.
+                    InstanceData.Add(Patch.Base);
+                    InstanceData.Add(Patch.Tone.X);
+                    InstanceData.Add(Patch.Tone.Y);
                 }
                 Batch->AddInstances(Places,false,false,false);
                 if (Batch->GetInstanceCount() != Level.Members.Num() ||
-                    !Batch->SetCustomData(First,Level.Members.Num()-1,Bases,false)) return false;
+                    !Batch->SetCustomData(First,Level.Members.Num()-1,InstanceData,false)) return false;
                 if (!First) Batch->MarkRenderStateDirty(); // Previously empty, possibly no scene proxy.
                 Level.Arriving.Reset();
             }
@@ -896,7 +952,9 @@ bool FFarmSite::UpdateCrops(const FVector& Eye, TConstArrayView<FVector> Cameras
                     FTransform T;
                     if (Patch.Batch != B || Patch.Level != Level.Model || Patch.Slot != J ||
                         !Batch->GetInstanceTransform(J,T) || !T.Equals(Patch.Placement,.002) ||
-                        Batch->PerInstanceSMCustomData[J] != Patch.Base) return false;
+                        Batch->PerInstanceSMCustomData[3*J] != Patch.Base ||
+                        Batch->PerInstanceSMCustomData[3*J+1] != Patch.Tone.X ||
+                        Batch->PerInstanceSMCustomData[3*J+2] != Patch.Tone.Y) return false;
                 }
             }
         }

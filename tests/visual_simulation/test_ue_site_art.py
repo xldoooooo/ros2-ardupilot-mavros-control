@@ -199,6 +199,44 @@ def test_fruiting_patterns_keep_identity_and_cover_both_crown_counts(kit):
     assert red == {2, 3}
 
 
+@pytest.mark.parametrize("plants", [2, 3])
+def test_row_can_break_fruit_and_flower_runs_on_either_tray(kit, plants):
+    _, parts = kit
+    for tier in range(3):
+        groups = [p for key, (p, _) in parts.items()
+                  if key.startswith(f"crop-strawberry-{tier}-") and len(p["plants"]) == plants]
+        assert len(groups) == 9
+        counts = [(len(p["berries"]), len(p["flowers"]) + len(p["decorative_flowers"])) for p in groups]
+        assert (0, 0) in counts
+        assert any(not fruit and blooms for fruit, blooms in counts)
+        assert any(fruit >= 2 * plants for fruit, _ in counts)
+        assert all(0. <= p["compactness"] <= 1. for p in groups)
+        # A vegetative section can be either lush or recessed.
+        quiet = [p["compactness"] for p in groups if not p["berries"]]
+        assert max(quiet) - min(quiet) > .45
+
+
+@pytest.mark.parametrize("tier", [1, 2])
+def test_compact_silhouettes_recede_at_full_vigor_without_scaling_the_tray(kit, tier):
+    _, parts = kit
+    for slot in range(6):
+        key = f"crop-strawberry-{tier}-{slot}"
+        base, levels = parts[key]
+        compact, alternate = parts[key + "-leaf"]
+        assert base["leaf_count"] == compact["leaf_count"]
+        assert base["joints"] == compact["joints"] and base["plants"] == compact["plants"]
+        for (v, _), (w, _) in zip(levels, alternate):
+            def outline(vertices):
+                tile = np.floor(vertices[:, 6:8] * 8) @ [1, 8]
+                blades = vertices[(tile >= 48) & (tile <= 51)]
+                return blades[:, 2].max(), -blades[:, 1].min()
+
+            high, reach = outline(v)
+            low, inset = outline(w)
+            assert high - low > .03
+            assert reach - inset > .008
+
+
 @pytest.mark.parametrize("tier,leaves,area", [(1, 1113, 11.60), (2, 1677, 18.10)])
 def test_outer_leaves_form_gaps_and_groups_without_thinning_the_canopy(kit, tier, leaves, area):
     """Measure the fitted blades, not just the choices made before clearance."""

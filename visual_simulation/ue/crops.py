@@ -575,6 +575,7 @@ class _Crop:
         self.detailed_edges = detailed_edges
         self.half, self.depth = length / 2, depth
         self.overhang, self.height = overhang, height
+        self.compactness = 0.
         self.meshes = [PlantMesh(lod) for lod in range(4)]
         self.joints = []
         self.plants = []
@@ -593,7 +594,8 @@ class _Crop:
         # blades behind it even when part of the aisle is still clear.
         if self.trusses and self.overhang < _HANGING_CLEARANCE:
             return 0.
-        return self.overhang
+        # A recessed rosette can still carry a truss outside the lip.
+        return self.overhang * (1. - .61 * self.compactness)
 
     def joint(self, kind, root, tip):
         self.joints.append({"kind": kind, "root": root.tolist(), "tip": tip.tolist()})
@@ -1025,7 +1027,7 @@ def _strawberry(crop, full, root, rng, vigor, heading, springs, posture, hanging
         # Two older trifoliates spread over the substrate on opposite sides
         # of the crown. The outer one stays low beside the end of the tray.
         basal = k == 1 or (k == 2 and density > 0)
-        sheltered = k == 1 and crop.half >= .19 and crop.leaf_room >= _HANGING_CLEARANCE
+        sheltered = k == 1 and crop.half >= .19 and crop.overhang >= _HANGING_CLEARANCE
         if basal:
             direction = 1 if root[0] > 0 or (root[0] == 0 and heading > 0) else -1
             bend = sin(4 * angle + 2 * heading)
@@ -1069,6 +1071,10 @@ def _strawberry(crop, full, root, rng, vigor, heading, springs, posture, hanging
             elevation = .130 + .044 * lift - spill * (.055 + .012 * lift)
             fork[1] += mature * (inset + recess - fork[1])
             fork[2] += mature * (elevation + .65 * recess - fork[2])
+        if crop.compactness and not basal:
+            # Lower the upper petioles before solving clearance. Do not
+            # scale a whole tray, its shared seam or its fruit and flowers.
+            fork[2] -= .46 * crop.compactness * max(0., fork[2] - .080)
         if crop.trusses:
             # The three petiolules leave this node together. A node close
             # to a bud cannot be freed by rotating blades about their tips.
@@ -1077,7 +1083,7 @@ def _strawberry(crop, full, root, rng, vigor, heading, springs, posture, hanging
                 distance = np.linalg.norm(delta)
                 if distance < radius + 0.015:
                     fork += _unit(delta) * (radius + 0.015 - distance)
-            fork[2] = np.clip(fork[2], .029 if basal else 0.049 - 0.018 * spill, 0.236)
+            fork[2] = np.clip(fork[2], .029 if basal else 0.049 - 0.018 * spill, crop.height - .051)
         if basal and crop.half < .19:
             # A single-plant tray leaves little lateral space for bending.
             # Keep the rolled shoulder high enough to unfold over the rim.
@@ -1276,7 +1282,7 @@ def _tomato(crop, root, density, seed):
 
 
 def crop_patch(crop="strawberry", density=0.5, seed=0, length=0.5, depth=0.35, spacing=None, overhang=0.055,
-               *, detailed_edges=True, leaf_pose=0):
+               *, detailed_edges=True, leaf_pose=0, compactness=0.):
     """Build four mesh levels. leaf_pose varies only strawberry foliage, never plant identity."""
     if crop not in SPACING:
         raise ValueError(f"Unknown crop {crop}")
@@ -1287,8 +1293,12 @@ def crop_patch(crop="strawberry", density=0.5, seed=0, length=0.5, depth=0.35, s
         raise ValueError("Invalid planting distance or seed")
     if not isinstance(leaf_pose, int) or leaf_pose < 0:
         raise ValueError("Invalid leaf pose")
+    if not 0 <= compactness <= 1 or (compactness and crop != "strawberry"):
+        raise ValueError("Invalid strawberry crown compactness")
     batch = _Crop(length, depth, overhang, 0.287 if crop == "strawberry" else 0.22,
                   detailed_edges and crop == "strawberry")
+    batch.compactness = compactness
+    batch.height -= .082 * compactness
     # Two crowns and three crowns alternate at 20 cm pitch in the 50 cm kit.
     # The two neighbouring half-spacings add up exactly at a module boundary.
     count = floor(length / spacing + (0.5 if seed % 2 else 0))

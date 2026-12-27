@@ -24,6 +24,59 @@ static uint32 Mix(uint32 X)
     return X ^ (X >> 16);
 }
 
+static double SignedSample(uint32 Key)
+{
+    return double(Mix(Key)) / 2147483648. - 1.;
+}
+
+// Smooth value noise in metres from the start of this rack face. Random
+// phase and wavelength keep the extrema away from the two-metre post grid.
+static double Band(uint32 Seed, double Metres, double Min, double Max)
+{
+    const double Span = Min + (Max - Min) * (.5 + .5 * SignedSample(Seed));
+    const double X = Metres / Span + .5 + .5 * SignedSample(Seed ^ 0x85ebca6bu);
+    const uint32 I = uint32(X);
+    const double T = X - I;
+    return FMath::Lerp(SignedSample(Seed + (I+1u)*0x9e3779b9u),
+                       SignedSample(Seed + (I+2u)*0x9e3779b9u), T*T*(3. - 2.*T));
+}
+
+struct FStand
+{
+    double Cover = 0., Fruit = 0., Flowers = 0., Compact = 0.;
+    FVector2f Tone = FVector2f::ZeroVector;
+
+    static FStand Sample(uint32 Shelf, double Metres)
+    {
+        auto Field = [Metres](uint32 Key)
+        {
+            return .57 * SignedSample(Key ^ 0xaa7312f1u) + .92 * Band(Key, Metres, 2., 5.)
+                 + .40 * Band(Key ^ 0xc5219aafu, Metres, .5, 1.);
+        };
+        // Leaves, flowering and ripening have different phases. A bare
+        // stretch of gutter can have abundant foliage immediately above it.
+        FStand S;
+        S.Cover = FMath::Clamp(Field(Shelf), -1., 1.);
+        S.Compact = FMath::Clamp(.39 - .81 * S.Cover, 0., 1.);
+        const double Yield = Field(Shelf ^ 0x930df06du);
+        S.Fruit = FMath::Clamp(.46 + .88 * Yield, 0., 1.);
+        S.Flowers = FMath::Clamp(.47 + .75 * Field(Shelf ^ 0xa041712bu), 0., 1.);
+        const double Warmth = .78 * SignedSample(Shelf ^ 0x7cc36b91u)
+                            + .33 * Band(Shelf ^ 0x96e8f56bu, Metres, 2., 5.) - .17 * S.Cover;
+        const double Maturity = .33 * Yield + .86 * Field(Shelf ^ 0x5362bcbdu);
+        S.Tone = FVector2f(float(FMath::Clamp(Warmth, -1., 1.)), float(FMath::Clamp(Maturity, -1., 1.)));
+        return S;
+    }
+
+    double Cost(const FFarmHarvestProfile& P) const
+    {
+        // Score counts per plant so the alternating two- and three-root
+        // trays do not dictate the location of the fruiting patches.
+        const double Shape = FMath::Min(FMath::Abs(P.Compact-Compact), FMath::Abs(P.Alternate-Compact));
+        return 2.65 * FMath::Abs(P.Fruit-Fruit) + .85 * FMath::Abs(P.Flowers-Flowers) + 1.05 * Shape;
+    }
+};
+
 // A pair of neighbouring, repeated crowns is more noticeable than a single
 // recurrence. Avoid periodic ABC strips when only three variants of each
 // plant count fit. Earlier entries in the row have already replaced Below.
@@ -60,7 +113,8 @@ static double HarvestCost(const TArray<int32>& Row, int32 K, int32 Option, uint3
 // Keep the original seed for the root, fruit and wind binding. Shuffle only
 // the leaf pose. Penalize nearby repeats, then keep tracking pairs at half
 // weight for another ten metres. Only [0, K) is written on this level.
-static bool AlternateLeaves(const TArray<int32>& Seeds, const TArray<uint8>& Poses, int32 K, uint32 Key)
+static bool AlternateLeaves(const TArray<int32>& Seeds, const TArray<uint8>& Poses, int32 K, uint32 Key,
+                            double Preference)
 {
     int32 Bias = int32(Mix(Key ^ 0x5bd1e995u) & 63u) - 32;
     for (int32 D = 1; D <= 40 && D <= K; ++D)
@@ -72,7 +126,7 @@ static bool AlternateLeaves(const TArray<int32>& Seeds, const TArray<uint8>& Pos
             Cost += D <= 20 ? 96 : 48;
         Bias += Poses[J] ? Cost : -Cost;
     }
-    return Bias < 0;
+    return Bias + 110. * Preference < 0.;
 }
 
 static FString Variant(const TCHAR* Base, int32 Index)
@@ -102,6 +156,7 @@ struct FBuilder
     bool StaticOnly;
     TFunctionRef<bool()> Cancelled;
     bool MixedHarvest;
+    TConstArrayView<FFarmHarvestProfile> Profiles;
 
     FFarmSiteInstance& Put(const FString& Name, FVector2D Point, double Z, double Yaw = 0.,
                            FVector Scale = FVector::OneVector)
@@ -287,6 +342,7 @@ struct FBuilder
                    : FMath::Max(1, FMath::RoundToInt(Target * .5)));
         const int32 Triples = Berry && !Single ? Plants - 2 * Clusters : 0;
         const bool MixCrops = MixedHarvest && Extended && Berry && !Single && !StaticOnly;
+        const bool Vary = MixCrops && Profiles.Num() == 12;
         TArray<int32> Below;
         if (!StaticOnly) Below.Init(INDEX_NONE, Clusters);
         TArray<int32> TwoBelow;
@@ -305,7 +361,8 @@ struct FBuilder
         {
             // Change 2/3 versus 3/2 only for a complete shelf. The two
             // half-spacings still sum to 20 cm at every module boundary.
-            const bool Reverse = MixCrops && (Mix(Seed ^ (0x7f4a7c15u * (L + 1))) & 1u);
+            const uint32 Shelf = Mix(Seed ^ (0x7f4a7c15u * (L + 1)));
+            const bool Reverse = MixCrops && (Shelf & 1u);
             auto First = [&](int32 K)
             {
                 if (Single) return K;
@@ -330,7 +387,6 @@ struct FBuilder
                 if (Fuyang && R.Levels == 6)
                     Standard = L == 0 ? .50 : L == 1 ? .80 : L == 5 ? 1.30 : 1.;
                 const double Growth = Vigor <= 1. ? Standard * Vigor : Standard + (Vigor - 1.) * (2. - Standard);
-                const int32 Low = FMath::FloorToInt(Growth);
                 const int32 Style = int32(Local % 3u);
                 Put(Berry ? Variant(TEXT("bed"), Style) : FString(TEXT("tray")), Point(X, Edge), Lip, Yaw, Size);
                 if (Map.Display.Drip)
@@ -356,6 +412,8 @@ struct FBuilder
                 {
                     const uint32 Key = Mix(Local + uint32(K - From) * 0x9e3779b9u);
                     const int32 Count = First(K + 1) - First(K);
+                    const double Centre = B * R.BayLength + Margin + (K - From) * Pitch;
+                    const FStand Stand = Vary ? FStand::Sample(Shelf, Centre) : FStand{};
                     // Completed columns already contain this level's variants,
                     // while the current column still holds the level below.
                     const int32 Across = LastFrom + (K - From);
@@ -373,7 +431,8 @@ struct FBuilder
                         if (MixCrops)
                         {
                             if (Option == TwoBelow[K]) continue;
-                            const double Cost = HarvestCost(Below, K, Option, Key);
+                            double Cost = HarvestCost(Below, K, Option, Key);
+                            if (Vary) Cost += Stand.Cost(Profiles[Option]);
                             if (Cost < Best) { V = Option; Best = Cost; }
                             continue;
                         }
@@ -392,20 +451,25 @@ struct FBuilder
                     if (MixCrops) TwoBelow[K] = Below[K];
                     Below[K] = V;
                     PreviousCluster = V;
-                    // Stagger the thresholds within a bay so adjacent patches
-                    // do not all change at once. Never depend on time or LOD.
-                    const double Phase = Fuyang || Jiande ?
+                    // Keep both slider endpoints and the site-specific
+                    // baseline. Select identity independently of vigor.
+                    const double Response = FMath::Min(Vigor, 2. - Vigor) * FMath::Min(1., Standard * 1.6);
+                    const double LocalGrowth = FMath::Clamp(Growth + .59 * Stand.Cover * Response, 0., 2.);
+                    const int32 Low = FMath::FloorToInt(LocalGrowth);
+                    const double Phase = !Vary && (Fuyang || Jiande) ?
                         FMath::Frac(double(Local) / 4294967296. + (K - From) * .381966011250105) :
                         double(Mix(Key)) / 4294967296.;
-                    const int32 Tier = Low + (Phase < Growth - Low ? 1 : 0);
+                    const int32 Tier = Low + (Phase < LocalGrowth - Low ? 1 : 0);
                     const bool Extra = MixCrops && V >= 6;
                     const FString Name = FString::Printf(TEXT("crop-%s-%d-%d%s"), *Crop, Tier,
                                                          Extra ? V - 6 : V, Extra ? TEXT("-truss") : TEXT(""));
-                    const double Centre = B * R.BayLength + Margin + (K - From) * Pitch;
                     auto& Plant = Put(Name, Point(Centre, Inset), Lip + Lift, Yaw, PlantScale);
+                    Plant.CropTone = Stand.Tone;
                     if (!Poses.IsEmpty())
                     {
-                        Plant.bAlternateLeaves = !Extra && AlternateLeaves(Below, Poses, K, Key);
+                        const double Preference = Vary ? FMath::Abs(Profiles[V].Alternate - Stand.Compact)
+                                                       - FMath::Abs(Profiles[V].Compact - Stand.Compact) : 0.;
+                        Plant.bAlternateLeaves = !Extra && AlternateLeaves(Below, Poses, K, Key, Preference);
                         Poses[K] = Plant.bAlternateLeaves;
                     }
                     Plant.Patch = K - From;
@@ -430,7 +494,8 @@ struct FBuilder
 } // namespace FarmSitePlanning
 
 bool MakeFarmSitePlan(const FFarmMap& Map, TArray<FFarmSiteInstance>& Instances, FString& Error, bool bExtended,
-                      bool bFuyangKit, bool bStaticOnly, TFunctionRef<bool()> Cancelled, bool bMixedHarvest)
+                      bool bFuyangKit, bool bStaticOnly, TFunctionRef<bool()> Cancelled, bool bMixedHarvest,
+                      TConstArrayView<FFarmHarvestProfile> Profiles)
 {
     Instances.Reset();
     Error.Reset();
@@ -484,7 +549,8 @@ bool MakeFarmSitePlan(const FFarmMap& Map, TArray<FFarmSiteInstance>& Instances,
             return false;
         }
     }
-    FarmSitePlanning::FBuilder Build{Map, Instances, bExtended, FuyangKit, bStaticOnly, Cancelled, bMixedHarvest};
+    FarmSitePlanning::FBuilder Build{Map, Instances, bExtended, FuyangKit, bStaticOnly, Cancelled, bMixedHarvest,
+                                     Profiles};
     if (Cancelled()) return false;
     Build.Room();
     for (int32 I = 0; I < Map.Racks.Num(); ++I)
