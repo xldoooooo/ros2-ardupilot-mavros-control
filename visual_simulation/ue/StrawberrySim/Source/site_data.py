@@ -8,7 +8,7 @@ import re
 import shutil
 import sys
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from uuid import uuid4
 
 if __name__ == "__main__" and not __package__:
     # run.ps1 invokes this script by absolute path from a build directory.
@@ -286,13 +286,18 @@ def stage(data: Path, root: Path) -> None:
     if output.resolve() != output or any(os.path.lexists(output / name) for name in publish):
         raise FileExistsError("Site archive must be a fresh staging directory")
     output.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(dir=output, prefix=".site-") as tmp:
-        staging = Path(tmp)
+    # TemporaryDirectory can restrict its descendants to the elevated builder on Windows.
+    # A regular directory inherits the destination ACL, which survives the final rename.
+    staging = output / f".site-{uuid4().hex}"
+    staging.mkdir()
+    try:
         files, states = _collect(source, staging)
         if not all((staging / name).exists() for name in publish):
             raise ValueError("Incomplete site archive, check the layout catalog")
         for name in publish:
             (staging / name).rename(output / name)
+    finally:
+        shutil.rmtree(staging)
     print(f"Archived {files} site files including {states} recorded states")
 
 

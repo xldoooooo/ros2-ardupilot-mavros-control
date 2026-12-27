@@ -11,29 +11,43 @@ from . import hz
 
 # Both endpoints use the producer's name, independent of the direction of SFTP.
 LOCAL = Path(__file__).resolve().parents[1] / "local/ue-exchange"
-REMOTE = "F:/UE/Exchange/Task9"
+EXCHANGE = "F:/UE/Exchange"
+REMOTE = f"{EXCHANGE}/Task9"  # Existing commands and receipts use the original flat local root.
 # Ubuntu can recover only named synthetic originals or dual-site replay deliveries.
 _ORIGINALS = re.compile(r"b-images-[a-z0-9]+(?:-[a-z0-9]+)*-[0-9]{3}\.tar")
 _REPLAY = re.compile(r"b-(?:fuyang|jiande)-(?:record|complete)-[0-9a-f]{7}\.tar")
 
 
-def _file(name, producer):
+def _task_number(value):
+    """Accept only canonical decimal task numbers on the command line."""
+    if not re.fullmatch(r"[1-9][0-9]*", value):
+        raise argparse.ArgumentTypeError("任务号须为无前导零的十进制正整数")
+    return int(value)
+
+
+def _file(name, producer, *, task=None):
     """Keep PowerShell and SFTP operands inside the two flat delivery folders."""
+    local, remote = LOCAL, REMOTE
+    if task is not None:
+        if type(task) is not int or task <= 0:
+            raise ValueError("任务号须为正整数")
+        local, remote = LOCAL / f"Task{task}", f"{EXCHANGE}/Task{task}"
     if (not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,119}\.(tar|zip|bundle|json|md)", name)
             or re.fullmatch(r"con|prn|aux|nul|com\d|lpt\d", name.split(".")[0])):
         raise ValueError(f"需要小写批次文件名，例如 fuyang-08-a12bc34.tar，收到 {name!r}")
-    path = LOCAL / producer / name
+    path = local / producer / name
     if path.resolve() != path:
         raise ValueError(f"不接受符号链接 {path}")
-    return path, f"{REMOTE}/{producer}/{name}"
+    return path, f"{remote}/{producer}/{name}"
 
 
 def _remote_hash(remote):
     """Validate the HZ delivery folder and read a finished file's digest, if present."""
+    task_root = remote.rsplit("/", 2)[0]
     return hz.ps(f"""
 $target='{remote}'
 $dir=Split-Path $target
-foreach ($item in @('F:/UE/Exchange','{REMOTE}',$dir,$target)) {{
+foreach ($item in @('{EXCHANGE}','{task_root}',$dir,$target)) {{
     if ((Test-Path -LiteralPath $item) -and
         ((Get-Item -LiteralPath $item).Attributes -band [IO.FileAttributes]::ReparsePoint)) {{
         throw "Unexpected link $item"
@@ -46,7 +60,7 @@ if (Test-Path -LiteralPath $target) {{
 """).stdout.strip()
 
 
-def transfer(action, name, *, own_archive=None, own_replay=None):
+def transfer(action, name, *, task=None, own_archive=None, own_replay=None):
     """Publish only verified bytes. A matching repeat is a no-op, a conflict is an error."""
     if action not in ("push", "pull"):
         raise ValueError("仅允许 push 或 pull")
@@ -62,7 +76,7 @@ def transfer(action, name, *, own_archive=None, own_replay=None):
             raise ValueError("--own-replay 仅允许 pull 双厂的 record 或 complete 回放 TAR，提交号须为七位")
         if not isinstance(expected, str) or not re.fullmatch(r"[a-f0-9]{64}", expected):
             raise ValueError("取回交付需要清单中的 64 位小写十六进制 SHA-256")
-    local, remote = _file(name, "from-ubuntu" if upload or restore else "from-hz")
+    local, remote = _file(name, "from-ubuntu" if upload or restore else "from-hz", task=task)
     if local.exists() and not local.is_file():
         raise FileExistsError(f"交付位置已有非普通文件，拒绝覆盖 {local}")
     hz.preflight()
@@ -103,6 +117,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("action", choices=("push", "pull"))
     parser.add_argument("name", help="交付目录中的单个文件名，不含路径")
+    parser.add_argument("--task", type=_task_number, help="使用指定任务的独立交付目录，省略时保留历史路径")
     recovery = parser.add_mutually_exclusive_group()
     recovery.add_argument("--own-archive", metavar="SHA256", action="append",
                           help="按本轮清单的 SHA-256 取回 Ubuntu 已交付的单个合成原片 TAR")
@@ -112,7 +127,8 @@ def main(argv=None):
     if len(args.own_archive or args.own_replay or []) > 1:
         parser.error("取回交付只能指定一次摘要")
     try:
-        digest = transfer(args.action, args.name, own_archive=args.own_archive[0] if args.own_archive else None,
+        digest = transfer(args.action, args.name, task=args.task,
+                          own_archive=args.own_archive[0] if args.own_archive else None,
                           own_replay=args.own_replay[0] if args.own_replay else None)
     except ValueError as exc:
         parser.error(str(exc))

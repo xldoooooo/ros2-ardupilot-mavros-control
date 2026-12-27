@@ -188,3 +188,51 @@ def test_exchange_push_still_uses_ubuntu_and_default_pull_still_uses_hz(tmp_path
     get, = cable.sftp.call_args.args[0]
     assert get.startswith(f'get "/{exchange.REMOTE}/from-hz/{_NAME}"')
     assert (tmp_path / "from-hz" / _NAME).read_bytes() == _DATA
+
+
+def test_task_separates_both_producers_and_preserves_existing_deliveries(tmp_path, cable):
+    legacy = tmp_path / "from-ubuntu" / _NAME
+    legacy.parent.mkdir()
+    legacy.write_bytes(b"previous task")
+    local = tmp_path / "Task10/from-ubuntu" / _NAME
+    local.parent.mkdir(parents=True)
+    local.write_bytes(_DATA)
+    remote = "F:/UE/Exchange/Task10"
+    cable.ps.return_value.stdout = ""
+    exchange.main(["push", "--task", "10", _NAME])
+    check = cable.ps.call_args_list[0].args[0]
+    assert f"@('F:/UE/Exchange','{remote}',$dir,$target)" in check
+    assert "ReparsePoint" in check and exchange.REMOTE not in check
+    put, = cable.sftp.call_args.args[0]
+    assert put.startswith(f'put "{local}" "/{remote}/from-ubuntu/{_NAME}.')
+    assert f"'{remote}/from-ubuntu/{_NAME}')" in cable.ps.call_args.args[0]
+    cable.ps.return_value.stdout = _SHA
+    assert exchange.transfer("pull", _NAME, task=10, own_archive=_SHA) == _SHA
+    assert f"$target='{remote}/from-ubuntu/{_NAME}'" in cable.ps.call_args.args[0]
+    cable.sftp.assert_called_once()
+    cable.sftp.side_effect = lambda lines: Path(shlex.split(lines[0])[-1]).write_bytes(_DATA)
+    assert exchange.transfer("pull", _NAME, task=10) == _SHA
+    get, = cable.sftp.call_args.args[0]
+    assert get.startswith(f'get "/{remote}/from-hz/{_NAME}"')
+    assert (tmp_path / "Task10/from-hz" / _NAME).read_bytes() == _DATA
+    cable.ps.return_value.stdout = "0"*64
+    with pytest.raises(FileExistsError):
+        exchange.transfer("push", _NAME, task=10)
+    assert cable.sftp.call_count == 2 and legacy.read_bytes() == b"previous task"
+    assert local.read_bytes() == _DATA and not (tmp_path / "from-hz").exists()
+
+
+def test_task_rejects_unsafe_numbers_paths_and_redirects_before_preflight(tmp_path, cable):
+    for task in (True, False, 0, -1, 10.0, "10", "../10", "10/other", "10';exit"):
+        with pytest.raises(ValueError, match="任务号"):
+            exchange.transfer("pull", _NAME, task=task)
+    for arg in ("", "010", "0", "-1", "+10", "10_1", "１０", "10\n", "../10", "10';exit"):
+        with pytest.raises(SystemExit) as exc:
+            exchange.main(["pull", "--task", arg, _NAME])
+        assert exc.value.code == 2
+    with pytest.raises(ValueError, match="文件名"):
+        exchange.transfer("pull", "../" + _NAME, task=10)
+    (tmp_path / "Task10").symlink_to(tmp_path, target_is_directory=True)
+    with pytest.raises(ValueError, match="符号链接"):
+        exchange.transfer("pull", _NAME, task=10)
+    assert not cable.mock_calls

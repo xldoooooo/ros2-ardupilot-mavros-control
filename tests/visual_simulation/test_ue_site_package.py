@@ -152,6 +152,7 @@ def _reject(data, tmp_path):
     assert not (out / "data/site-manifest.json").exists()
     assert not (out / "data/fields").exists()
     assert not (out / "data/site").exists()
+    assert not list((out / "data").glob(".site-*"))
 
 
 def test_new_catalog_entry_needs_no_copy_in_build_data(data, tmp_path, monkeypatch):
@@ -207,6 +208,7 @@ def test_exported_run_and_plan_are_preserved_across_volumes(data, tmp_path):
     report = _record(data / "fields/jiande", 2, run_id="round-04")
     out = tmp_path / "portable"
     site_data.stage(data, out)
+    assert not list((out / "data").glob(".site-*"))
     manifest = _read(out / "data/site-manifest.json")
     field = manifest["fields"]["jiande"]
     assert field["revision"] == 2 and manifest["rigs"]["04"] == load_rig("04")["rig_hash"]

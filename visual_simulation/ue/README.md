@@ -87,12 +87,20 @@ $run = (Resolve-Path '.\visual_simulation\ue\StrawberrySim\Source\run.ps1').Path
 
 ### 双机交件
 
-代码按提交和基线 SHA 交接。双机独立开发时可先用 `git bundle create` 交增量，核对 `git bundle verify` 和差异后由 Ubuntu 统一推送。大文件连同场地、数据层、源版本和 SHA-256 交给对端。Ubuntu 侧 [exchange.py](exchange.py) 复用 [hz.py](hz.py) 的有线预检，仅按文件名传送。Ubuntu 根目录为 `visual_simulation/local/ue-exchange`，HZ 根目录为 `F:\UE\Exchange\Task9`。两边均按发送方使用 `from-ubuntu` 和 `from-hz` 子目录。
+代码按提交和基线 SHA 交接。双机独立开发时可先用 `git bundle create` 交增量，核对 `git bundle verify` 和差异后由 Ubuntu 统一推送。大文件连同场地、数据层、源版本和 SHA-256 交给对端。Ubuntu 侧 [exchange.py](exchange.py) 复用 [hz.py](hz.py) 的有线预检，仅按文件名传送。两边均按发送方使用 `from-ubuntu` 和 `from-hz` 子目录。
+
+| 选择 | Ubuntu 根目录 | HZ 根目录 |
+| --- | --- | --- |
+| 历史命令，省略任务号 | `visual_simulation/local/ue-exchange` | `F:\UE\Exchange\Task9` |
+| `--task 10` 或 Python 的 `transfer(..., task=10)` | `visual_simulation/local/ue-exchange/Task10` | `F:\UE\Exchange\Task10` |
+
+显式任务号为无前导零的十进制正整数，两端均使用对应的 `Task<任务号>` 目录，不跨目录查找同名文件。
 
 ```bash
 # 先在发送方对应子目录放好具名交付件，示例文件名换成实际批次。
 .venv/bin/python -m visual_simulation.ue.exchange push b-fuyang-802.tar
 .venv/bin/python -m visual_simulation.ue.exchange pull a-linux-abc1234.tar
+.venv/bin/python -m visual_simulation.ue.exchange push --task 10 t10-fuyang-001.tar
 ```
 
 文件名使用小写字母、数字、短横线或下划线，扩展名为 tar、zip、bundle、json 或 md。接收端校验完才发布。内容相同则跳过，有差异则换批次，命令不解包、不合入、不跨机器同步工作树。
