@@ -70,11 +70,22 @@ return float4(saturate(pigment), clamp(rough, .13, .95));
 float cell = dot(floor(Coord * 8), float2(1,8));
 bool blade = cell >= 48 && cell <= 51;
 float rough = Relief.g + (Kind.y == 13 ? .07 : 0) - (blade ? .072 * Exhibit : 0);
-if ((Kind.y == 3 || Kind.y == 13) && blade)
+bool foliar = (Kind.y == 3 || Kind.y == 13) && blade;
+// Retain the relief response of the original tile on both bracts and leaves.
+if (foliar) rough += site * (.11 * (.59 - Relief.r) + .054 * variation);
+float tag = round(LeafTag * 255.);
+// The cup and pedicels share cell 56 with leaf stems. Flower sepals
+// borrow the blade atlas, whereas fruit sepals use cells 18 and 19.
+// Keep their fibrous texture, with a softer yellow-green than a mature leaf.
+bool stalk = cell == 56;
+[branch] if (tag == 254 && site > 0 && Kind.y == 3 && (stalk || cell == 18 || cell == 19 || blade))
 {
-    // The scan puts vascular troughs below .59. Waxy bulges reflect a
-    // narrower highlight. Use the same filtered sample as transmission.
-    rough += site * (.11 * (.59 - Relief.r) + .054 * variation);
+    float3 pale = stalk ? float3(.66,.94,.30) : float3(.53,.94,.28);
+    float value = stalk ? .63 * pigment.g + .025 : .58 * pigment.g + .068;
+    pigment = lerp(pigment, pale * value, .72);
+}
+else if (foliar)
+{
     pigment *= 1 + site * variation * float3(.115,.064,.040);
     // Preserve detail at the yellow tip and in pale interveinal tissue.
     float shoulder = lerp(1.18,.83,smoothstep(.05,.26,Albedo.g));
@@ -91,8 +102,7 @@ if ((Kind.y == 3 || Kind.y == 13) && blade)
     pigment *= 1 + site * Season * float3(.29,.155,-.075);
     // Only low, sheltered blades have a valid byte. Every side and LOD
     // shares the same id. No additional texture lookup or moving noise.
-    float tag = round(LeafTag * 255.);
-    [branch] if (site * LeafAge > 0 && tag > 0 && tag < 255)
+    [branch] if (site * LeafAge > 0 && tag > 0 && tag < 254)
     {
         uint h = uint(round(abs(Cluster))) * 1664525u + uint(tag) * 747796405u;
         h = (h ^ (h >> 16)) * 2246822519u;

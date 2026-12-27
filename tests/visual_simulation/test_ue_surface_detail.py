@@ -164,6 +164,34 @@ def test_shelf_colour_is_local_to_exhibit_blades_and_skin(tmp_path, skin):
     """)
 
 
+@pytest.mark.parametrize("tile", [18, 19, 48, 51, 56])
+def test_strawberry_truss_green_is_separate_from_age_and_petioles(tmp_path, tile):
+    shader = (SHADERS / "Pigment.ush").read_text(encoding="utf-8")
+    check_shader(tmp_path, f"""
+        #define FARM_SKIN 0
+        float4 shade(float slot, float code, float Cluster, float LeafAge) {{
+            float3 Albedo = slot == 56 ? float3(.154,.31,.025) : float3(.048,.164,.019);
+            float3 Relief = float3(.58,.47,.42);
+            float First = 0, LeafPalette = 1, Cool = 1, Season = 0, Exhibit = 1, LeafTag = code / 255.;
+            float2 Joint = float2(4,1), Kind = float2(0,3);
+            float2 Coord = (float2(slot % 8,floor(slot/8)) + .5) / 8;
+            {shader}
+        }}
+        float main() : SV_Target {{
+            float cell = {tile};
+            float4 branch = shade(cell,254,25,0), base = shade(cell,255,25,0);
+            float4 leaf = shade(48,255,25,0);
+            return branch.g > leaf.g && branch.g > branch.r && branch.r > branch.b &&
+                   branch.b > base.b && branch.a == base.a &&
+                   all(branch == shade(cell,254,25,1)) &&
+                   all(base == shade(cell,0,25,0)) &&
+                   all(shade(cell,254,0,0) == shade(cell,255,0,0)) &&
+                   all(shade(55,254,25,0) == shade(55,255,25,0)) &&
+                   all(shade(62,254,25,0) == shade(62,255,25,0));
+        }}
+    """)
+
+
 @pytest.mark.parametrize("kind", [3, 13])
 def test_only_tagged_sheltered_blades_age_on_both_sides(tmp_path, kind):
     shader = (SHADERS / "Pigment.ush").read_text(encoding="utf-8")

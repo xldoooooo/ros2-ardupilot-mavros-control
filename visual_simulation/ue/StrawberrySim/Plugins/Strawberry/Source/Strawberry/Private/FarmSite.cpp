@@ -175,6 +175,11 @@ static bool HarvestProfiles(const TMap<FString, FObject>& Parts, TArray<FFarmHar
 // The four LODs have different intervals but exactly the same organ order.
 struct FSeasonalCrop
 {
+    // A stalk atlas cell is also used by petioles and raised midribs.
+    // Only the fruit and flower springs carry the lighter truss foliage.
+    static constexpr uint8 TrussTag = 254;
+    TArray<uint8> TrussJoints;
+
     struct FLevel
     {
         TArray<FIntPoint> Basal, Hidden;
@@ -185,7 +190,7 @@ struct FSeasonalCrop
             for (int32 Id = 0; Id < Basal.Num(); ++Id)
             {
                 const auto& Span = Basal[Id];
-                if (Span.Y > Vertices.Num() || Id >= 254) return false;
+                if (Span.Y > Vertices.Num() || Id + 1 >= TrussTag) return false;
                 for (int32 I = Span.X; I < Span.Y; ++I) Vertices[I].Color.A = uint8(Id + 1);
             }
             if (Hidden.IsEmpty()) return true;
@@ -225,6 +230,13 @@ struct FSeasonalCrop
     {
         const FObject* Spans;
         if (!Part.TryGetObjectField(TEXT("organ_spans"), Spans)) return false;
+        for (const auto& Entry : Part.GetArrayField(TEXT("joints")))
+        {
+            const FObject* Joint;
+            FString Kind;
+            if (!Entry->TryGetObject(Joint) || !(*Joint)->TryGetStringField(TEXT("kind"), Kind)) return false;
+            TrussJoints.Add(Kind == TEXT("fruit") || Kind == TEXT("flower"));
+        }
         const double Seed = Part.GetIntegerField(TEXT("seed")) * .7548776662466927;
         auto Read = [&](const TCHAR* Key, double Rate, double Offset, bool Age = false)
         {
@@ -325,7 +337,7 @@ UStaticMesh* Prototype(const FJsonObject& Part, const FJsonObject& Library,
         Geometry.Seek(Offset);
         Geometry.Serialize(Bytes.GetData(), Length);
         if (Geometry.IsError() || !FarmLibrary::DecodeMesh(*Mesh, Bytes, Sections[I], Offset)) return nullptr;
-        if (Fruit)
+        if (Fruit || Season)
         {
             // Each berry begins with one contiguous skin, separated from
             // its siblings by a pedicel. Its ordinal is independent of LOD.
@@ -335,7 +347,14 @@ UStaticMesh* Prototype(const FJsonObject& Part, const FJsonObject& Library,
             uint8 Tag = 0;
             for (auto& V : Sections[I].ProcVertexBuffer)
             {
-                if (V.UV3.Y != 4.) { Skin = false; continue; }
+                if (V.UV3.Y != 4.)
+                {
+                    const int32 Id = int32(V.UV1.X);
+                    if (Season && V.UV3.Y == 3. && Season->TrussJoints.IsValidIndex(Id) && Season->TrussJoints[Id])
+                        V.Color.A = FSeasonalCrop::TrussTag;
+                    Skin = false;
+                    continue;
+                }
                 if (Joint != int32(V.UV1.X)) { Joint = int32(V.UV1.X); Ordinal = 0; Skin = false; }
                 if (!Skin)
                 {
