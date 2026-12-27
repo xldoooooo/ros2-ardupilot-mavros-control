@@ -12,6 +12,7 @@ from pathlib import Path
 from line_follow.worker import FRAME_AGE_NS
 
 from ..frames import read_results
+from ..inspection_media.volume_io import read_jpeg
 from ..recording import Recording
 from .collect import trace
 from .ros_input import observe, pipeline
@@ -64,10 +65,9 @@ def verify(record):
                 counts["skipped"] += 1
                 reasons[row["reason"]] += 1
                 continue
-            path = (base / frame["path"]).resolve()
-            if not path.is_relative_to(base / "frames") or frame["encoding"] != "jpeg":
+            if not Path(frame["path"]).is_relative_to("frames") or frame["encoding"] != "jpeg":
                 raise ValueError("需要同一记录的原始 MJPEG")
-            reply, metrics = observe(vision, state, path.read_bytes(), stamp)
+            reply, metrics = observe(vision, state, read_jpeg(base, frame), stamp)
             # JSON maps tuples from the detector to lists.
             metrics = json.loads(json.dumps(metrics, allow_nan=False))
             same = all(metrics.get(k) == row["metrics"].get(k) for k in EVIDENCE)

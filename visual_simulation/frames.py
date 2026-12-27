@@ -15,6 +15,8 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from .inspection_media.volume_io import read_jpeg, volume_location
+
 
 def encode(renderer, pose, effects, seed, *, mjpeg=False, t=0.0, timing=None):
     """Produce one encoded frame. Never re-compress a frame for recording."""
@@ -224,12 +226,18 @@ def inputs(recording, max_delta_s=0.020, max_age_s=0.2):
             raw, extnav, ekf = [_match(*index, stamp, arrival, threshold) for index in indexes]
             if raw is None:
                 reason = "no_synchronized_odometry"
-        path = (recording.path / row["path"]).resolve()
-        if not path.is_relative_to(recording.path / "frames"):
-            raise ValueError("图像路径超出当前记录")
-        if row.get("retention") == "checkpoints" and not path.is_file():
-            raise ValueError(f"checkpoints 不提供逐帧下视原片，算法回放需要 events 或 full · {row['path']}")
-        image = cv2.imread(str(path))
+        if volume_location(row):
+            if Path(row["path"]).parent != Path("frames"):
+                raise ValueError("图像路径超出当前记录")
+            data = read_jpeg(recording.path, row)
+            image = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
+        else:
+            path = (recording.path / row["path"]).resolve()
+            if not path.is_relative_to(recording.path / "frames"):
+                raise ValueError("图像路径超出当前记录")
+            if row.get("retention") == "checkpoints" and not path.is_file():
+                raise ValueError(f"checkpoints 不提供逐帧下视原片，算法回放需要 events 或 full · {row['path']}")
+            image = cv2.imread(str(path))
         if image is None or image.shape[:2] != (row["height"], row["width"]):
             raise ValueError(f"记录缺少图像或尺寸不符 {row['path']}")
         z = raw["pose"][2] + recording.manifest["experiment"]["offset"][2] if raw else None

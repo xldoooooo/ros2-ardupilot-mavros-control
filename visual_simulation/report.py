@@ -13,6 +13,7 @@ from itertools import groupby, pairwise
 from pathlib import Path
 from urllib.parse import quote
 
+from .inspection_media.volume_io import volume_location
 from .line.collect import reacquisitions
 from .metrics import _control, _errors, odin_delivery, stats
 from .recording import batch_records
@@ -305,9 +306,11 @@ def _prechecks(rows, frames):
                     corners=corners,
                     frame=row["frame"],
                     source_s=frame["t"],
-                    path=quote(str(image)),
+                    path=quote(frame.get("volume") or str(image)),
                     visible=row["visible"],
                 )
+                if frame.get("volume"):
+                    result["member"] = image.as_posix()
         yield result
 
 
@@ -344,9 +347,11 @@ def _trace(path, manifest, jobs, gap):
                     if field in row:
                         render_cost[field].append(row[field])
                 if manifest["experiment"].get("tag_search"):
+                    location = volume_location(row)
                     frames[(row["frame"], row["stamp_ns"])] = {
                         "t": row["t"],
                         "path": row["path"],
+                        "volume": location[0] if location else None,
                         "tags": row.get("annotations", {}).get("tags", []),
                     }
                 if row.get("subscribed") or row.get("shared"):

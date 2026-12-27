@@ -271,6 +271,9 @@ def load_experiment(path=None, *, camera_rig=None, sensors=None, backend=None, r
     cfg = deepcopy(DEFAULTS)
     data = experiment_fields(path)
     for name, values in data.items():
+        if name == "rig_archive" and values == "tar":
+            cfg[name] = values  # Keep old frozen experiments and batch fingerprints unchanged.
+            continue
         if name not in cfg:
             raise ValueError(f"未知实验选项 {name}")
         if name in ("video", "odin", "sample"):
@@ -295,6 +298,8 @@ def load_experiment(path=None, *, camera_rig=None, sensors=None, backend=None, r
         raise ValueError("rig_retention 仅支持 full、events 或 checkpoints")
     if retention != "full" and (cfg["camera_rig"] is None or not cfg["inspection"]):
         raise ValueError(f"rig_retention: {retention} 需要 camera_rig 和巡检录像")
+    if "rig_archive" in cfg and (retention != "full" or not cfg["camera_rig"] or not cfg["inspection"]):
+        raise ValueError("rig_archive 分卷需要多相机巡检和 full 原片留存")
     if cfg["camera_rig"] is not None:
         _configure_rig(cfg, data.get("video", {}))
     elif cfg["sensors"] != "all" or sensors is not None:

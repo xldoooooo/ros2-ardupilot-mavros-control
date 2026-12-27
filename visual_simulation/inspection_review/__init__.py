@@ -8,6 +8,7 @@ from pathlib import Path
 
 from ..cameras.schema import select
 from ..inspection_media.originals import check_record, load_archive, verify_volumes
+from ..inspection_media.volume_io import local_proof
 from ..inspection_media.rig_video import frame_path
 from ..recording import batch_records, write_json
 from ..replay import acquisition_identity, recorded_metrics, recording_inputs
@@ -560,6 +561,8 @@ def _record(root, source, output, number, profile, verify, originals):
     for summary in manifest.get("inspections") or [manifest.get("inspection") or {}]:
         if (retention == "checkpoints") != (summary.get("rig_retention") == "checkpoints"):
             issues.append("巡检录像与曝光原片保留策略不符")
+    if verify:
+        originals = local_proof(root, manifest, originals)
     archived, inventory = _archive(root, output, issues, originals) if not legacy else (None, None)
     cameras = (
         {}

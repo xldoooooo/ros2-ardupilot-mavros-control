@@ -1,10 +1,12 @@
 """Generate an offline SITL inspection page using records or selected batch attempts."""
 
 import argparse
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from ..inspection_media.originals import add_source_options, source_proof
+from ..inspection_media.volume_io import local_proof
 from ..recording import write_json
 from ..review_inputs import record_path, shared_record
 from . import generate
@@ -20,7 +22,8 @@ def _combined(record, args):
     with TemporaryDirectory(dir=output.parent) as staging:
         folder = Path(staging)
         with shared_record(record, metrics=False):
-            proof = source_proof(record, args)
+            proof = local_proof(record, json.loads((record / "manifest.json").read_bytes()),
+                                source_proof(record, args))
             if args.verify_media:
                 from ..inspection_media.__main__ import verify
 

@@ -148,6 +148,7 @@ def test_legacy_conflicts_and_missing_consumers():
 class _Media:
     active = True
     closed = False
+    error = None
 
     def __init__(self, root):
         self.root = root
@@ -158,8 +159,7 @@ class _Media:
         self.expected.append((row["camera_id"], row["seq"]))
 
     def offer(self, row, jpeg):
-        if row.get("retention") not in ("events", "checkpoints"):
-            assert jpeg == (self.root / row["path"]).read_bytes()
+        assert "saved_ns" not in row
         assert hashlib.sha256(jpeg).hexdigest() == row["sha256"]
         self.received.append((row["camera_id"], row["seq"]))
         if row["camera_id"] == "down":
@@ -266,6 +266,73 @@ def test_one_physics_snapshot_and_one_jpeg_per_source_tick(monkeypatch, tmp_path
     recording.manifest["rig_pipeline"]["session_id"] = "different"
     with pytest.raises(ValueError, match="采集会话"):
         check_recording(tmp_path, recording.manifest)
+
+
+def test_packed_full_crosses_volumes_and_keeps_loose_postroll(monkeypatch, tmp_path):
+    from visual_simulation.inspection_media import volume_writer
+    from visual_simulation.inspection_media.originals import verify_original
+    from visual_simulation.inspection_media.volume_io import local_proof
+
+    monkeypatch.setattr(volume_writer, "PART_FRAMES", 4)
+    with _feed(monkeypatch, tmp_path, _config(_rig(), rig_archive="tar"), _Egl()) as (feed, media, _):
+        for slot in range(0, 8, 2):
+            _sample(feed, slot)
+        feed.rig.drain_media()
+        assert not feed.error and not media.dropped
+        assert len(media.received) == 12
+        feed.rig.media = None
+        _sample(feed, 8)
+    proof = local_proof(tmp_path, feed.rec.manifest)
+    volumes = feed.rec.manifest["rig_capture"]["original_volumes"]
+    assert 0 < volumes["peak_bytes"] <= volumes["capacity_bytes"] and feed.rig.volumes.used == 0
+    rows = list(map(json.loads, (tmp_path / "exposures.jsonl").read_text().splitlines()))
+    assert len(proof.catalog.archives) >= 3 and len(proof.catalog.files) == 12
+    assert any("volume" not in r for r in rows)
+    for row in rows:
+        assert row["status"] == "ok"
+        assert verify_original(tmp_path, row, proof) == row.get("volume")
+        if "volume" in row:
+            assert not (tmp_path / row["path"]).exists()
+            with (tmp_path / row["volume"]).open("rb") as stream:
+                stream.seek(row["jpeg_offset"])
+                assert hashlib.sha256(stream.read(row["jpeg_bytes"])).hexdigest() == row["sha256"]
+    with (tmp_path / proof.catalog.archives[0]["name"]).open("ab") as stream:
+        stream.write(bytes(512))
+    with pytest.raises(ValueError, match="长度"):
+        local_proof(tmp_path, feed.rec.manifest)
+
+
+def test_packed_budget_rejects_before_publication_and_preserves_next_frame(monkeypatch, tmp_path):
+    with _feed(monkeypatch, tmp_path, _config(_rig(), rig_archive="tar"), _Egl()) as (feed, media, _):
+        volume = feed.rig.volumes
+        assert volume.reserve(volume.limit)
+        try:
+            _sample(feed, 0)
+            feed.rig.drain_media()
+            assert not media.received and len(media.dropped) == 3
+            assert all(reason == "archive_overload" for _, _, reason in media.dropped)
+        finally:
+            volume.release(volume.limit)
+        feed.rig.media = media
+        _sample(feed, 2)
+        feed.rig.drain_media()
+        assert not feed.error and len(media.received) == 3
+    assert all(c["missing"] == 1 for c in feed.rec.manifest["rig_capture"]["cameras"].values())
+
+
+def test_packed_full_write_failure_is_terminal(monkeypatch, tmp_path):
+    from visual_simulation.inspection_media import volume_writer
+
+    def failed(*args):
+        raise OSError("test short write")
+
+    monkeypatch.setattr(volume_writer, "_write", failed)
+    with _feed(monkeypatch, tmp_path, _config(_rig(), rig_archive="tar"), _Egl()) as (feed, media, _):
+        _sample(feed, 0)
+        feed.rig.drain_media()
+        assert len(media.received) == 3 and not media.dropped
+        assert "test short write" in media.error and feed.error and not feed.rig.pending_media
+    assert feed.rec.manifest["status"] == "failed" and not (tmp_path / "original-archive.json").exists()
 
 
 def test_shared_navigation_reuses_only_the_gray_validated_for_this_exposure(monkeypatch, tmp_path):
@@ -525,8 +592,10 @@ def test_annotation_worker_disconnect_settles_only_failed_down_archive(monkeypat
         _sample(feed, 0)
         feed.rig.drain_media()
         assert "标注进程连接中断" in feed.error and not feed.rig.pending_media
-        assert media.dropped == [("down", 0, "camera_error")]
-        assert sorted(media.received) == [("gimbal_left", 0), ("gimbal_right", 0)]
+        assert media.error == feed.error and not media.dropped
+        assert sorted(media.received) == [("down", 0), ("gimbal_left", 0), ("gimbal_right", 0)]
+        rows = list(map(json.loads, (tmp_path / "exposures.jsonl").read_text().splitlines()))
+        assert [(r["camera_id"], r["reason"]) for r in rows if r["status"] == "drop"] == [("down", "camera_error")]
     assert feed.rec.manifest["status"] == "failed"
 
 
@@ -759,7 +828,8 @@ def test_slow_jpeg_commit_does_not_stop_navigation_or_other_cameras(monkeypatch,
             for i in range(1, count):
                 _sample(feed, i * 2, age_s=age_s)
                 sent.get(timeout=3)
-            assert ("down", 0) not in media.received
+            assert ("down", 0) in media.received and feed.rig.pending_media["down"] >= count - 1
+            assert not list((tmp_path / "frames").iterdir())
             assert ("gimbal_left", 0) in media.received
             status = feed.rig.latest_status
             assert status["cameras"]["down"]["archive"] > 0
@@ -780,7 +850,8 @@ def test_index_failure_cannot_settle_twice_or_report_success(monkeypatch, tmp_pa
         feed.rig.log.close()
         _sample(feed, 0)
         feed.rig.drain_media()
-        assert feed.error and media.error and not media.received
+        assert feed.error and media.error and not media.dropped
+        assert sorted(media.received) == sorted(media.expected)
         assert not feed.rig.pending_media
         assert all(channel.deliverer.is_alive() for channel in feed.rig.channels.values())
 
@@ -793,8 +864,10 @@ def test_archive_write_error_reaches_terminal_check_without_overwriting(tmp_path
         feed.rig.drain_media()
         assert path.read_bytes() == b"prior original"
         assert feed.error and "gimbal_left" in feed.error
-        assert media.dropped == [("gimbal_left", 0, "camera_error")]
-        assert sorted(media.received) == [("down", 0), ("gimbal_right", 0)]
+        assert media.error == feed.error and not media.dropped
+        assert sorted(media.received) == sorted(media.expected)
+        rows = list(map(json.loads, (tmp_path / "exposures.jsonl").read_text().splitlines()))
+        assert [(r["camera_id"], r["reason"]) for r in rows if r["status"] == "drop"] == [("gimbal_left", "camera_error")]
         assert feed.rig.log.stats()["written"] == 3
         assert not feed.rig.pending_media
 

@@ -19,6 +19,7 @@ import numpy as np
 import yaml
 
 from .field.survey import markers
+from .inspection_media.volume_io import read_jpeg
 from .recording import sha256
 
 # Assign whole flights once. The combined mission has no independent Tag repeat.
@@ -300,10 +301,9 @@ def simulated_tags(run, config):
                 raise ValueError(f"仿真图像时间戳重复 {stamp}")
             stamps.add(stamp)
             if stamp in selected:
-                path = (run / row["path"]).resolve()
-                if not path.is_relative_to(run.resolve() / "frames") or not path.is_file():
-                    raise ValueError(f"无效的本次图像路径 {path}")
-                samples.append(sample_tag(path.read_bytes(), stamp, selected[stamp]))
+                if not Path(row["path"]).is_relative_to("frames"):
+                    raise ValueError(f"无效的本次图像路径 {row['path']}")
+                samples.append(sample_tag(read_jpeg(run, row), stamp, selected[stamp]))
     report.update(
         run=str(run),
         manifest_sha256=sha256(run / "manifest.json"),

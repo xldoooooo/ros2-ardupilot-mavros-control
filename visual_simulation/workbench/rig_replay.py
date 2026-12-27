@@ -468,7 +468,7 @@ class RigPanel(QFrame):
                         self.transient(view, current[1])
                         continue
                     else:
-                        view.rig_frame(*current, photo=self.event is not None)
+                        view.rig_frame(*current, root=self.index.root, photo=self.event is not None)
                     view.info.setEnabled(True)
                 else:
                     view.clear(f"{name} 此时刻无曝光")

@@ -35,30 +35,43 @@ def _render(renderer, pose, effects, seed, t=0.0):
     return image_bgr(pixels), renderer.annotations(pose, t=t), perf_counter() - started
 
 
-def _read(path, digest=None, size=None, live=None):
-    if digest is None:
+def _jpeg(path, frame, root, endpoint):
+    """Read one exposure in the decoder thread. A selected still has its own file."""
+    if endpoint is not None:
+        from ..sitl.rig_outputs import preview_jpeg
+
+        try:
+            data = preview_jpeg(root, endpoint, frame)
+        except OSError:
+            return None  # The view may have detached or the camera may already be settling.
+        if not data:
+            return None
+    else:
+        try:
+            if root is not None and ("volume" in frame or "jpeg_offset" in frame):
+                from ..inspection_media.volume_io import read_jpeg
+
+                return read_jpeg(root, frame)  # Checks the TAR member and its digest before decoding.
+            data = path.read_bytes()
+        except FileNotFoundError as exc:
+            source = frame.get("volume", path.name) if root is not None else path.name
+            raise ValueError(f"本地缺少原片 {source}，请核对分卷或选择录像") from exc
+    if sha256(data).hexdigest() != frame["sha256"]:
+        raise ValueError(f"曝光原片摘要不符  {path.name}")
+    return data
+
+
+def _read(path, frame=None, root=None, endpoint=None):
+    if frame is None:
         pixels = cv2.imread(str(path))
     else:
-        if live:
-            from ..sitl.rig_outputs import preview_jpeg
-
-            try:
-                data = preview_jpeg(*live)
-            except OSError:
-                return None  # The view may have detached or the camera may already be settling.
-            if not data:
-                return None
-        else:
-            try:
-                data = path.read_bytes()
-            except FileNotFoundError as exc:
-                raise ValueError(f"本地缺少原片 {path.name}，请核对分卷或选择录像") from exc
-        if sha256(data).hexdigest() != digest:
-            raise ValueError(f"曝光原片摘要不符  {path.name}")
+        data = _jpeg(path, frame, root, endpoint)
+        if data is None:
+            return None
         pixels = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
     if pixels is None:
         raise OSError(f"无法读取记录帧 {path}")
-    if size and pixels.shape[1::-1] != size:
+    if frame is not None and pixels.shape[1::-1] != (frame["width"], frame["height"]):
         raise ValueError(f"曝光像素尺寸不符  {path.name}")
     return image_bgr(pixels), None, None
 
@@ -121,8 +134,8 @@ class CameraView(QWidget):
         lens = f"去畸变 · {camera['residual_px']:.3g} px" if camera.get("rectified") else "原始镜头"
         self._request(key, _render, (renderer, pose, effects, seed, t), f"预览 · {lens}", {}, [])
 
-    def recorded(self, record, frame, results):
-        key = (record.path, frame["frame"])
+    def recorded(self, record, frame, results, *, still=None):
+        key = (record.path, frame["frame"], still)
         # A navigation frame's delivery number differs from the camera's exposure sequence.
         title = f"原片 · #{frame['seq']}" if frame.get("rig_hash") and "seq" in frame else f"#{frame['frame']}"
         caption = f"{title}   ·   {frame['t']:.4f} s"
@@ -130,25 +143,25 @@ class CameraView(QWidget):
             caption = "虚拟投影 · " + caption
         view = record.manifest.get("image_camera", {})
         caption += f" · 去畸变 {view.get('residual_px', 0):.3g} px" if frame.get("rectified") else " · 原始镜头"
-        args = (record.path / frame["path"],)
+        args = (still or record.path / frame["path"],)
         if frame.get("rig_hash"):
-            args = (*args, frame["sha256"], (frame["width"], frame["height"]))
+            args = (*args, frame, None if still else record.path)
         self._request(key, _read, args, caption,
                       frame.get("annotations") or {}, results)
 
-    def rig_frame(self, path, frame, *, photo=False):
+    def rig_frame(self, path, frame, *, root, photo=False):
         """Decode a single camera's original JPEG. Do not fall back to a neighbouring channel."""
         title = "抓拍" if photo else "原片"
         caption = f'{title} · #{frame["seq"]} · {frame["t"]:.4f} s'
         key = ("rig", frame["camera_id"], path, frame["sha256"], photo)
-        args = (path, frame["sha256"], (frame["width"], frame["height"]))
+        args = (path, frame, None if photo else root)
         self._request(key, _read, args, caption, {}, [])
 
     def live_frame(self, root, endpoint, frame, results):
         """Use the existing latest-only decoder and keep overlays on the exact exposure."""
         key = ("live", (frame["session_id"], frame["camera_id"]), frame["seq"])
         caption = f'实时预览 · #{frame["seq"]} · {frame["t"]:.4f} s'
-        args = (root / frame["path"], frame["sha256"], (frame["width"], frame["height"]), (root, endpoint, frame))
+        args = (root / frame["path"], frame, root, endpoint)
         self._request(key, _read, args, caption, frame.get("annotations") or {}, results)
 
     def rig_video(self, movie, frame, results=None):

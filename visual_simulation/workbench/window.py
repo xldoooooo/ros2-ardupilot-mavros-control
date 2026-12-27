@@ -1209,6 +1209,7 @@ class WorkbenchWindow(QMainWindow):
         else:
             source, image_t = self.record, t
         frame = _frame_at(source, image_t)
+        still = None
         index = self.rig_panel.index if source is self.record else self.other_index
         if index and frame is not None:
             try:
@@ -1217,9 +1218,12 @@ class WorkbenchWindow(QMainWindow):
                     raise ValueError("下视帧来源不符")
                 index.validate(name, frame)
                 if source is self.record and self.rig_panel.event:
-                    expected = self.rig_panel.event[1]["images"][name]
+                    folder, event = self.rig_panel.event
+                    expected = event["images"][name]
                     if not same_exposure(expected, frame):
                         raise ValueError("抓拍与下视帧非同次曝光")
+                    if "volume" in frame:
+                        still = index.path(expected["original_path"], folder)
             except (ImportError, *FILE_ERRORS) as exc:
                 frame = None
                 self.warn(f"下视原片受限  {exc}")
@@ -1244,7 +1248,7 @@ class WorkbenchWindow(QMainWindow):
                 else:
                     self.image.clear("本帧未留原片，请将该航次作为 A 路打开以回放录像")
             else:
-                self.image.recorded(source, frame, results)
+                self.image.recorded(source, frame, results, still=still)
             self._performance(source, frame)
         else:
             self.image.clear("B 无对应时刻" if image_t is None else "此时刻无有效图像")

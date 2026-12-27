@@ -18,6 +18,7 @@ from pathlib import Path
 import yaml
 
 from .experiment import RIG_RETENTION, experiment_fields, load_experiment
+from .inspection_media.volume_io import check_volume_frame, read_jpeg, volume_location
 from .metrics import evaluate, export
 from .preflight import describe, prepare, resolve_inputs, resources
 from .recording import ROOT, Recorder, Recording, output_directory, write_json
@@ -157,7 +158,7 @@ def _missing_evidence(folder, summary, evidence, recheck, manifest=None):
                           or row["rig_hash"] != manifest["rig_hash"]):
                 raise ValueError("曝光索引与本次采集不符")
             if (row["status"] == "ok" and row["path"].startswith("frames/")
-                    and (bound or row.get("retention") == "checkpoints")):
+                    and (bound or row.get("retention") == "checkpoints" or volume_location(row))):
                 yield row
         if count != writer.get("written", count) or (not count and summary["camera"]["frames"]):
             raise ValueError("exposures.jsonl 行数与采集记录不符")
@@ -198,16 +199,24 @@ def _missing_evidence(folder, summary, evidence, recheck, manifest=None):
                 path = Path(item["path"])
                 if path.parent != Path(name):
                     return [f"记录文件无效 · {path}"]
+                location = volume_location(item) if name == "frames" else None
                 transient = name == "frames" and item.get("retention") == "checkpoints"
-                if transient and evidence.get("rig_retention") != "checkpoints":
+                if ((transient and evidence.get("rig_retention") != "checkpoints")
+                        or (location and evidence.get("rig_retention") != "full")):
                     return [f"下视留存策略与航次不符 · {path}"]
-                if receipts is not None and name == "frames" and (bound or transient):
+                if receipts is not None and name == "frames" and (bound or transient or location):
                     row = next(receipts, None)
                     if (not row or item.get("retention", "full") != row.get("retention", "full")
+                            or volume_location(row) != location
                             or (transient and (not jpeg_receipt(item) or item["jpeg_bytes"] != row["jpeg_bytes"]))
                             or not same_exposure(row, item)):
                         return [f"录像曝光与下视时间线不一致 · {path}"]
-                if not transient:
+                if location:
+                    if recheck:
+                        read_jpeg(folder, item)
+                    else:
+                        check_volume_frame(folder, item)
+                elif not transient:
                     if not (folder / path).stat().st_size:
                         return [f"记录文件无效 · {path}"]
                     if recheck and item.get("sha256"):

@@ -9,6 +9,7 @@ from pathlib import Path
 
 import yaml
 
+from .inspection_media.volume_io import read_jpeg
 from .recording import Recording, batch_records
 from .search.plan import plan
 from .search.score import MAX_GAP_S
@@ -46,12 +47,11 @@ def _packets(directory, frames, root):
                     frame = frames[seq]
                     first = first or frame["mono_ns"]
                     pts = round((frame["mono_ns"] - first) / 1e6)
-                    path = (root / frame["path"]).resolve()
                     if (
                         seq in selected or int(row["stamp_ns"]) != frame["stamp_ns"]
                         or int(row["mono_ns"]) != frame["mono_ns"]
                         or packet.pts * packet.time_base * 1000 != pts
-                        or not path.is_relative_to(root / "frames") or bytes(packet) != path.read_bytes()
+                        or not Path(frame["path"]).is_relative_to("frames") or bytes(packet) != read_jpeg(root, frame)
                     ):
                         raise ValueError(f"下视录像帧与曝光记录不符 {seq}")
                     selected.add(seq)

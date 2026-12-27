@@ -13,6 +13,7 @@ from pathlib import Path
 
 import numpy as np
 
+from ..inspection_media.volume_io import read_jpeg, volume_location
 from ..recording import _decoder, sha256
 from ..scanner import AUDIT_CHUNK
 from ..ue.airframe03 import components
@@ -284,9 +285,13 @@ def _frames(record, times):
     )
     for (event, _), row in sorted(nearest.items()):
         frame = {k: row[k] for k in keys}
-        path = (record / frame["path"]).resolve()
-        if not path.is_relative_to(record.resolve()) or sha256(path) != frame["sha256"]:
-            raise ValueError("原片路径或校验码不符")
+        if volume_location(row):
+            read_jpeg(record, row)
+            frame.update({k: row[k] for k in ("volume", "jpeg_offset", "jpeg_bytes")})
+        else:
+            path = (record / frame["path"]).resolve()
+            if not path.is_relative_to(record.resolve()) or sha256(path) != frame["sha256"]:
+                raise ValueError("原片路径或校验码不符")
         result.append(dict(event_s=event, **frame))
     return result
 

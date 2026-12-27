@@ -17,6 +17,7 @@ from ..replay import recording_inputs
 from ..review_inputs import current, record_path, review_streams, shared_record
 from .gimbal import FPS, HEIGHT, WIDTH
 from .originals import add_source_options, source_proof
+from .volume_io import local_proof
 from .rounds import REJECTED, aggregate
 from .storage import _verify_rejected_photo, _verify_rejected_video
 
@@ -324,6 +325,7 @@ def verify(record, expected="08", *, require_search=False, originals=None, video
         _require(rig is not None, "多路巡检记录缺少冻结装配")
         manifest["experiment"]["camera_rig"] = rig
     _require(expected in {"08", "0D"} and summary["terminal"] == expected, "巡检终态不符")
+    originals = local_proof(record, manifest, originals)
     _require(originals is None or multi, "原片分卷只能用于多相机记录")
     plan = manifest["experiment"].get("inspection_rounds", [])
     if not plan:

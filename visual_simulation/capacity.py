@@ -68,6 +68,13 @@ def _payload(spec, manual):
         folder = "frames" if down else "rig_frames"
         fps = camera["fps"]
         frames = seconds * fps
+        if cfg.get("rig_archive") == "tar" and (outputs["record"] or outputs["snapshot"]):
+            # The shared USTAR files are written at the recording root, alongside the movies.
+            size[folder] += (photos if down or outputs["snapshot"] else 0) * jpeg
+            if down and plan:
+                size[folder] += _NAV_S * fps * jpeg
+            folder = "."
+            jpeg += 1536  # USTAR block, padding and both index entries.
         if cfg["inspection"] and outputs["record"]:
             rate = fps * jpeg if outputs["codec"] == "mjpeg" else outputs["bitrate_bps"] / 8
             rates["."] += rate
@@ -76,7 +83,7 @@ def _payload(spec, manual):
             frames = photos if down or outputs["snapshot"] else 0
         else:
             rates[folder] += fps * jpeg
-        if down and plan:
+        if down and plan and folder != ".":
             frames += _NAV_S * fps
         size[folder] += frames * jpeg
     return span, size, rates

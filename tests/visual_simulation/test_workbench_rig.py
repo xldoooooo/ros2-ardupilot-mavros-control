@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import tarfile
+from contextlib import nullcontext
 from copy import deepcopy
+from io import BytesIO
 from types import SimpleNamespace
 
 import cv2
@@ -25,7 +28,7 @@ from visual_simulation.workbench.settings import Settings
 from visual_simulation.workbench.window import WorkbenchWindow
 
 
-def _record(path, *, live=False):
+def _record(path, *, live=False, packed=False):
     cfg = load_experiment("inspection04", rig_retention="full")
     rig = cfg["camera_rig"]
     scene, lens = load_scene("standard"), load_camera("refresh")
@@ -36,7 +39,9 @@ def _record(path, *, live=False):
     media = path / "media"
     media.mkdir()
     images = {}
-    with (path / "exposures.jsonl").open("w") as stream:
+    volume = path / "b-images-01abcdef-001.tar"
+    archive = tarfile.open(volume, "x", format=tarfile.USTAR_FORMAT) if packed else nullcontext()
+    with (path / "exposures.jsonl").open("w") as stream, archive as tar:
         for seq in range(3):
             stamp = 1. + seq/30
             writer.append("truth", t=stamp, pose=[0, 0, 1.25, 0, 0, 0], velocity=[0, 0, 0])
@@ -52,14 +57,20 @@ def _record(path, *, live=False):
                 if seq == 2 and name == "gimbal_right":
                     stream.write(json.dumps(dict(item, status="drop", reason="test_drop"))+"\n")
                     continue
-                destination = path / target
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                destination.write_bytes(data)
+                if not packed or seq == 1:
+                    destination = path / target
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    destination.write_bytes(data)
+                if seq == 1:
+                    images[name] = dict(item, original_path="../" + target)
+                if packed:
+                    member = tarfile.TarInfo(target)
+                    member.size = len(data)
+                    item.update(volume=volume.name, jpeg_offset=tar.offset + tarfile.BLOCKSIZE, jpeg_bytes=len(data))
+                    tar.addfile(member, BytesIO(data))
                 stream.write(json.dumps(dict(item, status="ok"))+"\n")
                 if name == "down":
                     writer.append("frames", **dict(item, frame=seq+1, source_frame=item["frame"]))
-                if seq == 1:
-                    images[name] = dict(item, original_path="../" + target)
     command = "qt-rig"
     event = {"event_id": command+":1", "command_id": command, "point_no": 4, "photo_no": "A01-L01-B01",
              "exposure_ns": clock.time_ns("down", 1), "rig_hash": rig["rig_hash"], "images": images}
@@ -184,6 +195,44 @@ def test_two_side_originals_share_capture_event_and_never_substitute_a_missing_f
         assert w.load_scene("standard") and not panel.views and panel.index is None
     finally:
         w.close()
+        app.processEvents()
+
+
+@pytest.mark.parametrize("live", [False, True])
+def test_volume_reads_only_the_selected_original_and_keeps_business_stills(tmp_path, monkeypatch, live):
+    monkeypatch.delenv("VISUAL_SIM_UE", raising=False)
+    monkeypatch.delenv("VISUAL_SIM_UE_PORT", raising=False)
+    app = QApplication.instance() or QApplication([])
+    path = tmp_path / "packed"
+    event = _record(path, live=live, packed=True)
+    rows = list(map(json.loads, (path / "exposures.jsonl").read_text().splitlines()))
+    # Damage two members with valid loose stills. Only selecting the event may use those stills.
+    for row in rows:
+        if row["seq"] == 1 and row["camera_id"] != "gimbal_right":
+            with (path / row["volume"]).open("r+b") as stream:
+                stream.seek(row["jpeg_offset"] + 8)
+                stream.write(b"corrupt")
+    window = WorkbenchWindow()
+    try:
+        assert window.open_record(path, live=live)
+        panel = window.rig_panel
+        views = [window.image, *(v for _, _, v in panel.views)]
+        window.display(1.)
+        until(lambda: all(v.picture and v.caption.text().startswith("原片 · #0 ") for v in views))
+        assert all(not (path / row["path"]).exists() for row in rows if row["seq"] == 0)
+        window.display(event["images"]["down"]["t"])
+        until(lambda: all("摘要" in v.note and not v.picture for v in views[:2]))
+        until(lambda: views[2].picture and "#1 " in views[2].caption.text())
+        if not live:
+            panel.photos.setCurrentIndex(1)
+            panel._select_photo(1)
+            until(lambda: all(v.picture and "#1 " in v.caption.text() for v in views))
+            assert all("抓拍" in v.caption.text() for v in views[1:])
+        (path / rows[0]["volume"]).unlink()
+        window.display(1. + 2/30)
+        until(lambda: all("本地缺少原片" in v.note and not v.picture for v in views[:2]))
+    finally:
+        window.close()
         app.processEvents()
 
 

@@ -7,6 +7,7 @@ physical state. Each camera validates and delivers original JPEGs independently.
 import hashlib
 import heapq
 import json
+import math
 import multiprocessing
 import queue
 import threading
@@ -20,6 +21,7 @@ import numpy as np
 from ..camera_rig import CameraRig, ExposureClock, delivery, readout
 from ..geometry import boxes_at
 from ..inspection_media.handoff import archive_capacity, render_capacity, transient_jpeg
+from ..inspection_media.volume_writer import BUFFER_SECONDS, VolumeWriter
 from ..recording import AsyncLines, capture_identity, sha256
 from .rig_outputs import CameraTopics, MjpegStream, PreviewReaders
 
@@ -116,7 +118,8 @@ class _Channel:
         self.encoders = ThreadPoolExecutor(2, thread_name_prefix="jpeg-" + self.name)
         self.deliverer = threading.Thread(target=self._deliver, name="deliver-" + self.name, daemon=True)
         # Storage pressure can retain compressed originals, never decoded RGB.
-        self.archive = queue.Queue(maxsize=archive_capacity(camera))
+        capacity = math.ceil(camera["fps"] * BUFFER_SECONDS) if rig.volumes else archive_capacity(camera)
+        self.archive = queue.Queue(maxsize=capacity)
         self.writer = threading.Thread(target=self._archive, name="save-" + self.name, daemon=True)
         self.archive_peak = 0
         self.archive_wait, self.writes = [], []
@@ -251,7 +254,7 @@ class _Channel:
             self.rig.drop(row, media, "shutdown")
             self._release()
 
-    def _fail(self, row, media, exc):
+    def _fail(self, row, media, exc, *, offered=False):
         if self.disabled is None:
             self.disabled = f"{self.name} 已停用，{type(exc).__name__} {exc}"
             if self.camera["required"]:
@@ -261,15 +264,27 @@ class _Channel:
             except (OSError, ValueError) as error:
                 self.rig.fatal(media, error)
             print(self.disabled, flush=True)
-        self.rig.drop(row, media, "camera_error", error=str(exc))
+        if offered and media is not None and self.camera["required"]:
+            # The video may already contain the frame. A failed original still vetoes 08.
+            media.error = media.error or self.disabled
+        self.rig.drop(row, media, "camera_error", offered=offered, error=str(exc))
 
     def _publish(self, row, media, pose, jpeg, *, gray=None):
-        """Only pixels and algorithm intrinsics cross the ROS boundary, never audit labels."""
-        feed = self.rig.feed
-        # This is the sole producer. Reserve storage before reporting a delivery.
-        if self.archive.full():
+        """Reserve the lane and shared compressed byte budget before delivering to sensors."""
+        volumes = self.rig.volumes if media is not None else None
+        if self.archive.full() or (volumes and not volumes.reserve(len(jpeg))):
             self.rig.drop(row, media, "archive_overload")
             return
+        try:
+            if self._dispatch(row, media, pose, jpeg, gray, volumes):
+                volumes = None  # The volume writer now owns the reservation.
+        finally:
+            if volumes:
+                volumes.release(len(jpeg))
+
+    def _dispatch(self, row, media, pose, jpeg, gray, volumes):
+        """Only pixels and algorithm intrinsics cross the ROS boundary, never audit labels."""
+        feed = self.rig.feed
         now = time.time_ns()
         row.update(arrival_ns=now, latency_s=(now - row["sample_ns"]) * 1e-9,
                    path=f"{self.folder}/{row['seq'] + 1:07d}.jpeg")
@@ -288,28 +303,41 @@ class _Channel:
             self.stream.publish(row, jpeg)
         row["archive_depth"] = self.archive.qsize()
         self.archive_peak = max(self.archive_peak, row["archive_depth"] + 1)
-        self.archive.put_nowait((row, media, pose, jpeg, nav, time.monotonic_ns()))
+        if media is not None:
+            retention = feed.cfg.get("rig_retention", "full")
+            if transient_jpeg(retention, self.camera):
+                row["retention"] = retention
+            try:
+                # Media owns its descriptor copy. Only the archive can stamp saved_ns.
+                media.offer(dict(row, packed=True) if volumes else row, jpeg)
+            except Exception as exc:  # A possibly committed offer must never be retried.
+                self.rig.fatal(media, exc)
+        payload = volumes.submit(row, jpeg) if volumes else jpeg
+        self.archive.put_nowait((row, media, pose, payload, nav, time.monotonic_ns()))
+        return True
 
     def _archive(self):
-        """Commit independently of camera delivery. Never offer a partial file to media."""
+        """Settle each reserved slot only after its archive and labels are complete."""
         while (job := self.archive.get()) is not None:
-            row, media, pose, jpeg, nav, queued = job
+            row, media, pose, payload, nav, queued = job
             try:
+                if media is not None and self.rig.volumes:
+                    row.update(payload.result())
                 row["archive_wait_s"] = (time.monotonic_ns() - queued) * 1e-9
-                self._store(row, media, pose, jpeg, nav)
+                self._store(row, media, pose, payload, nav)
             except Exception as exc:  # noqa: BLE001 - settle this slot and report the failed lane.
-                self._fail(row, media, exc)
+                self._fail(row, media, exc, offered=True)
 
     def _store(self, row, media, pose, jpeg, nav):
         """Publish timing and labels after choosing file or direct JPEG handoff."""
         feed = self.rig.feed
         self.archive_wait.append(row["archive_wait_s"] * 1000)
-        retention = feed.cfg.get("rig_retention", "full")
-        if media is not None and transient_jpeg(retention, self.camera):
+        if "retention" in row:
             # Only capture events keep an original. Preview readers share its immutable bytes.
-            row["retention"] = retention
             if self.rig.previews:
                 self.rig.previews.offer(row, jpeg)
+        elif "volume" in row:
+            self.writes.append(row["write_s"] * 1000)
         else:
             start = time.monotonic_ns()
             # Submit buffered writes. Per-JPEG writeback stalls allocation on a saturated SSD.
@@ -334,6 +362,8 @@ class _Channel:
                 nav["retention"] = row["retention"]
             else:
                 nav.update(write_s=row["write_s"], saved_ns=row["saved_ns"])
+                if "volume" in row:
+                    nav.update(volume=row["volume"], jpeg_offset=row["jpeg_offset"])
             nav.update(annotation_s=elapsed * 1e-9,
                        archive_depth=row["archive_depth"], archive_wait_s=row["archive_wait_s"])
             for key in ("gpu_draw", "gpu_read"):
@@ -352,7 +382,7 @@ class _Channel:
         self.offsets.append(row["sample_delta_ns"] * 1e-6)
         self.out_of_order += int(row["seq"] < self.last)
         self.last = max(self.last, row["seq"])
-        self.rig.complete(row, media, "ok", jpeg=jpeg)
+        self.rig.complete(row, media, "ok")
 
     def summary(self):
         intervals = np.diff(self.arrivals) * 1e-6
@@ -403,6 +433,7 @@ class RigFeed:
         self.drained = threading.Condition()
         self.pending_media = Counter()
         self.channels = {}
+        self.volumes = None
         self.log = AsyncLines(self.rec.path / "exposures.jsonl")
         self.owner = ThreadPoolExecutor(1, thread_name_prefix="rig-render")
         self.backend = None
@@ -410,6 +441,8 @@ class RigFeed:
         parents = set(feed.cfg["camera_rig"].get("scene_parents", []))
         self.parents = [b for b in self.scene["world"].get("boxes", []) if b["id"] in parents]
         try:
+            if feed.cfg.get("rig_archive") == "tar":
+                self.volumes = VolumeWriter(self.rec, self.clock.session_id)
             if feed.ue:
                 self.annotator = _AnnotationWorker(feed.renderer, feed.blind)
             device = self.owner.submit(self._prepare).result()
@@ -538,6 +571,8 @@ class RigFeed:
         }
         timeline = self.rec.timeline_status((self.latest_status or {}).get("timeline"))
         self.latest_status = {"t": t, "source_s": source, "cameras": cameras, "timeline": timeline}
+        if self.volumes:
+            self.latest_status["original_bytes_pending"] = self.volumes.used
         self.rec.append("capture_status", **self.latest_status)
 
     def _render(self, frame, pose, t, drive, group, gyro, blind):
@@ -564,7 +599,7 @@ class RigFeed:
             results[name] = ValueError(self.rig.unavailable[name])
         return results, poses, self.rig.rates, started
 
-    def drop(self, row, media, reason, **details):
+    def drop(self, row, media, reason, *, offered=False, **details):
         """Separate source loss, injected failures and measured pipeline backpressure."""
         channel = self.channels[row["camera_id"]]
         with channel.counter:
@@ -575,7 +610,7 @@ class RigFeed:
                                 seq=row["seq"], exposure_ns=row["exposure_ns"], camera_id=channel.name)
             except (OSError, ValueError) as exc:
                 self.fatal(media, exc)
-        self.complete(row, media, "drop", reason=reason, **details)
+        self.complete(row, media, "drop", offered=offered, reason=reason, **details)
 
     def fatal(self, media, exc):
         """Make an unavailable audit trail or failed handoff visible to both finalizers."""
@@ -586,16 +621,13 @@ class RigFeed:
         if media is not None:
             media.error = message
 
-    def complete(self, row, media, status, *, jpeg=None, **details):
+    def complete(self, row, media, status, *, offered=False, **details):
         """Keep each index row atomic and wait only at the media settlement boundary."""
         try:
             line = json.dumps(dict(row, status=status, **details), separators=(",", ":"), allow_nan=False)
             self.log.write(line + "\n")
-            if media is not None:
-                if status == "ok":
-                    media.offer(row, jpeg)
-                else:
-                    media.drop(row, details["reason"])
+            if media is not None and status == "drop" and not offered:
+                media.drop(row, details["reason"])
         except Exception as exc:  # noqa: BLE001 - never retry a possibly committed offer or settle twice.
             self.fatal(media, exc)
         finally:
@@ -624,6 +656,11 @@ class RigFeed:
         for stream in (self.log, self.rec):
             try:
                 stream.flush()
+            except (OSError, RuntimeError, ValueError) as exc:
+                self.fatal(media, exc)
+        if self.volumes:
+            try:
+                self.volumes.seal(self.log.stats()["written_bytes"])
             except (OSError, RuntimeError, ValueError) as exc:
                 self.fatal(media, exc)
         self._audit_transport(media)
@@ -668,6 +705,11 @@ class RigFeed:
                 self.log.close()
             except RuntimeError as exc:
                 self.fatal(self.media, exc)
+            if self.volumes:
+                try:
+                    self.volumes.close()
+                except (OSError, RuntimeError, ValueError) as exc:
+                    self.fatal(self.media, exc)
             disabled = [c["camera_id"] for c in self.feed.cfg["camera_rig"]["resolved"]
                         if c["camera_id"] not in self.channels]
             capture = {
@@ -678,4 +720,7 @@ class RigFeed:
             }
             if transport := self._audit_transport(self.media):
                 capture["ue_transport"] = transport
+            if self.volumes:
+                capture["original_volumes"] = dict(count=len(self.volumes.parts), peak_bytes=self.volumes.peak,
+                                                   capacity_bytes=self.volumes.limit, error=self.volumes.error)
             self.rec.update(rig_capture=capture)

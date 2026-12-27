@@ -352,7 +352,7 @@ function cameraView(key, row, i, token) {
   const archived = panel.querySelector(".file-status");
   archived.hidden = !row?.archive;
   if (row?.archive) {
-    archived.innerHTML = `<b>原片已离线归档 · 序号 ${esc(row.seq)}</b>
+    archived.innerHTML = `<b>原片在分卷内 · 序号 ${esc(row.seq)}</b>
       <code>${esc(row.archive)}</code><code>恢复至 ${esc(row.restore_path)}</code>`;
     archived.title = "原片登记的 SHA-256 · " + row.sha256;
   }
@@ -417,7 +417,7 @@ function cameraView(key, row, i, token) {
     else if (video.readyState >= 1) seekFrame();
     label.textContent = `录像 · PTS ${row.pts} ms · #${row.seq}` + (record.legacy ? ` · Δ ${num(row.delta,2)} ms` : "");
   } else {
-    message.textContent = row.archive ? "此刻原片已离线，未找到可核对的录像帧" : "缺少图像文件";
+    message.textContent = row.archive ? "此刻原片在分卷内，未找到可核对的录像帧" : "缺少图像文件";
   }
 }
 async function seek(n, t = null) {
@@ -661,17 +661,17 @@ function renderSections() {
   by("archives").hidden = !inventory;
   if (inventory) {
     const scan = inventory.archive_bytes_verified ?
-      "生成本页时已读回所有分卷，逐包、逐张复算摘要。包内原片未在本页做像素解码。" :
+      "已通过全卷与逐张原片摘要核验。" :
       "已核对本机索引与曝光日志，未复算归档包和包内原片的摘要。";
     const detail = inventory.index_valid ?
-      `${inventory.offline} 张原片在离线归档中。${scan}影像区按录像 PTS 预览，可按包名、序号及路径恢复原片。` :
+      `${inventory.offline} 张原片需从分卷读取。${scan}影像区按录像 PTS 预览。工作台可按曝光打开本机录制的分卷原片，也可按包名和路径恢复。` :
       "归档索引未通过核对。所有本机缺片都计入异常。";
-    by("archives").innerHTML = '<h3>原片离线归档</h3>' + empty(detail) + (inventory.archives.length ?
-      table(["交接包","索引登记","本机离线","包大小 MiB","逐片索引","包 SHA-256（登记值）"],
+    by("archives").innerHTML = '<h3>原片分卷归档</h3>' + empty(detail) + (inventory.archives.length ?
+      table(["交接包","索引登记","仅在卷内","包大小 MiB","逐片索引","包 SHA-256（登记值）"],
         inventory.archives.map(a=>[esc(a.name),esc(a.count),esc(a.offline),num(a.bytes/1048576,3),
           link(a.index_link,a.index),`<code>${esc(a.sha256)}</code>`])) : "");
   }
-  const originalColumns = inventory ? ["索引可用","本机原片","离线归档"] : ["可用","原片"];
+  const originalColumns = inventory ? ["索引可用","独立原片","仅在卷内"] : ["可用","原片"];
   by("cameras").innerHTML = table(["相机 ID","应收","实收","解码","缺失","未订阅","曝光索引",...originalColumns,"逆序",
     "源 Hz","交付 Hz","队列峰值","最长交付间隔 ms","异常"], entries.map(([name,data])=>{
       const source = record.capture?.cameras?.[name] || {};

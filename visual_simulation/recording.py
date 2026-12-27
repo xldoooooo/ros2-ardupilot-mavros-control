@@ -134,11 +134,12 @@ def revision():
     return {"git": commit, "python_sha256": digest.hexdigest(), "graphics_sha256": graphics.hexdigest()}
 
 
-class AsyncLines:
-    """Write complete UTF-8 lines in admission order without blocking producers on disk."""
+class AsyncFile:
+    """One byte-bounded output lane. The producer owns all seeks, including MP4 trailer fixes."""
 
     def __init__(self, path, *, capacity=LINE_CAPACITY):
         self.path = Path(path)
+        self.name = str(self.path)
         self.capacity = capacity
         self._queue = []
         self._changed = threading.Condition()
@@ -153,11 +154,19 @@ class AsyncLines:
         self._worker = threading.Thread(target=self._run, name=self.path.stem + "-writer", daemon=True)
         self._worker.start()
 
-    def write(self, line, *, wait=False):
-        """Admit one serialized line, counting UTF-8 bytes and retaining a valid prefix on overflow."""
-        if not line.endswith("\n"):
-            raise ValueError("记录行缺少换行符")
-        data = line.encode("utf-8")
+    def write(self, data):
+        """Backpressure the muxer only after its compressed byte budget is exhausted."""
+        self._submit(bytes(data), wait=True)
+        return len(data)
+
+    def seek(self, offset, whence=os.SEEK_SET):
+        self.flush()
+        return self._file.seek(offset, whence)
+
+    def tell(self):
+        return self.seek(0, os.SEEK_CUR)
+
+    def _submit(self, data, *, wait):
         with self._changed:
             if wait and len(data) <= self.capacity:
                 self._changed.wait_for(lambda: self._closing or self._pending_bytes + len(data) <= self.capacity)
@@ -194,7 +203,7 @@ class AsyncLines:
                     del batch
                     start = time.perf_counter_ns()
                     if stream.write(data) != len(data):
-                        raise OSError("记录行写入不完整")
+                        raise OSError("记录写入不完整")
                     elapsed = time.perf_counter_ns() - start
                     with self._changed:
                         self._pending_bytes -= len(data)
@@ -236,6 +245,15 @@ class AsyncLines:
                 "writes": self._writes, "written_bytes": self._written_bytes, "max_write_ms": self._max_write_ns / 1e6,
                 "error": self.error,
             }
+
+
+class AsyncLines(AsyncFile):
+    """Write complete UTF-8 lines in admission order without blocking producers on disk."""
+
+    def write(self, line, *, wait=False):
+        if not line.endswith("\n"):
+            raise ValueError("记录行缺少换行符")
+        self._submit(line.encode("utf-8"), wait=wait)
 
 
 def _archive_roots(folder):

@@ -20,6 +20,7 @@ from ..factory import checked_asset
 from ..factory.rig import Motion, Rig
 from ..geometry import boxes_at
 from ..inspection_media.handoff import jpeg_receipt, transient_jpeg
+from ..inspection_media.volume_io import local_proof
 from ..inspection_media.originals import (
     add_source_options,
     check_record,
@@ -462,6 +463,7 @@ def export(record, output, *, max_bin_bytes=DEFAULT_BIN, originals=None):
     manifest = json.loads((record / "manifest.json").read_text())
     if manifest["status"] == "running" or manifest["mode"] != "sitl":
         raise ValueError("需要已结束的 SITL 航次")
+    originals = local_proof(record, manifest, originals)
     identity, snapshot = recording_inputs(record, manifest)
     scene = manifest["scene"]
     world = scene["world"]

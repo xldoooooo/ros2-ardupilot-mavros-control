@@ -141,15 +141,13 @@ def test_mixed_rate_originals_video_and_receipts(tmp_path, mode, monkeypatch):
     nav, delivered, exposures, packets = [], [], [], []
     diagnostics = dict(queued=0, physics_ms=0.5, rpm=[1200] * 4, plant_source_s=0.0)
 
-    def complete(row, media, status, *, jpeg):
+    def complete(row, media, status):
         exposures.append(dict(row, status=status))
-        if media:
-            media.offer(row, jpeg)
 
     feed = SimpleNamespace(cfg=cfg, renderer=SimpleNamespace(annotations=lambda *_a, **_k: {}),
                            _publish=lambda _row, jpeg: delivered.append(jpeg) is None)
     rec = SimpleNamespace(path=tmp_path, append=lambda _stream, **row: nav.append(row))
-    source = SimpleNamespace(rec=rec, feed=feed, complete=complete, annotator=None, previews=None)
+    source = SimpleNamespace(rec=rec, feed=feed, complete=complete, annotator=None, previews=None, volumes=None)
     media = object.__new__(Inspection)
     media.cameras, media.retention = active, mode
     media.handoff = Handoff(active, digest, lambda row: packets.append(row) is None)
@@ -171,6 +169,7 @@ def test_mixed_rate_originals_video_and_receipts(tmp_path, mode, monkeypatch):
         for lane in lanes.values():
             lane.close()
     assert len(delivered) == len(nav) == 6 and len(packets) == 11
+    assert all("saved_ns" not in r and hashlib.sha256(r["_jpeg"]).hexdigest() == r["sha256"] for r in packets)
     assert len({row["sha256"] for row in packets}) == len(packets)
     for i, row in enumerate(nav):
         assert row["seq"] == row["source_frame"] == i and row["frame"] == i + 1

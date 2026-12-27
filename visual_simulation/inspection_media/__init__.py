@@ -225,11 +225,12 @@ class Inspection:
         self.handoff.expect(row)
 
     def offer(self, row, jpeg):
-        """Full runs share the file. Repeat stress runs can forward transient JPEGs."""
+        """Pass the validated exposure to the media process independently of disk I/O."""
         if row.get("retention", "full") != "full":
             cam = self.cameras[row["camera_id"]]
             if row["retention"] != self.retention or not transient_jpeg(self.retention, cam):
                 raise ValueError(f"不允许省略 {row['camera_id']} 原片")
+        if jpeg is not None:
             row = dict(row, _jpeg=jpeg)
         self.handoff.receive(row)
 
