@@ -127,11 +127,15 @@ def test_hz_observer_never_starts_local_ue_or_changes_live_input(monkeypatch, tm
                 link.live_pause = True
                 link.present()
                 assert not link.peer and "重连" in link.button.text()
+                assert not window.banner.isHidden() and "重连" in window.message.text()
         with socket.create_connection(address, timeout=5) as peer, peer.makefile("rb") as f:
             held = receive(f)
             assert held["paused"] and held["frame"] == 2 and held["session_id"] == "capture"
+            assert window.banner.isHidden()
+            window.warn("原片读取失败")
             link.target.setCurrentIndex(link.target.findData("local"))
             assert not link.isListening() and not link.button.isChecked() and f.read(1) == b""
+            assert not window.banner.isHidden() and window.message.text() == "原片读取失败"
         link.button.click()  # Missing local data disables only the viewer.
         assert not link.isListening() and not launches and not link.running
         assert panel.live_drive[-1]["t"] == 2 / 60 and config == load_experiment("inspection04-ue")

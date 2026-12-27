@@ -290,6 +290,7 @@ class WorkbenchWindow(QMainWindow):
         self.world.warning.connect(self.warn)
         if self.world.unreal:
             self.world.unreal.stopped.connect(self._finish_close)
+            self.world.unreal.clear_warning.connect(self._clear_warning)
         map_box.addWidget(self.world, 1)
         self.transport = Transport()
         if self.world.unreal:
@@ -647,6 +648,10 @@ class WorkbenchWindow(QMainWindow):
         self.message.setText(str(message))
         self.message.setToolTip(str(message))
         self.banner.show()
+
+    def _clear_warning(self, message):
+        if self.message.text() == message:
+            self.banner.hide()
 
     def confirm_replace(self):
         if not self.editor.dirty:

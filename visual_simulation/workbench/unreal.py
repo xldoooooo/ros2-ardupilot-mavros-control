@@ -22,6 +22,9 @@ from ..ue.bridge import (
 )
 from .ui import button, combo
 
+# Retire only this notice on reconnect, leaving newer recording errors visible.
+RECONNECT_NOTICE = "UE 观察已断开。请在原端口重连，工作台与仿真继续运行。"
+
 
 def observer_data(data, site, layout_hash, *, world=None, recorded=None):
     """Validate the exact layer UE will load, including the old unversioned single aisle."""
@@ -46,6 +49,7 @@ class UnrealPreview(QTcpServer):
     """A single observer on loopback, optionally started and stopped with this workbench."""
 
     stopped = Signal()
+    clear_warning = Signal(str)
 
     def __init__(self, panel):
         super().__init__(panel)
@@ -169,6 +173,7 @@ class UnrealPreview(QTcpServer):
     def _toggle(self, enabled):
         """Only the local observer owns a UE child. The HZ target serves the state tunnel alone."""
         if not enabled:
+            self.clear_warning.emit(RECONNECT_NOTICE)
             self.close()
             if self.peer:
                 self.peer.disconnected.disconnect(self._lost)
@@ -249,6 +254,7 @@ class UnrealPreview(QTcpServer):
         peer.disconnected.connect(self._lost)
         peer.bytesWritten.connect(self._flush)
         self.button.setText("UE 已连")
+        self.clear_warning.emit(RECONNECT_NOTICE)
         self.present()
 
     def _lost(self):
@@ -259,7 +265,7 @@ class UnrealPreview(QTcpServer):
             self.stop("UE 观察连接已断开，其他视图仍可使用。")
         elif self.isListening():
             self.button.setText(f"UE 待重连 {self.serverPort()}")
-            self.panel.warning.emit("UE 观察已断开。请在原端口重连，工作台与仿真继续运行。")
+            self.panel.warning.emit(RECONNECT_NOTICE)
 
     def _flush(self):
         """Only coalesce complete display snapshots. Never truncate an in-flight TCP packet."""
