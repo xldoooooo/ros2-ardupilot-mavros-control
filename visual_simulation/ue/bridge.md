@@ -21,20 +21,20 @@ $p -m visual_simulation.ue.bridge --record "$record" --scene jiande
 "$ue" -Farm=fuyang -FarmData="$data" -StatePort=18785
 ```
 
-使用 HZ 的现有独立包时，在发送端开始监听后开第二个终端。下列命令核实直连网卡、主机身份和密钥，只在 HZ 回环地址转发到 Ubuntu 的同一观察端口，不运行远程工程、不写入任何副本。保持终端开启，在 HZ 的仿真模式中选择相同场地和布局，连接 `127.0.0.1:18785`。先关闭观察窗，再用 Ctrl+C 结束隧道。
+综合仿真平台连接 HZ 只用 `--observer-only`。在 Ubuntu 状态发送端开始监听后开第二个终端。下列命令核实直连网卡、主机身份和密钥，只在 HZ 回环地址转发到 Ubuntu 的同一观察端口。HZ 只需配套独立包，无需旧基准工程或引擎 SDK。保持终端开启，在 HZ 的仿真模式中选择相同场地和布局，连接 `127.0.0.1:18785`。先关闭观察窗，再用 Ctrl+C 结束隧道。禁止转发飞控、ROS 或科研相机端口。
 
 ```bash
 .venv/bin/python -m visual_simulation.ue.hz --observer-only
 ```
 
-旧工程离屏采集另用[双机入口](hz.py)的 `--capture` 模式。该命令会先同步旧副本，须提前协调工程和设备使用时段。每轮使用新目录。结束后回传记录。
+以下命令只用于旧工程独立复测。综合平台观察请跳过此段。[双机入口](hz.py)的 `--capture` 会先同步旧副本，须提前协调工程和设备使用时段。每轮使用新目录。结束后回传记录。
 
 ```bash
 .venv/bin/python -m visual_simulation.ue.hz --output "$output" \
     --run "stream-$(date +%s)" --capture --tunnel 18785 -- -Farm=fuyang -StatePort=18785
 ```
 
-独立发送端从首个有效样本计时，`--speed` 只影响相邻样本发送间隔。依次发送全部有效状态，最后断开。终端统计的是发送量，图像交付和帧率另测。
+独立发送端从首个有效样本计时，`--speed` 只调整显示节奏，依次发送全部有效状态，最后断开。终端统计的是发送量，图像交付和帧率另测。`--record` 先按[冻结航次](../replay.py)核对输入，再从驱动记录重绘。需检查完整曝光索引和物理步之间的姿态时用下面的分卷回放。
 
 ## 跨卷回放同一航次
 
@@ -57,28 +57,33 @@ p=.venv/bin/python
 
 ## 跟随工作台
 
-以下两条命令按使用位置二选一。不设置这些环境变量时，工作台不加载 UE 窗口模块，不监听端口。
+在支持植株动力学的场地，地图工具栏提供独立观察目标。选择目标后点「UE 重绘」才开始监听。切换目标会断开旧观察窗，再次点击即可连接新目标。科研后端、控制权和采集订阅保持不变。
+
+| 目标 | 启动条件和操作 |
+| --- | --- |
+| 本机观察 | 设置下列程序与数据目录，工作台为显示进程分配独立回环端口。L1 场地先核验布局修订、网格和器官表。关闭后只回收该观察进程 |
+| HZ 观察 | 无需安装本机 UE。保留科研程序路径也不会启动本机显示进程。等出现「UE 等待 18785」后，在另一个终端运行上面的 `--observer-only`，再由 HZ 选择配套场地接入 |
+| 外部回环 | 兼容原 `VISUAL_SIM_UE_PORT` 指定的自定义本机端口，0 表示动态分配。18785 专用于 HZ 观察，18786 为保留端口 |
 
 ```bash
-# 本机独立程序，点击 UE 时启动。使用实际二进制文件以便管理进程。
+# 配置本机 UE。仍可在本机科研时单选 HZ 观察。
 VISUAL_SIM_UE="$ue" VISUAL_SIM_UE_DATA="$data" \
-    .venv/bin/python -m visual_simulation workbench --scene strawberry_fuyang
+    .venv/bin/python -m visual_simulation workbench --scene visual_simulation/layouts/jiande-04.json
 
-# 现有 HZ 包。先点 UE，等显示端口后再用上面的 --observer-only。
-env -u VISUAL_SIM_UE -u VISUAL_SIM_UE_DATA VISUAL_SIM_UE_PORT=18785 \
-    .venv/bin/python -m visual_simulation workbench --record "$record"
+# 已有航次。工作台默认只打开记录。
+.venv/bin/python -m visual_simulation workbench --record "$record"
 ```
 
 Ubuntu 本地建议使用匹配的 Linux Shipping 包。Development 包可能自行开启引擎追踪端口，即使禁用消息插件，也应在只有回环接口的独立网络命名空间中启动。科研相机由隔离 SITL 的进程管理，勿将其端口或飞控端点转发到 HZ。
 
-在富阳或建德动态场景的地图工具栏点「UE」。连接后显示「UE 已连」，可调整编辑位姿、在 Qt 三维里点「演示」，或通过工作台记录的时间轴暂停、变速、倒退和跳转。二维模式也可回放记录。UE 使用已导出的场景，编辑静态模型、标牌或地面后需重新导出并同步资产。再次点「UE」或关窗断开状态流。本机启动的程序若仍未退出，工作台随后向该子进程发终止信号。外部程序只断开 TCP。
+连接后按钮标明「编辑重绘」「演示重绘」「实时重绘」或「回放重绘」。核对科研原片请在工作台查看同一航次的曝光索引和 JPEG。可在时间轴上暂停、变速、倒退或跳转。UE 使用已导出的场景，编辑架排、标牌或地面后需重新导出并同步资产。再点观察按钮或关观察窗即可断开。若本机观察程序仍未退出，工作台随后只向该子进程发终止信号。外部程序只断开 TCP。
 
-[Qt 适配器](../workbench/unreal.py)优先复用三维观察器的 [Motion](../factory/rig.py)。二维回放按同一算法求解。每次按光标选择不晚于它的最后一条 `drive`，位姿、四桨相位、转速和器官表取自同一个源样本。无 `drive` 的旧记录退回已有位姿流，电机状态可能是估算值。停表时不积分，倒退从检查点恢复，跳转仍计算其间所有物理步。网络积压时只合并尚未交给 TCP 的观察快照，不能拿它衡量科研相机是否丢帧。
+[Qt 适配器](../workbench/unreal.py)优先复用三维观察器的 [Motion](../factory/rig.py)。二维回放按同一算法求解。每次取光标时刻及之前最后一条 `drive` 的四桨相位、转速和器官表。如果两次物理步之间有更新的实录曝光，使用该曝光对应的 FDM 位姿和云台关节，保留原物理步的 `plant_source_s`。无 `drive` 的旧记录退回已有位姿流，电机状态可能是估算值。停表时不积分，倒退从检查点恢复，跳转仍计算其间所有物理步。积压时只替换尚未交给 TCP 的完整观察快照，科研相机独立按源时钟核账。
 
-观察连接没有定时心跳。加载和暂停期间允许长期没有数据。TCP 关闭后，Qt 显示「UE 待重连」并保留同一端口。确认隧道和场地后重新连接，发送端会重发当前完整状态。核对 `session_id`、`source`、`camera_ids`、`rig_hash`、`layout_hash`、`paused` 和 `playback_speed`。旧样本可能没有全部字段。切换场地前先断开观察窗，用新场地的原生数据和配套回放重开。
+观察连接没有定时心跳。加载和暂停期间允许长期没有数据。外部 TCP 断开后，HZ 保留最后完整画面，Qt 显示「UE 待重连」并保留同一端口。恢复隧道并确认场地后，重连时发送当前完整状态。按 `run_id` 和采集 `session_id` 核对同一航次，按 `layout_id`、`layout_revision`、`layout_hash`、`mesh_version`、`hall_hash`、`binding_hash` 核对场地和物理绑定。相机与任务查 `camera_ids`、`rig_hash`、`plan_hash`，观察进度查 `source`、`source_s`、`paused` 和 `playback_speed`。旧记录可能缺项。编辑和演示产生的临时会话不作为采集证据。
 
 ## 接收格式
 
-每包依次读取小端 `uint32` 头长度、该长度的 UTF-8 JSON、`count` 个小端 `<I4f` 记录。TCP 可能分包或合包。JSON 与资料包一致，增加 `scene`，内联数据固定 `offset_bytes=0`。双路相机请求可另附 `sensor`。每帧先清空整个器官表，再按全局编号散写 ENU 位移三分量（米）和扭角（弧度）。零条记录表示所有器官恢复静止。
+每包依次读取小端 `uint32` 头长度、该长度的 UTF-8 JSON、`count` 个小端 `<I4f` 记录。TCP 可能分包或合包。状态头含 `scene`，内联数据固定 `offset_bytes=0`。观察流仅发送允许的显示字段，过滤本机路径和科研相机请求。接收端先核验整帧，再清空器官表并按全局编号散写 ENU 位移三分量（米）和扭角（弧度）。零条记录表示所有器官恢复静止。
 
 `frame` 从 0 开始计源样本，`t` 为记录秒，`plant_source_s` 为物理源秒。角度均用弧度，旋向已包含在 `phase_rad`，接收端直接使用绝对相位。坐标和曝光时刻遵循[时空契约](../contract.md)。状态流仅供渲染，算法仍只接收图像和允许的标定信息。

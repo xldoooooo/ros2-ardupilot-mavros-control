@@ -666,7 +666,7 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
         context.addAction(self.show_log_action)
         context.addAction("恢复默认布局", self._reset_layout)
         if not getattr(self._environment, "simulation_only", False):
-            context.addAction("高保真巡检仿真…", self._inspection_station)
+            context.addAction("综合仿真 · V5 手动闭环…", self._inspection_station)
         context.addAction("键盘控制说明", self._show_shortcut_help)
         context.addAction("关于地面站", self._show_about)
 
@@ -932,7 +932,7 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
             button = self.operations.simulation_button
             button.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
             button.customContextMenuRequested.connect(self._simulation_menu)
-            button.setAccessibleDescription("单击启动轻量仿真，右键选择高保真巡检仿真")
+            button.setAccessibleDescription("单击启动轻量仿真，右键选择综合仿真中的 V5 手动闭环")
         self.operations.hardware_requested.connect(self._initialize_hardware)
         self.operations.communication_test_requested.connect(
             self._test_hardware_communication
@@ -1111,7 +1111,7 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
         button = self.operations.simulation_button
         menu = QMenu(self)
         menu.addAction("轻量仿真 · 定时校准和样例媒体", self._initialize_simulation)
-        menu.addAction("高保真巡检 · 隔离视觉闭环…", self._inspection_station)
+        menu.addAction("综合仿真 · V5 手动闭环…", self._inspection_station)
         menu.exec(button.mapToGlobal(position))
 
     def _inspection_station(self) -> None:

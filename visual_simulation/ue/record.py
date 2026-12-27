@@ -9,6 +9,7 @@ import hashlib
 import json
 import math
 import sqlite3
+import warnings
 from contextlib import ExitStack, closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -22,7 +23,8 @@ from ..geometry import boxes_at
 from ..inspection_media.handoff import jpeg_receipt, transient_jpeg
 from ..inspection_media.originals import check_record, verify_original, verify_volumes
 from ..layout import layout_digests
-from ..recording import iter_streams, sha256, write_json
+from ..recording import FLIGHT_FIELDS, iter_streams, sha256, write_json
+from ..replay import exposure_time_matches, recording_inputs
 from .bridge import (
     MAX_HEADER,
     MAX_ORGANS,
@@ -30,7 +32,6 @@ from .bridge import (
     SITES,
     bind_geometry,
     state_parts,
-    world_geometry,
 )
 
 # UE loads both files into memory. Offsets and TArray lengths are signed int32.
@@ -40,7 +41,7 @@ MAX_FRAMES = 120_000  # Also bound header memory during long stationary interval
 MAX_TEXT = 256 << 20  # UE decodes UTF-8 into a second, wider string array.
 PHYSICS = ("rpm", "phase_rad", "plant_source_s", "motor_source", "max_bend_m")
 # Keep no raw log messages, machine identifiers, directory prefixes or control traffic.
-INDEX = ("camera_id", "seq", "frame", "t", "source_s", "source_ns", "sample_delta_ns", "exposure_ns",
+INDEX = ("session_id", "camera_id", "seq", "frame", "t", "source_s", "source_ns", "sample_delta_ns", "exposure_ns",
          "width", "height", "rectified", "T_world_camera", "status", "reason", "retention", "path",
          "jpeg_bytes", "sha256", "latency_s")
 
@@ -62,6 +63,8 @@ class Replay:
         if (type(info["schema_version"]) is not int or info["schema_version"] != 1
                 or not info["volumes"] or site not in SITES or site != info["scene"]
                 or info["layout_hash"] != info["layout_digests"]["layout_hash"]
+                or ("binding_hash" in info and info["binding_hash"] != info["layout_digests"]["binding_hash"])
+                or ("run_id" in info and not all(info.get(k) for k in FLIGHT_FIELDS))
                 or not info["session_id"] or not info["rig_hash"] or not info["layout_hash"]
                 or not ids or len(ids) != len(set(ids)) or set(ids) != info["cameras"].keys()
                 or any(type(info[k]) is not int for k in ("origin_source_ns", "state_count",
@@ -87,17 +90,23 @@ class Replay:
         for name in files:
             if sha256(self.root / name) != info["sha256"].get(name):
                 raise ValueError(f"分卷回放 {name} 摘要不符")
+        if "run_id" not in info and "warnings" not in info:
+            warnings.warn("旧分卷回放缺少独立航次号，仅能按采集会话核对曝光", RuntimeWarning)
 
     def provenance(self):
         """Original whole-flight counts are distinct from a selected rerender's deliveries."""
         return {"summary_sha256": self.summary_sha256, "volumes": len(self.summary["volumes"]),
-                **{k: self.summary[k] for k in ("mesh_version", "hall_hash", "hall_sha256") if k in self.summary},
+                **{k: self.summary[k] for k in (*FLIGHT_FIELDS, "layout_id", "layout_revision", "layout_hash",
+                                                 "rig_hash", "hall_sha256", "geometry_sha256", "organ_hash", "warnings")
+                   if k in self.summary},
                 **{k: self.summary[k] for k in ("session_id", "state_count", "origin_source_ns", "cameras")}}
 
     def _states(self, start, stop, stride):
         """Read each header once. Seek only selected snapshots and reuse the current one."""
         info = self.summary
         identity = ("scene", "session_id", "layout_id", "layout_revision", "layout_hash", "rig_hash", "camera_ids")
+        if "run_id" in info:
+            identity += FLIGHT_FIELDS
         previous = last_payload = None
         joints = 0
         for volume in info["volumes"]:
@@ -111,7 +120,8 @@ class Replay:
                         raise ValueError(f"分卷 {stem} 缺行或状态头过长 {local}")
                     row = json.loads(line)
                     frame = volume["global_start"] + local
-                    if (any(row.get(k) != info[k] for k in identity) or row["frame"] != local
+                    if (any(row.get(k) != info[k] for k in identity) or row.get("run_id") != info.get("run_id")
+                            or row["frame"] != local
                             or row["global_frame"] != frame or {"sensor", "captures", "protocol_version"} & row.keys()
                             or any(type(row[k]) is not int for k in ("frame", "global_frame", "drive_index",
                                                                     "source_frame", "source_ns", "count",
@@ -189,10 +199,11 @@ class Replay:
                                                                       "source_ns", "seq", "exposure_ns",
                                                                       "sample_delta_ns"))
                             or event["frame"] != row["source_frame"]
-                            or event.get("session_id", row["session_id"]) != row["session_id"]
+                            or event.get("session_id", None if "run_id" in row else row["session_id"]) != row["session_id"]
+                            or event.get("rig_hash", row["rig_hash"]) != row["rig_hash"]
                             or event["seq"] <= last_seq[name] or event["exposure_ns"] <= prior_ns
-                            or event["sample_delta_ns"] != row["source_ns"] - event["exposure_ns"]
-                            or event["sample_delta_ns"] < 0 or event["status"] not in ("ok", "drop")):
+                            or not exposure_time_matches(event, self.summary["origin_source_ns"])
+                            or event["status"] not in ("ok", "drop")):
                         raise ValueError(f"分卷曝光索引、会话或序号错误 {name} 帧 {row['frame']}")
                     last_seq[name] = event["seq"]
                     if event["status"] == "ok":
@@ -253,7 +264,8 @@ def _source(truths, drives, joints, events, origin):
             sample, joint = joint, next(joints, None)
         captures = []
         while event and event["frame"] <= frame:
-            if event["frame"] != frame or event["t"] != t or event["source_s"] != truth["source_s"]:
+            if (event["frame"] != frame or event["t"] != t or event["source_s"] != truth["source_s"]
+                    or ("stamp_ns" in truth and event.get("sample_ns") != truth["stamp_ns"])):
                 raise ValueError(f"曝光源帧或时间不符 {frame}")
             if last and event["exposure_ns"] <= round(last["source_s"] * 1e9) - origin:
                 raise ValueError(f"未使用首次到达曝光时刻的源帧 {frame}")
@@ -306,8 +318,7 @@ def _validate(event, spec, clock, header, poses, record, stats, originals, reten
     """Check true sample time, optical transform, physics, and the original JPEG if retained."""
     name, seq = event["camera_id"], event["seq"]
     if (seq < 0 or clock.time_ns(name, seq) != event["exposure_ns"]
-            or event["sample_delta_ns"] != header["source_ns"] - event["exposure_ns"]
-            or event["sample_delta_ns"] < 0 or event["source_ns"] != header["source_ns"]
+            or not exposure_time_matches(event, None) or event["source_ns"] != header["source_ns"]
             or event["session_id"] != header["session_id"] or event["rig_hash"] != header["rig_hash"]
             or any(event[k] != spec[k] for k in ("width", "height"))
             or event["rectified"] != (spec["output_mode"] == "rectified")):
@@ -414,37 +425,28 @@ def export(record, output, *, max_bin_bytes=DEFAULT_BIN, originals=None):
     manifest = json.loads((record / "manifest.json").read_text())
     if manifest["status"] == "running" or manifest["mode"] != "sitl":
         raise ValueError("需要已结束的 SITL 航次")
+    identity, snapshot = recording_inputs(record, manifest)
     scene = manifest["scene"]
     world = scene["world"]
     site, layout = world["crop"]["site"], world["layout"]
-    digests = layout_digests(layout)
-    if (site not in SITES or site != layout["farm"] or scene["layout_hash"] != digests["layout_hash"]
-            or world["crop"]["binding_hash"] != digests["binding_hash"]):
-        raise ValueError("场地版本或器官绑定不符")
-    geometry = world_geometry(world)
-    bind_geometry(geometry, manifest)
-    bind_geometry(geometry, scene)
-    native = record / "native.json"
-    if native.is_file():
-        captured = json.loads(native.read_bytes())
-        if captured.get("layout_hash", scene["layout_hash"]) != scene["layout_hash"]:
-            raise ValueError("UE 采集布局与航次不符")
-        bind_geometry(geometry, captured)
-    rig = CameraRig(record / "camera_rig.json", manifest["experiment"]["sensors"])
-    retention = manifest["experiment"].get("rig_retention")
-    if retention == "checkpoints" and manifest["experiment"].get("inspection") is not True:
+    if (site not in SITES or "layout_hash" not in identity or not snapshot
+            or not identity.get("session_id") or "origin_source_ns" not in identity):
+        raise ValueError("观察回放需要完整的场地、器官绑定和采集会话")
+    cfg = manifest["experiment"]
+    rig = CameraRig(snapshot, cfg["sensors"])
+    retention = cfg.get("rig_retention")
+    if retention == "checkpoints" and cfg.get("inspection") is not True:
         raise ValueError("checkpoints 仅用于巡检录像复测")
-    pipeline = manifest["rig_pipeline"]
-    if rig.rig_hash != manifest["rig_hash"] or set(rig.cameras) != set(pipeline["cameras"]):
-        raise ValueError("航次装配或相机列表不符")
     asset = checked_asset(world, "hall")
     digest = sha256(asset)
     if digest != manifest["assets"][str(asset)]:
         raise ValueError("场地 GLB 版本与实录不符")
     motion = Motion(world, Rig(asset, world["origin"]))
-    meta = {"scene": site, "session_id": pipeline["session_id"], "source": "replay", "paused": False,
+    meta = {"scene": site, "session_id": identity["session_id"], "source": "replay", "paused": False,
             "playback_speed": 1, "layout_id": layout["layout_id"], "layout_revision": layout["revision"],
-            "layout_hash": digests["layout_hash"], "rig_hash": rig.rig_hash, "camera_ids": list(rig.cameras)}
+            "layout_hash": identity["layout_hash"], "rig_hash": rig.rig_hash, "camera_ids": list(rig.cameras)}
+    if identity.get("run_id"):
+        meta.update({key: identity[key] for key in FLIGHT_FIELDS})
     capture = manifest["rig_capture"]
     origin = capture["origin_source_ns"]
     output.parent.mkdir(exist_ok=True, parents=True)
@@ -472,9 +474,10 @@ def export(record, output, *, max_bin_bytes=DEFAULT_BIN, originals=None):
             stats["unsubscribed"] = measured["unsubscribed"]
         files = {p.name: sha256(p) for p in sorted(directory.iterdir())}
         code = {k: manifest["code"].get(k) for k in ("git", "python_sha256", "graphics_sha256")}
+        report.update(identity)
         report.update(meta, schema_version=1, flight_status=manifest.get("flight_status", manifest["status"]),
-                      origin_source_ns=origin, recording_code=code, layout_digests=digests, hall_sha256=digest,
-                      transitions=_transitions(record, scene), sha256=files, **geometry)
+                      origin_source_ns=origin, recording_code=code, layout_digests=layout_digests(layout),
+                      hall_sha256=digest, transitions=_transitions(record, scene), sha256=files)
         write_json(directory / "summary.json", report)
         directory.rename(output)
     return report

@@ -41,6 +41,7 @@ class Mission:
         self.inspections = []
         self.disconnected = False
         self.sorties = 0
+        self.next_capture_report = 0.0  # Simulation seconds, independent of the camera workers.
 
     def wait(self, predicate, timeout, label):
         """Collect evidence continuously while the original control chain progresses."""
@@ -57,6 +58,13 @@ class Mission:
                 raise self.telemetry.error
             if not self.cleaning:
                 self._perturb()
+                # A failed or closed rig must never be consulted to confirm protective landing.
+                rig = self.node.feed.rig
+                if rig and (row := rig.latest_status) and row["t"] >= self.next_capture_report:
+                    from ..capacity import capture_line
+
+                    print(f"{row['t']:7.2f} s   {capture_line(row)}", flush=True)
+                    self.next_capture_report = row["t"] + 5
             value = predicate()
             if value:
                 return value
@@ -237,6 +245,7 @@ class Mission:
                 self.rec.update(preflights=[*self.rec.manifest.get("preflights", []), gates])
         self.rec.update(preflight=gates)
         self.rec.event("preflight", "仅回环、231、仿真端点、独立真值、外部定位参数与控制权已核实")
+        print("隔离就绪 · 仅回环 · ROS 231 · 模拟飞控与控制权已核实", flush=True)
         self.gated = True
 
     def start(self):
@@ -625,6 +634,7 @@ def run(spec):
         print(f"实验中止 · {error}  详情见 {rec.path / 'logs' / log.name}", file=sys.stderr)
     finally:
         if mission:
+            print("正在收尾 · 等待落地停桨、采集结算与日志归档", flush=True)
             landed = False
             with cleanup_step():
                 landed = mission.close()

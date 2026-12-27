@@ -12,11 +12,18 @@ from PySide6.QtNetwork import QHostAddress, QTcpServer
 
 from ..factory import checked_asset
 from ..factory.rig import Motion, Rig
-from ..ue.bridge import LOCAL_VIEWER_FLAGS, SITES, state_packet
-from .ui import button
+from ..ue.bridge import (
+    LOCAL_VIEWER_FLAGS,
+    PORT,
+    SITES,
+    observed_pose,
+    observer_identity,
+    state_packet,
+)
+from .ui import button, combo
 
 
-def observer_data(data, site, layout_hash):
+def observer_data(data, site, layout_hash, *, world=None, recorded=None):
     """Validate the exact layer UE will load, including the old unversioned single aisle."""
     folder = data / site
     detail = folder / "detail/scene.json"
@@ -27,6 +34,10 @@ def observer_data(data, site, layout_hash):
         info = json.loads(path.read_text(encoding="utf-8-sig"))
         if (isinstance(info, dict) and info.get("farm", site) == site
                 and info.get("layout_hash", f"legacy-{site}-v1") == (layout_hash or f"legacy-{site}-v1")):
+            if layout_hash and world:
+                from ..ue.multicam import check_native_geometry
+
+                check_native_geometry(path.parent, info, world=world, recorded=recorded)
             return path == detail
     raise ValueError(f"{site} 观察数据缺失或布局版本不符，请按当前布局重新导出到 {data}")
 
@@ -39,14 +50,24 @@ class UnrealPreview(QTcpServer):
     def __init__(self, panel):
         super().__init__(panel)
         self.panel = panel
-        self.button = button("UE", checkable=True, tip="启停 UE 独立观察窗，跟随当前时间轴")
+        self.target = combo([], tip="只切换观察窗，不修改科研成像。HZ 使用独立的 --observer-only 隧道。")
+        self.target.addItem("本机观察", "local")
+        self.target.addItem("HZ 观察", "hz")
+        # Keep the previous custom loopback entry (including dynamic port 0).
+        port = os.getenv("VISUAL_SIM_UE_PORT")
+        if port and port != str(PORT):
+            self.target.addItem("外部回环", "external")
+        if not os.getenv("VISUAL_SIM_UE"):
+            self.target.setCurrentIndex(self.target.count() - 1)
+        self.target.currentIndexChanged.connect(lambda: self.stop())
+        self.button = button("UE 重绘", checkable=True, tip="启停只读 UE 重绘，跟随当前时间轴，不采集原片")
         self.button.toggled.connect(self._toggle)
         self.newConnection.connect(self._connect)
         self.peer = self.motion = self.pending = self.last = None
         self.session = uuid4().hex
+        self.identity = {}
         self.transport = None
         self.options = {}
-        self.camera_ids = ["down"]
         self.preview_rig = self.preview_rows = None
         self.live_pause = False
         self.live_rig = []
@@ -71,47 +92,61 @@ class UnrealPreview(QTcpServer):
             self.session = uuid4().hex
             self.motion = self.pending = self.last = None
         site = world.get("crop", {}).get("site")
-        self.button.setVisible(site in SITES and world.get("quality") != "light")
+        visible = site in SITES and world.get("quality") != "light"
+        self.target.setVisible(visible)
+        self.button.setVisible(visible)
 
-    def bind(self, options, session=None):
+    def bind(self, options, session=None, *, identity=None):
         """A new recording keeps its own clock and rig even if the survey is unchanged."""
         self.options = options
+        self.identity = identity or {}
         self.session = session or uuid4().hex
         self.live_rig.clear()
-        self.preview_rig = self.preview_rows = None
         self.pending = self.last = self.motion = None
-        if rig := options.get("camera_rig"):
+        if self.isListening():
+            try:
+                self._prepare()
+            except (ImportError, KeyError, OSError, TypeError, ValueError) as exc:
+                self.stop(f"无法重绘该航次  {exc}")
+
+    def _prepare(self):
+        """Resolve viewer assets only on explicit activation or when the source changes."""
+        self.binding = observer_identity(self.panel.scene["world"], self.asset, self.identity)
+        self.preview_rig = self.preview_rows = None
+        if rig := self.options.get("camera_rig"):
             from ..camera_rig import CameraRig
 
-            self.preview_rig = CameraRig(rig, options.get("sensors", "all"))
-            self.camera_ids = list(self.preview_rig.cameras)
+            self.preview_rig = CameraRig(rig, self.options.get("sensors", "all"))
+            if self.binding.setdefault("rig_hash", self.preview_rig.rig_hash) != self.preview_rig.rig_hash:
+                raise ValueError("用于重绘的装配与航次不符")
+            self.binding["camera_ids"] = list(self.preview_rig.cameras)
         else:
-            self.camera_ids = ["down", "gimbal"] if options.get("inspection") else ["down"]
+            self.binding["camera_ids"] = ["down", "gimbal"] if self.options.get("inspection") else ["down"]
 
     def _context(self, source, t):
         """Observer metadata identifies the displayed source without opening a command path."""
         playing = source == "replay" and self.transport.timer.isActive()
         paused = source == "edit" or (source == "sitl" and self.live_pause) or (source == "replay" and not playing)
         speed = float(self.transport.speed.currentText()[:-1]) if playing else float(not paused)
-        scene = self.panel.scene
-        metadata = {"session_id": self.session, "source": source, "paused": paused,
-                    "playback_speed": speed, "camera_ids": self.camera_ids}
-        if layout := scene["world"].get("layout"):
-            metadata.update(layout_hash=scene["layout_hash"], layout_id=layout["layout_id"],
-                            layout_revision=layout["revision"])
-        if rig := self.options.get("camera_rig"):
-            metadata["rig_hash"] = rig["rig_hash"]
         record = self.panel.map.record
-        joints = record.streams.get("rig", ()) if record else self.live_rig
+        # The workbench may attach before SITL publishes its capture session.
+        pipeline = record.manifest.get("rig_pipeline", {}) if record else {}
+        session = pipeline.get("session_id")
+        if session and session != self.binding.get("session_id"):
+            if "session_id" in self.binding:
+                raise ValueError("观察期间采集会话已改变，请重新打开记录")
+            from ..replay import check_recording
+
+            self.identity = check_recording(record.path, record.manifest)
+            self._prepare()
+        metadata = {**self.binding, "session_id": self.binding.get("session_id", self.session),
+                    "source": source, "paused": paused, "playback_speed": speed}
+        joints = self.live_rig
         i = bisect_right(joints, t, key=itemgetter("t")) - 1
         if i >= 0 and joints[i].get("gimbals"):
             metadata["gimbals"] = joints[i]["gimbals"]
             if "source_s" in joints[i]:
                 metadata["gimbal_source_s"] = joints[i]["source_s"]
-            elif record:
-                truth = record.at("truth", joints[i]["t"], max_age=0)
-                if truth and truth.get("seq") == joints[i].get("frame") and "source_s" in truth:
-                    metadata["gimbal_source_s"] = truth["source_s"]
         return metadata
 
     def _joints(self, rows, index, pose):
@@ -132,6 +167,7 @@ class UnrealPreview(QTcpServer):
         return rig.gimbals
 
     def _toggle(self, enabled):
+        """Only the local observer owns a UE child. The HZ target serves the state tunnel alone."""
         if not enabled:
             self.close()
             if self.peer:
@@ -139,7 +175,8 @@ class UnrealPreview(QTcpServer):
                 self.peer.disconnectFromHost()
                 self.peer.deleteLater()
             self.peer = self.motion = self.pending = self.last = None
-            self.button.setText("UE")
+            self.preview_rig = self.preview_rows = None
+            self.button.setText("UE 重绘")
             if self.running:
                 self.button.setEnabled(False)
                 self.grace.start()
@@ -147,28 +184,36 @@ class UnrealPreview(QTcpServer):
         try:
             world = self.panel.scene["world"]
             self.site = world["crop"]["site"]
-            binary = os.getenv("VISUAL_SIM_UE")
-            port = int(os.getenv("VISUAL_SIM_UE_PORT", "0"))
+            target = self.target.currentData()
+            if target == "local" and not (os.getenv("VISUAL_SIM_UE") and os.getenv("VISUAL_SIM_UE_DATA")):
+                raise ValueError("本机观察需配置 VISUAL_SIM_UE 和 VISUAL_SIM_UE_DATA，可单独选择 HZ 观察")
+            # The local process never competes with a surviving HZ tunnel for the same socket.
+            port = PORT if target == "hz" else 0
+            if target == "external":
+                port = int(os.environ["VISUAL_SIM_UE_PORT"])
             if not 0 <= port <= 65535 or port == 18786:
                 raise ValueError("请指定 UE 可执行文件或有效回环端口")
             self.asset = checked_asset(world, "hall")
+            self._prepare()
             if not self.listen(QHostAddress.SpecialAddress.LocalHost, port):
                 raise OSError(self.errorString())
             self.button.setText(f"UE 等待 {self.serverPort()}")
-            if binary:
+            if target == "local":
+                binary = os.environ["VISUAL_SIM_UE"]
                 data = Path(os.environ["VISUAL_SIM_UE_DATA"]).expanduser().resolve()
                 if not data.is_dir():
                     raise ValueError(f"UE 资产目录不存在  {data}")
                 args = [*LOCAL_VIEWER_FLAGS, f"-StatePort={self.serverPort()}", f"-Farm={self.site}",
                         f"-FarmData={data}"]
-                if observer_data(data, self.site, self.panel.scene.get("layout_hash")):
+                if observer_data(data, self.site, self.panel.scene.get("layout_hash"), world=world,
+                                 recorded=self.identity or None):
                     args.extend(["-Detail", "-FarmProfile=Live"])
                 elif self.panel.scene.get("layout_hash"):
                     # Full halls otherwise render every rack light on every observation.
                     # Use the native 04 lighting grid without changing camera resolution.
                     args.extend(["-Mega", "-LightDownsample=1"])
                 self.process.start(str(Path(binary).expanduser().resolve()), args)
-        except (KeyError, OSError, ValueError, TypeError, RuntimeError) as exc:
+        except (ImportError, KeyError, OSError, ValueError, TypeError, RuntimeError) as exc:
             self.stop(f"无法启动 UE 观察  {exc}")
 
     def stop(self, reason=""):
@@ -220,8 +265,12 @@ class UnrealPreview(QTcpServer):
         """Only coalesce complete display snapshots. Never truncate an in-flight TCP packet."""
         if self.peer and self.pending and not self.peer.bytesToWrite():
             packet, self.pending = self.pending, None
-            if self.peer.write(packet) != len(packet):
-                self.stop("UE 状态发送失败，其他视图仍可使用。")
+            peer = self.peer
+            if peer.write(packet) != len(packet):
+                # A truncated TCP state cannot be repaired by the next frame.
+                peer.abort()
+                if self.peer is peer:
+                    self._lost()
 
     def present(self):
         """Reuse the 3D solver when active. In 2D, seek through the same source samples."""
@@ -234,11 +283,12 @@ class UnrealPreview(QTcpServer):
             if self.motion is None:
                 world = panel.scene["world"]
                 self.motion = Motion(world, Rig(self.asset, world.get("origin", [0, 0, 0])))
+            record = panel.map.record
             if panel.demo.isChecked():
                 rows = panel.samples
                 source = "demo"
                 self.motion.seek(rows, panel.clock)
-            elif (record := panel.map.record) is not None:
+            elif record is not None:
                 rows = record.streams.get("drive") or record.streams.get(record.pose_stream, [])
                 source = "sitl" if self.transport.is_live and self.transport.freeze.isChecked() else "replay"
                 self.motion.seek(rows, panel.map.t)
@@ -259,13 +309,18 @@ class UnrealPreview(QTcpServer):
                     return
                 row = rows[index]
             context = self._context(source, row["t"])
+            if record is not None:
+                row = observed_pose(record, row, panel.map.t, context)
             if source in ("edit", "demo") and self.preview_rig:
                 context["gimbals"] = self._joints(rows, index, row["pose"])
                 context["gimbal_source_s"] = row.get("source_s", row["t"])
             key = (source, id(rows), index, row["t"], tuple(row["pose"]), context)
             if key != self.last:
+                if not self.last or source != self.last[0]:
+                    kind = {"edit": "编辑", "demo": "演示", "sitl": "实时", "replay": "回放"}[source]
+                    self.button.setText(f"UE {kind}重绘")
                 self.pending = state_packet(self.site, index, row, self.motion, observer=context)
                 self.last = key
                 self._flush()
-        except (KeyError, OSError, RuntimeError, ValueError, TypeError) as exc:
+        except (ImportError, KeyError, OSError, RuntimeError, ValueError, TypeError) as exc:
             self.stop(f"UE 状态不可用  {exc}")

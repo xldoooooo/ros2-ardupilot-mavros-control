@@ -17,6 +17,7 @@ from ..inspection_media.handoff import jpeg_receipt, transient_jpeg
 from ..inspection_media.rig_video import frame_path
 from ..metrics import MAX_ALIGNMENT_S
 from ..recording import iter_streams, sha256
+from ..replay import exposure_time_matches
 from ..report import _lines, _link, _sparse
 
 
@@ -69,7 +70,7 @@ def timeline(path, legacy, positions):
             periods.append((t, row["dt_s"] * 1000))
         elif stream == "truth":
             # Keep the exact vehicle position only for requested FDM samples.
-            key = (t, row.get("seq"))
+            key = (t, row.get("seq"), row.get("source_s"), row.get("stamp_ns"))
             if key in positions:
                 positions[key] = [round(v, 6) for v in row["pose"][:3]]
             # A 20 Hz map preview avoids retaining hundreds of thousands of poses.
@@ -221,9 +222,22 @@ class Exposure:
     retained_event: bool = False
     checkpoint_bytes: int | None = None
     source_s: float | None = None
+    source_ns: int | None = None
+    sample_ns: int | None = None
     segments: list | None = None
     archive: str | None = None
     restore_path: str | None = None
+
+    def source(self):
+        """Identify one recorded FDM sample across all lenses, independent of delivery order."""
+        return self.t, self.frame, self.source_s, self.sample_ns
+
+    def matches(self, row):
+        """Both event JPEGs and video samples must identify the same recorded exposure."""
+        return (not self.error and self.seq == row.get("seq") and self.session == row.get("session_id")
+                and self.ns == row.get("exposure_ns") and self.digest == row.get("sha256")
+                and self.source() == tuple(row.get(k) for k in ("t", "frame", "source_s", "sample_ns"))
+                and self.source_ns == row.get("source_ns") and exposure_time_matches(row, None))
 
     def preview(self, t):
         """Publish the identity and relative path of this image, never its pixel data."""
@@ -244,7 +258,7 @@ class Exposure:
         return row
 
 
-def _candidates(root, output, specs, digest, session_id, retention, issues, archived):
+def _candidates(root, output, specs, digest, session_id, retention, issues, archived, origin):
     """Resolve exposure identities, local paths and archive registrations in log order."""
     clock = ExposureClock(specs)
     required = ("camera_id", "session_id", "exposure_ns", "seq", "t", "status", "frame")
@@ -257,9 +271,11 @@ def _candidates(root, output, specs, digest, session_id, retention, issues, arch
         seq = row["seq"]
         mode = row.get("retention", "full")
         clipped = mode != "full"
+        if not session_id and spec and row.get("rig_hash") == digest:
+            session_id = session  # A legacy capture must still have one consistent acquisition clock.
         if not spec or row.get("rig_hash") != digest or not session or (session_id and session_id != session):
             error = "相机、会话或装配摘要不符"
-        elif type(seq) is not int or seq < 0 or clock.time_ns(key, seq) != ns:
+        elif type(seq) is not int or seq < 0 or clock.time_ns(key, seq) != ns or not exposure_time_matches(row, origin):
             error = "曝光序号与时钟不符"
         elif row["status"] != "ok":
             error = row.get("reason") or "未交付"
@@ -314,6 +330,8 @@ def _candidates(root, output, specs, digest, session_id, retention, issues, arch
         if external:
             cap.archive, cap.restore_path = external.archive, external.path
         cap.source_s = row.get("source_s")
+        cap.source_ns = row.get("source_ns")
+        cap.sample_ns = row.get("sample_ns")
         if row.get("sample_delta_ns") is not None:
             cap.sample_delta_ms = row["sample_delta_ns"] / 1e6
         if row.get("saved_ns") is not None and row.get("sample_ns") is not None:
@@ -321,11 +339,11 @@ def _candidates(root, output, specs, digest, session_id, retention, issues, arch
         yield key, cap, file, spec
 
 
-def exposures(root, output, specs, digest, session_id, verify, retention, issues, archived=None):
+def exposures(root, output, specs, digest, session_id, verify, retention, issues, archived=None, *, origin=None):
     """Validate identities before joining channels; ambiguity cannot pick a winning file."""
     cameras = {key: [] for key in specs}
     sessions = {}
-    rows = _candidates(root, output, specs, digest, session_id, retention, issues, archived)
+    rows = _candidates(root, output, specs, digest, session_id, retention, issues, archived, origin)
     for key, cap in checked_frames(rows, verify):
         stamps, serials = sessions.setdefault((cap.session, key), ({}, {}))
         for index, identity in ((stamps, cap.ns), (serials, cap.seq)):
@@ -383,7 +401,7 @@ def group_exposures(cameras, legacy):
         result = []
         for (_, ns), group in joined.items():
             t = min(r.t for r in group.values())
-            if len({(r.frame, r.t, r.source_s) for r in group.values() if not r.error}) > 1:
+            if len({r.source() for r in group.values() if not r.error}) > 1:
                 for row in group.values():
                     row.error, row.path = "同刻源帧不一致", None
             result.append((t, ns, group))

@@ -21,6 +21,7 @@ from PySide6.QtWidgets import QFrame, QVBoxLayout
 from ..camera_rig import ExposureClock, cameras
 from ..field import FlightReplay
 from ..recording import sha256
+from ..replay import exposure_time_matches, same_exposure
 from .image_view import CameraView
 from .ui import button, combo, details, label, panel, row
 
@@ -76,8 +77,7 @@ class ExposureMovie:
             with self.frames.open("rb") as stream:
                 stream.seek(self.offsets[frame["seq"]])
                 sample = json.loads(stream.readline())
-            identity = ("camera_id", "seq", "exposure_ns", "sha256", "session_id", "rig_hash")
-            if any(sample[k] != frame[k] for k in identity):
+            if not same_exposure(sample, frame):
                 raise ValueError("录像索引与原曝光身份不符")
             pts = sample["pts_ms"]
             if pts not in self.pts or pts != round((sample["exposure_ns"] - self.first_ns) / 1e6):
@@ -96,6 +96,7 @@ class ExposureIndex:
     """Store cursor keys and byte offsets only. Rows can arrive out of time order."""
 
     def __init__(self, record):
+        self.record = record
         self.root = record.path.resolve()
         options = record.manifest["experiment"]
         self.rig_hash = options["camera_rig"]["rig_hash"]
@@ -153,19 +154,30 @@ class ExposureIndex:
             raise ValueError(problem)
 
     def validate(self, name, frame):
+        """Verify the JPEG's acquisition clock before using any pixel or PTS."""
         from ..inspection_media.handoff import transient_jpeg
         from ..inspection_media.rig_video import frame_path
 
+        manifest = self.record.manifest
+        session = manifest.get("rig_pipeline", {}).get("session_id", self.session)
+        origin = manifest.get("rig_capture", {}).get("origin_source_ns")
         camera = self.cameras[name]
         mode = frame.get("retention", "full")
         if (frame["camera_id"] != name or frame["rig_hash"] != self.rig_hash
                 or (mode != "full" and (mode != self.retention or not transient_jpeg(mode, camera)))
-                or frame["session_id"] != self.session
+                or not session or frame["session_id"] != session
                 or frame["exposure_ns"] != self.clock.time_ns(name, frame["seq"])
+                or not exposure_time_matches(frame, origin)
                 or (frame["width"], frame["height"]) != (camera["width"], camera["height"])
                 or frame["path"] != frame_path(camera, frame["seq"])
                 or not isinstance(frame["sha256"], str) or len(frame["sha256"]) != 64):
             raise ValueError(f"{name} 原片与装配、曝光或通道不符")
+        if origin is not None:
+            truth = self.record.at("truth", frame["t"], max_age=0)
+            # Navigation uses a delivery frame number in addition to the original FDM index.
+            if (not truth or truth["seq"] != frame.get("source_frame", frame["frame"])
+                    or truth["source_s"] != frame["source_s"] or truth["stamp_ns"] != frame["sample_ns"]):
+                raise ValueError(f"{name} 原片与时间线源帧或时刻不符")
         return self.path(frame["path"])
 
     def movie_at(self, name, t):
@@ -191,8 +203,7 @@ class ExposureIndex:
             image = event["images"].get(name)
             if not image:
                 return None
-            if any(image[k] != frame[k] for k in ("camera_id", "seq", "frame", "exposure_ns", "sample_ns",
-                                                 "t", "rig_hash", "session_id", "path", "sha256")):
+            if not same_exposure(image, frame):
                 raise ValueError(f"{name} 抓拍与曝光索引不符")
             original = self.path(image["original_path"], folder)
         return original, frame
@@ -215,7 +226,8 @@ class ExposureIndex:
                 if (not eid or eid in self.events or item["command_id"] != inspection["command_id"]
                         or item["rig_hash"] != self.rig_hash or item.get("plan_hash") != self.plan_hash):
                     raise ValueError(f"抓拍事件重复或来源错误  {eid}")
-                stamps = {(f["exposure_ns"], f["sample_ns"], f["t"]) for f in item["images"].values()}
+                stamps = {(f["exposure_ns"], f["sample_ns"], f["t"], f["frame"], f.get("source_s"),
+                           f["session_id"]) for f in item["images"].values()}
                 if len(stamps) != 1 or next(iter(stamps))[0] != item["exposure_ns"]:
                     raise ValueError(f"抓拍来自不同时刻  {eid}")
                 self.events[eid] = (root, item)
@@ -233,7 +245,7 @@ class RigPanel(QFrame):
         self.setObjectName("panel")
         self.photos = combo([], tip="选择抓拍事件，同步跳转到该次曝光。拖动主时间轴后继续跟随原片。")
         self.photos.activated.connect(self._select_photo)
-        self.source = combo(["原片", "录像"], tip="录像按每台相机独立的 PTS 精确解码，抓拍事件始终读取原片。")
+        self.source = combo(["科研原片", "录像"], tip="录像按每台相机独立的 PTS 精确解码，抓拍事件始终读取原片。")
         self.source.activated.connect(lambda: self.display(self.transport.t))
         self.preview = button("实时预览", checkable=True, tip="仅订阅当前两路画面，不影响下视算法与计划录像")
         self.preview.clicked.connect(self._toggle_live)
@@ -306,7 +318,7 @@ class RigPanel(QFrame):
             select.setCurrentIndex(i)
             select.activated.connect(lambda _index, item=select: self._switch(item))
             view = CameraView(selector=select)
-            view.setMinimumSize(150, 90)
+            view.setMinimumSize(150, 72)
             view.warning.connect(self.warning)
             view.info.clicked.connect(lambda _checked=False, item=select: self._inspect(item.currentText()))
             box.addLayout(view.toolbar)

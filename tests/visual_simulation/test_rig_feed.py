@@ -20,8 +20,10 @@ import pytest
 from visual_simulation.__main__ import _expand, _resolve
 from visual_simulation.camera import Renderer, load_camera, scene_camera
 from visual_simulation.camera_rig import editable_rig, load_rig
+from visual_simulation.capacity import capture_line, capture_summary
 from visual_simulation.experiment import load_experiment, navigation_lenses
 from visual_simulation.recording import Recorder, Recording, write_json
+from visual_simulation.replay import check_recording
 from visual_simulation.scene import load_scene
 from visual_simulation.sitl.feed import Feed
 from visual_simulation.sitl.odometry import MAX_PENDING, MEASUREMENT, RECEIPT, Publisher
@@ -238,7 +240,12 @@ def test_one_physics_snapshot_and_one_jpeg_per_source_tick(monkeypatch, tmp_path
     rows = [json.loads(line) for line in (tmp_path / "exposures.jsonl").read_text().splitlines()]
     assert len({row["path"] for row in rows}) == 11
     assert len({row["sha256"] for row in rows if row["frame"] == 0}) == 3
-    frames = Recording(tmp_path).streams["frames"]
+    recording = Recording(tmp_path)
+    identity = check_recording(tmp_path, recording.manifest)
+    assert identity["run_id"] == recording.streams["capture"][0]["run_id"]
+    assert {r["session_id"] for r in rows} == {identity["session_id"]} != {identity["run_id"]}
+    assert not identity["warnings"]
+    frames = recording.streams["frames"]
     assert [x["frame"] for x in frames] == [1, 2, 3, 4, 5]
     assert [x["seq"] for x in frames] == [0, 1, 2, 3, 4]
     raw = messages["/correction_service/image_raw/compressed"]
@@ -250,6 +257,9 @@ def test_one_physics_snapshot_and_one_jpeg_per_source_tick(monkeypatch, tmp_path
     assert list(infos[0].d) == [0.] * 5
     assert infos[0].width == 160 and infos[0].height == 96
     assert list(infos[0].k) == np.ravel(feed.rec.manifest["calibration"]["K"]).tolist()
+    recording.manifest["rig_pipeline"]["session_id"] = "different"
+    with pytest.raises(ValueError, match="采集会话"):
+        check_recording(tmp_path, recording.manifest)
 
 
 def test_gate_and_drops_do_not_backfill(monkeypatch, tmp_path):
@@ -274,6 +284,19 @@ def test_gate_and_drops_do_not_backfill(monkeypatch, tmp_path):
     assert stats["gimbal_left"]["unsubscribed"] == 1
     assert stats["gimbal_left"]["drops"] == {"model": 2, "source_gap": 1}
     assert stats["down"]["delivered"] == 2
+    left = stats["gimbal_left"]
+    assert f"gimbal_left {left['peak']}/{left['archive_peak']}/3" in capture_summary(Recording(tmp_path))
+
+
+def test_live_missing_count_updates_during_a_complete_outage(monkeypatch, tmp_path):
+    backend = _Egl()
+    cfg = _config(_rig(), sensors="down", inspection=False)
+    with _feed(monkeypatch, tmp_path, cfg, backend) as (feed, _, _):
+        for slot in (0, 2, 60):
+            _sample(feed, slot, stopped=True)
+    rows = Recording(tmp_path).streams["capture_status"]
+    assert not backend.calls and [row["source_s"] for row in rows] == [0, 1]
+    assert rows[-1]["cameras"]["down"] == {"inflight": 0, "archive": 0, "missing": 31}
 
 
 def test_repeat_mode_hands_side_jpegs_to_media_without_saving_twice(monkeypatch, tmp_path):
@@ -619,12 +642,18 @@ def test_slow_jpeg_commit_does_not_stop_navigation_or_other_cameras(monkeypatch,
                 sent.get(timeout=3)
             assert ("down", 0) not in media.received
             assert ("gimbal_left", 0) in media.received
+            status = feed.rig.latest_status
+            assert status["cameras"]["down"]["archive"] > 0
+            assert status["cameras"]["down"]["missing"] == 0
         finally:
             release.set()
         feed.rig.drain_media()
         assert not feed.error and not media.dropped and len(media.received) == count * 3
         assert [seq for name, seq in media.received if name == "down"] == list(range(count))
-    assert len(Recording(tmp_path).streams["frames"]) == count
+    streams = Recording(tmp_path).streams
+    assert len(streams["frames"]) == count
+    assert streams["capture_status"][-1] == status
+    assert capture_summary(SimpleNamespace(manifest={}, streams=streams)) == capture_line(status)
 
 
 def test_index_failure_cannot_settle_twice_or_report_success(monkeypatch, tmp_path):

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import time
 from math import radians
 
@@ -93,14 +92,15 @@ class WorldPanel(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         toolbar = row(self.mode, self.optic, self.cutaway, self.annotations, self.envelope, self.wind, self.demo, self.hint)
         self.unreal = None
-        if os.getenv("VISUAL_SIM_UE") or os.getenv("VISUAL_SIM_UE_PORT"):
-            try:
-                from .unreal import UnrealPreview
+        try:
+            from .unreal import UnrealPreview
 
-                self.unreal = UnrealPreview(self)
-                toolbar.addWidget(self.unreal.button)
-            except ImportError as exc:
-                QTimer.singleShot(0, lambda reason=str(exc): self.warning.emit(f"UE 观察不可用  {reason}"))
+            # The external observer requires no local UE installation. No listener until opt-in.
+            self.unreal = UnrealPreview(self)
+            toolbar.addWidget(self.unreal.target)
+            toolbar.addWidget(self.unreal.button)
+        except ImportError as exc:
+            QTimer.singleShot(0, lambda reason=str(exc): self.warning.emit(f"UE 观察不可用  {reason}"))
         self.map_controls = QWidget()
         self.map_controls.setLayout(self.map.toolbar)
         self.map.toolbar.setContentsMargins(0, 0, 0, 0)

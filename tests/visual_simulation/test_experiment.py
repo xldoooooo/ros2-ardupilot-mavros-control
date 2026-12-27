@@ -9,8 +9,13 @@ import yaml
 
 from visual_simulation.__main__ import run_experiment
 from visual_simulation.camera import load_camera
+from visual_simulation.camera_rig import editable_rig, load_rig, save_rig
 from visual_simulation.example import replay
-from visual_simulation.experiment import load_experiment
+from visual_simulation.experiment import (
+    inspection04_imaging,
+    load_experiment,
+    rig_differences,
+)
 from visual_simulation.frames import inputs, read_results
 from visual_simulation.recording import Recording
 from visual_simulation.scene import load_scene
@@ -38,6 +43,35 @@ from visual_simulation.sensors import Exposures, Odin
 def test_invalid_experiment(value):
     with pytest.raises(ValueError):
         load_experiment(value)
+
+
+def test_backend_change_matches_standard_mission_and_manual_imaging():
+    egl = load_experiment("inspection04")
+    ue = load_experiment("inspection04-ue")
+    assert load_experiment("inspection04", backend="ue") == load_experiment(egl, backend="ue") == ue
+    assert load_experiment("inspection04-ue", backend="egl") == load_experiment(ue, backend="egl") == egl
+    for backend, preset in (("egl", egl), ("ue", ue)):
+        manual = load_experiment(inspection04_imaging(backend))
+        assert not manual["inspection"] and not rig_differences(preset)
+        assert manual["video"] == preset["video"] and manual["camera_rig"] == preset["camera_rig"]
+
+
+def test_comparison_and_frozen_mount_are_explicit_and_not_replaced(tmp_path):
+    comparison = load_experiment("inspection04", backend="ue", camera_rig="04")
+    assert comparison["camera_rig"] == load_rig("04")
+    assert "8333.333 µs，标准 2564.884 µs" in " ".join(rig_differences(comparison))
+    assert load_experiment(comparison, backend="ue") == comparison
+    draft = editable_rig("04-ue")
+    draft["mounts"][0]["T_parent_mount"][0][3] += .002
+    edited = save_rig(draft, tmp_path / "rig.json")
+    previous = load_experiment("inspection04-ue", camera_rig=tmp_path / "rig.json")
+    switched = load_experiment(previous, backend="egl")
+    assert previous["camera_rig"] == switched["camera_rig"] == edited
+    assert "ue_mega" not in switched["video"]
+    assert "2564.884 µs，标准 8333.333 µs" in " ".join(rig_differences(switched))
+    previous["camera_rig"]["instances"][0]["exposure_us"] = 4000
+    with pytest.raises(ValueError, match="resolved|rig_hash"):
+        load_experiment(previous, backend="egl")
 
 
 def test_odin_turn_distance_time_jump_wave_and_outage():

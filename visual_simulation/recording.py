@@ -18,6 +18,7 @@ from bisect import bisect_right, insort_right
 from collections import defaultdict
 from operator import itemgetter
 from pathlib import Path
+from uuid import uuid4
 
 import yaml
 
@@ -26,11 +27,30 @@ SCHEMA = 1  # Breaking changes require a new version.
 TIME = itemgetter("t")
 # Include the line in the write syscall, even when a filesystem journal stalls.
 LINE_CAPACITY = 8 * 1024 * 1024
+# New L1 volumes carry the flight, frozen plan and physical binding in every observer state.
+FLIGHT_FIELDS = ("run_id", "plan_hash", "binding_hash", "mesh_version", "hall_hash")
 
 
 def sha256(path):
     with open(path, "rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def capture_identity(manifest, pipeline):
+    """Bind the flight and its independent acquisition clock once, before the first FDM tick."""
+    scene = manifest["scene"]
+    world = scene.get("world", {})
+    identity = {"run_id": manifest["run_id"], "session_id": pipeline["session_id"],
+                "rig_hash": manifest["rig_hash"], "backend": manifest["experiment"]["video"]["backend"]}
+    if "layout" in world:
+        from .ue.bridge import world_geometry
+
+        identity.update(world_geometry(world), layout_hash=scene["layout_hash"],
+                        binding_hash=world["crop"]["binding_hash"], plan_hash=scene["inspection_plan"]["plan_hash"],
+                        hall_sha256=manifest["assets"][world["asset"]])
+    if "native_sha256" in pipeline:
+        identity["native_sha256"] = pipeline["native_sha256"]
+    return identity
 
 
 def write_json(path, data):
@@ -334,6 +354,8 @@ class Recorder:
         self.manifest["started_ns"] = self.started_ns
         if rig:
             self.manifest.update(rig_hash=rig["rig_hash"], camera_rig="camera_rig.json")
+            if mode == "sitl":
+                self.manifest["run_id"] = str(uuid4())
         if flight:
             self.manifest["flight"] = flight
         self.update()

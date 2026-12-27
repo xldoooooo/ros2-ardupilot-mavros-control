@@ -1,4 +1,6 @@
-# 巡检飞行仿真与下视闭环评测
+# 综合仿真与下视闭环评测
+
+运行 `.venv/bin/python -m visual_simulation workbench` 打开[综合仿真工作台](workbench/README.md#四种模式)。默认选中快速仿真，可按任务切换到高保真仿真、场景探索或后台实验。选择模式后先预检，再显式启动。
 
 **[十点巡检与无界面批处理](integration.md)** 支持隔离 V5 手动飞行、只读三维工作台、本机 02/03 自动巡检、共享下视、原生避障、故障注入及中断续跑。直接运行 `.venv/bin/python -m visual_simulation station` 进入 V5 待命。首次飞行先按下文构建。
 

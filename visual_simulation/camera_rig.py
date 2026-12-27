@@ -232,7 +232,8 @@ def main():
         if args.save:
             save_rig(rig, args.save)
         summary = {"rig_id": rig["rig_id"], "rig_hash": rig["rig_hash"],
-                   "cameras": {k: [v["width"], v["height"], v["fps"]] for k, v in selected.items()}}
+                   "cameras": {k: [v["width"], v["height"], v["fps"]] for k, v in selected.items()},
+                   "exposure_us": {k: v["exposure_us"] for k, v in selected.items()}}
         if args.examples:
             from .cameras.examples import generate_examples
 

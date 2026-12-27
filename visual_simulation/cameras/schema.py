@@ -273,6 +273,27 @@ def _hash(rig):
     return hashlib.sha256(packed.encode()).hexdigest()
 
 
+def _from_04(delta):
+    """Expand the two built-in 04 variants before validation. No file indirection in snapshots."""
+    rig = json.loads((CAMERAS / "04/camera_rig.json").read_text(encoding="utf-8-sig"))
+    if not isinstance(rig, dict) or "schema_version" not in rig:
+        raise ValueError("04 需要完整的相机装配")
+    if "resolved" in rig or "rig_hash" in rig:
+        rig = editable_rig(rig)
+    if set(delta) == {"base", "down_exposure_us"}:
+        down = _index(rig["instances"], "camera_id").get("down")
+        if not down or down.get("role") != "navigation":
+            raise ValueError("04-ue 需要 04 的 down 下视导航相机")
+        down["exposure_us"] = delta["down_exposure_us"]
+    elif set(delta) == {"base", "rig_id", "mounts", "instances"}:
+        rig["rig_id"] = delta["rig_id"]
+        rig["mounts"].extend(delta["mounts"])
+        rig["instances"].extend(delta["instances"])
+    else:
+        raise ValueError("04 派生预设只能调整下视曝光或追加固定相机")
+    return rig
+
+
 def load_rig(source="04"):
     """Load a preset, JSON file or detached dict. Recheck both hashes and frozen outputs."""
     if isinstance(source, dict):
@@ -282,6 +303,8 @@ def load_rig(source="04"):
         if not path.is_file() and path.name == str(path) and not path.suffix:
             path = CAMERAS / path.name / "camera_rig.json"
         rig = json.loads(path.read_text(encoding="utf-8-sig"))
+    if isinstance(rig, dict) and "schema_version" not in rig and rig.get("base") == "04":
+        rig = _from_04(rig)
     if not isinstance(rig, dict) or type(rig.get("schema_version")) is bool or rig.get("schema_version") != 1:
         raise ValueError("camera_rig 需要 schema_version=1")
     if "sensor" in rig or "sensors" in rig or rig.get("protocol_version", 2) != 2:

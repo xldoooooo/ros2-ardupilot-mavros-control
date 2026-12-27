@@ -16,9 +16,25 @@ bash tests/run.sh --tests tests/visual_simulation/test_camera_rig.py
 | --- | --- |
 | [01](01/camera_rig.json)、[03](03/camera_rig.json) | `down` 与 `gimbal`。保留原单云台 +Y 光心 (0, 0.081, 0.016) m。03 展示部件 `gimbal` 实际在 −Y，旧科研通道单独挂 `legacy_left` |
 | [04](04/camera_rig.json) | `down`、`gimbal_left`、`gimbal_right`，默认各 30 Hz。左侧挂 `gimbal2`，右侧挂 `gimbal`。两侧各有独立关节和标定 |
-| [04-ue](04-ue/camera_rig.json) | 与 04 同装配。仅将下视曝光从 8333.333 缩短至 2564.884 µs，用于两厂 UE 原生架灯下的黑线巡检。侧视和算法标定保持原值 |
-| [04-fixed](04-fixed/camera_rig.json) | 另在世界坐标 (−1.5, 0, 1.4) m 加一台选配 `gate`，水平向东，随飞行器运动时保持原位 |
+| [04-ue](04-ue/camera_rig.json) | 从 04 派生。仅将下视曝光从 8333.333 缩短至 2564.884 µs，用于两厂 UE 原生架灯下的黑线巡检。侧视和算法标定保持原值 |
+| [04-fixed](04-fixed/camera_rig.json) | 从 04 派生。在世界坐标 (−1.5, 0, 1.4) m 加一台选配 `gate`，水平向东，随飞行器运动时保持原位 |
 | `$out/04-mixed` | 将 04 下视频率设为 60 Hz，两侧各 30 Hz。通过修改单个实例生成 |
+
+## 选择后端和更新 04
+
+在 [inspection04](../experiments/inspection04.yaml) 维护巡检策略、校准和相机选择。[inspection04-ue](../experiments/inspection04-ue.yaml) 复用同一任务，指定 UE 装配与光照网格。标准巡检用 `--experiment inspection04 --backend egl` 或 `--experiment inspection04 --backend ue`，无需再填 `--camera-rig`。在 Qt 实验设置选择「04」后切换 EGL 和 UE，也会同时调整下视曝光和光照网格。V5 手动会话只取装配和成像选项。
+
+要对照原曝光，可用 `--experiment inspection04-ue --camera-rig 04`，保留 UE 的 2 档网格。命令行明确传入的装配、导入和编辑过的自定义参数优先，切换后端时请核对每路频率、曝光和装配摘要。设置窗口和预检会显示与标准值的差异。历史回放直接核验随航次保存的完整快照。
+
+以左云台支架前移 3 mm 为例，只改 [04 原始装配](04/camera_rig.json) 中 `mount_id=gimbal2` 的 `T_parent_mount` 第一行第四列，将 `0.008` 改为 `0.011`。在新目录运行上方 `--examples`，再导入 `04`、`04-ue` 或 `04-fixed` 子目录中的 `camera_rig.json`。核对三份文件的左光心 X 均为 0.011 m、右光心仍为 0.008 m，重新预检任务。可用下列测试在临时副本上复现，不影响仓库预设。
+
+```bash
+bash tests/run.sh --tests tests/visual_simulation/test_camera_rig.py::test_one_mount_edit_propagates_to_04_variants_but_not_exchange_snapshots
+```
+
+`04-ue` 和 `04-fixed` 目录里的源文件只保存相对 04 的改动。交给 Windows 独立包、UE 编辑器或其他机器时，使用 `--examples` 或 `--save` 导出的完整文件。检查 `rig_hash` 识别相同生效装配，检查文件 SHA-256 识别同一份交换文件。
+
+## 异频对照
 
 UE 异频实验可直接从 `04-ue` 派生，保留下视短曝光并重算 `rig_hash`。在上面的目录中生成一份新文件，预检、成像和回放均用同一份装配。
 

@@ -11,9 +11,12 @@ import hashlib
 import itertools
 import json
 import math
+import re
+import warnings
 from copy import deepcopy
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from tempfile import TemporaryDirectory
+from typing import NamedTuple
 
 import yaml
 
@@ -27,6 +30,70 @@ SPECIES = {"strawberry": (0.287, 5), "lettuce": (0.22, 4), "basil": (0.25, 6), "
 # Existing five-sphere clearance model, including the furthest tip during turns.
 TIP_RADIUS = math.hypot(0.16, 0.16) + 0.14
 MARKERS = ("tags", "configured_tags", "lines", "occluders")
+LAYOUTS = Path(__file__).resolve().with_name("layouts")  # Built-ins and the release allowlist.
+
+
+class LayoutEntry(NamedTuple):
+    """A source template and its optional Windows package names, never a second layout."""
+
+    path: Path | None
+    title: str
+    publish: str | None
+    fields: tuple[str, ...]
+
+
+def layout_catalog():
+    """Read only explicit templates and allowlisted Windows data stems."""
+    def claim(name, seen):
+        # The manifest crosses OS boundaries. Never interpret its names as relative paths.
+        if (not isinstance(name, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", name)
+                or PureWindowsPath(name).is_reserved() or name in seen):
+            raise ValueError(f"布局文件名无效或重复 {name!r}")
+        seen.add(name)
+
+    rows = yaml.safe_load((LAYOUTS / "catalog.yaml").read_text(encoding="utf-8"))
+    if not isinstance(rows, list) or not rows:
+        raise ValueError("布局目录必须是非空数组")
+    entries = []
+    sources, templates, fields = set(), set(), set()
+    for row in rows:
+        if not isinstance(row, dict) or row.keys() - {"source", "title", "publish", "fields"}:
+            raise ValueError(f"布局目录条目无效 {row!r}")
+        source, title = row.get("source"), row.get("title", "")
+        key, names = row.get("publish"), row.get("fields", [])
+        if (not isinstance(names, list) or not isinstance(title, str) or bool(source) != bool(title.strip())
+                or (not key and (not source or names))):
+            raise ValueError(f"布局目录缺少源、标题或发布名 {row!r}")
+        if source is not None:
+            claim(source, sources)
+        if key is not None:
+            claim(key, templates)
+        for name in names:
+            claim(name, fields)
+        path = LAYOUTS / f"{source}.json" if source else None
+        if path and path.resolve() != path:
+            raise ValueError(f"布局源不能重定向 {path}")
+        entries.append(LayoutEntry(path, title, key, tuple(names)))
+    return tuple(entries)
+
+
+def layout_choices():
+    """Offer the same local L1 revisions to Qt and V5, independently of UE availability."""
+    try:
+        entries = layout_catalog()
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        warnings.warn(f"内置巡检布局目录不可用，请直接导入布局。{exc}", stacklevel=2)
+        return ()
+    choices = []
+    for entry in entries:
+        if entry.path is not None:
+            try:
+                revision = load_layout(entry.path)["revision"]
+            except (OSError, TypeError, ValueError) as exc:
+                warnings.warn(f"跳过不可用布局 {entry.title}。{exc}", stacklevel=2)
+                continue
+            choices.append((f"{entry.title} · r{revision}", entry.path))
+    return tuple(choices)
 
 
 def default_layout(farm="fuyang", aisles=5, *, bays=None, species="strawberry"):
@@ -425,13 +492,13 @@ def layout_changes(before, after):
     return messages
 
 
-def layout_scene(layout, *, mesh_version=None):
+def layout_scene(layout, *, mesh_version=None, rig=None):
     """Expand a portable snapshot to the existing simulation and editor scene format."""
     from .factory.multihall import background_from_layout, world_from_layout
     from .inspection_plan import build_plan
 
     layout = load_layout(layout)
-    plan = build_plan(layout)
+    plan = build_plan(layout, rig)
     world = world_from_layout(layout, mesh_version=mesh_version)
     world["targets"] = deepcopy(plan["targets"])
     markers = resolve_markers(layout)

@@ -3,9 +3,14 @@
 import hashlib
 import json
 import os
+import shutil
 
 import pytest
 
+from visual_simulation import layout as l1
+from visual_simulation.camera_rig import editable_rig, load_rig
+from visual_simulation.factory.multihall import world_from_layout
+from visual_simulation.ue.bridge import world_geometry
 from visual_simulation.ue.StrawberrySim.Source import site_data
 
 
@@ -22,12 +27,22 @@ def _sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def _record(folder, volumes=1, *, summary=True):
+def _geometry(folder):
+    geometry = world_geometry(world_from_layout(_read(folder / "layout.json"), mesh_version=3))
+    _write(folder / "scene.json", {**_read(folder / "scene.json"), **geometry})
+    return geometry
+
+
+def _record(folder, volumes=1, *, summary=True, run_id=None):
     scene = _read(folder / "scene.json")
     identity = dict(scene=scene["farm"], layout_id=scene["layout_id"], layout_revision=scene["revision"],
                     layout_hash=scene["layout_hash"], session_id="recorded", rig_hash="c" * 64, source="replay")
+    if run_id:
+        identity.update(_geometry(folder), run_id=run_id, plan_hash="4"*64, binding_hash=scene["binding_hash"])
     report = dict(identity, schema_version=1, state_count=4 * volumes, volumes=[], sha256={},
                   layout_digests={k: scene[k] for k in ("layout_hash", "binding_hash")})
+    if run_id:
+        report["organ_hash"] = scene["organ_hash"]
     for i in range(volumes):
         stem = "replay" if not i else f"replay-{i+1:03d}"
         lines = []
@@ -58,11 +73,20 @@ def data(tmp_path):
     for name in ("geometry.bin", "marks.bin", "slab-fine.png", "slab-relief.png"):
         (root / "site" / name).write_bytes(b"mesh")
     for key in site_data.RIGS:
-        _write(root / "rigs" / key / "camera_rig.json", {"aircraft_id": key[:2]})
-    for key in site_data.LAYOUTS:
-        layout = dict(farm="jiande" if key == "jiande" else "fuyang", layout_id=key, revision=1,
-                      generator_version="farm-layout-v1", presentation={"density": .5})
-        _write(root / "layouts" / f"{key}.json", layout)
+        # Older Win64 packages used editable, complete assemblies without derived fields.
+        _write(root / "rigs" / key / "camera_rig.json", editable_rig(key))
+    for entry in l1.layout_catalog():
+        key = entry.publish
+        if not key:
+            continue
+        if entry.path:
+            layout = l1.load_layout(entry.path)
+        elif key == "tomato":
+            layout = l1.default_layout(aisles=2, bays=3, species="tomato")
+        else:
+            layout = l1.default_layout(aisles=3, bays=3)
+            layout.update(layout_id="external-three", revision=3 if key == "three-occluded" else 2)
+        _write(root / "layouts" / f"{key}.json", dict(layout, presentation={"density": .5}))
     for key in ("fuyang", "jiande", "two", "three-clean", "three-occluded", "three-04"):
         template = "three-clean" if key == "three-04" else key
         layout = _read(root / "layouts" / f"{template}.json")
@@ -71,7 +95,7 @@ def data(tmp_path):
         _write(folder / "layout.json", layout)
         organs = folder / "organs.bin"
         organs.write_bytes(bytes(88))
-        _write(folder / "scene.json", dict(layout, layout_hash="a" * 64, binding_hash="b" * 64,
+        _write(folder / "scene.json", dict(layout, **l1.layout_digests(layout),
                                             organ_count=2, organ_hash=_sha(organs), organ_stride=44))
         if key not in ("fuyang", "jiande"):
             _record(folder, summary=False)
@@ -130,15 +154,86 @@ def _reject(data, tmp_path):
     assert not (out / "data/site").exists()
 
 
+def test_new_catalog_entry_needs_no_copy_in_build_data(data, tmp_path, monkeypatch):
+    """One ordinary L1 source supplies both menus and a separately named packaged template."""
+    root = shutil.copytree(l1.LAYOUTS, tmp_path / "layouts")
+    monkeypatch.setattr(l1, "LAYOUTS", root)
+    plan = l1.default_layout("jiande", aisles=3, bays=4, species="basil")
+    path = root / "basil.json"
+    l1.save_layout(plan, path)
+    with (root / "catalog.yaml").open("a", encoding="utf-8") as out:
+        out.write("\n- {source: basil, title: 罗勒, publish: new-basil}\n")
+    assert ("罗勒 · r1", path) in l1.layout_choices()
+    _write(data / "layouts/unlisted.json", plan)
+    _write(data / "fields/new-basil/scene.json", {"ignore": True})
+    out = tmp_path / "new"
+    site_data.stage(data, out)
+    assert _read(out / "data/layouts/new-basil.json") == plan
+    assert not (out / "data/layouts/unlisted.json").exists()
+    assert not (out / "data/fields/new-basil").exists()
+
+
+def test_coherent_jiande_r1_can_never_occupy_the_04_slot(data, tmp_path):
+    old = l1.load_layout(l1.LAYOUTS / "jiande.json")
+    folder = data / "fields/jiande"
+    _write(data / "layouts/jiande.json", old)
+    _write(folder / "layout.json", old)
+    _write(folder / "scene.json", {**_read(folder / "scene.json"), **old, **l1.layout_digests(old)})
+    _record(folder)
+    _reject(data, tmp_path)
+
+
+def test_stale_assembly_cannot_ship_under_the_same_aircraft_id(data, tmp_path):
+    other = editable_rig("04")
+    other["mounts"][0]["T_parent_mount"][0][3] += .01
+    _write(data / "rigs/04/camera_rig.json", load_rig(other))
+    _reject(data, tmp_path)
+
+
+def test_unexpanded_assembly_delta_is_not_a_portable_template(data, tmp_path):
+    _write(data / "rigs/04-fixed/camera_rig.json", {"base": "04", "down_exposure_us": 2564.884})
+    _reject(data, tmp_path)
+
+
+def test_duplicate_revisions_and_drafts_are_rejected_even_on_unbound_templates(data, tmp_path):
+    candidate = data / "layouts/tomato.json"
+    _write(candidate, _read(data / "layouts/lettuce.json"))
+    _reject(data, tmp_path)
+    _write(candidate, dict(l1.default_layout(aisles=2, bays=3, species="tomato"), draft=True))
+    _reject(data, tmp_path)
+
+
+def test_exported_run_and_plan_are_preserved_across_volumes(data, tmp_path):
+    report = _record(data / "fields/jiande", 2, run_id="round-04")
+    out = tmp_path / "portable"
+    site_data.stage(data, out)
+    manifest = _read(out / "data/site-manifest.json")
+    field = manifest["fields"]["jiande"]
+    assert field["revision"] == 2 and manifest["rigs"]["04"] == load_rig("04")["rig_hash"]
+    for key in ("run_id", "plan_hash", "binding_hash", "organ_hash", "mesh_version", "hall_hash"):
+        assert field[key] == report[key]
+
+
+@pytest.mark.parametrize("key", ["run_id", "plan_hash", "binding_hash", "mesh_version", "hall_hash"])
+def test_rehashed_second_volume_cannot_mix_source_flights(data, tmp_path, key):
+    folder = data / "fields/jiande"
+    report = _record(folder, 2, run_id="round-04")
+    header = folder / "replay-002.jsonl"
+    rows = header.read_text().splitlines()
+    rows[0] = json.dumps({**json.loads(rows[0]), key: 1 if key == "mesh_version" else "0"*64})
+    header.write_text("\n".join(rows) + "\n")
+    report["sha256"][header.name] = _sha(header)
+    _write(folder / "summary.json", report)
+    _reject(data, tmp_path)
+
+
 @pytest.mark.parametrize("changes", [
     {"mesh_version": 2}, {"hall_hash": "e" * 64}, {"mesh_version": True},
     {"mesh_version": 3.0}, {"hall_hash": None},
 ])
 def test_same_layout_does_not_permit_another_hall(data, tmp_path, changes):
     folder = data / "fields/fuyang"
-    scene = dict(_read(folder / "scene.json"), mesh_version=3, hall_hash="d" * 64)
-    _write(folder / "scene.json", scene)
-    report = dict(_record(folder, 2), mesh_version=3, hall_hash=scene["hall_hash"])
+    report = dict(_record(folder, 2), **_geometry(folder))
     report.update(changes)
     _write(folder / "summary.json", report)
     _reject(data, tmp_path)
@@ -147,16 +242,16 @@ def test_same_layout_does_not_permit_another_hall(data, tmp_path, changes):
 def test_matching_hall_and_older_recording_without_hall_fields(data, tmp_path):
     for key in ("fuyang", "jiande"):
         folder = data / "fields" / key
-        scene = dict(_read(folder / "scene.json"), mesh_version=3, hall_hash="d" * 64)
-        _write(folder / "scene.json", scene)
+        geometry = _geometry(folder)
         report = _record(folder, 2)
         if key == "fuyang":
-            report.update(mesh_version=3, hall_hash=scene["hall_hash"])
+            report.update(geometry)
         _write(folder / "summary.json", report)
     package = tmp_path / "portable"
     site_data.stage(data, package)
     fields = _read(package / "data/site-manifest.json")["fields"]
-    assert fields["fuyang"]["mesh_version"] == 3 and fields["fuyang"]["hall_hash"] == "d" * 64
+    assert fields["fuyang"]["mesh_version"] == 3
+    assert fields["fuyang"]["hall_hash"] == _read(data / "fields/fuyang/summary.json")["hall_hash"]
     assert fields["jiande"]["states"] == 8
 
 
@@ -173,7 +268,7 @@ def test_volume_stems_are_not_user_paths(data, tmp_path, stem):
 @pytest.mark.parametrize("field,value", [
     ("schema_version", True), ("schema_version", 2), ("state_count", 7), ("state_count", 8.0),
     ("volumes", []), ("volumes", None), ("scene", "jiande"), ("session_id", "different"),
-    ("layout_hash", "c"*64), ("layout_revision", 2), ("layout_id", "wrong"),
+    ("layout_hash", "c"*64), ("layout_revision", 3), ("layout_id", "wrong"),
     ("layout_digests", {"binding_hash": "d"*64}), ("rig_hash", "d"*64),
     ("source", "other"), ("generator_version", "another"), ("sha256", {}),
 ])

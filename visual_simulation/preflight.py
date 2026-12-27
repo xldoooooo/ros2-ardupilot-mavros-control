@@ -1,0 +1,136 @@
+"""Resolve the same flight inputs for the workbench, CLI, batch and manual station.
+
+This layer never starts a renderer, ROS node or vehicle. The worker rechecks
+the frozen mission and the actual private network before dispatch.
+"""
+
+from pathlib import Path
+
+from .camera import load_camera, scene_camera
+from .experiment import load_experiment, navigation_lenses
+from .scene import load_scene
+
+
+def resolve_inputs(scene, camera, opts):
+    """Resolve the inputs used both for the batch fingerprint and for the actual run."""
+    # A change of mount moves the calibration offset and the nominal framing height.
+    # Manual missions have their own submitted waypoints, independent of this survey.
+    rig = opts["camera_rig"] if opts["inspection"] else None
+    scene = load_scene(scene, rig=rig)
+    if opts["camera_rig"]:
+        physical, assumed = navigation_lenses(opts)
+    else:
+        physical = scene_camera(scene, camera)
+        assumed = load_camera(opts["calibration"] or camera)
+    if any(physical[k] != assumed[k] for k in ("width", "height")):
+        raise ValueError("实际与算法标定分辨率应相同。请为对应图像尺寸设置算法标定。")
+    return scene, physical, assumed
+
+
+def prepare(mode, scene, camera, experiment, seed, *, manual=False):
+    """Build a detached recorder spec. Keep control and output handles out of editable inputs."""
+    if type(seed) is not int or seed < 0 or mode not in ("sample", "sitl", "flight"):
+        raise ValueError("种子应为非负整数，模式需为 sample、flight 或 sitl")
+    opts = load_experiment(experiment)
+    if manual and mode != "sitl":
+        raise ValueError("V5 手动控制只适用于隔离 SITL")
+    source = scene
+    scene, physical, assumed = resolve_inputs(scene, camera, opts)
+    world = scene.get("world", {})
+    backend = opts["video"]["backend"]
+    if backend == "egl" and (mode != "sitl" or world.get("model") != "factory"):
+        raise ValueError("EGL 传感器仅用于携带工厂模型的隔离 SITL")
+    if backend == "ue" and (mode != "sitl" or not world.get("crop")):
+        raise ValueError("UE 传感器仅用于种植工厂的隔离 SITL")
+    if backend == "ue" and world.get("layout") and not opts["camera_rig"]:
+        raise ValueError("UE 多廊成像需选择摄像头装配，例如 04")
+    if mode != "sitl" and any(opts[key] for key in ("inspection", "shared_camera", "native_planner", "disturbances")):
+        raise ValueError("巡检媒体、共享采集、原生规划和事件扰动必须使用隔离 SITL")
+    if opts["native_planner"] and "lidar" not in world:
+        raise ValueError("原生规划需要 world.lidar 扫描配置")
+    if mode == "sitl":
+        from .sitl.mission import layout_preflight
+
+        # An editor may have expanded the nominal plan before a custom rig was
+        # selected. Accept that source, but never silently repair a third plan.
+        if isinstance(source, dict) and "inspection_plan" in source:
+            from .inspection_plan import build_plan
+
+            existing = source["inspection_plan"]
+            if existing != scene.get("inspection_plan") and (
+                not opts["camera_rig"] or not world.get("layout") or existing != build_plan(world["layout"])
+            ):
+                raise ValueError("冻结计划与当前场地不一致，请重新生成任务")
+        layout_preflight(scene, opts)
+    return {"mode": mode, "scene": scene, "camera": physical, "calibration": assumed,
+            "experiment": opts, "seed": seed}
+
+
+def resources(spec):
+    """Collect missing resources for this choice only, including UE's actual native binding."""
+    if spec["mode"] != "sitl":
+        return []
+    from .sitl.isolation import planner_available, runtime_paths
+
+    options = spec["experiment"]
+    backend = options["video"]["backend"]
+    _, paths, missing = runtime_paths(backend)
+    if options["native_planner"] and not planner_available():
+        missing.append("未找到原生规划器和桥，请以 VISUAL_SIM_AVOIDANCE=1 构建隔离副本")
+    world = spec["scene"].get("world", {})
+    if backend == "egl" and not (Path(__file__).parent / "local/egl/_warehouse.so").is_file():
+        missing.append("缺少 EGL 模块，请先执行 bash visual_simulation/egl/build.sh")
+    if backend == "ue" and "VISUAL_SIM_UE_DATA" in paths:
+        from .ue.multicam import check_data, legacy_layout
+
+        site = world["crop"]["site"]
+        try:
+            check_data(site, spec["scene"].get("layout_hash", legacy_layout(site)), world)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            missing.append(f"UE 场地数据不可用 · {exc}")
+    return missing
+
+
+def describe(spec, *, manual=False, output=None, missing=None):
+    """Summarize precisely the selected inputs, without publishing or dispatching them."""
+    from .capacity import storage_summary
+
+    scene, options = spec["scene"], spec["experiment"]
+    layout = scene.get("world", {}).get("layout")
+    site = scene["name"]
+    if layout:
+        site = f"{layout['layout_id']} r{layout['revision']} · {scene['layout_hash'][:12]}"
+    control = "V5 手动" if manual else "自动实验"
+    if spec["mode"] != "sitl":
+        control = "记录生成 · 无飞控"
+    lines = [f"{site} · {options['video']['backend'].upper()} · {control} · 种子 {spec['seed']}"]
+    if layout:
+        plan = scene["inspection_plan"]
+        purpose = "预览计划，实际提交另检" if manual else "计划"
+        lines.append(f"{purpose} {plan['plan_hash'][:12]} · {len(plan['aisles'])} 廊 · "
+                     f"{len(plan['cells'])} 架面层位 · {len(plan['checkpoints'])} 抓拍点")
+    if rig := options["camera_rig"]:
+        from .camera_rig import cameras
+        from .experiment import rig_differences
+
+        lenses = cameras(rig, options["sensors"])
+        lines.append(f"机型 {rig['aircraft_id']} · {rig['rig_id']} · {rig['rig_hash'][:12]}")
+        lines.extend(f"{name} · {c['width']}×{c['height']} · {c['fps']:g} Hz · {c['exposure_us']:.3f} µs"
+                     for name, c in lenses.items())
+        lines.extend(f"对照差异 · {note}" for note in rig_differences(options))
+        retention = {"full": "全部订阅原片", "events": "压力复测 · 下视全部、侧路仅事件原片",
+                     "checkpoints": "压力复测 · 录像区间仅保留检查点原片"}
+        lines.append(retention[options["rig_retention"]] + (" · 巡检录像" if options["inspection"] else " · 无巡检业务"))
+    else:
+        lens = spec["camera"]
+        lines.append(f"下视 {lens['name']} · {lens['width']}×{lens['height']} · {options['video']['fps']:g} Hz"
+                     + (" · 巡检媒体" if options["inspection"] else " · 单路记录"))
+    # These are the sensor profiles, before applying the output rectification grid.
+    different = [key for key in ("K", "D", "T_fcu_camera") if spec["camera"][key] != spec["calibration"][key]]
+    if different:
+        lines.append(f"下视物理与算法标定差异 · {', '.join(different)}")
+    lines.append(storage_summary(spec, output, manual=manual))
+    if missing is None:
+        missing = resources(spec)
+    lines.extend(f"缺项 · {item}" for item in missing)
+    return "\n".join(lines)

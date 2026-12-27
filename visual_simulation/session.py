@@ -23,11 +23,11 @@ from ground_station_core.models import (
 )
 from ground_station_core.process_manager import CleanupReport
 
-from .camera import load_camera, scene_camera
-from .experiment import load_experiment, navigation_lenses
+from .capacity import capture_line
+from .experiment import experiment_fields
+from .preflight import describe, prepare
 from .recording import ROOT, write_json
-from .scene import load_scene
-from .sitl.isolation import DOMAIN, spawn
+from .sitl.isolation import DOMAIN, spawn, worker_result
 from .sitl.station_link import check_profile, route_rows, strategies
 
 
@@ -60,14 +60,13 @@ class Session:
 
     def __init__(self, root, scene="fuyang", experiment="fuyang", seed=42):
         self.root = Path(root).resolve()
-        self.scene = load_scene(scene)
-        self.options = load_experiment(experiment)
         # In V5 this provisions the protocol only. A move always requires the
         # operator's explicit checkbox for this particular waypoint submission.
         if experiment in ("fuyang", "multi"):
-            self.options["tag_search"] = True
-        self.seed = seed
-        self.strategies = strategies(self.options, self.scene)
+            experiment = dict(experiment_fields(experiment), tag_search=True)
+        self.spec = prepare("sitl", scene, "refresh", experiment, seed, manual=True)
+        self.scene, self.options = self.spec["scene"], self.spec["experiment"]
+        self.strategies = strategies(self.options)
         self.path = self.channel = self.worker = self.viewer = None
         self.thread = None
         self.lock = threading.RLock()
@@ -75,13 +74,17 @@ class Session:
         self._results = deque(maxlen=2048)
         self.sequence = self.number = 0
         self.ready = self.busy = self.stopping = False
-        self.error = ""
+        self.error = self.terminal = self.capture = ""
         self.tags = {}
         self.truth = None
         self.elapsed = 0.0
 
     def snapshot(self):
         return self._snapshot
+
+    def summary(self, missing=None):
+        """Present the exact inputs that will be handed to the isolated worker."""
+        return describe(self.spec, manual=True, output=self.root, missing=missing)
 
     def results_after(self, sequence):
         with self.lock:
@@ -94,7 +97,7 @@ class Session:
                 return False
             self.busy = True
             self.stopping = False
-            self.error = ""
+            self.error = self.terminal = self.capture = ""
             self.id = uuid4().hex
             self.path = self.root / self.id
             self.draft = None
@@ -112,23 +115,8 @@ class Session:
         """Receive display data outside the Qt thread, retaining every command outcome."""
         notified = False
         try:
-            status(LogLevel.INFO, f"隔离 SITL · 等待 EKF/传感器/飞前自检 · {self.path}")
-            if self.options["camera_rig"]:
-                physical, assumed = navigation_lenses(self.options)
-            else:
-                lens = load_camera("refresh")
-                physical = scene_camera(self.scene, lens)
-                assumed = load_camera(self.options["calibration"] or lens)
-            spec = {
-                "path": str(self.path),
-                "scene": self.scene,
-                "camera": physical,
-                "calibration": assumed,
-                "mode": "sitl",
-                "experiment": self.options,
-                "seed": self.seed,
-                "station_id": self.id,
-            }
+            status(LogLevel.INFO, f"V5 手动 · 隔离 SITL 预检 · 等待 EKF 和传感器 · {self.path}")
+            spec = dict(self.spec, path=str(self.path), station_id=self.id)
             self.channel, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
             with peer, self.lock:
                 if self.stopping:
@@ -143,14 +131,15 @@ class Session:
                     self._snapshot = snapshot
                     self.truth = frame["truth"]
                     self.elapsed = frame["time"]
+                    self.capture = capture_line(frame.get("capture_status"))
                     for row in frame["results"]:
                         self.sequence += 1
                         self._results.append(CommandResult(**dict(row, sequence=self.sequence)))
-                if not notified and not self.stopping:
-                    self.ready = notified = True
-                    self.busy = False
-                    choices = " / ".join(item.label for item in self.strategies.values())
-                    done(True, f"隔离仿真就绪 · {choices} · 上位机关闭 · {self.path}")
+                    if not notified and not self.stopping:
+                        self.ready = notified = True
+                        self.busy = False
+                        choices = " / ".join(item.label for item in self.strategies.values())
+                        done(True, f"隔离仿真就绪 · {choices} · 上位机关闭 · {self.path}")
         except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
             self.error = f"仿真连接失败 · {exc}"
         finally:
@@ -158,21 +147,29 @@ class Session:
                 self.ready = False
                 if self.channel:
                     self.channel.close()
+                    self.channel = None
             if self.worker:
+                status(LogLevel.INFO, "V5 手动 · 控制通道已关闭，正在结算本轮仿真记录")
                 self.worker.stdin.close()
-                self.worker.wait()
-                # The peer closes before the worker writes the terminal manifest.
-                if not self.stopping and not self.error:
-                    try:
-                        manifest = json.loads((self.path / "manifest.json").read_text())
-                        self.error = manifest.get("error") or "仿真进程意外断开"
-                    except (OSError, ValueError) as exc:
-                        self.error = f"仿真断开，终态记录不可用 · {exc}"
+                code = self.worker.wait()
+                # Only a reaped worker can no longer update this manifest.
+                try:
+                    manifest, code = worker_result(self.path, code)
+                    result = manifest or {}
+                    self.terminal = result.get("status", "")
+                    self.capture = capture_line(result.get("rig_capture"), final=True)
+                    if result.get("station_id", self.id) != self.id:
+                        self.error = "仿真工作进程终态记录与本轮会话不符"
+                    elif not self.stopping or self.terminal not in ("complete", "cancelled") or (
+                        code and not (code == 130 and self.terminal == "cancelled")
+                    ):
+                        self.error = self.error or result.get("error") or f"仿真进程意外断开 · 退出码 {code}"
+                except (OSError, ValueError) as exc:
+                    self.error = self.error or f"仿真断开，终态记录不可用 · {exc}"
             self._close_viewer()
             with self.lock:
                 self._snapshot = VehicleSnapshot()
                 self.truth = None
-                self.channel = None
                 self.worker = None
                 self.busy = False
             if self.error and not self.stopping:
@@ -233,7 +230,7 @@ class Session:
             write_json(self.path / "draft.json", dict(draft, session=self.id, revision=self.revision))
             self.draft = draft
         with self.lock:
-            snapshot, truth, elapsed = self._snapshot, self.truth, self.elapsed
+            snapshot, truth, elapsed, capture = self._snapshot, self.truth, self.elapsed, self.capture
         write_json(
             self.path / "view.json",
             {
@@ -245,6 +242,7 @@ class Session:
                 "time": elapsed,
                 "armed": snapshot.armed,
                 "detail": snapshot.calibration_detail or snapshot.status_message,
+                "capture": capture,
             },
         )
 
@@ -292,9 +290,13 @@ class Session:
         if thread:
             thread.join(75)
             if thread.is_alive() and worker:
-                worker.kill()
-                thread.join(5)
-                errors.append("隔离仿真清理超时，已终止所属命名空间")
+                # Once the peer has closed, landing, UE shutdown and archiving
+                # each have their own lifetime. Never cut an archive off mid-write.
+                with self.lock:
+                    if self.channel is not None:
+                        worker.kill()
+                        errors.append("隔离仿真未响应停止请求，已终止所属命名空间")
+                thread.join()
         return CleanupReport(managed_stopped=int(worker is not None), errors=tuple(errors))
 
     def stop(self):

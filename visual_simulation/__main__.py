@@ -15,49 +15,30 @@ from pathlib import Path
 
 import yaml
 
-from .experiment import experiment_fields, load_experiment, navigation_lenses
+from .experiment import experiment_fields, load_experiment
 from .metrics import evaluate, export
+from .preflight import describe, prepare, resolve_inputs, resources
 from .recording import ROOT, Recorder, Recording, output_directory, write_json
 from .scene import generate_lines, load_scene, save_scene
 
 LOCAL = ROOT / "visual_simulation/local"
 
 
+def _report_preflight(spec, output):
+    """Report the exact selected inputs before writing files or requesting control."""
+    missing = resources(spec)
+    print(describe(spec, output=output, missing=missing), flush=True)
+    if missing:
+        raise ValueError("预检未通过 · " + " · ".join(missing))
+
+
 def run_experiment(mode, scene, camera, experiment, output, seed, *, flight=None, source=None):
     """Run the selected source and recompute metrics from exactly the stored observations."""
-    from .camera import load_camera, scene_camera
-
-    opts = load_experiment(experiment)
-    scene = load_scene(scene)
-    if opts["video"]["backend"] == "egl" and (
-        mode != "sitl" or scene.get("world", {}).get("model") != "factory"
-    ):
-        raise ValueError("EGL 传感器仅用于携带工厂模型的隔离 SITL")
-    if opts["video"]["backend"] == "ue" and (mode != "sitl" or not scene.get("world", {}).get("crop")):
-        raise ValueError("UE 传感器仅用于草莓工厂的隔离 SITL")
-    if mode != "sitl" and any(opts[key] for key in ("inspection", "shared_camera", "native_planner", "disturbances")):
-        raise ValueError("巡检媒体、共享采集、原生规划和事件扰动必须使用隔离 SITL")
-    if opts["native_planner"] and "lidar" not in scene.get("world", {}):
-        raise ValueError("原生规划需要 world.lidar 扫描配置")
-    if opts.get("camera_rig"):
-        physical, assumed = navigation_lenses(opts)
-    else:
-        physical = scene_camera(scene, camera)
-        assumed = load_camera(opts["calibration"] or camera)
-    if any(physical[k] != assumed[k] for k in ("width", "height")):
-        raise ValueError("实际与算法标定分辨率应相同。请为对应图像尺寸设置算法标定。")
+    spec = prepare(mode, scene, camera, experiment, seed)
+    opts = spec["experiment"]
     folder = output_directory(output, mode, opts)
-    spec = {
-        "path": str(folder),
-        "scene": scene,
-        "camera": physical,
-        "calibration": assumed,
-        "experiment": opts,
-        "seed": seed,
-        "mode": mode,
-    }
-    if seed < 0 or mode not in ("sample", "sitl", "flight"):
-        raise ValueError("种子应为非负整数，模式需为 sample、flight 或 sitl")
+    spec["path"] = str(folder)
+    _report_preflight(spec, folder)
     if mode in ("sample", "flight"):
         if mode == "flight" and (flight is None or not source):
             raise ValueError("实飞轨迹请用 from-log 导入")
@@ -84,22 +65,13 @@ def run_experiment(mode, scene, camera, experiment, output, seed, *, flight=None
         rec.close("complete")
         code = 0
     else:
-        from .sitl.isolation import launch
+        from .sitl.isolation import launch, worker_result
 
-        code = launch(spec)
-        manifest = folder / "manifest.json"
-        if not manifest.exists():
-            return code or 1
-        # Only the parent which waited for this namespace can conclude that
-        # an unfinished manifest belongs to an exited worker.
-        state = json.loads(manifest.read_text())
-        if state.get("status") == "running":
-            import time
-
-            state.update(status="interrupted", finished_ns=time.time_ns(),
-                         error=f"隔离进程异常退出，返回码 {code}，缺少终态与清理回执")
-            write_json(manifest, state)
-            code = code or 1
+        state, code = worker_result(folder, launch(spec))
+        if state is None:
+            return code
+        if state.get("error"):
+            print(f"仿真收尾 · {state['error']}", file=sys.stderr, flush=True)
     recording = Recording(folder, metrics_only=True)
     summary = evaluate(recording)
     write_json(folder / "metrics.json", summary)
@@ -315,7 +287,7 @@ def _expand(plan):
     """Use explicit Cartesian axes. Never mutate aliases shared between YAML cases."""
     axes = plan.get("matrix", {})
     allowed = {"scene", "camera", "seed", "strategy", "fault", "correction", "generator", "tracker",
-               "camera_rig", "sensors", "rig_retention"}
+               "camera_rig", "sensors", "rig_retention", "backend"}
     if (
         not isinstance(axes, dict)
         or axes.keys() - allowed
@@ -343,7 +315,7 @@ def _expand(plan):
             changes = dict(zip(axes, choice))
             if changes:
                 case["name"] += "".join(f"-{key}-{Path(str(value)).stem}" for key, value in changes.items())
-                for key in ("scene", "camera", "seed"):
+                for key in ("scene", "camera", "seed", "backend"):
                     if key in changes:
                         case[key] = changes.pop(key)
                 case["overrides"] = changes
@@ -379,8 +351,8 @@ def _progress(output, rows):
     )
 
 
-def _batch(path, output, resume=False):
-    """Expand a list of named experiments. Cases use exactly the ordinary run command."""
+def _batch_plan(path):
+    """Expand and check names before allocating a record or reserving a control session."""
     path = path.expanduser().resolve()
     plan = yaml.safe_load(path.read_text(encoding="utf-8"))
     if not isinstance(plan, dict) or not isinstance(plan.get("cases"), list) or not plan["cases"]:
@@ -400,8 +372,31 @@ def _batch(path, output, resume=False):
         names.append(name)
     if len(set(names)) != len(names):
         raise ValueError("批处理实验名须唯一")
-    if resume and (output is None or not (output / "plan.json").is_file()):
-        raise ValueError("续跑需用 --output 指定已有 plan.json 的目录")
+    return path, plan, cases, names
+
+
+def _batch(path, output, resume=False, *, preflight=False):
+    """Expand a list of named experiments. Cases use exactly the ordinary run command."""
+    path, plan, cases, names = _batch_plan(path)
+    if resume:
+        if output is None or not (output / "plan.json").is_file():
+            raise ValueError("续跑需用 --output 指定已有 plan.json 的目录")
+        if json.loads((output / "plan.json").read_text()) != plan:
+            raise ValueError("原批处理计划与当前配置不一致，请换用空目录")
+    if preflight:
+        failures = []
+        for case in cases:
+            print(f"预检 · {case['name']}", flush=True)
+            try:
+                values, scene, _ = _resolve(path, case)
+                spec = prepare(values.get("mode", "sample"), scene, values["camera"], values["experiment"],
+                               values.get("seed", 42))
+                _report_preflight(spec, output / case["name"] if output else None)
+            except (TypeError, ValueError, OSError, RuntimeError, yaml.YAMLError) as exc:
+                failures.append(f"{case['name']} · {exc}")
+        if failures:
+            raise ValueError("\n".join(failures))
+        return 0
     output = output or _destination()
     output.mkdir(parents=True, exist_ok=resume)
     with (output / ".batch.lock").open("a") as lock:
@@ -422,29 +417,28 @@ def _input_digest(scene, experiment, camera, calibration):
 
 def _resolve(path, case):
     """Fingerprint resolved YAML inputs, including external camera and experiment files."""
-    from .camera import load_camera, scene_camera
+    from .camera import load_camera
 
     values = deepcopy(case)
     for key in ("scene", "camera", "experiment"):
         if isinstance(values.get(key), str) and Path(values[key]).suffix:
             values[key] = str(path.parent / values[key])
-    scene = load_scene(values.get("scene", "standard"))
-    for layer, data in values.get("replace", {}).items():
-        scene[layer] = data
-    if isinstance(values.get("experiment"), dict) or values.get("overrides"):
-        # A different assembly can have another FPS or output mode. Merge before deriving these.
-        fields = experiment_fields(values.get("experiment"), base=path.parent)
-        fields.update(experiment_fields(values.get("overrides"), base=path.parent))
-        values["experiment"] = fields
-    cfg = load_experiment(values.get("experiment"))
+    source = values.get("scene", "standard")
+    if layers := values.get("replace"):
+        source = load_scene(source)
+        source.update(layers)
+    fields = experiment_fields(values.get("experiment"), base=path.parent)
+    overrides = experiment_fields(values.get("overrides"), base=path.parent)
+    # A matrix-selected rig is an explicit comparison even when the backend changes too.
+    selected = overrides.pop("camera_rig", None)
+    fields.update(overrides)
+    cfg = load_experiment(fields, backend=values.get("backend"), camera_rig=selected)
     camera = values.get("camera", "refresh")
-    if cfg.get("camera_rig"):
-        # Submit the validated snapshot even if the editor saves another revision.
-        values["experiment"] = cfg
-        lenses = navigation_lenses(cfg)
-    else:
-        lenses = scene_camera(scene, camera), load_camera(cfg["calibration"] or camera)
-    fingerprint = _input_digest(load_scene(scene), cfg, *lenses)
+    if not cfg["camera_rig"]:
+        camera = load_camera(camera)
+    scene, physical, assumed = resolve_inputs(source, camera, cfg)
+    values.update(experiment=cfg, camera=camera)
+    fingerprint = _input_digest(scene, cfg, physical, assumed)
     return values, scene, fingerprint
 
 
@@ -464,9 +458,8 @@ def _cases(path, plan, cases, names, output, resume):
     if resume and (output / "batch.json").is_file():
         completed = {r["name"]: r for r in json.loads((output / "batch.json").read_text())}
     snapshot = output / "plan.json"
-    if snapshot.exists() and json.loads(snapshot.read_text()) != plan:
-        raise ValueError("原批处理计划与当前配置不一致，请换用空目录")
-    write_json(snapshot, plan)
+    if not resume:
+        write_json(snapshot, plan)
     report = []
     commands = set()
     for case in cases:
@@ -559,6 +552,7 @@ def main(args=None):
             command.add_argument("--experiment")
             if name == "run":
                 command.add_argument("--mode", choices=("sample", "sitl"), default="sample")
+                command.add_argument("--preflight", action="store_true", help="仅核对有效配置、计划和资源，不启动")
                 command.add_argument("--camera-rig", help="多相机配置文件或预设 01、03、04、04-ue、04-fixed")
                 command.add_argument("--sensors", help="装配中的 all 或逗号分隔的实例 ID")
                 command.add_argument("--backend", choices=("egl", "ue"), help="隔离 SITL 的成像后端")
@@ -580,6 +574,7 @@ def main(args=None):
     batch.add_argument("plan", type=Path)
     batch.add_argument("--output", type=Path)
     batch.add_argument("--resume", action="store_true")
+    batch.add_argument("--preflight", action="store_true", help="按实际矩阵逐例预检，不创建批次")
     for name in ("metrics", "export", "rviz", "truth-study", "replay"):
         command = commands.add_parser(name)
         command.add_argument("--record", type=Path, required=True)
@@ -608,6 +603,11 @@ def main(args=None):
             experiment["video"]["residual_px"] = opt.residual_px
         if opt.action == "from-log":
             return _from_log(opt, experiment)
+        if opt.preflight:
+            spec = prepare(opt.mode, opt.scene, opt.camera, experiment, opt.seed)
+            folder = output_directory(opt.output or _destination(), opt.mode, spec["experiment"])
+            _report_preflight(spec, folder)
+            return 0
         return run_experiment(
             opt.mode, opt.scene, opt.camera, experiment, opt.output or _destination(), opt.seed
         )
@@ -620,7 +620,7 @@ def main(args=None):
 
         return watch(opt.path)
     if opt.action == "batch":
-        return _batch(opt.plan, opt.output, opt.resume)
+        return _batch(opt.plan, opt.output, opt.resume, preflight=opt.preflight)
     if opt.action == "workbench":
         from .workbench import run
 

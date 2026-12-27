@@ -17,6 +17,8 @@ HERE = Path(__file__).resolve().parent
 CACHE = HERE.parent / "local" / "multihall"
 # v2 keeps longitudinal members intact. v3 distributes complete roof lamps by aisle.
 MESH_VERSION = 3
+# Readers keep the two archived mesh revisions alongside the current generator.
+SUPPORTED_MESH_VERSIONS = (1, 2, MESH_VERSION)
 
 
 def _room(hall):
@@ -50,7 +52,7 @@ def world_from_layout(layout, *, mesh_version=None):
     site = layout["farm"]
     if mesh_version is None:
         mesh_version = MESH_VERSION
-    if type(mesh_version) is not int or mesh_version not in (1, 2, MESH_VERSION):
+    if type(mesh_version) is not int or mesh_version not in SUPPORTED_MESH_VERSIONS:
         raise ValueError(f"未知原生几何版本 {mesh_version}")
     world = load_scene("strawberry_" + site)["world"]
     lane = aisle_specs(layout)[0]

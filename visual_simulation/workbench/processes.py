@@ -1,4 +1,4 @@
-"""Manage only our own CLI children. Display controls have no access to flight commands."""
+"""Manage our own CLI children and standalone UE explorer, without shell commands."""
 
 from __future__ import annotations
 
@@ -17,6 +17,27 @@ from .settings import PLATFORM, RUNS
 
 def run_name():
     return datetime.now(timezone.utc).astimezone().strftime("%Y%m%d-%H%M%S-%f")
+
+
+def explorer(scene, folder, *, freeze=False):
+    """Launch only the UE exhibition menu. Never pass observation or sensor endpoints."""
+    from ..layout import save_layout
+    from ..ue.bridge import LOCAL_VIEWER_FLAGS
+
+    program = os.getenv("VISUAL_SIM_UE_EXPLORE") or os.getenv("VISUAL_SIM_UE")
+    if not program or not Path(program).is_file() or not os.access(program, os.X_OK):
+        raise ValueError("请用 VISUAL_SIM_UE_EXPLORE 指定本机展示程序，或在 Windows 离线打开 Explore.cmd")
+    args = ["-Explore", "-windowed", "-vulkan", "-NoSound", "-NoSplash", *LOCAL_VIEWER_FLAGS]
+    if data := os.getenv("VISUAL_SIM_UE_EXPLORE_DATA"):
+        if not Path(data).is_dir():
+            raise ValueError("找不到 VISUAL_SIM_UE_EXPLORE_DATA 指定的展示数据")
+        args.append(f"-FarmData={Path(data).resolve()}")
+    if layout := scene.get("world", {}).get("layout"):
+        path = Path(folder) / "layout.json"
+        if freeze:
+            save_layout(layout, path)
+        args.append(f"-LayoutFile={path}")
+    return str(Path(program).resolve()), args
 
 
 def prepare_run(scene, camera, mode, options, seed, parent=None, *, flight=None):
@@ -47,9 +68,6 @@ class Child(QProcess):
     def __init__(self, parent):
         super().__init__(parent)
         self.setWorkingDirectory(str(PLATFORM.parent))
-        env = QProcessEnvironment.systemEnvironment()
-        env.insert("PYTHONUNBUFFERED", "1")
-        self.setProcessEnvironment(env)
         self.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
         self.readyReadStandardOutput.connect(self._read)
         self.finished.connect(self._finished)
@@ -61,12 +79,23 @@ class Child(QProcess):
     def running(self):
         return self.state() != QProcess.ProcessState.NotRunning
 
-    def launch(self, args):
+    def launch(self, args, *, module="visual_simulation", executable=None):
+        """Keep a headless batch independent of the workbench's display environment."""
         if self.running:
             raise RuntimeError("上一次进程仍在退出，请稍后再试")
         self.stopping = False
         self.last_line = ""
-        self.start(sys.executable, ["-m", "visual_simulation", *args])
+        self.explorer = executable is not None
+        env = QProcessEnvironment.systemEnvironment()
+        env.insert("PYTHONUNBUFFERED", "1")
+        if args[:1] == ["batch"]:
+            env.remove("DISPLAY")
+            env.remove("WAYLAND_DISPLAY")
+        self.setProcessEnvironment(env)
+        if executable:
+            self.start(executable, args)
+        else:
+            self.start(sys.executable, ["-m", module, *args])
 
     def stop(self):
         """Let the CLI land its local model and reclaim its own children on SIGINT."""
@@ -74,7 +103,9 @@ class Child(QProcess):
             return
         self.stopping = True
         pid = self.processId()
-        if pid > 0:
+        if pid > 0 and self.explorer:
+            self.terminate()
+        elif pid > 0:
             try:
                 os.kill(pid, signal.SIGINT)
             except ProcessLookupError:

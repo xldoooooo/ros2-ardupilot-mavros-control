@@ -19,19 +19,24 @@ from PySide6.QtWidgets import (
 
 from ..camera import load_camera
 from ..camera_rig import cameras, editable_rig, load_rig, save_rig
-from ..experiment import load_experiment
-from ..sitl.isolation import workspace
+from ..experiment import (
+    EXPERIMENTS,
+    load_experiment,
+    rig_differences,
+    select_backend,
+    standard_04,
+)
+from ..sitl.isolation import planner_available
 from .editor import ConfigDialog
 from .ui import button, combo, decimal, label, row
 
 PLATFORM = Path(__file__).resolve().parents[1]
 RUNS = PLATFORM / "local" / "runs"
-EXPERIMENTS = PLATFORM / "experiments"
 CORRECTION = {"off": "无修正", "single": "仅首次 Tag", "multi": "多 Tag 滑窗"}
 STRATEGY = {"straight": "直线", "line": "巡线", "line_no_camera": "巡线 · 未启动相机",
             "hover_on_obstacle": "遇障悬停 · 模拟 CHECK_LINE", "native_hover": "遇障悬停 · 原生规划",
             "avoid": "自主避障 · 原生规划"}
-# Preset names are resolved against cameras/<name>/camera_rig.json by load_rig.
+# 04 follows the research backend. Import a snapshot for a fixed comparison.
 RIG_PRESETS = ("01", "03", "04", "04-fixed")
 
 
@@ -41,17 +46,6 @@ def strategy_key(options):
     if strategy == "hover_on_obstacle" and options.get("native_planner"):
         return "native_hover"
     return strategy
-
-
-def planner_available():
-    """Check the selected overlay. The isolated launch still verifies actual services."""
-    root = workspace()
-    try:
-        planner = Path((root / "planner-root").read_text(encoding="utf8").strip())
-    except (OSError, ValueError):
-        return False
-    return ((planner / "install/path_planning/lib/path_planning/path_planning_node").is_file()
-            and (root / "install/avoidance_bridge/lib/avoidance_bridge/avoidance_bridge_node").is_file())
 
 
 def _presets():
@@ -91,7 +85,7 @@ class Settings(QDialog):
         self.inspection = QCheckBox("上位机巡检")
         self.inspection.setToolTip("启用业务巡检、录像与到点抓拍。需要 multi 校准。")
         self.inspection.clicked.connect(lambda active: self.correction.setCurrentIndex(2) if active else None)
-        self.rig = combo(["单镜头配置", *RIG_PRESETS], tip="启用装配后，曝光、算法标定及镜头效果逐实例设置。")
+        self.rig = combo(["单镜头配置", *RIG_PRESETS], tip="04 随成像后端切换曝光。导入或编辑装配可固定参数做对照。")
         self.rig_data = None
         self.rig.currentIndexChanged.connect(self._select_rig)
         self.rig_import = button("导入…", self.open_rig)
@@ -144,25 +138,41 @@ class Settings(QDialog):
                              button("应用", self.accept, name="primary")))
         self.populate(options)
 
-    def _backend(self, changed=None):
-        if changed is not None and changed.isChecked():
-            other = self.ue if changed is self.gpu else self.gpu
-            with QSignalBlocker(other):
-                other.setChecked(False)
+    def _backend(self, changed):
+        """Switch a research preset only on explicit input, never while populating a snapshot."""
+        backend = "ue" if changed is self.ue else "egl"
+        if not changed.isChecked():
+            backend = "opencv"
+        elif self.rig_preset == "04":
+            self._select_rig(self.rig_index, self.sensors, backend=backend)
+            return
+        select_backend(self.options, backend)
+        self._sync_video()
+
+    def _sync_video(self):
+        video = self.options["video"]
+        with QSignalBlocker(self.gpu), QSignalBlocker(self.ue):
+            self.gpu.setChecked(video["backend"] == "egl")
+            self.ue.setChecked(video["backend"] == "ue")
         active = self.gpu.isChecked() or self.ue.isChecked()
         if active and not self.rig_data:
             self.rectify.setChecked(True)
             self.residual.setValue(0)
         self.rectify.setEnabled(not active and not self.rig_data)
         self.residual.setEnabled(not active and not self.rig_data and self.rectify.isChecked())
+        if self.rig_data:
+            changes = rig_differences({"camera_rig": self.rig_data, "video": video})
+            self.rig_info.setText("\n".join([self.rig_summary, *changes]))
 
-    def _set_rig(self, rig, sensors="all", *, preset=None):
+    def _set_rig(self, rig, sensors="all", *, preset=None, video=None):
         """Keep a frozen imported assembly independent of similarly named built-ins."""
         active = rig is not None
         selected = cameras(rig, sensors) if active else {}
         navigation = [c for c in selected.values() if c["role"] == "navigation"]
         if active and len(navigation) != 1:
             raise ValueError("装配须包含一台启用的 navigation 下视相机")
+        if video is not None:
+            self.options["video"] = video
         with QSignalBlocker(self.rig):
             if self.rig.count() > len(RIG_PRESETS) + 1:
                 self.rig.removeItem(len(RIG_PRESETS)+1)
@@ -171,7 +181,7 @@ class Settings(QDialog):
                 self.rig.setCurrentIndex(self.rig.count()-1)
             else:
                 self.rig.setCurrentIndex(RIG_PRESETS.index(preset)+1 if preset else 0)
-        self.rig_data = rig
+        self.rig_data, self.rig_preset = rig, preset
         self.rig_index = self.rig.currentIndex()
         self.sensors = sensors
         self.rig_info.setVisible(active)
@@ -181,30 +191,35 @@ class Settings(QDialog):
                        self.jpeg, self.calibration, self.profile_button):
             widget.setEnabled(not active)
         if active:
-            if not self.ue.isChecked():
-                self.gpu.setChecked(True)
+            if self.options["video"]["backend"] == "opencv":
+                select_backend(self.options, "egl")
             self.rate.setValue(navigation[0]["fps"])
             self.rectify.setChecked(navigation[0]["output_mode"] == "rectified")
             self.residual.setValue(0)
-            names = [f"{name} {camera['fps']:g} Hz" for name, camera in selected.items()]
+            names = [f"{name} {camera['fps']:g} Hz / {camera['exposure_us']} µs" for name, camera in selected.items()]
             description = "  ·  ".join([rig["rig_hash"][:10], *names])
             if rig["aircraft_id"] == "03":
                 description += "\n03 预设展示云台在 −Y，旧科研镜头在 +Y。两者安装位置须分别核对。"
             elif rig["aircraft_id"] == "04":
                 description += "\n04 预设左侧 +Y 用 gimbal2，右侧 −Y 用 gimbal。枢轴和光心均为仿真估计。"
-            self.rig_info.setText(description)
+            self.rig_summary = description
             self.rig_info.setToolTip(rig["rig_hash"])
-        self._backend()
+        self._sync_video()
         self.error.clear()
 
-    def _select_rig(self, index):
+    def _select_rig(self, index, sensors="all", *, backend=None):
         try:
             preset = RIG_PRESETS[index-1] if index else None
-            self._set_rig(load_rig(preset) if preset else None, preset=preset)
-        except (OSError, ValueError, TypeError, KeyError, IndexError) as exc:
+            fields = {"video": self.options["video"].copy(), "camera_rig": preset}
+            if preset == "04":
+                select_backend(fields, backend or ("ue" if self.ue.isChecked() else "egl"), standard=True)
+            rig = load_rig(fields["camera_rig"]) if preset else None
+            self._set_rig(rig, sensors, preset=preset, video=fields["video"])
+        except (OSError, ValueError, TypeError, KeyError, IndexError, yaml.YAMLError) as exc:
             self.error.setText(str(exc))
             with QSignalBlocker(self.rig):
                 self.rig.setCurrentIndex(self.rig_index)
+            self._sync_video()
 
     def open_rig(self):
         path, _ = QFileDialog.getOpenFileName(self, "导入摄像头装配", str(PLATFORM / "cameras"), "装配 (*.json)")
@@ -238,7 +253,7 @@ class Settings(QDialog):
             calibration = f"内嵌标定 · {load_camera(calibration)['name']}"
         elif calibration is not None and not isinstance(calibration, str):
             raise ValueError("算法标定需要镜头名称、文件路径或内嵌档案")
-        self.options = options
+        self.options = deepcopy(options)
         self.inspection.setChecked(options["inspection"])
         self.strategy.setCurrentIndex(list(STRATEGY).index(strategy_key(options)))
         self.correction.setCurrentIndex(list(CORRECTION).index(options["correction"]))
@@ -251,9 +266,6 @@ class Settings(QDialog):
         self.rectify.setChecked(video["rectify"])
         self.residual.setEnabled(video["rectify"])
         self.residual.setValue(video["residual_px"])
-        with QSignalBlocker(self.gpu), QSignalBlocker(self.ue):
-            self.gpu.setChecked(video.get("backend") == "egl")
-            self.ue.setChecked(video.get("backend") == "ue")
         self.rate.setValue(video["fps"])
         self.delay.setValue(video["delay_s"])
         self.drop.setValue(video["drop"])
@@ -262,7 +274,9 @@ class Settings(QDialog):
         self.noise.setValue(values.get("noise_std", 0))
         self.blur.setValue(values.get("blur_px", 0))
         self.jpeg.setValue(values.get("jpeg_quality", 0))
-        self._set_rig(options.get("camera_rig"), options.get("sensors", "all"))
+        rig = options.get("camera_rig")
+        preset = "04" if standard_04(rig, video["backend"]) else None
+        self._set_rig(rig, options.get("sensors", "all"), preset=preset)
         self.error.clear()
         self.original = {w: w.value() for w in self.findChildren(type(self.rate))}
 
@@ -286,7 +300,6 @@ class Settings(QDialog):
                 cfg["calibration"] = str(path.resolve())
         # Respect untouched precision and optional keys from an imported profile.
         video = cfg["video"]
-        video["backend"] = "ue" if self.ue.isChecked() else "egl" if self.gpu.isChecked() else "opencv"
         if self.gpu.isChecked() or self.ue.isChecked():
             video["residual_px"] = 0
         video["rectify"] = self.rectify.isChecked()

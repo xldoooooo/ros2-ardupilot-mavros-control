@@ -12,6 +12,7 @@ import numpy as np
 from ground_station_core.upstream.mapping import parse_command
 
 from ..recording import sha256
+from ..replay import check_recording
 from .gimbal import FPS, HEIGHT, WIDTH
 from .originals import verify_volumes
 from .rounds import REJECTED, aggregate
@@ -26,8 +27,10 @@ class MissedTarget(ValueError):
         self.result = result
 
 
-def _visible(result):
+def _visible(result, identity=None):
     """Test visibility only after checking all rounds and decoding all media."""
+    if identity:
+        result["recording"] = identity
     missed = [(r["directory"], p["point"]) for r in result.get("inspections", [result])
               for p in r["photos"] if not p["visible"]]
     if missed:
@@ -116,7 +119,8 @@ def _flight(record, frames, summary):
                 sample = exposures.pop(item["stamp_ns"], None)
                 if sample:
                     if summary.get("rig_hash"):
-                        matched = sample["frame"] == item["seq"] and sample["source_s"] == item["source_s"]
+                        matched = (sample["frame"] == item["seq"] and sample["source_s"] == item["source_s"]
+                                   and sample["t"] == item["t"])
                         if "fdm_arrival_ns" in sample:
                             matched = matched and sample["fdm_arrival_ns"] == item["arrival_ns"]
                         sample["pose"] = item["pose"]
@@ -301,13 +305,14 @@ def verify(record, expected="08", *, require_search=False, originals=None):
     root = record / "media"
     manifest = json.loads((record / "manifest.json").read_text())
     summary = manifest["inspection"]
+    identity = check_recording(record, manifest) if manifest["experiment"].get("camera_rig") else None
     _require(expected in {"08", "0D"} and summary["terminal"] == expected, "巡检终态不符")
     _require(originals is None or summary.get("rig_hash"), "原片分卷只能用于多相机记录")
     plan = manifest["experiment"].get("inspection_rounds", [])
     if not plan:
         result = _verify_round(record, manifest, root, summary, expected, require_search, originals)
         result["command_ids"] = [result["command_id"]]
-        return _visible(result)
+        return _visible(result, identity)
     rows = manifest["inspections"]
     _require([r["scenario"] for r in rows] == plan and aggregate(rows) == summary
              and json.loads((root / "summary.json").read_text()) == summary, "多轮计划或聚合记录不符")
@@ -335,8 +340,9 @@ def verify(record, expected="08", *, require_search=False, originals=None):
         checks.append(checked)
     ids = [r[k] for r in checks for k in ("stage_id", "command_id")]
     _require(len(set(ids)) == len(ids), "不同轮次复用 02/03 UUID")
-    return _visible({"record": str(record), **summary, "command_id": checks[-1]["command_id"],
-                     "effective_hz": min(r["effective_hz"] for r in checks), "inspections": checks})
+    result = {"record": str(record), **summary, "command_id": checks[-1]["command_id"],
+              "effective_hz": min(r["effective_hz"] for r in checks), "inspections": checks}
+    return _visible(result, identity)
 
 
 def main():

@@ -85,7 +85,11 @@ def test_settings_preserve_frozen_assembly_and_require_one_backend(tmp_path, mon
     assert not form.rate.isEnabled() and not form.calibration.isEnabled()
     form.ue.click()
     assert not form.gpu.isChecked()
-    assert form.updated()["video"]["backend"] == "ue"
+    assert form.updated() == load_experiment("inspection04-ue")
+    assert "2564.884 µs" in form.rig_info.text()
+    form.gpu.click()
+    assert form.updated() == cfg
+    form.ue.click()
     form.rig.setCurrentText("04-fixed")
     changed = form.updated()
     assert "gate" in cameras(changed["camera_rig"])
@@ -97,12 +101,28 @@ def test_settings_preserve_frozen_assembly_and_require_one_backend(tmp_path, mon
     monkeypatch.setattr("visual_simulation.workbench.settings.QFileDialog.getOpenFileName", lambda *_a: (str(path), ""))
     form.open_rig()
     assert form.updated() == changed
+    assert "8333.333 µs，标准 2564.884 µs" in form.rig_info.text()
     form.ue.click()
     with pytest.raises(ValueError, match="backend"):
         form.updated()
     form.rig.setCurrentIndex(0)
     assert form.rate.isEnabled() and form.updated()["camera_rig"] is None
     assert cfg == load_experiment("inspection04")
+    form.close()
+
+
+def test_failed_04_change_keeps_the_displayed_and_effective_backend_together(tmp_path, monkeypatch):
+    from visual_simulation.cameras import schema
+
+    app = QApplication.instance() or QApplication([])
+    cfg = load_experiment("inspection04")
+    form = Settings(None, cfg, 42)
+    monkeypatch.setattr(schema, "CAMERAS", tmp_path)
+    form.ue.click()
+    app.processEvents()
+    assert form.error.text() and "无法对照" in form.rig_info.text()
+    assert form.gpu.isChecked() and not form.ue.isChecked()
+    assert form.updated() == cfg
     form.close()
 
 

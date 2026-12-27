@@ -8,13 +8,16 @@ import signal
 import socket
 import subprocess
 import sys
+import time
 from pathlib import Path
 
-from ..recording import ROOT
+from ..recording import ROOT, write_json
 
 DOMAIN = 231  # The project's simulation-only ROS domain.
 FCU_URL = "tcp://127.0.0.1:5762"
 STACK = ROOT / "visual_simulation/local/stack"
+# The supervisor and the isolated worker keep this same lock until both have exited.
+CONTROL_LOCK = STACK.parent / ".sitl-control.lock"
 # Keep even the ROS shared-memory transport private. No non-loopback devices exist.
 _BOOT = """
 ip link set lo up
@@ -30,6 +33,52 @@ def workspace():
     """Use one consistent overlay including its Python source and native sidecars."""
     default = STACK if STACK.is_dir() else ROOT
     return Path(os.environ.get("VISUAL_SIM_STACK", default)).expanduser().resolve()
+
+
+def planner_available():
+    """Check the selected overlay. The isolated launch still verifies actual services."""
+    root = workspace()
+    try:
+        planner = Path((root / "planner-root").read_text(encoding="utf8").strip())
+    except (OSError, ValueError):
+        return False
+    return ((planner / "install/path_planning/lib/path_planning/path_planning_node").is_file()
+            and (root / "install/avoidance_bridge/lib/avoidance_bridge/avoidance_bridge_node").is_file())
+
+
+def runtime_paths(backend):
+    """Check only the files required for this local simulation, without opening any sockets."""
+    base = Path(os.environ.get("ARDUPILOT_ROOT", ROOT.parent / "ardupilot")).expanduser().resolve()
+    paths = {}
+    missing = []
+    if not (base / "build/sitl/bin/arducopter").is_file():
+        missing.append(f"缺少本地 ArduCopter SITL，请设置 ARDUPILOT_ROOT，当前为 {base}")
+    if not (workspace() / "install/local_setup.bash").is_file():
+        missing.append("请先运行 bash visual_simulation/build_sitl.sh")
+    if backend == "ue":
+        # Never forward a desktop, observer port or remote DDS configuration.
+        for key in ("VISUAL_SIM_UE", "VISUAL_SIM_UE_DATA"):
+            value = os.environ.get(key)
+            path = Path(value).expanduser().resolve() if value else None
+            if not path or not (path.is_dir() if key.endswith("_DATA") else path.is_file() and os.access(path, os.X_OK)):
+                missing.append(f"UE 传感器需要有效的本机路径 {key}")
+            else:
+                paths[key] = str(path)
+    return base, paths, missing
+
+
+def _control_lock():
+    """Exclude simultaneous automatic and manual hosts even before a worker is ready."""
+    import fcntl
+
+    CONTROL_LOCK.parent.mkdir(parents=True, exist_ok=True)
+    lock = CONTROL_LOCK.open("a")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError as exc:
+        lock.close()
+        raise RuntimeError("已有 V5 手动会话或自动实验持有控制权，请先结束原会话并等待收尾") from exc
+    return lock
 
 
 def local_env():
@@ -49,17 +98,10 @@ def local_env():
 def spawn(spec, *, control=None):
     """Pass resolved inputs to a worker in private network, IPC, mount and PID namespaces."""
     env = local_env()
-    if spec["experiment"]["video"]["backend"] == "ue":
-        # Only forward local file paths, never the desktop/SSH observer port.
-        for key in ("VISUAL_SIM_UE", "VISUAL_SIM_UE_DATA"):
-            if not os.environ.get(key):
-                raise ValueError(f"UE 传感器需要指定本机路径 {key}")
-            env[key] = str(Path(os.environ[key]).expanduser().resolve(strict=True))
-    base = Path(os.environ.get("ARDUPILOT_ROOT", ROOT.parent / "ardupilot")).expanduser().resolve()
-    if not (base / "build/sitl/bin/arducopter").is_file():
-        raise FileNotFoundError(f"缺少本地 ArduCopter SITL，请设置 ARDUPILOT_ROOT，当前为 {base}")
-    if not (workspace() / "install/local_setup.bash").is_file():
-        raise FileNotFoundError("请先运行 bash visual_simulation/build_sitl.sh")
+    base, paths, missing = runtime_paths(spec["experiment"]["video"]["backend"])
+    if missing:
+        raise FileNotFoundError(" · ".join(missing))
+    env.update(paths)
     spec["ardupilot"] = str(base)
     cmd = [
         "unshare",
@@ -82,8 +124,11 @@ def spawn(spec, *, control=None):
     if control is not None:
         inherited = (control.fileno(),)
         spec["station_fd"] = control.fileno()
-    process = subprocess.Popen(cmd, cwd=ROOT, env=env, stdin=subprocess.PIPE,
-                               start_new_session=True, pass_fds=inherited)
+    # flock follows the shared file description. Closing the launcher's copy
+    # cannot release the lease while unshare is waiting for the worker to exit.
+    with _control_lock() as lock:
+        process = subprocess.Popen(cmd, cwd=ROOT, env=env, stdin=subprocess.PIPE,
+                                   start_new_session=True, pass_fds=(*inherited, lock.fileno()))
     # A closed pipe, including a disappearing GUI, requests orderly simulation shutdown.
     try:
         process.stdin.write((json.dumps(spec, allow_nan=False) + "\n").encode())
@@ -93,6 +138,23 @@ def spawn(spec, *, control=None):
         process.wait()
         raise
     return process
+
+
+def worker_result(path, code):
+    """Only the owner that waited for this namespace may mark an unfinished record interrupted."""
+    path = Path(path) / "manifest.json"
+    if not path.is_file():
+        return None, code or 1
+    state = json.loads(path.read_text())
+    # Early failures can have an error message before their first status field.
+    if not isinstance(state, dict) or not (state.get("status") or state.get("error")):
+        raise ValueError("仿真进程退出后找不到有效的航次清单")
+    if state.get("status") == "running":
+        state.update(status="interrupted", finished_ns=time.time_ns(),
+                     error=f"隔离进程异常退出，返回码 {code}，缺少终态与清理回执")
+        write_json(path, state)
+        code = code or 1
+    return state, code
 
 
 def launch(spec):

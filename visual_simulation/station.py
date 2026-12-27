@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QMenu,
+    QPlainTextEdit,
     QPushButton,
 )
 
@@ -35,7 +36,9 @@ from ground_station_core.upstream.journal import RawFrameJournal
 from ground_station_core.upstream.models import UpstreamConnectionSnapshot
 from ground_station_core.waypoint_io import Waypoint
 
-from .experiment import load_experiment
+from .experiment import experiment_fields, inspection04_imaging
+from .layout import LAYOUTS, layout_choices, load_layout
+from .preflight import resources
 from .recording import ROOT
 from .scene import line_paths, load_scene
 from .session import Session
@@ -140,7 +143,8 @@ class StationWindow(GroundStationWindow):
             event_log=EventLog(),
             startup_preferences_path=session.root / "station.json",
         )
-        self.setWindowTitle("V5 · 隔离巡检仿真")
+        imaging = session.options["video"]["backend"].upper()
+        self.setWindowTitle(f"综合仿真 · V5 手动 · {imaging} · 上位机关闭")
         self._auto_connect_timer.stop()
         self.auto_connect_checkbox.hide()
         self.login_autostart_checkbox.hide()
@@ -149,13 +153,13 @@ class StationWindow(GroundStationWindow):
         self.operations.hardware_slot.hide()
         self.operations.communication_test_button.hide()
         self.operations.origin_settings_button.hide()
-        self.operations.simulation_button.setText("启动巡检仿真")
+        self.operations.simulation_button.setText("启动手动闭环")
         self.operations.takeoff_altitude_input.setDecimals(2)
         for key, button in self._page_buttons.items():
             if key != "flight":
                 button.hide()
         self.view_button = QPushButton("打开工作台")
-        self.view_button.clicked.connect(session.open_workbench)
+        self.view_button.clicked.connect(self._open_workbench)
         self.replay_button = QPushButton("回放本轮")
         self.replay_button.clicked.connect(self._replay)
         self.sim_options = QPushButton("仿真选项")
@@ -183,7 +187,7 @@ class StationWindow(GroundStationWindow):
             site = {"fuyang": "富阳", "jiande": "建德"}.get(layout["farm"], layout["farm"])
             rig = session.options.get("camera_rig")
             assembly = rig["aircraft_id"] if rig else "refresh"
-            self.survey = QLabel(f"{site} · {len(layout['aisles'])} 廊 · {assembly}")
+            self.survey = QLabel(f"{site} r{layout['revision']} · {len(layout['aisles'])} 廊 · {assembly} · {imaging}")
             self.survey.setToolTip(f"{layout['layout_id']} · 修订 {layout['revision']}\n"
                                    f"布局摘要 {session.scene['layout_hash']}\n"
                                    "手动会话 · 上位机媒体业务已关闭")
@@ -235,7 +239,10 @@ class StationWindow(GroundStationWindow):
             self.owner.show()
             self.owner._timer.start()
             self.owner._auto_connect_timer.start()
-            self.owner.activity_banner.set_message("已退出隔离仿真，上位机连接保持关闭", LogLevel.INFO)
+            if self.session.error:
+                self.owner.activity_banner.set_message(f"隔离仿真失败 · {self.session.error}", LogLevel.ERROR)
+            else:
+                self.owner.activity_banner.set_message("已退出隔离仿真，上位机连接保持关闭", LogLevel.INFO)
             self.owner._upstream.start()
             self.owner._inspection_window = None
         super()._on_shutdown_done(report)
@@ -321,7 +328,14 @@ class StationWindow(GroundStationWindow):
         super()._on_environment_done(success, message)
         self._observe()
         if success and self.open_on_ready:
+            self._open_workbench()
+
+    def _open_workbench(self):
+        """A missing viewer must not close the running control session."""
+        try:
             self.session.open_workbench()
+        except OSError as exc:
+            self.activity_banner.set_message(f"观察窗未启动，手动闭环继续 · {exc}", LogLevel.WARN)
 
     def _reset_session(self):
         self._clear_tags()
@@ -334,16 +348,26 @@ class StationWindow(GroundStationWindow):
     def _on_cleanup_done(self, report):
         self._reset_session()
         super()._on_cleanup_done(report)
+        if report.success:
+            if self.session.error:
+                self.activity_banner.set_message(f"手动闭环失败 · {self.session.error}", LogLevel.ERROR)
+            elif self.session.terminal:
+                state = "已取消" if self.session.terminal == "cancelled" else "已完成"
+                self.activity_banner.set_message(f"手动闭环{state} · 记录已结算 · {self.session.path}", LogLevel.INFO)
+            self._observe()
 
     def _observe(self):
         """Coalesce editor updates. Loss of the observer cannot cancel or start a command."""
         session, panel = self.session, self.waypoints
-        self.view_button.setEnabled(session.ready)
-        self.sim_options.setEnabled(session.ready)
+        active = session.ready and not session.stopping
+        if session.options["camera_rig"]:
+            self.statusBar().showMessage(session.capture)
+        self.view_button.setEnabled(active)
+        self.sim_options.setEnabled(active)
         self.replay_button.setEnabled(
             bool(session.path and not session.worker and (session.path / "manifest.json").exists())
         )
-        if session.ready:
+        if active:
             row = panel.table.currentRow() if panel.table.selectedIndexes() else None
             profile = (
                 panel.selected_strategy(),
@@ -365,9 +389,14 @@ class StationWindow(GroundStationWindow):
 
 def run(root, scene, experiment, seed, watch):
     """Launch exclusively in simulation mode, without bootstrapping real services."""
+    session = Session(root, scene, experiment, seed)
+    missing = resources(session.spec)
+    print(session.summary(missing), flush=True)
+    if missing:
+        raise ValueError("V5 预检未通过 · " + " · ".join(missing))
     app = QApplication.instance() or QApplication([])
     apply_theme(app)
-    window = StationWindow(Session(root, scene, experiment, seed), watch)
+    window = StationWindow(session, watch)
     window.show()
     QTimer.singleShot(0, window._initialize_simulation)
     try:
@@ -437,9 +466,10 @@ def watch(path):
                 revision, selected = draft["revision"], draft["selected"]
                 scene = dict(physical, waypoints=draft["points"])
             pose = view["truth"][1] if view["truth"] else None
-            window.update_session(
-                scene, pose, selected, f"{session[:8]} · 草稿 {revision} · {view['detail']}", t=view.get("time", 0)
-            )
+            status = f"{session[:8]} · 草稿 {revision} · {view['detail']}"
+            if view.get("capture"):
+                status += " · " + view["capture"]
+            window.update_session(scene, pose, selected, status, t=view.get("time", 0))
         except (KeyError, OSError, ValueError) as exc:
             if window.world.unreal:
                 window.world.unreal.stop()
@@ -487,15 +517,31 @@ def watch(path):
     return app.exec()
 
 
-def choose_session(owner):
-    """Transfer an idle V5 window to a simulation-only backend with no saved transports."""
+def _manual_options(profile, *, native, imaging, rig, search, shared):
+    """Use inspection imaging presets without taking the automatic inspection driver."""
+    fields = experiment_fields(profile)
+    if native:
+        fields.update(native_planner=True, strategy="hover_on_obstacle", correction="off")
+        return fields
+    fields.update(tag_search=search, shared_camera=shared)
+    if imaging != "opencv":
+        if rig == "04":
+            fields.update(inspection04_imaging(imaging))
+        else:
+            fields["camera_rig"] = rig
+            fields.setdefault("video", {}).update(backend=imaging, rectify=True, residual_px=0)
+    return fields
 
+
+def choose_session(owner):
+    """Preflight one frozen manual session before leaving an idle V5 window."""
     def idle():
+        snapshot = owner._ros.snapshot()
         return not (
             getattr(owner, "_inspection_window", None)
             or getattr(owner._environment, "simulation_only", False)
-            or owner._ros.snapshot().armed
-            or owner._ros.snapshot().control_authority
+            or snapshot.armed
+            or snapshot.control_authority
             or owner._environment_active
             or owner._workflow_busy
             or owner._communication_busy
@@ -509,7 +555,8 @@ def choose_session(owner):
     if not idle():
         raise ValueError("请先停止已有会话、关闭实机自动连接")
     dialog = QDialog(owner)
-    dialog.setWindowTitle("初始化高保真巡检仿真")
+    dialog.setWindowTitle("综合仿真 · V5 手动闭环")
+    dialog.setMinimumWidth(540)
     layout = QFormLayout(dialog)
     scenes, profiles, backend = QComboBox(), QComboBox(), QComboBox()
     backend.addItem("视觉 · 直线 / 巡线 / 逐码校准", False)
@@ -522,16 +569,16 @@ def choose_session(owner):
     open_layout = QPushButton("导入布局…")
     scene_row.addWidget(open_layout)
     layout.addRow("场景", scene_row)
-    egl = QCheckBox("EGL · GLB 成像，零残差针孔")
-    egl.setToolTip("需要已构建的 EGL 模块和硬件设备。未选时沿用 OpenCV。")
-    layout.addRow("下视成像", egl)
+    imaging = QComboBox()
+    imaging.addItem("快速 · OpenCV 简化成像", "opencv")
+    imaging.addItem("快速 · EGL", "egl")
+    imaging.addItem("高保真 · 本机 UE5 离屏", "ue")
+    layout.addRow("科研成像", imaging)
     rig = QComboBox()
-    rig.addItem("refresh 1920 × 1200")
+    rig.addItem("refresh · 单路下视")
     for key, title in (("01", "01 · 下视与单侧"), ("03", "03 · 下视与单侧"), ("04", "04 · 下视与双侧")):
         rig.addItem(title, key)
-    rig.setToolTip("选择 EGL 后可启用装配。仅用于手动飞行，关闭上位机媒体业务。")
-    rig.setEnabled(False)
-    egl.toggled.connect(rig.setEnabled)
+    rig.setToolTip("EGL 和 UE 可选装配。多廊 UE 需要装配，04 自动应用对应后端曝光。")
     layout.addRow("机型和镜头", rig)
     layout.addRow("定位误差", profiles)
     search = QCheckBox("启用寻码协议，发点时逐次选择")
@@ -539,90 +586,133 @@ def choose_session(owner):
     shared = QCheckBox("使用共享下视采集")
     layout.addRow(search)
     layout.addRow(shared)
-    hint = QLabel()
-    layout.addRow(hint)
     observer = QCheckBox("就绪后打开只读工作台")
     observer.setChecked(True)
     layout.addRow(observer)
-    layout.addRow(
-        QLabel(
-            "此操作将断开上位机，仅启用本机隔离 SITL。\n手动起降与发点，生产视觉校准。媒体和外部通讯关闭。"
-        )
-    )
+    layout.addRow(QLabel("启动后断开上位机，只运行本机隔离 SITL。视觉会话由图像驱动校准。\n"
+                         "手动会话不交付巡检媒体。定时校准和样例媒体请用轻量仿真。"))
+    hint = QLabel()
+    hint.setTextFormat(Qt.TextFormat.PlainText)
+    hint.setWordWrap(True)
+    layout.addRow(hint)
+    review = QPlainTextEdit(readOnly=True)
+    review.hide()
+    layout.addRow(review)
     buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
-    buttons.accepted.connect(dialog.accept)
+    confirm = buttons.button(QDialogButtonBox.StandardButton.Ok)
+    confirm.setText("预检")
     buttons.rejected.connect(dialog.reject)
     layout.addRow(buttons)
+    session = None
 
-    models = ["factory", "strawberry_jiande", "strawberry_fuyang"]
-    layouts = ROOT / "visual_simulation/layouts"
+    def invalidate():
+        nonlocal session
+        if not review.isHidden():
+            hint.setText("本轮参数已变更，请重新预检")
+        session = None
+        review.hide()
+        confirm.setText("预检")
 
-    def select_sensor(name):
-        supported = name in models or bool(scenes.currentData())
-        egl.setEnabled(supported)
-        if not supported:
-            egl.setChecked(False)
-
-    scenes.currentTextChanged.connect(select_sensor)
+    def select_sensor():
+        key = scenes.currentData()
+        if not key:
+            return
+        # L1 choices carry a path. The original named single-aisle examples stay separate.
+        multi = Path(key).is_absolute()
+        factory = multi or key == "factory" or key.startswith("strawberry_")
+        imaging.model().item(imaging.findData("egl")).setEnabled(factory)
+        imaging.model().item(imaging.findData("ue")).setEnabled(factory and key != "factory")
+        previous = imaging.currentData()
+        if not factory:
+            imaging.setCurrentIndex(imaging.findData("opencv"))
+        elif (multi and imaging.currentData() == "opencv") or (key == "factory" and imaging.currentData() == "ue"):
+            imaging.setCurrentIndex(imaging.findData("egl"))
+        if multi:
+            rig.setCurrentIndex(rig.findData("04"))
+        shared.setChecked(multi)
+        rig.setEnabled(imaging.currentData() != "opencv")
+        hint.setText("点云与原生规划 · 不支持校准和寻码，直线对照不避障" if backend.currentData()
+                     else "odom 绝对航点 · 默认前方额外净空 0 m")
+        if imaging.currentData() != previous:
+            hint.setText(f"场景已切换，当前成像为「{imaging.currentText()}」，请核对后预检。")
 
     def import_layout():
-        path, _ = QFileDialog.getOpenFileName(dialog, "导入巡检布局", str(layouts), "布局 (*.json *.yaml *.yml)")
+        path, _ = QFileDialog.getOpenFileName(dialog, "导入巡检布局", str(LAYOUTS), "布局 (*.json *.yaml *.yml)")
         if not path:
             return
+        invalidate()
         try:
-            from .layout import load_layout
-
-            scene = load_scene(load_layout(path))
+            survey = load_layout(path)
+            scene = load_scene(survey)
         except (OSError, ValueError, TypeError, KeyError, IndexError, yaml.YAMLError) as exc:
             hint.setText(f"保留当前场景，布局不可用 · {exc}")
             return
-        name = f'{scene["name"]} · {scene["layout_hash"][:8]}'
-        scenes.addItem(name, str(Path(path).resolve()))
-        scenes.setCurrentIndex(scenes.count()-1)
-        hint.setText(f"已核验布局 · {len(scene['waypoints'])} 个航点 · 仍需检查实际提交的航线")
-
-    open_layout.clicked.connect(import_layout)
+        source = str(Path(path).resolve())
+        if scenes.findData(source) < 0:
+            scenes.addItem(f"{survey['layout_id']} · r{survey['revision']} · {scene['layout_hash'][:8]}", source)
+        scenes.setCurrentIndex(scenes.findData(source))
+        hint.setText(f"已导入 {len(scene['waypoints'])} 个航点 · 以预检冻结的修订为准")
 
     def capabilities():
-        from .workbench.settings import planner_available
-
         native = backend.currentData()
         scenes.clear()
-        scenes.addItems(["aisle"] if native else ["fuyang", "standard", "tag13", *models])
         open_layout.setEnabled(not native)
-        if not native:
-            for key, title in (("fuyang", "富阳 · 五廊"), ("jiande", "建德 · 五廊"),
-                               ("two", "两廊 · 换廊验证"), ("three", "三廊 · 自定义示例")):
-                scenes.addItem(title, str(layouts / f"{key}.json"))
         search.setEnabled(not native)
         shared.setEnabled(not native)
-        available = not native or planner_available()
-        buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(available)
-        if not available:
-            hint.setText("需以 VISUAL_SIM_AVOIDANCE=1 构建规划器和桥")
-        elif native:
-            hint.setText("点云与原生规划 · 不支持校准和寻码，直线对照不避障")
-        else:
-            hint.setText("odom 绝对航点 · 默认前方额外净空 0 m")
+        if native:
+            scenes.addItem("aisle", "aisle")
+            return
+        scenes.addItem("富阳 · 原十点简化场景", "fuyang")
+        for name in ("standard", "tag13", "factory", "strawberry_jiande", "strawberry_fuyang"):
+            scenes.addItem(name, name)
+        for title, path in layout_choices():
+            scenes.addItem(title, str(path))
 
+    def preflight_or_start():
+        """Changing an input invalidates approval. The observer owns no engineering input."""
+        nonlocal session
+        if session is not None:
+            dialog.accept()
+            return
+        try:
+            options = _manual_options(profiles.currentData(), native=backend.currentData(),
+                                      imaging=imaging.currentData(), rig=rig.currentData(),
+                                      search=search.isChecked(), shared=shared.isChecked())
+            candidate = Session(ROOT / "visual_simulation/local/stations", scenes.currentData(), options)
+            missing = resources(candidate.spec)
+            review.setPlainText(candidate.summary(missing))
+            review.show()
+            if missing:
+                hint.setText("本轮缺少必要资源，请调整选项或补齐后重新预检")
+                return
+            session = candidate
+            hint.setText("预检通过 · 实际提交时另行复核航线")
+            confirm.setText("启动手动闭环")
+        except (OSError, ValueError, TypeError, KeyError, IndexError, RuntimeError, yaml.YAMLError) as exc:
+            hint.setText(f"预检失败 · {exc}")
+
+    for selector in (scenes, profiles, backend, imaging, rig):
+        selector.currentIndexChanged.connect(invalidate)
+    search.toggled.connect(invalidate)
+    shared.toggled.connect(invalidate)
+    open_layout.clicked.connect(import_layout)
+    scenes.currentIndexChanged.connect(select_sensor)
+    imaging.currentIndexChanged.connect(lambda: rig.setEnabled(imaging.currentData() != "opencv"))
     backend.currentIndexChanged.connect(capabilities)
+    buttons.accepted.connect(preflight_or_start)
     capabilities()
-    if not dialog.exec() or not idle():
+    accepted = dialog.exec()
+    watch_on_ready = observer.isChecked()
+    dialog.deleteLater()
+    if not accepted or session is None:
         return
-    assembly = rig.currentData() if egl.isChecked() else None
-    options = load_experiment(profiles.currentData(), camera_rig=assembly, backend="egl" if assembly else None)
-    if backend.currentData():
-        options.update(native_planner=True, strategy="hover_on_obstacle", correction="off")
-    else:
-        options.update(tag_search=search.isChecked(), shared_camera=shared.isChecked())
-        if egl.isChecked():
-            options["video"].update(backend="egl", rectify=True, residual_px=0)
-    session = Session(ROOT / "visual_simulation/local/stations", scenes.currentData() or scenes.currentText(), options)
+    if not idle():
+        raise ValueError("预检后地面站状态已改变，请先结束当前会话")
     if not owner._upstream.stop():
         raise RuntimeError("上位机或轻量媒体尚未停止")
     try:
         owner._dispose_tools()
-        child = StationWindow(session, observer.isChecked())
+        child = StationWindow(session, watch_on_ready)
     except Exception:
         owner._upstream.start()
         raise

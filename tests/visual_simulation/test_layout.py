@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from visual_simulation import layout as l1
 from visual_simulation.camera import Renderer, image_camera, load_camera
 from visual_simulation.field.survey import markers
 from visual_simulation.inspection_plan import pose
@@ -24,6 +25,28 @@ from visual_simulation.layout import (
 from visual_simulation.scene import editable_scene, load_scene, save_scene
 
 EXAMPLES = Path(__file__).resolve().parents[2] / "visual_simulation" / "layouts"
+
+
+def test_layout_menus_default_to_04_and_keep_old_revisions_explicit():
+    choices = l1.layout_choices()
+    jiande = [(title, path.name) for title, path in choices if "建德" in title]
+    assert jiande == [("建德 04 · 五廊 · r2", "jiande-04.json"), ("建德 · 五廊对照 · r1", "jiande.json")]
+    names = {path.stem for _, path in choices}
+    assert {"fuyang", "two", "three", "lettuce", "pair-closed", "pair-reverse-lettuce"} <= names
+    assert "wrong-version" not in names
+    assert len(load_scene("strawberry_jiande")["waypoints"]) == 10
+
+
+@pytest.mark.parametrize("row", [
+    {"source": "../other", "title": "invalid"}, {"publish": "C:/folder"}, {"publish": "con"},
+    {"publish": "new", "fields": ["..\\other"]}, {"publish": "new", "fields": ["same", "same"]},
+    {"publish": "new", "fields": ["two:alternate"]},
+])
+def test_catalog_names_are_literal_stems_only(tmp_path, monkeypatch, row):
+    monkeypatch.setattr(l1, "LAYOUTS", tmp_path)
+    (tmp_path / "catalog.yaml").write_text(json.dumps([row]))
+    with pytest.raises(ValueError, match="文件名"):
+        l1.layout_catalog()
 
 
 @pytest.mark.parametrize(("name", "farm", "n", "bays", "species"), [

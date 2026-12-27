@@ -71,14 +71,19 @@ def sftp(lines):
                    check=True, text=True, stdout=subprocess.DEVNULL)
 
 
-def preflight():
-    """Refuse writes on an unexpected adapter, computer, SDK location or link."""
+def verify_link():
+    """Require the direct cable and pinned host, even for a read-only observer."""
     route = subprocess.check_output(
         ["ip", "route", "get", "10.10.10.2", "from", "10.10.10.1"], text=True
     )
     if " dev enp5s0 " not in route:
         raise RuntimeError(route)
     print(ps("hostname; $env:SSH_CONNECTION").stdout.strip(), flush=True)
+
+
+def preflight():
+    """Only the development workflows require the SDK and benchmark workspace."""
+    verify_link()
     sftp(["ls -l /F:/UE/Task8/SHA256SUMS.txt",
           'ls -l "/F:/Epic Games/UE_5.9/Engine/Build/BatchFiles/Build.bat"'])
 
@@ -254,7 +259,7 @@ def main():
     if args.observer_only:
         if sys.argv[1:] != ["--observer-only"]:
             parser.error("--observer-only must be used alone")
-        preflight()
+        verify_link()
         # Replace this process so closing the terminal cannot orphan the forward.
         print("启动 HZ 观察隧道 · 127.0.0.1:18785 · Ctrl+C 关闭", flush=True)
         return os.execvp("ssh", ["ssh", "-T", "-N", *LINK, "-o", "ExitOnForwardFailure=yes",

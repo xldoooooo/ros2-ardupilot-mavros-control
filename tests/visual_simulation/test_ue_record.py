@@ -11,10 +11,22 @@ import numpy as np
 import pytest
 
 from visual_simulation.camera_rig import CameraRig, ExposureClock
+from visual_simulation.inspection_plan import build_plan
 from visual_simulation.layout import default_layout, layout_digests
-from visual_simulation.recording import sha256, write_json
+from visual_simulation.recording import (
+    FLIGHT_FIELDS,
+    capture_identity,
+    sha256,
+    write_json,
+)
+from visual_simulation.replay import check_recording, recording_inputs
 from visual_simulation.ue import multicam, record, replay_delivery, sensor
-from visual_simulation.ue.bridge import ORGAN, replay_packets, replay_states
+from visual_simulation.ue.bridge import (
+    ORGAN,
+    replay_packets,
+    replay_states,
+    world_geometry,
+)
 
 
 class _Plant:
@@ -105,6 +117,7 @@ def flight(tmp_path, monkeypatch):
 def test_sparse_replay_is_independent_of_delivery_order_and_volume(tmp_path, flight):
     out = tmp_path / "replay"
     summary = record.export(flight, out, max_bin_bytes=40)
+    assert any("旧记录缺少独立航次号" in message for message in summary["warnings"])
     assert summary == json.loads((out / "summary.json").read_text())
     assert (summary["drive_count"], summary["joint_count"], summary["state_count"]) == (4, 2, 5)
     assert summary["transitions"][0]["end_t"] == 2.034
@@ -128,6 +141,58 @@ def test_sparse_replay_is_independent_of_delivery_order_and_volume(tmp_path, fli
     assert all(rows[e["global_frame"]]["source_frame"] == e["frame"] for e in index)
     with pytest.raises(ValueError, match="新目录"):
         record.export(flight, out)
+
+
+def test_recorded_rig_plan_and_mesh_are_bound_to_one_acquisition(tmp_path, flight):
+    """Keep presentation edits independent while preventing a cross-flight or cross-version join."""
+    manifest = json.loads((flight / "manifest.json").read_text())
+    scene = manifest["scene"]
+    world = scene["world"]
+    layout = world["layout"]
+    rig = json.loads((flight / "camera_rig.json").read_text())
+    plan = build_plan(layout, rig)
+    scene.update(inspection_plan=plan, waypoints=plan["waypoints"])
+    world.update(asset=str(flight / "hall.glb"), targets=plan["targets"])
+    write_json(flight / "inspection_plan.json", plan)
+    write_json(flight / "scene.yaml", dict(layout, presentation={"show_fog": False}))
+    manifest["experiment"].update(camera_rig=rig, video={"backend": "ue"})
+    manifest["run_id"] = "test-flight"
+    session = manifest["rig_pipeline"]["session_id"]
+    manifest["rig_capture"]["session_id"] = session
+    native = dict(world_geometry(world), revision=layout["revision"], binding_hash=world["crop"]["binding_hash"],
+                  layout_hash=scene["layout_hash"], session_id=session, rig_hash=rig["rig_hash"],
+                  geometry_sha256="a" * 64, organ_hash="b" * 64)
+    write_json(flight / "native.json", native)
+    pipeline = manifest["rig_pipeline"]
+    pipeline["native_sha256"] = sha256(flight / "native.json")
+    binding = dict(capture_identity(manifest, pipeline), stream="capture", t=0)
+    timeline = flight / "timeline.jsonl"
+    rows = list(map(json.loads, timeline.read_text().splitlines()))
+    _write(timeline, [binding, *rows])
+    write_json(flight / "manifest.json", manifest)
+    output = tmp_path / "bound"
+    summary = record.export(flight, output, max_bin_bytes=40)
+    assert not summary["warnings"] and summary["organ_hash"] == native["organ_hash"]
+    for state, _, captures in record.Replay(output, "fuyang").states():
+        assert all(state[k] == summary[k] == binding[k] for k in FLIGHT_FIELDS)
+        assert all(frame["session_id"] == session for frame in captures.values())
+    for key in ("run_id", "rig_hash", "session_id", "plan_hash", "hall_sha256", "binding_hash"):
+        _write(timeline, [dict(binding, **{key: "foreign"}), *rows])
+        with pytest.raises(ValueError, match="采集会话"):
+            check_recording(flight, manifest)
+    _write(timeline, [binding, *rows])
+    with pytest.raises(ValueError, match="航次号"):
+        check_recording(flight, {k: v for k, v in manifest.items() if k != "run_id"})
+    with pytest.raises(ValueError, match="采集会话"):
+        check_recording(flight, dict(manifest, rig_pipeline={k: v for k, v in pipeline.items() if k != "native_sha256"}))
+    write_json(flight / "native.json", dict(native, organ_hash="other"))
+    with pytest.raises(ValueError, match="native.json"):
+        check_recording(flight, manifest)
+    write_json(flight / "native.json", native)
+    plan["waypoints"][0]["x"] += 1
+    write_json(flight / "inspection_plan.json", plan)
+    with pytest.raises(ValueError, match="巡检计划"):
+        check_recording(flight, manifest)
 
 
 @pytest.mark.parametrize("field", ["rig_hash", "t", "source_ns", "frame", "sha256", "phase_rad",
@@ -327,11 +392,15 @@ def test_native_snapshot_binds_a_replay_to_the_recorded_mesh(tmp_path, flight, m
     geo = sha256(folder / "geometry.bin")
     write_json(folder / "scene.json", {"farm": "fuyang", "layout_hash": layout, "mesh_version": 2,
                                       "hall_hash": summary["hall_hash"], "geometry_sha256": geo,
-                                      "organ_hash": sha256(folder / "organs.bin")})
+                                      "layout_id": summary["layout_id"], "revision": summary["layout_revision"],
+                                      "binding_hash": summary["binding_hash"], "organ_hash": sha256(folder / "organs.bin")})
     scene = sha256(folder / "scene.json")
     write_json(folder / "bake.json", {"scene_sha256": scene, "geometry_sha256": geo,
                                      "sha256": sha256(folder / "static.bin")})
     assert multicam.check_data("fuyang", layout, recorded=summary)["scene_sha256"] == scene
+    for key in ("layout_id", "layout_revision", "binding_hash", "geometry_sha256", "organ_hash"):
+        with pytest.raises(ValueError, match="原生层"):
+            multicam.check_data("fuyang", layout, recorded=summary | {key: "other"})
     for mismatch in ({"mesh_version": 3}, {"hall_hash": "other"}):
         with pytest.raises(ValueError, match="原生几何版本"):
             multicam.check_data("fuyang", layout, recorded=summary | mismatch)
@@ -363,9 +432,10 @@ def test_native_snapshot_binds_a_replay_to_the_recorded_mesh(tmp_path, flight, m
 def test_missing_geometry_keeps_legacy_provenance(tmp_path, flight):
     root = tmp_path / "out"
     summary = record.export(flight, root)
-    del summary["mesh_version"], summary["hall_hash"]
+    del summary["mesh_version"], summary["hall_hash"], summary["warnings"]
     write_json(root / "summary.json", summary)
-    replay = record.Replay(root, "fuyang")
+    with pytest.warns(RuntimeWarning, match="旧分卷回放"):
+        replay = record.Replay(root, "fuyang")
     known = {"mesh_version": 2, "hall_hash": "scene"}
     states = list(multicam.samples(replay, "fuyang", "04", geometry=known))
     assert len(states) == summary["state_count"]
@@ -379,6 +449,19 @@ def test_replay_export_rejects_conflicting_native_geometry(tmp_path, flight):
     with pytest.raises(ValueError, match="mesh_version"):
         record.export(flight, tmp_path / "wrong")
     assert not (tmp_path / "wrong").exists()
+
+
+def test_preflightless_archive_preserves_known_mesh_and_sidecar_only_rig(flight):
+    manifest = json.loads((flight / "manifest.json").read_text())
+    crop = manifest["scene"]["world"]["crop"]
+    del crop["mesh_version"]
+    identity, rig = recording_inputs(flight, manifest)
+    assert identity["mesh_version"] == 1 and rig["rig_hash"] == manifest["rig_hash"]
+    assert any("网格版本" in message for message in identity["warnings"])
+    assert "camera_rig" not in manifest["experiment"]
+    crop["mesh_version"] = 999
+    with pytest.raises(ValueError, match="mesh_version"):
+        check_recording(flight, manifest)
 
 
 @pytest.mark.parametrize(("file", "field", "value"), [
@@ -508,6 +591,7 @@ def test_directory_rejects_wrong_scene_rig_and_v1(tmp_path, flight):
     ("replay-002.jsonl", "source_frame"), ("replay-002.jsonl", "gimbal_source_s"),
     ("frames.jsonl", "observer_frame"), ("frames.jsonl", "volume"), ("frames.jsonl", "frame"),
     ("frames.jsonl", "exposure_ns"), ("frames.jsonl", "seq"), ("frames.jsonl", "T_world_camera"),
+    ("frames.jsonl", "session_id"), ("frames.jsonl", "rig_hash"),
     ("frames.jsonl", "missing"),
 ])
 def test_replay_rejects_broken_digest_or_rehashed_bad_index(tmp_path, flight, file, field):

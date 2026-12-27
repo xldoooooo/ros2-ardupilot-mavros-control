@@ -104,12 +104,13 @@ def generate_examples(folder):
     if any(root.iterdir()):
         raise FileExistsError(f"请提供新目录以免覆盖已有样例 {root}")
     summary = {"invalid": _invalid(root), "rigs": {}}
-    for key in ("01", "03", "04", "04-fixed", "04-mixed"):
+    for key in ("01", "03", "04", "04-ue", "04-fixed", "04-mixed"):
         (root / key).mkdir()
         rig = editable_rig("04" if key == "04-mixed" else key)
         if key == "04-mixed":
             rig["rig_id"] = "inspection-04-mixed"
-            rig["instances"][0]["fps"] = 60
+            down = next(row for row in rig["instances"] if row["camera_id"] == "down")
+            down["fps"] = 60
         frozen = save_rig(rig, root / key / "camera_rig.json")
         summary["rigs"][key] = frozen["rig_hash"]
     points = _points()

@@ -39,7 +39,7 @@ if ($LASTEXITCODE) { throw '打包失败' }
 
 ### Windows 场地包与分卷回放
 
-以下命令只核验场地，输出到新目录，不启动 UE。
+以下命令在构建机的完整仓库里核验场地，输出到新目录，不启动 UE。构建时用已有的 [Env9 依赖](requirements-art.txt) 读取工程布局和装配。独立包运行时无需 Python、ROS 或 Ubuntu。
 
 ~~~powershell
 $python = 'F:\UE\Workspace\Env9\Scripts\python.exe'
@@ -50,9 +50,13 @@ if ($LASTEXITCODE) { throw '场地包校验失败' }
 & $python -B -m pytest -q -p no:cacheprovider 'tests/visual_simulation/test_ue_site_package.py'
 ~~~
 
-将场地绑定文件放在 data/fields/场地名/ 下。保留 layout.json、scene.json 和 organs.bin。富阳与建德没有配套回放时可以只放这三个文件。场地白名单含 fuyang、jiande、two、three-04、three-occluded 和可选的 three-clean。three-04 使用 three-clean 布局模板，保留各自的会话。
+[场地清单](../layouts/catalog.yaml) 同时控制工作台、V5 菜单以及允许发布的文件。构建机从 `data/layouts/<publish>.json` 读取模板。带 `source` 的条目可直接使用仓库内的 L1，无须在构建目录另存。若两份文件都存在，工程摘要必须相同。建德的发布文件名仍为 `jiande.json`，核验依据为[建德 04 r2](../layouts/jiande-04.json)，同名旧修订会被拒绝。打包自定义布局见[新增模板](../layouts/README.md#选图与新增模板)。
 
-同一套种植布局可能沿用不同版本的厂房。若记录摘要列有 `mesh_version` 或 `hall_hash`，打包和查看器加载时会逐项与场景核对。老记录缺少的字段不参与判定。
+将各条目的绑定文件放在 `data/fields/<fields 中的名称>/` 下。保留 `layout.json`、`scene.json` 和 `organs.bin`。富阳与建德没有配套回放时可以只放这三个文件。`three-clean` 和 `three-04` 使用同一个清洁布局模板，按各自会话独立核账。旧包允许只含 `three-04`。
+
+装配文件放在 `data/rigs/<机型>/camera_rig.json`。用项目 Python 的 `-m visual_simulation.camera_rig 04-fixed --save <目标文件>` 等命令生成完整装配。构建时比对展开后的 `rig_hash`。旧版完整编辑文件可继续使用。内置的增量声明必须先展开。独立包机库的 04 预设与历史航次的有效装配分别记录，科研曝光仍取自原航次。
+
+同一套种植布局可能沿用不同版本的厂房。构建时按指定的 `mesh_version` 从 L1 重算工程几何，核对 `hall_hash` 和器官绑定。带 `run_id` 的记录逐卷、逐行核对航次、采集会话、装配、计划及几何身份。旧包缺少航次标识或器官、网格摘要时给出提示，仍核验可用字段。有冲突时不发布。
 
 旧单卷可只放 replay.jsonl 和 replay.bin。新版单卷或多卷应另放原始 summary.json，按 volumes 顺序放齐 replay、replay-002、replay-003 等同名 .jsonl 和 .bin 文件。不要把旧版卷和新版卷混放。脚本从固定编号生成文件名，核对分卷帧数、局部帧号、全局起点、可选全局帧号、时间边界、稀疏数据长度、SHA-256、场地版本及会话。多次曝光可以引用完全相同的稀疏区间。科研曝光索引 frames.jsonl、图像和其他日志不随包分发。原始 summary.json 会保留索引文件的摘要。
 

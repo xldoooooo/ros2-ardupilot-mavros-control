@@ -33,7 +33,10 @@ def _rig(rig):
 
     # Never advance a caller's gimbal clock while checking a nominal plan.
     source = rig.snapshot if isinstance(rig, CameraRig) else rig
-    result = CameraRig("04" if source is None else source, sensors="down,gimbal_left,gimbal_right")
+    try:
+        result = CameraRig("04" if source is None else source, sensors="down,gimbal_left,gimbal_right")
+    except ValueError as exc:
+        raise ValueError(f"双侧巡检装配不可用 · {exc}") from exc
     for name in ("down", *SIDE_CAMERAS):
         if name not in result.cameras or not result.cameras[name].get("enabled", True):
             raise ValueError(f"双侧巡检缺少必需镜头 {name}")
@@ -200,6 +203,12 @@ def _check_obstructions(scene, plan, rig):
                 raise ValueError(f'{target["cell_id"]} 标牌 {ident} 在 {name} 方向受遮挡')
 
 
+def plan_hash(plan):
+    """Hash the frozen denominator itself, independent of current planner defaults."""
+    fields = {k: v for k, v in plan.items() if k != "plan_hash"}
+    return hashlib.sha256(json.dumps(fields, allow_nan=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
 def build_plan(layout, rig=None):
     """Freeze one connected task, including the expected calibration and image ledger."""
     layout = load_layout(layout)
@@ -332,8 +341,7 @@ def build_plan(layout, rig=None):
                 transitions=transitions, calibrations=jobs, search_forward_clearance_m=SEARCH_M,
                 route_length_m=round(sum(leg["length_m"] for leg in legs), 8),
                 planned_length_m=round(sum(l["end_x_m"] - l["start_x_m"] for l in lanes.values()), 8))
-    plan["plan_hash"] = hashlib.sha256(json.dumps(plan, allow_nan=False, sort_keys=True,
-                                                 separators=(",", ":")).encode()).hexdigest()
+    plan["plan_hash"] = plan_hash(plan)
     return plan
 
 

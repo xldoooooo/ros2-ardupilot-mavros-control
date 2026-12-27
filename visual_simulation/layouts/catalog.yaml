@@ -1,0 +1,14 @@
+# Local source stems are relative to this directory. Only named templates and fields may ship.
+- {source: fuyang, title: 富阳 · 五廊, publish: fuyang, fields: [fuyang]}
+- {source: jiande-04, title: 建德 04 · 五廊, publish: jiande, fields: [jiande]}
+- {source: jiande, title: 建德 · 五廊对照}
+- {source: two, title: 两廊 · 换廊验证, publish: two, fields: [two]}
+- {source: three, title: 三廊 · 自定义示例}
+- {source: lettuce, title: 生菜 · 合成预设, publish: lettuce}
+- {source: pair-closed, title: 两廊 · 东端封闭}
+- {source: pair-reverse-lettuce, title: 两廊 · 反向生菜}
+
+# Windows editor exports live in the build's data/layouts directory.
+- {publish: three-clean, fields: [three-04, three-clean]}
+- {publish: three-occluded, fields: [three-occluded]}
+- {publish: tomato}

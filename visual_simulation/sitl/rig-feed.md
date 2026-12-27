@@ -29,6 +29,14 @@ UE 需先准备匹配的协议 2 可执行文件和原生数据，设置 `VISUAL
 
 ## 磁盘抖动与收尾
 
+[空间估算](../capacity.py)按本次选择的镜头和原片保留范围计算。预检逐卷显示预计量和可用空间。`frames/`、`rig_frames/` 共享一块盘时合计一次。估算不足或读不到容量会提示，原有的空目录、挂载和写入保护仍然生效。手动会话和没有冻结巡检计划的任务按持续订阅一分钟显示，另留时间线、日志、回放和分卷空间。
+
+估算采用[双厂对照](../multihall-results.md)的 04 航次。按分卷字节数和封存图片数量折算，EGL 每像素约 0.168～0.184 字节，UE 约 0.379～0.400 字节。分别取 0.19 和 0.40 估算 JPEG 和 MJPEG。H.264 使用各镜头配置码率。多廊巡检按冻结的全航线长度、1 m/s 参考速度（有显式限速时用限速）和每个航点约 3.45 秒附加时间估算录像时长。常驻多轮乘以轮数，导航另加约 19 秒准备和收尾。
+
+未装配的单镜头按最高配置帧率计算，定姿样例按设置的保持时间。OpenCV 的 JPEG 暂用 EGL 压缩量参考，PNG 按未压缩的三通道像素量列出。图像细节、压缩质量、故障和等待会影响实际用量。先用同一后端跑短程复核，估计值不能保证容量足够。
+
+运行时的“在途 / 待写 / 累计缺失”取自各相机自己的计数器。时间线 `capture_status` 按源时钟约每秒记一次，即使本次所有镜头都拒收也会更新。待写只计尚在原片队列中的帧。已登记的丢失单独累计，未订阅时段不算丢帧。查看终态时使用 `rig_capture.cameras` 的全程峰值和最终缺失数。单次采样不能代替录像区间、曝光索引和 PTS 的逐路核验。
+
 相机完成投递后，按路把压缩原片放入独立写入队列。全场实测的集中写回曾使 150 张的下视队列饱和，又漏存 167 张。现按[各路频率](../inspection_media/handoff.py)保留 15 秒的队列容量，30 Hz 为 450 张，60 Hz 为 900 张。渲染限额仍按 0.25 秒加模拟传输延时和抖动计算。写入队列满时该帧记为 `archive_overload`。
 
 多路 UE 的下视几何标注在独立 CPU 子进程中计算。它在第一帧前接收同一物理标定和原有场景并预热，之后只收到曝光位姿、时刻和遮挡状态。归档线程逐张等待并写入结果，飞行控制和渲染均不等候标注。`annotation_s` 包含整次调用，`annotation_compute_s` 记录计算时间，`annotation_wait_s` 包含进程调度、传输和序列化。`rig_capture.cameras.down` 给出后两项的毫秒分布。
@@ -76,6 +84,6 @@ UE 另核对 `transport.json` 和 `rig_capture.ue_transport`。干净结束时�
 定向测试使用合成数据，覆盖多路阻塞与错路、停飞和媒体收尾、虚拟 Odin 套接字积压及原片一致性，无需启动飞控或 GPU。第二项在独立命名空间内用真实 ROS 2 订阅和 HTTP 客户端校验三路图片、标定及读回字节。系统拒绝创建命名空间时跳过该项。
 
 ```bash
-bash tests/run.sh --tests tests/visual_simulation/test_{rig_feed,ue_multicam,ue_record}.py
+bash tests/run.sh --tests tests/visual_simulation/test_{capacity,rig_feed,ue_multicam,ue_record}.py
 bash tests/run.sh --tests tests/visual_simulation/test_rig_subscribers.py
 ```

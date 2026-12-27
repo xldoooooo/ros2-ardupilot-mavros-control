@@ -1,6 +1,7 @@
 """Exercise HZ file selection and delivery accounting without remote access."""
 
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -8,11 +9,16 @@ from visual_simulation.ue import bench, hz
 
 
 def test_observer_is_a_dedicated_loopback_tunnel(monkeypatch):
-    """An observer cannot sync a checkout, run commands or select other ports."""
+    """An observer verifies the cable and host without requiring a remote developer workspace."""
     calls = []
-    monkeypatch.setattr(hz, "preflight", lambda: calls.append("verified"))
+
+    def verify_host(command):
+        calls.append(command)
+        return SimpleNamespace(stdout="verified")
+
+    monkeypatch.setattr(hz, "ps", verify_host)
+    monkeypatch.setattr(hz, "sftp", lambda *a: pytest.fail("remote files"))
     monkeypatch.setattr(hz.os, "execvp", lambda name, argv: calls.append((name, argv)))
-    monkeypatch.setattr(hz, "ps", lambda *a, **kw: pytest.fail("remote command"))
     monkeypatch.setattr(hz, "sync", lambda *a, **kw: pytest.fail("unexpected sync"))
     for extra in (["--output", "out"], ["--run", "unsafe"], ["--tunnel", "18786"], ["--", "-game"]):
         monkeypatch.setattr(sys, "argv", ["hz", "--observer-only", *extra])
@@ -21,9 +27,15 @@ def test_observer_is_a_dedicated_loopback_tunnel(monkeypatch):
         assert exc.value.code == 2
     assert not calls
     monkeypatch.setattr(sys, "argv", ["hz", "--observer-only"])
+    monkeypatch.setattr(hz.subprocess, "check_output", lambda *a, **kw: " dev wlan0 ")
+    with pytest.raises(RuntimeError, match="wlan0"):
+        hz.main()
+    assert not calls
+    monkeypatch.setattr(hz.subprocess, "check_output", lambda *a, **kw: " dev enp5s0 ")
     hz.main()
-    assert calls == ["verified", ("ssh", ["ssh", "-T", "-N", *hz.LINK, "-o", "ExitOnForwardFailure=yes",
-                                         "-R", "127.0.0.1:18785:127.0.0.1:18785", hz.HOST])]
+    assert calls == ["hostname; $env:SSH_CONNECTION",
+                     ("ssh", ["ssh", "-T", "-N", *hz.LINK, "-o", "ExitOnForwardFailure=yes",
+                              "-R", "127.0.0.1:18785:127.0.0.1:18785", hz.HOST])]
 
 
 def test_sync_conflicts_do_not_overwrite_edits():

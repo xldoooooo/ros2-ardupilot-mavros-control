@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import socket
+import sys
 import time
 from copy import deepcopy
 from dataclasses import replace
@@ -55,6 +56,60 @@ def bench(monkeypatch):
     window.editor.saved = window.editor.scene
     window.close()
     app.processEvents()
+
+
+def test_four_modes_share_frozen_inputs_and_only_launch_on_demand(bench, tmp_path, monkeypatch):
+    from visual_simulation import preflight
+    from visual_simulation.workbench import processes, window
+
+    launches, dialogs = [], []
+    monkeypatch.setattr(processes, "RUNS", tmp_path)
+    monkeypatch.setattr(window, "RUNS", tmp_path)
+    monkeypatch.setattr(window, "details", lambda _, title, text: dialogs.append(text))
+    monkeypatch.setattr(bench.experiment, "start", lambda exe, args: launches.append((exe, args)))
+    source = LAYOUTS / "pair-closed.json"
+    assert bench.load_scene(source)
+    modes = bench.platform_mode
+    assert {modes.itemText(i) for i in range(modes.count())} == {"快速仿真", "高保真仿真", "后台实验", "场景探索"}
+    assert modes.currentText() == "快速仿真" and bench.mode.currentText() == "本地 SITL"
+    for name, backend in (("快速仿真", "egl"), ("高保真仿真", "ue")):
+        modes.setCurrentText(name)
+        baseline = preflight.prepare("sitl", source, "refresh", load_experiment("inspection04", backend=backend), 42)
+        assert bench._input() == baseline
+        bench.preflight.click()
+        assert dialogs[-1] == preflight.describe(baseline, output=tmp_path)
+    assert not launches and not list(tmp_path.iterdir())
+    bench.start.click()
+    assert "VISUAL_SIM_UE" in bench.message.text() and not launches
+    monkeypatch.setattr(window, "resources", lambda spec: [])
+    bench.start.click()
+    assert not modes.isEnabled() and bench.pending
+    _, args = launches.pop()
+    assert args[:3] == ["-m", "visual_simulation", "run"]
+    flags = dict(zip(args[3::2], args[4::2], strict=True))
+    assert preflight.prepare(flags["--mode"], flags["--scene"], flags["--camera"],
+                             flags["--experiment"], int(flags["--seed"])) == baseline
+    bench._done(130)
+
+    monkeypatch.setenv("DISPLAY", ":99")
+    modes.setCurrentText("后台实验")
+    bench.resume = tmp_path
+    bench.start.click()
+    assert not bench.experiment.processEnvironment().contains("DISPLAY")
+    _, args = launches.pop()
+    assert args[:3] == ["-m", "visual_simulation", "batch"] and args[-1] == "--resume"
+    bench._done(130)
+    monkeypatch.setenv("VISUAL_SIM_UE_EXPLORE", sys.executable)
+    modes.setCurrentText("场景探索")
+    assert not launches
+    bench.start.click()
+    _, args = launches.pop()
+    assert "-Explore" in args and not any(arg.startswith(("-Sensor", "-Observe", "-Port")) for arg in args)
+    assert bench.experiment.processEnvironment().contains("DISPLAY")
+    layout = next(arg.split("=", 1)[1] for arg in args if arg.startswith("-LayoutFile="))
+    assert load_layout(layout) == load_layout(source)
+    bench._done(0)
+    assert bench.editing and not launches
 
 
 def test_edit_round_trip_and_rejected_layout_preserves_previous_revision(bench, tmp_path, monkeypatch):
@@ -114,6 +169,25 @@ def test_edit_round_trip_and_rejected_layout_preserves_previous_revision(bench, 
     dialog.close()
 
 
+def test_layout_dialog_preserves_physical_revision_for_presentation_changes(bench):
+    original = bench.editor.scene
+    layout = bench.editor.layout_data
+    dialog = LayoutDialog(bench, layout)
+    proposed = dict(layout, presentation={"bees": True, "petals": False})
+    displayed = dialog.validate(proposed)
+    assert displayed["world"]["layout"] == proposed
+    assert displayed["layout_digests"] == original["layout_digests"]
+    assert displayed["inspection_plan"] == original["inspection_plan"]
+    assert "更新观察窗展示" in dialog.report.text()
+    proposed = deepcopy(proposed)
+    proposed["lines"][0]["defects"] = [{"kind": "wear", "strength": .3, "seed": 1}]
+    worn = dialog.validate(proposed)
+    assert worn["world"]["layout"]["revision"] == layout["revision"] + 1
+    assert worn["layout_digests"]["route_hash"] == original["layout_digests"]["route_hash"]
+    assert "重新评分" in dialog.report.text()
+    dialog.close()
+
+
 def test_print_wear_is_not_a_calibration_edit(bench):
     assert bench.load_scene("standard")
     editor = bench.editor
@@ -128,6 +202,8 @@ def test_print_wear_is_not_a_calibration_edit(bench):
 
 def test_v5_selector_preserves_valid_map_after_bad_import_and_resolves_the_selected_rig(tmp_path, monkeypatch):
     """Stop before the owner handover. No worker, upstream or network may be opened."""
+    from PySide6.QtWidgets import QPlainTextEdit
+
     app = QApplication.instance() or QApplication([])
     owner = QWidget()
     owner._environment = None
@@ -135,44 +211,59 @@ def test_v5_selector_preserves_valid_map_after_bad_import_and_resolves_the_selec
     owner._environment_active = owner._workflow_busy = owner._communication_busy = owner._shutting_down = False
     owner._pending_commands = owner._upstream_sequence = None
     owner.auto_connect_checkbox = QCheckBox()
-    bad = tmp_path / "future.json"
-    bad.write_text(json.dumps(dict(load_layout(LAYOUTS / "three.json"), schema_version=999)))
-    choices = iter((LAYOUTS / "three.json", bad))
+    source, bad = tmp_path / "private.json", tmp_path / "future.json"
+    custom = dict(load_layout(LAYOUTS / "three.json"), revision=45, layout_id="v5-edit")
+    source.write_text(json.dumps(custom))
+    bad.write_text(json.dumps(dict(custom, schema_version=999)))
+    choices = iter((source, bad))
     monkeypatch.setattr("visual_simulation.station.QFileDialog.getOpenFileName", lambda *_a: (str(next(choices)), ""))
     selected = []
 
+    def check_resources(spec):
+        selected.append(spec)
+        return ["VISUAL_SIM_UE"] if spec["experiment"]["video"]["backend"] == "ue" else []
+
     def inspect_dialog(dialog):
         imported = next(b for b in dialog.findChildren(QPushButton) if b.text().startswith("导入布局"))
-        scenes = next(c for c in dialog.findChildren(QComboBox) if c.findText("建德 · 五廊") >= 0)
+        confirm = next(b for b in dialog.findChildren(QPushButton) if b.text() == "预检")
+        review = dialog.findChild(QPlainTextEdit)
+        scenes = next(c for c in dialog.findChildren(QComboBox) if c.findData(str(LAYOUTS / "jiande-04.json")) >= 0)
+        current = scenes.findData(str(LAYOUTS / "jiande-04.json"))
+        prior = scenes.findData(str(LAYOUTS / "jiande.json"))
+        assert current < prior and "r2" in scenes.itemText(current) and "r1" in scenes.itemText(prior)
         rig = next(c for c in dialog.findChildren(QComboBox) if c.findData("04") >= 0)
-        egl = next(b for b in dialog.findChildren(QCheckBox) if b.text().startswith("EGL"))
+        backend = next(c for c in dialog.findChildren(QComboBox) if c.findData("egl") >= 0)
+        observer = next(b for b in dialog.findChildren(QCheckBox) if "只读工作台" in b.text())
         assert not rig.isEnabled()
         imported.click()
-        current = scenes.currentData()
-        assert current == str((LAYOUTS / "three.json").resolve()) and egl.isEnabled()
-        egl.click()
-        assert rig.isEnabled()
+        assert scenes.currentData() == str(source) and backend.currentData() == "egl"
+        assert rig.isEnabled() and rig.currentData() == "04"
+        confirm.click()
+        assert "v5-edit r45" in review.toPlainText() and "8333.333" in review.toPlainText()
+        observer.click()
+        assert "启动" in confirm.text() and not dialog.result()
+        backend.setCurrentIndex(backend.findData("ue"))
+        assert confirm.text() == "预检" and review.isHidden()
+        confirm.click()
+        assert "2564.884" in review.toPlainText() and "VISUAL_SIM_UE" in review.toPlainText()
+        assert confirm.text() == "预检" and not dialog.result()
+        backend.setCurrentIndex(backend.findData("egl"))
         rig.setCurrentIndex(rig.findData("01"))
         imported.click()
-        assert current == scenes.currentData()
+        assert str(source) == scenes.currentData()
         assert any("保留当前场景" in label.text() for label in dialog.findChildren(QLabel))
-        return QDialog.DialogCode.Accepted
+        confirm.click()
+        assert "启动" in confirm.text() and not dialog.result()
+        return QDialog.DialogCode.Rejected
 
-    class EndOfSelection(Exception):
-        pass
-
-    def inspect_session(_, scene, options):
-        selected.append(Session(tmp_path, scene, options))
-        raise EndOfSelection
-
-    monkeypatch.setattr("visual_simulation.station.Session", inspect_session)
+    monkeypatch.setattr("visual_simulation.station.resources", check_resources)
     monkeypatch.setattr(QDialog, "exec", inspect_dialog)
     try:
-        with pytest.raises(EndOfSelection):
-            choose_session(owner)
-        assert selected[0].options["camera_rig"]["aircraft_id"] == "01"
-        assert selected[0].options["video"]["backend"] == "egl" and not selected[0].options["inspection"]
-        assert selected[0].scene["layout_hash"] == load_scene(LAYOUTS / "three.json")["layout_hash"]
+        choose_session(owner)
+        assert selected[-1]["experiment"]["camera_rig"]["aircraft_id"] == "01"
+        assert [s["experiment"]["video"]["backend"] for s in selected] == ["egl", "ue", "egl"]
+        assert not any(s["experiment"]["inspection"] for s in selected)
+        assert {s["scene"]["layout_hash"] for s in selected} == {load_scene(source)["layout_hash"]}
     finally:
         owner.close()
         app.processEvents()
@@ -193,25 +284,41 @@ def test_observer_rejects_stale_physical_binding(tmp_path):
 
 def test_local_observer_selects_matching_light_mode_and_reports_failed_close(bench, tmp_path, monkeypatch):
     """A detailed layer retains its own live profile. Only native halls use the 04 grid."""
+    from visual_simulation.recording import sha256
+    from visual_simulation.ue.bridge import world_geometry
+
     link = bench.world.unreal
+    link.target.setCurrentIndex(link.target.findData("local"))
     scene = bench.world.scene
     folder = tmp_path / scene["world"]["crop"]["site"]
     detail = folder / "detail"
     detail.mkdir(parents=True)
     launches, warnings = [], []
-    metadata = json.dumps({"layout_hash": scene["layout_hash"]})
+    layout = scene["world"]["layout"]
+    metadata = dict(world_geometry(scene["world"]), layout_id=layout["layout_id"],
+                    revision=layout["revision"], **scene["layout_digests"])
     monkeypatch.setenv("VISUAL_SIM_UE", str(tmp_path / "viewer"))
     monkeypatch.setenv("VISUAL_SIM_UE_DATA", str(tmp_path))
     monkeypatch.setattr(link.process, "start", lambda binary, args: launches.append(args))
     monkeypatch.setattr("visual_simulation.workbench.unreal.checked_asset", lambda *args: tmp_path)
     link.panel.warning.connect(warnings.append)
     for layer in (folder, detail):
-        (layer / "scene.json").write_text(metadata)
+        for name, key in (("geometry.bin", "geometry_sha256"), ("organs.bin", "organ_hash")):
+            (layer / name).write_bytes(b"native")
+            metadata[key] = sha256(layer / name)
+        (layer / "scene.json").write_text(json.dumps(metadata))
         link.button.setChecked(True)
         link.stop()
     assert launches[0][-2:] == ["-Mega", "-LightDownsample=1"]
     assert launches[1][-2:] == ["-Detail", "-FarmProfile=Live"]
     assert "-Mega" not in launches[1]
+    (detail / "scene.json").write_text(json.dumps(dict(metadata, mesh_version=metadata["mesh_version"] + 1)))
+    link.button.click()
+    assert not link.isListening() and len(launches) == 2 and "mesh_version" in warnings[-1]
+    (detail / "scene.json").write_text(json.dumps(metadata))
+    (detail / "organs.bin").write_bytes(b"stale")
+    link.button.click()
+    assert not link.isListening() and len(launches) == 2 and "organs.bin" in warnings[-1]
     link._finished(143)
     assert "143" in warnings[-1] and link.button.isEnabled()
 

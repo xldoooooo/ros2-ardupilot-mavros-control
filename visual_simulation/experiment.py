@@ -8,6 +8,8 @@ import yaml
 
 from .disturbances import validate as validate_disturbances
 
+EXPERIMENTS = Path(__file__).with_name("experiments")
+
 # Field reference from the saved refresh installation. This is a constant origin
 # convention in the downstream FCU odometry, not another body-frame lever arm.
 REFRESH_OFFSET = [0.085, -0.0315, 0.060]
@@ -134,7 +136,7 @@ def experiment_fields(path=None, *, base=None):
     else:
         path = Path(path).expanduser()
         if not path.is_file() and not path.suffix and path.name == str(path):
-            path = Path(__file__).with_name("experiments") / f"{path}.yaml"
+            path = EXPERIMENTS / f"{path}.yaml"
         base = path.parent
         data = yaml.safe_load(path.read_text(encoding="utf-8"))
         # Old recording snapshots predate rectification and always contained raw frames.
@@ -143,12 +145,93 @@ def experiment_fields(path=None, *, base=None):
             data["video"].setdefault("rectify", False)
     if not isinstance(data, dict):
         raise TypeError("实验需要 YAML 对象")
+    if data.get("base") == "inspection04":
+        # The UE preset shares the authored mission. Never follow a user-provided file chain.
+        del data["base"]
+        fields = yaml.safe_load((EXPERIMENTS / "inspection04.yaml").read_text(encoding="utf-8"))
+        data = {**fields, **data}
     for key in ("calibration", "camera_rig"):
         if base is not None and isinstance(data.get(key), str):
             profile = Path(data[key]).expanduser()
             if profile.suffix or len(profile.parts) > 1:
                 data[key] = str((base / profile).resolve())
     return data
+
+
+def inspection04_imaging(backend):
+    """Return just the authored rig and video choices for automatic or manual inspection."""
+    if backend not in ("egl", "ue"):
+        raise ValueError("04 巡检需要 EGL 或 UE 成像")
+    preset = "inspection04-ue" if backend == "ue" else "inspection04"
+    fields = experiment_fields(EXPERIMENTS / f"{preset}.yaml")
+    return {name: fields[name] for name in ("camera_rig", "video")}
+
+
+def standard_04(rig, backend):
+    """Only an unmodified preset can follow a backend switch automatically."""
+    from .camera_rig import load_rig
+
+    if backend not in ("egl", "ue") or not rig:
+        return False
+    if isinstance(rig, dict) and rig.get("aircraft_id") == "04":
+        # Compare the entire frozen assembly. Trusting its ID or a stale hash could lose edits.
+        try:
+            return rig == load_rig(inspection04_imaging(backend)["camera_rig"])
+        except (OSError, ValueError, TypeError, KeyError, yaml.YAMLError):
+            # A detached assembly remains usable. The comparison in preflight reports the missing reference.
+            return False
+    return isinstance(rig, str) and rig == inspection04_imaging(backend)["camera_rig"]
+
+
+def select_backend(fields, backend, *, standard=False):
+    """Update an editable experiment, leaving explicit comparison rigs untouched."""
+    video = fields["video"]
+    if video["backend"] == "ue" and backend != "ue":
+        video.pop("ue_mega", None)
+    if standard and backend in ("egl", "ue"):
+        imaging = inspection04_imaging(backend)
+        fields["camera_rig"] = imaging["camera_rig"]
+        video.update(imaging["video"])
+    video["backend"] = backend
+
+
+def rig_differences(cfg):
+    """Describe 04 comparison settings without changing a custom assembly or old snapshot."""
+    from .camera_rig import load_rig
+
+    rig, video = cfg.get("camera_rig"), cfg["video"]
+    if not rig or rig["aircraft_id"] != "04" or video["backend"] not in ("egl", "ue"):
+        return []
+    try:
+        imaging = inspection04_imaging(video["backend"])
+        standard = load_rig(imaging["camera_rig"])
+    except (OSError, ValueError, TypeError, KeyError, yaml.YAMLError) as exc:
+        return [f"保留冻结装配，无法对照标准 04 预设 · {exc}"]
+    differences = []
+    if rig["rig_hash"] != standard["rig_hash"]:
+        differences.append(f"对照装配 {rig['rig_hash'][:10]}，标准 {imaging['camera_rig']} {standard['rig_hash'][:10]}")
+        for key, field, label in (("mounts", "mount_id", "安装或关节"), ("profiles", "profile_id", "镜头型号")):
+            current = {row[field]: row for row in rig[key]}
+            reference = {row[field]: row for row in standard[key]}
+            changed = [k for k in sorted(current.keys() | reference.keys()) if current.get(k) != reference.get(k)]
+            if changed:
+                differences.append(f"{label}变更 · {', '.join(changed)}")
+        actual = {row["camera_id"]: row for row in rig["resolved"]}
+        for expected in standard["resolved"]:
+            name = expected["camera_id"]
+            if name not in actual:
+                differences.append(f"缺少标准镜头 {name}")
+                continue
+            if any(actual[name][key] != expected[key] for key in ("mount_id", "T_mount_camera")):
+                differences.append(f"{name} 安装位置或朝向变更")
+            for key, unit in (("exposure_us", "µs"), ("fps", "Hz")):
+                value = actual[name][key]
+                if value != expected[key]:
+                    differences.append(f"{name} {value} {unit}，标准 {expected[key]} {unit}")
+    grid = imaging["video"].get("ue_mega", 0)
+    if video["backend"] == "ue" and video.get("ue_mega", 0) != grid:
+        differences.append(f"UE 光照网格 {video.get('ue_mega', 0)}，标准 {grid}")
+    return differences
 
 
 def load_experiment(path=None, *, camera_rig=None, sensors=None, backend=None):
@@ -166,8 +249,10 @@ def load_experiment(path=None, *, camera_rig=None, sensors=None, backend=None):
             cfg[name].update(values)
         else:
             cfg[name] = values
-    if backend is not None:
-        cfg["video"]["backend"] = backend
+    video = cfg["video"]
+    if backend is not None and backend != video["backend"]:
+        standard = camera_rig is None and standard_04(cfg["camera_rig"], video["backend"])
+        select_backend(cfg, backend, standard=standard)
     if camera_rig is not None:
         cfg["camera_rig"] = camera_rig
     if sensors is not None:

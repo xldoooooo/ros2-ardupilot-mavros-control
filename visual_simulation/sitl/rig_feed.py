@@ -20,7 +20,7 @@ import numpy as np
 from ..camera_rig import CameraRig, ExposureClock, delivery, readout
 from ..geometry import boxes_at
 from ..inspection_media.handoff import archive_capacity, render_capacity, transient_jpeg
-from ..recording import AsyncLines
+from ..recording import AsyncLines, capture_identity, sha256
 from .rig_outputs import CameraTopics, MjpegStream, PreviewReaders
 
 # Match the existing UE loopback socket timeout; control never waits for it.
@@ -391,6 +391,8 @@ class RigFeed:
         self.drive = []
         self.media = None
         self.previews = None
+        self.latest_status = None
+        self.next_status_ns = 0
         self.finishing = False
         self.idle_since = None
         self.drained = threading.Condition()
@@ -427,6 +429,12 @@ class RigFeed:
             pipeline = {"session_id": self.clock.session_id, "exposures": "exposures.jsonl", "cameras": routes}
             if self.annotator is not None:
                 pipeline["annotation_pid"] = self.annotator.process.pid
+            native = self.rec.path / "native.json"
+            if feed.ue and native.is_file():
+                pipeline["native_sha256"] = sha256(native)
+            # Publish the small identity record before announcing a live camera session.
+            self.rec.append("capture", 0, **capture_identity(self.rec.manifest, pipeline))
+            self.rec.flush()
             self.rec.update(rig_pipeline=pipeline, **{feed.cfg["video"]["backend"] + "_device": device})
         except Exception:
             self.close()
@@ -499,11 +507,24 @@ class RigFeed:
                     reason = "camera_stopped"
                 if channel.admit(row, media, reason):
                     group[name] = (channel, row, media)
+        # Keep reporting even when every exposure was rejected. The FDM thread never polls a queue.
+        if now >= self.next_status_ns:
+            self.next_status_ns = now + 1_000_000_000  # Once per second of source time.
+            self.owner.submit(self._report_status, t, source)
         if group:
             batch = self.owner.submit(self._render, frame, pose, t, self.drive, group, gyro, blind)
             self.drive = []
             for channel, row, media in group.values():
                 channel.submit(batch, row, media, pose)
+
+    def _report_status(self, t, source):
+        """Read counters on the existing renderer and publish one complete, asynchronous snapshot."""
+        cameras = {
+            name: {"inflight": ch.inflight, "archive": ch.archive.qsize(), "missing": ch.dropped.total()}
+            for name, ch in self.channels.items()
+        }
+        self.latest_status = {"t": t, "source_s": source, "cameras": cameras}
+        self.rec.append("capture_status", **self.latest_status)
 
     def _render(self, frame, pose, t, drive, group, gyro, blind):
         """Integrate the same history once and give each lens its own final optical pose."""
@@ -635,7 +656,7 @@ class RigFeed:
             disabled = [c["camera_id"] for c in self.feed.cfg["camera_rig"]["resolved"]
                         if c["camera_id"] not in self.channels]
             capture = {
-                "origin_source_ns": self.origin_ns, "disabled": disabled,
+                "session_id": self.clock.session_id, "origin_source_ns": self.origin_ns, "disabled": disabled,
                 "idle_since": self.idle_since,
                 "exposure_writer": self.log.stats(),
                 "cameras": {name: ch.summary() for name, ch in self.channels.items()},

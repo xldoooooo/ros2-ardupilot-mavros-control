@@ -155,8 +155,34 @@ def samples(path, site, rig, sensors="all", *, start=0, count=None, stride=1,
                       session_id, events, lenses), payload
 
 
+def check_native_geometry(folder, meta, *, world=None, recorded=None):
+    """Verify the L1 mesh and physical organ table for a viewer or a research camera."""
+    expected = {}
+    bind_geometry(expected, meta)
+    expected.setdefault("mesh_version", 1)  # Native revision 1 predates the mesh_version key.
+    if "hall_hash" not in expected:
+        raise ValueError("原生场地缺少 hall_hash")
+    if world:
+        bind_geometry(expected, world_geometry(world))
+        layout = world["layout"]
+        if (meta.get("layout_id") != layout["layout_id"] or meta.get("revision") != layout["revision"]
+                or meta.get("binding_hash") != world["crop"]["binding_hash"]):
+            raise ValueError("原生层布局修订或器官绑定与场地不匹配")
+    if recorded is not None:
+        bind_geometry(expected, recorded)
+        if expected.keys() - recorded.keys():
+            warnings.warn("旧回放缺少部分原生几何信息，请另核对原航次的 GLB 摘要", RuntimeWarning)
+        for key in ("layout_hash", "layout_id", "binding_hash", "geometry_sha256", "organ_hash", "revision"):
+            source = "layout_revision" if key == "revision" else key
+            if source in recorded and key in meta and meta[key] != recorded[source]:
+                raise ValueError(f"原生层 {key} 与实录不符")
+    for name, key in (("geometry.bin", "geometry_sha256"), ("organs.bin", "organ_hash")):
+        if sha256(folder / name) != meta[key]:
+            raise ValueError(f"原生层 {name} 摘要错误")
+
+
 def check_data(site, layout_hash, world=None, *, recorded=None):
-    """Reject stale or partially copied native meshes, static lighting and organ tables."""
+    """Also require the light bake to match the verified scientific geometry."""
     if not os.getenv("VISUAL_SIM_UE_DATA"):
         raise ValueError("请指定 VISUAL_SIM_UE_DATA 原生数据目录")
     folder = Path(os.environ["VISUAL_SIM_UE_DATA"]).expanduser() / site
@@ -164,20 +190,7 @@ def check_data(site, layout_hash, world=None, *, recorded=None):
     if (meta.get("farm", site) != site or meta.get("layout_hash", legacy_layout(site)) != layout_hash):
         raise ValueError(f"{site} 原生层布局不匹配，请按本次冻结布局重新导出并烘焙")
     if "layout_hash" in meta:
-        target = {}
-        bind_geometry(target, meta)
-        target.setdefault("mesh_version", 1)  # Native revision 1 predates the mesh_version key.
-        if "hall_hash" not in target:
-            raise ValueError("原生场地缺少 hall_hash")
-        if world:
-            bind_geometry(target, world_geometry(world))
-        if recorded is not None:
-            bind_geometry(target, recorded)
-            if target.keys() - recorded.keys():
-                warnings.warn("旧回放缺少部分原生几何信息，请另核对原航次的 GLB 摘要", RuntimeWarning)
-        for name, key in (("geometry.bin", "geometry_sha256"), ("organs.bin", "organ_hash")):
-            if sha256(folder / name) != meta[key]:
-                raise ValueError(f"原生层 {name} 摘要错误")
+        check_native_geometry(folder, meta, world=world, recorded=recorded)
         bake = json.loads((folder / "bake.json").read_text(encoding="utf-8"))
         if (bake["scene_sha256"] != sha256(folder / "scene.json")
                 or bake["geometry_sha256"] != meta["geometry_sha256"]
@@ -185,7 +198,8 @@ def check_data(site, layout_hash, world=None, *, recorded=None):
             raise ValueError("UE 光照与当前几何版本不匹配")
         return dict(scene_sha256=bake["scene_sha256"], static_sha256=bake["sha256"],
                     mesh_version=meta.get("mesh_version", 1),
-                    **{k: meta[k] for k in ("layout_hash", "hall_hash", "geometry_sha256", "organ_hash")})
+                    **{k: meta[k] for k in ("layout_hash", "hall_hash", "geometry_sha256", "organ_hash")},
+                    **{k: meta[k] for k in ("layout_id", "revision", "binding_hash") if k in meta})
 
 
 @contextmanager
@@ -200,7 +214,8 @@ def session(site, layout_hash, rig, sensors, output, session_id, *, port=None, o
             if recorded is not None:
                 # The streaming reader may encounter its first declaration in a later row.
                 bind_geometry(recorded, native)
-            write_json(output / "native.json", dict(native, mega=mega, observer=observer))
+            write_json(output / "native.json", dict(native, mega=mega, observer=observer,
+                                                     session_id=session_id, rig_hash=rig["rig_hash"]))
     lenses = select(rig, sensors)
     for key, camera in lenses.items():
         if any(camera["effects"][k] for k in ("noise_std", "rolling_shutter_s")):
@@ -293,6 +308,10 @@ def replay_rig(args, output):
     session_id = str(uuid4())
     # Keep validation state separate from the immutable source summary and wire packets.
     geometry = {}
+    if isinstance(source, Replay):
+        for key in ("layout_id", "layout_revision", "binding_hash", "geometry_sha256", "organ_hash"):
+            if key in source.summary:
+                geometry[key] = source.summary[key]
     # Static landmark pairs predate geometry fields in replay rows. Their hash-bound
     # plan still declares the Qt mesh revision and must agree before any render.
     if args.replay.name == "fixed.jsonl" and (plan := args.replay.with_name("plan.json")).is_file():

@@ -27,17 +27,13 @@ from ground_station_core.models import (
 from .isolation import verify_sockets
 
 
-def strategies(options, scene):
+def strategies(options):
     """Bind the available flight strategies to one explicitly provisioned sensor stack."""
-    if options["video"]["backend"] == "egl" and scene.get("world", {}).get("model") != "factory":
-        raise ValueError("EGL 需要工厂 GLB 场景")
     if options["inspection"] or options["baseline_hold_s"]:
         raise ValueError("V5 不能与自动巡检或分段实验同时控制")
     if options["native_planner"]:
         if options["correction"] != "off" or options["tag_search"]:
             raise ValueError("V5 原生规划会话不支持校准或自动寻码")
-        if "lidar" not in scene.get("world", {}):
-            raise ValueError("V5 原生规划需要 world.lidar 扫描场景")
         # A straight run on identical geometry is an explicit operator selection.
         allowed = {
             "hover_on_obstacle": Strategy.HOVER_ON_OBSTACLE,
@@ -79,7 +75,7 @@ def check_profile(profile, allowed, snapshot, *, armed=False):
 def _ready(mission, profile, snapshot, *, armed=False, search=False):
     """Do not accept a demo CHECK_LINE reply, a missing camera, or stale search capability."""
     manifest = mission.rec.manifest
-    strategy = check_profile(profile, strategies(mission.options, manifest["scene"]), snapshot, armed=armed)
+    strategy = check_profile(profile, strategies(mission.options), snapshot, armed=armed)
     if strategy.requires_avoidance:
         lidar = getattr(mission.node, "lidar", None)
         if not manifest.get("planner") or "planner" not in mission.stack.processes or not getattr(lidar, "previous", None):
@@ -196,8 +192,9 @@ def _check_layout_path(rec, snapshot, rows, *, search=False):
     x, y, z, yaw = snapshot.task_pose
     start = {"x": x, "y": y, "z": z, "yaw_deg": math.degrees(yaw)}
     checked = check_path(scene, rows, start=start, search=search)
-    rec.event("path_preflight", "已核对手动航段与布局净空", start=start,
-              layout_hash=scene["layout_hash"], result=checked)
+    evidence = {"start": start, "layout_hash": scene["layout_hash"], "search": search, "result": checked}
+    rec.event("path_preflight", "已核对手动航段与布局净空", **evidence)
+    return evidence
 
 
 def _dispatch(mission, command, channel):
@@ -247,7 +244,9 @@ def _dispatch(mission, command, channel):
     search = validate_tag_search(before, points, command["search"])
     verify_sockets(mission.stack.processes, ctrl, node)
     rows = route_rows(points)
-    _check_layout_path(rec, before, rows, search=search)
+    # Reject an invalid edit before changing the session-local cache. A save
+    # and readback can take seconds, so its starting pose may no longer apply.
+    checked = _check_layout_path(rec, before, rows, search=search) if command["tags"] else None
     _configure(mission, points, command["tags"], command["number"])
     after = ctrl.snapshot()
     if (
@@ -258,17 +257,17 @@ def _dispatch(mission, command, channel):
     ):
         raise ValueError("核对标记时任务或租约发生变化")
     _ready(mission, profile, after, armed=True, search=search)
+    if not checked or before.task_pose != after.task_pose:
+        checked = _check_layout_path(rec, after, rows, search=search)
     _require_owner(channel)
     ticket = ctrl.request_waypoints(points, *profile, command["photo_nos"], tag_search=search)
     node.points = rows
     node.waypoint, node.last_leg = -1, None
-    rec.event("submitted", "V5 提交执行副本", ticket=ticket, request=command, points=node.points)
-    rec.update(
-        executions=[
-            *rec.manifest.get("executions", []),
-            {"ticket": ticket, "request": command, "points": node.points},
-        ]
-    )
+    execution = {"ticket": ticket, "request": command, "points": rows}
+    if checked:
+        execution["path_preflight"] = checked
+    rec.event("submitted", "V5 提交执行副本", **execution)
+    rec.update(executions=[*rec.manifest.get("executions", []), execution])
     return ticket
 
 
@@ -286,7 +285,7 @@ def serve(mission, fd, session):
     ctrl, rec, node = mission.ctrl, mission.rec, mission.node
     if not session:
         raise ValueError("缺少 V5 会话标识")
-    allowed = strategies(mission.options, rec.manifest["scene"])
+    allowed = strategies(mission.options)
     rec.update(station_id=session, driver="v5", reproduce=None)
     channel = socket.socket(fileno=fd)
     last = sequence = 0
@@ -299,8 +298,8 @@ def serve(mission, fd, session):
         rec.event("ready", "V5 就绪，等待人工操作", station_id=session, strategies=list(allowed))
         while True:
             mission.stack.check()
-            if node.feed.error or mission.telemetry.error:
-                raise RuntimeError(node.feed.error or str(mission.telemetry.error))
+            if error := node.feed.error or mission.telemetry.error or rec.timeline_error:
+                raise RuntimeError(str(error))
             if select.select([channel], [], [], 0.01)[0]:
                 packet = channel.recv(262144)
                 if not packet:
@@ -353,6 +352,7 @@ def serve(mission, fd, session):
                 "session": session,
                 "snapshot": _display_snapshot(ctrl.snapshot(), tickets),
                 "results": pending,
+                "capture_status": node.feed.rig.latest_status if node.feed.rig else None,
                 "truth": node.feed.last,
                 "time": rec.seconds(),
             }

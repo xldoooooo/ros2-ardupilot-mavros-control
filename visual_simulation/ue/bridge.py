@@ -8,8 +8,10 @@ import math
 import socket
 import struct
 import time
+import warnings
 from itertools import chain
 from pathlib import Path
+from uuid import uuid4
 
 import numpy as np
 
@@ -27,13 +29,27 @@ LOCAL_VIEWER_FLAGS = ("-NoTrace", "-NoMessaging", "-NoLiveCoding",
 # Stay within the native receiver's per-header and sparse-table allocation limits.
 MAX_HEADER = 65536
 MAX_ORGANS = 1_000_000
-OBSERVER_FIELDS = frozenset(("session_id", "source", "paused", "playback_speed", "layout_hash",
-                             "layout_id", "layout_revision", "camera_ids", "rig_hash", "gimbals", "gimbal_source_s"))
+# Only portable, read-only metadata may leave the workbench. Never send a manifest.
+OBSERVER_FIELDS = frozenset(("run_id", "session_id", "source", "paused", "playback_speed", "layout_hash",
+                             "layout_id", "layout_revision", "camera_ids", "rig_hash", "gimbals", "gimbal_source_s",
+                             "mesh_version", "hall_hash", "binding_hash", "organ_hash", "plan_hash", "source_frame"))
+REPLAY_FIELDS = OBSERVER_FIELDS | {"scene", "frame", "t", "pose", "count", "outputs", "rpm", "phase_rad",
+                                   "motor_source", "plant_source_s", "max_bend_m", "source_s", "source_ns",
+                                   "drive_index", "global_frame", "volume", "observer_frame"}
 
 
 def world_geometry(world):
     """Two mesh revisions can share every layout digest, including the organ binding."""
     return {"mesh_version": world["crop"].get("mesh_version", 1), "hall_hash": signature(world, "hall")}
+
+
+def layout_identity(world, digests):
+    """Use the same L1 identity for the record, Qt cursor and external observer."""
+    layout, crop = world["layout"], world["crop"]
+    if crop["site"] != layout["farm"] or crop.get("binding_hash") != digests["binding_hash"]:
+        raise ValueError("场地版本或器官绑定不符")
+    return dict(world_geometry(world), layout_id=layout["layout_id"], layout_revision=layout["revision"],
+                layout_hash=digests["layout_hash"], binding_hash=digests["binding_hash"])
 
 
 def bind_geometry(known, source):
@@ -48,6 +64,50 @@ def bind_geometry(known, source):
                 or (key == "hall_hash" and (not isinstance(value, str) or not value))
                 or known.setdefault(key, value) != value):
             raise ValueError(f"原生几何版本不一致或无效 {key}，请核对回放与场地数据")
+
+
+def observer_identity(world, asset, recorded=None):
+    """Bind the observer to the same hall and capture without exposing local paths."""
+    from ..layout import layout_digests
+    from ..recording import sha256
+
+    recorded = recorded or {}
+    if recorded.get("hall_sha256") and sha256(asset) != recorded["hall_sha256"]:
+        raise ValueError("重绘场馆 GLB 与航次摘要不符")
+    fields = {k: recorded[k] for k in ("run_id", "session_id", "rig_hash", "organ_hash", "plan_hash")
+              if recorded.get(k)}
+    if layout := world.get("layout"):
+        fields.update(layout_identity(world, layout_digests(layout)))
+        if any(fields[k] != recorded[k] for k in fields.keys() & recorded.keys()):
+            raise ValueError("重绘布局、网格版本或器官绑定与航次不符")
+    return fields
+
+
+def observed_pose(record, drive, cursor, metadata):
+    """Off-tick exposures reuse the last plant state, but keep their own FDM pose and joints."""
+    joint = record.at("rig", cursor, max_age=None)
+    row = drive
+    if joint:
+        truth = record.at("truth", joint["t"], max_age=0)
+        source = joint.get("source_s")
+        if truth and "seq" in truth and "source_s" in truth:
+            if truth["seq"] != joint.get("frame") or (source is not None and source != truth["source_s"]):
+                raise ValueError("云台源帧或时刻与真值不符")
+            source = truth["source_s"]
+            if joint["t"] > drive["t"]:
+                row = dict(drive, t=joint["t"], pose=truth["pose"], source_s=source)
+        elif joint["t"] > drive["t"]:
+            raise ValueError("两次物理驱动间的曝光缺少同源位姿")
+        if joint.get("gimbals"):
+            metadata["gimbals"] = joint["gimbals"]
+            if source is not None:
+                metadata["gimbal_source_s"] = source
+    truth = record.at("truth", row["t"], max_age=0)
+    if truth and "seq" in truth and "source_s" in truth:
+        if row.get("source_s", truth["source_s"]) != truth["source_s"] or truth["pose"] != row["pose"]:
+            raise ValueError("观察姿态或源时刻与真值不符")
+        metadata["source_frame"] = truth["seq"]
+    return row
 
 
 def _packet(site, header, payload, sensor):
@@ -86,6 +146,8 @@ def state_packet(site, frame, row, motion, *, sensor=None, observer=None):
         if sensor or observer.keys() - OBSERVER_FIELDS:
             raise ValueError("观察字段不能覆盖物理状态或发送相机请求")
         header.update(observer)
+        if "source_s" in row:
+            header["source_s"] = row["source_s"]
     return _packet(site, header, changes, sensor)
 
 
@@ -123,25 +185,36 @@ def replay_packets(path, site, *, sensor=None):
     if sensor is not None and Path(path).is_dir():
         raise ValueError("分卷回放的科研相机需要 --camera-rig，不能使用旧双路协议")
     for row, payload in replay_states(path, site):
-        if sensor is None and row.get("protocol_version") == 2:
-            row.pop("protocol_version")
-            row.pop("captures", None)
+        if sensor is None:
+            # Strip camera requests and local paths even when reading a legacy single file.
+            row = {key: value for key, value in row.items() if key in REPLAY_FIELDS}
         yield row["t"], _packet(site, row, payload, sensor)
 
 
-def drive_packets(world, rows):
+def drive_packets(world, rows, *, record=None, speed=1.0):
     """Run every input in sequence, including pre-roll and invalidation of missing samples."""
     site = world["crop"]["site"]
-    motion = Motion(world, Rig(checked_asset(world, "hall"), world.get("origin", [0, 0, 0])))
-    observer = {}
-    if "layout" in world:
-        from ..layout import layout_hash
+    identity = {}
+    if record is not None:
+        from ..replay import check_recording
 
-        observer["layout_hash"] = layout_hash(world["layout"])
+        identity = check_recording(record.path, record.manifest)
+        for message in identity["warnings"]:
+            warnings.warn(message, RuntimeWarning)
+    asset = checked_asset(world, "hall")
+    observer = observer_identity(world, asset, identity)
+    observer.setdefault("session_id", uuid4().hex)
+    observer.update(source="replay" if record is not None else "demo", paused=False, playback_speed=speed)
+    if record is not None:
+        observer["camera_ids"] = list(record.manifest.get("rig_pipeline", {}).get("cameras", {}))
+    motion = Motion(world, Rig(asset, world.get("origin", [0, 0, 0])))
     for index, row in enumerate(rows):
         motion.advance(row)
         if row.get("valid", True) and row.get("pose") is not None:
-            yield row["t"], state_packet(site, index, row, motion, observer=observer)
+            context = observer.copy()
+            if record is not None:
+                row = observed_pose(record, row, row["t"], context)
+            yield row["t"], state_packet(site, index, row, motion, observer=context)
 
 
 def serve(packets, port, speed):
@@ -186,12 +259,13 @@ def main():
             world = load_scene(record.manifest["scene"])["world"]
             if world["crop"]["site"] != args.scene:
                 parser.error("记录场景与 --scene 不符")
-            packets = drive_packets(world, record.streams.get("drive") or record.streams[record.pose_stream])
+            rows = record.streams.get("drive") or record.streams[record.pose_stream]
+            packets = drive_packets(world, rows, record=record, speed=args.speed)
         else:
             from ..factory.evaluate import demonstration
 
             world = load_scene("strawberry_" + args.scene)["world"]
-            packets = drive_packets(world, (demonstration(world, i / 60) for i in range(661)))
+            packets = drive_packets(world, (demonstration(world, i / 60) for i in range(661)), speed=args.speed)
         serve(packets, args.port, args.speed)
     except (OSError, KeyError, TypeError, ValueError, RuntimeError) as exc:
         parser.error(f"状态发送失败  {exc}")

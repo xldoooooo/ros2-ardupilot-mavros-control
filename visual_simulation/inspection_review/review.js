@@ -116,7 +116,7 @@ function changeRound() {
   const title = record.planned.aisles ? record.planned.aisles+" 廊巡检" : record.layout || record.name;
   by("title").textContent = [farmName(record.farm), title].filter(Boolean).join(" · ");
   by("subtitle").textContent = [record.backend?.toUpperCase(), record.legacy ? "旧双路" : "机型 " + record.aircraft,
-    record.layout, "种子 " + record.seed].filter(Boolean).join("   /   ");
+    record.layout, record.layout_revision && "r" + record.layout_revision, "种子 " + record.seed].filter(Boolean).join("   /   ");
   const c = sortie.coverage, g = sortie.clearance;
   const kpi = (label, value, unit="", kind="") => `<div><small>${label}</small><b class="${kind}">${esc(value)}<i>${esc(unit)}</i></b></div>`;
   const count = key => `${graded ? c[key].filter(x => x.complete).length : "—"} / ${record.planned[key]}`;
@@ -149,7 +149,7 @@ function changeRound() {
   by("sync").className = "tag " + (record.legacy ? "warn" : "good");
   by("sync").textContent = record.legacy ? "独立时钟" : "按曝光纳秒对齐";
   by("basis").textContent = record.legacy ? "旧双路独立曝光，邻近帧仅供观察，显示时间差。点击照片查看原片。" :
-    "同一会话、同一曝光时刻。架面与标牌按计划标注，缺失画面留空。点击画面查看原片。";
+    "同一采集会话按源曝光对齐，架面与标牌按冻结计划标注。科研原片可点击查看，录像预览单列 PTS。";
   const p = sortie.points;
   options("lane", unique(p.map(point => point.aisle_id)).map(k => [k,k]),"全部走廊");
   options("level", unique(p.map(point => point.level)).sort((a,b)=>a-b).map(k => [k,`第 ${k} 层`]),"全部层位");
@@ -370,6 +370,7 @@ function cameraView(key, row, i, token) {
   label.textContent = details.filter(Boolean).join("  ·  ");
   panel.title = `${key} · 序号 ${row.seq} · 源帧 ${row.frame}` + (row.source_s == null ? "" : ` · 源时刻 ${num(row.source_s,6)} s`);
   if (row.path) {
+    label.textContent = "科研原片 · " + label.textContent;
     img.onload = () => {
       if (revision !== token) return;
       message.hidden = true;
@@ -701,7 +702,10 @@ function renderSections() {
     sortie.changes.map(row=>[jump(row.t),row.stage==="submitted"?"任务下发":"状态变化",esc(row.ticket),
       esc((row.profile || [row.strategy,row.locked_generator,row.locked_tracker]).join(" / ")),
       esc(row.locked),esc(row.armed),esc(row.on_ground),esc(row.failsafe||"—")]));
-  const identities = [["Git",record.git],["布局",record.layout_hash],["航线",record.plan_hash],["装配",record.rig_hash],
+  const identities = [["Git",record.git],["航次",record.run_id],["采集会话",record.session_id],
+    ["源时钟起点 ns",record.origin_source_ns],["布局",record.layout_hash],["网格版本",record.mesh_version],
+    ["厂房几何",record.hall_hash],["厂房 GLB",record.hall_sha256],["器官绑定",record.binding_hash],
+    ["UE 网格",record.geometry_sha256],["UE 器官表",record.organ_hash],["计划",record.plan_hash],["装配",record.rig_hash],
     ["03 任务",sortie.command_id],["票据",sortie.ticket],["批次结果",record.outcome],["记录状态",record.status]];
   by("versions").innerHTML = table(["对象","本轮值"],identities.map(([name,value])=>[name,`<code>${esc(value)}</code>`]));
   by("links").innerHTML = [link(`run-${runID}/summary.json`,"本页统计"),

@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 
 from visual_simulation.factory.dynamics import _binary
-from visual_simulation.ue.bridge import replay_packets
+from visual_simulation.ue.bridge import observed_pose, replay_packets, world_geometry
 
 
 def read_packet(stream):
@@ -31,9 +31,113 @@ def test_replay_uses_file_offsets_and_guards_organ_binding(tmp_path):
     assert read_packet(io.BytesIO(packet)) == (dict(row, scene="fuyang", sensor="down", offset_bytes=0), change)
     with pytest.raises(ValueError, match="跨场景"):
         list(replay_packets(path, "jiande"))
+    path.write_text(json.dumps(dict(row, sensor="down", protocol_version=2, captures=[{}], path="private")) + "\n")
+    (_, packet), = replay_packets(path, "fuyang")
+    assert read_packet(io.BytesIO(packet)) == (dict(row, scene="fuyang", offset_bytes=0), change)
     path.with_suffix(".bin").write_bytes(change)
     with pytest.raises(ValueError, match="不完整"):
         list(replay_packets(path, "fuyang"))
+
+
+def test_between_ticks_keeps_plant_clock_and_selects_only_matched_exposure(tmp_path):
+    from visual_simulation.camera import load_camera
+    from visual_simulation.experiment import load_experiment
+    from visual_simulation.recording import Recorder, Recording
+    from visual_simulation.scene import load_scene
+
+    lens = load_camera("standard")
+    writer = Recorder(tmp_path / "record", load_scene("standard"), lens, lens, load_experiment(), 42, "sample")
+    tick = {"t": 1., "source_s": 3., "pose": [0., 0., 1., 0., 0., 0.]}
+    pose = [.01, 0., 1., 0., 0., 0.]
+    writer.append("truth", **tick, seq=14)
+    writer.append("truth", t=1.01, source_s=3.01, seq=15, pose=pose)
+    writer.append("rig", t=1.01, source_s=3.01, frame=15, gimbals={"left": [0., .1, 0.]})
+    writer.close("complete")
+    record = Recording(writer.path)
+    before = {}
+    assert observed_pose(record, tick, 1.009, before) == tick
+    assert before == {"source_frame": 14}
+    after = {}
+    assert observed_pose(record, tick, 1.01, after) == {"t": 1.01, "pose": pose, "source_s": 3.01}
+    assert after == {"source_frame": 15, "gimbal_source_s": 3.01, "gimbals": {"left": [0., .1, 0.]}}
+    assert tick["source_s"] == 3. and tick["pose"][0] == 0.
+    record.streams["rig"][0]["frame"] = 14
+    with pytest.raises(ValueError, match="云台源帧"):
+        observed_pose(record, tick, 1.01, {})
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(not _binary().is_file(), reason="请先构建可选植株动力学库")
+def test_hz_observer_never_starts_local_ue_or_changes_live_input(monkeypatch, tmp_path):
+    """The research executable and data deliberately cannot be used by this observer."""
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    monkeypatch.setenv("VISUAL_SIM_UE", str(tmp_path / "research"))
+    monkeypatch.setenv("VISUAL_SIM_UE_DATA", str(tmp_path / "unavailable"))
+    monkeypatch.delenv("VISUAL_SIM_UE_PORT", raising=False)
+    from PySide6.QtWidgets import QApplication
+
+    from visual_simulation.experiment import load_experiment
+    from visual_simulation.factory.evaluate import demonstration
+    from visual_simulation.workbench import unreal
+    from visual_simulation.workbench.window import LAYOUTS, WorkbenchWindow
+
+    app = QApplication.instance() or QApplication([])
+    window = WorkbenchWindow(LAYOUTS / "two.json")
+    try:
+        panel = window.world
+        link = panel.unreal
+        world = panel.scene["world"]
+        config = load_experiment("inspection04-ue")
+        link.bind(config, "v5", identity={"session_id": "capture", "run_id": "flight", "local_path": "private"})
+        panel.live_drive = [demonstration(world, i/60) for i in range(3)]
+        panel.display(panel.live_drive[0]["pose"], {}, t=0.)
+        launches = []
+        monkeypatch.setattr(link.process, "start", lambda *args: launches.append(args))
+        assert link.target.currentData() == "local"
+        link.target.setCurrentIndex(link.target.findData("hz"))
+        assert not link.isListening()
+        assert unreal.PORT == 18785
+        monkeypatch.setattr(unreal, "PORT", 0)  # Test on a private ephemeral socket.
+        link.button.click()
+        assert not launches and link.isListening() and link.serverAddress().toString() == "127.0.0.1"
+        address = ("127.0.0.1", link.serverPort())
+
+        def receive(stream):
+            app.processEvents()
+            app.processEvents()
+            return read_packet(stream)[0]
+
+        with socket.create_connection(address, timeout=5) as peer, peer.makefile("rb") as f:
+            header = receive(f)
+            assert header["source"] == "sitl" and not header["paused"]
+            assert header["session_id"] == "capture" and header["run_id"] == "flight"
+            assert header["binding_hash"] == world["crop"]["binding_hash"]
+            assert world_geometry(world).items() <= header.items()
+            assert header["rig_hash"] == config["camera_rig"]["rig_hash"]
+            assert not {"sensor", "captures", "local_path", "protocol_version"} & header.keys()
+            with monkeypatch.context() as busy:
+                busy.setattr(link.peer, "bytesToWrite", lambda: 1)
+                for row in panel.live_drive[1:]:
+                    panel.display(row["pose"], {}, t=row["t"])
+                assert link.pending and read_packet(io.BytesIO(link.pending))[0]["frame"] == 2
+            link._flush()
+            assert receive(f)["frame"] == 2
+            with monkeypatch.context() as fault:
+                fault.setattr(link.peer, "write", lambda data: len(data) - 1)
+                link.live_pause = True
+                link.present()
+                assert not link.peer and "重连" in link.button.text()
+        with socket.create_connection(address, timeout=5) as peer, peer.makefile("rb") as f:
+            held = receive(f)
+            assert held["paused"] and held["frame"] == 2 and held["session_id"] == "capture"
+            link.target.setCurrentIndex(link.target.findData("local"))
+            assert not link.isListening() and not link.button.isChecked() and f.read(1) == b""
+        link.button.click()  # Missing local data disables only the viewer.
+        assert not link.isListening() and not launches and not link.running
+        assert panel.live_drive[-1]["t"] == 2 / 60 and config == load_experiment("inspection04-ue")
+    finally:
+        window.close()
+        app.processEvents()
 
 
 @pytest.mark.integration

@@ -15,8 +15,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import yaml
-from PySide6.QtCore import QSignalBlocker, Qt, QTimer
-from PySide6.QtGui import QKeySequence, QShortcut
+from PySide6.QtCore import QSignalBlocker, Qt, QTimer, QUrl
+from PySide6.QtGui import QDesktopServices, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QFileDialog,
@@ -32,19 +32,23 @@ from PySide6.QtWidgets import (
 )
 
 from ..camera import Projection, Renderer, image_camera, load_camera, scene_camera
+from ..capacity import capture_summary
 from ..experiment import load_experiment, navigation_lenses
 from ..field import FlightReplay
 from ..frames import read_results
+from ..layout import LAYOUTS, layout_choices
 from ..line.overlay import image_result
 from ..metrics import aligned_time, export, series
+from ..preflight import describe, prepare, resources
 from ..recording import Recording, write_json
+from ..replay import check_recording, recording_inputs
 from ..scene import SCENES, load_scene, save_scene
 from .editor import ConfigDialog, PosePanel, SceneTable
 from .evidence import Evidence
 from .gimbal import GimbalPanel
 from .image_view import CameraView
 from .map_view import MapView, prepare_track
-from .processes import Child, prepare_run, run_name
+from .processes import Child, explorer, prepare_run, run_name
 from .rig_replay import RigPanel
 from .routes import compare_routes, replay_routes
 from .settings import (
@@ -53,7 +57,6 @@ from .settings import (
     RUNS,
     STRATEGY,
     Settings,
-    planner_available,
     strategy_key,
 )
 from .timeline import TraceChart, Transport
@@ -61,7 +64,8 @@ from .ui import STREAMS, STYLE, button, combo, decimal, details, label, panel, r
 from .world_panel import WorldPanel, preview_pose
 
 FILE_ERRORS = (OSError, ValueError, TypeError, IndexError, KeyError, AttributeError, yaml.YAMLError)
-LAYOUTS = PLATFORM / "layouts"  # Built-ins are templates. Save edited plans under a new name.
+# These are entry points only. The record keeps the original run mode and imaging backend.
+QUICK, FIDELITY, EXPLORE, BATCH = ("快速仿真", "高保真仿真", "场景探索", "后台实验")
 
 
 def _summary(text):
@@ -130,9 +134,9 @@ class WorkbenchWindow(QMainWindow):
         # A closed window has stopped its workers. Retaining its Quick context
         # can also break shader initialization in the next observer.
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
-        self.setWindowTitle("下视视觉工作台")
+        self.setWindowTitle("综合仿真工作台")
         self.setStyleSheet(STYLE)
-        self.options = load_experiment()
+        self.options = self.defaults = load_experiment()
         self.seed = 42
         self.scene_path = None
         self.camera = load_camera(camera)
@@ -141,6 +145,10 @@ class WorkbenchWindow(QMainWindow):
         self.frame_details = None
         self.result_count = 0
         self.pending = None
+        self.job = None
+        self.batch_plan = PLATFORM / "experiments/preview-matrix.yaml"
+        self.resume = None
+        self.last_batch = None
         self.experiment = Child(self)
         self.rviz = Child(self)
         self.refresh = QTimer(self)
@@ -165,6 +173,8 @@ class WorkbenchWindow(QMainWindow):
                 self.open_video(record)
             else:
                 self.open_record(record)
+        # Drop the splitter hint measured while every layer's action was still visible.
+        self.editor.layout().activate()
         area = QApplication.primaryScreen().availableGeometry()
         self.resize(min(1580, int(.94*area.width())), min(1000, int(.93*area.height())))
 
@@ -179,10 +189,8 @@ class WorkbenchWindow(QMainWindow):
         self.scenes = button("场景")
         scenes = QMenu(self.scenes)
         factories = scenes.addMenu("全场巡检")
-        for name, title in (("fuyang", "富阳 · 五廊"), ("jiande", "建德 · 五廊"),
-                            ("two", "两廊 · 换廊验证"), ("three", "三廊 · 自定义示例"),
-                            ("lettuce", "生菜 · 合成预设")):
-            factories.addAction(title, lambda _=False, n=name: self.load_scene(LAYOUTS / f"{n}.json"))
+        for title, path in layout_choices():
+            factories.addAction(title, lambda _=False, p=path: self.load_scene(p))
         factories.addSeparator()
         factories.addAction("打开布局或草稿…", self.pick_layout)
         scenes.addSeparator()
@@ -207,26 +215,36 @@ class WorkbenchWindow(QMainWindow):
         self.history = button("回放")
         history = QMenu(self.history)
         history.addAction("打开记录目录…    Ctrl+R", self.pick_record)
+        history.addAction("查看批次汇总与航次…", self.batch_records)
         self.examples = history.addMenu("本机示例")
         history.aboutToShow.connect(self.refresh_examples)
         self.import_log = history.addAction("从飞控 BIN 生成虚拟回放…", self.pick_log)
         history.addAction("打开实拍录像…", self.pick_video)
         self.overlay_file = history.addAction("载入 A 的离线算法结果…", self.pick_results)
         self.clone = history.addAction("从当前记录复制场景与参数", self.clone_record)
+        history.addSeparator()
+        self.review = history.addAction("核验原片并打开验收页…", lambda: self.derive("inspection_review"))
+        self.volumes = history.addAction("导出 UE 分卷回放…", lambda: self.derive("ue.record"))
         self.history.setMenu(history)
         self.history.setProperty("hasMenu", True)
         self.back = button("返回编辑", self.edit)
         self.export = button("导出", self.pick_export, tip="保存截图、帧、数据曲线与离线指标")
         self.rviz_button = button("RViz2", self.toggle_rviz)
         self.settings = button("实验设置", self.configure)
+        self.platform_mode = combo([QUICK, FIDELITY, EXPLORE, BATCH], tip="切换模式只改变下一次启动的配置。")
+        self.plan = button("选择计划…", self.pick_plan, tip="重新选择计划，开始一个新批次")
+        self.continue_batch = button("续跑目录…", self.pick_resume, tip="选择保留 plan.json 的批次目录")
+        self.preflight = button("预检", self.check, tip="核对生效参数、资源和容量，不启动控制")
         self.mode = combo(["几何样例", "本地 SITL", "定姿样例"],
                           tip="几何样例按航点生成已知轨迹。定姿样例取当前 FCU 位姿。SITL 使用隔离的本机飞控和机载节点。")
+        self.mode.setCurrentIndex(1)
         self.start = button("启动实验", self.launch, name="start")
         self.stop = button("停止", self.stop_run, name="stop")
         bar, bar_layout = panel("bar", horizontal=True, padding=10)
-        bar_layout.addLayout(row(label("下视视觉工作台", "title"), self.badge, None, self.scenes,
+        bar_layout.addLayout(row(label("综合仿真", "title"), self.badge, None, self.scenes,
                                  self.history, self.back, self.export, self.rviz_button,
-                                 self.settings, self.mode, self.start, self.stop))
+                                 self.platform_mode, self.plan, self.continue_batch,
+                                 self.settings, self.mode, self.preflight, self.start, self.stop))
         layout.addWidget(bar)
 
         frame, body = panel("body", padding=0)
@@ -280,6 +298,7 @@ class WorkbenchWindow(QMainWindow):
             self.transport.playback.connect(self.world.unreal.present, Qt.ConnectionType.QueuedConnection)
             self.transport.realtime.connect(self.world.unreal.present, Qt.ConnectionType.QueuedConnection)
         self.image = CameraView()
+        self.image.setMinimumHeight(90)  # Allow space for both side images on a 720p screen.
         image_panel, image_box = panel()
         image_box.addLayout(self.image.toolbar)
         image_box.addWidget(self.image, 1)
@@ -317,7 +336,11 @@ class WorkbenchWindow(QMainWindow):
         body.addWidget(self.sections, 1)
         body.addWidget(self.transport)
         self.tip = _summary("")
-        body.addWidget(self.tip)
+        self.capture = label("")
+        self.capture.hide()
+        footer = row(self.capture, self.tip)
+        footer.setStretch(1, 1)
+        body.addLayout(footer)
 
     def _connect(self):
         for component in (self.editor, self.map, self.image, self.evidence):
@@ -349,9 +372,10 @@ class WorkbenchWindow(QMainWindow):
         self.evidence.seek.connect(self.transport.seek)
         self.evidence.filtered.connect(self._filter_events)
         self.alignment.currentIndexChanged.connect(self.align)
-        self.mode.currentIndexChanged.connect(self.controls)
+        self.platform_mode.currentTextChanged.connect(self.choose_mode)
+        self.mode.currentIndexChanged.connect(self.choose_mode)
         self.world.mode.currentIndexChanged.connect(self._view_tip)
-        self.experiment.message.connect(self.evidence.log.appendPlainText)
+        self.experiment.message.connect(self.progress)
         self.rviz.message.connect(self.evidence.log.appendPlainText)
         self.experiment.ended.connect(self._done)
         self.rviz.ended.connect(self._rviz_done)
@@ -386,10 +410,13 @@ class WorkbenchWindow(QMainWindow):
         if manifest:
             self.options = manifest["experiment"]
             if self.world.unreal:
-                self.world.unreal.bind(self.options, manifest["station_id"])
+                identity = manifest.get("rig_pipeline", {})
+                self.world.unreal.bind(self.options, identity.get("session_id", manifest["station_id"]),
+                                       identity=identity)
         for shortcut in self.findChildren(QShortcut):
             shortcut.setEnabled(False)
         for widget in (self.start, self.stop, self.mode, self.scenes, self.history, self.settings, self.export,
+                       self.platform_mode, self.preflight, self.plan, self.continue_batch,
                        self.rviz_button, self.bottom, self.image.lens):
             widget.hide()
         self.live_controls.show()
@@ -451,22 +478,73 @@ class WorkbenchWindow(QMainWindow):
             self.image.clear("缺少位姿或场景资源")
         self.map.display(0. if t is None else t, rows, footprint)
 
+    def _preset(self, scene):
+        """Apply defaults only until the operator configures or clones an experiment."""
+        high = self.platform_mode.currentText() == FIDELITY
+        if not high and self.mode.currentIndex() != 1:
+            return load_experiment()
+        if scene.get("layout_hash"):
+            return load_experiment("inspection04", backend="ue" if high else "egl")
+        if high or scene.get("world", {}).get("model") == "factory":
+            return load_experiment({"video": {"backend": "ue" if high else "egl", "rectify": True,
+                                              "residual_px": 0}})
+        return load_experiment()
+
+    def choose_mode(self):
+        """Switch the imaging preset without starting services or discarding explicit overrides."""
+        selection = self.platform_mode.currentText()
+        if selection not in (QUICK, FIDELITY):
+            self.controls()
+            return
+        if selection == FIDELITY:
+            with QSignalBlocker(self.mode):
+                self.mode.setCurrentIndex(1)
+        try:
+            if self.options is self.defaults:
+                self.options = self.defaults = self._preset(self.editor.scene)
+            else:
+                current = self.options["video"]["backend"]
+                if selection == FIDELITY or current == "ue":
+                    options = load_experiment(self.options)
+                    if not options["camera_rig"]:
+                        options["video"].update(rectify=True, residual_px=0)
+                    self.options = load_experiment(options, backend="ue" if selection == FIDELITY else "egl")
+        except FILE_ERRORS as exc:
+            with QSignalBlocker(self.platform_mode):
+                self.platform_mode.setCurrentText(FIDELITY if self.options["video"]["backend"] == "ue" else QUICK)
+            self.warn(str(exc))
+            self.controls()
+            return
+        self._scene_changed(self.editor.scene)
+
     def controls(self):
         """Keep the running, frozen, playback, raw footage and editing modes distinct."""
         running = self.experiment.running or self.pending is not None
+        selection = self.platform_mode.currentText()
         replaying = self.record is not None
         video = self.video is not None
         self.bottom.setVisible(not video)
         self.map_panel.setVisible(not video)
         self.bottom.setCurrentWidget(self.editors if self.editing else self.analysis)
-        self.scenes.setEnabled(not running)
+        self.scenes.setEnabled(not running and (not self.editing or selection != BATCH))
         self.history.setEnabled(not running)
-        self.import_log.setEnabled(self.editing)
+        self.import_log.setEnabled(self.editing and selection == QUICK)
         self.clone.setEnabled(replaying and not running)
+        self.review.setEnabled(replaying and not running and bool(self.record.manifest["experiment"].get("inspection")))
+        self.volumes.setEnabled(replaying and not running and bool(self.record.manifest["scene"].get("world", {}).get("crop")))
         self.overlay_file.setEnabled(replaying and not running)
         self.back.setVisible(not self.editing)
         self.back.setEnabled(not running)
         self.start.setEnabled(self.editing)
+        self.start.setText({EXPLORE: "打开探索", BATCH: "续跑" if self.resume else "执行计划"}.get(selection, "启动实验"))
+        self.platform_mode.setEnabled(self.editing)
+        for widget in (self.start, self.stop, self.preflight, self.platform_mode):
+            widget.setVisible(not self.attached and (self.editing or running))
+        self.mode.setVisible(self.editing and selection == QUICK)
+        self.settings.setVisible(self.editing and selection in (QUICK, FIDELITY))
+        self.plan.setVisible(self.editing and selection == BATCH)
+        self.continue_batch.setVisible(self.editing and selection == BATCH)
+        self.preflight.setEnabled(self.editing)
         self.settings.setEnabled(self.editing)
         self.mode.setEnabled(self.editing)
         self.stop.setEnabled(running and not self.experiment.stopping)
@@ -482,11 +560,18 @@ class WorkbenchWindow(QMainWindow):
         self.image.info.setVisible(video or replaying)
         self.image.source.setVisible(self.other is not None)
         self.image.overlay.setVisible(not video)
+        capture = capture_summary(self.record) if self.record else ""
+        self.capture.setText(capture)
+        self.capture.setVisible(bool(capture))
         frozen = running and replaying and not self.transport.freeze.isChecked()
         self.badge.setObjectName("frozen" if frozen else "badge")
         self.badge.style().unpolish(self.badge)
         self.badge.style().polish(self.badge)
-        if self.editing:
+        if self.job:
+            self.badge.setText(self.job)
+            self.context.setText(str(self.pending))
+            self.tip.setText("仅管理本次启动的子进程。进度和检查结果见日志。")
+        elif self.editing:
             self.badge.setText("编辑预览")
             opts = f"种子 {self.seed}   ·   {self.options['video']['fps']:g} Hz"
             if rig := self.options.get("camera_rig"):
@@ -499,7 +584,17 @@ class WorkbenchWindow(QMainWindow):
             if layout := self.editor.scene.get("world", {}).get("layout"):
                 name += f"   ·   {len(layout['aisles'])} 廊   ·   修订 {layout['revision']}"
             lens = rig["rig_id"] if rig else self.camera["name"]
-            self.context.setText(f"{name}    /    {lens}    ·    {opts}    ·    {action}")
+            backend = self.options["video"]["backend"].upper()
+            if selection == BATCH:
+                target = f"续跑 {self.resume}" if self.resume else "新批次"
+                self.context.setText(f"{self.batch_plan.name} · {target} · 以计划为准，不使用下方编辑值")
+            elif selection == EXPLORE:
+                site = name if layout else "UE 内选场"
+                self.context.setText(f"{site} · UE 独立漫游 · 无 SITL、无科研采集 · Windows 离线使用 Explore.cmd")
+            else:
+                source = "自动" if self.mode.currentIndex() == 1 else "无飞控"
+                scope = "巡检记录" if self.options["inspection"] else "观测记录"
+                self.context.setText(f"{name} / {lens} · {backend} · {source} · {scope} · {opts} · {action}")
             self._view_tip()
         elif video:
             self.badge.setText("实拍回放")
@@ -511,10 +606,12 @@ class WorkbenchWindow(QMainWindow):
             else:
                 self.badge.setText("记录回放")
             m = self.record.manifest
-            title = _mode_name(m)
-            status = {"complete": "完成", "running": "运行中", "cancelled": "已停止", "failed": "失败"}
+            backend = m["experiment"].get("video", {}).get("backend", "opencv")
+            title = f"{backend.upper()} · {_mode_name(m)}"
+            status = {"complete": "完成", "running": "运行中", "cancelled": "已停止",
+                      "interrupted": "异常中断", "failed": "失败"}
             state = status.get(m["status"], m["status"])
-            description = f"{m['scene']['name']}   /   {m['camera']['name']}   ·   {title}   ·   {state}"
+            description = f"{m['scene']['name']} · {state} · {title} · {m['camera']['name']}"
             if self.other:
                 description = f"A  {description}      B  {_mode_name(self.other.manifest)}"
             self.context.setText(description)
@@ -596,7 +693,7 @@ class WorkbenchWindow(QMainWindow):
                 return
             self.seed = self.editor.seed = seed
             self.options = options
-            self.mode.setCurrentIndex(1)
+            self._match_mode()
             self.set_camera(camera)
             self.tip.setText(f"13.22 米 · {case['title']}    选择“启动实验”在本机隔离 SITL 完成起飞、三航点和降落。")
         except FILE_ERRORS as exc:
@@ -620,6 +717,8 @@ class WorkbenchWindow(QMainWindow):
                 self.scene_path = path
         if scene.get("layout_hash"):
             self.world.mode.setCurrentIndex(0)
+        if self.options is self.defaults:
+            self.options = self.defaults = self._preset(scene)
         self.editor.set_scene(scene)
         self.map.fit()
         self.home()
@@ -679,10 +778,16 @@ class WorkbenchWindow(QMainWindow):
         dialog = Settings(self, self.options, self.seed)
         if dialog.exec():
             self.options = dialog.options
-            if self.options["camera_rig"] or self.options["inspection"]:
-                self.mode.setCurrentIndex(1)
+            needs_sitl = self.options["video"]["backend"] != "opencv" or self.options["inspection"]
+            self._match_mode(1 if needs_sitl else self.mode.currentIndex())
             self.seed = self.editor.seed = dialog.seed.value()
             self._scene_changed(self.editor.scene)
+
+    def _match_mode(self, source=1):
+        """Reflect a complete experiment without applying a second set of defaults."""
+        with QSignalBlocker(self.platform_mode), QSignalBlocker(self.mode):
+            self.platform_mode.setCurrentText(FIDELITY if self.options["video"]["backend"] == "ue" else QUICK)
+            self.mode.setCurrentIndex(source)
 
     def _preview_camera(self, scene):
         """Honor a navigation instance's own mount and output grid when one is selected."""
@@ -768,8 +873,8 @@ class WorkbenchWindow(QMainWindow):
             self.options["calibration"] = str(sensor if sensor.is_file() else self.record.path / "calibration.yaml")
         self.seed = self.editor.seed = manifest["seed"]
         self.editor.saved = self.editor.scene
+        self._match_mode(1 if manifest["mode"] == "sitl" else 0)
         self.load_scene(manifest["scene"])
-        self.mode.setCurrentIndex(1 if manifest["mode"] == "sitl" else 0)
         if manifest["mode"] == "sample" and self.options["sample"]["pose"] is not None:
             self.pose.move(self.options["sample"]["pose"])
             self.mode.setCurrentIndex(2)
@@ -894,21 +999,19 @@ class WorkbenchWindow(QMainWindow):
     def open_record(self, path, *, live=False):
         try:
             record = Recording(_directory(path))
-            scene = load_scene(record.manifest["scene"])
+            identity, rig = recording_inputs(record.path, record.manifest)
+            options = record.manifest["experiment"]
+            if rig:
+                options["camera_rig"] = rig
+            frozen = record.manifest["scene"]
+            scene = load_scene(frozen, rig=rig if options.get("inspection") else None)
             load_camera(record.manifest["camera"])
             layout_hash = record.manifest.get("layout_hash", record.manifest["scene"].get("layout_hash"))
             if layout_hash and layout_hash != scene.get("layout_hash"):
                 raise ValueError("记录布局摘要与场地快照不匹配")
-            options = record.manifest["experiment"]
-            rig = options.get("camera_rig")
-            if rig is not None or record.manifest.get("rig_hash"):
-                from ..camera_rig import CameraRig
-
-                if not isinstance(rig, dict) or not rig.get("rig_hash"):
-                    raise ValueError("记录缺少冻结的相机装配，不能使用当前预设替代")
-                assembly = CameraRig(rig, options.get("sensors", "all"))
-                if record.manifest.get("rig_hash", assembly.rig_hash) != assembly.rig_hash:
-                    raise ValueError("记录相机摘要与装配快照不匹配")
+            if "inspection_plan" in frozen:
+                # Check the geometry above, but never replace a recorded route with today's planner.
+                scene = frozen
         except FILE_ERRORS as exc:
             self.warn(f"无法载入记录  {exc}")
             return False
@@ -918,14 +1021,17 @@ class WorkbenchWindow(QMainWindow):
         self.world.set_scene(scene, record.manifest.get("image_camera", record.manifest["camera"]),
                              rig=rig, sensors=options.get("sensors", "all"))
         if self.world.unreal:
-            self.world.unreal.bind(options, record.manifest.get("station_id"))
+            self.world.unreal.bind(options, identity.get("session_id"), identity=identity)
         if live:
             owned = self.pending is not None and self.pending.resolve() == record.path.resolve()
             self.rig_panel.load(record, live=True, owned=owned)
         else:
             self._load_products(record)
+        warnings = [] if live else list(identity["warnings"])
         if record.changed_assets():
-            self.warn("纹理缺失或版本有变化，原始图像仍可回放。复现实验前请核对素材哈希。")
+            warnings.append("纹理缺失或版本有变化，原始图像仍可回放。复现实验前请核对素材哈希。")
+        if warnings:
+            self.warn(" · ".join(warnings))
         self.evidence.setCurrentIndex(0)
         if record.manifest["mode"] == "flight":
             self.trace.group.setCurrentText("实飞轨迹")
@@ -952,7 +1058,12 @@ class WorkbenchWindow(QMainWindow):
 
     def compare_to(self, path):
         try:
-            self.other = Recording(_directory(path)) if path else None
+            other = Recording(_directory(path)) if path else None
+            if other:
+                identity = check_recording(other.path, other.manifest)
+                if identity["warnings"]:
+                    self.warn("对比记录 · " + " · ".join(identity["warnings"]))
+            self.other = other
         except FILE_ERRORS as exc:
             self.warn(f"无法读取对比记录  {exc}")
             return
@@ -1172,51 +1283,154 @@ class WorkbenchWindow(QMainWindow):
                                                     "experiment": self.options, "seed": self.seed})
         self.tip.setText(f"导出完成    {target}")
 
-    def launch(self, *, flight=None):
-        """Start a fresh CLI process, never a test script or an in-process vehicle client."""
+    def pick_plan(self):
+        path, _ = QFileDialog.getOpenFileName(self, "选择实验计划", str(self.batch_plan.parent),
+                                              "批处理计划 (*.yaml *.yml *.json)")
+        if path:
+            self.batch_plan = Path(path)
+            self.resume = None
+            self.controls()
+
+    def pick_resume(self):
+        path = QFileDialog.getExistingDirectory(self, "选择该计划上一次的批次目录", str(self.last_batch or RUNS))
+        if path:
+            if not (Path(path) / "plan.json").is_file():
+                self.warn("请选择含 plan.json 的批次目录。")
+                return
+            self.resume = Path(path)
+            self.controls()
+
+    def batch_records(self):
+        """Read the batch runner's summary and open one of its existing records."""
+        path = QFileDialog.getExistingDirectory(self, "批次目录", str(self.last_batch or RUNS))
+        if not path:
+            return
+        try:
+            root = Path(path).resolve()
+            report = json.loads((root / "batch.json").read_text())
+            summary = json.loads((root / "summary.json").read_text())
+            records = {}
+            for item in report:
+                folder = (root / item.get("record", item["name"])).resolve()
+                if folder.parent != root:
+                    raise ValueError("批次记录不在当前目录")
+                records[f"{item['name']}  ·  {item['outcome']}"] = folder
+            name, ok = QInputDialog.getItem(self, "批次汇总 · 打开航次",
+                                            "   ".join(f"{k} {v}" for k, v in summary.items()),
+                                            list(records), 0, False)
+            if ok:
+                self.open_record(records[name])
+        except FILE_ERRORS as exc:
+            self.warn(f"无法打开批次  {exc}")
+
+    def _input(self, flight=None):
+        """Use exactly the CLI's physical and algorithm lenses, plan and runtime requirements."""
+        mode = "flight" if flight else ("sample", "sitl", "sample")[self.mode.currentIndex()]
+        options = load_experiment(self.options)
+        if flight:
+            options = load_experiment({"video": options["video"], "calibration": options["calibration"]})
+        elif mode == "sample":
+            options["sample"]["pose"] = self.pose.pose() if self.mode.currentIndex() == 2 else None
+        return prepare(mode, self.editor.scene, self.camera, options, self.seed)
+
+    def check(self):
+        """Show effective inputs before dispatch, without allocating a recording."""
         if not self.editing:
             return
         try:
-            mode = ("sample", "sitl", "sample")[self.mode.currentIndex()]
-            self.world.demo.setChecked(False)
-            options = load_experiment(self.options)
-            if options["video"]["backend"] == "egl" and (
-                flight or mode != "sitl" or self.editor.scene.get("world", {}).get("model") != "factory"
-            ):
-                raise ValueError("EGL 成像需选择工厂 GLB 场景和 SITL，其他模式请取消 EGL。")
-            if options["video"]["backend"] == "ue" and (
-                flight or mode != "sitl" or not self.editor.scene.get("world", {}).get("crop")
-            ):
-                raise ValueError("UE 科研成像需要本地 SITL 和已导出的种植场景。")
-            if mode == "sitl" and self.editor.scene.get("layout_hash"):
-                from ..sitl.mission import layout_preflight
+            selection = self.platform_mode.currentText()
+            if selection == BATCH:
+                self._batch(preflight=True)
+                return
+            if selection == EXPLORE:
+                program, args = explorer(self.editor.scene, self.temp.name)
+                text = f"{self.context.text()}\n{program}\n{' '.join(args)}"
+            else:
+                text = describe(self._input(), output=RUNS)
+            details(self, selection + " · 预检", text)
+        except (RuntimeError, *FILE_ERRORS) as exc:
+            self.warn(f"预检未通过  {exc}")
 
-                layout_preflight(self.editor.scene, options)
-            if not flight and options["native_planner"]:
-                if "lidar" not in self.editor.scene.get("world", {}):
-                    raise ValueError("原生规划实验需要配置 world.lidar，例如 aisle 场景。")
-                if not planner_available():
-                    raise ValueError("未找到原生规划器和桥，请以 VISUAL_SIM_AVOIDANCE=1 构建隔离副本。")
-            if flight:
-                options = load_experiment({"video": options["video"], "calibration": options["calibration"]})
-            elif mode == "sample":
-                options["sample"]["pose"] = self.pose.pose() if self.mode.currentIndex() == 2 else None
-            camera = navigation_lenses(options)[0] if options.get("camera_rig") else self.camera
-            output, args = prepare_run(self.editor.scene, camera, mode, options, self.seed, flight=flight)
-            self.experiment.launch(args)
+    def _batch(self, *, preflight=False):
+        output = self.resume or (RUNS / f"batch-{run_name()}")
+        args = ["batch", str(self.batch_plan), "--output", str(output)]
+        if self.resume:
+            args.append("--resume")
+        if preflight:
+            args.append("--preflight")
+        self._start(output, args, job="批次预检" if preflight else BATCH)
+
+    def derive(self, module):
+        """Export from the current recording, never the mutable editor."""
+        if self.pending or not self.record:
+            return
+        try:
+            check_recording(self.record.path, self.record.manifest)
+            review = module == "inspection_review"
+            name = "review" if review else "replay"
+            output = self.record.path.with_name(f"{self.record.path.name}-{name}-{run_name()}")
+            args = [str(self.record.path), "--output", str(output)]
+            if review:
+                args.append("--verify-images")
+            self._start(output, args, job="核验原片" if review else "导出 UE 回放", module="visual_simulation." + module)
         except (RuntimeError, *FILE_ERRORS) as exc:
             self.warn(str(exc))
-            return
-        self.pending = output
+
+    def _start(self, output, args, *, job=None, **kwargs):
+        self.world.demo.setChecked(False)
         self.banner.hide()
         self.evidence.log.clear()
         self.evidence.setCurrentWidget(self.evidence.log)
-        self.refresh.start()
+        self.experiment.launch(args, **kwargs)
+        self.pending, self.job = output, job
+        if not job:
+            self.refresh.start()
         self.controls()
+
+    def launch(self, *, flight=None):
+        """Delegate every run to an existing entry point with a frozen input snapshot."""
+        if not self.editing:
+            return
+        try:
+            selection = self.platform_mode.currentText()
+            if not flight and selection == EXPLORE:
+                folder = Path(self.temp.name)
+                program, args = explorer(self.editor.scene, folder, freeze=True)
+                self._start(folder, args, job=EXPLORE, executable=program)
+                return
+            if not flight and selection == BATCH:
+                self._batch()
+                return
+            spec = self._input(flight)
+            missing = resources(spec)
+            if missing:
+                raise ValueError("预检未通过 · " + " · ".join(missing))
+            options = spec["experiment"]
+            if options["calibration"]:
+                options["calibration"] = spec["calibration"]
+            output, args = prepare_run(spec["scene"], self.camera, spec["mode"], options, self.seed, flight=flight)
+            self._start(output, args)
+        except (RuntimeError, *FILE_ERRORS) as exc:
+            self.warn(str(exc))
+
+    def progress(self, text):
+        self.evidence.log.appendPlainText(text)
+        if self.job:
+            self.tip.setText(text.splitlines()[-1][:140])
+        elif "正在收尾" in text:
+            self.badge.setText("采集结算")
+        elif "已经就绪" in text:
+            self.badge.setText("闭环就绪")
+        if self.record and not self.transport.freeze.isChecked():
+            for line in text.splitlines():
+                if "在途/待写/" in line:
+                    self.capture.setText(line.strip())
+                    self.capture.show()
 
     def stop_run(self):
         self.experiment.stop()
         self.stop.setEnabled(False)
+        self.badge.setText("正在停止")
         self.tip.setText("已请求实验进程停止并清理，正在等待终态。")
 
     def _tick(self, *, final=False):
@@ -1244,6 +1458,9 @@ class WorkbenchWindow(QMainWindow):
 
     def _done(self, code):
         self.refresh.stop()
+        if self.job:
+            self._job_done(code)
+            return
         self._tick(final=True)
         if self.record:
             self._load_products(self.record)
@@ -1257,9 +1474,34 @@ class WorkbenchWindow(QMainWindow):
             self.redraw()
         self.controls()
         if code and not self.experiment.stopping:
-            self.warn(self.experiment.last_line or f"实验未成功结束，进程退出码为 {code}。")
+            error = self.record.manifest.get("error") if self.record else None
+            self.warn(error or self.experiment.last_line or f"实验未成功结束，进程退出码为 {code}。")
         elif self.record and self.record.manifest["mode"] != "flight":
             self.tip.setText(f"本次记录    {self.record.path}")
+        self._finish_close()
+
+    def _job_done(self, code):
+        """Keep CLI reports available after the child exits, including interrupted batches."""
+        job, output = self.job, self.pending
+        self.pending = self.job = None
+        if job == BATCH and (output / "plan.json").is_file():
+            self.last_batch = output
+            self.resume = output if code else None
+        self.controls()
+        if self.experiment.stopping:
+            self.tip.setText(f"{job} 已停止 · {output}")
+        elif code:
+            self.warn(self.experiment.last_line or f"{job} 退出码 {code}")
+        elif job == "批次预检" and not self.closing:
+            details(self, "批次预检", self.evidence.log.toPlainText())
+        elif job == EXPLORE:
+            self.tip.setText("场景探索已结束。请通过场景菜单导入 UE 导出的布局。")
+        else:
+            self.tip.setText(f"{job} 已完成 · {output}")
+            if job == "核验原片" and not self.closing:
+                page = output / "index.html"
+                if not page.is_file() or not QDesktopServices.openUrl(QUrl.fromLocalFile(str(page))):
+                    self.warn(f"请手动打开本地验收页  {page}")
         self._finish_close()
 
     def _cursor(self, t):

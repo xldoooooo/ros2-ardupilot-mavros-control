@@ -21,6 +21,7 @@ from visual_simulation.camera_rig import (
     readout,
     save_rig,
 )
+from visual_simulation.cameras import schema
 from visual_simulation.cameras.examples import generate_examples, project
 from visual_simulation.factory.rig import suspension
 
@@ -322,6 +323,34 @@ def test_frozen_run_ignores_later_edits_and_known_unselected_joint():
     assert rig.poses(LEVEL, commands={"gimbal": [.1, 0]})["down"][0, 3] == .107
 
 
+def test_one_mount_edit_propagates_to_04_variants_but_not_exchange_snapshots(tmp_path, monkeypatch):
+    """Move one pivot by 3 mm in the standard file, then regenerate the portable presets."""
+    keys = ("04", "04-ue", "04-fixed")
+    old = save_rig("04-ue", tmp_path / "previous.json")
+    before = cameras(old)
+    for key in keys:
+        (tmp_path / key).mkdir()
+        relative = f"{key}/camera_rig.json"
+        (tmp_path / relative).write_bytes((schema.CAMERAS / relative).read_bytes())
+    monkeypatch.setattr(schema, "CAMERAS", tmp_path)
+    path = tmp_path / "04/camera_rig.json"
+    draft = json.loads(path.read_bytes())
+    mount = next(row for row in draft["mounts"] if row["mount_id"] == "gimbal2")
+    mount["T_parent_mount"][0][3] += .003
+    path.write_text(json.dumps(draft))
+    for key in keys:
+        published = save_rig(key, tmp_path / f"{key}.json")
+        assert "base" not in published and mount in published["mounts"]
+        assert published["profiles"] == draft["profiles"]
+        current = cameras(published)
+        original_x = before["gimbal_left"]["physical"]["T_fcu_camera"][0][3]
+        assert current["gimbal_left"]["physical"]["T_fcu_camera"][0][3] == pytest.approx(original_x + .003)
+        assert current["gimbal_right"] == before["gimbal_right"]
+        assert current["down"]["exposure_us"] == (2564.884 if key == "04-ue" else 8333.333)
+    assert load_rig(tmp_path / "previous.json") == old
+    assert load_rig("04-ue")["rig_hash"] != old["rig_hash"]
+
+
 @pytest.mark.parametrize(("field", "replacement", "error"), [
     ("camera_id", "gimbal_right", "重复"),
     ("physical", {"width": 1280}, "分辨率"),
@@ -398,6 +427,7 @@ def test_examples_cover_both_timing_profiles_and_visible_sides(tmp_path):
     assert set(summary["invalid"]) == {"duplicate", "parent", "cycle", "resolution", "legacy", "required"}
     assert summary["04"] == {"down": 300, "gimbal_left": 300, "gimbal_right": 300}
     assert summary["04-mixed"] == {"down": 600, "gimbal_left": 300, "gimbal_right": 300}
+    assert load_rig(tmp_path / "04-ue/camera_rig.json") == load_rig("04-ue")
     for key in ("04", "04-mixed"):
         events = [json.loads(line) for line in (tmp_path / key / "schedule.jsonl").read_text().splitlines()]
         assert all(e["exposure_ns"] == round(e["frame"] * 1e9 / 60) for e in events)

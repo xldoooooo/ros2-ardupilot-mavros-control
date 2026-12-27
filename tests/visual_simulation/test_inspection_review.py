@@ -182,6 +182,7 @@ def test_synchronized_receipts_and_file_only_chunks(demo, monkeypatch):
     monkeypatch.setattr(review, "CHUNK_SIZE", 1)
     before = sha256(demo / "manifest.json")
     report = generate(demo, True)
+    assert any("旧记录缺少独立航次号" in warning for warning in report["warnings"])
     assert sha256(demo / "manifest.json") == before
     assert all(report["rounds"][0]["gates"].values())
     assert "line" not in report["rounds"][0]["gates"]
@@ -198,6 +199,46 @@ def test_synchronized_receipts_and_file_only_chunks(demo, monkeypatch):
     assert "polyline" in (output / "run-0" / "coverage-1.svg").read_text()
     with pytest.raises(FileExistsError):
         review.generate([demo], output)
+
+
+@pytest.mark.parametrize("fault", [None, "origin", "truth", "event", "movie"])
+def test_every_receipt_uses_the_original_fdm_clock(demo, fault):
+    manifest = json.loads((demo / "manifest.json").read_text())
+    manifest["rig_capture"]["origin_source_ns"] = 1_000_000_001 if fault == "origin" else 1_000_000_000
+    write_json(demo / "manifest.json", manifest)
+    rows = list(map(json.loads, (demo / "exposures.jsonl").read_text().splitlines()))
+    for row in rows:
+        row.update(source_s=1 + row["seq"] / 30, source_ns=row["exposure_ns"], sample_delta_ns=0,
+                   sample_ns=1_000_000_000 + row["exposure_ns"])
+    lines(demo / "exposures.jsonl", rows)
+    truth = [{"stream": "truth", "seq": row["frame"], "source_s": row["source_s"], "stamp_ns": row["sample_ns"],
+              "t": row["t"], "pose": [2, 0, 1, 0, 0, 0]} for row in rows[:2]]
+    if fault == "truth":
+        truth[1]["stamp_ns"] += 1
+    lines(demo / "timeline.jsonl", truth)
+    path = demo / "media/events.jsonl"
+    event = json.loads(path.read_text())
+    for name, image in event["images"].items():
+        frames = [r for r in rows if r["camera_id"] == name]
+        image.update(frames[0])
+        if name == "gimbal_left":
+            if fault == "event":
+                image["sample_ns"] += 1
+            if fault == "movie":
+                frames[1].update(source_ns=33333334, sample_delta_ns=1)
+        lines(demo / "media/cameras" / name / "frames.jsonl", frames)
+    lines(path, [event])
+    report = generate(demo)
+    checks = report["rounds"][0]["gates"]
+    if fault in ("origin", "truth"):
+        assert not checks["capture"] and report["failures"]
+    elif fault == "event":
+        assert not checks["receipts"] and not report["failures"]
+    elif fault == "movie":
+        assert not checks["recording"] and not report["failures"]
+    else:
+        assert checks["capture"] and checks["receipts"] and checks["recording"]
+        assert report["origin_source_ns"] == 1_000_000_000
 
 
 @pytest.mark.parametrize(
@@ -416,6 +457,7 @@ def test_opt_in_event_retention_allows_pts_without_inventing_a_jpeg(demo):
     lines(exposures, rows)
     report = generate(demo, verify=True)
     assert report["events_only"] and not report["failures"]
+    assert report["rounds"][0]["gates"]["capture"] is None
     assert report["camera"]["gimbal_left"]["originals"] == 1
     assert report["camera"]["gimbal_left"]["available"] == 2
     script = (demo.parent / "review/run-0/frames-0.js").read_text()

@@ -6,9 +6,43 @@ from types import SimpleNamespace
 import pytest
 from PySide6.QtWidgets import QApplication
 
+from visual_simulation.camera_rig import load_rig
+from visual_simulation.inspection_media.rig_video import frame_path
 from visual_simulation.recording import sha256
 from visual_simulation.workbench import gimbal
+from visual_simulation.workbench.rig_replay import ExposureIndex, ExposureMovie
 from visual_simulation.workbench.routes import _media_routes
+
+
+def test_qt_joins_navigation_movie_and_original_on_the_exact_source_frame(tmp_path):
+    rig = load_rig("04")
+    truth = {"seq": 17, "source_s": 1.0, "stamp_ns": 250}
+    manifest = {"scene": {}, "experiment": {"camera_rig": rig},
+                "rig_pipeline": {"session_id": "local"}, "rig_capture": {"origin_source_ns": 1_000_000_000}}
+    record = SimpleNamespace(path=tmp_path, manifest=manifest,
+                             at=lambda stream, t, max_age: truth if (stream, t, max_age) == ("truth", 2, 0) else None)
+    index = ExposureIndex(record)
+    down = index.cameras["down"]
+    original = {"camera_id": "down", "rig_hash": rig["rig_hash"], "session_id": "local", "path": frame_path(down, 0),
+                "width": down["width"], "height": down["height"], "sha256": "1" * 64, "seq": 0, "t": 2, "sample_ns": 250,
+                "exposure_ns": 0, "source_s": 1.0, "source_ns": 0, "sample_delta_ns": 0, "frame": 17}
+    navigation = dict(original, source_frame=17, frame=1)
+    assert index.validate("down", navigation) == index.validate("down", original)
+    for changes in ({"session_id": "other"}, {"source_frame": 18}, {"sample_ns": 251}, {"t": 2.01},
+                    {"source_ns": 1, "sample_delta_ns": 1}):
+        with pytest.raises(ValueError):
+            index.validate("down", dict(navigation, **changes))
+    stream = {"frames_path": "frames.jsonl", "video_path": "movie.mp4", "video_sha256": "digest"}
+    movie = ExposureMovie(tmp_path, stream, {}, index)
+    # The video is already indexed. Only the receipt-to-source join is under test.
+    movie.video = SimpleNamespace(read=lambda _: SimpleNamespace(shape=(down["height"], down["width"], 3)))
+    movie.pts = movie.offsets = {0: 0}
+    movie.first_ns = 0
+    movie.frames.write_text(json.dumps(dict(original, pts_ms=0)) + "\n")
+    assert movie.read(navigation).shape[0] == down["height"]
+    movie.frames.write_text(json.dumps(dict(original, pts_ms=0, sample_ns=251)) + "\n")
+    with pytest.raises(ValueError, match="录像索引"):
+        movie.read(navigation)
 
 
 def test_each_resident_route_is_bound_to_wire_session_and_submission(tmp_path):

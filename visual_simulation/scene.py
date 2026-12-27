@@ -76,7 +76,7 @@ def geometry_signature(scene):
     return hashlib.sha256(json.dumps(geometry, sort_keys=True).encode()).hexdigest()
 
 
-def load_scene(name_or_path="standard") -> dict:
+def load_scene(name_or_path="standard", *, rig=None) -> dict:
     """Read a named example or a YAML/JSON scene. Asset paths become absolute."""
     if isinstance(name_or_path, dict):
         scene, base = copy.deepcopy(name_or_path), Path.cwd()
@@ -90,7 +90,7 @@ def load_scene(name_or_path="standard") -> dict:
     if "schema_version" in scene or "layout_id" in scene or "racks" in scene:
         from .layout import layout_scene
 
-        return layout_scene(scene)
+        return layout_scene(scene, rig=rig)
     if isinstance(scene.get("world"), dict) and "layout" in scene["world"]:
         from .layout import layout_scene, scene_layout
 
@@ -99,7 +99,7 @@ def load_scene(name_or_path="standard") -> dict:
         if scene.get("version") != 1:
             raise ValueError(f"不支持的场景版本 {scene.get('version')}")
         # Preserve the archived mesh revision when replaying an expanded scene.
-        rebuilt = layout_scene(scene_layout(scene), mesh_version=scene["world"]["crop"].get("mesh_version"))
+        rebuilt = layout_scene(scene_layout(scene), mesh_version=scene["world"]["crop"].get("mesh_version"), rig=rig)
         for key in ("body", "boxes", "crop", "origin"):
             if scene["world"].get(key) != rebuilt["world"].get(key):
                 raise ValueError(f"world.{key} 与布局不符，请编辑布局后重新生成物理场景")

@@ -136,11 +136,14 @@ class LayoutDialog(ConfigDialog):
         super().accept()
 
     def _validate(self, proposed):
-        from ..layout import layout_changes, load_layout
+        from ..layout import layout_changes, layout_hash, load_layout
 
         layout = load_layout(proposed, draft=True)
         layout.pop("draft", None)
-        if layout != self.before and type(self.before.get("revision")) is int:
+        # Presentation and source notes must not invalidate the engineering revision.
+        if type(self.before.get("revision")) is int and (
+            self.before.get("draft") or layout_hash(layout) != layout_hash(self.before)
+        ):
             layout["revision"] = self.before["revision"] + 1
         try:
             before = load_layout(self.before)

@@ -167,16 +167,10 @@ def video_product(name, item, folder, output, stamps, rig_hash):
             cap = candidates[0][2].get(name) if len(candidates) == 1 else None
             if (
                 not cap
-                or cap.error
-                or cap.seq != seq
-                or cap.frame != row.get("frame")
-                or cap.session != row.get("session_id")
-                or cap.digest != row.get("sha256")
+                or not cap.matches(row)
                 or (cap.checkpoint_bytes is not None and (
                     row.get("retention") != "checkpoints" or cap.checkpoint_bytes != row.get("jpeg_bytes")
                 ))
-                or cap.t != row.get("t")
-                or cap.source_s != row.get("source_s")
                 or row.get("camera_id") != name
                 or row.get("rig_hash") != rig_hash
                 or pts is None
@@ -263,7 +257,7 @@ def gates(record, sortie):
         business = False
     checked = bool(pts) and all(p["id"] and not p["receipt_errors"] for p in pts)
     captured = None if legacy else not record["capture_issues"] and not record["failures"]
-    if captured and (record.get("original_archive", {}).get("offline") or record.get("rig_retention") == "checkpoints"):
+    if captured and (record.get("original_archive", {}).get("offline") or record.get("events_only")):
         captured = None  # Video and digest checks do not establish complete local JPEG coverage.
     result = {
         "business": business,

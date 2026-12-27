@@ -6,9 +6,10 @@ from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from ..cameras.schema import load_rig, select
+from ..cameras.schema import select
 from ..inspection_media.rig_video import frame_path
 from ..recording import batch_records, write_json
+from ..replay import recording_inputs
 from ..report import _lines, _link, _read
 from .checks import (
     attach_visibility,
@@ -181,15 +182,17 @@ def _media(root, folder, output, summary, specs, rig_hash, plan_hash, stamps, is
             errors.append("事件标识或曝光时刻缺失")
         if ids[row["event_id"]] > 1 or event_times[row["exposure_ns"]] > 1:
             errors.append("同一事件或曝光重复入账")
+        candidates = stamps.get(row["exposure_ns"], [])
         for key, image in row.get("images", {}).items():
             spec = specs.get(key)
+            capture = candidates[0][2].get(key) if len(candidates) == 1 else None
             if (
                 not spec
+                or not capture
+                or not capture.matches(image)
                 or key != image.get("camera_id")
                 or image.get("rig_hash") != rig_hash
-                or image.get("exposure_ns") != row.get("exposure_ns")
-                or type(image.get("seq")) is not int
-                or image.get("path") != frame_path(spec, image["seq"])
+                or image.get("path") != frame_path(spec, capture.seq)
             ):
                 errors.append(f"{key} 抓拍路由或曝光错误")
                 continue
@@ -346,7 +349,7 @@ def _chunks(groups, positions, destination, number):
         block = groups[start : start + CHUNK_SIZE]
         rows = []
         for t, ns, group in block:
-            key = (t, next(iter(group.values())).frame)
+            key = next(iter(group.values())).source()
             rows.append([t, ns, {name: row.preview(t) for name, row in group.items()}, positions.get(key)])
         _script(destination / f"frames-{len(index)}.js", "reviewChunk", number, len(index), rows)
         index.append(block[0][0])
@@ -495,15 +498,12 @@ def _record(root, source, output, number, profile, verify):
     plan = scene.get("inspection_plan") or {}
     world = scene.get("world") or {}
     layout = world.get("layout") or {}
-    warnings = list(source.get("missing", []))
-    rig = _read(root / "camera_rig.json") or cfg.get("camera_rig") or {}
-    if rig and (not isinstance(rig, dict) or not rig.get("resolved") or not rig.get("rig_hash")):
-        raise ValueError(f"装配没有冻结或缺少摘要 · {root.name}")
-    if manifest.get("rig_hash") and rig.get("rig_hash") != manifest["rig_hash"]:
-        raise ValueError("装配与记录摘要不匹配")
+    identity, rig = recording_inputs(root, manifest)
+    warnings = [*source.get("missing", []), *identity.pop("warnings")]
+    rig = rig or {}
     legacy = not rig
-    specs = select(load_rig(rig), cfg.get("sensors", "all")) if rig else {}
-    session_id = manifest.get("rig_pipeline", {}).get("session_id")
+    specs = select(rig, cfg.get("sensors", "all")) if rig else {}
+    origin = identity.get("origin_source_ns")
     retention = cfg.get("rig_retention", "full")
     issues = []
     if retention == "checkpoints" and (legacy or cfg.get("inspection") is not True):
@@ -515,10 +515,11 @@ def _record(root, source, output, number, profile, verify):
     cameras = (
         {}
         if legacy
-        else exposures(root, output, specs, rig["rig_hash"], session_id, verify, retention, issues, archived)
+        else exposures(root, output, specs, rig["rig_hash"], identity.get("session_id"), verify, retention, issues,
+                       archived, origin=origin)
     )
     del archived  # Drop the large path-to-digest index before scoring coverage.
-    positions = {(row.t, row.frame): None for rows in cameras.values() for row in rows}
+    positions = {row.source(): None for rows in cameras.values() for row in rows}
     if (root / "timeline.jsonl").is_file():
         trace, period, down, failures, changes = timeline(root, legacy, positions)
     else:
@@ -526,6 +527,11 @@ def _record(root, source, output, number, profile, verify):
         warnings.append("时间线文件缺失")
     if legacy:
         cameras = _legacy(root, output, down, verify, manifest)
+    elif origin is not None:
+        for captures in cameras.values():
+            for row in captures:
+                if not row.error and positions[row.source()] is None:
+                    row.error, row.path = "曝光源帧或采样时刻与时间线不符", None
     dest = output / f"run-{number}"
     dest.mkdir()
     coverage = _coverage(root, dest, plan, warnings)
@@ -562,12 +568,14 @@ def _record(root, source, output, number, profile, verify):
             "experiment.yaml",
             "scene.yaml",
             "inspection_plan.json",
+            "native.json",
         )
     }
     links["coverage.json"] = _asset(score_dir, "coverage.json", output)
     if profile and profile.is_file() and not profile.is_symlink():
         links["profile.jsonl"] = _link(profile, output)
     result = {
+        **identity,
         "name": root.name,
         "farm": layout.get("farm") or world.get("crop", {}).get("site") or scene.get("name") or "其他场地",
         "mode": manifest["mode"],

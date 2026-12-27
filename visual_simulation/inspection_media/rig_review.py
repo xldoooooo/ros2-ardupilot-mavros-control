@@ -10,6 +10,7 @@ import cv2
 
 from ..camera_rig import ExposureClock, cameras
 from ..recording import sha256
+from ..replay import exposure_time_matches, same_exposure
 from .gimbal import PlateReader
 from .handoff import jpeg_receipt, transient_jpeg
 from .originals import check_record, verify_original
@@ -31,7 +32,7 @@ def _asset(root, filename, digest=None):
     return path
 
 
-def _frames(record, name, camera, path, summary, clock, selected, samples, session, transient, originals):
+def _frames(record, name, camera, path, summary, clock, selected, samples, session, transient, originals, origin=None):
     """Read in source order. Keep one small FDM reference per shared exposure."""
     pts = []
     base = first = last = None
@@ -49,7 +50,7 @@ def _frames(record, name, camera, path, summary, clock, selected, samples, sessi
                      and row["session_id"] == session and row["rig_hash"] == summary["rig_hash"]
                      and all(row[k] == camera[k] for k in ("width", "height"))
                      and (last is None or seq > last) and ns == clock.time_ns(name, seq)
-                     and row["source_ns"] - ns == row["sample_delta_ns"]
+                     and "source_ns" in row and exposure_time_matches(row, origin)
                      and row["pts_ms"] == round((ns - base) / 1e6), f"{name} 曝光身份、时钟或尺寸异常 {seq}")
             mode = row.get("retention", "full")
             if mode != "full":
@@ -67,8 +68,7 @@ def _frames(record, name, camera, path, summary, clock, selected, samples, sessi
             _require(samples.setdefault(stamp, ref) == ref, f"同刻动力学样本不一致 {name} {seq}")
             image = selected.pop((name, seq), None)
             if image:
-                _require(all(image[k] == row[k] for k in ("camera_id", "exposure_ns", "sample_ns", "t", "frame",
-                                                          "rig_hash", "session_id", "path", "sha256", "T_world_camera"))
+                _require(same_exposure(image, row) and image["T_world_camera"] == row["T_world_camera"]
                          and all(image.get(k) == row.get(k) for k in ("fdm_arrival_ns", "arrival_ns", "posted_ns"))
                          and ("visible" not in row or image.get("visible") == row["visible"]),
                          f"抓拍与录像曝光不符 {name} {seq}")
@@ -137,6 +137,7 @@ def tracks(record, root, manifest, summary, route, *, originals=None):
                      f"{name} 同刻索引路径不符")
     samples, inventories = {}, {}
     session = manifest.get("rig_pipeline", {}).get("session_id")
+    origin = manifest.get("rig_capture", {}).get("origin_source_ns")
     with ThreadPoolExecutor(max_workers=len(wanted)) as pool:
         checks = {}
         for name in sorted(wanted):
@@ -177,7 +178,7 @@ def tracks(record, root, manifest, summary, route, *, originals=None):
             index = _asset(root, data["frames_path"])
             _require(index == directory / "frames.jsonl", f"{name} 录像索引错路")
             pts, session = _frames(record, name, camera, index, summary, clock, selected, samples,
-                                   session, transient, originals)
+                                   session, transient, originals, origin)
             _require(len(pts) == data["written"] == data["expected"] - data["missing"], f"{name} 帧数不符")
             if required:
                 _require(data["expected"] == data["received"] == data["posted"] == len(pts) > 0

@@ -125,6 +125,36 @@ def test_visual_waypoints_recheck_search_availability_and_lock(tmp_path, monkeyp
         assert mission.rec.manifest["executions"][0]["points"][0]["tag_id"] == 4
 
 
+def test_layout_dispatch_checks_the_actual_pose_after_tag_readback(tmp_path, monkeypatch):
+    """A start moved into the other aisle must not take a shortcut through the racks."""
+    from visual_simulation.layout import LAYOUTS
+
+    visual = session.Session(tmp_path, LAYOUTS / "pair-closed.json")
+    mission = Mock(options=visual.options)
+    mission.rec.manifest = {"scene": visual.scene}
+    mission.rec.update.side_effect = mission.rec.manifest.update
+    before = replace(_snapshot(0), task_position=(0, 0, 1.25))
+    command = {
+        "op": "waypoints", "number": 3, "profile": [0, 2, 1], "search": False, "photo_nos": [],
+        "tags": {"0": [1, 0, 0, 0, .15]},
+        "points": [list(Waypoint(3, 0, 1.25, 0, is_calibration=True, calibration_tag_id=0))],
+    }
+    monkeypatch.setattr(link, "verify_sockets", lambda *_: None)
+    monkeypatch.setattr(link, "_configure", Mock())
+    left, right = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    with left, right:
+        mission.ctrl.snapshot.side_effect = [before, replace(before, task_position=(3, 1.7, 1.25))]
+        with pytest.raises(ValueError, match="净空"):
+            link._dispatch(mission, command, left)
+        mission.ctrl.request_waypoints.assert_not_called()
+        mission.ctrl.snapshot.side_effect = [before, replace(before, task_position=(.02, 0, 1.25))]
+        mission.ctrl.request_waypoints.return_value = 7
+        assert link._dispatch(mission, command, left) == 7
+        checked = mission.rec.manifest["executions"][0]["path_preflight"]
+        assert checked["start"]["x"] == .02 and checked["layout_hash"] == visual.scene["layout_hash"]
+        assert checked["result"]["clearance_m"] > 0
+
+
 def test_disconnect_during_preflight_rejects_buffered_takeoff(tmp_path):
     visual = session.Session(tmp_path)
     mission = Mock(options=visual.options)
@@ -175,3 +205,24 @@ def test_worker_failure_shows_final_reason_and_cleans_observer(tmp_path, monkeyp
     done.assert_called_once_with(False, "缺少校准服务")
     viewer.terminate.assert_called_once()
     assert not visual.ready and not visual.worker and not visual.viewer
+
+
+def test_stop_does_not_hide_an_interrupted_record_or_reuse_a_control_endpoint(tmp_path, monkeypatch):
+    """Simulate a worker lost during settlement, after the operator requested a stop."""
+    visual = session.Session(tmp_path)
+    worker = Mock()
+    worker.wait.return_value = 1
+
+    def spawn(spec, *, control):
+        visual.path.mkdir()
+        manifest = {"station_id": spec["station_id"], "status": "running"}
+        (visual.path / "manifest.json").write_text(json.dumps(manifest))
+        visual.stopping = True
+        return worker
+
+    monkeypatch.setattr(session, "spawn", spawn)
+    assert visual.initialize_simulation(Mock(), Mock())
+    visual.thread.join(3)
+    assert visual.terminal == "interrupted" and "异常退出" in visual.error
+    assert json.loads((visual.path / "manifest.json").read_text())["status"] == "interrupted"
+    assert not visual.ready and not visual.worker and not visual.channel

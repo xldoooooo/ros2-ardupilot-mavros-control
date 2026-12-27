@@ -2,6 +2,18 @@
 
 UE 交换文件是 UTF-8 JSON，Qt 和批处理也接受等价 YAML。入口为 [layout.py](../layout.py) 和 [scene.py](../scene.py)。旧版 [富阳](../scenes/strawberry_fuyang.yaml)、[建德](../scenes/strawberry_jiande.yaml) 仍按原 32 m 单廊载入。新布局不沿用旧十点航线或旧器官编号。
 
+## 选图与新增模板
+
+工作台、V5 的内置多廊菜单和 Windows 打包均读 [catalog.yaml](catalog.yaml)。菜单从 L1 读取实际修订号。建德 04 的默认项是 [r2](jiande-04.json)，[r1](jiande.json) 仅作对照。Windows 旧菜单保留文件名 `data/layouts/jiande.json`，打包时按清单映射到 `jiande-04.json`，核对布局 ID、修订及完整工程摘要。旧单廊仍走场景 YAML，UE 六米样板仍走独立样板入口。
+
+临时方案只需一份 L1。在工作台选择「打开布局或草稿」，V5 选择「导入布局」。UE 可在本地编辑器载入同一 JSON，或用 `Explore.cmd -LayoutFile=<绝对路径>` 预选布局后从菜单启动。自定义布局没有同源器官表和记录时只可做静态探索。要加到常用模板，保存为本目录的 `basil.json`，再向清单添加一行。
+
+```yaml
+- {source: basil, title: 罗勒, publish: new-basil}
+```
+
+`source` 是本目录内的 JSON 文件名，不写扩展名。省略 `publish` 就只供工程菜单使用。声明 `publish` 时打包模板名为 `data/layouts/new-basil.json`，可用上述命令预选。需要打包对应回放时另声明 `fields: [new-basil]`，按[场地包说明](../ue/full-site.md#windows-场地包与分卷回放)准备具名目录。HZ 自有模板可以只写发布名及配套目录，由构建目录提供原文件。各名称仅限小写字母、数字、短横线和下划线，首字符为字母或数字。
+
 ## 复跑
 
 在仓库根目录执行。布局校验、重读与锚点输出只依赖 Python、NumPy 和 PyYAML。第二步生成任务及标牌，用实际 04 标定检查目标投影，并检查起降、寻码、换层与转廊航段的五球扫掠净空。两步均不启动飞行。
@@ -15,7 +27,7 @@ src=visual_simulation/layouts/two.json
 "$p" -m visual_simulation workbench --scene "$d/copy.json"
 ```
 
-- [富阳](fuyang.json) 架长 30 m，5 道各宽 1.00 m。 [建德](jiande.json) 架长 40 m，5 道各宽 0.90 m。单遍中心线分别为 150 m、200 m。每廊换层往返、联络、校准和返程计入实际航程。
+- [富阳](fuyang.json) 架长 30 m，5 道各宽 1.00 m。[建德](jiande-04.json) 架长 40 m，5 道各宽 0.90 m。单遍中心线分别为 150 m、200 m。每廊换层往返、联络、校准和返程计入实际航程。
 - [建德 04 修订 2](jiande-04.json) 保留修订 1 的架宽、植物、标记、检查站和通行顺序。廊内机头固定朝东，向西倒飞时左云台仍朝北，右云台仍朝南。入口校准按进场方向执行。切换修订须重生成计划并按布局摘要核对原生数据，旧记录继续用原修订。
 - [两廊](two.json)、[三廊](three.json)、[生菜](lettuce.json) 为 3 跨 × 2 m 的短布局。可用 `"$p" -m visual_simulation.layout --farm jiande --aisles 3 --bays 4 --species tomato --output "$d/new.json"` 创建副本。尺寸和廊数来自任务估算及旧模型初值，端部为推定值，模板的 `sources.measured` 为空。
 - [反向生菜](pair-reverse-lettuce.json) 和 [东端封闭](pair-closed.json) 均为富阳两廊两跨，仅巡检第 2 层。前者机头反向，经东端换廊，后者沿草莓架折回西端换廊。两者各有 4 个检查点、8 个拍摄目标。
@@ -46,4 +58,4 @@ src=visual_simulation/layouts/two.json
 
 [load_scene](../scene.py) 进入布局时展开 `world.layout`、`world.boxes`、`world.targets`、`inspection_plan` 和地面层。编辑器的世界坐标改动由 `scene_layout` 反算到原锚点，`save_scene` 只保存可移植输入。两端传送布局文件及摘要，生成资产由 [multihall.py](../factory/multihall.py) 在本机生成。
 
-`layout_hash` 是去除顶层 `sources`、`presentation` 后的 UTF-8 JSON SHA-256。键排序、整数值统一成整数、数组顺序不变、无额外空白。另记录 `binding_hash`（结构与植株）、`appearance_hash`（印刷层）、`sensor_hash`（场地科研输入）和 `route_hash`（任务依赖）。完整运行还要核对相机 `rig_hash`、生成任务 `plan_hash` 和原生资产清单。每次运行冻结独立快照，编辑后的布局重新生成相关数据。
+`layout_hash` 是去除顶层 `sources`、`presentation` 后的 UTF-8 JSON SHA-256。键排序、整数值统一成整数、数组顺序不变、无额外空白。另记录 `binding_hash`（结构与植株）、`appearance_hash`（印刷层）、`sensor_hash`（场地科研输入）和 `route_hash`（任务依赖）。Qt 布局对话框仅改展示选项或来源说明时保留原修订。改磨损后重建印刷层并重新评分。移动架排后复核锚点、净空、视场和航线。完整运行还要核对相机 `rig_hash`、生成任务 `plan_hash` 和原生资产清单。每次运行冻结独立快照，编辑后的布局重新生成相关数据。

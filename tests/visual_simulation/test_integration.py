@@ -179,7 +179,17 @@ def test_v5_refuses_busy_owner_and_reopens_original_window(monkeypatch, tmp_path
 
     owner, ros = _window(VehicleSnapshot())
     started = []
-    monkeypatch.setattr(station.QDialog, "exec", lambda *_: 1)
+
+    def approve(dialog):
+        confirm = dialog.findChild(station.QDialogButtonBox).button(station.QDialogButtonBox.StandardButton.Ok)
+        confirm.click()
+        assert "启动" in confirm.text() and not started and not dialog.result()
+        assert owner.isVisible() and owner.isEnabled()
+        confirm.click()
+        return dialog.result()
+
+    monkeypatch.setattr(station.QDialog, "exec", approve)
+    monkeypatch.setattr(station, "resources", lambda _spec: [])
     monkeypatch.setattr(station, "ROOT", tmp_path)
     monkeypatch.setattr(station.StationWindow, "_initialize_simulation", lambda w: started.append(w.session))
     try:
