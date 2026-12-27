@@ -1227,7 +1227,7 @@ class WorkbenchWindow(QMainWindow):
             index = self.rig_panel.index if source is self.record else None
             movie = None
             if index and not self.rig_panel.event and self.rig_panel.source.currentIndex():
-                movie = index.movie_at(frame["camera_id"], frame["t"])
+                movie = index.movie_at(frame["camera_id"], frame["t"], frame["seq"])
             if movie:
                 self.image.rig_video(movie, frame, results)
             elif frame.get("retention") == "checkpoints" and not (source.path / frame["path"]).is_file():

@@ -60,6 +60,11 @@ class ExposureMovie:
         self.frames = index.path(stream["frames_path"], folder)
         self.start = inspection.get("start_t", float("-inf"))
         self.end = inspection.get("end_t", float("inf"))
+        # Recording starts after the round opens and can stop before landing.
+        self.first_seq, self.last_seq = stream.get("first_seq"), stream.get("last_seq")
+        if (any(n is not None and (type(n) is not int or n < 0) for n in (self.first_seq, self.last_seq))
+                or self.first_seq is not None and self.last_seq is not None and self.first_seq > self.last_seq):
+            raise ValueError("录像曝光序号范围无效")
         self.lock = Lock()
         self.video = self.error = None
 
@@ -197,8 +202,11 @@ class ExposureIndex:
                 raise ValueError(f"{name} 原片与时间线源帧或时刻不符")
         return self.path(frame["path"])
 
-    def movie_at(self, name, t):
-        return next((movie for movie in self.movies[name] if movie.start <= t <= movie.end), None)
+    def movie_at(self, name, t, seq=None):
+        """Skip out-of-window reads. Legacy movies still check exact identities and PTS on decode."""
+        return next((movie for movie in self.movies[name] if movie.start <= t <= movie.end
+                     and (seq is None or movie.first_seq is None or movie.first_seq <= seq)
+                     and (seq is None or movie.last_seq is None or seq <= movie.last_seq)), None)
 
     def at(self, name, t, photo=None):
         """Resolve one causal exposure. Failed slots break continuity explicitly."""
@@ -330,7 +338,7 @@ class RigPanel(QFrame):
         movies = any(self.index.movies.values())
         mode = self.index.retention
         self.source.setToolTip(f"{mode} · {RIG_RETENTION.get(mode, '未知原片策略')}。\n"
-                               "各路录像按 PTS 解码。选择抓拍事件始终读取原片。")
+                               "各路录像按 PTS 解码。录像区间外和选中抓拍事件时读取同次曝光的原片。")
         self.source.setCurrentIndex(int(movies and self.index.event_only))
         self.source.setVisible(movies)
         self.preview.setChecked(True)
@@ -404,11 +412,11 @@ class RigPanel(QFrame):
         except READ_ERRORS as exc:
             self.warning.emit(str(exc))
 
-    def original_notice(self, name, t):
+    def original_notice(self, frame):
         """Explain a transient exposure without substituting a preview for its JPEG."""
         if self.transport.is_live:
             return "本帧未留原片，录像归档后可回放"
-        if self.index.movie_at(name, t):
+        if self.index.movie_at(frame["camera_id"], frame["t"], frame["seq"]):
             return "本帧未留原片，请切换到录像"
         return "本帧无原片，也没有对应录像"
 
@@ -419,7 +427,7 @@ class RigPanel(QFrame):
         pipeline = manifest.get("rig_pipeline", {})
         if (manifest.get("status") != "running" or not self.heartbeat.isActive() or not self.transport.freeze.isChecked()
                 or self.index.root / f".preview-{name}" not in self.preview_files):
-            view.clear(self.original_notice(name, frame["t"]))
+            view.clear(self.original_notice(frame))
         elif not pipeline.get("preview_socket") or frame["session_id"] != pipeline.get("session_id"):
             view.clear("实时预览不可用 · 录像归档后可回放")
         else:
@@ -452,11 +460,10 @@ class RigPanel(QFrame):
                 current = self.index.at(name, t, self.event)
                 if current:
                     view.playing = self.transport.timer.isActive() or self.transport.freeze.isChecked()
+                    movie = None
                     if not self.event and self.source.currentIndex():
-                        movie = self.index.movie_at(name, t)
-                        if not movie:
-                            view.clear("此时刻无录像")
-                            continue
+                        movie = self.index.movie_at(name, current[1]["t"], current[1]["seq"])
+                    if movie:
                         view.rig_video(movie, current[1])
                     elif (not self.event and current[1].get("retention") in ("events", "checkpoints")
                           and not current[0].is_file()):

@@ -311,6 +311,44 @@ def test_mounted_views_follow_recorded_optical_centres_and_never_attach_a_tripod
         app.processEvents()
 
 
+def test_checkpoint_startup_and_photos_do_not_wait_for_unrelated_movies(tmp_path, monkeypatch):
+    """The camera gate can open later and close earlier than the inspection round."""
+    monkeypatch.delenv("VISUAL_SIM_UE", raising=False)
+    monkeypatch.delenv("VISUAL_SIM_UE_PORT", raising=False)
+    path = tmp_path / "gated"
+    event = _record(path)
+    manifest = json.loads((path / "manifest.json").read_text())
+    manifest["experiment"]["rig_retention"] = "checkpoints"
+    write_json(path / "manifest.json", manifest)
+    summary = path / "media/summary.json"
+    data = json.loads(summary.read_text())
+    # No video file is needed for an original outside the window or a selected business still.
+    data["per_camera"] = {
+        name: dict(first_seq=1, last_seq=1, video_path=f"{name}.mp4", frames_path=f"{name}.jsonl",
+                   video_sha256="0" * 64)
+        for name in event["images"]
+    }
+    write_json(summary, data)
+    app = QApplication.instance() or QApplication([])
+    window = WorkbenchWindow(record=path)
+    try:
+        panel = window.rig_panel
+        views = [window.image, *(view for _, _, view in panel.views)]
+        assert panel.source.currentIndex() == 1
+        until(lambda: all(v.picture and v.caption.text().startswith("原片 · #0 ") for v in views))
+        panel.photos.setCurrentIndex(1)
+        panel.photos.activated.emit(1)
+        until(lambda: all(v.picture and "#1 " in v.caption.text() for v in views))
+        assert window.frame_details["capture"]["seq"] == 1 and all("录像" not in v.caption.text() for v in views)
+        window.transport.seek(1. + 2/30)
+        until(lambda: all(v.picture and v.caption.text().startswith("原片 · #2 ") for v in views[:2]))
+        assert not views[-1].picture and "test_drop" in views[-1].note
+        assert all(not movie.error and movie.video is None for movies in panel.index.movies.values() for movie in movies)
+    finally:
+        window.close()
+        app.processEvents()
+
+
 @pytest.mark.parametrize("mode,name,channel", [("events", "gimbal_left", 1), ("checkpoints", "down", 0)])
 def test_event_only_recording_uses_exact_per_camera_pts(tmp_path, monkeypatch, mode, name, channel):
     """Exercise a real local MJPEG stream with missing raw frames and a deliberate PTS mismatch."""
