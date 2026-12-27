@@ -377,10 +377,15 @@ def test_same_gui_switches_from_simulation_domain_to_hardware_domain() -> None:
 
 @pytest.mark.parametrize("prebuilt_sitl", [True, False])
 @pytest.mark.parametrize("use_rviz", [True, False], ids=["legacy", "v5"])
+@pytest.mark.parametrize("wsl", [False, True], ids=["linux", "wsl"])
 def test_simulation_parallelizes_safe_startup_and_uses_sim_only_fast_param_check(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, prebuilt_sitl: bool, use_rviz: bool
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, prebuilt_sitl: bool, use_rviz: bool, wsl: bool
 ) -> None:
     """两版使用相同的仿真启动门控，仅旧版启动并验证外部预览。"""
+    if wsl:
+        monkeypatch.setenv("WSL_DISTRO_NAME", "Ubuntu")
+    else:
+        monkeypatch.delenv("WSL_DISTRO_NAME", raising=False)
     sim_vehicle = tmp_path / "sim_vehicle.py"
     sim_vehicle.touch()
     if prebuilt_sitl:
@@ -462,6 +467,7 @@ def test_simulation_parallelizes_safe_startup_and_uses_sim_only_fast_param_check
     onboard_command = dict(supervisor.start_calls)["onboard_control"]
     sitl_command = dict(supervisor.start_calls)["sitl"]
     assert ("--no-rebuild" in sitl_command) is prebuilt_sitl
+    assert ("--no-wsl2-network" in sitl_command) is wsl
     sitl_environment = supervisor.start_kwargs["sitl"]["extra_environment"]
     assert sitl_environment["PATH"].split(os.pathsep)[0] == str(mavproxy.parent)
     assert "fcu_parameter_check_initial_delay_seconds:=2.0" in onboard_command

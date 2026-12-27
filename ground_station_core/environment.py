@@ -469,6 +469,9 @@ class EnvironmentInitializer:
             # Let onboard_control own telemetry rates, including MAVProxy's UDP output.
             "--mavproxy-args=--streamrate=-1",
         ]
+        # 镜像网络下 WSL 的默认网关是局域网路由器，仿真遥测应和原生 Linux 一样发往本机。
+        if os.environ.get("WSL_DISTRO_NAME"):
+            sitl_command.append("--no-wsl2-network")
         # 已有有效二进制时跳过每次启动前的重复 waf 构建；首次安装仍自动构建。
         if (sitl_root / "build" / "sitl" / "bin" / "arducopter").is_file():
             sitl_command.append("--no-rebuild")
