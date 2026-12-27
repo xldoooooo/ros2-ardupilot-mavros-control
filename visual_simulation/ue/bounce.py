@@ -103,7 +103,7 @@ def _hemisphere(samples):
 
 def _intervals(origin, direction, limit, layout):
     """Clip a ray segment against the homogeneous layer on each growing shelf."""
-    left, right, half, lip, pitch, groups = layout
+    left, right, _, lip, pitch, canopy_rows = layout
     inv = 1 / np.where(direction == 0, 1e-20, direction)
 
     def slab(axis, a, b):
@@ -113,14 +113,13 @@ def _intervals(origin, direction, limit, layout):
 
     start, end = slab(0, left, right)
     start, end = np.maximum(start, 0), np.minimum(end, limit)
-    for side in (-1, 1):
-        near, far = slab(1, side * half, side * (half + LEAF_DEPTH))
+    # Adjacent aisles share one physical rack. Each band occurs only once in world metres.
+    for near_y, far_y, tiers in canopy_rows:
+        near, far = slab(1, near_y, far_y)
         a, b = np.maximum(start, near), np.minimum(end, far)
         if not np.any(a < b):
             continue
-        for tier in range(TIERS):
-            if tier + (TIERS if side < 0 else 0) not in groups:
-                continue
+        for tier in tiers:
             z = lip + pitch * tier
             low, high = slab(2, z + LEAF_BOTTOM, z + LEAF_TOP)
             enter, leave = np.maximum(a, low), np.minimum(b, high)
@@ -159,7 +158,7 @@ def _trace(
         centers.append(lamp["center"])
         widths.append(lamp["width"])
         heights.append(lamp["height"])
-        outer = abs(lamp["center"][1]) - half < 0.14
+        outer = lamp.get("outer", abs(lamp["center"][1]) - half < 0.14)
         ranges.append(6 if lamp["group"] == ROOF else (throw if outer else inner_throw))
     count = len(samples)
     center = np.repeat(np.float32(centers), count, axis=0)
@@ -318,6 +317,42 @@ def _rectangle(role, pieces, layout):
     }
 
 
+def _banks(manifest, groups, source):
+    """Map physical rows and aisle centres to the common six-tier transport model."""
+    half, lip, pitch = (manifest[k] for k in ("half_width", "first_lip", "pitch"))
+    rows = []
+    if source is None:
+        if "layout_hash" in manifest:
+            raise ValueError("原生 L1 回光需要 --layout 指向对应的冻结布局")
+        strips = [f for f in manifest["fixtures"] if f["group"] != ROOF] or manifest["fixtures"]
+        left = min(f["center"][0] - f["width"] / 2 for f in strips)
+        right = max(f["center"][0] + f["width"] / 2 for f in strips)
+        # Preserve the two-bank sample's random draw order and the installed tiers.
+        for side in (-1, 1):
+            first = TIERS if side < 0 else 0
+            tiers = [i for i in range(TIERS) if first + i in groups]
+            rows.append((side * half, side * (half + LEAF_DEPTH), tiers))
+        centres = [0.0]
+    else:
+        from ..layout import aisle_specs, layout_digests, load_layout
+
+        layout = load_layout(source)
+        if any(manifest.get(k) != v for k, v in layout_digests(layout).items()):
+            raise ValueError("回光布局与原生场地版本不符")
+        lanes = aisle_specs(layout)
+        left, right = lanes[0]["start_x_m"], lanes[0]["end_x_m"]
+        centres = sorted(a["center_y_m"] for a in lanes)
+        if any((a["start_x_m"], a["end_x_m"], a["width_m"]) != (left, right, 2 * half) for a in lanes):
+            raise ValueError("回光模型仅支持等宽、纵向对齐的直廊")
+        for rack in sorted(layout["racks"], key=lambda r: r["y"]):
+            if (rack["first_lip_m"] != lip or rack["pitch_m"] != pitch or rack["levels"] != TIERS
+                    or rack["depth_m"] < LEAF_DEPTH or rack["yaw_deg"]):
+                raise ValueError("回光模型需要等层距的六层平行架，架深须容纳冠层")
+            y = rack["y"]
+            rows.append((y - LEAF_DEPTH / 2, y + LEAF_DEPTH / 2, list(range(TIERS))))
+    return (left, right, half, lip, pitch), rows, np.asarray(centres)
+
+
 def bake(
     folder: Path,
     *,
@@ -326,6 +361,7 @@ def bake(
     inner_throw=INNER_THROW,
     canopy=False,
     leaf_albedo=LEAF_ALBEDO,
+    layout_source=None,
 ):
     """Write deterministic transport beside this variant's scene.json."""
     from embreex.mesh_construction import TriangleMesh
@@ -346,6 +382,7 @@ def bake(
         if (
             not isinstance(group, int)
             or not 0 <= group <= ROOF
+            or (layout_source is not None and group != ROOF and type(fixture.get("outer")) is not bool)
             or len(center) != 3
             or not np.isfinite([w, h, *center]).all()
             or min(w, h) <= 0
@@ -353,28 +390,37 @@ def bake(
             raise ValueError("无效灯组编号、位置或发光尺寸")
         groups.setdefault(group, []).append(fixture)
     points, _, slots, faces, pitch, hashes = _static(folder)
-    if not groups or not len(faces) or not 0 < pitch < math.inf or not np.isfinite(points).all():
+    if (not groups or not len(faces) or not np.isscalar(pitch) or not 0 < pitch < math.inf
+            or not np.isfinite(points).all()):
         raise ValueError("缺少有效静态几何、灯具或层距")
+    layout, rows, centres = _banks(manifest, groups, layout_source)
+    boundaries = (centres[1:] + centres[:-1]) * 0.5
     surfaces = _surfaces(folder, manifest, slots)
     scene = EmbreeScene()
     TriangleMesh(scene, points, faces)
     samples = qmc.Sobol(d=6, seed=802).random_base2(RAY_BITS).astype("f4")
-    strips = [f for f in manifest["fixtures"] if f["group"] != ROOF] or manifest["fixtures"]
-    left = min(f["center"][0] - f["width"] / 2 for f in strips)
-    right = max(f["center"][0] + f["width"] / 2 for f in strips)
-    half = manifest["half_width"]
-    layout = left, right, half, manifest["first_lip"], pitch
-    layer = ((*layout, groups.keys()), leaf_albedo) if canopy else None
-    patches, totals = {}, []
+    layer = ((*layout, rows), leaf_albedo) if canopy else None
+    patches, totals = [{} for _ in centres], []
     for group, fixtures in sorted(groups.items()):
         retained = np.zeros(3)
         energies = np.zeros((2, 3))
         rays = _trace(
-            scene, fixtures, samples, faces, slots, surfaces, half, throw, bounces, layer, inner_throw
+            scene, fixtures, samples, faces, slots, surfaces, layout[2], throw, bounces, layer, inner_throw
         )
         for order, hits in enumerate(rays):
-            retained += _bin(patches, group, hits, layout)
             energies[order] = hits[2].sum(axis=0)
+            if layout_source is None:
+                retained += _bin(patches[0], group, hits, layout)
+                continue
+            # The nearest aisle owns a hit exactly once. Keep ray origins in global
+            # coordinates for the next bounce, fitting each reflector in its aisle.
+            owners = np.searchsorted(boundaries, hits[0][:, 1], side="right")
+            for i, centre in enumerate(centres):
+                mask = owners == i
+                if mask.any():
+                    local = tuple(field[mask] for field in hits)
+                    local[0][:, 1] -= centre
+                    retained += _bin(patches[i], group, local, layout)
         totals.append(
             {
                 "group": group,
@@ -384,7 +430,12 @@ def bake(
                 "retained": retained.tolist(),
             }
         )
-    lights = [_rectangle(k[0], pieces, layout) for k, pieces in sorted(patches.items())]
+    lights = []
+    for centre, lane in zip(centres, patches, strict=True):
+        for key, pieces in sorted(lane.items()):
+            light = _rectangle(key[0], pieces, layout)
+            light["center"][1] += float(centre)
+            lights.append(light)
     result = dict(
         **hashes,
         rays_per_fixture=len(samples),
@@ -394,6 +445,9 @@ def bake(
         groups=totals,
         lights=lights,
     )
+    if layout_source is not None:
+        result["layout_hash"] = manifest["layout_hash"]
+        result["aisle_centres_m"] = centres.tolist()
     if canopy:
         result["canopy"] = {
             "bottom": LEAF_BOTTOM,
@@ -409,6 +463,7 @@ def bake(
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--folder", type=Path, required=True)
+    parser.add_argument("--layout", dest="layout_source", type=Path, help="原生多廊的冻结 L1 布局")
     parser.add_argument("--bounces", type=int, choices=(1, 2), default=2)
     parser.add_argument("--canopy", action="store_true", help="按平均冠层截获和散射光线，不读取植株姿态")
     parser.add_argument(

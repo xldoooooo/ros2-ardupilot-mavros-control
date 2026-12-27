@@ -4,8 +4,11 @@ A source state advances the plant solver once. Lenses consume immutable world
 transforms. The image transport owns no flight or mission commands.
 """
 
+import hashlib
 import json
+import math
 import os
+import re
 import time
 import warnings
 from contextlib import ExitStack, contextmanager
@@ -202,14 +205,58 @@ def check_data(site, layout_hash, world=None, *, recorded=None):
                     **{k: meta[k] for k in ("layout_id", "revision", "binding_hash") if k in meta})
 
 
+def _bounce_digest(site, native):
+    """Check the same reflector fields UE consumes before it can silently fall back to direct light."""
+    from .bounce import INNER_THROW, OUTER_THROW, ROOF, SURFACES
+
+    layout = (native or {}).get("layout_hash")
+    if not isinstance(layout, str) or not re.fullmatch("[0-9a-f]{64}", layout):
+        raise ValueError("--bounce 需要已声明布局摘要的 L1 原生数据")
+    path = Path(os.environ["VISUAL_SIM_UE_DATA"]).expanduser() / site / "bounce.json"
+    raw = path.read_bytes()
+    bake = json.loads(raw)
+    if not isinstance(bake, dict) or any(bake.get(k) != native[k] for k in (
+            "scene_sha256", "geometry_sha256", "layout_hash")):
+        raise ValueError("bounce.json 与当前场景、几何或多廊布局不匹配")
+    if bake.get("throw") != OUTER_THROW or bake.get("inner_throw") != INNER_THROW:
+        raise ValueError("bounce.json 照射半径与科研默认值不匹配")
+
+    def number(value):
+        return type(value) in (int, float) and math.isfinite(value)
+
+    def vector(value):
+        return isinstance(value, list) and len(value) == 3 and all(map(number, value))
+
+    lights = bake.get("lights")
+    if not isinstance(lights, list) or not lights:
+        raise ValueError("bounce.json 缺少反射面列表")
+    for i, light in enumerate(lights):
+        if (not isinstance(light, dict) or light.get("surface") not in SURFACES
+                or not vector(light.get("center")) or not vector(light.get("normal")) or not any(light["normal"])
+                or not all(number(light.get(k)) and light[k] > 0 for k in ("width", "height", "radius"))):
+            raise ValueError(f"bounce.json 反射面 {i} 无效")
+        inputs = light.get("contributors")
+        if (not isinstance(inputs, list) or not inputs
+                or any(not isinstance(item, dict) or type(item.get("group")) is not int
+                       or not 0 <= item["group"] <= ROOF or not vector(item.get("rgb")) or min(item["rgb"]) < 0
+                       for item in inputs)):
+            raise ValueError(f"bounce.json 反射面 {i} 的灯组或反射系数无效")
+    return hashlib.sha256(raw).hexdigest()
+
+
 @contextmanager
 def session(site, layout_hash, rig, sensors, output, session_id, *, port=None, observer=False, mega=None,
-            world=None, recorded=None):
+            world=None, recorded=None, bounce=False):
     """Open one verified channel. A replay shares a private geometry binding with its reader."""
     from .sensor import viewer
 
+    if bounce and (port is not None or observer or world is not None or recorded is None):
+        raise ValueError("--bounce 仅用于本机 L1 装配回放")
     if port is None:
         native = check_data(site, layout_hash, world, recorded=recorded)
+        if bounce:
+            digest = _bounce_digest(site, native)
+            native["bounce_sha256"] = digest
         if native:
             if recorded is not None:
                 # The streaming reader may encounter its first declaration in a later row.
@@ -227,7 +274,7 @@ def session(site, layout_hash, rig, sensors, output, session_id, *, port=None, o
     else:
         save_rig(rig, snapshot)
     names = "all" if sensors == "all" else ",".join(lenses)
-    with viewer(site, names, output, port, camera_rig=snapshot, observer=observer, mega=mega) as channel:
+    with viewer(site, names, output, port, camera_rig=snapshot, observer=observer, mega=mega, bounce=bounce) as channel:
         mux = Multiplexer(channel.connection, site, layout_hash, rig["rig_hash"], lenses, session_id)
         try:
             yield mux
@@ -330,7 +377,7 @@ def replay_rig(args, output):
         raise ValueError("所选范围没有回放状态")
     with session(args.farm, layout, rig, args.sensors, output, session_id, port=args.port,
                  observer=args.observer, mega=args.mega,
-                 recorded=geometry) as mux:
+                 recorded=geometry, bounce=getattr(args, "bounce", False)) as mux:
         report = deliver(mux, chain((first,), states), output)
     if isinstance(source, Replay):
         report["recorded_source"] = source.provenance()

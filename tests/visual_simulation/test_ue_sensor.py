@@ -21,7 +21,7 @@ from visual_simulation.factory.dynamics import _binary
 from visual_simulation.factory.evaluate import demonstration
 from visual_simulation.inspection_media.gimbal import _plate
 from visual_simulation.scene import load_scene
-from visual_simulation.ue import sensor
+from visual_simulation.ue import multicam, sensor
 
 
 def test_sensor_config_is_opt_in():
@@ -46,6 +46,55 @@ def test_reject_wrong_frame_or_broken_reply():
         sensor._read_reply(io.BytesIO(struct.pack("<II", 2, 20) + b"\xff\xd8"), 2)
     with pytest.raises(ConnectionError):
         sensor._read_reply(io.BytesIO(b"\0"), 1)
+
+
+@pytest.mark.parametrize("options", [[], ["--camera-rig", "04", "--port", "3210"],
+                                     ["--camera-rig", "04", "--observer"]])
+def test_bounce_requires_local_rig_replay(monkeypatch, capsys, options):
+    monkeypatch.setattr("sys.argv", ["sensor", "--replay", "unused", "--output", "unused", "--bounce", *options])
+    with pytest.raises(SystemExit):
+        sensor.main()
+    assert "--bounce 仅用于本机" in capsys.readouterr().err
+
+
+def test_replay_bounce_binds_bake_before_launch(tmp_path, monkeypatch):
+    """The L1 snapshot, the exact bake bytes and the launched diagnostic must agree."""
+    from visual_simulation.recording import sha256, write_json
+
+    site = tmp_path / "fuyang"
+    site.mkdir()
+    monkeypatch.setenv("VISUAL_SIM_UE_DATA", str(tmp_path))
+    monkeypatch.setenv("VISUAL_SIM_UE", str(tmp_path / "renderer"))
+    (tmp_path / "renderer").touch()
+    (site / "scene.json").touch()
+    native = dict(scene_sha256="a"*64, geometry_sha256="b"*64, layout_hash="c"*64)
+    light = dict(surface="bed", center=[0, 1, 2], normal=[0, 0, 1], width=2, height=1, radius=3,
+                 contributors=[dict(group=2, rgb=[.1, .2, .3])])
+    bake = dict(native, throw=3.2, inner_throw=1.35, lights=[light])
+    path = site / "bounce.json"
+    with pytest.raises(ValueError, match="L1"):
+        multicam._bounce_digest("fuyang", None)
+    for bad in ({"scene_sha256": "0"*64}, {"geometry_sha256": "0"*64}, {"layout_hash": None},
+                {"throw": 1}, {"inner_throw": 2}, {"lights": []}, {"lights": [dict(light, contributors=[])]},
+                {"lights": [dict(light, normal=[0, 0, 0])]}):
+        write_json(path, bake | bad)
+        with pytest.raises(ValueError, match="bounce.json"):
+            multicam._bounce_digest("fuyang", native)
+
+    write_json(path, bake)
+    monkeypatch.setattr(multicam, "check_data", lambda *a, **kw: native.copy())
+    monkeypatch.setattr(multicam, "Multiplexer", Mock(return_value=Mock(statistics=Mock(return_value={}))))
+    monkeypatch.setattr(sensor.os, "getuid", lambda: 1000)
+    server = MagicMock()
+    server.getsockname.return_value = ("127.0.0.1", 12345)
+    server.accept.return_value = (MagicMock(), ("127.0.0.1", 23456))
+    monkeypatch.setattr(sensor.socket, "create_server", lambda *a, **kw: nullcontext(server))
+    monkeypatch.setattr(sensor.subprocess, "Popen", Mock(return_value=Mock(wait=Mock(return_value=0))))
+    with multicam.session("fuyang", native["layout_hash"], multicam.load_rig("04"), "all", tmp_path,
+                          "replay", recorded={}, mega=2, bounce=True):
+        assert json.loads((tmp_path / "native.json").read_bytes())["bounce_sha256"] == sha256(path)
+        flags = sensor.subprocess.Popen.call_args.args[0]
+        assert {"-Research", "-Mega", "-LightDownsample=2", "-Bounce", "-BedOcclusion", "-FloorOcclusion"} <= set(flags)
 
 
 @pytest.mark.parametrize(("isolated", "exit_code"), [(True, -15), (False, 0), (False, 1)])

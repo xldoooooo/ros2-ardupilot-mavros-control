@@ -32,3 +32,22 @@ UE 启动时加 `-Baked`，[导入代码](StrawberrySim/Plugins/Strawberry/Sourc
 ## 本机复测
 
 开发机 i5-12600KF、Python 3.12、NumPy 1.26.4、SciPy 1.11.4 和 EmbreeX 4.4.0.post1，富阳有 302,826 个静态遮挡三角形、2,740 个向下发光三角形、572,772 个接收顶点。输出 632,276 字节。重复烘焙逐字节一致，总计约 5.13 秒，环境遮蔽 4.09 秒，条灯 0.73 秒，进程峰值约 148 MiB。建德单独生成同等长度文件，哈希不同。
+
+## 多廊原生回放的反射诊断
+
+用[双厂复跑](../multihall.md)的 `$work/layout.json`、原生目录、`$work/record` 和 `$run/camera_rig.json`。以下以建德为例。在新的目录复制场地，避免覆盖已有烘焙或将试验设置带回闭环。需使用包含相应材质和反射支持的本机 Linux UE 包。
+
+```bash
+p=.venv/bin/python
+probe="$(mktemp -d "$work/lighting-XXXXXX")"
+cp -R "$VISUAL_SIM_UE_DATA/jiande" "$probe/jiande"
+"$p" -m visual_simulation.ue.bounce --folder "$probe/jiande" \
+    --layout "$work/layout.json" --canopy
+VISUAL_SIM_UE_DATA="$probe" "$p" -m visual_simulation.ue.sensor \
+    --replay "$work/record" --farm jiande --camera-rig "$run/camera_rig.json" \
+    --sensors all --mega 2 --bounce --start 3220 --count 17 --output "$probe/lenses"
+```
+
+`--start` 和 `--count` 选择源状态。改看其他时段时使用新的输出目录。去掉 `--bounce` 可在同一机位比较原有照明。此选项同时启用反射、床面和地面遮挡，不能用于 SITL、远程端口或观察连接。回放校验 `bounce.json` 的布局、场景、几何和反射面，并记录摘要。UE 日志如提示退回纯直射则报错。无日志的打包版仍需用机位对照确认实际生效。
+
+[回光计算](bounce.py)支持等宽、纵向对齐的直廊与等层距的六层平行架。共享架按物理排计一次，保留十三路灯组。平均冠层近似截获和二次散射，不读取逐株姿态。计算出的反射面适用于排查架底照明，不能替代实测反射率。额外渲染耗时需单列，正式闭环与冻结对照继续使用原配置。

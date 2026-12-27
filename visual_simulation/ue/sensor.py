@@ -96,7 +96,7 @@ class Channel:
 
 
 @contextmanager
-def viewer(site, sensors, output, port=None, *, camera_rig=None, observer=False, mega=None):
+def viewer(site, sensors, output, port=None, *, camera_rig=None, observer=False, mega=None, bounce=False):
     """Launch Linux Vulkan or wait for an explicitly requested loopback replay peer."""
     with socket.create_server(("127.0.0.1", port or 0), backlog=1) as server:
         address = server.getsockname()[1]
@@ -119,6 +119,8 @@ def viewer(site, sensors, output, port=None, *, camera_rig=None, observer=False,
                     args.append("-Research")
                 if mega is not None:
                     args.extend(("-Mega", f"-LightDownsample={mega}"))
+                if bounce:
+                    args.extend(("-Bounce", "-BedOcclusion", "-FloorOcclusion"))
                 if camera_rig:
                     args.append(f"-CameraRig={camera_rig}")
                 (output / "options.txt").write_text("\n".join(args[1:]) + "\n", encoding="utf-8")
@@ -173,6 +175,13 @@ def viewer(site, sensors, output, port=None, *, camera_rig=None, observer=False,
         # Do not replace the original connection error or an explicit stop during startup.
         if failure:
             raise RuntimeError(failure)
+        if bounce:
+            # Some builds log a failed bake but still return success and direct-only images.
+            for path in (output / "ue.log", output / "ue-stdout.log"):
+                if path.is_file():
+                    with path.open("rb") as log:
+                        if any(b"Using direct light only" in line for line in log):
+                            raise RuntimeError(f"UE 未使用反射烘焙，回放仅有直射光，请检查 {path}")
 
 
 class Exposure:
@@ -358,6 +367,7 @@ def main():
     parser.add_argument("--camera-rig", help="协议 2 的装配文件或预设，例如 04")
     parser.add_argument("--sensors", help="旧版 down/gimbal/both，装配模式 all 或逗号分隔的实例 ID")
     parser.add_argument("--observer", action="store_true", help="同时绘制主视角，单独统计并发负载")
+    parser.add_argument("--bounce", action="store_true", help="仅本机 L1 装配回放，检查并启用旁置反射烘焙和遮挡")
     parser.add_argument("--mega", nargs="?", const=0, type=int, choices=(0, 1, 2),
                         help="本机 MegaLights 光照网格，0 原网格，1 横向二分，2 双向二分。相机分辨率不变")
     parser.add_argument("--start", type=int, default=0, help="起始源行，从 0 计")
@@ -366,6 +376,8 @@ def main():
     parser.add_argument("--port", type=int, help="手动连接至回环端口，省略则启动本机 UE")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
+    if args.bounce and (not args.camera_rig or args.port is not None or args.observer):
+        parser.error("--bounce 仅用于本机 --camera-rig 回放，不支持 --port 或 --observer")
     args.sensors = args.sensors or ("all" if args.camera_rig else "both")
     if not args.camera_rig and args.sensors not in (*SIZES, "both"):
         parser.error("多实例 ID 或 all 需要 --camera-rig")

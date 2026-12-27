@@ -6,7 +6,8 @@ import cv2
 import numpy as np
 import pytest
 
-from visual_simulation.ue.bounce import bake
+from visual_simulation.layout import default_layout, layout_digests
+from visual_simulation.ue.bounce import _banks, bake
 
 pytest.importorskip("embreex")
 pytest.importorskip("scipy.stats")
@@ -105,6 +106,36 @@ def test_nearest_static_surface_blocks_or_reflects(tmp_path):
     for group in metal["groups"]:
         assert group["reflected"][0] == pytest.approx(6 * 0.22)
     assert all(lamp["center"][2] > 0.1 for lamp in metal["lights"])
+
+
+def test_l1_aisles_share_one_canopy_and_fit_patches_in_world_coordinates(tmp_path):
+    layout = default_layout(aisles=2, bays=2)
+    folder = _floor_scene(tmp_path)
+    path = folder / "scene.json"
+    scene = json.loads(path.read_text())
+    scene.update(layout_digests(layout))
+    scene["fixtures"] = [
+        dict(group=i, center=[4, y, .65], width=1.8, height=.05, outer=True)
+        for i, y in enumerate((0, .85, 1.7))
+    ]
+    path.write_text(json.dumps(scene))
+    _, rows, centres = _banks(scene, {}, layout)
+    np.testing.assert_allclose(centres, [0, 1.7])
+    np.testing.assert_allclose([(lo + hi) / 2 for lo, hi, _ in rows], [-.85, .85, 2.55])
+    with pytest.raises(ValueError, match="--layout"):
+        bake(folder)
+    with pytest.raises(ValueError, match="版本"):
+        bake(folder, layout_source=dict(layout, revision=layout["revision"] + 1))
+    result = bake(folder, canopy=True, layout_source=layout)
+    assert result["layout_hash"] == scene["layout_hash"]
+    assert result["aisle_centres_m"] == [0, 1.7]
+    assert any(light["center"][1] > 1.2 and light["surface"] == "floor" for light in result["lights"])
+    assert any(light["surface"] == "canopy" for light in result["lights"])
+    for group in result["groups"]:
+        power = sum(np.array(c["rgb"]) for light in result["lights"]
+                    for c in light["contributors"] if c["group"] == group["group"])
+        np.testing.assert_allclose(power, group["retained"])
+        assert np.all(power <= np.add(group["reflected"], group["secondary"]) + 1e-8)
 
 
 def test_two_bounces_preserve_albedo_and_do_not_repeat_the_first(tmp_path):
