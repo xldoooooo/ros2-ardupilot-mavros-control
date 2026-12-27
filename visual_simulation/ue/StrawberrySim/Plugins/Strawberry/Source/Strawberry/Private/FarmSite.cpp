@@ -571,6 +571,19 @@ bool FFarmSite::Build(AFarmMode& Owner, FString& Error)
     if (Alternates)
         for (auto& Item : Plan)
             if (Item.bAlternateLeaves) Item.Name += TEXT("-leaf");
+    if (Exhibit && Parts.Contains(TEXT("bed-soil-1")))
+    {
+        // Only the soil changes. Keep the planned shell, label and matching feed.
+        // Draw once per bay at assembly and exclude the last mix along the shelf.
+        FRandomStream Soil(Map.Seed);
+        int32 Mix = Soil.RandRange(0, 3);
+        for (auto& Item : Plan)
+            if (Item.Name == TEXT("bed") || Item.Name.StartsWith(TEXT("bed-")))
+            {
+                Mix = (Mix + Soil.RandRange(1, 3)) % 4;
+                if (Mix) Item.Name += FString::Printf(TEXT("-soil-%d"), Mix);
+            }
+    }
     TMap<FString, FSeasonalCrop> Seasons;
     if (Exhibit)
         for (const auto& Entry : Parts)

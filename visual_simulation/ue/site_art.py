@@ -14,7 +14,7 @@ import numpy as np
 from .crops import crop_patch
 from .export import SLAB, _quad_mesh, _write_geometry
 from .site_floor_fuyang import fuyang_hardware
-from .site_racks import DEPTH, rack_modules
+from .site_racks import DEPTH, rack_modules, soil_variants
 from .site_room import room_modules
 from .surface import SLAB_PPM, _concrete, _maps, _write
 
@@ -167,7 +167,7 @@ def library():
     parts, meshes = [], []
     # Append optional poses last so existing prototype indices stay stable.
     for source in (rack_modules(), room_modules(), _floors(), _plants(), fuyang_hardware(), _plants(leaf_pose=1),
-                   _harvest()):
+                   _harvest(), soil_variants()):
         for name, levels, metadata in source:
             first = len(meshes)
             count = len(metadata.get("joints", ()))

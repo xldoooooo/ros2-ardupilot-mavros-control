@@ -10,6 +10,7 @@ from random import Random
 import numpy as np
 
 from ..factory.rig import Part
+from . import soil
 from .hard_surface import Mesh, _grid, _unit
 from .industrial import (
     _Assembly, _channel, _cleat, _curve, _dripper, _end_plate, _fold, _lamp_bank, _LED_Y,
@@ -108,20 +109,21 @@ def _fascia(m, lod):
         m.box((0, .024, -.116), (2, .037, .024), "shutter")
 
 
-def _trough(variant, lod):
+def _trough(variant, lod, mix=0):
     m = _face(f"strawberry-{variant}")
     _fascia(m, lod)
     rng = Random(219 + variant)
     forms = ((-.75, .25), (.75,), (-.25, .75))[variant]
-    for x in POTS:
+    for index, x in enumerate(POTS):
+        seed = [219 + variant, index, mix]
         if lod == 0:
             # Either two or three crowns can occupy each pot. Leave a strip of
             # substrate clear for both arrangements, including the module ends.
             roots = np.array([(x + i * .10, .175) for i in range(-2, 3)])
-            _pot(m, x - .25, x + .25, .341, roots, rng)
+            _pot(m, x - .25, x + .25, .341, roots, rng, soil_seed=seed)
         else:
             m.box((x, .223, -.0535), (.476, .234, .087), "shell")
-            m.box((x, .223, -.008), (.471, .230, .004), "earth")
+            soil.surface(m, np.array([x - .2355, .108]), np.array([x + .2355, .338]), seed, lod=lod)
             for y in (.105, .342):
                 m.box((x, y, -.006), (.482, .009, .008), "shell")
         if x in forms:
@@ -139,6 +141,13 @@ def _trough(variant, lod):
             m.tube([(x - .006, .082, -.0233), (x + .006, .082, -.0233)], .0233, "tray", 16)
         m.box((x, .105, -.034), (.040, .030, .008), "tray")
     return m.finish()
+
+
+def soil_variants():
+    """Keep the same tub mould, labels and irrigation style for each soil mix."""
+    for variant, name in enumerate(("bed", "bed-1", "bed-2")):
+        for mix in range(1, 4):
+            yield f"{name}-soil-{mix}", [_trough(variant, lod, mix) for lod in range(3)], {}
 
 
 def _nursery_base():

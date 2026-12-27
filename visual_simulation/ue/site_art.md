@@ -25,7 +25,7 @@ Get-FileHash "$data\site\*" -Algorithm SHA256
 | --- | --- |
 | `deck`、`cap`、`end`、`fan` | [架排](site_racks.py) 的共享件。标准跨长 2、深 0.70。每层的底板以槽唇为高程，板底 −0.1245。顶部盖板放在最高一层再加一个层距，底面 −0.045。端盖向 +X 入架，风机在西端向 −X 延伸 0.28 |
 | `post`、`cleat`、`foot` | 沿廊的可见面以廊边为 Y 原点，+Y 指向架内，对面绕 Z 旋转 180°。立柱高 3.20，起点为地面，每条跨缝放一次。其他高度可组合 `post05` 与 `post01`，保持冲孔间距 0.05。支托逐层对准槽唇 |
-| `bed`、`tray` | 草莓槽每跨四格，土面 −0.006。生菜及番茄苗用穴盘底座，承托面 −0.055。槽牌、土壤和滴灌分别有无后缀、`-1`、`-2` 三种组合 |
+| `bed`、`tray` | 草莓槽每跨四格，土面基准 −0.006。槽牌与滴灌保留无后缀、`-1`、`-2` 三种组合，每种配四套土面。生菜及番茄苗用穴盘底座，承托面 −0.055 |
 | `irrigation`、`riser` | 可选的主管和八个滴头，与槽唇同高程基准。竖管从柱脚延伸至最高供水主管，主管位于槽唇下 0.089 |
 | `lamp`、`power` | 灯具和可选线束以正上方板底为原点。三根圆管直径 0.026，标准中心距 0.120，灯罩下沿 −0.046。根据 `fixtures` 中的相对尺寸和位置分配光源与回路，`outer` 表示靠廊的一根 |
 | `wall`、`door`、`roof`、`ceiling` | [围护](site_room.py) 墙片长 2，面向 −Y。双门组件宽 3.4，面向 +X，替换对应墙片。顶板宽 1.7、长 2，风口、送风管及工作灯每 3 米一组，挂在顶板下 |
@@ -36,6 +36,16 @@ Get-FileHash "$data\site\*" -Algorithm SHA256
 每一排的底板、顶板、立柱、端盖和风机只放一次。面向通廊的种植槽、线束与灯组按相邻走廊各装一套。`FFarmSiteInstance` 中的 `Aisle`、`Rack`、`Level`、`Bay` 及跨内的 `Patch` 均从 0 计数，`bNorth` 表示位于通廊北侧的架面。南侧架面绕竖轴转半圈，局部 X 指向西方。灯与作物的位置由每件的 `Placement` 变换，单株排序应以变换后的位置为准。
 
 地坪止于厂房的内侧边界。双门组件自带门槛底板，覆盖门扇下方 107 毫米和两侧踢脚处 55 毫米的凹进部分。墙片两端用 22 毫米折边与相邻墙片收口。改动墙体截面后，用 [test_ue_site_art.py](../../tests/visual_simulation/test_ue_site_art.py) 中的覆盖检查确认门槛和墙角没有透空。
+
+## 草莓栽培土
+
+[soil.py](soil.py) 的 `_relief` 生成每格略偏心的缓坡，调整 `crest` 改变中央堆高，调整 `rolls` 改变大范围起伏。三档共享堆形参数。近景对齐槽口圆角，叠加短波起伏，中远景每格分别用 16、12 个三角形保留缓坡。[industrial.py](industrial.py) 的 `_soil` 控制颗粒簇、纤维和落叶的密度与避让。按实际三角形高度半埋土块、木屑和珍珠岩，少量卷叶和花瓣随地形弯曲。掉落物随槽一次导出，复用既有图集，不参与植株关节或花果统计。
+
+[site_racks.py](site_racks.py) 按槽型、格号和土面编号生成 48 格。部件库末尾追加 `-soil-1` 至 `-soil-3`，例如 `bed-2-soil-1`。本地展示由 [FarmSite.cpp](StrawberrySim/Plugins/Strawberry/Source/Strawberry/Private/FarmSite.cpp) 按场地种子逐跨抽取，避开上一跨的土面编号。相隔多跨仍会复用。旧库沿用三种基础槽。应用新版须按上文重导部件库并重编 UE，原有图集可复用。仅验土面可在仓库根运行以下命令。
+
+```powershell
+& F:\UE\Workspace\Env9\Scripts\python.exe -B -m pytest -q -p no:cacheprovider tests/visual_simulation/test_ue_soil.py
+```
 
 ## 作物与地坪
 
