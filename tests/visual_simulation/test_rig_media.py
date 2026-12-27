@@ -139,6 +139,7 @@ def test_mixed_rate_originals_video_and_receipts(tmp_path, mode, monkeypatch):
     active, digest = cameras(cfg["camera_rig"]), cfg["camera_rig"]["rig_hash"]
     clock = ExposureClock(active)
     nav, delivered, exposures, packets = [], [], [], []
+    diagnostics = dict(queued=0, physics_ms=0.5, rpm=[1200] * 4, plant_source_s=0.0)
 
     def complete(row, media, status, *, jpeg):
         exposures.append(dict(row, status=status))
@@ -160,7 +161,8 @@ def test_mixed_rate_originals_video_and_receipts(tmp_path, mode, monkeypatch):
                 jpeg = cv2.imencode(".jpg", np.full((96, 160, 3), 10*i + len(name), np.uint8))[1].tobytes()
                 row.update(frame=i, t=i/60, source_s=i/60, source_ns=row["exposure_ns"], sample_delta_ns=0,
                            session_id=clock.session_id, rig_hash=digest, sample_ns=i, stamp_ns=i,
-                           width=160, height=96, queued=0, occluded=False, T_world_camera=np.eye(4).tolist(),
+                           width=160, height=96, occluded=False, T_world_camera=np.eye(4).tolist(),
+                           future_stage_ms=1.25, **diagnostics,
                            sha256=hashlib.sha256(jpeg).hexdigest(), jpeg_bytes=len(jpeg))
                 if i < 5:
                     media.expect(row)
@@ -209,10 +211,16 @@ def test_mixed_rate_originals_video_and_receipts(tmp_path, mode, monkeypatch):
     manifest = {"experiment": cfg, "scene": scene, "rig_pipeline": {"session_id": clock.session_id}}
     samples, (_, _, shots) = tracks(tmp_path, root, manifest, summary, {})
     assert len(samples) == 5 and len(shots) == 1 and shots[0]["images"].keys() == active.keys()
+    for row in [*exposures, *nav, *shots[0]["images"].values()]:
+        assert all(row[key] == value for key, value in diagnostics.items())
     for name, image in shots[0]["images"].items():
         assert image["frame"] == 2 and image["pts_ms"] == 33
         assert summary["per_camera"][name]["decoded"] == (5 if name == "down" else 3)
         assert (tmp_path / image["path"]).read_bytes() == (root / image["original_path"]).read_bytes()
+        index = root / summary["per_camera"][name]["frames_path"]
+        for row in map(json.loads, index.read_text().splitlines()):
+            assert diagnostics.keys().isdisjoint(row) and row["future_stage_ms"] == 1.25
+            assert "archive_depth" not in row and "archive_wait_s" not in row
     assert len(list((tmp_path / "frames").glob("*.jpeg"))) == (2 if mode == "checkpoints" else 6)
     assert len(list((tmp_path / "rig_frames").glob("*/*.jpeg"))) == (6 if mode == "full" else 2)
     if mode == "checkpoints":

@@ -164,11 +164,14 @@ def _packet(site, header, payload, sensor):
 
 def state_parts(frame, row, motion):
     """Pair the drive pose with its exact physics state, never with a newer observer pose."""
-    table = motion.pack()
-    active = motion.active_indices if hasattr(motion, "active_indices") else np.flatnonzero(table.any(axis=1))
-    changes = np.empty(len(active), dtype=ORGAN)
-    changes["id"], changes["delta"] = active, table.take(active, axis=0)
-    header = dict(frame=frame, t=row["t"], pose=row["pose"], count=len(active), **motion.diagnostics())
+    if isinstance(motion, Motion) and np.little_endian:
+        changes = motion.pack(sparse=True)
+    else:
+        table = motion.pack()
+        active = motion.active_indices if hasattr(motion, "active_indices") else np.flatnonzero(table.any(axis=1))
+        changes = np.empty(len(active), dtype=ORGAN)
+        changes["id"], changes["delta"] = active, table.take(active, axis=0)
+    header = dict(frame=frame, t=row["t"], pose=row["pose"], count=len(changes), **motion.diagnostics())
     if row.get("outputs") is not None:
         header["outputs"] = row["outputs"]
     return header, changes.tobytes()

@@ -140,24 +140,28 @@ class Motion:
         self.buffer = np.zeros(((len(rig.organs) + LUT_WIDTH - 1) // LUT_WIDTH * LUT_WIDTH, 4), "f4")
         self._ids = np.empty(len(rig.organs), np.int32)
         self.active_indices = self._ids[:0]
+        self._sparse = None
         self._peak = np.zeros(1, "f4")
-        self._packed = False
+        self._packed = None
         self.clock = 0.0
         self.rows = None
         self.cache = {0: (self.plants.checkpoint(), self.clock, self._camera_state())}
         self._stride, self._bytes = 300, 0
         self.index = 0
 
-    def pack(self):
-        """Collect EGL pixels and a sorted global index for the same UE frame."""
-        if not self._packed:
-            count = self.plants.pack(self.buffer, self._ids, self._peak)
+    def pack(self, *, sparse=False):
+        """Only clear the dense EGL table when its pixels are actually requested."""
+        if sparse and self._sparse is None:
+            self._sparse = np.empty((len(self._ids), 5), "f4")
+        target = self._sparse if sparse else self.buffer
+        if self._packed is not target:
+            count = self.plants.pack(target, self._ids, self._peak, sparse=sparse)
             self.active_indices = self._ids[:count]
-            self._packed = True
-        return self.buffer
+            self._packed = target
+        return target[:len(self.active_indices)] if sparse else target
 
     def advance(self, row):
-        self._packed = False
+        self._packed = None
         self.clock = row.get("source_s", row["t"])
         if not row.get("valid", True) or row.get("pose") is None:
             self.plants.reset()
@@ -192,7 +196,7 @@ class Motion:
             self.plants.restore(state)
             if self.camera_rig:
                 self.camera_rig.restore(camera)
-            self._packed = False
+            self._packed = None
             self.index = start
         while self.index < end:
             self.advance(rows[self.index])
@@ -215,7 +219,8 @@ class Motion:
 
     def diagnostics(self):
         p = self.plants
-        self.pack()
+        if self._packed is None:
+            self.pack()
         return {
             "motor_source": p.source,
             "rpm": np.asarray(p.rpm).tolist(),

@@ -189,7 +189,10 @@ def test_compact_sitl_metrics_preserve_exact_stamps_invalid_rows_and_all_samples
         rec.append("drive", t, pose=xy + angles)
     rec.append("raw", 0.015, stamp_ns=rec.started_ns + 15_000_000, valid=False)
     rec.event("leg", "second", t=0.031, waypoint=1)
-    rec.append("frames", 0.03, frame=1, stamp_ns=stamp + 1, sample_ns=stamp, render_s=0.02, latency_s=0.025)
+    rec.append("frames", 0.03, frame=1, stamp_ns=stamp + 1, sample_ns=stamp, render_s=0.02, latency_s=0.025,
+               physics_ms=2., physics_cpu_ms=1.5, ue_pack_ms=1., ue_roundtrip_ms=16.,
+               fdm_arrival_ns=stamp, queued_ns=stamp + 500_000,
+               received_ns=stamp + 20_000_000, validated_ns=stamp + 23_000_000)
     rec.append("matches", 0.03, job="a", image_stamp_ns=stamp + 1, source="header", match_ms=1e-6)
     rec.close("complete")
     compact, full = Recording(tmp_path, metrics_only=True), Recording(tmp_path)
@@ -198,6 +201,10 @@ def test_compact_sitl_metrics_preserve_exact_stamps_invalid_rows_and_all_samples
     assert compact.at("raw", 0.015) is None
     summary = evaluate(compact)
     assert summary == evaluate(full)
+    camera = summary["camera"]
+    assert camera["fdm_to_queue_ms"]["median"] == .5 and camera["validation_ms"]["max"] == 3.
+    assert camera["ue_roundtrip_ms"]["p95"] == 16. and camera["ue_pack_cpu_ms"] is None
+    assert camera["physics_cpu_ms"]["median"] == 1.5 and camera["physics_ms"]["median"] == 2.
     assert series(compact) == series(full)
     export(compact, tmp_path / "analysis")
     assert json.loads((tmp_path / "analysis/metrics.json").read_text()) == summary

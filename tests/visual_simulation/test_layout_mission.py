@@ -38,6 +38,7 @@ def test_shared_rig_ready_before_first_simulator_packet(monkeypatch):
     feed = Feed.__new__(Feed)
     mission.node = SimpleNamespace(feed=feed)
     feed.rig, feed.shared, feed.cfg = object(), None, {"shared_camera": True}
+    feed.ue = True
     feed.rec, feed.node = Mock(), mission.node
     camera = Mock()
     monkeypatch.setattr("visual_simulation.sitl.shared.SharedCamera", camera)

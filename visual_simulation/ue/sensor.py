@@ -95,9 +95,48 @@ class Channel:
                 return
 
 
+def capture_settings(opaque, wpo_cm, no_ssao=False):
+    """Only allow explicit local capture overrides. Never forward arbitrary INI text."""
+    if type(opaque) is not bool or (wpo_cm is not None and (type(wpo_cm) is not int or wpo_cm <= 0)):
+        raise ValueError("需要布尔值 --opaque 和正整数 --wpo-cm")
+    # Native room, crop and print surfaces are opaque or masked. The rig hides the aircraft glass.
+    settings = {"r.TranslucentLightingVolume": 0} if opaque else {}
+    if wpo_cm is not None:
+        # Restrict ray-traced geometry updates only. Raster motion still uses the full plant state.
+        settings["r.RayTracing.Geometry.StaticMeshes.WPO.CullingRadius"] = wpo_cm
+    if type(no_ssao) is not bool:
+        raise ValueError("--no-ssao 必须为布尔值")
+    if no_ssao:
+        # Leave the ray-traced direct shadows and the complete deformation table intact.
+        settings["r.AmbientOcclusionLevels"] = 0
+    return settings
+
+
+def _capture_user_dir(output, overrides):
+    """UE rewrites Engine.ini on exit. Isolate it and keep the original request with the recording."""
+    user = output.resolve() / "ue-user"
+    user.mkdir()
+    config = user / "Saved/Config/Linux"
+    config.mkdir(parents=True)
+    settings = "[SystemSettings]\n" + "".join(f"{key}={value}\n" for key, value in overrides.items())
+    # Legacy single-aisle runs do not write native.json. Keep the request for those runs too.
+    (user / "requested-Engine.ini").write_text(settings, encoding="utf-8")
+    (config / "Engine.ini").write_text(settings, encoding="utf-8")
+    return f"-UserDir={user}"
+
+
 @contextmanager
-def viewer(site, sensors, output, port=None, *, camera_rig=None, observer=False, mega=None, bounce=False):
+def viewer(site, sensors, output, port=None, *, camera_rig=None, observer=False, mega=None, bounce=False,
+           opaque=False, wpo_cm=None, world_shadows=False, no_ssao=False, core_limit=None):
     """Launch Linux Vulkan or wait for an explicitly requested loopback replay peer."""
+    overrides = capture_settings(opaque, wpo_cm, no_ssao)
+    if core_limit is not None and (type(core_limit) is not int or core_limit <= 0
+                                   or port is not None or observer or not camera_rig):
+        raise ValueError("--core-limit 仅用于本机装配科研成像，须为正整数")
+    if type(world_shadows) is not bool:
+        raise ValueError("--world-shadows 必须为布尔值")
+    if (overrides or world_shadows) and (port is not None or observer or not camera_rig or mega is None):
+        raise ValueError("--opaque、--wpo-cm、--world-shadows 和 --no-ssao 仅适用于本机 --camera-rig 和 --mega，不能同时观察")
     with socket.create_server(("127.0.0.1", port or 0), backlog=1) as server:
         address = server.getsockname()[1]
         isolated = port is None and os.getuid() == 0
@@ -119,6 +158,13 @@ def viewer(site, sensors, output, port=None, *, camera_rig=None, observer=False,
                     args.append("-Research")
                 if mega is not None:
                     args.extend(("-Mega", f"-LightDownsample={mega}"))
+                if world_shadows:
+                    args.append("-WorldShadows")
+                if core_limit is not None:
+                    # Size UE's worker pool only. Do not pin CPUs or alter SITL/ROS scheduling.
+                    args.append(f"-corelimit={core_limit}")
+                if overrides:
+                    args.append(_capture_user_dir(output, overrides))
                 if bounce:
                     args.extend(("-Bounce", "-BedOcclusion", "-FloorOcclusion"))
                 if camera_rig:
@@ -367,6 +413,13 @@ def main():
     parser.add_argument("--camera-rig", help="协议 2 的装配文件或预设，例如 04")
     parser.add_argument("--sensors", help="旧版 down/gimbal/both，装配模式 all 或逗号分隔的实例 ID")
     parser.add_argument("--observer", action="store_true", help="同时绘制主视角，单独统计并发负载")
+    parser.add_argument("--opaque", action="store_true",
+                        help="本机无半透明受光物的装配回放，跳过半透明光照体积更新")
+    parser.add_argument("--wpo-cm", type=int, help="本机装配回放的光追形变半径，范围外动态阴影可能变化")
+    parser.add_argument("--world-shadows", action="store_true",
+                        help="本机 MegaLights 直接追踪场景几何，跳过屏幕空间追踪")
+    parser.add_argument("--no-ssao", action="store_true", help="本机装配回放关闭屏幕空间环境光遮蔽")
+    parser.add_argument("--core-limit", type=int, help="本机装配科研成像，按指定核数分配 UE 工作线程")
     parser.add_argument("--bounce", action="store_true", help="仅本机 L1 装配回放，检查并启用旁置反射烘焙和遮挡")
     parser.add_argument("--mega", nargs="?", const=0, type=int, choices=(0, 1, 2),
                         help="本机 MegaLights 光照网格，0 原网格，1 横向二分，2 双向二分。相机分辨率不变")
@@ -376,6 +429,13 @@ def main():
     parser.add_argument("--port", type=int, help="手动连接至回环端口，省略则启动本机 UE")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
+    if args.core_limit is not None and (args.core_limit <= 0 or not args.camera_rig or args.port is not None or args.observer):
+        parser.error("--core-limit 需要本机 --camera-rig 和正整数，不能同时观察")
+    if args.wpo_cm is not None and args.wpo_cm <= 0:
+        parser.error("--wpo-cm 必须为正整数，单位 cm")
+    if args.opaque or args.wpo_cm is not None or args.world_shadows or args.no_ssao:
+        if not args.camera_rig or args.mega is None or args.port is not None or args.observer:
+            parser.error("--opaque、--wpo-cm、--world-shadows 和 --no-ssao 需要本机 --camera-rig 和 --mega，不能同时观察")
     if args.bounce and (not args.camera_rig or args.port is not None or args.observer):
         parser.error("--bounce 仅用于本机 --camera-rig 回放，不支持 --port 或 --observer")
     args.sensors = args.sensors or ("all" if args.camera_rig else "both")

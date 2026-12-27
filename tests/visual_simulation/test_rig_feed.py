@@ -35,7 +35,7 @@ from visual_simulation.sitl.rig_outputs import (
     PreviewReaders,
     preview_jpeg,
 )
-from visual_simulation.sitl.tap import HEADER, PACKET_SIZE, burst_reader
+from visual_simulation.sitl.tap import HEADER, PACKET_SIZE, burst_reader, burst_sender
 
 
 def _rig(name="04"):
@@ -266,6 +266,59 @@ def test_one_physics_snapshot_and_one_jpeg_per_source_tick(monkeypatch, tmp_path
     recording.manifest["rig_pipeline"]["session_id"] = "different"
     with pytest.raises(ValueError, match="采集会话"):
         check_recording(tmp_path, recording.manifest)
+
+
+def test_shared_navigation_reuses_only_the_gray_validated_for_this_exposure(monkeypatch, tmp_path):
+    """Repeated JPEG bytes still represent separate exposures and recording slots."""
+    decode = cv2.imdecode
+    validated, shared = [], []
+
+    def inspect(data, flags):
+        pixels = decode(data, flags)
+        if flags == cv2.IMREAD_GRAYSCALE:
+            validated.append((data.tobytes(), pixels))
+        return pixels
+
+    def offer(row, data, *, gray=None):
+        shared.append((row["frame"], row["stamp_ns"], data, gray))
+        return True
+
+    class ChangedView(_Egl):
+        def capture(self, pose, t, drive, poses, **kwargs):
+            pixels = super().capture(pose, t, drive, poses, **kwargs)
+            if len(self.calls) == 3:
+                pixels["down"][0].fill(180)
+            return pixels
+
+    with _feed(monkeypatch, tmp_path, _config(_rig(), shared_camera=True), ChangedView()) as (feed, media, _):
+        feed.shared = SimpleNamespace(readers=1, offer=offer)
+        monkeypatch.setattr(cv2, "imdecode", inspect)
+        for slot in (0, 2, 4):
+            _sample(feed, slot)
+        feed.rig.drain_media()
+        assert not feed.error and not media.dropped
+        assert len(validated) == len(media.received) == 9
+    frames = Recording(tmp_path).streams["frames"]
+    assert len(shared) == len(frames) == 3
+    for row, (seq, stamp, jpeg, gray) in zip(frames, shared, strict=True):
+        assert (seq, stamp) == (row["seq"] + 1, row["stamp_ns"])
+        assert jpeg == (tmp_path / row["path"]).read_bytes()
+        assert any(gray is pixels and data == jpeg for data, pixels in validated)
+    assert shared[0][2] == shared[1][2] and shared[0][3] is not shared[1][3]
+    assert shared[2][2] != shared[0][2] and not np.array_equal(shared[2][3], shared[0][3])
+
+
+def test_rejected_shared_pixels_leave_no_navigation_stamp(monkeypatch, tmp_path):
+    def reject(row, data, *, gray):
+        assert row["stamp_ns"] in feed.frames
+        raise ValueError("bad gray dimensions")
+
+    with _feed(monkeypatch, tmp_path, _config(_rig(), shared_camera=True), _Egl()) as (feed, media, _):
+        feed.shared = SimpleNamespace(readers=1, offer=reject)
+        _sample(feed, 0)
+        feed.rig.drain_media()
+        assert "bad gray dimensions" in feed.error and not feed.frames
+        assert media.dropped == [("down", 0, "camera_error")]
 
 
 def test_gate_and_drops_do_not_backfill(monkeypatch, tmp_path):
@@ -617,6 +670,28 @@ def test_fdm_burst_reader_keeps_each_timestamp_and_returns_to_normal_idle_timeou
         read()
 
 
+def test_odin_burst_respects_send_timeout_and_does_not_duplicate_a_blocked_packet():
+    channel, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    with channel, peer:
+        channel.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+        old = bytes(MEASUREMENT.size)
+        blocked = b"x" * len(old)
+        packets = 0
+        with pytest.raises(BlockingIOError):
+            while True:
+                channel.send(old, socket.MSG_DONTWAIT)
+                packets += 1
+        send = burst_sender(channel)
+        channel.settimeout(.01)
+        with pytest.raises(TimeoutError):
+            send(blocked)
+        poll = burst_reader(peer, len(old) + 1, wait=False)
+        assert packets and all(poll() == old for _ in range(packets))
+        assert poll() is None
+        assert send(blocked) == len(blocked)
+        assert poll() == blocked and poll() is None
+
+
 def test_native_clock_keeps_odin_while_required_reply_blocks_and_fails(monkeypatch, tmp_path):
     """Exercise the actual feed loop and clock fit with local FDM datagrams only."""
     backend = _Async("down")
@@ -734,7 +809,7 @@ def test_last_landing_waits_for_camera_users_then_stops_recording(monkeypatch, t
         feed.rig.finish_recording()
         _sample(feed, 2)  # Still registered for video.
         media.active = False
-        feed.shared = SimpleNamespace(readers=1, offer=lambda row, data: True)
+        feed.shared = SimpleNamespace(readers=1, offer=lambda row, data, *, gray=None: True)
         _sample(feed, 4)  # Shared reader still needs the downcam.
         feed.rig.drain_media()
         feed.shared.readers = 0
@@ -745,7 +820,8 @@ def test_last_landing_waits_for_camera_users_then_stops_recording(monkeypatch, t
     assert len(backend.calls) == 3
 
 
-def test_private_odin_socket_buffers_a_discovery_stall_but_keeps_hard_cap():
+@pytest.mark.parametrize("burst", [False, True])
+def test_private_odin_socket_buffers_a_discovery_stall_but_keeps_hard_cap(burst):
     """Reproduce the 333 ms ROS discovery pause without any actual DDS participant."""
     peer = None
 
@@ -754,7 +830,7 @@ def test_private_odin_socket_buffers_a_discovery_stall_but_keeps_hard_cap():
         peer = socket.fromfd(pass_fds[0], socket.AF_UNIX, socket.SOCK_SEQPACKET)
         peer.send(b"ready")
 
-    publisher = Publisher(SimpleNamespace(spawn=spawn))
+    publisher = Publisher(SimpleNamespace(spawn=spawn), burst=burst)
     observation = ({"pose": [0] * 6, "velocity": [0] * 3, "gyro": [0] * 3}, {})
     with peer, publisher.channel:
         # No peer read for ceil(0.333 * 400) samples. The old socket stalled at 70.
@@ -775,3 +851,8 @@ def test_private_odin_socket_buffers_a_discovery_stall_but_keeps_hard_cap():
             peer.send(RECEIPT.pack(i, i + 1, i + 2))
             assert next(publisher.receipts(finish=True))[0] == i
         assert not publisher.pending
+        publisher.submit(MAX_PENDING, observation, [])
+        assert list(publisher.receipts()) == []
+        peer.send(RECEIPT.pack(MAX_PENDING, 1, 2) + b"x")
+        with pytest.raises(RuntimeError, match="回执不完整"):
+            list(publisher.receipts())

@@ -249,7 +249,7 @@ def _camera(streams):
     frames = streams.get("frames", [])
     dropped = streams.get("drops", [])
     span = frames[-1]["t"] - frames[0]["t"] if frames else 0.0
-    return {
+    camera = {
         "frames": len(frames),
         "dropped": len(dropped) + sum(row.get("missed", 0) for row in [*frames, *dropped]),
         "effective_hz": (len(frames) - 1) / span if span > 0 else None,
@@ -269,6 +269,14 @@ def _camera(streams):
                         "render_wait", "publish", "gpu_draw", "gpu_read")
         },
     }
+    if any("ue_roundtrip_ms" in row for row in frames):
+        # Use delivered downcam timestamps only. UE transport uses its own monotonic clock.
+        for key in ("physics_ms", "physics_cpu_ms", "ue_pack_ms", "ue_pack_cpu_ms", "ue_roundtrip_ms"):
+            camera[key] = stats(row.get(key) for row in frames)
+        for key, begin, end in (("fdm_to_queue_ms", "fdm_arrival_ns", "queued_ns"),
+                                ("validation_ms", "received_ns", "validated_ns")):
+            camera[key] = stats((row[end] - row[begin]) * 1e-6 for row in frames if begin in row and end in row)
+    return camera
 
 
 def odin_delivery(rows):

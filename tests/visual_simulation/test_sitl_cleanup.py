@@ -1,5 +1,6 @@
 """Use fake workers to verify isolated log storage and post-fault landing evidence."""
 
+import gzip
 import os
 import signal
 import sys
@@ -9,6 +10,7 @@ from unittest.mock import Mock, call
 import pytest
 
 from visual_simulation import profile_run
+from visual_simulation.line.collect import trace, trace_file
 from visual_simulation.sitl import isolation, mission, stack
 
 
@@ -170,8 +172,11 @@ def test_legacy_stack_keeps_original_directory(tmp_path, monkeypatch):
     rec.manifest["experiment"].clear()
     monkeypatch.setattr(stack.tempfile, "mkdtemp", Mock(side_effect=AssertionError))
     graph = stack.Stack(rec, tmp_path)
+    plain = graph.logs / "line-input.jsonl"
+    plain.write_bytes(b'{"frame":1}\n{"frame":2')
     graph.archive()
     assert graph.logs == rec.path / "logs" and graph.fdm == rec.path / "sitl"
+    assert trace_file(plain) == plain and list(trace(plain)) == [{"frame": 1}]
     rec.update.assert_not_called()
 
 
@@ -181,25 +186,35 @@ def test_private_stack_restores_original_layout_after_writers_stop(tmp_path, mon
     with pytest.raises(RuntimeError, match="尚未停止"):
         graph.archive()
     graph.processes.clear()
+    source = graph.logs / "line-input.jsonl"
+    raw = b'{"frame":1}\n{"frame":2}\n{"detail":"\xe4'
+    source.write_bytes(raw)
     graph.archive()
     files = graph.rec.update.call_args.kwargs["runtime_files"]
     assert files["archived"] and files["files"] == 3
     root = graph.rec.path
     assert (root / "sitl/logs/00000001.BIN").read_bytes() == b"dataflash"
-    assert (root / "logs/line-input.jsonl").read_text() == '{"frame":1}\n'
+    plain = root / "logs/line-input.jsonl"
+    packed = root / "logs/line-input.jsonl.gz"
+    assert not plain.exists() and trace_file(plain) == packed
+    assert gzip.decompress(packed.read_bytes()) == source.read_bytes() == raw
+    assert list(trace(plain)) == [{"frame": 1}, {"frame": 2}]
+    assert files["bytes"] == packed.stat().st_size + len(b"dataflash") + len(b"control")
     assert (root / "logs/onboard-control-diagnostics-1.log").read_text() == "control"
     assert (root / "logs/exception.log").read_text() == "original"
 
 
-def test_private_archive_reports_collision_and_preserves_other_logs(tmp_path, monkeypatch):
+@pytest.mark.parametrize("suffix", ("", ".gz"))
+def test_private_archive_reports_collision_and_preserves_other_logs(tmp_path, monkeypatch, suffix):
     graph = _private_stack(tmp_path, monkeypatch)
-    first = graph.rec.path / "logs/line-input.jsonl"
+    first = graph.rec.path / f"logs/line-input.jsonl{suffix}"
     first.write_text("do not replace")
     with pytest.raises(RuntimeError, match="归档失败"):
         graph.archive()
     files = graph.rec.update.call_args.kwargs["runtime_files"]
     assert not files["archived"] and len(files["errors"]) == 1
     assert first.read_text() == "do not replace"
+    assert list(first.parent.glob("line-input*")) == [first]
     assert (graph.rec.path / "sitl/logs/00000001.BIN").read_bytes() == b"dataflash"
 
 
@@ -216,7 +231,8 @@ def test_private_archive_removes_incomplete_trace_after_write_failure(tmp_path, 
     monkeypatch.setattr(stack.shutil, "copyfileobj", fail_trace)
     with pytest.raises(RuntimeError, match="disk full"):
         graph.archive()
-    assert not (graph.rec.path / "logs/line-input.jsonl").exists()
+    assert trace_file(graph.rec.path / "logs/line-input.jsonl") is None
+    assert (graph.logs / "line-input.jsonl").read_bytes() == b'{"frame":1}\n'
     assert (graph.rec.path / "sitl/logs/00000001.BIN").read_bytes() == b"dataflash"
 
 
@@ -266,7 +282,7 @@ def test_post_fault_landing_is_frozen_before_observer_stops_and_keeps_0d(tmp_pat
 @pytest.mark.parametrize(("initial", "reader_closed"), [(None, False), ("Odin timeout", False), ("Odin timeout", True)])
 def test_worker_tail_failure_preserves_first_error_and_archive_order(tmp_path, monkeypatch, initial, reader_closed):
     rec = _rec(tmp_path)
-    rec.manifest["experiment"].update(strategy="line", fault=None, metrics=[])
+    rec.manifest["experiment"].update(strategy="line", fault=None, metrics=[], video={"backend": "egl"})
     rec.close = Mock()
     obs, graph, operation = Mock(), Mock(processes={}), Mock()
     obs.feed.threads, obs.feed.error, obs.feed.odom = [True], None, None

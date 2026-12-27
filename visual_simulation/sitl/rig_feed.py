@@ -196,7 +196,9 @@ class _Channel:
         if gray is None or gray.shape != (row["height"], row["width"]):
             raise ValueError(f"{self.name} JPEG 不完整或尺寸错误")
         row.update(sha256=hashlib.sha256(jpeg).hexdigest(), validated_ns=time.time_ns())
-        return jpeg
+        # Pair pixels with this exposure through the bounded delivery queue only.
+        # Archive and media queues must never retain full-resolution gray images.
+        return jpeg, gray if self.down and self.rig.feed.shared else None
 
     def submit(self, batch, row, media, pose):
         future = self.encoders.submit(self._encode, batch, row, time.monotonic() + REPLY_TIMEOUT_S)
@@ -209,9 +211,9 @@ class _Channel:
         while True:
             now = time.time_ns()
             while pending and pending[0][0] <= now:
-                _, _, row, media, pose, jpeg = heapq.heappop(pending)
+                _, _, row, media, pose, (jpeg, gray) = heapq.heappop(pending)
                 try:
-                    self._publish(row, media, pose, jpeg)
+                    self._publish(row, media, pose, jpeg, gray=gray)
                 except Exception as exc:  # noqa: BLE001 - keep other channels and simulated Odin alive.
                     self._fail(row, media, exc)
                 finally:
@@ -228,7 +230,7 @@ class _Channel:
             if not future.done() and not wait([future], timeout=timeout).done:
                 continue
             try:
-                jpeg = future.result()
+                pixels = future.result()
             except BufferError as exc:
                 # A full transport lane can recover on receipt of a later reply.
                 self.rig.drop(row, media, "transport_overload", error=str(exc))
@@ -237,13 +239,13 @@ class _Channel:
                 self._fail(row, media, exc)
                 self._release()
             else:
-                if jpeg is None:
+                if pixels is None:
                     self.rig.drop(row, media, "model")
                     self._release()
                 else:
                     self.decoded += 1
                     due = row["sample_ns"] + round(row["delay_s"] * 1e9)
-                    heapq.heappush(pending, (due, row["seq"], row, media, pose, jpeg))
+                    heapq.heappush(pending, (due, row["seq"], row, media, pose, pixels))
             current = None
         for _, _, row, media, _, _ in pending:
             self.rig.drop(row, media, "shutdown")
@@ -261,7 +263,7 @@ class _Channel:
             print(self.disabled, flush=True)
         self.rig.drop(row, media, "camera_error", error=str(exc))
 
-    def _publish(self, row, media, pose, jpeg):
+    def _publish(self, row, media, pose, jpeg, *, gray=None):
         """Only pixels and algorithm intrinsics cross the ROS boundary, never audit labels."""
         feed = self.rig.feed
         # This is the sole producer. Reserve storage before reporting a delivery.
@@ -275,7 +277,8 @@ class _Channel:
         if self.down:
             # The production shared reader and legacy frame archive use 1-based numbers.
             nav = dict(row, frame=row["seq"] + 1, source_frame=row["frame"], calibration="calibration.yaml")
-            if not feed._publish(nav, jpeg):
+            delivered = feed._publish(nav, jpeg) if gray is None else feed._publish(nav, jpeg, gray=gray)
+            if not delivered:
                 self.rig.drop(row, media, "downcam_stale")
                 return
             row.update(arrival_ns=nav["arrival_ns"], latency_s=nav["latency_s"])
@@ -450,8 +453,12 @@ class RigFeed:
         if self.feed.ue:
             from ..ue.multicam import Backend
 
+            video = self.feed.cfg["video"]
             self.backend = Backend(self.scene, self.rig.snapshot, self.feed.cfg["sensors"],
-                                   self.rec.path, self.clock.session_id, mega=self.feed.cfg["video"].get("ue_mega"))
+                                   self.rec.path, self.clock.session_id, mega=video.get("ue_mega"),
+                                   opaque=video.get("ue_opaque", False), wpo_cm=video.get("ue_wpo_cm"),
+                                   world_shadows=video.get("ue_world_shadows", False),
+                                   no_ssao=video.get("ue_no_ssao", False), core_limit=video.get("ue_core_limit"))
             return self.backend.prepare()
         from ..egl import RigCamera
 

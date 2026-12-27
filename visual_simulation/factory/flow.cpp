@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 namespace {
 struct Vec {
@@ -228,9 +229,10 @@ extern "C" void plant_step_v2(std::size_t n, const Organ *organs, State *state, 
     }
 }
 
-// Collect dense EGL data, sparse UE indices and the peak in one pass.
-extern "C" std::size_t plant_pack(std::size_t n, const State *state, const Block *blocks, std::size_t span,
-                                  float *pixels, std::int32_t *ids, float *peak) {
+// One selection and peak calculation for dense EGL texels or sparse UE rows.
+extern "C" std::size_t plant_pack_v2(std::size_t n, const State *state, const Block *blocks, std::size_t span,
+                                     float *pixels, std::int32_t *ids, float *peak, bool sparse) {
+    static_assert(sizeof(float) == sizeof(std::int32_t));
     std::size_t count = 0;
     float largest = 0;
     for (std::size_t first = 0; first < n; first += span) {
@@ -239,11 +241,18 @@ extern "C" std::size_t plant_pack(std::size_t n, const State *state, const Block
         for (std::size_t i = first; i < end; ++i) {
             const auto &s = state[i];
             if (s.bend.x == 0 && s.bend.y == 0 && s.bend.z == 0 && s.twist == 0) continue;
-            ids[count++] = static_cast<std::int32_t>(i);
-            pixels[4 * i] = s.bend.x;
-            pixels[4 * i + 1] = s.bend.y;
-            pixels[4 * i + 2] = s.bend.z;
-            pixels[4 * i + 3] = s.twist;
+            ids[count] = static_cast<std::int32_t>(i);
+            float *delta = pixels + (sparse ? 5 * count : 4 * i);
+            if (sparse) {
+                // UE ORGAN starts with an integer ID, not a numeric float conversion.
+                std::memcpy(delta, ids + count, sizeof(std::int32_t));
+                ++delta;
+            }
+            ++count;
+            delta[0] = s.bend.x;
+            delta[1] = s.bend.y;
+            delta[2] = s.bend.z;
+            delta[3] = s.twist;
             largest = std::max(largest, s.bend.norm2());
         }
     }

@@ -43,6 +43,8 @@ dir="$VISUAL_SIM_UE_DATA/$farm"
 
 ## 完成一次连续任务
 
+三路异频压测见 [Linux UE 复跑与实测](ue/throughput.md)。先在同一装配上核对[持续写入量和队列](ue/throughput.md#需要多快的存储)。后处理和其他高负载验证与正式航次错开。
+
 ```bash
 run="$work/$backend"
 args=(run --mode sitl --scene "$work/layout.json" --camera refresh --experiment inspection04

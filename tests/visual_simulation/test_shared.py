@@ -41,6 +41,33 @@ def test_missing_source_never_opens_a_device(record, monkeypatch):
         shared_camera.Reader(virtual_profile(profile))
 
 
+def test_shared_gray_preserves_packed_readonly_pixels_and_legacy_jpeg():
+    """Exercise the production frame slot in memory, without opening a camera or socket."""
+    camera = object.__new__(SharedCamera)
+    camera.profile = SimpleNamespace(camera=SimpleNamespace(height=6, width=8))
+    camera.source = shared_camera.Source(camera.profile)
+    camera.received = camera.missing = camera.last = 0
+    encoded = cv2.imencode(".jpg", np.arange(48, dtype=np.uint8).reshape(6, 8))[1]
+    jpeg = encoded.tobytes()
+    gray = cv2.imdecode(encoded, cv2.IMREAD_GRAYSCALE)
+    stamp = time.time_ns()
+    row = {"frame": 1, "sample_ns": stamp, "stamp_ns": stamp + 1}
+    for wrong in (gray.T, gray.astype(np.uint16)):
+        with pytest.raises(ValueError, match="灰度"):
+            camera.offer(row, jpeg, gray=wrong)
+    assert camera.last == camera.received == 0 and camera.source.latest is None
+    assert camera.offer(row, jpeg, gray=gray)
+    frame = camera.source.latest[0]
+    assert frame.gray is gray and not gray.flags.writeable and frame.jpeg is jpeg
+    assert (frame.sequence, frame.mono_ns, frame.stamp_ns) == (1, row["mono_ns"], stamp + 1)
+    padded = np.repeat(gray, 2, axis=1)[:, ::2]
+    assert camera.offer(dict(row, frame=2), jpeg, gray=padded)
+    packed = camera.source.latest[0].gray
+    assert packed.flags.c_contiguous and not packed.flags.writeable and np.array_equal(packed, gray)
+    assert camera.offer(dict(row, frame=3), jpeg)
+    assert camera.source.latest[0].gray is None
+
+
 @pytest.mark.integration
 def test_shared_source_preserves_sequence_and_skew_across_readers(record, monkeypatch):
     """The in-process source has no ROS client. Only synthetic data enter its private socket."""

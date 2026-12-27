@@ -106,6 +106,16 @@ def describe(spec, *, manual=False, output=None, missing=None):
     lines = [f"{site} · {options['video']['backend'].upper()} · {control} · 种子 {spec['seed']}"]
     if options["video"]["backend"] == "ue":
         lines.append(f"科研照明 · MegaLights {options['video'].get('ue_mega', '关闭')}")
+        if options["video"].get("ue_opaque"):
+            lines.append("跳过半透明光照体积更新，仅适用于没有受光半透明物体的场景")
+        if radius := options["video"].get("ue_wpo_cm"):
+            lines.append(f"光追形变半径 {radius} cm，范围外的动态阴影可能变化")
+        if options["video"].get("ue_world_shadows"):
+            lines.append("MegaLights 直接追踪场景几何，关闭屏幕空间追踪，接触阴影可能变化")
+        if options["video"].get("ue_no_ssao"):
+            lines.append("关闭屏幕空间环境光遮蔽，叶片交叠处等局部暗部可能变亮")
+        if cores := options["video"].get("ue_core_limit"):
+            lines.append(f"本机 UE 按 {cores} 核分配工作线程，其他仿真进程仍使用全部可用核心")
     if layout:
         plan = scene["inspection_plan"]
         purpose = "预览计划，实际提交另检" if manual else "计划"

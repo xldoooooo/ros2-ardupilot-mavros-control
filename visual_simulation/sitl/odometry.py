@@ -11,6 +11,7 @@ import time
 from collections import deque
 
 from .isolation import DOMAIN, check_network
+from .tap import burst_reader, burst_sender
 
 # Only simulated device outputs cross this boundary. No truth pose or metadata.
 MEASUREMENT = struct.Struct("<Q12d")  # Source ns, xyz/rpy, linear velocity, gyro.
@@ -26,7 +27,7 @@ SOCKET_TIMEOUT = struct.pack("@ll", 2, 0)
 class Publisher:
     """One inherited local message socket. Never count a send as a ROS publish."""
 
-    def __init__(self, stack):
+    def __init__(self, stack, *, burst=False):
         self.pending = deque()
         self.channel, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         try:
@@ -46,6 +47,9 @@ class Publisher:
             self.channel.setblocking(True)
             self.channel.setsockopt(socket.SOL_SOCKET, socket.SO_SNDTIMEO, SOCKET_TIMEOUT)
             self.channel.setsockopt(socket.SOL_SOCKET, socket.SO_RCVTIMEO, SOCKET_TIMEOUT)
+            # As on the FDM tap, avoid yielding to JPEG workers for ready packets.
+            self._send = burst_sender(self.channel) if burst else self.channel.send
+            self._poll = burst_reader(self.channel, RECEIPT.size + 1, wait=False) if burst else None
         except BaseException:
             self.channel.close()
             raise
@@ -57,7 +61,7 @@ class Publisher:
         if len(self.pending) >= MAX_PENDING:
             raise RuntimeError("模拟 Odin 发布积压超过一秒")
         try:
-            sent = self.channel.send(payload)
+            sent = self._send(payload)
         except BlockingIOError as exc:
             raise TimeoutError("模拟 Odin 发送超时") from exc
         if sent != len(payload):
@@ -69,7 +73,12 @@ class Publisher:
         flags = 0 if finish else socket.MSG_DONTWAIT
         while self.pending:
             try:
-                packet = self.channel.recv(RECEIPT.size + 1, flags)
+                if self._poll and not finish:
+                    packet = self._poll()
+                    if packet is None:
+                        return
+                else:
+                    packet = self.channel.recv(RECEIPT.size + 1, flags)
             except BlockingIOError as exc:
                 if finish:
                     raise TimeoutError("模拟 Odin 发布回执超时") from exc

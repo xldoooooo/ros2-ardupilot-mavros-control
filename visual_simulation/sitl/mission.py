@@ -256,14 +256,15 @@ class Mission:
         self.ctrl.start(domain_id=DOMAIN, discovery_range="LOCALHOST")
         from .odometry import Publisher
 
-        self.node.feed.odom = Publisher(self.stack)
-        if self.node.feed.rig:
+        feed = self.node.feed
+        feed.odom = Publisher(self.stack, burst=bool(feed.rig and feed.ue))
+        if feed.rig:
             # The isolated tap starts accumulating real ticks as soon as SITL runs.
-            self.node.feed.prepare_shared()
-        self.node.feed.start(self.stack.start_simulator())
-        self.wait(lambda: self.node.feed.last, 12, "独立 FDM")
+            feed.prepare_shared()
+        feed.start(self.stack.start_simulator())
+        self.wait(lambda: feed.last, 12, "独立 FDM")
         self.telemetry = Telemetry(self.rec)
-        self.node.feed.motor_sample = self.telemetry.motor_sample
+        feed.motor_sample = self.telemetry.motor_sample
         self.wait(lambda: self.telemetry.heartbeat, 15, "SITL 心跳")
         self.stack.start_ros()
         self.ctrl.enable_control()
@@ -564,9 +565,10 @@ def run(spec):
     # Validate again at the process boundary, including defaults of optional sensors.
     spec["experiment"] = load_experiment(spec["experiment"])
     if spec["experiment"]["camera_rig"]:
-        # The default 5 ms interpreter slice spans six 1200 Hz FDM ticks.
-        # Confine shorter slices to this private, multithreaded sensor worker.
-        sys.setswitchinterval(min(sys.getswitchinterval(), 1 / 1200))
+        # UE packing repeatedly returns from native code while the tap and JPEG workers run.
+        # Limit interpreter contention inside this worker only. Keep the FDM and camera clocks.
+        interval = 1 / 2400 if spec["experiment"]["video"]["backend"] == "ue" else 1 / 1200
+        sys.setswitchinterval(min(sys.getswitchinterval(), interval))
     rec = Recorder(**spec)
     if rec.manifest["experiment"]["fault"] in ("late_result", "delay_raw"):
         os.environ["VISUAL_SIM_RELEASE_DELAY"] = (
@@ -692,9 +694,10 @@ def run(spec):
         # Replaying a whole flight's line decisions can exceed the live queue in milliseconds.
         rec.end_live()
         with cleanup_step():
+            from ..line.collect import append_line, trace_file
+
             if obs and (rec.manifest["experiment"]["strategy"].startswith("line")
-                        or (station_fd is not None and (rec.path / "logs/line-input.jsonl").is_file())):
-                from ..line.collect import append_line
+                        or (station_fd is not None and trace_file(rec.path / "logs/line-input.jsonl"))):
                 append_line(rec, obs.feed.frames)
         rec.close(status, error=error)
     return {"complete": 0, "failed": 1, "cancelled": 130}[status]

@@ -104,12 +104,12 @@ def _step():
 def _pack():
     """The two entry points operate on the same versioned native tables."""
     try:
-        fn = ctypes.CDLL(str(_binary())).plant_pack
+        fn = ctypes.CDLL(str(_binary())).plant_pack_v2
     except (OSError, AttributeError) as exc:
         raise RuntimeError(f"缺少当前版本的植株动力学库，请运行 {BUILD}") from exc
     buffer = np.ctypeslib.ndpointer(np.float32, flags=("C_CONTIGUOUS", "ALIGNED"))
     ids = np.ctypeslib.ndpointer(np.int32, flags=("C_CONTIGUOUS", "ALIGNED", "WRITEABLE"))
-    fn.argtypes = [ctypes.c_size_t, buffer, buffer, ctypes.c_size_t, buffer, ids, buffer]
+    fn.argtypes = [ctypes.c_size_t, buffer, buffer, ctypes.c_size_t, buffer, ids, buffer, ctypes.c_bool]
     fn.restype = ctypes.c_size_t
     return fn
 
@@ -232,17 +232,19 @@ class Dynamics:
         p = self.params
         return p.thrust_scale * p.mass_kg * G / 4 * (self.rpm / p.hover_rpm) ** 2
 
-    def pack(self, pixels, ids, peak):
-        """Populate reusable dense and sparse output arrays without per-frame temporaries."""
+    def pack(self, pixels, ids, peak, *, sparse=False):
+        """Write dense RGBA or packed index + RGBA into reusable, aligned storage."""
         n = len(self._state)
-        if (pixels.ndim != 2 or pixels.shape[0] < n or pixels.shape[1] != 4
+        if (pixels.ndim != 2 or pixels.shape[0] < n or pixels.shape[1] != (5 if sparse else 4)
+                or not pixels.flags.writeable
                 or ids.shape != (n,) or peak.shape != (1,) or not peak.flags.writeable):
             raise ValueError("植株输出缓冲区尺寸不符")
-        pixels.fill(0)
+        if not sparse:
+            pixels.fill(0)
         if not n:
             peak.fill(0)
             return 0
-        return _pack()(n, self._state, self._blocks, SPAN, pixels, ids, peak)
+        return _pack()(n, self._state, self._blocks, SPAN, pixels, ids, peak, sparse)
 
     def reset(self):
         """Discard history at a recording boundary. To seek within a segment, restore then replay."""

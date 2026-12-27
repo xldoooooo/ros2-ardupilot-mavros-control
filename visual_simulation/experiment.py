@@ -10,6 +10,9 @@ from .disturbances import validate as validate_disturbances
 
 EXPERIMENTS = Path(__file__).with_name("experiments")
 
+# Optional UE overrides never enter old experiment fingerprints.
+_UE_OPTIONS = {"ue_mega", "ue_opaque", "ue_wpo_cm", "ue_world_shadows", "ue_no_ssao", "ue_core_limit"}
+
 # Shared labels for the preflight and editor. Only JPEG retention changes.
 RIG_RETENTION = {
     "checkpoints": "日常巡检 · 各路仅留抓拍时刻原片",
@@ -199,7 +202,8 @@ def select_backend(fields, backend, *, standard=False):
     """Update an editable experiment, leaving explicit comparison rigs untouched."""
     video = fields["video"]
     if video["backend"] == "ue" and backend != "ue":
-        video.pop("ue_mega", None)
+        for key in _UE_OPTIONS:
+            video.pop(key, None)
     if standard and backend in ("egl", "ue"):
         imaging = inspection04_imaging(backend)
         fields["camera_rig"] = imaging["camera_rig"]
@@ -270,8 +274,7 @@ def load_experiment(path=None, *, camera_rig=None, sensors=None, backend=None, r
         if name not in cfg:
             raise ValueError(f"未知实验选项 {name}")
         if name in ("video", "odin", "sample"):
-            # Keep the optional UE light grid out of legacy experiment fingerprints.
-            options = {"ue_mega"} if name == "video" else set()
+            options = _UE_OPTIONS if name == "video" else set()
             if not isinstance(values, dict) or values.keys() - cfg[name].keys() - options:
                 raise ValueError(f"{name} 配置无效 {values}")
             cfg[name].update(values)
@@ -359,6 +362,16 @@ def load_experiment(path=None, *, camera_rig=None, sensors=None, backend=None, r
     if "ue_mega" in video and (video["backend"] != "ue" or type(video["ue_mega"]) is not int
                               or video["ue_mega"] not in (0, 1, 2)):
         raise ValueError("video.ue_mega 仅支持 UE 的光照网格 0、1 或 2")
+    if "ue_core_limit" in video and (video["backend"] != "ue" or cfg["camera_rig"] is None
+                                     or type(video["ue_core_limit"]) is not int or video["ue_core_limit"] <= 0):
+        raise ValueError("video.ue_core_limit 需要本机 UE 装配和正整数")
+    if video.keys() & (_UE_OPTIONS - {"ue_mega", "ue_core_limit"}) and ("ue_mega" not in video or cfg["camera_rig"] is None):
+        raise ValueError("ue_opaque、ue_wpo_cm、ue_world_shadows 和 ue_no_ssao 仅用于本机 UE 装配和 ue_mega 光照网格")
+    for key in ("ue_opaque", "ue_world_shadows", "ue_no_ssao"):
+        if key in video and type(video[key]) is not bool:
+            raise ValueError(f"video.{key} 必须为布尔值")
+    if "ue_wpo_cm" in video and (type(video["ue_wpo_cm"]) is not int or video["ue_wpo_cm"] <= 0):
+        raise ValueError("video.ue_wpo_cm 必须为正整数，单位 cm")
     if (cfg["camera_rig"] is None and video["backend"] in ("egl", "ue")
             and (not video["rectify"] or video["residual_px"] != 0)):
         raise ValueError(f"{video['backend'].upper()} 传感器必须显式指定 rectify: true, residual_px: 0")

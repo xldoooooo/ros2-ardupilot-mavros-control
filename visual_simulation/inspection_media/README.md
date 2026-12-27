@@ -25,6 +25,8 @@ env -u DISPLAY -u WAYLAND_DISPLAY .venv/bin/python -m visual_simulation batch "$
 
 ## 按摄像头实例录制
 
+录像索引只记录关联、校验和播放需要的字段。查排队、物理计算、光栅化、打包和写盘等诊断时，按会话、相机和 `seq` 关联主 `exposures.jsonl`，再核对 `frame` 与 `exposure_ns`。历史录像索引中可能也有这些诊断字段。三路录像、原片及索引的[实际写入量](../ue/throughput.md#需要多快的存储)分别计算。
+
 在已有隔离 SITL 批次的 `experiment` 中指定[04 双侧装配](../cameras/04/camera_rig.json)。`camera_rig` 也可填装配文件路径。显式选择 `ue` 时需先准备配套的科研成像端。保留旧单云台入口时省略 `camera_rig`。
 
 ```yaml

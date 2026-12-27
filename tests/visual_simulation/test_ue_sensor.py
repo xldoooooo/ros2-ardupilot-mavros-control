@@ -16,7 +16,7 @@ import numpy as np
 import pytest
 
 from visual_simulation.camera import image_camera, scene_camera
-from visual_simulation.experiment import load_experiment
+from visual_simulation.experiment import load_experiment, select_backend
 from visual_simulation.factory.dynamics import _binary
 from visual_simulation.factory.evaluate import demonstration
 from visual_simulation.inspection_media.gimbal import _plate
@@ -39,6 +39,41 @@ def test_sensor_config_is_opt_in():
         load_experiment({"video": {"backend": "ue", "residual_px": 0, "effects": {"blur_px": 2}}})
 
 
+def test_capture_overrides_require_ue_rig_and_do_not_follow_egl():
+    keys = {"ue_opaque", "ue_wpo_cm", "ue_world_shadows", "ue_no_ssao", "ue_core_limit"}
+    assert keys.isdisjoint(load_experiment("inspection04-ue")["video"])
+    video = {"backend": "ue", "ue_mega": 2, "ue_opaque": True, "ue_wpo_cm": 300,
+             "ue_world_shadows": True, "ue_no_ssao": True}
+    config = {"base": "inspection04", "camera_rig": "04-ue", "video": video}
+    tuned = dict(video, ue_core_limit=4)
+    fields = load_experiment(dict(config, video=tuned))
+    assert all(fields["video"][key] == tuned[key] for key in keys)
+    select_backend(fields, "egl")
+    assert (keys | {"ue_mega"}).isdisjoint(fields["video"])
+    for invalid in ({"video": video}, dict(config, video=dict(video, ue_opaque=1)),
+                    dict(config, video={"backend": "ue", "ue_opaque": True})):
+        with pytest.raises(ValueError, match="ue_opaque"):
+            load_experiment(invalid)
+    for radius in (None, True, 0, -1, 300.1, "300"):
+        with pytest.raises(ValueError, match="ue_wpo_cm"):
+            load_experiment(dict(config, video=dict(video, ue_wpo_cm=radius)))
+        with pytest.raises(ValueError, match="ue_core_limit"):
+            load_experiment(dict(config, video=dict(video, ue_core_limit=radius)))
+    with pytest.raises(ValueError, match="ue_world_shadows"):
+        load_experiment(dict(config, video=dict(video, ue_world_shadows="false")))
+    with pytest.raises(ValueError, match="ue_no_ssao"):
+        load_experiment(dict(config, video=dict(video, ue_no_ssao=1)))
+
+
+@pytest.mark.parametrize("extra", [{"port": 12345}, {"observer": True}, {"mega": None}, {"camera_rig": None}])
+@pytest.mark.parametrize("setting", [{"opaque": True}, {"wpo_cm": 300}, {"world_shadows": True}, {"no_ssao": True}])
+def test_capture_overrides_reject_other_viewers_before_binding(tmp_path, extra, setting):
+    options = {**setting, "camera_rig": "04-ue", "mega": 2, **extra}
+    with pytest.raises(ValueError, match="--opaque"), sensor.viewer("jiande", "all", tmp_path, **options):
+        pytest.fail("不应启动 UE")
+    assert not list(tmp_path.iterdir())
+
+
 def test_reject_wrong_frame_or_broken_reply():
     with pytest.raises(ValueError, match="期望帧"):
         sensor._read_reply(io.BytesIO(struct.pack("<II", 3, 0)), 2)
@@ -57,7 +92,11 @@ def test_bounce_requires_local_rig_replay(monkeypatch, capsys, options):
     assert "--bounce 仅用于本机" in capsys.readouterr().err
 
 
-def test_replay_bounce_binds_bake_before_launch(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("opaque", "wpo_cm", "world_shadows", "no_ssao"), [
+    (False, None, False, False), (False, None, True, False), (True, None, False, False),
+    (False, 300, False, False), (True, 220, True, False), (True, 220, True, True), (False, None, False, True),
+])
+def test_replay_bounce_binds_bake_before_launch(tmp_path, monkeypatch, opaque, wpo_cm, world_shadows, no_ssao):
     """The L1 snapshot, the exact bake bytes and the launched diagnostic must agree."""
     from visual_simulation.recording import sha256, write_json
 
@@ -90,11 +129,32 @@ def test_replay_bounce_binds_bake_before_launch(tmp_path, monkeypatch):
     server.accept.return_value = (MagicMock(), ("127.0.0.1", 23456))
     monkeypatch.setattr(sensor.socket, "create_server", lambda *a, **kw: nullcontext(server))
     monkeypatch.setattr(sensor.subprocess, "Popen", Mock(return_value=Mock(wait=Mock(return_value=0))))
+    cores = 4 if no_ssao else None
     with multicam.session("fuyang", native["layout_hash"], multicam.load_rig("04"), "all", tmp_path,
-                          "replay", recorded={}, mega=2, bounce=True):
-        assert json.loads((tmp_path / "native.json").read_bytes())["bounce_sha256"] == sha256(path)
+                          "replay", recorded={}, mega=2, bounce=True, opaque=opaque, wpo_cm=wpo_cm,
+                          world_shadows=world_shadows, no_ssao=no_ssao, core_limit=cores):
+        record = json.loads((tmp_path / "native.json").read_bytes())
+        assert record["bounce_sha256"] == sha256(path)
         flags = sensor.subprocess.Popen.call_args.args[0]
+        assert ("-WorldShadows" in flags) == world_shadows
+        assert [flag for flag in flags if flag.startswith("-corelimit=")] == (["-corelimit=4"] if cores else [])
+        assert record.get("requested_core_limit") == cores
+        assert record.get("requested_world_shadows", False) == world_shadows
         assert {"-Research", "-Mega", "-LightDownsample=2", "-Bounce", "-BedOcclusion", "-FloorOcclusion"} <= set(flags)
+        user = tmp_path / "ue-user"
+        if opaque or wpo_cm or no_ssao:
+            expected = {"r.TranslucentLightingVolume": 0} if opaque else {}
+            if wpo_cm:
+                expected["r.RayTracing.Geometry.StaticMeshes.WPO.CullingRadius"] = wpo_cm
+            if no_ssao:
+                expected["r.AmbientOcclusionLevels"] = 0
+            assert record["requested_system_settings"] == expected
+            assert f"-UserDir={user}" in flags
+            assert (user / "requested-Engine.ini").read_bytes() == (user / "Saved/Config/Linux/Engine.ini").read_bytes()
+            assert (user / "Saved/Config/Linux/Engine.ini").read_text().splitlines() == [
+                "[SystemSettings]", *(f"{k}={v}" for k, v in expected.items())]
+        else:
+            assert "requested_system_settings" not in record and not user.exists()
 
 
 @pytest.mark.parametrize(("isolated", "exit_code"), [(True, -15), (False, 0), (False, 1)])

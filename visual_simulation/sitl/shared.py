@@ -12,6 +12,7 @@ from dataclasses import replace
 from inspect import getfile
 from pathlib import Path
 
+import numpy as np
 from correction_service.config import load_camera_profile
 from correction_service.shared_camera import Frame, Source, _address
 
@@ -110,18 +111,25 @@ class SharedCamera:
             self.previous = current
             self.rec.event("downcam", status["error"] or status["state"], **status)
 
-    def offer(self, row, data):
+    def offer(self, row, data, *, gray=None):
         """Use physical exposure for cadence, retaining any separate injected timestamp bias."""
         seq = row["frame"]
         if seq <= self.last:
             self.rec.event("downcam_stale", "共享下视丢弃迟到帧", frame=seq)
             return False
+        if gray is not None:
+            # Source sends a predecoded frame directly as packed mono8 bytes.
+            cfg = self.profile.camera
+            if gray.dtype != np.uint8 or gray.shape != (cfg.height, cfg.width):
+                raise ValueError("共享下视灰度格式或尺寸与标定不符")
+            gray = np.ascontiguousarray(gray)
+            gray.setflags(write=False)
         self.received += 1
         self.missing += seq - self.last - 1
         self.last = seq
         mono = time.monotonic_ns() - (time.time_ns() - row["sample_ns"])
         row["mono_ns"] = mono
-        self.source.offer(Frame(seq, mono, row["stamp_ns"], data), (self.received, 0, self.missing))
+        self.source.offer(Frame(seq, mono, row["stamp_ns"], data, gray=gray), (self.received, 0, self.missing))
         return True
 
     def close(self):

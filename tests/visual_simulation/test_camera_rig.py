@@ -117,6 +117,16 @@ def test_parent_chain_and_motion_remain_separate_from_body():
     assert list(CameraRig(draft, "down").poses(LEVEL)) == ["down"]
 
 
+def test_symmetric_gimbals_keep_independent_telemetry_and_optical_centers():
+    rig = CameraRig("04-ue")
+    views = rig.poses([0, 0, 1, .04, -.065, .02], 1.)
+    left, right = rig.gimbals["gimbal"], rig.gimbals["gimbal2"]
+    assert left == right and left is not right
+    assert not np.array_equal(views["gimbal_left"], views["gimbal_right"])
+    rig.poses(LEVEL, 1.1, {"gimbal2": [.1, -.1]})
+    assert rig.gimbals["gimbal"] != rig.gimbals["gimbal2"]
+
+
 def test_independent_gimbal_response_pause_and_checkpoint():
     draft = editable_rig()
     draft["mounts"][-1]["joint"].update(mode="manual", max_rate_rad_s=1., response_s=.05)

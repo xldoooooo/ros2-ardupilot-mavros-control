@@ -330,15 +330,22 @@ class Feed:
         row.update(speed=speed, source_s=source, occluded=blind, render_wait_s=wait_s)
         return row, data
 
-    def _publish(self, row, data):
+    def _publish(self, row, data, *, gray=None):
+        """Pass a rig's verified gray pixels only to the shared downcam reader."""
         start = time.perf_counter()
         subscribed = self.images.get_subscription_count() > 0
         self.frames[row["stamp_ns"]] = (row["frame"], row["t"])
         if self.shared:
             row["shared"] = True
             emitted = time.time_ns()
-            if not self.shared.offer(row, data):
-                self.frames.pop(row["stamp_ns"], None)
+            accepted = False
+            try:
+                accepted = self.shared.offer(row, data, gray=gray)
+            finally:
+                # A reader may respond immediately. Keep the pre-registration only on success.
+                if not accepted:
+                    self.frames.pop(row["stamp_ns"], None)
+            if not accepted:
                 self.rec.append("drops", row["t"], frame=row["frame"], missed=row["missed"],
                                 reason="downcam_stale")
                 return False

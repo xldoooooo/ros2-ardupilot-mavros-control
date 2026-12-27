@@ -4,6 +4,7 @@ Run only after controller shutdown. No geometric inference from a scene enters
 the observer or the controller. Source times and decision times stay separate.
 """
 
+import gzip
 import json
 from pathlib import Path
 
@@ -57,13 +58,24 @@ def reacquisitions(events):
             previous = missing = None
 
 
+def trace_file(path):
+    """Find a plain worker trace or its lossless multi-camera archive."""
+    for candidate in (path, path.with_name(path.name + ".gz")):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
 def trace(path):
-    """A killed optional sensor may leave one partial write at the end."""
-    if path.is_file():
-        with path.open() as log:
-            for line in log:
-                if line.endswith("\n"):
-                    yield json.loads(line)
+    """Discard an incomplete final write before decoding its possibly partial UTF-8."""
+    source = trace_file(path)
+    if source is None:
+        return
+    reader = gzip.open if source.suffix == ".gz" else open
+    with reader(source, "rb") as log:
+        for line in log:
+            if line.endswith(b"\n"):
+                yield json.loads(line)
 
 
 def append_line(rec, frames):

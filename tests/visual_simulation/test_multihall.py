@@ -161,6 +161,8 @@ def test_native_export_matches_rig_and_ground(scene, tmp_path, monkeypatch):
 @pytest.mark.skipif(not _binary().is_file(), reason="请先构建植株动力学库")
 def test_global_motion_pack_restart_and_seek(scene, monkeypatch):
     """Compare skipped spans with forcing every span through the original kernel."""
+    from visual_simulation.ue.bridge import ORGAN, state_parts
+
     lib = ctypes.CDLL(str(_binary()))
     assert hasattr(lib, "plant_step_v2") and not hasattr(lib, "plant_step")
     world = scene["world"]
@@ -180,14 +182,25 @@ def test_global_motion_pack_restart_and_seek(scene, monkeypatch):
         assert m.diagnostics()["max_bend_m"] == pytest.approx(np.linalg.norm(output[:, :3], axis=1).max())
     assert len(m.active_indices) > 0
     expected = m.pack().copy()
+    active = np.flatnonzero(expected.any(axis=1))
+    legacy = np.empty(len(active), dtype=ORGAN)
+    legacy["id"], legacy["delta"] = active, expected[active]
+    peak = m.diagnostics()["max_bend_m"]
     with pytest.raises(ValueError):
         m.plants.pack(m.buffer[:1], m._ids, m._peak)
+    with pytest.raises(ValueError):
+        m.plants.pack(m.buffer, m._ids, m._peak, sparse=True)
     monkeypatch.setattr("visual_simulation.factory.rig.CACHE_BYTES", 1)
     m.seek(rows, rows[-1]["t"])
     assert list(m.cache) == [0]
     m.seek(rows, 0)
+    assert state_parts(0, rows[0], m)[1] == b""
     assert not m.pack().any()
     m.seek(rows, rows[-1]["t"])
+    header, data = state_parts(len(rows) - 1, rows[-1], m)
+    assert data == legacy.tobytes() and header["count"] == len(active)
+    assert header["max_bend_m"] == peak
+    np.testing.assert_array_equal(m.active_indices, active)
     np.testing.assert_array_equal(m.pack(), expected)
 
 

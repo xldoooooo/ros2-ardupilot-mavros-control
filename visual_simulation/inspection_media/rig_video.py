@@ -17,6 +17,13 @@ from .storage import _AIRCRAFT, RejectedTransfer, Storage, _decode_video
 
 # Milliseconds are exactly representable in both the MJPEG and H.264 containers.
 _TIMEBASE = Fraction(1, 1000)
+# These diagnostics already live in exposures.jsonl. Preserve unrecognized fields in the video index.
+_EXPOSURE_DIAGNOSTICS = (
+    "queued", "archive_depth", "archive_wait_s", "write_s", "render_wait_s", "render_s", "image_s", "jpeg_s",
+    "physics_ms", "gpu_draw_ms", "gpu_read_ms", "shadow_ms", "lens_ms",
+    "physics_cpu_ms", "ue_pack_ms", "ue_pack_cpu_ms", "ue_roundtrip_ms",
+    "rpm", "phase_rad", "motor_source", "plant_source_s", "max_bend_m", "drive_count",
+)
 
 
 def frame_path(camera, seq):
@@ -188,8 +195,10 @@ class Track:
         self.latency.append((row["arrival_ns"] - row["sample_ns"]) / 1e6)
         self.stats["written"] += 1
         self.stats["jpeg_bytes"] += len(payload)
-        index.write(json.dumps(dict(row, pts_ms=pts, video_submit_ns=time.time_ns(),
-                                    jpeg_bytes=len(payload)), separators=(",", ":"), allow_nan=False) + "\n")
+        row.update(pts_ms=pts, video_submit_ns=time.time_ns(), jpeg_bytes=len(payload))
+        for key in _EXPOSURE_DIAGNOSTICS:
+            row.pop(key, None)
+        index.write(json.dumps(row, separators=(",", ":"), allow_nan=False) + "\n")
 
     def stop(self):
         """Drain once, retaining the original timing across finish and close."""

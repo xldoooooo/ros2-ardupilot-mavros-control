@@ -178,9 +178,10 @@ class CameraRig:
         if commands.keys() - self._joints:
             raise ValueError(f"云台指令指向未知挂载 {commands.keys() - self._joints}")
         dt = 0. if self._last is None else t - self._last
-        body = np.eye(4)
-        body[:3, :3], body[:3, 3] = camera_transform(pose, np.eye(4))
-        world = {"body": body, "world": np.eye(4)}
+        identity = np.eye(4)
+        body = identity.copy()
+        body[:3, :3], body[:3, 3] = camera_transform(pose, identity)
+        world = {"body": body, "world": identity}
         missing = {}
         for name in self._external:
             if name not in parents:
@@ -192,7 +193,7 @@ class CameraRig:
                 missing[name] = f"运动父级状态无效 {name} {exc}"
         if missing and not allow_missing:
             raise ValueError("、".join(missing.values()))
-        joints, gimbals = self._angles.copy(), {}
+        joints, gimbals, rotations = self._angles.copy(), {}, {}
         for name, (parent, offset, joint) in self._mounts.items():
             if parent in missing:
                 missing[name] = missing[parent]
@@ -201,11 +202,16 @@ class CameraRig:
             if joint:
                 command = commands.get(name, joint.get("home_rad", (0., 0.)))
                 joints[name] = _angles(joint, base, command, self._angles.get(name), dt)
-                # Rx(roll) Ry(pitch) is the inverse of legacy Ry(pitch) Rx(roll).
-                roll, pitch = joints[name]
-                rotation = camera_transform([0, 0, 0, -roll, -pitch, 0], np.eye(4))[0].T
+                # Symmetric mounts often solve to identical angles. Share only this tick's rotation.
+                key = joints[name].tobytes()
+                if key not in rotations:
+                    # Rx(roll) Ry(pitch) is the inverse of legacy Ry(pitch) Rx(roll).
+                    roll, pitch = joints[name]
+                    rotation = camera_transform([0, 0, 0, -roll, -pitch, 0], identity)[0].T
+                    rotations[key] = rotation, _rpy(rotation)
+                rotation, telemetry = rotations[key]
                 base[:3, :3] = base[:3, :3] @ rotation
-                gimbals[name] = _rpy(rotation)
+                gimbals[name] = telemetry.copy()
             world[name] = base
         poses = self._optical(world)
         if self._rolling:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 import json
 import math
 import os
@@ -15,6 +16,7 @@ import tempfile
 import threading
 import time
 from collections import deque
+from contextlib import nullcontext
 from dataclasses import asdict
 from pathlib import Path
 
@@ -65,11 +67,19 @@ class Stack:
                     continue
                 if not source.is_file():
                     raise OSError("不支持的运行文件类型")
+                compress = relative == Path("logs/line-input.jsonl")
+                if compress:
+                    if target.exists():
+                        raise FileExistsError(f"已存在明文巡线输入 {target}")
+                    target = target.with_suffix(".jsonl.gz")
                 with source.open("rb") as src:
                     dst = target.open("xb")
                     try:
                         with dst:
-                            shutil.copyfileobj(src, dst, length=1024 * 1024)
+                            # Stream directly from tmpfs. Count the gzip trailer after closing the encoder.
+                            with (gzip.GzipFile(filename="", mode="wb", fileobj=dst, compresslevel=1, mtime=0)
+                                  if compress else nullcontext(dst)) as output:
+                                shutil.copyfileobj(src, output, length=1024 * 1024)
                             length = dst.tell()
                     except OSError:
                         # Do not let append_line or replay ingest a truncated file.

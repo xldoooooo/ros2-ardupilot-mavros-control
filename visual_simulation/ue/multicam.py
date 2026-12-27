@@ -246,9 +246,10 @@ def _bounce_digest(site, native):
 
 @contextmanager
 def session(site, layout_hash, rig, sensors, output, session_id, *, port=None, observer=False, mega=None,
-            world=None, recorded=None, bounce=False):
+            world=None, recorded=None, bounce=False, opaque=False, wpo_cm=None, world_shadows=False,
+            no_ssao=False, core_limit=None):
     """Open one verified channel. A replay shares a private geometry binding with its reader."""
-    from .sensor import viewer
+    from .sensor import capture_settings, viewer
 
     if bounce and (port is not None or observer or world is not None or recorded is None):
         raise ValueError("--bounce 仅用于本机 L1 装配回放")
@@ -258,6 +259,12 @@ def session(site, layout_hash, rig, sensors, output, session_id, *, port=None, o
             digest = _bounce_digest(site, native)
             native["bounce_sha256"] = digest
         if native:
+            if settings := capture_settings(opaque, wpo_cm, no_ssao):
+                native["requested_system_settings"] = settings
+            if world_shadows:
+                native["requested_world_shadows"] = True
+            if core_limit is not None:
+                native["requested_core_limit"] = core_limit
             if recorded is not None:
                 # The streaming reader may encounter its first declaration in a later row.
                 bind_geometry(recorded, native)
@@ -274,7 +281,9 @@ def session(site, layout_hash, rig, sensors, output, session_id, *, port=None, o
     else:
         save_rig(rig, snapshot)
     names = "all" if sensors == "all" else ",".join(lenses)
-    with viewer(site, names, output, port, camera_rig=snapshot, observer=observer, mega=mega, bounce=bounce) as channel:
+    with viewer(site, names, output, port, camera_rig=snapshot, observer=observer, mega=mega,
+                bounce=bounce, opaque=opaque, wpo_cm=wpo_cm, world_shadows=world_shadows,
+                no_ssao=no_ssao, core_limit=core_limit) as channel:
         mux = Multiplexer(channel.connection, site, layout_hash, rig["rig_hash"], lenses, session_id)
         try:
             yield mux
@@ -286,10 +295,15 @@ def session(site, layout_hash, rig, sensors, output, session_id, *, port=None, o
 class Backend:
     """SITL capture worker. The socket receiver completes each camera's own future."""
 
-    def __init__(self, scene, rig, sensors, output, session_id, *, mega=None):
+    def __init__(self, scene, rig, sensors, output, session_id, *, mega=None, opaque=False, wpo_cm=None,
+                 world_shadows=False, no_ssao=False, core_limit=None):
         self.scene, self.rig, self.sensors = scene, load_rig(rig), sensors
         self.output, self.session_id = Path(output).resolve(), session_id
         self.mega = mega
+        self.opaque, self.wpo_cm = opaque, wpo_cm
+        self.world_shadows = world_shadows
+        self.no_ssao = no_ssao
+        self.core_limit = core_limit
         self.stack = ExitStack()
 
     def prepare(self):
@@ -311,7 +325,10 @@ class Backend:
             self.layout = legacy_layout(site)
         self.motion = Exposure(self.scene).motion
         self.mux = self.stack.enter_context(session(site, self.layout, self.rig, self.sensors, self.output,
-                                                    self.session_id, mega=self.mega, world=world))
+                                                    self.session_id, mega=self.mega, world=world,
+                                                    opaque=self.opaque, wpo_cm=self.wpo_cm,
+                                                    world_shadows=self.world_shadows, no_ssao=self.no_ssao,
+                                                    core_limit=self.core_limit))
         return "UE Vulkan V2"
 
     def submit(self, frame, pose, t, drive, captures, gyro, *, gimbals=None):
@@ -376,7 +393,10 @@ def replay_rig(args, output):
     if first is None:
         raise ValueError("所选范围没有回放状态")
     with session(args.farm, layout, rig, args.sensors, output, session_id, port=args.port,
-                 observer=args.observer, mega=args.mega,
+                 observer=args.observer, mega=args.mega, opaque=getattr(args, "opaque", False),
+                 wpo_cm=getattr(args, "wpo_cm", None), world_shadows=getattr(args, "world_shadows", False),
+                 no_ssao=getattr(args, "no_ssao", False),
+                 core_limit=getattr(args, "core_limit", None),
                  recorded=geometry, bounce=getattr(args, "bounce", False)) as mux:
         report = deliver(mux, chain((first,), states), output)
     if isinstance(source, Replay):
