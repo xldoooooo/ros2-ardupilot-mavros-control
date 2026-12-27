@@ -57,12 +57,14 @@ void FFarmExplore::UpdateMap()
     {
         if (FScreenshotRequest::IsScreenshotRequested() || ++CheckWait < 6) return;
         CheckWait = 0;
-        if (CheckStep == SFarmMapEditor::CheckSteps)
+        const bool Raster = FParse::Param(FarmArguments(), TEXT("RasterMapCheck"));
+        if (CheckStep == (Raster ? SFarmMapEditor::RasterCheckSteps : SFarmMapEditor::CheckSteps))
         {
             UE_LOG(LogFarm, Display, TEXT("ExploreCheck passed, map UI and round trip"));
             return FinishCheck();
         }
-        const bool Ok = MapEditor->CheckStep(CheckStep, Farm.Output);
+        const bool Ok = Raster ? MapEditor->CheckRasterStep(CheckStep, Farm.Output) :
+                                MapEditor->CheckStep(CheckStep, Farm.Output);
         UE_LOG(LogFarm, Display, TEXT("MapCheck step=%d ok=%d"), CheckStep, Ok);
         if (!Ok) return Farm.Stop(false);
         ++CheckStep;
@@ -166,8 +168,13 @@ void FFarmExplore::UpdateRig(float Dt)
         if (Viewing && CheckMode != TEXT("rig")) Advance(Dt);
         else if (bHoldVelocity) { Farm.SettleMotion(); bHoldVelocity = false; }
         if (Site && Site->bExternal) Preview->SetObserver(bLinked, LiveConnections);
-        Preview->Update();
-        if (Viewing) Observe(Dt);
+        Preview->Prepare();
+        if (Viewing)
+        {
+            Observe(Dt);
+            if (!Site) Farm.SubmitSampleShadows(Preview->Eyes());
+            Preview->Capture();
+        }
     }
     if (CheckMode != TEXT("rig") || RigJourney) return;
     if (FScreenshotRequest::IsScreenshotRequested() || ++CheckWait < (Viewing ? 21 : 7)) return;

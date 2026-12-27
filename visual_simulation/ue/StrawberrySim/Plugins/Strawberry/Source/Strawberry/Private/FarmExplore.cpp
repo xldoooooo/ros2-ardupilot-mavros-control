@@ -1,10 +1,13 @@
 // Local playback and read-only observation share the same free camera.
 #include "FarmExplore.h"
+#include "FarmLightingJob.h"
+#include "FarmTransfer.h"
 #include "FarmFilm.h"
 #include "FarmMode.h"
 #include "FarmProfile.h"
 #include "FarmSite.h"
 #include "FarmRecording.h"
+#include "IImageWrapperModule.h"
 #include "Async/Async.h"
 #include "FarmRigPreview.h"
 #include "UnrealClient.h"
@@ -95,6 +98,7 @@ void FFarmExplore::Open()
     Farm.AddTickPrerequisiteActor(Controller);
     SettingsPath = FPaths::ProjectSavedDir() / TEXT("Explore.json");
     const TCHAR* Cmd = FCommandLine::Get();
+    if (!Spotlight.Open(Cmd)) return Farm.Stop(false);
     FString Requested;
     if (FParse::Value(Cmd,TEXT("Airframe="),Requested))
     {
@@ -137,11 +141,20 @@ void FFarmExplore::Open()
         if (Requested.IsEmpty()) Selected[1] = 2; // 04, as in the local dual-gimbal recording.
     }
     const bool ReadOK = FParse::Param(Cmd, TEXT("ExploreDefaults")) || Applied.Read(SettingsPath);
+    Applied.Value[FFarmSettings::Renderer] = FarmRaster();
+    if (!IsCheck) ReadResume();
     if (FParse::Param(Cmd, TEXT("SiteMaximum"))) Applied.SelectPreset(4);
-    if (!Tour && !FParse::Param(Cmd, TEXT("RenderOffscreen"))) Applied.ApplyDisplay();
+    if (!PrepareBenchmark()) return Farm.Stop(false);
+    if (!Tour && !Benchmark && !FParse::Param(Cmd, TEXT("RenderOffscreen"))) Applied.ApplyDisplay();
     Menu = SNew(SFarmMenu, this);
     Farm.GetWorld()->GetGameViewport()->AddViewportWidgetContent(Menu.ToSharedRef(), 20);
     Show(EFarmPage::Home);
+    if (Resume)
+    {
+        // Reconnecting a real-time observer always requires an explicit choice.
+        if (Selected[2] == 3) return Show(EFarmPage::Modes);
+        return Start();
+    }
     if (CheckMode == TEXT("map")) OpenMap();
     FString SceneFile;
     if (FParse::Value(Cmd, TEXT("LayoutFile="), SceneFile))
@@ -149,6 +162,7 @@ void FFarmExplore::Open()
         MapPath = FPaths::ConvertRelativePathToFull(SceneFile);
         bApplyMap = true;
     }
+    if (Benchmark) return UpdateBenchmark();
     const bool External = CheckMode == TEXT("observe") || FParse::Param(Cmd, TEXT("Observe"));
     if (CheckMode == TEXT("site") || External)
     {
@@ -180,6 +194,9 @@ void FFarmExplore::Open()
 void FFarmExplore::Close()
 {
     Record(TEXT("close"));
+    Spotlight.Close();
+    if (LightingJob) LightingJob->Cancel.Store(true);
+    if (LightingTask.IsValid()) LightingTask.Wait();
     if (PendingIndex.IsValid()) PendingIndex.Wait();
     Live.Reset();
     CloseRig();
@@ -200,6 +217,9 @@ void FFarmExplore::Close()
 
 void FFarmExplore::Show(EFarmPage To)
 {
+    // An observer must explicitly choose whether to reconnect.
+    if (Page == EFarmPage::Modes && To != EFarmPage::Loading &&
+        To != EFarmPage::Modes && To != EFarmPage::Details && To != EFarmPage::Quit) Resume.Reset();
     if (To != EFarmPage::Inspect && To != EFarmPage::Quit && Model.Image()) Model.Close();
     if (To != EFarmPage::World) MessageTime = 0;
     if (To == EFarmPage::World && Page != EFarmPage::Loading && Page != To) Record(TEXT("resume"));
@@ -248,7 +268,18 @@ void FFarmExplore::Back()
     if (Page == EFarmPage::Details) return Show(InfoFrom);
     if (Page == EFarmPage::Inspect) return Show(EFarmPage::Aircraft);
     if (Page == EFarmPage::KeepDisplay) return RevertDisplay();
-    if (Page == EFarmPage::Loading) return;
+    if (Page == EFarmPage::KeepRenderer) return CancelRenderer();
+    if (Page == EFarmPage::Loading)
+    {
+        if (bCanCancelLighting && LightingJob)
+        {
+            LightingJob->Cancel.Store(true);
+            LightingStatus = Resume ? TEXT("正在取消，保留恢复信息") : TEXT("正在取消，保留原场景和照明");
+            bCanCancelLighting = false;
+            Record(TEXT("light_cancel"));
+        }
+        return;
+    }
     if (Page == EFarmPage::Quit) return Show(QuitFrom);
     if (Page == EFarmPage::Home)
     {
@@ -301,6 +332,7 @@ void FFarmExplore::Act(EFarmAction Action, int32 Index, int32 Direction)
         const int32 Slot = int32(Page) - int32(P::Scenes);
         const auto& Choices = Cards(Page);
         if (Slot < 0 || Slot >= 3 || !Choices.IsValidIndex(Index) || !Choices[Index].Available) return;
+        if (Slot == 2 && Index != Selected[2]) Resume.Reset();
         Selected[Slot] = Index;
         if (Slot == 0)
         {
@@ -371,7 +403,9 @@ void FFarmExplore::Act(EFarmAction Action, int32 Index, int32 Direction)
         ConfirmUntil = FPlatformTime::Seconds() + 15;
         return Show(P::KeepDisplay);
     }
-    case A::Keep: return CommitSettings();
+    case A::Keep:
+        if (Page == P::KeepRenderer) return RestartRenderer();
+        return CommitSettings();
     case A::Defaults:
         Draft = FFarmSettings();
         return Notice(TEXT("已重置，应用后生效"));
@@ -427,10 +461,13 @@ void FFarmExplore::RevertDisplay()
 
 void FFarmExplore::CommitSettings()
 {
+    if (Draft.Value[FFarmSettings::Renderer] != Applied.Value[FFarmSettings::Renderer])
+        return Show(EFarmPage::KeepRenderer);
     Applied = Draft;
     if (bLoaded) Configure();
     Show(bPlaying ? EFarmPage::Pause : EFarmPage::Home);
-    Notice(Applied.Write(SettingsPath) ? TEXT("设置已应用并保存") : TEXT("已应用，配置文件写入失败"));
+    bSettingsUnsaved = !Applied.Write(SettingsPath);
+    Notice(bSettingsUnsaved ? TEXT("已应用，配置文件写入失败") : TEXT("设置已应用并保存"));
 }
 
 // Replace the exterior at the held pose. No seek, new state sample or lens change.
@@ -443,6 +480,21 @@ bool FFarmExplore::FitAircraft()
         return false;
     }
     return true;
+}
+
+void FFarmExplore::RestoreSelection()
+{
+    Resume.Reset(); // A failed or cancelled load must not apply to the next selection.
+    PendingSite.Reset();
+    bOpenAisle = false;
+    bApplyMap = false;
+    if (!bLoaded) return;
+    MapPath = ActiveMapPath;
+    Selected[0] = Site ? (Site->Map.Farm == TEXT("jiande") ? 2 : 1) : 0;
+    Selected[2] = ActiveMode;
+    const int32 AircraftIndex = Cards(EFarmPage::Aircraft).IndexOfByPredicate(
+        [this](const FFarmCard& Card){ return Farm.AirframeId == Card.Id; });
+    if (AircraftIndex != INDEX_NONE) Selected[1] = AircraftIndex;
 }
 
 void FFarmExplore::Start()
@@ -464,6 +516,7 @@ void FFarmExplore::Start()
             if (!Next->Prepare(DataRoot(), Path, Error))
             {
                 UE_LOG(LogFarm, Error, TEXT("Site selection failed: %s"), *Error);
+                RestoreSelection();
                 if (!CheckMode.IsEmpty()) return Farm.Stop(false);
                 Show(EFarmPage::Scenes);
                 return Notice(Error);
@@ -474,13 +527,13 @@ void FFarmExplore::Start()
             {
                 if (!Next->Scene)
                 {
+                    RestoreSelection();
                     if (!CheckMode.IsEmpty()) return Farm.Stop(false);
                     Show(EFarmPage::Scenes);
                     return Notice(TEXT("当前布局缺少配套器官表，请导入相同版本的场地数据"));
                 }
                 Next->bExternal = Next->bRecorded = true;
                 Next->Status = TEXT("只读 · 等待首帧");
-                bHUD = true;
             }
             else if (Next->bRecorded)
             {
@@ -495,9 +548,114 @@ void FFarmExplore::Start()
                 return Show(EFarmPage::Loading);
             }
         }
-        return EnterSite(MoveTemp(Next));
+        return PrepareLighting(MoveTemp(Next));
     }
     PlaySelection();
+}
+
+void FFarmExplore::PrepareLighting(TSharedPtr<FFarmSite> Next)
+{
+    if (!FarmRaster() || (Next && !Next->Map.Lights)) return EnterSite(MoveTemp(Next));
+    FModuleManager::LoadModuleChecked<IImageWrapperModule>(TEXT("ImageWrapper"));
+    PendingSite = MoveTemp(Next);
+    LightingJob = MakeShared<FFarmLightingJob>();
+    LightingJob->ThrowMetres = FarmExploreThrow(PendingSite ? PendingSite->Map.Farm : FString());
+    LightingStatus = TEXT("正在核对布局、灯具和灯路");
+    LightingProgress = 0;
+    bCanCancelLighting = true;
+    Record(TEXT("light_begin"));
+    Show(EFarmPage::Loading);
+    LightingTask = Async(EAsyncExecution::ThreadPool,
+        [Room = PendingSite, Job = LightingJob, Sample = DataRoot() / TEXT("fuyang/sample")]
+    {
+        return Room ? Job->Run(Room->Map, Room->DataRoot) : Job->Sample(Sample);
+    });
+}
+
+void FFarmExplore::UpdateLighting()
+{
+    using EStage = FFarmLightingJob::EStage;
+    if (!LightingTask.IsReady())
+    {
+        if (!LightingJob->Cancel.Load())
+        {
+            LightingProgress = .01f * LightingJob->Percentage.Load();
+            switch (LightingJob->Stage.Load())
+            {
+            case EStage::Hash: LightingStatus = TEXT("正在校验静态几何、材质和场地缓存"); break;
+            case EStage::Transfer: LightingStatus = TEXT("正在载入或重算各灯路的遮挡与回光"); break;
+            case EStage::Publish: LightingStatus = TEXT("正在校验新缓存，完成后切换场景"); break;
+            default: break;
+            }
+        }
+        return;
+    }
+    const bool Success = LightingTask.Get();
+    auto Job = MoveTemp(LightingJob);
+    const bool Cancelled = Job->Cancel.Load();
+    bCanCancelLighting = false;
+    LightingStatus.Reset();
+    LightingProgress = -1.f;
+    Record(TEXT("light_end"));
+    const FString Layout = PendingSite ? PendingSite->Map.LayoutId : TEXT("sample");
+    const int32 Revision = PendingSite ? PendingSite->Map.Revision : 0;
+    const int32 Recorded = !PendingSite || PendingSite->bRecorded;
+    const bool CheckCache = CheckMode == TEXT("site") && FParse::Param(FCommandLine::Get(), TEXT("LightingCheck"));
+    if (CheckCache)
+    {
+        const bool OK = Success && !Cancelled && Job->Output;
+        const TCHAR* Status = OK ? (Job->Output->bHit ? TEXT("hit") : TEXT("bake")) :
+                                  Cancelled ? TEXT("cancelled") : TEXT("failed");
+        const FString Result = FString::Printf(
+            TEXT("{\"result\":\"%s\",\"ok\":%s,\"key\":\"%s\",\"bytes\":%lld,\"elapsed_ms\":%.3f}\n"),
+            Status, OK ? TEXT("true") : TEXT("false"), OK ? *Job->Output->Key : TEXT(""),
+            OK ? Job->Output->Bytes : 0LL, Job->Milliseconds);
+        if (!FFileHelper::SaveStringToFile(Result, *(Farm.Output / TEXT("lighting-check.json")),
+                FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM)) return Farm.Stop(false);
+    }
+    if (!Success || Cancelled)
+    {
+        const bool Restarting = Resume.IsValid();
+        UE_LOG(LogFarm, Warning, TEXT("Lighting stopped layout=%s cancelled=%d error=%s"),
+               *Layout, int32(Cancelled), *Job->Error);
+        // On restart there is no previous world to return to. Keep the
+        // verified request only while retrying the same map and mode.
+        const auto Retry = !bLoaded ? Resume : TSharedPtr<FJsonObject>();
+        RestoreSelection();
+        const bool Expected = Cancelled && CheckMode == TEXT("site") && CheckStep == 3 &&
+                              FParse::Param(FCommandLine::Get(), TEXT("LightingJourney"));
+        if (!CheckMode.IsEmpty() && !Expected) return Farm.Stop(false);
+        if (Retry)
+        {
+            Resume = Retry;
+            Show(EFarmPage::Modes);
+            FString Reason = Cancelled ? TEXT("已取消照明计算") :
+                Job->Error.IsEmpty() ? TEXT("照明计算失败") : Job->Error;
+            return Notice(Reason + TEXT("，重选原模式可重试恢复"));
+        }
+        Show(bPlaying ? EFarmPage::Pause : EFarmPage::Scenes);
+        if (Restarting) return Notice(TEXT("未完成场景恢复，原设置已保留"));
+        return Notice(Cancelled ? TEXT("已取消照明计算，原场景不变") :
+                      Job->Error.IsEmpty() ? TEXT("照明计算失败，请检查场地文件后重试") : *Job->Error);
+    }
+    if (PendingSite) PendingSite->LightingData = Job->Output;
+    const auto& Data = *Job->Output;
+    UE_LOG(LogFarm, Display, TEXT("LightReady layout=%s revision=%d recorded=%d hit=%d key=%s ms=%.2f bytes=%lld"),
+           *Layout, Revision, Recorded,
+           int32(Data.bHit), *Data.Key, Job->Milliseconds, Data.Bytes);
+    if (!CheckMode.IsEmpty() || FParse::Param(FCommandLine::Get(), TEXT("ExploreTiming")))
+    {
+        FString Row = FString::Printf(TEXT("%s,%d,%d,%d,%s,%.4f,%lld,%d\n"), *Layout,
+            Revision, Recorded, int32(Data.bHit), *Data.Key,
+            Job->Milliseconds, Data.Bytes, Data.Strips.Num());
+        const FString File = Farm.Output / TEXT("lighting-cache.csv");
+        if (!FPaths::FileExists(File)) Row = TEXT("layout,revision,recorded,hit,key,total_ms,bytes,groups\n") + Row;
+        FFileHelper::SaveStringToFile(Row, *File, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM,
+                                     &IFileManager::Get(), FILEWRITE_Append);
+    }
+    if (CheckCache) return FinishCheck();
+    EnterSite(MoveTemp(PendingSite));
+    if (!Site) Farm.Lighting.Prepared = Job->Output;
 }
 
 void FFarmExplore::EnterSite(TSharedPtr<FFarmSite> Next)
@@ -506,6 +664,7 @@ void FFarmExplore::EnterSite(TSharedPtr<FFarmSite> Next)
     ActivePath = Next ? Next->Path : FString();
     if (Next) Selected[0] = Next->Map.Farm == TEXT("jiande") ? 2 : 1;
     Site = MoveTemp(Next);
+    if (Site && Site->bExternal) bHUD = true;
     bApplyMap = false;
     SelectFarmSite(Site ? Site->Map.Farm : FString());
     PlaySelection();
@@ -514,6 +673,8 @@ void FFarmExplore::EnterSite(TSharedPtr<FFarmSite> Next)
 void FFarmExplore::PlaySelection()
 {
     if (bLoaded && !FitAircraft()) return;
+    ActiveMapPath = MapPath;
+    ActiveMode = Selected[2];
     bPlaying = true;
     Camera = Cards(EFarmPage::Modes)[Selected[2]].Camera;
     UE_LOG(LogFarm, Display, TEXT("Explore scene=%s aircraft=%s mode=%s"),
@@ -533,6 +694,7 @@ void FFarmExplore::PlaySelection()
 
 void FFarmExplore::Load()
 {
+    if (LightingJob) return UpdateLighting();
     if (PendingSite)
     {
         if (!PendingIndex.IsReady()) return;
@@ -541,13 +703,12 @@ void FFarmExplore::Load()
         if (!PendingSite->Recording)
         {
             UE_LOG(LogFarm, Error, TEXT("Inconsistent replay at %s"), *PendingSite->Field);
-            PendingSite.Reset();
-            bOpenAisle = false;
+            RestoreSelection();
             if (!CheckMode.IsEmpty()) return Farm.Stop(false);
             Show(EFarmPage::Scenes);
             return Notice(TEXT("回放分卷不完整或版本不一致，请检查场景数据"));
         }
-        return EnterSite(MoveTemp(PendingSite));
+        return PrepareLighting(MoveTemp(PendingSite));
     }
     if (LoadDelay > 0)
     {
@@ -591,12 +752,19 @@ void FFarmExplore::Load()
             FrameAisle(true);
         }
         bOpenAisle = false;
+        if (Resume)
+        {
+            bResumeVerified = RestoreView();
+            if (Farm.bFinished) return;
+        }
         Farm.GetWorld()->GetGameViewport()->bDisableWorldRendering = false;
     }
     Observe(0);
     if (!bFirstView) { bFirstView = true; Record(TEXT("first_view")); }
     if (Farm.Warmup > 0)
     {
+        if (FarmRaster() && (!Site || !Site->bExternal) && Spotlight.WarmShadow(Farm.Warmup))
+            Farm.ResetViewHistory();
         if (Events && (!Site || !Site->bExternal) && FParse::Param(FCommandLine::Get(), TEXT("ExploreWarmupTrace")))
             Record(TEXT("warmup_tick"));
         // Interactive loading holds a single pose instead of reapplying it on
@@ -609,6 +777,14 @@ void FFarmExplore::Load()
     Record(TEXT("warmup_end"));
     Show(EFarmPage::World);
     Record(TEXT("control_ready"));
+    if (Resume)
+    {
+        Resume.Reset();
+        if (!bResumeVerified) return Notice(TEXT("场景或回放已更改，未恢复灯路，原设置已保留"));
+        bSettingsUnsaved = !Applied.Write(SettingsPath);
+    }
+    if (bSettingsUnsaved) return Notice(TEXT("设置仅本次生效，请检查磁盘空间后重新保存"));
+    if (FFarmSettings::HardwareUnavailable()) return Notice(TEXT("设备或驱动不支持硬件光追，已切换到实时光栅"));
     Notice(bFallback ? TEXT("机体文件不可用，已恢复 01。可返回机库重新选择。") :
                        TEXT("Esc  打开菜单        F1  状态信息        F2  切换镜头"));
 }
@@ -695,6 +871,7 @@ void FFarmExplore::ApplyPose()
     }
     else Values = MakeArrayView(Farm.Sparse).Slice(Frame.Offset, Frame.Count * 20);
     if (!Farm.Apply(Frame, Values)) return Farm.Stop(false);
+    Spotlight.Apply(Farm.Body, Farm.AirframeId, Frame);
     bHoldVelocity = true;
 }
 
@@ -929,6 +1106,12 @@ void FFarmExplore::Key(FKey Button)
     }
     if (Button == EKeys::F2) SetCamera(EFarmCamera((int32(Camera) + 1) % int32(EFarmCamera::Count)));
     if (Button == EKeys::F3) FrameAisle();
+    if (Button == EKeys::L && Farm.Replay.IsValidIndex(Farm.Step) &&
+        (!Site || !Site->bExternal || LiveFrames))
+    {
+        Notice(Spotlight.Toggle(Farm.Body, Farm.AirframeId, Farm.Replay[Farm.Step]));
+        Farm.ResetViewHistory();
+    }
     if (Button == EKeys::R && LocalPlayback())
     {
         bRealtimeReplay = !bRealtimeReplay;
@@ -964,6 +1147,13 @@ void FFarmExplore::Update(float Delta)
         if (Farm.bFinished) return;
     }
     if (RigJourney && CheckRigJourney()) return;
+    if (CheckMode == TEXT("site") && Page == EFarmPage::World)
+    {
+        FString StressCase;
+        if (FParse::Value(FCommandLine::Get(), TEXT("PreviewStress="), StressCase))
+            return CheckPreviewStress(StressCase);
+        if (FParse::Param(FCommandLine::Get(), TEXT("ReplayLensCheck"))) return CheckReplayLenses();
+    }
     if (RigEditor) return UpdateRig(Dt);
     if (MapEditor) return UpdateMap();
     if (bShowRig && Page == EFarmPage::World)
@@ -977,7 +1167,12 @@ void FFarmExplore::Update(float Delta)
     if (Farm.bFinished) return;
     if (Page == EFarmPage::KeepDisplay && !ConfirmSeconds()) return RevertDisplay();
     if (Page == EFarmPage::Inspect) return Model.Update(Dt);
+    if (CheckMode == TEXT("site") && FParse::Param(FCommandLine::Get(), TEXT("LightingJourney")))
+        return CheckLightingJourney();
     if (Page == EFarmPage::Loading) return Load();
+    if (Benchmark) return UpdateBenchmark();
+    if (CheckMode == TEXT("site") && FParse::Param(FCommandLine::Get(), TEXT("DimmerCheck"))) return CheckDimmer();
+    if (CheckMode == TEXT("site") && FParse::Param(FCommandLine::Get(), TEXT("SpotCheck"))) return CheckSpotlight();
     if (CheckMode == TEXT("site")) return CheckSite();
     if (Page != EFarmPage::World)
     {
@@ -988,7 +1183,7 @@ void FFarmExplore::Update(float Delta)
         }
         return;
     }
-    for (FKey Button : {EKeys::Escape, EKeys::SpaceBar, EKeys::F1, EKeys::F2, EKeys::F3, EKeys::R, EKeys::MouseScrollUp, EKeys::MouseScrollDown})
+    for (FKey Button : {EKeys::Escape, EKeys::SpaceBar, EKeys::F1, EKeys::F2, EKeys::F3, EKeys::R, EKeys::L, EKeys::MouseScrollUp, EKeys::MouseScrollDown})
         if (Controller->WasInputKeyJustPressed(Button)) Key(Button);
     if (Page != EFarmPage::World) return;
     Advance(bRealtimeReplay && LocalPlayback() ? FMath::Max(0.f, Delta) : Dt);

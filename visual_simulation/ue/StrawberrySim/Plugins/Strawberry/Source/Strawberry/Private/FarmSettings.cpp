@@ -1,8 +1,12 @@
 // Per-session visual controls. Service is the unmodified six-metre lighting baseline.
 #include "FarmSettings.h"
 #include "FarmMode.h"
+#include "FarmProfile.h"
 #include "GameFramework/GameUserSettings.h"
 #include "Serialization/JsonSerializer.h"
+#if PLATFORM_WINDOWS
+#include "Windows/WindowsHWrapper.h"
+#endif
 
 const FFarmChoice& FFarmSettings::Field(int32 Id)
 {
@@ -30,7 +34,9 @@ const FFarmChoice& FFarmSettings::Field(int32 Id)
         {TEXT("stats"), TEXT("显示帧率与帧时间"), TEXT("在场景右上角常驻显示帧率和帧时间。\nF1 可查看最近 90 帧的曲线与 P95。"), Toggle, 0},
         {TEXT("focus"), TEXT("景深"), TEXT("巡检和环绕镜头对焦于观察目标。\n自由视角保持清晰，便于检查细节。"), Toggle, 1},
         {TEXT("bloom"), TEXT("泛光"), TEXT("控制 LED 灯条和反光表面周围的光晕。"), Toggle, 1},
-        {TEXT("fog"), TEXT("体积雾"), TEXT("模拟厂房空气对光线的散射。\n关闭可降低部分渲染负载。"), Toggle, 1}
+        {TEXT("fog"), TEXT("体积雾"), TEXT("模拟厂房空气对光线的散射。\n关闭可降低部分渲染负载。"), Toggle, 1},
+        {TEXT("renderer"), TEXT("渲染模式"), TEXT("实时光栅无需硬件光追。\n切换需重启，画质、地图与灯路会保留。"),
+         {TEXT("硬件光追"), TEXT("实时光栅")}, 0}
     };
     static_assert(UE_ARRAY_COUNT(Fields) == Count);
     return Fields[Id];
@@ -39,6 +45,24 @@ const FFarmChoice& FFarmSettings::Field(int32 Id)
 FFarmSettings::FFarmSettings()
 {
     for (int32 I = 0; I < Count; ++I) Value[I] = Field(I).Default;
+    Value[Renderer] = FarmRaster(); // Resetting a quality preset never switches the device.
+}
+
+// PostConfigInit reads the preference before the DX12 device exists.
+bool FFarmSettings::SavedRaster()
+{
+    const FString Path = FPaths::ProjectSavedDir() / TEXT("Explore.json");
+    FString Json;
+    TSharedPtr<FJsonObject> Object;
+    double Choice;
+    return FPaths::FileExists(Path) && FFileHelper::LoadFileToString(Json, *Path) &&
+           FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Json), Object) && Object &&
+           Object->TryGetNumberField(TEXT("renderer"), Choice) && Choice == 1.;
+}
+
+bool FFarmSettings::HardwareUnavailable()
+{
+    return FarmRaster() && !FParse::Param(FCommandLine::Get(), TEXT("noraytracing"));
 }
 
 void FFarmSettings::SelectPreset(int32 Level)
@@ -68,7 +92,7 @@ void FFarmSettings::Change(int32 Id, int32 Direction)
         return SelectPreset(Next);
     }
     Value[Id] = Next;
-    if (Id <= Plants || Id >= Focus) Value[Preset] = 3;
+    if (Id <= Plants || (Id >= Focus && Id <= Fog)) Value[Preset] = 3;
 }
 
 bool FFarmSettings::Read(const FString& Path)
@@ -78,24 +102,47 @@ bool FFarmSettings::Read(const FString& Path)
     if (!FPaths::FileExists(Path)) return true;
     if (!FFileHelper::LoadFileToString(Json, *Path) ||
         !FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Json), Object) || !Object) return false;
+    return Read(*Object);
+}
+
+bool FFarmSettings::Read(const FJsonObject& Object)
+{
     bool Valid = true;
     for (int32 I = 0; I < Count; ++I)
     {
         int32 Index;
-        if (Object->TryGetNumberField(Field(I).Key, Index) && Field(I).Options.IsValidIndex(Index))
+        if (I == Renderer && !Object.HasField(Field(I).Key)) continue; // A7
+        if (Object.TryGetNumberField(Field(I).Key, Index) && Field(I).Options.IsValidIndex(Index))
             Value[I] = Index;
         else Valid = false;
     }
     return Valid;
 }
 
+void FFarmSettings::Write(FJsonObject& Object) const
+{
+    for (int32 I = 0; I < Count; ++I) Object.SetNumberField(Field(I).Key, Value[I]);
+}
+
 bool FFarmSettings::Write(const FString& Path) const
 {
     auto Root = MakeShared<FJsonObject>();
-    for (int32 I = 0; I < Count; ++I) Root->SetNumberField(Field(I).Key, Value[I]);
+    Write(*Root);
     FString Json;
-    return FJsonSerializer::Serialize(Root, TJsonWriterFactory<>::Create(&Json)) &&
-           FFileHelper::SaveStringToFile(Json, *Path, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM);
+    if (!FJsonSerializer::Serialize(Root, TJsonWriterFactory<>::Create(&Json))) return false;
+#if PLATFORM_WINDOWS
+    // Keep the old profile intact on a failed write, including after an RHI restart.
+    const FString Temp = FPaths::CreateTempFilename(*FPaths::GetPath(Path), TEXT("Explore-"));
+    IFileManager& Files = IFileManager::Get();
+    if (FFileHelper::SaveStringToFile(Json, *Temp, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM) &&
+        ::MoveFileExW(*Files.ConvertToAbsolutePathForExternalAppForWrite(*Temp),
+                      *Files.ConvertToAbsolutePathForExternalAppForWrite(*Path),
+                      MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return true;
+    Files.Delete(*Temp);
+    return false;
+#else
+    return FFileHelper::SaveStringToFile(Json, *Path, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM);
+#endif
 }
 
 void FFarmSettings::ApplyDisplay() const
@@ -120,14 +167,31 @@ void FFarmSettings::ApplyRendering() const
     Set(TEXT("t.MaxFPS"), Rates[Value[Limit]]);
     Set(TEXT("r.VSync"), Value[VSync]);
     Set(TEXT("r.ScreenPercentage"), Scales[Value[Scale]]);
-    Set(TEXT("r.DynamicGlobalIlluminationMethod"), Value[GI]);
-    Set(TEXT("r.Lumen.HardwareRayTracing"), Value[Hardware]);
-    Set(TEXT("r.ReflectionMethod"), Value[Reflections] >= 2 ? 1 : Value[Reflections] * 2);
-    Set(TEXT("r.Lumen.Reflections.DownsampleFactor"), Value[Reflections] == 3 ? 1 : 2);
-    Set(TEXT("r.MegaLights.DownsampleMode"), 2 - Value[Shadows]);
+    const bool Raster = FarmRaster();
+    Set(TEXT("r.DynamicGlobalIlluminationMethod"), Raster ? 0 : Value[GI]);
+    Set(TEXT("r.Lumen.HardwareRayTracing"), Raster ? 0 : Value[Hardware]);
+    if (Raster)
+    {
+        FarmRasterReflections(Value[Reflections]);
+        Set(TEXT("r.MegaLights.EnableForProject"), 0);
+        Set(TEXT("r.MegaLights.Allowed"), 0);
+        Set(TEXT("r.RayTracing.Shadows"), 0);
+    }
+    else
+    {
+        Set(TEXT("r.ReflectionMethod"), !Value[Reflections] ? 0 : Value[Reflections] == 1 ? 2 : 1);
+        Set(TEXT("r.Lumen.Reflections.DownsampleFactor"), Value[Reflections] == 3 ? 1 : 2);
+        Set(TEXT("r.MegaLights.DownsampleMode"), 2 - Value[Shadows]);
+    }
     Set(TEXT("r.DepthOfFieldQuality"), Value[Focus] * 2);
     Set(TEXT("r.BloomQuality"), Value[Bloom] * 5);
     Set(TEXT("r.VolumetricFog"), Value[Fog]);
+    if (Raster)
+    {
+        UE_LOG(LogFarm, Display, TEXT("Interactive raster preset=%d scale=%d GI=0 HW=0 MegaLights=0 reflection=%d plants=%d"),
+               Value[Preset], Scales[Value[Scale]], Value[Reflections], Value[Plants]);
+        return;
+    }
     // The optional viewer budget lasts for this process only. It never
     // changes the saved preset, screen percentage or scientific cameras.
     const TCHAR* Cmd = FCommandLine::Get();

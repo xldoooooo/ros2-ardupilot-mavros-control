@@ -3,9 +3,11 @@
 #include "FarmTour.h"
 #include "FarmExplore.h"
 #include "FarmMode.h"
+#include "FarmProfile.h"
 #include "SFarmMenu.h"
 #include "Camera/CameraActor.h"
 #include "Components/StaticMeshComponent.h"
+#include "Dom/JsonObject.h"
 #include "Engine/GameViewportClient.h"
 #include "Engine/TextureRenderTarget2D.h"
 #include "Engine/World.h"
@@ -311,15 +313,23 @@ void FFarmTour::Tick(FFarmExplore& S)
         Ok = Click(A::Keep) && S.Applied.Value[G::Resolution] == 1 && S.Applied.Value[G::Preset] == 3 &&
              OptionIs(TEXT("r.ScreenPercentage"),90) && OptionIs(TEXT("r.DynamicGlobalIlluminationMethod"),0) &&
              OptionIs(TEXT("r.Lumen.HardwareRayTracing"),0) && OptionIs(TEXT("r.ReflectionMethod"),2) &&
-             OptionIs(TEXT("r.MegaLights.DownsampleMode"),1) && OptionIs(TEXT("r.VolumetricFog"),0) &&
+             (FarmRaster() ? OptionIs(TEXT("r.MegaLights.Allowed"),0) && OptionIs(TEXT("r.Farm.Probes"),0) &&
+                             OptionIs(TEXT("r.SSR.Quality"),3) : OptionIs(TEXT("r.MegaLights.DownsampleMode"),1)) &&
+             OptionIs(TEXT("r.VolumetricFog"),0) &&
              OptionIs(TEXT("r.DepthOfFieldQuality"),0) && OptionIs(TEXT("r.BloomQuality"),0);
         break;
     case 110: Ok = Click(A::Tab,int32(P::Settings)); break;
     case 111: Ok = Click(A::Defaults) && Click(A::Apply); break;
     case 112:
-        Ok = Click(A::Keep) && OptionIs(TEXT("r.ScreenPercentage"),100) &&
-             OptionIs(TEXT("r.Lumen.ScreenProbeGather.MaxRayIntensity"),.42f) &&
-             OptionIs(TEXT("r.Lumen.Reflections.DownsampleFactor"),2) && OptionIs(TEXT("r.ReflectionMethod"),1);
+        Ok = Click(A::Keep) && OptionIs(TEXT("r.ScreenPercentage"),100);
+        if (FarmRaster())
+            Ok &= OptionIs(TEXT("r.DynamicGlobalIlluminationMethod"),0) &&
+                  OptionIs(TEXT("r.Lumen.HardwareRayTracing"),0) && OptionIs(TEXT("r.ReflectionMethod"),0) &&
+                  OptionIs(TEXT("r.Farm.Probes"),1) && OptionIs(TEXT("r.SSR.Quality"),0) &&
+                  OptionIs(TEXT("r.MegaLights.EnableForProject"),0) && OptionIs(TEXT("r.RayTracing.Shadows"),0);
+        else
+            Ok &= OptionIs(TEXT("r.Lumen.ScreenProbeGather.MaxRayIntensity"),.42f) &&
+                  OptionIs(TEXT("r.Lumen.Reflections.DownsampleFactor"),2) && OptionIs(TEXT("r.ReflectionMethod"),1);
         break;
     case 113:
     {
@@ -395,6 +405,33 @@ void FFarmTour::Tick(FFarmExplore& S)
     case 149: case 154: Ok = Click(A::LightAll,Stage == 149 ? 1 : 0); break;
     case 159: Ok = Click(A::ResetLights); break;
     case 150: case 155: case 160: Ok = Click(A::Continue); break;
+    // Exercise the real confirmation and cancellation without launching a
+    // desktop child from the offscreen tour or changing the saved preset.
+    case 162: S.Back(); break;
+    case 163: Ok = Click(A::Tab,int32(P::Settings)); break;
+    case 164:
+        Ok = Click(A::Setting,G::Renderer) && S.Draft.Value[G::Renderer] != S.Applied.Value[G::Renderer] &&
+             S.Draft.Value[G::Preset] == S.Applied.Value[G::Preset] && Click(A::Apply);
+        break;
+    case 165:
+        Ok = S.Page == P::KeepRenderer && Farm.Step == Held;
+        Shot(TEXT("renderer-confirm"));
+        break;
+    case 166:
+    {
+        FFarmSettings Saved, Legacy;
+        FJsonObject A7;
+        S.Applied.Write(A7);
+        A7.RemoveField(TEXT("renderer"));
+        Ok = Click(A::Back) && S.Page == P::Settings && S.Draft.Value[G::Renderer] == int32(FarmRaster()) &&
+             FPaths::FileExists(S.SettingsPath) && Saved.Read(S.SettingsPath) && Legacy.Read(A7) &&
+             S.bPaused && Farm.Step == Held;
+        for (int32 I = 0; I < G::Count; ++I)
+            Ok &= Saved.Value[I] == S.Applied.Value[I] && Legacy.Value[I] == S.Applied.Value[I];
+        break;
+    }
+    case 167: Ok = Click(A::Back); break;
+    case 168: Ok = Click(A::Continue); break;
     default:
         UE_LOG(LogFarm, Display, TEXT("ExploreCheck passed, final source index=%d"), Farm.Step);
         return S.FinishCheck();

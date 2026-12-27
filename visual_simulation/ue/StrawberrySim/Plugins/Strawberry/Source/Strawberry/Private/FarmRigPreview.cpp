@@ -6,11 +6,13 @@
 #include "FarmLocalRig.h"
 #include "FarmMode.h"
 #include "FarmOptics.h"
+#include "FarmPreviewAudit.h"
 #include "SFarmRigEditor.h"
 #include "Components/StaticMeshComponent.h"
 #include "Dom/JsonObject.h"
 #include "Engine/TextureRenderTarget2D.h"
 #include "ImageUtils.h"
+#include "Misc/CommandLine.h"
 #include "RHIGlobals.h"
 #include "UnrealClient.h"
 
@@ -109,6 +111,8 @@ struct FFarmRigPreview::FSession
     TUniquePtr<FOptics> Optics;
     TMap<FString,FFeed> Feeds;
     TArray<FVector> Positions;
+    TArray<FFarmCapture> Pending;
+    bool bOpening = false, bCut = false, bSettle = false;
     // The opening image counts toward the eight-render maximum. Only newly
     // created local views may accumulate on this one held source pose.
     static constexpr int32 OpeningLimit = 8;
@@ -118,6 +122,10 @@ struct FFarmRigPreview::FSession
     bool bObserver = false, bConnected = false;
     int32 Connection = 0;
     bool bInstalled = false, bVisible = false, bPaused = false;
+    const bool bLensAudit = FParse::Param(FCommandLine::Get(),TEXT("ReplayLensCheck")) &&
+        FParse::Param(FCommandLine::Get(),TEXT("SiteCheck")) &&
+        FParse::Param(FCommandLine::Get(),TEXT("ExploreCheck")) &&
+        FParse::Param(FCommandLine::Get(),TEXT("RenderOffscreen"));
 
     FSession(AFarmMode& Owner, const FFarmRigEditorArgs& Args)
         : Farm(Owner), Aircraft(Args.Aircraft), SnapshotFolder(Args.UserFolder / TEXT("Snapshots")),
@@ -241,6 +249,8 @@ struct FFarmRigPreview::FSession
     void ReleaseViews()
     {
         Positions.Reset();
+        Pending.Reset();
+        bSettle = false;
         OpeningShots.Reset();
         OpeningRenders = 0;
         for (auto& Pair : Feeds) Pair.Value.Cut();
@@ -337,6 +347,7 @@ struct FFarmRigPreview::FSession
             if (!Feed.Problem.IsEmpty()) continue;
             // Same lens, session, source instant and pose. Preserve that
             // lens's own history. Never call Show() or advance the FPS clock.
+            const FFarmPreviewAudit Audit(Farm.Output, Shot, Frame(), Farm.Body, true);
             auto* Texture = Optics->Preview(Shot,false);
             if (!IsValid(Texture) || Texture != Feed.Brush.GetResourceObject())
                 Feed.Problem = TEXT("预热异常");
@@ -349,8 +360,10 @@ struct FFarmRigPreview::FSession
         }
     }
 
-    void Update()
+    void Prepare()
     {
+        Pending.Reset();
+        bSettle = false;
         if (!bInstalled || (bObserver && !bConnected)) return;
         const FFarmFrame* Current = Frame();
         if (!Current)
@@ -372,7 +385,7 @@ struct FFarmRigPreview::FSession
             Previous->bPaused = Current->bPaused;
             if (!bVisible || Optics)
             {
-                SettleOpening();
+                bSettle = !OpeningShots.IsEmpty();
                 return;
             }
         }
@@ -380,13 +393,13 @@ struct FFarmRigPreview::FSession
         // Never revisit old views after advancing or seeking. Even a single
         // intervening source tick changes the plant and aircraft geometry.
         OpeningShots.Reset();
-        const bool Cut = Change == ESample::NewSource || Change == ESample::Cut;
-        TArray<FFarmCapture> Shots;
+        bCut = Change == ESample::NewSource || Change == ESample::Cut;
         TMap<FString,FTransform> Mounts;
         FString Error;
-        if ((bObserver && Change != ESample::Hold && !Rig.Observe(*Current,Cut,Error)) ||
-            !Rig.Resolve(*Current,Anchors,Shots,Error,&Mounts))
+        if ((bObserver && Change != ESample::Hold && !Rig.Observe(*Current,bCut,Error)) ||
+            !Rig.Resolve(*Current,Anchors,Pending,Error,&Mounts))
         {
+            Pending.Reset();
             Positions.Reset();
             if (Previous.IsSet()) UE_LOG(LogFarm, Warning, TEXT("Preview resolution: %s"),*Error);
             for (auto& Pair : Feeds) Pair.Value.Problem = TEXT("支架无效");
@@ -396,37 +409,68 @@ struct FFarmRigPreview::FSession
         PoseParts(Mounts);
         Previous = *Current; // Never keep a pointer into the observer's rolling buffer.
         if (!bVisible) return;
-        const bool bOpening = !Optics;
+        bOpening = !Optics;
         if (bOpening)
         {
-            Open(Shots);
+            Open(Pending);
             OpeningRenders = 1;
         }
         Positions.Reset(Feeds.Num());
-        for (const auto& Shot : Shots)
+        // An active lens remains an LOD/shadow receiver between exposures.
+        for (const auto& Shot : Pending)
+            if (const auto* Feed = Feeds.Find(Shot.Camera.Id); Feed && Feed->Rate > 0)
+                Positions.Add(Shot.Position);
+    }
+
+    void Capture()
+    {
+        if (!bVisible || !Optics || !Previous.IsSet() || Farm.bFinished) return;
+        if (bSettle) return SettleOpening();
+        const auto* Current = &Previous.GetValue();
+        for (const auto& Shot : Pending)
         {
             auto* Feed = Feeds.Find(Shot.Camera.Id);
             if (!Feed || Feed->Rate <= 0) continue;
-            if (Cut) Feed->Cut();
-            Positions.Add(Shot.Position);
+            if (bCut) Feed->Cut();
             if (Shot.ExposureNs < Feed->PhaseNs) continue;
             // Round each source instant to the nearest nanosecond, just like
             // the reference schedule. Never catch up by duplicating a pose.
             const double Slot = FMath::FloorToDouble((double(Shot.ExposureNs-Feed->PhaseNs)+.5)*Feed->Rate*1.e-9);
             if (Slot <= Feed->Slot) continue;
-            auto* Image = Optics->Preview(Shot,Cut || bOpening);
+            const FFarmPreviewAudit Audit(Farm.Output, Shot, Frame(), Farm.Body, false);
+            auto* Image = Optics->Preview(Shot,bCut || bOpening);
             if (IsValid(Image))
             {
                 Feed->Show(Image,Shot,Slot);
+                if (bLensAudit && !bObserver && Current->SourceKind == TEXT("replay"))
+                    TraceLens(*Current, Shot, Image);
                 if (bOpening) OpeningShots.Add(Shot);
             }
             else
             {
                 Feed->Cut();
                 Feed->Problem = TEXT("取景失败");
-                Positions.Pop(EAllowShrinking::No);
+                Positions.RemoveSingle(Shot.Position);
             }
         }
+    }
+
+    // Only successful local previews. A preview owns a separate session and
+    // its editable draft need not have a hash. Keep both identities distinct.
+    void TraceLens(const FFarmFrame& Source, const FFarmCapture& Shot, const UTextureRenderTarget2D* Image) const
+    {
+        const auto& P = Shot.Position;
+        const auto& R = Shot.Rotation;
+        const auto& Lens = Shot.Camera;
+        const FString Row = FString::Printf(
+            TEXT("%d,%.9f,%s,%s,%s,%s,%s,%s,%d,%d,%.12f,%.12f,%.12f,%.12f,")
+            TEXT("%.12f,%.12f,%.12f,%.12f,%.12f,%.12f,%.12f\n"),
+            Shot.Frame, Shot.ExposureNs * 1.e-9, *Source.SessionId, *Source.RigHash, *Source.LayoutHash,
+            *Shot.SessionId, *Shot.RigHash, *Lens.Id, Image->SizeX, Image->SizeY, Lens.Fx, Lens.Fy, Lens.Cx, Lens.Cy,
+            P.X, P.Y, P.Z, R.X, R.Y, R.Z, R.W);
+        if (!FFileHelper::SaveStringToFile(Row, *(Farm.Output / TEXT("replay-lenses.csv")),
+            FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM, &IFileManager::Get(), FILEWRITE_Append))
+            UE_LOG(LogFarm, Error, TEXT("Cannot record the local replay lens check"));
     }
 
     FFarmRigTile Tile(const FString& Id) const
@@ -514,9 +558,14 @@ void FFarmRigPreview::SetAnchors(const TMap<FString,FTransform>& Anchors)
     if (Session) Session->Anchors = Anchors;
 }
 
-void FFarmRigPreview::Update()
+void FFarmRigPreview::Prepare()
 {
-    if (Session) Session->Update();
+    if (Session) Session->Prepare();
+}
+
+void FFarmRigPreview::Capture()
+{
+    if (Session) Session->Capture();
 }
 
 const TArray<FVector>& FFarmRigPreview::Eyes() const

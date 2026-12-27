@@ -200,7 +200,11 @@ void FFarmMapPainter::Header()
         if (On) Box({R.X,R.Y+R.H-4,R.W,4},Berry);
         Label(R.X + R.W/2,R.Y+27,Tabs[I],23,I==6 && !M.Issues.IsEmpty() ? Bright : On || Hover ? White : Grey,true,.5f);
     }
-    Label(1872,142,TEXT("单击数值精确输入    /    滚轮浏览参数"),21,Grey,false,1);
+    if (!M.Issues.IsEmpty())
+        Label(1872,142,TEXT("检查未通过    /    仅可另存草稿"),21,Bright,true,1);
+    else if (S.Draft.LightingPending())
+        Label(1872,142,TEXT("整图照明待重建    /    应用时检查缓存"),21,Gold,true,1);
+    else Label(1872,142,TEXT("单击数值精确输入    /    滚轮浏览参数"),21,Grey,false,1);
 }
 
 void FFarmMapPainter::Canvas()
@@ -227,13 +231,23 @@ void FFarmMapPainter::Canvas()
     Out.PushClip(FSlateClippingZone(Rect({46,260,1264,622})));
     const double Step = S.Pixels < 12 ? 5 : S.Pixels < 75 ? 1 : S.Pixels < 280 ? .5 : S.Pixels < 800 ? .1 : .05;
     const auto Min = S.World({46,882}), Max = S.World({1310,260});
-    for (int32 I = FMath::CeilToInt(Min.X / Step); I <= FMath::FloorToInt(Max.X / Step); ++I)
+    // Focusing a validation issue may centre the view on a draft object
+    // far outside the hall. Keep both endpoints and the last increment in
+    // range. The object remains selectable for correction without the grid.
+    const auto GridRange = [Step](double Low, double High)
+    {
+        const double Limit = (MAX_int32 - 1.) * Step;
+        if (!(Low >= -Limit && High <= Limit)) return FIntPoint(0, -1);
+        return FIntPoint(FMath::CeilToInt32(Low / Step), FMath::FloorToInt32(High / Step));
+    };
+    const FIntPoint Columns = GridRange(Min.X, Max.X), Rows = GridRange(Min.Y, Max.Y);
+    for (int32 I = Columns.X; I <= Columns.Y; ++I)
     {
         const float X = S.Screen({I * Step, 0}).X;
         Box({X,260,1,622},Colour(0xA4C1C9,I % 5 ? .07f : .16f));
         if (I % 5 == 0) Label(X,280,FString::SanitizeFloat(I * Step,0),16,Grey,false,.5f);
     }
-    for (int32 I = FMath::CeilToInt(Min.Y / Step); I <= FMath::FloorToInt(Max.Y / Step); ++I)
+    for (int32 I = Rows.X; I <= Rows.Y; ++I)
     {
         const float Y = S.Screen({0,I * Step}).Y;
         Box({46,Y,1264,1},Colour(0xA4C1C9,I % 5 ? .07f : .16f));
@@ -260,6 +274,11 @@ void FFarmMapPainter::Canvas()
     Label(67,917,FString::Printf(TEXT("X   %+.3f     Y   %+.3f m"), XY.X, XY.Y),20,Grey,false,0,320);
     const FString Snap = S.Draft.Snap > 0 ? FString::Printf(TEXT("吸附   %.0f cm"),100*S.Draft.Snap) : TEXT("自由移动");
     Button({398,894,164,45},Snap,C::Snap,0,false,true,20);
+    if (!S.LampInfo.IsEmpty())
+    {
+        Label(588,916,S.LampInfo,19,White,true,0,690);
+        return;
+    }
     auto Key = [&](float X, const TCHAR* Text, FLinearColor Ink)
     {
         Box({X,910,14,14},Ink);
@@ -275,7 +294,8 @@ void FFarmMapPainter::Racks()
     using namespace FarmMapStyle;
     const auto NW = S.Screen({M.West,M.North}), SE = S.Screen({M.East,M.South});
     Box({NW.X,NW.Y,SE.X-NW.X,SE.Y-NW.Y},Colour(0x182932,.78f));
-    Path({NW,{SE.X,NW.Y},SE,{NW.X,SE.Y},NW},Grey,2);
+    const bool Pending = S.Draft.LightingPending();
+    Path({NW,{SE.X,NW.Y},SE,{NW.X,SE.Y},NW},Pending ? Gold : Grey,Pending ? 3.f : 2.f);
     if (SE.X-NW.X > 280 && !M.Racks.IsEmpty())
     {
         const auto& Rack = M.Racks[0];
@@ -314,11 +334,26 @@ void FFarmMapPainter::Racks()
         const int32 Every = FMath::Clamp(FMath::CeilToInt(5. / FMath::Max(.001,S.Pixels * R.BayLength)),1,2048);
         for (int32 J = Every; J < R.Bays; J += Every)
             Line(At(J*R.BayLength,-R.Depth/2),At(J*R.BayLength,R.Depth/2),Ink.CopyWithNewOpacity(.55f),1);
+        if (S.Draft.Pick == Obj && S.bDragging)
+        {
+            const auto Delta = S.Screen(S.StartCentre) - Mid;
+            const double D = R.Depth / 2;
+            Path({At(0,-D)+Delta,At(R.Length(),-D)+Delta,At(R.Length(),D)+Delta,At(0,D)+Delta,At(0,-D)+Delta},
+                 Grey.CopyWithNewOpacity(.8f),1.5f);
+        }
         if (H >= 13 && W > 120 && FMath::IsNearlyZero(R.Yaw))
         {
-            Box({Mid.X-38,Mid.Y-H/2,76,H},Colour(0x173136,.95f));
-            Label(Mid.X,Mid.Y,R.Id,FMath::Clamp(H*.84f,14.f,21.f),Ink,true,.5f);
+            const float X = S.Draft.Pick == Obj && !S.LampLines.IsEmpty() ? Mid.X - W/2 - 43 : Mid.X;
+            Box({X-38,Mid.Y-H/2,76,H},Colour(0x173136,.95f));
+            Label(X,Mid.Y,R.Id,FMath::Clamp(H*.84f,14.f,21.f),Ink,true,.5f);
         }
+    }
+    for (const auto& Lamp : S.LampLines)
+    {
+        const auto A0 = S.Screen(Lamp.Start), A1 = S.Screen(Lamp.End);
+        if (FMath::Max(A0.X,A1.X) < Editor::Left || FMath::Min(A0.X,A1.X) > Editor::Right ||
+            FMath::Max(A0.Y,A1.Y) < Editor::Top || FMath::Min(A0.Y,A1.Y) > Editor::Bottom) continue;
+        Line(A0,A1,Lamp.Ceiling ? Gold : White,Lamp.Ceiling ? 3.f : 1.6f);
     }
     if (S.bShowRoute && M.HasWaypoints)
     {
@@ -335,7 +370,8 @@ void FFarmMapPainter::Racks()
             const auto& Aisle = M.Aisles[Visit.Lane];
             // Collapse passes on different levels into two readable arrows.
             // The route's reverse option changes camera facing, not travel.
-            const float Gap = FMath::Clamp(float(.18*S.Pixels), 3.f, 9.f);
+            // Keep the schematic arrows clear of the actual ceiling fixtures.
+            const float Gap = FMath::Clamp(float((S.LampLines.IsEmpty() ? .18 : .075)*S.Pixels), 3.f, 9.f);
             const auto Stage = [&](bool East) { return S.Screen({East ? Aisle.East+2 : M.Pad.X,Aisle.Y}); };
             const auto Turn = [&](bool East) { return S.Screen({East ? Aisle.East+.75 : Aisle.West-.75,Aisle.Y}); };
             const auto Arrow = [&](bool FromEast, float Offset)
@@ -643,7 +679,9 @@ void FFarmMapPainter::Footer()
     using namespace FarmMapStyle;
     Box({46,972,1828,1},Hair);
     FString Note;
-    if (S.Page == P::Crop) Note = TEXT("生菜与番茄为参考示例。茂盛度只影响展示，株距与作物变更需要重建。");
+    if (S.Page == P::Object && S.Draft.Pick.Kind == K::Rack && !S.LampLines.IsEmpty())
+        Note = TEXT("白线为各层架灯，金线为相邻通道顶灯。金色外框表示整图照明待重建。");
+    else if (S.Page == P::Crop) Note = TEXT("生菜与番茄为参考示例。茂盛度只影响展示，株距与作物变更需要重建。");
     else if (S.Page == P::Environment) Note = TEXT("四项细节仅供展示。导轨与照明会影响场景或成像。");
     else if (S.Page == P::Defects) Note = TEXT("U、V 均按 0 至 100% 输入。Tag 区域不含留白，标线从起点沿走向计算。");
     else if ((S.Page == P::Object && S.Draft.Pick.Kind == K::Tag) || S.Page == P::Inspection)
@@ -651,17 +689,30 @@ void FFarmMapPainter::Footer()
     else if (S.Draft.Pick.Kind == K::Target) Note = TEXT("拖动目标对沿架面平移，同一检查点两侧保留原有编号和高度。");
     else if (S.Page == P::Layout) Note = TEXT("整场参数按第一排显示，修改将同步各排。顶层高度指最高槽口。");
     else Note = TEXT("世界坐标固定不动。相对锚点坐标以架排或通道的西端中点为原点。");
-    const bool Status = FPlatformTime::Seconds() < S.MessageUntil;
+    const bool Status = !S.bDragging && FPlatformTime::Seconds() < S.MessageUntil;
     Label(46,1008,Status ? S.Message : Note,21,Status && S.bError ? Bright : White,true,0,1210);
-    Label(46,1047,TEXT("滚轮  缩放      右键拖动  平移      Shift  临时关闭吸附      方向键  微移      Ctrl + Z  撤销"),19,Grey);
+    if (S.bDragging)
+    {
+        const auto Shift = M.Centre(S.Draft.Pick) - S.StartCentre;
+        Label(46,1047,FString::Printf(TEXT("位移    X %+.1f cm    Y %+.1f cm        松开确认    /    Esc 取消"),
+                                    100*Shift.X,100*Shift.Y),19,Gold);
+    }
+    else Label(46,1047,TEXT("滚轮  缩放      右键拖动  平移      Shift  临时关闭吸附      方向键  微移      Ctrl + Z  撤销"),19,Grey);
     if (M.Racks.Num() >= 2 && !M.Aisles.IsEmpty())
     {
-        double Free = MAX_dbl;
-        for (const auto& Aisle : M.Aisles) Free = FMath::Min(Free,M.FreeWidth(Aisle));
-        Label(1872,1008,FString::Printf(TEXT("排中心距 %.3f m     最小单侧桨尖余量 %+.1f mm"),M.Racks[1].Y-M.Racks[0].Y,Free*500),
-              21,Free <= 0 ? Bright : Mint,true,1);
+        const auto* Tight = &M.Aisles[0];
+        for (const auto& Aisle : M.Aisles)
+            if (M.FreeWidth(Aisle) < M.FreeWidth(*Tight)) Tight = &Aisle;
+        const double Free = M.FreeWidth(*Tight);
+        if (Tight->Width <= 0 || M.Racks.ContainsByPredicate([](const auto& Rack){ return Rack.Yaw != 0; }))
+            Label(1872,1008,TEXT("架排未对齐，无法估算净空"),21,Bright,true,1);
+        else if (!M.Issues.IsEmpty() && Free > 0)
+            Label(1872,1008,M.Issues[0].Message,21,Bright,true,1,598);
+        else Label(1872,1008,FString::Printf(TEXT("%s 净宽 %.3f m     最小单侧桨尖余量 %+.1f mm"),
+                   *Tight->Id,Tight->Width,Free*500),21,Free <= 0 ? Bright : Mint,true,1,598);
     }
-    Label(1872,1047,FString::Printf(TEXT("平面预览    /    预计 %d 个航点"),M.PointCount),19,Grey,false,1);
+    Label(1872,1047,M.Issues.IsEmpty() ? FString::Printf(TEXT("平面预览    /    预计 %d 个航点"),M.PointCount) :
+          TEXT("平面预览    /    请先修复布局"),19,Grey,false,1);
 }
 
 void FFarmMapPainter::PresetPage()
@@ -756,7 +807,9 @@ void FFarmMapPainter::Overlay()
     Label(468,Y+63,Keys[int32(Mode)],32,White,true);
     if (Mode == D::Replace)
     {
-        Label(468,454,FString(TEXT("即将载入    /    ")) + Editor::Presets[S.NextPreset].Title,24,White,true);
+        const FString Target = S.NextPreset == INDEX_NONE ? FPaths::GetCleanFilename(S.NextFile) :
+                               FString(Editor::Presets[S.NextPreset].Title);
+        Label(468,454,TEXT("即将载入    /    ") + Target,24,White,true,0,970);
         Label(468,516,TEXT("当前未保存的修改会丢失。可取消并返回编辑器另存草稿。"),22,Gold);
     }
     else if (Library)
@@ -787,12 +840,14 @@ void FFarmMapPainter::Overlay()
         const bool Nav = EnumHasAnyFlags(F,Change::Navigation);
         const bool Image = EnumHasAnyFlags(F,Change::Imaging);
         Label(468,509,Replay ? Editor::Presets[S.CurrentPreset].Caption :
-              Build ? TEXT("结构或作物已改动，需要重建几何、器官绑定、净空与目标。") :
+              Build ? TEXT("结构或作物已变。请在 9B 更新几何、器官绑定、净空和航线。") :
               Nav ? TEXT("布设已改动，需要复核航线、目标和校准表。") :
               Image ? TEXT("成像已改动，需要重新生成对应标记与评测数据。") :
+              S.CurrentPreset == INDEX_NONE ? TEXT("若结构有变，请在 9B 更新几何、器官绑定、净空和航线。") :
               TEXT("当前预览使用本方案的作物与显示选项。"),23,White,true);
         Label(468,568,Replay ? TEXT("下一步请选择「自动巡检」，再点「开始体验」。") :
-              Build || Nav || Image ? TEXT("实际巡检前须在仿真端重新校验。编辑器不会启动飞行。") :
+              Build || Nav || Image ? TEXT("照明生成成功后，仍须生成配套回放。旧回放不可复用。") :
+              S.CurrentPreset == INDEX_NONE ? TEXT("照明生成成功后，仍须核对配套回放。编辑器不会启动飞行。") :
               TEXT("纯展示选项不改变科研相机、物理步进或器官表。"),21,Mint);
     }
     else if (Mode == D::Cancel)

@@ -12,6 +12,9 @@ class FFarmLighting
 {
 public:
     static constexpr int32 Roof = 12; // L1..L6, R1..R6, then ceiling.
+    TSharedPtr<class FFarmRaster> Raster;
+    TSharedPtr<struct FFarmTransfer> Prepared;
+    void Close();
     bool Load(AFarmMode* Owner, const FJsonObject& Scene, const FString& GeometryPath);
     void WorkLights(const FJsonObject& Scene);
     float Reduction(int32 Group, double X) const;

@@ -6,5 +6,14 @@
 // Engine and sensor command lines stay untouched. An invalid profile fails before import.
 const TCHAR* FarmArguments();
 
+// Actual presentation path after RHI initialisation, including unsupported hardware.
+bool FarmRaster();
+
+// Off, screen space, local probe, or filtered local probe. Presentation only.
+void FarmRasterReflections(int32 Level);
+
+// Resolve the pending Explore room without changing the active presentation.
+FVector2f FarmExploreThrow(const FString& Site);
+
 // Rebuild only the local presentation defaults before a world switch.
 void SelectFarmSite(const FString& Name);

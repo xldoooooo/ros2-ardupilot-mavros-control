@@ -1,11 +1,40 @@
 // One set of optical settings for the interactive viewer and offline capture.
 #include "FarmProfile.h"
 #include "FarmMode.h"
+#include "HAL/IConsoleManager.h"
+#include "RenderUtils.h"
+#include "RHIGlobals.h"
+
+bool FarmRaster()
+{
+    const TCHAR* Cmd = FCommandLine::Get();
+    if (FParse::Param(Cmd, TEXT("Research"))) return false;
+    return FParse::Param(Cmd, TEXT("noraytracing")) || FParse::Param(Cmd, TEXT("FarmRaster")) ||
+           !GRHISupportsRayTracing || !IsRayTracingEnabled();
+}
+
+void FarmRasterReflections(int32 Level)
+{
+    const TCHAR* Cmd = FCommandLine::Get();
+    if (FParse::Param(Cmd, TEXT("FarmSSR")) || FParse::Param(Cmd, TEXT("SSR"))) Level = 1;
+    if (FParse::Param(Cmd, TEXT("NoReflections")) ||
+        (Level >= 2 && FParse::Param(Cmd, TEXT("NoFarmProbes")))) Level = 0;
+    // Avoid a second, partially visible copy of a tube on the polished pane.
+    const int32 Filters = FMath::Clamp(Level - 1, 0, 2);
+    auto Set = [](const TCHAR* Key, int32 Value)
+    {
+        if (auto* Var = IConsoleManager::Get().FindConsoleVariable(Key)) Var->Set(Value, ECVF_SetByCode);
+    };
+    Set(TEXT("r.ReflectionMethod"), Level == 1 ? 2 : 0);
+    Set(TEXT("r.SSR.Quality"), Level == 1 ? 3 : 0);
+    Set(TEXT("r.Farm.Probes"), Filters);
+    UE_LOG(LogFarm, Display, TEXT("Raster reflections SSR=%d local=%d"), Level == 1, Filters);
+}
 
 namespace
 {
 // UE parses the first occurrence of each value. Explicit overrides precede all defaults.
-FString ExpandFarmProfile(const FString& Site = {})
+FString ExpandFarmProfile(const FString& Site = {}, bool bLog = true)
 {
     FString Args = FCommandLine::Get();
     // Only a marked, portable sample has a menu on a bare EXE launch.
@@ -87,14 +116,14 @@ FString ExpandFarmProfile(const FString& Site = {})
     }
     else
     {
-        Defaults += TEXT(" -Temporal -Mega -Overlap");
-        if (Live)
+        Defaults += TEXT(" -Temporal -Overlap");
+        if (!FarmRaster() && Live)
         {
-            Defaults += TEXT(" -Realtime -Bounce -FloorOcclusion -BedOcclusion -LightDownsample=1");
+            Defaults += TEXT(" -Mega -Realtime -Bounce -FloorOcclusion -BedOcclusion -LightDownsample=1");
         }
-        else
+        else if (!FarmRaster())
         {
-            Defaults += TEXT(" -Lumen -HitLighting -WorldShadows -FineGI -SerialGI -RackGrid")
+            Defaults += TEXT(" -Mega -Lumen -HitLighting -WorldShadows -FineGI -SerialGI -RackGrid")
                         TEXT(" -HalfMirror -Mirror=.22 -LowQueue -SurfaceCards");
             if (!Service) Defaults += TEXT(" -DiffuseBoost=1.38");
             else if (Site == TEXT("fuyang")) Defaults += TEXT(" -DiffuseBoost=1.52");
@@ -105,9 +134,20 @@ FString ExpandFarmProfile(const FString& Site = {})
         }
         if (FParse::Param(Cmd, TEXT("RenderOffscreen"))) Defaults += TEXT(" -Warmup=90");
     }
-    UE_LOG(LogFarm, Display, TEXT("Profile %s defaults%s"), *Profile, *Defaults);
+    if (bLog) UE_LOG(LogFarm, Display, TEXT("Profile %s defaults%s"), *Profile, *Defaults);
     return FString(Cmd) + Defaults;
 }
+}
+
+FVector2f FarmExploreThrow(const FString& Site)
+{
+    check(IsInGameThread());
+    // Every Explore profile supplies both values after the explicit overrides.
+    const FString Args = ExpandFarmProfile(Site, false);
+    FVector2f Metres(0, 0);
+    FParse::Value(*Args, TEXT("Throw="), Metres.X);
+    FParse::Value(*Args, TEXT("InnerThrow="), Metres.Y);
+    return Metres;
 }
 
 static FString& CurrentFarmProfile()

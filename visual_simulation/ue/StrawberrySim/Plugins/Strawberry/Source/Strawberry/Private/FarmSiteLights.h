@@ -17,6 +17,8 @@ public:
 
     bool Open(AActor& Owner, const FFarmMap& Map);
     void Add(const FFarmSiteInstance& Instance, UMaterialInstanceDynamic* Material, const FJsonObject& Part);
+    int32 Index(const FFarmSiteInstance& Instance) const;
+    bool Attach(TSharedRef<class FFarmRaster> Renderer, TSharedRef<struct FFarmTransfer> Grid);
     bool Valid() const;
     // World centimetres. Include each active preview so it receives the same lighting as the observer.
     void Update(const FVector& Eye, TConstArrayView<FVector> Others = {});

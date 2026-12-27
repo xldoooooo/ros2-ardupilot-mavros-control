@@ -1,0 +1,46 @@
+// One dispatch per driver change. The indirect volume is sampled for all views.
+#include "/Engine/Public/Platform.ush"
+
+StructuredBuffer<uint> FarmCoefficients;
+StructuredBuffer<float4> FarmPower;
+StructuredBuffer<float4> FarmLayout;
+RWTexture3D<float4> FarmBounceOut;
+int3 FarmSize;
+int FarmLanes;
+float2 FarmAbscissa;
+
+[numthreads(4,4,4)]
+void FarmTransferCS(uint3 Cell : SV_DispatchThreadID)
+{
+    if (any(Cell >= uint3(FarmSize))) return;
+    int Index = (Cell.z * FarmSize.y + Cell.y) * FarmSize.x + Cell.x;
+    float X = FarmAbscissa.x + Cell.x * FarmAbscissa.y;
+    float3 Sum = 0;
+    float Ceiling = 0;
+    [loop] for (int I = 0; I < FARM_INPUTS; ++I)
+    {
+        uint Pair = FarmCoefficients[Index * FARM_INPUTS + I];
+        if (!Pair) break;
+        uint G = Pair & 65535u;
+        float4 Drive = FarmPower[2 * G];
+        float Weight = f16tof32(Pair >> 16) * FarmPower[2 * G + 1].x;
+        // Local standby is zero in the factory. In the sample the same
+        // ballast curve that drives the emitters also scales their return.
+        float4 B = FarmLayout[FarmLanes + 3 * G + 2];
+        int First = int(B.x);
+        int N = int(B.y);
+        if (N > 1)
+        {
+            int K = clamp(int((X - FarmLayout[First].x) / max(B.z, 1.)), 0, N - 2);
+            float4 L = FarmLayout[First + K];
+            float4 R = FarmLayout[First + K + 1];
+            Weight *= 1 - Drive.a * lerp(L.z, R.z, smoothstep(L.x, R.x, X));
+        }
+        else Weight *= 1 - Drive.a * FarmLayout[First].z;
+        // All overhead circuits share one spectrum. Store the blue amplitude
+        // separately so their wide return can illuminate upward-facing receivers.
+        if (FarmLayout[FarmLanes + 3 * G].w == 0) Ceiling += Drive.b * Weight;
+        else Sum += Drive.rgb * Weight * float3(.83, 1.07, .75);
+    }
+    FarmBounceOut[Cell] = float4(Sum, Ceiling);
+}

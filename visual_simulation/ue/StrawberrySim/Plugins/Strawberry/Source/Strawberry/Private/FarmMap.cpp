@@ -9,7 +9,17 @@ using K = EFarmMapKind;
 // L1 corridor check. The full flight still requires simulator clearance tests.
 constexpr double AirframeWidth = 2 * (UE_DOUBLE_SQRT_2 * .16 + .14);
 constexpr double Eps = 1.e-6;
+// The editor and the Windows game must reconstruct the same decimal grid.
+// /fp:fast can turn division into a rounded reciprocal and change the last
+// bit of the effective layout, which is also used as a lighting cache key.
+#if defined(_MSC_VER)
+#pragma float_control(precise, on, push)
+#endif
 double Metres(double Value) { return std::nearbyint(Value * 1.e9) / 1.e9; }
+double Survey(double Value) { return std::nearbyint(Value * 1.e8) / 1.e8; }
+#if defined(_MSC_VER)
+#pragma float_control(pop)
+#endif
 
 bool Overlap(const FFarmMapRack& A, const FFarmMapRack& B)
 {
@@ -254,6 +264,14 @@ double FFarmMap::FreeWidth(const FFarmMapAisle& Aisle) const
     return Aisle.Width - 2 * FMath::Max(Reach(Aisle.SouthRack), Reach(Aisle.NorthRack)) - FarmMapGeometry::AirframeWidth;
 }
 
+bool FFarmMap::WithinLampPrecision() const
+{
+    // At 2^17 cm float positions no longer resolve a tenth of a millimetre.
+    for (double Meters : {West, East, South, North, Height})
+        if (!(FMath::Abs(Meters) < 131072. / 100.)) return false;
+    return true;
+}
+
 void FFarmMap::Validate()
 {
     using namespace FarmMapGeometry;
@@ -272,6 +290,8 @@ void FFarmMap::Validate()
     auto DensityOK = [](double V) { return V >= 1 && V <= 20 && FMath::TruncToDouble(V) == V; };
     if (East <= West || North <= South || Height <= 0)
         Flag({}, TEXT("厂房尺寸无效，请检查四面边界和净高"));
+    else if (!WithinLampPrecision())
+        Flag({}, TEXT("厂房边界或净高超出本机灯位精度范围，请检查米制坐标"));
     if (Racks.Num() < 2 || Aisles.Num() + 1 != Racks.Num())
         Flag({}, TEXT("相邻两排应共用一条通道，请检查排数和通道引用"));
     if (!CropOK(Species) || MinReach < 0 || MinReach > MaxReach || !DensityOK(PlantsPerM) || CropHeight <= 0)
@@ -521,7 +541,6 @@ void FFarmMap::Validate()
         // Match inspection_plan._plate. Camera projection and obstruction
         // checks remain the simulator's job for the specific active rig.
         const auto& R = Racks[L];
-        const auto Survey = [](double V) { return std::nearbyint(V * 1.e8) / 1.e8; };
         const double Normal = T.Side == TEXT("north") ? -1. : 1.;
         const double Y = Survey(R.Y + Normal * (R.Depth * .5 + Reach(R.Id) + .012));
         const double Lip = R.FirstLip + (T.Level - 1) * R.Pitch;

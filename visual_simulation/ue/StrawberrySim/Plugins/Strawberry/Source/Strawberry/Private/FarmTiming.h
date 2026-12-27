@@ -16,4 +16,9 @@ private:
     TSharedFuture<FString> Write;
     int32 TreeStep = INDEX_NONE;
     FString TreeFile;
+#if PLATFORM_WINDOWS && !UE_BUILD_SHIPPING
+    bool bTraceStep = false;
+    int32 CaptureStep = INDEX_NONE;
+    FString CaptureFile;
+#endif
 };

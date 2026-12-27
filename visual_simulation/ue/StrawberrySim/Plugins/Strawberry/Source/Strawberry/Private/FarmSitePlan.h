@@ -22,5 +22,7 @@ int32 FarmFloorVariant(int32 Seed, int32 IX, int32 IY);
 
 // Requires a validated map with resolved aisle extents. Never changes the map.
 // The extended kit contains narrow lamp banks and single-plant clusters.
+// Static light jobs need all rigid geometry but no transient plant placements.
 bool MakeFarmSitePlan(const FFarmMap& Map, TArray<FFarmSiteInstance>& Instances, FString& Error,
-                      bool bExtended = false, bool bFuyangKit = false);
+                      bool bExtended = false, bool bFuyangKit = false, bool bStaticOnly = false,
+                      TFunctionRef<bool()> Cancelled = []{ return false; });

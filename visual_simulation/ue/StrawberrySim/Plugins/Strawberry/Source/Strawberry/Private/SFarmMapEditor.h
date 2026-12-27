@@ -32,7 +32,7 @@ class SFarmMapEditor : public SCompoundWidget
         {Group::Example, TEXT("tomato.json"), TEXT("番茄幼苗"), TEXT("幼苗种植示例")}
     };
     static constexpr int32 PresetCount = UE_ARRAY_COUNT(Presets);
-    static constexpr int32 BaseChecks = 38;
+    static constexpr int32 BaseChecks = 39;
 public:
     SLATE_BEGIN_ARGS(SFarmMapEditor) {}
     SLATE_END_ARGS()
@@ -51,6 +51,8 @@ public:
     bool ConsumeResult(FString& AppliedPath);
     static constexpr int32 CheckSteps = BaseChecks + 1 + 5 * PresetCount;
     bool CheckStep(int32 Step, const FString& Output);
+    static constexpr int32 RasterCheckSteps = 56;
+    bool CheckRasterStep(int32 Step, const FString& Output);
 
 private:
     friend class FFarmMapPainter;
@@ -78,6 +80,23 @@ private:
     };
 
     FFarmMapDraft Draft;
+    struct FFixture
+    {
+        FVector Centre;
+        double Width;
+    };
+    struct FLampLine
+    {
+        FVector2D Start, End;
+        bool Ceiling;
+    };
+    TMap<FString,TArray<FFixture>> LampFixtures;
+    TArray<FLampLine> LampLines;
+    TArray<double> LampHeights;
+    FString LampInfo;
+    int32 LampCircuits = 0;
+    void ReadLamps(const FString& SceneFile);
+    void UpdateLamps();
     struct FPrintPreview
     {
         int32 Id = INDEX_NONE;
@@ -106,7 +125,7 @@ private:
     mutable TMap<int32, FTapePreview> TapePreviews;
     TSharedPtr<FCompositeFont> Fonts;
     TSharedPtr<SEditableTextBox> Entry;
-    FString Templates, Folder, CurrentFile, Result, CustomId;
+    FString Templates, Folder, CurrentFile, Result, CustomId, NextFile;
     bool Available[PresetCount]{};
     int32 CurrentPreset = INDEX_NONE, NextPreset = INDEX_NONE;
     TArray<uint8> CheckSource;
@@ -135,6 +154,7 @@ private:
     FFarmMapRef Hover;
 
     bool Load(const FString& File, bool bBlank = false);
+    bool OpenFile(const FString& File);
     void OpenPreset(int32 Index, bool Discard = false);
     bool CanWrite(const FString& File) const;
     bool Write(const FString& File, bool bExport, bool bApply = false);
@@ -151,6 +171,7 @@ private:
     FFarmMapRef At(FVector2f Point, int32& OutHandle) const;
     int32 ButtonAt(FVector2f Point) const;
     void Drag(FVector2f Point, bool bFree);
+    void CancelDrag();
     void Do(Command Action, int32 Index = 0);
     void BuildFields();
     void SetField(int32 Index, double Value);

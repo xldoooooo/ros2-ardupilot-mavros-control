@@ -1,0 +1,63 @@
+#include "/Engine/Public/Platform.ush"
+#define FARM_SHADOW_DEPTH 1
+#include "/Plugin/Strawberry/Private/FarmShadow.ush"
+
+Texture2D StateTex;
+Texture2D Indices;
+
+float3 FarmCanopyOffset(float First, float Cluster, float2 Joint, float2 Lever, float2 Kind)
+{
+#include "/Plugin/Strawberry/Canopy.ush"
+}
+
+// Plant and Berry use actual, opaque silhouette triangles, including serrations.
+// The instance rows transform the rest pose. Canopy.ush already returns world WPO.
+void FarmShadowVS(float3 Position : ATTRIBUTE0, float4 JointLever : ATTRIBUTE1,
+                  float2 Kind : ATTRIBUTE2, float4 RowX : ATTRIBUTE3,
+                  float4 RowY : ATTRIBUTE4, float4 RowZ : ATTRIBUTE5,
+                  float4 Address : ATTRIBUTE6, out float4 Clip : SV_Position,
+                  out float4 Bounds : SV_ClipDistance0)
+{
+    float4 P = float4(Position, 1);
+    float3 WorldCm = float3(dot(RowX, P), dot(RowY, P), dot(RowZ, P));
+    [branch] if (Address.w > 0)
+    {
+        // The existing three aircraft fit inside a 45 cm sphere, including
+        // every possible blade phase. Leave a filter guard in each 1 m tile.
+        float3 D = WorldCm - FarmShadowAircraft.xyz;
+        float2 AirUV = FarmAircraftUV(D.xy, Address.w - 1);
+        Clip = float4(AirUV.x * 2 - 1, 1 - AirUV.y * 2, .5 - .01 * D.z, 1);
+        Bounds = float4(1 + .02 * D.xy, 1 - .02 * D.xy);
+        return;
+    }
+    WorldCm += FarmCanopyOffset(Address.x, Address.y, JointLever.xy, JointLever.zw, Kind);
+    int Window = int(Address.z);
+    float4 Basis = FarmShadowWindows[Window + 1];
+    float3 Local = FarmShadowLocal(WorldCm - FarmShadowWindows[Window].xyz, Basis.xy);
+    [branch] if (Address.w == -4)
+    {
+        float4 Sky = FarmShadowWindows[Window + 4];
+        float3 Ray = FarmSkyProject(Local, Sky);
+        float2 SkyUV = FarmSkyUV(Ray.xy, Sky);
+        Clip = float4(SkyUV.x * 2 - 1, 1 - SkyUV.y * 2, .5 - Ray.z / 128., 1);
+        Bounds = float4(1. + Ray.xy, 1. - Ray.xy);
+        return;
+    }
+    [branch] if (Address.w == -3)
+    {
+        float4 Strip = FarmShadowWindows[Window + 3];
+        float2 Ledge = FarmLedgeProject(Local, Basis, Strip);
+        float2 Texel = FarmLedgeUV(Ledge, Strip.x);
+        Clip = float4(Texel.x * 2 - 1, 1 - Texel.y * 2, .5 + (Local.z - Strip.w) / 128., 1);
+        Bounds = float4(1. + Ledge, 1. - Ledge);
+        return;
+    }
+    float Tube = Address.w == 0 ? 0 : (Address.w == -1 ? 1 : -1);
+    float4 Projected = FarmShadowProject(Local, Basis.z, Tube);
+    float Row = FarmShadowWindows[Window + 2].x - Address.w;
+    float2 UV = FarmShadowUV(float2(Projected.x * Basis.w, Projected.y), Row);
+    Clip = float4(UV.x * 2 - 1, 1 - UV.y * 2, Projected.z / 128., 1);
+    // Preserve the tube's own emission plane when wind bends a leaf upwards.
+    // The bounded angle leaves a filter guard inside each individual row.
+    Bounds = float4(Local.z, 1 - abs(Projected.y), 1. + Projected.x * Basis.w, 1. - Projected.x * Basis.w);
+}

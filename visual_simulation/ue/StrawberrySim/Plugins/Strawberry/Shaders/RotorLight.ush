@@ -1,0 +1,32 @@
+// Additional reflected radiance for the forward translucent pass. World normals
+// include the swept blade's tangent-space pitch. UE applies alpha and exposure.
+float3 Total = NegativeRGB.rgb + PositiveRGB.rgb + CeilingRGB.rgb;
+[branch] if (max(Total.x, max(Total.y, Total.z)) <= 0) return float3(0,0,0);
+
+struct FFarmRotorBRDF
+{
+    // Match the area-broadened lobe of FarmBRDF for a dielectric surface.
+    float3 Eval(float3 E, float3 L, float3 N, float3 V, float3 Base,
+                float Rough, float F0, float Aperture, float Glints)
+    {
+        float NoL = saturate(dot(N,L));
+        float NoV = max(.06,abs(dot(N,V)));
+        float3 H = normalize(V + L + .00001);
+        float NoH = saturate(dot(N,H));
+        float F = F0 + (1. - F0) * pow(1. - saturate(dot(V,H)),5.);
+        float Alpha = min(1.,Rough * Rough + Aperture);
+        float A2 = max(.006,Alpha * Alpha);
+        float D = 1. + NoH * NoH * (A2 - 1.);
+        float Vis = .5 / max(.05,lerp(2. * NoV * NoL,NoV + NoL,Alpha));
+        float Spec = F * min(30.,A2 * Vis / (D * D)) * Glints;
+        return E * (Base + Spec) * (NoL * .318309886);
+    }
+};
+FFarmRotorBRDF Blade;
+float F0 = lerp(.040,.044,Resin);
+// Effective scatter of the thin smoked resin, calibrated on the four stopped
+// blades. The optical cover, opaque blades and specular response are separate.
+float3 Scatter = Albedo.rgb * lerp(1., 1.8, Resin);
+return Blade.Eval(NegativeRGB.rgb,NegativeDir.xyz,N,V,Scatter,Roughness,F0,.10,SpecularOn)
+     + Blade.Eval(PositiveRGB.rgb,PositiveDir.xyz,N,V,Scatter,Roughness,F0,.10,SpecularOn)
+     + Blade.Eval(CeilingRGB.rgb,CeilingDir.xyz,N,V,Scatter,Roughness,F0,.075,SpecularOn);

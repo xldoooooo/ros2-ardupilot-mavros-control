@@ -5,6 +5,11 @@
 
 class FJsonObject;
 
+namespace FarmMapGeometry
+{
+    double Survey(double Value);
+}
+
 enum class EFarmMapKind : uint8 { None, Rack, Aisle, Line, Tag, Pad, Target };
 struct FFarmMapRef
 {
@@ -148,6 +153,7 @@ struct FFarmMap
     bool Save(const FString& File, FString& Error, bool bDraft = false, bool bPresentationOnly = false,
               TSharedPtr<FJsonObject>* Published = nullptr) const;
     void Validate();
+    bool WithinLampPrecision() const;
     int32 RackIndex(const FString& Id) const;
     int32 AisleIndex(const FString& Id) const;
     int32 Count(EFarmMapKind Kind) const;

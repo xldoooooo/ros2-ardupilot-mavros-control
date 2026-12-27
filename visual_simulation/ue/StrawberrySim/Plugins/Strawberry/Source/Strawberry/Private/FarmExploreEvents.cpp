@@ -2,6 +2,8 @@
 // Only a profiling run stores the trace. No per-frame disk I/O.
 #include "FarmExplore.h"
 #include "FarmMode.h"
+#include "FarmProfile.h"
+#include "RenderUtils.h"
 #include "FarmSite.h"
 #include "Camera/CameraActor.h"
 #include "Misc/FileHelper.h"
@@ -34,7 +36,9 @@ struct FFarmViewTrace
     FString Options = TEXT("qpc,gi,hwrt,cache,cache_side,cache_updates,world_grid,probe_spacing,probe_side,")
                       TEXT("megalights,light_downsample,light_spp,mirror_divisor,")
                       TEXT("sort_probe_tiles,async_light_samples,trace_group,async_rdg,async_lumen,async_diffuse,")
-                      TEXT("light_level,light_min,light_max,light_count,plants_per_m,vigor\n");
+                      TEXT("light_level,light_min,light_max,light_count,plants_per_m,vigor,")
+                      TEXT("raster,no_ray_tracing,rhi_rt,rhi_inline,rhi_shaders,rt_active,rt_shadows,reflections,mega_project,vsm,")
+                      TEXT("local_probes,ssr_quality,upload_pool_bytes\n");
 
     void Capture(FPostOpaqueRenderParameters& View)
     {
@@ -164,9 +168,15 @@ public:
                     }
                 }
             }
-            Trace->Options += FString::Printf(TEXT(",%.6f,%.6f,%.6f,%d,%.6f,%.6f\n"),
+            Trace->Options += FString::Printf(TEXT(",%.6f,%.6f,%.6f,%d,%.6f,%.6f,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d\n"),
                 Count ? Sum / Count : -1., Count ? Min : -1., Count ? Max : -1., Count,
-                Count ? Site->Map.PlantsPerM : -1., Count ? Site->Map.Display.Vigor : -1.);
+                Count ? Site->Map.PlantsPerM : -1., Count ? Site->Map.Display.Vigor : -1.,
+                int32(FarmRaster()), int32(FParse::Param(FCommandLine::Get(),TEXT("noraytracing"))),
+                int32(GRHISupportsRayTracing), int32(GRHISupportsInlineRayTracing), int32(GRHISupportsRayTracingShaders),
+                int32(IsRayTracingEnabled()), Read(TEXT("r.RayTracing.Shadows")), Read(TEXT("r.ReflectionMethod")),
+                Read(TEXT("r.MegaLights.EnableForProject")), Read(TEXT("r.Shadow.Virtual.Enable")),
+                FarmRaster() ? Read(TEXT("r.Farm.Probes")) : 0, Read(TEXT("r.SSR.Quality")),
+                Read(TEXT("d3d12.UploadHeap.BigBlock.PoolSize")));
         }
 #if PLATFORM_WINDOWS
         if (Adapter)

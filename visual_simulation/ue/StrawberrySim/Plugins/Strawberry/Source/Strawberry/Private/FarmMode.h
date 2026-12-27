@@ -83,6 +83,8 @@ private:
     void InitializeScene();
     void WarmupStep();
     void PositionObserver(const FFarmFrame& Frame);
+    void SubmitSampleShadows(TConstArrayView<FVector> Cameras = {});
+    bool bSampleShadowsReady = false;
     void SettleMotion();
     TOptional<int32> SavedBuildBudget;
     bool Import(const FString& Folder);

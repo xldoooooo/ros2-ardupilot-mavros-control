@@ -1,5 +1,6 @@
 // Decode the shared metre-scale Rig prototypes. Preserve UV1 for every instance.
 #include "FarmMode.h"
+#include "FarmRaster.h"
 #include "FarmExplore.h"
 #include "FarmLibrary.h"
 #include "FarmSite.h"
@@ -509,6 +510,8 @@ bool AFarmMode::Import(const FString& Folder)
     Motion.SetNumZeroed(TableWidth * Rows);
     Table = StateTable(Rows);
     Previous = StateTable(Rows);
+    if (bSample && FarmRaster())
+        Lighting.Raster = FSceneViewExtensions::NewExtension<FFarmRaster>(GetWorld(), Table.Get(), nullptr);
 
     const auto& Descriptions = Scene->GetArrayField(TEXT("meshes"));
     TArray<FProcMeshSection> Meshes;
@@ -678,6 +681,13 @@ bool AFarmMode::Import(const FString& Folder)
             Canopy->SetBoundsScale(FarmBoundsScale);
             Canopy->SetWorldLocation(100 * Center);
             Canopy->RegisterComponent();
+            if (Lighting.Raster)
+            {
+                const double Lip = Scene->GetNumberField(TEXT("first_lip"));
+                const double Pitch = Scene->GetNumberField(TEXT("pitch"));
+                const int32 Level = FMath::Clamp(FMath::FloorToInt((Center.Z - Lip) / Pitch), 0, 5);
+                Lighting.Raster->Shadow.Add(Canopy, Begin, Level + (Center.Y > 0 ? 6 : 0));
+            }
             if (LodTrace) LodTrace->Add(Id, Canopy);
             // UE 5.9 ignores this setter until registration has created the scene proxy.
             if (AlwaysUpdate) Canopy->SetEvaluateWorldPositionOffsetInRayTracing(true);
