@@ -199,6 +199,45 @@ def test_fruiting_patterns_keep_identity_and_cover_both_crown_counts(kit):
     assert red == {2, 3}
 
 
+@pytest.mark.parametrize("tier,leaves,area", [(1, 1113, 11.60), (2, 1677, 18.10)])
+def test_outer_leaves_form_gaps_and_groups_without_thinning_the_canopy(kit, tier, leaves, area):
+    """Measure the fitted blades, not just the choices made before clearance."""
+    _, parts = kit
+    counts, hanging = [], []
+    total, surface = 0, 0.
+    for name, (part, levels) in parts.items():
+        if not name.startswith(f"crop-strawberry-{tier}-") or len(part["plants"]) == 1:
+            continue
+        crowns = {tuple(root): 0 for root in part["plants"]}
+        v = levels[0][0]
+        # Each sealed blade has one contiguous back, bounded by front and rim.
+        backs = v[:, 13] == 13
+        starts, ends = np.flatnonzero(np.diff(backs)).reshape(-1, 2).T + 1
+        assert len(starts) == part["leaf_count"]
+        total += len(starts)
+        surface += part["leaf_area_m2"]
+        for start, end in zip(starts, ends):
+            blade = v[start:end]
+            base = blade[blade[:, 9] == blade[0, 9], :3].mean(axis=0)
+            tip = blade[blade[:, 9] == 1., :3].mean(axis=0)
+            # A blade reaching the aisle lip, descending at least 30 mm
+            # into the lowest 65 mm of the canopy. Exclude basal soil cover.
+            if blade[:, 1].min() < .005 and tip[2] < .065 and base[2] - tip[2] > .030:
+                joint = part["joints"][int(blade[0, 8])]
+                crowns[tuple(joint["root"])] += 1
+                hanging.append(tip - base)
+        counts.extend(crowns.values())
+
+    assert total == leaves and surface == pytest.approx(area, rel=.03)
+    assert .25 <= counts.count(0) / len(counts) <= .65
+    assert 1 in counts and max(counts) >= 3
+    # Long and short blades, sweeping both ways along the bed.
+    low, high = np.quantile(np.linalg.norm(hanging, axis=1), [.1, .9])
+    assert high - low > .04
+    left, right = np.quantile(np.asarray(hanging)[:, 0], [.1, .9])
+    assert left < -.04 and right > .04
+
+
 def test_strawberry_neighbours_do_not_intersect_across_mixed_lods(kit):
     """Trace both directions across every two-crown / three-crown boundary."""
     from embreex.mesh_construction import TriangleMesh

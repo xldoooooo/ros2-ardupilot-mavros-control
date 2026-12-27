@@ -222,7 +222,7 @@ def _corner_cost(tips, side, edge):
     return 30 * (inward + behind + raised)
 
 
-def _fit_blade(xyz, half, depth, overhang, height, trusses, canopy, sheltered, corner=False):
+def _fit_blade(xyz, half, depth, overhang, height, trusses, canopy, sheltered, corner=False, raised=False):
     """Keep a whole blade curved at the slot, upright and supply pipe."""
     anchor = xyz[0, xyz.shape[1] // 2].copy()
     span = xyz - anchor
@@ -247,6 +247,10 @@ def _fit_blade(xyz, half, depth, overhang, height, trusses, canopy, sheltered, c
                 # The lower fan of this tray passes under the next one.
                 # Keep the upper fan free to meet the same seam from above.
                 edge = hi[0] = half + .035
+    elif raised:
+        # When avoiding a neighbour, turn a high fan sideways before
+        # letting its tips descend to the same height as the supply pipe.
+        lo[2] = .64 * anchor[2]
     elif xyz[..., 2].min() < 0.022 and xyz[..., 1].min() < 0.082:
         # Rotate the hanging blade above the lip. Lifting it by sample
         # index would fold the closely spaced rows at the tip backwards.
@@ -307,9 +311,9 @@ def _fit_blade(xyz, half, depth, overhang, height, trusses, canopy, sheltered, c
             cost[preferred] = checked
         pick = cost.argmin()
         best = paths[pick]
-        # Hanging stalks leave room for a second swing over the lip.
-        # On the shelf that space is reserved for the fruit itself.
-        if trusses and overhang >= _HANGING_CLEARANCE and trusses.crosses(best, xyz.shape[:2]):
+        # Also check raised fans on narrow shelves. The inboard blossom
+        # can pass through a coarse triangle without touching its edges.
+        if trusses and (raised or overhang >= _HANGING_CLEARANCE) and trusses.crosses(best, xyz.shape[:2]):
             for alt in np.argsort(cost, kind="stable")[1:40]:
                 if cost[alt] > cost[pick] + 3.2:
                     break
@@ -620,10 +624,10 @@ class _Crop:
                 if close:
                     _stem_cap(mesh, joint, points[-1], end)
 
-    def blade(self, joint, xyz, weight, tile, u, v, thickness, *, sheltered=False, corner=False):
+    def blade(self, joint, xyz, weight, tile, u, v, thickness, *, sheltered=False, corner=False, raised=False):
         """Decimate the same folded blade and preserve the sampled terminal tip."""
         xyz, scale = _fit_blade(xyz, self.half, self.depth, self.leaf_room, self.height,
-                                self.trusses, self.canopy, sheltered, corner)
+                                self.trusses, self.canopy, sheltered, corner, raised)
         self.leaf_count += 1
         size = xyz.shape[:2]
         axis = None
@@ -941,9 +945,11 @@ def _crown(crop, root, seed, leaf_pose):
                np.random.default_rng((*seed, 907)))
     if rng.random() < 0.32:
         _bloom(crop, root, rng, branch)
-    # Separate the paired posture streams selected for the six tray variants.
+    # Select once per crown. Neither the second growth pass nor fitting a
+    # neighbouring plant may resample an established petiole.
     posture = np.random.default_rng((*seed, 1241 + 9 * leaf_pose))
-    return root, rng, vigor, heading, springs, posture
+    hanging = _hanging_shoots(np.random.default_rng((*seed, 1459, leaf_pose)), _shoots(.5, vigor))
+    return root, rng, vigor, heading, springs, posture, hanging
 
 
 def _shoots(growth, vigor):
@@ -953,7 +959,21 @@ def _shoots(growth, vigor):
     return max(3, round(count * vigor))
 
 
-def _strawberry(crop, full, root, rng, vigor, heading, springs, posture, *, flush_only):
+def _hanging_shoots(rng, established):
+    """Choose which outer petioles spill over the lip, including bare intervals."""
+    habit = rng.random()
+    candidates = [k for k in (0, 7, 8) if k < established]
+    rng.shuffle(candidates)
+    # A spreading crown retains all three blades on each unused petiole.
+    count = 0 if habit < .50 else 1 if habit < .78 else 2
+    hanging = set(candidates[:count])
+    # The later flush can add a single low fan, but keep open crowns open.
+    if habit > .34 and rng.random() < .60:
+        hanging.add(established + int(rng.choice((0, 2))))
+    return hanging
+
+
+def _strawberry(crop, full, root, rng, vigor, heading, springs, posture, hanging, *, flush_only):
     established = _shoots(0.5, vigor)
     count = _shoots(full, vigor)
     for k in (range(established, count) if flush_only else range(min(count, established))):
@@ -965,21 +985,22 @@ def _strawberry(crop, full, root, rng, vigor, heading, springs, posture, *, flus
         age = np.clip(0.28 + 0.74 * (1 - (1 - density)**2) + 0.85 * (vigor - 1) + 4 * (0.157 - root[1]), 0, 1)
         j = springs[k % len(springs)]
         angle = heading + k * GOLDEN_ANGLE + rng.uniform(-0.18, 0.18)
-        # Mature crowns send out a second, staggered low shoot.
+        # Outer petioles may carry a horizontal, oblique or hanging fan.
         if k == 7:
             angle = -heading + (0.40 if heading < 0 else -0.40)
-        droop = k in (0, 7) or (cos(angle) > 0.74 and k % 3 == 0)
+        broad = k in (0, 7) or (cos(angle) > 0.74 and k % 3 == 0)
         if extra in (0, 2):
             angle = -0.45 * heading + 0.65 * cos(5 * heading + 20 * root[1] + 1.7 * extra)
-            droop = True
+            broad = True
         elif extra == 1:
             angle = 0.78 * heading + 0.55 * sin(angle)
-            droop = False
+            broad = False
         outward = _ray(angle)
         reach = rng.uniform(0.070, 0.119) * vigor
         height = rng.uniform(0.092, 0.174) * vigor
-        forward = k in (5, 8) and not droop and extra < 0
-        if droop:
+        forward = k in (5, 8) and not broad and extra < 0
+        peripheral = broad or (forward and k == 8)
+        if broad:
             reach = root[1] - rng.uniform(0.001, 0.020) + (density - 0.5) * 0.044 - (1 - age) * 0.081
             reach = max(0.025, reach)
             height = rng.uniform(0.064, 0.098) + (1 - age) * 0.062
@@ -1022,55 +1043,32 @@ def _strawberry(crop, full, root, rng, vigor, heading, springs, posture, *, flus
             outward = _ray(angle)
             reach *= .3
             height = .11 + .3 * height
-        if k in (4, 6) and not droop:
+        if k in (4, 6) and not broad:
             height += .88 * max(0., .217 + .015 * sin(angle * 4) - height)
-        # As the crown spreads, stagger the two sets of outer leaves.
-        # One reaches out above the truss, the other fans down beside it.
-        trailing = forward and k == 8
-        if trailing:
-            reach += age * (root[1] + 0.053 - reach)
-            height += age * (0.082 - height)
-        if k == 7:
-            reach += age * 0.036
-            height += age * 0.010
         # In narrow aisles the truss sits on the shelf. Carry the outer
         # whorls above it and reserve room between each fork and the lip.
         recess = max(0., 0.055 - crop.leaf_room) * min(1., 2 * density)
         if crop.half < 0.19:
             # A single crown shares its lateral clearance with the riser.
             recess *= 1.25
-        if droop or trailing:
+        if peripheral:
             height += recess * 1.2
             reach = max(0.025, reach - 0.64 * recess)
         fork = root + reach * outward + Z * height * (0.85 + 0.23 * density)
-        # Mature outer petioles bow below the upright heart. Stagger the
-        # forks along the slot before testing them against fruit and buds.
-        spread = 0.
-        if k == 7 or trailing or extra in (0, 2):
-            spread = np.clip((0.056 - fork[1]) / 0.041, 0., 1.) * np.clip((age - 0.68) / 0.270, 0., 1.)
-            spread *= np.clip((crop.leaf_room - 0.040) / 0.012, 0., 1.)
-            swing = sin(3.2 * angle + 1.1 * k + 0.88)
-            fork += spread * (0.047 * swing * X - 0.019 * Y - (0.045 + 0.010 * swing) * Z)
-        if droop or trailing:
-            # Vary the developing petiole and its roll as a unit. Keep the
-            # rosette's sector independent of the truss RNG and of growth.
-            drift, height_shift, roll, hang = posture.uniform(-1, 1, 4) * (0.5 + min(density, 0.5))
-            # A raised fruit truss needs the same clearance at the tip as
-            # at the fork. Fade the entire swing on narrow shelves.
-            weight = np.clip((crop.leaf_room - .025) / .027, 0, 1.)
-            skew = .45 * roll * weight
-            # A trifoliate opens asymmetrically as it clears the lip. Vary
-            # the fork and its fan together, independently of the truss and
-            # leaf-surface RNGs. Narrow slots keep the original clearance.
-            if crop.half == .25 and crop.leaf_room >= _HANGING_CLEARANCE:
-                opening, lean, extension, sweep = posture.uniform(-1, 1, 4) * (.55 + .45 * age)
-            else:
-                opening = lean = extension = sweep = 0.
-            room = crop.half - (.102 if fork[1] < .145 else .066)
-            fork[0] = np.clip(fork[0], -room, room)
-            fork[0] += weight * (.060 * drift - .18 * fork[0])
-            fork[1] += .012 * weight * sin(2 * roll + angle) - .018 * extension
-            fork[2] += weight * .024 * height_shift + .015 * sweep
+        spill = 0.
+        if peripheral:
+            # Spread the unused fans across the front of the bed, retaining
+            # the lamina area above the gaps. Move the entire fork before
+            # fitting the fruit, so the petiolules never detach.
+            drift, lift, roll, drop, opening, lean, extension, sweep = posture.uniform(-1, 1, 8)
+            room = np.clip((crop.leaf_room - .025) / .027, 0., 1.)
+            mature = min(1., 2 * density)
+            spill = room * mature if k in hanging else 0.
+            fork[0] += room * (.085 * drift - .38 * fork[0]) * (.55 + .45 * mature)
+            inset = .066 + .038 * sweep - spill * (.054 + .028 * sweep)
+            elevation = .130 + .044 * lift - spill * (.055 + .012 * lift)
+            fork[1] += mature * (inset + recess - fork[1])
+            fork[2] += mature * (elevation + .65 * recess - fork[2])
         if crop.trusses:
             # The three petiolules leave this node together. A node close
             # to a bud cannot be freed by rotating blades about their tips.
@@ -1079,7 +1077,7 @@ def _strawberry(crop, full, root, rng, vigor, heading, springs, posture, *, flus
                 distance = np.linalg.norm(delta)
                 if distance < radius + 0.015:
                     fork += _unit(delta) * (radius + 0.015 - distance)
-            fork[2] = np.clip(fork[2], .029 if basal else 0.049 - 0.018 * spread, 0.236)
+            fork[2] = np.clip(fork[2], .029 if basal else 0.049 - 0.018 * spill, 0.236)
         if basal and crop.half < .19:
             # A single-plant tray leaves little lateral space for bending.
             # Keep the rolled shoulder high enough to unfold over the rim.
@@ -1092,25 +1090,23 @@ def _strawberry(crop, full, root, rng, vigor, heading, springs, posture, *, flus
             clearance = .10 + .008 * bend
             fork[1] = max(fork[1], .156 + .009 * bend)
         fork[0] = np.clip(fork[0], -crop.half + clearance, crop.half - clearance)
-        fork[1] = np.clip(fork[1], 0.012 + 1.1 * recess - 0.011 * spread, crop.depth - 0.062)
-        # Front leaves sharing a narrow opening need more lateral space.
-        # Fade out the correction inside the rack and on young rosettes.
-        fan = np.clip((0.038 - fork[1]) / 0.018, 0., 1.) * np.clip((age - 0.76) / 0.19, 0., 1.)
-        fan *= np.clip((crop.leaf_room - 0.026) / 0.026, 0., 1.) * age
+        fork[1] = np.clip(fork[1], 0.012 + 1.1 * recess - 0.011 * spill, crop.depth - 0.062)
         d = fork - root
         points = (root, root + 0.46 * d[2] * Z, root + 0.65 * d + 0.027 * Z, fork)
         crop.stem(j, points, rng.uniform(0.0016, 0.0023), 0, 0.35, close=full < 0.5)
-        tile = rng.choice(("foliar0", "foliar1", "foliar3") if droop else ("foliar0", "foliar1", "foliar2", "foliar3"))
+        tile = rng.choice(("foliar0", "foliar1", "foliar3") if broad else ("foliar0", "foliar1", "foliar2", "foliar3"))
         size = rng.uniform(0.094, 0.130) * (0.675 + 0.46 * density * (2 - density)) * vigor
         for lateral in (-1, 0, 1):
             ray = _ray(angle + lateral * rng.uniform(0.82, 1.21))
             side = 0.88 if lateral else 1
             rise = rng.uniform(-0.057, 0.068)
-            if droop and ray[1] < -0.25:
-                rise = -fork[2] - age * rng.uniform(0.047, 0.102) + (1 - age) * 0.12
+            if broad and ray[1] < -0.25:
+                # Size the blade independently of how high the fork was
+                # lifted. Raising a petiole must not grow a longer blade.
+                rise = -min(fork[2], .075) - age * rng.uniform(0.047, 0.102) + (1 - age) * 0.12
             if k == 0 and density < 0.5 and ray[1] < -0.25:
                 rise += (1 - 2 * density) * (-0.004 + 0.012 * sin(3 * angle + 2 * lateral) - rise)
-            if not droop:
+            if not broad:
                 rise += 0.029 + (0.013 if not lateral else -0.007) + 0.010 * flush
             if basal:
                 # A short leaflet sweeps back across the front of the crown.
@@ -1136,49 +1132,27 @@ def _strawberry(crop, full, root, rng, vigor, heading, springs, posture, *, flus
             elif k == 2:
                 rise = .015 + .5 * rise
                 side *= 1.5
-            if trailing and ray[1] < -0.25:
-                rise += age * (-0.115 - 0.030 * lateral - rise)
-            if droop and lateral and rise < -0.045:
-                drape = min(1., 2 * density) * age
-                arc = sin(4.7 * angle + 0.7 * k + lateral * 3.5)
-                rise += drape * 0.28 * (-fork[2] - 0.031 + 0.025 * arc - rise)
-                ray = _unit(ray + drape * 0.37 * lateral * X)
-            if (trailing or k in (0, 7)) and fan > 0:
-                if not lateral and rise < -0.075:
-                    # Leave space for fruit between the low outer whorls.
-                    # The raised whorl needs only a small turn beside them.
-                    unfold = fan * (0.2 if k == 7 else 1.)
-                    stagger = sin(3.2 * angle + 1.1 * k + 1.8)
-                    ray = _unit(ray + unfold * (-0.95 * stagger * X + 0.08 * Y))
-                    aim = -0.112 + 0.062 * stagger
-                    rise += unfold * 0.8 * (aim - rise)
-                elif lateral and k == 0 and ray[1] < 0.16:
-                    tilt = sin(3.4 * angle + 0.75 * k + 1.6 * lateral)
-                    ray = _unit(ray + fan * (0.12 * lateral * X - 0.38 * Y))
-                    rise += fan * 0.73 * (-0.128 + 0.037 * tilt - rise)
-                    side *= 1 + 0.07 * fan
-            # Open the leaflets sideways as the petiole turns over the lip.
-            if spread > 0. and rise < -0.05:
-                shift = sin(3.2 * angle + 2.37 * k + 1.5 * lateral)
-                ray = _unit(ray + spread * ((-0.53 * shift + 0.45 * lateral) * X - 0.15 * Y))
-                rise += spread * 0.78 * (-0.133 + 0.029 * shift - rise)
-                side *= 1 + 0.04 * spread
-            if droop or trailing:
-                # One wing may trail low while its sibling fans out. Keep
-                # the mean reach by trading span between the three blades.
-                middle = 1. if not lateral else -.5
-                yaw = skew + .30 * opening * lateral + .24 * middle * sweep
-                ray = cos(yaw) * ray + sin(yaw) * np.cross(Z, ray)
-                side *= 1. + .12 * middle * extension + .075 * lateral * lean
-                rise += .036 * lateral * lean - .027 * middle * opening
-                if rise < -.04:
-                    rise *= 1 + .19 * hang * weight
-                    side *= 1. + .1 * drift * weight
-                rise += recess
-            # Limit the whole chord, including vertical drop. Otherwise
-            # gravity can nearly double the apparent leaflet length.
             length = size * side
-            scale = min(1., (0.19 - 0.004 * abs(lateral)) / np.hypot(length, rise)) if droop else 1.
+            droop = False
+            if peripheral:
+                # Roll the whole fan, then let only its aisle-facing blades
+                # fall. A side leaflet can become the longest or lowest one.
+                yaw = .45 * sin(angle) + 1.12 * roll + lateral * (1.02 + .32 * opening)
+                ray = _ray(yaw)
+                droop = spill > 0 and cos(yaw) > .45 + .23 * sweep
+                tilt = .035 * lateral * lean + .018 * opening
+                target = -.012 + .034 * drop + tilt
+                if droop:
+                    target += spill * (-fork[2] - .045 + .042 * drop + tilt - target)
+                # Convert vertical drop to lateral span when unfolding.
+                # Keep the same surface budget without adding any leaflets.
+                chord = np.hypot(length, rise)
+                rise += mature * (target - rise)
+                reach_scale = 1. + mature * (.15 * extension + .105 * lateral * lean)
+                # New shoots have not reached the span of the older whorl.
+                reach_scale *= 1. - .10 * flush
+                length = max(.65 * length, np.sqrt(max(0., chord**2 - rise**2))) * reach_scale
+            scale = min(1., (0.19 - 0.004 * abs(lateral)) / np.hypot(length, rise)) if peripheral else 1.
             end = fork + scale * (length * ray + rise * Z)
             start = fork + 0.007 * ray + 0.003 * Z
             crop.stem(j, (fork, fork + 0.002 * Z, start - 0.002 * ray, start),
@@ -1189,7 +1163,8 @@ def _strawberry(crop, full, root, rng, vigor, heading, springs, posture, *, flus
                 # Low outer blades open flatter than the upright heart.
                 xyz[..., 2] = start[2] + (.42 if not lateral else .64) * (xyz[..., 2] - start[2])
             crop.blade(j, xyz, 0.4 + 0.6 * row, tile, u, v, 0.00016,
-                       sheltered=sheltered, corner=outer and lateral == 0)
+                       sheltered=sheltered, corner=outer and lateral == 0,
+                       raised=peripheral and not spill and density >= .5)
 
 
 def _plug(crop, root, spacing, depth, nursery):
