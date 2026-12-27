@@ -8,12 +8,14 @@ from visual_simulation.factory.textures import crop_palette
 from visual_simulation.ue.surface import (
     CALYX,
     FOLIAGE,
+    FRUIT,
     PAD,
     SLAB_PPM,
     TILE,
     TUBS,
     UV,
     ZINC,
+    _berry,
     _calyx,
     _diodes,
     _leaf,
@@ -39,6 +41,23 @@ def test_fruit_wraps_across_uv_seam():
     assert np.any(seed[:, 0])  # Exercise a seed that actually straddles U=0.
     for channel in (pit, dome, seed, gold):
         np.testing.assert_allclose(channel[:, 0], channel[:, -1], atol=np.finfo("f4").eps)
+
+
+def test_fruit_colour_front_wraps_and_ripens_unevenly():
+    axis = np.linspace(0, 1, TILE, dtype="f4")
+    x, y = np.meshgrid(axis, axis)
+    for name in FRUIT:
+        rng = np.random.default_rng(802 + tuple(crop_palette()).index(name))
+        channels = _berry(name, x, y, rng)
+        for channel in channels:
+            np.testing.assert_allclose(channel[:, 0], channel[:, -1], atol=.001)
+        if name == "blush":
+            # Ignore individual achenes and compare the two cheeks at the
+            # same height, between the ivory shoulder and the red nose.
+            green = channels[0][..., 1]
+            bands = np.median(green.reshape(16, TILE // 16, 8, TILE // 8), axis=(1, 3))
+            assert np.ptp(bands[6]) > 35
+            assert bands[1].min() > bands[-2].max() + 100
 
 
 def test_invalid_source_keeps_previous_atlas(tmp_path):

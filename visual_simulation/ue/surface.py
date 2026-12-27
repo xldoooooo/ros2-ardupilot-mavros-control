@@ -213,7 +213,11 @@ def _pockets(x, y, rng=None, *, name=None):
             top, bottom = np.searchsorted(y[:, 0], (cy - dy, cy + dy))
             box = np.s_[top:bottom, left:right]
             v = (y[box] - cy) / length
-            u = (x[box] - centre) / width + tilt * v
+            # Subtract before rounding the periodic copy of the centre.
+            # Otherwise a float32 atlas can give the two half-kernels
+            # different colours and normals at exactly U=0 and U=1.
+            delta = np.subtract(x[box], centre, dtype=np.float64).astype(x.dtype, copy=False)
+            u = delta / width + tilt * v
             radius = u**2 + v**2
             # Blend neighbours in quadrature, as in fruit._dimples. A hard
             # maximum leaves a straight highlight between adjacent sockets.
@@ -236,28 +240,38 @@ def _berry(name, x, y, rng):
     """Keep the wet cuticle and seed scattering distinct across the ripening gradient."""
     bloom = _noise(rng, 23, 11, xy=(x, y))
     pores = _noise(rng, 320, 162, xy=(x, y))
+    # Draw the same broad colour field before any resolution-specific detail.
+    blush = _noise(rng, 7, 4, xy=(x, y))
     if x.shape[1] > TILE:
         pores += _noise(rng, 1552, 834, xy=(x, y)) * 0.84
         pores += _noise(rng, 3000, 1490, xy=(x, y)) * 0.68
     pit, dome, seed, gold = _pockets(x, y, name=name)
-    shoulder = np.exp(-((y - 0.07) / 0.16)**2)
+    # Broad, uneven colour fronts go around the fruit. The mesh rotates
+    # and stretches this field with the sockets, including at the seam.
+    taper = np.clip(np.minimum(y, 1 - y) * 8, 0, 1)
+    cheek = taper * (.68 * np.sin(2 * np.pi * (x % 1) + 3 * y) + .32 * blush)
+    stage = y + .105 * cheek - .032 * bloom * taper
+    shoulder = np.exp(-((stage - .045) / .18)**2)
     if name == "ripe":
-        colour = _mix((165, 10, 22), (219, 46, 23), 0.15 + 0.55 * shoulder + 0.18 * bloom)
-        colour = _mix(colour, (215, 168, 75), np.exp(-26 * np.abs(y)) * (0.64 + 0.25 * bloom))
+        colour = _mix((143, 8, 25), (228, 44, 25), .48 + .37 * shoulder - .45 * cheek + .12 * bloom * taper)
+        colour = _mix(colour, (235, 154, 74), shoulder**3 * (.32 - .30 * cheek + .09 * bloom * taper))
     elif name == "blush":
-        # A green-white shoulder gives way to coral before the tip turns red.
-        # Keep mottling well below the width of this transition at aisle scale.
-        stage = y - 0.023 * bloom
-        colour = _mix((221, 231, 174), (245, 132, 100), (stage - 0.12) / 0.29)
-        colour = _mix(colour, (214, 43, 34), (stage - 0.41) / 0.36)
+        colour = _mix((211, 226, 159), (248, 213, 166), (stage - .10) / .26)
+        colour = _mix(colour, (245, 117, 92), (stage - .27) / .25)
+        colour = _mix(colour, (207, 35, 30), (stage - .49) / .31)
+    elif name == "whitefruit":
+        colour = _mix((157, 184, 83), (239, 229, 184), (stage + .16) / .58)
+        colour = _mix(colour, (246, 153, 127), (stage - .74) / .49)
     else:
-        base = (157, 180, 69) if name == "greenfruit" else (207, 212, 146)
-        colour = _mix(base, (109, 149, 40), 0.56 * shoulder + 0.11 * bloom)
-    colour *= (1 + 0.037 * bloom + 0.028 * pores - 0.21 * pit - 0.09 * y**5)[..., None]
+        colour = _mix((94, 133, 39), (194, 209, 115), .16 + .57 * stage + .18 * cheek)
+    # The narrow contact inside a pocket is darker than the raised flesh
+    # between sockets. Keep this boundary separate from the dry kernel.
+    rim = 9.48 * pit * (1 - pit)**3
+    colour *= (1 + (.037 * bloom + .025 * pores) * taper + .048 * rim - .39 * pit**2 - .055 * y**5)[..., None]
     # The cuticle scatters a little more light at pale groups of epidermal cells.
-    cells = np.clip((pores - 1.55) * 1.2, 0, 1)
+    cells = np.clip((pores - 1.55) * 1.2, 0, 1) * taper
     if name in ("ripe", "blush"):
-        shadow, bright = (104, 79, 32), (211, 183, 96)
+        shadow, bright = (100, 37, 14), (238, 202, 105)
         if name == "blush":
             shadow, bright = (135, 123, 53), (228, 218, 140)
         colour = _mix(colour, (232, 146, 110), 0.24 * cells)
@@ -266,23 +280,21 @@ def _berry(name, x, y, rng):
         colour = _mix(colour, (224, 221, 136), 0.16 * cells)
     # Unpremultiply the pigment to avoid dark fringes at the contact line.
     tint = gold / np.maximum(seed, 0.09)
-    achene = _mix(shadow, bright, 0.78 * tint + 0.14 * dome - 0.07 - 0.055 * bloom + 0.042 * pores)
+    achene = _mix(shadow, bright, .72 * tint + .35 * dome - .13 - .065 * bloom + .042 * pores)
     specks = np.clip(2 * pores - 4, 0, 1)
     achene = _mix(achene, (99, 61, 27), 0.37 * specks)
     colour = _mix(colour, achene, seed)
     # Near meshes displace the broad sockets. Retain a rounded lip and the
     # higher-frequency seed and cuticle relief under grazing light.
-    rim = 9.48 * pit * (1 - pit)**3
-    # The poles converge to a single position. Taper grain there to avoid
-    # radial spikes in the world-space height gradient.
-    taper = np.clip(np.minimum(y, 1 - y) * 8, 0, 1)
-    height = 0.55 + (0.018 * bloom + 0.0032 * pores) * taper - 0.40 * pit + 0.105 * dome + 0.014 * rim
-    rough = 0.248 + 0.018 * bloom + 0.015 * pores - 0.024 * rim + 0.018 * pit
+    # Break up identical rings of reflected light without painting highlights.
+    depth = .40 + .061 * cheek + .036 * bloom * taper
+    height = .55 + (.023 * bloom + .004 * pores) * taper - depth * pit + .172 * dome + .025 * rim
+    rough = .274 + (.023 * bloom + .013 * pores + .018 * blush) * taper + .007 * rim + .023 * pit
     if name in ("greenfruit", "whitefruit"):
         rough += 0.095
-    achene_rough = 0.304 + 0.011 * pores + 0.014 * bloom + 0.035 * specks
+    achene_rough = .332 + .011 * pores + .014 * bloom + .035 * specks
     rough += (achene_rough - rough) * seed
-    light = 0.37 + 0.021 * bloom + 0.07 * shoulder + 0.077 * cells
+    light = .37 + .021 * bloom * taper + .07 * shoulder + .077 * cells
     return colour, height, rough, light * (1 - 0.84 * seed)
 
 

@@ -128,6 +128,90 @@ def test_ripe_profiles_preserve_short_and_long_fruit():
         assert 0.30 <= np.median(shoulders) <= 0.50
 
 
+def test_aisle_fruit_vary_in_proportion_and_taper_on_the_same_stem():
+    """Changing size or leaning a single template cannot change both measures."""
+    from scipy.spatial import ConvexHull
+    from scipy.spatial.distance import pdist
+
+    crown, axis = np.zeros(3), np.array([0., 0., -.040])
+    ratios, tapers = [], []
+    for seed in range(96):
+        v, indices = berry_mesh(crown, axis, .016, "ripe", 4, -axis, .36 * axis, 0, seed, aisle=True)
+        body = v[v[:, 13] == 4, :3]
+        height = np.ptp(body[:, 2])
+        hull = ConvexHull(body[:, :2])
+        diameter = pdist(body[hull.vertices, :2]).max()
+        ratios.append(height / diameter)
+
+        # Section the actual triangles, independent of the UV spacing.
+        faces = indices.reshape(-1, 3)
+        tri = faces[v[faces[:, 0], 13] == 4]
+        a, b = v[tri.ravel(), :3], v[np.roll(tri, 1, axis=1).ravel(), :3]
+        z = -.8 * height
+        hits = (a[:, 2] >= z) & (b[:, 2] < z)
+        start, delta = a[hits], b[hits] - a[hits]
+        ring = start[:, :2] + delta[:, :2] * ((z - start[:, 2:]) / delta[:, 2:])
+        tapers.append(2 * np.sqrt(ConvexHull(ring).volume / np.pi) / diameter)
+    # Both tails must be common enough to see on a small group of plants.
+    assert np.percentile(ratios, 10) < 1.01 and np.percentile(ratios, 90) > 1.27
+    assert np.percentile(tapers, 10) < .49 and np.percentile(tapers, 90) > .65
+
+
+@pytest.mark.parametrize("tile", FRUIT)
+def test_aisle_reuses_the_same_crown_nose_and_outer_sepals(tile):
+    crown = np.array([.14, .09, -.03])
+    axis = np.array([-.006, .004, -.039])
+    for seed in (0, 3, 4, 5, 9, 11):
+        for lod in range(4):
+            v, indices = berry_mesh(crown, axis, .016, tile, 4, crown - axis, crown + axis, lod, seed, aisle=True)
+            tri = indices.reshape(-1, 3)
+            a, b, c = v[tri, :3].transpose(1, 0, 2)
+            assert np.all((np.cross(b - a, c - a) * v[tri, 3:6].mean(axis=1)).sum(axis=1) > 0)
+            skin = v[v[:, 13] == 4]
+            poles = skin[[skin[:, 7].argmin(), skin[:, 7].argmax()], :3]
+            if lod == 0:
+                close = poles
+            np.testing.assert_array_equal(poles, close)
+            if lod < 3:
+                cell = (v[:, 6:8] * 8).astype(int) @ [1, 8]
+                uv = v[:, 6:8] * 8 % 1
+                tips = v[(cell == tuple(crop_palette()).index(CALYX[0])) & np.isclose(uv[:, 1], PAD)
+                         & np.isclose(uv[:, 0], PAD), :3]
+                if lod == 0:
+                    assert len(tips) in (5, 6)
+                    outer = tips
+                np.testing.assert_array_equal(tips, outer)
+
+
+def test_tip_shape_depends_on_both_size_and_ripeness():
+    """Count lobes in the mesh itself, without consulting the profile sampler."""
+    def end(seed, tile, radius, lod=0):
+        axis = np.array([0., 0., -2.55 * radius])
+        v, _ = berry_mesh(np.zeros(3), axis, radius, tile, 4, -axis, axis * .4, lod, seed, aisle=True)
+        skin = v[v[:, 13] == 4]
+        p = skin[:, :3] - skin[skin[:, 7].argmax(), :3]
+        low = p[p[:, 2].argmin()]
+        height = np.ptp(p[:, 2])
+        if low[2] < -.035 * height:
+            # A genuine double nose has another low point across the
+            # central notch. An oblique cut alone must not count as two.
+            opposite = p[:, :2] @ low[:2] < 0
+            assert p[opposite, 2].min() < -.01 * height
+            return "double"
+        cap = p[p[:, 2] < low[2] + .04 * height, :2]
+        return "flat" if np.linalg.norm(cap, axis=1).max() > .34 * radius else "single"
+
+    seeds = range(160)
+    ripe = [end(s, "ripe", .0185) for s in seeds]
+    assert .5 < ripe.count("single") / len(seeds) < .8
+    assert min(ripe.count("double"), ripe.count("flat")) > .09 * len(seeds)
+    for tile, radius in (("greenfruit", .0105), ("whitefruit", .0185), ("ripe", .011)):
+        assert sum(end(s, tile, radius) == "single" for s in seeds) > .9 * len(seeds)
+    for i, shape in enumerate(ripe):
+        if shape == "double":
+            assert all(end(i, "ripe", .0185, lod) == shape for lod in (1, 2, 3))
+
+
 def _check_achene(tile, skin):
     """The kernel and surrounding cuticle both stand above the socket floor."""
     seeds = achene_positions(tile)

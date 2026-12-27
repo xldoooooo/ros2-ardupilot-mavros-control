@@ -209,7 +209,7 @@ def _socket_uv(seeds, rims):
 
 
 @cache
-def _pattern(tile, lod, aisle=False):
+def _pattern(tile, lod, aisle=False, *, extra_ring=False):
     """Share one immutable topology and relief field per ripeness and level."""
     if aisle:
         count, rows = ((20, 12), (10, 6), (7, 3), (5, 2))[lod]
@@ -217,6 +217,11 @@ def _pattern(tile, lod, aisle=False):
         count, rows = ((32, 2), (26, 16), (12, 8))[lod]
     u = np.linspace(0, 1, count + 1)
     v = 0.5 - 0.5 * np.cos(np.pi * np.arange(1, rows + 1) / (rows + 1))
+    if extra_ring:
+        # Preserve the two low points either side of the saddle. Without
+        # a ring here the last triangles converge directly to the notch.
+        v = np.append(v, .956)
+        rows += 1
     if lod == 0 and not aisle:
         v = [0.003, 0.997]
     uv = np.stack(np.meshgrid(u, v), axis=-1).reshape(-1, 2)
@@ -244,59 +249,99 @@ def _pattern(tile, lod, aisle=False):
     return uv, faces, None
 
 
-def _skin(tile, lod, length, rng, pigment, girth, aisle=False):
-    """An off-round shoulder leads into a taper and a softly rounded tip."""
-    # Keep the fitted axis and shoulder profile, but match the sockets to the visible skin.
-    uv, faces, relief = _pattern(pigment, lod, aisle)
+# Radius at fixed fractions of crown-to-tip height. Model controls, not a
+# cultivar census. Vary neck, shoulders and nose together (see crops.md).
+_HEIGHTS = (0., .10, .25, .40, .60, .80, .93, 1.)
+# Height/radius, width scale and six interior section radii.
+_FORMS = np.array([
+    (1.92, 1.01,   .62, .88, .99, .96, .76, .47),  # globose
+    (2.06, 1.00,   .78, .98, .98, .86, .61, .35),  # globose conic
+    (2.32,  .99,   .82, 1.,  .96, .77, .47, .24),  # conic
+    (2.69,  .90,   .69, .96, .99, .80, .48, .22),  # long conic
+    (2.44,  .97,   .47, .81, .99, .94, .62, .32),  # necked
+    (2.15,  .99,   .81, .99, .98, .86, .67, .45),  # broad wedge
+])
+
+
+def _profile(rng, pigment, radius):
+    """Small fruit keep a single nose. Broad ends favour large, later fruit."""
+    size = np.clip((radius - .011) / .007, 0., 1.)
+    chance = {"greenfruit": .008, "whitefruit": .035, "blush": .23, "ripe": .38}
+    roll, variant = rng.random(2)
+    broad = roll > 1 - size * chance[pigment]
+    # Even the occasional round and necked outlines grade into a cone.
+    form = 5 if broad else np.searchsorted((.02, .32, .77, .98), variant)
+    blend = rng.uniform(.02, .52 if broad else .32)
+    profile = (1 - blend) * _FORMS[form] + blend * _FORMS[rng.integers(1, 4)]
+    depth = rng.uniform(.056, .123)
+    notch = depth if broad and variant < .58 else 0.
+    return profile, broad, notch
+
+
+def _skin(tile, lod, length, radius, rng, pigment, girth, aisle=False):
+    """Grow a continuous profile and carry the entire achene field with it."""
+    from scipy.interpolate import CubicSpline
+
+    profile, broad, notch = _profile(rng, pigment, radius)
+    uv, faces, relief = _pattern(pigment, lod, aisle, extra_ring=aisle and lod >= 2 and broad)
     u, v = uv.T
     if relief is not None:
         u = u + relief[:, 3]
+    height, width, *radii = profile
+    if aisle or tile == "ripe":
+        length = min(length, height * rng.uniform(.943, 1.059))
+    girth *= width * rng.uniform(.962, 1.026)
+    # Interpolate area for smooth pole caps and continuous surface normals.
+    area = CubicSpline(_HEIGHTS, np.square([0., *radii, 0.]), bc_type="natural")
     angle = (u % 1) * tau + rng.uniform(0, tau)
-    phase, skew, end = rng.uniform(0, tau, 3)
-    spread, taper = rng.uniform(1.53, 2.17), rng.uniform(0.08, 0.40)
-    broad = rng.uniform(0.023, 0.066)
-
-    # UC Davis, California harvests, doi:10.25338/B8V308 (CC0).
-    # 1,609 caliper pairs give H/W P10/50/90 of 0.91/1.06/1.22. Scanned
-    # profiles support lowering the widest section by 5–9% of fitted height.
-    if aisle:
-        # Mixed trusses along the gutter have a broad pale shoulder and
-        # a tapered end. Keep the fitted pedicel-to-tip length at every age.
-        shoulder = 0.22 + 0.082 * np.cos(skew)
-    elif tile == "ripe":
-        slender = (spread - 1.53) / (2.17 - 1.53)
-        length = min(length, 2 + 0.70 * slender**2.6)
-        taper += 0.68 * (1 - slender)
-        shoulder = 0.39 - 0.10 * slender + 0.03 * np.cos(skew)
-
-    # A ripe tip can lean across the row while the pedicel remains fixed.
-    mature = tile in ("ripe", "blush")
-    sweep = -0.36 * np.sin(phase + end) if mature else 0
-    waist = -0.29 * np.sin(skew + end) if mature else 0
+    phase, skew, end, lean = rng.uniform(0, tau, 4)
+    oval = rng.uniform(.015, .078)
+    tip = rng.uniform(.02, .39) * (1 if tile in ("ripe", "blush") else .66)
+    bend = rng.uniform(-.105, .105)
+    # A partially filled flank can sit opposite a fuller cheek.
+    dent = rng.uniform(.025, .19) * rng.random()
+    flank = rng.uniform(.35, .78)
+    # The blush advances from the nose at a different rate on either side.
+    # Warp the surface under the atlas so even the close kernels stay seated.
+    front = rng.uniform(-.18, .56) if pigment == "blush" else rng.uniform(-.16, .18)
+    depth = rng.uniform(.78, 1.09)  # Draw even at distance to keep calyx posture fixed.
+    fan = rng.uniform(.07, .26)
+    flatness = rng.uniform(.77, .99)
+    cleft = rng.uniform(.155, .31)
+    uneven = rng.uniform(-.061, .061)
 
     def surface(a, f):
         f = np.clip(f, 0, 1)
-        # Vary the longitudinal spacing on each berry without sliding the
-        # kernels relative to their material samples or changing either pole.
-        f = f + f * (1 - f) * (0.081 * np.sin(3 * a + phase + 7 * f) + 0.078 * np.sin(2 * a - 5 * f + end))
-        a = a + 0.047 * np.sin(2 * a + 7 * f + skew) + 0.031 * np.sin(3 * a - 14 * f + end)
-        if aisle or (tile == "ripe" and lod < 2):
-            # Spread out the tip rings. On the coarsest mesh keep the ring at maximum girth.
-            f = f / (1 + shoulder * (1 - f))
-        if aisle:
-            r = np.sqrt(f * (1 - f)) * (1.13 + 1.88 * (1 - f) ** (0.88 * spread) + 0.49 * taper * f**4)
-        else:
-            r = np.sqrt(f * (1 - f)) * (1.28 + 1.78 * (1 - f) ** spread + taper * f**4)
-        r *= 1 + broad * np.cos(2 * a + phase) + 0.029 * np.sin(3 * a + 0.86 * f + skew)
-        r *= 1 + 0.013 * np.sin(5 * a - f * 4 + end) + 0.007 * np.sin(8 * a + f * 6)
-        r *= 1 + waist * (f - 0.23) * f
-        r *= girth
-        z = -length * f * (1 - 0.39 * np.exp(-f * 21))
-        if aisle or tile == "ripe":
-            z -= length * shoulder * f * (1 - f)
-        z += 0.055 * np.cos(3 * a + phase) * f * np.exp(1 - f / 0.19) / 0.19 * (1 - f)
-        z += 0.063 * np.cos(a + phase) * np.sin(np.pi * f) * (1 - 0.65 * f)
-        return np.column_stack((r * np.cos(a) + sweep * f**1.9, r * np.sin(a), z))
+        w = f * (1 - f)
+        f = f + w * (front + .15 * np.cos(a - end) + .074 * np.sin(3 * a + phase + 7 * f)
+                     + .073 * np.sin(2 * a - 5 * f + skew))
+        a = a + .060 * np.sin(2 * a + 4 * f + skew) + .031 * np.sin(3 * a - 7 * f + end)
+        # A spline evaluated at the last knot can leave a tiny positive
+        # residual. All sectors must share the exact pole after welding.
+        r = girth * np.sqrt(np.where(f == 1, 0., np.maximum(0., area(f))))
+        r *= 1 + oval * np.cos(2 * (a - phase))
+        r *= 1 + .032 * np.sin(3 * a + .86 * f + skew) + .014 * np.sin(5 * a - 4 * f + end)
+        cheek = np.exp(5 * (np.cos(a - skew) - 1) - ((f - flank) / .22)**2)
+        r *= 1 - dent * cheek
+        tilt = .23 * np.cos(a + phase) + .19 * np.cos(3 * a + skew) * np.exp(-4 * f)
+        z = -length * f * (1 - .48 * np.exp(-21 * f)) + tilt * f * (1 - f)
+        x, y = r * np.cos(a), r * np.sin(a)
+        if broad:
+            # Spread across the fan, thinning the perpendicular section.
+            # Bend the closed cap into a saddle, never split the UV pole.
+            c, s = np.cos(phase), np.sin(phase)
+            span = fan * f**2
+            across = (x * c + y * s) * (1 + span)
+            middle = np.exp(-(across / cleft)**2)
+            through = (y * c - x * s) * (1 - span - notch * f * middle)
+            x, y = across * c - through * s, across * s + through * c
+            z -= (length + z) * flatness * f**3
+            side = .5 * (abs(uneven) + uneven * np.tanh((across / .30)**3))
+            z += length * f**4 * (notch * middle + side)
+        sweep = tip * f**2 + bend * 4 * f * (1 - f)
+        x += sweep * np.cos(lean)
+        y += sweep * np.sin(lean)
+        return np.column_stack((x, y, z))
 
     p = surface(angle, v)
     eps = 0.0001
@@ -304,19 +349,14 @@ def _skin(tile, lod, length, rng, pigment, girth, aisle=False):
     dv = (surface(angle, v + eps) - surface(angle, v - eps)) / (2 * eps)
     normal = _unit(np.cross(dv, du))
     if relief is not None:
-        p += relief[:, 0:1] * normal
-        normal = _unit(np.cross(dv + relief[:, 2:3] * normal, du + relief[:, 1:2] * normal))
+        p += depth * relief[:, 0:1] * normal
+        normal = _unit(np.cross(dv + depth * relief[:, 2:3] * normal, du + depth * relief[:, 1:2] * normal))
     normal[v == 0] = (0, 0, 1)
     normal[v == 1] = (0, 0, -1)
-    if aisle and tile == "blush":
-        # Progress from creamy white shoulders to a pink or coral tip.
-        # The shared UV pattern is cached. Keep the remap local to this berry.
-        uv = uv.copy()
-        uv[:, 1] -= (0.52 + 0.24 * np.sin(phase)) * v * (1 - v)
     return p, normal, _uv(pigment, uv), faces
 
 
-def _calyx(lod, rng, *, outer_only=False):
+def _calyx(lod, rng, tile, *, outer_only=False):
     """Alternate broad sepals and smaller bracts, curling each about its midrib."""
     rows, cols = ((16, 7), (6, 3), (3, 2))[lod]
     count = int(rng.integers(5, 7)) * 2
@@ -328,16 +368,21 @@ def _calyx(lod, rng, *, outer_only=False):
         return rng.uniform(lo, hi, (count, 1, 1))
 
     heading = (np.arange(count) * tau / count + rng.uniform(0, tau))[:, None, None] + vary(-0.12, 0.12)
-    length = vary(0.89, 1.14) * (1 - 0.21 * short)
-    width = vary(0.216, 0.322) * (1 - 0.39 * short)
-    lift = vary(0.073, 0.285) + 0.32 * short
-    turn = vary(-0.29, 1.92) + 0.10 * short
+    # The two whorls open together. A young receptacle is smaller relative
+    # to its sepals. Keep posture tied to the growth stage of the mesh.
+    young = tile in ("greenfruit", "whitefruit")
+    posture = rng.uniform(0., .78) + (0. if young else .06)
+    span = rng.uniform(.88, 1.04) + (.06 if young else 0.)
+    length = span * vary(.85, 1.12) * (1 - .25 * short)
+    width = rng.uniform(.18, .31) * vary(.82, 1.16) * (1 - .41 * short)
+    lift = .16 * posture + vary(-.075, .075) + .16 * short
+    turn = 1.70 * posture + vary(-.66, .68) + .18 * short
     # A constant-curvature arc allows a tip to turn fully upwards. The first
     # section is tucked into the flesh, so bending never opens a crown gap.
     arc = s * length * np.sinc(turn * s / tau)
     x = arc * np.cos(lift + turn * s / 2)
-    z = arc * np.sin(lift + turn * s / 2) - 0.013
-    edge = width * (0.024 + np.sin(np.pi * s) ** 0.77 * (1.11 - 0.27 * s))
+    z = arc * np.sin(lift + turn * s / 2) - .031
+    edge = width * (.024 + np.sin(np.pi * s) ** .81 * (1.28 - .62 * s))
     ripple = 0.060 * np.sin(20 * s + heading + t) + 0.037 * np.cos(33 * s + 2 * heading - t)
     y = t * edge * (1 + ripple) + vary(-0.18, 0.18) * s**2
     # Roll the blade across the local arc, including where a tip curls back
@@ -448,12 +493,12 @@ def berry_mesh(crown, axis, radius, tile, joint, root, tip, lod=0, seed=0, *, cl
     pigment, girth = tile, 1.0
     if tile == "ripe" and clustered:
         pigment, girth = _ripening(crown, radius, root)
-    skin = _skin(tile, lod, np.linalg.norm(axis) / radius, rng, pigment, girth, aisle)
+    skin = _skin(tile, lod, np.linalg.norm(axis) / radius, radius, rng, pigment, girth, aisle)
     layers = [skin]
     if not aisle or lod < 2:
-        layers.extend(_calyx(lod + int(aisle), rng))
+        layers.extend(_calyx(lod + int(aisle), rng, tile))
     elif lod == 2:
-        layers.extend(_calyx(2, rng, outer_only=True))
+        layers.extend(_calyx(2, rng, tile, outer_only=True))
     vertices = np.zeros((sum(len(layer[0]) for layer in layers), 14), dtype="<f4")
     indices, start = [], 0
     for points, normals, uv, faces in layers:

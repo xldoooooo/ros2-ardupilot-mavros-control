@@ -36,6 +36,20 @@ print([i.size // 3 for v, i in levels], len(meta['plants']), meta['leaf_area_m2'
 
 部件的 `organ_spans` 按器官记录每个细节级的顶点区间，含起点、不含终点。花和果从独立小梗开始，避开共用主梗。`basal` 只纳入两组基生三出叶中经过避让后整片距槽沿超过 24 mm、最高点低于 142 mm、平均高度低于 94 mm 的小叶。四档网格沿用同一选择，不能按共享关节来标老叶。测试检查完整三角形不跨区间，检查叶缘时要排除复用叶片纹理的花苞。
 
+## 单果轮廓与转色
+
+[fruit.py](fruit.py) 的 `_profile` 按果实种子、成熟阶段和输入半径选取果底。半径不超过 11 mm 时只生成单尖，11～18 mm 线性提高宽底概率。到 18 mm 时，青、白、转色、熟果的宽底概率分别为 0.8%、3.5%、23%、38%。宽底中 58% 为双钝尖，余下接近扁平。大熟果仍以单尖为主，近球和缩颈只占单尖各 2%。
+
+`_FORMS` 每行依次为果高与输入半径之比、径向比例和六个截面半径。截面从果蒂向果尖量，位置见 `_HEIGHTS`。每颗果实混合两组参数，插值截面积，再调整扁度、偏心、单侧发育、果尖弯曲与萼片张角。宽底沿一轴展开，垂直方向收薄，双尖再将中央抬起。两端高差、凹口深宽与展开角度分别变化。四档共用果蒂和果底中心，宽底远两档各补一圈采样，保留凹口两侧的低点。最远档省略萼片。
+
+果形参考[康奈尔草莓栽培指南图 1-3](https://www.hort.cornell.edu/fruit/berry-guides/strawberry.pdf#page=23)和[果形影像分析图 4](https://pmc.ncbi.nlm.nih.gov/articles/PMC8139333/#fig4)。[UC Davis 的 Seascape 转色实拍](https://ucanr.edu/sites/default/files/2014-04/188522.pdf#page=4)用于对照浅色果肩、局部泛红和成熟红果。[surface.py](surface.py) 的 `_berry` 在四个成熟阶段分别生成底色、籽窝高度和粗糙度。转色位置随周向起伏，籽窝与果皮一起映射。尺寸、混合权重和色值是展示参数，未按两厂品种占比标定，外部照片未写入贴图。
+
+单果复验运行下列命令。更新展示数据时，在新目录按 [UE 说明](README.md) 执行 `prepare-art.ps1 -Site sample`，再按[部件库说明](site_art.md)重导部件库。果皮使用 `hall` 和微距 `berries` 两套图集，已有包不会自动更新。
+
+```powershell
+& $py -B -m pytest -q -p no:cacheprovider tests/visual_simulation/test_ue_fruit.py tests/visual_simulation/test_ue_surface.py -k "fruit or achene or sepal"
+```
+
 ## 渲染和绑定
 
 导出中档双壳时，两面内部采样点到按弯曲权重插值得到的弦的偏差均须小于等于 0.75 mm 才可合并。保留轮廓、低垂卷边的肩部采样及花果附近的拓扑，任何反向面都会阻止该次合并。远两档使用相邻齿峰恢复叶宽，面数维持不变。
