@@ -388,7 +388,27 @@ def _maps(scene, groups, trace, changes, rounds, metrics, dest):
     return maps
 
 
-def _rounds(root, output, manifest, rig, specs, cameras, coverage, score_dir, warnings):
+def _coverage_geometry(score, manifest, identity):
+    """Match the scorer's frozen GLB keys without rereading or relocating either model."""
+    from ..ue.bridge import bind_geometry
+
+    bind_geometry(identity.copy(), score)
+    complete = "mesh_version" in identity and "mesh_version" in score
+    models = score.get("models_sha256", {})
+    if not isinstance(models, dict):
+        raise TypeError("models_sha256 格式错误")
+    hall = (manifest["scene"].get("world") or {}).get("asset")
+    for role in ("hall", "aircraft"):
+        key = str(Path(hall).with_name(f"{role}.glb")) if hall else None
+        expected = manifest.get("assets", {}).get(key)
+        if role not in models or not expected:
+            complete = False
+        elif models[role] != expected:
+            raise ValueError(f"{role}.glb 摘要不符")
+    return complete
+
+
+def _rounds(root, output, manifest, identity, rig, specs, cameras, coverage, score_dir, warnings):
     """Join the planned inventory and archived camera products within each command."""
     legacy = not rig
     scene = manifest["scene"]
@@ -430,6 +450,13 @@ def _rounds(root, output, manifest, rig, specs, cameras, coverage, score_dir, wa
         if any(k in score and score[k] != v for k, v in identities.items()):
             warnings.append(f"第 {i} 轮覆盖结果与记录的身份不符，停止采用")
             score = {}
+        elif score:
+            try:
+                if not _coverage_geometry(score, manifest, identity):
+                    warnings.append(f"第 {i} 轮覆盖结果或记录缺少网格版本或模型摘要，无法完整核对")
+            except (TypeError, ValueError) as exc:
+                warnings.append(f"第 {i} 轮覆盖结果与记录的几何身份不符，停止采用 · {exc}")
+                score = {}
         measured = coverage_rows(plan, score)
         points = list(_checkpoints(scene, events, stamps, measured.pop("checkpoints"), required))
         if len(events) != len(points) or summary.get("photos") != len(points):
@@ -547,7 +574,7 @@ def _record(root, source, output, number, profile, verify, originals):
     dest.mkdir()
     coverage = _coverage(root, dest, plan, warnings)
     score_dir = dest if (dest / "coverage.json").is_file() else root
-    rounds, groups = _rounds(root, output, manifest, rig, specs, cameras, coverage, score_dir, warnings)
+    rounds, groups = _rounds(root, output, manifest, identity, rig, specs, cameras, coverage, score_dir, warnings)
     if legacy:
         groups = group_exposures(cameras, True)
     for index, (t, ns, group) in enumerate(groups):

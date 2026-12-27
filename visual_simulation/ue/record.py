@@ -511,7 +511,7 @@ def main():
     args = parser.parse_args()
     try:
         args.record = record_path(args.record)
-        with shared_record(args.record) if args.original_report else nullcontext():
+        with shared_record(args.record, metrics=False) if args.original_report else nullcontext():
             originals = source_proof(args.record, args)
             report = export(args.record, args.output, max_bin_bytes=args.max_bin_bytes, originals=originals)
     except (OSError, TypeError, KeyError, RuntimeError, ValueError) as exc:

@@ -552,7 +552,10 @@ class Recording:
                 raise ValueError(f"不支持的记录版本 {self.manifest.get('schema')}")
             self._manifest_mtime = mtime
         compact = self._metrics_only and self.manifest["mode"] == "sitl"
-        streams = _METRIC_STREAMS | review_inputs.STREAMS if _review else _METRIC_STREAMS
+        collect_metrics = _review is None or _review.include_metrics
+        streams = _METRIC_STREAMS if collect_metrics else set()
+        if _review is not None:
+            streams = streams | review_inputs.STREAMS
         decode = _decoder(streams) if compact else json.loads
         timeline = self.path / "timeline.jsonl"
         digest = hashlib.sha256() if _review is not None else None
@@ -571,7 +574,7 @@ class Recording:
                     continue
                 if _review is not None:
                     _review.collect(row)
-                    if row["stream"] not in _METRIC_STREAMS:
+                    if not collect_metrics or row["stream"] not in _METRIC_STREAMS:
                         continue
                 name = row.pop("stream")
                 stream = self.streams[name]
@@ -583,7 +586,7 @@ class Recording:
                     stream.append(row)
         if _review is not None:
             _review.digests[timeline] = digest.hexdigest()
-        if self.manifest["mode"] == "sitl":
+        if collect_metrics and self.manifest["mode"] == "sitl":
             from .journal import read_fusion, read_journals
 
             for event in read_journals(self.path / "service", self.manifest["started_ns"], self._journals):

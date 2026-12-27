@@ -84,3 +84,73 @@ def test_ongoing_or_truncated_record_cannot_seed_a_review(tmp_path):
     (tmp_path / "timeline.jsonl").write_bytes(b'{"stream":"events"')
     with shared_record(tmp_path) as data, pytest.raises(ValueError, match="尾行不完整"):
         data.recording()
+
+
+def test_media_join_without_flight_metrics_skips_journals_and_unrelated_streams(tmp_path, monkeypatch):
+    _marker(tmp_path)
+    (tmp_path / "timeline.jsonl").write_bytes(
+        b'{"stream":"raw","t":1}\n{"stream":"drive","t":3}\n{"stream":"events","t":4}\n'
+    )
+    monkeypatch.setattr("visual_simulation.journal.read_journals", lambda *_: pytest.fail("journal read"))
+    with shared_record(tmp_path, metrics=False) as data:
+        assert [r["t"] for r in review_streams(tmp_path, ("events", "drive"))] == [3, 4]
+        assert not data.metrics.streams
+        with pytest.raises(ValueError, match="飞行指标"):
+            data.recording()
+
+
+def test_pinned_original_review_and_replay_share_one_digest_and_decode(tmp_path, monkeypatch):
+    import cv2
+    import numpy as np
+
+    from visual_simulation.inspection_media.originals import verify_original
+    from visual_simulation.inspection_review import evidence
+
+    _marker(tmp_path)
+    path = tmp_path / "sample.jpeg"
+    assert cv2.imwrite(str(path), np.zeros((12, 18), np.uint8))
+    digest = sha256(path)
+    row = {"sha256": digest, "path": path.name, "jpeg_bytes": path.stat().st_size}
+    spec = {"width": 18, "height": 12}
+    cap = evidence.Exposure(0, 0, 1, 1, path.name, None, None, None, None, digest=digest)
+    reads = []
+    digests = []
+    read = cv2.imread
+    compute = hashlib.file_digest
+
+    def track_decode(*args):
+        reads.append(args[0])
+        return read(*args)
+
+    def track_digest(*args):
+        digests.append(args[1])
+        return compute(*args)
+
+    monkeypatch.setattr(cv2, "imread", track_decode)
+    monkeypatch.setattr(hashlib, "file_digest", track_digest)
+    with shared_record(tmp_path):
+        verify_original(tmp_path, row)
+        assert list(evidence.checked_frames([("down", cap, path, spec)], True)) == [("down", cap)]
+        assert not cap.error and not evidence._jpeg_error(path, digest, 18, 12)
+        verify_original(tmp_path, row)
+        assert len(reads) == 1 and len(digests) == (4 if os.name == "nt" else 1)
+        with pytest.raises(ValueError, match="摘要"):
+            verify_original(tmp_path, dict(row, sha256="0" * 64))
+        assert evidence._jpeg_error(path, digest, 12, 18) == "原片解码或尺寸异常"
+    # An independent check still reads the actual bytes.
+    path.write_bytes(bytes(path.stat().st_size))
+    with pytest.raises(ValueError, match="摘要"):
+        verify_original(tmp_path, row)
+
+
+def test_equal_content_in_an_unrelated_descriptor_is_not_an_identity(tmp_path):
+    from visual_simulation.review_inputs import shared_digest
+
+    _marker(tmp_path)
+    path, other = tmp_path / "a.jpeg", tmp_path / "b.jpeg"
+    path.write_bytes(b"same")
+    other.write_bytes(path.read_bytes())
+    with shared_record(tmp_path), other.open("rb") as stream:
+        sha256(path)
+        with pytest.raises(ValueError, match="身份"):
+            shared_digest(path, stream)

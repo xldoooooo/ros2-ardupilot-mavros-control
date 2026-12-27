@@ -5,6 +5,7 @@ from array import array
 from bisect import bisect_left
 from collections import Counter, defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from dataclasses import dataclass
 from itertools import pairwise
 from math import isfinite
@@ -19,7 +20,7 @@ from ..metrics import MAX_ALIGNMENT_S
 from ..recording import sha256
 from ..replay import exposure_time_matches
 from ..report import _lines, _link, _sparse
-from ..review_inputs import indexed, review_streams
+from ..review_inputs import indexed, review_streams, shared_input
 
 
 def rows_of(path, issues, keys=()):
@@ -142,9 +143,15 @@ def _jpeg_error(path, digest, width, height):
 
     if not digest or sha256(path) != digest:
         return "原片摘要缺失或不符"
+    data = shared_input(path)
+    if data and data.jpeg_shapes.get(digest) == (width, height):
+        return None
     decoded = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
     if decoded is None or decoded.shape[:2] != (height, width):
         return "原片解码或尺寸异常"
+    if data:
+        data.guard(path.absolute())
+        data.jpeg_shapes[digest] = (width, height)
     return None
 
 
@@ -195,7 +202,7 @@ def checked_frames(records, verify):
                 raise
             job = None
             if path is not None:
-                job = pool.submit(_jpeg_error, path, cap.digest, spec["width"], spec["height"])
+                job = pool.submit(copy_context().run, _jpeg_error, path, cap.digest, spec["width"], spec["height"])
             pending.append((key, cap, job))
             if len(pending) >= 2 * workers:
                 yield take()

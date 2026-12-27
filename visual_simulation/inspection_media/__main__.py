@@ -375,7 +375,7 @@ def main():
     results = []
     for path in args.records:
         path = record_path(path)
-        with shared_record(path) if args.original_report else nullcontext():
+        with shared_record(path, metrics=False) if args.original_report else nullcontext():
             originals = source_proof(path, args)
             results.append(verify(path, args.expected, require_search=args.require_search, originals=originals))
     ids = [identity for row in results for identity in row["command_ids"]]

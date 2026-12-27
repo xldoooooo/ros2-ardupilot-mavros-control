@@ -19,7 +19,7 @@ def _combined(record, args):
     # Keep the same directory depth so links to source media survive the rename.
     with TemporaryDirectory(dir=output.parent) as staging:
         folder = Path(staging)
-        with shared_record(record):
+        with shared_record(record, metrics=False):
             proof = source_proof(record, args)
             if args.verify_media:
                 from ..inspection_media.__main__ import verify

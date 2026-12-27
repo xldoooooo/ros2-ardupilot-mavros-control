@@ -284,6 +284,8 @@ def _photos(root, m):
 
 def verify(record, report, sha256):
     """Reconcile a trusted report, every local original and every exposure before issuing evidence."""
+    from ..review_inputs import current
+
     root = Path(record).absolute()
     _require(root.resolve() == root, "不允许使用记录别名")
     m, job, photos = _request(root)
@@ -388,6 +390,9 @@ def verify(record, report, sha256):
     _require(request(root) == job, "核验期间记录或归档清单发生变化")
     evidence = object.__new__(raw.VerifiedOriginals)
     evidence._bind(root, catalog, sizes, verified_local)
+    if shared := current(root):
+        for name, proof in verified_local.items():
+            shared.remember_jpeg(root / name, proof)
     return evidence, {
         "ok": ok,
         "archived": archived,

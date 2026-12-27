@@ -469,9 +469,10 @@ def check_record(record, originals):
 
 
 def _local_id(stream, row):
-    info = os.fstat(stream.fileno())
-    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns,
-            row["camera_id"], row["seq"], row["sha256"], row["jpeg_bytes"], row["width"], row["height"])
+    from ..review_inputs import file_identity
+
+    image = row["camera_id"], row["seq"], row["jpeg_bytes"]
+    return file_identity(os.fstat(stream.fileno())), image, row["sha256"], (row["width"], row["height"])
 
 
 def verify_original(record, row, originals=None):
@@ -494,8 +495,11 @@ def verify_original(record, row, originals=None):
         check_record(record, originals)
         return originals.require(record, name, row["camera_id"], row["seq"], digest, size)
     with stream:
-        _require(os.fstat(stream.fileno()).st_size == size
-                 and hashlib.file_digest(stream, "sha256").hexdigest() == digest, f"原片长度或摘要不符 {name}")
+        from ..review_inputs import shared_digest
+
+        _require(os.fstat(stream.fileno()).st_size == size, f"原片长度或摘要不符 {name}")
+        actual = shared_digest(record / path, stream) or hashlib.file_digest(stream, "sha256").hexdigest()
+        _require(actual == digest, f"原片长度或摘要不符 {name}")
     return None
 
 

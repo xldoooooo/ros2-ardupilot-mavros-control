@@ -594,6 +594,32 @@ def test_unreadable_plan_progress_remains_visible_and_ungraded(demo):
     assert any("摘要不符" in item for item in report["warnings"])
 
 
+@pytest.mark.parametrize("fault", [None, "legacy", "mesh_version", "hall", "aircraft", "malformed"])
+def test_coverage_checks_frozen_geometry_without_loading_models(demo, fault):
+    manifest = json.loads((demo / "manifest.json").read_text())
+    manifest["scene"]["world"]["asset"] = "/archive/hall.glb"
+    models = {"hall": "12" * 32, "aircraft": "34" * 32}
+    manifest.update(mesh_version=3, assets={f"/archive/{k}.glb": v for k, v in models.items()})
+    write_json(demo / "manifest.json", manifest)
+    score = json.loads((demo / "coverage.json").read_text())
+    if fault != "legacy":
+        score.update(mesh_version=2 if fault == "mesh_version" else 3, models_sha256=models)
+    if fault in models:
+        score["models_sha256"] = {fault: "56" * 32}  # Missing fields cannot excuse a conflicting one.
+    if fault == "malformed":
+        score["models_sha256"] = []
+    write_json(demo / "coverage.json", score)
+    report = generate(demo)
+    sortie = report["rounds"][0]
+    assert sortie["gates"]["business"] is True
+    if fault in (None, "legacy"):
+        assert sortie["gates"]["coverage"] is True
+        assert any("无法完整核对" in item for item in report["warnings"]) == (fault == "legacy")
+    else:
+        assert sortie["gates"]["coverage"] is None and sortie["points"][0]["valid"] is None
+        assert any("几何身份不符" in item for item in report["warnings"])
+
+
 def test_batch_keeps_missing_attempt_beside_valid_record(demo):
     root = demo.parent
     write_json(root / "batch.json", [{"name": "missing", "outcome": "failed"}, {"name": demo.name}])

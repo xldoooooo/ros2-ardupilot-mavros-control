@@ -641,8 +641,10 @@ def test_receiver_binds_local_checkpoint_list_and_shares_only_immutable_inputs(d
     job = volume_report.request(record)
     peer = volume_report.inspect(job, first.parent)
     pin = _pin(first.parent / "report.json", peer)
-    with shared_record(record):
+    with shared_record(record) as inputs:
         proof, counts = volume_report.verify(record, *pin)
+        assert inputs.jpeg_shapes[row["sha256"]] == (row["width"], row["height"])
+        assert inputs.digests[record / row["path"]] == row["sha256"]
         assert counts["local_photos"] == {"down": 1} and proof.has_local(record, row)
         log = record / "exposures.jsonl"
         assert indexed(log) is indexed(log) and indexed(log)[-2][1] == row

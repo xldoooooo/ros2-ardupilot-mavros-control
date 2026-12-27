@@ -28,11 +28,15 @@ STREAMS = {
 }
 
 
+def file_identity(info):
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
 def _stamp(path):
     info = path.stat()
     if not info.st_ino or path.resolve() != path or not path.is_file():
         raise ValueError(f"共享核验只读本地普通文件 {path}")
-    return info.st_dev, info.st_ino, info.st_size, info.st_ctime_ns, info.st_mtime_ns
+    return file_identity(info)
 
 
 def record_path(path):
@@ -65,7 +69,7 @@ def review_streams(path, names):
     selected = {names} if isinstance(names, str) else set(names)
     data = current(path.parent)
     if data and path.name == "timeline.jsonl" and selected <= STREAMS:
-        data.recording()
+        data.timeline()
         for row in data.ordered:
             if row["stream"] in selected:
                 yield row
@@ -73,13 +77,18 @@ def review_streams(path, names):
         yield from iter_streams(path, selected)
 
 
-def shared_digest(path):
-    """Reuse the content digest only while the same immutable input is open for review."""
+def shared_input(path):
+    """Find the owner of one immutable file, including media in nested subdirectories."""
     data = _CURRENT.get()
-    if data is not None:
-        path = Path(path).absolute()
-        if path.is_relative_to(data.root):
-            return data.checked(path)
+    if data is not None and Path(path).absolute().is_relative_to(data.root):
+        return data
+    return None
+
+
+def shared_digest(path, stream=None):
+    """Reuse a checked digest only for the exact file opened by this reader."""
+    if data := shared_input(path):
+        return data.checked(Path(path).absolute(), stream)
     return None
 
 
@@ -96,11 +105,13 @@ def shared_video(path):
 
 
 class _Inputs:
-    def __init__(self, root):
+    def __init__(self, root, metrics):
         self.root = root
+        self.include_metrics = metrics
         self.files = {}
         self.indexes = {}
         self.digests = {}
+        self.jpeg_shapes = {}
         self.ordered = []
         self.metrics = None
         self.catalog = None
@@ -116,17 +127,33 @@ class _Inputs:
         for path in self.files:
             self.guard(path)
 
-    def checked(self, path):
+    def checked(self, path, stream=None):
         self.guard(path)
+        if stream is not None and file_identity(os.fstat(stream.fileno())) != self.files[path]:
+            raise ValueError(f"核验期间打开的文件身份不符 {path.name}")
         if path == self.root / "timeline.jsonl":
-            self.recording()
-        if path in self.digests:
+            self.timeline()
+        # Windows st_ctime is the creation time. Rehash originals on that platform.
+        photo = path.suffix.lower() in (".jpeg", ".jpg")
+        if path in self.digests and not (photo and os.name == "nt"):
             return self.digests[path]
-        with path.open("rb") as source:
-            digest = hashlib.file_digest(source, "sha256").hexdigest()
+        if stream is not None:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        else:
+            with path.open("rb") as source:
+                digest = hashlib.file_digest(source, "sha256").hexdigest()
         self.guard(path)
         self.digests[path] = digest
         return digest
+
+    def remember_jpeg(self, path, proof):
+        """Import a full, successful local decode from volume reconciliation."""
+        self.guard(path)
+        stamp, _, digest, dimensions = proof
+        if self.files[path] != stamp:
+            raise ValueError(f"核验期间原片已改变 {path.name}")
+        self.digests[path] = digest
+        self.jpeg_shapes[digest] = dimensions
 
     def collect(self, row):
         """Retain the clock and pose fields used in the four offline joins."""
@@ -147,7 +174,7 @@ class _Inputs:
             row = row.copy()
         self.ordered.append(row)
 
-    def recording(self):
+    def timeline(self):
         from .recording import Recording
 
         path = self.root / "timeline.jsonl"
@@ -156,6 +183,12 @@ class _Inputs:
             self.ordered.clear()
             self.metrics = Recording(self.root, metrics_only=True, _review=self)
             self.guard(path)
+
+    def recording(self):
+        """Only a batch with flight metrics may supply the audit reader."""
+        if not self.include_metrics:
+            raise ValueError("当前联合核验未请求飞行指标")
+        self.timeline()
         return self.metrics
 
     def rows(self, path):
@@ -203,10 +236,10 @@ def rows(path):
 
 
 @contextmanager
-def shared_record(record):
+def shared_record(record, *, metrics=True):
     """Share exact inputs for a batch and reject changes before releasing its results."""
     root = record_path(record).absolute()
-    data = _Inputs(root)
+    data = _Inputs(root, metrics)
     marker = root / "manifest.json"
     data.guard(marker)
     raw = marker.read_bytes()
