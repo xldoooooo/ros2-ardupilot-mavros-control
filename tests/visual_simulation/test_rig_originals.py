@@ -609,26 +609,61 @@ def test_receiver_checks_jpeg_even_with_rebound_digests(delivery, package, fault
         volume_report.inspect(volume_report.request(record), first.parent)
 
 
-def test_receiver_resumes_only_unchanged_volumes(delivery):
-    record, first, *_ = delivery
+def test_receiver_resumes_only_unchanged_volumes(delivery, package, monkeypatch):
+    record, first, _, local = delivery
+    _, _, catalog, members, pack = package
+    # Seal the remaining local JPEG so the same transfer can stop twice before completion.
+    log = (record / "exposures.jsonl").read_bytes()
+    row = json.loads(log.splitlines()[-2])
+    index = _encode({"version": 1, "files": [row]})
+    binding = {
+        "index_sha256": _sha(index),
+        "exposures_prefix_bytes": len(log),
+        "exposures_prefix_sha256": _sha(log),
+    }
+    third = first.with_name("b-images-test-003.tar")
+    bounds = {row["camera_id"]: row["seq"]}
+    part = dict(name=third.name, index=third.with_suffix(".json").name,
+                count=1, first=bounds, last=bounds, **binding)
+    catalog["archives"].append(part)
+    (record / part["index"]).write_bytes(index)
+    note = _encode(json.loads(members[0][1]) | binding)
+    entries = [("handoff.json", note), (part["index"], index), (row["path"], local.read_bytes())]
+    pack(target=third, descriptor=part, entries=entries)
     job = volume_report.request(record)
     saved = []
 
     def interrupt(state):
-        saved.append(_pin(first.parent / "partial.json", state))
+        saved.append(state)
         raise InterruptedError
 
     with pytest.raises(InterruptedError):
         volume_report.inspect(job, first.parent, progress=interrupt)
-    (previous,) = saved
+    (original,) = saved[-1]["archives"]
+    previous = _pin(first.parent / "partial.json", saved[-1])
+    with pytest.raises(InterruptedError):
+        volume_report.inspect(job, first.parent, previous=previous, progress=interrupt)
+    assert len(saved[-1]["archives"]) == 2 and original in saved[-1]["archives"]
+    previous = _pin(first.parent / "next.json", saved[-1])
+    read, opened = originals._read, []
+
+    def track(path):
+        if path.suffix == ".tar":
+            opened.append(path.name)
+        return read(path)
+
+    monkeypatch.setattr(originals, "_read", track)
     resumed = volume_report.inspect(job, first.parent, previous=previous)
-    assert resumed["measurements"]["reused"] == 1
+    assert len(opened) == len(set(opened)) == 3
+    assert opened[0] not in {row["name"] for row in saved[-1]["archives"]}
+    assert resumed["measurements"]["reused"] == 2
     volume_report.verify(record, *_pin(first.parent / "report.json", resumed))
-    (part,) = json.loads(previous[0].read_bytes())["archives"]
-    checked = first.parent / part["name"]
+    checked = first.parent / original["name"]
     checked.write_bytes(checked.read_bytes()[:-1] + b"X")
+    progress = []
     with pytest.raises(ValueError, match="续验"):
-        volume_report.inspect(job, first.parent, previous=previous)
+        volume_report.inspect(job, first.parent, previous=previous, progress=progress.append)
+    assert not progress  # All rows are known, but an old volume failed its boundary hash.
 
 
 def test_receiver_binds_local_checkpoint_list_and_shares_only_immutable_inputs(delivery):
@@ -740,6 +775,31 @@ def test_receiver_photo_receipts_by_terminal(terminal, scenario, rejected, sent,
     else:
         with pytest.raises(ValueError, match="抓拍数量"):
             volume_report._check_photo_counts(summary, ["3", "7"], observed, 1)
+
+
+def test_receiver_keeps_last_announced_checkpoint_on_broken_pipe(tmp_path, monkeypatch):
+    args = SimpleNamespace(folder=tmp_path, jobs=1, resume=None, output=tmp_path / "result.json")
+    job = {"archives": ["a", "b", "c"]}
+    sent = []
+
+    def inspect(job, folder, *, progress, **kwargs):
+        progress({"archives": job["archives"][:1]})
+        progress({"archives": job["archives"][:2]})
+
+    def announce(*parts, flush):
+        if len(parts) == 3:
+            if sent:
+                raise BrokenPipeError
+            sent.append(parts)
+
+    monkeypatch.setattr(volume_report, "inspect", inspect)
+    monkeypatch.setattr(volume_report, "print", announce, raising=False)
+    with pytest.raises(BrokenPipeError):
+        volume_report._inspect_to_file(job, args)
+    ((digest, name, count),) = sent
+    (checkpoint,) = tmp_path.glob(f"result-*/{name}")
+    assert count == 1 and _sha(checkpoint.read_bytes()) == digest
+    assert not args.output.exists()
 
 
 def test_receiver_cli_issues_an_independently_pinned_report(delivery, monkeypatch):

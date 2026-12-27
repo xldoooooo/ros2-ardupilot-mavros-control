@@ -231,13 +231,18 @@ def inspect(job, folder, *, jobs=1, previous=None, progress=None):
             raise ValueError(f"{key} · {exc}") from exc
 
     start, cpu = time.monotonic(), time.process_time()
-    results = [None] * len(parts)
+    # Retain trusted rows across repeated interruptions. Check new deliveries first.
+    results = [checked.get(part["name"]) for part in parts]
+    order = sorted(range(len(parts)), key=lambda i: results[i] is not None)
     with ThreadPoolExecutor(max_workers=min(jobs, len(parts))) as pool:
-        futures = {pool.submit(one, part): i for i, part in enumerate(parts)}
+        futures = {pool.submit(one, parts[i]): i for i in order}
         try:
-            for future in as_completed(futures):
-                results[futures[future]] = future.result()
-                if progress:
+            for done, future in enumerate(as_completed(futures), 1):
+                index = futures[future]
+                fresh = results[index] is None
+                results[index] = future.result()
+                # A complete transcript must wait for every reused volume's SHA check.
+                if progress and (done == len(parts) or (fresh and None in results)):
                     progress(dict(**header, archives=[item for item in results if item]))
         except BaseException:
             for future in futures:
@@ -441,20 +446,26 @@ def _save(path, data):
 def _inspect_to_file(job, args):
     """Keep the last complete checkpoint if a volume is damaged or the process stops."""
     folder = Path(mkdtemp(dir=args.output.parent, prefix=args.output.stem + "-"))
-    partial = folder / "partial.json"
+    slots = (folder / "partial.json", folder / "partial-2.json")
+    slot = 0
     print(f"断点目录 {folder}", flush=True)
 
     def progress(state):
+        nonlocal slot
         if len(state["archives"]) < len(job["archives"]):
+            # Preserve the last announced file if the next digest cannot be delivered.
+            partial = slots[slot]
             payload = _encode(state) + b"\n"
             temp = folder / "pending"
             temp.write_bytes(payload)
             temp.replace(partial)
             print(hashlib.sha256(payload).hexdigest(), partial.name, len(state["archives"]), flush=True)
+            slot = 1 - slot
 
     report = inspect(job, args.folder, jobs=args.jobs, previous=args.resume, progress=progress)
     _save(args.output, report)
-    partial.unlink(missing_ok=True)
+    for partial in slots:
+        partial.unlink(missing_ok=True)
     folder.rmdir()
 
 
