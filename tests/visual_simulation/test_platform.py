@@ -46,8 +46,10 @@ def test_preflight_matches_batch_without_opening_a_worker(tmp_path, monkeypatch,
     assert not output.exists()
 
 
-def test_one_changed_mount_drives_the_plan_and_the_frozen_reload(tmp_path):
+def test_one_changed_mount_drives_the_plan_and_the_frozen_reload(tmp_path, monkeypatch):
     """The portable layout has no baked-in default lens or patched route."""
+    from visual_simulation import inspection_plan
+
     source = LAYOUTS / "pair-closed.json"
     original = load_scene(source)
     rig = editable_rig("04")
@@ -62,6 +64,12 @@ def test_one_changed_mount_drives_the_plan_and_the_frozen_reload(tmp_path):
     row = next(c for c in changed["waypoints"] if c["kind"] == "calibration")
     prior = next(c for c in original["waypoints"] if c["kind"] == "calibration")
     assert row["x"] == pytest.approx(prior["x"] - .003)
+    assembly, plan = tmp_path / "rig.json", tmp_path / "plan.json"
+    write_json(assembly, opts["camera_rig"])
+    monkeypatch.setattr(sys, "argv", ["inspection_plan", str(source), "--camera-rig", str(assembly),
+                                     "--output", str(plan)])
+    inspection_plan.main()
+    assert json.loads(plan.read_text()) == changed["inspection_plan"]
     path = tmp_path / "layout.json"
     save_scene(changed, path)
     assert prepare("sitl", path, "refresh", opts, 42) == spec

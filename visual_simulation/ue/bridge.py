@@ -7,6 +7,7 @@ import json
 import math
 import socket
 import struct
+import sys
 import time
 import warnings
 from itertools import chain
@@ -64,6 +65,40 @@ def bind_geometry(known, source):
                 or (key == "hall_hash" and (not isinstance(value, str) or not value))
                 or known.setdefault(key, value) != value):
             raise ValueError(f"原生几何版本不一致或无效 {key}，请核对回放与场地数据")
+
+
+def valid_replay_source(summary):
+    """Legacy rows may omit these fields. Supplied camera IDs always identify unique lanes."""
+    legacy = "run_id" not in summary
+    if summary.get("source", "replay" if legacy else None) != "replay":
+        return False
+    if legacy and "camera_ids" not in summary:
+        return True
+    ids = summary.get("camera_ids")
+    return (isinstance(ids, list) and bool(ids)
+            and all(isinstance(name, str) and name for name in ids) and len(ids) == len(set(ids)))
+
+
+def advance_replay_clock(row, clock, *, legacy=False):
+    """Check one source clock across volume boundaries, retaining older optional timestamps."""
+    for key in ("t", "source_s", "source_ns", "source_frame"):
+        if legacy and key != "t" and key not in row:
+            continue
+        value = row.get(key)
+        if key in ("t", "source_s"):
+            valid = type(value) in (int, float) and abs(value) <= sys.float_info.max
+        else:
+            valid = type(value) is int and value >= 0
+        if not valid or (key in clock and value <= clock[key]):
+            return False
+        clock[key] = value
+    if "source_s" in row and "source_ns" in row:
+        stamp = row["source_s"] * 1e9
+        if not math.isfinite(stamp):
+            return False
+        origin = round(stamp) - row["source_ns"]
+        return clock.setdefault("origin_source_ns", origin) == origin
+    return True
 
 
 def observer_identity(world, asset, recorded=None):
@@ -132,7 +167,7 @@ def state_parts(frame, row, motion):
     table = motion.pack()
     active = motion.active_indices if hasattr(motion, "active_indices") else np.flatnonzero(table.any(axis=1))
     changes = np.empty(len(active), dtype=ORGAN)
-    changes["id"], changes["delta"] = active, table[active]
+    changes["id"], changes["delta"] = active, table.take(active, axis=0)
     header = dict(frame=frame, t=row["t"], pose=row["pose"], count=len(active), **motion.diagnostics())
     if row.get("outputs") is not None:
         header["outputs"] = row["outputs"]

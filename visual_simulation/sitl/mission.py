@@ -6,21 +6,23 @@ import itertools
 import json
 import math
 import os
-import select
 import sys
 import threading
 import time
 import traceback
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 
 from ..recording import Recorder, write_json
-from .isolation import DOMAIN, check_namespace, verify_sockets, workspace
+from .isolation import (
+    DOMAIN,
+    StopRequested,
+    check_namespace,
+    check_stop,
+    verify_sockets,
+    workspace,
+)
 from .parameters import write_configs
 from .stack import Stack, Telemetry
-
-
-class StopRequested(Exception):
-    """The parent requested shutdown or its input pipe disappeared."""
 
 
 class Mission:
@@ -47,8 +49,8 @@ class Mission:
         """Collect evidence continuously while the original control chain progresses."""
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            if not self.cleaning and select.select([sys.stdin], [], [], 0)[0]:
-                raise StopRequested
+            if not self.cleaning:
+                check_stop()
             self.stack.check()
             # A failed camera aborts the task, but cannot suppress the cleanup
             # landing or observation of the onboard LAND response.
@@ -588,12 +590,13 @@ def run(spec):
         try:
             yield
         except Exception as exc:  # noqa: BLE001 - preserve the primary cause and continue cleanup.
-            traceback.print_exc()
+            with suppress(BrokenPipeError):
+                traceback.print_exc()
             status, error = "failed", error or str(exc)
             rec.event("cleanup", str(exc))
 
-    print(f"本机隔离 SITL · {rec.path}", flush=True)
     try:
+        print(f"本机隔离 SITL · {rec.path}", flush=True)
         _check_layout(rec)
         write_configs(rec)
         if station_fd is not None:
@@ -631,10 +634,13 @@ def run(spec):
         with cleanup_step():
             log.parent.mkdir(exist_ok=True)
             log.write_text(traceback.format_exc(), encoding="utf-8")
-        print(f"实验中止 · {error}  详情见 {rec.path / 'logs' / log.name}", file=sys.stderr)
+        with suppress(BrokenPipeError):
+            print(f"实验中止 · {error}  详情见 {rec.path / 'logs' / log.name}", file=sys.stderr)
     finally:
         if mission:
-            print("正在收尾 · 等待落地停桨、采集结算与日志归档", flush=True)
+            # The workbench may have closed both output pipes before the worker settles.
+            with suppress(BrokenPipeError):
+                print("正在收尾 · 等待落地停桨、采集结算与日志归档", flush=True)
             landed = False
             with cleanup_step():
                 landed = mission.close()

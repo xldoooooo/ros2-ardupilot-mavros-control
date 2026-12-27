@@ -1,6 +1,6 @@
 # 双厂巡检实测与边界
 
-这组结果只用于隔离软件仿真。相同路线在不同后端、不同灯光或不同布局修订下分别计数。复测入口见[双厂全场巡检](multihall.md)、[摄像头装配](cameras/README.md)和[逐帧核验](inspection_review/README.md)。
+这组结果只用于隔离软件仿真。相同路线在不同后端、不同灯光或不同布局修订下分别计数。复测入口见[双厂全场巡检](multihall.md)、[摄像头装配](cameras/README.md)和[逐帧核验](inspection_review/README.md)。后续对照单列在[平台整合复测](platform-results.md)。
 
 ## 怎样读结果
 

@@ -28,7 +28,13 @@ from visual_simulation.scene import load_scene
 from visual_simulation.sitl.feed import Feed
 from visual_simulation.sitl.odometry import MAX_PENDING, MEASUREMENT, RECEIPT, Publisher
 from visual_simulation.sitl.rig_feed import RigFeed, _AnnotationWorker
-from visual_simulation.sitl.rig_outputs import CameraTopics, MjpegStream, PreviewReaders
+from visual_simulation.sitl.rig_outputs import (
+    PREVIEW_SLOTS,
+    CameraTopics,
+    MjpegStream,
+    PreviewReaders,
+    preview_jpeg,
+)
 from visual_simulation.sitl.tap import HEADER, PACKET_SIZE, burst_reader
 
 
@@ -152,7 +158,7 @@ class _Media:
         self.expected.append((row["camera_id"], row["seq"]))
 
     def offer(self, row, jpeg):
-        if row.get("retention") != "events":
+        if row.get("retention") not in ("events", "checkpoints"):
             assert jpeg == (self.root / row["path"]).read_bytes()
         assert hashlib.sha256(jpeg).hexdigest() == row["sha256"]
         self.received.append((row["camera_id"], row["seq"]))
@@ -315,6 +321,43 @@ def test_repeat_mode_hands_side_jpegs_to_media_without_saving_twice(monkeypatch,
             assert not path.exists() and path.name == "0000001.jpeg"
         else:
             assert path.exists() and "saved_ns" in row
+
+
+def test_transient_preview_only_reads_subscribed_receipts_and_never_consumes_media(monkeypatch, tmp_path):
+    root = tmp_path / ("long-record-" * 10)
+    cfg = _config(_rig(), rig_retention="checkpoints")
+    with _feed(monkeypatch, root, cfg, _Egl()) as (feed, media, _):
+        previews = feed.rig.previews
+        endpoint = feed.rec.manifest["rig_pipeline"]["preview_socket"]
+        for name in ("down", "gimbal_left"):
+            (root / f".preview-{name}").touch()
+        for _ in range(100):
+            if previews.active == {"down", "gimbal_left"}:
+                break
+            threading.Event().wait(.01)
+        assert previews.active == {"down", "gimbal_left"}
+        for i in range(PREVIEW_SLOTS + 1):
+            _sample(feed, 2*i)
+        feed.rig.drain_media()
+        assert not feed.error and len(media.received) == len(media.expected) == 3 * (PREVIEW_SLOTS + 1)
+        rows = list(map(json.loads, (root / "exposures.jsonl").read_text().splitlines()))
+        assert not any((root / row["path"]).exists() for row in rows)
+        for row in rows:
+            jpeg = preview_jpeg(root, endpoint, row)
+            if row["seq"] and row["camera_id"] in previews.active:
+                assert hashlib.sha256(jpeg).hexdigest() == row["sha256"]
+            else:
+                assert not jpeg
+        last = Recording(root).streams["frames"][-1]
+        assert preview_jpeg(root, endpoint, last)
+        assert not preview_jpeg(root, endpoint, dict(last, session_id="other"))
+        assert not preview_jpeg(root, endpoint, dict(last, camera_id="gimbal_left"))
+        with pytest.raises(ValueError, match="不属于"):
+            preview_jpeg(root, [0, 0], last)
+        with pytest.raises(ValueError, match="长度"):
+            preview_jpeg(root, endpoint, dict(last, jpeg_bytes=last["jpeg_bytes"]+1))
+    assert not previews.socket_path.exists() and not previews.worker.is_alive()
+    assert "preview_socket" not in Recording(root).manifest["rig_pipeline"]
 
 
 def test_preview_only_camera_responds_to_live_local_request(monkeypatch, tmp_path):

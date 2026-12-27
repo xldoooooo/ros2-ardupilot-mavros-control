@@ -49,6 +49,20 @@ class _Plant:
                 "plant_source_s": self.source, "max_bend_m": self.updates}
 
 
+def test_ue_submission_accounts_for_catchup_and_off_tick_without_extra_drives(tmp_path):
+    """Measure the actual drive prefix once for a group, excluding diagnostics from the wire."""
+    backend = multicam.Backend({}, "04-ue", "all", tmp_path, "session")
+    backend.site, backend.layout, backend.motion = "fuyang", "layout", _Plant()
+    backend.mux = SimpleNamespace(cameras={}, submit=lambda *args: args)
+    samples = [{"source_s": i / 60} for i in range(4)]
+    for frame, drive in enumerate((samples, [])):
+        header, payload, timing = backend.submit(frame, [0.] * 6, 0.05, iter(drive), [], None)
+        assert timing["drive_count"] == len(drive)
+        assert all(timing[k] >= 0 and k not in header for k in ("physics_cpu_ms", "ue_pack_cpu_ms"))
+        assert timing["plant_source_s"] == 0.05 and header["count"] == 1
+        assert payload == struct.pack("<I4f", 2, 4, 0, 0, 0)
+
+
 def _write(path, rows):
     path.write_text("".join(json.dumps(row) + "\n" for row in rows))
 
@@ -143,6 +157,20 @@ def test_sparse_replay_is_independent_of_delivery_order_and_volume(tmp_path, fli
         record.export(flight, out)
 
 
+def test_wrong_clock_metrics_cannot_supply_transition_times_or_coverage(tmp_path, flight):
+    from visual_simulation.coverage import review_record
+
+    metrics = json.loads((flight / "metrics.json").read_text())
+    metrics["rig_capture"] = {"session_id": "s", "origin_source_ns": 1_000_000_001}
+    write_json(flight / "metrics.json", metrics)
+    with pytest.raises(ValueError, match="origin_source_ns"):
+        review_record(flight)
+    summary = record.export(flight, tmp_path / "replay")
+    crossing, = summary["transitions"]
+    assert crossing["start_t"] is crossing["end_t"] is None
+    assert any("origin_source_ns" in message for message in summary["warnings"])
+
+
 def test_recorded_rig_plan_and_mesh_are_bound_to_one_acquisition(tmp_path, flight):
     """Keep presentation edits independent while preventing a cross-flight or cross-version join."""
     manifest = json.loads((flight / "manifest.json").read_text())
@@ -176,6 +204,10 @@ def test_recorded_rig_plan_and_mesh_are_bound_to_one_acquisition(tmp_path, fligh
     for state, _, captures in record.Replay(output, "fuyang").states():
         assert all(state[k] == summary[k] == binding[k] for k in FLIGHT_FIELDS)
         assert all(frame["session_id"] == session for frame in captures.values())
+    write_json(output / "summary.json", dict(summary, source="demo"))
+    with pytest.raises(ValueError, match="分卷回放"):
+        record.Replay(output, "fuyang")
+    write_json(output / "summary.json", summary)
     for key in ("run_id", "rig_hash", "session_id", "plan_hash", "hall_sha256", "binding_hash"):
         _write(timeline, [dict(binding, **{key: "foreign"}), *rows])
         with pytest.raises(ValueError, match="采集会话"):
@@ -586,6 +618,7 @@ def test_directory_rejects_wrong_scene_rig_and_v1(tmp_path, flight):
     ("summary.json", "global_start"), ("summary.json", "state_count"), ("summary.json", "wrong_stem"),
     ("replay-002.bin", None), ("replay-002.jsonl", None), ("frames.jsonl", None),
     ("replay-002.jsonl", "session_id"), ("replay-002.jsonl", "layout_hash"), ("replay-002.jsonl", "rig_hash"),
+    ("replay-002.jsonl", "source"), ("replay-002.jsonl", "camera_ids"),
     ("replay-002.jsonl", "frame"), ("replay-002.jsonl", "global_frame"), ("replay-002.jsonl", "source_ns"),
     ("replay-002.jsonl", "offset_bytes"), ("replay-002.jsonl", "t"), ("replay-002.jsonl", "drive_index"),
     ("replay-002.jsonl", "source_frame"), ("replay-002.jsonl", "gimbal_source_s"),

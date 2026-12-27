@@ -8,7 +8,9 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
+from contextlib import nullcontext
 from pathlib import Path
 
 from ..recording import ROOT, write_json
@@ -19,9 +21,12 @@ STACK = ROOT / "visual_simulation/local/stack"
 # The supervisor and the isolated worker keep this same lock until both have exited.
 CONTROL_LOCK = STACK.parent / ".sitl-control.lock"
 # Keep even the ROS shared-memory transport private. No non-loopback devices exist.
-_BOOT = """
+PRIVATE_TMP = "/dev/shm/sitl-tmp"  # Recreated inside each worker's mount namespace.
+_BOOT = f"""
 ip link set lo up
 mount -t tmpfs -o mode=1777 tmpfs /dev/shm
+export TMPDIR={PRIVATE_TMP}
+mkdir -m 700 "$TMPDIR"
 source /opt/ros/jazzy/setup.bash
 source "$VISUAL_SIM_STACK/install/local_setup.bash"
 export PYTHONPATH="$VISUAL_SIM_STACK:$VISUAL_SIM_STACK/correction_service:$PYTHONPATH"
@@ -95,13 +100,73 @@ def local_env():
     }
 
 
-def spawn(spec, *, control=None):
+class BatchWorkers:
+    """One control lease for this batch's private workers. Only the parent handles Ctrl+C."""
+
+    def __init__(self, jobs):
+        self.jobs = jobs
+        self.stopping = threading.Event()
+        self._guard = threading.Lock()
+        self._active = set()
+        self._lease = None
+        self._force = False
+
+    def start(self, spec):
+        """Share an open file description, never a process ID, command channel or namespace."""
+        with self._guard:
+            if self.stopping.is_set():
+                return None
+            if self._lease is None:
+                self._lease = _control_lock()
+        # The spec pipe may wait for the child to import modules. Other workers
+        # must remain cancellable while this process is being created.
+        process = spawn(spec, _lease=self._lease)
+        with self._guard:
+            self._active.add(process)
+            if self.stopping.is_set():
+                self._signal(process)
+            return process
+
+    def finished(self, process):
+        with self._guard:
+            self._active.remove(process)
+
+    def _signal(self, process):
+        if process.poll() is None:
+            if self._force:
+                process.kill()
+            else:
+                process.stdin.close()
+
+    def stop(self):
+        """Request orderly settlement first. A second explicit interrupt forces this batch only."""
+        with self._guard:
+            self._force = self.stopping.is_set()
+            self.stopping.set()
+            for process in self._active:
+                self._signal(process)
+        message = "已强制停止本批隔离实例" if self._force else "已停止派发，等待本批保护降落与归档。再次按 Ctrl+C 将强制中止"
+        print(message, file=sys.stderr, flush=True)
+
+    def close(self):
+        if self._lease is not None:
+            self._lease.close()
+
+
+def spawn(spec, *, control=None, _lease=None):
     """Pass resolved inputs to a worker in private network, IPC, mount and PID namespaces."""
+    if control is not None and _lease is not None:
+        raise ValueError("V5 手动控制不能加入自动批次")
+    if "path" in spec and Path(spec["path"]).resolve().is_relative_to("/dev/shm"):
+        raise ValueError("隔离 SITL 拥有私有 /dev/shm，记录目录请放在其他路径")
     env = local_env()
     base, paths, missing = runtime_paths(spec["experiment"]["video"]["backend"])
     if missing:
         raise FileNotFoundError(" · ".join(missing))
     env.update(paths)
+    if _lease is not None:
+        # Isolate renderer and tool preferences, including UE's Saved/Config.
+        env["HOME"] = PRIVATE_TMP
     spec["ardupilot"] = str(base)
     cmd = [
         "unshare",
@@ -126,7 +191,7 @@ def spawn(spec, *, control=None):
         spec["station_fd"] = control.fileno()
     # flock follows the shared file description. Closing the launcher's copy
     # cannot release the lease while unshare is waiting for the worker to exit.
-    with _control_lock() as lock:
+    with (_control_lock() if _lease is None else nullcontext(_lease)) as lock:
         process = subprocess.Popen(cmd, cwd=ROOT, env=env, stdin=subprocess.PIPE,
                                    start_new_session=True, pass_fds=(*inherited, lock.fileno()))
     # A closed pipe, including a disappearing GUI, requests orderly simulation shutdown.
@@ -134,8 +199,13 @@ def spawn(spec, *, control=None):
         process.stdin.write((json.dumps(spec, allow_nan=False) + "\n").encode())
         process.stdin.flush()
     except BaseException:
-        process.stdin.close()
-        process.wait()
+        try:
+            process.stdin.close()
+        except BrokenPipeError:
+            # A buffered close can repeat the failed flush after an early exit.
+            pass
+        finally:
+            process.wait()
         raise
     return process
 
@@ -157,9 +227,11 @@ def worker_result(path, code):
     return state, code
 
 
-def launch(spec):
+def launch(spec, *, batch=None):
     """Run an autonomous experiment. No station command channel is inherited."""
-    process = spawn(spec)
+    process = spawn(spec) if batch is None else batch.start(spec)
+    if process is None:
+        return 130
     try:
         return process.wait()
     except KeyboardInterrupt:
@@ -180,6 +252,8 @@ def launch(spec):
         if process.poll() is None:
             process.send_signal(signal.SIGTERM)
             process.wait()
+        if batch is not None:
+            batch.finished(process)
 
 
 def check_namespace():
@@ -237,6 +311,7 @@ def verify_sockets(processes, controller, node):
         raise RuntimeError("意外的媒体或上位机 ROS 节点")
     return {
         "domain": DOMAIN,
+        "namespaces": {key: os.stat(f"/proc/self/ns/{key}").st_ino for key in ("net", "ipc", "mnt", "pid")},
         "discovery": "LOCALHOST",
         "fcu_url": FCU_URL,
         "links": links,
@@ -246,3 +321,15 @@ def verify_sockets(processes, controller, node):
         "upstream": False,
         "media": False,
     }
+
+
+class StopRequested(Exception):
+    """The parent requested shutdown or its input pipe disappeared."""
+
+
+def check_stop():
+    """Observe the launcher's pipe during both sensor startup and mission execution."""
+    import select
+
+    if select.select([sys.stdin], [], [], 0)[0]:
+        raise StopRequested

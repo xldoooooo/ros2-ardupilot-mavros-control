@@ -1,10 +1,11 @@
 """Exercise the fixed HZ producer-directory recovery path with a simulated cable only."""
 
 import hashlib
+import os
 import shlex
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import ANY, Mock, patch
 
 import pytest
 
@@ -40,13 +41,19 @@ def test_exchange_own_archive_verifies_before_download_and_repeated_pull(tmp_pat
         temp.write_bytes(_DATA)
 
     cable.sftp.side_effect = receive
-    exchange.main(["pull", "--own-archive", _SHA, _NAME])
+    with patch.object(Path, "chmod", autospec=True, side_effect=Path.chmod) as permissions:
+        exchange.main(["pull", "--own-archive", _SHA, _NAME])
+    permissions.assert_called_once_with(ANY, 0o600)
+    assert permissions.call_args.args[0].name == _NAME
     assert capsys.readouterr().out.strip() == f"{_SHA} {_NAME}"
     assert [call[0] for call in cable.mock_calls] == ["preflight", "ps", "sftp"]
     script, = cable.ps.call_args.args
     assert f"$target='{remote}'" in script and "ReparsePoint" in script and "-Algorithm SHA256" in script
     assert "New-Item" not in script
-    assert local.read_bytes() == _DATA and local.stat().st_mode & 0o777 == 0o600
+    assert local.read_bytes() == _DATA
+    # Windows st_mode exposes the read-only attribute, not the effective ACL.
+    if os.name == "posix":
+        assert local.stat().st_mode & 0o777 == 0o600
     assert not (tmp_path / "from-hz").exists()
     assert exchange.transfer("pull", _NAME, own_archive=_SHA) == _SHA
     assert cable.preflight.call_count == 2 and cable.ps.call_count == 2

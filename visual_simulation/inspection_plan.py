@@ -452,8 +452,9 @@ def main():
     parser.add_argument("--output", type=Path, help="保存预检通过的计划、标牌坐标与拍摄清单")
     args = parser.parse_args()
     try:
-        scene = layout_scene(load_layout(args.layout))
-        result = preflight(scene, args.camera_rig)
+        rig = _rig(args.camera_rig)
+        scene = layout_scene(args.layout, rig=rig)
+        result = preflight(scene, rig)
         if args.output:
             args.output.parent.mkdir(parents=True, exist_ok=True)
             write_json(args.output, scene["inspection_plan"])

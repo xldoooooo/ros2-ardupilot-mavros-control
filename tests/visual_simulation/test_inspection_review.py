@@ -180,6 +180,32 @@ def generate(root, verify=False):
     return json.loads((page.parent / "run-0" / "summary.json").read_text(encoding="utf-8"))
 
 
+def test_foreign_metrics_cannot_override_the_same_terminal_status(demo):
+    write_json(demo / "metrics.json", {
+        "status": "complete", "rig_capture": {"session_id": "other"}, "landed": False,
+        "clearance": {"clearance_m": -1, "collision": True, "t": 2},
+    })
+    report = generate(demo)
+    checks = report["rounds"][0]["gates"]
+    assert checks["business"] and checks["clearance"] is None
+    assert report["landed"] is None and not report["clearance"]
+    assert any("metrics.json" in warning and "session_id" in warning for warning in report["warnings"])
+
+
+def test_media_review_uses_the_verified_sidecar_when_no_assembly_is_embedded(demo, monkeypatch):
+    from visual_simulation.inspection_media import __main__ as media
+
+    rig = json.loads((demo / "camera_rig.json").read_text())
+
+    def verify_round(_record, manifest, _root, summary, *_args):
+        assert manifest["experiment"]["camera_rig"] == rig
+        return {"photos": [], "command_id": summary["command_id"]}
+
+    monkeypatch.setattr(media, "_verify_round", verify_round)
+    assert media.verify(demo)["recording"]["rig_hash"] == rig["rig_hash"]
+    assert "camera_rig" not in json.loads((demo / "manifest.json").read_text())["experiment"]
+
+
 def test_synchronized_receipts_and_file_only_chunks(demo, monkeypatch):
     monkeypatch.setattr(review, "CHUNK_SIZE", 1)
     before = sha256(demo / "manifest.json")
@@ -445,7 +471,7 @@ def test_partial_frame_index_does_not_hide_movie_or_other_cameras(demo):
     assert summary["products"]["gimbal_right"]["video"]
 
 
-def test_opt_in_event_retention_allows_pts_without_inventing_a_jpeg(demo):
+def test_event_retention_allows_pts_without_inventing_a_jpeg(demo):
     manifest = json.loads((demo / "manifest.json").read_text())
     manifest["experiment"]["rig_retention"] = "events"
     write_json(demo / "manifest.json", manifest)
@@ -459,6 +485,7 @@ def test_opt_in_event_retention_allows_pts_without_inventing_a_jpeg(demo):
     lines(exposures, rows)
     report = generate(demo, verify=True)
     assert report["events_only"] and not report["failures"]
+    assert report["rig_retention"] == "events" and report["camera"]["down"]["originals"] == 2
     assert report["rounds"][0]["gates"]["capture"] is None
     assert report["camera"]["gimbal_left"]["originals"] == 1
     assert report["camera"]["gimbal_left"]["available"] == 2
@@ -726,6 +753,9 @@ const document = {getElementById: () => ({children:[panel]}), addEventListener()
 const page = vm.createContext({document});
 vm.runInContext(require("fs").readFileSync(process.argv[1], "utf8"), page);
 vm.runInContext("record={legacy:false}; revision=1;", page);
+page.cameraView("gimbal_left", {seq:0, path:"checkpoint.jpeg"}, 0, 1);
+parts.img.onload();
+assert(!parts.img.hidden && typeof parts.img.onclick === "function");
 for (const archived of [true,false]) {
   for (const seq of [1,2,0,7,6,4,5]) {
     const pts = Math.round(seq*1000/30);
@@ -738,6 +768,8 @@ for (const archived of [true,false]) {
     }
     video.onseeked();
     assert(!video.hidden && parts.img.hidden);
+    assert.equal(parts.img.onclick, null);
+    assert.equal(parts.img.onkeydown, null);
     assert(parts["figcaption span"].textContent.includes("PTS "+pts+" ms"));
     assert.strictEqual(parts[".file-status"].hidden, !archived);
   }

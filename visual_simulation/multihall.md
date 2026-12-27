@@ -2,7 +2,7 @@
 
 本页用于本机软件仿真。首次运行先按[隔离闭环说明](README.md#本机隔离闭环)准备模拟栈、EGL、植株求解器和[媒体依赖](inspection_media/README.md)。后台实验只使用本机专用网络、IPC 和进程命名空间。无需连接飞机、部署服务或更改生产参数。仿真记录不能证明实机安全。
 
-查看[双厂实测与边界](multihall-results.md)，可对照原十点、双廊、完整五廊和自定义三廊的覆盖、校准、交付时序、告警及未测范围。
+查看[平台整合复测](platform-results.md)与[原双厂对照](multihall-results.md)，可比较原十点、双廊、完整五廊和自定义三廊的覆盖、校准、交付时序、告警及未测范围。
 
 ## 选图和冻结任务
 
@@ -39,19 +39,19 @@ dir="$VISUAL_SIM_UE_DATA/$farm"
 "$p" -m visual_simulation.ue.export --verify --layout "$work/layout.json" --output "$VISUAL_SIM_UE_DATA"
 ```
 
-[inspection04-ue](experiments/inspection04-ue.yaml) 用 `video.ue_mega` 指定科研相机的 MegaLights 光照网格。0 为全网格，1 横向二分，2 横纵各二分。离线采集的 `--mega` 接受相同编号。各档下视仍为 1920×1200，左右仍各 1920×1080，各 30 Hz。光照档改变后应复核低照、遮挡及角点误差。[04-ue](cameras/04-ue/camera_rig.json) 只调整下视曝光到 2564.884 µs，避免灯下深色胶带过亮。显式加 `--camera-rig 04` 可在 `--experiment inspection04 --backend ue` 下复跑全光照网格和原曝光。显式对照保留操作者的装配，预检会显示差异。UE 启动失败或资产不匹配时保留错误并排查，不能把另一次 EGL 的结果记到 UE 名下。
+[inspection04-ue](experiments/inspection04-ue.yaml) 用 `video.ue_mega` 指定科研相机的 MegaLights 光照网格。0 为全网格，1 横向二分，2 横纵各二分。离线采集的 `--mega` 接受相同编号。各档下视仍为 1920×1200，左右仍各 1920×1080，各 30 Hz。光照档改变后应复核低照、遮挡及角点误差。[04-ue](cameras/04-ue/camera_rig.json) 只调整下视曝光到 2564.884 µs，避免灯下深色胶带过亮。省略 `ue_mega` 或离线采集不传 `--mega` 时，MegaLights 关闭。`--experiment inspection04 --backend ue --camera-rig 04` 可复跑该条件与原曝光。要用原曝光与 MegaLights 全网格，在 `inspection04-ue.yaml` 的副本中将 `video.ue_mega` 改成 0 并指定 `--camera-rig 04`。显式对照保留操作者的装配，预检会显示差异。UE 启动失败或资产不匹配时保留错误并排查，不能把另一次 EGL 的结果记到 UE 名下。
 
 ## 完成一次连续任务
 
 ```bash
 run="$work/$backend"
 args=(run --mode sitl --scene "$work/layout.json" --camera refresh --experiment inspection04
-      --sensors all --backend "$backend" --seed 42 --output "$run")
+      --sensors all --backend "$backend" --rig-retention full --seed 42 --output "$run")
 "$p" -m visual_simulation "${args[@]}" --preflight
 "$p" -m visual_simulation.profile_run "$run-profile.jsonl" "${args[@]}"
 ```
 
-先读预检摘要。核对修订、计划、标定、容量和缺项后再执行最后一行。运行目录中的 `camera_rig.json`、`inspection_plan.json` 分别保存生效装配和任务，后者含 `aisles`、`legs`、`checkpoints`、`calibrations` 和 `transitions`。
+正式验收独占主机，显式选择 `full`。`9cb9b94` 的 04 预设已是全量，复现该提交时删去 `--rig-retention full`。日常开发使用当前 04 预设的 `checkpoints`，视觉研究或定位复现可选 `events`。先读预检摘要。核对修订、计划、标定、容量和缺项后再执行最后一行。运行目录中的 `camera_rig.json`、`inspection_plan.json` 分别保存生效装配和任务，后者含 `aisles`、`legs`、`checkpoints`、`calibrations` 和 `transitions`。
 
 程序先冻结实验、标定、原生资产和业务航线，再启动独立的 ArduCopter SITL、MAVROS、模拟 Odin、项目控制器、巡线和真实校准服务。检查 `manifest.json` 中 `preflight.devices` 只有 `lo`，ROS 域 231，初始修正版本及滑窗为零，飞控与媒体均使用隔离端点。自检的 `valid` 指已有定位修正是否有效，空初始条件应为假。禁止直接进入隔离工作进程。
 
@@ -77,7 +77,7 @@ args=(run --mode sitl --scene "$work/layout.json" --camera refresh --experiment 
 
 ### 从交换区复核已交接的回放
 
-双厂回放可从 HZ 的 `from-ubuntu` 目录按具名收据取回。用交接时保存的完整 SHA-256 赋给 `sha`，将收据中的文件名赋给 `name`。只接受 `b-<fuyang 或 jiande>-<complete 或 record>-<七位提交号>.tar`。常规 `pull` 仍读取 `from-hz`。合成 JPEG 分卷另用[原片取回](inspection_media/README.md)流程。
+任务 9 双厂回放可从 HZ 的 `Task9/from-ubuntu` 目录按具名收据取回。任务 10 同类具名包在以下命令中加 `--task 10`，本地目录相应为 `visual_simulation/local/ue-exchange/Task10/from-ubuntu`。用交接时保存的完整 SHA-256 赋给 `sha`，将收据中的文件名赋给 `name`。只接受 `b-<fuyang 或 jiande>-<complete 或 record>-<七位提交号>.tar`。常规 `pull` 仍读取 `from-hz`。合成 JPEG 分卷另用[原片取回](inspection_media/README.md)流程。
 
 ```bash
 "$p" -m visual_simulation.ue.exchange pull --own-replay "$sha" "$name"
@@ -91,9 +91,9 @@ args=(run --mode sitl --scene "$work/layout.json" --camera refresh --experiment 
 
 | 变体 | 设置或复核位置 |
 | --- | --- |
-| 下视 60 Hz，左右各 30 Hz | 为 `args` 加上 `--camera-rig 文件路径` 指定[异频装配](cameras/README.md)，EGL 用 `04-mixed/camera_rig.json`，UE 用 `04-ue-mixed.json`，预检和启动使用同一文件 |
+| 下视 60 Hz，左右各 30 Hz | 为 `args` 加上 `--camera-rig 文件路径` 指定[异频装配](cameras/README.md#异频对照)。EGL 选 `inspection04` 和 `04-mixed/camera_rig.json`，UE 选 `inspection04-ue` 和 `04-ue-mixed.json` 以保留光照网格 2。预检和启动使用同一文件 |
 | 常驻和媒体恢复 | 在实验 YAML 顶层加 `inspection_rounds: [normal, normal]`，或 `[failed_video, normal]`。按 `media/round-NN` 和各轮票据检查 [重启边界](inspection_media/README.md#常驻故障与独立成像验收) |
-| 重复负载 | `rig_retention: events` 保留下视全部原片、双侧事件原片和全部录像。全量原片验收用默认 `full` |
-| 高频重复负载 | `rig_retention: checkpoints` 录制全部曝光并保存每个检查点三路原片。录像中普通帧只留索引、摘要、字节数及录像。仅供[压力复测](inspection_media/README.md)，不计入全量原片验收 |
+| 视觉研究 | `rig_retention: events` 保留下视全部原片、双侧事件原片和全部录像。全量原片验收显式用 `full` |
+| 功能回归 | `rig_retention: checkpoints` 录制全部曝光并保存每个检查点三路原片。录像中普通帧只留索引、摘要、字节数及录像。见[原片保留范围](inspection_media/README.md)，不计入全量原片验收 |
 | 退化与恢复 | 按[退化实验](defects.md)运行相同源姿态和相同闭环路线，分别统计干净、轻度、重度及恢复结果 |
 | 观察窗和手动策略 | [工作台](workbench/README.md)和 [V5](station.md) 分别核验观察与手动派发。V5 手动巡检不提供完整后台业务证据 |

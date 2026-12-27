@@ -17,7 +17,7 @@ env -u DISPLAY -u WAYLAND_DISPLAY .venv/bin/python -m visual_simulation batch "$
 .venv/bin/python -m visual_simulation.inspection_media "$d/paired"/round-{one,two}
 ```
 
-第一条批次只测固定姿态曝光。后两条各自启动隔离飞控和本机 WebSocket，执行 02/03、起飞、到点抓拍、校准、降落与媒体交付。十点批次约需七分钟。该计划每轮使用新进程和独立媒体目录，不复用 03 UUID。若要在同一套飞控、定位、校准服务与上位机连接上连续运行，改用 [resident.yaml](inspection_media/resident.yaml) 或 [recovery.yaml](inspection_media/recovery.yaml)，详细操作见[综合验收](phase2-results.md)。要转入后台可用 `nohup env -u DISPLAY -u WAYLAND_DISPLAY .venv/bin/python -m visual_simulation batch "$v/experiments/inspection.yaml" --output "$d/manual" >"$d/manual.log" 2>&1 </dev/null &`。建议串行，不在同一主机同时编译和跑多组编码。
+第一条批次只测固定姿态曝光。后两条各自启动隔离飞控和本机 WebSocket，执行 02/03、起飞、到点抓拍、校准、降落与媒体交付。十点批次约需七分钟。该计划每轮使用新进程和独立媒体目录，不复用 03 UUID。若要在同一套飞控、定位、校准服务与上位机连接上连续运行，改用 [resident.yaml](inspection_media/resident.yaml) 或 [recovery.yaml](inspection_media/recovery.yaml)，详细操作见[综合验收](phase2-results.md)。要转入后台可用 `nohup env -u DISPLAY -u WAYLAND_DISPLAY .venv/bin/python -m visual_simulation batch "$v/experiments/inspection.yaml" --output "$d/manual" >"$d/manual.log" 2>&1 </dev/null &`。正式验收、控制抖动与成像性能对照均保持独占。日常回归可在同一批次内并行。
 
 | 目的 | 计划或入口 |
 | --- | --- |
@@ -41,11 +41,34 @@ plan=visual_simulation/experiments/preview-matrix.yaml
 env -u DISPLAY -u WAYLAND_DISPLAY "$p" -m visual_simulation batch "$plan" --output visual_simulation/local/my-batch
 ```
 
+计划顶层的 `jobs` 指定同时运行的实例上限，默认 1。命令行 `--jobs N` 覆盖计划，续跑时可单独调低并发数。Qt 后台实验按同一计划执行。先用 `--preflight` 看各例有效装配、保留范围、每块盘的新增容量和并发写入量。日志、临时数据与回放另留空间。预检不获取控制锁。
+
+本机 EGL 开发回归可把下面的计划放在 `visual_simulation/local/pairs.yaml`，再执行 `.venv/bin/python -m visual_simulation batch visual_simulation/local/pairs.yaml --output visual_simulation/local/pairs-01`。默认 `checkpoints`，各路实际曝光、解码、视觉和录像不变。视觉研究选 `events`。正式验收、专项压力测试和数据集制作显式设 `rig_retention: full`，使用 `--jobs 1`。
+
+```yaml
+jobs: 2
+defaults:
+  mode: sitl
+  scene: ../layouts/pair-closed.json
+  camera: refresh
+  experiment: inspection04
+  backend: egl
+  seed: 42
+  check: {terminal: "08", fused: 2, landed: true, photos: 4, media_drops: 0, downcam_drops: 0}
+cases:
+  - {name: pair-a}
+  - {name: pair-b}
+```
+
+每个闭环拥有独立 PID、网络、IPC、挂载命名空间、共享内存、配置、状态与输出目录。各自的回环地址、端口和 ROS 域 231 可以相同。可在 `manifest.json` 检查 `preflight.namespaces`、`batch_jobs` 和会话号。并发上限不等于实测重叠数。批次内闭环共享一把宿主控制锁，V5 手动或别的自动控制端不能加入。样例无需获取此锁。首次中断停止派发，等待在途实例收尾，二次中断可能丢失记录。汇总始终按计划顺序写入，尝试目录单独保留。
+
 `defaults` 提供运行参数和验收判据的默认值，`cases` 中每例有唯一名称。同名字段整体覆盖，单例指定 `check` 时须写全该例判据。`replace` 整体替换场景指定层。可选 `matrix` 将每例与所列轴做笛卡尔积。支持 `scene`、`camera`、`seed`、`strategy`、`fault`、`correction`、`generator`、`tracker`、`backend`、`camera_rig`、`sensors` 和 `rig_retention`。相对配置路径以计划文件为基准。镜头选择与机型绑定，不跨机复用外参。
 
+留存策略优先采用 `matrix`，其次是单例、`defaults`、实验预设。`overrides.rig_retention` 与同层直接写 `rig_retention` 等效，两处指定不同值时预检报错。
+
 - `batch.json` 按例保留期望、终态、证据、缺项和实际目录 `record`。`results.csv` 方便筛选，`summary.json` 分开统计完成、符合预期的失败、未达要求和证据不全。只有 `completed` 计入完成数。`expect: failed` 必须提供非空的 `reason`，建议同时用 `check` 核对保护动作，例如 `landed: true`、`fused: 0`。原因可为可接受原因列表，不能用进程报错代替保护。退出码 0 表示全部符合预期，1 表示未满足，130 表示中断。
-- 中断后原命令加 `--resume`，指定相同 `--output`。目录锁阻止并发写入。核对原计划、解析后的场景与镜头、实验配置、资产摘要以及已通过记录的状态、指标和下视原片。媒体批次额外复算文件摘要及解码 PTS。旧版未存摘要的原片只检查文件及计数。失败或中断的目录原样保留，新尝试使用 `.attempt-2` 等后缀。输入文件、代码或原生构建变化后应使用新目录，计划核对不覆盖外部引用文件的全部变化。
-- 单例保存 `manifest.json`、有效场景/镜头/算法/实验 YAML、`timeline.jsonl`、下视原片、服务日志、飞行票据、BIN 和 `metrics.json`。自动实验有 `reproduce` 命令。V5 的交互节奏需人工复现，`executions`、`task_results` 和时间线记录多次执行。查看 `timing.clock`，新数据用单调时钟，旧数据仅能按接收 Unix 时间估算。读回命令如下。
+- 中断后原命令加 `--resume`，指定相同 `--output`。目录锁阻止并发写入。核对原计划、解析后的场景与镜头、实验配置、资产摘要以及已通过记录的状态、指标和留存原片。精简档另核对下视时间线与录像曝光摘要。媒体批次额外复算文件摘要及解码 PTS。旧版未存摘要的原片只检查文件及计数。失败或中断的目录原样保留，新尝试使用 `.attempt-2` 等后缀。输入文件、代码或原生构建变化后应使用新目录，计划核对不覆盖外部引用文件的全部变化。
+- 单例保存 `manifest.json`、有效场景/镜头/算法/实验 YAML、`timeline.jsonl`、选定范围内的原片、服务日志、飞行票据、BIN 和 `metrics.json`。自动实验有 `reproduce` 命令。V5 的交互节奏需人工复现，`executions`、`task_results` 和时间线记录多次执行。查看 `timing.clock`，新数据用单调时钟，旧数据仅能按接收 Unix 时间估算。读回命令如下。
 
 ```bash
 r="$d/paired/round-two"
@@ -62,7 +85,7 @@ r="$d/paired/round-two"
 2. 自检完成后静置待命。场景有两排货架、三个物理码、独立的 `configured_tags` 和十个目标。可编辑、排序和导入[显式巡检 CSV](scenes/fuyang.csv)。五列手工 CSV 保持普通航点。本机富阳航线只作布局参考，未用现场标记表声明真值。V5 自动预览不拍摄、不寻码、不开校准任务。
 3. 「仿真选项」可为当前航线指定六列 `tag_pose.csv`，表头 `tag_id,x,y,z,yaw_deg,size_m`。手动指定优先于航线附表。修改航点撤销该绑定。发送时按本次所需 ID、服务实例、窗口版本保存到本轮目录并读回。没有表时用仿真缓存。移动场景实物码不会同步改独立表。
 4. 选择生成器和跟踪器，手动起飞，获得悬停和控制权后发点。前三点为 FIRST 0、NEXT 2、NEXT 4。末点保持，手动降落，等待停桨与接地。可在同一会话再飞。主动停止或关闭保存记录。重启建立新物理世界。V5 手动链没有自动上位机媒体，巡检成品走后台专用计划。
-5. 「打开工作台」重开只读观察窗，`--no-watch` 可只开 V5。`.venv/bin/python -m visual_simulation watch <会话目录>` 可重新附着。真值点默认关闭。工作台冻结、切换窗口和回放均不发送飞行命令。会话结束后从「回放本轮」查看照片、航线版本与事件。
+5. 「打开工作台」重开只读观察窗，`--no-watch` 可只开 V5。`.venv/bin/python -m visual_simulation watch <会话目录>` 可重新附着。真值点默认关闭。工作台冻结、切换窗口和回放均不发送飞行命令。会话结束后从「回放本轮」查看本轮实际保留的相机帧、航线版本与事件。
 
 ## 模块边界
 

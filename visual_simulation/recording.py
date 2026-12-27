@@ -273,7 +273,7 @@ def output_directory(path, mode, experiment, *, create=False):
 class Recorder:
     """Save effective inputs and output rows in a new experiment directory."""
 
-    def __init__(self, path, scene, camera, calibration, experiment, seed, mode, flight=None):
+    def __init__(self, path, scene, camera, calibration, experiment, seed, mode, flight=None, batch_jobs=None):
         from .camera import image_camera
         from .scene import save_scene
 
@@ -353,6 +353,8 @@ class Recorder:
         }
         self.started_ns = time.time_ns()
         self.manifest["started_ns"] = self.started_ns
+        if batch_jobs is not None:
+            self.manifest["batch_jobs"] = batch_jobs
         if rig:
             self.manifest.update(rig_hash=rig["rig_hash"], camera_rig="camera_rig.json")
             if mode == "sitl":
@@ -404,7 +406,15 @@ class Recorder:
 
     def end_live(self):
         """After all real-time producers stop, allow bulk log imports to wait for space."""
+        if self._async and not self._offline:
+            self._live_peak_bytes = self._stream.stats()["peak_bytes"]
         self._offline = True
+
+    def _timeline_stats(self):
+        """Separate live pressure from the fast, blocking line import after shutdown."""
+        stats = self._stream.stats()
+        stats["live_peak_bytes"] = self._live_peak_bytes if self._offline else stats["peak_bytes"]
+        return stats
 
     def flush(self):
         """Make all observations through this call visible before a synchronous read."""
@@ -422,10 +432,10 @@ class Recorder:
             if not self.timeline_error:
                 raise
             fields["error"] = fields.get("error") or self.timeline_error
-            self.update(status="failed", finished_ns=time.time_ns(), timeline_writer=self._stream.stats(), **fields)
+            self.update(status="failed", finished_ns=time.time_ns(), timeline_writer=self._timeline_stats(), **fields)
             raise
         if self._async:
-            fields["timeline_writer"] = self._stream.stats()
+            fields["timeline_writer"] = self._timeline_stats()
         self.update(status=status, finished_ns=time.time_ns(), **fields)
 
 

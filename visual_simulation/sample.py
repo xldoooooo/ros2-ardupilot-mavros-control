@@ -39,7 +39,7 @@ def trajectory(scene, options):
             yield goal.tolist(), [0.0, 0.0, 0.0], i, 1.0
 
 
-def run(rec):
+def run(rec, *, stopping=None):
     """Record analytic ground truth, raw and a correction-free local baseline."""
     m = rec.manifest
     cfg = m["experiment"]
@@ -49,6 +49,8 @@ def run(rec):
     last_index = None
     last_valid = True
     for n, (pose, velocity, index, progress) in enumerate(trajectory(m["scene"], cfg["sample"])):
+        if stopping is not None and stopping.is_set():
+            raise KeyboardInterrupt
         t = n / SAMPLE_RATE
         stamp = rec.started_ns + round(t * 1e9)
         rec.append("truth", t, pose=pose, velocity=velocity, stamp_ns=stamp, clock="sample")

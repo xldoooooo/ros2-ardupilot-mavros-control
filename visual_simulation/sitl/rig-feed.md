@@ -24,8 +24,8 @@ UE 需先准备匹配的协议 2 可执行文件和原生数据，设置 `VISUAL
 - 下视的物理标定和算法标定分别冻结。修改 `instances[].algorithm` 可模拟标定偏差。每个实例在装配内设定采样频率、畸变模式和故障。旧单路配置若和装配冲突会拒绝启动。EGL 在镜头投影后、JPEG 编码前处理读出噪声和滚动快门。UE 保留收到的 JPEG，不接受这两项二次加工。两端都按实例和曝光时刻计算传输延迟、抖动和丢帧。
 - [调度器](rig_feed.py)从 400 Hz 定位采样轴取到达曝光时刻后的首个有效 FDM 样本。60 Hz 物理输入逐条推进植株和关节。同一源样本共用一份状态，额外曝光只读取当时姿态。每台相机独立限制在途工作，包括排队、读回、编码和延迟交付。控制线程不等图像回包。
 - 巡检窗口内，登记的录像和抓拍镜头共用一次曝光。非巡检模式下，启用录像或抓拍的镜头计划采集并存原图。仅预览的镜头按订阅出图。落地停桨、控制退出和最后一轮录像结束后，等最后一个图像读者退出，再停止新增曝光。在途请求照常结算。
-- `rig_retention` 默认 `full`。磁盘压力复测可显式设为 `events`，持续保存全部下视和三路录像，其他录像镜头仅在抓拍事件保留原始 JPEG。其余帧仍做解码、尺寸及摘要校验，在 `exposures.jsonl` 标为 `retention=events`，由[媒体索引](../inspection_media/README.md)按序号和 PTS 读视频。该模式不能作为逐帧原件交付。
-- `rig_retention: checkpoints` 仅在多路巡检复测时将上述内存传递扩至正在录像的下视。导航投递、时钟、图像尺寸和采集频率均保持不变。时间线与曝光索引保留原路径、SHA-256、`jpeg_bytes` 和 `retention`，省略未发生的 `saved_ns`、`write_s`。抓拍时由媒体端落盘并记录实际保存时刻。录像窗口外仍保留下视原片。
+- 未声明 `rig_retention` 的旧记录保持 `full`。新建标准 04 自动巡检预设默认 `checkpoints`，正式验收、专项压力和数据集显式选 `full`。视觉研究与定位复现可选 `events`，持续保存全部下视和三路录像，其他录像镜头仅在抓拍事件保留原始 JPEG。其余帧仍做解码、尺寸及摘要校验，在 `exposures.jsonl` 标为 `retention=events`，由[媒体索引](../inspection_media/README.md)按序号和 PTS 读视频。该模式不能作为逐帧原件交付。
+- `rig_retention: checkpoints` 在多路巡检时将上述内存传递扩至正在录像的下视。导航投递、时钟、图像尺寸和采集频率均保持不变。时间线与曝光索引保留原路径、SHA-256、`jpeg_bytes` 和 `retention`，省略未发生的 `saved_ns`、`write_s`。抓拍时由媒体端落盘并记录实际保存时刻。录像窗口外仍保留下视原片。
 
 ## 磁盘抖动与收尾
 
@@ -51,6 +51,8 @@ UE 需先准备匹配的协议 2 可执行文件和原生数据，设置 `VISUAL
 
 多相机进程把 Python 线程切换间隔限制在一个原生 FDM 周期内，减少竞争时的排队。关闭原生规划器时，时间线 `truth` 记录每次取样间隔内的接收耗时（`tap_read_ns`，扣除等包时间）、定位提交耗时（`odin_submit_ns`）和本次回执处理耗时（`odin_receipts_ns`）。`fdm_cpu_ns` 是该线程的累计 CPU 时间。比较 `dequeued_ns - arrival_ns` 可检查上游排队。日志线程合并已排队的行写入，`timeline_writer.writes` 统计写入批次。
 
+评估多相机 SITL 的实时写入压力时先看 `timeline_writer.live_peak_bytes`。所有实时来源停止后，巡线历史会批量导入，此时可以等待队列腾出空间。`peak_bytes` 覆盖这两个阶段，接近容量不代表飞行中曾经堵塞。检查 `error`、`rejected` 和 `accepted` 与 `written` 的差值。只有总峰值的历史版本可用运行日志抽样核查，无法据此还原实时峰值。
+
 多相机模式把 ArduPilot 运行文件和 ROS 诊断写入本轮隔离的内存盘。正常收尾和受控异常收尾会在进程退出后复制到 `sitl/`、`logs/`，并在 `manifest.json` 的 `runtime_files` 中登记文件数、字节数和错误。强制杀掉隔离进程可能丢失尚未复制的诊断，优先用一次 Ctrl+C。保护降落后用同一帧的着地和停桨状态结算，原始故障仍然保留。
 
 ## 订阅
@@ -61,7 +63,7 @@ UE 需先准备匹配的协议 2 可执行文件和原生数据，设置 `VISUAL
 | --- | --- |
 | `outputs.ros` | 按订阅发布 `/visual_simulation/<ID>/image_raw` 或 `image_rect`、同路径下的 `compressed` 和同级 `camera_info`。原图像为 BGR8，压缩图保留原 JPEG。各路同一次曝光使用同一时间戳及光学坐标系，CameraInfo 只含算法参数。数字开头、含短横线或以 `id_` 开头的 ID 用 `id_` 加 ASCII 十六进制编码 |
 | `outputs.stream` | 只读 MJPEG 路径为 `http://127.0.0.1:<动态端口>/<ID>.mjpg`。每位读者仅取最新帧，分段头含 `X-Sequence` 与 `X-Stamp-Ns` |
-| `outputs.preview` | 允许本机工作台按曝光索引查看同一原件。实时跟随时，工作台在自己启动的记录内刷新空文件 `.preview-<ID>`，5 秒过期。采集侧只检查普通空文件的更新时间。压力复测关闭侧视实时预览 |
+| `outputs.preview` | 本机工作台在自己启动的记录内刷新普通空文件 `.preview-<ID>`，5 秒过期。直存录像的通道通过本航次私有 Unix 套接字按曝光身份取最近的 JPEG，每路只暂存 4 帧。错过预览不会重采、补帧或影响录像。批处理不启用实时预览 |
 
 原巡线和 Tag 服务仍沿用虚拟共享下视或 `/correction_service/image_raw/compressed`。真实光心、可见性和生成标签只供离线核验。
 
@@ -75,6 +77,8 @@ UE 需先准备匹配的协议 2 可执行文件和原生数据，设置 `VISUAL
 | `exposure_ns`、`source_ns`、`sample_delta_ns` | 相对首个有效 FDM 样本的计划曝光、实际取样及其差值。绝对源时基见 `rig_capture.origin_source_ns` |
 | `sample_ns`、`stamp_ns`、`t` | 系统时钟拟合的取样时间、可注入偏移的算法时间戳、距记录开始的取样秒数 |
 | `fdm_arrival_ns` | 收到实际 FDM 样本的系统时间。业务抓拍同时检查取样时间和实际到达时间，拒绝等待写入的旧曝光 |
+| `drive_count`、`physics_ms`、`ue_pack_ms` | UE 多路同一组请求累积的驱动样本数、物理积分和封包耗时。跨过整组丢帧后会补算积压的驱动。同组各镜头共享这些数值 |
+| `physics_cpu_ms`、`ue_pack_cpu_ms` | 上述两段的线程 CPU 时间。与实际耗时之差含调度、锁等等待，不能直接归因于某一项 |
 | `queued_ns`、`received_ns`、`validated_ns`、`arrival_ns`、`saved_ns` | 系统纳秒的入队、取得 JPEG、解码核验、交付和原片写完。UE 的 `ue_sent_ns` 和 `ue_received_ns` 用单调时钟，不能与系统时间直接相减 |
 | `archive_depth`、`archive_wait_s`、`write_s` | 进入写入队列前的积压张数、排队秒数、原片写入秒数。与导航投递时延分开看 |
 | `status`、`reason` | `ok` 或 `drop`。源空档、主动中断、模拟丢包、过载、过期、错路和关闭时未到期的帧有独立原因或错误详情。不回填缺失帧 |

@@ -38,11 +38,13 @@ def _record(folder, volumes=1, *, summary=True, run_id=None):
     identity = dict(scene=scene["farm"], layout_id=scene["layout_id"], layout_revision=scene["revision"],
                     layout_hash=scene["layout_hash"], session_id="recorded", rig_hash="c" * 64, source="replay")
     if run_id:
-        identity.update(_geometry(folder), run_id=run_id, plan_hash="4"*64, binding_hash=scene["binding_hash"])
+        identity.update(_geometry(folder), run_id=run_id, plan_hash="4"*64, binding_hash=scene["binding_hash"],
+                        camera_ids=["down", "gimbal_left", "gimbal_right"])
     report = dict(identity, schema_version=1, state_count=4 * volumes, volumes=[], sha256={},
                   layout_digests={k: scene[k] for k in ("layout_hash", "binding_hash")})
     if run_id:
         report["organ_hash"] = scene["organ_hash"]
+        report["origin_source_ns"] = 10_000_000_000
     for i in range(volumes):
         stem = "replay" if not i else f"replay-{i+1:03d}"
         lines = []
@@ -50,6 +52,8 @@ def _record(folder, volumes=1, *, summary=True, run_id=None):
         for local, (offset, count) in enumerate(((0, 1), (0, 1), (20, 1), (40, 0))):
             index = 4 * i + local
             row = dict(identity, frame=local, t=10 + index / 4, offset_bytes=offset, count=count)
+            if run_id:
+                row.update(source_frame=index, source_s=row["t"], source_ns=index * 250_000_000)
             if summary:
                 row["global_frame"] = index
             lines.append(row)
@@ -100,6 +104,19 @@ def data(tmp_path):
         if key not in ("fuyang", "jiande"):
             _record(folder, summary=False)
     return root
+
+
+@pytest.mark.parametrize("field,value", [
+    ("camera_ids", [1]), ("camera_ids", []), ("camera_ids", None),
+    ("camera_ids", ["down", "down"]), ("source", "live"),
+])
+def test_legacy_optional_identity_must_be_valid_if_present(tmp_path, data, field, value):
+    header = data / "fields/three-04/replay.jsonl"
+    rows = [json.loads(line) for line in header.read_text().splitlines()]
+    for row in rows:
+        row[field] = value
+    header.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    _reject(data, tmp_path)
 
 
 def test_archive_legacy_replays_and_unbound_factories(tmp_path, data):
@@ -216,16 +233,46 @@ def test_exported_run_and_plan_are_preserved_across_volumes(data, tmp_path):
         assert field[key] == report[key]
 
 
-@pytest.mark.parametrize("key", ["run_id", "plan_hash", "binding_hash", "mesh_version", "hall_hash"])
-def test_rehashed_second_volume_cannot_mix_source_flights(data, tmp_path, key):
+@pytest.mark.parametrize("change", [
+    {"run_id": "other"}, {"plan_hash": "0"*64}, {"binding_hash": "0"*64}, {"mesh_version": 1}, {"hall_hash": "0"*64},
+    {"source_ns": 1_000_000_001}, {"source_frame": 3}, {"source_s": 10.75, "source_ns": 750_000_000},
+    {"t": 10.75}, {"source_ns": 1_000_000_000.0},
+])
+def test_rehashed_second_volume_cannot_mix_source_flights(data, tmp_path, change):
     folder = data / "fields/jiande"
     report = _record(folder, 2, run_id="round-04")
     header = folder / "replay-002.jsonl"
     rows = header.read_text().splitlines()
-    rows[0] = json.dumps({**json.loads(rows[0]), key: 1 if key == "mesh_version" else "0"*64})
+    first = {**json.loads(rows[0]), **change}
+    rows[0] = json.dumps(first)
     header.write_text("\n".join(rows) + "\n")
+    report["volumes"][1]["start_t"] = first["t"]
     report["sha256"][header.name] = _sha(header)
     _write(folder / "summary.json", report)
+    _reject(data, tmp_path)
+
+
+@pytest.mark.parametrize("key,value", [
+    ("camera_ids", None), ("camera_ids", []), ("camera_ids", ["down", "down"]),
+    ("camera_ids", [""]), ("camera_ids", [1]), ("source", None), ("source", "live"),
+    ("global_frame", None), ("source_ns", None), ("source_frame", None), ("summary", None),
+])
+def test_run_bound_source_is_mandatory_even_if_all_rows_agree(data, tmp_path, key, value):
+    folder = data / "fields/jiande"
+    report = _record(folder, run_id="round-04")
+    if key == "summary":
+        (folder / "summary.json").unlink()
+    else:
+        path = folder / "replay.jsonl"
+        rows = [json.loads(s) for s in path.read_text(encoding="utf-8").splitlines()]
+        for row in [report, *rows]:
+            if value is None:
+                row.pop(key, None)
+            else:
+                row[key] = value
+        path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+        report["sha256"][path.name] = _sha(path)
+        _write(folder / "summary.json", report)
     _reject(data, tmp_path)
 
 
@@ -272,7 +319,7 @@ def test_volume_stems_are_not_user_paths(data, tmp_path, stem):
     ("volumes", []), ("volumes", None), ("scene", "jiande"), ("session_id", "different"),
     ("layout_hash", "c"*64), ("layout_revision", 3), ("layout_id", "wrong"),
     ("layout_digests", {"binding_hash": "d"*64}), ("rig_hash", "d"*64),
-    ("source", "other"), ("generator_version", "another"), ("sha256", {}),
+    ("source", "other"), ("generator_version", "another"), ("sha256", {}), ("origin_source_ns", 10.0),
 ])
 def test_invalid_summary_cannot_fall_back_to_first_volume(data, tmp_path, field, value):
     folder = data / "fields/three-04"
@@ -364,6 +411,19 @@ def test_exact_reuse_can_revisit_a_nonadjacent_span_without_global_frame(data, t
     _write(folder / "summary.json", report)
     site_data.stage(data, tmp_path / "out")
     assert _read(tmp_path / "out/data/site-manifest.json")["fields"]["three-04"]["states"] == 8
+
+
+def test_legacy_clock_survives_missing_optional_fields(data, tmp_path):
+    folder = data / "fields/two"
+    path = folder / "replay.jsonl"
+    rows = [json.loads(s) for s in path.read_text(encoding="utf-8").splitlines()]
+    rows[0]["source_frame"] = 5
+    rows[2]["source_frame"] = 8
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    site_data.stage(data, tmp_path / "out")
+    rows[2]["source_frame"] = 5
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    _reject(data, tmp_path)
 
 
 def test_conflicting_reuse_and_unclaimed_bytes_are_rejected(data, tmp_path):

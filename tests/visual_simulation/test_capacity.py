@@ -21,14 +21,15 @@ def test_fixed_sample_and_manual_single_camera_use_distinct_time_bases(tmp_path)
 
 
 def test_archive_budget_follows_retention_selection_video_and_rounds(tmp_path):
-    cfg = load_experiment("inspection04")
+    cfg = load_experiment("inspection04", rig_retention="full")
     plan = {"route_length_m": 100, "waypoints": [{}, {}], "checkpoints": [{}, {}]}
     spec = {"scene": {"inspection_plan": plan}, "experiment": cfg}
     _, full, full_rates = capacity._payload(spec, False)
     cfg["rig_retention"] = "events"
     _, events, event_rates = capacity._payload(spec, False)
     cfg["rig_retention"] = "checkpoints"
-    _, points, point_rates = capacity._payload(spec, False)
+    span, points, point_rates = capacity._payload(spec, False)
+    assert "2 次抓拍" in span
     assert full["."] == events["."] == points["."] > 0
     assert full["frames"] == events["frames"] > points["frames"] > 0
     assert full["rig_frames"] > events["rig_frames"] == points["rig_frames"] > 0
@@ -49,7 +50,7 @@ def test_archive_budget_follows_retention_selection_video_and_rounds(tmp_path):
 
 
 def test_shared_archive_mount_has_one_capacity_and_warns_without_blocking(tmp_path, monkeypatch):
-    cfg = load_experiment("inspection04-ue")
+    cfg = load_experiment("inspection04-ue", rig_retention="full")
     spec = {"scene": {}, "experiment": cfg}
     _, size, rates = capacity._payload(spec, False)
     # Each lane group fits separately. Their combined space exceeds the single archive device.
@@ -65,3 +66,23 @@ def test_shared_archive_mount_has_one_capacity_and_warns_without_blocking(tmp_pa
 
     monkeypatch.setattr(capacity, "_volume", unavailable)
     assert "可用空间未知" in capacity.storage_summary(spec, tmp_path)
+    estimate = capacity.storage_estimate(spec, tmp_path)
+    assert "未计入分盘汇总" in capacity.batch_storage_summary([estimate], jobs=1)
+
+
+def test_batch_peak_uses_combined_rates_per_case_and_device(tmp_path, monkeypatch):
+    """Three ten-second cases share two devices. No single case exceeds available space."""
+    def payload(spec, manual):
+        return "10 秒", {folder: rate * 10 for folder, rate in spec.items()}, spec
+
+    monkeypatch.setattr(capacity, "_payload", payload)
+    monkeypatch.setattr(capacity, "_volume", lambda p: (0, 100) if p.parent == tmp_path else (1, 250))
+    # The two busiest cases on the archive device write 10 and 9 B/s, across both folders.
+    cases = [{".": 1, "frames": 8, "rig_frames": 1}, {".": 4, "frames": 1, "rig_frames": 7},
+             {".": 2, "frames": 5, "rig_frames": 5}]
+    estimates = [capacity.storage_estimate(case, tmp_path / str(i)) for i, case in enumerate(cases)]
+    text = capacity.batch_storage_summary(estimates, jobs=2)
+    assert "累计新增 70 B，并发写入峰值约 6 B/s，可用 100 B" in text
+    assert "累计新增 270 B，并发写入峰值约 19 B/s，可用 250 B" in text
+    assert text.count("空间不足") == 1 and not list(tmp_path.iterdir())
+    assert "无新增" in capacity.batch_storage_summary([], jobs=2)

@@ -7,7 +7,7 @@ the frozen mission and the actual private network before dispatch.
 from pathlib import Path
 
 from .camera import load_camera, scene_camera
-from .experiment import load_experiment, navigation_lenses
+from .experiment import RIG_RETENTION, load_experiment, navigation_lenses
 from .scene import load_scene
 
 
@@ -104,6 +104,8 @@ def describe(spec, *, manual=False, output=None, missing=None):
     if spec["mode"] != "sitl":
         control = "记录生成 · 无飞控"
     lines = [f"{site} · {options['video']['backend'].upper()} · {control} · 种子 {spec['seed']}"]
+    if options["video"]["backend"] == "ue":
+        lines.append(f"科研照明 · MegaLights {options['video'].get('ue_mega', '关闭')}")
     if layout:
         plan = scene["inspection_plan"]
         purpose = "预览计划，实际提交另检" if manual else "计划"
@@ -118,9 +120,13 @@ def describe(spec, *, manual=False, output=None, missing=None):
         lines.extend(f"{name} · {c['width']}×{c['height']} · {c['fps']:g} Hz · {c['exposure_us']:.3f} µs"
                      for name, c in lenses.items())
         lines.extend(f"对照差异 · {note}" for note in rig_differences(options))
-        retention = {"full": "全部订阅原片", "events": "压力复测 · 下视全部、侧路仅事件原片",
-                     "checkpoints": "压力复测 · 录像区间仅保留检查点原片"}
-        lines.append(retention[options["rig_retention"]] + (" · 巡检录像" if options["inspection"] else " · 无巡检业务"))
+        if options["inspection"]:
+            mode = options.get("rig_retention", "full")
+            lines.append(f"巡检录像 · {mode} · {RIG_RETENTION[mode]}")
+            if mode != "full":
+                lines.append("仅精简录像镜头在录像期间留存的 JPEG，采样频率、逐帧处理和录像不变。")
+        else:
+            lines.append("全部订阅原片 · 无巡检业务")
     else:
         lens = spec["camera"]
         lines.append(f"下视 {lens['name']} · {lens['width']}×{lens['height']} · {options['video']['fps']:g} Hz"

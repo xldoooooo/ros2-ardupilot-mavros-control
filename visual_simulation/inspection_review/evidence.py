@@ -286,7 +286,7 @@ def _candidates(root, output, specs, digest, session_id, retention, issues, arch
         elif clipped and (mode != retention or not transient_jpeg(mode, spec)):
             error = "曝光与录像原片保留策略不符"
         elif mode == "checkpoints" and not jpeg_receipt(row):
-            error = "压力复测缺少有效的 JPEG 字节数或摘要"
+            error = "检查点留存缺少有效的 JPEG 字节数或摘要"
         elif (row.get("width"), row.get("height")) != (spec["width"], spec["height"]):
             error = "相机尺寸不符"
         else:

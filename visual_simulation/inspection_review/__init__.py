@@ -10,7 +10,7 @@ from ..cameras.schema import select
 from ..inspection_media.originals import check_record, load_archive, verify_volumes
 from ..inspection_media.rig_video import frame_path
 from ..recording import batch_records, write_json
-from ..replay import recording_inputs
+from ..replay import recorded_metrics, recording_inputs
 from ..report import _lines, _link, _read
 from .checks import (
     attach_visibility,
@@ -274,7 +274,7 @@ def _checkpoints(scene, events, by_time, checks, required):
                     if row and row.archive:
                         row.error = "抓拍要求本机保留原片，归档登记无法替代"
                     if row and row.checkpoint_bytes and not (receipt and receipt["path"]):
-                        row.error = "压力复测缺少检查点原片，录像无法替代"
+                        row.error = "缺少检查点原片，录像无法替代"
                         row.video = row.pts_ms = None
                     if (
                         not receipt
@@ -498,13 +498,17 @@ def _record(root, source, output, number, profile, verify, originals):
         return failed
     if not manifest or manifest.get("mode") != "sitl":
         raise ValueError(f"需要隔离 SITL 记录 · {root.name}")
-    metrics = _read(root / "metrics.json", {})
     scene, cfg = manifest["scene"], manifest["experiment"]
     plan = scene.get("inspection_plan") or {}
     world = scene.get("world") or {}
     layout = world.get("layout") or {}
     identity, rig = recording_inputs(root, manifest)
     warnings = [*source.get("missing", []), *identity.pop("warnings")]
+    try:
+        metrics = recorded_metrics(root, manifest)
+    except (OSError, ValueError) as exc:
+        metrics = {}
+        warnings.append(f"未采用航次指标 · {exc}")
     rig = rig or {}
     legacy = not rig
     if legacy and originals is not None:
@@ -514,7 +518,7 @@ def _record(root, source, output, number, profile, verify, originals):
     retention = cfg.get("rig_retention", "full")
     issues = []
     if retention == "checkpoints" and (legacy or cfg.get("inspection") is not True):
-        issues.append("checkpoints 仅用于多路巡检录像复测")
+        issues.append("checkpoints 需要开启多路巡检录像")
     for summary in manifest.get("inspections") or [manifest.get("inspection") or {}]:
         if (retention == "checkpoints") != (summary.get("rig_retention") == "checkpoints"):
             issues.append("巡检录像与曝光原片保留策略不符")
@@ -549,12 +553,10 @@ def _record(root, source, output, number, profile, verify, originals):
     for index, (t, ns, group) in enumerate(groups):
         for name, cap in group.items():
             if cap.retained_event and not cap.path and not cap.video and not cap.error:
-                cap.error = "压力复测帧没有对应录像"
+                cap.error = "此帧未留原片且没有可核对的录像"
             if cap.error:
                 failures.append({"group": index, "t": t, "camera_id": name, "seq": cap.seq, "reason": cap.error})
     maps = _maps(scene, groups, trace, changes, rounds, metrics, dest)
-    if not metrics:
-        warnings.append("原记录缺少 metrics.json")
     if not groups:
         warnings.append("没有可核对的曝光记录")
     if not trace:

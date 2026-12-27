@@ -30,6 +30,7 @@ from .inspection_plan import (
 )
 from .line.sections import LineEvidence
 from .recording import iter_streams, sha256, write_json
+from .replay import recorded_metrics, recording_inputs
 from .visibility import Sightlines
 
 REQUIRED = ("down", *SIDE_CAMERAS)  # One common source exposure per inspection stop.
@@ -613,12 +614,19 @@ def review_record(path, *, output_dir=None):
     scene = manifest["scene"]
     if manifest["mode"] != "sitl" or "inspection_plan" not in scene:
         raise ValueError("需要有冻结巡检计划的 SITL 记录")
+    identity, rig = recording_inputs(root, manifest)
+    if rig is None or "mesh_version" not in identity:
+        raise ValueError("缺少冻结巡检装配或场地版本")
+    manifest["experiment"]["camera_rig"] = rig
+    metrics = recorded_metrics(root, manifest)
     # An archived absolute path names the SHA entry only. On a relocated
     # checkout, resolve the correct frozen model in the local content cache.
     world = scene["world"]
     archived = Path(world["asset"])
     world["asset"] = str(CACHE / signature(world, "hall") / "hall.glb")
-    check = preflight(scene, manifest["experiment"]["camera_rig"])
+    # Validate v1 with an explicit revision, retaining the original crop for the GLB signature.
+    crop = dict(world["crop"], mesh_version=identity["mesh_version"])
+    check = preflight(dict(scene, world=dict(world, crop=crop)), rig)
     if any(
         manifest.get("plan_preflight", {}).get(k) != check[k] for k in ("layout_hash", "plan_hash", "rig_hash")
     ):
@@ -629,13 +637,13 @@ def review_record(path, *, output_dir=None):
         if digest != manifest["assets"].get(str(archived.with_name(f"{role}.glb"))):
             raise ValueError(f"{role}.glb 与录制时的原生资产摘要不符")
         models[role] = digest
-    metrics = json.loads((root / "metrics.json").read_text(encoding="utf-8"))
     timeline = _timeline(root)
     resident = bool(manifest.get("inspections"))
     summaries = manifest.get("inspections") or [manifest.get("inspection", {})]
     # Original counts describe inspected targets, not the continuous image stream.
     mode = manifest["experiment"].get("rig_retention", "full")
-    scope = {"rig_retention": mode, "stress_only": True} if mode != "full" else {}
+    # Keep the legacy flag for consumers that require full originals.
+    scope = {"rig_retention": mode, "stress_only": mode != "full"}
     if output_dir:
         output_dir = Path(output_dir)
         output_dir.mkdir(parents=True, exist_ok=True)
@@ -645,7 +653,7 @@ def review_record(path, *, output_dir=None):
         result = _round(
             root, manifest, metrics, summary, timeline, output_dir / filename if output_dir else None
         )
-        result.update(mesh_version=world["crop"]["mesh_version"], models_sha256=models, **scope)
+        result.update(mesh_version=identity["mesh_version"], models_sha256=models, **scope)
         if manifest.get("status") != "complete":
             result["errors"].append("记录未正常完成")
             result["passed"] = False

@@ -22,6 +22,8 @@ from ..camera_rig import cameras, editable_rig, load_rig, save_rig
 from ..cameras.schema import RIG_PRESETS
 from ..experiment import (
     EXPERIMENTS,
+    RIG_RETENTION,
+    experiment_fields,
     load_experiment,
     rig_differences,
     select_backend,
@@ -84,6 +86,11 @@ class Settings(QDialog):
         self.inspection = QCheckBox("上位机巡检")
         self.inspection.setToolTip("启用业务巡检、录像与到点抓拍。需要 multi 校准。")
         self.inspection.clicked.connect(lambda active: self.correction.setCurrentIndex(2) if active else None)
+        self.retention = combo([], tip="仅调整录像期间录像镜头的 JPEG 留存。采样频率、逐帧处理和录像不变。")
+        for mode, description in RIG_RETENTION.items():
+            self.retention.addItem(f"{mode} · {description}", mode)
+        self.retention.currentIndexChanged.connect(self._remember_retention)
+        self.inspection.toggled.connect(self._sync_retention)
         self.rig = combo(["单镜头配置", *RIG_PRESETS], tip="04 随成像后端切换曝光。导入或编辑装配可固定参数做对照。")
         self.rig_data = None
         self.rig.currentIndexChanged.connect(self._select_rig)
@@ -118,6 +125,7 @@ class Settings(QDialog):
         form.addRow("Tag 校准 · 仅 SITL", row(self.correction, self.inspection))
         form.addRow("摄像头装配", row(self.rig, self.rig_import, self.rig_edit, self.rig_export))
         form.addRow(self.rig_info)
+        form.addRow("巡检原片", self.retention)
         form.addRow("算法标定", row(self.calibration, self.profile_button))
         form.addRow("镜头输出", row(self.gpu, self.ue, self.rectify, label("角点残差"), self.residual))
         form.addRow("Odin 初偏 X / Y / 航向", row(*self.bias))
@@ -163,6 +171,19 @@ class Settings(QDialog):
             changes = rig_differences({"camera_rig": self.rig_data, "video": video})
             self.rig_info.setText("\n".join([self.rig_summary, *changes]))
 
+    def _remember_retention(self):
+        self.retention_choice = self.retention.currentData()
+
+    def _sync_retention(self):
+        """Keep an explicit choice across backend changes and temporary inspection toggles."""
+        active = self.rig_data is not None and self.inspection.isChecked()
+        mode = self.retention_choice if active else "full"
+        if mode is None:
+            mode = experiment_fields("inspection04")["rig_retention"] if self.rig_preset == "04" else "full"
+        self.retention.setEnabled(active)
+        with QSignalBlocker(self.retention):
+            self.retention.setCurrentIndex(self.retention.findData(mode))
+
     def _set_rig(self, rig, sensors="all", *, preset=None, video=None):
         """Keep a frozen imported assembly independent of similarly named built-ins."""
         active = rig is not None
@@ -181,6 +202,7 @@ class Settings(QDialog):
             else:
                 self.rig.setCurrentIndex(RIG_PRESETS.index(preset)+1 if preset else 0)
         self.rig_data, self.rig_preset = rig, preset
+        self._sync_retention()
         self.rig_index = self.rig.currentIndex()
         self.sensors = sensors
         self.rig_info.setVisible(active)
@@ -253,6 +275,8 @@ class Settings(QDialog):
         elif calibration is not None and not isinstance(calibration, str):
             raise ValueError("算法标定需要镜头名称、文件路径或内嵌档案")
         self.options = deepcopy(options)
+        self.retention_choice = (options.get("rig_retention", "full")
+                                 if options["inspection"] and options.get("camera_rig") else None)
         self.inspection.setChecked(options["inspection"])
         self.strategy.setCurrentIndex(list(STRATEGY).index(strategy_key(options)))
         self.correction.setCurrentIndex(list(CORRECTION).index(options["correction"]))
@@ -289,6 +313,7 @@ class Settings(QDialog):
         cfg["correction"] = tuple(CORRECTION)[self.correction.currentIndex()]
         cfg["inspection"] = self.inspection.isChecked()
         cfg["camera_rig"] = self.rig_data
+        cfg["rig_retention"] = self.retention.currentData()
         cfg["sensors"] = self.sensors
         if self.calibration.text() != self.calibration_label:
             cfg["calibration"] = self.calibration.text().strip() or None

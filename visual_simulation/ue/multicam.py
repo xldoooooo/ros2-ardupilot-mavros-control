@@ -234,8 +234,6 @@ def session(site, layout_hash, rig, sensors, output, session_id, *, port=None, o
         finally:
             mux.close()
             write_json(output / "transport.json", mux.statistics())
-    if port is None and (output / "ue.rc").read_text().strip() != "0":
-        raise RuntimeError(f"UE 退出异常，见 {output / 'ue.log'}")
 
 
 class Backend:
@@ -272,16 +270,22 @@ class Backend:
     def submit(self, frame, pose, t, drive, captures, gyro, *, gimbals=None):
         """Advance the entire drive prefix once, including intervals without an exposure."""
         started = time.perf_counter()
-        for sample in drive:
+        cpu = time.thread_time()
+        drive_count = 0
+        for drive_count, sample in enumerate(drive, 1):
             self.motion.advance(sample)
         solved = time.perf_counter()
+        solved_cpu = time.thread_time()
         row, payload = state_parts(frame, {"pose": pose, "t": t}, self.motion)
         if gimbals is not None:
             row["gimbals"] = gimbals
         packet = request(row, self.site, self.layout, self.rig["rig_hash"], self.session_id,
                          captures, self.mux.cameras)
         timing = {k: row[k] for k in ("rpm", "phase_rad", "motor_source", "plant_source_s", "max_bend_m")}
-        timing.update(physics_ms=(solved - started) * 1000, ue_pack_ms=(time.perf_counter() - solved) * 1000)
+        # A dropped group can leave multiple drives to integrate. Separate actual work from time waiting for CPU.
+        timing.update(drive_count=drive_count, physics_ms=(solved - started) * 1000,
+                      physics_cpu_ms=(solved_cpu - cpu) * 1000, ue_pack_ms=(time.perf_counter() - solved) * 1000,
+                      ue_pack_cpu_ms=(time.thread_time() - solved_cpu) * 1000)
         return self.mux.submit(packet, payload, timing)
 
     def close(self):

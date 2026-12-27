@@ -136,7 +136,7 @@ class _Channel:
         return ((self.down and (not self.rig.finishing or feed.images.get_subscription_count()
                                 or feed.shared and feed.shared.readers))
                 or (self.record and not feed.cfg["inspection"])
-                or (self.rig.previews and self.name in self.rig.previews.active)
+                or (not self.rig.finishing and self.rig.previews and self.name in self.rig.previews.active)
                 or (self.stream and self.stream.readers) or (self.topics and self.topics.subscribed()))
 
     def admit(self, row, media, reason):
@@ -303,8 +303,10 @@ class _Channel:
         self.archive_wait.append(row["archive_wait_s"] * 1000)
         retention = feed.cfg.get("rig_retention", "full")
         if media is not None and transient_jpeg(retention, self.camera):
-            # Repeat stress tests only. The media writer keeps exact JPEGs at capture events.
+            # Only capture events keep an original. Preview readers share its immutable bytes.
             row["retention"] = retention
+            if self.rig.previews:
+                self.rig.previews.offer(row, jpeg)
         else:
             start = time.monotonic_ns()
             # Submit buffered writes. Per-JPEG writeback stalls allocation on a saturated SSD.
@@ -423,10 +425,14 @@ class RigFeed:
                     route.update(topics=channel.topics.topics, optical_frame=channel.topics.frame_id)
                 if channel.stream:
                     route["stream"] = channel.stream.url
-            previews = [name for name, ch in self.channels.items() if not ch.down and ch.outputs["preview"]]
-            if previews and feed.cfg.get("rig_retention", "full") == "full":
-                self.previews = PreviewReaders(self.rec.path, previews)
             pipeline = {"session_id": self.clock.session_id, "exposures": "exposures.jsonl", "cameras": routes}
+            retention = feed.cfg.get("rig_retention", "full")
+            previews = [name for name, ch in self.channels.items()
+                        if ch.outputs["preview"] and (not ch.down or retention == "checkpoints")]
+            if previews and "batch_jobs" not in self.rec.manifest:
+                self.previews = PreviewReaders(self.rec.path, previews, transient=retention != "full")
+                if self.previews.endpoint:
+                    pipeline["preview_socket"] = self.previews.endpoint
             if self.annotator is not None:
                 pipeline["annotation_pid"] = self.annotator.process.pid
             native = self.rec.path / "native.json"
@@ -639,6 +645,7 @@ class RigFeed:
         try:
             if self.previews:
                 self.previews.close()
+                self.rec.manifest.get("rig_pipeline", {}).pop("preview_socket", None)
             for channel in self.channels.values():
                 channel.close()
             if self.backend is not None:

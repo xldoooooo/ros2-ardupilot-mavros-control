@@ -52,11 +52,13 @@ experiment:
 | `summary.json` | `photos` 计 09，`photos_by_camera` 计各路照片。`per_camera` 分列期望、收到、投递、写入、解码、丢失、队列和延迟，给出相对路径 `frames_path`、`video_path` 与 `video_sha256`。`source_hz` 使用源时刻，`effective_hz` 使用实际接收时刻 |
 | `inventory.json` | 根清单等同主路清单，虚拟下载根为主路的 `public/`。各路清单在 `cameras/<outputs.path>/inventory.json`，配套独立的 `internal/`、`public/`。移动记录后按相对路径读取 |
 
-正式交付使用默认 `rig_retention: full`，保留所有原始图像。仅复测磁盘压力时可选 `events`，保留下视全部 JPEG、侧路抓拍原片和各路完整录像。侧路录像区间内的其他 JPEG 在内存验签后交给编码器，`retention: events` 的记录只保证抓拍处有同名文件。其余曝光对照 `exposures.jsonl` 的摘要，用 `seq` 找到 `pts_ms` 后查录像。此模式无法重新逐张核验所有侧路 JPEG 的字节，不能替代全量原片交付。
+### 原片保留范围
 
-两厂高频压力复测可显式设 `rig_retention: checkpoints`。须启用多路巡检并开启下视同步录像。录像窗口内，每路按装配原尺寸、原频率实际曝光并交付。标为 `retention: checkpoints` 的原始 JPEG 通过内存传给录像器，记录逐帧 SHA-256 和 `jpeg_bytes`。仅在抓拍处写回同一曝光的下视及双侧 JPEG。三路原片必须可读且符合摘要。未录像的镜头和录像窗口外的下视仍按 `full` 落盘。
+正式验收、专项压力测试和数据集制作用 `--rig-retention full` 或 `rig_retention: full`，保留所有原始图像。视觉算法研究和定位故障复现可选 `events`，保留下视全部 JPEG、侧路抓拍原片和各路完整录像。侧路录像区间内的其他 JPEG 在内存验签后交给编码器，`retention: events` 的记录只保证抓拍处有同名文件。其余曝光对照 `exposures.jsonl` 的摘要，用 `seq` 找到 `pts_ms` 后查录像。此模式无法重新逐张核验所有侧路 JPEG 的字节，不能替代全量原片交付。
 
-复核时对照曝光日志和录像逐帧索引，再解码检查全部 PTS、尺寸及计数。UE 观察导出的 `events_only` 统计走内存的曝光，抓拍原片的字节核验由本模块独立执行。覆盖报告标记 `stress_only: true`，`valid_originals` 只统计检查点标牌。此模式不能用于主验收、逐帧算法回放或任意时刻的原片取证。
+新建 04 自动巡检预设默认使用 `rig_retention: checkpoints`，适合日常开发、功能回归和参数对照。须启用多路巡检并开启下视同步录像。录像窗口内，每路按装配原尺寸、原频率实际曝光并交付。标为 `retention: checkpoints` 的原始 JPEG 通过内存传给录像器，记录逐帧 SHA-256 和 `jpeg_bytes`。仅在抓拍处写回同一曝光的下视及双侧 JPEG。三路原片必须可读且符合摘要。未录像的镜头和录像窗口外的下视仍按 `full` 落盘。
+
+复核时对照曝光日志和录像逐帧索引，再解码检查全部 PTS、尺寸及计数。UE 观察导出的 `events_only` 统计走内存的曝光，抓拍原片的字节核验由本模块独立执行。两个精简档沿用历史报告字段 `stress_only: true`，表示采集完整性待核。`valid_originals` 只统计检查点标牌。两个精简档均不能替代全量验收或任意时刻的侧路原片取证。下视逐帧算法回放可用 `events` 或 `full`，`checkpoints` 仅保留部分下视原片。
 
 ### 从离线分包恢复原片
 

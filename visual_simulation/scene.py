@@ -98,8 +98,11 @@ def load_scene(name_or_path="standard", *, rig=None) -> dict:
         # beds for the shared rows or silently keep a route from an old revision.
         if scene.get("version") != 1:
             raise ValueError(f"不支持的场景版本 {scene.get('version')}")
-        # Preserve the archived mesh revision when replaying an expanded scene.
-        rebuilt = layout_scene(scene_layout(scene), mesh_version=scene["world"]["crop"].get("mesh_version"), rig=rig)
+        # A missing revision on an expanded archive means v1. A new L1 above uses today's default.
+        version = scene["world"]["crop"].setdefault("mesh_version", 1)
+        if version is None:
+            raise ValueError("存档场景的原生几何版本不能为空")
+        rebuilt = layout_scene(scene_layout(scene), mesh_version=version, rig=rig)
         for key in ("body", "boxes", "crop", "origin"):
             if scene["world"].get(key) != rebuilt["world"].get(key):
                 raise ValueError(f"world.{key} 与布局不符，请编辑布局后重新生成物理场景")

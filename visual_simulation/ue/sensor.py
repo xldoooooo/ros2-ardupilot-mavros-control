@@ -100,7 +100,9 @@ def viewer(site, sensors, output, port=None, *, camera_rig=None, observer=False,
     """Launch Linux Vulkan or wait for an explicitly requested loopback replay peer."""
     with socket.create_server(("127.0.0.1", port or 0), backlog=1) as server:
         address = server.getsockname()[1]
-        process = None
+        isolated = port is None and os.getuid() == 0
+        process = connection = None
+        failure = None
         try:
             if port is None:
                 if not os.getenv("VISUAL_SIM_UE") or not os.getenv("VISUAL_SIM_UE_DATA"):
@@ -120,12 +122,13 @@ def viewer(site, sensors, output, port=None, *, camera_rig=None, observer=False,
                 if camera_rig:
                     args.append(f"-CameraRig={camera_rig}")
                 (output / "options.txt").write_text("\n".join(args[1:]) + "\n", encoding="utf-8")
-                if os.getuid() == 0:
+                if isolated:
                     # SITL is PID 1 as mapped root. Keep its private network and drop
                     # namespace privileges for Unreal, restoring the host user's UID.
-                    from ..sitl.isolation import check_namespace
+                    from ..sitl.isolation import check_namespace, check_stop
 
                     check_namespace()
+                    check_stop()
                     uid = Path("/proc/self/uid_map").read_text().split()[1]
                     gid = Path("/proc/self/gid_map").read_text().split()[1]
                     args = ["unshare", f"--map-user={uid}", f"--map-group={gid}", "--", *args]
@@ -141,6 +144,9 @@ def viewer(site, sensors, output, port=None, *, camera_rig=None, observer=False,
                 except TimeoutError:
                     if process.poll() is not None:
                         raise RuntimeError(f"UE 在连接前退出，见 {output / 'ue-stdout.log'}")
+                    if isolated:
+                        # Mission.wait cannot observe a stop until the sensor is ready.
+                        check_stop()
             with connection:
                 server.close()
                 channel = Channel(connection)
@@ -148,6 +154,10 @@ def viewer(site, sensors, output, port=None, *, camera_rig=None, observer=False,
                     yield channel
         finally:
             if process:
+                if isolated and connection is None and process.poll() is None:
+                    # No accepted channel exists yet to signal EOF to this child.
+                    server.close()
+                    process.terminate()
                 try:
                     code = process.wait(timeout=VIEWER_EXIT_GRACE_S)
                 except subprocess.TimeoutExpired:
@@ -156,7 +166,13 @@ def viewer(site, sensors, output, port=None, *, camera_rig=None, observer=False,
                     code = process.wait()
                 (output / "ue.rc").write_text(f"{code}\n")
                 if code:
-                    print(f"警告 · UE 进程退出码 {code}，请检查 {output / 'ue.log'}", flush=True)
+                    # Linux Shipping can disable -abslog. Always retain the actual child's stdout.
+                    log = "ue.log" if (output / "ue.log").is_file() else "ue-stdout.log"
+                    failure = f"UE 进程退出码 {code}，请检查 {output / log}"
+                    print(f"警告 · {failure}", flush=True)
+        # Do not replace the original connection error or an explicit stop during startup.
+        if failure:
+            raise RuntimeError(failure)
 
 
 class Exposure:
@@ -381,8 +397,6 @@ def main():
             with viewer(args.farm, args.sensors, output, args.port, observer=args.observer, mega=args.mega) as channel:
                 summary = replay(channel, args.replay, args.farm, args.sensors, output,
                                  start=args.start, count=args.count, stride=args.stride)
-        if args.port is None and (output / "ue.rc").read_text().strip() != "0":
-            raise RuntimeError("UE 退出异常，已保留交付记录与 ue.rc")
         print(json.dumps(summary, indent=2))
     except (ValueError, TypeError, OSError, RuntimeError, KeyError) as exc:
         parser.error(f"UE 图像回读失败  {exc}")

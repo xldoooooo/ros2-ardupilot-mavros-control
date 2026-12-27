@@ -10,6 +10,13 @@ from .disturbances import validate as validate_disturbances
 
 EXPERIMENTS = Path(__file__).with_name("experiments")
 
+# Shared labels for the preflight and editor. Only JPEG retention changes.
+RIG_RETENTION = {
+    "checkpoints": "日常巡检 · 各路仅留抓拍时刻原片",
+    "events": "视觉研究与定位复现 · 下视全留，其余仅留抓拍原片",
+    "full": "正式验收、专项压力测试与数据集 · 保留全部原片",
+}
+
 # Field reference from the saved refresh installation. This is a constant origin
 # convention in the downstream FCU odometry, not another body-frame lever arm.
 REFRESH_OFFSET = [0.085, -0.0315, 0.060]
@@ -32,7 +39,7 @@ DEFAULTS = {
     "gimbal_fps": 30,  # Independent virtual side camera, always 1920 x 1080.
     "camera_rig": None,  # A versioned rig selects the multi-instance path explicitly.
     "sensors": "all",
-    "rig_retention": "full",  # Only repeat stress runs may omit non-capture originals.
+    "rig_retention": "full",  # Preserve records and experiments predating the 04 daily preset.
     "cruise_m_s": None,  # An optional per-run straight speed limit, never written to stored profiles.
     "calibration": None,
     "offset": REFRESH_OFFSET,
@@ -135,20 +142,25 @@ def experiment_fields(path=None, *, base=None):
         data = deepcopy(path)
     else:
         path = Path(path).expanduser()
+        if base is not None and (path.suffix or len(path.parts) > 1):
+            path = base / path
         if not path.is_file() and not path.suffix and path.name == str(path):
             path = EXPERIMENTS / f"{path}.yaml"
         base = path.parent
         data = yaml.safe_load(path.read_text(encoding="utf-8"))
-        # Old recording snapshots predate rectification and always contained raw frames.
-        if (path.name == "experiment.yaml" and (path.parent / "manifest.json").is_file()
-                and isinstance(data, dict) and isinstance(data.get("video"), dict)):
-            data["video"].setdefault("rectify", False)
+        # Never inherit a newer preset's retention or rectification in an old snapshot.
+        if path.name == "experiment.yaml" and (path.parent / "manifest.json").is_file() and isinstance(data, dict):
+            data.setdefault("rig_retention", "full")
+            if isinstance(data.get("video"), dict):
+                data["video"].setdefault("rectify", False)
     if not isinstance(data, dict):
         raise TypeError("实验需要 YAML 对象")
     if data.get("base") == "inspection04":
         # The UE preset shares the authored mission. Never follow a user-provided file chain.
         del data["base"]
         fields = yaml.safe_load((EXPERIMENTS / "inspection04.yaml").read_text(encoding="utf-8"))
+        if not data.get("inspection", fields["inspection"]) or not data.get("camera_rig", fields["camera_rig"]):
+            fields.pop("rig_retention", None)
         data = {**fields, **data}
     for key in ("calibration", "camera_rig"):
         if base is not None and isinstance(data.get(key), str):
@@ -243,13 +255,14 @@ def rig_differences(cfg):
                 value = actual[name][key]
                 if value != expected[key]:
                     differences.append(f"{name} {value} {unit}，标准 {expected[key]} {unit}")
-    grid = imaging["video"].get("ue_mega", 0)
-    if video["backend"] == "ue" and video.get("ue_mega", 0) != grid:
-        differences.append(f"UE 光照网格 {video.get('ue_mega', 0)}，标准 {grid}")
+    # Absence omits -Mega entirely. An explicit zero enables full-resolution MegaLights.
+    grid = imaging["video"].get("ue_mega")
+    if video["backend"] == "ue" and video.get("ue_mega") != grid:
+        differences.append(f"MegaLights {video.get('ue_mega', '关闭')}，标准 {grid if grid is not None else '关闭'}")
     return differences
 
 
-def load_experiment(path=None, *, camera_rig=None, sensors=None, backend=None):
+def load_experiment(path=None, *, camera_rig=None, sensors=None, backend=None, rig_retention=None):
     """Merge a full or partial YAML experiment into fresh independent defaults."""
     cfg = deepcopy(DEFAULTS)
     data = experiment_fields(path)
@@ -272,11 +285,13 @@ def load_experiment(path=None, *, camera_rig=None, sensors=None, backend=None):
         cfg["camera_rig"] = camera_rig
     if sensors is not None:
         cfg["sensors"] = sensors
+    if rig_retention is not None:
+        cfg["rig_retention"] = rig_retention
     retention = cfg["rig_retention"]
-    if retention not in ("full", "events", "checkpoints"):
+    if not isinstance(retention, str) or retention not in RIG_RETENTION:
         raise ValueError("rig_retention 仅支持 full、events 或 checkpoints")
     if retention != "full" and (cfg["camera_rig"] is None or not cfg["inspection"]):
-        raise ValueError(f"rig_retention: {retention} 仅用于已开启 camera_rig 和巡检录像的复测")
+        raise ValueError(f"rig_retention: {retention} 需要 camera_rig 和巡检录像")
     if cfg["camera_rig"] is not None:
         _configure_rig(cfg, data.get("video", {}))
     elif cfg["sensors"] != "all" or sensors is not None:

@@ -531,7 +531,10 @@ def _manual_options(profile, *, native, imaging, rig, search, shared):
             fields.update(inspection04_imaging(imaging))
         else:
             fields["camera_rig"] = rig
-            fields.setdefault("video", {}).update(backend=imaging, rectify=True, residual_px=0)
+            video = fields.setdefault("video", {})
+            video["backend"] = imaging
+            if rig is None:
+                video.update(rectify=True, residual_px=0)
     return fields
 
 
@@ -659,9 +662,14 @@ def choose_session(owner):
             hint.setText(f"保留当前场景，布局不可用 · {exc}")
             return
         source = str(Path(path).resolve())
-        if scenes.findData(source) < 0:
-            scenes.addItem(f"{survey['layout_id']} · r{survey['revision']} · {scene['layout_hash'][:8]}", source)
-        scenes.setCurrentIndex(scenes.findData(source))
+        title = f"{survey['layout_id']} · r{survey['revision']} · {scene['layout_hash'][:8]}"
+        index = scenes.findData(source)
+        if index < 0:
+            index = scenes.count()
+            scenes.addItem(title, source)
+        else:
+            scenes.setItemText(index, title)
+        scenes.setCurrentIndex(index)
         hint.setText(f"已导入 {len(scene['waypoints'])} 个航点 · 以预检冻结的修订为准")
 
     def import_rig():

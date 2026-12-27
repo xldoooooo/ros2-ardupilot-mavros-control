@@ -116,6 +116,7 @@ def test_bulk_line_history_after_shutdown_preserves_every_row(tmp_path, monkeypa
     assert [r["frame"] for r in iter_streams(tmp_path, "line")] == list(range(50))
     stats = rec.manifest["timeline_writer"]
     assert stats["peak_bytes"] <= 128 and stats["written"] == 51 and not stats["rejected"]
+    assert 0 < stats["live_peak_bytes"] < stats["peak_bytes"]
 
 
 def test_disk_failure_does_not_interrupt_cleanup_or_publish_success(tmp_path, monkeypatch):

@@ -41,7 +41,7 @@ from ..line.overlay import image_result
 from ..metrics import aligned_time, export, series
 from ..preflight import describe, prepare, resources
 from ..recording import Recording, write_json
-from ..replay import check_recording, recording_inputs
+from ..replay import check_recording, recorded_metrics, recording_inputs, same_exposure
 from ..scene import SCENES, load_scene, save_scene
 from .editor import ConfigDialog, PosePanel, SceneTable
 from .evidence import Evidence
@@ -49,7 +49,7 @@ from .gimbal import GimbalPanel
 from .image_view import CameraView
 from .map_view import MapView, prepare_track
 from .processes import Child, explorer, prepare_run, run_name
-from .rig_replay import RigPanel
+from .rig_replay import ExposureIndex, RigPanel
 from .routes import compare_routes, replay_routes
 from .settings import (
     CORRECTION,
@@ -141,7 +141,7 @@ class WorkbenchWindow(QMainWindow):
         self.scene_path = None
         self.camera = load_camera(camera)
         self.renderer = None
-        self.record = self.other = self.video = None
+        self.record = self.other = self.other_index = self.video = None
         self.frame_details = None
         self.result_count = 0
         self.pending = None
@@ -534,7 +534,10 @@ class WorkbenchWindow(QMainWindow):
         self.import_log.setEnabled(self.editing and selection == QUICK)
         self.clone.setEnabled(replaying and not running)
         self.review.setEnabled(replaying and not running and bool(self.record.manifest["experiment"].get("inspection")))
-        self.volumes.setEnabled(replaying and not running and bool(self.record.manifest["scene"].get("world", {}).get("crop")))
+        record = self.record.manifest if replaying else {}
+        self.volumes.setEnabled(not running and record.get("mode") == "sitl" and record.get("status") != "running"
+                                and bool(record["scene"].get("world", {}).get("layout"))
+                                and bool(record["experiment"].get("camera_rig")))
         self.overlay_file.setEnabled(replaying and not running)
         self.back.setVisible(not self.editing)
         self.back.setEnabled(not running)
@@ -699,7 +702,8 @@ class WorkbenchWindow(QMainWindow):
             if not self.load_scene(defaults["scene"]):
                 return
             self.seed = self.editor.seed = seed
-            self.options = options
+            # This preset belongs to the example, not to the next scene.
+            self.options = self.defaults = options
             self._match_mode()
             self.set_camera(camera)
             self.tip.setText(f"13.22 米 · {case['title']}    选择“启动实验”在本机隔离 SITL 完成起飞、三航点和降落。")
@@ -784,7 +788,9 @@ class WorkbenchWindow(QMainWindow):
     def configure(self):
         dialog = Settings(self, self.options, self.seed)
         if dialog.exec():
-            self.options = dialog.options
+            # Applying an unchanged dialog must not pin today's defaults across mode changes.
+            if dialog.options != self.options:
+                self.options = dialog.options
             needs_sitl = self.options["video"]["backend"] != "opencv" or self.options["inspection"]
             self._match_mode(1 if needs_sitl else self.mode.currentIndex())
             self.seed = self.editor.seed = dialog.seed.value()
@@ -803,6 +809,11 @@ class WorkbenchWindow(QMainWindow):
 
     def _scene_changed(self, scene):
         self.banner.hide()
+        if self.editing and scene.get("layout_hash") and self.options is not self.defaults:
+            try:
+                scene = self.editor.replan(self.options["camera_rig"] if self.options["inspection"] else None)
+            except FILE_ERRORS as exc:
+                self.warn(f"当前装配无法生成计划，仍显示原航线 · {exc}")
         self.map.set_scene(scene, reset=False)
         self.controls()
         try:
@@ -902,7 +913,7 @@ class WorkbenchWindow(QMainWindow):
         self.nearest.hide()
         if self.video:
             self.video.close()
-        self.video = self.record = self.other = None
+        self.video = self.record = self.other = self.other_index = None
         self.sidecar = []
         self.results = {}
         self.evidence.set_records(None, None)
@@ -994,7 +1005,7 @@ class WorkbenchWindow(QMainWindow):
         if not metrics.is_file():
             return
         try:
-            near = json.loads(metrics.read_text(encoding="utf8")).get("clearance")
+            near = recorded_metrics(record.path, record.manifest).get("clearance")
             if near:
                 self.nearest_time = float(near["t"])
                 self.nearest.setText(f'最小净空 {near["clearance_m"]:.3f} m')
@@ -1066,11 +1077,17 @@ class WorkbenchWindow(QMainWindow):
     def compare_to(self, path):
         try:
             other = Recording(_directory(path)) if path else None
+            index = None
             if other:
-                identity = check_recording(other.path, other.manifest)
+                identity, rig = recording_inputs(other.path, other.manifest)
+                if rig:
+                    other.manifest["experiment"]["camera_rig"] = rig
+                    index = ExposureIndex(other)
+                    if not index.session:
+                        index.refresh()  # Only legacy records need the log to identify their session.
                 if identity["warnings"]:
                     self.warn("对比记录 · " + " · ".join(identity["warnings"]))
-            self.other = other
+            self.other, self.other_index = other, index
         except FILE_ERRORS as exc:
             self.warn(f"无法读取对比记录  {exc}")
             return
@@ -1183,15 +1200,16 @@ class WorkbenchWindow(QMainWindow):
         else:
             source, image_t = self.record, t
         frame = _frame_at(source, image_t)
-        if source is self.record and self.rig_panel.index and frame is not None:
+        index = self.rig_panel.index if source is self.record else self.other_index
+        if index and frame is not None:
             try:
                 name = frame["camera_id"]
-                if self.rig_panel.index.cameras[name]["role"] != "navigation":
+                if index.cameras[name]["role"] != "navigation":
                     raise ValueError("下视帧来源不符")
-                self.rig_panel.index.validate(name, frame)
-                if self.rig_panel.event:
+                index.validate(name, frame)
+                if source is self.record and self.rig_panel.event:
                     expected = self.rig_panel.event[1]["images"][name]
-                    if any(frame[k] != expected[k] for k in ("exposure_ns", "seq", "sha256", "sample_ns")):
+                    if not same_exposure(expected, frame):
                         raise ValueError("抓拍与下视帧非同次曝光")
             except (ImportError, *FILE_ERRORS) as exc:
                 frame = None
@@ -1212,8 +1230,10 @@ class WorkbenchWindow(QMainWindow):
             elif frame.get("retention") == "checkpoints" and not (source.path / frame["path"]).is_file():
                 if index and self.rig_panel.event:
                     self.image.clear("检查点下视原片缺失")
+                elif index:
+                    self.rig_panel.transient(self.image, frame, results)
                 else:
-                    self.image.clear("复测普通帧未留原片，请在 A 路回放归档录像")
+                    self.image.clear("本帧未留原片，请将该航次作为 A 路打开以回放录像")
             else:
                 self.image.recorded(source, frame, results)
             self._performance(source, frame)
@@ -1512,10 +1532,12 @@ class WorkbenchWindow(QMainWindow):
         self.controls()
         if self.experiment.stopping:
             self.tip.setText(f"{job} 已停止 · {output}")
+        elif job == "批次预检" and not self.closing:
+            if code:
+                self.warn(self.experiment.last_line or f"{job} 退出码 {code}")
+            details(self, job, self.evidence.log.toPlainText())
         elif code:
             self.warn(self.experiment.last_line or f"{job} 退出码 {code}")
-        elif job == "批次预检" and not self.closing:
-            details(self, "批次预检", self.evidence.log.toPlainText())
         elif job == EXPLORE:
             self.tip.setText("场景探索已结束。请通过场景菜单导入 UE 导出的布局。")
         else:

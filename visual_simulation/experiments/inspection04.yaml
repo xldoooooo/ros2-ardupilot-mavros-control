@@ -6,6 +6,8 @@ correction: multi
 tag_search: true
 search_forward_clearance_m: 0.6
 inspection: true
+# Routine inspection keeps all video. Use full for acceptance, stress tests and datasets.
+rig_retention: checkpoints
 camera_rig: "04"
 sensors: all
 video: {backend: egl}

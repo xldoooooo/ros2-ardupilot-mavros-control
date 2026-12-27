@@ -325,6 +325,9 @@ class SceneTable(QWidget):
 
     @property
     def dirty(self):
+        if self.layout_data and self.saved is not None:
+            # The saved L1 contains the authored layout, not the selected rig's derived route.
+            return self.saved.get("world", {}).get("layout") != self.layout_data
         return self.saved != self.scene
 
     @property
@@ -354,6 +357,14 @@ class SceneTable(QWidget):
         self.redo_stack.clear()
         self.refresh()
         self.changed.emit(scene)
+
+    def replan(self, rig):
+        """Refresh the active layout without recording a rig change as an edit."""
+        planned = load_scene(self.scene, rig=rig)
+        if planned["inspection_plan"] != self.scene["inspection_plan"]:
+            self.scene = planned
+            self.refresh()
+        return self.scene
 
     def commit(self, proposal, *, select=None):
         """Validate and publish one atomic edit, preserving the prior valid revision on failure."""

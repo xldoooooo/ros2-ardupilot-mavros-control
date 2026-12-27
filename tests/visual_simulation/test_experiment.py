@@ -48,18 +48,37 @@ def test_invalid_experiment(value):
 def test_backend_change_matches_standard_mission_and_manual_imaging():
     egl = load_experiment("inspection04")
     ue = load_experiment("inspection04-ue")
+    assert egl["rig_retention"] == ue["rig_retention"] == "checkpoints"
     assert load_experiment("inspection04", backend="ue") == load_experiment(egl, backend="ue") == ue
     assert load_experiment("inspection04-ue", backend="egl") == load_experiment(ue, backend="egl") == egl
     for backend, preset in (("egl", egl), ("ue", ue)):
         manual = load_experiment(inspection04_imaging(backend))
+        assert manual["rig_retention"] == "full"
         assert not manual["inspection"] and not rig_differences(preset)
         assert manual["video"] == preset["video"] and manual["camera_rig"] == preset["camera_rig"]
+
+
+def test_daily_retention_keeps_explicit_choices_and_legacy_snapshots(tmp_path):
+    daily = load_experiment("inspection04")
+    full = load_experiment("inspection04", rig_retention="full")
+    assert full == dict(daily, rig_retention="full")
+    assert load_experiment({"base": "inspection04", "rig_retention": "events"}) == dict(daily, rig_retention="events")
+    assert load_experiment({"base": "inspection04", "inspection": False})["rig_retention"] == "full"
+    assert load_experiment({k: v for k, v in daily.items() if k != "rig_retention"}) == full
+    (tmp_path / "manifest.json").write_text("{}")
+    profile = tmp_path / "experiment.yaml"
+    profile.write_text("base: inspection04\n")
+    assert load_experiment(profile) == full
 
 
 def test_comparison_and_frozen_mount_are_explicit_and_not_replaced(tmp_path):
     comparison = load_experiment("inspection04", backend="ue", camera_rig="04")
     assert comparison["camera_rig"] == load_rig("04")
     assert "8333.333 µs，标准 2564.884 µs" in " ".join(rig_differences(comparison))
+    assert "MegaLights 关闭" in " ".join(rig_differences(comparison))
+    full_grid = load_experiment(comparison)
+    full_grid["video"]["ue_mega"] = 0
+    assert "MegaLights 0" in " ".join(rig_differences(full_grid))
     assert load_experiment(comparison, backend="ue") == comparison
     draft = editable_rig("04-ue")
     draft["mounts"][0]["T_parent_mount"][0][3] += .002

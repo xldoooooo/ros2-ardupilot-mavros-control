@@ -78,6 +78,7 @@ def test_four_modes_share_frozen_inputs_and_only_launch_on_demand(bench, tmp_pat
         assert bench._input() == baseline
         bench.preflight.click()
         assert dialogs[-1] == preflight.describe(baseline, output=tmp_path)
+        assert ("科研照明 · MegaLights 2" in dialogs[-1]) == (backend == "ue")
     assert not launches and not list(tmp_path.iterdir())
     bench.start.click()
     assert "VISUAL_SIM_UE" in bench.message.text() and not launches
@@ -94,6 +95,12 @@ def test_four_modes_share_frozen_inputs_and_only_launch_on_demand(bench, tmp_pat
     monkeypatch.setenv("DISPLAY", ":99")
     modes.setCurrentText("后台实验")
     bench.resume = tmp_path
+    bench.preflight.click()
+    _, preview = launches.pop()
+    assert "--preflight" in preview
+    bench.evidence.log.setPlainText("站点 A 缺少布局\n站点 B 缺少镜头")
+    bench._done(1)
+    assert dialogs[-1] == "站点 A 缺少布局\n站点 B 缺少镜头"
     bench.start.click()
     assert not bench.experiment.processEnvironment().contains("DISPLAY")
     _, args = launches.pop()
@@ -110,6 +117,49 @@ def test_four_modes_share_frozen_inputs_and_only_launch_on_demand(bench, tmp_pat
     assert load_layout(layout) == load_layout(source)
     bench._done(0)
     assert bench.editing and not launches
+
+
+def test_unchanged_settings_and_tag_example_keep_scene_defaults(bench, monkeypatch):
+    """Confirming a dialog must not pin the multi-camera rig in a sample or a tag example."""
+    from visual_simulation.workbench.settings import Settings
+
+    monkeypatch.setattr(Settings, "exec", lambda dialog: dialog.accept() or dialog.result())
+    bench.configure()
+    for label in ("几何样例", "定姿样例"):
+        bench.mode.setCurrentText(label)
+        assert bench._input()["mode"] == "sample"
+        assert not bench.options["camera_rig"]
+    bench.mode.setCurrentText("本地 SITL")
+    assert bench._input()["experiment"]["inspection"]
+    bench.load_tag_example(bench.tag_plan["cases"][1])
+    assert bench.options["correction"] == "single"
+    assert bench.load_scene(LAYOUTS / "pair-closed.json")
+    assert bench._input()["experiment"] == load_experiment("inspection04")
+
+
+def test_changed_mount_replans_the_map_and_rows_without_editing_the_layout(bench, monkeypatch):
+    assert bench.load_scene(LAYOUTS / "pair-closed.json")
+    editor = bench.editor
+    before = editor.scene
+    index = next(i for i, p in enumerate(before["waypoints"]) if p["kind"] == "calibration")
+    editor.select("waypoints", index)
+    assert editor.commit(dict(editor.layout_data, revision=editor.layout_data["revision"] + 1))
+    moved = editable_rig("04")
+    next(c for c in moved["instances"] if c["role"] == "navigation")["T_mount_camera"][0][3] += .003
+    options = load_experiment("inspection04", camera_rig=moved)
+    dialog = SimpleNamespace(exec=lambda: True, options=options, seed=SimpleNamespace(value=lambda: 42))
+    monkeypatch.setattr("visual_simulation.workbench.window.Settings", lambda *_: dialog)
+    bench.configure()
+    planned = bench._input()["scene"]
+    assert editor.dirty and "waypoints" not in editor.layout_data["route"]
+    assert bench.map.scene["waypoints"] == planned["waypoints"] != before["waypoints"]
+    assert float(editor.table.item(index, list(editor.fields).index("x")).text()) == planned["waypoints"][index]["x"]
+    editor.history(True)
+    assert not editor.dirty and editor.scene["waypoints"] == planned["waypoints"]
+    editor.history(False)
+    assert editor.dirty and editor.scene == planned
+    editor.saved = None  # An imported layout draft has no saved scene yet.
+    assert editor.dirty
 
 
 def test_edit_round_trip_and_rejected_layout_preserves_previous_revision(bench, tmp_path, monkeypatch):
@@ -218,8 +268,9 @@ def test_v5_selector_preserves_valid_map_after_bad_import_and_resolves_the_selec
     assembly = tmp_path / "camera_rig.json"
     moved = editable_rig("04")
     next(m for m in moved["mounts"] if m["mount_id"] == "gimbal2")["T_parent_mount"][0][3] += .003
+    next(c for c in moved["instances"] if c["role"] == "navigation")["output_mode"] = "raw"
     frozen = save_rig(moved, assembly)
-    choices = iter((source, bad, assembly, bad))
+    choices = iter((source, source, bad, assembly, bad))
     monkeypatch.setattr("visual_simulation.station.QFileDialog.getOpenFileName", lambda *_a: (str(next(choices)), ""))
     selected = []
 
@@ -245,6 +296,13 @@ def test_v5_selector_preserves_valid_map_after_bad_import_and_resolves_the_selec
         assert rig.isEnabled() and rig.currentData() == "04"
         confirm.click()
         assert "v5-edit r45" in review.toPlainText() and "8333.333" in review.toPlainText()
+        count = scenes.count()
+        source.write_text(json.dumps(dict(custom, revision=46)))
+        imported.click()
+        assert "r46" in scenes.currentText() and scenes.count() == count
+        assert confirm.text() == "预检"
+        confirm.click()
+        assert "v5-edit r46" in review.toPlainText()
         observer.click()
         assert "启动" in confirm.text() and not dialog.result()
         backend.setCurrentIndex(backend.findData("ue"))
@@ -274,11 +332,13 @@ def test_v5_selector_preserves_valid_map_after_bad_import_and_resolves_the_selec
     monkeypatch.setattr(QDialog, "exec", inspect_dialog)
     try:
         choose_session(owner)
-        assert selected[2]["experiment"]["camera_rig"]["aircraft_id"] == "01"
+        assert selected[3]["experiment"]["camera_rig"]["aircraft_id"] == "01"
         assert selected[-1]["experiment"]["camera_rig"] == frozen
-        assert [s["experiment"]["video"]["backend"] for s in selected] == ["egl", "ue", "egl", "ue"]
+        assert not selected[-1]["experiment"]["video"]["rectify"]
+        assert [s["experiment"]["video"]["backend"] for s in selected] == ["egl", "egl", "ue", "egl", "ue"]
         assert not any(s["experiment"]["inspection"] for s in selected)
-        assert {s["scene"]["layout_hash"] for s in selected} == {load_scene(source)["layout_hash"]}
+        assert selected[0]["scene"]["layout_hash"] != selected[1]["scene"]["layout_hash"]
+        assert {s["scene"]["layout_hash"] for s in selected[1:]} == {load_scene(source)["layout_hash"]}
     finally:
         owner.close()
         app.processEvents()

@@ -116,7 +116,8 @@ function changeRound() {
   const title = record.planned.aisles ? record.planned.aisles+" 廊巡检" : record.layout || record.name;
   by("title").textContent = [farmName(record.farm), title].filter(Boolean).join(" · ");
   by("subtitle").textContent = [record.backend?.toUpperCase(), record.legacy ? "旧双路" : "机型 " + record.aircraft,
-    record.layout, record.layout_revision && "r" + record.layout_revision, "种子 " + record.seed].filter(Boolean).join("   /   ");
+    record.layout, record.layout_revision && "r" + record.layout_revision, "种子 " + record.seed,
+    !record.legacy && record.rig_retention && "原片策略 " + record.rig_retention].filter(Boolean).join("   /   ");
   const c = sortie.coverage, g = sortie.clearance;
   const kpi = (label, value, unit="", kind="") => `<div><small>${label}</small><b class="${kind}">${esc(value)}<i>${esc(unit)}</i></b></div>`;
   const count = key => `${graded ? c[key].filter(x => x.complete).length : "—"} / ${record.planned[key]}`;
@@ -133,9 +134,6 @@ function changeRound() {
     kpi("五球最小净空", g.clearance_m == null ? "—" : num(1000*g.clearance_m,3),"mm",g.collision?"bad":"") +
     kpi("实时倍率",num(record.timing.ratio,5),"×");
   const messages = unique([warning, ...record.warnings, record.error, sortie.error, ...record.capture_issues, ...sortie.receipt_issues,
-    record.rig_retention === "checkpoints" ?
-      "压力复测仅在检查点保留三路原片。录像时段的普通帧按 PTS 定位，覆盖结果仅适用于复测，不能用作全量原片验收。" :
-      record.events_only ? "压力复测仅保留下视全量原片和侧路抓拍。侧路普通帧按录像 PTS 定位。" : null,
     sortie.gates.recording === false ? "录像核账异常，请查看采集与交付。" : null,
     sortie.gates.receipts === false ? "检查点核验异常，请查看抓拍清单。" : null,
     sortie.gates.line === false ? "巡线存在有控制机会却零采用的检查区间，详见检查范围。" : null,
@@ -148,8 +146,11 @@ function changeRound() {
   by("warnings").innerHTML = messages.length ? `<p>${messages.map(esc).join("　·　")}</p>` : "";
   by("sync").className = "tag " + (record.legacy ? "warn" : "good");
   by("sync").textContent = record.legacy ? "独立时钟" : "按曝光纳秒对齐";
+  const scope = record.rig_retention === "checkpoints" ? "日常巡检在录像时段只留各路检查点原片。" :
+    record.events_only ? "视觉复现保留逐帧下视原片，其他录像通道只留抓拍原片。" : "全量档保留全部订阅原片。";
   by("basis").textContent = record.legacy ? "旧双路独立曝光，邻近帧仅供观察，显示时间差。点击照片查看原片。" :
-    "同一采集会话按源曝光对齐，架面与标牌按冻结计划标注。科研原片可点击查看，录像预览单列 PTS。";
+    scope + (record.events_only ? "正式全量原片验收需选 full。" : "") +
+    "点击“科研原片”查看 JPEG。录像按逐帧索引的 PTS 预览。";
   const p = sortie.points;
   options("lane", unique(p.map(point => point.aisle_id)).map(k => [k,k]),"全部走廊");
   options("level", unique(p.map(point => point.level)).sort((a,b)=>a-b).map(k => [k,`第 ${k} 层`]),"全部层位");
@@ -357,6 +358,9 @@ function cameraView(key, row, i, token) {
   }
   message.hidden = false;
   img.hidden = video.hidden = true;
+  img.onclick = img.onkeydown = null;
+  img.tabIndex = -1;
+  panel.title = "";
   if (!row || row.error) {
     message.textContent = row?.error || "此刻无曝光记录";
     label.textContent = row ? `#${row.seq} · 不可用` : "—";
@@ -380,6 +384,7 @@ function cameraView(key, row, i, token) {
     img.src = row.path;
     img.tabIndex = 0;
     img.onclick = () => {
+      if (revision !== token || img.hidden) return;
       by("detail").textContent = `${panel.title} · ${img.naturalWidth} × ${img.naturalHeight}`;
       by("full").href = row.path;
       by("detailImage").classList.remove("native");

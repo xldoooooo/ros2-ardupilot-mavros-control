@@ -20,7 +20,12 @@ from visual_simulation.camera_rig import load_rig
 from visual_simulation.cameras.schema import RIG_PRESETS as RIGS
 from visual_simulation.factory.multihall import world_from_layout
 from visual_simulation.recording import FLIGHT_FIELDS
-from visual_simulation.ue.bridge import bind_geometry, world_geometry
+from visual_simulation.ue.bridge import (
+    advance_replay_clock,
+    bind_geometry,
+    valid_replay_source,
+    world_geometry,
+)
 
 MAX_INT = (1 << 31) - 1  # UE's TArray and binary offsets are signed 32-bit.
 RECORD_BYTES = 20  # One organ index and one four-component displacement.
@@ -52,7 +57,7 @@ def _time(value):
 def _matches(row, scene):
     """Compare the declared binding on both the summary and each replay row."""
     # Legacy streams omitted the default scene. Revision and digest are always mandatory.
-    if (not isinstance(row, dict) or row.get("scene", "fuyang") != scene["farm"]
+    if (not isinstance(row, dict) or not valid_replay_source(row) or row.get("scene", "fuyang") != scene["farm"]
             or row.get("layout_id") != scene["layout_id"] or row.get("layout_hash") != scene["layout_hash"]
             or not _integer(row.get("layout_revision")) or row["layout_revision"] != scene["revision"]
             or not all(isinstance(row.get(k), str) and row[k] for k in ("session_id", "rig_hash"))):
@@ -77,6 +82,8 @@ def _check_summary(report, scene, key):
     if (not _integer(report.get("schema_version")) or report["schema_version"] != 1
             or not _integer(report.get("state_count")) or not report["state_count"]
             or not isinstance(volumes, list) or not volumes or not _matches(report, scene)
+            or (("run_id" in report or "origin_source_ns" in report)
+                and type(report.get("origin_source_ns")) is not int)
             or report.get("scene") != scene["farm"]
             or report.get("generator_version", scene["generator_version"]) != scene["generator_version"]):
         raise ValueError(f"{key} incompatible replay summary")
@@ -106,7 +113,7 @@ def _check_summary(report, scene, key):
     return expected
 
 
-def _volume(header, size, scene, binding, total, previous):
+def _volume(header, size, scene, binding, total, clock):
     """Check a complete local index, retaining the session and time across volumes."""
     first = None
     spans = {}
@@ -115,9 +122,10 @@ def _volume(header, size, scene, binding, total, previous):
         for local, line in enumerate(lines):
             row = json.loads(line, object_pairs_hook=_object)
             if (not _matches(row, scene) or not _integer(row.get("frame")) or row["frame"] != local
+                    or ("run_id" in row and (not binding or "global_frame" not in row))
                     or ("global_frame" in row and (not _integer(row["global_frame"])
                                                    or row["global_frame"] != total + local))
-                    or not _time(row.get("t")) or row["t"] < previous
+                    or not advance_replay_clock(row, clock, legacy="run_id" not in row)
                     or not _integer(row.get("count")) or row["count"] > min(scene["organ_count"], 1_000_000)
                     or not _integer(row.get("offset_bytes")) or row["offset_bytes"] % RECORD_BYTES
                     or "captures" in row or "protocol_version" in row):
@@ -143,12 +151,13 @@ def _volume(header, size, scene, binding, total, previous):
                     raise ValueError(f"Overlapping sparse spans at {header.name} frame {local}")
             if first is None:
                 first = row["t"]
-            previous = row["t"]
             frames += 1
     if not frames or used != size:
         raise ValueError(f"Empty replay or unexpected payload length for {header.name}")
-    return dict(stem=header.stem, frames=frames, global_start=total, start_t=first, end_t=previous,
-                bin_bytes=size), binding
+    return {
+        "stem": header.stem, "frames": frames, "global_start": total,
+        "start_t": first, "end_t": clock["t"], "bin_bytes": size,
+    }, binding
 
 
 def _replay(folder, scene, include):
@@ -171,21 +180,22 @@ def _replay(folder, scene, include):
     hashes = report["sha256"] if report else {}
     binding = report
     volumes = []
-    previous = -float("inf")
+    clock = {}
+    if report and "origin_source_ns" in report:
+        clock["origin_source_ns"] = report["origin_source_ns"]
     total = 0
     for number in range(1, count + 1):
         stem = _stem(number)
         header = include(prefix + stem + ".jsonl", hashes.get(stem + ".jsonl"))
         payload = include(prefix + stem + ".bin", hashes.get(stem + ".bin"))
-        volume, binding = _volume(header, payload.stat().st_size, scene, binding, total, previous)
+        volume, binding = _volume(header, payload.stat().st_size, scene, binding, total, clock)
         if report and any(report["volumes"][number - 1][k] != v for k, v in volume.items()):
             raise ValueError(f"{key} frame count, time range or byte count differs for {stem}")
         volumes.append(volume)
         total += volume["frames"]
-        previous = volume["end_t"]
     if "run_id" not in binding:
         print(f"{key}: legacy replay without run_id, verify the original recording separately", file=sys.stderr)
-    return dict(states=total, start=volumes[0]["start_t"], end=previous, session=binding["session_id"],
+    return dict(states=total, start=volumes[0]["start_t"], end=clock["t"], session=binding["session_id"],
                 rig_hash=binding["rig_hash"], volumes=volumes,
                 **{k: binding[k] for k in ("run_id", "plan_hash") if binding.get(k)})
 

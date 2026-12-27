@@ -113,19 +113,102 @@ def test_disturbance_clock_does_not_extend_on_each_tick():
         load_experiment({"disturbances": [dict(plan[0], at_s=1)]})
 
 
+def test_batch_checkpoint_navigation_requires_matching_capture_index(tmp_path):
+    row = {
+        "status": "ok", "camera_id": "down", "seq": 7, "t": 11.25, "exposure_ns": 200, "sample_ns": 301,
+        "source_s": 10, "source_ns": 210, "sample_delta_ns": 10, "frame": 82, "session_id": "one", "rig_hash": "rig",
+        "path": "frames/0000008.jpeg", "retention": "checkpoints", "jpeg_bytes": 800, "sha256": "f" * 64,
+    }
+    frame = dict(row, source_frame=82, frame=8)
+    (tmp_path / "exposures.jsonl").write_text(json.dumps(row)+"\n")
+    summary = {"camera": {"frames": 1}}
+    for bad, scope in [(False, "checkpoints"), (True, "checkpoints"), (False, "full")]:
+        nav = dict(stream="frames", **frame)
+        if bad:
+            nav["source_frame"] += 1
+        (tmp_path / "timeline.jsonl").write_text(json.dumps(nav, separators=(",", ":"))+"\n")
+        issues = cli._missing_evidence(tmp_path, summary, {"rig_retention": scope}, True)
+        assert bool(issues) == (bad or scope == "full")
+
+
+def test_batch_retention_survives_matrix_expansion_and_backend_change(tmp_path):
+    path = tmp_path / "plan.yaml"
+    path.write_text("defaults: {mode: sitl, experiment: inspection04, overrides: {rig_retention: events}}\n"
+                    "matrix: {backend: [ue, egl], seed: [31, 42]}\ncases: [{name: one}]")
+    _, _, cases, _ = cli._batch_plan(path)
+    for case in cases:
+        values, _, _ = cli._resolve(path, case)
+        assert values["experiment"]["rig_retention"] == "events"
+    case = {"name": "daily", "experiment": "inspection04", "mode": "sitl"}
+    daily = cli._resolve(path, case)
+    full = cli._resolve(path, dict(case, rig_retention="full"))
+    assert daily[0]["experiment"]["rig_retention"] == "checkpoints"
+    assert full[0]["experiment"]["rig_retention"] == "full" and full[2] != daily[2]
+
+
+def test_batch_retention_has_one_precedence_for_both_spellings(tmp_path):
+    plan = {
+        "defaults": {"experiment": "inspection04", "overrides": {"rig_retention": "full"}},
+        "cases": [
+            {"name": "daily", "rig_retention": "checkpoints"},
+            {"name": "other", "overrides": {"sensors": "all"}},
+            {"name": "vision", "overrides": {"rig_retention": "events"}},
+        ],
+    }
+
+    def policies():
+        return [cli._resolve(tmp_path / "plan.yaml", c)[0]["experiment"]["rig_retention"] for c in cli._expand(plan)]
+
+    assert policies() == ["checkpoints", "full", "events"]
+    plan["matrix"] = {"rig_retention": ["events"]}
+    assert policies() == ["events"] * 3
+    plan["cases"][2]["rig_retention"] = "full"
+    with pytest.raises(ValueError, match="不一致"):
+        policies()
+
+
+def test_retention_only_case_keeps_control_overrides(tmp_path):
+    plan = {
+        "defaults": {"experiment": "inspection04", "overrides": {"strategy": "straight"}},
+        "cases": [
+            {"name": "top", "rig_retention": "events"},
+            {"name": "nested", "overrides": {"rig_retention": "events"}},
+            {"name": "clear", "rig_retention": "events", "overrides": {}},
+        ],
+    }
+    cases = [cli._resolve(tmp_path / "plan.yaml", c) for c in cli._expand(plan)]
+    assert [v["experiment"]["strategy"] for v, _, _ in cases] == ["straight", "straight", "line"]
+    assert cases[0][2] == cases[1][2] != cases[2][2]
+
+
+def test_relative_experiment_and_retention_file_are_resolved_beside_plan(tmp_path):
+    (tmp_path / "rig.yaml").write_text("base: inspection04\n")
+    (tmp_path / "keep.yaml").write_text("rig_retention: full\n")
+    path = tmp_path / "batch.yaml"
+    path.write_text("cases: [{name: trial, experiment: rig.yaml, overrides: keep.yaml}]")
+    case, = cli._batch_plan(path)[2]
+    assert cli._resolve(path, case)[0]["experiment"]["rig_retention"] == "full"
+    with pytest.raises(ValueError, match="rig_retention"):
+        cli._resolve(path, dict(case, rig_retention=None))
+
+
 def test_resume_after_interrupt_keeps_evidence(tmp_path, monkeypatch):
     plan = tmp_path / "plan.yaml"
     output = tmp_path / "out"
     plan.write_text(yaml.safe_dump({"matrix": {"seed": [3, 4]}, "cases": [{"name": "case"}]}))
     seen = []
 
-    def fake(mode, scene, camera, experiment, folder, seed):
+    def fake(mode, scene, camera, experiment, folder, seed, *, batch):
+        assert batch.jobs == 1
         seen.append(seed)
         folder.mkdir()
         status = "cancelled" if len(seen) == 2 else "complete"
         summary = {"status": status, "seed": seed, "mode": mode}
-        for file in ("manifest.json", "metrics.json"):
-            write_json(folder / file, summary)
+        write_json(folder / "manifest.json", summary)
+        write_json(folder / "metrics.json", dict(summary, camera={"frames": 1}))
+        (folder / "frames").mkdir()
+        (folder / "frames/one.jpeg").write_bytes(b"frame")
+        (folder / "timeline.jsonl").write_text('{"stream":"frames","path":"frames/one.jpeg"}\n')
         return 130 if status == "cancelled" else 0
 
     monkeypatch.setattr(cli, "run_experiment", fake)
@@ -247,5 +330,6 @@ def test_resume_rejects_changed_external_inputs(tmp_path):
     output = tmp_path / "run"
     assert cli._batch(plan, output) == 0
     settings.write_text("sample: {pose: [0, 0, 2, 0, 0, 0]}")
-    with pytest.raises(ValueError, match="不一致"):
-        cli._batch(plan, output, resume=True)
+    for preflight in (True, False):
+        with pytest.raises(ValueError, match="不一致"):
+            cli._batch(plan, output, resume=True, preflight=preflight)

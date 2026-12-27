@@ -232,7 +232,7 @@ def build_hall(world, source, output):
     rig = Rig(source)
     glb = _Writer(source, rig)
     layout = world["layout"]
-    version = world["crop"]["mesh_version"]
+    version = world["crop"].get("mesh_version", 1)  # Keep the original v1 cache key when the field was absent.
     tiers = {r["id"]: (r["first_lip_m"], r["pitch_m"], r["levels"]) for r in layout["racks"]}
     source_world = load_scene("strawberry_" + layout["farm"])["world"]
     parts = {p.name: p.mesh for p in rig.parts}

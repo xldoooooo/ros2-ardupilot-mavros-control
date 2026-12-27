@@ -12,11 +12,19 @@ import numpy as np
 from ground_station_core.upstream.mapping import parse_command
 
 from ..recording import sha256
-from ..replay import check_recording
+from ..replay import recording_inputs
 from .gimbal import FPS, HEIGHT, WIDTH
 from .originals import verify_volumes
 from .rounds import REJECTED, aggregate
 from .storage import _verify_rejected_photo, _verify_rejected_video
+
+
+def _effective_hz(required):
+    """A missing required measurement leaves the combined rate unknown."""
+    rates = [row.get("effective_hz") for row in required]
+    if any(type(hz) not in (float, int) or not math.isfinite(hz) or hz <= 0 for hz in rates):
+        return None
+    return min(rates, default=None)
 
 
 class MissedTarget(ValueError):
@@ -202,18 +210,17 @@ def _verify_round(record, manifest, root, summary, expected, require_search, ori
         _require("03" in statuses and frames, "缺少巡检或曝光证据")
     if rig:
         checklist = receipts(root, summary, manifest, route, photos, terminal, captures, frames, evidence)
-        rates = [c["effective_hz"] for c in summary["per_camera"].values()
-                 if c["required"] and c.get("effective_hz")]
+        required = (c for c in summary["per_camera"].values() if c["required"])
+        retention = summary.get("rig_retention", "full")
         return {"record": str(record), "command_id": summary["command_id"], "statuses": statuses,
-                "rig_retention": summary.get("rig_retention", "full"),
-                "stress_only": summary.get("rig_retention", "full") != "full",
+                "rig_retention": retention, "stress_only": retention != "full",
                 "stage_id": route["payload"]["id"], "ticket": summary["ticket"],
                 "directory": str(root.relative_to(record)),
                 "photos": [p for p in checklist if p["request_to_09_ms"] is not None],
                 "unreported_captures": [p for p in checklist if p["request_to_09_ms"] is None],
                 "frames": summary["frames"], "dropped": summary["dropped"],
                 "terminal_reason": terminal.get("reason"), "last_status": last_status,
-                "search": [e["phase"] for e in phases], "effective_hz": min(rates, default=0),
+                "search": [e["phase"] for e in phases], "effective_hz": _effective_hz(required),
                 "per_camera": summary["per_camera"], "photos_by_camera": summary["photos_by_camera"]}
     entries = json.loads((root / "inventory.json").read_text())
     inventory = {r["ftp_path"]: r for r in entries}
@@ -305,9 +312,14 @@ def verify(record, expected="08", *, require_search=False, originals=None):
     root = record / "media"
     manifest = json.loads((record / "manifest.json").read_text())
     summary = manifest["inspection"]
-    identity = check_recording(record, manifest) if manifest["experiment"].get("camera_rig") else None
+    multi = any(r.get("rig_hash") for r in manifest.get("inspections") or [summary])
+    identity = None
+    if multi or manifest["experiment"].get("camera_rig"):
+        identity, rig = recording_inputs(record, manifest)
+        _require(rig is not None, "多路巡检记录缺少冻结装配")
+        manifest["experiment"]["camera_rig"] = rig
     _require(expected in {"08", "0D"} and summary["terminal"] == expected, "巡检终态不符")
-    _require(originals is None or summary.get("rig_hash"), "原片分卷只能用于多相机记录")
+    _require(originals is None or multi, "原片分卷只能用于多相机记录")
     plan = manifest["experiment"].get("inspection_rounds", [])
     if not plan:
         result = _verify_round(record, manifest, root, summary, expected, require_search, originals)
@@ -341,7 +353,7 @@ def verify(record, expected="08", *, require_search=False, originals=None):
     ids = [r[k] for r in checks for k in ("stage_id", "command_id")]
     _require(len(set(ids)) == len(ids), "不同轮次复用 02/03 UUID")
     result = {"record": str(record), **summary, "command_id": checks[-1]["command_id"],
-              "effective_hz": min(r["effective_hz"] for r in checks), "inspections": checks}
+              "effective_hz": _effective_hz(checks), "inspections": checks}
     return _visible(result, identity)
 
 

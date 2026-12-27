@@ -25,9 +25,28 @@ def _snapshot(path):
 
 def _match(source, expected, label):
     """Older snapshots can omit identifiers. A conflicting declaration is never advisory."""
+    if not isinstance(source, dict):
+        raise ValueError(f"{label} 需要对象")  # noqa: TRY004 - malformed snapshot
     for key in (source.keys() & expected.keys()) - {"warnings"}:
         if source[key] != expected[key]:
             raise ValueError(f"{label} 与航次不符 · {key}")
+
+
+def recorded_metrics(path, manifest):
+    """Use only metrics from this acquisition. Early summaries omit clock identifiers."""
+    metrics = _snapshot(Path(path) / "metrics.json")
+    if metrics is None:
+        raise FileNotFoundError("原记录缺少 metrics.json")
+    capture = manifest.get("rig_capture", {})
+    expected = {
+        "run_id": manifest.get("run_id"),
+        "session_id": manifest.get("rig_pipeline", {}).get("session_id") or capture.get("session_id"),
+        "origin_source_ns": capture.get("origin_source_ns"),
+    }
+    known = {key: value for key, value in expected.items() if value is not None}
+    _match(metrics, known, "metrics.json")
+    _match(metrics.get("rig_capture", {}), known, "metrics.json 采集回执")
+    return metrics
 
 
 def _layout(root, scene, identity):
@@ -80,6 +99,8 @@ def _assembly(root, manifest, identity):
     cfg = manifest["experiment"]
     stored = _snapshot(root / "camera_rig.json")
     supplied = cfg.get("camera_rig", stored)
+    if supplied is None and manifest.get("rig_hash"):
+        supplied = stored
     if supplied is None and stored is None and not any(
         manifest.get(k) for k in ("rig_hash", "rig_pipeline", "rig_capture")
     ):
@@ -177,12 +198,17 @@ def recording_inputs(path, manifest):
     return identity, rig
 
 
+def exposure_clock(row):
+    """Keep the scheduled, sampled and source clocks together when joining camera records."""
+    return (row["t"], row["exposure_ns"], row["sample_ns"],
+            row.get("source_s"), row.get("source_ns"), row.get("sample_delta_ns"))
+
+
 def same_exposure(receipt, frame):
     """Business stills and camera-local PTS both refer to an original FDM exposure."""
-    required = ("camera_id", "seq", "t", "exposure_ns", "sample_ns", "sha256", "session_id", "rig_hash", "path")
     return (receipt["frame"] == frame.get("source_frame", frame["frame"])
-            and all(receipt[k] == frame[k] for k in required)
-            and all(receipt.get(k) == frame.get(k) for k in ("source_s", "source_ns", "sample_delta_ns")))
+            and exposure_clock(receipt) == exposure_clock(frame)
+            and all(receipt[k] == frame[k] for k in ("camera_id", "seq", "sha256", "session_id", "rig_hash", "path")))
 
 
 def exposure_time_matches(row, origin):

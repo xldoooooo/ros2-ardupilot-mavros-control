@@ -54,7 +54,8 @@ def test_rig_archive_mount_rechecked_before_recording(tmp_path, monkeypatch):
     _archive_mount(monkeypatch, archive)
     cfg = {"camera_rig": "04", "video": {"backend": "egl"}}
 
-    def launch(spec):
+    def launch(spec, *, batch=None):
+        assert batch is None
         # An unexpected writer arrived after CLI validation, before the worker opened the recording.
         (archive / "prior").write_bytes(b"keep")
         Recorder(**spec)

@@ -3,6 +3,7 @@
 import math
 import shutil
 from collections import Counter
+from heapq import nlargest
 from pathlib import Path
 
 from .cameras.schema import OUTPUTS, select
@@ -54,6 +55,9 @@ def _payload(spec, manual):
         span = f"约 {seconds / 60:.1f} 分钟录像"
     else:
         seconds, photos = 60, 0
+    retention = cfg.get("rig_retention", "full")
+    if retention != "full":
+        span += f"，{photos} 次抓拍" if plan else "，抓拍原片另计"
     size, rates = Counter({".": 0}), Counter()
     for camera in select(cfg["camera_rig"], cfg["sensors"]).values():
         down = camera["role"] == "navigation"
@@ -68,7 +72,7 @@ def _payload(spec, manual):
             rate = fps * jpeg if outputs["codec"] == "mjpeg" else outputs["bitrate_bps"] / 8
             rates["."] += rate
             size["."] += seconds * rate
-        if transient_jpeg(cfg["rig_retention"], camera):
+        if transient_jpeg(retention, camera):
             frames = photos if down or outputs["snapshot"] else 0
         else:
             rates[folder] += fps * jpeg
@@ -91,31 +95,64 @@ def _space(size):
     return f"{size / 2**30:.2f} GiB" if size >= 2**30 else f"{size / 2**20:.2f} MiB"
 
 
-def storage_summary(spec, output=None, *, manual=False):
-    """Group all destinations on each device so shared archive mounts count free space once."""
+def storage_estimate(spec, output=None, *, manual=False):
+    """Keep one small subtotal per case and device without retaining scene or camera data."""
     span, sizes, rates = _payload(spec, manual)
     root = Path(output or spec.get("path") or ROOT / "visual_simulation/local/runs").expanduser()
-    volumes = {}
-    content = "原片与录像" if spec["experiment"]["inspection"] else "原片"
-    lines = [f"{content}估算 · {span} · 按仿真时间计算，日志与分卷另计"]
+    volumes, issues = {}, []
     for folder, size in sizes.items():
         name = "记录" if folder == "." else folder
         try:
             device, free = _volume(root / folder)
         except OSError as exc:
-            lines.append(f"{name} 累计 {_space(size)}，持续写入 {_space(rates[folder])}/s，可用空间未知 · {exc}")
+            issues.append(f"{name} 累计 {_space(size)}，持续写入 {_space(rates[folder])}/s，可用空间未知 · {exc}")
             continue
-        entry = volumes.setdefault(device, {"names": [], "size": 0, "rate": 0, "free": free})
+        entry = volumes.setdefault(device, {"path": root / folder, "names": [], "size": 0, "rate": 0, "free": free})
         entry["names"].append(name)
         entry["size"] += size
         entry["rate"] += rates[folder]
+        entry["free"] = min(entry["free"], free)
+    return span, volumes, issues
+
+
+def _available(need, free):
+    warning = " · 全程留存预计空间不足" if need > free else ""
+    return f"可用 {_space(free)}{warning}"
+
+
+def storage_summary(spec, output=None, *, manual=False):
+    """Group all destinations on each device so shared archive mounts count free space once."""
+    span, volumes, issues = storage_estimate(spec, output, manual=manual)
+    content = "原片与录像" if spec["experiment"]["inspection"] else "原片"
+    lines = [f"{content}估算 · {span} · 按仿真时间计算，日志与分卷另计", *issues]
     for entry in volumes.values():
         need, free = entry["size"], entry["free"]
-        warning = " · 全程留存预计空间不足" if need > free else ""
         lines.append(f"{'+'.join(entry['names'])} 累计 {_space(need)}，持续写入 {_space(entry['rate'])}/s，"
-                     f"可用 {_space(free)}{warning}")
+                     f"{_available(need, free)}")
     if len(volumes) > 1:
         lines.append("独立原片盘按全程留存估算。分卷转存时，暂存峰值取决于转存进度。")
+    return "\n".join(lines)
+
+
+def batch_storage_summary(estimates, jobs):
+    """Sum new cases only. Each concurrent case can write several folders on one device."""
+    if not estimates:
+        return "批次估算 · 无新增原片与录像"
+    volumes, unknown = {}, 0
+    for _, case, issues in estimates:
+        unknown += len(issues)
+        for device, entry in case.items():
+            volumes.setdefault(device, []).append(entry)
+    active = min(jobs, len(estimates))
+    lines = [f"批次估算 · 新增 {len(estimates)} 例，最多 {active} 例并行 · 按各例仿真时长和持续写入量估算，日志与分卷另计"]
+    for device, entries in volumes.items():
+        need = sum(item["size"] for item in entries)
+        peak = sum(nlargest(jobs, (item["rate"] for item in entries)))
+        free = min(item["free"] for item in entries)
+        lines.append(f"设备 {device}（如 {entries[0]['path']}）累计新增 {_space(need)}，"
+                     f"并发写入峰值约 {_space(peak)}/s，{_available(need, free)}")
+    if unknown:
+        lines.append(f"{unknown} 个目录的存储设备未知，未计入分盘汇总，请查看逐例预检。")
     return "\n".join(lines)
 
 

@@ -147,7 +147,7 @@ def test_mixed_rate_originals_video_and_receipts(tmp_path, mode):
     feed = SimpleNamespace(cfg=cfg, renderer=SimpleNamespace(annotations=lambda *_a, **_k: {}),
                            _publish=lambda _row, jpeg: delivered.append(jpeg) is None)
     rec = SimpleNamespace(path=tmp_path, append=lambda _stream, **row: nav.append(row))
-    source = SimpleNamespace(rec=rec, feed=feed, complete=complete, annotator=None)
+    source = SimpleNamespace(rec=rec, feed=feed, complete=complete, annotator=None, previews=None)
     media = object.__new__(Inspection)
     media.cameras, media.retention = active, mode
     media.handoff = Handoff(active, digest, lambda row: packets.append(row) is None)
@@ -480,6 +480,22 @@ def _exercise(record, *, stress=False):
     assert len(samples) == 5 and [e["images"]["down"]["frame"] for e in shots] == [2, 4]
     assert all(set(e["images"]) == {"down", "gimbal_left", "gimbal_right"} for e in shots)
     assert all(len({image["exposure_ns"] for image in e["images"].values()}) == 1 for e in shots)
+    # The side exposure at sequence zero has no photo. Changing its source ID keeps the SHA and file size.
+    log = record / "exposures.jsonl"
+    if not stress:
+        manifest["run_id"] = "current"
+        log.write_text("".join(json.dumps(dict(r, status="ok", jpeg_bytes=(record / r["path"]).stat().st_size))
+                               + "\n" for r in frames))
+        tracks(record, folder, manifest, summary, route)
+    rows = [json.loads(s) for s in log.read_text().splitlines()]
+    lane = next(row for row in rows if row["camera_id"] == "gimbal_left" and row["seq"] == 0)
+    lane["frame"] += 1
+    original = log.read_bytes()
+    log.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    assert log.stat().st_size == len(original)
+    with pytest.raises(ValueError, match="源帧"):
+        tracks(record, folder, manifest, summary, route)
+    log.write_bytes(original)
     right = folder / shots[0]["images"]["gimbal_right"]["original_path"]
     left = folder / shots[0]["images"]["gimbal_left"]["original_path"]
     right.write_bytes(left.read_bytes())

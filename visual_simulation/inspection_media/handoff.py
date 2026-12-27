@@ -1,6 +1,6 @@
 """Track scheduled rig exposures across out-of-order delivery and the recording gate.
 
-Descriptors carry JPEGs only in opt-in stress tests. No video encoder,
+Descriptors carry JPEGs only for frames without a persistent file. No video encoder,
 disk read, socket operation or photo ACK can block the simulation here.
 """
 

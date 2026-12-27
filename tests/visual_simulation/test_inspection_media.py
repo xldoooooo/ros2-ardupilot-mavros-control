@@ -17,7 +17,11 @@ import pytest
 from ground_station_core.models import CommandResult
 from ground_station_core.upstream.protocol import command_topic, make_status
 from visual_simulation.inspection_media import Inspection
-from visual_simulation.inspection_media.__main__ import _verify_rejected_video, _wire
+from visual_simulation.inspection_media.__main__ import (
+    _effective_hz,
+    _verify_rejected_video,
+    _wire,
+)
 from visual_simulation.inspection_media.gimbal import HEIGHT, WIDTH, Gimbal
 from visual_simulation.inspection_media.peer import LocalPeer, parse_frame
 from visual_simulation.inspection_media.rounds import aggregate, validate_rounds
@@ -26,6 +30,13 @@ from visual_simulation.inspection_media.worker import SOURCE, Delivery, run
 from visual_simulation.recording import ROOT, sha256
 from visual_simulation.scene import load_scene
 from visual_simulation.sitl.isolation import check_namespace, local_env
+
+
+def test_required_video_rate_does_not_skip_a_missing_lane_or_round():
+    rates = [{"effective_hz": 59.9}, {"effective_hz": 29.97}]
+    assert _effective_hz(rates) == 29.97
+    for invalid in ({}, {"effective_hz": None}, {"effective_hz": float("nan")}):
+        assert _effective_hz([*rates, invalid]) is None
 
 
 def test_gimbal_follows_physical_pose_and_rack_occlusion():

@@ -568,7 +568,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("layout", nargs="?", type=Path, help="UE 或工作台导出的布局 JSON / YAML")
-    source.add_argument("--farm", choices=FARMS, help="创建预设布局")
+    source.add_argument("--farm", choices=FARMS, help="按参数新建 r1 布局。复跑已发布的修订请直接传入 L1 文件")
     parser.add_argument("--aisles", type=int, default=5)
     parser.add_argument("--bays", type=int)
     parser.add_argument("--species", choices=SPECIES, default="strawberry")
@@ -589,7 +589,8 @@ def main():
         if args.anchors:
             args.anchors.parent.mkdir(parents=True, exist_ok=True)
             args.anchors.write_text(json.dumps(anchors(layout), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        print(json.dumps(dict(layout_id=layout["layout_id"], **layout_digests(layout)), indent=2, ensure_ascii=False))
+        identity = dict(layout_id=layout["layout_id"], revision=layout["revision"], **layout_digests(layout))
+        print(json.dumps(identity, indent=2, ensure_ascii=False))
     except (OSError, TypeError, ValueError, yaml.YAMLError) as exc:
         parser.error(str(exc))
 

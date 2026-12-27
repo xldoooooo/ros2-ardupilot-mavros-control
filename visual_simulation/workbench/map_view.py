@@ -6,7 +6,7 @@ import math
 
 import numpy as np
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen, QPolygonF
+from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QPen, QPolygonF
 from PySide6.QtWidgets import QMenu, QWidget
 
 from ..geometry import boxes_at
@@ -108,6 +108,7 @@ class MapView(QWidget):
         self.record = None
         self.other = None
         self.tracks = {}
+        self.track_layer = None
         self.rows, self.other_rows = {}, {}
         self.origins = {}
         self.t = 0.
@@ -217,6 +218,7 @@ class MapView(QWidget):
         for key in ("waypoints", "truth", "raw", "reference", "extension"):
             self.show_layer[key].setVisible(not flight)
         self.tracks = {}
+        self.track_layer = None
         for run in (record, other):
             if run is not None:
                 for key in STREAMS:
@@ -573,20 +575,32 @@ class MapView(QWidget):
             p.drawLine(self.drag_start, self.mouse_at)
             p.drawEllipse(self.mouse_at, 5, 5)
 
+    def _track_image(self):
+        """Rasterize long A/B paths once per view. Picking still uses the full time series."""
+        ratio = self.devicePixelRatioF()
+        visible = tuple(k for k in STREAMS if self.visible_layer(k))
+        view = (self.size(), ratio, self.scale, *self.centre, visible)
+        if self.track_layer is None or self.track_layer[0] != view:
+            image = QImage(self.size() * ratio, QImage.Format.Format_ARGB32_Premultiplied)
+            image.setDevicePixelRatio(ratio)
+            image.fill(Qt.GlobalColor.transparent)
+            with QPainter(image) as painter:
+                painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+                painter.translate(self.screen([0, 0]))
+                painter.scale(self.scale, -self.scale)
+                for (run, key), (_, path) in self.tracks.items():
+                    if key in visible:
+                        style = Qt.PenStyle.SolidLine if run is self.record else Qt.PenStyle.DashLine
+                        pen = QPen(QColor(STREAMS[key][1]), 1.7, style)
+                        pen.setCosmetic(True)
+                        painter.setPen(pen)
+                        painter.drawPath(path)
+            self.track_layer = view, image
+        return self.track_layer[1]
+
     def _trajectories(self, p):
-        for (run, key), (_, path) in self.tracks.items():
-            if not self.visible_layer(key):
-                continue
-            p.save()
-            p.translate(self.screen([0, 0]))
-            p.scale(self.scale, -self.scale)
-            style = Qt.PenStyle.SolidLine if run is self.record else Qt.PenStyle.DashLine
-            pen = QPen(QColor(STREAMS[key][1]), 1.7, style)
-            pen.setCosmetic(True)
-            p.setPen(pen)
-            p.setBrush(Qt.BrushStyle.NoBrush)
-            p.drawPath(path)
-            p.restore()
+        if self.tracks:
+            p.drawImage(0, 0, self._track_image())
         if self.visible_layer("extension"):
             segment = virtual_segment(self.record, self.t)
             if segment is not None:

@@ -19,6 +19,7 @@ from PySide6.QtCore import QSignalBlocker, QTimer, Signal
 from PySide6.QtWidgets import QFrame, QVBoxLayout
 
 from ..camera_rig import ExposureClock, cameras
+from ..experiment import RIG_RETENTION
 from ..field import FlightReplay
 from ..recording import sha256
 from ..replay import exposure_time_matches, same_exposure
@@ -243,9 +244,9 @@ class RigPanel(QFrame):
         super().__init__()
         self.transport = transport
         self.setObjectName("panel")
-        self.photos = combo([], tip="选择抓拍事件，同步跳转到该次曝光。拖动主时间轴后继续跟随原片。")
+        self.photos = combo([], tip="选择抓拍事件查看同次曝光的原片。拖动时间轴后恢复所选图像来源。")
         self.photos.activated.connect(self._select_photo)
-        self.source = combo(["科研原片", "录像"], tip="下视与侧视在各自录像区间按 PTS 解码。选择抓拍事件始终读取原片。")
+        self.source = combo(["科研原片", "录像"])
         self.preview = button("实时预览", checkable=True, tip="仅订阅当前两路画面，不影响下视算法与计划录像")
         self.preview.clicked.connect(self._toggle_live)
         self.preview_files = set()
@@ -292,7 +293,10 @@ class RigPanel(QFrame):
         options = self.index.cameras
         names = [name for name, c in options.items() if c["role"] != "navigation"
                  and (not live or c["outputs"]["preview"])]
+        if live and owned:
+            self.heartbeat.start()
         if not names:
+            self._subscribe()  # A down-only session still has the navigation view.
             return
         if not live and (inspection := record.manifest.get("inspection")):
             for i, current in enumerate(record.manifest.get("inspections", [inspection]), 1):
@@ -307,10 +311,14 @@ class RigPanel(QFrame):
                         self.photos.addItem(name, (t, event["event_id"]))
                 except READ_ERRORS as exc:
                     self.warning.emit(f"{title}抓拍索引受限  {exc}")
-        self.source.setCurrentIndex(int(self.index.event_only))
-        self.source.setVisible(any(self.index.movies.values()))
+        movies = any(self.index.movies.values())
+        mode = self.index.retention
+        self.source.setToolTip(f"{mode} · {RIG_RETENTION.get(mode, '未知原片策略')}。\n"
+                               "各路录像按 PTS 解码。选择抓拍事件始终读取原片。")
+        self.source.setCurrentIndex(int(movies and self.index.event_only))
+        self.source.setVisible(movies)
         self.preview.setChecked(True)
-        self.preview.setVisible(live and not self.index.event_only)
+        self.preview.setVisible(live and owned)
         for i in range(min(2, len(names))):
             widget, box = panel(name="channel", padding=0)
             select = combo(names, tip="选择相机 ID，同一实例只显示一次")
@@ -326,16 +334,18 @@ class RigPanel(QFrame):
             self.slots.addWidget(widget, 1)
             self.views.append((widget, select, view))
         self.show()
-        if live and owned and not self.index.event_only:
-            self.heartbeat.start()
+        if live and owned:
             self._subscribe()
 
     def _subscribe(self):
         """Signal demand for this workbench's own live process only. Archives are read-only."""
         wanted = set()
-        if (self.heartbeat.isActive() and self.transport.freeze.isChecked()
-                and self.isVisible() and self.preview.isChecked()):
-            wanted = {self.index.root / f".preview-{selector.currentText()}" for _, selector, _ in self.views}
+        if self.heartbeat.isActive() and self.transport.freeze.isChecked():
+            if self.isVisible() and self.preview.isChecked():
+                wanted = {self.index.root / f".preview-{selector.currentText()}" for _, selector, _ in self.views}
+            if self.index.retention == "checkpoints":
+                wanted.update(self.index.root / f".preview-{name}" for name, c in self.index.cameras.items()
+                              if c["role"] == "navigation" and c["outputs"]["preview"])
         for path in self.preview_files - wanted:
             try:
                 path.unlink(missing_ok=True)
@@ -378,13 +388,34 @@ class RigPanel(QFrame):
         except READ_ERRORS as exc:
             self.warning.emit(str(exc))
 
+    def original_notice(self, name, t):
+        """Explain a transient exposure without substituting a preview for its JPEG."""
+        if self.transport.is_live:
+            return "本帧未留原片，录像归档后可回放"
+        if self.index.movie_at(name, t):
+            return "本帧未留原片，请切换到录像"
+        return "本帧无原片，也没有对应录像"
+
+    def transient(self, view, frame, results=()):
+        """Only the owner of a live, subscribed view may query this capture's endpoint."""
+        name = frame["camera_id"]
+        manifest = self.index.record.manifest
+        pipeline = manifest.get("rig_pipeline", {})
+        if (manifest.get("status") != "running" or not self.heartbeat.isActive() or not self.transport.freeze.isChecked()
+                or self.index.root / f".preview-{name}" not in self.preview_files):
+            view.clear(self.original_notice(name, frame["t"]))
+        elif not pipeline.get("preview_socket") or frame["session_id"] != pipeline.get("session_id"):
+            view.clear("实时预览不可用 · 录像归档后可回放")
+        else:
+            view.live_frame(self.index.root, pipeline["preview_socket"], frame, results)
+
     def display(self, t):
         if not self.index or self.isHidden():
             return
-        if self.transport.freeze.isChecked() and (not self.preview.isChecked() or self.index.event_only):
+        if self.transport.freeze.isChecked() and not self.preview.isChecked():
             for _, _, view in self.views:
                 view.info.setEnabled(False)
-                view.clear("复测录像尚未归档" if self.index.event_only else "实时预览已关闭")
+                view.clear("实时预览已关闭")
             return
         data = self.photos.currentData()
         self.event = None
@@ -408,11 +439,12 @@ class RigPanel(QFrame):
                     if not self.event and self.source.currentIndex():
                         movie = self.index.movie_at(name, t)
                         if not movie:
-                            view.clear("复测录像尚未归档" if self.index.event_only else "此时刻无录像")
+                            view.clear("此时刻无录像")
                             continue
                         view.rig_video(movie, current[1])
-                    elif not self.event and current[1].get("retention") in ("events", "checkpoints"):
-                        view.clear("此复测仅保存事件原片，请选录像")
+                    elif (not self.event and current[1].get("retention") in ("events", "checkpoints")
+                          and not current[0].is_file()):
+                        self.transient(view, current[1])
                         continue
                     else:
                         view.rig_frame(*current, photo=self.event is not None)

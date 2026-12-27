@@ -26,7 +26,7 @@ from visual_simulation.workbench.window import WorkbenchWindow
 
 
 def _record(path, *, live=False):
-    cfg = load_experiment("inspection04")
+    cfg = load_experiment("inspection04", rig_retention="full")
     rig = cfg["camera_rig"]
     scene, lens = load_scene("standard"), load_camera("refresh")
     writer = Recorder(path, scene, lens, lens, cfg, 42, "sample")
@@ -111,6 +111,25 @@ def test_settings_preserve_frozen_assembly_and_require_one_backend(tmp_path, mon
     form.close()
 
 
+def test_04_retention_tracks_inspection_and_keeps_an_explicit_choice():
+    app = QApplication.instance() or QApplication([])
+    form = Settings(None, load_experiment(), 42)
+    form.rig.setCurrentText("04")
+    form.inspection.click()
+    assert form.updated()["rig_retention"] == "checkpoints"
+    form.retention.setCurrentIndex(form.retention.findData("events"))
+    form.ue.click()
+    assert form.updated()["rig_retention"] == "events"
+    form.inspection.click()
+    assert not form.retention.isEnabled() and form.updated()["rig_retention"] == "full"
+    form.inspection.click()
+    assert form.updated()["rig_retention"] == "events"
+    form.populate(load_experiment("inspection04", rig_retention="full"))
+    assert form.updated()["rig_retention"] == "full"
+    form.close()
+    app.processEvents()
+
+
 def test_failed_04_change_keeps_the_displayed_and_effective_backend_together(tmp_path, monkeypatch):
     from visual_simulation.cameras import schema
 
@@ -165,6 +184,41 @@ def test_two_side_originals_share_capture_event_and_never_substitute_a_missing_f
         assert w.load_scene("standard") and not panel.views and panel.index is None
     finally:
         w.close()
+        app.processEvents()
+
+
+def test_comparison_validates_its_own_clock_and_rejects_foreign_clearance(tmp_path, monkeypatch):
+    monkeypatch.delenv("VISUAL_SIM_UE", raising=False)
+    monkeypatch.delenv("VISUAL_SIM_UE_PORT", raising=False)
+    app = QApplication.instance() or QApplication([])
+    a, b = tmp_path / "a", tmp_path / "b"
+    left, right = _record(a)["images"]["down"], _record(b)["images"]["down"]
+    write_json(a / "metrics.json", {"rig_capture": {"session_id": right["session_id"]},
+                                    "clearance": {"clearance_m": 1, "t": 1, "box": "rack", "part": "arm"}})
+    manifest = json.loads((b / "manifest.json").read_text())
+    del manifest["experiment"]["camera_rig"]
+    write_json(b / "manifest.json", manifest)
+    timeline = b / "timeline.jsonl"
+    rows = list(map(json.loads, timeline.read_text().splitlines()))
+    for row in rows:
+        if row["stream"] == "frames" and row["seq"] == 1:
+            row["session_id"] = left["session_id"]
+    timeline.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    window = WorkbenchWindow(record=a)
+    try:
+        assert window.nearest.isHidden()
+        window.compare_to(b)
+        window.alignment.setCurrentIndex(0)
+        window.image.source.setCurrentIndex(1)
+        window.display(1.)
+        assert window.frame_details["capture"]["session_id"] == right["session_id"]
+        window.display(right["t"])
+        assert window.frame_details is None and not window.image.info.isEnabled()
+        window.image.source.setCurrentIndex(0)
+        window.display(left["t"])
+        assert window.frame_details["capture"]["session_id"] == left["session_id"]
+    finally:
+        window.close()
         app.processEvents()
 
 
@@ -258,7 +312,7 @@ def test_mounted_views_follow_recorded_optical_centres_and_never_attach_a_tripod
 
 
 @pytest.mark.parametrize("mode,name,channel", [("events", "gimbal_left", 1), ("checkpoints", "down", 0)])
-def test_event_only_recording_uses_exact_per_camera_pts(tmp_path, mode, name, channel):
+def test_event_only_recording_uses_exact_per_camera_pts(tmp_path, monkeypatch, mode, name, channel):
     """Exercise a real local MJPEG stream with missing raw frames and a deliberate PTS mismatch."""
     from fractions import Fraction
 
@@ -269,6 +323,13 @@ def test_event_only_recording_uses_exact_per_camera_pts(tmp_path, mode, name, ch
     manifest = json.loads((path / "manifest.json").read_text())
     manifest["experiment"]["rig_retention"] = mode
     write_json(path / "manifest.json", manifest)
+    if name == "down":
+        timeline = path / "timeline.jsonl"
+        samples = list(map(json.loads, timeline.read_text().splitlines()))
+        for sample in samples:
+            if sample["stream"] == "frames":
+                sample["retention"] = mode
+        timeline.write_text("".join(json.dumps(r) + "\n" for r in samples))
     rows = [json.loads(line) for line in (path / "exposures.jsonl").read_text().splitlines()]
     for row in rows:
         if row["camera_id"] == name:
@@ -313,6 +374,74 @@ def test_event_only_recording_uses_exact_per_camera_pts(tmp_path, mode, name, ch
         assert exposure[0].is_file()
     finally:
         movie.close()
+
+    # Switching away from video clears an ordinary frame. An actual retained JPEG
+    # at the next exposure must still be selectable on the same timeline.
+    monkeypatch.delenv("VISUAL_SIM_UE", raising=False)
+    monkeypatch.delenv("VISUAL_SIM_UE_PORT", raising=False)
+    app = QApplication.instance() or QApplication([])
+    window = WorkbenchWindow(record=path)
+    try:
+        panel = window.rig_panel
+        view = window.image if name == "down" else next(
+            view for _, selector, view in panel.views if selector.currentText() == name)
+        assert panel.source.currentIndex() == 1 and mode in panel.source.toolTip()
+        window.transport.seek(1.)
+        until(lambda: view.picture and view.caption.text().startswith("录像 · #0"))
+        panel.source.setCurrentIndex(0)
+        panel.source.activated.emit(0)
+        assert not view.picture and "未留原片" in view.note and "录像" in view.note
+        window.transport.seek(event["images"][name]["t"])
+        until(lambda: view.picture and view.caption.text().startswith("原片 · #1"))
+    finally:
+        window.close()
+        app.processEvents()
+
+
+def test_owned_checkpoint_preview_tracks_real_exposures_without_writing_jpegs(tmp_path, monkeypatch):
+    from visual_simulation.sitl.rig_outputs import PreviewReaders
+
+    monkeypatch.delenv("VISUAL_SIM_UE", raising=False)
+    monkeypatch.delenv("VISUAL_SIM_UE_PORT", raising=False)
+    path = tmp_path / "compact-live"
+    frames = _record(path, live=True)["images"]
+    images = {name: (path / row["path"]).read_bytes() for name, row in frames.items()}
+    for row in frames.values():
+        (path / row["path"]).unlink()
+    for source in ("timeline.jsonl", "exposures.jsonl"):
+        rows = list(map(json.loads, (path / source).read_text().splitlines()))
+        for row in rows:
+            if row.get("seq") == 1 and row.get("camera_id") in frames:
+                row.update(retention="checkpoints", jpeg_bytes=len(images[row["camera_id"]]))
+        (path / source).write_text("".join(json.dumps(row) + "\n" for row in rows))
+    app = QApplication.instance() or QApplication([])
+    window = WorkbenchWindow()
+    readers = PreviewReaders(path, frames, transient=True)
+    try:
+        manifest = json.loads((path / "manifest.json").read_text())
+        manifest["experiment"]["rig_retention"] = "checkpoints"
+        manifest["rig_pipeline"]["preview_socket"] = readers.endpoint
+        write_json(path / "manifest.json", manifest)
+        window.show()
+        window.pending = path
+        assert window.open_record(path, live=True)
+        until(lambda: readers.active == set(frames))
+        for name, row in frames.items():
+            readers.offer(row, images[name])
+        window.display(frames["down"]["t"])
+        views = [window.image, *(v for _, _, v in window.rig_panel.views)]
+        until(lambda: all(v.picture and v.caption.text().startswith("实时预览 · #1") for v in views))
+        assert window.frame_details["capture"]["seq"] == 1
+        window.rig_panel.preview.click()
+        until(lambda: readers.active == {"down"})
+        window.transport.freeze.click()
+        until(lambda: not readers.active)
+        assert not any((path / row["path"]).exists() for row in frames.values())
+    finally:
+        window.pending = None
+        window.close()
+        readers.close()
+        app.processEvents()
 
 
 def test_live_preview_heartbeat_cannot_write_archives_and_stops_on_freeze(tmp_path, monkeypatch):

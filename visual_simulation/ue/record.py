@@ -24,14 +24,16 @@ from ..inspection_media.handoff import jpeg_receipt, transient_jpeg
 from ..inspection_media.originals import check_record, verify_original, verify_volumes
 from ..layout import layout_digests
 from ..recording import FLIGHT_FIELDS, iter_streams, sha256, write_json
-from ..replay import exposure_time_matches, recording_inputs
+from ..replay import exposure_time_matches, recorded_metrics, recording_inputs
 from .bridge import (
     MAX_HEADER,
     MAX_ORGANS,
     ORGAN,
     SITES,
+    advance_replay_clock,
     bind_geometry,
     state_parts,
+    valid_replay_source,
 )
 
 # UE loads both files into memory. Offsets and TArray lengths are signed int32.
@@ -59,11 +61,12 @@ class Replay:
         self.summary = info = json.loads(raw)
         self.summary_sha256 = hashlib.sha256(raw).hexdigest()
         bind_geometry({}, info)
-        ids = info["camera_ids"]
+        ids = info.get("camera_ids")
         if (type(info["schema_version"]) is not int or info["schema_version"] != 1
                 or not info["volumes"] or site not in SITES or site != info["scene"]
                 or info["layout_hash"] != info["layout_digests"]["layout_hash"]
                 or ("binding_hash" in info and info["binding_hash"] != info["layout_digests"]["binding_hash"])
+                or not valid_replay_source(info)
                 or ("run_id" in info and not all(info.get(k) for k in FLIGHT_FIELDS))
                 or not info["session_id"] or not info["rig_hash"] or not info["layout_hash"]
                 or not ids or len(ids) != len(set(ids)) or set(ids) != info["cameras"].keys()
@@ -107,6 +110,9 @@ class Replay:
         identity = ("scene", "session_id", "layout_id", "layout_revision", "layout_hash", "rig_hash", "camera_ids")
         if "run_id" in info:
             identity += FLIGHT_FIELDS
+        if "source" in info:
+            identity += ("source",)
+        clock = {"origin_source_ns": info["origin_source_ns"]}
         previous = last_payload = None
         joints = 0
         for volume in info["volumes"]:
@@ -122,20 +128,15 @@ class Replay:
                     frame = volume["global_start"] + local
                     if (any(row.get(k) != info[k] for k in identity) or row.get("run_id") != info.get("run_id")
                             or row["frame"] != local
-                            or row["global_frame"] != frame or {"sensor", "captures", "protocol_version"} & row.keys()
+                            or row.get("global_frame") != frame or {"sensor", "captures", "protocol_version"} & row.keys()
                             or any(type(row[k]) is not int for k in ("frame", "global_frame", "drive_index",
-                                                                    "source_frame", "source_ns", "count",
-                                                                    "offset_bytes"))):
+                                                                    "count", "offset_bytes"))):
                         raise ValueError(f"分卷 {stem} 帧 {local} 的身份或帧号不符")
-                    t, source, joint = row["t"], row["source_s"], row["gimbal_source_s"]
-                    if (not math.isfinite(t) or not math.isfinite(source)
-                            or row["source_ns"] != round(source * 1e9) - info["origin_source_ns"]
-                            or row["source_ns"] < 0 or (local == 0 and t != volume["start_t"])
+                    source, joint = row.get("source_s"), row["gimbal_source_s"]
+                    if (not advance_replay_clock(row, clock) or (local == 0 and row["t"] != volume["start_t"])
                             or (joint is not None and not joint <= source)
                             or (previous and joint != source and (joint != previous["gimbal_source_s"]
-                                                                 or row["gimbals"] != previous["gimbals"]))
-                            or (previous and any(row[k] <= previous[k] for k in
-                                                ("t", "source_ns", "source_frame")))):
+                                                                 or row["gimbals"] != previous["gimbals"]))):
                         raise ValueError(f"分卷 {stem} 帧 {local} 的源时刻不符或倒退")
                     joints += int(joint == source)
                     prior = previous["drive_index"] if previous else -1
@@ -403,13 +404,15 @@ def _replay(record, source, rig, motion, world, metadata, origin, volumes, index
             "volumes": volumes.volumes, "cameras": stats}
 
 
-def _transitions(record, scene):
+def _transitions(record, manifest, notices):
     """Join one-based plan endpoints to measured zero-based waypoint arrivals."""
-    metrics = record / "metrics.json"
     times = {}
-    if metrics.is_file():
-        for row in json.loads(metrics.read_text()).get("waypoints", []):
-            times[row["waypoint"] + 1] = row["t"]
+    try:
+        metrics = recorded_metrics(record, manifest)
+        times = {row["waypoint"] + 1: row["t"] for row in metrics.get("waypoints", [])}
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        notices.append(f"未采用换廊时刻 · {exc}")
+    scene = manifest["scene"]
     return [dict(crossing, start_t=times.get(crossing["start_index"]), end_t=times.get(crossing["end_index"]))
             for crossing in scene["inspection_plan"]["transitions"]]
 
@@ -433,10 +436,10 @@ def export(record, output, *, max_bin_bytes=DEFAULT_BIN, originals=None):
             or not identity.get("session_id") or "origin_source_ns" not in identity):
         raise ValueError("观察回放需要完整的场地、器官绑定和采集会话")
     cfg = manifest["experiment"]
-    rig = CameraRig(snapshot, cfg["sensors"])
+    rig = CameraRig(snapshot, cfg.get("sensors", "all"))
     retention = cfg.get("rig_retention")
     if retention == "checkpoints" and cfg.get("inspection") is not True:
-        raise ValueError("checkpoints 仅用于巡检录像复测")
+        raise ValueError("checkpoints 需要开启巡检录像")
     asset = checked_asset(world, "hall")
     digest = sha256(asset)
     if digest != manifest["assets"][str(asset)]:
@@ -474,10 +477,11 @@ def export(record, output, *, max_bin_bytes=DEFAULT_BIN, originals=None):
             stats["unsubscribed"] = measured["unsubscribed"]
         files = {p.name: sha256(p) for p in sorted(directory.iterdir())}
         code = {k: manifest["code"].get(k) for k in ("git", "python_sha256", "graphics_sha256")}
+        transitions = _transitions(record, manifest, identity["warnings"])
         report.update(identity)
         report.update(meta, schema_version=1, flight_status=manifest.get("flight_status", manifest["status"]),
                       origin_source_ns=origin, recording_code=code, layout_digests=layout_digests(layout),
-                      hall_sha256=digest, transitions=_transitions(record, scene), sha256=files)
+                      hall_sha256=digest, transitions=transitions, sha256=files)
         write_json(directory / "summary.json", report)
         directory.rename(output)
     return report

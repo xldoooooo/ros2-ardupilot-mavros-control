@@ -97,7 +97,8 @@ def test_unfinished_worker_does_not_leave_a_running_record(tmp_path, monkeypatch
     from visual_simulation.recording import Recorder
     from visual_simulation.sitl import isolation
 
-    def exited(spec):
+    def exited(spec, *, batch=None):
+        assert batch is None
         rec = Recorder(**spec)
         rec.close("running")
         return -11
@@ -108,6 +109,55 @@ def test_unfinished_worker_does_not_leave_a_running_record(tmp_path, monkeypatch
     )
     result = json.loads((tmp_path / "exit/manifest.json").read_text())
     assert result["status"] == "interrupted" and "-11" in result["error"]
+
+
+def test_completed_case_requires_matching_mode_and_camera_metrics(tmp_path):
+    from visual_simulation.__main__ import _case_result
+
+    state = {"status": "complete", "mode": "sample"}
+    (tmp_path / "manifest.json").write_text(json.dumps(state))
+    for metrics in (state, dict(state, camera={"frames": None}), dict(state, mode="flight", camera={"frames": 0})):
+        (tmp_path / "metrics.json").write_text(json.dumps(metrics))
+        (tmp_path / "timeline.jsonl").touch()
+        result = _case_result({"name": "broken"}, tmp_path, 0, recheck=True)
+        assert not result["passed"] and result["outcome"] == "incomplete"
+
+
+@pytest.mark.parametrize("scope", ["full", "events"])
+def test_batch_kept_navigation_frame_still_requires_exposure_index(tmp_path, scope):
+    from visual_simulation.__main__ import _case_result
+    from visual_simulation.recording import sha256, write_json
+
+    image = tmp_path / "frames/0000008.jpeg"
+    image.parent.mkdir()
+    image.write_bytes(b"frame")
+    row = {"status": "ok", "camera_id": "down", "seq": 7, "frame": 82, "t": 2,
+           "exposure_ns": 200, "sample_ns": 310, "session_id": "one", "rig_hash": "rig",
+           "path": "frames/0000008.jpeg", "sha256": sha256(image)}
+    index = tmp_path / "exposures.jsonl"
+    index.write_text(json.dumps(row) + "\n")
+    frame = {"stream": "frames", **row, "source_frame": 82, "frame": 8}
+    (tmp_path / "timeline.jsonl").write_text(json.dumps(frame, separators=(",", ":")) + "\n")
+    writer = {"written_bytes": index.stat().st_size, "accepted": 1, "written": 1}
+    state = {"mode": "sitl", "status": "complete"}
+    manifest = dict(state, rig_hash="rig", run_id="run", preflight={"ready": True},
+                    experiment={"rig_retention": scope}, rig_capture={"session_id": "one", "exposure_writer": writer})
+    write_json(tmp_path / "manifest.json", manifest)
+    write_json(tmp_path / "metrics.json", dict(state, camera={"frames": 1, "dropped": 0},
+                                                instances=[], sessions=[], waypoints=[]))
+    case = {"name": "rig"}
+    assert _case_result(case, tmp_path, 0, recheck=True)["passed"]
+    if scope == "full":
+        legacy = dict(manifest, experiment={}, rig_capture={"session_id": "one"})
+        legacy.pop("run_id")
+        write_json(tmp_path / "manifest.json", legacy)
+        result = _case_result(case, tmp_path, 0)
+        assert result["passed"] and result["evidence"]["exposure_warning"]
+        write_json(tmp_path / "manifest.json", manifest)
+    index.write_text(json.dumps(dict(row, frame=83)) + "\n")
+    assert not _case_result(case, tmp_path, 0, recheck=True)["passed"]
+    index.unlink()
+    assert not _case_result(case, tmp_path, 0)["passed"]
 
 
 def test_replay_extrapolates_only_active_motion_and_checks_scan_registration(tmp_path):

@@ -35,14 +35,24 @@ def _render(renderer, pose, effects, seed, t=0.0):
     return image_bgr(pixels), renderer.annotations(pose, t=t), perf_counter() - started
 
 
-def _read(path, digest=None, size=None):
+def _read(path, digest=None, size=None, live=None):
     if digest is None:
         pixels = cv2.imread(str(path))
     else:
-        try:
-            data = path.read_bytes()
-        except FileNotFoundError as exc:
-            raise ValueError(f"本地缺少原片 {path.name}，请核对分卷或选择录像") from exc
+        if live:
+            from ..sitl.rig_outputs import preview_jpeg
+
+            try:
+                data = preview_jpeg(*live)
+            except OSError:
+                return None  # The view may have detached or the camera may already be settling.
+            if not data:
+                return None
+        else:
+            try:
+                data = path.read_bytes()
+            except FileNotFoundError as exc:
+                raise ValueError(f"本地缺少原片 {path.name}，请核对分卷或选择录像") from exc
         if sha256(data).hexdigest() != digest:
             raise ValueError(f"曝光原片摘要不符  {path.name}")
         pixels = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
@@ -134,6 +144,13 @@ class CameraView(QWidget):
         args = (path, frame["sha256"], (frame["width"], frame["height"]))
         self._request(key, _read, args, caption, {}, [])
 
+    def live_frame(self, root, endpoint, frame, results):
+        """Use the existing latest-only decoder and keep overlays on the exact exposure."""
+        key = ("live", (frame["session_id"], frame["camera_id"]), frame["seq"])
+        caption = f'实时预览 · #{frame["seq"]} · {frame["t"]:.4f} s'
+        args = (root / frame["path"], frame["sha256"], (frame["width"], frame["height"]), (root, endpoint, frame))
+        self._request(key, _read, args, caption, frame.get("annotations") or {}, results)
+
     def rig_video(self, movie, frame, results=None):
         """A timestamp belongs to a camera and a single recording round."""
         caption = f'录像 · #{frame["seq"]} · {frame["t"]:.4f} s'
@@ -183,16 +200,21 @@ class CameraView(QWidget):
         # During playback, show completed images from this source with their
         # own timestamps and a catch-up indicator instead of starving the view.
         key = data[0]
-        same_source = key[0] in ("video", "preview", "rig") and self.target and key[:2] == self.target[:2]
+        same_source = key[0] in ("video", "preview", "rig", "live") and self.target and key[:2] == self.target[:2]
         if self.target == key or (same_source and self.playing):
             try:
-                self.picture, geometry, elapsed = future.result()
-                self.shown = data
-                self.note = ""
-                if geometry is not None:
-                    data[-2] = geometry
-                    self.preview_ready.emit(geometry, elapsed)
-                self.redraw()
+                result = future.result()
+                if result is None:
+                    if self.next is None:
+                        self.clear("等待实时预览 · 允许跳帧")
+                else:
+                    self.picture, geometry, elapsed = result
+                    self.shown = data
+                    self.note = ""
+                    if geometry is not None:
+                        data[-2] = geometry
+                        self.preview_ready.emit(geometry, elapsed)
+                    self.redraw()
             except (RuntimeError, ValueError, TypeError, OSError, IndexError, KeyError, cv2.error) as exc:
                 self.clear(str(exc))
                 self.warning.emit(str(exc))

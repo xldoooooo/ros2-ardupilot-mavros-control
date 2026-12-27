@@ -3,10 +3,13 @@
 import io
 import json
 import multiprocessing
+import os
 import socket
 import struct
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+from pathlib import Path
+from unittest.mock import MagicMock, Mock
 
 import cv2
 import numpy as np
@@ -43,6 +46,61 @@ def test_reject_wrong_frame_or_broken_reply():
         sensor._read_reply(io.BytesIO(struct.pack("<II", 2, 20) + b"\xff\xd8"), 2)
     with pytest.raises(ConnectionError):
         sensor._read_reply(io.BytesIO(b"\0"), 1)
+
+
+@pytest.mark.parametrize(("isolated", "exit_code"), [(True, -15), (False, 0), (False, 1)])
+def test_parent_eof_during_first_ue_connection(tmp_path, monkeypatch, isolated, exit_code):
+    """Only the isolated worker owns a cancellation pipe. Offline stdin may already be closed."""
+    from visual_simulation.sitl import isolation
+
+    site = tmp_path / "fuyang"
+    site.mkdir()
+    (site / "scene.json").touch()
+    program = tmp_path / "renderer"
+    program.touch()
+    monkeypatch.setenv("VISUAL_SIM_UE", str(program))
+    monkeypatch.setenv("VISUAL_SIM_UE_DATA", str(tmp_path))
+    monkeypatch.setattr(sensor.os, "getuid", lambda: 0 if isolated else 1000)
+    ids = tmp_path / "mapping"
+    ids.write_text("0 1000 1")
+    monkeypatch.setattr(sensor, "Path", lambda p: ids if str(p).startswith("/proc/self/") else Path(p))
+    namespace = Mock()
+    monkeypatch.setattr(isolation, "check_namespace", namespace)
+    server = Mock()
+    server.getsockname.return_value = ("127.0.0.1", 12345)
+    monkeypatch.setattr(sensor.socket, "create_server", lambda *a, **kw: nullcontext(server))
+    child = Mock()
+    child.poll.return_value = None
+    child.wait.return_value = exit_code
+    monkeypatch.setattr(sensor.subprocess, "Popen", Mock(return_value=child))
+
+    read_fd, write_fd = os.pipe()
+    with os.fdopen(read_fd, "rb") as reader, os.fdopen(write_fd, "wb") as owner:
+        monkeypatch.setattr(isolation.sys, "stdin", reader)
+
+        def accept():
+            if not owner.closed:
+                owner.close()
+                raise TimeoutError
+            return MagicMock(), ("127.0.0.1", 23456)
+
+        server.accept.side_effect = accept
+        expected = pytest.raises(isolation.StopRequested) if isolated else nullcontext()
+        if not isolated and exit_code:
+            expected = pytest.raises(RuntimeError, match="退出码 1.*ue-stdout.log")
+        with expected, sensor.viewer("fuyang", "down", tmp_path):
+            assert not isolated
+    if isolated:
+        namespace.assert_called_once()
+        child.terminate.assert_called_once()
+        server.accept.assert_called_once()
+    else:
+        namespace.assert_not_called()
+        child.terminate.assert_not_called()
+        assert server.accept.call_count == 2
+    child.wait.assert_called_once_with(timeout=sensor.VIEWER_EXIT_GRACE_S)
+    child.kill.assert_not_called()
+    assert int((tmp_path / "ue.rc").read_text()) == child.wait.return_value
 
 
 def _jpeg(name):

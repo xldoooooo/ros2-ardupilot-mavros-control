@@ -206,6 +206,24 @@ def test_history_opens_at_first_picture_and_can_seek_before_it(window, tmp_path)
     assert window.frame_details is None and window.map.rows["truth"]
 
 
+def test_map_tracks_follow_view_and_record_changes_only(window, tmp_path):
+    assert window.open_record(sample_at(tmp_path / "A"))
+    view = window.map
+    first = view._track_image()
+    window.transport.seek(.2)
+    assert view._track_image() is first
+    view.set_centre(view.centre + [.2, 0])
+    moved = view._track_image()
+    assert moved != first
+    view.show_layer["raw"].setChecked(False)
+    hidden = view._track_image()
+    assert hidden is not moved
+    window.compare_to(sample_at(tmp_path / "B", speed=.5))
+    assert view._track_image() is not hidden
+    view.set_records(None)
+    assert view.track_layer is None
+
+
 def test_one_cursor_for_frames_events_chart_map_and_export(window, tmp_path):
     w = window
     assert w.open_record(sample_at(tmp_path / "A"))
@@ -277,6 +295,7 @@ def test_freeze_does_not_stop_recording_and_refresh_catches_up(window, tmp_path)
         w._done(0)
     assert w.badge.text() == "记录回放"
     assert w.evidence.stats == [evaluate(w.record)]
+    assert not w.volumes.isEnabled()
 
 
 def test_archive_directory_is_optional_and_scoped_to_the_current_export(window, tmp_path, monkeypatch):

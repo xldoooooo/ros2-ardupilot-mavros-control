@@ -74,6 +74,14 @@ def test_archived_expanded_scene_preserves_mesh_revision():
     archived = layout_scene(layout, mesh_version=1)
     assert load_scene(archived)["world"]["crop"]["mesh_version"] == 1
     assert editable_scene(archived) == layout
+    crop = archived["world"]["crop"]
+    del crop["mesh_version"]
+    assert load_scene(archived)["world"]["crop"]["mesh_version"] == 1
+    assert "mesh_version" not in crop
+    for invalid in (None, 999):
+        crop["mesh_version"] = invalid
+        with pytest.raises(ValueError):
+            load_scene(archived)
     with pytest.raises(ValueError, match="几何版本"):
         layout_scene(layout, mesh_version=-1)
 

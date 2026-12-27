@@ -9,13 +9,15 @@ import hashlib
 import itertools
 import json
 import sys
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import ExitStack, closing
 from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
 
 import yaml
 
-from .experiment import experiment_fields, load_experiment
+from .experiment import RIG_RETENTION, experiment_fields, load_experiment
 from .metrics import evaluate, export
 from .preflight import describe, prepare, resolve_inputs, resources
 from .recording import ROOT, Recorder, Recording, output_directory, write_json
@@ -32,12 +34,14 @@ def _report_preflight(spec, output):
         raise ValueError("预检未通过 · " + " · ".join(missing))
 
 
-def run_experiment(mode, scene, camera, experiment, output, seed, *, flight=None, source=None):
+def run_experiment(mode, scene, camera, experiment, output, seed, *, flight=None, source=None, batch=None):
     """Run the selected source and recompute metrics from exactly the stored observations."""
     spec = prepare(mode, scene, camera, experiment, seed)
     opts = spec["experiment"]
     folder = output_directory(output, mode, opts)
     spec["path"] = str(folder)
+    if batch is not None:
+        spec["batch_jobs"] = batch.jobs
     _report_preflight(spec, folder)
     if mode in ("sample", "flight"):
         if mode == "flight" and (flight is None or not source):
@@ -55,7 +59,7 @@ def run_experiment(mode, scene, camera, experiment, output, seed, *, flight=None
             else:
                 from .sample import run
 
-                run(rec)
+                run(rec, stopping=batch.stopping if batch else None)
         except KeyboardInterrupt:
             rec.close("cancelled")
             return 130
@@ -68,7 +72,7 @@ def run_experiment(mode, scene, camera, experiment, output, seed, *, flight=None
         from .capacity import capture_line
         from .sitl.isolation import launch, worker_result
 
-        state, code = worker_result(folder, launch(spec))
+        state, code = worker_result(folder, launch(spec, batch=batch))
         if state is None:
             return code
         if capture := capture_line(state.get("rig_capture"), final=True, timeline=state.get("timeline_writer")):
@@ -128,14 +132,53 @@ def _from_log(opt, experiment):
     return 0 if done else 1
 
 
-def _missing_evidence(folder, summary, evidence, recheck):
+def _missing_evidence(folder, summary, evidence, recheck, manifest=None):
     """Check the actual files referenced by the timeline without loading all poses into RAM."""
     counts = {"frames": summary["camera"]["frames"], "scans": summary.get("scan_count")}
+    if type(counts["frames"]) is not int or counts["frames"] < 0:
+        return ["metrics.json 相机帧数无效"]
     line_events = []
     ready = segments = 0
     timeline = folder / "timeline.jsonl"
+    manifest = manifest or {}
+    capture = manifest.get("rig_capture", {})
+    writer = capture.get("exposure_writer") or {}
+    bound = bool(manifest.get("run_id"))
+
+    def navigation(stream):
+        """One archive thread emits navigation rows in the same order to both logs."""
+        count = 0
+        for line in stream:
+            if not line.endswith(b"\n"):
+                raise ValueError("exposures.jsonl 末行不完整")
+            row = json.loads(line)
+            count += 1
+            if bound and (row["status"] not in ("ok", "drop") or row["session_id"] != capture["session_id"]
+                          or row["rig_hash"] != manifest["rig_hash"]):
+                raise ValueError("曝光索引与本次采集不符")
+            if (row["status"] == "ok" and row["path"].startswith("frames/")
+                    and (bound or row.get("retention") == "checkpoints")):
+                yield row
+        if count != writer.get("written", count) or (not count and summary["camera"]["frames"]):
+            raise ValueError("exposures.jsonl 行数与采集记录不符")
+
     try:
-        with timeline.open("rb") as stream:
+        with timeline.open("rb") as stream, ExitStack() as stack:
+            receipts = None
+            if evidence.get("rig_retention"):
+                from .inspection_media.handoff import jpeg_receipt
+                from .replay import same_exposure
+
+                index = folder / "exposures.jsonl"
+                if bound and not {"accepted", "written", "written_bytes"} <= writer.keys():
+                    return ["缺少曝光索引写入回执"]
+                if (writer.get("error") or writer.get("rejected")
+                        or ("written_bytes" in writer and writer["written_bytes"] != index.stat().st_size)
+                        or ("accepted" in writer and writer["accepted"] != writer["written"])):
+                    return ["exposures.jsonl 与写入回执不符或存在拒写"]
+                if not bound:
+                    evidence["exposure_warning"] = "旧记录缺少航次号，无法核对全部下视曝光身份"
+                receipts = navigation(stack.enter_context(index.open("rb")))
             for line in stream:
                 if not line.endswith(b"\n"):
                     return ["timeline.jsonl 末行不完整"]
@@ -153,15 +196,29 @@ def _missing_evidence(folder, summary, evidence, recheck):
                 item = json.loads(line)
                 name = item["stream"]
                 path = Path(item["path"])
-                if path.parent != Path(name) or not (folder / path).stat().st_size:
+                if path.parent != Path(name):
                     return [f"记录文件无效 · {path}"]
-                if recheck and item.get("sha256"):
-                    from .recording import sha256
+                transient = name == "frames" and item.get("retention") == "checkpoints"
+                if transient and evidence.get("rig_retention") != "checkpoints":
+                    return [f"下视留存策略与航次不符 · {path}"]
+                if receipts is not None and name == "frames" and (bound or transient):
+                    row = next(receipts, None)
+                    if (not row or item.get("retention", "full") != row.get("retention", "full")
+                            or (transient and (not jpeg_receipt(item) or item["jpeg_bytes"] != row["jpeg_bytes"]))
+                            or not same_exposure(row, item)):
+                        return [f"录像曝光与下视时间线不一致 · {path}"]
+                if not transient:
+                    if not (folder / path).stat().st_size:
+                        return [f"记录文件无效 · {path}"]
+                    if recheck and item.get("sha256"):
+                        from .recording import sha256
 
-                    if sha256(folder / path) != item["sha256"]:
-                        return [f"记录文件摘要不一致 · {path}"]
+                        if sha256(folder / path) != item["sha256"]:
+                            return [f"记录文件摘要不一致 · {path}"]
                 if counts[name] is not None:
                     counts[name] -= 1
+            if receipts is not None and next(receipts, None) is not None:
+                return ["下视时间线缺少录像曝光"]
     except (KeyError, ValueError, OSError, TypeError) as exc:
         return [str(exc)]
     if evidence.get("planner"):
@@ -202,7 +259,11 @@ def _inspect_case(case, folder, code, recheck):
     if actual.get("status") in ("running", "interrupted"):
         missing.append(f"隔离进程未正常结束（返回码 {code}）")
     if metrics.is_file():
-        summary = json.loads(metrics.read_text())
+        from .replay import recorded_metrics
+
+        summary = recorded_metrics(folder, actual)
+        if summary["mode"] != actual.get("mode"):
+            missing.append("metrics.json 与 manifest.json 记录模式不符")
         ok = ok and summary["status"] == actual.get("status")
         if summary["mode"] == "sitl":
             jobs = summary.get("jobs", [])
@@ -219,6 +280,9 @@ def _inspect_case(case, folder, code, recheck):
                 "fused": sum(j["times"]["fused"] is not None for j in jobs),
                 "released": sum(j["camera_released"] is True for j in jobs),
             }
+            rig = actual.get("rig_hash") or actual.get("experiment", {}).get("camera_rig")
+            if actual.get("rig_capture") or (rig and actual.get("status") == "complete"):
+                evidence["rig_retention"] = actual["experiment"].get("rig_retention", "full")
             if actual.get("experiment", {}).get("inspection") and not actual.get("inspection"):
                 missing.append("巡检业务终态与媒体记录")
             if media := actual.get("inspection"):
@@ -257,7 +321,9 @@ def _inspect_case(case, folder, code, recheck):
             if actual.get("status") == "complete" and not actual.get("preflight"):
                 missing.append("飞前自检")
         if "camera" in summary:
-            missing.extend(_missing_evidence(folder, summary, evidence, recheck))
+            missing.extend(_missing_evidence(folder, summary, evidence, recheck, actual))
+        elif actual.get("status") == "complete":
+            missing.append("metrics.json 缺少相机指标")
         cfg = actual.get("experiment", {})
         if (cfg.get("native_planner") and actual.get("status") == "complete"
                 and (not evidence.get("planner") or (cfg["strategy"] == "avoid" and not evidence.get("segments")))):
@@ -286,7 +352,26 @@ def _inspect_case(case, folder, code, recheck):
     }
 
 
-def _expand(plan):
+def _batch_fields(layer, base):
+    """Resolve the two retention spellings before cases replace whole default fields."""
+    if not isinstance(layer, dict):
+        raise TypeError("defaults 和每个实验必须是映射")
+    if "overrides" not in layer:
+        return layer
+    extra = experiment_fields(layer["overrides"], base=base)
+    if "rig_retention" not in extra:
+        return {**layer, "overrides": extra}
+    retention = extra.pop("rig_retention")
+    if layer.get("rig_retention", retention) != retention:
+        raise ValueError("同一层的 rig_retention 与 overrides.rig_retention 不一致")
+    result = {**layer, "rig_retention": retention, "overrides": extra}
+    if not extra:
+        # A retention-only case must not replace the default control parameters with an empty mapping.
+        del result["overrides"]
+    return result
+
+
+def _expand(plan, *, base=None):
     """Use explicit Cartesian axes. Never mutate aliases shared between YAML cases."""
     axes = plan.get("matrix", {})
     allowed = {"scene", "camera", "seed", "strategy", "fault", "correction", "generator", "tracker",
@@ -297,10 +382,9 @@ def _expand(plan):
         or any(not isinstance(v, list) or not v for v in axes.values())
     ):
         raise ValueError("matrix 需要非空的场景、镜头、种子或实验参数数组")
-    defaults = plan.get("defaults", {})
+    defaults = _batch_fields(plan.get("defaults", {}), base)
     for original in plan["cases"]:
-        if not isinstance(defaults, dict) or not isinstance(original, dict):
-            raise TypeError("defaults 和每个实验必须是映射")
+        original = _batch_fields(original, base)
         if not original.get("name") or not isinstance(original["name"], str):
             raise ValueError("无效实验名")
         # Resolve checks alongside flight inputs so resumed cases use identical criteria.
@@ -318,10 +402,12 @@ def _expand(plan):
             changes = dict(zip(axes, choice))
             if changes:
                 case["name"] += "".join(f"-{key}-{Path(str(value)).stem}" for key, value in changes.items())
-                for key in ("scene", "camera", "seed", "backend"):
+                for key in ("scene", "camera", "seed", "backend", "rig_retention"):
                     if key in changes:
                         case[key] = changes.pop(key)
-                case["overrides"] = changes
+                if changes:
+                    extra = experiment_fields(case.get("overrides"), base=base)
+                    case["overrides"] = {**extra, **changes}
             yield case
 
 
@@ -360,7 +446,7 @@ def _batch_plan(path):
     plan = yaml.safe_load(path.read_text(encoding="utf-8"))
     if not isinstance(plan, dict) or not isinstance(plan.get("cases"), list) or not plan["cases"]:
         raise ValueError("批处理需要非空 cases 列表")
-    cases = list(_expand(plan))
+    cases = list(_expand(plan, base=path.parent))
     names = []
     for case in cases:
         name = case.get("name") if isinstance(case, dict) else None
@@ -368,7 +454,7 @@ def _batch_plan(path):
             not isinstance(name, str)
             or not name
             or name.startswith(".")
-            or name in {"batch.json", "plan.json", "results.csv", "summary.json"}
+            or name in {"batch.json", "plan.json", "results.csv", "summary.json", "batch.tmp", "plan.tmp", "summary.tmp"}
             or Path(name).name != name
         ):
             raise ValueError(f"无效实验名 {name}")
@@ -378,27 +464,43 @@ def _batch_plan(path):
     return path, plan, cases, names
 
 
-def _batch(path, output, resume=False, *, preflight=False):
+def _batch(path, output, resume=False, *, preflight=False, jobs=None):
     """Expand a list of named experiments. Cases use exactly the ordinary run command."""
     path, plan, cases, names = _batch_plan(path)
+    jobs = plan.get("jobs", 1) if jobs is None else jobs
+    if type(jobs) is not int or jobs < 1:
+        raise ValueError("批处理 jobs 必须是正整数")
+    jobs = min(jobs, len(cases))
+    if jobs > 1:
+        print(f"并行回归 · 最多 {jobs} 个独立实例，共享宿主资源。正式验收请使用 --jobs 1 独占运行。", flush=True)
     if resume:
         if output is None or not (output / "plan.json").is_file():
             raise ValueError("续跑需用 --output 指定已有 plan.json 的目录")
         if json.loads((output / "plan.json").read_text()) != plan:
             raise ValueError("原批处理计划与当前配置不一致，请换用空目录")
     if preflight:
+        from .capacity import batch_storage_summary, storage_estimate
+
         failures = []
+        estimates = []
+        completed = _completed(output, resume)
+        reserved = _reserved(names, completed)
         for case in cases:
             print(f"预检 · {case['name']}", flush=True)
             try:
-                values, scene, _ = _resolve(path, case)
+                values, scene, fingerprint = _resolve(path, case)
+                prior = completed.get(case["name"], {})
+                folder = _case_folder(output, case["name"], prior, fingerprint, reserved) if output else None
                 spec = prepare(values.get("mode", "sample"), scene, values["camera"], values["experiment"],
                                values.get("seed", 42))
-                _report_preflight(spec, output / case["name"] if output else None)
+                _report_preflight(spec, folder)
+                if not prior.get("passed"):
+                    estimates.append(storage_estimate(spec, folder))
             except (TypeError, ValueError, OSError, RuntimeError, yaml.YAMLError) as exc:
                 failures.append(f"{case['name']} · {exc}")
         if failures:
             raise ValueError("\n".join(failures))
+        print(batch_storage_summary(estimates, jobs), flush=True)
         return 0
     output = output or _destination()
     output.mkdir(parents=True, exist_ok=resume)
@@ -407,7 +509,7 @@ def _batch(path, output, resume=False, *, preflight=False):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise RuntimeError("已有进程正在运行该批次") from exc
-        return _cases(path, plan, cases, names, output, resume)
+        return _cases(path, plan, cases, names, output, resume, jobs)
 
 
 def _input_digest(scene, experiment, camera, calibration):
@@ -423,7 +525,7 @@ def _resolve(path, case):
     from .camera import load_camera
 
     values = deepcopy(case)
-    for key in ("scene", "camera", "experiment"):
+    for key in ("scene", "camera"):
         if isinstance(values.get(key), str) and Path(values[key]).suffix:
             values[key] = str(path.parent / values[key])
     source = values.get("scene", "standard")
@@ -433,8 +535,15 @@ def _resolve(path, case):
     fields = experiment_fields(values.get("experiment"), base=path.parent)
     overrides = experiment_fields(values.get("overrides"), base=path.parent)
     # A matrix-selected rig is an explicit comparison even when the backend changes too.
+    clear_rig = "camera_rig" in overrides and overrides["camera_rig"] is None
     selected = overrides.pop("camera_rig", None)
     fields.update(overrides)
+    if clear_rig:
+        fields["camera_rig"] = None
+    if "rig_retention" in values:
+        fields["rig_retention"] = values["rig_retention"]
+    elif "rig_retention" not in overrides and (overrides.get("inspection") is False or clear_rig):
+        fields.pop("rig_retention", None)
     cfg = load_experiment(fields, backend=values.get("backend"), camera_rig=selected)
     camera = values.get("camera", "refresh")
     if not cfg["camera_rig"]:
@@ -456,28 +565,135 @@ def _previous_inputs(folder):
         raise ValueError(f"无法核实早期输入 {folder}，原记录已保留") from exc
 
 
-def _cases(path, plan, cases, names, output, resume):
-    completed = {}
-    if resume and (output / "batch.json").is_file():
-        completed = {r["name"]: r for r in json.loads((output / "batch.json").read_text())}
+def _completed(output, resume):
+    if not resume or not (output / "batch.json").is_file():
+        return {}
+    return {r["name"]: r for r in json.loads((output / "batch.json").read_text())}
+
+
+def _reserved(names, completed):
+    """Reserve all planned names before any thread can claim a retry suffix."""
+    reserved = set(names)
+    for name, row in completed.items():
+        previous = row.get("record", name)
+        if previous != name:
+            if previous in reserved:
+                raise ValueError(f"重复的实验记录目录 {previous}")
+            reserved.add(previous)
+    return reserved
+
+
+def _case_folder(output, name, prior, fingerprint, reserved):
+    """Verify earlier inputs or allocate a fresh retry beside the original evidence."""
+    previous = prior.get("record", name)
+    if (Path(previous).name != previous or previous in ("", ".", "..")
+            or (previous != name and not previous.startswith(name + ".attempt-"))
+            or (output / previous).is_symlink()):
+        raise ValueError("实验记录目录无效")
+    folder = output / previous
+    if prior.get("passed") and (prior.get("input_sha256") or _previous_inputs(folder)) != fingerprint:
+        raise ValueError(f"{name} 引用的场景、镜头或配置不一致，保留记录，请使用新批次")
+    if not prior.get("passed") and folder.exists():
+        number = 2
+        while f"{name}.attempt-{number}" in reserved or (output / f"{name}.attempt-{number}").exists():
+            number += 1
+        folder = output / f"{name}.attempt-{number}"
+        if folder.is_symlink():
+            raise ValueError(f"实验记录目录不能是符号链接 {folder}")
+        reserved.add(folder.name)
+        print(f"保留此前记录，续跑至 {folder.name}", flush=True)
+    return folder
+
+
+def _run_case(path, case, folder, batch):
+    """Resolve each case independently. The parent alone publishes batch summaries."""
+    error = fingerprint = None
+    try:
+        values, scene, fingerprint = _resolve(path, case)
+        args = (values.get("mode", "sample"), scene, values["camera"], values["experiment"],
+                folder, values.get("seed", 42))
+        code = run_experiment(*args, batch=batch)
+    except KeyboardInterrupt:
+        code = 130
+    except (TypeError, ValueError, OSError, RuntimeError, yaml.YAMLError) as exc:
+        code, error = 1, str(exc)
+    result = _case_result(case, folder, code)
+    result["input_sha256"] = fingerprint
+    if error:
+        result["error"] = error
+    return result
+
+
+def _parallel(path, pending, jobs, collect):
+    """Bound live experiments, drain each owned namespace and retain completed siblings on interrupt."""
+    import signal
+    import threading
+
+    from .sitl.isolation import BatchWorkers
+
+    todo = iter(pending)
+    active = set()
+    interrupts = []
+
+    def interrupt(signum, _frame):
+        # Never unwind submit() before its future is registered, or interrupt a progress write.
+        interrupts.append(signum)
+
+    with ExitStack() as stack, closing(BatchWorkers(jobs)) as batch, ThreadPoolExecutor(max_workers=jobs) as pool:
+        timeout = None
+        if threading.current_thread() is threading.main_thread():
+            previous = signal.signal(signal.SIGINT, interrupt)
+            stack.callback(signal.signal, signal.SIGINT, previous)
+            timeout = 0.1  # Wake to service pending interrupts even if no instance has finished.
+        while True:
+            try:
+                while not interrupts and len(active) < jobs and not batch.stopping.is_set():
+                    item = next(todo, None)
+                    if item is None:
+                        break
+                    active.add(pool.submit(_run_case, path, *item, batch))
+                while interrupts:
+                    interrupts.pop()
+                    batch.stop()
+                if not active:
+                    return batch.stopping.is_set()
+                for future in wait(active, timeout=timeout, return_when=FIRST_COMPLETED).done:
+                    active.remove(future)
+                    result = future.result()
+                    collect(result)
+                    if result["code"] == 130 and not batch.stopping.is_set():
+                        batch.stop()
+            except KeyboardInterrupt:
+                batch.stop()
+            except BaseException:
+                if not batch.stopping.is_set():
+                    batch.stop()
+                # The executor's blocking shutdown cannot service a second Ctrl+C.
+                # Drain without retrying a failed summary write or losing its error.
+                while active and not interrupts:
+                    active = wait(active, timeout=timeout).not_done
+                if interrupts:
+                    batch.stop()
+                raise
+
+
+def _cases(path, plan, cases, names, output, resume, jobs):
+    """Reserve attempt paths and verify reused inputs before any concurrent dispatch."""
+    completed = _completed(output, resume)
     snapshot = output / "plan.json"
     if not resume:
         write_json(snapshot, plan)
-    report = []
-    commands = set()
+    pending = []
+    commands = {}
+    reserved = _reserved(names, completed)
     for case in cases:
         name = case["name"]
         prior = completed.get(name, {})
-        previous = prior.get("record", name)
-        if Path(previous).name != previous or previous in ("", ".", ".."):
-            raise ValueError("实验记录目录无效")
-        folder = output / previous
+        fingerprint = _resolve(path, case)[2] if prior.get("passed") else None
+        folder = _case_folder(output, name, prior, fingerprint, reserved)
         if prior.get("passed"):
             from .recording import sha256
 
-            _, _, fingerprint = _resolve(path, case)
-            if (prior.get("input_sha256") or _previous_inputs(folder)) != fingerprint:
-                raise ValueError(f"{name} 引用的场景、镜头或配置不一致，保留记录，请使用新批次")
             actual = _case_result(case, folder, prior.get("code"), recheck=True)
             actual["input_sha256"] = fingerprint
             if actual["passed"]:
@@ -490,49 +706,26 @@ def _cases(path, plan, cases, names, output, resume):
             for command in actual["evidence"].get("command_ids", []):
                 if command in commands:
                     raise ValueError("批次包含重复的 03 UUID")
-                commands.add(command)
+                commands[command] = name
             print(f"沿用已核验记录 · {name}", flush=True)
-            report.append(actual)
             completed[name] = actual
             continue
-        if folder.exists():
-            # Original paths in manifests and logs must remain valid across retries.
-            number = 2
-            while (output / f"{name}.attempt-{number}").exists():
-                number += 1
-            folder = output / f"{name}.attempt-{number}"
-            print(f"保留此前记录，续跑至 {folder.name}", flush=True)
-        error = None
-        fingerprint = None
-        try:
-            values, scene, fingerprint = _resolve(path, case)
-            code = run_experiment(
-                values.get("mode", "sample"),
-                scene,
-                values.get("camera", "refresh"),
-                values.get("experiment"),
-                folder,
-                values.get("seed", 42),
-            )
-        except (TypeError, ValueError, OSError, RuntimeError) as exc:
-            print(f"{name} · {exc}", file=sys.stderr)
-            code, error = 1, str(exc)
-        result = _case_result(case, folder, code)
-        result["input_sha256"] = fingerprint
+        pending.append((case, folder))
+
+    def collect(result):
+        name = result["name"]
         for command in result["evidence"].get("command_ids", []):
-            if command in commands:
+            if commands.setdefault(command, name) != name:
                 result.update(passed=False, outcome="unmet", error="不同案例复用同一个 03 UUID")
-            commands.add(command)
-        if error:
-            result["error"] = error
-        report.append(result)
         if not result["passed"]:
             print(f"{name} · 未满足计划要求 {result}", file=sys.stderr)
         # A second interrupt during a resumed run must retain later completed cases.
         completed[name] = result
         _progress(output, [completed[n] for n in names if n in completed])
-        if code == 130:
-            return 130
+
+    if pending and _parallel(path, pending, jobs, collect):
+        return 130
+    report = [completed[name] for name in names]
     _progress(output, report)
     return 0 if report and all(r["passed"] for r in report) else 1
 
@@ -558,6 +751,7 @@ def main(args=None):
                 command.add_argument("--preflight", action="store_true", help="仅核对有效配置、计划和资源，不启动")
                 command.add_argument("--camera-rig", help="多相机配置文件或预设 01、03、04、04-ue、04-fixed")
                 command.add_argument("--sensors", help="装配中的 all 或逗号分隔的实例 ID")
+                command.add_argument("--rig-retention", choices=tuple(RIG_RETENTION), help="巡检录像期间的原片保留范围")
                 command.add_argument("--backend", choices=("egl", "ue"), help="隔离 SITL 的成像后端")
             command.add_argument("--rectify", action=argparse.BooleanOptionalAction,
                                  help="输出去畸变画面，--no-rectify 保留原始镜头畸变")
@@ -577,6 +771,7 @@ def main(args=None):
     batch.add_argument("plan", type=Path)
     batch.add_argument("--output", type=Path)
     batch.add_argument("--resume", action="store_true")
+    batch.add_argument("--jobs", type=int, help="同时运行的实例上限，覆盖计划的 jobs，默认 1")
     batch.add_argument("--preflight", action="store_true", help="按实际矩阵逐例预检，不创建批次")
     for name in ("metrics", "export", "rviz", "truth-study", "replay"):
         command = commands.add_parser(name)
@@ -599,7 +794,8 @@ def main(args=None):
     opt = parser.parse_args(args)
     if opt.action in ("run", "from-log"):
         experiment = load_experiment(opt.experiment, camera_rig=getattr(opt, "camera_rig", None),
-                                     sensors=getattr(opt, "sensors", None), backend=getattr(opt, "backend", None))
+                                     sensors=getattr(opt, "sensors", None), backend=getattr(opt, "backend", None),
+                                     rig_retention=getattr(opt, "rig_retention", None))
         if opt.rectify is not None:
             experiment["video"]["rectify"] = opt.rectify
         if opt.residual_px is not None:
@@ -623,7 +819,7 @@ def main(args=None):
 
         return watch(opt.path)
     if opt.action == "batch":
-        return _batch(opt.plan, opt.output, opt.resume, preflight=opt.preflight)
+        return _batch(opt.plan, opt.output, opt.resume, preflight=opt.preflight, jobs=opt.jobs)
     if opt.action == "workbench":
         from .workbench import run
 

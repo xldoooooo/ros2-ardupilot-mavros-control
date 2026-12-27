@@ -12,6 +12,67 @@ from visual_simulation import profile_run
 from visual_simulation.sitl import isolation, mission, stack
 
 
+def test_batch_owns_one_control_lease_and_signals_only_running_workers(tmp_path, monkeypatch):
+    monkeypatch.setattr(isolation, "CONTROL_LOCK", tmp_path / "control.lock")
+    spawn = Mock(side_effect=[Mock(), Mock()])
+    monkeypatch.setattr(isolation, "spawn", spawn)
+    batch = isolation.BatchWorkers(2)
+    try:
+        with isolation._control_lock():  # An offline-only batch takes no control lease.
+            pass
+        first, second = batch.start({}), batch.start({})
+        lease = spawn.call_args_list[0].kwargs["_lease"]
+        assert spawn.call_args_list[1].kwargs["_lease"] is lease
+        batch.finished(first)
+        with pytest.raises(RuntimeError, match="控制权"):
+            isolation._control_lock()
+        second.poll.return_value = None
+        batch.stop()
+        first.stdin.close.assert_not_called()
+        second.stdin.close.assert_called_once()
+        second.kill.assert_not_called()
+        assert batch.start({}) is None
+        batch.stop()
+        second.kill.assert_called_once()
+        batch.finished(second)
+    finally:
+        batch.close()
+    with isolation._control_lock():
+        pass
+
+
+def test_batch_renderer_settings_use_the_private_mount(tmp_path, monkeypatch):
+    popen = Mock()
+    monkeypatch.setattr(isolation.subprocess, "Popen", popen)
+    monkeypatch.setattr(isolation, "runtime_paths", lambda _: (tmp_path, {}, []))
+    with (tmp_path / "lease").open("w") as lease:
+        isolation.spawn({"experiment": {"video": {"backend": "egl"}}}, _lease=lease)
+        assert popen.call_args.kwargs["pass_fds"] == (lease.fileno(),)
+    assert popen.call_args.kwargs["env"]["HOME"] == isolation.PRIVATE_TMP
+    assert isolation.PRIVATE_TMP.startswith("/dev/shm/") and isolation.PRIVATE_TMP in isolation._BOOT
+
+
+def test_private_memory_mount_cannot_hide_a_record(tmp_path):
+    (tmp_path / "mounted").symlink_to("/dev/shm", target_is_directory=True)
+    with pytest.raises(ValueError, match="私有"):
+        isolation.spawn({"path": tmp_path / "mounted" / "hidden"})
+
+
+def test_early_exit_while_sending_spec_still_reaps_worker(tmp_path, monkeypatch):
+    """Use a real buffered pipe with a closed reader. No child process starts."""
+    monkeypatch.setattr(isolation, "CONTROL_LOCK", tmp_path / "control.lock")
+    monkeypatch.setattr(isolation, "runtime_paths", lambda _: (tmp_path, {}, []))
+    reader, writer = os.pipe()
+    os.close(reader)
+    with os.fdopen(writer, "wb") as stream:
+        process = Mock(stdin=stream)
+        monkeypatch.setattr(isolation.subprocess, "Popen", Mock(return_value=process))
+        with pytest.raises(BrokenPipeError):
+            isolation.spawn({"experiment": {"video": {"backend": "egl"}}})
+        assert stream.closed
+    process.wait.assert_called_once()
+
+
 @pytest.mark.parametrize("force", [False, True])
 def test_launch_waits_for_archive_until_explicit_second_interrupt(monkeypatch, capsys, force):
     proc = Mock(returncode=None)
@@ -202,8 +263,8 @@ def test_post_fault_landing_is_frozen_before_observer_stops_and_keeps_0d(tmp_pat
     assert summary["terminal"] == "0D"
 
 
-@pytest.mark.parametrize("initial", [None, "Odin timeout"])
-def test_worker_tail_failure_preserves_first_error_and_archive_order(tmp_path, monkeypatch, initial):
+@pytest.mark.parametrize(("initial", "reader_closed"), [(None, False), ("Odin timeout", False), ("Odin timeout", True)])
+def test_worker_tail_failure_preserves_first_error_and_archive_order(tmp_path, monkeypatch, initial, reader_closed):
     rec = _rec(tmp_path)
     rec.manifest["experiment"].update(strategy="line", fault=None, metrics=[])
     rec.close = Mock()
@@ -213,7 +274,16 @@ def test_worker_tail_failure_preserves_first_error_and_archive_order(tmp_path, m
     ros, executor = Mock(), Mock()
     ros.ok.return_value = True
     ordering = []
-    operation.execute.side_effect = RuntimeError(initial) if initial else None
+
+    def execute():
+        if reader_closed:
+            monkeypatch.setattr(mission, "print", Mock(side_effect=BrokenPipeError), raising=False)
+            monkeypatch.setattr(mission.traceback, "print_exc", Mock(side_effect=BrokenPipeError))
+            operation.close.side_effect = RuntimeError("cleanup failure")
+        if initial:
+            raise RuntimeError(initial)
+
+    operation.execute.side_effect = execute
     operation.close.return_value = True
     operation.media = None
     obs.feed.close.side_effect = lambda: setattr(obs.feed, "error", "exposure flush")
@@ -239,6 +309,9 @@ def test_worker_tail_failure_preserves_first_error_and_archive_order(tmp_path, m
     assert mission.run({"ardupilot": "unused", "experiment": rec.manifest["experiment"]}) == 1
     assert os.environ["ROS_LOG_DIR"] == str(graph.logs)
     assert ordering == ["stopped", "ros_done", "archived", "end_live", "line"]
+    operation.close.assert_called_once()
+    if reader_closed:
+        rec.event.assert_any_call("cleanup", "cleanup failure")
     if initial:
         assert initial in (graph.logs / "exception.log").read_text()
     rec.close.assert_called_once_with("failed", error=initial or "exposure flush")
