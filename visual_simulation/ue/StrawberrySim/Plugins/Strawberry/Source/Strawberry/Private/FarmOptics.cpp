@@ -10,6 +10,7 @@
 #include "Engine/World.h"
 #include "HAL/FileManager.h"
 #include "ImageUtils.h"
+#include "Math/QuatRotationTranslationMatrix.h"
 #include "Components/StaticMeshComponent.h"
 #include "RHIGPUReadback.h"
 #include "RenderingThread.h"
@@ -102,7 +103,7 @@ struct FFarmLens
     double LastTime = -1;
     FString Session;
 
-    UTextureRenderTarget2D* Capture(const FFarmCapture& Request, double Time, bool Cut)
+    UTextureRenderTarget2D* Capture(const FFarmCapture& Request, double Time, bool Cut, bool bLocalPreview = false)
     {
         const FFarmCamera& C = Request.Camera;
         if (Camera.Width != C.Width || Camera.Height != C.Height || C.Fx != Camera.Fx || C.Fy != Camera.Fy ||
@@ -125,7 +126,13 @@ struct FFarmLens
             Post.DepthOfFieldFocalDistance = C.Aperture > 0 ? float(100 * C.FocusM) : 0;
             Component->ShowFlags.SetDepthOfField(C.Aperture > 0);
         }
-        Component->SetWorldLocationAndRotation(Request.Position, Request.Rotation);
+        // Unattached preview lenses can pass through nadir. FQuat::Rotator
+        // snaps a band near the pole to 90 degrees. Resolve pitch from the
+        // matrix axes and keep that rotator through the component update.
+        if (bLocalPreview)
+            Component->SetWorldLocationAndRotationNoPhysics(Request.Position, FQuatRotationMatrix(Request.Rotation).Rotator());
+        else
+            Component->SetWorldLocationAndRotation(Request.Position, Request.Rotation);
         Component->bCameraCutThisFrame = Cut || LastTime < 0 || Time < LastTime || Time - LastTime > .1 ||
                                          Session != Request.SessionId;
         Session = Request.SessionId;
@@ -242,7 +249,7 @@ bool FOptics::Register(const FFarmCamera& C, const TMap<FString, TObjectPtr<USta
 UTextureRenderTarget2D* FOptics::Preview(const FFarmCapture& Capture, bool bCut)
 {
     const auto Lens = Lenses.FindRef(Capture.Camera.Id);
-    return Lens ? Lens->Capture(Capture, Capture.ExposureNs * 1.e-9, bCut) : nullptr;
+    return Lens ? Lens->Capture(Capture, Capture.ExposureNs * 1.e-9, bCut, true) : nullptr;
 }
 
 bool FOptics::Backlogged() const
