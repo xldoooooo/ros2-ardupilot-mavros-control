@@ -5,6 +5,7 @@ import json
 import multiprocessing
 import os
 import queue
+import signal
 import subprocess
 import sys
 from collections import deque
@@ -125,7 +126,7 @@ def test_checkpoints_requires_inspection_and_navigation_recording():
 
 
 @pytest.mark.parametrize("mode", ["full", "events", "checkpoints"])
-def test_mixed_rate_originals_video_and_receipts(tmp_path, mode):
+def test_mixed_rate_originals_video_and_receipts(tmp_path, mode, monkeypatch):
     """Use real JPEGs, lane writers and MJPEG movies without ROS, networking or a renderer."""
     spec = editable_rig("04")
     for c in spec["instances"]:
@@ -185,6 +186,15 @@ def test_mixed_rate_originals_video_and_receipts(tmp_path, mode):
     mission = {"mission_sequence": 1, "command_id": "synthetic"}
     request = dict(mission, sequence=1, waypoint_index=1, photo_no="CP1", arrival_ns=2)
     rig = RigStorage(root, tmp_path, scene, active, digest)
+    finish = rig_video.Track.finish
+
+    def verify(track, *args, **kwargs):
+        assert all(not lane.worker.is_alive() for lane in rig.tracks.values())
+        drained = track.stats["drain_ms"]
+        finish(track, *args, **kwargs)
+        assert track.stats["drain_ms"] == drained
+
+    monkeypatch.setattr(rig_video.Track, "finish", verify)
     try:
         for packet in sorted(packets, key=lambda p: p["frame"]):
             group = rig.frame(packet, request)
@@ -234,6 +244,36 @@ def test_ipc_burst_cannot_starve_another_camera():
     assert media._frame({"camera_id": "side"})
     assert not media._frame({"camera_id": "side"})
     assert media._frame({"camera_id": "down"})
+
+
+@pytest.mark.parametrize("failure, expected", [
+    (EOFError(), ("EOF", "pid=123", f"exitcode={-signal.SIGSEGV}", "SIGSEGV")),
+    (queue.Full(), ("媒体事件队列已满",)),
+    (OSError(), ("OSError",)),
+    (TimeoutError("媒体进程未返回结果"), ("媒体进程未返回结果",)),
+])
+def test_delivery_failure_keeps_terminal_unknown(tmp_path, failure, expected):
+    """Preserve IPC diagnostics in the saved summary without inventing a terminal."""
+    def fail(*args, **kwargs):
+        raise failure
+
+    media = object.__new__(Inspection)
+    media.root = tmp_path / "media"
+    media.root.mkdir()
+    media.rec = SimpleNamespace(path=tmp_path, seconds=lambda: 1, event=lambda *a, **kw: None)
+    media.node = SimpleNamespace(extnav=None)
+    media.rig = media.error = None
+    media.round, media.slot, media.started = 1, -1, 0
+    media.fps = media.capacity = 30
+    media.dropped = media.source_drops = media.overload = media.high_water = 0
+    media.events = SimpleNamespace(put=fail) if isinstance(failure, queue.Full) else queue.Queue()
+    media.responses = SimpleNamespace(poll=lambda _: not isinstance(failure, TimeoutError), recv=fail)
+    media.child = SimpleNamespace(pid=123, exitcode=None)
+    media.child.join = lambda timeout: setattr(media.child, "exitcode", -signal.SIGSEGV)
+    summary = media.finish(landed=True, error=None)
+    assert summary == json.loads((media.root / "summary.json").read_text())
+    assert summary["terminal"] is None and summary["error"].startswith("媒体交付结果未知")
+    assert all(part in summary["error"] for part in expected)
 
 
 def test_only_mandatory_capture_clocks_need_a_common_exposure():

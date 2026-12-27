@@ -3,6 +3,7 @@
 import math
 import multiprocessing
 import queue
+import signal
 import subprocess
 import time
 
@@ -122,9 +123,22 @@ class Inspection:
         return dict(peer)
 
     def _receive(self, seconds):
+        """Report a lost child even when the pipe supplies an empty EOFError."""
         if not self.responses.poll(seconds):
             raise TimeoutError("媒体进程未返回结果")
-        return self.responses.recv()
+        try:
+            return self.responses.recv()
+        except EOFError as exc:
+            # Pipe EOF can precede the process sentinel during native teardown.
+            self.child.join(timeout=1)
+            code = self.child.exitcode
+            status = f"pid={self.child.pid}, exitcode={code}"
+            if code is not None and code < 0:
+                try:
+                    status += f", signal={signal.Signals(-code).name}"
+                except ValueError:
+                    status += f", signal={-code}"
+            raise EOFError(f"媒体进程响应中断（EOF，{status}）{exc}") from exc
 
     def _post(self, kind, value):
         if self.closed:
@@ -256,7 +270,8 @@ class Inspection:
                                             "dropped": self.dropped, "channels": stats}), timeout=5)
             summary = self._receive(timeout)
         except (OSError, EOFError, queue.Full, TimeoutError) as exc:
-            summary = {"terminal": None, "error": f"媒体交付结果未知 {exc}"}
+            reason = "媒体事件队列已满" if isinstance(exc, queue.Full) else str(exc) or type(exc).__name__
+            summary = {"terminal": None, "error": f"媒体交付结果未知 {reason}"}
         directory = str(self.root.relative_to(self.rec.path))
         if "primary_camera" in summary:
             summary["rig_retention"] = self.retention

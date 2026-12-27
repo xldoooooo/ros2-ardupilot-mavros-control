@@ -159,6 +159,10 @@ class RigStorage:
         """Await independent decoders after landing and block 08 on any required failure."""
         errors, rejected = [], None
         meta = dict(metadata, rig_hash=self.rig_hash, plan_hash=self.plan_hash)
+        # The finish event follows the last frame. Release native encoders one at
+        # a time on their own threads before starting parallel video verification.
+        for track in self.tracks.values():
+            track.stop()
         with ThreadPoolExecutor(max_workers=len(self.tracks)) as pool:
             jobs = {name: pool.submit(track.finish, meta, counts[name], lanes=len(self.tracks),
                                       corrupt=corrupt and name == self.primary)

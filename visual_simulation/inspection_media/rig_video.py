@@ -192,6 +192,8 @@ class Track:
                                     jpeg_bytes=len(payload)), separators=(",", ":"), allow_nan=False) + "\n")
 
     def stop(self):
+        """Drain once, retaining the original timing across finish and close."""
+        started = time.monotonic()
         while self.worker.is_alive():
             try:
                 self.queue.put(None, timeout=0.2)
@@ -199,13 +201,12 @@ class Track:
             except queue.Full:
                 continue
         self.worker.join()
+        self.stats.setdefault("drain_ms", (time.monotonic() - started) * 1000)
 
     def finish(self, metadata, counts, *, lanes=1, corrupt=False):
         """Decode before ingestion. A missing required slot cannot yield a successful round."""
-        started = time.monotonic()
         self.stop()
         s = self.stats
-        s["drain_ms"] = (time.monotonic() - started) * 1000
         s.update(counts, missing=counts["expected"] - s["written"], latency_ms=_quantiles(self.latency))
         if self.pts:
             s.update(first_exposure_ns=self.start_ns, last_exposure_ns=self.interval[-1],

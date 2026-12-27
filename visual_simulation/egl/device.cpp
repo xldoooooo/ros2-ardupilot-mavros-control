@@ -218,6 +218,8 @@ class Renderer {
                     quads.size() % 12 == 0 && covers <= lists.size() && skip <= lists.size() - covers,
                 "invalid frame dimensions or geometry");
         Array<unsigned char> pixels({h, w, 3});
+        auto *destination = pixels.mutable_data();
+        Clock::time_point rendered;
         auto begin = Clock::now();
         {
             py::gil_scoped_release release;
@@ -272,11 +274,9 @@ class Renderer {
                 glVertex3fv(quads.data() + i);
             glEnd();
             glFinish();
-        }
-        auto rendered = Clock::now();
-        {
-            py::gil_scoped_release release;
-            glReadPixels(0, 0, w, h, GL_BGR, GL_UNSIGNED_BYTE, pixels.mutable_data());
+            // No Python work between the draw fence and the readback.
+            rendered = Clock::now();
+            glReadPixels(0, 0, w, h, GL_BGR, GL_UNSIGNED_BYTE, destination);
         }
         auto end = Clock::now();
         require(glGetError() == GL_NO_ERROR, "EGL frame readback failed");
