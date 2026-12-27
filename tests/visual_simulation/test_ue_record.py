@@ -190,6 +190,37 @@ def test_sparse_replay_is_independent_of_delivery_order_and_volume(tmp_path, fli
         record.export(flight, out)
 
 
+def test_legacy_plan_may_be_summary_only_but_cannot_change_at_a_seam(tmp_path, flight):
+    manifest = json.loads((flight / "manifest.json").read_text())
+    scene = manifest["scene"]
+    plan = build_plan(scene["world"]["layout"], json.loads((flight / "camera_rig.json").read_text()))
+    scene.update(inspection_plan=plan, waypoints=plan["waypoints"])
+    scene["world"]["targets"] = plan["targets"]
+    write_json(flight / "manifest.json", manifest)
+    root = tmp_path / "legacy"
+    info = record.export(flight, root, max_bin_bytes=40)
+    assert "run_id" not in info and info["plan_hash"] == plan["plan_hash"]
+    assert all(row["plan_hash"] == info["plan_hash"] for row, _, _ in record.Replay(root, "fuyang").states())
+
+    def set_rows(path, rows):
+        _write(path, rows)
+        info["sha256"][path.name] = sha256(path)
+        write_json(root / "summary.json", info)
+
+    for part in info["volumes"]:
+        path = root / (part["stem"] + ".jsonl")
+        rows = list(map(json.loads, path.read_text().splitlines()))
+        for row in rows:
+            del row["plan_hash"]
+        set_rows(path, rows)
+    assert len(info["volumes"]) > 1
+    assert len(list(record.Replay(root, "fuyang").states())) == info["state_count"]
+    rows[0]["plan_hash"] = "0" * 64
+    set_rows(path, rows)
+    with pytest.raises(ValueError, match="plan_hash"):
+        list(record.Replay(root, "fuyang").states(count=1))
+
+
 def test_wrong_clock_metrics_cannot_supply_transition_times_or_coverage(tmp_path, flight):
     from visual_simulation.coverage import review_record
 

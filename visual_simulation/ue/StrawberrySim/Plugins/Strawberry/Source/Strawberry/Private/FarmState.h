@@ -27,6 +27,7 @@ namespace FarmViewer
 bool ReadRecordedHeader(const FString& Line, const FString& Farm, FFarmFrame& Frame, TSharedPtr<FJsonObject>& Row);
 bool Integer(const FJsonObject& Row, const TCHAR* Key, int64& Value);
 bool BindText(const FJsonObject& Row, const TCHAR* Key, FString& Expected, int32 Length = 0);
+bool BindCameras(const FJsonObject& Row, TArray<FString>& Expected, bool AllowEmpty = false);
 const TCHAR* GeometryMismatch(const FJsonObject& Header, const FJsonObject& Scene, bool& Legacy);
 }
 
@@ -46,6 +47,7 @@ public:
               const FString& Error = FString());
 private:
     FString ObserverSession, ObserverSource, ObserverRun, ObserverPlan, ObserverRig;
+    TArray<FString> ObserverCameras;
     // Header and payload must stay adjacent when several encoders finish together.
     FCriticalSection WriteMutex;
     bool Write(const uint8* Data, int32 Size);

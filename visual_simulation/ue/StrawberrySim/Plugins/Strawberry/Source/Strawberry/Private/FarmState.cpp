@@ -118,6 +118,30 @@ bool FarmViewer::BindText(const FJsonObject& Row, const TCHAR* Key, FString& Exp
     return true;
 }
 
+// Check unique IDs once, then keep the same case-sensitive order for this source.
+bool FarmViewer::BindCameras(const FJsonObject& Row, TArray<FString>& Expected, bool AllowEmpty)
+{
+    const TArray<TSharedPtr<FJsonValue>>* Ids = nullptr;
+    if (!Row.TryGetArrayField(TEXT("camera_ids"), Ids)) return false;
+    if (Ids->IsEmpty()) return AllowEmpty && Expected.IsEmpty();
+    const bool Capture = Expected.IsEmpty();
+    if (!Capture && Ids->Num() != Expected.Num()) return false;
+    for (int32 I = 0; I < Ids->Num(); ++I)
+    {
+        const auto& Item = (*Ids)[I];
+        FString Id;
+        if (!Item || Item->Type != EJson::String || !Item->TryGetString(Id) || Id.IsEmpty()) return false;
+        if (Capture)
+        {
+            for (const FString& Seen : Expected)
+                if (Seen.Equals(Id, ESearchCase::CaseSensitive)) return false;
+            Expected.Add(MoveTemp(Id));
+        }
+        else if (!Id.Equals(Expected[I], ESearchCase::CaseSensitive)) return false;
+    }
+    return true;
+}
+
 // A layout can keep its ID and revision across changes of the hall or
 // the organ table. Use the binding selected by Prepare, even without a replay.
 const TCHAR* FarmViewer::GeometryMismatch(const FJsonObject& Header, const FJsonObject& Scene, bool& Legacy)
@@ -161,10 +185,21 @@ const TCHAR* FReceiver::ObserverMismatch(const FJsonObject& Header, const FFarmF
         ObserverRun.Reset();
         ObserverPlan.Reset();
         ObserverRig.Reset();
+        ObserverCameras.Reset();
     }
-    if (Header.HasField(TEXT("run_id")) && !FarmViewer::BindText(Header, TEXT("run_id"), ObserverRun)) return TEXT("run_id");
-    if (Header.HasField(TEXT("plan_hash")) && !FarmViewer::BindText(Header, TEXT("plan_hash"), ObserverPlan, 64)) return TEXT("plan_hash");
-    if (Header.HasField(TEXT("rig_hash")) && !FarmViewer::BindText(Header, TEXT("rig_hash"), ObserverRig, 64)) return TEXT("rig_hash");
+    // A preview may start without a capture identity. Once published, each
+    // field must remain present until the session or source changes.
+    auto Bind = [&](const TCHAR* Key, FString& Expected, int32 Length = 0)
+    {
+        if (!Header.HasField(Key)) return Expected.IsEmpty();
+        return FarmViewer::BindText(Header, Key, Expected, Length);
+    };
+    if (!Bind(TEXT("run_id"), ObserverRun)) return TEXT("run_id");
+    if (!Bind(TEXT("plan_hash"), ObserverPlan, 64)) return TEXT("plan_hash");
+    if (!Bind(TEXT("rig_hash"), ObserverRig, 64)) return TEXT("rig_hash");
+    // The legacy observer bridge may send [] when there is no capture pipeline.
+    if ((Header.HasField(TEXT("camera_ids")) || !ObserverCameras.IsEmpty()) &&
+        !FarmViewer::BindCameras(Header, ObserverCameras, ObserverRun.IsEmpty())) return TEXT("camera_ids");
     int64 SourceFrame;
     if (Header.HasField(TEXT("source_frame")) && (!FarmViewer::Integer(Header, TEXT("source_frame"), SourceFrame) ||
         SourceFrame < 0)) return TEXT("source_frame");

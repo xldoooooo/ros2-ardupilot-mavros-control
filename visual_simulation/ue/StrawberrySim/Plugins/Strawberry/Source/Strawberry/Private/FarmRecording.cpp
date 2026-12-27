@@ -14,6 +14,7 @@ struct FRecordedSession
 {
     FString Session, Source, Rig, Run, Plan;
     TArray<FString> Cameras;
+    bool bLegacySummaryPlan = false;
 
     const TCHAR* Check(const FJsonObject& Row, bool Summary, bool First)
     {
@@ -33,29 +34,15 @@ struct FRecordedSession
             (!Source.IsEmpty() && !Source.Equals(TEXT("replay"), ESearchCase::CaseSensitive))) return TEXT("source");
         if (!Bind(TEXT("rig_hash"), Rig, 64)) return TEXT("rig_hash");
         if (!Bind(TEXT("run_id"), Run)) return TEXT("run_id");
-        if (!Bind(TEXT("plan_hash"), Plan, 64)) return TEXT("plan_hash");
+        // Re-exporting an older flight can recover the plan for the summary
+        // without adding it to the original frame identity.
+        if ((!bLegacySummaryPlan || Row.HasField(TEXT("plan_hash"))) &&
+            !Bind(TEXT("plan_hash"), Plan, 64)) return TEXT("plan_hash");
+        if (Summary) bLegacySummaryPlan = !Flight && !Plan.IsEmpty();
         const TCHAR* Key = TEXT("camera_ids");
         if (!Row.HasField(Key)) return Flight || !Cameras.IsEmpty() ? Key : nullptr;
-        const TArray<TSharedPtr<FJsonValue>>* Ids = nullptr;
-        if (!Row.TryGetArrayField(Key, Ids) || Ids->IsEmpty()) return Key;
-        const bool Capture = First && Cameras.IsEmpty();
-        if (!Capture && Ids->Num() != Cameras.Num()) return Key;
-        for (int32 I = 0; I < Ids->Num(); ++I)
-        {
-            const auto& Item = (*Ids)[I];
-            FString Id;
-            if (!Item || Item->Type != EJson::String || !Item->TryGetString(Id) || Id.IsEmpty()) return Key;
-            if (Capture)
-            {
-                // A legacy recording may lack the list. If supplied, check
-                // uniqueness once and preserve that order across volumes.
-                for (const FString& Seen : Cameras)
-                    if (Seen.Equals(Id, ESearchCase::CaseSensitive)) return Key;
-                Cameras.Add(MoveTemp(Id));
-            }
-            else if (!Id.Equals(Cameras[I], ESearchCase::CaseSensitive)) return Key;
-        }
-        return nullptr;
+        if (!First && Cameras.IsEmpty()) return Key;
+        return FarmViewer::BindCameras(Row, Cameras) ? nullptr : Key;
     }
 
     const TCHAR* Mismatch(const FRecordedSession& Other) const

@@ -57,6 +57,10 @@ def _json(row):
     return json.dumps(row, allow_nan=False, separators=(",", ":"))
 
 
+def _plan_digest(value):
+    return isinstance(value, str) and len(value) == 64
+
+
 class Replay:
     """One verified source session. The file boundary never advances a physical clock."""
 
@@ -72,6 +76,7 @@ class Replay:
                 or info["layout_hash"] != info["layout_digests"]["layout_hash"]
                 or ("binding_hash" in info and info["binding_hash"] != info["layout_digests"]["binding_hash"])
                 or not valid_replay_source(info)
+                or ("plan_hash" in info and not _plan_digest(info["plan_hash"]))
                 or ("run_id" in info and not all(info.get(k) for k in FLIGHT_FIELDS))
                 or not info["session_id"] or not info["rig_hash"] or not info["layout_hash"]
                 or not ids or len(ids) != len(set(ids)) or set(ids) != info["cameras"].keys()
@@ -117,6 +122,9 @@ class Replay:
             identity += FLIGHT_FIELDS
         if "source" in info:
             identity += ("source",)
+        legacy = "run_id" not in info
+        declared_plan = info.get("plan_hash", object())
+        plan = declared_plan
         clock = {"origin_source_ns": info["origin_source_ns"]}
         previous = last_payload = None
         joints = 0
@@ -131,6 +139,15 @@ class Replay:
                         raise ValueError(f"分卷 {stem} 缺行或状态头过长 {local}")
                     row = json.loads(line)
                     frame = volume["global_start"] + local
+                    if legacy:
+                        # Old exports may bind a recovered plan only in the summary.
+                        # A frame-only declaration must persist across all volumes.
+                        if not frame and "plan_hash" not in info and "plan_hash" in row:
+                            plan = row["plan_hash"]
+                            if not _plan_digest(plan):
+                                raise ValueError(f"分卷 {stem} 首帧 plan_hash 无效")
+                        if row.get("plan_hash", declared_plan) != plan:
+                            raise ValueError(f"分卷 {stem} 帧 {local} 的 plan_hash 不符")
                     if (any(row.get(k) != info[k] for k in identity) or row.get("run_id") != info.get("run_id")
                             or row["frame"] != local
                             or row.get("global_frame") != frame or {"sensor", "captures", "protocol_version"} & row.keys()
@@ -466,6 +483,8 @@ def export(record, output, *, max_bin_bytes=DEFAULT_BIN, originals=None):
             "layout_hash": identity["layout_hash"], "rig_hash": rig.rig_hash, "camera_ids": list(rig.cameras)}
     if identity.get("run_id"):
         meta.update({key: identity[key] for key in FLIGHT_FIELDS})
+    elif "plan_hash" in identity:
+        meta["plan_hash"] = identity["plan_hash"]
     capture = manifest["rig_capture"]
     origin = capture["origin_source_ns"]
     output.parent.mkdir(exist_ok=True, parents=True)
