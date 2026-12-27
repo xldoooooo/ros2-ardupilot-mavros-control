@@ -6,11 +6,11 @@ These are presentation assets. The simulator supplies the organ states.
 """
 
 from functools import cache
-from math import cos, floor, pi, sin, tau
+from math import atan2, cos, floor, pi, sin, tau
 
 import numpy as np
 
-from .botany import TILES, PlantMesh, X, Y, Z, _curve, _flower, _tube, _unit, strawberry_blade
+from .botany import TILES, PlantMesh, X, Y, Z, _curve, _flower, _leaf_uv, _tube, _unit, strawberry_blade
 from .fruit import berry_mesh
 
 SOIL = -0.006
@@ -37,9 +37,10 @@ def _samples(size, lod, detailed_edges=True, rounded=False):
         if detailed_edges and lod == 1:
             r = np.arange(full)
             # A folded shoulder needs an intermediate sample between
-            # the midrib and either edge where fruit is visible.
+            # the midrib and each notch. Use the outer (69%) section:
+            # the inner one leaves a long chord across the rolled edge.
             if rounded:
-                cols = 5
+                return np.ix_(2 * r, [0, 1, 3, 5, 6])
         r = np.arange(size[0]) if detailed_edges and lod == 0 else 2 * r
     c = np.rint(np.linspace(0, size[1] - 1, cols)).astype(int)
     return np.ix_(r, c)
@@ -207,7 +208,7 @@ class _Canopy:
         # A raised fruit truss leaves little room to escape sideways.
         # Prefer clearing more neighbours when the shoot can hang freely.
         reach = min(1., overhang / _HANGING_CLEARANCE)
-        return .14 * reach * contacts + (.047 + .008 * reach) * (panels >= 0).sum(axis=1)
+        return (.085 + .14 * reach) * contacts + (.057 + .008 * reach) * (panels >= 0).sum(axis=1)
 
 
 _SEAM_SLOPE = .16
@@ -222,7 +223,19 @@ def _corner_cost(tips, side, edge):
     return 30 * (inward + behind + raised)
 
 
-def _fit_blade(xyz, half, depth, overhang, height, trusses, canopy, sheltered, corner=False, raised=False):
+def _fan_cost(tip, ray, lateral):
+    """Score the actual tip bearing after the shelf has compressed the blade."""
+    forward = tip @ ray
+    turn = np.abs(np.arctan2(tip[:, 0] * ray[1] - tip[:, 1] * ray[0], forward))
+    # A terminal turn carries both side blades with it. The short lateral
+    # stalks can flex, but should not pivot across the central midrib.
+    if lateral:
+        return .40 * turn + 7 * np.maximum(0., turn - .23)**2
+    return .16 * turn**2
+
+
+def _fit_blade(xyz, half, depth, overhang, height, trusses, canopy, sheltered, corner=False, raised=False,
+               lateral=0):
     """Keep a whole blade curved at the slot, upright and supply pipe."""
     anchor = xyz[0, xyz.shape[1] // 2].copy()
     span = xyz - anchor
@@ -267,8 +280,11 @@ def _fit_blade(xyz, half, depth, overhang, height, trusses, canopy, sheltered, c
     # A shoot on the seam can open sideways behind a post. Try the cheapest
     # turn first. Only test additional pitch angles on intersecting blades.
     paths, cost, scales = _turns(span, anchor, half, lo, hi, np.zeros(1))
+    tip = -(xyz.shape[1] // 2 + 1)
+    if canopy:
+        ray = _unit(span[-1, xyz.shape[1] // 2] * [1, 1, 0])
+        cost += _fan_cost(paths[:, tip] - anchor, ray, lateral)
     if sheltered:
-        tip = -(xyz.shape[1] // 2 + 1)
         # A broad leaflet can fit more easily by pivoting all the way
         # back into the tray. Keep the outward blade over the front corner.
         aim = span[-1, xyz.shape[1] // 2]
@@ -283,9 +299,11 @@ def _fit_blade(xyz, half, depth, overhang, height, trusses, canopy, sheltered, c
     fruit = (trusses and (best.min(axis=0) < trusses.upper).all() and
              (best.max(axis=0) > trusses.lower).all() and trusses.cost(best[None], xyz.shape[:2])[0])
     if fruit or crowded:
-        elevations = np.array([0, -.12, .12, -.25, .25, -.40, .40, -.65, .65, -.93, .93])
+        elevations = np.array([0, -.06, .06, -.12, .12, -.25, .25, -.40, .40, -.65, .65, -.93, .93])
         low = best[:, 2].min()
         paths, cost, scales = _turns(span, anchor, half, lo, hi, elevations)
+        if canopy:
+            cost += _fan_cost(paths[:, tip] - anchor, ray, lateral)
         if sheltered:
             # A slight overlap is preferable to exposing a whole tray end.
             cost += .9 * np.linalg.norm(paths[:, tip] - best[tip], axis=1) / .1
@@ -329,6 +347,10 @@ def _fit_blade(xyz, half, depth, overhang, height, trusses, canopy, sheltered, c
 def _turns(span, anchor, half, lo, hi, elevations):
     """Bound rotations of the blade as a whole, leaving its petiolule attached."""
     angles = np.array([0, -.25, .25, -.55, .55, -.86, .86, -1.22, 1.22, -1.65, 1.65, -2.1, 2.1])
+    if len(elevations) > 1:
+        # Try a small sidestep between two neighbouring blades before
+        # breaking the spread of the trifoliate to get around a neighbour.
+        angles = np.r_[angles, -.12, .12]
     s, c = np.sin(angles), np.cos(angles)
     turns = np.tile(np.eye(3), (len(angles), 1, 1))
     turns[:, 0, 0], turns[:, 0, 1], turns[:, 1, 0], turns[:, 1, 1] = c, s, -s, c
@@ -383,16 +405,22 @@ def _turns(span, anchor, half, lo, hi, elevations):
         # The ceiling is affine, so coarse triangles stay below it too.
         x, z = poses[:, :, 0], poses[:, :, 2]
         delta = z - anchor[2]
-        room = .017 + .20 * (half - anchor[0]) - anchor[2]
-        scale = np.minimum(.15, room / np.maximum(1e-9, delta.max(axis=1, keepdims=True)))
-        z[:] = anchor[2] + scale * delta - .20 * (x - anchor[0])
+        # The fork can be much lower in a sparse crown. Aim at a fixed
+        # clearance above the soil and keep the arch within both planes.
+        slope = (anchor[2] - .008) / (hi[0] - anchor[0])
+        base = anchor[2] - slope * (x - anchor[0])
+        ceiling = .017 + .20 * (half - x)
+        up = (ceiling - base) / np.maximum(1e-9, delta)
+        down = (base - lo[2]) / np.maximum(1e-9, -delta)
+        scale = np.clip(np.minimum(up, down).min(axis=1, keepdims=True), 0., .15)
+        z[:] = base + scale * delta
         limit[:] = 1.
     return poses, cost, limit
 
 
 # Positions along the four scanned laminae, in normalised V from tip
 # to petiole. On each side, two sections cross the major veins at 31%
-# and 69% of the half width. The toothed margins have their own rhythm.
+# and 69% of the half width.
 _RIBS = {
     "foliar0": ((.081, .177, .309, .435, .565, .719, .847), (.053, .201, .315, .425, .555, .687),
                 (.123, .245, .365, .499, .637, .761, .865), (.081, .165, .255, .363, .489, .635, .771)),
@@ -405,10 +433,43 @@ _RIBS = {
 }
 
 
+# Where the scanned secondaries reach the left and right edges of each
+# texture. Register these to teeth without stretching the whole blade.
+_MARGIN_V = {
+    "foliar0": ((.022, .143, .242, .417, .612, .824), (.098, .189, .304, .406, .491, .674, .818)),
+    "foliar1": ((.112, .215, .332, .472, .649, .799), (.088, .230, .386, .474, .655, .824)),
+    "foliar2": ((.061, .152, .232, .337, .435, .526, .696, .793), (.106, .193, .326, .419, .499, .643, .756)),
+    "foliar3": ((.096, .195, .310, .392, .594, .777), (.078, .184, .293, .427, .577, .779)),
+}
+
+
+def _tooth_uv(tile, side, v):
+    ends = np.asarray(_MARGIN_V[tile][int(side > 0)])
+    peaks = v[-3:0:-4]
+    distance = abs(peaks[:, None] - ends)
+    # Only snap mutual nearest neighbours. Two thin veins can approach
+    # one tooth, and a broad gap in a scan can span several smaller teeth.
+    i = distance.argmin(axis=1)
+    keep = distance.argmin(axis=0)[i] == np.arange(len(peaks))
+    return np.interp(v, np.r_[0., peaks[keep], 1.], np.r_[0., ends[i[keep]], 1.])
+
+
 def _pads(tile, side, j, v):
     centers = _RIBS[tile][j - 1 + (2 if side == 1 else 0)]
     distance = np.abs(v[:, None] - centers).min(axis=1)
     return 0.32 - np.exp(-(distance / 0.027)**2)
+
+
+def _leaf_width(f, shape, lateral, side):
+    """Half width of an obovate leaflet, from its short stalk to the apical tooth."""
+    # The outer half of a lateral leaflet opens earlier than the half next
+    # to the terminal blade. A central leaflet has a broad, centred wedge.
+    outer = lateral * side
+    shoulder = (4 * f * (1 - f)) ** (.46 + .065 * shape)
+    shoulder *= 1 + (.35 + .20 * shape) * (f - .5)
+    neck = np.minimum(1., f / (.34 + .035 * shape - .075 * outer))
+    base = .37 + .63 * neck * (2 - neck)
+    return .008 + shoulder * base * (1 + .24 * outer * (1 - f)**2)
 
 
 def _folds(xyz, row, shape, lateral, droop, tile):
@@ -434,29 +495,34 @@ def _folds(xyz, row, shape, lateral, droop, tile):
     right = _unit(np.cross(up, along))
     t = np.linspace(0, 1, n)
     f = np.interp(t, t[::2], row.ravel())
-    f = 0.31 * f + 0.69 * t
+    # Resolve the last teeth on the rounded cap instead of connecting
+    # the last wide section directly to a point with two long chords.
+    f = .22 * f + .78 * (1 - (1 - t)**1.36)
     high = np.sin(pi * f)
     # Parameterize cross sections on the chord so a sharp bend never
     # sends the margin through a preceding row.
     length = np.linalg.norm(center[-1] - center[0])
     center += (length * f - (center - center[0]) @ along)[:, None] * along
-    turn = 0.38 * lateral + 0.31 * sin(6.8 * shape)
-    angle = turn * (0.30 + 0.70 * high) + 0.25 * np.sin(5.8 * f + 3.4 * shape)
+    turn = .20 * lateral + .23 * sin(6.8 * shape)
+    angle = turn * (.30 + .70 * high) + .18 * np.sin(5.8 * f + 3.4 * shape)
+    # Limit the combined bank of the scaffold and its lateral fold. A
+    # nearly vertical shoulder folds back on itself when laid over a seam.
+    bank = np.arctan2(right[:, 2], up[:, 2])
+    limit = .54 if center[0, 2] < .05 else 1.04
+    angle = limit * np.tanh((bank + angle) / limit) - bank
     s, c = np.sin(angle)[:, None], np.cos(angle)[:, None]
     right, up = c * right + s * up, c * up - s * right
 
-    # Follow real peaks, not the inner cuts, to interpolate a full shoulder.
+    # Fit the smooth outline through the original maximum span. The width
+    # must still be evaluated at every half row near the tip and the base.
     extent = 0.5 * np.linalg.norm(xyz[::2, -1] - xyz[::2, 0], axis=1)
-    width = np.interp(t, t[::4], extent) * (0.96 if droop else 1.03)
-    # The lamina meets the petiolule and terminal tooth nearly flat.
-    # A deep cup there can roll the two shoulders through the thin rim.
-    taper = np.minimum(1., width / 0.003)
+    radius = extent.max() * (.96 if droop else 1.02)
     # Stagger the two sets of serrations, keeping the leaf tip and base fixed.
     # Secondary veins emerge at different heights on the midrib. At the
     # shoulder they run obliquely towards a tooth and then fan out.
     wave = 0.25 * tau * np.arange(n)
-    skew = 0.58 * high * np.sin(7 * t + 2 * shape)
-    lead = (0.078 + 0.016 * sin(7.3 * shape)) * high
+    skew = .32 * high * np.sin(7 * t + 2 * shape)
+    lead = (.035 + .008 * sin(7.3 * shape)) * high
     rise = 0.5 + 0.5 * np.sin(5.3 * f + 3.7 * shape)
     opening = 0.26 + 0.24 * rise + 0.088 * cos(9.1 * shape)
     curl = (0.53 + 0.51 * (1 - rise) + 0.22 * sin(5.6 * shape)) * (0.49 + 0.51 * high)
@@ -464,20 +530,26 @@ def _folds(xyz, row, shape, lateral, droop, tile):
     # up in a rounded pad. A narrow groove terminates at each tooth.
     # Limit the relief by vein spacing as well as width, so neighbouring
     # pads cannot double back on a wide, strongly curved shoulder.
-    relief_scale = np.minimum(width, 13.0 * length * np.gradient(f))
+    spacing = np.gradient(f)
     cuts = np.array([0.0, 0.31, 0.69, 1.])
     sweep = lead[:, None] * (1. - (1. - cuts)**1.4)
-    # Stagger the two inner sections along each vein. Near the truss,
-    # shorter offsets leave room for the buds between the petiolules.
-    slope = np.clip((center[0, 2] - 0.088) / 0.038, 0., 1.)
-    sweep += slope * high[:, None] * [0., -0.04, 0.046, 0.]
     out = np.empty((n, 7, 3))
     out[:, 3] = center
+    u = .5 * (np.r_[-cuts[:0:-1], cuts][None, :] + 1)
+    u, v = _leaf_uv(u, 1 - f[:, None] - np.c_[sweep[:, :0:-1], sweep], shape)
+    u = np.broadcast_to(u, v.shape).copy()
     for side in (-1, 1):
         point = center.copy()
-        phase = wave + side * skew + 0.36 * high * np.sin(12 * f + 3 * shape)
-        groove = (0.5 + 0.5 * np.cos(phase)) ** 1.81
-        depth = (0.15 + 0.028 * np.cos(17 * f + 4 * shape + side)) * high ** 0.45
+        width = radius * _leaf_width(f, shape, lateral, side)
+        taper = np.minimum(np.minimum(1., width / .003), (1 - f) * 12)
+        relief_scale = np.minimum(width, 13.0 * length * spacing)
+        texture_side = side if u[0, -1] > .5 else -side
+        edge = 3 + 3 * side
+        v[:, edge] = _tooth_uv(tile, texture_side, v[:, edge])
+        phase = wave + side * skew + .24 * high * np.sin(12 * f + 3 * shape)
+        groove = (.5 + .5 * np.cos(phase)) ** 2
+        depth = (.116 + .028 * sin(11 * shape) + .026 * np.cos(17 * f + 4 * shape + side))
+        depth *= np.minimum(1., (f / .35)**2)
         for j, reach in enumerate(cuts[1:], 1):
             a = 0.5 * (reach + cuts[j - 1])
             tilt = opening - curl * a**1.6 + side * 0.12 * np.sin(4.2 * f + shape)
@@ -487,22 +559,26 @@ def _folds(xyz, row, shape, lateral, droop, tile):
             point += ray * r[:, None]
             advance = sweep[:, j] * length
             if j == 3:
-                # Leave the shoulders fixed and round the two flanks of each tooth.
-                advance += 0.005 * length * high * np.sin(phase)
-            margin = width * depth * groove * reach**4
+                # The tooth leans towards the apex, with a longer outer
+                # flank and a short return into the next incision.
+                advance += length * spacing * high**.35 * (.16 * np.sin(phase) - .28 * groove * f)
+            # Cut the scan at the incision too. Keeping U constant on the
+            # whole edge would stretch even fine veins into a sawtooth.
+            cut = depth * groove * reach**4
+            u[:, 3 + side * j] -= .5 * texture_side * cut
+            margin = width * cut
             if j < 3:
                 # Use the same longitudinal coordinate as the surface.
-                pads = _pads(tile, side, j, 1 - f - advance / length)
-                fold = (0.027 if j == 1 else 0.030) * pads * high**0.5
+                pads = _pads(tile, texture_side, j, v[:, 3 + side * j])
+                fold = (.043 if j == 1 else .051) * pads * high**.5
             else:
-                channel = (0.5 + 0.5 * np.cos(phase))**2
-                fold = (0.4 - channel) * 0.042
+                channel = (.5 - .5 * np.cos(phase))**2
+                fold = (.4 - channel) * .044
                 fold *= 0.92 + 0.22 * np.sin(10 * f + shape * 11 + side)
             fold += (0.067 * np.sin(15 * f + 4 * shape + side)) * reach**4
             relief = relief_scale * fold * high**0.5
             out[:, 3 + side * j] = point + along * advance[:, None] - ray * margin[:, None] + up * relief[:, None]
-    u = np.r_[-cuts[:0:-1], cuts][None, :]
-    return out, f[:, None], 0.5 * (u + 1), 1 - f[:, None] - np.c_[sweep[:, :0:-1], sweep]
+    return out, f[:, None], u, v
 
 
 @cache
@@ -634,10 +710,10 @@ class _Crop:
                     _stem_cap(mesh, joint, points[-1], end)
 
     def blade(self, joint, xyz, weight, tile, u, v, thickness, *, sheltered=False, corner=False, raised=False,
-              basal=False):
+              basal=False, lateral=0):
         """Decimate the same folded blade and preserve the sampled terminal tip."""
         xyz, scale = _fit_blade(xyz, self.half, self.depth, self.leaf_room, self.height,
-                                self.trusses, self.canopy, sheltered, corner, raised)
+                                self.trusses, self.canopy, sheltered, corner, raised, lateral)
         self.leaf_count += 1
         # Only a complete sheltered leaflet may age. Hanging leaves also
         # sit low, so neither height nor the shared motion joint suffices.
@@ -652,10 +728,9 @@ class _Crop:
             chord = (xyz[-1, 3] - xyz[0, 3]) / scale**2
             across = xyz[:, -1] - xyz[:, 0]
             axis = _unit(np.cross(chord, across))
-        # Retain the two shoulder samples under the next crown as well as
-        # near the lip. A single chord across the low curl can invert a tooth.
-        rounded = size[1] == 7 and xyz[..., 2].min() < .033 and (
-            xyz[..., 1].min() < .075 or (corner and xyz[..., 0].max() > self.half))
+        # A long chord across a compressed or low shoulder can invert a tooth.
+        low = xyz[..., 2].min() < .033 and (xyz[..., 1].min() < .075 or (corner and xyz[..., 0].max() > self.half))
+        rounded = size[1] == 7 and (low or scale.min() < .68)
         # Around the fruit the clearance solver checked the exact original
         # edges and diagonals. Keep that same topology inside its bounds.
         clear = size[1] == 7 and (self.trusses is None or self.trusses.clear_for_lod(xyz))
@@ -696,6 +771,7 @@ class _Crop:
                 self.leaf_area += float(np.linalg.norm(np.cross(b - a, c - a), axis=1).sum() / 2)
         if inner:
             self.mark("basal", start)
+        return xyz[-1, size[1] // 2] - xyz[0, size[1] // 2]
 
     def finish(self):
         roots = np.float32([j["root"] for j in self.joints])
@@ -972,7 +1048,8 @@ def _crown(crop, root, seed, leaf_pose):
     # neighbouring plant may resample an established petiole.
     posture = np.random.default_rng((*seed, 1241 + 9 * leaf_pose))
     hanging = _hanging_shoots(np.random.default_rng((*seed, 1459, leaf_pose)), _shoots(.5, vigor))
-    return root, rng, vigor, heading, springs, posture, hanging
+    fans = np.random.default_rng((*seed, 1889, leaf_pose))
+    return root, rng, vigor, heading, springs, posture, hanging, fans
 
 
 def _shoots(growth, vigor):
@@ -996,7 +1073,7 @@ def _hanging_shoots(rng, established):
     return hanging
 
 
-def _strawberry(crop, full, root, rng, vigor, heading, springs, posture, hanging, *, flush_only):
+def _strawberry(crop, full, root, rng, vigor, heading, springs, posture, hanging, fans, *, flush_only):
     established = _shoots(0.5, vigor)
     count = _shoots(full, vigor)
     for k in (range(established, count) if flush_only else range(min(count, established))):
@@ -1130,37 +1207,32 @@ def _strawberry(crop, full, root, rng, vigor, heading, springs, posture, hanging
         crop.stem(j, points, rng.uniform(0.0016, 0.0023), 0, 0.35, close=full < 0.5)
         tile = rng.choice(("foliar0", "foliar1", "foliar3") if broad else ("foliar0", "foliar1", "foliar2", "foliar3"))
         size = rng.uniform(0.094, 0.130) * (0.675 + 0.46 * density * (2 - density)) * vigor
-        for lateral in (-1, 0, 1):
-            ray = _ray(angle + lateral * rng.uniform(0.82, 1.21))
-            side = 0.88 if lateral else 1
-            rise = rng.uniform(-0.057, 0.068)
-            if broad and ray[1] < -0.25:
-                # Size the blade independently of how high the fork was
-                # lifted. Raising a petiole must not grow a longer blade.
-                rise = -min(fork[2], .075) - age * rng.uniform(0.047, 0.102) + (1 - age) * 0.12
-            if k == 0 and density < 0.5 and ray[1] < -0.25:
-                rise += (1 - 2 * density) * (-0.004 + 0.012 * sin(3 * angle + 2 * lateral) - rise)
-            if not broad:
-                rise += 0.029 + (0.013 if not lateral else -0.007) + 0.010 * flush
+        # One compound leaf has one bearing, spread, elevation and bank.
+        # Fit the terminal leaflet first, then grow both petiolules from
+        # its settled bearing. Keep pose draws independent of blade seeds.
+        turn, spread, bank, lift, bias = fans.uniform(-1, 1, 5)
+        bearing = angle + .43 * turn
+        half_angle = 1.39 + .16 * spread
+        if peripheral:
+            bearing = .45 * sin(angle) + 1.12 * roll
+            half_angle = 1.36 + .20 * opening
+        elif k == 1:
+            if sheltered:
+                bearing = atan2(direction * (crop.half + .035) - fork[0], fork[1] - .051)
+            else:
+                bearing = angle - direction * .76
+            half_angle = 1.62 + .09 * spread
+        for lateral in (0, -1, 1):
+            yaw = bearing + lateral * half_angle + abs(lateral) * .11 * bias
+            ray = _ray(yaw)
+            side = .88 + lateral * .055 * bias if lateral else 1.
+            rise = .030 + .046 * lift + .026 * lateral * bank + .010 * flush
+            rise += (.015 if not lateral else -.007) + rng.uniform(-.015, .015)
             if basal:
-                # A short leaflet sweeps back across the front of the crown.
-                # This covers the exposed roots between adjacent tray ends.
-                if k == 1 and lateral * direction == -1:
-                    ray = _unit((root[0] - fork[0]) * X - (.069 + .012 * bend) * Y)
-                elif k == 1 and not lateral:
-                    if sheltered:
-                        edge = direction * (crop.half + .035)
-                        ray = _unit((edge - fork[0]) * X + (.051 - fork[1]) * Y)
-                    else:
-                        ray = _ray(angle - direction * .76)
-                elif sheltered:
-                    ray = _ray(direction * (2.56 + .20 * bend))
-                elif k == 2 and lateral * direction == 1:
-                    ray = _ray(-direction * (.54 + .22 * bend))
                 tilt = sin(2.3 * lateral + 3.1 * angle + 4 * heading)
                 rise = .008 * tilt if k == 1 else -.009 + .023 * tilt
                 if sheltered and not lateral:
-                    rise -= .052
+                    rise -= .052 if fork[0] < 0 else .016
                     side *= 1.16
                 side *= 1.15 + 0.52 * max(0., 1 - 2 * density)
             elif k == 2:
@@ -1171,8 +1243,6 @@ def _strawberry(crop, full, root, rng, vigor, heading, springs, posture, hanging
             if peripheral:
                 # Roll the whole fan, then let only its aisle-facing blades
                 # fall. A side leaflet can become the longest or lowest one.
-                yaw = .45 * sin(angle) + 1.12 * roll + lateral * (1.02 + .32 * opening)
-                ray = _ray(yaw)
                 droop = spill > 0 and cos(yaw) > .45 + .23 * sweep
                 tilt = .035 * lateral * lean + .018 * opening
                 target = -.012 + .034 * drop + tilt
@@ -1180,6 +1250,9 @@ def _strawberry(crop, full, root, rng, vigor, heading, springs, posture, hanging
                     target += spill * (-fork[2] - .045 + .042 * drop + tilt - target)
                 # Convert vertical drop to lateral span when unfolding.
                 # Keep the same surface budget without adding any leaflets.
+                fall = min(fork[2], .075) + age * rng.uniform(.047, .102) - (1 - age) * .12
+                if broad and cos(yaw) > .25:
+                    rise = -fall * mature + (1 - mature) * (-.004 + .012 * sin(3 * angle + 2 * lateral))
                 chord = np.hypot(length, rise)
                 rise += mature * (target - rise)
                 reach_scale = 1. + mature * (.15 * extension + .105 * lateral * lean)
@@ -1188,7 +1261,7 @@ def _strawberry(crop, full, root, rng, vigor, heading, springs, posture, hanging
                 length = max(.65 * length, np.sqrt(max(0., chord**2 - rise**2))) * reach_scale
             scale = min(1., (0.19 - 0.004 * abs(lateral)) / np.hypot(length, rise)) if peripheral else 1.
             end = fork + scale * (length * ray + rise * Z)
-            start = fork + 0.007 * ray + 0.003 * Z
+            start = fork + (.005 if lateral else .008) * ray + .003 * Z
             crop.stem(j, (fork, fork + 0.002 * Z, start - 0.002 * ray, start),
                       0.00115, 0.35, 0.4, short=True, close=full < 0.5)
             xyz, row, _, _, shape = strawberry_blade(start, end, rng, droop)
@@ -1196,9 +1269,11 @@ def _strawberry(crop, full, root, rng, vigor, heading, springs, posture, hanging
             if sheltered:
                 # Low outer blades open flatter than the upright heart.
                 xyz[..., 2] = start[2] + (.42 if not lateral else .64) * (xyz[..., 2] - start[2])
-            crop.blade(j, xyz, 0.4 + 0.6 * row, tile, u, v, 0.00016,
-                       sheltered=sheltered, corner=outer and lateral == 0,
-                       raised=peripheral and not spill and density >= .5, basal=basal)
+            chord = crop.blade(j, xyz, 0.4 + 0.6 * row, tile, u, v, 0.00016,
+                               sheltered=sheltered, corner=outer and lateral == 0, lateral=lateral,
+                               raised=peripheral and not spill and density >= .5, basal=basal)
+            if not lateral:
+                bearing = atan2(chord[0], -chord[1])
 
 
 def _plug(crop, root, spacing, depth, nursery):

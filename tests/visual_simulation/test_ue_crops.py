@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 from visual_simulation.ue.botany import PlantMesh, TILES, strawberry_blade
-from visual_simulation.ue.crops import crop_patch
+from visual_simulation.ue.crops import _MARGIN_V, _folds, crop_patch
 
 
 def _move(vertices):
@@ -58,6 +58,54 @@ def test_same_crown_gets_more_leaves_without_changing_the_spring_table(species):
                 assert (tile == plug).any()
                 np.testing.assert_array_equal(v[tile == plug, 9], 0)
     assert np.all(np.diff(measurements, axis=0) > 0)
+
+
+@pytest.mark.parametrize("seed,tile", enumerate(_MARGIN_V))
+def test_strawberry_leaflet_bases_and_vein_registration(seed, tile):
+    base = np.array([0., .15, .12])
+    xyz, row, _, _, shape = strawberry_blade(base, base - [0, .11, 0], np.random.default_rng(seed), False)
+    for lateral in (0, -1, 1):
+        p, t, u, v = _folds(xyz, row, shape, lateral, False, tile)
+        half = np.linalg.norm(p[:, [0, -1]] - p[:, 3:4], axis=2)
+        left, right = half[np.argmin(abs(t[:, 0] - .16))]
+        if lateral:
+            assert lateral * (right - left) > .10 * (left + right)
+        else:
+            assert left == pytest.approx(right, rel=.05)
+        # Rounded terminal shoulder, with distinct teeth up to the tip.
+        width = half.sum(axis=1)
+        assert .45 < t[width.argmax(), 0] < .76
+        assert width[np.argmin(abs(t[:, 0] - .95))] > .35 * width.max()
+        assert np.all(np.diff(v, axis=0) < 0)
+        for edge in (0, -1):
+            ends = _MARGIN_V[tile][int(u[0, edge])]
+            # A mirrored scan has to exchange the two sets of veins as well.
+            peaks = v[2::4, edge]
+            assert np.count_nonzero(np.isin(ends, peaks)) >= 4
+            # A notch cuts into the texture instead of bending it around the rim.
+            span = abs(u[:, edge] - .5)
+            assert span[3 * 4:-1:4].mean() + .015 < span[3 * 4 + 2::4].mean()
+
+
+@pytest.mark.parametrize("seed,pose", [(0, 0), (1, 1)])
+def test_fitted_trifoliates_keep_the_two_sides_of_the_fork(seed, pose):
+    levels, meta = crop_patch(seed=seed, leaf_pose=pose, density=1.)
+    v = levels[0][0]
+    start, end = np.flatnonzero(np.diff(v[:, 13] == 13)).reshape(-1, 2).T + 1
+    assert len(start) == meta["leaf_count"]
+    # One continuous back per blade. Read the first and last midrib
+    # samples after clearance, even when a joint carries several petioles.
+    roots = v[start + 3, :3].reshape(-1, 3, 3)
+    tips = v[end - 4, :3].reshape(-1, 3, 3)
+    assert np.all(np.ptp(v[start, 8].reshape(-1, 3), axis=1) == 0)
+    assert np.linalg.norm(roots[:, 1:] - roots[:, :1], axis=2).max() < .014
+    middle, left, right = (tips - roots).transpose(1, 0, 2)
+    a, b = np.stack((left, middle)), np.stack((middle, right))
+    angles = np.degrees(np.arctan2(np.cross(a, b)[:, :, 2], (a[:, :, :2] * b[:, :, :2]).sum(axis=2)))
+    # Allow a steep or obstructed leaf to turn aside. Preserve a spread of
+    # openings rather than making exact copies of a rigid three-blade fan.
+    assert np.mean(((angles > 40) & (angles < 125)).all(axis=0)) > .9
+    assert np.ptp(np.quantile(angles, [.1, .9])) > 18
 
 
 def test_leaf_is_a_sealed_shell_after_downwash():
