@@ -195,6 +195,17 @@ def select_backend(fields, backend, *, standard=False):
     video["backend"] = backend
 
 
+def _offset_change(actual, standard, parent, transform):
+    """Only compare translations expressed in the same parent coordinates."""
+    if actual[parent] != standard[parent]:
+        return f" · {standard[parent]} → {actual[parent]}"
+    offset = [actual[transform][i][3] - standard[transform][i][3] for i in range(3)]
+    if not any(offset):
+        return ""
+    xyz = ", ".join(f"{value * 1000:.4g}" for value in offset)
+    return f" · {actual[parent]} ΔXYZ ({xyz}) mm"
+
+
 def rig_differences(cfg):
     """Describe 04 comparison settings without changing a custom assembly or old snapshot."""
     from .camera_rig import load_rig
@@ -214,8 +225,11 @@ def rig_differences(cfg):
             current = {row[field]: row for row in rig[key]}
             reference = {row[field]: row for row in standard[key]}
             changed = [k for k in sorted(current.keys() | reference.keys()) if current.get(k) != reference.get(k)]
-            if changed:
-                differences.append(f"{label}变更 · {', '.join(changed)}")
+            for name in changed:
+                detail = ""
+                if key == "mounts" and name in current and name in reference:
+                    detail = _offset_change(current[name], reference[name], "parent_id", "T_parent_mount")
+                differences.append(f"{label}变更 · {name}{detail}")
         actual = {row["camera_id"]: row for row in rig["resolved"]}
         for expected in standard["resolved"]:
             name = expected["camera_id"]
@@ -223,7 +237,8 @@ def rig_differences(cfg):
                 differences.append(f"缺少标准镜头 {name}")
                 continue
             if any(actual[name][key] != expected[key] for key in ("mount_id", "T_mount_camera")):
-                differences.append(f"{name} 安装位置或朝向变更")
+                detail = _offset_change(actual[name], expected, "mount_id", "T_mount_camera")
+                differences.append(f"{name} 安装位置或朝向变更{detail}")
             for key, unit in (("exposure_us", "µs"), ("fps", "Hz")):
                 value = actual[name][key]
                 if value != expected[key]:

@@ -68,6 +68,7 @@ def test_comparison_and_frozen_mount_are_explicit_and_not_replaced(tmp_path):
     switched = load_experiment(previous, backend="egl")
     assert previous["camera_rig"] == switched["camera_rig"] == edited
     assert "ue_mega" not in switched["video"]
+    assert "belly · body ΔXYZ (2, 0, 0) mm" in " ".join(rig_differences(switched))
     assert "2564.884 µs，标准 8333.333 µs" in " ".join(rig_differences(switched))
     previous["camera_rig"]["instances"][0]["exposure_us"] = 4000
     with pytest.raises(ValueError, match="resolved|rig_hash"):

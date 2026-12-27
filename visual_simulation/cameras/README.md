@@ -34,6 +34,8 @@ bash tests/run.sh --tests tests/visual_simulation/test_camera_rig.py::test_one_m
 
 `04-ue` 和 `04-fixed` 目录里的源文件只保存相对 04 的改动。交给 Windows 独立包、UE 编辑器或其他机器时，使用 `--examples` 或 `--save` 导出的完整文件。检查 `rig_hash` 识别相同生效装配，检查文件 SHA-256 识别同一份交换文件。
 
+在原预设环境的 Qt 或 V5 导入移动后的快照，预检应显示 `gimbal2 · body ΔXYZ (3, 0, 0) mm`。位移按各自父坐标系比较。更换父节点时会显示两端名称。[schema.py](schema.py) 中的 `AIRCRAFT_RIGS` 供 V5 选择，`RIG_PRESETS` 在此基础上包含固定机位，供 Qt、样例生成和 Windows 打包共用。实验专用的曝光与频率变体单独导入。
+
 ## 异频对照
 
 UE 异频实验可直接从 `04-ue` 派生，保留下视短曝光并重算 `rig_hash`。在上面的目录中生成一份新文件，预检、成像和回放均用同一份装配。

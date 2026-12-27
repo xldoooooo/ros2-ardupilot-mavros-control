@@ -64,7 +64,7 @@ def test_one_changed_mount_drives_the_plan_and_the_frozen_reload(tmp_path):
     save_scene(changed, path)
     assert prepare("sitl", path, "refresh", opts, 42) == spec
     opts["camera_rig"] = load_rig("04")
-    assert "对照差异" in describe(spec, missing=[])
+    assert "belly ΔXYZ (3, 0, 0) mm" in describe(spec, missing=[])
     broken = deepcopy(original)
     broken["inspection_plan"]["plan_hash"] = "0" * 64
     with pytest.raises(ValueError, match="冻结计划"):
