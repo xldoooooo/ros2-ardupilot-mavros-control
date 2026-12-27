@@ -47,9 +47,22 @@ static_assert(sizeof(Organ) == 19 * sizeof(float) && sizeof(State) == 14 * sizeo
 static_assert(sizeof(Block) == 4 * sizeof(float));
 static_assert(sizeof(Wake) == 22 * sizeof(float) && sizeof(World) == 14 * sizeof(float));
 
+// Match the current 65-slot history without fixing the ABI to that length.
+constexpr int cached_offsets = 65;
+struct Delayed {
+    const Wake *past;
+    Vec shift;
+};
+
+Delayed delayed(const World &w, const Wake *history, int count, int head, int offset) {
+    const Wake &past = history[(head + count - offset) % count];
+    Vec drift = past.velocity * 0.18f + w.background;
+    return {&past, drift * (w.dt * offset)};
+}
+
 // Sample an earlier disk position. Delay is based on nominal convection so
 // the wake arrives after spin-up and persists briefly after a rotor stops.
-Vec jet(const World &w, const Wake *history, int count, int head, Vec point, const Organ &o) {
+Vec jet(const World &w, const Wake *history, int count, int head, const Delayed *offsets, Vec point, const Organ &o) {
     const auto &current = history[head];
     Vec sum{};
     float speed2 = 0;
@@ -57,13 +70,13 @@ Vec jet(const World &w, const Wake *history, int count, int head, Vec point, con
         Vec delta = point - current.rotors[i].hub;
         float delay = std::sqrt(delta.norm2()) / (w.convection * w.dt);
         int offset = std::min(count - 1, int(delay + 0.5f));
-        const Wake &past = history[(head + count - offset) % count];
+        const auto sample = offset < cached_offsets ? offsets[offset] : delayed(w, history, count, head, offset);
+        const Wake &past = *sample.past;
         const Rotor &rotor = past.rotors[i];
         if (rotor.induced == 0) continue;
         // Retarded positions include body translation; a small part of its
         // cross-flow momentum and the background wind advect the jet.
-        Vec drift = past.velocity * 0.18f + w.background;
-        delta = point - rotor.hub - drift * (w.dt * offset);
+        delta = point - rotor.hub - sample.shift;
         float s = delta.dot(past.axis);
         Vec radial = delta - past.axis * s;
         float radius = w.radius;
@@ -179,6 +192,11 @@ extern "C" void plant_step_v2(std::size_t n, const Organ *organs, State *state, 
     }
     // Finite axial support along the aisle, with a smooth outer fade.
     const float extent = 15.f * w.radius;
+    Delayed offsets[cached_offsets];
+    if (powered) {
+        for (int i = 0; i < std::min(count, cached_offsets); ++i)
+            offsets[i] = delayed(w, history, count, head, i);
+    }
     // The existing wake support is finite in X. Skip only wholly quiescent
     // spans outside it. Forced spans and residual motion are always integrated.
     for (std::size_t first = 0; first < n; first += span) {
@@ -196,7 +214,7 @@ extern "C" void plant_step_v2(std::size_t n, const Organ *organs, State *state, 
             wind.x += o.fan;
             if (wake) {
                 float fade = std::min(1.f, (extent - outside) / (3.f * w.radius));
-                wind = wind + jet(w, history, count, head, o.tip + s.bend, o) * fade;
+                wind = wind + jet(w, history, count, head, offsets, o.tip + s.bend, o) * fade;
             }
             if (wind.norm2() == 0.f && s.bend.norm2() < 1.e-14f && s.velocity.norm2() < 1.e-12f
                 && std::abs(s.twist) < 1.e-6f && std::abs(s.twist_rate) < 1.e-5f) {
