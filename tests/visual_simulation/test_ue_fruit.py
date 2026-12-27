@@ -5,13 +5,14 @@ import pytest
 
 from visual_simulation.factory.textures import crop_palette
 from visual_simulation.ue.fruit import berry_mesh
-from visual_simulation.ue.surface import CALYX, FRUIT, PAD, achene_positions
+from visual_simulation.ue.surface import CALYX, FRUIT, PAD, SKINS, SKIN_PAD, achene_positions
 
 pytest.importorskip("scipy.spatial")
 
 
 @pytest.mark.parametrize("tile", FRUIT)
-def test_fruit_seams_and_socket(tile):
+@pytest.mark.parametrize("variant", range(SKINS**2))
+def test_fruit_seams_and_socket(tile, variant):
     """Check every LOD and a physical depression around a material achene."""
     crown = np.array([0.25, 0.13, -0.043])
     axis = np.array([0.003, 0.002, -0.037])
@@ -19,7 +20,7 @@ def test_fruit_seams_and_socket(tile):
     landmarks = None
     for lod in range(3):
         # The narrow sepal on crop-north-5-5 exposed a folded trichome tip.
-        v, indices = berry_mesh(crown, axis, 0.016, tile, 32, root, tip, lod, seed=1545)
+        v, indices = berry_mesh(crown, axis, 0.016, tile, 32, root, tip, lod, seed=1544 + variant)
         assert np.all(v[:, 8:10] == (32, 1))
         triangles = indices.reshape(-1, 3)
         a, b, c = v[triangles, :3].transpose(1, 0, 2)
@@ -48,7 +49,9 @@ def test_fruit_seams_and_socket(tile):
         # Normals on the two sides of the UV seam must match even for a
         # kernel split across it, where both the pit and convex cap meet.
         body = v[v[:, 13] == 4]
-        seam = np.isclose(np.abs(body[:, 6] * 8 % 1 - 0.5), 0.5 - PAD)
+        skin_uv = (body[:, 6:8] * 8 % 1) * SKINS
+        assert np.all(np.floor(skin_uv) @ [1, SKINS] == variant)
+        seam = np.isclose(np.abs(skin_uv[:, 0] % 1 - 0.5), 0.5 - SKIN_PAD)
         _, copies = np.unique(body[seam, :6], axis=0, return_counts=True)
         assert len(copies) and np.all(copies == 2)
 
@@ -214,9 +217,10 @@ def test_tip_shape_depends_on_both_size_and_ripeness():
 
 def _check_achene(tile, skin):
     """The kernel and surrounding cuticle both stand above the socket floor."""
-    seeds = achene_positions(tile)
-    x, y, w, h, tilt, _ = seeds[np.linalg.norm(seeds[:, :2] - (0.5, 0.33), axis=1).argmin()]
-    uv = ((skin[:, 6:8] * 8) % 1 - PAD) / (1 - 2 * PAD)
+    sub = (skin[:, 6:8] * 8 % 1) * SKINS
+    seeds = achene_positions(tile, int(np.floor(sub[0]) @ [1, SKINS]))
+    x, y, w, h, tilt = seeds[np.linalg.norm(seeds[:, :2] - (0.5, 0.33), axis=1).argmin(), :5]
+    uv = (sub % 1 - SKIN_PAD) / (1 - 2 * SKIN_PAD)
     v = (uv[:, 1] - y) / h
     u = (uv[:, 0] - x) / w + tilt * v
     center = np.argmin(u**2 + (v - 0.11) ** 2)
@@ -224,7 +228,7 @@ def _check_achene(tile, skin):
     delta = skin[:, :3] - skin[center, :3]
     level = delta @ skin[center, 3:6]
     floor = level[(radius > 0.30) & (radius < 0.68)]
-    lip = level[(radius > 1.20) & (radius < 1.62)]
+    lip = level[(radius > 1.45) & (radius < 2.0)]
     assert floor.mean() < min(0, lip.mean())
 
     # Test the interior of the same tapered ellipse as the texture. The apex

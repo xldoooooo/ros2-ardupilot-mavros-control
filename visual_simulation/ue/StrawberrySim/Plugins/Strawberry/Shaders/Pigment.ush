@@ -25,18 +25,20 @@ float ordinal = round(BerryTag.g * (255. / 32.));
     float age = saturate(float(key & 255u) / 255. + .38 * Season);
     float warmth = float((key >> 8) & 255u) / 255. - .5;
     float tile = dot(floor(Coord * 8), float2(1,8));
-    // v runs from the calyx to the tip, excluding the atlas gutter. Keep
-    // the scanned red channel as local luminance through the colour front.
-    float v = saturate((frac(Coord.y * 8) - .025) / .95);
+    // Each hall tile contains 2x2 complete skins. Follow the local cheek
+    // through the seam and vary its orientation between repeated plants.
+    float2 localUV = saturate((frac(Coord * 16) - .05) / .90);
+    float side = sin(6.2831853 * (localUV.x + warmth) + 1.9 * localUV.y);
+    float v = localUV.y + .64 * side * localUV.y * (1 - localUV.y);
     float3 skin = pigment;
     if (tile == 52 || tile == 53)
     {
         // Red skin retains a narrow ivory shoulder on the younger fruit.
         // Blush fruit range from pale coral to a nearly filled red tip.
         float blush = tile == 53 ? 1 : 0;
-        float front = lerp(.26, .035, age) + .22 * blush;
+        float front = lerp(.25, .035, age) + .14 * blush;
         float pale = (1 - smoothstep(0., .32, v - front + .15)) * (1 - age);
-        skin.gb *= 1 - .64 * blush * age * smoothstep(.04,.54,v);
+        skin.gb *= 1 - .72 * blush * age * smoothstep(.04,.58,v);
         skin *= 1 + warmth * float3(.18,.52,-.20) - .085 * age;
         skin = lerp(skin, pigment.r * float3(1.13,.89,.61), pale * (.49 + .34 * blush));
         // A late truss can keep an ivory shoulder, never an ivory nose.

@@ -229,17 +229,18 @@ def test_late_fruit_keeps_red_nose_below_pale_shoulder(tmp_path, tile):
     shader = (SHADERS / "Pigment.ush").read_text(encoding="utf-8")
     check_shader(tmp_path, f"""
         #define FARM_SKIN 1
-        float4 shade(float Season, float latitude) {{
+        float4 shade(float Season, float latitude, float row) {{
             float3 Albedo = float3(.55,.025,.02), Relief = float3(.58,.41,.42);
             float3 BerryTag = float3(1,32./255.,1);
             float First = 0, Cluster = 27, LeafPalette = 1, Exhibit = 1;
             float2 Joint = float2(9,1), Kind = float2(0,4);
-            float2 Coord = (float2({tile % 8},{tile // 8}) + float2(.5,latitude)) / 8;
+            float2 Coord = (float2({tile % 8},{tile // 8}) + .5 * float2(.5,row + latitude)) / 8;
             {shader}
         }}
         float main() : SV_Target {{
-            float4 shoulder = shade(-1,.08), tip = shade(-1,.92), normal = shade(0,.92);
-            return shoulder.g > .65 * shoulder.r && tip.r > 2 * tip.g && normal.r > 2 * normal.g;
+            float4 shoulder = shade(-1,.08,0), tip = shade(-1,.92,0), normal = shade(0,.92,0);
+            return shoulder.g > .65 * shoulder.r && tip.r > 2 * tip.g && normal.r > 2 * normal.g &&
+                   all(shoulder == shade(-1,.08,1)) && all(tip == shade(-1,.92,1));
         }}
     """)
 

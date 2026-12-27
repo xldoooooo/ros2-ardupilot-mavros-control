@@ -15,6 +15,8 @@ TILE = 512  # 8 × 8 tiles make a 4096² atlas.
 PAD = 0.025  # Original per-tile gutter in factory.blender.Mesh.quad.
 UV = ((np.arange(TILE, dtype=np.float32) + 0.5) / TILE - PAD) / (1 - 2 * PAD)
 FRUIT = ("ripe", "blush", "greenfruit", "whitefruit")
+SKINS = 2  # Rows and columns of independent skins inside each fruit tile.
+SKIN_PAD = SKINS * PAD  # Preserve the original gutter width in atlas texels.
 CALYX = ("ply", "pallet")  # Reserved hall slots 18 and 19 for long and short sepals.
 ZINC = ("post", "enamel", "panel", "shutter")  # Ordered as the four quadrants in equipment.png.
 TUBS = ("shell", "carton5")  # Moulded PVC and the more exposed panels below the feed lines.
@@ -175,37 +177,67 @@ def _calyx(name, scans, x, y, rng):
     return colour, height, rough, light
 
 
-def _seed_layout(rng):
-    """Stagger seed rows and widen their UVs where the tip narrows."""
-    bands = (
-        (0.034, 10), (0.085, 16), (0.158, 20), (0.248, 22), (0.337, 23), (0.427, 21),
-        (0.510, 20), (0.598, 19), (0.682, 17), (0.763, 15), (0.844, 13), (0.917, 10), (0.966, 7),
-    )
-    result = []
-    for row, (latitude, count) in enumerate(bands):
-        offset = rng.uniform(-0.24, 0.24)
-        for i in range(count):
-            cx = (i + offset + 0.3 + (row % 2) * 0.46 + rng.uniform(-0.16, 0.16)) / count
-            cy = latitude + rng.uniform(-0.013, 0.013) * min(1, count / 17)
-            width = rng.uniform(0.248, 0.327) / count
-            length = rng.uniform(0.026, 0.032) * min(1, count / 16)
-            tilt, tint = rng.uniform(-0.4, 0.4), rng.uniform(0.3, 1.0)
-            result.append((cx % 1, cy, width, length, tilt, tint))
-    return np.array(result)
+def _seed_layout(rng, variant=0):
+    """Unroll a golden-angle spiral over the swollen shoulder and tapering nose."""
+    count = (191, 162, 222, 204)[variant] + rng.integers(-6, 7)
+    i = np.arange(count)
+    # Approximate cumulative area along a typical receptacle. Space out
+    # the last few turns and keep the sockets off the two collapsed poles.
+    y = np.interp((i + .5) / count, (0, .09, .24, .56, .79, .93, 1),
+                  (.035, .102, .21, .46, .68, .85, .967))
+    a = 2 * np.pi * ((i * .38196601125 + rng.random()) % 1)
+    drift = np.sin(2 * a + 7 * y) + .55 * np.sin(3 * a - 11 * y)
+    x = (a / (2 * np.pi) + .009 * drift + rng.uniform(-.006, .006, count)) % 1
+    y += (.015 * np.cos(a - 8 * y) + rng.uniform(-.009, .009, count)) * np.minimum(1, 6 * y * (1 - y))
+    scale = np.sqrt(196 / count)
+    taper = np.interp(y, (.03, .19, .5, .76, .97), (.64, 1, .98, .77, .45))
+    size = scale * rng.uniform(.72, 1.16, count)
+    width = .0105 * size / taper**.72
+    length = .024 * size * rng.uniform(.86, 1.14, count) * np.sqrt(taper)
+    # Cut through one kernel's centre, away from the other kernels. A
+    # glancing cut through the edge of a dome leaves a sliver at the seam.
+    gaps = np.abs(x[:, None] - x)
+    clearance = np.minimum(gaps, 1 - gaps) / width
+    np.fill_diagonal(clearance, np.inf)
+    x = (x - x[clearance.min(axis=1).argmax()]) % 1
+    tilt = .16 * drift + rng.uniform(-.36, .36, count)
+    patch = np.sin(a * 3 + 9 * y + rng.uniform(0, 6)) + .6 * np.cos(a * 4 - 14 * y)
+    tint = np.clip(.49 + rng.normal(0, .19, count) + .12 * drift + rng.uniform(-.09, .09), 0, 1)
+    # Neighbours share some of the swelling, while seed colour, pocket
+    # depth, width and the side where the lip fades are independent.
+    # Soft limits avoid a plateau of identical floors in the deepest patches.
+    depth = .63 + .51 * np.tanh(.30 + .74 * patch + rng.normal(0, .56, count))
+    spread = rng.uniform(1.19, 1.60, count)
+    skew = rng.uniform(-.28, .28, count)
+    return np.column_stack((x, y, width, length, tilt, tint, depth, spread, skew))
 
 
-def achene_positions(name):
-    """The skin texture and close geometry share UV centre, radii, shear and tint."""
-    return _seed_layout(np.random.default_rng(854 + FRUIT.index(name)))
+def achene_positions(name, variant=0):
+    """Shared socket records for the two atlases and the displaced mesh."""
+    return _seed_layout(np.random.default_rng(854 + FRUIT.index(name) + 101 * variant), variant)
 
 
-def _pockets(x, y, rng=None, *, name=None):
+def socket_power(u, v, depth, spread, skew, *, slopes=False):
+    """Squared depression and optional negative half derivatives in the seed frame."""
+    a, b = np.tanh(u), np.tanh(v)
+    x, y = u * (1 + skew * a), v * (1 + .13 * b)
+    r = (x**2 + y**2) / spread**2
+    power = depth**2 * np.exp(-2.12 * r**1.38)
+    if not slopes:
+        return power
+    scale = 2.12 * 1.38 * power * r**.38 / spread**2
+    dx = scale * x * (1 + skew * (a + u * (1 - a**2)))
+    dy = scale * y * (1 + .13 * (b + v * (1 - b**2)))
+    return power, dx, dy
+
+
+def _pockets(x, y, rng=None, *, name=None, variant=0):
     """Stamp a tapering achene in each recessed socket, wrapping around the seam."""
     hollow, raised, kernel, gold = (np.zeros_like(x) for _ in range(4))
-    positions = achene_positions(name) if name else _seed_layout(rng)
-    for cx, cy, width, length, tilt, tint in positions:
+    positions = achene_positions(name, variant) if name else _seed_layout(rng, variant)
+    for cx, cy, width, length, tilt, tint, depth, spread, skew in positions:
         # Bound each local evaluation by its support even across both UV gutters.
-        dx, dy = 2.6 * width, 2.4 * length
+        dx, dy = 5.8 * width, 4 * length
         for centre in (cx, cx - 1, cx + 1):
             if centre + dx < x[0, 0] or centre - dx > x[0, -1]:
                 continue
@@ -218,16 +250,15 @@ def _pockets(x, y, rng=None, *, name=None):
             # different colours and normals at exactly U=0 and U=1.
             delta = np.subtract(x[box], centre, dtype=np.float64).astype(x.dtype, copy=False)
             u = delta / width + tilt * v
-            radius = u**2 + v**2
             # Blend neighbours in quadrature, as in fruit._dimples. A hard
             # maximum leaves a straight highlight between adjacent sockets.
-            hollow[box] += np.exp(-1.82 * radius**1.32)
+            hollow[box] += socket_power(u, v, depth, spread, skew)
             # Slightly offset the pointed seed below the centre of its pocket.
             r = (u * (2.36 + 0.47 * v))**2 + ((v - 0.11) * 1.84)**2
             seed = np.clip((1.19 - r) / 0.38, 0, 1)
             seed = seed * seed * (3 - 2 * seed)
             dome = (np.sqrt(1 - 0.84 * np.minimum(r, 1)) - 0.4) / 0.6
-            raised[box] = np.maximum(raised[box], dome * (1 - 0.15 * v))
+            raised[box] = np.maximum(raised[box], dome * (1 - .19 * v) * (.26 + .54 * depth))
             kernel[box] = np.maximum(kernel[box], seed)
             # Faint longitudinal striations follow the tilted seed, not the fruit axis.
             fibre = np.cos(29 * (u * (1 + 0.2 * v) + 0.03 * v**2) + 31 * tint)
@@ -236,29 +267,34 @@ def _pockets(x, y, rng=None, *, name=None):
     return np.sqrt(hollow), raised, kernel, gold
 
 
-def _berry(name, x, y, rng):
+def _berry(name, x, y, rng, variant=0):
     """Separate the waxy skin and achene finishes across the ripening gradient."""
     bloom = _noise(rng, 23, 11, xy=(x, y))
     pores = _noise(rng, 320, 162, xy=(x, y))
     # Draw the same broad colour field before any resolution-specific detail.
     blush = _noise(rng, 7, 4, xy=(x, y))
     if x.shape[1] > TILE:
-        pores += _noise(rng, 1552, 834, xy=(x, y)) * 0.84
-        pores += _noise(rng, 3000, 1490, xy=(x, y)) * 0.68
-    pit, dome, seed, gold = _pockets(x, y, name=name)
+        pores += _noise(rng, 1232, 622, xy=(x, y)) * .84
+    pit, dome, seed, gold = _pockets(x, y, name=name, variant=variant)
     # Broad, uneven colour fronts go around the fruit. The mesh rotates
     # and stretches this field with the sockets, including at the seam.
     taper = np.clip(np.minimum(y, 1 - y) * 8, 0, 1)
-    cheek = taper * (.68 * np.sin(2 * np.pi * (x % 1) + 3 * y) + .32 * blush)
+    angle = 2 * np.pi * (x % 1) + 2.4 * variant
+    cheek = taper * (.68 * np.sin(angle + 3 * y) + .32 * blush)
     stage = y + .105 * cheek - .032 * bloom * taper
     shoulder = np.exp(-((stage - .045) / .18)**2)
     if name == "ripe":
         colour = _mix((143, 8, 25), (228, 44, 25), .48 + .37 * shoulder - .45 * cheek + .12 * bloom * taper)
         colour = _mix(colour, (235, 154, 74), shoulder**3 * (.32 - .30 * cheek + .09 * bloom * taper))
     elif name == "blush":
+        # A small red nose, one advanced cheek, scattered pink, or just a
+        # pale collar. Each front also bends with the individual receptacle.
+        stage += (-.33, -.03, -.10, .22)[variant]
+        stage += taper * ((.06, .28, .11, .07)[variant] * np.sin(angle + 2 * y)
+                          + (.055, .08, .16, .06)[variant] * blush + .033 * np.sin(4 * angle - 9 * y))
         colour = _mix((211, 226, 159), (248, 213, 166), (stage - .10) / .26)
-        colour = _mix(colour, (245, 117, 92), (stage - .27) / .25)
-        colour = _mix(colour, (207, 35, 30), (stage - .49) / .31)
+        colour = _mix(colour, (245, 132, 110), (stage - .23) / .27)
+        colour = _mix(colour, (207, 35, 30), (stage - .45) / .29)
     elif name == "whitefruit":
         # Preserve the legacy tile ID. The larger unripe fruit are still
         # pale green throughout, including at the tip and on the lit side.
@@ -267,38 +303,44 @@ def _berry(name, x, y, rng):
         colour = _mix((117, 158, 71), (176, 206, 110), .18 + .6 * stage + .14 * cheek)
     # The narrow contact inside a pocket is darker than the raised flesh
     # between sockets. Keep this boundary separate from the dry kernel.
-    rim = 9.48 * pit * (1 - pit)**3
-    colour *= (1 + (.037 * bloom + .025 * pores) * taper + .048 * rim - .39 * pit**2 - .055 * y**5)[..., None]
+    # Fine, interrupted folds gather in the skin between groups of sockets.
+    grain = _noise(rng, 117, 84, xy=(x, y))
+    folds = np.exp(-9 * (grain + .11 * pores)**2) * np.clip(.5 + .34 * bloom, 0, 1) * taper
+    rim = 9.48 * pit * np.maximum(0, 1 - pit)**3 * np.clip(.52 + .36 * grain, 0, 1)
+    colour *= (1 + (.037 * bloom + .025 * pores) * taper + .031 * rim - .29 * pit**2
+               - .055 * y**5 - .044 * folds)[..., None]
     # The cuticle scatters a little more light at pale groups of epidermal cells.
     cells = np.clip((pores - 1.55) * 1.2, 0, 1) * taper
-    if name in ("ripe", "blush"):
-        shadow, bright = (100, 37, 14), (238, 202, 105)
-        if name == "blush":
-            shadow, bright = (135, 123, 53), (228, 218, 140)
-        colour = _mix(colour, (232, 146, 110), 0.24 * cells)
-    else:
-        shadow, bright = (99, 115, 34), (202, 213, 108)
-        colour = _mix(colour, (224, 221, 136), 0.16 * cells)
     # Unpremultiply the pigment to avoid dark fringes at the contact line.
     tint = gold / np.maximum(seed, 0.09)
-    achene = _mix(shadow, bright, .72 * tint + .35 * dome - .13 - .065 * bloom + .042 * pores)
+    if name in ("ripe", "blush"):
+        colour = _mix(colour, (232, 146, 110), .24 * cells)
+        achene = _mix((130, 32, 24), (182, 90, 42), tint / .52)
+        achene = _mix(achene, (212, 164, 84), (tint - .48) / .36)
+        achene = _mix(achene, (170, 166, 66), (tint - .84) / .16)
+        if name == "blush":
+            achene = _mix(achene, (171, 174, 81), (.59 - stage) * 1.35)
+    else:
+        colour = _mix(colour, (224, 221, 136), .16 * cells)
+        achene = _mix((97, 119, 39), (197, 213, 116), tint)
+    achene *= (.86 + .23 * dome - .037 * bloom + .035 * pores)[..., None]
     specks = np.clip(2 * pores - 4, 0, 1)
     achene = _mix(achene, (99, 61, 27), 0.37 * specks)
     colour = _mix(colour, achene, seed)
     # Near meshes displace the broad sockets. Retain a rounded lip and the
     # higher-frequency seed and cuticle relief under grazing light.
     # Break up identical rings of reflected light without painting highlights.
-    depth = .40 + .061 * cheek + .036 * bloom * taper
-    height = .55 + (.023 * bloom + .004 * pores) * taper - depth * pit + .172 * dome + .025 * rim
+    height = .55 + (.021 * bloom + .006 * pores) * taper - .39 * pit + .172 * dome + .017 * rim
+    height -= .022 * folds * (1 - seed)
     # Vary wax coverage over groups of cells. Limit the smoothest patches
     # so a bright emitter doesn't form a sharp white stripe around each pit.
-    wax = (.034 * bloom + .017 * pores + .029 * blush) * taper
+    wax = (.034 * bloom + .017 * pores + .029 * blush + .021 * grain) * taper + .025 * folds
     rough = np.clip(.405 + wax, .34, .49) + .007 * rim + .018 * pit
     if name in ("greenfruit", "whitefruit"):
         rough += .085
     achene_rough = .46 + .011 * pores + .014 * bloom + .035 * specks
     rough += (achene_rough - rough) * seed
-    light = .37 + .021 * bloom * taper + .07 * shoulder + .077 * cells
+    light = .37 + (.027 * bloom + .014 * grain) * taper + .07 * shoulder + .077 * cells - .028 * folds
     return colour, height, rough, light * (1 - 0.84 * seed)
 
 
@@ -743,18 +785,33 @@ def refine_slab(output: Path, scene):
     _write(output, "slab", fine, relief)
 
 
+def _skin_tile(name, width, height):
+    """Pack matching layouts in the existing slot, supersampling the small atlas."""
+    w, h = width // SKINS, height // SKINS
+    fine = np.empty((height, width, 3), "u1")
+    relief = np.empty_like(fine)
+    u, v = [((np.arange(n, dtype="f4") + .5) / n - SKIN_PAD) / (1 - 2 * SKIN_PAD)
+            for n in (max(TILE, w), max(TILE, h))]
+    x, y = np.meshgrid(u, v)
+    for variant in range(SKINS**2):
+        row, col = divmod(variant, SKINS)
+        box = np.s_[row * h:(row + 1) * h, col * w:(col + 1) * w]
+        rng = np.random.default_rng(802 + tuple(crop_palette()).index(name) + 101 * variant)
+        maps = _maps(*_berry(name, x, y, rng, variant))
+        for dest, layer in zip((fine, relief), maps):
+            dest[box] = cv2.resize(layer, (w, h), interpolation=cv2.INTER_AREA) if w < TILE else layer
+    return fine, relief
+
+
 def refine_berries(output: Path):
     """Export the four skin tiles in the fixed FRUIT order used by the UE importer."""
     width, height = 4096, 2048  # Near the shoulder the circumference is ~2× the fruit height.
     fine = np.empty((2 * height, 2 * width, 3), "u1")
     relief = np.empty_like(fine)
-    u, v = [((np.arange(n, dtype="f4") + 0.5) / n - PAD) / (1 - 2 * PAD) for n in (width, height)]
-    x, y = np.meshgrid(u, v)
     for i, name in enumerate(FRUIT):
         row, col = divmod(i, 2)
         box = np.s_[row * height:(row + 1) * height, col * width:(col + 1) * width]
-        rng = np.random.default_rng(802 + list(crop_palette()).index(name))
-        fine[box], relief[box] = _maps(*_berry(name, x, y, rng))
+        fine[box], relief[box] = _skin_tile(name, width, height)
     _write(output, "berries", fine, relief)
 
 
@@ -789,7 +846,8 @@ def refine(atlas_jpg: bytes, output: Path, *, aircraft: bool = False):
         elif not aircraft and name in CALYX:
             channels = _calyx(name, scans, x, y, rng)
         elif not aircraft and name in FRUIT:
-            channels = _berry(name, x, y, rng)
+            fine[box], relief[box] = _skin_tile(name, TILE, TILE)
+            continue
         elif not aircraft and name in ("petal", "stalk", "bud"):
             channels = _flower(name, x, y, rng)
         elif not aircraft and name in ("earth", "wood", "wrap", "bin"):

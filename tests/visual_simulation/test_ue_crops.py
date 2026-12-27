@@ -7,6 +7,7 @@ import pytest
 
 from visual_simulation.ue.botany import PlantMesh, TILES, strawberry_blade
 from visual_simulation.ue.crops import _MARGIN_V, _folds, crop_patch
+from visual_simulation.ue.surface import SKINS, SKIN_PAD
 
 
 def _move(vertices):
@@ -165,7 +166,7 @@ def test_weighted_fruit_remains_attached_and_flower_centres_are_on_the_dome(over
         moved = _move(vertices)
         tile = np.floor(vertices[:, 6:8] * 8) @ [1, 8]
         uv = vertices[:, 6:8] * 8 % 1
-        base = moved[(vertices[:, 13] == 4) & np.isclose(uv[:, 1], 0.025)]
+        base = moved[(vertices[:, 13] == 4) & np.isclose(uv[:, 1] * SKINS % 1, SKIN_PAD)]
         starts = base.reshape(len(meta["berries"]), -1, 3)[:, 0]
         at_tip = (tile == TILES.index("stalk")) & (vertices[:, 9] == 1)
         if lod < 3:

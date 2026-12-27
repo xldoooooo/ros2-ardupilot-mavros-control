@@ -10,14 +10,12 @@ from math import tau
 import numpy as np
 
 from ..factory.textures import crop_palette
-from .surface import CALYX, PAD, achene_positions
+from .surface import CALYX, PAD, SKINS, SKIN_PAD, achene_positions, socket_power
 
 _SLOTS = {name: (i % 8, i // 8) for i, name in enumerate(crop_palette())}
 _BERRY, _LEAF = 4, 3  # Shared with factory.rig.SURFACES and UE material slots.
 _METRIC = np.array([2.1, 1])  # Typical circumference / length in the atlas.
 _DEPTH = 0.037  # Fraction of the fruit radius at the bottom of a socket.
-_PINCH = 0.13  # Bring the lower wall closer to the tapering end of the seed.
-_WALL, _FALLOFF = 0.78, 1.77  # End and strength of the change in socket profile.
 _RIM_TOL = 1e-6  # Shared boundary of two independently triangulated surfaces.
 # Tapered ellipse in surface._pockets, including the offset toward the tip.
 _X, _TAPER, _Y, _OFFSET = 2.36, 0.47, 1.84, 0.11
@@ -51,7 +49,9 @@ def _triangulate(uv, labels, u, v, q):
     latitude = 0.36 * y + 0.06 * np.log(y / (1 - y))
     skin = np.flatnonzero(q >= 1 - _RIM_TOL)
     faces = skin[Delaunay(np.column_stack((x[skin], latitude[skin]))).simplices[:, ::-1]]
-    inside = q <= 1 + _RIM_TOL
+    # A neighbouring wall can land just inside the analytic ellipse but
+    # outside its polygon. Only the shared rim and inner rings form the cap.
+    inside = (q < .90) | (np.abs(q - 1) <= _RIM_TOL)
     caps = inside[faces].all(axis=1) & (np.ptp(labels[faces], axis=1) == 0)
     domes = []
     # Each dome is tessellated in its local frame. Splitting U=0 and U=1
@@ -74,28 +74,19 @@ def _dimples(seeds, uv):
     x, y = uv.T
     x = x % 1
     nearby = cKDTree(wrapped[:, :2] * _METRIC).query(np.column_stack((x, y)) * _METRIC, k=6)[1]
-    cx, cy, width, length, tilt, tint = np.moveaxis(wrapped[nearby], 2, 0)
+    cx, cy, width, length, tilt, tint, depth, spread, skew = np.moveaxis(wrapped[nearby], 2, 0)
     v = (y[:, None] - cy) / length
     u = (x[:, None] - cx) / width + tilt * v
 
-    # Blend neighbouring depressions in quadrature. Increase the falloff
-    # exponent below each achene to make a steeper, reflective lower wall.
-    bend = np.tanh(v)
-    t = v * (1 + _PINCH * bend)
-    dt = 1 + _PINCH * (bend + v * (1 - bend**2))
-    r = u**2 + t**2
-    lower = np.clip(v / _WALL, 0, 1)
-    exponent = 1.48 + _FALLOFF * lower**2 * (3 - 2 * lower)
-    dp = (_FALLOFF * 6 / _WALL) * lower * (1 - lower)
-    curve = 0.5 * dp * r * np.log(np.maximum(r, 1e-12)) / exponent
-    power = (0.83 + 0.25 * tint) ** 2 * np.exp(-2.02 * r**exponent)
+    # The same asymmetric depressions drive the atlas and the close mesh.
+    power, dx, dy = socket_power(u, v, depth, spread, skew, slopes=True)
     pit = np.sqrt(power.sum(axis=1))
-    scale = _DEPTH * 2.02 * exponent * power * r ** (exponent - 1) / np.maximum(pit[:, None], 1e-12)
+    scale = _DEPTH / np.maximum(pit[:, None], 1e-12)
     relief = np.column_stack(
         (
             -_DEPTH * pit,
-            (scale * u / width).sum(axis=1),
-            (scale * (t * dt + curve + u * tilt) / length).sum(axis=1),
+            (scale * dx / width).sum(axis=1),
+            (scale * (dy + dx * tilt) / length).sum(axis=1),
         )
     )
 
@@ -108,8 +99,8 @@ def _dimples(seeds, uv):
     labels = nearby[index] + len(seeds) * (uv[:, 0] == 1)
     skin, domes = _triangulate(uv, labels, u, v, q)
     t = np.sqrt(1 - 0.84 * np.minimum(q, 1))
-    scale = (0.024 + 0.012 * tint) / 0.6
-    lean = 0.22 + 0.19 * tint
+    scale = .026 * (.26 + .54 * depth[index]) / .6
+    lean = .19
     slope = -0.42 * scale * (1 - lean * v) / t
     dqdu = 2 * u * (_X + _TAPER * v) ** 2
     dqdv = 2 * (_TAPER * u**2 * (_X + _TAPER * v) + (v - _OFFSET) * _Y**2)
@@ -153,7 +144,7 @@ def _seam(seeds, rims):
 
     v = Polynomial([0, 1])
     seam = np.linspace(rims[0, 1], rims[-1, 1], 267)[1:-1]
-    for cx, cy, width, length, tilt, _ in seeds:
+    for cx, cy, width, length, tilt in seeds[:, :5]:
         x = (0.5 - cx) % 1 - 0.5
         if abs(x) > width:
             continue
@@ -172,7 +163,7 @@ def _socket_uv(seeds, rims):
     """Place vertices on the kernel, floor and rim of each individual pocket."""
     from scipy.spatial import cKDTree
 
-    cx, cy, width, length, tilt, _ = seeds.T[:, :, None]
+    cx, cy, width, length, tilt, _, _, spread, skew = seeds.T[:, :, None]
     samples = []
     # Sample roughly equal arcs of the dome, including the silhouette at
     # grazing angles. Reserve the shared rim first when pruning close points.
@@ -183,17 +174,20 @@ def _socket_uv(seeds, rims):
         samples.append(np.stack(((cx + width * (u - tilt * v)) % 1, cy + length * v), axis=-1))
 
     # Concentrate the third contour and angular samples around the steeper lip.
-    for n, radius in ((11, 0.73), (14, 0.935), (13, 1.20)):
+    for n, radius in ((11, .80), (14, .98), (13, 1.28)):
         angle = (np.arange(n) + cy * 13.7) * (tau / n)
         angle += 0.24 * np.cos(angle)
-        v = radius * np.sin(angle)
-        v /= 1 + _PINCH * np.tanh(v)
-        u = radius * np.cos(angle)
+        v = radius * spread * np.sin(angle)
+        v /= 1 + .13 * np.tanh(v)
+        u = radius * spread * np.cos(angle)
+        u /= 1 + skew * np.tanh(u)
         samples.append(np.stack(((cx + width * (u - tilt * v)) % 1, cy + length * v), axis=-1))
 
     uv = np.vstack([ring.reshape(-1, 2) for ring in samples])
     keep = (uv[:, 0] > 0.00035) & (uv[:, 0] < 0.99965) & (uv[:, 1] > 0.009) & (uv[:, 1] < 0.991)
-    nearby = cKDTree(uv * _METRIC).query_pairs(0.0015, output_type="ndarray")
+    # Keep the small kernels' concentric rings intact near the tip. Pruning
+    # a point on the inner arc can leave a folded triangle across the dome.
+    nearby = cKDTree(uv * _METRIC).query_pairs(.00075, output_type="ndarray")
     keep[nearby[:, 1]] = False
     uv = uv[keep]
     # Close remaining broad facets on the shoulder and tip.
@@ -209,8 +203,8 @@ def _socket_uv(seeds, rims):
 
 
 @cache
-def _pattern(tile, lod, aisle=False, *, extra_ring=False):
-    """Share one immutable topology and relief field per ripeness and level."""
+def _pattern(tile, lod, aisle=False, *, extra_ring=False, variant=0):
+    """Only the close mesh needs a distinct tessellation per skin."""
     if aisle:
         count, rows = ((20, 12), (10, 6), (7, 3), (5, 2))[lod]
     else:
@@ -226,7 +220,7 @@ def _pattern(tile, lod, aisle=False, *, extra_ring=False):
         v = [0.003, 0.997]
     uv = np.stack(np.meshgrid(u, v), axis=-1).reshape(-1, 2)
     if lod == 0 and not aisle:
-        seeds = achene_positions(tile)
+        seeds = achene_positions(tile, variant)
         uv, faces, relief = _dimples(seeds, _socket_uv(seeds, uv))
     else:
         faces = _grid(rows, count + 1)
@@ -278,12 +272,13 @@ def _profile(rng, pigment, radius):
     return profile, broad, notch
 
 
-def _skin(tile, lod, length, radius, rng, pigment, girth, aisle=False):
+def _skin(tile, lod, length, radius, rng, pigment, girth, variant, aisle=False):
     """Grow a continuous profile and carry the entire achene field with it."""
     from scipy.interpolate import CubicSpline
 
     profile, broad, notch = _profile(rng, pigment, radius)
-    uv, faces, relief = _pattern(pigment, lod, aisle, extra_ring=aisle and lod >= 2 and broad)
+    uv, faces, relief = _pattern(pigment, lod, aisle, extra_ring=aisle and lod >= 2 and broad,
+                                 variant=variant if lod == 0 and not aisle else 0)
     u, v = uv.T
     if relief is not None:
         u = u + relief[:, 3]
@@ -322,7 +317,8 @@ def _skin(tile, lod, length, radius, rng, pigment, girth, aisle=False):
         r *= 1 + oval * np.cos(2 * (a - phase))
         r *= 1 + .032 * np.sin(3 * a + .86 * f + skew) + .014 * np.sin(5 * a - 4 * f + end)
         cheek = np.exp(5 * (np.cos(a - skew) - 1) - ((f - flank) / .22)**2)
-        r *= 1 - dent * cheek
+        bulge = np.exp(7 * (np.cos(a - phase - .9) - 1) - ((f - .92 + flank * .72) / .18)**2)
+        r *= 1 - dent * cheek + (.018 + .24 * dent) * bulge
         tilt = .23 * np.cos(a + phase) + .19 * np.cos(3 * a + skew) * np.exp(-4 * f)
         z = -length * f * (1 - .48 * np.exp(-21 * f)) + tilt * f * (1 - f)
         x, y = r * np.cos(a), r * np.sin(a)
@@ -353,7 +349,10 @@ def _skin(tile, lod, length, radius, rng, pigment, girth, aisle=False):
         normal = _unit(np.cross(dv + depth * relief[:, 2:3] * normal, du + depth * relief[:, 1:2] * normal))
     normal[v == 0] = (0, 0, 1)
     normal[v == 1] = (0, 0, -1)
-    return p, normal, _uv(pigment, uv), faces
+    # Each skin has its own gutter, including the two copies of the seam.
+    offset = np.array([variant % SKINS, variant // SKINS])
+    local = (offset + SKIN_PAD + (1 - 2 * SKIN_PAD) * uv) / SKINS
+    return p, normal, (_SLOTS[pigment] + local) / 8, faces
 
 
 def _calyx(lod, rng, tile, *, outer_only=False):
@@ -382,12 +381,12 @@ def _calyx(lod, rng, tile, *, outer_only=False):
     arc = s * length * np.sinc(turn * s / tau)
     x = arc * np.cos(lift + turn * s / 2)
     z = arc * np.sin(lift + turn * s / 2) - .031
-    edge = width * (.024 + np.sin(np.pi * s) ** .81 * (1.28 - .62 * s))
-    ripple = 0.060 * np.sin(20 * s + heading + t) + 0.037 * np.cos(33 * s + 2 * heading - t)
+    edge = width * (.036 + np.sin(np.pi * s) ** .73 * (1.24 - .58 * s))
+    ripple = .091 * np.sin(16 * s + heading + t) + .047 * np.cos(29 * s + 2 * heading - t)
     y = t * edge * (1 + ripple) + vary(-0.18, 0.18) * s**2
     # Roll the blade across the local arc, including where a tip curls back
     # against the stem. A vertical offset can fold the upper margins over.
-    fold = edge * (0.34 * t**2 + vary(-0.46, 0.46) * t * s + 0.065 * np.cos(15 * s) * t**2)
+    fold = edge * (.23 * t**2 + vary(-.57, .57) * t * s + .105 * np.cos(12 * s + heading + t) * t**2)
     if lod == 0:
         fold += 0.081 * edge * (1 - t**2) ** 9
     c, d = np.cos(lift + turn * s), np.sin(lift + turn * s)
@@ -493,7 +492,9 @@ def berry_mesh(crown, axis, radius, tile, joint, root, tip, lod=0, seed=0, *, cl
     pigment, girth = tile, 1.0
     if tile == "ripe" and clustered:
         pigment, girth = _ripening(crown, radius, root)
-    skin = _skin(tile, lod, np.linalg.norm(axis) / radius, radius, rng, pigment, girth, aisle)
+    # Keep the original shape and calyx random stream unchanged across LODs.
+    variant = int(seed) % (SKINS * SKINS)
+    skin = _skin(tile, lod, np.linalg.norm(axis) / radius, radius, rng, pigment, girth, variant, aisle)
     layers = [skin]
     if not aisle or lod < 2:
         layers.extend(_calyx(lod + int(aisle), rng, tile))
