@@ -39,7 +39,10 @@ def _read(path, digest=None, size=None):
     if digest is None:
         pixels = cv2.imread(str(path))
     else:
-        data = path.read_bytes()
+        try:
+            data = path.read_bytes()
+        except FileNotFoundError as exc:
+            raise ValueError(f"本地缺少原片 {path.name}，请核对分卷或选择录像") from exc
         if sha256(data).hexdigest() != digest:
             raise ValueError(f"曝光原片摘要不符  {path.name}")
         pixels = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
@@ -110,7 +113,9 @@ class CameraView(QWidget):
 
     def recorded(self, record, frame, results):
         key = (record.path, frame["frame"])
-        caption = f"#{frame['frame']}   ·   {frame['t']:.4f} s"
+        # A navigation frame's delivery number differs from the camera's exposure sequence.
+        title = f"原片 · #{frame['seq']}" if frame.get("rig_hash") and "seq" in frame else f"#{frame['frame']}"
+        caption = f"{title}   ·   {frame['t']:.4f} s"
         if record.manifest["mode"] == "flight":
             caption = "虚拟投影 · " + caption
         view = record.manifest.get("image_camera", {})

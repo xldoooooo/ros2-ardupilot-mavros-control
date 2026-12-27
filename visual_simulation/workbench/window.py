@@ -310,6 +310,7 @@ class WorkbenchWindow(QMainWindow):
         self.gimbal.hide()
         self.rig_panel = RigPanel(self.transport)
         self.rig_panel.warning.connect(self.warn)
+        self.rig_panel.source.activated.connect(self.redraw)
         cameras.addWidget(self.rig_panel)
         cameras.setStretchFactor(2, 1)
         upper = _split(self.map_panel, cameras, [910, 590])
@@ -338,6 +339,7 @@ class WorkbenchWindow(QMainWindow):
         body.addWidget(self.transport)
         self.tip = _summary("")
         self.capture = label("")
+        self.capture.setWordWrap(True)
         self.capture.hide()
         footer = row(self.capture, self.tip)
         footer.setStretch(1, 1)
@@ -1201,13 +1203,15 @@ class WorkbenchWindow(QMainWindow):
             if line := image_result(source, frame):
                 results = [r for r in results if r.get("kind") != "line"] + [line]
             self.frame_details = {"capture": frame, "results": results}
-            if frame.get("retention") == "checkpoints" and not (source.path / frame["path"]).is_file():
-                index = self.rig_panel.index if source is self.record else None
-                movie = index.movie_at(frame["camera_id"], frame["t"]) if index else None
+            index = self.rig_panel.index if source is self.record else None
+            movie = None
+            if index and not self.rig_panel.event and self.rig_panel.source.currentIndex():
+                movie = index.movie_at(frame["camera_id"], frame["t"])
+            if movie:
+                self.image.rig_video(movie, frame, results)
+            elif frame.get("retention") == "checkpoints" and not (source.path / frame["path"]).is_file():
                 if index and self.rig_panel.event:
                     self.image.clear("检查点下视原片缺失")
-                elif movie:
-                    self.image.rig_video(movie, frame, results)
                 else:
                     self.image.clear("复测普通帧未留原片，请在 A 路回放归档录像")
             else:

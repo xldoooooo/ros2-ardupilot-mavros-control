@@ -147,6 +147,8 @@ def test_two_side_originals_share_capture_event_and_never_substitute_a_missing_f
         assert w.frame_details["capture"]["seq"] == 1
         assert panel.event[1] == event
         assert [v.picture.height() for v in frames] == [1200, 1080, 1080]
+        # The navigation delivery index starts at one. All exposure labels start at zero.
+        assert all("#1 " in v.caption.text() for v in frames)
         for i, view in enumerate(frames):
             color = view.picture.pixelColor(0, 0)
             assert (color.blue(), color.green(), color.red())[i] > 180
