@@ -4,11 +4,19 @@
 
 ## 导出与验证
 
-在仓库根目录使用[美术环境](requirements-art.txt)。可在已备妥样板的同一数据根新建 `site`。命令拒绝覆盖既有 `site`，重导请换新批次。
+在仓库根目录使用[美术环境](requirements-art.txt)。发布双厂展示版时，在同一批次生成六米样板、机体、回光、普通与微距果皮图集、两厂共用部件库和标记字典。这样可以让果形、栽培土、叶片和材质使用同一版数据。
 
 ```powershell
 $py = 'F:\UE\Workspace\Env9\Scripts\python.exe'
-$data = "F:\UE\Benchmarks\Task9\Art-$(Get-Date -Format yyyyMMdd-HHmmss)\data"
+$runs = "F:\UE\Benchmarks\Task10\Art-$(Get-Date -Format yyyyMMdd-HHmmss)"
+$data = Join-Path $runs 'data'
+& .\visual_simulation\ue\prepare-art.ps1 -Site showcase -Output $data -Python $py
+Get-FileHash "$data\site\*", "$data\fuyang\hall-*.png", "$data\fuyang\berries-*.png" -Algorithm SHA256
+```
+
+`showcase` 在写入前检查 `fuyang` 和 `site`，任一已存在时请换新批次。布局、装配和回放沿用已核验的 `layouts`、`rigs`、`fields`。将它们放入同一数据根，按[全场说明](full-site.md#构建独立包)用同一版本的 UE 工程打包，带入灯光代码和着色器。只更新部件库时，若同批次已有匹配的样板和图集且不存在 `site`，可单独执行以下两步。
+
+```powershell
 & $py -B -m visual_simulation.ue.site_art --output $data
 & $py -B -m visual_simulation.ue.site_marks --output $data
 Get-FileHash "$data\site\*" -Algorithm SHA256
