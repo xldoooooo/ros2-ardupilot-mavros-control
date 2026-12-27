@@ -26,6 +26,8 @@ bash tests/run.sh --tests tests/visual_simulation/test_camera_rig.py
 
 要对照原曝光，可用 `--experiment inspection04-ue --camera-rig 04`，保留 UE 的 2 档网格。命令行明确传入的装配、导入和编辑过的自定义参数优先，切换后端时请核对每路频率、曝光和装配摘要。设置窗口和预检会显示与标准值的差异。历史回放直接核验随航次保存的完整快照。
 
+在 Qt 导入装配或克隆带装配的航次后，实验设置里显示「固定」。即使与当前预设逐项相同，切换成像后端也会保留这份装配的曝光。重新选择内置「04」即可恢复随成像后端自动切换。
+
 以左云台支架前移 3 mm 为例，只改 [04 原始装配](04/camera_rig.json) 中 `mount_id=gimbal2` 的 `T_parent_mount` 第一行第四列，将 `0.008` 改为 `0.011`。在新目录运行上方 `--examples`，再导入 `04`、`04-ue` 或 `04-fixed` 子目录中的 `camera_rig.json`。核对三份文件的左光心 X 均为 0.011 m、右光心仍为 0.008 m，重新预检任务。可用下列测试在临时副本上复现，不影响仓库预设。
 
 ```bash
@@ -52,7 +54,7 @@ print(save_rig(rig, sys.argv[1])["rig_hash"])
 PY
 ```
 
-在默认 04 上派生的摘要以 `68f590618a0a` 开头。明确指定这个文件时，搭配 `--experiment inspection04-ue --backend ue` 保持标准光照网格 2。若同时用 `inspection04`、`--backend ue` 和显式装配，预检会显示全网格 0，需按对照目的选择。
+在默认 04 上派生的摘要以 `68f590618a0a` 开头。明确指定这个文件时，搭配 `--experiment inspection04-ue --backend ue` 保持标准光照网格 2。若同时用 `inspection04`、`--backend ue` 和显式装配，预检会显示 MegaLights 关闭。只有显式指定 `video.ue_mega: 0` 才会启用全网格，见[双厂复跑](../multihall.md)。
 
 下视取自 [refresh](refresh.yaml)，1920×1200，FCU 前 107 mm、下 15 mm，安装为机械估计。两侧型号均为 1920×1080、水平视角 70° 的合成镜头。04 按 [airframe03.py](../ue/airframe03.py) 的估算几何取两处枢轴 (0.008, ±0.031, 0.102) m。镜筒光心相对各自枢轴沿外侧再移 17 mm。平飞零位的光心为 (0.008, ±0.048, 0.102) m。关节只转动镜筒和这段 17 mm 杆臂。该估算不能当成实机测量。
 

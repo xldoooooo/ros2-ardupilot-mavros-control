@@ -268,6 +268,23 @@ def test_one_cursor_for_frames_events_chart_map_and_export(window, tmp_path):
     assert (output/"aligned.csv").is_file()
 
 
+@pytest.mark.parametrize("followed", [False, True])
+def test_completed_record_loads_products_once(window, tmp_path, monkeypatch, followed):
+    path = tmp_path / "finished"
+    camera = load_camera("standard")
+    writer = Recorder(path, load_scene(), camera, camera, load_experiment(), 42, "sample")
+    writer.event("leg", "开始", t=.01)
+    writer.close("success")
+    loaded = []
+    monkeypatch.setattr(window, "_load_products", loaded.append)
+    window.pending = path
+    if followed:
+        window._tick()
+        assert window.record is not None and not loaded
+    window._done(0)
+    assert window.record is not None and loaded == [window.record]
+
+
 def test_freeze_does_not_stop_recording_and_refresh_catches_up(window, tmp_path):
     w = window
     camera = load_camera("standard")

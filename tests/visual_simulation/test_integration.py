@@ -131,6 +131,19 @@ def test_batch_checkpoint_navigation_requires_matching_capture_index(tmp_path):
         assert bool(issues) == (bad or scope == "full")
 
 
+@pytest.mark.parametrize("layer, field, value", [("defaults", "camera_rig", "04"), ("case", "sensors", "all")])
+def test_batch_cannot_silently_ignore_a_camera_selection(layer, field, value, tmp_path):
+    plan = {"defaults": {"experiment": "inspection04", "backend": "ue"}, "cases": [{"name": "one"}]}
+    target = plan["defaults"] if layer == "defaults" else plan["cases"][0]
+    target[field] = value
+    with pytest.raises(ValueError, match=f"overrides.{field}"):
+        list(cli._expand(plan))
+    target["overrides"] = {field: target.pop(field)}
+    case, = cli._expand(plan)
+    experiment = cli._resolve(tmp_path / "plan.yaml", case)[0]["experiment"]
+    assert experiment[field] == load_experiment("inspection04")[field]
+
+
 def test_batch_retention_survives_matrix_expansion_and_backend_change(tmp_path):
     path = tmp_path / "plan.yaml"
     path.write_text("defaults: {mode: sitl, experiment: inspection04, overrides: {rig_retention: events}}\n"

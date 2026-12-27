@@ -407,11 +407,12 @@ def _replay(record, source, rig, motion, world, metadata, origin, volumes, index
             state, payload = state_parts(drives, tick, motion)
             drives += 1
             peak = max(peak, state["max_bend_m"])
-            rig.poses(tick["pose"], source_s, tick.get("commands"), parents, allow_missing=True)
+            driven = rig.poses(tick["pose"], source_s, tick.get("commands"), parents, allow_missing=True)
         if not drives:
             raise ValueError("曝光之前没有物理驱动")
         if sample:
-            poses = rig.exposed_poses(truth["pose"], source_s, [], parents, allow_missing=True)
+            # A joint sample on this drive tick already has its checked pose.
+            poses = driven if tick else rig.exposed_poses(truth["pose"], source_s, [], parents, allow_missing=True)
             if rig.gimbals != sample["gimbals"]:
                 raise ValueError(f"复算云台与实录不同 {truth['seq']}")
             # Match Qt's last-known joint telemetry, without looking into the future.

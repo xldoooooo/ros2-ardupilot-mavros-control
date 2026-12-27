@@ -290,10 +290,12 @@ class Recorder:
 
             # V5 and batch runs freeze the same independent pair before writing ROS files.
             camera, calibration = navigation_lenses(experiment)
-        if scene.get("world", {}).get("layout"):
+        world = scene.get("world", {})
+        layout = world.get("layout")
+        if layout:
             from .factory import checked_asset
 
-            checked_asset(scene["world"], "hall")
+            checked_asset(world, "hall")
         view = image_camera(camera, experiment["video"])
         # Keep the residual a property of the generated image, invisible to the estimator.
         original = calibration
@@ -313,14 +315,20 @@ class Recorder:
             for key in ("texture", "editable_texture")
             if obj.get(key)
         }
-        model = scene.get("world", {}).get("asset")
+        model = world.get("asset")
         if model and Path(model).is_file():
             sources.add(model)
             aircraft = Path(model).with_name("aircraft.glb")
-            if scene["world"].get("model") == "factory" and aircraft.is_file():
+            if world.get("model") == "factory" and aircraft.is_file():
                 sources.add(str(aircraft))
         versions = {str(p): sha256(p) for p in sorted(sources)}
-        save_scene(scene, self.path / "scene.yaml")
+        if layout:
+            from .layout import save_layout
+
+            # The checked layout is already frozen. Do not plan it again with a default rig.
+            save_layout(layout, self.path / "scene.yaml")
+        else:
+            save_scene(scene, self.path / "scene.yaml")
         # Snapshot file paths are portable. Input textures are referenced by hash.
         snapshots = {"camera": camera, "calibration": calibration}
         if original != calibration:
@@ -555,7 +563,7 @@ class Recording:
         collect_metrics = _review is None or _review.include_metrics
         streams = _METRIC_STREAMS if collect_metrics else set()
         if _review is not None:
-            streams = streams | review_inputs.STREAMS
+            streams = streams | _review.streams
         decode = _decoder(streams) if compact else json.loads
         timeline = self.path / "timeline.jsonl"
         digest = hashlib.sha256() if _review is not None else None

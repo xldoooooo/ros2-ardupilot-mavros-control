@@ -73,12 +73,37 @@ def test_one_changed_mount_drives_the_plan_and_the_frozen_reload(tmp_path, monke
     path = tmp_path / "layout.json"
     save_scene(changed, path)
     assert prepare("sitl", path, "refresh", opts, 42) == spec
+    from visual_simulation.recording import Recorder
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(inspection_plan, "build_plan", lambda *_: pytest.fail("recorder replanned the frozen route"))
+        writer = Recorder(tmp_path / "record", **spec)
+        writer.close("cancelled")
+    assert load_scene(writer.path / "scene.yaml", rig=opts["camera_rig"]) == changed
     opts["camera_rig"] = load_rig("04")
     assert "belly ΔXYZ (3, 0, 0) mm" in describe(spec, missing=[])
     broken = deepcopy(original)
     broken["inspection_plan"]["plan_hash"] = "0" * 64
     with pytest.raises(ValueError, match="冻结计划"):
         prepare("sitl", broken, "refresh", opts, 42)
+
+
+@pytest.mark.parametrize("mesh", [1, 2])
+def test_portable_record_reproduces_its_original_mesh(tmp_path, mesh):
+    from visual_simulation.layout import layout_scene, load_layout, save_layout
+
+    scene = layout_scene(LAYOUTS / "pair-closed.json", mesh_version=mesh)
+    path = tmp_path / "scene.yaml"
+    save_layout(scene["world"]["layout"], path)
+    write_json(tmp_path / "manifest.json", {"scene": scene})
+    layout = load_layout(path)
+    assert layout == scene["world"]["layout"]
+    assert load_scene(path) == scene
+    # A loose L1 still selects the current generator. Never pair an edited L1 with this manifest.
+    assert load_scene(layout) == load_scene(LAYOUTS / "pair-closed.json")
+    save_layout(dict(layout, revision=layout["revision"] + 1), path)
+    with pytest.raises(ValueError, match="冻结布局"):
+        load_scene(path)
 
 
 @pytest.mark.integration

@@ -99,6 +99,36 @@ def test_media_join_without_flight_metrics_skips_journals_and_unrelated_streams(
             data.recording()
 
 
+@pytest.mark.parametrize("rig", [None, "embedded", "sidecar"])
+def test_combined_page_reuses_legacy_frames_only_without_a_rig(tmp_path, monkeypatch, rig):
+    from visual_simulation.inspection_review.evidence import timeline
+
+    _marker(tmp_path, experiment={"camera_rig": {"rig_hash": "A"}} if rig == "embedded" else {})
+    if rig == "sidecar":
+        (tmp_path / "camera_rig.json").write_text("{}")
+    path = tmp_path / "timeline.jsonl"
+    path.write_bytes(
+        b'{"stream":"frames","t":2,"frame":7,"path":"a.jpeg","annotations":{"tags":[1]}}\n'
+        b'{"stream":"events","t":2}\n{"stream":"drops","t":3,"frame":9,"reason":"late"}\n'
+        b'{"stream":"frames","t":1,"frame":5,"path":"b.jpeg"}\n'
+    )
+    legacy = rig is None
+    expected = timeline(tmp_path, legacy, {})
+    with shared_record(tmp_path, metrics=False) as data:
+        assert [r["t"] for r in review_streams(tmp_path, ("events", "status", "truth"))] == [2]
+        monkeypatch.setattr("visual_simulation.recording.iter_streams", lambda *_: pytest.fail("timeline reopened"))
+        actual = timeline(tmp_path, legacy, {})
+        assert actual == expected and not data.metrics.streams
+        assert all("annotations" not in row for row in data.ordered)
+        if legacy:
+            assert [r["frame"] for r in actual[2]] == [7, 5] and "annotations" not in actual[2][0]
+            assert actual[3] == [{"t": 3, "camera_id": "down", "seq": 9, "reason": "late"}]
+            actual[3].append({"reason": "page-only"})
+            assert timeline(tmp_path, True, {}) == expected
+        else:
+            assert [r["stream"] for r in data.ordered] == ["events"]
+
+
 def test_pinned_original_review_and_replay_share_one_digest_and_decode(tmp_path, monkeypatch):
     import cv2
     import numpy as np

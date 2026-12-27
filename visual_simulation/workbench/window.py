@@ -137,6 +137,7 @@ class WorkbenchWindow(QMainWindow):
         self.setWindowTitle("综合仿真工作台")
         self.setStyleSheet(STYLE)
         self.options = self.defaults = load_experiment()
+        self.rig_pinned = False
         self.seed = 42
         self.scene_path = None
         self.camera = load_camera(camera)
@@ -510,10 +511,12 @@ class WorkbenchWindow(QMainWindow):
             else:
                 current = self.options["video"]["backend"]
                 if selection == FIDELITY or current == "ue":
-                    options = load_experiment(self.options)
+                    options = self.options
                     if not options["camera_rig"]:
-                        options["video"].update(rectify=True, residual_px=0)
-                    self.options = load_experiment(options, backend="ue" if selection == FIDELITY else "egl")
+                        options = dict(options, video=dict(options["video"], rectify=True, residual_px=0))
+                    rig = options["camera_rig"] if self.rig_pinned else None
+                    backend = "ue" if selection == FIDELITY else "egl"
+                    self.options = load_experiment(options, backend=backend, camera_rig=rig)
         except FILE_ERRORS as exc:
             with QSignalBlocker(self.platform_mode):
                 self.platform_mode.setCurrentText(FIDELITY if self.options["video"]["backend"] == "ue" else QUICK)
@@ -707,6 +710,7 @@ class WorkbenchWindow(QMainWindow):
             self.seed = self.editor.seed = seed
             # This preset belongs to the example, not to the next scene.
             self.options = self.defaults = options
+            self.rig_pinned = False
             self._match_mode()
             self.set_camera(camera)
             self.tip.setText(f"13.22 米 · {case['title']}    选择“启动实验”在本机隔离 SITL 完成起飞、三航点和降落。")
@@ -789,11 +793,12 @@ class WorkbenchWindow(QMainWindow):
             self.set_camera(dialog.value)
 
     def configure(self):
-        dialog = Settings(self, self.options, self.seed)
+        dialog = Settings(self, self.options, self.seed, rig_pinned=self.rig_pinned)
         if dialog.exec():
-            # Applying an unchanged dialog must not pin today's defaults across mode changes.
-            if dialog.options != self.options:
+            # An explicit snapshot can exactly match today's preset. Keep that choice in this draft only.
+            if dialog.options != self.options or dialog.rig_pinned != self.rig_pinned:
                 self.options = dialog.options
+                self.rig_pinned = dialog.rig_pinned
             needs_sitl = self.options["video"]["backend"] != "opencv" or self.options["inspection"]
             self._match_mode(1 if needs_sitl else self.mode.currentIndex())
             self.seed = self.editor.seed = dialog.seed.value()
@@ -887,6 +892,7 @@ class WorkbenchWindow(QMainWindow):
         manifest = self.record.manifest
         self.camera = load_camera(manifest["camera"])
         self.options = load_experiment(manifest["experiment"])
+        self.rig_pinned = self.options["camera_rig"] is not None
         if "image_camera" not in manifest and not self.options.get("camera_rig"):
             self.options["video"]["rectify"] = False
         if self.options["calibration"]:
@@ -1519,8 +1525,10 @@ class WorkbenchWindow(QMainWindow):
         if self.job:
             self._job_done(code)
             return
+        # A recording first opened by this final tick already loaded its products.
+        was_open = self.record is not None
         self._tick(final=True)
-        if self.record:
+        if was_open and self.record is not None:
             self._load_products(self.record)
         self.pending = None
         self.transport.live(False)

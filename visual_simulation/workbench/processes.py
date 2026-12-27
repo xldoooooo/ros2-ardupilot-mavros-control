@@ -11,6 +11,7 @@ from pathlib import Path
 import yaml
 from PySide6.QtCore import QProcess, QProcessEnvironment, Qt, Signal
 
+from ..recording import write_json
 from ..scene import save_scene
 from .settings import PLATFORM, RUNS
 
@@ -44,7 +45,13 @@ def prepare_run(scene, camera, mode, options, seed, parent=None, *, flight=None)
     """Keep GUI drafts separate from both the archived record and field configuration."""
     base = (Path(parent or RUNS) / run_name()).resolve()
     base.mkdir(parents=True)
-    save_scene(scene, base/"scene.yaml")
+    if "layout" in scene.get("world", {}):
+        # Editable L1 exports omit the mesh version. Hand the worker the checked scene.
+        scene_file = base / "scene.json"
+        write_json(scene_file, scene)
+    else:
+        scene_file = base / "scene.yaml"
+        save_scene(scene, scene_file)
     for name, values in (("camera", camera), ("experiment", options)):
         (base/f"{name}.yaml").write_text(
             yaml.safe_dump(values, allow_unicode=True, sort_keys=False), encoding="utf-8")
@@ -54,7 +61,7 @@ def prepare_run(scene, camera, mode, options, seed, parent=None, *, flight=None)
         path, number = flight
         command = ["from-log", str(path), "--flight", str(number)]
     return output, [
-        *command, "--scene", str(base/"scene.yaml"), "--camera", str(base/"camera.yaml"),
+        *command, "--scene", str(scene_file), "--camera", str(base/"camera.yaml"),
         "--experiment", str(base/"experiment.yaml"), "--output", str(output), "--seed", str(seed),
     ]
 

@@ -161,9 +161,18 @@ def test_edited_source_cannot_publish_a_completed_replay(tmp_path, flight, monke
     assert not output.exists()
 
 
-def test_sparse_replay_is_independent_of_delivery_order_and_volume(tmp_path, flight):
+def test_sparse_replay_is_independent_of_delivery_order_and_volume(tmp_path, flight, monkeypatch):
+    solved = []
+    original = CameraRig._solve
+
+    def trace(self, pose, t, *args, **kwargs):
+        solved.append(t)
+        return original(self, pose, t, *args, **kwargs)
+
+    monkeypatch.setattr(CameraRig, "_solve", trace)
     out = tmp_path / "replay"
     summary = record.export(flight, out, max_bin_bytes=40)
+    assert solved == [1., 1.016, 1.032, 1.034, 1.05]
     assert any("旧记录缺少独立航次号" in message for message in summary["warnings"])
     assert summary == json.loads((out / "summary.json").read_text())
     assert (summary["drive_count"], summary["joint_count"], summary["state_count"]) == (4, 2, 5)

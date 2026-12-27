@@ -63,7 +63,7 @@ def _presets():
 class Settings(QDialog):
     """Expose common controls without removing specialist settings on the next save."""
 
-    def __init__(self, parent, options, seed):
+    def __init__(self, parent, options, seed, *, rig_pinned=False):
         super().__init__(parent)
         self.setWindowTitle("实验设置")
         self.resize(610, 510)
@@ -143,7 +143,7 @@ class Settings(QDialog):
         layout.addWidget(self.error)
         layout.addLayout(row(button("完整配置", self.advanced), None, button("取消", self.reject),
                              button("应用", self.accept, name="primary")))
-        self.populate(options)
+        self.populate(options, rig_pinned=rig_pinned)
 
     def _backend(self, changed):
         """Switch a research preset only on explicit input, never while populating a snapshot."""
@@ -193,11 +193,12 @@ class Settings(QDialog):
             raise ValueError("装配须包含一台启用的 navigation 下视相机")
         if video is not None:
             self.options["video"] = video
+        self.rig_pinned = active and not preset
         with QSignalBlocker(self.rig):
             if self.rig.count() > len(RIG_PRESETS) + 1:
                 self.rig.removeItem(len(RIG_PRESETS)+1)
-            if active and not preset:
-                self.rig.addItem(rig["rig_id"])
+            if self.rig_pinned:
+                self.rig.addItem(f"{rig['rig_id']} · 固定")
                 self.rig.setCurrentIndex(self.rig.count()-1)
             else:
                 self.rig.setCurrentIndex(RIG_PRESETS.index(preset)+1 if preset else 0)
@@ -268,7 +269,7 @@ class Settings(QDialog):
             except (OSError, ValueError, TypeError, KeyError) as exc:
                 self.error.setText(str(exc))
 
-    def populate(self, options):
+    def populate(self, options, *, rig_pinned=False):
         calibration = options["calibration"]
         if isinstance(calibration, dict):
             calibration = f"内嵌标定 · {load_camera(calibration)['name']}"
@@ -298,7 +299,7 @@ class Settings(QDialog):
         self.blur.setValue(values.get("blur_px", 0))
         self.jpeg.setValue(values.get("jpeg_quality", 0))
         rig = options.get("camera_rig")
-        preset = "04" if standard_04(rig, video["backend"]) else None
+        preset = "04" if not rig_pinned and standard_04(rig, video["backend"]) else None
         self._set_rig(rig, options.get("sensors", "all"), preset=preset)
         self.error.clear()
         self.original = {w: w.value() for w in self.findChildren(type(self.rate))}
@@ -352,7 +353,10 @@ class Settings(QDialog):
 
     def _load(self, path):
         try:
-            self.populate(load_experiment(path))
+            fields = experiment_fields(path)
+            rig = fields.get("camera_rig")
+            pinned = isinstance(rig, dict) or (isinstance(rig, str) and Path(rig).is_absolute())
+            self.populate(load_experiment(fields), rig_pinned=pinned)
         except (ValueError, OSError, KeyError, TypeError, yaml.YAMLError) as exc:
             self.error.setText(str(exc))
 
@@ -385,7 +389,8 @@ class Settings(QDialog):
                               "偏差与漂移数组依次为 X、Y、yaw。相机参数填在 video.effects。")
         if dialog.exec():
             try:
-                self.populate(dialog.value)
+                changed = dialog.value["camera_rig"] != cfg["camera_rig"]
+                self.populate(dialog.value, rig_pinned=self.rig_pinned or changed)
             except (ValueError, OSError, KeyError, TypeError, yaml.YAMLError) as exc:
                 self.error.setText(str(exc))
 

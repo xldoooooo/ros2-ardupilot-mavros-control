@@ -26,6 +26,14 @@ STREAMS = {
     "line",
     "precheck",
 }
+LEGACY_FRAME_FIELDS = ("t", "path", "frame", "arrival_ns", "queued", "sha256", "latency_s")
+_PROJECTION = {
+    "truth": ("stream", "t", "seq", "source_s", "stamp_ns", "arrival_ns", "pose"),
+    "reference": ("stream", "t", "seq"),
+    "control": ("stream", "t", "dt_s"),
+    "frames": ("stream", *LEGACY_FRAME_FIELDS),
+    "drops": ("stream", "t", "frame", "reason"),
+}
 
 
 def file_identity(info):
@@ -68,7 +76,7 @@ def review_streams(path, names):
         path /= "timeline.jsonl"
     selected = {names} if isinstance(names, str) else set(names)
     data = current(path.parent)
-    if data and path.name == "timeline.jsonl" and selected <= STREAMS:
+    if data and path.name == "timeline.jsonl" and selected <= data.streams:
         data.timeline()
         for row in data.ordered:
             if row["stream"] in selected:
@@ -108,6 +116,7 @@ class _Inputs:
     def __init__(self, root, metrics):
         self.root = root
         self.include_metrics = metrics
+        self.streams = STREAMS
         self.files = {}
         self.indexes = {}
         self.digests = {}
@@ -158,20 +167,10 @@ class _Inputs:
     def collect(self, row):
         """Retain the clock and pose fields used in the four offline joins."""
         name = row["stream"]
-        if name not in STREAMS:
+        if name not in self.streams:
             return
-        if name == "truth":
-            row = {
-                k: row[k]
-                for k in ("stream", "t", "seq", "source_s", "stamp_ns", "arrival_ns", "pose")
-                if k in row
-            }
-        elif name == "reference":
-            row = {k: row[k] for k in ("stream", "t", "seq") if k in row}
-        elif name == "control":
-            row = {k: row[k] for k in ("stream", "t", "dt_s") if k in row}
-        else:
-            row = row.copy()
+        fields = _PROJECTION.get(name)
+        row = {k: row[k] for k in fields if k in row} if fields else row.copy()
         self.ordered.append(row)
 
     def timeline(self):
@@ -267,6 +266,9 @@ def shared_record(record, *, metrics=True):
     data.digests[marker] = hashlib.sha256(raw).hexdigest()
     if m["mode"] != "sitl" or not m.get("finished_ns") or m["status"] == "running":
         raise ValueError("共享核验需要已结束的隔离 SITL 航次")
+    # Multi-camera runs use exposure ledgers. Older runs use these timeline streams.
+    if not m.get("experiment", {}).get("camera_rig") and not (root / "camera_rig.json").is_file():
+        data.streams = STREAMS | {"frames", "drops"}
     token = _CURRENT.set(data)
     try:
         yield data

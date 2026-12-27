@@ -58,4 +58,6 @@ src=visual_simulation/layouts/two.json
 
 [load_scene](../scene.py) 进入布局时展开 `world.layout`、`world.boxes`、`world.targets`、`inspection_plan` 和地面层。编辑器的世界坐标改动由 `scene_layout` 反算到原锚点，`save_scene` 只保存可移植输入。两端传送布局文件及摘要，生成资产由 [multihall.py](../factory/multihall.py) 在本机生成。
 
+独立的 L1 文件按当前网格版本展开。复跑历史航次时将 `scene.yaml` 与同目录的 `manifest.json` 一起保留。加载器核对布局摘要并沿用当时的网格版本。Qt 启动实验时把已预检场景直接交给子进程。要编辑下一次运行的布局，请在原航次外另存一份。
+
 `layout_hash` 是去除顶层 `sources`、`presentation` 后的 UTF-8 JSON SHA-256。键排序、整数值统一成整数、数组顺序不变、无额外空白。另记录 `binding_hash`（结构与植株）、`appearance_hash`（印刷层）、`sensor_hash`（场地科研输入）和 `route_hash`（任务依赖）。Qt 布局对话框仅改展示选项或来源说明时保留原修订。改磨损后重建印刷层并重新评分。移动架排后复核锚点、净空、视场和航线。完整运行还要核对相机 `rig_hash`、生成任务 `plan_hash` 和原生资产清单。每次运行冻结独立快照，编辑后的布局重新生成相关数据。

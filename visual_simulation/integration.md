@@ -64,6 +64,8 @@ cases:
 
 `defaults` 提供运行参数和验收判据的默认值，`cases` 中每例有唯一名称。同名字段整体覆盖，单例指定 `check` 时须写全该例判据。`replace` 整体替换场景指定层。可选 `matrix` 将每例与所列轴做笛卡尔积。支持 `scene`、`camera`、`seed`、`strategy`、`fault`、`correction`、`generator`、`tracker`、`backend`、`camera_rig`、`sensors` 和 `rig_retention`。相对配置路径以计划文件为基准。镜头选择与机型绑定，不跨机复用外参。
 
+在 `defaults` 或单例里，用 `overrides.camera_rig` 和 `overrides.sensors` 指定装配和启用的镜头。直接写在该层会触发预检错误。批量比较用 `matrix.camera_rig` 和 `matrix.sensors`。
+
 留存策略优先采用 `matrix`，其次是单例、`defaults`、实验预设。`overrides.rig_retention` 与同层直接写 `rig_retention` 等效，两处指定不同值时预检报错。
 
 - `batch.json` 按例保留期望、终态、证据、缺项和实际目录 `record`。`results.csv` 方便筛选，`summary.json` 分开统计完成、符合预期的失败、未达要求和证据不全。只有 `completed` 计入完成数。`expect: failed` 必须提供非空的 `reason`，建议同时用 `check` 核对保护动作，例如 `landed: true`、`fused: 0`。原因可为可接受原因列表，不能用进程报错代替保护。退出码 0 表示全部符合预期，1 表示未满足，130 表示中断。

@@ -76,9 +76,30 @@ def geometry_signature(scene):
     return hashlib.sha256(json.dumps(geometry, sort_keys=True).encode()).hexdigest()
 
 
+def _recorded_mesh(path, layout):
+    """A portable L1 omits the generator revision. The recording beside it freezes that choice."""
+    if path is None or path.name != "scene.yaml":
+        return None
+    manifest = path.with_name("manifest.json")
+    if not manifest.is_file():
+        return None
+    from .layout import layout_hash
+
+    frozen = read_document(manifest)["scene"]
+    world = frozen["world"]
+    digest = layout_hash(layout)
+    if digest != layout_hash(world["layout"]) or digest != frozen.get("layout_hash", digest):
+        raise ValueError("scene.yaml 与冻结布局不符，请将编辑后的布局另存到航次外")
+    revision = world["crop"].get("mesh_version", 1)
+    if revision is None:
+        raise ValueError("存档场景的原生几何版本不能为空")
+    return revision
+
+
 def load_scene(name_or_path="standard", *, rig=None) -> dict:
     """Read a named example or a YAML/JSON scene. Asset paths become absolute."""
     if isinstance(name_or_path, dict):
+        path = None
         scene, base = copy.deepcopy(name_or_path), Path.cwd()
     else:
         path = Path(name_or_path).expanduser()
@@ -90,7 +111,7 @@ def load_scene(name_or_path="standard", *, rig=None) -> dict:
     if "schema_version" in scene or "layout_id" in scene or "racks" in scene:
         from .layout import layout_scene
 
-        return layout_scene(scene, rig=rig)
+        return layout_scene(scene, mesh_version=_recorded_mesh(path, scene), rig=rig)
     if isinstance(scene.get("world"), dict) and "layout" in scene["world"]:
         from .layout import layout_scene, scene_layout
 

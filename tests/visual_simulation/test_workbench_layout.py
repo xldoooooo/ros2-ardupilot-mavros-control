@@ -119,6 +119,17 @@ def test_four_modes_share_frozen_inputs_and_only_launch_on_demand(bench, tmp_pat
     assert bench.editing and not launches
 
 
+@pytest.mark.parametrize("mesh_version", (1, 2))
+def test_run_snapshot_retains_legacy_mesh(tmp_path, mesh_version):
+    from visual_simulation.layout import layout_scene
+    from visual_simulation.workbench.processes import prepare_run
+
+    scene = layout_scene(LAYOUTS / "pair-closed.json", mesh_version=mesh_version)
+    options = load_experiment("inspection04")
+    _, args = prepare_run(scene, load_camera("refresh"), "sitl", options, 42, parent=tmp_path)
+    assert load_scene(args[args.index("--scene") + 1], rig=options["camera_rig"]) == scene
+
+
 def test_unchanged_settings_and_tag_example_keep_scene_defaults(bench, monkeypatch):
     """Confirming a dialog must not pin the multi-camera rig in a sample or a tag example."""
     from visual_simulation.workbench.settings import Settings
@@ -137,6 +148,47 @@ def test_unchanged_settings_and_tag_example_keep_scene_defaults(bench, monkeypat
     assert bench._input()["experiment"] == load_experiment("inspection04")
 
 
+def test_imported_04_keeps_its_exposure_until_the_preset_is_selected(bench, tmp_path, monkeypatch):
+    from visual_simulation.workbench.settings import Settings
+
+    def apply(change):
+        def accept(dialog):
+            change(dialog)
+            dialog.accept()
+            return dialog.result()
+
+        monkeypatch.setattr(Settings, "exec", accept)
+        bench.configure()
+
+    path = tmp_path / "rig.json"
+    frozen = save_rig("04", path)
+    monkeypatch.setattr("visual_simulation.workbench.settings.QFileDialog.getOpenFileName", lambda *_: (str(path), ""))
+    assert bench.options["camera_rig"] == frozen
+    apply(Settings.open_rig)
+    bench.platform_mode.setCurrentText("高保真仿真")
+    assert bench.options["video"]["backend"] == "ue" and bench.options["camera_rig"] == frozen
+    bench.platform_mode.setCurrentText("快速仿真")
+    apply(lambda form: form.ue.click())
+    assert bench.options["video"]["backend"] == "ue" and bench.options["camera_rig"] == frozen
+    apply(lambda form: form.rig.setCurrentText("04"))
+    assert bench.options == load_experiment("inspection04-ue")
+    bench.platform_mode.setCurrentText("快速仿真")
+    assert bench.options == load_experiment("inspection04")
+
+
+def test_cloned_04_is_fixed_only_for_the_cloned_experiment(bench):
+    assert bench.load_scene(LAYOUTS / "pair-closed.json")
+    bench.record = SimpleNamespace(manifest=bench._input(), streams={})
+    bench.clone_record()
+    bench.platform_mode.setCurrentText("高保真仿真")
+    assert bench.options["camera_rig"] == load_experiment("inspection04")["camera_rig"]
+    bench.load_tag_example(bench.tag_plan["cases"][1])
+    assert bench.load_scene(LAYOUTS / "pair-closed.json")
+    assert not bench.rig_pinned
+    bench.platform_mode.setCurrentText("高保真仿真")
+    assert bench.options == load_experiment("inspection04-ue")
+
+
 def test_changed_mount_replans_the_map_and_rows_without_editing_the_layout(bench, monkeypatch):
     assert bench.load_scene(LAYOUTS / "pair-closed.json")
     editor = bench.editor
@@ -147,8 +199,9 @@ def test_changed_mount_replans_the_map_and_rows_without_editing_the_layout(bench
     moved = editable_rig("04")
     next(c for c in moved["instances"] if c["role"] == "navigation")["T_mount_camera"][0][3] += .003
     options = load_experiment("inspection04", camera_rig=moved)
-    dialog = SimpleNamespace(exec=lambda: True, options=options, seed=SimpleNamespace(value=lambda: 42))
-    monkeypatch.setattr("visual_simulation.workbench.window.Settings", lambda *_: dialog)
+    dialog = SimpleNamespace(exec=lambda: True, options=options, rig_pinned=True,
+                             seed=SimpleNamespace(value=lambda: 42))
+    monkeypatch.setattr("visual_simulation.workbench.window.Settings", lambda *args, **kwargs: dialog)
     bench.configure()
     planned = bench._input()["scene"]
     assert editor.dirty and "waypoints" not in editor.layout_data["route"]

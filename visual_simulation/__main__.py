@@ -356,6 +356,9 @@ def _batch_fields(layer, base):
     """Resolve the two retention spellings before cases replace whole default fields."""
     if not isinstance(layer, dict):
         raise TypeError("defaults 和每个实验必须是映射")
+    for field in ("camera_rig", "sensors"):
+        if field in layer:
+            raise ValueError(f"请用 overrides.{field} 或 matrix.{field} 选择镜头，不能直接放在 defaults 或单例中")
     if "overrides" not in layer:
         return layer
     extra = experiment_fields(layer["overrides"], base=base)

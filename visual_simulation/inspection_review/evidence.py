@@ -20,7 +20,7 @@ from ..metrics import MAX_ALIGNMENT_S
 from ..recording import sha256
 from ..replay import exposure_time_matches
 from ..report import _lines, _link, _sparse
-from ..review_inputs import indexed, review_streams, shared_input
+from ..review_inputs import LEGACY_FRAME_FIELDS, indexed, review_streams, shared_input
 
 
 def rows_of(path, issues, keys=()):
@@ -82,9 +82,7 @@ def timeline(path, legacy, positions):
                 truth.append([t, *row["pose"][:3]])
             last = [t, *row["pose"][:3]]
         elif stream == "frames" and legacy:
-            down.append(
-                {k: row.get(k) for k in ("t", "path", "frame", "arrival_ns", "queued", "sha256", "latency_s")}
-            )
+            down.append({k: row.get(k) for k in LEGACY_FRAME_FIELDS})
         elif stream == "drops" and legacy:
             drops.append({"t": t, "camera_id": "down", "seq": row.get("frame"), "reason": row.get("reason")})
         elif stream == "events" and row.get("stage") == "submitted":
