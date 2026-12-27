@@ -1381,6 +1381,19 @@ class WorkbenchWindow(QMainWindow):
             args = [str(self.record.path), "--output", str(output)]
             if review:
                 args.append("--verify-images")
+            if (self.record.path / "original-archive.json").is_file():
+                buttons = QMessageBox.StandardButton
+                choice = QMessageBox.question(
+                    self, "核对归档原片", "选择本航次的原片分卷目录？\n"
+                    "选“否”只使用本机记录。原片不全时，验收页保留待核或异常，UE 导出会停止。",
+                    buttons.Yes | buttons.No | buttons.Cancel, buttons.No)
+                if choice == buttons.Cancel:
+                    return
+                if choice == buttons.Yes:
+                    folder = QFileDialog.getExistingDirectory(self, "选择原片 TAR 所在目录", str(self.record.path.parent))
+                    if not folder:
+                        return
+                    args.extend(["--original-volumes", folder])
             self._start(output, args, job="核验原片" if review else "导出 UE 回放", module="visual_simulation." + module)
         except (RuntimeError, *FILE_ERRORS) as exc:
             self.warn(str(exc))

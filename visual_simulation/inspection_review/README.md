@@ -46,7 +46,16 @@
 
 “采集与交付”按相机列出本机原片数和离线归档数，并列出每个交接包的索引、登记摘要及离线数量。选择离线曝光时，画面下方显示包名、零基序号和记录根目录内的恢复路径。有可用录像时按 PTS 预览，找不到对应录像帧时保留提示。抓拍三路始终要求本机原片。
 
-本页不读取其他主机或 TAR 包。`--verify-images` 只复算本机留存原片。尚有离线原片时，采集核账保留“待核”或显示异常。将所需原片按原路径恢复后，重新生成页面并加 `--verify-images` 即可逐张核对。
+默认不读取 TAR 包。只有归档清单时，缺少本机原片的采集核账保持“待核”或显示异常。可按原路径恢复原片，再用 `--verify-images` 逐张核对。
+
+单航次也可指定含全部原片分卷的本机目录，与媒体核验、UE 回放导出使用相同参数。生成器启用本机 JPEG 复核，并实际读取每个 USTAR 包，核对交接说明、整包和逐张摘要、曝光身份与字节数。外置原片按字节核账，页面仍按录像 PTS 预览，不声称已在生成器中解码包内像素。压力复测不能用分卷补成全量。浏览器和生成器都不主动联网。
+
+```bash
+.venv/bin/python -m visual_simulation.inspection_review /path/to/run \
+  --original-volumes /path/to/volumes --output /path/to/review
+```
+
+若磁盘只能容纳部分分卷，可用媒体模块 [verify_volumes](../inspection_media/originals.py) 顺序读卷，再将同一个内存结果传给 `generate([record], output, originals=proof)`、媒体核验和 UE 导出。更换航次、修改索引或只提供历史回执均不能作为本次实测。
 
 ## 维护
 

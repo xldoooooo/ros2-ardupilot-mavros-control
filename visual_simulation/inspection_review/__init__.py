@@ -7,6 +7,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 from ..cameras.schema import select
+from ..inspection_media.originals import check_record, load_archive, verify_volumes
 from ..inspection_media.rig_video import frame_path
 from ..recording import batch_records, write_json
 from ..replay import recording_inputs
@@ -44,17 +45,19 @@ def _asset(folder, name, output, suffixes=()):
     return _link(asset, output) if asset else None
 
 
-def _archive(root, output, issues):
-    """Load only the local, log-bound archive index. Never open TAR files or contact another host."""
+def _archive(root, output, issues, originals):
+    """Check the current index, optionally against an actual scan of the same run's volumes."""
     path = root / "original-archive.json"
     if not path.exists() and not path.is_symlink():
+        if originals is not None:
+            raise ValueError("实测分卷缺少本航次归档清单")
         return None, None
     try:
-        from ..inspection_media.originals import load_archive
-
         if path.is_symlink():
             raise ValueError("清单不能是符号链接")
         index = load_archive(root)
+        if originals is not None:
+            originals.check_catalog(index)
         archives = []
         for item in index.archives:
             info = {
@@ -66,9 +69,11 @@ def _archive(root, output, issues):
             "index_valid": True,
             "exposures_sha256": index.exposures_sha256,
             "archives": archives,
-            "archive_bytes_verified": False,
+            "archive_bytes_verified": originals is not None,
         }
-    except (ImportError, ValueError, OSError, KeyError, TypeError) as exc:
+    except (ValueError, OSError, KeyError, TypeError) as exc:
+        if originals is not None:
+            raise
         issues.append(f"原片归档索引无效，所有缺片仍按缺失处理 · {exc}")
         return None, {"index_valid": False, "archives": [], "archive_bytes_verified": False}
 
@@ -475,7 +480,7 @@ def _rounds(root, output, manifest, rig, specs, cameras, coverage, score_dir, wa
     return rounds, groups
 
 
-def _record(root, source, output, number, profile, verify):
+def _record(root, source, output, number, profile, verify, originals):
     """Summarize a single run, retaining each resident sortie's independent receipts."""
     manifest = _read(root / "manifest.json")
     if not manifest and source:
@@ -502,6 +507,8 @@ def _record(root, source, output, number, profile, verify):
     warnings = [*source.get("missing", []), *identity.pop("warnings")]
     rig = rig or {}
     legacy = not rig
+    if legacy and originals is not None:
+        raise ValueError("原片分卷只能用于多相机记录")
     specs = select(rig, cfg.get("sensors", "all")) if rig else {}
     origin = identity.get("origin_source_ns")
     retention = cfg.get("rig_retention", "full")
@@ -511,12 +518,12 @@ def _record(root, source, output, number, profile, verify):
     for summary in manifest.get("inspections") or [manifest.get("inspection") or {}]:
         if (retention == "checkpoints") != (summary.get("rig_retention") == "checkpoints"):
             issues.append("巡检录像与曝光原片保留策略不符")
-    archived, inventory = _archive(root, output, issues) if not legacy else (None, None)
+    archived, inventory = _archive(root, output, issues, originals) if not legacy else (None, None)
     cameras = (
         {}
         if legacy
         else exposures(root, output, specs, rig["rig_hash"], identity.get("session_id"), verify, retention, issues,
-                       archived, origin=origin)
+                       archived, origin=origin, originals=originals)
     )
     del archived  # Drop the large path-to-digest index before scoring coverage.
     positions = {row.source(): None for rows in cameras.values() for row in rows}
@@ -620,7 +627,7 @@ def _record(root, source, output, number, profile, verify):
         for key, rows in cameras.items():
             result["camera"][key]["archived"] = sum(bool(r.archive) for r in rows)
         result["original_archive"] = inventory
-        if inventory["offline"]:
+        if inventory["offline"] and not inventory["archive_bytes_verified"]:
             warnings.append(
                 f"{inventory['offline']} 张原片仅有离线归档登记。已核对本机索引和曝光日志，未复核归档包及其中的原片。"
             )
@@ -640,8 +647,16 @@ def _record(root, source, output, number, profile, verify):
     return {key: result[key] for key in ("name", "farm", "backend", "layout", "aircraft")}
 
 
-def generate(records, output, *, verify_images=False):
+def generate(records, output, *, verify_images=False, originals=None):
     """Produce a new offline report directory, never editing or copying original runs."""
+    if originals is not None:
+        records = list(records)
+        if len(records) != 1 or (Path(records[0]) / "batch.json").is_file():
+            raise ValueError("原片分卷只适用于单个航次")
+        if isinstance(originals, (str, Path)):
+            originals = verify_volumes(records[0], originals)
+        check_record(records[0], originals)
+        verify_images = True
     output = Path(output).expanduser().resolve()
     if output.exists() and (not output.is_dir() or any(output.iterdir())):
         raise FileExistsError(f"请选择空目录 · {output}")
@@ -655,7 +670,7 @@ def generate(records, output, *, verify_images=False):
             print(f"读取 {path.name} / {root.name}", flush=True)
             if not root.resolve().is_relative_to(path):
                 raise ValueError("批次记录不在所选目录中")
-            entry = _record(root.resolve(), source, output, len(catalog), profile, verify_images)
+            entry = _record(root.resolve(), source, output, len(catalog), profile, verify_images, originals)
             catalog.append(dict(entry, batch=None if path == root else path.name))
     if not catalog:
         raise ValueError("未指定记录")

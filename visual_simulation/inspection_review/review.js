@@ -649,14 +649,17 @@ function renderSections() {
       [esc(p.index),esc(p.id),jump(p.t),esc(p.exposure_ns),name ? link(image.path,name) : esc(p.photo_no),
        esc(p.targets?.[name]),esc(p.details[name]?.witness_px?.join(" / ")),`<code>${esc(image.sha256)}</code>`,
        esc(p.errors.join(" · ") || (p.valid ? "有效" : "—"))])));
-  by("measurement").textContent = (record.verify_images ? "对留存原片逐帧核对摘要和解码。" :
+  by("measurement").textContent = (record.verify_images ? "对本机留存原片逐帧核对摘要和解码。" :
     "按曝光索引检查原片路径，另核抓拍原片的摘要与解码。") +
     "采集和性能按整段会话统计，录像只列本轮。未订阅时隙不计缺失。源频率取曝光时刻，交付频率取接收时刻。";
   const entries = Object.entries(record.camera), inventory = record.original_archive;
   by("archives").hidden = !inventory;
   if (inventory) {
+    const scan = inventory.archive_bytes_verified ?
+      "生成本页时已读回所有分卷，逐包、逐张复算摘要。包内原片未在本页做像素解码。" :
+      "已核对本机索引与曝光日志，未复算归档包和包内原片的摘要。";
     const detail = inventory.index_valid ?
-      `有 ${inventory.offline} 张原片仅有离线归档登记。已核对本机索引与曝光日志，未复算归档包和包内原片的摘要。影像区按录像 PTS 预览，可按包名、序号及路径恢复原片。` :
+      `${inventory.offline} 张原片在离线归档中。${scan}影像区按录像 PTS 预览，可按包名、序号及路径恢复原片。` :
       "归档索引未通过核对。所有本机缺片都计入异常。";
     by("archives").innerHTML = '<h3>原片离线归档</h3>' + empty(detail) + (inventory.archives.length ?
       table(["交接包","索引登记","本机离线","包大小 MiB","逐片索引","包 SHA-256（登记值）"],

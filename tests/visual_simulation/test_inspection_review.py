@@ -7,6 +7,7 @@ fixture exercises the archive digest, not decoding or physical coverage.
 import json
 import shutil
 import subprocess
+import tarfile
 from pathlib import Path
 from threading import Event
 
@@ -116,6 +117,7 @@ def demo(tmp_path):
                 "rig_hash": rig["rig_hash"],
                 "path": str(image.relative_to(root)),
                 "sha256": sha256(image),
+                "jpeg_bytes": image.stat().st_size,
                 "latency_s": 0.007,
                 "queued": seq,
                 "pts_ms": 33 * seq,
@@ -604,6 +606,41 @@ def test_verified_archive_index_allows_pts_but_never_claims_local_jpeg_verificat
     assert frame["archive"] == "b-images-unit.tar" and frame["restore_path"] == member["path"]
     assert frame["seq"] == 1 and frame["sha256"] == member["sha256"]
     assert frame["pts"] == 33 and frame["video"].endswith("/video.mp4") and frame["path"] is None
+
+
+def test_actual_volume_joins_only_its_live_catalog_and_never_hides_bad_local_jpegs(demo):
+    """Use a real USTAR, then withhold it to exercise the in-memory scan shared by all readers."""
+    member, catalog = archived_frame(demo, keep=True)
+    item = catalog["archives"][0]
+    note = demo.parent / "handoff.json"
+    write_json(note, {**catalog, "index_sha256": item["index_sha256"], "layout_hash": None})
+    volume = demo.parent / item["name"]
+    original = demo / member["path"]
+    with tarfile.open(volume, "w:", format=tarfile.USTAR_FORMAT) as tar:
+        tar.add(note, note.name)
+        tar.add(demo / item["index"], item["index"])
+        tar.add(original, member["path"])
+    item.update(sha256=sha256(volume), bytes=volume.stat().st_size)
+    write_json(demo / "original-archive.json", catalog)
+    original.unlink()
+    page = review.generate([demo], demo.parent / "review", originals=volume.parent)
+    report = json.loads((page.parent / "run-0/summary.json").read_text())
+    assert report["original_archive"]["archive_bytes_verified"] and report["verify_images"]
+    assert report["original_archive"]["offline"] == 1 and report["rounds"][0]["gates"]["capture"] is True
+    proof = review.verify_volumes(demo, [volume])
+    volume.unlink()
+    original.write_bytes(b"corrupt")
+    page = review.generate([demo], demo.parent / "damaged", originals=proof)
+    report = json.loads((page.parent / "run-0/summary.json").read_text())
+    assert report["rounds"][0]["gates"]["capture"] is False
+    with pytest.raises(ValueError, match="单个航次"):
+        review.generate([demo, demo], demo.parent / "more", originals=proof)
+    with pytest.raises(ValueError, match="本航次实测"):
+        review.generate([demo], demo.parent / "fake", originals=proof.catalog)
+    item["sha256"] = "bb" * 32
+    write_json(demo / "original-archive.json", catalog)
+    with pytest.raises(ValueError, match="实测分卷"):
+        review.generate([demo], demo.parent / "changed", originals=proof)
 
 
 @pytest.mark.parametrize("damage", ["log", "index", "wrong_hash", "wrong_path", "wrong_session", "range"])

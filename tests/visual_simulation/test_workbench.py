@@ -279,6 +279,27 @@ def test_freeze_does_not_stop_recording_and_refresh_catches_up(window, tmp_path)
     assert w.evidence.stats == [evaluate(w.record)]
 
 
+def test_archive_directory_is_optional_and_scoped_to_the_current_export(window, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QFileDialog, QMessageBox
+
+    camera = load_camera("refresh")
+    history = tmp_path / "history"
+    Recorder(history, load_scene("mixed"), camera, camera, load_experiment("multi"), 97, "sitl").close("cancelled")
+    assert window.open_record(history)
+    (history / "original-archive.json").touch()
+    calls = []
+    buttons = QMessageBox.StandardButton
+    answers = iter([buttons.Cancel, buttons.Yes, buttons.Yes, buttons.No])
+    monkeypatch.setattr(QMessageBox, "question", lambda *_: next(answers))
+    monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *_: str(tmp_path))
+    monkeypatch.setattr(window, "_start", lambda out, args, **kw: calls.append((kw["module"], args)))
+    for module in ("ue.record", "ue.record", "inspection_review", "inspection_review"):
+        window.derive(module)
+    assert [name for name, _ in calls] == ["visual_simulation.ue.record", *["visual_simulation.inspection_review"] * 2]
+    assert all(args[-2:] == ["--original-volumes", str(tmp_path)] for _, args in calls[:2])
+    assert "--original-volumes" not in calls[-1][1] and "--verify-images" in calls[-1][1]
+
+
 def test_clone_sitl_settings_and_inspect_cli_without_starting_it(window, tmp_path, monkeypatch):
     from visual_simulation.workbench import processes
 

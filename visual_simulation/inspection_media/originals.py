@@ -361,6 +361,11 @@ class VerifiedOriginals:
                  and type(size) is int and size == self._sizes[name], f"未核实该记录的原片 {name}")
         return item.archive
 
+    def check_catalog(self, current):
+        """Bind a newly read local index to the earlier complete volume scan."""
+        _require(replace(current, archives=_freeze(current.archives)) == self.catalog,
+                 "归档索引、曝光日志或场地与实测分卷不符")
+
 
 def verify_volumes(record, volumes) -> VerifiedOriginals:
     """Verify a directory or an ordered iterable of volumes without restoring any files."""

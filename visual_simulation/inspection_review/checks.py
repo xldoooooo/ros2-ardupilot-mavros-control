@@ -257,8 +257,9 @@ def gates(record, sortie):
         business = False
     checked = bool(pts) and all(p["id"] and not p["receipt_errors"] for p in pts)
     captured = None if legacy else not record["capture_issues"] and not record["failures"]
-    if captured and (record.get("original_archive", {}).get("offline") or record.get("events_only")):
-        captured = None  # Video and digest checks do not establish complete local JPEG coverage.
+    archive = record.get("original_archive", {})
+    if captured and (record.get("events_only") or (archive.get("offline") and not archive["archive_bytes_verified"])):
+        captured = None  # Neither video nor an index proves the bytes of an absent JPEG.
     result = {
         "business": business,
         "clearance": None if g.get("clearance_m") is None else not g.get("collision") and g["clearance_m"] > 0,

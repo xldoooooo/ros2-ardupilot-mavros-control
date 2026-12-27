@@ -80,10 +80,11 @@ archive=/data/archives/b-images-example-001.tar
 
 ```bash
 .venv/bin/python -m visual_simulation.inspection_media "$record" --original-volumes /data/archives
+.venv/bin/python -m visual_simulation.inspection_review "$record" --output /data/new-review --original-volumes /data/archives
 .venv/bin/python -m visual_simulation.ue.record "$record" --output /data/new-replay --original-volumes /data/archives
 ```
 
-若各卷位于不同介质，Python 接口 `originals.verify_volumes(record, volumes)` 接受按清单顺序依次提供本地路径的迭代器。取下一卷前已经关闭上一卷。完成后把返回对象作为 `originals=` 传给 `inspection_media.__main__.verify` 和 `ue.record.export`。单独的清单、先前的校验收据均不能替代这一步。
+若各卷位于不同介质，Python 接口 `originals.verify_volumes(record, volumes)` 接受按清单顺序依次提供本地路径的迭代器。取下一卷前已经关闭上一卷。完成后把返回对象作为 `originals=` 传给 `inspection_media.__main__.verify`、`inspection_review.generate` 和 `ue.record.export`。单独的清单、先前的校验收据均不能替代这一步。
 
 允许在曝光日志仍在增长时把已封存的原片交接为分卷。此时每卷描述与卷内 `handoff.json` 同时写 `exposures_prefix_bytes` 和 `exposures_prefix_sha256`，绑定截至完整换行的日志前缀。每条分卷曝光都须在前缀内。结算后的总清单始终绑定完整日志的 `exposures_sha256`。
 

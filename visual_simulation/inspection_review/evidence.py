@@ -258,7 +258,7 @@ class Exposure:
         return row
 
 
-def _candidates(root, output, specs, digest, session_id, retention, issues, archived, origin):
+def _candidates(root, output, specs, digest, session_id, retention, issues, archived, origin, originals):
     """Resolve exposure identities, local paths and archive registrations in log order."""
     clock = ExposureClock(specs)
     required = ("camera_id", "session_id", "exposure_ns", "seq", "t", "status", "frame")
@@ -310,6 +310,8 @@ def _candidates(root, output, specs, digest, session_id, retention, issues, arch
                         and session == session_id
                         and (original.camera_id, original.seq, original.sha256) == (key, seq, row["sha256"])
                     ):
+                        if originals is not None:
+                            originals.require(root, original.path, key, seq, original.sha256, row.get("jpeg_bytes"))
                         external, error = original, None
         cap = Exposure(
             t,
@@ -339,11 +341,12 @@ def _candidates(root, output, specs, digest, session_id, retention, issues, arch
         yield key, cap, file, spec
 
 
-def exposures(root, output, specs, digest, session_id, verify, retention, issues, archived=None, *, origin=None):
+def exposures(root, output, specs, digest, session_id, verify, retention, issues, archived=None, *,
+              origin=None, originals=None):
     """Validate identities before joining channels; ambiguity cannot pick a winning file."""
     cameras = {key: [] for key in specs}
     sessions = {}
-    rows = _candidates(root, output, specs, digest, session_id, retention, issues, archived, origin)
+    rows = _candidates(root, output, specs, digest, session_id, retention, issues, archived, origin, originals)
     for key, cap in checked_frames(rows, verify):
         stamps, serials = sessions.setdefault((cap.session, key), ({}, {}))
         for index, identity in ((stamps, cap.ns), (serials, cap.seq)):
