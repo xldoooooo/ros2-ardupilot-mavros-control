@@ -1,7 +1,7 @@
 # One HZ build or capture. Different checkouts can use independent data and run roots.
 param(
     [Parameter(Mandatory)][ValidatePattern('^[A-Za-z0-9_-]+$')][string]$Name,
-    [switch]$Build, [switch]$Materials, [switch]$Capture,
+    [switch]$Build, [switch]$Materials, [switch]$Capture, [switch]$Preflight,
     [switch]$Measure, [switch]$Window, [switch]$LinuxShipping, [switch]$WinShipping,
     [ValidateSet("Linux","Win64")][string]$Package,
     [ValidatePattern('^[A-Za-z0-9_-]+$')][string]$Game,
@@ -16,6 +16,52 @@ $Runs = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath(
 $Output = Join-Path $Runs $Name
 $App = "$Engine\Binaries\Win64\UnrealEditor-Cmd.exe"
 $File = "$Project\StrawberrySim.uproject"
+# Reserve on the real output and build drives before creating a run or invoking UE.
+$Guard = Join-Path $PSScriptRoot 'storage_guard.py'
+$Python = 'F:\UE\Workspace\Env9\Scripts\python.exe'
+$Token = [guid]::NewGuid().ToString('N')
+$Params = @{}
+foreach ($Opt in $Options) {
+    if ($Opt -match '^-(\w+)=(.*)$' -and !$Params.ContainsKey($Matches[1])) {
+        $Params[$Matches[1]] = $Matches[2]
+    }
+}
+# Cover logs, rendered RGBA images and the staged game alongside its transfer archive.
+$Bytes = 256MB
+if ($Capture -or $Game) {
+    $Width = if ($Params.ResX) { [long]$Params.ResX } else { 1920 }
+    $Height = if ($Params.ResY) { [long]$Params.ResY } else { 1080 }
+    $Images = [math]::Max(1L, [long]$Params.SiteViews)
+    if ($Params.RefBatch) { $Images += @(Get-Content -LiteralPath $Params.RefBatch).Count }
+    if ($Params.Shots) { $Images += $Params.Shots.Split('+').Count }
+    if ($Params.SaveEvery) {
+        $Images += [math]::Ceiling([long]$Params.RunFrames / [math]::Max(1L, [long]$Params.SaveEvery))
+    }
+    if ($Params.BenchCaptureFPS) {
+        $Seconds = if ($Params.BenchDuration) { [double]$Params.BenchDuration } else { 68 }
+        $Images += [math]::Ceiling($Seconds * [long]$Params.BenchCaptureFPS)
+    }
+    $Bytes += [long]($Width * $Height * 4 * $Images)
+}
+if ($Package) {
+    # Development binaries can be much larger than Shipping. Include full site data twice.
+    $GameBytes = 8GB
+    if ($Options -contains '-Sites') {
+        $GameBytes += (Get-ChildItem -LiteralPath "$Runs\data" -File -Recurse |
+            Measure-Object -Property Length -Sum).Sum
+    }
+    $Bytes += 2 * $GameBytes
+}
+$Budget = @('--write', $Output, [string]$Bytes)
+if ($Build -or $Materials -or $Capture -or $Package) {
+    $Budget += @('--write', $Project, [string](8GB))
+}
+if (!$Preflight) { $Budget += @('--claim', $Token, '--pid', [string]$PID) }
+& $Python -B -X utf8 $Guard @Budget
+if ($LASTEXITCODE) { throw 'Storage preflight failed. No build or capture started.' }
+if ($Preflight) { return }
+
+try {
 New-Item -ItemType Directory $Output | Out-Null
 if ($Window -and (Get-Process -Id $PID).SessionId -eq 0) {
     $Message = 'DXGI presentation requires an interactive desktop. Start TestWindow.cmd in the HZ desktop session.'
@@ -231,3 +277,7 @@ if ($Package) {
     Set-Content "$Output\package.rc" 0
 }
 exit 0
+} finally {
+    & $Python -B -X utf8 $Guard --release $Token
+    if ($LASTEXITCODE) { Write-Warning "Cannot release storage reservation $Token" }
+}
