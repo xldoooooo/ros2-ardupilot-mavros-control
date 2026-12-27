@@ -192,23 +192,36 @@ class _Inputs:
         return self.metrics
 
     def rows(self, path):
-        """Cache the sensor and video ledgers. No image or movie payload enters this view."""
+        """Cache the sensor, video and photo ledgers without their image payloads."""
         self.guard(path)
         if path not in self.indexes:
-            with path.open("rb") as src:
-                entries = []
-                offset = 0
-                digest = hashlib.sha256()
-                for line in src:
-                    if not line.endswith(b"\n"):
-                        raise ValueError(f"记录尾行不完整 {path.name}")
-                    digest.update(line)
-                    entries.append((offset, json.loads(line)))
-                    offset += len(line)
+            entries, digest = _read_index(path)
             self.guard(path)
             self.indexes[path] = entries
-            self.digests[path] = digest.hexdigest()
+            self.digests[path] = digest
         return self.indexes[path]
+
+
+def _read_index(path):
+    """Use the receiver's strict parser for events even when another reader goes first."""
+    events = path.name == "events.jsonl"
+    if events:
+        from .inspection_media.originals import _json, _read
+
+        source, decode = _read(path), _json
+    else:
+        source, decode = path.open("rb"), json.loads
+    entries = []
+    digest = hashlib.sha256()
+    offset = 0
+    with source:
+        for line in source:
+            if not events and not line.endswith(b"\n"):
+                raise ValueError(f"记录尾行不完整 {path.name}")
+            digest.update(line)
+            entries.append((offset, decode(line)))
+            offset += len(line)
+    return entries, digest.hexdigest()
 
 
 def indexed(path):
@@ -218,10 +231,17 @@ def indexed(path):
         return None
     path = Path(path).absolute()
     if path == data.root / "exposures.jsonl" or (
-        path.name == "frames.jsonl" and path.is_relative_to(data.root / "media")
+        path.name in ("frames.jsonl", "events.jsonl") and path.is_relative_to(data.root / "media")
     ):
         return data.rows(path)
     return None
+
+
+def event_index(path):
+    """Return event offsets and a digest over the same bytes for archive reconciliation."""
+    if (entries := indexed(path)) is not None:
+        return entries, shared_digest(path)
+    return _read_index(path)
 
 
 def rows(path):

@@ -256,29 +256,55 @@ def inspect(job, folder, *, jobs=1, previous=None, progress=None):
     )
 
 
+def _check_photo_counts(summary, points, cameras, number):
+    """Keep 09 receipts distinct from complete events and per-camera imports."""
+    from .handoff import photo_receipts_match
+
+    totals = summary.get("photos_by_camera", {})
+    primary = summary.get("primary_camera")
+    failed = summary.get("terminal") == "0D" and primary in totals
+    transfer_only = summary.get("rejected_transfer_only")
+    abort = failed and not transfer_only
+    rejected = failed and transfer_only is True and summary.get("scenario") == "failed_photo"
+    mismatch = f"第 {number} 轮抓拍数量不符"
+    count = len(points)
+    if primary in totals:
+        _require(cameras[primary] == totals[primary] == count, mismatch)
+    reported = summary.get("photos", count)
+    if "point_nos" in summary:
+        sent = summary["point_nos"]
+        _require(isinstance(sent, list) and len(sent) == reported
+                 and photo_receipts_match(points, sent, abort=abort), mismatch)
+    else:
+        _require(reported == count, mismatch)
+    for camera, total in totals.items():
+        # RigStorage.photo imports the primary last. Its rejected final photo has no event.
+        if rejected and camera != primary and total == count + 1:
+            total -= 1
+        _require(total == cameras[camera], mismatch)
+
+
 def _photos(root, m):
     """The local checkpoint copy remains mandatory, even when an archive also contains it."""
+    from ..review_inputs import event_index
+
     photos, digests = {}, []
     for i, summary in enumerate(m.get("inspections") or [m["inspection"]], 1):
         folder = f"media/round-{i:02d}" if m.get("inspections") else "media"
         _require(summary.get("directory", folder) == folder, "媒体目录不符")
-        digest, count = hashlib.sha256(), 0
+        points = []
         cameras = Counter()
-        with raw._read(root / folder / "events.jsonl") as stream:
-            for line in stream:
-                digest.update(line)
-                count += 1
-                for camera, image in raw._json(line)["images"].items():
-                    key = camera, image["seq"]
-                    _require(key not in photos and image["camera_id"] == camera, "重复或错路抓拍")
-                    photos[key] = image
-                    cameras[camera] += 1
-        _require(
-            count == summary.get("photos", count)
-            and all(cameras[k] == n for k, n in summary.get("photos_by_camera", {}).items()),
-            f"第 {i} 轮抓拍数量不符",
-        )
-        digests.append(digest.hexdigest())
+        path = root.absolute() / folder / "events.jsonl"
+        entries, digest = event_index(path)
+        for _, event in entries:
+            points.append(str(event["point_no"]) if "point_nos" in summary else None)
+            for camera, image in event["images"].items():
+                key = camera, image["seq"]
+                _require(key not in photos and image["camera_id"] == camera, "重复或错路抓拍")
+                photos[key] = image
+                cameras[camera] += 1
+        _check_photo_counts(summary, points, cameras, i)
+        digests.append(digest)
     return photos, digests
 
 

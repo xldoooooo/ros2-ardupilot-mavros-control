@@ -642,7 +642,9 @@ def test_receiver_binds_local_checkpoint_list_and_shares_only_immutable_inputs(d
     peer = volume_report.inspect(job, first.parent)
     pin = _pin(first.parent / "report.json", peer)
     with shared_record(record) as inputs:
+        events = indexed(event)
         proof, counts = volume_report.verify(record, *pin)
+        assert events is indexed(event) and inputs.digests[event] == job["events_sha256"][0]
         assert inputs.jpeg_shapes[row["sha256"]] == (row["width"], row["height"])
         assert inputs.digests[record / row["path"]] == row["sha256"]
         assert counts["local_photos"] == {"down": 1} and proof.has_local(record, row)
@@ -654,10 +656,90 @@ def test_receiver_binds_local_checkpoint_list_and_shares_only_immutable_inputs(d
         assert name in proof.catalog.files
         with pytest.raises(ValueError, match="归档索引"):
             proof.check_catalog(current)
+    with pytest.raises(ValueError, match=r"已改变.*events\.jsonl"), shared_record(record):
+        volume_report.verify(record, *pin)
+        event.write_bytes(b"")
+    event.write_bytes(b'{"images":{},"images":{}}\n')
+    with pytest.raises(ValueError, match="重复字段"), shared_record(record):
+        indexed(event)
     event.write_bytes(b"")
     local.unlink()
     with pytest.raises(ValueError, match="请求"):
         volume_report.verify(record, *pin)
+
+
+def test_receiver_keeps_unreported_abort_photo_and_rejects_a_cleared_log(delivery, package):
+    record, first, *_ = delivery
+    _, _, _, members, _ = package
+    image = json.loads((record / "exposures.jsonl").read_bytes().splitlines()[1])
+    photo = record / image["path"]
+    photo.parent.mkdir(parents=True)
+    photo.write_bytes(members[3][1])
+    events = record / "media/events.jsonl"
+    events.write_bytes(_encode({"point_no": 7, "images": {"gimbal_left": image}}))
+    marker = record / "manifest.json"
+    manifest = json.loads(marker.read_bytes())
+    manifest["inspection"] = {
+        "terminal": "0D",
+        "scenario": "normal",
+        "rejected_transfer_only": False,
+        "photos": 0,
+        "point_nos": [],
+        "primary_camera": "gimbal_left",
+        "photos_by_camera": {"gimbal_left": 1},
+    }
+    marker.write_bytes(_encode(manifest))
+    report = volume_report.inspect(volume_report.request(record), first.parent)
+    pin = _pin(first.parent / "report.json", report)
+    _, counts = volume_report.verify(record, *pin)
+    assert counts["local_photos"] == {"gimbal_left": 1}
+    photo.unlink()
+    with pytest.raises(FileNotFoundError):
+        volume_report.verify(record, *pin)
+    photo.write_bytes(members[3][1])
+    events.write_bytes(b" " + events.read_bytes())
+    with pytest.raises(ValueError, match="请求"):
+        volume_report.verify(record, *pin)
+    events.write_bytes(b"")
+    with pytest.raises(ValueError, match="抓拍数量"):
+        volume_report.request(record)
+    manifest["inspection"]["photos_by_camera"]["gimbal_left"] = 0
+    marker.write_bytes(_encode(manifest))
+    assert volume_report.request(record)["events_sha256"] == [_sha(b"")]
+
+
+@pytest.mark.parametrize(
+    "terminal, scenario, rejected, sent, right, valid",
+    [
+        ("08", "normal", False, ["3", "7"], 2, True),
+        ("08", "normal", False, ["3"], 2, False),
+        ("0D", "normal", False, ["7"], 2, True),
+        ("0D", "normal", False, ["7", "3"], 2, False),
+        ("0D", "normal", False, ["8"], 2, False),
+        ("0D", "failed_video", True, ["3"], 2, False),
+        ("0D", "failed_video", True, ["3", "7"], 3, False),
+        ("0D", "failed_photo", True, ["3", "7"], 3, True),
+        ("0D", "failed_photo", True, ["3"], 3, False),
+        ("0D", "failed_photo", True, ["3", "7"], 4, False),
+        ("0D", "failed_photo", False, ["3", "7"], 3, False),
+    ],
+)
+def test_receiver_photo_receipts_by_terminal(terminal, scenario, rejected, sent, right, valid):
+    summary = {
+        "terminal": terminal,
+        "scenario": scenario,
+        "rejected_transfer_only": rejected,
+        "photos": len(sent),
+        "point_nos": sent,
+        "primary_camera": "gimbal_left",
+        "photos_by_camera": {"gimbal_left": 2, "gimbal_right": right},
+    }
+    observed = {"down": 2, "gimbal_left": 2, "gimbal_right": 2}
+    if valid:
+        volume_report._check_photo_counts(summary, ["3", "7"], observed, 1)
+    else:
+        with pytest.raises(ValueError, match="抓拍数量"):
+            volume_report._check_photo_counts(summary, ["3", "7"], observed, 1)
 
 
 def test_receiver_cli_issues_an_independently_pinned_report(delivery, monkeypatch):

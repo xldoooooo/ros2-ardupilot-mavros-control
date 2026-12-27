@@ -13,7 +13,7 @@ from ..camera_rig import ExposureClock, cameras
 from ..recording import sha256
 from ..replay import exposure_clock, exposure_time_matches, same_exposure
 from .gimbal import PlateReader
-from .handoff import jpeg_receipt, transient_jpeg
+from .handoff import jpeg_receipt, photo_receipts_match, transient_jpeg
 from .originals import check_record, verify_original
 from .rig_video import frame_path
 from .storage import (
@@ -139,7 +139,7 @@ def tracks(record, root, manifest, summary, route, *, originals=None, video_evid
              and summary["plan_hash"] == route.get("plan_hash") == scene.get("inspection_plan", {}).get("plan_hash")
              and route.get("layout_hash") == scene.get("layout_hash") and wanted == summary["per_camera"].keys(),
              "录像与冻结装配、布局或航线不符")
-    events = [json.loads(line) for line in (root / "events.jsonl").read_text().splitlines()]
+    events = list(review_inputs.rows(root / "events.jsonl"))
     selected = {(n, i["seq"]): i for event in events for n, i in event["images"].items()}
     _require(len(selected) == sum(len(e["images"]) for e in events), "重复使用抓拍曝光")
     for (name, seq), image in selected.items():
@@ -246,11 +246,8 @@ def receipts(root, summary, manifest, route, photos, terminal, captures, samples
     deadlines = {a["sequence"]: b["arrival_ns"] for a, b in pairwise(captures)}
     reports = {report["pointNo"]: (time_ns, report) for time_ns, report in photos}
     points = [str(e["point_no"]) for e in events]
-    # A flight abort can clear the projector while already captured originals
-    # finish ingestion. Preserve the evidence without turning it into an ACK.
     abort = summary["terminal"] == "0D" and not summary.get("rejected_transfer_only")
-    _require(len(reports) == len(photos) and len(set(points)) == len(points)
-             and list(reports) == [p for p in points if not abort or p in reports],
+    _require(len(reports) == len(photos) and photo_receipts_match(points, reports, abort=abort),
              "09 与实际拍摄事件不匹配")
     checklist = []
     for event in events:

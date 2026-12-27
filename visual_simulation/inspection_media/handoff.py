@@ -29,6 +29,12 @@ def jpeg_receipt(row):
             and type(size) is int and size > 0)
 
 
+def photo_receipts_match(points, reported, *, abort):
+    """A flight abort may clear pending 09 reports while captured images finish ingestion."""
+    return (len(set(points)) == len(points)
+            and list(reported) == [p for p in points if not abort or p in reported])
+
+
 def render_capacity(camera):
     """Bound outstanding render work, including configured delivery delays."""
     effects = camera["effects"]

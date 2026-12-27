@@ -23,7 +23,7 @@ from ..experiment import RIG_RETENTION
 from ..field import FlightReplay
 from ..recording import sha256
 from ..replay import exposure_time_matches, same_exposure
-from ..review_inputs import indexed, shared_video
+from ..review_inputs import indexed, rows, shared_video
 from .image_view import CameraView
 from .ui import button, combo, details, label, panel, row
 
@@ -244,19 +244,17 @@ class ExposureIndex:
                 self.refresh(self.path(stream["frames_path"], root).relative_to(self.root), name)
             if stream.get("video_path"):
                 self.movies[name].append(ExposureMovie(root, stream, inspection, self))
-        with self.path("events.jsonl", root).open(encoding="utf-8") as stream:
-            for line in stream:
-                item = json.loads(line)
-                eid = item["event_id"]
-                if (not eid or eid in self.events or item["command_id"] != inspection["command_id"]
-                        or item["rig_hash"] != self.rig_hash or item.get("plan_hash") != self.plan_hash):
-                    raise ValueError(f"抓拍事件重复或来源错误  {eid}")
-                stamps = {(f["exposure_ns"], f["sample_ns"], f["t"], f["frame"], f.get("source_s"),
-                           f["session_id"]) for f in item["images"].values()}
-                if len(stamps) != 1 or next(iter(stamps))[0] != item["exposure_ns"]:
-                    raise ValueError(f"抓拍来自不同时刻  {eid}")
-                self.events[eid] = (root, item)
-                yield next(iter(stamps))[2], item
+        for item in rows(self.path("events.jsonl", root)):
+            eid = item["event_id"]
+            if (not eid or eid in self.events or item["command_id"] != inspection["command_id"]
+                    or item["rig_hash"] != self.rig_hash or item.get("plan_hash") != self.plan_hash):
+                raise ValueError(f"抓拍事件重复或来源错误  {eid}")
+            stamps = {(f["exposure_ns"], f["sample_ns"], f["t"], f["frame"], f.get("source_s"),
+                       f["session_id"]) for f in item["images"].values()}
+            if len(stamps) != 1 or next(iter(stamps))[0] != item["exposure_ns"]:
+                raise ValueError(f"抓拍来自不同时刻  {eid}")
+            self.events[eid] = (root, item)
+            yield next(iter(stamps))[2], item
 
 
 class RigPanel(QFrame):
