@@ -27,11 +27,13 @@ def test_blower_and_leaf_atlas_indices():
     assert tiles[58 - 2 * 8 - 2] == "shell"
 
 
-def test_still_graphs_share_pixel_inputs_without_motion_tables(monkeypatch):
+@pytest.mark.parametrize("option,models", [("-CropMaterials", ("M_Plant", "M_Berry")),
+                                            ("-BerryMaterials", ("M_Berry",))])
+def test_still_graphs_share_pixel_inputs_without_motion_tables(monkeypatch, option, models):
     """Replay the graph builder, recording actual pins without opening the editor."""
     ue = MagicMock()
     monkeypatch.setitem(sys.modules, "unreal", ue)
-    ue.SystemLibrary.get_command_line.return_value = "-CropMaterials"
+    ue.SystemLibrary.get_command_line.return_value = option
     ue.Paths.convert_relative_path_to_full.return_value = str(PROJECT / "Plugins")
     ue.EditorAssetLibrary.does_asset_exist.return_value = False
     graphs = {}
@@ -55,7 +57,8 @@ def test_still_graphs_share_pixel_inputs_without_motion_tables(monkeypatch):
     ue.MaterialEditingLibrary.create_material_expression.side_effect = expression
     ue.MaterialEditingLibrary.connect_material_property.side_effect = connect
     runpy.run_path(str(PROJECT / "Content/Python/farm_material.py"))
-    for model in ("M_Plant", "M_Berry"):
+    assert set(graphs) == {model + suffix for model in models for suffix in ("", "Still")}
+    for model in models:
         moving, still = graphs[model], graphs[model + "Still"]
         assert moving.dithered_lod_transition and not still.dithered_lod_transition
         assert moving.channels - still.channels == {ue.MaterialProperty.MP_WORLD_POSITION_OFFSET}
@@ -74,6 +77,8 @@ def test_still_graphs_share_pixel_inputs_without_motion_tables(monkeypatch):
             assert tags == ([("A", "LeafTag")] if model == "M_Plant" else [("", "BerryTag")])
             age = [n.default_value for n in graph.nodes if n.parameter_name == "LeafAge"]
             assert age == ([0] if model == "M_Plant" else [])
+            specular = [n.default_value for n in graph.nodes if n.parameter_name == "SkinSpecular"]
+            assert specular == ([.32] if model == "M_Berry" else [])
 
 
 def check_shader(tmp_path, source):
@@ -219,8 +224,28 @@ def test_only_tagged_sheltered_blades_age_on_both_sides(tmp_path, kind):
     """)
 
 
-@pytest.mark.parametrize("tile,albedo", [(24, ".48,.52,.21"), (52, ".39,.003,.004"),
-                                         (53, ".65,.16,.08"), (54, ".27,.38,.04")])
+@pytest.mark.parametrize("tile", [52, 53])
+def test_late_fruit_keeps_red_nose_below_pale_shoulder(tmp_path, tile):
+    shader = (SHADERS / "Pigment.ush").read_text(encoding="utf-8")
+    check_shader(tmp_path, f"""
+        #define FARM_SKIN 1
+        float4 shade(float Season, float latitude) {{
+            float3 Albedo = float3(.55,.025,.02), Relief = float3(.58,.41,.42);
+            float3 BerryTag = float3(1,32./255.,1);
+            float First = 0, Cluster = 27, LeafPalette = 1, Exhibit = 1;
+            float2 Joint = float2(9,1), Kind = float2(0,4);
+            float2 Coord = (float2({tile % 8},{tile // 8}) + float2(.5,latitude)) / 8;
+            {shader}
+        }}
+        float main() : SV_Target {{
+            float4 shoulder = shade(-1,.08), tip = shade(-1,.92), normal = shade(0,.92);
+            return shoulder.g > .65 * shoulder.r && tip.r > 2 * tip.g && normal.r > 2 * normal.g;
+        }}
+    """)
+
+
+@pytest.mark.parametrize("tile,albedo", [(24, ".41,.61,.18"), (52, ".39,.003,.004"),
+                                         (53, ".65,.16,.08"), (54, ".30,.48,.11")])
 def test_ripeness_extremes_preserve_seeds_and_roughness(tmp_path, tile, albedo):
     shader = (SHADERS / "Pigment.ush").read_text(encoding="utf-8")
     check_shader(tmp_path, f"""
@@ -235,7 +260,10 @@ def test_ripeness_extremes_preserve_seeds_and_roughness(tmp_path, tile, albedo):
         }}
         float main() : SV_Target {{
             float4 green = shade(-2,.42,1), red = shade(2,.42,1);
-            return green.r < green.g && red.r > 2 * red.g && green.a == red.a &&
+            float4 young = shade(1,.42,1);
+            bool unripe = {tile} == 24 || {tile} == 54;
+            return (!unripe || young.g > young.r * 1.12) &&
+                   green.r < green.g && red.r > 2 * red.g && green.a == red.a &&
                    all(shade(-2,.06,1) == shade(2,.06,1)) &&
                    all(shade(-2,.42,0) == shade(2,.42,0));
         }}

@@ -218,7 +218,7 @@ def build(name, *, still=False):
                            return pulp * float3(1,.6,.46) * Relief.b;""",
                            Albedo=atlas, Relief=relief, Pigment=pigment, Season=season), "SUBSURFACE_COLOR")
                 put(custom(100, "return 1 - Relief.b * .65;", 1, Relief=relief), "OPACITY")
-                put(scalar("SkinSpecular", .50, 260), "SPECULAR")
+                put(scalar("SkinSpecular", .32, 260), "SPECULAR")
             if moving:
                 # Velocity pass needs the preceding solved pose as well as the current one.
                 lever = uv(2, 800)
@@ -297,6 +297,8 @@ elif "-AircraftMaterials" in ue.SystemLibrary.get_command_line():
     models = ("Optics",)
 elif "-FixtureMaterials" in ue.SystemLibrary.get_command_line():
     models = ("Farm",)
+elif "-BerryMaterials" in ue.SystemLibrary.get_command_line():
+    models = ("Berry",)
 elif "-CropMaterials" in ue.SystemLibrary.get_command_line():
     models = ("Plant", "Berry")
 elif "-SiteMaterials" in ue.SystemLibrary.get_command_line():

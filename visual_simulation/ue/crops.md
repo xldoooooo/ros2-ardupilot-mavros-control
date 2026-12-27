@@ -48,16 +48,20 @@ print([i.size // 3 for v, i in levels], len(meta['plants']), meta['leaf_area_m2'
 
 ## 单果轮廓与转色
 
-[fruit.py](fruit.py) 的 `_profile` 按果实种子、成熟阶段和输入半径选取果底。半径不超过 11 mm 时只生成单尖，11～18 mm 线性提高宽底概率。到 18 mm 时，青、白、转色、熟果的宽底概率分别为 0.8%、3.5%、23%、38%。宽底中 58% 为双钝尖，余下接近扁平。大熟果仍以单尖为主，近球和缩颈只占单尖各 2%。
+[fruit.py](fruit.py) 的 `_profile` 按果实种子、成熟阶段和输入半径选取果底。半径不超过 11 mm 时只生成单尖，11～18 mm 线性提高宽底概率。到 18 mm 时，青绿、淡绿、转色、熟果的宽底概率分别为 0.8%、3.5%、23%、38%。宽底中 58% 为双钝尖，余下接近扁平。大熟果仍以单尖为主，近球和缩颈只占单尖各 2%。
 
 `_FORMS` 每行依次为果高与输入半径之比、径向比例和六个截面半径。截面从果蒂向果尖量，位置见 `_HEIGHTS`。每颗果实混合两组参数，插值截面积，再调整扁度、偏心、单侧发育、果尖弯曲与萼片张角。宽底沿一轴展开，垂直方向收薄，双尖再将中央抬起。两端高差、凹口深宽与展开角度分别变化。四档共用果蒂和果底中心，宽底远两档各补一圈采样，保留凹口两侧的低点。最远档省略萼片。
 
 果形参考[康奈尔草莓栽培指南图 1-3](https://www.hort.cornell.edu/fruit/berry-guides/strawberry.pdf#page=23)和[果形影像分析图 4](https://pmc.ncbi.nlm.nih.gov/articles/PMC8139333/#fig4)。[UC Davis 的 Seascape 转色实拍](https://ucanr.edu/sites/default/files/2014-04/188522.pdf#page=4)用于对照浅色果肩、局部泛红和成熟红果。[surface.py](surface.py) 的 `_berry` 在四个成熟阶段分别生成底色、籽窝高度和粗糙度。转色位置随周向起伏，籽窝与果皮一起映射。尺寸、混合权重和色值是展示参数，未按两厂品种占比标定，外部照片未写入贴图。
 
-单果复验运行下列命令。更新展示数据时，在新目录按 [UE 说明](README.md) 执行 `prepare-art.ps1 -Site sample`，再按[部件库说明](site_art.md)重导部件库。果皮使用 `hall` 和微距 `berries` 两套图集，已有包不会自动更新。
+未熟果的两档底色从蒂到尖都保留绿色。旧槽名 `whitefruit` 指较浅的第二档，继续使用第 24 号图块。`Pigment.ush` 在转色和成熟果上保留浅肩，沿果身向尖端逐渐减弱浅色。果皮基础粗糙度为 0.405，未熟果再加 0.085，表面按蜡质分布起伏。动、静果实材质的 `SkinSpecular` 同为 0.32。
+
+首条命令复验单果和着色器。修改果实材质图或着色器后，后两行只重建 `M_Berry` 和 `M_BerryStill`。更新展示数据时，按[部件库说明](site_art.md)用 `prepare-art.ps1 -Site showcase` 在新目录同步生成普通 `hall` 和微距 `berries` 图集。已有包不会自动更新。
 
 ```powershell
-& $py -B -m pytest -q -p no:cacheprovider tests/visual_simulation/test_ue_fruit.py tests/visual_simulation/test_ue_surface.py -k "fruit or achene or sepal"
+& $py -B -m pytest -q -p no:cacheprovider tests/visual_simulation/test_ue_fruit.py tests/visual_simulation/test_ue_surface.py tests/visual_simulation/test_ue_surface_detail.py
+$runs = "F:\UE\Benchmarks\Task9\Art-Berry-$(Get-Date -Format yyyyMMdd-HHmmss)"
+& .\visual_simulation\ue\StrawberrySim\Source\run.ps1 -Runs $runs -Name berry -Materials -Options @('-BerryMaterials')
 ```
 
 ## 渲染和绑定

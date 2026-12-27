@@ -237,7 +237,7 @@ def _pockets(x, y, rng=None, *, name=None):
 
 
 def _berry(name, x, y, rng):
-    """Keep the wet cuticle and seed scattering distinct across the ripening gradient."""
+    """Separate the waxy skin and achene finishes across the ripening gradient."""
     bloom = _noise(rng, 23, 11, xy=(x, y))
     pores = _noise(rng, 320, 162, xy=(x, y))
     # Draw the same broad colour field before any resolution-specific detail.
@@ -260,10 +260,11 @@ def _berry(name, x, y, rng):
         colour = _mix(colour, (245, 117, 92), (stage - .27) / .25)
         colour = _mix(colour, (207, 35, 30), (stage - .49) / .31)
     elif name == "whitefruit":
-        colour = _mix((157, 184, 83), (239, 229, 184), (stage + .16) / .58)
-        colour = _mix(colour, (246, 153, 127), (stage - .74) / .49)
+        # Preserve the legacy tile ID. The larger unripe fruit are still
+        # pale green throughout, including at the tip and on the lit side.
+        colour = _mix((142, 180, 91), (189, 219, 137), .24 + .66 * stage + .13 * cheek)
     else:
-        colour = _mix((94, 133, 39), (194, 209, 115), .16 + .57 * stage + .18 * cheek)
+        colour = _mix((117, 158, 71), (176, 206, 110), .18 + .6 * stage + .14 * cheek)
     # The narrow contact inside a pocket is darker than the raised flesh
     # between sockets. Keep this boundary separate from the dry kernel.
     rim = 9.48 * pit * (1 - pit)**3
@@ -289,10 +290,13 @@ def _berry(name, x, y, rng):
     # Break up identical rings of reflected light without painting highlights.
     depth = .40 + .061 * cheek + .036 * bloom * taper
     height = .55 + (.023 * bloom + .004 * pores) * taper - depth * pit + .172 * dome + .025 * rim
-    rough = .274 + (.023 * bloom + .013 * pores + .018 * blush) * taper + .007 * rim + .023 * pit
+    # Vary wax coverage over groups of cells. Limit the smoothest patches
+    # so a bright emitter doesn't form a sharp white stripe around each pit.
+    wax = (.034 * bloom + .017 * pores + .029 * blush) * taper
+    rough = np.clip(.405 + wax, .34, .49) + .007 * rim + .018 * pit
     if name in ("greenfruit", "whitefruit"):
-        rough += 0.095
-    achene_rough = .332 + .011 * pores + .014 * bloom + .035 * specks
+        rough += .085
+    achene_rough = .46 + .011 * pores + .014 * bloom + .035 * specks
     rough += (achene_rough - rough) * seed
     light = .37 + .021 * bloom * taper + .07 * shoulder + .077 * cells
     return colour, height, rough, light * (1 - 0.84 * seed)

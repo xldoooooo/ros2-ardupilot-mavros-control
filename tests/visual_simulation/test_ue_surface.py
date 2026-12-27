@@ -60,6 +60,27 @@ def test_fruit_colour_front_wraps_and_ripens_unevenly():
             assert bands[1].min() > bands[-2].max() + 100
 
 
+@pytest.mark.parametrize("name", FRUIT)
+def test_fruit_skin_colour_and_gloss(name):
+    x, y = np.meshgrid(UV, UV)
+    rng = np.random.default_rng(802 + tuple(crop_palette()).index(name))
+    colour, height, rough, light = _berry(name, x, y, rng)
+    skin = (y > .04) & (y < .96) & (height > .48) & (light > .29)
+    low, median, high = np.percentile(rough[skin], (5, 50, 95))
+    assert low > .33 and high - low > .07
+    if name in ("greenfruit", "whitefruit"):
+        assert .46 < median < .54
+        # Both stages are light green, with a lighter second stage.
+        green = np.median(colour[..., 1][skin])
+        assert (175 < green < 195) if name == "greenfruit" else (195 < green < 215)
+        for band in (y < .3, (y >= .3) & (y <= .7), y > .7):
+            red, green, blue = colour[skin & band].T
+            assert np.percentile(green - red, 5) > 22
+            assert np.median(green - blue) > 60
+    else:
+        assert .38 < median < .45
+
+
 def test_invalid_source_keeps_previous_atlas(tmp_path):
     prior = tmp_path / "hall-fine.png"
     prior.write_bytes(b"existing")
@@ -96,6 +117,11 @@ def test_close_atlas_matches_geometric_achenes(tmp_path):
             assert seed[:, 1].mean() > pit[:, 1].mean()
         else:
             assert seed[:, 1].mean() < pit[:, 1].mean()
+            # Both immature tiles stay green from the shoulder to the tip.
+            left = (index % 2) * tile_w
+            bands = colour[tile_h + rows, left:left + tile_w]
+            blue, green, red = np.median(bands, axis=1).T
+            assert np.all(green > red + 22) and np.all(green > blue + 60)
 
 
 def test_leaf_blades_transmit_more_light_than_midribs():

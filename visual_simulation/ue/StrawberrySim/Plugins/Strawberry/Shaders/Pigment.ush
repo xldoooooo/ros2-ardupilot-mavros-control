@@ -39,15 +39,15 @@ float ordinal = round(BerryTag.g * (255. / 32.));
         skin.gb *= 1 - .64 * blush * age * smoothstep(.04,.54,v);
         skin *= 1 + warmth * float3(.18,.52,-.20) - .085 * age;
         skin = lerp(skin, pigment.r * float3(1.13,.89,.61), pale * (.49 + .34 * blush));
-        // Late patches still have an ivory shoulder and a small rosy tip.
-        float late = saturate(-Season * 1.25) * (1 - .52 * age * smoothstep(.6,1.,v));
+        // A late truss can keep an ivory shoulder, never an ivory nose.
+        float late = saturate(-Season * 1.25) * (1 - smoothstep(.36,.85,v + .18 * age));
         skin = lerp(skin, pigment.r * float3(1.04,.87,.55), late);
-        skin = lerp(skin, pigment.r * float3(.76,.95,.41), saturate(-1 - Season));
+        skin = lerp(skin, pigment.r * float3(.54,.90,.26), saturate(-1 - Season));
     }
     else if (tile == 24)
     {
-        float pink = smoothstep(.25, .91, age) * smoothstep(.0, .48, v + .48 * age - .94);
-        skin *= float3(1 + .09 * warmth, 1 - .62 * pink, 1 - .43 * pink);
+        // The full-sized unripe tile retains chlorophyll down to the nose.
+        skin *= 1 + (age - .5) * float3(.18,.10,.24) + warmth * float3(.09,.03,-.07);
         skin *= 1 + saturate(-Season) * float3(-.39,-.13,-.31);
     }
     else if (tile == 54)
@@ -56,7 +56,7 @@ float ordinal = round(BerryTag.g * (255. / 32.));
         skin *= 1 + (age - .5) * float3(.34,.11,.48) + warmth * float3(.09,.03,-.07);
     }
     // Outside the natural shelf range the ripeness control can advance
-    // even white and green clusters. Keep the shoulder a little paler.
+    // both green stages. Keep the shoulder a little paler.
     if (tile == 24 || tile == 54)
     {
         float red = saturate(Season - 1) * smoothstep(-.17, .24, v);
