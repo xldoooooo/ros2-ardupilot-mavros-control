@@ -11,6 +11,7 @@ class AFarmMode;
 class AActor;
 class UInstancedStaticMeshComponent;
 class UMaterialInterface;
+class UStaticMesh;
 
 class FFarmSite
 {
@@ -50,7 +51,7 @@ private:
             FVector2f Tone;
             int32 Circuit = INDEX_NONE;
             int32 Level = INDEX_NONE, Slot = INDEX_NONE, Batch = INDEX_NONE;
-            bool bDeformed = false;
+            bool bDeformed = false, bTraceMotion = false;
             uint8 MovingFrames = 0;
         };
         struct FBatch
@@ -58,22 +59,28 @@ private:
             TWeakObjectPtr<UInstancedStaticMeshComponent> Component;
             TArray<int32> Members, Arriving;
             int32 Model = INDEX_NONE;
+            bool bTraceMotion = false;
         };
         TArray<FPatch> Patches;
         bool bStrawberry = false;
         int32 JointCount = 0;
         TArray<FVector2f> JointLimits;
-        TArray<FBatch> Levels; // First four static; subsequent pages each reuse a model in 0..3.
+        TArray<FBatch> Levels; // Four model slots, then independent raster-only and RT motion pages.
+        void AddLevel(int32 Level, AActor& Owner, UStaticMesh* Mesh, UMaterialInterface* Skin,
+                      UMaterialInterface* Fruit, bool Rest, bool Recorded);
         int32 MotionBatch(int32 Level, int32 Capacity, bool RayTracing);
     };
+    struct FDeferredCrops;
+    TSharedPtr<FDeferredCrops> DeferredCrops;
+    FString CropAuditPath, CropAudit;
     struct FMotionPass;
     TSharedPtr<FMotionPass> TraceMotion;
     bool UpdateCrops(const FVector& Eye, TConstArrayView<FVector> Cameras, float Projection, bool Cut,
                      TConstArrayView<FVector4f> Motion, bool NewFrame);
     TArray<FCrop> Crops;
-    TArray<float> RasterJoints;
+    TArray<float> CropJoints;
     bool IsDeformed(float Base, int32 Count, TConstArrayView<FVector4f> Motion) const;
-    bool bRestBatches = false, bFullCasters = false, bFarDetail = false;
+    bool bRestBatches = false, bFullCasters = false, bFarDetail = false, bHardwareCrops = false;
     TArray<FVector,TInlineAllocator<5>> CropEyes;
     int32 ForcedCropLevel = 0, CropStep = INDEX_NONE;
     float CropProjection = 0;

@@ -278,12 +278,38 @@ def test_moulded_shell_responds_to_scan_only_in_hall(tmp_path):
         float4 shade(float Hall, float gloss) {{
             Params Parameters = (Params)0;
             float3 Albedo = .25, Relief = float3(.5,gloss,0), WorldCm = 0;
-            float2 Coord = float2(.3,.91);
+            float2 Coord = float2(.3,.91), Form = 0;
             float Wear = .18;
             {shader}
         }}
         float main() : SV_Target {{
             return all(shade(0,.58) == float4(.25,.25,.25,.58)) &&
                    shade(1,.35).a < shade(1,.43).a && abs(shade(1,.39).a - .37) < .0001;
+        }}
+    """)
+
+
+@pytest.mark.parametrize("tile,stage", [(52, 0), (53, 1), (54, 2), (24, 3)])
+def test_macro_skin_keeps_the_same_variant_and_fades_by_texel_size(tmp_path, tile, stage):
+    shader = (SHADERS / "BerryDetail.ush").read_text(encoding="utf-8")
+    check_shader(tmp_path, f"""
+        #define ddx(x) float2(size/4096.,0)
+        #define ddy(x) float2(0,size/4096.)
+        float3 mapBerry(float2 Coord, float Enabled, float size) {{
+            {shader}
+        }}
+        float main() : SV_Target {{
+            bool ok = true;
+            [unroll] for (int i = 0; i < 4; ++i) {{
+                float2 p = .5 * (float2(i%2,i/2) + float2(.23,.71));
+                float2 base = (float2({tile}%8,{tile}/8) + p) / 8.;
+                float2 nearUV = (float2({stage}%2,{stage}/2) + p) / 2.;
+                float3 h = mapBerry(base,1.,.1);
+                float m = mapBerry(base,1.,.8).z;
+                ok = ok && all(abs(h.xy - nearUV) < .00001) && h.z == 1.
+                    && m > 0. && m < 1. && mapBerry(base,1.,2.).z == 0.
+                    && mapBerry(base,0.,.1).z == 0.;
+            }}
+            return ok;
         }}
     """)

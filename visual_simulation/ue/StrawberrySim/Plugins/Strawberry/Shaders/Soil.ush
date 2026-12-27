@@ -1,0 +1,48 @@
+// The bed's UV1 identifies continuous soil. Its coarse colour, height and
+// roughness stay on the original island. Reuse the coir scan at two finer
+// physical scales, with one pair of samples for colour, gloss and normal.
+float4 soil = float4(Detail.rgb, 1.);
+float cell = dot(floor(Coord * 8), float2(1, 8));
+float3 dx = ddx(PointCm), dy = ddy(PointCm);
+[branch] if (Hall > 0 && cell == 57 && Bed.x > .5)
+{
+    // A broad subsurface gradient, broken up by the actual low-lying fibre.
+    float damp = smoothstep(.16, .89, Bed.y + .52 * (.48 - Detail.r));
+    soil.g -= .065 * damp;
+    soil.w -= .13 * damp;
+
+    // Fade by projected footprint as well as distance. No grain finer than
+    // the receiving pixel should survive on a foreshortened view down a row.
+    float area = max(dot(dx, dx), dot(dy, dy));
+    float nearMix = 1. - smoothstep(3600., 22500., dot(PointCm, PointCm));
+    nearMix *= 1. - smoothstep(.0009, .0121, area);
+    [branch] if (nearMix > 0.)
+    {
+        // Metric XY, with a little Z to separate stacked beds. The two
+        // differently oriented layers span ~62 mm and ~27 mm. Mirror inside
+        // tile 57, stopping short of the gutter. Explicit folded derivatives
+        // prevent the seam from biasing the mip or stretching across tiles.
+        float3 cm = WorldCm;
+        float3 u = float3(.148, .065, .031);
+        float3 v = float3(-.065, .148, -.082);
+        float3 s = float3(.174, .326, -.117);
+        float3 t = float3(-.326, .174, .092);
+        float4 p = float4(dot(cm, u), dot(cm, v), dot(cm, s), dot(cm, t));
+        float4 phase = frac(.5 * p) * 2. - 1.;
+        float4 uv = float4(1.05, 7.05, 1.05, 7.05) / 8. + (.90 / 8.) * abs(phase);
+        float4 slope = (.90 / 8.) * (step(0., phase) * 2. - 1.);
+        float4 gx = slope * float4(dot(dx, u), dot(dx, v), dot(dx, s), dot(dx, t));
+        float4 gy = slope * float4(dot(dy, u), dot(dy, v), dot(dy, s), dot(dy, t));
+        float2 fibre = Texture2DSampleGrad(Heights, HeightsSampler, uv.xy, gx.xy, gy.xy).rg;
+        float2 grit = Texture2DSampleGrad(Heights, HeightsSampler, uv.zw, gx.zw, gy.zw).rg;
+        // Zero-mean offsets from the scan. Keep the wet tips a little flatter
+        // and let the shortest strands disappear before the coarser fibres.
+        float2 mean = float2(.48, .598);
+        float2 a = (fibre - mean) * nearMix;
+        float2 b = (grit - mean) * nearMix * (1. - smoothstep(.0001, .0016, area));
+        soil.r += (.155 * a.x + .055 * b.x) * (1. - .18 * damp);
+        soil.g += .37 * a.y + .22 * b.y;
+        soil.w *= clamp(1. + 1.18 * a.x + .79 * b.x, .57, 1.52);
+    }
+}
+return soil;

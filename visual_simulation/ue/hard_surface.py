@@ -36,12 +36,14 @@ def _grid(m, n):
 class Mesh:
     """Collect untangled UV islands in the same 14-float layout as the GLB Rig."""
 
-    def __init__(self):
+    def __init__(self, *, formed=False):
         self.vertices = []
         self.indices = []
         self.count = 0
+        # Only rigid, full-hall fixtures may repurpose the deformation lever in UV2.
+        self.formed = formed
 
-    def add(self, xyz, normal, uv, tile, indices, *, kind=None, group=0, uv1=None):
+    def add(self, xyz, normal, uv, tile, indices, *, kind=None, group=0, uv1=None, form=None):
         """Append local points with [0, 1] tile UVs. UV1.x identifies a rigid emitter circuit."""
         xyz = np.asarray(xyz)
         vertices = np.zeros((xyz.size // 3, 14), dtype="f4")
@@ -52,6 +54,8 @@ class Mesh:
         vertices[:, 8] = group
         if uv1 is not None:
             vertices[:, 8:10] = np.broadcast_to(uv1, (*xyz.shape[:-1], 2)).reshape(-1, 2)
+        if self.formed and form is not None:
+            vertices[:, 10:12] = np.broadcast_to(form, (*xyz.shape[:-1], 2)).reshape(-1, 2)
         vertices[:, 13] = (tile in _METALS) if kind is None else kind
         self.vertices.append(vertices)
         self.indices.append(np.asarray(indices, "u4").ravel() + self.count)
@@ -61,12 +65,12 @@ class Mesh:
         """Extrude six hard, separately mapped faces."""
         self.add(center + _BOX * size, _BOX_N[:, None], _SQUARE, tile, _BOX_INDICES, kind=kind)
 
-    def quad(self, corners, tile, *, kind=None, group=0, uv=_SQUARE):
+    def quad(self, corners, tile, *, kind=None, group=0, uv=_SQUARE, form=None):
         """Append one or several quads, counter-clockwise from the lower left."""
         p = np.asarray(corners).reshape(-1, 4, 3)
         n = _unit(np.cross(p[:, 1] - p[:, 0], p[:, 3] - p[:, 0]))
         indices = _QUAD + np.arange(len(p), dtype="u4")[:, None] * 4
-        self.add(p, n[:, None], uv, tile, indices, kind=kind, group=group)
+        self.add(p, n[:, None], uv, tile, indices, kind=kind, group=group, form=form)
 
     def tube(self, points, radius, tile, n=8, *, caps=True, kind=None):
         """Sweep one continuous round jacket with arc-length UVs and optional closed ends."""

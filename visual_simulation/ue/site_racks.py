@@ -27,12 +27,12 @@ BANKS = (("", HALF, _LED_Y), ("-55", .275, (.016, .136, .256)),
 
 
 def _face(name):
-    return _Assembly(Part(name, 0, np.zeros(3), 0, 0), 0., 0.)
+    return _Assembly(Part(name, 0, np.zeros(3), 0, 0), 0., 0., formed=True)
 
 
 def _shelf(top=False):
     """One shared cross section, with a continuous sole plate below both gutters."""
-    m = Mesh()
+    m = Mesh(formed=True)
     if top:
         m.box((0, 0, -.040), (2., DEPTH, .010), "duct")
     else:
@@ -65,7 +65,7 @@ def _foot(m):
 
 def _column(h, lod, foot=False):
     """A 50 mm punch pitch with the lip of each stamp clear of the telescoping joint."""
-    m = Mesh()
+    m = Mesh(formed=True)
     if lod == 0:
         _post_flanks(m, 0., h)
         m.box((0, .0426, h / 2), (.038, .002, h), "wire")
@@ -123,7 +123,7 @@ def _trough(variant, lod, mix=0):
             _pot(m, x - .25, x + .25, .341, roots, rng, soil_seed=seed)
         else:
             m.box((x, .223, -.0535), (.476, .234, .087), "shell")
-            soil.surface(m, np.array([x - .2355, .108]), np.array([x + .2355, .338]), seed, lod=lod)
+            soil.surface(m, np.array([x - .2355, .108]), np.array([x + .2355, .338]), seed, lod=lod, fed=True)
             for y in (.105, .342):
                 m.box((x, y, -.006), (.482, .009, .008), "shell")
         if x in forms:
@@ -211,14 +211,14 @@ def _lamps(depth, lanes):
 
 def _fan():
     """West-facing circulation blower. All axial profiles are (x, radius) in mm."""
-    m = Mesh()
+    m = Mesh(formed=True)
     axis = np.array([0., 0., .184])
     sides = 56
     angle = np.linspace(0, 2 * np.pi, sides + 1)
     radial = np.column_stack((np.zeros_like(angle), np.cos(angle), np.sin(angle)))
     along = np.array([1., 0., 0.])
 
-    def turn(profile, tile):
+    def turn(profile, tile, form):
         """Roll from the bore out to the shoulder, with arc-length UVs and smooth normals."""
         path = np.asarray(profile, dtype=float) * .001
         x, radius = path.T
@@ -229,7 +229,7 @@ def _fan():
         normal = rings * dx[:, None] - along * dr[:, None]
         length = np.r_[0., np.cumsum(np.linalg.norm(np.diff(path, axis=0), axis=1))]
         uv = np.stack(np.meshgrid(angle / (2 * np.pi), length / length[-1], indexing="ij"), axis=2)
-        m.add(xyz, normal, uv, tile, _grid(len(angle), len(path)))
+        m.add(xyz, normal, uv, tile, _grid(len(angle), len(path)), form=form)
 
     def span(section, low, high, tile):
         """Sweep one XZ quadrilateral in Y, allowing each edge to follow a round bore."""
@@ -239,7 +239,9 @@ def _fan():
 
     # The dark cavity is seen only through six pitched slats in the white intake.
     turn([(-224, 56), (-265, 56), (-271, 58), (-274, 63), (-274, 84), (-272, 89),
-          (-267, 92), (-224, 92)], "board")
+          (-267, 92), (-224, 92)], "board",
+         [(0, .77), (0, .52), (.18, .09), (.69, 0), (.37, 0), (.63, 0),
+          (.18, 0), (0, .57)])
     m.tube([(-.224, 0, .184), (-.221, 0, .184)], .056, "inlet", sides)
     for z in axis[2] + np.arange(-5, 6, 2) * .009:
         blade = [(-.264, z - .0055), (-.244, z + .004), (-.244, z + .0055), (-.264, z - .004)]
@@ -249,7 +251,10 @@ def _fan():
     # Pressed drum halves, including the narrow raised seam around the joint.
     turn([(-224, 92), (-223, 107), (-217, 125), (-205, 140), (-191, 151),
           (-175, 156), (-159, 157), (-156, 160), (-149, 160), (-146, 157),
-          (-126, 154), (-110, 147), (-98, 134), (-90, 113), (-88, 89)], "icefan")
+          (-126, 154), (-110, 147), (-98, 134), (-90, 113), (-88, 89)], "icefan",
+         [(0, .76), (0, .08), (.03, 0), (.06, 0), (.11, 0),
+          (.05, 0), (0, .68), (.9, 0), (.86, 0), (0, .66),
+          (.04, 0), (.07, 0), (.03, 0), (0, .06), (0, .57)])
     m.tube([(-.088, 0, .184), (-.024, 0, .184)], .089, "duct", sides)
     m.tube([(-.024, 0, .184), (-.013, 0, .184)], .063, "fan", 24)
     for out in radial[[6, 22, 34, 50]]:

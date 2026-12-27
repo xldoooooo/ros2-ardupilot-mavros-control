@@ -152,8 +152,30 @@ def build(name, *, still=False):
             inputs["Heights"] = node("TextureObjectParameter", -1830, -680, parameter_name="Relief", texture=default)
             if name == "Plant":
                 inputs.update(Detail=relief, Exhibit=exhibit, Centered=scalar("Centered", 0, -310))
+            else:
+                macro = custom(-1920, (SHADERS / "BerryDetail.ush").read_text(),
+                               Coord=coord, Enabled=scalar("BerryDetail", 0, -1930))
+                colour = node("TextureObjectParameter", -1840, -2020, parameter_name="BerryColour", texture=default)
+                height = node("TextureObjectParameter", -1840, -2220, parameter_name="BerryHeight", texture=default)
+                inputs.update(MacroUV=macro, MacroHeight=height)
+
+                def skin_sample(y, base, high):
+                    return custom(y, """float2 u = 4. * ddx(Coord), v = 4. * ddy(Coord);
+                                  [branch] if (MacroUV.z > 0.) {
+                                      float3 detail = Texture2DSampleGrad(High, HighSampler, MacroUV.xy, u, v).rgb;
+                                      return lerp(Base, detail, MacroUV.z);
+                                  }
+                                  return Base;""", Coord=coord, MacroUV=macro, Base=base, High=high)
+
+                atlas = skin_sample(-2110, atlas, colour)
+                relief = skin_sample(-2310, relief, height)
         else:
-            inputs.update(Detail=relief, Hall=hall)
+            world = node("WorldPosition", -1580, -1320)
+            soil = custom(-2040, (SHADERS / "Soil.ush").read_text(), 4,
+                          Detail=relief, Coord=coord, Bed=uv(1, -1870), WorldCm=world, PointCm=point, Hall=hall,
+                          Heights=node("TextureObjectParameter", -1830, -680, parameter_name="Relief", texture=default))
+            detail = custom(-1840, "return Soil.rgb;", Soil=soil)
+            inputs.update(Detail=detail, Hall=hall)
         code = (f"#define FARM_SKIN {int(name == 'Berry')}\n#define FARM_PLANT {int(name == 'Plant')}\n"
                 f"#define FARM_BENDING {int(moving)}\n{normal}\n#undef FARM_BENDING\n#undef FARM_PLANT\n#undef FARM_SKIN\n")
         put(custom(-400, code, Kind=kind, Coord=coord, PointCm=point, RestCm=rest, **inputs), "NORMAL")
@@ -231,9 +253,14 @@ def build(name, *, still=False):
                     connect(offset, switch, pin)
                 put(switch, "WORLD_POSITION_OFFSET")
         else:
-            finish = custom(-1330, (SHADERS / "Finish.ush").read_text(), 4, Albedo=atlas,
-                            Relief=relief, Coord=coord, Hall=hall, Wear=scalar("Wear", 0, -1470),
-                            WorldCm=node("WorldPosition", -1580, -1320))
+            layout = {key: node("VectorParameter", -1820, -2450 - 210*i,
+                                parameter_name=key, default_value=ue.LinearColor(0, 0, 0, 0))
+                      for i, key in enumerate(("FloorRoom", "FloorRows", "FloorGrid"))}
+            finish_code = (SHADERS / "Floor.ush").read_text() + "\n" + (SHADERS / "Finish.ush").read_text()
+            finish = custom(-1330, finish_code, 4,
+                            Albedo=custom(-1610, "return Albedo * Soil.w;", Soil=soil, Albedo=atlas),
+                            Relief=detail, Coord=coord, Hall=hall, Wear=scalar("Wear", 0, -1470),
+                            WorldCm=world, Form=uv(2, 620), **layout)
             put(custom(-1060, "return Finish.rgb;", Finish=finish), "BASE_COLOR")
             put(custom(-850, "return Finish.a;", 1, Finish=finish), "ROUGHNESS")
             put(custom(-600, "return Kind.y == 1 ? .78 : .005;", 1, Kind=kind), "METALLIC")

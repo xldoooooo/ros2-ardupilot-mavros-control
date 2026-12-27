@@ -24,7 +24,20 @@ def _relief(local, extent, phase, slope, rng, lod):
     return np.clip(height, -.003, .00295)
 
 
-def surface(m, lo, hi, seed, *, rim=None, lod=0):
+def _moisture(xyz, centre, phase):
+    """Subsurface feed near the two front sockets. Retain moisture in low pockets."""
+    x, y, z = np.moveaxis(xyz, -1, 0)
+    # The feed enters each side of a pot roughly 70 mm from the centre.
+    # Blur the underground source over a few centimetres, with different
+    # absorption on the two halves. No sharp wet rings on the surface.
+    dx = x - centre[0]
+    spread = .070 + .014 * np.sin(phase[1] + 24 * dx)
+    ports = np.exp(-((np.abs(dx) - .072) / spread)**2 - ((y - .128) / .095)**2)
+    pockets = np.clip((-z - .0035) / .005, 0, 1)
+    return np.clip(.58 * ports + .42 * pockets, 0, 1)
+
+
+def surface(m, lo, hi, seed, *, rim=None, lod=0, fed=False):
     """Sample the same mounds and grain at each resolution. Close the ends against the tub."""
     # Keep terrain noise independent of the scatter stream for this pot.
     rng = np.random.default_rng(np.random.SeedSequence(seed).spawn(1)[0])
@@ -84,7 +97,13 @@ def surface(m, lo, hi, seed, *, rim=None, lod=0):
                           0, 3, 4, 0, 4, 2, 2, 4, 5, 9, 12, 10, 10, 12, 14, 10, 14, 11])
         keep, faces = np.unique(faces, return_inverse=True)
         xyz, normals, uv = (a.reshape(-1, a.shape[-1])[keep] for a in (xyz, normals, uv))
-    m.add(xyz, normals, uv[..., ::-1] if swap else uv, "earth", faces)
+    # The scan is also used for small clods, plugs and recessed fasteners.
+    # Only the display bed uses UV1 to mark the surface and store its dampness.
+    bed = None
+    if fed:
+        moisture = _moisture(xyz, (lo + hi) * .5, phase)
+        bed = np.stack((np.ones_like(moisture), moisture), axis=-1)
+    m.add(xyz, normals, uv[..., ::-1] if swap else uv, "earth", faces, uv1=bed)
     return xyz.reshape(-1, 3)[faces.reshape(-1, 3)]
 
 

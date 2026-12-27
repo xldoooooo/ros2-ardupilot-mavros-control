@@ -44,10 +44,28 @@ float sampleScale = cell == 62 ? .075 : scale;
 float sampleScale = .035;
 #endif
 {
-    float hx = Texture2DSampleGrad(Heights, HeightsSampler, Coord + .5 * du, du, dv).r
-             - Texture2DSampleGrad(Heights, HeightsSampler, Coord - .5 * du, du, dv).r;
-    float hy = Texture2DSampleGrad(Heights, HeightsSampler, Coord + .5 * dv, du, dv).r
-             - Texture2DSampleGrad(Heights, HeightsSampler, Coord - .5 * dv, du, dv).r;
+    float hx = 0., hy = 0.;
+#if FARM_SKIN
+    [branch] if (MacroUV.z < 1.)
+#endif
+    {
+        hx = Texture2DSampleGrad(Heights, HeightsSampler, Coord + .5 * du, du, dv).r
+           - Texture2DSampleGrad(Heights, HeightsSampler, Coord - .5 * du, du, dv).r;
+        hy = Texture2DSampleGrad(Heights, HeightsSampler, Coord + .5 * dv, du, dv).r
+           - Texture2DSampleGrad(Heights, HeightsSampler, Coord - .5 * dv, du, dv).r;
+    }
+#if FARM_SKIN
+    [branch] if (MacroUV.z > 0.)
+    {
+        float2 u = 4. * du, vStep = 4. * dv;
+        float mx = Texture2DSampleGrad(MacroHeight, MacroHeightSampler, MacroUV.xy + .5 * u, u, vStep).r
+                 - Texture2DSampleGrad(MacroHeight, MacroHeightSampler, MacroUV.xy - .5 * u, u, vStep).r;
+        float my = Texture2DSampleGrad(MacroHeight, MacroHeightSampler, MacroUV.xy + .5 * vStep, u, vStep).r
+                 - Texture2DSampleGrad(MacroHeight, MacroHeightSampler, MacroUV.xy - .5 * vStep, u, vStep).r;
+        hx = lerp(hx, mx, MacroUV.z);
+        hy = lerp(hy, my, MacroUV.z);
+    }
+#endif
     grad = sign(det) * sampleScale * (hx * a + hy * b);
 }
 #endif
