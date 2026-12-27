@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 
 from ..inspection_media.originals import add_source_options, source_proof
 from ..recording import write_json
-from ..review_inputs import shared_record
+from ..review_inputs import record_path, shared_record
 from . import generate
 
 
@@ -52,7 +52,7 @@ def main():
         if args.original_report or args.with_replay or args.verify_media:
             if len(args.records) != 1 or (args.records[0] / "batch.json").exists():
                 parser.error("异地验卷与联合导出只接受单个航次")
-            print(_combined(args.records[0].expanduser().absolute(), args))
+            print(_combined(record_path(args.records[0]).absolute(), args))
         else:
             print(generate(args.records, args.output, verify_images=args.verify_images, originals=args.original_volumes))
     except (OSError, ValueError, KeyError, RuntimeError) as exc:

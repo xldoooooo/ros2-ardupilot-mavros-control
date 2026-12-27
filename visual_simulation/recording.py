@@ -34,8 +34,11 @@ FLIGHT_FIELDS = ("run_id", "plan_hash", "binding_hash", "mesh_version", "hall_ha
 
 
 def sha256(path):
-    if cached := review_inputs.shared_digest(path):
-        return cached
+    return review_inputs.shared_digest(path) or file_digest(path)
+
+
+def file_digest(path):
+    """Hash newly generated files without registering them as immutable source inputs."""
     with open(path, "rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 

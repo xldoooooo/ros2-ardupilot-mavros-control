@@ -6,6 +6,7 @@ independent acceptance runs never inherit a persistent cache or a saved verdict.
 
 import hashlib
 import json
+import os
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
@@ -32,6 +33,17 @@ def _stamp(path):
     if not info.st_ino or path.resolve() != path or not path.is_file():
         raise ValueError(f"共享核验只读本地普通文件 {path}")
     return info.st_dev, info.st_ino, info.st_size, info.st_ctime_ns, info.st_mtime_ns
+
+
+def record_path(path):
+    """Allow relative CLI paths without accepting a parent traversal through an alias."""
+    path = Path(path).expanduser()
+    if ".." in path.parts:
+        normalized = Path(os.path.abspath(path))
+        if normalized != path.resolve():
+            raise ValueError(f"记录路径不能穿过链接 {path}")
+        return normalized
+    return path
 
 
 def current(root):
@@ -98,6 +110,11 @@ class _Inputs:
         stamp = _stamp(path)
         if self.files.setdefault(path, stamp) != stamp:
             raise ValueError(f"核验期间文件已改变 {path.name}")
+
+    def validate(self):
+        """Recheck all inputs at the publication boundary."""
+        for path in self.files:
+            self.guard(path)
 
     def checked(self, path):
         self.guard(path)
@@ -188,7 +205,7 @@ def rows(path):
 @contextmanager
 def shared_record(record):
     """Share exact inputs for a batch and reject changes before releasing its results."""
-    root = Path(record).absolute()
+    root = record_path(record).absolute()
     data = _Inputs(root)
     marker = root / "manifest.json"
     data.guard(marker)
@@ -200,7 +217,6 @@ def shared_record(record):
     token = _CURRENT.set(data)
     try:
         yield data
-        for path in data.files:
-            data.guard(path)
+        data.validate()
     finally:
         _CURRENT.reset(token)

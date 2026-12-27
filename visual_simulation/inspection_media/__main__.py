@@ -14,7 +14,7 @@ from ground_station_core.upstream.mapping import parse_command
 
 from ..recording import sha256
 from ..replay import recording_inputs
-from ..review_inputs import current, review_streams, shared_record
+from ..review_inputs import current, record_path, review_streams, shared_record
 from .gimbal import FPS, HEIGHT, WIDTH
 from .originals import add_source_options, source_proof
 from .rounds import REJECTED, aggregate
@@ -374,6 +374,7 @@ def main():
         parser.error("每份异地报告只能覆盖一个航次")
     results = []
     for path in args.records:
+        path = record_path(path)
         with shared_record(path) if args.original_report else nullcontext():
             originals = source_proof(path, args)
             results.append(verify(path, args.expected, require_search=args.require_search, originals=originals))

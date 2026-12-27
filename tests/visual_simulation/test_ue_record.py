@@ -138,9 +138,27 @@ def test_shared_review_reuses_timeline_without_changing_any_replay_bytes(tmp_pat
     with shared_record(flight) as data:
         rows = indexed(flight / "exposures.jsonl")
         data.recording()
-        actual = record.export(flight, tmp_path / "combined", max_bin_bytes=40)
+        actual = record.export(flight, flight / "combined", max_bin_bytes=40)
         assert actual == baseline
         assert rows is indexed(flight / "exposures.jsonl")
+
+
+def test_edited_source_cannot_publish_a_completed_replay(tmp_path, flight, monkeypatch):
+    from visual_simulation.review_inputs import shared_record
+
+    manifest = flight / "manifest.json"
+    write_json(manifest, dict(json.loads(manifest.read_text()), schema=1, started_ns=1, finished_ns=2))
+    output = tmp_path / "replay"
+
+    def change_input(path, value):
+        write_json(path, value)
+        with (flight / "exposures.jsonl").open("ab") as ledger:
+            ledger.write(b" ")
+
+    monkeypatch.setattr(record, "write_json", change_input)
+    with pytest.raises(ValueError, match="已改变"), shared_record(flight):
+        record.export(flight, output)
+    assert not output.exists()
 
 
 def test_sparse_replay_is_independent_of_delivery_order_and_volume(tmp_path, flight):

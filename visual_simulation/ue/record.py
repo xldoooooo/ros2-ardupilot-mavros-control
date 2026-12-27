@@ -27,9 +27,9 @@ from ..inspection_media.originals import (
     verify_original,
 )
 from ..layout import layout_digests
-from ..recording import FLIGHT_FIELDS, sha256, write_json
+from ..recording import FLIGHT_FIELDS, file_digest, sha256, write_json
 from ..replay import exposure_time_matches, recorded_metrics, recording_inputs
-from ..review_inputs import indexed, review_streams, shared_record
+from ..review_inputs import current, indexed, record_path, review_streams, shared_record
 from .bridge import (
     MAX_HEADER,
     MAX_ORGANS,
@@ -488,7 +488,7 @@ def export(record, output, *, max_bin_bytes=DEFAULT_BIN, originals=None):
             if stats["ok"] + stats["dropped"] != measured["expected"] or stats["ok"] != measured["delivered"]:
                 raise ValueError(f"原始曝光记录不完整 {name}")
             stats["unsubscribed"] = measured["unsubscribed"]
-        files = {p.name: sha256(p) for p in sorted(directory.iterdir())}
+        files = {p.name: file_digest(p) for p in sorted(directory.iterdir())}
         code = {k: manifest["code"].get(k) for k in ("git", "python_sha256", "graphics_sha256")}
         transitions = _transitions(record, manifest, identity["warnings"])
         report.update(identity)
@@ -496,6 +496,8 @@ def export(record, output, *, max_bin_bytes=DEFAULT_BIN, originals=None):
                       origin_source_ns=origin, recording_code=code, layout_digests=layout_digests(layout),
                       hall_sha256=digest, transitions=transitions, sha256=files)
         write_json(directory / "summary.json", report)
+        if data := current(record):
+            data.validate()
         directory.rename(output)
     return report
 
@@ -508,6 +510,7 @@ def main():
     add_source_options(parser)
     args = parser.parse_args()
     try:
+        args.record = record_path(args.record)
         with shared_record(args.record) if args.original_report else nullcontext():
             originals = source_proof(args.record, args)
             report = export(args.record, args.output, max_bin_bytes=args.max_bin_bytes, originals=originals)

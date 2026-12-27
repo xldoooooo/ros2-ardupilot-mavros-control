@@ -11,6 +11,7 @@ from visual_simulation.recording import sha256
 from visual_simulation.review_inputs import (
     current,
     indexed,
+    record_path,
     review_streams,
     shared_record,
 )
@@ -19,6 +20,17 @@ from visual_simulation.review_inputs import (
 def _marker(root, **changes):
     fields = {"mode": "sitl", "status": "complete", "schema": 1, "started_ns": 1, "finished_ns": 2}
     (root / "manifest.json").write_text(json.dumps(fields | changes))
+
+
+def test_parent_in_a_cli_path_can_only_refer_to_the_actual_record_root(tmp_path):
+    child = tmp_path / "outputs"
+    child.mkdir()
+    assert record_path(child / "..") == tmp_path
+    if os.name == "posix":
+        link = tmp_path / "alias"
+        link.symlink_to(tmp_path)
+        with pytest.raises(ValueError, match="链接"):
+            record_path(link / "..")
 
 
 def test_shared_timeline_keeps_record_order_for_joins_and_sorted_metrics(tmp_path, monkeypatch):
