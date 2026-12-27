@@ -223,7 +223,8 @@ class AsyncLines:
     def stats(self):
         with self._changed:
             return {
-                "capacity_bytes": self.capacity, "peak_bytes": self._peak_bytes, "peak_rows": self._peak_rows,
+                "capacity_bytes": self.capacity, "pending_bytes": self._pending_bytes,
+                "peak_bytes": self._peak_bytes, "peak_rows": self._peak_rows,
                 "accepted": self._accepted, "written": self._written, "rejected": self._rejected,
                 "writes": self._writes, "written_bytes": self._written_bytes, "max_write_ms": self._max_write_ns / 1e6,
                 "error": self.error,
@@ -390,6 +391,16 @@ class Recorder:
     @property
     def timeline_error(self):
         return self._stream.error if self._async else None
+
+    def timeline_status(self, previous=None):
+        """Sample the existing queue, including any batch still inside write()."""
+        if not self._async:
+            return {}
+        stats = self._stream.stats()
+        sample = {key: stats[key] for key in ("pending_bytes", "capacity_bytes", "written")}
+        if previous and previous["pending_bytes"] and previous["written"] == sample["written"]:
+            sample["stalled"] = True
+        return sample
 
     def end_live(self):
         """After all real-time producers stop, allow bulk log imports to wait for space."""

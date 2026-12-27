@@ -157,7 +157,8 @@ class Session:
                     manifest, code = worker_result(self.path, code)
                     result = manifest or {}
                     self.terminal = result.get("status", "")
-                    self.capture = capture_line(result.get("rig_capture"), final=True)
+                    self.capture = capture_line(result.get("rig_capture"), final=True,
+                                                timeline=result.get("timeline_writer"))
                     if result.get("station_id", self.id) != self.id:
                         self.error = "仿真工作进程终态记录与本轮会话不符"
                     elif not self.stopping or self.terminal not in ("complete", "cancelled") or (

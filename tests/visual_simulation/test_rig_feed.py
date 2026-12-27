@@ -297,6 +297,7 @@ def test_live_missing_count_updates_during_a_complete_outage(monkeypatch, tmp_pa
     rows = Recording(tmp_path).streams["capture_status"]
     assert not backend.calls and [row["source_s"] for row in rows] == [0, 1]
     assert rows[-1]["cameras"]["down"] == {"inflight": 0, "archive": 0, "missing": 31}
+    assert "时间线待写" in capture_line(rows[-1])
 
 
 def test_repeat_mode_hands_side_jpegs_to_media_without_saving_twice(monkeypatch, tmp_path):

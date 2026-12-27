@@ -27,14 +27,17 @@ def _single(spec, span):
         span = f"定姿 {seconds:g} 秒"
     png = spec["mode"] == "sample" and not video["effects"].get("jpeg_quality")
     bpp = 3 if png else _JPEG_BPP.get(video["backend"], _JPEG_BPP["egl"])
-    size = {"frames": max(1, math.ceil(fps * seconds)) * lens["width"] * lens["height"] * bpp}
+    image = lens["width"] * lens["height"] * bpp
+    size = {"frames": max(1, math.ceil(fps * seconds)) * image}
+    rates = {"frames": fps * image}
     if cfg["inspection"]:
-        size["."] = seconds * OUTPUTS["bitrate_bps"] / 8
+        rates["."] = OUTPUTS["bitrate_bps"] / 8
+        size["."] = seconds * rates["."]
     if png:
         span += "，PNG 按未压缩像素量"
     elif video["backend"] == "opencv":
         span += "，JPEG 参照 EGL"
-    return span, size
+    return span, size, rates
 
 
 def _payload(spec, manual):
@@ -51,22 +54,28 @@ def _payload(spec, manual):
         span = f"约 {seconds / 60:.1f} 分钟录像"
     else:
         seconds, photos = 60, 0
-    size = Counter({".": 0})
+    size, rates = Counter({".": 0}), Counter()
     for camera in select(cfg["camera_rig"], cfg["sensors"]).values():
         down = camera["role"] == "navigation"
         outputs = camera["outputs"]
         if not down and not any(outputs[key] for key in ("record", "snapshot", "preview", "ros", "stream")):
             continue
         jpeg = camera["width"] * camera["height"] * _JPEG_BPP[cfg["video"]["backend"]]
-        frames = seconds * camera["fps"]
+        folder = "frames" if down else "rig_frames"
+        fps = camera["fps"]
+        frames = seconds * fps
         if cfg["inspection"] and outputs["record"]:
-            size["."] += frames * jpeg if outputs["codec"] == "mjpeg" else seconds * outputs["bitrate_bps"] / 8
+            rate = fps * jpeg if outputs["codec"] == "mjpeg" else outputs["bitrate_bps"] / 8
+            rates["."] += rate
+            size["."] += seconds * rate
         if transient_jpeg(cfg["rig_retention"], camera):
             frames = photos if down or outputs["snapshot"] else 0
+        else:
+            rates[folder] += fps * jpeg
         if down and plan:
-            frames += _NAV_S * camera["fps"]
-        size["frames" if down else "rig_frames"] += frames * jpeg
-    return span, size
+            frames += _NAV_S * fps
+        size[folder] += frames * jpeg
+    return span, size, rates
 
 
 def _volume(path):
@@ -77,47 +86,68 @@ def _volume(path):
 
 
 def _space(size):
+    if size < 2**20:
+        return f"{size / 1024:.1f} KiB" if size >= 1024 else f"{size:g} B"
     return f"{size / 2**30:.2f} GiB" if size >= 2**30 else f"{size / 2**20:.2f} MiB"
 
 
 def storage_summary(spec, output=None, *, manual=False):
     """Group all destinations on each device so shared archive mounts count free space once."""
-    span, sizes = _payload(spec, manual)
+    span, sizes, rates = _payload(spec, manual)
     root = Path(output or spec.get("path") or ROOT / "visual_simulation/local/runs").expanduser()
     volumes = {}
     content = "原片与录像" if spec["experiment"]["inspection"] else "原片"
-    lines = [f"{content}估算 · {span} · 日志与分卷另计"]
+    lines = [f"{content}估算 · {span} · 按仿真时间计算，日志与分卷另计"]
     for folder, size in sizes.items():
         name = "记录" if folder == "." else folder
         try:
             device, free = _volume(root / folder)
         except OSError as exc:
-            lines.append(f"{name} 预计 {_space(size)}，可用空间未知 · {exc}")
+            lines.append(f"{name} 累计 {_space(size)}，持续写入 {_space(rates[folder])}/s，可用空间未知 · {exc}")
             continue
-        entry = volumes.setdefault(device, {"names": [], "size": 0, "free": free})
+        entry = volumes.setdefault(device, {"names": [], "size": 0, "rate": 0, "free": free})
         entry["names"].append(name)
         entry["size"] += size
+        entry["rate"] += rates[folder]
     for entry in volumes.values():
         need, free = entry["size"], entry["free"]
-        warning = " · 预计空间不足" if need > free else ""
-        lines.append(f"{'+'.join(entry['names'])} 约 {_space(need)}，可用 {_space(free)}{warning}")
+        warning = " · 全程留存预计空间不足" if need > free else ""
+        lines.append(f"{'+'.join(entry['names'])} 累计 {_space(need)}，持续写入 {_space(entry['rate'])}/s，"
+                     f"可用 {_space(free)}{warning}")
+    if len(volumes) > 1:
+        lines.append("独立原片盘按全程留存估算。分卷转存时，暂存峰值取决于转存进度。")
     return "\n".join(lines)
 
 
-def capture_line(row, *, final=False):
-    """Summarize one sampled row or the settled per-camera counters."""
-    cameras = (row or {}).get("cameras")
-    if not cameras:
-        return ""
-    keys = ("peak", "archive_peak", "missing") if final else ("inflight", "archive", "missing")
-    label = "在途峰值/待写峰值/缺失" if final else "在途/待写/累计缺失"
-    values = [f"{name} " + "/".join(str(data.get(k, "—")) for k in keys) for name, data in cameras.items()]
-    return f"{label}（帧） " + " · ".join(values)
+def capture_line(row, *, final=False, timeline=None):
+    """Keep camera losses in frames distinct from missing audit rows."""
+    row = row or {}
+    parts = []
+    if cameras := row.get("cameras"):
+        keys = ("peak", "archive_peak", "missing") if final else ("inflight", "archive", "missing")
+        label = "在途峰值/待写峰值/缺失" if final else "在途/待写/累计缺失"
+        values = [f"{name} " + "/".join(str(data.get(k, "—")) for k in keys) for name, data in cameras.items()]
+        parts.append(f"{label}（帧） " + " · ".join(values))
+    if final:
+        for name, writer in (("时间线", timeline), ("曝光索引", row.get("exposure_writer"))):
+            if not writer:
+                continue
+            rejected = writer.get("rejected", 0)
+            unwritten = writer.get("accepted", 0) - writer.get("written", 0)
+            error = writer.get("error")
+            if rejected or unwritten or error:
+                parts.append(f"{name}拒写 {rejected} 行，已收未写 {unwritten} 行" + (f"（{error}）" if error else ""))
+    elif queue := row.get("timeline"):
+        warning = "，写入未推进" if queue.get("stalled") else ""
+        parts.append(f"时间线待写 {_space(queue['pending_bytes'])}/{_space(queue['capacity_bytes'])}{warning}")
+    return " · ".join(parts)
 
 
 def capture_summary(record):
     """Older records may have terminal statistics but no live samples."""
-    if settled := record.manifest.get("rig_capture"):
-        return capture_line(settled, final=True)
+    settled = record.manifest.get("rig_capture")
+    timeline = record.manifest.get("timeline_writer")
+    if settled or timeline:
+        return capture_line(settled, final=True, timeline=timeline)
     rows = record.streams.get("capture_status")
     return capture_line(rows[-1]) if rows else ""

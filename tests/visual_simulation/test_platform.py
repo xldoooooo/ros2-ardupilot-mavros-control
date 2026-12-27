@@ -20,8 +20,10 @@ from visual_simulation.sitl import isolation
 
 def test_preflight_matches_batch_without_opening_a_worker(tmp_path, monkeypatch, capsys):
     """No output or control lease is created by a dry run, even for a full 04 mission."""
-    from visual_simulation import preflight
+    from visual_simulation import capacity, preflight
 
+    # Concurrent recordings can change free space between the batch and single-run queries.
+    monkeypatch.setattr(capacity, "_volume", lambda _: (1, 2**40))
     monkeypatch.setattr(isolation, "spawn", lambda *a, **k: pytest.fail("preflight tried to obtain control"))
     monkeypatch.setattr(isolation, "runtime_paths", lambda _: (tmp_path, {}, []))
     monkeypatch.setattr(cli, "resources", lambda spec: [])

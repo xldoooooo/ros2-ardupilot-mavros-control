@@ -523,7 +523,8 @@ class RigFeed:
             name: {"inflight": ch.inflight, "archive": ch.archive.qsize(), "missing": ch.dropped.total()}
             for name, ch in self.channels.items()
         }
-        self.latest_status = {"t": t, "source_s": source, "cameras": cameras}
+        timeline = self.rec.timeline_status((self.latest_status or {}).get("timeline"))
+        self.latest_status = {"t": t, "source_s": source, "cameras": cameras, "timeline": timeline}
         self.rec.append("capture_status", **self.latest_status)
 
     def _render(self, frame, pose, t, drive, group, gyro, blind):

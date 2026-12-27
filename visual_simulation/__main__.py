@@ -65,11 +65,14 @@ def run_experiment(mode, scene, camera, experiment, output, seed, *, flight=None
         rec.close("complete")
         code = 0
     else:
+        from .capacity import capture_line
         from .sitl.isolation import launch, worker_result
 
         state, code = worker_result(folder, launch(spec))
         if state is None:
             return code
+        if capture := capture_line(state.get("rig_capture"), final=True, timeline=state.get("timeline_writer")):
+            print(f"采集结算 · {capture}", flush=True)
         if state.get("error"):
             print(f"仿真收尾 · {state['error']}", file=sys.stderr, flush=True)
     recording = Recording(folder, metrics_only=True)

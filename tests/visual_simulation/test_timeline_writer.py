@@ -3,9 +3,11 @@
 import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 
 import pytest
 
+from visual_simulation.capacity import capture_line, capture_summary
 from visual_simulation.experiment import load_experiment
 from visual_simulation.recording import AsyncLines, Recorder, iter_streams
 from visual_simulation.scene import load_scene
@@ -38,14 +40,20 @@ def test_paused_disk_keeps_producers_independent_and_flush_preserves_fifo(tmp_pa
         try:
             rec.append("truth", 0.2, stamp_ns=stamp, pose=pose)
             assert entered.wait(2)
+            first = rec.timeline_status()
             pose.clear()
             worker.submit(rec.event, "landing", "准备降落", t=0.1).result(timeout=2)
             rec.append("truth", 0.3, stamp_ns=stamp + 1)
-            assert rec._stream.stats()["written"] == 0
+            blocked = rec.timeline_status(first)
+            assert blocked["written"] == 0 and blocked["pending_bytes"] > first["pending_bytes"] > 0
+            line = capture_line({"timeline": blocked})
+            assert "时间线待写" in line and "写入未推进" in line
             barrier = worker.submit(rec.flush)
         finally:
             release.set()
         barrier.result(timeout=2)
+    drained = rec.timeline_status(blocked)
+    assert not drained["pending_bytes"] and "写入未推进" not in capture_line({"timeline": drained})
     assert list(iter_streams(tmp_path, {"truth", "events"})) == [
         {"stream": "truth", "t": 0.2, "stamp_ns": stamp, "pose": [1, 2, 3]},
         {"stream": "events", "t": 0.1, "stage": "landing", "detail": "准备降落"},
@@ -78,6 +86,7 @@ def test_capacity_includes_inflight_utf8_and_drains_admitted_prefix(tmp_path, mo
     stats = writer.stats()
     assert stats["peak_bytes"] == stats["written_bytes"] == 6
     assert stats["rejected"] == 1 and stats["written"] == 2
+    assert "曝光索引拒写 1 行，已收未写 0 行" in capture_line({"exposure_writer": stats}, final=True)
 
 
 def test_bulk_line_history_after_shutdown_preserves_every_row(tmp_path, monkeypatch):
@@ -124,3 +133,7 @@ def test_disk_failure_does_not_interrupt_cleanup_or_publish_success(tmp_path, mo
     assert manifest["error"] == manifest["timeline_writer"]["error"] == rec.timeline_error
     assert manifest["timeline_writer"]["written"] == 0
     assert manifest["timeline_writer"]["rejected"] == 1
+    manifest["rig_capture"] = {"cameras": {"down": {"peak": 2, "archive_peak": 1, "missing": 0}}}
+    line = capture_summary(SimpleNamespace(manifest=manifest))
+    assert "down 2/1/0" in line and "时间线拒写 1 行，已收未写 1 行" in line
+    assert rec.timeline_error in line
