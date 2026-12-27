@@ -241,10 +241,26 @@ void FFarmExplore::CheckSpotlight()
     // four times: dark control, dark pulse, all-on control and all-on pulse.
     // Settle only the start of each pass. Use the normal L-key camera cut.
     const bool Pulse = FParse::Param(FCommandLine::Get(), TEXT("SpotPulse"));
+    const bool SidePass = FParse::Param(FCommandLine::Get(), TEXT("SpotPass"));
+    if (SidePass && Pulse) return Farm.Stop(false);
     constexpr int32 FramesPerPass = 60;
-    const int32 Count = Pulse ? 4 * FramesPerPass : int32(UE_ARRAY_COUNT(Shots));
-    auto ShotAt = [Pulse](int32 I) -> FShot
+    // Keep both approaches on the same fixed tray camera. Repeat each source
+    // pose twice for slow playback, without cutting the intervening history.
+    constexpr int32 Fly = 3, Length = 300 - 230 + 1, Slow = Fly + Length + 4;
+    const int32 Count = SidePass ? Slow + 2*Length + 1 :
+                        Pulse ? 4 * FramesPerPass : int32(UE_ARRAY_COUNT(Shots));
+    auto ShotAt = [Pulse, SidePass](int32 I) -> FShot
     {
+        if (SidePass)
+        {
+            static constexpr int32 Before[] = {0, 90, 150};
+            static constexpr int32 After[] = {360, 480, 660, 150};
+            if (I < Fly) return {TEXT("side-before"), Before[I], E::Side};
+            if (I < Fly + Length) return {TEXT("side-fly"), 230 + I - Fly, E::Side};
+            if (I < Slow) return {TEXT("side-after"), After[I - Fly - Length], E::Side};
+            if (I < Slow + 2*Length) return {TEXT("side-slow"), 230 + (I-Slow)/2, E::Side};
+            return {TEXT("side-seek"), 150, E::Side};
+        }
         if (!Pulse) return Shots[I];
         const int32 Pass = I / FramesPerPass, Offset = I % FramesPerPass;
         const bool BeamOn = (Pass % 2 == 1) && Offset >= 15 && Offset < 45;
@@ -266,7 +282,8 @@ void FFarmExplore::CheckSpotlight()
         return FinishCheck();
     }
     const FShot Shot = ShotAt(CheckStep);
-    const bool SettlePulse = !Pulse || CheckStep % FramesPerPass == 0;
+    const bool SettleView = SidePass ? (CheckStep <= Fly || (CheckStep >= Fly+Length && CheckStep <= Slow) ||
+                                        CheckStep == Count-1) : !Pulse || CheckStep % FramesPerPass == 0;
     const int32 Side = Spotlight.Parent == TEXT("gimbal") ? -1 : 1;
     const E Mode = Shot.Lighting;
     const bool On = Mode == E::On || Mode == E::Hold || Mode == E::NoShadow || Mode == E::Mixed;
@@ -293,7 +310,10 @@ void FFarmExplore::CheckSpotlight()
         MessageTime = 0;
         Camera = EFarmCamera::Free;
         Farm.View = TEXT("free");
-        if (SettlePulse) Farm.SetLens();
+        if (SettleView) Farm.SetLens();
+        if (SidePass)
+            for (int32 I = 0; I <= FFarmLighting::Roof; ++I)
+                if (Level(I) != float(I == (Side > 0 ? 2 : 8))) return Farm.Stop(false);
         if (Pulse)
             for (int32 I = 0; I <= FFarmLighting::Roof; ++I)
                 if (Level(I) != float(All)) return Farm.Stop(false);
@@ -311,7 +331,7 @@ void FFarmExplore::CheckSpotlight()
     if (bHoldVelocity && CheckWait) { Farm.SettleMotion(); bHoldVelocity = false; }
     Observe(0);
     if (Events) Record(TEXT("frame"));
-    if (++CheckWait < (SettlePulse ? 24 : 1)) return;
+    if (++CheckWait < (SettleView ? 24 : 1)) return;
 
     const auto* Beam = Spotlight.Light.Get();
     if (Farm.Step != Shot.Index || On != (Beam && Beam->IsVisible()) ||

@@ -125,6 +125,11 @@ void FFarmExplore::Open()
         else if (FParse::Param(Cmd, TEXT("ObserveCheck"))) CheckMode = TEXT("observe");
         else Tour = MakeShared<FFarmTour>();
     }
+    if (!ReadReferenceViews(Cmd))
+    {
+        UE_LOG(LogFarm, Error, TEXT("Invalid RefBatch. Use an offline ReferenceCheck, one camera CSV and a new output folder."));
+        return Farm.Stop(false);
+    }
     const FString FilmMode = FFarmFilm::Request(Cmd);
     if (!FilmMode.IsEmpty())
     {

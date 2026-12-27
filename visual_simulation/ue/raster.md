@@ -61,6 +61,34 @@
 
 投影图集由主视角、预览镜头和机体共用。每个窗口先为中央灯管估算覆盖，再按距离和可见范围分配侧管、槽沿与顶灯。图集接近高度上限时，在同一像素预算内渐退权重。顶灯的投影比灯管窄，需独立选择重叠窗口，CPU 裁剪同时保留两者的接收范围。远处逐渐改用冠层厚度估计透射，避免烘入叶片静止轮廓。局部探针近似屏幕外的环境，不能还原全部镜面细节。
 
+### 一次进场检查多组机位
+
+只在同构建、同地图、同一渲染路径、同灯档和同画质的离屏取景中使用 `-RefBatch`。先按[场地说明](full-site.md)准备数据。在仓库根目录用已备好的批次目录执行下例，第三个机位回到起点以检查残留状态。
+
+~~~powershell
+$runs = 'F:\UE\Benchmarks\Task10\MyBatch'
+$run = '.\visual_simulation\ue\StrawberrySim\Source\run.ps1'
+$name = 'ref-' + (Get-Date -Format 'yyyyMMdd-HHmmss-fff')
+$csv = "$runs\$name.csv"
+@(
+    'frame,x_cm,y_cm,z_cm,pitch,yaw,roll,hfov,focus_cm,f_stop'
+    '0,949.46,-341.09,144,-9.64,1.135,1.9,34.3591,255,9'
+    '150,936.61618,-341.45996,145.08822,-9.69563,1.20721,1.91288,42,230,5.6'
+    '0,949.46,-341.09,144,-9.64,1.135,1.9,34.3591,255,9'
+) | Set-Content -Encoding ascii -Path $csv
+& $run -Runs $runs -Name $name -Capture -Options @(
+    '-Explore','-ExploreDefaults','-ExploreCheck','-SiteCheck','-ReferenceCheck',
+    '-Site=fuyang','-Airframe=04','-SiteMaximum','-SiteFullLights','-ForceRes',
+    '-FarmRaster','-noraytracing','-ExploreTiming','-ExploreViewTrace',
+    '-ResX=2160','-ResY=3840','-SiteSettle=30',"-RefBatch=$csv","-UserDir=$runs\$name-user")
+~~~
+
+使用固定表头、十进制数字和 1 至 100 行绝对机位。源帧从 0 起算，未绑定回放的布局只能填 0。位置用 UE 厘米坐标，角度用度，水平视场在 [1, 180) 内，对焦距离 0 表示关闭景深，光圈范围为 f/1 至 f/32。不要同时传 `-SiteViews`、单机位 `-Ref…` 参数或其他检查模式。
+
+核对 `render.rc` 为 0、`explore-check.txt` 为 `passed`，按 `reference-batch.csv` 行序逐一检查 `site-00.png` 起的原图、`explore-events.csv` 的源帧与眼位、`explore-views.csv` 的投影和 `explore-cvars.csv` 的运行设置。每张都重设镜头、运动历史和植株细节选择，独立经过完整的稳定帧。两次切镜之间按八帧采样周期补齐间隔，补帧在新镜头开始前完成。进程、贴图驻留、照明缓存和引擎采样序列仍会共享，像素可能有微差。怀疑历史依赖时交换次序并用原单机位入口复核。
+
+性能测量、首遍与热跑、冷启动、缓存故障、实际输入与重启回退继续独立运行。此入口不生成 `benchmark.csv`，不能用于计算正式帧率。
+
 ### 诊断开关
 
 使用新输出目录，从同一场地、同一源时刻、同一机位和灯档起跑。保持曝光及画质不变，每次只改一项。正常交付和正式实显测量均不用以下开关。
@@ -69,6 +97,7 @@
 - `-NoFarmShadow` 关闭货架光照的动态投影，`-NoFarmLedge`、`-NoFarmCeilingShadow` 可分别隔离槽沿与顶灯方向。
 - `-FarmSSR` 强制使用屏幕空间反射。`-NoReflections` 关闭反射模式。`-NoFarmProbes` 在原先选用局部探针的档位禁用探针。
 - 在富阳标准回放的离屏 `-ExploreCheck -SiteCheck` 运行中加入 `-LightingJourney -RetryRendererCheck`、`-FarmRaster -noraytracing` 和独立的 `-UserDir`，可检查取消重建后查看说明、取消退出、重选原模式和恢复暂停视角。此项向已载入的场地注入待核验状态，跨进程重启另在桌面验证。
+- 在 04 六米样板离屏 `-Explore -ExploreDefaults -ExploreCheck -SiteCheck -Airframe=04 -DensityLegacy -SpotCheck -SpotParent=gimbal2 -SpotPass` 中，只开第三层单侧架灯。从固定槽板机位拍摄第 230 至 300 帧，每帧显示一次再以每帧显示两次复跑，另含停桨、起桨、远离与回跳。按 `spotlight.csv` 的 `side-*` 事件和文件序号核对 221 张图。另起一进程加 `-NoFarmShadow` 作为配对对照。`-SpotPass` 与 `-SpotPulse` 互斥。
 
 ### 生成独立包
 

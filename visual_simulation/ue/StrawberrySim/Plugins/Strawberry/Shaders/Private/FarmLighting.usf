@@ -22,7 +22,7 @@ float FarmEnd(float U)
     return U / (1.0 + U * U) + atan(U);
 }
 
-float FarmLightSpan(float X, float D, float4 Bank, float Loss)
+float FarmLightSpan(float X, float D, float4 Bank, float Loss, float Reach = 1.e10)
 {
     int First = int(Bank.x);
     int Last = First + int(Bank.y) - 1;
@@ -32,8 +32,8 @@ float FarmLightSpan(float X, float D, float4 Bank, float Loss)
     [loop] for (int K = max(I-1, First); K <= min(I+1, Last); ++K)
     {
         float4 B = FarmLayout[K];
-        float Start = (B.x - B.y - X) / D;
-        float End = (B.x + B.y - X) / D;
+        float Start = clamp(B.x - B.y - X, -Reach, Reach) / D;
+        float End = clamp(B.x + B.y - X, -Reach, Reach) / D;
         Total += .5 * (FarmEnd(End) - FarmEnd(Start)) * (1. - Loss * B.z);
     }
     return max(0., Total);
@@ -315,7 +315,7 @@ float3 FarmStripLight(FFarmReceiver R, int G, float4 Source, inout float4 SkyAcc
         Back = Power.rgb * E * R.Diffuse * (Facing * Cross / (PI * D)) * Rear;
     }
     if (Rear == 1) return Back;
-    float Edge = smoothstep(-5, 12, Reach);
+    float Edge = smoothstep(0., 12., Reach);
     float LipHeight = R.P.z - Limits.y;
     if (Height <= 0)
     {
@@ -333,6 +333,18 @@ float3 FarmStripLight(FFarmReceiver R, int G, float4 Source, inout float4 SkyAcc
     float Through = smoothstep(-3., 1., LipHeight + Gap * .43);
     float V = lerp(Through, 1., Edge);
     if (V <= 0 && (!Crop || LipHeight <= -6.)) return Back;
+    // At the open end a receiver below the shelf can only see the part
+    // of the lens whose ray clears the lip before entering the rack.
+    // Clip the finite line integral at this projected edge on either end.
+    float Visible = 1.e10;
+    if (Reach > 0. && LipHeight < -.01 && Through < 1.)
+    {
+        float4 FirstBay = FarmLayout[int(Bank.x)];
+        float Inset = abs(FirstBay.w);
+        float Limit = max(0., Reach - Inset) * Height / -LipHeight;
+        float Span = Reach + 2. * max(2. * FirstBay.y, Bank.z);
+        Visible = lerp(Limit, max(Limit, Span), Through / max(.001, V));
+    }
     float3 Sum = 0;
     float Unresolved;
     float2 Sky;
@@ -387,7 +399,7 @@ float3 FarmStripLight(FFarmReceiver R, int G, float4 Source, inout float4 SkyAcc
         float R2 = dot(D,D) + Bank.w * Bank.w * .25;
         float Distance = sqrt(dot(D.yz,D.yz) + Bank.w * Bank.w * .25);
         float Mask = Square(saturate(1. - Square(R2 / Square(Radius))));
-        float Span = FarmLightSpan(R.P.x, Distance, Bank, Power.a);
+        float Span = FarmLightSpan(R.P.x, Distance, Bank, Power.a, Visible);
         float E = 180. * Height * Mask * Span / Square(Distance);
         float3 Scatter = FarmBRDF(R, D * rsqrt(R2), .10);
         // The opal cover spreads part of the flux across a wider lobe.
@@ -451,10 +463,13 @@ float FarmRecess(FFarmReceiver R, float4 Lane, float3 RackReturn, float3 Ceiling
     float4 Face = FarmLayout[FarmLanes + Row*3 + 1];
     float Into = abs(R.P.y - Lane.x) - Lane.w;
     float End = min(R.P.x - Face.z, Face.w - R.P.x);
-    float Depth = min(End, Into);
+    // The recess ends at the back of this rack. Otherwise the six trough
+    // profiles also darken the hall wall across the service gap.
+    float Across = min(Into, FarmPower[Row*2 + 1].z - Into);
+    float Depth = min(End, Across);
     // The lens is shorter than the plate by 110 mm per 2 m bay
     // (industrial._lamp_bank). A cut bay scales both along X.
-    if (Into <= -2. || End <= -5.5) return 0;
+    if (Across <= -2. || End <= -5.5) return 0;
     float Drop = Face.y - R.P.z;
     int Adjacent = Row + (NearFirst ? 1 : -1);
     float4 Next = FarmLayout[FarmLanes + Adjacent*3];
@@ -480,7 +495,7 @@ float FarmRecess(FFarmReceiver R, float4 Lane, float3 RackReturn, float3 Ceiling
         float Clearance = max(0., Drop - 12.8);
         float4 Bank = FarmLayout[FarmLanes + Row*3 + 2];
         int Edge = int(Bank.x) + (R.P.x * 2. > Face.z + Face.w ? int(Bank.y) - 1 : 0);
-        float Plate = min(Into, End + FarmLayout[Edge].y * (5.5 / 94.5));
+        float Plate = min(Across, End + FarmLayout[Edge].y * (5.5 / 94.5));
         float Run = max(.1, Plate - .55);
         float Wedge = Clearance / length(float2(Run, Clearance));
         float Access = min(.8, .011 + 1.38 * Square(Wedge));
@@ -526,6 +541,36 @@ float FarmRecess(FFarmReceiver R, float4 Lane, float3 RackReturn, float3 Ceiling
         Mask = lerp(Mask, (1. - T) * smoothstep(0., 4., End), Ledge * smoothstep(.7, .95, Up));
     }
     return Mask;
+}
+
+// Visibility underneath the end plate and the optional west fan assembly.
+// The housing extends 27.8 cm along X and is 40.5 cm wide (site_racks._fan).
+// Project a wider penumbra as the receiver moves away from the assembly.
+float2 FarmEndShade(float3 P, float4 Lane)
+{
+    int First = int(Lane.y);
+    // Both banks are ordered bottom-up. They need not have equal tier counts.
+    int G = First;
+    float Side = FarmLayout[FarmLanes + First*3].w;
+    if ((P.y - Lane.x) * Side <= 0.)
+    {
+        int Last = First + int(Lane.z) - 2;
+        [loop] while (G < Last && FarmLayout[FarmLanes + G*3].w == Side) ++G;
+    }
+    float4 L = FarmLayout[FarmLanes + G*3];
+    float4 Face = FarmLayout[FarmLanes + G*3 + 1];
+    float Inset = FarmLayout[int(FarmLayout[FarmLanes + G*3 + 2].x)].w;
+    float Half = FarmPower[G*2 + 1].z * .5;
+    float Y = abs((P.y - Face.x) * L.w - Half);
+    float X = Face.z - abs(Inset) - P.x;
+    float Gap = max(X, P.x - (Face.w + abs(Inset)));
+    float Deck = (1. - smoothstep(-5., 30., Gap)) * (1. - smoothstep(Half - 8., Half + 12., Y));
+    float Fall = max(X - 27.8, 0.);
+    float Fan = smoothstep(-8., 8., X) * (1. - smoothstep(0., 126., Fall)) *
+                (1. - smoothstep(12. + .08*Fall, 30. + .33*Fall, Y));
+    float Casing = Fan * (1. - smoothstep(27.8, 34., X)) * smoothstep(Face.y - 12., Face.y, P.z);
+    return float2(max(.87 * Deck, Inset > 0. ? .81 * Fan : 0.) * (1. - smoothstep(Face.y - 12., Face.y, P.z)),
+                  Inset > 0. ? Casing : 0.);
 }
 
 float3 FarmAir(float3 Front, float3 Back, float Distance)
@@ -592,7 +637,8 @@ void FarmLightingPS(float4 Pixel : SV_Position, out float4 Out : SV_Target0)
         }
     }
     float4 Face = FarmLayout[FarmLanes + int(Primary.y) * 3 + 1];
-    float Ends = smoothstep(-60., 110., max(Face.z - R.P.x, R.P.x - Face.w));
+    float EndDistance = max(Face.z - R.P.x, R.P.x - Face.w);
+    float Ends = smoothstep(-60., 110., EndDistance);
     float Shelter = smoothstep(-22., 4., Nearest) * (1 - Ends);
     // Join the two planted faces along the centre of their shared rack.
     // Outside the ends, both aisles illuminate the open turning area.
@@ -622,7 +668,9 @@ void FarmLightingPS(float4 Pixel : SV_Position, out float4 Out : SV_Target0)
     float3 Diffuse = R.Diffuse + .08 * R.Transmission;
     float Facing = saturate(-R.N.z);
     float Floor = saturate(R.N.z) * (1 - smoothstep(0., 52., R.P.z));
-    float EndWall = Ends * abs(R.N.x);
+    // Uprights and fan grilles also face along X, but do not see the
+    // broad return of a wall beyond the turning apron.
+    float EndWall = smoothstep(56., 130., EndDistance) * abs(R.N.x);
     float3 Irradiance = Indirect * lerp(3.5 - .60 * Facing + Ends * 1.3 + EndWall * 2.8 + Floor * 5.5,
                                         1.12 + 1.65 * Facing, Shelter);
     float Deck = Facing * Shelter * smoothstep(.35, .90, Facing);
@@ -659,6 +707,23 @@ void FarmLightingPS(float4 Pixel : SV_Position, out float4 Out : SV_Target0)
     // The area image already accounts for the tube glint. Diffuse sky
     // subtends a small angle in the rack and must not wash out dark housings.
     float3 Ambient = Irradiance * (Diffuse * (1. / PI) + (.046 + R.Metal * .20) * R.F0) * FarmFactors.y;
+    // Beyond the last bank the wall and slab see the white top deck. The
+    // narrow plenum at their junction has no direct light. Sample its return
+    // on the open side of the cap, where the volume has room for a probe.
+    int Roof = int(Primary.y + Primary.z) - 1;
+    float2 Tops = FarmLayout[FarmLanes + Roof*3 + 1].xy;
+    float Top = R.P.y < Primary.x ? Tops.x : Tops.y;
+    if (R.P.z > Top && !R.Leaf && !R.Berry)
+    {
+        int First = int(Primary.y);
+        int G = (R.P.y-Primary.x)*FarmLayout[FarmLanes + First*3].w > 0. ? First : Roof-1;
+        float Depth = FarmPower[2*G+1].z;
+        float Rim = smoothstep(.38*Depth, .92*Depth, Nearest) * smoothstep(1., 12., R.P.z-Top);
+        float3 Tap = float3(R.P.x, Primary.x + sign(R.P.y-Primary.x)*(Primary.w + .34*Depth), Top-12.);
+        float4 Field = FarmIndirect.SampleLevel(FarmFilter, (Tap-FarmOrigin)*FarmInverse, 0);
+        float3 Return = Field.rgb + Field.a * FarmCeilingTint;
+        Ambient += Return * R.Diffuse * (Rim * (.32*abs(R.N.y) + .28*Facing) * FarmFactors.y / PI);
+    }
     // Diffuse field scattered by the frosted backing of the door pane.
     Ambient += R.Pane * Indirect * float3(.060, .090, .079) * FarmFactors.y;
     Ambient *= saturate(GBuffer.GBufferAO);
@@ -672,6 +737,36 @@ void FarmLightingPS(float4 Pixel : SV_Position, out float4 Out : SV_Target0)
         float3 Probe = FarmProbe(R, Primary, Floor, Ends);
         if (Blend > 0) Probe = lerp(Probe, FarmProbe(R, Other, Floor, Ends), Blend);
         Ambient += Probe;
+    }
+    if (EndDistance > -55.)
+    {
+        // The aisle floor gain assumes two continuous banks on either
+        // side. Outside the ends their solid angle falls off rapidly.
+        float Apron = smoothstep(-55., 47., EndDistance) * Floor;
+        float2 Shade = FarmEndShade(R.P, Primary);
+        if (Blend > 0.) Shade = lerp(Shade, FarmEndShade(R.P, Other), Blend);
+        float Blocked = Shade.x * smoothstep(-55., -22., EndDistance);
+        // The west face of a fan sees the turning area, not the bright bank behind it.
+        Ambient *= (1. - .79 * Apron) * (1. - .64 * Blocked) * (1. - .34 * Shade.y * saturate(-R.N.x));
+        Direct *= 1. - Blocked;
+    }
+    // The static diffuse field does not contain the moving chassis. Use the
+    // rigid-body height field to measure the local opening above the receiver.
+    // This follows the recorded pose and does not bake an aircraft silhouette.
+    float3 Relative = R.P - FarmShadowAircraft.xyz;
+    if (FarmShadowAircraft.w > 0 && all(abs(Relative) < 46.) && !R.Leaf && !R.Berry)
+    {
+        float2 At = FarmAircraftUV(Relative.xy, 0);
+        float Z = .5 - .01 * (Relative.z - 1.);
+        float2 U = float2(FarmShadowInfo.x * 4., 0);
+        float2 V = float2(0, FarmShadowInfo.y * 4.);
+        float Clear = FarmShadowAtlas.SampleCmpLevelZero(FarmShadowSampler, At, Z) * 2.;
+        Clear += FarmShadowAtlas.SampleCmpLevelZero(FarmShadowSampler, At - U, Z);
+        Clear += FarmShadowAtlas.SampleCmpLevelZero(FarmShadowSampler, At + U, Z);
+        Clear += FarmShadowAtlas.SampleCmpLevelZero(FarmShadowSampler, At - V, Z);
+        Clear += FarmShadowAtlas.SampleCmpLevelZero(FarmShadowSampler, At + V, Z);
+        float Near = 1. - smoothstep(25., 46., abs(Relative.z));
+        Ambient *= 1. - .72 * Near * (1. - Clear / 6.);
     }
     float Distance = length(View.TranslatedWorldCameraOrigin - Translated);
     float3 Air = FarmAir(R.P + R.V * Distance, R.P, Distance);

@@ -19,6 +19,7 @@ public:
     bool Import(AFarmMode& Owner);
     void Close();
     void Configure(int32 Lod);
+    void ResetCropHistory() { CropEyes.Reset(); CropStep = INDEX_NONE; }
     void Update(AFarmMode& Owner, const FVector& Eye, TConstArrayView<FVector> Cameras);
     TMap<FString,FTransform> Anchors() const;
     FFarmMap Map;

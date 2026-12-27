@@ -317,6 +317,55 @@ void FFarmExplore::CheckSamplePlayback()
     Farm.Timing.Mark(CheckStep++);
 }
 
+// Only the local offscreen screenshot check may reuse a world. All shots
+// specify absolute state. Never use the shared process for performance runs.
+bool FFarmExplore::ReadReferenceViews(const TCHAR* Cmd)
+{
+    FString Path;
+    if (!FParse::Value(Cmd, TEXT("RefBatch="), Path, false))
+        return !FParse::Param(Cmd, TEXT("RefBatch"));
+    if (CheckMode != TEXT("site") || !FParse::Param(Cmd, TEXT("ReferenceCheck")) ||
+        !FParse::Param(Cmd, TEXT("RenderOffscreen")) || Farm.Output.IsEmpty()) return false;
+    for (const TCHAR* Flag : {TEXT("WindCheck"), TEXT("DensityCheck"), TEXT("AisleKeyCheck"),
+        TEXT("Observe"), TEXT("ObserveCheck"), TEXT("SamplePlayback"), TEXT("ReplayLensCheck"),
+        TEXT("SpotCheck"), TEXT("DimmerCheck"), TEXT("LightingJourney"), TEXT("LightingCheck"),
+        TEXT("FarmTiming"), TEXT("FarmBenchmark"), TEXT("FarmInsights")})
+        if (FParse::Param(Cmd, Flag)) return false;
+    FString Conflict;
+    for (const TCHAR* Key : {TEXT("SiteViews="), TEXT("RefX="), TEXT("RefY="), TEXT("RefZ="),
+        TEXT("RefPitch="), TEXT("RefYaw="), TEXT("RefRoll="), TEXT("RefStep="), TEXT("RefFov="),
+        TEXT("RefFocus="), TEXT("RefFStop="), TEXT("FarmBenchmark="), TEXT("PreviewStress=")})
+        if (FParse::Value(Cmd, Key, Conflict)) return false;
+    TArray<FString> Prior, Lines;
+    IFileManager& Files = IFileManager::Get();
+    Files.FindFiles(Prior, *(Farm.Output / TEXT("site-*.png")), true, false);
+    const FString Copy = Farm.Output / TEXT("reference-batch.csv");
+    const int64 Bytes = Files.FileSize(*Path);
+    if (!Prior.IsEmpty() || Files.FileExists(*Copy) || Files.FileExists(*(Farm.Output / TEXT("explore-check.txt"))) ||
+        Bytes <= 0 || Bytes > 65536 || !FFileHelper::LoadFileToStringArray(Lines, *Path) ||
+        Lines.Num() < 2 || Lines.Num() > 101 ||
+        Lines[0] != TEXT("frame,x_cm,y_cm,z_cm,pitch,yaw,roll,hfov,focus_cm,f_stop")) return false;
+    for (int32 I = 1; I < Lines.Num(); ++I)
+    {
+        TArray<FString> Cells;
+        Lines[I].ParseIntoArray(Cells, TEXT(","), false);
+        double V[10];
+        if (Cells.Num() != UE_ARRAY_COUNT(V)) return false;
+        for (int32 J = 0; J < Cells.Num(); ++J)
+        {
+            const FString& Value = Cells[J];
+            if (Value.IsEmpty() || !Value.IsNumeric() || !FChar::IsDigit(Value[Value.Len()-1])) return false;
+            V[J] = FCString::Atod(*Value);
+            if (!FMath::IsFinite(V[J]) || FMath::Abs(V[J]) > 1.e7) return false;
+        }
+        if (V[0] < 0 || V[0] != int32(V[0]) || V[7] < 1 || V[7] >= 180 ||
+            V[8] < 0 || V[9] < 1 || V[9] > 32) return false;
+        ReferenceViews.Add(FReferenceView{FVector(V[1], V[2], V[3]), FRotator(V[4], V[5], V[6]),
+            float(V[7]), float(V[8]), float(V[9]), int32(V[0])});
+    }
+    return FFileHelper::SaveStringArrayToFile(Lines, *Copy, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM);
+}
+
 void FFarmExplore::CheckSite()
 {
     if (FParse::Param(FCommandLine::Get(),TEXT("SamplePlayback"))) return CheckSamplePlayback();
@@ -335,6 +384,22 @@ void FFarmExplore::CheckSite()
     const bool AisleKeys = FParse::Param(Cmd, TEXT("AisleKeyCheck"));
     // Measured closed-loop snapshots at peak bending and adjacent settled states.
     const bool Wind = FParse::Param(Cmd,TEXT("WindCheck"));
+    if (!ReferenceViews.IsEmpty())
+    {
+        Length = ReferenceViews.Num();
+        if (ReferenceGap > 0)
+        {
+            --ReferenceGap;
+            return;
+        }
+        if (!CheckStep && !CheckWait)
+            for (const auto& Shot : ReferenceViews)
+                if (Site->bRecorded ? !Farm.Replay.IsValidIndex(Shot.Frame) : Shot.Frame != 0)
+                    return Farm.Stop(false);
+        if (CheckStep && !CheckWait && IFileManager::Get().FileSize(
+                *(Farm.Output / FString::Printf(TEXT("site-%02d.png"), CheckStep-1))) <= 0)
+            return Farm.Stop(false);
+    }
     if (AisleKeys)
     {
         if (Wind || Reference) return Farm.Stop(false);
@@ -354,6 +419,7 @@ void FFarmExplore::CheckSite()
                *Site->Map.LayoutId, CheckStep, Site->bRecorded);
         return FinishCheck();
     }
+    const FReferenceView* Shot = ReferenceViews.IsEmpty() ? nullptr : &ReferenceViews[CheckStep];
     if (AisleKeys && !CheckWait)
     {
         // Exercise the same input handler and lens restoration as the live viewer.
@@ -386,7 +452,18 @@ void FFarmExplore::CheckSite()
         Camera = EFarmCamera::Free;
         Eye = FVector(100*(A.West+.42), -100*A.Y, 161);
         Look = FRotator(-4,0,0);
-        if (Reference)
+        if (Shot)
+        {
+            Eye = Shot->Eye;
+            Look = Shot->Look;
+            Farm.LastIndex = INDEX_NONE;
+            Farm.Stride = 1;
+            for (auto& Patch : Farm.WindPatches) Patch.ActiveThrough = INDEX_NONE;
+            // Even a cut of less than one metre must discard the previous
+            // camera's crop LOD hysteresis and moving-cluster selection.
+            Site->ResetCropHistory();
+        }
+        else if (Reference)
         {
             // Free camera fit to the aisle in the user-provided video. The XY
             // coordinates below are UE centimetres. The scientific rig is untouched.
@@ -438,6 +515,7 @@ void FFarmExplore::CheckSite()
         {
             Farm.Step = FMath::Clamp(FMath::RoundToInt((Farm.Replay.Num()-1)*double(CheckStep)/FMath::Max(1,Length-1)),
                                     0, Farm.Replay.Num()-1);
+            if (Shot) Farm.Step = Shot->Frame;
             if (Wind)
             {
                 static constexpr int32 FramesAt[] = {38746,39030,39433,37128,37259,37780,9958,10770,11066};
@@ -460,14 +538,24 @@ void FFarmExplore::CheckSite()
     {
         auto* Lens = Farm.Observer->GetCameraComponent();
         float Fov = 34.3591f, Focus = 255.f;
-        FParse::Value(Cmd,TEXT("RefFov="),Fov);
-        FParse::Value(Cmd,TEXT("RefFocus="),Focus);
+        float Aperture = 0;
+        if (Shot)
+        {
+            Fov = Shot->Fov;
+            Focus = Shot->Focus;
+            Aperture = Shot->Aperture;
+        }
+        else
+        {
+            FParse::Value(Cmd,TEXT("RefFov="),Fov);
+            FParse::Value(Cmd,TEXT("RefFocus="),Focus);
+            FParse::Value(Cmd,TEXT("RefFStop="),Aperture);
+        }
         Lens->bOverrideAspectRatioAxisConstraint = true;
         Lens->SetAspectRatioAxisConstraint(AspectRatio_MaintainXFOV);
         Lens->SetFieldOfView(Fov);
         Lens->PostProcessSettings.DepthOfFieldFocalDistance = Focus;
-        float Aperture = 0;
-        if (FParse::Value(Cmd,TEXT("RefFStop="),Aperture) && Aperture >= 1 && Aperture <= 32)
+        if (Aperture >= 1 && Aperture <= 32)
             Lens->PostProcessSettings.DepthOfFieldFstop = Aperture;
         if (!CheckWait)
             UE_LOG(LogFarm, Display, TEXT("Reference view=%d plants/m=%.3f vigor=%.3f lights=%.3f eye_cm=%s look=%s hfov=%.4f focus_cm=%.2f f_stop=%.2f"),
@@ -482,5 +570,8 @@ void FFarmExplore::CheckSite()
            CheckStep, int32(Camera), *Site->Aisle, Farm.Step, Where.X, -Where.Y, Where.Z);
     FScreenshotRequest::RequestScreenshot(Farm.Output / Name, false, false);
     ++CheckStep;
+    // Keep the eight-frame sampling phase across cuts. Any extra frames
+    // precede the next camera cut, outside its full settling interval.
+    if (Shot && CheckStep < Length) ReferenceGap = (8 - CheckWait % 8) % 8;
     CheckWait = 0;
 }

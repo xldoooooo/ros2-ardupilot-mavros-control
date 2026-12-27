@@ -146,7 +146,13 @@ void FFarmRaster::Install(TSharedRef<FFarmTransfer> Data, FLinearColor Rack, FLi
         }
     }
     for (const auto& S : Data->Strips)
-        for (const auto& B : S.Bays) List.Emplace(B.X, B.Width * .5f, B.Loss, 0.f);
+        for (const auto& B : S.Bays)
+        {
+            // Signed setback from the physical end plate to the lens.
+            // Positive marks a fan on the west end, zero the sample kit.
+            const float Inset = FMath::Max(0.f, .5f * (S.BayLength - B.Width));
+            List.Emplace(B.X, B.Width * .5f, B.Loss, S.bWestFan ? Inset : -Inset);
+        }
     UE_LOG(LogFarm, Display, TEXT("Raster deferred lanes=%d circuits=%d buffers=%d direct/bounce/contact/glints=%s"),
            State->Lanes, Data->Strips.Num(), List.Num(), *State->Factors.ToString());
 }
@@ -220,13 +226,25 @@ void FFarmRaster::Aircraft(const TMap<FString, TObjectPtr<UStaticMeshComponent>>
                 const bool Top = S.Side == 0.f;
                 const float DX = FMath::Clamp(P.X, S.MinX, S.MaxX) - P.X;
                 const float Into = (P.Y - S.Face) * S.Side;
-                const float Edge = FMath::SmoothStep(-5.f, 12.f, FMath::Max(S.MinX - P.X, P.X - S.MaxX));
+                const float Reach = FMath::Max(S.MinX - P.X, P.X - S.MaxX);
+                const float Edge = FMath::SmoothStep(0.f, 12.f, Reach);
                 const float Through = FMath::SmoothStep(-3.f, 1.f, P.Z - S.Lip + .43f * FMath::Max(0.f, -Into));
                 const float Rear = FMath::SmoothStep(.53f * S.Depth, .85f * S.Depth, Into);
                 const float V = Top ? 1.f - .85f * Shelter : FMath::Lerp(Through, 1.f, Edge) * (1.f - Rear);
                 if (V <= 0.f) continue;
                 const int32 Last = S.Bays.Num() - 1;
                 const float Pitch = Last ? (S.Bays.Last().X - S.Bays[0].X) / Last : 1.f;
+                // The translucent rotor pass uses the same end plate and
+                // projected line limit as FarmStripLight on opaque parts.
+                float Visible = 1.e10f;
+                if (!Top && Reach > 0.f && S.Lip - P.Z > .01f && Through < 1.f)
+                {
+                    const float Inset = FMath::Max(0.f, .5f * (S.BayLength - S.Bays[0].Width));
+                    const float Limit = FMath::Max(0.f, Reach - Inset) * H / (S.Lip - P.Z);
+                    const float Extent = Reach + 2.f * FMath::Max(S.Bays[0].Width, Pitch);
+                    const float Access = FMath::Max(.001f, FMath::Lerp(Through, 1.f, Edge));
+                    Visible = FMath::Lerp(Limit, FMath::Max(Limit, Extent), Through / Access);
+                }
                 const int32 K = FMath::Clamp(FMath::RoundToInt((P.X - S.Bays[0].X) / FMath::Max(1.f, Pitch)), 0, Last);
                 const int32 Slot = Top ? 2 : int32(S.Side > 0.f);
                 for (int32 J = Top ? 0 : -1; J <= (Top ? 0 : 1); ++J)
@@ -237,7 +255,11 @@ void FFarmRaster::Aircraft(const TMap<FString, TObjectPtr<UStaticMeshComponent>>
                     if (DX*DX + D2 >= Range*Range) continue;
                     const float Mask = FMath::Square(1.f - FMath::Square((DX*DX + D2) / (Range*Range)));
                     const float D = FMath::Sqrt(D2);
-                    auto End = [D](float X) { const float U = X / D; return U / (1.f + U*U) + FMath::Atan(U); };
+                    auto End = [D, Visible](float X)
+                    {
+                        const float U = FMath::Clamp(X, -Visible, Visible) / D;
+                        return U / (1.f + U*U) + FMath::Atan(U);
+                    };
                     float Span = 0.f;
                     for (int32 I = FMath::Max(0, K-1); I <= FMath::Min(Last, K+1); ++I)
                     {
