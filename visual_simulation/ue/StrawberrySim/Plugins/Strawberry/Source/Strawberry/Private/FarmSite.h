@@ -24,6 +24,7 @@ public:
     FFarmMap Map;
     FFarmWalk Walk;
     FFarmSiteLights Lights;
+    TSharedPtr<struct FFarmTransfer> LightingData;
     double Time = 0;
     bool bRecorded = false, bExternal = false;
     FString Aisle, Field, Path, DataRoot, Status;
@@ -34,6 +35,7 @@ private:
     bool Airframe(AFarmMode& Owner, UMaterialInterface* Skin);
     bool Build(AFarmMode& Owner, FString& Error);
     FFarmAmbient Ambient;
+    TSharedPtr<class FFarmRaster> Raster;
     TWeakObjectPtr<AActor> StaticRoot;
     // A ray tracing instance selects one mesh LOD for an entire ISM. Keep
     // each patch in exactly one single-LOD batch for every camera.
@@ -44,6 +46,7 @@ private:
             FTransform Placement;
             FVector Center;
             float Radius, Base;
+            int32 Circuit = INDEX_NONE;
             int32 Level = INDEX_NONE, Slot = INDEX_NONE, Batch = INDEX_NONE;
         };
         struct FBatch

@@ -1,6 +1,11 @@
 // Whole-site presentation only. Diffusers stay lit independently of the observer.
 // Shadowed area lights approximate a whole crossbar beyond the inspection zone.
 #include "FarmSiteLights.h"
+#include "FarmLightingJob.h"
+#include "FarmRaster.h"
+#include "Algo/BinarySearch.h"
+#include "Misc/ScopeExit.h"
+#include "Serialization/JsonSerializer.h"
 #include "FarmMap.h"
 #include "FarmMode.h"
 #include "FarmProfile.h"
@@ -116,6 +121,7 @@ struct FBank
 
 struct FCircuit
 {
+    int32 Index = INDEX_NONE;
     float Value = 0, Initial = 0, Luminance = 0;
     TArray<TWeakObjectPtr<UMaterialInstanceDynamic>> Faces;
     TArray<FBank> Banks;
@@ -290,6 +296,7 @@ UExponentialHeightFogComponent* AddHaze(AActor& Owner, float Density)
 // spectrum, shadow parameters or indirect response. Zero cd removes its proxy.
 struct FPool
 {
+    TSharedPtr<FFarmRaster> Raster;
     TWeakObjectPtr<AActor> Owner;
     TWeakObjectPtr<UExponentialHeightFogComponent> Fog;
     TArray<TWeakObjectPtr<URectLightComponent>> All, Idle[4];
@@ -352,11 +359,143 @@ struct FPool
         Circuit.Value = Value;
         for (auto& Face : Circuit.Faces)
             if (auto* Lens = Face.Get()) Lens->SetScalarParameterValue(TEXT("Drive"),Value * Circuit.Luminance);
+        if (Raster) return Raster->Set(Circuit.Index, Value);
         for (auto& Bank : Circuit.Banks)
             for (auto& Beam : Bank.Beams) Power(Bank, Beam, Value);
     }
 };
 } // namespace FarmSiteLight
+
+// This runs before removing the current room. Use the same placement plan and
+// tube conversion as the mesh assembly below. Do not touch UObjects here.
+bool FFarmLightingJob::Run(const FFarmMap& Map, const FString& Root)
+{
+    using namespace FarmSiteLight;
+    const double Started = FPlatformTime::Seconds();
+    ON_SCOPE_EXIT { Milliseconds = (FPlatformTime::Seconds() - Started) * 1000.; };
+    auto Cancelled = [&]{ return Cancel.Load() || IsEngineExitRequested(); };
+    Error = TEXT("无法读取照明模块，请检查场景文件");
+    FString Json;
+    TSharedPtr<FJsonObject> Library;
+    if (Cancelled() || !FFileHelper::LoadFileToString(Json, *(Root / TEXT("site/scene.json"))) ||
+        !FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Json), Library) || !Library ||
+        Library->GetStringField(TEXT("library")) != TEXT("site-art-v1")) return false;
+    TMap<FString, TSharedPtr<FJsonObject>> Modules;
+    const TArray<TSharedPtr<FJsonValue>>* Parts = nullptr;
+    if (!Library->TryGetArrayField(TEXT("parts"), Parts) || !Parts) return false;
+    for (const auto& Value : *Parts)
+    {
+        FString Name;
+        const auto Part = Value->AsObject();
+        if (!Part || !Part->TryGetStringField(TEXT("name"), Name) || Name.IsEmpty() ||
+            Modules.Contains(Name)) return false;
+        Modules.Add(Name, Part);
+    }
+    const bool FullKit = Modules.Contains(TEXT("fy-rail")) && Modules.Contains(TEXT("fy-rail-1")) &&
+                         Modules.Contains(TEXT("fy-rail-2")) && Modules.Contains(TEXT("fy-anchor"));
+    TArray<FFarmSiteInstance> Plan;
+    if (!MakeFarmSitePlan(Map, Plan, Error, Modules.Contains(TEXT("lamp-45")), FullKit, true, Cancelled)) return false;
+    Error = TEXT("灯路与场景结构不一致，请检查布局后重试");
+    auto Grid = MakeShared<FFarmTransfer>();
+    for (const auto& A : Map.Aisles)
+    {
+        const int32 S = Map.RackIndex(A.SouthRack), N = Map.RackIndex(A.NorthRack);
+        if (!Map.Racks.IsValidIndex(S) || !Map.Racks.IsValidIndex(N)) return false;
+        const int32 Count = Map.Racks[S].Levels + Map.Racks[N].Levels + 1;
+        Grid->Lanes.Add({float(-100 * A.Y), Grid->Strips.Num(), Count});
+        for (int32 R : {S, N})
+        {
+            const auto& Rack = Map.Racks[R];
+            for (int32 L = 0; L < Rack.Levels; ++L)
+            {
+                FFarmStrip& Row = Grid->Strips.AddDefaulted_GetRef();
+                Row.Side = R == S ? 1.f : -1.f;
+                Row.Lip = 100.f * (Rack.FirstLip + L * Rack.Pitch);
+                Row.Depth = 100.f * Rack.Depth;
+                Row.Face = -100.f * A.Y + Row.Side * 50.f * A.Width;
+            }
+        }
+        Grid->Strips.AddDefaulted();
+    }
+    FSettings Defaults;
+    Defaults.Throw = ThrowMetres.X;
+    Defaults.InnerThrow = ThrowMetres.Y;
+    for (const auto& I : Plan)
+    {
+        if (!Modules.Contains(I.Name)) return false;
+        const bool Top = I.Name == TEXT("ceiling");
+        if (!Top && !I.Name.StartsWith(TEXT("lamp"))) continue;
+        if (Cancelled() || !Grid->Lanes.IsValidIndex(I.Aisle)) return false;
+        const auto& A = Map.Aisles[I.Aisle];
+        const auto& L = Grid->Lanes[I.Aisle];
+        const int32 Index = Top ? L.Count-1 : I.Level + (I.bNorth ? Map.Racks[Map.RackIndex(A.SouthRack)].Levels : 0);
+        const auto Part = Modules.FindRef(I.Name);
+        FBank Bank;
+        float Unused;
+        if (!Part || Index < 0 || Index >= L.Count ||
+            !ReadBank(*Part, I.Placement, Top, Defaults, Bank, Unused)) return false;
+        for (const auto& B : Bank.Beams)
+        {
+            if (B.Type != EBeam::Tube && B.Type != EBeam::Ceiling) continue;
+            if (!Grid->Strips[L.First + Index].Add(B.Center + FVector(0,0,.2), B.Width, B.Height, 0)) return false;
+        }
+    }
+    for (auto& S : Grid->Strips)
+    {
+        if (S.Bays.IsEmpty()) return false;
+        S.Finish();
+    }
+    Plan.Empty();
+    return Compute(Grid, Root, &Map);
+}
+
+bool FFarmLightingJob::Compute(TSharedRef<FFarmTransfer> Grid, const FString& Root, const FFarmMap* Map)
+{
+    const TCHAR* Cmd = FCommandLine::Get();
+    FString StopAt;
+    if (FParse::Param(Cmd, TEXT("ExploreCheck")) && FParse::Param(Cmd, TEXT("SiteCheck")) &&
+        FParse::Param(Cmd, TEXT("LightingCheck"))) FParse::Value(Cmd, TEXT("LightingCheckCancel="), StopAt);
+    int32 Checks = 0;
+    auto Cancelled = [&]
+    {
+        if (StopAt == TEXT("hash") && ++Checks == 3) Cancel.Store(true);
+        return Cancel.Load() || IsEngineExitRequested();
+    };
+    Grid->ThrowCm = ThrowMetres * 100.f;
+    for (const float Radius : {Grid->ThrowCm.X, Grid->ThrowCm.Y})
+    {
+        // Both attenuation paths divide by the squared radius in centimetres.
+        const float Squared = Radius * Radius;
+        if (!(Radius > 0 && Squared >= FLT_MIN && FMath::IsFinite(Squared)))
+        {
+            Error = TEXT("灯光半径超出有效范围，请检查 Throw 和 InnerThrow");
+            return false;
+        }
+    }
+    Error.Reset();
+    Percentage.Store(10);
+    Stage.Store(EStage::Hash);
+    FFarmLightCache Cache;
+    const bool Opened = Map ? Cache.Open(*Map, Root, Grid->Version(), Cancelled, Error) :
+                              Cache.OpenSample(Root, Grid->Version(), Cancelled, Error);
+    if (!Opened) return false;
+    Percentage.Store(30);
+    Stage.Store(EStage::Transfer);
+    auto Updated = [&](float Fraction)
+    {
+        Percentage.Store(30 + FMath::RoundToInt(Fraction * 60));
+        // Exercise cancellation after at least one solve batch has merged.
+        if (StopAt == TEXT("transfer") && Fraction > .25f) Cancel.Store(true);
+        if (Fraction >= 1.f) Stage.Store(EStage::Publish);
+    };
+    const bool Solved = Grid->Solve(Cache, Root, Map, Cancelled, Updated, Error);
+    if (Cache.CheckCancelled) Cancel.Store(true);
+    if (!Solved || Cancelled()) return false;
+    Output = Grid;
+    Percentage.Store(100);
+    Stage.Store(EStage::Done);
+    return true;
+}
 
 struct FFarmSiteLights::FState
 {
@@ -511,12 +650,13 @@ bool FFarmSiteLights::Open(AActor& Owner, const FFarmMap& Map)
             for (int32 I = 0; I <= Lane.Top(); ++I)
             {
                 auto& Circuit = S->Circuits.AddDefaulted_GetRef();
+                Circuit.Index = S->Circuits.Num() - 1;
                 const int32 Original = I == Lane.Top() ? 12 :
                     I < Lane.South ? 6 + FMath::Min(I,5) : FMath::Min(I-Lane.South,5);
                 Circuit.Initial = Circuit.Value = Settings.Levels[Original];
             }
         }
-        S->Pool.Fog = FarmSiteLight::AddHaze(Owner,Settings.Haze);
+        if (!FarmRaster()) S->Pool.Fog = FarmSiteLight::AddHaze(Owner,Settings.Haze);
     }
     State = MoveTemp(S);
     return true;
@@ -530,6 +670,39 @@ void FFarmSiteLights::Add(const FFarmSiteInstance& Instance, UMaterialInstanceDy
         UE_LOG(LogFarm,Error,TEXT("Invalid site fixture or shared circuit material: %s aisle=%d north=%d level=%d bay=%d"),
                *Instance.Name,Instance.Aisle,Instance.bNorth,Instance.Level,Instance.Bay);
     }
+}
+
+int32 FFarmSiteLights::Index(const FFarmSiteInstance& Instance) const
+{
+    if (!State || !State->Aisles.IsValidIndex(Instance.Aisle)) return INDEX_NONE;
+    const auto& Lane = State->Aisles[Instance.Aisle];
+    return Lane.First + (Instance.bNorth ? Lane.South : 0) + Instance.Level;
+}
+
+bool FFarmSiteLights::Attach(TSharedRef<FFarmRaster> Renderer, TSharedRef<FFarmTransfer> Grid)
+{
+    if (!State || !Valid() || State->Circuits.Num() != Grid->Strips.Num()) return false;
+    // Refuse a stale precomputation even if the number of circuits is unchanged.
+    for (const auto& Circuit : State->Circuits)
+    {
+        const auto& Row = Grid->Strips[Circuit.Index];
+        if (Row.Bays.Num() != Circuit.Banks.Num()) return false;
+        for (const auto& Bank : Circuit.Banks)
+        {
+            const int32 I = Algo::LowerBoundBy(Row.Bays, Bank.Center.X - .01, &FFarmBallast::X);
+            if (FMath::Abs(Bank.Center.Y - Row.Y) > .01 || FMath::Abs(Bank.Center.Z - Row.Z) > .01 ||
+                !Row.Bays.IsValidIndex(I) || FMath::Abs(Bank.Center.X - Row.Bays[I].X) >= .01 ||
+                FMath::Abs(Bank.Width - Row.Bays[I].Width) >= .01) return false;
+        }
+    }
+    auto& P = State->Pool;
+    const auto& S = P.Settings;
+    if (Grid->ThrowCm != FVector2f(S.Throw, S.InnerThrow) * 100.f) return false;
+    P.Raster = Renderer;
+    Renderer->Install(Grid, S.Colour(false) * S.RackCd, S.Colour(true) * S.TopCd, S.Shoulder,
+                      S.Haze, S.Throw, S.InnerThrow, S.Opal);
+    for (auto& Circuit : State->Circuits) P.Drive(Circuit, Circuit.Value);
+    return true;
 }
 
 bool FFarmSiteLights::Valid() const
@@ -582,6 +755,7 @@ void FFarmSiteLights::Reset()
 void FFarmSiteLights::Close()
 {
     if (!State) return;
+    if (State->Pool.Raster) State->Pool.Raster->Close();
     for (auto& Weak : State->Pool.All) if (auto* Light = Weak.Get()) Light->DestroyComponent();
     if (auto* Fog = State->Pool.Fog.Get()) Fog->DestroyComponent();
     State.Reset();
@@ -621,12 +795,20 @@ bool FFarmSiteLights::FState::Verify(FFarmSiteLights& Site)
                 const float Actual = Face->K2_GetScalarParameterValue(TEXT("Drive"));
                 if (!FMath::IsNearlyEqual(Actual,C.Value*C.Luminance,.001f)) return false;
             }
+            if (Pool.Raster && Pool.Raster->Power(C.Index) != C.Value) return false;
             for (const auto& Bank : C.Banks)
             {
                 double Direct = 0;
                 for (const auto& Beam : Bank.Beams)
                 {
                     const auto* Light = Beam.Light.Get();
+                    if (Pool.Raster)
+                    {
+                        if (Light) return false;
+                        if (Beam.Type == FarmSiteLight::EBeam::Ceiling || Beam.Type == FarmSiteLight::EBeam::Tube)
+                            Direct += Pool.Raster->Power(C.Index) * Beam.Cd;
+                        continue;
+                    }
                     const float Cd = C.Value*Beam.Cd*Beam.Weight;
                     if ((Cd > 0) != (Light != nullptr)) return false;
                     if (!Light) continue;
@@ -637,7 +819,7 @@ bool FFarmSiteLights::FState::Verify(FFarmSiteLights& Site)
                         !FMath::IsNearlyEqual(Light->SourceHeight,Beam.Height,.001f)) return false;
                     if (Beam.Type != FarmSiteLight::EBeam::Shoulder) Direct += Light->Intensity;
                 }
-                const double Expected = double(C.Value) * Bank.Rated * Bank.Coverage;
+                const double Expected = double(C.Value) * Bank.Rated * (Pool.Raster ? 1 : Bank.Coverage);
                 if (FMath::Abs(Direct - Expected) > .001 + Expected*1.e-5) return false;
             }
         }
@@ -687,7 +869,7 @@ void FFarmSiteLights::Update(const FVector& Eye, TConstArrayView<FVector> Others
     S.Eyes.Reset();
     S.Eyes.Add(Eye);
     for (const auto& P : Others) if (!P.ContainsNaN()) S.Eyes.Add(P);
-    S.Refresh();
+    if (!S.Pool.Raster) S.Refresh();
     if (S.FirstFrame)
     {
         S.FirstFrame = false;

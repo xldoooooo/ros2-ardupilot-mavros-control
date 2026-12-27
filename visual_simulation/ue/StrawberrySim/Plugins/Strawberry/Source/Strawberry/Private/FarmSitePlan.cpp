@@ -1,5 +1,6 @@
 // Build a site in ENU metres. Only Put crosses the handedness and unit boundary.
 #include "FarmSitePlan.h"
+#include "FarmLampPlacement.h"
 #include "FarmMap.h"
 
 int32 FarmFloorVariant(int32 Seed, int32 IX, int32 IY)
@@ -65,6 +66,8 @@ struct FBuilder
     TArray<FFarmSiteInstance>& Instances;
     bool Extended;
     bool FuyangKit;
+    bool StaticOnly;
+    TFunctionRef<bool()> Cancelled;
 
     FFarmSiteInstance& Put(const FString& Name, FVector2D Point, double Z, double Yaw = 0.,
                            FVector Scale = FVector::OneVector)
@@ -88,6 +91,7 @@ struct FBuilder
         const TCHAR* Slab = Map.Farm == TEXT("jiande") ? TEXT("floor-jiande") : TEXT("floor");
         Tiles(Map.South, Map.North, 1.7, [&](double Y, double SY, int32 IY)
         {
+            if (Cancelled()) return;
             Tiles(Map.West, Map.East, 2.8, [&](double X, double SX, int32 IX)
             {
                 Put(Variant(Slab, FarmFloorVariant(Map.Seed, IX, IY)), {X, Y}, 0., 0., {SX, SY, 1.});
@@ -97,6 +101,7 @@ struct FBuilder
                 Put(TEXT("roof"), {X, Y}, Map.Height, 0., {SX, SY, 1.});
             });
         });
+        if (Cancelled()) return;
         Tiles(Map.West, Map.East, 2., [&](double X, double SX, int32)
         {
             const FVector Scale(SX, 1., Map.Height / 3.5);
@@ -143,16 +148,11 @@ struct FBuilder
             Put(TEXT("wall"), {A.West - 1.5, A.Y}, 0., 90., {A.Width / 2., .04 / .3, Map.Height / 3.5}).Aisle = I;
         if (!Map.Lights) return;
 
-        // Keep the duct outside the racks if a tall row reaches the ceiling.
         const auto& S = Map.Racks[Map.RackIndex(A.SouthRack)];
         const auto& N = Map.Racks[Map.RackIndex(A.NorthRack)];
-        const double Top = FMath::Max(S.TopLip() + S.Pitch, N.TopLip() + N.Pitch) - .035;
-        const double SY = Map.Height - Top >= .17 ? 1. : FMath::Min(1., A.Width / 1.24);
-        const double Span = Map.East - Map.West;
-        const int32 Count = FMath::Max(1, FMath::RoundToInt(Span / 3.));
-        const double Step = Span / Count;
-        for (int32 J = 0; J < Count; ++J)
-            Put(TEXT("ceiling"), {Map.West + (J + .5) * Step, A.Y}, Map.Height, 0., {Step / 3., SY, 1.}).Aisle = I;
+        const FFarmCeilingRun Run(Map, A, S, N);
+        for (int32 J = 0; J < Run.Count; ++J)
+            Put(TEXT("ceiling"), Run.At(Map, A, J), Map.Height, 0., Run.Scale).Aisle = I;
     }
 
     void Column(const FFarmMapRack& R, FVector2D P, double Yaw)
@@ -181,6 +181,7 @@ struct FBuilder
         const FVector Shelf(R.BayLength / 2., R.Depth / .70, 1.);
         for (int32 B = 0; B <= R.Bays; ++B)
         {
+            if (Cancelled()) return;
             const double X = B * R.BayLength;
             Column(R, R.At(X, -.5 * R.Depth), R.Yaw);
             Column(R, R.At(X, .5 * R.Depth), R.Yaw + 180.);
@@ -229,16 +230,8 @@ struct FBuilder
         const double Trough = Extended ? FMath::Min(Half, .35) : Half;
         const FVector Size(R.BayLength / 2., (Trough - Web) / (.35 - Web), 1.);
         const double Edge = Web * (1. - Size.Y);
-        // Keep 26 mm circular lenses and 120 mm centres down to a 550 mm
-        // rack. Shallower racks use a closer pair of saddles, not lens scaling.
-        const TCHAR* Suffix = TEXT("");
-        if (Extended && R.Depth < .69)
-            Suffix = R.Depth >= .55 ? TEXT("-55") : R.Depth >= .50 ? TEXT("-50") : TEXT("-45");
-        const FString Lamp = FString(TEXT("lamp")) + Suffix, Cable = FString(TEXT("power")) + Suffix;
-        const double BankY = Extended ? 1. : FMath::Min(1., Half / .339);
-        const double BankOffset = Extended ? 0. : FMath::Min(0., Half - .345 * BankY);
-        // Retain the 22 mm clearance to each column on short bays.
-        const FVector BankSize(FMath::Min(Size.X, (Size.X - .0225) / .9775), BankY, 1.);
+        const FFarmLampBank Bank(R, Extended);
+        const FString Lamp = FString(TEXT("lamp")) + Bank.Suffix, Cable = FString(TEXT("power")) + Bank.Suffix;
         const double PlantY = FMath::Min(1., Size.Y);
         const double Inset = Berry ? FMath::Max(Edge, .055 * PlantY - Reach) : Edge;
         const double PlantZ = CropHeight / (Berry ? .287 : .220);
@@ -261,7 +254,7 @@ struct FBuilder
         const int32 Triples = Berry && !Single ? Plants - 2 * Clusters : 0;
         auto First = [&](int32 K) { return Single ? K : 2 * K + int32(int64(K) * Triples / Clusters); };
         TArray<int32> Below;
-        Below.Init(INDEX_NONE, Clusters);
+        if (!StaticOnly) Below.Init(INDEX_NONE, Clusters);
 
         // Do not key variation to array order, camera position, LOD or vigor.
         uint32 Seed = uint32(Map.Seed);
@@ -274,9 +267,10 @@ struct FBuilder
         {
             int32 PreviousCluster = INDEX_NONE;
             const double Lip = R.FirstLip + L * R.Pitch;
-            const double Deck = Lip + R.Pitch - (L + 1 == R.Levels ? .045 : .1245);
+            const double Deck = FFarmLampBank::Deck(R, L);
             for (int32 B = 0; B < R.Bays; ++B)
             {
+                if ((B & 31) == 0 && Cancelled()) return;
                 const int32 Start = Instances.Num();
                 const double X = (B + .5) * R.BayLength;
                 const uint32 Local = Mix(Mix(Seed ^ uint32(L)) ^ uint32(B));
@@ -295,12 +289,13 @@ struct FBuilder
                     Put(Variant(TEXT("irrigation"), Style), Point(X, Edge), Lip, Yaw, Size);
                 if (Map.Lights)
                 {
-                    Put(Lamp, Point(X, BankOffset), Deck, Yaw, BankSize);
-                    if (Map.Display.Cables) Put(Cable, Point(X, BankOffset), Deck, Yaw, BankSize);
+                    const auto Mount = Bank.At(R, bNorth, B);
+                    Put(Lamp, Mount, Deck, Yaw, Bank.Scale);
+                    if (Map.Display.Cables) Put(Cable, Mount, Deck, Yaw, Bank.Scale);
                 }
 
                 const int32 From = int32(int64(Clusters) * B / R.Bays);
-                const int32 To = int32(int64(Clusters) * (B + 1) / R.Bays);
+                const int32 To = StaticOnly ? From : int32(int64(Clusters) * (B + 1) / R.Bays);
                 const int32 LastFrom = B > 0 ? int32(int64(Clusters) * (B - 1) / R.Bays) : From;
                 const double Cell = R.BayLength / FMath::Max(1, To - From);
                 // A single strawberry crown needs 85 mm around the stem for
@@ -372,7 +367,7 @@ struct FBuilder
 } // namespace FarmSitePlanning
 
 bool MakeFarmSitePlan(const FFarmMap& Map, TArray<FFarmSiteInstance>& Instances, FString& Error, bool bExtended,
-                      bool bFuyangKit)
+                      bool bFuyangKit, bool bStaticOnly, TFunctionRef<bool()> Cancelled)
 {
     Instances.Reset();
     Error.Reset();
@@ -426,14 +421,20 @@ bool MakeFarmSitePlan(const FFarmMap& Map, TArray<FFarmSiteInstance>& Instances,
             return false;
         }
     }
-    FarmSitePlanning::FBuilder Build{Map, Instances, bExtended, FuyangKit};
+    FarmSitePlanning::FBuilder Build{Map, Instances, bExtended, FuyangKit, bStaticOnly, Cancelled};
+    if (Cancelled()) return false;
     Build.Room();
-    for (int32 I = 0; I < Map.Racks.Num(); ++I) Build.Frame(I);
+    for (int32 I = 0; I < Map.Racks.Num(); ++I)
+    {
+        if (Cancelled()) return false;
+        Build.Frame(I);
+    }
     for (int32 I = 0; I < Map.Aisles.Num(); ++I)
     {
+        if (Cancelled()) return false;
         Build.Corridor(I);
         Build.Face(I, false);
         Build.Face(I, true);
     }
-    return true;
+    return !Cancelled();
 }

@@ -10,6 +10,7 @@ void SFarmMapEditor::BuildFields()
     auto& M = Draft.Map;
     const int32 I = Draft.Pick.Index;
     Fields.Reset();
+    UpdateLamps();
     if (!M.Root) return;
     auto Number = [&](const TCHAR* Label, double Value, const TCHAR* Unit, double Step, double Min,
                       double Max, C Change, Setter Set)
@@ -149,11 +150,12 @@ void SFarmMapEditor::BuildFields()
         Metres(TEXT("最大外伸"), M.MaxReach, C::Structure, 0, .5, .001);
         Number(TEXT("随机种子"), M.Seed, TEXT(""), 1, 0, MAX_int32, C::Structure,
                [&M](double V) { M.Seed = int32(V); });
-        Number(TEXT("茂盛度"), 100 * M.Display.Vigor, TEXT("%"), 5, 0, 100, C::Appearance,
+        const auto Growth = C::Appearance | C::Lighting;
+        Number(TEXT("茂盛度"), 100 * M.Display.Vigor, TEXT("%"), 5, 0, 100, Growth,
                [&M](double V) { M.Display.Vigor = V * .01; });
-        Button(TEXT("稀疏"), TEXT("设为 0%"), C::Appearance, [&M]() { M.Display.Vigor = 0; });
-        Button(TEXT("标准"), TEXT("设为 50%"), C::Appearance, [&M]() { M.Display.Vigor = .5; });
-        Button(TEXT("繁茂"), TEXT("设为 100%"), C::Appearance, [&M]() { M.Display.Vigor = 1; });
+        Button(TEXT("稀疏"), TEXT("设为 0%"), Growth, [&M]() { M.Display.Vigor = 0; });
+        Button(TEXT("标准"), TEXT("设为 50%"), Growth, [&M]() { M.Display.Vigor = .5; });
+        Button(TEXT("繁茂"), TEXT("设为 100%"), Growth, [&M]() { M.Display.Vigor = 1; });
         Button(TEXT("局部替换"), TEXT("选择架排"), C::None, [this]() { Do(Command::SelectKind, int32(K::Rack)); });
     }
     else if (Page == Panel::Environment)
@@ -162,14 +164,15 @@ void SFarmMapEditor::BuildFields()
         const bool All = V.Drip && V.Cables && V.Bees && V.Petals;
         const bool Any = V.Drip || V.Cables || V.Bees || V.Petals;
         Fields.Add({TEXT("细节方案"), All ? TEXT("增强") : Any ? TEXT("自定义") : TEXT("简洁")});
-        Button(TEXT("简洁"), TEXT("关闭四项"), C::Appearance, [&V]() { V.Drip = V.Cables = V.Bees = V.Petals = false; });
-        Button(TEXT("增强"), TEXT("开启四项"), C::Appearance, [&V]() { V.Drip = V.Cables = V.Bees = V.Petals = true; });
-        Toggle(TEXT("滴灌与供水"), V.Drip, C::Appearance);
-        Toggle(TEXT("LED 供电附件"), V.Cables, C::Appearance);
+        const auto Hardware = C::Appearance | C::Lighting;
+        Button(TEXT("简洁"), TEXT("关闭四项"), Hardware, [&V]() { V.Drip = V.Cables = V.Bees = V.Petals = false; });
+        Button(TEXT("增强"), TEXT("开启四项"), Hardware, [&V]() { V.Drip = V.Cables = V.Bees = V.Petals = true; });
+        Toggle(TEXT("滴灌与供水"), V.Drip, Hardware);
+        Toggle(TEXT("LED 供电附件"), V.Cables, Hardware);
         Toggle(TEXT("传粉蜂"), V.Bees, C::Appearance);
         Toggle(TEXT("落花与气流"), V.Petals, C::Appearance);
         Toggle(TEXT("地面导轨"), M.Rails, C::Structure);
-        Toggle(TEXT("栽培照明"), M.Lights, C::Imaging);
+        Toggle(TEXT("栽培照明"), M.Lights, C::Imaging | C::Lighting);
     }
     else if (Page == Panel::Inspection)
     {
@@ -239,6 +242,9 @@ void SFarmMapEditor::BuildFields()
             Number(TEXT("跨数"), R.Bays, TEXT("跨"), 1, 1, 80, C::Structure, [&R](double V) { R.Bays = int32(V); });
             Metres(TEXT("每跨长度"), R.BayLength, C::Structure, .1, 10);
             Button(TEXT("插入架排"), TEXT("北侧插入"), C::Structure, [this, I]() { Draft.InsertRack(I); Fit(); });
+            for (int32 Level = 0; Level < LampHeights.Num(); ++Level)
+                Fields.Add({FString::Printf(TEXT("第 %d 层灯高"),Level+1),
+                            FString::Printf(TEXT("%.3f m"),LampHeights[Level]),TEXT("推导")});
             break;
         }
         case K::Aisle:

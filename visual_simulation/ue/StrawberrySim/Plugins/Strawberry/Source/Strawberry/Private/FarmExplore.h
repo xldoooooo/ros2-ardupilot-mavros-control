@@ -4,6 +4,7 @@
 #include "CoreMinimal.h"
 #include "Async/Future.h"
 #include "FarmSettings.h"
+#include "FarmSpotlight.h"
 #include "FarmTurntable.h"
 #include "InputCoreTypes.h"
 
@@ -21,7 +22,7 @@ class FReceiver;
 enum class EFarmPage
 {
     Home, Scenes, Aircraft, Modes, Settings, Quit, Pause, Lights, Loading, World,
-    Inspect, KeepDisplay, Details
+    Inspect, KeepDisplay, Details, KeepRenderer
 };
 enum class EFarmCamera { Free, Follow, Stroll, Orbit, Count };
 enum class EFarmAction
@@ -73,6 +74,7 @@ public:
     bool WalkingRoute() const;
     bool LocalPlayback() const;
     bool CanFrameAisle() const;
+    bool SpotlightEye(FVector& Position) const { return Spotlight.Eye(Position); }
     void SetLevel(int32 Index, float Value);
     int32 ConfirmSeconds() const;
     const FFarmCard& Info() const;
@@ -95,15 +97,30 @@ public:
     int32 Selected[3] = {0, 1, 0}; // Free exploration with 03. CLI playback stays on 01.
     int32 Category = 0;
     FFarmSettings Applied, Draft;
+    bool bSettingsUnsaved = false;
     bool bPlaying = false, bPaused = false, bEnded = false, bHUD = false;
     bool bRealtimeReplay = false;
     float Speed = 1.2f; // m/s, an indoor walking pace.
     FFarmTimings Timings;
     float SincePage = 0, MessageTime = 0;
     FString Message;
+    FString LightingStatus;
+    float LightingProgress = -1.f;
+    bool bCanCancelLighting = false;
 
 private:
     friend class FFarmTour;
+    TSharedPtr<class FFarmBenchmark> Benchmark;
+    bool PrepareBenchmark();
+    void UpdateBenchmark();
+    FFarmSpotlight Spotlight;
+    TSharedPtr<class FFarmDimmerCheck> Dimmer;
+    void CheckDimmer();
+    void CheckReplayLenses();
+    TSharedPtr<struct FFarmPreviewStress> PreviewStress;
+    void CheckPreviewStress(const FString& Kind);
+    friend class FFarmSite;
+    void CheckSpotlight();
     AFarmMode& Farm;
     APlayerController* Controller = nullptr;
     TSharedPtr<SFarmMenu> Menu;
@@ -114,7 +131,8 @@ private:
     TSharedPtr<struct FFarmRigJourney> RigJourney;
     bool BeginRigJourney(const FString& Phase, const FString& Root);
     bool CheckRigJourney();
-    FString UserRoot, CheckMode, ActivePath;
+    FString UserRoot, CheckMode, ActivePath, ActiveMapPath;
+    int32 ActiveMode = 0;
     int32 CheckStep = 0, CheckWait = 0, Photographed = INDEX_NONE;
     bool bApplyMap = false, bEnterRig = false, bCloseRig = false;
     bool bRigInScene = false, bShowRig = false;
@@ -130,6 +148,12 @@ private:
     int32 InfoIndex = 0;
     double ConfirmUntil = 0;
     FString SettingsPath;
+    TSharedPtr<FJsonObject> Resume;
+    void RestartRenderer();
+    void CancelRenderer();
+    void ReadResume();
+    bool RestoreView();
+    bool bResumeVerified = false;
     TArray<float> InitialLight;
     bool bLoaded = false, bHoldVelocity = false, bFallback = false;
     int32 LoadDelay = 0;
@@ -143,6 +167,13 @@ private:
     void FrameAisle(bool ThirdOnEntry = false);
     void Show(EFarmPage To);
     void Start();
+    void RestoreSelection();
+    void PrepareLighting(TSharedPtr<FFarmSite> Next);
+    void UpdateLighting();
+    void CheckLightingJourney();
+    void CheckLightingRetry();
+    TSharedPtr<struct FFarmLightingJob> LightingJob;
+    TFuture<bool> LightingTask;
     void EnterSite(TSharedPtr<FFarmSite> Next);
     void PlaySelection();
     void Unload();
@@ -151,6 +182,7 @@ private:
     bool bMenuReady = false, bFirstView = false, bPreviewTiming = false;
     void FinishCheck();
     void CheckSite();
+    void CheckSamplePlayback();
     void CheckDensity();
     TSharedPtr<class FFarmFilm> Film;
     bool CheckFilm();

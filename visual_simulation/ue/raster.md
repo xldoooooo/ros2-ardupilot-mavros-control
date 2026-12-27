@@ -1,0 +1,84 @@
+# StrawberrySim 实时光栅
+
+将整个 Windows 目录解包到可写位置。场景、装配、照明计算和回放都能在本机运行。数据准备和录像版本见[全场说明](full-site.md)，帧率复验见[桌面路线](raster-metrics.md)。
+
+## 启动与切换
+
+在解包目录打开 PowerShell。下列命令各自启动一个窗口，从主菜单选择富阳、建德或样板，退出后再试下一条。
+
+```powershell
+.\ExploreRaster.cmd -Airframe=04
+.\ExploreHardware.cmd -Airframe=04 -SiteFullLights
+.\Explore.cmd -ExploreDefaults
+```
+
+- `ExploreRaster.cmd` 传入 `-FarmRaster -noraytracing`，在 D3D12 创建设备前禁用硬件光追。`ExploreHardware.cmd` 明确选择硬件模式。设备或驱动不可用时回到实时光栅，界面给出原因。
+- `Explore.cmd` 读取用户保存目录中的 `Explore.json`。旧存档未指定渲染模式时沿用原入口。加 `-ExploreDefaults` 可按默认值启动。
+- 可在图形设置内查看生效路径。先保存编辑，再应用渲染模式，确认后重启，取消可留在当前模式。更改 Lumen 硬件选项只影响硬件模式下的 Lumen。
+- 重启后的首次照明计算若中断或失败，可在同一场地重选原模式。查看说明或取消退出会保留待恢复的灯路与镜头。换模式或离开选择页会放弃这一请求。布局或录像身份不符时不会套用旧状态。外部观察需要主动确认重连。
+- 正式测试用 04 号机、质量 2、100% 内部尺寸和场景默认密度。最高档另测。普通操作的 60 帧上限和不限帧测量分别统计。
+
+## 编辑和照明
+
+在编辑副本中选中架排，平面图随拖动更新灯具位置，下方显示架灯高度、灯路数和重建状态。既有巡检协议要求东西向正排。可以将有问题的旋转、重叠或净空不足方案保存为草稿，修正后再应用。超出本机灯位精度的厂房边界或净高会在载入前拒绝，导入单位为米。
+
+应用时先校验布局和回放身份，安排整图照明计算。旧场景保留到计算成功，进度界面允许取消。结构变更后要在平台重新生成几何、器官绑定、净空和航线，并录制与新版场地一致的数据。可先看静态预览。外部观察不修改仿真。
+
+缓存位于 UE 用户保存目录的 `FarmLightCache` 下，按布局内容和修订、种子、几何与材质输入、灯位和灯路以及算法版本区分。写入唯一临时目录、回读校验再发布。旧版、截断或校验失败会触发重建。退回菜单后可关闭程序，删除对应缓存再启动，导出的布局不含缓存路径。
+
+标准全厂每廊两侧各六层加一路顶灯，共 65 路。六米样板 13 路。自定义场地由相邻架排的层数决定。调光、漫游、暂停与下洗直接复用系数。
+
+## 机载灯
+
+在展示画面按 `L` 切换。默认关闭。以下示例选用 04 左云台，载入本地场景时开灯。
+
+```powershell
+.\ExploreRaster.cmd -Airframe=04 -FarmSpot -SpotParent=gimbal2 -SpotMM=0+24+10 -SpotRPY=0+25+90 -SpotUnit=cd -SpotIntensity=130 -SpotRGB=1+.96+.90 -SpotInner=11 -SpotOuter=27 -SpotRangeM=2
+```
+
+| 参数 | 含义 |
+| --- | --- |
+| `SpotParent` | `body` 为机身，04 的 `gimbal2` 为左云台，`gimbal` 为右云台 |
+| `SpotMM`、`SpotRPY` | 相对父节点的前、左、上坐标，单位 mm。滚转、俯仰、偏航用度。三项用加号分开 |
+| `SpotUnit`、`SpotIntensity` | 坎德拉 `cd` 或流明 `lm` 及正强度 |
+| `SpotRGB` | 线性 RGB，分量在 0 到 1 之间 |
+| `SpotInner`、`SpotOuter`、`SpotRangeM` | 内外半锥角用度，作用距离用米 |
+
+同一姿态的展示镜头共享这盏灯。它使用局部投影阴影，属于展示原型，不写入装配协议或科研相机。
+
+## 开发与复验
+
+从 [Strawberry 模块](StrawberrySim/Plugins/Strawberry/Source/Strawberry/Private/) 和[光照着色器](StrawberrySim/Plugins/Strawberry/Shaders/Private/) 开始。距离在导入处从米转成 UE 厘米。
+
+| 阶段 | 修改位置 | 需要保持的行为 |
+| --- | --- | --- |
+| 进入程序 | `Strawberry.cpp`、`FarmSettings`、`FarmRestart` | 在 PostConfigInit 决定硬件能力请求。展示路径单独配置，保留科研入口。跨模式用一次性重启信息，核对地图、回放绑定、步号、相机与灯路后恢复 |
+| 应用布局 | `FarmMapEdit`、`FarmSitePlan`、`FarmLightingJob` | 草稿可以暂时无效。校验通过后才开始生成。取消时旧地图可继续使用。修改布局校验规则时同步检查预览、应用和导入 |
+| 静态回光 | `FarmLightCache`、`FarmTransfer`、`FarmTransport` | 每路独立计算。静态网格与植株统计包络只参与预计算，沿两段反射路径累计回光。每格最多存 12 组灯路编号与半精度权重。改变布局规范化规则、材质输入或积分方法后更新版本键 |
+| 实时着色 | `FarmSiteLights`、`FarmRaster`、`FarmTransfer.usf`、`FarmLighting.usf` | 按线性灯路强度合成体积回光，单独保存顶灯分量。延迟阶段按廊道累加有限长管光源，处理槽壁遮挡、双面透光、近接遮蔽、金属与玻璃反射 |
+| 动态投影 | `FarmShadow`、`FarmShadow.ush`、`FarmShadow.usf` | 每帧读颜色通道所用网格和器官形变数据。近处三管独立投影，槽沿和顶灯分别从侧面、上方投影。机身和旋翼按同一源时间更新。修改图集时同步调整窗口步长、裁剪面、过滤边界和行列上限 |
+| 展示镜头 | `FarmRigPreview`、`FarmOptics`、`FarmSpotlight` | 在本地预览取样前就位，所有镜头共用当前源帧和机载灯世界姿态。装配、科研图像交付和本地预览分别核验 |
+
+投影图集由主视角、预览镜头和机体共用。每个窗口先为中央灯管估算覆盖，再按距离和可见范围分配侧管、槽沿与顶灯。图集接近高度上限时，在同一像素预算内渐退权重。顶灯的投影比灯管窄，需独立选择重叠窗口，CPU 裁剪同时保留两者的接收范围。远处逐渐改用冠层厚度估计透射，避免烘入叶片静止轮廓。局部探针近似屏幕外的环境，不能还原全部镜面细节。
+
+### 诊断开关
+
+使用新输出目录，从同一场地、同一源时刻、同一机位和灯档起跑。保持曝光及画质不变，每次只改一项。正常交付和正式实显测量均不用以下开关。
+
+- `-NoFarmDirect`、`-NoFarmBounce`、`-NoFarmContact`、`-NoFarmGlints` 分别关闭直射、静态漫反射回光、自定义接触遮蔽、灯具高光与反射探针。孤立分析时需要同时查看 UE 自身的环境光遮蔽。
+- `-NoFarmShadow` 关闭货架光照的动态投影，`-NoFarmLedge`、`-NoFarmCeilingShadow` 可分别隔离槽沿与顶灯方向。
+- `-FarmSSR` 强制使用屏幕空间反射。`-NoReflections` 关闭反射模式。`-NoFarmProbes` 在原先选用局部探针的档位禁用探针。
+- 在富阳标准回放的离屏 `-ExploreCheck -SiteCheck` 运行中加入 `-LightingJourney -RetryRendererCheck`、`-FarmRaster -noraytracing` 和独立的 `-UserDir`，可检查取消重建后查看说明、取消退出、重选原模式和恢复暂停视角。此项向已载入的场地注入待核验状态，跨进程重启另在桌面验证。
+
+### 生成独立包
+
+在 HZ 仓库根目录运行下列命令。批次目录需要先按[场地说明](full-site.md)备好场地、样板、装配和录像。每次使用未占用的运行名。去掉 `-WinShipping` 可生成带开发日志的 Development 包。
+
+```powershell
+$runs = 'F:\UE\Benchmarks\Task10\MyBatch'
+$run = '.\visual_simulation\ue\StrawberrySim\Source\run.ps1'
+& $run -Runs $runs -Name viewer01 -Package Win64 -WinShipping -Options @('-Sample','-Explore','-Sites')
+Get-FileHash -Algorithm SHA256 "$runs\viewer01\Win64.tar"
+```
+
+从新目录的两个模式入口分别检查启动、应用、调光、重启、载入和退出。正式实显用已登录的 Windows 桌面。记录 `explore-cvars.csv`、`explore-views.csv`、`benchmark.csv` 和同一 PID 的 PresentMon 数据。编译期关闭详细日志的 Shipping 包可配合同一渲染源码的 Development 包做逐帧 GPU 核验，两个版本各自注明路径和构建记录。

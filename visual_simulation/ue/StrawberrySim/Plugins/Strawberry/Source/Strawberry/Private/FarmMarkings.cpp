@@ -24,7 +24,7 @@ TArray<FFarmMapTarget> FFarmMap::Plates() const
 {
     TArray<FFarmMapTarget> Result;
     int32 PhysicalId = 0;
-    auto Round8 = [](double X) { return std::nearbyint(X * 1.e8) / 1.e8; };
+    using FarmMapGeometry::Survey;
     TMap<int32, const FFarmMapTarget*> Changes;
     for (const auto& T : Targets) Changes.Add(T.Id, &T);
     for (const auto& A : Aisles)
@@ -47,8 +47,8 @@ TArray<FFarmMapTarget> FFarmMap::Plates() const
             const double NorthLip = N.FirstLip + L * N.Pitch, SouthLip = S.FirstLip + L * S.Pitch;
             const double NorthHeight = N.CropHeight > 0 ? N.CropHeight : CropHeight;
             const double SouthHeight = S.CropHeight > 0 ? S.CropHeight : CropHeight;
-            const double Floor = Round8(FMath::Max(NorthLip, SouthLip));
-            const double Ceiling = Round8(FMath::Min(NorthLip + NorthHeight, SouthLip + SouthHeight));
+            const double Floor = Survey(FMath::Max(NorthLip, SouthLip));
+            const double Ceiling = Survey(FMath::Min(NorthLip + NorthHeight, SouthLip + SouthHeight));
             const double StationZ = Floor <= Ceiling ? FMath::Min(Floor + .225, Ceiling) : .5 * (Floor + Ceiling);
             for (int32 I = 0; I < Stations; ++I)
             {
@@ -56,8 +56,8 @@ TArray<FFarmMapTarget> FFarmMap::Plates() const
                 {
                     const double X = S.X + (I ? S.Bays - .5 : .5) * S.BayLength;
                     const double Side = IsNorth ? -1. : 1.;
-                    const double Y = Round8(R.Y + Side * (R.Depth * .5 + Reach(R.Id) + .012));
-                    const double Z = Round8(FMath::Clamp(StationZ, Round8(Lip), Round8(Lip + HeightM)));
+                    const double Y = Survey(R.Y + Side * (R.Depth * .5 + Reach(R.Id) + .012));
+                    const double Z = Survey(FMath::Clamp(StationZ, Survey(Lip), Survey(Lip + HeightM)));
                     auto& T = Result.AddDefaulted_GetRef();
                     T.Id = ++PhysicalId;
                     T.Level = L + 1;

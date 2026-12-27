@@ -35,9 +35,9 @@ FQuat FarmAttitude(double R, double P, double Y)
            FQuat(FVector::ForwardVector, -R);
 }
 
-bool ReadHeader(const FString& Line, const FString& Farm, FFarmFrame& Frame, const FFarmRig* Rig)
+static bool DecodeFarmHeader(const FString& Line, const FString& Farm, FFarmFrame& Frame,
+                             const FFarmRig* Rig, TSharedPtr<FJsonObject>& Row)
 {
-    TSharedPtr<FJsonObject> Row;
     if (!FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Line), Row) || !Row) return false;
     FString Site(TEXT("fuyang"));
     Row->TryGetStringField(TEXT("scene"), Site);
@@ -83,6 +83,92 @@ bool ReadHeader(const FString& Line, const FString& Farm, FFarmFrame& Frame, con
     }
     if (Rig) return Rig->ReadCaptures(*Row, Frame);
     return !Row->HasField(TEXT("protocol_version")) && !Row->HasField(TEXT("captures"));
+}
+
+bool ReadHeader(const FString& Line, const FString& Farm, FFarmFrame& Frame, const FFarmRig* Rig)
+{
+    TSharedPtr<FJsonObject> Row;
+    return DecodeFarmHeader(Line, Farm, Frame, Rig, Row);
+}
+
+bool FarmViewer::ReadRecordedHeader(const FString& Line, const FString& Farm, FFarmFrame& Frame,
+                                    TSharedPtr<FJsonObject>& Row)
+{
+    return DecodeFarmHeader(Line, Farm, Frame, nullptr, Row);
+}
+
+// UE's JSON reader represents numbers as doubles. Never silently round or
+// truncate an integer identity or a nanosecond stamp.
+bool FarmViewer::Integer(const FJsonObject& Row, const TCHAR* Key, int64& Value)
+{
+    double Number = 0;
+    if (!Row.HasTypedField<EJson::Number>(Key) || !Row.TryGetNumberField(Key, Number) ||
+        !FMath::IsFinite(Number) || FMath::Abs(Number) > 9007199254740991.) return false;
+    Value = int64(Number);
+    return double(Value) == Number;
+}
+
+bool FarmViewer::BindText(const FJsonObject& Row, const TCHAR* Key, FString& Expected, int32 Length)
+{
+    FString Actual;
+    if (!Row.HasTypedField<EJson::String>(Key) || !Row.TryGetStringField(Key, Actual) ||
+        Actual.IsEmpty() || (Length && Actual.Len() != Length)) return false;
+    if (Expected.IsEmpty()) Expected = MoveTemp(Actual);
+    else if (!Actual.Equals(Expected, ESearchCase::CaseSensitive)) return false;
+    return true;
+}
+
+// A layout can keep its ID and revision across changes of the hall or
+// the organ table. Use the binding selected by Prepare, even without a replay.
+const TCHAR* FarmViewer::GeometryMismatch(const FJsonObject& Header, const FJsonObject& Scene, bool& Legacy)
+{
+    constexpr auto Mesh = TEXT("mesh_version");
+    Legacy = !Header.HasField(Mesh) || !Header.HasField(TEXT("hall_hash")) || !Header.HasField(TEXT("binding_hash"));
+    if (Header.HasField(Mesh))
+    {
+        // The original two-aisle export represents v1 by omitting this field.
+        double Expected = 1, Actual = 0;
+        if (Scene.HasField(Mesh) && (!Scene.HasTypedField<EJson::Number>(Mesh) ||
+            !Scene.TryGetNumberField(Mesh, Expected))) return Mesh;
+        if (!Header.HasTypedField<EJson::Number>(Mesh) || !Header.TryGetNumberField(Mesh, Actual) ||
+            Actual != Expected || Actual < 1 || Actual > MAX_int32 || int32(Actual) != Actual) return Mesh;
+    }
+    // A recorded source can also identify the exact organ table. A live
+    // source may not have that export, even if it supplies the other fields.
+    for (const TCHAR* Key : {TEXT("hall_hash"), TEXT("binding_hash"), TEXT("organ_hash")})
+    {
+        if (!Header.HasField(Key)) continue;
+        FString Expected, Actual;
+        if (!Scene.HasTypedField<EJson::String>(Key) || !Scene.TryGetStringField(Key, Expected) ||
+            Expected.Len() != 64 || !Header.HasTypedField<EJson::String>(Key) ||
+            !Header.TryGetStringField(Key, Actual) || !Actual.Equals(Expected, ESearchCase::CaseSensitive))
+            return Key;
+    }
+    return nullptr;
+}
+
+const TCHAR* FReceiver::ObserverMismatch(const FJsonObject& Header, const FFarmFrame& Frame)
+{
+    if (!Header.HasTypedField<EJson::String>(TEXT("session_id")) || Frame.SessionId.IsEmpty()) return TEXT("session_id");
+    if (!Header.HasTypedField<EJson::String>(TEXT("source"))) return TEXT("source");
+    // The cursor may pause or move backwards. Session/source switches and
+    // reconnects establish a new identity, not a new local time origin.
+    if (!ObserverSession.Equals(Frame.SessionId, ESearchCase::CaseSensitive) ||
+        !ObserverSource.Equals(Frame.SourceKind, ESearchCase::CaseSensitive))
+    {
+        ObserverSession = Frame.SessionId;
+        ObserverSource = Frame.SourceKind;
+        ObserverRun.Reset();
+        ObserverPlan.Reset();
+        ObserverRig.Reset();
+    }
+    if (Header.HasField(TEXT("run_id")) && !FarmViewer::BindText(Header, TEXT("run_id"), ObserverRun)) return TEXT("run_id");
+    if (Header.HasField(TEXT("plan_hash")) && !FarmViewer::BindText(Header, TEXT("plan_hash"), ObserverPlan, 64)) return TEXT("plan_hash");
+    if (Header.HasField(TEXT("rig_hash")) && !FarmViewer::BindText(Header, TEXT("rig_hash"), ObserverRig, 64)) return TEXT("rig_hash");
+    int64 SourceFrame;
+    if (Header.HasField(TEXT("source_frame")) && (!FarmViewer::Integer(Header, TEXT("source_frame"), SourceFrame) ||
+        SourceFrame < 0)) return TEXT("source_frame");
+    return nullptr;
 }
 
 bool AFarmMode::OpenReplay(const FString& Stem)
@@ -440,7 +526,8 @@ bool FReceiver::Connect(int32 Port)
     return Socket->SetNonBlocking(true);
 }
 
-int32 FReceiver::Poll(const FString& Farm, FFarmFrame& Frame, TArray<uint8>& Payload)
+int32 FReceiver::Poll(const FString& Farm, FFarmFrame& Frame, TArray<uint8>& Payload,
+                      TSharedPtr<FJsonObject>* ObserverHeader)
 {
     // TCP can fragment either the header or a sparse record. Do not merge requests.
     while (true)
@@ -454,7 +541,8 @@ int32 FReceiver::Poll(const FString& Farm, FFarmFrame& Frame, TArray<uint8>& Pay
         {
             const FUTF8ToTCHAR Text(reinterpret_cast<const ANSICHAR*>(Buffer.GetData() + 4), HeaderBytes);
             Pending = FFarmFrame();
-            if (!ReadHeader(FString(Text.Length(), Text.Get()), Farm, Pending, CameraRig.Get()) ||
+            TSharedPtr<FJsonObject> Header;
+            if (!DecodeFarmHeader(FString(Text.Length(), Text.Get()), Farm, Pending, CameraRig.Get(), Header) ||
                 Pending.Offset != 0) return -2;
             const int32 Bytes = Pending.Count * RecordBytes;
             if (Buffer.Num() >= 4 + HeaderBytes + Bytes)
@@ -464,6 +552,7 @@ int32 FReceiver::Poll(const FString& Farm, FFarmFrame& Frame, TArray<uint8>& Pay
                 Payload.Append(Buffer.GetData() + 4 + HeaderBytes, Bytes);
                 Buffer.RemoveAt(0, 4 + HeaderBytes + Bytes, EAllowShrinking::No);
                 HeaderBytes = 0;
+                if (ObserverHeader) *ObserverHeader = MoveTemp(Header);
                 return 1;
             }
         }

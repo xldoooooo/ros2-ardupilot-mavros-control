@@ -25,16 +25,15 @@ bool FFarmMapDraft::Open(const FString& File, FString& Error)
     Pick = {};
     Past.Reset();
     Future.Reset();
-    Changes = EFarmMapChange::None;
-    PendingPhysical = false;
+    // Publishing even a valid imported draft must assign a separate identity.
+    Changes = Map.LoadedDraft ? EFarmMapChange::Structure : EFarmMapChange::None;
+    PendingPhysical = Map.LoadedDraft;
     return true;
 }
 
 void FFarmMapDraft::Begin(EFarmMapChange Kind)
 {
-    if (Past.Num() >= FarmMapEdit::HistoryLimit) Past.RemoveAt(0, 1, EAllowShrinking::No);
     Past.Add({Map, Pick, Changes, PendingPhysical});
-    Future.Reset();
     Changes |= Kind;
     PendingPhysical |= EnumHasAnyFlags(Kind, EFarmMapChange::Structure | EFarmMapChange::Navigation |
                                              EFarmMapChange::Imaging);
@@ -42,8 +41,24 @@ void FFarmMapDraft::Begin(EFarmMapChange Kind)
 
 void FFarmMapDraft::Commit()
 {
+    // Until mouse-up, Esc or loss of capture can restore the entire history.
+    if (Past.Num() > FarmMapEdit::HistoryLimit) Past.RemoveAt(0, 1, EAllowShrinking::No);
+    Future.Reset();
     if (!Map.Has(Pick)) Pick = {};
     Map.Validate();
+}
+
+void FFarmMapDraft::Restore(FStep&& Step)
+{
+    Map = MoveTemp(Step.Layout);
+    Pick = Step.Item;
+    Changes = Step.Flags;
+    PendingPhysical = Step.PendingPhysical;
+}
+
+void FFarmMapDraft::CancelDrag()
+{
+    if (!Past.IsEmpty()) Restore(Past.Pop(EAllowShrinking::No));
 }
 
 bool FFarmMapDraft::Undo(bool bRedo)
@@ -52,11 +67,7 @@ bool FFarmMapDraft::Undo(bool bRedo)
     auto& To = bRedo ? Past : Future;
     if (From.IsEmpty()) return false;
     To.Add({MoveTemp(Map), Pick, Changes, PendingPhysical});
-    auto Item = From.Pop(EAllowShrinking::No);
-    Map = MoveTemp(Item.Layout);
-    Pick = Item.Item;
-    Changes = Item.Flags;
-    PendingPhysical = Item.PendingPhysical;
+    Restore(From.Pop(EAllowShrinking::No));
     return true;
 }
 
@@ -349,6 +360,20 @@ void FFarmMapDraft::Place(EFarmMapKind Kind, FVector2D Where)
             MovePlates(V);
         }
     }
+}
+
+bool FFarmMapDraft::DragRack(FVector2D Offset, bool bFree)
+{
+    // L1 requires exact alignment of west ends. Snapping an absolute centre
+    // moves an odd-length rack sideways, and incremental moves can accumulate
+    // a residual even when the cursor has returned to its original X.
+    if (!bFree && Snap > 0) Offset = {FMath::GridSnap(Offset.X,Snap), FMath::GridSnap(Offset.Y,Snap)};
+    if (Offset.IsNearlyZero(1.e-10)) return false;
+    const auto& Start = Past.Last().Layout.Racks[Pick.Index];
+    auto& R = Map.Racks[Pick.Index];
+    R.X = Start.X + Offset.X;
+    R.Y = Start.Y + Offset.Y;
+    return true;
 }
 
 void FFarmMapDraft::MoveTo(FVector2D Where, int32 Handle)

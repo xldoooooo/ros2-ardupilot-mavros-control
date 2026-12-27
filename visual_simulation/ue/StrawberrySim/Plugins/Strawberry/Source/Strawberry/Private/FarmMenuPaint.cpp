@@ -2,6 +2,7 @@
 // design grid. Photos crop to fill, while text and hit regions scale together.
 #include "SFarmMenu.h"
 #include "FarmSite.h"
+#include "FarmProfile.h"
 #include "Fonts/FontMeasure.h"
 #include "Framework/Application/SlateApplication.h"
 #include "Rendering/DrawElements.h"
@@ -239,7 +240,8 @@ void FFarmPainter::Header()
     Label(168,75,TEXT("莓境"),34,White,true,0,100);
     Box({269,60,2,30},Hair);
     Label(295,75,TEXT("植物工厂仿真"),22,Silver,false,0,88);
-    Label(1820,75,TEXT("F U Y A N G    /    0 1"),18,White,true,1,40);
+    Label(1820,75,G::HardwareUnavailable() ? TEXT("设备或驱动不支持硬件光追    /    已启用实时光栅") :
+        FarmRaster() ? TEXT("当前模式    /    实时光栅") : TEXT("当前模式    /    硬件光追"),20,White,true,1);
     const TCHAR* Names[] = {TEXT("主页"),TEXT("场景"),TEXT("飞行器"),TEXT("仿真模式"),TEXT("设置"),TEXT("退出")};
     const bool Local = S.bPlaying && S.Page != P::Loading;
     if (Local)
@@ -278,6 +280,7 @@ void FFarmPainter::Footer()
     Hint(270,52,TEXT("Tab"),TEXT("切换"));
     Hint(428,53,TEXT("Esc"),S.Page == P::Home ? (!S.CanContinue() ? TEXT("退出") : TEXT("继续体验")) : TEXT("返回"));
     if (S.MessageTime > 0) Label(1820,1021,S.Message,20,White,false,1);
+    else if (S.bSettingsUnsaved) Label(1820,1021,TEXT("设置仅本次生效，请检查磁盘空间后重新保存"),20,White,true,1);
     else Label(1820,1021,S.SourceStatus(),20,Silver,false,1);
 }
 
@@ -513,13 +516,36 @@ void FFarmPainter::Settings()
             Label(X+69,Y-1,Keys[I],21,White,true,.5f);
             Label(X+167,Y-1,Labels[I],24);
         }
-        Label(462,901,TEXT("自由视角暂停后仍可移动。富阳模板用 F3 切换参考机位。R 切换本地回放速度。"),22,Silver);
+        Label(462,901,TEXT("暂停后仍可自由移动。F3 富阳取景，R 切换回放速度，L 开关机载灯。"),22,Silver);
         Button({1560,866,260,68},TEXT("返回"),A::Back,0,true,true);
         return;
     }
 
-    const int32 First[] = {G::Preset,G::Display,G::Focus,G::Count};
+    const bool Raster = S.Draft.Value[G::Renderer] != 0;
+    const bool Switching = Raster != FarmRaster();
+    const int32 First[] = {G::Preset,G::Display,G::Focus,G::Renderer};
     int32 Detail = First[S.Category];
+    if (S.Category == 0)
+    {
+        const bool Hot = Hit({100,756,338,67},A::Setting,G::Renderer);
+        if (Hot) Detail = G::Renderer;
+        Label(100,729,TEXT("渲染模式"),20,Silver,true);
+        Label(438,729,Switching ? TEXT("待重启") : TEXT("已生效"),19,Switching ? White : Dim,false,1);
+        Box({100,756,338,67},Hot ? Berry : Panel);
+        Arrow(132,789,true);
+        Arrow(406,789);
+        Label(269,788,G::Field(G::Renderer).Options[Raster],23,White,true,.5f);
+    }
+    auto Option = [Raster](int32 Id, int32 Value) -> FString
+    {
+        if (Raster && Id == G::Reflections)
+        {
+            const TCHAR* Choices[] = {TEXT("关闭"),TEXT("屏幕空间"),TEXT("局部探针"),TEXT("精细探针")};
+            return Choices[Value];
+        }
+        return G::Field(Id).Options[Value];
+    };
+    auto HardwareOnly = [Raster](int32 Id) { return Raster && (Id == G::GI || Id == G::Hardware || Id == G::Shadows); };
     for (int32 Id = First[S.Category]; Id < First[S.Category+1]; ++Id)
     {
         const float Y = 324.f + (Id-First[S.Category])*72;
@@ -528,9 +554,10 @@ void FFarmPainter::Settings()
         if (Hot) Detail = Id;
         Box({462,Y,766,67},Hot ? Berry : Panel);
         Label(489,Y+32,Field.Title,23,White,Hot);
+        if (HardwareOnly(Id)) Label(847,Y+32,TEXT("仅光追档"),18,Hot ? White : Dim,false,1);
         Arrow(899,Y+34,true);
         Arrow(1192,Y+34);
-        Label(1046,Y+32,Field.Options[S.Draft.Value[Id]],22,White,true,.5f);
+        Label(1046,Y+32,Option(Id,S.Draft.Value[Id]),22,White,true,.5f);
     }
 
     const auto& Field = G::Field(Detail);
@@ -538,15 +565,19 @@ void FFarmPainter::Settings()
     Photo({1252,324,568,226},S.Category==2 ? TEXT("truss") : S.Category==1 ? TEXT("craft") : TEXT("inspect"));
     Label(1283,605,Field.Title,27,White,true);
     TArray<FString> Lines;
-    FString(Field.Hint).ParseIntoArrayLines(Lines);
+    const TCHAR* Hint = Field.Hint;
+    if (HardwareOnly(Detail)) Hint = TEXT("仅保存硬件光追档的参数。\n实时光栅使用独立的灯光与阴影。");
+    if (Raster && Detail == G::Reflections) Hint = TEXT("局部探针保留画面外的灯光反射。\n精细档增加采样，减少反光闪烁。");
+    if (Raster && Detail == G::Preset) Hint = TEXT("巡检原画使用原生比例与自动植被细节。\n最高画质启用精细植被与反射。");
+    FString(Hint).ParseIntoArrayLines(Lines);
     for (int32 I=0; I<Lines.Num(); ++I) Label(1283,662+I*36,Lines[I],21,Silver);
     Box({1283,752,501,1},Hair);
-    Label(1283,785,TEXT("默认值"),19,Dim);
-    Label(1789,785,Field.Options[Field.Default],21,White,true,1);
+    Label(1283,785,Detail == G::Renderer ? TEXT("当前模式") : TEXT("默认值"),19,Dim);
+    Label(1789,785,Option(Detail,Detail == G::Renderer ? int32(FarmRaster()) : Field.Default),21,White,true,1);
     Label(462,901,TEXT("左右方向键或滚轮调节"),20,Silver);
     Button({948,866,292,68},TEXT("恢复默认值"),A::Defaults);
     Button({1252,866,260,68},TEXT("取消"),A::Back);
-    Button({1524,866,296,68},TEXT("应用并保存"),A::Apply,0,true);
+    Button({1524,866,296,68},Switching ? TEXT("应用并重启…") : TEXT("应用并保存"),A::Apply,0,true);
 }
 
 void FFarmPainter::Lights()
@@ -663,8 +694,20 @@ void FFarmPainter::Loading()
     Fade(Full,Ink(0x080F15,.24f),Ink(0x0A1017,.97f));
     Label(116,755,S.Selected[0] == 2 ? TEXT("浙江    /    建德") : TEXT("浙江    /    富阳"),23,Silver,true);
     Label(113,830,S.SceneName(),52,White,true);
-    Label(116,910,TEXT("正在准备场景与光照，首次加载可能需要一至两分钟"),23);
+    if (S.bCanCancelLighting)
+        Button({1514,797,290,68},TEXT("Esc    取消计算"),A::Back);
+    Label(116,910,S.LightingStatus.IsEmpty() ? FString(TEXT("正在准备场景与光照，首次加载可能需要一至两分钟")) :
+        S.LightingStatus,23);
     Label(1802,910,S.CameraName(S.Camera),23,White,true,1);
+    if (!S.LightingStatus.IsEmpty() && S.LightingProgress >= 0)
+    {
+        const float Fraction = FMath::Clamp(S.LightingProgress,0.f,1.f);
+        Label(1400,910,FString::Printf(TEXT("%d%%"),FMath::FloorToInt(Fraction*100)),23,White,true,1);
+        Box({116,967,1284,4},Hair);
+        Box({116,967,1284*Fraction,4},Berry);
+        Box({1494,967,310,4},Berry);
+        return;
+    }
     Box({116,967,1688,4},Hair);
     Box({116+1378 * (.5f - .5f*FMath::Cos(S.SincePage*3)),967,310,4},Berry);
 }
@@ -693,7 +736,7 @@ int32 FFarmPainter::Draw()
     }
     else Box(Full, Ink(0x0B1117,S.bPlaying ? .71f : .86f));
     if (S.Page == P::Quit) { Confirm(); return Layer; }
-    if (S.Page == P::KeepDisplay) { Display(); return Layer; }
+    if (S.Page == P::KeepDisplay || S.Page == P::KeepRenderer) { Display(); return Layer; }
     if (S.Page == P::Details) { Details(); return Layer; }
     Header();
     switch (S.Page)
@@ -765,8 +808,19 @@ void FFarmPainter::Details()
 
 void FFarmPainter::Display()
 {
-    const int32 Seconds = S.ConfirmSeconds();
     Box({510,319,900,441},Panel);
+    if (S.Page == P::KeepRenderer)
+    {
+        Box({510,319,900,5},Berry);
+        Label(563,401,FString::Printf(TEXT("重启并切换到%s？"),*G::Field(G::Renderer).Options[S.Draft.Value[G::Renderer]]),35,White,true);
+        Label(563,478,TEXT("请先保存地图和装配编辑。重启会保留画质、选定地图和灯路。"),23,Silver);
+        Label(563,534,S.Site && S.Site->bExternal ? TEXT("外部观察将断开。重启后由你重新进入观察。") :
+            TEXT("按 Esc 可取消切换，返回设置。"),23,Silver);
+        Button({563,637,382,68},TEXT("取消"),A::Back,0,false,true);
+        Button({967,637,390,68},TEXT("保存并重启"),A::Keep,0,true);
+        return;
+    }
+    const int32 Seconds = S.ConfirmSeconds();
     Box({510,319,900*Seconds/15.f,5},Berry);
     Label(563,400,TEXT("保留新的显示设置？"),35,White,true);
     const auto Mode = S.Draft.Value[G::Display];
@@ -775,5 +829,6 @@ void FFarmPainter::Display()
     Label(563,484,G::Field(G::Display).Options[Mode] + TEXT("    /    ") + Size,26,White,true);
     Label(563,555,FString::Printf(TEXT("%d 秒内未确认将恢复原显示设置。"),Seconds),23,Silver);
     Button({563,637,382,68},TEXT("还原"),A::Back);
-    Button({967,637,390,68},TEXT("保留并保存"),A::Keep,0,true,true);
+    Button({967,637,390,68},S.Draft.Value[G::Renderer] != S.Applied.Value[G::Renderer] ?
+        TEXT("保留并继续") : TEXT("保留并保存"),A::Keep,0,true,true);
 }

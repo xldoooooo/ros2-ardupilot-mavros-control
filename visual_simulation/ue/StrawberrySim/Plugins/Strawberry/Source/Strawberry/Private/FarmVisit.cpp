@@ -4,9 +4,13 @@
 #include "FarmMode.h"
 #include "FarmMesh.h"
 #include "FarmProfile.h"
+#include "FarmTransfer.h"
+#include "FarmLightingJob.h"
+#include "SFarmMenu.h"
 #include "Camera/CameraActor.h"
 #include "Camera/CameraComponent.h"
 #include "Components/StaticMeshComponent.h"
+#include "Engine/Engine.h"
 #include "Engine/GameViewportClient.h"
 #include "Engine/World.h"
 #include "GameFramework/PlayerController.h"
@@ -20,6 +24,121 @@ void FFarmExplore::FinishCheck()
                                           FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM));
 }
 
+// Exercise the real cancel button with a live, dimmed reference view behind it.
+// A successful retry then crosses both cache namespaces and returns to Fuyang.
+void FFarmExplore::CheckLightingJourney()
+{
+    if (FParse::Param(FCommandLine::Get(), TEXT("RetryRendererCheck"))) return CheckLightingRetry();
+    using P = EFarmPage;
+    auto Fail = [&]
+    {
+        UE_LOG(LogFarm, Error, TEXT("LightingJourney step=%d page=%d"), CheckStep, int32(Page));
+        Farm.Stop(false);
+    };
+    if (!FarmRaster() || !Menu) return Fail();
+    const bool StopBeforeWatch = FParse::Param(FCommandLine::Get(), TEXT("CancelWatchLoad"));
+    if (Page == P::Loading)
+    {
+        // Never advance a prospective observer to scene entry in this test.
+        if (CheckStep == 2 && StopBeforeWatch)
+        {
+            if (!PendingSite || !PendingSite->bExternal || !LightingJob) return Fail();
+            if (SincePage <= .08f) return;
+        }
+        if (CheckStep == 2 && LightingJob && SincePage > .08f)
+        {
+            if (!bCanCancelLighting || LightingTask.IsReady()) return Fail();
+            if (!CheckWait++)
+            {
+                FScreenshotRequest::RequestScreenshot(Farm.Output / TEXT("cancel.png"), true, false);
+                return;
+            }
+            if (FScreenshotRequest::IsScreenshotRequested()) return;
+            if (!Menu->Activate(EFarmAction::Back, 0) || !LightingJob->Cancel.Load()) return Fail();
+            CheckWait = 0;
+            ++CheckStep;
+            return;
+        }
+        return Load();
+    }
+    if (!bLoaded || FScreenshotRequest::IsScreenshotRequested() || ++CheckWait < 24) return;
+    CheckWait = 0;
+    auto Location = [this](const TCHAR* Name)
+    {
+        return Site && Site->Map.Farm == Name && Site->LightingData && Site->bRecorded && CanContinue();
+    };
+    auto Select = [this](int32 Index)
+    {
+        MapPath.Reset();
+        Selected[0] = Index;
+        Selected[2] = 0;
+        Start();
+    };
+    auto Shot = [this](const TCHAR* Name)
+    {
+        MessageTime = 0;
+        FScreenshotRequest::RequestScreenshot(Farm.Output / Name, false, false);
+    };
+    UE_LOG(LogFarm, Display, TEXT("LightingJourney step=%d page=%d"), CheckStep, int32(Page));
+    switch (CheckStep++)
+    {
+    case 0:
+        if (!Location(TEXT("fuyang"))) return Fail();
+        bPaused = true;
+        bHUD = false;
+        SetCamera(EFarmCamera::Free);
+        FrameAisle(true);
+        SetLevel(0, .37f);
+        break;
+    case 1:
+        if (!CanFrameAisle() || FramedAisle != 3 || !FMath::IsNearlyEqual(Level(0), .37f)) return Fail();
+        // Latch the viewport before opening the second room.
+        if (Photographed < 0)
+        {
+            Photographed = Farm.Step;
+            Shot(TEXT("before.png"));
+            --CheckStep;
+            break;
+        }
+        if (StopBeforeWatch)
+        {
+            MapPath.Reset();
+            Selected[0] = 2;
+            Selected[2] = 3;
+            Start();
+        }
+        else Select(0);
+        break;
+    case 3:
+        if (Page != P::Pause || bHUD || !Location(TEXT("fuyang")) || !CanFrameAisle() || FramedAisle != 3 ||
+            Selected[2] != 1 || Farm.Step != Photographed || !FMath::IsNearlyEqual(Level(0), .37f) ||
+            !Menu->Activate(EFarmAction::Continue, 0)) return Fail();
+        Record(TEXT("light_restored"));
+        break;
+    case 4:
+        if (Page != P::World || !CanFrameAisle() || Farm.Step != Photographed) return Fail();
+        Shot(TEXT("restored.png"));
+        break;
+    case 5: Select(0); break;
+    case 6:
+        if (Site || !Farm.Lighting.Prepared || Farm.Replay.Num() != 661 || !CanContinue()) return Fail();
+        Shot(TEXT("sample.png"));
+        break;
+    case 7: Select(2); break;
+    case 8:
+        if (!Location(TEXT("jiande"))) return Fail();
+        Shot(TEXT("jiande.png"));
+        break;
+    case 9: Select(1); break;
+    case 10:
+        if (!Location(TEXT("fuyang")) || !Site->LightingData->bHit || !CanFrameAisle()) return Fail();
+        Shot(TEXT("reopened.png"));
+        break;
+    case 11: return FinishCheck();
+    default: return Fail();
+    }
+}
+
 void FFarmExplore::Unload()
 {
     if (!bLoaded) return;
@@ -31,6 +150,7 @@ void FFarmExplore::Unload()
     PendingLink = {};
     LiveLog.Reset();
     CloseRig();
+    Farm.Lighting.Close();
     if (Site) Site->Close();
     Site.Reset();
     Farm.GetWorld()->GetGameViewport()->bDisableWorldRendering = true;
@@ -62,8 +182,9 @@ void FFarmExplore::Unload()
     LightAisle = INDEX_NONE;
     LightPage = 0;
     bLoaded = bPlaying = bPaused = bEnded = bHoldVelocity = false;
-    // Retire large transient textures and RT geometry before allocating a new room.
-    CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
+    // Streaming can complete inside the game mode tick, with component ticks
+    // still queued. Collect after this world tick, before LoadDelay expires.
+    GEngine->ForceGarbageCollection(true);
     Record(TEXT("unload_end"));
 }
 
@@ -161,8 +282,44 @@ void FFarmExplore::CheckDensity()
     CheckWait = 0;
 }
 
+// Step every sample in the 08 recording once, with an optional moving spotlight.
+// Timings and pose traces are independent of the interactive replay clock.
+void FFarmExplore::CheckSamplePlayback()
+{
+    if (Site || !bLoaded || Page != EFarmPage::World || Farm.Replay.Num() != 661 ||
+        Farm.AirframeId != TEXT("04") || !Spotlight.Trace) return Farm.Stop(false);
+    if (!CheckStep && !CheckWait)
+    {
+        Farm.Timing.Begin(Farm.Output);
+        Farm.Stride = 1;
+        MessageTime = 0;
+        bHUD = false;
+        bPaused = true;
+        if (FParse::Param(FCommandLine::Get(), TEXT("SiteFullLights"))) Farm.Lighting.Set(TEXT("All"), 1);
+    }
+    if (CheckStep == Farm.Replay.Num())
+    {
+        if (++CheckWait < 16 || !Farm.Timing.Finished()) return;
+        Spotlight.Trace->Flush();
+        if (Spotlight.Trace->IsError()) return Farm.Stop(false);
+        return FinishCheck();
+    }
+    if (!CheckStep && ++CheckWait < 36) return;
+    CheckWait = 0;
+    Farm.Step = CheckStep;
+    ApplyPose();
+    if (Farm.bFinished) return;
+    const auto& Frame = Farm.Replay[CheckStep];
+    if (Frame.Index != CheckStep || !Spotlight.Sample(Frame, Farm.AirframeId, TEXT("playback")))
+        return Farm.Stop(false);
+    Observe(0);
+    if (Events) Record(TEXT("frame"));
+    Farm.Timing.Mark(CheckStep++);
+}
+
 void FFarmExplore::CheckSite()
 {
+    if (FParse::Param(FCommandLine::Get(),TEXT("SamplePlayback"))) return CheckSamplePlayback();
     if (FParse::Param(FCommandLine::Get(),TEXT("DensityCheck"))) return CheckDensity();
     if (!Site || !bLoaded || Page != EFarmPage::World) return Farm.Stop(false);
     if (CheckFilm()) return;

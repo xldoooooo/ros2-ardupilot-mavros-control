@@ -1,6 +1,9 @@
 // Each diffuser has a downward source. A bank of round tubes also illuminates
 // its mounting surface. Optional baked reflectors use the same circuit levels.
 #include "FarmLighting.h"
+#include "FarmRaster.h"
+#include "FarmLightingJob.h"
+#include "Misc/ScopeExit.h"
 #include "FarmProfile.h"
 #include "FarmMode.h"
 #include "Components/ExponentialHeightFogComponent.h"
@@ -94,7 +97,7 @@ void FFarmLighting::WorkLights(const FJsonObject& Scene)
     const TCHAR* Cmd = FarmArguments();
     double Centre = 0;
     if (!FParse::Value(Cmd, TEXT("WorkBay="), Centre)) return;
-    if (FParse::Param(Cmd, TEXT("Bounce")) || !FMath::IsFinite(Centre))
+    if ((!Raster && FParse::Param(Cmd, TEXT("Bounce"))) || !FMath::IsFinite(Centre))
     {
         // The transport table groups all drivers on a circuit into one coefficient.
         UE_LOG(LogFarm, Warning, TEXT("WorkBay needs a finite position and unbaked lighting. Using uniform circuits."));
@@ -133,13 +136,14 @@ void FFarmLighting::Drive(int32 Group, float Value)
 {
     auto& Circuit = Groups[Group];
     Circuit.Value = Value;
+    if (Raster) Raster->Set(Group, Value);
     // Keep the inspection distribution at working levels. At 100% every bay
     // reaches rated power, including the short runs at the ends of the aisle.
     const float Loss = 1.f - FMath::SmoothStep(.38f, 1.f, Value);
     for (const auto& Item : Circuit.Sources)
     {
         const float Cd = Value * Item.RatedCd * (1.f - Loss * Item.Reduction);
-        Item.Light->SetIntensity(Cd);
+        if (Item.Light) Item.Light->SetIntensity(Cd);
         if (Item.Shoulder) Item.Shoulder->SetIntensity(Cd * ShoulderScale);
     }
     for (auto* LensMaterial : Circuit.Lenses)
@@ -203,12 +207,63 @@ void FFarmLighting::Save(const FString& Path) const
     {
         const auto& C = Groups[I];
         double Candela = 0;
-        for (const auto& Item : C.Sources) Candela += Item.Light->Intensity;
+        for (const auto& Item : C.Sources)
+            Candela += Item.Light ? Item.Light->Intensity : Item.RatedCd * Raster->Power(I) *
+                (1.f - Item.Reduction * (1.f - FMath::SmoothStep(.38f, 1.f, C.Value)));
         const double Drive = C.Lenses.IsEmpty() ? 0 : C.Lenses[0]->K2_GetScalarParameterValue(TEXT("Drive"));
         Report += FString::Printf(TEXT("%s,%.5f,%.4f,%d,%d,%.4f,%.4f\n"), *Name(I), C.Value,
                                   C.Value * C.Luminance, C.Sources.Num(), C.Lenses.Num(), Candela, Drive);
     }
     FFileHelper::SaveStringToFile(Report, *Path, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM);
+}
+
+void FFarmLighting::Close()
+{
+    if (Raster) Raster->Close();
+    Raster.Reset();
+    Prepared.Reset();
+}
+
+bool FFarmLightingJob::Sample(const FString& Folder)
+{
+    const double Started = FPlatformTime::Seconds();
+    ON_SCOPE_EXIT { Milliseconds = 1000. * (FPlatformTime::Seconds() - Started); };
+    Error = TEXT("无法读取六米样板灯具，请检查场景文件");
+    FString Json;
+    TSharedPtr<FJsonObject> Scene;
+    const TArray<TSharedPtr<FJsonValue>>* Fixtures = nullptr;
+    double Half = 0, Lip = 0, Pitch = 0;
+    if (Cancel.Load() || !FFileHelper::LoadFileToString(Json, *(Folder / TEXT("scene.json"))) ||
+        !FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Json), Scene) || !Scene ||
+        !Scene->TryGetNumberField(TEXT("half_width"), Half) || !Scene->TryGetNumberField(TEXT("first_lip"), Lip) ||
+        !Scene->TryGetNumberField(TEXT("pitch"), Pitch) || Half <= 0 || Pitch <= 0 ||
+        !Scene->TryGetArrayField(TEXT("fixtures"), Fixtures) || !Fixtures) return false;
+    auto Grid = MakeShared<FFarmTransfer>();
+    constexpr int32 Roof = FFarmLighting::Roof;
+    Grid->Strips.SetNum(Roof + 1);
+    Grid->Lanes.Add({0.f, 0, Roof + 1});
+    for (int32 I = 0; I < Roof; ++I)
+    {
+        FFarmStrip& Row = Grid->Strips[I];
+        Row.Side = I < 6 ? -1.f : 1.f;
+        Row.Face = Row.Side * Half * 100.f;
+        Row.Lip = 100.f * (Lip + (I % 6) * Pitch);
+    }
+    for (const auto& Value : *Fixtures)
+    {
+        const auto Info = Value->AsObject();
+        if (!Info) return false;
+        const int32 Group = Info->GetIntegerField(TEXT("group"));
+        if (!Grid->Strips.IsValidIndex(Group) || Info->GetArrayField(TEXT("center")).Num() != 3 ||
+            !Grid->Strips[Group].Add(VectorFrom(*Info, TEXT("center")) * 100.,
+                100 * Info->GetNumberField(TEXT("width")), 100 * Info->GetNumberField(TEXT("height")), 0)) return false;
+    }
+    for (auto& S : Grid->Strips)
+    {
+        if (S.Bays.IsEmpty()) return false;
+        S.Finish();
+    }
+    return Compute(Grid, Folder, nullptr);
 }
 
 bool FFarmLighting::Load(AFarmMode* Owner, const FJsonObject& Scene, const FString& GeometryPath)
@@ -233,7 +288,7 @@ bool FFarmLighting::Load(AFarmMode* Owner, const FJsonObject& Scene, const FStri
     float Factor = Showcase ? 1.12f : 1.f, Throw = 3.2f, InnerThrow = 1.35f;
     FString Json;
     TSharedPtr<FJsonObject> Bake;
-    const bool UseBounce = FParse::Param(Cmd, TEXT("Bounce"));
+    const bool UseBounce = !Raster && FParse::Param(Cmd, TEXT("Bounce"));
     float Shoulder = 0;
     if (Tubes && !UseBounce) FParse::Value(Cmd, TEXT("Shoulder="), Shoulder);
     if (!FMath::IsFinite(Shoulder) || Shoulder < 0 || Shoulder > 1) return false;
@@ -270,7 +325,7 @@ bool FFarmLighting::Load(AFarmMode* Owner, const FJsonObject& Scene, const FStri
     const float Half = Scene.GetNumberField(TEXT("half_width"));
     if (!FMath::IsFinite(Throw + InnerThrow + Factor + RackCd + TopCd + Density) ||
         Throw <= 0 || InnerThrow <= 0 || Factor < 0 || RackCd < 0 || TopCd < 0 || Density < 0) return false;
-    if (Density > 0) AddScattering(Owner, Density);
+    if (Density > 0 && !Raster) AddScattering(Owner, Density);
     float Mix = 0;
     if (Showcase) FParse::Value(Cmd, TEXT("RedMix="), Mix);
     if (Mix < 0 || Mix > 1 || !FMath::IsFinite(Mix)) return false;
@@ -301,6 +356,17 @@ bool FFarmLighting::Load(AFarmMode* Owner, const FJsonObject& Scene, const FStri
             const float Height = Info.GetNumberField(TEXT("height"));
             if (Width <= 0 || Height <= 0) return false;
             const FVector P = VectorFrom(Info, TEXT("center"));
+            if (Raster)
+            {
+                const int32 Group = Info.GetIntegerField(TEXT("group"));
+                if (Group < 0 || Group > Roof) return false;
+                const bool Top = Group == Roof;
+                const float Power = Top ? TopCd : RackCd;
+                const float Loss = Reduction(Group, P.X);
+                Groups[Group].Luminance = DarkLens ? 0.f : Power / Height * (Top ? 1.f : Cover);
+                Groups[Group].Sources.Add({nullptr, Power * Width, Loss});
+                continue;
+            }
             const FVector N = Bounce ? VectorFrom(Info, TEXT("normal")).GetSafeNormal() : FVector::DownVector;
             const FVector Axis = FMath::Abs(N.X) > .95 ? FVector::RightVector : FVector::ForwardVector;
             const FRotator Rotation = FRotationMatrix::MakeFromXY(N, Axis).Rotator();
@@ -367,14 +433,33 @@ bool FFarmLighting::Load(AFarmMode* Owner, const FJsonObject& Scene, const FStri
             }
             Light->RegisterComponent();
         }
-        UE_LOG(LogFarm, Display, TEXT("Rect lights: count=%d indirect=%d rack=%.2f top=%.2f cd/m"),
-               Fixtures.Num(), Bounce, RackCd, TopCd);
+        UE_LOG(LogFarm, Display, TEXT("%s: count=%d indirect=%d rack=%.2f top=%.2f cd/m"),
+               Raster ? TEXT("Deferred strips") : TEXT("Rect lights"), Fixtures.Num(), Bounce, RackCd, TopCd);
         return true;
     };
     if (!Scene.HasField(TEXT("fixtures")) || !Populate(Scene.GetArrayField(TEXT("fixtures")), false))
     {
         UE_LOG(LogFarm, Error, TEXT("Missing fixture table. Regenerate the farm with ue.export."));
         return false;
+    }
+    if (Raster)
+    {
+        if (!Prepared)
+        {
+            FFarmLightingJob Job;
+            Job.ThrowMetres = FVector2f(Throw, InnerThrow);
+            if (!Job.Sample(GeometryPath))
+            {
+                UE_LOG(LogFarm, Error, TEXT("Sample lighting: %s"), *Job.Error);
+                return false;
+            }
+            Prepared = MoveTemp(Job.Output);
+        }
+        if (Prepared->ThrowCm != FVector2f(Throw, InnerThrow) * 100.f) return false;
+        for (int32 I = 0; I <= Roof; ++I)
+            for (auto& Bay : Prepared->Strips[I].Bays) Bay.Loss = Reduction(I, .01 * Bay.X);
+        Raster->Install(Prepared.ToSharedRef(), Spectrum(false, Mix)*RackCd, Spectrum(true, Mix)*TopCd,
+                          Shoulder, Density, Throw, InnerThrow, Cover);
     }
     if (UseBounce)
     {
@@ -387,11 +472,6 @@ bool FFarmLighting::Load(AFarmMode* Owner, const FJsonObject& Scene, const FStri
     }
     FString Only, Levels;
     Set(TEXT("All"), 1);
-    if (FParse::Value(Cmd, TEXT("Only="), Only))
-    {
-        Set(TEXT("All"), 0);
-        if (Only != TEXT("None") && !Set(Only, 1)) return false;
-    }
     if (FParse::Value(Cmd, TEXT("Levels="), Levels, false))
     {
         TArray<FString> Values;
@@ -399,6 +479,11 @@ bool FFarmLighting::Load(AFarmMode* Owner, const FJsonObject& Scene, const FStri
         if (Values.Num() != Roof + 1) return false;
         for (int32 I = 0; I <= Roof; ++I)
             if (!Values[I].IsNumeric() || !Set(Name(I), FCString::Atod(*Values[I]))) return false;
+    }
+    if (FParse::Value(Cmd, TEXT("Only="), Only))
+    {
+        Set(TEXT("All"), 0);
+        if (!Only.Equals(TEXT("None"), ESearchCase::IgnoreCase) && !Set(Only, 1)) return false;
     }
     return true;
 }

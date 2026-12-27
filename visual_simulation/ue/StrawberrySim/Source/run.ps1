@@ -120,6 +120,7 @@ if ($Materials) {
     if ($Options -contains '-AircraftMaterials') { $Flags += '-AircraftMaterials' }
     if ($Options -contains '-FixtureMaterials') { $Flags += '-FixtureMaterials' }
     if ($Options -contains '-ShutterMaterial') { $Flags += '-ShutterMaterial' }
+    if ($Options -contains '-RotorMaterials') { $Flags += '-RotorMaterials' }
     Invoke-Viewer 'materials' $Flags
 }
 if ($Capture -or $Game) {
@@ -208,6 +209,8 @@ if ($Package) {
                     Copy-Item "$Project\Source\ExploreFast.cmd" $Root
                 }
                 Copy-Item "$Project\Source\Explore.cmd" $Root
+                Copy-Item "$Project\Source\ExploreRaster.cmd" $Root
+                Copy-Item "$Project\Source\ExploreHardware.cmd" $Root
                 Copy-Item "$Project\Content\Explore\OFL.txt" "$Root\Explore-Fonts.txt"
             }
             $WindowScript = $WindowScript.Replace("'-Detail'", "'-Sample'").Replace("'-View=follow'", "'-View=stroll'")

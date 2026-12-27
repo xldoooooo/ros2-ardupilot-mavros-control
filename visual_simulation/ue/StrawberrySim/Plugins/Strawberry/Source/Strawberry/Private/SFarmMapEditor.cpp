@@ -59,6 +59,7 @@ void SFarmMapEditor::Construct(const FArguments&, const FString& TemplateDir, co
                 .OnTextCommitted(this, &SFarmMapEditor::TextCommitted)
         ]
     ];
+    ReadLamps(FPaths::GetPath(Templates) / TEXT("site/scene.json"));
     Load(InitialFile.IsEmpty() ? Templates / TEXT("fuyang.json") : InitialFile);
     if (!FFarmMarkings::ReadCells(FPaths::GetPath(Templates), TagCells))
         Notify(TEXT("未找到有效的标签字典，请检查 site/marks.bin"), true);
@@ -74,6 +75,7 @@ bool SFarmMapEditor::Load(const FString& File, bool bBlank)
         return false;
     }
     CurrentFile = File;
+    NextFile.Reset();
     CurrentPreset = INDEX_NONE;
     NextPreset = INDEX_NONE;
     for (int32 I=0; I<PresetCount; ++I)
@@ -114,12 +116,22 @@ bool SFarmMapEditor::Load(const FString& File, bool bBlank)
     return true;
 }
 
+bool SFarmMapEditor::OpenFile(const FString& File)
+{
+    if (!bDirty) return Load(File);
+    NextPreset = INDEX_NONE;
+    NextFile = File;
+    Show(Dialog::Replace);
+    return false;
+}
+
 void SFarmMapEditor::OpenPreset(int32 Index, bool Discard)
 {
     if (Index < 0 || Index >= PresetCount || !Available[Index]) return;
     if (bDirty && !Discard)
     {
         NextPreset = Index;
+        NextFile.Reset();
         Show(Dialog::Replace);
         return;
     }
@@ -148,6 +160,7 @@ bool SFarmMapEditor::Write(const FString& File, bool bExport, bool bApply)
 {
     if (!CanWrite(File)) { DialogError = TEXT("内置布局目录只读，请另存到用户目录"); return false; }
     FFarmMap Saved = Draft.Map;
+    Saved.Validate();
     const bool bInvalid = !Saved.Issues.IsEmpty();
     if (bInvalid && (bExport || bApply))
     {
@@ -279,17 +292,27 @@ void SFarmMapEditor::Accept()
             DialogError = TEXT("请输入本地 JSON 文件路径");
             return;
         }
-        if (!Load(FPaths::IsRelative(Text) ? Folder / Text : Text)) return;
+        if (!OpenFile(FPaths::IsRelative(Text) ? Folder / Text : Text)) return;
     }
     else if (Modal == Dialog::Apply)
     {
+        if (!Draft.Map.Root || !Draft.Map.Issues.IsEmpty()) return;
         if (bDirty)
         {
-            if (!Write(Folder / (Suggested() + TEXT(".json")), false, true)) return;
+            FString Stem = Folder / Suggested();
+            if (FPaths::FileExists(Stem + TEXT(".json")))
+                Stem += TEXT("-") + FGuid::NewGuid().ToString(EGuidFormats::Digits).Left(8);
+            if (!Write(Stem + TEXT(".json"), false, true)) return;
         }
         else { Result = CurrentFile; bDone = true; }
     }
-    else if (Modal == Dialog::Replace) return OpenPreset(NextPreset,true);
+    else if (Modal == Dialog::Replace)
+    {
+        if (NextPreset != INDEX_NONE) return OpenPreset(NextPreset,true);
+        const FString File = NextFile;
+        Load(File);
+        return;
+    }
     else if (Modal == Dialog::Cancel) { Result.Reset(); bDone = true; }
     else if (Modal == Dialog::Delete)
     {
@@ -302,7 +325,7 @@ void SFarmMapEditor::Accept()
 
 void SFarmMapEditor::Back()
 {
-    if (Modal == Dialog::Replace) Show(Dialog::Templates);
+    if (Modal == Dialog::Replace) Show(NextPreset != INDEX_NONE ? Dialog::Templates : Dialog::Library);
     else if (Modal != Dialog::None) Show(Dialog::None);
     else if (Tool != EFarmMapKind::None) Tool = EFarmMapKind::None;
     else if (bDirty) Show(Dialog::Cancel);
@@ -445,6 +468,7 @@ int32 SFarmMapEditor::ButtonAt(FVector2f Point) const
 
 void SFarmMapEditor::Do(Command Action, int32 Index)
 {
+    MessageUntil = 0;
     using C = Command;
     using K = EFarmMapKind;
     const auto Pick = Draft.Pick;
@@ -455,8 +479,15 @@ void SFarmMapEditor::Do(Command Action, int32 Index)
     case C::New: return Show(Dialog::Templates);
     case C::Load: return Show(Dialog::Library);
     case C::Save: if (M.Root) Show(Dialog::Save, Suggested()); return;
-    case C::Export:
-        if (!M.Issues.IsEmpty() || !M.Root) return OpenPanel(Panel::Checks);
+    case C::Apply: case C::Export:
+        if (!M.Root) return OpenPanel(Panel::Checks);
+        M.Validate();
+        if (!M.Issues.IsEmpty())
+        {
+            Notify(TEXT("检查未通过，只能另存为草稿。") + M.Issues[0].Message, true);
+            return OpenPanel(Panel::Checks);
+        }
+        if (Action == C::Apply) return Show(Dialog::Apply);
         return Show(Dialog::Export, Suggested());
     case C::Undo: case C::Redo:
         if (Draft.Undo(Action == C::Redo))
@@ -467,9 +498,6 @@ void SFarmMapEditor::Do(Command Action, int32 Index)
         }
         return;
     case C::Cancel: return Back();
-    case C::Apply:
-        if (!M.Issues.IsEmpty() || !M.Root) return OpenPanel(Panel::Checks);
-        return Show(Dialog::Apply);
     case C::Tab: return OpenPanel(Panel(Index));
     case C::Field: case C::Minus: case C::Plus:
     {
@@ -511,6 +539,11 @@ void SFarmMapEditor::Do(Command Action, int32 Index)
         if (Action == C::Copy) Draft.Duplicate();
         else Draft.Rotate(90);
         Changed();
+        if (Action == C::Copy && Pick != Draft.Pick)
+        {
+            if (Pick.Kind == K::Rack) Fit();
+            Notify(TEXT("已复制    /    ") + M.Name(Draft.Pick));
+        }
         return OpenPanel(Panel::Object);
     case C::Remove:
         if (!Valid || Pick.Kind == K::Aisle) return Notify(TEXT("请先选择可删除的对象"));
@@ -526,10 +559,10 @@ void SFarmMapEditor::Do(Command Action, int32 Index)
         }
         return;
     case C::Template: return OpenPreset(Index);
-    case C::OpenFile: if (Library.IsValidIndex(Index)) Load(Library[Index]); return;
+    case C::OpenFile: if (Library.IsValidIndex(Index)) OpenFile(Library[Index]); return;
     case C::Path: return Show(Dialog::Path);
     case C::Accept: return Accept();
-    case C::Dismiss: return Show(Modal == Dialog::Replace ? Dialog::Templates : Dialog::None);
+    case C::Dismiss: return Back();
     case C::LibraryPage:
         FileFirst = FMath::Clamp(FileFirst + Index * FilesPerPage, 0, FMath::Max(0, Library.Num() - FilesPerPage));
         return;
@@ -546,15 +579,28 @@ void SFarmMapEditor::Drag(FVector2f Point, bool bFree)
     if (!bDrag || (!bDragging && (Point - Down).SizeSquared() < 9)) return;
     if (!bDragging) Draft.Begin(Draft.Scope());
     bDragging = true;
-    auto XY = Handle < 0 ? StartCentre + World(Point) - World(Down) : World(Point);
-    if (!bFree && Draft.Snap > 0) XY = {FMath::GridSnap(XY.X, Draft.Snap), FMath::GridSnap(XY.Y, Draft.Snap)};
-    Draft.MoveTo(XY, Handle);
+    if (Draft.Pick.Kind == EFarmMapKind::Rack)
+    {
+        if (!Draft.DragRack(World(Point) - World(Down), bFree))
+        {
+            Draft.CancelDrag();
+            bDragging = false;
+            return BuildFields();
+        }
+    }
+    else
+    {
+        auto XY = Handle < 0 ? StartCentre + World(Point) - World(Down) : World(Point);
+        if (!bFree && Draft.Snap > 0) XY = {FMath::GridSnap(XY.X, Draft.Snap), FMath::GridSnap(XY.Y, Draft.Snap)};
+        Draft.MoveTo(XY, Handle);
+    }
     Draft.Map.Validate();
     BuildFields();
 }
 
 FReply SFarmMapEditor::OnMouseButtonDown(const FGeometry& G, const FPointerEvent& E)
 {
+    if (bDrag || bPan) return FReply::Handled();
     Pointer = Down = FarmMapUI::Point(G, E);
     Pressed = Focus = ButtonAt(Pointer);
     if (Modal == Dialog::None && Focus < 0 && Pointer.X >= Left && Pointer.X <= Right &&
@@ -591,6 +637,7 @@ FReply SFarmMapEditor::OnMouseButtonDown(const FGeometry& G, const FPointerEvent
 
 FReply SFarmMapEditor::OnMouseButtonUp(const FGeometry& G, const FPointerEvent& E)
 {
+    if (bDrag && E.GetEffectingButton() != EKeys::LeftMouseButton) return FReply::Handled();
     Pointer = FarmMapUI::Point(G, E);
     if (bPan || bDrag)
     {
@@ -609,15 +656,28 @@ FReply SFarmMapEditor::OnMouseButtonUp(const FGeometry& G, const FPointerEvent& 
     return FReply::Handled();
 }
 
-void SFarmMapEditor::OnMouseCaptureLost(const FCaptureLostEvent&)
+void SFarmMapEditor::CancelDrag()
 {
-    if (bDragging) Changed();
+    if (bDragging)
+    {
+        Draft.CancelDrag();
+        BuildFields();
+        Notify(TEXT("已取消移动"));
+    }
+    if (bPan) Centre = StartCentre;
     bPan = bDrag = bDragging = false;
     Pressed = Handle = INDEX_NONE;
 }
 
+void SFarmMapEditor::OnMouseCaptureLost(const FCaptureLostEvent&)
+{
+    CancelDrag();
+}
+
 FReply SFarmMapEditor::OnMouseMove(const FGeometry& G, const FPointerEvent& E)
 {
+    // A hover refresh has no held button. It must not move a captured edit.
+    if (bDrag && !E.IsMouseButtonDown(EKeys::LeftMouseButton)) return FReply::Handled();
     Pointer = FarmMapUI::Point(G, E);
     if (bPan || bDrag) Drag(Pointer, E.IsShiftDown());
     else
@@ -653,6 +713,11 @@ FReply SFarmMapEditor::OnKeyDown(const FGeometry&, const FKeyEvent& E)
 {
     using C = Command;
     const FKey Key = E.GetKey();
+    if ((bDrag || bPan) && Key == EKeys::Escape)
+    {
+        CancelDrag();
+        return FReply::Handled().ReleaseMouseCapture();
+    }
     if (bDrag || bPan) return FReply::Handled();
     if (Key == EKeys::Escape) { if (!E.IsRepeat()) Back(); }
     else if (Key == EKeys::Tab && !Zones.IsEmpty())

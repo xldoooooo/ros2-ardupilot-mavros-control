@@ -171,6 +171,14 @@ struct Reader
         M.South = Number(H, TEXT("south_y_m"));
         M.North = Number(H, TEXT("north_y_m"));
         M.Height = Number(H, TEXT("height_m"));
+        // At 2^17 cm a float spacing exceeds our .01 cm fixture check.
+        // Even an invalid draft reaches Fit and the lamp preview, before
+        // the assembly budget is checked. Keep the previous document intact.
+        if (!M.WithinLampPrecision())
+        {
+            Error = TEXT("厂房边界或净高超出本机灯位精度范围，请检查米制坐标");
+            return;
+        }
         Path = TEXT("pad");
         M.Pad = {Number(P, TEXT("x")), Number(P, TEXT("y"))};
         M.Radius = Number(P, TEXT("radius_m"));

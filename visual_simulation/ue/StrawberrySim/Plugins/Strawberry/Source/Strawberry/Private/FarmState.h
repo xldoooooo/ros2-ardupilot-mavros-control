@@ -20,18 +20,32 @@ struct FFarmRig
 
 bool ReadHeader(const FString& Line, const FString& Farm, FFarmFrame& Frame, const FFarmRig* Rig = nullptr);
 
+// Viewer-only metadata. A recording and the passive observer share the same
+// scene identity checks without altering the research receiver's protocol.
+namespace FarmViewer
+{
+bool ReadRecordedHeader(const FString& Line, const FString& Farm, FFarmFrame& Frame, TSharedPtr<FJsonObject>& Row);
+bool Integer(const FJsonObject& Row, const TCHAR* Key, int64& Value);
+bool BindText(const FJsonObject& Row, const TCHAR* Key, FString& Expected, int32 Length = 0);
+const TCHAR* GeometryMismatch(const FJsonObject& Header, const FJsonObject& Scene, bool& Legacy);
+}
+
 class FReceiver
 {
 public:
     ~FReceiver();
     bool Connect(int32 Port);
     bool Announce(const FString& Farm, const FString& Layout, TSharedPtr<FFarmRig> Rig);
-    // Return 1 for a full message, 0 for a partial message, -1 when closed.
-    int32 Poll(const FString& Farm, FFarmFrame& Frame, TArray<uint8>& Payload);
+    // 1 complete, 0 partial, -1 closed, -2 invalid. Only the read-only viewer
+    // requests the parsed header to check it against its selected scene.
+    int32 Poll(const FString& Farm, FFarmFrame& Frame, TArray<uint8>& Payload,
+               TSharedPtr<FJsonObject>* ObserverHeader = nullptr);
+    const TCHAR* ObserverMismatch(const FJsonObject& Header, const FFarmFrame& Frame);
     bool Send(uint32 Index, TArrayView<const uint8> Jpeg);
     bool Send(const FFarmCapture& Capture, TArrayView<const uint8> Jpeg,
               const FString& Error = FString());
 private:
+    FString ObserverSession, ObserverSource, ObserverRun, ObserverPlan, ObserverRig;
     // Header and payload must stay adjacent when several encoders finish together.
     FCriticalSection WriteMutex;
     bool Write(const uint8* Data, int32 Size);

@@ -11,7 +11,7 @@ public class Strawberry : ModuleRules
             PublicSystemLibraries.Add("dxgi.lib");
         PrivateDependencyModuleNames.AddRange(new[] {
             "ProceduralMeshComponent", "Json", "ImageWrapper", "ImageCore", "Sockets",
-            "Networking", "RenderCore", "RHI", "MeshDescription", "StaticMeshDescription",
+            "Networking", "RenderCore", "Renderer", "RHI", "MeshDescription", "StaticMeshDescription",
             "Slate", "SlateCore", "InputCore", "ApplicationCore", "OpenSSL"
         });
     }

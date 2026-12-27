@@ -62,6 +62,20 @@ def build(name):
     def scalar(key, value, y):
         return node("ScalarParameter", -1280, y, parameter_name=key, default_value=value)
 
+    def rotor_light(normal, view, base, rough, resin):
+        # Each rotor gets its own zero-default values on the raster path only.
+        inputs = {}
+        for i, label in enumerate(("NegativeRGB", "NegativeDir", "PositiveRGB", "PositiveDir",
+                                   "CeilingRGB", "CeilingDir")):
+            inputs[label] = node("VectorParameter", -1290, 990 + 200*i, parameter_name="Rotor" + label,
+                                 default_value=ue.LinearColor(0, 0, 0, 0),
+                                 use_custom_primitive_data=True, primitive_data_index=4*i)
+        glints = node("ScalarParameter", -1290, 2200, parameter_name="RotorSpecularOn",
+                      default_value=0, use_custom_primitive_data=True, primitive_data_index=24)
+        return custom(970, (SHADERS / "RotorLight.ush").read_text(),
+                      N=normal, V=view, Albedo=base, Roughness=rough, Resin=resin,
+                      SpecularOn=glints, **inputs)
+
     def uv(index, y):
         return node("TextureCoordinate", -1600, y, coordinate_index=index)
 
@@ -81,29 +95,38 @@ def build(name):
         resin = scalar("Resin", 0, -960)
         normal = node("PixelNormalWS", -1260, -300)
         view = node("CameraVectorWS", -1260, -165)
-        put(custom(-700, "return lerp(float3(.011,.018,.027),float3(.16,.167,.176),P);", P=resin), "BASE_COLOR")
-        put(scalar("Gloss", .07, -550), "ROUGHNESS")
+        base = custom(-700, "return lerp(float3(.011,.018,.027),float3(.16,.167,.176),P);", P=resin)
+        rough = scalar("Gloss", .07, -550)
+        put(base, "BASE_COLOR")
+        put(rough, "ROUGHNESS")
         put(custom(-300, "return lerp(.23,.34,P) + .45 * pow(1 - saturate(dot(N,V)), 4);", 1,
                    P=resin, N=normal, V=view), "OPACITY")
         put(scalar("Specular", .55, -10), "SPECULAR")
-        put(custom(300, (SHADERS / "Studio.ush").read_text(), N=normal, V=view,
-                   PointCm=node("WorldPosition", -1580, 180),
-                   Origin=node("VectorParameter", -1280, 360, parameter_name="StudioOrigin",
-                               default_value=ue.LinearColor(0, 0, 0, 1))), "EMISSIVE_COLOR")
+        studio = custom(300, (SHADERS / "Studio.ush").read_text(), N=normal, V=view,
+                        PointCm=node("WorldPosition", -1580, 180),
+                        Origin=node("VectorParameter", -1280, 360, parameter_name="StudioOrigin",
+                                    default_value=ue.LinearColor(0, 0, 0, 1)))
+        light = rotor_light(normal, view, base, rough, resin)
+        put(custom(580, "return Studio + P * LightRGB;", Studio=studio, P=resin, LightRGB=light),
+            "EMISSIVE_COLOR")
     elif name == "Shutter":
         material.set_editor_property("shading_model", ue.MaterialShadingModel.MSM_DEFAULT_LIT)
         resin = scalar("Resin", 0, -960)
-        put(custom(-1150, "return lerp(Atlas,float3(.16,.167,.176),P);", Atlas=atlas, P=resin), "BASE_COLOR")
-        put(custom(-920, "return lerp(clamp(Relief.g,.13,.95),.14,P);", 1, Relief=relief, P=resin), "ROUGHNESS")
+        base = custom(-1150, "return lerp(Atlas,float3(.16,.167,.176),P);", Atlas=atlas, P=resin)
+        rough = custom(-920, "return lerp(clamp(Relief.g,.13,.95),.14,P);", 1, Relief=relief, P=resin)
+        put(base, "BASE_COLOR")
+        put(rough, "ROUGHNESS")
         put(custom(-730, "return lerp(.50,.55,P);", 1, P=resin), "SPECULAR")
         profile = node("TextureObjectParameter", -1740, 680, parameter_name="Profile", texture=default)
+        view = node("CameraVectorWS", -1340, -350)
         image = custom(-200, (SHADERS / "Shutter.ush").read_text(), 4,
                        PointXY=uv(1,-90), PointZR=uv(2,40), Kind=kind, Profile=profile,
                        Sweep=scalar("Sweep", 1, 180), HalfZ=scalar("HalfZ", 5, 330), Resin=resin,
-                       V=node("CameraVectorWS", -1340, -350), SceneZ=node("SceneDepth", -1320, 500),
+                       V=view, SceneZ=node("SceneDepth", -1320, 500),
                        PixelZ=node("PixelDepth", -1320, 630))
         put(custom(100, "return Image.xyz;", Image=image), "NORMAL")
         put(custom(300, "return Image.w;", 1, Image=image), "OPACITY")
+        put(rotor_light(node("PixelNormalWS", -1620, 870), view, base, rough, resin), "EMISSIVE_COLOR")
     else:
         coord = uv(0, -515)
         if moving:
@@ -228,6 +251,8 @@ def build_print():
 models = ("Farm", "Plant", "Berry", "Glass", "Shutter", "Optics")
 if "-ShutterMaterial" in ue.SystemLibrary.get_command_line():
     models = ("Shutter",)
+elif "-RotorMaterials" in ue.SystemLibrary.get_command_line():
+    models = ("Shutter", "Optics")
 elif "-AircraftMaterials" in ue.SystemLibrary.get_command_line():
     models = ("Optics",)
 elif "-FixtureMaterials" in ue.SystemLibrary.get_command_line():

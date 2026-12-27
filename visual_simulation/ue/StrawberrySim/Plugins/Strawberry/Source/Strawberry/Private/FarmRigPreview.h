@@ -18,8 +18,10 @@ public:
     // The host supplies only connection state. No receiver or control path is shared.
     void SetObserver(bool bLinked, int32 Connections);
     void SetAnchors(const TMap<FString,FTransform>& Anchors);
-    // Call on the game thread after applying the current replay state.
-    void Update();
+    // Resolve all the cameras before selecting crops, lights and shadow
+    // casters. CaptureScene queues its render immediately, including warmups.
+    void Prepare();
+    void Capture();
     // Active lens positions in UE world centimetres, valid through this tick.
     const TArray<FVector>& Eyes() const;
     void Close();

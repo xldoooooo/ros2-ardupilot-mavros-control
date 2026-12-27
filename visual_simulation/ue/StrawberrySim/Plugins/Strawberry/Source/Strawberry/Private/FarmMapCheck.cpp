@@ -62,6 +62,18 @@ bool Contract(const FFarmMap& Base)
     D->RemoveField(TEXT("opacity"));
     Source->SetBoolField(TEXT("draft"),true);
     if (Probe.ReadDocument(Source,Error) || !Probe.ReadDocument(Source,Error,true) || !Probe.LoadedDraft) return false;
+    for (const TCHAR* Field : {TEXT("east_x_m"), TEXT("north_y_m"), TEXT("height_m")})
+    {
+        auto Large = MakeShared<FJsonObject>();
+        FJsonObject::Duplicate(Base.Root, Large);
+        Large->GetObjectField(TEXT("hall"))->SetNumberField(Field, 3.e10);
+        for (bool Draft : {false, true})
+            if (Probe.ReadDocument(Large, Error, Draft) || Error.IsEmpty() || Probe.Root != Source) return false;
+    }
+    auto Tall = MakeShared<FJsonObject>();
+    FJsonObject::Duplicate(Base.Root, Tall);
+    Tall->GetObjectField(TEXT("hall"))->SetNumberField(TEXT("height_m"), 20.);
+    if (!Probe.ReadDocument(Tall, Error) || Probe.Height != 20.) return false;
     UE_LOG(LogTemp, Display, TEXT("MapCheck contract passed: defects, boundaries, clearance, selected levels and routes"));
     return true;
 }
@@ -335,9 +347,11 @@ bool SFarmMapEditor::CheckStep(int32 Step, const FString& Output)
     case 34: return Click(C::Path) && Modal==Dialog::Path;
     case 35:
         Type(FPaths::ConvertRelativePathToFull(Clean));
-        return Modal==Dialog::None && !bDirty && M.Issues.IsEmpty() && M.Tags[0].Defects.IsEmpty();
-    case 36: return Click(C::Apply) && Modal==Dialog::Apply;
-    case 37:
+        return Modal==Dialog::Replace && bDirty;
+    case 36:
+        return Click(C::Accept) && Modal==Dialog::None && !bDirty && M.Issues.IsEmpty() && M.Tags[0].Defects.IsEmpty();
+    case 37: return Click(C::Apply) && Modal==Dialog::Apply;
+    case 38:
     {
         FString Path;
         if (!Click(C::Accept) || !ConsumeResult(Path) || !FPaths::IsSamePath(Path,Clean)) return false;

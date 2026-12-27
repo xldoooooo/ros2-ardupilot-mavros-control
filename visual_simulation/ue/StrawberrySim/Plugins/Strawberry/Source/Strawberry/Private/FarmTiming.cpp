@@ -8,12 +8,46 @@
 #include "RenderTimer.h"
 #include "RenderingThread.h"
 #include "RHICommandList.h"
+#if PLATFORM_WINDOWS && !UE_BUILD_SHIPPING
+#include "IRenderCaptureProvider.h"
+#include "Misc/CoreDelegates.h"
+#include "Modules/ModuleManager.h"
+#include "ProfilingDebugging/CpuProfilerTrace.h"
+#endif
 
 void FFarmTiming::Begin(const FString& Output)
 {
     const TCHAR* Cmd = FCommandLine::Get();
     if (!FParse::Param(Cmd, TEXT("FarmTiming")))
     {
+#if PLATFORM_WINDOWS && !UE_BUILD_SHIPPING
+        // Separate offline display diagnostics. No sensor or external session.
+        FString Index, Stream;
+        const bool Trace = FParse::Param(Cmd, TEXT("FarmInsights"));
+        if ((Trace || FParse::Value(Cmd, TEXT("FarmRenderDoc="), Index)) && !FParse::Param(Cmd, TEXT("Research")) &&
+            (FParse::Param(Cmd, TEXT("Sample")) || FParse::Param(Cmd, TEXT("Explore"))) &&
+            !FParse::Param(Cmd, TEXT("Observe")) && !FParse::Param(Cmd, TEXT("ObserveCheck")) &&
+            !FParse::Value(Cmd, TEXT("Sensors="), Stream) && !FParse::Value(Cmd, TEXT("StatePort="), Stream))
+        {
+            if (Trace)
+            {
+                bTraceStep = FParse::Param(Cmd, TEXT("RenderOffscreen"));
+                return;
+            }
+            const int32 Requested = FCString::Atoi(*Index);
+            const FString File = FPaths::ConvertRelativePathToFull(Output / TEXT("frame.rdc"));
+            if (Requested < 0 || FString::FromInt(Requested) != Index || !FParse::Param(Cmd, TEXT("RenderOffscreen")) ||
+                !FParse::Param(Cmd, TEXT("AttachRenderDoc")) || !IRenderCaptureProvider::IsAvailable() ||
+                !FModuleManager::Get().IsModuleLoaded(TEXT("RenderDocPlugin")) || FPaths::FileExists(File))
+            {
+                UE_LOG(LogTemp, Error, TEXT("FarmRenderDoc requires an offline frame, loaded RenderDoc and a fresh output"));
+                return;
+            }
+            CaptureStep = Requested;
+            CaptureFile = File;
+            return;
+        }
+#endif
 #if WITH_PROFILEGPU
         if (FParse::Value(Cmd, TEXT("FarmPassTree="), TreeStep))
         {
@@ -61,6 +95,30 @@ void FFarmTiming::Begin(const FString& Output)
 // The engine records FrameTime, GPUTime, per-thread work and GPU/* passes.
 void FFarmTiming::Mark(int32 Step) const
 {
+#if PLATFORM_WINDOWS && !UE_BUILD_SHIPPING
+    // One marker per source row. Align the game-frame intervals without
+    // guessing the length of map loading, cuts, or renderer warmup.
+    TRACE_CPUPROFILER_EVENT_SCOPE_CONDITIONAL(FarmSourceStep, bTraceStep);
+    if (Step == CaptureStep)
+    {
+        // Bracket the normal rendering work without redrawing the viewport
+        // inside the actor tick or opening the capture UI.
+        UE_LOG(LogTemp, Display, TEXT("FarmRenderDoc step=%d output=%s"), Step, *CaptureFile);
+        ENQUEUE_RENDER_COMMAND(BeginFarmCapture)([File = CaptureFile](FRHICommandListImmediate& Cmd)
+        {
+            const bool Emit = GetEmitDrawEvents();
+            SetEmitDrawEvents(true);
+            IRenderCaptureProvider::Get().BeginCapture(&Cmd, 0, File);
+            const auto End = MakeShared<FDelegateHandle>();
+            *End = FCoreDelegates::OnEndFrameRT.AddLambda([End, Emit]()
+            {
+                IRenderCaptureProvider::Get().EndCapture(&FRHICommandListImmediate::Get());
+                SetEmitDrawEvents(Emit);
+                FCoreDelegates::OnEndFrameRT.Remove(*End);
+            });
+        });
+    }
+#endif
 #if WITH_PROFILEGPU
     // Capture the next RHI frame, separately from sustained CSV timing. Include compute queues.
     if (Step == TreeStep)

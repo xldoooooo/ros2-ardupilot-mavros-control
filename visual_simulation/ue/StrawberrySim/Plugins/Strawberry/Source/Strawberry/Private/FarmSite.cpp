@@ -1,11 +1,13 @@
 // Local exhibition scene. Only a structurally identical layout may bind recorded motion.
 #include "FarmSite.h"
+#include "FarmRaster.h"
 #include "FarmRecording.h"
 #include "FarmBinding.h"
 #include "FarmLibrary.h"
 #include "FarmMarkings.h"
 #include "FarmMesh.h"
 #include "FarmMode.h"
+#include "FarmExplore.h"
 #include "FarmProfile.h"
 #include "FarmSitePlan.h"
 #include "Camera/CameraActor.h"
@@ -19,6 +21,7 @@
 #include "Materials/MaterialInstanceDynamic.h"
 #include "ProceduralMeshComponent.h"
 #include "RenderUtils.h"
+#include "StaticMeshResources.h"
 #include "Serialization/JsonSerializer.h"
 
 namespace FarmSiteData
@@ -73,6 +76,7 @@ struct FGroup
     FObject Part;
     TArray<FTransform> Transforms;
     TArray<float> Bases;
+    TArray<int32> Circuits;
     UMaterialInstanceDynamic* Lamp = nullptr;
 };
 
@@ -345,12 +349,20 @@ bool FFarmSite::Build(AFarmMode& Owner, FString& Error)
             float Base = 0;
             if (!Binding.Place(Item, *Part, Base, Error)) return false;
             Group.Bases.Add(Base);
+            Group.Circuits.Add(Lights.Index(Item));
         }
     }
     if (!Lights.Valid()) { Error = TEXT("灯具信息不完整"); return false; }
     const int32 Addresses = Binding.Indices.Num();
     auto* Indices = JointTable(Binding.Indices);
     if (!Indices) { Error = TEXT("场景关节总数超出贴图容量"); return false; }
+    if (FarmRaster() && Map.Lights)
+    {
+        Error = TEXT("照明布局与当前场地不一致，请重新应用布局");
+        if (!LightingData) return false;
+        Raster = FSceneViewExtensions::NewExtension<FFarmRaster>(Owner.GetWorld(), Owner.Table.Get(), Indices);
+        if (!Lights.Attach(Raster.ToSharedRef(), LightingData.ToSharedRef())) return false;
+    }
     auto* Metal = HallSurface();
     auto* Floor = Slab.Make(Solid, *Root);
     auto* Leaves = Hall.Make(Plant, *Root);
@@ -424,6 +436,20 @@ bool FFarmSite::Build(AFarmMode& Owner, FString& Error)
                                  HasFruit ? Berry : nullptr, Crop ? Level : INDEX_NONE,
                                  (Family && TraceMotion) ? &Family->JointLimits : nullptr);
                 if (!Mesh) { Error = TEXT("无效网格  ") + Name; return false; }
+                // The low-detail trough seals the service channel with a
+                // single face. Keep the open recess and its occlusion until
+                // the whole two-metre unit subtends a much smaller angle.
+                float Override = 0.f;
+                if (Raster && (Name == TEXT("bed") || Name.StartsWith(TEXT("bed-"))) &&
+                    !FParse::Value(FarmArguments(), TEXT("CloseLOD="), Override))
+                {
+                    auto* LOD = Mesh->GetRenderData();
+                    if (LOD && LOD->LODResources.Num() == 3)
+                    {
+                        LOD->ScreenSize[1].Default = .45f;
+                        LOD->ScreenSize[2].Default = .16f;
+                    }
+                }
                 if (!Crop && FParse::Param(FarmArguments(), TEXT("SurfaceCards"))) BuildFarmCards(Mesh);
             }
             auto* Batch = NewObject<UInstancedStaticMeshComponent>(Root);
@@ -451,7 +477,7 @@ bool FFarmSite::Build(AFarmMode& Owner, FString& Error)
                     {
                         const auto& T = Group.Transforms[I];
                         const float Radius = float(Bounds.SphereRadius * FarmBoundsScale * T.GetMaximumAxisScale());
-                        Family->Patches.Add({T, T.TransformPosition(Bounds.Origin), Radius, Group.Bases[I]});
+                        Family->Patches.Add({T, T.TransformPosition(Bounds.Origin), Radius, Group.Bases[I], Group.Circuits[I]});
                     }
                 }
             }
@@ -549,6 +575,12 @@ bool FFarmSite::UpdateCrops(const FVector& Eye, TConstArrayView<FVector> Cameras
     CropEyes.Append(Cameras.GetData(),Cameras.Num());
     CropProjection = Projection;
     const bool Test = FParse::Param(FarmArguments(),TEXT("SiteCheck"));
+    // Preserve curled leaves and their own shadows within the local
+    // three-tube footprint. A simpler shell can unfold under an oblique
+    // tube and expose a whole leaf at once. Move BOTH passes together.
+    double Near = Raster ? 362. : 0.;
+    if (Raster && FParse::Value(FarmArguments(), TEXT("FarmDetail="), Near))
+        Near = FMath::Clamp(Near, 0., 480.);
     int32 Totals[4] = {};
     int32 Moves = 0;
     int32 Active = 0, Pages = 0, Pool = 0, Largest = 0;
@@ -579,6 +611,19 @@ bool FFarmSite::UpdateCrops(const FVector& Eye, TConstArrayView<FVector> Cameras
                     const double Limit = Size[Next] * (Hold ? .92 : 1.);
                     if (FMath::Square(Patch.Radius) >= D2 * Limit * Limit) break;
                     ++Next;
+                }
+                if (Near > 0. && Next > 0)
+                {
+                    const double Reach = Near * (!Cut && Patch.Level == 0 ? 1.08 : 1.);
+                    for (const FVector& P : CropEyes)
+                    {
+                        const FVector D = Patch.Center - P;
+                        if (D.X*D.X + 5.*D.Y*D.Y + 4.*D.Z*D.Z <= Reach*Reach)
+                        {
+                            Next = 0;
+                            break;
+                        }
+                    }
                 }
             }
             ++Totals[Next];
@@ -671,6 +716,14 @@ bool FFarmSite::UpdateCrops(const FVector& Eye, TConstArrayView<FVector> Cameras
 
 void FFarmSite::Update(AFarmMode& Owner, const FVector& Eye, TConstArrayView<FVector> Cameras)
 {
+    FVector Lamp;
+    TArray<FVector,TInlineAllocator<5>> Active;
+    if (Owner.Explore && Owner.Explore->Spotlight.Eye(Lamp))
+    {
+        Active.Append(Cameras.GetData(), Cameras.Num());
+        Active.Add(Lamp);
+        Cameras = Active;
+    }
     Aisle = Walk.Aisle(bExternal ? Owner.Replay[Owner.Step].Position : Eye);
     const auto* Lens = Owner.Observer->GetCameraComponent();
     const float Angle = FMath::DegreesToRadians(.5f * FMath::Clamp(Lens->FieldOfView,5.f,170.f));
@@ -685,6 +738,27 @@ void FFarmSite::Update(AFarmMode& Owner, const FVector& Eye, TConstArrayView<FVe
         return;
     }
     Lights.Update(Eye, Cameras);
+    if (Raster)
+    {
+        FFarmShadow& Shadows = Raster->Shadow;
+        Shadows.BeginFrame();
+        // Level changes move instances between batches. Even a stationary
+        // camera needs new depth on every update of the organ texture.
+        for (const auto& Family : Crops)
+        {
+            for (const auto& Patch : Family.Patches)
+            {
+                const auto* Batch = Family.Levels[Patch.Batch].Component.Get();
+                if (Batch)
+                    Shadows.Add(Batch->GetStaticMesh(), Patch.Placement, Patch.Base, Patch.Circuit);
+            }
+        }
+        Raster->Aircraft(Owner.Body, Owner.Blades);
+        TArray<FVector,TInlineAllocator<6>> Receivers;
+        Receivers.Append(Cameras.GetData(), Cameras.Num());
+        if (const auto* Body = Owner.Body.FindRef(TEXT("airframe")).Get()) Receivers.Add(Body->GetComponentLocation());
+        Shadows.FinishFrame(Eye, Receivers);
+    }
     if (bExternal) Ambient.Update(Eye, MakeArrayView(&Owner.Replay[Owner.Step], 1), 0, Owner.Motion);
     else if (bRecorded) Ambient.Update(Eye, Owner.Replay, Owner.Step, Owner.Motion);
     else Ambient.Update(Eye, {}, INDEX_NONE, {}, Time);
@@ -694,6 +768,8 @@ void FFarmSite::Close()
 {
     Ambient.Close();
     Lights.Close();
+    Raster.Reset();
+    LightingData.Reset();
     if (StaticRoot.IsValid()) StaticRoot->Destroy();
     StaticRoot.Reset();
     Crops.Reset();

@@ -7,28 +7,154 @@
 #include "Misc/FileHelper.h"
 #include "Serialization/JsonSerializer.h"
 
-// The planting layout can stay identical after a hall mesh revision.
-// Legacy summaries lack these fields. Check each one when supplied.
-static bool SameHall(const FJsonObject& Summary, const FJsonObject& Scene)
+namespace
 {
-    if (Summary.HasField(TEXT("mesh_version")))
+// Capture once per volume. Only the pose index is kept after Open returns.
+struct FRecordedSession
+{
+    FString Session, Source, Rig, Run, Plan;
+    TArray<FString> Cameras;
+
+    const TCHAR* Check(const FJsonObject& Row, bool Summary, bool First)
     {
-        double Expected = 1, Actual = 0;
-        if (Scene.HasField(TEXT("mesh_version")) &&
-            (!Scene.HasTypedField<EJson::Number>(TEXT("mesh_version")) ||
-             !Scene.TryGetNumberField(TEXT("mesh_version"), Expected))) return false;
-        if (!Summary.HasTypedField<EJson::Number>(TEXT("mesh_version")) ||
-            !Summary.TryGetNumberField(TEXT("mesh_version"), Actual) || Actual != Expected ||
-            Actual < 1 || Actual > MAX_int32 || int32(Actual) != Actual) return false;
+        using FarmViewer::BindText;
+        const bool Flight = Row.HasField(TEXT("run_id"));
+        // A flight needs a matching summary, including its source clock origin.
+        if (!Summary && Flight != !Run.IsEmpty()) return TEXT("run_id");
+        auto Bind = [&](const TCHAR* Key, FString& Expected, int32 Length = 0)
+        {
+            if (!Row.HasField(Key)) return !Flight && Expected.IsEmpty();
+            // A legacy summary may omit a field supplied by every frame.
+            if (!First && Expected.IsEmpty()) return false;
+            return BindText(Row, Key, Expected, Length);
+        };
+        if ((!Summary && !Row.HasField(TEXT("session_id"))) || !Bind(TEXT("session_id"), Session)) return TEXT("session_id");
+        if (!Bind(TEXT("source"), Source) ||
+            (!Source.IsEmpty() && !Source.Equals(TEXT("replay"), ESearchCase::CaseSensitive))) return TEXT("source");
+        if (!Bind(TEXT("rig_hash"), Rig, 64)) return TEXT("rig_hash");
+        if (!Bind(TEXT("run_id"), Run)) return TEXT("run_id");
+        if (!Bind(TEXT("plan_hash"), Plan, 64)) return TEXT("plan_hash");
+        const TCHAR* Key = TEXT("camera_ids");
+        if (!Row.HasField(Key)) return Flight || !Cameras.IsEmpty() ? Key : nullptr;
+        const TArray<TSharedPtr<FJsonValue>>* Ids = nullptr;
+        if (!Row.TryGetArrayField(Key, Ids) || Ids->IsEmpty()) return Key;
+        const bool Capture = First && Cameras.IsEmpty();
+        if (!Capture && Ids->Num() != Cameras.Num()) return Key;
+        for (int32 I = 0; I < Ids->Num(); ++I)
+        {
+            const auto& Item = (*Ids)[I];
+            FString Id;
+            if (!Item || Item->Type != EJson::String || !Item->TryGetString(Id) || Id.IsEmpty()) return Key;
+            if (Capture)
+            {
+                // A legacy recording may lack the list. If supplied, check
+                // uniqueness once and preserve that order across volumes.
+                for (const FString& Seen : Cameras)
+                    if (Seen.Equals(Id, ESearchCase::CaseSensitive)) return Key;
+                Cameras.Add(MoveTemp(Id));
+            }
+            else if (!Id.Equals(Cameras[I], ESearchCase::CaseSensitive)) return Key;
+        }
+        return nullptr;
     }
-    if (Summary.HasField(TEXT("hall_hash")))
+
+    const TCHAR* Mismatch(const FRecordedSession& Other) const
     {
-        FString Expected, Actual;
-        if (!Scene.TryGetStringField(TEXT("hall_hash"), Expected) || Expected.Len() != 64 ||
-            !Summary.TryGetStringField(TEXT("hall_hash"), Actual) ||
-            !Actual.Equals(Expected, ESearchCase::CaseSensitive)) return false;
+        constexpr auto Exact = ESearchCase::CaseSensitive;
+        if (!Session.Equals(Other.Session, Exact)) return TEXT("session_id");
+        if (!Source.Equals(Other.Source, Exact)) return TEXT("source");
+        if (!Rig.Equals(Other.Rig, Exact)) return TEXT("rig_hash");
+        if (!Run.Equals(Other.Run, Exact)) return TEXT("run_id");
+        if (!Plan.Equals(Other.Plan, Exact)) return TEXT("plan_hash");
+        if (Cameras.Num() != Other.Cameras.Num()) return TEXT("camera_ids");
+        for (int32 I = 0; I < Cameras.Num(); ++I)
+            if (!Cameras[I].Equals(Other.Cameras[I], Exact)) return TEXT("camera_ids");
+        return nullptr;
     }
-    return true;
+};
+
+// A legacy recording can omit individual stamps, even for a whole
+// volume. Retain the first and last declared value of each clock.
+template<typename T>
+struct TRecordedRange
+{
+    T First = 0, Last = 0;
+    bool Present = false;
+
+    bool Advance(T Value)
+    {
+        if (Present && Value <= Last) return false;
+        if (!Present) First = Value;
+        Last = Value;
+        Present = true;
+        return true;
+    }
+
+    bool Append(const TRecordedRange& Next)
+    {
+        if (!Next.Present) return true;
+        if (!Advance(Next.First)) return false;
+        Last = Next.Last;
+        return true;
+    }
+};
+
+struct FRecordedClock
+{
+    TRecordedRange<double> Time, Seconds;
+    TRecordedRange<int64> Ns, SourceFrame;
+    int64 Origin = 0;
+    bool HasOrigin = false;
+
+    bool BindOrigin(int64 Value)
+    {
+        if (HasOrigin && Origin != Value) return false;
+        Origin = Value;
+        HasOrigin = true;
+        return true;
+    }
+
+    const TCHAR* Advance(const FJsonObject& Row, const FFarmFrame& Frame, int32 Local, int32 Global, bool Flight)
+    {
+        using FarmViewer::Integer;
+        int64 Value;
+        if (!Integer(Row, TEXT("frame"), Value) || Value != Local) return TEXT("frame");
+        if ((Flight || Row.HasField(TEXT("global_frame"))) &&
+            (!Integer(Row, TEXT("global_frame"), Value) || Value != Global)) return TEXT("global_frame");
+        if (!Row.HasTypedField<EJson::Number>(TEXT("t")) || !Time.Advance(Frame.Time)) return TEXT("t");
+
+        const bool HasNs = Flight || Row.HasField(TEXT("source_ns"));
+        if (HasNs && (!Integer(Row, TEXT("source_ns"), Value) || Value < 0 || !Ns.Advance(Value))) return TEXT("source_ns");
+        if ((Flight || Row.HasField(TEXT("source_frame"))) &&
+            (!Integer(Row, TEXT("source_frame"), Value) || Value < 0 || !SourceFrame.Advance(Value))) return TEXT("source_frame");
+        if (!Flight && !Row.HasField(TEXT("source_s"))) return nullptr;
+
+        double Stamp = 0;
+        if (!Row.HasTypedField<EJson::Number>(TEXT("source_s")) || !Row.TryGetNumberField(TEXT("source_s"), Stamp) ||
+            !FMath::IsFinite(Stamp) || !Seconds.Advance(Stamp)) return TEXT("source_s");
+        // Only pair stamps declared on this same row. plant_source_s may
+        // repeat for off-tick poses sharing a sparse state.
+        if (!HasNs) return nullptr;
+        // Match Python round(source_s * 1e9) exactly, including ties to even.
+        const double Scaled = FMath::Abs(Stamp * 1.e9);
+        if (!FMath::IsFinite(Scaled) || Scaled > 9007199254740991.) return TEXT("source_s");
+        int64 Rounded = int64(Scaled);
+        const double Fraction = Scaled - double(Rounded);
+        if (Fraction > .5 || (Fraction == .5 && (Rounded & 1))) ++Rounded;
+        if (!BindOrigin((Stamp < 0 ? -Rounded : Rounded) - Ns.Last)) return TEXT("source_s/source_ns/origin_source_ns");
+        return nullptr;
+    }
+
+    const TCHAR* Append(const FRecordedClock& Next)
+    {
+        if (!Time.Append(Next.Time)) return TEXT("t");
+        if (!Ns.Append(Next.Ns)) return TEXT("source_ns");
+        if (!SourceFrame.Append(Next.SourceFrame)) return TEXT("source_frame");
+        if (!Seconds.Append(Next.Seconds)) return TEXT("source_s");
+        if (Next.HasOrigin && !BindOrigin(Next.Origin)) return TEXT("origin_source_ns");
+        return nullptr;
+    }
+};
 }
 
 TSharedPtr<FFarmRecording> FFarmRecording::Open(const FString& Folder, const FString& Farm,
@@ -48,6 +174,35 @@ TSharedPtr<FFarmRecording> FFarmRecording::Open(const FString& Folder, const FSt
     TSharedPtr<FJsonObject> Root;
     const TArray<TSharedPtr<FJsonValue>>* List = nullptr;
     int32 Total = 0;
+    FRecordedSession Declared;
+    bool HasOrigin = false, Legacy = false;
+    int64 OriginNs = 0;
+    auto MatchSite = [&](const FJsonObject& Row, bool Manifest, bool& Old) -> const TCHAR*
+    {
+        const bool Flight = Row.HasField(TEXT("run_id"));
+        auto Matches = [&](const TCHAR* Key, const FString& Expected)
+        {
+            if (!Row.HasField(Key)) return Manifest && !Flight;
+            return Row.HasTypedField<EJson::String>(Key) &&
+                Row.GetStringField(Key).Equals(Expected, ESearchCase::CaseSensitive);
+        };
+        if ((Flight || Row.HasField(TEXT("scene"))) && !Matches(TEXT("scene"), Farm)) return TEXT("scene");
+        if (!Matches(TEXT("layout_id"), Layout)) return TEXT("layout_id");
+        if (!Matches(TEXT("layout_hash"), Hash)) return TEXT("layout_hash");
+        int64 Rev;
+        if ((!Manifest || Flight || Row.HasField(TEXT("layout_revision"))) &&
+            (!FarmViewer::Integer(Row, TEXT("layout_revision"), Rev) || Rev != Revision)) return TEXT("layout_revision");
+        bool Missing;
+        if (const TCHAR* Key = FarmViewer::GeometryMismatch(Row, Scene, Missing)) return Key;
+        if (Flight && Missing)
+        {
+            if (!Row.HasField(TEXT("mesh_version"))) return TEXT("mesh_version");
+            if (!Row.HasField(TEXT("hall_hash"))) return TEXT("hall_hash");
+            return TEXT("binding_hash");
+        }
+        Old |= Missing || !Flight;
+        return nullptr;
+    };
     if (Files.FileExists(*Summary))
     {
         FString Text;
@@ -55,9 +210,28 @@ TSharedPtr<FFarmRecording> FFarmRecording::Open(const FString& Folder, const FSt
             !FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Text), Root) || !Root ||
             !Root->TryGetArrayField(TEXT("volumes"), List) || List->IsEmpty() ||
             !Root->TryGetNumberField(TEXT("state_count"), Total) || Total <= 0) return nullptr;
-        if (!SameHall(*Root, Scene))
+        const TCHAR* Problem = MatchSite(*Root, true, Legacy);
+        if (!Problem) Problem = Declared.Check(*Root, true, true);
+        if (!Problem && Root->HasField(TEXT("layout_digests")))
         {
-            UE_LOG(LogFarm, Error, TEXT("Incompatible hall or mesh in %s"), *Summary);
+            const TSharedPtr<FJsonObject>* Digests = nullptr;
+            if (!Root->TryGetObjectField(TEXT("layout_digests"), Digests) || !*Digests) Problem = TEXT("layout_digests");
+            else if ((*Digests)->HasField(TEXT("layout_hash")) &&
+                     (!(*Digests)->HasTypedField<EJson::String>(TEXT("layout_hash")) ||
+                      !(*Digests)->GetStringField(TEXT("layout_hash")).Equals(Hash, ESearchCase::CaseSensitive)))
+                Problem = TEXT("layout_digests.layout_hash");
+            else
+            {
+                bool Ignored;
+                Problem = FarmViewer::GeometryMismatch(**Digests, Scene, Ignored);
+            }
+        }
+        HasOrigin = Root->HasField(TEXT("origin_source_ns"));
+        if (!Problem && (HasOrigin || !Declared.Run.IsEmpty()) && !FarmViewer::Integer(*Root, TEXT("origin_source_ns"), OriginNs))
+            Problem = TEXT("origin_source_ns");
+        if (Problem)
+        {
+            UE_LOG(LogFarm, Error, TEXT("Invalid recording field %s in %s"), Problem, *Summary);
             return nullptr;
         }
     }
@@ -67,7 +241,9 @@ TSharedPtr<FFarmRecording> FFarmRecording::Open(const FString& Folder, const FSt
         int32 Length = 0;
         double Start = 0, End = 0;
         TArray<FFarmFrame> Rows;
-        bool bValid = false;
+        FRecordedSession Session;
+        FRecordedClock Clock;
+        bool bValid = false, bLegacy = false;
     };
     const int32 Count = List ? List->Num() : 1;
     if (!List && Files.FileExists(*(Folder / TEXT("replay-002.jsonl")))) return nullptr;
@@ -106,13 +282,11 @@ TSharedPtr<FFarmRecording> FFarmRecording::Open(const FString& Folder, const FSt
 
     // Workers only mutate their own index. Don't allocate from an unchecked
     // manifest total or concatenate a partial session on a failed read.
-    auto SameSession = [](const FFarmFrame& A, const FFarmFrame& B)
-    {
-        return A.SessionId == B.SessionId && A.RigHash == B.RigHash && A.CameraIds == B.CameraIds;
-    };
     auto Load = [&](int32 V)
     {
         auto& Part = Parts[V];
+        Part.Session = Declared;
+        if (HasOrigin) Part.Clock.BindOrigin(OriginNs);
         const auto& Volume = Result->Volumes[V];
         auto& Rows = Part.Rows;
         Rows.Reserve(FMath::Min(Part.Length, 65536));
@@ -128,13 +302,17 @@ TSharedPtr<FFarmRecording> FFarmRecording::Open(const FString& Folder, const FSt
                 return;
             }
             auto& F = Rows.AddDefaulted_GetRef();
-            if (!ReadHeader(FString(Line), Farm, F) || F.Index != I ||
-                F.LayoutId != Layout || F.LayoutRevision != Revision || F.LayoutHash != Hash ||
-                F.SessionId.IsEmpty() || (I && (!SameSession(F, Rows[0]) || F.Time < Rows[I-1].Time)) ||
-                F.Count > Organs || int64(F.Offset) + 20*F.Count > Volume.Bytes)
+            TSharedPtr<FJsonObject> Row;
+            const TCHAR* Problem = nullptr;
+            if (!FarmViewer::ReadRecordedHeader(FString(Line), Farm, F, Row) ||
+                F.Count > Organs || int64(F.Offset) + 20*F.Count > Volume.Bytes) Problem = TEXT("state");
+            if (!Problem) Problem = MatchSite(*Row, false, Part.bLegacy);
+            if (!Problem) Problem = Part.Session.Check(*Row, false, !I);
+            if (!Problem) Problem = Part.Clock.Advance(*Row, F, I, Volume.First + I, !Part.Session.Run.IsEmpty());
+            if (Problem)
             {
-                UE_LOG(LogFarm, Error, TEXT("Invalid recorded state %s at global frame %d"),
-                       *Part.Header, Volume.First+I);
+                UE_LOG(LogFarm, Error, TEXT("Invalid recorded field %s in %s at global frame %d"),
+                       Problem, *Part.Header, Volume.First+I);
                 Valid = false;
                 return;
             }
@@ -152,16 +330,21 @@ TSharedPtr<FFarmRecording> FFarmRecording::Open(const FString& Folder, const FSt
     {
         for (int32 V = Lane; V < Count; V += Lanes) Load(V);
     }, EParallelForFlags::BackgroundPriority);
+    FRecordedClock Combined;
     for (int32 V = 0; V < Count; ++V)
     {
-        const auto& Rows = Parts[V].Rows;
-        if (!Parts[V].bValid || (V && (!SameSession(Rows[0], Parts[0].Rows[0]) ||
-                                      Rows[0].Time < Parts[V-1].Rows.Last().Time)))
+        const auto& Part = Parts[V];
+        const TCHAR* Problem = Part.bValid ? nullptr : TEXT("volume");
+        if (!Problem && V) Problem = Part.Session.Mismatch(Parts[0].Session);
+        if (!Problem) Problem = Combined.Append(Part.Clock);
+        if (Problem)
         {
-            UE_LOG(LogFarm, Error, TEXT("Invalid recording volume or seam %s"), *Parts[V].Header);
+            UE_LOG(LogFarm, Error, TEXT("Invalid recording volume or seam %s in %s"), Problem, *Part.Header);
             return nullptr;
         }
+        Legacy |= Part.bLegacy;
     }
+    if (Legacy) UE_LOG(LogFarm, Warning, TEXT("Legacy recording %s lacks full flight, geometry or clock metadata. Validated supplied fields."), *Folder);
     Index = MoveTemp(Parts[0].Rows);
     if (!List) Result->Volumes[0].Last = Index.Num()-1;
     if (Count > 1) Index.Reserve(Total);

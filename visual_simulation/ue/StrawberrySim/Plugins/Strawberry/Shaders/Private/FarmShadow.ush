@@ -1,0 +1,268 @@
+// The middle line covers the full window. Near the observers, the two other
+// tubes get their own projections. Coordinates are absolute UE centimetres.
+#pragma once
+
+StructuredBuffer<float4> FarmShadowWindows;
+float4 FarmShadowInfo; // reciprocal atlas extent, circuit count, tube pitch in texels
+float4 FarmShadowAircraft; // centre of aircraft in cm, one-based atlas row
+static const int FarmWindowStride = 5;
+
+float2 FarmAircraftUV(float2 OffsetCm, float Tile)
+{
+    float2 Local = .5 + OffsetCm * .01;
+    return (float2(Tile, FarmShadowAircraft.w - 1) + Local) * (256. * FarmShadowInfo.xy);
+}
+
+// A ray from a line emitter has a position along the line, a transverse
+// angle, and a slant along the line. The three-point Gauss-Legendre nodes in
+// the sine of that slant are 0 and +/-sqrt(3/5), i.e. tangents +/-sqrt(3/2).
+// Sample one node per real tube rather than rendering nine independent maps.
+static const float FarmShadowSlant = 1.22474487139;
+
+float3 FarmShadowLocal(float3 D, float2 Axis)
+{
+    return float3(dot(D.xy, Axis), dot(D.xy, float2(-Axis.y, Axis.x)), -D.z);
+}
+
+float4 FarmShadowProject(float3 Local, float HalfSpan, float Tube)
+{
+    float Across = Local.y - Tube * HalfSpan;
+    float Radius = sqrt(max(.01, Across * Across + Local.z * Local.z));
+    // A bounded, monotonic angular coordinate instead of dy / height.
+    // Four unused texels are cropped at either edge. At grazing incidence
+    // the remaining 2.4 texels on each side still cover the full filter.
+    float Angular = .95 * Across / (Radius + .30 * max(0, Local.z));
+    return float4(Local.x + Tube * FarmShadowSlant * Radius, Angular, Radius, Across);
+}
+
+float2 FarmShadowUV(float2 P, float Row)
+{
+    return float2(1024. * (1. + P.x), (Row + .5) * FarmShadowInfo.w + 128. * P.y) * FarmShadowInfo.xy;
+}
+
+// The long cut through the aisle admits return from a much shallower
+// direction than the three overhead tubes. Its 12 cm receiver region
+// uses 32 scanlines. Slot is its first scanline after the tube windows.
+float2 FarmLedgeProject(float3 Local, float4 Basis, float4 Strip)
+{
+    return float2(Local.x * Basis.w, ((Local.y - Strip.z) + 1.9 * (Local.z - Strip.w)) / 6.);
+}
+
+float2 FarmLedgeUV(float2 P, float Slot)
+{
+    return float2(1024. * (1. + P.x), Slot + (1. + P.y) * 16.) * FarmShadowInfo.xy;
+}
+
+// Project from the line of ceiling panels onto a transverse plane through
+// the canopy, 22 cm below the centre tube. Local.z measures downward.
+float3 FarmSkyProject(float3 Local, float4 Sky)
+{
+    float2 ToLamp = float2(Sky.z, -Sky.w - 22.);
+    float D = max(1., length(ToLamp));
+    float2 Direction = ToLamp / D;
+    float2 Delta = Local.yz - float2(0., 22.);
+    float Along = dot(Direction, Delta);
+    float Across = dot(float2(-Direction.y, Direction.x), Delta);
+    return float3(Across * D / (48. * max(1., D - Along)), Local.x / 200., Along);
+}
+
+float2 FarmSkyUV(float2 P, float4 Sky)
+{
+    return (Sky.xy + (1. + P) * float2(64., 640.)) * FarmShadowInfo.xy;
+}
+
+#ifndef FARM_SHADOW_DEPTH
+Texture2D<float> FarmShadowAtlas;
+SamplerComparisonState FarmShadowSampler;
+uint FarmShadowPhases;
+
+// Both endpoints must bracket the blocker. In particular, a lamp under the
+// aircraft cannot project it downwards through the decks to a lower shelf.
+float FarmAirTap(float2 UV, float Receiver, float Light)
+{
+    float V = FarmShadowAtlas.SampleCmpLevelZero(FarmShadowSampler, UV, Receiver);
+    if (Light > 0) V += 1 - FarmShadowAtlas.SampleCmpLevelZero(FarmShadowSampler, UV, Light);
+    return V;
+}
+
+float FarmAircraftVisibility(float3 LightCm, float3 WorldCm)
+{
+    if (FarmShadowAircraft.w <= 0) return 1;
+    float3 L = LightCm - FarmShadowAircraft.xyz;
+    float3 R = WorldCm - FarmShadowAircraft.xyz;
+    if (L.z <= R.z + 1 || R.z >= 45 || L.z <= -45) return 1;
+    // Project the light-to-receiver segment onto the aircraft's local height
+    // field. This costs one shared projection even when several lamps contribute.
+    float2 P = lerp(R.xy, L.xy, saturate(-R.z / (L.z - R.z)));
+    if (any(abs(P) >= 46)) return 1;
+    float2 UV = FarmAircraftUV(P, 0);
+    float Receiver = min(.9999, .5 - .01 * (R.z + .36));
+    float Light = .5 - .01 * L.z;
+    float2 Step = FarmShadowInfo.xy * clamp(-R.z * .025, .7, 4.5);
+    float2 X = Step * float2(.92, .39);
+    float2 Y = Step * float2(-.39, .92);
+    float V = 2 * FarmAirTap(UV, Receiver, Light);
+    V += FarmAirTap(UV + X, Receiver, Light) + FarmAirTap(UV - X, Receiver, Light);
+    V += FarmAirTap(UV + Y, Receiver, Light) + FarmAirTap(UV - Y, Receiver, Light);
+    float Rotor = 0;
+    [loop] for (uint I = 0; I < FarmShadowPhases; ++I)
+    {
+        UV.x += 256. * FarmShadowInfo.x;
+        Rotor += 1 - FarmAirTap(UV, Receiver, Light);
+    }
+    // Resin is partially transmitting. The opaque hub also sits above the arm.
+    return saturate(V / 6) * (1 - .62 * Rotor / max(1u, FarmShadowPhases));
+}
+
+float FarmTubeDepth(float4 P, float Height, float4 Basis, float3 Normal, float Tube, float Row)
+{
+    float2 UV = FarmShadowUV(float2(P.x * Basis.w, P.y), Row);
+    float2 AcrossAxis = float2(-Basis.y, Basis.x);
+    float Cosine = Tube == 0 ? 1 : .632455532;
+    float3 Light = float3(Basis.xy * (Tube * FarmShadowSlant * P.z) - AcrossAxis * P.w, Height)
+                   * (Cosine / P.z);
+    float Slope = 1 - saturate(abs(dot(Normal, Light)));
+    float Reference = (P.z - (.13 + .84 * Slope) * Cosine) / 128.0;
+    // A small deterministic, rotated filter keeps stalk contacts sharp and
+    // softens the projection of the finite lamp on the trough below.
+    float2 Step = FarmShadowInfo.xy * lerp(.72, 1.65, saturate(P.z * .022));
+    float2 U = Step * float2(.94, .34);
+    float2 V = Step * float2(-.34, .94);
+    float Visible = 2 * FarmShadowAtlas.SampleCmpLevelZero(FarmShadowSampler, UV, Reference);
+    Visible += FarmShadowAtlas.SampleCmpLevelZero(FarmShadowSampler, UV + U, Reference);
+    Visible += FarmShadowAtlas.SampleCmpLevelZero(FarmShadowSampler, UV - U, Reference);
+    Visible += FarmShadowAtlas.SampleCmpLevelZero(FarmShadowSampler, UV + V, Reference);
+    Visible += FarmShadowAtlas.SampleCmpLevelZero(FarmShadowSampler, UV - V, Reference);
+    float DepthFade = smoothstep(.7, 2.5, P.z) * (1 - smoothstep(100., 126., P.z));
+    return lerp(1, Visible / 6, DepthFade);
+}
+
+float FarmSideTube(float Tube, float Row, float3 Local, float4 Basis, float2 Ends, float3 Normal, float Center)
+{
+    float4 P = FarmShadowProject(Local, Basis.z, Tube);
+    // At a rail end the slanted ray may miss the emitter entirely. Fall
+    // back to the centre projection before the sampled endpoint leaves it.
+    float Blend = smoothstep(0., 12., min(P.x - Ends.x, Ends.y - P.x))
+                  * (1 - smoothstep(.78, .99, abs(P.x * Basis.w)));
+    if (Blend <= 0) return 0;
+    return Blend * (FarmTubeDepth(P, Local.z, Basis, Normal, Tube, Row) - Center);
+}
+
+// A separate direction is needed for the ceiling. A clear path to the
+// tubes says little about the light arriving from the open aisle.
+float2 FarmSkyVisibility(int Window, float3 Local, float4 Basis, float3 N, float Detail)
+{
+    float4 Sky = FarmShadowWindows[Window + 4];
+    if (Sky.x == 0.) return 0;
+    float3 Ray = FarmSkyProject(Local, Sky);
+    float Weight = Detail * (1. - smoothstep(.72, .95, abs(Ray.x))) *
+                   (1. - smoothstep(50., 62., abs(Ray.z)));
+    if (Weight <= 0.) return 0;
+    float3 Light = normalize(float3(float2(-Basis.y, Basis.x) * (Sky.z - Local.y), Sky.w + Local.z));
+    float Bias = .18 + .82 * (1. - abs(dot(N, Light)));
+    float Reference = .5 - (Ray.z + Bias) / 128.;
+    float2 UV = FarmSkyUV(Ray.xy, Sky);
+    // The long dimension follows the emitters. Filter along the line
+    // without changing the projected coordinates as the camera moves.
+    float2 Step = float2(0, 3.5 * FarmShadowInfo.y);
+    float V = 2 * FarmShadowAtlas.SampleCmpLevelZero(FarmShadowSampler, UV, Reference);
+    V += FarmShadowAtlas.SampleCmpLevelZero(FarmShadowSampler, UV + Step, Reference);
+    V += FarmShadowAtlas.SampleCmpLevelZero(FarmShadowSampler, UV - Step, Reference);
+    V += FarmShadowAtlas.SampleCmpLevelZero(FarmShadowSampler, UV + 3. * Step, Reference);
+    V += FarmShadowAtlas.SampleCmpLevelZero(FarmShadowSampler, UV - 3. * Step, Reference);
+    return float2(V / 6., Weight);
+}
+
+// Components correspond to increasing UE Y: Source.x + (I * Source.z),
+// I = -1, 0, +1, independent of which side of the aisle the rack is on.
+float3 FarmTubeVisibility(int Group, float3 WorldCm, float3 Normal, out float Unresolved, bool NeedSky, out float2 Sky)
+{
+    Unresolved = 0;
+    Sky = 0;
+    if (Group < 0 || Group >= FarmShadowInfo.z) return 1;
+    int2 List = int2(FarmShadowWindows[Group].xy);
+    float Strength = 0, Detail = 0;
+    float3 Local = 0;
+    float4 Basis = 0, Region = 0;
+    int Selected = 0;
+    float SkyBest = 0., SkyX = 0.;
+    // Overlapping views share one texel grid. Use the strongest coverage
+    // once, even when the observer, aircraft and lamps are close together.
+    [loop] for (int I = List.x; I < List.x + List.y * FarmWindowStride; I += FarmWindowStride)
+    {
+        float4 Origin = FarmShadowWindows[I];
+        float4 B = FarmShadowWindows[I + 1];
+        float4 R = FarmShadowWindows[I + 2];
+        float3 P = FarmShadowLocal(WorldCm - Origin.xyz, B.xy);
+        float Weight = Origin.w * (1 - smoothstep(.61, .99, abs(P.x * B.w)));
+        if (Weight * R.y > Detail || (Detail <= 0 && Weight > Strength))
+        {
+            Local = P;
+            Basis = B;
+            Region = R;
+        }
+        // The ceiling projection is narrower than the tubes. Select its
+        // strongest window independently along the same shelf axis.
+        float SkyScore = Origin.w * R.y * (1. - smoothstep(144., 196., abs(P.x)));
+        if (NeedSky && SkyScore > SkyBest)
+        {
+            SkyBest = SkyScore;
+            SkyX = P.x;
+            Selected = I;
+        }
+        Strength = max(Strength, Weight);
+        Detail = max(Detail, Weight * R.y);
+    }
+    Unresolved = 1. - Strength;
+    if (Strength <= 0 || Local.z <= 0 || Local.z >= 126) return 1;
+    float4 P = FarmShadowProject(Local, 0, 0);
+    float Center = FarmTubeDepth(P, Local.z, Basis, Normal, 0, Region.x);
+    float3 Visibility = lerp(1, Center, Strength);
+    [branch] if (Detail > 0 && Region.y > 0)
+    {
+        float Front = FarmSideTube(1, Region.x + 1, Local, Basis, Region.zw, Normal, Center);
+        float Back = FarmSideTube(-1, Region.x + 2, Local, Basis, Region.zw, Normal, Center);
+        Visibility.xz += Detail * (Basis.x > 0 ? float2(Back, Front) : float2(Front, Back));
+        if (SkyBest > 0.) Sky = FarmSkyVisibility(Selected, float3(SkyX, Local.yz), Basis, Normal, SkyBest);
+    }
+    return Visibility;
+}
+
+// Normalize against the mean occlusion already present in the static
+// return. Only the moving part of the shadow should modulate that field.
+float FarmLedgeReturn(int Group, float3 WorldCm)
+{
+    if (Group < 0 || Group >= FarmShadowInfo.z) return 1.;
+    int2 List = int2(FarmShadowWindows[Group].xy);
+    float Best = 0, Weight = 0, Reference = 0, Step = 0;
+    float2 UV = 0;
+    [loop] for (int I = List.x; I < List.x + List.y * FarmWindowStride; I += FarmWindowStride)
+    {
+        float4 Origin = FarmShadowWindows[I];
+        float4 Basis = FarmShadowWindows[I + 1];
+        float4 Strip = FarmShadowWindows[I + 3];
+        float3 Local = FarmShadowLocal(WorldCm - Origin.xyz, Basis.xy);
+        float2 P = FarmLedgeProject(Local, Basis, Strip);
+        // Match the winner assumed by FindReceivers when culling overlaps.
+        float Detail = FarmShadowWindows[I + 2].y * Origin.w *
+                       (1. - smoothstep(.61, .99, abs(P.x)));
+        if (Detail <= Best) continue;
+        Best = Detail;
+        Weight = Detail * Strip.y * (1. - smoothstep(.90, .98, abs(P.x))) *
+                 (1. - smoothstep(.79, .94, abs(P.y)));
+        Reference = .5 + (Local.z - Strip.w - .22) / 128.;
+        Step = 1024. * Basis.w * FarmShadowInfo.x;
+        UV = FarmLedgeUV(P, Strip.x);
+    }
+    if (Weight <= 0.) return 1.;
+    float Visible = FarmShadowAtlas.SampleCmpLevelZero(FarmShadowSampler, UV, Reference);
+    const float Offsets[3] = {1.5, 3., 5.};
+    [unroll] for (int J = 0; J < 3; ++J)
+    {
+        float2 Delta = float2(Offsets[J] * Step, 0);
+        Visible += FarmShadowAtlas.SampleCmpLevelZero(FarmShadowSampler, UV + Delta, Reference);
+        Visible += FarmShadowAtlas.SampleCmpLevelZero(FarmShadowSampler, UV - Delta, Reference);
+    }
+    return 1. + Weight * (.09 - .82 * (1. - Visible / 7.));
+}
+#endif

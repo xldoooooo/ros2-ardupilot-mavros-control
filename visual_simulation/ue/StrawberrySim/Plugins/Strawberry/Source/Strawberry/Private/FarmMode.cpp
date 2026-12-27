@@ -1,6 +1,9 @@
 // Standalone viewer. A fixed sequence advances by source sample, a live viewer
 // consumes one complete message at a time and never integrates a new state.
 #include "FarmMode.h"
+#include "FarmRaster.h"
+#include "Misc/ScopeExit.h"
+#include "Components/StaticMeshComponent.h"
 #include "FarmExplore.h"
 #include "FarmProfile.h"
 #include "FarmState.h"
@@ -14,10 +17,10 @@
 #include "GameFramework/PlayerController.h"
 #include "HAL/PlatformMemory.h"
 #include "Kismet/GameplayStatics.h"
-#include "Components/StaticMeshComponent.h"
 #include "RenderingThread.h"
 #include "RHICommandList.h"
 #include "RHIGlobals.h"
+#include "RenderUtils.h"
 #include "UnrealClient.h"
 #if WITH_EDITOR
 #include "ShaderCompiler.h"
@@ -83,6 +86,14 @@ void AFarmMode::InitializeScene()
     bResearch = FParse::Param(Cmd, TEXT("Research"));
     bSample = FParse::Param(Cmd, TEXT("Sample")) || FParse::Param(Cmd, TEXT("Slice"));
     bShowcase = bSample || FParse::Param(Cmd, TEXT("Detail"));
+    const bool Raster = bShowcase && FarmRaster();
+    if (Raster && (IsRayTracingEnabled() ||
+        (GRHISupportsRayTracing && FParse::Param(FCommandLine::Get(), TEXT("noraytracing")))))
+    {
+        // The DX12 device must be created without DXR, even on capable hardware.
+        UE_LOG(LogFarm, Error, TEXT("Raster requested with active DXR. Restart with -noraytracing."));
+        return Stop(false);
+    }
     bLightTest = FParse::Param(Cmd, TEXT("LightTest"));
     if (bShowcase)
     {
@@ -108,8 +119,17 @@ void AFarmMode::InitializeScene()
     Set(TEXT("t.MaxFPS"), 0);
     if (FParse::Param(Cmd, TEXT("LowQueue"))) Set(TEXT("r.OneFrameThreadLag"), 0);
     Set(TEXT("r.DynamicRes.OperationMode"), 0);
+    if (Raster)
+    {
+        Set(TEXT("r.DynamicGlobalIlluminationMethod"), 0);
+        FarmRasterReflections(2);
+        Set(TEXT("r.Lumen.HardwareRayTracing"), 0);
+        Set(TEXT("r.MegaLights.Allowed"), 0);
+        Set(TEXT("r.MegaLights.HardwareRayTracing"), 0);
+        Set(TEXT("r.Lumen.ScreenProbeGather.ShortRangeAO.HardwareRayTracing"), 0);
+    }
     // A cold driver cache can otherwise render an entire capture with fallback hit shaders.
-    if (bShowcase)
+    if (bShowcase && !Raster)
     {
         Set(TEXT("r.RayTracing.NonBlockingPipelineCreation"), 0);
         // Overlapping strips and reflectors can overflow the shared light-link pool
@@ -143,9 +163,9 @@ void AFarmMode::InitializeScene()
         Set(TEXT("r.Shadow.Virtual.OnePassProjection.MaxLightsPerPixel"), 32);
         if (FParse::Param(Cmd, TEXT("SeparatePasses"))) Set(TEXT("r.Shadow.Virtual.OnePassProjection"), 0);
     }
-    const bool Mega = FParse::Param(Cmd, TEXT("Mega"));
+    const bool Mega = !Raster && FParse::Param(Cmd, TEXT("Mega"));
     // Stage unreferenced BLAS builds during startup. Visible requests are still immediate.
-    if (bShowcase && Warmup && !FParse::Param(Cmd, TEXT("ImmediateBuild")))
+    if (bShowcase && !Raster && Warmup && !FParse::Param(Cmd, TEXT("ImmediateBuild")))
     {
         if (auto* Budget = IConsoleManager::Get().FindConsoleVariable(TEXT("r.RayTracing.Geometry.MaxBuiltPrimitivesPerFrame")))
         {
@@ -181,8 +201,8 @@ void AFarmMode::InitializeScene()
         if (auto* Bias = CVars.FindConsoleVariable(TEXT("r.MegaLights.HardwareRayTracing.NormalBias")))
             Bias->Set(.02f, ECVF_SetByCode);
     }
-    Set(TEXT("r.RayTracing.Shadows"), int32(FParse::Param(Cmd, TEXT("RayShadows"))));
-    if (FParse::Param(Cmd, TEXT("SSGI")))
+    Set(TEXT("r.RayTracing.Shadows"), int32(!Raster && FParse::Param(Cmd, TEXT("RayShadows"))));
+    if (!Raster && FParse::Param(Cmd, TEXT("SSGI")))
     {
         Set(TEXT("r.DynamicGlobalIlluminationMethod"), 2);
         Set(TEXT("r.SSGI.Quality"), 4);
@@ -205,8 +225,8 @@ void AFarmMode::InitializeScene()
         // Reserve surface cache pages only for the rigid modules with Lumen cards.
         Set(TEXT("r.LumenScene.SurfaceCache.AtlasSize"), FParse::Param(Cmd, TEXT("SurfaceCards")) ? 2048 : 1024);
     }
-    const bool FineGI = bShowcase && FParse::Param(Cmd, TEXT("Lumen")) && FParse::Param(Cmd, TEXT("FineGI"));
-    if (FParse::Param(Cmd, TEXT("Lumen")) || FParse::Param(Cmd, TEXT("LumenReflections")))
+    const bool FineGI = !Raster && bShowcase && FParse::Param(Cmd, TEXT("Lumen")) && FParse::Param(Cmd, TEXT("FineGI"));
+    if (!Raster && (FParse::Param(Cmd, TEXT("Lumen")) || FParse::Param(Cmd, TEXT("LumenReflections"))))
     {
         Set(TEXT("r.DynamicGlobalIlluminationMethod"), FParse::Param(Cmd, TEXT("Lumen")));
         Set(TEXT("r.ReflectionMethod"), FParse::Param(Cmd, TEXT("SSR")) ? 2 : 1);
@@ -270,9 +290,11 @@ void AFarmMode::InitializeScene()
     if (FineGI && FParse::Param(Cmd, TEXT("NoBackGI")))
         Set(TEXT("r.Lumen.ScreenProbeGather.TwoSidedFoliageBackfaceDiffuse"), 0);
     for (const TCHAR* Name : {TEXT("r.DynamicGlobalIlluminationMethod"), TEXT("r.AntiAliasingMethod"),
+                              TEXT("d3d12.UploadHeap.BigBlock.PoolSize"),
                               TEXT("r.MegaLights.Temporal"), TEXT("r.MegaLights.Spatial"),
                               TEXT("r.Lumen.ScreenProbeGather.Temporal"),
-                              TEXT("r.ReflectionMethod"), TEXT("r.ScreenPercentage"), TEXT("r.MaxAnisotropy"), TEXT("r.Nanite"),
+                              TEXT("r.ReflectionMethod"), TEXT("r.Farm.Probes"), TEXT("r.SSR.Quality"),
+                              TEXT("r.ScreenPercentage"), TEXT("r.MaxAnisotropy"), TEXT("r.Nanite"),
                               TEXT("r.Shadow.Virtual.Enable"), TEXT("r.RayTracing.Shadows"),
                               TEXT("r.Shadow.Virtual.MaxPhysicalPages"), TEXT("r.Shadow.Virtual.ResolutionLodBiasLocal"),
                               TEXT("r.MegaLights.EnableForProject"), TEXT("r.MegaLights.Supported"),
@@ -594,11 +616,32 @@ void AFarmMode::CaptureObserver(FViewport* Viewport)
     PreviousViewport = Current;
 }
 
+void AFarmMode::SubmitSampleShadows(TConstArrayView<FVector> Cameras)
+{
+    if (!Lighting.Raster || !Observer || bFinished) return;
+    TArray<FVector, TInlineAllocator<6>> Also;
+    Also.Append(Cameras.GetData(), Cameras.Num());
+    FVector Lamp;
+    if (Explore && Explore->SpotlightEye(Lamp)) Also.Add(Lamp);
+    if (const auto* Mount = Body.FindRef(TEXT("airframe")).Get())
+        Also.Add(Mount->GetComponentLocation());
+    Lighting.Raster->Aircraft(Body, Blades);
+    Lighting.Raster->Shadow.FinishFrame(Observer->GetActorLocation(), Also);
+    bSampleShadowsReady = true;
+}
+
 void AFarmMode::Tick(float Delta)
 {
     Super::Tick(Delta);
     if (LodTrace) LodTrace->Frame = INDEX_NONE;
     if (bFinished) return;
+    bSampleShadowsReady = false;
+    ON_SCOPE_EXIT
+    {
+        // An open local monitor already submitted the same state before
+        // rendering its first lens. All other sample views submit here.
+        if (!bSampleShadowsReady) SubmitSampleShadows();
+    };
     if (Explore)
     {
         Explore->Update(Delta);
@@ -777,6 +820,7 @@ void AFarmMode::Stop(bool Success)
 
 void AFarmMode::EndPlay(const EEndPlayReason::Type Reason)
 {
+    Lighting.Close();
     if (Explore)
     {
         Explore->Close();
