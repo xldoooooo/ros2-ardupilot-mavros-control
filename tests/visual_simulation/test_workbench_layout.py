@@ -26,7 +26,7 @@ from PySide6.QtWidgets import (
 from ground_station_core.config import LINE_FOLLOW_PROTOCOL
 from ground_station_core.models import CommandResult, FlightMode, VehicleSnapshot
 from tests.support.qt import _close_window, _operational_snapshot
-from tests.visual_simulation.test_ue_bridge import read_packet
+from tests.visual_simulation.test_ue_bridge import receive_packet
 from tests.visual_simulation.test_workbench import until
 from visual_simulation.camera import load_camera
 from visual_simulation.camera_rig import CameraRig, editable_rig, save_rig
@@ -475,27 +475,22 @@ def test_factory_observer_reconnect_seek_and_gimbal(bench, tmp_path, farm):
     link = bench.world.unreal
     link.button.click()
 
-    def receive(stream):
-        for _ in range(3):
-            QApplication.processEvents()
-        return read_packet(stream)
-
     with socket.create_connection(("127.0.0.1", link.serverPort()), timeout=5) as sock, sock.makefile("rb") as f:
-        idle = receive(f)
+        idle = receive_packet(f)
         assert idle[0]["source"] == "edit" and idle[0]["paused"]
         bench.world.demo.click()
         bench.world.timer.stop()
-        assert receive(f)[0]["source"] == "demo"
+        assert receive_packet(f)[0]["source"] == "demo"
         bench.world.started = time.perf_counter() - 4.3
         bench.world._step()
-        animated = receive(f)[0]
+        animated = receive_packet(f)[0]
         assert not animated["paused"] and animated["source"] == "demo"
         camera = CameraRig(config["camera_rig"])
         for row in bench.world.samples[:animated["frame"]+1]:
             camera.poses(row["pose"], row["t"])
         assert animated["gimbals"] == camera.gimbals
         bench.world.demo.click()
-        assert receive(f) == idle
+        assert receive_packet(f) == idle
         link.button.click()
         assert not link.isListening()
     writer = Recorder(tmp_path / "record", scene, lens, lens, config, 42, "sample")
@@ -512,7 +507,7 @@ def test_factory_observer_reconnect_seek_and_gimbal(bench, tmp_path, farm):
     port = link.serverPort()
 
     with socket.create_connection(("127.0.0.1", port), timeout=5) as sock, sock.makefile("rb") as f:
-        sample = receive(f)
+        sample = receive_packet(f)
         header = sample[0]
         assert header["layout_hash"] == scene["layout_hash"]
         assert header["scene"] == farm and header["source"] == "replay"
@@ -522,21 +517,21 @@ def test_factory_observer_reconnect_seek_and_gimbal(bench, tmp_path, farm):
         assert header["camera_ids"] == ["down", "gimbal_left", "gimbal_right"]
         assert header["paused"] and not header["playback_speed"]
         bench.transport.seek(0.)
-        assert receive(f)[1] == b""
+        assert receive_packet(f)[1] == b""
         bench.transport.seek(1.25)
-        assert receive(f) == sample
+        assert receive_packet(f) == sample
     until(lambda: link.peer is None)
     assert link.isListening() and "重连" in link.button.text()
     with socket.create_connection(("127.0.0.1", port), timeout=5) as sock, sock.makefile("rb") as f:
-        assert receive(f) == sample
+        assert receive_packet(f) == sample
         # Advance explicitly. Avoid timing-dependent samples while pumping the Qt event loop.
         with QSignalBlocker(bench.transport.timer):
             bench.transport.speed.setCurrentText("2×")
             bench.transport.toggle()
-            running = receive(f)[0]
+            running = receive_packet(f)[0]
             assert running["playback_speed"] == 2 and not running["paused"]
             bench.transport.pause()
-            assert receive(f) == sample
+            assert receive_packet(f) == sample
         assert bench.load_scene(LAYOUTS / "two.json")
         assert not link.isListening() and not bench.transport.t and not bench.transport.scrub.value()
         assert link.motion is None and not link.live_rig

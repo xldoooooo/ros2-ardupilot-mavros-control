@@ -2,6 +2,7 @@
 
 import io
 import json
+import select
 import socket
 import struct
 
@@ -18,6 +19,14 @@ def read_packet(stream):
     payload = stream.read(20 * header["count"])
     assert len(payload) == 20 * header["count"]
     return header, payload
+
+
+def receive_packet(stream):
+    """Keep serving Qt until data arrives. WSL can complete connect before Qt sees the peer."""
+    from tests.visual_simulation.test_workbench import until
+
+    until(lambda: select.select([stream], [], [], 0)[0])
+    return read_packet(stream)
 
 
 def test_replay_uses_file_offsets_and_guards_organ_binding(tmp_path):
@@ -102,13 +111,8 @@ def test_hz_observer_never_starts_local_ue_or_changes_live_input(monkeypatch, tm
         assert not launches and link.isListening() and link.serverAddress().toString() == "127.0.0.1"
         address = ("127.0.0.1", link.serverPort())
 
-        def receive(stream):
-            app.processEvents()
-            app.processEvents()
-            return read_packet(stream)[0]
-
         with socket.create_connection(address, timeout=5) as peer, peer.makefile("rb") as f:
-            header = receive(f)
+            header, _ = receive_packet(f)
             assert header["source"] == "sitl" and not header["paused"]
             assert header["session_id"] == "capture" and header["run_id"] == "flight"
             assert header["binding_hash"] == world["crop"]["binding_hash"]
@@ -121,7 +125,7 @@ def test_hz_observer_never_starts_local_ue_or_changes_live_input(monkeypatch, tm
                     panel.display(row["pose"], {}, t=row["t"])
                 assert link.pending and read_packet(io.BytesIO(link.pending))[0]["frame"] == 2
             link._flush()
-            assert receive(f)["frame"] == 2
+            assert receive_packet(f)[0]["frame"] == 2
             with monkeypatch.context() as fault:
                 fault.setattr(link.peer, "write", lambda data: len(data) - 1)
                 link.live_pause = True
@@ -129,7 +133,7 @@ def test_hz_observer_never_starts_local_ue_or_changes_live_input(monkeypatch, tm
                 assert not link.peer and "重连" in link.button.text()
                 assert not window.banner.isHidden() and "重连" in window.message.text()
         with socket.create_connection(address, timeout=5) as peer, peer.makefile("rb") as f:
-            held = receive(f)
+            held, _ = receive_packet(f)
             assert held["paused"] and held["frame"] == 2 and held["session_id"] == "capture"
             assert window.banner.isHidden()
             window.warn("原片读取失败")
@@ -177,12 +181,7 @@ def test_workbench_ue_pause_speed_seek_and_close(monkeypatch, tmp_path):
         link.button.click()
         assert link.serverAddress().toString() == "127.0.0.1"
         with socket.create_connection(("127.0.0.1", link.serverPort()), timeout=5) as peer, peer.makefile("rb") as f:
-            def receive():
-                app.processEvents()  # Accept or queue.
-                app.processEvents()  # Flush the Qt socket.
-                return read_packet(f)
-
-            header, data = receive()
+            header, data = receive_packet(f)
             assert (header["frame"], header["t"], header["plant_source_s"]) == (192, 3.2, 13.2)
             assert header["pose"] == demonstration(scene["world"], 3.2)["pose"]
             assert header["scene"] == "fuyang" and header["offset_bytes"] == 0
@@ -194,11 +193,11 @@ def test_workbench_ue_pause_speed_seek_and_close(monkeypatch, tmp_path):
             window.transport.toggle()
             window.transport.started -= .2
             window.transport.advance()
-            assert receive()[0]["frame"] == 240
+            assert receive_packet(f)[0]["frame"] == 240
             window.transport.seek(0.)
-            assert receive()[1] == b""
+            assert receive_packet(f)[1] == b""
             window.transport.seek(3.2)
-            assert receive() == (header, data)
+            assert receive_packet(f) == (header, data)
             window.close()
             assert not link.isListening() and f.read(1) == b""
     finally:
