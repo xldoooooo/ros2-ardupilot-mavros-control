@@ -27,6 +27,9 @@ public:
     // clock for Orbit. Recorded poses always use the source time, including pause/seek.
     FFarmWalkShot Track(TConstArrayView<FFarmFrame> Replay, int32 Step, EFarmCamera Mode,
                         double OrbitSeconds = -1) const;
+    // Linear source time between adjacent local follow/orbit samples.
+    bool InterpolateTrack(FFarmWalkShot& Shot, const FFarmWalkShot& Next,
+                          const FVector& Target, double Fraction) const;
     FVector Move(const FVector& From, const FVector& To) const;
     FString Aisle(const FVector& Eye) const;
     // Interpolate local changes only. A different room or a blocked line requires a cut.

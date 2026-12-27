@@ -178,6 +178,7 @@ void FFarmExplore::Unload()
     Farm.LastIndex = INDEX_NONE;
     Farm.Step = Farm.Frames = Farm.Start = Farm.Organs = 0;
     Farm.Stride = 1;
+    BodyFraction = 0.;
     InitialLight.Reset();
     LightAisle = INDEX_NONE;
     LightPage = 0;

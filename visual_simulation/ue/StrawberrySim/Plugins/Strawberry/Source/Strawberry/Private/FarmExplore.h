@@ -17,6 +17,7 @@ class SFarmRigEditor;
 class FFarmRigPreview;
 class FFarmSite;
 class FFarmRecording;
+struct FFarmWalkShot;
 class FReceiver;
 
 enum class EFarmPage
@@ -168,6 +169,7 @@ private:
     bool bLoaded = false, bHoldVelocity = false, bFallback = false;
     int32 LoadDelay = 0;
     double Budget = 0, Angle = 0;
+    double BodyFraction = 0;
     FVector Eye, Velocity = FVector::ZeroVector;
     FRotator Look;
     int32 FramedAisle = 0;
@@ -216,5 +218,7 @@ private:
     void Move(float Dt, const FVector& Axis, const FVector2D& Mouse, bool Fast);
     void Observe(float Dt);
     void Advance(float Dt);
-    void ApplyPose();
+    double ReplayFraction(double Remainder) const;
+    FFarmWalkShot TrackedView();
+    void ApplyPose(double Remainder = 0., bool bBodyOnly = false);
 };

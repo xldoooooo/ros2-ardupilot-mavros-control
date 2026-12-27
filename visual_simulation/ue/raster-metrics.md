@@ -2,6 +2,16 @@
 
 在 HZ 登录桌面运行已解包的 Win64 版。按 [PresentMon 与 WDDM 采集说明](gpu.md)记录游戏进程和主交换链，启用 `-ExploreTiming -ExploreViewTrace`。每个进程独占一个新目录。首遍与热跑在同一进程内依次进行，留存预热和尾部。录制、抓帧和离屏计时单独运行。
 
+## 识别回放边界和机体运动
+
+每遍的 `run` 固定为 64 秒。富阳自由路线在第二次换廊途中到时，镜头还差约 21° 对正。首遍结束后，程序在终点保持 16 帧排空计时队列，回到起点预热 48 帧，再按相同轨迹热跑。记录这次切换时请区分 `drain`、`warmup` 和 `run`，保留完整日志及遍内所有长帧。桌面单独测量才能判断实显。
+
+需要复查连续转向时，另用 `run.ps1` 的离屏出图流程，指定独立的 `-Runs`、`-Name` 和已打包的 `-Game`。附加选项为 `-Explore -ExploreDefaults -Airframe=04 -Site=fuyang -FarmRaster -noraytracing -FarmBenchmark=free -BenchFrom=61 -BenchDuration=6 -BenchCaptureFPS=60`。仅自由路线离屏出图可延至第 68 秒，计时上限仍为 64 秒。
+
+横移复查改用 `-FarmBenchmark=follow -BenchFrom=28 -BenchDuration=5 -BenchCaptureFPS=120`。在 `benchmark.csv` 中，`frame`、`source_s`、`body_*_cm`、`plant_s`、`rpm1`、`phase1` 均对应已到期的完整状态。`shown_*_cm` 由实际放置的机身组件反算，`body_fraction` 表示显示位置在相邻两条记录间的时间比例。对齐画面使用 `route_s`，不可将同一源索引重复出现直接算作重复显示。
+
+离屏运行 `-Explore -ExploreDefaults -ExploreCheck -SiteCheck -Airframe=04 -Site=fuyang -FarmRaster -noraytracing -LightingJourney -RetryRendererCheck` 时使用全新的 `-UserDir`。原检查恢复第 23 帧。另起一个进程并加 `-ExploreRealtime -ReplayMotionCheck`，在富阳 08 横移途中验证半帧恢复、暂停、装配往返、恢复播放和切回逐帧。两次都应产生 `explore-check.txt` 并写入 `passed`。
+
 ## 整理记录
 
 在仓库根目录用项目 Python 执行。下例分析一组，目录名以实际采集批次为准。可以一次传入多组。按实际采集顺序给出路径，硬件光追、实时光栅、实时光栅、硬件光追各一次。完整 1080p 矩阵需要两厂、巡检和全开两档灯光、自由和跟飞两条路线，共 32 个进程。重复测试用新目录，保留原始记录。

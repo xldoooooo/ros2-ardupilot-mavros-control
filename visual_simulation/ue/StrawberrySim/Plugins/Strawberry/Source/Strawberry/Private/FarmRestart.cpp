@@ -5,6 +5,7 @@
 #include "FarmProfile.h"
 #include "FarmRecording.h"
 #include "FarmSite.h"
+#include "Components/StaticMeshComponent.h"
 #include "GameFramework/PlayerController.h"
 #include "HAL/PlatformProcess.h"
 #include "Hash/Blake3.h"
@@ -156,7 +157,10 @@ void FFarmExplore::CheckLightingRetry()
     const TCHAR* Cmd = FCommandLine::Get();
     if (!FarmRaster() || !FParse::Param(Cmd, TEXT("RenderOffscreen")) ||
         !FParse::Value(Cmd, TEXT("UserDir="), Profile) || Profile.IsEmpty()) return Fail();
-    constexpr int32 At = 23;
+    // The second fixture is in Fuyang 08's lateral move. Exercise the real
+    // post-restart loading path at a non-integral playback time.
+    const bool Motion = FParse::Param(Cmd, TEXT("ReplayMotionCheck"));
+    const int32 At = Motion ? 27673 : 23;
     const FVector Position(949.46, -341.09, 144.);
     const FRotator Rotation(-9.64, 1.135, 1.9);
     if (Page == P::Loading)
@@ -176,6 +180,15 @@ void FFarmExplore::CheckLightingRetry()
             Resume->SetNumberField(TEXT("step"), At);
             Resume->SetBoolField(TEXT("paused"), true);
             Resume->SetNumberField(TEXT("camera"), int32(EFarmCamera::Free));
+            if (Motion)
+            {
+                if (!bRealtimeReplay || !Frames.IsValidIndex(At + 1)) return Fail();
+                const FString Next = FarmRestart::Binding(PendingSite.Get(), DataRoot(), Frames, {}, At + 1);
+                if (Next.IsEmpty()) return Fail();
+                Resume->SetStringField(TEXT("next_binding"), Next);
+                Resume->SetNumberField(TEXT("remainder_s"), .5 * (Frames[At + 1].Time - Frames[At].Time));
+                Resume->SetNumberField(TEXT("camera"), int32(EFarmCamera::Follow));
+            }
             Resume->SetStringField(TEXT("eye"), Position.ToString());
             Resume->SetStringField(TEXT("look"), Rotation.ToString());
             Resume->SetNumberField(TEXT("reference"), 0);
@@ -202,10 +215,46 @@ void FFarmExplore::CheckLightingRetry()
         ++CheckStep;
         return Act(EFarmAction::Card, Selected[2]);
     }
-    if (CheckStep != 4 || Page != P::World || !bResumeVerified || Resume || !Site || !bPaused ||
-        Farm.Step != At || !Eye.Equals(Position, .01) || !Look.Equals(Rotation, .01) ||
+    if (Page != P::World || !bResumeVerified || Resume || !Site || !bPaused || Farm.Step != At ||
         !FMath::IsNearlyEqual(Site->Lights.Level(0, 0), .37f) ||
         !FMath::IsNearlyEqual(Site->Lights.Level(4, 12), .85f)) return Fail();
+    if (!Motion)
+    {
+        if (CheckStep != 4 || !Eye.Equals(Position, .01) || !Look.Equals(Rotation, .01)) return Fail();
+        return FinishCheck();
+    }
+    const auto* Root = Farm.Body.FindRef(TEXT("airframe")).Get();
+    const auto& A = Farm.Replay[At];
+    const auto& B = Farm.Replay[At + 1];
+    auto Placed = [&](double Fraction)
+    {
+        if (!Root || Farm.Step != At || !FMath::IsNearlyEqual(BodyFraction,Fraction,1.e-6)) return false;
+        const FVector P = Root->GetComponentLocation() - Root->GetComponentQuat().RotateVector(Farm.Pivots[TEXT("airframe")]);
+        return P.Equals(FMath::Lerp(A.Position,B.Position,Fraction),1.e-5) &&
+               Root->GetComponentQuat().Equals(FQuat::Slerp(A.Rotation,B.Rotation,Fraction),1.e-6);
+    };
+    if (Camera != EFarmCamera::Follow || !Placed(.5)) return Fail();
+    if (CheckStep == 4)
+    {
+        Advance(.25f);
+        Observe(0);
+        if (!Placed(.5)) return Fail();
+        OpenRig(true);
+        if (!RigEditor || !Placed(0.)) return Fail();
+        bCloseRig = true;
+        ++CheckStep;
+        return;
+    }
+    if (CheckStep != 5 || RigEditor || Preview) return Fail();
+    const float Tick = float((B.Time - A.Time) * .25);
+    Act(EFarmAction::Pause);
+    Advance(Tick);
+    Observe(0);
+    if (bPaused || !Placed(.75)) return Fail();
+    Key(EKeys::R);
+    Advance(0);
+    if (bRealtimeReplay || !Placed(0.)) return Fail();
+    UE_LOG(LogFarm, Display, TEXT("ReplayMotionCheck fractional resume, pause, assembly, advance and exact step passed"));
     FinishCheck();
 }
 
@@ -261,6 +310,13 @@ void FFarmExplore::RestartRenderer()
         if ((!Site || !Site->bExternal) && Farm.Replay.IsValidIndex(Farm.Step))
         {
             State->SetNumberField(TEXT("step"), Farm.Step);
+            if (BodyFraction > 0.)
+            {
+                const FString Next = FarmRestart::Binding(Site.Get(),DataRoot(),Farm.Replay,Farm.Sparse,Farm.Step + 1);
+                if (Next.IsEmpty()) return Fail(TEXT("无法校验相邻回放帧，设置未更改"));
+                State->SetStringField(TEXT("next_binding"), Next);
+                State->SetNumberField(TEXT("remainder_s"), Budget);
+            }
             State->SetNumberField(TEXT("tour"), Site ? Site->Time : 0);
             State->SetBoolField(TEXT("paused"), bPaused);
             State->SetBoolField(TEXT("ended"), bEnded);
@@ -373,6 +429,16 @@ bool FFarmExplore::RestoreView()
         (!State->TryGetNumberField(TEXT("step"),At) || !Farm.Replay.IsValidIndex(At) ||
          !State->TryGetNumberField(TEXT("camera"),View) || View < 0 || View >= int32(EFarmCamera::Count))) return false;
     if (Binding != FarmRestart::Binding(Site.Get(),DataRoot(),Farm.Replay,Farm.Sparse,At)) return false;
+    double Remainder = 0.;
+    if (State->HasField(TEXT("remainder_s")))
+    {
+        FString Next;
+        if (!bRealtimeReplay || !Site || Site->bExternal || !Site->bRecorded || View == int32(EFarmCamera::Stroll) ||
+            !Farm.Replay.IsValidIndex(At + 1) || !State->TryGetNumberField(TEXT("remainder_s"),Remainder) ||
+            !(Remainder > 0. && Remainder < .1 && Remainder < Farm.Replay[At + 1].Time - Farm.Replay[At].Time) ||
+            !State->TryGetStringField(TEXT("next_binding"),Next) || Next.IsEmpty() ||
+            Next != FarmRestart::Binding(Site.Get(),DataRoot(),Farm.Replay,Farm.Sparse,At + 1)) return false;
+    }
     const TArray<TSharedPtr<FJsonValue>>* Values;
     if (!State->TryGetStringField(TEXT("layout"),Layout) || Layout != Farm.LayoutHash ||
         !State->TryGetNumberField(TEXT("revision"),Revision) || Revision != (Site ? Site->Map.Revision : 0) ||
@@ -414,8 +480,10 @@ bool FFarmExplore::RestoreView()
     if (Site && Site->bExternal) return true;
     Farm.Step = At;
     Farm.LastIndex = INDEX_NONE;
-    ApplyPose();
-    if (Farm.bFinished) return false;
+    Camera = EFarmCamera(View);
+    Budget = Remainder;
+    ApplyPose(Budget);
+    if (Farm.bFinished || (Budget > 0. && BodyFraction <= 0.)) return false;
     State->TryGetBoolField(TEXT("paused"), bPaused);
     State->TryGetBoolField(TEXT("ended"), bEnded);
     double Elapsed;

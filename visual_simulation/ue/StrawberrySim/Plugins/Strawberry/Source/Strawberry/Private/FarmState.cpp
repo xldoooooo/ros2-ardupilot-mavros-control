@@ -298,6 +298,13 @@ bool AFarmMode::Apply(const FFarmFrame& Frame, TArrayView<const uint8> Records)
     LastIndex = Frame.Index;
     LastCaptureSession = Frame.SessionId;
     LastCaptureTime = Frame.Time;
+    if (!ApplyBody(Frame)) return false;
+    if (!Explore) PositionObserver(Frame);
+    return true;
+}
+
+bool AFarmMode::ApplyBody(const FFarmFrame& Frame)
+{
     Shutter(Frame);
 
     const FVector Target = Frame.Position;
@@ -316,7 +323,6 @@ bool AFarmMode::Apply(const FFarmFrame& Frame, TArrayView<const uint8> Records)
         Pair.Value->SetWorldLocationAndRotation(Target + Frame.Rotation.RotateVector(Pivots[Pair.Key]),
                                                 Frame.Rotation * Local);
     }
-    if (!Explore) PositionObserver(Frame);
     return true;
 }
 

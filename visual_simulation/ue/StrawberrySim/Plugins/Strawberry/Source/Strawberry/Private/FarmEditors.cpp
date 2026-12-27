@@ -121,6 +121,13 @@ void FFarmExplore::OpenRig(bool bInScene, bool bPreview)
         Args.Anchors.Add(TEXT("rack_north"), FTransform(FRotator(0,90,0), FVector(700,-50,173.5)));
         Args.Anchors.Add(TEXT("rack_south"), FTransform(FRotator(0,-90,0), FVector(700,50,173.5)));
     }
+    if (bInScene && BodyFraction > 0.)
+    {
+        // Assembly preview uses the complete recorded sample for every lens.
+        ApplyPose(0., true);
+        if (Farm.bFinished) return;
+        Observe(0);
+    }
     Preview = MakeShared<FFarmRigPreview>(Farm);
     Preview->Bind(Args);
     if (bInScene && Site && Site->bExternal) Preview->SetObserver(bLinked, LiveConnections);
@@ -149,7 +156,14 @@ void FFarmExplore::UpdateRig(float Dt)
     if (bCloseRig || bEnterRig)
     {
         const bool Enter = bEnterRig;
+        const bool Restore = bRigInScene && !Enter;
         CloseRig();
+        if (Restore && bRealtimeReplay && LocalPlayback())
+        {
+            ApplyPose(Budget, true);
+            if (Farm.bFinished) return;
+            Observe(0);
+        }
         if (!Enter) return Show(Page);
         bShowRig = true;
         return Start();
