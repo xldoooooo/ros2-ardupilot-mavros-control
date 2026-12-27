@@ -287,14 +287,15 @@ def _berry(name, x, y, rng, variant=0):
         colour = _mix((143, 8, 25), (228, 44, 25), .48 + .37 * shoulder - .45 * cheek + .12 * bloom * taper)
         colour = _mix(colour, (235, 154, 74), shoulder**3 * (.32 - .30 * cheek + .09 * bloom * taper))
     elif name == "blush":
-        # A small red nose, one advanced cheek, scattered pink, or just a
-        # pale collar. Each front also bends with the individual receptacle.
-        stage += (-.33, -.03, -.10, .22)[variant]
-        stage += taper * ((.06, .28, .11, .07)[variant] * np.sin(angle + 2 * y)
-                          + (.055, .08, .16, .06)[variant] * blush + .033 * np.sin(4 * angle - 9 * y))
-        colour = _mix((211, 226, 159), (248, 213, 166), (stage - .10) / .26)
-        colour = _mix(colour, (245, 132, 110), (stage - .23) / .27)
-        colour = _mix(colour, (207, 35, 30), (stage - .45) / .29)
+        # Let broad cheeks advance together. Fine mottling belongs to the
+        # skin below, not to the position of the ripening front.
+        advance = (.23, .28, .20, .18)[variant] * np.sin(angle + 1.15 * y + .57)
+        advance += (.018, .016, .038, .014)[variant] * np.tanh(blush)
+        stage = y + (-.31, -.03, -.10, .24)[variant] + np.sin(np.pi * np.clip(y, 0, 1)) * advance
+        # One smooth ivory-to-red ramp with a broad rose tint in the middle.
+        red = .5 + .5 * np.tanh(3.65 * (stage - .46))
+        colour = _mix((220, 225, 174), (211, 34, 30), red)
+        colour += (red * (1 - red))[..., None] * np.float32((120, 74, 88))
     elif name == "whitefruit":
         # Preserve the legacy tile ID. The larger unripe fruit are still
         # pale green throughout, including at the tip and on the lit side.

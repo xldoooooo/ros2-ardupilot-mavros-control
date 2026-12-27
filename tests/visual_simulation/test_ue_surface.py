@@ -63,6 +63,15 @@ def test_fruit_colour_front_wraps_and_ripens_unevenly(variant):
             bands = np.median(green.reshape(16, TILE // 16, 8, TILE // 8), axis=(1, 3))
             assert np.ptp(bands, axis=1).max() > 85
             assert np.median(bands[1]) > np.median(bands[-2]) + 95
+            # Compare skin about 2% of a fruit apart. Normalise out light
+            # and exclude the kernels and pit walls from the colour slope.
+            colour, height, _, light = channels
+            skin = (height > .46) & (light > .30) & (y > .02) & (y < .98)
+            redness = 1 - green / colour[..., 0]
+            step = round(.02 * TILE)
+            delta = (redness[step:] - redness[:-step])[skin[step:] & skin[:-step]]
+            assert np.percentile(np.abs(delta), 95) < .055
+            assert np.mean(delta < -.02) < .02
 
 
 def test_socket_slopes_follow_displaced_skin():
