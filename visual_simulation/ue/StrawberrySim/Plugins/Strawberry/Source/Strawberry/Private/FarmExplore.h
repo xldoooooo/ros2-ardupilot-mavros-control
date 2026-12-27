@@ -134,6 +134,16 @@ private:
     FString UserRoot, CheckMode, ActivePath, ActiveMapPath;
     int32 ActiveMode = 0;
     int32 CheckStep = 0, CheckWait = 0, Photographed = INDEX_NONE;
+    struct FReferenceView
+    {
+        FVector Eye;
+        FRotator Look;
+        float Fov, Focus, Aperture;
+        int32 Frame;
+    };
+    TArray<FReferenceView> ReferenceViews;
+    int32 ReferenceGap = 0;
+    bool ReadReferenceViews(const TCHAR* Cmd);
     bool bApplyMap = false, bEnterRig = false, bCloseRig = false;
     bool bRigInScene = false, bShowRig = false;
     void OpenRig(bool bInScene, bool bPreview = false);

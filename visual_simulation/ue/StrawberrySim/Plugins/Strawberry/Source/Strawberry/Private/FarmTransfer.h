@@ -15,6 +15,10 @@ struct FFarmStrip
     TArray<FFarmBallast> Bays;
     float Y = 0, Z = 0, Lip = 0, Face = 0, Side = 0, Depth = 70;
     float HalfSpan = 0, Height = 0, MinX = 0, MaxX = 0;
+    // End hardware for live direct lighting only. The static solve uses
+    // the assembled triangles, including the fan when actually fitted.
+    float BayLength = 0;
+    bool bWestFan = false;
     // Side points into the rack. Zero denotes a ceiling circuit.
     bool Add(FVector CenterCm, float WidthCm, float HeightCm, float Reduction);
     void Finish();

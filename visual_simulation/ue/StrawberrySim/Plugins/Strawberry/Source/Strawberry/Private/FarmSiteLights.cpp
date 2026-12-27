@@ -395,6 +395,9 @@ bool FFarmLightingJob::Run(const FFarmMap& Map, const FString& Root)
                          Modules.Contains(TEXT("fy-rail-2")) && Modules.Contains(TEXT("fy-anchor"));
     TArray<FFarmSiteInstance> Plan;
     if (!MakeFarmSitePlan(Map, Plan, Error, Modules.Contains(TEXT("lamp-45")), FullKit, true, Cancelled)) return false;
+    TSet<int32> FanRacks;
+    for (const auto& Part : Plan)
+        if (Part.Name == TEXT("fan")) FanRacks.Add(Part.Rack);
     Error = TEXT("灯路与场景结构不一致，请检查布局后重试");
     auto Grid = MakeShared<FFarmTransfer>();
     for (const auto& A : Map.Aisles)
@@ -412,6 +415,8 @@ bool FFarmLightingJob::Run(const FFarmMap& Map, const FString& Root)
                 Row.Side = R == S ? 1.f : -1.f;
                 Row.Lip = 100.f * (Rack.FirstLip + L * Rack.Pitch);
                 Row.Depth = 100.f * Rack.Depth;
+                Row.BayLength = 100.f * Rack.BayLength;
+                Row.bWestFan = FanRacks.Contains(R);
                 Row.Face = -100.f * A.Y + Row.Side * 50.f * A.Width;
             }
         }
