@@ -14,6 +14,8 @@ float4 FarmOptics;
 float4 FarmFactors;
 int FarmLanes;
 int FarmProbes;
+int FarmWholeSite;
+float2 FarmHood; // tangent of the opening angle, projected depth in cm
 
 // Integral of d^3 / (x^2 + d^2)^2 between the endpoints of a strip.
 // A finite radius avoids a singular emitter at the surface of the opal tube.
@@ -276,6 +278,36 @@ float3 FarmProbe(FFarmReceiver R, float4 Lane, float Floor, float Ends)
     return Probe * Fresnel * (Blur * Weight * lerp(.19, .58, Floor));
 }
 
+// Split the finite overhead run at the receiver. Projecting the whole
+// run to its closest point would give vertical faces along X no light.
+// Integrate both the weight and first moment of 1/(1+t^2)^2 on each side.
+float3 FarmCeilingRun(FFarmReceiver R, float2 DYH, float Lateral, float4 Bank, float Loss)
+{
+    int First = int(Bank.x), Last = First + int(Bank.y) - 1;
+    int I = clamp(First + int(round((R.P.x - FarmLayout[First].x) / max(1., Bank.z))), First, Last);
+    float2 Span = 0, Moment = 0;
+    [loop] for (int K = max(I-1, First); K <= min(I+1, Last); ++K)
+    {
+        float4 B = FarmLayout[K];
+        float2 Ends = (B.x - R.P.x + float2(-B.y, B.y)) / Lateral;
+        float3 T = float3(Ends.x, clamp(0., Ends.x, Ends.y), Ends.y);
+        float3 Area = FarmEnd(T), Inv = rcp(1. + T*T);
+        float Weight = .5 * (1. - Loss * B.z);
+        Span += Weight * (Area.yz - Area.xy);
+        Moment += Weight * (Inv.xy - Inv.yz);
+    }
+    float2 X = Lateral * Moment / max(1.e-6, Span);
+    float3 Image = FarmImage(R, DYH, Bank, Loss);
+    float3 Sum = 0;
+    [unroll] for (int J = 0; J < 2; ++J)
+    {
+        float3 D = float3(X[J], DYH);
+        float3 Scatter = FarmBRDF(R, normalize(D), .075) + Image;
+        Sum += max(0., Span[J]) * Scatter * FarmAircraftVisibility(R.P + D, R.P);
+    }
+    return Sum;
+}
+
 float3 FarmStripLight(FFarmReceiver R, int G, float4 Source, inout float4 SkyAccess)
 {
     float4 Power = FarmPower[G*2];
@@ -298,6 +330,14 @@ float3 FarmStripLight(FFarmReceiver R, int G, float4 Source, inout float4 SkyAcc
         float Mask = Square(saturate(1. - Square(R2 / 360000.)));
         if (Mask <= 0.) return 0;
         float Lateral = sqrt(dot(D.yz,D.yz) + Bank.w * Bank.w * .25);
+        if (FarmWholeSite)
+        {
+            // Project the short edges of the work-light hood down the
+            // aisle. The long axis remains open towards the next fixture.
+            float Aperture = saturate(1. - max(0., Cross / Height - FarmHood.x) * FarmHood.y / Bank.w);
+            return Power.rgb * (200. * Height * Mask * Aperture / Square(Lateral)) *
+                   FarmCeilingRun(R, D.yz, Lateral, Bank, Power.a);
+        }
         float Span = FarmLightSpan(R.P.x, Lateral, Bank, Power.a);
         float E = 200. * Height * Span / (Lateral * Lateral);
         E *= Mask;
@@ -341,6 +381,14 @@ float3 FarmStripLight(FFarmReceiver R, int G, float4 Source, inout float4 SkyAcc
     // the centre of the aisle. The previous shelf blocks rays from above.
     float Gap = max(0., -Into);
     float Through = smoothstep(-3., 1., LipHeight + Gap * .43);
+    if (FarmWholeSite && LipHeight < -6.)
+    {
+        // Project the deepest tube onto the lip. Below the trough the
+        // penumbra crosses the canopy before reaching the aisle floor.
+        float Inset = abs(Source.x - Limits.x) + Source.z;
+        float Clearance = LipHeight + Height * Gap / max(1., Gap + Inset);
+        Through = lerp(Through, smoothstep(3., 15., Clearance), smoothstep(6., 18., -LipHeight));
+    }
     float V = lerp(Through, 1., Edge);
     if (V <= 0 && (!Crop || LipHeight <= -6.)) return Back;
     // At the open end a receiver below the shelf can only see the part
@@ -442,7 +490,22 @@ float3 FarmLaneLight(FFarmReceiver R, float4 Lane, float Shelter, out float4 Sky
     {
         float4 Light = FarmLayout[FarmLanes + G*3];
         float3 Term = FarmStripLight(R, G, Light, SkyAccess);
-        if (G == Last) Term *= (1. - .85 * Shelter) * lerp(.1, 1., SkyAccess.w);
+        if (G == Last)
+        {
+            float Open = 1. - .85 * Shelter;
+            if (FarmWholeSite)
+            {
+                // The work light clears the tips ahead of the frame. The
+                // shelf above cuts it off just behind the front edge.
+                float4 Face = FarmLayout[FarmLanes + First*3 + 1];
+                float2 Tops = FarmLayout[FarmLanes + Last*3 + 1].xy;
+                float Top = R.P.y < Lane.x ? Tops.x : Tops.y;
+                float Into = abs(R.P.y - Lane.x) - Lane.w;
+                float Depth = min(Into, min(R.P.x - Face.z, Face.w - R.P.x));
+                Open = 1. - smoothstep(-1., 11., Depth) * (1. - smoothstep(Top - 2., Top + 3., R.P.z));
+            }
+            Term *= Open * lerp(.1, 1., SkyAccess.w);
+        }
         Sum += Term;
     }
     return Sum;
@@ -648,8 +711,6 @@ void FarmLightingPS(float4 Pixel : SV_Position, out float4 Out : SV_Target0)
     if (R.Berry) R.Transmission = .9 * ExtractSubsurfaceColor(GBuffer);
 
     float4 Volume = FarmIndirect.SampleLevel(FarmFilter, (R.P - FarmOrigin) * FarmInverse, 0);
-    float3 Overhead = FarmCeilingTint * Volume.a;
-    float3 Indirect = Volume.rgb + Overhead;
     float3 Direct = 0;
     float Nearest = 1.e10, Second = 1.e10;
     float4 Primary = 0, Other = 0;
@@ -674,6 +735,11 @@ void FarmLightingPS(float4 Pixel : SV_Position, out float4 Out : SV_Target0)
     float EndDistance = max(Face.z - R.P.x, R.P.x - Face.w);
     float Ends = smoothstep(-60., 110., EndDistance);
     float Shelter = smoothstep(-22., 4., Nearest) * (1 - Ends);
+    // A probe can straddle the open aisle and a recessed bed. Only the
+    // ceiling return loses this part of the hemisphere behind the frame.
+    float3 Overhead = FarmCeilingTint * Volume.a;
+    if (FarmWholeSite) Overhead *= 1. - .59 * Shelter;
+    float3 Indirect = Volume.rgb + Overhead;
     // Join the two planted faces along the centre of their shared rack.
     // Outside the ends, both aisles illuminate the open turning area.
     float Blend = .5 * (1. - smoothstep(0., lerp(14., 93., Ends), Second - Nearest));
@@ -718,15 +784,18 @@ void FarmLightingPS(float4 Pixel : SV_Position, out float4 Out : SV_Target0)
         // Uprights and fan grilles also face along X, but do not see the
         // broad return of a wall beyond the turning apron.
         float EndWall = smoothstep(56., 130., EndDistance) * abs(R.N.x);
-        Irradiance = Indirect * lerp(3.5 - .60 * Facing + Ends * 1.3 + EndWall * 2.8 + Floor * 5.5,
+        Irradiance = Indirect * lerp(3.5 - .60 * Facing + Ends * 1.3 + EndWall * 2.8,
                                     1.12 + 1.65 * Facing, Shelter);
+        // Two continuous banks dominate the floor return along a full aisle.
+        float3 FloorReturn = FarmWholeSite ? Volume.rgb * 10. : Indirect * 5.5;
+        Irradiance += FloorReturn * Floor * (1. - Shelter);
         float Deck = Facing * Shelter * smoothstep(.35, .90, Facing);
         Irradiance *= (1. - .18 * Deck) * Plenum;
         // A ceiling source fills the plenum from the aisle. At the slab its
         // return arrives from above, concentrated about the surface normal.
         Irradiance += (Overhead * 2.0 + Volume.rgb * .13) * (1. - Plenum);
         Irradiance += Indirect * (.48 * smoothstep(.8, 1., Facing) * (1. - Plenum));
-        Irradiance += Overhead * (Floor * 4.2 - EndWall * 1.9);
+        Irradiance += Overhead * (Floor * (FarmWholeSite ? 0. : 4.2) - EndWall * 1.9);
         // The overhead term already contains the ceiling circuit's spectrum.
         // Only the canopy return should add a green cast to the plenum.
         // The concrete sees more bare tube and white panel than the canopy does.

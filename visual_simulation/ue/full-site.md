@@ -90,9 +90,13 @@ $layout = "$runs\dist\$name\Windows\data\layouts\three-clean.json"
 
 Windows 独立包的 `-ExploreTiming` 另支持三项单独试验。`-ExploreSortTraceTiles` 对缓存射线的工作块排序，`-ExploreTraceGroup16` 将直接光射线压缩的线程组边长设成 16，`-ExploreAsyncLumen` 请求异步调度 Lumen。用 `-ExploreViewTrace` 读取 `sort_probe_tiles`、`trace_group`、`async_lumen` 等实际开关。开关读数不能证明 GPU 实际重叠执行。原版默认不启用这些试验。
 
-全场顶灯额定值由 `FarmProfile.cpp` 指定，富阳 `-TopCd=515`、建德 `-TopCd=575`。保留原 65 路调光范围、曝光和架灯直射强度。全场硬件光追将漫反射增益设为 1.16。`M_Plant` 在 Lumen 表面缓存和向顶棚回光的光线命中阶段，按亮度保留部分叶色，减少高茂盛度下的绿色反光。直接可见的叶色和六米样板保持原配色。
+全厂展示使用固定曝光 `-Exposure=-6.77`。`FarmProfile.cpp` 中富阳为 `-TopCd=1550 -RackCd=80`，建德为 `-TopCd=2150 -RackCd=72`。这些是按现场画面调整的渲染参数。顶灯沿廊道照亮地面、机身和伸出架外的叶片，灯罩限制横向溢光。架内主要靠各层 LED 补光。硬件光追使用矩形灯遮扉和 Lumen，光栅按相同开角和架沿位置估算遮挡。两类灯独立调光，保留原 65 路控制和六米样板设置。
 
-核对 R76 的全场硬件光追照明参数时，富阳追加 `-TopCd=130 -DiffuseBoost=1.52 -LeafReturnChroma=1`，建德追加 `-DiffuseBoost=1.23 -LeafReturnChroma=1`。模型对照仍须使用对应版本的场地库。`-LeafReturnChroma` 取值 0 至 1，默认 .12。重新生成材质和场地时同步更新 `M_Plant`、`M_Farm`、`site/scene.json`、`site/geometry.bin` 及场地清单。旧库没有备用叶姿时仍可加载。
+复拍上面的标准全厂参考镜头时，固定机位和画质，将选项中的 `-SiteFullLights` 换成 `-Only=Top` 可只开顶灯，换成 `-Levels=1+1+1+1+1+1+1+1+1+1+1+1+0` 可只开补光灯。保留 `-SiteFullLights` 可复拍全开。三者每次只选一项。对照光栅时使用 `-FarmRaster -noraytracing`，硬件光追使用 `-FarmHardware`。
+
+全场硬件光追将漫反射增益设为 1.16。`M_Plant` 在 Lumen 表面缓存和向顶棚回光的光线命中阶段，按亮度保留部分叶色，减少高茂盛度下的绿色反光。直接可见的叶色和六米样板保持原配色。
+
+核对 R76 的全场硬件光追照明时，使用对应版本的程序和场地库。旧版富阳参数为 `-TopCd=130 -DiffuseBoost=1.52 -LeafReturnChroma=1`，建德为 `-DiffuseBoost=1.23 -LeafReturnChroma=1`。当前 `-LeafReturnChroma` 取值 0 至 1，默认 .12。重新生成材质和场地时同步更新 `M_Plant`、`M_Farm`、`site/scene.json`、`site/geometry.bin` 及场地清单。旧库没有备用叶姿时仍可加载。
 
 ## 从主视口导出连续画面
 
