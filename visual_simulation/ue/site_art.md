@@ -10,6 +10,7 @@
 $py = 'F:\UE\Workspace\Env9\Scripts\python.exe'
 $data = "F:\UE\Benchmarks\Task9\Art-$(Get-Date -Format yyyyMMdd-HHmmss)\data"
 & $py -B -m visual_simulation.ue.site_art --output $data
+& $py -B -m visual_simulation.ue.site_marks --output $data
 Get-FileHash "$data\site\*" -Algorithm SHA256
 & $py -B -m pytest -q -p no:cacheprovider tests/visual_simulation/test_ue_site_art.py tests/visual_simulation/test_ue_crops.py tests/visual_simulation/test_ue_industrial.py tests/visual_simulation/test_ue_interior.py tests/visual_simulation/test_ue_presentation.py
 ```
@@ -40,9 +41,17 @@ Get-FileHash "$data\site\*" -Algorithm SHA256
 
 [作物](crops.py) 的名字为 `crop-物种-茂盛档-变体`，例如 `crop-strawberry-1-2`。每 0.5 米一簇，原点是槽唇的廊边中点，变体为 0 至 5。草莓偶数变体 2 株，奇数变体 3 株，交替放置形成每米 5 株。生菜和番茄苗均为每米 4 株的参考示例。三种茂盛档用相同变体的固定关节顺序，按稳定的种子和分簇位置在相邻档间选取。分簇内的 `joints` 和 `flowers` 供展示动画定位，详见[作物说明](crops.md)。科研回放另核对物理绑定、布局与版本。
 
-新库用 `strawberry_leaf_poses=2` 声明半米草莓簇有两套叶姿。每档、每个原变体各追加一个 `-leaf` 件，例如 `crop-strawberry-1-2-leaf`。两套叶姿均含四级网格，根、花果和关节表相同。装配时保留原变体选取顺序，独立按场地种子、架号、朝向、层和簇位置选叶姿。检查前 20 簇中的相同叶姿和相邻两簇组合，再向前 20 簇按一半权重检查相邻组合。历史跨过架排的跨缝，换层或换面时重新计算。视角、帧号、茂盛度和网格级别均不改变叶姿选择。
+部件库用 `strawberry_leaf_poses=2` 标记六个半米基础变体各自的第二套叶姿，例如 `crop-strawberry-1-2-leaf`。两套叶姿均含四级网格，根、花果和关节表相同。外缘三出叶的叉点高度、张角、伸出和左右垂度有各自的变化。装配时按场地种子、架号、朝向、层和簇位置选叶姿。检查前 20 簇的相同叶姿和相邻两簇组合，再向前 20 簇按一半权重检查相邻组合。视角、帧号、长势和网格级别均不改变选取结果。
+
+R80 的 `strawberry_truss_seeds` 记录另六个独立花果变体的种子。每个 `-truss` 件有自己的花、果、根和关节，三档长势共享锚点。每档共有 12 套花果、18 种带叶姿的组合。本地整厂展示以整层为单位错开两株和三株簇的起始顺序，标准株距仍为 20 厘米。避开下两层同列模板，降低近邻和相邻组合再次出现的概率。单株、外部观察、科研和旧库保留原装配方式。改种子后运行 `test_ue_site_art.py`，检查两类株数都有成熟果及所有异档接缝。
 
 旧库没有该声明和附加件，继续使用原模型。新库在装配前核对 18 对模型的四级网格范围和锚点，缺件或绑定不符会报错。更新时整套重新导出，保留原 `site` 目录作对照。光照缓存键包含 `scene.json` 和 `geometry.bin`，换库后首次加载会重新核对缓存。
+
+运行时先按装配计划分组，再按文件偏移读取各组的网格。每次暂存一个编码段，场地有几档可用就读取几档。光照缓存仍独立流式核验整库摘要。包内的多卷回放和六米样板另行存放，不计入整厂部件库的大小。
+
+叶片用同一份过滤后的高度和实例地址控制叶脉、蜡质反光和簇间色差。果皮按籽粒和籽窝调整粗糙度。每个果皮段前有独立果梗，装配时将同一果串内的顺序写入顶点色 G 通道。本地展示据此与簇地址、关节号共同决定转色位置与冷暖。四档果实必须同序，修改导出器时须复核。风机外壳保留第 58 格颜色，凹凸借用第 40 格模塑 PVC 扫描。金属折边和水膜干燥边界按现有图集改变高光。重建命令见 [UE 说明](README.md)，静止与运动对照见 [光栅说明](raster.md)。
+
+半米草莓簇在导出时按相邻槽段的共同斜面调整叶姿，低叶在接缝上下错开。四级网格共用这套静止姿态，装配顺序和运行时开销不变。新几何需重导作物库。标准半米节距、25 厘米单株节距和两面各 35 厘米净深的静态边界检查见 [test_ue_crop_seams.py](../../tests/visual_simulation/test_ue_crop_seams.py)。单株间距小于 25 厘米、外伸受限导致植株整体内移、脱离静止姿态时仍需另查净空。
 
 自定义密度和无法整簇平铺的短跨用 0.25 米长的单株变体 6 至 8。每面每层先根据整排长度和每米株数计算目标株数，四舍五入后至少保留 1 株，再分配到各跨。草莓靠立柱预留约 0.108 米，密植时跨内实际间距相应调整。相邻跨、上下层的第一簇避开相同变体。展示层的 `FirstPlant` 与 `PlantCount` 只描述该面该层从西向东累计的株序和簇内株数。
 

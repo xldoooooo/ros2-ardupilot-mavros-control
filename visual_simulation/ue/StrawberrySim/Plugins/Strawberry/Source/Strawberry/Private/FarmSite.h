@@ -49,6 +49,8 @@ private:
             float Radius, Base;
             int32 Circuit = INDEX_NONE;
             int32 Level = INDEX_NONE, Slot = INDEX_NONE, Batch = INDEX_NONE;
+            bool bDeformed = false;
+            uint8 MovingFrames = 0;
         };
         struct FBatch
         {
@@ -57,17 +59,20 @@ private:
             int32 Model = INDEX_NONE;
         };
         TArray<FPatch> Patches;
+        bool bStrawberry = false;
         int32 JointCount = 0;
         TArray<FVector2f> JointLimits;
         TArray<FBatch> Levels; // First four static; subsequent pages each reuse a model in 0..3.
-        int32 MotionBatch(int32 Level, int32 Capacity);
+        int32 MotionBatch(int32 Level, int32 Capacity, bool RayTracing);
     };
     struct FMotionPass;
     TSharedPtr<FMotionPass> TraceMotion;
     bool UpdateCrops(const FVector& Eye, TConstArrayView<FVector> Cameras, float Projection, bool Cut,
                      TConstArrayView<FVector4f> Motion, bool NewFrame);
     TArray<FCrop> Crops;
-    TArray<float> ShadowJoints;
+    TArray<float> RasterJoints;
+    bool IsDeformed(float Base, int32 Count, TConstArrayView<FVector4f> Motion) const;
+    bool bRestBatches = false, bFullCasters = false, bFarDetail = false;
     TArray<FVector,TInlineAllocator<5>> CropEyes;
     int32 ForcedCropLevel = 0, CropStep = INDEX_NONE;
     float CropProjection = 0;

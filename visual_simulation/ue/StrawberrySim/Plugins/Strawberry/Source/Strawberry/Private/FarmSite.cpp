@@ -14,15 +14,19 @@
 #include "Camera/CameraComponent.h"
 #include "Components/InstancedStaticMeshComponent.h"
 #include "Dom/JsonObject.h"
+#include "Engine/GameViewportClient.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/Texture2D.h"
 #include "Engine/World.h"
+#include "HAL/FileManager.h"
 #include "HAL/IConsoleManager.h"
 #include "Materials/MaterialInstanceDynamic.h"
 #include "ProceduralMeshComponent.h"
 #include "RenderUtils.h"
 #include "StaticMeshResources.h"
+#include "Serialization/Archive.h"
 #include "Serialization/JsonSerializer.h"
+#include "UnrealClient.h"
 
 namespace FarmSiteData
 {
@@ -52,6 +56,18 @@ bool SameInput(const FJsonObject& A, const FJsonObject& B)
     return true;
 }
 
+// Validate the same 14-float vertex and uint32 index layout before allocating
+// a section and when checking poses that the current site does not instantiate.
+static bool MeshRange(const FObject& Mesh, int64 FileBytes, int64& Offset, int64& Length)
+{
+    int32 Vertices, Indices;
+    if (!Mesh || !Mesh->TryGetNumberField(TEXT("offset"), Offset) || Offset < 0 || Offset % 4 ||
+        !Mesh->TryGetNumberField(TEXT("vertices"), Vertices) || Vertices <= 0 ||
+        !Mesh->TryGetNumberField(TEXT("indices"), Indices) || Indices <= 0 || Indices % 3) return false;
+    Length = (int64(Vertices) * 14 + Indices) * 4;
+    return Offset <= FileBytes && Length <= FileBytes - Offset;
+}
+
 // A legacy kit has neither a pose declaration nor any alternate parts. Check
 // the whole new kit, even if the current vigor happens to use only one tier.
 static bool CheckLeafPoses(const FJsonObject& Library, const TMap<FString, FObject>& Parts,
@@ -78,13 +94,8 @@ static bool CheckLeafPoses(const FJsonObject& Library, const TMap<FString, FObje
     auto HasMesh = [&](int32 Id, bool Exclusive)
     {
         if (!Meshes->IsValidIndex(Id) || !(*Meshes)[Id] || (Exclusive && References.FindRef(Id) != 1)) return false;
-        const auto Mesh = (*Meshes)[Id]->AsObject();
-        int64 Offset;
-        int32 V, I;
-        return Mesh && Mesh->TryGetNumberField(TEXT("offset"), Offset) && Offset >= 0 && Offset % 4 == 0 &&
-            Mesh->TryGetNumberField(TEXT("vertices"), V) && V > 0 &&
-            Mesh->TryGetNumberField(TEXT("indices"), I) && I > 0 && I % 3 == 0 &&
-            (int64(V) * 14 + I) * 4 <= Bytes - Offset;
+        int64 Offset, Length;
+        return MeshRange((*Meshes)[Id]->AsObject(), Bytes, Offset, Length);
     };
     auto HasLevels = [&](const FObject& Part, bool Exclusive)
     {
@@ -109,6 +120,16 @@ static bool CheckLeafPoses(const FJsonObject& Library, const TMap<FString, FObje
             {
                 const auto A = Original->Values.FindRef(Key), B = Alternate->Values.FindRef(Key);
                 if (!A || !B || !(*A == *B)) return false;
+            }
+            if (Library.HasField(TEXT("strawberry_truss_seeds")))
+            {
+                const TArray<TSharedPtr<FJsonValue>>* Seeds;
+                const TArray<TSharedPtr<FJsonValue>>* Plants;
+                const auto Truss = Parts.FindRef(Name + TEXT("-truss"));
+                Error = TEXT("草莓花果变体缺件或株数不符  ") + Name;
+                if (!Library.TryGetArrayField(TEXT("strawberry_truss_seeds"), Seeds) || Seeds->Num() != 6 ||
+                    !HasLevels(Truss, true) || Truss->GetIntegerField(TEXT("seed")) != (*Seeds)[Seed]->AsNumber() ||
+                    !Truss->TryGetArrayField(TEXT("plants"), Plants) || Plants->Num() != 2 + Seed % 2) return false;
             }
         }
     return true;
@@ -143,7 +164,7 @@ struct FGroup
 };
 
 UStaticMesh* Prototype(const FJsonObject& Part, const FJsonObject& Library,
-                       const TArray64<uint8>& Bytes, UMaterialInterface* Parent, UMaterialInterface* Fruit,
+                       FArchive& Geometry, UMaterialInterface* Parent, UMaterialInterface* Fruit,
                        int32 SingleLevel = INDEX_NONE, TArray<FVector2f>* Limits = nullptr)
 {
     const auto& Meshes = Library.GetArrayField(TEXT("meshes"));
@@ -160,10 +181,42 @@ UStaticMesh* Prototype(const FJsonObject& Part, const FJsonObject& Library,
     TArray<FProcMeshSection> Sections;
     Sections.SetNum(Ids.Num());
     TArray<const FProcMeshSection*> Levels;
+    // The library also contains crops and growth stages absent from this plan.
+    // Keep only one encoded LOD in scratch memory during prototype construction.
+    TArray64<uint8> Bytes;
     for (int32 I = 0; I < Ids.Num(); ++I)
     {
-        if (!Meshes.IsValidIndex(Ids[I]) || !Meshes[Ids[I]]->AsObject() ||
-            !FarmLibrary::DecodeMesh(*Meshes[Ids[I]]->AsObject(), Bytes, Sections[I])) return nullptr;
+        if (!Meshes.IsValidIndex(Ids[I]) || !Meshes[Ids[I]]) return nullptr;
+        const auto Mesh = Meshes[Ids[I]]->AsObject();
+        int64 Offset, Length;
+        if (!MeshRange(Mesh, Geometry.TotalSize(), Offset, Length)) return nullptr;
+        Bytes.SetNumUninitialized(Length, EAllowShrinking::No);
+        Geometry.Seek(Offset);
+        Geometry.Serialize(Bytes.GetData(), Length);
+        if (Geometry.IsError() || !FarmLibrary::DecodeMesh(*Mesh, Bytes, Sections[I], Offset)) return nullptr;
+        if (Fruit)
+        {
+            // Each berry begins with one contiguous skin, separated from
+            // its siblings by a pedicel. Its ordinal is independent of LOD.
+            // Leave the joint index and the torsion lever completely intact.
+            int32 Joint = INDEX_NONE, Ordinal = 0;
+            bool Skin = false;
+            uint8 Tag = 0;
+            for (auto& V : Sections[I].ProcVertexBuffer)
+            {
+                if (V.UV3.Y != 4.) { Skin = false; continue; }
+                if (Joint != int32(V.UV1.X)) { Joint = int32(V.UV1.X); Ordinal = 0; Skin = false; }
+                if (!Skin)
+                {
+                    ++Ordinal;
+                    // UE's fast mesh build encodes the linear colour as sRGB.
+                    const FColor Code(0, uint8(32 * FMath::Min(Ordinal, 7)), 0);
+                    Tag = FLinearColor::FromSRGBColor(Code).ToFColor(false).G;
+                }
+                V.Color.G = Tag;
+                Skin = true;
+            }
+        }
         if (Limits)
         {
             // Canopy.ush adds w * (translation + twist * lever). Take the
@@ -331,10 +384,10 @@ bool FFarmSite::Build(AFarmMode& Owner, FString& Error)
     const double Start = FPlatformTime::Seconds();
     const FString Folder = DataRoot / TEXT("site");
     const auto Library = JsonFile(Folder / TEXT("scene.json"));
-    TArray64<uint8> Bytes;
+    TUniquePtr<FArchive> Geometry(IFileManager::Get().CreateFileReader(*(Folder / TEXT("geometry.bin"))));
     Error = TEXT("无法载入场景模块");
     if (!Library || Library->GetStringField(TEXT("library")) != TEXT("site-art-v1") ||
-        !FFileHelper::LoadFileToArray(Bytes, *(Folder / TEXT("geometry.bin")))) return false;
+        !Geometry || Geometry->TotalSize() <= 0) return false;
     TMap<FString, FObject> Parts;
     int32 Alternates = 0;
     for (const auto& P : Library->GetArrayField(TEXT("parts")))
@@ -349,11 +402,15 @@ bool FFarmSite::Build(AFarmMode& Owner, FString& Error)
         if (Name.StartsWith(TEXT("crop-strawberry-")) && Name.EndsWith(TEXT("-leaf"))) ++Alternates;
         Parts.Add(Name, Part);
     }
-    if (!CheckLeafPoses(*Library, Parts, Alternates, Bytes.Num(), Error)) return false;
+    if (!CheckLeafPoses(*Library, Parts, Alternates, Geometry->TotalSize(), Error)) return false;
     TArray<FFarmSiteInstance> Plan;
     const bool FuyangKit = Parts.Contains(TEXT("fy-rail")) && Parts.Contains(TEXT("fy-rail-1")) &&
                             Parts.Contains(TEXT("fy-rail-2")) && Parts.Contains(TEXT("fy-anchor"));
-    if (!MakeFarmSitePlan(Map, Plan, Error, Parts.Contains(TEXT("lamp-45")), FuyangKit)) return false;
+    const bool Exhibit = !bExternal && FParse::Param(FarmArguments(), TEXT("Explore")) &&
+                         !FParse::Param(FarmArguments(), TEXT("Research"));
+    const bool MixCrops = Exhibit && Library->HasField(TEXT("strawberry_truss_seeds"));
+    if (!MakeFarmSitePlan(Map, Plan, Error, Parts.Contains(TEXT("lamp-45")), FuyangKit, false,
+                          []{ return false; }, MixCrops)) return false;
     if (Alternates)
         for (auto& Item : Plan)
             if (Item.bAlternateLeaves) Item.Name += TEXT("-leaf");
@@ -465,6 +522,7 @@ bool FFarmSite::Build(AFarmMode& Owner, FString& Error)
         Leaves->SetScalarParameterValue(TEXT("LeafReturnChroma"), FMath::Clamp(Chroma, 0.f, 1.f));
     }
     Leaves->SetScalarParameterValue(TEXT("Centered"), 1);
+    if (Exhibit) Fruit->SetScalarParameterValue(TEXT("LeafPalette"), 1.f);
     // The site shares one leaf MID. Leave it unchanged for mixed-crop layouts.
     if (Map.Farm == TEXT("fuyang") && Map.Species == TEXT("strawberry") &&
         FParse::Param(FarmArguments(), TEXT("Explore")) && !FParse::Param(FarmArguments(), TEXT("Research")) &&
@@ -494,8 +552,22 @@ bool FFarmSite::Build(AFarmMode& Owner, FString& Error)
             UE_LOG(LogFarm, Warning, TEXT("Site ray tracing deformation unavailable, keeping rest-pose shadows"));
         }
     }
-    if (Raster && !FParse::Param(FarmArguments(), TEXT("FarmFullCasters")))
-        ShadowJoints = MoveTemp(Binding.Indices);
+    bFullCasters = FParse::Param(FarmArguments(), TEXT("FarmFullCasters"));
+    bRestBatches = FarmRaster() && !bExternal && !TraceMotion &&
+                   !FParse::Param(FarmArguments(), TEXT("FarmAllMotion"));
+    if (Raster || bRestBatches) RasterJoints = MoveTemp(Binding.Indices);
+    auto* RestLeaves = Leaves;
+    auto* RestFruit = Fruit;
+    if (bRestBatches)
+    {
+        auto* StillPlant = LoadObject<UMaterialInterface>(nullptr,TEXT("/Game/Farm/M_PlantStill.M_PlantStill"));
+        auto* StillBerry = LoadObject<UMaterialInterface>(nullptr,TEXT("/Game/Farm/M_BerryStill.M_BerryStill"));
+        if (!StillPlant || !StillBerry) { Error = TEXT("静态植株材质缺失"); return false; }
+        RestLeaves = UMaterialInstanceDynamic::Create(StillPlant, Root);
+        RestFruit = UMaterialInstanceDynamic::Create(StillBerry, Root);
+        RestLeaves->CopyParameterOverrides(Leaves);
+        RestFruit->CopyParameterOverrides(Fruit);
+    }
     TMap<FString, UStaticMesh*> Meshes;
     int64 FullTriangles = 0;
     for (auto& Entry : Groups)
@@ -504,11 +576,12 @@ bool FFarmSite::Build(AFarmMode& Owner, FString& Error)
         const FString Name = Group.Part->GetStringField(TEXT("name"));
         const bool Crop = !Group.Bases.IsEmpty();
         const bool HasFruit = Name.StartsWith(TEXT("crop-strawberry-"));
-        auto* Skin = Group.Lamp ? Group.Lamp : Crop ? Leaves : Name.StartsWith(TEXT("floor")) ? Floor : Metal;
+        auto* Skin = Group.Lamp ? Group.Lamp : Crop ? RestLeaves : Name.StartsWith(TEXT("floor")) ? Floor : Metal;
         FCrop* Family = Crop ? &Crops.AddDefaulted_GetRef() : nullptr;
         if (Family)
         {
             Family->Levels.SetNum(4);
+            Family->bStrawberry = HasFruit;
             Family->JointCount = Group.Part->GetIntegerField(TEXT("count"));
             if (TraceMotion) Family->JointLimits.SetNumZeroed(Family->JointCount);
         }
@@ -518,8 +591,9 @@ bool FFarmSite::Build(AFarmMode& Owner, FString& Error)
             auto*& Mesh = Meshes.FindOrAdd(Key);
             if (!Mesh)
             {
-                Mesh = Prototype(*Group.Part, *Library, Bytes, Crop ? Plant : Solid,
-                                 HasFruit ? Berry : nullptr, Crop ? Level : INDEX_NONE,
+                // Keep the animated MIDs on the mesh, including while all its instances sleep.
+                Mesh = Prototype(*Group.Part, *Library, *Geometry, Crop ? Leaves : Solid,
+                                 HasFruit ? Fruit : nullptr, Crop ? Level : INDEX_NONE,
                                  (Family && TraceMotion) ? &Family->JointLimits : nullptr);
                 if (!Mesh) { Error = TEXT("无效网格  ") + Name; return false; }
                 // The low-detail trough seals the service channel with a
@@ -539,18 +613,18 @@ bool FFarmSite::Build(AFarmMode& Owner, FString& Error)
                 if (!Crop && FParse::Param(FarmArguments(), TEXT("SurfaceCards"))) BuildFarmCards(Mesh);
             }
             auto* Batch = NewObject<UInstancedStaticMeshComponent>(Root);
-            Batch->SetMobility(Crop ? EComponentMobility::Movable : EComponentMobility::Static);
+            Batch->SetMobility(Crop && !bRestBatches ? EComponentMobility::Movable : EComponentMobility::Static);
             Batch->SetCollisionEnabled(ECollisionEnabled::NoCollision);
             Batch->SetCanEverAffectNavigation(false);
             Batch->SetStaticMesh(Mesh);
             Batch->SetMaterial(0, Skin);
-            if (HasFruit) Batch->SetMaterial(1, Fruit);
+            if (HasFruit) Batch->SetMaterial(1, RestFruit);
             if (Crop)
             {
                 Batch->SetRemoveSwap();
                 Batch->SetNumCustomDataFloats(1);
                 // The runtime setters ignore unregistered or still-empty batches.
-                Batch->bEvaluateWorldPositionOffset = bRecorded;
+                Batch->bEvaluateWorldPositionOffset = bRecorded && !bRestBatches;
                 Batch->bEvaluateWorldPositionOffsetInRayTracing = false;
                 Batch->SetBoundsScale(FarmBoundsScale);
                 Family->Levels[Level].Component = Batch;
@@ -574,7 +648,7 @@ bool FFarmSite::Build(AFarmMode& Owner, FString& Error)
         const auto& Description = Library->GetArrayField(TEXT("meshes"))[MeshId]->AsObject();
         FullTriangles += int64(Group.Transforms.Num()) * (Description->GetIntegerField(TEXT("indices"))/3);
     }
-    Bytes.Empty();
+    Geometry.Reset();
     if (!FFarmMarkings::Build(*Root, Map, DataRoot, Error) ||
         !Ambient.Open(*Root, Binding.Flowers, Map.Seed, Map.Display.Bees, Map.Display.Petals)) return false;
     UE_LOG(LogFarm, Display, TEXT("Built site %s parts=%d instances=%d batches=%d LOD0=%lld organs=%d joints=%d flowers=%d recorded=%d seconds=%.3f"),
@@ -598,9 +672,10 @@ TMap<FString,FTransform> FFarmSite::Anchors() const
 
 void FFarmSite::Configure(int32 Lod)
 {
+    bFarDetail = FarmRaster() && !FParse::Param(FarmArguments(), TEXT("FarmFullDetail"));
     if (FParse::Param(FarmArguments(), TEXT("SiteCheck")))
     {
-        FParse::Value(FarmArguments(), TEXT("SitePlantLod="), Lod);
+        if (FParse::Value(FarmArguments(), TEXT("SitePlantLod="), Lod)) bFarDetail = false;
         Lod = FMath::Clamp(Lod, 0, 4);
         UE_LOG(LogFarm, Display, TEXT("Site plant LOD override=%d (0 automatic)"), Lod);
     }
@@ -608,7 +683,7 @@ void FFarmSite::Configure(int32 Lod)
     CropEyes.Reset();
 }
 
-int32 FFarmSite::FCrop::MotionBatch(int32 Level, int32 Capacity)
+int32 FFarmSite::FCrop::MotionBatch(int32 Level, int32 Capacity, bool RayTracing)
 {
     for (int32 I = 4; I < Levels.Num(); ++I)
     {
@@ -616,8 +691,8 @@ int32 FFarmSite::FCrop::MotionBatch(int32 Level, int32 Capacity)
         if (Page.Model == Level && Page.Members.Num()+Page.Arriving.Num() < Capacity) return I;
     }
 
-    // Pool per populated variant and LOD. The mesh, shading and joint
-    // tables remain shared with static instances; only the BLAS is private.
+    // Only moving instances need the mesh's original WPO materials.
+    // In RT each page also needs its own bounded BLAS allocation.
     auto* Base = Levels[Level].Component.Get();
     if (!Base || !Base->GetOwner()) return INDEX_NONE;
     auto* Batch = NewObject<UInstancedStaticMeshComponent>(Base->GetOwner(),NAME_None,RF_Transient);
@@ -625,17 +700,32 @@ int32 FFarmSite::FCrop::MotionBatch(int32 Level, int32 Capacity)
     Batch->SetCollisionEnabled(ECollisionEnabled::NoCollision);
     Batch->SetCanEverAffectNavigation(false);
     Batch->SetStaticMesh(Base->GetStaticMesh());
-    for (int32 I = 0; I < Base->GetNumMaterials(); ++I) Batch->SetMaterial(I,Base->GetMaterial(I));
     Batch->SetRemoveSwap();
     Batch->SetNumCustomDataFloats(1);
     Batch->bEvaluateWorldPositionOffset = true;
-    Batch->bEvaluateWorldPositionOffsetInRayTracing = true;
+    Batch->bEvaluateWorldPositionOffsetInRayTracing = RayTracing;
     Batch->SetBoundsScale(FarmBoundsScale);
     Batch->RegisterComponent();
     auto& Page = Levels.AddDefaulted_GetRef();
     Page.Component = Batch;
     Page.Model = Level;
     return Levels.Num()-1;
+}
+
+// Match Canopy.ush exactly. Even a single nonzero twist needs the full path.
+bool FFarmSite::IsDeformed(float Base, int32 Count, TConstArrayView<FVector4f> Motion) const
+{
+    const int32 Start = int32(FMath::Abs(Base)) - 1;
+    if (Start < 0 || Count <= 0 || Count > RasterJoints.Num() - Start) return true;
+    for (int32 J = Start; J < Start + Count; ++J)
+    {
+        const int32 Id = int32(RasterJoints[J]);
+        if (Id == INDEX_NONE) continue;
+        if (!Motion.IsValidIndex(Id)) return true;
+        const auto& V = Motion[Id];
+        if (V.X != 0 || V.Y != 0 || V.Z != 0 || V.W != 0) return true;
+    }
+    return false;
 }
 
 // UE chooses a BLAS per component, while automatic ISM raster LOD is per
@@ -680,7 +770,8 @@ bool FFarmSite::UpdateCrops(const FVector& Eye, TConstArrayView<FVector> Cameras
         {
             auto& Patch = Family.Patches[I];
             int32 Next = ForcedCropLevel-1;
-            if (Next == INDEX_NONE)
+            const bool Far = Next == 0 && bFarDetail && Family.bStrawberry;
+            if (Next == INDEX_NONE || Far)
             {
                 // Same screen-diameter cuts as FarmMesh. Select the finest
                 // requested by any active view. Hold a finer level for 8%
@@ -691,7 +782,15 @@ bool FFarmSite::UpdateCrops(const FVector& Eye, TConstArrayView<FVector> Cameras
                 for (const FVector& P : Cameras)
                     D2 = FMath::Min(D2, FVector::DistSquared(P,Patch.Center)/FMath::Square(PreviewProjection));
                 Next = 0;
-                while (Next < 3)
+                if (Far)
+                {
+                    // 2.8 mm at the 95th percentile projects to ~0.56 px at
+                    // 2160p. Only the double shell may replace full detail.
+                    const double Scale = FMath::Max(1., Patch.Placement.GetMaximumAxisScale());
+                    const double Limit = 540. * Scale * (!Cut && Patch.Level == 0 ? 1.08 : 1.);
+                    Next = D2 > Limit * Limit ? 1 : 0;
+                }
+                while (!Far && Next < 3)
                 {
                     const bool Hold = !Cut && Patch.Level != INDEX_NONE && Patch.Level <= Next;
                     const double Limit = Size[Next] * (Hold ? .92 : 1.);
@@ -713,7 +812,16 @@ bool FFarmSite::UpdateCrops(const FVector& Eye, TConstArrayView<FVector> Cameras
                 }
             }
             ++Totals[Next];
-            const bool Dynamic = TraceMotion && TraceMotion->Active(Family,Patch,CropEyes,Motion,!Cut && Patch.Batch >= 4);
+            if ((Raster || bRestBatches) && (NewFrame || Patch.Batch == INDEX_NONE))
+            {
+                Patch.bDeformed = IsDeformed(Patch.Base, Family.JointCount, Motion);
+                // PreviousFrameSwitch still needs the last pose on return to
+                // rest. Bridge two more source frames to avoid batch churn.
+                if (Patch.bDeformed) Patch.MovingFrames = 4;
+                else if (Patch.MovingFrames) --Patch.MovingFrames;
+            }
+            const bool Dynamic = bRestBatches ? bRecorded && Patch.MovingFrames != 0 :
+                TraceMotion && TraceMotion->Active(Family,Patch,CropEyes,Motion,!Cut && Patch.Batch >= 4);
             if (Next == Patch.Level && Dynamic == (Patch.Batch >= 4)) continue;
             ++Moves;
             // Remove all departures before appending any arrivals. Mirror
@@ -741,7 +849,7 @@ bool FFarmSite::UpdateCrops(const FVector& Eye, TConstArrayView<FVector> Cameras
         for (int32 I : PendingMotion)
         {
             auto& Patch = Family.Patches[I];
-            Patch.Batch = Family.MotionBatch(Patch.Level,TraceMotion->Capacity);
+            Patch.Batch = Family.MotionBatch(Patch.Level, TraceMotion ? TraceMotion->Capacity : MAX_int32, !!TraceMotion);
             if (Patch.Batch == INDEX_NONE) return false;
             Family.Levels[Patch.Batch].Arriving.Add(I);
         }
@@ -772,8 +880,9 @@ bool FFarmSite::UpdateCrops(const FVector& Eye, TConstArrayView<FVector> Cameras
             {
                 if (B >= 4)
                 {
-                    if (!TraceMotion || Level.Members.Num() > TraceMotion->Capacity ||
-                        !Batch->bEvaluateWorldPositionOffsetInRayTracing) return false;
+                    if ((!TraceMotion && !bRestBatches) || !Batch->bEvaluateWorldPositionOffset ||
+                        (TraceMotion && Level.Members.Num() > TraceMotion->Capacity) ||
+                        Batch->bEvaluateWorldPositionOffsetInRayTracing != !!TraceMotion) return false;
                     ++Pool;
                     if (!Level.Members.IsEmpty()) ++Pages;
                     Active += Level.Members.Num();
@@ -782,6 +891,8 @@ bool FFarmSite::UpdateCrops(const FVector& Eye, TConstArrayView<FVector> Cameras
                 for (int32 J = 0; J < Level.Members.Num(); ++J)
                 {
                     const auto& Patch = Family.Patches[Level.Members[J]];
+                    if (bRestBatches && ((B >= 4) != bool(bRecorded && Patch.MovingFrames) ||
+                        (bRecorded && B < 4 && IsDeformed(Patch.Base, Family.JointCount, Motion)))) return false;
                     FTransform T;
                     if (Patch.Batch != B || Patch.Level != Level.Model || Patch.Slot != J ||
                         !Batch->GetInstanceTransform(J,T) || !T.Equals(Patch.Placement,.002) ||
@@ -794,7 +905,7 @@ bool FFarmSite::UpdateCrops(const FVector& Eye, TConstArrayView<FVector> Cameras
     {
         UE_LOG(LogFarm, Display, TEXT("Site crop batches LOD=%d/%d/%d/%d changed=%d views=%d cut=%d"),
                Totals[0],Totals[1],Totals[2],Totals[3],Moves,CropEyes.Num(),Cut);
-        if (TraceMotion)
+        if (TraceMotion || bRestBatches)
             UE_LOG(LogFarm, Display, TEXT("Site moving clusters=%d batches=%d pool=%d largest=%d"), Active,Pages,Pool,Largest);
     }
     return true;
@@ -813,9 +924,16 @@ void FFarmSite::Update(AFarmMode& Owner, const FVector& Eye, TConstArrayView<FVe
     Aisle = Walk.Aisle(bExternal ? Owner.Replay[Owner.Step].Position : Eye);
     const auto* Lens = Owner.Observer->GetCameraComponent();
     const float Angle = FMath::DegreesToRadians(.5f * FMath::Clamp(Lens->FieldOfView,5.f,170.f));
-    const float Projection = FMath::Max(1.f,Lens->AspectRatio)/FMath::Tan(Angle);
+    float Projection = FMath::Max(1.f,Lens->AspectRatio)/FMath::Tan(Angle);
+    if (bFarDetail && ForcedCropLevel == 1)
+    {
+        const auto* Client = Owner.GetWorld()->GetGameViewport();
+        if (Client && Client->Viewport)
+            Projection *= FMath::Max(1.f, Client->Viewport->GetSizeXY().Y / 2160.f);
+    }
     const bool Seek = bRecorded && CropStep != INDEX_NONE && Owner.Step != CropStep && Owner.Step != CropStep + Owner.Stride;
-    const bool NewFrame = TraceMotion && (bExternal || CropStep != Owner.Step);
+    const bool NewFrame = (TraceMotion || (bRecorded && (Raster || bRestBatches))) &&
+                          (bExternal || CropStep != Owner.Step);
     CropStep = Owner.Step;
     if (!UpdateCrops(Eye,Cameras,Projection,Seek,Owner.Motion,NewFrame))
     {
@@ -828,23 +946,6 @@ void FFarmSite::Update(AFarmMode& Owner, const FVector& Eye, TConstArrayView<FVe
     {
         FFarmShadow& Shadows = Raster->Shadow;
         Shadows.BeginFrame();
-        // The shadow atlas only needs the current pose. Keep the exact signed
-        // address if any bound organ moves, however little, or on invalid input.
-        // Site addresses are one-based. Zero denotes a verified rest pose here.
-        auto ShadowBase = [&](float Base, int32 Count) -> float
-        {
-            const int32 Start = int32(FMath::Abs(Base)) - 1;
-            if (Start < 0 || Count <= 0 || Count > ShadowJoints.Num() - Start) return Base;
-            for (int32 J = Start; J < Start + Count; ++J)
-            {
-                const int32 Id = int32(ShadowJoints[J]);
-                if (Id == INDEX_NONE) continue;
-                if (!Owner.Motion.IsValidIndex(Id)) return Base;
-                const auto& V = Owner.Motion[Id];
-                if (V.X != 0 || V.Y != 0 || V.Z != 0 || V.W != 0) return Base;
-            }
-            return 0.f;
-        };
         // Level changes move instances between batches. Even a stationary
         // camera needs new depth on every update of the organ texture.
         for (const auto& Family : Crops)
@@ -853,7 +954,8 @@ void FFarmSite::Update(AFarmMode& Owner, const FVector& Eye, TConstArrayView<FVe
             {
                 const auto* Batch = Family.Levels[Patch.Batch].Component.Get();
                 if (Batch)
-                    Shadows.Add(Batch->GetStaticMesh(), Patch.Placement, ShadowBase(Patch.Base, Family.JointCount), Patch.Circuit);
+                    Shadows.Add(Batch->GetStaticMesh(), Patch.Placement,
+                                bFullCasters || Patch.bDeformed ? Patch.Base : 0.f, Patch.Circuit);
             }
         }
         Raster->Aircraft(Owner.Body, Owner.Blades);
@@ -876,7 +978,7 @@ void FFarmSite::Close()
     if (StaticRoot.IsValid()) StaticRoot->Destroy();
     StaticRoot.Reset();
     Crops.Reset();
-    ShadowJoints.Reset();
+    RasterJoints.Reset();
     TraceMotion.Reset();
     CropEyes.Reset();
     CropStep = INDEX_NONE;

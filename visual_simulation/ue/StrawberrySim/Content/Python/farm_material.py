@@ -11,17 +11,19 @@ LIB = ue.MaterialEditingLibrary
 SHADERS = Path(ue.Paths.convert_relative_path_to_full(ue.Paths.project_plugins_dir())) / "Strawberry/Shaders"
 
 
-def build(name):
+def build(name, *, still=False):
     """Install a fully editable material with only the inputs its optical model uses."""
     tools = ue.AssetToolsHelpers.get_asset_tools()
     assets = ue.EditorAssetLibrary
-    path = "/Game/Farm/M_" + name
+    asset = "M_" + name + ("Still" if still else "")
+    path = "/Game/Farm/" + asset
     if assets.does_asset_exist(path):
         material = ue.load_asset(path)
         LIB.delete_all_material_expressions(material)
     else:
-        material = tools.create_asset("M_" + name, "/Game/Farm", ue.Material, ue.MaterialFactoryNew())
-    moving = name in ("Plant", "Berry")
+        material = tools.create_asset(asset, "/Game/Farm", ue.Material, ue.MaterialFactoryNew())
+    crop = name in ("Plant", "Berry")
+    moving = crop and not still
     material.set_editor_property("two_sided", name not in ("Glass", "Optics", "Shutter"))
     material.set_editor_property("tangent_space_normal", name in ("Glass", "Optics", "Shutter"))
     material.set_editor_property("dithered_lod_transition", moving)
@@ -129,38 +131,45 @@ def build(name):
         put(rotor_light(node("PixelNormalWS", -1620, 870), view, base, rough, resin), "EMISSIVE_COLOR")
     else:
         coord = uv(0, -515)
-        if moving:
+        if crop:
             exhibit = scalar("Exhibit", 0, 330)
         else:
             hall = scalar("Hall", 0, 450)
-        if name == "Plant":
-            put(custom(-850, """float cell = dot(floor(Coord * 8),float2(1,8));
-                       return clamp(Relief.g + (Kind.y == 13 ? .07 : 0) - ((cell >= 48 && cell <= 51) ? .072 * Exhibit : 0),.19,.95);""",
-                       1, Relief=relief, Exhibit=exhibit, Coord=coord, Kind=kind), "ROUGHNESS")
-        elif moving:
-            put(custom(-850, "return clamp(Relief.g,.13,.95);", 1, Relief=relief), "ROUGHNESS")
+            # The blower has continuous arc-length UVs but a flat height tile (58).
+            # Read the moulded PVC scan (40) at the same local UV instead. Retain
+            # the original colour coordinates, mip derivatives and sampler count.
+            relief_uv = custom(-1650, """float cell = dot(floor(Coord * 8),float2(1,8));
+                               return Hall > 0 && cell == 58 ? Coord - float2(.25,.25) : Coord;""",
+                               2, Coord=coord, Hall=hall)
+            connect(relief_uv, relief, "Coordinates")
         point = node("WorldPosition", -1300, -680, world_position_shader_offset=offsets.WPT_CAMERA_RELATIVE)
         rest = node("WorldPosition", -1300, -565,
                     world_position_shader_offset=offsets.WPT_CAMERA_RELATIVE_NO_OFFSETS) if moving else point
         normal = (SHADERS / "Relief.ush").read_text()
         inputs = {}
-        if moving:
+        if crop:
             inputs["Heights"] = node("TextureObjectParameter", -1830, -680, parameter_name="Relief", texture=default)
             if name == "Plant":
                 inputs.update(Detail=relief, Exhibit=exhibit, Centered=scalar("Centered", 0, -310))
         else:
             inputs.update(Detail=relief, Hall=hall)
         code = (f"#define FARM_SKIN {int(name == 'Berry')}\n#define FARM_PLANT {int(name == 'Plant')}\n"
-                f"{normal}\n#undef FARM_PLANT\n#undef FARM_SKIN\n")
+                f"#define FARM_BENDING {int(moving)}\n{normal}\n#undef FARM_BENDING\n#undef FARM_PLANT\n#undef FARM_SKIN\n")
         put(custom(-400, code, Kind=kind, Coord=coord, PointCm=point, RestCm=rest, **inputs), "NORMAL")
-        if moving:
+        if crop:
             first = scalar("First", 0, 480)
             joint = uv(1, 650)
-            lever = uv(2, 800)
-            pigment = custom(-1200, (SHADERS / "Pigment.ush").read_text(),
-                             Albedo=atlas, First=first, Joint=joint, Kind=kind, Coord=coord, Exhibit=exhibit,
+            # The signed address survives ISM compaction, LOD changes and sleep.
+            cluster = node("PerInstanceCustomData", -1740, 900, data_index=0)
+            shade = (SHADERS / "Pigment.ush").read_text()
+            berry = {"BerryTag": node("VertexColor", -1600, -1310)} if name == "Berry" else {}
+            surface = custom(-1200, f"#define FARM_SKIN {int(name == 'Berry')}\n{shade}\n#undef FARM_SKIN\n", 4,
+                             Albedo=atlas, Relief=relief, Cluster=cluster, First=first,
+                             Joint=joint, Kind=kind, Coord=coord, Exhibit=exhibit,
                              Cool=scalar("LeafCool", 0, -1380),
-                             LeafPalette=scalar("LeafPalette", 0, -1510))
+                             LeafPalette=scalar("LeafPalette", 0, -1510), **berry)
+            pigment = custom(-1080, "return Surface.rgb;", Surface=surface)
+            put(custom(-850, "return Surface.a;", 1, Surface=surface), "ROUGHNESS")
             if name == "Plant":
                 # Lumen adds reflected and transmitted diffuse light. Limit the
                 # green return towards the ceiling while retaining its luminance.
@@ -203,16 +212,17 @@ def build(name):
                            Albedo=atlas, Relief=relief), "SUBSURFACE_COLOR")
                 put(custom(100, "return 1 - Relief.b * .65;", 1, Relief=relief), "OPACITY")
                 put(scalar("SkinSpecular", .50, 260), "SPECULAR")
-            # Velocity pass needs the preceding solved pose as well as the current one.
-            switch = node("PreviousFrameSwitch", -185, 740)
-            cluster = node("PerInstanceCustomData", -1740, 900, data_index=0)
-            indices = node("TextureObjectParameter", -1740, 1140, parameter_name="Indices", texture=default)
-            for y, key, pin in ((650, "Motion", "Current Frame"), (1140, "Previous", "Previous Frame")):
-                table = node("TextureObjectParameter", -1320, y, parameter_name=key, texture=default)
-                offset = custom(y, (SHADERS / "Canopy.ush").read_text(), StateTex=table, First=first,
-                                Joint=joint, Lever=lever, Kind=kind, Cluster=cluster, Indices=indices)
-                connect(offset, switch, pin)
-            put(switch, "WORLD_POSITION_OFFSET")
+            if moving:
+                # Velocity pass needs the preceding solved pose as well as the current one.
+                lever = uv(2, 800)
+                switch = node("PreviousFrameSwitch", -185, 740)
+                indices = node("TextureObjectParameter", -1740, 1140, parameter_name="Indices", texture=default)
+                for y, key, pin in ((650, "Motion", "Current Frame"), (1140, "Previous", "Previous Frame")):
+                    table = node("TextureObjectParameter", -1320, y, parameter_name=key, texture=default)
+                    offset = custom(y, (SHADERS / "Canopy.ush").read_text(), StateTex=table, First=first,
+                                    Joint=joint, Lever=lever, Kind=kind, Cluster=cluster, Indices=indices)
+                    connect(offset, switch, pin)
+                put(switch, "WORLD_POSITION_OFFSET")
         else:
             finish = custom(-1330, (SHADERS / "Finish.ush").read_text(), 4, Albedo=atlas,
                             Relief=relief, Coord=coord, Hall=hall, Wear=scalar("Wear", 0, -1470),
@@ -233,7 +243,7 @@ def build(name):
         LIB.set_base_material_usage(material, ue.MaterialUsage.MATUSAGE_NANITE, True)
         if not LIB.has_material_usage(material, ue.MaterialUsage.MATUSAGE_NANITE):
             raise RuntimeError("Nanite usage missing on the rack material")
-    if moving or name == "Farm":
+    if crop or name == "Farm":
         LIB.set_base_material_usage(material, ue.MaterialUsage.MATUSAGE_INSTANCED_STATIC_MESHES, True)
     LIB.recompile_material(material)
     if not assets.save_loaded_asset(material, False):
@@ -288,3 +298,5 @@ if "Plant" in models and "Farm" in models:
     build_print()
 for model in models:
     build(model)
+    if model in ("Plant", "Berry"):
+        build(model, still=True)

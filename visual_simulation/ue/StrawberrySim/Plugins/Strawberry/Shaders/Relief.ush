@@ -1,6 +1,7 @@
 // Surface gradients in cm avoid inventing UV tangents across seams and mirrored shells.
 float3 n = normalize(Parameters.TangentToWorld[2].xyz);
 float3 x = ddx(PointCm), y = ddy(PointCm);
+#if FARM_BENDING
 // Rotate smooth shading with the deformed triangle before adding microscopic relief.
 float3 rest = cross(ddx(RestCm), ddy(RestCm));
 float3 bent = cross(x, y);
@@ -9,6 +10,7 @@ bent *= rsqrt(max(dot(bent, bent), 1.e-20));
 float3 v = cross(rest, bent);
 float3 dn = cross(v, n);
 n = normalize(n + dn + cross(v, dn) / max(1 + dot(rest, bent), 1.e-4));
+#endif
 float3 a = cross(y, n), b = cross(n, x);
 float det = dot(x, a);
 float3 grad;
@@ -23,6 +25,7 @@ if (Hall > 0)
 {
     if (cell == 1 || cell == 2 || cell == 10) scale = .012;
     if (cell == 11 || cell == 40 || (cell >= 28 && cell <= 31)) scale = .016;
+    if (cell == 58) scale = .021;
     if (cell == 20 || cell == 23) scale = .025;
     if (cell == 16 || cell == 57) scale = .25;
 }

@@ -132,10 +132,11 @@ HZ 本地修改作物或旋翼材质时，可只重建涉及的材质图。各�
 
 ~~~powershell
 & $run -Runs $runs -Name "crop-mat-$id" -Materials -Options @('-CropMaterials')
+& $run -Runs $runs -Name "fixture-mat-$id" -Materials -Options @('-FixtureMaterials')
 & $run -Runs $runs -Name "shutter-mat-$id" -Materials -Options @('-ShutterMaterial')
 ~~~
 
-前一条生成 `M_Plant` 和 `M_Berry`，后一条生成 `M_Shutter`。只有展示模式预置桨盘并开启前层漫反射，科研输出不使用该桨盘。
+作物命令同时生成 `M_Plant`、`M_Berry` 和各自的 `Still` 静止材质，四个资源须一起更新。设备命令生成 `M_Farm`，末条生成 `M_Shutter`。只有展示模式预置桨盘并开启前层漫反射，科研输出不使用该桨盘。
 
 [run.ps1](StrawberrySim/Source/run.ps1) 增量编译 Editor，在真实 DX12 设备上离屏渲染。核对 `render.rc`、`render.log` 中的适配器和 LogFarm、`options.txt`、`frames.csv` 以及原图。连接中断后可用 `run_farm_hz --get --run "bay-$id"` 取回已完成轮次。上传全厂数据后重跑下列命令。
 

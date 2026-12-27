@@ -116,6 +116,10 @@ float FarmAircraftVisibility(float3 LightCm, float3 WorldCm)
 
 float FarmTubeDepth(float4 P, float Height, float4 Basis, float3 Normal, float Tube, float Row)
 {
+    // At grazing angles the projected radius can exceed the atlas depth
+    // even when the receiver's vertical separation is still in range.
+    float DepthFade = smoothstep(.7, 2.5, P.z) * (1 - smoothstep(100., 126., P.z));
+    [branch] if (DepthFade <= 0.) return 1.;
     float2 UV = FarmShadowUV(float2(P.x * Basis.w, P.y), Row);
     float2 AcrossAxis = float2(-Basis.y, Basis.x);
     float Cosine = Tube == 0 ? 1 : .632455532;
@@ -133,7 +137,6 @@ float FarmTubeDepth(float4 P, float Height, float4 Basis, float3 Normal, float T
     Visible += FarmShadowAtlas.SampleCmpLevelZero(FarmShadowSampler, UV - U, Reference);
     Visible += FarmShadowAtlas.SampleCmpLevelZero(FarmShadowSampler, UV + V, Reference);
     Visible += FarmShadowAtlas.SampleCmpLevelZero(FarmShadowSampler, UV - V, Reference);
-    float DepthFade = smoothstep(.7, 2.5, P.z) * (1 - smoothstep(100., 126., P.z));
     return lerp(1, Visible / 6, DepthFade);
 }
 

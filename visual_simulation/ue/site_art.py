@@ -26,6 +26,9 @@ GUTTER = 16
 FINISHES = 3
 VARIANTS = 6
 SINGLES = 3
+# Independent reproductive patterns. Keep the original six paired leaf
+# poses intact. Even slots carry two crowns, odd slots carry three.
+TRUSS_SEEDS = (14, 11, 36, 17, 44, 35)
 SLAB_PIXELS = tuple(n - 2 * GUTTER for n in SWATCH)
 
 
@@ -139,11 +142,19 @@ def _plants(*, leaf_pose=0):
                 yield f"crop-{species}-{tier}-{seed}{suffix}", levels, metadata
 
 
+def _harvest():
+    for tier, density in enumerate((0., .5, 1.)):
+        for slot, seed in enumerate(TRUSS_SEEDS):
+            levels, metadata = crop_patch(seed=seed, density=density, depth=DEPTH / 2)
+            yield f"crop-strawberry-{tier}-{slot}-truss", levels, metadata
+
+
 def library():
     """Collect the geometry once per prototype. No physical joint table is allocated here."""
     parts, meshes = [], []
     # Append optional poses last so existing prototype indices stay stable.
-    for source in (rack_modules(), room_modules(), _floors(), _plants(), fuyang_hardware(), _plants(leaf_pose=1)):
+    for source in (rack_modules(), room_modules(), _floors(), _plants(), fuyang_hardware(), _plants(leaf_pose=1),
+                   _harvest()):
         for name, levels, metadata in source:
             first = len(meshes)
             count = len(metadata.get("joints", ()))
@@ -160,7 +171,7 @@ def library():
     manifest = dict(schema_version=1, library="site-art-v1", units="m", parts=parts, meshes=[],
                     bay_length_m=2., rack_depth_m=DEPTH, patch_length_m=.5, variants=VARIANTS,
                     floor_size_m=list(FLOOR_SIZE), finishes=FINISHES, single_variants=SINGLES,
-                    strawberry_leaf_poses=2)
+                    strawberry_leaf_poses=2, strawberry_truss_seeds=list(TRUSS_SEEDS))
     return manifest, meshes
 
 

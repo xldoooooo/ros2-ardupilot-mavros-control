@@ -17,26 +17,33 @@ int FarmProbes;
 
 // Integral of d^3 / (x^2 + d^2)^2 between the endpoints of a strip.
 // A finite radius avoids a singular emitter at the surface of the opal tube.
-float FarmEnd(float U)
+float3 FarmEnd(float3 U)
 {
     return U / (1.0 + U * U) + atan(U);
 }
 
-float FarmLightSpan(float X, float D, float4 Bank, float Loss, float Reach = 1.e10)
+// Parallel tubes share the same bays, axial clipping and ballast losses.
+// Keep each lateral distance separate and accumulate in bay order.
+float3 FarmTubeSpans(float X, float3 D, float4 Bank, float Loss, float Reach)
 {
     int First = int(Bank.x);
     int Last = First + int(Bank.y) - 1;
     float Pitch = max(1., Bank.z);
     int I = clamp(First + int(round((X - FarmLayout[First].x) / Pitch)), First, Last);
-    float Total = 0;
+    float3 Total = 0;
     [loop] for (int K = max(I-1, First); K <= min(I+1, Last); ++K)
     {
         float4 B = FarmLayout[K];
-        float Start = clamp(B.x - B.y - X, -Reach, Reach) / D;
-        float End = clamp(B.x + B.y - X, -Reach, Reach) / D;
+        float3 Start = clamp(B.x - B.y - X, -Reach, Reach) / D;
+        float3 End = clamp(B.x + B.y - X, -Reach, Reach) / D;
         Total += .5 * (FarmEnd(End) - FarmEnd(Start)) * (1. - Loss * B.z);
     }
     return max(0., Total);
+}
+
+float FarmLightSpan(float X, float D, float4 Bank, float Loss)
+{
+    return FarmTubeSpans(X, D.xxx, Bank, Loss, 1.e10).x;
 }
 
 struct FFarmReceiver
@@ -288,10 +295,12 @@ float3 FarmStripLight(FFarmReceiver R, int G, float4 Source, inout float4 SkyAcc
         if (Height <= 0 || Reach > 600 || Cross > 600) return 0;
         float3 D = float3(X - R.P.x, Source.x - R.P.y, Height);
         float R2 = dot(D,D) + Bank.w * Bank.w * .25;
+        float Mask = Square(saturate(1. - Square(R2 / 360000.)));
+        if (Mask <= 0.) return 0;
         float Lateral = sqrt(dot(D.yz,D.yz) + Bank.w * Bank.w * .25);
         float Span = FarmLightSpan(R.P.x, Lateral, Bank, Power.a);
         float E = 200. * Height * Span / (Lateral * Lateral);
-        E *= Square(saturate(1. - Square(R2 / 360000.)));
+        E *= Mask;
         float3 Value = E * (FarmBRDF(R, D * rsqrt(R2), .075) + FarmImage(R, D.yz, Bank, Power.a));
         return Power.rgb * Value * FarmAircraftVisibility(R.P + D, R.P);
     }
@@ -302,7 +311,7 @@ float3 FarmStripLight(FFarmReceiver R, int G, float4 Source, inout float4 SkyAcc
     float RackDepth = FarmPower[G*2 + 1].z;
     float Rear = smoothstep(RackDepth * .53, RackDepth * .85, Into);
     float3 Back = 0;
-    if (Rear > 0 && Height > 0 && !R.Leaf && !R.Berry)
+    if (Rear > 0 && Height > 0 && !Crop && -Side * R.N.y > 0.)
     {
         float Facing = saturate(-Side * R.N.y);
         float Deck = Source.y - Limits.y;
@@ -321,8 +330,9 @@ float3 FarmStripLight(FFarmReceiver R, int G, float4 Source, inout float4 SkyAcc
     {
         // A small upward lobe from the round cover lights the underside only.
         float Rise = -Height - Bank.w;
-        if (Rise < 0 || Into < -8 || Rise > 10) return 0;
+        if (Rise < 0 || Into < -8 || Rise > 10 || R.N.z >= 0.) return 0;
         float Falloff = 1 - smoothstep(Source.z, Source.z + 8., Cross);
+        if (Falloff <= 0.) return 0;
         float Span = FarmLightSpan(R.P.x, 7., Bank, Power.a);
         float E = 575 * FarmOptics.x * Span * Falloff / max(12., 2 * Source.z);
         return Power.rgb * E * R.Diffuse * saturate(-R.N.z) * ((1. - Rear) / PI);
@@ -390,24 +400,34 @@ float3 FarmStripLight(FFarmReceiver R, int G, float4 Source, inout float4 SkyAcc
         SkyAccess.xyz = min(SkyAccess.xyz, float3(lerp(1., SideOpen, Lip), TopOpen, Return));
         if (!Lit || V <= 0) return 0;
     }
-    W *= FarmAircraftVisibility(float3(X, Source.xy), R.P);
+    // Even outside all three direct lobes a crop can still need the
+    // canopy return above. Reject only after updating SkyAccess.
+    float3 Directions[3];
+    float3 R2, Distance, Mask;
     [unroll] for (int I = -1; I <= 1; ++I)
     {
         float Offset = I * Source.z;
         float3 D = float3(X - R.P.x, Source.x + Offset - R.P.y, Height);
         float Radius = I * Side < 0 ? FarmOptics.z : FarmOptics.w;
-        float R2 = dot(D,D) + Bank.w * Bank.w * .25;
-        float Distance = sqrt(dot(D.yz,D.yz) + Bank.w * Bank.w * .25);
-        float Mask = Square(saturate(1. - Square(R2 / Square(Radius))));
-        float Span = FarmLightSpan(R.P.x, Distance, Bank, Power.a, Visible);
-        float E = 180. * Height * Mask * Span / Square(Distance);
-        float3 Scatter = FarmBRDF(R, D * rsqrt(R2), .10);
+        Directions[I + 1] = D;
+        R2[I + 1] = dot(D,D) + Bank.w * Bank.w * .25;
+        Distance[I + 1] = sqrt(dot(D.yz,D.yz) + Bank.w * Bank.w * .25);
+        Mask[I + 1] = Square(saturate(1. - Square(R2[I + 1] / Square(Radius))));
+    }
+    if (!any(Mask > 0.)) return Back;
+    W *= FarmAircraftVisibility(float3(X, Source.xy), R.P);
+    float3 Spans = FarmTubeSpans(R.P.x, Distance, Bank, Power.a, Visible);
+    [unroll] for (int J = 0; J < 3; ++J)
+    {
+        float3 D = Directions[J];
+        float E = 180. * Height * Mask[J] * Spans[J] / Square(Distance[J]);
+        float3 Scatter = FarmBRDF(R, D * rsqrt(R2[J]), .10);
         // The opal cover spreads part of the flux across a wider lobe.
         // Its apparent brightness, unlike the crop illuminance, varies
         // with the installed diffuser.
         if (R.Leaf || R.Metal > .1 || R.Berry || R.Rough < .43)
             Scatter += FarmImage(R, D.yz, Bank, Power.a) * min(1.42, FarmPower[G*2+1].w * Bank.w * .053);
-        Sum += E * Scatter * lerp(W[I + 1], 1., R.Berry ? .19 : .025);
+        Sum += E * Scatter * lerp(W[J], 1., R.Berry ? .19 : .025);
     }
     return Back + Power.rgb * Sum * V * (1. - Rear);
 }
@@ -657,8 +677,6 @@ void FarmLightingPS(float4 Pixel : SV_Position, out float4 Out : SV_Target0)
     // Join the two planted faces along the centre of their shared rack.
     // Outside the ends, both aisles illuminate the open turning area.
     float Blend = .5 * (1. - smoothstep(0., lerp(14., 93., Ends), Second - Nearest));
-    float Plenum = FarmPlenum(Primary, R.P);
-    if (Blend > 0) Plenum = lerp(Plenum, FarmPlenum(Other, R.P), Blend);
     float4 SkyAccess = 1;
     if (FarmFactors.x > 0)
     {
@@ -682,23 +700,7 @@ void FarmLightingPS(float4 Pixel : SV_Position, out float4 Out : SV_Target0)
     float3 Diffuse = R.Diffuse + .08 * R.Transmission;
     float Facing = saturate(-R.N.z);
     float Floor = saturate(R.N.z) * (1 - smoothstep(0., 52., R.P.z));
-    // Uprights and fan grilles also face along X, but do not see the
-    // broad return of a wall beyond the turning apron.
-    float EndWall = smoothstep(56., 130., EndDistance) * abs(R.N.x);
-    float3 Irradiance = Indirect * lerp(3.5 - .60 * Facing + Ends * 1.3 + EndWall * 2.8 + Floor * 5.5,
-                                        1.12 + 1.65 * Facing, Shelter);
-    float Deck = Facing * Shelter * smoothstep(.35, .90, Facing);
-    Irradiance *= (1. - .18 * Deck) * Plenum;
-    // A ceiling source fills the plenum from the aisle. At the slab its
-    // return arrives from above, concentrated about the surface normal.
-    Irradiance += (Overhead * 2.0 + Volume.rgb * .13) * (1. - Plenum);
-    Irradiance += Indirect * (.48 * smoothstep(.8, 1., Facing) * (1. - Plenum));
-    Irradiance += Overhead * (Floor * 4.2 - EndWall * 1.9);
-    // The overhead term already contains the ceiling circuit's spectrum.
-    // Only the canopy return should add a green cast to the plenum.
-    // The concrete sees more bare tube and white panel than the canopy does.
-    Irradiance *= lerp(float3(1,1,1), float3(1.12,.99,1.13), EndWall);
-    Irradiance *= lerp(float3(1,1,1), float3(1.22,.95,1.13), Floor);
+    float3 Irradiance;
     float Bed = saturate(R.N.z) * smoothstep(0., 10., Nearest) * (1. - Ends) * (1. - Floor);
     if (R.Leaf)
     {
@@ -711,6 +713,25 @@ void FarmLightingPS(float4 Pixel : SV_Position, out float4 Out : SV_Target0)
     else if (R.Berry) Irradiance = Indirect * 1.60;
     else
     {
+        float Plenum = FarmPlenum(Primary, R.P);
+        if (Blend > 0) Plenum = lerp(Plenum, FarmPlenum(Other, R.P), Blend);
+        // Uprights and fan grilles also face along X, but do not see the
+        // broad return of a wall beyond the turning apron.
+        float EndWall = smoothstep(56., 130., EndDistance) * abs(R.N.x);
+        Irradiance = Indirect * lerp(3.5 - .60 * Facing + Ends * 1.3 + EndWall * 2.8 + Floor * 5.5,
+                                    1.12 + 1.65 * Facing, Shelter);
+        float Deck = Facing * Shelter * smoothstep(.35, .90, Facing);
+        Irradiance *= (1. - .18 * Deck) * Plenum;
+        // A ceiling source fills the plenum from the aisle. At the slab its
+        // return arrives from above, concentrated about the surface normal.
+        Irradiance += (Overhead * 2.0 + Volume.rgb * .13) * (1. - Plenum);
+        Irradiance += Indirect * (.48 * smoothstep(.8, 1., Facing) * (1. - Plenum));
+        Irradiance += Overhead * (Floor * 4.2 - EndWall * 1.9);
+        // The overhead term already contains the ceiling circuit's spectrum.
+        // Only the canopy return should add a green cast to the plenum.
+        // The concrete sees more bare tube and white panel than the canopy does.
+        Irradiance *= lerp(float3(1,1,1), float3(1.12,.99,1.13), EndWall);
+        Irradiance *= lerp(float3(1,1,1), float3(1.22,.95,1.13), Floor);
         // The inside of a bed is a diffuse cavity. Sheltered upward faces
         // receive return from the overhead panels as well as the close bank.
         Irradiance += Overhead * (6.5 * Shelter * saturate(R.N.z) * (1. - Floor) + 8.5 * Bed);

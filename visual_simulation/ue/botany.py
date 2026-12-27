@@ -71,6 +71,10 @@ class PlantMesh:
     def grid(
         self, joint, xyz, weight, name, u, v, normals=None, blade=False, pole=False
     ):
+        self.add(*self._grid(joint, xyz, weight, name, u, v, normals, blade, pole))
+
+    @staticmethod
+    def _grid(joint, xyz, weight, name, u, v, normals=None, blade=False, pole=False):
         """Store smooth shared normals and UVs inside the source atlas gutter."""
         rows, cols = xyz.shape[-3:-1]
         if normals is None:
@@ -96,9 +100,9 @@ class PlantMesh:
             indices = (origins + indices).ravel()
         if blade:
             indices = _blade_faces(block.reshape(-1, 14), indices)
-        self.add(block.reshape(-1, 14), indices)
+        return block.reshape(-1, 14), indices
 
-    def blade(self, joint, xyz, weight, tile, u, v, thickness, *, section_axis=None):
+    def blade(self, joint, xyz, weight, tile, u, v, thickness, *, section_axis=None, decimate=None):
         """Give a blade two distinct faces and weld a strip around the entire rim.
 
         The same local offset is applied across each cross section so narrow
@@ -117,17 +121,18 @@ class PlantMesh:
         midrib = 1 - np.abs(np.linspace(-1, 1, cols))
         taper = np.sin(np.linspace(0, pi, rows))[:, None]
         offset = 0.5 * thickness * axis[:, None] * (1 + 0.6 * taper * midrib)[..., None]
-        self.grid(joint, xyz + offset, weight, tile, u, v, blade=True)
-        front = self.vertices[-1]
-        faces = self.faces[-1] - (self.offset - len(front))
+        front, faces = self._grid(joint, xyz + offset, weight, tile, u, v, blade=True)
         back = front.copy()
         back[:, :3] = (xyz - offset).reshape(-1, 3)
         back[:, 3:6] *= -1
         back[:, 13] = 13
-        self.add(back, faces.reshape(-1, 3)[:, ::-1].ravel())
         grid = np.arange(len(front)).reshape(rows, cols)
         edge = np.r_[grid[:-1, 0], grid[-1, :-1], grid[:0:-1, -1], grid[0, ::-1]]
         rim = np.stack((front[edge], back[edge]), axis=1)
+        if decimate is not None:
+            front, back, faces = decimate(front, back, faces, rows, cols)
+        self.add(front, faces)
+        self.add(back, faces.reshape(-1, 3)[:, ::-1].ravel())
         # Average the two *unit* edge normals. A short notch adjoining a long
         # tooth would otherwise inherit a normal pointing back into the leaf.
         segments = np.diff(rim[:, 0, :3], axis=0)

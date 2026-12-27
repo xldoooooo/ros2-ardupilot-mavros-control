@@ -1,14 +1,69 @@
 // Stable differences in chlorophyll and ripeness across repeated modules.
-// First + Joint.x is the per-organ identity shared by all views and all LODs.
+// First + Joint.x is local to a repeated template. Its signed placement
+// address (not the transient draw index) separates copies of the same organ.
 float id = First + round(Joint.x);
 float x = frac(.1031 * id);
 x = frac((x + 33.33) * x * 13.71) - .5;
 float3 tint = Kind.y == 4 ? float3(.22,.41,.30) : float3(.43,.29,.22);
 float3 pigment = Albedo * (1 + x * tint);
+float variation = frac(abs(Cluster) * .618034 + id * .414214) - .5;
+float site = Cluster != 0 ? Exhibit : 0;
+#if FARM_SKIN
+// In the berry relief map, low transmission separates the dry achene
+// from the glossy lip. Height also resolves the surrounding pocket.
+float seed = saturate((.28 - Relief.b) * 5);
+float pocket = saturate((.49 - Relief.r) * 3.5);
+float rough = Relief.g + site * (.052 * seed + .028 * pocket - .012 + .032 * variation);
+// Siblings share a spring. The mesh stores their order separately, at all
+// four levels. Only the local walkthrough enables this palette on the berry.
+float ordinal = round(BerryTag.g * (255. / 32.));
+[branch] if (site * LeafPalette > 0 && ordinal >= 1 && ordinal <= 6)
+{
+    uint key = uint(abs(Cluster)) * 1664525u + uint(id) * 1013904223u + uint(ordinal) * 747796405u;
+    key = (key ^ (key >> 16)) * 2246822519u;
+    key ^= key >> 13;
+    float age = float(key & 255u) / 255.;
+    float warmth = float((key >> 8) & 255u) / 255. - .5;
+    float tile = dot(floor(Coord * 8), float2(1,8));
+    // v runs from the calyx to the tip, excluding the atlas gutter. Keep
+    // the scanned red channel as local luminance through the colour front.
+    float v = saturate((frac(Coord.y * 8) - .025) / .95);
+    float3 skin = pigment;
+    if (tile == 52 || tile == 53)
+    {
+        // Red skin retains a narrow ivory shoulder on the younger fruit.
+        // Blush fruit range from pale coral to a nearly filled red tip.
+        float blush = tile == 53 ? 1 : 0;
+        float front = lerp(.26, .035, age) + .22 * blush;
+        float pale = (1 - smoothstep(0., .32, v - front + .15)) * (1 - age);
+        skin.gb *= 1 - .64 * blush * age * smoothstep(.04,.54,v);
+        skin *= 1 + warmth * float3(.18,.52,-.20) - .085 * age;
+        skin = lerp(skin, pigment.r * float3(1.13,.89,.61), pale * (.49 + .34 * blush));
+    }
+    else if (tile == 24)
+    {
+        float pink = smoothstep(.25, .91, age) * smoothstep(.0, .48, v + .48 * age - .94);
+        skin *= float3(1 + .09 * warmth, 1 - .62 * pink, 1 - .43 * pink);
+    }
+    else if (tile == 54)
+    {
+        // Young green fruit lighten towards straw without turning red.
+        skin *= 1 + (age - .5) * float3(.34,.11,.48) + warmth * float3(.09,.03,-.07);
+    }
+    pigment = lerp(pigment, skin, (1 - seed) * (1 - .46 * pocket));
+}
+return float4(saturate(pigment), clamp(rough, .13, .95));
+#else
 // Correct the blade, not the white petals, sepals or the nutrient line.
 float cell = dot(floor(Coord * 8), float2(1,8));
-if ((Kind.y == 3 || Kind.y == 13) && cell >= 48 && cell <= 51)
+bool blade = cell >= 48 && cell <= 51;
+float rough = Relief.g + (Kind.y == 13 ? .07 : 0) - (blade ? .072 * Exhibit : 0);
+if ((Kind.y == 3 || Kind.y == 13) && blade)
 {
+    // The scan puts vascular troughs below .59. Waxy bulges reflect a
+    // narrower highlight. Use the same filtered sample as transmission.
+    rough += site * (.11 * (.59 - Relief.r) + .054 * variation);
+    pigment *= 1 + site * variation * float3(.115,.064,.040);
     // Preserve detail at the yellow tip and in pale interveinal tissue.
     float shoulder = lerp(1.18,.83,smoothstep(.05,.26,Albedo.g));
     float3 cooler = float3(.77,.60,.44) * lerp(1.22,.72,smoothstep(.04,.22,Albedo.g));
@@ -22,4 +77,5 @@ if ((Kind.y == 3 || Kind.y == 13) && cell >= 48 && cell <= 51)
     if (Kind.y == 13)
         pigment = lerp(pigment, dot(pigment, float3(.213,.715,.072)), .09) * float3(1.24,1.16,1.28);
 }
-return saturate(pigment);
+return float4(saturate(pigment), clamp(rough, .19, .95));
+#endif

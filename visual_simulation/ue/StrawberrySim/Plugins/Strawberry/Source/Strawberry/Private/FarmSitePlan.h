@@ -26,4 +26,4 @@ int32 FarmFloorVariant(int32 Seed, int32 IX, int32 IY);
 // Static light jobs need all rigid geometry but no transient plant placements.
 bool MakeFarmSitePlan(const FFarmMap& Map, TArray<FFarmSiteInstance>& Instances, FString& Error,
                       bool bExtended = false, bool bFuyangKit = false, bool bStaticOnly = false,
-                      TFunctionRef<bool()> Cancelled = []{ return false; });
+                      TFunctionRef<bool()> Cancelled = []{ return false; }, bool bMixedHarvest = false);

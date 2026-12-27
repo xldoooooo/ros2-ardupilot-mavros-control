@@ -8,7 +8,8 @@ float cell = dot(floor(Coord * 8),float2(1,8));
 if (Hall > 0 && cell == 58)
 {
     colour *= float3(1.32, .90, 1.37);
-    rough = .37;
+    // Centre the moulded shell scan on the old polymer gloss.
+    rough = .37 + clamp((Relief.g - .39) * 1.25, -.085, .15);
 }
 bool zinc = cell == 1 || cell == 2 || cell == 10;
 bool rim = cell == 11 || cell == 28 || cell == 30 || cell == 31;
@@ -41,13 +42,17 @@ bool shell = cell == 9 || cell == 60 || cell == 61 || cell == 45;
     float low = 1 - smoothstep(4,58,cm.z);
     float ledge = saturate(Parameters.TangentToWorld[2].z);
     float damp = liner ? smoothstep(.54,.88,.62 * deposit + .38 * spread) : 0;
+    float tide = 4 * damp * (1 - damp);
     float wear = Wear * Hall * (shell ? .58 : 1);
     // Zinc changes reflectivity over a handled strip. On PVC the newest
     // stream is a little smoother and the dry mineral border stays dull.
     float dust = mottle * (.7 + .68 * low + .39 * ledge);
     float shade = (zinc ? .19 : .12) * (spread - .50);
     colour *= 1 + wear * (shade - dust * float3(.115,.133,.169) - damp * .10);
-    rough += wear * ((zinc ? .10 : .063) * dust + .082 * (wipe - .5) - .135 * damp);
+    // Let the scanned grain break up specular bands on folded metal.
+    // The mineral line at the edge of a drying film is duller than bare PVC.
+    if (zinc || rim) rough += clamp((.49 - Relief.r) * .37, -.064, .064);
+    rough += wear * ((zinc ? .10 : .063) * dust + .082 * (wipe - .5) - .135 * damp + .085 * tide);
 }
 // The inner face of the observation window is polished over a frosted backing.
 float minimum = Hall > 0 && cell == 12 ? .052 : .13;

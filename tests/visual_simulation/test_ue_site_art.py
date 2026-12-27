@@ -182,6 +182,60 @@ def test_alternate_strawberry_leaves_keep_each_plant_and_its_animation_anchors(k
             assert np.min(np.hypot(y - .082, z + .022)) >= .022
 
 
+def test_fruiting_patterns_keep_identity_and_cover_both_crown_counts(kit):
+    folder, parts = kit
+    seeds = json.loads((folder / "scene.json").read_text(encoding="utf-8"))["strawberry_truss_seeds"]
+    assert len(set(seeds)) == len(seeds) == 6
+    red = set()
+    for slot, seed in enumerate(seeds):
+        plants = 2 + slot % 2
+        variants = [parts[f"crop-strawberry-{tier}-{slot}-truss"][0] for tier in range(3)]
+        first = variants[0]
+        assert first["seed"] == seed and len(first["plants"]) == plants
+        for key in ("plants", "joints", "flowers", "decorative_flowers", "berries"):
+            assert all(v[key] == first[key] for v in variants)
+        if any(fruit["stage"] == "ripe" for fruit in first["berries"]):
+            red.add(plants)
+    assert red == {2, 3}
+
+
+def test_strawberry_neighbours_do_not_intersect_across_mixed_lods(kit):
+    """Trace both directions across every two-crown / three-crown boundary."""
+    from embreex.mesh_construction import TriangleMesh
+    from embreex.rtcore_scene import EmbreeScene
+
+    def boundary(v, faces, side):
+        # Each patch extends at most 5 cm past the seam. Keep every triangle
+        # touching that band, and translate the seam to the same origin.
+        assert np.abs(v[:, 0]).max() < .30
+        faces = faces[(side * v[faces, 0] >= .20).any(axis=1)]
+        ids, remap = np.unique(faces.ravel(), return_inverse=True)
+        points = v[ids, :3].copy()
+        points[:, 0] -= side * .25
+        triangles = remap.reshape(-1, 3).astype('i4')
+        scene = EmbreeScene()
+        TriangleMesh(scene, points, triangles)
+        edges = np.stack((triangles, np.roll(triangles, 1, axis=1)), axis=-1).reshape(-1, 2)
+        a, b = np.unique(np.sort(edges, axis=1), axis=0).T
+        return scene, points[a], points[b] - points[a], np.ones(len(a), dtype='f4')
+
+    _, parts = kit
+    edges = {}
+    for name, (part, levels) in parts.items():
+        if not name.startswith("crop-strawberry-") or len(part["plants"]) == 1:
+            continue
+        for lod, (v, ids) in enumerate(levels):
+            for side in (-1, 1):
+                edges[name, lod, side] = boundary(v, ids.reshape(-1, 3), side)
+    assert len(edges) == 18 * 3 * 4 * 2
+    for (name, lod, side), (_, origin, vector, length) in edges.items():
+        for (other, level, end), (scene, *_) in edges.items():
+            if side == end or len(parts[name][0]["plants"]) == len(parts[other][0]["plants"]):
+                continue
+            hits = scene.run(origin, vector, dists=length, query='OCCLUDED')
+            assert np.all(hits < 0), (name, lod, side, other, level)
+
+
 @pytest.mark.parametrize("channel", ["fine", "relief"])
 def test_epoxy_has_a_shared_edge_for_every_pair_of_neighbours(kit, channel):
     folder, _ = kit

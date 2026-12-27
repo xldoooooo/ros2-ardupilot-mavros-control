@@ -42,6 +42,21 @@ static double RepeatCost(const TArray<int32>& Below, int32 K, int32 Option, uint
     return Cost;
 }
 
+// Six fruiting patterns per crown count. A rigid exclusion over the whole
+// history would replace the original three-metre cycle with a longer one.
+static double HarvestCost(const TArray<int32>& Row, int32 K, int32 Option, uint32 Key)
+{
+    double Cost = double(Mix(Key ^ ((Option + 1u) * 0x632be5abu))) / 4294967296.;
+    for (int32 D = 2; D <= 26 && D <= K; D += 2)
+    {
+        const int32 J = K - D;
+        if (Row[J] != Option) continue;
+        Cost += D == 2 ? 1. : .9 / D;
+        if (J > 0 && Row[J-1] == Row[K-1]) Cost += D <= 12 ? 1. : .35;
+    }
+    return Cost;
+}
+
 // Keep the original seed for the root, fruit and wind binding. Shuffle only
 // the leaf pose. Penalize nearby repeats, then keep tracking pairs at half
 // weight for another ten metres. Only [0, K) is written on this level.
@@ -86,6 +101,7 @@ struct FBuilder
     bool FuyangKit;
     bool StaticOnly;
     TFunctionRef<bool()> Cancelled;
+    bool MixedHarvest;
 
     FFarmSiteInstance& Put(const FString& Name, FVector2D Point, double Z, double Yaw = 0.,
                            FVector Scale = FVector::OneVector)
@@ -270,9 +286,11 @@ struct FBuilder
             (Berry ? FMath::Clamp(FMath::RoundToInt(Plants / 2.5), (Plants + 2) / 3, Plants / 2)
                    : FMath::Max(1, FMath::RoundToInt(Target * .5)));
         const int32 Triples = Berry && !Single ? Plants - 2 * Clusters : 0;
-        auto First = [&](int32 K) { return Single ? K : 2 * K + int32(int64(K) * Triples / Clusters); };
+        const bool MixCrops = MixedHarvest && Extended && Berry && !Single && !StaticOnly;
         TArray<int32> Below;
         if (!StaticOnly) Below.Init(INDEX_NONE, Clusters);
+        TArray<int32> TwoBelow;
+        if (MixCrops) TwoBelow.Init(INDEX_NONE, Clusters);
         TArray<uint8> Poses;
         if (!StaticOnly && Extended && Berry && !Single) Poses.SetNumUninitialized(Clusters);
 
@@ -285,6 +303,16 @@ struct FBuilder
             Put(TEXT("riser"), Point(bNorth ? R.Length() : 0., Edge), 0., Yaw, {1., Size.Y, R.TopLip() - .089});
         for (int32 L = 0; L < R.Levels; ++L)
         {
+            // Change 2/3 versus 3/2 only for a complete shelf. The two
+            // half-spacings still sum to 20 cm at every module boundary.
+            const bool Reverse = MixCrops && (Mix(Seed ^ (0x7f4a7c15u * (L + 1))) & 1u);
+            auto First = [&](int32 K)
+            {
+                if (Single) return K;
+                const int32 N = Reverse ? Clusters - K : K;
+                const int32 Count = 2 * N + int32(int64(N) * Triples / Clusters);
+                return Reverse ? Plants - Count : Count;
+            };
             int32 PreviousCluster = INDEX_NONE;
             const double Lip = R.FirstLip + L * R.Pitch;
             const double Deck = FFarmLampBank::Deck(R, L);
@@ -332,7 +360,7 @@ struct FBuilder
                     // while the current column still holds the level below.
                     const int32 Across = LastFrom + (K - From);
                     const int32 PreviousBay = Across < From ? Below[Across] : INDEX_NONE;
-                    const int32 Choices = Single || Berry ? 3 : 6;
+                    const int32 Choices = !MixCrops && (Single || Berry) ? 3 : 6;
                     const int32 Base = Single ? 6 : Berry ? Count - 2 : 0;
                     const int32 Step = !Single && Berry ? 2 : 1;
                     int32 V = INDEX_NONE;
@@ -342,6 +370,13 @@ struct FBuilder
                         const int32 Offset = (Key & 0x100u) ? Try : Choices - Try;
                         const int32 Option = Base + Step * ((int32(Key % uint32(Choices)) + Offset) % Choices);
                         if (Option == Below[K]) continue;
+                        if (MixCrops)
+                        {
+                            if (Option == TwoBelow[K]) continue;
+                            const double Cost = HarvestCost(Below, K, Option, Key);
+                            if (Cost < Best) { V = Option; Best = Cost; }
+                            continue;
+                        }
                         if (Extended && Berry && !Single)
                         {
                             const double Cost = RepeatCost(Below, K, Option, Key);
@@ -354,6 +389,7 @@ struct FBuilder
                         // exclusions, even for an odd number of nursery cells.
                         if (V != PreviousCluster) break;
                     }
+                    if (MixCrops) TwoBelow[K] = Below[K];
                     Below[K] = V;
                     PreviousCluster = V;
                     // Stagger the thresholds within a bay so adjacent patches
@@ -362,12 +398,14 @@ struct FBuilder
                         FMath::Frac(double(Local) / 4294967296. + (K - From) * .381966011250105) :
                         double(Mix(Key)) / 4294967296.;
                     const int32 Tier = Low + (Phase < Growth - Low ? 1 : 0);
-                    const FString Name = FString::Printf(TEXT("crop-%s-%d-%d"), *Crop, Tier, V);
+                    const bool Extra = MixCrops && V >= 6;
+                    const FString Name = FString::Printf(TEXT("crop-%s-%d-%d%s"), *Crop, Tier,
+                                                         Extra ? V - 6 : V, Extra ? TEXT("-truss") : TEXT(""));
                     const double Centre = B * R.BayLength + Margin + (K - From) * Pitch;
                     auto& Plant = Put(Name, Point(Centre, Inset), Lip + Lift, Yaw, PlantScale);
                     if (!Poses.IsEmpty())
                     {
-                        Plant.bAlternateLeaves = AlternateLeaves(Below, Poses, K, Key);
+                        Plant.bAlternateLeaves = !Extra && AlternateLeaves(Below, Poses, K, Key);
                         Poses[K] = Plant.bAlternateLeaves;
                     }
                     Plant.Patch = K - From;
@@ -392,7 +430,7 @@ struct FBuilder
 } // namespace FarmSitePlanning
 
 bool MakeFarmSitePlan(const FFarmMap& Map, TArray<FFarmSiteInstance>& Instances, FString& Error, bool bExtended,
-                      bool bFuyangKit, bool bStaticOnly, TFunctionRef<bool()> Cancelled)
+                      bool bFuyangKit, bool bStaticOnly, TFunctionRef<bool()> Cancelled, bool bMixedHarvest)
 {
     Instances.Reset();
     Error.Reset();
@@ -446,7 +484,7 @@ bool MakeFarmSitePlan(const FFarmMap& Map, TArray<FFarmSiteInstance>& Instances,
             return false;
         }
     }
-    FarmSitePlanning::FBuilder Build{Map, Instances, bExtended, FuyangKit, bStaticOnly, Cancelled};
+    FarmSitePlanning::FBuilder Build{Map, Instances, bExtended, FuyangKit, bStaticOnly, Cancelled, bMixedHarvest};
     if (Cancelled()) return false;
     Build.Room();
     for (int32 I = 0; I < Map.Racks.Num(); ++I)

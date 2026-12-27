@@ -84,6 +84,13 @@ class _Trusses:
         # Leave room for leaf thickness, the coarser mesh and small deformations.
         xyz = v[:, :3] + v[:, 3:6] * np.where(stalk, 0.0032, 0.0024)[:, None]
         self.lower, self.upper = xyz.min(axis=0), xyz.max(axis=0)
+        # Include the actual coarser shapes too. Per-surface bounds leave
+        # free space between trusses where the leaf interior can be reduced.
+        parts = [part for level in meshes for part in level.vertices]
+        starts = np.cumsum([0] + [len(part) for part in parts[:-1]])
+        positions = np.concatenate([part[:, :3] for part in parts])
+        self.part_lo = np.minimum.reduceat(positions, starts) - .0032
+        self.part_hi = np.maximum.reduceat(positions, starts) + .0032
         self.limits = [(np.asarray(f["center"]), 0.023) for f in flowers]
         self.limits.extend((p, 0.012) for p in buds)
         self.limits.extend((np.asarray(b["center"]), 0.020) for b in berries)
@@ -108,6 +115,10 @@ class _Trusses:
         self.ends = np.concatenate((v[indices, :3], fv[outer, :3]))
         self.lo = self.ends.min(axis=1)
         self.hi = self.ends.max(axis=1)
+
+    def clear_for_lod(self, xyz):
+        lo, hi = xyz.min(axis=(0, 1)), xyz.max(axis=(0, 1))
+        return not ((hi >= self.part_lo) & (lo <= self.part_hi)).all(axis=1).any()
 
     def crosses(self, blade, shape):
         from embreex.mesh_construction import TriangleMesh
@@ -199,16 +210,43 @@ class _Canopy:
         return .14 * reach * contacts + (.047 + .008 * reach) * (panels >= 0).sum(axis=1)
 
 
-def _fit_blade(xyz, half, depth, overhang, height, trusses, canopy, sheltered):
+_SEAM_SLOPE = .16
+_SEAM_HEIGHT = .026
+
+
+def _corner_cost(tips, side, edge):
+    """Keep the low terminal leaflet over the exposed front corner."""
+    inward = np.maximum(0., edge - .006 - side * tips[:, 0])
+    behind = np.maximum(0., tips[:, 1] - .14)
+    raised = np.maximum(0., tips[:, 2] - .02)
+    return 30 * (inward + behind + raised)
+
+
+def _fit_blade(xyz, half, depth, overhang, height, trusses, canopy, sheltered, corner=False):
     """Keep a whole blade curved at the slot, upright and supply pipe."""
     anchor = xyz[0, xyz.shape[1] // 2].copy()
     span = xyz - anchor
-    lo = np.array([-half - 0.044, -overhang + 0.001, -0.086])
-    hi = np.array([half + 0.044, depth + 0.026, height - 0.001])
+    # Adjacent strawberry modules share a seam. Fit the unfolded blade
+    # around its petiolule before scoring fruit and neighbour clearance.
+    # Leave room for the shell and raised midrib at every detail level.
+    module = canopy is not None and half in (.125, .25)
+    edge = half - .001 if module else half + .044
+    rear = depth - .001 if module else depth + .026
+    lo = np.array([-edge, -overhang + 0.001, -0.086])
+    hi = np.array([edge, rear, height - 0.001])
     if sheltered:
         # The basal fan stays behind the feed line. A small positive
         # stand-off above the rim also clears the top of that pipe.
         lo[1:] = .083, .006
+        if module and half == .25:
+            if anchor[0] < 0:
+                lo[2] = .020
+                if corner:
+                    span[..., 2] *= .48
+            elif corner:
+                # The lower fan of this tray passes under the next one.
+                # Keep the upper fan free to meet the same seam from above.
+                edge = hi[0] = half + .035
     elif xyz[..., 2].min() < 0.022 and xyz[..., 1].min() < 0.082:
         # Rotate the hanging blade above the lip. Lifting it by sample
         # index would fold the closely spaced rows at the tip backwards.
@@ -233,6 +271,8 @@ def _fit_blade(xyz, half, depth, overhang, height, trusses, canopy, sheltered):
         if aim[0] * anchor[0] > 0 and aim[1] < 0:
             cost += 7 * np.maximum(0., paths[:, tip, 1] - anchor[1])
             cost += 7 * np.maximum(0., np.sign(anchor[0]) * (anchor[0] - paths[:, tip, 0]))
+        if corner:
+            cost += _corner_cost(paths[:, tip], np.sign(anchor[0]), edge)
     pick = cost.argmin()
     best = paths[pick]
     crowded = canopy and canopy.crosses(xyz.shape[:2], best)
@@ -245,6 +285,8 @@ def _fit_blade(xyz, half, depth, overhang, height, trusses, canopy, sheltered):
         if sheltered:
             # A slight overlap is preferable to exposing a whole tray end.
             cost += .9 * np.linalg.norm(paths[:, tip] - best[tip], axis=1) / .1
+            if corner:
+                cost += _corner_cost(paths[:, tip], np.sign(anchor[0]), edge)
         if low < 0:
             # Keep a hanging trifoliate over the lip whenever a clear pose
             # exists there, instead of lifting all lower blades into a row.
@@ -297,6 +339,9 @@ def _turns(span, anchor, half, lo, hi, elevations):
     upper = (hi - anchor) / np.maximum(1e-9, paths.max(axis=1))
     lower = (anchor - lo) / np.maximum(1e-9, -paths.min(axis=1))
     limit = np.minimum(1.0, np.minimum(upper, lower))
+    sloped = half == .25 and hi[0] < half
+    if sloped:
+        limit[:, 0] = 1.
     gap = 0.067 if half < 0.19 else 0.041
     front = 0.092 if half < 0.19 else 0.078
     near = paths[:, :, 1] * limit[:, 1:2] + anchor[1] < front
@@ -313,9 +358,32 @@ def _turns(span, anchor, half, lo, hi, elevations):
         floor_z = 0.022 + 3.35 * np.minimum(0, y + 0.006)
         lower = (anchor[2] - floor_z) / np.maximum(1e-9, -paths[:, :, 2])
         limit[:, 2] = np.minimum(limit[:, 2], lower.min(axis=1))
+    if sloped:
+        # Match the right face of one cell to the left face of the next.
+        # The sloping plane lets leaves overlap in plan without crossing
+        # in 3D. Use final heights, after the upright and pipe constraints.
+        z = anchor[2] + paths[:, :, 2] * limit[:, 2:3]
+        center = _SEAM_SLOPE * (z - _SEAM_HEIGHT) - anchor[0]
+        x = paths[:, :, 0]
+        right = (hi[0] + center) / np.maximum(1e-9, x)
+        left = (-lo[0] - center) / np.maximum(1e-9, -x)
+        limit[:, 0] = np.minimum(limit[:, 0], np.minimum(left, right).min(axis=1))
     distortion = (1 - limit) ** 2 / np.maximum(0.02, limit)
+    if hi[0] < half:
+        # Prefer turning a broad blade to compressing it at the seam.
+        distortion[:, 0] *= 2.
     cost = (0.19 * abs(angles) + 0.32 * abs(a)).ravel() + distortion.sum(axis=1)
-    return anchor + paths * limit[:, None], cost, limit
+    poses = anchor + paths * limit[:, None]
+    if half == .25 and hi[0] > half and lo[1] == .083:
+        # Curl the terminal leaflet beneath the opposite 20 mm shoulder.
+        # The ceiling is affine, so coarse triangles stay below it too.
+        x, z = poses[:, :, 0], poses[:, :, 2]
+        delta = z - anchor[2]
+        room = .017 + .20 * (half - anchor[0]) - anchor[2]
+        scale = np.minimum(.15, room / np.maximum(1e-9, delta.max(axis=1, keepdims=True)))
+        z[:] = anchor[2] + scale * delta - .20 * (x - anchor[0])
+        limit[:] = 1.
+    return poses, cost, limit
 
 
 # Positions along the four scanned laminae, in normalised V from tip
@@ -433,6 +501,51 @@ def _folds(xyz, row, shape, lateral, droop, tile):
     return out, f[:, None], 0.5 * (u + 1), 1 - f[:, None] - np.c_[sweep[:, :0:-1], sweep]
 
 
+@cache
+def _shell_layout(rows, cols, skipped):
+    """Bridge alternate interior sections, keeping every tooth on both margins."""
+    grid = np.arange(rows * cols).reshape(rows, cols)
+    keep = np.ones_like(grid, dtype=bool)
+    keep[list(skipped), 1:-1] = False
+    triangles = []
+    row = 0
+    while row < rows - 1:
+        bridge = row + 1 in skipped
+        end = row + (2 if bridge else 1)
+        a, b = grid[row], grid[end]
+        if bridge:
+            left, right = grid[row + 1, [0, -1]]
+            triangles.extend(((a[0], left, a[1]), (left, b[1], a[1]), (left, b[0], b[1]),
+                              (a[-1], a[-2], right), (right, a[-2], b[-2]), (right, b[-2], b[-1])))
+        for j in range(int(bridge), cols - 1 - int(bridge)):
+            triangles.extend(((a[j], b[j], b[j + 1]), (a[j], b[j + 1], a[j + 1])))
+        row = end
+    remap = np.cumsum(keep, dtype="<u4") - 1
+    return keep.ravel(), remap[np.ravel(triangles)]
+
+
+def _thin_shell(front, back, faces, rows, cols):
+    """Only collapse interior points within 0.75 mm of the bend-weight chord."""
+    weights = front[:, 9].reshape(rows, cols)[:, 1:-1]
+    t = (weights[1:-1:2] - weights[:-2:2]) / (weights[2::2] - weights[:-2:2])
+    interior = np.stack((front[:, :3], back[:, :3])).reshape(2, rows, cols, 3)[:, :, 1:-1]
+    a, b, c = interior[:, :-2:2], interior[:, 1:-1:2], interior[:, 2::2]
+    delta = b - a - t[..., None] * (c - a)
+    skip = np.flatnonzero((delta ** 2).sum(axis=3).max(axis=(0, 2)) <= .00075 ** 2) * 2 + 1
+    if not len(skip):
+        return front, back, faces
+    keep, reduced = _shell_layout(rows, cols, tuple(skip))
+    top, bottom = front[keep], back[keep]
+    # A strongly curved blade may need a different diagonal. Keep the
+    # original tessellation whenever a new triangle turns inside out.
+    for sheet, sign in ((top, 1), (bottom, -1)):
+        a, b, c = sheet[reduced.reshape(-1, 3), :6].transpose(1, 0, 2)
+        area = np.cross(b[:, :3] - a[:, :3], c[:, :3] - a[:, :3])
+        if (sign * (area * (a[:, 3:] + b[:, 3:] + c[:, 3:])).sum(axis=1) <= 0).any():
+            return front, back, faces
+    return top, bottom, reduced
+
+
 def _midrib(mesh, joint, xyz, weight, thickness, section_axis):
     """A narrow raised rib on the shaded face follows the blade's full bend."""
     center = xyz.shape[1] // 2
@@ -507,10 +620,10 @@ class _Crop:
                 if close:
                     _stem_cap(mesh, joint, points[-1], end)
 
-    def blade(self, joint, xyz, weight, tile, u, v, thickness, *, sheltered=False):
+    def blade(self, joint, xyz, weight, tile, u, v, thickness, *, sheltered=False, corner=False):
         """Decimate the same folded blade and preserve the sampled terminal tip."""
         xyz, scale = _fit_blade(xyz, self.half, self.depth, self.leaf_room, self.height,
-                                self.trusses, self.canopy, sheltered)
+                                self.trusses, self.canopy, sheltered, corner)
         self.leaf_count += 1
         size = xyz.shape[:2]
         axis = None
@@ -520,12 +633,28 @@ class _Crop:
             chord = (xyz[-1, 3] - xyz[0, 3]) / scale**2
             across = xyz[:, -1] - xyz[:, 0]
             axis = _unit(np.cross(chord, across))
-        rounded = size[1] == 7 and xyz[..., 2].min() < 0.033 and xyz[..., 1].min() < 0.075
+        # Retain the two shoulder samples under the next crown as well as
+        # near the lip. A single chord across the low curl can invert a tooth.
+        rounded = size[1] == 7 and xyz[..., 2].min() < .033 and (
+            xyz[..., 1].min() < .075 or (corner and xyz[..., 0].max() > self.half))
+        # Around the fruit the clearance solver checked the exact original
+        # edges and diagonals. Keep that same topology inside its bounds.
+        clear = size[1] == 7 and (self.trusses is None or self.trusses.clear_for_lod(xyz))
         u, v, weight = (np.broadcast_to(a, size) for a in (u, v, weight))
         for mesh in self.meshes:
             lod = mesh.lod
             use = _samples(size, lod, self.detailed_edges, rounded)
             points = xyz[use]
+            if clear and lod >= 2:
+                # Sparse rows can all land on tooth valleys. Reconstruct
+                # their shoulders from the adjacent flanks at no extra cost
+                # in triangles. Preserve the tip, base and midrib.
+                rows = use[0][1:-1]
+                edges = [0, -1]
+                flanks = (xyz[rows - 1, edges] + xyz[rows + 1, edges]) * .5
+                wider = np.linalg.norm(flanks[:, 1] - flanks[:, 0], axis=1) > np.linalg.norm(
+                    points[1:-1, -1] - points[1:-1, 0], axis=1)
+                points[1:-1, edges] = np.where(wider[:, None, None], flanks, points[1:-1, edges])
             if lod == 3 and size[1] == 7:
                 # Compression beside a post can make the edges approach a
                 # rolled tip from opposite sides. Keep the shoulder sampled
@@ -538,7 +667,8 @@ class _Crop:
                     points = xyz[use]
             w, x, y = weight[use], u[use], v[use]
             normal = axis[use[0].ravel()] if axis is not None and lod < 2 else None
-            surface = mesh.blade(joint, points, w, tile, x, y, thickness if lod < 2 else 0, section_axis=normal)
+            surface = mesh.blade(joint, points, w, tile, x, y, thickness if lod < 2 else 0,
+                                 section_axis=normal, decimate=_thin_shell if clear and lod == 1 else None)
             if lod == 0:
                 if self.detailed_edges:
                     _midrib(mesh, joint, points, w, thickness, normal)
@@ -929,11 +1059,18 @@ def _strawberry(crop, full, root, rng, vigor, heading, springs, posture, *, flus
             # at the fork. Fade the entire swing on narrow shelves.
             weight = np.clip((crop.leaf_room - .025) / .027, 0, 1.)
             skew = .45 * roll * weight
+            # A trifoliate opens asymmetrically as it clears the lip. Vary
+            # the fork and its fan together, independently of the truss and
+            # leaf-surface RNGs. Narrow slots keep the original clearance.
+            if crop.half == .25 and crop.leaf_room >= _HANGING_CLEARANCE:
+                opening, lean, extension, sweep = posture.uniform(-1, 1, 4) * (.55 + .45 * age)
+            else:
+                opening = lean = extension = sweep = 0.
             room = crop.half - (.102 if fork[1] < .145 else .066)
             fork[0] = np.clip(fork[0], -room, room)
             fork[0] += weight * (.060 * drift - .18 * fork[0])
-            fork[1] += .012 * weight * sin(2 * roll + angle)
-            fork[2] += weight * .024 * height_shift
+            fork[1] += .012 * weight * sin(2 * roll + angle) - .018 * extension
+            fork[2] += weight * .024 * height_shift + .015 * sweep
         if crop.trusses:
             # The three petiolules leave this node together. A node close
             # to a bud cannot be freed by rotating blades about their tips.
@@ -948,6 +1085,12 @@ def _strawberry(crop, full, root, rng, vigor, heading, springs, posture, *, flus
             # Keep the rolled shoulder high enough to unfold over the rim.
             fork[2] = max(fork[2], .041)
         clearance = 0.032 if basal else (0.102 if fork[1] < 0.145 else 0.066)
+        outer = sheltered and crop.half == .25 and root[0] != 0
+        if outer:
+            # Let the low outer leaflet open diagonally over the bare
+            # corner rather than squeezing it between the fork and rim.
+            clearance = .10 + .008 * bend
+            fork[1] = max(fork[1], .156 + .009 * bend)
         fork[0] = np.clip(fork[0], -crop.half + clearance, crop.half - clearance)
         fork[1] = np.clip(fork[1], 0.012 + 1.1 * recess - 0.011 * spread, crop.depth - 0.062)
         # Front leaves sharing a narrow opening need more lateral space.
@@ -1021,7 +1164,13 @@ def _strawberry(crop, full, root, rng, vigor, heading, springs, posture, *, flus
                 rise += spread * 0.78 * (-0.133 + 0.029 * shift - rise)
                 side *= 1 + 0.04 * spread
             if droop or trailing:
-                ray = cos(skew) * ray + sin(skew) * np.cross(Z, ray)
+                # One wing may trail low while its sibling fans out. Keep
+                # the mean reach by trading span between the three blades.
+                middle = 1. if not lateral else -.5
+                yaw = skew + .30 * opening * lateral + .24 * middle * sweep
+                ray = cos(yaw) * ray + sin(yaw) * np.cross(Z, ray)
+                side *= 1. + .12 * middle * extension + .075 * lateral * lean
+                rise += .036 * lateral * lean - .027 * middle * opening
                 if rise < -.04:
                     rise *= 1 + .19 * hang * weight
                     side *= 1. + .1 * drift * weight
@@ -1039,7 +1188,8 @@ def _strawberry(crop, full, root, rng, vigor, heading, springs, posture, *, flus
             if sheltered:
                 # Low outer blades open flatter than the upright heart.
                 xyz[..., 2] = start[2] + (.42 if not lateral else .64) * (xyz[..., 2] - start[2])
-            crop.blade(j, xyz, 0.4 + 0.6 * row, tile, u, v, 0.00016, sheltered=sheltered)
+            crop.blade(j, xyz, 0.4 + 0.6 * row, tile, u, v, 0.00016,
+                       sheltered=sheltered, corner=outer and lateral == 0)
 
 
 def _plug(crop, root, spacing, depth, nursery):
