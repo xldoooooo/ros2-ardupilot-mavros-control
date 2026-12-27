@@ -30,7 +30,7 @@ from .inspection_plan import (
 )
 from .line.sections import LineEvidence
 from .recording import sha256, write_json
-from .replay import recorded_metrics, recording_inputs
+from .replay import acquisition_identity, recorded_metrics, recording_inputs
 from .review_inputs import indexed, review_streams
 from .visibility import Sightlines
 
@@ -645,7 +645,7 @@ def review_record(path, *, output_dir=None):
     # Original counts describe inspected targets, not the continuous image stream.
     mode = manifest["experiment"].get("rig_retention", "full")
     # Keep the legacy flag for consumers that require full originals.
-    scope = {"rig_retention": mode, "stress_only": mode != "full"}
+    scope = {**acquisition_identity(manifest), "rig_retention": mode, "stress_only": mode != "full"}
     if output_dir:
         output_dir = Path(output_dir)
         output_dir.mkdir(parents=True, exist_ok=True)

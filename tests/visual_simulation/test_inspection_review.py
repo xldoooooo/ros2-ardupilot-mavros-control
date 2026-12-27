@@ -583,6 +583,33 @@ def test_resident_rounds_reject_receipts_from_an_earlier_flight(demo):
     assert b["gates"]["receipts"] is False
 
 
+@pytest.mark.parametrize("fault", ["old", "matching", "session", "parent", "child", "malformed"])
+def test_reused_coverage_belongs_to_this_acquisition(demo, fault):
+    """A matching plan and rig alone cannot identify a flight."""
+    path = demo / "coverage.json"
+    score = json.loads(path.read_text())
+    if fault != "old":
+        score["session_id"] = "s01"
+    if fault == "session":
+        score["session_id"] = "other"
+    if fault in {"parent", "child"}:
+        score = {"rounds": [score], "session_id": "s01"}
+        (score if fault == "parent" else score["rounds"][0])["session_id"] = "other"
+    if fault == "malformed":
+        score = {"rounds": [None]}
+    write_json(path, score)
+    report = generate(demo)
+    gates = report["rounds"][0]["gates"]
+    assert gates["business"] is True
+    if fault in {"old", "matching"}:
+        assert gates["coverage"] is True
+        assert any("覆盖结果缺少" in w for w in report["warnings"]) == (fault == "old")
+    else:
+        assert gates["coverage"] is None
+        assert report["rounds"][0]["points"][0]["valid"] is None
+        assert any("覆盖" in w for w in report["warnings"])
+
+
 def test_unreadable_plan_progress_remains_visible_and_ungraded(demo):
     score = json.loads((demo / "coverage.json").read_text())
     score["plan_hash"] = "different"

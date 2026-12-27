@@ -60,12 +60,12 @@ args=(run --mode sitl --scene "$work/layout.json" --camera refresh --experiment 
 ## 逐项核账
 
 ```bash
-"$p" -m visual_simulation.inspection_media "$run"
 "$p" -m visual_simulation.coverage --record "$run" --output "$run/coverage.json"
 "$p" -m visual_simulation.flight_audit "$run" --output "$run/flight-audit.json"
-"$p" -m visual_simulation.ue.record "$run" --output "$work/record"
-"$p" -m visual_simulation.inspection_review "$run" --verify-images --output "$work/review"
+"$p" -m visual_simulation.inspection_review "$run" --verify-images --verify-media 08 --with-replay --output "$work/review"
 ```
+
+覆盖评分和控制审计各做一次，已有匹配结果可沿用。最后一条命令在新目录中联合导出验收页、`inspection_media.json` 和 `replay/`，共用逐帧核对和录像解码证据。完整原片留在本机时直接运行。已分卷时按[接收端核验](inspection_media/README.md#在存放原卷的主机核验)为最后一条命令追加 `--original-report 报告文件 独立确认的摘要`，或指定 `--original-volumes 本机整套分卷目录`。诊断已知中止轮时将 `08` 改成 `0D`，仍保留失败判定。
 
 - [装配与时序](sitl/rig-feed.md)在 `exposures.jsonl` 按会话、相机和序号记录。业务区间按 `media/summary.json` 的分路期望数、接收数、解码数和媒体索引核算。下视在导航准备和收尾阶段也可能有额外曝光。不能简单要求全记录三路总数相同。
 - [覆盖核验](coverage.py)使用连续真值、实际采用的线、入口校准、原片、相机视锥和场景盒体遮挡。架面区间沿标牌高度评价。该指标没有逐像素重建所有动叶造成的细小遮挡。有效换廊需要前廊出界、实际连接轨迹、下一廊入界、校准、恢复巡线和后续有效抓拍。
@@ -73,7 +73,7 @@ args=(run --mode sitl --scene "$work/layout.json" --camera refresh --experiment 
 - 五球与扩展包络告警均保留。必要时用[完整机架和动态植株复核](factory/physics.md#多廊-04-轨迹复核)检查几何分离，不能用复核值改写原判。异常航次可用 `inspection_media --expected 0D` 查看拒收证据，`coverage` 会保留未完成区间并返回失败。
 - [控制审计](flight_audit.py)分开核查控制周期、定位链、VISP、照片时刻和校准交接。配对比较用 `--baseline` 和 `--candidate` 分列相同输入的多次记录。进程组 RSS 含共享页，GPU 使用率和显存为整卡读数。
 - 用浏览器打开 `$work/review/index.html`。可向[离线页命令](inspection_review/README.md)同时传多厂或多轮目录。移动页面时保留它与记录的相对路径。录制时已存盘的检查点、逐帧曝光和媒体摘要分别核验。
-- 用 `"$p" -m visual_simulation workbench --record "$run"` 查看同源时间线。交给独立 UE 观察器的内容为同版布局、装配、原生数据和 `$work/record`，见[状态桥与断开恢复](ue/bridge.md)。原始记录目录含本机路径与诊断，不能当作交接包整体外发。
+- 用 `"$p" -m visual_simulation workbench --record "$run"` 查看同源时间线。交给独立 UE 观察器的内容为同版布局、装配、原生数据和 `$work/review/replay`，见[状态桥与断开恢复](ue/bridge.md)。原始记录目录含本机路径与诊断，不能当作交接包整体外发。
 
 ### 从交换区复核已交接的回放
 

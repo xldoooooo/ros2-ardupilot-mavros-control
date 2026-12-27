@@ -10,7 +10,7 @@ from ..cameras.schema import select
 from ..inspection_media.originals import check_record, load_archive, verify_volumes
 from ..inspection_media.rig_video import frame_path
 from ..recording import batch_records, write_json
-from ..replay import recorded_metrics, recording_inputs
+from ..replay import acquisition_identity, recorded_metrics, recording_inputs
 from ..report import _lines, _link, _read
 from .checks import (
     attach_visibility,
@@ -330,6 +330,10 @@ def _coverage(root, dest, plan, warnings):
 
             data = review_record(root, output_dir=dest)
             write_json(dest / "coverage.json", data)
+        if not isinstance(data, dict) or not isinstance(data.get("rounds", []), list) or any(
+            not isinstance(entry, dict) for entry in data.get("rounds", [])
+        ):
+            raise ValueError("覆盖结果或分轮记录格式错误")
         if data.get("plan_hash") and data["plan_hash"] != plan.get("plan_hash"):
             raise ValueError("覆盖结果与冻结计划摘要不符")
         return data
@@ -418,6 +422,7 @@ def _rounds(root, output, manifest, identity, rig, specs, cameras, coverage, sco
         for name, spec in specs.items()
         if spec["required"] and (spec["outputs"]["snapshot"] or spec["role"] == "navigation")
     }
+    acquisition = acquisition_identity(manifest)
     if "rounds" in coverage:
         warnings.extend(coverage.get("errors", []))
     rounds = []
@@ -441,16 +446,22 @@ def _rounds(root, output, manifest, identity, rig, specs, cameras, coverage, sco
         )
         score = coverage if "rounds" not in coverage else next(iter(coverage["rounds"][i - 1 : i]), {})
         identities = {
+            **acquisition,
             "rig_hash": rig.get("rig_hash"),
             "plan_hash": plan.get("plan_hash"),
             "layout_hash": scene.get("layout_hash"),
             "ticket": summary.get("ticket"),
             "command_id": summary.get("command_id"),
         }
-        if any(k in score and score[k] != v for k, v in identities.items()):
-            warnings.append(f"第 {i} 轮覆盖结果与记录的身份不符，停止采用")
+        # A resident report and the selected round must both agree with the recording.
+        sources = (coverage, score) if "rounds" in coverage else (score,)
+        mismatch = next((k for s in sources for k, v in identities.items() if k in s and s[k] != v), None)
+        if mismatch:
+            warnings.append(f"第 {i} 轮覆盖结果与记录的身份不符，停止采用 · {mismatch}")
             score = {}
         elif score:
+            if missing := acquisition.keys() - score.keys():
+                warnings.append(f"第 {i} 轮覆盖结果缺少 {', '.join(sorted(missing))}，仅核对已记录的身份")
             try:
                 if not _coverage_geometry(score, manifest, identity):
                     warnings.append(f"第 {i} 轮覆盖结果或记录缺少网格版本或模型摘要，无法完整核对")

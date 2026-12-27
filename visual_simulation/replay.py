@@ -32,18 +32,23 @@ def _match(source, expected, label):
             raise ValueError(f"{label} 与航次不符 · {key}")
 
 
-def recorded_metrics(path, manifest):
-    """Use only metrics from this acquisition. Early summaries omit clock identifiers."""
-    metrics = _snapshot(Path(path) / "metrics.json")
-    if metrics is None:
-        raise FileNotFoundError("原记录缺少 metrics.json")
+def acquisition_identity(manifest):
+    """Use the same known identifiers in metrics, coverage and the offline review."""
     capture = manifest.get("rig_capture", {})
     expected = {
         "run_id": manifest.get("run_id"),
         "session_id": manifest.get("rig_pipeline", {}).get("session_id") or capture.get("session_id"),
         "origin_source_ns": capture.get("origin_source_ns"),
     }
-    known = {key: value for key, value in expected.items() if value is not None}
+    return {key: value for key, value in expected.items() if value is not None}
+
+
+def recorded_metrics(path, manifest):
+    """Use only metrics from this acquisition. Early summaries omit clock identifiers."""
+    metrics = _snapshot(Path(path) / "metrics.json")
+    if metrics is None:
+        raise FileNotFoundError("原记录缺少 metrics.json")
+    known = acquisition_identity(manifest)
     _match(metrics, known, "metrics.json")
     _match(metrics.get("rig_capture", {}), known, "metrics.json 采集回执")
     return metrics
