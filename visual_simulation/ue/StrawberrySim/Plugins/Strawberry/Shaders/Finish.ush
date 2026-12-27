@@ -3,6 +3,13 @@
 float3 colour = Albedo;
 float rough = Relief.g;
 float cell = dot(floor(Coord * 8),float2(1,8));
+// The rack blower uses blue moulded plastic. Keep the old six-metre
+// demonstration's turquoise finish on the shared icefan atlas tile.
+if (Hall > 0 && cell == 58)
+{
+    colour *= float3(1.32, .90, 1.37);
+    rough = .37;
+}
 bool zinc = cell == 1 || cell == 2 || cell == 10;
 bool rim = cell == 11 || cell == 28 || cell == 30 || cell == 31;
 bool liner = cell == 40 || cell == 29 || cell == 17;

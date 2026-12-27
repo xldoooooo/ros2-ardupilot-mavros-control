@@ -81,10 +81,70 @@ struct FFarmRaster::FRenderState
     TRefCountPtr<IPooledRenderTarget> Bounce;
 };
 
+// A plant component spans several aisles. UE can reject its hidden instances
+// individually, but uses the PREVIOUS view's depth pyramid. A fast turn past
+// a rack can expose a whole aisle in a single frame. Bypass that history on
+// changes of camera, projection or viewpoint, without resetting TSR or motion.
+struct FFarmRaster::FInstanceOcclusion
+{
+    IConsoleVariable* Mode = IConsoleManager::Get().FindConsoleVariable(TEXT("r.InstanceCulling.OcclusionCull"));
+    const FName Tag{TEXT("StrawberrySiteOcclusion")};
+    int32 Applied = INDEX_NONE;
+    int32 Stable = 0;
+    const FSceneViewStateInterface* History = nullptr;
+    FVector Eye = FVector::ZeroVector, Forward = FVector::ZeroVector, Up = FVector::ZeroVector;
+    FMatrix Projection = FMatrix::Identity;
+
+    void Update(const FSceneViewFamily& Family)
+    {
+        if (!Mode) return;
+        const FSceneView* View = Family.Views.Num() == 1 ? Family.Views[0] : nullptr;
+        if (!View || View->bIsSceneCapture || !View->State || !View->IsPerspectiveProjection())
+        {
+            History = nullptr;
+            Stable = 0;
+        }
+        else
+        {
+            const FVector P = View->ViewMatrices.GetViewOrigin();
+            const FVector D = View->GetViewDirection(), U = View->GetViewUp();
+            const FMatrix& Lens = View->ViewMatrices.GetViewToClipNoAA();
+            const FVector Step = P - Eye;
+            const double Advance = Step.Dot(D);
+            const FVector Lateral = Step - D * Advance;
+            // Retreat opens both image borders, even with no change in angle.
+            // Ignore only sub-2 mm retreat. A quarter degree or 1 cm sideways
+            // also exposes new surfaces at the edges of the previous HZB.
+            constexpr double CosLimit = 0.9999904807; // cos(0.25 degrees)
+            const bool Similar = History == View->State && !View->bCameraCut &&
+                Forward.Dot(D) >= CosLimit && Up.Dot(U) >= CosLimit &&
+                Advance >= -.2 && Lateral.SizeSquared() <= 1. && Step.SizeSquared() <= 225. &&
+                Projection.Equals(Lens, 1.e-5);
+            Stable = Similar ? FMath::Min(Stable + 1, 2) : 0;
+            History = View->State;
+            Eye = P;
+            Forward = D;
+            Up = U;
+            Projection = Lens;
+        }
+        const int32 Enable = Stable >= 2;
+        if (Applied == Enable) return;
+        Applied = Enable;
+        Mode->Set(Enable, EConsoleVariableFlags(ECVF_SetByTemp | ECVF_Set_ReplaceExistingTag), Tag);
+    }
+
+    ~FInstanceOcclusion()
+    {
+        if (Mode && Applied != INDEX_NONE) Mode->Unset(ECVF_SetByTemp, Tag);
+    }
+};
+
 FFarmRaster::FFarmRaster(const FAutoRegister& Auto, UWorld* World, UTexture2D* Table, UTexture2D* Indices)
     : FWorldSceneViewExtension(Auto, World), State(MakeShared<FRenderState, ESPMode::ThreadSafe>())
 {
     Shadow.Open(Table, Indices);
+    if (Indices && !FParse::Param(FarmArguments(), TEXT("NoFarmOcclusion")))
+        InstanceOcclusion = MakeShared<FInstanceOcclusion>();
 }
 
 void FFarmRaster::Install(TSharedRef<FFarmTransfer> Data, FLinearColor Rack, FLinearColor Top,
@@ -302,6 +362,7 @@ void FFarmRaster::SetupView(FSceneViewFamily& Family, FSceneView& View)
 
 void FFarmRaster::BeginRenderViewFamily(FSceneViewFamily& Family)
 {
+    if (Layout && InstanceOcclusion) InstanceOcclusion->Update(Family);
     if (!Layout || !bDirty) return;
     bDirty = false;
     ENQUEUE_RENDER_COMMAND(FarmUpdateDrivers)([Render = State, Values = Drivers](FRHICommandListImmediate&) mutable
@@ -314,6 +375,7 @@ void FFarmRaster::BeginRenderViewFamily(FSceneViewFamily& Family)
 
 void FFarmRaster::Close()
 {
+    InstanceOcclusion.Reset();
     Shadow.Close();
     Layout.Reset();
     ENQUEUE_RENDER_COMMAND(FarmReleaseLights)([Render = State](FRHICommandListImmediate&)

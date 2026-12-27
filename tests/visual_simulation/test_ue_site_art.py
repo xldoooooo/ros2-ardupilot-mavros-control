@@ -57,14 +57,13 @@ def test_display_library_is_separate_and_never_replaces_an_existing_site(kit):
             "post", "foot", "post05", "post01", "cleat", "riser", "power", "tray"} <= parts.keys()
     for name, (part, levels) in parts.items():
         assert part["center"] == [0, 0, 0] and not part["body"]
-        if name.startswith("crop-"):
-            continue
-        assert not part["count"]
-        for v, ids in levels:
+        if not name.startswith("crop-"):
+            assert not part["count"]
+        for lod, (v, ids) in enumerate(levels):
             t = ids.reshape(-1, 3)
             a, b, c = v[t, :3].transpose(1, 0, 2)
             n = v[t, 3:6].mean(axis=1)
-            assert np.all(np.sum(np.cross(b - a, c - a) * n, axis=1) > 0), name
+            assert np.all(np.sum(np.cross(b - a, c - a) * n, axis=1) > 0), (name, lod)
             np.testing.assert_allclose(np.linalg.norm(v[:, 3:6], axis=1), 1., atol=1.e-6)
             if part["texture"] == "hall.jpg":
                 uv = v[:, 6:8] * 8
@@ -148,6 +147,39 @@ def test_crops_stay_clear_of_the_assembled_post_and_white_fruit_support(kit):
                     if species == "strawberry":
                         assert np.min(np.hypot(y - .082, z + .022)) >= .022
             assert bindings[0] == bindings[1] == bindings[2]
+
+
+def test_alternate_strawberry_leaves_keep_each_plant_and_its_animation_anchors(kit):
+    folder, parts = kit
+    manifest = json.loads((folder / "scene.json").read_text(encoding="utf-8"))
+    assert manifest["strawberry_leaf_poses"] == 2
+    names = {f"crop-strawberry-{tier}-{seed}" for tier in range(3) for seed in range(6)}
+    assert {name for name in parts if name.endswith("-leaf")} == {name + "-leaf" for name in names}
+    meshes = [i for p in manifest["parts"] for i in (p["mesh"], *p["lods"])]
+    for name in sorted(names):
+        original, base = parts[name]
+        other, alternate = parts[name + "-leaf"]
+        assert all(meshes.count(i) == 1 for i in (other["mesh"], *other["lods"]))
+        for key in ("crop", "seed", "density", "spacing_m", "plants", "count", "joints",
+                    "flowers", "decorative_flowers", "berries"):
+            assert original[key] == other[key], (name, key)
+        assert len(base) == len(alternate) == 4
+        leaf = np.array([j["kind"] == "leaf" for j in original["joints"]])
+        roots = np.float32([j["root"] for j in original["joints"]])
+        axes = np.float32([j["tip"] for j in original["joints"]]) - roots
+        axes /= np.linalg.norm(axes, axis=1, keepdims=True)
+        for (a, _), (b, _) in zip(base, alternate):
+            # Wind may change each petiole independently. Recompute its lever
+            # from the unchanged physical axis and the new rendered position.
+            ids = b[:, 8].astype(int)
+            np.testing.assert_array_equal(np.unique(b[:, 8]), np.arange(len(roots)))
+            np.testing.assert_allclose(b[:, 10:13], np.cross(axes[ids], b[:, :3] - roots[ids]), atol=1e-7)
+            np.testing.assert_array_equal(a[~leaf[a[:, 8].astype(int)]], b[~leaf[ids]])
+            assert not np.array_equal(a[:, :3], b[:, :3]), name
+            x, y, z = b[:, :3].T
+            assert y.min() >= -.055 and z.max() <= .287
+            assert not ((abs(abs(x) - .25) < .022) & (y >= 0) & (y < .044)).any()
+            assert np.min(np.hypot(y - .082, z + .022)) >= .022
 
 
 @pytest.mark.parametrize("channel", ["fine", "relief"])

@@ -441,7 +441,9 @@ void FFarmShadow::FinishFrame(FVector Eye, TConstArrayView<FVector> Others)
     {
         Capture.Locate(State->Zones, Eye, Others, FarmShadow::MaxRows - int32(!State->Parts.IsEmpty()), State->Ledges);
         for (const auto& Patch : State->Patches)
-            Capture.Place(Patch.Mesh, Patch.Placement, 0, Patch.Base, Patch.Circuit);
+            // A negative first joint skips the displacement fetch. Samples
+            // below still use a real, zero-based start in their organ table.
+            Capture.Place(Patch.Mesh, Patch.Placement, Patch.Base == 0 ? -1.f : 0.f, Patch.Base, Patch.Circuit);
         for (const auto& Sample : State->Samples)
             if (const auto* C = Sample.Component.Get(); C && C->CastShadow && C->IsVisible())
                 Capture.Place(C->GetStaticMesh(), C->GetComponentTransform(), float(Sample.First), 0, Sample.Circuit, C);
@@ -538,7 +540,8 @@ void FFarmShadow::Render(FRDGBuilder& GraphBuilder, const FSceneView& View, FFar
             // Bound the complete line-source footprint. The shipped solver's
             // maximum bend and twist move any vertex along the rail by at most
             // 7.3 + 0.65 * 40.12 cm. Reserve additional space for PCF.
-            const double Pad = C.Bounds.BoxExtent.Dot(Axis.GetAbs()) + 38.;
+            const bool AtRest = C.Instance.Address.X < 0;
+            const double Pad = C.Bounds.BoxExtent.Dot(Axis.GetAbs()) + (AtRest ? 5. : 38.);
             const double Left = X - Pad, Right = X + Pad;
             const FVector Projected = Origin + X * Axis - FVector(0, 0, 63);
             const FVector Extent = Pad * Axis.GetAbs() + (127. + Basis.Z) * FVector(-Basis.Y, Basis.X, 0).GetAbs()
@@ -553,9 +556,11 @@ void FFarmShadow::Render(FRDGBuilder& GraphBuilder, const FSceneView& View, FFar
                 constexpr double Travel = 156.;
                 const FVector Shift = Axis * (.5 * Travel);
                 const FVector Wide = Extent + Shift.GetAbs();
-                Front = Left - Travel <= Range.To && Right >= Range.From &&
+                // Projection adds a positive radius to x for the front
+                // tube and subtracts it for the back tube (FarmShadowProject).
+                Front = (!AtRest || Left <= HalfLength) && Left - Travel <= Range.To && Right >= Range.From &&
                         View.ViewFrustum.IntersectBox(Projected - Shift, Wide);
-                Back = Left <= Range.To && Right + Travel >= Range.From &&
+                Back = (!AtRest || Right >= -HalfLength) && Left <= Range.To && Right + Travel >= Range.From &&
                        View.ViewFrustum.IntersectBox(Projected + Shift, Wide);
             }
             const auto& Narrow = Frame.Windows[Window + 3];

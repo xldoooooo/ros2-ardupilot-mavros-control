@@ -72,10 +72,11 @@ def _blade_probes(shape):
 class _Trusses:
     """Reserve the actual berries, blossoms and pedicels before placing leaves."""
 
-    def __init__(self, mesh, flowers, buds, berries):
+    def __init__(self, meshes, flowers, buds, berries):
         from embreex.mesh_construction import TriangleMesh
         from embreex.rtcore_scene import EmbreeScene
 
+        mesh = meshes[0]
         v = np.concatenate(mesh.vertices)
         faces = np.concatenate(mesh.faces).reshape(-1, 3)
         tile = np.floor(v[:, 6:8] * 8) @ [1, 8]
@@ -95,7 +96,16 @@ class _Trusses:
         branch = faces[stalk[faces[:, 0]] & (v[faces[:, 0], 9] > 0.1)]
         edges = np.stack((branch, np.roll(branch, 1, axis=1)), axis=2).reshape(-1, 2)
         indices = np.unique(np.sort(edges, axis=1), axis=0)
-        self.ends = v[indices, :3]
+        # The coarsest blossom or berry can cut across a broad leaf cell
+        # even when the inflated near mesh and its probe edges are clear.
+        far = meshes[-1]
+        fv = np.concatenate(far.vertices)
+        ff = np.concatenate(far.faces).reshape(-1, 3)
+        ft = np.floor(fv[ff[:, 0], 6:8] * 8) @ [1, 8]
+        organs = ff[(fv[ff[:, 0], 13] == 4) | (ft == TILES.index("petal"))]
+        edges = np.stack((organs, np.roll(organs, 1, axis=1)), axis=2).reshape(-1, 2)
+        outer = np.unique(np.sort(edges, axis=1), axis=0)
+        self.ends = np.concatenate((v[indices, :3], fv[outer, :3]))
         self.lo = self.ends.min(axis=1)
         self.hi = self.ends.max(axis=1)
 
@@ -139,15 +149,69 @@ class _Trusses:
         return penalty
 
 
-def _fit_blade(xyz, half, depth, overhang, height, trusses):
+class _Canopy:
+    """Soft clearance against unfolded mid-surfaces in this planting module."""
+
+    def __init__(self):
+        self.panels = []
+        # A coarse sheet follows the folds without scoring teeth or veins.
+        grid = np.arange(11 * 5).reshape(11, 5)
+        a, b, c, d = grid[:-1, :-1], grid[:-1, 1:], grid[1:, :-1], grid[1:, 1:]
+        self.faces = np.stack((a, b, d, a, d, c), axis=-1).reshape(-1, 3)
+        edges = np.stack((self.faces, np.roll(self.faces, 1, axis=1)), axis=2).reshape(-1, 2)
+        self.edges = np.unique(np.sort(edges, axis=1), axis=0).T
+
+    def crosses(self, shape, best):
+        from embreex.mesh_construction import TriangleMesh
+        from embreex.rtcore_scene import EmbreeScene
+
+        grid = np.arange(np.prod(shape)).reshape(shape)
+        rows = np.rint(np.linspace(0, shape[0] - 1, 11)).astype(int)
+        self.sample = grid[np.ix_(rows, [0, 1, 3, 5, 6])].ravel()
+        if not self.panels:
+            return False
+        sheets = np.stack(self.panels)
+        lo, hi = sheets.min(axis=1), sheets.max(axis=1)
+        if not np.any(np.all((lo < best.max(axis=0)) & (hi > best.min(axis=0)), axis=1)):
+            return False
+        xyz = sheets.reshape(-1, 3)
+        faces = self.faces + np.arange(len(sheets))[:, None, None] * sheets.shape[1]
+        self.scene = EmbreeScene()
+        TriangleMesh(self.scene, np.ascontiguousarray(xyz, dtype="f4"), faces.reshape(-1, 3).astype("i4"))
+        return self.cost(best[None])[0] > 0.
+
+    def add(self, best):
+        self.panels.append(best[self.sample])
+
+    def cost(self, poses, overhang=0.):
+        a, b = self.edges
+        grid = poses[:, self.sample]
+        start = np.ascontiguousarray(grid[:, a].reshape(-1, 3), dtype="f4")
+        delta = np.ascontiguousarray(grid[:, b].reshape(-1, 3) - start, dtype="f4")
+        hits = self.scene.run(start, delta, dists=np.ones(len(start), "f4"), query="INTERSECT")
+        # Count distinct neighbours and crossed edges. Repeated rays
+        # through the same folded tip count less.
+        panels = np.sort(hits.reshape(len(poses), -1) // len(self.faces), axis=1)
+        contacts = np.count_nonzero(np.diff(panels, axis=1, prepend=-1), axis=1)
+        # A raised fruit truss leaves little room to escape sideways.
+        # Prefer clearing more neighbours when the shoot can hang freely.
+        reach = min(1., overhang / _HANGING_CLEARANCE)
+        return .14 * reach * contacts + (.047 + .008 * reach) * (panels >= 0).sum(axis=1)
+
+
+def _fit_blade(xyz, half, depth, overhang, height, trusses, canopy, sheltered):
     """Keep a whole blade curved at the slot, upright and supply pipe."""
     anchor = xyz[0, xyz.shape[1] // 2].copy()
     span = xyz - anchor
     lo = np.array([-half - 0.044, -overhang + 0.001, -0.086])
     hi = np.array([half + 0.044, depth + 0.026, height - 0.001])
-    # Rotate the hanging blade above the lip. A linear lift by sample index
-    # would fold the very closely spaced rows at the rounded tip backwards.
-    if xyz[..., 2].min() < 0.022 and xyz[..., 1].min() < 0.082:
+    if sheltered:
+        # The basal fan stays behind the feed line. A small positive
+        # stand-off above the rim also clears the top of that pipe.
+        lo[1:] = .083, .006
+    elif xyz[..., 2].min() < 0.022 and xyz[..., 1].min() < 0.082:
+        # Rotate the hanging blade above the lip. Lifting it by sample
+        # index would fold the closely spaced rows at the tip backwards.
         across = _unit(np.cross(Z, span[-1, xyz.shape[1] // 2]))
         forward = np.cross(across, Z)
         a = np.linspace(0, 1.32, 17)[:, None, None]
@@ -161,30 +225,58 @@ def _fit_blade(xyz, half, depth, overhang, height, trusses):
     # A shoot on the seam can open sideways behind a post. Try the cheapest
     # turn first. Only test additional pitch angles on intersecting blades.
     paths, cost, scales = _turns(span, anchor, half, lo, hi, np.zeros(1))
+    if sheltered:
+        tip = -(xyz.shape[1] // 2 + 1)
+        # A broad leaflet can fit more easily by pivoting all the way
+        # back into the tray. Keep the outward blade over the front corner.
+        aim = span[-1, xyz.shape[1] // 2]
+        if aim[0] * anchor[0] > 0 and aim[1] < 0:
+            cost += 7 * np.maximum(0., paths[:, tip, 1] - anchor[1])
+            cost += 7 * np.maximum(0., np.sign(anchor[0]) * (anchor[0] - paths[:, tip, 0]))
     pick = cost.argmin()
     best = paths[pick]
-    if (trusses and (best.min(axis=0) < trusses.upper).all() and
-            (best.max(axis=0) > trusses.lower).all() and trusses.cost(best[None], xyz.shape[:2])[0]):
+    crowded = canopy and canopy.crosses(xyz.shape[:2], best)
+    fruit = (trusses and (best.min(axis=0) < trusses.upper).all() and
+             (best.max(axis=0) > trusses.lower).all() and trusses.cost(best[None], xyz.shape[:2])[0])
+    if fruit or crowded:
         elevations = np.array([0, -.12, .12, -.25, .25, -.40, .40, -.65, .65, -.93, .93])
         low = best[:, 2].min()
         paths, cost, scales = _turns(span, anchor, half, lo, hi, elevations)
+        if sheltered:
+            # A slight overlap is preferable to exposing a whole tray end.
+            cost += .9 * np.linalg.norm(paths[:, tip] - best[tip], axis=1) / .1
         if low < 0:
             # Keep a hanging trifoliate over the lip whenever a clear pose
             # exists there, instead of lifting all lower blades into a row.
             cost += 0.52 * np.clip((paths[:, :, 2].min(axis=1) - low) / 0.045, 0, 1)
-        total = cost + trusses.cost(paths, xyz.shape[:2])
-        pick = total.argmin()
+        if crowded:
+            cost += canopy.cost(paths, overhang) * (.22 if sheltered else 1.)
+            if 0 < low and anchor[2] < .072 and anchor[1] >= .10:
+                cost += .25 * np.abs(paths[:, :, 2].mean(axis=1) - best[:, 2].mean()) / .05
+        if fruit:
+            cost += trusses.cost(paths, xyz.shape[:2])
+        elif trusses:
+            # Avoid testing the entire lattice when the preferred pose is clear.
+            rank = np.argsort(cost, kind="stable")
+            # Include the original clear pose even if it overlaps several leaves.
+            preferred = np.unique(np.append(rank[:6], pick))
+            checked = cost[preferred] + trusses.cost(paths[preferred], xyz.shape[:2])
+            cost.fill(np.inf)
+            cost[preferred] = checked
+        pick = cost.argmin()
         best = paths[pick]
         # Hanging stalks leave room for a second swing over the lip.
         # On the shelf that space is reserved for the fruit itself.
-        if overhang >= _HANGING_CLEARANCE and trusses.crosses(best, xyz.shape[:2]):
-            for alt in np.argsort(total, kind="stable")[1:40]:
-                if total[alt] > total[pick] + 3.2:
+        if trusses and overhang >= _HANGING_CLEARANCE and trusses.crosses(best, xyz.shape[:2]):
+            for alt in np.argsort(cost, kind="stable")[1:40]:
+                if cost[alt] > cost[pick] + 3.2:
                     break
                 if not trusses.crosses(paths[alt], xyz.shape[:2]):
                     pick = alt
                     best = paths[pick]
                     break
+    if canopy:
+        canopy.add(best)
     return best.reshape(xyz.shape), scales[pick]
 
 
@@ -215,7 +307,7 @@ def _turns(span, anchor, half, lo, hi, elevations):
             limit[:, 0] = np.minimum(limit[:, 0], (half - gap + anchor[0]) / np.maximum(1e-9, -x.min(axis=1)))
         else:
             limit[:, 1] = np.minimum(limit[:, 1], (anchor[1] - front) / np.maximum(1e-9, -paths[:, :, 1].min(axis=1)))
-    if anchor[2] > 0.023 and paths[:, :, 2].min() + anchor[2] < 0.022:
+    if lo[2] < 0 and anchor[2] > 0.023 and paths[:, :, 2].min() + anchor[2] < 0.022:
         # The turn around a post may bring a hanging tip back over the pipe.
         y = paths[:, :, 1] * limit[:, 1:2] + anchor[1]
         floor_z = 0.022 + 3.35 * np.minimum(0, y + 0.006)
@@ -374,6 +466,7 @@ class _Crop:
         self.berries = []
         self.buds = []
         self.trusses = None
+        self.canopy = None
         self.leaf_count = 0
         self.leaf_area = 0.0
 
@@ -414,9 +507,10 @@ class _Crop:
                 if close:
                     _stem_cap(mesh, joint, points[-1], end)
 
-    def blade(self, joint, xyz, weight, tile, u, v, thickness):
+    def blade(self, joint, xyz, weight, tile, u, v, thickness, *, sheltered=False):
         """Decimate the same folded blade and preserve the sampled terminal tip."""
-        xyz, scale = _fit_blade(xyz, self.half, self.depth, self.leaf_room, self.height, self.trusses)
+        xyz, scale = _fit_blade(xyz, self.half, self.depth, self.leaf_room, self.height,
+                                self.trusses, self.canopy, sheltered)
         self.leaf_count += 1
         size = xyz.shape[:2]
         axis = None
@@ -432,6 +526,16 @@ class _Crop:
             lod = mesh.lod
             use = _samples(size, lod, self.detailed_edges, rounded)
             points = xyz[use]
+            if lod == 3 and size[1] == 7:
+                # Compression beside a post can make the edges approach a
+                # rolled tip from opposite sides. Keep the shoulder sampled
+                # at LOD2's last interior section in that case.
+                left, right = np.cross(points[-1] - points[-2], points[-1, 1] - points[-1, 0])
+                if left @ right < 0:
+                    rows = use[0].copy()
+                    rows[-2] = _samples(size, 2)[0][-2]
+                    use = rows, use[1]
+                    points = xyz[use]
             w, x, y = weight[use], u[use], v[use]
             normal = axis[use[0].ravel()] if axis is not None and lod < 2 else None
             surface = mesh.blade(joint, points, w, tile, x, y, thickness if lod < 2 else 0, section_axis=normal)
@@ -693,7 +797,7 @@ def _bloom(crop, root, rng, branch):
         _floret(crop, root, joint, fork, 0.52, point, direction, size, branch.integers(2**31), bud, not bud)
 
 
-def _crown(crop, root, seed):
+def _crown(crop, root, seed, leaf_pose):
     """Register all trusses first so a neighbouring plant can grow around them."""
     rng = np.random.default_rng(seed)
     branch = np.random.default_rng((*seed, 631))
@@ -707,7 +811,9 @@ def _crown(crop, root, seed):
                np.random.default_rng((*seed, 907)))
     if rng.random() < 0.32:
         _bloom(crop, root, rng, branch)
-    return root, rng, vigor, heading, springs
+    # Separate the paired posture streams selected for the six tray variants.
+    posture = np.random.default_rng((*seed, 1241 + 9 * leaf_pose))
+    return root, rng, vigor, heading, springs, posture
 
 
 def _shoots(growth, vigor):
@@ -717,9 +823,10 @@ def _shoots(growth, vigor):
     return max(3, round(count * vigor))
 
 
-def _strawberry(crop, full, root, rng, vigor, heading, springs):
+def _strawberry(crop, full, root, rng, vigor, heading, springs, posture, *, flush_only):
     established = _shoots(0.5, vigor)
-    for k in range(_shoots(full, vigor)):
+    count = _shoots(full, vigor)
+    for k in (range(established, count) if flush_only else range(min(count, established))):
         # Retain every established leaf in the full crown. Additional
         # trifoliates share the same springs as the original rosette.
         extra = k - established
@@ -764,15 +871,29 @@ def _strawberry(crop, full, root, rng, vigor, heading, springs):
             # A sparse rosette still has a low, spreading outer whorl.
             reach += young * ((root[1] - 0.021) - reach)
             height += young * ((0.061 + 0.007 * sin(4 * heading)) - height)
-        # On young crowns, shorten the two lateral petioles. The low fan
-        # opens over the substrate while the other stays above the heart.
-        juvenile = max(0., 1 - 2 * density) if k in (1, 2) else 0.
-        if juvenile:
-            turn = -1.25 if k == 1 else 0.28
-            angle += juvenile * (turn - 0.3 * heading)
+        # Two older trifoliates spread over the substrate on opposite sides
+        # of the crown. The outer one stays low beside the end of the tray.
+        basal = k == 1 or (k == 2 and density > 0)
+        sheltered = k == 1 and crop.half >= .19 and crop.leaf_room >= _HANGING_CLEARANCE
+        if basal:
+            direction = 1 if root[0] > 0 or (root[0] == 0 and heading > 0) else -1
+            bend = sin(4 * angle + 2 * heading)
+            if sheltered:
+                angle = direction * (1.72 + .14 * bend)
+                reach = .084 + .013 * bend
+                height = .031 + .004 * bend
+            else:
+                angle = direction * ((2.02 if k == 1 else -2.08) + .27 * bend)
+                reach = (.068 if k == 1 else .042) + .013 * bend
+                height = (.037 if k == 1 else .083 + .05 * max(0., 1 - 2 * density)) + .004 * bend
             outward = _ray(angle)
-            reach *= 1 - 0.7 * juvenile
-            height += juvenile * ((0.064 if k == 1 else 0.11) - 0.7 * height)
+        elif k == 2:
+            angle += .28 - .3 * heading
+            outward = _ray(angle)
+            reach *= .3
+            height = .11 + .3 * height
+        if k in (4, 6) and not droop:
+            height += .88 * max(0., .217 + .015 * sin(angle * 4) - height)
         # As the crown spreads, stagger the two sets of outer leaves.
         # One reaches out above the truss, the other fans down beside it.
         trailing = forward and k == 8
@@ -800,6 +921,19 @@ def _strawberry(crop, full, root, rng, vigor, heading, springs):
             spread *= np.clip((crop.leaf_room - 0.040) / 0.012, 0., 1.)
             swing = sin(3.2 * angle + 1.1 * k + 0.88)
             fork += spread * (0.047 * swing * X - 0.019 * Y - (0.045 + 0.010 * swing) * Z)
+        if droop or trailing:
+            # Vary the developing petiole and its roll as a unit. Keep the
+            # rosette's sector independent of the truss RNG and of growth.
+            drift, height_shift, roll, hang = posture.uniform(-1, 1, 4) * (0.5 + min(density, 0.5))
+            # A raised fruit truss needs the same clearance at the tip as
+            # at the fork. Fade the entire swing on narrow shelves.
+            weight = np.clip((crop.leaf_room - .025) / .027, 0, 1.)
+            skew = .45 * roll * weight
+            room = crop.half - (.102 if fork[1] < .145 else .066)
+            fork[0] = np.clip(fork[0], -room, room)
+            fork[0] += weight * (.060 * drift - .18 * fork[0])
+            fork[1] += .012 * weight * sin(2 * roll + angle)
+            fork[2] += weight * .024 * height_shift
         if crop.trusses:
             # The three petiolules leave this node together. A node close
             # to a bud cannot be freed by rotating blades about their tips.
@@ -808,8 +942,12 @@ def _strawberry(crop, full, root, rng, vigor, heading, springs):
                 distance = np.linalg.norm(delta)
                 if distance < radius + 0.015:
                     fork += _unit(delta) * (radius + 0.015 - distance)
-            fork[2] = np.clip(fork[2], 0.049 - 0.018 * spread, 0.236)
-        clearance = 0.102 if fork[1] < 0.145 else 0.066
+            fork[2] = np.clip(fork[2], .029 if basal else 0.049 - 0.018 * spread, 0.236)
+        if basal and crop.half < .19:
+            # A single-plant tray leaves little lateral space for bending.
+            # Keep the rolled shoulder high enough to unfold over the rim.
+            fork[2] = max(fork[2], .041)
+        clearance = 0.032 if basal else (0.102 if fork[1] < 0.145 else 0.066)
         fork[0] = np.clip(fork[0], -crop.half + clearance, crop.half - clearance)
         fork[1] = np.clip(fork[1], 0.012 + 1.1 * recess - 0.011 * spread, crop.depth - 0.062)
         # Front leaves sharing a narrow opening need more lateral space.
@@ -831,10 +969,30 @@ def _strawberry(crop, full, root, rng, vigor, heading, springs):
                 rise += (1 - 2 * density) * (-0.004 + 0.012 * sin(3 * angle + 2 * lateral) - rise)
             if not droop:
                 rise += 0.029 + (0.013 if not lateral else -0.007) + 0.010 * flush
-            if juvenile:
-                # Open the folded leaflet into a broader, shallower fan.
-                rise += juvenile * ((-0.01 if k == 1 else 0.015) - 0.5 * rise)
-                side *= 1 + 0.5 * juvenile
+            if basal:
+                # A short leaflet sweeps back across the front of the crown.
+                # This covers the exposed roots between adjacent tray ends.
+                if k == 1 and lateral * direction == -1:
+                    ray = _unit((root[0] - fork[0]) * X - (.069 + .012 * bend) * Y)
+                elif k == 1 and not lateral:
+                    if sheltered:
+                        edge = direction * (crop.half + .035)
+                        ray = _unit((edge - fork[0]) * X + (.051 - fork[1]) * Y)
+                    else:
+                        ray = _ray(angle - direction * .76)
+                elif sheltered:
+                    ray = _ray(direction * (2.56 + .20 * bend))
+                elif k == 2 and lateral * direction == 1:
+                    ray = _ray(-direction * (.54 + .22 * bend))
+                tilt = sin(2.3 * lateral + 3.1 * angle + 4 * heading)
+                rise = .008 * tilt if k == 1 else -.009 + .023 * tilt
+                if sheltered and not lateral:
+                    rise -= .052
+                    side *= 1.16
+                side *= 1.15 + 0.52 * max(0., 1 - 2 * density)
+            elif k == 2:
+                rise = .015 + .5 * rise
+                side *= 1.5
             if trailing and ray[1] < -0.25:
                 rise += age * (-0.115 - 0.030 * lateral - rise)
             if droop and lateral and rise < -0.045:
@@ -863,6 +1021,10 @@ def _strawberry(crop, full, root, rng, vigor, heading, springs):
                 rise += spread * 0.78 * (-0.133 + 0.029 * shift - rise)
                 side *= 1 + 0.04 * spread
             if droop or trailing:
+                ray = cos(skew) * ray + sin(skew) * np.cross(Z, ray)
+                if rise < -.04:
+                    rise *= 1 + .19 * hang * weight
+                    side *= 1. + .1 * drift * weight
                 rise += recess
             # Limit the whole chord, including vertical drop. Otherwise
             # gravity can nearly double the apparent leaflet length.
@@ -874,7 +1036,10 @@ def _strawberry(crop, full, root, rng, vigor, heading, springs):
                       0.00115, 0.35, 0.4, short=True, close=full < 0.5)
             xyz, row, _, _, shape = strawberry_blade(start, end, rng, droop)
             xyz, row, u, v = _folds(xyz, row, shape, lateral, droop, tile)
-            crop.blade(j, xyz, 0.4 + 0.6 * row, tile, u, v, 0.00016)
+            if sheltered:
+                # Low outer blades open flatter than the upright heart.
+                xyz[..., 2] = start[2] + (.42 if not lateral else .64) * (xyz[..., 2] - start[2])
+            crop.blade(j, xyz, 0.4 + 0.6 * row, tile, u, v, 0.00016, sheltered=sheltered)
 
 
 def _plug(crop, root, spacing, depth, nursery):
@@ -986,8 +1151,8 @@ def _tomato(crop, root, density, seed):
 
 
 def crop_patch(crop="strawberry", density=0.5, seed=0, length=0.5, depth=0.35, spacing=None, overhang=0.055,
-               *, detailed_edges=True):
-    """Return four (v14, uint32) mesh levels and a JSON-ready placement table."""
+               *, detailed_edges=True, leaf_pose=0):
+    """Build four mesh levels. leaf_pose varies only strawberry foliage, never plant identity."""
     if crop not in SPACING:
         raise ValueError(f"Unknown crop {crop}")
     spacing = SPACING[crop] if spacing is None else spacing
@@ -995,6 +1160,8 @@ def crop_patch(crop="strawberry", density=0.5, seed=0, length=0.5, depth=0.35, s
         raise ValueError("Invalid crop module dimensions or density")
     if not (0.05 <= spacing <= length and isinstance(seed, int) and seed >= 0):
         raise ValueError("Invalid planting distance or seed")
+    if not isinstance(leaf_pose, int) or leaf_pose < 0:
+        raise ValueError("Invalid leaf pose")
     batch = _Crop(length, depth, overhang, 0.287 if crop == "strawberry" else 0.22,
                   detailed_edges and crop == "strawberry")
     # Two crowns and three crowns alternate at 20 cm pitch in the 50 cm kit.
@@ -1012,7 +1179,7 @@ def crop_patch(crop="strawberry", density=0.5, seed=0, length=0.5, depth=0.35, s
         root = np.array([x, y, SOIL])
         batch.plants.append(root.tolist())
         if crop == "strawberry":
-            crowns.append(_crown(batch, root, key))
+            crowns.append(_crown(batch, root, key, leaf_pose))
             continue
         # Nursery plants occupy only the central cell of a 3 x 3 plug
         # unit. Empty cells do not create placeholder physics joints.
@@ -1025,10 +1192,15 @@ def crop_patch(crop="strawberry", density=0.5, seed=0, length=0.5, depth=0.35, s
         grow = _lettuce if crop == "lettuce" else _tomato
         grow(batch, root, density, key)
     if crowns and batch.meshes[0].vertices:
-        batch.trusses = _Trusses(batch.meshes[0], batch.flowers + batch.decorative_flowers,
+        batch.trusses = _Trusses(batch.meshes, batch.flowers + batch.decorative_flowers,
                                batch.buds, batch.berries)
-    for crown in crowns:
-        _strawberry(batch, density, *crown)
+    if crowns:
+        batch.canopy = _Canopy()
+        # Resolve the established canopy before the new flush on any plant.
+        # Fullness then preserves all established poses, even across crowns.
+        for newer in (False, True):
+            for crown in crowns:
+                _strawberry(batch, density, *crown, flush_only=newer)
     levels, stats = batch.finish()
     stats.update(crop=crop, density=density, seed=seed, spacing_m=spacing)
     return levels, stats

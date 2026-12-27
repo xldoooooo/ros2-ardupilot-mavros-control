@@ -20,7 +20,7 @@
 
 ## 画质和场地
 
-“巡检原画”保留六米段的 Service 画面。全场使用适配大场景的展示照明。“最高画质”启用 100% 内部渲染、全分辨率反射、硬件光追、精细植被和高档直接光采样。输出分辨率、顶灯和各层开度独立可调。需要全开对照时在全厂灯光控制中选择全厂和全开，或者使用 `Explore.cmd -SiteMaximum -SiteFullLights` 后进入全厂。此档用于检查画面，帧时间取决于视角和硬件。
+“巡检原画”保留六米段的 Service 画面。全场使用适配大场景的展示照明。“最高画质”启用 100% 内部渲染和精细植被，在硬件光追模式还使用全分辨率反射和高档直接光采样。渲染模式、输出分辨率、顶灯和各层开度独立可调。需要全开对照时在全厂灯光控制中选择全厂和全开，或者使用 `Explore.cmd -SiteMaximum -SiteFullLights` 后进入全厂。长廊内的[植被细节与光栅诊断](raster.md)可分别查看远景细节和遮挡的影响。
 
 - [site_art.py](site_art.py) 生成共用场地部件和地坪，[site_floor_fuyang.py](site_floor_fuyang.py) 提供富阳轨道与支脚细节。[site_marks.py](site_marks.py) 生成正式码字典。按[部件说明](site_art.md)在同一数据根建立 `site`。场景按布局实例化，近处保留管灯和叶片厚度。光线追踪和光栅化共用每簇的细节级别。
 - 布局放在 `data/layouts`。已校验的原生器官表与记录放在 `data/fields`，装配放在 `data/rigs`。装包还要有 `data/fuyang/sample`、纹理以及两个附加机型。所有权和标定来自原生导出，缺失配套回放的布局只显示静态机体。
@@ -90,7 +90,9 @@ $layout = "$runs\dist\$name\Windows\data\layouts\three-clean.json"
 
 Windows 独立包的 `-ExploreTiming` 另支持三项单独试验。`-ExploreSortTraceTiles` 对缓存射线的工作块排序，`-ExploreTraceGroup16` 将直接光射线压缩的线程组边长设成 16，`-ExploreAsyncLumen` 请求异步调度 Lumen。用 `-ExploreViewTrace` 读取 `sort_probe_tiles`、`trace_group`、`async_lumen` 等实际开关。开关读数不能证明 GPU 实际重叠执行。原版默认不启用这些试验。
 
-富阳全场展示灯具的额定值由 `FarmProfile.cpp` 单独指定，顶灯贡献、灯罩可见亮度、叶片透射和反射增益分开调整。观察镜头单独使用富阳展示色调曲线。保留原 65 路调光范围、曝光和架灯直射强度。恢复上版富阳全场展示参数可在正常入口追加 `-TopCd=575 -Opal=.27 -LeafPaleScatter=.88 -LeafScatter=3.5 -ProbeLimit=.42 -DiffuseBoost=1.23 -SiteToe=.59 -SiteSlope=.81`。默认的建德全场、六米样板和原生科研照明互相独立。
+全场顶灯额定值由 `FarmProfile.cpp` 指定，富阳 `-TopCd=515`、建德 `-TopCd=575`。保留原 65 路调光范围、曝光和架灯直射强度。全场硬件光追将漫反射增益设为 1.16。`M_Plant` 在 Lumen 表面缓存和向顶棚回光的光线命中阶段，按亮度保留部分叶色，减少高茂盛度下的绿色反光。直接可见的叶色和六米样板保持原配色。
+
+核对 R76 的全场硬件光追照明参数时，富阳追加 `-TopCd=130 -DiffuseBoost=1.52 -LeafReturnChroma=1`，建德追加 `-DiffuseBoost=1.23 -LeafReturnChroma=1`。模型对照仍须使用对应版本的场地库。`-LeafReturnChroma` 取值 0 至 1，默认 .12。重新生成材质和场地时同步更新 `M_Plant`、`M_Farm`、`site/scene.json`、`site/geometry.bin` 及场地清单。旧库没有备用叶姿时仍可加载。
 
 ## 从主视口导出连续画面
 

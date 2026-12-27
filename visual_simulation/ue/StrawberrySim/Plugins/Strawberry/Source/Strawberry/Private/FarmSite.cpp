@@ -52,6 +52,68 @@ bool SameInput(const FJsonObject& A, const FJsonObject& B)
     return true;
 }
 
+// A legacy kit has neither a pose declaration nor any alternate parts. Check
+// the whole new kit, even if the current vigor happens to use only one tier.
+static bool CheckLeafPoses(const FJsonObject& Library, const TMap<FString, FObject>& Parts,
+                           int32 Alternates, int64 Bytes, FString& Error)
+{
+    if (!Alternates && !Library.HasField(TEXT("strawberry_leaf_poses"))) return true;
+    Error = TEXT("草莓叶姿部件库版本不匹配或不完整");
+    const TArray<TSharedPtr<FJsonValue>>* Meshes;
+    double Poses;
+    if (!Library.TryGetNumberField(TEXT("strawberry_leaf_poses"), Poses) || Poses != 2 ||
+        Alternates != 18 || !Parts.Contains(TEXT("lamp-45")) ||
+        !Library.TryGetArrayField(TEXT("meshes"), Meshes)) return false;
+    // Only the appended poses must own their four meshes exclusively.
+    TMap<int32, int32> References;
+    for (const auto& Entry : Parts)
+    {
+        int32 Id;
+        const TArray<TSharedPtr<FJsonValue>>* Lods;
+        if (Entry.Value->TryGetNumberField(TEXT("mesh"), Id)) ++References.FindOrAdd(Id);
+        if (Entry.Value->TryGetArrayField(TEXT("lods"), Lods))
+            for (const auto& Lod : *Lods)
+                if (Lod && Lod->TryGetNumber(Id)) ++References.FindOrAdd(Id);
+    }
+    auto HasMesh = [&](int32 Id, bool Exclusive)
+    {
+        if (!Meshes->IsValidIndex(Id) || !(*Meshes)[Id] || (Exclusive && References.FindRef(Id) != 1)) return false;
+        const auto Mesh = (*Meshes)[Id]->AsObject();
+        int64 Offset;
+        int32 V, I;
+        return Mesh && Mesh->TryGetNumberField(TEXT("offset"), Offset) && Offset >= 0 && Offset % 4 == 0 &&
+            Mesh->TryGetNumberField(TEXT("vertices"), V) && V > 0 &&
+            Mesh->TryGetNumberField(TEXT("indices"), I) && I > 0 && I % 3 == 0 &&
+            (int64(V) * 14 + I) * 4 <= Bytes - Offset;
+    };
+    auto HasLevels = [&](const FObject& Part, bool Exclusive)
+    {
+        const TArray<TSharedPtr<FJsonValue>>* Lods;
+        int32 Id;
+        if (!Part || !Part->TryGetNumberField(TEXT("mesh"), Id) || !HasMesh(Id, Exclusive) ||
+            !Part->TryGetArrayField(TEXT("lods"), Lods) || Lods->Num() != 3) return false;
+        for (const auto& Lod : *Lods)
+            if (!Lod || !Lod->TryGetNumber(Id) || !HasMesh(Id, Exclusive)) return false;
+        return true;
+    };
+    for (int32 Tier = 0; Tier < 3; ++Tier)
+        for (int32 Seed = 0; Seed < 6; ++Seed)
+        {
+            const FString Name = FString::Printf(TEXT("crop-strawberry-%d-%d"), Tier, Seed);
+            const auto Original = Parts.FindRef(Name), Alternate = Parts.FindRef(Name + TEXT("-leaf"));
+            Error = TEXT("草莓叶姿缺少模型或绑定不匹配  ") + Name;
+            if (!HasLevels(Original, false) || !HasLevels(Alternate, true)) return false;
+            for (const TCHAR* Key : {TEXT("crop"), TEXT("seed"), TEXT("density"), TEXT("count"),
+                                     TEXT("plants"), TEXT("joints"), TEXT("flowers"),
+                                     TEXT("decorative_flowers"), TEXT("berries")})
+            {
+                const auto A = Original->Values.FindRef(Key), B = Alternate->Values.FindRef(Key);
+                if (!A || !B || !(*A == *B)) return false;
+            }
+        }
+    return true;
+}
+
 struct FSurface
 {
     UTexture2D* Atlas = nullptr;
@@ -274,12 +336,27 @@ bool FFarmSite::Build(AFarmMode& Owner, FString& Error)
     if (!Library || Library->GetStringField(TEXT("library")) != TEXT("site-art-v1") ||
         !FFileHelper::LoadFileToArray(Bytes, *(Folder / TEXT("geometry.bin")))) return false;
     TMap<FString, FObject> Parts;
+    int32 Alternates = 0;
     for (const auto& P : Library->GetArrayField(TEXT("parts")))
-        Parts.Add(P->AsObject()->GetStringField(TEXT("name")), P->AsObject());
+    {
+        const auto Part = P ? P->AsObject() : nullptr;
+        FString Name;
+        if (!Part || !Part->TryGetStringField(TEXT("name"), Name))
+        {
+            Error = TEXT("场景模块缺少名称");
+            return false;
+        }
+        if (Name.StartsWith(TEXT("crop-strawberry-")) && Name.EndsWith(TEXT("-leaf"))) ++Alternates;
+        Parts.Add(Name, Part);
+    }
+    if (!CheckLeafPoses(*Library, Parts, Alternates, Bytes.Num(), Error)) return false;
     TArray<FFarmSiteInstance> Plan;
     const bool FuyangKit = Parts.Contains(TEXT("fy-rail")) && Parts.Contains(TEXT("fy-rail-1")) &&
                             Parts.Contains(TEXT("fy-rail-2")) && Parts.Contains(TEXT("fy-anchor"));
     if (!MakeFarmSitePlan(Map, Plan, Error, Parts.Contains(TEXT("lamp-45")), FuyangKit)) return false;
+    if (Alternates)
+        for (auto& Item : Plan)
+            if (Item.bAlternateLeaves) Item.Name += TEXT("-leaf");
     FFarmBinding Binding;
     if (!Binding.Open(Map, Scene.Get(), Field, Error)) return false;
     Owner.Organs = Binding.Organs;
@@ -381,6 +458,12 @@ bool FFarmSite::Build(AFarmMode& Owner, FString& Error)
     Leaves->SetScalarParameterValue(TEXT("LeafScatter"), Scatter);
     Leaves->SetScalarParameterValue(TEXT("LeafSpecular"), Specular);
     Leaves->SetScalarParameterValue(TEXT("LeafCool"), Cool);
+    if (!FarmRaster())
+    {
+        float Chroma = .12f;
+        FParse::Value(FarmArguments(), TEXT("LeafReturnChroma="), Chroma);
+        Leaves->SetScalarParameterValue(TEXT("LeafReturnChroma"), FMath::Clamp(Chroma, 0.f, 1.f));
+    }
     Leaves->SetScalarParameterValue(TEXT("Centered"), 1);
     // The site shares one leaf MID. Leave it unchanged for mixed-crop layouts.
     if (Map.Farm == TEXT("fuyang") && Map.Species == TEXT("strawberry") &&
@@ -411,6 +494,8 @@ bool FFarmSite::Build(AFarmMode& Owner, FString& Error)
             UE_LOG(LogFarm, Warning, TEXT("Site ray tracing deformation unavailable, keeping rest-pose shadows"));
         }
     }
+    if (Raster && !FParse::Param(FarmArguments(), TEXT("FarmFullCasters")))
+        ShadowJoints = MoveTemp(Binding.Indices);
     TMap<FString, UStaticMesh*> Meshes;
     int64 FullTriangles = 0;
     for (auto& Entry : Groups)
@@ -424,7 +509,8 @@ bool FFarmSite::Build(AFarmMode& Owner, FString& Error)
         if (Family)
         {
             Family->Levels.SetNum(4);
-            if (TraceMotion) Family->JointLimits.SetNumZeroed(Group.Part->GetIntegerField(TEXT("count")));
+            Family->JointCount = Group.Part->GetIntegerField(TEXT("count"));
+            if (TraceMotion) Family->JointLimits.SetNumZeroed(Family->JointCount);
         }
         for (int32 Level = 0; Level < (Crop ? 4 : 1); ++Level)
         {
@@ -742,6 +828,23 @@ void FFarmSite::Update(AFarmMode& Owner, const FVector& Eye, TConstArrayView<FVe
     {
         FFarmShadow& Shadows = Raster->Shadow;
         Shadows.BeginFrame();
+        // The shadow atlas only needs the current pose. Keep the exact signed
+        // address if any bound organ moves, however little, or on invalid input.
+        // Site addresses are one-based. Zero denotes a verified rest pose here.
+        auto ShadowBase = [&](float Base, int32 Count) -> float
+        {
+            const int32 Start = int32(FMath::Abs(Base)) - 1;
+            if (Start < 0 || Count <= 0 || Count > ShadowJoints.Num() - Start) return Base;
+            for (int32 J = Start; J < Start + Count; ++J)
+            {
+                const int32 Id = int32(ShadowJoints[J]);
+                if (Id == INDEX_NONE) continue;
+                if (!Owner.Motion.IsValidIndex(Id)) return Base;
+                const auto& V = Owner.Motion[Id];
+                if (V.X != 0 || V.Y != 0 || V.Z != 0 || V.W != 0) return Base;
+            }
+            return 0.f;
+        };
         // Level changes move instances between batches. Even a stationary
         // camera needs new depth on every update of the organ texture.
         for (const auto& Family : Crops)
@@ -750,7 +853,7 @@ void FFarmSite::Update(AFarmMode& Owner, const FVector& Eye, TConstArrayView<FVe
             {
                 const auto* Batch = Family.Levels[Patch.Batch].Component.Get();
                 if (Batch)
-                    Shadows.Add(Batch->GetStaticMesh(), Patch.Placement, Patch.Base, Patch.Circuit);
+                    Shadows.Add(Batch->GetStaticMesh(), Patch.Placement, ShadowBase(Patch.Base, Family.JointCount), Patch.Circuit);
             }
         }
         Raster->Aircraft(Owner.Body, Owner.Blades);
@@ -773,6 +876,7 @@ void FFarmSite::Close()
     if (StaticRoot.IsValid()) StaticRoot->Destroy();
     StaticRoot.Reset();
     Crops.Reset();
+    ShadowJoints.Reset();
     TraceMotion.Reset();
     CropEyes.Reset();
     CropStep = INDEX_NONE;

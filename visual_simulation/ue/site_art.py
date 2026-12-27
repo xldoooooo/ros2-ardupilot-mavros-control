@@ -127,20 +127,24 @@ def _floors():
             yield name, [(v, ids)], {"texture": "slab.jpg"}
 
 
-def _plants():
-    for species in ("strawberry", "lettuce", "tomato"):
+def _plants(*, leaf_pose=0):
+    species_list = ("strawberry",) if leaf_pose else ("strawberry", "lettuce", "tomato")
+    suffix = "-leaf" if leaf_pose else ""
+    for species in species_list:
         for tier, density in enumerate((0., .5, 1.)):
-            for seed in range(VARIANTS + SINGLES):
+            for seed in range(VARIANTS if leaf_pose else VARIANTS + SINGLES):
                 length = .50 if seed < VARIANTS else .25
-                levels, metadata = crop_patch(crop=species, density=density, seed=seed, length=length, depth=DEPTH / 2)
-                yield f"crop-{species}-{tier}-{seed}", levels, metadata
+                levels, metadata = crop_patch(crop=species, density=density, seed=seed, length=length,
+                                              depth=DEPTH / 2, leaf_pose=leaf_pose)
+                yield f"crop-{species}-{tier}-{seed}{suffix}", levels, metadata
 
 
 def library():
     """Collect the geometry once per prototype. No physical joint table is allocated here."""
     parts, meshes = [], []
-    for source in (rack_modules, room_modules, _floors, _plants, fuyang_hardware):
-        for name, levels, metadata in source():
+    # Append optional poses last so existing prototype indices stay stable.
+    for source in (rack_modules(), room_modules(), _floors(), _plants(), fuyang_hardware(), _plants(leaf_pose=1)):
+        for name, levels, metadata in source:
             first = len(meshes)
             count = len(metadata.get("joints", ()))
             for v, ids in levels:
@@ -155,7 +159,8 @@ def library():
             parts.append(part | metadata)
     manifest = dict(schema_version=1, library="site-art-v1", units="m", parts=parts, meshes=[],
                     bay_length_m=2., rack_depth_m=DEPTH, patch_length_m=.5, variants=VARIANTS,
-                    floor_size_m=list(FLOOR_SIZE), finishes=FINISHES, single_variants=SINGLES)
+                    floor_size_m=list(FLOOR_SIZE), finishes=FINISHES, single_variants=SINGLES,
+                    strawberry_leaf_poses=2)
     return manifest, meshes
 
 

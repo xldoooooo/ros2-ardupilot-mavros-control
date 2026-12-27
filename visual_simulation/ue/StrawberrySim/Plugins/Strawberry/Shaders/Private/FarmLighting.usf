@@ -544,17 +544,17 @@ float FarmRecess(FFarmReceiver R, float4 Lane, float3 RackReturn, float3 Ceiling
 }
 
 // Visibility underneath the end plate and the optional west fan assembly.
-// The housing extends 27.8 cm along X and is 40.5 cm wide (site_racks._fan).
+// The 40.5 cm tray and the round inlet have different silhouettes (site_racks._fan).
 // Project a wider penumbra as the receiver moves away from the assembly.
 float2 FarmEndShade(float3 P, float4 Lane)
 {
     int First = int(Lane.y);
+    int Last = First + int(Lane.z) - 2;
     // Both banks are ordered bottom-up. They need not have equal tier counts.
     int G = First;
     float Side = FarmLayout[FarmLanes + First*3].w;
     if ((P.y - Lane.x) * Side <= 0.)
     {
-        int Last = First + int(Lane.z) - 2;
         [loop] while (G < Last && FarmLayout[FarmLanes + G*3].w == Side) ++G;
     }
     float4 L = FarmLayout[FarmLanes + G*3];
@@ -565,12 +565,26 @@ float2 FarmEndShade(float3 P, float4 Lane)
     float X = Face.z - abs(Inset) - P.x;
     float Gap = max(X, P.x - (Face.w + abs(Inset)));
     float Deck = (1. - smoothstep(-5., 30., Gap)) * (1. - smoothstep(Half - 8., Half + 12., Y));
-    float Fall = max(X - 27.8, 0.);
+    float Fall = max(X - 27.4, 0.);
     float Fan = smoothstep(-8., 8., X) * (1. - smoothstep(0., 126., Fall)) *
                 (1. - smoothstep(12. + .08*Fall, 30. + .33*Fall, Y));
-    float Casing = Fan * (1. - smoothstep(27.8, 34., X)) * smoothstep(Face.y - 12., Face.y, P.z);
-    return float2(max(.87 * Deck, Inset > 0. ? .81 * Fan : 0.) * (1. - smoothstep(Face.y - 12., Face.y, P.z)),
-                  Inset > 0. ? Casing : 0.);
+    float Casing = 0.;
+    [branch] if (Inset > 0. && X > 0. && X < 28. && Y < 18.)
+    {
+        int Next = FarmLanes + min(G + 1, Last)*3;
+        bool Multiple = G < Last && FarmLayout[Next].w == L.w;
+        float Pitch = Multiple ? max(1., FarmLayout[Next + 1].y - Face.y) : 50.;
+        float ScaleZ = min(1., Pitch / 47.8);
+        float Z = P.z - Face.y - 18.4 * ScaleZ;
+        int Tier = clamp(G + int(round(Z / Pitch)), G, Last);
+        if (FarmLayout[FarmLanes + Tier*3].w == L.w)
+        {
+            float D = length(float2(Y, (Z - (Tier - G) * Pitch) / ScaleZ));
+            float Radius = 9.2 + 6.8 * smoothstep(6., 12., X) * (1. - smoothstep(19., 23., X));
+            Casing = (1. - smoothstep(Radius - 1., Radius + 2., D)) * smoothstep(0., 8., X);
+        }
+    }
+    return float2(max(.87 * Deck, Inset > 0. ? .81 * Fan : 0.) * (1. - smoothstep(Face.y - 12., Face.y, P.z)), Casing);
 }
 
 float3 FarmAir(float3 Front, float3 Back, float Distance)
@@ -680,7 +694,8 @@ void FarmLightingPS(float4 Pixel : SV_Position, out float4 Out : SV_Target0)
     Irradiance += (Overhead * 2.0 + Volume.rgb * .13) * (1. - Plenum);
     Irradiance += Indirect * (.48 * smoothstep(.8, 1., Facing) * (1. - Plenum));
     Irradiance += Overhead * (Floor * 4.2 - EndWall * 1.9);
-    Irradiance *= lerp(float3(1,1,1), float3(.97,1.06,.92), 1. - Plenum);
+    // The overhead term already contains the ceiling circuit's spectrum.
+    // Only the canopy return should add a green cast to the plenum.
     // The concrete sees more bare tube and white panel than the canopy does.
     Irradiance *= lerp(float3(1,1,1), float3(1.12,.99,1.13), EndWall);
     Irradiance *= lerp(float3(1,1,1), float3(1.22,.95,1.13), Floor);

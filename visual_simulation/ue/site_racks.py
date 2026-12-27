@@ -10,10 +10,10 @@ from random import Random
 import numpy as np
 
 from ..factory.rig import Part
-from .hard_surface import Mesh
+from .hard_surface import Mesh, _grid, _unit
 from .industrial import (
     _Assembly, _channel, _cleat, _curve, _dripper, _end_plate, _fold, _lamp_bank, _LED_Y,
-    _post_flanks, _pot, _slot_row, _splice, _sticker, _vent,
+    _post_flanks, _pot, _slot_row, _splice, _sticker,
 )
 
 DEPTH = .70
@@ -201,25 +201,78 @@ def _lamps(depth, lanes):
 
 
 def _fan():
-    """Turn the ventilator towards the header aisle and seat its duct on a cradle."""
+    """West-facing circulation blower. All axial profiles are (x, radius) in mm."""
     m = Mesh()
-    _vent(m, 0., 0., 0.)
-    front, ids = m.finish()
-    front[:, :3] = front[:, [2, 1, 0]] * [.80, .80, -.80] + [-.258, 0, .185]
-    front[:, 3:6] = front[:, [5, 4, 3]] * [1, 1, -1]
-    m = Mesh()
-    m.tube([(-.22, 0., .185), (-.041, 0., .185)], .153, "icefan", 32)
-    m.tube([(-.043, 0., .185), (-.035, 0., .185)], .145, "inlet", 32)
-    m.tube([(-.04, 0., .185), (-.012, 0., .185)], .063, "duct", 20)
-    for y in (-.170, .170):
-        m.box((-.153, y, .185), (.211, .019, .334), "icefan")
-        for z in (.053, .317):
-            m.tube([(-.263, y, z), (-.253, y, z)], .0052, "metal", 6)
-    m.box((-.139, 0., .001), (.238, .405, .022), "tray")
-    for y in (-.18, .18):
-        m.box((-.132, y, -.062), (.264, .023, .104), "duct")
-    rear, other = m.finish()
-    return np.vstack((front, rear)), np.r_[ids, other + len(front)]
+    axis = np.array([0., 0., .184])
+    sides = 56
+    angle = np.linspace(0, 2 * np.pi, sides + 1)
+    radial = np.column_stack((np.zeros_like(angle), np.cos(angle), np.sin(angle)))
+    along = np.array([1., 0., 0.])
+
+    def turn(profile, tile):
+        """Roll from the bore out to the shoulder, with arc-length UVs and smooth normals."""
+        path = np.asarray(profile, dtype=float) * .001
+        x, radius = path.T
+        tangent = _unit(np.diff(path, axis=0))
+        dx, dr = _unit(np.vstack((tangent[0], tangent[:-1] + tangent[1:], tangent[-1]))).T
+        rings = radial[:, None, :]
+        xyz = axis + along * x[:, None] + rings * radius[:, None]
+        normal = rings * dx[:, None] - along * dr[:, None]
+        length = np.r_[0., np.cumsum(np.linalg.norm(np.diff(path, axis=0), axis=1))]
+        uv = np.stack(np.meshgrid(angle / (2 * np.pi), length / length[-1], indexing="ij"), axis=2)
+        m.add(xyz, normal, uv, tile, _grid(len(angle), len(path)))
+
+    def span(section, low, high, tile):
+        """Sweep one XZ quadrilateral in Y, allowing each edge to follow a round bore."""
+        a = [(x, y, z) for (x, z), y in zip(section, np.broadcast_to(low, 4))]
+        b = [(x, y, z) for (x, z), y in zip(section, np.broadcast_to(high, 4))]
+        m.quad([a, b[::-1]] + [[a[i-1], b[i-1], b[i], a[i]] for i in range(4)], tile)
+
+    # The dark cavity is seen only through six pitched slats in the white intake.
+    turn([(-224, 56), (-265, 56), (-271, 58), (-274, 63), (-274, 84), (-272, 89),
+          (-267, 92), (-224, 92)], "board")
+    m.tube([(-.224, 0, .184), (-.221, 0, .184)], .056, "inlet", sides)
+    for z in axis[2] + np.arange(-5, 6, 2) * .009:
+        blade = [(-.264, z - .0055), (-.244, z + .004), (-.244, z + .0055), (-.264, z - .004)]
+        half = np.sqrt(.0564**2 - (np.asarray(blade)[:, 1] - axis[2])**2)
+        span(blade, -half, half, "offwhite")
+
+    # Pressed drum halves, including the narrow raised seam around the joint.
+    turn([(-224, 92), (-223, 107), (-217, 125), (-205, 140), (-191, 151),
+          (-175, 156), (-159, 157), (-156, 160), (-149, 160), (-146, 157),
+          (-126, 154), (-110, 147), (-98, 134), (-90, 113), (-88, 89)], "icefan")
+    m.tube([(-.088, 0, .184), (-.024, 0, .184)], .089, "duct", sides)
+    m.tube([(-.024, 0, .184), (-.013, 0, .184)], .063, "fan", 24)
+    for out in radial[[6, 22, 34, 50]]:
+        p = axis - .1525 * along
+        m.tube([p + .159 * out, p + .163 * out], .004, "metal", 6)
+
+    # Cable gland on top of the case and a short loop to the rear terminal box.
+    m.tube([(-.131, 0, .335), (-.131, 0, .349)], .012, "rubber", 12)
+    m.box((-.049, .018, .277), (.032, .044, .022), "wire")
+    cable = _curve((-.131, 0, .348), (-.131, 0, .369),
+                   (-.049, .018, .344), (-.049, .018, .287))
+    m.tube(cable, .0045, "rubber", 8, caps=False)
+
+    # A sheet-metal saddle seats on the tray and cradles the circular joint.
+    y = np.r_[-.165, np.linspace(-.124, .124, 17), .165]
+    top = np.r_[.018, .184 - np.sqrt(.16**2 - y[1:-1]**2), .018]
+    front, rear = -.160, -.145
+    for a, b, za, zb in zip(y, y[1:], top, top[1:]):
+        m.quad([[(front, a, .015), (front, a, za), (front, b, zb), (front, b, .015)],
+                [(rear, a, .015), (rear, b, .015), (rear, b, zb), (rear, a, za)],
+                [(front, a, za), (rear, a, za), (rear, b, zb), (front, b, zb)]], "tray")
+    m.quad([[(front, y[0], .015), (rear, y[0], .015), (rear, y[0], top[0]), (front, y[0], top[0])],
+            [(front, y[-1], .015), (front, y[-1], top[-1]), (rear, y[-1], top[-1]), (rear, y[-1], .015)]],
+           "tray")
+    m.box((-.1525, 0, .0135), (.082, .350, .003), "metal")
+    m.box((-.139, 0, .001), (.238, .405, .022), "tray")
+    for side in (-1, 1):
+        y = side * .18
+        span([(-.252, -.026), (0., -.114), (0., -.010), (-.252, -.010)], y - .0115, y + .0115, "duct")
+        for x in (-.179, -.126):
+            m.tube([(x, side * .155, .015), (x, side * .155, .020)], .006, "metal", 6)
+    return m.finish()
 
 
 def rack_modules():

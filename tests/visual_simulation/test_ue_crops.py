@@ -147,13 +147,21 @@ def test_crown_spacing_and_seeded_variation():
         np.testing.assert_array_equal(a[0], b[0])
         np.testing.assert_array_equal(a[1], b[1])
     assert crop_patch(seed=2)[1]["flowers"] != meta["flowers"]
+    alternate, other = crop_patch(seed=0, leaf_pose=1)
+    for key in ("plants", "joints", "berries", "flowers", "decorative_flowers", "leaf_count"):
+        assert other[key] == meta[key]
+    # Compare corresponding blade backs, excluding veins and edge triangles.
+    main, variant = (v[v[:, 13] == 13] for v in (levels[0][0], alternate[0][0]))
+    np.testing.assert_array_equal(main[:, 8:10], variant[:, 8:10])
+    shift = np.linalg.norm(main[:, :3] - variant[:, :3], axis=1)
+    assert np.quantile(shift[main[:, 1] < .05], .9) > .025
     for species in ("lettuce", "tomato"):
         _, plant = crop_patch(species)
         assert len(plant["plants"]) == 2 and plant["spacing_m"] == 0.25
 
 
 @pytest.mark.parametrize("params", [{"crop": "?"}, {"density": 1.01}, {"spacing": 0}, {"seed": -1},
-                                    {"overhang": -0.001}, {"depth": np.nan}])
+                                    {"overhang": -0.001}, {"depth": np.nan}, {"leaf_pose": -1}])
 def test_reject_invalid_crop_dimensions(params):
     with pytest.raises(ValueError):
         crop_patch(**params)
@@ -176,6 +184,63 @@ def test_blade_detail_preserves_placement_attachments_and_far_meshes():
             np.testing.assert_array_equal(fi, ci)
 
 
+def _blade_backs(level):
+    from embreex.mesh_construction import TriangleMesh
+    from embreex.rtcore_scene import EmbreeScene
+
+    v, idx = level
+    faces = idx.reshape(-1, 3)
+    backs = faces[v[faces[:, 0], 13] == 13]
+    scene = EmbreeScene()
+    TriangleMesh(scene, np.ascontiguousarray(v[:, :3]), backs.astype("i4"))
+    return scene
+
+
+def _check_low_cover(level, plants, sparse):
+    """Measure the lower whorl from the soil, including both ends of the tray."""
+    scene = _blade_backs(level)
+    xy = np.mgrid[-.23:.231:.01, .115:.335:.01].reshape(2, -1).T
+    soil = np.column_stack((xy, np.full(len(xy), -.005))).astype("f4")
+
+    def cover(points, direction):
+        # Stop at 100 mm so a dense high canopy cannot hide a bare base.
+        rays = np.broadcast_to(direction, points.shape).astype("f4").copy()
+        hit = scene.run(points, rays, dists=np.full(len(points), .105, "f4"), query="OCCLUDED")
+        return (hit >= 0).mean()
+
+    assert cover(soil, [0, 0, 1]) > (.15 if sparse else .42)
+    # Dense leaves at the lip alone must not mask a gap around the stems.
+    distance = np.linalg.norm(xy[:, None] - np.asarray(plants)[None, :, :2], axis=2)
+    near_roots = soil[distance.min(axis=1) < .065]
+    assert cover(near_roots, [0, 0, 1]) > (.25 if sparse else .65)
+    for side in (-1, 1):
+        end = soil[soil[:, 0] * side > .13]
+        assert cover(end, [2 * side, -.55, 1]) > .17
+
+
+@pytest.mark.parametrize("seed,leaf_pose,side,density", [
+    (0, 0, 1, .5), (0, 1, 1, .5), (2, 0, 1, .5),
+    (1, 0, -1, 1.), (1, 1, -1, 1.), (3, 1, 1, 1.),
+])
+def test_low_leaf_spans_the_open_corner_of_the_end_tray(seed, leaf_pose, side, density):
+    # The supply line used to lift this entire fan. Look back from the
+    # service end at the front corner, without neighbouring modules.
+    levels, _ = crop_patch(seed=seed, density=density, leaf_pose=leaf_pose)
+    # Long blades can turn back behind the fork or curl towards the
+    # centre of the module. Check the tip at both exposed end walls.
+    v = levels[0][0]
+    tips = v[(v[:, 13] == 13) & (v[:, 9] == 1), :3]
+    assert np.any((side * tips[:, 0] > .235) & (tips[:, 1] > .082) & (tips[:, 1] < .20)
+                  & (tips[:, 2] > 0) & (tips[:, 2] < .025))
+    scene = _blade_backs(levels[0])
+    xy = np.mgrid[.13:.234:.005, .115:.19:.005].reshape(2, -1).T
+    soil = np.column_stack((xy, np.full(len(xy), -.005))).astype("f4")
+    soil[:, 0] *= side
+    eye = np.array([side * .55, -.14, .195], "f4")
+    hit = scene.run(soil, eye - soil, dists=np.ones(len(soil), "f4"), query="OCCLUDED")
+    assert (hit >= 0).mean() > .30
+
+
 def test_full_trifoliates_retain_both_upright_and_outward_growth():
     # Evaluate a real one-metre pair. The 2+3 crown arrangement must stay
     # inside the original 287 mm envelope and leave room for the return pipe.
@@ -192,6 +257,7 @@ def test_full_trifoliates_retain_both_upright_and_outward_growth():
             assert meta["leaf_count"] % 3 == 0
             count += meta["leaf_count"]
             area += meta["leaf_area_m2"]
+            _check_low_cover(levels[0], meta["plants"], sparse=d == 0.)
             for v, idx in levels:
                 assert v[:, 2].max() <= .287 and v[:, 1].min() >= -.055
                 assert np.min((v[:, 1] - .082)**2 + (v[:, 2] + .022)**2) >= .022**2
@@ -224,12 +290,14 @@ def test_thin_rim_on_a_compressed_single_crown():
         _check_mesh(vertices, indices, meta)
 
 
-@pytest.mark.parametrize("overhang,seed,density", [(0.030, 5, 0.5), (0.047, 1, 1.0)])
-def test_fruit_and_flower_edges_miss_blades_on_narrow_shelves(overhang, seed, density):
+@pytest.mark.parametrize("overhang,seed,density,leaf_pose",
+                         [(0.030, 5, 0.5, 0), (0.030, 5, 0.5, 1), (0.047, 1, 1.0, 0),
+                          (0.047, 1, 1.0, 1), (0.055, 5, 0.5, 0)])
+def test_fruit_and_flower_edges_miss_blades(overhang, seed, density, leaf_pose):
     from embreex.mesh_construction import TriangleMesh
     from embreex.rtcore_scene import EmbreeScene
 
-    levels, stats = crop_patch(seed=seed, overhang=overhang, density=density)
+    levels, stats = crop_patch(seed=seed, overhang=overhang, density=density, leaf_pose=leaf_pose)
     assert stats["overhang_m"] <= overhang
     for vertices, indices in levels:
         faces = indices.reshape(-1, 3)

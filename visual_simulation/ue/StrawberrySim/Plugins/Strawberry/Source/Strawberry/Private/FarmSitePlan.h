@@ -11,6 +11,7 @@ struct FFarmSiteInstance
     FTransform Placement = FTransform::Identity; // local UE centimetres to world UE centimetres
     int32 Aisle = INDEX_NONE, Rack = INDEX_NONE, Level = INDEX_NONE;
     bool bNorth = false; // north rack's south face, local +Y points into the rack in ENU
+    bool bAlternateLeaves = false; // optional pose, shared root and organ identities
     int32 Bay = INDEX_NONE, Patch = INDEX_NONE; // zero-based from west, Patch within Bay
     // West-to-east ordinal within one face and level. Local X is reversed on
     // the south rack, so match individual roots by transformed position.

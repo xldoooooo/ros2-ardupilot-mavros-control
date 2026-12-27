@@ -161,9 +161,30 @@ def build(name):
                              Albedo=atlas, First=first, Joint=joint, Kind=kind, Coord=coord, Exhibit=exhibit,
                              Cool=scalar("LeafCool", 0, -1380),
                              LeafPalette=scalar("LeafPalette", 0, -1510))
-            put(pigment, "BASE_COLOR")
             if name == "Plant":
-                put(custom(-180, """float3 baseline = Albedo * float3(1.1,1.0,.72) * 1.22;
+                # Lumen adds reflected and transmitted diffuse light. Limit the
+                # green return towards the ceiling while retaining its luminance.
+                chroma = scalar("LeafReturnChroma", 1, -334)
+
+                def leaf_return(y, color):
+                    return custom(y, """#if LUMEN_CARD_CAPTURE || (RAYHITGROUPSHADER && !PATH_TRACING)
+                                  float tile = dot(floor(Coord * 8),float2(1,8));
+                                  if (tile >= 48 && tile <= 51 && (Kind.y == 3 || Kind.y == 13))
+                                  {
+                                      float amount = 1 - Chroma;
+                                      #if RAYHITGROUPSHADER
+                                      // At a hit this vector points back along the incoming ray.
+                                      // Keep horizontal reflections and the underside unchanged.
+                                      amount *= smoothstep(0.,.32,Parameters.CameraVector.z);
+                                      #endif
+                                      return lerp(C,dot(C, float3(.2126,.7152,.0722)).xxx,amount);
+                                  }
+                                  #endif
+                                  return C;""",
+                                  Kind=kind, Coord=coord, C=color, Chroma=chroma)
+
+                put(leaf_return(-1050, pigment), "BASE_COLOR")
+                through = custom(-180, """float3 baseline = Albedo * float3(1.1,1.0,.72) * 1.22;
                            float tile = dot(floor(Coord * 8),float2(1,8));
                            float gain = tile >= 48 && tile <= 51 ? Scatter : 1;
                            if (tile == 50 && (Kind.y == 3 || Kind.y == 13))
@@ -172,10 +193,12 @@ def build(name):
                            return saturate(lerp(baseline,thin,Exhibit) * Relief.b * (Kind.y == 13 ? 1.13 : 1));""",
                            Albedo=atlas, Relief=relief, Pigment=pigment, Exhibit=exhibit, Coord=coord,
                            Kind=kind, Scatter=scalar("LeafScatter", 1, -42),
-                           PaleFactor=scalar("LeafPaleScatter", 1, -188)), "SUBSURFACE_COLOR")
+                           PaleFactor=scalar("LeafPaleScatter", 1, -188))
+                put(leaf_return(0, through), "SUBSURFACE_COLOR")
                 put(custom(110, "return Spec * (Kind.y == 13 ? .78 : 1);", 1,
                            Kind=kind, Spec=scalar("LeafSpecular", .25, 110)), "SPECULAR")
             else:
+                put(pigment, "BASE_COLOR")
                 put(custom(-180, "return Albedo * float3(1,.6,.46) * Relief.b;",
                            Albedo=atlas, Relief=relief), "SUBSURFACE_COLOR")
                 put(custom(100, "return 1 - Relief.b * .65;", 1, Relief=relief), "OPACITY")

@@ -42,6 +42,24 @@ static double RepeatCost(const TArray<int32>& Below, int32 K, int32 Option, uint
     return Cost;
 }
 
+// Keep the original seed for the root, fruit and wind binding. Shuffle only
+// the leaf pose. Penalize nearby repeats, then keep tracking pairs at half
+// weight for another ten metres. Only [0, K) is written on this level.
+static bool AlternateLeaves(const TArray<int32>& Seeds, const TArray<uint8>& Poses, int32 K, uint32 Key)
+{
+    int32 Bias = int32(Mix(Key ^ 0x5bd1e995u) & 63u) - 32;
+    for (int32 D = 1; D <= 40 && D <= K; ++D)
+    {
+        const int32 J = K - D;
+        if (Seeds[J] != Seeds[K]) continue;
+        int32 Cost = D <= 20 ? 22 - D : 0;
+        if (J > 0 && Seeds[J-1] == Seeds[K-1] && Poses[J-1] == Poses[K-1])
+            Cost += D <= 20 ? 96 : 48;
+        Bias += Poses[J] ? Cost : -Cost;
+    }
+    return Bias < 0;
+}
+
 static FString Variant(const TCHAR* Base, int32 Index)
 {
     return Index == 0 ? FString(Base) : FString::Printf(TEXT("%s-%d"), Base, Index);
@@ -255,6 +273,8 @@ struct FBuilder
         auto First = [&](int32 K) { return Single ? K : 2 * K + int32(int64(K) * Triples / Clusters); };
         TArray<int32> Below;
         if (!StaticOnly) Below.Init(INDEX_NONE, Clusters);
+        TArray<uint8> Poses;
+        if (!StaticOnly && Extended && Berry && !Single) Poses.SetNumUninitialized(Clusters);
 
         // Do not key variation to array order, camera position, LOD or vigor.
         uint32 Seed = uint32(Map.Seed);
@@ -345,6 +365,11 @@ struct FBuilder
                     const FString Name = FString::Printf(TEXT("crop-%s-%d-%d"), *Crop, Tier, V);
                     const double Centre = B * R.BayLength + Margin + (K - From) * Pitch;
                     auto& Plant = Put(Name, Point(Centre, Inset), Lip + Lift, Yaw, PlantScale);
+                    if (!Poses.IsEmpty())
+                    {
+                        Plant.bAlternateLeaves = AlternateLeaves(Below, Poses, K, Key);
+                        Poses[K] = Plant.bAlternateLeaves;
+                    }
                     Plant.Patch = K - From;
                     Plant.FirstPlant = First(K);
                     Plant.PlantCount = Count;
