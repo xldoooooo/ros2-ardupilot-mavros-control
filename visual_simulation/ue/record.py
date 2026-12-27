@@ -8,9 +8,8 @@ import argparse
 import hashlib
 import json
 import math
-import sqlite3
 import warnings
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -21,10 +20,16 @@ from ..factory import checked_asset
 from ..factory.rig import Motion, Rig
 from ..geometry import boxes_at
 from ..inspection_media.handoff import jpeg_receipt, transient_jpeg
-from ..inspection_media.originals import check_record, verify_original, verify_volumes
+from ..inspection_media.originals import (
+    add_source_options,
+    check_record,
+    source_proof,
+    verify_original,
+)
 from ..layout import layout_digests
-from ..recording import FLIGHT_FIELDS, iter_streams, sha256, write_json
+from ..recording import FLIGHT_FIELDS, sha256, write_json
 from ..replay import exposure_time_matches, recorded_metrics, recording_inputs
+from ..review_inputs import indexed, review_streams, shared_record
 from .bridge import (
     MAX_HEADER,
     MAX_ORGANS,
@@ -222,26 +227,37 @@ class Replay:
             raise ValueError("分卷曝光索引有未匹配项或总数不符")
 
 
-def _sort_exposures(db, record):
-    """Sort only offsets, keeping the full asynchronously written image log on disk once."""
-    db.execute("CREATE TABLE exposures(frame INTEGER, ns INTEGER, camera TEXT, seq INTEGER, offset INTEGER,"
-               " PRIMARY KEY(frame,ns,camera), UNIQUE(camera,seq)) WITHOUT ROWID")
-    with (record / "exposures.jsonl").open("rb") as lines:
-        offset = 0
-        with db:
-            for line in lines:
-                row = json.loads(line)
-                if not line.endswith(b"\n") or not all(type(row[k]) is int for k in ("frame", "exposure_ns", "seq")):
-                    raise ValueError("曝光日志截断或帧号、时间类型错误")
-                try:
-                    db.execute("INSERT INTO exposures VALUES (?,?,?,?,?)",
-                               (row["frame"], row["exposure_ns"], row["camera_id"], row["seq"], offset))
-                except sqlite3.IntegrityError as exc:
-                    raise ValueError(f"曝光重复 {row['camera_id']} {row['seq']}") from exc
-                offset += len(line)
-        with closing(db.execute("SELECT offset FROM exposures ORDER BY frame,ns,camera")) as offsets:
-            for offset, in offsets:
-                lines.seek(offset)
+def _sort_exposures(record):
+    """Use the shared rows when present. A standalone export keeps only offsets in RAM."""
+    path = record / "exposures.jsonl"
+    cached = indexed(path)
+    order, identities = {}, set()
+    with path.open("rb") as lines:
+        if cached is None:
+            def read():
+                offset = 0
+                for line in lines:
+                    if not line.endswith(b"\n"):
+                        raise ValueError("曝光日志截断")
+                    yield offset, json.loads(line)
+                    offset += len(line)
+            source = read()
+        else:
+            source = enumerate(row for _, row in cached)
+        for offset, row in source:
+            if not all(type(row[k]) is int for k in ("frame", "exposure_ns", "seq")):
+                raise ValueError("曝光帧号或时间类型错误")
+            camera, seq = row["camera_id"], row["seq"]
+            key = row["frame"], row["exposure_ns"], camera
+            if key in order or (camera, seq) in identities:
+                raise ValueError(f"曝光重复 {camera} {seq}")
+            identities.add((camera, seq))
+            order[key] = offset
+        for key in sorted(order):
+            if cached is not None:
+                yield cached[order[key]][1]
+            else:
+                lines.seek(order[key])
                 yield json.loads(lines.readline())
 
 
@@ -456,13 +472,10 @@ def export(record, output, *, max_bin_bytes=DEFAULT_BIN, originals=None):
     with TemporaryDirectory(dir=output.parent) as tmp:
         directory = Path(tmp) / "data"
         directory.mkdir()
-        # A validation traceback can retain suspended readers. Close the exposure
-        # cursor before the database, or Windows cannot remove the temporary index.
-        with (closing(sqlite3.connect(Path(tmp) / "index.db")) as db,
-              closing(_sort_exposures(db, record)) as events,
-              closing(iter_streams(record, "truth")) as truths,
-              closing(iter_streams(record, "drive")) as drives,
-              closing(iter_streams(record, "rig")) as joints,
+        with (closing(_sort_exposures(record)) as events,
+              closing(review_streams(record, "truth")) as truths,
+              closing(review_streams(record, "drive")) as drives,
+              closing(review_streams(record, "rig")) as joints,
               ExitStack() as stack,
               (directory / "frames.jsonl").open("x", encoding="utf-8") as index):
             volumes = _Volumes(directory, stack, max_bin_bytes)
@@ -492,12 +505,13 @@ def main():
     parser.add_argument("record", type=Path, help="已结束的多廊 SITL 航次目录")
     parser.add_argument("--output", type=Path, required=True, help="新的观察回放目录")
     parser.add_argument("--max-bin-bytes", type=int, default=DEFAULT_BIN, help="每卷稀疏表字节上限")
-    parser.add_argument("--original-volumes", type=Path, help="按清单逐字节复核本地原片 TAR 分卷，可免解包")
+    add_source_options(parser)
     args = parser.parse_args()
     try:
-        originals = verify_volumes(args.record, args.original_volumes) if args.original_volumes else None
-        report = export(args.record, args.output, max_bin_bytes=args.max_bin_bytes, originals=originals)
-    except (OSError, TypeError, KeyError, RuntimeError, ValueError, sqlite3.Error) as exc:
+        with shared_record(args.record) if args.original_report else nullcontext():
+            originals = source_proof(args.record, args)
+            report = export(args.record, args.output, max_bin_bytes=args.max_bin_bytes, originals=originals)
+    except (OSError, TypeError, KeyError, RuntimeError, ValueError) as exc:
         parser.error(f"航次导出失败 {exc}")
     print(json.dumps(report, ensure_ascii=False))
 

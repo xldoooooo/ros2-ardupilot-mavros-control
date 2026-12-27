@@ -14,17 +14,18 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 
 PROJECT = Path(__file__).resolve().parent / "StrawberrySim"
 HOST = "desktop-hz"
 # Never fall back to a wireless route or learn a new host key here.
-LINK = [
+_PINNED = [
     "-o", "HostName=10.10.10.2", "-o", "BindAddress=10.10.10.1",
     "-o", "HostKeyAlias=192.168.112.162", "-o", "StrictHostKeyChecking=yes",
     "-o", "UpdateHostKeys=no", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
-    "-o", "ControlPath=none",
 ]
+LINK = [*_PINNED, "-o", "ControlPath=none"]
 BENCH = "F:/UE/Benchmarks/Task8"
 REMOTE = "F:/UE/Projects/StrawberrySim"
 # The station listens on its host loopback. No SITL namespace is forwarded.
@@ -55,37 +56,87 @@ FARM_DATA = re.compile(
 )
 
 
-def ps(command, *, check=True, tunnel=None):
+def _powershell(command):
     encoded = base64.b64encode((GUARD + command).encode("utf-16-le")).decode()
-    args = ["ssh", "-T", *LINK]
+    return "powershell.exe -NoProfile -NonInteractive -EncodedCommand " + encoded
+
+
+def _link(control):
+    if control is None:
+        return LINK
+    # ControlMaster=no still falls back to a new TCP connection if the socket
+    # vanishes between checks. Never let that path bypass the batch preflight.
+    return [*_PINNED, "-o", f"ControlPath={control}", "-o", "ControlMaster=no",
+            "-o", "ProxyCommand=/bin/false", "-o", "ClearAllForwardings=yes",
+            "-o", "ForwardAgent=no", "-o", "ForwardX11=no"]
+
+
+def ps(command, *, check=True, tunnel=None, _control=None):
+    args = ["ssh", "-T", *_link(_control)]
+    if _control is not None:
+        args.append("-n")  # Concurrent commands never consume the caller's stdin.
     if tunnel:
+        if _control is not None:
+            raise ValueError("交付连接不允许端口转发")
         args.extend(["-o", "ExitOnForwardFailure=yes", "-R", f"127.0.0.1:{tunnel}:127.0.0.1:{tunnel}"])
     return subprocess.run(
-        [*args, HOST, "powershell.exe -NoProfile -NonInteractive -EncodedCommand " + encoded],
+        [*args, HOST, _powershell(command)],
         check=check, stdout=subprocess.PIPE, encoding="utf-8", errors="replace",
     )
 
 
-def sftp(lines):
-    subprocess.run(["sftp", "-q", "-b", "-", *LINK, HOST], input="\n".join(lines) + "\n",
+def sftp(lines, *, _control=None):
+    subprocess.run(["sftp", "-q", "-b", "-", *_link(_control), HOST], input="\n".join(lines) + "\n",
                    check=True, text=True, stdout=subprocess.DEVNULL)
 
 
-def verify_link():
-    """Require the direct cable and pinned host, even for a read-only observer."""
+def _verify_route():
     route = subprocess.check_output(
         ["ip", "route", "get", "10.10.10.2", "from", "10.10.10.1"], text=True
     )
     if " dev enp5s0 " not in route:
         raise RuntimeError(route)
+
+
+def verify_link():
+    """Require the direct cable and pinned host, even for a read-only observer."""
+    _verify_route()
     print(ps("hostname; $env:SSH_CONNECTION").stdout.strip(), flush=True)
+
+
+# Both one-shot and batch sessions must verify the same benchmark and SDK files.
+_PROBES = ["ls -l /F:/UE/Task8/SHA256SUMS.txt",
+           'ls -l "/F:/Epic Games/UE_5.9/Engine/Build/BatchFiles/Build.bat"']
 
 
 def preflight():
     """Only the development workflows require the SDK and benchmark workspace."""
     verify_link()
-    sftp(["ls -l /F:/UE/Task8/SHA256SUMS.txt",
-          'ls -l "/F:/Epic Games/UE_5.9/Engine/Build/BatchFiles/Build.bat"'])
+    sftp(_PROBES)
+
+
+@contextmanager
+def archive_connection():
+    """Keep one guarded SSH session alive on the caller's stdin pipe, without a daemon."""
+    _verify_route()
+    # A fresh 0700 directory per connection keeps concurrent and retired sockets distinct.
+    with tempfile.TemporaryDirectory(prefix="hz-", dir="/tmp") as folder:
+        control = Path(folder) / "cable"
+        args = ["ssh", "-T", *_PINNED, "-o", "ProxyCommand=none", "-o", "ClearAllForwardings=yes",
+                "-o", "ForwardAgent=no", "-o", "ForwardX11=no", "-o", "ControlPersist=no",
+                "-o", "ControlMaster=yes", "-o", f"ControlPath={control}", HOST]
+        # The marker follows GUARD on this exact connection. EOF also releases it if the caller dies.
+        command = _powershell("[Console]::WriteLine('HZ-CABLE-OK'); [Console]::Out.Flush(); $null=[Console]::ReadLine()")
+        with subprocess.Popen([*args, command], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              encoding="utf-8") as master:
+            try:
+                if master.stdout.readline().strip() != "HZ-CABLE-OK" or not control.is_socket():
+                    raise RuntimeError("HZ 专线或控制连接未通过核验")
+                sftp(_PROBES, _control=control)
+                yield control, master
+            finally:
+                if master.poll() is None:
+                    master.terminate()
 
 
 def digest(path):

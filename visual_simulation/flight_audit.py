@@ -25,8 +25,9 @@ from .line.collect import reacquisitions
 from .metrics import MAX_ALIGNMENT_S, _camera, _error_arrays, _trajectory, stats
 from .metrics import _control as controller_stats
 from .phases import _pose_error, _range
-from .recording import TIME, Recording, iter_streams, write_json
+from .recording import TIME, Recording, write_json
 from .report import _landing, _prechecks
+from .review_inputs import current, review_streams
 from .shared import _rechecks
 
 
@@ -221,7 +222,7 @@ def _readers(record):
     adopted = []
     # Detector input traces are appended after shutdown, in a different file
     # order from their capture times. Retain only cross-check identities.
-    for row in iter_streams(record.path, ("line_image", "precheck", "line")):
+    for row in review_streams(record.path, ("line_image", "precheck", "line")):
         name = row["stream"]
         if name == "line":
             if row["event"] == "observed":
@@ -488,7 +489,8 @@ def _captures(record):
 
 def audit(path):
     """Summarize flight evidence independently of business and coverage verdicts."""
-    record = Recording(path, metrics_only=True)
+    data = current(path)
+    record = data.recording() if data else Recording(path, metrics_only=True)
     if record.manifest["mode"] != "sitl":
         raise ValueError("仅支持本地 SITL 记录")
     summary = json.loads((record.path / "metrics.json").read_text())

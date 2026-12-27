@@ -180,6 +180,39 @@ def generate(root, verify=False):
     return json.loads((page.parent / "run-0" / "summary.json").read_text(encoding="utf-8"))
 
 
+@pytest.mark.parametrize("changed", [False, True])
+def test_combined_review_publishes_only_a_stable_record(demo, monkeypatch, changed):
+    from visual_simulation.inspection_review import __main__ as cli
+    from visual_simulation.review_inputs import current
+    from visual_simulation.ue import record
+
+    manifest = demo / "manifest.json"
+    write_json(manifest, dict(json.loads(manifest.read_text()), schema=1))
+    target = demo.parent / "combined"
+
+    def replay(source, output, *, originals):
+        data = current(source)
+        assert data is not None and data.metrics is not None and originals is None
+        assert data.indexes[source / "exposures.jsonl"]
+        output.mkdir()
+        if changed:
+            with manifest.open("ab") as stream:
+                stream.write(b" ")
+
+    monkeypatch.setattr(record, "export", replay)
+    monkeypatch.setattr("sys.argv", ["review", str(demo), "--output", str(target), "--with-replay"])
+    if changed:
+        with pytest.raises(SystemExit):
+            cli.main()
+        assert not target.exists()
+    else:
+        cli.main()
+        assert (target / "index.html").is_file() and (target / "replay").is_dir()
+        with pytest.raises(SystemExit):
+            cli.main()
+        assert (target / "run-0" / "summary.json").is_file()
+
+
 def test_foreign_metrics_cannot_override_the_same_terminal_status(demo):
     write_json(demo / "metrics.json", {
         "status": "complete", "rig_capture": {"session_id": "other"}, "landed": False,

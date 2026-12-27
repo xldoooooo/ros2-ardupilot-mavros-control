@@ -15,7 +15,7 @@ import cv2
 import numpy as np
 import pytest
 
-from visual_simulation.inspection_media import originals
+from visual_simulation.inspection_media import originals, volume_report
 from visual_simulation.inspection_media.originals import (
     VerifiedOriginals,
     load_archive,
@@ -55,8 +55,9 @@ def package(tmp_path):
         data = payload.tobytes()
         originals.append((path, data))
         rows.append({"camera_id": camera, "seq": seq, "path": path, "sha256": _sha(data)})
-    log = b"".join(_encode(dict(row, rig_hash=manifest["rig_hash"], session_id="local-test", status="ok"))
-                   for row in rows)
+    log = b"".join(_encode(dict(row, rig_hash=manifest["rig_hash"], session_id="local-test", status="ok",
+                                width=8, height=8, frame=i, exposure_ns=i, jpeg_bytes=len(originals[i][1])))
+                   for i, row in enumerate(rows))
     (record / "exposures.jsonl").write_bytes(log)
     index = _encode({"version": 1, "files": rows[:3]})
     (record / part["index"]).write_bytes(index)
@@ -456,3 +457,216 @@ def test_local_identity_and_catalog_validation(package, attack):
     with pytest.raises(ValueError):
         process(_ACTION, record, tar)
     assert not (record / "frames").exists()
+
+
+@pytest.fixture
+def delivery(package):
+    """Two volumes, one local-only JPEG, one retained checkpoint and a failed exposure."""
+    record, first, catalog, members, _ = package
+    manifest = json.loads((record / "manifest.json").read_bytes())
+    cameras = [
+        {"camera_id": "down", "role": "navigation", "width": 8, "height": 8},
+        {"camera_id": "gimbal_left", "role": "inspection", "width": 8, "height": 8},
+    ]
+    stats = {
+        "down": {"expected": 5, "delivered": 4, "decoded": 4, "missing": 1},
+        "gimbal_left": {"expected": 1, "delivered": 1, "decoded": 1, "missing": 0},
+    }
+    identity = {"run_id": "test-run", "session_id": "local-test", "plan_hash": "c" * 64}
+    manifest["scene"]["inspection_plan"] = {"plan_hash": identity["plan_hash"]}
+    manifest.update(
+        run_id=identity["run_id"],
+        status="failed",
+        finished_ns=9,
+        inspection={},
+        experiment={"camera_rig": {"rig_hash": manifest["rig_hash"], "resolved": cameras}},
+        rig_capture={"session_id": identity["session_id"], "cameras": stats},
+    )
+    (record / "manifest.json").write_bytes(_encode(manifest))
+    log = record / "exposures.jsonl"
+    photo = json.loads(log.read_bytes().splitlines()[0])
+    data = cv2.imencode(".jpg", np.zeros((8, 8), np.uint8))[1].tobytes()
+    local = dict(
+        photo,
+        seq=9,
+        frame=4,
+        exposure_ns=4,
+        path="frames/0000010.jpeg",
+        sha256=_sha(data),
+        jpeg_bytes=len(data),
+    )
+    drop = dict(local, seq=10, frame=5, exposure_ns=5, status="drop", path=None, sha256=None, jpeg_bytes=0)
+    with log.open("ab") as stream:
+        stream.write(_encode(local) + _encode(drop))
+    catalog["exposures_sha256"] = _sha(log.read_bytes())
+    note = dict(json.loads(members[0][1]), **identity, exposures_sha256=catalog["exposures_sha256"])
+    members[0] = "handoff.json", _encode(note)
+    second, _, _ = _second_volume(package)
+    (record / "frames").mkdir()
+    (record / photo["path"]).write_bytes(members[2][1])
+    (record / local["path"]).write_bytes(data)
+    (record / "media").mkdir()
+    (record / "media/events.jsonl").write_bytes(_encode({"images": {"down": photo}}))
+    return record, first, second, record / local["path"]
+
+
+def _pin(path, document):
+    payload = _encode(document)
+    path.write_bytes(payload)
+    return path, _sha(payload)
+
+
+def test_receiver_matches_local_proof_and_preserves_drops(delivery, monkeypatch):
+    record, first, second, _ = delivery
+    expected = verify_volumes(record, first.parent)
+    read, decode = originals._read, cv2.imdecode
+    opened, decoded = [], []
+
+    def track(path):
+        opened.append(path)
+        return read(path)
+
+    def decode_once(data, flags):
+        decoded.append(_sha(data))
+        return decode(data, flags)
+
+    monkeypatch.setattr(originals, "_read", track)
+    monkeypatch.setattr(cv2, "imdecode", decode_once)
+    report = volume_report.inspect(volume_report.request(record), first.parent)
+    assert sorted(decoded) == sorted(item.sha256 for item in expected.catalog.files.values())
+    assert [part["decoded"] for part in report["archives"]] == [{"down": 2, "gimbal_left": 1}, {"down": 1}]
+    assert record / "exposures.jsonl" not in opened
+    verified, counts = volume_report.verify(record, *_pin(first.parent / "report.json", report))
+    assert opened.count(first) == opened.count(second) == opened.count(record / "exposures.jsonl") == 1
+    assert isinstance(verified, VerifiedOriginals) and verified == expected
+    assert counts["verified_ok"] == 5 and counts["archived"] == {"down": 3, "gimbal_left": 1}
+    assert counts["local"] == {"down": 2} and counts["both"] == counts["local_photos"] == {"down": 1}
+    assert counts["drops"] == {"down": 1} and counts["other_status"] == {"drop": 1}
+
+
+@pytest.mark.parametrize(
+    "fault", ["schema", "verifier", "swap", "missing", "fake", "images", "digest", "local", "photo"]
+)
+def test_report_cannot_replace_evidence(delivery, fault):
+    record, first, _, local = delivery
+    report = volume_report.inspect(volume_report.request(record), first.parent)
+    path = first.parent / "report.json"
+    if fault == "schema":
+        report["schema"] += 1
+    elif fault == "verifier":
+        report["verifier"] = "f" * 64
+    elif fault == "swap":
+        report["archives"].reverse()
+    elif fault == "missing":
+        report["archives"].pop()
+    elif fault == "fake":
+        report["archives"] = [{"name": part["name"], "success": True} for part in report["archives"]]
+    elif fault == "images":
+        report["archives"][0]["images_sha256"] = "0" * 64
+    elif fault == "local":
+        jpeg = bytearray(local.read_bytes())
+        jpeg[8] ^= 1
+        local.write_bytes(jpeg)
+    elif fault == "photo":
+        (record / "frames/0000001.jpeg").unlink()
+    _, digest = _pin(path, report)
+    if fault == "digest":
+        path.write_bytes(path.read_bytes() + b" ")
+    with pytest.raises(FileNotFoundError if fault == "photo" else ValueError):
+        volume_report.verify(record, path, digest)
+
+
+@pytest.mark.parametrize("key", ["run_id", "session_id"])
+def test_receiver_checks_handoff_and_report_identity(delivery, key):
+    record, first, *_ = delivery
+    job = volume_report.request(record)
+    report = volume_report.inspect(job, first.parent)
+    report["identity"][key] = "other"
+    with pytest.raises(ValueError, match="请求"):
+        volume_report.verify(record, *_pin(first.parent / "report.json", report))
+    job["identity"][key] = "other"
+    with pytest.raises(ValueError, match="交接"):
+        volume_report.inspect(job, first.parent)
+
+
+@pytest.mark.parametrize("fault", ["sha", "decode", "shape"])
+def test_receiver_checks_jpeg_even_with_rebound_digests(delivery, package, fault):
+    record, first, *_ = delivery
+    _, _, catalog, members, pack = package
+    name, _ = members[-1]
+    jpeg = cv2.imencode(".jpg", np.zeros((9, 8), np.uint8))[1].tobytes()
+    if fault == "decode":
+        jpeg = b"\xff\xd8invalid\xff\xd9"
+    members[-1] = name, jpeg
+    if fault != "sha":
+        index = json.loads(members[1][1])
+        index["files"][-1]["sha256"] = _sha(jpeg)
+        members[1] = members[1][0], _encode(index)
+        digest = catalog["archives"][0]["index_sha256"] = _sha(members[1][1])
+        members[0] = "handoff.json", _encode(dict(json.loads(members[0][1]), index_sha256=digest))
+    pack()
+    with pytest.raises(ValueError, match="原片摘要" if fault == "sha" else "解码或尺寸"):
+        volume_report.inspect(volume_report.request(record), first.parent)
+
+
+def test_receiver_resumes_only_unchanged_volumes(delivery):
+    record, first, *_ = delivery
+    job = volume_report.request(record)
+    saved = []
+
+    def interrupt(state):
+        saved.append(_pin(first.parent / "partial.json", state))
+        raise InterruptedError
+
+    with pytest.raises(InterruptedError):
+        volume_report.inspect(job, first.parent, progress=interrupt)
+    (previous,) = saved
+    resumed = volume_report.inspect(job, first.parent, previous=previous)
+    assert resumed["measurements"]["reused"] == 1
+    volume_report.verify(record, *_pin(first.parent / "report.json", resumed))
+    (part,) = json.loads(previous[0].read_bytes())["archives"]
+    checked = first.parent / part["name"]
+    checked.write_bytes(checked.read_bytes()[:-1] + b"X")
+    with pytest.raises(ValueError, match="续验"):
+        volume_report.inspect(job, first.parent, previous=previous)
+
+
+def test_receiver_binds_local_checkpoint_list_and_shares_only_immutable_inputs(delivery):
+    from visual_simulation.review_inputs import indexed, shared_record
+
+    record, first, _, local = delivery
+    event = record / "media/events.jsonl"
+    row = json.loads((record / "exposures.jsonl").read_bytes().splitlines()[-2])
+    event.write_bytes(_encode({"images": {"down": row}}))
+    job = volume_report.request(record)
+    peer = volume_report.inspect(job, first.parent)
+    pin = _pin(first.parent / "report.json", peer)
+    with shared_record(record):
+        proof, counts = volume_report.verify(record, *pin)
+        assert counts["local_photos"] == {"down": 1} and proof.has_local(record, row)
+        log = record / "exposures.jsonl"
+        assert indexed(log) is indexed(log) and indexed(log)[-2][1] == row
+        current = load_archive(record)
+        name = next(iter(current.files))
+        del current.files[name]
+        assert name in proof.catalog.files
+        with pytest.raises(ValueError, match="归档索引"):
+            proof.check_catalog(current)
+    event.write_bytes(b"")
+    local.unlink()
+    with pytest.raises(ValueError, match="请求"):
+        volume_report.verify(record, *pin)
+
+
+def test_receiver_cli_issues_an_independently_pinned_report(delivery, monkeypatch):
+    record, first, *_ = delivery
+    job = volume_report.request(record)
+    request, digest = _pin(first.parent / "job.json", job)
+    path = first.parent / "proof.json"
+    argv = ["volume_report", "inspect", str(request), str(first.parent), str(path), "--sha256", digest]
+    monkeypatch.setattr(sys, "argv", argv)
+    volume_report.main()
+    assert volume_report.verify(record, path, _sha(path.read_bytes()))[1]["verified_ok"] == 5
+    assert not list(first.parent.glob("proof-*"))
+    with pytest.raises(SystemExit):
+        volume_report.main()

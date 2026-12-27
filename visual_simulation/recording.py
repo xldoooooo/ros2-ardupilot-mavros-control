@@ -22,6 +22,8 @@ from uuid import uuid4
 
 import yaml
 
+from . import review_inputs
+
 ROOT = Path(__file__).resolve().parents[1]
 SCHEMA = 1  # Breaking changes require a new version.
 TIME = itemgetter("t")
@@ -32,6 +34,8 @@ FLIGHT_FIELDS = ("run_id", "plan_hash", "binding_hash", "mesh_version", "hall_ha
 
 
 def sha256(path):
+    if cached := review_inputs.shared_digest(path):
+        return cached
     with open(path, "rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
@@ -516,7 +520,7 @@ class Recording:
     evaluate() and export() for long SITL runs. Replay uses the complete default view.
     """
 
-    def __init__(self, path, *, metrics_only=False):
+    def __init__(self, path, *, metrics_only=False, _review=None):
         self.path = Path(path).expanduser().resolve()
         if self.path.name == "manifest.json" and self.path.is_file():
             self.path = self.path.parent
@@ -525,14 +529,17 @@ class Recording:
         self._journals = {}
         self._manifest_mtime = None
         self._metrics_only = metrics_only
-        self.refresh()
+        if _review is None:
+            self.refresh()
+        else:
+            self.refresh(_review=_review)
 
     @property
     def pose_stream(self):
         """DataFlash replays have estimated poses only, never a truth stream."""
         return "ekf" if self.manifest["mode"] == "flight" else "truth"
 
-    def refresh(self):
+    def refresh(self, *, _review=None):
         """Load new complete rows; preserve original timestamps and file ordering for ties."""
         path = self.path / "manifest.json"
         mtime = path.stat().st_mtime_ns
@@ -542,16 +549,27 @@ class Recording:
                 raise ValueError(f"不支持的记录版本 {self.manifest.get('schema')}")
             self._manifest_mtime = mtime
         compact = self._metrics_only and self.manifest["mode"] == "sitl"
-        decode = _decoder(_METRIC_STREAMS) if compact else json.loads
-        with (self.path / "timeline.jsonl").open("rb") as f:
+        streams = _METRIC_STREAMS | review_inputs.STREAMS if _review else _METRIC_STREAMS
+        decode = _decoder(streams) if compact else json.loads
+        timeline = self.path / "timeline.jsonl"
+        digest = hashlib.sha256() if _review is not None else None
+        with timeline.open("rb") as f:
             f.seek(self._offset)
             for line in f:
+                if digest is not None:
+                    digest.update(line)
                 if not line.endswith(b"\n"):
+                    if digest is not None:
+                        raise ValueError("已结束的航次时间线尾行不完整")
                     break
                 row = decode(line)
                 self._offset += len(line)
                 if row is None:
                     continue
+                if _review is not None:
+                    _review.collect(row)
+                    if row["stream"] not in _METRIC_STREAMS:
+                        continue
                 name = row.pop("stream")
                 stream = self.streams[name]
                 if compact and name in _METRIC_PACK and row.get("valid", True):
@@ -560,6 +578,8 @@ class Recording:
                     insort_right(stream, row, key=TIME)
                 else:
                     stream.append(row)
+        if _review is not None:
+            _review.digests[timeline] = digest.hexdigest()
         if self.manifest["mode"] == "sitl":
             from .journal import read_fusion, read_journals
 

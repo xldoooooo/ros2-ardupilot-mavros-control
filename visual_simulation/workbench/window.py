@@ -225,6 +225,8 @@ class WorkbenchWindow(QMainWindow):
         history.addSeparator()
         self.review = history.addAction("核验原片并打开验收页…", lambda: self.derive("inspection_review"))
         self.volumes = history.addAction("导出 UE 分卷回放…", lambda: self.derive("ue.record"))
+        self.combined = history.addAction("同时导出验收页与 UE 回放…",
+                                          lambda: self.derive("inspection_review", with_replay=True))
         self.history.setMenu(history)
         self.history.setProperty("hasMenu", True)
         self.back = button("返回编辑", self.edit)
@@ -538,6 +540,7 @@ class WorkbenchWindow(QMainWindow):
         self.volumes.setEnabled(not running and record.get("mode") == "sitl" and record.get("status") != "running"
                                 and bool(record["scene"].get("world", {}).get("layout"))
                                 and bool(record["experiment"].get("camera_rig")))
+        self.combined.setEnabled(self.review.isEnabled() and self.volumes.isEnabled())
         self.overlay_file.setEnabled(replaying and not running)
         self.back.setVisible(not self.editing)
         self.back.setEnabled(not running)
@@ -1389,7 +1392,7 @@ class WorkbenchWindow(QMainWindow):
             args.append("--preflight")
         self._start(output, args, job="批次预检" if preflight else BATCH)
 
-    def derive(self, module):
+    def derive(self, module, *, with_replay=False):
         """Export from the current recording, never the mutable editor."""
         if self.pending or not self.record:
             return
@@ -1401,12 +1404,16 @@ class WorkbenchWindow(QMainWindow):
             args = [str(self.record.path), "--output", str(output)]
             if review:
                 args.append("--verify-images")
+                if with_replay:
+                    args.append("--with-replay")
+                    if (self.record.manifest.get("inspection") or {}).get("terminal") == "08":
+                        args.extend(["--verify-media", "08"])
             if (self.record.path / "original-archive.json").is_file():
                 buttons = QMessageBox.StandardButton
                 choice = QMessageBox.question(
-                    self, "核对归档原片", "选择本航次的原片分卷目录？\n"
+                    self, "核对归档原片", "选“是”指定本机 TAR 目录，选“打开”使用异地验卷报告及交接摘要。\n"
                     "选“否”只使用本机记录。原片不全时，验收页保留待核或异常，UE 导出会停止。",
-                    buttons.Yes | buttons.No | buttons.Cancel, buttons.No)
+                    buttons.Yes | buttons.Open | buttons.No | buttons.Cancel, buttons.No)
                 if choice == buttons.Cancel:
                     return
                 if choice == buttons.Yes:
@@ -1414,6 +1421,15 @@ class WorkbenchWindow(QMainWindow):
                     if not folder:
                         return
                     args.extend(["--original-volumes", folder])
+                if choice == buttons.Open:
+                    path, _ = QFileDialog.getOpenFileName(self, "打开验卷报告", str(self.record.path.parent),
+                                                          "验卷报告 (*.json)")
+                    if not path:
+                        return
+                    digest, ok = QInputDialog.getText(self, "核对独立交接摘要", "输入验卷端通过协作通道给出的报告 SHA-256")
+                    if not ok:
+                        return
+                    args.extend(["--original-report", path, digest.strip()])
             self._start(output, args, job="核验原片" if review else "导出 UE 回放", module="visual_simulation." + module)
         except (RuntimeError, *FILE_ERRORS) as exc:
             self.warn(str(exc))

@@ -8,6 +8,7 @@ from pathlib import Path
 
 import cv2
 
+from .. import review_inputs
 from ..camera_rig import ExposureClock, cameras
 from ..recording import sha256
 from ..replay import exposure_clock, exposure_time_matches, same_exposure
@@ -15,7 +16,12 @@ from .gimbal import PlateReader
 from .handoff import jpeg_receipt, transient_jpeg
 from .originals import check_record, verify_original
 from .rig_video import frame_path
-from .storage import _decode_video, _verify_rejected_photo, _verify_rejected_video
+from .storage import (
+    VideoEvidence,
+    _decode_video,
+    _verify_rejected_photo,
+    _verify_rejected_video,
+)
 
 
 def _require(condition, reason):
@@ -37,46 +43,44 @@ def _frames(record, name, camera, path, summary, clock, selected, samples, sessi
     pts = []
     base = first = last = None
     total_bytes = 0
-    with path.open() as stream:
-        for line in stream:
-            row = json.loads(line)
-            seq, ns = row["seq"], row["exposure_ns"]
-            if base is None:
-                base, first = ns, seq
-            if session is None:
-                session = row["session_id"]
-            source = frame_path(camera, seq)
-            _require(row["camera_id"] == name and row["path"] == source
-                     and row["session_id"] == session and row["rig_hash"] == summary["rig_hash"]
-                     and all(row[k] == camera[k] for k in ("width", "height"))
-                     and (last is None or seq > last) and ns == clock.time_ns(name, seq)
-                     and "source_ns" in row and exposure_time_matches(row, origin)
-                     and row["pts_ms"] == round((ns - base) / 1e6), f"{name} 曝光身份、时钟或尺寸异常 {seq}")
-            mode = row.get("retention", "full")
-            if mode != "full":
-                _require(mode == summary.get("rig_retention")
-                         and transient_jpeg(mode, camera) and jpeg_receipt(row),
-                         f"{name} 不能省略原片")
-            if indexed is not None:
-                indexed[name, seq] = (mode, row["sha256"], row["jpeg_bytes"], row["frame"], exposure_clock(row))
-            if mode == "full" or (name, seq) in selected:
-                # Checkpoint originals must remain accessible in the local record.
-                verify_original(record, row, None if (name, seq) in selected else originals)
-            stamp = row["sample_ns"]
-            ref = {key: row[key] for key in ("sample_ns", "frame", "source_s", "t")}
-            if "fdm_arrival_ns" in row:
-                ref["fdm_arrival_ns"] = row["fdm_arrival_ns"]
-            _require(samples.setdefault(stamp, ref) == ref, f"同刻动力学样本不一致 {name} {seq}")
-            image = selected.pop((name, seq), None)
-            if image:
-                _require(same_exposure(image, row) and image["T_world_camera"] == row["T_world_camera"]
-                         and all(image.get(k) == row.get(k) for k in ("fdm_arrival_ns", "arrival_ns", "posted_ns"))
-                         and ("visible" not in row or image.get("visible") == row["visible"]),
-                         f"抓拍与录像曝光不符 {name} {seq}")
-                image["pts_ms"] = row["pts_ms"]  # Join the verified lane-local PTS for this offline report.
-            pts.append(row["pts_ms"])
-            total_bytes += row["jpeg_bytes"]
-            last = seq
+    for row in review_inputs.rows(path):
+        seq, ns = row["seq"], row["exposure_ns"]
+        if base is None:
+            base, first = ns, seq
+        if session is None:
+            session = row["session_id"]
+        source = frame_path(camera, seq)
+        _require(row["camera_id"] == name and row["path"] == source
+                 and row["session_id"] == session and row["rig_hash"] == summary["rig_hash"]
+                 and all(row[k] == camera[k] for k in ("width", "height"))
+                 and (last is None or seq > last) and ns == clock.time_ns(name, seq)
+                 and "source_ns" in row and exposure_time_matches(row, origin)
+                 and row["pts_ms"] == round((ns - base) / 1e6), f"{name} 曝光身份、时钟或尺寸异常 {seq}")
+        mode = row.get("retention", "full")
+        if mode != "full":
+            _require(mode == summary.get("rig_retention")
+                     and transient_jpeg(mode, camera) and jpeg_receipt(row),
+                     f"{name} 不能省略原片")
+        if indexed is not None:
+            indexed[name, seq] = (mode, row["sha256"], row["jpeg_bytes"], row["frame"], exposure_clock(row))
+        if mode == "full" or (name, seq) in selected:
+            # Checkpoint originals must remain accessible in the local record.
+            verify_original(record, row, None if (name, seq) in selected else originals)
+        stamp = row["sample_ns"]
+        ref = {key: row[key] for key in ("sample_ns", "frame", "source_s", "t")}
+        if "fdm_arrival_ns" in row:
+            ref["fdm_arrival_ns"] = row["fdm_arrival_ns"]
+        _require(samples.setdefault(stamp, ref) == ref, f"同刻动力学样本不一致 {name} {seq}")
+        image = selected.pop((name, seq), None)
+        if image:
+            _require(same_exposure(image, row) and image["T_world_camera"] == row["T_world_camera"]
+                     and all(image.get(k) == row.get(k) for k in ("fdm_arrival_ns", "arrival_ns", "posted_ns"))
+                     and ("visible" not in row or image.get("visible") == row["visible"]),
+                     f"抓拍与录像曝光不符 {name} {seq}")
+            image["pts_ms"] = row["pts_ms"]  # Join the verified lane-local PTS for this offline report.
+        pts.append(row["pts_ms"])
+        total_bytes += row["jpeg_bytes"]
+        last = seq
     data = summary["per_camera"][name]
     if "jpeg_bytes" in data:
         _require(total_bytes == data["jpeg_bytes"], f"{name} JPEG 字节总数不符")
@@ -92,33 +96,35 @@ def _frames(record, name, camera, path, summary, clock, selected, samples, sessi
 
 def _check_exposures(record, indexed, session, rig_hash, active, *, legacy_events):
     """Match every recorded lens, including non-checkpoint side frames, with the capture log."""
-    with (record / "exposures.jsonl").open() as stream:
-        for line in stream:
-            row = json.loads(line)
-            key = row["camera_id"], row["seq"]
-            if key not in indexed:
-                continue  # Outside this recording window.
-            expected = indexed[key]
-            _require(expected is not None and row["status"] == "ok" and row["rig_hash"] == rig_hash
-                     and row["session_id"] == session, f"曝光重复或会话不符 {key}")
-            mode, digest, size, frame, clock = expected
-            camera = active[row["camera_id"]]
-            # Early events logs omitted the byte count but retained the SHA and source clock.
-            optional = legacy_events and "jpeg_bytes" not in row
-            _require(row.get("retention", "full") == mode and row["sha256"] == digest
-                     and (optional or (jpeg_receipt(row) and size == row["jpeg_bytes"]))
-                     and row["frame"] == frame and exposure_clock(row) == clock
-                     and row["path"] == frame_path(camera, row["seq"])
-                     and all(row[k] == camera[k] for k in ("width", "height"))
-                     and not (row.get("lost") or row.get("missed")),
-                     f"曝光字节数、摘要或源帧不符 {key}")
-            indexed[key] = None
+    for row in review_inputs.rows(record / "exposures.jsonl"):
+        key = row["camera_id"], row["seq"]
+        if key not in indexed:
+            continue  # Outside this recording window.
+        expected = indexed[key]
+        _require(expected is not None and row["status"] == "ok" and row["rig_hash"] == rig_hash
+                 and row["session_id"] == session, f"曝光重复或会话不符 {key}")
+        mode, digest, size, frame, clock = expected
+        camera = active[row["camera_id"]]
+        # Early events logs omitted the byte count but retained the SHA and source clock.
+        optional = legacy_events and "jpeg_bytes" not in row
+        _require(row.get("retention", "full") == mode and row["sha256"] == digest
+                 and (optional or (jpeg_receipt(row) and size == row["jpeg_bytes"]))
+                 and row["frame"] == frame and exposure_clock(row) == clock
+                 and row["path"] == frame_path(camera, row["seq"])
+                 and all(row[k] == camera[k] for k in ("width", "height"))
+                 and not (row.get("lost") or row.get("missed")),
+                 f"曝光字节数、摘要或源帧不符 {key}")
+        indexed[key] = None
     _require(not any(indexed.values()), "录像缺少对应曝光记录")
 
 
-def tracks(record, root, manifest, summary, route, *, originals=None):
+def tracks(record, root, manifest, summary, route, *, originals=None, video_evidence=None):
     """Verify the full rig before checking the one legacy projection of each event."""
     check_record(record, originals)
+    _require(video_evidence is None or type(video_evidence) is VideoEvidence, "需要本批次实测的 VideoEvidence")
+    # An independent acceptance run or a fault scenario must decode for itself.
+    if video_evidence is None or summary["terminal"] != "08" or summary.get("scenario", "normal") != "normal":
+        video_evidence = VideoEvidence()
     cfg = manifest["experiment"]
     retention = cfg.get("rig_retention", "full")
     _require(retention == summary.get("rig_retention", "full") and retention in ("full", "events", "checkpoints"),
@@ -154,7 +160,8 @@ def tracks(record, root, manifest, summary, route, *, originals=None):
             if not required and not data.get("frames_path"):
                 _require(data.get("error"), f"{name} 缺少故障原因")
                 continue
-            directory = _asset(root, Path("cameras") / camera["outputs"]["path"])
+            channel = Path("cameras") / camera["outputs"]["path"]
+            directory = _asset(root, channel)
             entries = json.loads((directory / "inventory.json").read_text())
             inventories[name] = {item["id"]: item for item in entries}
             _require(len(inventories[name]) == len(entries), f"{name} 重复库存编号")
@@ -171,12 +178,21 @@ def tracks(record, root, manifest, summary, route, *, originals=None):
                 _require(meta["camera_id"] == name and meta["mission_sequence"] == summary["ticket"]
                          and all(meta[k] == summary[k] for k in ("command_id", "rig_hash", "plan_hash")),
                          f"{name} 媒体被错误关联")
-                path = _asset(directory / "public", item["ftp_path"].lstrip("/"), item["processed_sha256"])
+                filename = item["ftp_path"].lstrip("/")
                 if item["kind"] == "video":
-                    _require(path == _asset(root, data["video_path"]) and item["processed_sha256"] == data["video_sha256"],
+                    # The decoder hashes the same open file it reads. Both ledgers must name this camera's file.
+                    path = _asset(directory / "public", filename)
+                    expected_path = (root / channel / "public" / filename).absolute()
+                    length = path.stat().st_size
+                    _require(path == _asset(root, data["video_path"]) == expected_path
+                             and item["processed_sha256"] == data["video_sha256"]
+                             and item.get("processed_size", length) == data.get("video_bytes", length) == length
+                             and data.get("codec", camera["outputs"]["codec"]) == camera["outputs"]["codec"]
+                             and all(data.get(k, camera[k]) == camera[k] for k in ("width", "height", "fps")),
                              f"{name} 录像清单不符")
                 else:
-                    photo = _asset(directory / "internal", item["ftp_path"].lstrip("/"), item["sha256"])
+                    _asset(directory / "public", filename, item["processed_sha256"])
+                    photo = _asset(directory / "internal", filename, item["sha256"])
                     decoded = cv2.imread(str(photo))
                     _require(decoded is not None and decoded.shape[1::-1] == (camera["width"], camera["height"])
                              and item["sha256"] == item["processed_sha256"], f"{name} 抓拍尺寸或摘要异常")
@@ -190,19 +206,19 @@ def tracks(record, root, manifest, summary, route, *, originals=None):
                          and not (data["duplicates"] or data["wrong_route"] or data.get("error")),
                          f"必需相机 {name} 缺失、重复或误路")
             videos = [r for r in entries if r["kind"] == "video"]
-            video = None
+            size, codec = (camera["width"], camera["height"]), camera["outputs"]["codec"]
             if primary and scenario == "failed_video":
                 _require(not videos and not data["video_path"], "录像拒收后仍发布成品")
                 video = _verify_rejected_video(directory, summary, data)
+                checks[name] = pool.submit(_decode_video, video, pts, size, codec, len(wanted))
             elif required and camera["outputs"]["record"]:
                 _require(len(videos) == 1, f"{name} 没有唯一成品录像")
             if videos:
-                video = _asset(root, data["video_path"])
-            if video:
-                checks[name] = pool.submit(_decode_video, video, pts,
-                                           (camera["width"], camera["height"]), camera["outputs"]["codec"], len(wanted))
+                checks[name] = pool.submit(video_evidence.decode, root / data["video_path"], pts, size, codec,
+                                           len(wanted), digest=data["video_sha256"])
         for name, job in checks.items():
-            _require(job.result() == summary["per_camera"][name]["decoded"], f"{name} 解码数量不符")
+            decoded = summary["per_camera"][name]["decoded"]
+            _require(type(decoded) is int and job.result() == decoded, f"{name} 解码数量不符")
     _require(not selected, "抓拍与相应通道逐帧索引无法匹配")
     if indexed:
         _check_exposures(record, indexed, session, summary["rig_hash"], active,

@@ -1,5 +1,6 @@
 """Private camera feed, production rectification, ingestion and file verification."""
 
+import hashlib
 import json
 import os
 import shutil
@@ -7,7 +8,9 @@ import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from pathlib import Path
+from threading import Lock
 from urllib.parse import quote
 
 import av
@@ -17,9 +20,12 @@ import yaml
 from video_service.media_store import MediaStore, atomic_json, file_hash
 
 from .gimbal import FPS, HEIGHT, WIDTH, Gimbal
+from .originals import _read
 from .pipe import PACKET_CAPACITY, PacketWriter
 
 _AIRCRAFT = "sitl"
+# A batch may span several sorties. Eviction simply requires a fresh decode.
+_VIDEO_LIMIT = 32
 
 
 class RejectedTransfer(RuntimeError):
@@ -56,8 +62,8 @@ def _verify_rejected_photo(root, summary, point):
 
 
 def _decode_video(video, timestamps, size=(WIDTH, HEIGHT), codec=None, lanes=1):
-    """Check the actual file before registration, including all decoded PTS."""
-    with av.open(str(video)) as source:
+    """Check all decoded PTS from a writer's path or an offline verifier's open file."""
+    with av.open(str(video) if isinstance(video, os.PathLike) else video) as source:
         stream, = source.streams.video
         if codec == "h264":
             # NVENC produces single-slice frames. Share frame-level decoding
@@ -69,6 +75,8 @@ def _decode_video(video, timestamps, size=(WIDTH, HEIGHT), codec=None, lanes=1):
             raise RuntimeError(f"录像编码不符 {stream.codec_context.name}，应为 {codec}")
         count = 0
         for frame, pts in zip(source.decode(stream), timestamps, strict=True):
+            if frame.is_corrupt:
+                raise RuntimeError("录像解码报告帧损坏")
             if (frame.width, frame.height) != size or frame.pts is None:
                 raise RuntimeError("云台录像尺寸或时间轴与曝光记录不符")
             actual = frame.pts * frame.time_base * 1000
@@ -78,6 +86,103 @@ def _decode_video(video, timestamps, size=(WIDTH, HEIGHT), codec=None, lanes=1):
         if not count:
             raise RuntimeError("云台录像没有可解码帧")
     return count
+
+
+def _video_stamp(info):
+    if info.st_nlink != 1:
+        raise ValueError("录像存在硬链接或已被替换")
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+@dataclass(frozen=True, slots=True)
+class _Decoded:
+    """Measured movie identity and exact indexed presentation times, in milliseconds."""
+
+    stamp: tuple
+    digest: str
+    size: tuple
+    codec: str
+    pts: tuple
+
+
+class _VideoCheck:
+    """Serialize only consumers of the same movie, leaving camera lanes independent."""
+
+    def __init__(self):
+        self.lock = Lock()
+        self.proof = None
+
+
+class VideoEvidence:
+    """Share successful decodes only within an explicit, process-local offline batch."""
+
+    __slots__ = ("__files", "__lock", "__pid")
+
+    def __init__(self):
+        self.__pid = os.getpid()
+        self.__lock = Lock()
+        self.__files = {}
+
+    def _path(self, video):
+        path = Path(video).absolute()
+        if self.__pid != os.getpid() or ".." in path.parts or path.resolve() != path:
+            raise ValueError("录像核验需要本进程和无别名的普通路径")
+        return path
+
+    def confirmed(self, video):
+        """Share a successful result only with a reader of the same immutable file."""
+        path = self._path(video)
+        with self.__lock:
+            check = self.__files.get(path)
+        if check is None:
+            return None
+        with check.lock, _read(path) as stream:
+            proof = check.proof
+            if proof is None:
+                return None
+            if (_video_stamp(os.fstat(stream.fileno())) != proof.stamp
+                    or (os.name == "nt" and hashlib.file_digest(stream, "sha256").hexdigest() != proof.digest)):
+                raise ValueError(f"核验期间录像发生变化 {path.name}")
+            return proof
+
+    def decode(self, video, timestamps, size, codec, lanes=1, *, digest):
+        """Match the full PTS sequence and content identity before reusing a decode."""
+        path = self._path(video)
+        size = tuple(size)
+        if (type(codec) is not str or not codec or len(size) != 2
+                or any(type(n) is not int or n <= 0 for n in size)):
+            raise ValueError("录像编码或尺寸无效")
+        with self.__lock:
+            if path not in self.__files:
+                if len(self.__files) == _VIDEO_LIMIT:
+                    self.__files.pop(next(iter(self.__files)))
+                self.__files[path] = _VideoCheck()
+            check = self.__files[path]
+
+        ticks = tuple(timestamps)
+        if any(type(pts) is not int or not 0 <= pts < 2**63 for pts in ticks):
+            raise ValueError("录像 PTS 必须为非负整数毫秒")
+        with check.lock, _read(path) as stream:
+            stamp = _video_stamp(os.fstat(stream.fileno()))
+            # Windows ctime is creation time. Never treat it as a POSIX change counter.
+            if os.name != "nt" and check.proof is not None and check.proof.stamp == stamp:
+                actual = check.proof.digest
+            else:
+                actual = hashlib.file_digest(stream, "sha256").hexdigest()
+            if type(digest) is not str or actual != digest:
+                raise ValueError(f"录像摘要不符 {path.name}")
+            if check.proof is None:
+                stream.seek(0)
+                if _decode_video(stream, ticks, size, codec, lanes) != len(ticks):
+                    raise ValueError("录像解码数量不符")
+            if (path.resolve() != path or _video_stamp(path.stat()) != stamp
+                    or _video_stamp(os.fstat(stream.fileno())) != stamp):
+                raise ValueError(f"核验期间录像发生变化 {path.name}")
+            proof = _Decoded(stamp, actual, size, codec, ticks)
+            if check.proof is not None and check.proof != proof:
+                raise ValueError(f"录像文件、编码、尺寸或 PTS 已变更 {path.name}")
+            check.proof = proof
+            return len(ticks)
 
 
 class Storage:

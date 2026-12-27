@@ -23,10 +23,32 @@ from ..experiment import RIG_RETENTION
 from ..field import FlightReplay
 from ..recording import sha256
 from ..replay import exposure_time_matches, same_exposure
+from ..review_inputs import indexed, shared_video
 from .image_view import CameraView
 from .ui import button, combo, details, label, panel, row
 
 READ_ERRORS = (ImportError, KeyError, OSError, ValueError, TypeError, IndexError, AttributeError)
+
+
+def _entries(path, offset=None):
+    """Use the batch's frozen offsets, or tail complete lines of the live index."""
+    live = offset is not None
+    offset = offset or 0
+    cached = indexed(path)
+    if cached is not None:
+        end = path.stat().st_size
+        if offset < end:
+            for start, row in cached:
+                if start >= offset:
+                    yield start, end, row
+        return
+    with path.open("rb") as stream:
+        stream.seek(offset)
+        for line in stream:
+            if live and not line.endswith(b"\n"):
+                break
+            start, offset = offset, offset + len(line)
+            yield start, offset, line
 
 
 class ExposureMovie:
@@ -43,18 +65,18 @@ class ExposureMovie:
 
     def _open(self):
         """Only the camera's decoding worker reads or hashes a full recording."""
-        if sha256(self.path) != self.digest:
+        decoded = shared_video(self.path)
+        if (decoded.digest if decoded else sha256(self.path)) != self.digest:
             raise ValueError(f"录像摘要不符  {self.path.name}")
         self.offsets = {}
-        with self.frames.open("rb") as stream:
-            for line in stream:
-                sample = json.loads(line)
-                seq = sample["seq"]
-                if not self.offsets:
-                    self.first_ns = sample["exposure_ns"]
-                if seq in self.offsets:
-                    raise ValueError(f"录像索引重复曝光 #{seq}")
-                self.offsets[seq] = stream.tell() - len(line)
+        for start, _, entry in _entries(self.frames):
+            sample = json.loads(entry) if isinstance(entry, bytes) else entry
+            seq = sample["seq"]
+            if not self.offsets:
+                self.first_ns = sample["exposure_ns"]
+            if seq in self.offsets:
+                raise ValueError(f"录像索引重复曝光 #{seq}")
+            self.offsets[seq] = start
         self.video = FlightReplay(self.path)
         self.pts = {}
         for i in range(len(self.video)):
@@ -123,34 +145,28 @@ class ExposureIndex:
         if channel is None and not path.exists():
             return
         problem = None
-        with path.open("rb") as stream:
-            offset = self.offsets.get(path, 0)
-            stream.seek(offset)
-            for line in stream:
-                if not line.endswith(b"\n"):
-                    break
-                start, offset = offset, offset + len(line)
-                self.offsets[path] = offset
-                try:
-                    data = json.loads(line)
-                    name = data["camera_id"]
-                    if name not in self.rows or channel and channel != name:
-                        raise ValueError(f"曝光索引错路  {name}")
-                    if not isfinite(data["t"]) or type(data["seq"]) is not int or data["seq"] < 0:
-                        raise ValueError(f"{name} 曝光时间或序号错误")
-                    if self.session is None:
-                        self.session = data["session_id"]
-                except (KeyError, ValueError, TypeError) as exc:
-                    # An incomplete final row is retried. A broken row cannot hide later channels.
-                    if problem is None:
-                        problem = f"{path.name} +{start}  {exc}"
-                    continue
-                item = (data["t"], data["seq"], path, start)
-                rows = self.rows[name]
-                if not rows or rows[-1] < item:
-                    rows.append(item)
-                else:
-                    insort_right(rows, item)
+        for start, offset, entry in _entries(path, self.offsets.get(path, 0)):
+            self.offsets[path] = offset
+            try:
+                data = json.loads(entry) if isinstance(entry, bytes) else entry
+                name = data["camera_id"]
+                if name not in self.rows or channel and channel != name:
+                    raise ValueError(f"曝光索引错路  {name}")
+                if not isfinite(data["t"]) or type(data["seq"]) is not int or data["seq"] < 0:
+                    raise ValueError(f"{name} 曝光时间或序号错误")
+                if self.session is None:
+                    self.session = data["session_id"]
+            except (KeyError, ValueError, TypeError) as exc:
+                # An incomplete final row is retried. A broken row cannot hide later channels.
+                if problem is None:
+                    problem = f"{path.name} +{start}  {exc}"
+                continue
+            item = (data["t"], data["seq"], path, start)
+            rows = self.rows[name]
+            if not rows or rows[-1] < item:
+                rows.append(item)
+            else:
+                insort_right(rows, item)
         if problem:
             raise ValueError(problem)
 

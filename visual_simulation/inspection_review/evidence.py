@@ -16,16 +16,19 @@ from ..camera_rig import ExposureClock
 from ..inspection_media.handoff import jpeg_receipt, transient_jpeg
 from ..inspection_media.rig_video import frame_path
 from ..metrics import MAX_ALIGNMENT_S
-from ..recording import iter_streams, sha256
+from ..recording import sha256
 from ..replay import exposure_time_matches
 from ..report import _lines, _link, _sparse
+from ..review_inputs import indexed, review_streams
 
 
 def rows_of(path, issues, keys=()):
     """Keep a damaged index's readable prefix and report any unverified rows."""
     count = 0
     try:
-        for count, row in enumerate(_lines(path), 1):
+        cached = indexed(path)
+        source = (row for _, row in cached) if cached is not None else _lines(path)
+        for count, row in enumerate(source, 1):
             if not isinstance(row, dict) or any(key not in row for key in keys):
                 issues.append(f"{path.name} 第 {count} 行缺少必要字段")
                 continue
@@ -64,7 +67,7 @@ def timeline(path, legacy, positions):
     names = {"control", "truth", "events", "status"}
     if legacy:
         names.update(("frames", "drops"))
-    for row in iter_streams(path, names):
+    for row in review_streams(path, names):
         stream, t = row["stream"], row["t"]
         if stream == "control" and row.get("dt_s") is not None:
             periods.append((t, row["dt_s"] * 1000))
@@ -338,6 +341,8 @@ def _candidates(root, output, specs, digest, session_id, retention, issues, arch
             cap.sample_delta_ms = row["sample_delta_ns"] / 1e6
         if row.get("saved_ns") is not None and row.get("sample_ns") is not None:
             cap.saved_ms = (row["saved_ns"] - row["sample_ns"]) / 1e6
+        if file is not None and originals is not None and originals.has_local(root, row):
+            file = None  # Keep the visible link. Only the redundant decode job is omitted.
         yield key, cap, file, spec
 
 

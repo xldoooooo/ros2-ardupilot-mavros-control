@@ -1,0 +1,206 @@
+"""Short-lived input sharing for one closed SITL recording.
+
+Only the combined offline review opts in. Live readers, fault investigations and
+independent acceptance runs never inherit a persistent cache or a saved verdict.
+"""
+
+import hashlib
+import json
+from contextlib import contextmanager
+from contextvars import ContextVar
+from pathlib import Path
+
+_CURRENT = ContextVar("inspection_inputs", default=None)
+# Raw file order matters. Recording.streams may sort delayed messages by timestamp.
+STREAMS = {
+    "capture",
+    "truth",
+    "drive",
+    "rig",
+    "events",
+    "status",
+    "control",
+    "reference",
+    "line_image",
+    "line",
+    "precheck",
+}
+
+
+def _stamp(path):
+    info = path.stat()
+    if not info.st_ino or path.resolve() != path or not path.is_file():
+        raise ValueError(f"共享核验只读本地普通文件 {path}")
+    return info.st_dev, info.st_ino, info.st_size, info.st_ctime_ns, info.st_mtime_ns
+
+
+def current(root):
+    """Keep unrelated recordings and concurrent calls independent."""
+    data = _CURRENT.get()
+    if data is not None and Path(root).absolute() == data.root:
+        data.guard(data.root / "manifest.json")
+        return data
+    return None
+
+
+def review_streams(path, names):
+    """Read offline projections in raw file order. General replay retains its full rows."""
+    from .recording import iter_streams
+
+    path = Path(path).expanduser()
+    if path.is_dir():
+        path /= "timeline.jsonl"
+    selected = {names} if isinstance(names, str) else set(names)
+    data = current(path.parent)
+    if data and path.name == "timeline.jsonl" and selected <= STREAMS:
+        data.recording()
+        for row in data.ordered:
+            if row["stream"] in selected:
+                yield row
+    else:
+        yield from iter_streams(path, selected)
+
+
+def shared_digest(path):
+    """Reuse the content digest only while the same immutable input is open for review."""
+    data = _CURRENT.get()
+    if data is not None:
+        path = Path(path).absolute()
+        if path.is_relative_to(data.root):
+            return data.checked(path)
+    return None
+
+
+def shared_video(path):
+    """Return successful media verification only for this batch's recording."""
+    data = _CURRENT.get()
+    if data is None or data.videos is None or path is None:
+        return None
+    path = Path(path).absolute()
+    if path.is_relative_to(data.root / "media"):
+        data.guard(path)
+        return data.videos.confirmed(path)
+    return None
+
+
+class _Inputs:
+    def __init__(self, root):
+        self.root = root
+        self.files = {}
+        self.indexes = {}
+        self.digests = {}
+        self.ordered = []
+        self.metrics = None
+        self.catalog = None
+        self.videos = None
+
+    def guard(self, path):
+        stamp = _stamp(path)
+        if self.files.setdefault(path, stamp) != stamp:
+            raise ValueError(f"核验期间文件已改变 {path.name}")
+
+    def checked(self, path):
+        self.guard(path)
+        if path == self.root / "timeline.jsonl":
+            self.recording()
+        if path in self.digests:
+            return self.digests[path]
+        with path.open("rb") as source:
+            digest = hashlib.file_digest(source, "sha256").hexdigest()
+        self.guard(path)
+        self.digests[path] = digest
+        return digest
+
+    def collect(self, row):
+        """Retain the clock and pose fields used in the four offline joins."""
+        name = row["stream"]
+        if name not in STREAMS:
+            return
+        if name == "truth":
+            row = {
+                k: row[k]
+                for k in ("stream", "t", "seq", "source_s", "stamp_ns", "arrival_ns", "pose")
+                if k in row
+            }
+        elif name == "reference":
+            row = {k: row[k] for k in ("stream", "t", "seq") if k in row}
+        elif name == "control":
+            row = {k: row[k] for k in ("stream", "t", "dt_s") if k in row}
+        else:
+            row = row.copy()
+        self.ordered.append(row)
+
+    def recording(self):
+        from .recording import Recording
+
+        path = self.root / "timeline.jsonl"
+        self.guard(path)
+        if self.metrics is None:
+            self.ordered.clear()
+            self.metrics = Recording(self.root, metrics_only=True, _review=self)
+            self.guard(path)
+        return self.metrics
+
+    def rows(self, path):
+        """Cache the sensor and video ledgers. No image or movie payload enters this view."""
+        self.guard(path)
+        if path not in self.indexes:
+            with path.open("rb") as src:
+                entries = []
+                offset = 0
+                digest = hashlib.sha256()
+                for line in src:
+                    if not line.endswith(b"\n"):
+                        raise ValueError(f"记录尾行不完整 {path.name}")
+                    digest.update(line)
+                    entries.append((offset, json.loads(line)))
+                    offset += len(line)
+            self.guard(path)
+            self.indexes[path] = entries
+            self.digests[path] = digest.hexdigest()
+        return self.indexes[path]
+
+
+def indexed(path):
+    """Return (offset, row) pairs only inside the source recording's review."""
+    data = _CURRENT.get()
+    if data is None:
+        return None
+    path = Path(path).absolute()
+    if path == data.root / "exposures.jsonl" or (
+        path.name == "frames.jsonl" and path.is_relative_to(data.root / "media")
+    ):
+        return data.rows(path)
+    return None
+
+
+def rows(path):
+    """Read an immutable frame index, retaining the old streaming path for single operations."""
+    if (entries := indexed(path)) is not None:
+        for _, row in entries:
+            yield row
+    else:
+        with path.open("rb") as stream:
+            for line in stream:
+                yield json.loads(line)
+
+
+@contextmanager
+def shared_record(record):
+    """Share exact inputs for a batch and reject changes before releasing its results."""
+    root = Path(record).absolute()
+    data = _Inputs(root)
+    marker = root / "manifest.json"
+    data.guard(marker)
+    raw = marker.read_bytes()
+    m = json.loads(raw)
+    data.digests[marker] = hashlib.sha256(raw).hexdigest()
+    if m["mode"] != "sitl" or not m.get("finished_ns") or m["status"] == "running":
+        raise ValueError("共享核验需要已结束的隔离 SITL 航次")
+    token = _CURRENT.set(data)
+    try:
+        yield data
+        for path in data.files:
+            data.guard(path)
+    finally:
+        _CURRENT.reset(token)

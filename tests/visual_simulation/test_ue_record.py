@@ -128,6 +128,21 @@ def flight(tmp_path, monkeypatch):
     return root
 
 
+def test_shared_review_reuses_timeline_without_changing_any_replay_bytes(tmp_path, flight):
+    from visual_simulation.review_inputs import indexed, shared_record
+
+    marker = flight / "manifest.json"
+    manifest = json.loads(marker.read_text())
+    write_json(marker, dict(manifest, schema=1, started_ns=1, finished_ns=2))
+    baseline = record.export(flight, tmp_path / "standalone", max_bin_bytes=40)
+    with shared_record(flight) as data:
+        rows = indexed(flight / "exposures.jsonl")
+        data.recording()
+        actual = record.export(flight, tmp_path / "combined", max_bin_bytes=40)
+        assert actual == baseline
+        assert rows is indexed(flight / "exposures.jsonl")
+
+
 def test_sparse_replay_is_independent_of_delivery_order_and_volume(tmp_path, flight):
     out = tmp_path / "replay"
     summary = record.export(flight, out, max_bin_bytes=40)
@@ -386,10 +401,10 @@ def test_joint_source_clock_must_match_corresponding_truth(tmp_path, flight, mon
     rows = [json.loads(line) for line in path.read_text().splitlines()]
     rows[-1]["source_s"] = 1.032  # Previous drive, 2 ms before the actual exposure.
     _write(path, rows)
-    # Keep the readers alive. On Windows a suspended SQLite cursor locks the
-    # temporary index, replacing the original clock error with WinError 32.
+    # Keep the readers alive. On Windows a suspended file reader can mask the
+    # original clock error with a sharing violation during cleanup.
     readers = []
-    for reader in (record.iter_streams, record._sort_exposures):
+    for reader in (record.review_streams, record._sort_exposures):
         def track(*args, reader=reader):
             readers.append(reader(*args))
             return readers[-1]

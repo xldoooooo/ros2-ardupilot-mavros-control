@@ -29,8 +29,9 @@ from .inspection_plan import (
     preflight,
 )
 from .line.sections import LineEvidence
-from .recording import iter_streams, sha256, write_json
+from .recording import sha256, write_json
 from .replay import recorded_metrics, recording_inputs
+from .review_inputs import indexed, review_streams
 from .visibility import Sightlines
 
 REQUIRED = ("down", *SIDE_CAMERAS)  # One common source exposure per inspection stop.
@@ -390,7 +391,7 @@ def _timeline(root):
     """Compact the original truth stream once, even for a resident multi-round session."""
     poses, refs, adopted = array("d"), array("q"), []
     evidence = LineEvidence()
-    for row in iter_streams(root, {"truth", "line", "line_image", "events"}):
+    for row in review_streams(root, {"truth", "line", "line_image", "events"}):
         if row["stream"] == "truth":
             poses.extend((row["t"], *row["pose"]))
             refs.extend((row["seq"], row["stamp_ns"], round(row["source_s"] * 1e9)))
@@ -443,10 +444,11 @@ def _stream(path, errors, expected=None):
     """A partial file leaves evidence gaps. Never fill them from an adjacent channel."""
     bad, first = 0, None
     try:
-        with path.open(encoding="utf-8") as stream:
+        cached = indexed(path)
+        with path.open(encoding="utf-8") if cached is None else nullcontext(cached) as stream:
             for i, line in enumerate(stream, 1):
                 try:
-                    row = json.loads(line)
+                    row = json.loads(line) if cached is None else line[1]
                     if not isinstance(row, dict):
                         raise TypeError("缺少对象")
                     if expected is not None:

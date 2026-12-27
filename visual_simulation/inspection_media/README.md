@@ -110,6 +110,31 @@ archive="visual_simulation/local/ue-exchange/from-ubuntu/$name"
 
 `--own-archive` 仅接受一个小写 `b-images-批次-NNN.tar` 文件名和 64 位小写十六进制摘要。HZ 原件须先匹配该摘要，本机临时下载复核通过才会发布。同名同内容直接复用，异内容拒绝覆盖。普通 `pull` 继续只从 `from-hz` 取件。下载后可直接核验，或按上面的 `restore` 命令将所需原片补回记录目录。
 
+### 在存放原卷的主机核验
+
+全量 SITL 航次已结束且分卷带有航次、采集会话、场地、装配及计划身份时，可以只把请求送到原卷所在主机。保留每一卷、每张本地抓拍和完整曝光日志。旧卷缺必要字段、接收端不受信任、需要完整回取或无法取得独立摘要时，仍按上文逐卷取回核验。按需恢复单帧也仍要先验整卷。
+
+1. 在 Ubuntu 生成请求并记录程序打印的 SHA-256。通过获准的具名交接目录发送请求，经独立的已核实协作通道告知对端文件名和摘要。请求只含身份、尺寸、摘要和有序卷描述。
+2. 接收端使用同版本的 [核验器](volume_report.py) 和 [USTAR 读取器](originals.py)。仅验卷时，可把这两份源码放入独立目录的 `visual_simulation/inspection_media/`，两层各置空的 `__init__.py`。在该目录的包根下调用 Python 3.11+、NumPy 和 OpenCV。按磁盘与 CPU 余量指定 `--jobs`。每卷一次流式读取，核对 USTAR、交接单、内嵌索引、整卷和单图摘要，逐张解码并核对尺寸。中断时保留最后完成的 `partial.json`，另选新输出，用 `--resume 文件 当时打印的摘要` 续验。复核已完成卷的字节摘要后才复用。
+3. 接收端仅返回小报告及必要的失败样本，另经已核实通道确认**报告文件**的 SHA-256。发送端拒绝缺卷、卷序改变、请求或核验器错版、逐图结果不符、本机抓拍缺失或曝光缺项。报告可证明原片归档的核对情况，丢帧和业务失败仍按各自证据判定。
+
+```bash
+# 发送端
+.venv/bin/python -m visual_simulation.inspection_media.volume_report request "$record" job.json
+
+# 原卷所在主机，使用本机 Python 路径
+python -m visual_simulation.inspection_media.volume_report inspect job.json "$volumes" receipt.json \
+  --sha256 "$job_sha" --jobs 4
+
+# 发送端，一次核对并生成媒体报告、验收页与 replay/。指定本轮预期业务终态
+.venv/bin/python -m visual_simulation.inspection_review "$record" --output "$new_review" \
+  --original-report receipt.json "$receipt_sha" --verify-media 08 --with-replay
+```
+
+只验原片可用 `volume_report verify "$record" receipt.json --sha256 "$receipt_sha"`。单独运行媒体核验或 UE 回放导出也可用 `--original-report 文件 摘要`，与 `--original-volumes` 二选一。不要把收到的报告自行求哈希后当成交接方的独立凭据。该机制依赖可信验卷端和交接通道，无法代替对不可信来源的本地实物核验。
+
+多件交付可用 `python -m visual_simulation.ue.exchange push --task 10 文件名1 文件名2`，或在同一 `with exchange.Batch() as batch` 内向 `exchange.transfer` 传入 `batch=batch`。严格检查每个具名文件、专线与主机身份。断线后下一件重新预检，回执丢失时先查同名件，禁止自动重发。取回自己的原卷仍按单件指定独立摘要。
+
 ### 多路写入积压
 
 每路归档和录像队列各按 15 秒的采样数限制。媒体在渲染前登记应收序号，故 `pending_capacity` 还包含渲染限额、一张正在写入的原片和一次预登记。检查 `per_camera` 中的 `pending_peak`、`queue_peak` 及 `losses`。录像区间内，已保留的原片仍可能因移交或编码失败而缺少录像。区间外的导航曝光也有独立的缺失计数。只在同一会话、相机和曝光序号范围内比较。

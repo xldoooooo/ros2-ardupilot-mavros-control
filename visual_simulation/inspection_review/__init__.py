@@ -164,7 +164,7 @@ def _media(root, folder, output, summary, specs, rig_hash, plan_hash, stamps, is
         if not spec["outputs"]["record"]:
             continue
         item = receipts.get(name) or {}
-        product = video_product(name, item, folder, output, stamps, rig_hash)
+        product = video_product(name, item, folder, output, stamps, rig_hash, spec)
         product["required"] = spec["required"]
         products[name] = product
     events = []

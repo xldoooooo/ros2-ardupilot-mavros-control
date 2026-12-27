@@ -6,6 +6,7 @@ from pathlib import Path
 
 from ..recording import sha256
 from ..report import _link, _read
+from ..review_inputs import shared_video
 from .evidence import local_file, rows_of
 
 
@@ -108,7 +109,7 @@ def coverage_rows(plan, score):
     return result
 
 
-def video_product(name, item, folder, output, stamps, rig_hash):
+def video_product(name, item, folder, output, stamps, rig_hash, spec=None):
     """Reconcile indexed PTS, source identities and actual MP4 bytes with the recorder."""
     fields = (
         "expected",
@@ -142,10 +143,15 @@ def video_product(name, item, folder, output, stamps, rig_hash):
     if frames and frames != directory / "frames.jsonl":
         frames = None
         issues.append("录像索引错路")
+    decoded = shared_video(video)
     if not video:
         issues.append("录像文件缺失或路径越界")
-    elif not item.get("video_sha256") or sha256(video) != item["video_sha256"]:
+    elif not item.get("video_sha256") or (decoded.digest if decoded else sha256(video)) != item["video_sha256"]:
         issues.append("录像摘要缺失或不符")
+    if decoded and spec:
+        if decoded.size != (spec["width"], spec["height"]) or decoded.codec != spec["outputs"]["codec"]:
+            issues.append("已解码录像与冻结装配的尺寸或编码不符")
+        product.update(decoded_frames=len(decoded.pts), decoded_size=decoded.size, decoded_codec=decoded.codec)
     movie_verified = not issues
     if not frames:
         issues.append("逐帧索引缺失或路径越界")
@@ -174,6 +180,7 @@ def video_product(name, item, folder, output, stamps, rig_hash):
                 or row.get("camera_id") != name
                 or row.get("rig_hash") != rig_hash
                 or pts is None
+                or (decoded and (count >= len(decoded.pts) or type(pts) is not int or pts != decoded.pts[count]))
                 or pts != round((ns - base_ns) / 1e6)
                 or (prev_pts is not None and pts <= prev_pts)
                 or (prev_seq is not None and seq != prev_seq + 1)
@@ -185,7 +192,8 @@ def video_product(name, item, folder, output, stamps, rig_hash):
                 cap.pts_ms, cap.video = pts, video_url
             prev_seq, prev_pts = seq, pts
             count += 1
-    if not count or any(item.get(k) != count for k in ("expected", "received", "written", "decoded")):
+    if (not count or (decoded and count != len(decoded.pts))
+            or any(item.get(k) != count for k in ("expected", "received", "written", "decoded"))):
         issues.append("应收、实收、写入、解码和逐帧索引数量不匹配或为空")
     if mismatches:
         issues.append(f"{mismatches} 条索引与曝光、序号或 PTS 不符")

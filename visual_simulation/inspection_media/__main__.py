@@ -3,6 +3,7 @@
 import argparse
 import json
 import math
+from contextlib import nullcontext
 from pathlib import Path
 
 import av
@@ -13,8 +14,9 @@ from ground_station_core.upstream.mapping import parse_command
 
 from ..recording import sha256
 from ..replay import recording_inputs
+from ..review_inputs import current, review_streams, shared_record
 from .gimbal import FPS, HEIGHT, WIDTH
-from .originals import verify_volumes
+from .originals import add_source_options, source_proof
 from .rounds import REJECTED, aggregate
 from .storage import _verify_rejected_photo, _verify_rejected_video
 
@@ -112,29 +114,25 @@ def _flight(record, frames, summary):
     last_status = {}
     start = summary.get("start_t", -math.inf)
     end = summary.get("end_t", math.inf)
-    with (record / "timeline.jsonl").open("rb") as timeline:
-        for line in timeline:
-            if b'"truth"' not in line and b'"events"' not in line and b'"status"' not in line:
-                continue
-            item = json.loads(line)
-            if not start <= item["t"] <= end:
-                continue
-            if item["stream"] == "status":
-                last_status = item
-            if item["stream"] == "events":
-                events.append(item)
-            if item["stream"] == "truth":
-                sample = exposures.pop(item["stamp_ns"], None)
-                if sample:
-                    if summary.get("rig_hash"):
-                        matched = (sample["frame"] == item["seq"] and sample["source_s"] == item["source_s"]
-                                   and sample["t"] == item["t"])
-                        if "fdm_arrival_ns" in sample:
-                            matched = matched and sample["fdm_arrival_ns"] == item["arrival_ns"]
-                        sample["pose"] = item["pose"]
-                    else:
-                        matched = all(sample[k] == item[k] for k in ("source_s", "arrival_ns", "pose"))
-                    _require(matched, f"曝光与动力学真值不符 {sample['frame']}")
+    for item in review_streams(record, ("truth", "events", "status")):
+        if not start <= item["t"] <= end:
+            continue
+        if item["stream"] == "status":
+            last_status = item
+        if item["stream"] == "events":
+            events.append(item)
+        if item["stream"] == "truth":
+            sample = exposures.pop(item["stamp_ns"], None)
+            if sample:
+                if summary.get("rig_hash"):
+                    matched = (sample["frame"] == item["seq"] and sample["source_s"] == item["source_s"]
+                               and sample["t"] == item["t"])
+                    if "fdm_arrival_ns" in sample:
+                        matched = matched and sample["fdm_arrival_ns"] == item["arrival_ns"]
+                    sample["pose"] = item["pose"]
+                else:
+                    matched = all(sample[k] == item[k] for k in ("source_s", "arrival_ns", "pose"))
+                _require(matched, f"曝光与动力学真值不符 {sample['frame']}")
     _require(not exposures, "缺少云台曝光时刻的真值")
     return events, {key: last_status.get(key) for key in ("t", "armed", "on_ground", "mode", "autopilot")}
 
@@ -149,7 +147,7 @@ def _quantiles(values):
     return dict(zip(("median", "p95", "max"), np.percentile(values, [50, 95, 100]).round(3), strict=True))
 
 
-def _verify_round(record, manifest, root, summary, expected, require_search, originals):
+def _verify_round(record, manifest, root, summary, expected, require_search, originals, video_evidence):
     """Rejoin capture callbacks, exposures, media records and on-wire payloads by identity."""
     _require(summary["terminal"] == expected and summary == json.loads((root / "summary.json").read_text()),
              "终态或记录摘要不匹配")
@@ -161,7 +159,8 @@ def _verify_round(record, manifest, root, summary, expected, require_search, ori
     if rig:
         from .rig_review import receipts, tracks
 
-        frames, evidence = tracks(record, root, manifest, summary, route, originals=originals)
+        frames, evidence = tracks(record, root, manifest, summary, route, originals=originals,
+                                  video_evidence=video_evidence)
     else:
         frames = [json.loads(line) for line in (root / "gimbal.jsonl").read_text().splitlines()]
         _require(len(frames) == summary["frames"], "曝光数量不符")
@@ -307,8 +306,14 @@ def _verify_round(record, manifest, root, summary, expected, require_search, ori
             "search": [e["phase"] for e in phases], **timing}
 
 
-def verify(record, expected="08", *, require_search=False, originals=None):
+def verify(record, expected="08", *, require_search=False, originals=None, video_evidence=None):
     """Verify one old-style flight or all resident sorties, with independent identities."""
+    if video_evidence is None and (data := current(record)):
+        from .storage import VideoEvidence
+
+        if data.videos is None:
+            data.videos = VideoEvidence()
+        video_evidence = data.videos
     root = record / "media"
     manifest = json.loads((record / "manifest.json").read_text())
     summary = manifest["inspection"]
@@ -322,7 +327,7 @@ def verify(record, expected="08", *, require_search=False, originals=None):
     _require(originals is None or multi, "原片分卷只能用于多相机记录")
     plan = manifest["experiment"].get("inspection_rounds", [])
     if not plan:
-        result = _verify_round(record, manifest, root, summary, expected, require_search, originals)
+        result = _verify_round(record, manifest, root, summary, expected, require_search, originals, video_evidence)
         result["command_ids"] = [result["command_id"]]
         return _visible(result, identity)
     rows = manifest["inspections"]
@@ -347,7 +352,7 @@ def verify(record, expected="08", *, require_search=False, originals=None):
                      and all(row["endpoint"][k] == previous["endpoint"][k] for k in ("pid", "client", "port")),
                      "飞控或定位会话变化，票据或时间串轮")
         terminal = "0D" if row["scenario"] in REJECTED else "08"
-        checked = _verify_round(record, manifest, path, row, terminal, require_search, originals)
+        checked = _verify_round(record, manifest, path, row, terminal, require_search, originals, video_evidence)
         _require(checked["last_status"]["on_ground"] is True, "多轮任务缺少落地证据")
         checks.append(checked)
     ids = [r[k] for r in checks for k in ("stage_id", "command_id")]
@@ -363,12 +368,15 @@ def main():
     parser.add_argument("records", type=Path, nargs="+")
     parser.add_argument("--expected", choices=["08", "0D"], default="08")
     parser.add_argument("--require-search", action="store_true", help="复核共享下视、搜索移动与重拍")
-    parser.add_argument("--original-volumes", type=Path, help="按清单逐字节复核本地原片 TAR 分卷，可免解包")
+    add_source_options(parser)
     args = parser.parse_args()
+    if args.original_report and len(args.records) != 1:
+        parser.error("每份异地报告只能覆盖一个航次")
     results = []
     for path in args.records:
-        originals = verify_volumes(path, args.original_volumes) if args.original_volumes else None
-        results.append(verify(path, args.expected, require_search=args.require_search, originals=originals))
+        with shared_record(path) if args.original_report else nullcontext():
+            originals = source_proof(path, args)
+            results.append(verify(path, args.expected, require_search=args.require_search, originals=originals))
     ids = [identity for row in results for identity in row["command_ids"]]
     _require(len(set(ids)) == len(ids), "不同轮次复用同一个 03 UUID")
     print(json.dumps(results, ensure_ascii=False, indent=2))

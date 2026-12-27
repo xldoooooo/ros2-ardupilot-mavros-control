@@ -1,4 +1,4 @@
-"""Verify and selectively restore local 9B synthetic JPEG archives.
+"""Verify and selectively restore synthetic JPEG archives.
 
 Only a recording's own exposure log and digest-checked catalog authorize paths.
 No TAR member is passed to an extraction API or used as a filesystem destination.
@@ -14,7 +14,7 @@ import stat
 import tarfile
 from collections.abc import Mapping, Sequence
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
 
@@ -157,15 +157,25 @@ def _path(camera, seq, navigation):
     return f"{folder}/{seq+1:07d}.jpeg"
 
 
-def _add_part(record, part, navigation, files, names):
-    """Check one digest-bound sidecar against its declared camera ranges."""
+def _part_name(part, names):
+    """Validate the shared delivery descriptor before opening its index or volume."""
     name = part["name"]
     _require(_NAME.fullmatch(name) and name not in names and part["index"] == name[:-4] + ".json",
              f"归档包名、索引名无效或重复 {name}")
     names.add(name)
     _require(all(type(part[k]) is int and part[k] > 0 for k in ("bytes", "count"))
              and all(_DIGEST.fullmatch(part[k]) for k in ("sha256", "index_sha256")), f"归档摘要无效 {name}")
-    index = _document(record / part["index"], part["index_sha256"])
+
+
+def _add_part(record, part, navigation, files, names):
+    """Check one digest-bound sidecar against its declared camera ranges."""
+    _part_name(part, names)
+    _add_index(_document(record / part["index"], part["index_sha256"]), part, navigation, files)
+
+
+def _add_index(index, part, navigation, files):
+    """One index format for local sidecars and their exact copies inside the USTAR."""
+    name = part["name"]
     _require(type(index["version"]) is int and index["version"] == 1 and isinstance(index["files"], list)
              and len(index["files"]) == part["count"], f"索引版本或数量不符 {name}")
     first, last = {}, {}
@@ -192,7 +202,7 @@ def _prefix(document):
     return size, digest
 
 
-def _exposures(record, catalog, files, navigation, session):
+def _exposures(record, catalog, files, navigation, session, visit=None, shared=None):
     """Make one streaming pass over the actual session log, including unarchived rows."""
     limits, checkpoints = {}, {}
     for part in catalog["archives"]:
@@ -203,7 +213,11 @@ def _exposures(record, catalog, files, navigation, session):
     pending = set(files)
     digest = hashlib.sha256()
     offset = 0
-    with _read(record / "exposures.jsonl") as stream:
+    log = record.absolute() / "exposures.jsonl"
+    entries = []
+    if shared:
+        shared.guard(log)
+    with _read(log) as stream:
         for line in stream:
             digest.update(line)
             offset += len(line)
@@ -211,7 +225,13 @@ def _exposures(record, catalog, files, navigation, session):
                 _require(line.endswith(b"\n") and digest.hexdigest() == checkpoints.pop(offset),
                          f"曝光日志前缀未换行或摘要不符 {offset}")
             row = _json(line)
+            if shared:
+                _require(line.endswith(b"\n"), "曝光日志行不完整")
+                entries.append((offset - len(line), row))
             path = _path(row["camera_id"], row["seq"], navigation)
+            if visit is not None:
+                _require(line.endswith(b"\n"), "曝光日志行不完整")
+                visit(row, files.get(path))
             if path not in files and row.get("path") not in files:
                 continue
             _require(path in pending and row["status"] == "ok" and row["path"] == path
@@ -222,11 +242,25 @@ def _exposures(record, catalog, files, navigation, session):
     _require(not checkpoints, "曝光日志前缀未落在完整行尾")
     _require(digest.hexdigest() == catalog["exposures_sha256"], "曝光日志摘要不符")
     _require(not pending, f"缺少 {len(pending)} 条归档曝光")
+    if shared:
+        shared.guard(log)
+        shared.indexes[log] = entries
+        shared.digests[log] = digest.hexdigest()
 
 
-def load_archive(record: Path) -> ArchiveIndex:
+def load_archive(record: Path, *, visit=None) -> ArchiveIndex:
     """Verify the entire catalog against a local SITL record without reading any TARs."""
+    from ..review_inputs import current
+
     record = Path(record)
+    shared = current(record)
+    if shared:
+        shared.guard(shared.root / "original-archive.json")
+        if visit is None and shared.catalog is not None:
+            shared.guard(shared.root / "exposures.jsonl")
+            for part in shared.catalog.archives:
+                shared.guard(shared.root / part["index"])
+            return shared.catalog
     try:
         manifest = _document(record / "manifest.json")
         catalog = _document(record / "original-archive.json")
@@ -243,15 +277,20 @@ def load_archive(record: Path) -> ArchiveIndex:
         archives = catalog["archives"]
         _require(isinstance(archives, list) and archives, "归档清单为空")
         for part in archives:
+            if shared and _NAME.fullmatch(part["name"]):
+                shared.guard(shared.root / (part["name"][:-4] + ".json"))
             _add_part(record, part, navigation, files, names)
-        _exposures(record, catalog, files, navigation, session)
-        return ArchiveIndex(archives, files, rig_hash, catalog["exposures_sha256"],
-                            manifest.get("scene", {}).get("layout_hash"))
+        _exposures(record, catalog, files, navigation, session, visit, shared)
+        index = ArchiveIndex(archives, files, rig_hash, catalog["exposures_sha256"],
+                             manifest.get("scene", {}).get("layout_hash"))
+        if shared:
+            shared.catalog = index
+        return index
     except (KeyError, TypeError, AttributeError, RecursionError) as exc:
         raise ValueError(f"归档索引字段无效 {exc}") from exc
 
 
-def _scan(stream, part, catalog, selected):
+def _scan(stream, part, catalog, selected, *, inspection=None):
     """Read plain USTAR blocks only. Reject aliases, extensions and concatenated archives."""
     total = hashlib.sha256()
     expected = {p for p, item in catalog.files.items() if item.archive == part["name"]}
@@ -290,14 +329,29 @@ def _scan(stream, part, catalog, selected):
                      and "layout_hash" in note
                      and (catalog.layout_hash is None or note["layout_hash"] == catalog.layout_hash),
                      "归档交接说明与记录不符")
+            if inspection is not None:
+                inspection.check_note(note)
+        elif inspection is not None and name == part["index"]:
+            # The receiver has only the small flight descriptor. Trust the embedded
+            # index only after matching its exact bytes to the sender's digest.
+            _require(size <= 16 * _CHUNK, "远端分卷内索引过大")
+            data = take(size)
+            _require(hashlib.sha256(data).hexdigest() == part["index_sha256"], "TAR 内索引副本摘要不符")
+            _add_index(_json(data), part, inspection.navigation, catalog.files)
+            expected.update(catalog.files)
         else:
             if name in selected:
                 offsets[name] = (stream.tell(), size)
             digest = hashlib.sha256()
+            if inspection is not None:
+                _require(size <= 64 * _CHUNK, f"分卷 JPEG 过大 {name}")
+                jpeg = bytearray()
             left, start, end = size, b"", b""
             while left:
                 chunk = take(min(_CHUNK, left))
                 digest.update(chunk)
+                if inspection is not None:
+                    jpeg.extend(chunk)
                 start = start or chunk[:2]
                 end = end[-1:] + chunk[-2:]
                 left -= len(chunk)
@@ -306,6 +360,8 @@ def _scan(stream, part, catalog, selected):
             else:
                 _require(start == b"\xff\xd8" and end.endswith(b"\xff\xd9")
                          and digest.hexdigest() == catalog.files[name].sha256, f"TAR 原片摘要不符 {name}")
+                if inspection is not None:
+                    inspection.image(catalog.files[name], jpeg)
         _require(not take(-size % _BLOCK).strip(b"\0"), "TAR 填充区无效")
     _require(not expected, f"TAR 缺少 {len(expected)} 个成员")
     _require(total.hexdigest() == part["sha256"], "TAR 整包摘要不符")
@@ -323,11 +379,12 @@ def _freeze(value):
 
 @dataclass(frozen=True, slots=True, init=False)
 class VerifiedOriginals:
-    """In-memory evidence from one complete, ordered pass over the actual volumes."""
+    """Evidence from a complete, ordered local pass or its pinned receiver transcript."""
 
     record: Path
     catalog: ArchiveIndex
     _sizes: Mapping[str, int]
+    _local: Mapping = field(compare=False, repr=False)  # Optional per-host decode cache.
 
     def __init__(self, record, volumes):
         catalog = load_archive(record)
@@ -343,11 +400,27 @@ class VerifiedOriginals:
             with _read(path) as stream:
                 offsets = _scan(stream, part, catalog, catalog.files)
             sizes.update((name, size) for name, (_, size) in offsets.items())
+        self._bind(root, catalog, sizes)
+
+    def _bind(self, root, catalog, sizes, local=None):
         _require(sizes.keys() == catalog.files.keys(), "实测原片与分卷清单不符")
-        frozen = replace(catalog, archives=_freeze(catalog.archives), files=MappingProxyType(catalog.files))
+        frozen = replace(catalog, archives=_freeze(catalog.archives), files=MappingProxyType(dict(catalog.files)))
         object.__setattr__(self, "record", root)
         object.__setattr__(self, "catalog", frozen)
         object.__setattr__(self, "_sizes", MappingProxyType(sizes))
+        object.__setattr__(self, "_local", MappingProxyType(local or {}))
+
+    def has_local(self, record, row):
+        """A prior decode covers only the same bytes, file identity and camera dimensions."""
+        if (proof := self._local.get(row["path"])) is None or "width" not in row or "height" not in row:
+            return False
+        check_record(record, self)
+        with _read(Path(record) / row["path"]) as stream:
+            _require(_local_id(stream, row) == proof, f"本机原片或曝光已变更 {row['path']}")
+            if os.name == "nt":
+                _require(hashlib.file_digest(stream, "sha256").hexdigest() == row["sha256"],
+                         f"本机原片摘要不符 {row['path']}")
+        return True
 
     def require(self, record, name, camera, seq, sha256, size):
         """Return the verified volume only for an exact exposure in this recording."""
@@ -372,11 +445,33 @@ def verify_volumes(record, volumes) -> VerifiedOriginals:
     return VerifiedOriginals(record, volumes)
 
 
+def add_source_options(parser):
+    """The same two evidence sources are available to each offline consumer."""
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--original-volumes", type=Path, help="按清单逐字节复核本地原片 TAR 分卷")
+    source.add_argument("--original-report", nargs=2, metavar=("FILE", "SHA256"),
+                        help="异地验卷报告及验卷端经独立交接通道确认的 SHA-256")
+
+
+def source_proof(record, args):
+    if args.original_report:
+        from .volume_report import verify
+
+        return verify(record, *args.original_report)[0]
+    return verify_volumes(record, args.original_volumes) if args.original_volumes else None
+
+
 def check_record(record, originals):
     """Reject a catalog, another session or an alias passed in place of verified bytes."""
     if originals is not None and (type(originals) is not VerifiedOriginals
                                   or Path(record).absolute() != originals.record):
         raise ValueError("需要本航次实测的 VerifiedOriginals 和无别名的记录路径")
+
+
+def _local_id(stream, row):
+    info = os.fstat(stream.fileno())
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns,
+            row["camera_id"], row["seq"], row["sha256"], row["jpeg_bytes"], row["width"], row["height"])
 
 
 def verify_original(record, row, originals=None):
@@ -387,6 +482,10 @@ def verify_original(record, row, originals=None):
     _require(not path.anchor and ".." not in path.parts and path.as_posix() == name
              and ":" not in name and "\\" not in name,
              f"原片路径异常 {name}")
+    if originals is not None:
+        check_record(record, originals)
+        if originals.has_local(record, row):
+            return None
     try:
         stream = _read(record / path)
     except FileNotFoundError:

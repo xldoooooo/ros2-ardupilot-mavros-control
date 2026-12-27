@@ -299,7 +299,7 @@ def test_freeze_does_not_stop_recording_and_refresh_catches_up(window, tmp_path)
 
 
 def test_archive_directory_is_optional_and_scoped_to_the_current_export(window, tmp_path, monkeypatch):
-    from PySide6.QtWidgets import QFileDialog, QMessageBox
+    from PySide6.QtWidgets import QFileDialog, QInputDialog, QMessageBox
 
     camera = load_camera("refresh")
     history = tmp_path / "history"
@@ -317,6 +317,15 @@ def test_archive_directory_is_optional_and_scoped_to_the_current_export(window, 
     assert [name for name, _ in calls] == ["visual_simulation.ue.record", *["visual_simulation.inspection_review"] * 2]
     assert all(args[-2:] == ["--original-volumes", str(tmp_path)] for _, args in calls[:2])
     assert "--original-volumes" not in calls[-1][1] and "--verify-images" in calls[-1][1]
+    answers = iter([buttons.Open, buttons.Open])
+    path = str(tmp_path / "receiver.json")
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *_: (path, ""))
+    prompts = iter([("", False), ("f" * 64, True)])
+    monkeypatch.setattr(QInputDialog, "getText", lambda *_: next(prompts))
+    window.derive("ue.record")
+    window.derive("inspection_review", with_replay=True)
+    assert len(calls) == 4 and "--with-replay" in calls[-1][1]
+    assert calls[-1][1][-3:] == ["--original-report", path, "f" * 64]
 
 
 def test_clone_sitl_settings_and_inspect_cli_without_starting_it(window, tmp_path, monkeypatch):

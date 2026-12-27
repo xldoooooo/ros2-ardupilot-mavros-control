@@ -55,6 +55,10 @@
   --original-volumes /path/to/volumes --output /path/to/review
 ```
 
+单航次还可使用[异地验卷报告](../inspection_media/README.md#在存放原卷的主机核验)。联合导出指定新目录，`--verify-media 08` 按正常业务终态逐帧重解并保存 `inspection_media.json`，`--with-replay` 在同级的 `replay/` 写出 UE 分卷。故障诊断可显式指定 `--verify-media 0D`，结果仍按实际情况显示失败。联合导出失败时，原航次和已生成的其他独立报告不变。
+
+[共享读取](../review_inputs.py)只在一次已结束的航次核验中生效。按原始顺序读取曝光、录像索引和时间线，共用原片摘要、视频尺寸、实际编码和完整 PTS。录像写入时的检查、离线验收和异常调查分别进行。独立打开窗口或再次验收会重新核对来源。文件在核验中改变时停止发布，不长期保存跨运行的通过标志。
+
 若磁盘只能容纳部分分卷，可用媒体模块 [verify_volumes](../inspection_media/originals.py) 顺序读卷，再将同一个内存结果传给 `generate([record], output, originals=proof)`、媒体核验和 UE 导出。更换航次、修改索引或只提供历史回执均不能作为本次实测。
 
 ## 维护

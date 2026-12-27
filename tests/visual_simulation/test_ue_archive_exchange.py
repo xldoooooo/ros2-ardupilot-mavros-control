@@ -1,11 +1,15 @@
 """Exercise the fixed HZ producer-directory recovery path with a simulated cable only."""
 
+import base64
 import hashlib
 import os
 import shlex
+import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 from types import SimpleNamespace
-from unittest.mock import ANY, Mock, patch
+from unittest.mock import ANY, MagicMock, Mock, patch
 
 import pytest
 
@@ -243,3 +247,119 @@ def test_task_rejects_unsafe_numbers_paths_and_redirects_before_preflight(tmp_pa
     with pytest.raises(ValueError, match="符号链接"):
         exchange.transfer("pull", _NAME, task=10)
     assert not cable.mock_calls
+
+
+@pytest.fixture
+def batch_cable(tmp_path, monkeypatch):
+    """Inspect the real OpenSSH argument construction, never starting a subprocess."""
+    state = SimpleNamespace(masters=[], calls=[], marker="HZ-CABLE-OK", sha=_SHA, overlap=None)
+    state.route = Mock(return_value=" dev enp5s0 ")
+    outgoing = tmp_path / "Task10/from-ubuntu"
+    outgoing.mkdir(parents=True)
+    for name in (_NAME, "second.tar"):
+        (outgoing / name).write_bytes(_DATA)
+
+    def socket_path(args):
+        assert {"HostName=10.10.10.2", "BindAddress=10.10.10.1", "HostKeyAlias=192.168.112.162",
+                "StrictHostKeyChecking=yes", "BatchMode=yes", "ClearAllForwardings=yes"} <= set(args)
+        control, = [Path(arg.split("=", 1)[1]) for arg in args if arg.startswith("ControlPath=")]
+        assert control.is_absolute() and control.parent.stat().st_mode & 0o777 == 0o700
+        return control
+
+    def script(args):
+        text = base64.b64decode(args[-1].split()[-1]).decode("utf-16-le")
+        assert text.startswith(exchange.hz.GUARD)
+        return text
+
+    def start(args, **kwargs):
+        assert "ControlMaster=yes" in args and "ControlPersist=no" in args and "ProxyCommand=none" in args
+        assert "HZ-CABLE-OK" in script(args) and kwargs["stdin"] == subprocess.PIPE
+        master = MagicMock()
+        master.__enter__.return_value = master
+        master.control = socket_path(args)
+        master.stdout.readline.return_value = state.marker + "\n"
+        master.poll.return_value = None
+        state.masters.append(master)
+        return master
+
+    def run(args, **kwargs):
+        assert "ProxyCommand=/bin/false" in args and "ControlMaster=no" in args and kwargs["check"]
+        control = socket_path(args)
+        if args[0] == "sftp":
+            op = kwargs["input"].split()[0]
+            if op == "ls":
+                assert "SHA256SUMS.txt" in kwargs["input"] and "Build.bat" in kwargs["input"]
+        else:
+            command = script(args)
+            op = "hash" if "$target=" in command else "mkdir" if "New-Item" in command else "publish"
+            if op == "hash":
+                assert "ReparsePoint" in command and "Task10/from-ubuntu" in command
+                if state.overlap:
+                    state.overlap.wait()
+        state.calls.append((control, op))
+        if op == "publish":
+            assert "[IO.File]::Move" in command and _SHA in command
+            state.sha = _SHA  # The server committed the upload before the reply was lost.
+            raise subprocess.CalledProcessError(255, args)
+        return SimpleNamespace(stdout=state.sha)
+
+    monkeypatch.setattr(exchange, "LOCAL", tmp_path)
+    monkeypatch.setattr(subprocess, "check_output", state.route)
+    monkeypatch.setattr(subprocess, "Popen", start)
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(Path, "is_socket", lambda path: any(path == m.control for m in state.masters))
+    return state
+
+
+def test_batch_cli_reuses_the_cable_only_after_validating_all_names(batch_cable):
+    for names in ([_NAME, _NAME], [_NAME, "../bad.json"]):
+        with pytest.raises(SystemExit):
+            exchange.main(["push", "--task", "10", *names])
+    with pytest.raises(SystemExit):
+        exchange.main(["pull", "--own-archive", _SHA, _NAME, "second.tar"])
+    assert not batch_cable.masters
+    exchange.main(["push", "--task", "10", _NAME, "second.tar"])
+    master, = batch_cable.masters
+    assert batch_cable.calls == [(master.control, op) for op in ("ls", "hash", "hash")]
+
+
+def test_batch_shares_only_preflight_and_rechecks_after_disconnect(batch_cable):
+    state = batch_cable
+    with exchange.Batch() as batch:
+        state.overlap = Barrier(2, timeout=10)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            jobs = [pool.submit(exchange.transfer, "push", name, task=10, batch=batch) for name in (_NAME, "second.tar")]
+            assert [job.result() for job in jobs] == [_SHA, _SHA]
+        first, = state.masters
+        assert state.calls == [(first.control, op) for op in ("ls", "hash", "hash")]
+        state.overlap = None
+        first.poll.return_value = 255
+        state.marker = "wrong host"
+        with pytest.raises(RuntimeError, match="核验"):
+            exchange.transfer("push", _NAME, task=10, batch=batch)
+        assert state.route.call_count == len(state.masters) == 2 and len(state.calls) == 3
+        state.route.return_value = " dev wlan0 "
+        with pytest.raises(RuntimeError, match="wlan0"):
+            exchange.transfer("push", _NAME, task=10, batch=batch)
+        assert len(state.masters) == 2
+    state.masters[-1].terminate.assert_called_once()
+    assert all(not master.control.parent.exists() for master in state.masters)
+
+
+def test_batch_never_replays_a_lost_publish_reply(batch_cable):
+    state = batch_cable
+    state.sha = ""
+    with exchange.Batch() as batch:
+        with pytest.raises(RuntimeError, match="未重投"):
+            exchange.transfer("push", _NAME, task=10, batch=batch)
+        first, = state.masters
+        assert state.calls == [(first.control, op) for op in ("ls", "hash", "mkdir", "put", "publish")]
+        assert exchange.transfer("push", _NAME, task=10, batch=batch) == _SHA
+        second = state.masters[1]
+        assert first.control != second.control and state.route.call_count == 2
+        assert state.calls[5:] == [(second.control, "ls"), (second.control, "hash")]
+    for master in state.masters:
+        master.terminate.assert_called_once()
+        master.__exit__.assert_called_once()
+    with pytest.raises(RuntimeError, match="Batch"):
+        exchange.transfer("push", _NAME, task=10, batch=batch)
