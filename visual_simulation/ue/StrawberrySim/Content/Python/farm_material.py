@@ -134,6 +134,8 @@ def build(name, *, still=False):
         coord = uv(0, -515)
         if crop:
             exhibit = scalar("Exhibit", 0, 330)
+            palette = scalar("LeafPalette", 0, -1510)
+            tag = node("VertexColor", -1600, -1310)
         else:
             hall = scalar("Hall", 0, 450)
             # The blower has continuous arc-length UVs but a flat height tile (58).
@@ -151,7 +153,13 @@ def build(name, *, still=False):
         if crop:
             inputs["Heights"] = node("TextureObjectParameter", -1830, -680, parameter_name="Relief", texture=default)
             if name == "Plant":
-                inputs.update(Detail=relief, Exhibit=exhibit, Centered=scalar("Centered", 0, -310))
+                # The green sepals on a flower borrow the blade texture.
+                # Only actual blades in the Fuyang palette get the matte finish.
+                blade = custom(-1480, """float cell = dot(floor(Coord * 8),float2(1,8));
+                               bool leaf = (Kind.y == 3 || Kind.y == 13) && cell >= 48 && cell <= 51;
+                               return leaf && round(Tag * 255.) != 254 ? Exhibit * Palette : 0;""", 1,
+                               Kind=kind, Coord=coord, Tag=(tag, "A"), Exhibit=exhibit, Palette=palette)
+                inputs.update(Detail=relief, Exhibit=exhibit, Centered=scalar("Centered", 0, -310), Blade=blade)
             else:
                 macro = custom(-1920, (SHADERS / "BerryDetail.ush").read_text(),
                                Coord=coord, Enabled=scalar("BerryDetail", 0, -1930))
@@ -186,7 +194,6 @@ def build(name, *, still=False):
             cluster = node("PerInstanceCustomData", -1740, 900, data_index=0)
             season = node("PerInstanceCustomData", -1740, 1000, data_index=1 if name == "Plant" else 2)
             shade = (SHADERS / "Pigment.ush").read_text()
-            tag = node("VertexColor", -1600, -1310)
             # The default VertexColor output is RGB. Only alpha preserves
             # a per-leaf byte without the mesh builder's sRGB conversion.
             tags = ({"BerryTag": tag} if name == "Berry" else
@@ -195,10 +202,11 @@ def build(name, *, still=False):
                              Albedo=atlas, Relief=relief, Cluster=cluster, Season=season, First=first,
                              Joint=joint, Kind=kind, Coord=coord, Exhibit=exhibit,
                              Cool=scalar("LeafCool", 0, -1380),
-                             LeafPalette=scalar("LeafPalette", 0, -1510), **tags)
+                             LeafPalette=palette, **tags)
             pigment = custom(-1080, "return Surface.rgb;", Surface=surface)
-            put(custom(-850, "return Surface.a;", 1, Surface=surface), "ROUGHNESS")
             if name == "Plant":
+                put(custom(-850, "return min(.95, Surface.a + .13 * Blade);", 1,
+                           Surface=surface, Blade=blade), "ROUGHNESS")
                 # Lumen adds reflected and transmitted diffuse light. Limit the
                 # green return towards the ceiling while retaining its luminance.
                 chroma = scalar("LeafReturnChroma", 1, -334)
@@ -232,9 +240,10 @@ def build(name, *, still=False):
                            Kind=kind, Scatter=scalar("LeafScatter", 1, -42),
                            PaleFactor=scalar("LeafPaleScatter", 1, -188))
                 put(leaf_return(0, through), "SUBSURFACE_COLOR")
-                put(custom(110, "return Spec * (Kind.y == 13 ? .78 : 1);", 1,
-                           Kind=kind, Spec=scalar("LeafSpecular", .25, 110)), "SPECULAR")
+                put(custom(110, "return Spec * (Kind.y == 13 ? .78 : 1) * (1 - .67 * Blade);", 1,
+                           Kind=kind, Spec=scalar("LeafSpecular", .25, 110), Blade=blade), "SPECULAR")
             else:
+                put(custom(-850, "return Surface.a;", 1, Surface=surface), "ROUGHNESS")
                 put(pigment, "BASE_COLOR")
                 put(custom(-180, """float3 pulp = lerp(Albedo,Pigment,saturate(abs(Season)-1));
                            return pulp * float3(1,.6,.46) * Relief.b;""",

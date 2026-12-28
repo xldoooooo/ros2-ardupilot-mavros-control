@@ -44,6 +44,10 @@ print([i.size // 3 for v, i in levels], len(meta['plants']), meta['leaf_area_m2'
 
 `_leaf_width` 控制宽肩和偏斜的叶基。近景 `_folds` 每齿用四段轮廓，在圆头处加密。沿用四张叶片扫描纹理，翻转纹理时一起交换左右脉序，叶缘凹口同步裁入纹理。换图后要分别核对 `_RIBS` 的两排脉槽和 `_MARGIN_V` 的侧脉末端。六米样板沿用原微距网格，只变化小叶 UV，以保持花果避让路径。
 
+整厂的中脉在叶柄和叶尖之间拱起，叶肩沿侧脉下凹，叶缘向外回卷。靠近基质的叶片少卷。对受挤压至任一轴不足原长四分之一的小叶，中档保留原截面以避免翻面。候选姿态无法同时避开所有细梗时，优先避开花瓣和果面。
+
+下垂果串在分叉处试生一支带苞侧梗，沿用果串关节。已有果实与新梗尖的间距不足时不生成。它不占用花果筛选序号，也不新增停靠点。整厂果萼在 `fruit._calyx` 中按 `aisle` 区分，适当展开两轮萼片，保留萼片数和果皮定位。
+
 按[部件库说明](site_art.md)重新导出整厂数据，旧包不会自动更新。用 `test_ue_crops.py` 检查定型后的小叶朝向、叶基和脉纹，用 `test_ue_crop_detail.py` 和 `test_ue_site_art.py` 检查细节级及整库净空。
 
 ## 单果轮廓与转色
@@ -86,4 +90,6 @@ $runs = "F:\UE\Benchmarks\Task9\Art-Berry-$(Get-Date -Format yyyyMMdd-HHmmss)"
 
 测试 `test_full_trifoliates_retain_both_upright_and_outward_growth` 从基质上方 1 mm 向上投射到 Z=100 mm，分别检查全槽与距株根 65 mm 内的低叶遮盖。槽段两端各取 120 mm，向对应架端和通道方向斜投射。另用 `test_low_leaf_spans_the_open_corner_of_the_end_tray` 检查两端首末簇在没有相邻槽段遮挡时的低叶尖位置和前角遮盖。上述数值反映近档叶背网格的几何覆盖，实显还需检查对应机位的光照、遮挡与叶片摆动。
 
-整厂富阳纯草莓展示按四张固有色样本分别调整叶片反射率，并将较浅的第 50 格图块透射增益乘以 0.88。可用 `-LeafPaleScatter=1` 单独还原透射，或用 `-LeafPalette=0` 同时还原两项。两者仅在对应展示材质中使用。每米株数、灯功率、科学相机的标定和原生数据均不变。
+富阳纯草莓展示使用 `LeafPalette`。四张扫描样本分别校正后，在 `Pigment.ush` 中对线性反射色和透射共用的色素调色。材质图按第 48～51 格、叶面类型及顶点色 A 排除花果组织，叶片镜面强度乘 0.33，粗糙度加 0.13。`Relief.ush` 让正面脉槽对应背面凸脉。第 50 格的透射系数以全厂 Service 档的 0.8 为准。
+
+对照时可用 `-LeafPaleScatter=1` 单独还原第 50 格透射，或用 `-LeafPalette=0` 关闭这一组材质调整。几何仍取当前展示库。改完材质按 [UE 说明](README.md) 用 `-Materials -Options @('-CropMaterials')` 同步重建动态和静止材质。复拍富阳用 `-Site=fuyang -SiteMaximum -FarmHardware -Levels=1+1+1+1+1+1+1+1+1+1+1+1+0.4`，每廊两侧各六层补光全开，顶灯 40%。避开会重置为全开的 `-SiteFullLights` 和 `-ExploreAisle`。

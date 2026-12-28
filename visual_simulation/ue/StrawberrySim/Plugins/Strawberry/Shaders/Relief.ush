@@ -19,6 +19,8 @@ float cell = dot(floor(Coord * 8), float2(1,8));
 float scale = Kind.y == 5 ? .18 : (Kind.y == 3 || Kind.y == 13) ? .075 : .008;
 #if FARM_PLANT
 if (cell >= 48 && cell <= 51) scale = lerp(scale, .125, Exhibit);
+// The same scanned groove is raised on the reverse of the thin blade.
+scale = lerp(scale, Kind.y == 13 ? -.115 : .172, Blade);
 #else
 // Displacement range in cm. The height channels are calibrated per scan.
 if (Hall > 0)

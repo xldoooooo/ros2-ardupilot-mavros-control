@@ -74,7 +74,14 @@ def test_still_graphs_share_pixel_inputs_without_motion_tables(monkeypatch, opti
             colour, = [n for n in graph.nodes if n.kind is ue.MaterialExpressionVertexColor]
             edges = ue.MaterialEditingLibrary.connect_material_expressions.call_args_list
             tags = [(channel, pin) for (src, channel, _, pin), _ in edges if src is colour]
-            assert tags == ([("A", "LeafTag")] if model == "M_Plant" else [("", "BerryTag")])
+            assert tags == ([("A", "Tag"), ("A", "LeafTag")] if model == "M_Plant" else [("", "BerryTag")])
+            if model == "M_Plant":
+                mask, = [dst for (src, _, dst, pin), _ in edges if src is colour and pin == "Tag"]
+                masked = [dst for (src, _, dst, pin), _ in edges if src is mask and pin == "Blade"]
+                outputs = ue.MaterialEditingLibrary.connect_material_property.call_args_list
+                channels = {pin for (src, _, pin), _ in outputs if any(src is node for node in masked)}
+                props = ue.MaterialProperty
+                assert channels == {props.MP_NORMAL, props.MP_SPECULAR, props.MP_ROUGHNESS}
             age = [n.default_value for n in graph.nodes if n.parameter_name == "LeafAge"]
             assert age == ([0] if model == "M_Plant" else [])
             specular = [n.default_value for n in graph.nodes if n.parameter_name == "SkinSpecular"]
@@ -165,6 +172,26 @@ def test_shelf_colour_is_local_to_exhibit_blades_and_skin(tmp_path, skin):
             return any(a.rgb != b.rgb) && a.a == b.a &&
                    all(shade(0,-1,cell,.42) == shade(0,1,cell,.42)) &&
                    all(shade(76,-1,41,.04) == shade(76,1,41,.04));
+        }}
+    """)
+
+
+@pytest.mark.parametrize("kind", [3, 13])
+def test_fuyang_pigment_increases_chroma_without_tinting_the_truss(tmp_path, kind):
+    shader = (SHADERS / "Pigment.ush").read_text(encoding="utf-8")
+    check_shader(tmp_path, f"""
+        #define FARM_SKIN 0
+        float4 shade(float LeafPalette, float code, float Exhibit) {{
+            float3 Albedo = float3(.05,.16,.03), Relief = float3(.59,.47,.42);
+            float First = 0, Cluster = 23, Cool = .52, Season = 0, LeafAge = 0, LeafTag = code / 255.;
+            float2 Joint = float2(4,1), Kind = float2(0,{kind}), Coord = float2(.5,6.5) / 8;
+            {shader}
+        }}
+        float main() : SV_Target {{
+            float4 a = shade(0,255,1), b = shade(1,255,1);
+            return b.g > b.r && b.r > b.b && b.b / b.g < a.b / a.g * .8 &&
+                   all(shade(1,255,0) == shade(0,255,0)) &&
+                   ({kind} != 3 || all(shade(1,254,1) == shade(0,254,1)));
         }}
     """)
 

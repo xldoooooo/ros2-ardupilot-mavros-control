@@ -355,7 +355,7 @@ def _skin(tile, lod, length, radius, rng, pigment, girth, variant, aisle=False):
     return p, normal, (_SLOTS[pigment] + local) / 8, faces
 
 
-def _calyx(lod, rng, tile, *, outer_only=False):
+def _calyx(lod, rng, tile, *, aisle=False, outer_only=False):
     """Alternate broad sepals and smaller bracts, curling each about its midrib."""
     rows, cols = ((16, 7), (6, 3), (3, 2))[lod]
     count = int(rng.integers(5, 7)) * 2
@@ -374,6 +374,11 @@ def _calyx(lod, rng, tile, *, outer_only=False):
     span = rng.uniform(.88, 1.04) + (.06 if young else 0.)
     length = span * vary(.85, 1.12) * (1 - .25 * short)
     width = rng.uniform(.18, .31) * vary(.82, 1.16) * (1 - .41 * short)
+    if aisle:
+        # Keep the second whorl visible between the larger sepals at
+        # walking distance, especially on the smaller, unripe fruits.
+        length *= (1.10 if young else 1.06) + .10 * short
+        width *= 1.08 + .12 * short
     lift = .16 * posture + vary(-.075, .075) + .16 * short
     turn = 1.70 * posture + vary(-.66, .68) + .18 * short
     # A constant-curvature arc allows a tip to turn fully upwards. The first
@@ -497,9 +502,9 @@ def berry_mesh(crown, axis, radius, tile, joint, root, tip, lod=0, seed=0, *, cl
     skin = _skin(tile, lod, np.linalg.norm(axis) / radius, radius, rng, pigment, girth, variant, aisle)
     layers = [skin]
     if not aisle or lod < 2:
-        layers.extend(_calyx(lod + int(aisle), rng, tile))
+        layers.extend(_calyx(lod + int(aisle), rng, tile, aisle=aisle))
     elif lod == 2:
-        layers.extend(_calyx(2, rng, tile, outer_only=True))
+        layers.extend(_calyx(2, rng, tile, aisle=True, outer_only=True))
     vertices = np.zeros((sum(len(layer[0]) for layer in layers), 14), dtype="<f4")
     indices, start = [], 0
     for points, normals, uv, faces in layers:

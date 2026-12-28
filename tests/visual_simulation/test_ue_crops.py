@@ -88,6 +88,22 @@ def test_strawberry_leaflet_bases_and_vein_registration(seed, tile):
             assert span[3 * 4:-1:4].mean() + .015 < span[3 * 4 + 2::4].mean()
 
 
+@pytest.mark.parametrize("seed,tile", enumerate(_MARGIN_V))
+def test_open_blade_has_rounded_folds_beside_a_smooth_midrib(seed, tile):
+    base = np.array([0., .15, .12])
+    tip = base - [0, .11, 0]
+    xyz, row, _, _, shape = strawberry_blade(base, tip, np.random.default_rng(seed), False)
+    p, t, _, _ = _folds(xyz, row, shape, 0, False, tile)
+    np.testing.assert_allclose(p[[0, -1], 3], [base, tip], atol=1e-8)
+    # Measure curvature independently of the uneven row spacing. Creases
+    # at 69% half-width should stand out without kinks in the central rib.
+    mix = ((t[1:-1] - t[:-2]) / (t[2:] - t[:-2]))[..., None]
+    chord = p[:-2] + mix * (p[2:] - p[:-2])
+    offset = np.linalg.norm(p[1:-1] - chord, axis=2)
+    assert np.quantile(offset[:, 3], .8) < .00025
+    assert np.all(np.quantile(offset[:, [1, 5]], .8, axis=0) > .00085)
+
+
 @pytest.mark.parametrize("seed,pose", [(0, 0), (1, 1)])
 def test_fitted_trifoliates_keep_the_two_sides_of_the_fork(seed, pose):
     levels, meta = crop_patch(seed=seed, leaf_pose=pose, density=1.)

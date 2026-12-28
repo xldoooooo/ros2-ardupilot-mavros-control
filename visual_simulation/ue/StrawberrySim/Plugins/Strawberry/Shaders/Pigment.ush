@@ -99,6 +99,9 @@ else if (foliar)
     // while retaining its vein contrast, hue and front-to-back differences.
     float gain = cell == 48 ? 0.901 : cell == 49 ? 1.238 : cell == 50 ? 0.714 : 1.056;
     pigment *= lerp(1., gain, saturate(LeafPalette * Exhibit));
+    // Keep the yellow-green of backlit tissue under the Fuyang rack LEDs.
+    // Apply in linear reflectance before transmission and senescence.
+    pigment *= lerp(1., float3(.87,.79,.32), saturate(LeafPalette * site));
     // The shelf and its neighbouring plants share a chlorophyll bias.
     // Both transmitted and reflected light use this same pigment.
     pigment *= 1 + site * Season * float3(.29,.155,-.075);

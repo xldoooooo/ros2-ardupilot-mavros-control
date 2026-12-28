@@ -113,6 +113,7 @@ class _Trusses:
         organs = ff[(fv[ff[:, 0], 13] == 4) | (ft == TILES.index("petal"))]
         edges = np.stack((organs, np.roll(organs, 1, axis=1)), axis=2).reshape(-1, 2)
         outer = np.unique(np.sort(edges, axis=1), axis=0)
+        self.organ_start = len(indices)
         self.ends = np.concatenate((v[indices, :3], fv[outer, :3]))
         self.lo = self.ends.min(axis=1)
         self.hi = self.ends.max(axis=1)
@@ -121,11 +122,13 @@ class _Trusses:
         lo, hi = xyz.min(axis=(0, 1)), xyz.max(axis=(0, 1))
         return not ((hi >= self.part_lo) & (lo <= self.part_hi)).all(axis=1).any()
 
-    def crosses(self, blade, shape):
+    def crosses(self, blade, shape, *, organs_only=False):
         from embreex.mesh_construction import TriangleMesh
         from embreex.rtcore_scene import EmbreeScene
 
         overlap = (self.hi >= blade.min(axis=0)) & (self.lo <= blade.max(axis=0))
+        if organs_only:
+            overlap[:self.organ_start] = False
         edges = self.ends[overlap.all(axis=1)]
         if not len(edges):
             return False
@@ -329,16 +332,21 @@ def _fit_blade(xyz, half, depth, overhang, height, trusses, canopy, sheltered, c
             cost[preferred] = checked
         pick = cost.argmin()
         best = paths[pick]
-        # Also check raised fans on narrow shelves. The inboard blossom
-        # can pass through a coarse triangle without touching its edges.
+        # A tightly packed fan may have no pose clear of every thin
+        # stalk. Prefer keeping the petals and fruit clear in that case.
         if trusses and (raised or overhang >= _HANGING_CLEARANCE) and trusses.crosses(best, xyz.shape[:2]):
+            clear_organs = None if trusses.crosses(best, xyz.shape[:2], organs_only=True) else pick
             for alt in np.argsort(cost, kind="stable")[1:40]:
                 if cost[alt] > cost[pick] + 3.2:
                     break
                 if not trusses.crosses(paths[alt], xyz.shape[:2]):
-                    pick = alt
-                    best = paths[pick]
+                    clear_organs = alt
                     break
+                if clear_organs is None and not trusses.crosses(paths[alt], xyz.shape[:2], organs_only=True):
+                    clear_organs = alt
+            if clear_organs is not None:
+                pick = clear_organs
+                best = paths[pick]
     if canopy:
         canopy.add(best)
     return best.reshape(xyz.shape), scales[pick]
@@ -503,8 +511,14 @@ def _folds(xyz, row, shape, lateral, droop, tile):
     # sends the margin through a preceding row.
     length = np.linalg.norm(center[-1] - center[0])
     center += (length * f - (center - center[0]) @ along)[:, None] * along
+    # Let the tip turn back independently of the main arch. Keep both
+    # attachment and tip fixed, and leave low rosette leaves more open.
+    free = np.clip((center[0, 2] - .035) / .07, 0., 1.)
+    bend = high * (.031 + .038 * np.sin(tau * f + 4.7 * shape))
+    center += (length * free * bend)[:, None] * up
     turn = .20 * lateral + .23 * sin(6.8 * shape)
     angle = turn * (.30 + .70 * high) + .18 * np.sin(5.8 * f + 3.4 * shape)
+    angle += free * high * .19 * np.sin(8.3 * f + 5.1 * shape)
     # Limit the combined bank of the scaffold and its lateral fold. A
     # nearly vertical shoulder folds back on itself when laid over a seam.
     bank = np.arctan2(right[:, 2], up[:, 2])
@@ -516,7 +530,9 @@ def _folds(xyz, row, shape, lateral, droop, tile):
     # Fit the smooth outline through the original maximum span. The width
     # must still be evaluated at every half row near the tip and the base.
     extent = 0.5 * np.linalg.norm(xyz[::2, -1] - xyz[::2, 0], axis=1)
-    radius = extent.max() * (.96 if droop else 1.02)
+    # Leave about two percent of the original span for the added folds
+    # so the corrugation does not introduce extra lamina area.
+    radius = extent.max() * (.94 if droop else 1.)
     # Stagger the two sets of serrations, keeping the leaf tip and base fixed.
     # Secondary veins emerge at different heights on the midrib. At the
     # shoulder they run obliquely towards a tooth and then fan out.
@@ -526,6 +542,10 @@ def _folds(xyz, row, shape, lateral, droop, tile):
     rise = 0.5 + 0.5 * np.sin(5.3 * f + 3.7 * shape)
     opening = 0.26 + 0.24 * rise + 0.088 * cos(9.1 * shape)
     curl = (0.53 + 0.51 * (1 - rise) + 0.22 * sin(5.6 * shape)) * (0.49 + 0.51 * high)
+    # A steeper midrib flattens across the shoulder before rolling over
+    # at the margin. Integrate the angle over the same blade half-width.
+    opening += free * (.10 + .12 * rise)
+    curl += free * high * (.29 + .14 * rise)
     # Side veins run forward. Between neighbouring veins the tissue billows
     # up in a rounded pad. A narrow groove terminates at each tooth.
     # Limit the relief by vein spacing as well as width, so neighbouring
@@ -570,12 +590,15 @@ def _folds(xyz, row, shape, lateral, droop, tile):
             if j < 3:
                 # Use the same longitudinal coordinate as the surface.
                 pads = _pads(tile, texture_side, j, v[:, 3 + side * j])
-                fold = (.043 if j == 1 else .051) * pads * high**.5
+                # Creases follow the measured secondary veins. Let each
+                # side pucker unevenly without disturbing the tooth outline.
+                swell = .84 + .16 * np.sin(16 * f + 7 * shape + side)
+                fold = (.074 if j == 1 else .091) * swell * pads * high**.5
             else:
                 channel = (.5 - .5 * np.cos(phase))**2
                 fold = (.4 - channel) * .044
                 fold *= 0.92 + 0.22 * np.sin(10 * f + shape * 11 + side)
-            fold += (0.067 * np.sin(15 * f + 4 * shape + side)) * reach**4
+            fold += (.067 + .031 * free) * np.sin(15 * f + 4 * shape + side) * reach**4
             relief = relief_scale * fold * high**0.5
             out[:, 3 + side * j] = point + along * advance[:, None] - ray * margin[:, None] + up * relief[:, None]
     return out, f[:, None], u, v
@@ -738,6 +761,10 @@ class _Crop:
         for mesh in self.meshes:
             lod = mesh.lod
             use = _samples(size, lod, self.detailed_edges, rounded)
+            if lod == 1 and rounded and scale.min() < .25:
+                # At very high compression a long diagonal can fold over
+                # the next shoulder. Retain the original cross sections.
+                use = _samples(size, 0)
             points = xyz[use]
             if clear and lod >= 2:
                 # Sparse rows can all land on tooth valleys. Reconstruct
@@ -932,6 +959,19 @@ def _truss(crop, root, x, rng, branch, pose):
                 tip[2] = min(0.251, tip[2] + 0.031)
         radius = branch.uniform(0.005, 0.008) if bud else branch.uniform(0.0133, 0.0169)
         _floret(crop, root, joint, base, 0.31, tip, normal, radius, branch.integers(2**31), bud, False)
+
+    # A late lateral bud fans out beside the hanging fruit. Use the pose
+    # stream after the other florets so fruit, flowers and springs stay put.
+    if hanging:
+        k = pose.integers(2)
+        side = hand if k == 0 else -hand
+        fork = forks[k]
+        tip = fork + side * pose.uniform(.036, .052) * X - pose.uniform(.014, .025) * Y
+        tip[2] += pose.uniform(-.020, .009)
+        normal = _unit([side * .68, -.45, -1.])
+        if all(np.linalg.norm(tip - p) > r + .012 for p, r in previous):
+            _floret(crop, root, joint, fork, .51, tip, normal, pose.uniform(.005, .008),
+                    pose.integers(2**31), True, False)
 
 
 def _stem_cap(mesh, joint, tip, end):
