@@ -16,6 +16,7 @@ from ground_station_core.qt_ui.state import derive_availability
 from ground_station_core.qt_ui.theme import apply_theme
 from ground_station_core.qt_ui.waypoint_panel import WaypointPanel
 from ground_station_core.waypoint_io import (
+    RouteTag,
     Waypoint,
     load_waypoint_file,
     save_waypoint_file,
@@ -50,7 +51,11 @@ def _toggle_checkbox(panel: WaypointPanel, row: int, column: int) -> None:
 def test_new_points_are_ordinary_and_flags_can_be_combined(panel: WaypointPanel) -> None:
     """巡检、校准、沿窗分别可选；勾选旧行不改变下一新点的默认类型。"""
     panel.add_button.click()
-    assert panel.table.columnCount() == 10
+    assert panel.table.columnCount() == 9
+    assert panel.table.horizontalHeaderItem(0).text() == "序号"
+    assert panel.table.horizontalHeaderItem(8).text() == "沿窗"
+    assert panel.table.item(0, 0).text() == "1"
+    assert "待执行" in panel.table.item(0, 0).toolTip()
     assert panel.waypoints == (Waypoint(0.0, 0.0, 1.0, 0.0),)
     ordinary_color = panel.table.item(0, 0).foreground().color()
     _toggle_checkbox(panel, 0, 5)
@@ -183,3 +188,48 @@ def test_calibration_status_and_failure_remain_visible_without_false_completion(
     panel.complete_progress(1, 1)
     panel.update_progress(replace(snapshot, calibration_active=False))
     assert panel.completed_count == 1
+
+
+def test_tag_details_share_edits_and_preserve_waypoint_indexes(panel: WaypointPanel) -> None:
+    """子行复用表头和 ID，编辑锁、撤销、重排与替换都不应串行。"""
+    first = Waypoint(0., 1., 2., 0., False, True, 7)
+    points = (first, first._replace(x=3.))
+    panel.replace_waypoints(points, "测试")
+    table = panel.table
+    for row in range(2):
+        QTest.mouseClick(table.viewport(), Qt.LeftButton, pos=table.visualItemRect(table.item(row, 7)).center())
+        QApplication.processEvents()
+        assert table.currentRow() == row
+        assert table.rowHeight(row) > table.verticalHeader().defaultSectionSize()
+    assert table.rowCount() == len(points)
+
+    def edit(row, field):
+        rect = table._fields(row)[field]
+        if field < 4:
+            assert rect.center().x() == table.visualItemRect(table.item(row, field + 1)).center().x()
+        QTest.mouseDClick(table.viewport(), Qt.LeftButton, pos=rect.center())
+        QApplication.processEvents()
+        return table._editor
+
+    for key, text in enumerate(("0.125", "-3", "0", "90", "0.15")):
+        editor = edit(0, key)
+        QTest.keyClicks(editor, text)
+        QTest.keyClick(editor, Qt.Key_Return)
+    tag = RouteTag(.125, -3., 0., 90., .15)
+    assert panel.route.tags == {7: tag}
+    editor = edit(1, 4)
+    assert editor.text() == "0.15"
+    QTest.keyClicks(editor, "0.22")
+    QTest.keyClick(editor, Qt.Key_Escape)
+    editor = edit(0, 2)
+    QTest.keyClicks(editor, "9")
+    table.set_editable(False)
+    assert edit(0, 0) is None
+    assert panel.route.tags == {7: tag}
+    assert panel.waypoints == points
+    table.set_editable(True)
+    table.selectRow(0)
+    panel._move_selected(1)
+    assert panel.waypoints == points[::-1] and panel.route.tags == {7: tag}
+    panel.replace_waypoints(points, "旧文件")
+    assert panel.route.tags == {} and not table._expanded

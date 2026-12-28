@@ -23,6 +23,8 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSizePolicy,
+    QStyle,
+    QStyleOptionViewItem,
     QTableWidgetItem,
     QVBoxLayout,
     QWidget,
@@ -42,9 +44,10 @@ from ..models import (
     WaypointReferenceGenerator,
     WaypointTrackingController,
 )
-from ..waypoint_io import MAX_CALIBRATION_TAG_ID, Waypoint, WaypointCollection
+from ..waypoint_io import MAX_CALIBRATION_TAG_ID, Route, RouteTag, Waypoint, WaypointCollection
 from .module_status import ModuleButton
-from .route_table import BOOLEAN_FIELDS, RouteCell, RouteTable
+from .route_table import BOOLEAN_FIELDS, RouteCell
+from .route_tag_table import RouteTagTable
 from .state import UiAvailability
 from .tag_search import tag_search_checkbox, tag_search_status
 from .theme import CONTROL_HEIGHT
@@ -58,7 +61,7 @@ from .widgets import (
 )
 
 
-class WaypointDropTable(RouteTable):
+class WaypointDropTable(RouteTagTable):
     """接收一个或多个本地文件路径，由主窗口统一校验并导入。"""
 
     files_dropped = Signal(object)
@@ -139,7 +142,9 @@ class WaypointCoordinateDelegate(RouteCell):
 
     def updateEditorGeometry(self, editor, option, index):  # noqa: N802
         """编辑器覆盖单元格底部分隔线，避免数字框随主题偏移。"""
-        editor.setGeometry(option.rect)
+        rect = option.rect
+        rect.setHeight(self.parent().verticalHeader().defaultSectionSize() - 1)
+        editor.setGeometry(rect)
 
     def setEditorData(self, editor, index) -> None:  # noqa: N802
         """载入原始值；实时刷新同值时保留用户正在键入的文本与光标。"""
@@ -176,6 +181,21 @@ class WaypointTagDelegate(RouteCell):
         """绑定面板，沿用实时编辑与预览通知链。"""
         super().__init__(panel.table)
         self._panel = panel
+
+    def paint(self, painter, option, index):
+        table = self._panel.table
+        if table.item(index.row(), 6).checkState() != Qt.CheckState.Checked:
+            return super().paint(painter, option, index)
+        opt = QStyleOptionViewItem(option)
+        self.initStyleOption(opt, index)
+        opt.text = ""
+        opt.widget.style().drawControl(QStyle.ControlElement.CE_ItemViewItem, opt, painter, opt.widget)
+        table.draw_id(painter, opt.rect, index.row())
+
+    def updateEditorGeometry(self, editor, option, index):
+        rect = option.rect
+        rect.setHeight(self.parent().verticalHeader().defaultSectionSize() - 1)
+        editor.setGeometry(rect)
 
     def createEditor(self, parent, option, index):
         """只接受十进制数字；清空输入时先保留原 ID，等待继续键入。"""
@@ -434,7 +454,7 @@ class WaypointPanel(QWidget):
             self.table.setItemDelegateForColumn(column, coordinate_delegate)
         self.table.setItemDelegateForColumn(7, WaypointTagDelegate(self))
         self.table.setToolTip(
-            "双击坐标或非负 Tag ID 编辑，单击复选框切换属性；"
+            "单击校准点 Tag ID展开航线标记，双击数值编辑；"
             "巡检抓拍上报、校准执行 Tag 修正，两者可同时勾选；支持拖入 CSV 文件"
         )
         self.table.setProperty("baseToolTip", self.table.toolTip())
@@ -447,6 +467,9 @@ class WaypointPanel(QWidget):
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding
         )
         self.table.itemChanged.connect(self._waypoint_item_changed)
+        self.table.tag_changed.connect(
+            lambda tag_id: self.waypoints_changed.emit(f"已修改航线 Tag {tag_id}，未写入机载标记表")
+        )
         self.table.itemSelectionChanged.connect(self._update_local_controls)
         self.table.files_dropped.connect(self.files_dropped.emit)
         card.content_layout.addWidget(self.table, 1)
@@ -519,7 +542,7 @@ class WaypointPanel(QWidget):
         )
         self.import_button.setProperty("compact", True)
         self.import_button.setToolTip(
-            "从单个 CSV 文件导入当前 odom/map 任务坐标系航点，并替换当前列表"
+            "从一个 CSV 文件导入航点和 Tag 参数，替换当前航线。兼容旧航点 CSV，不写入机载标记表"
         )
         self.import_button.setProperty("baseToolTip", self.import_button.toolTip())
         self.import_button.setAccessibleName("从文件导入航点")
@@ -530,7 +553,7 @@ class WaypointPanel(QWidget):
         )
         self.export_button.setProperty("compact", True)
         self.export_button.setToolTip(
-            "将当前坐标及巡检、校准、Tag ID、沿窗属性完整导出为 CSV 文件"
+            "将当前航点、巡检、校准、沿窗属性和引用的 Tag 参数一并导出为 CSV 文件"
         )
         self.export_button.setProperty("baseToolTip", self.export_button.toolTip())
         self.export_button.setAccessibleName("导出当前航点列表到文件")
@@ -835,6 +858,12 @@ class WaypointPanel(QWidget):
         """返回待上传航点的不可变副本。"""
         return tuple(self._waypoints)
 
+    @property
+    def route(self) -> Route:
+        """仅快照当前航线实际引用的标记，忽略临时取消校准或改号前的草稿。"""
+        ids = {p.calibration_tag_id for p in self._waypoints if p.is_calibration}
+        return Route(self.waypoints, {i: tag for i, tag in self.table.tags.items() if i in ids})
+
     def _add_waypoint(self) -> None:
         """读取已约束数值并追加一个弧度偏航航点。"""
         waypoint = Waypoint(
@@ -974,6 +1003,8 @@ class WaypointPanel(QWidget):
         if not self._editing_enabled or row < 0 or row >= len(self._waypoints):
             return
         self._waypoints.pop(row)
+        if not self._waypoints:
+            self.table.tags.clear()
         next_row = min(row, len(self._waypoints) - 1) if self._waypoints else None
         self._refresh_table(next_row)
         self.waypoints_changed.emit(f"已删除航点 #{row + 1}")
@@ -998,6 +1029,7 @@ class WaypointPanel(QWidget):
         count = len(self._waypoints)
         self.tag_search.setChecked(False)
         self._waypoints.clear()
+        self.table.tags.clear()
         self._refresh_table()
         self.reset_progress()
         self.status_label.setText("航点列表已清空。")
@@ -1007,10 +1039,13 @@ class WaypointPanel(QWidget):
         self,
         waypoints: WaypointCollection | tuple[tuple[float, float, float, float], ...],
         source_label: str,
+        *,
+        tags: dict[int, RouteTag] | None = None,
     ) -> None:
         """在主窗口完成文件校验与确认后原子替换本地航点列表。"""
         self.tag_search.setChecked(False)
         self._waypoints[:] = [Waypoint(*waypoint) for waypoint in waypoints]
+        self.table.tags = dict(tags or {})
         self._refresh_table(0)
         self.reset_progress()
         count = len(self._waypoints)

@@ -211,3 +211,48 @@ def test_simulation_fast_path_checks_current_snapshot(manual_window, changed_sta
     window.waypoints.send_button.click()
     assert not ros.calls and not window._waypoint_running
     assert any("已取消航点提交" in event.message for event in window._events.snapshot())
+
+
+def test_hardware_route_sends_confirmed_tags_only(manual_window, monkeypatch):
+    """导入、取消和不完整参数均不触发写入，确认后冻结本次参数。"""
+    from ground_station_core.waypoint_io import RouteTag, Waypoint
+
+    window, ros = manual_window
+    panel = window.waypoints
+    points = (Waypoint(0., 0., 1., 0., False, True, 4), Waypoint(1., 0., 1., 0., False, True, 6))
+    tags = {4: RouteTag(0., 0., 0., 0., .15), 6: RouteTag(1., 0., 0., 90., .18)}
+    sent = []
+    monkeypatch.setattr(ros, "request_waypoints", lambda *args, **kwargs: sent.append((args, kwargs)) or 7)
+    window._confirm_action = lambda *_args, **_kwargs: True
+    panel.replace_waypoints(points, "不完整", tags={4: tags[4]})
+    panel.send_button.click()
+    assert not sent
+    panel.replace_waypoints(points, "完整", tags=tags)
+    window._confirm_action = lambda *_args, **_kwargs: False
+    panel.send_button.click()
+    assert not sent
+
+    def confirm(title, body, **_kwargs):
+        if title == "确认执行航点任务":
+            assert "2 个 Tag" in body and "tag_pose.csv" in body
+        return True
+
+    window._confirm_action = confirm
+    panel.send_button.click()
+    assert len(sent) == 1
+    assert sent[0][0][0] == points and sent[0][1]["route_tags"] == tags
+    assert sent[0][1]["route_tags"] is not panel.table.tags
+
+
+@pytest.mark.parametrize("simulation", [False, True])
+def test_id_only_and_simulation_routes_do_not_write_cache(manual_window, simulation):
+    """仅 ID 的旧表沿用缓存，仿真即使带完整几何也不访问飞机。"""
+    from ground_station_core.waypoint_io import RouteTag, Waypoint
+
+    window, ros = manual_window
+    window._connection_mode = "simulation" if simulation else "hardware"
+    window._confirm_action = lambda *_args, **_kwargs: True
+    points = (Waypoint(0., 0., 1., 0., False, True, 0),)
+    window.waypoints.replace_waypoints(points, "测试", tags={0: RouteTag(0., 0., 0., 0., .15)} if simulation else {})
+    window.waypoints.send_button.click()
+    assert [args[0] for name, args in ros.calls if name == "waypoints"] == [points]

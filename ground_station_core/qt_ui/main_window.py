@@ -62,6 +62,7 @@ from ..models import (
 )
 from ..process_manager import CleanupReport
 from ..ros_controller import GroundStationRosController, validate_tag_search, validate_waypoint_task
+from ..route_tag_upload import validate_route_tags
 from ..startup import (
     ICON_PATH,
     PREFERENCES_PATH,
@@ -82,7 +83,7 @@ from ..waypoint_io import (
     WaypointExportError,
     WaypointImportError,
     default_waypoint_export_path,
-    load_waypoint_file,
+    load_route_file,
     save_waypoint_file,
     waypoint_export_dialog_filter,
     waypoint_file_dialog_filter,
@@ -1605,6 +1606,8 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
             sequence.tag_search = validate_tag_search(
                 snapshot, sequence.waypoints, sequence.tag_search
             )
+            if route is None:
+                validate_route_tags(sequence.waypoints, self.waypoints.route.tags)
         except ValueError as exc:
             self._reject_upstream_command(command, str(exc))
             self.waypoints.set_result(str(exc), running=False)
@@ -2438,6 +2441,10 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
             )
             requested = tag_search if upstream else self.waypoints.tag_search.isChecked()
             search = validate_tag_search(snapshot, values, requested and not local_coordinates)
+            # 仅活动航线可携带自己的几何。返航和其他任务不得套用界面残留值。
+            route = self.waypoints.route
+            tags = route.tags if not local_coordinates and values == route.waypoints else {}
+            validate_route_tags(values, tags)
         except ValueError as exc:
             message = f"航点提交被拒绝：{exc}"
             self.waypoints.set_result(message, running=False)
@@ -2463,6 +2470,14 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
             ))
         simulation = self._connection_mode == "simulation"
         if not simulation:
+            tag_note = ""
+            if tags:
+                tag_note = (
+                    f"先用本航线的 {len(tags)} 个 Tag 替换机载 tag_pose.csv，核对成功后发送航点。"
+                    "配置变更将清空旧校准窗口，航点未执行时也会保留已保存的缓存。\n\n"
+                )
+            elif any(p.is_calibration for p in values):
+                tag_note = "本航线只有 Tag ID，将使用飞机现有的标记缓存。\n\n"
             prompts.append((
                 "确认执行航点任务",
                 f"即将上传并执行 {len(values)} 个 {'FCU local' if local_coordinates else snapshot.navigation_frame} 航点。\n"
@@ -2472,7 +2487,7 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
                 f"首点 ({first[0]:+.1f}, {first[1]:+.1f}, {first[2]:+.1f})，"
                 f"末点 ({last[0]:+.1f}, {last[1]:+.1f}, {last[2]:+.1f})。\n\n"
                 f"{SEARCH_WARNING if search else ''}"
-                "任务执行将覆盖当前手动/悬停模式，确认继续吗？",
+                f"{tag_note}任务执行将覆盖当前手动/悬停模式，确认继续吗？",
             ))
         if upstream:
             for title, body in prompts:
@@ -2492,6 +2507,10 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
             {"local_coordinates": True} if local_coordinates and snapshot.navigation_frame == "map" else {}
         )
         try:
+            if tags and not simulation:
+                if self._connection_mode != "hardware" or self.waypoints.route != route:
+                    raise ValueError("航线或实机会话已变化，请重新核对")
+                coordinate_options["route_tags"] = tags
             if search:
                 if not upstream and not self.waypoints.tag_search.isChecked():
                     raise ValueError("自动寻码选择已改变，请重新确认")
@@ -2532,7 +2551,8 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
         # 新任务先清掉上一任务进度；同一任务后续 RUNNING 回报不会重置。
         self.waypoints.queue_progress(ticket, len(values))
         self.activity_banner.set_message(
-            self.waypoints.QUEUE_MESSAGE, LogLevel.INFO, state="busy"
+            "正在下发并核对机载 Tag，航点尚未发送。" if tags and not simulation
+            else self.waypoints.QUEUE_MESSAGE, LogLevel.INFO, state="busy"
         )
         self._active_waypoint_ticket = ticket
         if refresh_after_queue:
@@ -2607,12 +2627,17 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
             )
             return
         try:
-            imported = load_waypoint_file(path)
+            route = load_route_file(path)
         except WaypointImportError as exc:
             self._show_waypoint_import_error(str(exc))
             return
 
+        imported = route.waypoints
         existing_count = len(self.waypoints.waypoints)
+        missing = {p.calibration_tag_id for p in imported if p.is_calibration} - route.tags.keys()
+        tag_summary = f"{len(route.tags)} 个 Tag 配置"
+        if missing:
+            tag_summary += f"，另有 {len(missing)} 个校准 Tag 仅含 ID"
         source_label = path.name or str(path)
         frame = self._ros.snapshot().navigation_frame
         coordinate_description = "绝对本地 ENU" if frame == "odom" else "地图全局"
@@ -2621,7 +2646,8 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
             f"已从 {source_label} 读取 {len(imported)} 个航点"
             f"（单次上限 {MAX_WAYPOINT_COUNT} 个）。\n"
             f"X/Y/Z 将按 {frame} 任务坐标（{coordinate_description}，米）导入，Yaw 按角度读取。\n\n"
-            f"继续将清空并替换当前列表中的 {existing_count} 个航点。"
+            f"航线含 {tag_summary}。导入不会写入机载标记表。\n"
+            f"继续将清空并替换当前列表中的 {existing_count} 个航点及其 Tag 配置。"
             "该操作不会取消已发送到机载端的任务。",
         ):
             self._events.debug(
@@ -2633,7 +2659,7 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
             self._show_waypoint_import_error("航点编辑已被锁定，本次未替换列表")
             return
 
-        self.waypoints.replace_waypoints(imported, source_label)
+        self.waypoints.replace_waypoints(imported, source_label, tags=route.tags)
         if self.workspace.pages.currentIndex() in (0, 3):
             self.preview.canvas.fit_new_route()
         self._events.info(
@@ -2642,7 +2668,7 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
             f"替换原列表 {existing_count} 个航点",
         )
         self.activity_banner.set_message(
-            f"已导入 {len(imported)} 个航点。", LogLevel.INFO
+            f"已导入 {len(imported)} 个航点，{tag_summary}。", LogLevel.INFO
         )
         self._refresh()
 
@@ -2654,7 +2680,8 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
 
     def _choose_waypoint_export_file(self) -> None:
         """让操作者选择 CSV 保存位置，并导出地面站当前列表快照。"""
-        waypoints = self.waypoints.waypoints
+        route = self.waypoints.route
+        waypoints = route.waypoints
         if not waypoints:
             return
         initial_path = PROJECT_ROOT / default_waypoint_export_path()
@@ -2672,14 +2699,15 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
         if not selected_path:
             return
         try:
-            destination = save_waypoint_file(selected_path, waypoints)
+            destination = save_waypoint_file(selected_path, waypoints, tags=route.tags)
         except WaypointExportError as exc:
             self._show_waypoint_export_error(str(exc))
             return
-        message = f"已将 {len(waypoints)} 个航点导出到 {destination}"
+        summary = f"{len(waypoints)} 个航点、{len(route.tags)} 个 Tag 配置"
+        message = f"已将 {summary}导出到 {destination}"
         self._events.info("waypoint-export", message)
         self.activity_banner.set_message(
-            f"已导出 {len(waypoints)} 个航点。", LogLevel.INFO
+            f"已导出 {summary}。", LogLevel.INFO
         )
 
     def _show_waypoint_export_error(self, message: str) -> None:

@@ -27,7 +27,7 @@ _KINDS = {
     (False, False): "普通", (True, False): "巡检",
     (False, True): "校准", (True, True): "巡检 + 校准",
 }
-_HEADERS = ("序号", "X / m", "Y / m", "Z / m", "Yaw / °", "巡检", "校准", "Tag ID", "沿窗", "生效")
+_HEADERS = ("序号", "X / m", "Y / m", "Z / m", "Yaw / °", "巡检", "校准", "Tag ID", "沿窗")
 _PULSE_SECONDS = 1.8  # 只对移动目标的图标做缓慢呼吸。
 
 
@@ -37,6 +37,8 @@ class RouteCell(QStyledItemDelegate):
     def initStyleOption(self, option, index):  # noqa: N802
         super().initStyleOption(option, index)
         table = self.parent()
+        # 展开标记时模型行不变，原委托仍只绘制上方的航点。
+        option.rect.setHeight(min(option.rect.height(), table.verticalHeader().defaultSectionSize() - 1))
         option.state &= ~QStyle.StateFlag.State_Selected
         if index.row() == table.target_row:
             option.backgroundBrush = QBrush(QColor(COLORS["accent_soft"]))
@@ -46,7 +48,7 @@ class RouteCell(QStyledItemDelegate):
 
 
 class _NumberCell(RouteCell):
-    """序号、状态图标和可选文字均在首列内绘制，复制时仍返回纯数字。"""
+    """序号和状态图标在首列内绘制，复制时仍返回纯数字。"""
 
     def paint(self, painter, option, index):
         table = self.parent()
@@ -64,7 +66,7 @@ class _NumberCell(RouteCell):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         if active:
             painter.fillRect(rect.left(), rect.top(), 4, rect.height(), color)
-        # 预留三位序号和光晕，窄屏仅省略文字。
+        # 预留三位序号和状态图标的光晕。
         x = rect.left() + table.number_width - 15
         painter.setPen(color)
         font = opt.font
@@ -72,8 +74,6 @@ class _NumberCell(RouteCell):
         painter.setFont(font)
         number_rect = QRect(rect.left() + 5, rect.top(), table.number_width - 31, rect.height())
         painter.drawText(number_rect, Qt.AlignmentFlag.AlignCenter, str(row + 1))
-        if table.show_status_text:
-            painter.drawText(rect.adjusted(table.number_width - 2, 0, -4, 0), Qt.AlignmentFlag.AlignCenter, status)
         painter.translate(x, rect.center().y())
         painter.setPen(Qt.PenStyle.NoPen)
         if status == "前往中":
@@ -173,7 +173,7 @@ class RouteTable(QTableWidget):
         self.horizontalHeaderItem(6).setToolTip("到点执行 Tag 校准，独立于巡检")
         self.horizontalHeaderItem(7).setToolTip("非负 int32，仅校准点生效")
         self.horizontalHeaderItem(8).setToolTip("沿用滑窗，仅校准点生效；首个校准忽略此选项")
-        self.horizontalHeaderItem(9).setToolTip("按表序推算的计划规则，不代表服务端当前滑窗")
+        self.horizontalHeaderItem(0).setToolTip("悬停序号可查看执行状态和计划规则")
         self.compact = False
         self._dense = False
         self._editable = False
@@ -226,7 +226,7 @@ class RouteTable(QTableWidget):
             self._pulse.stop()
             for row, point in enumerate(points):
                 values = (str(row + 1), f"{point.x:+.2f}", f"{point.y:+.2f}", f"{point.z:+.2f}",
-                          f"{math.degrees(point.yaw):+.1f}", "", "", str(point.calibration_tag_id), "", "")
+                          f"{math.degrees(point.yaw):+.1f}", "", "", str(point.calibration_tag_id), "")
                 for column, value in enumerate(values):
                     # 更新已有单元格，避免追加或重排时逐个销毁仍被视图引用的 Qt 对象。
                     item = self.item(row, column)
@@ -251,7 +251,6 @@ class RouteTable(QTableWidget):
             for row, point in enumerate(points):
                 kind = _KINDS[point.is_inspection, point.is_calibration]
                 description = kind + "航点"
-                rule = "—"
                 if point.is_calibration:
                     reuse = point.continue_window and not first
                     rule = "沿窗" if reuse else "首次" if first else "重开"
@@ -261,17 +260,9 @@ class RouteTable(QTableWidget):
                     first = False
                 else:
                     description += " · Tag 与沿窗不生效"
-                for column in (5, 6):
+                for column in BOOLEAN_FIELDS:
                     self.item(row, column).setToolTip(description)
-                cell = self.item(row, 9)
-                cell.setToolTip(description)
                 self._describe_row(row)
-                cell.setForeground(QColor(COLORS["muted"]))
-                summary = kind.replace(" + ", "+")
-                if point.is_calibration:
-                    summary += f" · {rule} · Tag {point.calibration_tag_id}"
-                cell.setData(Qt.ItemDataRole.UserRole, (rule, summary))
-                cell.setText(summary if self.compact else rule)
 
     def set_dense(self, dense: bool) -> None:
         """短屏只压缩表头和列间距，保留完整的航点行。"""
@@ -293,6 +284,8 @@ class RouteTable(QTableWidget):
                                (4, "-180.0"), (7, "Tag ID")):
             width = max((fm.horizontalAdvance(self.item(i, column).text())
                          for i in range(self.rowCount())), default=0)
+            if column == 7:
+                width += 14  # Tag ID 前的展开符号。
             self._widths[column] = max(self._widths[column], max(width, fm.horizontalAdvance(sample)) + value_padding)
         self.horizontalHeader().setFixedHeight(max(22, hf.height() + 3) if self._dense else max(30, hf.height() + 8))
         self._fit()
@@ -303,31 +296,20 @@ class RouteTable(QTableWidget):
     def _fit(self) -> None:
         """只调整列几何。输入 Tag 期间保持该列可见，以免 Qt 结束编辑。"""
         width = self.viewport().width()
-        # 矮屏保留全部列，超长数值只让表内横向滚动。
+        # 窄表保留 Tag ID 入口，三个复选项由表格下方原有的属性栏接管。
         compact = not self._dense and width < sum(self._widths) + (10 if self.compact else 0)
-        if self.state() == self.State.EditingState and self.currentColumn() == 7:
-            compact = False
         if compact != self.compact:
             self.compact = compact
-            with QSignalBlocker(self):
-                for column in range(5, 9):
-                    self.setColumnHidden(column, compact)
-                self.horizontalHeaderItem(9).setText("任务" if compact else "生效")
-                for row in range(self.rowCount()):
-                    cell = self.item(row, 9)
-                    cell.setText(cell.data(Qt.ItemDataRole.UserRole)[int(compact)])
+            for column in BOOLEAN_FIELDS:
+                self.setColumnHidden(column, compact)
             self.compact_changed.emit(compact)
         widths = self._widths.copy()
         if compact:
-            widths[5:9] = [0] * 4
-            widths[9] = self._widths[7] + self.fontMetrics().horizontalAdvance("巡检+校准 · 重开 · Tag ")
-        label_width = self.fontMetrics().horizontalAdvance("已完成") + 8
-        self.show_status_text = width - sum(widths) >= label_width
-        if self.show_status_text:
-            widths[0] += label_width
-        self.horizontalHeaderItem(0).setText("序号 / 状态" if self.show_status_text else "序号")
+            for column in BOOLEAN_FIELDS:
+                widths[column] = 0
+            widths[7] = max(widths[7], self.fontMetrics().horizontalAdvance("Size   0.150 m") + 14)
         extra = max(0, width - sum(widths))
-        columns = (1, 2, 3, 4) if compact else (1, 2, 3, 4, 5, 6, 7, 8, 9)
+        columns = (1, 2, 3, 4, 7) if compact else range(1, len(_HEADERS))
         for i, column in enumerate(columns):
             widths[column] += extra // len(columns) + int(i < extra % len(columns))
         for column, size in enumerate(widths):
@@ -362,7 +344,7 @@ class RouteTable(QTableWidget):
         item = self.item(row, 0)
         status = self.row_status(row)
         item.setData(Qt.ItemDataRole.AccessibleTextRole, f"航点 {row + 1}，{status}")
-        item.setToolTip(f"{status} · {self.item(row, 9).toolTip()}")
+        item.setToolTip(f"{status} · {self.item(row, 8).toolTip()}")
 
     def set_progress(self, completed: int, current: int, status: str = "") -> None:
         """仅在任务状态变化时刷新，无需修改选择、焦点或复选框。"""
@@ -403,7 +385,8 @@ class RouteTable(QTableWidget):
             return
         painter = QPainter(self.viewport())
         painter.setPen(QPen(QColor(COLORS["muted"]), 1, Qt.PenStyle.DashLine))
-        rect = QRect(0, self.rowViewportPosition(row), self.viewport().width(), self.rowHeight(row))
+        rect = QRect(0, self.rowViewportPosition(row), self.viewport().width(),
+                     self.verticalHeader().defaultSectionSize())
         inset = 1 if self._dense else 2
         left = 5 if row == self.target_row else 2
         painter.drawRect(rect.adjusted(left, inset, -3, -inset - 1))

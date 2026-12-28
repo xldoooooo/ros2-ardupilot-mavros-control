@@ -10,10 +10,12 @@ import pytest
 
 from ground_station_core.config import MAX_WAYPOINT_COUNT, PROJECT_ROOT
 from ground_station_core.waypoint_io import (
+    RouteTag,
     Waypoint,
     WaypointExportError,
     WaypointImportError,
     default_waypoint_export_path,
+    load_route_file,
     load_waypoint_file,
     save_waypoint_file,
     waypoint_export_dialog_filter,
@@ -204,3 +206,40 @@ def test_export_rejects_partial_behavior_records(tmp_path: Path, extra_fields: t
     """五到七项输入不能借具名元组的默认值偷偷补齐。"""
     with pytest.raises(WaypointExportError, match="八项完整记录"):
         save_waypoint_file(tmp_path / "partial.csv", ((0.0, 0.0, 1.0, 0.0, *extra_fields),))
+
+
+def test_route_shares_tags_and_retains_old_files(tmp_path: Path) -> None:
+    """重复 ID 共享，普通点的默认 0 不引用 Tag 0。旧文件保持不带参数。"""
+    first = Waypoint(1., 0., 1., math.pi / 2, True, True, 0)
+    points = (first, Waypoint(2., 0., 1., 0.), first._replace(x=3.))
+    tags = {0: RouteTag(1.2345678901234567, -2., -.05, 90., .175)}
+    path = save_waypoint_file(tmp_path / "route", points, tags=tags)
+    assert load_route_file(path).tags == tags
+    assert load_route_file(path).waypoints == points
+    lines = path.read_text().splitlines()
+    assert lines[0].endswith(",tag_x,tag_y,tag_z,tag_yaw_deg,tag_size_m")
+    assert lines[2].endswith(",,,,,")
+    assert lines[1].split(",")[9:] == lines[3].split(",")[9:]
+    with pytest.raises(WaypointImportError, match="V5"):
+        load_waypoint_file(path)
+    with pytest.raises(WaypointExportError, match="不完整"):
+        save_waypoint_file(path, points, tags={0: RouteTag(x=0.)})
+    assert path.read_text().splitlines() == lines
+    assert not load_route_file(save_waypoint_file(path, points)).tags
+
+
+@pytest.mark.parametrize(("values", "message"), [
+    ("0,0,0,0,0", "大于 0"), ("0,0,0,0,-1", "大于 0"),
+    ("0,0,0,,0.15", "不完整"), ("nan,0,0,0,0.15", "有限数字"),
+    ("0,0,0,inf,0.15", "有限数字"), ("0,0,0,0,0.16", "冲突"),
+])
+def test_route_rejects_invalid_or_conflicting_tags(tmp_path: Path, values: str, message: str) -> None:
+    path = tmp_path / "invalid-route.csv"
+    path.write_text(
+        "index,x,y,z,yaw,is_inspection,is_calibration,calibration_tag_id,continue_window,"
+        "tag_x,tag_y,tag_z,tag_yaw_deg,tag_size_m\n"
+        "1,0,0,1,0,false,true,2,false,0,0,0,0,0.15\n"
+        f"2,1,0,1,0,false,true,2,false,{values}\n"
+    )
+    with pytest.raises(WaypointImportError, match=f"第 3 行 Tag 2.*{message}"):
+        load_route_file(path)

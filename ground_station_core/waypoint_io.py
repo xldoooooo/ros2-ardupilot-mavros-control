@@ -42,6 +42,35 @@ MAX_CALIBRATION_TAG_ID = 2**31 - 1
 _LEGACY_CSV_HEADER = ("index", "x", "y", "z", "yaw")
 # 新 CSV 追加行为字段；yaw 仍以角度存储。
 _CSV_HEADER = _LEGACY_CSV_HEADER + Waypoint._fields[4:]
+_TAG_FIELDS = ("tag_x", "tag_y", "tag_z", "tag_yaw_deg", "tag_size_m")
+_ROUTE_HEADER = _CSV_HEADER + _TAG_FIELDS
+
+
+class RouteTag(NamedTuple):
+    """航线内按 ID 共享的标记。长度用米，偏航用度，空值只允许在编辑期间存在。"""
+
+    x: float | None = None
+    y: float | None = None
+    z: float | None = None
+    yaw_deg: float | None = None
+    size_m: float | None = None
+
+    def validate(self) -> None:
+        for name, value in zip(_TAG_FIELDS, self):
+            if value is None:
+                raise ValueError(f"Tag 配置不完整，缺少 {name}")
+            if not math.isfinite(value):
+                raise ValueError(f"{name} 必须是有限数字")
+        if self.size_m <= 0:
+            raise ValueError("tag_size_m 必须大于 0")
+
+
+@dataclass(frozen=True)
+class Route:
+    """一份本地航线。Tag 参数不进入 ROS 航点元组。"""
+
+    waypoints: WaypointCollection
+    tags: dict[int, RouteTag]
 
 
 class WaypointImportError(ValueError):
@@ -58,7 +87,7 @@ class WaypointFileFormat:
 
     name: str
     suffixes: tuple[str, ...]
-    loader: Callable[[Path], WaypointCollection]
+    loader: Callable[[Path], Route]
 
 
 def _parse_float(
@@ -157,9 +186,28 @@ def normalize_waypoint(values: Iterable[object]) -> Waypoint:
     return point
 
 
-def _load_csv(path: Path) -> WaypointCollection:
-    """读取新九列或历史五列 UTF-8 CSV，保持行顺序与追加字段。"""
+def _read_tag(row: list[str], point: Waypoint, tags: dict[int, RouteTag], line: int) -> None:
+    """空白表示没有本地参数。重复引用允许留空，禁止同 ID 的不同定义。"""
+    fields = [cell.strip() for cell in row[len(_CSV_HEADER):]]
+    if not any(fields):
+        return
+    tag_id = point.calibration_tag_id
+    try:
+        if not point.is_calibration:
+            raise ValueError("非校准航点不能附带 Tag 参数")
+        tag = RouteTag(*(float(value) if value else None for value in fields))
+        tag.validate()
+        if tag_id in tags and tags[tag_id] != tag:
+            raise ValueError("同一航线内的 Tag 参数冲突")
+    except ValueError as exc:
+        raise WaypointImportError(f"第 {line} 行 Tag {tag_id}：{exc}") from exc
+    tags[tag_id] = tag
+
+
+def _load_csv(path: Path) -> Route:
+    """完整校验带标记的航线或旧版五列、九列航点文件。"""
     waypoints: list[Waypoint] = []
+    tags: dict[int, RouteTag] = {}
     try:
         with path.open("r", encoding="utf-8-sig", newline="") as stream:
             reader = csv.reader(stream, strict=True)
@@ -169,10 +217,9 @@ def _load_csv(path: Path) -> WaypointCollection:
                 raise WaypointImportError("CSV 文件为空，缺少表头") from exc
 
             normalized_header = tuple(cell.strip().lower() for cell in header)
-            if normalized_header not in (_CSV_HEADER, _LEGACY_CSV_HEADER):
+            if normalized_header not in (_ROUTE_HEADER, _CSV_HEADER, _LEGACY_CSV_HEADER):
                 raise WaypointImportError(
-                    f"CSV 表头必须依次为 {','.join(_CSV_HEADER)}；"
-                    "也支持旧表头 index,x,y,z,yaw"
+                    f"CSV 表头必须依次为 {','.join(_ROUTE_HEADER)}，也支持前 5 列或前 9 列"
                 )
 
             for line_number, row in enumerate(reader, start=2):
@@ -231,7 +278,7 @@ def _load_csv(path: Path) -> WaypointCollection:
                     maximum=WAYPOINT_YAW_LIMIT_DEGREES,
                 )
                 waypoint = Waypoint(x, y, z, math.radians(yaw_degrees))
-                if normalized_header == _CSV_HEADER:
+                if normalized_header != _LEGACY_CSV_HEADER:
                     waypoint = waypoint._replace(
                         is_inspection=_parse_bool(
                             row[5], field="is_inspection", line_number=line_number
@@ -244,6 +291,8 @@ def _load_csv(path: Path) -> WaypointCollection:
                             row[8], field="continue_window", line_number=line_number
                         ),
                     )
+                if normalized_header == _ROUTE_HEADER:
+                    _read_tag(row, waypoint, tags, line_number)
                 waypoints.append(waypoint)
     except UnicodeDecodeError as exc:
         raise WaypointImportError("CSV 文件必须使用 UTF-8 编码") from exc
@@ -254,7 +303,7 @@ def _load_csv(path: Path) -> WaypointCollection:
 
     if not waypoints:
         raise WaypointImportError("CSV 文件没有可导入的航点数据")
-    return tuple(waypoints)
+    return Route(tuple(waypoints), tags)
 
 
 # 格式分派表是未来 Excel 支持的扩展点；当前任务只注册 CSV。
@@ -295,9 +344,10 @@ def _format_csv_number(value: float) -> str:
 
 
 def save_waypoint_file(
-    path: str | Path, waypoints: Iterable[Waypoint | tuple[float, float, float, float]]
+    path: str | Path, waypoints: Iterable[Waypoint | tuple[float, float, float, float]],
+    *, tags: Mapping[int, RouteTag] | None = None,
 ) -> Path:
-    """把地面站当前列表保存为可由 :func:`load_waypoint_file` 回读的 CSV。"""
+    """无标记参数时保留九列格式。打开目标文件前校验全部引用的标记。"""
     destination = Path(path).expanduser()
     if not destination.suffix:
         destination = destination.with_suffix(".csv")
@@ -316,11 +366,26 @@ def save_waypoint_file(
     if len(normalized) > MAX_WAYPOINT_COUNT:
         raise WaypointExportError(f"最多导出 {MAX_WAYPOINT_COUNT} 个航点")
 
+    tag_rows = {}
+    for point in normalized:
+        tag_id = point.calibration_tag_id
+        if point.is_calibration and tags and tag_id in tags:
+            tag = tags[tag_id]
+            try:
+                tag.validate()
+            except ValueError as exc:
+                raise WaypointExportError(f"Tag {tag_id}：{exc}") from exc
+            tag_rows[tag_id] = tuple(str(value) for value in tag)
+
     try:
         with destination.open("w", encoding="utf-8", newline="") as stream:
             writer = csv.writer(stream, lineterminator="\n")
-            writer.writerow(_CSV_HEADER)
+            writer.writerow(_ROUTE_HEADER if tag_rows else _CSV_HEADER)
             for index, point in enumerate(normalized, start=1):
+                extra = ()
+                if tag_rows:
+                    tag_id = point.calibration_tag_id if point.is_calibration else None
+                    extra = tag_rows.get(tag_id, ("",) * len(_TAG_FIELDS))
                 writer.writerow(
                     (
                         index,
@@ -332,6 +397,7 @@ def save_waypoint_file(
                         str(point.is_calibration).lower(),
                         point.calibration_tag_id,
                         str(point.continue_window).lower(),
+                        *extra,
                     )
                 )
     except OSError as exc:
@@ -339,8 +405,8 @@ def save_waypoint_file(
     return destination
 
 
-def load_waypoint_file(path: str | Path) -> WaypointCollection:
-    """按扩展名选择加载器，并返回内部使用的弧度偏航航点副本。"""
+def load_route_file(path: str | Path) -> Route:
+    """按扩展名选择加载器，返回整条航线。"""
     source = Path(path).expanduser()
     suffix = source.suffix.lower()
     for file_format in _WAYPOINT_FILE_FORMATS:
@@ -354,3 +420,11 @@ def load_waypoint_file(path: str | Path) -> WaypointCollection:
     raise WaypointImportError(
         f"不支持的航点文件格式 {suffix or '（无扩展名）'}；当前支持：{supported}"
     )
+
+
+def load_waypoint_file(path: str | Path) -> WaypointCollection:
+    """旧版无标记编辑器，避免打开完整航线后再次导出丢失参数。"""
+    route = load_route_file(path)
+    if route.tags:
+        raise WaypointImportError("该航线含 Tag 参数，请使用 V5 地面站导入")
+    return route.waypoints

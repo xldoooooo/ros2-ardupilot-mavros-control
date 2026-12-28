@@ -41,7 +41,8 @@ from .models import (
     WaypointReferenceGenerator,
     WaypointTrackingController,
 )
-from .waypoint_io import WaypointCollection, normalize_waypoint
+from .route_tag_upload import RouteTagUpload, validate_route_tags
+from .waypoint_io import RouteTag, WaypointCollection, normalize_waypoint
 
 
 def _line_interfaces_compatible(status_type, flight_type, waypoints_type) -> bool:
@@ -462,6 +463,8 @@ class GroundStationRosController:
         )
         self._events = event_log or EventLog()
         self._state = _VehicleStateStore(self._source_id)
+        # 校准服务按来源独立去重，即使飞控来源由环境固定也不跨进程复用序号。
+        self._tag_source = f"gcs-route-{uuid.uuid4().hex}"
         self._running = False
         self._ready = False
         self._error: str | None = None
@@ -920,6 +923,7 @@ class GroundStationRosController:
         photo_nos: object = (),
         *,
         local_coordinates: bool = False,
+        route_tags: dict[int, RouteTag] | None = None,
         tag_search: bool = False,
     ) -> int:
         """上传航点和起飞时锁定的三项配置，由机载端复核一致性。"""
@@ -943,11 +947,26 @@ class GroundStationRosController:
         photo_no_values = tuple(str(value) for value in photo_nos)
         if photo_no_values and len(photo_no_values) != len(waypoint_values):
             raise ValueError("photoNo 数量必须与航点数量一致")
+        tag_payload = {}
         search_enabled = validate_tag_search(snapshot, points, tag_search)
+        if route_tags:
+            if self._active_domain_id != HARDWARE_DOMAIN_ID:
+                raise ValueError("航线 Tag 只能写入当前实机会话")
+            tags = dict(route_tags)
+            validate_route_tags(points, tags)
+            try:
+                from correction_service.config import TagPose, format_tag_csv
+            except ImportError as exc:
+                raise ValueError(f"无法加载机载标记表格式：{exc}") from exc
+            csv_text = format_tag_csv({
+                key: TagPose(key, tag.x, tag.y, tag.z, math.radians(tag.yaw_deg), tag.size_m)
+                for key, tag in tags.items()
+            })
+            tag_payload = {"route_tags": tags, "tag_csv": csv_text, "tag_snapshot": snapshot}
         return self._enqueue(
             "waypoints",
             {
-                "waypoints": waypoint_values,
+                "waypoints": points if tag_payload else waypoint_values,
                 "strategy": strategy_value,
                 "reference_generator": generator_value,
                 "tracking_controller": controller_value,
@@ -955,6 +974,7 @@ class GroundStationRosController:
                 "coordinate_frame": snapshot.navigation_frame,
                 "local_coordinates": bool(local_coordinates),
                 "tag_search": search_enabled,
+                **tag_payload,
             },
         )
 
@@ -1137,6 +1157,7 @@ class GroundStationRosController:
         context = None
         node = None
         executor = None
+        ros_entities = {}
         try:
             import rclpy
             from guided_interfaces.msg import (
@@ -1377,6 +1398,8 @@ class GroundStationRosController:
             self._running = False
             self._ready = False
             self._release_finished.set()
+            if upload := ros_entities.pop("tag_upload", None):
+                self._emit_result(upload.command.ticket, "waypoints", False, "连接结束，Tag 未核对，航点未发送")
             if executor is not None:
                 try:
                     executor.shutdown(timeout_sec=1.0)
@@ -1897,10 +1920,41 @@ class GroundStationRosController:
         self, ros_entities: dict[str, object], pending_services: dict[int, tuple]
     ) -> None:
         """每轮最多发送一个高层请求，保持客户端事件循环可响应。"""
+        upload = ros_entities.get("tag_upload")
+        tags_verified = False
         try:
             command = self._command_queue.get_nowait()
         except queue.Empty:
-            return
+            if upload is None:
+                return
+            command = upload.command
+        if upload is not None:
+            # 仅在本线程轮询，不从异步回调续发。新命令（含降落、接管）立即抢占。
+            try:
+                if command is not upload.command:
+                    raise ValueError("已被新命令接管")
+                if not self._control_enabled.is_set() or self._active_domain_id != HARDWARE_DOMAIN_ID:
+                    raise ValueError("实机控制会话已结束")
+                if not ros_entities["clients"]["waypoints"].service_is_ready():
+                    raise ValueError("机载航点服务不可用")
+                snapshot = self.snapshot()
+                if command.argument.get("tag_search") and (reason := snapshot.tag_search_error()):
+                    raise ValueError(reason)
+                if not upload.poll(snapshot):
+                    return
+            except Exception as exc:  # noqa: BLE001 - ROS future 与服务发现失败均不得续发航点。
+                hint = "，请核对机载缓存" if upload.future is not None else ""
+                self._emit_result(upload.command.ticket, "waypoints", False, f"Tag 下发中止，航点未发送：{exc}{hint}")
+            else:
+                tags_verified = True
+                self._events.info("waypoints", f"已核对机载缓存的 {len(upload.tags)} 个 Tag，提交航点")
+            ros_entities.pop("tag_upload")
+            try:
+                upload.close()
+            except Exception as exc:  # noqa: BLE001 - 清理异常不得阻止接管命令。
+                self._events.warn("waypoints", f"清理 Tag 客户端失败：{exc}")
+            if command is upload.command and not tags_verified:
+                return
 
         snapshot = self.snapshot()
         if not snapshot.onboard_available:
@@ -2012,6 +2066,9 @@ class GroundStationRosController:
                 if search_enabled and (reason := snapshot.tag_search_error()):
                     raise ValueError(reason)
                 if isinstance(payload, dict):
+                    if payload.get("route_tags") and not tags_verified:
+                        ros_entities["tag_upload"] = RouteTagUpload(node, command, self._tag_source)
+                        return
                     waypoint_values = payload.get("waypoints", ())
                     strategy_value = int(payload.get("strategy", 0))
                     generator_value = int(payload.get("reference_generator", 0))
@@ -2060,6 +2117,8 @@ class GroundStationRosController:
                     waypoint.calibration_tag_id = point.calibration_tag_id
                     waypoint.continue_window = point.continue_window
                     request.waypoints.append(waypoint)
+                if tags_verified and (not self._command_queue.empty() or not self._control_enabled.is_set()):
+                    raise RuntimeError("Tag 已保存，收到接管或断开请求，航点未发送")
                 future = client.call_async(request)
             elif command.name == "set_gp_origin":
                 client = clients["origin"]

@@ -1494,3 +1494,67 @@ def test_sampling_uses_only_requested_tag(
         assert job.detected_tag_id == target_id
     else:
         assert reason in job.message
+
+
+def test_route_upload_waits_for_real_cache_and_live_status(correction_node, monkeypatch):
+    """隔离域运行实际 ConfigureTags 与地面客户端。航点发送端只接收内存对象。"""
+    from correction_service.config import parse_tag_csv
+    from rclpy.executors import SingleThreadedExecutor
+    from rclpy.node import Node
+
+    from ground_station_core import ros_controller
+    from ground_station_core.models import FlightMode, VehicleSnapshot
+    from ground_station_core.waypoint_io import load_route_file
+    from guided_interfaces.msg import Waypoint as RosWaypoint
+    from guided_interfaces.srv import ExecuteWaypoints
+
+    server = correction_node
+    client = Node("test_route_cache_client", context=server.context)
+    executor = SingleThreadedExecutor(context=server.context)
+    executor.add_node(server)
+    executor.add_node(client)
+    monkeypatch.setattr(ros_controller, "HARDWARE_DOMAIN_ID", 226)
+    controller = ros_controller.GroundStationRosController(source_id="test-route")
+    controller._active_domain_id = 226
+    controller.enable_control()
+    controller._state._snapshot = VehicleSnapshot(
+        interface_version=ros_controller.INTERFACE_VERSION, onboard_available=True,
+        connected=True, armed=True, control_authority=True, lease_owner="test-route",
+        lease_active=True, active_mode=FlightMode.HOVER, local_position_valid=True,
+        thrust_mode_verified=True,
+    )
+    path = server.config.config_dir / "tag_pose.csv"
+    route = load_route_file(PROJECT_ROOT / "examples/route-with-tags.csv")
+    sent = []
+
+    def store_only(request):
+        sent.append((request, parse_tag_csv(path.read_text()), server.config.tags))
+        return object()
+
+    entities = {
+        "node": client, "ExecuteWaypoints": ExecuteWaypoints, "Waypoint": RosWaypoint,
+        "clients": {"waypoints": SimpleNamespace(service_is_ready=lambda: True, call_async=store_only)},
+    }
+    try:
+        revision = server._window_revision
+        for _ in range(2):
+            pending = {}
+            ticket = controller.request_waypoints(route.waypoints, route_tags=route.tags)
+            controller._process_one_command(entities, pending)
+            assert ticket not in pending and "tag_upload" in entities
+            deadline = time.monotonic() + 8
+            while "tag_upload" in entities and time.monotonic() < deadline:
+                executor.spin_once(timeout_sec=.02)
+                controller._state._last_status_time = time.monotonic()
+                controller._process_one_command(entities, pending)
+            assert ticket in pending, controller.results_after(0)
+            request, disk, live = sent[-1]
+            assert request.sequence == ticket and len(request.waypoints) == 6
+            assert disk == live and set(live) == {0, 2, 4}
+            assert live[4].yaw_rad == pytest.approx(math.pi / 2)
+            assert live[4].size_m == pytest.approx(.18)
+            assert server._window_revision == revision + 1
+        assert len(sent) == 2
+    finally:
+        executor.shutdown()
+        client.destroy_node()

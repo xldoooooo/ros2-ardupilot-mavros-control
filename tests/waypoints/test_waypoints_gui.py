@@ -27,7 +27,7 @@ from ground_station_core.event_log import LogLevel
 from ground_station_core.models import CommandResult, FlightMode
 from ground_station_core.qt_ui.widgets import NoWheelDoubleSpinBox
 from ground_station_core.ros_controller import GroundStationRosController
-from ground_station_core.waypoint_io import Waypoint
+from ground_station_core.waypoint_io import RouteTag, Waypoint, load_route_file
 
 
 def test_add_current_waypoint_uses_displayed_pose_and_rejects_invalid_pose() -> None:
@@ -1216,8 +1216,8 @@ def test_resizing_and_observing_locked_route_never_changes_flight() -> None:
         points = (Waypoint(-9999.12, 0, 1, 0, True, True, 2147483647, True),
                   Waypoint(1, 2, 1, 0, False, True, 11, True))
         panel.replace_waypoints(points, "测试")
-        assert table.item(0, 9).text() == "首次"
-        assert table.item(1, 9).text() == "沿窗"
+        assert "首次" in table.item(0, 8).toolTip()
+        assert "沿窗" in table.item(1, 8).toolTip()
         changes = []
         panel.waypoints_changed.connect(changes.append)
         window.activateWindow()
@@ -1231,7 +1231,7 @@ def test_resizing_and_observing_locked_route_never_changes_flight() -> None:
         QTest.qWait(40)
         assert table.compact and panel.properties_row.isVisible()
         assert editor.hasFocus() and editor.lineEdit().text() == "-"
-        assert "2147483647" in table.item(0, 9).text()
+        assert not table.isColumnHidden(7) and table.item(0, 7).text() == "2147483647"
         window.resize(960, 810)
         QTest.qWait(40)
         assert window.workspace_splitter.orientation() == Qt.Orientation.Vertical
@@ -1589,5 +1589,47 @@ def test_avoidance_execution_supersedes_wait_only_for_its_own_active_task() -> N
         panel.update_progress(replace(executing, active_mode=FlightMode.HOVER,
                                       avoidance_state=0, avoidance_detail=""))
         assert panel.status_label.text() == "航点任务完成，机载端保持末航点"
+    finally:
+        _close_window(window)
+
+
+def test_route_buttons_replace_points_and_tags_together(tmp_path: Path) -> None:
+    """右下角按钮往返完整航线，取消和解析失败保留旧值，拖入旧文件清掉 Tag。"""
+    window, _ros = _window(_operational_snapshot(armed=True))
+    try:
+        window._environment_active = True
+        window._connection_mode = "simulation"
+        window._refresh()
+        panel = window.waypoints
+        path = tmp_path / "route.csv"
+        path.write_text(
+            "index,x,y,z,yaw,is_inspection,is_calibration,calibration_tag_id,continue_window,"
+            "tag_x,tag_y,tag_z,tag_yaw_deg,tag_size_m\n"
+            "1,2,3,1,90,true,true,4,false,2.05,3,0,-45,0.16\n"
+        )
+        window._confirm_action = lambda *_args, **_kwargs: True
+        with patch("ground_station_core.qt_ui.main_window.QFileDialog.getOpenFileName",
+                   return_value=(str(path), "")):
+            panel.import_button.click()
+        original = panel.route
+        assert original.tags == {4: RouteTag(2.05, 3., 0., -45., .16)}
+        assert original.waypoints[0].calibration_tag_id == 4
+        destination = tmp_path / "saved.csv"
+        with patch("ground_station_core.qt_ui.main_window.QFileDialog.getSaveFileName",
+                   return_value=(str(destination), "")):
+            panel.export_button.click()
+        assert load_route_file(destination) == original
+        path.write_text(path.read_text().replace("0.16", "-1"))
+        with patch.object(window, "_show_waypoint_import_error") as error:
+            window._import_dropped_waypoint_files((path,))
+            error.assert_called_once()
+        assert panel.route == original
+        path.write_text("index,x,y,z,yaw\n1,0,0,1,0\n")
+        window._confirm_action = lambda *_args, **_kwargs: False
+        window._import_dropped_waypoint_files((path,))
+        assert panel.route == original
+        window._confirm_action = lambda *_args, **_kwargs: True
+        window._import_dropped_waypoint_files((path,))
+        assert not panel.route.tags and panel.waypoints[0].x == 0
     finally:
         _close_window(window)

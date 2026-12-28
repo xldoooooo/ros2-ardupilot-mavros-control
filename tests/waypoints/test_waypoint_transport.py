@@ -554,3 +554,98 @@ def test_control_status_preserves_authoritative_calibration_fields() -> None:
     controller._state.update(message)
     assert not controller.snapshot().calibration_active
     assert "相机打开失败" in controller.snapshot().calibration_detail
+
+
+@pytest.mark.parametrize("failure", [
+    "timeout", "rejected", "mismatch", "new_instance", "revision", "authority", "takeover", "conflict",
+    "missing_fingerprint", "invalid_window", "unsupported_search",
+])
+def test_failed_tag_upload_does_not_submit_waypoints(failure):
+    """失败、冲突或接管不能续发原航点。只使用内存 future 和 ROS 数据类型。"""
+    from concurrent.futures import Future
+
+    from correction_interfaces.msg import CorrectionStatus
+    from correction_interfaces.srv import ConfigureTags
+    from ground_station_core.config import HARDWARE_DOMAIN_ID, TAG_SEARCH_PROTOCOL
+    from ground_station_core.models import FlightMode
+    from ground_station_core.waypoint_io import RouteTag
+    from guided_interfaces.srv import FlightCommand
+
+    requests, flights = [], []
+    future = Future()
+    node = SimpleNamespace(
+        create_client=lambda *_: SimpleNamespace(service_is_ready=lambda: True,
+                                                  call_async=lambda req: requests.append(req) or future),
+        create_subscription=lambda *_: object(),
+        count_publishers=lambda _: 1,
+        count_services=lambda _: 1,
+        destroy_client=lambda _: None,
+        destroy_subscription=lambda _: None,
+        get_clock=lambda: SimpleNamespace(now=lambda: SimpleNamespace(to_msg=lambda: FlightCommand.Request().stamp)),
+    )
+    controller = GroundStationRosController(source_id="test-route-tags")
+    controller._active_domain_id = HARDWARE_DOMAIN_ID
+    controller._state._snapshot = VehicleSnapshot(
+        onboard_available=True, interface_version=INTERFACE_VERSION, connected=True, armed=True,
+        control_authority=True, lease_owner=controller.source_id, lease_active=True,
+        thrust_mode_verified=True, local_position_valid=True, active_mode=FlightMode.HOVER,
+        tag_search_protocol=TAG_SEARCH_PROTOCOL,
+    )
+    controller._state._last_status_time = time.monotonic()
+    controller.enable_control()
+    client = SimpleNamespace(service_is_ready=lambda: True, call_async=lambda req: flights.append(req) or Future())
+    entities = {"node": node, "clients": {"waypoints": client, "flight": client}, "FlightCommand": FlightCommand}
+    pending = {}
+    points = (Waypoint(0., 0., 1., 0., False, True, 4),)
+    ticket = controller.request_waypoints(
+        points, route_tags={4: RouteTag(0., 0., 0., 0., .15)}, tag_search=failure == "unsupported_search",
+    )
+    controller._process_one_command(entities, pending)
+    upload = entities["tag_upload"]
+    status = CorrectionStatus(
+        interface_version="2.0", service_available=True, service_instance_id="initial",
+        window_revision=8, window_size=3, configured_tag_ids=[4], config_fingerprint="old",
+    )
+    if failure == "missing_fingerprint":
+        status.config_fingerprint = ""
+    elif failure == "invalid_window":
+        status.window_size = 0
+    upload._observe(status)
+    controller._process_one_command(entities, pending)
+    if failure in ("missing_fingerprint", "invalid_window", "unsupported_search"):
+        # 校准端已知不兼容时，必须在覆盖机载文件之前失败。
+        assert not requests and not flights and "tag_upload" not in entities
+        result = controller.results_after(0)[0]
+        assert result.ticket == ticket and result.final and not result.success
+        return
+    assert len(requests) == 1 and not flights
+    assert requests[0].expected_service_instance_id == "initial" and requests[0].expected_window_revision == 8
+    status.window_revision = 9
+    status.config_fingerprint = "new"
+    if failure == "timeout":
+        upload.deadline = 0.
+    elif failure == "new_instance":
+        status.service_instance_id = "changed"
+    elif failure == "authority":
+        controller._state._snapshot = replace(controller._state._snapshot, control_authority=False)
+    elif failure == "takeover":
+        controller.request_hover()
+    elif failure == "conflict":
+        node.count_services = lambda _: 2
+    elif failure == "revision":
+        status.window_revision = 10
+    upload._observe(status)
+    if failure != "timeout":
+        future.set_result(ConfigureTags.Response(
+            accepted=failure != "rejected", service_instance_id="initial", window_revision=9,
+            csv=requests[0].csv.replace("0.15", "0.18") if failure == "mismatch" else requests[0].csv,
+        ))
+    controller._process_one_command(entities, pending)
+    controller._process_one_command(entities, pending)
+    assert "tag_upload" not in entities and ticket not in pending
+    result = controller.results_after(0)[0]
+    assert result.final and not result.success and "航点未发送" in result.message
+    if failure == "takeover":
+        assert len(flights) == 1 and flights[0].command == FlightCommand.Request.COMMAND_HOVER
+    else:
+        assert not flights

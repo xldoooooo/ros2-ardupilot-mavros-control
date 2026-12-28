@@ -87,7 +87,7 @@ class _Comparison(Card):
         row = self.table.currentRow()
         if row >= 0:
             identity = f"点 {row + 1}  ·  {self.identity(row)}"
-            detail = f"{identity}\n{self.table.item(row, 9).toolTip()}"
+            detail = f"{identity}\n{self.table.item(row, 8).toolTip()}"
             self.mapping.setText(identity if self._short else detail)
             self.mapping.setToolTip(detail)
 

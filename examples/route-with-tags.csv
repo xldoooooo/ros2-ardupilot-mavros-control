@@ -1,0 +1,7 @@
+index,x,y,z,yaw,is_inspection,is_calibration,calibration_tag_id,continue_window,tag_x,tag_y,tag_z,tag_yaw_deg,tag_size_m
+1,0,0,0.9,0,true,true,0,false,0,0,0,0,0.15
+2,5.3,0,0.9,0,true,true,2,true,5.35,0,0,0,0.15
+3,10.7,0,0.9,90,true,true,4,true,10.75,0.05,0,90,0.18
+4,10.7,3.5,1.4,90,false,false,0,false,,,,,
+5,5.3,3.5,1.4,180,false,false,0,false,,,,,
+6,0,3.5,1.4,-90,false,false,0,false,,,,,
