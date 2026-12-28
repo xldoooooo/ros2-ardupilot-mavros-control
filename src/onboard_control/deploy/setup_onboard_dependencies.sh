@@ -125,7 +125,7 @@ run_root apt-get install -y \
   python3-colcon-common-extensions python3-numpy python3-opencv python3-pytest \
   python3-rosdep python3-vcstool python3-yaml \
   python3-venv \
-  ffmpeg geographiclib-tools v4l-utils \
+  ffmpeg geographiclib-tools v4l-utils polkitd \
   "ros-${ROS_DISTRO}-ros-base" \
   "ros-${ROS_DISTRO}-ament-cmake-gtest" \
   "ros-${ROS_DISTRO}-ament-cmake-pytest" \

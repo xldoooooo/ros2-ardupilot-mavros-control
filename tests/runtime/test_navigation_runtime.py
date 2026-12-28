@@ -1,4 +1,4 @@
-"""Verify persisted mode selection and map prerequisites without any aircraft processes."""
+"""Verify navigation selection, worker dispatch and restart safeguards without hardware."""
 from __future__ import annotations
 
 import os
@@ -11,6 +11,7 @@ import yaml
 
 # Resolve helpers from source so these tests do not need a ROS installation.
 ROOT = Path(__file__).resolve().parents[2]
+SWITCH = ROOT / "scripts/onboard/switch_navigation_mode.sh"
 
 
 def run_helpers(command: str, environment: dict[str, str]) -> subprocess.CompletedProcess:
@@ -55,3 +56,76 @@ def test_relocation_map_is_checked_before_starting_components(tmp_path: Path) ->
     map_path.write_bytes(b"test map data")
     existing = run_helpers(command, environment)
     assert existing.returncode == 0, existing.stderr
+
+
+@pytest.mark.parametrize("mode,denied", [("odom", False), ("map", True)])
+def test_navigation_dispatch_from_flight_unit(tmp_path: Path, mode: str, denied: bool) -> None:
+    """Reproduce the service cgroup and report launch failures to the old control node."""
+    marker = tmp_path / "result"
+    for name, body in {
+        "grep": '[[ "${@: -1}" == /proc/self/cgroup ]]',
+        "systemctl": 'echo "$*"; if [[ "$DENIED" == 1 ]]; then echo "Access denied" >&2; exit 1; fi',
+        "sudo": "exit 99",
+    }.items():
+        stub = tmp_path / name
+        stub.write_text(f'#!/bin/bash\necho "{name} $*" >> "$CALLS"\n{body}\n')
+        stub.chmod(0o755)
+    result = subprocess.run(
+        [SWITCH, mode], capture_output=True, text=True, check=False,
+        env=dict(os.environ, PATH=f"{tmp_path}:/usr/bin", ONBOARD_WORKSPACE=str(tmp_path),
+                 CALLS=str(tmp_path / "calls"), DENIED=str(int(denied)),
+                 NAVIGATION_SWITCH_RESULT_FILE=str(marker)),
+    )
+    assert result.returncode == int(denied), result.stderr
+    assert (tmp_path / "calls").read_text().splitlines()[-1] == (
+        f"systemctl --no-ask-password start ros2-ardupilot-navigation-switch@{mode}.service")
+    assert marker.exists() == denied
+    if denied:
+        assert "Access denied" in marker.read_text()
+
+
+@pytest.mark.parametrize("idle", [True, False])
+def test_navigation_worker_restarts_idle_flight_service(tmp_path: Path, idle: bool) -> None:
+    """Run the flight-only restart with local stand-ins for ROS and systemd."""
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "scripts/lib").symlink_to(ROOT / "scripts/lib")
+    (tmp_path / "scripts/onboard").mkdir()
+    profile = tmp_path / "config/aircraft/simulation"
+    (profile / "odin").mkdir(parents=True)
+    (profile / "odin/odom.yaml").write_text("custom_map_mode: 0\n")
+    for path in ("jazzy/setup.bash", "install/setup.bash"):
+        (tmp_path / path).parent.mkdir()
+        (tmp_path / path).touch()
+    for path, body in {
+        "systemctl": ('if [[ "$1" == is-active ]]; then [[ "$3" == ros2-ardupilot-onboard.service ]]; '
+                      'else echo "$*" >> "$CALLS"; fi'),
+        "pgrep": "exit 1",
+        "sudo": "exit 99",
+        "python": 'cat >/dev/null; [[ "$IDLE" == 1 ]] || { echo "Aircraft busy"; exit 1; }',
+        "scripts/onboard/stop_onboard_control.sh": 'echo "flight $*" >> "$CALLS"',
+    }.items():
+        stub = tmp_path / path
+        stub.write_text(f"#!/bin/bash\n{body}\n")
+        stub.chmod(0o755)
+    calls = tmp_path / "calls"
+    marker = tmp_path / "result"
+    marker.write_text("previous failure")
+    result = subprocess.run(
+        [SWITCH, "--worker", "odom"], capture_output=True, text=True, check=False,
+        env=dict(PATH=f"{tmp_path}:/usr/bin", ONBOARD_WORKSPACE=str(tmp_path),
+                 ROS_INSTALL_ROOT=str(tmp_path), ONBOARD_LOG_ROOT=str(tmp_path),
+                 ONBOARD_PYTHON=str(tmp_path / "python"), CALLS=str(calls), IDLE=str(int(idle)),
+                 NAVIGATION_SWITCH_RESULT_FILE=str(marker)),
+    )
+    if not idle:
+        assert result.returncode != 0 and "Aircraft busy" in marker.read_text()
+        assert not calls.exists() and not (profile / "navigation.env").exists()
+        return
+    assert result.returncode == 0, result.stdout
+    assert not marker.exists()
+    assert calls.read_text().splitlines() == [
+        "--no-ask-password stop ros2-ardupilot-onboard.service",
+        "flight --skip-service",
+        "--no-ask-password start ros2-ardupilot-onboard.service",
+    ]
+    assert (profile / "navigation.env").read_text() == "NAVIGATION_MODE=odom\n"

@@ -60,7 +60,7 @@ Jetson 另设匹配 OpenCV ABI 的 `ODIN_CV_BRIDGE_SETUP`，见
 ```
 
 `--check` 只发现配置、串口和安装入口，不连接设备。安装器 `--install-only` 仍执行构建、
-测试和隔离 smoke，安装 unit 与 Odin USB 规则，但不启用或启动服务，适合硬件未接齐的新机。
+测试和隔离 smoke，安装机载与导航重启 unit、polkit 和 Odin USB 规则，不启用或启动服务，适合硬件未接齐的新机。
 硬件及 extnav 核验完成后，在未解锁维护窗口运行不带选项的安装器，将执行 `enable --now`。
 安装器拒绝更新 active 飞控 unit，须先确认飞机状态再停止服务。
 
@@ -105,8 +105,23 @@ Odin 显式选模式：`start_odin.sh -c odom|slam|reloc|original`，也可传�
 
 运行中模式切换使用地面站导航开关或 `scripts/onboard/switch_navigation_mode.sh map|odom`。
 切换需新鲜状态证明 FCU 已连接、未解锁、已落地、无飞行/航点/Tag 任务；停止并恢复原运行的
-飞控及避障，视频和修正不参与重启。机载用户需相关命令的无交互 sudo 权限。
-失败不自动回滚，检查 `/tmp/ros2_ardupilot_onboard/navigation-switch/` 和 journal。
+飞控及避障，视频和修正不参与重启。按当前模式重启走同一流程。
+
+完整安装已包含重启入口。已有 systemd 安装升级时，同步脚本、`system/systemd/` 中的重启模板和
+`system/polkit/` 中的规则后，在原工作区以机载服务用户执行一次以下命令。安装需要管理员授权，
+只更新重启模板和规则，重载 systemd 配置，不构建、不启停现有服务。
+
+```bash
+./src/onboard_control/deploy/install_onboard_service.sh --install-restart-worker
+```
+
+运行时无需 sudo 或登录桌面。polkit 仅授权该账号启动 `ros2-ardupilot-navigation-switch@odom.service`
+和 `@map.service` 两个实例，以及启动、停止 `ros2-ardupilot-onboard.service` 和
+`ros2-ardupilot-avoidance.service`。后台进程以同一普通账号运行，独立于被重启的服务，按工作区
+的 `aircraft.local.env`、机型 `onboard.env` 和 `host.local.env` 读取配置。新设环境变量请写入对应配置。
+日常重启使用地面站或上述脚本，保留落地复核。失败不自动回滚，检查
+`/tmp/ros2_ardupilot_onboard/navigation-switch/` 和 `journalctl -u ros2-ardupilot-navigation-switch@odom.service`。
+
 模式事实来自 `/odin1/navigation_status`，不是配置文件；详见
 [odom/map](../../../docs/odom-map.md)及[Tag 航点工作流](../../../docs/tag-waypoint-workflow.md)。
 map 与 active Tag 修正组合尚未支持。

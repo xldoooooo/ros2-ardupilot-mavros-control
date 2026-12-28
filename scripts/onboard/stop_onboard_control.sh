@@ -7,7 +7,7 @@ readonly service_name="ros2-ardupilot-onboard.service"
 # Match Odin launchers/nodes rather than their directory, which also appears in config editors.
 readonly process_pattern='start_onboard_control\.sh|ros2 launch mavros|/mavros_node([[:space:]]|$)|ros2 launch odin_ros_driver|(^|/)(host_sdk_sample|image_overlay_node)([[:space:]]|$)|extnav_to_vision_pose|ros2 launch onboard_control|/onboard_control_node([[:space:]]|$)|/rviz2([[:space:]]|$)'
 
-# The switch worker has already stopped the unit with noninteractive sudo.
+# The navigation worker already stopped the unit before cleaning up residuals.
 skip_service=0
 case "${1:-}" in
   '') ;;

@@ -5,6 +5,7 @@
 `signed-by` 限定的 ROS 官方 apt 源，安装 ROS 2 Jazzy、MAVROS、编译工具、修正服务与视频工具，
 下载 MAVROS 必需的 GeographicLib 数据集，并按 CPU 架构安装固定的 MediaMTX v1.20.0。
 Odin 的公开编译依赖默认一并安装，驱动源码位于项目 `drivers/odin/src/odin_ros_driver`。
+机载服务重启使用 `polkitd`，依赖脚本会安装该包，授权规则由[机载安装器](ONBOARD_DEPLOYMENT.md#独立服务与导航)部署。
 
 脚本不安装桌面环境，不启用或启动 systemd 服务，不访问飞控串口，也不发送模式、解锁或起飞命令。
 extnav 仍为独立工作区，运行集成安装器前须按该飞机的部署配置安装。Jetson 厂商 OpenCV

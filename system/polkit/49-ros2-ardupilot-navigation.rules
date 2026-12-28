@@ -1,0 +1,17 @@
+// Restrict this account to named units and verbs, even on headless aircraft.
+polkit.addRule(function(action, subject) {
+    if (action.id !== "org.freedesktop.systemd1.manage-units" || subject.user !== "ONBOARD_USER") {
+        return;
+    }
+    var unit = action.lookup("unit");
+    var verb = action.lookup("verb");
+    if (verb === "start" && (unit === "ros2-ardupilot-navigation-switch@odom.service" ||
+                             unit === "ros2-ardupilot-navigation-switch@map.service")) {
+        return polkit.Result.YES;
+    }
+    // Ubuntu 24.04's dbus-daemon does not reliably provide subject.system_unit.
+    if ((unit === "ros2-ardupilot-onboard.service" || unit === "ros2-ardupilot-avoidance.service") &&
+        (verb === "start" || verb === "stop")) {
+        return polkit.Result.YES;
+    }
+});

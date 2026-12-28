@@ -186,6 +186,9 @@ def test_onboard_service_install_only_skips_hardware_and_service_start(tmp_path)
     for source in (
         ONBOARD_INSTALLER,
         PROJECT_ROOT / "system/systemd/ros2-ardupilot-onboard.service",
+        PROJECT_ROOT / "system/systemd/ros2-ardupilot-navigation-switch@.service",
+        PROJECT_ROOT / "system/polkit/49-ros2-ardupilot-navigation.rules",
+        PROJECT_ROOT / "scripts/onboard/switch_navigation_mode.sh",
         PROJECT_ROOT / "system/udev/99-odin-usb.rules",
         PROJECT_ROOT / "scripts/lib/project_config.bash",
         PROJECT_ROOT / "scripts/lib/runtime_common.bash",
@@ -212,6 +215,8 @@ def test_onboard_service_install_only_skips_hardware_and_service_start(tmp_path)
         "#!/usr/bin/env bash\n"
         'printf "systemctl %s\\n" "$*" >> "$CALL_LOG"\n'
         '[[ "${1:-}" == "is-active" ]] && exit 3\n'
+        '[[ "$4" == "User" ]] && id -un\n'
+        '[[ "$4" == "WorkingDirectory" ]] && echo "$UNIT_WORKSPACE"\n'
         "exit 0\n",
         encoding="utf-8",
     )
@@ -240,12 +245,33 @@ def test_onboard_service_install_only_skips_hardware_and_service_start(tmp_path)
     assert "build_onboard_control.sh --verify" in calls
     assert "sudo install -m 0644" in calls
     assert "/etc/systemd/system/ros2-ardupilot-onboard.service" in calls
+    assert "/etc/systemd/system/ros2-ardupilot-navigation-switch@.service" in calls
+    assert "/etc/polkit-1/rules.d/49-ros2-ardupilot-navigation.rules" in calls
     assert "sudo systemctl daemon-reload" in calls
     assert "/etc/udev/rules.d/99-odin-usb.rules" in calls
     assert "sudo udevadm control --reload-rules" in calls
     assert "start_onboard_control.sh --check" not in calls
     assert "systemctl enable --now" not in calls
     assert "it was not enabled or started" in result.stdout
+
+    # 在役飞机可单独安装重启入口，先校验服务归属，不能重装或启停原飞行栈。
+    command = [str(deploy / ONBOARD_INSTALLER.name), "--install-restart-worker"]
+    for directory in (tmp_path, workspace):
+        call_log.write_text("")
+        result = subprocess.run(command, env=dict(environment, UNIT_WORKSPACE=str(directory)),
+                                capture_output=True, text=True, check=False)
+        calls = call_log.read_text()
+        if directory != workspace:
+            assert result.returncode != 0
+            assert "sudo" not in calls
+            continue
+        assert result.returncode == 0, result.stderr
+        assert "ros2-ardupilot-navigation-switch@.service" in calls
+        assert "49-ros2-ardupilot-navigation.rules" in calls
+        assert "systemctl daemon-reload" in calls
+        for forbidden in ("build_onboard_control", "udevadm", "systemctl start", "systemctl stop",
+                          "systemctl enable", "/etc/systemd/system/ros2-ardupilot-onboard.service"):
+            assert forbidden not in calls
 
 
 def test_onboard_build_entry_is_portable_and_safe() -> None:

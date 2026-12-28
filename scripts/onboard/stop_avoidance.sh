@@ -2,8 +2,12 @@
 # Stop avoidance launchers, nodes and residual descendants without stopping the flight stack.
 set -Eeuo pipefail
 
-# Stop the supervisor before collecting processes, so it cannot restart them.
-if systemctl is-active --quiet ros2-ardupilot-avoidance.service; then
+# The navigation worker already stopped the supervisor before cleaning up residuals.
+if (( $# > 1 )) || [[ $# == 1 && "$1" != --skip-service ]]; then
+  echo 'Usage: stop_avoidance.sh [--skip-service]' >&2
+  exit 2
+fi
+if (( $# == 0 )) && systemctl is-active --quiet ros2-ardupilot-avoidance.service; then
   sudo systemctl stop ros2-ardupilot-avoidance.service
 fi
 

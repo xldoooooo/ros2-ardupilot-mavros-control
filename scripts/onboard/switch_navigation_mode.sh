@@ -16,7 +16,7 @@ readonly result_file="${NAVIGATION_SWITCH_RESULT_FILE:-/tmp/ros2_ardupilot_navig
 switch_step="starting the restart worker"
 switch_error=""
 
-# The old control node can clear its pending flag even when ROS or sudo failed.
+# Let the old control node clear its pending flag on launch or validation errors.
 navigation_switch_exit() {
   local result=$?
   local marker
@@ -32,27 +32,28 @@ navigation_switch_exit() {
 }
 trap navigation_switch_exit EXIT
 
-# Never prompt for credentials from a detached control process.
-run_root() {
-  if ((EUID == 0)); then "$@"; else sudo -n "$@"; fi
+# Report failures to the control node without opening an authentication prompt.
+manage_stack() {
+  local output
+  if ! output="$(systemctl --no-ask-password "$1" "$2" 2>&1)"; then
+    switch_error="systemctl $1 $2: ${output}"
+    exit 1
+  fi
 }
 
-if ((!worker)) && grep -q "/${flight_service}" /proc/self/cgroup; then
-  transient_args=(--unit="ros2-ardupilot-navigation-switch-$$" --collect
-    --uid="$(id -u)" --gid="$(id -g)" --property="WorkingDirectory=${project_root}"
-    --property=KillMode=process
-    --setenv="ONBOARD_WORKSPACE=${project_root}")
-  for variable in ONBOARD_ENV_FILE NAVIGATION_ENV_FILE NAVIGATION_SWITCH_RESULT_FILE \
-      AVOIDANCE_SYSTEMD_SERVICE ONBOARD_LOG_ROOT ONBOARD_PYTHON \
-      ROS_DOMAIN_ID ROS_AUTOMATIC_DISCOVERY_RANGE ROS_STATIC_PEERS ROS_LOCALHOST_ONLY RMW_IMPLEMENTATION; do
-    [[ -v "${variable}" ]] && transient_args+=(--setenv="${variable}=${!variable}")
-  done
-  if dispatch_output="$(run_root systemd-run "${transient_args[@]}" /bin/bash "${script_path}" --worker "${requested_mode}" 2>&1)"; then
-    echo "${dispatch_output}"
+if ((!worker)); then
+  readonly worker_unit="ros2-ardupilot-navigation-switch@${requested_mode}.service"
+  if grep -Fq "/${flight_service}" /proc/self/cgroup; then
+    # The caller is about to be stopped. Wait only for the worker to exec.
+    if ! dispatch_output="$(systemctl --no-ask-password start "${worker_unit}" 2>&1)"; then
+      switch_error="${dispatch_output} (check install_onboard_service.sh --install-restart-worker)"
+      exit 1
+    fi
     exit 0
+  elif systemctl is-active --quiet "${flight_service}" "${AVOIDANCE_SYSTEMD_SERVICE:-ros2-ardupilot-avoidance.service}"; then
+    # A terminal caller can wait for the full transaction and see its exit status.
+    exec systemctl --no-ask-password --wait start "${worker_unit}"
   fi
-  switch_error="${dispatch_output}"
-  exit 1
 fi
 
 # One transaction owns the restart; its log survives either service going down.
@@ -62,6 +63,8 @@ readonly log_file="${log_root}/navigation-switch/$(date +%Y%m%d-%H%M%S)-$$.log"
 exec > >(tee -a "${log_file}") 2>&1
 exec 9>"${log_root}/navigation-switch/transaction.lock"
 flock -n 9 || { echo '[navigation-switch] another switch is in progress'; exit 1; }
+# Terminal requests do not pass through the control node's stale marker cleanup.
+rm -f -- "${result_file}"
 echo "[navigation-switch] requested=${requested_mode}, log=${log_file}"
 
 source "${project_root}/scripts/lib/runtime_common.bash"
@@ -85,7 +88,7 @@ fi
 
 selection=odom
 [[ "${requested_mode}" == map ]] && selection=reloc
-switch_step="validating the navigation configuration and sudo permissions"
+switch_step="validating the navigation configuration"
 selected_config="$(odin_resolve_config "${project_root}" "${selection}")"
 if validation_output="$(odin_validate_map_config "${project_root}" "${selected_config}" 2>&1)"; then
   [[ -z "${validation_output}" ]] || echo "${validation_output}"
@@ -93,7 +96,6 @@ else
   switch_error="${validation_output}"
   exit 1
 fi
-run_root true
 
 # Read newly received ROS evidence, never a cached CLI or GUI state.
 switch_step="validating fresh ground and idle status"
@@ -165,9 +167,9 @@ fi
 echo "[navigation-switch] snapshot: flight_systemd=${flight_was_service}, avoidance=${avoidance_was_running}, avoidance_systemd=${avoidance_was_service}"
 
 switch_step="stopping the previous flight and avoidance stacks"
-if ((avoidance_was_service)); then run_root systemctl stop "${avoidance_service}"; fi
-if ((avoidance_was_running)); then bash "${project_root}/scripts/onboard/stop_avoidance.sh"; fi
-run_root systemctl stop "${flight_service}"
+if ((avoidance_was_service)); then manage_stack stop "${avoidance_service}"; fi
+if ((avoidance_was_running)); then bash "${project_root}/scripts/onboard/stop_avoidance.sh" --skip-service; fi
+if ((flight_was_service)); then manage_stack stop "${flight_service}"; fi
 bash "${project_root}/scripts/onboard/stop_onboard_control.sh" --skip-service
 
 # Preserve unrelated per-aircraft assignments and replace only NAVIGATION_MODE.
@@ -177,14 +179,15 @@ if [[ -e "${navigation_env}" ]]; then
   sed '/^[[:space:]]*\(export[[:space:]]\+\)\?NAVIGATION_MODE[[:space:]]*=/d' "${navigation_env}" > "${stage}"
 fi
 printf 'NAVIGATION_MODE=%s\n' "${requested_mode}" >> "${stage}"
-# Keep the project parameter file editable by the service user after a GUI switch.
-install -d -m 0755 "$(dirname "${navigation_env}")"
-install -m 0644 "${stage}" "${navigation_env}"
+# Same-mode restarts should leave the aircraft file and directory permissions intact.
+if ! cmp -s "${stage}" "${navigation_env}"; then
+  install -m 0644 "${stage}" "${navigation_env}"
+fi
 rm -f -- "${stage}"
 
 switch_step="restarting the previously running components"
 if ((flight_was_service)); then
-  run_root systemctl start "${flight_service}"
+  manage_stack start "${flight_service}"
 else
   setsid bash "${project_root}/scripts/onboard/start_onboard_control.sh" \
     > "${log_file%.log}-flight.log" 2>&1 < /dev/null 9>&- &
@@ -192,7 +195,7 @@ else
 fi
 if ((avoidance_was_running)); then
   if ((avoidance_was_service)); then
-    run_root systemctl start "${avoidance_service}"
+    manage_stack start "${avoidance_service}"
   else
     setsid bash "${project_root}/scripts/onboard/start_avoidance.sh" \
       > "${log_file%.log}-avoidance.log" 2>&1 < /dev/null 9>&- &

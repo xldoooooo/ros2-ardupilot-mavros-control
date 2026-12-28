@@ -1,0 +1,13 @@
+# Independent of the flight unit, which the worker must stop and start.
+[Unit]
+Description=Restart onboard navigation in %i mode
+
+[Service]
+Type=exec
+User=ONBOARD_USER
+Group=ONBOARD_USER
+NoNewPrivileges=yes
+WorkingDirectory=ONBOARD_WORKSPACE_PATH
+ExecStart=/bin/bash scripts/onboard/switch_navigation_mode.sh --worker %i
+# A previously manual launcher must survive the worker's exit.
+KillMode=process

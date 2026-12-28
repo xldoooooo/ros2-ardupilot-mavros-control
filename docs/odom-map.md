@@ -44,7 +44,8 @@ map 模式下只读预览使用 `fcu_local`，由机载发布静态 `odom ← fc
   不传 `-c` 时完整、分步启动均读取该选择；显式 `-c odom|reloc` 可覆盖本次启动。
 - 地面站开关调用 `/onboard_control/set_navigation_mode`，需持权、未解锁、已落地且无任务。
   二次确认后脚本退出原飞行栈及原运行的避障，再按原运行情况重启；视频、修正服务独立。
-  systemd 启动需允许服务用户无交互执行相关 `sudo` 命令；失败在状态和持久日志中报告。
+  systemd 部署由独立的普通用户进程执行重启，运行时无需 sudo。旧机按[机载部署指南](../src/onboard_control/deploy/ONBOARD_DEPLOYMENT.md#独立服务与导航)
+  一次性安装重启模板与 polkit 规则。失败原因见机载状态及工作进程日志。
 
 ### 按当前定位模式重启
 
