@@ -5,9 +5,11 @@ from PySide6.QtWidgets import QCheckBox, QLabel
 from ..models import VehicleSnapshot
 from .theme import COLORS
 
-# 以入点悬停参考为中心，具体允许距离由机载端按航段裁剪。
+# 两版界面均按机载允许的最大范围提示，短航段和较小的机型配置仍会裁剪目标。
+_SEARCH_RANGE = "单侧搜索目标最远 1.00 m，含停车余量的单侧上限为 1.12 m。"
 SEARCH_WARNING = (
-    "已启用自动寻码。校准点到点未见码时可能沿原入点航段向前或向后移动，单侧最大 0.6 m。"
+    "已启用自动寻码。校准点到点未见码时可能沿原入点航段向前或向后移动。"
+    f"{_SEARCH_RANGE}"
     "请现场核实入段轴线前后净空，方向与机头朝向无关。\n\n"
 )
 # 与机载阶段对应，不能从偏移正负推断换向后的运动方向。
@@ -23,7 +25,7 @@ def tag_search_checkbox() -> QCheckBox:
     check = QCheckBox("自动寻码")
     check.setToolTip(
         "仅对本次执行航线勾选的校准点生效，提交后自动关闭。\n"
-        "启用前请核实原入点航段沿线前后净空，单侧最大移动 0.6 m。"
+        f"{_SEARCH_RANGE}启用前请核实原入点航段沿线前后净空。"
     )
     return check
 

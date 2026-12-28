@@ -313,10 +313,12 @@ TEST(TagSearch, FilterFeedForwardTracksLimitedVelocityAcrossBothSides)
   auto g = make_reference_generator(ReferenceGeneratorType::kSecondOrderFilter, p);
   double start = 0.;
   double elapsed = 1.2;  // 入点等待。
-  for (double end : {.54, -.54}) {
+  // 03 号机最远先搜 1 m，再跨过原点搜索另一侧，换向不重置总计时。
+  constexpr double timeout = 42.;
+  for (double end : {1., -1.}) {
     g->reset({start, 0., .9}, 0., {end, 0., .9}, 0.);
     auto prev = g->sample();
-    while (!prev.finished && elapsed < 32.) {
+    while (!prev.finished && elapsed < timeout) {
       const auto next = g->update(.01);
       if (!next.finished) {
         EXPECT_NEAR(next.control.acceleration.x(),
@@ -330,7 +332,23 @@ TEST(TagSearch, FilterFeedForwardTracksLimitedVelocityAcrossBothSides)
     elapsed += .3 + 1.2;  // 保持与新帧复核。
     start = end;
   }
-  EXPECT_LT(elapsed, 32.);
+  EXPECT_LT(elapsed, timeout);
+}
+
+TEST(TagSearch, LastPointCanReturnOneMetreWithoutForwardClearance)
+{
+  tag::Parameters c{};
+  c.limit = 1.12;
+  c.margin = .12;
+  tag::Search last;
+  last.bounds({0., 0., .75}, {6.06, 0., .75}, std::nullopt, c);
+  EXPECT_DOUBLE_EQ(last.forward, 0.);
+  const auto stop = last.next_stop(c);
+  ASSERT_TRUE(stop);
+  EXPECT_DOUBLE_EQ(*stop, -1.);
+  EXPECT_DOUBLE_EQ(6.06 + *stop, 5.06);
+  last.nominal = *stop;
+  EXPECT_FALSE(last.next_stop(c));
 }
 
 TEST(TagSearch, SweepUsesOneFixedAxisAndOnlyClearedSides)

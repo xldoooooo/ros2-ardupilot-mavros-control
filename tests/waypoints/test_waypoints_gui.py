@@ -1330,7 +1330,9 @@ def test_tag_search_is_one_shot_and_displays_motion(legacy, tmp_path) -> None:
         window._confirm_action = lambda title, body, **kwargs: prompts.append(body) or True
         with patch.object(ros, "request_waypoints", return_value=71) as send:
             panel.send_button.click()
-        assert "前后净空" in prompts[-1] and "0.6 m" in prompts[-1]
+        assert "前后净空" in prompts[-1]
+        for text in (prompts[-1], panel.tag_search.toolTip()):
+            assert "1.00 m" in text and "1.12 m" in text
         assert send.call_args.args[0] == points and send.call_args.kwargs == {"tag_search": True}
         assert not panel.tag_search.isChecked() and not panel.tag_search.isEnabled()
         for phase, text in (("enroute", "途中观察"), ("observe", "入点观察"), ("backward", "向后寻码"),

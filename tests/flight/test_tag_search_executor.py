@@ -1,7 +1,10 @@
 """Exercise real request gating, frame fences, search, single capture and takeover on localhost."""
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
+import yaml
 
 from tests.support.avoidance_node import avoidance_node
 from tests.support.calibration_node import calibration_node, point
@@ -12,6 +15,13 @@ pytestmark = pytest.mark.integration
 PARAMS = dict(waypoint_hold_seconds=.1, tag_search_limit_m=.22,
               tag_search_forward_clearance_m=.22, tag_search_observe_seconds=.35,
               tag_search_camera_start_seconds=.8)
+
+
+def _uav003_search_parameters():
+    """Use the deployed profile so an invalid limit cannot silently disable search."""
+    path = Path(__file__).resolve().parents[2] / "config/aircraft/uav003/control.yaml"
+    params = yaml.safe_load(path.read_text(encoding="utf-8"))["/**"]["ros__parameters"]
+    return {key: value for key, value in params.items() if key.startswith("tag_search_")}
 
 
 def submit(h, x=1., protocol=1, strategy=0):
@@ -59,6 +69,27 @@ def camera(calibration_node):
     h.node.destroy_timer(timer)
     h.node.destroy_subscription(sub)
     h.node.destroy_publisher(pub)
+
+
+@pytest.mark.parametrize("avoidance_node", [_uav003_search_parameters()], indirect=True)
+def test_uav003_last_point_searches_back_one_metre(camera):
+    """Follow the straight reference to the last stop, then provide a fresh Tag."""
+    h = camera
+    assert submit(h, x=6.06).accepted
+    h.until(lambda: h.status[-1].tag_search_phase == "enroute")
+    h.position_x = 6.06
+    h.until(lambda: h.status[-1].tag_search_phase == "backward")
+
+    def follow_reference():
+        h.position_x = h.status[-1].target_position.x
+        return h.status[-1].tag_search_phase == "recheck"
+
+    h.until(follow_reference, seconds=15)
+    assert h.position_x == pytest.approx(5.06)
+    assert not h.starts and not any(s.tag_search_phase == "forward" for s in h.status)
+    h.visible = True
+    h.until(lambda: bool(h.starts))
+    assert h.starts[0].expected_tag_id == 1 and not h.land_calls
 
 
 @pytest.mark.parametrize("avoidance_node", [PARAMS], indirect=True)

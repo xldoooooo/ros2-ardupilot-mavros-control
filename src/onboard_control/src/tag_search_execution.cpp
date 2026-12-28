@@ -14,6 +14,10 @@ using Phase = tag::Phase;
 using Observation = correction_interfaces::msg::TagObservation;
 using Watch = correction_interfaces::msg::TagWatch;
 
+// Bound both the commanded excursion and the actual offset including the stopping margin.
+constexpr double kMaxSearchTargetM = 1.0;
+constexpr double kMaxSearchLimitM = 1.12;
+
 double seconds(tag::Time now, tag::Time then)
 {
   return std::chrono::duration<double>(now - then).count();
@@ -42,8 +46,9 @@ void OnboardControlNode::initialize_tag_search()
   c.stop_speed = declare_parameter("tag_search_stop_speed_mps", .04);
   c.stop_error = declare_parameter("tag_search_stop_error_m", .025);
   search_config_valid_ = c.acceleration > 0. && std::isfinite(c.acceleration) &&
-    c.speed > 0. && c.speed <= .15 && c.limit > 0. && c.limit <= .60 &&
-    c.clearance >= 0. && c.clearance <= .60 && c.margin > 0. && c.margin < c.limit &&
+    c.speed > 0. && c.speed <= .15 && c.limit > 0. && c.limit <= kMaxSearchLimitM &&
+    c.clearance >= 0. && c.clearance <= kMaxSearchLimitM &&
+    c.margin > 0. && c.margin < c.limit && c.limit <= kMaxSearchTargetM + c.margin &&
     c.stop_speed > 0. && c.stop_speed < c.speed && c.stop_error > 0. && c.stop_error <= c.margin &&
     c.observe > 0. && c.timeout > c.observe && std::isfinite(c.timeout) &&
     c.camera_start > 0. && c.camera_start < c.timeout &&
