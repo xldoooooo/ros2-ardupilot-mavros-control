@@ -92,4 +92,4 @@ $runs = "F:\UE\Benchmarks\Task9\Art-Berry-$(Get-Date -Format yyyyMMdd-HHmmss)"
 
 富阳纯草莓展示使用 `LeafPalette`。四张扫描样本分别校正后，在 `Pigment.ush` 中对线性反射色和透射共用的色素调色。材质图按第 48～51 格、叶面类型及顶点色 A 排除花果组织，叶片镜面强度乘 0.33，粗糙度加 0.13。`Relief.ush` 让正面脉槽对应背面凸脉。第 50 格的透射系数以全厂 Service 档的 0.8 为准。
 
-对照时可用 `-LeafPaleScatter=1` 单独还原第 50 格透射，或用 `-LeafPalette=0` 关闭这一组材质调整。几何仍取当前展示库。改完材质按 [UE 说明](README.md) 用 `-Materials -Options @('-CropMaterials')` 同步重建动态和静止材质。复拍富阳用 `-Site=fuyang -SiteMaximum -FarmHardware -Levels=1+1+1+1+1+1+1+1+1+1+1+1+0.4`，每廊两侧各六层补光全开，顶灯 40%。避开会重置为全开的 `-SiteFullLights` 和 `-ExploreAisle`。
+对照时可用 `-LeafPaleScatter=1` 单独还原第 50 格透射，或用 `-LeafPalette=0` 关闭这一组材质调整。几何仍取当前展示库。改完材质按 [UE 说明](README.md) 用 `-Materials -Options @('-CropMaterials')` 同步重建动态和静止材质。复拍富阳用 `-Site=fuyang -SiteMaximum -FarmHardware`。从 R89 起，普通入口和 `Fuyang.cmd` 都默认补光全开、顶灯 40%。复拍 R88 时加 `-Levels=1+1+1+1+1+1+1+1+1+1+1+1+0.4`，并省略 `-ExploreAisle` 和 `-SiteFullLights`。

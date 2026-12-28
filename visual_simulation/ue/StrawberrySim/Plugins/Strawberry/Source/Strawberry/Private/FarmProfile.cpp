@@ -83,8 +83,8 @@ FString ExpandFarmProfile(const FString& Site = {}, bool bLog = true)
                        TEXT(" -Wear=1.18 -Compact -StageWind -QueuePair");
     if (Service)
     {
-        // Calibrated against the full-height aisle. This does not change the
-        // six-metre Service profile, research capture or individual dimmer levels.
+        // Full halls initialise the circuits in FarmSiteLight::FSettings.
+        // Only the six-metre sample uses the original inspection dimmers.
         if (!Site.IsEmpty())
         {
             // Match the open aisle under ceiling lights, then the planted
@@ -99,11 +99,11 @@ FString ExpandFarmProfile(const FString& Site = {}, bool bLog = true)
         }
         else
             Defaults += TEXT(" -RackCd=88 -Opal=.25 -Shoulder=.021 -TopCd=575 -Exposure=-6.72 -LensBloom=.52 -Haze=.10")
-                        TEXT(" -LeafScatter=2.65 -LeafCool=1 -LeafSpecular=.125 -RedMix=.68");
+                        TEXT(" -LeafScatter=2.65 -LeafCool=1 -LeafSpecular=.125 -RedMix=.68")
+                        TEXT(" -Levels=.49+.61+.69+.74+.65+.53+.55+.50+.65+.55+.46+.41+.79");
         // Local driver grouping is part of the service-light demonstration only.
         Defaults += Site.IsEmpty() ? TEXT(" -ProbeLimit=.42") : TEXT(" -ProbeLimit=.6");
-        Defaults += TEXT(" -WorkBay=6.89 -RayLamp=.48")
-                    TEXT(" -Levels=.49+.61+.69+.74+.65+.53+.55+.50+.65+.55+.46+.41+.79");
+        Defaults += TEXT(" -WorkBay=6.89 -RayLamp=.48");
     }
     else
     {

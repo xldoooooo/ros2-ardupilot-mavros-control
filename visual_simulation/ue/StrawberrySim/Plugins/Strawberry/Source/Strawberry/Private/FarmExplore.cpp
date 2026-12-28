@@ -750,12 +750,7 @@ void FFarmExplore::Load()
         if (bFallback) Selected[1] = 0;
         Restart();
         SetCamera(Camera);
-        if (bOpenAisle && CanFrameAisle())
-        {
-            // Apply only on first entry. Later room changes use their own lighting.
-            Site->Lights.Set(INDEX_NONE, INDEX_NONE, 1.f);
-            FrameAisle(true);
-        }
+        if (bOpenAisle && CanFrameAisle()) FrameAisle(true);
         bOpenAisle = false;
         if (Resume)
         {

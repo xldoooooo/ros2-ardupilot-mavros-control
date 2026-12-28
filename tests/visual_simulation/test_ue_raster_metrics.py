@@ -101,7 +101,7 @@ def _capture(folder, *, desktop=True):
                 views.append(dict(qpc=qpc, width=1920, height=1080))
                 cvars.append(dict(qpc=qpc, hwrt=0, megalights=0, raster=1, rt_active=0, no_ray_tracing=1,
                                   plants_per_m=5, vigor=.5, light_count=65,
-                                  light_min=.41, light_max=.79, light_level=.586154))
+                                  light_min=.4, light_max=1, light_level=.953846))
     for path, rows in (("benchmark", poses), ("present", presents), ("explore-events", events),
                        ("explore-cvars", cvars), ("explore-views", views)):
         if desktop or path != "present":
@@ -136,6 +136,19 @@ def test_two_pass_route_and_coverage(tmp_path):
         report([folder, folder])
     with pytest.raises(FileExistsError):
         report([folder], out)
+
+
+def test_previous_inspection_levels_do_not_count_as_default(tmp_path):
+    folder = _capture(tmp_path / "run")
+    path = folder / "explore-cvars.csv"
+    with path.open(encoding="utf-8-sig", newline="") as src:
+        rows = list(csv.DictReader(src))
+    for row in rows:
+        row.update(light_min=.41, light_max=.79, light_level=.586154)
+    _write(path, rows)
+    for segment in report([folder])["segments"]:
+        assert segment["status"] == "unverified"
+        assert "light_levels" in segment["issues"]
 
 
 def test_incomplete_foreground_etw_and_driver_evidence(tmp_path):

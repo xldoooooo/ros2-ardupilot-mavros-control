@@ -26,7 +26,8 @@ struct FSettings
     float RackCd = 88, TopCd = 575, Opal = .25f, Shoulder = .021f, RedMix = .68f, Haze = .1f;
     float Throw = 4.2f, InnerThrow = 2.4f, RayLamp = .48f, CardLamp = 1;
     float NearM = .9f, FarM = 1.8f;
-    float Levels[13] = {.49f,.61f,.69f,.74f,.65f,.53f,.55f,.50f,.65f,.55f,.46f,.41f,.79f};
+    // L1-L6, R1-R6, ceiling. Explicit Levels or Only take precedence.
+    float Levels[13] = {1,1,1,1,1,1, 1,1,1,1,1,1, .4f};
     bool DarkLens = false;
 
     FLinearColor Colour(bool Top) const
