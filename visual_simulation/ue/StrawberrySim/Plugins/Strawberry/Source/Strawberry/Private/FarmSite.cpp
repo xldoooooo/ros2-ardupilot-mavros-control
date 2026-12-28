@@ -756,6 +756,8 @@ bool FFarmSite::Build(AFarmMode& Owner, FString& Error)
     auto* Metal = HallSurface();
     auto* Floor = Slab.Make(Solid, *Root);
     if (Exhibit) BindFarmFloor(*Floor, Map);
+    if (Exhibit && Map.Farm == TEXT("fuyang") && FParse::Param(FarmArguments(), TEXT("FarmFloorCoat")))
+        Floor->SetScalarParameterValue(TEXT("FloorCoat"), 1.f);
     auto* Leaves = Hall.Make(Plant, *Root);
     auto* Fruit = Hall.Make(Berry, *Root);
     // Keep the hall UVs for stage, variant and ripening. The close-up atlas

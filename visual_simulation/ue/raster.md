@@ -99,6 +99,9 @@ $csv = "$runs\$name.csv"
 
 - `-NoFarmDirect`、`-NoFarmBounce`、`-NoFarmContact`、`-NoFarmGlints` 分别关闭直射、静态漫反射回光、自定义接触遮蔽、灯具高光与反射探针。孤立分析时需要同时查看 UE 自身的环境光遮蔽。
 - `-NoFarmShadow` 关闭货架光照的动态投影，`-NoFarmLedge`、`-NoFarmCeilingShadow` 可分别隔离槽沿与顶灯方向。
+- 整厂本地光栅主视图按当帧视锥收紧三根灯管的投影范围。沿灯轨保留采样半径 126 cm 内可见的受光点、斜射偏移和滤波余量，屏外投影物仍按投影坐标判断。顶灯、槽沿、机身和旋翼各走原路径。`-NoFarmTubeClip` 只停用这一步。用同包 `-FarmBenchmark=free -BenchFrom=31 -BenchDuration=5 -Bench4K -SiteMaximum -BenchScale=100 -SiteFullLights` 复查富阳转廊。另开离屏进程加 `-BenchCaptureFPS=30` 比画面。
+- 在桌面缩放 150% 的 4K 屏上，`run.ps1 -Window -Measure` 的无人值守模式可能只获得 2560×1440 视口。为本轮指定独立的 `-UserDir`，在该目录下 `Saved/Config/Windows/Engine.ini` 的 `[/Script/Engine.UserInterfaceSettings]` 节写入 `bAllowHighDpiWhenUnattended=True`。每次重建测试目录后重新设置。用 `-ExploreTiming -ExploreViewTrace` 核对测量区间的 `explore-views.csv` 与 `benchmark.csv`，仅统计实际分辨率和内部比例均匹配的结果。
+- 富阳本地展示可加 `-FarmFloorCoat` 试验树脂下的颜料随视角变化。默认关闭。光栅和硬件光追的主视图共用地坪材质，光追次级射线保留原值。改 `Floor.ush` 后用 `Source/run.ps1 -Runs <新批次目录> -Name Floor -Materials -Options @('-FixtureMaterials')` 重建 M_Farm。检查第三廊地坪、湿痕和门前标线，固定灯档和曝光。该参数不修改灯具强度或科研取景。
 - 全场光栅使用 UE 的分层深度缓冲逐实例检查遮挡。后退会让两侧都露出上一帧未覆盖的区域。相邻视图后退超过 2 毫米、横移超过 1 厘米、总位移超过 15 厘米或视线及上方向任一变化超过 0.25° 时，暂停使用历史深度。切镜和投影变化同样暂停。连续两次视图变化在范围内后恢复。`-NoFarmOcclusion` 跳过场地的临时设置，可用来与引擎原值对照。用 `-ExploreTiming` 检查 `explore-cvars.csv` 中的 `instance_occlusion`。此列为采样时的开关值。
 - 主画面看不见的叶片仍可参与动态投影。仅当簇内绑定关节本帧的位移和扭转全部为零时，阴影通道才跳过该簇的变形取样并收紧包围范围。`-FarmFullCasters` 可恢复完整取样和形变余量，便于逐帧对照。
 - 本地整厂加 `-FarmAllMotion` 让所有录制植株都用形变材质，或在「精细」档加 `-FarmFullDetail` 锁定原始网格。硬件光追加 `-FarmEagerPlants` 预建四档。三项合用可在同版材质下对照旧的植被策略。`-SiteCheck -SitePlantLod=1` 强制原始网格，设 0 验证自动四档。以同一批 `-RefBatch` 对比叶缘和前景，再用独立的 `-FarmBenchmark` 测帧时间。

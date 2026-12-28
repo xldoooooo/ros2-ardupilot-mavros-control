@@ -266,7 +266,12 @@ def build(name, *, still=False):
                                 parameter_name=key, default_value=ue.LinearColor(0, 0, 0, 0))
                       for i, key in enumerate(("FloorRoom", "FloorRows", "FloorGrid"))}
             finish_code = (SHADERS / "Floor.ush").read_text() + "\n" + (SHADERS / "Finish.ush").read_text()
+            # Surface-cache captures and secondary rays need the pigment without the view term.
+            coat = node("RayTracingQualitySwitch", -980, -2570)
+            connect(scalar("FloorCoat", 0, -2580), coat, "Normal")
+            connect(node("Constant", -1280, -2430, r=0.), coat, "RayTraced")
             finish = custom(-1330, finish_code, 4,
+                            Coat=coat, ToEye=node("CameraVectorWS", -1280, -2250),
                             Albedo=custom(-1610, "return Albedo * Soil.w;", Soil=soil, Albedo=atlas),
                             Relief=detail, Coord=coord, Hall=hall, Wear=scalar("Wear", 0, -1470),
                             WorldCm=world, Form=uv(2, 620), **layout)

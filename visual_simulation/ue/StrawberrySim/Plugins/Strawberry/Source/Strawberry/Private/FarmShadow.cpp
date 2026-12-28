@@ -293,16 +293,45 @@ struct FDraw
     bool FullUV;
 };
 
+// Along-rail atlas pixels reachable by the current view. FarmTubeDepth
+// samples a lower half-disc of radius <126 cm. The lookup coordinate is
+// receiver X + tube * sqrt(3/2) * radius. For each plane, maximize its
+// clearance over that disc, retaining the correlation with the slant.
+constexpr double Slant = 1.22474487139;
+struct FTubeReach
+{
+    double From = -HalfLength, To = HalfLength;
+
+    void Clip(const FConvexVolume& Frustum, FVector Origin, FVector Axis, FVector Across, int32 Tube)
+    {
+        for (const FPlane& P : Frustum.Planes)
+        {
+            const FVector N(P.X, P.Y, P.Z);
+            const double Along = N.Dot(Axis);
+            const double Cross = FMath::Sqrt(FMath::Square(N.Dot(Across)) + FMath::Square(FMath::Max(0., N.Z)));
+            // Frustum interiors have non-positive plane distance. Leave
+            // an extra cm here in addition to the existing PCF margin.
+            const double Space = 1. - P.PlaneDot(Origin) + 126. * FMath::Max(0., Cross + Tube * Slant * Along);
+            if (Along > 1.e-6) To = FMath::Min(To, Space / Along);
+            if (Along < -1.e-6) From = FMath::Max(From, Space / Along);
+        }
+    }
+
+    bool Overlaps(double Left, double Right) const { return From <= To && Left <= To && Right >= From; }
+};
+
 // Receiver bounds along a rail, in the local coordinates of its atlas window.
 // An empty interval means a dark circuit. Nothing here persists across frames.
 struct FReach
 {
     float From = 1, To = 0;
+    FTubeReach Central, Front, Back;
 };
 
 using FReachList = TArray<FReach, TInlineAllocator<MaxRows>>;
 
-bool FindReceivers(const FCapture& Frame, TConstArrayView<FVector4f> Power, FReachList& Reach)
+bool FindReceivers(const FCapture& Frame, TConstArrayView<FVector4f> Power, FReachList& Reach,
+                   const FConvexVolume* Frustum)
 {
     const int32 Count = Frame.Circuits;
     Reach.SetNum((Frame.Windows.Num() - Count) / WindowStride);
@@ -322,7 +351,19 @@ bool FindReceivers(const FCapture& Frame, TConstArrayView<FVector4f> Power, FRea
             const FVector4f& Basis = Frame.Windows[W + 1];
             const float Detail = Frame.Windows[W + 2].Y;
             FReach& Range = Reach[(W - Count) / WindowStride];
-            Range = {-HalfLength, HalfLength};
+            Range.From = -HalfLength;
+            Range.To = HalfLength;
+            if (Frustum)
+            {
+                const FVector Axis(Basis.X, Basis.Y, 0.), Across(-Basis.Y, Basis.X, 0.);
+                const FVector Offset = Across * Basis.Z;
+                Range.Central.Clip(*Frustum, FVector(Origin), Axis, Across, 0);
+                if (Detail > 0)
+                {
+                    Range.Front.Clip(*Frustum, FVector(Origin) + Offset, Axis, Across, 1);
+                    Range.Back.Clip(*Frustum, FVector(Origin) - Offset, Axis, Across, -1);
+                }
+            }
             for (int32 I = Start; I < End; I += WindowStride)
             {
                 if (I == W) continue;
@@ -351,7 +392,7 @@ bool FindReceivers(const FCapture& Frame, TConstArrayView<FVector4f> Power, FRea
 
 struct FFarmShadow::FState
 {
-    bool Enabled = false, Ledges = true, Ceiling = true;
+    bool Enabled = false, Ledges = true, Ceiling = true, ClipTubes = false;
     TWeakObjectPtr<UTexture2D> Motion, Indices;
     TArray<FarmShadow::FZone> Zones;
     TArray<FarmShadow::FSample> Samples;
@@ -370,6 +411,9 @@ void FFarmShadow::Open(UTexture2D* Table, UTexture2D* Indices)
     State->Enabled = Table && !FParse::Param(FCommandLine::Get(), TEXT("NoFarmShadow"));
     State->Ledges = !FParse::Param(FCommandLine::Get(), TEXT("NoFarmLedge"));
     State->Ceiling = !FParse::Param(FCommandLine::Get(), TEXT("NoFarmCeilingShadow"));
+    State->ClipTubes = Indices && FParse::Param(FCommandLine::Get(), TEXT("Explore")) &&
+        !FParse::Param(FCommandLine::Get(), TEXT("Research")) &&
+        !FParse::Param(FCommandLine::Get(), TEXT("NoFarmTubeClip"));
     UE_LOG(LogTemp, Display, TEXT("FarmShadow enabled=%d indexed=%d tile=%dx%d width_cm=%.0f"),
            int32(State->Enabled), int32(Indices != nullptr), FarmShadow::Width, FarmShadow::Height, 2 * FarmShadow::HalfLength);
     State->Motion = Table;
@@ -525,7 +569,8 @@ void FFarmShadow::Render(FRDGBuilder& GraphBuilder, const FSceneView& View, FFar
     FBatches Resting, Moving;
     const float Scale = GetCachedScalabilityCVars().StaticMeshLODDistanceScale;
     FReachList Reach;
-    const bool Lit = Direct && FindReceivers(Frame, Power, Reach);
+    const bool Clip = State->ClipTubes && !View.bIsSceneCapture;
+    const bool Lit = Direct && FindReceivers(Frame, Power, Reach, Clip ? &View.ViewFrustum : nullptr);
     for (const auto& C : Lit ? MakeConstArrayView(Frame.Casters) : TConstArrayView<FCaster>())
     {
         // Include the projected receiver below each patch, even if the
@@ -581,7 +626,33 @@ void FFarmShadow::Render(FRDGBuilder& GraphBuilder, const FSceneView& View, FFar
             // The ceiling line is parallel to the row. The horizontal
             // coordinate of a caster does not change along a central ray.
             Sky = Frame.Windows[Window + 4].X > 0 && Left <= 200. && Right >= -200. && Center;
-            if (!Center && !Front && !Back && !Ledge) continue;
+            if (Clip)
+            {
+                // Test the projected caster, including off-screen leaves.
+                // Every vertex of a clipped triangle is inside this interval
+                // since projected X is linearly interpolated. Keep the sky
+                // and ledge tests independent of the three tube windows.
+                Center &= Range.Central.Overlaps(Left, Right);
+                if (Detail && (Front || Back))
+                {
+                    const FVector Across(-Basis.Y, Basis.X, 0.);
+                    const FVector Delta = C.Bounds.Origin - Origin;
+                    const double Y = Delta.Dot(Across);
+                    const double ExtentY = C.Bounds.BoxExtent.Dot(Across.GetAbs());
+                    const double Bend = AtRest ? 0. : 34.;
+                    const double Z = FMath::Max(0., FMath::Abs(Delta.Z) - C.Bounds.BoxExtent.Z - Bend);
+                    auto Radius = [&](double Offset)
+                    {
+                        const double Gap = FMath::Max(0., FMath::Abs(Y - Offset) - ExtentY - Bend);
+                        return FMath::Sqrt(Gap * Gap + Z * Z);
+                    };
+                    // Depth is clipped at 128 cm. Beyond that a fragment
+                    // cannot win the shadow comparison.
+                    Front &= Range.Front.Overlaps(Left + Slant * Radius(Basis.Z), Right + Slant * 128.);
+                    Back &= Range.Back.Overlaps(Left - Slant * 128., Right - Slant * Radius(-Basis.Z));
+                }
+            }
+            if (!Center && !Front && !Back && !Ledge && !Sky) continue;
         }
         const int32 Model = C.Forced >= 0 ? C.Forced :
             ComputeStaticMeshLOD(C.Data, C.Bounds.Origin, float(C.Bounds.SphereRadius), View, 0, Scale);
