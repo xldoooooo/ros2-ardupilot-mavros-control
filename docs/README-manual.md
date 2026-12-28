@@ -2,18 +2,18 @@
 # 地面站
 
 顶栏可开启“开机自启”（Ubuntu 桌面登录后启动）和“自动连接飞机”；自动连接使用原点设置中的坐标，失败后会重试。上位机通讯面板已有 WebSocket URL 配置、启动连接和断线重连。
-无人值守部署、独立避障自启及日志位置见[启动与日志](docs/startup-and-logs.md)。
+无人值守部署、独立避障自启及日志位置见[启动与日志](startup-and-logs.md)。
 
 ## odin driver
 
 已经禁止了cloudslam话题发布，hostsdk直接发布降采样+剔除的结果
 但驱动配置里sendcloudslam要开启，因为hostsdk里面要用它才能降采样
-在 [host_sdk_sample.h](/home/nvidia/scq/projects/odin_ros_driver-modified/host_sdk_sample.h) 搜索 xyzrgbacloud_pub_，取消发布块（含 #ifdef/#else/#endif）、两处初始化和两处成员声明的注释，再重新构建、重启 Odin 即可启用原始云。
+在 [host_sdk_sample.h](../drivers/odin/src/odin_ros_driver/include/host_sdk_sample.h) 搜索 xyzrgbacloud_pub_，取消发布块（含 #ifdef/#else/#endif）、两处初始化和两处成员声明的注释，再重新构建、重启 Odin 即可启用原始云。
 
 ## 航点校准与巡检
 
 航点支持独立的巡检、Tag 校准标志和扩展 CSV；新点默认为普通航点。
-odom 绝对坐标任务可在到点后自动校准、确认飞控融合再继续，详见[航点校准工作流](docs/tag-waypoint-workflow.md)。
+odom 绝对坐标任务可在到点后自动校准、确认飞控融合再继续，详见[航点校准工作流](tag-waypoint-workflow.md)。
 
 ## 航点避障
 
@@ -35,7 +35,7 @@ ROS_DOMAIN_ID=231 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST \
 ## 新机部署完整地面站
 
 1. 安装 ROS、MAVROS、项目源码，并按
-   [地面站视频依赖](video_service/README.md#地面站视频依赖ubuntu-2404--amd64)
+   [地面站视频依赖](../video_service/README.md#地面站视频依赖ubuntu-2404--amd64)
    安装 FFmpeg、v4l-utils 与 amd64 MediaMTX；
 2. 
    ```bash
@@ -96,7 +96,7 @@ https://asset.manifoldtech.cn/media/static/download/odin1/Odin1%20%E5%BF%AB%E9%8
 
 # 机载服务
 
-配置统一位于 [`config/`](config/README.md)。本机 `config/aircraft.local.env` 选择固定编号：`uav001` 为1号机、`uav002` 为2号机、`simulation` 为仿真。编辑所选档案后重启对应服务即可生效，无需为调参重新构建；系统集成源文件位于 `system/`。
+配置统一位于 [`config/`](../config/README.md)。本机 `config/aircraft.local.env` 选择固定编号：`uav001` 为1号机、`uav002` 为2号机、`simulation` 为仿真。编辑所选档案后重启对应服务即可生效，无需为调参重新构建；系统集成源文件位于 `system/`。
 
 ## 新机载计算机部署索引
 
@@ -104,16 +104,16 @@ https://asset.manifoldtech.cn/media/static/download/odin1/Odin1%20%E5%BF%AB%E9%8
 开发机的 `build/`、`install/` 或 x86 MediaMTX，应在新机按以下顺序原生部署：
 
 1. 安装 ROS 2 Jazzy、MAVROS 和机载硬件驱动，原生构建 Odin 与 extnav overlay；
-2. 按[机载服务最小部署指导](src/onboard_control/deploy/ONBOARD_DEPLOYMENT.md)建立 sparse checkout、
+2. 按[机载服务最小部署指导](../src/onboard_control/deploy/ONBOARD_DEPLOYMENT.md)建立 sparse checkout、
    配置串口/overlay 并执行安全 smoke；
 3. 人工核对 `/dev/serial/by-id` 或板载串口，不得猜测飞控设备；
 4. 执行 `./src/onboard_control/deploy/install_onboard_service.sh`，一键构建并部署只负责 MAVROS、
    Odin、extnav、onboard_control 四组件的飞控 systemd unit；
-5. 按[独立视频服务新飞机部署步骤](video_service/README.md#新飞机快速部署ubuntu-2404--jazzy--arm64)
+5. 按[独立视频服务新飞机部署步骤](../video_service/README.md#新飞机快速部署ubuntu-2404--jazzy--arm64)
    手工安装 FFmpeg 与系统 ARM64 MediaMTX，再执行
    `./video_service/deploy/install_onboard_video_service.sh` 部署独立 `video-service.service`；
 6. 若该飞机已完成下视相机内外参标定，按
-   [AprilTag-Odin 修正服务](correction_service/README.md)先部署带备份的 extnav patch，再安装
+   [AprilTag-Odin 修正服务](../correction_service/README.md)先部署带备份的 extnav patch，再安装
    独立 `odin-correction.service`；Tag 世界位姿未精确测量时只允许 `apply=false`；
 7. 保持 `armed=false`，依次完成构建测试、隔离 smoke、MAVROS 只读状态、视频 RTSP/录像/抓拍和
    摄像头故障隔离验收，不能用进程启动成功代替硬件验证。
@@ -182,10 +182,10 @@ sudo systemctl enable ros2-ardupilot-onboard.service
 
 它会构建和验证机载包、首次生成现场环境文件、安装四组件 unit 并开启自启动；服务已 active 时
 会拒绝自动更新，避免在未知飞行状态下重启。完整边界见
-[机载部署指导](src/onboard_control/deploy/ONBOARD_DEPLOYMENT.md)。
+[机载部署指导](../src/onboard_control/deploy/ONBOARD_DEPLOYMENT.md)。
 
 视频 unit 为 `/etc/systemd/system/video-service.service`，其可替换占位符模板和完整安装命令位于
-[video_service/README.md](video_service/README.md#新飞机快速部署ubuntu-2404--jazzy--arm64)。
+[video_service/README.md](../video_service/README.md#新飞机快速部署ubuntu-2404--jazzy--arm64)。
 
 视频服务安装器位于自己的部署目录，启停入口仍位于项目根目录：
 
@@ -273,7 +273,7 @@ onboard_control 和相关 RViz；只有服务 inactive 且目标进程全部退�
 curl "ftp://<ground-ip>:2121/uav002/<session>/<video-id>.mp4" -O
 ```
 
-安装、文件管理与自动原片处理见[视频服务说明](video_service/README.md#地面集中媒体服务)。
+安装、文件管理与自动原片处理见[视频服务说明](../video_service/README.md#地面集中媒体服务)。
 
 # 远程桌面
 
@@ -394,4 +394,32 @@ Nvidia SDK Manager
 
 ### 上位机仿真巡检
 
-支持 V2.2 的 `id`、毫秒时间戳与实机/仿真 `type` 区分。手动启动 SITL 后，上位机可反复执行直线巡检，并通过与实机相同的 RTSP/FTP 入口测试样例媒体；参见[仿真巡检说明](docs/simulation-workflow.md)。
+支持 V2.2 的 `id`、毫秒时间戳与实机/仿真 `type` 区分。手动启动 SITL 后，上位机可反复执行直线巡检，并通过与实机相同的 RTSP/FTP 入口测试样例媒体；参见[仿真巡检说明](simulation-workflow.md)。
+
+## 重要记录
+
+1. 为什么vlc无法拉流RTSP：apt install 的 apt版 vlc 没有将RTSP模块编译进去
+
+解决方法：
+
+```
+sudo snap install vlc
+snap run vlc
+```
+
+snap版有相关模块
+
+2. 摄像头运动模糊 可能与曝光时间有关
+
+```
+v4l2-ctl -d /dev/video0 \
+  -c auto_exposure=1 \
+  -c exposure_time_absolute=20
+```
+
+qv4l2 obsstudio
+缩短曝光时间+增大Gain
+
+一组好的参数 曝光时间 25; gain 200
+
+3. 生产环境中的航点任务，第一个航点与最后一个航点总是位于机库正上方某高度。这样 在起飞后直接执行航点即可完成全部任务并返回机库上方，然后可直接执行降落指令。
