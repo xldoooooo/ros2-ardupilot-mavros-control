@@ -388,9 +388,13 @@ UStaticMesh* Prototype(const FJsonObject& Part, const FJsonObject& Library,
         }
         Levels.Add(&Sections[I]);
     }
+    if (Nanite)
+    {
+        if (auto* Mesh = FarmNanitePlant(Sections[0], Parent, Fruit)) return Mesh;
 #if WITH_EDITOR
-    if (Nanite) return BuildFarmNanite(Sections[0], Parent, Fruit);
+        if (FParse::Param(FarmArguments(), TEXT("FarmBakePlants"))) return nullptr;
 #endif
+    }
     return Fruit ? BuildFarmMesh(Levels, Parent, 4, Fruit) : BuildFarmMesh(Levels, Parent);
 }
 
@@ -852,8 +856,9 @@ bool FFarmSite::Build(AFarmMode& Owner, FString& Error)
     if (bHardwareCrops && !FParse::Param(FarmArguments(), TEXT("FarmEagerPlants")))
         DeferredCrops = MakeShared<FDeferredCrops>();
     const int32 WarmLevels = DeferredCrops ? 2 : 4;
-    const bool TestNanite = WITH_EDITOR && Exhibit && Raster && bRestBatches &&
-        FParse::Param(FarmArguments(), TEXT("FarmNanitePlants"));
+    const bool NanitePlants = Exhibit && Raster && bRestBatches &&
+        FParse::Param(FarmArguments(), TEXT("FarmNanitePlants")) && UseNanite(GMaxRHIShaderPlatform);
+    int32 Candidates = 0, Loaded = 0;
     TMap<FString, UStaticMesh*> Meshes;
     int64 FullTriangles = 0;
     for (auto& Entry : Groups)
@@ -873,7 +878,7 @@ bool FFarmSite::Build(AFarmMode& Owner, FString& Error)
             Family->Levels.SetNum(4);
             Family->bStrawberry = Strawberry;
             Family->JointCount = Group.Part->GetIntegerField(TEXT("count"));
-            if (TraceMotion) Family->JointLimits.SetNumZeroed(Family->JointCount);
+            if (TraceMotion || (NanitePlants && Strawberry)) Family->JointLimits.SetNumZeroed(Family->JointCount);
             if (DeferredCrops) DeferredCrops->Parts.Add(Group.Part);
         }
         for (int32 Level = 0; Level < (Crop ? WarmLevels : 1); ++Level)
@@ -882,12 +887,17 @@ bool FFarmSite::Build(AFarmMode& Owner, FString& Error)
             auto*& Mesh = Meshes.FindOrAdd(Key);
             if (!Mesh)
             {
-                // Keep the animated MIDs on the mesh, including while all its instances sleep.
+                const bool Candidate = NanitePlants && Strawberry && Level < 2;
                 Mesh = Prototype(*Group.Part, *Library, *Geometry, Crop ? Leaves : Solid,
                                  HasFruit ? Fruit : nullptr, Crop ? Level : INDEX_NONE,
-                                 (Family && TraceMotion) ? &Family->JointLimits : nullptr, Seasons.Find(Name),
-                                 TestNanite && Strawberry && Level < 2);
+                                 (Family && !Family->JointLimits.IsEmpty()) ? &Family->JointLimits : nullptr, Seasons.Find(Name),
+                                 Candidate);
                 if (!Mesh) { Error = TEXT("无效网格  ") + Name; return false; }
+                if (Candidate)
+                {
+                    ++Candidates;
+                    if (Mesh->HasValidNaniteData()) ++Loaded;
+                }
                 // The low-detail trough seals the service channel with a
                 // single face. Keep the open recess and its occlusion until
                 // the whole two-metre unit subtends a much smaller angle.
@@ -907,6 +917,11 @@ bool FFarmSite::Build(AFarmMode& Owner, FString& Error)
             if (Crop)
             {
                 Family->AddLevel(Level, *Root, Mesh, Skin, HasFruit ? RestFruit : nullptr, bRestBatches, bRecorded);
+                if (Mesh->HasValidNaniteData())
+                {
+                    Family->MovingLeaves.Reset(Leaves);
+                    if (HasFruit) Family->MovingFruit.Reset(Fruit);
+                }
                 if (Level == 0)
                 {
                     const auto Bounds = Mesh->GetBounds();
@@ -945,6 +960,9 @@ bool FFarmSite::Build(AFarmMode& Owner, FString& Error)
     }
     if (Audit)
     {
+        if (!FFileHelper::SaveStringToFile(FString::Printf(TEXT("eligible,nanite,fallback\n%d,%d,%d\n"),
+            Candidates, Loaded, Candidates - Loaded), *(Owner.Output / TEXT("plant-meshes.csv")),
+            FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM)) return false;
         CropAuditPath = Owner.Output / TEXT("crop-batches.csv");
         CropAudit = TEXT("step,x_cm,y_cm,z_cm,lod0,lod1,lod2,lod3,rest,view_motion,trace_motion,models,instance_triangles,changed\n");
     }
@@ -1000,9 +1018,12 @@ int32 FFarmSite::FCrop::MotionBatch(int32 Level, int32 Capacity, bool RayTracing
     Batch->SetCollisionEnabled(ECollisionEnabled::NoCollision);
     Batch->SetCanEverAffectNavigation(false);
     Batch->SetStaticMesh(Base->GetStaticMesh());
-#if WITH_EDITOR
-    if (Base->GetStaticMesh()->HasValidNaniteData()) Batch->SetForceDisableNanite(true);
-#endif
+    if (Base->GetStaticMesh()->HasValidNaniteData())
+    {
+        Batch->SetForceDisableNanite(true);
+        Batch->SetMaterial(0, MovingLeaves.Get());
+        if (MovingFruit) Batch->SetMaterial(1, MovingFruit.Get());
+    }
     Batch->SetRemoveSwap();
     Batch->SetNumCustomDataFloats(3);
     Batch->bEvaluateWorldPositionOffset = true;
@@ -1296,9 +1317,28 @@ void FFarmSite::Update(AFarmMode& Owner, const FVector& Eye, TConstArrayView<FVe
             for (const auto& Patch : Family.Patches)
             {
                 const auto* Batch = Family.Levels[Patch.Batch].Component.Get();
-                if (Batch)
-                    Shadows.Add(Batch->GetStaticMesh(), Patch.Placement,
-                                bFullCasters || Patch.bDeformed ? Patch.Base : 0.f, Patch.Circuit);
+                if (!Batch) continue;
+                const bool Moving = bFullCasters || Patch.bDeformed;
+                float Bend = -1.f;
+                if (Moving && !Family.JointLimits.IsEmpty())
+                {
+                    // Bound every vertex of every resident LOD by the current
+                    // translation plus |twist| times the longest weighted lever.
+                    const int32 First = FMath::RoundToInt(FMath::Abs(Patch.Base)) - 1;
+                    Bend = 0.f;
+                    for (int32 J = 0; J < Family.JointLimits.Num(); ++J)
+                    {
+                        if (!CropJoints.IsValidIndex(First + J)) { Bend = -1.f; break; }
+                        const int32 Id = int32(CropJoints[First + J]);
+                        if (Id == INDEX_NONE) continue;
+                        if (!Owner.Motion.IsValidIndex(Id)) { Bend = -1.f; break; }
+                        const auto& M = Owner.Motion[Id];
+                        const auto& W = Family.JointLimits[J];
+                        const float Radius = W.X * FMath::Sqrt(M.X*M.X + M.Y*M.Y + M.Z*M.Z) + W.Y * FMath::Abs(M.W);
+                        Bend = FMath::Max(Bend, 100.f * Radius + .1f);
+                    }
+                }
+                Shadows.Add(Batch->GetStaticMesh(), Patch.Placement, Moving ? Patch.Base : 0.f, Patch.Circuit, Bend);
             }
         }
         Raster->Aircraft(Owner.Body, Owner.Blades);

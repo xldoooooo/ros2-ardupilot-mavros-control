@@ -308,7 +308,7 @@ float3 FarmCeilingRun(FFarmReceiver R, float2 DYH, float Lateral, float4 Bank, f
     return Sum;
 }
 
-float3 FarmStripLight(FFarmReceiver R, int G, float4 Source, inout float4 SkyAccess)
+float3 FarmStripLight(FFarmReceiver R, int G, float4 Source, bool Ceiling, inout float4 SkyAccess)
 {
     float4 Power = FarmPower[G*2];
     bool Lit = max(Power.r, Power.b) > 0;
@@ -322,7 +322,7 @@ float3 FarmStripLight(FFarmReceiver R, int G, float4 Source, inout float4 SkyAcc
     float Cross = abs(Source.x - R.P.y);
     float4 Bank = FarmLayout[FarmLanes + G*3 + 2];
     float X = clamp(R.P.x, Limits.z, Limits.w);
-    if (Side == 0)
+    if (Ceiling)
     {
         if (Height <= 0 || Reach > 600 || Cross > 600) return 0;
         float3 D = float3(X - R.P.x, Source.x - R.P.y, Height);
@@ -486,29 +486,26 @@ float3 FarmLaneLight(FFarmReceiver R, float4 Lane, float Shelter, out float4 Sky
     int First = int(Lane.y);
     int Last = First + int(Lane.z) - 1;
     float3 Sum = 0;
-    [loop] for (int G = First; G <= Last; ++G)
+    [loop] for (int G = First; G < Last; ++G)
     {
         float4 Light = FarmLayout[FarmLanes + G*3];
-        float3 Term = FarmStripLight(R, G, Light, SkyAccess);
-        if (G == Last)
-        {
-            float Open = 1. - .85 * Shelter;
-            if (FarmWholeSite)
-            {
-                // The work light clears the tips ahead of the frame. The
-                // shelf above cuts it off just behind the front edge.
-                float4 Face = FarmLayout[FarmLanes + First*3 + 1];
-                float2 Tops = FarmLayout[FarmLanes + Last*3 + 1].xy;
-                float Top = R.P.y < Lane.x ? Tops.x : Tops.y;
-                float Into = abs(R.P.y - Lane.x) - Lane.w;
-                float Depth = min(Into, min(R.P.x - Face.z, Face.w - R.P.x));
-                Open = 1. - smoothstep(-1., 11., Depth) * (1. - smoothstep(Top - 2., Top + 3., R.P.z));
-            }
-            Term *= Open * lerp(.1, 1., SkyAccess.w);
-        }
-        Sum += Term;
+        Sum += FarmStripLight(R, G, Light, false, SkyAccess);
     }
-    return Sum;
+    // Each lane ends with one ceiling strip. Evaluate it once after the
+    // shelf apertures have been accumulated, outside the tube loop.
+    float Open = 1. - .85 * Shelter;
+    if (FarmWholeSite)
+    {
+        float4 Face = FarmLayout[FarmLanes + First*3 + 1];
+        float2 Tops = FarmLayout[FarmLanes + Last*3 + 1].xy;
+        float Top = R.P.y < Lane.x ? Tops.x : Tops.y;
+        float Into = abs(R.P.y - Lane.x) - Lane.w;
+        float Depth = min(Into, min(R.P.x - Face.z, Face.w - R.P.x));
+        Open = 1. - smoothstep(-1., 11., Depth) * (1. - smoothstep(Top - 2., Top + 3., R.P.z));
+    }
+    if (Open <= 0.) return Sum;
+    float3 Ceiling = FarmStripLight(R, Last, FarmLayout[FarmLanes + Last*3], true, SkyAccess);
+    return Sum + Ceiling * (Open * lerp(.1, 1., SkyAccess.w));
 }
 
 // A downward lamp receives almost no light on its mounting face. In a

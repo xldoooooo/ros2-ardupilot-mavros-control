@@ -62,6 +62,8 @@ private:
             bool bTraceMotion = false;
         };
         TArray<FPatch> Patches;
+        // Cooked meshes have no per-site motion textures of their own.
+        TStrongObjectPtr<UMaterialInterface> MovingLeaves, MovingFruit;
         bool bStrawberry = false;
         int32 JointCount = 0;
         TArray<FVector2f> JointLimits;

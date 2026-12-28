@@ -9,6 +9,7 @@
 #include "Materials/MaterialInterface.h"
 #include "Misc/CommandLine.h"
 #include "PipelineStateCache.h"
+#include "PixelShaderUtils.h"
 #include "ProfilingDebugging/RealtimeGPUProfiler.h"
 #include "RenderGraphBuilder.h"
 #include "RenderGraphUtils.h"
@@ -54,6 +55,7 @@ struct FPatch
     FTransform Placement;
     float Base;
     int32 Circuit;
+    float BendCm;
 };
 
 struct FPart
@@ -74,6 +76,7 @@ struct FCaster
     FBoxSphereBounds Bounds;
     int32 Forced;
     FInstance Instance;
+    float BendCm = -1;
 };
 
 struct FCapture
@@ -225,7 +228,7 @@ struct FCapture
     }
 
     void Place(UStaticMesh* Mesh, const FTransform& Placement, float First, float Base, int32 Circuit,
-               const UStaticMeshComponent* Sample = nullptr)
+               const UStaticMeshComponent* Sample = nullptr, float BendCm = -1)
     {
         if (!Mesh || Circuit < 0 || Circuit >= Circuits) return;
         const FVector4f List = Windows[Circuit];
@@ -244,6 +247,7 @@ struct FCapture
             Caster.Data = Data;
             Caster.Bounds = Bounds;
             Caster.Forced = Sample ? Sample->GetForcedLodModel() - 1 : 0;
+            Caster.BendCm = BendCm;
             FMatrix44f(Placement.ToMatrixWithScale()).To3x4MatrixTranspose(&Caster.Instance.X.X);
             Caster.Instance.Address = FVector4f(First, Base, float(W), 0);
         }
@@ -293,11 +297,144 @@ struct FDraw
     bool FullUV;
 };
 
+constexpr double Slant = 1.22474487139;
+
+// Local tubes and the ledge translate along their X axis by whole texels.
+// Keep only one completed depth atlas. A row is reusable iff every caster
+// and the projection agree, including the exact resident LOD and transform.
+struct FDepthRow
+{
+    struct FCasterKey
+    {
+        FBufferRHIRef Positions, Indices;
+        FVector4f X, Y, Z;
+        bool operator==(const FCasterKey& B) const
+        {
+            return Positions == B.Positions && Indices == B.Indices && X == B.X && Y == B.Y && Z == B.Z;
+        }
+    };
+
+    TArray<FCasterKey> Keys;
+    FVector4f Projection;
+    FVector3f Center;
+    int32 Top = 0;
+    int32 Kind = 0;
+    bool Moving = false;
+
+    bool Match(const FDepthRow& Old, int32& Shift) const
+    {
+        if (Old.Keys.Num() != Keys.Num() ||
+            Kind != Old.Kind || Projection != Old.Projection ||
+            Center.Y != Old.Center.Y || Center.Z != Old.Center.Z) return false;
+        const double Dx = (double(Center.X) - Old.Center.X) * Projection.X * Width / (2. * HalfLength);
+        if (FMath::Abs(Dx) >= Width) return false;
+        Shift = FMath::RoundToInt(Dx);
+        return Dx == Shift && Keys == Old.Keys;
+    }
+};
+
+struct FHistory
+{
+    TRefCountPtr<IPooledRenderTarget> Atlas;
+    TArray<FDepthRow> Rows;
+};
+
+struct FScroll
+{
+    struct FItem
+    {
+        const FStaticMeshLODResources* LOD;
+        FInstance Instance;
+        double Left, Right;
+    };
+    struct FBand
+    {
+        FDepthRow Row;
+        TArray<FItem> Items;
+    };
+    TArray<FBand> Bands;
+    TArray<FIntVector4> Copies;
+    FHistory Next;
+
+    // Cache only axis-aligned projections from the primary exhibition view.
+    // Aircraft, ceiling and deformed instances always use the live draw.
+    void Add(const FCapture& Frame, const FCaster& C, const FStaticMeshLODResources& LOD,
+             int32 Window, int32 Kind, bool AtRest)
+    {
+        auto& Band = Bands[4 * ((Window - Frame.Circuits) / WindowStride) + Kind];
+        auto& Row = Band.Row;
+        if (!AtRest)
+        {
+            Row.Moving = true;
+            return;
+        }
+        const auto& Basis = Frame.Windows[Window + 1];
+        const auto& Narrow = Frame.Windows[Window + 3];
+        if (Row.Keys.IsEmpty())
+        {
+            Row.Center = FVector3f(Frame.Windows[Window]);
+            Row.Kind = Kind;
+            Row.Top = Kind == 3 ? int32(Narrow.X) : (int32(Frame.Windows[Window + 2].X) + Kind) * TubePitch;
+            Row.Projection = FVector4f(Basis.X, Basis.Z, Narrow.Z, Narrow.W);
+        }
+        const auto& I = C.Instance;
+        Row.Keys.Add({LOD.VertexBuffers.PositionVertexBuffer.VertexBufferRHI, LOD.IndexBuffer.IndexBufferRHI, I.X, I.Y, I.Z});
+        const FVector D = C.Bounds.Origin - FVector(Row.Center);
+        const FVector E = C.Bounds.BoxExtent;
+        const double X = D.X * Basis.X;
+        // Include both ends of the projected triangle and an extra cm for
+        // floating point conversion, clipping and the rasterization edge.
+        double Left = X - E.X - 1., Right = X + E.X + 1.;
+        if (Kind == 1 || Kind == 2)
+        {
+            const double Side = Kind == 1 ? 1. : -1.;
+            const double Cross = FMath::Abs(D.Y * Basis.X - Side * Basis.Z) + E.Y;
+            const double Depth = FMath::Abs(D.Z) + E.Z;
+            const double Travel = Slant * FMath::Sqrt(Cross * Cross + Depth * Depth + .01);
+            if (Kind == 1) Right += Travel;
+            else Left -= Travel;
+        }
+        auto& Item = Band.Items.Add_GetRef({&LOD, I, Left, Right});
+        Item.Instance.Address.W = -float(Kind);
+    }
+
+    void Resolve(const FCapture& Frame, const FHistory& Previous,
+                 TMap<const FStaticMeshLODResources*, TArray<FInstance>>& Resting)
+    {
+        constexpr double Texel = 2. * HalfLength / Width;
+        static_assert(TubePitch % 8 == 0 && LedgeHeight % 8 == 0);
+        for (auto& Band : Bands)
+        {
+            auto& Row = Band.Row;
+            if (Band.Items.IsEmpty()) continue;
+            int32 Shift = 0;
+            const auto* Source = Previous.Atlas && !Row.Moving ?
+                Previous.Rows.FindByPredicate([&](const FDepthRow& Old) { return Row.Match(Old, Shift); }) : nullptr;
+            const int32 Lo = FMath::Max(0, -Shift);
+            const int32 Hi = FMath::Min(Width, Width - Shift);
+            if (Source)
+            {
+                if (Copies.IsEmpty()) Copies.SetNumZeroed(Frame.Rows * Height / 8);
+                const int32 Lines = Row.Kind == 3 ? LedgeHeight : TubePitch;
+                for (int32 Y = Row.Top; Y < Row.Top + Lines; Y += 8)
+                    Copies[Y / 8] = FIntVector4(Shift, Source->Top - Row.Top, Lo, Hi);
+            }
+            // Always draw entire triangles touching newly exposed columns.
+            for (const auto& Item : Band.Items)
+            {
+                if (!Source || (Lo && Item.Left < Lo * Texel - HalfLength) ||
+                    (Hi < Width && Item.Right > Hi * Texel - HalfLength))
+                    Resting.FindOrAdd(Item.LOD).Add(Item.Instance);
+            }
+            if (!Row.Moving) Next.Rows.Add(MoveTemp(Row));
+        }
+    }
+};
+
 // Along-rail atlas pixels reachable by the current view. FarmTubeDepth
 // samples a lower half-disc of radius <126 cm. The lookup coordinate is
 // receiver X + tube * sqrt(3/2) * radius. For each plane, maximize its
 // clearance over that disc, retaining the correlation with the slant.
-constexpr double Slant = 1.22474487139;
 struct FTubeReach
 {
     double From = -HalfLength, To = HalfLength;
@@ -393,6 +530,8 @@ bool FindReceivers(const FCapture& Frame, TConstArrayView<FVector4f> Power, FRea
 struct FFarmShadow::FState
 {
     bool Enabled = false, Ledges = true, Ceiling = true, ClipTubes = false;
+    bool Scroll = false, MotionBounds = false;
+    FarmShadow::FHistory History;
     TWeakObjectPtr<UTexture2D> Motion, Indices;
     TArray<FarmShadow::FZone> Zones;
     TArray<FarmShadow::FSample> Samples;
@@ -409,6 +548,10 @@ void FFarmShadow::Open(UTexture2D* Table, UTexture2D* Indices)
 {
     Close();
     State->Enabled = Table && !FParse::Param(FCommandLine::Get(), TEXT("NoFarmShadow"));
+    State->Scroll = Indices && FParse::Param(FCommandLine::Get(), TEXT("FarmNanitePlants")) &&
+        FParse::Param(FCommandLine::Get(), TEXT("Explore")) && !FParse::Param(FCommandLine::Get(), TEXT("Research")) &&
+        !FParse::Param(FCommandLine::Get(), TEXT("NoFarmScroll"));
+    State->MotionBounds = State->Scroll && !FParse::Param(FCommandLine::Get(), TEXT("NoFarmMotionBounds"));
     State->Ledges = !FParse::Param(FCommandLine::Get(), TEXT("NoFarmLedge"));
     State->Ceiling = !FParse::Param(FCommandLine::Get(), TEXT("NoFarmCeilingShadow"));
     State->ClipTubes = Indices && FParse::Param(FCommandLine::Get(), TEXT("Explore")) &&
@@ -441,9 +584,9 @@ void FFarmShadow::BeginFrame()
     State->Parts.Reset();
 }
 
-void FFarmShadow::Add(UStaticMesh* Mesh, const FTransform& Placement, float SignedBase, int32 Circuit)
+void FFarmShadow::Add(UStaticMesh* Mesh, const FTransform& Placement, float SignedBase, int32 Circuit, float BendCm)
 {
-    if (State->Enabled) State->Patches.Add({Mesh, Placement, SignedBase, Circuit});
+    if (State->Enabled) State->Patches.Add({Mesh, Placement, SignedBase, Circuit, BendCm});
 }
 
 void FFarmShadow::Aircraft(const TMap<FString, TObjectPtr<UStaticMeshComponent>>& Body,
@@ -488,7 +631,7 @@ void FFarmShadow::FinishFrame(FVector Eye, TConstArrayView<FVector> Others)
         for (const auto& Patch : State->Patches)
             // A negative first joint skips the displacement fetch. Samples
             // below still use a real, zero-based start in their organ table.
-            Capture.Place(Patch.Mesh, Patch.Placement, Patch.Base == 0 ? -1.f : 0.f, Patch.Base, Patch.Circuit);
+            Capture.Place(Patch.Mesh, Patch.Placement, Patch.Base == 0 ? -1.f : 0.f, Patch.Base, Patch.Circuit, nullptr, Patch.BendCm);
         for (const auto& Sample : State->Samples)
             if (const auto* C = Sample.Component.Get(); C && C->CastShadow && C->IsVisible())
                 Capture.Place(C->GetStaticMesh(), C->GetComponentTransform(), float(Sample.First), 0, Sample.Circuit, C);
@@ -525,6 +668,7 @@ void FFarmShadow::Close()
     ENQUEUE_RENDER_COMMAND(FarmShadowRelease)([Shared = State](FRHICommandListImmediate&)
     {
         Shared->Current = FarmShadow::FCapture();
+        Shared->History = FarmShadow::FHistory();
     });
 }
 
@@ -552,6 +696,19 @@ public:
 
 IMPLEMENT_GLOBAL_SHADER(FFarmShadowVS, "/Plugin/Strawberry/Private/FarmShadow.usf", "FarmShadowVS", SF_Vertex);
 
+class FFarmScrollPS : public FGlobalShader
+{
+    DECLARE_GLOBAL_SHADER(FFarmScrollPS);
+    SHADER_USE_PARAMETER_STRUCT(FFarmScrollPS, FGlobalShader);
+public:
+    BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+        SHADER_PARAMETER_RDG_TEXTURE(Texture2D, FarmPreviousDepth)
+        SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<int4>, FarmScrollLines)
+        RENDER_TARGET_BINDING_SLOTS()
+    END_SHADER_PARAMETER_STRUCT()
+};
+IMPLEMENT_GLOBAL_SHADER(FFarmScrollPS, "/Plugin/Strawberry/Private/FarmShadow.usf", "FarmScrollPS", SF_Pixel);
+
 BEGIN_SHADER_PARAMETER_STRUCT(FFarmShadowPass, )
     SHADER_PARAMETER_STRUCT_INCLUDE(FFarmShadowVS::FParameters, VS)
     RDG_BUFFER_ACCESS(Instances, ERHIAccess::VertexOrIndexBuffer)
@@ -571,6 +728,9 @@ void FFarmShadow::Render(FRDGBuilder& GraphBuilder, const FSceneView& View, FFar
     FReachList Reach;
     const bool Clip = State->ClipTubes && !View.bIsSceneCapture;
     const bool Lit = Direct && FindReceivers(Frame, Power, Reach, Clip ? &View.ViewFrustum : nullptr);
+    const bool Reuse = State->Scroll && !View.bIsSceneCapture && Lit && Frame.Motion && Frame.Indices;
+    FScroll Scroll;
+    if (Reuse) Scroll.Bands.SetNum(4 * ((Frame.Windows.Num() - Frame.Circuits) / WindowStride));
     for (const auto& C : Lit ? MakeConstArrayView(Frame.Casters) : TConstArrayView<FCaster>())
     {
         // Include the projected receiver below each patch, even if the
@@ -593,7 +753,8 @@ void FFarmShadow::Render(FRDGBuilder& GraphBuilder, const FSceneView& View, FFar
             // Bound the complete line-source footprint. The shipped solver's
             // maximum bend and twist move any vertex along the rail by at most
             // 7.3 + 0.65 * 40.12 cm. Reserve additional space for PCF.
-            const double Pad = C.Bounds.BoxExtent.Dot(Axis.GetAbs()) + (AtRest ? 5. : 38.);
+            const bool Bounded = Reuse && State->MotionBounds && !AtRest && C.BendCm >= 0.f;
+            const double Pad = C.Bounds.BoxExtent.Dot(Axis.GetAbs()) + (AtRest ? 5. : Bounded ? C.BendCm + 5. : 38.);
             const double Left = X - Pad, Right = X + Pad;
             const FVector Projected = Origin + X * Axis - FVector(0, 0, 63);
             const FVector Extent = Pad * Axis.GetAbs() + (127. + Basis.Z) * FVector(-Basis.Y, Basis.X, 0).GetAbs()
@@ -639,7 +800,7 @@ void FFarmShadow::Render(FRDGBuilder& GraphBuilder, const FSceneView& View, FFar
                     const FVector Delta = C.Bounds.Origin - Origin;
                     const double Y = Delta.Dot(Across);
                     const double ExtentY = C.Bounds.BoxExtent.Dot(Across.GetAbs());
-                    const double Bend = AtRest ? 0. : 34.;
+                    const double Bend = AtRest ? 0. : Bounded ? C.BendCm : 34.;
                     const double Z = FMath::Max(0., FMath::Abs(Delta.Z) - C.Bounds.BoxExtent.Z - Bend);
                     auto Radius = [&](double Offset)
                     {
@@ -648,8 +809,15 @@ void FFarmShadow::Render(FRDGBuilder& GraphBuilder, const FSceneView& View, FFar
                     };
                     // Depth is clipped at 128 cm. Beyond that a fragment
                     // cannot win the shadow comparison.
-                    Front &= Range.Front.Overlaps(Left + Slant * Radius(Basis.Z), Right + Slant * 128.);
-                    Back &= Range.Back.Overlaps(Left - Slant * 128., Right - Slant * Radius(-Basis.Z));
+                    auto FarRadius = [&](double Offset)
+                    {
+                        if (!Reuse || !State->MotionBounds) return 128.;
+                        const double Gap = FMath::Abs(Y - Offset) + ExtentY + Bend;
+                        const double Drop = FMath::Abs(Delta.Z) + C.Bounds.BoxExtent.Z + Bend;
+                        return FMath::Min(128., FMath::Sqrt(Gap * Gap + Drop * Drop + .01) + 1.);
+                    };
+                    Front &= Range.Front.Overlaps(Left + Slant * Radius(Basis.Z), Right + Slant * FarRadius(Basis.Z));
+                    Back &= Range.Back.Overlaps(Left - Slant * FarRadius(-Basis.Z), Right - Slant * Radius(-Basis.Z));
                 }
             }
             if (!Center && !Front && !Back && !Ledge && !Sky) continue;
@@ -657,6 +825,19 @@ void FFarmShadow::Render(FRDGBuilder& GraphBuilder, const FSceneView& View, FFar
         const int32 Model = C.Forced >= 0 ? C.Forced :
             ComputeStaticMeshLOD(C.Data, C.Bounds.Origin, float(C.Bounds.SphereRadius), View, 0, Scale);
         const auto& LOD = C.Data->LODResources[FMath::Clamp(Model, 0, C.Data->LODResources.Num() - 1)];
+        if (Reuse && Crop && FMath::Abs(Frame.Windows[Window + 1].X) == 1.f &&
+            Frame.Windows[Window + 1].Y == 0.f)
+        {
+            if (Center) Scroll.Add(Frame, C, LOD, Window, 0, AtRest);
+            if (Front) Scroll.Add(Frame, C, LOD, Window, 1, AtRest);
+            if (Back) Scroll.Add(Frame, C, LOD, Window, 2, AtRest);
+            if (Ledge) Scroll.Add(Frame, C, LOD, Window, 3, AtRest);
+            if (AtRest)
+            {
+                if (Sky) Resting.FindOrAdd(&LOD).Add_GetRef(C.Instance).Address.W = -4;
+                continue;
+            }
+        }
         auto& Batch = (AtRest ? Resting : Moving).FindOrAdd(&LOD);
         if (Center) Batch.Add(C.Instance);
         if (Front) Batch.Add_GetRef(C.Instance).Address.W = -1;
@@ -664,6 +845,8 @@ void FFarmShadow::Render(FRDGBuilder& GraphBuilder, const FSceneView& View, FFar
         if (Ledge) Batch.Add_GetRef(C.Instance).Address.W = -3;
         if (Sky) Batch.Add_GetRef(C.Instance).Address.W = -4;
     }
+    if (Reuse) Scroll.Resolve(Frame, State->History, Resting);
+    const bool Copied = !Scroll.Copies.IsEmpty();
     TArray<FInstance> Sources;
     TArray<FDraw> Draws;
     Sources.Reserve(Frame.Casters.Num());
@@ -708,7 +891,7 @@ void FFarmShadow::Render(FRDGBuilder& GraphBuilder, const FSceneView& View, FFar
     AppendDraws(Resting, true);
     AppendDraws(Moving, false);
     const int32 DrawCount = Draws.Num();
-    const bool Active = Frame.Motion && Frame.Indices && DrawCount > 0;
+    const bool Active = Frame.Motion && Frame.Indices && (DrawCount > 0 || Copied);
     if (View.bIsSceneCapture && FFarmPreviewAudit::Enabled())
     {
         // Compare the actual upload, including the central rotor sample.
@@ -743,6 +926,26 @@ void FFarmShadow::Render(FRDGBuilder& GraphBuilder, const FSceneView& View, FFar
         return;
     }
     RDG_EVENT_SCOPE_STAT(GraphBuilder, FarmShadow, "FarmShadow");
+    auto* ShaderMap = GetGlobalShaderMap(View.GetShaderPlatform());
+    if (Copied)
+    {
+        auto* Copy = GraphBuilder.AllocParameters<FFarmScrollPS::FParameters>();
+        Copy->FarmPreviousDepth = GraphBuilder.RegisterExternalTexture(State->History.Atlas);
+        Copy->FarmScrollLines = GraphBuilder.CreateSRV(CreateStructuredBuffer(GraphBuilder, TEXT("Farm.ScrollLines"),
+            MakeConstArrayView(Scroll.Copies)));
+        Copy->RenderTargets.DepthStencil = FDepthStencilBinding(Out.FarmShadowAtlas, ERenderTargetLoadAction::EClear,
+            FExclusiveDepthStencil::DepthWrite_StencilNop);
+        TShaderMapRef<FFarmScrollPS> Shader(ShaderMap);
+        FPixelShaderUtils::AddFullscreenPass(GraphBuilder, ShaderMap, RDG_EVENT_NAME("Scroll farm depth"), Shader,
+            Copy, FIntRect(0, 0, Width, Frame.Rows * Height), TStaticBlendState<CW_NONE>::GetRHI(), nullptr,
+            TStaticDepthStencilState<true, CF_Always>::GetRHI());
+    }
+    if (Reuse)
+    {
+        Scroll.Next.Atlas = GraphBuilder.ConvertToExternalTexture(Out.FarmShadowAtlas);
+        State->History = MoveTemp(Scroll.Next);
+    }
+    if (DrawCount == 0) return;
     auto* Pass = GraphBuilder.AllocParameters<FFarmShadowPass>();
     Pass->VS.StateTex = Frame.Motion;
     Pass->VS.Indices = Frame.Indices;
@@ -751,9 +954,9 @@ void FFarmShadow::Render(FRDGBuilder& GraphBuilder, const FSceneView& View, FFar
     Pass->VS.FarmShadowAircraft = Out.FarmShadowAircraft;
     Pass->Instances = CreateVertexBuffer(GraphBuilder, TEXT("Farm.CropInstances"),
         FRDGBufferDesc::CreateBufferDesc(sizeof(FInstance), Sources.Num()), Sources.GetData(), Sources.Num() * sizeof(FInstance));
-    Pass->RenderTargets.DepthStencil = FDepthStencilBinding(Out.FarmShadowAtlas, ERenderTargetLoadAction::EClear,
+    Pass->RenderTargets.DepthStencil = FDepthStencilBinding(Out.FarmShadowAtlas,
+                                                           Copied ? ERenderTargetLoadAction::ELoad : ERenderTargetLoadAction::EClear,
                                                            FExclusiveDepthStencil::DepthWrite_StencilNop);
-    auto* ShaderMap = GetGlobalShaderMap(View.GetShaderPlatform());
     FFarmShadowVS::FPermutationDomain Permutation;
     Permutation.Set<FFarmShadowVS::FPositionOnly>(false);
     TShaderMapRef<FFarmShadowVS> MovingVS(ShaderMap, Permutation);

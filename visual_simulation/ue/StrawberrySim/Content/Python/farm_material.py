@@ -86,6 +86,10 @@ def build(name, *, still=False):
     atlas = node("TextureSampleParameter2D", -1740, -1100, parameter_name="Atlas", texture=default)
     relief = node("TextureSampleParameter2D", -1320, -1100, parameter_name="Relief", texture=default)
     kind = uv(3, -400)
+    if still:
+        # Nanite reconstructs attributes with barycentrics. Decode the
+        # discrete surface id once, keeping the continuous lever untouched.
+        kind = custom(-370, "return float2(Raw.x, round(Raw.y));", 2, Raw=kind)
     offsets = ue.WorldPositionIncludedOffsets
     if name == "Glass":
         put(custom(-700, "return float3(.006,.020,.044);"), "BASE_COLOR")
@@ -287,7 +291,7 @@ def build(name, *, still=False):
                            parameter_name="Spectrum", default_value=ue.LinearColor(1, .925, .98, 1))), "EMISSIVE_COLOR")
 
     if name == "Farm" or still:
-        # Editor-only Nanite pilots must use the same material as the ISMs.
+        # Nanite and conventional instances share the same surface graph.
         LIB.set_base_material_usage(material, ue.MaterialUsage.MATUSAGE_NANITE, True)
         if not LIB.has_material_usage(material, ue.MaterialUsage.MATUSAGE_NANITE):
             raise RuntimeError(f"Nanite usage missing on {asset}")

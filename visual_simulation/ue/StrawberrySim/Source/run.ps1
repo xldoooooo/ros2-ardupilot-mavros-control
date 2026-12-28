@@ -3,6 +3,7 @@ param(
     [Parameter(Mandatory)][ValidatePattern('^[A-Za-z0-9_-]+$')][string]$Name,
     [switch]$Build, [switch]$Materials, [switch]$Capture, [switch]$Preflight,
     [switch]$Measure, [switch]$Window, [switch]$LinuxShipping, [switch]$WinShipping,
+    [switch]$PlantCache,
     [ValidateSet("Linux","Win64")][string]$Package,
     [ValidatePattern('^[A-Za-z0-9_-]+$')][string]$Game,
     [string[]]$Options = @(),
@@ -53,6 +54,30 @@ if ($Package) {
     $Bytes += 2 * $GameBytes
 }
 $Budget = @('--write', $Output, [string]$Bytes)
+if ($Options -match '^-FarmBakePlants\b') { throw 'Use -PlantCache for a reserved plant bake.' }
+if ($PlantCache) {
+    $Link = $null
+    $Assets = @()
+    $Cache = Join-Path $Runs 'PlantCache-v2'
+    $Mount = Join-Path $Project 'Content\Farm\PlantCache'
+    if ($Game -or !($Capture -xor ($Package -eq 'Win64')) -or
+        ($Capture -and $Options -notcontains '-FarmNanitePlants')) {
+        throw 'PlantCache requires -Capture with -FarmNanitePlants, or -Package Win64.'
+    }
+    if ($Output -eq $Cache -or (Test-Path -LiteralPath $Mount)) { throw 'PlantCache path in use' }
+    if (Test-Path -LiteralPath $Cache) {
+        $Item = Get-Item -LiteralPath $Cache -Force
+        if (!$Item.PSIsContainer -or $Item.LinkType) { throw 'Invalid plant cache directory' }
+        $Assets = @(Get-ChildItem -LiteralPath $Cache -Force)
+        foreach ($Asset in $Assets) {
+            if ($Asset.PSIsContainer -or $Asset.LinkType -or $Asset.Name -notmatch '^Plant_v2_[a-f0-9]{64}\.uasset$') {
+                throw "Unexpected plant cache entry $($Asset.Name)"
+            }
+        }
+    }
+    if ($Package -and !$Assets) { throw 'Bake the requested sites before packaging.' }
+    if ($Capture) { $Budget += @('--write', $Cache, [string](4GB)) }
+}
 if ($Build -or $Materials -or $Capture -or $Package) {
     $Budget += @('--write', $Project, [string](8GB))
 }
@@ -63,6 +88,15 @@ if ($Preflight) { return }
 
 try {
 New-Item -ItemType Directory $Output | Out-Null
+if ($PlantCache) {
+    if (!(Test-Path -LiteralPath $Cache)) { New-Item -ItemType Directory $Cache | Out-Null }
+    # The /Game/Farm cook rule needs a content path, but generated assets belong to this run.
+    $Link = New-Item -ItemType Junction -Path $Mount -Target $Cache
+    if ($Capture) {
+        $Options += '-FarmBakePlants'
+        if ($Options -notcontains '-FarmGrowthAudit') { $Options += '-FarmGrowthAudit' }
+    }
+}
 if ($Window -and (Get-Process -Id $PID).SessionId -eq 0) {
     $Message = 'DXGI presentation requires an interactive desktop. Start TestWindow.cmd in the HZ desktop session.'
     $Message | Out-File -Encoding utf8 "$Output\desktop-required.txt"
@@ -199,6 +233,12 @@ if ($Capture -or $Game) {
         Invoke-Render $Exe $Render
     } else {
         Invoke-Viewer 'render' (@('-game') + $Render)
+        if ($PlantCache) {
+            $Meshes = Import-Csv -LiteralPath "$Output\plant-meshes.csv"
+            if ([int]$Meshes.nanite -lt 1 -or $Meshes.nanite -ne $Meshes.eligible) {
+                throw 'Incomplete Nanite plant bake'
+            }
+        }
     }
 }
 if ($Package) {
@@ -258,6 +298,7 @@ if ($Package) {
                 }
                 Copy-Item "$Project\Source\Explore.cmd" $Root
                 Copy-Item "$Project\Source\ExploreRaster.cmd" $Root
+                if ($PlantCache) { Copy-Item "$Project\Source\ExploreNanite.cmd" $Root }
                 Copy-Item "$Project\Source\ExploreHardware.cmd" $Root
                 Copy-Item "$Project\Content\Explore\OFL.txt" "$Root\Explore-Fonts.txt"
             }
@@ -279,6 +320,12 @@ if ($Package) {
 }
 exit 0
 } finally {
+    if ($PlantCache -and $Link) {
+        $Current = Get-Item -LiteralPath $Mount -Force -ErrorAction SilentlyContinue
+        if ($Current.LinkType -eq 'Junction' -and [string]$Current.Target -eq $Cache) {
+            [IO.Directory]::Delete($Mount, $false)
+        } else { Write-Warning "PlantCache mount changed. Check $Mount" }
+    }
     & $Python -B -X utf8 $Guard --release $Token
     if ($LASTEXITCODE) { Write-Warning "Cannot release storage reservation $Token" }
 }

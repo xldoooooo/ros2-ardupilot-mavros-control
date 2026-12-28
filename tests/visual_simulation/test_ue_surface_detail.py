@@ -29,7 +29,7 @@ def test_blower_and_leaf_atlas_indices():
 
 @pytest.mark.parametrize("option,models", [("-CropMaterials", ("M_Plant", "M_Berry")),
                                             ("-BerryMaterials", ("M_Berry",))])
-def test_still_graphs_share_pixel_inputs_without_motion_tables(monkeypatch, option, models):
+def test_still_graphs_share_pixel_inputs_without_motion_tables(monkeypatch, tmp_path, option, models):
     """Replay the graph builder, recording actual pins without opening the editor."""
     ue = MagicMock()
     monkeypatch.setitem(sys.modules, "unreal", ue)
@@ -68,6 +68,22 @@ def test_still_graphs_share_pixel_inputs_without_motion_tables(monkeypatch, opti
         assert not params & motion
         assert params | motion == {node.parameter_name for node in moving.nodes}
         assert not any(node.kind is ue.MaterialExpressionPreviousFrameSwitch for node in still.nodes)
+        # Every static surface test must consume the decoded UV3 type. A
+        # one-ULP barycentric error used to bypass blade and skin shading.
+        edges = ue.MaterialEditingLibrary.connect_material_expressions.call_args_list
+        raw, = [n for n in still.nodes if n.kind is ue.MaterialExpressionTextureCoordinate
+                and n.coordinate_index == 3]
+        decode, = [dst for (src, _, dst, pin), _ in edges if src is raw and pin == "Raw"]
+        kinds = [src for (src, _, dst, pin), _ in edges if dst.graph is still and pin == "Kind"]
+        assert kinds and all(src is decode for src in kinds)
+        check_shader(tmp_path, f"""
+            float2 decode(float2 Raw) {{ {decode.code} }}
+            float main() : SV_Target {{
+                return all(decode(float2(-.125, 2.99999976)) == float2(-.125, 3)) &&
+                       all(decode(float2(1.75, 13.000001)) == float2(1.75, 13)) &&
+                       all(decode(float2(.25, 4.00000048)) == float2(.25, 4));
+            }}
+        """)
         for graph in (moving, still):
             slots = {n.data_index for n in graph.nodes if n.kind is ue.MaterialExpressionPerInstanceCustomData}
             assert slots == {0, 1 if model == "M_Plant" else 2}

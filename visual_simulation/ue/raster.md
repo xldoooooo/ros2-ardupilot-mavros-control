@@ -93,6 +93,28 @@ $csv = "$runs\$name.csv"
 
 性能测量、首遍与热跑、冷启动、缓存故障、实际输入与重启回退继续独立运行。此入口不生成 `benchmark.csv`，不能用于计算正式帧率。
 
+### Win64 静态草莓 Nanite
+
+带缓存的展示包用 `ExploreNanite.cmd`，原光栅入口 `ExploreRaster.cmd` 可作对照。两者都可加 `-ExploreDefaults -SiteMaximum -SiteFullLights -Site=fuyang -Airframe=04`。开关 `-FarmNanitePlants` 只作用于本地整厂光栅中静止草莓的前两档。关节开始运动时，组件使用完整回退网格和当前场地的形变材质。灯管投影仍取完整网格。硬件光追、外部回放和科研路径不启用。
+
+用新的 `$runs` 批次，先按上文备好 `data`，令 `$run` 指向本仓 `StrawberrySim/Source/run.ps1`。改过静态材质图时先用独立轮次 `-Materials -Options @('-StillMaterials')` 重建材质。按下列顺序在 HZ 构建。
+
+```powershell
+foreach ($site in 'fuyang','jiande') {
+    $opts = @('-Explore','-ExploreDefaults','-FarmRaster','-noraytracing','-FarmNanitePlants',
+        "-Site=$site",'-Airframe=04','-SiteMaximum','-SiteFullLights','-BenchScale=100',
+        '-FarmBenchmark=free','-BenchFrom=33.3','-BenchDuration=0.36','-BenchCaptureFPS=30',
+        "-UserDir=$runs\bake-$site-user")
+    & $run -Runs $runs -Name "bake-$site" -Capture -PlantCache -Options $opts
+    if ($LASTEXITCODE) { throw "Bake failed for $site" }
+}
+& $run -Runs $runs -Name R92S -Package Win64 -WinShipping -PlantCache -Options @('-Sample','-Explore','-Sites')
+```
+
+`-PlantCache` 在预检后临时将 `Content/Farm/PlantCache` 联接到本批次的 `PlantCache-v2`。串行执行，退出时解除联接，生成的网格不进 Git。关节编号位于 UV1.x，禁止自动生成光照贴图覆盖 UV1。静态材质只对 UV3.y 的离散表面编号取整。花果筛选后按完整顶点、索引与果皮槽匹配缓存，缺项按原网格绘制。细节页按共享模板常驻，避免转弯时叶片延迟出现。更改烘焙规则时更新缓存目录、资产名前缀和脚本校验。用 `-FarmGrowthAudit` 查 `plant-meshes.csv` 的候选、有效网格和回退数，另查 `growth.csv` 与 `crop-batches.csv`。网格命中数不代表逐帧可见数。
+
+整厂光栅主视图沿灯轨以整像素移动投影。Nanite 入口允许静止灯管、槽沿的投影复用上一张深度图的交叠区域。逐行核对投影参数、位置、网格缓冲和每个实例的变换，形变或不匹配即重画整行。进入新列的三角形整簇重画。飞机、顶灯方向、额外相机始终重画。当前关节位移和最长加权力臂限定形变投影范围。用 `-NoFarmScroll` 关闭这两项，用 `-NoFarmMotionBounds` 仅关闭范围收紧。对照时保持 `-FarmNanitePlants`，不要改灯档、回放或内部分辨率。
+
 ### 诊断开关
 
 使用新输出目录，从同一场地、同一源时刻、同一机位和灯档起跑。保持曝光及画质不变，每次只改一项。正常交付和正式实显测量均不用以下开关。
@@ -104,7 +126,6 @@ $csv = "$runs\$name.csv"
 - 富阳本地展示可加 `-FarmFloorCoat` 试验树脂下的颜料随视角变化。默认关闭。光栅和硬件光追的主视图共用地坪材质，光追次级射线保留原值。改 `Floor.ush` 后用 `Source/run.ps1 -Runs <新批次目录> -Name Floor -Materials -Options @('-FixtureMaterials')` 重建 M_Farm。检查第三廊地坪、湿痕和门前标线，固定灯档和曝光。该参数不修改灯具强度或科研取景。
 - 整厂光栅沿用 GPU Scene 实例剔除。后退超过 2 毫米、横移超过 1 厘米、总位移超过 15 厘米、上方向变化超过 0.25°、切镜、换镜头或多视图都暂停使用历史遮挡。连续两次满足条件后恢复。视线每帧可连续转动至 3°，长焦按水平投影系数进一步收紧。超过 0.25° 时，在 UE 读取上一帧的最远深度金字塔前把各级视口边缘一个纹素置远，避免把刚进入画面、上一帧只露出部分包围盒的实例误判成全遮挡。此时也丢弃上一帧逐实例查询。插件的 `FarmOcclusion.cpp` 使用 UE 5.9 Renderer 私有视图状态，升级引擎先核对回调顺序、历史纹理和视口坐标。
 - 视线稳定时，UE 再用逐实例深度查询过滤仍被遮挡的包围盒，减少深度和基础通道的重复提交。两遍继续保留。用同一包分别加 `-FarmLegacyTurn`（原 0.25° 策略）、`-NoFarmQueries`（只改转弯遮挡）和不加开关（默认）。`-NoFarmOcclusion` 跳过插件临时设置。用 `-ExploreTiming` 查 `explore-cvars.csv` 的 `instance_occlusion` 和 `instance_queries`，两列只表示采样时开关。富阳从 31 秒起跑 5 秒，建德从 39 秒起跑 5 秒。离屏定帧对照另用 `-BenchFrom=30.4 -BenchDuration=3.6 -BenchCaptureFPS=30` 或建德 `-BenchFrom=39.7 -BenchDuration=2.4 -BenchCaptureFPS=30`。全程保持相同回放、分辨率、灯光和缩放。
-- 编辑器 `run.ps1 -Capture` 可在本地整厂光栅对照组 `-NoFarmQueries` 上加 `-FarmNanitePlants`，仅将静止草莓的前两档交给 Nanite。保留材质槽、四组 UV 和完整回退网格。形变实例强制用常规绘制，灯管投影仍取回退网格。更新材质时用 `run.ps1 -Runs $runs -Name still -Materials -Options @('-StillMaterials')`。实测叶色和果实转色有偏差，不能用于验收。Win64 Shipping 不在运行时构建 Nanite，启用前还需解决材质一致性和预烘焙分发。
 - 主画面看不见的叶片仍可参与动态投影。仅当簇内绑定关节本帧的位移和扭转全部为零时，阴影通道才跳过该簇的变形取样并收紧包围范围。`-FarmFullCasters` 可恢复完整取样和形变余量，便于逐帧对照。
 - 本地整厂加 `-FarmAllMotion` 让所有录制植株都用形变材质，或在「精细」档加 `-FarmFullDetail` 锁定原始网格。硬件光追加 `-FarmEagerPlants` 预建四档。三项合用可在同版材质下对照旧的植被策略。`-SiteCheck -SitePlantLod=1` 强制原始网格，设 0 验证自动四档。以同一批 `-RefBatch` 对比叶缘和前景，再用独立的 `-FarmBenchmark` 测帧时间。
 - `-FarmGrowthAudit` 在关闭场地时另存 `crop-batches.csv`。各次更新的 `lod0…3` 为各档簇数，`rest`、`view_motion`、`trace_motion` 分别为静止、仅主视图形变和光追同步形变的簇数，`models` 为已建作物网格数。`instance_triangles` 按实例求和，包含屏外植被，不代表 GPU 实际绘制量。
