@@ -24,6 +24,9 @@ void require(bool ok, const char *message) {
 }
 
 #include "canopy.h"
+#ifdef STRAWBERRY_NVENC
+#include "nvenc.h"
+#endif
 
 namespace {
 struct Context {
@@ -45,6 +48,9 @@ struct Context {
 
 class Renderer {
     Context ctx;
+#ifdef STRAWBERRY_NVENC
+    std::unordered_map<std::string, std::unique_ptr<VideoTexture>> video;
+#endif
     Canopy crop;
     Vector eye{}, body{};
     int width, height;
@@ -218,14 +224,35 @@ class Renderer {
         lists.push_back({id, label, bounds, ground});
     }
 
+    void open_video(const std::string &name, int w, int h, unsigned num, unsigned den, unsigned bitrate) {
+        check_current();
+        require(!name.empty() && num && den && bitrate && w > 0 && h > 0 && w <= width && h <= height,
+                "invalid NVENC settings");
+#ifdef STRAWBERRY_NVENC
+        auto encoder = std::make_unique<VideoTexture>(w, h);
+        encoder->open(num, den, bitrate);
+        video[name] = std::move(encoder);
+#else
+        throw std::runtime_error("NVENC unavailable: bash visual_simulation/egl/build.sh --nvenc");
+#endif
+    }
+
     // Positive camera Y goes down and row zero is read first, so no CPU flip.
-    py::tuple capture(int w, int h, const Array<double> &matrix, const Array<float> &quads, unsigned skip, unsigned covers) {
+    py::tuple capture(int w, int h, const Array<double> &matrix, const Array<float> &quads,
+                      unsigned skip, unsigned covers, const std::string &lane, bool read, bool first, bool mono,
+                      bool record) {
         check_current();
         require(w > 0 && w <= width && h > 0 && h <= height && matrix.size() == 16 &&
                     quads.size() % 12 == 0 && covers <= lists.size() && skip <= lists.size() - covers,
                 "invalid frame dimensions or geometry");
-        Array<unsigned char> pixels({h, w, 3});
-        auto *destination = pixels.mutable_data();
+        Array<unsigned char> pixels, gray;
+        if (read) pixels = Array<unsigned char>({h, w, 3});
+        if (mono) gray = Array<unsigned char>({h, w});
+        auto *destination = read ? pixels.mutable_data() : nullptr;
+#ifdef STRAWBERRY_NVENC
+        auto *luma = mono ? gray.mutable_data() : nullptr;
+#endif
+        std::pair<std::string, bool> packet;
         Clock::time_point rendered;
         auto begin = Clock::now();
         {
@@ -283,11 +310,20 @@ class Renderer {
             glFinish();
             // No Python work between the draw fence and the readback.
             rendered = Clock::now();
-            glReadPixels(0, 0, w, h, GL_BGR, GL_UNSIGNED_BYTE, destination);
+            if (read) glReadPixels(0, 0, w, h, GL_BGR, GL_UNSIGNED_BYTE, destination);
+#ifdef STRAWBERRY_NVENC
+            if (!lane.empty()) packet = video.at(lane)->capture(w, h, first, luma, record);
+#else
+            require(lane.empty() && read && !first && !mono && record, "EGL was built without NVENC");
+#endif
         }
         auto end = Clock::now();
         require(glGetError() == GL_NO_ERROR, "EGL frame readback failed");
         using Ms = std::chrono::duration<double, std::milli>;
+        if (!lane.empty())
+            return py::make_tuple(read ? py::object(pixels) : py::none(), Ms(rendered - begin).count(),
+                                  Ms(end - rendered).count(), py::bytes(packet.first), packet.second,
+                                  mono ? py::object(gray) : py::none());
         return py::make_tuple(pixels, Ms(rendered - begin).count(), Ms(end - rendered).count());
     }
 
@@ -332,6 +368,9 @@ PYBIND11_MODULE(_warehouse, m) {
         .def_property_readonly("shadow_ms", &Renderer::shadow_ms)
         .def("mesh", &Renderer::mesh, py::arg("image"), py::arg("vertices"), py::arg("indices"),
              py::arg("label") = 0, py::arg("ground") = false)
-        .def("capture", &Renderer::capture)
+        .def("open_video", &Renderer::open_video)
+        .def("capture", &Renderer::capture, py::arg("w"), py::arg("h"), py::arg("matrix"), py::arg("quads"),
+             py::arg("skip"), py::arg("covers"), py::arg("lane") = "", py::arg("read") = true,
+             py::arg("first") = false, py::arg("mono") = false, py::arg("record") = true)
         .def("label", &Renderer::label);
 }

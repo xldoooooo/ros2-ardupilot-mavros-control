@@ -29,6 +29,90 @@ def jpeg_receipt(row):
             and type(size) is int and size > 0)
 
 
+def navigation_receipt(row):
+    """A gray-only sample is never a recording packet, a stored JPEG or a photograph."""
+    width, height = row.get("width"), row.get("height")
+    digest = row.get("gray_sha256")
+    return (row.get("encoding") == "mono8" and row.get("retention") == "navigation"
+            and type(width) is int and width > 0 and type(height) is int and height > 0
+            and type(row.get("gray_bytes")) is int and row["gray_bytes"] == width * height
+            and isinstance(digest, str) and re.fullmatch("[0-9a-f]{64}", digest) is not None
+            and type(row.get("jpeg_bytes")) is int and row["jpeg_bytes"] == 0
+            and "sha256" in row and row["sha256"] is None
+            and not any(k in row for k in ("h264_sha256", "h264_bytes", "keyframe", "volume")))
+
+
+def video_receipt(row):
+    """A direct H.264 packet may carry a capture JPEG or an explicit no-JPEG pair."""
+    digest, size = row.get("h264_sha256"), row.get("h264_bytes")
+    empty = (type(row.get("jpeg_bytes")) is int and row["jpeg_bytes"] == 0
+             and "sha256" in row and row["sha256"] is None)
+    return (row.get("retention") == "checkpoints" and row.get("encoding") == "h264"
+            and isinstance(digest, str) and re.fullmatch("[0-9a-f]{64}", digest) is not None
+            and type(size) is int and size > 0 and type(row.get("keyframe")) is bool
+            and (empty or jpeg_receipt(row)))
+
+
+def direct_video(cfg, summary):
+    """Allow JPEG-free frames only when both the experiment and the recording opted in."""
+    direct = cfg.get("rig_video") == "nvenc"
+    if direct != (summary.get("rig_video") == "nvenc"):
+        raise ValueError("直通录像配置与录像清单不符")
+    if direct and (cfg.get("video", {}).get("backend") != "egl" or cfg.get("inspection") is not True
+                   or cfg.get("shared_camera") is not True or cfg.get("rig_retention") != "checkpoints"
+                   or summary.get("rig_retention") != "checkpoints"):
+        raise ValueError("直通录像需要 EGL、共享下视和 checkpoints 巡检录像")
+    return direct
+
+
+def video_packet(row, direct):
+    """Return the Annex B identity, an empty tuple for JPEG, or None on a mode mismatch."""
+    if direct:
+        if video_receipt(row):
+            return row["h264_sha256"], row["h264_bytes"], row["keyframe"]
+    elif (row.get("encoding") not in ("h264", "mono8") and "h264_sha256" not in row
+          and "h264_bytes" not in row and "keyframe" not in row):
+        return ()
+    return None
+
+
+def video_totals(item, direct, size):
+    """Compare pre-mux byte counts only with Annex B receipts, never with MP4 size."""
+    if not direct:
+        return not item.get("direct_video")
+    return (item.get("direct_video") is True and item.get("codec") == "h264"
+            and item.get("encoder") == "h264_nvenc" and type(item.get("h264_bytes")) is int
+            and item["h264_bytes"] == size)
+
+
+def navigation_ranges(cfg, summaries, cameras):
+    """Bind all closed recording intervals to this flight's one navigation clock."""
+    windows = []
+    name = None
+    for summary in summaries:
+        if not direct_video(cfg, summary):
+            continue
+        if name is None:
+            name, = (key for key, camera in cameras.items() if camera["role"] == "navigation")
+        track = summary.get("per_camera", {}).get(name, {})
+        first, last = track.get("first_seq"), track.get("last_seq")
+        if (type(first) is not int or type(last) is not int or not 0 <= first <= last
+                or (windows and first <= windows[-1][1]) or track.get("expected") != last - first + 1):
+            raise ValueError("下视录像序号边界、轮次或应收数量不符")
+        windows.append((first, last))
+    if not windows and cfg.get("rig_video") == "nvenc":
+        raise ValueError("直通录像缺少下视录像序号区间")
+    return (name, windows) if windows else None
+
+
+def navigation_allowed(row, ranges):
+    """A gray digest is never a photo or a substitute for any requested movie frame."""
+    seq = row.get("seq")
+    return (ranges is not None and row.get("camera_id") == ranges[0]
+            and type(seq) is int and seq >= 0 and navigation_receipt(row)
+            and not any(first <= seq <= last for first, last in ranges[1]))
+
+
 def photo_receipts_match(points, reported, *, abort):
     """A flight abort may clear pending 09 reports while captured images finish ingestion."""
     return (len(set(points)) == len(points)

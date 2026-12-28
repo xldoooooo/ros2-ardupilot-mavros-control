@@ -41,7 +41,7 @@ from ..line.overlay import image_result
 from ..metrics import aligned_time, export, series
 from ..preflight import describe, prepare, resources
 from ..recording import Recording, write_json
-from ..replay import check_recording, recorded_metrics, recording_inputs, same_exposure
+from ..replay import check_recording, recorded_metrics, recording_inputs
 from ..scene import SCENES, load_scene, save_scene
 from .editor import ConfigDialog, PosePanel, SceneTable
 from .evidence import Evidence
@@ -1211,6 +1211,8 @@ class WorkbenchWindow(QMainWindow):
         frame = _frame_at(source, image_t)
         still = None
         index = self.rig_panel.index if source is self.record else self.other_index
+        if frame and index is None and source.manifest["experiment"].get("rig_video") == "nvenc":
+            frame = None  # A failed rig check must not turn a virtual path into a loose JPEG read.
         if index and frame is not None:
             try:
                 name = frame["camera_id"]
@@ -1220,9 +1222,8 @@ class WorkbenchWindow(QMainWindow):
                 if source is self.record and self.rig_panel.event:
                     folder, event = self.rig_panel.event
                     expected = event["images"][name]
-                    if not same_exposure(expected, frame):
-                        raise ValueError("抓拍与下视帧非同次曝光")
-                    if "volume" in frame:
+                    index.validate_photo(expected, frame)
+                    if "volume" in frame or index.direct:
                         still = index.path(expected["original_path"], folder)
             except (ImportError, *FILE_ERRORS) as exc:
                 frame = None
@@ -1238,9 +1239,12 @@ class WorkbenchWindow(QMainWindow):
             movie = None
             if index and not self.rig_panel.event and self.rig_panel.source.currentIndex():
                 movie = index.movie_at(frame["camera_id"], frame["t"], frame["seq"])
-            if movie:
+            if frame.get("retention") == "navigation":
+                self.image.clear("下视仅保留灰度摘要，本帧无录像或原片")
+            elif movie:
                 self.image.rig_video(movie, frame, results)
-            elif frame.get("retention") == "checkpoints" and not (source.path / frame["path"]).is_file():
+            elif (still is None and frame.get("retention") == "checkpoints"
+                  and (frame.get("sha256") is None or not (source.path / frame["path"]).is_file())):
                 if index and self.rig_panel.event:
                     self.image.clear("检查点下视原片缺失")
                 elif index:

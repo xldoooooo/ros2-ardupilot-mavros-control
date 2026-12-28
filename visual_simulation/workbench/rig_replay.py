@@ -1,4 +1,4 @@
-"""Replay a frozen assembly's original JPEGs on the common exposure clock.
+"""Replay a frozen assembly's JPEGs and movies on the common exposure clock.
 
 The navigation channel stays in the existing algorithm view. A pair of
 selectable channels follows it without duplicating either media or detections.
@@ -21,6 +21,7 @@ from PySide6.QtWidgets import QFrame, QVBoxLayout
 from ..camera_rig import ExposureClock, cameras
 from ..experiment import RIG_RETENTION
 from ..field import FlightReplay
+from ..inspection_media import handoff
 from ..recording import sha256
 from ..replay import exposure_time_matches, same_exposure
 from ..review_inputs import indexed, rows, shared_video
@@ -56,6 +57,7 @@ class ExposureMovie:
 
     def __init__(self, folder, stream, inspection, index):
         self.path = index.path(stream["video_path"], folder)
+        self.direct = index.direct
         self.digest = stream["video_sha256"]
         self.frames = index.path(stream["frames_path"], folder)
         self.start = inspection.get("start_t", float("-inf"))
@@ -105,7 +107,8 @@ class ExposureMovie:
             with self.frames.open("rb") as stream:
                 stream.seek(self.offsets[frame["seq"]])
                 sample = json.loads(stream.readline())
-            if not same_exposure(sample, frame):
+            if (not same_exposure(sample, frame) or handoff.video_packet(sample, self.direct) is None
+                    or self.direct and sample["jpeg_bytes"] != frame["jpeg_bytes"]):
                 raise ValueError("录像索引与原曝光身份不符")
             pts = sample["pts_ms"]
             if pts not in self.pts or pts != round((sample["exposure_ns"] - self.first_ns) / 1e6):
@@ -132,6 +135,8 @@ class ExposureIndex:
         self.cameras = cameras(options["camera_rig"], options.get("sensors", "all"))
         self.clock = ExposureClock(self.cameras)
         self.retention = options.get("rig_retention", "full")
+        # Live previews and comparison records have no loaded round summary.
+        self.direct = handoff.direct_video(options, options)
         self.event_only = self.retention in ("events", "checkpoints")
         self.movies = {name: [] for name in self.cameras}
         self.session = record.manifest.get("rig_pipeline", {}).get("session_id")
@@ -175,24 +180,38 @@ class ExposureIndex:
         if problem:
             raise ValueError(problem)
 
+    def _receipt(self, camera, frame):
+        """Identify a stored JPEG, a recording packet or a navigation-only sample."""
+        mode = frame.get("retention", "full")
+        if mode == "navigation":
+            name = camera["camera_id"]
+            windows = ((movie.first_seq, movie.last_seq) for movie in self.movies[name]
+                       if movie.first_seq is not None and movie.last_seq is not None)
+            return (self.direct and camera["role"] == "navigation"
+                    and handoff.navigation_allowed(frame, (name, windows)))
+        if mode != "full":
+            if mode != self.retention or not handoff.transient_jpeg(mode, camera):
+                return False
+            if self.direct:
+                return handoff.video_receipt(frame)
+        return (handoff.video_packet(frame, False) is not None
+                and isinstance(frame["sha256"], str) and len(frame["sha256"]) == 64)
+
     def validate(self, name, frame):
-        """Verify the JPEG's acquisition clock before using any pixel or PTS."""
-        from ..inspection_media.handoff import transient_jpeg
+        """Verify the acquisition clock before using any pixel or PTS."""
         from ..inspection_media.rig_video import frame_path
 
         manifest = self.record.manifest
         session = manifest.get("rig_pipeline", {}).get("session_id", self.session)
         origin = manifest.get("rig_capture", {}).get("origin_source_ns")
         camera = self.cameras[name]
-        mode = frame.get("retention", "full")
         if (frame["camera_id"] != name or frame["rig_hash"] != self.rig_hash
-                or (mode != "full" and (mode != self.retention or not transient_jpeg(mode, camera)))
                 or not session or frame["session_id"] != session
                 or frame["exposure_ns"] != self.clock.time_ns(name, frame["seq"])
                 or not exposure_time_matches(frame, origin)
                 or (frame["width"], frame["height"]) != (camera["width"], camera["height"])
                 or frame["path"] != frame_path(camera, frame["seq"])
-                or not isinstance(frame["sha256"], str) or len(frame["sha256"]) != 64):
+                or not self._receipt(camera, frame)):
             raise ValueError(f"{name} 原片与装配、曝光或通道不符")
         if origin is not None:
             truth = self.record.at("truth", frame["t"], max_age=0)
@@ -201,6 +220,13 @@ class ExposureIndex:
                     or truth["source_s"] != frame["source_s"] or truth["stamp_ns"] != frame["sample_ns"]):
                 raise ValueError(f"{name} 原片与时间线源帧或时刻不符")
         return self.path(frame["path"])
+
+    def validate_photo(self, image, frame):
+        """A direct packet without an accompanying JPEG cannot be a business still."""
+        if (not same_exposure(image, frame)
+                or self.direct and (not handoff.video_receipt(image) or not handoff.jpeg_receipt(image)
+                                    or image["jpeg_bytes"] != frame["jpeg_bytes"])):
+            raise ValueError(f"{frame['camera_id']} 抓拍与曝光索引不符")
 
     def movie_at(self, name, t, seq=None):
         """Skip out-of-window reads. Legacy movies still check exact identities and PTS on decode."""
@@ -228,14 +254,14 @@ class ExposureIndex:
             image = event["images"].get(name)
             if not image:
                 return None
-            if not same_exposure(image, frame):
-                raise ValueError(f"{name} 抓拍与曝光索引不符")
+            self.validate_photo(image, frame)
             original = self.path(image["original_path"], folder)
         return original, frame
 
     def add_round(self, root, inspection):
         """A business event is one index entry, even if it has several photographs."""
         summary = json.loads(self.path("summary.json", root).read_text(encoding="utf-8"))
+        handoff.direct_video(self.record.manifest["experiment"], summary)
         if (summary["rig_hash"] != self.rig_hash or summary.get("plan_hash") != self.plan_hash
                 or summary["command_id"] != inspection["command_id"]):
             raise ValueError("多路媒体与本轮装配、布局或业务命令不符")
@@ -336,7 +362,7 @@ class RigPanel(QFrame):
         movies = any(self.index.movies.values())
         mode = self.index.retention
         self.source.setToolTip(f"{mode} · {RIG_RETENTION.get(mode, '未知原片策略')}。\n"
-                               "各路录像按 PTS 解码。录像区间外和选中抓拍事件时读取同次曝光的原片。")
+                               "各路录像按 PTS 解码。抓拍只显示同次曝光的原片。仅有灰度摘要时不显示画面。")
         self.source.setCurrentIndex(int(movies and self.index.event_only))
         self.source.setVisible(movies)
         self.preview.setChecked(True)
@@ -423,7 +449,8 @@ class RigPanel(QFrame):
         name = frame["camera_id"]
         manifest = self.index.record.manifest
         pipeline = manifest.get("rig_pipeline", {})
-        if (manifest.get("status") != "running" or not self.heartbeat.isActive() or not self.transport.freeze.isChecked()
+        if (frame["sha256"] is None or manifest.get("status") != "running"
+                or not self.heartbeat.isActive() or not self.transport.freeze.isChecked()
                 or self.index.root / f".preview-{name}" not in self.preview_files):
             view.clear(self.original_notice(frame))
         elif not pipeline.get("preview_socket") or frame["session_id"] != pipeline.get("session_id"):
@@ -464,7 +491,7 @@ class RigPanel(QFrame):
                     if movie:
                         view.rig_video(movie, current[1])
                     elif (not self.event and current[1].get("retention") in ("events", "checkpoints")
-                          and not current[0].is_file()):
+                          and (current[1]["sha256"] is None or not current[0].is_file())):
                         self.transient(view, current[1])
                         continue
                     else:

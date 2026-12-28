@@ -135,6 +135,20 @@ def _configure_rig(cfg, supplied):
         for name, c in selected.items():
             if c["effects"]["noise_std"] or c["effects"]["rolling_shutter_s"]:
                 raise ValueError(f"{name} 的噪声和滚动快门仅支持 EGL，UE 直传 JPEG 不二次编码")
+    if cfg.get("rig_video") == "nvenc":
+        from .egl.lens import Lens
+
+        if (video["backend"] != "egl" or cfg["rig_retention"] != "checkpoints"
+                or not cfg["shared_camera"]):
+            raise ValueError("显卡直通需要 EGL、共享下视和 checkpoints，其他配置请移除 rig_video")
+        for name, c in selected.items():
+            lens = Lens(c)
+            if (not c["outputs"]["record"] or c["outputs"]["codec"] != "h264"
+                    or c["width"] % 2 or c["height"] % 2):
+                raise ValueError(f"{name} 显卡直通需要偶数宽高和 H.264 录像")
+            if (lens.maps or lens.response is not None or lens.aperture
+                    or c["effects"]["noise_std"] or c["effects"]["rolling_shutter_s"]):
+                raise ValueError(f"{name} 需要 CPU 镜头处理，请移除 rig_video 以保留光学效果")
 
 
 def experiment_fields(path=None, *, base=None):
@@ -271,7 +285,7 @@ def load_experiment(path=None, *, camera_rig=None, sensors=None, backend=None, r
     cfg = deepcopy(DEFAULTS)
     data = experiment_fields(path)
     for name, values in data.items():
-        if name == "rig_archive" and values == "tar":
+        if (name, values) in (("rig_archive", "tar"), ("rig_video", "nvenc")):
             cfg[name] = values  # Keep old frozen experiments and batch fingerprints unchanged.
             continue
         if name not in cfg:
@@ -300,6 +314,8 @@ def load_experiment(path=None, *, camera_rig=None, sensors=None, backend=None, r
         raise ValueError(f"rig_retention: {retention} 需要 camera_rig 和巡检录像")
     if "rig_archive" in cfg and (retention != "full" or not cfg["camera_rig"] or not cfg["inspection"]):
         raise ValueError("rig_archive 分卷需要多相机巡检和 full 原片留存")
+    if "rig_video" in cfg and (not cfg["camera_rig"] or not cfg["inspection"]):
+        raise ValueError("rig_video 需要多相机巡检")
     if cfg["camera_rig"] is not None:
         _configure_rig(cfg, data.get("video", {}))
     elif cfg["sensors"] != "all" or sensors is not None:

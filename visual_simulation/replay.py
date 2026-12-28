@@ -213,6 +213,8 @@ def same_exposure(receipt, frame):
     """Business stills and camera-local PTS both refer to an original FDM exposure."""
     return (receipt["frame"] == frame.get("source_frame", frame["frame"])
             and exposure_clock(receipt) == exposure_clock(frame)
+            and all(receipt.get(k) == frame.get(k)
+                    for k in ("h264_sha256", "h264_bytes", "keyframe", "gray_sha256", "gray_bytes"))
             and all(receipt[k] == frame[k] for k in ("camera_id", "seq", "sha256", "session_id", "rig_hash", "path")))
 
 

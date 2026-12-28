@@ -14,7 +14,7 @@ from pathlib import Path
 import numpy as np
 
 from ..camera_rig import ExposureClock
-from ..inspection_media.handoff import jpeg_receipt, transient_jpeg
+from ..inspection_media.handoff import jpeg_receipt, navigation_allowed, transient_jpeg, video_packet
 from ..inspection_media.rig_video import frame_path
 from ..metrics import MAX_ALIGNMENT_S
 from ..recording import sha256
@@ -235,6 +235,8 @@ class Exposure:
     segments: list | None = None
     archive: str | None = None
     restore_path: str | None = None
+    packet: tuple = ()
+    navigation_only: bool = False
 
     def source(self):
         """Identify one recorded FDM sample across all lenses, independent of delivery order."""
@@ -242,13 +244,18 @@ class Exposure:
 
     def matches(self, row):
         """Both event JPEGs and video samples must identify the same recorded exposure."""
-        return (not self.error and self.seq == row.get("seq") and self.session == row.get("session_id")
+        return (not self.error and not self.navigation_only
+                and self.seq == row.get("seq") and self.session == row.get("session_id")
                 and self.ns == row.get("exposure_ns") and self.digest == row.get("sha256")
+                and video_packet(row, bool(self.packet)) == self.packet
+                and (not self.packet or self.checkpoint_bytes == row.get("jpeg_bytes"))
                 and self.source() == tuple(row.get(k) for k in ("t", "frame", "source_s", "sample_ns"))
                 and self.source_ns == row.get("source_ns") and exposure_time_matches(row, None))
 
     def preview(self, t):
         """Publish the identity and relative path of this image, never its pixel data."""
+        if self.navigation_only:
+            return {"seq": self.seq, "frame": self.frame, "error": self.error or "录像窗外仅留灰度摘要，无可预览图像"}
         row = {
             "seq": self.seq,
             "frame": self.frame,
@@ -266,7 +273,7 @@ class Exposure:
         return row
 
 
-def _candidates(root, output, specs, digest, session_id, retention, issues, archived, origin, originals):
+def _candidates(root, output, specs, digest, session_id, retention, issues, archived, origin, originals, ranges):
     """Resolve exposure identities, local paths and archive registrations in log order."""
     clock = ExposureClock(specs)
     required = ("camera_id", "session_id", "exposure_ns", "seq", "t", "status", "frame")
@@ -278,7 +285,9 @@ def _candidates(root, output, specs, digest, session_id, retention, issues, arch
         error, path, external, file = None, None, None, None
         seq = row["seq"]
         mode = row.get("retention", "full")
-        clipped = mode != "full"
+        navigation = mode == "navigation"
+        clipped = mode not in ("navigation", "full")
+        packet = () if navigation else video_packet(row, ranges is not None and clipped)
         if not session_id and spec and row.get("rig_hash") == digest:
             session_id = session  # A legacy capture must still have one consistent acquisition clock.
         if not spec or row.get("rig_hash") != digest or not session or (session_id and session_id != session):
@@ -289,18 +298,22 @@ def _candidates(root, output, specs, digest, session_id, retention, issues, arch
             error = row.get("reason") or "未交付"
         elif row.get("missed") or row.get("lost"):
             error = "源端记录丢失或错过曝光"
-        elif not row.get("sha256"):
+        elif navigation and (retention != "checkpoints" or not navigation_allowed(row, ranges)):
+            error = "下视灰度摘要、录像区间或留存策略不符"
+        elif packet is None:
+            error = "录像编码或 H.264 回执不符"
+        elif not navigation and not packet and not row.get("sha256"):
             error = "曝光原片摘要缺失"
         elif clipped and (mode != retention or not transient_jpeg(mode, spec)):
             error = "曝光与录像原片保留策略不符"
-        elif mode == "checkpoints" and not jpeg_receipt(row):
+        elif mode == "checkpoints" and not packet and not jpeg_receipt(row):
             error = "检查点留存缺少有效的 JPEG 字节数或摘要"
         elif (row.get("width"), row.get("height")) != (spec["width"], spec["height"]):
             error = "相机尺寸不符"
         else:
             if row.get("path") != frame_path(spec, seq):
                 error = "原片路径与相机或序号不符"
-            elif not clipped:
+            elif mode == "full":
                 file, error = check_original(
                     root, row.get("path"), row.get("sha256"), spec["width"], spec["height"], False
                 )
@@ -335,8 +348,10 @@ def _candidates(root, output, specs, digest, session_id, retention, issues, arch
             row.get("sha256"),
         )
         cap.retained_event = clipped
+        cap.navigation_only = navigation
         if mode == "checkpoints" and not error:
             cap.checkpoint_bytes = row["jpeg_bytes"]
+            cap.packet = packet
         if external:
             cap.archive, cap.restore_path = external.archive, external.path
         cap.source_s = row.get("source_s")
@@ -352,11 +367,11 @@ def _candidates(root, output, specs, digest, session_id, retention, issues, arch
 
 
 def exposures(root, output, specs, digest, session_id, verify, retention, issues, archived=None, *,
-              origin=None, originals=None):
+              origin=None, originals=None, ranges=None):
     """Validate identities before joining channels; ambiguity cannot pick a winning file."""
     cameras = {key: [] for key in specs}
     sessions = {}
-    rows = _candidates(root, output, specs, digest, session_id, retention, issues, archived, origin, originals)
+    rows = _candidates(root, output, specs, digest, session_id, retention, issues, archived, origin, originals, ranges)
     for key, cap in checked_frames(rows, verify):
         stamps, serials = sessions.setdefault((cap.session, key), ({}, {}))
         for index, identity in ((stamps, cap.ns), (serials, cap.seq)):
@@ -372,6 +387,7 @@ def camera_stats(captures):
     """Separate host receive intervals, exposure cadence and measured end-to-end lag."""
     arrivals = sorted((r for r in captures if r.arrival_ns is not None and not r.error), key=lambda r: r.arrival_ns)
     ordered = sorted((r for r in captures if not r.error), key=lambda r: r.t)
+    navigation = sum(r.navigation_only for r in ordered)
     intervals = [
         (b.t, (b.arrival_ns - a.arrival_ns) / 1e6) for a, b in pairwise(arrivals) if a.session == b.session
     ]
@@ -384,7 +400,8 @@ def camera_stats(captures):
         latest[row.session] = max(previous, row.seq)
     return {
         "indexed": len(captures),
-        "available": len(ordered),
+        "available": len(ordered) - navigation,
+        "navigation_only": navigation,
         "originals": sum(bool(row.path) for row in ordered),
         "errors": dict(Counter(row.error for row in captures if row.error)),
         "out_of_order": out_of_order if arrivals else None,

@@ -19,7 +19,7 @@ from ..camera_rig import CameraRig, ExposureClock
 from ..factory import checked_asset
 from ..factory.rig import Motion, Rig
 from ..geometry import boxes_at
-from ..inspection_media.handoff import jpeg_receipt, transient_jpeg
+from ..inspection_media.handoff import jpeg_receipt, navigation_allowed, navigation_ranges, transient_jpeg, video_packet
 from ..inspection_media.originals import (
     add_source_options,
     check_record,
@@ -29,7 +29,7 @@ from ..inspection_media.originals import (
 from ..inspection_media.volume_io import local_proof
 from ..layout import layout_digests
 from ..recording import FLIGHT_FIELDS, file_digest, sha256, write_json
-from ..replay import exposure_time_matches, recorded_metrics, recording_inputs
+from ..replay import exposure_time_matches, recorded_metrics, recording_inputs, same_exposure
 from ..review_inputs import current, indexed, record_path, review_streams, shared_record
 from .bridge import (
     MAX_HEADER,
@@ -52,7 +52,8 @@ PHYSICS = ("rpm", "phase_rad", "plant_source_s", "motor_source", "max_bend_m")
 # Keep no raw log messages, machine identifiers, directory prefixes or control traffic.
 INDEX = ("session_id", "camera_id", "seq", "frame", "t", "source_s", "source_ns", "sample_delta_ns", "exposure_ns",
          "width", "height", "rectified", "T_world_camera", "status", "reason", "retention", "path",
-         "jpeg_bytes", "sha256", "latency_s")
+         "jpeg_bytes", "sha256", "latency_s", "encoding", "h264_sha256", "h264_bytes", "keyframe",
+         "gray_sha256", "gray_bytes")
 
 
 def _json(row):
@@ -350,7 +351,7 @@ class _Volumes:
         return {"volume": volume["stem"], "observer_frame": local, "global_frame": self.total - 1}
 
 
-def _validate(event, spec, clock, header, poses, record, stats, originals, retention):
+def _validate(event, spec, clock, header, poses, record, stats, originals, retention, photos=None, ranges=None):
     """Check true sample time, optical transform, physics, and the original JPEG if retained."""
     name, seq = event["camera_id"], event["seq"]
     if (seq < 0 or clock.time_ns(name, seq) != event["exposure_ns"]
@@ -369,16 +370,32 @@ def _validate(event, spec, clock, header, poses, record, stats, originals, reten
             raise ValueError(f"复算 {field} 与原始记录不同 {name} {seq}，请核对动力学版本")
     folder = "frames" if spec["role"] == "navigation" else "rig_frames/" + name
     path = f"{folder}/{seq+1:07d}.jpeg"
-    if event["path"] != path or not event["sha256"]:
-        raise ValueError(f"原片路径或摘要不符 {name} {seq}")
     mode = event.get("retention", "full")
+    if mode == "navigation":
+        if (retention != "checkpoints" or spec["role"] != "navigation" or event["path"] != path
+                or not navigation_allowed(event, ranges) or photos is None or (name, seq) in photos):
+            raise ValueError(f"下视灰度摘要、录像区间或留存策略不符 {name} {seq}")
+        stats["navigation_only"] = stats.get("navigation_only", 0) + 1
+        stats["ok"] += 1
+        return
+    packet = video_packet(event, photos is not None and mode != "full")
+    if packet is None or (packet and spec["outputs"]["codec"] != "h264"):
+        raise ValueError(f"录像编码或 H.264 回执不符 {name} {seq}")
+    if event["path"] != path or (not packet and not event["sha256"]):
+        raise ValueError(f"原片路径或摘要不符 {name} {seq}")
+    image = photos.pop((name, seq), None) if photos is not None else None
+    if image is not None and not (bool(packet) == spec["outputs"]["record"] and jpeg_receipt(image)
+                                  and image["jpeg_bytes"] == event["jpeg_bytes"]
+                                  and video_packet(image, bool(packet)) == packet and same_exposure(image, event)):
+        raise ValueError(f"定点抓拍与曝光或录像回执不符 {name} {seq}")
     if mode != "full":
         # Old events exports predate the manifest field. Never infer checkpoints.
         policy = "events" if retention is None else retention
-        if mode != policy or not transient_jpeg(mode, spec) or not jpeg_receipt(event):
+        if mode != policy or not transient_jpeg(mode, spec) or not (packet or jpeg_receipt(event)):
             raise ValueError(f"原片保留策略、字节数或摘要不符 {name} {seq}")
-        # Event JPEGs are audited by inspection_media. This export checks no
-        # transient bytes and never counts an exposure digest as an original.
+        # Spare JPEGs may exist in memory only. A selected photo must have a local original.
+        if image is not None:
+            verify_original(record, event)
         stats["events_only"] += 1
     else:
         if verify_original(record, event, originals) is not None:
@@ -387,7 +404,8 @@ def _validate(event, spec, clock, header, poses, record, stats, originals, reten
     stats["ok"] += 1
 
 
-def _replay(record, source, rig, motion, world, metadata, origin, volumes, index, originals, retention):
+def _replay(record, source, rig, motion, world, metadata, origin, volumes, index, originals, retention,
+            photos=None, ranges=None):
     """Recompute drive dynamics once and compare the actual exposures against that state."""
     specs = rig.cameras
     external = set(rig.snapshot.get("scene_parents", []))
@@ -428,7 +446,8 @@ def _replay(record, source, rig, motion, world, metadata, origin, volumes, index
             name = event["camera_id"]
             if name not in specs:
                 raise ValueError(f"不在本航次的相机 {name}")
-            _validate(event, specs[name], clock, header, poses, record, stats[name], originals, retention)
+            _validate(event, specs[name], clock, header, poses, record, stats[name], originals,
+                      retention, photos, ranges)
             row = {k: event[k] for k in INDEX if k in event}
             if event["status"] != "ok" or event.get("retention", "full") != "full":
                 row.pop("path", None)
@@ -436,6 +455,8 @@ def _replay(record, source, rig, motion, world, metadata, origin, volumes, index
             index.write(_json(row) + "\n")
     if not drives or not samples:
         raise ValueError("缺少 drive 或 rig 实录")
+    if photos:
+        raise ValueError("定点抓拍缺少对应曝光")
     return {"drive_count": drives, "joint_count": samples, "state_count": volumes.total, "max_bend_m": peak,
             "volumes": volumes.volumes, "cameras": stats}
 
@@ -477,6 +498,13 @@ def export(record, output, *, max_bin_bytes=DEFAULT_BIN, originals=None):
     retention = cfg.get("rig_retention")
     if retention == "checkpoints" and cfg.get("inspection") is not True:
         raise ValueError("checkpoints 需要开启巡检录像")
+    summaries = manifest.get("inspections") or [manifest.get("inspection") or {}]
+    ranges = navigation_ranges(cfg, summaries, rig.cameras)
+    photos = None
+    if ranges is not None:
+        from ..inspection_media.volume_report import _photos
+
+        photos, _ = _photos(record, manifest)
     asset = checked_asset(world, "hall")
     digest = sha256(asset)
     if digest != manifest["assets"][str(asset)]:
@@ -507,7 +535,10 @@ def export(record, output, *, max_bin_bytes=DEFAULT_BIN, originals=None):
               (directory / "frames.jsonl").open("x", encoding="utf-8") as index):
             volumes = _Volumes(directory, stack, max_bin_bytes)
             source = _source(truths, drives, joints, events, origin)
-            report = _replay(record, source, rig, motion, world, meta, origin, volumes, index, originals, retention)
+            report = _replay(record, source, rig, motion, world, meta, origin, volumes, index, originals,
+                             retention, photos, ranges)
+        if photos is not None:
+            report["rig_video"] = "nvenc"
         if retention is not None:
             report["rig_retention"] = retention
         for name, stats in report["cameras"].items():

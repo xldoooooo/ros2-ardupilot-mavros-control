@@ -7,6 +7,7 @@ camera frames without starting a GUI, a display server or a control client.
 import importlib.util
 import time
 import warnings
+from fractions import Fraction
 from functools import partial
 from pathlib import Path
 
@@ -283,21 +284,29 @@ class RigCamera:
         self.errors[name] = f"EGL 选配相机 {name} 已停用，{error}"
         warnings.warn(self.errors[name], RuntimeWarning)
 
-    def warmup(self):
+    def warmup(self, video=None):
         """Prime shader, lens and readback resources without stepping the simulation clock."""
         center = [0., 0., self.factory.scene["ground_z"] + 1.25]
         down = np.array([[0., -1., 0., center[0]], [-1., 0., 0., center[1]],
                          [0., 0., -1., center[2]], [0., 0., 0., 1.]])
-        self.capture(center + [0.] * 3, 0., [], dict.fromkeys(self.lenses, down))
+        jobs = {}
+        for name, camera in (video or {}).items():
+            if not hasattr(self.factory.device, "open_video"):
+                raise RuntimeError("需要重新构建 bash visual_simulation/egl/build.sh --nvenc")
+            rate = Fraction(str(camera["fps"]))
+            self.factory.device.open_video(name, camera["width"], camera["height"], rate.numerator,
+                                           rate.denominator, camera["outputs"]["bitrate_bps"])
+            jobs[name] = (False, True, camera["role"] == "navigation")
+        self.capture(center + [0.] * 3, 0., [], dict.fromkeys(self.lenses, down), video=jobs)
 
-    def capture(self, pose, t, drive, poses, *, hide=False, defer_lens=False):
+    def capture(self, pose, t, drive, poses, *, hide=False, defer_lens=False, video=None):
         """Return BGR and metrics per eye. With defer_lens, CPU effects may return a zero-arg job."""
         world = self.factory
         world.advance(pose, t, drive, pose[:3])
         shared = dict(physics_ms=world.physics_ms)
         if world.motion:
             shared.update(world.motion.diagnostics())
-        return self._images(t, poses, shared, hide, defer_lens)
+        return self._images(t, poses, shared, hide, defer_lens, video)
 
     def replay(self, header, payload):
         """Render a validated UE snapshot without reintegrating the recorded organs."""
@@ -327,21 +336,22 @@ class RigCamera:
             raise ValueError("同一状态重复请求了同一路相机，请提高源记录频率")
         return self._images(header["t"], poses, shared, False)
 
-    def _images(self, t, poses, shared, hide, defer_lens=False):
+    def _images(self, t, poses, shared, hide, defer_lens=False, video=None):
         """Render each selected eye before replacing the shared state."""
         quads = self.factory.quads(t)
         images = {}
         for name, transform in poses.items():
             if name not in self.errors:
                 try:
-                    images[name] = self._draw(name, transform, quads, shared, hide, defer_lens)
+                    images[name] = self._draw(name, transform, quads, shared, hide, defer_lens,
+                                              (video or {}).get(name))
                     continue
                 except (ValueError, RuntimeError, cv2.error) as exc:
                     self._disable(name, exc)
             images[name] = RuntimeError(self.errors[name])
         return images
 
-    def _draw(self, name, transform, quads, shared, hide, defer_lens):
+    def _draw(self, name, transform, quads, shared, hide, defer_lens, video=None):
         """Use the final ENU pose, without applying another mount or stabilizer."""
         world = self.factory
         lens = self.lenses[name]
@@ -349,9 +359,18 @@ class RigCamera:
         axes, eye = transform[:3, :3], transform[:3, 3]
         matrix = clip_matrix(axes, eye, lens.source_k, lens.w, lens.h)
         world.device.view(eye)
-        image, draw, read = world.device.capture(
-            lens.w, lens.h, matrix.T, quads, world.print_count if hide else 0, world.cover_count
-        )
+        args = (lens.w, lens.h, matrix.T, quads, world.print_count if hide else 0, world.cover_count)
+        if video is not None:
+            if lens.aperture or lens.maps or lens.response is not None:
+                raise ValueError("显卡直通不能跳过镜头处理")
+            image, draw, transfer, packet, key, gray = world.device.capture(*args, name, *video)
+            metrics = dict(shared, gpu_draw_ms=draw, gpu_delivery_ms=transfer,
+                           shadow_ms=world.device.shadow_ms, visible=self._visible(lens, axes, eye),
+                           visible_method="depth_stencil", _gray=gray)
+            if packet:
+                metrics.update(_h264=packet, keyframe=key)
+            return image, metrics
+        image, draw, read = world.device.capture(*args)
         start = time.perf_counter()
         depth = world.device.depth(lens.w, lens.h) if lens.aperture else None
         timings = dict(shared, gpu_draw_ms=draw, gpu_read_ms=read,

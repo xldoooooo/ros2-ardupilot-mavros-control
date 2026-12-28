@@ -56,6 +56,8 @@ def _jpeg(path, frame, root, endpoint):
         except FileNotFoundError as exc:
             source = frame.get("volume", path.name) if root is not None else path.name
             raise ValueError(f"本地缺少原片 {source}，请核对分卷或选择录像") from exc
+    if frame.get("encoding") == "h264" and len(data) != frame["jpeg_bytes"]:
+        raise ValueError(f"曝光原片 JPEG 长度不符  {path.name}")
     if sha256(data).hexdigest() != frame["sha256"]:
         raise ValueError(f"曝光原片摘要不符  {path.name}")
     return data

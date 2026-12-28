@@ -13,7 +13,7 @@ from ..camera_rig import ExposureClock, cameras
 from ..recording import sha256
 from ..replay import exposure_clock, exposure_time_matches, same_exposure
 from .gimbal import PlateReader
-from .handoff import jpeg_receipt, photo_receipts_match, transient_jpeg
+from .handoff import direct_video, jpeg_receipt, photo_receipts_match, transient_jpeg, video_packet, video_totals
 from .originals import check_record, verify_original
 from .rig_video import frame_path
 from .storage import (
@@ -42,7 +42,9 @@ def _frames(record, name, camera, path, summary, clock, selected, samples, sessi
     """Read in source order. Keep one small FDM reference per shared exposure."""
     pts = []
     base = first = last = None
-    total_bytes = 0
+    total_bytes = h264_bytes = 0
+    direct = summary.get("rig_video") == "nvenc" and camera["outputs"]["record"]
+    _require(not direct or camera["outputs"]["codec"] == "h264", f"{name} 直通录像编码不符")
     for row in review_inputs.rows(path):
         seq, ns = row["seq"], row["exposure_ns"]
         if base is None:
@@ -57,21 +59,29 @@ def _frames(record, name, camera, path, summary, clock, selected, samples, sessi
                  and "source_ns" in row and exposure_time_matches(row, origin)
                  and row["pts_ms"] == round((ns - base) / 1e6), f"{name} 曝光身份、时钟或尺寸异常 {seq}")
         mode = row.get("retention", "full")
+        packet = video_packet(row, direct)
+        _require(packet is not None, f"{name} 录像编码或 H.264 回执不符 {seq}")
+        if direct:
+            _require(pts or row["keyframe"], f"{name} 录像首帧不是关键帧")
+            h264_bytes += row["h264_bytes"]
         if mode != "full":
             _require(mode == summary.get("rig_retention")
-                     and transient_jpeg(mode, camera) and jpeg_receipt(row),
+                     and transient_jpeg(mode, camera) and (direct or jpeg_receipt(row)),
                      f"{name} 不能省略原片")
         if indexed is not None:
-            indexed[name, seq] = (mode, row["sha256"], row["jpeg_bytes"], row["frame"], exposure_clock(row))
-        if mode == "full" or (name, seq) in selected:
+            indexed[name, seq] = (mode, row["sha256"], row["jpeg_bytes"], row["frame"], exposure_clock(row), packet)
+        image = selected.pop((name, seq), None)
+        if image is not None and direct:
+            _require(jpeg_receipt(image) and image["jpeg_bytes"] == row["jpeg_bytes"]
+                     and video_packet(image, True) == packet, f"{name} 抓拍缺少同刻 JPEG 或录像回执不符 {seq}")
+        if mode == "full" or image is not None:
             # Checkpoint originals must remain accessible in the local record.
-            verify_original(record, row, None if (name, seq) in selected else originals)
+            verify_original(record, row, None if image is not None else originals)
         stamp = row["sample_ns"]
         ref = {key: row[key] for key in ("sample_ns", "frame", "source_s", "t")}
         if "fdm_arrival_ns" in row:
             ref["fdm_arrival_ns"] = row["fdm_arrival_ns"]
         _require(samples.setdefault(stamp, ref) == ref, f"同刻动力学样本不一致 {name} {seq}")
-        image = selected.pop((name, seq), None)
         if image:
             _require(same_exposure(image, row) and image["T_world_camera"] == row["T_world_camera"]
                      and all(image.get(k) == row.get(k) for k in ("fdm_arrival_ns", "arrival_ns", "posted_ns"))
@@ -82,6 +92,7 @@ def _frames(record, name, camera, path, summary, clock, selected, samples, sessi
         total_bytes += row["jpeg_bytes"]
         last = seq
     data = summary["per_camera"][name]
+    _require(video_totals(data, direct, h264_bytes), f"{name} 直通录像编码或字节总数不符")
     if "jpeg_bytes" in data:
         _require(total_bytes == data["jpeg_bytes"], f"{name} JPEG 字节总数不符")
         if pts:
@@ -103,12 +114,13 @@ def _check_exposures(record, indexed, session, rig_hash, active, *, legacy_event
         expected = indexed[key]
         _require(expected is not None and row["status"] == "ok" and row["rig_hash"] == rig_hash
                  and row["session_id"] == session, f"曝光重复或会话不符 {key}")
-        mode, digest, size, frame, clock = expected
+        mode, digest, size, frame, clock, packet = expected
         camera = active[row["camera_id"]]
         # Early events logs omitted the byte count but retained the SHA and source clock.
         optional = legacy_events and "jpeg_bytes" not in row
-        _require(row.get("retention", "full") == mode and row["sha256"] == digest
-                 and (optional or (jpeg_receipt(row) and size == row["jpeg_bytes"]))
+        _require(row.get("retention", "full") == mode and video_packet(row, bool(packet)) == packet
+                 and row["sha256"] == digest
+                 and (optional or ((packet or jpeg_receipt(row)) and size == row["jpeg_bytes"]))
                  and row["frame"] == frame and exposure_clock(row) == clock
                  and row["path"] == frame_path(camera, row["seq"])
                  and all(row[k] == camera[k] for k in ("width", "height"))
@@ -126,6 +138,7 @@ def tracks(record, root, manifest, summary, route, *, originals=None, video_evid
     if video_evidence is None or summary["terminal"] != "08" or summary.get("scenario", "normal") != "normal":
         video_evidence = VideoEvidence()
     cfg = manifest["experiment"]
+    direct_video(cfg, summary)
     retention = cfg.get("rig_retention", "full")
     _require(retention == summary.get("rig_retention", "full") and retention in ("full", "events", "checkpoints"),
              "录像与原片保留策略不符")

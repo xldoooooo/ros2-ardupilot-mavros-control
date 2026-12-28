@@ -20,7 +20,7 @@ import numpy as np
 
 from ..camera_rig import CameraRig, ExposureClock, delivery, readout
 from ..geometry import boxes_at
-from ..inspection_media.handoff import archive_capacity, render_capacity, transient_jpeg
+from ..inspection_media.handoff import archive_capacity, check_sync, render_capacity, transient_jpeg
 from ..inspection_media.volume_writer import BUFFER_SECONDS, VolumeWriter
 from ..recording import AsyncLines, capture_identity, sha256
 from .rig_outputs import CameraTopics, MjpegStream, PreviewReaders
@@ -107,6 +107,7 @@ class _Channel:
         self.down = camera["role"] == "navigation"
         self.outputs = camera["outputs"]
         self.record = self.outputs["record"] or self.outputs["snapshot"]
+        self.video_round = None
         self.topics = CameraTopics(rig.feed.node, camera) if self.outputs["ros"] else None
         self.stream = MjpegStream(self.name) if self.outputs["stream"] else None
         self.folder = "frames" if self.down else "rig_frames/" + self.name
@@ -171,6 +172,7 @@ class _Channel:
         if isinstance(result, Exception):
             raise result
         row["T_world_camera"] = poses[self.name].tolist()
+        packet = gray = None
         if self.rig.feed.ue:
             # A stalled lens has one deadline per exposure, not one wait per queued worker.
             jpeg, diagnostics = result.result(timeout=max(0., deadline - time.monotonic()))
@@ -179,13 +181,28 @@ class _Channel:
         else:
             # CPU lens transfer of raw or depth-dependent pixels can overlap the next draw.
             image, diagnostics = result() if callable(result) else result
-            image = readout(image, self.camera, row["exposure_ns"], rates.get(self.name))
+            if "_gray" in diagnostics:
+                gray = diagnostics.pop("_gray")
+                packet = diagnostics.pop("_h264", None)
+                if self.down and (gray is None or gray.shape != (row["height"], row["width"])
+                                  or gray.dtype != np.uint8 or not gray.flags.c_contiguous):
+                    raise ValueError(f"{self.name} 直通录像或下视灰度图缺失")
+                if packet:
+                    row.update(encoding="h264", h264_bytes=len(packet), h264_sha256=hashlib.sha256(packet).hexdigest())
+                elif self.down and image is None:
+                    row.update(encoding="mono8", retention="navigation", gray_bytes=gray.nbytes,
+                               gray_sha256=hashlib.sha256(gray).hexdigest())
+                else:
+                    raise ValueError(f"{self.name} 直通录像缺少 H.264 包")
+            else:
+                image = readout(image, self.camera, row["exposure_ns"], rates.get(self.name))
             ready = time.time_ns()
-            ok, encoded_jpeg = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, self.camera["jpeg_quality"]])
-            if not ok:
-                raise RuntimeError("JPEG 编码失败")
-            jpeg = encoded_jpeg.tobytes()
-            encoded = time.time_ns()
+            jpeg, encoded = b"", ready
+            if image is not None:
+                ok, encoded_jpeg = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, self.camera["jpeg_quality"]])
+                if not ok:
+                    raise RuntimeError("JPEG 编码失败")
+                jpeg, encoded = encoded_jpeg.tobytes(), time.time_ns()
         for key, value in diagnostics.items():
             if key in row and value != row[key]:
                 raise ValueError(f"{self.name} 回包 {key} 与请求不符")
@@ -195,13 +212,16 @@ class _Channel:
                    jpeg_bytes=len(jpeg))
         if row["lost"]:
             return None
-        gray = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_GRAYSCALE)
-        if gray is None or gray.shape != (row["height"], row["width"]):
-            raise ValueError(f"{self.name} JPEG 不完整或尺寸错误")
-        row.update(sha256=hashlib.sha256(jpeg).hexdigest(), validated_ns=time.time_ns())
+        if row["encoding"] == "jpeg" or jpeg:
+            checked = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_GRAYSCALE)
+            if checked is None or checked.shape != (row["height"], row["width"]):
+                raise ValueError(f"{self.name} JPEG 不完整或尺寸错误")
+            if packet is None:
+                gray = checked
+        row.update(sha256=hashlib.sha256(jpeg).hexdigest() if jpeg else None, validated_ns=time.time_ns())
         # Pair pixels with this exposure through the bounded delivery queue only.
         # Archive and media queues must never retain full-resolution gray images.
-        return jpeg, gray if self.down and self.rig.feed.shared else None
+        return jpeg, gray if self.down and self.rig.feed.shared else None, packet
 
     def submit(self, batch, row, media, pose):
         future = self.encoders.submit(self._encode, batch, row, time.monotonic() + REPLY_TIMEOUT_S)
@@ -214,9 +234,9 @@ class _Channel:
         while True:
             now = time.time_ns()
             while pending and pending[0][0] <= now:
-                _, _, row, media, pose, (jpeg, gray) = heapq.heappop(pending)
+                _, _, row, media, pose, (jpeg, gray, packet) = heapq.heappop(pending)
                 try:
-                    self._publish(row, media, pose, jpeg, gray=gray)
+                    self._publish(row, media, pose, jpeg, gray=gray, packet=packet)
                 except Exception as exc:  # noqa: BLE001 - keep other channels and simulated Odin alive.
                     self._fail(row, media, exc)
                 finally:
@@ -269,22 +289,24 @@ class _Channel:
             media.error = media.error or self.disabled
         self.rig.drop(row, media, "camera_error", offered=offered, error=str(exc))
 
-    def _publish(self, row, media, pose, jpeg, *, gray=None):
+    def _publish(self, row, media, pose, jpeg, *, gray=None, packet=None):
         """Reserve the lane and shared compressed byte budget before delivering to sensors."""
         volumes = self.rig.volumes if media is not None else None
         if self.archive.full() or (volumes and not volumes.reserve(len(jpeg))):
             self.rig.drop(row, media, "archive_overload")
             return
         try:
-            if self._dispatch(row, media, pose, jpeg, gray, volumes):
+            if self._dispatch(row, media, pose, jpeg, gray, volumes, packet):
                 volumes = None  # The volume writer now owns the reservation.
         finally:
             if volumes:
                 volumes.release(len(jpeg))
 
-    def _dispatch(self, row, media, pose, jpeg, gray, volumes):
+    def _dispatch(self, row, media, pose, jpeg, gray, volumes, packet):
         """Only pixels and algorithm intrinsics cross the ROS boundary, never audit labels."""
         feed = self.rig.feed
+        if self.rig.direct and media is not None and not packet:
+            raise ValueError(f"{self.name} 录像窗口内缺少 H.264 包")
         now = time.time_ns()
         row.update(arrival_ns=now, latency_s=(now - row["sample_ns"]) * 1e-9,
                    path=f"{self.folder}/{row['seq'] + 1:07d}.jpeg")
@@ -297,9 +319,9 @@ class _Channel:
                 self.rig.drop(row, media, "downcam_stale")
                 return
             row.update(arrival_ns=nav["arrival_ns"], latency_s=nav["latency_s"])
-        if self.topics:
+        if self.topics and jpeg:
             row["published"] = self.topics.publish(row["stamp_ns"], jpeg)
-        if self.stream:
+        if self.stream and jpeg:
             self.stream.publish(row, jpeg)
         row["archive_depth"] = self.archive.qsize()
         self.archive_peak = max(self.archive_peak, row["archive_depth"] + 1)
@@ -309,7 +331,8 @@ class _Channel:
                 row["retention"] = retention
             try:
                 # Media owns its descriptor copy. Only the archive can stamp saved_ns.
-                media.offer(dict(row, packed=True) if volumes else row, jpeg)
+                offer = dict(row, _h264=packet) if packet is not None else row
+                media.offer(dict(offer, packed=True) if volumes else offer, jpeg or None)
             except Exception as exc:  # A possibly committed offer must never be retried.
                 self.rig.fatal(media, exc)
         payload = volumes.submit(row, jpeg) if volumes else jpeg
@@ -334,7 +357,7 @@ class _Channel:
         self.archive_wait.append(row["archive_wait_s"] * 1000)
         if "retention" in row:
             # Only capture events keep an original. Preview readers share its immutable bytes.
-            if self.rig.previews:
+            if jpeg and self.rig.previews:
                 self.rig.previews.offer(row, jpeg)
         elif "volume" in row:
             self.writes.append(row["write_s"] * 1000)
@@ -434,6 +457,9 @@ class RigFeed:
         self.pending_media = Counter()
         self.channels = {}
         self.volumes = None
+        self.direct = feed.cfg.get("rig_video") == "nvenc"
+        if self.direct:
+            self.paired = check_sync(self.rig.cameras)
         self.log = AsyncLines(self.rec.path / "exposures.jsonl")
         self.owner = ThreadPoolExecutor(1, thread_name_prefix="rig-render")
         self.backend = None
@@ -496,7 +522,7 @@ class RigFeed:
         from ..egl import RigCamera
 
         self.backend = RigCamera(self.scene, self.rig.cameras)
-        self.backend.warmup()  # Allocate every target before starting the source clock.
+        self.backend.warmup(self.rig.cameras if self.direct else None)
         return self.backend.renderer
 
     def sample(self, frame, source, pose, t, stamp, speed, gyro, drive, *, arrival=None, blind=False, stopped=False):
@@ -575,6 +601,31 @@ class RigFeed:
             self.latest_status["original_bytes_pending"] = self.volumes.used
         self.rec.append("capture_status", **self.latest_status)
 
+    def _video_jobs(self, group):
+        """Read colour only for an eligible synchronized photo or a real JPEG reader."""
+        jobs = {}
+        media = next((m for _, _, m in group.values() if m is not None), None)
+        requested = media.capture_ns if media else 0
+        photo = False
+        if requested and self.paired <= group.keys():
+            rows = [group[n][1] for n in self.paired]
+            photo = (len({r["exposure_ns"] for r in rows}) == 1
+                     and all(not r["lost"] and min(r["sample_ns"], r["fdm_arrival_ns"]) >= requested for r in rows))
+            if photo and media.capture_ns == requested:
+                media.capture_ns = 0
+        for name, (channel, _, active) in group.items():
+            colour = (photo or (channel.down and self.feed.cfg["shared_recording"])
+                      or (channel.topics and channel.topics.subscribed())
+                      or (channel.stream and channel.stream.readers)
+                      or (self.previews and name in self.previews.active))
+            if active is None:
+                if channel.down and not colour:
+                    jobs[name] = (False, False, True, False)
+                continue
+            jobs[name] = (bool(colour), channel.video_round != media.round, channel.down)
+            channel.video_round = media.round
+        return jobs
+
     def _render(self, frame, pose, t, drive, group, gyro, blind):
         """Integrate the same history once and give each lens its own final optical pose."""
         started = time.time_ns()
@@ -593,6 +644,9 @@ class RigFeed:
                          "T_world_camera": poses[name].tolist()} for name, (_, row, _) in group.items()
                         if name in poses]
             results = self.backend.submit(frame, pose, t, drive, captures, gyro, gimbals=self.rig.gimbals)
+        elif self.direct:
+            results = self.backend.capture(pose, t, drive, poses, hide=blind, defer_lens=True,
+                                           video=self._video_jobs(group))
         else:
             results = self.backend.capture(pose, t, drive, poses, hide=blind, defer_lens=True)
         for name in group.keys() - poses.keys():

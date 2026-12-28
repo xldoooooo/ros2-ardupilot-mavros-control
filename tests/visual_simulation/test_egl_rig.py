@@ -279,3 +279,34 @@ def test_coplanar_prints_do_not_fight_the_slab_at_a_tilt():
         assert not np.array_equal(samples(blocked, *uv), samples(clean, *uv))
         backend.factory.dynamic.remove(panel)
         assert np.array_equal(photograph(), clean)
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(os.getenv("VISUAL_SIM_NVENC_TEST") != "1", reason="需要带 NVENC 的 NVIDIA EGL 主机")
+def test_egl_texture_to_nvenc_preserves_eye_orientation_color_and_gray():
+    """An asymmetric coloured target catches channel swaps, vertical flips and stale input."""
+    import av
+
+    from visual_simulation.egl import _native
+
+    device = _native().Renderer(640, 480, 0)
+    device.open_video("down", 640, 480, 60, 1, 6000000)
+    texture = device.texture(np.full((8, 8, 3), [26, 68, 207], np.uint8))
+    points = np.float32([[-1, -1, 0, 0, 0], [0, -1, 0, 1, 0], [0, 0, 0, 1, 1], [-1, 0, 0, 0, 1]])
+    device.mesh(texture, points, np.uint32([0, 1, 2, 0, 2, 3]), 0, False)
+    args = (640, 480, np.eye(4), np.empty((0, 3), np.float32), 0, 0, "down")
+    image, _, _, packet, key, gray = device.capture(*args, True, True, True)
+    assert key and packet
+    decoder = av.CodecContext.create("h264", "r")
+    frame, = decoder.decode(av.Packet(packet))
+    bgr = frame.to_ndarray(format="bgr24")
+    np.testing.assert_allclose(gray, cv2.cvtColor(image, cv2.COLOR_BGR2GRAY), atol=1)
+    assert image[100, 100, 2] > image[350, 100, 2] + 80
+    for y in (100, 350):
+        for x in (100, 510):
+            np.testing.assert_allclose(bgr[y, x], image[y, x], atol=10)
+    image, _, _, packet, key, mono = device.capture(*args, False, False, True, False)
+    assert image is None and not packet and not key
+    np.testing.assert_array_equal(gray, mono)
+    image, _, _, packet, key, mono = device.capture(*args, False, False, False)
+    assert image is None and mono is None and len(decoder.decode(av.Packet(packet))) == 1

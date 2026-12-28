@@ -4,6 +4,8 @@ from collections import Counter
 from math import isfinite
 from pathlib import Path
 
+from ..inspection_media.handoff import video_totals
+from ..inspection_media.rig_video import frame_path
 from ..recording import sha256
 from ..report import _link, _read
 from ..review_inputs import shared_video
@@ -109,7 +111,7 @@ def coverage_rows(plan, score):
     return result
 
 
-def video_product(name, item, folder, output, stamps, rig_hash, spec=None):
+def video_product(name, item, folder, output, stamps, rig_hash, spec=None, *, direct=False):
     """Reconcile indexed PTS, source identities and actual MP4 bytes with the recorder."""
     fields = (
         "expected",
@@ -134,6 +136,8 @@ def video_product(name, item, folder, output, stamps, rig_hash, spec=None):
     )
     product = {k: item.get(k) for k in fields}
     issues = []
+    if direct and (not spec or spec["outputs"]["codec"] != "h264"):
+        issues.append("直通录像编码不是 H.264")
     video = local_file(folder, item.get("video_path"), (".mp4", ".mkv"))
     frames = local_file(folder, item.get("frames_path"), (".jsonl",))
     directory = folder / "cameras" / name
@@ -159,7 +163,7 @@ def video_product(name, item, folder, output, stamps, rig_hash, spec=None):
         issues.append(str(item["error"]))
     if any(item.get(k) for k in ("missing", "duplicates", "out_of_order", "wrong_route", "overload")):
         issues.append("录像回执包含丢失、重复、逆序、错路或过载")
-    count = 0
+    count = h264_bytes = 0
     base_ns = prev_pts = prev_seq = None
     video_url = _link(video, output) if video else None
     mismatches = 0
@@ -174,6 +178,9 @@ def video_product(name, item, folder, output, stamps, rig_hash, spec=None):
             if (
                 not cap
                 or not cap.matches(row)
+                or bool(cap.packet) != direct
+                or (direct and not count and not row.get("keyframe"))
+                or (direct and spec and row.get("path") != frame_path(spec, seq))
                 or (cap.checkpoint_bytes is not None and (
                     row.get("retention") != "checkpoints" or cap.checkpoint_bytes != row.get("jpeg_bytes")
                 ))
@@ -190,8 +197,12 @@ def video_product(name, item, folder, output, stamps, rig_hash, spec=None):
                     first_bad = row.get("t")
             elif movie_verified and (cap.retained_event or cap.archive) and not cap.path:
                 cap.pts_ms, cap.video = pts, video_url
+            if direct and type(row.get("h264_bytes")) is int:
+                h264_bytes += row["h264_bytes"]
             prev_seq, prev_pts = seq, pts
             count += 1
+    if not video_totals(item, direct, h264_bytes):
+        issues.append("直通录像编码或字节总数不符")
     if (not count or (decoded and count != len(decoded.pts))
             or any(item.get(k) != count for k in ("expected", "received", "written", "decoded"))):
         issues.append("应收、实收、写入、解码和逐帧索引数量不匹配或为空")
@@ -245,7 +256,8 @@ def capture_issues(cameras, specs, capture):
             issues.append(f"{name} 缺少采集回执")
         if required and not stats["available"]:
             issues.append(f"{name} 没有可用原片")
-        if source and any(source.get(k) != stats["available"] for k in ("expected", "delivered", "decoded")):
+        delivered = stats["available"] + stats.get("navigation_only", 0)
+        if source and any(source.get(k) != delivered for k in ("expected", "delivered", "decoded")):
             issues.append(f"{name} 应收、交付、解码和可用索引数量不匹配")
         if source.get("missing") or source.get("drops") or source.get("error"):
             issues.append(f"{name} 采集回执记录了缺帧或异常")

@@ -35,6 +35,7 @@ class Inspection:
         self.fps = cfg["gimbal_fps"]
         self.rig = cfg.get("camera_rig")
         self.retention = cfg.get("rig_retention", "full")
+        self.direct = cfg.get("rig_video") == "nvenc"
         self.cameras = None
         self.capacity = self.fps
         self.credits = {}
@@ -43,6 +44,8 @@ class Inspection:
             from ..camera_rig import cameras
 
             self.cameras = cameras(self.rig, cfg.get("sensors", "all"))
+            if self.direct:
+                self.cameras = {name: dict(cam, direct_video=True) for name, cam in self.cameras.items()}
             # Keep one FIFO for lifecycle ordering, but reserve a second of slots
             # for each camera so a burst from one cannot starve the others.
             quotas = {name: math.ceil(c["fps"]) for name, c in self.cameras.items()
@@ -276,6 +279,8 @@ class Inspection:
         directory = str(self.root.relative_to(self.rec.path))
         if "primary_camera" in summary:
             summary["rig_retention"] = self.retention
+            if self.direct:
+                summary["rig_video"] = "nvenc"
             self.fps = summary["per_camera"][summary["primary_camera"]]["fps"]
             self.overload += sum(track.get("overload", 0) for track in summary["per_camera"].values())
             self.dropped = summary["dropped"]

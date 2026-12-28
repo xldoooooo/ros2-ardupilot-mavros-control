@@ -20,6 +20,7 @@ import numpy as np
 
 from .aisle_passes import samples, trajectory
 from .camera_rig import ExposureClock
+from .inspection_media.handoff import direct_video, video_packet
 from .inspection_plan import (
     SIDE_CAMERAS,
     _rig,
@@ -65,7 +66,7 @@ def _valid_pose(row):
     return np.max(abs(rot.T @ rot - np.eye(3))) < 1e-6 and np.linalg.det(rot) > 0
 
 
-def _exposures(scene, rig, rows, photos, times, refs, session, emit, line_stamps):
+def _exposures(scene, rig, rows, photos, times, refs, session, emit, line_stamps, direct=False):
     """Stream the verified side frames and retain only the few identities used for stills."""
     sight = Sightlines(scene, rig.cameras)
     clock = ExposureClock(rig.cameras)
@@ -112,7 +113,8 @@ def _exposures(scene, rig, rows, photos, times, refs, session, emit, line_stamps
                 or row["exposure_ns"] != clock.time_ns(name, seq)
                 or row.get("lost")
                 or row.get("missed")
-                or not row.get("sha256")
+                or video_packet(row, direct) is None
+                or (not direct and not row.get("sha256"))
             ):
                 problem = "曝光时钟、交付或摘要异常"
             elif i == len(times) or times[i] != row["t"]:
@@ -321,6 +323,7 @@ def evaluate_coverage(
     verify=None,
     revisions=None,
     line_evidence=None,
+    direct=False,
 ):
     """Score the supplied physical evidence. Only review_record also checks files and terminal status."""
     plan = scene["inspection_plan"]
@@ -330,7 +333,7 @@ def evaluate_coverage(
     if line_evidence is not None:
         stamps.update(dict.fromkeys(r[1] for r in line_evidence.images))
     cells, selected, stats = _exposures(
-        scene, rig, exposures, photos, data[:, 0].copy(), refs, session, emit, stamps
+        scene, rig, exposures, photos, data[:, 0].copy(), refs, session, emit, stamps, direct
     )
     checks, errors = _checkpoints(plan, rig, photos, selected, data, verify)
     adopted = _join_line(plan, line, stamps.copy(), revisions, errors) if refs is not None else line
@@ -551,6 +554,7 @@ def _round(root, manifest, metrics, summary, timeline, ledger):
             events,
             (r for r in line if start <= r["t"] <= end),
             rig=manifest["experiment"]["camera_rig"],
+            direct=direct_video(manifest["experiment"], summary),
             refs=refs[lo:hi],
             session=manifest.get("rig_pipeline", {}).get("session_id"),
             revisions=revisions,

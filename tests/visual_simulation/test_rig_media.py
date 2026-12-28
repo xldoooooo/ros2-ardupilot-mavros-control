@@ -147,7 +147,8 @@ def test_mixed_rate_originals_video_and_receipts(tmp_path, mode, monkeypatch):
     feed = SimpleNamespace(cfg=cfg, renderer=SimpleNamespace(annotations=lambda *_a, **_k: {}),
                            _publish=lambda _row, jpeg: delivered.append(jpeg) is None)
     rec = SimpleNamespace(path=tmp_path, append=lambda _stream, **row: nav.append(row))
-    source = SimpleNamespace(rec=rec, feed=feed, complete=complete, annotator=None, previews=None, volumes=None)
+    source = SimpleNamespace(rec=rec, feed=feed, complete=complete, annotator=None,
+                             previews=None, volumes=None, direct=False)
     media = object.__new__(Inspection)
     media.cameras, media.retention = active, mode
     media.handoff = Handoff(active, digest, lambda row: packets.append(row) is None)

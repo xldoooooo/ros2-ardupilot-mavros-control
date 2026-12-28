@@ -1,9 +1,11 @@
-"""One bounded recorder per rig instance. Encode the archived exposure exactly once."""
+"""Record each rig exposure once, or remux an H.264 access unit from the renderer."""
 
 import hashlib
+import io
 import json
 import os
 import queue
+import re
 import threading
 import time
 from contextlib import closing
@@ -14,11 +16,13 @@ import av
 import numpy as np
 
 from ..recording import AsyncFile, AsyncLines
-from .handoff import ARCHIVE_BUFFER_S, archive_capacity
+from .handoff import ARCHIVE_BUFFER_S, archive_capacity, video_receipt
 from .storage import _AIRCRAFT, RejectedTransfer, Storage, _decode_video
 
 # Milliseconds are exactly representable in both the MJPEG and H.264 containers.
 _TIMEBASE = Fraction(1, 1000)
+# Annex B permits both three- and four-byte start codes in one access unit.
+_START_CODE = re.compile(rb"\x00\x00\x00?\x01")
 # These diagnostics already live in exposures.jsonl. Preserve unrecognized fields in the video index.
 _EXPOSURE_DIAGNOSTICS = (
     "queued", "archive_depth", "archive_wait_s", "write_s", "render_wait_s", "render_s", "image_s", "jpeg_s",
@@ -95,6 +99,30 @@ def _quantiles(values):
     return dict(zip(("median", "p95", "p99", "max"), np.percentile(values, [50, 95, 99, 100]).tolist()))
 
 
+def _parameter_sets(payload, keyframe):
+    """Require one Annex B picture, with in-band SPS and PPS before each IDR."""
+    prefix, *units = _START_CODE.split(payload)
+    if prefix.strip(b"\x00") or not units or any(not n or n[0] & 0x80 for n in units):
+        raise ValueError("H.264 Annex B 格式错误")
+    types = [n[0] & 31 for n in units]
+    slices = [i for i, kind in enumerate(types) if kind in (1, 5)]
+    if not slices or any(len(units[i]) < 2 or bool(units[i][1] & 0x80) != (i == slices[0]) for i in slices):
+        raise ValueError("H.264 包须包含一帧完整图像")
+    if any((types[i] == 5) is not keyframe for i in slices):
+        raise ValueError("H.264 关键帧标记与 IDR 不符")
+    # The first slice starts at macroblock 0 (one bit). The next unsigned Exp-Golomb
+    # value is slice_type, at most seven bits. Only I and P support our PTS == DTS.
+    bits = units[slices[0]][1] & 0x7f
+    zeros = 7 - bits.bit_length()
+    if zeros > 3 or (bits >> (6 - 2 * zeros)) - 1 not in (0, 2, 5, 7):
+        raise ValueError("H.264 直通只接受 I/P 帧")
+    if not keyframe:
+        return None
+    if not {7, 8}.issubset(types[:slices[0]]):
+        raise ValueError("H.264 IDR 缺少 SPS/PPS")
+    return b"".join(b"\x00\x00\x00\x01" + n for n, kind in zip(units, types) if kind in (7, 8))
+
+
 class Track:
     """Keep frame timing, processing and loss local to this one camera."""
 
@@ -102,6 +130,9 @@ class Track:
         self.name = camera["camera_id"]
         self.camera, self.record, self.base = camera, record, root
         outputs = camera["outputs"]
+        self.direct = camera.get("direct_video") is True
+        if self.direct and (not outputs["record"] or outputs["codec"] != "h264"):
+            raise ValueError(f"{self.name} 显卡直通需要 H.264 录像")
         self.root = (root / "cameras" / outputs["path"]).resolve()
         if not self.root.is_relative_to(root / "cameras") or self.root == root / "cameras":
             raise ValueError(f"媒体目录越界 {self.root}")
@@ -131,17 +162,21 @@ class Track:
         self.worker.start()
 
     def _prepare(self, outputs):
-        """Select NVENC or a same-size CPU H.264 stream before takeoff."""
+        """The direct path only needs an MP4 sink. Its first IDR supplies the stream header."""
         if outputs["codec"] == "mjpeg":
             self.video = self.root / "processing.mkv"
             self.movie, self.stream = _movie(self.video, self.camera, "mjpeg")
         else:
             self.video = self.root / "processing.mp4"
-            self.decoder = av.CodecContext.create("mjpeg", "r")
             self.stats["bitrate_bps"] = outputs["bitrate_bps"]
             # Keep only compressed output here. Muxer seeks drain the prefix before patching MP4.
             capacity = max(1024 * 1024, outputs["bitrate_bps"] * ARCHIVE_BUFFER_S // 8)
             self.output = AsyncFile(self.video, capacity=capacity)
+            if self.direct:
+                self.movie = av.open(self.output, mode="w", format="mp4")
+                self.stats.update(encoder="h264_nvenc", direct_video=True, h264_bytes=0)
+                return
+            self.decoder = av.CodecContext.create("mjpeg", "r")
             try:
                 self.movie, self.stream = _movie(self.output, self.camera, "h264_nvenc")
             except (ValueError, RuntimeError, av.error.FFmpegError) as exc:
@@ -234,6 +269,45 @@ class Track:
                 frame = converter.reformat(frame, format="yuv420p")
         return row, payload, frame
 
+    def _mux_h264(self, row, pts):
+        """Keep compressed bytes intact. Only the final independent verifier decodes pictures."""
+        row = dict(row)
+        payload = row.pop("_h264", None)
+        if (not video_receipt(row) or not isinstance(payload, bytes)
+                or row["h264_bytes"] != len(payload) or hashlib.sha256(payload).hexdigest() != row["h264_sha256"]):
+            raise ValueError(f"{self.name} H.264 曝光载荷或摘要不符")
+        if "_jpeg" in row:
+            original(self.record, row)
+        elif row["jpeg_bytes"]:
+            raise ValueError(f"{self.name} 无原片的曝光仍声明 JPEG")
+        header = _parameter_sets(payload, row["keyframe"])
+        if self.stream is None:
+            if not header:
+                raise ValueError(f"{self.name} H.264 录像首帧必须是 IDR")
+            # Only parameter sets enter the template. Disable picture probing and supply
+            # the frozen geometry. opaque=True copies the descriptor without an encoder.
+            width, height = self.archive.size
+            options = {"framerate": str(self.camera["fps"]), "video_size": f"{width}x{height}",
+                       "pixel_format": "yuv420p", "fflags": "+noparse+nofillin", "skip_frame": "all", "threads": "1"}
+            with av.open(io.BytesIO(header), format="h264", options=options) as source:
+                template, = source.streams.video
+                if not template.codec_context.extradata:
+                    raise ValueError(f"{self.name} 无法读取 H.264 参数集")
+                self.stream = self.movie.add_stream_from_template(template, opaque=True)
+            self.stream.time_base = _TIMEBASE
+            self.header = header
+        elif header and header != self.header:
+            raise ValueError(f"{self.name} H.264 录像中途修改 SPS/PPS")
+        packet = av.Packet(payload)
+        packet.stream = self.stream
+        packet.pts = packet.dts = pts
+        packet.duration = max(1, round(1000 / self.camera["fps"]))
+        packet.time_base = _TIMEBASE
+        packet.is_keyframe = row["keyframe"]
+        self.movie.mux(packet)
+        self.stats["h264_bytes"] += len(payload)
+        return row
+
     def _append(self, row, index, job=None):
         """Reorder before this boundary. Preserve source gaps in the actual video."""
         seq, exposure = row["seq"], row["exposure_ns"]
@@ -245,13 +319,16 @@ class Track:
         pts = round((exposure - self.start_ns) / 1_000_000)
         if self.pts and pts <= self.pts[-1]:
             raise ValueError(f"{self.name} 曝光时间倒退或重复")
-        row, payload, frame = job.result() if job is not None else self._read(row, self.decoder)
-        if self.movie:
+        if self.direct:
+            row = self._mux_h264(row, pts)
+        else:
+            row, payload, frame = job.result() if job is not None else self._read(row, self.decoder)
+            row["jpeg_bytes"] = len(payload)
             if self.decoder:
                 frame.pts, frame.time_base = pts, _TIMEBASE
                 for encoded in self.stream.encode(frame):
                     self.movie.mux(encoded)
-            else:
+            elif self.movie:
                 packet = av.Packet(payload)
                 packet.stream = self.stream
                 packet.pts = packet.dts = pts
@@ -263,8 +340,8 @@ class Track:
         self.receipts.append(row["arrival_ns"])
         self.latency.append((row["arrival_ns"] - row["sample_ns"]) / 1e6)
         self.stats["written"] += 1
-        self.stats["jpeg_bytes"] += len(payload)
-        row.update(pts_ms=pts, video_submit_ns=time.time_ns(), jpeg_bytes=len(payload))
+        self.stats["jpeg_bytes"] += row["jpeg_bytes"]
+        row.update(pts_ms=pts, video_submit_ns=time.time_ns())
         for key in _EXPOSURE_DIAGNOSTICS:
             row.pop(key, None)
         index.write(json.dumps(row, separators=(",", ":"), allow_nan=False) + "\n")

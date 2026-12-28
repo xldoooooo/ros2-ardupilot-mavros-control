@@ -7,6 +7,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 from ..cameras.schema import select
+from ..inspection_media.handoff import jpeg_receipt, navigation_ranges
 from ..inspection_media.originals import check_record, load_archive, verify_volumes
 from ..inspection_media.volume_io import local_proof
 from ..inspection_media.rig_video import frame_path
@@ -165,7 +166,8 @@ def _media(root, folder, output, summary, specs, rig_hash, plan_hash, stamps, is
         if not spec["outputs"]["record"]:
             continue
         item = receipts.get(name) or {}
-        product = video_product(name, item, folder, output, stamps, rig_hash, spec)
+        product = video_product(name, item, folder, output, stamps, rig_hash, spec,
+                                direct=summary.get("rig_video") == "nvenc")
         product["required"] = spec["required"]
         products[name] = product
     events = []
@@ -196,6 +198,7 @@ def _media(root, folder, output, summary, specs, rig_hash, plan_hash, stamps, is
                 not spec
                 or not capture
                 or not capture.matches(image)
+                or (capture.packet and not jpeg_receipt(image))
                 or key != image.get("camera_id")
                 or image.get("rig_hash") != rig_hash
                 or image.get("path") != frame_path(spec, capture.seq)
@@ -220,6 +223,8 @@ def _media(root, folder, output, summary, specs, rig_hash, plan_hash, stamps, is
             path, error = check_original(scope, name, image.get("sha256"), spec["width"], spec["height"], True)
             if error:
                 errors.append(f"{key} {error}")
+            elif capture.packet and path.stat().st_size != capture.checkpoint_bytes:
+                errors.append(f"{key} 抓拍原片字节数不符")
             images[key] = {
                 "seq": image.get("seq"),
                 "session": image.get("session_id"),
@@ -558,7 +563,13 @@ def _record(root, source, output, number, profile, verify, originals):
     issues = []
     if retention == "checkpoints" and (legacy or cfg.get("inspection") is not True):
         issues.append("checkpoints 需要开启多路巡检录像")
-    for summary in manifest.get("inspections") or [manifest.get("inspection") or {}]:
+    summaries = manifest.get("inspections") or [manifest.get("inspection") or {}]
+    try:
+        ranges = navigation_ranges(cfg, summaries, specs)
+    except ValueError as exc:
+        issues.append(str(exc))
+        ranges = None
+    for summary in summaries:
         if (retention == "checkpoints") != (summary.get("rig_retention") == "checkpoints"):
             issues.append("巡检录像与曝光原片保留策略不符")
     if verify:
@@ -568,7 +579,7 @@ def _record(root, source, output, number, profile, verify, originals):
         {}
         if legacy
         else exposures(root, output, specs, rig["rig_hash"], identity.get("session_id"), verify, retention, issues,
-                       archived, origin=origin, originals=originals)
+                       archived, origin=origin, originals=originals, ranges=ranges)
     )
     del archived  # Drop the large path-to-digest index before scoring coverage.
     positions = {row.source(): None for rows in cameras.values() for row in rows}
@@ -660,6 +671,8 @@ def _record(root, source, output, number, profile, verify, originals):
         "camera": {key: camera_stats(rows) for key, rows in cameras.items()},
         "frames": _chunks(groups, positions, dest, number),
     }
+    if "rig_video" in cfg:
+        result["rig_video"] = cfg["rig_video"]
     result["capture_issues"] = [] if legacy else issues + capture_issues(result["camera"], specs, result["capture"])
     if inventory is not None:
         links["original-archive.json"] = _asset(root, "original-archive.json", output)

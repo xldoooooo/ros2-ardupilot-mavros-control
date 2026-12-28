@@ -186,9 +186,16 @@ def _missing_evidence(folder, summary, evidence, recheck, manifest=None):
         with timeline.open("rb") as stream, ExitStack() as stack:
             receipts = None
             if evidence.get("rig_retention"):
-                from .inspection_media.handoff import jpeg_receipt
+                from .inspection_media.handoff import jpeg_receipt, navigation_allowed, navigation_ranges, video_packet
                 from .replay import same_exposure
 
+                cfg = manifest.get("experiment", {})
+                direct = cfg.get("rig_video") == "nvenc"
+                if direct:
+                    from .camera_rig import cameras
+
+                    rounds = manifest.get("inspections") or [manifest.get("inspection") or {}]
+                    ranges = navigation_ranges(cfg, rounds, cameras(cfg["camera_rig"], cfg["sensors"]))
                 index = folder / "exposures.jsonl"
                 if bound and not {"accepted", "written", "written_bytes"} <= writer.keys():
                     return ["缺少曝光索引写入回执"]
@@ -220,14 +227,21 @@ def _missing_evidence(folder, summary, evidence, recheck, manifest=None):
                     return [f"记录文件无效 · {path}"]
                 location = volume_location(item) if name == "frames" else None
                 transient = name == "frames" and item.get("retention") == "checkpoints"
+                gray_only = name == "frames" and item.get("retention") == "navigation"
+                if gray_only and (receipts is None or not direct or not navigation_allowed(item, ranges)):
+                    return [f"下视灰度回执与录像窗口不符 · {path}"]
                 if ((transient and evidence.get("rig_retention") != "checkpoints")
                         or (location and evidence.get("rig_retention") != "full")):
                     return [f"下视留存策略与航次不符 · {path}"]
-                if receipts is not None and name == "frames" and (bound or transient or location):
+                if receipts is not None and name == "frames" and (bound or transient or gray_only or location):
                     row = next(receipts, None)
+                    packet = video_packet(item, direct and transient)
                     if (not row or item.get("retention", "full") != row.get("retention", "full")
                             or volume_location(row) != location
-                            or (transient and (not jpeg_receipt(item) or item["jpeg_bytes"] != row["jpeg_bytes"]))
+                            or (not gray_only and (packet is None or packet != video_packet(row, direct and transient)))
+                            or (gray_only and not navigation_allowed(row, ranges))
+                            or (transient and (not (packet or jpeg_receipt(item))
+                                               or item["jpeg_bytes"] != row["jpeg_bytes"]))
                             or not same_exposure(row, item)):
                         return [f"录像曝光与下视时间线不一致 · {path}"]
                 if location:
@@ -235,7 +249,7 @@ def _missing_evidence(folder, summary, evidence, recheck, manifest=None):
                         read_jpeg(folder, item)
                     else:
                         check_volume_frame(folder, item)
-                elif not transient:
+                elif not transient and not gray_only:
                     if not (folder / path).stat().st_size:
                         return [f"记录文件无效 · {path}"]
                     if recheck and item.get("sha256"):

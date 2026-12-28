@@ -18,7 +18,7 @@ from PySide6.QtWidgets import QApplication
 
 from tests.visual_simulation.test_workbench import until
 from visual_simulation.camera import load_camera
-from visual_simulation.camera_rig import ExposureClock, cameras, load_rig
+from visual_simulation.camera_rig import ExposureClock, cameras, editable_rig, load_rig
 from visual_simulation.experiment import load_experiment
 from visual_simulation.inspection_media.rig_video import frame_path
 from visual_simulation.recording import Recorder, Recording, write_json
@@ -28,8 +28,15 @@ from visual_simulation.workbench.settings import Settings
 from visual_simulation.workbench.window import WorkbenchWindow
 
 
-def _record(path, *, live=False, packed=False):
-    cfg = load_experiment("inspection04", rig_retention="full")
+def _record(path, *, live=False, packed=False, direct=False):
+    if direct:
+        spec = editable_rig("04")
+        for camera in spec["instances"]:
+            camera["output_size"] = [160, 96]
+        cfg = load_experiment("inspection04", camera_rig=spec)
+        cfg["rig_video"] = "nvenc"
+    else:
+        cfg = load_experiment("inspection04", rig_retention="full")
     rig = cfg["camera_rig"]
     scene, lens = load_scene("standard"), load_camera("refresh")
     writer = Recorder(path, scene, lens, lens, cfg, 42, "sample")
@@ -485,13 +492,107 @@ def test_event_only_recording_uses_exact_per_camera_pts(tmp_path, monkeypatch, m
         app.processEvents()
 
 
-def test_owned_checkpoint_preview_tracks_real_exposures_without_writing_jpegs(tmp_path, monkeypatch):
+def _direct_record(path):
+    """Use CPU-encoded H.264 for a two-frame recording followed by one navigation sample."""
+    from fractions import Fraction
+
+    import av
+
+    event = _record(path, direct=True)
+    media = path / "media"
+    summary = json.loads((media / "summary.json").read_text())
+    summary.update(rig_video="nvenc", rig_retention="checkpoints", per_camera={})
+    rows = list(map(json.loads, (path / "exposures.jsonl").read_text().splitlines()))
+    for name, photo in event["images"].items():
+        frames = [row for row in rows if row["camera_id"] == name and row["seq"] < 2]
+        movie, index = media / f"{name}.mp4", media / f"{name}.jsonl"
+        with av.open(str(movie), "w") as container:
+            track = container.add_stream("libx264", rate=30)
+            track.width, track.height, track.pix_fmt = photo["width"], photo["height"], "yuv420p"
+            track.options = {"tune": "zerolatency", "preset": "ultrafast", "threads": "1"}
+            for row in frames:
+                target = path / row["path"]
+                frame = av.VideoFrame.from_ndarray(cv2.imread(str(target)), format="bgr24")
+                frame.pts, frame.time_base = row["seq"], Fraction(1, 30)
+                packet, = track.encode(frame)
+                row.update(encoding="h264", retention="checkpoints", h264_bytes=packet.size,
+                           h264_sha256=hashlib.sha256(bytes(packet)).hexdigest(), keyframe=packet.is_keyframe,
+                           jpeg_bytes=target.stat().st_size)
+                container.mux(packet)
+                if row["seq"] == 0:
+                    row.update(jpeg_bytes=0, sha256=None)
+                    target.unlink()
+                else:
+                    photo.update(row)
+        index.write_text("".join(json.dumps(dict(r, pts_ms=round(r["exposure_ns"] / 1e6))) + "\n" for r in frames))
+        summary["per_camera"][name] = dict(
+            video_path=movie.name, frames_path=index.name, first_seq=0, last_seq=1, expected=len(frames),
+            video_sha256=hashlib.sha256(movie.read_bytes()).hexdigest())
+    write_json(media / "summary.json", summary)
+    (media / "events.jsonl").write_text(json.dumps(event) + "\n")
+    down = [row for row in rows if row["camera_id"] == "down"]
+    gray = cv2.imread(str(path / down[2]["path"]), cv2.IMREAD_GRAYSCALE)
+    down[2].update(encoding="mono8", retention="navigation", gray_bytes=gray.size,
+                   gray_sha256=hashlib.sha256(gray).hexdigest(), jpeg_bytes=0, sha256=None)
+    (path / "exposures.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    timeline = path / "timeline.jsonl"
+    samples = list(map(json.loads, timeline.read_text().splitlines()))
+    for sample in samples:
+        if sample["stream"] == "frames":
+            sample.update(down[sample["seq"]], frame=sample["frame"])
+    timeline.write_text("".join(json.dumps(r) + "\n" for r in samples))
+    return down
+
+
+def test_direct_video_requires_real_jpeg_for_stills_and_clears_gray_only_frames(tmp_path, monkeypatch):
+    monkeypatch.delenv("VISUAL_SIM_UE", raising=False)
+    monkeypatch.delenv("VISUAL_SIM_UE_PORT", raising=False)
+    app = QApplication.instance() or QApplication([])
+    path = tmp_path / "direct"
+    first, photo, gray = _direct_record(path)
+    window = WorkbenchWindow(record=path)
+    try:
+        panel = window.rig_panel
+        views = [window.image, *(view for _, _, view in panel.views)]
+        until(lambda: all(v.picture and v.caption.text().startswith("录像 · #0") for v in views))
+        with pytest.raises(ValueError, match="身份"):
+            panel.index.movies["down"][0].read(dict(first, h264_bytes=first["h264_bytes"] + 1))
+        with pytest.raises(ValueError, match="抓拍"):
+            panel.index.validate_photo(first, first)
+        with pytest.raises(ValueError, match="抓拍"):
+            panel.index.validate_photo(dict(photo, jpeg_bytes=1), photo)
+        with pytest.raises(ValueError, match="曝光"):
+            panel.index.validate("down", dict(gray, path=first["path"], seq=0, exposure_ns=first["exposure_ns"]))
+        panel.photos.setCurrentIndex(1)
+        panel.photos.activated.emit(1)
+        until(lambda: all(v.picture and "#1 " in v.caption.text() and "录像" not in v.caption.text() for v in views))
+        window.transport.seek(gray["t"])
+        # A stray JPEG at the logical path cannot supply missing navigation pixels.
+        assert window.frame_details["capture"]["seq"] == 2 and window.image.info.isEnabled()
+        assert not window.image.picture and "灰度摘要" in window.image.note
+        window.transport.seek(first["t"])
+        until(lambda: all(v.picture and v.caption.text().startswith("录像 · #0") for v in views))
+        panel.source.setCurrentIndex(0)
+        panel.source.activated.emit(0)
+        assert all(not v.picture and "未留原片" in v.note for v in views)
+        with (path / photo["path"]).open("ab") as stream:
+            stream.write(b"x")
+        panel.photos.setCurrentIndex(1)
+        panel.photos.activated.emit(1)
+        until(lambda: not window.image.picture and "JPEG 长度" in window.image.note)
+    finally:
+        window.close()
+        app.processEvents()
+
+
+@pytest.mark.parametrize("direct", [False, True])
+def test_owned_checkpoint_preview_tracks_real_exposures_without_writing_jpegs(tmp_path, monkeypatch, direct):
     from visual_simulation.sitl.rig_outputs import PreviewReaders
 
     monkeypatch.delenv("VISUAL_SIM_UE", raising=False)
     monkeypatch.delenv("VISUAL_SIM_UE_PORT", raising=False)
     path = tmp_path / "compact-live"
-    frames = _record(path, live=True)["images"]
+    frames = _record(path, live=True, direct=direct)["images"]
     images = {name: (path / row["path"]).read_bytes() for name, row in frames.items()}
     for row in frames.values():
         (path / row["path"]).unlink()
@@ -500,6 +601,8 @@ def test_owned_checkpoint_preview_tracks_real_exposures_without_writing_jpegs(tm
         for row in rows:
             if row.get("seq") == 1 and row.get("camera_id") in frames:
                 row.update(retention="checkpoints", jpeg_bytes=len(images[row["camera_id"]]))
+                if direct:
+                    row.update(encoding="h264", h264_bytes=37, h264_sha256="a" * 64, keyframe=True)
         (path / source).write_text("".join(json.dumps(row) + "\n" for row in rows))
     app = QApplication.instance() or QApplication([])
     window = WorkbenchWindow()

@@ -929,3 +929,64 @@ def test_private_odin_socket_buffers_a_discovery_stall_but_keeps_hard_cap(burst)
         peer.send(RECEIPT.pack(MAX_PENDING, 1, 2) + b"x")
         with pytest.raises(RuntimeError, match="回执不完整"):
             list(publisher.receipts())
+
+
+def test_direct_rig_keeps_one_common_photo_and_only_gray_outside_the_movie(monkeypatch, tmp_path):
+    from visual_simulation.inspection_media.handoff import navigation_receipt, video_receipt
+
+    class Texture(_Egl):
+        def capture(self, pose, t, drive, poses, *, video, **kwargs):
+            result = {}
+            for name, (read, first, mono, *gate) in video.items():
+                payload = {"_gray": np.full((96, 160), 24, "u1") if mono else None}
+                if not gate or gate[0]:
+                    payload.update(_h264=b"packet", keyframe=first)
+                result[name] = (np.full((96, 160, 3), 52, "u1") if read else None, payload)
+            return result
+
+    def share(row, data, *, gray):
+        assert (gray == 24).all()
+        delivered.append(row["seq"])
+        return True
+
+    def offer(row, jpeg):
+        assert row.pop("_h264") == b"packet" and video_receipt(row)
+        assert bool(jpeg) == (row["exposure_ns"] == 33333333)
+        posted.append((row["camera_id"], row["seq"], row["keyframe"]))
+
+    rig = _rig()
+    rig["instances"][0]["fps"] = 60
+    cfg = _config(rig, shared_camera=True, rig_video="nvenc", rig_retention="checkpoints")
+    delivered, posted = [], []
+    with _feed(monkeypatch, tmp_path, cfg, Texture()) as (feed, media, _):
+        feed.shared = SimpleNamespace(readers=1, offer=share)
+        feed.rig.channels["down"].topics = None
+        media.offer, media.round = offer, 1
+        media.capture_ns = feed.rec.started_ns - 2_000_000_000 + 1
+        media.active = False
+        _sample(feed, 0)
+        media.active = True
+        for i in (1, 2, 3, 4):
+            _sample(feed, i)
+        feed.rig.drain_media()
+        assert not feed.error and not media.dropped
+        assert len(posted) == len(media.expected) == 8
+        assert sorted((name, seq) for name, seq, first in posted if first) == [
+            ("down", 1), ("gimbal_left", 1), ("gimbal_right", 1)]
+    assert delivered == list(range(5))
+    rows = [json.loads(line) for line in (tmp_path / "exposures.jsonl").read_text().splitlines()]
+    assert sum(bool(row["jpeg_bytes"]) for row in rows) == 3
+    assert sum(navigation_receipt(row) for row in rows) == 1
+    assert sum(video_receipt(row) for row in rows) == 8
+    assert not list(tmp_path.rglob("*.jpeg"))
+
+
+def test_direct_video_never_silently_bypasses_full_or_lens_effects():
+    assert load_experiment("inspection04-nvenc")["rig_video"] == "nvenc"
+    for fields in ({"backend": "ue"}, {"rig_retention": "full"}, {"rig_retention": "events"}):
+        with pytest.raises(ValueError, match="显卡直通"):
+            load_experiment("inspection04-nvenc", **fields)
+    rig = _rig()
+    rig["instances"][1]["effects"] = {"noise_std": 1}
+    with pytest.raises(ValueError, match="镜头处理"):
+        _config(rig, shared_camera=True, rig_video="nvenc", rig_retention="checkpoints")

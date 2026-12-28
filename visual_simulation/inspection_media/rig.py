@@ -84,6 +84,13 @@ class RigStorage:
         if (not request or capture_time(row) < request["arrival_ns"]
                 or name not in self.paired | self.snapshot):
             return None
+        if row.get("encoding") == "h264":
+            # Video-only exposures cannot satisfy a still request. Keep the original
+            # JPEG and both digests, but never retain or serialize the movie payload.
+            if not row.get("_jpeg"):
+                return None
+            row = dict(row)
+            row.pop("_h264", None)
         group = self.pending.setdefault(exposure, {})
         group[name] = row
         if len(self.pending) > self.group_limit:
