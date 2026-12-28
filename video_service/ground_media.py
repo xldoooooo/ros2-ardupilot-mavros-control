@@ -69,7 +69,11 @@ class GroundMedia:
         self.store = MediaStore(self.root, settings.get('max_bytes', 100 * 1024**3), Path(settings['intrinsics']))
         self.lock = threading.RLock()
         self.sessions = {}
-        self.error = ''
+        # Each worker clears only its own warning after a complete successful poll.
+        self._stream_error = ''
+        self._ingest_error = ''
+        self._photo_error = ''
+        self._remote_ftp_queue_error = ''
         self.stop = threading.Event()
         self.workers = ThreadPoolExecutor(max_workers=3, thread_name_prefix='media-finalize')
         self.mtx = None
@@ -413,8 +417,10 @@ class GroundMedia:
                         except (OSError, ValueError):
                             pass
             except Exception as exc:
-                self.error = str(exc)
+                self._stream_error = str(exc)
                 logging.warning('Media stream monitor: %s', exc)
+            else:
+                self._stream_error = ''
 
     def _finish_fragment(self, session, error=''):
         """Finalize one interrupted fragment; never splice it into an apparently complete file."""
@@ -488,9 +494,10 @@ class GroundMedia:
         while not self.stop.wait(1):
             try:
                 results = self.store.ingest_pending()
+                ingest_error = ''
                 for result in results:
                     if result['state'] == 'error':
-                        self.error = result['error']
+                        ingest_error = result['error']
                 for event in self.store.events():
                     if event['id'] in self._seen_events:
                         continue
@@ -502,8 +509,10 @@ class GroundMedia:
                 self._finalize_uploaded_videos()
                 self.store.cleanup()
             except Exception as exc:
-                self.error = str(exc)
+                self._ingest_error = str(exc)
                 logging.exception('Media ingestion failed')
+            else:
+                self._ingest_error = ingest_error
 
     def _finalize_uploaded_videos(self):
         """Deliver local recordings first; request originals only when none are playable."""
@@ -617,7 +626,9 @@ class GroundMedia:
             try:
                 self.store.process_pending()
             except Exception as exc:
-                self.error = str(exc)
+                self._photo_error = str(exc)
+            else:
+                self._photo_error = ''
 
     def _remote_path(self, record):
         """Return a confirmed remote path only while it matches this finalized local file."""
@@ -676,8 +687,10 @@ class GroundMedia:
             try:
                 self._publish_remote()
             except Exception as exc:
-                self._remote_ftp_error = f'公网 FTP 队列错误：{exc}'
+                self._remote_ftp_queue_error = f'公网 FTP 队列错误：{exc}'
                 logging.warning('Remote FTP queue: %s', exc)
+            else:
+                self._remote_ftp_queue_error = ''
 
     def inventory(self):
         """Expose only processed download URLs while retaining private-file state in the catalog."""
@@ -734,8 +747,10 @@ class GroundMedia:
         return dict(records=records, storage=storage, streams=streams, deliveries=deliveries,
                     public_streams=public_streams,
                     delivery_timeout_seconds=self.delivery_timeout_seconds,
-                    error='；'.join(filter(None, [self.error, storage.get('error', ''),
-                                                 self._remote_ftp_error, public_error])))
+                    error='；'.join(filter(None, [self._stream_error, self._ingest_error,
+                                                 self._photo_error, storage.get('error', ''),
+                                                 self._remote_ftp_queue_error, self._remote_ftp_error,
+                                                 public_error])))
 
     def rebuild(self, record_id):
         """Reprocess a complete original with the session's frozen calibration and settings."""

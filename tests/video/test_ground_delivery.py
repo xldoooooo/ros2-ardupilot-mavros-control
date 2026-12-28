@@ -6,6 +6,7 @@ import subprocess
 import sys
 import threading
 import time
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -66,6 +67,34 @@ def close(media):
     """Wait for workers and close the isolated SQLite catalog."""
     media.close()
     media.store.close()
+
+
+def test_inventory_clears_recovered_worker_warnings_independently(tmp_path):
+    """A healthy monitor must clear its timeout without masking a pending upload error."""
+    media = ground(tmp_path)
+
+    def poll_once(worker):
+        with patch.object(media.stop, 'wait', side_effect=[False, True]):
+            worker()
+        return media.inventory()['error']
+
+    media._paths = Mock(side_effect=[TimeoutError('timed out'), {}, {}])
+    media.store.ingest_pending = Mock(side_effect=[[{'state': 'error', 'error': 'missing file'}], []])
+    media.store.process_pending = Mock(side_effect=[OSError('photo failed'), []])
+    media._publish_remote = Mock(side_effect=[OSError('FTP failed'), None])
+    try:
+        assert poll_once(media._stream_loop) == 'timed out'
+        assert poll_once(media._stream_loop) == ''
+        assert poll_once(media._ingest_loop) == 'missing file'
+        assert poll_once(media._stream_loop) == 'missing file'
+        assert poll_once(media._ingest_loop) == ''
+        assert poll_once(media._photo_loop) == 'photo failed'
+        warnings = poll_once(media._remote_ftp_loop)
+        assert 'photo failed' in warnings and 'FTP failed' in warnings
+        assert poll_once(media._remote_ftp_loop) == 'photo failed'
+        assert poll_once(media._photo_loop) == ''
+    finally:
+        close(media)
 
 
 @pytest.mark.integration
