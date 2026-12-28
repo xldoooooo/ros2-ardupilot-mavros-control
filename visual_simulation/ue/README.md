@@ -200,7 +200,7 @@ ffmpeg -framerate 60 -start_number 0 -i "$out/movie-$id/main_%06d.png" \
 
 ### 按装配方案成像
 
-本机科研相机的异频装配、光照选项、工作线程与写盘实测见 [Linux UE 三路科研成像](throughput.md)。双厂长航次仍按[平台正式对照](../platform-results.md#双厂正式对照)区分 30 Hz 和 60/30/30 Hz。
+本机科研相机的异频装配、光照选项、工作线程与写盘实测见 [Linux UE 三路科研成像](throughput.md)。[纹理直通录像](nvenc/README.md)需重编 Linux UE 插件，旧运行包只支持 JPEG。双厂长航次仍按[平台正式对照](../platform-results.md#双厂正式对照)区分 30 Hz 和 60/30/30 Hz。
 
 任务 9 的多路入口读取带 `resolved` 和 `rig_hash` 的冻结装配、同版本原生几何及逐时刻曝光表。原双路入口保持独立。`all` 选择已启用的相机，也可传逗号分隔的 ID 列表，记录中的到期镜头须与其匹配。多路科研原图不能使用 `-Detail` 或 `-Sample`。
 

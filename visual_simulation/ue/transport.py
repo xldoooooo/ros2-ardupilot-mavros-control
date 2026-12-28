@@ -1,4 +1,4 @@
-"""Protocol 2 on a private TCP connection. A single receiver demultiplexes JPEGs.
+"""Protocol 2 on a private TCP connection. A single receiver demultiplexes camera replies.
 
 The producer owns send order. Encoders may complete in any order. The table of
 outstanding exposures is the only source of authority for accepting images.
@@ -16,11 +16,14 @@ import warnings
 from collections import Counter
 from concurrent.futures import Future
 
+import numpy as np
+
 from .bridge import MAX_HEADER, _packet
 
-# Match native bounds. Do not allocate an attacker-controlled length or decode an
-# untrusted resolution before inspecting the JPEG's own Start Of Frame marker.
+# One native message, including all sections of a direct reply, must fit this bound.
 MAX_JPEG = 16 * 1024 * 1024
+# An opted-in session can still issue individual JPEG-only preview requests.
+_GPU_VIDEO = "nvenc-v1"
 # Bound sends independently of the potentially idle receive thread.
 SEND_TIMEOUT_S = 30
 # Check for local cancellation even when the peer has sent only part of a JPEG.
@@ -88,11 +91,57 @@ def jpeg_dimensions(data):
     raise ValueError("UE JPEG 缺少有效尺寸")
 
 
-def check_ready(header, payload, site, layout_hash, rig_hash, cameras):
+def _check_video_request(camera, request):
+    """Validate the contract for one exposure before reserving a wire slot."""
+    if (not isinstance(request, dict) or request.keys() != {"record", "first", "gray", "jpeg"}
+            or any(type(value) is not bool for value in request.values())):
+        raise ValueError("UE gpu_video 需要 record、first、gray、jpeg 四个布尔值")
+    if (request["gray"] != (camera.get("role") == "navigation")
+            or not request["record"] and (request["first"] or not request["gray"] or request["jpeg"])):
+        raise ValueError("UE gpu_video 与相机角色或录像状态不符")
+
+
+def parse_nvenc(header, data, camera, gpu_video):
+    """Split one requested Annex B / mono8 / JPEG reply without converting any pixels."""
+    _check_video_request(camera, gpu_video)
+    size = width, height = camera["width"], camera["height"]
+    if (header.get("encoding") != _GPU_VIDEO or header.get("status") != "ok"
+            or (header.get("width"), header.get("height")) != size):
+        raise ValueError("UE 直通回包编码、状态或尺寸不符")
+    lengths = [header.get(k) for k in ("h264_bytes", "gray_bytes", "jpeg_bytes", "payload_bytes")]
+    if any(type(n) is not int or n < 0 for n in lengths):
+        raise ValueError("UE 直通分段长度必须为非负整数")
+    video, gray, jpeg, total = lengths
+    keyframe = header.get("keyframe")
+    if (total != video + gray + jpeg or total != len(data) or total > MAX_JPEG
+            or bool(video) != gpu_video["record"] or bool(jpeg) != gpu_video["jpeg"]
+            or gray != (width * height if gpu_video["gray"] else 0)):
+        raise ValueError("UE 直通分段长度与曝光请求不符")
+    if type(keyframe) is not bool or (gpu_video["first"] and not keyframe) or (keyframe and not video):
+        raise ValueError("UE 直通关键帧标记与录像请求不符")
+    diagnostics = {"_gray": None}
+    if video:
+        from ..inspection_media.rig_video import _parameter_sets
+
+        packet = data[:video]
+        _parameter_sets(packet, keyframe)
+        diagnostics.update(_h264=packet, keyframe=keyframe)
+    if gray:
+        # The immutable receive buffer owns this packed mono8 view until the last reader releases it.
+        diagnostics["_gray"] = np.frombuffer(data, np.uint8, count=gray, offset=video).reshape(height, width)
+    image = data[video + gray:]
+    if jpeg and jpeg_dimensions(image) != size:
+        raise ValueError("UE 直通 JPEG 实际尺寸不符")
+    return image, diagnostics
+
+
+def check_ready(header, payload, site, layout_hash, rig_hash, cameras, *, direct=False):
     """Do not expose an old scene, stale assembly or missing output to consumers."""
     if (payload or header.get("status") != "ready" or header.get("scene") != site
             or header.get("layout_hash") != layout_hash or header.get("rig_hash") != rig_hash):
         raise ValueError("UE 场景、布局或装配摘要不匹配，请核对原生层和 camera_rig.json")
+    if direct and header.get("gpu_video") != _GPU_VIDEO:
+        raise ValueError(f"UE 未声明 gpu_video={_GPU_VIDEO}，需重编 UE 后才能启用显卡直通")
     entries = header.get("cameras")
     if not isinstance(entries, list) or len(entries) != len(cameras):
         raise ValueError("UE 实例数量与采集清单不符")
@@ -113,7 +162,7 @@ def check_delivery(stats):
 class Multiplexer:
     """Own a session's pending futures, with independent bounds for each lens."""
 
-    def __init__(self, connection, site, layout_hash, rig_hash, cameras, session_id, *, capacity=16):
+    def __init__(self, connection, site, layout_hash, rig_hash, cameras, session_id, *, capacity=16, direct=False):
         self.connection = connection
         self.site, self.layout_hash = site, layout_hash
         self.rig_hash, self.cameras, self.session_id = rig_hash, cameras, session_id
@@ -128,7 +177,8 @@ class Multiplexer:
         self.failure = None
         self.closed = False
         self.stream = io.BufferedReader(_ReplyInput(connection))
-        check_ready(*read_message(self.stream), site, layout_hash, rig_hash, cameras)
+        check_ready(*read_message(self.stream), site, layout_hash, rig_hash, cameras, direct=direct)
+        self.direct = direct
         # Pausing a workbench or waiting for a consumer is not a camera timeout.
         # The consumer bounds each requested exposure separately.
         connection.settimeout(None)
@@ -163,6 +213,12 @@ class Multiplexer:
                 if (name not in self.cameras or name in group or type(seq) is not int
                         or seq <= self.sent.get(name, -1)):
                     raise ValueError(f"未知或重复曝光 {name}/{seq}")
+                if "gpu_video" in event:
+                    if not self.direct:
+                        raise ValueError(f"UE {name}/{seq} 未协商显卡直通")
+                    _check_video_request(self.cameras[name], event["gpu_video"])
+                    # Keep exactly the flags sent for this sequence, even if the caller reuses the request.
+                    event = dict(event, gpu_video=dict(event["gpu_video"]))
                 future = group[name] = Future()
                 if self.depth[name] >= self.capacity:
                     future.set_exception(BufferError(f"UE {name} 在途队列已满"))
@@ -180,7 +236,7 @@ class Multiplexer:
                 self.depth[name] += 1
                 self.peak[name] = max(self.peak[name], self.depth[name])
                 self.pending[name, seq] = (group[name], row["frame"], event["exposure_ns"], started,
-                                           diagnostics or {})
+                                           diagnostics or {}, event.get("gpu_video"))
         try:
             self.connection.sendall(packet)
         except OSError as exc:
@@ -207,19 +263,25 @@ class Multiplexer:
                     if pending is None:
                         self._reject("duplicate" if 0 <= seq <= self.sent.get(name, -1) else "wrong_route", name)
                         continue
-                future, frame, exposure_ns, started, diagnostics = pending
+                future, frame, exposure_ns, started, diagnostics, gpu_video = pending
                 error = None
                 try:
                     lens = self.cameras[name]
                     size = (lens["width"], lens["height"])
                     if (header.get("rig_hash") != self.rig_hash or header.get("frame") != frame
-                            or header.get("exposure_ns") != exposure_ns or header.get("encoding") != "jpeg"
+                            or header.get("exposure_ns") != exposure_ns
                             or (header.get("width"), header.get("height")) != size):
                         raise ValueError(f"UE {name}/{seq} 回包错路、错时或尺寸不符")
+                    # Native failures use the original JPEG error envelope in both modes.
                     if header.get("status") != "ok":
                         raise ValueError(f"UE {name}/{seq} 成像失败 {header.get('error')}")
-                    if jpeg_dimensions(data) != size:
-                        raise ValueError(f"UE {name}/{seq} JPEG 实际尺寸不符")
+                    result = dict(diagnostics, ue_sent_ns=started, ue_received_ns=received,
+                                  ue_roundtrip_ms=(received - started) * 1e-6)
+                    if gpu_video is not None:
+                        data, extra = parse_nvenc(header, data, lens, gpu_video)
+                        result.update(extra)
+                    elif header.get("encoding") != "jpeg" or jpeg_dimensions(data) != size:
+                        raise ValueError(f"UE {name}/{seq} JPEG 编码或实际尺寸不符")
                 except ValueError as exc:
                     error = exc
                 with self.lock:
@@ -236,8 +298,7 @@ class Multiplexer:
                 if error:
                     future.set_exception(error)
                     continue
-                future.set_result((data, dict(diagnostics, ue_sent_ns=started, ue_received_ns=received,
-                                              ue_roundtrip_ms=(received - started) * 1e-6)))
+                future.set_result((data, result))
         except (OSError, TypeError, ValueError, KeyError, struct.error) as exc:
             self._fail(exc)
 

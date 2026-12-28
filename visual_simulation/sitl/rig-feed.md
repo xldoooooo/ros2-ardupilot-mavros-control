@@ -27,7 +27,7 @@ UE 需先准备匹配的协议 2 可执行文件和原生数据，设置 `VISUAL
 - 未声明 `rig_retention` 的旧记录保持 `full`。新建标准 04 自动巡检预设默认 `checkpoints`，正式验收、专项压力和数据集显式选 `full`。视觉研究与定位复现可选 `events`，持续保存全部下视和三路录像，其他录像镜头仅在抓拍事件保留原始 JPEG。其余帧仍做解码、尺寸及摘要校验，在 `exposures.jsonl` 标为 `retention=events`，由[媒体索引](../inspection_media/README.md)按序号和 PTS 读视频。该模式不能作为逐帧原件交付。
 - 默认编码路径的 `rig_retention: checkpoints` 在多路巡检时将上述内存传递扩至正在录像的下视。导航投递、时钟、图像尺寸和采集频率均保持不变。时间线与曝光索引保留原路径、SHA-256、`jpeg_bytes` 和 `retention`，省略未发生的 `saved_ns`、`write_s`。抓拍时由媒体端落盘并记录实际保存时刻。录像窗口外仍保留下视原片。
 
-- [显卡直通](../egl/README.md#三路纹理直通录像)在实验顶层设置 `rig_video: nvenc`。录像窗内每个 H.264 包都绑定 `h264_sha256`、`h264_bytes`、`keyframe`。按曝光时钟写入 MP4 和逐路索引。只有同刻抓拍和实际 JPEG 读者触发彩色读回，抓拍前不复用旧画面。若 `jpeg_bytes=0` 且 `sha256=null`，`path` 只用于镜头和序号关联，不代表原片存在。
+- [EGL](../egl/README.md#三路纹理直通录像) 和 [Linux UE](../ue/nvenc/README.md) 直通在实验顶层设置 `rig_video: nvenc`。录像窗内每个 H.264 包都绑定 `h264_sha256`、`h264_bytes`、`keyframe`。按曝光时钟写入 MP4 和逐路索引。只有同刻抓拍和实际 JPEG 读者触发彩色读回，抓拍前不复用旧画面。若 `jpeg_bytes=0` 且 `sha256=null`，`path` 只用于镜头和序号关联，不代表原片存在。
 - 窗外只需导航时输出 `mono8`，保留源时刻、光心、`gray_sha256`、`gray_bytes` 和 `retention=navigation`。这些帧不占录像时隙、无像素回放。灰度来自原始纹理，省去普通路径中的 JPEG 量化。巡线与定位继续从同一个共享读者接口取图。
 
 ## 磁盘抖动与收尾

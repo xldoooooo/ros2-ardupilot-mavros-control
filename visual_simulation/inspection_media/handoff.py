@@ -58,10 +58,10 @@ def direct_video(cfg, summary):
     direct = cfg.get("rig_video") == "nvenc"
     if direct != (summary.get("rig_video") == "nvenc"):
         raise ValueError("直通录像配置与录像清单不符")
-    if direct and (cfg.get("video", {}).get("backend") != "egl" or cfg.get("inspection") is not True
+    if direct and (cfg.get("video", {}).get("backend") not in ("egl", "ue") or cfg.get("inspection") is not True
                    or cfg.get("shared_camera") is not True or cfg.get("rig_retention") != "checkpoints"
                    or summary.get("rig_retention") != "checkpoints"):
-        raise ValueError("直通录像需要 EGL、共享下视和 checkpoints 巡检录像")
+        raise ValueError("直通录像需要 EGL 或 UE、共享下视和 checkpoints 巡检录像")
     return direct
 
 

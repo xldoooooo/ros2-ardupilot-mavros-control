@@ -28,7 +28,7 @@
 
 - **仅核心**。本机为 Ubuntu 24.04、Python 3.12。使用系统 NumPy、PyYAML 和带 ArUco 的 OpenCV 4.6，可安装 `python3-venv python3-numpy python3-yaml python3-opencv`。仓库没有环境时用 `python3 -m venv --system-site-packages .venv`。核心不会导入 ROS、Qt、PyAV 或 MAVLink。
 - **界面、实拍视频与闭环**。沿用项目 [requirements-gui.txt](../requirements-gui.txt)，执行 `.venv/bin/python -m pip install -r requirements-gui.txt`。避免替换系统 OpenCV，以便与生产扩展共用 ABI。对照图另用 `python3-matplotlib fonts-noto-cjk`，缺少时仍导出 JSON 和 CSV。
-- [Linux NVIDIA 三路显卡直通](egl/README.md#三路纹理直通录像)可在日常 EGL 巡检中直接录制 H.264，保留共享下视、同刻抓拍和逐帧索引。
+- [EGL 显卡直通](egl/README.md#三路纹理直通录像)与 [UE Vulkan 直通](ue/nvenc/README.md)共用 NVENC，保留共享下视、同刻抓拍和逐帧索引。UE 需重编 Linux 运行包，旧包只支持 JPEG。
 - **可选依赖**。主机采样需 `python3-psutil`。无显示工厂双相机需 `g++ python3-dev libegl-dev libgl-dev pybind11-dev` 及支持 EGL 设备的驱动，执行 `bash visual_simulation/egl/build.sh`，同时构建 CPU 植株求解器。三维录像导出使用 `ffmpeg` 和 libx264，可选择 NVENC。只有离线建模和 Cycles 参考图需要 Blender。详见[成像路径](rendering.md)。
 - **闭环构建**。按[开发机依赖](../docs/ground-station-deployment.md)准备 ROS 2 Jazzy、MAVROS、GeographicLib、colcon 及[校准服务的原生依赖](../correction_service/README.md)。安装 `util-linux iproute2`，确认当前主机允许创建用户、网络、挂载、IPC、PID 命名空间。ArduPilot 源码默认为同级 `../ardupilot`，可设 `ARDUPILOT_ROOT`。在该源码目录运行 `./waf configure --board sitl` 和 `./waf copter`。无需地面站、媒体服务或设备连接。
 - **三维观察**。可选 ROS Jazzy RViz2、`tf2_ros` 和 `visualization_msgs`，只读取记录，在独立图中发布 `visual_world` 下的两套机体 TF 和 Marker。缺少显示会话或 RViz2 时可继续用二维视图。原轻量入口的隔离复验另需 `xvfb xauth`。

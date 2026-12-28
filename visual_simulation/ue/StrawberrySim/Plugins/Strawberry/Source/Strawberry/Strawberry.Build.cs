@@ -9,6 +9,11 @@ public class Strawberry : ModuleRules
         PublicDependencyModuleNames.AddRange(new[] { "Core", "CoreUObject", "Engine" });
         if (Target.Platform == UnrealTargetPlatform.Win64)
             PublicSystemLibraries.Add("dxgi.lib");
+        if (Target.Platform == UnrealTargetPlatform.Linux)
+        {
+            PrivateDependencyModuleNames.Add("VulkanRHI");
+            AddEngineThirdPartyPrivateStaticDependencies(Target, "Vulkan");
+        }
         PrivateDependencyModuleNames.AddRange(new[] {
             "ProceduralMeshComponent", "Json", "ImageWrapper", "ImageCore", "Sockets",
             "Networking", "RenderCore", "Renderer", "RHI", "MeshDescription", "StaticMeshDescription",

@@ -1,6 +1,6 @@
 """Loopback UE sensor requests for offline replay and the isolated SITL worker.
 A single viewer owns all projections. The command and odometry paths never
-wait on this transport. Only original JPEGs cross into the vision pipeline.
+wait on this transport. The shared navigation feed can also use pre-encode mono8.
 """
 
 import argparse
@@ -128,9 +128,15 @@ def _capture_user_dir(output, overrides):
 
 @contextmanager
 def viewer(site, sensors, output, port=None, *, camera_rig=None, observer=False, mega=None, bounce=False,
-           opaque=False, wpo_cm=None, world_shadows=False, no_ssao=False, core_limit=None):
+           opaque=False, wpo_cm=None, world_shadows=False, no_ssao=False, core_limit=None, direct=False):
     """Launch Linux Vulkan or wait for an explicitly requested loopback replay peer."""
     overrides = capture_settings(opaque, wpo_cm, no_ssao)
+    if direct:
+        if port is not None or observer or not camera_rig:
+            raise ValueError("UE 直通录像仅支持本机科研装配")
+        encoder = Path(__file__).resolve().parents[1] / "local/ue-nvenc/libFarmNvenc.so"
+        if not encoder.is_file():
+            raise FileNotFoundError("缺少 UE 直通库，请运行 bash visual_simulation/ue/nvenc/build.sh")
     if core_limit is not None and (type(core_limit) is not int or core_limit <= 0
                                    or port is not None or observer or not camera_rig):
         raise ValueError("--core-limit 仅用于本机装配科研成像，须为正整数")
@@ -157,6 +163,8 @@ def viewer(site, sensors, output, port=None, *, camera_rig=None, observer=False,
                         f"-abslog={output / 'ue.log'}"]
                 if not observer:
                     args.append("-Research")
+                if direct:
+                    args.extend(("-FarmNvenc", f"-FarmNvencLib={encoder}"))
                 if mega is not None:
                     args.extend(("-Mega", f"-LightDownsample={mega}"))
                 if world_shadows:

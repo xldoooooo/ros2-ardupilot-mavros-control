@@ -6,6 +6,9 @@
 #include "Misc/ConfigUtilities.h"
 #include "Misc/Paths.h"
 #include "ShaderCore.h"
+#if PLATFORM_LINUX
+#include "FarmNvenc.h"
+#endif
 
 class FStrawberryModule final : public IModuleInterface
 {
@@ -14,6 +17,9 @@ public:
     {
         AddShaderSourceDirectoryMapping(TEXT("/Plugin/Strawberry"),
             FPaths::ProjectPluginsDir() / TEXT("Strawberry/Shaders"));
+#if PLATFORM_LINUX
+        FFarmNvencLens::ConfigureVulkan();
+#endif
 #if PLATFORM_WINDOWS
         // PostConfigInit runs before the D3D12 adapter chooses its feature set.
         // Never apply interactive preferences to the editor, cooker or sensors.

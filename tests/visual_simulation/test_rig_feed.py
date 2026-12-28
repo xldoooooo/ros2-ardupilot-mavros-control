@@ -6,6 +6,7 @@ import multiprocessing
 import os
 import queue
 import socket
+import sys
 import threading
 from collections import defaultdict
 from concurrent.futures import Future
@@ -58,6 +59,19 @@ def test_ue_inspection_changes_only_navigation_exposure_in_rig():
     ue = load_experiment("inspection04-ue")
     assert ue["camera_rig"] == load_rig("04-ue") == load_rig(standard)
     assert ue["video"]["backend"] == "ue" and ue["video"]["ue_mega"] == 2
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="UE direct video requires Linux")
+def test_ue_video_preset_preserves_optics_and_matches_c4_camera_rates():
+    expected = editable_rig("04-ue")
+    for lens in expected["instances"]:
+        down = lens["role"] == "navigation"
+        lens["fps"] = 60 if down else 30
+        lens["outputs"]["bitrate_bps"] = 6_000_000 if down else 3_000_000
+    cfg = load_experiment("inspection04-ue-nvenc")
+    assert cfg["rig_video"] == "nvenc" and cfg["rig_retention"] == "checkpoints"
+    assert cfg["camera_rig"] == load_rig(expected)
+    assert cfg["video"]["backend"] == "ue" and cfg["video"]["ue_wpo_cm"] == 220
 
 
 def test_snapshot_and_relative_batch_inputs(tmp_path):
@@ -931,18 +945,32 @@ def test_private_odin_socket_buffers_a_discovery_stall_but_keeps_hard_cap(burst)
             list(publisher.receipts())
 
 
-def test_direct_rig_keeps_one_common_photo_and_only_gray_outside_the_movie(monkeypatch, tmp_path):
+@pytest.mark.parametrize("backend", [
+    "egl",
+    pytest.param("ue", marks=pytest.mark.skipif(sys.platform != "linux", reason="UE direct video requires Linux")),
+])
+def test_direct_rig_keeps_one_common_photo_and_only_gray_outside_the_movie(monkeypatch, tmp_path, backend):
     from visual_simulation.inspection_media.handoff import navigation_receipt, video_receipt
 
     class Texture(_Egl):
         def capture(self, pose, t, drive, poses, *, video, **kwargs):
             result = {}
-            for name, (read, first, mono, *gate) in video.items():
+            for name, (read, first, mono, record) in video.items():
                 payload = {"_gray": np.full((96, 160), 24, "u1") if mono else None}
-                if not gate or gate[0]:
+                if record:
                     payload.update(_h264=b"packet", keyframe=first)
                 result[name] = (np.full((96, 160, 3), 52, "u1") if read else None, payload)
             return result
+
+        def submit(self, frame, pose, t, drive, captures, gyro, *, gimbals):
+            jobs = {c["camera_id"]: tuple(c["gpu_video"][k] for k in ("jpeg", "first", "gray", "record"))
+                    for c in captures}
+            results = {}
+            for name, (image, diagnostics) in self.capture(pose, t, drive, {}, video=jobs).items():
+                jpeg = b"" if image is None else cv2.imencode(".jpg", image)[1].tobytes()
+                results[name] = Future()
+                results[name].set_result((jpeg, diagnostics))
+            return results
 
     def share(row, data, *, gray):
         assert (gray == 24).all()
@@ -956,7 +984,7 @@ def test_direct_rig_keeps_one_common_photo_and_only_gray_outside_the_movie(monke
 
     rig = _rig()
     rig["instances"][0]["fps"] = 60
-    cfg = _config(rig, shared_camera=True, rig_video="nvenc", rig_retention="checkpoints")
+    cfg = _config(rig, backend, shared_camera=True, rig_video="nvenc", rig_retention="checkpoints")
     delivered, posted = [], []
     with _feed(monkeypatch, tmp_path, cfg, Texture()) as (feed, media, _):
         feed.shared = SimpleNamespace(readers=1, offer=share)
@@ -983,9 +1011,10 @@ def test_direct_rig_keeps_one_common_photo_and_only_gray_outside_the_movie(monke
 
 def test_direct_video_never_silently_bypasses_full_or_lens_effects():
     assert load_experiment("inspection04-nvenc")["rig_video"] == "nvenc"
-    for fields in ({"backend": "ue"}, {"rig_retention": "full"}, {"rig_retention": "events"}):
-        with pytest.raises(ValueError, match="显卡直通"):
-            load_experiment("inspection04-nvenc", **fields)
+    for backend in ("egl", "ue"):
+        for retention in ("full", "events"):
+            with pytest.raises(ValueError, match="显卡直通"):
+                load_experiment("inspection04-nvenc", backend=backend, rig_retention=retention)
     rig = _rig()
     rig["instances"][1]["effects"] = {"noise_std": 1}
     with pytest.raises(ValueError, match="镜头处理"):

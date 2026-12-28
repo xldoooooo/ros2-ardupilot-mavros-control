@@ -181,20 +181,7 @@ class _Channel:
         else:
             # CPU lens transfer of raw or depth-dependent pixels can overlap the next draw.
             image, diagnostics = result() if callable(result) else result
-            if "_gray" in diagnostics:
-                gray = diagnostics.pop("_gray")
-                packet = diagnostics.pop("_h264", None)
-                if self.down and (gray is None or gray.shape != (row["height"], row["width"])
-                                  or gray.dtype != np.uint8 or not gray.flags.c_contiguous):
-                    raise ValueError(f"{self.name} 直通录像或下视灰度图缺失")
-                if packet:
-                    row.update(encoding="h264", h264_bytes=len(packet), h264_sha256=hashlib.sha256(packet).hexdigest())
-                elif self.down and image is None:
-                    row.update(encoding="mono8", retention="navigation", gray_bytes=gray.nbytes,
-                               gray_sha256=hashlib.sha256(gray).hexdigest())
-                else:
-                    raise ValueError(f"{self.name} 直通录像缺少 H.264 包")
-            else:
+            if "_gray" not in diagnostics:
                 image = readout(image, self.camera, row["exposure_ns"], rates.get(self.name))
             ready = time.time_ns()
             jpeg, encoded = b"", ready
@@ -203,6 +190,20 @@ class _Channel:
                 if not ok:
                     raise RuntimeError("JPEG 编码失败")
                 jpeg, encoded = encoded_jpeg.tobytes(), time.time_ns()
+        # Both backends deliver the same pre-encode navigation pixels and Annex B access unit.
+        if "_gray" in diagnostics:
+            gray = diagnostics.pop("_gray")
+            packet = diagnostics.pop("_h264", None)
+            if self.down and (gray is None or gray.shape != (row["height"], row["width"])
+                              or gray.dtype != np.uint8 or not gray.flags.c_contiguous):
+                raise ValueError(f"{self.name} 直通录像或下视灰度图缺失")
+            if packet:
+                row.update(encoding="h264", h264_bytes=len(packet), h264_sha256=hashlib.sha256(packet).hexdigest())
+            elif self.down and not jpeg:
+                row.update(encoding="mono8", retention="navigation", gray_bytes=gray.nbytes,
+                           gray_sha256=hashlib.sha256(gray).hexdigest())
+            else:
+                raise ValueError(f"{self.name} 直通录像缺少 H.264 包")
         for key, value in diagnostics.items():
             if key in row and value != row[key]:
                 raise ValueError(f"{self.name} 回包 {key} 与请求不符")
@@ -517,7 +518,8 @@ class RigFeed:
                                    self.rec.path, self.clock.session_id, mega=video.get("ue_mega"),
                                    opaque=video.get("ue_opaque", False), wpo_cm=video.get("ue_wpo_cm"),
                                    world_shadows=video.get("ue_world_shadows", False),
-                                   no_ssao=video.get("ue_no_ssao", False), core_limit=video.get("ue_core_limit"))
+                                   no_ssao=video.get("ue_no_ssao", False), core_limit=video.get("ue_core_limit"),
+                                   direct=self.direct)
             return self.backend.prepare()
         from ..egl import RigCamera
 
@@ -622,7 +624,7 @@ class RigFeed:
                 if channel.down and not colour:
                     jobs[name] = (False, False, True, False)
                 continue
-            jobs[name] = (bool(colour), channel.video_round != media.round, channel.down)
+            jobs[name] = (bool(colour), channel.video_round != media.round, channel.down, True)
             channel.video_round = media.round
         return jobs
 
@@ -643,6 +645,12 @@ class RigFeed:
             captures = [{"camera_id": name, "seq": row["seq"], "exposure_ns": row["exposure_ns"],
                          "T_world_camera": poses[name].tolist()} for name, (_, row, _) in group.items()
                         if name in poses]
+            if self.direct:
+                jobs = self._video_jobs(group)
+                for event in captures:
+                    if job := jobs.get(event["camera_id"]):
+                        colour, first, gray, record = job
+                        event["gpu_video"] = dict(jpeg=colour, first=first, gray=gray, record=record)
             results = self.backend.submit(frame, pose, t, drive, captures, gyro, gimbals=self.rig.gimbals)
         elif self.direct:
             results = self.backend.capture(pose, t, drive, poses, hide=blind, defer_lens=True,

@@ -1,5 +1,6 @@
 // Per-instance sensors, GPU staging and asynchronous delivery of source-numbered images.
 #include "FarmOptics.h"
+#include "FarmNvenc.h"
 #include "FarmProfile.h"
 #include "FarmDistortion.h"
 #include "UObject/StrongObjectPtr.h"
@@ -12,6 +13,7 @@
 #include "ImageUtils.h"
 #include "Math/QuatRotationTranslationMatrix.h"
 #include "Components/StaticMeshComponent.h"
+#include "RHICommandList.h"
 #include "RHIGPUReadback.h"
 #include "RenderingThread.h"
 #include "UnrealClient.h"
@@ -33,6 +35,12 @@ struct FReadout
     int32 Depth = 0;
     int64 ByteCount = 0;
     TFuture<bool> Worker;
+#if PLATFORM_LINUX
+    TSharedPtr<FFarmNvencLens> Video;
+    FGPUFenceRHIRef Fence;
+    uint32 Ticket = 0;
+    bool Copied = false;
+#endif
 };
 
 // Only Pump on the game thread appends completed jobs. Each file has at
@@ -96,6 +104,9 @@ FOptics::FOptics(AFarmMode* Game, const FString& Output) : Owner(Game), Folder(O
 struct FFarmLens
 {
     FFarmCamera Camera;
+#if PLATFORM_LINUX
+    TSharedPtr<FFarmNvencLens> Video;
+#endif
     FFarmDistortion Distortion;
     USceneCaptureComponent2D* Component = nullptr;
     TStrongObjectPtr<UTextureRenderTarget2D> Raw;
@@ -197,6 +208,13 @@ bool FOptics::Register(const FFarmCamera& C, const TMap<FString, TObjectPtr<USta
     if (W > int32(GetMax2DTextureDimension()) || H > int32(GetMax2DTextureDimension()) || int64(W) * H > MAX_int32 / 4) return false;
     Entry->Camera = C;
     Entry->Legacy = Legacy;
+#if PLATFORM_LINUX
+    if (C.VideoFps > 0)
+    {
+        Entry->Video = MakeShared<FFarmNvencLens>();
+        if (!Entry->Video->Open(C)) return false;
+    }
+#endif
     auto* Lens = NewObject<USceneCaptureComponent2D>(Owner);
     Entry->Component = Lens;
     Lens->bCaptureEveryFrame = false;
@@ -254,6 +272,10 @@ UTextureRenderTarget2D* FOptics::Preview(const FFarmCapture& Capture, bool bCut)
 
 bool FOptics::Backlogged() const
 {
+#if PLATFORM_LINUX
+    for (const auto& Pair : Lenses)
+        if (Pair.Value->Video && Pair.Value->Video->Full()) return true;
+#endif
     return Lenses.IsEmpty() ? Jobs.Num() >= ScreenCapacity : Jobs.Num() + Lenses.Num() > Capacity();
 }
 
@@ -328,6 +350,30 @@ bool FOptics::Request(const FFarmCapture& C, double Time, bool Warm, bool Save, 
     Job->Depth = Jobs.Num() + 1;
     Jobs.Add(Job);
     auto* Resource = Target->GameThread_GetRenderTargetResource();
+#if PLATFORM_LINUX
+    if (C.bGpuVideo)
+    {
+        if (!Peer || !Lens->Video || Lens->Video->Full() || Save) return false;
+        Job->Video = Lens->Video;
+        Job->Ticket = Job->Video->Submitted++;
+        Job->Fence = RHICreateGPUFence(TEXT("FarmVideo"));
+        ENQUEUE_RENDER_COMMAND(FarmVideoCopy)([Resource, Job](FRHICommandListImmediate& Cmd)
+        {
+            // Read the final optical output, including any lens remap. Keep the resource
+            // alive until the RHI thread has recorded the copy into the correct list.
+            FTextureRHIRef Texture = Resource->GetRenderTargetTexture();
+            Cmd.Transition(FRHITransitionInfo(Texture, ERHIAccess::Unknown, ERHIAccess::CopySrc));
+            Cmd.EnqueueLambda([Texture, Job](FRHICommandListBase& List)
+            {
+                Job->Copied = Job->Video->Copy(List, Texture.GetReference(), Job->Ticket);
+            });
+            Cmd.Transition(FRHITransitionInfo(Texture, ERHIAccess::CopySrc, ERHIAccess::SRVMask));
+            Cmd.WriteGPUFence(Job->Fence);
+            Cmd.EnqueueLambda([Job](FRHICommandListBase&) { Job->Enqueued.Store(true); });
+        });
+        return true;
+    }
+#endif
     ENQUEUE_RENDER_COMMAND(FarmCapture)([Resource, Job](FRHICommandListImmediate& Cmd)
     {
         Job->Staging.EnqueueCopy(Cmd, Resource->GetRenderTargetTexture());
@@ -391,6 +437,9 @@ bool FOptics::Pump()
                 Job->Worker.Wait();
             }
             if (!Job->Worker.Get()) return false;
+#if PLATFORM_LINUX
+            if (Job->Video) ++Job->Video->Retired;
+#endif
             Results.Rows += FString::Printf(TEXT("%s,%d,%.9f,%.9f,%.5f,%.5f,%.5f,%.9f\n"),
                 *Job->Sensor, Job->Frame, Job->Source, Job->Start, 1000 * (Job->Copy - Job->Start),
                 1000 * (Job->Encoded - Job->Copy), 1000 * (Job->Done - Job->Encoded), Job->Done);
@@ -410,6 +459,29 @@ bool FOptics::Pump()
             continue;
         }
         ++I;
+#if PLATFORM_LINUX
+        if (Job->Video)
+        {
+            // Different lenses can encode in parallel. A lens must submit P frames
+            // in source order, even if two fences complete in the same tick.
+            if (Job->Ticket != Job->Video->Retired || !Job->Enqueued.Load() || !Job->Fence->Poll()) continue;
+            if (!Job->Copied)
+            {
+                Job->Peer->Send(Job->Capture.GetValue(), {}, TEXT("vulkan_copy_failed"));
+                return false;
+            }
+            Job->Copy = FPlatformTime::Seconds();
+            Job->Worker = Async(EAsyncExecution::ThreadPool, [Job]
+            {
+                if (!Job->Video->Deliver(Job->Capture.GetValue(), *Job->Peer, Job->Ticket,
+                                         Job->ByteCount, Job->Encoded)) return false;
+                Job->Done = FPlatformTime::Seconds();
+                return true;
+            });
+            Job->Mapped.Store(true);
+            continue;
+        }
+#endif
         if (Job->Mapping || !Job->Enqueued.Load() || !Job->Staging.IsReady()) continue;
         Job->Mapping = true;
         ENQUEUE_RENDER_COMMAND(FarmMap)([Job, Out = Folder](FRHICommandListImmediate&)
@@ -482,6 +554,17 @@ void FOptics::Finish()
 
 void FOptics::Release()
 {
+#if PLATFORM_LINUX
+    // Only abnormal shutdown has in-flight slots. Finish device work before
+    // unmapping shared allocations. A normal completed session never drains here.
+    if (Jobs.ContainsByPredicate([](const auto& Job) { return Job->Video.IsValid(); }))
+    {
+        ENQUEUE_RENDER_COMMAND(FarmVideoDrain)([](FRHICommandListImmediate& Cmd) { Cmd.BlockUntilGPUIdle(); });
+        FlushRenderingCommands();
+        for (const auto& Job : Jobs)
+            if (Job->Video && Job->Worker.IsValid()) Job->Worker.Wait();
+    }
+#endif
     for (auto& Pair : Lenses)
     {
         auto* Lens = Pair.Value->Component;

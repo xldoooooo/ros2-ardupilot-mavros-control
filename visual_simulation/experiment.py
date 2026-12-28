@@ -1,6 +1,7 @@
 """Shared experiment configuration. YAML uses m, s and degrees, except pose in rad."""
 
 import math
+import sys
 from copy import deepcopy
 from pathlib import Path
 
@@ -134,18 +135,25 @@ def _configure_rig(cfg, supplied):
     if video["backend"] == "ue":
         for name, c in selected.items():
             if c["effects"]["noise_std"] or c["effects"]["rolling_shutter_s"]:
-                raise ValueError(f"{name} 的噪声和滚动快门仅支持 EGL，UE 直传 JPEG 不二次编码")
+                raise ValueError(f"{name} 的噪声和滚动快门仅支持 EGL，UE 在 JPEG 或 H.264 编码前完成光学处理")
     if cfg.get("rig_video") == "nvenc":
-        from .egl.lens import Lens
-
-        if (video["backend"] != "egl" or cfg["rig_retention"] != "checkpoints"
-                or not cfg["shared_camera"]):
-            raise ValueError("显卡直通需要 EGL、共享下视和 checkpoints，其他配置请移除 rig_video")
+        if cfg["rig_retention"] != "checkpoints" or not cfg["shared_camera"]:
+            raise ValueError("显卡直通需要共享下视和 checkpoints，其他配置请移除 rig_video")
+        if video["backend"] == "ue" and sys.platform != "linux":
+            raise ValueError("UE 显卡直通仅支持本机 Linux")
         for name, c in selected.items():
-            lens = Lens(c)
             if (not c["outputs"]["record"] or c["outputs"]["codec"] != "h264"
                     or c["width"] % 2 or c["height"] % 2):
                 raise ValueError(f"{name} 显卡直通需要偶数宽高和 H.264 录像")
+            if video["backend"] == "ue":
+                # The native encoder accepts positive int32 settings after UE's optical pass.
+                if not (0 < c["fps"] < 2**31 and float(c["fps"]).is_integer()
+                        and 0 < c["outputs"]["bitrate_bps"] < 2**31):
+                    raise ValueError(f"{name} UE 显卡直通需要正整数 fps 和 bitrate_bps，最大 2147483647")
+                continue
+            from .egl.lens import Lens
+
+            lens = Lens(c)
             if (lens.maps or lens.response is not None or lens.aperture
                     or c["effects"]["noise_std"] or c["effects"]["rolling_shutter_s"]):
                 raise ValueError(f"{name} 需要 CPU 镜头处理，请移除 rig_video 以保留光学效果")
@@ -400,7 +408,7 @@ def load_experiment(path=None, *, camera_rig=None, sensors=None, backend=None, r
         video["effects"] or cfg["fault"] in ("miss_enroute", "lost_on_stop")
         or any(event["action"] == "hide_tags" for event in cfg["disturbances"])
     ):
-        raise ValueError("UE 直传原始 JPEG，目前不支持额外图像效果或隐藏 Tag")
+        raise ValueError("UE 的 JPEG 和 H.264 直通均不支持额外图像效果或隐藏 Tag")
     from .camera import validate_effects
 
     validate_effects(video["effects"])

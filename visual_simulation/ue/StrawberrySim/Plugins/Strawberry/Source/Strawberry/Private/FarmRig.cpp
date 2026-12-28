@@ -1,6 +1,7 @@
 // Validated researcher-owned calibrations and per-exposure poses.
 // No mount inference or filtering is applied a second time in the renderer.
 #include "FarmState.h"
+#include "FarmProfile.h"
 #include "Dom/JsonObject.h"
 #include "Math/RotationMatrix.h"
 #include "Serialization/JsonSerializer.h"
@@ -94,10 +95,66 @@ bool Counter(const FJsonObject& Row, const TCHAR* Field, int64& Out)
     Out = int64(Number);
     return double(Out) == Number;
 }
+
+bool WantsGpuVideo()
+{
+#if PLATFORM_LINUX
+    const TCHAR* Args = FarmArguments();
+    return Args && FParse::Param(Args, TEXT("FarmNvenc"));
+#else
+    return false;
+#endif
+}
+
+// The encoder is configured from resolved calibration, never from a live request.
+bool VideoSettings(const FJsonObject& Row, FFarmCamera& Lens)
+{
+    auto Positive = [](const FJsonObject& Object, const TCHAR* Key, int32& Out)
+    {
+        int64 Value;
+        if (!Object.HasTypedField<EJson::Number>(Key) || !Counter(Object, Key, Value) ||
+            Value <= 0 || Value > MAX_int32) return false;
+        Out = int32(Value);
+        return true;
+    };
+    const TSharedPtr<FJsonObject>* Outputs = nullptr;
+    FString Codec, Role;
+    if (!Row.TryGetObjectField(TEXT("outputs"), Outputs) || !*Outputs ||
+        !(*Outputs)->TryGetStringField(TEXT("codec"), Codec) ||
+        !Codec.Equals(TEXT("h264"), ESearchCase::CaseSensitive) ||
+        !Positive(**Outputs, TEXT("bitrate_bps"), Lens.VideoBitrate) ||
+        !Positive(Row, TEXT("fps"), Lens.VideoFps) ||
+        !Positive(Row, TEXT("width"), Lens.Width) || Lens.Width % 2 ||
+        !Positive(Row, TEXT("height"), Lens.Height) || Lens.Height % 2 ||
+        !Row.TryGetStringField(TEXT("role"), Role)) return false;
+    Lens.bNavigation = Role.Equals(TEXT("navigation"), ESearchCase::CaseSensitive);
+    return Lens.bNavigation || Role.Equals(TEXT("inspection"), ESearchCase::CaseSensitive) ||
+           Role.Equals(TEXT("monitor"), ESearchCase::CaseSensitive);
+}
+
+// An exposure outside a recording window can still supply the navigation image.
+bool ReadVideoOptions(const FJsonObject& Row, FFarmCapture& Shot)
+{
+    const TSharedPtr<FJsonObject>* Options = nullptr;
+    if (!Row.TryGetObjectField(TEXT("gpu_video"), Options) || !*Options || (*Options)->Values.Num() != 4)
+        return false;
+    auto Flag = [&](const TCHAR* Key, bool& Value)
+    {
+        return (*Options)->HasTypedField<EJson::Boolean>(Key) && (*Options)->TryGetBoolField(Key, Value);
+    };
+    if (!Flag(TEXT("record"), Shot.bRecord) || !Flag(TEXT("first"), Shot.bFirst) ||
+        !Flag(TEXT("gray"), Shot.bGray) || !Flag(TEXT("jpeg"), Shot.bJpeg) ||
+        Shot.bGray != Shot.Camera.bNavigation ||
+        (!Shot.bRecord && (Shot.bFirst || !Shot.bGray || Shot.bJpeg))) return false;
+    Shot.bGpuVideo = true;
+    return true;
+}
 }
 
 bool FFarmRig::Load(const FString& Path, const FString& Sensors)
 {
+    bGpuVideoReady = false;
+    const bool Video = WantsGpuVideo();
     FString Json;
     TSharedPtr<FJsonObject> Root;
     int32 Schema = 0;
@@ -124,7 +181,7 @@ bool FFarmRig::Load(const FString& Path, const FString& Sensors)
         Ids.Add(Id);
         if (!Enabled || (!All && !Selected.Contains(Id))) continue;
         FFarmCapture& Shot = Neutral.AddDefaulted_GetRef();
-        if (!ReadCamera(**Row, Shot)) return false;
+        if (!ReadCamera(**Row, Shot) || (Video && !VideoSettings(**Row, Shot.Camera))) return false;
         Cameras.Add(Id, Shot.Camera);
     }
     return Cameras.Num() > 0 && (All || Selected.Num() == Cameras.Num());
@@ -136,7 +193,8 @@ bool FFarmRig::ReadCaptures(const FJsonObject& Row, FFarmFrame& Frame) const
     int32 Version = 0;
     if (!Row.TryGetNumberField(TEXT("protocol_version"), Version) || Version != 2 ||
         Frame.RigHash != Hash || Frame.SessionId.IsEmpty() || Frame.LayoutHash.IsEmpty() ||
-        Row.HasField(TEXT("sensor")) || !Row.TryGetArrayField(TEXT("captures"), Entries) ||
+        Row.HasField(TEXT("sensor")) || Row.HasField(TEXT("gpu_video")) ||
+        !Row.TryGetArrayField(TEXT("captures"), Entries) ||
         Entries->Num() > Cameras.Num()) return false;
     Frame.bMulti = true;
     TSet<FString> Ids;
@@ -152,6 +210,8 @@ bool FFarmRig::ReadCaptures(const FJsonObject& Row, FFarmFrame& Frame) const
         Shot.RigHash = Frame.RigHash;
         Shot.SessionId = Frame.SessionId;
         Shot.Frame = Frame.Index;
+        if ((*Data)->HasField(TEXT("gpu_video")) && (!bGpuVideoReady || !ReadVideoOptions(**Data, Shot)))
+            return false;
         if (!Counter(**Data, TEXT("seq"), Shot.Seq) ||
             !Counter(**Data, TEXT("exposure_ns"), Shot.ExposureNs) ||
             !ExposureSettings(**Data, Shot.Camera) ||
@@ -163,11 +223,13 @@ bool FFarmRig::ReadCaptures(const FJsonObject& Row, FFarmFrame& Frame) const
 bool FReceiver::Announce(const FString& Farm, const FString& Layout, TSharedPtr<FFarmRig> Rig)
 {
     CameraRig = MoveTemp(Rig);
+    const bool Video = WantsGpuVideo();
     auto Header = MakeShared<FJsonObject>();
     Header->SetStringField(TEXT("status"), TEXT("ready"));
     Header->SetStringField(TEXT("scene"), Farm);
     Header->SetStringField(TEXT("layout_hash"), Layout);
     Header->SetStringField(TEXT("rig_hash"), CameraRig->Hash);
+    if (Video) Header->SetStringField(TEXT("gpu_video"), FFarmRig::VideoEncoding);
     TArray<TSharedPtr<FJsonValue>> Lenses;
     for (const auto& Pair : CameraRig->Cameras)
     {
@@ -179,5 +241,7 @@ bool FReceiver::Announce(const FString& Farm, const FString& Layout, TSharedPtr<
         Lenses.Add(MakeShared<FJsonValueObject>(Lens));
     }
     Header->SetArrayField(TEXT("cameras"), Lenses);
-    return SendJson(Header, {});
+    if (!SendJson(Header, {})) return false;
+    CameraRig->bGpuVideoReady = Video;
+    return true;
 }

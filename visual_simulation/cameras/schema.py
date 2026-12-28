@@ -309,6 +309,17 @@ def load_rig(source="04"):
         rig = json.loads(path.read_text(encoding="utf-8-sig"))
     if isinstance(rig, dict) and "schema_version" not in rig and rig.get("base") == "04":
         rig = _from_04(rig)
+    if isinstance(rig, dict) and rig.get("base") == "04-ue" and "schema_version" not in rig:
+        if set(rig) != {"base", "down_fps", "down_bitrate_bps", "inspection_bitrate_bps"}:
+            raise ValueError("04-ue 派生录像装配需要下视频率和两种码率")
+        # Inherit the short navigation exposure and all optical calibration from 04-ue.
+        rates = rig
+        rig = _from_04(json.loads((CAMERAS / "04-ue/camera_rig.json").read_text(encoding="utf-8-sig")))
+        for lens in rig["instances"]:
+            down = lens["role"] == "navigation"
+            if down:
+                lens["fps"] = rates["down_fps"]
+            lens["outputs"]["bitrate_bps"] = rates["down_bitrate_bps" if down else "inspection_bitrate_bps"]
     if not isinstance(rig, dict) or type(rig.get("schema_version")) is bool or rig.get("schema_version") != 1:
         raise ValueError("camera_rig 需要 schema_version=1")
     if "sensor" in rig or "sensors" in rig or rig.get("protocol_version", 2) != 2:

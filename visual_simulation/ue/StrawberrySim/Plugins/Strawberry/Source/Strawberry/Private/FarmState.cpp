@@ -631,11 +631,16 @@ bool FReceiver::Send(uint32 Index, TArrayView<const uint8> Jpeg)
     return Write(reinterpret_cast<const uint8*>(Header), sizeof(Header)) && Write(Jpeg.GetData(), Jpeg.Num());
 }
 
-bool FReceiver::SendJson(const TSharedRef<FJsonObject>& Header, TArrayView<const uint8> Payload)
+// All segments share one V2 message and one write lock. Keep encoder buffers in place.
+bool FReceiver::SendJson(const TSharedRef<FJsonObject>& Header, TArrayView<const uint8> Payload,
+                         TArrayView<const uint8> Gray, TArrayView<const uint8> Jpeg)
 {
+    constexpr int32 MaxPayload = 16 * 1024 * 1024; // V2 receiver's combined payload limit.
+    const int64 Bytes = int64(Payload.Num()) + Gray.Num() + Jpeg.Num();
+    if (Bytes > MaxPayload) return false;
     FString Json;
     Header->SetNumberField(TEXT("protocol_version"), 2);
-    Header->SetNumberField(TEXT("payload_bytes"), Payload.Num());
+    Header->SetNumberField(TEXT("payload_bytes"), double(Bytes));
     if (!FJsonSerializer::Serialize(Header, TJsonWriterFactory<TCHAR, TCondensedJsonPrintPolicy<TCHAR>>::Create(&Json)))
         return false;
     const FTCHARToUTF8 Utf8(*Json);
@@ -644,13 +649,14 @@ bool FReceiver::SendJson(const TSharedRef<FJsonObject>& Header, TArrayView<const
     FScopeLock Lock(&WriteMutex);
     return Write(reinterpret_cast<const uint8*>(&Size), sizeof(Size)) &&
            Write(reinterpret_cast<const uint8*>(Utf8.Get()), Size) &&
-           Write(Payload.GetData(), Payload.Num());
+           Write(Payload.GetData(), Payload.Num()) &&
+           Write(Gray.GetData(), Gray.Num()) &&
+           Write(Jpeg.GetData(), Jpeg.Num());
 }
 
 // Echo the submitted exposure, never the game thread's current frame or clock.
-bool FReceiver::Send(const FFarmCapture& Capture, TArrayView<const uint8> Jpeg, const FString& Error)
+static TSharedRef<FJsonObject> ExposureHeader(const FFarmCapture& Capture)
 {
-    if (Jpeg.IsEmpty() == Error.IsEmpty() || Jpeg.Num() > 16 * 1024 * 1024) return false;
     auto Header = MakeShared<FJsonObject>();
     Header->SetStringField(TEXT("session_id"), Capture.SessionId);
     Header->SetStringField(TEXT("rig_hash"), Capture.RigHash);
@@ -660,8 +666,34 @@ bool FReceiver::Send(const FFarmCapture& Capture, TArrayView<const uint8> Jpeg, 
     Header->SetNumberField(TEXT("exposure_ns"), double(Capture.ExposureNs));
     Header->SetNumberField(TEXT("width"), Capture.Camera.Width);
     Header->SetNumberField(TEXT("height"), Capture.Camera.Height);
+    return Header;
+}
+
+bool FReceiver::Send(const FFarmCapture& Capture, TArrayView<const uint8> Jpeg, const FString& Error)
+{
+    if (Jpeg.IsEmpty() == Error.IsEmpty() || (Capture.bGpuVideo && Error.IsEmpty())) return false;
+    auto Header = ExposureHeader(Capture);
     Header->SetStringField(TEXT("encoding"), TEXT("jpeg"));
     Header->SetStringField(TEXT("status"), Error.IsEmpty() ? TEXT("ok") : TEXT("error"));
     if (!Error.IsEmpty()) Header->SetStringField(TEXT("error"), Error);
     return SendJson(Header, Jpeg);
+}
+
+// One optional H.264 access unit, a tightly packed navigation plane and an optional JPEG.
+bool FReceiver::SendVideo(const FFarmCapture& Capture, TArrayView<const uint8> Packet,
+                          TArrayView<const uint8> Gray, TArrayView<const uint8> Jpeg, bool Keyframe)
+{
+    const int64 Pixels = int64(Capture.Camera.Width) * Capture.Camera.Height;
+    if (!CameraRig || !CameraRig->bGpuVideoReady || !Capture.bGpuVideo ||
+        Capture.bRecord != !Packet.IsEmpty() || Capture.bJpeg != !Jpeg.IsEmpty() ||
+        Gray.Num() != (Capture.bGray ? Pixels : 0) ||
+        (Capture.bFirst && !Keyframe) || (!Capture.bRecord && Keyframe)) return false;
+    auto Header = ExposureHeader(Capture);
+    Header->SetStringField(TEXT("encoding"), FFarmRig::VideoEncoding);
+    Header->SetStringField(TEXT("status"), TEXT("ok"));
+    Header->SetNumberField(TEXT("h264_bytes"), Packet.Num());
+    Header->SetNumberField(TEXT("gray_bytes"), Gray.Num());
+    Header->SetNumberField(TEXT("jpeg_bytes"), Jpeg.Num());
+    Header->SetBoolField(TEXT("keyframe"), Keyframe);
+    return SendJson(Header, Packet, Gray, Jpeg);
 }

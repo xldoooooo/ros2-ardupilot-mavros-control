@@ -11,9 +11,11 @@ FQuat FarmAttitude(double Roll, double Pitch, double Yaw);
 // Only the frozen, resolved calibration crosses into research rendering.
 struct FFarmRig
 {
+    static constexpr const TCHAR* VideoEncoding = TEXT("nvenc-v1");
     FString Hash;
     TMap<FString, FFarmCamera> Cameras;
     TArray<FFarmCapture> Neutral;
+    bool bGpuVideoReady = false; // Only after the live receiver announces this extension.
     bool Load(const FString& Path, const FString& Sensors);
     bool ReadCaptures(const FJsonObject& Row, FFarmFrame& Frame) const;
 };
@@ -45,13 +47,16 @@ public:
     bool Send(uint32 Index, TArrayView<const uint8> Jpeg);
     bool Send(const FFarmCapture& Capture, TArrayView<const uint8> Jpeg,
               const FString& Error = FString());
+    bool SendVideo(const FFarmCapture& Capture, TArrayView<const uint8> Packet,
+                   TArrayView<const uint8> Gray, TArrayView<const uint8> Jpeg, bool Keyframe);
 private:
     FString ObserverSession, ObserverSource, ObserverRun, ObserverPlan, ObserverRig;
     TArray<FString> ObserverCameras;
     // Header and payload must stay adjacent when several encoders finish together.
     FCriticalSection WriteMutex;
     bool Write(const uint8* Data, int32 Size);
-    bool SendJson(const TSharedRef<FJsonObject>& Header, TArrayView<const uint8> Payload);
+    bool SendJson(const TSharedRef<FJsonObject>& Header, TArrayView<const uint8> Payload,
+                  TArrayView<const uint8> Gray = {}, TArrayView<const uint8> Jpeg = {});
     FSocket* Socket = nullptr;
     TSharedPtr<FFarmRig> CameraRig;
     TArray<uint8> Buffer;

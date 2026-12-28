@@ -1,0 +1,6 @@
+{
+  "base": "04-ue",
+  "down_fps": 60,
+  "down_bitrate_bps": 6000000,
+  "inspection_bitrate_bps": 3000000
+}

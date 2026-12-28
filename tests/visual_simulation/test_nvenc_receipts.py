@@ -2,12 +2,14 @@
 
 import hashlib
 import json
+from types import SimpleNamespace
 
 import cv2
 import numpy as np
 import pytest
 
-from visual_simulation.camera_rig import ExposureClock
+from visual_simulation import capacity, experiment, preflight
+from visual_simulation.camera_rig import ExposureClock, editable_rig
 from visual_simulation.inspection_media.handoff import (
     direct_video, jpeg_receipt, navigation_allowed, navigation_ranges, video_receipt,
 )
@@ -37,7 +39,8 @@ def cfg():
 def test_direct_receipt_never_relaxes_jpeg_or_full(lane, cfg):
     _, row = lane
     assert direct_video(cfg, cfg) and video_receipt(row) and not jpeg_receipt(row)
-    for change in (dict(rig_video="jpeg"), dict(rig_retention="full"), dict(video={"backend": "ue"}),
+    assert direct_video(dict(cfg, video={"backend": "ue"}), cfg)
+    for change in (dict(rig_video="jpeg"), dict(rig_retention="full"), dict(video={"backend": "opencv"}),
                    dict(shared_camera=False)):
         with pytest.raises(ValueError):
             direct_video(dict(cfg, **change), cfg)
@@ -48,6 +51,54 @@ def test_direct_receipt_never_relaxes_jpeg_or_full(lane, cfg):
     for change in (dict(sha256="b" * 64), dict(jpeg_bytes=1), dict(jpeg_bytes=False), dict(h264_bytes=True),
                    dict(keyframe=1), dict(h264_sha256="bad"), dict(retention="full"), dict(encoding="jpeg")):
         assert not video_receipt(dict(row, **change))
+
+
+def test_ue_direct_preserves_native_optics_and_reports_its_backend(monkeypatch):
+    monkeypatch.setattr(experiment, "sys", SimpleNamespace(platform="linux"))
+    cfg = experiment.load_experiment("inspection04-nvenc", backend="ue")
+    legacy = experiment.load_experiment("inspection04-ue")
+    assert cfg == dict(legacy, rig_video="nvenc")
+    assert direct_video(cfg, cfg)
+    camera, calibration = experiment.navigation_lenses(cfg)
+    spec = dict(mode="sitl", scene={"name": "test"}, experiment=cfg, seed=1,
+                camera=camera, calibration=calibration)
+    monkeypatch.setattr(capacity, "storage_summary", lambda *_a, **_k: "")
+    assert "本机 Linux UE 纹理直通 NVENC" in preflight.describe(spec, missing=[])
+    experiment.sys.platform = "win32"
+    with pytest.raises(ValueError, match="Linux"):
+        experiment.load_experiment("inspection04-nvenc", backend="ue")
+    assert experiment.load_experiment("inspection04-ue") == legacy and direct_video(cfg, cfg)
+
+
+def test_ue_direct_checks_each_lens_without_changing_legacy_fps(monkeypatch):
+    monkeypatch.setattr(experiment, "sys", SimpleNamespace(platform="linux"))
+    rig = editable_rig("04-ue")
+    fields = dict(base="inspection04", camera_rig=rig, video={"backend": "ue"})
+    lens = rig["instances"][-1]
+    lens["fps"] = 29.97
+    assert experiment.load_experiment(fields)["camera_rig"]
+    fields["rig_video"] = "nvenc"
+    with pytest.raises(ValueError, match="fps"):
+        experiment.load_experiment(fields)
+    lens["fps"] = 30.0
+    lens["outputs"]["bitrate_bps"] = 2**31
+    with pytest.raises(ValueError, match="bitrate_bps"):
+        experiment.load_experiment(fields)
+    lens["outputs"]["bitrate_bps"] -= 1
+    assert experiment.load_experiment(fields)["rig_video"] == "nvenc"
+    with pytest.raises(ValueError, match="共享下视"):
+        experiment.load_experiment(dict(fields, shared_camera=False))
+    lens["outputs"]["codec"] = "mjpeg"
+    with pytest.raises(ValueError, match="H.264"):
+        experiment.load_experiment(fields)
+    lens["outputs"]["codec"] = "h264"
+    lens["output_size"] = [159, 96]
+    with pytest.raises(ValueError, match="偶数宽高"):
+        experiment.load_experiment(fields)
+    lens.pop("output_size")
+    lens["effects"] = {"rolling_shutter_s": .001}
+    with pytest.raises(ValueError, match="滚动快门"):
+        experiment.load_experiment(fields)
 
 
 def test_movie_and_exposure_bind_the_same_packet(tmp_path, lane):

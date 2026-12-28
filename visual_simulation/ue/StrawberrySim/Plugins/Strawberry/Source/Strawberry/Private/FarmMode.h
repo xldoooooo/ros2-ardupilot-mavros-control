@@ -28,6 +28,9 @@ struct FFarmCamera
     // Nominal 1/120 s, unity gain, daylight. Zero aperture disables depth of field.
     double ExposureUs = 8333.333, Gain = 1, WhiteBalanceK = 6500, Aperture = 0, FocusM = 1;
     double ReferenceEV = -8.65; // Native manual exposure bias at nominal shutter and gain.
+    // Frozen encoder settings. A zero rate leaves the original JPEG path unchanged.
+    int32 VideoFps = 0, VideoBitrate = 0;
+    bool bNavigation = false;
 };
 
 // A readback job owns this identity and pose even after the next state arrives.
@@ -39,6 +42,7 @@ struct FFarmCapture
     int32 Frame = 0;
     FVector Position = FVector::ZeroVector; // UE world centimetres, optical centre.
     FQuat Rotation = FQuat::Identity; // UE forward X, up Z. All joints already applied.
+    bool bGpuVideo = false, bRecord = false, bFirst = false, bGray = false, bJpeg = true;
 };
 
 struct FFarmFrame

@@ -247,7 +247,7 @@ def _bounce_digest(site, native):
 @contextmanager
 def session(site, layout_hash, rig, sensors, output, session_id, *, port=None, observer=False, mega=None,
             world=None, recorded=None, bounce=False, opaque=False, wpo_cm=None, world_shadows=False,
-            no_ssao=False, core_limit=None):
+            no_ssao=False, core_limit=None, direct=False):
     """Open one verified channel. A replay shares a private geometry binding with its reader."""
     from .sensor import capture_settings, viewer
 
@@ -265,6 +265,8 @@ def session(site, layout_hash, rig, sensors, output, session_id, *, port=None, o
                 native["requested_world_shadows"] = True
             if core_limit is not None:
                 native["requested_core_limit"] = core_limit
+            if direct:
+                native["requested_gpu_video"] = "nvenc-v1"
             if recorded is not None:
                 # The streaming reader may encounter its first declaration in a later row.
                 bind_geometry(recorded, native)
@@ -283,8 +285,8 @@ def session(site, layout_hash, rig, sensors, output, session_id, *, port=None, o
     names = "all" if sensors == "all" else ",".join(lenses)
     with viewer(site, names, output, port, camera_rig=snapshot, observer=observer, mega=mega,
                 bounce=bounce, opaque=opaque, wpo_cm=wpo_cm, world_shadows=world_shadows,
-                no_ssao=no_ssao, core_limit=core_limit) as channel:
-        mux = Multiplexer(channel.connection, site, layout_hash, rig["rig_hash"], lenses, session_id)
+                no_ssao=no_ssao, core_limit=core_limit, direct=direct) as channel:
+        mux = Multiplexer(channel.connection, site, layout_hash, rig["rig_hash"], lenses, session_id, direct=direct)
         try:
             yield mux
         finally:
@@ -296,7 +298,7 @@ class Backend:
     """SITL capture worker. The socket receiver completes each camera's own future."""
 
     def __init__(self, scene, rig, sensors, output, session_id, *, mega=None, opaque=False, wpo_cm=None,
-                 world_shadows=False, no_ssao=False, core_limit=None):
+                 world_shadows=False, no_ssao=False, core_limit=None, direct=False):
         self.scene, self.rig, self.sensors = scene, load_rig(rig), sensors
         self.output, self.session_id = Path(output).resolve(), session_id
         self.mega = mega
@@ -304,6 +306,7 @@ class Backend:
         self.world_shadows = world_shadows
         self.no_ssao = no_ssao
         self.core_limit = core_limit
+        self.direct = direct
         self.stack = ExitStack()
 
     def prepare(self):
@@ -328,8 +331,8 @@ class Backend:
                                                     self.session_id, mega=self.mega, world=world,
                                                     opaque=self.opaque, wpo_cm=self.wpo_cm,
                                                     world_shadows=self.world_shadows, no_ssao=self.no_ssao,
-                                                    core_limit=self.core_limit))
-        return "UE Vulkan V2"
+                                                    core_limit=self.core_limit, direct=self.direct))
+        return "UE Vulkan V2 NVENC" if self.direct else "UE Vulkan V2"
 
     def submit(self, frame, pose, t, drive, captures, gyro, *, gimbals=None):
         """Advance the entire drive prefix once, including intervals without an exposure."""

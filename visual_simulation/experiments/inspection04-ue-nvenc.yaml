@@ -1,0 +1,12 @@
+# Linux UE C4. The receiver requires a camera build advertising nvenc-v1.
+base: inspection04
+camera_rig: "04-ue-video"
+rig_video: nvenc
+video:
+  backend: ue
+  ue_mega: 2
+  ue_opaque: true
+  ue_wpo_cm: 220
+  ue_world_shadows: true
+  ue_no_ssao: true
+  ue_core_limit: 4

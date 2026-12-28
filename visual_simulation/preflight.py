@@ -134,7 +134,8 @@ def describe(spec, *, manual=False, output=None, missing=None):
             mode = options.get("rig_retention", "full")
             lines.append(f"巡检录像 · {mode} · {RIG_RETENTION[mode]}")
             if options.get("rig_video") == "nvenc":
-                lines.append("EGL 纹理直通 NVENC H.264 · 共享下视灰度 · 保留同步抓拍和逐帧索引")
+                renderer = "本机 Linux UE" if options["video"]["backend"] == "ue" else "EGL"
+                lines.append(f"{renderer} 纹理直通 NVENC H.264 · 共享下视灰度 · 保留同步抓拍和逐帧索引")
             elif mode != "full":
                 lines.append("仅精简录像镜头在录像期间留存的 JPEG，采样频率、逐帧处理和录像不变。")
         else:
