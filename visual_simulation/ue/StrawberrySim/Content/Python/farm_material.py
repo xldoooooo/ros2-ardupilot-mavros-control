@@ -286,11 +286,11 @@ def build(name, *, still=False):
                        Drive=scalar("Drive", 0, 110), Spectrum=node("VectorParameter", -1280, 275,
                            parameter_name="Spectrum", default_value=ue.LinearColor(1, .925, .98, 1))), "EMISSIVE_COLOR")
 
-    if name == "Farm":
-        # Editor-generated Nanite racks require a compiled material permutation.
+    if name == "Farm" or still:
+        # Editor-only Nanite pilots must use the same material as the ISMs.
         LIB.set_base_material_usage(material, ue.MaterialUsage.MATUSAGE_NANITE, True)
         if not LIB.has_material_usage(material, ue.MaterialUsage.MATUSAGE_NANITE):
-            raise RuntimeError("Nanite usage missing on the rack material")
+            raise RuntimeError(f"Nanite usage missing on {asset}")
     if crop or name == "Farm":
         LIB.set_base_material_usage(material, ue.MaterialUsage.MATUSAGE_INSTANCED_STATIC_MESHES, True)
     LIB.recompile_material(material)
@@ -330,6 +330,7 @@ def build_print():
 
 
 models = ("Farm", "Plant", "Berry", "Glass", "Shutter", "Optics")
+still_only = "-StillMaterials" in ue.SystemLibrary.get_command_line()
 if "-ShutterMaterial" in ue.SystemLibrary.get_command_line():
     models = ("Shutter",)
 elif "-RotorMaterials" in ue.SystemLibrary.get_command_line():
@@ -340,13 +341,14 @@ elif "-FixtureMaterials" in ue.SystemLibrary.get_command_line():
     models = ("Farm",)
 elif "-BerryMaterials" in ue.SystemLibrary.get_command_line():
     models = ("Berry",)
-elif "-CropMaterials" in ue.SystemLibrary.get_command_line():
+elif "-CropMaterials" in ue.SystemLibrary.get_command_line() or still_only:
     models = ("Plant", "Berry")
 elif "-SiteMaterials" in ue.SystemLibrary.get_command_line():
     models = ("Farm", "Plant", "Berry")
 if "Plant" in models and "Farm" in models:
     build_print()
 for model in models:
-    build(model)
+    if not still_only:
+        build(model)
     if model in ("Plant", "Berry"):
         build(model, still=True)

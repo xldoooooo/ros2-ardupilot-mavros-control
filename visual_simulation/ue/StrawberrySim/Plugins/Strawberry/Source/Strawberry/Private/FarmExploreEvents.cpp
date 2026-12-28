@@ -38,7 +38,7 @@ struct FFarmViewTrace
                       TEXT("sort_probe_tiles,async_light_samples,trace_group,async_rdg,async_lumen,async_diffuse,")
                       TEXT("light_level,light_min,light_max,light_count,plants_per_m,vigor,")
                       TEXT("raster,no_ray_tracing,rhi_rt,rhi_inline,rhi_shaders,rt_active,rt_shadows,reflections,mega_project,vsm,")
-                      TEXT("local_probes,ssr_quality,upload_pool_bytes,instance_occlusion\n");
+                      TEXT("local_probes,ssr_quality,upload_pool_bytes,instance_occlusion,instance_queries\n");
 
     void Capture(FPostOpaqueRenderParameters& View)
     {
@@ -168,7 +168,7 @@ public:
                     }
                 }
             }
-            Trace->Options += FString::Printf(TEXT(",%.6f,%.6f,%.6f,%d,%.6f,%.6f,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d\n"),
+            Trace->Options += FString::Printf(TEXT(",%.6f,%.6f,%.6f,%d,%.6f,%.6f,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d\n"),
                 Count ? Sum / Count : -1., Count ? Min : -1., Count ? Max : -1., Count,
                 Count ? Site->Map.PlantsPerM : -1., Count ? Site->Map.Display.Vigor : -1.,
                 int32(FarmRaster()), int32(FParse::Param(FCommandLine::Get(),TEXT("noraytracing"))),
@@ -176,7 +176,8 @@ public:
                 int32(IsRayTracingEnabled()), Read(TEXT("r.RayTracing.Shadows")), Read(TEXT("r.ReflectionMethod")),
                 Read(TEXT("r.MegaLights.EnableForProject")), Read(TEXT("r.Shadow.Virtual.Enable")),
                 FarmRaster() ? Read(TEXT("r.Farm.Probes")) : 0, Read(TEXT("r.SSR.Quality")),
-                Read(TEXT("d3d12.UploadHeap.BigBlock.PoolSize")), Read(TEXT("r.InstanceCulling.OcclusionCull")));
+                Read(TEXT("d3d12.UploadHeap.BigBlock.PoolSize")), Read(TEXT("r.InstanceCulling.OcclusionCull")),
+                Read(TEXT("r.InstanceCulling.OcclusionQueries")));
         }
 #if PLATFORM_WINDOWS
         if (Adapter)

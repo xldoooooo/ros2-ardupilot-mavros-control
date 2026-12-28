@@ -737,7 +737,7 @@ bool AFarmMode::Import(const FString& Folder)
         if (Nanite && !Aircraft && Image == TEXT("hall.jpg"))
         {
             UStaticMesh*& Rack = Racks.FindOrAdd(Mesh);
-            if (!Rack || !Baked.IsEmpty()) Rack = BuildRackMesh(*Section, Solid);
+            if (!Rack || !Baked.IsEmpty()) Rack = BuildFarmNanite(*Section, Solid);
             if (!Rack) return false;
             auto* Static = NewObject<UStaticMeshComponent>(this);
             Static->SetCollisionEnabled(ECollisionEnabled::NoCollision);

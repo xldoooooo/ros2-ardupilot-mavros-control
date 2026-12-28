@@ -81,28 +81,35 @@ struct FFarmRaster::FRenderState
     FVector4f Optics, Factors;
     int32 Lanes = 0;
     bool bWholeSite = false;
+    bool bGuardEdges = false;
     FVector2f Hood = FVector2f::ZeroVector;
     TRefCountPtr<FRDGPooledBuffer> Coefficients, Geometry, Gain;
     TRefCountPtr<IPooledRenderTarget> Bounce;
 };
 
 // A plant component spans several aisles. UE can reject its hidden instances
-// individually, but uses the PREVIOUS view's depth pyramid. A fast turn past
-// a rack can expose a whole aisle in a single frame. Bypass that history on
-// changes of camera, projection or viewpoint, without resetting TSR or motion.
+// individually, but uses the PREVIOUS view's depth pyramid. Allow continuous
+// yaw only with a conservative edge on that pyramid. Keep the displacement,
+// roll, camera-cut, lens and multi-view guards independent of yaw.
 struct FFarmRaster::FInstanceOcclusion
 {
     IConsoleVariable* Mode = IConsoleManager::Get().FindConsoleVariable(TEXT("r.InstanceCulling.OcclusionCull"));
     const FName Tag{TEXT("StrawberrySiteOcclusion")};
     int32 Applied = INDEX_NONE;
+    int32 QueryMode = INDEX_NONE;
+    const bool bTurn = !FParse::Param(FarmArguments(), TEXT("FarmLegacyTurn"));
+    IConsoleVariable* Queries = bTurn && !FParse::Param(FarmArguments(), TEXT("NoFarmQueries"))
+        ? IConsoleManager::Get().FindConsoleVariable(TEXT("r.InstanceCulling.OcclusionQueries")) : nullptr;
+    bool bGuard = false;
     int32 Stable = 0;
     const FSceneViewStateInterface* History = nullptr;
     FVector Eye = FVector::ZeroVector, Forward = FVector::ZeroVector, Up = FVector::ZeroVector;
     FMatrix Projection = FMatrix::Identity;
 
-    void Update(const FSceneViewFamily& Family)
+    void Update(const FSceneViewFamily& Family, TSharedRef<FRenderState, ESPMode::ThreadSafe> Render)
     {
         if (!Mode) return;
+        bool Guard = false;
         const FSceneView* View = Family.Views.Num() == 1 ? Family.Views[0] : nullptr;
         if (!View || View->bIsSceneCapture || !View->State || !View->IsPerspectiveProjection())
         {
@@ -117,12 +124,13 @@ struct FFarmRaster::FInstanceOcclusion
             const FVector Step = P - Eye;
             const double Advance = Step.Dot(D);
             const FVector Lateral = Step - D * Advance;
-            // Retreat opens both image borders, even with no change in angle.
-            // Ignore only sub-2 mm retreat. A quarter degree or 1 cm sideways
-            // also exposes new surfaces at the edges of the previous HZB.
+            // Limit centre motion to ~3.4% of image width, at most 3 degrees.
             constexpr double CosLimit = 0.9999904807; // cos(0.25 degrees)
+            const double Limit = FMath::Min(0.05235, 0.068 / FMath::Max(1., Lens.M[0][0]));
+            const double Facing = Forward.Dot(D);
+            Guard = bTurn && Facing < CosLimit;
             const bool Similar = History == View->State && !View->bCameraCut &&
-                Forward.Dot(D) >= CosLimit && Up.Dot(U) >= CosLimit &&
+                (Facing >= CosLimit || (Guard && Facing >= FMath::Cos(Limit))) && Up.Dot(U) >= CosLimit &&
                 Advance >= -.2 && Lateral.SizeSquared() <= 1. && Step.SizeSquared() <= 225. &&
                 Projection.Equals(Lens, 1.e-5);
             Stable = Similar ? FMath::Min(Stable + 1, 2) : 0;
@@ -133,14 +141,36 @@ struct FFarmRaster::FInstanceOcclusion
             Projection = Lens;
         }
         const int32 Enable = Stable >= 2;
-        if (Applied == Enable) return;
-        Applied = Enable;
-        Mode->Set(Enable, EConsoleVariableFlags(ECVF_SetByTemp | ECVF_Set_ReplaceExistingTag), Tag);
+        Guard &= Enable != 0;
+        if (Guard != bGuard)
+        {
+            bGuard = Guard;
+            ENQUEUE_RENDER_COMMAND(FarmTurnEdges)([Render, Guard](FRHICommandListImmediate&)
+            {
+                Render->bGuardEdges = Guard;
+            });
+        }
+        constexpr auto Flags = EConsoleVariableFlags(ECVF_SetByTemp | ECVF_Set_ReplaceExistingTag);
+        if (Applied != Enable)
+        {
+            Applied = Enable;
+            Mode->Set(Enable, Flags, Tag);
+        }
+        // A per-pixel box query is less conservative than the pyramid. Only
+        // spend that work on stable views. Discard the last pre-turn result
+        // on the render thread, before it can veto a guarded HZB result.
+        const int32 TestBoxes = Enable && !Guard;
+        if (Queries && QueryMode != TestBoxes)
+        {
+            QueryMode = TestBoxes;
+            Queries->Set(TestBoxes, Flags, Tag);
+        }
     }
 
     ~FInstanceOcclusion()
     {
         if (Mode && Applied != INDEX_NONE) Mode->Unset(ECVF_SetByTemp, Tag);
+        if (Queries && QueryMode != INDEX_NONE) Queries->Unset(ECVF_SetByTemp, Tag);
     }
 };
 
@@ -399,7 +429,7 @@ void FFarmRaster::SetupView(FSceneViewFamily& Family, FSceneView& View)
 
 void FFarmRaster::BeginRenderViewFamily(FSceneViewFamily& Family)
 {
-    if (Layout && InstanceOcclusion) InstanceOcclusion->Update(Family);
+    if (Layout && InstanceOcclusion) InstanceOcclusion->Update(Family, State);
     if (!Layout || !bDirty) return;
     bDirty = false;
     ENQUEUE_RENDER_COMMAND(FarmUpdateDrivers)([Render = State, Values = Drivers](FRHICommandListImmediate&) mutable
@@ -410,6 +440,13 @@ void FFarmRaster::BeginRenderViewFamily(FSceneViewFamily& Family)
     });
 }
 
+void FFarmRaster::PreRenderView_RenderThread(FRDGBuilder& Graph, FSceneView& View)
+{
+    if (State->bGuardEdges && View.State && !View.bCameraCut && !View.bIsSceneCapture &&
+        View.Family && View.Family->Views.Num() == 1 && View.Family->Views[0] == &View)
+        GuardFarmHZB(Graph, View);
+}
+
 void FFarmRaster::Close()
 {
     InstanceOcclusion.Reset();
@@ -418,6 +455,7 @@ void FFarmRaster::Close()
     ENQUEUE_RENDER_COMMAND(FarmReleaseLights)([Render = State](FRHICommandListImmediate&)
     {
         Render->Power.Reset();
+        Render->bGuardEdges = false;
         Render->Gain.SafeRelease();
         Render->Bounce.SafeRelease();
         Render->Coefficients.SafeRelease();

@@ -7,6 +7,7 @@
 #include "FarmLibrary.h"
 #include "FarmMarkings.h"
 #include "FarmMesh.h"
+#include "FarmNanite.h"
 #include "FarmMode.h"
 #include "FarmExplore.h"
 #include "FarmProfile.h"
@@ -309,7 +310,7 @@ struct FGroup
 UStaticMesh* Prototype(const FJsonObject& Part, const FJsonObject& Library,
                        FArchive& Geometry, UMaterialInterface* Parent, UMaterialInterface* Fruit,
                        int32 SingleLevel = INDEX_NONE, TArray<FVector2f>* Limits = nullptr,
-                       const FSeasonalCrop* Season = nullptr)
+                       const FSeasonalCrop* Season = nullptr, bool Nanite = false)
 {
     const auto& Meshes = Library.GetArrayField(TEXT("meshes"));
     TArray<int32> Ids{Part.GetIntegerField(TEXT("mesh"))};
@@ -387,6 +388,9 @@ UStaticMesh* Prototype(const FJsonObject& Part, const FJsonObject& Library,
         }
         Levels.Add(&Sections[I]);
     }
+#if WITH_EDITOR
+    if (Nanite) return BuildFarmNanite(Sections[0], Parent, Fruit);
+#endif
     return Fruit ? BuildFarmMesh(Levels, Parent, 4, Fruit) : BuildFarmMesh(Levels, Parent);
 }
 
@@ -427,6 +431,10 @@ void FFarmSite::FCrop::AddLevel(int32 Level, AActor& Owner, UStaticMesh* Mesh, U
     Levels[Level].Component = Batch;
     Levels[Level].Model = Level;
     Batch->RegisterComponent();
+#if WITH_EDITOR
+    if (Mesh->HasValidNaniteData())
+        UE_LOG(LogFarm, Display, TEXT("Built crop Nanite LOD%d"), Level);
+#endif
 }
 
 // Fine HWRT can only select the two double-sided shells. Keep the remaining
@@ -844,6 +852,8 @@ bool FFarmSite::Build(AFarmMode& Owner, FString& Error)
     if (bHardwareCrops && !FParse::Param(FarmArguments(), TEXT("FarmEagerPlants")))
         DeferredCrops = MakeShared<FDeferredCrops>();
     const int32 WarmLevels = DeferredCrops ? 2 : 4;
+    const bool TestNanite = WITH_EDITOR && Exhibit && Raster && bRestBatches &&
+        FParse::Param(FarmArguments(), TEXT("FarmNanitePlants"));
     TMap<FString, UStaticMesh*> Meshes;
     int64 FullTriangles = 0;
     for (auto& Entry : Groups)
@@ -875,7 +885,8 @@ bool FFarmSite::Build(AFarmMode& Owner, FString& Error)
                 // Keep the animated MIDs on the mesh, including while all its instances sleep.
                 Mesh = Prototype(*Group.Part, *Library, *Geometry, Crop ? Leaves : Solid,
                                  HasFruit ? Fruit : nullptr, Crop ? Level : INDEX_NONE,
-                                 (Family && TraceMotion) ? &Family->JointLimits : nullptr, Seasons.Find(Name));
+                                 (Family && TraceMotion) ? &Family->JointLimits : nullptr, Seasons.Find(Name),
+                                 TestNanite && Strawberry && Level < 2);
                 if (!Mesh) { Error = TEXT("无效网格  ") + Name; return false; }
                 // The low-detail trough seals the service channel with a
                 // single face. Keep the open recess and its occlusion until
@@ -989,6 +1000,9 @@ int32 FFarmSite::FCrop::MotionBatch(int32 Level, int32 Capacity, bool RayTracing
     Batch->SetCollisionEnabled(ECollisionEnabled::NoCollision);
     Batch->SetCanEverAffectNavigation(false);
     Batch->SetStaticMesh(Base->GetStaticMesh());
+#if WITH_EDITOR
+    if (Base->GetStaticMesh()->HasValidNaniteData()) Batch->SetForceDisableNanite(true);
+#endif
     Batch->SetRemoveSwap();
     Batch->SetNumCustomDataFloats(3);
     Batch->bEvaluateWorldPositionOffset = true;

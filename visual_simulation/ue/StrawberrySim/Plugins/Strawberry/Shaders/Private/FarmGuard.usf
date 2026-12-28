@@ -1,0 +1,20 @@
+#include "/Engine/Public/Platform.ush"
+
+RWTexture2D<float> FarmHistory;
+int4 FarmEdges;
+
+[numthreads(64, 1, 1)]
+void FarmGuardCS(uint i : SV_DispatchThreadID)
+{
+    int2 p = FarmEdges.xy + int(i);
+    if (p.x <= FarmEdges.z)
+    {
+        FarmHistory[int2(p.x, FarmEdges.y)] = 0;
+        if (FarmEdges.w != FarmEdges.y) FarmHistory[int2(p.x, FarmEdges.w)] = 0;
+    }
+    if (p.y > FarmEdges.y && p.y < FarmEdges.w)
+    {
+        FarmHistory[int2(FarmEdges.x, p.y)] = 0;
+        if (FarmEdges.z != FarmEdges.x) FarmHistory[int2(FarmEdges.z, p.y)] = 0;
+    }
+}

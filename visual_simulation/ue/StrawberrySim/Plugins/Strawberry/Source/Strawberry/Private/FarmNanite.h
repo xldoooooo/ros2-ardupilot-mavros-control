@@ -6,5 +6,6 @@
 class UStaticMesh;
 struct FProcMeshSection;
 #if WITH_EDITOR
-UStaticMesh* BuildRackMesh(const FProcMeshSection& Section, UMaterialInterface* Material);
+UStaticMesh* BuildFarmNanite(const FProcMeshSection& Section, UMaterialInterface* Material,
+                             UMaterialInterface* Fruit = nullptr);
 #endif

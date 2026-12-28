@@ -30,6 +30,8 @@ private:
 
     void SetupView(FSceneViewFamily& Family, FSceneView& View) override;
     void BeginRenderViewFamily(FSceneViewFamily& Family) override;
+    void PreRenderView_RenderThread(FRDGBuilder& Graph, FSceneView& View) override;
+    static void GuardFarmHZB(FRDGBuilder& Graph, FSceneView& View);
     void PostRenderBasePassDeferred_RenderThread(FRDGBuilder& Graph, FSceneView& View,
         const FRenderTargetBindingSlots& Targets, TRDGUniformBufferRef<FSceneTextureUniformParameters> Textures) override;
 };
