@@ -70,6 +70,7 @@ bash tests/run.sh --all
 
 - 航点面板选择 `waypoint-gui`；主窗口、操作面板及状态投影选择 `ground-gui`。
 - 共享主题、控件、阴影、窗口装饰及 Qt 替身选择 `gui`；CSV、协议等契约选择实际消费业务组。
+- 普通航点示例 `waypoints-example.csv` 选择 `waypoints`。带 Tag 的 `route-with-tags.csv` 还选择 `correction`，覆盖真实服务保存和回读。上传逻辑另覆盖 `flight`。
 - Odin 驱动触发运行、飞行和修正；导航切换与独立避障入口触发运行、飞行和航点。
 - 修改机载主节点会触发飞行、航点和视频，因为它发布视频事件；不触发独立 Tag 修正。
 - 配置按控制、导航、相机、修正及主机设置等实际消费者选择，不再把整个 `config/` 映射到全量。

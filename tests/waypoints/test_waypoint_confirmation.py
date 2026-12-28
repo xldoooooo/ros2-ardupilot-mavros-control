@@ -76,7 +76,17 @@ def test_manual_route_frozen_from_warning_through_receipt(manual_window, monkeyp
         (title, original, original, False, False, True, True)
         for title in ("实验组合警告", "确认执行航点任务")
     ]
-    assert sum("正在人工确认航点" in e.message for e in window._events.snapshot()) == 2
+    # 每次 02 拒绝还会产生一条带相同原因的 0D 巡检回执，分别核对两条路径。
+    rejections = [
+        e.message for e in window._events.snapshot()
+        if e.source == "upstream" and e.message.startswith("拒绝上位机命令 02")
+    ]
+    assert len(rejections) == 2 and all("正在人工确认航点" in message for message in rejections)
+    assert [args for name, args in window._upstream.calls if name == "failure"] == [
+        ("", "航线未被接受", False),
+        ("", "航线未被接受", False),
+        ("", "地面站手动接管", True),
+    ]
     assert window.workspace.execution.route is staged
     assert [args[0] for name, args in ros.calls if name == "waypoints"] == [original]
     ros.current_snapshot = replace(

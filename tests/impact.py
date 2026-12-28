@@ -111,6 +111,9 @@ RULES = {
         "upstream",
     ),
     "ground_station_core/waypoint_io.py": ("waypoints", "upstream"),
+    # 带标记的示例同时是机载配置回读集成测试的输入。
+    "examples/route-with-tags.csv": ("waypoints", "correction"),
+    "examples/waypoints-example.csv": ("waypoints",),
     "ground_station_core/upstream/*": ("upstream",),
     "ground_station_core/upstream/status_projector.py": ("upstream", "video"),
     "ground_station_core/upstream/mapping.py": ("upstream", "flight"),
@@ -124,7 +127,7 @@ RULES = {
     "ground_station_core/qt_ui/waypoint_preflight.py": ("ground-gui", "waypoint-gui"),
     "ground_station_core/qt_ui/tag_search.py": ("waypoint-gui", "ground-gui"),
     "ground_station_core/qt_ui/route_tag_table.py": ("waypoint-gui",),
-    "ground_station_core/route_tag_upload.py": ("waypoints", "flight"),
+    "ground_station_core/route_tag_upload.py": ("waypoints", "flight", "correction"),
     "ground_station_core/qt_ui/route_table.py": ("waypoint-gui",),
     "ground_station_core/qt_ui/route_workspace.py": ("waypoint-gui",),
     "ground_station_core/qt_ui/preview_tags.py": ("waypoint-gui",),
