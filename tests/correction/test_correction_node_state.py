@@ -764,6 +764,86 @@ def test_subscription_cleanup_failure_latches_resource_fault(
     assert "资源故障" in reason
 
 
+def test_shadow_never_blocks_or_changes_production_sampling(correction_node, monkeypatch):
+    """堵住后台线程，首码与后续校准仍可在 24 帧收敛并只提交正式窗口。"""
+    import json
+    import threading
+
+    from correction_service.detector import DetectionBatch, PoseDetection
+    from correction_service.geometry import (
+        configured_tag_from_standard,
+        world_tag_transform,
+    )
+    from correction_service.shared_camera import Frame
+    from nav_msgs.msg import Odometry
+
+    from correction_interfaces.srv import StartCorrection
+
+    node = correction_node
+    directory = node.config.logging.directory
+    monkeypatch.setattr(node, "_start_odometry_capture", lambda: None)
+    monkeypatch.setattr(node, "_start_image_capture", lambda: None)
+    monkeypatch.setattr(node, "_run_sampling_job", lambda job: None)
+    raw = Odometry()
+    raw.pose.pose.orientation.w = 1.
+    match = SimpleNamespace(message=raw, delta_ms=0., time_source="header")
+    monkeypatch.setattr(node._synchronizer, "match", lambda stamp: match)
+    node.config = replace(node.config, camera=replace(node.config.camera, max_capture_age_ms=5000))
+    release = threading.Event()
+    node._shadow.submit(release.wait, 5.)
+    try:
+        operations = (StartCorrection.Request.OPERATION_FIRST, StartCorrection.Request.OPERATION_NEXT)
+        for tag_id, op in enumerate(operations):
+            node._extnav.received_monotonic = time.monotonic()
+            response = node._on_start(StartCorrection.Request(
+                source_id="shadow-test", sequence=tag_id + 1, operation=op,
+                expected_tag_id=tag_id, window_size=5, apply=False,
+                expected_service_instance_id=node._service_instance_id,
+                expected_window_revision=node._window_revision,
+            ), StartCorrection.Response())
+            assert response.accepted, response.message
+            job = node._job
+            job.thread.join()
+            pose = (np.linalg.inv(node.config.t_fcu_camera) @ world_tag_transform(node.config.tags[tag_id])
+                    @ np.linalg.inv(configured_tag_from_standard()))
+            detection = PoseDetection(tag_id, pose, .1, np.zeros((4, 2)))
+            batch = DetectionBatch((tag_id,), (detection,), 1.)
+            monkeypatch.setattr(node, "_detector", SimpleNamespace(detect=lambda *_, b=batch: b))
+            start = node.get_clock().now().nanoseconds - 2_400_000_000
+            for index in range(24):
+                stamp = start + index * 100_000_000
+                node._process_image(job, Frame(index, stamp, stamp, b""), stamp)
+                assert job.snapshot.converged == (index == 23)
+                assert not job.candidate and node._window_revision == tag_id
+            node._freeze_candidate_locked(job)
+            job.resources_released = True
+            node._save_dry_run_and_finalize(job)
+            assert node._window_revision == tag_id + 1 and job.window_saved
+            assert job.candidate.keyframes[-1].samples_accepted == 24
+        official = node._saved_candidate
+        assert not list(directory.glob("shadow-*.jsonl"))
+    finally:
+        release.set()
+    node._shadow.close()
+    rows = [
+        json.loads(line) for path in sorted(directory.glob("shadow-*.jsonl"))
+        for line in path.read_text().splitlines()
+    ]
+    assert [row["operation"] for row in rows] == ["first", "next"]
+    assert node._saved_candidate is official and node._window_revision == 2
+    for row in rows:
+        assert row["formal"]["capture_s"] == pytest.approx(2.3)
+        assert row["success"] and row["diagnostic_complete"] and row["formal"]["samples"] == 24
+        assert [c["samples"] for c in row["checkpoints"]] == [12, 14, 16]
+        for c in row["checkpoints"]:
+            assert c["eligible"] and c["saved_s"] >= 0.
+            assert c["first_convergence"]["at_sample"] == c["samples"]
+            assert c["capture_s"] == pytest.approx((c["samples"] - 1) / 10)
+            assert c["delta"]["position_delta_m"] == pytest.approx(0.)
+            assert c["delta"]["yaw_delta_deg"] == pytest.approx(0.)
+        assert json.loads((directory / row["journal"]).read_text().splitlines()[-1])["event"] == "job_finished"
+
+
 def test_finished_job_elapsed_time_remains_frozen(
     correction_node, tmp_path: Path, monkeypatch
 ) -> None:

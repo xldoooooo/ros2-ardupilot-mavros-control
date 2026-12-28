@@ -64,6 +64,7 @@ from .geometry import (
     wrap_angle,
 )
 from .journal import JobJournal, configure_service_logger
+from .shadow import FIRST_CHECKPOINT, ShadowRun, ShadowWorker
 from .synchronizer import (
     is_apply_time_source_safe,
     stamp_to_nanoseconds,
@@ -185,6 +186,10 @@ class _Job:
     camera: Reader | None = None
     increment_window_on_apply: bool = True
     retrying_unknown: bool = False
+    shadow: ShadowRun | None = None
+    first_sample_ns: int = 0
+    convergence_elapsed_s: float | None = None
+    convergence_capture_s: float | None = None
 
 
 class CorrectionServiceNode(Node):
@@ -313,6 +318,11 @@ class CorrectionServiceNode(Node):
             self._on_set_calibration_owner,
         )
         self._tag_observer = TagObserver(self)
+        try:
+            self._shadow = ShadowWorker()
+        except (OSError, RuntimeError) as exc:
+            self._shadow = None
+            self.get_logger().warning(f"快速收敛验证未启动，正式采样不受影响：{exc}")
         self.create_timer(0.25, self._publish_status)
 
         self._audit.write(
@@ -797,6 +807,12 @@ class CorrectionServiceNode(Node):
                 application_state="pending" if request.apply else "not_requested",
                 message="正在启动下视相机",
             )
+            if self._shadow is not None:
+                # 固定启动时的正式窗口，避免任务结束或换窗后再读活动状态。
+                job.shadow = ShadowRun(
+                    job_id, expected_tag_id, job.odin_session_id, self.config,
+                    self._window, window_size, self._saved_candidate,
+                )
             self._job = job
             try:
                 self._start_odometry_capture()
@@ -1402,6 +1418,21 @@ class CorrectionServiceNode(Node):
             decode_time_ms=batch.decode_time_ms,
         )
         now = time.monotonic()
+        if job.shadow is not None:
+            if job.samples_accepted == 1:
+                job.first_sample_ns = image_stamp_ns
+            observe = job.samples_accepted >= FIRST_CHECKPOINT and not job.shadow.complete.is_set()
+            if observe or snapshot.converged:
+                elapsed = now - job.started_monotonic
+                capture = (image_stamp_ns - job.first_sample_ns) / 1e9
+                if snapshot.converged:
+                    job.convergence_elapsed_s = elapsed
+                    job.convergence_capture_s = capture
+                if observe:
+                    self._shadow.submit(
+                        job.shadow.checkpoint, job.samples_accepted, snapshot, elapsed,
+                        capture, job.samples_rejected, now,
+                    )
         if (
             now - job.last_summary_monotonic
             >= self.config.logging.sample_summary_period_seconds
@@ -2140,6 +2171,11 @@ class CorrectionServiceNode(Node):
             job.outcome,
         )
         self._publish_status()
+        if job.shadow is not None:
+            self._shadow.submit(
+                job.shadow.finish, job.journal.path, success, job.outcome, job.candidate,
+                job.snapshot, job.samples_accepted, job.convergence_elapsed_s, job.convergence_capture_s,
+            )
 
     def _make_result(self, job: _Job, success: bool) -> CorrectionResult:
         """把冻结操作状态转换为接口 2.0 可靠结果。"""
@@ -2566,6 +2602,8 @@ class CorrectionServiceNode(Node):
         self._stop_image_capture()
         self._stop_odometry_capture()
         self._synchronizer.shutdown()
+        if self._shadow is not None:
+            self._shadow.close()
 
 
 class _UserStopped(Exception):

@@ -367,6 +367,27 @@ ros2 topic echo --once /extnav/correction_status
 ros2 topic hz /odin1/odometry_highfreq_corrected
 ```
 
+## 12、14、16 帧后台对照
+
+[后台验证](correction_service/shadow.py)默认随校准节点启动。正式流程仍要求至少 24 个内点和 2 秒跨度。后台只读取同一作业已有的不可变估计快照，使用单个线程和有界队列。它不订阅图像或定位，不改变正式窗口，不发起应用。首码沿用单码 XY 和 yaw，后续码配合本次作业开始前的正式窗口重算配准，包含旧模型残差和 FIFO 淘汰前后的检查。之前的 Tag 不替换为快速结果。
+
+每次 FIRST 或 NEXT 发布正式终态后，在 `logging.directory` 另写 `shadow-YYYYMMDD.jsonl`，一行一个任务。用 `job_id` 和 `journal` 关联正式记录。只应用已保存结果不重复记录。队列满、磁盘故障或服务异常退出可能缺失诊断，排查时查看服务标准错误并核对正式作业数。
+
+- `formal` 记录实际样本数、内点数、收敛时刻和最终冻结的 `correction`，依次为 X、Y（米）和 yaw（弧度）。无正式候选时差异为空。
+- `checkpoints` 分别记录第 12、14、16 个已接纳样本当时的估计和 `reason`。对应最少内点数为 12、14、16，最小跨度为 1、1.25、1.5 秒。MAD 剔除、时间抖动等可能使当帧未达标。`first_convergence` 单独记录首次满足该档采样质量的结果及实际帧数 `at_sample`。配准拒绝后该档不再重试。`eligible` 仅表示估计与配准通过，不包含应用跳变检查和飞控融合。
+- `elapsed_s` 从作业开始计到处理该样本，`capture_s` 从第一个接纳样本的采集时间计到当前帧，`span_s` 仅计算当前内点跨度。`saved_s` 是正式与快速的收敛时差估计，不含应用和融合。`analysis_cpu_ms` 为后台处理该帧的线程 CPU 耗时。
+- `delta` 在正式结果的同一个 Odin Tag 中心比较两套变换，记录快速减正式的 `dx_m`、`dy_m`、`position_delta_m` 和跨 ±180° 归一的 `yaw_delta_deg`。`bound_m` 按 5、15、20 米半径给出任意方向的差异上界，等于中心差加上 `2 R |sin(Δyaw / 2)|`。这些值衡量与正式解的一致性，不能代替独立真值。
+
+以下示例用 jq 导出成功任务首次收敛的时间、位置差、航向差和航程差异上界。统计通过率时应另计未收敛、拒绝或缺失的任务。
+
+```bash
+jq -r 'select(.diagnostic_complete and .success) as $j | .checkpoints[] |
+  .samples as $n | .first_convergence | select(.eligible and .delta) |
+  [$j.job_id,$j.operation,$j.tag_id,$n,.at_sample,.capture_s,.saved_s,
+   .delta.position_delta_m,.delta.yaw_delta_deg,.delta.bound_m["5"],
+   .delta.bound_m["15"],.delta.bound_m["20"]] | @csv' shadow-*.jsonl
+```
+
 ## 日志与当前边界
 
 轮转服务日志和每任务 JSONL 位于所选 `logging.directory`。JSONL 记录实际配置
