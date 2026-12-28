@@ -1,0 +1,59 @@
+// Only the local exhibition slab gets room dimensions. Markings, hardware
+// and the original sample keep their own finish. Positions below are ENU m.
+[branch] if (FloorRoom.y > FloorRoom.x)
+{
+    struct FFloorWash
+    {
+        float Noise(float2 p)
+        {
+            uint2 cell = asuint(int2(floor(p)));
+            const uint2 stride = uint2(1597334677u, 3812015801u);
+            uint4 h = cell.x * stride.x + cell.y * stride.y
+                    + uint4(0u, stride.x, stride.y, stride.x + stride.y);
+            h = (h ^ (h >> 16)) * 2246822519u;
+            float4 a = float4(h >> 8) / 16777216.;
+            float2 f = frac(p);
+            f = f * f * (3. - 2. * f);
+            float2 rows = lerp(a.xz, a.yw, f.x);
+            return lerp(rows.x, rows.y, f.y);
+        }
+    } wash;
+    float2 p = WorldCm.xy * float2(.01, -.01);
+    // Overlapping broad passes and finer squeegee marks run across the
+    // 2.8 x 1.7 m slab boundaries, independently of the scanned grain.
+    float swath = wash.Noise(p * float2(.73, 1.93) + 5.21);
+    float sweep = wash.Noise(float2(p.x * 1.37, p.y * 18.7 + swath * 1.3) + 13.1);
+    float fleck = wash.Noise(float2(2.9 * p.x + p.y, 3.7 * p.y - p.x));
+    float wall = min(p.x - FloorRoom.x, FloorRoom.y - p.x);
+    float door = (1. - smoothstep(.24, 2.7, wall))
+               * (1. - smoothstep(.56, 1.77, abs(p.y - FloorRoom.z) + .19 * (swath - .5)));
+    float traffic = door, foot = 0.;
+    if (FloorGrid.x > 0.)
+    {
+        float aisle = p.y - FloorRows.z;
+        float span = 2. * (FloorRoom.z - FloorRows.z);
+        float centre = clamp(round(aisle / FloorGrid.x) * FloorGrid.x, 0., span);
+        float side = abs(aisle - centre);
+        float extent = min(p.x - FloorRows.x, FloorRows.y - p.x);
+        float lane = 1. - smoothstep(.28, .96, side / FloorGrid.y + .13 * (swath - .5));
+        traffic = max(door, lane * smoothstep(-1.18, .21, extent));
+
+        // Gloss stays lower within a hand's width of the column feet.
+        float x = clamp(p.x, FloorRows.x, FloorRows.y) - FloorRows.x;
+        float postX = FloorRows.x + round(x / FloorGrid.z) * FloorGrid.z;
+        float2 offset = float2(p.x - postX, side - FloorGrid.y);
+        foot = (1. - smoothstep(.0008, .019, dot(offset, offset))) * (.48 + .52 * sweep);
+    }
+
+    // Moderate sheen in open walkways. Keep the original narrow damp spots,
+    // expansion joints and dry pigment rather than adding a new water layer.
+    float buff = traffic * (.51 + .49 * sweep);
+    float gloss = smoothstep(.48, .85, .46 * swath + .34 * fleck + .20 * sweep);
+    float change = .047 * foot + .046 * (.5 - sweep) - .075 * buff
+                 - gloss * (.036 + .058 * traffic);
+    float dry = smoothstep(.29, .47, Relief.g) * (1. - smoothstep(.65, .80, Relief.g));
+    float roughness = lerp(Relief.g, max(.33, Relief.g + change), dry);
+    float tone = 1. + .036 * (swath - .5) + .018 * (fleck - .5)
+               - .019 * buff - .014 * gloss - .023 * foot;
+    return float4(saturate(Albedo * tone), clamp(roughness, .13, .95));
+}

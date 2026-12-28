@@ -9,6 +9,15 @@ class UMaterialInstanceDynamic;
 struct FFarmMap;
 struct FFarmSiteInstance;
 
+// Short edges of the aisle light. Both renderers use the same diffuser
+// and opening, independent of the spectrum of the plant lights.
+namespace FarmSiteLight
+{
+constexpr float TopCover = .25f;
+constexpr float HoodAngle = 17.f;
+constexpr float HoodLengthCm = 15.f;
+}
+
 class FFarmSiteLights
 {
 public:

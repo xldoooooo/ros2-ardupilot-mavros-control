@@ -9,6 +9,7 @@ from random import Random
 
 import numpy as np
 
+from . import soil
 from .hard_surface import Mesh, _grid, _unit
 
 # Measured from the aisle edge. The three close-set fixtures sit below the
@@ -24,8 +25,8 @@ _TOP = 12  # Six independently dimmable levels on either side, then the roof.
 class _Assembly(Mesh):
     """Model both racks from the aisle outwards, reflecting normals and winding together."""
 
-    def __init__(self, part, edge, z):
-        super().__init__()
+    def __init__(self, part, edge, z, *, formed=False):
+        super().__init__(formed=formed)
         self.part = part
         self.edge = edge
         self.z = z
@@ -63,6 +64,21 @@ def _bolt(m, x, y, z):
     m.add(rings[-1], (0, -1, 0), .5 + .5 * radial[:, ::2], "wire", [0, 1, 2, 0, 2, 3, 0, 3, 4, 0, 4, 5])
 
 
+def _fold_finish(section):
+    """Press marks follow the signed bend of the sheet, independent of its atlas UV."""
+    delta = np.diff(section, axis=0)
+    length = np.linalg.norm(delta, axis=1)
+    tangent = delta / length[:, None]
+    turn = np.zeros(len(section))
+    turn[1:-1] = (tangent[:-1, 0] * tangent[1:, 1] - tangent[1:, 0] * tangent[:-1, 1])
+    if np.array_equal(section[0], section[-1]):
+        turn[[0, -1]] = tangent[-1, 0] * tangent[0, 1] - tangent[-1, 1] * tangent[0, 0]
+    # Keep a sharp polished line on the fold without brightening a whole wide flat.
+    gain = np.minimum(1., .005 / length)
+    bend = np.stack((turn[:-1], turn[1:], turn[1:], turn[:-1]), axis=1) * gain[:, None]
+    return np.maximum(bend[..., None] * [1., -1.], 0.)
+
+
 def _fold(m, a, b, center, profile, tile, *, across=False, kind=None, pitch=.30):
     """Sweep a folded sheet along X or Y. The section is specified in millimetres."""
     section = np.asarray(center) + .001 * np.asarray(profile)
@@ -81,7 +97,11 @@ def _fold(m, a, b, center, profile, tile, *, across=False, kind=None, pitch=.30)
     if across:
         xyz = xyz[:, :, ::-1, :][..., [1, 0, 2]]
         uv = uv[:, :, ::-1]
-    m.quad(xyz, tile, kind=kind, uv=uv.reshape(-1, 4, 2))
+    form = None
+    if m.formed:
+        band = _fold_finish(section)
+        form = np.broadcast_to(band[:, ::-1] if across else band, uv.shape).reshape(-1, 4, 2)
+    m.quad(xyz, tile, kind=kind, uv=uv.reshape(-1, 4, 2), form=form)
 
 
 def _channel(m, a, b, y, z, depth, height, tile, radius=.0014, bevel=0.):
@@ -249,7 +269,7 @@ def _fibres(m, patches, rng):
     n = len(patches)
     turn = (np.arange(3) + rng.integers(0, 3, (n, 1))) % 3
     p = patches[np.arange(n)[:, None], turn]
-    t = np.linspace(0, 1, 5)
+    t = np.linspace(0, 1, 4)
     arch = np.sin(t * pi)
     u = .11 + t * rng.uniform(.49, .67, (n, 1))
     v = .12 + arch * rng.uniform(-.07, .18, (n, 1))
@@ -269,104 +289,59 @@ def _root(m, origin, tri, rng):
     dx = rng.uniform(.009, .023) * rng.choice((-1, 1))
     end = rng.uniform(.043, .064)
     offset = .008 * np.sign(dx)
-    path = origin + _curve((offset, .005), (dx * 1.5, .019), (offset, .023), (dx, end), 9)
-    edge = np.roll(tri, -1, axis=1) - tri
-    rel = path[:, None, None] - tri[None, :, :, :2]
-    area = edge[..., 0] * rel[..., 1] - edge[..., 1] * rel[..., 0]
-    support = np.argmax(area.min(axis=2), axis=1)
-    weights = np.roll(area[np.arange(len(path)), support], -1, axis=1)
-    height = (tri[support, :, 2] * weights).sum(axis=1) / weights.sum(axis=1)
-    height += np.array([-1.2, -.3, .42, .54, .3, -.38, .03, .4, -.1, -1.]) * .001
-    m.tube(np.column_stack((path, height)), .00042, "wrap", 5, caps=False)
+    path = origin + _curve((offset, .005), (dx * 1.5, .019), (offset, .023), (dx, end), 6)
+    height = soil.grade(tri, path) + np.array([-1.2, .12, .54, -.38, .4, -.1, -1.]) * .001
+    m.tube(np.column_stack((path, height)), .00042, "wrap", 4, caps=False)
 
 
-def _soil(m, rim, roots, seed):
+def _soil(m, rim, roots, seed, *, fed=False):
     """Seat a gently uneven bed in the actual rounded opening of the tub."""
     rng = np.random.default_rng(seed)
     lo, hi = rim.min(axis=0), rim.max(axis=0)
-    center = (lo + hi) * .5
-    radius = rim[0, 0] - rim[4, 0]
-    # The two outer lines on each side sample the rolled corners precisely.
-    axes = [np.r_[a, a + radius / 2, np.linspace(a + radius, b - radius, 11), b - radius / 2, b]
-            for a, b in zip(lo, hi)]
-    xy = np.stack(np.meshgrid(*axes, indexing="ij"), axis=2)
-    last = len(xy) - 1
-    corner = np.array([[last, last - 2], [last, last - 1], [last, last], [last - 1, last], [last - 2, last]])
-    for arc in rim.reshape(4, 5, 2):
-        xy[tuple(corner.T)] = arc
-        corner = np.column_stack((last - corner[:, 1], corner[:, 0]))
-    middle = xy[3:-3, 3:-3]
-    middle += rng.uniform(-.008, .008, middle.shape)
-    xy[last // 2, :, 0] = center[0]
-    xy[:, last // 2, 1] = center[1]
-    relief = np.sin(xy[..., 0] * 37) * np.cos(xy[..., 1] * 31 + rng.uniform(0, tau))
-    h = np.zeros(xy.shape[:2])
-    h[1:-1, 1:-1] = .0011 * relief[1:-1, 1:-1] + rng.uniform(-.0009, .0009, (last - 1, last - 1))
-    xyz = np.dstack((xy, -.006 + h))
-    normal = _unit(np.cross(*np.gradient(xyz, axis=(0, 1))))
-    # Mirror the 312.5 mm soil scan across each pot, with a small variation in placement and grain.
-    pitch = np.maximum(rng.uniform(.304, .339, 2), (hi - lo) / 1.86)
-    local = (xy - center) / pitch
-    phase = rng.uniform(0, tau, 2)
-    warp = .026 * np.sin(6 * local[..., ::-1] + 3 * local + phase)
-    uv = np.abs(local) + warp + rng.uniform(.028, .041, 2)
-    uv = np.where(rng.integers(0, 2, 2), uv, 1 - uv)
-    faces = _grid(*h.shape)
-    if rng.random() < .5:
-        uv = uv[..., ::-1]
-    m.add(xyz, normal, uv, "earth", faces)
-
-    # Sample a few triangular footprints. Barycentrics keep each clod embedded in a single face.
-    tri = xyz.reshape(-1, 3)[faces.reshape(-1, 3)]
-    eligible = np.all((tri[:, :, :2] > lo + .026) & (tri[:, :, :2] < hi - .026), axis=(1, 2))
+    tri = soil.surface(m, lo, hi, seed, rim=rim, fed=fed)
+    centres = tri[:, :, :2].mean(axis=1)
+    margin = np.minimum(centres - lo, hi - centres).min(axis=1)
     # Keep loose material away from the crowns. They emerge from the soil itself.
-    gap = tri.mean(axis=1)[:, None, :2] - roots
-    clear = eligible & np.all(np.sum(gap**2, axis=2) > .047**2, axis=1)
+    gap = centres[:, None] - roots
+    distance_sq = np.sum(gap**2, axis=2)
+    clear = (margin > .030) & np.all(distance_sq > .047**2, axis=1)
     # Each rear shoot sends a runner straight back to a second crown. Leave a
     # strip of undisturbed coir beneath that stem as well as around the first.
     runners = roots[roots[:, 1] > .245, 0]
     span = (tri[..., 0].min(axis=1)[:, None] < runners + .006) & (
         tri[..., 0].max(axis=1)[:, None] > runners - .006)
-    clear &= ~(span.any(axis=1) & (tri[..., 1].max(axis=1) > .24) & (tri[..., 1].min(axis=1) < .504))
-    open_faces = np.flatnonzero(clear)
-    strands = rng.choice(open_faces, min(len(open_faces), rng.integers(16, 24)), replace=False)
+    runner = span.any(axis=1) & (tri[..., 1].max(axis=1) > .24) & (tri[..., 1].min(axis=1) < .504)
+    clear &= ~runner
+    # Reserve space for the fallen pieces before adding curls and coarse clods.
+    open_faces = rng.permutation(np.flatnonzero(clear))
+    litter = soil.litter(m, tri, tri[open_faces], rng)
+    free = np.all(np.linalg.norm(centres[:, None] - litter, axis=2) > .040, axis=1)
+    strands = open_faces[free[open_faces]][:rng.integers(9, 17)]
     _fibres(m, tri[strands], rng)
     candidates = roots[np.all((roots > lo + [.035, 0]) & (roots < hi - [.035, .074]), axis=1)]
     if len(candidates):
         _root(m, candidates[np.argmax(candidates[:, 1])], tri, rng)
-    bark = min(len(open_faces) // 2, rng.integers(7, 13))
-    grains = rng.choice(open_faces, min(len(open_faces), bark + rng.integers(16, 24)), replace=False)
-    eligible[grains] = False
-    clods = rng.choice(np.flatnonzero(eligible), min(33, int(eligible.sum())), replace=False)
-    patches = tri[np.r_[clods, grains]]
-    angle = np.arange(6) * tau / 6 + rng.uniform(0, tau, (len(patches), 1))
-    u = 1 / 3 + np.cos(angle) * rng.uniform(.09, .226, angle.shape)
-    v = 1 / 3 + np.sin(angle) * rng.uniform(.045, .115, angle.shape)
-    base = np.stack((1 - u - v, u, v), axis=-1) @ patches
-    apex = patches.mean(axis=1)
-    weight = rng.dirichlet([1, 1, 1], len(grains))
-    offset = np.einsum("ij,ijk->ik", weight, tri[grains])
-    size = rng.uniform(.32, .63, (len(grains), 1))
-    extra = slice(len(clods), None)
-    base[extra] = offset[:, None] + (base[extra] - offset[:, None]) * size[:, None]
-    apex[extra] = offset + (apex[extra] - offset) * size
-    base[..., 2] -= .0003
-    apex[:, 2] += rng.uniform(.001, .0018, len(apex))
-    apex[extra, 2] = np.minimum(apex[extra, 2] + .0005, -.0023)
-    wedges = np.stack((np.broadcast_to(apex[:, None], base.shape), base, np.roll(base, -1, axis=1)), axis=2)
-    n = _unit(np.cross(wedges[:, :, 1] - wedges[:, :, 0], wedges[:, :, 2] - wedges[:, :, 0]))
-    shift = rng.uniform(.10, .90, (len(patches), 1, 1, 2))
-    tex = wedges[..., :2] - apex[:, None, None, :2]
-    start = 0
-    for stop, tile, pitch in ((len(clods), "earth", .3125), (len(clods) + bark, "wood", .24),
-                              (len(patches), "bin", .012)):
-        sl = slice(start, stop)
-        uv = shift[sl] + tex[sl] / pitch
-        m.add(wedges[sl], n[sl, :, None], 1 - abs(1 - uv % 2), tile, np.arange(wedges[sl].size // 3))
-        start = stop
+    # Grain density varies both within a patch and between pots.
+    available = np.flatnonzero(free & (margin > .019))
+    if not len(available):
+        return
+    spots = centres[rng.choice(available, rng.integers(3, 9))]
+    distance = np.linalg.norm(centres[available, None] - spots, axis=2).min(axis=1)
+    weight = .09 + np.exp(-(distance / rng.uniform(.028, .075))**2)
+    order = rng.choice(available, len(available), replace=False, p=weight / weight.sum())
+    large = order[(margin[order] > .032) & ~runner[order] & np.all(distance_sq[order] > .027**2, axis=1)]
+    clods = large[:rng.integers(12, 20)]
+    bark = large[len(clods):len(clods) + rng.integers(5, 10)]
+    small = order[~np.isin(order, np.r_[clods, bark])]
+    grains = small[:rng.integers(14, 26)]
+    crumbs = small[len(grains):len(grains) + rng.integers(11, 22)]
+    soil.scatter(m, tri, tri[clods], rng, "earth", (.0045, .014), (.48, .93), .14, coarse=True)
+    soil.scatter(m, tri, tri[crumbs], rng, "earth", (.002, .006), (.51, .95), .09)
+    soil.scatter(m, tri, tri[bark], rng, "wood", (.004, .011), (.2, .47), .10)
+    soil.scatter(m, tri, tri[grains], rng, "bin", (.0015, .004), (.62, 1.), .045)
 
 
-def _pot(m, left, right, back, roots, rng):
+def _pot(m, left, right, back, roots, rng, *, soil_seed=None):
     """Tapered, rounded hydroponic tub, rolled lip and substrate."""
     x, y = (left + right) / 2, (.106 + back) / 2
     half = np.array([(right - left) / 2 - .012, y - .106])
@@ -382,6 +357,9 @@ def _pot(m, left, right, back, roots, rng):
     inset = .0015
     profile = [(-.097, -.009), (-.012, 0), (-.010, .002), (-.010, .0055),
                (-.008, .007), (-.004, .007), (-.002, .005), (-.002, -.001), (-.006, -inset)]
+    # The inside shoulder catches a narrow mineral line. The upper roll is wiped clean.
+    lip = [(0, 0), (0, .22), (0, .78), (.12, .14), (.48, 0),
+           (.58, 0), (.91, 0), (.38, 0), (0, .89)]
     xy = (x, y) + radial * .017 + sign * (half - .017)
     # Mirror the PVC wear every 240 mm, interpolating across corners and along flats.
     u = np.r_[0, np.cumsum(np.linalg.norm(np.diff(xy, axis=0), axis=1))]
@@ -409,9 +387,11 @@ def _pot(m, left, right, back, roots, rng):
         else:
             uv[..., 1] = 1, 0
         tile = "shell" if j else rng.choice(("shell", "shell", "shell", "carton5"))
-        m.add(points, normal[:, None], uv, tile, _grid(*points.shape[:2]))
+        m.add(points, normal[:, None], uv, tile, _grid(*points.shape[:2]), form=lip[j:j + 2])
     # Exclude the seam copy to keep both end faces non-degenerate.
-    _soil(m, (xy - radial * inset)[:-1], roots, rng.getrandbits(32))
+    seed = rng.getrandbits(32)  # Keep the draw for subsequent labels and drip lines.
+    _soil(m, (xy - radial * inset)[:-1], roots, seed if soil_seed is None else soil_seed,
+          fed=soil_seed is not None)
     ring = (xy - radial * .009)[:-1]
     cap = np.column_stack((ring, np.full(len(ring), -.097)))
     fan = np.array([(0, j + 1, j) for j in range(1, len(ring) - 1)])
@@ -598,6 +578,8 @@ def _splice(m, at):
     # Millimetres along the pipe and from its centre. The two ends seat on the 44 mm tube.
     section = [(-22, 21.88), (-21, 23.8), (-18, 23.8), (-17, 23.55),
                (-7.5, 23.55), (-7, 24.25), (13.5, 24.25), (14.7, 21.88)]
+    socket = [(0, .84), (.79, 0), (.32, 0), (0, .34),
+              (0, .53), (.52, 0), (.67, 0), (0, .88)]
     theta = np.arange(25)[:, None] * (tau / 24)
     x, r = .001 * np.asarray(section).T
     radius = .022 + (r - .022) * np.clip((1 - np.cos(theta)) * 1.6, 0, 1)
@@ -608,7 +590,8 @@ def _splice(m, at):
     uv = np.stack(np.meshgrid(.37 + x / .138, np.linspace(0, 1, len(theta))), axis=2)
     for a, b, tile in ((0, 3, "tray"), (3, 4, "duct"), (4, 7, "tray")):
         strip = np.s_[:, a:b + 1]
-        m.add(xyz[strip], normal[strip], uv[strip], tile, _grid(len(theta), b - a + 1))
+        m.add(xyz[strip], normal[strip], uv[strip], tile, _grid(len(theta), b - a + 1),
+              form=socket[a:b + 1])
 
 
 def _bed(m, a, b, depth, roots, rng, ends):
@@ -753,12 +736,14 @@ def _slot_row(m, x, lo, hi, tile, scuff, row, mirror):
     front, pressed = contour(rolled, 0), contour(limits, .00045)
     back = pressed * (.94, 1., .93) + (0, .00185, .0014)
     walls = np.stack((pressed, np.roll(pressed, -1, 1), np.roll(back, -1, 1), back), axis=2)
-    m.quad(walls + (x, .001, lo), "carton4" if scuff else "duct")
+    m.quad(walls + (x, .001, lo), "carton4" if scuff else "duct",
+           form=[(0, .18), (0, .18), (0, .88), (0, .88)])
     rim = np.stack((front, np.roll(front, -1, 1), np.roll(pressed, -1, 1), pressed), axis=2)
     for side, strip in zip((1, -1), rim):
         finish = "carton4" if scuff * side > .75 else "carton7" if scuff else "metal"
         uv = strip[..., ::2] * [43 * side, -37] + [.04, 1.22]
-        m.quad(strip + (x, .001, lo), finish, uv=uv)
+        m.quad(strip + (x, .001, lo), finish, uv=uv,
+               form=[(.46, 0), (.46, 0), (1, 0), (1, 0)])
 
 
 def _post_flanks(m, x, h):
@@ -774,9 +759,11 @@ def _post_flanks(m, x, h):
     uv[..., 0] = np.stack((arc[:-1], arc[1:], arc[1:], arc[:-1]), axis=1)
     uv[..., 1] = [1, 1, 0, 0]
     uv[1::2, ..., 1] = 1 - uv[1::2, ..., 1]
+    folds = _fold_finish(p) if m.formed else None
     for side in (-1, 1):
         points = (x, 0, 0) + xyz[:, :, ::side] * [side, 1, 1]
-        m.quad(points, "panel", kind=1, uv=uv[:, :, ::side].reshape(-1, 4, 2))
+        form = np.broadcast_to(folds[:, ::side], uv.shape).reshape(-1, 4, 2) if m.formed else None
+        m.quad(points, "panel", kind=1, uv=uv[:, :, ::side].reshape(-1, 4, 2), form=form)
         uv[..., 0] = 1 - uv[..., 0]
 
 

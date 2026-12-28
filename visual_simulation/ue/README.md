@@ -13,8 +13,9 @@
 使用带渲染选项的独立包时，`ExploreRaster.cmd` 选择实时光栅，`ExploreHardware.cmd` 选择硬件光追。两种入口共用原有场地与装配。灯路编辑、首次计算和缓存恢复见[实时光栅说明](raster.md)。桌面帧率按[实显路线](raster-metrics.md)单独测量。科研相机仍由实验配置指定装配、曝光与成像程序。多廊科研回放可离线[检查架底反射](bake.md#多廊原生回放的反射诊断)。
 
 - 在“设置 → 场景设置”里查看俯视图、调整栽培架、作物和标记。“新建与示例”提供两厂及小型示例。编辑与保存作用于副本，应用时重新校验布局。
+- 在“设置 → 场景设置 → 作物”调整全厂草莓的结果率、开花率、成熟度和老枯叶比例。可点加减号或直接输入百分数，选“应用与预览”查看。“花果与老叶 → 恢复默认”只重置这四项。花果和成熟度以 50% 为标准，老枯叶默认取下部内侧候选叶的 15%。这些参数只用于本地展示，[分布与参数范围](site_art.md#草莓展示参数)详见部件库说明。
 - 在“飞行器 → 传感器与载荷”里调整镜头和支架。详见[装配与预览](rig-editor.md)。
-- 选择“最高画质”，单独设置输出分辨率，进入全厂后在“灯光控制”中选择全厂、全开。全开只改灯路。默认富阳每米 5 株，长势 0.5，画质预设不会改株距或长势。
+- 富阳和建德全厂默认补光灯 100%、顶灯 40%。需要把顶灯也调至 100% 时，在“灯光控制”中选择全厂、全开。画质和输出分辨率单独设置。默认富阳每米 5 株，长势 0.5，画质预设不会改株距或长势。
 - 参见[全场数据、分卷回放与复验](full-site.md)、[展示模型库](site_art.md)、[作物](crops.md)及[字体子集](menu_fonts.md)。
 
 ## 富阳六米样板独立运行
@@ -144,10 +145,11 @@ HZ 本地修改作物或旋翼材质时，可只重建涉及的材质图。各�
 
 ~~~powershell
 & $run -Runs $runs -Name "crop-mat-$id" -Materials -Options @('-CropMaterials')
+& $run -Runs $runs -Name "fixture-mat-$id" -Materials -Options @('-FixtureMaterials')
 & $run -Runs $runs -Name "shutter-mat-$id" -Materials -Options @('-ShutterMaterial')
 ~~~
 
-前一条生成 `M_Plant` 和 `M_Berry`，后一条生成 `M_Shutter`。只有展示模式预置桨盘并开启前层漫反射，科研输出不使用该桨盘。
+作物命令同时生成 `M_Plant`、`M_Berry` 和各自的 `Still` 静止材质，四个资源须一起更新。设备命令生成 `M_Farm`，末条生成 `M_Shutter`。只有展示模式预置桨盘并开启前层漫反射，科研输出不使用该桨盘。
 
 [run.ps1](StrawberrySim/Source/run.ps1) 增量编译 Editor，在真实 DX12 设备上离屏渲染。核对 `render.rc`、`render.log` 中的适配器和 LogFarm、`options.txt`、`frames.csv` 以及原图。连接中断后可用 `run_farm_hz --get --run "bay-$id"` 取回已完成轮次。上传全厂数据后重跑下列命令。
 

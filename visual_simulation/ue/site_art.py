@@ -14,7 +14,7 @@ import numpy as np
 from .crops import crop_patch
 from .export import SLAB, _quad_mesh, _write_geometry
 from .site_floor_fuyang import fuyang_hardware
-from .site_racks import DEPTH, rack_modules
+from .site_racks import DEPTH, rack_modules, soil_variants
 from .site_room import room_modules
 from .surface import SLAB_PPM, _concrete, _maps, _write
 
@@ -26,6 +26,15 @@ GUTTER = 16
 FINISHES = 3
 VARIANTS = 6
 SINGLES = 3
+# Even slots carry two crowns, odd slots three. The middle four are
+# vegetative and flowering-only pairs, the outer two have ripe trusses.
+TRUSS_SEEDS = (14, 219, 116, 393, 112, 35)
+TRUSS_COMPACTNESS = (.64, .06, .93, .72, .12, .36)
+LEAF_COMPACTNESS = (.88, .56, .70, .96, .54, .80)
+# Distance in metres withdrawn from the 55 mm limit. A short crown may
+# reach out and a tall one can leave a strip of exposed substrate.
+LEAF_SETBACK = (.015, .068, .043, .014, .074, .058)
+TRUSS_SETBACK = (.003, .052, .068, .005, .000, .070)
 SLAB_PIXELS = tuple(n - 2 * GUTTER for n in SWATCH)
 
 
@@ -127,20 +136,39 @@ def _floors():
             yield name, [(v, ids)], {"texture": "slab.jpg"}
 
 
-def _plants():
-    for species in ("strawberry", "lettuce", "tomato"):
+def _plants(*, leaf_pose=0):
+    species_list = ("strawberry",) if leaf_pose else ("strawberry", "lettuce", "tomato")
+    suffix = "-leaf" if leaf_pose else ""
+    for species in species_list:
         for tier, density in enumerate((0., .5, 1.)):
-            for seed in range(VARIANTS + SINGLES):
+            for seed in range(VARIANTS if leaf_pose else VARIANTS + SINGLES):
                 length = .50 if seed < VARIANTS else .25
-                levels, metadata = crop_patch(crop=species, density=density, seed=seed, length=length, depth=DEPTH / 2)
-                yield f"crop-{species}-{tier}-{seed}", levels, metadata
+                compact = LEAF_COMPACTNESS[seed] if leaf_pose else 0.
+                levels, metadata = crop_patch(crop=species, density=density, seed=seed, length=length,
+                                              depth=DEPTH / 2, leaf_pose=leaf_pose, compactness=compact,
+                                              setback=LEAF_SETBACK[seed] if leaf_pose else 0.)
+                if species == "strawberry" and length == .50:
+                    metadata["compactness"] = compact
+                yield f"crop-{species}-{tier}-{seed}{suffix}", levels, metadata
+
+
+def _harvest():
+    for tier, density in enumerate((0., .5, 1.)):
+        for slot, seed in enumerate(TRUSS_SEEDS):
+            compact = TRUSS_COMPACTNESS[slot]
+            levels, metadata = crop_patch(seed=seed, density=density, depth=DEPTH / 2, compactness=compact,
+                                          setback=TRUSS_SETBACK[slot])
+            metadata["compactness"] = compact
+            yield f"crop-strawberry-{tier}-{slot}-truss", levels, metadata
 
 
 def library():
     """Collect the geometry once per prototype. No physical joint table is allocated here."""
     parts, meshes = [], []
-    for source in (rack_modules, room_modules, _floors, _plants, fuyang_hardware):
-        for name, levels, metadata in source():
+    # Append optional poses last so existing prototype indices stay stable.
+    for source in (rack_modules(), room_modules(), _floors(), _plants(), fuyang_hardware(), _plants(leaf_pose=1),
+                   _harvest(), soil_variants()):
+        for name, levels, metadata in source:
             first = len(meshes)
             count = len(metadata.get("joints", ()))
             for v, ids in levels:
@@ -155,7 +183,8 @@ def library():
             parts.append(part | metadata)
     manifest = dict(schema_version=1, library="site-art-v1", units="m", parts=parts, meshes=[],
                     bay_length_m=2., rack_depth_m=DEPTH, patch_length_m=.5, variants=VARIANTS,
-                    floor_size_m=list(FLOOR_SIZE), finishes=FINISHES, single_variants=SINGLES)
+                    floor_size_m=list(FLOOR_SIZE), finishes=FINISHES, single_variants=SINGLES,
+                    strawberry_leaf_poses=2, strawberry_truss_seeds=list(TRUSS_SEEDS))
     return manifest, meshes
 
 

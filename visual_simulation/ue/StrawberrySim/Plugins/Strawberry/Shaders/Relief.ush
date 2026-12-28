@@ -1,6 +1,7 @@
 // Surface gradients in cm avoid inventing UV tangents across seams and mirrored shells.
 float3 n = normalize(Parameters.TangentToWorld[2].xyz);
 float3 x = ddx(PointCm), y = ddy(PointCm);
+#if FARM_BENDING
 // Rotate smooth shading with the deformed triangle before adding microscopic relief.
 float3 rest = cross(ddx(RestCm), ddy(RestCm));
 float3 bent = cross(x, y);
@@ -9,6 +10,7 @@ bent *= rsqrt(max(dot(bent, bent), 1.e-20));
 float3 v = cross(rest, bent);
 float3 dn = cross(v, n);
 n = normalize(n + dn + cross(v, dn) / max(1 + dot(rest, bent), 1.e-4));
+#endif
 float3 a = cross(y, n), b = cross(n, x);
 float det = dot(x, a);
 float3 grad;
@@ -17,12 +19,15 @@ float cell = dot(floor(Coord * 8), float2(1,8));
 float scale = Kind.y == 5 ? .18 : (Kind.y == 3 || Kind.y == 13) ? .075 : .008;
 #if FARM_PLANT
 if (cell >= 48 && cell <= 51) scale = lerp(scale, .125, Exhibit);
+// The same scanned groove is raised on the reverse of the thin blade.
+scale = lerp(scale, Kind.y == 13 ? -.115 : .172, Blade);
 #else
 // Displacement range in cm. The height channels are calibrated per scan.
 if (Hall > 0)
 {
     if (cell == 1 || cell == 2 || cell == 10) scale = .012;
     if (cell == 11 || cell == 40 || (cell >= 28 && cell <= 31)) scale = .016;
+    if (cell == 58) scale = .021;
     if (cell == 20 || cell == 23) scale = .025;
     if (cell == 16 || cell == 57) scale = .25;
 }
@@ -41,10 +46,28 @@ float sampleScale = cell == 62 ? .075 : scale;
 float sampleScale = .035;
 #endif
 {
-    float hx = Texture2DSampleGrad(Heights, HeightsSampler, Coord + .5 * du, du, dv).r
-             - Texture2DSampleGrad(Heights, HeightsSampler, Coord - .5 * du, du, dv).r;
-    float hy = Texture2DSampleGrad(Heights, HeightsSampler, Coord + .5 * dv, du, dv).r
-             - Texture2DSampleGrad(Heights, HeightsSampler, Coord - .5 * dv, du, dv).r;
+    float hx = 0., hy = 0.;
+#if FARM_SKIN
+    [branch] if (MacroUV.z < 1.)
+#endif
+    {
+        hx = Texture2DSampleGrad(Heights, HeightsSampler, Coord + .5 * du, du, dv).r
+           - Texture2DSampleGrad(Heights, HeightsSampler, Coord - .5 * du, du, dv).r;
+        hy = Texture2DSampleGrad(Heights, HeightsSampler, Coord + .5 * dv, du, dv).r
+           - Texture2DSampleGrad(Heights, HeightsSampler, Coord - .5 * dv, du, dv).r;
+    }
+#if FARM_SKIN
+    [branch] if (MacroUV.z > 0.)
+    {
+        float2 u = 4. * du, vStep = 4. * dv;
+        float mx = Texture2DSampleGrad(MacroHeight, MacroHeightSampler, MacroUV.xy + .5 * u, u, vStep).r
+                 - Texture2DSampleGrad(MacroHeight, MacroHeightSampler, MacroUV.xy - .5 * u, u, vStep).r;
+        float my = Texture2DSampleGrad(MacroHeight, MacroHeightSampler, MacroUV.xy + .5 * vStep, u, vStep).r
+                 - Texture2DSampleGrad(MacroHeight, MacroHeightSampler, MacroUV.xy - .5 * vStep, u, vStep).r;
+        hx = lerp(hx, mx, MacroUV.z);
+        hy = lerp(hy, my, MacroUV.z);
+    }
+#endif
     grad = sign(det) * sampleScale * (hx * a + hy * b);
 }
 #endif

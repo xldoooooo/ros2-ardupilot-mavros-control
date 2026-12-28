@@ -136,6 +136,31 @@ void SFarmMapEditor::BuildFields()
     else if (Page == Panel::Crop)
     {
         Species(M.Species, true);
+        auto& Traits = M.Display;
+        const auto Growth = C::Appearance | C::Lighting;
+        Number(TEXT("茂盛度"), 100 * Traits.Vigor, TEXT("%"), 5, 0, 100, Growth,
+               [&Traits](double N) { Traits.Vigor = N * .01; });
+        Button(TEXT("稀疏"), TEXT("设为 0%"), Growth, [&Traits]() { Traits.Vigor = 0; });
+        Button(TEXT("标准"), TEXT("设为 50%"), Growth, [&Traits]() { Traits.Vigor = .5; });
+        Button(TEXT("繁茂"), TEXT("设为 100%"), Growth, [&Traits]() { Traits.Vigor = 1; });
+        // The static light transfer excludes all crop meshes.
+        auto Rate = [&](const TCHAR* Label, double& Value)
+        {
+            Number(Label, 100 * Value, TEXT("%"), 5, 0, 100, C::Appearance,
+                   [&Value](double N) { Value = N * .01; });
+        };
+        Rate(TEXT("结果率"), Traits.FruitSet);
+        Rate(TEXT("开花率"), Traits.BloomRate);
+        Rate(TEXT("成熟度"), Traits.Ripeness);
+        Rate(TEXT("老枯叶比例"), Traits.LeafAge);
+        Button(TEXT("花果与老叶"), TEXT("恢复默认"), C::Appearance, [&Traits]()
+        {
+            const FFarmMapDisplay Defaults;
+            Traits.FruitSet = Defaults.FruitSet;
+            Traits.BloomRate = Defaults.BloomRate;
+            Traits.Ripeness = Defaults.Ripeness;
+            Traits.LeafAge = Defaults.LeafAge;
+        });
         Number(TEXT("每米株数"), M.PlantsPerM, TEXT("株"), 1, 1, 20, C::Structure,
                [&M](double V) { M.PlantsPerM = V; });
         Number(TEXT("株距"), 1. / FMath::Max(1., M.PlantsPerM), TEXT("m"), .01, .05, 1, C::Structure,
@@ -150,12 +175,6 @@ void SFarmMapEditor::BuildFields()
         Metres(TEXT("最大外伸"), M.MaxReach, C::Structure, 0, .5, .001);
         Number(TEXT("随机种子"), M.Seed, TEXT(""), 1, 0, MAX_int32, C::Structure,
                [&M](double V) { M.Seed = int32(V); });
-        const auto Growth = C::Appearance | C::Lighting;
-        Number(TEXT("茂盛度"), 100 * M.Display.Vigor, TEXT("%"), 5, 0, 100, Growth,
-               [&M](double V) { M.Display.Vigor = V * .01; });
-        Button(TEXT("稀疏"), TEXT("设为 0%"), Growth, [&M]() { M.Display.Vigor = 0; });
-        Button(TEXT("标准"), TEXT("设为 50%"), Growth, [&M]() { M.Display.Vigor = .5; });
-        Button(TEXT("繁茂"), TEXT("设为 100%"), Growth, [&M]() { M.Display.Vigor = 1; });
         Button(TEXT("局部替换"), TEXT("选择架排"), C::None, [this]() { Do(Command::SelectKind, int32(K::Rack)); });
     }
     else if (Page == Panel::Environment)

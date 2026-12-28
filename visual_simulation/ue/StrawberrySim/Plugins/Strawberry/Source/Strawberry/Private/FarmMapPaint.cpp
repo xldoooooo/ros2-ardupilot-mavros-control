@@ -647,7 +647,8 @@ void FFarmMapPainter::Inspect()
         const bool Hover = F.Set && Hit(Area,C::Field,I);
         if (F.Set) Box(Area,Hover ? Hot : Tile);
         const FString Val = F.IsNumber() ?
-            (F.Step == 1 ? FString::Printf(TEXT("%.0f"),F.Value) : FString::Printf(TEXT("%.3f"),F.Value)) : F.Text;
+            (F.Unit == TEXT("%") ? FString::SanitizeFloat(F.Value, 0) :
+             F.Step == 1 ? FString::Printf(TEXT("%.0f"),F.Value) : FString::Printf(TEXT("%.3f"),F.Value)) : F.Text;
         const FString Unit = F.Unit.IsEmpty() ? TEXT("") : TEXT("  ") + F.Unit;
         Label(Area.X + Area.W/2,Y+24,Val+Unit,20,F.Set ? White : Mint,true,.5f,Area.W-12);
     }
@@ -681,7 +682,7 @@ void FFarmMapPainter::Footer()
     FString Note;
     if (S.Page == P::Object && S.Draft.Pick.Kind == K::Rack && !S.LampLines.IsEmpty())
         Note = TEXT("白线为各层架灯，金线为相邻通道顶灯。金色外框表示整图照明待重建。");
-    else if (S.Page == P::Crop) Note = TEXT("生菜与番茄为参考示例。茂盛度只影响展示，株距与作物变更需要重建。");
+    else if (S.Page == P::Crop) Note = TEXT("草莓花果与成熟度以 50% 为标准，老枯叶比例按下部内侧叶片计算。株距与作物变更需要重建。");
     else if (S.Page == P::Environment) Note = TEXT("四项细节仅供展示。导轨与照明会影响场景或成像。");
     else if (S.Page == P::Defects) Note = TEXT("U、V 均按 0 至 100% 输入。Tag 区域不含留白，标线从起点沿走向计算。");
     else if ((S.Page == P::Object && S.Draft.Pick.Kind == K::Tag) || S.Page == P::Inspection)

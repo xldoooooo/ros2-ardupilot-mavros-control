@@ -1,0 +1,15 @@
+// Convert only the sample location. Pigment still reads the source 8x8
+// tile, including the original 2x2 skin choice and its 5% margins.
+float2 p = Coord * 8.;
+float tile = dot(floor(p), float2(1., 8.));
+float stage = tile == 24. ? 3. : tile - 52.;
+float2 macroUV = .5 * (frac(p) + float2(fmod(stage, 2.), floor(stage * .5)));
+// Footprint in ordinary hall texels. Shaded reflections and diffuse probes
+// do not need the extra samples. The primary view blends before minification.
+float weight = 0.;
+#if !RAYHITGROUPSHADER && !LUMEN_CARD_CAPTURE
+float2 dx = ddx(Coord) * 4096., dy = ddy(Coord) * 4096.;
+float footprint = max(dot(dx, dx), dot(dy, dy));
+weight = Enabled * (1. - smoothstep(.20, 1.55, footprint));
+#endif
+return float3(macroUV, weight);

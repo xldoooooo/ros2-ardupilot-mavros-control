@@ -2,6 +2,7 @@
 #define FARM_SHADOW_DEPTH 1
 #include "/Plugin/Strawberry/Private/FarmShadow.ush"
 
+#if !FARM_SHADOW_POSITION_ONLY
 Texture2D StateTex;
 Texture2D Indices;
 
@@ -9,17 +10,22 @@ float3 FarmCanopyOffset(float First, float Cluster, float2 Joint, float2 Lever, 
 {
 #include "/Plugin/Strawberry/Canopy.ush"
 }
+#endif
 
 // Plant and Berry use actual, opaque silhouette triangles, including serrations.
 // The instance rows transform the rest pose. Canopy.ush already returns world WPO.
-void FarmShadowVS(float3 Position : ATTRIBUTE0, float4 JointLever : ATTRIBUTE1,
-                  float2 Kind : ATTRIBUTE2, float4 RowX : ATTRIBUTE3,
+void FarmShadowVS(float3 Position : ATTRIBUTE0,
+#if !FARM_SHADOW_POSITION_ONLY
+                  float4 JointLever : ATTRIBUTE1, float2 Kind : ATTRIBUTE2,
+#endif
+                  float4 RowX : ATTRIBUTE3,
                   float4 RowY : ATTRIBUTE4, float4 RowZ : ATTRIBUTE5,
                   float4 Address : ATTRIBUTE6, out float4 Clip : SV_Position,
                   out float4 Bounds : SV_ClipDistance0)
 {
     float4 P = float4(Position, 1);
     float3 WorldCm = float3(dot(RowX, P), dot(RowY, P), dot(RowZ, P));
+#if !FARM_SHADOW_POSITION_ONLY
     [branch] if (Address.w > 0)
     {
         // The existing three aircraft fit inside a 45 cm sphere, including
@@ -30,7 +36,9 @@ void FarmShadowVS(float3 Position : ATTRIBUTE0, float4 JointLever : ATTRIBUTE1,
         Bounds = float4(1 + .02 * D.xy, 1 - .02 * D.xy);
         return;
     }
-    WorldCm += FarmCanopyOffset(Address.x, Address.y, JointLever.xy, JointLever.zw, Kind);
+    [branch] if (Address.x >= 0)
+        WorldCm += FarmCanopyOffset(Address.x, Address.y, JointLever.xy, JointLever.zw, Kind);
+#endif
     int Window = int(Address.z);
     float4 Basis = FarmShadowWindows[Window + 1];
     float3 Local = FarmShadowLocal(WorldCm - FarmShadowWindows[Window].xyz, Basis.xy);

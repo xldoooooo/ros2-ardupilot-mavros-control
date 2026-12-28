@@ -8,6 +8,7 @@ from visual_simulation.factory.rig import Rig
 from visual_simulation.factory.textures import crop_palette
 from visual_simulation.ground import Ground
 from visual_simulation.ue.botany import leaf_mesh, plant_mesh
+from visual_simulation.ue.surface import SKINS, SKIN_PAD
 
 pytest.importorskip("embreex")
 pytest.importorskip("scipy.spatial")
@@ -89,7 +90,7 @@ def test_deformed_pedicel_and_blade_joins(patch):
         # Exclude the UV seam's duplicate corner from the circular mean.
         rim = (tiles == stem) & np.isclose(u, 0.975) & ~np.isclose(w, 0.975)
         fruit = np.array([o[0] == "fruit" for o in organs])[v[:, 8].astype(int)]
-        crown = (v[:, 13] == 4) & np.isclose(w, 0.025)
+        crown = (v[:, 13] == 4) & np.isclose(w * SKINS % 1, SKIN_PAD)
         tips = xyz[rim & fruit & (v[:, 9] == 1)].reshape(
             sum(o[0] == "fruit" for o in organs), -1, 3
         )

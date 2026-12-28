@@ -97,6 +97,7 @@ struct FFarmMapTarget
 struct FFarmMapDisplay
 {
     double Vigor = .5;
+    double FruitSet = .5, BloomRate = .5, Ripeness = .5, LeafAge = .15;
     bool Drip = true, Cables = true, Bees = true, Petals = true;
 };
 

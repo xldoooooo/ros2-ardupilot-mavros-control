@@ -286,6 +286,7 @@ struct FCapture
 
 struct FDraw
 {
+    // Null UV means the position-only declaration and shader.
     FBufferRHIRef Position, UV, Index;
     uint32 Vertices, FirstIndex, Triangles, Offset, Count;
     uint32 PositionStride, Channels;
@@ -441,7 +442,9 @@ void FFarmShadow::FinishFrame(FVector Eye, TConstArrayView<FVector> Others)
     {
         Capture.Locate(State->Zones, Eye, Others, FarmShadow::MaxRows - int32(!State->Parts.IsEmpty()), State->Ledges);
         for (const auto& Patch : State->Patches)
-            Capture.Place(Patch.Mesh, Patch.Placement, 0, Patch.Base, Patch.Circuit);
+            // A negative first joint skips the displacement fetch. Samples
+            // below still use a real, zero-based start in their organ table.
+            Capture.Place(Patch.Mesh, Patch.Placement, Patch.Base == 0 ? -1.f : 0.f, Patch.Base, Patch.Circuit);
         for (const auto& Sample : State->Samples)
             if (const auto* C = Sample.Component.Get(); C && C->CastShadow && C->IsVisible())
                 Capture.Place(C->GetStaticMesh(), C->GetComponentTransform(), float(Sample.First), 0, Sample.Circuit, C);
@@ -486,6 +489,9 @@ class FFarmShadowVS : public FGlobalShader
     DECLARE_GLOBAL_SHADER(FFarmShadowVS);
     SHADER_USE_PARAMETER_STRUCT(FFarmShadowVS, FGlobalShader);
 public:
+    class FPositionOnly : SHADER_PERMUTATION_BOOL("FARM_SHADOW_POSITION_ONLY");
+    using FPermutationDomain = TShaderPermutationDomain<FPositionOnly>;
+
     static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
     {
         return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
@@ -513,7 +519,10 @@ void FFarmShadow::Render(FRDGBuilder& GraphBuilder, const FSceneView& View, FFar
 {
     using namespace FarmShadow;
     const auto& Frame = State->Current;
-    TMap<const FStaticMeshLODResources*, TArray<FInstance>> Batches;
+    // A mesh may be shared by active and resting clusters. Split only
+    // by stream layout, keeping all projections in one draw per mesh LOD.
+    using FBatches = TMap<const FStaticMeshLODResources*, TArray<FInstance>>;
+    FBatches Resting, Moving;
     const float Scale = GetCachedScalabilityCVars().StaticMeshLODDistanceScale;
     FReachList Reach;
     const bool Lit = Direct && FindReceivers(Frame, Power, Reach);
@@ -522,6 +531,7 @@ void FFarmShadow::Render(FRDGBuilder& GraphBuilder, const FSceneView& View, FFar
         // Include the projected receiver below each patch, even if the
         // originating leaf is outside the view. Keep slack for WPO and PCF.
         const bool Crop = C.Instance.Address.W == 0;
+        const bool AtRest = Crop && C.Instance.Address.X < 0;
         const int32 Window = int32(C.Instance.Address.Z);
         bool Center = true, Front = false, Back = false, Ledge = false, Sky = false;
         if (Crop)
@@ -538,7 +548,7 @@ void FFarmShadow::Render(FRDGBuilder& GraphBuilder, const FSceneView& View, FFar
             // Bound the complete line-source footprint. The shipped solver's
             // maximum bend and twist move any vertex along the rail by at most
             // 7.3 + 0.65 * 40.12 cm. Reserve additional space for PCF.
-            const double Pad = C.Bounds.BoxExtent.Dot(Axis.GetAbs()) + 38.;
+            const double Pad = C.Bounds.BoxExtent.Dot(Axis.GetAbs()) + (AtRest ? 5. : 38.);
             const double Left = X - Pad, Right = X + Pad;
             const FVector Projected = Origin + X * Axis - FVector(0, 0, 63);
             const FVector Extent = Pad * Axis.GetAbs() + (127. + Basis.Z) * FVector(-Basis.Y, Basis.X, 0).GetAbs()
@@ -553,9 +563,11 @@ void FFarmShadow::Render(FRDGBuilder& GraphBuilder, const FSceneView& View, FFar
                 constexpr double Travel = 156.;
                 const FVector Shift = Axis * (.5 * Travel);
                 const FVector Wide = Extent + Shift.GetAbs();
-                Front = Left - Travel <= Range.To && Right >= Range.From &&
+                // Projection adds a positive radius to x for the front
+                // tube and subtracts it for the back tube (FarmShadowProject).
+                Front = (!AtRest || Left <= HalfLength) && Left - Travel <= Range.To && Right >= Range.From &&
                         View.ViewFrustum.IntersectBox(Projected - Shift, Wide);
-                Back = Left <= Range.To && Right + Travel >= Range.From &&
+                Back = (!AtRest || Right >= -HalfLength) && Left <= Range.To && Right + Travel >= Range.From &&
                        View.ViewFrustum.IntersectBox(Projected + Shift, Wide);
             }
             const auto& Narrow = Frame.Windows[Window + 3];
@@ -574,7 +586,7 @@ void FFarmShadow::Render(FRDGBuilder& GraphBuilder, const FSceneView& View, FFar
         const int32 Model = C.Forced >= 0 ? C.Forced :
             ComputeStaticMeshLOD(C.Data, C.Bounds.Origin, float(C.Bounds.SphereRadius), View, 0, Scale);
         const auto& LOD = C.Data->LODResources[FMath::Clamp(Model, 0, C.Data->LODResources.Num() - 1)];
-        auto& Batch = Batches.FindOrAdd(&LOD);
+        auto& Batch = (AtRest ? Resting : Moving).FindOrAdd(&LOD);
         if (Center) Batch.Add(C.Instance);
         if (Front) Batch.Add_GetRef(C.Instance).Address.W = -1;
         if (Back) Batch.Add_GetRef(C.Instance).Address.W = -2;
@@ -584,36 +596,46 @@ void FFarmShadow::Render(FRDGBuilder& GraphBuilder, const FSceneView& View, FFar
     TArray<FInstance> Sources;
     TArray<FDraw> Draws;
     Sources.Reserve(Frame.Casters.Num());
-    Draws.Reserve(Batches.Num());
-    for (const auto& Entry : Batches)
+    Draws.Reserve(Resting.Num() + Moving.Num());
+    auto AppendDraws = [&](const FBatches& Batches, bool PositionOnly)
     {
-        const auto& LOD = *Entry.Key;
-        const auto& Position = LOD.VertexBuffers.PositionVertexBuffer;
-        const auto& UV = LOD.VertexBuffers.StaticMeshVertexBuffer;
-        if (!Position.VertexBufferRHI || !UV.TexCoordVertexBuffer.VertexBufferRHI || !LOD.IndexBuffer.IndexBufferRHI)
-            continue;
-        if (!ensureMsgf(UV.GetNumTexCoords() >= 4 && Position.GetStride() >= sizeof(FVector3f),
-                        TEXT("FarmShadow invalid stream channels=%u full=%d position_stride=%u"),
-                        UV.GetNumTexCoords(), int32(UV.GetUseFullPrecisionUVs()), Position.GetStride()))
-            continue;
-        FDraw Draw{Position.VertexBufferRHI, UV.TexCoordVertexBuffer.VertexBufferRHI, LOD.IndexBuffer.IndexBufferRHI,
-                   Position.GetNumVertices(), 0, uint32(LOD.GetNumTriangles()), uint32(Sources.Num() * sizeof(FInstance)),
-                   uint32(Entry.Value.Num()), Position.GetStride(), UV.GetNumTexCoords(), UV.GetUseFullPrecisionUVs()};
-        if (Entry.Value[0].Address.W == 1)
+        for (const auto& Entry : Batches)
         {
-            // Camera covers on the body and gimbals transmit light. Mesh
-            // sections on the separately addressed real blades are retained.
-            for (const auto& Section : LOD.Sections)
-                if (Section.bCastShadow && Section.MaterialIndex == 0)
-                {
-                    Draw.FirstIndex = Section.FirstIndex;
-                    Draw.Triangles = Section.NumTriangles;
-                    Draws.Add(Draw);
-                }
+            const auto& LOD = *Entry.Key;
+            const auto& Position = LOD.VertexBuffers.PositionVertexBuffer;
+            if (!Position.VertexBufferRHI || !LOD.IndexBuffer.IndexBufferRHI ||
+                !ensure(Position.GetStride() >= sizeof(FVector3f))) continue;
+            FDraw Draw{Position.VertexBufferRHI, {}, LOD.IndexBuffer.IndexBufferRHI,
+                       Position.GetNumVertices(), 0, uint32(LOD.GetNumTriangles()), uint32(Sources.Num() * sizeof(FInstance)),
+                       uint32(Entry.Value.Num()), Position.GetStride(), 0, false};
+            if (!PositionOnly)
+            {
+                const auto& UV = LOD.VertexBuffers.StaticMeshVertexBuffer;
+                if (!UV.TexCoordVertexBuffer.VertexBufferRHI ||
+                    !ensureMsgf(UV.GetNumTexCoords() >= 4, TEXT("FarmShadow invalid UV channels=%u"), UV.GetNumTexCoords()))
+                    continue;
+                Draw.UV = UV.TexCoordVertexBuffer.VertexBufferRHI;
+                Draw.Channels = UV.GetNumTexCoords();
+                Draw.FullUV = UV.GetUseFullPrecisionUVs();
+            }
+            if (Entry.Value[0].Address.W == 1)
+            {
+                // Camera covers on the body and gimbals transmit light. Mesh
+                // sections on the separately addressed real blades are retained.
+                for (const auto& Section : LOD.Sections)
+                    if (Section.bCastShadow && Section.MaterialIndex == 0)
+                    {
+                        Draw.FirstIndex = Section.FirstIndex;
+                        Draw.Triangles = Section.NumTriangles;
+                        Draws.Add(Draw);
+                    }
+            }
+            else Draws.Add(Draw);
+            Sources.Append(Entry.Value);
         }
-        else Draws.Add(Draw);
-        Sources.Append(Entry.Value);
-    }
+    };
+    AppendDraws(Resting, true);
+    AppendDraws(Moving, false);
     const int32 DrawCount = Draws.Num();
     const bool Active = Frame.Motion && Frame.Indices && DrawCount > 0;
     if (View.bIsSceneCapture && FFarmPreviewAudit::Enabled())
@@ -660,13 +682,17 @@ void FFarmShadow::Render(FRDGBuilder& GraphBuilder, const FSceneView& View, FFar
         FRDGBufferDesc::CreateBufferDesc(sizeof(FInstance), Sources.Num()), Sources.GetData(), Sources.Num() * sizeof(FInstance));
     Pass->RenderTargets.DepthStencil = FDepthStencilBinding(Out.FarmShadowAtlas, ERenderTargetLoadAction::EClear,
                                                            FExclusiveDepthStencil::DepthWrite_StencilNop);
-    TShaderMapRef<FFarmShadowVS> VS(GetGlobalShaderMap(View.GetShaderPlatform()));
+    auto* ShaderMap = GetGlobalShaderMap(View.GetShaderPlatform());
+    FFarmShadowVS::FPermutationDomain Permutation;
+    Permutation.Set<FFarmShadowVS::FPositionOnly>(false);
+    TShaderMapRef<FFarmShadowVS> MovingVS(ShaderMap, Permutation);
+    Permutation.Set<FFarmShadowVS::FPositionOnly>(true);
+    TShaderMapRef<FFarmShadowVS> RestingVS(ShaderMap, Permutation);
     GraphBuilder.AddPass(RDG_EVENT_NAME("FarmShadow %dx%d draws=%d instances=%d", Size.X, Size.Y, DrawCount, Sources.Num()),
-        Pass, ERDGPassFlags::Raster, [Pass, VS, Size, Commands = MoveTemp(Draws)](FRHICommandList& RHICmdList)
+        Pass, ERDGPassFlags::Raster, [Pass, MovingVS, RestingVS, Size, Commands = MoveTemp(Draws)](FRHICommandList& RHICmdList)
         {
             FGraphicsPipelineStateInitializer PSO;
             RHICmdList.ApplyCachedRenderTargets(PSO);
-            PSO.BoundShaderState.VertexShaderRHI = VS.GetVertexShader();
             PSO.RasterizerState = TStaticRasterizerState<FM_Solid, CM_None>::GetRHI();
             PSO.BlendState = TStaticBlendState<CW_NONE>::GetRHI();
             PSO.DepthStencilState = TStaticDepthStencilState<true, CF_LessEqual>::GetRHI();
@@ -675,27 +701,33 @@ void FFarmShadow::Render(FRDGBuilder& GraphBuilder, const FSceneView& View, FFar
             const FDraw* Previous = nullptr;
             for (const auto& Draw : Commands)
             {
+                const uint32 InstanceStream = Draw.UV ? 2 : 1;
                 // UE 5.9's MakeConstMeshBuildVertexView includes unused UVs
                 // through MAX_STATIC_TEXCOORDS. Read the real resident stride.
                 if (!Previous || Previous->PositionStride != Draw.PositionStride ||
                     Previous->Channels != Draw.Channels || Previous->FullUV != Draw.FullUV)
                 {
-                    const uint32 Pair = Draw.FullUV ? 8 : 4;
-                    const uint32 Stride = Pair * Draw.Channels;
+                    const auto& VS = Draw.UV ? MovingVS : RestingVS;
+                    PSO.BoundShaderState.VertexShaderRHI = VS.GetVertexShader();
                     FVertexDeclarationElementList Elements;
                     Elements.Add(FVertexElement(0, 0, VET_Float3, 0, Draw.PositionStride));
-                    Elements.Add(FVertexElement(1, Pair, Draw.FullUV ? VET_Float4 : VET_Half4, 1, Stride));
-                    Elements.Add(FVertexElement(1, 3 * Pair, Draw.FullUV ? VET_Float2 : VET_Half2, 2, Stride));
+                    if (Draw.UV)
+                    {
+                        const uint32 Pair = Draw.FullUV ? 8 : 4;
+                        const uint32 Stride = Pair * Draw.Channels;
+                        Elements.Add(FVertexElement(1, Pair, Draw.FullUV ? VET_Float4 : VET_Half4, 1, Stride));
+                        Elements.Add(FVertexElement(1, 3 * Pair, Draw.FullUV ? VET_Float2 : VET_Half2, 2, Stride));
+                    }
                     for (int32 I = 0; I < 4; ++I)
-                        Elements.Add(FVertexElement(2, I * 16, VET_Float4, I + 3, sizeof(FInstance), true));
+                        Elements.Add(FVertexElement(InstanceStream, I * 16, VET_Float4, I + 3, sizeof(FInstance), true));
                     PSO.BoundShaderState.VertexDeclarationRHI = PipelineStateCache::GetOrCreateVertexDeclaration(Elements);
                     SetGraphicsPipelineState(RHICmdList, PSO, 0);
                     SetShaderParameters(RHICmdList, VS, VS.GetVertexShader(), Pass->VS);
                     Previous = &Draw;
                 }
                 RHICmdList.SetStreamSource(0, Draw.Position, 0);
-                RHICmdList.SetStreamSource(1, Draw.UV, 0);
-                RHICmdList.SetStreamSource(2, Pass->Instances->GetRHI(), Draw.Offset);
+                if (Draw.UV) RHICmdList.SetStreamSource(1, Draw.UV, 0);
+                RHICmdList.SetStreamSource(InstanceStream, Pass->Instances->GetRHI(), Draw.Offset);
                 RHICmdList.DrawIndexedPrimitive(Draw.Index, 0, 0, Draw.Vertices, Draw.FirstIndex, Draw.Triangles, Draw.Count);
             }
         });

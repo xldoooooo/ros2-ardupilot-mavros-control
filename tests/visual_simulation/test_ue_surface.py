@@ -8,12 +8,16 @@ from visual_simulation.factory.textures import crop_palette
 from visual_simulation.ue.surface import (
     CALYX,
     FOLIAGE,
+    FRUIT,
     PAD,
+    SKINS,
+    SKIN_PAD,
     SLAB_PPM,
     TILE,
     TUBS,
     UV,
     ZINC,
+    _berry,
     _calyx,
     _diodes,
     _leaf,
@@ -22,6 +26,7 @@ from visual_simulation.ue.surface import (
     _pvc,
     _receptacle,
     _scans,
+    _skin_tile,
     _slot_wear,
     _steel,
     _substrate,
@@ -30,6 +35,7 @@ from visual_simulation.ue.surface import (
     refine,
     refine_berries,
     refine_slab,
+    socket_power,
 )
 
 
@@ -39,6 +45,65 @@ def test_fruit_wraps_across_uv_seam():
     assert np.any(seed[:, 0])  # Exercise a seed that actually straddles U=0.
     for channel in (pit, dome, seed, gold):
         np.testing.assert_allclose(channel[:, 0], channel[:, -1], atol=np.finfo("f4").eps)
+
+
+@pytest.mark.parametrize("variant", range(SKINS**2))
+def test_fruit_colour_front_wraps_and_ripens_unevenly(variant):
+    axis = np.linspace(0, 1, TILE, dtype="f4")
+    x, y = np.meshgrid(axis, axis)
+    for name in FRUIT:
+        rng = np.random.default_rng(802 + tuple(crop_palette()).index(name) + 101 * variant)
+        channels = _berry(name, x, y, rng, variant)
+        for channel in channels:
+            np.testing.assert_allclose(channel[:, 0], channel[:, -1], atol=.001)
+        if name == "blush":
+            # Ignore individual achenes and compare the two cheeks at the
+            # same height, between the ivory shoulder and the red nose.
+            green = channels[0][..., 1]
+            bands = np.median(green.reshape(16, TILE // 16, 8, TILE // 8), axis=(1, 3))
+            assert np.ptp(bands, axis=1).max() > 85
+            assert np.median(bands[1]) > np.median(bands[-2]) + 95
+            # Compare skin about 2% of a fruit apart. Normalise out light
+            # and exclude the kernels and pit walls from the colour slope.
+            colour, height, _, light = channels
+            skin = (height > .46) & (light > .30) & (y > .02) & (y < .98)
+            redness = 1 - green / colour[..., 0]
+            step = round(.02 * TILE)
+            delta = (redness[step:] - redness[:-step])[skin[step:] & skin[:-step]]
+            assert np.percentile(np.abs(delta), 95) < .055
+            assert np.mean(delta < -.02) < .02
+
+
+def test_socket_slopes_follow_displaced_skin():
+    u = np.linspace(-1.6, 1.4, 80)
+    v = np.cos(4 * u)
+    args = (.71, 1.29, -.24)
+    power, dx, dy = socket_power(u, v, *args, slopes=True)
+    np.testing.assert_array_equal(power, socket_power(u, v, *args))
+    for du, dv, slope in ((1e-5, 0, dx), (0, 1e-5, dy)):
+        delta = socket_power(u - du, v - dv, *args) - socket_power(u + du, v + dv, *args)
+        np.testing.assert_allclose(delta / 4e-5, slope, atol=1e-8)
+
+
+@pytest.mark.parametrize("name", FRUIT)
+def test_fruit_skin_colour_and_gloss(name):
+    x, y = np.meshgrid(UV, UV)
+    rng = np.random.default_rng(802 + tuple(crop_palette()).index(name))
+    colour, height, rough, light = _berry(name, x, y, rng)
+    skin = (y > .04) & (y < .96) & (height > .48) & (light > .29)
+    low, median, high = np.percentile(rough[skin], (5, 50, 95))
+    assert low > .33 and high - low > .07
+    if name in ("greenfruit", "whitefruit"):
+        assert .46 < median < .54
+        # Both stages are light green, with a lighter second stage.
+        green = np.median(colour[..., 1][skin])
+        assert (175 < green < 195) if name == "greenfruit" else (195 < green < 215)
+        for band in (y < .3, (y >= .3) & (y <= .7), y > .7):
+            red, green, blue = colour[skin & band].T
+            assert np.percentile(green - red, 5) > 22
+            assert np.median(green - blue) > 60
+    else:
+        assert .38 < median < .45
 
 
 def test_invalid_source_keeps_previous_atlas(tmp_path):
@@ -55,28 +120,59 @@ def test_close_atlas_matches_geometric_achenes(tmp_path):
     colour = cv2.imread(str(tmp_path / "berries-fine.png"))
     relief = cv2.imread(str(tmp_path / "berries-relief.png"))
     assert colour.shape == relief.shape == (4096, 8192, 3)
-    tile_h, tile_w = colour.shape[0] // 2, colour.shape[1] // 2
-    # The pale shoulder of a turning berry transitions through coral to red.
-    rows = ((PAD + (1 - 2 * PAD) * np.array([0.08, 0.40, 0.75])) * tile_h).astype(int)
-    shoulder, blush, tip = np.median(colour[rows, tile_w:, ::-1], axis=1)
-    assert shoulder[1] > shoulder[0] and blush[0] > max(shoulder[0], tip[0])
-    assert shoulder[1] > blush[1] > tip[1]
-    for index, name in enumerate(("ripe", "blush", "greenfruit", "whitefruit")):
-        u, v, width, height, tilt, _ = achene_positions(name).T
+    h, w = colour.shape[0] // 2, colour.shape[1] // 2
+    for index, name in enumerate(FRUIT):
+        row, col = divmod(index, 2)
+        box = np.s_[row*h:(row+1)*h, col*w:(col+1)*w]
+        _check_skins(name, colour[box], relief[box])
+
+
+@pytest.mark.parametrize("name", FRUIT)
+def test_aisle_skin_layouts(name):
+    _check_skins(name, *_skin_tile(name, TILE, TILE))
+
+
+def _check_skins(name, colour, relief):
+    tile_h, tile_w = colour.shape[0] // SKINS, colour.shape[1] // SKINS
+    rows = ((SKIN_PAD + (1 - 2 * SKIN_PAD) * np.array([.08, .40, .86])) * tile_h).astype(int)
+    counts, red_area = set(), []
+    for variant in range(SKINS**2):
+        row, col = divmod(variant, SKINS)
+        top, left = row * tile_h, col * tile_w
+        patch = colour[top:top + tile_h, left:left + tile_w]
+        u, v, width, height, tilt, tint, depth, spread, skew = achene_positions(name, variant).T
+        counts.add(len(u))
+        assert np.percentile(depth, 5) < .35 and np.percentile(depth, 95) > 1
+        assert abs(np.corrcoef(depth, tint)[0, 1]) < .35
         # In this frame the kernel ends near 0.42, the floor is just outside it
-        # and the shoulder of the socket is beyond one radius.
-        y = ((index // 2 + PAD + (1 - 2 * PAD) * (v + 0.11 * height)) * tile_h).astype(int)
-        x = (u + width * (np.array([[0.0], [0.5], [1.08]]) - 0.11 * tilt)) % 1
-        x = ((index % 2 + PAD + (1 - 2 * PAD) * x) * tile_w).astype(int)
-        seed, pit, rim = relief[y, x]
-        assert np.all(seed[:, 0] < pit[:, 0])
-        assert np.all(seed[:, 2] > pit[:, 2])
-        assert np.all(rim[:, 2] > pit[:, 2])
+        # and one side of the rim can merge into a neighbouring depression.
+        y = top + ((SKIN_PAD + (1 - 2 * SKIN_PAD) * (v + .11 * height)) * tile_h).astype(int)
+        x = (u + width * (np.array([[0.], [.57], [1.3], [-1.3]]) - .11 * tilt)) % 1
+        x = left + ((SKIN_PAD + (1 - 2 * SKIN_PAD) * x) * tile_w).astype(int)
+        seed, pit, right, left_rim = relief[y, x]
+        if tile_w > TILE:
+            assert np.all(seed[:, 0] < pit[:, 0])
+            assert np.all(seed[:, 2] > pit[:, 2])
+            assert np.all(np.maximum(right[:, 2], left_rim[:, 2]) > pit[:, 2])
+        else:
+            # Very small kernels straddle multiple texels in the aisle atlas.
+            assert np.mean(seed[:, 0] < pit[:, 0]) > .96
+        if name == "blush":
+            red_area.append(np.mean(patch[..., 2].astype(float) - patch[..., 1] > 95))
+        if name == "ripe":
+            greens = colour[y, x[0], 1]
+            assert np.percentile(greens, 10) < 65 and np.percentile(greens, 90) > 120
         # Ripening changes gloss on the fruit but leaves the dry seed intact.
         if name in ("ripe", "blush"):
             assert seed[:, 1].mean() > pit[:, 1].mean()
         else:
             assert seed[:, 1].mean() < pit[:, 1].mean()
+            # Both immature tiles stay green from the shoulder to the tip.
+            blue, green, red = np.median(patch[rows], axis=1).T
+            assert np.all(green > red + 22) and np.all(green > blue + 60)
+    assert len(counts) == SKINS**2 and max(counts) - min(counts) > 45
+    if name == "blush":
+        assert min(red_area) < .32 and max(red_area) > .70
 
 
 def test_leaf_blades_transmit_more_light_than_midribs():

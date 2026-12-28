@@ -2,6 +2,7 @@
 #include "FarmRaster.h"
 #include "FarmMode.h"
 #include "FarmProfile.h"
+#include "FarmSiteLights.h"
 #include "Components/StaticMeshComponent.h"
 #include "FXRenderingUtils.h"
 #include "GlobalShader.h"
@@ -60,6 +61,8 @@ class FFarmLightingPS : public FGlobalShader
         SHADER_PARAMETER(FVector4f, FarmOptics)
         SHADER_PARAMETER(FVector4f, FarmFactors)
         SHADER_PARAMETER(int32, FarmProbes)
+        SHADER_PARAMETER(int32, FarmWholeSite)
+        SHADER_PARAMETER(FVector2f, FarmHood)
         SHADER_PARAMETER(int32, FarmLanes)
         RENDER_TARGET_BINDING_SLOTS()
     END_SHADER_PARAMETER_STRUCT()
@@ -77,14 +80,77 @@ struct FFarmRaster::FRenderState
     FVector3f CeilingTint;
     FVector4f Optics, Factors;
     int32 Lanes = 0;
+    bool bWholeSite = false;
+    FVector2f Hood = FVector2f::ZeroVector;
     TRefCountPtr<FRDGPooledBuffer> Coefficients, Geometry, Gain;
     TRefCountPtr<IPooledRenderTarget> Bounce;
+};
+
+// A plant component spans several aisles. UE can reject its hidden instances
+// individually, but uses the PREVIOUS view's depth pyramid. A fast turn past
+// a rack can expose a whole aisle in a single frame. Bypass that history on
+// changes of camera, projection or viewpoint, without resetting TSR or motion.
+struct FFarmRaster::FInstanceOcclusion
+{
+    IConsoleVariable* Mode = IConsoleManager::Get().FindConsoleVariable(TEXT("r.InstanceCulling.OcclusionCull"));
+    const FName Tag{TEXT("StrawberrySiteOcclusion")};
+    int32 Applied = INDEX_NONE;
+    int32 Stable = 0;
+    const FSceneViewStateInterface* History = nullptr;
+    FVector Eye = FVector::ZeroVector, Forward = FVector::ZeroVector, Up = FVector::ZeroVector;
+    FMatrix Projection = FMatrix::Identity;
+
+    void Update(const FSceneViewFamily& Family)
+    {
+        if (!Mode) return;
+        const FSceneView* View = Family.Views.Num() == 1 ? Family.Views[0] : nullptr;
+        if (!View || View->bIsSceneCapture || !View->State || !View->IsPerspectiveProjection())
+        {
+            History = nullptr;
+            Stable = 0;
+        }
+        else
+        {
+            const FVector P = View->ViewMatrices.GetViewOrigin();
+            const FVector D = View->GetViewDirection(), U = View->GetViewUp();
+            const FMatrix& Lens = View->ViewMatrices.GetViewToClipNoAA();
+            const FVector Step = P - Eye;
+            const double Advance = Step.Dot(D);
+            const FVector Lateral = Step - D * Advance;
+            // Retreat opens both image borders, even with no change in angle.
+            // Ignore only sub-2 mm retreat. A quarter degree or 1 cm sideways
+            // also exposes new surfaces at the edges of the previous HZB.
+            constexpr double CosLimit = 0.9999904807; // cos(0.25 degrees)
+            const bool Similar = History == View->State && !View->bCameraCut &&
+                Forward.Dot(D) >= CosLimit && Up.Dot(U) >= CosLimit &&
+                Advance >= -.2 && Lateral.SizeSquared() <= 1. && Step.SizeSquared() <= 225. &&
+                Projection.Equals(Lens, 1.e-5);
+            Stable = Similar ? FMath::Min(Stable + 1, 2) : 0;
+            History = View->State;
+            Eye = P;
+            Forward = D;
+            Up = U;
+            Projection = Lens;
+        }
+        const int32 Enable = Stable >= 2;
+        if (Applied == Enable) return;
+        Applied = Enable;
+        Mode->Set(Enable, EConsoleVariableFlags(ECVF_SetByTemp | ECVF_Set_ReplaceExistingTag), Tag);
+    }
+
+    ~FInstanceOcclusion()
+    {
+        if (Mode && Applied != INDEX_NONE) Mode->Unset(ECVF_SetByTemp, Tag);
+    }
 };
 
 FFarmRaster::FFarmRaster(const FAutoRegister& Auto, UWorld* World, UTexture2D* Table, UTexture2D* Indices)
     : FWorldSceneViewExtension(Auto, World), State(MakeShared<FRenderState, ESPMode::ThreadSafe>())
 {
     Shadow.Open(Table, Indices);
+    State->bWholeSite = Indices != nullptr;
+    if (Indices && !FParse::Param(FarmArguments(), TEXT("NoFarmOcclusion")))
+        InstanceOcclusion = MakeShared<FInstanceOcclusion>();
 }
 
 void FFarmRaster::Install(TSharedRef<FFarmTransfer> Data, FLinearColor Rack, FLinearColor Top,
@@ -105,6 +171,15 @@ void FFarmRaster::Install(TSharedRef<FFarmTransfer> Data, FLinearColor Rack, FLi
     Rated[0] = FVector3f(Rack.R, Rack.G, Rack.B);
     Rated[1] = FVector3f(Top.R, Top.G, Top.B);
     State->CeilingTint = Rated[1] * FVector3f(.93f, .95f, .99f) / FMath::Max(Top.B, UE_SMALL_NUMBER);
+    // The full hall has a stronger direct beam. Keep the broad ceiling
+    // return separate from it, including in the local reflection probes.
+    if (State->bWholeSite)
+    {
+        State->CeilingTint *= .21f;
+        const float Angle = FMath::DegreesToRadians(FarmSiteLight::HoodAngle);
+        State->Hood = FVector2f(FMath::Tan(Angle), FarmSiteLight::HoodLengthCm * FMath::Cos(Angle));
+    }
+    const float TopCover = State->bWholeSite ? FarmSiteLight::TopCover : 1.f;
     auto& List = State->Description;
     for (const FFarmLane& Lane : Data->Lanes)
         List.Emplace(Lane.CenterY, float(Lane.First), float(Lane.Count),
@@ -123,7 +198,7 @@ void FFarmRaster::Install(TSharedRef<FFarmTransfer> Data, FLinearColor Rack, FLi
         Offset += S.Bays.Num();
         const float Coverage = 100.f * S.RatedLength() / (S.MaxX - S.MinX);
         // The opal face and its reflection have the same radiance (cd/m²).
-        const float Cover = Reflected ? 100.f * (S.Side ? Opal : 1.f) / S.Height : 0.f;
+        const float Cover = Reflected ? 100.f * (S.Side ? Opal : TopCover) / S.Height : 0.f;
         Drivers[2*I + 1] = FVector4f(Coverage, 0, S.Depth, Cover);
     }
     // A custom aisle need not have the same number or pitch of shelves
@@ -228,9 +303,31 @@ void FFarmRaster::Aircraft(const TMap<FString, TObjectPtr<UStaticMeshComponent>>
                 const float Into = (P.Y - S.Face) * S.Side;
                 const float Reach = FMath::Max(S.MinX - P.X, P.X - S.MaxX);
                 const float Edge = FMath::SmoothStep(0.f, 12.f, Reach);
-                const float Through = FMath::SmoothStep(-3.f, 1.f, P.Z - S.Lip + .43f * FMath::Max(0.f, -Into));
+                const float Gap = FMath::Max(0.f, -Into);
+                const float LipHeight = P.Z - S.Lip;
+                float Through = FMath::SmoothStep(-3.f, 1.f, LipHeight + .43f * Gap);
+                if (State->bWholeSite && !Top && LipHeight < -6.f)
+                {
+                    const float Inset = FMath::Abs(S.Y - S.Face) + S.HalfSpan;
+                    const float Clearance = LipHeight + H * Gap / FMath::Max(1.f, Gap + Inset);
+                    Through = FMath::Lerp(Through, FMath::SmoothStep(3.f, 15.f, Clearance),
+                                          FMath::SmoothStep(6.f, 18.f, -LipHeight));
+                }
                 const float Rear = FMath::SmoothStep(.53f * S.Depth, .85f * S.Depth, Into);
-                const float V = Top ? 1.f - .85f * Shelter : FMath::Lerp(Through, 1.f, Edge) * (1.f - Rear);
+                float V = Top ? 1.f - .85f * Shelter : FMath::Lerp(Through, 1.f, Edge) * (1.f - Rear);
+                if (Top && State->bWholeSite)
+                {
+                    const auto& Row = Layout->Strips[Lane.First];
+                    const float Width = FMath::Abs(Row.Face - Lane.CenterY);
+                    const float Depth = FMath::Min3(FMath::Abs(P.Y - Lane.CenterY) - Width,
+                                                   P.X - Row.MinX, Row.MaxX - P.X);
+                    const int32 Roof = State->Lanes + G * 3 + 1;
+                    const float Deck = P.Y < Lane.CenterY ? State->Description[Roof].X : State->Description[Roof].Y;
+                    const float Cut = FMath::Max(0.f, FMath::Abs(S.Y - P.Y) / H - State->Hood.X);
+                    const float Below = 1.f - FMath::SmoothStep(Deck - 2.f, Deck + 3.f, P.Z);
+                    V = (1.f - FMath::SmoothStep(-1.f, 11.f, Depth) * Below) *
+                        FMath::Max(0.f, 1.f - Cut * State->Hood.Y / S.Height);
+                }
                 if (V <= 0.f) continue;
                 const int32 Last = S.Bays.Num() - 1;
                 const float Pitch = Last ? (S.Bays.Last().X - S.Bays[0].X) / Last : 1.f;
@@ -302,6 +399,7 @@ void FFarmRaster::SetupView(FSceneViewFamily& Family, FSceneView& View)
 
 void FFarmRaster::BeginRenderViewFamily(FSceneViewFamily& Family)
 {
+    if (Layout && InstanceOcclusion) InstanceOcclusion->Update(Family);
     if (!Layout || !bDirty) return;
     bDirty = false;
     ENQUEUE_RENDER_COMMAND(FarmUpdateDrivers)([Render = State, Values = Drivers](FRHICommandListImmediate&) mutable
@@ -314,6 +412,7 @@ void FFarmRaster::BeginRenderViewFamily(FSceneViewFamily& Family)
 
 void FFarmRaster::Close()
 {
+    InstanceOcclusion.Reset();
     Shadow.Close();
     Layout.Reset();
     ENQUEUE_RENDER_COMMAND(FarmReleaseLights)([Render = State](FRHICommandListImmediate&)
@@ -385,6 +484,8 @@ void FFarmRaster::PostRenderBasePassDeferred_RenderThread(FRDGBuilder& Graph, FS
     PS->FarmFactors = R.Factors;
     PS->FarmProbes = R.Factors.W > 0 ? CVarFarmProbes.GetValueOnRenderThread() : 0;
     PS->FarmLanes = R.Lanes;
+    PS->FarmWholeSite = R.bWholeSite;
+    PS->FarmHood = R.Hood;
     PS->RenderTargets[0] = FRenderTargetBinding(Targets[0].GetTexture(), ERenderTargetLoadAction::ELoad);
     TShaderMapRef<FFarmLightingPS> Shader(ShaderMap);
     FPixelShaderUtils::AddFullscreenPass(Graph, ShaderMap, RDG_EVENT_NAME("Farm aisle lighting"), Shader, PS,

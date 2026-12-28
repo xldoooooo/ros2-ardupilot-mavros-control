@@ -11,17 +11,19 @@ LIB = ue.MaterialEditingLibrary
 SHADERS = Path(ue.Paths.convert_relative_path_to_full(ue.Paths.project_plugins_dir())) / "Strawberry/Shaders"
 
 
-def build(name):
+def build(name, *, still=False):
     """Install a fully editable material with only the inputs its optical model uses."""
     tools = ue.AssetToolsHelpers.get_asset_tools()
     assets = ue.EditorAssetLibrary
-    path = "/Game/Farm/M_" + name
+    asset = "M_" + name + ("Still" if still else "")
+    path = "/Game/Farm/" + asset
     if assets.does_asset_exist(path):
         material = ue.load_asset(path)
         LIB.delete_all_material_expressions(material)
     else:
-        material = tools.create_asset("M_" + name, "/Game/Farm", ue.Material, ue.MaterialFactoryNew())
-    moving = name in ("Plant", "Berry")
+        material = tools.create_asset(asset, "/Game/Farm", ue.Material, ue.MaterialFactoryNew())
+    crop = name in ("Plant", "Berry")
+    moving = crop and not still
     material.set_editor_property("two_sided", name not in ("Glass", "Optics", "Shutter"))
     material.set_editor_property("tangent_space_normal", name in ("Glass", "Optics", "Shutter"))
     material.set_editor_property("dithered_lod_transition", moving)
@@ -44,7 +46,8 @@ def build(name):
             raise RuntimeError(channel)
 
     def connect(src, dest, pin):
-        if not LIB.connect_material_expressions(src, "", dest, pin):
+        src, output = src if isinstance(src, tuple) else (src, "")
+        if not LIB.connect_material_expressions(src, output, dest, pin):
             raise RuntimeError(f"Cannot connect {src.get_name()} to {pin}")
 
     def custom(y, code, size=3, **inputs):
@@ -129,41 +132,104 @@ def build(name):
         put(rotor_light(node("PixelNormalWS", -1620, 870), view, base, rough, resin), "EMISSIVE_COLOR")
     else:
         coord = uv(0, -515)
-        if moving:
+        if crop:
             exhibit = scalar("Exhibit", 0, 330)
+            palette = scalar("LeafPalette", 0, -1510)
+            tag = node("VertexColor", -1600, -1310)
         else:
             hall = scalar("Hall", 0, 450)
-        if name == "Plant":
-            put(custom(-850, """float cell = dot(floor(Coord * 8),float2(1,8));
-                       return clamp(Relief.g + (Kind.y == 13 ? .07 : 0) - ((cell >= 48 && cell <= 51) ? .072 * Exhibit : 0),.19,.95);""",
-                       1, Relief=relief, Exhibit=exhibit, Coord=coord, Kind=kind), "ROUGHNESS")
-        elif moving:
-            put(custom(-850, "return clamp(Relief.g,.13,.95);", 1, Relief=relief), "ROUGHNESS")
+            # The blower has continuous arc-length UVs but a flat height tile (58).
+            # Read the moulded PVC scan (40) at the same local UV instead. Retain
+            # the original colour coordinates, mip derivatives and sampler count.
+            relief_uv = custom(-1650, """float cell = dot(floor(Coord * 8),float2(1,8));
+                               return Hall > 0 && cell == 58 ? Coord - float2(.25,.25) : Coord;""",
+                               2, Coord=coord, Hall=hall)
+            connect(relief_uv, relief, "Coordinates")
         point = node("WorldPosition", -1300, -680, world_position_shader_offset=offsets.WPT_CAMERA_RELATIVE)
         rest = node("WorldPosition", -1300, -565,
                     world_position_shader_offset=offsets.WPT_CAMERA_RELATIVE_NO_OFFSETS) if moving else point
         normal = (SHADERS / "Relief.ush").read_text()
         inputs = {}
-        if moving:
+        if crop:
             inputs["Heights"] = node("TextureObjectParameter", -1830, -680, parameter_name="Relief", texture=default)
             if name == "Plant":
-                inputs.update(Detail=relief, Exhibit=exhibit, Centered=scalar("Centered", 0, -310))
+                # The green sepals on a flower borrow the blade texture.
+                # Only actual blades in the Fuyang palette get the matte finish.
+                blade = custom(-1480, """float cell = dot(floor(Coord * 8),float2(1,8));
+                               bool leaf = (Kind.y == 3 || Kind.y == 13) && cell >= 48 && cell <= 51;
+                               return leaf && round(Tag * 255.) != 254 ? Exhibit * Palette : 0;""", 1,
+                               Kind=kind, Coord=coord, Tag=(tag, "A"), Exhibit=exhibit, Palette=palette)
+                inputs.update(Detail=relief, Exhibit=exhibit, Centered=scalar("Centered", 0, -310), Blade=blade)
+            else:
+                macro = custom(-1920, (SHADERS / "BerryDetail.ush").read_text(),
+                               Coord=coord, Enabled=scalar("BerryDetail", 0, -1930))
+                colour = node("TextureObjectParameter", -1840, -2020, parameter_name="BerryColour", texture=default)
+                height = node("TextureObjectParameter", -1840, -2220, parameter_name="BerryHeight", texture=default)
+                inputs.update(MacroUV=macro, MacroHeight=height)
+
+                def skin_sample(y, base, high):
+                    return custom(y, """float2 u = 4. * ddx(Coord), v = 4. * ddy(Coord);
+                                  [branch] if (MacroUV.z > 0.) {
+                                      float3 detail = Texture2DSampleGrad(High, HighSampler, MacroUV.xy, u, v).rgb;
+                                      return lerp(Base, detail, MacroUV.z);
+                                  }
+                                  return Base;""", Coord=coord, MacroUV=macro, Base=base, High=high)
+
+                atlas = skin_sample(-2110, atlas, colour)
+                relief = skin_sample(-2310, relief, height)
         else:
-            inputs.update(Detail=relief, Hall=hall)
+            world = node("WorldPosition", -1580, -1320)
+            soil = custom(-2040, (SHADERS / "Soil.ush").read_text(), 4,
+                          Detail=relief, Coord=coord, Bed=uv(1, -1870), WorldCm=world, PointCm=point, Hall=hall,
+                          Heights=node("TextureObjectParameter", -1830, -680, parameter_name="Relief", texture=default))
+            detail = custom(-1840, "return Soil.rgb;", Soil=soil)
+            inputs.update(Detail=detail, Hall=hall)
         code = (f"#define FARM_SKIN {int(name == 'Berry')}\n#define FARM_PLANT {int(name == 'Plant')}\n"
-                f"{normal}\n#undef FARM_PLANT\n#undef FARM_SKIN\n")
+                f"#define FARM_BENDING {int(moving)}\n{normal}\n#undef FARM_BENDING\n#undef FARM_PLANT\n#undef FARM_SKIN\n")
         put(custom(-400, code, Kind=kind, Coord=coord, PointCm=point, RestCm=rest, **inputs), "NORMAL")
-        if moving:
+        if crop:
             first = scalar("First", 0, 480)
             joint = uv(1, 650)
-            lever = uv(2, 800)
-            pigment = custom(-1200, (SHADERS / "Pigment.ush").read_text(),
-                             Albedo=atlas, First=first, Joint=joint, Kind=kind, Coord=coord, Exhibit=exhibit,
+            # The signed address survives ISM compaction, LOD changes and sleep.
+            cluster = node("PerInstanceCustomData", -1740, 900, data_index=0)
+            season = node("PerInstanceCustomData", -1740, 1000, data_index=1 if name == "Plant" else 2)
+            shade = (SHADERS / "Pigment.ush").read_text()
+            # The default VertexColor output is RGB. Only alpha preserves
+            # a per-leaf byte without the mesh builder's sRGB conversion.
+            tags = ({"BerryTag": tag} if name == "Berry" else
+                    {"LeafTag": (tag, "A"), "LeafAge": scalar("LeafAge", 0, -1640)})
+            surface = custom(-1200, f"#define FARM_SKIN {int(name == 'Berry')}\n{shade}\n#undef FARM_SKIN\n", 4,
+                             Albedo=atlas, Relief=relief, Cluster=cluster, Season=season, First=first,
+                             Joint=joint, Kind=kind, Coord=coord, Exhibit=exhibit,
                              Cool=scalar("LeafCool", 0, -1380),
-                             LeafPalette=scalar("LeafPalette", 0, -1510))
-            put(pigment, "BASE_COLOR")
+                             LeafPalette=palette, **tags)
+            pigment = custom(-1080, "return Surface.rgb;", Surface=surface)
             if name == "Plant":
-                put(custom(-180, """float3 baseline = Albedo * float3(1.1,1.0,.72) * 1.22;
+                put(custom(-850, "return min(.95, Surface.a + .13 * Blade);", 1,
+                           Surface=surface, Blade=blade), "ROUGHNESS")
+                # Lumen adds reflected and transmitted diffuse light. Limit the
+                # green return towards the ceiling while retaining its luminance.
+                chroma = scalar("LeafReturnChroma", 1, -334)
+
+                def leaf_return(y, color):
+                    return custom(y, """#if LUMEN_CARD_CAPTURE || (RAYHITGROUPSHADER && !PATH_TRACING)
+                                  float tile = dot(floor(Coord * 8),float2(1,8));
+                                  if (tile >= 48 && tile <= 51 && (Kind.y == 3 || Kind.y == 13))
+                                  {
+                                      float amount = 1 - Chroma;
+                                      #if RAYHITGROUPSHADER
+                                      // At a hit this vector points back along the incoming ray.
+                                      // Keep horizontal reflections and the underside unchanged.
+                                      amount *= smoothstep(0.,.32,Parameters.CameraVector.z);
+                                      #endif
+                                      return lerp(C,dot(C, float3(.2126,.7152,.0722)).xxx,amount);
+                                  }
+                                  #endif
+                                  return C;""",
+                                  Kind=kind, Coord=coord, C=color, Chroma=chroma)
+
+                put(leaf_return(-1050, pigment), "BASE_COLOR")
+                through = custom(-180, """float3 baseline = Albedo * float3(1.1,1.0,.72) * 1.22;
                            float tile = dot(floor(Coord * 8),float2(1,8));
                            float gain = tile >= 48 && tile <= 51 ? Scatter : 1;
                            if (tile == 50 && (Kind.y == 3 || Kind.y == 13))
@@ -172,28 +238,38 @@ def build(name):
                            return saturate(lerp(baseline,thin,Exhibit) * Relief.b * (Kind.y == 13 ? 1.13 : 1));""",
                            Albedo=atlas, Relief=relief, Pigment=pigment, Exhibit=exhibit, Coord=coord,
                            Kind=kind, Scatter=scalar("LeafScatter", 1, -42),
-                           PaleFactor=scalar("LeafPaleScatter", 1, -188)), "SUBSURFACE_COLOR")
-                put(custom(110, "return Spec * (Kind.y == 13 ? .78 : 1);", 1,
-                           Kind=kind, Spec=scalar("LeafSpecular", .25, 110)), "SPECULAR")
+                           PaleFactor=scalar("LeafPaleScatter", 1, -188))
+                put(leaf_return(0, through), "SUBSURFACE_COLOR")
+                put(custom(110, "return Spec * (Kind.y == 13 ? .78 : 1) * (1 - .67 * Blade);", 1,
+                           Kind=kind, Spec=scalar("LeafSpecular", .25, 110), Blade=blade), "SPECULAR")
             else:
-                put(custom(-180, "return Albedo * float3(1,.6,.46) * Relief.b;",
-                           Albedo=atlas, Relief=relief), "SUBSURFACE_COLOR")
+                put(custom(-850, "return Surface.a;", 1, Surface=surface), "ROUGHNESS")
+                put(pigment, "BASE_COLOR")
+                put(custom(-180, """float3 pulp = lerp(Albedo,Pigment,saturate(abs(Season)-1));
+                           return pulp * float3(1,.6,.46) * Relief.b;""",
+                           Albedo=atlas, Relief=relief, Pigment=pigment, Season=season), "SUBSURFACE_COLOR")
                 put(custom(100, "return 1 - Relief.b * .65;", 1, Relief=relief), "OPACITY")
-                put(scalar("SkinSpecular", .50, 260), "SPECULAR")
-            # Velocity pass needs the preceding solved pose as well as the current one.
-            switch = node("PreviousFrameSwitch", -185, 740)
-            cluster = node("PerInstanceCustomData", -1740, 900, data_index=0)
-            indices = node("TextureObjectParameter", -1740, 1140, parameter_name="Indices", texture=default)
-            for y, key, pin in ((650, "Motion", "Current Frame"), (1140, "Previous", "Previous Frame")):
-                table = node("TextureObjectParameter", -1320, y, parameter_name=key, texture=default)
-                offset = custom(y, (SHADERS / "Canopy.ush").read_text(), StateTex=table, First=first,
-                                Joint=joint, Lever=lever, Kind=kind, Cluster=cluster, Indices=indices)
-                connect(offset, switch, pin)
-            put(switch, "WORLD_POSITION_OFFSET")
+                put(scalar("SkinSpecular", .32, 260), "SPECULAR")
+            if moving:
+                # Velocity pass needs the preceding solved pose as well as the current one.
+                lever = uv(2, 800)
+                switch = node("PreviousFrameSwitch", -185, 740)
+                indices = node("TextureObjectParameter", -1740, 1140, parameter_name="Indices", texture=default)
+                for y, key, pin in ((650, "Motion", "Current Frame"), (1140, "Previous", "Previous Frame")):
+                    table = node("TextureObjectParameter", -1320, y, parameter_name=key, texture=default)
+                    offset = custom(y, (SHADERS / "Canopy.ush").read_text(), StateTex=table, First=first,
+                                    Joint=joint, Lever=lever, Kind=kind, Cluster=cluster, Indices=indices)
+                    connect(offset, switch, pin)
+                put(switch, "WORLD_POSITION_OFFSET")
         else:
-            finish = custom(-1330, (SHADERS / "Finish.ush").read_text(), 4, Albedo=atlas,
-                            Relief=relief, Coord=coord, Hall=hall, Wear=scalar("Wear", 0, -1470),
-                            WorldCm=node("WorldPosition", -1580, -1320))
+            layout = {key: node("VectorParameter", -1820, -2450 - 210*i,
+                                parameter_name=key, default_value=ue.LinearColor(0, 0, 0, 0))
+                      for i, key in enumerate(("FloorRoom", "FloorRows", "FloorGrid"))}
+            finish_code = (SHADERS / "Floor.ush").read_text() + "\n" + (SHADERS / "Finish.ush").read_text()
+            finish = custom(-1330, finish_code, 4,
+                            Albedo=custom(-1610, "return Albedo * Soil.w;", Soil=soil, Albedo=atlas),
+                            Relief=detail, Coord=coord, Hall=hall, Wear=scalar("Wear", 0, -1470),
+                            WorldCm=world, Form=uv(2, 620), **layout)
             put(custom(-1060, "return Finish.rgb;", Finish=finish), "BASE_COLOR")
             put(custom(-850, "return Finish.a;", 1, Finish=finish), "ROUGHNESS")
             put(custom(-600, "return Kind.y == 1 ? .78 : .005;", 1, Kind=kind), "METALLIC")
@@ -210,7 +286,7 @@ def build(name):
         LIB.set_base_material_usage(material, ue.MaterialUsage.MATUSAGE_NANITE, True)
         if not LIB.has_material_usage(material, ue.MaterialUsage.MATUSAGE_NANITE):
             raise RuntimeError("Nanite usage missing on the rack material")
-    if moving or name == "Farm":
+    if crop or name == "Farm":
         LIB.set_base_material_usage(material, ue.MaterialUsage.MATUSAGE_INSTANCED_STATIC_MESHES, True)
     LIB.recompile_material(material)
     if not assets.save_loaded_asset(material, False):
@@ -257,6 +333,8 @@ elif "-AircraftMaterials" in ue.SystemLibrary.get_command_line():
     models = ("Optics",)
 elif "-FixtureMaterials" in ue.SystemLibrary.get_command_line():
     models = ("Farm",)
+elif "-BerryMaterials" in ue.SystemLibrary.get_command_line():
+    models = ("Berry",)
 elif "-CropMaterials" in ue.SystemLibrary.get_command_line():
     models = ("Plant", "Berry")
 elif "-SiteMaterials" in ue.SystemLibrary.get_command_line():
@@ -265,3 +343,5 @@ if "Plant" in models and "Farm" in models:
     build_print()
 for model in models:
     build(model)
+    if model in ("Plant", "Berry"):
+        build(model, still=True)

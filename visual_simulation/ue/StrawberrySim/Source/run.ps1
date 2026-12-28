@@ -163,6 +163,7 @@ if ($Materials) {
     $Flags = @('-run=pythonscript', '-AllowCommandletRendering', "-script=$Project\Content\Python\farm_material.py")
     if ($Options -contains '-SiteMaterials') { $Flags += '-SiteMaterials' }
     if ($Options -contains '-CropMaterials') { $Flags += '-CropMaterials' }
+    if ($Options -contains '-BerryMaterials') { $Flags += '-BerryMaterials' }
     if ($Options -contains '-AircraftMaterials') { $Flags += '-AircraftMaterials' }
     if ($Options -contains '-FixtureMaterials') { $Flags += '-FixtureMaterials' }
     if ($Options -contains '-ShutterMaterial') { $Flags += '-ShutterMaterial' }

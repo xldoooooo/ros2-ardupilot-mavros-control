@@ -71,6 +71,10 @@ class PlantMesh:
     def grid(
         self, joint, xyz, weight, name, u, v, normals=None, blade=False, pole=False
     ):
+        self.add(*self._grid(joint, xyz, weight, name, u, v, normals, blade, pole))
+
+    @staticmethod
+    def _grid(joint, xyz, weight, name, u, v, normals=None, blade=False, pole=False):
         """Store smooth shared normals and UVs inside the source atlas gutter."""
         rows, cols = xyz.shape[-3:-1]
         if normals is None:
@@ -96,9 +100,9 @@ class PlantMesh:
             indices = (origins + indices).ravel()
         if blade:
             indices = _blade_faces(block.reshape(-1, 14), indices)
-        self.add(block.reshape(-1, 14), indices)
+        return block.reshape(-1, 14), indices
 
-    def blade(self, joint, xyz, weight, tile, u, v, thickness, *, section_axis=None):
+    def blade(self, joint, xyz, weight, tile, u, v, thickness, *, section_axis=None, decimate=None):
         """Give a blade two distinct faces and weld a strip around the entire rim.
 
         The same local offset is applied across each cross section so narrow
@@ -117,17 +121,18 @@ class PlantMesh:
         midrib = 1 - np.abs(np.linspace(-1, 1, cols))
         taper = np.sin(np.linspace(0, pi, rows))[:, None]
         offset = 0.5 * thickness * axis[:, None] * (1 + 0.6 * taper * midrib)[..., None]
-        self.grid(joint, xyz + offset, weight, tile, u, v, blade=True)
-        front = self.vertices[-1]
-        faces = self.faces[-1] - (self.offset - len(front))
+        front, faces = self._grid(joint, xyz + offset, weight, tile, u, v, blade=True)
         back = front.copy()
         back[:, :3] = (xyz - offset).reshape(-1, 3)
         back[:, 3:6] *= -1
         back[:, 13] = 13
-        self.add(back, faces.reshape(-1, 3)[:, ::-1].ravel())
         grid = np.arange(len(front)).reshape(rows, cols)
         edge = np.r_[grid[:-1, 0], grid[-1, :-1], grid[:0:-1, -1], grid[0, ::-1]]
         rim = np.stack((front[edge], back[edge]), axis=1)
+        if decimate is not None:
+            front, back, faces = decimate(front, back, faces, rows, cols)
+        self.add(front, faces)
+        self.add(back, faces.reshape(-1, 3)[:, ::-1].ravel())
         # Average the two *unit* edge normals. A short notch adjoining a long
         # tooth would otherwise inherit a normal pointing back into the leaf.
         segments = np.diff(rim[:, 0, :3], axis=0)
@@ -660,6 +665,11 @@ def _stem(
             _trichomes(mesh, j, rings[-6:], weights[-6:], rng, 6200)
 
 
+def _leaf_uv(u, v, shape):
+    """Vary the scanned lamina without sliding the midrib or the two ends."""
+    return (1 - u if shape < 0 else u), v + .026 * sin(11 * shape) * np.sin(pi * v)
+
+
 def strawberry_blade(a, b, rng, drooping, side=1, contact=0, *, patch=None, under=False):
     """Grow an obovate blade with an irregular, inward-cut serrated margin."""
     lod = patch.lod if patch is not None else 0
@@ -702,7 +712,7 @@ def strawberry_blade(a, b, rng, drooping, side=1, contact=0, *, patch=None, unde
     if patch is None:
         # A full bay is seen at walking distance. Sample every dent and crest,
         # keeping the midrib and two transverse folds instead of subpixel hairs.
-        teeth = 9 + round(shape)
+        teeth = 10 + round(shape)
         n, width_steps = 2 * teeth, 4
     t = np.linspace(0, 1, n + 1)[:, None]
     u = np.linspace(-1, 1, width_steps + 1)[None, :]
@@ -804,6 +814,8 @@ def _leaflet(mesh, j, a, b, tile, rng, drooping, side, contact, under=False):
     )
     mesh.settle(j, xyz, side, contact, row, under)
     weight = 0.4 + 0.6 * row
+    # Independent UV variation leaves the obstacle mesh and truss routes intact.
+    u, v = _leaf_uv(u, v, shape)
     mesh.grid(j, xyz, weight, tile, u, v, blade=True)
     if mesh.lod == 0 and side * a[1] - contact <= 0.18 and not under:
         if shape > 0.24 and (side * xyz[..., 1]).min() - contact < 0.113:

@@ -57,14 +57,13 @@ def test_display_library_is_separate_and_never_replaces_an_existing_site(kit):
             "post", "foot", "post05", "post01", "cleat", "riser", "power", "tray"} <= parts.keys()
     for name, (part, levels) in parts.items():
         assert part["center"] == [0, 0, 0] and not part["body"]
-        if name.startswith("crop-"):
-            continue
-        assert not part["count"]
-        for v, ids in levels:
+        if not name.startswith("crop-"):
+            assert not part["count"]
+        for lod, (v, ids) in enumerate(levels):
             t = ids.reshape(-1, 3)
             a, b, c = v[t, :3].transpose(1, 0, 2)
             n = v[t, 3:6].mean(axis=1)
-            assert np.all(np.sum(np.cross(b - a, c - a) * n, axis=1) > 0), name
+            assert np.all(np.sum(np.cross(b - a, c - a) * n, axis=1) > 0), (name, lod)
             np.testing.assert_allclose(np.linalg.norm(v[:, 3:6], axis=1), 1., atol=1.e-6)
             if part["texture"] == "hall.jpg":
                 uv = v[:, 6:8] * 8
@@ -148,6 +147,220 @@ def test_crops_stay_clear_of_the_assembled_post_and_white_fruit_support(kit):
                     if species == "strawberry":
                         assert np.min(np.hypot(y - .082, z + .022)) >= .022
             assert bindings[0] == bindings[1] == bindings[2]
+
+
+def test_alternate_strawberry_leaves_keep_each_plant_and_its_animation_anchors(kit):
+    folder, parts = kit
+    manifest = json.loads((folder / "scene.json").read_text(encoding="utf-8"))
+    assert manifest["strawberry_leaf_poses"] == 2
+    names = {f"crop-strawberry-{tier}-{seed}" for tier in range(3) for seed in range(6)}
+    assert {name for name in parts if name.endswith("-leaf")} == {name + "-leaf" for name in names}
+    meshes = [i for p in manifest["parts"] for i in (p["mesh"], *p["lods"])]
+    for name in sorted(names):
+        original, base = parts[name]
+        other, alternate = parts[name + "-leaf"]
+        assert all(meshes.count(i) == 1 for i in (other["mesh"], *other["lods"]))
+        for key in ("crop", "seed", "density", "spacing_m", "plants", "count", "joints",
+                    "flowers", "decorative_flowers", "berries"):
+            assert original[key] == other[key], (name, key)
+        assert len(base) == len(alternate) == 4
+        leaf = np.array([j["kind"] == "leaf" for j in original["joints"]])
+        roots = np.float32([j["root"] for j in original["joints"]])
+        axes = np.float32([j["tip"] for j in original["joints"]]) - roots
+        axes /= np.linalg.norm(axes, axis=1, keepdims=True)
+        for (a, _), (b, _) in zip(base, alternate):
+            # Wind may change each petiole independently. Recompute its lever
+            # from the unchanged physical axis and the new rendered position.
+            ids = b[:, 8].astype(int)
+            np.testing.assert_array_equal(np.unique(b[:, 8]), np.arange(len(roots)))
+            np.testing.assert_allclose(b[:, 10:13], np.cross(axes[ids], b[:, :3] - roots[ids]), atol=1e-7)
+            np.testing.assert_array_equal(a[~leaf[a[:, 8].astype(int)]], b[~leaf[ids]])
+            assert not np.array_equal(a[:, :3], b[:, :3]), name
+            x, y, z = b[:, :3].T
+            assert y.min() >= -.055 and z.max() <= .287
+            assert not ((abs(abs(x) - .25) < .022) & (y >= 0) & (y < .044)).any()
+            assert np.min(np.hypot(y - .082, z + .022)) >= .022
+
+
+def test_fruiting_patterns_keep_identity_and_cover_both_crown_counts(kit):
+    folder, parts = kit
+    seeds = json.loads((folder / "scene.json").read_text(encoding="utf-8"))["strawberry_truss_seeds"]
+    assert len(set(seeds)) == len(seeds) == 6
+    red = set()
+    for slot, seed in enumerate(seeds):
+        plants = 2 + slot % 2
+        variants = [parts[f"crop-strawberry-{tier}-{slot}-truss"][0] for tier in range(3)]
+        first = variants[0]
+        assert first["seed"] == seed and len(first["plants"]) == plants
+        for key in ("plants", "joints", "flowers", "decorative_flowers", "berries"):
+            assert all(v[key] == first[key] for v in variants)
+        if any(fruit["stage"] == "ripe" for fruit in first["berries"]):
+            red.add(plants)
+    assert red == {2, 3}
+
+
+@pytest.mark.parametrize("plants", [2, 3])
+def test_row_can_break_fruit_and_flower_runs_on_either_tray(kit, plants):
+    _, parts = kit
+    for tier in range(3):
+        groups = [p for key, (p, _) in parts.items()
+                  if key.startswith(f"crop-strawberry-{tier}-") and len(p["plants"]) == plants]
+        assert len(groups) == 9
+        counts = [(len(p["berries"]), len(p["flowers"]) + len(p["decorative_flowers"])) for p in groups]
+        assert (0, 0) in counts
+        assert any(not fruit and blooms for fruit, blooms in counts)
+        assert any(fruit >= 2 * plants for fruit, _ in counts)
+        assert all(0. <= p["compactness"] <= 1. for p in groups)
+        # A vegetative section can be either lush or recessed.
+        quiet = [p["compactness"] for p in groups if not p["berries"]]
+        assert max(quiet) - min(quiet) > .45
+
+
+@pytest.mark.parametrize("tier", [1, 2])
+def test_compact_silhouettes_recede_at_full_vigor_without_scaling_the_tray(kit, tier):
+    _, parts = kit
+    for slot in range(6):
+        key = f"crop-strawberry-{tier}-{slot}"
+        base, levels = parts[key]
+        compact, alternate = parts[key + "-leaf"]
+        assert base["leaf_count"] == compact["leaf_count"]
+        assert base["joints"] == compact["joints"] and base["plants"] == compact["plants"]
+        for (v, _), (w, _) in zip(levels, alternate):
+            def outline(vertices):
+                tile = np.floor(vertices[:, 6:8] * 8) @ [1, 8]
+                blades = vertices[(tile >= 48) & (tile <= 51)]
+                return blades[:, 2].max(), -blades[:, 1].min()
+
+            high, reach = outline(v)
+            low, inset = outline(w)
+            assert high - low > .03
+            assert reach - inset > .008
+
+
+@pytest.mark.parametrize("tier", [0, 1, 2])
+def test_aisle_edge_includes_both_recessed_and_outstretched_fans(kit, tier):
+    _, parts = kit
+    for plants in (2, 3):
+        group = [(p, levels) for name, (p, levels) in parts.items()
+                 if name.startswith(f"crop-strawberry-{tier}-") and len(p["plants"]) == plants]
+        for lod in range(4):
+            reaches = []
+            for part, levels in group:
+                v, _ = levels[lod]
+                # The buds on fruit trusses also sample a green foliar tile.
+                whorl = np.array([j["kind"] == "leaf" for j in part["joints"]])
+                tile = np.floor(v[:, 6:8] * 8) @ [1, 8]
+                blade = whorl[v[:, 8].astype(int)] & (tile >= 48) & (tile <= 51)
+                reaches.append(-v[blade, 1].min())
+            assert min(reaches) < -.009
+            assert .035 < max(reaches) <= .055
+
+
+def test_strawberry_organ_selection_keeps_complete_blades_and_pedicels(kit):
+    _, parts = kit
+    for name, (part, levels) in parts.items():
+        if not name.startswith("crop-strawberry-"):
+            continue
+        spans = part["organ_spans"]
+        assert 0 < len(spans["basal"]) < 255
+        for key in ("flowers", "decorative_flowers", "berries"):
+            assert len(spans[key]) == len(part[key])
+        for lod, (v, indices) in enumerate(levels):
+            # No triangle may bridge the part of a branch omitted by the
+            # display sliders and the stalk or other organs left behind.
+            owners = np.zeros(len(v), dtype=np.int32)
+            label = 0
+            for key, organs in spans.items():
+                for i, levels_by_organ in enumerate(organs):
+                    a, b = levels_by_organ[lod]
+                    assert 0 <= a < b <= len(v) and not owners[a:b].any()
+                    label += 1
+                    owners[a:b] = label
+                    points = v[a:b]
+                    if key == "basal":
+                        assert points[:, 1].min() > .023
+                        assert points[:, 2].max() < .143 and points[:, 2].mean() < .097
+                        assert not np.any(points[:, 13] == 4)
+                    else:
+                        assert np.all(points[:, 8] == part[key][i]["joint"])
+                        assert np.any(points[:, 13] == 4) == (key == "berries")
+            assert not np.ptp(owners[indices.reshape(-1, 3)], axis=1).any()
+
+
+@pytest.mark.parametrize("tier,leaves,area", [(1, 1113, 11.60), (2, 1677, 18.10)])
+def test_outer_leaves_form_gaps_and_groups_without_thinning_the_canopy(kit, tier, leaves, area):
+    """Measure the fitted blades, not just the choices made before clearance."""
+    _, parts = kit
+    counts, hanging = [], []
+    total, surface = 0, 0.
+    for name, (part, levels) in parts.items():
+        if not name.startswith(f"crop-strawberry-{tier}-") or len(part["plants"]) == 1:
+            continue
+        crowns = {tuple(root): 0 for root in part["plants"]}
+        v = levels[0][0]
+        # Each sealed blade has one contiguous back, bounded by front and rim.
+        backs = v[:, 13] == 13
+        starts, ends = np.flatnonzero(np.diff(backs)).reshape(-1, 2).T + 1
+        assert len(starts) == part["leaf_count"]
+        total += len(starts)
+        surface += part["leaf_area_m2"]
+        for start, end in zip(starts, ends):
+            blade = v[start:end]
+            base = blade[blade[:, 9] == blade[0, 9], :3].mean(axis=0)
+            tip = blade[blade[:, 9] == 1., :3].mean(axis=0)
+            # A blade reaching the aisle lip, descending at least 30 mm
+            # into the lowest 65 mm of the canopy. Exclude basal soil cover.
+            if blade[:, 1].min() < .005 and tip[2] < .065 and base[2] - tip[2] > .030:
+                joint = part["joints"][int(blade[0, 8])]
+                crowns[tuple(joint["root"])] += 1
+                hanging.append(tip - base)
+        counts.extend(crowns.values())
+
+    assert total == leaves and surface == pytest.approx(area, rel=.03)
+    assert .25 <= counts.count(0) / len(counts) <= .65
+    assert 1 in counts and max(counts) >= 3
+    # Long and short blades, sweeping both ways along the bed.
+    low, high = np.quantile(np.linalg.norm(hanging, axis=1), [.1, .9])
+    assert high - low > .04
+    left, right = np.quantile(np.asarray(hanging)[:, 0], [.1, .9])
+    assert left < -.04 and right > .04
+
+
+def test_strawberry_neighbours_do_not_intersect_across_mixed_lods(kit):
+    """Trace both directions across every two-crown / three-crown boundary."""
+    from embreex.mesh_construction import TriangleMesh
+    from embreex.rtcore_scene import EmbreeScene
+
+    def boundary(v, faces, side):
+        # Each patch extends at most 5 cm past the seam. Keep every triangle
+        # touching that band, and translate the seam to the same origin.
+        assert np.abs(v[:, 0]).max() < .30
+        faces = faces[(side * v[faces, 0] >= .20).any(axis=1)]
+        ids, remap = np.unique(faces.ravel(), return_inverse=True)
+        points = v[ids, :3].copy()
+        points[:, 0] -= side * .25
+        triangles = remap.reshape(-1, 3).astype('i4')
+        scene = EmbreeScene()
+        TriangleMesh(scene, points, triangles)
+        edges = np.stack((triangles, np.roll(triangles, 1, axis=1)), axis=-1).reshape(-1, 2)
+        a, b = np.unique(np.sort(edges, axis=1), axis=0).T
+        return scene, points[a], points[b] - points[a], np.ones(len(a), dtype='f4')
+
+    _, parts = kit
+    edges = {}
+    for name, (part, levels) in parts.items():
+        if not name.startswith("crop-strawberry-") or len(part["plants"]) == 1:
+            continue
+        for lod, (v, ids) in enumerate(levels):
+            for side in (-1, 1):
+                edges[name, lod, side] = boundary(v, ids.reshape(-1, 3), side)
+    assert len(edges) == 18 * 3 * 4 * 2
+    for (name, lod, side), (_, origin, vector, length) in edges.items():
+        for (other, level, end), (scene, *_) in edges.items():
+            if side == end or len(parts[name][0]["plants"]) == len(parts[other][0]["plants"]):
+                continue
+            hits = scene.run(origin, vector, dists=length, query='OCCLUDED')
+            assert np.all(hits < 0), (name, lod, side, other, level)
 
 
 @pytest.mark.parametrize("channel", ["fine", "relief"])

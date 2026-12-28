@@ -182,7 +182,8 @@ def _settings(events, cvars, views, route, issues):
     if any(float(c["plants_per_m"]) != 5 or float(c["vigor"]) != .5 or int(c["light_count"]) != 65
            for c in cvars):
         issues.append("layout")
-    levels = {"full": (1, 1, 1), "default": (.41, .79, .586154)}
+    # Each aisle has 12 rack circuits at full power and one ceiling circuit at 40%.
+    levels = {"full": (1, 1, 1), "default": (.4, 1, round(12.4 / 13, 6))}
     if r["lights"] not in levels or any(
             tuple(float(c[k]) for k in ("light_min", "light_max", "light_level")) != levels[r["lights"]]
             for c in cvars):

@@ -26,12 +26,14 @@ struct FSettings
     float RackCd = 88, TopCd = 575, Opal = .25f, Shoulder = .021f, RedMix = .68f, Haze = .1f;
     float Throw = 4.2f, InnerThrow = 2.4f, RayLamp = .48f, CardLamp = 1;
     float NearM = .9f, FarM = 1.8f;
-    float Levels[13] = {.49f,.61f,.69f,.74f,.65f,.53f,.55f,.50f,.65f,.55f,.46f,.41f,.79f};
+    // L1-L6, R1-R6, ceiling. Explicit Levels or Only take precedence.
+    float Levels[13] = {1,1,1,1,1,1, 1,1,1,1,1,1, .4f};
     bool DarkLens = false;
 
     FLinearColor Colour(bool Top) const
     {
-        return Top ? FLinearColor(.88f - .13f * RedMix, .94f - .052f * RedMix, 1)
+        // The white work lights are independent of the red grow-light mix.
+        return Top ? FLinearColor(1, .95f, .90f)
                    : FLinearColor(1, .925f - .142f * RedMix, .98f - .08f * RedMix);
     }
 
@@ -176,7 +178,8 @@ bool ReadBank(const FJsonObject& Part, const FTransform& Placement, bool Top, co
     }
     Bank.Center /= Fixtures->Num();
     const float LensHeight = Bank.Beams[0].Height;
-    Luminance = Settings.DarkLens ? 0 : 100 * (Top ? Settings.TopCd : Settings.RackCd * Settings.Opal) / LensHeight;
+    const float FaceCd = Top ? Settings.TopCd * TopCover : Settings.RackCd * Settings.Opal;
+    Luminance = Settings.DarkLens ? 0 : 100 * FaceCd / LensHeight;
     if (!Top)
     {
         // A uniform strip of width H has variance H²/12. Match the second
@@ -337,6 +340,15 @@ struct FPool
                 }
                 else
                 {
+                    if (Beam.Type == EBeam::Ceiling)
+                    {
+                        // Keep spill off the upper tiers. The shaded side
+                        // receives light from the aisle through Lumen.
+                        Light->SetBarnDoorAngle(HoodAngle);
+                        Light->SetBarnDoorLength(HoodLengthCm);
+                        Light->SetIndirectLightingIntensity(1.55f);
+                        Light->SetVolumetricScatteringIntensity(.28f);
+                    }
                     Light->SetShadowBias(.24f);
                     Light->SetShadowSlopeBias(.38f);
                     Light->ContactShadowLengthInWS = true;

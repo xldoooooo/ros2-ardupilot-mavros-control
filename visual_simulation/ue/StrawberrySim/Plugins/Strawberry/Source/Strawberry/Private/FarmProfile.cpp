@@ -83,27 +83,27 @@ FString ExpandFarmProfile(const FString& Site = {}, bool bLog = true)
                        TEXT(" -Wear=1.18 -Compact -StageWind -QueuePair");
     if (Service)
     {
-        // Calibrated against the full-height aisle. This does not change the
-        // six-metre Service profile, research capture or individual dimmer levels.
+        // Full halls initialise the circuits in FarmSiteLight::FSettings.
+        // Only the six-metre sample uses the original inspection dimmers.
         if (!Site.IsEmpty())
         {
-            // Keep the actual rack illumination. Calibrate the visible diffuser,
-            // ceiling contribution and reflected light separately for each hall.
+            // Match the open aisle under ceiling lights, then the planted
+            // tiers under LEDs. Both banks use the same fixed exposure.
             if (Site == TEXT("fuyang"))
-                Defaults += TEXT(" -TopCd=130 -Opal=.135 -LeafPaleScatter=.8 -LeafScatter=2.5")
+                Defaults += TEXT(" -TopCd=1550 -RackCd=80 -Opal=.135 -LeafPaleScatter=.8 -LeafScatter=2.5")
                             TEXT(" -SiteToe=.53 -SiteSlope=.755");
             else
-                Defaults += TEXT(" -TopCd=575 -Opal=.27 -LeafScatter=3.5");
-            Defaults += TEXT(" -Exposure=-6.77 -RackCd=82 -RedMix=.46 -LeafCool=.52")
+                Defaults += TEXT(" -TopCd=2150 -RackCd=72 -Opal=.215 -LeafScatter=3.5");
+            Defaults += TEXT(" -Exposure=-6.77 -RedMix=.26 -LeafCool=.52")
                         TEXT(" -LeafSpecular=.22 -LensBloom=.33 -Haze=.048 -Shoulder=.029");
         }
         else
             Defaults += TEXT(" -RackCd=88 -Opal=.25 -Shoulder=.021 -TopCd=575 -Exposure=-6.72 -LensBloom=.52 -Haze=.10")
-                        TEXT(" -LeafScatter=2.65 -LeafCool=1 -LeafSpecular=.125 -RedMix=.68");
+                        TEXT(" -LeafScatter=2.65 -LeafCool=1 -LeafSpecular=.125 -RedMix=.68")
+                        TEXT(" -Levels=.49+.61+.69+.74+.65+.53+.55+.50+.65+.55+.46+.41+.79");
         // Local driver grouping is part of the service-light demonstration only.
-        Defaults += Site == TEXT("fuyang") ? TEXT(" -ProbeLimit=.6") : TEXT(" -ProbeLimit=.42");
-        Defaults += TEXT(" -WorkBay=6.89 -RayLamp=.48")
-                    TEXT(" -Levels=.49+.61+.69+.74+.65+.53+.55+.50+.65+.55+.46+.41+.79");
+        Defaults += Site.IsEmpty() ? TEXT(" -ProbeLimit=.42") : TEXT(" -ProbeLimit=.6");
+        Defaults += TEXT(" -WorkBay=6.89 -RayLamp=.48");
     }
     else
     {
@@ -126,8 +126,7 @@ FString ExpandFarmProfile(const FString& Site = {}, bool bLog = true)
             Defaults += TEXT(" -Mega -Lumen -HitLighting -WorldShadows -FineGI -SerialGI -RackGrid")
                         TEXT(" -HalfMirror -Mirror=.22 -LowQueue -SurfaceCards");
             if (!Service) Defaults += TEXT(" -DiffuseBoost=1.38");
-            else if (Site == TEXT("fuyang")) Defaults += TEXT(" -DiffuseBoost=1.52");
-            else Defaults += Site.IsEmpty() ? TEXT(" -DiffuseBoost=1.045") : TEXT(" -DiffuseBoost=1.23");
+            else Defaults += Site.IsEmpty() ? TEXT(" -DiffuseBoost=1.045") : TEXT(" -DiffuseBoost=1.16");
             int32 Height = 1080;
             FParse::Value(Cmd, TEXT("ResY="), Height);
             if (Height > 1440) Defaults += TEXT(" -LightDownsample=1");

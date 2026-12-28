@@ -22,7 +22,7 @@ const FFarmChoice& FFarmSettings::Field(int32 Id)
          {TEXT("关闭"), TEXT("屏幕空间"), TEXT("Lumen 标准"), TEXT("Lumen 精细")}, 2},
         {TEXT("shadows"), TEXT("灯光与阴影"), TEXT("调整植物灯直接光和阴影的采样密度。\n高档保留原画的全分辨率采样。"),
          {TEXT("低"), TEXT("中"), TEXT("高")}, 2},
-        {TEXT("plants"), TEXT("植被细节"), TEXT("自动根据观察距离选择模型细节。\n精简固定为较低细节，适合远看。"),
+        {TEXT("plants"), TEXT("植被细节"), TEXT("自动按距离切换细节，适合长廊。\n精细固定最高细节，精简固定低细节。"),
          {TEXT("精简"), TEXT("自动"), TEXT("精细")}, 1},
         {TEXT("display"), TEXT("显示模式"), TEXT("无边框全屏跟随桌面分辨率。\n切换显示模式时画面可能短暂变黑。"),
          {TEXT("窗口"), TEXT("无边框全屏"), TEXT("全屏")}, 0},

@@ -336,6 +336,10 @@ struct Reader
         const auto D = Child(O, TEXT("presentation"), true);
         auto& V = M.Display;
         if (D->HasField(TEXT("density"))) V.Vigor = Number(D, TEXT("density"));
+        if (D->HasField(TEXT("fruit_set"))) V.FruitSet = Number(D, TEXT("fruit_set"));
+        if (D->HasField(TEXT("bloom_rate"))) V.BloomRate = Number(D, TEXT("bloom_rate"));
+        if (D->HasField(TEXT("ripeness"))) V.Ripeness = Number(D, TEXT("ripeness"));
+        if (D->HasField(TEXT("leaf_age"))) V.LeafAge = Number(D, TEXT("leaf_age"));
         if (D->HasField(TEXT("irrigation"))) V.Drip = Bool(D, TEXT("irrigation"));
         if (D->HasField(TEXT("power"))) V.Cables = Bool(D, TEXT("power"));
         if (D->HasField(TEXT("bees"))) V.Bees = Bool(D, TEXT("bees"));
@@ -473,6 +477,10 @@ Obj Encode(const FFarmMap& M, bool bDraft, bool bPresentationOnly)
     else if (M.LoadedDraft) O->RemoveField(TEXT("draft"));
     const Obj D = Sub(O, TEXT("presentation"));
     D->SetNumberField(TEXT("density"), M.Display.Vigor);
+    D->SetNumberField(TEXT("fruit_set"), M.Display.FruitSet);
+    D->SetNumberField(TEXT("bloom_rate"), M.Display.BloomRate);
+    D->SetNumberField(TEXT("ripeness"), M.Display.Ripeness);
+    D->SetNumberField(TEXT("leaf_age"), M.Display.LeafAge);
     D->SetBoolField(TEXT("irrigation"), M.Display.Drip);
     D->SetBoolField(TEXT("power"), M.Display.Cables);
     D->SetBoolField(TEXT("bees"), M.Display.Bees);
