@@ -1,5 +1,8 @@
 // Luminous face in cd/m². The matched movable Rect Light illuminates the scene.
-if (Kind.y != 2 && Kind.y != 10) return 0;
+// UV3.y holds a discrete surface ID. Perspective interpolation can move even
+// a constant ID by one ULP on long strips. UV3.x is continuous attenuation.
+float surfaceID = round(Kind.y);
+if (surfaceID != 2 && surfaceID != 10) return 0;
 // Rect lights already account for direct illumination. A single high-radiance
 // hit on a diode must not light a diffuse probe a second time. The surface
 // cache integrates large patches, separately from direct HWRT hits.
@@ -9,7 +12,7 @@ Drive *= CardLamp;
 Drive *= RayLamp;
 #endif
 float3 tint = Spectrum.rgb * (1 - saturate(Kind.x * BayLoss));
-bool edge = Kind.y == 10;
+bool edge = surfaceID == 10;
 float cell = dot(floor(Coord * 8), float2(1, 8));
 if (!edge && cell != 59) return Drive * tint * Albedo;
 
