@@ -4,7 +4,7 @@ from pathlib import Path
 import subprocess
 
 
-def stop_stack(script: Path, workspace: Path, *options: str, other_unit=False):
+def stop_stack(script: Path, workspace: Path, *options: str, other_unit=False, video_unit="video-service.service"):
     """Redirect proc reads only and intercept systemd, device lookup and every signal."""
     proc = workspace / "proc"
     other = workspace / "other"
@@ -26,6 +26,9 @@ def stop_stack(script: Path, workspace: Path, *options: str, other_unit=False):
         (11104, 1, workspace, ["editor", primary]),
         (11105, 1, other, ["python3", other / "video_service/onboard_video_node.py"]),
         (11106, 1, workspace, ["other-rtsp"]),
+        (11107, 1, workspace, ["ffmpeg", "-i", "/dev/null"]),
+        (11108, 1, workspace, ["ffmpeg", "-i", "/dev/null"]),
+        (11109, 1, other, ["mediamtx"]),
         (11201, 1, workspace, ["bash", launcher]),
         (11202, 11201, workspace, ["helper"]),
         (11203, 1, workspace, [workspace / onboard]),
@@ -37,11 +40,15 @@ def stop_stack(script: Path, workspace: Path, *options: str, other_unit=False):
         (11209, 1, workspace, ["mavros_node"]),
         (11210, 1, workspace, ["python3", "/opt/ros/jazzy/bin/ros2", "launch",
                                "odin_ros_driver", "odin1_ros2.launch.py"]),
+        (11211, 11201, workspace, ["python3", "-m", "correction_service.shared_camera"]),
+        (11212, 1, workspace, [other / onboard]),
+        (11213, 1, other, [workspace / onboard]),
     ):
         entry = proc / str(pid)
         entry.mkdir(parents=True)
         (entry / "cmdline").write_text("\0".join(map(str, args)) + "\0")
-        (entry / "environ").write_text(f"ONBOARD_WORKSPACE={root}\0")
+        marker = f"ROS2_ARDUPILOT_STACK=video:{root}\0" if pid in (11107, 11109) else ""
+        (entry / "environ").write_text(f"ONBOARD_WORKSPACE={root}\0{marker}")
         (entry / "stat").write_text(f"{pid} (test job) S {parent} " + "0 " * 17 + "1234\n")
         (entry / "cwd").symlink_to(root)
     calls = workspace / "calls"
@@ -50,7 +57,12 @@ def stop_stack(script: Path, workspace: Path, *options: str, other_unit=False):
 sudo() { "$@"; }
 systemctl() {
   case "$1" in
-    show) echo "$UNIT_ROOT";;
+    show)
+      case "$2:${@: -1}" in
+        --property=WorkingDirectory:*) echo "$UNIT_ROOT";;
+        *:video-service.service) echo "$UNIT_ROOT/scripts/onboard/start_onboard_video.sh";;
+        *) echo "$UNIT_ROOT/scripts/onboard/start_onboard_control.sh";;
+      esac;;
     is-active) [[ -e "$WORKSPACE/active" ]];;
     stop) echo "$*" >> "$CALLS";;
     start) echo "$*" >> "$CALLS"; touch "$WORKSPACE/active";;
@@ -63,7 +75,7 @@ pgrep() {
     tr '\0' ' ' < "$pid/cmdline" | grep -Eq -- "${@: -1}" && echo "${pid##*/}"
   done
 }
-ps() { [[ "$1" != -eo ]] || printf '11102 11101\n11202 11201\n'; }
+ps() { [[ "$1" != -eo ]] || printf '11102 11101\n11202 11201\n11211 11201\n'; }
 compgen() { printf '/dev/null\n/dev/zero\n'; }
 fuser() {
   local pid
@@ -72,6 +84,11 @@ fuser() {
 }
 kill() {
   echo "$*" >> "$CALLS"
+  # After INT the numeric PID is immediately reused by an unrelated process.
+  if [[ "$2" == 11107 ]]; then
+    sed -i 's/1234$/5678/' "$PROC/$2/stat"
+    return 0
+  fi
   # One child outlives its parent until TERM, the other ignores both graceful signals.
   if [[ "$2" == 11102 && "$1" == -INT ]] || [[ "$2" == 11202 && "$1" != -KILL ]]; then
     echo "$2 (test job) S 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1234" > "$PROC/$2/stat"
@@ -85,6 +102,6 @@ sleep() { :; }
         ["bash", workspace / "scripts/onboard" / script.name, *options],
         cwd=workspace, text=True, capture_output=True, timeout=10,
         env=dict(PATH="/usr/bin", WORKSPACE=str(workspace), UNIT_ROOT=str(other if other_unit else workspace),
-                 PROC=str(proc), BASH_ENV=str(stub), CALLS=str(calls)),
+                 PROC=str(proc), BASH_ENV=str(stub), CALLS=str(calls), VIDEO_SERVICE_SYSTEMD_UNIT=video_unit),
     )
     return result, calls.read_text().splitlines() if calls.exists() else []

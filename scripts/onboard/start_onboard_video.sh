@@ -63,4 +63,6 @@ export VIDEO_SERVICE_LENS_CONFIG="${LENS_CONFIG}"
 # Fast DDS 在 participant 创建时枚举网卡；必须先让主路由源 IPv4 就绪，
 # 否则 Wi-Fi 稍后取得地址也不会可靠恢复跨机发现。
 runtime_wait_for_lan_ipv4
+# MediaMTX and FFmpeg can outlive their original parent after a crash.
+export ROS2_ARDUPILOT_STACK="video:${WORKSPACE_ROOT}"
 exec "${PYTHON_EXECUTABLE}" "${VIDEO_DIR}/onboard_video_node.py"

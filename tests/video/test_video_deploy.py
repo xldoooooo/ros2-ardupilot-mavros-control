@@ -227,7 +227,7 @@ def test_video_stop_signals_only_the_local_video_tree(tmp_path):
     result, calls = stop_stack(VIDEO_STOPPER, tmp_path, "--restart")
     assert result.returncode == 0, result.stderr
     assert calls[0] == "stop video-service.service"
-    assert sorted(calls[1:-1]) == ["-INT 11101", "-INT 11102", "-TERM 11102"]
+    assert sorted(calls[1:-1]) == ["-INT 11101", "-INT 11102", "-INT 11107", "-TERM 11102"]
     assert calls[-1] == "start video-service.service"
 
 
@@ -236,3 +236,9 @@ def test_video_stop_does_not_manage_another_checkout(tmp_path):
     result, calls = stop_stack(VIDEO_STOPPER, tmp_path, "--restart", other_unit=True)
     assert result.returncode != 0
     assert not any(call.startswith(("start ", "stop ")) for call in calls)
+
+
+def test_video_stop_rejects_flight_unit_override(tmp_path):
+    """同目录中的飞控 unit 不能通过视频入口的环境覆盖被停止。"""
+    result, calls = stop_stack(VIDEO_STOPPER, tmp_path, video_unit="ros2-ardupilot-onboard.service")
+    assert result.returncode != 0 and not calls
