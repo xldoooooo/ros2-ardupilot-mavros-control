@@ -287,6 +287,8 @@ private:
   void stop_waypoint_calibration();
   /** Advance the arrived point only after all its required actions have completed. */
   void complete_waypoint();
+  /** Retain the completed route and its gains until an explicit control handover. */
+  void finish_waypoint_task();
   // 独立规划结果只能改变当前航点参考；所有飞控输出仍通过原 PD+DOB。
   void avoidance_tick();
   void on_avoidance_result(const guided_interfaces::msg::AvoidanceResult::SharedPtr message);

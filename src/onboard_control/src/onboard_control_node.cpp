@@ -2404,22 +2404,7 @@ void OnboardControlNode::complete_waypoint()
   clear_tag_search();
   ++waypoint_index_;
   if (waypoint_index_ >= waypoints_.size()) {
-    const CommandIdentity completed = active_command_;
-    const std::uint32_t count = static_cast<std::uint32_t>(waypoints_.size());
-    active_task_ = ActiveTask::kNone;
-    reset_avoidance();
-    waypoint_index_ = waypoints_.size() - 1;
-    stop_line();
-    control_mode_ = guided_interfaces::msg::ControlStatus::MODE_HOVER;
-    reference_.velocity.setZero();
-    reference_.acceleration.setZero();
-    target_yaw_rate_ = 0.0;
-    active_reference_phase_ = ReferencePhase::kComplete;
-    // 末点保持沿用本任务增益，避免刚停稳就跳变；显式悬停/降落/解锁会恢复基线。
-    set_status_message("航点任务完成，机载端保持末航点");
-    publish_result(
-      completed, guided_interfaces::msg::CommandResult::STATUS_SUCCEEDED, true,
-      "航点任务完成，机载端保持末航点", count, count);
+    finish_waypoint_task();
     return;
   }
 
@@ -2435,6 +2420,27 @@ void OnboardControlNode::complete_waypoint()
     active_command_, guided_interfaces::msg::CommandResult::STATUS_RUNNING, false,
     stream.str(), static_cast<std::uint32_t>(waypoint_index_ + 1),
     static_cast<std::uint32_t>(waypoints_.size()));
+}
+
+/** Hold the last reference with the task's gains and keep final progress visible. */
+void OnboardControlNode::finish_waypoint_task()
+{
+  const CommandIdentity completed = active_command_;
+  const std::uint32_t count = static_cast<std::uint32_t>(waypoints_.size());
+  active_task_ = ActiveTask::kNone;
+  reset_avoidance();
+  waypoint_index_ = waypoints_.size() - 1;
+  stop_line();
+  control_mode_ = guided_interfaces::msg::ControlStatus::MODE_HOVER;
+  reference_.velocity.setZero();
+  reference_.acceleration.setZero();
+  target_yaw_rate_ = 0.0;
+  active_reference_phase_ = ReferencePhase::kComplete;
+  // 末点保持沿用本任务增益，避免刚停稳就跳变；显式悬停/降落/解锁会恢复基线。
+  set_status_message("航点任务完成，机载端保持末航点");
+  publish_result(
+    completed, guided_interfaces::msg::CommandResult::STATUS_SUCCEEDED, true,
+    "航点任务完成，机载端保持末航点", count, count);
 }
 
 void OnboardControlNode::enforce_safety(const SteadyTime & now)
