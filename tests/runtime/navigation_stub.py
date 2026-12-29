@@ -1,6 +1,5 @@
 """Deliver deterministic ROS messages to the restart worker in its own interpreter."""
 
-import inspect
 import json
 import os
 import sys
@@ -51,6 +50,14 @@ class Node:
             return {"two-tag": 2, "tag": 1}.get(SCENARIO, 0)
         return 2 if not self.before and SCENARIO == "two-drivers" else 1
 
+    def get_publishers_info_by_topic(self, topic):
+        """Model a source changing after a prior endpoint has left the graph."""
+        generation = 10 if self.before or SCENARIO == "same-publisher" else 0
+        if SCENARIO == "swapped-control" and topic.startswith("/onboard") and self.turn > 10:
+            generation += 1
+        return [SimpleNamespace(endpoint_gid=bytes([source + 1 + generation]))
+                for source in range(self.count_publishers(topic))]
+
     def destroy_node(self):
         """Release the fake subscriptions."""
         self.subscriptions.clear()
@@ -92,5 +99,4 @@ def spin_once(node, timeout_sec):
                 elif SCENARIO == "reconnected" and node.turn == 1:
                     frame["connected"] = False
                 message = SimpleNamespace(data=json.dumps(frame))
-            info = SimpleNamespace(publisher_gid=bytes([source + 1 + 10 * node.before]))
-            callback(message, info) if len(inspect.signature(callback).parameters) == 2 else callback(message)
+            callback(message)

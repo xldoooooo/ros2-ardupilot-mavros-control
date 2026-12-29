@@ -121,7 +121,8 @@ def test_navigation_dispatch_from_flight_unit(tmp_path: Path, mode: str, denied:
     ("idle-busy", "before"), ("busy-idle", "before"), ("two-tag", "before"),
     ("stale", "before"), ("no-control", "before"), ("two-drivers", "after"),
     ("split", "after"), ("bad-type", "after"), ("no-session", "after"),
-    ("same-session", "after"), ("reconnected", "success"),
+    ("same-session", "after"), ("same-publisher", "after"),
+    ("swapped-control", "before"), ("reconnected", "success"),
 ])
 def test_navigation_worker_restarts_idle_flight_service(
     tmp_path: Path, scenario: str, stage: str,
@@ -175,3 +176,41 @@ def test_navigation_worker_restarts_idle_flight_service(
         "--no-ask-password start ros2-ardupilot-onboard.service",
     ]
     assert (profile / "navigation.env").read_text() == "NAVIGATION_MODE=odom\n"
+
+
+@pytest.mark.integration
+def test_navigation_restart_with_private_ros_endpoints(monkeypatch):
+    """Use generated status messages to verify publisher turnover on a private DDS domain."""
+    import rclpy
+    from guided_interfaces.msg import ControlStatus
+    from std_msgs.msg import String
+    from scripts.lib import navigation_evidence as evidence
+
+    monkeypatch.setattr(evidence, "RESTART_SECONDS", 3.0)
+    rclpy.init()
+    node = rclpy.create_node("synthetic_restart_check")
+    try:
+        control = node.create_publisher(ControlStatus, evidence.CONTROL, 1)
+        driver = node.create_publisher(String, evidence.DRIVER, 1)
+        state = ControlStatus(fcu_connected=True, local_position_valid=True, on_ground=True)
+        frame = String(data='{"session_id":"before","mode":"odom","connected":true}')
+
+        def publish_status():
+            """Deliver a complete fresh report to both phases, with no flight services."""
+            control.publish(state)
+            driver.publish(frame)
+
+        node.create_timer(0.1, publish_status)
+        before = evidence.check_before(node)
+        assert before["sessions"] == ["before"]
+        assert len(before["publishers"]) == 1
+        # Use a separate ROS node for the second phase, just as the worker does.
+        node.destroy_node()
+        node = rclpy.create_node("synthetic_restart_result")
+        driver = node.create_publisher(String, evidence.DRIVER, 1)
+        frame.data = '{"session_id":"after","mode":"map","connected":true}'
+        node.create_timer(0.1, lambda: driver.publish(frame))
+        evidence.confirm_after(node, "map", before)
+    finally:
+        node.destroy_node()
+        rclpy.shutdown()

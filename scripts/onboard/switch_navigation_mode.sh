@@ -99,50 +99,9 @@ fi
 
 # Read newly received ROS evidence, never a cached CLI or GUI state.
 switch_step="validating fresh ground and idle status"
-if ground_output="$("${project_python}" - 2>&1 <<'PY'
-"""Require an idle aircraft on the ground and no active Tag operation."""
-import time
-import rclpy
-from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy
-from guided_interfaces.msg import ControlStatus
-from correction_interfaces.msg import CorrectionStatus
-
-rclpy.init()
-node = rclpy.create_node("navigation_switch_ground_check")
-received = {}
-qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT,
-                 durability=DurabilityPolicy.VOLATILE)
-
-def remember(name, message):
-    """Keep receipt time with each status to reject stopped publishers."""
-    received[name] = (time.monotonic(), message)
-
-control = node.create_subscription(ControlStatus, "/onboard_control/status",
-                                   lambda message: remember("control", message), qos)
-tag = node.create_subscription(CorrectionStatus, "/correction_service/status",
-                               lambda message: remember("tag", message), qos)
-deadline = time.monotonic() + 4.0
-while time.monotonic() < deadline:
-    rclpy.spin_once(node, timeout_sec=0.1)
-status_time, status = received.get("control", (0, None))
-if status is None or time.monotonic() - status_time > 2.0:
-    raise SystemExit("No fresh onboard status; switch refused")
-if (not status.fcu_connected or not status.local_position_valid or status.armed or
-        not status.on_ground or status.reboot_in_progress or status.controller_active or
-        status.control_mode not in (status.MODE_IDLE, status.MODE_HOVER) or status.waypoint_count):
-    raise SystemExit("Aircraft must be connected, unarmed, landed and idle without an active task")
-tag_publishers = node.count_publishers("/correction_service/status")
-if tag_publishers and ("tag" not in received or
-                       time.monotonic() - received["tag"][0] > 2.0):
-    raise SystemExit("Tag publisher has no fresh state; switch refused")
-if "tag" in received and received["tag"][1].active:
-    # TODO(Task6): Odin-Tag corrections are not supported during map operation.
-    raise SystemExit("Stop the active Odin-Tag task before changing navigation mode")
-node.destroy_node()
-rclpy.shutdown()
-print("[navigation-switch] fresh unarmed/on-ground/idle evidence verified")
-PY
-)"; then
+readonly check_script="${project_root}/scripts/lib/navigation_evidence.py"
+readonly previous_driver="${log_file%.log}-driver.json"
+if ground_output="$("${project_python}" "${check_script}" "${previous_driver}" 2>&1)"; then
   echo "${ground_output}"
 else
   switch_error="${ground_output}"
@@ -206,40 +165,11 @@ fi
 
 # A saved preference is not success: wait for evidence from the restarted driver.
 switch_step="waiting for the restarted Odin driver"
-"${project_python}" - "${requested_mode}" <<'PY'
-"""Wait for the newly started driver to report the requested runtime mode."""
-import json
-import sys
-import time
-import rclpy
-from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy
-from std_msgs.msg import String
-
-rclpy.init()
-node = rclpy.create_node("navigation_switch_result")
-actual = {}
-
-def update(message):
-    """Decode only the authoritative Odin status payload."""
-    try:
-        actual.update(json.loads(message.data))
-    except (ValueError, TypeError):
-        pass
-
-qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
-                 durability=DurabilityPolicy.TRANSIENT_LOCAL)
-subscription = node.create_subscription(String, "/odin1/navigation_status", update, qos)
-deadline = time.monotonic() + 90.0
-while time.monotonic() < deadline:
-    rclpy.spin_once(node, timeout_sec=0.2)
-    if actual.get("mode") == sys.argv[1] and actual.get("connected"):
-        print(f"[navigation-switch] driver confirmed {actual['mode']}; ground station may reconnect")
-        break
-else:
-    raise SystemExit(f"Restarted driver did not confirm {sys.argv[1]}: {actual}")
-node.destroy_node()
-rclpy.shutdown()
-PY
+if ! driver_output="$("${project_python}" "${check_script}" "${previous_driver}" "${requested_mode}" 2>&1)"; then
+  switch_error="${driver_output}"
+  exit 1
+fi
+echo "${driver_output}"
 switch_step="verifying the restored avoidance launcher"
 if [[ -n "${manual_avoidance_pid}" ]] && ! kill -0 "${manual_avoidance_pid}" 2>/dev/null; then
   switch_error="Avoidance exited during restart; inspect ${log_file%.log}-avoidance.log"
