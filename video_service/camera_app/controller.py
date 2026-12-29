@@ -65,13 +65,13 @@ class CameraController:
     ) -> None:
         """加载持久配置并启动只在收到信号时工作的截图线程。"""
         self.paths = paths or RuntimePaths.discover()
-        self.mediamtx_binary = Path(mediamtx_binary)
+        self._mediamtx_binary = Path(mediamtx_binary)
         self.ffmpeg_binary = ffmpeg_binary or shutil.which("ffmpeg") or "ffmpeg"
         self.ffprobe_binary = ffprobe_binary or shutil.which("ffprobe") or "ffprobe"
         self.v4l2_ctl_binary = (
             v4l2_ctl_binary or shutil.which("v4l2-ctl") or "v4l2-ctl"
         )
-        self.lens_config_path = Path(lens_config_path) if lens_config_path else None
+        self._lens_config_path = Path(lens_config_path) if lens_config_path else None
         self._persist_config = bool(persist_config)
         self._strict_mode_probe = bool(strict_mode_probe)
         self._local_only = local_only
@@ -103,6 +103,20 @@ class CameraController:
             daemon=True,
         )
         self._snapshot_worker.start()
+
+    @property
+    def mediamtx_binary(self) -> Path:
+        return self._mediamtx_binary
+
+    @property
+    def lens_config_path(self) -> Path | None:
+        return self._lens_config_path
+
+    def set_startup_paths(self, mediamtx_binary: Path, lens_config_path: Path | None) -> None:
+        """与启停串行，保证同一次预检、镜头设置和进程启动使用同一轮路径。"""
+        with self._operation_lock:
+            self._mediamtx_binary = mediamtx_binary
+            self._lens_config_path = lens_config_path
 
     @property
     def config(self) -> CameraConfig:

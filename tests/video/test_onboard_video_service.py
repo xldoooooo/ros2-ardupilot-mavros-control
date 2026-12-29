@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import multiprocessing
 import os
+import queue
 import signal
 import subprocess
 import sys
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -45,6 +47,10 @@ class _FakeCameraController:
         self.closed = False
         self.mediamtx_binary = None
         self.lens_config_path = None
+
+    def set_startup_paths(self, mediamtx_binary, lens_config_path) -> None:
+        self.mediamtx_binary = mediamtx_binary
+        self.lens_config_path = lens_config_path
 
     def start(self, _config) -> dict[str, object]:
         with self._lock:
@@ -88,6 +94,33 @@ class _FakeCameraController:
     def close(self) -> None:
         self.closed = True
         self.running = False
+
+
+def test_each_enable_refreshes_paths_before_media_admission(monkeypatch, tmp_path):
+    """首次、重复及拒绝启动均先更新两条路径，只有获准的一次启动相机。"""
+    from video_service import onboard_video_node as video
+
+    camera = _FakeCameraController()
+    requests = queue.Queue()
+    events = []
+    paths = [(tmp_path / f"server-{i}", tmp_path / f"lens-{i}") for i in range(3)]
+    settings = iter(SimpleNamespace(mediamtx_binary=server, lens_config=lens, camera=Mock())
+                    for server, lens in paths)
+    monkeypatch.setattr(video, "load_onboard_settings", lambda: next(settings))
+
+    def admit(source):
+        events.append((source, camera.mediamtx_binary, camera.lens_config_path, camera.start_calls))
+        return source == "first"
+
+    shutdown = threading.Event()
+    node = SimpleNamespace(_controller=camera, _media=SimpleNamespace(begin=admit),
+                           _control_queue=requests, _shutdown=shutdown, _publish_status=shutdown.set)
+    for source in ("first", "duplicate", "refused"):
+        shutdown.clear()
+        requests.put(SimpleNamespace(enabled=True, source_id=source))
+        video.OnboardVideoNode._control_loop(node)
+    assert events == [("first", *paths[0], 0), ("duplicate", *paths[1], 1), ("refused", *paths[2], 1)]
+    assert camera.start_calls == 1
 
 
 @pytest.fixture

@@ -48,6 +48,7 @@ from tests import run
         ("ground_station_core/route_tag_upload.py", {"waypoints", "flight", "correction"}),
         ("ground_station_core/qt_ui/waypoint_panel.py", {"waypoint-gui"}),
         ("ground_station_core/qt_ui/main_window.py", {"ground-gui"}),
+        ("ground_station_core/navigation_restart.py", {"ground-gui"}),
         ("ground_station_core/qt_ui/state.py", {"ground-gui"}),
         ("src/avoidance_bridge/src/avoidance_bridge.cpp", {"runtime", "flight", "waypoints"}),
         ("fpga_avoidance/workspace/src/fpga_uav_planner_ros2/setup.py", set()),
@@ -363,6 +364,7 @@ def test_specialized_checks_reference_existing_files_and_cases() -> None:
     ("tests/build_native.sh", "tests/test_build_native.py"),
     ("tests/architecture_audit.py", "tests/test_architecture_audit.py"),
     ("tests/test_architecture_audit.py", "tests/test_architecture_audit.py"),
+    ("tests/test_architecture_boundaries.py", "tests/test_architecture_boundaries.py"),
 ])
 def test_metadata_and_build_entry_changes_run_their_own_checks(monkeypatch, capsys, changed, expected):
     """维护映射/构建入口不触发产品全量，预览仍说明命中原因。"""
@@ -373,6 +375,18 @@ def test_metadata_and_build_entry_changes_run_their_own_checks(monkeypatch, caps
     assert run.main() == 0
     assert len(calls) == 1 and calls[0][4:] == [expected]
     assert f"{changed} -> {changed}" in capsys.readouterr().out
+
+
+def test_core_change_runs_dependency_checks_once_without_product_filters(monkeypatch):
+    calls = []
+    monkeypatch.setattr(run, "execute", lambda command: calls.append(command[4:]) or 0)
+    monkeypatch.setattr(run.sys, "argv", ["run.py", "--files", "ground_station_core/command_codec.py",
+                                        "src/onboard_control/include/onboard_control/line_run.hpp",
+                                        "--", "-k", "product_case"])
+    assert run.main() == 0
+    assert calls[0] == ["tests/test_architecture_boundaries.py"]
+    assert sum("tests/test_architecture_boundaries.py" in call for call in calls) == 1
+    assert any("product_case" in call for call in calls[1:])
 
 
 def test_explicit_python_target_uses_runner_environment_without_implicit_suites(monkeypatch):

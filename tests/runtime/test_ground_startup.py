@@ -335,6 +335,25 @@ print(GroundStationWindow.__module__, active_theme.__name__)
     assert output.strip() == "ground_station_core.qt_ui.main_window ground_station_core.qt_ui.theme"
 
 
+def test_media_tools_use_station_theme_without_loading_the_flight_window():
+    """独立媒体工具可复用同一主题，只有索取主窗时才组装飞行客户端。"""
+    check = """
+import sys
+from ground_station_core.qt_ui import active_theme, theme
+from video_service import file_manager_app
+from video_service.camera_app import downcam_panel, live_view, panel
+assert active_theme is theme is live_view.active_theme is downcam_panel.active_theme is file_manager_app.active_theme
+assert not set(sys.modules).intersection({
+    "ground_station_core.qt_ui.main_window", "ground_station_core.environment",
+    "ground_station_core.ros_controller", "ground_station_core.upstream.service",
+})
+from ground_station_core.qt_ui import GroundStationWindow
+from ground_station_core.qt_ui.main_window import GroundStationWindow as Window
+assert GroundStationWindow is Window
+"""
+    subprocess.run([sys.executable, "-B", "-c", check], cwd=startup.PROJECT_ROOT, check=True)
+
+
 def test_removed_window_is_not_a_launch_option():
     with pytest.raises(SystemExit) as error:
         _select_ui(["--ui", "legacy"])

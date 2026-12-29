@@ -29,7 +29,12 @@ from ground_station_core.upstream.sequence import StationTask
 StationTask()
 assert not set(sys.modules).intersection({
     "PySide6", "rclpy", "ground_station_core.qt_ui", "ground_station_core.ros_controller",
+    "ground_station_core.upstream.service", "ground_station_core.upstream.status_projector",
+    "ground_station_core.ground_media_reader", "ground_station_core.upstream.simulation_media",
 })
+from ground_station_core.upstream import UpstreamCommunicationService
+from ground_station_core.upstream.service import UpstreamCommunicationService as Service
+assert UpstreamCommunicationService is Service
 """], cwd=Path(__file__).resolve().parents[2], check=True)
 
 
