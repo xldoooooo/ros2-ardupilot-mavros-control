@@ -220,7 +220,7 @@ def test_shutdown_retries_a_stuck_group_between_the_two_worker_drains(monkeypatc
     observe(media.store, 'release_recording', 'release')
     with media.lock:
         media.session(dict(notice, action='end'))
-        task = media._archive.stopping('uav002').task
+        task = media._processes.stopping('uav002').task
     task.result(timeout=3)
     assert writer in media.store._recording_writers
     media.close()
@@ -246,7 +246,7 @@ def test_late_group_exit_releases_only_its_aircraft_before_the_next_launch(monke
     media._start_stream(media.sessions['uav002'])
     with media.lock:
         media.session(dict(start, action='end'))
-        task = media._archive.stopping('uav002').task
+        task = media._processes.stopping('uav002').task
     task.result(timeout=3)
     for aircraft in ('uav002', 'uav003'):
         media.session(dict(start, aircraft_id=aircraft, session_id='next'))
@@ -390,7 +390,7 @@ def test_unconfirmed_exit_protects_staging_until_a_late_exit(media, failure, mon
         fault.setattr(ground_media, 'stop_process', Mock(side_effect=failure))
         with media.lock:
             media.session(end)
-            task = media._archive.stopping('uav002').task
+            task = media._processes.stopping('uav002').task
         task.result(timeout=2)
     assert media.store.get(record_id)['state'] == 'error'
     if isinstance(failure, OSError):
@@ -431,7 +431,7 @@ def test_shutdown_releases_only_confirmed_writers(media, recovered, monkeypatch)
     release.set()
     session = media.sessions['uav002']
     relay, record_id = session.relay, session.record_id
-    media._processes[relay] = True
+    media._processes.register(relay, relay_group=True)
     stopped = Mock(side_effect=[OSError('reap failed'), '' if recovered else OSError('stuck'), ''])
     monkeypatch.setattr(ground_media, 'stop_process', stopped)
     media.fail_delivery(dict(end, error='cancelled'))

@@ -1,16 +1,8 @@
-"""Ownership of ground recording stops, cancellable archive jobs and catalog handoffs."""
+"""Ownership of cancellable archive jobs and recording catalog handoffs."""
 
 from dataclasses import dataclass
 
 from video_service.recording_session import RecordingFragment
-
-
-@dataclass(frozen=True, slots=True)
-class RelayStop:
-    """Reserve a single aircraft's path until its asynchronous stop is confirmed."""
-
-    relay: object
-    task: object
 
 
 @dataclass(frozen=True, slots=True)
@@ -26,26 +18,8 @@ class ArchiveJobs:
     """Track worker ownership under the caller's session lock, without waiting or signalling."""
 
     def __init__(self):
-        self._stops: dict[str, RelayStop] = {}
         self._processing = {}
         self._pending: dict[str, PendingFragment] = {}
-
-    def track_stop(self, aircraft, relay, task):
-        self._stops[aircraft] = RelayStop(relay, task)
-
-    def stopping(self, aircraft):
-        return self._stops.get(aircraft)
-
-    def closing_aircraft(self):
-        """A successful reap can remove the current item while the caller is iterating."""
-        return tuple(self._stops)
-
-    def stopped(self, aircraft):
-        self._stops.pop(aircraft, None)
-
-    def stops_drained(self):
-        """After the stop pool joins, the process supervisor owns the last reap attempts."""
-        self._stops.clear()
 
     def started(self, record_id, process):
         self._processing[record_id] = process

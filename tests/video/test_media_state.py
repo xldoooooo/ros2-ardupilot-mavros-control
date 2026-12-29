@@ -7,6 +7,7 @@ import pytest
 from video_service.archive_jobs import ArchiveJobs
 from video_service.recording_session import RecordingFragment, RecordingSession
 from video_service.remote_publication import RemotePublication
+from video_service.stream_processes import StreamProcesses
 from video_service.video_delivery import DeliveryLedger, UploadHistory, choose_live, choose_original, choose_rebuilt
 
 
@@ -166,20 +167,23 @@ def test_archive_handoffs_retry_only_unacknowledged_results_and_keep_their_first
     assert [item.snapshot for item in queue.pending()] == [first, other]
 
 
-def test_archive_stop_and_decode_snapshots_survive_reaping_during_iteration():
+def test_stream_stop_and_decode_snapshots_survive_reaping_during_iteration():
     """Reclaim a completed stop without forgetting the adjacent aircraft or a running decode."""
     queue = ArchiveJobs()
+    streams = StreamProcesses()
     relay_a, relay_b, decoder = object(), object(), object()
-    queue.track_stop('a', relay_a, object())
-    queue.track_stop('b', relay_b, object())
+    streams.track_stop('a', relay_a, object())
+    streams.track_stop('b', relay_b, object())
     queue.started('clip', decoder)
-    aircraft = queue.closing_aircraft()
+    aircraft = streams.closing_aircraft()
     running = queue.running()
-    queue.stopped('a')
-    assert aircraft == ('a', 'b') and queue.closing_aircraft() == ('b',)
-    assert queue.stopping('b').relay is relay_b
-    queue.stops_drained()
-    assert not queue.closing_aircraft() and queue.running() == running
+    released = []
+    streams.release('a', relay_a, released.append)
+    assert released == [relay_a]
+    assert aircraft == ('a', 'b') and streams.closing_aircraft() == ('b',)
+    assert streams.stopping('b').relay is relay_b
+    streams.stops_drained()
+    assert not streams.closing_aircraft() and queue.running() == running
     queue.finished('clip')
     assert not queue.running() and running == (('clip', decoder),)
 

@@ -37,7 +37,7 @@ def _end_once(media, end):
     """Observe the first shutdown attempt without making a later notice join it."""
     with media.lock:
         media.session(end)
-        task = media._archive.stopping(end['aircraft_id']).task
+        task = media._processes.stopping(end['aircraft_id']).task
     assert wait([task], timeout=2).done
 
 

@@ -37,6 +37,7 @@ from video_service.remote_ftp import RemoteFTP
 from video_service.remote_publication import RemotePublication
 from video_service.archive_jobs import ArchiveJobs
 from video_service.recording_session import RecordingFragment, RecordingSession
+from video_service.stream_processes import StreamProcesses, relay_group_exists
 from video_service.video_delivery import (
     DeliveryChoice, DeliveryLedger, UploadHistory, choose_live, choose_rebuilt, recording_pending,
 )
@@ -61,27 +62,10 @@ def load_settings(path=None):
     return value
 
 
-def _relay_group_exists(pid):
-    """Check for remaining writers without sending a terminating signal."""
-    try:
-        os.killpg(pid, 0)
-    except ProcessLookupError:
-        return False
-    return True
-
-
-def _relay_exit_code(process):
-    """Observe supervised exits without releasing the leader PID before queued cleanup."""
-    if process.returncode is not None:
-        return process.returncode
-    status = os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
-    return status.si_status if status else None
-
-
 def _clear_relay_group(process):
     """After supervisor exit, only signal a group still holding this relay's private pipe."""
     killed = False
-    if _relay_group_exists(process.pid) and process.stdin and not process.stdin.closed:
+    if relay_group_exists(process.pid) and process.stdin and not process.stdin.closed:
         # The worker inherits stdin. POLLERR on the write end means all our readers
         # closed it. A numeric group ID alone could now belong to an unrelated relay.
         readers = select.poll()
@@ -93,7 +77,7 @@ def _clear_relay_group(process):
             except ProcessLookupError:
                 pass
     deadline = time.monotonic() + RELAY_REAP_SECONDS
-    while _relay_group_exists(process.pid):
+    while relay_group_exists(process.pid):
         if time.monotonic() >= deadline:
             raise subprocess.TimeoutExpired('relay process group', RELAY_REAP_SECONDS)
         time.sleep(0.01)
@@ -149,7 +133,7 @@ class GroundMedia:
         self.mtx = None
         self.ftp = None
         self._seen_events = set()
-        self._processes = {}  # Only explicitly isolated relays may receive group signals.
+        self._processes = StreamProcesses()
         self._catalog = self.root / 'sessions.json'
         self._ledger = DeliveryLedger()
         self._history = UploadHistory()
@@ -235,7 +219,7 @@ class GroundMedia:
                                        stdout=subprocess.DEVNULL, stderr=output,
                                        start_new_session=relay_group)
         with self.lock:
-            self._processes[process] = relay_group
+            self._processes.register(process, relay_group=relay_group)
         return process
 
     def relay_command(self, source, target, progress, intrinsics=None, options=None):
@@ -388,32 +372,10 @@ class GroundMedia:
             with self.lock:
                 self._archive.finished(record_id)
 
-    def _release_stopped_relay(self, aircraft, relay):
-        """Release the confirmed writer, RTSP path and file together under the session lock."""
-        self._processes.pop(relay, None)
-        self._archive.stopped(aircraft)
-        self.store.release_recording(relay)
-
-    def _relay_released(self, aircraft):
-        """A timed-out stop must keep both the RTSP path and the staging file until exit."""
-        previous = self._archive.stopping(aircraft)
-        if previous:
-            relay = previous.relay
-            try:
-                if not previous.task.done() or relay.poll() is None:
-                    return False
-                if self._processes.get(relay) and _relay_group_exists(relay.pid):
-                    return False
-            except OSError:
-                # The failed stop is already reported. Keep ownership and allow other deliveries.
-                return False
-            self._release_stopped_relay(aircraft, relay)
-        return True
-
     def _start_stream(self, session):
         """Write encoded packets to the recording from the first frame while publishing RTSP."""
         aircraft = session.aircraft_id
-        if self.stop.is_set() or not self._relay_released(aircraft):
+        if self.stop.is_set() or not self._processes.reap_if_stopped(aircraft, self.store.release_recording):
             return
         base = f"rtsp://127.0.0.1:{self.config.get('rtsp_port', 8554)}/{aircraft}"
         metadata = session.prepare_launch(base)
@@ -453,7 +415,7 @@ class GroundMedia:
                 self._start_stream(session)
             return
         relay = session.relay
-        code = _relay_exit_code(relay) if self._processes.get(relay) else relay.poll()
+        code = self._processes.exit_code(relay)
         if code is not None:
             self._finish_fragment(session, '去畸变进程退出，实时录像中断')
             session.relay_exited(code, time.time())
@@ -514,7 +476,7 @@ class GroundMedia:
         if not relay:
             return
         snapshot = session.snapshot(time.time())
-        group = self._processes.get(relay, False)
+        group = self._processes.isolated(relay)
         try:
             task = self._submit_fragment(self._relay_stops, self._stop_fragment, snapshot, relay, group)
         except (OSError, RuntimeError) as exc:
@@ -523,7 +485,7 @@ class GroundMedia:
             logging.warning('服务关闭时无法启动收尾线程，直接等待中继退出：%s', exc)
             self._stop_fragment(snapshot, relay, group)
         else:
-            self._archive.track_stop(session.aircraft_id, relay, task)
+            self._processes.track_stop(session.aircraft_id, relay, task)
         session.detach()
 
     def _stop_fragment(self, snapshot, relay, relay_group):
@@ -540,7 +502,7 @@ class GroundMedia:
             logging.error('%s: %s', aircraft, reason)
         with self.lock:
             if not reason:
-                self._release_stopped_relay(aircraft, relay)
+                self._processes.release(aircraft, relay, self.store.release_recording)
             if snapshot.record_id:
                 self._commit_fragment(snapshot, reason)
 
@@ -650,8 +612,8 @@ class GroundMedia:
             if self.stop.is_set():
                 return
             # Reclaim late exits even when this aircraft never starts another session.
-            for aircraft in self._archive.closing_aircraft():
-                self._relay_released(aircraft)
+            for aircraft in self._processes.closing_aircraft():
+                self._processes.reap_if_stopped(aircraft, self.store.release_recording)
             self._retry_fragments()
             records = self.store.records()
             for delivery in self._ledger.pending():
@@ -937,17 +899,9 @@ class GroundMedia:
         self._relay_stops.shutdown(wait=True)
         with self.lock:
             self._retry_fragments()
-            self._archive.stops_drained()
-        for process, relay_group in list(self._processes.items()):
-            try:
-                if relay_group:
-                    stop_process(process, RELAY_STOP_SECONDS, relay_group=True)
-                    self.store.release_recording(process)
-                else:
-                    stop_process(process)
-                self._processes.pop(process, None)
-            except (OSError, subprocess.TimeoutExpired) as exc:
-                logging.error('媒体进程未能确认停止：%s', exc)
+            self._processes.stops_drained()
+        self._processes.stop_remaining(stop_process, self.store.release_recording,
+                                       relay_timeout=RELAY_STOP_SECONDS)
         self.workers.shutdown(wait=True)
         with self.lock:
             # A final decode can fail after the handoff retry. Only error writes remain safe.
