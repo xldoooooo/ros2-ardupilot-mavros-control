@@ -19,7 +19,7 @@ RawObservation OnboardControlNode::raw_observation(const SteadyTime & now) const
 line::Input OnboardControlNode::line_input(const SteadyTime & now) const
 {
   line::Input input{raw_observation(now)};
-  input.task = line_task_;
+  input.task = line_run_.task();
   input.segment = waypoint_task_.number();
   input.ground_z = line_ground_z_;
   const auto xy = [](const auto & point) -> line::Vec2 {
@@ -28,7 +28,7 @@ line::Input OnboardControlNode::line_input(const SteadyTime & now) const
     };
   // The previous immutable waypoint defines the line, not the shifted physical hover after fusion.
   const auto * previous = waypoint_task_.previous();
-  input.start = previous ? xy(*previous) : line_start_;
+  input.start = previous ? xy(*previous) : line_run_.start();
   input.goal = xy(*waypoint_task_.current());
   return input;
 }
@@ -37,14 +37,12 @@ line::Input OnboardControlNode::line_input(const SteadyTime & now) const
 OnboardControlNode::LineStep OnboardControlNode::adjust_line_reference(const SteadyTime & now, double dt)
 {
   auto input = line_input(now);
-  const bool waiting = line_wait_tag_;
-  if (line_wait_tag_ && calibration_evidence_.released(calibration_.state(), line_wait_since_)) {
-    line_wait_tag_ = false;
-    line_last_frame_ = now;
-  }
+  const auto waiting = line_run_.awaiting_release();
+  const bool resumed = waiting && calibration_evidence_.released(calibration_.state(), *waiting);
+  if (resumed) {line_run_.camera_released(now);}
   // Withhold local residuals until the previous transaction releases its write lock.
   // The shared reader remains alive, even while only the confirmed raw fit can be used.
-  input.waiting_camera = line_wait_tag_;
+  input.waiting_camera = line_run_.awaiting_release().has_value();
   input.searching = search_.has_motion();
   line_reference_.prepare(input);
   std::optional<line::Observation> sample;
@@ -52,10 +50,10 @@ OnboardControlNode::LineStep OnboardControlNode::adjust_line_reference(const Ste
   // lateral correction. Defer the reader until an actual line segment or search.
   const bool initial_hold = !waypoint_task_.previous() && waypoint_task_.current()->is_calibration &&
     (input.goal - input.start).norm() <= waypoint_tolerance_;
-  if (!line_wait_tag_ && (input.searching || !initial_hold)) {
+  if (!input.waiting_camera && (input.searching || !initial_hold)) {
     sample = line_worker_.exchange(input, line_reference_.history());
   }
-  if (sample) {line_last_frame_ = now;}
+  if (sample) {line_run_.received_frame(now);}
   const bool usable = line_adjustment_.usable;
   const bool neutral = line_adjustment_.neutral;
   auto adjusted = reference_state_.current();
@@ -64,7 +62,7 @@ OnboardControlNode::LineStep OnboardControlNode::adjust_line_reference(const Ste
     waypoint_tolerance_, dt, adjusted);
   reference_state_.apply_line_correction(adjusted);
   // Record the new segment and basis, not the previous pre-fusion adjustment.
-  if (waiting && !line_wait_tag_) {record_line_event("resume");}
+  if (resumed) {record_line_event("resume");}
   if (sample || usable != line_adjustment_.usable || (!usable && neutral != line_adjustment_.neutral) ||
     now - line_last_event_ >= std::chrono::milliseconds(200))
   {
@@ -84,10 +82,10 @@ OnboardControlNode::LineStep OnboardControlNode::adjust_line_reference(const Ste
 /** Do not let a command cancellation, mode change or last waypoint retain a camera or geometry. */
 void OnboardControlNode::stop_line()
 {
-  if (!line_active_) {return;}
+  if (!line_run_.active()) {return;}
   line_worker_.release();
   record_line_event("stop");
-  line_active_ = line_wait_tag_ = false;
+  line_run_.finish();
   line_adjustment_ = {};
   line_reference_ = {};
 }
@@ -95,7 +93,7 @@ void OnboardControlNode::stop_line()
 /** A human-readable status independent of planner and required Tag status. */
 std::string OnboardControlNode::line_detail(const SteadyTime & now) const
 {
-  if (!line_active_) {return "";}
+  if (!line_run_.active()) {return "";}
   if (calibration_.active() && !search_.has_motion()) {
     return "校准悬停期间暂停巡线修正";
   }
@@ -109,10 +107,10 @@ std::string OnboardControlNode::line_detail(const SteadyTime & now) const
   } else {
     text << "巡线按直线执行";
   }
-  if (line_wait_tag_) {text << " · 等待校准事务释放";}
+  if (line_run_.awaiting_release()) {text << " · 等待校准事务释放";}
   else {
     if (line_worker_.detail() != "相机已就绪") {text << " · " << line_worker_.detail();}
-    if (now - line_last_frame_ > std::chrono::seconds(1) &&
+    if (line_run_.stalled(now) &&
       (line_worker_.detail() == "相机已就绪" || line_worker_.detail() == "等待相机"))
     {
       text << " · 图像中断或处理停滞";
@@ -125,11 +123,11 @@ std::string OnboardControlNode::line_detail(const SteadyTime & now) const
 /** Bounded snapshots only. The existing diagnostic thread formats and writes them after unlocking. */
 void OnboardControlNode::record_line_event(const char * event, std::int64_t frame_ns)
 {
-  if (!line_active_ || !diagnostic_log_) {return;}
+  if (!line_run_.active() || !diagnostic_log_) {return;}
   if (line_events_.size() >= 64) {++line_events_dropped_; return;}
   const auto & extnav = calibration_evidence_.samples().extnav;
   line_events_.push_back({event, get_clock()->now().nanoseconds(), frame_ns,
-    line_task_, waypoint_task_.number(), extnav ? extnav->revision : 0,
+    line_run_.task(), waypoint_task_.number(), extnav ? extnav->revision : 0,
     line_worker_.skipped(), line_events_dropped_, line_adjustment_, line_reference_.history(),
     line_worker_.detail(), extnav ? extnav->odin_session_id : ""});
 }

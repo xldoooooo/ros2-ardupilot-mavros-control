@@ -84,6 +84,7 @@
 #include "onboard_control/waypoint_policy.hpp"
 #include "onboard_control/avoidance_trajectory.hpp"
 #include "onboard_control/navigation_state.hpp"
+#include "onboard_control/line_run.hpp"
 #include "onboard_control/line_worker.hpp"
 
 namespace onboard_control
@@ -397,11 +398,10 @@ private:
   line::Worker line_worker_;
   line::Reference line_reference_;
   line::Adjustment line_adjustment_;
-  line::Vec2 line_start_{line::Vec2::Zero()};
-  std::uint64_t line_task_{}, line_events_dropped_{};
+  line::Run line_run_;
+  std::uint64_t line_events_dropped_{};
   double line_ground_z_{};  // Flat floor height in FCU-local metres.
-  bool line_active_{}, line_wait_tag_{};
-  SteadyTime line_wait_since_{}, line_last_event_{}, line_last_frame_{};
+  SteadyTime line_last_event_{};
   std::vector<LineEvent> line_events_;
 
   // Auto calibration owns only the current arrival action, not the flight controller.
