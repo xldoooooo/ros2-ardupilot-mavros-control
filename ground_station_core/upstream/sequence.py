@@ -518,7 +518,9 @@ class StationTask:
         if sequence and sequence.kind == "inspection" and sequence.phase != "standby":
             if sequence.phase == "waypoints" and self.interrupt_waypoints(sequence.ticket):
                 yield WaypointsStopped(summary)
-            elif sequence.phase in ("takeoff", "land") and sequence.ticket is not None:
+            elif (sequence.phase in ("takeoff", "land") and sequence.ticket is not None
+                  and self._pending_tickets.get(sequence.phase) == sequence.ticket):
+                # 06/07 先排入新的 LAND，再终结旧巡检，不能按名称释放新票。
                 self.discard(sequence.phase)
             yield from self.abort(detail)
 

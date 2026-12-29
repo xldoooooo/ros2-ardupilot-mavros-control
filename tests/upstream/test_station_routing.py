@@ -94,12 +94,14 @@ def staged(tmp_path, monkeypatch):
         _close_window(window)
 
 
-def test_invalid_replacement_prevents_stale_execution(staged):
+@pytest.mark.parametrize("case", ["empty", "out-of-float-range"])
+def test_invalid_replacement_prevents_stale_execution(staged, case):
     """C：同源新 UUID 的 02 在解析时失败，后续 03 不得回退到旧副本或表格。"""
     window, ros, service, receive = staged
     previous = window._task.inspection.command
     displayed = window.waypoints.waypoints
-    rejected = receive("02", taskPoints=[])
+    points = [] if case == "empty" else [dict(previous.raw_payload["taskPoints"][0], x=10**400)]
+    rejected = receive("02", taskPoints=points)
     # 被替换的上一轮是否另行终结，不影响本次无效 02 自身的唯一回执。
     reports = [event for event in _events(service) if event[-1] == rejected]
     assert reports == [("0D", *STATION_A, rejected)]

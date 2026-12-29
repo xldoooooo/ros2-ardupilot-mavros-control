@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import threading
 import time
-from collections import Counter, OrderedDict, deque
+from collections import Counter, deque
 from collections.abc import Callable
 
 from .config import AVOIDANCE_BACKEND_SWITCH_TIMEOUT_SECONDS
@@ -17,7 +17,7 @@ PendingServices = dict[int, tuple[object, CommandRequest, float]]
 # 这两个请求没有配套的命令结果话题，服务受理后由各自的状态回读核对。
 _SERVICE_ONLY = frozenset({"navigation_mode", "avoidance_backend"})
 
-# 增量窗口保持原容量，结束的运动票和离散命令分别保留一窗供缺口对账。
+# 增量窗口保持原容量。窗口外仅保留各命令最新票和在途、等待中的票。
 _RESULT_WINDOW = 512
 
 
@@ -88,8 +88,7 @@ class CommandResults:
         self._ticket_results: dict[int, CommandResult] = {}
         self._submitted: dict[int, tuple[str, str]] = {}
         self._waiters: Counter[int] = Counter()
-        self._motion_history: OrderedDict[int, None] = OrderedDict()
-        self._discrete_history: OrderedDict[int, None] = OrderedDict()
+        self._latest_ticket: dict[str, int] = {}
 
     def submitted(self, command: CommandRequest, source_id: str) -> None:
         """在实际发送边界登记来源和命令，等待 Tag 或仍排队的票不接收回执。"""
@@ -99,20 +98,18 @@ class CommandResults:
     def disconnect(self) -> None:
         """ROS 会话串行更替，旧连接的未决票不再接收下一连接的回执。"""
         with self._condition:
-            for ticket in self._submitted:
-                if result := self._ticket_results.get(ticket):
-                    self._archive(result)
-            self._submitted.clear()
+            retired = self._submitted
+            self._submitted = {}
+            for ticket in retired:
+                self._release_if_unused(ticket)
 
-    def _archive(self, result: CommandResult) -> None:
-        """在条件锁内回收结束或已断开的票。等待线程尚未取走的结果延后回收。"""
-        history = self._motion_history if result.command == "motion" else self._discrete_history
-        history[result.ticket] = None
-        history.move_to_end(result.ticket)
-        if len(history) > _RESULT_WINDOW:
-            ticket, _ = history.popitem(last=False)
-            if ticket not in self._waiters:
-                self._ticket_results.pop(ticket, None)
+    def _release_if_unused(self, ticket: int) -> None:
+        """在条件锁内回收窗口外的旧票，等待线程取走后再释放其结果。"""
+        result = self._ticket_results.get(ticket)
+        if (result is not None and result.sequence <= self._sequence - _RESULT_WINDOW
+                and ticket not in self._submitted and ticket not in self._waiters
+                and ticket != self._latest_ticket.get(result.command)):
+            del self._ticket_results[ticket]
 
     def service_result(self, ticket: int, command: str, success: bool, message: str, *, final: bool) -> None:
         """话题已终结或连接已退出时，迟来的服务信息不可改写结论。"""
@@ -147,9 +144,7 @@ class CommandResults:
                 self._waiters[ticket] -= 1
                 if not self._waiters[ticket]:
                     del self._waiters[ticket]
-                    if (ticket not in self._submitted and ticket not in self._motion_history
-                            and ticket not in self._discrete_history):
-                        self._ticket_results.pop(ticket, None)
+                    self._release_if_unused(ticket)
 
     def ingest(self, message: object, successful: bool) -> None:
         """只合并本连接、同来源、同命令的可靠结果，保留航点计数。"""
@@ -202,10 +197,17 @@ class CommandResults:
                 waypoint_count,
                 source_id,
             )
+            evicted = self._results[0] if len(self._results) == _RESULT_WINDOW else None
             self._results.append(result)
             self._ticket_results[ticket] = result
-            if ticket not in self._submitted:
-                self._archive(result)
+            # 界面每类操作只追踪最新一票。旧 LAND 迟到也不能替换已重发的高票号。
+            latest = self._latest_ticket.get(command)
+            if latest is None or ticket > latest:
+                self._latest_ticket[command] = ticket
+                if latest is not None:
+                    self._release_if_unused(latest)
+            if evicted is not None:
+                self._release_if_unused(evicted.ticket)
             self._condition.notify_all()
         detail = f"{command} (ticket={ticket})：{message}"
         if not success and not final:
