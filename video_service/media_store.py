@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager, nullcontext
 import ctypes
+import errno
 import hashlib
 from datetime import datetime
 import json
@@ -11,6 +12,8 @@ from pathlib import Path
 import re
 import shutil
 import sqlite3
+import stat
+import sys
 import tempfile
 import threading
 import time
@@ -27,7 +30,11 @@ RENAME_NOREPLACE = 1
 
 def _move_exclusive(source, destination):
     """Reject a name claimed after selection, including when restoring a failed commit."""
-    rename = ctypes.CDLL(None, use_errno=True).renameat2
+    rename = None
+    if sys.platform == 'linux':
+        rename = getattr(ctypes.CDLL(None, use_errno=True), 'renameat2', None)
+    if rename is None:
+        raise OSError(errno.ENOSYS, 'Exclusive recording publication requires Linux renameat2')
     if rename(AT_FDCWD, os.fsencode(source), AT_FDCWD, os.fsencode(destination), RENAME_NOREPLACE):
         code = ctypes.get_errno()
         raise OSError(code, os.strerror(code), str(source), None, str(destination))
@@ -37,7 +44,7 @@ def _owns_file(stream, path):
     """The original open descriptor also prevents inode reuse during rollback."""
     try:
         return os.path.samestat(os.fstat(stream.fileno()), path.lstat())
-    except FileNotFoundError:
+    except OSError:
         return False
 
 
@@ -220,10 +227,14 @@ class MediaStore:
     @contextmanager
     def _publication_source(self, source):
         """Stage cross-device inputs privately before taking the catalog write lock."""
-        staging = self.root / 'staging'
-        if source.stat().st_dev == staging.stat().st_dev:
+        public = (self.root / 'public').resolve()
+        device = public.stat().st_dev
+        if source.stat().st_dev == device:
             yield source
             return
+        staging = self.root / 'staging'
+        if staging.stat().st_dev != device:
+            staging = public.parent
         with source.open('rb') as original, tempfile.TemporaryDirectory(dir=staging) as directory:
             staged = Path(directory) / source.name
             with staged.open('xb') as output:
@@ -237,10 +248,10 @@ class MediaStore:
 
     def _restore_recording(self, clip, published, staged, record_id):
         """Recover the original after a failed commit without moving another owner's file."""
-        if os.path.lexists(staged):
+        if staged == published or os.path.lexists(staged):
             staged = self.root / 'staging' / f'{record_id}.{uuid.uuid4().hex}{staged.suffix}'
             logging.warning('Original recording name occupied, recovering to %s', staged)
-        if _owns_file(clip, published):
+        if published is not None and _owns_file(clip, published):
             _move_exclusive(published, staged)
         else:
             # Another file took the public name. Our open descriptor still owns the bytes.
@@ -257,31 +268,46 @@ class MediaStore:
         published = None
         with self._publication_source(source) as staged, staged.open('rb') as clip:
             try:
-                with self._recording_transaction():
-                    if record_id is None:
-                        record_id = self.create_record(aircraft_id, session_id, kind, metadata)
-                    record = self.get(record_id)
-                    if record is None or (record['aircraft_id'], record['session_id']) != (
-                            safe_component(aircraft_id), safe_component(session_id)):
-                        raise ValueError('Processed recording ownership does not match its record')
-                    if record.get('path') and Path(record['path']).exists():
-                        destination = Path(record['path'])
+                with self.lock:
+                    with self._recording_transaction():
+                        if record_id is None:
+                            record_id = self.create_record(aircraft_id, session_id, kind, metadata)
+                        record = self.get(record_id)
+                        if record is None or (record['aircraft_id'], record['session_id']) != (
+                                safe_component(aircraft_id), safe_component(session_id)):
+                            raise ValueError('Processed recording ownership does not match its record')
+                        if record.get('path') and Path(record['path']).exists():
+                            destination = Path(record['path'])
+                            if source != destination:
+                                raise FileExistsError(f'Record already published: {destination}')
+                        else:
+                            destination = self._media_path('public', record, suffix, source=source)
+                        destination.parent.mkdir(parents=True, exist_ok=True)
+                        info = dict(record['metadata'], **(metadata or {}))
+                        self.update(record_id, path=str(destination), processed_size=os.fstat(clip.fileno()).st_size,
+                                    state=info.get('state', 'ready'), variant=info.get('variant', record['variant']),
+                                    metadata=info, error=info.get('error', ''))
                         if source != destination:
-                            raise FileExistsError(f'Record already published: {destination}')
-                    else:
-                        destination = self._media_path('public', record, suffix, source=source)
-                    destination.parent.mkdir(parents=True, exist_ok=True)
-                    info = dict(record['metadata'], **(metadata or {}))
-                    self.update(record_id, path=str(destination), processed_size=os.fstat(clip.fileno()).st_size,
-                                state=info.get('state', 'ready'), variant=info.get('variant', record['variant']),
-                                metadata=info, error=info.get('error', ''))
-                    if source != destination:
-                        if not _owns_file(clip, staged):
-                            raise OSError('Recording changed before publication')
-                        _move_exclusive(staged, destination)
+                            if not _owns_file(clip, staged):
+                                raise OSError('Recording changed before publication')
+                            _move_exclusive(staged, destination)
+                            published = destination
+                            if not _owns_file(clip, published):
+                                raise OSError('Recording changed during rename')
+                    # Commit can race a replacement too. Revoke the URL before catalog readers
+                    # or cross-device cleanup can observe a successful publication.
+                    if not _owns_file(clip, destination):
                         published = destination
+                        reason = '无法确认发布文件仍为已校验的录像，取消下载'
+                        try:
+                            self.update_recording(record_id, path='', processed_size=0, state='error',
+                                                  metadata=record['metadata'], error=reason)
+                        except sqlite3.Error as exc:
+                            logging.error('无法撤销疑似被替换的录像记录 %s，请检查目录：%s', record_id, exc)
+                            raise OSError(f'{reason}；目录撤销失败：{exc}') from exc
+                        raise OSError(reason)
             except Exception:
-                if published is not None:
+                if published is not None or not _owns_file(clip, staged):
                     self._restore_recording(clip, published, staged, record_id)
                 raise
         return record_id
@@ -291,7 +317,14 @@ class MediaStore:
         if not record.get('path') or record['state'] in ACTIVE_STATES:
             return ''
         path = self._inside(record['path'], 'public')
-        return path.relative_to(self.root / 'public').as_posix() if path.is_file() else ''
+        try:
+            info = path.stat()
+        except OSError:
+            return ''
+        expected = record.get('processed_size')
+        if not stat.S_ISREG(info.st_mode) or (expected and info.st_size != expected):
+            return ''
+        return path.relative_to(self.root / 'public').as_posix()
 
     def events(self):
         """Return persistent aircraft session events in chronological order."""
