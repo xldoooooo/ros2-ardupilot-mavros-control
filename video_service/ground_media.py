@@ -211,6 +211,22 @@ class _RecordingSession(dict):
         self.update(relay=None, record_id=None, record_started=None)
 
 
+def _recording_metadata(snapshot, duration, check):
+    """Assess one fully decoded fragment without reading the current live session."""
+    errors = list(snapshot['interruptions'])
+    expected = max(0, snapshot['metadata'].get('ended_at', snapshot['finished_at']) -
+                   snapshot['metadata'].get('started_at', snapshot['received_at']))
+    if abs(duration - expected) > max(3, expected * 0.1):
+        errors.append(f'时长与会话不符：视频{duration:.1f}秒 / 会话约{expected:.1f}秒')
+    if check.returncode or check.stderr.strip():
+        raise ValueError('本地录像损坏，完整解码失败：' + check.stderr[-500:])
+    return {**snapshot['metadata'], 'duration': duration, 'expected_duration': expected,
+            'startup_observed_seconds': (snapshot['record_started'] - snapshot['received_at']
+                                         if snapshot.get('record_started') else None),
+            'processing': snapshot['options'], 'state': 'incomplete' if errors else 'ready',
+            'error': '；'.join(dict.fromkeys(errors)), 'variant': 'experiment', 'playable': True}
+
+
 class _DeliveryChoice(NamedTuple):
     """One decision about records belonging to a single ended session."""
 
@@ -839,21 +855,10 @@ class GroundMedia:
                 raise ValueError('本地录像没有可播放的视频轨道')
             check = self._run_media_job(['ffmpeg', '-v', 'error', '-nostdin', '-i', str(path),
                                         '-map', '0:v:0', '-f', 'null', '-'], record_id, max(60, duration * 3))
-            errors = list(session['interruptions'])
-            expected = max(0, session['metadata'].get('ended_at', session['finished_at']) -
-                           session['metadata'].get('started_at', session['received_at']))
-            if abs(duration - expected) > max(3, expected * 0.1):
-                errors.append(f'时长与会话不符：视频{duration:.1f}秒 / 会话约{expected:.1f}秒')
-            if check.returncode or check.stderr.strip():
-                raise ValueError('本地录像损坏，完整解码失败：' + check.stderr[-500:])
-            metadata = {**session['metadata'], 'duration': duration, 'expected_duration': expected,
-                        'startup_observed_seconds': (session['record_started'] - session['received_at']
-                                                     if session.get('record_started') else None),
-                        'processing': session['options'], 'state': 'incomplete' if errors else 'ready',
-                        'error': '；'.join(dict.fromkeys(errors)), 'variant': 'experiment', 'playable': True}
+            metadata = _recording_metadata(session, duration, check)
             if not self._publish_recording(path, record_id, session, metadata):
                 return
-            if errors:
+            if metadata['state'] == 'incomplete':
                 logging.warning('Deliverable live recording has gaps: session=%s: %s',
                                 session['session_id'], metadata['error'])
         except Exception as exc:

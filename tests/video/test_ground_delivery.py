@@ -13,7 +13,9 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from video_service.ground_media import GroundMedia, _choose_live, _choose_original, _choose_rebuilt
+from video_service.ground_media import (
+    GroundMedia, _choose_live, _choose_original, _choose_rebuilt, _recording_metadata,
+)
 from tests.video.support import LocalQueue, calibration_file
 
 
@@ -98,6 +100,22 @@ def test_inventory_clears_recovered_worker_warnings_independently(tmp_path):
         assert poll_once(media._photo_loop) == ''
     finally:
         close(media)
+
+
+@pytest.mark.parametrize('seconds,margin', [(10, 3), (40, 4)])
+def test_fragment_duration_margin_and_decode_result_are_independent(seconds, margin):
+    """An exact duration margin is acceptable, but a decoder error prevents publication."""
+    snapshot = dict(received_at=10, finished_at=99, record_started=12, options=dict(backend='cpu'),
+                    metadata=dict(started_at=9, ended_at=9 + seconds), interruptions=[])
+    check = subprocess.CompletedProcess([], 0, stderr='')
+    exact = _recording_metadata(snapshot, seconds - margin, check)
+    assert exact['state'] == 'ready' and exact['startup_observed_seconds'] == 2
+    short = _recording_metadata(snapshot, seconds - margin - 0.1, check)
+    assert short['state'] == 'incomplete' and '时长与会话不符' in short['error']
+    assert not snapshot['interruptions']
+    check.stderr = 'decoder error'
+    with pytest.raises(ValueError, match='完整解码失败：decoder error'):
+        _recording_metadata(snapshot, seconds, check)
 
 
 @pytest.mark.integration
