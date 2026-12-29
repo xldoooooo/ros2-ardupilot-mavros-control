@@ -91,6 +91,12 @@ class _Route:
         x, y = self.axes @ geometry["direction"]
         return float(y / x) if abs(x) > 1e-6 else math.inf
 
+    def same_basis(self, other: _Route | None) -> bool:
+        """Length alone cannot change the station and lateral coordinates of a vote."""
+        # Normalizing collinear segments of different lengths can round the unit axis.
+        return (other is not None and np.array_equal(self.start, other.start) and self.floor == other.floor and
+                np.allclose(self.axes, other.axes, rtol=0., atol=8 * np.finfo(float).eps))
+
 
 @dataclass(frozen=True)
 class _Frame:
@@ -300,17 +306,23 @@ class Estimator:
                  state["revision"], state["known"], state["corrected"])
         seed = state.get("seed")
         endpoints = (*state["start"], *state["goal"])
-        if epoch != self._epoch or endpoints != self._endpoints:
-            # A map waypoint may be retargeted without an extnav revision. Raw bins
-            # stay fixed; only express them on the new segment when fitting.
+        reset = epoch != self._epoch
+        if reset or endpoints != self._endpoints:
+            # A map retarget can change station coordinates without changing revision.
+            route = _Route.from_state(state) if state["known"] and state["session"] else None
+            reset = reset or (route is not None and not route.same_basis(self._route))
             self._endpoints = endpoints
-            self._votes = self._alternate = ()  # Station coordinates changed.
-            self._route = _Route.from_state(state) if state["known"] and state["session"] else None
-        if epoch != self._epoch:
+            self._route = route
+        if reset:
+            if epoch != self._epoch:
+                self._poses.clear()
+                self._last = 0
+            elif not self.require_ack:
+                seed = self._history
+            # Drop old station votes and pending snapshots together. A delayed echo
+            # can still supply raw geometry, never votes expressed in the old basis.
             self._epoch = epoch
             self._first = self._now
-            self._last = 0
-            self._poses.clear()
             self._frame = None
             if self._route is not None:
                 self._bin_axis = self._route.axes[0]
