@@ -109,3 +109,41 @@ def test_release_during_arm_cannot_start_climb_after_reacquisition(avoidance_nod
     assert calls == [("arm", True)]
     assert [r.status for r in h.results if r.sequence == takeoff.sequence and r.final] == [
         CommandResult.STATUS_CANCELLED]
+
+
+def test_reboot_preparation_cannot_borrow_a_new_grant(avoidance_node):
+    """Allow the preflight query, then change lease before sending the actual reboot request."""
+    from mavros_msgs.msg import TimesyncStatus
+    from mavros_msgs.srv import CommandLong
+
+    h = avoidance_node
+    h.state.armed = h.leased = False
+    commands = []
+    clock = h.node.create_publisher(TimesyncStatus, h.mavros + "/timesync_status", 10)
+
+    def command(request, response):
+        """Record every command on the fictitious MAVROS endpoint."""
+        commands.append(request.command)
+        response.success = True
+        return response
+
+    def tick():
+        """Feed a continuous FCU clock without supplying the pending origin."""
+        clock.publish(TimesyncStatus(remote_timestamp_ns=h.node.get_clock().now().nanoseconds))
+
+    h.node.create_service(CommandLong, h.mavros + "/cmd/command", command)
+    h.node.create_timer(.05, tick)
+    h.until(lambda: clock.get_subscription_count() and h.status[-1].on_ground)
+    h.spin(.25)
+    _lease(h, duration=5000)
+    reboot = h.request(FlightCommand)
+    reboot.command, reboot.ttl_ms = reboot.COMMAND_REBOOT_FCU, 3000
+    assert h.call(h.flight, reboot).accepted
+    h.until(lambda: 512 in commands)  # MAV_CMD_REQUEST_MESSAGE only.
+    _lease(h, release=True)
+    _lease(h, duration=5000)
+    h.spin(3.3)  # Beyond the preparation timeout.
+    assert 246 not in commands  # MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN.
+    assert not h.status[-1].reboot_in_progress and h.status[-1].lease_active
+    assert [r.status for r in h.results if r.sequence == reboot.sequence and r.final] == [
+        CommandResult.STATUS_FAILED]
