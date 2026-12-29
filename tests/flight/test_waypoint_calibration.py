@@ -241,9 +241,14 @@ def test_failure_lands_and_cancel_ignores_late_result(calibration_node, failure)
         if failure == "cancel":
             assert h.command(FlightCommand.Request.COMMAND_HOVER).accepted
         else:
+            # The service receives Start before the controller learns its job ID.
+            # Lost Start replies and mode changes during that gap are exercised in test_ownership.
+            h.until(lambda: h.status[-1].calibration_job_id == h.calibration.job_id)
             h.state.mode = "LOITER"
             h.until(lambda: not h.status[-1].calibration_active)
             h.until(lambda: bool(h.stops))
+            stop, = h.stops
+            assert stop.job_id == h.calibration.job_id and stop.source_id == h.starts[0].source_id
         h.finish_calibration()
         h.spin(.4)
         assert not h.status[-1].calibration_active and not h.land_calls

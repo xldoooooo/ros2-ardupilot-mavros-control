@@ -74,9 +74,11 @@ def test_k1_rejected_claim_leaves_manual_job_running(
     assert job.lifecycle.snapshot().user_stop and job.io.stop_event.is_set()
 
 
-@pytest.mark.parametrize("lost_reply", [SetCalibrationOwner, StartCorrection], ids=["claim", "start"])
+@pytest.mark.parametrize("lost_reply,mode_change", [
+    (SetCalibrationOwner, False), (StartCorrection, False), (StartCorrection, True),
+], ids=["claim", "start", "start-mode"])
 def test_k1_cancellation_without_job_id_releases_only_its_source(
-    correction_node, monkeypatch, lost_reply, request,
+    correction_node, monkeypatch, lost_reply, mode_change, request,
 ):
     """独占或启动响应丢失时，用同源释放拦截迟到申请或停止已启动的任务。"""
     from correction_interfaces.srv import ClearWindow
@@ -88,7 +90,11 @@ def test_k1_cancellation_without_job_id_releases_only_its_source(
     monkeypatch.setattr(service, "send_response", lambda *args: None)
     assert execute(h, [point()]).accepted
     h.until(lambda: h.owner_requests if lost_reply is SetCalibrationOwner else h.starts)
-    assert h.command(FlightCommand.Request.COMMAND_HOVER).accepted
+    if mode_change:
+        h.state.mode = "LOITER"
+        h.until(lambda: not h.status[-1].calibration_active)
+    else:
+        assert h.command(FlightCommand.Request.COMMAND_HOVER).accepted
     h.until(lambda: any(not r.acquire for r in h.owner_requests))
     h.spin(.2)
     acquire, release = h.owner_requests
