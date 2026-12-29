@@ -97,18 +97,25 @@ class OnboardMedia:
             self._last_session = dict(metadata)
             self.queue.enqueue_event('session_landed', metadata['session_id'], dict(metadata))
 
-    def capture(self, path, metadata):
-        """Queue only the completed original and keep photo number separate from waypoint."""
+    def capture_session(self):
+        """Bind a photo before starting I/O, without blocking stop or a new recording."""
         with self._lock:
             if not self.session:
-                self.begin(metadata.get('source_id', 'manual'))
-            if metadata.get('mission_sequence') and metadata.get('source_id'):
+                raise ValueError('没有当前录像会话，无法关联抓拍')
+            return dict(self.session)
+
+    def capture(self, path, metadata, *, session=None):
+        """A late photo belongs to its original recording and cannot start a new one."""
+        with self._lock:
+            owner = self.capture_session() if session is None else session
+            session_id = owner['session_id']
+            if (self.session and self.session['session_id'] == session_id
+                    and metadata.get('mission_sequence') and metadata.get('source_id')):
                 self.session.update(source_id=metadata['source_id'], mission_sequence=metadata['mission_sequence'])
-            identity = dict(self.session)
-            identity.update(metadata)
-            media_id = self.queue.enqueue(Path(path), 'image', self.session['session_id'], identity)
+            identity = {**owner, **metadata}
+            media_id = self.queue.enqueue(Path(path), 'image', session_id, identity)
             logging.info('Photo queued: id=%s session=%s source=%s mission=%s waypoint=%s file=%s',
-                         media_id, self.session['session_id'], identity.get('source_id'),
+                         media_id, session_id, identity.get('source_id'),
                          identity.get('mission_sequence'), identity.get('waypoint_index'), Path(path).name)
         self._notify('update')
         return media_id

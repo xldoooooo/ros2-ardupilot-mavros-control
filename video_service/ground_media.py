@@ -767,13 +767,23 @@ class GroundMedia:
                     self._upload_remote(record)
                     return
 
+    def _save_remote_receipt(self, record, receipt):
+        """Merge into the latest mission binding, including updates since the upload claim."""
+        with self.lock, self.store.lock:
+            current = self.store.get(record['id'])
+            if not current or current.get('path') != record['path']:
+                return False
+            self.store.update(record['id'], metadata={**current['metadata'], 'remote_ftp': receipt})
+            return True
+
     def _upload_remote(self, record):
         """Publish a reserved public file and record its receipt or retry deadline."""
         receipt = dict(state='uploading', destination=self._remote_destination, path='', error='')
         try:
             stat = Path(record['path']).stat()
             receipt.update(size=stat.st_size, mtime_ns=stat.st_mtime_ns)
-            self.store.update(record['id'], metadata={**record['metadata'], 'remote_ftp': receipt})
+            if not self._save_remote_receipt(record, receipt):
+                return
             remote_path = self._remote_ftp.upload(self.root / 'public', record['path'])
             receipt.update(state='ready', path=remote_path)
             self._remote_ftp_error = ''
@@ -785,10 +795,7 @@ class GroundMedia:
             self._remote_ftp_retry[record['id']] = time.monotonic() + REMOTE_FTP_RETRY_SECONDS
             logging.warning('Remote FTP media %s: %s', record['id'], exc)
         if not self.stop.is_set():
-            with self.lock:
-                current = self.store.get(record['id'])
-                if current and current.get('path') == record['path']:
-                    self.store.update(record['id'], metadata={**current['metadata'], 'remote_ftp': receipt})
+            self._save_remote_receipt(record, receipt)
 
     def _remote_ftp_loop(self):
         """Keep WAN transfers outside the ingestion, recording, and GUI threads."""

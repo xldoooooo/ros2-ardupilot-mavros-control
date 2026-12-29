@@ -196,3 +196,87 @@ def test_delivery_blocking_09_cannot_hide_a_single_photo_failure():
     projector.observe_result(CommandResult(2, 9, "land", True, "完成"))
     projector.observe_ground_media((_media(),))
     assert [p["uavStatus"] for p in sent] == ["07", "0D"]
+
+
+@pytest.mark.parametrize("index", [1, 2])
+@pytest.mark.parametrize("wrong", [
+    {"photo_no": "other"}, {"metadata": {"source_id": "gui", "sequence": 88}},
+])
+def test_late_capture_excludes_another_photo_before_terminal(index, wrong):
+    """已落地但尚未终结，迟到抓拍身份可以排除首点或后续点的错误记录。"""
+    sent, log = [], EventLog()
+    projector = UpstreamStatusProjector(lambda: "UAV", lambda p: not sent.append(p), log)
+    _land(projector)
+    failure = _media(index, "missing", error="别次抓拍", **wrong)
+    projector.observe_ground_media((_media(1, "retry"), failure) if index == 2 else (failure,))
+    projector.observe_video_capture(VideoCaptureEvent(1, "gui", 40 + index, True, 2, 8, index, str(index), "", "完成"))
+    projector.observe_ground_media((_media(1), _media(2), _media()))
+    assert [p["uavStatus"] for p in sent] == ["07", "09", "09", "08"]
+    assert [p["data"]["pointNo"] for p in sent[1:3]] == ["23", "11"]
+    assert not any("别次抓拍" in event.message for event in log.snapshot())
+
+
+@pytest.mark.parametrize("matching_first", [True, False])
+@pytest.mark.parametrize("other", [
+    {"photo_no": "other"}, {"metadata": {"source_id": "gui", "sequence": 99}},
+])
+def test_early_same_point_failures_keep_each_capture_identity(matching_first, other):
+    """目录先于抓拍且多次刷新，早到或晚到的同点异身份都不能覆盖真实失败。"""
+    sent, log = [], EventLog()
+    projector = UpstreamStatusProjector(lambda: "UAV", lambda p: not sent.append(p), log)
+    projector.begin_mission(8, "inspection", (23,), source_id="gui", aircraft_id="A")
+    match = _media(1, "missing", error="本次抓拍")
+    stale = _media(1, "deleted", error="别次抓拍", **other)
+    for record in ((match, stale) if matching_first else (stale, match)):
+        for _ in range(2):
+            projector.observe_ground_media((record,))
+    projector.observe_ground_media((), "目录失联")
+    projector.observe_video_capture(VideoCaptureEvent(1, "gui", 41, True, 2, 8, 1, "1", "", "完成"))
+    projector.observe_result(CommandResult(1, 8, "waypoints", True, "完成"))
+    projector.begin_landing(9)
+    projector.observe_result(CommandResult(2, 9, "land", True, "完成"))
+    projector.observe_ground_media((_media(),))
+    assert [p["uavStatus"] for p in sent] == ["07", "0D"]
+    assert sum("本次抓拍" in event.message for event in log.snapshot()) == 1
+    assert not any("别次抓拍" in event.message for event in log.snapshot())
+
+
+@pytest.mark.parametrize("metadata", [{"source_id": "gui"}, {"source_id": "gui", "sequence": 42}])
+def test_matching_late_capture_keeps_failure_with_optional_sequence(metadata):
+    """照片号匹配时旧目录可省略序列号；抓拍成功不能抵消交付失败。"""
+    sent = []
+    projector = UpstreamStatusProjector(lambda: "UAV", lambda p: not sent.append(p), EventLog())
+    _land(projector)
+    projector.observe_ground_media((_media(1, "retry"), _media(2, "missing", metadata=metadata)))
+    projector.observe_ground_media((), "目录失联")
+    projector.observe_video_capture(VideoCaptureEvent(1, "gui", 42, True, 2, 8, 2, "2", "", "完成"))
+    projector.observe_ground_media((_media(),))
+    assert [p["uavStatus"] for p in sent] == ["07", "0D"]
+
+
+def test_first_capture_binds_source_before_video_can_finish():
+    """任务尚无来源时不认领目录，抓拍补齐来源后须核实后点失败。"""
+    sent = []
+    projector = UpstreamStatusProjector(lambda: "UAV", lambda p: not sent.append(p), EventLog())
+    projector.begin_mission(8, "inspection", (23, 11), aircraft_id="A")
+    projector.observe_result(CommandResult(1, 8, "waypoints", True, "完成"))
+    projector.begin_landing(9)
+    projector.observe_result(CommandResult(2, 9, "land", True, "完成"))
+    projector.observe_ground_media((_media(1, "retry"), _media(2, "missing"), _media()))
+    assert [p["uavStatus"] for p in sent] == ["07"]
+    projector.observe_video_capture(VideoCaptureEvent(1, "gui", 42, True, 2, 8, 2, "2", "", "完成"))
+    assert [p["uavStatus"] for p in sent] == ["07", "0D"]
+
+
+def test_usable_alternative_before_capture_still_wins():
+    """到点前出现同一抓拍的可用备份，不把旧目录的候选直接升级为失败。"""
+    sent = []
+    projector = UpstreamStatusProjector(lambda: "UAV", lambda p: not sent.append(p), EventLog())
+    projector.begin_mission(8, "inspection", (23,), source_id="gui", aircraft_id="A")
+    projector.observe_ground_media((_media(1, "deleted"),))
+    projector.observe_ground_media((_media(1, variant="rebuilt"), _media()))
+    projector.observe_video_capture(VideoCaptureEvent(1, "gui", 41, True, 2, 8, 1, "1", "", "完成"))
+    projector.observe_result(CommandResult(1, 8, "waypoints", True, "完成"))
+    projector.begin_landing(9)
+    projector.observe_result(CommandResult(2, 9, "land", True, "完成"))
+    assert [p["uavStatus"] for p in sent] == ["09", "07", "08"]

@@ -265,6 +265,32 @@ def test_remote_upload_protects_only_the_file_in_use(tmp_path, outcome):
         assert recovered.store.cleanup() == [active]
 
 
+def test_upload_receipt_cannot_revert_late_mission_binding(tmp_path):
+    """Mission identity may arrive after claiming the file or while network I/O runs."""
+    media = GroundMedia(dict(root=str(tmp_path / 'ground'), intrinsics=str(calibration_file(tmp_path)),
+                             public_host='127.0.0.1', remote_ftp=dict(enabled=True, host='127.0.0.1')))
+    with closing(media.store), closing(media):
+        source = tmp_path / 'video.mp4'
+        source.write_bytes(b'video')
+        key = dict(aircraft_id='uav002', session_id='flight')
+        record_id = media.store.register_processed(source, 'uav002', 'flight')
+        record = media.store.update(record_id, metadata=dict(source_id='onboard-flight', mission_sequence=0))
+        media._ended.add(('uav002', 'flight'))
+
+        def upload(root, path):
+            return '/' + Path(path).relative_to(root).as_posix()
+
+        media._remote_ftp.upload = upload
+        with media.store.hold_for_upload(record) as claimed:
+            assert claimed
+            media.session(dict(key, action='update', source_id='gui', mission_sequence=9))
+            assert media.store.get(record_id)['metadata']['mission_sequence'] == 9
+            media._upload_remote(record)
+        current = media.store.get(record_id)['metadata']
+        assert (current['source_id'], current['mission_sequence']) == ('gui', 9)
+        assert current['remote_ftp']['state'] == 'ready'
+
+
 def test_deletion_before_upload_claim_does_not_queue_a_missing_file(tmp_path):
     """A deletion that wins the catalog lock needs no FTP retry or error receipt."""
     media = GroundMedia(dict(root=str(tmp_path / 'ground'), intrinsics=str(calibration_file(tmp_path)),
