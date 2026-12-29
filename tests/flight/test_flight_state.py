@@ -79,11 +79,15 @@ def test_land_retires_route_before_delivery_and_keeps_ticket_until_disarm(avoida
     assert h.results[-1].status == CommandResult.STATUS_RUNNING and not h.results[-1].final
     h.state.mode = "LAND"
     h.until(lambda: h.status[-1].autopilot_mode == "LAND")
+    # A separate reliable event ties readback to this ticket instead of the previous State.
+    h.until(lambda: any(r.sequence == land.sequence and not r.final and
+                        r.message == "飞控已回读 LAND，等待落地和解除武装" for r in h.results))
     h.state.armed = False
     h.until(lambda: not h.status[-1].armed and h.results[-1].final)
     assert h.status[-1].control_mode == ControlStatus.MODE_IDLE
     assert [(r.status, r.final) for r in h.results if r.sequence == land.sequence] == [
         (CommandResult.STATUS_RUNNING, False), (CommandResult.STATUS_RUNNING, False),
+        (CommandResult.STATUS_RUNNING, False),
         (CommandResult.STATUS_SUCCEEDED, True)]
 
 

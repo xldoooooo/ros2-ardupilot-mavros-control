@@ -521,12 +521,14 @@ def test_status_projector_waits_when_video_is_unavailable() -> None:
     assert not any(item["uavStatus"] == "08" for item in sent)
 
 
-def _land_progress(ticket: int, source: str = "station") -> CommandResult:
+def _land_progress(
+    ticket: int, source: str = "station", message: str = "飞控已回读 LAND，等待落地和解除武装",
+) -> CommandResult:
     """从实际可靠消息读取入口产生一条非终态回执。"""
     results = CommandResults(EventLog())
     results.submitted(CommandRequest(ticket, "land"), source)
     results.ingest(SimpleNamespace(
-        sequence=ticket, command="land", source_id=source, message="请求 LAND", final=False,
+        sequence=ticket, command="land", source_id=source, message=message, final=False,
     ), True)
     return results.results_after(0)[0]
 
@@ -569,6 +571,18 @@ def test_status_projector_uses_voltage_for_hardware_and_reports_landing_once() -
     projector.observe_vehicle(landing, "hardware", now=5.3)
     projector.observe_result(CommandResult(2, 9, "land", True, "落地"))
     assert [payload["uavStatus"] for payload in sent].count("07") == 1
+
+
+@pytest.mark.parametrize("message", ["机载端正在请求 LAND", "降落指令已发送，等待飞控 LAND 回读"])
+def test_land_request_cannot_relabel_the_previous_fcu_mode(message):
+    """新活动票和上一拍的 FCU LAND 同屏时，未经本票回读的请求与派发都不是 07。"""
+    sent = []
+    projector = UpstreamStatusProjector(lambda: "UAV01001", lambda data: not sent.append(data), EventLog())
+    projector.begin_landing(6, "retry")
+    projector.observe_result(_land_progress(6, message=message))
+    projector.observe_vehicle(_landing_snapshot(6), "hardware", now=0)
+    projector.observe_result(CommandResult(2, 6, "land", False, "拒绝"))
+    assert not sent
 
 
 @pytest.mark.parametrize("case", ["old", "external", "wrong-source", "requested", "disconnected", "conflict"])
