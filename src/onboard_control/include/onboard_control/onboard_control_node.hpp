@@ -196,7 +196,7 @@ private:
     StatusLogLevel log_level = StatusLogLevel::kInfo);
   void cancel_active_task(const std::string & reason);
   void fail_active_task(const std::string & reason, bool request_land);
-  void release_task_state(TaskExit exit);
+  void release_task_state(TaskExit exit, const std::string & reason);
   void clear_failsafe_locked();
 
   // MAVROS asynchronous service chains never block the 100 Hz timer.

@@ -471,7 +471,8 @@ void OnboardControlNode::on_fcu_state(const mavros_msgs::msg::State::SharedPtr m
     fcu_.clear_airborne_after_disarm();
     publish_video_control(false, "onboard-flight", "飞行器已解除武装");
     const auto completed = flight_.begin_disarm();
-    release_task_state(TaskExit::kDisarmed);
+    release_task_state(TaskExit::kDisarmed, state.connected ?
+      "飞行器已解除武装，任务中断" : "飞控已断联，机载任务中断，飞行状态未知");
     link_loss_started_.reset();
     failsafe_land_requested_ = false;
     set_status_message("飞行器已解除武装，机载控制回到待机");
@@ -1166,9 +1167,14 @@ void OnboardControlNode::initialize_waypoint_segment()
   }
 }
 
-/** Release references once at this exit. Each caller owns its result and the next control action. */
-void OnboardControlNode::release_task_state(const TaskExit exit)
+/** Close interrupted tickets before losing route progress. Failures supply their own result. */
+void OnboardControlNode::release_task_state(const TaskExit exit, const std::string & reason)
 {
+  if (exit != TaskExit::kFailed && flight_.reports_cancellation()) {
+    publish_result(
+      flight_.command(), guided_interfaces::msg::CommandResult::STATUS_CANCELLED, true,
+      reason, waypoint_task_.displayed_number(), waypoint_task_.count());
+  }
   flight_.retire();
   waypoint_task_.interrupt(exit);
   if (exit == TaskExit::kDisarmed) {
@@ -1188,13 +1194,7 @@ void OnboardControlNode::cancel_active_task(const std::string & reason)
 {
   stop_waypoint_calibration();
   waypoint_task_.discard_source();
-  if (flight_.reports_cancellation()) {
-    publish_result(
-      flight_.command(), guided_interfaces::msg::CommandResult::STATUS_CANCELLED, true,
-      reason, waypoint_task_.number(),
-      waypoint_task_.count());
-  }
-  release_task_state(TaskExit::kCancelled);
+  release_task_state(TaskExit::kCancelled, reason);
 }
 
 void OnboardControlNode::fail_active_task(const std::string & reason, const bool request_land)
@@ -1202,7 +1202,7 @@ void OnboardControlNode::fail_active_task(const std::string & reason, const bool
   search_.failed(reason);
   stop_waypoint_calibration();
   const CommandIdentity failed = flight_.command();
-  release_task_state(TaskExit::kFailed);
+  release_task_state(TaskExit::kFailed, reason);
   publish_result(
     failed, guided_interfaces::msg::CommandResult::STATUS_FAILED, true, reason);
   set_status_message(reason, StatusLogLevel::kError);
@@ -1693,8 +1693,8 @@ void OnboardControlNode::enforce_safety(const SteadyTime & now)
   }
   if (raw_control_mode && state.mode != "GUIDED") {
     flight_.external_takeover();
-    release_task_state(TaskExit::kExternalMode);
     failsafe_reason_ = "飞控模式被外部切换，机载服务已停止发送 setpoint";
+    release_task_state(TaskExit::kExternalMode, failsafe_reason_);
     set_status_message(failsafe_reason_, StatusLogLevel::kError);
     return;
   }
