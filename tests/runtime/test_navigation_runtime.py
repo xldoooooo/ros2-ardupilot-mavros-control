@@ -42,6 +42,37 @@ def test_default_mode_uses_saved_selection_with_explicit_override(
     assert result.stdout == expected
 
 
+@pytest.mark.parametrize("helper", ["runtime_source_setup", "runtime_source_environment_file"])
+@pytest.mark.parametrize("options", ["", "a", "u", "au"])
+def test_conditional_source_preserves_status_and_options(tmp_path, helper, options):
+    """Restore caller options on error, including when a conditional suppresses errexit."""
+    path = tmp_path / "failed.env"
+    path.write_text("set +au\nreturn 17")
+    command = f"""
+set +au
+{f'set -{options}' if options else ':'}
+before=$-
+status=0
+{helper} {shlex.quote(str(path))} || status=$?
+[[ $before == "$-" ]] || exit 99
+exit "$status"
+"""
+    assert run_helpers(command, os.environ.copy()).returncode == 17
+
+
+@pytest.mark.parametrize("contents", ['NAVIGATION_MODE="map', "return 17", "NAVIGATION_MODE="])
+def test_broken_navigation_file_never_selects_an_implicit_default(tmp_path, contents):
+    """A failed load must stop its consumer but must not override explicit -c."""
+    path = tmp_path / "navigation.env"
+    path.write_text(contents)
+    env = dict(os.environ, NAVIGATION_ENV_FILE=str(path))
+    result = run_helpers('odin_parse_options; odin_default_selection || exit $?; echo started', env)
+    assert result.returncode != 0 and "started" not in result.stdout
+    assert str(path) in result.stderr
+    explicit = run_helpers('odin_parse_options -c odom; odin_default_selection; echo "$odin_config_selection"', env)
+    assert explicit.returncode == 0 and explicit.stdout.strip() == "odom"
+
+
 def test_relocation_map_is_checked_before_starting_components(tmp_path: Path) -> None:
     """Reject a missing map, then accept the same configuration once the map exists."""
     map_path = tmp_path / 'map with "quoted" path.bin'
