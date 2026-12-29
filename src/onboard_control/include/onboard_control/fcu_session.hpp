@@ -9,7 +9,7 @@
 #include <optional>
 #include <string_view>
 
-#include "onboard_control/flight_mission.hpp"
+#include "onboard_control/command_identity.hpp"
 
 namespace onboard_control
 {

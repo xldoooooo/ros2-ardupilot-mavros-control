@@ -74,6 +74,9 @@
 #include "onboard_control/flight_authority.hpp"
 #include "onboard_control/flight_mission.hpp"
 #include "onboard_control/local_measurements.hpp"
+#include "onboard_control/message_intervals.hpp"
+#include "onboard_control/origin_confirmation.hpp"
+#include "onboard_control/thrust_parameters.hpp"
 #include "onboard_control/reference_generator.hpp"
 #include "onboard_control/reference_state.hpp"
 #include "onboard_control/waypoint_segment.hpp"
@@ -102,6 +105,8 @@ private:
   using SteadyTime = SteadyClock::time_point;
   using Authority = FlightAuthority<SteadyClock>;
   using Session = FcuSession<geographic_msgs::msg::GeoPoint, SteadyClock>;
+  using Origin = OriginConfirmation<geographic_msgs::msg::GeoPoint, SteadyClock>;
+  using Thrust = ThrustParameters<SteadyClock>;
   using Mission = WaypointTask<guided_interfaces::msg::Waypoint>;
   using FlightCommand = guided_interfaces::srv::FlightCommand;
   using ExecuteWaypoints = guided_interfaces::srv::ExecuteWaypoints;
@@ -214,16 +219,18 @@ private:
   bool fresh_on_ground(SteadyTime now) const;
 
   // Maintenance services are serialized independently of flight tasks.
-  void start_message_rate_configuration(
-    const CommandIdentity & command, bool publish_command_result = true);
-  void send_next_message_rate();
-  void check_thrust_mode_parameter();
-  void apply_thrust_mode_parameters(const std::vector<rclcpp::Parameter> & parameters);
+  void configure_message_rates(const CommandIdentity & command, FlightCommand::Response & response);
+  void send_message_rate(MessageIntervals::Interval stream);
+  void maintain_parameters(SteadyTime now);
+  bool sync_hover_throttle(double value);
+  void report_thrust_update(Thrust::Update update, const std::string & name = {});
   void request_priority_parameters(SteadyTime now);
   void on_fcu_parameter(const mavros_msgs::msg::ParamEvent & message);
   void origin_tick(SteadyTime now);
-  void publish_requested_origin();
-  bool origin_height_ready(SteadyTime now, std::string & reason);
+  void apply_origin_decision(const Origin::Decision & decision);
+  void publish_requested_origin(
+    const CommandIdentity & command, const geographic_msgs::msg::GeoPoint & origin);
+  Origin::Height origin_height() const;
   bool ground_origin_ready(std::string & reason);
 
   // Onboard task, safety and output helpers.
@@ -291,9 +298,6 @@ private:
     StatusLogLevel level = StatusLogLevel::kInfo);
 
   static std::string mode_label(std::uint8_t mode);
-  static bool origins_match(
-    const geographic_msgs::msg::GeoPoint & expected,
-    const geographic_msgs::msg::GeoPoint & observed);
 
   // State transitions acquire execution first, then state; pure input/diagnostic callbacks use state only.
   std::recursive_mutex execution_mutex_;
@@ -476,41 +480,17 @@ private:
   bool failsafe_land_requested_{false};
 
   // MAVLink message-rate setup runs independently from flight-mode transitions.
-  bool message_rates_configured_{false};
-  bool message_rate_configuration_active_{false};
-  bool message_rate_publish_result_{true};
-  CommandIdentity message_rate_command_;
-  std::size_t message_rate_index_{0};
-  SteadyTime last_automatic_message_rate_attempt_{};
-  bool thrust_mode_verified_{false};
-  bool thrust_mode_check_inflight_{false};
+  MessageIntervals message_intervals_;
+  Thrust thrust_parameters_;
   bool priority_parameter_reads_{true};
   std::string parameter_request_topic_{"/uas1/mavlink_sink"};
   int parameter_target_system_{1};
   int parameter_target_component_{1};
-  unsigned int priority_parameter_rounds_{0};
   std::uint8_t priority_parameter_sequence_{0};
-  SteadyTime last_priority_parameter_request_{};
   rclcpp::Publisher<mavros_msgs::msg::Mavlink>::SharedPtr parameter_request_publisher_;
-  bool fcu_parameter_pull_requested_{false};  // 每次飞控连接只主动拉取一次，不强制清空缓存。
-  // 只收本连接的新参数事件；版本号防止较早发起的缓存读覆盖新事件。
-  std::optional<rclcpp::Parameter> fcu_guid_options_;
-  std::optional<rclcpp::Parameter> fcu_hover_throttle_;
-  std::uint64_t fcu_parameter_revision_{0};
-  SteadyTime last_thrust_mode_check_{};
-  SteadyTime fcu_parameter_sync_started_{};
 
-  // GPS 原点只有在 MAVROS 回传 FCU 的 GPS_GLOBAL_ORIGIN 后才报告成功；
-  // 已观察到的匹配值可让重复设置幂等成功，避免要求飞控重复广播同一状态。
-  geographic_msgs::msg::GeoPoint last_global_origin_;
-  bool global_origin_observed_{false};
-  bool origin_confirmation_active_{false};
-  bool origin_sent_{false};
+  Origin origin_confirmation_;
   double origin_height_tolerance_m_{0.0};  // Opt in only on aircraft using external height.
-  SteadyTime height_agreement_since_{};
-  geographic_msgs::msg::GeoPoint requested_origin_;
-  CommandIdentity origin_command_;
-  SteadyTime origin_confirmation_started_{};
 
   // Diagnostics-only slow-event threshold; never changes a flight or telemetry timeout.
   static constexpr double kDiagnosticSlowMs = 100.0;

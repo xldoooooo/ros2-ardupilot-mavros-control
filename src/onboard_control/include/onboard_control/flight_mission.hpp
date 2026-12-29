@@ -7,19 +7,12 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
-#include <string>
 
+#include "onboard_control/command_identity.hpp"
 #include "onboard_control/dob_controller.hpp"
 
 namespace onboard_control
 {
-struct CommandIdentity
-{
-  std::string source;
-  std::uint64_t sequence{0};
-  std::string name;
-};
-
 enum class ActiveTask {kNone, kTakeoff, kWaypoint, kLand};
 enum class Hold {kNormal, kFailsafe};
 
