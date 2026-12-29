@@ -79,7 +79,7 @@ from ..upstream import (
     UpstreamCommunicationService,
 )
 from ..upstream import admission
-from ..upstream.inspection import Failure
+from ..upstream.inspection import Failure, operator_feedback
 from ..upstream.models import RejectedRoute
 from ..upstream.route_adapter import AdaptedRoute, adapt_route
 from ..upstream.sequence import (
@@ -1786,7 +1786,7 @@ class GroundStationWindow(QMainWindow):
             action = "锁定" if blocked else "解锁"
             self._events.warn("upstream", f"待机状态{action}失败：{exc}")
 
-    def _apply_task_notices(self, notices: Iterator[Notice]) -> None:
+    def _apply_task_notices(self, notices: Iterator[Notice], *, snapshot: VehicleSnapshot | None = None) -> None:
         """同步逐项处理。领域层在 0D 尝试上报后才能释放原票与待机锁。"""
         for notice in notices:
             if isinstance(notice, Failure):
@@ -1819,6 +1819,8 @@ class GroundStationWindow(QMainWindow):
             elif isinstance(notice, SequenceEnded):
                 if notice.aborted:
                     message = f"{notice.kind} 组合已终止：{notice.reason}"
+                    if notice.kind == "inspection":
+                        message = operator_feedback(snapshot or self._ros.snapshot(), notice.reason)
                     self._events.error(
                         "upstream", f"{message} (source_id={self._ros.source_id}, ticket={notice.ticket})"
                     )
@@ -2714,8 +2716,8 @@ class GroundStationWindow(QMainWindow):
         self.operations.update_snapshot(snapshot, self._connection_mode)
         self.waypoints.update_current_pose(snapshot)
         self._consume_video_results()
-        self._consume_results()
-        self._apply_task_notices(self._task.observe(snapshot))
+        self._consume_results(snapshot)
+        self._apply_task_notices(self._task.observe(snapshot), snapshot=snapshot)
         selected = self.waypoints.selected_strategy()
         self.waypoints.update_progress(snapshot)
         if selected != self.waypoints.selected_strategy():
@@ -2839,7 +2841,7 @@ class GroundStationWindow(QMainWindow):
         set_text_if_changed(self.interface_label, status_message)
         set_tooltip_if_changed(self.interface_label, status_message)
 
-    def _consume_results(self) -> None:
+    def _consume_results(self, snapshot: VehicleSnapshot | None = None) -> None:
         """增量显示可靠命令结果；日志等级已由 ROS 源端同步生成。"""
         cursor = self._last_result_sequence
         gap, results = reconcile_gap(
@@ -2858,18 +2860,19 @@ class GroundStationWindow(QMainWindow):
             # 常规航点推进由同一帧的目标、校准和避障状态显示，避免旧回执遮住实时阶段。
             advancing = result.command == "waypoints" and not result.final and result.success
             if current and not advancing:
-                self.activity_banner.set_message(
-                    result.message, level,
-                    state=("busy" if not result.final else
-                           "error" if not result.success else
-                           "busy" if result.command == "navigation_mode" else
-                           "success"),
-                )
+                message = result.message
+                if not result.success:
+                    state = "error" if result.final else "warning"
+                    if not result.final and self._task.inspecting and result.ticket == self._upstream_sequence.ticket:
+                        message = operator_feedback(snapshot or self._ros.snapshot(), message, pending=True)
+                else:
+                    state = "busy" if not result.final or result.command == "navigation_mode" else "success"
+                self.activity_banner.set_message(message, level, state=state)
             try:
                 self._upstream.observe_result(result)
             except Exception as exc:
                 self._events.warn("upstream", f"命令结果投影异常：{exc}")
-            self._apply_task_notices(self._task.sequence_result(result))
+            self._apply_task_notices(self._task.sequence_result(result), snapshot=snapshot)
             if result.command == "waypoints" and current:
                 running = not result.final
                 if result.final:

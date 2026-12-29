@@ -29,6 +29,28 @@ def failure_summary(detail: str, phase: str) -> str:
     return "巡检未完成"
 
 
+def operator_feedback(snapshot: VehicleSnapshot, detail: str, *, pending: bool = False) -> str:
+    """用当前快照提示操作员核对事项，持权方和详细原因只留在地面站。"""
+    status = "巡检结果未知" if pending else "巡检已中断"
+    if not snapshot.onboard_available or not snapshot.connected:
+        action = "飞行状态未知，请核对连接"
+    elif not snapshot.armed:
+        action = "请核对机载进度" if pending else "未武装"
+    else:
+        mode = snapshot.active_mode
+        if mode is FlightMode.FAILSAFE or (mode is FlightMode.LAND and snapshot.failsafe_reason):
+            action = "请核对机载保护"
+        elif mode is FlightMode.KEYBOARD or (mode is FlightMode.IDLE and "模式被外部切换" in snapshot.failsafe_reason):
+            action = "请核对人工接管"
+        elif not snapshot.control_authority:
+            action = "请确认接管方"
+        else:
+            action = "请核对机载进度" if pending else "请人工核对飞行状态"
+        owner = snapshot.lease_owner if snapshot.lease_active else ""
+        action = f"{action} · {mode.value} · 持权 {owner or '无'}"
+    return f"{status}，{action}" + (f" · {detail}" if detail else "")
+
+
 @dataclass(frozen=True)
 class Failure:
     """0D 只携带固定摘要。详细原因留给本地日志。"""

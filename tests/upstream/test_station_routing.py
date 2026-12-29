@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from dataclasses import replace
 from uuid import uuid4
 
 import pytest
@@ -264,11 +265,58 @@ def test_rejected_waypoints_keep_airborne_state_and_manual_land_visible(launched
     assert _events(service) == [("0D", *STATION_A, uid)]
     assert [name for name, _ in ros.calls].count("waypoints") == 1
     assert "校准服务不可用" in window.activity_banner.message_label.text()
+    assert "请人工核对" in window.activity_banner.message_label.text()
+    assert f"持权 {ros.source_id}" in window.activity_banner.message_label.text()
     assert window.mode_badge.value_label.text() == FlightMode.HOVER.value
     assert window.operations.land_button.isVisible() and window.operations.land_button.isEnabled()
     before = len(ros.calls)
     window.operations.land_button.click()
     assert ros.calls[before:] == [("land", None)]
+
+
+def test_uncertain_waypoint_submission_waits_for_authoritative_result(launched):
+    """D：服务超时只提示待核对，原票保留，迟到拒绝才产生唯一 0D。"""
+    window, ros, service, uid = launched
+    window._refresh()
+    ros.results.append(CommandResult(2, 2, "waypoints", False, "服务超时，结果未知", False))
+    for _ in range(3):
+        window._refresh()
+    assert not _events(service)
+    assert window._upstream_sequence.ticket == 2
+    assert window._waypoint_running and window._pending_commands == {"waypoints"}
+    assert not window.waypoints.send_button.isEnabled() and window.operations.land_button.isEnabled()
+    banner = window.activity_banner.message_label.text()
+    assert "结果未知" in banner and "核对机载进度" in banner
+    assert FlightMode.HOVER.value in banner and f"持权 {ros.source_id}" in banner
+    ros.results.append(CommandResult(3, 2, "waypoints", False, "已拒绝"))
+    window._refresh()
+    assert _events(service) == [("0D", *STATION_A, uid)]
+    assert [name for name, _ in ros.calls] == ["takeoff", "waypoints"]
+    assert not window._waypoint_running
+
+
+@pytest.mark.parametrize(("mode", "owner", "hint"), [
+    (FlightMode.FAILSAFE, "qt-test", "核对机载保护"),
+    (FlightMode.IDLE, "qt-test", "核对人工接管"),
+    (FlightMode.KEYBOARD, "qt-test", "核对人工接管"),
+    (FlightMode.HOVER, "other", "确认接管方"),
+])
+def test_airborne_interruption_shows_current_authority_without_sending_land(launched, mode, owner, hint):
+    """D：保护、外部切模、手动飞行和失权分别显示核对事项，迟到回执不夺回控制。"""
+    window, ros, service, uid = launched
+    window._refresh()
+    ros.current_snapshot = replace(
+        ros.current_snapshot, active_mode=mode, lease_owner=owner, control_authority=owner == ros.source_id,
+        failsafe_reason="飞控模式被外部切换" if mode is FlightMode.IDLE else "",
+    )
+    window._refresh()
+    ros.results.append(CommandResult(2, 2, "waypoints", True, "迟到成功"))
+    window._refresh()
+    assert _events(service) == [("0D", *STATION_A, uid)]
+    assert [name for name, _ in ros.calls] == ["takeoff", "waypoints"]
+    assert not window._waypoint_running and window._upstream_sequence is None
+    banner = window.activity_banner.message_label.text()
+    assert mode.value in banner and f"持权 {owner}" in banner and hint in banner
 
 
 @pytest.mark.parametrize("switch_at", ["reconnect", "before_waypoints", "before_landing_result"])
