@@ -68,12 +68,9 @@ def using_legacy_ui() -> bool:
     return os.environ.get(UI_ENV) == "legacy"
 
 
-def _desktop_contents(*, v5: bool = False) -> str:
+def _desktop_contents() -> str:
     """生成与本工作区绑定的桌面入口，交给既有完整启动脚本。"""
-    launcher = "start_ground_v5.sh" if v5 else "start_ground_all.sh"
-    desktop_id = V5_DESKTOP_ID if v5 else DESKTOP_ID
-    label = "新版 V5" if v5 else "旧版"
-    script = str(PROJECT_ROOT / "scripts" / "ground" / launcher)
+    script = str(PROJECT_ROOT / "scripts" / "ground" / "start_ground_v5.sh")
     # Exec 由桌面规范解析；双引号内四个保留字符须转义，百分号须写成 %% 。
     escaped = script
     for character in ("\\", '"', "`", "$"):
@@ -81,20 +78,19 @@ def _desktop_contents(*, v5: bool = False) -> str:
     escaped = escaped.replace("%", "%%")
     return (
         "[Desktop Entry]\nType=Application\nVersion=1.0\n"
-        f"Name=ArduPilot 地面站（{label}）\nComment=ROS 2 ArduPilot Ground Station\n"
+        "Name=ArduPilot 地面站（新版 V5）\nComment=ROS 2 ArduPilot Ground Station\n"
         f'Exec=/bin/bash "{escaped}"\nIcon={ICON_PATH}\n'
         "Terminal=false\nCategories=Science;Robotics;\n"
-        f"StartupWMClass={desktop_id}\nX-GNOME-Autostart-enabled=true\n"
+        f"StartupWMClass={V5_DESKTOP_ID}\nX-GNOME-Autostart-enabled=true\n"
     )
 
 
-def install_desktop_launcher(*, v5: bool = False) -> Path:
+def install_desktop_launcher() -> Path:
     """安装当前用户的应用菜单入口，无需 sudo 或启动地面站。"""
     data_home = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share"))
-    desktop_id = V5_DESKTOP_ID if v5 else DESKTOP_ID
-    path = data_home / "applications" / f"{desktop_id}.desktop"
+    path = data_home / "applications" / f"{V5_DESKTOP_ID}.desktop"
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(_desktop_contents(v5=v5), encoding="utf-8")
+    path.write_text(_desktop_contents(), encoding="utf-8")
     return path
 
 
@@ -110,4 +106,3 @@ def set_login_autostart(enabled: bool) -> None:
 
 if __name__ == "__main__":
     print(install_desktop_launcher())
-    print(install_desktop_launcher(v5=True))
