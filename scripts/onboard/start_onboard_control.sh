@@ -67,11 +67,6 @@ for required_command in ros2 setsid stdbuf sed tee timeout grep pgrep; do
   fi
 done
 
-# A source-only Git update must never silently launch an older wire interface.
-for onboard_package in guided_interfaces onboard_control; do
-  runtime_verify_workspace_package_install \
-    "${project_root}" "${onboard_package}" || exit 1
-done
 runtime_source_setup "${onboard_setup}"
 
 runtime_ensure_package mavros
@@ -83,6 +78,15 @@ if [[ -n "${MAVROS_OVERLAY_SETUP:-}" ]]; then
 fi
 # Source Odin last so pre-existing external workspaces cannot select the old driver.
 odin_source_project_overlay "${project_root}"
+
+# A later overlay can shadow even a matching local package version.
+for onboard_package in guided_interfaces onboard_control; do
+  runtime_verify_workspace_package_install "${project_root}" "${onboard_package}" --active || exit 1
+done
+if [[ -n "${EXTNAV_OVERLAY_SETUP:-}" ]]; then
+  extnav_root="$(runtime_package_overlay_root extnav_bridge "${EXTNAV_OVERLAY_SETUP}")"
+  runtime_checked_package_prefix extnav_bridge "${extnav_root}" >/dev/null
+fi
 odin_config_file="$(odin_resolve_config "${project_root}" "${odin_config_selection}")" || exit $?
 readonly odin_config_file
 odin_validate_map_config "${project_root}" "${odin_config_file}"
