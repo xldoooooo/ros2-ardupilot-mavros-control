@@ -54,6 +54,8 @@ _WAYPOINT_PREVIEW_COMMAND = (
 _SIMULATION_PREVIEW_POSE_TOPIC = "/mavros/local_position/pose"
 _HARDWARE_PREVIEW_POSE_TOPIC = "/ground_station/vehicle_pose"
 _WAYPOINT_PREVIEW_STABILITY_SECONDS = 0.35
+# 与 visualize.launch.py 中 RViz 的 ROS 节点名同步，排除仍在收尾的辅助节点。
+_RVIZ_NODE_ARGUMENT = "__node:=ground_station_waypoint_preview_rviz"
 
 
 @dataclass(frozen=True)
@@ -345,6 +347,13 @@ class EnvironmentInitializer:
             )
 
         existing = self._supervisor.get(process_name)
+        # 用户关窗后立即点预览时，旧 launch 可能尚未收完其余三个节点。
+        deadline = time.monotonic() + _WAYPOINT_PREVIEW_STABILITY_SECONDS
+        while (existing is not None and existing.running
+               and not existing.has_child_argument(_RVIZ_NODE_ARGUMENT)):
+            if time.monotonic() >= deadline:
+                raise RuntimeError("RViz 启动器仍在运行，尚未确认窗口进程，请稍后重试")
+            time.sleep(0.05)
         if existing is not None and existing.running:
             message = (
                 "已复用仿真会话中的 RViz 窗口"
@@ -561,13 +570,23 @@ class EnvironmentInitializer:
 
         if rviz is not None:
             self._publish_status(status, LogLevel.INFO, "5/5 正在验证已预热的 RViz...")
-            self._wait_process_stable(rviz, 0.2)
+            try:
+                self._wait_process_stable(rviz, 0.2)
+            except _WorkflowCancelled:
+                raise
+            except RuntimeError as exc:
+                if rviz.running:
+                    raise
+                # 预热期间关闭窗口也会结束独立 launch，不能因此清理主仿真会话。
+                self._publish_status(status, LogLevel.WARN,
+                                     f"RViz 预览已退出，仿真继续，可用航点预览重新打开。{exc}")
+                rviz = None
         else:
             self._publish_status(status, LogLevel.INFO, "5/5 仿真定位已就绪")
         # GUI simulation includes perception/planning. Dedicated tests may supply their own scene.
         avoidance_ready = avoidance_demo and self._start_simulation_avoidance_demo(status)
         message = "仿真闭环初始化完成：SITL/MAVROS/机载 C++ 控制"
-        message += "/RViz；" if self._use_rviz else "；"
+        message += "/RViz；" if rviz is not None else "；"
         if avoidance_ready:
             message += "避障演示已就绪；"
         return message + f"日志目录: {self._supervisor.log_directory}"

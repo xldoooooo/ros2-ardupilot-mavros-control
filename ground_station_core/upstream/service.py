@@ -445,7 +445,8 @@ class UpstreamCommunicationService:
             self._media_failures = self._media_failures + 1 if error and not records else 0
         if error != previous:
             if error:
-                self._events.warn("upstream", f"地面媒体目录不可用：{error}")
+                reason = "地面媒体告警" if records else "地面媒体目录不可用"
+                self._events.warn("upstream", f"{reason}：{error}")
             elif previous:
                 self._events.info("upstream", "地面媒体目录已恢复")
         self._projector.observe_ground_media(records, error)

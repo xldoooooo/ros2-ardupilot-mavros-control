@@ -49,9 +49,18 @@ class OnboardMedia:
 
     def begin(self, source_id):
         """Persist session identity before capture, so late reception remains visible."""
+        status = self.controller.status()
+        if self.session and status.get('state') == 'error' and status.get('recording_state') in {
+                'pending', 'checking'}:
+            # An immediate retry can precede the monitor's cleanup task. Settle that
+            # failed capture outside the media lock before assigning a new session.
+            status = self.controller.stop()
         with self._lock:
             if self.session:
-                return
+                if status.get('state') in {'error', 'stopped'}:
+                    self.finish()
+                if self.session:
+                    return False
             stamp = datetime.now().replace(microsecond=0)
             session_id = stamp.strftime('mission-%Y%m%d-%H%M%S')
             # Keep same-second restarts readable without merging their session identities.
@@ -61,11 +70,16 @@ class OnboardMedia:
             self._session_ids.add(session_id)
             self.session = {'session_id': session_id,
                             'source_id': source_id, 'started_at': time.time(), 'mission_sequence': 0}
-            self._previous_recording = self.controller.status().get('last_recording_file', '')
+            self._previous_recording = status.get('last_recording_file', '')
+            self._recording_id = status.get('recording_id')
+            # The old terminal status stays visible between begin() and start().
+            if self._recording_id is not None and status.get('state') not in {'starting', 'running'}:
+                self._recording_id += 1
             self._last_session = dict(self.session)
             self.queue.enqueue_event('session_start', self.session['session_id'], dict(self.session))
             logging.info('Media session started: session=%s source=%s', session_id, source_id)
         self._notify('start')
+        return True
 
     def update_mission(self, source_id, sequence):
         """Associate passive flight status with media without blocking a ROS callback."""
@@ -105,9 +119,15 @@ class OnboardMedia:
             if not self.session:
                 return
             status = self.controller.status()
+            if self._recording_id is not None and (
+                    status.get('recording_id') != self._recording_id or
+                    status.get('recording_state') not in {'ready', 'failed'}):
+                return
+            error = status.get('recording_error') or error
             metadata = {**self.session, 'ended_at': time.time(), 'error': error}
             path = status.get('last_recording_file', '')
-            if path and path != self._previous_recording and Path(path).is_file():
+            if (status.get('recording_state') != 'failed' and path
+                    and path != self._previous_recording and Path(path).is_file()):
                 self.queue.enqueue(Path(path), 'video', self.session['session_id'], metadata, held=True)
             else:
                 self.queue.unavailable_video(self.session['session_id'], metadata)
@@ -190,7 +210,7 @@ class OnboardMedia:
                                 '-f', 'rtsp', '-rtsp_transport', 'tcp', '-timeout', '5000000',
                                 self.settings['push_url']], stdout=subprocess.DEVNULL, stderr=output)
                 elif self.session and status['state'] == 'error':
-                    self.finish(status.get('last_error', '机载录像中断'))
+                    self.finish()
                 if time.monotonic() - notified > 5:
                     self._poll_delivery()
                     self._notify('update')

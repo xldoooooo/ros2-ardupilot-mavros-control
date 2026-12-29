@@ -6,6 +6,7 @@ import json
 import os
 import threading
 from collections.abc import Callable, Mapping
+from http.client import HTTPException
 from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.request import Request, urlopen
@@ -54,7 +55,7 @@ class GroundMediaReader:
         self._wake = threading.Event()
         self._thread: threading.Thread | None = None
         self._pending_lock = threading.Lock()
-        self._pending_failures: dict[tuple[str, str, str], dict[str, Any]] = {}
+        self._pending_failures: dict[tuple[str, ...], dict[str, Any]] = {}
         self._pending_revision = 0
         self._persisted_revision = 0
         explicit_config = config_path or os.environ.get("GROUND_MEDIA_CONFIG")
@@ -64,14 +65,18 @@ class GroundMediaReader:
             state_root = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state")
             self._spool_path = state_root / "ros2-ardupilot-ground-station" / "media-delivery-failures.json"
 
+    @staticmethod
+    def _failure_key(value: Mapping[str, Any]) -> tuple[str, ...]:
+        """同机同票也可能分属不同航次，旧通知没有会话号时保留原匹配范围。"""
+        return tuple(str(value.get(name, "")) for name in (
+            "aircraft_id", "session_id", "source_id", "mission_sequence"
+        ))
+
     def fail_delivery(self, payload: Mapping[str, Any]) -> None:
         """只在内存排队交付终态，HTTP持久化由轮询线程完成。"""
         value = {**payload, "action": "fail"}
-        key = tuple(str(value.get(name, "")) for name in (
-            "aircraft_id", "source_id", "mission_sequence"
-        ))
         with self._pending_lock:
-            self._pending_failures[key] = value
+            self._pending_failures[self._failure_key(value)] = value
             self._pending_revision += 1
         self._wake.set()
 
@@ -87,10 +92,7 @@ class GroundMediaReader:
             for value in values:
                 if not isinstance(value, dict):
                     continue
-                key = tuple(str(value.get(name, "")) for name in (
-                    "aircraft_id", "source_id", "mission_sequence"
-                ))
-                self._pending_failures.setdefault(key, value)
+                self._pending_failures.setdefault(self._failure_key(value), value)
 
     def _persist_failures(self) -> None:
         """后台原子保存待确认终态，进程退出重启后继续通知停止。"""
@@ -105,22 +107,42 @@ class GroundMediaReader:
         temporary.replace(self._spool_path)
         self._persisted_revision = revision
 
-    def _flush_failures(self, api_url: str) -> None:
-        """可靠重试终态通知；网络恢复后禁止后台继续该任务的视频处理。"""
+    def _flush_failures(self, api_url: str) -> list[str]:
+        """逐项确认，单个航次失败不得阻断其他通知或目录读取。"""
+        warnings = []
         with self._pending_lock:
             pending = tuple(self._pending_failures.items())
         for key, payload in pending:
-            request = Request(
-                api_url + "/api/delivery",
-                data=json.dumps(payload).encode("utf-8"),
-                headers={"Content-Type": "application/json"}, method="POST",
-            )
-            with urlopen(request, timeout=self._timeout) as response:
-                json.load(response)
+            if self._stop.is_set():
+                break
+            try:
+                request = Request(
+                    api_url + "/api/delivery",
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers={"Content-Type": "application/json"}, method="POST",
+                )
+                with urlopen(request, timeout=self._timeout) as response:
+                    reply = json.load(response)
+                if not isinstance(reply, dict) or (
+                    reply.get("ok") is not True and reply.get("state") not in ("failed", "ready")
+                ):
+                    raise ValueError("服务未确认终态")
+            except (OSError, HTTPException, ValueError, TypeError) as exc:
+                warnings.append(f"媒体终态通知待重试 {key}：{exc}")
+                continue
             with self._pending_lock:
-                self._pending_failures.pop(key, None)
-                self._pending_revision += 1
+                # HTTP 等待期间可能收到同一航次的新通知，旧应答只能确认原对象。
+                if self._pending_failures.get(key) is payload:
+                    del self._pending_failures[key]
+                    self._pending_revision += 1
+        return warnings
+
+    def _save_pending(self, warnings: list[str]) -> None:
+        """本地写入失败时保留待发版本，下次轮询继续尝试。"""
+        try:
             self._persist_failures()
+        except OSError as exc:
+            warnings.append(f"保存媒体失败通知失败：{exc}")
 
     def start(self) -> None:
         """启动幂等的后台目录读取。"""
@@ -158,11 +180,14 @@ class GroundMediaReader:
         """轮询前先持久化失败，断网只重试终态通知而不恢复媒体处理。"""
         while not self._stop.is_set():
             records: tuple[dict[str, Any], ...] = ()
-            error = ""
+            warnings: list[str] = []
+            self._save_pending(warnings)
             try:
-                self._persist_failures()
                 api_url = media_api_url(self._config_path)
-                self._flush_failures(api_url)
+                warnings.extend(self._flush_failures(api_url))
+                if self._stop.is_set():
+                    return
+                self._save_pending(warnings)
                 with urlopen(api_url + "/api/media", timeout=self._timeout) as response:
                     payload = json.load(response)
                 values = payload.get("records")
@@ -177,11 +202,12 @@ class GroundMediaReader:
                 )
                 records += ({"kind": "delivery_policy", "delivery_timeout_seconds":
                              payload.get("delivery_timeout_seconds", 600.0)},)
-                error = str(payload.get("error") or "")
+                if payload.get("error"):
+                    warnings.append(str(payload["error"]))
             except Exception as exc:  # noqa: BLE001 - 媒体功能独立降级。
-                error = str(exc)
+                warnings.append(str(exc))
             if self._stop.is_set():
                 return
-            self._on_snapshot(records, error)
+            self._on_snapshot(records, "；".join(dict.fromkeys(warnings)))
             self._wake.wait(self._interval)
             self._wake.clear()

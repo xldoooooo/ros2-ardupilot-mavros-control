@@ -20,7 +20,7 @@ The packaged RViz config preselects the map fixed frame, RobotModel and TF.
 
 import os
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument
+from launch.actions import DeclareLaunchArgument, Shutdown
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 from ament_index_python.packages import get_package_share_directory
@@ -82,6 +82,8 @@ def generate_launch_description():
         name='ground_station_waypoint_preview_rviz',
         output='screen',
         arguments=['-d', rviz_config],
+        # 该 launch 仅含预览节点。窗口关闭时一并退出，避免地面站复用空启动器。
+        on_exit=[Shutdown(reason='RViz preview exited')],
     )
 
     return LaunchDescription([
