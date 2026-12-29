@@ -22,11 +22,7 @@ void OnboardControlNode::initialize_reboot()
 
 bool OnboardControlNode::fresh_on_ground(const SteadyTime now) const
 {
-  return fcu_connected_ && !armed_ && on_ground_ &&
-         last_state_time_ != SteadyTime{} &&
-         std::chrono::duration<double>(now - last_state_time_).count() <= state_timeout_seconds_ &&
-         last_extended_state_time_ != SteadyTime{} &&
-         now - last_extended_state_time_ <= Session::kGroundFreshness;
+  return fcu_.fresh_on_ground(now, state_timeout_seconds_, Session::kGroundFreshness);
 }
 
 void OnboardControlNode::start_fcu_reboot(
@@ -122,10 +118,10 @@ void OnboardControlNode::observe_fcu_clock(const mavros_msgs::msg::TimesyncStatu
   last_automatic_message_rate_attempt_ = SteadyTime{};
   global_origin_observed_ = false;
   height_agreement_since_ = SteadyTime{};
-  on_ground_ = false;
+  fcu_.revoke_ground_after_boot();
   measurements_.invalidate_after_boot();
-  battery_present_ = false;
-  if (armed_ || flight_.task() != ActiveTask::kNone || flight_.engaged()) {
+  fcu_.invalidate_battery();
+  if (fcu_.state().armed || flight_.task() != ActiveTask::kNone || flight_.engaged()) {
     finish_reboot(false, "检测到飞控重启但未处于未解锁待机状态，停止自动恢复");
   }
 }
@@ -133,7 +129,7 @@ void OnboardControlNode::observe_fcu_clock(const mavros_msgs::msg::TimesyncStatu
 void OnboardControlNode::reboot_tick(const SteadyTime now)
 {
   if (!fcu_session_.active()) {return;}
-  switch (fcu_session_.action(now, armed_, fresh_on_ground(now))) {
+  switch (fcu_session_.action(now, fcu_.state().armed, fresh_on_ground(now))) {
     case Session::Action::kWait:
       return;
     case Session::Action::kAbortArmed:
@@ -174,7 +170,7 @@ void OnboardControlNode::reboot_tick(const SteadyTime now)
     fcu_session_.record_restore(now);
   }
   const Session::RecoveryEvidence evidence{
-    last_state_time_, last_extended_state_time_, confirmed,
+    fcu_.state().received, fcu_.landing().received, confirmed,
     {measurements_.pose().valid, measurements_.pose().received},
     {measurements_.velocity().valid, measurements_.velocity().received},
     message_rates_configured_, thrust_mode_verified_, setpoint_conflict_};

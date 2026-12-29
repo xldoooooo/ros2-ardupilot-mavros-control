@@ -116,7 +116,8 @@ void OnboardControlNode::avoidance_tick()
   // 地面preview按接收超时撤销显示；重复发布也让飞行期间新打开的RViz看到当前轨迹。
   publish_avoidance_path();
   const auto steady_now = SteadyClock::now();
-  if (avoidance_land_latched_ && armed_ && fcu_connected_ && autopilot_mode_ != "LAND") {
+  const auto & state = fcu_.state();
+  if (avoidance_land_latched_ && state.armed && state.connected && state.mode != "LAND") {
     // A negative ACK or temporarily missing service must not strand a latched timeout in GUIDED.
     // Only this avoidance timeout path retries; original non-avoidance LAND semantics remain intact.
     if (avoidance_land_service_request_ &&

@@ -121,7 +121,7 @@ void OnboardControlNode::on_navigation_status(const std_msgs::msg::String::Share
     const bool changed = navigation_identity(mode, map, session) !=
       navigation_identity(navigation_frame_, navigation_map_, navigation_session_);
     if (changed && navigation_driver_seen_) {
-      if (armed_ || airborne_ || flight_.task() != ActiveTask::kNone) {
+      if (fcu_.state().armed || fcu_.landing().airborne || flight_.task() != ActiveTask::kNone) {
         navigation_fault_ = "Odin 工作模式、地图或设备会话在飞行任务中改变，请落地后重新连接";
       } else {
         navigation_fault_.clear();
@@ -168,7 +168,7 @@ void OnboardControlNode::on_navigation_tf(const tf2_msgs::msg::TFMessage::Shared
       continue;
     }
     // An invalid/interrupted observation must not erase the airborne jump baseline.
-    if (navigation_tf_valid_ || (armed_ && navigation_tf_time_ != SteadyTime{})) {
+    if (navigation_tf_valid_ || (fcu_.state().armed && navigation_tf_time_ != SteadyTime{})) {
       Eigen::Vector3d local_origin = Eigen::Vector3d::Zero();
       const auto & extnav = calibration_evidence_.samples().extnav;
       if (extnav) {
@@ -184,7 +184,7 @@ void OnboardControlNode::on_navigation_tf(const tf2_msgs::msg::TFMessage::Shared
         continue;
       }
     }
-    if (!armed_ && flight_.task() == ActiveTask::kNone) {navigation_fault_.clear();}
+    if (!fcu_.state().armed && flight_.task() == ActiveTask::kNone) {navigation_fault_.clear();}
     odom_from_map_ = candidate;
     navigation_tf_time_ = SteadyClock::now();
     navigation_tf_valid_ = true;
@@ -296,7 +296,8 @@ void OnboardControlNode::navigation_tick(const SteadyTime & now, const double dt
   }
   const bool map_flight = navigation_frame_ != "odom" || navigation_hold_started_ ||
     (armed_navigation_identity_ && armed_navigation_identity_->rfind("odom\n", 0) != 0) || !navigation_fault_.empty();
-  if (!map_flight || flight_.task() == ActiveTask::kLand || (!armed_ && flight_.task() == ActiveTask::kNone)) {return;}
+  if (!map_flight || flight_.task() == ActiveTask::kLand ||
+    (!fcu_.state().armed && flight_.task() == ActiveTask::kNone)) {return;}
   if (ready && navigation_hold_started_ && !failsafe_land_requested_) {
     // Recovered observations cancel this timer, never a latched identity/jump fault or LAND.
     navigation_hold_started_.reset();
@@ -307,7 +308,7 @@ void OnboardControlNode::navigation_tick(const SteadyTime & now, const double dt
   }
   if (!ready && !navigation_hold_started_) {
     cancel_active_task("地图定位保护：" + reason);
-    if (!armed_) {set_status_message("拒绝飞行：" + reason, StatusLogLevel::kError); return;}
+    if (!fcu_.state().armed) {set_status_message("拒绝飞行：" + reason, StatusLogLevel::kError); return;}
     navigation_hold_started_ = now;
     enter_hover("地图定位异常：本地制动悬停，超时后 LAND", Hold::kFailsafe,
       StatusLogLevel::kWarn);
@@ -315,7 +316,7 @@ void OnboardControlNode::navigation_tick(const SteadyTime & now, const double dt
     navigation_brake_start_.velocity = measurements_.motion().velocity;
     failsafe_reason_ = reason;
   }
-  if (navigation_hold_started_ && armed_) {
+  if (navigation_hold_started_ && fcu_.state().armed) {
     const double elapsed = std::chrono::duration<double>(now - *navigation_hold_started_).count();
     auto braking = navigation_brake_start_;
     const double horizontal_speed = navigation_brake_start_.velocity.head<2>().norm();
@@ -367,7 +368,9 @@ void OnboardControlNode::on_set_navigation_mode(const std::shared_ptr<SetNavigat
     response->message = reason; return;
   }
   if (request->mode != "odom" && request->mode != "map") {response->message = "定位模式必须为 odom 或 map"; return;}
-  if (armed_ || !fresh_on_ground(SteadyClock::now()) || flight_.task() != ActiveTask::kNone || fcu_session_.active()) {
+  if (fcu_.state().armed || !fresh_on_ground(SteadyClock::now()) ||
+    flight_.task() != ActiveTask::kNone || fcu_session_.active())
+  {
     response->message = "仅在落地、解除武装且无任务时允许切换定位模式"; return;
   }
   if (navigation_switch_pending_) {response->message = "已有定位切换正在执行"; return;}

@@ -121,11 +121,11 @@ void OnboardControlNode::record_control_diagnostic(
   sample.calibration_stage = static_cast<unsigned>(calibration_.state().stage);
   sample.pose_valid = measurements_.pose().valid;
   sample.velocity_valid = measurements_.velocity().valid;
-  sample.connected = fcu_connected_;
-  sample.armed = armed_;
+  sample.connected = fcu_.state().connected;
+  sample.armed = fcu_.state().armed;
   sample.pose_age_ms = age_ms(measurements_.pose().received);
   sample.velocity_age_ms = age_ms(measurements_.velocity().received);
-  sample.state_age_ms = age_ms(last_state_time_);
+  sample.state_age_ms = age_ms(fcu_.state().received);
   sample.timeout_ms = pose_timeout_seconds_ * 1000.0;
   sample.state_timeout_ms = state_timeout_seconds_ * 1000.0;
   sample.period_ms = diagnostic_period_ms_;

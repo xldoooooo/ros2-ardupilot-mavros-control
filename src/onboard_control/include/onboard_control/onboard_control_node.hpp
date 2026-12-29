@@ -69,6 +69,7 @@
 #include <sensor_msgs/msg/battery_state.hpp>
 
 #include "onboard_control/dob_controller.hpp"
+#include "onboard_control/fcu_observations.hpp"
 #include "onboard_control/fcu_session.hpp"
 #include "onboard_control/flight_authority.hpp"
 #include "onboard_control/flight_mission.hpp"
@@ -363,23 +364,11 @@ private:
   DobController controller_;
 
   // Latest MAVROS state and freshness markers.
-  bool fcu_connected_{false};
-  bool armed_{false};
-  bool extended_state_observed_{false};
-  bool on_ground_{false};
-  SteadyTime last_extended_state_time_{};
+  FcuObservations<SteadyClock> fcu_;
+  LocalMeasurements<SteadyClock> measurements_;
   Session fcu_session_;
   rclcpp::Subscription<mavros_msgs::msg::TimesyncStatus>::SharedPtr boot_clock_subscription_;
   rclcpp::Client<mavros_msgs::srv::CommandLong>::SharedPtr reboot_client_;
-  bool airborne_{false};
-  std::string autopilot_mode_;
-  LocalMeasurements<SteadyClock> measurements_;
-  SteadyTime last_state_time_{};
-  bool battery_present_{false};
-  double battery_voltage_{0.0};
-  double battery_current_{0.0};
-  double battery_percentage_{0.0};
-  SteadyTime last_battery_time_{};
 
   // Single onboard control state shared by motion, hover and waypoint execution.
   FlightMission<SteadyClock> flight_;
