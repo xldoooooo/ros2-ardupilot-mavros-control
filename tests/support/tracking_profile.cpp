@@ -2,13 +2,17 @@
  * @brief Exercise production references and PD+DOB on a deterministic synthetic clock.
  * The point mass checks closed-loop sensitivity only. It has no attitude or motor dynamics.
  */
+#include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <deque>
 #include <iomanip>
 #include <iostream>
 #include <string>
 
+#include "onboard_control/calibration_hold.hpp"
+#include "onboard_control/reference_state.hpp"
 #include "onboard_control/waypoint_segment.hpp"
 #include "onboard_control/waypoint_task.hpp"
 
@@ -50,6 +54,58 @@ ControllerParameters gains(bool trajectory, bool dob)
   }
   if (!dob) {p.observer_xy = p.observer_z = 0.;}
   return p;
+}
+
+/** Rotate and translate the FCU frame during a hold, then cancel on the same tick as a final shift. */
+int calibration(bool trajectory, bool moving_frame)
+{
+  constexpr int first = 40, middle = 100, cancel = 150;  // Two basis changes and return to FCU velocity.
+  constexpr double dt = .01;  // Same 100 Hz clock in both frames.
+  DobController controller(gains(trajectory, true));
+  CalibrationHold hold;
+  ReferenceState target;
+  target.hover_at({.08, -.04, 1.05}, 0.);
+  for (int tick = 0; tick < 200; ++tick) {
+    const bool following = tick >= first && tick < cancel;
+    const double angle = !moving_frame || tick < first ? 0. :
+      (tick < middle ? .37 : (tick < cancel ? -.23 : -.16));
+    const Eigen::Rotation2Dd axes(angle);
+    const Eigen::Vector2d shift(.5 * angle, -.7 * angle);
+    const Vector3d velocity(.035, -.017, 0.);
+    const auto position = (kStart + velocity * (dt * tick)).eval();
+    const CalibrationHold::Raw raw{position.head<2>(), velocity, Eigen::Quaterniond::Identity()};
+    VehicleKinematics state{position, velocity};
+    state.position.head<2>() = axes * position.head<2>() + shift;
+    state.velocity.head<2>() = axes * velocity.head<2>();
+    // The FCU may report a fusion transient while physical raw-Odin velocity stays constant.
+    if (moving_frame && following) {state.velocity.x() += .30;}
+    if (tick == cancel) {target.hover_at(state.position, angle);}
+    if (tick <= cancel) {
+      const auto step = hold.project(raw, state, angle, target.current(), tick >= first, tick < cancel);
+      if (step.failure) {return 4;}
+      if (step.target) {target.follow_calibration(step.target->position, step.target->yaw);}
+      if (step.transfer) {
+        controller.rotate_horizontal_frame(step.transfer->rotation);
+        if (step.transfer->rebase) {
+          controller.rebase_horizontal_velocity(hold.state().control_velocity.head<2>());
+        }
+      }
+      if (following) {state.velocity = hold.state().control_velocity;}
+    }
+    if (tick == cancel) {
+      controller.rebase_horizontal_velocity(state.velocity.head<2>());
+      hold.reset();
+      if (!controller.set_gain_profile(gains(false, true), &state.velocity)) {return 5;}
+    }
+    const auto out = controller.compute(state, target.current(), dt, trajectory && tick < cancel);
+    if (!out.valid) {return 6;}
+    // Compare physical vectors after undoing the world-frame change.
+    const Eigen::AngleAxisd inverse(-angle, Vector3d::UnitZ());
+    std::cout << (inverse * (target.current().position - state.position)).transpose()
+              << ' ' << (inverse * out.mapped_acceleration).transpose()
+              << ' ' << (inverse * out.disturbance).transpose() << ' ' << out.thrust << '\n';
+  }
+  return 0;
 }
 
 /** The fixed recording follows a prescribed 15 s curve, independent of every controller output. */
@@ -138,8 +194,11 @@ int replay(ReferenceGeneratorType type, bool trajectory, bool dob, bool limited,
 /** Keep stdout a numeric stream for exact per-tick comparisons in replay_tracking.py. */
 int main(int argc, char ** argv)
 {
-  if (argc != 11) {return 1;}
   std::cout << std::setprecision(17);
+  if (argc == 4 && std::string(argv[1]) == "calibration") {
+    return calibration(std::stoi(argv[2]), std::stoi(argv[3]));
+  }
+  if (argc != 11) {return 1;}
   return replay(static_cast<ReferenceGeneratorType>(std::stoi(argv[1])), std::stoi(argv[2]),
     std::stoi(argv[3]), std::stoi(argv[4]), argv[5],
     {std::stod(argv[6]), std::stod(argv[7]), std::stod(argv[8])},

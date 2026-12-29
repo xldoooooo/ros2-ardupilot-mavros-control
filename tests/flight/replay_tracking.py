@@ -1,10 +1,8 @@
-"""Explicit synthetic P4 tracking measurements. Use the private network in legacy-replays.md.
-
-Compare the default second-order feedforward to use_limited_acceleration=True. Independently
-zero both observer gains. Require better tracking, identical geometry and position-tracker
-outputs for the feedforward change, and no worse peaks, jerk, saturation, arrival or protection.
-Otherwise keep the baseline. The point mass supplies synthetic measurements, not flight data.
-"""
+"""Private synthetic P4 tracking replay. See legacy-replays.md for isolation.
+Compare second-order use_limited_acceleration=False/True, separately zero both observer gains.
+Require improved tracking without worse peaks, jerk, saturation, arrival or protection.
+Changing feedforward must also preserve geometry and every position-tracker output.
+Otherwise retain the baseline. A point mass cannot establish flight performance."""
 import socket
 import subprocess
 import time
@@ -16,6 +14,9 @@ import pytest
 from tests.support.avoidance_node import avoidance_node
 from tests.support.navigation_node import navigation_node
 
+# Values from the production WaypointArrivalState enum emitted by the native probe.
+REACHED, ABNORMAL = 2, 3
+
 
 @pytest.fixture(scope="module")
 def profile(tmp_path_factory):
@@ -25,7 +26,8 @@ def profile(tmp_path_factory):
     probe = tmp_path_factory.mktemp("tracking") / "profile"
     subprocess.run(["g++", "-std=c++17", "-O2", "-I/usr/include/eigen3", "-I", native / "include",
                     root / "tests/support/tracking_profile.cpp", native / "src/reference_generator.cpp",
-                    native / "src/dob_controller.cpp", "-o", probe], check=True)
+                    native / "src/dob_controller.cpp", native / "src/calibration_hold.cpp",
+                    "-o", probe], check=True)
     return probe
 
 
@@ -53,23 +55,24 @@ def measure(name, s):
     assert s["finished"][-1]
     moving = np.flatnonzero(s["finished"] == 0)
     end = int(moving[-1] + 1) if moving.size else 0
-    reached = np.flatnonzero(s["arrival"] == 2)
+    reached = np.flatnonzero(s["arrival"] == REACHED)
     output = s["output"]
+    # Count contact with the simulator's 4 m/s² XY/Z limits, independently of throttle clipping.
     clipped = (norm(output[:, :2]) >= 4. - 1.e-9) | (np.abs(output[:, 2]) >= 4. - 1.e-9)
     cruise = (norm(s["v"][1:]) > 0.) & (norm(np.diff(s["v"], axis=0)) < 1.e-12)
     mismatch = cruise & (norm(s["a"][1:]) > 1.e-9)
     unsupported = norm(s["a"][1:])[mismatch].max(initial=0.)
-    jump = norm(s["p"][end:end+1] - s["p"][end-1:end])[0] if end else 0.
+    jump = np.linalg.norm(s["p"][end] - s["p"][end - 1]) if end else 0.
     print(f"{name} ticks={end + 1} mismatch={mismatch.sum()} unsupported={unsupported:.6f} "
           f"jump={jump:.7f} error_at_end={errors[end]:.6f} "
           f"first_p/command={np.linalg.norm(s['p'][0] - (0., 0., 1.)):.6f}/"
           f"{np.linalg.norm(output[0]):.6f} "
           f"arrive_ms={int(s['ms'][reached[0]]) if reached.size else -1} "
-          f"alarm_ticks={np.sum(s['arrival'] == 3)} gap_ms={max(dt)*1000:.2f} "
-          f"error_rms/p95/max={np.sqrt(np.mean(errors**2)):.6f}/{np.percentile(errors,95):.6f}/"
+          f"alarm_ticks={np.sum(s['arrival'] == ABNORMAL)} gap_ms={max(dt) * 1000:.2f} "
+          f"error_rms/p95/max={np.sqrt(np.mean(errors**2)):.6f}/{np.percentile(errors, 95):.6f}/"
           f"{max(errors):.6f} final={errors[-1]:.6f} v_error={max(norm(s['v'] - s['speed'])):.5f} "
           f"thrust={min(s['thrust']):.6f}/{max(s['thrust']):.6f} accel_limit_ticks={clipped.sum()} "
-          f"dob={max(norm(s['dob'])):.6f} dob_limit_ticks={np.sum(np.abs(s['dob']).max(axis=1)>=3.)} "
+          f"dob={max(norm(s['dob'])):.6f} dob_limit_ticks={np.sum(np.abs(s['dob']).max(axis=1) >= 3.)} "
           f"v_ref/model={max(norm(s['v'])):.6f}/{max(norm(s['speed'])):.6f}", end=" ")
     for field in ("a", "applied", "output"):
         jerk = norm(np.diff(s[field], axis=0)) / dt
@@ -85,7 +88,7 @@ def test_original_profile(profile, model):
             s = series(profile, method, tracker, model)
             measure(f"{model} m={method} tracker={tracker}", s)
             np.testing.assert_allclose(s["p"][-1], (10., 0., 1.), atol=1.e-10)
-            assert s["finished"][-1] and s["arrival"][-1] == 2
+            assert s["finished"][-1] and s["arrival"][-1] == REACHED
 
 
 # Keep each geometric or timing perturbation independent of controller selection.
@@ -98,7 +101,7 @@ def test_original_endpoints(profile):
     for label, options in ENDPOINTS.items():
         s = series(profile, 1, 1, "mass", **options)
         measure(label, s)
-        assert s["finished"][-1] and s["arrival"][-1] == 2
+        assert s["finished"][-1] and s["arrival"][-1] == REACHED
 
 
 @pytest.mark.parametrize("model", ["fixed", "mass", "delay"])
@@ -156,8 +159,20 @@ def test_interrupted_join(profile):
                 s = series(profile, method, tracker, "mass", clock="gap", shift=.12, limited=limited)
                 measure(f"gap m={method} tracker={tracker} limited={limited}", s)
                 assert max(np.diff(s["ms"])) == 210
-                assert s["arrival"][-1] == 2
+                assert s["arrival"][-1] == REACHED
                 np.testing.assert_allclose(s["p"][-1], (10.12, 0., 1.), atol=1.e-10)
+
+
+@pytest.mark.parametrize("tracker", (0, 1))
+def test_calibration_frame_and_takeover(profile, tracker):
+    """Verify physical error, command, observer and thrust through fusion and cancellation."""
+    fixed, shifted = [np.fromstring(subprocess.check_output(
+        [profile, "calibration", str(tracker), frame]), sep=" ").reshape(200, 10)
+        for frame in ("0", "1")]
+    assert np.isfinite(fixed).all() and np.isfinite(shifted).all()
+    assert max(norm(fixed[:, 6:9])) > 0.  # A reset or dropped rotation must be observable.
+    np.testing.assert_allclose(fixed, shifted, atol=1.e-10, rtol=0.)
+    print(f"calibration tracker={tracker} max_delta={np.abs(fixed - shifted).max():.3g}")
 
 
 @pytest.fixture
