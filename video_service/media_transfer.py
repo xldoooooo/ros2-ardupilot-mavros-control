@@ -68,6 +68,7 @@ class UploadQueue:
         # Do not hash malformed fields before the legacy reader reports the first bad row.
         foreign = {r['session_id'] for r in records if isinstance(r.get('session_id'), str)
                    and r.get('aircraft_id') not in (None, '', self.aircraft_id)}
+        self._foreign_sessions = frozenset(foreign)
         # An unlabelled original or event alone is not evidence for the current profile.
         if foreign or any(not r.get('aircraft_id') and (r.get('path') or r.get('event')) for r in records):
             local = {r['session_id'] for r in records if isinstance(r.get('session_id'), str)
@@ -132,8 +133,28 @@ class UploadQueue:
 
     def _work_records(self):
         """Filter only the worker view. Callers still reserve every historical session ID."""
-        return (r for r in self._refresh_owners(with_records=True)
-                if self._verified_id(r) and self._can_process(r))
+        return (r for r in self._refresh_owners(with_records=True) if self._authorized(r))
+
+    def _authorized(self, record):
+        """Session recovery and automatic transfers require the same evidence."""
+        return self._verified_id(record) and self._can_process(record)
+
+    def recovery_events(self):
+        """Report event permissions and foreign sessions from one verified database snapshot."""
+        with self.lock:
+            rows = self._read_records(check_index=True)
+            return [(r, self._authorized(r)) for r in rows if r['kind'] == 'event'], self._foreign_sessions
+
+    def owns_event(self, event):
+        """A recovered event can change delivery state, but not recording identity or ownership."""
+        with self.lock:
+            self._refresh_owners()
+            row = self.db.execute('SELECT data FROM uploads WHERE id=?', (event['id'],)).fetchone()
+            if not row:
+                return False
+            current = json.loads(row[0])
+            return self._authorized(current) and all(current.get(k) == event.get(k) for k in (
+                'id', 'session_id', 'aircraft_id', 'kind', 'event', 'metadata', 'created_at'))
 
     @staticmethod
     def _indexable(record):
@@ -141,7 +162,7 @@ class UploadQueue:
         return (isinstance(record, dict) and isinstance(record.get('id'), str)
                 and record['id'].isascii() and isinstance(record.get('created_at'), (int, float)))
 
-    def _save(self, record, *, recovering=None):
+    def _save(self, record, *, recovering=None, from_event=None):
         """Resolve ownership and delivery under the same write lock as the new state."""
         with self.lock:
             if self.db.in_transaction:
@@ -150,21 +171,26 @@ class UploadQueue:
                 self._refresh_owners()
             with self.db:
                 self.db.execute('BEGIN IMMEDIATE')
-                self._refresh_owners()
+                if from_event is None:
+                    self._refresh_owners()
+                elif from_event['session_id'] != record['session_id'] or not self.owns_event(from_event):
+                    # A derived landing must not become its own proof after another writer's change.
+                    return False
                 if not self._verified_id(record):
                     # Recovery may reset only a matching SQL row still equal to the exact
                     # pre-restart snapshot. A duplicate's embedded ID grants no write access.
                     if recovering is None or not isinstance(record.get('id'), str):
-                        return
+                        return False
                     row = self.db.execute('SELECT data FROM uploads WHERE id=?', (record['id'],)).fetchone()
                     if not row or json.loads(row[0]) != recovering:
-                        return
+                        return False
                 if (not self._can_process(record)
                         and self.db.execute('SELECT 1 FROM uploads WHERE id=?', (record['id'],)).fetchone()):
                     # Keep new registrations, but never overwrite blocked history with a late ACK.
-                    return
+                    return False
                 self._apply_delivery(record)
                 self._write_record(record)
+                return True
 
     def _apply_delivery(self, record):
         """Let the latest terminal decision override any stale worker snapshot."""
@@ -193,9 +219,15 @@ class UploadQueue:
                 and (not self._blocked_sessions or record['session_id'] not in self._blocked_sessions)):
             self._known_changes += 1
 
-    def records(self):
-        """Return upload states without blocking on hashing or network activity."""
-        return self._read_records()
+    def records(self, *, for_notice=False):
+        """Read all history by default. Legacy notices may include unlabelled summaries only."""
+        if not for_notice:
+            return self._read_records()
+        with self.lock:
+            rows = self._read_records(check_index=True)
+            return [r for r in rows if self._verified_id(r) and (
+                r.get('aircraft_id') == self.aircraft_id
+                or not r.get('aircraft_id') and r.get('session_id') not in self._foreign_sessions)]
 
     def _read_records(self, *, check_index=False):
         """Verify keys at recovery or after untracked writes, without a second full scan."""
@@ -258,10 +290,10 @@ class UploadQueue:
             records = self._read_records(check_index=True)
             return next((record for record in records if record['id'] == key), None)
 
-    def summary(self, session_id=None):
+    def summary(self, session_id=None, *, for_notice=False):
         """Expose small upload snapshots for ground session notices without local paths."""
         rows = []
-        for record in self.records():
+        for record in self.records(for_notice=for_notice):
             if record['kind'] == 'event' or session_id is not None and record['session_id'] != session_id:
                 continue
             row = {key: record.get(key) for key in ('id', 'aircraft_id', 'session_id', 'kind',
@@ -371,7 +403,7 @@ class UploadQueue:
                     record.update(state='queued', retry_at=0)
                 self._save(record)
             active = self._active_record()
-            should_stop = (active and self._verified_id(active) and self._can_process(active)
+            should_stop = (active and self._authorized(active)
                            and active['session_id'] == session_id and
                            (state == 'failed' or state == 'ready' and active['kind'] == 'video'))
             if should_stop and self.current_process and self.current_process.poll() is None:
@@ -404,13 +436,15 @@ class UploadQueue:
             'no such file or directory', 'not a directory', 'bad configuration option',
             'unknown option', 'identity file', 'source changed', 'media changed'))
 
-    def enqueue_event(self, event, session_id, metadata=None):
+    def enqueue_event(self, event, session_id, metadata=None, *, from_event=None):
         """Persist a session notification through the same atomic manifest protocol."""
         record_id = uuid.uuid4().hex
-        self._save(dict(id=record_id, aircraft_id=self.aircraft_id,
-                        session_id=safe_component(session_id), kind='event', event=str(event),
-                        path='', metadata=metadata or {}, state='queued', created_at=time.time(),
-                        attempts=0, retry_at=0, error='', size=0, sha256='', acknowledged_at=None))
+        record = dict(id=record_id, aircraft_id=self.aircraft_id,
+                      session_id=safe_component(session_id), kind='event', event=str(event),
+                      path='', metadata=metadata or {}, state='queued', created_at=time.time(),
+                      attempts=0, retry_at=0, error='', size=0, sha256='', acknowledged_at=None)
+        if not self._save(record, from_event=from_event):
+            return None
         self.wake.set()
         return record_id
 
@@ -496,7 +530,7 @@ class UploadQueue:
 
     def _upload(self, record):
         """Copy the complete payload first and publish its manifest with remote rename."""
-        if not self._verified_id(record) or not self._can_process(record):
+        if not self._authorized(record):
             raise RuntimeError('Media does not belong exclusively to this aircraft')
         record.update(state='uploading', attempts=record['attempts'] + 1, error='')
         self._save(record)
@@ -609,8 +643,7 @@ class UploadQueue:
             with self.db:
                 self.db.execute('BEGIN IMMEDIATE')
                 self._refresh_owners()
-                if (not self._verified_id(record) or not self._can_process(record)
-                        or record.get('path') in self._unverified_paths):
+                if not self._authorized(record) or record.get('path') in self._unverified_paths:
                     return False
                 row = self.db.execute('SELECT data FROM uploads WHERE id=?', (record['id'],)).fetchone()
                 if not row or json.loads(row[0]) != record:
