@@ -1,5 +1,7 @@
 """Check fusion against the real executor with independent, fictitious FCU and extnav streams."""
 
+from copy import deepcopy
+from time import sleep
 from unittest.mock import Mock
 
 import pytest
@@ -184,31 +186,49 @@ def test_unrelated_job_while_applying(calibration_node, stream, bridge_first):
     assert not any(s.waypoint_index == 2 for s in h.status)
 
 
-@pytest.mark.parametrize("avoidance_node", [{
-    "waypoint_hold_seconds": .6, "pose_timeout_seconds": .5, "status_frequency": 50.,
-}], indirect=True)
-@pytest.mark.parametrize("stream", ["pose", "velocity_local"])
-def test_one_repeated_post_ack_sample(calibration_node, monkeypatch, stream):
-    """Repeated delivery of one stamped packet cannot certify a long dwell."""
+@pytest.mark.parametrize("avoidance_node,delivery", [
+    ({"waypoint_hold_seconds": hold, "pose_timeout_seconds": .5, "status_frequency": 50.}, case)
+    # The short paired replay exposes a rollback hidden between consecutive control ticks.
+    for case, hold in (("repeat", .6), ("pair", .3), ("future", .3), ("backlog", .6))
+], indirect=["avoidance_node"])
+@pytest.mark.parametrize("stream", ["pose", "velocity_local", "pose_fcu", "velocity_fcu"])
+def test_one_repeated_post_ack_sample(calibration_node, monkeypatch, stream, delivery):
+    """One bad stream must interrupt the dwell even when the other three are current."""
     h = calibration_node
     _start_calibration(h)
     h.external_x = .7
     h.finish_calibration()
     h.until(lambda: "自动校准已应用" in h.status[-1].calibration_detail)
-    publisher = h.pubs[f"local_position/{stream}"]
+    publisher, = [p for p in h.node.publishers if p.topic_name.endswith("/" + stream)]
     send = publisher.publish
-    frozen = h.node.get_clock().now().to_msg()
+    frozen = h.node.get_clock().now().nanoseconds
+    hold = .6 if delivery in ("repeat", "backlog") else .3
+    delivered = 0
 
     def repeated(message):
-        """Repeat a valid post-application stamp while bridge samples continue to advance."""
-        message.header.stamp = frozen
-        send(message)
+        """Corrupt one clock without mutating headers shared by the bridge doubles."""
+        nonlocal delivered
+        packet = deepcopy(message)
+        delivered += 1
+        stamp = frozen
+        if delivery == "pair":
+            packet.header.stamp = Time(nanoseconds=frozen).to_msg()
+            send(packet)
+            sleep(.0005)
+            stamp += 1_000_000
+        elif delivery == "future":
+            stamp = h.node.get_clock().now().nanoseconds + 120_000_000_000
+        elif delivery == "backlog":
+            stamp += delivered * 1_000_000
+        packet.header.stamp = Time(nanoseconds=stamp).to_msg()
+        send(packet)
 
     with monkeypatch.context() as patch:
         patch.setattr(publisher, "publish", repeated)
         h.external_x = 0.
-        h.spin(.85)
+        h.spin(hold + .25)
         held = h.status[-1].waypoint_index
+    assert delivered > 1
     recovery = h.node.get_clock().now()
     if stream == "pose":
         def current(message):
@@ -217,14 +237,14 @@ def test_one_repeated_post_ack_sample(calibration_node, monkeypatch, stream):
             send(message)
 
         monkeypatch.setattr(publisher, "publish", current)
-    _advance_after(h, recovery, .6)
+    _advance_after(h, recovery, hold)
     assert held == 1
 
 
 @pytest.mark.parametrize("avoidance_node", [{
     "waypoint_hold_seconds": .30, "pose_timeout_seconds": .50, "status_frequency": 50.,
 }], indirect=True)
-@pytest.mark.parametrize("rewind", [0, 100, 500])
+@pytest.mark.parametrize("rewind", [0, 100, 500, None])
 def test_raw_during_application(calibration_node, monkeypatch, rewind):
     """Only an advancing raw source may replace the anchor input or refresh its deadline."""
     h = calibration_node
@@ -237,7 +257,8 @@ def test_raw_during_application(calibration_node, monkeypatch, rewind):
         nonlocal latest
         if frozen is not None:
             # Replace the stamp object instead of changing the shared service and bridge stamp.
-            message.header.stamp = Time(nanoseconds=frozen - rewind * 1_000_000).to_msg()
+            stamp = 0 if rewind is None else frozen - rewind * 1_000_000
+            message.header.stamp = Time(nanoseconds=stamp).to_msg()
             message.pose.pose.position.x = .13
             return send(message)
         latest = Time.from_msg(message.header.stamp).nanoseconds
