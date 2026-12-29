@@ -786,8 +786,9 @@ def test_integrated_start_supervises_all_four_components_without_flight_commands
         assert forbidden not in script
 
 
-def test_integrated_stop_cleans_managed_and_manual_flight_stack_processes(tmp_path) -> None:
-    """停止入口须覆盖服务与手工进程，分级清理并验证零残留。"""
+@pytest.mark.parametrize("options", [(), ("--skip-service",)], ids=["operator", "manual-navigation"])
+def test_integrated_stop_cleans_managed_and_manual_flight_stack_processes(tmp_path, options) -> None:
+    """停止旧飞行栈和私有后代，保留手工导航切换任务、日志进程和停机脚本自身。"""
     assert os.access(INTEGRATED_STOP, os.X_OK)
     syntax = subprocess.run(
         ["bash", "-n", str(INTEGRATED_STOP)],
@@ -798,10 +799,11 @@ def test_integrated_stop_cleans_managed_and_manual_flight_stack_processes(tmp_pa
     assert syntax.returncode == 0, syntax.stderr
 
     script = INTEGRATED_STOP.read_text(encoding="utf-8")
-    result, calls = stop_stack(INTEGRATED_STOP, tmp_path)
+    result, calls = stop_stack(INTEGRATED_STOP, tmp_path, *options)
     assert result.returncode == 0, result.stderr
-    assert calls[0] == "stop ros2-ardupilot-onboard.service"
-    assert sorted(calls[1:]) == [
+    if not options:
+        assert calls.pop(0) == "stop ros2-ardupilot-onboard.service"
+    assert sorted(calls) == [
         "-INT 11201", "-INT 11202", "-INT 11203", "-INT 11207", "-INT 11208",
         "-INT 11209", "-INT 11210", "-KILL 11202", "-TERM 11202",
     ]

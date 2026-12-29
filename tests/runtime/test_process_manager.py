@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import time
@@ -140,6 +141,9 @@ def test_sweep_requires_local_simulation_or_orphaned_supervisor(tmp_path, monkey
          f"ROS2_ARDUPILOT_STACK=ground:{root}\0ROS2_ARDUPILOT_SUPERVISOR=12345"),
         (12007, other, ["sim_vehicle.py", "--param", "GUID_OPTIONS=8"],
          f"ROS2_ARDUPILOT_STACK=ground:{root}\0ROS2_ARDUPILOT_SUPERVISOR=54321"),
+        (12008, other, ["onboard_control_node"],
+         f"ROS2_ARDUPILOT_STACK=ground:{root}\0ROS2_ARDUPILOT_SUPERVISOR={os.getpid()}"),
+        (12009, root, ["onboard_control_node"], ""),
     ):
         entry = proc / str(pid)
         entry.mkdir(parents=True)
@@ -147,14 +151,20 @@ def test_sweep_requires_local_simulation_or_orphaned_supervisor(tmp_path, monkey
         (entry / "environ").write_text(f"ROS_DOMAIN_ID=231\0{extra}\0")
         (entry / "cwd").symlink_to(cwd)
         (entry / "status").write_text(f"PPid:\t{os.getpid()}\n")
-        (entry / "stat").write_text(f"{pid} (test) S 1 2 3\n")
-    (proc / "12345").mkdir()
-    (proc / "12345/stat").write_text("12345 (owner) S 1 2 3\n")
+        (entry / "stat").write_text(f"{pid} (test) S 1 " + "0 " * 17 + "42\n")
+    for owner in (12345, os.getpid()):
+        (proc / str(owner)).mkdir()
+        (proc / str(owner) / "stat").write_text(f"{owner} (owner) S 1 " + "0 " * 17 + "41\n")
     signalled = []
 
     def fake_kill(pid, signum):
         """Record only synthetic exits without calling the kernel."""
         signalled.append(pid)
+        if pid == 12009 and signum == signal.SIGTERM:
+            # Simulate an unrelated process starting on the same PID between signals.
+            (proc / str(pid) / "cmdline").write_text("editor\0")
+            (proc / str(pid) / "stat").write_text(f"{pid} (test) S 1 " + "0 " * 17 + "43\n")
+            return
         (proc / str(pid) / "cmdline").unlink()
         (proc / str(pid) / "stat").unlink()
 
@@ -166,8 +176,8 @@ def test_sweep_requires_local_simulation_or_orphaned_supervisor(tmp_path, monkey
     monkeypatch.setattr(process_manager, "Path", local_path)
     monkeypatch.setattr(process_manager.os, "kill", fake_kill)
     report = ProcessSupervisor().terminate_all()
-    assert report.success and report.stale_stopped == (12001, 12007)
-    assert sorted(signalled) == [12001, 12007]
+    assert sorted(signalled) == [12001, 12007, 12008, 12009]
+    assert report.success and report.stale_stopped == (12001, 12007, 12008, 12009)
 
 
 @pytest.mark.integration

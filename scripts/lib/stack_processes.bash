@@ -139,16 +139,27 @@ stack_roots() {
 # Keep detached children after their parent exits, but leave a shared downcam source alone.
 stack_stop_processes() {
   local role="$1" root="$2" pid parent birth tree signal attempts attempt changed=1
-  local -A targets=()
+  local -A targets=() parents=() callers=()
   while read -r pid birth; do
     targets["${pid}"]="${birth}"
   done < <(stack_roots "${role}" "${root}")
   ((${#targets[@]})) || return 0
   tree="$(ps -eo pid=,ppid=)"
+  # A manual restart worker can still descend from the controller it must stop.
+  # Cut that branch at the first verified target, including the setsid waiter and tee.
+  while read -r pid parent; do
+    [[ -n "${pid}" ]] && parents["${pid}"]="${parent}"
+  done <<< "${tree}"
+  pid=$$
+  while ((pid > 1)) && [[ -z "${targets[${pid}]:-}" && -z "${callers[${pid}]:-}" ]]; do
+    callers["${pid}"]=1
+    pid="${parents[${pid}]:-0}"
+  done
   while ((changed)); do
     changed=0
     while read -r pid parent; do
       [[ -n "${parent}" && -n "${pid}" ]] || continue
+      [[ -z "${callers[${pid}]:-}" ]] || continue
       [[ -n "${targets[${parent}]:-}" && -z "${targets[${pid}]:-}" ]] || continue
       [[ "$(stack_birth "${parent}")" == "${targets[${parent}]}" ]] || continue
       birth="$(stack_birth "${pid}")" || continue
