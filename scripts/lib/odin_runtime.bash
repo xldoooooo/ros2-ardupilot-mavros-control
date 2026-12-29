@@ -23,15 +23,20 @@ odin_parse_options() {
   done
 }
 
-# A conditional source can report success after a malformed mode line and a valid assignment.
+# Reject spaces around '=' before Bash can execute the value as a command.
 odin_load_navigation_env() {
   local file="$1"
   if [[ -f "${file}" && -r "${file}" ]] &&
-     grep -Eq '^[[:space:]]*(export[[:space:]]+)?NAVIGATION_MODE[[:space:]]+=' -- "${file}"; then
+     grep -Eq '^[[:space:]]*(export[[:space:]]+)?NAVIGATION_MODE([[:space:]]+=|=[[:space:]])' -- "${file}"; then
     runtime_die "Invalid assignment in ${file}: use NAVIGATION_MODE=odom or NAVIGATION_MODE=map"
     return 1
   fi
-  runtime_source_environment_file "${file}"
+  runtime_source_environment_file "${file}" || return
+  # Explicitly empty modes are invalid for both startup and the restart worker.
+  case "${NAVIGATION_MODE-odom}" in
+    odom|map) return 0 ;;
+    *) runtime_die "NAVIGATION_MODE must be odom or map (check ${file})"; return 1 ;;
+  esac
 }
 
 # Persisted ground switches apply to both manual starts and the systemd service.
@@ -42,7 +47,6 @@ odin_default_selection() {
   case "${NAVIGATION_MODE-odom}" in
     odom) odin_config_selection=odom ;;
     map) odin_config_selection=reloc ;;
-    *) runtime_die "NAVIGATION_MODE must be odom or map (check ${navigation_env})"; return 1 ;;
   esac
 }
 
