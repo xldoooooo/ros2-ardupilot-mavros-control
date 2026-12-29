@@ -132,9 +132,19 @@ def package(root, name, *, install="install", version="1.2.3"):
     elif name == "path_planning":
         source = prefix.parent.parent / name
     write(source / "package.xml", f"<package><name>{name}</name><version>1.2.3</version></package>")
-    message = {"guided_interfaces": "_control_status", "correction_interfaces": "_correction_status"}
-    if name in message:
-        for relative in ("__init__.py", "msg/__init__.py", f"msg/{message[name]}.py"):
+    interfaces = {
+        "guided_interfaces": [("msg", "ControlStatus", "_control_status"),
+                              ("msg", "AvoidanceResult", "_avoidance_result"),
+                              ("srv", "ExecuteWaypoints", "_execute_waypoints"),
+                              ("srv", "SetVideoState", "_set_video_state")],
+        "correction_interfaces": [("msg", "CorrectionStatus", "_correction_status"),
+                                  ("msg", "TagObservation", "_tag_observation"),
+                                  ("srv", "SetCorrection", "_set_correction"),
+                                  ("srv", "ConfigureTags", "_configure_tags")],
+    }
+    for kind, interface, module in interfaces.get(name, []):
+        write(source / kind / f"{interface}.{kind}", "# synthetic")
+        for relative in ("__init__.py", f"{kind}/__init__.py", f"{kind}/{module}.py"):
             write(prefix / "python" / name / relative, "raise RuntimeError('module executed')")
     return prefix
 
@@ -162,6 +172,7 @@ def test_ground_checks_selected_prefix_and_generated_python_independently(checko
     good = check(checkout, "ground", packages)
     assert good.returncode == 0, good.stderr
     assert f"{packages[0]}/python/guided_interfaces/msg/_control_status.py" in good.stdout
+    assert f"{packages[0]}/python/guided_interfaces/srv/_execute_waypoints.py" in good.stdout
     assert "odin" not in good.stdout
     assert "rviz2" not in good.stdout and "robot_state_publisher" not in good.stdout
     shadow = package(checkout, "guided_interfaces", install="other")
@@ -176,6 +187,12 @@ def test_ground_checks_selected_prefix_and_generated_python_independently(checko
     assert absent.returncode == 1 and "tf2_ros" in absent.stderr
     other = check(checkout, "ground", packages, GROUND_STATION_PYTHON="/usr/bin/python3")
     assert other.returncode == 1 and "GROUND_STATION_PYTHON" in other.stderr
+    for relative in ("msg/_avoidance_result.py", "srv/_execute_waypoints.py", "srv/_set_video_state.py"):
+        (packages[0] / "python/guided_interfaces" / relative).unlink()
+    missing = check(checkout, "ground", packages)
+    assert missing.returncode == 1
+    for required in ("_execute_waypoints", "_avoidance_result", "_set_video_state"):
+        assert required in missing.stderr
 
 
 def test_bridge_reports_missing_planner_without_running_build(checkout):
@@ -303,6 +320,13 @@ def test_camera_reports_each_reader_and_native_source_without_imports(checkout):
     for reader in ("line_follow", "downcam", "record_downcam"):
         assert f"reader={reader} module={source}/shared_camera.py" in result.stdout
     assert result.stdout.count(f"native={native}") == 4
+    generated = prefixes[0] / "python/correction_interfaces"
+    for relative in ("msg/_tag_observation.py", "srv/_set_correction.py"):
+        (generated / relative).unlink()
+    missing = check(checkout, "camera", prefixes)
+    assert missing.returncode == 1
+    assert "_tag_observation" in missing.stderr and "_set_correction" in missing.stderr
+    package(checkout, "correction_interfaces")
     write(installed / "shared_camera.py", "# older installed version")
     stale = check(checkout, "camera", prefixes)
     assert stale.returncode == 1 and "shared_camera.py" in stale.stderr

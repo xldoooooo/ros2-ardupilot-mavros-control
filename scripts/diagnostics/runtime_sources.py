@@ -4,6 +4,7 @@ import argparse
 from importlib.machinery import EXTENSION_SUFFIXES, PathFinder
 import os
 from pathlib import Path
+import re
 import shutil
 import sys
 from xml.etree import ElementTree
@@ -23,7 +24,11 @@ RESOURCES = {
     "path_planning": ("launch/parameter_config.py", "srv/PlanMotion.srv", "srv/SetGoal.srv",
                       "msg/PlanResult.msg"),
 }
-MESSAGES = {"guided_interfaces": "_control_status", "correction_interfaces": "_correction_status"}
+# Do not let a partial source checkout hide missing control, mission or correction endpoints.
+REQUIRED_INTERFACES = {
+    "guided_interfaces": {"msg": {"ControlStatus"}, "srv": {"ExecuteWaypoints"}},
+    "correction_interfaces": {"msg": {"CorrectionStatus", "TagObservation"}, "srv": {"SetCorrection"}},
+}
 
 
 def module_path(name, search):
@@ -88,6 +93,23 @@ def check_programs(name, prefix, source, install, errors):
             errors.append("extnav_bridge: missing native and identity executables")
 
 
+def check_interfaces(name, source, prefix, search, errors):
+    """Generated package initializers also import the other declarations in each group."""
+    for kind, required in REQUIRED_INTERFACES.get(name, {}).items():
+        declared = {path.stem for path in (source / kind).glob(f"*.{kind}")}
+        for missing in sorted(required - declared):
+            errors.append(f"{name}: missing source {kind}/{missing}.{kind}")
+        for interface in sorted(declared | required):
+            # Match rosidl's CamelCase to lower_case_underscore conversion.
+            stem = re.sub(r"(.)([A-Z][a-z]+)", r"\1_\2", interface)
+            stem = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", stem).lower()
+            module = f"{name}.{kind}._{stem}"
+            path = module_path(module, search)
+            print(f"interface={module} module={path}")
+            if not path or not path.is_relative_to(prefix):
+                errors.append(f"{module}: generated Python module outside {prefix} or missing")
+
+
 def check_package(name, prefix, local, search, errors):
     """Compare the ament winner with this checkout and the generated Python module."""
     version = package_version(prefix / "share" / name / "package.xml", name)
@@ -108,12 +130,7 @@ def check_package(name, prefix, local, search, errors):
         print(f"source={source} source_version={wanted or 'unknown'}")
         if not wanted or version != wanted:
             errors.append(f"{name}: source version={wanted}, installed={version}")
-    if name in MESSAGES:
-        message = f"{name}.msg.{MESSAGES[name]}"
-        path = module_path(message, search)
-        print(f"message={message} module={path}")
-        if not path or not path.is_relative_to(prefix):
-            errors.append(f"{message}: generated Python module outside {prefix} or missing")
+        check_interfaces(name, source, prefix, search, errors)
     check_programs(name, prefix, source, expected, errors)
 
 
