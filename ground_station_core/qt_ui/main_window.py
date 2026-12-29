@@ -2362,6 +2362,12 @@ class GroundStationWindow(QMainWindow):
             if (snapshot.navigation_frame, snapshot.navigation_map) != (plan.coordinate_frame, plan.navigation_map):
                 self._events.warn("waypoints", "巡检坐标系或地图已改变，请重新下发 02")
                 return None
+
+            def read_route() -> Route:
+                """执行副本决定本轮是否写 Tag；实机写入前仍由 options 复核活动表。"""
+                return Route(plan.waypoints, dict(plan.route_tags))
+        else:
+            read_route = self._editor_route
         if reason := settings.refusal(snapshot):
             self.activity_banner.set_message(reason, LogLevel.WARN, state="warning")
             return None
@@ -2369,7 +2375,7 @@ class GroundStationWindow(QMainWindow):
             prepared = prepare_waypoints(
                 values, snapshot, strategy=flight_strategy, local_coordinates=local_coordinates,
                 read_search=lambda: tag_search if upstream else self.waypoints.tag_search.isChecked(),
-                read_route=self._editor_route,
+                read_route=read_route,
             )
         except ValueError as exc:
             message = f"航点提交被拒绝：{exc}"
@@ -2661,6 +2667,8 @@ class GroundStationWindow(QMainWindow):
             or (self._cleanup_thread is not None and self._cleanup_thread.is_alive())
             or bool(getattr(self._environment, "busy", False))
         )
+        # 03 已拥有完整航点副本，编辑器的空表或下轮草稿不参与本轮提交许可。
+        plan = self._upstream_sequence.plan if self._task.inspecting else None
         gates = derive_availability(
             snapshot,
             ros_ready=bool(self._ros.ready),
@@ -2670,12 +2678,12 @@ class GroundStationWindow(QMainWindow):
             connection_mode=self._connection_mode,
             pending_mode=self._workflow.state.pending_mode,
             connection_recovery_pending=self._workflow.state.recovery_pending,
-            waypoint_count=len(self.waypoints.waypoints),
+            waypoint_count=len(plan.waypoints if plan else self.waypoints.waypoints),
             waypoint_running=self._waypoint_running,
             flight_sequence_active=(
                 self._upstream_sequence is not None and self._upstream_sequence is not takeoff_owner
             ),
-            selected_strategy=self.waypoints.selected_strategy(),
+            selected_strategy=plan.strategy if plan else self.waypoints.selected_strategy(),
         )
         # 01 和 03 都要复用人工按钮的未决起飞互锁，包括没有 UUID 的旧工具。
         if gates.takeoff and (self._takeoff_confirming or "takeoff" in self._pending_commands):

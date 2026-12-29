@@ -4,6 +4,7 @@ from dataclasses import replace
 
 import pytest
 
+from ground_station_core.models import CommandResult
 from ground_station_core.upstream.mapping import parse_command
 from ground_station_core.upstream.route_adapter import adapt_route
 from ground_station_core.waypoint_io import Waypoint
@@ -119,5 +120,35 @@ def test_upstream_03_uses_frozen_route_and_edit_requires_new_02(make_window):
         assert "映射已失效" in window.activity_banner.message_label.text()
         window._handle_upstream_command(_task())
         assert not window._upstream_route_error
+    finally:
+        _close_window(window)
+
+
+@pytest.mark.parametrize("change", ["editor", "empty", "next-route"])
+def test_inspection_advances_from_the_execution_copy(make_window, change):
+    """G4：界面已锁定，程序更新草稿也不能改变正在起飞的 03 许可或点号。"""
+    window, ros = make_window(_operational_snapshot(armed=False))
+    try:
+        window._initialize_simulation()
+        window._handle_upstream_command(_task())
+        window._handle_upstream_command(_execute())
+        plan = window._upstream_sequence.plan
+        assert not window.waypoints.import_button.isEnabled()
+        assert not window.waypoints.clear_button.isEnabled()
+        if change == "editor":
+            window.waypoints.clear_button.click()
+            window.waypoints._edit_waypoint(0, 1, 4.5)
+            assert window.waypoints.waypoints == plan.waypoints
+        else:
+            draft = () if change == "empty" else (Waypoint(4.5, 0., 1., 0.),)
+            window.waypoints.replace_waypoints(draft, "新草稿")
+        ros.current_snapshot = _operational_snapshot(armed=True)
+        ros.results.append(CommandResult(1, 1, "takeoff", True, "起飞完成"))
+        for _ in range(5):
+            window._refresh()
+        assert [name for name, _ in ros.calls] == ["takeoff", "waypoints"]
+        assert ros.calls[-1][1][0] == plan.waypoints
+        assert ros.calls[-1][1][4] == plan.photo_nos
+        assert ("mission", (2, "inspection", plan.point_indexes)) in window._upstream.calls
     finally:
         _close_window(window)
