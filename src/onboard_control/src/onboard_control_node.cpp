@@ -2302,6 +2302,7 @@ void OnboardControlNode::update_motion_reference(const double dt_seconds)
   reference_.position.z() = std::max(reference_.position.z(), 0.1);
 }
 
+/** Advance the current reference, then commit at most one arrival in this control tick. */
 void OnboardControlNode::update_waypoint_executor(
   const SteadyTime & now, const double dt_seconds)
 {
@@ -2352,6 +2353,25 @@ void OnboardControlNode::update_waypoint_executor(
     active_reference_phase_ = ReferencePhase::kCruising;
   }
   const auto & waypoint = waypoints_[waypoint_index_];
+  if (update_waypoint_arrival(now, waypoint, reference_finished) != WaypointArrivalState::kReached) {
+    return;
+  }
+
+  // 仅巡检点到达事件触发拍照；校准点先保持索引，完成融合确认后推进。
+  if (waypoint.is_inspection) {
+    publish_waypoint_capture(waypoint);
+  }
+  if (waypoint.is_calibration) {
+    start_waypoint_calibration(now);
+    return;
+  }
+  complete_waypoint();
+}
+
+/** Track arrival and retries against the adjusted goal without advancing the task. */
+WaypointArrivalState OnboardControlNode::update_waypoint_arrival(
+  const SteadyTime & now, const guided_interfaces::msg::Waypoint & waypoint, bool reference_finished)
+{
   Eigen::Vector3d target(
     waypoint.position.x, waypoint.position.y, waypoint.position.z);
   if (line_active_) {target.head<2>() = line_adjustment_.goal;}
@@ -2385,20 +2405,7 @@ void OnboardControlNode::update_waypoint_executor(
     set_status_message(vehicle_abnormal_reason_, StatusLogLevel::kError);
     // 只标记异常并继续保持当前航点；返航组合由地面站根据权威状态下发。
   }
-  if (arrival != WaypointArrivalState::kReached) {
-    return;
-  }
-
-  // 仅巡检点到达事件触发拍照；校准点先保持索引，完成融合确认后推进。
-  // 发布完全非阻塞，视频服务不存在或失败都不能改变飞行任务终态。
-  if (waypoint.is_inspection) {
-    publish_waypoint_capture(waypoint);
-  }
-  if (waypoint.is_calibration) {
-    start_waypoint_calibration(now);
-    return;
-  }
-  complete_waypoint();
+  return arrival;
 }
 
 /** Complete a plain/inspection point, or a calibration point after verified fusion. */

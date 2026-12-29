@@ -262,6 +262,8 @@ private:
   void update_waypoint_start(const SteadyTime & now);
   void activate_waypoint_execution(const CommandIdentity & command);
   void update_waypoint_executor(const SteadyTime & now, double dt_seconds);
+  WaypointArrivalState update_waypoint_arrival(
+    const SteadyTime & now, const guided_interfaces::msg::Waypoint & waypoint, bool reference_finished);
   void update_motion_reference(double dt_seconds);
   void enforce_safety(const SteadyTime & now);
   void trigger_link_loss_hold(const SteadyTime & now);
