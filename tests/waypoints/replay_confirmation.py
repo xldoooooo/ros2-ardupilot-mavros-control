@@ -17,7 +17,7 @@ from tests.support.qt import _close_window, _operational_snapshot, _window, _win
 @pytest.fixture
 def editor(tmp_path):
     """使用同一份可控快照，观察真实的请求编码、增量队列与终态索引。"""
-    window, ros = _window(_operational_snapshot(armed=True), factory=_window_factory(tmp_path, legacy=False))
+    window, ros = _window(_operational_snapshot(armed=True), factory=_window_factory(tmp_path))
     try:
         window._timer.stop()
         window._environment_active = True
@@ -83,7 +83,7 @@ def test_g7_current_ticket_closes_even_if_progress_evicts_terminal(editor, later
 @pytest.fixture
 def draft(tmp_path):
     """通过 V5 的编辑信号和内置预览检查本地草稿，不向机载发送任务。"""
-    window, ros = _window(_operational_snapshot(armed=False), factory=_window_factory(tmp_path, legacy=False))
+    window, ros = _window(_operational_snapshot(armed=False), factory=_window_factory(tmp_path))
     try:
         window._timer.stop()
         window._environment_active = True

@@ -1,4 +1,4 @@
-"""显式回放 C、D、G1。真实收件、旧窗和投影器仅接收内存报文及替身回执。"""
+"""显式回放 C、D、G1。真实收件、V5 主窗和投影器仅接收内存报文及替身回执。"""
 
 import asyncio
 import json
@@ -38,7 +38,7 @@ def _events(service):
 @pytest.fixture
 def staged(tmp_path, monkeypatch):
     """在 A 站接收完整 02，确认可执行副本已包含原业务点号。"""
-    window, ros = _window(_operational_snapshot(armed=False), factory=_window_factory(tmp_path, legacy=True))
+    window, ros = _window(_operational_snapshot(armed=False), factory=_window_factory(tmp_path))
     inbox = []
     service = UpstreamCommunicationService(
         event_log=window.event_log, on_command=inbox.append,

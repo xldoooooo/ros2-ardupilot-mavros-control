@@ -28,7 +28,7 @@ from tests.support.qt import _close_window, _operational_snapshot, _window, _win
 def simulation_window(tmp_path: Path):
     """用仿真替身保留 V5 正常的刷新、编辑及内置预览信号。"""
     window, ros = _window(
-        _operational_snapshot(armed=False), factory=_window_factory(tmp_path, legacy=False),
+        _operational_snapshot(armed=False), factory=_window_factory(tmp_path),
     )
     try:
         window._timer.stop()

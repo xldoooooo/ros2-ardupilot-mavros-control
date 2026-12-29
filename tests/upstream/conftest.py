@@ -1,4 +1,4 @@
-"""隔离上位机媒体后台，并为两版主窗共用的业务动作提供替身。"""
+"""隔离上位机媒体后台，并为主窗口的业务动作提供替身。"""
 
 import json
 from functools import partial
@@ -9,12 +9,12 @@ from ground_station_core.ground_media_reader import GroundMediaReader
 from ground_station_core.upstream import service
 
 
-@pytest.fixture(params=["v5", "legacy"])
-def make_window(request, tmp_path):
-    """共用动作各走一次真实主窗，面板布局等独有用例仍使用原入口。"""
+@pytest.fixture
+def make_window(tmp_path):
+    """使用真实主窗、临时偏好及内存后端。"""
     from tests.support.qt import _window, _window_factory
 
-    return partial(_window, factory=_window_factory(tmp_path, legacy=request.param == "legacy"))
+    return partial(_window, factory=_window_factory(tmp_path))
 
 
 @pytest.fixture(autouse=True)

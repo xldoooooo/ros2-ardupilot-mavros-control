@@ -434,7 +434,7 @@ def test_waypoint_preview_tracks_edits_and_clear_without_upload(tmp_path) -> Non
     """内置画布只跟随当前草稿，增删点不启动外部预览或提交任务。"""
     environment = _FakeEnvironment()
     window, ros = _window(
-        _operational_snapshot(armed=False), environment=environment, factory=_window_factory(tmp_path, legacy=False),
+        _operational_snapshot(armed=False), environment=environment, factory=_window_factory(tmp_path),
     )
     try:
         window._environment_active = True
@@ -1288,7 +1288,7 @@ def _inspection_command(number, shift=0):
 def test_tag_search_is_one_shot_and_displays_motion(tmp_path) -> None:
     """人工执行提醒净空，搜索停车和复核期间不得跳过业务点。"""
     snapshot = _operational_snapshot(armed=True)
-    window, ros = _window(snapshot, factory=_window_factory(tmp_path, legacy=False))
+    window, ros = _window(snapshot, factory=_window_factory(tmp_path))
     window.resize(911, 512)
     try:
         window._environment_active = True
