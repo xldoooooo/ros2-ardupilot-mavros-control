@@ -107,15 +107,7 @@ void OnboardControlNode::observe_fcu_clock(const mavros_msgs::msg::TimesyncStatu
   // Invalidate all session-dependent evidence, including short reboots that MAVROS
   // never represented as disconnected. Late interval replies cannot advance a new chain.
   fcu_session_.invalidate_session();
-  ++fcu_parameter_revision_;
-  thrust_mode_verified_ = false;
-  fcu_guid_options_.reset();
-  fcu_hover_throttle_.reset();
-  fcu_parameter_pull_requested_ = false;
-  fcu_parameter_sync_started_ = fcu_session_.detected();
-  priority_parameter_rounds_ = 0;
-  last_priority_parameter_request_ = SteadyTime{};
-  last_thrust_mode_check_ = SteadyTime{};
+  thrust_parameters_.reset(fcu_session_.detected());
   message_intervals_.reset();
   global_origin_observed_ = false;
   height_agreement_since_ = SteadyTime{};
@@ -174,7 +166,7 @@ void OnboardControlNode::reboot_tick(const SteadyTime now)
   const Session::RecoveryEvidence evidence{
     last_state_time_, last_extended_state_time_, confirmed,
     {pose_valid_, last_pose_time_}, {velocity_valid_, last_velocity_time_},
-    message_intervals_.configured(), thrust_mode_verified_, setpoint_conflict_};
+    message_intervals_.configured(), thrust_parameters_.verified(), setpoint_conflict_};
   if (fcu_session_.stable(now, evidence, pose_timeout_seconds_)) {
     finish_reboot(true, "控制链路成功恢复：飞控未解锁、已落地，原点回读、定位/速度、推力参数和消息配置均已就绪");
   }

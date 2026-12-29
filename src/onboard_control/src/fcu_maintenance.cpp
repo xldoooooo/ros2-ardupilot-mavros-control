@@ -5,8 +5,26 @@
 
 #include <sstream>
 
+#include <mavros_msgs/mavlink_convert.hpp>
+
 namespace onboard_control
 {
+namespace
+{
+/** Preserve exact integer/double pairing, including partial MAVROS cache reads. */
+std::optional<ThrustParameters<>::Values> decode_parameters(
+  const std::vector<rclcpp::Parameter> & parameters)
+{
+  if (parameters.size() != 2U ||
+    parameters.front().get_type() != rclcpp::ParameterType::PARAMETER_INTEGER ||
+    parameters[1].get_type() != rclcpp::ParameterType::PARAMETER_DOUBLE)
+  {
+    return std::nullopt;
+  }
+  return ThrustParameters<>::Values{parameters.front().as_int(), parameters[1].as_double()};
+}
+}  // namespace
+
 /** A manual caller may attach to the existing automatic setup. */
 void OnboardControlNode::configure_message_rates(
   const CommandIdentity & command, FlightCommand::Response & response)
@@ -84,6 +102,144 @@ void OnboardControlNode::send_message_rate(MessageIntervals::Interval stream)
           feedback->message_rate = step.stream.hz;
           message_interval_client_->async_send_request(feedback);
           return;
+      }
+    });
+}
+
+/** Commit the controller's accepted value to the existing parameter snapshot. */
+bool OnboardControlNode::sync_hover_throttle(double value)
+{
+  if (!controller_.set_hover_throttle(value)) {return false;}
+  controller_parameters_.hover_throttle = value;
+  return true;
+}
+
+void OnboardControlNode::report_thrust_update(Thrust::Update update, const std::string & name)
+{
+  using Update = Thrust::Update;
+  switch (update) {
+    case Update::kNone:
+      return;
+    case Update::kBadType:
+      set_status_message("飞控推力参数事件类型错误: " + name, StatusLogLevel::kWarn);
+      return;
+    case Update::kWaiting:
+      set_status_message(
+        "等待 MAVROS 完成飞控参数同步，姿态/推力控制暂未启用", StatusLogLevel::kDebug);
+      return;
+    case Update::kTimeout:
+      set_status_message(
+        "MAVROS 参数同步超时，无法读取 GUID_OPTIONS 与 MOT_THST_HOVER", StatusLogLevel::kWarn);
+      return;
+    case Update::kVerified: {
+      std::ostringstream message;
+      message << "已确认 GUID_OPTIONS bit 3，并同步 MOT_THST_HOVER="
+              << controller_parameters_.hover_throttle;
+      set_status_message(message.str());
+      return;
+    }
+    case Update::kBitDisabled:
+      set_status_message(
+        "GUID_OPTIONS bit 3 未启用：请设置 GUID_OPTIONS=8", StatusLogLevel::kWarn);
+      return;
+    case Update::kInvalidHover:
+      set_status_message(
+        "飞控 MOT_THST_HOVER 非法，姿态/推力控制保持禁用", StatusLogLevel::kWarn);
+      return;
+  }
+}
+
+void OnboardControlNode::on_fcu_parameter(const mavros_msgs::msg::ParamEvent & message)
+{
+  std::lock_guard<std::recursive_mutex> execution_lock(execution_mutex_);
+  std::lock_guard<std::recursive_mutex> lock(mutex_);
+  if (!fcu_connected_) {return;}
+  Thrust::Value value;
+  if (message.value.type == static_cast<std::uint8_t>(rclcpp::ParameterType::PARAMETER_INTEGER)) {
+    value = message.value.integer_value;
+  } else if (message.value.type == static_cast<std::uint8_t>(rclcpp::ParameterType::PARAMETER_DOUBLE)) {
+    value = message.value.double_value;
+  }
+  const auto update = thrust_parameters_.event(
+    message.param_id, value,
+    [this](std::string_view name) {fcu_session_.observe_parameter(name);},
+    [this](double hover) {return sync_hover_throttle(hover);});
+  report_thrust_update(update, message.param_id);
+}
+
+// Only startup read requests use the existing MAVROS router; no second serial owner.
+// Four rounds within 10 s of connection bound link load; full pull/cache remain fallback.
+void OnboardControlNode::request_priority_parameters(const SteadyTime now)
+{
+  if (!parameter_request_publisher_ || !fcu_connected_ || armed_ || flight_.engaged() ||
+    std::chrono::duration<double>(now - last_state_time_).count() > state_timeout_seconds_)
+  {
+    return;
+  }
+  const auto round = thrust_parameters_.priority(
+    now, fcu_session_.active() && !fcu_session_.parameters_seen(),
+    [this] {return parameter_request_publisher_->get_subscription_count() != 0;});
+  if (!round) {return;}
+  for (const auto * name : round->names) {
+    if (!name) {continue;}
+    mavlink::common::msg::PARAM_REQUEST_READ request{};
+    request.target_system = static_cast<std::uint8_t>(parameter_target_system_);
+    request.target_component = static_cast<std::uint8_t>(parameter_target_component_);
+    request.param_index = -1;  // Name lookup, not an index in the full parameter table.
+    mavlink::set_string(request.param_id, name);
+    mavlink::mavlink_message_t frame{};
+    mavlink::MsgMap map(frame);
+    request.serialize(map);
+    // Independent source 255/190 and sequence; never share MAVROS 1/191's sequence.
+    // Unsigned reads use the normal full-table fallback if a signed link rejects them.
+    mavlink::mavlink_status_t encoding_status{};
+    encoding_status.current_tx_seq = priority_parameter_sequence_;
+    mavlink::mavlink_finalize_message_buffer(
+      &frame, 255, 190, &encoding_status, request.MIN_LENGTH, request.LENGTH, request.CRC_EXTRA);
+    priority_parameter_sequence_ = encoding_status.current_tx_seq;
+    mavros_msgs::msg::Mavlink message;
+    if (mavros_msgs::mavlink::convert(frame, message)) {
+      parameter_request_publisher_->publish(message);
+    }
+  }
+  RCLCPP_INFO(get_logger(), "已优先请求必要飞控参数，第 %u/4 轮（保留整表同步回退）",
+    round->number);
+}
+
+/** Keep the wire order: targeted requests, one table pull, then a periodic cache read. */
+void OnboardControlNode::maintain_parameters(SteadyTime now)
+{
+  request_priority_parameters(now);
+  if (!fcu_connected_) {return;}
+  if (thrust_parameters_.pull([this] {
+      if (!fcu_parameter_pull_client_->service_is_ready()) {return false;}
+      auto request = std::make_shared<mavros_msgs::srv::ParamPull::Request>();
+      request->force_pull = fcu_session_.recovering();
+      fcu_parameter_pull_client_->async_send_request(
+        request, [](rclcpp::Client<mavros_msgs::srv::ParamPull>::SharedFuture) {});
+      return true;
+    }))
+  {
+    RCLCPP_INFO(get_logger(), "已请求提前同步飞控参数，等待必要参数校验");
+  }
+  const auto revision = thrust_parameters_.start_check(
+    now, fcu_parameter_check_initial_delay_seconds_,
+    [this] {return fcu_parameter_client_->service_is_ready();});
+  if (!revision) {return;}
+  fcu_parameter_client_->get_parameters(
+    {Thrust::kOptions, Thrust::kHover},
+    [this, revision = *revision](std::shared_future<std::vector<rclcpp::Parameter>> future) {
+      std::lock_guard<std::recursive_mutex> execution_lock(execution_mutex_);
+      std::lock_guard<std::recursive_mutex> lock(mutex_);
+      try {
+        report_thrust_update(thrust_parameters_.complete_check(
+          revision, fcu_connected_, [&future] {return future.get();}, decode_parameters,
+          [this](double hover) {return sync_hover_throttle(hover);}));
+      } catch (const std::exception & error) {
+        if (!thrust_parameters_.verified()) {
+          set_status_message(
+            std::string("读取飞控推力参数失败: ") + error.what(), StatusLogLevel::kWarn);
+        }
       }
     });
 }

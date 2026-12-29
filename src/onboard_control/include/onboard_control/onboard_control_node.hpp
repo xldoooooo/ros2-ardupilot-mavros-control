@@ -73,6 +73,7 @@
 #include "onboard_control/flight_authority.hpp"
 #include "onboard_control/flight_mission.hpp"
 #include "onboard_control/message_intervals.hpp"
+#include "onboard_control/thrust_parameters.hpp"
 #include "onboard_control/reference_generator.hpp"
 #include "onboard_control/reference_state.hpp"
 #include "onboard_control/waypoint_segment.hpp"
@@ -101,6 +102,7 @@ private:
   using SteadyTime = SteadyClock::time_point;
   using Authority = FlightAuthority<SteadyClock>;
   using Session = FcuSession<geographic_msgs::msg::GeoPoint, SteadyClock>;
+  using Thrust = ThrustParameters<SteadyClock>;
   using Mission = WaypointTask<guided_interfaces::msg::Waypoint>;
   using FlightCommand = guided_interfaces::srv::FlightCommand;
   using ExecuteWaypoints = guided_interfaces::srv::ExecuteWaypoints;
@@ -215,8 +217,9 @@ private:
   // Maintenance services are serialized independently of flight tasks.
   void configure_message_rates(const CommandIdentity & command, FlightCommand::Response & response);
   void send_message_rate(MessageIntervals::Interval stream);
-  void check_thrust_mode_parameter();
-  void apply_thrust_mode_parameters(const std::vector<rclcpp::Parameter> & parameters);
+  void maintain_parameters(SteadyTime now);
+  bool sync_hover_throttle(double value);
+  void report_thrust_update(Thrust::Update update, const std::string & name = {});
   void request_priority_parameters(SteadyTime now);
   void on_fcu_parameter(const mavros_msgs::msg::ParamEvent & message);
   void origin_tick(SteadyTime now);
@@ -505,23 +508,13 @@ private:
 
   // MAVLink message-rate setup runs independently from flight-mode transitions.
   MessageIntervals message_intervals_;
-  bool thrust_mode_verified_{false};
-  bool thrust_mode_check_inflight_{false};
+  Thrust thrust_parameters_;
   bool priority_parameter_reads_{true};
   std::string parameter_request_topic_{"/uas1/mavlink_sink"};
   int parameter_target_system_{1};
   int parameter_target_component_{1};
-  unsigned int priority_parameter_rounds_{0};
   std::uint8_t priority_parameter_sequence_{0};
-  SteadyTime last_priority_parameter_request_{};
   rclcpp::Publisher<mavros_msgs::msg::Mavlink>::SharedPtr parameter_request_publisher_;
-  bool fcu_parameter_pull_requested_{false};  // 每次飞控连接只主动拉取一次，不强制清空缓存。
-  // 只收本连接的新参数事件；版本号防止较早发起的缓存读覆盖新事件。
-  std::optional<rclcpp::Parameter> fcu_guid_options_;
-  std::optional<rclcpp::Parameter> fcu_hover_throttle_;
-  std::uint64_t fcu_parameter_revision_{0};
-  SteadyTime last_thrust_mode_check_{};
-  SteadyTime fcu_parameter_sync_started_{};
 
   // GPS 原点只有在 MAVROS 回传 FCU 的 GPS_GLOBAL_ORIGIN 后才报告成功；
   // 已观察到的匹配值可让重复设置幂等成功，避免要求飞控重复广播同一状态。

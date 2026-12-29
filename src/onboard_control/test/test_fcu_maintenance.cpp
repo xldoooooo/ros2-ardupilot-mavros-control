@@ -3,7 +3,10 @@
  */
 #include <gtest/gtest.h>
 
+#include <stdexcept>
+
 #include "onboard_control/message_intervals.hpp"
+#include "onboard_control/thrust_parameters.hpp"
 
 namespace onboard_control
 {
@@ -16,6 +19,21 @@ constexpr auto yes = [] {return true;};
 constexpr auto no = [] {return false;};
 const auto start = MessageIntervals::Time{} + 10s;
 const CommandIdentity rates{"pilot", 7, "set_rates"};
+struct Clock
+{
+  using time_point = std::chrono::steady_clock::time_point;
+  inline static time_point time{};
+  inline static int samples{0};
+  static time_point now() {++samples; return time;}
+};
+using Parameters = ThrustParameters<Clock>;
+using Update = Parameters::Update;
+constexpr auto observe = [](std::string_view) {};
+constexpr auto set_hover = [](double value) {return value > 0.0 && value < 1.0;};
+constexpr auto decode = [](bool available) -> std::optional<Parameters::Values> {
+    if (!available) {return std::nullopt;}
+    return Parameters::Values{8, 0.25};
+  };
 }  // namespace
 
 TEST(MessageIntervals, ManualTicketJoinsOneRequiredChainAndOptionalFeedbackNeverBlocks)
@@ -68,5 +86,122 @@ TEST(MessageIntervals, OnlyRejectedAutomaticSetupNeedsRetryDelayAndResetDropsOld
   ASSERT_TRUE(rejected.ticket);
   EXPECT_EQ(rejected.stream.id, 31U);
   EXPECT_EQ(intervals.request(rates), Admission::kStart);
+}
+
+TEST(ThrustParameters, StartupRequestsOnlyMissingNamesAndCountsOnlyDispatchedPulls)
+{
+  Parameters params;
+  EXPECT_FALSE(params.priority(start, false, yes));
+  params.connected(start);
+  EXPECT_FALSE(params.priority(start, false, no));
+  auto round = params.priority(start, false, yes);
+  ASSERT_TRUE(round);
+  EXPECT_EQ(round->number, 1U);
+  EXPECT_STREQ(round->names[0], "GUID_OPTIONS");
+  EXPECT_STREQ(round->names[1], "MOT_THST_HOVER");
+  EXPECT_EQ(params.event("GUID_OPTIONS", std::int64_t{8}, observe, set_hover), Update::kNone);
+  EXPECT_FALSE(params.priority(start + 1s - 1ns, false, yes));
+  for (unsigned int i = 1; i <= 3; ++i) {
+    round = params.priority(start + i * 1s, false, yes);
+    ASSERT_TRUE(round);
+    EXPECT_EQ(round->number, i + 1);
+    EXPECT_EQ(round->names[0], nullptr);
+    EXPECT_STREQ(round->names[1], "MOT_THST_HOVER");
+  }
+  EXPECT_FALSE(params.priority(start + 4s, false, yes));
+  EXPECT_FALSE(params.pull(no));
+  EXPECT_THROW(params.pull([]() -> bool {throw std::runtime_error("send");}), std::runtime_error);
+  EXPECT_TRUE(params.pull(yes));
+  EXPECT_FALSE(params.pull(yes));
+  params.reset(start);
+  EXPECT_TRUE(params.pull(yes));
+  EXPECT_TRUE(params.priority(start + 10s, false, yes));
+  params.reset(start);
+  EXPECT_FALSE(params.priority(start + 10s + 1ns, false, yes));
+}
+
+TEST(ThrustParameters, EventTypeErrorsRevokeOneValueAndOnlyTypedEventsProvideRecoveryEvidence)
+{
+  Parameters params;
+  int seen = 0;
+  auto record = [&seen](std::string_view) {++seen;};
+  auto event = [&](std::string_view name, Parameters::Value value) {
+      return params.event(name, value, record, set_hover);
+    };
+  EXPECT_EQ(event("OTHER", 0.3), Update::kNone);
+  EXPECT_EQ(event("GUID_OPTIONS", std::int64_t{8}), Update::kNone);
+  EXPECT_EQ(event("MOT_THST_HOVER", 0.2), Update::kVerified);
+  EXPECT_TRUE(params.verified());
+  EXPECT_EQ(event("GUID_OPTIONS", 8.0), Update::kBadType);
+  EXPECT_FALSE(params.verified());
+  EXPECT_EQ(seen, 2);
+  EXPECT_EQ(event("MOT_THST_HOVER", 0.3), Update::kNone);
+  EXPECT_EQ(event("GUID_OPTIONS", std::int64_t{0}), Update::kBitDisabled);
+  EXPECT_EQ(event("MOT_THST_HOVER", -1.0), Update::kBitDisabled);
+  EXPECT_EQ(event("GUID_OPTIONS", std::int64_t{8}), Update::kInvalidHover);
+  EXPECT_FALSE(params.verified());
+  EXPECT_EQ(event("MOT_THST_HOVER", 0.2), Update::kVerified);
+  EXPECT_EQ(event("MOT_THST_HOVER", 0.3), Update::kNone);
+  EXPECT_TRUE(params.verified());
+}
+
+TEST(ThrustParameters, PendingReadsSurviveResetsButStaleValuesAreNeverDecoded)
+{
+  Parameters params;
+  params.connected(start);
+  Clock::samples = 0;
+  Clock::time = start + 2s + 10ms;
+  EXPECT_FALSE(params.start_check(start + 2s - 1ns, 2.0, yes));
+  EXPECT_FALSE(params.start_check(start + 2s, 2.0, no));
+  EXPECT_EQ(Clock::samples, 0);
+  auto revision = params.start_check(start + 2s, 2.0, yes);
+  ASSERT_TRUE(revision);
+  EXPECT_EQ(Clock::samples, 1);
+  int reads = 0, decodes = 0;
+  auto read = [&reads] {++reads; return true;};
+  auto parse = [&decodes](bool ok) {++decodes; return decode(ok);};
+  params.event("GUID_OPTIONS", std::int64_t{0}, observe, set_hover);
+  EXPECT_EQ(params.complete_check(*revision, true, read, parse, set_hover), Update::kNone);
+  EXPECT_EQ(reads, 1);
+  EXPECT_EQ(decodes, 0);
+  EXPECT_FALSE(params.start_check(Clock::time + 1s - 1ns, 2.0, yes));
+  Clock::time += 1s;
+  revision = params.start_check(Clock::time, 2.0, yes);
+  ASSERT_TRUE(revision);
+  params.reset(Clock::time);
+  EXPECT_FALSE(params.start_check(start + 1h, 2.0, yes));
+  EXPECT_EQ(params.complete_check(*revision, true, read, parse, set_hover), Update::kNone);
+  EXPECT_EQ(reads, 2);
+  EXPECT_EQ(decodes, 0);
+  Clock::time += 2s;
+  revision = params.start_check(Clock::time, 2.0, yes);
+  ASSERT_TRUE(revision);
+  EXPECT_EQ(params.complete_check(*revision, true, read, parse, set_hover), Update::kVerified);
+  EXPECT_EQ(decodes, 1);
+  EXPECT_TRUE(params.verified());
+  EXPECT_FALSE(params.start_check(Clock::time + 5s - 1ns, 2.0, yes));
+  Clock::time += 5s;
+  revision = params.start_check(Clock::time, 2.0, yes);
+  ASSERT_TRUE(revision);
+  Clock::samples = 0;
+  EXPECT_EQ(params.complete_check(*revision, true, no, decode, set_hover), Update::kNone);
+  EXPECT_EQ(Clock::samples, 0);
+  EXPECT_TRUE(params.verified());
+}
+
+TEST(ThrustParameters, IncompleteReadUsesCompletionClockAndSyncGraceIsExclusive)
+{
+  Parameters params;
+  params.connected(start);
+  Clock::time = start + 2s;
+  auto revision = params.start_check(Clock::time, 2.0, yes);
+  ASSERT_TRUE(revision);
+  Clock::time = start + 60s - 1ns;
+  EXPECT_EQ(params.complete_check(*revision, true, no, decode, set_hover), Update::kWaiting);
+  revision = params.start_check(Clock::time, 2.0, yes);
+  ASSERT_TRUE(revision);
+  Clock::time += 1ns;
+  EXPECT_EQ(params.complete_check(*revision, true, no, decode, set_hover), Update::kTimeout);
+  EXPECT_FALSE(params.verified());
 }
 }  // namespace onboard_control
