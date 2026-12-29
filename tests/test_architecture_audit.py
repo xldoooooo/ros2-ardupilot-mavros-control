@@ -1,5 +1,5 @@
 """架构量化口径的合成反例。既不加载业务模块，也不依赖仓库当前指标。"""
-from tests.architecture_audit import audit
+from tests.architecture_audit import NODE_HEADER, audit
 
 
 def test_direct_writers_ignore_init_and_container_mutation():
@@ -56,3 +56,43 @@ def extracted(window):
     assert info["private_writes"] == {"self.window._state": {"finish"}, "peer._flag": {"finish"}}
     assert info["window_members"] == {"_state": {"finish"}, "panel": {"finish"}}
     assert report["functions"][path]["private_writes"] == {"window._state": {"extracted"}}
+
+
+def test_cpp_node_methods_and_mutations_exclude_comments_strings_and_free_functions():
+    cpp = audit({
+        NODE_HEADER: "Vec reference_; int index_, stage_, idle_; // fake_",
+        "first.cpp": """
+#include "onboard_control/state.hpp"
+void OnboardControlNode::step()
+{
+    if (stage_ == 0) { reference_.position.head<2>() += delta; }
+    reference_.x() = 2;
+    ++this->index_;
+    stage_ = 1'000;
+}
+void OnboardControlNode::observe() const {
+    // idle_ = 5;
+    /* #include <wrong> */
+    log(R"tag(} idle_ = 3; " {)tag");
+    if (index_ >= 3 && stage_ != 2) { log("reference_.setZero();"); }
+    other.reference_ = sample;
+    OnboardControlNode::step();
+}
+void unrelated() { stage_++; }
+""",
+        "second.cpp": """
+void OnboardControlNode::stop() {
+    this->reference_.velocity.setZero();
+    index_++;
+}
+void OnboardControlNode::adjust() { reference_.position[axis] -= 1; }
+""",
+    })["cpp"]
+    assert cpp["definitions"] == {"first.cpp": ["step", "observe"], "second.cpp": ["stop", "adjust"]}
+    assert cpp["includes"]["first.cpp"] == {"onboard_control/state.hpp"}
+    assert cpp["multi_cpp_count"] == 2
+    assert cpp["uses"]["idle_"] == set()
+    assert cpp["writers"] == {
+        "reference_": {"step", "stop", "adjust"}, "index_": {"step", "stop"},
+        "stage_": {"step"}, "idle_": set(),
+    }

@@ -1,5 +1,6 @@
 """离线对照专项核心源码的状态写入与依赖。默认读工作树，--rev 指定提交，--json 展开明细。
 
+Python 不计容器原位变更。C++ 词法近似不推断别名、宏展开或参数回写。
 仅衡量源码中可见的关系，不执行产品代码，不推断运行时调用或并发安全。
 """
 from __future__ import annotations
@@ -10,15 +11,20 @@ from collections import Counter, defaultdict
 from importlib.util import resolve_name
 import json
 from pathlib import Path
+import re
 import subprocess
 
 
 ROOT = Path(__file__).resolve().parents[1]
 # 只读各目录直接跟踪的模块，不递归进入历史窗口、标定目录或构建产物。
-PY_DIRS = (
-    "ground_station_core", "ground_station_core/qt_ui", "ground_station_core/upstream",
-    "correction_service/correction_service", "video_service", "video_service/camera_app",
-)
+HEADER_DIR = "src/onboard_control/include/onboard_control"
+NODE_HEADER = f"{HEADER_DIR}/onboard_control_node.hpp"
+SOURCE_DIRS = {
+    "ground_station_core": ".py", "ground_station_core/qt_ui": ".py",
+    "ground_station_core/upstream": ".py", "correction_service/correction_service": ".py",
+    "video_service": ".py", "video_service/camera_app": ".py",
+    HEADER_DIR: ".hpp", "src/onboard_control/src": ".cpp",
+}
 # 摘要关注 V5 和共享业务。明细保留所有类，便于检查拆分后写入是否转移。
 FOCUS = {
     "GroundStationWindow": "_upstream_sequence",
@@ -40,9 +46,9 @@ def sources(rev):
     commit = git("rev-parse", "--verify", "--end-of-options", f"{rev or 'HEAD'}^{{commit}}").strip()
     command = ("ls-tree", "-r", "--name-only", "-z", commit) if rev else ("ls-files", "-z")
     files = {}
-    for name in git(*command, "--", *PY_DIRS).split("\0"):
+    for name in git(*command, "--", *SOURCE_DIRS).split("\0"):
         path = Path(name)
-        if path.parent.as_posix() not in PY_DIRS or path.suffix != ".py" or path.name.startswith("legacy_"):
+        if path.suffix != SOURCE_DIRS.get(path.parent.as_posix()) or path.name.startswith("legacy_"):
             continue
         if rev:
             files[name] = git("cat-file", "blob", f"{commit}:{name}")
@@ -116,10 +122,72 @@ def scope_audit(scope):
     }
 
 
+# 先排除注释及字面量，保留单独的 include 依赖。数字分隔符不是字符字面量。
+CPP_TOKEN = re.compile(
+    r'^\s*#\s*include\s*["<](?P<header>[^">\n]+)[">]|//[^\n]*|/\*.*?\*/|'
+    r'R"(?P<delim>\w*)\(.*?\)(?P=delim)"|"(?:\\.|[^"\\])*"|(?<!\d)\'(?:\\.|[^\'\\\n])*\'',
+    re.MULTILINE | re.DOTALL,
+)
+FIELD = r"\b[A-Za-z_]\w*_\b"
+METHOD = re.compile(r"\bOnboardControlNode::(~?\w+)\s*\([^;{}]*\{")
+BRACE = re.compile("[{}]")
+# 包括 Eigen 的 position.x()、head<2>() 等左值、下标及有限的原位写操作。
+TARGET = rf"(?<![.>])(?:this\s*->\s*)?({FIELD})"
+WRITE = re.compile(
+    TARGET + r"(?:\s*(?:\.\s*\w+(?:<[\w, ]+>)?(?:\(\))?|\[[^;\]\n]+\]))*\s*"
+    r"(?:\+\+|--|(?:[+\-*/%&|^]|<<|>>)?=(?!=)|\.\s*(?:setZero|setConstant|clear|reset)\s*\()"
+)
+PREFIX = re.compile(r"(?:\+\+|--)\s*" + TARGET)
+
+
+def method_bodies(source):
+    """用括号深度限定节点方法，避免把后续自由函数或调用点当成写入者。"""
+    start = 0
+    while match := METHOD.search(source, start):
+        depth = 1
+        for brace in BRACE.finditer(source, match.end()):
+            depth += 1 if brace[0] == "{" else -1
+            if not depth:
+                yield match[1], source[match.end():brace.start()]
+                start = brace.end()
+                break
+        else:
+            raise ValueError(f"无法定位 OnboardControlNode::{match[1]} 末尾")
+
+
+def cpp_audit(files):
+    """按头文件同名标识符统计 cpp 分布，写入按节点方法名去重。"""
+    if NODE_HEADER not in files:
+        raise ValueError(f"无法统计机载节点，缺少 {NODE_HEADER}")
+    clean, includes, definitions = {}, {}, {}
+    for path, source in files.items():
+        includes[path] = {m["header"] for m in CPP_TOKEN.finditer(source) if m["header"]}
+        clean[path] = CPP_TOKEN.sub(" ", source)
+    fields = set(re.findall(FIELD, clean[NODE_HEADER]))
+    uses = {name: set() for name in fields}
+    writers = {name: set() for name in fields}
+    for path, source in clean.items():
+        if not path.endswith(".cpp"):
+            continue
+        for field in fields.intersection(re.findall(FIELD, source)):
+            uses[field].add(path)
+        for method, body in method_bodies(source):
+            definitions.setdefault(path, []).append(method)
+            for field in fields.intersection(WRITE.findall(body) + PREFIX.findall(body)):
+                writers[field].add(method)
+    return {
+        "definitions": definitions, "uses": uses, "writers": writers, "includes": includes,
+        "multi_cpp_count": sum(len(paths) >= 2 for paths in uses.values()),
+    }
+
+
 def audit(files):
     """可复用的纯源码入口。按文件、类名保留写入方，避免同名类相互覆盖。"""
-    classes, functions, dependencies = {}, {}, {}
+    classes, functions, dependencies, cpp = {}, {}, {}, {}
     for path, source in files.items():
+        if not path.endswith(".py"):
+            cpp[path] = source
+            continue
         tree = ast.parse(source, filename=path)
         dependencies[path] = imports(path, tree)
         # 抽成普通函数后仍可见外部写入和反向依赖。
@@ -129,7 +197,10 @@ def audit(files):
         for cls in tree.body:
             if isinstance(cls, ast.ClassDef):
                 classes[f"{path}:{cls.name}"] = scope_audit(cls)
-    return {"classes": classes, "functions": functions, "imports": dependencies}
+    return {
+        "classes": classes, "functions": functions, "imports": dependencies,
+        "cpp": cpp_audit(cpp) if cpp else {},
+    }
 
 
 def summary(report):
@@ -145,6 +216,19 @@ def summary(report):
               f" 窗口成员={len(window)}（私有 {sum(k.startswith('_') for k in window)}）")
         if field:
             print(f"  {field} 写入方法={len(writers[field]) if field in writers else '未找到'}")
+    cpp = report["cpp"]
+    if not cpp:
+        print("未找到机载 C++ 源码")
+        return
+    definitions = cpp["definitions"]
+    print(f"OnboardControlNode（词法近似）成员定义={sum(map(len, definitions.values()))}"
+          f" 分布文件={len(definitions)} 头文件标识符={len(cpp['uses'])} 多 cpp={cpp['multi_cpp_count']}")
+    for field in ("reference_", "waypoint_index_", "calibration_stage_", "vehicle_"):
+        if field not in cpp["uses"]:
+            print(f"  {field} 未找到")
+            continue
+        names = cpp["writers"][field]
+        print(f"  {field} cpp={len(cpp['uses'][field])} 写入方法={len(names)} {', '.join(sorted(names))}")
 
 
 def main():
