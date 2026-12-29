@@ -93,6 +93,8 @@ bash tests/run.sh --group gui upstream
 
 [轨迹和 DOB 对照](flight/replay_tracking.py)单元层编译合成模型，集成层用私有 ROS 验证地图重定位和悬停接管。改动 `tests/support/tracking_profile.cpp` 单独选中这份回放。
 
+[融合判稳](flight/test_calibration_fusion.py)与[巡线闭环](flight/test_line_executor.py)保留在常规组。用 `-s` 查看输入年龄、姿态间隔、超期数和关键回执。定位、驱动、巡线和轨迹的复现组合见[隔离对照](../docs/legacy-replays.md#定位巡线和轨迹对照)，替身 SDK 和理想点质量均有验证边界。
+
 `impact.py` 统一维护 `RULES`、专项清单和显式回放输入 `REPLAY_INPUTS`。`run.py` 负责选择与执行，命中多条常规规则时取并集。
 
 - 航点面板选择 `waypoint-gui`；主窗口、操作面板及状态投影选择 `ground-gui`。
