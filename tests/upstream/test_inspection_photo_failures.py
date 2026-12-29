@@ -252,3 +252,31 @@ def test_matching_late_capture_keeps_failure_with_optional_sequence(metadata):
     projector.observe_video_capture(VideoCaptureEvent(1, "gui", 42, True, 2, 8, 2, "2", "", "完成"))
     projector.observe_ground_media((_media(),))
     assert [p["uavStatus"] for p in sent] == ["07", "0D"]
+
+
+def test_first_capture_binds_source_before_video_can_finish():
+    """任务尚无来源时不认领目录，抓拍补齐来源后须核实后点失败。"""
+    sent = []
+    projector = UpstreamStatusProjector(lambda: "UAV", lambda p: not sent.append(p), EventLog())
+    projector.begin_mission(8, "inspection", (23, 11), aircraft_id="A")
+    projector.observe_result(CommandResult(1, 8, "waypoints", True, "完成"))
+    projector.begin_landing(9)
+    projector.observe_result(CommandResult(2, 9, "land", True, "完成"))
+    projector.observe_ground_media((_media(1, "retry"), _media(2, "missing"), _media()))
+    assert [p["uavStatus"] for p in sent] == ["07"]
+    projector.observe_video_capture(VideoCaptureEvent(1, "gui", 42, True, 2, 8, 2, "2", "", "完成"))
+    assert [p["uavStatus"] for p in sent] == ["07", "0D"]
+
+
+def test_usable_alternative_before_capture_still_wins():
+    """到点前出现同一抓拍的可用备份，不把旧目录的候选直接升级为失败。"""
+    sent = []
+    projector = UpstreamStatusProjector(lambda: "UAV", lambda p: not sent.append(p), EventLog())
+    projector.begin_mission(8, "inspection", (23,), source_id="gui", aircraft_id="A")
+    projector.observe_ground_media((_media(1, "deleted"),))
+    projector.observe_ground_media((_media(1, variant="rebuilt"), _media()))
+    projector.observe_video_capture(VideoCaptureEvent(1, "gui", 41, True, 2, 8, 1, "1", "", "完成"))
+    projector.observe_result(CommandResult(1, 8, "waypoints", True, "完成"))
+    projector.begin_landing(9)
+    projector.observe_result(CommandResult(2, 9, "land", True, "完成"))
+    assert [p["uavStatus"] for p in sent] == ["09", "07", "08"]
