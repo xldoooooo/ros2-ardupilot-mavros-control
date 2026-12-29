@@ -1,0 +1,90 @@
+"""Observe lease arbitration and command admission on the isolated native executor."""
+import pytest
+
+from tests.support.avoidance_node import avoidance_node
+
+pytestmark = pytest.mark.integration
+
+
+def test_lease_arbitration_keeps_source_history_across_release(avoidance_node):
+    """Invalid fields do not spend a sequence. A valid request refused for ownership does."""
+    from guided_interfaces.srv import AcquireControl
+
+    h = avoidance_node
+    h.leased = False
+    other = h.request(AcquireControl)
+    other.source_id, other.sequence, other.lease_duration_ms = "alternate", 1, 299
+    denied = h.call(h.lease, other)
+    assert not denied.granted and denied.message == "租约时长超出允许范围"
+    other.lease_duration_ms = 5000
+    denied = h.call(h.lease, other)
+    assert not denied.granted and denied.message == "控制权正由另一客户端持有"
+    assert denied.owner == "avoidance-test" and 0 < denied.lease_remaining_ms <= 3000
+
+    release = h.request(AcquireControl)
+    release.release, release.lease_duration_ms = True, 300
+    result = h.call(h.lease, release)
+    assert result.granted and result.owner == "" and result.lease_remaining_ms == 0
+    for request in (release, other):
+        denied = h.call(h.lease, request)
+        assert not denied.granted and denied.message == "租约请求序号重复或乱序"
+    restarted = AcquireControl.Request(source_id=release.source_id, stamp=release.stamp, lease_duration_ms=1500)
+    for sequence in (1, 2):
+        restarted.sequence = sequence
+        denied = h.call(h.lease, restarted)
+        assert not denied.granted and denied.message == "租约请求序号重复或乱序"
+    other.sequence += 1
+    result = h.call(h.lease, other)
+    assert result.granted and result.owner == other.source_id and 0 < result.lease_remaining_ms <= 5000
+    release.sequence += 1
+    denied = h.call(h.lease, release)
+    assert not denied.granted and denied.message == "当前客户端不是控制权持有者"
+    h.until(lambda: h.status[-1].lease_active and h.status[-1].lease_owner == other.source_id)
+
+
+def test_sender_clock_and_command_sequence_are_shared_by_all_flight_inputs(avoidance_node):
+    """A wall-clock offset is legal. Only a valid envelope spends a flight sequence."""
+    from guided_interfaces.msg import CommandResult, MotionIntent
+    from guided_interfaces.srv import AcquireControl, ExecuteWaypoints, FlightCommand, SetGpsOrigin, SetNavigationMode
+
+    h = avoidance_node
+    h.leased = False
+    prefix = h.flight.srv_name.rsplit("/", 1)[0]
+    origin = h.node.create_client(SetGpsOrigin, prefix + "/set_gps_origin")
+    navigation = h.node.create_client(SetNavigationMode, prefix + "/set_navigation_mode")
+    h.until(lambda: origin.service_is_ready() and navigation.service_is_ready()
+            and h.motion.get_subscription_count())
+    lease = h.request(AcquireControl)
+    lease.lease_duration_ms = 5000
+    lease.stamp.sec += 4 * 86400
+    assert h.call(h.lease, lease).granted
+
+    def denied(client, request, reason):
+        result = h.call(client, request)
+        assert not result.accepted and result.message == reason
+
+    flight = h.request(FlightCommand)
+    flight.command, flight.sequence, flight.ttl_ms = 255, lease.sequence, 49
+    denied(h.flight, flight, "命令有效期超出允许范围")
+    flight.ttl_ms = 3000
+    denied(h.flight, flight, "命令已过期")
+    flight.stamp.sec = lease.stamp.sec + 10
+    denied(h.flight, flight, "命令发送时间快于当前地面站本地时间基准")
+    flight.stamp = lease.stamp
+    flight.source_id = "alternate"
+    denied(h.flight, flight, "地面站本地时间基准未建立，请重新申请控制权")
+    flight.source_id = lease.source_id
+    denied(h.flight, flight, "未知飞行命令")
+
+    for client, service in ((h.flight, FlightCommand), (h.waypoints, ExecuteWaypoints),
+                            (origin, SetGpsOrigin), (navigation, SetNavigationMode)):
+        duplicate = service.Request(stamp=lease.stamp, source_id=lease.source_id,
+                                    sequence=flight.sequence, ttl_ms=3000)
+        denied(client, duplicate, "命令序号重复或乱序")
+    motion = MotionIntent(source_id=lease.source_id, sequence=flight.sequence, ttl_ms=3000)
+    motion.header.stamp = lease.stamp
+    h.motion.publish(motion)
+    h.until(lambda: h.results)
+    result = h.results[-1]
+    assert (result.source_id, result.sequence, result.command) == (lease.source_id, flight.sequence, "motion")
+    assert result.final and result.status == CommandResult.STATUS_REJECTED and result.message == "命令序号重复或乱序"
