@@ -13,8 +13,6 @@ from .config import PROJECT_ROOT
 # 桌面入口 ID 同时用于 Wayland 窗口关联及当前用户的登录自启文件。
 DESKTOP_ID = "ros2-ardupilot-ground-station"
 V5_DESKTOP_ID = f"{DESKTOP_ID}-v5"
-# 仅在启动器进程树中传递界面版本，不写入主机或飞机配置。
-UI_ENV = "GROUND_STATION_UI"
 # 使用项目内矢量图标，桌面与 Qt 窗口保持一致。
 ICON_PATH = PROJECT_ROOT / "ground_station_core" / "qt_ui" / "assets" / "ground-station.svg"
 # JSON 属于主机本地偏好，已由 config/ground/*.json 的既有规则忽略。
@@ -61,11 +59,6 @@ def autostart_path() -> Path:
     """返回当前桌面用户的 XDG 登录自启入口。"""
     config_home = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
     return config_home / "autostart" / f"{DESKTOP_ID}.desktop"
-
-
-def using_legacy_ui() -> bool:
-    """从主窗启动的子面板跟随主窗，单独运行的工具保留当前版本。"""
-    return os.environ.get(UI_ENV) == "legacy"
 
 
 def _desktop_contents() -> str:

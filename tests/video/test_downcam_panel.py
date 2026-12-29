@@ -1,4 +1,4 @@
-"""两版下视页离线回归。只连接临时本机文件服务，ROS 状态由测试注入。"""
+"""下视页离线回归。只连接临时本机文件服务，ROS 状态由测试注入。"""
 
 import json
 import threading
@@ -11,7 +11,7 @@ from PySide6.QtWidgets import QApplication, QFileDialog
 
 from tests.support.panel_clients import _FakeOnboardVideoClient
 from tests.support.qt import _wait_for
-from video_service.camera_app import legacy_panel, panel
+from video_service.camera_app import panel
 from video_service.camera_app.downcam_panel import _RecorderClient, _StorageDialog
 from video_service.camera_app.ros_client import OnboardVideoClient
 from video_service.downcam_api import DowncamServer
@@ -19,11 +19,10 @@ from video_service.downcam_store import DowncamStore
 from video_service.file_manager_app import MediaClient
 
 
-@pytest.mark.parametrize("module", [panel, legacy_panel])
-def test_downcam_tabs_local_service_and_reconnect(tmp_path, monkeypatch, module):
+def test_downcam_tabs_local_service_and_reconnect(tmp_path, monkeypatch):
     """验证开关与真实录像状态分离、整架次和分段下载、记录保护、切机和云台保留。"""
     app = QApplication.instance() or QApplication([])
-    monkeypatch.setattr(module.GroundMediaStatus, "refresh", lambda self: None)
+    monkeypatch.setattr(panel.GroundMediaStatus, "refresh", lambda self: None)
     store = DowncamStore(tmp_path / "records", "uav003")
     folder = store.begin()
     (folder / "down_00000.mkv").write_bytes(b"segment")
@@ -34,8 +33,8 @@ def test_downcam_tabs_local_service_and_reconnect(tmp_path, monkeypatch, module)
                 api_url=f"http://127.0.0.1:{server.server_port}{server.prefix}", **store.check())
     ros = _FakeOnboardVideoClient()
     ros.downcam_status = lambda: dict(data, settings=store.settings)
-    window = module.CameraPanelWindow(auto_bootstrap=False, onboard_client=ros)
-    window.setStyleSheet(module.PANEL_STYLE_SHEET)
+    window = panel.CameraPanelWindow(auto_bootstrap=False, onboard_client=ros)
+    window.setStyleSheet(panel.PANEL_STYLE_SHEET)
     window.resize(900, 560)
     window.show()
     try:
@@ -221,13 +220,12 @@ for i in range(300):
         server.server_close()
 
 
-@pytest.mark.parametrize("module", [panel, legacy_panel])
-def test_inspection_discovery_does_not_consume_test_address(module, monkeypatch):
-    """两版按通告播放，手填地址独立。来源变更、切页不会继续旧会话。"""
+def test_inspection_discovery_does_not_consume_test_address(monkeypatch):
+    """按通告播放，手填地址独立。来源变更、切页不会继续旧会话。"""
     app = QApplication.instance() or QApplication([])
-    monkeypatch.setattr(module.GroundMediaStatus, "refresh", lambda self: None)
+    monkeypatch.setattr(panel.GroundMediaStatus, "refresh", lambda self: None)
     ros = _FakeOnboardVideoClient()
-    window = module.CameraPanelWindow(auto_bootstrap=False, onboard_client=ros)
+    window = panel.CameraPanelWindow(auto_bootstrap=False, onboard_client=ros)
     tabs = window.camera_tabs
     live = tabs.inspection
     calls = []
