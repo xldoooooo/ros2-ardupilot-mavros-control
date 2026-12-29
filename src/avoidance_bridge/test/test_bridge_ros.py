@@ -1,13 +1,15 @@
 """Exercise native planner streaming through the bridge in an isolated local ROS domain."""
+from contextlib import ExitStack
 import copy
 import os
-from pathlib import Path
 import signal
 import struct
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import time
 import unittest
+from unittest.mock import patch
 
 import rclpy
 from rclpy.qos import qos_profile_sensor_data
@@ -29,8 +31,15 @@ class BridgeContract(unittest.TestCase):
             raise RuntimeError('Run regression in a nonzero isolated ROS domain')
         if os.environ.get('ROS_AUTOMATIC_DISCOVERY_RANGE') != 'LOCALHOST':
             raise RuntimeError('Run regression with LOCALHOST discovery')
+        # unittest skips tearDownClass if discovery or the second launch fails.
+        resources = ExitStack()
+        cls.addClassCleanup(resources.close)
+        logs = resources.enter_context(TemporaryDirectory(prefix='bridge-contract-'))
+        resources.enter_context(patch.dict(os.environ, ROS_LOG_DIR=logs))
         rclpy.init()
+        resources.callback(rclpy.shutdown)
         cls.node = rclpy.create_node('bridge_contract_test')
+        resources.callback(cls.node.destroy_node)
         cls.results, cls.native_results, cls.odometry = [], [], []
         cls.node.create_subscription(AvoidanceResult, '/onboard_control/avoidance_result',
                                      cls.results.append, 10)
@@ -48,16 +57,15 @@ class BridgeContract(unittest.TestCase):
         cls.tag_corrected = False
         cls.status_enabled = True
         cls.status_revision = 7
-        cls.artifacts = Path(__file__).resolve().parents[3] / 'agent/codex/native-avoidance-refine'
-        cls.artifacts.mkdir(parents=True, exist_ok=True)
-        cls.processes, cls.logs = {}, {}
-        cls.start_process('native')
-        cls.start_process('bridge')
+        cls.processes = {}
+        for component in ('native', 'bridge'):
+            cls.start_process(component)
+            resources.callback(cls.stop_process, component)
         until = time.monotonic() + 15.
         while cls.req.get_subscription_count() == 0 and time.monotonic() < until:
             cls.spin(.05)
             if any(process.poll() is not None for process in cls.processes.values()):
-                raise RuntimeError('Planner launch exited; inspect regression log')
+                raise RuntimeError('Planner launch exited; inspect captured output')
         if cls.req.get_subscription_count() == 0:
             raise RuntimeError('Avoidance request subscriber was not discovered')
         cls.spin(.2)
@@ -82,10 +90,9 @@ class BridgeContract(unittest.TestCase):
             arguments = ['run', 'avoidance_bridge', 'avoidance_bridge_node', '--ros-args',
                          '-p', 'coordinate_mode:=' + ('extnav' if cls.extnav else 'identity'),
                          '-p', 'planning_frame:=' + cls.frame, '-p', 'odometry_topic:=/test/raw']
-        cls.logs[component] = (cls.artifacts / f'{component}-{cls.frame}.log').open('a', encoding='utf-8')
+        # Inherit pytest's captured descriptors so failing runs include child output.
         cls.processes[component] = subprocess.Popen(
-            [sys.executable, '/opt/ros/jazzy/bin/ros2', *arguments], stdout=cls.logs[component],
-            stderr=subprocess.STDOUT, start_new_session=True)
+            [sys.executable, '/opt/ros/jazzy/bin/ros2', *arguments], start_new_session=True)
 
     @classmethod
     def stop_process(cls, component):
@@ -98,15 +105,6 @@ class BridgeContract(unittest.TestCase):
             except subprocess.TimeoutExpired:
                 os.killpg(process.pid, signal.SIGKILL)
                 process.wait(timeout=5.)
-        cls.logs[component].close()
-
-    @classmethod
-    def tearDownClass(cls):
-        """Clean up both local processes and ROS subscriptions."""
-        for component in cls.processes:
-            cls.stop_process(component)
-        cls.node.destroy_node()
-        rclpy.shutdown()
 
     @classmethod
     def publish_inputs(cls):

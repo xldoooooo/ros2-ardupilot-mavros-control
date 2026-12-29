@@ -1,13 +1,15 @@
 """Verify shared native planner parameters through all three isolated ROS launch entrances."""
-import json
+from contextlib import ExitStack
 import os
 from pathlib import Path
 import runpy
 import signal
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import time
 import unittest
+from unittest.mock import patch
 
 import yaml
 import rclpy
@@ -34,10 +36,12 @@ class LaunchParameterTest(unittest.TestCase):
         """Check native defaults, YAML, scalar/directional CLI precedence and bad-file fallback."""
         project = Path(__file__).resolve().parents[3]
         planner = Path(os.environ.get('AVOIDANCE_WORKSPACE', project.parent / 'dyn_small_obs_avoidance-ros2'))
-        artifacts = project / 'agent/codex/native-avoidance-refine/launch-parameters'
-        artifacts.mkdir(parents=True, exist_ok=True)
         self.assertNotEqual(os.environ.get('ROS_DOMAIN_ID', '0'), '0')
         self.assertEqual(os.environ.get('ROS_AUTOMATIC_DISCOVERY_RANGE'), 'LOCALHOST')
+        resources = ExitStack()
+        self.addCleanup(resources.close)
+        artifacts = Path(resources.enter_context(TemporaryDirectory(prefix='bridge-parameters-')))
+        resources.enter_context(patch.dict(os.environ, ROS_LOG_DIR=str(artifacts / 'ros-log')))
         original = yaml.safe_load((planner / 'path_planning/config/planner.yaml').read_text())
         defaults = original['path_planning']['ros__parameters']
         # The bridge uses the host's selected airframe even in an isolated DDS domain.
@@ -104,29 +108,28 @@ class LaunchParameterTest(unittest.TestCase):
             ('bridge', project / 'src/avoidance_bridge/launch/avoidance.launch.py', '/avoidance/path_planning'),
         ]
         rclpy.init()
-        results = []
         try:
             for label, launch, node in launches:
                 for case, arguments, expected in cases:
-                    with self.subTest(launch=label, case=case):
+                    with self.subTest(launch=label, case=case), ExitStack() as case_resources:
                         if label == 'bridge' and case == 'shared_yaml':
                             expected = bridge_defaults
                         reader = rclpy.create_node('launch_parameter_reader')
+                        case_resources.callback(reader.destroy_node)
                         log = artifacts / f'{label}-{case}.log'
-                        env = dict(os.environ, ROS_LOG_DIR=str(artifacts / 'ros-log'))
                         with log.open('w', encoding='utf-8') as stream:
                             process = subprocess.Popen(
                                 [sys.executable, '/opt/ros/jazzy/bin/ros2', 'launch', str(launch), *arguments],
-                                stdout=stream, stderr=subprocess.STDOUT, env=env, start_new_session=True)
+                                stdout=stream, stderr=subprocess.STDOUT, start_new_session=True)
                             try:
                                 actual = self.read_parameters(reader, process, node, names, log)
-                                self.assertEqual(dict(zip(names, actual)), {name: expected[name] for name in names})
+                                self.assertEqual(dict(zip(names, actual)), {name: expected[name] for name in names},
+                                                 log.read_text(encoding='utf-8'))
                                 if label == 'bridge' and case == 'shared_yaml':
                                     bridge = self.read_parameters(reader, process, '/avoidance_bridge',
                                                                   ['coordinate_mode', 'odometry_topic'], log)
-                                    self.assertEqual(bridge, ['extnav', '/mavros/local_position/odom'])
-                                results.append(dict(launch=label, case=case, passed=True,
-                                                    parameters=dict(zip(names, actual))))
+                                    self.assertEqual(bridge, ['extnav', '/mavros/local_position/odom'],
+                                                     log.read_text(encoding='utf-8'))
                             finally:
                                 if process.poll() is None:
                                     os.killpg(process.pid, signal.SIGINT)
@@ -135,10 +138,8 @@ class LaunchParameterTest(unittest.TestCase):
                                     except subprocess.TimeoutExpired:
                                         os.killpg(process.pid, signal.SIGKILL)
                                         process.wait(timeout=5.)
-                                reader.destroy_node()
         finally:
             rclpy.shutdown()
-            (artifacts / 'results.json').write_text(json.dumps(results, indent=2) + '\n', encoding='utf-8')
 
 
 if __name__ == '__main__':

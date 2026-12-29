@@ -18,16 +18,17 @@ from std_msgs.msg import Header
 from std_srvs.srv import SetBool
 
 
-def test_selected_native_source():
+def test_selected_native_source(tmp_path, monkeypatch, request):
     """Check startup CPU truth, airborne refusal, switch identity and landed CPU recovery."""
     if os.environ.get('ROS_DOMAIN_ID', '0') == '0' or os.environ.get('ROS_AUTOMATIC_DISCOVERY_RANGE') != 'LOCALHOST':
         raise RuntimeError('requires isolated nonzero domain and LOCALHOST')
+    monkeypatch.setenv('ROS_LOG_DIR', str(tmp_path / 'ros-log'))
     rclpy.init()
+    request.addfinalizer(rclpy.shutdown)
     node = rclpy.create_node('backend_selection_contract')
-    processes, streams, results = [], [], []
+    request.addfinalizer(node.destroy_node)
+    processes, results = [], []
     root = Path(__file__).resolve().parents[3]
-    output = root / 'agent/codex/task10-integration/selection'
-    output.mkdir(parents=True, exist_ok=True)
     odom_pub = node.create_publisher(Odometry, '/selection/raw', qos_profile_sensor_data)
     cloud_pub = node.create_publisher(point_cloud2.PointCloud2, '/selection/cloud', qos_profile_sensor_data)
     control_pub = node.create_publisher(ControlStatus, '/onboard_control/status', qos_profile_sensor_data)
@@ -73,25 +74,20 @@ def test_selected_native_source():
         return next(r for r in reversed(results) if r.request_id == request_id and r.segments)
 
     try:
+        # Keep each peer's stdout and stderr in pytest's failure report.
         for namespace in ('avoidance', 'fpga_avoidance'):
-            stream = (output / (namespace+'.log')).open('w')
-            streams.append(stream)
             processes.append(subprocess.Popen([sys.executable, '/opt/ros/jazzy/bin/ros2', 'run',
                 'path_planning', 'path_planning_node', '--ros-args', '-r', '__ns:=/'+namespace,
                 '-r', 'cloud:=/selection/cloud', '-r', 'odom:=/avoidance/odom',
-                '-p', 'planning_frame:=map'], stdout=stream, stderr=subprocess.STDOUT, start_new_session=True))
-        stream = (output / 'bridge.log').open('w')
-        streams.append(stream)
+                '-p', 'planning_frame:=map'], start_new_session=True))
         processes.append(subprocess.Popen([sys.executable, '/opt/ros/jazzy/bin/ros2', 'run',
             'avoidance_bridge', 'avoidance_bridge_node', '--ros-args', '-p', 'coordinate_mode:=identity',
             '-p', 'planning_frame:=map', '-p', 'odometry_topic:=/selection/raw',
-            '-p', 'native_namespace:=/fpga_avoidance'], stdout=stream, stderr=subprocess.STDOUT, start_new_session=True))
-        stream = (output / 'manager.log').open('w')
-        streams.append(stream)
+            '-p', 'native_namespace:=/fpga_avoidance'], start_new_session=True))
         processes.append(subprocess.Popen([sys.executable,
             str(root / 'src/avoidance_bridge/scripts/avoidance_backend_manager.py')],
-            env=dict(os.environ, FPGA_AVOIDANCE_CONFIG='/nonexistent/task10-broken.yaml'),
-            stdout=stream, stderr=subprocess.STDOUT, start_new_session=True))
+            env=dict(os.environ, FPGA_AVOIDANCE_CONFIG=str(tmp_path / 'missing.yaml')),
+            start_new_session=True))
         client = AsyncParameterClient(node, '/avoidance_bridge')
         wait(client.services_are_ready, 'bridge parameter services')
         assert rpc(client.get_parameters(['native_namespace'])).values[0].string_value == '/avoidance'
@@ -136,7 +132,3 @@ def test_selected_native_source():
                 except subprocess.TimeoutExpired:
                     os.killpg(process.pid, signal.SIGKILL)
                     process.wait(timeout=3.)
-        for stream in streams:
-            stream.close()
-        node.destroy_node()
-        rclpy.shutdown()
