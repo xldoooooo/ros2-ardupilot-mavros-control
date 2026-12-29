@@ -276,18 +276,19 @@ class MediaStore:
                         if record is None or (record['aircraft_id'], record['session_id']) != (
                                 safe_component(aircraft_id), safe_component(session_id)):
                             raise ValueError('Processed recording ownership does not match its record')
-                        if record.get('path') and Path(record['path']).exists():
-                            destination = Path(record['path'])
-                            if source != destination:
-                                raise FileExistsError(f'Record already published: {destination}')
-                        else:
-                            destination = self._media_path('public', record, suffix, source=source)
+                        registered = record.get('path') and Path(record['path']).exists()
+                        destination = (Path(record['path']) if registered else
+                                       self._media_path('public', record, suffix, source=source))
+                        # Compare resolved locations but retain the original catalog path.
+                        same_target = source == destination.resolve()
+                        if registered and not same_target:
+                            raise FileExistsError(f'Record already published: {destination}')
                         destination.parent.mkdir(parents=True, exist_ok=True)
                         info = dict(record['metadata'], **(metadata or {}))
                         self.update(record_id, path=str(destination), processed_size=os.fstat(clip.fileno()).st_size,
                                     state=info.get('state', 'ready'), variant=info.get('variant', record['variant']),
                                     metadata=info, error=info.get('error', ''))
-                        if source != destination:
+                        if not same_target:
                             if not _owns_file(clip, staged):
                                 raise OSError('Recording changed before publication')
                             _move_exclusive(staged, destination)
