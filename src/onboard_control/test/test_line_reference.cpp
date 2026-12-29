@@ -5,6 +5,7 @@
 #include <limits>
 
 #include "onboard_control/line_reference.hpp"
+#include "onboard_control/line_run.hpp"
 #include "onboard_control/reference_generator.hpp"
 
 namespace onboard_control::line
@@ -12,6 +13,47 @@ namespace onboard_control::line
 namespace
 {
 constexpr std::int64_t kTick = 10'000'000;  // Match the production 100 Hz control timer.
+
+TEST(LineRun, ReleaseStartsANewFrameIntervalWithoutChangingTheTask)
+{
+  using namespace std::chrono_literals;
+  const Run::Time start{};
+  Run run;
+  EXPECT_FALSE(run.active());
+  run.activate(start, {1., -2.});
+  EXPECT_TRUE(run.active());
+  EXPECT_EQ(run.task(), 1u);
+  EXPECT_EQ(run.start(), Vec2(1., -2.));
+  EXPECT_FALSE(run.stalled(start + 1s));
+  EXPECT_TRUE(run.stalled(start + 1s + 1ns));
+  run.fused(start + 2s, true);
+  EXPECT_EQ(run.awaiting_release(), start + 2s);
+  run.camera_released(start + 5s);
+  EXPECT_FALSE(run.awaiting_release());
+  EXPECT_FALSE(run.stalled(start + 6s));
+  run.received_frame(start + 6s);
+  EXPECT_FALSE(run.stalled(start + 7s));
+  EXPECT_TRUE(run.stalled(start + 7s + 1ns));
+  EXPECT_EQ(run.task(), 1u);
+}
+
+TEST(LineRun, CancelDuringHandoffAndFinishOnLastTag)
+{
+  using namespace std::chrono_literals;
+  const Run::Time start{};
+  Run run;
+  run.activate(start, {1., 0.});
+  run.fused(start + 1s, true);
+  run.finish();
+  EXPECT_FALSE(run.active());
+  EXPECT_FALSE(run.awaiting_release());
+  run.activate(start + 7s, {-1., 2.});
+  EXPECT_EQ(run.task(), 2u);
+  EXPECT_EQ(run.start(), Vec2(-1., 2.));
+  EXPECT_FALSE(run.stalled(start + 8s));
+  run.fused(start + 9s, false);
+  EXPECT_FALSE(run.awaiting_release());
+}
 
 class LineTest : public ::testing::Test
 {
