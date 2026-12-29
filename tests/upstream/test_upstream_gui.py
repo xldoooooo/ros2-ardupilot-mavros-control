@@ -27,10 +27,10 @@ from tests.support.qt import (
 )
 
 
-def test_land_button_and_upstream_land_bypass_pending_and_workflow_locks() -> None:
+def test_land_button_and_upstream_land_bypass_pending_and_workflow_locks(make_window) -> None:
     """LAND 请求未终结或 UI 工作流正忙时仍可安全重发。"""
     landing = replace(_operational_snapshot(armed=True), active_mode=FlightMode.LAND)
-    window, ros = _window(landing)
+    window, ros = make_window(landing)
     try:
         window._environment_active = True
         window._connection_mode = "simulation"
@@ -52,7 +52,7 @@ def test_land_button_and_upstream_land_bypass_pending_and_workflow_locks() -> No
 
 @pytest.mark.parametrize("navigation_frame,landing_x", [("odom", 0.0), ("map", 2.0)])
 def test_inspection_standby_locks_takeoff_until_sequence_really_completes(
-    navigation_frame, landing_x, tmp_path, monkeypatch,
+    navigation_frame, landing_x, tmp_path, monkeypatch, make_window,
 ) -> None:
     """03 保留落地延时，机库外的 map 末点也能接续下一轮巡检。"""
     if navigation_frame == "map":
@@ -60,7 +60,7 @@ def test_inspection_standby_locks_takeoff_until_sequence_really_completes(
         from ground_station_core.upstream import route_adapter
         (tmp_path / "default.yaml").write_text("name: 无校准航线\n", encoding="utf-8")
         monkeypatch.setattr(route_adapter, "PROFILE_DIRECTORY", tmp_path)
-    window, ros = _window(replace(
+    window, ros = make_window(replace(
         _operational_snapshot(armed=False), navigation_frame=navigation_frame,
     ))
     execute = parse_command({"clientNo": "UAV01001", "type": 1, "commandNo": "03"}, "UAV01001")
@@ -262,9 +262,9 @@ def test_upstream_commands_route_only_to_active_environment_and_sync_gui(strateg
         _close_window(window)
 
 
-def test_upstream_command_06_reuses_normal_land_path() -> None:
+def test_upstream_command_06_reuses_normal_land_path(make_window) -> None:
     """新增 06 接口复用原降落门控与可靠 ticket，不建立第二套控制实现。"""
-    window, ros = _window(_operational_snapshot(armed=True))
+    window, ros = make_window(_operational_snapshot(armed=True))
     upstream = window._upstream
     try:
         window._initialize_simulation()
@@ -280,9 +280,9 @@ def test_upstream_command_06_reuses_normal_land_path() -> None:
 
 
 @pytest.mark.parametrize("number", ["05", "07"])
-def test_simulation_emergency_land_releases_standby_outside_hangar(number) -> None:
+def test_simulation_emergency_land_releases_standby_outside_hangar(number, make_window) -> None:
     """仿真05/07在任意末点落地均可接续下一轮，实机规则不变。"""
-    window, ros = _window(replace(_operational_snapshot(armed=True), x=2.0))
+    window, ros = make_window(replace(_operational_snapshot(armed=True), x=2.0))
     upstream = window._upstream
     try:
         window._initialize_simulation()
@@ -302,9 +302,9 @@ def test_simulation_emergency_land_releases_standby_outside_hangar(number) -> No
         _close_window(window)
 
 
-def test_low_power_and_abnormal_states_drive_return_and_recovery_sequences() -> None:
+def test_low_power_and_abnormal_states_drive_return_and_recovery_sequences(make_window) -> None:
     """仿真忽略低电量自动返航，其他异常恢复保持原流程。"""
-    low_window, low_ros = _window(_operational_snapshot(armed=True))
+    low_window, low_ros = make_window(_operational_snapshot(armed=True))
     low_upstream = low_window._upstream
     try:
         low_upstream.connected = True
@@ -323,7 +323,7 @@ def test_low_power_and_abnormal_states_drive_return_and_recovery_sequences() -> 
         vehicle_abnormal=True,
         vehicle_abnormal_reason="航点连续入点失败 10 次",
     )
-    window, ros = _window(abnormal_snapshot)
+    window, ros = make_window(abnormal_snapshot)
     upstream = window._upstream
     try:
         upstream.connected = True
@@ -359,9 +359,9 @@ def test_low_power_and_abnormal_states_drive_return_and_recovery_sequences() -> 
         _close_window(window)
 
 
-def test_disconnected_upstream_disables_low_power_and_abnormal_auto_return() -> None:
+def test_disconnected_upstream_disables_low_power_and_abnormal_auto_return(make_window) -> None:
     """WebSocket 断线时仿真和实机都不得由两类状态下发飞行命令。"""
-    low_window, low_ros = _window(_operational_snapshot(armed=True))
+    low_window, low_ros = make_window(_operational_snapshot(armed=True))
     low_upstream = low_window._upstream
     try:
         low_window._initialize_simulation()
@@ -379,7 +379,7 @@ def test_disconnected_upstream_disables_low_power_and_abnormal_auto_return() -> 
         vehicle_abnormal=True,
         vehicle_abnormal_reason="航点连续入点失败 10 次",
     )
-    abnormal_window, abnormal_ros = _window(abnormal_snapshot)
+    abnormal_window, abnormal_ros = make_window(abnormal_snapshot)
     try:
         abnormal_window._environment_active = True
         abnormal_window._connection_mode = "hardware"
@@ -392,14 +392,14 @@ def test_disconnected_upstream_disables_low_power_and_abnormal_auto_return() -> 
         _close_window(abnormal_window)
 
 
-def test_connected_hardware_only_reports_low_power_and_abnormal_states() -> None:
+def test_connected_hardware_only_reports_low_power_and_abnormal_states(make_window) -> None:
     """WebSocket 在线实机两类触发只告警一次，TODO 分支不操作飞机。"""
     snapshot = replace(
         _operational_snapshot(armed=True),
         vehicle_abnormal=True,
         vehicle_abnormal_reason="航点连续入点失败 10 次",
     )
-    window, ros = _window(snapshot)
+    window, ros = make_window(snapshot)
     upstream = window._upstream
     try:
         upstream.connected = True

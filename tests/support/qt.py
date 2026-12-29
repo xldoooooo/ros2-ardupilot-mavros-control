@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import os
 import time
+from functools import partial
+from pathlib import Path
 
 # 必须在首次导入 Qt 前选择无显示服务平台，保证测试可在 CI/headless 运行。
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -322,15 +324,27 @@ def _operational_snapshot(*, armed: bool) -> VehicleSnapshot:
     )
 
 
+def _window_factory(tmp_path: Path, *, legacy: bool):
+    """按用例显式选择主窗，避免环境变量、全局替换和已有启动偏好影响结果。"""
+    from ground_station_core.qt_ui.legacy.main_window import GroundStationWindow as LegacyWindow
+
+    constructor = LegacyWindow if legacy else GroundStationWindow
+    return partial(constructor, startup_preferences_path=tmp_path / "startup.json")
+
+
 def _window(
     snapshot: VehicleSnapshot,
     environment: _FakeEnvironment | None = None,
+    *,
+    factory=None,
 ) -> tuple[GroundStationWindow, _FakeRosController]:
     """创建已显示但不启动真实 ROS 的测试窗口。"""
     application = _application()
     events = EventLog()
     ros = _FakeRosController(events, snapshot)
-    window = GroundStationWindow(
+    if factory is None:
+        factory = GroundStationWindow
+    window = factory(
         event_log=events,
         ros_controller=ros,
         environment=environment or _FakeEnvironment(),

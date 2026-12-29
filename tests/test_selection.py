@@ -188,6 +188,18 @@ def test_gui_changes_cover_callers_without_native_or_media_pipeline_regression()
     assert "tests/waypoints" not in run.commands(selected, [])[0]
 
 
+def test_legacy_window_selects_shared_actions():
+    """旧窗也必须实际执行巡检中断、重发和倒计时抢占。"""
+    groups, unknown = run.select_groups(["ground_station_core/qt_ui/legacy/main_window.py"])
+    assert not unknown
+    targets = run.commands(groups, [])[0][4:]
+    assert {
+        "tests/upstream/test_inspection_feedback.py",
+        "tests/upstream/test_upstream_gui.py",
+        "tests/upstream/test_upstream_countdown.py",
+    } <= set(targets)
+
+
 def test_changed_test_file_stays_targeted_but_shared_fixture_selects_consumers() -> None:
     """修改用例只执行自身，组内共享夹具和已删除用例仍验证所属闭环。"""
     target = "tests/waypoints/test_waypoints_gui.py"

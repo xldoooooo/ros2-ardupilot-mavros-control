@@ -23,9 +23,9 @@ from tests.support.qt import _close_window, _operational_snapshot, _window
 pytestmark = pytest.mark.integration
 
 
-def _hardware_window(*, armed: bool):
+def _hardware_window(make_window=_window, *, armed: bool):
     """仅切换替身窗口的门控模式，绝不创建真实 ROS 或硬件连接。"""
-    window, ros = _window(_operational_snapshot(armed=armed))
+    window, ros = make_window(_operational_snapshot(armed=armed))
     window._environment_active = True
     window._connection_mode = "hardware"
     window._refresh()
@@ -222,9 +222,9 @@ def test_cancelled_inspection_countdown_never_sends_or_retries(cancel_kind) -> N
 
 
 @pytest.mark.parametrize("number", ["05", "07"])
-def test_emergency_land_preempts_countdown_without_resuming_old_land(number) -> None:
+def test_emergency_land_preempts_countdown_without_resuming_old_land(number, make_window) -> None:
     """05/07 可打断普通降落倒计时，旧调用不得覆盖新紧急降落。"""
-    window, ros = _hardware_window(armed=True)
+    window, ros = _hardware_window(make_window, armed=True)
     try:
         QTimer.singleShot(150, lambda: window._handle_upstream_command(_command(number)))
         window._handle_upstream_command(_command("06"))
@@ -238,9 +238,9 @@ def test_emergency_land_preempts_countdown_without_resuming_old_land(number) -> 
         _close_window(window)
 
 
-def test_land_countdown_does_not_advance_an_old_inspection_result() -> None:
+def test_land_countdown_does_not_advance_an_old_inspection_result(make_window) -> None:
     """降落倒计时内收到旧起飞成功时，不得嵌套提交巡检航点。"""
-    window, ros = _hardware_window(armed=False)
+    window, ros = _hardware_window(make_window, armed=False)
 
     def finish_takeoff() -> None:
         """模拟已发出的旧起飞在降落倒计时期间返回可靠终态。"""

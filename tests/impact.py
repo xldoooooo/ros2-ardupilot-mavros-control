@@ -28,6 +28,7 @@ GROUND_GUI = (
     "tests/flight/test_navigation_ground.py",
     "tests/flight/test_takeoff_voltage.py",
     "tests/flight/test_waypoint_preflight.py",
+    "tests/upstream/test_inspection_feedback.py",
     "tests/upstream/test_upstream_gui.py",
     "tests/upstream/test_upstream_countdown.py",
     "tests/video/test_video_gui.py",

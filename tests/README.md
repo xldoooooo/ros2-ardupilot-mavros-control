@@ -66,6 +66,14 @@ bash tests/run.sh --all
 `support/` 保存共享 Qt 替身、DDS 节点 fixture 与 extnav 进程助手，不包含测试。大型 Qt 用例按上述闭环拆开，
 不能再通过导入某个 `test_*.py` 来复用替身，否则可能重复收集或产生跨组依赖。
 
+旧窗和 V5 的共用巡检动作通过 `make_window` 参数化。单跑旧窗可用下列命令。
+窗口构造器和临时启动偏好由 [Qt 替身](support/qt.py)显式传入，`GROUND_STATION_UI` 只影响产品启动入口。
+
+```bash
+bash tests/run.sh --tests tests/upstream/test_inspection_feedback.py \
+  tests/upstream/test_upstream_gui.py tests/upstream/test_upstream_countdown.py -- -k legacy
+```
+
 ## 改动影响规则
 
 `impact.py` 的 `RULES` 和专项清单是唯一影响映射；`run.py` 负责选择与执行，命中多条规则时取并集：
