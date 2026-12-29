@@ -1,0 +1,65 @@
+"""Check upload decisions against late receipts and stale SQLite session state."""
+
+from contextlib import closing
+import json
+from unittest.mock import Mock
+
+import pytest
+
+from video_service.media_transfer import UploadQueue
+
+
+def queue(tmp_path, aircraft='simulation'):
+    """Use the same WAL database without any network access."""
+    return UploadQueue(tmp_path / 'cache', aircraft, 'unused', '/unused', retain_seconds=0)
+
+
+def waiting_for_ack(current, tmp_path):
+    """Upload to a process substitute, then prepare a matching receipt for the next poll."""
+    path = tmp_path / 'original.mp4'
+    path.write_bytes(b'original recording')
+    current.enqueue(path, 'video', 'round')
+    current._ssh = Mock()
+    current._rsync = Mock()
+    current.tick()
+    row, = current.records()
+    assert row['state'] == 'awaiting_ack'
+    receipt = {key: row[key] for key in ('id', 'sha256', 'size')}
+
+    def receive(*args):
+        (current.root / 'acks' / (row['id'] + '.json')).write_text(json.dumps(receipt))
+
+    current._rsync = Mock(side_effect=receive)
+    return path
+
+
+@pytest.mark.parametrize('change', ['failed', 'ready', 'foreign'])
+def test_late_ack_observes_decision_and_owner_at_write_time(tmp_path, change):
+    """The active writer must recheck a commit made just before it locks the database."""
+    with closing(queue(tmp_path)) as current:
+        path = waiting_for_ack(current, tmp_path)
+        actor = 'uav001' if change == 'foreign' else 'simulation'
+        with closing(queue(tmp_path, actor)) as other:
+            snapshots = []
+
+            def before_write(sql):
+                if sql.startswith('BEGIN') and not snapshots:
+                    if change == 'foreign':
+                        other.unavailable_video('round')
+                    else:
+                        other.set_delivery('round', change, 'expired')
+                    snapshots.append(other.records())
+
+            current.db.set_trace_callback(before_write)
+            current._read_acks()
+            current.db.set_trace_callback(None)
+            assert len(snapshots) == 1
+            row = current.records()[0]
+            if change == 'foreign':
+                assert current.records() == snapshots[0]
+            elif change == 'failed':
+                assert row['state'] == 'needs_attention' and row['error'] == 'expired'
+            else:
+                assert row['state'] == 'retained'
+            current._cleanup()
+            assert path.exists() == (change != 'ready')
