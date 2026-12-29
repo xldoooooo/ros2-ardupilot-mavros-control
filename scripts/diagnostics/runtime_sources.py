@@ -31,14 +31,19 @@ REQUIRED_INTERFACES = {
 }
 
 
-def module_path(name, search):
+def module_origin(name, search):
     """Walk packages without executing __init__.py, extension loaders or user site hooks."""
     for part in name.split("."):
         spec = PathFinder.find_spec(part, search)
         if not spec:
             return None
         search = spec.submodule_search_locations or []
-    return Path(spec.origin).resolve() if spec.origin else None
+    return Path(spec.origin).absolute() if spec.origin else None
+
+
+def module_path(name, search):
+    origin = module_origin(name, search)
+    return origin.resolve() if origin else None
 
 
 def package_version(manifest, name):
@@ -95,7 +100,11 @@ def check_programs(name, prefix, source, install, errors):
 
 def check_interfaces(name, source, prefix, search, errors):
     """Generated package initializers also import the other declarations in each group."""
-    for kind, required in REQUIRED_INTERFACES.get(name, {}).items():
+    if name not in REQUIRED_INTERFACES:
+        return
+    modules = [name]
+    for kind, required in REQUIRED_INTERFACES[name].items():
+        modules.append(f"{name}.{kind}")
         declared = {path.stem for path in (source / kind).glob(f"*.{kind}")}
         for missing in sorted(required - declared):
             errors.append(f"{name}: missing source {kind}/{missing}.{kind}")
@@ -103,11 +112,16 @@ def check_interfaces(name, source, prefix, search, errors):
             # Match rosidl's CamelCase to lower_case_underscore conversion.
             stem = re.sub(r"(.)([A-Z][a-z]+)", r"\1_\2", interface)
             stem = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", stem).lower()
-            module = f"{name}.{kind}._{stem}"
-            path = module_path(module, search)
-            print(f"interface={module} module={path}")
-            if not path or not path.is_relative_to(prefix):
-                errors.append(f"{module}: generated Python module outside {prefix} or missing")
+            modules.append(f"{name}.{kind}._{stem}")
+    build = ROOT / "build" / name
+    for module in modules:
+        origin = module_origin(module, search)
+        target = origin.resolve() if origin else None
+        print(f"interface={module} module={origin} target={target}")
+        # Bootstrap requires the advertised import under install even for a symlink build.
+        if (not origin or not origin.is_relative_to(prefix)
+                or not (target.is_relative_to(prefix) or target.is_relative_to(build))):
+            errors.append(f"{module}: generated Python module outside {prefix} or missing")
 
 
 def check_package(name, prefix, local, search, errors):
@@ -123,8 +137,12 @@ def check_package(name, prefix, local, search, errors):
         if not setup.is_file() or not os.access(setup, os.R_OK):
             errors.append(f"{name}: unreadable {override}")
         expected = setup.parent
-    if expected and prefix not in (expected.resolve(), (expected / name).resolve()):
-        errors.append(f"{name}: unexpected prefix {prefix}, expected under {expected}")
+    if expected:
+        # Do not let a package directory symlink define its own trusted destination.
+        install = expected.parent.resolve() / expected.name
+        allowed = (install, install / name)
+        if prefix.resolve() not in allowed or (local and prefix not in allowed):
+            errors.append(f"{name}: unexpected prefix {prefix}, expected under {expected}")
     if source:
         wanted = package_version(source / "package.xml", name)
         print(f"source={source} source_version={wanted or 'unknown'}")
@@ -172,6 +190,8 @@ def main():
     paths = os.environ["PYTHONPATH"].split(os.pathsep) if os.getenv("PYTHONPATH") else []
     search = paths + sys.path + [
         str(ROOT / ".venv/lib" / version / "site-packages"), "/usr/lib/python3/dist-packages"]
+    if args.role == "ground":
+        search.insert(0, str(ROOT))  # The V5 entry script is in the checkout root.
     errors = []
     if args.role in {"onboard", "bridge", "full"} and os.getenv("ONBOARD_WORKSPACE"):
         if Path(os.environ["ONBOARD_WORKSPACE"]).resolve() != ROOT:
@@ -185,7 +205,7 @@ def main():
         if not path:
             errors.append(f"{name}: missing ament prefix")
             continue
-        prefixes[name] = Path(path).resolve()
+        prefixes[name] = Path(path).absolute()
         check_package(name, prefixes[name], name in args.local, search, errors)
     if args.role == "ground":
         requested = os.getenv("GROUND_STATION_PYTHON")
