@@ -32,13 +32,13 @@ def test_k1_rejected_claim_leaves_manual_job_running(
         node._extnav.received_monotonic = time.monotonic()
         manual = node._on_start(StartCorrection.Request(
             source_id="manual", sequence=1, operation=StartCorrection.Request.OPERATION_FIRST,
-            expected_tag_id=0, window_size=node._window_size,
+            expected_tag_id=0, window_size=node._window.snapshot().size,
             expected_service_instance_id=node._service_instance_id,
         ), StartCorrection.Response())
         assert manual.accepted, manual.message
         node._job.state = h.calibration.STATE_SAMPLING
         rejection = node._on_set_calibration_owner(acquire, response)
-        assert not rejection.accepted and not node._automatic_owner
+        assert not rejection.accepted and not node._session.snapshot().source_id
         return rejection
 
     h.claim_calibration = claim
