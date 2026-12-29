@@ -1960,6 +1960,8 @@ static void lidar_device_callback(const lidar_device_info_t* device, bool attach
 
         deviceConnected = false;
         deviceDisconnected = true;
+        // Forget only this detached handle. A failed reattach can still own a new one.
+        odinDevice = nullptr;
         #ifdef ROS2
         reset_navigation_connection();
         #endif
@@ -2550,8 +2552,7 @@ static void shutdown_driver(bool sdk_initialized)
     {
         std::lock_guard<std::mutex> lock(device_mutex);
         streaming = deviceConnected.exchange(false);
-        // The SDK owns disconnected hardware. Never stop a pre-existing stream.
-        device = deviceDisconnected ? nullptr : odinDevice;
+        device = odinDevice;
         odinDevice = nullptr;
     }
     if (g_map_transfer_thread.joinable()) {
