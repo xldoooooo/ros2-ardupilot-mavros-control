@@ -2,6 +2,7 @@
 import pytest
 from guided_interfaces.msg import CommandResult, ControlStatus
 from guided_interfaces.srv import AcquireControl, FlightCommand
+from mavros_msgs.msg import TimesyncStatus
 from mavros_msgs.srv import CommandBool, CommandTOL, SetMode
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.task import Future
@@ -23,7 +24,9 @@ def _lease(h, *, release=False, source="avoidance-test", duration=3000):
     assert response.owner == ("" if release else source)
 
 
-@pytest.mark.parametrize("change", ["renew", "reacquire", "peer", "expiry", "unavailable"])
+@pytest.mark.parametrize("change", [
+    "renew", "reacquire", "peer", "expiry", "unavailable", "reconnected", "rebooted",
+])
 def test_guided_reply_cannot_borrow_a_later_grant(avoidance_node, change):
     """Same-source renewal is continuous. A fresh grant cannot validate the old ticket."""
     h = avoidance_node
@@ -55,9 +58,21 @@ def test_guided_reply_cannot_borrow_a_later_grant(avoidance_node, change):
         h.until(lambda: not h.status[-1].lease_active)
     elif change in ("reacquire", "peer"):
         _lease(h, release=True)
-    elif change == "unavailable":
+    elif change in ("unavailable", "reconnected"):
         h.state.connected = False
         h.until(lambda: not h.status[-1].fcu_connected)
+        if change == "reconnected":
+            h.state.connected = True
+            h.until(lambda: h.status[-1].fcu_connected and h.status[-1].thrust_mode_verified)
+    elif change == "rebooted":
+        # MAVROS can stay connected while the underlying FCU boot clock resets.
+        clock = h.node.create_publisher(TimesyncStatus, h.mavros + "/timesync_status", 10)
+        h.until(lambda: clock.get_subscription_count())
+        clock.publish(TimesyncStatus(remote_timestamp_ns=90_000_000_000))
+        h.spin(.1)
+        clock.publish(TimesyncStatus(remote_timestamp_ns=2_000_000_000))
+        h.spin(.3)
+        h.until(lambda: h.status[-1].thrust_mode_verified)
     _lease(h, source="peer" if change == "peer" else "avoidance-test")
     gate.set_result(True)
     h.state.mode = "GUIDED"
@@ -113,7 +128,6 @@ def test_release_during_arm_cannot_start_climb_after_reacquisition(avoidance_nod
 
 def test_reboot_preparation_cannot_borrow_a_new_grant(avoidance_node):
     """Allow the preflight query, then change lease before sending the actual reboot request."""
-    from mavros_msgs.msg import TimesyncStatus
     from mavros_msgs.srv import CommandLong
 
     h = avoidance_node
