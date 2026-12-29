@@ -24,6 +24,8 @@ namespace
 
 // 3.8 adds an opt-in, mutually verified Tag search capability.
 constexpr char kInterfaceVersion[] = "3.8";
+// Fixed reliable progress text shared with V5. Only after both dispatch and FCU readback.
+constexpr char kLandConfirmed[] = "飞控已回读 LAND，等待落地和解除武装";
 constexpr std::size_t kMaximumWaypoints = 256;
 constexpr double kPi = 3.14159265358979323846;
 // Preserve the existing 20 m takeoff limit as an actual climb, not a task-frame Z limit.
@@ -1446,7 +1448,10 @@ void OnboardControlNode::update_land_confirmation()
   if (!flight_.after_land_request(state.received)) {return;}
   if (state.mode == "LAND" && !flight_.land_observed()) {
     flight_.observe_land_mode();
-    set_status_message("飞控已回读 LAND，等待落地和解除武装");
+    if (flight_.land_sent()) {
+      publish_result(flight_.command(), Result::STATUS_RUNNING, false, kLandConfirmed);
+    }
+    set_status_message(kLandConfirmed);
   }
   if (state.armed) {
     if (flight_.land_observed() && state.mode != "LAND") {
@@ -1518,8 +1523,9 @@ void OnboardControlNode::send_land_mode_request(
         return;
       }
       flight_.land_delivered();
+      // State can arrive before MAVROS answers. Emit the same confirmation in either order.
       const std::string message = flight_.land_observed() ?
-        "飞控已回读 LAND，等待落地和解除武装" : "降落指令已发送，等待飞控 LAND 回读";
+        kLandConfirmed : "降落指令已发送，等待飞控 LAND 回读";
       set_status_message(
         message, failsafe ? StatusLogLevel::kError : StatusLogLevel::kInfo);
       publish_result(

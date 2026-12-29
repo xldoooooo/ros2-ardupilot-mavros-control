@@ -27,6 +27,8 @@ from ..models import (
 
 # 这些状态已明确不能交付处理文件；传输 retry 仍可恢复，继续等待。
 MEDIA_FAILURE_STATES = frozenset({"error", "processing_error", "deleted", "missing"})
+# 兼容现有 CommandResult 线格式。旧端没有本票回读进度时，仅凭可靠成功终态确认。
+_LAND_CONFIRMED = "飞控已回读 LAND，等待落地和解除武装"
 
 
 @dataclass
@@ -259,7 +261,7 @@ class UpstreamStatusProjector:
         """用同一可靠终态驱动 GUI 完成态与上位机 08，杜绝推测完成。"""
         with self._lock:
             if result.command == "land" and result.ticket == self._landing_ticket:
-                if result.success and not result.final:
+                if result.success and not result.final and result.message == _LAND_CONFIRMED:
                     self._landing_source_id = result.source_id
                 if result.success and result.final:
                     self._confirm_landing()
