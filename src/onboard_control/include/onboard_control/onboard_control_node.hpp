@@ -67,6 +67,7 @@
 #include <sensor_msgs/msg/battery_state.hpp>
 
 #include "onboard_control/dob_controller.hpp"
+#include "onboard_control/fcu_session.hpp"
 #include "onboard_control/flight_authority.hpp"
 #include "onboard_control/flight_mission.hpp"
 #include "onboard_control/reference_generator.hpp"
@@ -95,6 +96,7 @@ private:
   using SteadyClock = std::chrono::steady_clock;
   using SteadyTime = SteadyClock::time_point;
   using Authority = FlightAuthority<SteadyClock>;
+  using Session = FcuSession<geographic_msgs::msg::GeoPoint, SteadyClock>;
   using Mission = WaypointTask<guided_interfaces::msg::Waypoint>;
   using FlightCommand = guided_interfaces::srv::FlightCommand;
   using ExecuteWaypoints = guided_interfaces::srv::ExecuteWaypoints;
@@ -371,19 +373,7 @@ private:
   bool extended_state_observed_{false};
   bool on_ground_{false};
   SteadyTime last_extended_state_time_{};
-  bool reboot_active_{false};
-  bool reboot_observed_{false};
-  bool reboot_requested_{false};
-  bool reboot_sent_{false}, reboot_origin_prepared_{false};
-  SteadyTime last_reboot_origin_query_{};
-  bool reboot_origin_saved_{false};
-  bool reboot_guid_seen_{false}, reboot_hover_seen_{false};
-  geographic_msgs::msg::GeoPoint reboot_origin_;
-  CommandIdentity reboot_command_;
-  SteadyTime reboot_started_{}, reboot_detected_{}, reboot_ready_since_{};
-  SteadyTime last_boot_clock_time_{}, last_reboot_origin_send_{};
-  std::uint64_t boot_clock_ns_{0}, reboot_generation_{0};
-  std::uint64_t session_generation_{0};
+  Session fcu_session_;
   rclcpp::Subscription<mavros_msgs::msg::TimesyncStatus>::SharedPtr boot_clock_subscription_;
   rclcpp::Client<mavros_msgs::srv::CommandLong>::SharedPtr reboot_client_;
   bool airborne_{false};

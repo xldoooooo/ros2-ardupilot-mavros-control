@@ -369,7 +369,7 @@ void OnboardControlNode::on_set_navigation_mode(const std::shared_ptr<SetNavigat
     response->message = reason; return;
   }
   if (request->mode != "odom" && request->mode != "map") {response->message = "定位模式必须为 odom 或 map"; return;}
-  if (armed_ || !fresh_on_ground(SteadyClock::now()) || flight_.task() != ActiveTask::kNone || reboot_active_) {
+  if (armed_ || !fresh_on_ground(SteadyClock::now()) || flight_.task() != ActiveTask::kNone || fcu_session_.active()) {
     response->message = "仅在落地、解除武装且无任务时允许切换定位模式"; return;
   }
   if (navigation_switch_pending_) {response->message = "已有定位切换正在执行"; return;}
