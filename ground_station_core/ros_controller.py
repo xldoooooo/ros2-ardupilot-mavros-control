@@ -379,15 +379,20 @@ class _VehicleStateStore:
     def set_endpoint_conflict(self, conflict: bool) -> None:
         """记录同一状态接口存在多个发布者，并立即反映到权威快照。"""
         with self._lock:
-            if self._endpoint_conflict != bool(conflict):
+            conflict = bool(conflict)
+            snapshot = self._snapshot
+            # update 在锁外组装快照，旧冲突位可能晚到。两处一致且无需撤权才跳过复制。
+            if self._endpoint_conflict != conflict:
                 self._preview.clear()
-            self._endpoint_conflict = bool(conflict)
+            elif snapshot.endpoint_conflict is conflict and (
+                not conflict or not snapshot.control_authority
+            ):
+                return
+            self._endpoint_conflict = conflict
             self._snapshot = replace(
-                self._snapshot,
-                endpoint_conflict=self._endpoint_conflict,
-                control_authority=(
-                    self._snapshot.control_authority and not self._endpoint_conflict
-                ),
+                snapshot,
+                endpoint_conflict=conflict,
+                control_authority=snapshot.control_authority and not conflict,
             )
 
     def observation(self) -> tuple[int, tuple[float, ...]]:

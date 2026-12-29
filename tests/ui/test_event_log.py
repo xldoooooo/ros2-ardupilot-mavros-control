@@ -17,6 +17,21 @@ def test_event_log_preserves_source_levels_and_monotonic_sequence() -> None:
     assert events.events_after(first.sequence) == (second,)
 
 
+def test_event_log_cursors_do_not_consume_or_hide_retained_events() -> None:
+    """读到尾、游标超前或落后于淘汰边界时，多个读者仍可独立重读。"""
+    events = EventLog(max_events=2)
+    assert events.events_after(0) == ()
+    first = events.info("test", "1")
+    second = events.warn("test", "2")
+    assert events.events_after(second.sequence) == ()
+    assert events.events_after(second.sequence + 10) == ()
+    third = events.error("test", "3")
+    assert events.events_after(0) == (second, third)
+    assert events.events_after(second.sequence) == (third,)
+    assert events.events_after(first.sequence) == (second, third)
+    assert events.snapshot() == (second, third)
+
+
 def test_event_log_file_survives_memory_eviction_and_new_session(tmp_path) -> None:
     """落盘历史跨会话追加，内存淘汰不能删除失败追溯记录。"""
     log_path = tmp_path / "ground" / "events.log"

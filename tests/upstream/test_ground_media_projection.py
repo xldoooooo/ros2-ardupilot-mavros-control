@@ -283,6 +283,51 @@ def test_late_photo_after_success_does_not_block_later_completion() -> None:
     assert not projector._photo_missions
 
 
+def test_late_photos_after_reconnect_keep_route_order_and_identity() -> None:
+    """先交付视频，第二点照片先到；重连后仍按本轮业务点号顺序补齐 09。"""
+    sent = []
+    projector = UpstreamStatusProjector(lambda: "UAV01001", lambda item: not sent.append(item), EventLog())
+    projector.begin_mission(8, "inspection", (23, 11), source_id="gui-one",
+                            aircraft_id="refresh", command_id="round-1")
+    _complete(projector)
+    second = _record(waypoint_index=2, ftp_path="/round/second.jpg")
+    projector.observe_ground_media((second, _record("video")))
+    projector.reset_runtime()
+    projector.connection_restored()
+    projector.observe_ground_media((_record(aircraft_id="other"), second))
+    assert [item["uavStatus"] for item in sent] == ["07", "08"]
+
+    for _ in range(2):
+        projector.observe_ground_media((second, _record(ftp_path="/round/first.jpg")))
+    assert [item["uavStatus"] for item in sent] == ["07", "08", "09", "09"]
+    assert [(item["id"], item["data"]["pointNo"], item["data"]["pointPic"]) for item in sent[2:]] == [
+        ("round-1", "23", "/round/first.jpg"), ("round-1", "11", "/round/second.jpg"),
+    ]
+
+
+def test_unchanged_waypoint_retries_rejected_09_once() -> None:
+    """首次 09 入队被拒，下一次同进度快照仍须重试，成功后不重发。"""
+    attempts = []
+
+    def emit(payload):
+        if payload["uavStatus"] != "09":
+            return True
+        attempts.append(payload["data"]["pointNo"])
+        return len(attempts) > 1
+
+    projector = UpstreamStatusProjector(lambda: "UAV01001", emit, EventLog())
+    projector.begin_mission(8, "inspection", (23, 11), source_id="gui-one", aircraft_id="refresh")
+    projector.observe_ground_media((_record(),))
+    snapshot = VehicleSnapshot(active_mode=FlightMode.WAYPOINT, active_command_sequence=8,
+                               waypoint_index=2, waypoint_count=2)
+    projector.observe_vehicle(snapshot, "hardware", now=0)
+    assert attempts == ["23"]
+    projector.connection_restored()
+    for _ in range(2):
+        projector.observe_vehicle(snapshot, "hardware", now=0)
+        assert attempts == ["23", "23"]
+
+
 def test_reader_network_and_callback_run_outside_caller(tmp_path, monkeypatch) -> None:
     """慢网络不会阻塞启动；配置覆盖与目录回调均在后台执行。"""
     config = tmp_path / "media.json"
@@ -557,3 +602,30 @@ def test_combined_capture_media_and_calibration_callbacks_report_once_concurrent
         callback()
     assert projector._mission is None
     assert [item["uavStatus"] for item in sent] == ["03", "09"]
+
+
+def test_idle_vehicle_updates_do_not_rescan_media() -> None:
+    """首点前和已报点后的空轮询不遍历媒体目录，用遍历次数代替耗时门限。"""
+    class Catalog(tuple):
+        scans = 0
+
+        def __iter__(self):
+            self.scans += 1
+            return super().__iter__()
+
+    sent = []
+    projector = _projector(sent)
+    catalog = Catalog((_record(),))
+    projector.observe_ground_media(catalog)
+    snapshot = VehicleSnapshot(
+        active_mode=FlightMode.WAYPOINT, active_command_sequence=8,
+        waypoint_index=1, waypoint_count=1,
+    )
+    scans = catalog.scans
+    projector.observe_vehicle(snapshot, "hardware", now=0)
+    assert catalog.scans == scans
+    projector.observe_video_capture(VideoCaptureEvent(1, "gui-one", 42, True, 2, 8, 1, "-3", "", "完成"))
+    assert [item["uavStatus"] for item in sent] == ["03", "09"]
+    scans = catalog.scans
+    projector.observe_vehicle(snapshot, "hardware", now=0)
+    assert catalog.scans == scans

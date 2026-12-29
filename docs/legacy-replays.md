@@ -9,10 +9,12 @@
 
 ```bash
 # 开发机，Bash，工作区根目录。确保本树已完成 tests/build_native.sh。
+# 导出对话框会先保证默认目录存在，再询问保存位置。只读挂载前先建空目录。
+mkdir -p export
 function legacy_isolated() {
   local -a mounts=()
   local dir
-  for dir in agent build/{onboard_control,avoidance_bridge}/{Testing,test_results} \
+  for dir in agent export build/{onboard_control,avoidance_bridge}/{Testing,test_results} \
              build/onboard_control/ament_cmake_gtest build/avoidance_bridge/ament_cmake_pytest
   do
     if [[ -d "$dir" ]]; then
@@ -30,6 +32,8 @@ function legacy_isolated() {
 ```
 
 ## 常规检查
+
+仅针对旧入口时保留上面的 `GROUND_STATION_UI=legacy`。跨版本组含默认入口行为，使用 `legacy_isolated env -u GROUND_STATION_UI bash tests/run.sh --changed <基线> --list` 预览，再把 `--list` 换成 `-- -ra --tb=short`。两种模式都在隔离环境内运行。
 
 逐个预览 T1 和协议相关文件，避免多个变更的并集掩盖漏选。检查真实收集时，将预览中首条产品 pytest 命令的路径参数传给 `legacy_isolated bash tests/run.sh --tests <路径...> -- --collect-only -ra`。若收集提前中断，检查跳过原因和本树依赖。涉及巡线的整组收集会导入已有仿真测试，本机用与主工作区相同的 `embreex==4.4.0.post1`。这里只运行合成样本的离线兼容用例，不启动 UE。
 
