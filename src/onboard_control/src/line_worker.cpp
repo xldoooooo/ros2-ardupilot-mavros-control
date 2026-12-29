@@ -2,6 +2,7 @@
  * @brief Local socketpair supervisor. Process creation, JSON and reaping stay off the control thread.
  */
 #include "onboard_control/line_worker.hpp"
+#include "line_worker_codec.hpp"
 
 #include <cerrno>
 #include <chrono>
@@ -12,7 +13,7 @@
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
-#include <nlohmann/json.hpp>
+#include <utility>
 
 extern char ** environ;
 
@@ -20,57 +21,7 @@ namespace onboard_control::line
 {
 namespace
 {
-using Json = nlohmann::json;
 using namespace std::chrono_literals;
-
-Json xy(const Vec2 & value) {return {value.x(), value.y()};}
-
-/** Send the frozen raw geometry only, never a signed offset from a previous segment. */
-std::string encode(const Input & in, const std::optional<Geometry> & seed)
-{
-  const auto & b = in.basis;
-  const auto & q = in.attitude;
-  Json payload{{"task", in.task}, {"segment", in.segment}, {"generation", in.generation},
-    {"now_ns", in.now_ns}, {"raw_ns", in.raw_ns}, {"raw_arrival_ns", in.raw_arrival_ns},
-    {"session", b.session},
-    {"revision", b.revision}, {"known", b.known}, {"corrected", b.corrected},
-    {"origin", {b.origin.x(), b.origin.y(), b.origin.z()}},
-    {"translation", xy(b.translation)}, {"yaw", b.yaw}, {"ground_z", in.ground_z},
-    {"start", xy(in.start)}, {"goal", xy(in.goal)},
-    {"raw", {in.raw.x(), in.raw.y(), in.raw.z()}}, {"xyzw", {q.x(), q.y(), q.z(), q.w()}}};
-  if (seed) {
-    payload["seed"] = {{"point", xy(seed->point)}, {"direction", xy(seed->direction)},
-      {"observed_at", xy(seed->observed_at)}, {"position_quality", seed->position_quality},
-      {"direction_quality", seed->direction_quality}, {"span", seed->span},
-      {"sigma_rad", seed->sigma_rad}, {"stamp_ns", seed->stamp_ns}};
-    if (seed->anchor) {
-      payload["seed"]["anchor"] = {{"point", xy(seed->anchor->point)},
-        {"direction", xy(seed->anchor->direction)}};
-    }
-  }
-  return payload.dump();
-}
-
-/** Decode bounded, local observations. The consumer independently checks identity, time and scale. */
-Observation decode(const Json & body)
-{
-  Observation result{body.at("task"), body.at("segment"), body.at("generation"),
-    body.at("revision"), body.at("session"), body.at("reason"), body.at("stamp_ns"), {}};
-  result.unresolved = body.value("unresolved", false);
-  if (body.contains("geometry")) {
-    const auto & g = body.at("geometry");
-    const auto point = [](const Json & value) -> Vec2 {return {value.at(0).get<double>(), value.at(1).get<double>()};};
-    result.geometry = Geometry{point(g.at("point")), point(g.at("direction")),
-      point(g.at("observed_at")), g.at("position_quality"), g.at("direction_quality"),
-      g.at("span"), g.at("sigma_rad"), g.at("stamp_ns")};
-    result.geometry->tape_width_m = g.value("tape_width_m", result.geometry->tape_width_m);
-    if (g.contains("anchor")) {
-      const auto & anchor = g.at("anchor");
-      result.geometry->anchor = Anchor{point(anchor.at("point")), point(anchor.at("direction"))};
-    }
-  }
-  return result;
-}
 
 /** Only the control socket is inherited. The worker gets its own shared camera lease. */
 int launch(const std::string & path, pid_t & pid)
@@ -244,13 +195,10 @@ void Worker::supervise()
         const auto size = ::recv(fd, buffer, sizeof(buffer), MSG_DONTWAIT | MSG_TRUNC);
         if (size == 0) {closed = true;}
         if (size > 0 && size <= static_cast<ssize_t>(sizeof(buffer))) {
-          auto body = Json::parse(buffer, buffer + size);
-          if (body.contains("status")) {
-            error = body.at("status").get<std::string>();
-            report(error);
+          if (auto observation = worker_codec::decode(buffer, size, error)) {
+            report("相机已就绪", std::move(observation));
           } else {
-            error.clear();
-            report("相机已就绪", decode(body));
+            report(error);
           }
         }
       }
@@ -261,10 +209,10 @@ void Worker::supervise()
         continue;
       }
       if (input) {
-        const auto packet = encode(*input, seed);
+        const auto packet = worker_codec::encode(*input, seed);
         if (::send(fd, packet.data(), packet.size(), MSG_DONTWAIT | MSG_NOSIGNAL) < 0) {++skipped_;}
       }
-    } catch (const Json::exception &) {
+    } catch (const worker_codec::Error &) {
       report("巡线视觉结果格式错误");
     }
   }

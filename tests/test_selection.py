@@ -23,6 +23,7 @@ from tests import run
         ("correction_service/correction_service/config.py", {"correction", "waypoints"}),
         ("line_follow/worker.py", {"waypoints", "flight", "visual_simulation", "shared-camera"}),
         ("src/onboard_control/src/line_execution.cpp", {"waypoints", "flight", "visual_simulation"}),
+        ("src/onboard_control/src/line_worker_codec.hpp", {"waypoints", "flight", "visual_simulation"}),
         ("src/onboard_control/include/onboard_control/line_reference.hpp", {"waypoints", "flight", "visual_simulation"}),
         ("src/onboard_control/test/test_line_reference.cpp", {"waypoints"}),
         ("src/onboard_control/src/reference_generator.cpp", {"waypoints", "waypoint-methods"}),
@@ -110,6 +111,7 @@ def test_line_changes_include_shared_camera_consumers(path):
     assert "tests/correction/test_shared_camera.py" in targets
     if path.startswith("tests/"):
         assert set(targets) == {
+            "tests/flight/test_line_executor.py::test_synthetic_vision_proposal_round_trips_through_controller",
             "tests/waypoints/test_line_geometry.py",
             "tests/waypoints/test_line_worker.py",
             "tests/correction/test_shared_camera.py",

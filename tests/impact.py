@@ -67,6 +67,7 @@ CHECKS = {
     "configuration": ("tests/runtime/test_project_configuration.py",),
     "shared-camera": ("tests/correction/test_shared_camera.py",),
     "line-samples": (
+        "tests/flight/test_line_executor.py::test_synthetic_vision_proposal_round_trips_through_controller",
         "tests/waypoints/test_line_geometry.py", "tests/waypoints/test_line_worker.py",
         "tests/visual_simulation/test_line.py::test_replay_confirmed_geometry_and_source_link",
     ),
@@ -220,6 +221,7 @@ RULES = {
     "src/onboard_control/src/tag_search*.cpp": ("flight", "waypoints", "visual_simulation"),
     "src/onboard_control/include/onboard_control/tag_search.hpp": ("flight", "waypoints"),
     "src/onboard_control/src/line_*.cpp": ("flight", "waypoints", "visual_simulation"),
+    "src/onboard_control/src/line_*.hpp": ("flight", "waypoints", "visual_simulation"),
     "src/onboard_control/include/onboard_control/line_*.hpp": ("flight", "waypoints", "visual_simulation"),
     "src/onboard_control/test/test_line_reference.cpp": ("waypoints",),
     "src/onboard_control/test/test_navigation_frame.cpp": ("waypoints",),

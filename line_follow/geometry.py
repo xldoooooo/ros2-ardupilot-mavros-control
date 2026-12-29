@@ -9,6 +9,7 @@ from __future__ import annotations
 import math
 from collections import deque
 from dataclasses import dataclass
+from typing import NamedTuple
 
 import cv2
 import numpy as np
@@ -35,6 +36,7 @@ _LEARN_DISTANCE = 1.2  # Actual FCU progress, not the length visible in a single
 _LEARN_SLOPE = 0.12  # Metres per metre. Includes a 5 degree heading error (0.0875).
 _LEARN_SPEED = 0.13  # m/s, no faster than the reference servo.
 _MAX_VOTES = 40  # Enough for twice the learning distance at 7.5 cm spacing.
+_MAX_PENDING = 8  # Keep recent proposals for delayed controller echoes.
 _MAX_POINTS = 8 * 24  # Detector's bounded candidate count and samples per stripe.
 _ZERO = np.zeros(3)
 
@@ -205,6 +207,16 @@ def _straight(route: _Route, votes: tuple, distance: float) -> dict | None:
     return {"point": point.tolist(), "direction": direction.tolist()}
 
 
+class _Proposal(NamedTuple):
+    """The raw fit and all evidence that must be adopted with it."""
+
+    geometry: dict
+    bins: dict[int, np.ndarray]
+    track: Track
+    votes: tuple
+    replace: bool
+
+
 class Estimator:
     """Project at capture time and return only new verified raw geometry proposals."""
 
@@ -233,7 +245,7 @@ class Estimator:
         self._endpoints = None
         self._poses: deque = deque(maxlen=64)
         self._frame: _Frame | None = None
-        self._pending: dict = {}
+        self._pending: dict[int, _Proposal] = {}
         self._now = self._first = self._last = 0
         self.time_source = ""
         self.sync_delta_ms: float | None = None
@@ -252,6 +264,34 @@ class Estimator:
         if seed:
             point = np.asarray(seed["point"], dtype=float)
             self._bins[math.floor(point @ self._bin_axis / _BIN_M)] = point
+
+    def _stage(self, stamp_ns: int, proposal: _Proposal) -> None:
+        """Register before the worker attempts to send. Only offline replay commits immediately."""
+        if not self.require_ack:
+            self._commit(proposal)
+            return
+        self._pending[stamp_ns] = proposal
+        if len(self._pending) > _MAX_PENDING:
+            del self._pending[next(iter(self._pending))]
+
+    def _acknowledge(self, seed: dict | None) -> None:
+        """Adopt the exact proposal echoed by C++ and keep any newer proposals in flight."""
+        stamp = seed["stamp_ns"] if seed else 0
+        if stamp in self._pending:
+            self._commit(self._pending[stamp])
+            self._pending = {k: v for k, v in self._pending.items() if k > stamp}
+        elif stamp != (self._history["stamp_ns"] if self._history else 0):
+            self._restore(seed)
+
+    def _commit(self, proposal: _Proposal) -> None:
+        """Commit short and sustained evidence together, including confirmed line switches."""
+        self._history = proposal.geometry
+        self._bins = proposal.bins
+        self._track = proposal.track
+        self._votes = proposal.votes
+        if proposal.replace:
+            self._prior = None
+            self._alternate = ()
 
     def push(self, state: dict) -> None:
         """Append raw odometry and fence state changes, including in-flight detections."""
@@ -276,14 +316,8 @@ class Estimator:
                 self._bin_axis = self._route.axes[0]
             self._restore(seed if self._route else None)
         elif self.require_ack and self._route:
-            # Multiple proposals may have been sent between control ticks. Only commit
-            # the one adopted by C++, never the last frame just because it was processed.
-            stamp = seed["stamp_ns"] if seed else 0
-            if stamp in self._pending:
-                self._commit(self._pending[stamp])
-                self._pending = {k: v for k, v in self._pending.items() if k > stamp}
-            elif stamp != (self._history["stamp_ns"] if self._history else 0):
-                self._restore(seed)
+            # A new echo can arrive on a repeated raw sample.
+            self._acknowledge(seed)
         if self._route is None:
             return
         stamp = int(state["raw_ns"])
@@ -481,13 +515,6 @@ class Estimator:
             geometry["tape_width_m"] = self.tape_width_m
         return geometry, bins
 
-    def _commit(self, proposal: tuple) -> None:
-        """Commit both short and sustained evidence only when the controller adopts it."""
-        self._history, self._bins, self._track, self._votes, replace = proposal
-        if replace:
-            self._prior = None
-            self._alternate = ()
-
     def update(self, detection: Detection) -> tuple[dict | None, str]:
         """Consume one predicted frame. Never reissue an old estimate for a missing line."""
         self.unresolved = False
@@ -550,11 +577,5 @@ class Estimator:
         self._candidate = None
         self._confirm = False
         track = (Track() if replace else self._track).observe(detection)
-        proposal = geometry, bins, track, votes, replace
-        if self.require_ack:
-            self._pending[frame.stamp_ns] = proposal
-            if len(self._pending) > 8:
-                del self._pending[next(iter(self._pending))]
-        else:
-            self._commit(proposal)
+        self._stage(frame.stamp_ns, _Proposal(geometry, bins, track, votes, replace))
         return geometry, "重新确认直线" if replace else "观测有效"
