@@ -12,9 +12,7 @@
 #include <fstream>
 #include <cstdlib>
 #include <cerrno>
-#include <limits>
 #include <thread>
-#include <nlohmann/json.hpp>
 
 extern char ** environ;
 
@@ -39,10 +37,11 @@ void write_vector(Point & point, const Eigen::Vector3d & value)
   point.x = value.x(); point.y = value.y(); point.z = value.z();
 }
 
-/** Keep map identity explicit across Odin restarts and operator mode changes. */
-std::string navigation_identity(const std::string & frame, const std::string & map, const std::string & session)
+/** Use the same extnav translation for jump checks and task coordinate conversion. */
+NavigationState::Origin local_origin(const std::optional<CalibrationEvidence::Extnav> & extnav)
 {
-  return frame + "\n" + map + "\n" + session;
+  if (!extnav) {return std::nullopt;}
+  return Eigen::Vector3d(extnav->lever_arm_x_m, extnav->lever_arm_y_m, extnav->lever_arm_z_m);
 }
 }  // namespace
 
@@ -50,23 +49,25 @@ std::string navigation_identity(const std::string & frame, const std::string & m
 void OnboardControlNode::initialize_navigation()
 {
   navigation_switch_script_ = declare_parameter<std::string>("navigation_switch_script", "");
-  navigation_status_timeout_ = declare_parameter<double>("navigation_status_timeout_seconds", 3.0);
-  navigation_tf_timeout_ = declare_parameter<double>("navigation_tf_timeout_seconds", 5.0);
-  navigation_max_jump_m_ = declare_parameter<double>("navigation_max_jump_m", 2.0);
-  navigation_max_jump_rad_ = declare_parameter<double>("navigation_max_jump_degrees", 45.0) * std::acos(-1.0) / 180.0;
+  const NavigationState::Limits limits{
+    declare_parameter<double>("navigation_status_timeout_seconds", 3.0),
+    declare_parameter<double>("navigation_tf_timeout_seconds", 5.0),
+    declare_parameter<double>("navigation_max_jump_m", 2.0),
+    declare_parameter<double>("navigation_max_jump_degrees", 45.0) * std::acos(-1.0) / 180.0};
   navigation_hold_timeout_ = declare_parameter<double>("navigation_hold_timeout_seconds", 15.0);
   navigation_retarget_distance_ = declare_parameter<double>("navigation_retarget_distance_m", 0.05);
   navigation_retarget_yaw_ = declare_parameter<double>("navigation_retarget_degrees", 2.0) * std::acos(-1.0) / 180.0;
   navigation_retarget_interval_ = declare_parameter<double>("navigation_retarget_interval_seconds", 1.0);
   navigation_retarget_blend_ = declare_parameter<double>("navigation_retarget_blend_seconds", 1.0);
-  for (double value : {navigation_status_timeout_, navigation_tf_timeout_, navigation_max_jump_m_,
-    navigation_max_jump_rad_, navigation_hold_timeout_, navigation_retarget_distance_,
+  for (double value : {limits.status_timeout, limits.tf_timeout, limits.max_jump_m,
+    limits.max_jump_rad, navigation_hold_timeout_, navigation_retarget_distance_,
     navigation_retarget_yaw_, navigation_retarget_interval_, navigation_retarget_blend_})
   {
     if (!std::isfinite(value) || value <= 0.0) {
       throw std::invalid_argument("navigation timeouts and correction limits must be finite and positive");
     }
   }
+  navigation_ = NavigationState(limits);
   navigation_status_subscription_ = create_subscription<std_msgs::msg::String>(
     "/odin1/navigation_status", rclcpp::QoS(1).reliable().transient_local(),
     std::bind(&OnboardControlNode::on_navigation_status, this, std::placeholders::_1));
@@ -81,7 +82,7 @@ void OnboardControlNode::initialize_navigation()
       std::lock_guard<std::recursive_mutex> execution_lock(execution_mutex_);
       std::lock_guard<std::recursive_mutex> lock(mutex_);
       calibration_evidence_.observe(*message);
-      if (navigation_frame_ == "map" && !message->correction_valid &&
+      if (navigation_.frame() == "map" && !message->correction_valid &&
         message->final_sample_reference_mode == "local_identity_origin" &&
         std::isfinite(message->lever_arm_x_m) && std::isfinite(message->lever_arm_y_m) &&
         std::isfinite(message->lever_arm_z_m))
@@ -111,40 +112,7 @@ void OnboardControlNode::on_navigation_status(const std_msgs::msg::String::Share
   std::lock_guard<std::recursive_mutex> execution_lock(execution_mutex_);
   std::lock_guard<std::recursive_mutex> lock(mutex_);
   try {
-    const auto status = nlohmann::json::parse(message->data);
-    const std::string mode = status.at("mode").get<std::string>();
-    const std::string session = status.at("session_id").get<std::string>();
-    const std::string map = status.at("map_path").get<std::string>();
-    if ((mode != "odom" && mode != "map" && mode != "unsupported") || session.empty()) {
-      throw std::invalid_argument("invalid Odin navigation identity");
-    }
-    const bool changed = navigation_identity(mode, map, session) !=
-      navigation_identity(navigation_frame_, navigation_map_, navigation_session_);
-    if (changed && navigation_driver_seen_) {
-      if (armed_ || airborne_ || flight_.task() != ActiveTask::kNone) {
-        navigation_fault_ = "Odin 工作模式、地图或设备会话在飞行任务中改变，请落地后重新连接";
-      } else {
-        navigation_fault_.clear();
-        navigation_hold_started_.reset();
-      }
-      navigation_tf_valid_ = false;
-    }
-    if (armed_navigation_identity_ &&
-      *armed_navigation_identity_ != navigation_identity(mode, map, session))
-    {
-      navigation_fault_ = "飞行中禁止改变 Odin 工作模式、地图或设备会话";
-    }
-    navigation_frame_ = mode;
-    navigation_map_ = map;
-    navigation_session_ = session;
-    navigation_localized_ = status.at("localized").get<bool>() && status.value("connected", true);
-    const auto & tf_age = status.at("tf_age_seconds");
-    navigation_driver_tf_age_ = tf_age.is_number() ? tf_age.get<double>() : std::numeric_limits<double>::infinity();
-    if (!std::isfinite(navigation_driver_tf_age_) || navigation_driver_tf_age_ < 0.0) {
-      navigation_driver_tf_age_ = std::numeric_limits<double>::infinity();
-    }
-    navigation_driver_seen_ = true;
-    navigation_driver_time_ = SteadyClock::now();
+    navigation_.observe_status(message->data, {armed_, airborne_, flight_.task() != ActiveTask::kNone});
   } catch (const std::exception & error) {
     RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000, "Invalid Odin navigation status: %s", error.what());
   }
@@ -157,37 +125,12 @@ void OnboardControlNode::on_navigation_tf(const tf2_msgs::msg::TFMessage::Shared
   std::lock_guard<std::recursive_mutex> lock(mutex_);
   for (const auto & tf : message->transforms) {
     if (tf.header.frame_id != "odom" || tf.child_frame_id != "map") {continue;}
-    // An old external driver with a map TF is detectable, but lacks localization health evidence.
-    if (!navigation_driver_seen_) {navigation_frame_ = "map";}
-    if (navigation_frame_ != "map") {continue;}
     const auto & q = tf.transform.rotation;
     const auto & p = tf.transform.translation;
-    NavigationTransform candidate{{q.w, q.x, q.y, q.z}, {p.x, p.y, p.z}};
-    if (!candidate.normalize()) {
-      navigation_tf_valid_ = false;
-      continue;
-    }
-    // An invalid/interrupted observation must not erase the airborne jump baseline.
-    if (navigation_tf_valid_ || (armed_ && navigation_tf_time_ != SteadyTime{})) {
-      Eigen::Vector3d local_origin = Eigen::Vector3d::Zero();
-      const auto & extnav = calibration_evidence_.samples().extnav;
-      if (extnav) {
-        local_origin = {extnav->lever_arm_x_m, extnav->lever_arm_y_m,
-          extnav->lever_arm_z_m};
-      }
-      const Eigen::Vector3d odom_position = vehicle_.position - local_origin;
-      if (candidate.exceeds_jump_limits(
-          odom_from_map_, odom_position, navigation_max_jump_m_, navigation_max_jump_rad_))
-      {
-        navigation_fault_ = "Odin 重定位修正跳变超过配置范围，请落地后重新确认定位";
-        navigation_tf_valid_ = false;
-        continue;
-      }
-    }
-    if (!armed_ && flight_.task() == ActiveTask::kNone) {navigation_fault_.clear();}
-    odom_from_map_ = candidate;
-    navigation_tf_time_ = SteadyClock::now();
-    navigation_tf_valid_ = true;
+    navigation_.observe_transform(
+      {{q.w, q.x, q.y, q.z}, {p.x, p.y, p.z}}, vehicle_.position,
+      local_origin(calibration_evidence_.samples().extnav),
+      {armed_, airborne_, flight_.task() != ActiveTask::kNone});
   }
 }
 
@@ -195,23 +138,9 @@ void OnboardControlNode::on_navigation_tf(const tf2_msgs::msg::TFMessage::Shared
 bool OnboardControlNode::navigation_ready(
   const SteadyTime & now, std::string & reason, const bool allow_hold_recovery) const
 {
-  if (navigation_switch_pending_) {reason = "定位模式正在重启切换，等待机载服务重新连接"; return false;}
-  if (!navigation_fault_.empty()) {reason = navigation_fault_; return false;}
-  if (navigation_hold_started_ && !allow_hold_recovery) {
-    reason = "定位保护已取消任务，等待定位恢复"; return false;
-  }
-  if (navigation_frame_ == "odom") {reason = "odom 本地任务坐标"; return true;}
-  if (navigation_frame_ != "map") {reason = "当前 Odin 工作模式不支持飞行，请选择 odom 或重定位"; return false;}
+  if (!navigation_.driver_ready(now, reason, allow_hold_recovery)) {return false;}
+  if (navigation_.frame() == "odom") {return true;}
   const auto age = [&now](SteadyTime time) {return std::chrono::duration<double>(now - time).count();};
-  if (!navigation_driver_seen_ || age(navigation_driver_time_) > navigation_status_timeout_) {
-    reason = "等待 Odin 重定位运行状态"; return false;
-  }
-  if (navigation_map_.empty() || !navigation_localized_) {reason = "Odin 地图尚未定位成功"; return false;}
-  if (!navigation_tf_valid_ || age(navigation_tf_time_) > navigation_tf_timeout_ ||
-    navigation_driver_tf_age_ + age(navigation_driver_time_) > navigation_tf_timeout_)
-  {
-    reason = "Odin 地图定位关系无效或超时"; return false;
-  }
   // TODO(odom-map-tag): compose Tag correction and revalidate map/avoidance before enabling it.
   const auto & extnav = calibration_evidence_.samples().extnav;
   if (!extnav || age(calibration_evidence_.samples().extnav_time) > kExtnavStatusTimeout ||
@@ -237,28 +166,21 @@ bool OnboardControlNode::navigation_ready(
 /** Retarget ordinary corrections or brake locally after localization failure. */
 void OnboardControlNode::navigation_tick(const SteadyTime & now, const double dt_seconds)
 {
-  if (navigation_switch_pending_) {
+  if (navigation_.switch_pending()) {
     std::ifstream result(switch_result_path());
     std::string failure;
     if (std::getline(result, failure) && !failure.empty()) {
-      navigation_switch_pending_ = false;
+      navigation_.switch_failed();
       set_status_message("定位切换失败：" + failure, StatusLogLevel::kError);
     }
   }
-  task_to_local_ = NavigationTransform{};
-  const auto & extnav = calibration_evidence_.samples().extnav;
-  if (navigation_frame_ == "map" && navigation_tf_valid_ && extnav) {
-    task_to_local_ = odom_from_map_;
-    // b=T_FI is the existing local origin offset, not the current rotated physical lever arm.
-    task_to_local_.translation += Eigen::Vector3d(extnav->lever_arm_x_m,
-      extnav->lever_arm_y_m, extnav->lever_arm_z_m);
-  }
+  navigation_.refresh_transform(local_origin(calibration_evidence_.samples().extnav));
   std::string reason;
   bool ready = navigation_ready(now, reason, true);
-  if (ready && navigation_frame_ == "map" && flight_.task() == ActiveTask::kWaypoint &&
+  if (ready && navigation_.frame() == "map" && flight_.task() == ActiveTask::kWaypoint &&
     waypoint_task_.has_map_source())
   {
-    if (!waypoint_task_.reproject(task_to_local_)) {
+    if (!waypoint_task_.reproject(navigation_.task_to_local())) {
       ready = false;
       reason = "重定位后航点转换到本地系的高度超出 [0.1, 50] 米";
     }
@@ -294,29 +216,28 @@ void OnboardControlNode::navigation_tick(const SteadyTime & now, const double dt
       }
     }
   }
-  const bool map_flight = navigation_frame_ != "odom" || navigation_hold_started_ ||
-    (armed_navigation_identity_ && armed_navigation_identity_->rfind("odom\n", 0) != 0) || !navigation_fault_.empty();
+  const bool map_flight = navigation_.needs_protection();
   if (!map_flight || flight_.task() == ActiveTask::kLand || (!armed_ && flight_.task() == ActiveTask::kNone)) {return;}
-  if (ready && navigation_hold_started_ && !failsafe_land_requested_) {
+  if (ready && navigation_.holding() && !failsafe_land_requested_) {
     // Recovered observations cancel this timer, never a latched identity/jump fault or LAND.
-    navigation_hold_started_.reset();
+    navigation_.end_hold();
     if (authority_.active()) {
       enter_hover("地图定位已恢复，保持悬停，等待新指令");
       failsafe_reason_.clear();
     }
   }
-  if (!ready && !navigation_hold_started_) {
+  if (!ready && !navigation_.holding()) {
     cancel_active_task("地图定位保护：" + reason);
     if (!armed_) {set_status_message("拒绝飞行：" + reason, StatusLogLevel::kError); return;}
-    navigation_hold_started_ = now;
+    navigation_.start_hold(now);
     enter_hover("地图定位异常：本地制动悬停，超时后 LAND", Hold::kFailsafe,
       StatusLogLevel::kWarn);
     navigation_brake_start_ = reference_state_.current();
     navigation_brake_start_.velocity = vehicle_.velocity;
     failsafe_reason_ = reason;
   }
-  if (navigation_hold_started_ && armed_) {
-    const double elapsed = std::chrono::duration<double>(now - *navigation_hold_started_).count();
+  if (const auto held = navigation_.hold_seconds(now); held && armed_) {
+    const double elapsed = *held;
     auto braking = navigation_brake_start_;
     const double horizontal_speed = navigation_brake_start_.velocity.head<2>().norm();
     const double horizontal_deceleration = reference_generator_parameters_.trapezoidal.max_deceleration_xy;
@@ -339,10 +260,10 @@ void OnboardControlNode::navigation_tick(const SteadyTime & now, const double dt
 /** Expose task coordinates while preserving existing local status fields. */
 void OnboardControlNode::fill_navigation_status(guided_interfaces::msg::ControlStatus & message, const SteadyTime & now) const
 {
-  message.navigation_frame = navigation_frame_;
-  message.navigation_map = navigation_map_;
+  message.navigation_frame = navigation_.frame();
+  message.navigation_map = navigation_.map();
   message.navigation_ready = navigation_ready(now, message.navigation_detail);
-  const auto & transform = task_to_local_;
+  const auto & transform = navigation_.task_to_local();
   write_vector(message.task_to_local.translation, transform.translation);
   message.task_to_local.rotation.x = transform.rotation.x();
   message.task_to_local.rotation.y = transform.rotation.y();
@@ -370,7 +291,7 @@ void OnboardControlNode::on_set_navigation_mode(const std::shared_ptr<SetNavigat
   if (armed_ || !fresh_on_ground(SteadyClock::now()) || flight_.task() != ActiveTask::kNone || fcu_session_.active()) {
     response->message = "仅在落地、解除武装且无任务时允许切换定位模式"; return;
   }
-  if (navigation_switch_pending_) {response->message = "已有定位切换正在执行"; return;}
+  if (navigation_.switch_pending()) {response->message = "已有定位切换正在执行"; return;}
   if (navigation_switch_script_.empty() || !std::filesystem::is_regular_file(navigation_switch_script_)) {
     response->message = "当前启动入口未配置定位切换脚本"; return;
   }
@@ -392,7 +313,7 @@ void OnboardControlNode::on_set_navigation_mode(const std::shared_ptr<SetNavigat
   if (result != 0) {response->message = "无法启动定位切换工作进程：" + std::to_string(result); return;}
   // Reap only our short-lived setsid parent; the detached worker owns its own lifecycle.
   std::thread([pid]() {while (waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {}}).detach();
-  navigation_switch_pending_ = true;
+  navigation_.switch_started();
   response->accepted = true;
   response->message = "正在重启定位模式为 " + request->mode + "，请等待机载服务重新连接";
   set_status_message(response->message);
