@@ -42,6 +42,8 @@
 #include <correction_interfaces/msg/tag_watch.hpp>
 #include <correction_interfaces/msg/tag_observation.hpp>
 #include "onboard_control/tag_search.hpp"
+#include "onboard_control/calibration_evidence.hpp"
+#include "onboard_control/calibration_hold.hpp"
 #include <correction_interfaces/srv/clear_window.hpp>
 #include <correction_interfaces/srv/start_correction.hpp>
 #include <correction_interfaces/srv/stop_correction.hpp>
@@ -236,7 +238,7 @@ private:
   /** Observe the existing calibration service and create nonblocking service clients. */
   void initialize_calibration();
   /** Keep a physical raw-Odin anchor while expressing control in the current FCU axes. */
-  bool update_calibration_hold(const SteadyTime & now, bool update_reference = true);
+  const char * update_calibration_hold(const SteadyTime & now, bool update_reference = true);
   /** Reject unsupported modes, unknown Tags and duplicates in each predicted window segment. */
   bool validate_calibration_task(const ExecuteWaypoints::Request & request, std::string & reason) const;
   /** Start exactly one owned calibration after the existing arrival gate succeeds. */
@@ -253,8 +255,7 @@ private:
   void fill_tag_search(guided_interfaces::msg::ControlStatus & message) const;
   tag::Parameters search_config_;
   tag::Search search_;
-  bool search_enabled_{false}, search_config_valid_{false};
-  std::string search_failure_;
+  bool search_config_valid_{false};
   rclcpp::Publisher<correction_interfaces::msg::TagWatch>::SharedPtr tag_watch_;
   rclcpp::Subscription<correction_interfaces::msg::TagObservation>::SharedPtr tag_observations_;
   /** Stop and release asynchronously; cancelled jobs can never resume a waypoint task. */
@@ -306,8 +307,7 @@ private:
   bool navigation_switch_pending_{false};
   std::optional<std::string> armed_navigation_identity_;
   NavigationTransform odom_from_map_, task_to_local_;
-  std::optional<correction_interfaces::msg::ExtnavCorrectionStatus> navigation_extnav_;
-  SteadyTime navigation_driver_time_{}, navigation_tf_time_{}, navigation_extnav_time_{};
+  SteadyTime navigation_driver_time_{}, navigation_tf_time_{};
   double navigation_driver_tf_age_{0.0};
   double navigation_status_timeout_{3.0}, navigation_tf_timeout_{5.0};
   double navigation_max_jump_m_{2.0}, navigation_max_jump_rad_{0.7853981633974483};
@@ -422,7 +422,6 @@ private:
   line::Reference line_reference_;
   line::Adjustment line_adjustment_;
   line::Vec2 line_start_{line::Vec2::Zero()};
-  line::Vec2 line_fusion_start_{line::Vec2::Zero()};  // Rebased hover at the start of the stability window.
   std::uint64_t line_task_{}, line_events_dropped_{};
   double line_ground_z_{};  // Flat floor height in FCU-local metres.
   bool line_active_{}, line_wait_tag_{};
@@ -430,31 +429,13 @@ private:
   std::vector<LineEvent> line_events_;
 
   // Auto calibration owns only the current arrival action, not the flight controller.
-  enum class CalibrationStage { kIdle, kClaim, kClear, kStart, kRun, kFusion, kSimulationWait, kSearch, kPrepare };
+  CalibrationRun calibration_;
   using CalibrationOwner = correction_interfaces::srv::SetCalibrationOwner;
   using CalibrationClear = correction_interfaces::srv::ClearWindow;
   using CalibrationStart = correction_interfaces::srv::StartCorrection;
   using CalibrationStop = correction_interfaces::srv::StopCorrection;
-  CalibrationStage calibration_stage_{CalibrationStage::kIdle};
-  std::optional<correction_interfaces::msg::CorrectionStatus> calibration_status_;
-  SteadyTime calibration_status_time_{}, calibration_started_{}, calibration_renewed_{};
-  SteadyTime calibration_stable_since_{}, calibration_pose_time_{};
-  std::string calibration_source_, calibration_instance_, calibration_session_, calibration_job_;
-  std::string calibration_detail_;
-  std::uint64_t calibration_sequence_{0}, calibration_window_revision_{0}, calibration_base_revision_{0};
-  std::uint64_t task_calibration_window_revision_{0};
-  std::string task_calibration_instance_, task_calibration_session_;
-  bool task_has_calibrated_{false}, calibration_follow_fusion_{false};
-  std::int64_t calibration_application_stamp_{0}, calibration_pose_stamp_{0};
-  geometry_msgs::msg::PoseStamped calibration_external_pose_;
-  // Raw odometry does not jump when Tag corrections change the external world frame.
-  nav_msgs::msg::Odometry::ConstSharedPtr calibration_odometry_;
-  SteadyTime calibration_odometry_time_{};
-  std::int64_t calibration_odometry_arrival_ns_{};
-  Eigen::Vector2d calibration_hold_position_{Eigen::Vector2d::Zero()};
-  Eigen::Vector3d calibration_control_velocity_{Eigen::Vector3d::Zero()};
-  double calibration_hold_yaw_{0.0}, calibration_control_frame_yaw_{0.0};
-  bool calibration_hold_initialized_{false}, calibration_using_raw_velocity_{false};
+  CalibrationEvidence calibration_evidence_;
+  CalibrationHold calibration_hold_;
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr calibration_odometry_subscription_;
   double calibration_timeout_seconds_{120.0};  // Entire arrival calibration including FCU fusion.
   // Set only by the ground station's SITL launcher; production keeps the real service path.
@@ -462,9 +443,6 @@ private:
   rclcpp::Subscription<correction_interfaces::msg::CorrectionStatus>::SharedPtr calibration_subscription_;
   rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr calibration_pose_subscription_;
   rclcpp::Subscription<geometry_msgs::msg::TwistStamped>::SharedPtr calibration_velocity_subscription_;
-  Eigen::Vector3d calibration_external_velocity_{Eigen::Vector3d::Zero()};
-  SteadyTime calibration_velocity_time_{};
-  std::int64_t calibration_velocity_stamp_{0};
   rclcpp::Client<CalibrationOwner>::SharedPtr calibration_owner_client_;
   rclcpp::Client<CalibrationClear>::SharedPtr calibration_clear_client_;
   rclcpp::Client<CalibrationStart>::SharedPtr calibration_start_client_;
@@ -647,7 +625,6 @@ private:
   /** Drain snapshots outside flight locks on an independent, low-frequency callback group. */
   void flush_control_diagnostics();
   ReceiveDiagnostic pose_diagnostic_, velocity_diagnostic_, raw_diagnostic_;
-  const char * calibration_hold_failure_{"none"};  // Diagnostic reason only, not a control latch.
   std::array<double, 6> status_diagnostic_ms_{};
   // Each stream keeps its first unresolved fault across independent file flushes.
   std::int64_t pose_fault_event_ns_{0}, velocity_fault_event_ns_{0}, raw_fault_event_ns_{0};

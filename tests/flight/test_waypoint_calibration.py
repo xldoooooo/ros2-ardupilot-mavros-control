@@ -160,6 +160,42 @@ def test_last_point_and_next_segment(calibration_node, strategy):
                                              h.calibration.OPERATION_NEXT,
                                              h.calibration.OPERATION_FIRST]
     assert len(h.clears) == 2 and not h.captures and not h.land_calls
+    # Independent service endpoints can reply in any order. Compare their fenced requests.
+    h.until(lambda: len(h.stops) == 3 and sum(not req.acquire for req in h.owner_requests) == 3)
+    sources = [req.source_id for req in h.starts]
+    assert len(set(sources)) == 3 and all(sources)
+    assert [req.source_id for req in h.owner_requests if not req.acquire] == sources
+    assert {req.source_id for req in h.owner_requests if req.acquire} == set(sources)
+    assert [req.source_id for req in h.clears] == [sources[0], sources[2]]
+    assert [req.source_id for req in h.stops] == sources
+    assert [req.job_id for req in h.stops] == [f"calibration-job-{i}" for i in (1, 2, 3)]
+    assert all(req.expected_service_instance_id == h.calibration.service_instance_id
+               for req in h.owner_requests + h.clears + h.starts + h.stops)
+    assert [(req.sequence, req.expected_window_revision) for req in h.clears] == [(1, 0), (6, 3)]
+    assert [(req.sequence, req.expected_window_revision, req.expected_extnav_revision)
+            for req in h.starts] == [(2, 1, 0), (4, 2, 1), (7, 4, 2)]
+    assert [req.sequence for req in h.stops] == [3, 5, 8]
+
+
+@pytest.mark.parametrize("avoidance_node", [{"waypoint_hold_seconds": .1}], indirect=True)
+def test_next_rejects_a_replaced_window_before_another_claim(calibration_node):
+    """An intervening window edit cannot silently restart the sequence with FIRST."""
+    from guided_interfaces.msg import CommandResult
+
+    h = calibration_node
+    assert execute(h, [point(), point(1., tag=1)]).accepted
+    h.until(lambda: h.starts and h.status[-1].calibration_job_id == h.calibration.job_id)
+    h.finish_calibration()
+    h.until(lambda: h.status[-1].waypoint_index == 2 and h.stops and
+            any(not req.acquire for req in h.owner_requests))
+    h.calibration.window_revision += 1
+    h.spin(.15)
+    h.position_x = 1.
+    h.until(lambda: "LAND" in h.land_calls and any(r.command == "waypoints" and r.final for r in h.results))
+    result, = [r for r in h.results if r.command == "waypoints" and r.final]
+    assert result.status == CommandResult.STATUS_FAILED and "窗口已失效" in result.message
+    assert len(h.clears) == len(h.starts) == len(h.stops) == 1
+    assert all(req.source_id == h.starts[0].source_id for req in h.owner_requests)
 
 
 @pytest.mark.parametrize("avoidance_node", [{"waypoint_hold_seconds": .1,

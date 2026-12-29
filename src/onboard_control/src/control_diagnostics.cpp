@@ -116,7 +116,7 @@ void OnboardControlNode::record_control_diagnostic(
     vehicle_.velocity.x(), vehicle_.velocity.y(), vehicle_.velocity.z(), roll_, pitch_, yaw_};
   sample.waypoint = waypoint_task_.number();
   sample.mode = flight_.mode_code();
-  sample.calibration_stage = static_cast<unsigned>(calibration_stage_);
+  sample.calibration_stage = static_cast<unsigned>(calibration_.state().stage);
   sample.pose_valid = pose_valid_;
   sample.velocity_valid = velocity_valid_;
   sample.connected = fcu_connected_;
@@ -135,18 +135,19 @@ void OnboardControlNode::record_control_diagnostic(
   sample.status_ms = status_diagnostic_ms_;
   sample.execution_wait_ms = diagnostic_execution_wait_ms_;
   sample.output = output_diagnostic_;
+  const auto & samples = calibration_evidence_.samples();
   sample.raw.receive = raw_diagnostic_;
-  sample.raw.age_ms = age_ms(calibration_odometry_time_);
-  sample.raw.follow_fusion = calibration_follow_fusion_;
-  sample.raw.revision = navigation_extnav_ ? navigation_extnav_->revision : 0;
+  sample.raw.age_ms = age_ms(samples.raw_time);
+  sample.raw.follow_fusion = calibration_.state().follow_fusion;
+  sample.raw.revision = samples.extnav ? samples.extnav->revision : 0;
   const auto copy_text = [](auto & destination, const std::string & source) {
       const auto length = std::min(destination.size() - 1, source.size());
       std::memcpy(destination.data(), source.data(), length);
       return source.size();
     };
-  sample.raw.job_length = copy_text(sample.raw.job, calibration_job_);
-  if (calibration_odometry_) {
-    const auto & odometry = *calibration_odometry_;
+  sample.raw.job_length = copy_text(sample.raw.job, calibration_.state().job);
+  if (samples.raw) {
+    const auto & odometry = *samples.raw;
     const auto & p = odometry.pose.pose.position;
     const auto & v = odometry.twist.twist.linear;
     const auto & q = odometry.pose.pose.orientation;
@@ -217,7 +218,8 @@ void OnboardControlNode::flush_control_diagnostics()
         return received == SteadyTime{} ? -1.0 :
           std::chrono::duration<double, std::milli>(captured - received).count();
       };
-    input_age_ms = {age(last_pose_time_), age(last_velocity_time_), age(calibration_odometry_time_)};
+    const auto & samples = calibration_evidence_.samples();
+    input_age_ms = {age(last_pose_time_), age(last_velocity_time_), age(samples.raw_time)};
     inflight = {attitude_inflight_, status_inflight_};
     for (std::size_t i = 0; i < inflight.size(); ++i) {
       if (!inflight[i]) {continue;}
@@ -236,7 +238,8 @@ void OnboardControlNode::flush_control_diagnostics()
     if (after_raw) {raw_event_ns = std::exchange(raw_fault_event_ns_, 0);}
     timing_count = pending_timing_count_;
     pending_timing_count_ = 0;
-    if (calibration_stage_ == CalibrationStage::kFusion) {
+    const auto & run = calibration_.state();
+    if (run.stage == CalibrationStage::kFusion) {
       const auto now = SteadyClock::now();
       const auto milliseconds = [&now](SteadyTime t) {
           return t == SteadyTime{} ? -1.0 :
@@ -246,17 +249,17 @@ void OnboardControlNode::flush_control_diagnostics()
       fusion = FusionLog{
         std::chrono::duration_cast<std::chrono::nanoseconds>(
           std::chrono::system_clock::now().time_since_epoch()).count(),
-        navigation_extnav_ ? navigation_extnav_->revision : 0,
-        vehicle_.position, reference.position, vehicle_.velocity, calibration_external_velocity_,
-        calibration_control_velocity_, calibration_external_pose_.pose,
-        std::chrono::duration<double>(now - calibration_started_).count(), yaw_, reference.yaw,
-        calibration_control_frame_yaw_, calibration_stable_since_ == SteadyTime{} ? 0.0 :
-        milliseconds(calibration_stable_since_) / 1000.0,
+        samples.extnav ? samples.extnav->revision : 0,
+        vehicle_.position, reference.position, vehicle_.velocity, samples.velocity,
+        calibration_hold_.state().control_velocity, samples.pose.pose,
+        std::chrono::duration<double>(now - run.started).count(), yaw_, reference.yaw,
+        calibration_hold_.state().frame_yaw, run.stable_since == SteadyTime{} ? 0.0 :
+        milliseconds(run.stable_since) / 1000.0,
         {milliseconds(last_pose_time_), milliseconds(last_velocity_time_),
-          milliseconds(calibration_pose_time_), milliseconds(calibration_velocity_time_),
-          milliseconds(calibration_odometry_time_)},
-        {(calibration_pose_stamp_ - calibration_application_stamp_) / 1.e6,
-          (calibration_velocity_stamp_ - calibration_application_stamp_) / 1.e6},
+          milliseconds(samples.pose_time), milliseconds(samples.velocity_time),
+          milliseconds(samples.raw_time)},
+        {(samples.pose_stamp - run.application_stamp) / 1.e6,
+          (samples.velocity_stamp - run.application_stamp) / 1.e6},
         pose_valid_, velocity_valid_};
     }
   }

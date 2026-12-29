@@ -1020,8 +1020,7 @@ void OnboardControlNode::on_execute_waypoints(
   CommandIdentity command{request->source_id, request->sequence, "waypoints"};
   cancel_active_task("旧任务已被新的航点任务覆盖");
   waypoint_task_.accept(requested, request->waypoints, request->local_coordinates);
-  search_enabled_ = request->tag_search_protocol != 0;
-  search_failure_.clear();
+  search_.begin_task(request->tag_search_protocol != 0);
   start_waypoint_task(command, local_waypoints, requested.generator, requested.tracking);
   response->accepted = true;
   response->message = "航点任务已上传至机载执行器";
@@ -1172,9 +1171,7 @@ void OnboardControlNode::start_waypoint_task(
 {
   flight_.start_waypoints(command);
   waypoint_task_.start(waypoints);
-  task_has_calibrated_ = false;
-  task_calibration_instance_.clear();
-  task_calibration_session_.clear();
+  calibration_.begin_task();
   segment_.select(reference_generator);
   active_tracking_controller_ = tracking_controller;
   segment_.prepare(waypoint_reference_parameters(
@@ -1321,10 +1318,10 @@ void OnboardControlNode::activate_tracking_controller(const TrackingControllerTy
 void OnboardControlNode::reset_waypoint_reference_state()
 {
   clear_tag_search();
-  search_enabled_ = false;
+  search_.disable();
   stop_line();
-  if (calibration_stage_ != CalibrationStage::kIdle) {
-    calibration_detail_ = "自动校准已停止：航点控制已被接管";
+  if (calibration_.active()) {
+    calibration_.taken_over();
     stop_waypoint_calibration();
   }
   segment_.clear_join();
@@ -1344,7 +1341,7 @@ void OnboardControlNode::initialize_waypoint_segment()
     waypoint.position.x, waypoint.position.y, waypoint.position.z);
   segment_.anchor({target, waypoint.yaw});
   Eigen::Vector3d start = reference_state_.current().position;
-  if (search_enabled_ && waypoint.is_calibration) {prepare_tag_search(start);}
+  if (search_.enabled() && waypoint.is_calibration) {prepare_tag_search(start);}
   if (line_active_) {
     start.head<2>() = line_reference_.generator_start(line_input(SteadyClock::now()), start.head<2>());
   }
@@ -1391,7 +1388,7 @@ void OnboardControlNode::cancel_active_task(const std::string & reason)
 
 void OnboardControlNode::fail_active_task(const std::string & reason, const bool request_land)
 {
-  if (search_.id >= 0) {search_failure_ = "Tag " + std::to_string(search_.id) + "：" + reason;}
+  search_.failed(reason);
   stop_waypoint_calibration();
   const CommandIdentity failed = flight_.command();
   release_task_state(TaskExit::kFailed);
@@ -1957,8 +1954,8 @@ void OnboardControlNode::update_waypoint_executor(
     return;
   }
 
-  if (!search_.token.empty()) {update_tag_watch(now);}
-  if (calibration_stage_ != CalibrationStage::kIdle) {
+  if (!search_.visit().token.empty()) {update_tag_watch(now);}
+  if (calibration_.active()) {
     if (line_active_) {line_reference_.observe_raw(raw_observation(now));}
     update_waypoint_calibration(now, dt_seconds);
     return;
@@ -2195,10 +2192,10 @@ void OnboardControlNode::publish_attitude_setpoint(
     use_output_jerk = failsafe_hold_output_jerk_;
   }
   VehicleKinematics control_vehicle = vehicle_;
-  if (calibration_stage_ != CalibrationStage::kIdle && calibration_follow_fusion_) {
+  if (calibration_.active() && calibration_.state().follow_fusion) {
     // Raw-Odin physical velocity is already rotated into the current FCU control axes.
     // Do not use the independently corrected extnav axes while yaw fusion is still pending.
-    control_vehicle.velocity.head<2>() = calibration_control_velocity_.head<2>();
+    control_vehicle.velocity.head<2>() = calibration_hold_.state().control_velocity.head<2>();
   }
   const ControlOutput output = controller_.compute(
     control_vehicle, reference_state_.current(), dt_seconds, use_acceleration_feedforward, use_output_jerk);
@@ -2300,9 +2297,9 @@ void OnboardControlNode::fill_mission_status(
   message.line_follow_protocol = guided_interfaces::msg::ControlStatus::LINE_FOLLOW_PROTOCOL;
   message.line_follow_detail = line_detail(now);
   fill_tag_search(message);
-  message.calibration_active = calibration_stage_ != CalibrationStage::kIdle;
-  message.calibration_job_id = calibration_job_;
-  message.calibration_detail = calibration_detail_;
+  message.calibration_active = calibration_.active();
+  message.calibration_job_id = calibration_.state().job;
+  message.calibration_detail = calibration_.state().detail;
   fill_navigation_status(message, now);
 }
 
@@ -2359,7 +2356,7 @@ void OnboardControlNode::fill_control_status(
   message.target_yaw = reference.yaw;
   message.target_yaw_rate = reference_state_.yaw_rate();
   message.active_reference_generator = static_cast<std::uint8_t>(
-    search_.motion ? segment_.search_method() : segment_.method());
+    search_.has_motion() ? segment_.search_method() : segment_.method());
   if (waypoint_task_.strategy() == 1 && flight_.task() == ActiveTask::kWaypoint) {
     message.active_reference_generator = guided_interfaces::msg::ControlStatus::REFERENCE_PLANNER_TRAJECTORY;
   }
@@ -2526,8 +2523,9 @@ void OnboardControlNode::publish_waypoint_capture(
 bool OnboardControlNode::origin_height_ready(SteadyTime now, std::string & reason)
 {
   if (origin_height_tolerance_m_ == 0.0) {return true;}
-  const auto oldest = std::min(last_pose_time_, calibration_pose_time_);
-  const double external_z = calibration_external_pose_.pose.position.z;
+  const auto & samples = calibration_evidence_.samples();
+  const auto oldest = std::min(last_pose_time_, samples.pose_time);
+  const double external_z = samples.pose.pose.position.z;
   if (!fcu_connected_ || !pose_valid_ || oldest == SteadyTime{} || !std::isfinite(external_z) ||
     std::chrono::duration<double>(now - oldest).count() > pose_timeout_seconds_)
   {
