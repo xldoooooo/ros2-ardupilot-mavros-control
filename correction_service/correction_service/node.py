@@ -1088,7 +1088,14 @@ class CorrectionServiceNode(Node):
             failure = str(exc)
         finally:
             job.lifecycle.capture_closed(self._stop_odometry_capture())
-        if failure or not job.lifecycle.snapshot().resources_released:
+        facts = job.lifecycle.snapshot()
+        if failure and facts.resources_released and not facts.user_stop:
+            # 等待 raw 时可能刚收到上次提交的状态，这时无需重发或再等一轮。
+            with self._lock:
+                if confirmed := self._retry_evidence_locked(job):
+                    self._apply_and_finalize(job, confirmed=confirmed)
+                    return
+        if failure or not facts.resources_released:
             job.application.reject_before_apply()
             self._finish_job(job, success=False, message=failure or "Odin 订阅清理失败")
             return
@@ -1377,6 +1384,16 @@ class CorrectionServiceNode(Node):
             and (window.pending is None or window.pending.application_job_id == candidate.application_job_id)
         )
 
+    def _retry_evidence_locked(self, job: _Job) -> _ApplicationOutcome | None:
+        """仅凭原 CAS 之后、同一未决候选的新鲜权威状态确认旧提交。"""
+        attempt = job.application.snapshot()
+        if not attempt.retrying_unknown:
+            return None
+        candidate = attempt.require_candidate()
+        if not self._extnav.matches(candidate, job.base_revision, self.EXTNAV_STATUS_MAX_AGE_S):
+            return None
+        return reconciliation_outcome(candidate, "核查历史提交", confirmed_revision=self._extnav.revision)
+
     def _apply_and_finalize(self, job: _Job, *, confirmed: _ApplicationOutcome | None = None) -> None:
         """资源释放后提交冻结候选，并按 ACK/status/unknown 分别落账。"""
         application = job.application
@@ -1393,6 +1410,9 @@ class CorrectionServiceNode(Node):
         else:
             outcome = self._apply_to_extnav(job)
         with self._lock:
+            # 发现服务或等待回执期间，原请求的状态可能已到达。
+            if outcome.state == "unknown":
+                outcome = self._retry_evidence_locked(job) or outcome
             candidate = application.resolve(outcome)
             attempt = application.snapshot()
             # 只允许本次安装的 pending 写回。即使 A 的 ACK 有效，也不能复活 B 已清空的窗口。
@@ -1494,6 +1514,8 @@ class CorrectionServiceNode(Node):
             )
             if failure is not None:
                 return failure
+            if candidate.aged(time.monotonic(), self.config.window):
+                return attempt.before_send_failure("候选在发送前已过期，未发送新的 extnav 请求")
             try:
                 future = self._set_client.call_async(request)
             except Exception as exc:  # noqa: BLE001 - 发送抛异常不能证明远端未收到

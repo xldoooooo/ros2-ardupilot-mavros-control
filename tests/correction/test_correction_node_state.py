@@ -1152,6 +1152,58 @@ def test_unknown_retry_preserves_initial_revision_and_reconciles_without_writing
     assert window.successful_calibrations == window.revision == 1
 
 
+@pytest.mark.parametrize("arrival", ["raw", "discovery", "expiry"])
+def test_unknown_retry_rechecks_evidence_and_age_after_waits(correction_node, monkeypatch, arrival):
+    """重试等 raw 或服务期间可能出现原请求的证据，候选也可能在真正发送前过期。"""
+    from correction_service import node as service
+
+    node = correction_node
+    candidate = _candidate(node)
+    node._window.application_unknown(candidate)
+    node._set_client = _FakeSetClient(_ImmediateFuture(SimpleNamespace(
+        accepted=True, applied=True, odin_session_id="odin-a", revision=1, message="sent",
+    )))
+    results = []
+    node._result_pub = SimpleNamespace(publish=results.append)
+    monkeypatch.setattr(node, "_start_odometry_capture", lambda: None)
+
+    def applied():
+        """提供原 job 严格递增且全部数值匹配的权威状态。"""
+        node._extnav = replace(
+            node._extnav, revision=1, correction_valid=True, applied_job_id=candidate.application_job_id,
+            correction_x_m=candidate.x_m, correction_y_m=candidate.y_m, correction_yaw_rad=candidate.yaw_rad,
+        )
+
+    def raw(_job):
+        """新鲜 raw 和状态可以独立到达。"""
+        node._latest_raw_transform = np.eye(4)
+        node._raw_received_monotonic = time.monotonic()
+        if arrival == "raw":
+            applied()
+
+    def discover(timeout_sec):
+        """只推进候选年龄，保留真实等待线程和新鲜权威状态。"""
+        if arrival == "discovery":
+            applied()
+        elif arrival == "expiry":
+            now = candidate.created_monotonic + node.config.window.candidate_max_age_seconds + 1.
+            monkeypatch.setattr(service, "time", SimpleNamespace(monotonic=lambda: now))
+        return True
+
+    monkeypatch.setattr(node, "_await_fresh_odometry", raw)
+    node._set_client.wait_for_service = discover
+    assert _retry_pending(node, 1).accepted
+    assert not node._set_client.requests
+    result, = results
+    window = node._window.snapshot()
+    if arrival == "expiry":
+        assert result.application_state_text == "unknown" and "过期" in result.message
+        assert window.pending.expected_extnav_revision == 0 and not window.saved
+    else:
+        assert result.success and result.application_confirmed_by_status and result.extnav_revision == 1
+        assert window.pending is None and window.revision == window.successful_calibrations == 1
+
+
 @pytest.mark.parametrize("failure", ["capture", "raw", "stop"])
 def test_unknown_preflight_failure_does_not_mask_pending(correction_node, monkeypatch, failure):
     """未知重试尚未再次发出就失败，可靠结果、当前状态和未决窗口必须一致。"""
