@@ -559,7 +559,7 @@ def test_control_status_preserves_authoritative_calibration_fields() -> None:
 @pytest.mark.parametrize("failure", [
     "timeout", "rejected", "mismatch", "new_instance", "revision", "authority", "takeover", "conflict",
     "missing_fingerprint", "invalid_window", "unsupported_search", "land_during_encoding",
-    "release_during_encoding",
+    "release_during_encoding", "cancel", "land",
 ])
 def test_failed_tag_upload_does_not_submit_waypoints(failure):
     """失败、冲突或接管不能续发原航点。只使用内存 future 和 ROS 数据类型。"""
@@ -631,6 +631,10 @@ def test_failed_tag_upload_does_not_submit_waypoints(failure):
         controller._state._snapshot = replace(controller._state._snapshot, control_authority=False)
     elif failure == "takeover":
         controller.request_hover()
+    elif failure == "cancel":
+        controller.reset_controls()
+    elif failure == "land":
+        controller.request_land()
     elif failure in ("land_during_encoding", "release_during_encoding"):
         from guided_interfaces.msg import Waypoint as RosWaypoint
         from guided_interfaces.srv import ExecuteWaypoints
@@ -663,7 +667,9 @@ def test_failed_tag_upload_does_not_submit_waypoints(failure):
         assert "Tag 已保存" in result.message
     if failure == "takeover":
         assert len(flights) == 1 and flights[0].command == FlightCommand.Request.COMMAND_HOVER
-    elif failure == "land_during_encoding":
+    elif failure == "cancel":
+        assert len(flights) == 1 and flights[0].command == FlightCommand.Request.COMMAND_CANCEL
+    elif failure in ("land", "land_during_encoding"):
         assert len(flights) == 1 and flights[0].command == FlightCommand.Request.COMMAND_LAND
     else:
         assert not flights
