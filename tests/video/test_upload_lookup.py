@@ -160,3 +160,35 @@ def test_verified_active_lookup_decodes_one_row(queue):
         queue._active_record_id = 'missing'
         queue._check_active()
         decode.assert_not_called()
+
+
+def test_active_lookup_observes_a_second_start_during_the_read(queue, caplog):
+    """A concurrent legacy writer can invalidate the session without touching the active row."""
+    queue.enqueue_event('session_start', 'active')
+    queue._check_active()
+    duplicate = dict(id='second', aircraft_id='test', session_id='active', kind='event',
+                     event='session_start', state='queued', created_at=3)
+    with closing(sqlite3.connect(queue.root / 'uploads.sqlite3')) as writer:
+        def before_lookup(sql):
+            if sql.startswith('SELECT CAST(data AS BLOB)'):
+                with writer:
+                    writer.execute('INSERT INTO uploads VALUES (?, ?)', ('second', json.dumps(duplicate)))
+
+        queue.db.set_trace_callback(before_lookup)
+        try:
+            with pytest.raises(RuntimeError, match='does not belong exclusively'):
+                queue._check_active()
+        finally:
+            queue.db.set_trace_callback(None)
+
+        assert queue.delivery_sessions() == ['other']
+        with patch.object(json, 'loads', wraps=json.loads) as decode:
+            with pytest.raises(RuntimeError, match='does not belong exclusively'):
+                queue._check_active()
+            assert decode.call_count == 1
+        assert [row['id'] for row in queue.records(for_notice=True)] == ['id-other']
+        assert sum('重复开始' in message for message in caplog.messages) == 1
+        with writer:
+            writer.execute("DELETE FROM uploads WHERE id='second'")
+        queue._check_active()
+        assert queue.delivery_sessions() == ['active', 'other']
