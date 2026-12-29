@@ -548,3 +548,14 @@ def test_boot_timestamp_without_receipt_history_cannot_substitute_tick_time():
     assert geometry["observed_at"] == pytest.approx([0., 0.])
     assert estimator.time_source == "arrival_history"
     assert estimator.sync_delta_ms == pytest.approx(10.)
+
+
+def test_replayed_raw_stamp_does_not_relocate_a_tape_observation():
+    """A changed duplicate cannot revise the image pose. The native reference owns the guard."""
+    estimator = Estimator(K, np.zeros(5), MOUNT)
+    observe(estimator, T0)
+    second = T0 + DT
+    estimator.push(state(second))
+    _, proposal, _ = observe(estimator, second + 10_000_000,
+                             raw_ns=second, raw=[0., .13, 1.025])
+    assert proposal["observed_at"] == [0., 0.]
