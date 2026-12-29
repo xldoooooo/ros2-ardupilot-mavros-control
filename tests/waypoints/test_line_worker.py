@@ -13,10 +13,8 @@ import pytest
 
 from line_follow import recording, worker
 from line_follow.config import LineSettings, load_settings
-from tests.support.line_geometry import K, MOUNT, SHAPE, packet, state
+from tests.support.line_geometry import PROFILE, packet, state
 
-PROFILE = SimpleNamespace(intrinsics=SimpleNamespace(
-    width=SHAPE[1], height=SHAPE[0], camera_matrix=K, distortion=np.zeros(5)), t_fcu_camera=MOUNT)
 START = 1_800_000_000_000_000_000  # Acquisition clock, intentionally unrelated to device uptime.
 
 
@@ -82,6 +80,33 @@ def test_confirmation_depends_on_acquisition_gap_and_recovers():
             assert seed["stamp_ns"] == stamp
         else:
             assert "geometry" not in result and result["reason"] == "等待连续观测确认"
+
+
+def test_vision_sends_one_compact_packet_and_drops_on_backpressure():
+    """The acquisition stamp survives UTF-8 serialization and a full socket never queues a retry."""
+    vision = worker.Vision(PROFILE)
+    data = state(START)
+    vision.estimator.push(data)
+    reply = vision.process(packet(False), START, data)
+    server, client = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    with server, client:
+        assert worker.send(client, reply)
+        assert server.recv(4096) == (
+            '{"task":1,"segment":2,"generation":7,"session":"odin-a","revision":0,'
+            '"stamp_ns":1800000000000000000,"reason":"未见黑线"}').encode()
+        client.setblocking(False)
+        client.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 8192)
+        with pytest.raises(BlockingIOError):
+            while True:
+                client.send(b"x" * 4096)
+        for i in (1, 2):
+            stamp = START + i * 80_000_000
+            data = state(stamp)
+            vision.estimator.push(data)
+            reply = vision.process(packet(), stamp, data)
+        assert reply["geometry"]["stamp_ns"] == stamp
+        assert not worker.send(client, reply)
+        assert stamp in vision.estimator._pending and vision.estimator._history is None
 
 
 def test_decoded_and_packet_inputs_match_history_and_failures():

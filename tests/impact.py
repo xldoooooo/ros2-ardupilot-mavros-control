@@ -66,9 +66,13 @@ CHECKS = {
             "tests/video/test_downcam_panel.py", "tests/correction/test_correction_panel.py"),
     "configuration": ("tests/runtime/test_project_configuration.py",),
     "shared-camera": ("tests/correction/test_shared_camera.py",),
+    "calibration-reader": (
+        "tests/correction/test_correction_node_state.py::test_sitl_image_observer_reads_the_current_job",
+    ),
     # 跨进程依赖 extnav 和原生采集，不能让单跑飞行组也依赖它们。
     "odometry-chain": ("tests/test_odometry_chain.py",),
     "line-samples": (
+        "tests/flight/test_line_executor.py::test_synthetic_vision_proposal_round_trips_through_controller",
         "tests/waypoints/test_line_geometry.py", "tests/waypoints/test_line_worker.py",
         "tests/visual_simulation/test_line.py::test_replay_confirmed_geometry_and_source_link",
     ),
@@ -90,6 +94,7 @@ SELF_TESTS = ("tests/test_selection.py", "tests/test_build_native.py", "tests/te
 # 同一个文件可命中多条规则，取并集；跨模块调用点必须包含消费方闭环。
 RULES = {
     "visual_simulation/*": ("visual_simulation",),
+    "visual_simulation/sitl/calibration.py": ("calibration-reader",),
     "ground_station.py": ("runtime", "ground-gui"),
     "requirements-gui.txt": ("runtime", "upstream"),
     "ground_station_core/bootstrap.py": ("runtime",),
@@ -229,6 +234,7 @@ RULES = {
     "src/onboard_control/src/tag_search*.cpp": ("flight", "waypoints", "visual_simulation"),
     "src/onboard_control/include/onboard_control/tag_search.hpp": ("flight", "waypoints"),
     "src/onboard_control/src/line_*.cpp": ("flight", "waypoints", "visual_simulation"),
+    "src/onboard_control/src/line_*.hpp": ("flight", "waypoints", "visual_simulation"),
     "src/onboard_control/include/onboard_control/line_*.hpp": ("flight", "waypoints", "visual_simulation"),
     "src/onboard_control/test/test_line_reference.cpp": ("waypoints",),
     "src/onboard_control/test/test_navigation_frame.cpp": ("waypoints",),
