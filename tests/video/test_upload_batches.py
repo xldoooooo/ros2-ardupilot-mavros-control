@@ -205,7 +205,15 @@ def test_oversized_history_uses_bounded_posts_and_survives_an_interrupted_snapsh
         sync_history(service, disconnect)
         assert 'link interrupted' in service.error
         assert 0 < len(media.inventory()['records']) < len(expected)
-        requests = sync_history(service)
+        warnings = []
+
+        def retry(request, **options):
+            if request.selector == '/api/uploads':
+                warnings.append(service.error)
+            return urlopen(request, **options)
+
+        requests = sync_history(service, retry)
+        assert warnings and all('link interrupted' in warning for warning in warnings)
         assert not service.error
         assert all(len(request.data) <= 1024 * 1024 for request in requests)
         assert sum(request.selector == '/api/uploads' for request in requests) >= 2
@@ -308,3 +316,23 @@ def test_shutdown_between_batches_drops_pending_bytes_without_replaying_the_old_
         assert media.delivery_status('uav002', before)['ended_at']
         assert media.sessions['uav002']['session_id'] == service.session['session_id'] != before
         assert 0 < len(media.inventory()['records']) < 4096
+
+
+@pytest.mark.integration
+def test_exact_one_mib_legacy_body_fits_then_one_more_byte_negotiates_batches(tmp_path):
+    """Count the real escaped metadata and session envelope at the HTTP boundary."""
+    with receiver(tmp_path) as (media, url), sender(tmp_path, url) as service:
+        service.begin('gui')
+        row = upload('padded', state='cache_deleted', metadata={'text': '图"\n'})
+        service.queue._save(row)
+        initial, = sync_history(service)
+        row['metadata']['text'] += 'x' * (1024 * 1024 - len(initial.data))
+        service.queue._save(row)
+        full, = sync_history(service)
+        assert len(full.data) == 1024 * 1024 and full.selector == '/api/session'
+        row['metadata']['text'] += 'x'
+        service.queue._save(row)
+        requests = sync_history(service)
+        assert [r.selector for r in requests] == ['/api/session', '/api/uploads']
+        assert all(len(r.data) <= 1024 * 1024 for r in requests)
+        assert not service.error and media.inventory()['records'][0]['metadata'] == row['metadata']
