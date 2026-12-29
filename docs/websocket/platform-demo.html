@@ -174,27 +174,62 @@ dialog .box-head{padding:16px 22px;border-bottom:1px solid var(--rule)}
 .notice.error{background:#fff1ea;color:#9d431c}
 .dialog-foot{display:flex;justify-content:flex-end;align-items:center;gap:10px;padding:16px 22px;border-top:1px solid var(--rule);background:white}
 .dialog-foot .link{margin-right:auto}
-dialog:has(.route-editor){width:min(940px,96%)}
+dialog:has(.route-editor){width:min(1200px,97%)}
 @media screen{
- dialog:has(.route-editor) .dialog-foot{position:sticky;bottom:0}
+ dialog:has(.route-editor) .dialog-foot{position:sticky;bottom:0;z-index:2}
 }
-.route-editor{display:grid;grid-template-columns:minmax(0,1.9fr) minmax(236px,1fr);gap:22px}
-.route-editor section{display:flex;flex-direction:column;gap:13px;min-width:0}
-.route-editor p{font-size:13px;color:var(--sub);line-height:1.7}
+.route-editor{display:grid;grid-template-columns:minmax(0,1.16fr) minmax(420px,1fr);gap:20px}
+.route-editor section{display:flex;flex-direction:column;gap:12px;min-width:0}
+.route-editor p,.site-info{font-size:13px;color:var(--sub);line-height:1.7}
 .route-editor .actions{gap:13px;font-size:13px;flex-wrap:wrap}
 .route-editor h3{overflow-wrap:anywhere}
-.route-canvas{border-radius:9px;border:1px solid var(--rule);background:#f5f9ff}
-.route-canvas svg{width:100%}
+.route-canvas{border-radius:9px;border:1px solid var(--rule);background:#f5f9ff;position:relative}
+.route-canvas svg{width:100%;max-height:48vh}
 #drawing svg{cursor:crosshair;touch-action:manipulation}
-.route-editor .notice{margin-top:auto}
-.route-editor .steps{gap:15px;display:grid}
-.steps b{display:block;margin-bottom:3px}
+#drawing [data-index]{cursor:pointer}
+.route-editor .notice{padding:9px 12px;scroll-margin-bottom:95px}
 .route-editor .actions button:disabled{opacity:.4}
-@media screen and (max-width:760px){
- .route-editor{grid-template-columns:1fr;gap:16px}
+.route-meta{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;padding-bottom:13px;border-bottom:1px solid var(--rule)}
+.frame-tag{color:#2653a9;font-weight:550;background:#edf4ff;padding:5px 9px;border-radius:6px;font-size:13px}
+#position{font:600 13px/1.6 Consolas,monospace;color:#144dc9;white-space:pre}
+/* 窄屏为读数单独留一行，避免指针进入时底图移位。 */
+@media screen and (max-width:480px){
+ .route-editor .between:has(#position){flex-direction:column;align-items:start;gap:2px}
+ .route-meta>.row{display:block}
+}
+#point-rows{max-height:clamp(180px,30vh,340px);overflow:auto;scrollbar-width:thin}
+.coord-table{border:1px solid var(--rule);border-radius:8px;overflow:hidden;min-width:0}
+.coord{display:grid;align-items:center;gap:6px;grid-template-columns:38px repeat(2,minmax(0,1fr)) 28px;padding:6px 9px;font-size:13px;text-align:center}
+.coord.flight{grid-template-columns:38px repeat(4,minmax(0,1fr)) 50px}
+.coord.heading{padding-block:9px;background:#edf3fb;color:#486482;font-size:12px}
+.coord+.coord{border-top:1px solid #e6edf6}
+.coord.active{background:#ecf4ff;box-shadow:inset 3px 0 var(--brand)}
+.coord .point-no{padding:4px;color:#2653a9;font-weight:650}
+.coord.active .point-no{background:var(--brand);color:white;border-radius:6px}
+.coord input[type=number]{letter-spacing:-.01em;appearance:textfield;min-height:30px;text-align:center;font-size:13px;padding:5px 1px;border-color:#d7e2ee;border-radius:4px}
+.coord input::-webkit-inner-spin-button{appearance:none}
+.coord input:invalid{border-color:#d46841;background:#fff7ea}
+.coord input[readonly]{background:none;border-color:transparent}
+.coord button:disabled{opacity:.38}
+.route-editor .row,.dialog-foot{flex-wrap:wrap}
+.point-controls{display:flex;align-items:center;gap:12px;font-size:13px;flex-wrap:wrap}
+.point-controls button:first-child{margin-right:auto}
+.site-info{border-radius:8px;background:#f5f8fc;padding:10px 13px;overflow-wrap:anywhere}
+.site-info b{color:var(--ink)}
+.site-info .mono{color:#174fc7}
+#check-state label{display:flex;align-items:center;margin-top:7px;cursor:pointer}
+#check-state input{width:16px;min-height:16px;flex-shrink:0}
+.ground-row{display:flex;justify-content:space-between;align-items:center;gap:15px;padding:11px;border-radius:8px;background:#f3f7fc}
+.ground-row div{min-width:0;overflow-wrap:anywhere}
+.ground-row small{display:block}
+.frame-choice{width:100%;padding:7px;font-size:13px}
+@media screen and (max-width:930px){
+ .route-editor{grid-template-columns:minmax(0,1fr);gap:14px}
  .route-editor section{gap:9px}
- .route-editor .steps{gap:7px}
- .route-editor .notice{margin:0}
+ .route-canvas svg{max-height:38vh}
+ .coord{gap:3px;padding-inline:4px}
+ .coord.flight{grid-template-columns:26px repeat(4,minmax(0,1fr)) 38px}
+ .coord input[type=number],.coord.flight,.coord.heading{font-size:12px}
 }
 .parameters{display:grid;gap:10px;grid-template-columns:repeat(2,minmax(0,1fr))}
 .parameters div{display:grid;gap:3px;overflow-wrap:anywhere}
@@ -337,7 +372,7 @@ const workshops={
  'FY-W01':'1 号车间','FY-W02':'2 号车间','FY-W03':'3 号车间',
  'JD-W01':'1 号车间','JD-W02':'2 号车间'
 };
-// 航线由现场分站发布，最后一项为预设形状编号或手绘的示意点数组。
+// 航线由现场分站发布，最后一项为预设形状编号或现场发布的航线快照。
 const stations=[
  {id:'ST001',scene:'FY-W01',name:'西区地面站',routes:[['R001','日常巡检',3,8,0],['R003','北侧苗床巡检',2,5,1],['R004','通道巡检',1,4,2]]},
  {id:'ST003',scene:'FY-W01',name:'东区地面站',routes:[['R005','东区全线巡检',2,9,0],['R006','东侧苗床巡检',1,6,1]]},
@@ -376,7 +411,30 @@ let serial=201;
 // 演示内统一分配新编号，待确认的线路与可派单清单分开保留。
 let nextRoute=Math.max(...stations.flatMap(s=>s.routes.map(r=>Number(r[0].slice(1)))))+1;
 const pendingRoutes=new Map();
-let drawing=[];
+let editor=null;
+// 场地由车间选择，同一车间的所有站共享原点。尺寸及对齐参数仅用于离线示例。
+const sites=Object.fromEntries(Object.keys(workshops).map(scene=>[scene,{
+ id:scene+'-SITE',revision:1,width:65,depth:41,origin:'前左角 A1 柱地面标记',
+ map:scene+'-MAP-01',alignment:1,offset:[42,-1,0.2],angle:90
+}]));
+const site=()=>sites[current.scene];
+// 现场地图或登记版本变更后，旧执行副本必须重新核验。
+const sameBinding=(a,b)=>a.id===b.id&&a.revision===b.revision&&a.map===b.map&&a.alignment===b.alignment;
+const staleRoute=(s,r)=>r[4]?.frame&&!sameBinding(r[4].frame,sites[s.scene]);
+const fixed=n=>n.toFixed(2);
+const round2=n=>Number(fixed(n));
+const frameName=f=>f.id+' · v'+f.revision;
+// 示意底图内部用 650 × 410 的 SVG 坐标，业务点只保存米制数值。
+const toSite=([u,v])=>({x:round2(u*site().width/650),y:round2((410-v)*site().depth/410)});
+const toDrawing=(p,f=site())=>[p.x*650/f.width,410-p.y*410/f.depth];
+const inside=(p,f=site())=>Number.isFinite(p.x)&&Number.isFinite(p.y)&&p.x>=0&&p.x<=f.width&&p.y>=0&&p.y<=f.depth;
+
+// 仅演示两套已调平坐标系之间的刚体变换，绝不写入飞机或现场配置。
+function toTask(p,f){
+ const a=f.angle*Math.PI/180,c=Math.cos(a),s=Math.sin(a),[dx,dy,dz]=f.offset;
+ return {x:round2(c*p.x-s*p.y+dx),y:round2(s*p.x+c*p.y+dy),
+  z:round2(p.z+dz),yaw:round2((p.yaw+f.angle+540)%360-180)};
+}
 const live=id=>tasks.find(t=>t.station===id&&['accepted','running'].includes(t.state));
 function stationStatus(s){
  if(s.maintenance)return badge('维护中','orange');
@@ -389,7 +447,7 @@ function notify(text){
 
 // 坐标只供 SVG 预览。每条航线的预览、缩略图和点位数共用同一组示意点。
 function pathFor(s,r){
- if(Array.isArray(r[4]))return r[4];
+ if(r[4]?.flight)return r[4].flight.map(p=>toDrawing(p,r[4].frame));
  const both=inRoom(s.scene).length>1;
  const west=[22,99,176,253],east=[397,474,551,628];
  const lanes=both?(inRoom(s.scene)[0]===s?west:east):[...west,...east];
@@ -420,7 +478,7 @@ function layoutMap(preview=null){
   return (topView?'':poly([[x,y],[x,y+d],[x,y+d,z],[x,y,z]],side)+poly([[x,y+d],[x+w,y+d],[x+w,y+d,z],[x,y+d,z]],front))
    +rect(x,y,w,d,z,top,'#ffffffac');
  }
- let art=`<svg viewBox="${preview!==null?'-15 -15 680 454':'0 0 930 476'}" role="group" aria-label="${titleOf(current)}航线示意图">
+ let art=`<svg viewBox="${preview!==null?'-51 -28 745 495':'0 0 930 476'}" role="group" aria-label="${titleOf(current)}航线示意图">
  <defs>
   <linearGradient id="${prefix}floor" x2=".35" y2="1"><stop stop-color="#e1ebf5"/><stop offset="1" stop-color="#d6e3f0"/></linearGradient>
   <linearGradient id="${prefix}rear" x2="0" y2="1"><stop stop-color="#f9fcff"/><stop offset="1" stop-color="#b4cbe2"/></linearGradient>
@@ -464,20 +522,35 @@ function layoutMap(preview=null){
   art+=block(x,377,28,19,27,'#f6fbff','#8ba7bb','#6c8fab');
   for(let i=0;i<3;i++)art+=edge([x+6,381+i*4,28],[x+22,381+i*4,28],'#a6bcd0',2);
  }
- const route=(preview??pathFor(current,selectedRoute())).map(([x,y])=>project([x,y,21]));
+ const frame=preview&&editor.readonly?editor.item.frame:site();
+ if(preview)art+=rulers(frame);
+ else{
+  const [ox,oy]=project([0,410,9]);
+  art+=`<g transform="translate(${ox} ${oy})"><circle r="7" fill="#e97231" stroke="white" stroke-width="3"/>
+    <text x="-9" y="21" fill="#214577" text-anchor="end" font-size="16" font-weight="650">O (0, 0)</text></g>`;
+ }
+ const route=preview?preview.map(p=>inside(p,frame)?toDrawing(p,frame):null):pathFor(current,selectedRoute()).map(([x,y])=>project([x,y,21]));
  const track=route.join(' ');
- if(route.length>1)art+=`<polyline points="${track}" fill="none" stroke="#fff" stroke-width="10" stroke-linejoin="round"/>
+ if(route.length>1&&route.every(Boolean))art+=`<polyline points="${track}" fill="none" stroke="#fff" stroke-width="10" stroke-linejoin="round"/>
  <polyline points="${track}" fill="none" stroke="#185bfa" stroke-width="5" stroke-linejoin="round"/>`;
- route.forEach(([x,y],i)=>{
-  const [u,v]=route[(i+1)%route.length],angle=Math.atan2(v-y,u-x)*180/Math.PI;
+ route.forEach((point,i)=>{
+  if(!point)return;
+  const [x,y]=point,[u,v]=route[i+1]??point,angle=Math.atan2(v-y,u-x)*180/Math.PI;
   if(i<route.length-1&&Math.hypot(v-y,u-x)>53)art+=`<path d="M-6 -6 6 0 -6 6" transform="translate(${(u+x)/2} ${(v+y)/2}) rotate(${angle})" fill="#185bfa" stroke="#185bfa" stroke-width="2" stroke-linejoin="round"/>`;
-  art+=`<circle cx="${x}" cy="${y}" r="12" fill="#fff" stroke="#1757e7" stroke-width="3"/><text x="${x}" y="${y+5}" text-anchor="middle" font-family="Arial" font-size="14" font-weight="700" fill="#134acb">${i+1}</text>`;
+  const selected=preview&&editor.active===i;
+  const transit=preview?preview[i].source===null:selectedRoute()[4]?.flight?.[i].source===null;
+  const color=transit?'#af6200':'#1757e7';
+  if(selected&&Number.isFinite(preview[i].yaw)){
+   art+=`<path transform="translate(${x} ${y}) rotate(${-preview[i].yaw})" d="M17 -8 36 0 17 8Z" fill="${color}" stroke="white" stroke-width="2"/>`;
+  }
+  art+=`<g ${preview?`data-index="${i}"`:''}><circle cx="${x}" cy="${y}" r="${selected?15:12}" fill="${selected?color:'white'}" stroke="${color}" stroke-width="3"/><text x="${x}" y="${y+5}" text-anchor="middle" font-family="Arial" font-size="14" font-weight="700" fill="${selected?'white':color}">${i+1}</text></g>`;
  });
  const group=inRoom(current.scene);
  group.forEach((s,i)=>{
   const x0=group.length===1?325:148+(354*i)/(group.length-1);
   const [x,y]=project([x0,388,10]),on=s===current,color=on?'#1759e5':'#385371';
   const marker=preview===null?`class="home" role="button" tabindex="0" data-act="station" data-id="${s.id}" aria-label="选择${s.name}"`:'';
+  if(preview)return;
   art+=`<g ${marker} transform="translate(${x} ${y})">
    <ellipse rx="29" ry="12" fill="${color}30"/><ellipse rx="15" ry="7" fill="white" stroke="${color}" stroke-width="3"/>
    <path d="M-7 13 0 1 7 13" fill="${color}"/>
@@ -485,7 +558,26 @@ function layoutMap(preview=null){
    <g transform="translate(-43,16)" fill="none" stroke="white" stroke-width="1.9" stroke-linecap="round">${symbols.station}</g>
    <text x="10" y="33" font-size="18" fill="white" font-weight="650" text-anchor="middle">${s.id}</text></g>`;
  });
+ if(preview)art+='<path id="crosshair" fill="none" stroke="#123d78" stroke-dasharray="6 4" stroke-width="1.6" pointer-events="none"/>';
  return art+'</svg>';
+}
+
+// 刻度从左下角递增，独立于浏览器窗口和 SVG 缩放比例。
+function rulers(f){
+ let art='<g fill="#395272" text-anchor="middle" font-size="14" font-weight="550">';
+ for(let x=5;x<=f.width;x+=5){
+  const [u]=toDrawing({x,y:0},f);
+  art+=`<path d="M${u} 0V417" stroke="#37537b" opacity=".23" stroke-dasharray="3 5"/><text x="${u}" y="437">${x}</text>`;
+ }
+ for(let y=5;y<=f.depth;y+=5){
+  const [,v]=toDrawing({x:0,y},f);
+  art+=`<path d="M-6 ${v}H650" stroke="#37537b" opacity=".23" stroke-dasharray="3 5"/><text x="-25" y="${v+5}">${y}</text>`;
+ }
+ return art+`<path d="M0 -10V410H668" fill="none" stroke="#1652ba" stroke-width="3"/>
+  <path d="M-7 0 0 -13 7 0M662 403l14 7-14 7" fill="#1652ba"/>
+  <circle cy="410" r="7" fill="#e97231" stroke="white" stroke-width="2"/>
+  <g fill="#14459a" font-size="16" font-weight="700"><text x="-22" y="436">O</text><text x="672" y="437">+X</text><text x="-25" y="-4">+Y</text></g>
+  <text x="324" y="458">单位 m　·　每格 5 m</text></g>`;
 }
 
 const countRoutes=list=>list.reduce((n,s)=>n+s.routes.length,0);
@@ -514,11 +606,12 @@ function dispatch(){
  const cards=s.routes.map(r=>button('route',r[0],thumbnail(s,r,r===route)+
    `<span><b>${escapeText(r[1])} <span class="version">v${r[2]}</span></b><small>${r[0]} · ${pathFor(s,r).length} 点位 · 约 ${r[3]} 分钟</small></span><i class="radio"></i>`,
    'route-option',`aria-pressed="${r===route}"`)).join('');
- const blocked=s.maintenance||live(s.id);
+ const stale=staleRoute(s,route);
+ const blocked=stale||s.maintenance||live(s.id);
  return `<div class="toolbar">
   <div><div class="breadcrumb">${button('tab',3,ico('factory',16)+factories[k])}${ico('right',13)}${workshops[s.scene]}</div>
    <div class="scene-title"><h1>${workshops[s.scene]}</h1><span class="chip mono">${s.scene}</span><small>${group.length} 个地面站　·　${countRoutes(group)} 条航线</small></div></div>
-  ${planBtn()}
+  <div class="row">${button('ground','',ico('station',17)+'地面站工作台','btn')+planBtn()}</div>
  </div>
  <div class="hero">
   <section class="box mapbox" id="mapbox">
@@ -528,17 +621,18 @@ function dispatch(){
    </div></div>
    <div class="map line">${layoutMap()}
     <div class="maplabel" style="${flat?'display:none':''}"><span>${escapeText(route[1])}</span><small>${s.id}　/　${route[0]}　v${route[2]}</small></div>
-    <div class="compass">N<svg width="26" height="30" viewBox="0 0 26 30"><g transform="rotate(${flat?0:-28} 13 15)"><path fill="#3d5875" d="M13 1 4 26l9-6z"/><path fill="#99abc0" d="M13 1v19l9 6z"/></g></svg></div>
+    <div class="compass">+Y<svg width="26" height="30" viewBox="0 0 26 30"><g transform="rotate(${flat?0:-32} 13 15)"><path fill="#3d5875" d="M13 1 4 26l9-6z"/><path fill="#99abc0" d="M13 1v19l9 6z"/></g></svg></div>
    </div>
-   <div class="legend line"><span><i class="line-key"></i>巡检航线</span><span><i class="pt-key"></i>拍摄点位</span><span><i class="plant-key"></i>种植区</span><span>${ico('station',16)}地面站</span><small>车间示意图</small></div>
+   <div class="legend line"><span><i class="line-key"></i>巡检航线</span><span><i class="pt-key"></i>巡检点</span>${route[4]?.flight?.some(p=>p.source===null)?'<span><i class="pt-key" style="border-color:#af6200"></i>过渡点</span>':''}<span><i class="plant-key"></i>种植区</span><span>${ico('station',16)}地面站</span><small>${frameName(site())}</small></div>
   </section>
   <section class="box routes">
    <div class="routes-head"><div class="between"><h2>${s.name} <span class="mono">${s.id}</span></h2>${stationStatus(s)}</div>
     <div class="between sub">已发布航线 · ${s.routes.length} 条${button('add-route','',ico('plus',15)+'新增航线','link')}</div></div>
    ${pending}
    <div class="route-list">${cards}</div>
+   ${route[4]?.flight?button('snapshot',routeId,'查看发布的航点与坐标','link'):''}
    <div class="bottom">${button('create','',ico('plus')+'创建巡检任务','btn primary',blocked?'disabled':'')}
-    <small>${s.maintenance?'地面站维护中，暂时无法创建任务':blocked?'地面站忙，请在任务记录中查看进度':'仅模拟派单，现场设备不会执行'}</small></div>
+    <small>${stale?'坐标或对齐版本已变更，请重新核验':s.maintenance?'地面站维护中，暂时无法创建任务':blocked?'地面站忙，请在任务记录中查看进度':'仅模拟派单，现场设备不会执行'}</small></div>
   </section>
  </div>
  <section class="box"><div class="box-head"><h2 class="table-title">近期任务 <small>本车间全部地面站</small></h2>${button('recent',s.scene,'全部记录'+ico('right',15),'link')}</div>
@@ -616,89 +710,292 @@ function dialog(title,body,actions){
  modal.scrollTop=0;
 }
 
-// 需求草图只记录点位顺序，既不生成现场坐标，也不改变原航线。
+// 上位机只提交站点、场地版本和米制需求点。地面站另存执行副本。
+function requestFor(id,name,minutes,points){
+ return {id:id||'R'+String(nextRoute++).padStart(3,'0'),name,minutes,points,
+  scene:current.scene,station:current.id,frameId:site().id,frameRevision:site().revision};
+}
+function groundInbox(){
+ const pending=[...pendingRoutes.values()].filter(r=>r.station===current.id);
+ const published=current.routes.filter(r=>r[4]?.flight);
+ const entry=(id,name,act,info)=>`<div class="ground-row"><div><b>${escapeText(name)}</b><small>${id} · ${info}</small></div>${button(act,id,act==='snapshot'?'查看快照':'配置航点','link')}</div>`;
+ dialog('地面站工作台 · '+current.id,`<div><h3>${titleOf(current)} · ${current.name}</h3><p class="sub">${frameName(site())}　/　${site().map}</p></div>
+  <div class="between"><h3>待处理需求 · ${pending.length}</h3>${button('sample-route','','模拟收到新需求','link')}</div>
+  ${pending.map(r=>entry(r.id,r.name,'review-route',r.draft?'已存草稿':'待配置')).join('')||'<p class="sub">暂无需求。可从调度页新增航线，或模拟接收一条示例需求。</p>'}
+  <h3>本次演示已发布 · ${published.length}</h3>
+  ${published.map(r=>entry(r[0],r[1],'snapshot',`v${r[2]} · ${r[4].flight.length} 个执行点`)).join('')||'<p class="sub">现场确认后，可在此回看航点快照。</p>'}
+  <div class="notice">此处模拟本站收件、配置、预检及发布，不连接真实设备。</div>`,button('close','','返回调度','btn'));
+}
+function sampleRoute(){
+ const points=copyDemand();
+ const item=requestFor('',`巡检需求 ${nextRoute}`,selectedRoute()[3],points);
+ pendingRoutes.set(item.id,item);
+ render();reviewRoute(item.id);
+}
+function copyDemand(){
+ const route=selectedRoute();
+ return route[4]?.points?structuredClone(route[4].points):pathFor(current,route).map(toSite);
+}
 function editRoute(id){
  const item=pendingRoutes.get(id);
- drawing=item?[...item.points]:[];
- dialog(item?'修改航线需求':'新增航线',`<div class="route-editor">
-   <section>
-    <div class="between"><h3>巡检范围示意</h3><span class="tag blue" id="point-count" aria-live="polite"></span></div>
-    <div class="route-canvas" id="drawing"></div>
-    <div class="between actions">
-     ${button('copy-points','',ico('route',16)+'复制当前航线点位','link')}
-     <div class="row">${button('undo-point','',ico('left',15)+'撤销')+button('clear-points','','清空')}</div>
-    </div>
-    <p>按巡检顺序点击图中的位置，至少选择两个不同的点。也可以直接复制 ${routeId} 的点位。</p>
-   </section>
-   <section>
-    <div><p>${titleOf(current)}</p><h3>${stationText(current)}</h3></div>
-    <label>航线名称<input id="route-name" required maxlength="24" placeholder="例如　西区夜间巡检" autocomplete="off"></label>
-    <label>预计用时（分钟）<input id="route-minutes" type="number" required min="1" step="1" value="${item?.minutes??selectedRoute()[3]}"></label>
-    <div class="notice" id="route-hint" role="status">上位机提交巡检需求。地面站核对实际航点并发布版本后，平台才可选用。图中点位仅供交流。</div>
-   </section>
-  </div>`,
-  button('close','','取消','btn')+button('submit-route',id,'提交现场确认','btn primary'));
+ if(item&&item.station!==current.id)return;
+ editor={item,points:structuredClone(item?.points??[]),active:item?0:-1,ground:false};
+ openEditor(item?'修改航线需求':'新增航线 · 上位机',
+  button('close','','取消','btn')+button('submit-route',id,'提交地面站确认','btn primary'));
  $('route-name').value=item?.name??'';
- updateDrawing();
-}
-function updateDrawing(){
- $('drawing').innerHTML=layoutMap(drawing);
- $('point-count').textContent=drawing.length+' 个点位';
- modal.querySelector('[data-act="undo-point"]').disabled=!drawing.length;
- modal.querySelector('[data-act="clear-points"]').disabled=!drawing.length;
- modal.querySelector('[data-act="copy-points"]').disabled=!!drawing.length;
- const hint=$('route-hint');
- if(hint.classList.contains('error')){
-  hint.classList.remove('error');
-  hint.textContent='点位仅作示意，现场确认并发布后才可选用。';
- }
 }
 function submitRoute(id){
  const input=$('route-name'),name=input.value.trim(),minutes=$('route-minutes');
  const duplicate=current.routes.some(r=>r[1]===name)||[...pendingRoutes.values()].some(
   item=>item.station===current.id&&item.id!==id&&item.name===name);
  input.setCustomValidity(!name?'请填写航线名称':duplicate?'本站已有同名航线，请更换名称':'');
- if(!input.reportValidity()||!minutes.reportValidity())return;
- if(drawing.length<2||drawing.every(([x,y])=>x===drawing[0][0]&&y===drawing[0][1])){
-  $('route-hint').classList.add('error');
-  $('route-hint').textContent='请在图中选择至少两个不同的点，或复制当前航线点位。';
-  return;
- }
- const key=id||'R'+String(nextRoute++).padStart(3,'0');
- pendingRoutes.set(key,{id:key,station:current.id,name,minutes:minutes.valueAsNumber,points:drawing});
- render();
- reviewRoute(key);
+ if(!input.reportValidity()||!minutes.reportValidity()||!validatePoints())return;
+ const item=requestFor(id,name,minutes.valueAsNumber,editor.points);
+ pendingRoutes.set(item.id,item);
+ render();reviewRoute(item.id);
 }
-// 单页演示两个角色。待确认项不进入选线、派单或计划列表。
-function reviewRoute(id){
- const item=pendingRoutes.get(id);
+
+// 现场配置保留每个业务点的来源编号。过渡点没有来源，不作为拍照点。
+function reviewRoute(id,readonly=false){
+ const item=readonly?routeOf(current,id)?.[4]:pendingRoutes.get(id);
  if(!item||item.station!==current.id)return;
- dialog('现场确认 · 离线演示',`<div class="route-editor">
-   <section>
-    <div class="between"><h3>${escapeText(item.name)}</h3>${badge('待现场确认','orange')}</div>
-    <div class="route-canvas">${layoutMap(item.points)}</div>
-    <p>${titleOf(current)}　/　${current.name}　/　${item.points.length} 个点位　/　约 ${item.minutes} 分钟</p>
-   </section>
-   <section>
-    <div class="steps">
-     <div><b>1　上位机提交需求</b><p>${current.scene}　›　${current.id}　›　${id}</p></div>
-     <div><b>2　现场核对并发布</b><p>现场人员根据草图配置实际航点，核对巡检范围和拍摄顺序，验证后发布 ${id} v1。</p></div>
-     <div><b>3　平台更新清单</b><p>仅 ${current.id} 新增可选航线，已有计划继续使用原航线和版本。</p></div>
-    </div>
-    <div class="notice">下方按钮模拟地面站发布结果。实际系统由现场人员确认，网页不会下发航点。</div>
-   </section>
-  </div>`,
-  button('add-route',id,'修改需求','link')+button('close','','稍后确认','btn')+button('publish-route',id,'模拟现场发布','btn primary'));
+ const points=structuredClone(item.flight??item.draft??item.points.map((p,i)=>({...p,z:1.5,yaw:0,source:i+1})));
+ editor={item,points,active:0,ground:true,readonly,checked:false,frame:structuredClone(site())};
+ const actions=readonly?button('close','','关闭','btn'):
+  button('add-route',id,'返回上位机修改','link')+button('save-points',id,'保存草稿','btn')+
+  button('check-points',id,'模拟预检','btn')+button('publish-route',id,'确认发布 v1','btn primary','disabled');
+ openEditor(readonly?'发布快照 · '+id+' v1':'地面站 · 配置执行航点',actions);
 }
+function openEditor(title,actions){
+ const {item,ground,readonly}=editor,f=readonly?item.frame:site();
+ const meta=ground?`<h3>${escapeText(item.name)}　<span class="mono">${item.id}</span></h3>`:
+  `<div class="pair"><label>航线名称<input id="route-name" required maxlength="24" placeholder="例如　西区夜间巡检" autocomplete="off"></label>
+   <label>预计用时（分钟）<input id="route-minutes" type="number" required min="1" step="1" value="${item?.minutes??selectedRoute()[3]}"></label></div>`;
+ const tools=ground?button('insert-point','',ico('plus',15)+'插入过渡点','link')+button('remove-point','','删除过渡点'):
+  button('number-point','',ico('plus',15)+'按坐标添加','link')+button('move-up','','上移')+button('move-down','','下移')+button('remove-point','','删除');
+ const mapInfo=`<div class="site-info"><b>O　${f.origin}</b>　${f.width} × ${f.depth} m<br>+X 沿前沿向右，+Y 沿纵深向内，+Z 竖直向上。航向从 +X 向 +Y 为正。<br>坐标以米为单位，可录入至 0.01 m。所有尺寸与标定均为示例。</div>`;
+ const binding=readonly?`<div class="site-info">地图 ${f.map} · 对齐 v${f.alignment} · 已冻结</div>`:
+  `<select id="binding" class="frame-choice" aria-label="现场地图与对齐状态">
+   <option value="map">${f.map} · 已登记对齐 v${f.alignment}（示例）</option>
+   <option value="changed">模拟地图已更新 · 对齐失效</option>
+   <option value="odom">odom · 本次定位尚未对齐</option>
+  </select>`;
+ dialog(title,`<div class="route-meta"><span class="row">${ico(ground?'station':'factory')}${titleOf(current)}　/　${stationText(current)}</span>
+   <span class="frame-tag">场地坐标　${frameName(f)}</span></div>
+  <div class="route-editor">
+   <section>
+    <div class="between"><h3>${ground?'执行航点 · 场地平面图':'巡检点 · 场地平面图'}</h3><span id="position"></span></div>
+    <div class="route-canvas" id="drawing"></div>
+    ${ground?binding:`<div class="between actions">${button('copy-points','',ico('route',16)+'复制当前航线点位','link')}
+     <div class="row">${button('undo-point','',ico('left',15)+'撤销末点')+button('clear-points','','清空')}</div></div>`}
+    ${mapInfo}
+   </section>
+   <section>
+    ${meta}
+    <div class="between"><h3>${ground?'场地航点 · FCU 中心':'需求点坐标'}</h3><span class="tag blue" id="point-count"></span></div>
+    <div class="coord-table"><div class="coord heading ${ground?'flight':''}"><span>序号</span><span>X (m)</span><span>Y (m)</span>${ground?'<span>Z (m)</span><span>航向 °</span><span>作业</span>':'<span></span>'}</div><div id="point-rows"></div></div>
+    ${readonly?'':`<div class="point-controls">${tools}</div>`}
+    ${ground?'<div class="site-info" id="conversion"></div>':''}
+    <div class="notice" id="check-state" role="status"></div>
+   </section>
+  </div>`,actions);
+ if(ground&&!readonly&&item.draftBinding)$('binding').value=item.draftBinding;
+ drawRows();
+}
+
+const fields=()=>editor.ground?['x','y','z','yaw']:['x','y'];
+function drawRows(){
+ const {points,ground,readonly,active}=editor;
+ $('point-rows').innerHTML=points.map((p,i)=>{
+  const cells=fields().map(k=>{
+   const range=k==='x'?`min="0" max="${site().width}"`:k==='y'?`min="0" max="${site().depth}"`:k==='yaw'?'min="-180" max="180"':'';
+   return `<input type="number" aria-label="航点 ${i+1} ${k}" required step="0.01" ${range} data-coordinate="${k}" value="${p[k]===null?'':fixed(p[k])}" ${readonly?'readonly':''}>`;
+  }).join('');
+  return `<div class="coord ${ground?'flight':''}" data-row="${i}">${button('select-point',i,String(i+1),'point-no')}${cells}
+   ${ground?`<span class="version">${p.source===null?'过渡':'拍照'}</span>`:button('drop-point',i,ico('close',14),'','aria-label="删除第'+(i+1)+'个点"')}</div>`;
+ }).join('')||'<div class="empty">在图上点选，或点击下方「按坐标添加」</div>';
+ $('point-count').textContent=points.length+' 个点位';
+ selectPoint(active,true);
+ resetCheck();
+}
+function selectPoint(index,scroll=false){
+ const {points,ground,readonly}=editor;
+ editor.active=Math.min(points.length-1,Math.max(0,index));
+ const selected=points[editor.active];
+ $('point-rows').querySelectorAll('.coord').forEach((row,i)=>row.classList.toggle('active',i===editor.active));
+ if(scroll&&selected){
+  const list=$('point-rows'),row=list.children[editor.active];
+  const rect=row.getBoundingClientRect(),box=list.getBoundingClientRect();
+  if(rect.bottom>box.bottom)list.scrollTop+=rect.bottom-box.bottom;
+  if(rect.top<box.top)list.scrollTop-=box.top-rect.top;
+ }
+ const disable=(action,value)=>modal.querySelector(`[data-act="${action}"]`).disabled=value;
+ if(!ground){
+  disable('undo-point',!selected);disable('clear-points',!selected);disable('copy-points',!!selected);
+  disable('move-up',editor.active<1);disable('move-down',editor.active===points.length-1);
+ }
+ if(!readonly)disable('remove-point',!selected||ground&&selected.source!==null);
+ updateDrawing();
+}
+function reportPosition(p,source='选中'){
+ $('position').textContent=p&&inside(p)?`${source}  X ${fixed(p.x)}   Y ${fixed(p.y)} m`:'X —　Y — m';
+}
+function updateDrawing(){
+ const {points,active,ground,item,readonly}=editor;
+ const p=points[active];
+ $('drawing').innerHTML=layoutMap(points);
+ reportPosition(p);
+ if(!ground)return;
+ const f=readonly?item.frame:site(),original=item.points[p.source-1];
+ const demand=original?`需求 P${p.source}　X ${fixed(original.x)}　Y ${fixed(original.y)} m`:'过渡点 · 不触发拍摄';
+ const aligned=readonly||bindingOK();
+ const valid=readonly||validPoint(p);
+ let result='请核对坐标、地图版本与对齐状态';
+ if(valid&&aligned){
+  const task=readonly?item.task[active]:toTask(p,f);
+  result=`map　X ${fixed(task.x)}　Y ${fixed(task.y)}　Z ${fixed(task.z)} m　航向 ${fixed(task.yaw)}°`;
+ }
+ $('conversion').innerHTML=`<b>${demand}</b><br>场地 → map　绕 Z 轴 +${f.angle}°，平移 (${f.offset.join(', ')}) m<br><span class="mono">${result}</span>`;
+}
+function bindingOK(){
+ const {item}=editor;
+ return item.scene===current.scene&&item.station===current.id&&item.frameId===site().id&&
+  item.frameRevision===site().revision&&sameBinding(editor.frame,site())&&$('binding').value==='map';
+}
+function validPoint(p){
+ return inside(p)&&(!editor.ground||Number.isFinite(p.z)&&Number.isFinite(p.yaw)&&Math.abs(p.yaw)<=180);
+}
+function message(text,error=false){
+ $('check-state').className='notice'+(error?' error':'');
+ $('check-state').textContent=text;
+ if(error)$('check-state').scrollIntoView({block:'nearest'});
+}
+function resetCheck(){
+ const {ground,readonly,item}=editor;
+ editor.checked=false;
+ if(!ground){
+  message('点击底图添加巡检点，点编号可定位到坐标行。也可直接录入 X、Y，至少设置两个不同的位置。'+(item?.draft?'重新提交将替换本站草稿。':''));
+ }else if(readonly){
+  message('该版本保留原始需求、执行航点和地图对齐快照。仅供演示，不能直接用于飞行。');
+ }else{
+  modal.querySelector('[data-act="publish-route"]').disabled=true;
+  message(bindingOK()?'选中点的三角标记指示机头朝向。可在选中点后插入过渡点。预检后修改任一参数均须重新检查。':'场地版本不符，或当前地图缺少有效对齐。请先核对场地与定位配置。',!bindingOK());
+ }
+}
+
+function validatePoints(requireBinding=true){
+ const {points,ground}=editor;
+ const bad=modal.querySelector('[data-coordinate]:invalid');
+ if(bad){
+  bad.reportValidity();
+  message('请检查缺失或越界的坐标。位置按米填写，航向范围为 −180° 至 180°，最多保留两位小数。',true);
+  return false;
+ }
+ if(points.length<2||!points.every(validPoint)||points.every(p=>p.x===points[0].x&&p.y===points[0].y)){
+  message('请设置至少两个不同的有效平面位置。',true);
+  return false;
+ }
+ if(ground&&requireBinding&&!bindingOK()){
+  message('当前场地或地图对齐与需求不符，无法预检和发布。',true);
+  return false;
+ }
+ return true;
+}
+function checkPoints(){
+ resetCheck();
+ if(!validatePoints())return;
+ editor.checked=true;
+ message('示例检查通过 · 已核对场地版本、地图对齐与数值格式。未检查实际净空、避障或定位质量。');
+ $('check-state').insertAdjacentHTML('beforeend','<label><input type="checkbox" id="confirmed">模拟现场人员已核对原点、执行航点和现场验证结果</label>');
+ $('check-state').scrollIntoView({block:'nearest'});
+}
+function savePoints(){
+ if(!validatePoints(false))return;
+ editor.item.draft=structuredClone(editor.points);
+ editor.item.draftBinding=$('binding').value;
+ groundInbox();
+}
+// 只有通过本轮预检并确认的副本允许发布。保留请求、场地与 map 的独立快照。
 function publishRoute(id){
  const item=pendingRoutes.get(id);
- if(!item||item.station!==current.id)return;
- current.routes.unshift([id,item.name,1,item.minutes,item.points]);
+ if(!item||editor.item!==item||!editor.checked||!$('confirmed')?.checked||!validatePoints())return;
+ const frame=structuredClone(site()),flight=structuredClone(editor.points);
+ const snapshot={...item,frame,flight,task:flight.map(p=>toTask(p,frame))};
+ delete snapshot.draft;
+ delete snapshot.draftBinding;
+ current.routes.unshift([id,item.name,1,item.minutes,snapshot]);
  pendingRoutes.delete(id);
  modal.close();
  goStation(current.id,id);
  notify(`${id} v1 已模拟发布，可创建任务或计划`);
 }
+function modifyPoints(act,id){
+ const {points,active,ground,readonly}=editor;
+ if(readonly)return;
+ let next=active;
+ if(act==='insert-point'){
+  const a=points[active],b=points[active+1]??a;
+  if(!validPoint(a)||!validPoint(b)){message('请先补全相邻点坐标。',true);return;}
+  points.splice(active+1,0,{...a,x:round2((a.x+b.x)/2),y:round2((a.y+b.y)/2),source:null});
+  next++;
+ }else if(act==='remove-point'||act==='drop-point'){
+  const i=act==='drop-point'?Number(id):active;
+  if(ground&&points[i].source!==null)return;
+  points.splice(i,1);next=i;
+ }else if(!ground){
+  if(act==='number-point'){points.push({x:null,y:null});next=points.length-1;}
+  if(act==='move-up'||act==='move-down'){
+   next+=act==='move-up'?-1:1;
+   [points[next],points[active]]=[points[active],points[next]];
+  }
+  if(act==='copy-points'){editor.points=copyDemand();next=0;}
+  if(act==='undo-point'){points.pop();next=points.length-1;}
+  if(act==='clear-points')points.length=0;
+ }
+ editor.active=next;
+ drawRows();
+ if(act==='number-point')$('point-rows').lastElementChild.querySelector('input').focus();
+}
+
+// 实时读数和鼠标取点使用相同的逆变换，消除窗口、滚动及缩放引起的偏差。
+function pointerAt(e,svg){
+ const {x,y}=new DOMPoint(e.clientX,e.clientY).matrixTransform(svg.getScreenCTM().inverse());
+ if(x<0||x>650||y<0||y>410)return null;
+ return toSite([x,y]);
+}
+modal.addEventListener('pointermove',e=>{
+ const svg=e.target.closest('#drawing svg');
+ if(!$('drawing'))return;
+ const p=svg&&pointerAt(e,svg);
+ if(p){
+  const [x,y]=toDrawing(p);
+  $('crosshair').setAttribute('d',`M0 ${y}H650M${x} 0V410`);
+  reportPosition(p,'指针');
+ }else{
+  $('crosshair').removeAttribute('d');
+  reportPosition(editor.points[editor.active]);
+ }
+});
+// click 在部分浏览器中会取整为 CSS 像素。优先沿用按下时的亚像素读数。
+modal.addEventListener('pointerdown',e=>{
+ const svg=e.target.closest('#drawing svg');
+ if(editor)editor.pressed=svg?pointerAt(e,svg):null;
+});
+modal.addEventListener('focusin',e=>{
+ if(e.target.hasAttribute('data-coordinate'))selectPoint(Number(e.target.closest('[data-row]').dataset.row));
+});
+modal.addEventListener('input',e=>{
+ const field=e.target.dataset.coordinate;
+ if(!field)return;
+ const index=Number(e.target.closest('[data-row]').dataset.row);
+ editor.points[index][field]=e.target.validity.valid?e.target.valueAsNumber:null;
+ updateDrawing();resetCheck();
+});
+modal.addEventListener('change',e=>{
+ if(e.target.id==='binding'){updateDrawing();resetCheck();}
+ if(e.target.id==='confirmed')modal.querySelector('[data-act="publish-route"]').disabled=!e.target.checked||!editor.checked;
+ if(e.target.dataset.coordinate&&e.target.validity.valid)e.target.value=fixed(e.target.valueAsNumber);
+});
 
 // 仅在生成任务时固定创建帧，重新打开详情时沿用相同的编号与时间。
 function createFrame(t){
@@ -738,8 +1035,9 @@ function editDraft(){
  const nowMode=d.cycle==='now';
  const field=(key,label,value,choices)=>`<label>${label}${select(key,label,value,choices)}</label>`;
  const modes=[['now','立即模拟'],['once','指定日期'],['daily','每天重复']].filter(([id])=>!d.id||id!=='now');
- const blocked=s.maintenance||nowMode&&live(s.id);
- const hint=blocked?(s.maintenance?'该地面站维护中，请选择其他地面站。':'该地面站已有巡检任务，请等待巡检完成。'):
+ const stale=staleRoute(s,r);
+ const blocked=stale||s.maintenance||nowMode&&live(s.id);
+ const hint=stale?'坐标或对齐版本已变更，请重新核验该航线。':blocked?(s.maintenance?'该地面站维护中，请选择其他地面站。':'该地面站已有巡检任务，请等待巡检完成。'):
   nowMode?'仅在浏览器中模拟受理。创建后可查看 V3 报文并演示进度回传。':'计划由平台保存，执行时生成独立任务号。本演示不会自动创建任务，刷新后清空改动。';
  dialog(d.id?'编辑巡检计划':nowMode?'创建巡检任务':'新建巡检计划',`
   <div class="pair">
@@ -757,7 +1055,7 @@ function editDraft(){
 // 立即模式只生成模拟记录，计划模式仅保存设置。
 function saveDraft(){
  const d=draft,s=byId(d.station);
- if(s.maintenance||!routeOf(s,d.route))return;
+ if(s.maintenance||!routeOf(s,d.route)||staleRoute(s,routeOf(s,d.route)))return;
  if(d.cycle==='now'){
   if(live(s.id))return;
   const tm=new Date();
@@ -838,11 +1136,16 @@ document.addEventListener('keydown',e=>{
 document.addEventListener('click',async e=>{
  const canvas=e.target.closest('#drawing svg');
  if(canvas){
-  // 逆变换只映射到示意图的 viewBox，与设备定位和航点文件无关。
-  const {x,y}=new DOMPoint(e.clientX,e.clientY).matrixTransform(canvas.getScreenCTM().inverse());
-  if(x>=0&&x<=650&&y>=0&&y<=410){
-   drawing.push([Math.round(x),Math.round(y)]);
-   updateDrawing();
+  const marker=e.target.closest('[data-index]');
+  if(marker)selectPoint(Number(marker.dataset.index),true);
+  else if(!editor.ground){
+   const p=editor.pressed??pointerAt(e,canvas);
+   editor.pressed=null;
+   if(p){
+    editor.points.push(p);
+    editor.active=editor.points.length-1;
+    drawRows();
+   }
   }
   return;
  }
@@ -868,9 +1171,15 @@ document.addEventListener('click',async e=>{
   case 'map':flat=!!Number(id);render();if(wide)zoomMap();break;
   case 'zoom':zoomMap();break;
   case 'add-route':editRoute(id);break;
-  case 'copy-points':drawing=[...pathFor(current,selectedRoute())];updateDrawing();break;
-  case 'undo-point':drawing.pop();updateDrawing();break;
-  case 'clear-points':drawing=[];updateDrawing();break;
+  case 'ground':groundInbox();break;
+  case 'sample-route':sampleRoute();break;
+  case 'number-point':case 'insert-point':case 'remove-point':case 'drop-point':
+  case 'copy-points':case 'undo-point':case 'clear-points':case 'move-up':case 'move-down':
+   modifyPoints(act,id);break;
+  case 'select-point':selectPoint(Number(id));break;
+  case 'save-points':savePoints();break;
+  case 'check-points':checkPoints();break;
+  case 'snapshot':reviewRoute(id,true);break;
   case 'submit-route':submitRoute(id);break;
   case 'review-route':reviewRoute(id);break;
   case 'publish-route':publishRoute(id);break;
