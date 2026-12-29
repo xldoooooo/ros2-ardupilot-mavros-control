@@ -40,7 +40,7 @@ class Tape:
         return Detection(stamp_ns, True, .85, "observed", ((u, 800., u, 200.),), 15.)
 
 
-def replay(consumer, scenario, captures, delays=(1,)):
+def replay(consumer, scenario, captures, delays=(1,), last_shift=0.):
     """Return accepted, conflicting and protected frames, indexed by capture and receipt ticks."""
     tape = Tape()
     vision = Vision(PROFILE, detector=tape)
@@ -55,6 +55,8 @@ def replay(consumer, scenario, captures, delays=(1,)):
             # capture displacement (1.176 m) from a delayed receipt (1.2544 m).
             if scenario == "sampled":
                 x = tick * TICK_MS / 1000.
+            if tick == captures[-1]:
+                x += last_shift
             step = dict(x=x, capture=tick in captures)
             x += (.98 if scenario == "slow" else 1.) * TICK_MS / 1000.
             if scenario == "jump" and tick == captures[-1]:
@@ -104,6 +106,21 @@ def test_delay_jitter_does_not_erase_a_continuous_dispute(consumer, scenario):
         distance = (conflicts[-1] - conflicts[0]) * TICK_MS * (.98 if scenario == "slow" else 1.) / 1000.
         assert 1.2 <= distance <= 1.5
     assert steady[0] == jitter[0]
+
+
+@pytest.mark.parametrize("scenario", ["sampled", "integrated"])
+@pytest.mark.parametrize("shift", [-1.e-9, 0., 1.e-9])
+def test_inclusive_dispute_distances_at_the_final_exposure(consumer, scenario, shift):
+    """No following frame can rescue a rounded-down 2.4 m fit or 1.2 m protection check."""
+    first = CHALLENGE[0] + 240  # Exactly 2.4 m of independent challenger travel.
+    end = first + 120  # Another 1.2 m, at 100 Hz and 1 m/s.
+    challenger = LOCK + tuple(t for t in CHALLENGE if t <= first)
+    conflicts, guards, _, _, _ = replay(consumer, scenario, challenger, (1, 9), shift)
+    assert not guards and bool(conflicts) == (shift >= 0.)
+    frames = LOCK + tuple(t for t in CHALLENGE if t <= end)
+    conflicts, guards, _, _, _ = replay(consumer, scenario, frames, (1, 9), shift)
+    assert conflicts[0] == first and conflicts[-1] - conflicts[0] == 120
+    assert bool(guards) == (shift >= 0.)
 
 
 @pytest.mark.parametrize("scenario", ["gap", "rebase", "switch", "stale", "jump"])
