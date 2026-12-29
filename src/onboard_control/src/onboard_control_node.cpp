@@ -439,7 +439,7 @@ void OnboardControlNode::on_fcu_state(const mavros_msgs::msg::State::SharedPtr m
     navigation_.on_arm();
   }
   if (!state.connected) {
-    if (edge.disconnected) {fcu_session_.invalidate_session();}
+    if (edge.disconnected) {invalidate_fcu_session();}
     fcu_.forget_landing_on_disconnect();
     thrust_parameters_.reset();
     // Message intervals are runtime FCU state and must be re-applied after reconnection.

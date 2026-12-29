@@ -10,6 +10,17 @@ namespace
 constexpr std::uint16_t kRebootCommand = 246;  // MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN
 }
 
+/** End a pending ground start before new telemetry can validate an old service callback. */
+void OnboardControlNode::invalidate_fcu_session()
+{
+  fcu_session_.invalidate_session();
+  // In-flight handover and LAND have their own evidence and protection paths.
+  if (!fcu_.state().armed && flight_.reports_cancellation()) {
+    cancel_active_task("启动期间飞控会话中断，请确认状态后重新提交任务");
+    flight_.idle();
+  }
+}
+
 void OnboardControlNode::initialize_reboot()
 {
   reboot_client_ = create_client<mavros_msgs::srv::CommandLong>(mavros_prefix_ + "/cmd/command");
@@ -108,14 +119,15 @@ void OnboardControlNode::observe_fcu_clock(const mavros_msgs::msg::TimesyncStatu
   }
   // Invalidate all session-dependent evidence, including short reboots that MAVROS
   // never represented as disconnected. Late interval replies cannot advance a new chain.
-  fcu_session_.invalidate_session();
+  const bool was_busy = flight_.task() != ActiveTask::kNone || flight_.engaged();
+  invalidate_fcu_session();
   thrust_parameters_.reset(fcu_session_.detected());
   message_intervals_.reset();
   origin_confirmation_.invalidate();
   fcu_.revoke_ground_after_boot();
   measurements_.invalidate_after_boot();
   fcu_.invalidate_battery();
-  if (fcu_.state().armed || flight_.task() != ActiveTask::kNone || flight_.engaged()) {
+  if (fcu_.state().armed || was_busy) {
     finish_reboot(false, "检测到飞控重启但未处于未解锁待机状态，停止自动恢复");
   }
 }

@@ -212,6 +212,7 @@ private:
   void send_land_mode_request(const CommandIdentity & command, bool failsafe);
 
   // Ground-only reboot transaction; observation also handles an external FCU reboot.
+  void invalidate_fcu_session();
   void initialize_reboot();
   void start_fcu_reboot(const CommandIdentity &, std::shared_ptr<FlightCommand::Response>);
   void send_fcu_reboot();
