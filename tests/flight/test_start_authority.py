@@ -125,8 +125,9 @@ def test_guided_reply_cannot_borrow_a_later_grant(avoidance_node, change):
     assert h.status[-1].waypoint_count == 0 and not h.status[-1].waypoint_configuration_locked
 
 
-def test_release_during_arm_cannot_start_climb_after_reacquisition(avoidance_node):
-    """Deliver a previously granted arm reply only after a different term has begun."""
+@pytest.mark.parametrize("change", ["reacquire", "armed-reconnect", "armed-reboot"])
+def test_release_during_arm_cannot_start_climb_after_reacquisition(avoidance_node, change):
+    """Delay an arming callback across ownership or a session change with an armed readback."""
     h = avoidance_node
     gate, calls = Future(), []
     alt = h.node.create_publisher(Float64, h.mavros + "/global_position/rel_alt", 10)
@@ -154,9 +155,25 @@ def test_release_during_arm_cannot_start_climb_after_reacquisition(avoidance_nod
     takeoff.command, takeoff.value, takeoff.ttl_ms = takeoff.COMMAND_TAKEOFF, 1., 3000
     assert h.call(h.flight, takeoff).accepted
     h.until(lambda: calls == [("arm", True)])
-    h.leased = False
-    _lease(h, release=True)
-    _lease(h)
+    if change == "reacquire":
+        h.leased = False
+        _lease(h, release=True)
+        _lease(h)
+    else:
+        h.state.armed = True
+        h.until(lambda: h.status[-1].armed)
+        if change == "armed-reconnect":
+            h.state.connected = False
+            h.until(lambda: not h.status[-1].fcu_connected and h.status[-1].armed)
+            h.state.connected = True
+        else:
+            clock = h.node.create_publisher(TimesyncStatus, h.mavros + "/timesync_status", 10)
+            h.until(lambda: clock.get_subscription_count())
+            clock.publish(TimesyncStatus(remote_timestamp_ns=90_000_000_000))
+            h.spin(.1)
+            clock.publish(TimesyncStatus(remote_timestamp_ns=2_000_000_000))
+            h.spin(.3)
+        h.until(lambda: h.status[-1].fcu_connected and h.status[-1].thrust_mode_verified)
     gate.set_result(True)
     h.state.armed = True
     h.until(lambda: h.status[-1].armed and h.status[-1].lease_active)
