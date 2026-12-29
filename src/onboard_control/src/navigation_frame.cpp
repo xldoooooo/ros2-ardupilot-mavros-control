@@ -302,7 +302,7 @@ void OnboardControlNode::navigation_tick(const SteadyTime & now, const double dt
   if (ready && navigation_hold_started_ && !failsafe_land_requested_) {
     // Recovered observations cancel this timer, never a latched identity/jump fault or LAND.
     navigation_hold_started_.reset();
-    if (lease_active_locked()) {
+    if (authority_.active()) {
       enter_hover("地图定位已恢复，保持悬停，等待新指令");
       failsafe_reason_.clear();
     }
@@ -363,8 +363,8 @@ void OnboardControlNode::on_set_navigation_mode(const std::shared_ptr<SetNavigat
   std::lock_guard<std::recursive_mutex> execution_lock(execution_mutex_);
   std::lock_guard<std::recursive_mutex> lock(mutex_);
   std::string reason;
-  if (!validate_envelope(request->stamp, request->ttl_ms, request->source_id, reason) ||
-    !authorize_flight_sequence(request->source_id, request->sequence, reason))
+  if (!authorize_command(
+      request->stamp, {request->source_id, request->sequence, request->ttl_ms}, reason))
   {
     response->message = reason; return;
   }

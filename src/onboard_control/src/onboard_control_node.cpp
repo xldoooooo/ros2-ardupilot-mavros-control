@@ -27,10 +27,6 @@ namespace
 
 // 3.8 adds an opt-in, mutually verified Tag search capability.
 constexpr char kInterfaceVersion[] = "3.8";
-constexpr std::uint32_t kMinimumTtlMs = 50;
-constexpr std::uint32_t kMaximumTtlMs = 10000;
-constexpr std::uint32_t kMinimumLeaseMs = 300;
-constexpr std::uint32_t kMaximumLeaseMs = 5000;
 constexpr std::size_t kMaximumWaypoints = 256;
 constexpr double kPi = 3.14159265358979323846;
 // MAVROS/FCU startup can need tens of seconds to pull the complete parameter list.
@@ -143,7 +139,7 @@ OnboardControlNode::OnboardControlNode(const rclcpp::NodeOptions & options)
     declare_parameter<double>("waypoint_arrival_retry_interval_seconds", 1.0);
   waypoint_arrival_failure_limit_ =
     declare_parameter<int>("waypoint_arrival_failure_limit", 10);
-  max_clock_skew_seconds_ = declare_parameter<double>("max_clock_skew_seconds", 2.0);
+  const auto max_clock_skew_seconds = declare_parameter<double>("max_clock_skew_seconds", 2.0);
   mavros_prefix_ = declare_parameter<std::string>("mavros_prefix", "/mavros");
   interface_prefix_ =
     declare_parameter<std::string>("interface_prefix", "/onboard_control");
@@ -275,7 +271,7 @@ OnboardControlNode::OnboardControlNode(const rclcpp::NodeOptions & options)
     !std::isfinite(waypoint_arrival_retry_interval_seconds_) ||
     waypoint_arrival_retry_interval_seconds_ <= 0.0 ||
     waypoint_arrival_failure_limit_ < 1 ||
-    !std::isfinite(max_clock_skew_seconds_) || max_clock_skew_seconds_ <= 0.0 ||
+    !std::isfinite(max_clock_skew_seconds) || max_clock_skew_seconds <= 0.0 ||
     controller_parameters_.hover_throttle <= 0.0 ||
     controller_parameters_.hover_throttle >= 1.0 || controller_parameters_.thrust_ratio <= 1.0)
   {
@@ -287,6 +283,7 @@ OnboardControlNode::OnboardControlNode(const rclcpp::NodeOptions & options)
   {
     throw std::invalid_argument("控制增益或航点参考生成参数非法");
   }
+  authority_ = Authority(max_clock_skew_seconds);
   waypoint_task_ = Mission(
     {waypoint_start_retry_interval_seconds_, waypoint_start_failure_limit_},
     {waypoint_arrival_retry_interval_seconds_, waypoint_arrival_failure_limit_});
@@ -642,113 +639,21 @@ void OnboardControlNode::on_global_origin(
   global_origin_observed_ = fcu_connected_ || last_state_time_ == SteadyTime{};
 }
 
-bool OnboardControlNode::validate_envelope_fields(
+/** 只在原有回调锁内接收命令，按原顺序延迟转换发送端时间戳。 */
+bool OnboardControlNode::authorize_command(
   const builtin_interfaces::msg::Time & stamp,
-  const std::uint32_t ttl_ms,
-  const std::string & source,
-  std::string & reason) const
+  const Authority::Envelope & event,
+  std::string & reason)
 {
-  if (source.empty()) {
-    reason = "命令来源不能为空";
-    return false;
-  }
-  if (ttl_ms < kMinimumTtlMs || ttl_ms > kMaximumTtlMs) {
-    reason = "命令有效期超出允许范围";
-    return false;
-  }
-  const rclcpp::Time sent_time(stamp);
-  if (sent_time.nanoseconds() <= 0) {
-    reason = "命令时间戳无效";
-    return false;
-  }
-  return true;
+  return authority_.authorize(
+    event, [&stamp] {return rclcpp::Time(stamp).nanoseconds();}, reboot_active_, reason);
 }
 
-bool OnboardControlNode::validate_envelope(
-  const builtin_interfaces::msg::Time & stamp,
-  const std::uint32_t ttl_ms,
-  const std::string & source,
-  std::string & reason) const
+void OnboardControlNode::warn_clock_jump(double seconds) const
 {
-  if (reboot_active_) {
-    reason = "飞控重启/恢复进行中，禁止飞行和原点命令";
-    return false;
-  }
-  if (!validate_envelope_fields(stamp, ttl_ms, source, reason)) {
-    return false;
-  }
-  if (sender_clock_source_ != source || sender_clock_received_ == SteadyTime{}) {
-    reason = "地面站本地时间基准未建立，请重新申请控制权";
-    return false;
-  }
-
-  // 绝对墙钟可能因无外网相差数日；只比较租约基准后的两端相对流逝时间。
-  const auto sent_ns = rclcpp::Time(stamp).nanoseconds();
-  const double sender_elapsed_seconds =
-    static_cast<double>(sent_ns - sender_clock_stamp_ns_) / 1.0e9;
-  const double receiver_elapsed_seconds = std::chrono::duration<double>(
-    SteadyClock::now() - sender_clock_received_).count();
-  const double age_seconds = receiver_elapsed_seconds - sender_elapsed_seconds;
-  if (age_seconds < -max_clock_skew_seconds_) {
-    reason = "命令发送时间快于当前地面站本地时间基准";
-    return false;
-  }
-  if (age_seconds * 1000.0 > static_cast<double>(ttl_ms)) {
-    reason = "命令已过期";
-    return false;
-  }
-  return true;
-}
-
-void OnboardControlNode::align_sender_clock(
-  const builtin_interfaces::msg::Time & stamp,
-  const std::string & source)
-{
-  const auto received = SteadyClock::now();
-  const auto sent_ns = rclcpp::Time(stamp).nanoseconds();
-  if (sender_clock_source_ == source && sender_clock_received_ != SteadyTime{}) {
-    const double sender_elapsed_seconds =
-      static_cast<double>(sent_ns - sender_clock_stamp_ns_) / 1.0e9;
-    const double receiver_elapsed_seconds = std::chrono::duration<double>(
-      received - sender_clock_received_).count();
-    const double discontinuity_seconds = receiver_elapsed_seconds - sender_elapsed_seconds;
-    if (std::abs(discontinuity_seconds) > max_clock_skew_seconds_) {
-      RCLCPP_WARN(
-        get_logger(),
-        "地面站本地时间基准发生 %.3f 秒跳变，已按最新租约心跳重新对齐",
-        discontinuity_seconds);
-    }
-  }
-  sender_clock_source_ = source;
-  sender_clock_stamp_ns_ = sent_ns;
-  sender_clock_received_ = received;
-}
-
-void OnboardControlNode::clear_sender_clock()
-{
-  sender_clock_source_.clear();
-  sender_clock_stamp_ns_ = 0;
-  sender_clock_received_ = SteadyTime{};
-}
-
-bool OnboardControlNode::lease_active_locked() const
-{
-  return !lease_owner_.empty() && SteadyClock::now() < lease_deadline_;
-}
-
-std::uint32_t OnboardControlNode::lease_remaining_ms_locked() const
-{
-  if (!lease_active_locked()) {
-    return 0;
-  }
-  const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
-    lease_deadline_ - SteadyClock::now()).count();
-  return static_cast<std::uint32_t>(std::max<std::int64_t>(0, remaining));
-}
-
-bool OnboardControlNode::has_control_locked(const std::string & source) const
-{
-  return lease_active_locked() && lease_owner_ == source;
+  RCLCPP_WARN(
+    get_logger(),
+    "地面站本地时间基准发生 %.3f 秒跳变，已按最新租约心跳重新对齐", seconds);
 }
 
 void OnboardControlNode::on_acquire_control(
@@ -757,103 +662,31 @@ void OnboardControlNode::on_acquire_control(
 {
   std::lock_guard<std::recursive_mutex> execution_lock(execution_mutex_);
   std::lock_guard<std::recursive_mutex> lock(mutex_);
-  std::string reason;
-  if (request->lease_duration_ms < kMinimumLeaseMs ||
-    request->lease_duration_ms > kMaximumLeaseMs ||
-    !validate_envelope_fields(
-      request->stamp, request->lease_duration_ms, request->source_id, reason))
-  {
-    response->message = reason.empty() ? "租约时长超出允许范围" : reason;
-    response->owner = lease_owner_;
-    response->lease_remaining_ms = lease_remaining_ms_locked();
-    return;
+  const auto decision = authority_.request(
+    {request->source_id, request->sequence, request->lease_duration_ms}, request->release,
+    [&request] {return rclcpp::Time(request->stamp).nanoseconds();},
+    [this](double seconds) {warn_clock_jump(seconds);});
+  response->granted = decision.granted;
+  if (!decision.granted || request->release) {
+    response->message = decision.message;
+    if (decision.granted) {set_status_message(response->message);}
   }
-
-  auto & last_sequence = last_lease_sequence_[request->source_id];
-  if (request->sequence <= last_sequence) {
-    response->message = "租约请求序号重复或乱序";
-    response->owner = lease_owner_;
-    response->lease_remaining_ms = lease_remaining_ms_locked();
-    return;
+  response->owner = authority_.owner();
+  response->lease_remaining_ms = authority_.remaining_ms();
+  if (decision.granted && !request->release) {
+    response->message = decision.message;
+    set_status_message("地面站控制权已授予 " + authority_.owner());
   }
-  last_sequence = request->sequence;
-
-  if (request->release) {
-    if (lease_owner_ != request->source_id) {
-      response->message = "当前客户端不是控制权持有者";
-    } else {
-      lease_owner_.clear();
-      lease_deadline_ = SteadyTime{};
-      clear_sender_clock();
-      response->granted = true;
-      response->message = "控制权已主动释放";
-      set_status_message(response->message);
-    }
-    response->owner = lease_owner_;
-    response->lease_remaining_ms = lease_remaining_ms_locked();
-    return;
-  }
-
-  if (lease_active_locked() && lease_owner_ != request->source_id) {
-    response->message = "控制权正由另一客户端持有";
-    response->owner = lease_owner_;
-    response->lease_remaining_ms = lease_remaining_ms_locked();
-    return;
-  }
-
-  lease_owner_ = request->source_id;
-  lease_deadline_ = SteadyClock::now() +
-    std::chrono::milliseconds(request->lease_duration_ms);
-  align_sender_clock(request->stamp, request->source_id);
-  response->granted = true;
-  response->owner = lease_owner_;
-  response->lease_remaining_ms = lease_remaining_ms_locked();
-  response->message = "控制权已授予";
-  set_status_message("地面站控制权已授予 " + lease_owner_);
 }
 
 void OnboardControlNode::on_heartbeat(
   const guided_interfaces::msg::ControlHeartbeat::SharedPtr message)
 {
   std::lock_guard<std::recursive_mutex> lock(mutex_);
-  if (message->lease_duration_ms < kMinimumLeaseMs ||
-    message->lease_duration_ms > kMaximumLeaseMs || lease_owner_ != message->source_id)
-  {
-    return;
-  }
-  std::string reason;
-  if (!validate_envelope_fields(
-      message->header.stamp, message->lease_duration_ms, message->source_id, reason))
-  {
-    return;
-  }
-  auto & last_sequence = last_lease_sequence_[message->source_id];
-  if (message->sequence <= last_sequence) {
-    return;
-  }
-  last_sequence = message->sequence;
-  // 当前租约持有者的有序心跳是地面站本地时间的持续权威基准；不依赖 NTP。
-  align_sender_clock(message->header.stamp, message->source_id);
-  lease_deadline_ = SteadyClock::now() +
-    std::chrono::milliseconds(message->lease_duration_ms);
-}
-
-bool OnboardControlNode::authorize_flight_sequence(
-  const std::string & source,
-  const std::uint64_t sequence,
-  std::string & reason)
-{
-  if (!has_control_locked(source)) {
-    reason = lease_active_locked() ? "当前客户端没有控制权" : "控制权租约未建立或已过期";
-    return false;
-  }
-  auto & last_sequence = last_flight_sequence_[source];
-  if (sequence <= last_sequence) {
-    reason = "命令序号重复或乱序";
-    return false;
-  }
-  last_sequence = sequence;
-  return true;
+  authority_.heartbeat(
+    {message->source_id, message->sequence, message->lease_duration_ms},
+    [&message] {return rclcpp::Time(message->header.stamp).nanoseconds();},
+    [this](double seconds) {warn_clock_jump(seconds);});
 }
 
 void OnboardControlNode::on_motion_intent(
@@ -868,9 +701,8 @@ void OnboardControlNode::on_motion_intent(
     return;
   }
   std::string reason;
-  if (!validate_envelope(
-      message->header.stamp, message->ttl_ms, message->source_id, reason) ||
-    !authorize_flight_sequence(message->source_id, message->sequence, reason))
+  if (!authorize_command(
+      message->header.stamp, {message->source_id, message->sequence, message->ttl_ms}, reason))
   {
     publish_result(
       command, guided_interfaces::msg::CommandResult::STATUS_REJECTED, true, reason);
@@ -933,8 +765,8 @@ void OnboardControlNode::on_flight_command(
   std::lock_guard<std::recursive_mutex> execution_lock(execution_mutex_);
   std::lock_guard<std::recursive_mutex> lock(mutex_);
   std::string reason;
-  if (!validate_envelope(request->stamp, request->ttl_ms, request->source_id, reason) ||
-    !authorize_flight_sequence(request->source_id, request->sequence, reason))
+  if (!authorize_command(
+      request->stamp, {request->source_id, request->sequence, request->ttl_ms}, reason))
   {
     response->message = reason;
     return;
@@ -1116,8 +948,8 @@ void OnboardControlNode::on_execute_waypoints(
     response->message = "避障等待超时，LAND已锁存，拒绝新航点任务";
     return;
   }
-  if (!validate_envelope(request->stamp, request->ttl_ms, request->source_id, reason) ||
-    !authorize_flight_sequence(request->source_id, request->sequence, reason))
+  if (!authorize_command(
+      request->stamp, {request->source_id, request->sequence, request->ttl_ms}, reason))
   {
     response->message = reason;
     return;
@@ -1207,8 +1039,8 @@ void OnboardControlNode::on_set_gps_origin(
   std::lock_guard<std::recursive_mutex> execution_lock(execution_mutex_);
   std::lock_guard<std::recursive_mutex> lock(mutex_);
   std::string reason;
-  if (!validate_envelope(request->stamp, request->ttl_ms, request->source_id, reason) ||
-    !authorize_flight_sequence(request->source_id, request->sequence, reason))
+  if (!authorize_command(
+      request->stamp, {request->source_id, request->sequence, request->ttl_ms}, reason))
   {
     response->message = reason;
     return;
@@ -2318,7 +2150,7 @@ void OnboardControlNode::enforce_safety(const SteadyTime & now)
     return;
   }
 
-  if (lease_active_locked()) {
+  if (authority_.active()) {
     // Each continuous outage gets its own hold period after heartbeats recover.
     link_loss_started_.reset();
   } else {
@@ -2572,9 +2404,9 @@ void OnboardControlNode::fill_control_status(
   message.avoidance_detail = avoidance_detail_;
   message.active_tracking_controller = static_cast<std::uint8_t>(active_tracking_controller_);
   message.reference_phase = static_cast<std::uint8_t>(active_reference_phase_);
-  message.lease_owner = lease_owner_;
-  message.lease_active = lease_active_locked();
-  message.lease_remaining_ms = lease_remaining_ms_locked();
+  message.lease_owner = authority_.owner();
+  message.lease_active = authority_.active();
+  message.lease_remaining_ms = authority_.remaining_ms();
   message.active_command_sequence = flight_.command().sequence;
   message.waypoint_index = waypoint_task_.displayed_number();
   message.waypoint_count = waypoint_task_.count();
@@ -2769,7 +2601,7 @@ void OnboardControlNode::origin_tick(SteadyTime now)
   const bool expired = std::chrono::duration<double>(now - origin_confirmation_started_).count() >
     kOriginConfirmationTimeoutSeconds;
   const bool matched = global_origin_observed_ && origins_match(requested_origin_, last_global_origin_);
-  if (guarded && (!has_control_locked(origin_command_.source) || armed_ || reboot_active_)) {
+  if (guarded && (!authority_.controls(origin_command_.source) || armed_ || reboot_active_)) {
     reason = "原点确认取消，控制权或飞控状态已变化";
   } else if (guarded && !fresh_on_ground(now)) {
     if (!expired) {return;}

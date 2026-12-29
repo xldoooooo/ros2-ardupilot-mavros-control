@@ -14,7 +14,6 @@
 #include <mutex>
 #include <optional>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 #include <Eigen/Core>
@@ -68,6 +67,7 @@
 #include <sensor_msgs/msg/battery_state.hpp>
 
 #include "onboard_control/dob_controller.hpp"
+#include "onboard_control/flight_authority.hpp"
 #include "onboard_control/flight_mission.hpp"
 #include "onboard_control/reference_generator.hpp"
 #include "onboard_control/reference_state.hpp"
@@ -94,6 +94,7 @@ private:
     double dt_seconds, bool feedforward, bool output_jerk);
   using SteadyClock = std::chrono::steady_clock;
   using SteadyTime = SteadyClock::time_point;
+  using Authority = FlightAuthority<SteadyClock>;
   using Mission = WaypointTask<guided_interfaces::msg::Waypoint>;
   using FlightCommand = guided_interfaces::srv::FlightCommand;
   using ExecuteWaypoints = guided_interfaces::srv::ExecuteWaypoints;
@@ -162,27 +163,11 @@ private:
   void fill_control_status(guided_interfaces::msg::ControlStatus & message, const SteadyTime & now) const;
 
   // Command validation, arbitration and state transitions.
-  bool validate_envelope_fields(
+  bool authorize_command(
     const builtin_interfaces::msg::Time & stamp,
-    std::uint32_t ttl_ms,
-    const std::string & source,
-    std::string & reason) const;
-  bool validate_envelope(
-    const builtin_interfaces::msg::Time & stamp,
-    std::uint32_t ttl_ms,
-    const std::string & source,
-    std::string & reason) const;
-  void align_sender_clock(
-    const builtin_interfaces::msg::Time & stamp,
-    const std::string & source);
-  void clear_sender_clock();
-  bool authorize_flight_sequence(
-    const std::string & source,
-    std::uint64_t sequence,
+    const Authority::Envelope & event,
     std::string & reason);
-  bool has_control_locked(const std::string & source) const;
-  bool lease_active_locked() const;
-  std::uint32_t lease_remaining_ms_locked() const;
+  void warn_clock_jump(double seconds) const;
   /** Resolve task-frame Z along the local vertical and validate the actual climb. */
   bool resolve_takeoff_height(double altitude, double & local_z, std::string & reason) const;
   void start_takeoff(const CommandIdentity & command, double altitude);
@@ -365,7 +350,6 @@ private:
   double waypoint_arrival_speed_tolerance_{0.10};
   double waypoint_arrival_retry_interval_seconds_{1.0};
   int waypoint_arrival_failure_limit_{10};
-  double max_clock_skew_seconds_{2.0};
   std::string mavros_prefix_{"/mavros"};
   std::string interface_prefix_{"/onboard_control"};
   std::string video_prefix_{"/video_service"};
@@ -558,13 +542,7 @@ private:
   rclcpp::TimerBase::SharedPtr avoidance_timer_;
 
   // Lease, sender-local time alignment, replay protection and link-loss state.
-  std::string lease_owner_;
-  SteadyTime lease_deadline_{};
-  std::string sender_clock_source_;
-  std::int64_t sender_clock_stamp_ns_{0};
-  SteadyTime sender_clock_received_{};
-  std::unordered_map<std::string, std::uint64_t> last_lease_sequence_;
-  std::unordered_map<std::string, std::uint64_t> last_flight_sequence_;
+  Authority authority_;
   std::optional<SteadyTime> link_loss_started_;
   bool failsafe_land_requested_{false};
 
