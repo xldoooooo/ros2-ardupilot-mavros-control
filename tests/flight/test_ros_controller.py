@@ -6,7 +6,9 @@ from types import SimpleNamespace
 
 import pytest
 
+from ground_station_core.command_transport import CommandEndpoints, ServiceEndpoint
 from ground_station_core.config import INTERFACE_VERSION
+from ground_station_core.control_lease import LeaseEndpoints, LeaseProgress
 from ground_station_core.event_log import EventLog, LogLevel
 from ground_station_core.models import (
     FlightMode,
@@ -18,6 +20,7 @@ from ground_station_core.ros_controller import (
     GroundStationRosController,
     _VehicleStateStore,
 )
+from ground_station_core.vehicle_telemetry import StatusMonitor, log_status_transitions
 
 
 @pytest.mark.integration
@@ -114,19 +117,13 @@ def test_clear_abnormal_uses_dedicated_flight_command_code() -> None:
     controller.enable_control()
     ticket = controller.request_clear_abnormal()
     client = FakeClient()
-    pending: dict[int, tuple] = {}
-    controller._process_one_command(
-        {
-            "node": SimpleNamespace(
-                get_clock=lambda: SimpleNamespace(now=lambda: FakeNow())
-            ),
-            "clients": {"flight": client},
-            "FlightCommand": SimpleNamespace(Request=FakeRequest),
-        },
-        pending,
-    )
+    transport = controller._command_transport(CommandEndpoints(
+        node=SimpleNamespace(get_clock=lambda: SimpleNamespace(now=lambda: FakeNow())),
+        flight=ServiceEndpoint(client, FakeRequest),
+    ))
+    transport.send_one()
 
-    assert ticket in pending
+    assert ticket in transport.pending_deadlines()
     assert len(client.requests) == 1
     assert client.requests[0].command == FakeRequest.COMMAND_CLEAR_ABNORMAL
 
@@ -134,17 +131,15 @@ def test_clear_abnormal_uses_dedicated_flight_command_code() -> None:
 def test_idle_deadline_misses_do_not_spam_warn_but_active_control_still_warns() -> None:
     """空闲抖动只留在遥测；武装或控制激活后的新增超期仍必须告警。"""
     events = EventLog()
-    controller = GroundStationRosController(
-        source_id="gcs-deadline-log-gating", event_log=events
-    )
-
-    controller._log_status_transitions(
+    log_status_transitions(
+        events,
         VehicleSnapshot(deadline_miss_count=4),
         VehicleSnapshot(deadline_miss_count=5, max_jitter_ms=18.0),
     )
     assert not any(event.source == "controller" for event in events.snapshot())
 
-    controller._log_status_transitions(
+    log_status_transitions(
+        events,
         VehicleSnapshot(deadline_miss_count=5, controller_active=True),
         VehicleSnapshot(
             deadline_miss_count=6,
@@ -285,6 +280,32 @@ def test_status_store_maps_remote_mode_and_lease_owner(monkeypatch) -> None:
     assert store.observation() == (0, ())
 
 
+def test_endpoint_monitor_counts_consecutive_samples_in_one_connection():
+    """前一域的连续发现不能累加到新连接，单发布者还会重新开始计数。"""
+    from guided_interfaces.msg import ControlStatus
+
+    store = _VehicleStateStore("gcs")
+    store.update(ControlStatus(lease_active=True, lease_owner="gcs"))
+    events = EventLog()
+    for _ in range(2):
+        monitor = StatusMonitor(store, events)
+        for _ in range(9):
+            monitor.observe_publishers(2)
+        assert store.snapshot().control_authority and store.preview_samples(0)
+    monitor.observe_publishers(1)
+    for _ in range(9):
+        monitor.observe_publishers(2)
+    assert store.snapshot().control_authority
+    monitor.observe_publishers(3)
+    assert store.snapshot().endpoint_conflict and not store.snapshot().control_authority
+    assert not store.preview_samples(0)
+    monitor.observe_publishers(0)
+    assert not store.snapshot().endpoint_conflict and not store.snapshot().control_authority
+    assert [entry.level for entry in events.snapshot() if entry.source == "ros"] == [
+        LogLevel.ERROR, LogLevel.INFO,
+    ]
+
+
 def test_endpoint_conflict_needs_new_status_to_restore_authority() -> None:
     """冲突切换清空预览，重复轮询保留新样本，解冲突本身不能恢复控制权。"""
     from guided_interfaces.msg import ControlStatus
@@ -387,8 +408,8 @@ def test_previous_interface_version_is_rejected_before_command_transport() -> No
     controller._state._last_status_time = time.monotonic()
     ticket = controller.request_takeoff(0.3)
 
-    # 版本检查发生在读取任何 ROS 实体前，空字典可证明请求没有进入传输层。
-    controller._process_one_command({}, {})
+    # 版本检查发生在读取任何 ROS 实体前，缺失端点可证明请求没有进入传输层。
+    controller._command_transport(CommandEndpoints(node=None)).send_one()
     result = controller.wait_for_result(ticket, timeout=0.1)
 
     assert INTERFACE_VERSION == "3.8"
@@ -428,37 +449,25 @@ def test_compatible_onboard_is_passive_until_control_is_explicitly_enabled() -> 
         interface_version=INTERFACE_VERSION,
     )
     controller._state._last_status_time = time.monotonic()
-    entities = {
-        "node": SimpleNamespace(
-            get_clock=lambda: SimpleNamespace(now=lambda: FakeNow())
-        ),
-        "clients": {"lease": client},
-        "AcquireControl": SimpleNamespace(Request=SimpleNamespace),
-    }
-    state = {
-        "sequence": 0,
-        "future": None,
-        "last_attempt": 0.0,
-        "last_heartbeat": 0.0,
-        "granted_hint": False,
-        "grant_hint_deadline": 0.0,
-        "release_future": None,
-    }
-
-    controller._update_lease(entities, state)
+    endpoints = LeaseEndpoints(
+        node=SimpleNamespace(get_clock=lambda: SimpleNamespace(now=lambda: FakeNow())),
+        client=client, acquire_type=SimpleNamespace(Request=SimpleNamespace),
+    )
+    update_lease = controller._lease.bind(endpoints, controller.snapshot)
+    update_lease()
     assert not controller.control_enabled
     assert client.requests == []
 
     # 即便构造出兼容状态，默认观察态也会在读取传输实体前拒绝排队命令。
     ticket = controller.request_takeoff(0.3)
-    controller._process_one_command({}, {})
+    controller._command_transport(CommandEndpoints(node=None)).send_one()
     rejected = controller.wait_for_result(ticket, timeout=0.1)
     assert rejected is not None
     assert not rejected.success
     assert "尚未启用控制会话" in rejected.message
 
     controller.enable_control()
-    controller._update_lease(entities, state)
+    update_lease()
     assert controller.control_enabled
     assert len(client.requests) == 1
     assert client.requests[0].release is False
@@ -476,11 +485,11 @@ def test_remote_rosout_is_verbatim_and_only_enabled_for_explicit_real_link() -> 
         msg="机载只读日志：armed=false",
     )
 
-    controller._ingest_remote_rosout(message)
+    controller._session.ingest_remote_rosout(message)
     assert events.snapshot() == ()
 
     controller.enable_remote_logs()
-    controller._ingest_remote_rosout(message)
+    controller._session.ingest_remote_rosout(message)
     received = events.snapshot()[-1]
     assert received.level is LogLevel.WARN
     assert received.source == "remote-rosout:onboard_control_node"
@@ -492,7 +501,7 @@ def test_controller_rebuilds_context_when_switching_domains() -> None:
     """同一 GUI 进程须能销毁仿真 context，再创建 domain 0 实机 context。"""
     controller = GroundStationRosController(source_id="gcs-domain-switch")
     controller.start(domain_id=230, discovery_range="LOCALHOST")
-    first_thread = controller._thread
+    first_thread = controller._session._thread
     try:
         assert controller.ready
         assert controller.domain_id == 230
@@ -501,7 +510,7 @@ def test_controller_rebuilds_context_when_switching_domains() -> None:
         controller.start(domain_id=229, discovery_range="LOCALHOST")
         assert controller.ready
         assert controller.domain_id == 229
-        assert controller._thread is not first_thread
+        assert controller._session._thread is not first_thread
         assert first_thread is not None and not first_thread.is_alive()
     finally:
         controller.stop()
@@ -518,13 +527,13 @@ def test_simulation_hides_and_hardware_restores_explicit_discovery_peers(
     monkeypatch.setenv("ROS_DISCOVERY_SERVER", "192.168.112.186:11811")
     controller = GroundStationRosController(source_id="gcs-discovery-isolation")
 
-    controller._apply_transport_environment(231, "LOCALHOST")
+    controller._session.apply_transport_environment(231, "LOCALHOST")
     assert "ROS_LOCALHOST_ONLY" not in os.environ
     assert os.environ["ROS_AUTOMATIC_DISCOVERY_RANGE"] == "LOCALHOST"
     assert "ROS_STATIC_PEERS" not in os.environ
     assert "ROS_DISCOVERY_SERVER" not in os.environ
 
-    controller._apply_transport_environment(0, "SUBNET")
+    controller._session.apply_transport_environment(0, "SUBNET")
     assert "ROS_LOCALHOST_ONLY" not in os.environ
     assert os.environ["ROS_AUTOMATIC_DISCOVERY_RANGE"] == "SUBNET"
     assert os.environ["ROS_STATIC_PEERS"] == "192.168.112.186"
@@ -539,11 +548,11 @@ def test_humble_uses_localhost_only_instead_of_jazzy_discovery_range(
     monkeypatch.setenv("ROS_AUTOMATIC_DISCOVERY_RANGE", "SUBNET")
     controller = GroundStationRosController(source_id="gcs-humble-discovery")
 
-    controller._apply_transport_environment(231, "LOCALHOST")
+    controller._session.apply_transport_environment(231, "LOCALHOST")
     assert os.environ["ROS_LOCALHOST_ONLY"] == "1"
     assert "ROS_AUTOMATIC_DISCOVERY_RANGE" not in os.environ
 
-    controller._apply_transport_environment(0, "SUBNET")
+    controller._session.apply_transport_environment(0, "SUBNET")
     assert os.environ["ROS_LOCALHOST_ONLY"] == "0"
     assert "ROS_AUTOMATIC_DISCOVERY_RANGE" not in os.environ
 
@@ -552,8 +561,8 @@ def test_lease_sequence_remains_monotonic_across_rebuilt_contexts() -> None:
     """同一 source_id 重建仿真/实机 context 后不得把租约序号重置为 1。"""
     controller = GroundStationRosController(source_id="gcs-lease-context-order")
 
-    first_context = [controller._next_lease_sequence() for _ in range(7)]
-    rebuilt_context = [controller._next_lease_sequence() for _ in range(3)]
+    first_context = [controller._lease.next_sequence() for _ in range(7)]
+    rebuilt_context = [controller._lease.next_sequence() for _ in range(3)]
 
     assert first_context == list(range(1, 8))
     assert rebuilt_context == [8, 9, 10]
@@ -571,22 +580,13 @@ def test_endpoint_conflict_blocks_commands_and_lease_transmission() -> None:
     controller._state._endpoint_conflict = True
     controller._state._last_status_time = time.monotonic()
     controller.enable_control()
-    controller._update_lease(
-        {"node": object(), "clients": {"lease": object()}},
-        {
-            "sequence": 0,
-            "future": None,
-            "last_attempt": 0.0,
-            "last_heartbeat": 0.0,
-            "granted_hint": False,
-            "grant_hint_deadline": 0.0,
-            "release_future": None,
-        },
+    controller._lease.update(
+        LeaseEndpoints(node=object(), client=object(), acquire_type=object), LeaseProgress(), controller.snapshot,
     )
     assert not controller.control_enabled
     ticket = controller.request_takeoff(0.3)
 
-    controller._process_one_command({}, {})
+    controller._command_transport(CommandEndpoints(node=None)).send_one()
     result = controller.wait_for_result(ticket, timeout=0.1)
 
     assert result is not None
@@ -623,25 +623,12 @@ def test_stale_grant_hint_reacquires_after_onboard_restart() -> None:
     )
     controller._state._last_status_time = time.monotonic()
     controller.enable_control()
-    state = {
-        "sequence": 4,
-        "future": None,
-        "last_attempt": 0.0,
-        "last_heartbeat": 0.0,
-        "granted_hint": True,
-        "grant_hint_deadline": time.monotonic() - 0.1,
-        "release_future": None,
-    }
-    entities = {
-        "node": SimpleNamespace(
-            get_clock=lambda: SimpleNamespace(now=lambda: FakeNow())
-        ),
-        "clients": {"lease": client},
-        "AcquireControl": SimpleNamespace(Request=SimpleNamespace),
-    }
-
-    controller._update_lease(entities, state)
-
-    assert not state["granted_hint"]
+    state = LeaseProgress(sequence=4, granted_hint=True, grant_hint_deadline=time.monotonic() - 0.1)
+    endpoints = LeaseEndpoints(
+        node=SimpleNamespace(get_clock=lambda: SimpleNamespace(now=lambda: FakeNow())),
+        client=client, acquire_type=SimpleNamespace(Request=SimpleNamespace),
+    )
+    controller._lease.update(endpoints, state, controller.snapshot)
+    assert not state.granted_hint
     assert len(client.requests) == 1
     assert client.requests[0].release is False

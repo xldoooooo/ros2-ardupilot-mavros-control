@@ -1,0 +1,200 @@
+"""当前 ROS 连接的命令发送器。每轮最多发送一票，在途服务与 Tag 不跨连接复用。"""
+
+from __future__ import annotations
+
+import queue
+from collections.abc import Callable
+from dataclasses import dataclass
+
+from . import command_codec, command_results
+from .config import INTERFACE_VERSION
+from .control_lease import ControlLease
+from .event_log import EventLog
+from .models import AvoidanceBackendSnapshot, CommandRequest, FlightMode, VehicleSnapshot, WaypointFlightStrategy
+from .route_tag_upload import RouteTagTransfer
+
+
+@dataclass(frozen=True)
+class ServiceEndpoint:
+    """一项 ROS 服务和对应请求构造器，由建连处配对。"""
+    client: object
+    request_type: Callable
+
+
+@dataclass(frozen=True)
+class CommandEndpoints:
+    """只读发送端。服务、发布者不保存业务状态，缺省端点供单通道测试使用。"""
+    node: object
+    flight: ServiceEndpoint | None = None
+    waypoints: ServiceEndpoint | None = None
+    origin: ServiceEndpoint | None = None
+    navigation: ServiceEndpoint | None = None
+    backend: ServiceEndpoint | None = None
+    motion_publisher: object | None = None
+    motion_type: Callable | None = None
+    waypoint_type: Callable | None = None
+
+    def stamp(self):
+        """实际装配消息时才取发送戳。"""
+        return self.node.get_clock().now().to_msg()
+
+
+def check_line_protocol(snapshot: VehicleSnapshot, strategy: int) -> None:
+    """提交和实际发送均需确认本次连接的巡线能力。"""
+    if strategy == WaypointFlightStrategy.LINE_FOLLOW:
+        reason = snapshot.strategy_error(WaypointFlightStrategy.LINE_FOLLOW)
+        if reason:
+            raise ValueError(reason)
+
+
+def _blocked(snapshot: VehicleSnapshot, lease: ControlLease) -> str:
+    """保持离线、冲突、协议、显式会话、持权的拒绝顺序。"""
+    if not snapshot.onboard_available:
+        return "机载控制服务不可用"
+    if snapshot.endpoint_conflict:
+        return "检测到多个机载状态发布者，拒绝发送任何命令"
+    if snapshot.interface_version != INTERFACE_VERSION:
+        return f"接口版本不兼容：期望 {INTERFACE_VERSION}，收到 {snapshot.interface_version or '--'}"
+    if not lease.enabled:
+        return "客户端尚未启用控制会话"
+    if not snapshot.control_authority:
+        return f"地面站未持有控制权（当前持有者: {snapshot.lease_owner or '无'}）"
+    return ""
+
+
+class CommandTransport:
+    """只在当前 executor 上轮询。跨连接的队列、授权与结果仍由客户端独占。"""
+
+    def __init__(
+        self, endpoints: CommandEndpoints, *, source_id: str, tag_source: str, hardware: bool,
+        commands: queue.Queue[CommandRequest], results: command_results.CommandResults,
+        events: EventLog, lease: ControlLease, read_snapshot: Callable[[], VehicleSnapshot],
+        read_backend: Callable[[], AvoidanceBackendSnapshot],
+    ):
+        self._ports = endpoints
+        self._source_id = source_id
+        self._hardware = hardware
+        self._commands = commands
+        self._results = results
+        self._lease = lease
+        self._read_snapshot = read_snapshot
+        self._read_backend = read_backend
+        self._pending: command_results.PendingServices = {}
+        self._tags = RouteTagTransfer(endpoints.node, tag_source, events, results)
+
+    def pending_deadlines(self) -> dict[int, float]:
+        """只读诊断不暴露可被取消或替换的 future。"""
+        return {ticket: deadline for ticket, (_, _, deadline) in self._pending.items()}
+
+    @property
+    def uploading_tags(self) -> bool:
+        return self._tags.active
+
+    def disconnect(self) -> None:
+        """断开只终结等待中的 Tag，不为未决服务捏造机载结论。"""
+        self._tags.disconnect()
+        self._pending.clear()
+
+    def poll_services(self) -> None:
+        command_results.poll_services(self._pending, self._results.record)
+
+    def send_one(self) -> None:
+        """新命令先抢占正在核对的 Tag，发送前始终重读权威快照。"""
+        try:
+            command = self._commands.get_nowait()
+        except queue.Empty:
+            command = None
+        verified = False
+        if self._tags.active:
+            command, verified = self._tags.next_command(
+                command, hardware=self._hardware, enabled=self._lease.enabled,
+                waypoint_client=self._ports.waypoints.client, read_snapshot=self._read_snapshot,
+            )
+        if command is None:
+            return
+
+        snapshot = self._read_snapshot()
+        if reason := _blocked(snapshot, self._lease):
+            self._results.record(command.ticket, command.name, False, reason)
+            return
+        try:
+            self._send(command, snapshot, verified)
+        except Exception as exc:
+            self._results.record(command.ticket, command.name, False, f"发送 {command.name} 失败: {exc}")
+
+    def _send(self, command: CommandRequest, snapshot: VehicleSnapshot, tags_verified: bool) -> None:
+        """按独立协议通道检查可用性并装配消息，只有真正提交后才计服务超时。"""
+        ports = self._ports
+        if command.name in {"takeoff", "waypoints"} and isinstance(command.argument, dict):
+            strategy = int(command.argument.get("strategy", 0))
+            check_line_protocol(snapshot, strategy)
+            if strategy == WaypointFlightStrategy.LINE_FOLLOW and not all(
+                port.client.service_is_ready() for port in (ports.flight, ports.waypoints)
+            ):
+                raise RuntimeError("巡线需要机载飞行命令和航点服务均已就绪")
+        if command.name == "motion":
+            message = command_codec.motion_intent(ports.motion_type, command, self._source_id, ports.stamp)
+            ports.motion_publisher.publish(message)
+            self._results.record(command.ticket, command.name, True, "运动意图已发送，等待机载确认", final=False)
+            return
+
+        if command.name == "avoidance_backend":
+            port = ports.backend
+            self._check_backend(snapshot, command.argument)
+            request = command_codec.backend_request(port.request_type, command)
+        elif command.name == "navigation_mode":
+            port = ports.navigation
+            if not port.client.service_is_ready():
+                raise RuntimeError("机载导航切换服务不可用")
+            request = command_codec.navigation_request(port.request_type, command, self._source_id, ports.stamp)
+        elif command.name == "waypoints":
+            port = ports.waypoints
+            request = self._waypoints(command, snapshot, tags_verified)
+            if request is None:
+                return
+        elif command.name == "set_gp_origin":
+            port = ports.origin
+            if not port.client.service_is_ready():
+                raise RuntimeError("机载 GPS 原点服务不可用")
+            request = command_codec.origin_request(port.request_type, command, self._source_id, ports.stamp)
+        else:
+            port = ports.flight
+            if not port.client.service_is_ready():
+                raise RuntimeError("机载飞行命令服务不可用")
+            request = command_codec.flight_request(port.request_type, command, self._source_id, ports.stamp)
+
+        # 组装期间也可能收到 LAND 或断开，必须在实际发送前复查。
+        if tags_verified and (not self._commands.empty() or not self._lease.enabled):
+            raise RuntimeError("Tag 已保存，收到接管或断开请求，航点未发送")
+        future = port.client.call_async(request)
+        command_results.track_service(self._pending, command, future)
+
+    def _check_backend(self, snapshot: VehicleSnapshot, choice: str) -> None:
+        if (snapshot.armed or not snapshot.on_ground or snapshot.reboot_in_progress
+                or snapshot.controller_active or snapshot.active_mode is not FlightMode.IDLE
+                or snapshot.waypoint_count != 0):
+            raise RuntimeError("只能在落地、未解锁且无任务时切换避障后端")
+        backend = self._read_backend()
+        if not backend.manager_available:
+            raise RuntimeError(backend.error or "可选后端管理器不可用")
+        if choice == "fpga" and not backend.available:
+            raise RuntimeError(backend.error or "FPGA 模块未安装或配置不可用")
+        if self._ports.backend is None or not self._ports.backend.client.service_is_ready():
+            raise RuntimeError("可选后端切换服务不可用")
+
+    def _waypoints(self, command: CommandRequest, snapshot: VehicleSnapshot, tags_verified: bool):
+        """有 Tag 时先等缓存核对；消息装配期间仍允许接管和断开。"""
+        port = self._ports.waypoints
+        if not port.client.service_is_ready():
+            raise RuntimeError("机载航点服务不可用")
+        payload = command.argument
+        search_enabled = isinstance(payload, dict) and payload.get("tag_search", False)
+        if search_enabled and (reason := snapshot.tag_search_error()):
+            raise ValueError(reason)
+        if isinstance(payload, dict) and payload.get("route_tags") and not tags_verified:
+            self._tags.start(command)
+            return None
+        return command_codec.waypoint_request(
+            port.request_type, self._ports.waypoint_type, command, self._source_id,
+            self._ports.stamp, search_enabled=search_enabled,
+        )

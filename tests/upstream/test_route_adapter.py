@@ -104,12 +104,12 @@ def test_upstream_03_uses_frozen_route_and_edit_requires_new_02(make_window):
         window._handle_upstream_command(_execute())
         sequence = window._upstream_sequence
         assert sequence is not None
-        assert len(sequence.waypoints) == 4
-        assert sequence.point_indexes == (41, 0, 0, 99)
-        assert sequence.photo_nos == ("photo-A", "", "", "photo-B")
-        assert window.waypoints.waypoints == sequence.waypoints
+        assert len(sequence.plan.waypoints) == 4
+        assert sequence.plan.point_indexes == (41, 0, 0, 99)
+        assert sequence.plan.photo_nos == ("photo-A", "", "", "photo-B")
+        assert window.waypoints.waypoints == sequence.plan.waypoints
         window._abort_upstream_sequence("测试编辑")
-        window._pending_commands.clear()
+        window._task.discard("takeoff")
         ros.current_snapshot = replace(ros.current_snapshot, armed=False)
         window._refresh()
         window.waypoints._edit_waypoint_attribute(0, "calibration_tag_id", 2)

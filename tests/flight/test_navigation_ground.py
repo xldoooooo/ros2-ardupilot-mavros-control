@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from ground_station_core.command_results import poll_services
 from ground_station_core.models import CommandResult, VehicleSnapshot
 from ground_station_core.ros_controller import GroundStationRosController, task_waypoint_to_local
 from ground_station_core.waypoint_io import Waypoint
@@ -85,7 +86,7 @@ def test_navigation_restart_acceptance_has_a_service_result() -> None:
     command = controller._command_queue.get_nowait()
     future = SimpleNamespace(done=lambda: True, result=lambda: SimpleNamespace(accepted=True, message="重启中"))
     pending = {ticket: (future, command, 100.0)}
-    controller._poll_pending_services(pending)
+    poll_services(pending, controller._command_results.record)
     result = controller.results_after(0)[-1]
     assert result.success and result.final and result.command == "navigation_mode"
     assert not pending

@@ -7,6 +7,8 @@ ROOT = Path(__file__).resolve().parents[1]
 # 功能分组与地面公共依赖的消费组。
 GROUPS = ("runtime", "flight", "waypoints", "upstream", "video", "correction", "ui", "visual_simulation")
 GROUND = ("runtime", "flight", "waypoints", "upstream", "ui")
+# 传输分层后，逐个改动仍要覆盖相同的租约、任务与实际 Tag 回读。
+COMMAND_TRANSPORT = ("flight", "waypoints", "runtime", "upstream", "route-upload")
 # 面板和主窗口行为只验证实际界面调用链，不附带原生控制/媒体传输套件。
 WAYPOINT_GUI = (
     "tests/waypoints/test_route_preview.py",
@@ -15,6 +17,7 @@ WAYPOINT_GUI = (
     "tests/waypoints/test_waypoint_panel.py",
     "tests/waypoints/test_waypoints_gui.py",
     "tests/waypoints/test_waypoint_confirmation.py",
+    "tests/waypoints/test_confirmation_policy.py",
     "tests/waypoints/test_compact_workspace.py",
     "tests/waypoints/test_avoidance_gui.py",
     "tests/waypoints/test_avoidance_backend.py",
@@ -29,6 +32,8 @@ GROUND_GUI = (
     "tests/flight/test_takeoff_voltage.py",
     "tests/flight/test_waypoint_preflight.py",
     "tests/upstream/test_inspection_feedback.py",
+    "tests/upstream/test_sequence.py",
+    "tests/upstream/test_task_lifecycle.py",
     "tests/upstream/test_route_adapter.py",
     "tests/upstream/test_upstream_gui.py",
     "tests/upstream/test_upstream_countdown.py",
@@ -79,6 +84,9 @@ CHECKS = {
     "route-upload": (
         "tests/correction/test_correction_node_state.py::test_route_upload_waits_for_real_cache_and_live_status",
     ),
+    "calibration-indicator": (
+        "tests/ui/test_ui_gui.py::test_calibration_indicator_tracks_idle_warning_expiry_and_disconnect",
+    ),
     "inspection-media": (
         "tests/video/test_media_store.py::test_serial_inspections_upload_finalize_and_download_their_single_08_video",
     ),
@@ -95,6 +103,7 @@ SELF_TESTS = ("tests/test_selection.py", "tests/test_build_native.py", "tests/te
 RULES = {
     "visual_simulation/*": ("visual_simulation",),
     "visual_simulation/sitl/calibration.py": ("calibration-reader",),
+    "visual_simulation/station.py": ("ground-gui",),
     "ground_station.py": ("runtime", "ground-gui"),
     "requirements-gui.txt": ("runtime", "upstream"),
     "ground_station_core/bootstrap.py": ("runtime",),
@@ -130,18 +139,26 @@ RULES = {
     "system/*": ("runtime", "video", "correction"),
     "ground_station_core/models.py": (*GROUND, "route-upload", "inspection-media"),
     "ground_station_core/__init__.py": GROUND,
-    "ground_station_core/ros_controller.py": (
-        "flight",
-        "waypoints",
-        "runtime",
-        "upstream",
-        "route-upload",
-    ),
+    "ground_station_core/ros_controller.py": COMMAND_TRANSPORT,
+    "ground_station_core/command_codec.py": COMMAND_TRANSPORT,
+    "ground_station_core/command_transport.py": COMMAND_TRANSPORT,
+    "ground_station_core/ros_connection.py": COMMAND_TRANSPORT,
+    "ground_station_core/ros_session.py": COMMAND_TRANSPORT,
+    "ground_station_core/vehicle_telemetry.py": (*COMMAND_TRANSPORT, "calibration-indicator"),
+    "ground_station_core/service_telemetry.py": COMMAND_TRANSPORT,
+    "ground_station_core/waypoint_preview.py": COMMAND_TRANSPORT,
+    "ground_station_core/waypoint_confirmation.py": ("ground-gui",),
+    "ground_station_core/waypoint_preflight.py": ("ground-gui",),
+    "ground_station_core/command_results.py": COMMAND_TRANSPORT,
+    "ground_station_core/control_lease.py": COMMAND_TRANSPORT,
     "ground_station_core/waypoint_io.py": ("waypoints", "upstream", "route-upload"),
     # 带标记的示例同时是机载配置回读集成测试的输入。
     "examples/route-with-tags.csv": ("waypoints", "correction"),
     "examples/waypoints-example.csv": ("waypoints",),
     "ground_station_core/upstream/*": ("upstream",),
+    "ground_station_core/upstream/inspection.py": ("ground-gui",),
+    "ground_station_core/upstream/sequence.py": ("ground-gui",),
+    "ground_station_core/upstream/admission.py": ("ground-gui",),
     "ground_station_core/upstream/status_projector.py": ("upstream", "video"),
     "ground_station_core/upstream/mapping.py": ("upstream", "flight"),
     "ground_station_core/qt_ui/main_window.py": ("ground-gui",),

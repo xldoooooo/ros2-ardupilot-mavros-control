@@ -86,7 +86,7 @@ class NavigationRestartMixin:
         self._navigation_switch_started = time.monotonic()
         self._restart_same_mode = same_mode
         self._restart_disconnected = False
-        self._pending_commands.add("navigation_mode")
+        self._task.queued("navigation_mode")
         action = "重启机载服务" if same_mode else f"切换到 {target}"
         message = f"正在{action}，等待机载连接和控制权恢复…"
         self._events.warn("navigation", message)
@@ -119,7 +119,7 @@ class NavigationRestartMixin:
     def _finish_navigation_restart(self, message: str, *, success: bool) -> None:
         """释放本地互锁并保留恢复或失败记录。"""
         self._navigation_switch_target = None
-        self._pending_commands.discard("navigation_mode")
+        self._task.discard("navigation_mode")
         if success:
             self._events.info("navigation", message)
             self.activity_banner.set_message(message, LogLevel.INFO, state="success")

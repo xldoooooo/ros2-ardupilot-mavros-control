@@ -8,7 +8,9 @@ from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
+from ground_station_core.command_transport import CommandEndpoints, ServiceEndpoint
 from ground_station_core.config import INTERFACE_VERSION, LINE_FOLLOW_PROTOCOL
+from ground_station_core.ros_session import RosSession
 from ground_station_core.waypoint_io import Waypoint
 from ground_station_core.models import VehicleSnapshot
 from ground_station_core.ros_controller import (
@@ -26,7 +28,7 @@ def test_waypoint_result_keeps_authoritative_terminal_progress() -> None:
     """本地结果队列必须保留机载终态的航点计数。"""
     controller = GroundStationRosController(source_id="pytest-waypoint-result")
 
-    controller._ingest_command_result(
+    controller._command_results.ingest(
         SimpleNamespace(
             sequence=7,
             command="waypoints",
@@ -134,20 +136,13 @@ def test_waypoint_transport_writes_all_method_fields_to_ros_request() -> None:
         photo_nos=("客户/A-7", "inspection", "calibration", "combined"),
     )
     client = FakeClient()
-    pending: dict[int, tuple] = {}
-    controller._process_one_command(
-        {
-            "node": SimpleNamespace(
-                get_clock=lambda: SimpleNamespace(now=lambda: FakeNow())
-            ),
-            "clients": {"waypoints": client},
-            "ExecuteWaypoints": SimpleNamespace(Request=FakeRequest),
-            "Waypoint": FakeWaypoint,
-        },
-        pending,
-    )
+    transport = controller._command_transport(CommandEndpoints(
+        node=SimpleNamespace(get_clock=lambda: SimpleNamespace(now=lambda: FakeNow())),
+        waypoints=ServiceEndpoint(client, FakeRequest), waypoint_type=FakeWaypoint,
+    ))
+    transport.send_one()
 
-    assert ticket in pending
+    assert ticket in transport.pending_deadlines()
     assert len(client.requests) == 1
     request = client.requests[0]
     assert request.flight_strategy == 2
@@ -170,7 +165,7 @@ def test_waypoint_transport_writes_all_method_fields_to_ros_request() -> None:
 
 
 @pytest.mark.parametrize("navigation_frame", ["odom", "map"])
-def test_waypoint_preview_builds_retained_markers_path_and_live_pose(navigation_frame) -> None:
+def test_waypoint_preview_builds_retained_markers_path_and_live_pose(navigation_frame, monkeypatch) -> None:
     """预览生成球/编号/直线路径，且不进入飞行命令或租约序号通道。"""
     from builtin_interfaces.msg import Time
     from rclpy.qos import DurabilityPolicy
@@ -212,15 +207,15 @@ def test_waypoint_preview_builds_retained_markers_path_and_live_pose(navigation_
             return publisher
 
     controller = GroundStationRosController(source_id="gcs-preview-message")
-    controller._ready = True
-    controller._active_domain_id = 231
+    monkeypatch.setattr(RosSession, "domain_id", 231)
+    controller._session.mark_ready()
     controller._state._snapshot = VehicleSnapshot(
         navigation_frame=navigation_frame,
         task_to_local=(10.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0),
     )
     expected_frame = "fcu_local" if navigation_frame == "map" else PREVIEW_FRAME_ID
     node = FakeNode()
-    entities: dict[str, object] = {"node": node}
+    publishers = None
     waypoints = (
         (1.0, -2.0, 3.0, 0.0),
         (4.0, 5.0, 6.0, math.pi / 2.0),
@@ -229,7 +224,7 @@ def test_waypoint_preview_builds_retained_markers_path_and_live_pose(navigation_
     assert controller.publish_waypoint_preview(waypoints)
     assert controller._next_ticket == 1
     assert controller._command_queue.empty()
-    controller._process_one_waypoint_preview(entities)
+    publishers = controller._preview.send_one(node, controller.snapshot, publishers)
 
     marker_publisher = node.publishers[WAYPOINT_MARKERS_TOPIC]
     path_publisher = node.publishers[WAYPOINT_PATH_TOPIC]
@@ -261,7 +256,7 @@ def test_waypoint_preview_builds_retained_markers_path_and_live_pose(navigation_
         pitch=0.0,
         yaw=math.pi / 2.0,
     )
-    controller._publish_vehicle_preview_pose(entities, status)
+    publishers.publish_pose(status)
     pose = pose_publisher.messages[-1]
     assert pose.header.frame_id == expected_frame
     assert pose.header.stamp == status.header.stamp
@@ -314,14 +309,14 @@ def test_waypoint_preview_builds_retained_markers_path_and_live_pose(navigation_
     # TF 持续微调会更新坐标，但不把相同航点按 10 Hz 写入事件日志。
     event_count = len(controller._events.snapshot())
     assert controller.publish_waypoint_preview(waypoints)
-    controller._process_one_waypoint_preview(entities)
+    publishers = controller._preview.send_one(node, controller.snapshot, publishers)
     assert len(controller._events.snapshot()) == event_count
 
     if navigation_frame == "map":
         # 重启后尚未定位时，清屏必须在固定系完成；恢复定位仍按 FCU 坐标显示。
         controller._state._snapshot = replace(controller._state._snapshot, navigation_ready=False)
         assert controller.publish_waypoint_preview(waypoints)
-        controller._process_one_waypoint_preview(entities)
+        publishers = controller._preview.send_one(node, controller.snapshot, publishers)
         assert path_publisher.messages[-1].header.frame_id == PREVIEW_FRAME_ID
         assert not path_publisher.messages[-1].poses
         markers = marker_publisher.messages[-1].markers
@@ -329,13 +324,13 @@ def test_waypoint_preview_builds_retained_markers_path_and_live_pose(navigation_
         assert markers[0].header.frame_id == PREVIEW_FRAME_ID
         controller._state._snapshot = replace(controller._state._snapshot, navigation_ready=True)
         assert controller.publish_waypoint_preview(waypoints)
-        controller._process_one_waypoint_preview(entities)
+        publishers = controller._preview.send_one(node, controller.snapshot, publishers)
         assert path_publisher.messages[-1].header.frame_id == expected_frame
         assert len(path_publisher.messages[-1].poses) == len(waypoints)
 
     # 空快照显式删除旧 Marker 并覆盖为空 Path，不会留下上一次较长列表。
     assert controller.publish_waypoint_preview(())
-    controller._process_one_waypoint_preview(entities)
+    publishers = controller._preview.send_one(node, controller.snapshot, publishers)
     assert len(marker_publisher.messages[-1].markers) == 1
     assert marker_publisher.messages[-1].markers[0].action == Marker.DELETEALL
     assert path_publisher.messages[-1].poses == []
@@ -400,16 +395,16 @@ def test_line_follow_uses_negotiated_protocol_for_takeoff_and_waypoints(generato
         service_is_ready=lambda: True,
         call_async=lambda request: requests.append(deserialize_message(serialize_message(request), type(request))),
     )
-    entities = {
-        "node": SimpleNamespace(get_clock=lambda: SimpleNamespace(now=lambda: SimpleNamespace(to_msg=Time))),
-        "clients": {"flight": client, "waypoints": client},
-        "FlightCommand": FlightCommand, "ExecuteWaypoints": ExecuteWaypoints, "Waypoint": RosWaypoint,
-    }
+    transport = controller._command_transport(CommandEndpoints(
+        node=SimpleNamespace(get_clock=lambda: SimpleNamespace(now=lambda: SimpleNamespace(to_msg=Time))),
+        flight=ServiceEndpoint(client, FlightCommand.Request),
+        waypoints=ServiceEndpoint(client, ExecuteWaypoints.Request), waypoint_type=RosWaypoint,
+    ))
     controller.request_takeoff(0.9, 3, generator, tracking)
     point = Waypoint(2.0, 0.0, 0.9, 1.5, True, True, 42, True)
     controller.request_waypoints((point,), 3, generator, tracking)
     for _ in range(2):
-        controller._process_one_command(entities, {})
+        transport.send_one()
     assert not controller.results_after(0)
     takeoff, mission = requests
     assert takeoff.command == FlightCommand.Request.COMMAND_TAKEOFF
@@ -457,7 +452,7 @@ def test_line_follow_rejects_old_or_mixed_interfaces_and_revoked_capability() ->
     status.line_follow_protocol = 0
     controller._state.update(status, line_interfaces_valid=True)
     for _ in range(2):
-        controller._process_one_command({"node": object(), "clients": {}}, {})
+        controller._command_transport(CommandEndpoints(node=None)).send_one()
     results = controller.results_after(0)
     assert len(results) == 2 and all(not result.success and "巡线协议不兼容" in result.message for result in results)
 
@@ -492,7 +487,9 @@ def test_tag_search_requires_matching_types_and_current_capability() -> None:
     status.tag_search_protocol = 0
     controller._state.update(status, tag_search_valid=True)
     client = SimpleNamespace(service_is_ready=lambda: True)
-    controller._process_one_command({"node": object(), "clients": {"waypoints": client}}, {})
+    controller._command_transport(CommandEndpoints(
+        node=None, waypoints=ServiceEndpoint(client, SimpleNamespace),
+    )).send_one()
     result, = controller.results_after(0)
     assert not result.success and "自动寻码协议不兼容" in result.message
 
@@ -523,11 +520,12 @@ def test_tag_search_roundtrip_preserves_original_waypoints(strategy) -> None:
     ticket = controller.request_waypoints(points, strategy, 2, 1, ("first", "second"), tag_search=True)
     requests = []
     client = SimpleNamespace(service_is_ready=lambda: True, call_async=requests.append)
-    controller._process_one_command({
-        "node": SimpleNamespace(get_clock=lambda: SimpleNamespace(now=lambda: SimpleNamespace(to_msg=Time))),
-        "clients": {"flight": client, "waypoints": client}, "ExecuteWaypoints": ExecuteWaypoints,
-        "Waypoint": RosWaypoint,
-    }, {})
+    transport = controller._command_transport(CommandEndpoints(
+        node=SimpleNamespace(get_clock=lambda: SimpleNamespace(now=lambda: SimpleNamespace(to_msg=Time))),
+        flight=ServiceEndpoint(client, SimpleNamespace),
+        waypoints=ServiceEndpoint(client, ExecuteWaypoints.Request), waypoint_type=RosWaypoint,
+    ))
+    transport.send_one()
     request = deserialize_message(serialize_message(requests[0]), ExecuteWaypoints.Request)
     assert request.sequence == ticket and request.tag_search_protocol == 1
     assert (request.flight_strategy, request.line_follow_protocol) == (strategy, int(strategy == 3))
@@ -558,9 +556,10 @@ def test_control_status_preserves_authoritative_calibration_fields() -> None:
 
 @pytest.mark.parametrize("failure", [
     "timeout", "rejected", "mismatch", "new_instance", "revision", "authority", "takeover", "conflict",
-    "missing_fingerprint", "invalid_window", "unsupported_search",
+    "missing_fingerprint", "invalid_window", "unsupported_search", "land_during_encoding",
+    "release_during_encoding", "cancel", "land", "disconnect",
 ])
-def test_failed_tag_upload_does_not_submit_waypoints(failure):
+def test_failed_tag_upload_does_not_submit_waypoints(failure, monkeypatch):
     """失败、冲突或接管不能续发原航点。只使用内存 future 和 ROS 数据类型。"""
     from concurrent.futures import Future
 
@@ -569,22 +568,27 @@ def test_failed_tag_upload_does_not_submit_waypoints(failure):
     from ground_station_core.config import HARDWARE_DOMAIN_ID, TAG_SEARCH_PROTOCOL
     from ground_station_core.models import FlightMode
     from ground_station_core.waypoint_io import RouteTag
-    from guided_interfaces.srv import FlightCommand
+    from ground_station_core import route_tag_upload
+    from guided_interfaces.msg import Waypoint as RosWaypoint
+    from guided_interfaces.srv import ExecuteWaypoints, FlightCommand
 
+    tag_now = 100.
+    monkeypatch.setattr(route_tag_upload, "time", SimpleNamespace(monotonic=lambda: tag_now))
+    callbacks = []
     requests, flights = [], []
     future = Future()
     node = SimpleNamespace(
         create_client=lambda *_: SimpleNamespace(service_is_ready=lambda: True,
                                                   call_async=lambda req: requests.append(req) or future),
-        create_subscription=lambda *_: object(),
+        create_subscription=lambda _, topic, callback, qos: callbacks.append(callback) or callback,
         count_publishers=lambda _: 1,
         count_services=lambda _: 1,
         destroy_client=lambda _: None,
-        destroy_subscription=lambda _: None,
+        destroy_subscription=callbacks.remove,
         get_clock=lambda: SimpleNamespace(now=lambda: SimpleNamespace(to_msg=lambda: FlightCommand.Request().stamp)),
     )
     controller = GroundStationRosController(source_id="test-route-tags")
-    controller._active_domain_id = HARDWARE_DOMAIN_ID
+    monkeypatch.setattr(RosSession, "domain_id", HARDWARE_DOMAIN_ID)
     controller._state._snapshot = VehicleSnapshot(
         onboard_available=True, interface_version=INTERFACE_VERSION, connected=True, armed=True,
         control_authority=True, lease_owner=controller.source_id, lease_active=True,
@@ -594,14 +598,26 @@ def test_failed_tag_upload_does_not_submit_waypoints(failure):
     controller._state._last_status_time = time.monotonic()
     controller.enable_control()
     client = SimpleNamespace(service_is_ready=lambda: True, call_async=lambda req: flights.append(req) or Future())
-    entities = {"node": node, "clients": {"waypoints": client, "flight": client}, "FlightCommand": FlightCommand}
-    pending = {}
+
+    def make_waypoint():
+        """缓存已核对，在航点消息组装与实际发送之间接管或释放。"""
+        if failure == "land_during_encoding":
+            controller.request_land()
+        elif failure == "release_during_encoding":
+            controller.release_control()
+        return RosWaypoint()
+
+    transport = controller._command_transport(CommandEndpoints(
+        node=node, flight=ServiceEndpoint(client, FlightCommand.Request),
+        waypoints=ServiceEndpoint(client, ExecuteWaypoints.Request), waypoint_type=make_waypoint,
+    ))
     points = (Waypoint(0., 0., 1., 0., False, True, 4),)
     ticket = controller.request_waypoints(
         points, route_tags={4: RouteTag(0., 0., 0., 0., .15)}, tag_search=failure == "unsupported_search",
     )
-    controller._process_one_command(entities, pending)
-    upload = entities["tag_upload"]
+    transport.send_one()
+    assert transport.uploading_tags
+    observe, = callbacks
     status = CorrectionStatus(
         interface_version="2.0", service_available=True, service_instance_id="initial",
         window_revision=8, window_size=3, configured_tag_ids=[4], config_fingerprint="old",
@@ -610,42 +626,60 @@ def test_failed_tag_upload_does_not_submit_waypoints(failure):
         status.config_fingerprint = ""
     elif failure == "invalid_window":
         status.window_size = 0
-    upload._observe(status)
-    controller._process_one_command(entities, pending)
+    observe(status)
+    transport.send_one()
     if failure in ("missing_fingerprint", "invalid_window", "unsupported_search"):
         # 校准端已知不兼容时，必须在覆盖机载文件之前失败。
-        assert not requests and not flights and "tag_upload" not in entities
+        assert not requests and not flights and not transport.uploading_tags and not callbacks
         result = controller.results_after(0)[0]
         assert result.ticket == ticket and result.final and not result.success
         return
     assert len(requests) == 1 and not flights
     assert requests[0].expected_service_instance_id == "initial" and requests[0].expected_window_revision == 8
+    if failure == "disconnect":
+        transport.disconnect()
+        transport.disconnect()
+        assert not transport.uploading_tags and not transport.pending_deadlines()
+        result, = controller.results_after(0)
+        assert result.ticket == ticket and result.final and not result.success
+        assert result.message == "连接结束，Tag 未核对，航点未发送"
+        return
     status.window_revision = 9
     status.config_fingerprint = "new"
     if failure == "timeout":
-        upload.deadline = 0.
+        tag_now += 6.
     elif failure == "new_instance":
         status.service_instance_id = "changed"
     elif failure == "authority":
         controller._state._snapshot = replace(controller._state._snapshot, control_authority=False)
     elif failure == "takeover":
         controller.request_hover()
+    elif failure == "cancel":
+        controller.reset_controls()
+    elif failure == "land":
+        controller.request_land()
     elif failure == "conflict":
         node.count_services = lambda _: 2
     elif failure == "revision":
         status.window_revision = 10
-    upload._observe(status)
+    observe(status)
     if failure != "timeout":
         future.set_result(ConfigureTags.Response(
             accepted=failure != "rejected", service_instance_id="initial", window_revision=9,
             csv=requests[0].csv.replace("0.15", "0.18") if failure == "mismatch" else requests[0].csv,
         ))
-    controller._process_one_command(entities, pending)
-    controller._process_one_command(entities, pending)
-    assert "tag_upload" not in entities and ticket not in pending
+    transport.send_one()
+    transport.send_one()
+    assert not transport.uploading_tags and not callbacks and ticket not in transport.pending_deadlines()
     result = controller.results_after(0)[0]
     assert result.final and not result.success and "航点未发送" in result.message
+    if failure in ("land_during_encoding", "release_during_encoding"):
+        assert "Tag 已保存" in result.message
     if failure == "takeover":
         assert len(flights) == 1 and flights[0].command == FlightCommand.Request.COMMAND_HOVER
+    elif failure == "cancel":
+        assert len(flights) == 1 and flights[0].command == FlightCommand.Request.COMMAND_CANCEL
+    elif failure in ("land", "land_during_encoding"):
+        assert len(flights) == 1 and flights[0].command == FlightCommand.Request.COMMAND_LAND
     else:
         assert not flights

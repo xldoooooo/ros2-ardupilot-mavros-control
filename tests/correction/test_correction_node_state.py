@@ -1792,6 +1792,7 @@ def test_route_upload_waits_for_real_cache_and_live_status(correction_node, monk
     from rclpy.node import Node
 
     from ground_station_core import ros_controller
+    from ground_station_core.command_transport import CommandEndpoints, ServiceEndpoint
     from ground_station_core.models import FlightMode, VehicleSnapshot
     from ground_station_core.waypoint_io import load_route_file
     from guided_interfaces.msg import Waypoint as RosWaypoint
@@ -1804,7 +1805,7 @@ def test_route_upload_waits_for_real_cache_and_live_status(correction_node, monk
     executor.add_node(client)
     monkeypatch.setattr(ros_controller, "HARDWARE_DOMAIN_ID", 226)
     controller = ros_controller.GroundStationRosController(source_id="test-route")
-    controller._active_domain_id = 226
+    monkeypatch.setattr(ros_controller.RosSession, "domain_id", 226)
     controller.enable_control()
     controller._state._snapshot = VehicleSnapshot(
         interface_version=ros_controller.INTERFACE_VERSION, onboard_available=True,
@@ -1820,23 +1821,23 @@ def test_route_upload_waits_for_real_cache_and_live_status(correction_node, monk
         sent.append((request, parse_tag_csv(path.read_text()), server.config.tags))
         return object()
 
-    entities = {
-        "node": client, "ExecuteWaypoints": ExecuteWaypoints, "Waypoint": RosWaypoint,
-        "clients": {"waypoints": SimpleNamespace(service_is_ready=lambda: True, call_async=store_only)},
-    }
+    waypoints = SimpleNamespace(service_is_ready=lambda: True, call_async=store_only)
+    transport = controller._command_transport(CommandEndpoints(
+        node=client, waypoints=ServiceEndpoint(waypoints, ExecuteWaypoints.Request),
+        waypoint_type=RosWaypoint,
+    ))
     try:
         revision = server._window.snapshot().revision
         for _ in range(2):
-            pending = {}
             ticket = controller.request_waypoints(route.waypoints, route_tags=route.tags)
-            controller._process_one_command(entities, pending)
-            assert ticket not in pending and "tag_upload" in entities
+            transport.send_one()
+            assert ticket not in transport.pending_deadlines() and transport.uploading_tags
             deadline = time.monotonic() + 8
-            while "tag_upload" in entities and time.monotonic() < deadline:
+            while transport.uploading_tags and time.monotonic() < deadline:
                 executor.spin_once(timeout_sec=.02)
                 controller._state._last_status_time = time.monotonic()
-                controller._process_one_command(entities, pending)
-            assert ticket in pending, controller.results_after(0)
+                transport.send_one()
+            assert ticket in transport.pending_deadlines(), controller.results_after(0)
             request, disk, live = sent[-1]
             assert request.sequence == ticket and len(request.waypoints) == 6
             assert disk == live and set(live) == {0, 2, 4}
