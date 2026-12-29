@@ -89,6 +89,11 @@ fi
 selection=odom
 [[ "${requested_mode}" == map ]] && selection=reloc
 switch_step="validating the navigation configuration"
+# The restarted stack sources this file. Detect failures before stopping anything.
+if ! load_error="$(runtime_source_environment_file "${navigation_env}" 2>&1)"; then
+  switch_error="${load_error}"
+  exit 1
+fi
 selected_config="$(odin_resolve_config "${project_root}" "${selection}")"
 if validation_output="$(odin_validate_map_config "${project_root}" "${selected_config}" 2>&1)"; then
   [[ -z "${validation_output}" ]] || echo "${validation_output}"
@@ -135,7 +140,8 @@ bash "${project_root}/scripts/onboard/stop_onboard_control.sh" --skip-service
 switch_step="saving the navigation selection"
 stage="$(mktemp)"
 if [[ -e "${navigation_env}" ]]; then
-  sed '/^[[:space:]]*\(export[[:space:]]\+\)\?NAVIGATION_MODE[[:space:]]*=/d' "${navigation_env}" > "${stage}"
+  # awk also terminates an unrelated final assignment that lacks its newline.
+  awk '!/^[[:space:]]*(export[[:space:]]+)?NAVIGATION_MODE[[:space:]]*=/' "${navigation_env}" > "${stage}"
 fi
 printf 'NAVIGATION_MODE=%s\n' "${requested_mode}" >> "${stage}"
 # Same-mode restarts should leave the aircraft file and directory permissions intact.
