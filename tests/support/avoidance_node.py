@@ -82,6 +82,14 @@ def avoidance_node(tmp_path, monkeypatch, request):
             node.create_service(ParamPull, mavros + "/param/pull", self.success)
             node.create_timer(.025, self.tick)
 
+        def tracking_samples(self):
+            """Opt in to same-tick measurements only for timing comparisons."""
+            from guided_interfaces.msg import TrackingSample
+            samples = []
+            node.create_subscription(TrackingSample, onboard + "/tracking_sample", samples.append,
+                                     qos_profile_sensor_data)
+            return samples
+
         @staticmethod
         def success(request, response):
             """Acknowledge a fictitious MAVROS setup service without hardware access."""
@@ -268,6 +276,18 @@ def avoidance_node(tmp_path, monkeypatch, request):
             executor.shutdown(timeout_sec=1.)
             node.destroy_node()
             rclpy.shutdown(context=context)
+
+
+def tracking_ages(samples):
+    """Report callback-to-control ages separately from the FCU source clock and DDS delays."""
+    import numpy as np
+    if not samples:
+        return "tracking samples unavailable"
+    ages = np.array([(s.pose_age_s, s.velocity_age_s) for s in samples]) * 1000.
+    pose, velocity = np.percentile(ages, [50, 95, 99, 100], axis=0).T.round(3)
+    lost = samples[-1].sequence - samples[0].sequence + 1 - len(samples)
+    return (f"samples={len(samples)} sample_loss={lost} "
+            f"pose_age_ms(p50,p95,p99,max)={pose} velocity_age_ms(p50,p95,p99,max)={velocity}")
 
 
 def _issued_acceleration(message):

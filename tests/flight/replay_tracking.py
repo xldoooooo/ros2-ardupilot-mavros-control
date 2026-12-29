@@ -11,7 +11,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from tests.support.avoidance_node import avoidance_node
+from tests.support.avoidance_node import avoidance_node, tracking_ages
 from tests.support.navigation_node import navigation_node
 
 # Values from the production WaypointArrivalState enum emitted by the native probe.
@@ -201,14 +201,11 @@ STRAIGHT = {
 @pytest.mark.parametrize("tracker", (0, 1))
 def test_map_join_and_takeover(navigation_node, method, tracker):
     """Measure real native output timing on stationary telemetry, then explicitly switch to hover."""
-    from guided_interfaces.msg import CommandResult, ControlStatus, TrackingSample, Waypoint
+    from guided_interfaces.msg import CommandResult, ControlStatus, Waypoint
     from guided_interfaces.srv import ExecuteWaypoints, FlightCommand
-    from rclpy.qos import qos_profile_sensor_data
 
     h = navigation_node
-    samples = []
-    h.node.create_subscription(TrackingSample, "/avoidance_executor_double_onboard/tracking_sample",
-                               samples.append, qos_profile_sensor_data)
+    samples = h.tracking_samples()
     h.map_ready()
     h.state.armed = True
     h.until(lambda: h.status[-1].armed)
@@ -255,8 +252,7 @@ def test_map_join_and_takeover(navigation_node, method, tracker):
     assert not hover.acceleration_feedforward and hover.tracking_controller == 0
     assert (hover.reference_position.x, hover.reference_position.y) == (0., 0.)
     assert not h.mode_calls and not h.arm_calls and not h.requests
-    lost = run[-1].sequence - run[0].sequence + 1 - len(run)
-    print(f"ROS m={method} tracker={tracker} sample_loss={lost} "
+    print(f"ROS m={method} tracker={tracker} {tracking_ages(run)} "
           f"map_ms={latency * 1000:.2f} hover_ms={handover * 1000:.2f} join_v/a={speed:.6f}/{accel:.6f} "
           f"gap_ms(p50,p95,p99,max)={np.percentile(gaps, [50, 95, 99, 100]).round(3)} "
           f"deadline_delta={deadline} thrust={min(s.thrust for s in run):.5f}/{max(s.thrust for s in run):.5f}")

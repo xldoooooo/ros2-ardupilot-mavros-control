@@ -7,7 +7,7 @@ from unittest.mock import Mock
 import pytest
 from rclpy.time import Time
 
-from tests.support.avoidance_node import avoidance_node
+from tests.support.avoidance_node import avoidance_node, tracking_ages
 from tests.support.calibration_node import calibration_node, execute, point
 
 pytestmark = pytest.mark.integration
@@ -27,7 +27,10 @@ pytestmark = pytest.mark.integration
 ])
 def test_e_fusion_needs_post_application_fcu_samples(calibration_node, monkeypatch, paused, offset):
     """A small correction must not turn pre-application FCU samples into arrival evidence."""
+    import numpy as np
+
     h = calibration_node
+    samples = h.tracking_samples()
     assert execute(h, [point(), point(1.4, calibration=False)]).accepted
     h.until(lambda: h.starts and h.status[-1].calibration_job_id == h.calibration.job_id)
     sampling = h.status[-1]
@@ -38,6 +41,8 @@ def test_e_fusion_needs_post_application_fcu_samples(calibration_node, monkeypat
         monkeypatch.setattr(h.pubs[f"local_position/{name}"], "publish", drop)
     h.until(lambda: all(drop.called for drop in drops.values()))
     h.external_x = offset
+    first = len(h.attitudes)
+    samples.clear()
     applied = h.node.get_clock().now()
     h.finish_calibration()
     h.until(lambda: h.status[-1].calibration_detail != sampling.calibration_detail)
@@ -48,14 +53,28 @@ def test_e_fusion_needs_post_application_fcu_samples(calibration_node, monkeypat
         return [r for r in h.results if r.command == "waypoints"
                 and r.sequence == sampling.active_command_sequence]
 
+    def report():
+        """Compare the first advance or terminal result with the simulated ACK and actual outputs."""
+        stamps = [Time.from_msg(m.header.stamp).nanoseconds for m in h.attitudes[first:]]
+        gaps = np.diff(stamps) * 1.e-6
+        events = [(r.waypoint_index, r.final, (Time.from_msg(r.header.stamp) - applied).nanoseconds / 1e6)
+                  for r in results() if r.final or r.waypoint_index == 2]
+        print("fusion", paused, offset, "index,final,ms", events, "land", len(h.land_calls),
+              "outputs", len(stamps), "p50,p95,p99,max_ms", np.percentile(gaps, [50, 95, 99, 100]),
+              "deadline_delta", h.status[-1].deadline_miss_count - sampling.deadline_miss_count,
+              tracking_ages(samples))
+
     if not paused:
         h.until(lambda: h.status[-1].waypoint_index == 2)
+        h.until(lambda: any(r.waypoint_index == 2 and not r.final for r in results()))
+        report()
         assert not h.status[-1].calibration_active and not h.land_calls
         return
 
     # Wait through the actual timeout so checking only the final index cannot miss an early advance.
     h.until(lambda: h.land_calls and not h.status[-1].local_position_valid
             and any(r.final for r in results()))
+    report()
     assert h.land_calls == ["LAND"]
     final = results()[-1]
     assert final.final and final.status == final.STATUS_CANCELLED

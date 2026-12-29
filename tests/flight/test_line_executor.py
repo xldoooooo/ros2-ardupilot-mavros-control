@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.support.avoidance_node import avoidance_node, _issued_acceleration
+from tests.support.avoidance_node import avoidance_node, _issued_acceleration, tracking_ages
 from tests.support.calibration_node import calibration_node, execute, point
 from tests.support.navigation_node import navigation_node, navigation_process_settings
 
@@ -142,6 +142,7 @@ def test_mapped_arrival_and_final_hold_share_the_same_target(calibration_node, w
 def test_map_line_reaches_the_accepted_leg_only_inside_the_live_target(
         navigation_node, worker_files, monkeypatch):
     """A 2.5 mm lateral wobble must settle. A live 20 mm longitudinal miss must still block."""
+    import numpy as np
     from guided_interfaces.msg import CommandResult
     from nav_msgs.msg import Odometry
 
@@ -182,6 +183,8 @@ def test_map_line_reaches_the_accepted_leg_only_inside_the_live_target(
     assert h.execute_navigation(strategy=3).accepted
     h.until(lambda: "巡线观测" in h.status[-1].line_follow_detail)
     first_output = len(h.attitudes)
+    samples = h.tracking_samples()
+    misses = h.status[-1].deadline_miss_count
     h.translation[0] += .02
     origin = h.translation[1]
     start = time.monotonic()
@@ -205,9 +208,10 @@ def test_map_line_reaches_the_accepted_leg_only_inside_the_live_target(
     stamps = [m.header.stamp.sec * 1_000_000_000 + m.header.stamp.nanosec
               for m in h.attitudes[first_output:]]
     assert len(stamps) > 1
-    gaps = sorted((b - a) * 1.e-6 for a, b in zip(stamps, stamps[1:]))
+    gaps = np.diff(stamps) * 1.e-6
     print("line map recovery_s", time.monotonic() - restored, "outputs", len(stamps),
-          "median,p95,max_ms", gaps[len(gaps) // 2], gaps[int(.95 * len(gaps))], gaps[-1])
+          "p50,p95,p99,max_ms", np.percentile(gaps, [50, 95, 99, 100]),
+          "deadline_delta", h.status[-1].deadline_miss_count - misses, tracking_ages(samples))
     assert [r.status for r in h.results if r.final and r.command == "waypoints"] == [
         CommandResult.STATUS_SUCCEEDED]
     assert not h.mode_calls
@@ -234,6 +238,8 @@ def test_closed_loop_reaches_the_tape_after_losing_pixels(calibration_node, work
 
     monkeypatch.setattr(pub, "publish", measured)
     first = processed = len(h.attitudes)
+    samples = h.tracking_samples()
+    misses = h.status[-1].deadline_miss_count
     dt = .01  # Fixed 100 Hz ideal attitude response. Measure DDS timing separately.
     assert submit(h, [point(3.2, calibration=False)], generator=2).accepted
     deadline = time.monotonic() + 15.
@@ -255,7 +261,8 @@ def test_closed_loop_reaches_the_tape_after_losing_pixels(calibration_node, work
     assert errors and gaps.size
     print("feedback", events, "position", position, "speed", np.linalg.norm(velocity),
           "horizontal RMS,peak", np.sqrt(np.mean(np.square(errors))), max(errors),
-          "outputs", len(gaps) + 1, "p50,p95,max_ms", np.percentile(gaps, [50, 95, 100]))
+          "outputs", len(gaps) + 1, "p50,p95,p99,max_ms", np.percentile(gaps, [50, 95, 99, 100]),
+          "deadline_delta", h.status[-1].deadline_miss_count - misses, tracking_ages(samples))
     assert [r.status for r in h.results if r.final and r.command == "waypoints"] == [
         CommandResult.STATUS_SUCCEEDED]
     assert "anchor" in events and "blind" in events and events.index("anchor") < events.index("blind")
