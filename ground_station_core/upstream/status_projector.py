@@ -444,7 +444,9 @@ class UpstreamStatusProjector:
             r.get("state") == "ready",
         ), default={})
 
-    def _point_media(self, mission: _MissionState, index: int) -> dict[str, Any]:
+    def _point_media(
+        self, mission: _MissionState, index: int, mission_records: list[Mapping[str, Any]] | None = None,
+    ) -> dict[str, Any]:
         """关联真实抓拍编号与地面处理结果，不信任机载本地路径。"""
         if mission.flight_type == 1 and self._simulation_media is not None:
             # 一次到点只选择一次图片，重连重试不改变媒体身份。
@@ -456,7 +458,9 @@ class UpstreamStatusProjector:
                     "error": "仿真测试图片不可用" if not path else ""}
         event = mission.captures.get(index)
         records = []
-        for record in self._mission_records(mission):
+        if mission_records is None:
+            mission_records = self._mission_records(mission)
+        for record in mission_records:
             metadata = record.get("metadata") or {}
             if record.get("kind") != "image":
                 continue
@@ -488,9 +492,11 @@ class UpstreamStatusProjector:
         """独立于09顺序检查失败候选，仍用本轮抓拍身份和可用备份判定。"""
         if mission.delivery_failed or (mission.flight_type == 1 and self._simulation_media is not None):
             return
+        # 各候选点共用本次筛选结果，保留同点可用备份，不跨目录刷新缓存。
+        records = self._mission_records(mission)
         failed = {
             str(r.get("waypoint_index", (r.get("metadata") or {}).get("waypoint_index")))
-            for r in self._mission_records(mission)
+            for r in records
             if r.get("kind") == "image" and str(r.get("state")) in MEDIA_FAILURE_STATES
         }
         for index in range(mission.reported_points + 1, mission.completed_points + 1):
@@ -498,7 +504,7 @@ class UpstreamStatusProjector:
                 continue
             if mission.waypoints is not None and not mission.waypoints[index - 1].is_inspection:
                 continue
-            self._photo_failed(mission, index, self._point_media(mission, index))
+            self._photo_failed(mission, index, self._point_media(mission, index, records))
 
     def _photo_failed(self, mission: _MissionState, index: int, media: Mapping[str, Any]) -> bool:
         """明确失败按本轮航点索引记录一次，细节只写本地日志。"""
