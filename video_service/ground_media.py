@@ -304,7 +304,7 @@ class GroundMedia:
                 self._finish(session, '收到下一次会话，上一会话结束通知缺失')
                 session = None
             if session is None:
-                session = RecordingSession(aircraft, session_id, dict(payload), time.time(), time.time())
+                session = RecordingSession(aircraft, session_id, payload, time.time(), time.time())
                 self.sessions[aircraft] = session
                 try:
                     calibration = self.store.session_intrinsics(aircraft, session_id)
@@ -421,7 +421,7 @@ class GroundMedia:
         session.reserve(record_id, self.root)
         try:
             command = self.relay_command(base + '/raw', session.output, session.record_progress,
-                                         session.intrinsics, session.options)
+                                         session.intrinsics, metadata['processing'])
             relay = self._spawn(command + ['--recording', session.partial],
                                 aircraft + '-relay', relay_group=True)
         except Exception as exc:
@@ -570,10 +570,11 @@ class GroundMedia:
     def _finish(self, session, error=''):
         """Finish a session even if no corrected frame ever reached the recorder."""
         self._finish_fragment(session, error)
+        metadata = session.metadata_snapshot()
         if not session.partial:
-            record = self.store.create_record(*session.identity, metadata=session.metadata)
+            record = self.store.create_record(*session.identity, metadata=metadata)
             self.store.update(record, state='error', error=error or '未收到可录制的去畸变视频')
-        self._ledger.finish(session.identity, session.metadata, time.time())
+        self._ledger.finish(session.identity, metadata, time.time())
 
     def _publish_recording(self, path, record_id, identity, metadata):
         """Commit a validated file under the current session identity, unless delivery stopped."""

@@ -24,7 +24,7 @@ def _payload(value):
     """Return ordinary JSON containers for the existing catalog and delivery protocol."""
     if isinstance(value, Mapping):
         return {key: _payload(item) for key, item in value.items()}
-    if isinstance(value, tuple):
+    if isinstance(value, (list, tuple)):
         return [_payload(item) for item in value]
     return value
 
@@ -92,6 +92,9 @@ class RecordingSession:
     record_started: float | None = None
     record_progress: Path | None = None
 
+    def __post_init__(self):
+        self.metadata = _payload(self.metadata)
+
     @property
     def identity(self):
         return self.aircraft_id, self.session_id
@@ -99,15 +102,19 @@ class RecordingSession:
     def configure(self, calibration, settings):
         """Freeze the calibration and processing options shared by live video and rebuilds."""
         self.intrinsics = str(calibration)
-        self.options = {key: settings.get(key, default) for key, default in
+        self.options = {key: _payload(settings.get(key, default)) for key, default in
                         [('backend', 'auto'), ('bitrate', '8M'), ('gop', 60),
                          ('chroma_location', 'left'), ('cpu_threads', 4), ('fps', None)]}
         self.options['intrinsics'] = self.intrinsics
 
     def receive(self, payload, now):
         """Refresh the notice age even for a repeated start or an end."""
-        self.metadata.update(payload)
+        self.metadata.update(_payload(payload))
         self.last_seen = now
+
+    def metadata_snapshot(self):
+        """Return the current notice without lending nested extension fields to the caller."""
+        return _payload(self.metadata)
 
     def lost(self, raw_ready, observed_at):
         return not raw_ready and observed_at - self.last_seen > NOTICE_LOSS_SECONDS
@@ -115,7 +122,7 @@ class RecordingSession:
     def prepare_launch(self, base):
         """Select the output and catalog data before a file reservation is attempted."""
         self.output = base + '/rectified'
-        return {**self.metadata, 'processing': self.options}
+        return {**self.metadata_snapshot(), 'processing': _payload(self.options)}
 
     def reserve(self, record_id, root):
         """Keep the attempted path even if launch fails, avoiding a second error record."""
