@@ -61,6 +61,7 @@ from ..models import (
     WaypointReferenceGenerator,
     WaypointTrackingController,
 )
+from ..navigation_restart import NavigationRestart
 from ..process_manager import CleanupReport
 from ..ros_controller import GroundStationRosController
 from ..startup import (
@@ -111,7 +112,7 @@ from .module_status import (
 from .operations_panel import OperationsPanel
 from .raw_frame_panel import RawFramePanel, UpstreamActivity
 from .route_workspace import RouteWorkspace
-from .navigation_restart import NavigationRestartMixin
+from .navigation_restart import make_restart_onboard_button, restart_prompt
 from .state import UiAvailability, derive_availability, takeoff_voltage_reason
 from .upstream_panel import UpstreamCommunicationPanel
 from .waypoint_preflight import warn_waypoint_errors
@@ -148,7 +149,7 @@ class _WaypointPrompt:
     dialog: QMessageBox | None = None
 
 
-class GroundStationWindow(NavigationRestartMixin, QMainWindow):
+class GroundStationWindow(QMainWindow):
     """地面站单窗口入口；持续飞控仍完全位于机载 C++ 服务。"""
 
     _REFRESH_INTERVAL_MS = 100
@@ -194,8 +195,7 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
         self._workflow = ConnectionWorkflow(
             clock=lambda: time.monotonic(), retry_interval=self._AUTO_CONNECT_INTERVAL_MS / 1000,
         )
-        self._navigation_switch_target: str | None = None
-        self._navigation_switch_started = 0.0
+        self._navigation_restart = NavigationRestart()
         self._last_navigation_notice: object = None
         self._backend_switch_target: str | None = None
         self._backend_switch_started = 0.0
@@ -553,7 +553,7 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
 
         # 坐标系与连接控件共用首行，为遥测旁的起降、制动按钮留出宽度。
         self.navigation_switch = NavigationModeSwitch()
-        self.navigation_switch.clicked.connect(self._switch_navigation_mode)
+        self.navigation_switch.clicked.connect(lambda: self._request_navigation_restart(same_mode=False))
         self.operations.session_row.addWidget(self.navigation_switch)
         self.operations.session_row.addWidget(self.operations.compact_mode)
         self.activity_banner = ActivityBanner()
@@ -740,7 +740,8 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
         self.reboot_fcu_button.setEnabled(False)
         self.reboot_fcu_button.clicked.connect(self._reboot_fcu)
         left.addWidget(self.reboot_fcu_button)
-        self.restart_onboard_button = self._make_restart_onboard_button()
+        self.restart_onboard_button = make_restart_onboard_button()
+        self.restart_onboard_button.clicked.connect(lambda: self._request_navigation_restart(same_mode=True))
         left.addWidget(self.restart_onboard_button)
         menu_bar.setCornerWidget(self.nav_left, Qt.Corner.TopLeftCorner)
 
@@ -940,7 +941,7 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
 
     def _open_correction_panel(self) -> None:
         """map 重定位期间不允许从工具导航绕开原有校准限制。"""
-        if self._ros.snapshot().navigation_frame != "odom" or self._navigation_switch_target:
+        if self._ros.snapshot().navigation_frame != "odom" or self._navigation_restart.target:
             self.correction_panel_button.setChecked(False)
             message = "map 重定位模式暂不支持 Odin-Tag 修正"
             self._events.warn("navigation", message)
@@ -1097,7 +1098,7 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
         if (
             self._shutting_down
             or self._workflow.state.locked
-            or self._navigation_switch_target is not None
+            or self._navigation_restart.target is not None
             or bool(getattr(self._environment, "busy", False))
             or (self._cleanup_thread is not None and self._cleanup_thread.is_alive())
             or self._pending_commands
@@ -1348,7 +1349,7 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
     def _on_cleanup_done(self, report: CleanupReport) -> None:
         """显示可审计清理结果并恢复环境入口。"""
         self._workflow.cleanup_finished()
-        self._navigation_switch_target = None
+        self._navigation_restart.clear()
         self._task.discard("navigation_mode")
         self._backend_switch_target = None
         self._task.discard("avoidance_backend")
@@ -1896,14 +1897,80 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
             switching=self._backend_switch_target,
         )
 
+    def _can_switch_navigation(self, snapshot: VehicleSnapshot) -> bool:
+        """沿用实机待机和控制权检查。"""
+        return bool(
+            self._connection_mode == "hardware" and self._availability.reboot_fcu
+            and not self._pending_commands and self._navigation_restart.target is None
+            and snapshot.on_ground and not snapshot.armed and not snapshot.controller_active
+        )
+
+    def _can_restart_onboard(self, snapshot: VehicleSnapshot) -> bool:
+        """确认前后检查最新会话和任务状态，机载脚本还会独立复核。"""
+        return (
+            self._can_switch_navigation(snapshot)
+            and snapshot.onboard_available and snapshot.connected and snapshot.control_authority
+            and snapshot.navigation_frame in {"odom", "map"}
+            and snapshot.local_position_valid and not snapshot.calibration_active
+            and not snapshot.waypoint_count and not self._hardware_maintenance_active
+            and self._upstream_countdown is None and self._waypoint_confirmation is None
+        )
+
+    def _request_navigation_restart(self, *, same_mode: bool) -> None:
+        """重启与模式切换各自保留确认前后的刷新时机与门控。"""
+        if same_mode:
+            self._refresh()
+        snapshot = self._ros.snapshot()
+        if same_mode:
+            target = snapshot.navigation_frame
+            allowed = self._can_restart_onboard
+        else:
+            target = "map" if self.navigation_switch.isChecked() else "odom"
+            self.navigation_switch.setChecked(snapshot.navigation_frame == "map")
+            allowed = self._can_switch_navigation
+        if not allowed(snapshot):
+            return
+        prompt = restart_prompt(target, same_mode=same_mode)
+        confirmed = self._confirm_action(*prompt, critical=True) if same_mode else self._confirm_action(*prompt)
+        if not confirmed:
+            return
+        if same_mode:
+            self._refresh()
+        snapshot = self._ros.snapshot()
+        if not allowed(snapshot) or (same_mode and snapshot.navigation_frame != target):
+            return
+        self._navigation_restart.start(target, same_mode=same_mode)
+        self._task.queued("navigation_mode")
+        action = "重启机载服务" if same_mode else f"切换到 {target}"
+        message = f"正在{action}，等待机载连接和控制权恢复…"
+        self._events.warn("navigation", message)
+        self.activity_banner.set_message(message, LogLevel.WARN, state="busy")
+        self._ros.request_navigation_mode(target)
+        self._refresh()
+
+    def _refresh_navigation_restart(self, snapshot: VehicleSnapshot) -> None:
+        """终态仅释放本地命令互锁，控制权依旧取自机载回读。"""
+        result = self._navigation_restart.observe(snapshot)
+        if result is not None:
+            self._task.discard("navigation_mode")
+            if result.success:
+                self._events.info("navigation", result.message)
+                self.activity_banner.set_message(result.message, LogLevel.INFO, state="success")
+            else:
+                self._events.warn("navigation", result.message)
+                self.activity_banner.set_message(result.message, LogLevel.WARN)
+        self.restart_onboard_button.setEnabled(self._can_restart_onboard(snapshot))
+        self.navigation_switch.setChecked(snapshot.navigation_frame == "map")
+        self.navigation_switch.setEnabled(self._can_switch_navigation(snapshot))
+
     def _refresh_navigation(self, snapshot: VehicleSnapshot) -> None:
         """Follow the actual frame and wait for restart plus lease recovery."""
         self._refresh_navigation_restart(snapshot)
         detail = snapshot.navigation_detail or ("定位已就绪" if snapshot.navigation_ready else "定位未就绪")
         label = (f"{snapshot.navigation_frame} · {'就绪' if snapshot.navigation_ready else '未就绪'}"
                  if snapshot.onboard_available else "坐标系 · 等待连接")
-        if self._navigation_switch_target:
-            label = "重启机载服务…" if self._restart_same_mode else f"切换 {self._navigation_switch_target}…"
+        if self._navigation_restart.target:
+            label = "重启机载服务…" if self._navigation_restart.same_mode else f"切换 {self._navigation_restart.target}…"
         elif snapshot.onboard_available and not snapshot.local_position_valid:
             label = f"{snapshot.navigation_frame} · 等待定位"
             detail = "飞控本地定位无效"
@@ -1917,7 +1984,7 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
         set_tooltip_if_changed(self.navigation_switch, tip)
         set_tooltip_if_changed(self.navigation_label, tip)
         # TODO(map-tag): Odin-Tag correction is not supported in map navigation.
-        tag_supported = snapshot.navigation_frame == "odom" and not self._navigation_switch_target
+        tag_supported = snapshot.navigation_frame == "odom" and not self._navigation_restart.target
         self.correction_panel_button.setEnabled(tag_supported)
         if not tag_supported and self._active_page == "correction":
             self._show_flight()
@@ -1926,7 +1993,7 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
             else "map 重定位模式暂不支持 Odin-Tag 修正"
         )
         notice = (snapshot.navigation_frame, snapshot.navigation_ready, snapshot.navigation_detail)
-        if snapshot.onboard_available and not self._navigation_switch_target:
+        if snapshot.onboard_available and not self._navigation_restart.target:
             if not snapshot.navigation_ready:
                 message = f"任务坐标系 {snapshot.navigation_frame} · {detail}"
                 self.activity_banner.set_message(message, LogLevel.WARN)
@@ -2511,7 +2578,7 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
         """显示与确认后复核共用同一套可用性判据。"""
         busy = (
             self._workflow.state.locked
-            or self._navigation_switch_target is not None
+            or self._navigation_restart.target is not None
             or self._backend_switch_target is not None
             or (self._cleanup_thread is not None and self._cleanup_thread.is_alive())
             or bool(getattr(self._environment, "busy", False))
@@ -2662,7 +2729,7 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
         details = self.operations.engineering_panel
         odin = self.preview.update_snapshot(
             snapshot,
-            self._connection_mode if self._environment_active and not self._navigation_switch_target else "none",
+            self._connection_mode if self._environment_active and not self._navigation_restart.target else "none",
             getattr(self._ros, "domain_id", None),
             odin=details.isVisible(),
         )
@@ -2678,7 +2745,7 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
         for result in self._ros.results_after(self._last_result_sequence):
             stale_waypoint_result = not self._task.receive(result)
             if result.command == "navigation_mode" and not result.success:
-                self._navigation_switch_target = None
+                self._navigation_restart.clear()
             if result.command == "avoidance_backend" and not result.success:
                 self._backend_switch_target = None
             level = LogLevel.INFO if result.success else LogLevel.ERROR
@@ -2914,7 +2981,7 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
         self.aircraft_badge.setVisible(available)
         self.mode_badge.setVisible(available)
         self.control_badge.setVisible(available)
-        self.navigation_label.setVisible(available or bool(self._navigation_switch_target))
+        self.navigation_label.setVisible(available or bool(self._navigation_restart.target))
         if snapshot.endpoint_conflict:
             self.link_badge.set_status("多个机载发布者", "bad")
         elif self._ros.error:

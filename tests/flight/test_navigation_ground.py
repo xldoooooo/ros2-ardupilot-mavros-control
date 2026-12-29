@@ -28,7 +28,7 @@ def test_map_preview_applies_translation_rotation_and_heading() -> None:
 def restart_clock(monkeypatch):
     """Advance only navigation restart time, without affecting Qt or other workflows."""
     clock = SimpleNamespace(now=20.0)
-    monkeypatch.setattr("ground_station_core.qt_ui.navigation_restart.time",
+    monkeypatch.setattr("ground_station_core.navigation_restart.time",
                         SimpleNamespace(monotonic=lambda: clock.now))
     return clock
 
@@ -53,7 +53,7 @@ def test_navigation_switch_preserves_waypoints_and_follows_real_status(restart_c
             restart_clock.now += 2
             window._refresh()
             window._refresh()
-            assert window._navigation_switch_target is None
+            assert window._navigation_restart.target is None
             assert window.navigation_switch.isChecked() == (expected_frame == "map")
             assert window.correction_panel_button.isEnabled() == (expected_frame == "odom")
             assert window.waypoints.waypoints == points
@@ -143,26 +143,26 @@ def test_restart_onboard_waits_for_reconnection(tmp_path, frame, interruption, r
         restart_clock.now += 3
         window._refresh()
         window._refresh()
-        assert window._navigation_switch_target == frame
+        assert window._navigation_restart.target == frame
         assert not button.isEnabled() and not window.reboot_fcu_button.isEnabled()
         ros.current_snapshot = replace(idle, **interruption)
         window._refresh()
         ros.current_snapshot = replace(idle, control_authority=False)
         window._refresh()
-        assert window._navigation_switch_target == frame
+        assert window._navigation_restart.target == frame
         ros.current_snapshot = replace(idle, navigation_ready=False)
         window._refresh()
-        assert window._navigation_switch_target == frame
+        assert window._navigation_restart.target == frame
         ros.current_snapshot = idle
         window._refresh()
         window._refresh()
-        assert window._navigation_switch_target is None
+        assert window._navigation_restart.target is None
         assert button.isEnabled()
         button.click()
         restart_clock.now += 3
         ros.current_snapshot = replace(idle, status_message="定位切换失败：Tag active")
         window._refresh()
-        assert window._navigation_switch_target is None
+        assert window._navigation_restart.target is None
         assert "Tag active" in window.activity_banner.message_label.text()
     finally:
         _close_window(window)
@@ -194,7 +194,7 @@ def test_navigation_restart_boundaries(restart_clock, elapsed, failed, recovered
         window._refresh_navigation_restart(snapshot)
         pending = expected is None
         assert ("navigation_mode" in window._pending_commands) is pending
-        assert window._navigation_switch_target == ("map" if pending else None)
+        assert window._navigation_restart.target == ("map" if pending else None)
         if not pending:
             assert window.activity_banner.message_label.text() == expected
     finally:

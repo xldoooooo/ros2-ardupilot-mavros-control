@@ -48,6 +48,7 @@ from tests import run
         ("ground_station_core/route_tag_upload.py", {"waypoints", "flight", "correction"}),
         ("ground_station_core/qt_ui/waypoint_panel.py", {"waypoint-gui"}),
         ("ground_station_core/qt_ui/main_window.py", {"ground-gui"}),
+        ("ground_station_core/navigation_restart.py", {"ground-gui"}),
         ("ground_station_core/qt_ui/state.py", {"ground-gui"}),
         ("src/avoidance_bridge/src/avoidance_bridge.cpp", {"runtime", "flight", "waypoints"}),
         ("fpga_avoidance/workspace/src/fpga_uav_planner_ros2/setup.py", set()),
