@@ -90,6 +90,75 @@ ctest --test-dir build/avoidance_bridge --output-on-failure --no-tests=error
 '
 ```
 
+## 0.6 上传队列单条查询
+
+[基线测试](../tests/video/test_upload_lookup.py)在 `1faaddd` 已有 30 项，生产代码与第一批阶段标签相同。候选版另有一项按 JSON 解码次数验证复杂度。原有[交付测试](../tests/video/test_delivery_upload.py)会终止真实的本地子进程组，[媒体存储测试](../tests/video/test_media_store.py)用本地目录传输，均在上述隔离环境中执行。
+
+```bash
+legacy_isolated bash tests/run.sh --tests tests/video/test_upload_lookup.py \
+  tests/video/test_delivery_upload.py tests/video/test_media_store.py -- -ra --tb=short
+legacy_isolated env -u GROUND_STATION_UI bash tests/run.sh --group video -- -ra --tb=short
+legacy_isolated bash tests/run.sh --group video -- -ra --tb=short
+legacy_isolated bash tests/run.sh --tests tests/video/replay_media.py -- -ra --tb=short
+legacy_isolated env PYTHONFAULTHANDLER=1 bash tests/run.sh --tests \
+  tests/video/test_onboard_video_service.py::test_video_node_process_exits_cleanly_on_sigint -- -ra --tb=short
+```
+
+逐条执行，分别记默认测试环境、强制旧窗、独立 M1 回放和节点退出的结果。旧窗最小宽度、M1 及节点退出偶发失败见[专项台账](legacy-progress.md#第二批验收)。重跑时保留失败记录和原断言。
+
+以下在私有临时目录从已核对的阶段标签取出两个 Python 文件，与当前工作树配对。仅测 `_check_active()`，活动项排在队尾，预热 3 次后交替计时 31 次。每行依次是 SQLite 模式、条数、旧版与本版中位毫秒数。文件模式在临时内存文件系统上使用 WAL，不能据此估计现场磁盘或网络吞吐。
+
+```bash
+legacy_isolated bash -ec '
+mkdir /tmp/phase
+for name in media_transfer media_store; do
+    git show legacy-cleanup-p0-01-02-20261229:video_service/$name.py > "/tmp/phase/$name.py"
+done
+exec .venv/bin/python -
+' <<'PY'
+from contextlib import ExitStack, closing, nullcontext
+from pathlib import Path
+import sqlite3
+from statistics import median
+import sys
+from time import perf_counter_ns
+from unittest.mock import patch
+
+sys.path.insert(0, "/tmp")
+from phase.media_transfer import UploadQueue as Before
+from video_service.media_transfer import UploadQueue as After
+
+for mode in ("memory", "wal"):
+    for n in (64, 512, 4096):
+        with ExitStack() as stack:
+            queues, times = [], [[], []]
+            for k, factory in enumerate((Before, After)):
+                root = Path(f"/tmp/{mode}-{n}-{k}")
+                connect = nullcontext()
+                if mode == "memory":
+                    db = sqlite3.connect(":memory:", check_same_thread=False)
+                    connect = patch.object(sqlite3, "connect", return_value=db)
+                with connect:
+                    q = stack.enter_context(closing(factory(root, "test", "unused", "/unused")))
+                assert q.db.execute("PRAGMA journal_mode").fetchone() == (mode,)
+                for i in range(n):
+                    q._save(dict(id=f"{i:032x}", session_id=f"s{i:06}", kind="video", state="uploading",
+                                 created_at=float(i), attempts=1, retry_at=0, error=""))
+                q._active_record_id = f"{n-1:032x}"
+                for _ in range(3):
+                    q._check_active()
+                queues.append(q)
+            assert queues[0].records() == queues[1].records()
+            for i in range(31):
+                for k in ((0, 1) if i % 2 else (1, 0)):
+                    start = perf_counter_ns()
+                    queues[k]._check_active()
+                    times[k].append((perf_counter_ns() - start) / 1e6)
+            assert queues[0].records() == queues[1].records()
+            print(mode, n, *(f"{median(t):.6f}" for t in times))
+PY
+```
+
 ## 独立缺陷回放
 
 这些文件断言目标行为。基线存在不满足断言的场景，命令会以非零状态结束。先检查失败用例、输入对照和错误位置，不能只比较失败数。缺产物、构建过旧、采样中断及收集错误须另查。常规目录收集不含 `replay_*.py`。用 `--changed` 或 `--files` 命中这些文件时自动分开运行，保留非零退出状态。修复时将相应场景移入常规回归。
