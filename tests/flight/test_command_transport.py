@@ -132,3 +132,55 @@ def test_progress_and_final_results_share_cursor_and_ticket_lookup() -> None:
     assert [entry.level for entry in client.event_log.snapshot()] == [
         LogLevel.INFO, LogLevel.DEBUG, LogLevel.ERROR,
     ]
+
+
+def test_lease_grant_before_status_and_release_during_reacquisition(monkeypatch) -> None:
+    """授权回执先到时短暂续租。重新申请途中撤权，须等申请回执后释放。"""
+    from builtin_interfaces.msg import Time
+    from guided_interfaces.msg import ControlHeartbeat
+    from guided_interfaces.srv import AcquireControl
+
+    now = 20.
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    client = GroundStationRosController(source_id="local")
+    client._running = True
+    client.snapshot = lambda: VehicleSnapshot(onboard_available=True, interface_version=INTERFACE_VERSION)
+    requests, heartbeats = [], []
+
+    def send(request):
+        requests.append(request)
+        return Future()
+
+    entities = {
+        "node": _clock(lambda: Time(sec=int(now), nanosec=int(now % 1 * 1e9))),
+        "clients": {"lease": SimpleNamespace(service_is_ready=lambda: True, call_async=send)},
+        "AcquireControl": AcquireControl, "ControlHeartbeat": ControlHeartbeat,
+        "heartbeat_publisher": SimpleNamespace(publish=heartbeats.append),
+    }
+    state = dict(sequence=0, future=None, last_attempt=0., last_heartbeat=0.,
+                 granted_hint=False, grant_hint_deadline=0., release_future=None)
+
+    client.enable_control()
+    client._update_lease(entities, state)
+    state["future"].set_result(AcquireControl.Response(granted=True))
+    for now in (20., 20.125, 20.25, 21.):
+        client._update_lease(entities, state)
+    assert [(beat.sequence, beat.header.stamp) for beat in heartbeats] == [
+        (2, Time(sec=20)), (3, Time(sec=20, nanosec=250_000_000)),
+    ]
+    assert [(req.sequence, req.release) for req in requests] == [(1, False), (4, False)]
+
+    assert not client.release_control(timeout=0)
+    assert not client.control_enabled
+    client._update_lease(entities, state)
+    assert len(requests) == 2
+    state["future"].set_result(AcquireControl.Response(granted=True))
+    client._update_lease(entities, state)
+    release = requests[-1]
+    assert release.release and release.sequence == 5 and release.stamp == Time(sec=21)
+    state["release_future"].set_result(AcquireControl.Response(granted=True))
+    now = 23.
+    client._update_lease(entities, state)
+    assert state["release_future"] is None and not client.control_enabled
+    assert len(requests) == 3 and len(heartbeats) == 2
+    assert all((msg.source_id, msg.lease_duration_ms) == ("local", 1500) for msg in requests + heartbeats)
