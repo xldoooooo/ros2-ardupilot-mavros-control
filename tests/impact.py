@@ -69,6 +69,12 @@ CHECKS = {
         "tests/waypoints/test_line_geometry.py", "tests/waypoints/test_line_worker.py",
         "tests/visual_simulation/test_line.py::test_replay_confirmed_geometry_and_source_link",
     ),
+    "route-upload": (
+        "tests/correction/test_correction_node_state.py::test_route_upload_waits_for_real_cache_and_live_status",
+    ),
+    "inspection-media": (
+        "tests/video/test_media_store.py::test_serial_inspections_upload_finalize_and_download_their_single_08_video",
+    ),
 }
 # 执行器/映射的契约测试单独运行，不用产品全量测试替代选择器验证。
 SELF_TESTS = ("tests/test_selection.py", "tests/test_build_native.py")
@@ -87,7 +93,7 @@ RULES = {
         "upstream",
     ),
     "ground_station_core/process_manager.py": ("runtime",),
-    "ground_station_core/event_log.py": GROUND,
+    "ground_station_core/event_log.py": (*GROUND, "inspection-media"),
     "ground_station_core/config.py": GROUPS,
     "project_configuration.py": GROUPS,
     "config/aircraft.local.env*": ("configuration",),
@@ -108,15 +114,16 @@ RULES = {
     "config/mavros/*": ("runtime", "flight"),
     "config/video/*": ("video", "correction"),
     "system/*": ("runtime", "video", "correction"),
-    "ground_station_core/models.py": GROUND,
+    "ground_station_core/models.py": (*GROUND, "route-upload", "inspection-media"),
     "ground_station_core/__init__.py": GROUND,
     "ground_station_core/ros_controller.py": (
         "flight",
         "waypoints",
         "runtime",
         "upstream",
+        "route-upload",
     ),
-    "ground_station_core/waypoint_io.py": ("waypoints", "upstream"),
+    "ground_station_core/waypoint_io.py": ("waypoints", "upstream", "route-upload"),
     # 带标记的示例同时是机载配置回读集成测试的输入。
     "examples/route-with-tags.csv": ("waypoints", "correction"),
     "examples/waypoints-example.csv": ("waypoints",),
@@ -230,6 +237,8 @@ RULES = {
     "src/onboard_control/CMakeLists.txt": ("runtime", "flight", "waypoints", "video"),
     "src/onboard_control/package.xml": ("runtime", "flight", "video"),
     "src/guided_interfaces/*": ("flight", "waypoints", "upstream", "video", "runtime", "visual_simulation"),
+    "src/guided_interfaces/msg/Waypoint.msg": ("route-upload",),
+    "src/guided_interfaces/srv/ExecuteWaypoints.srv": ("route-upload",),
     "scripts/lib/*": ("runtime", "flight", "video", "correction"),
     "scripts/onboard/components/*": ("runtime", "flight", "video", "correction"),
     "*onboard_control.sh": ("runtime", "flight", "video", "correction"),

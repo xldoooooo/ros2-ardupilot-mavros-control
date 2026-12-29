@@ -59,6 +59,8 @@ bash tests/run.sh --all
 | `configuration` | Python/Shell 档案选择、设备身份与主机设置契约 |
 | `shared-camera` | 巡线与校准的共享采集、掉线重连及像素一致性 |
 | `line-samples` | 巡线几何、视觉进程与合成 JPEG 离线回放。改动 `support/line_geometry.py` 时同时选择 `shared-camera` |
+| `route-upload` | 航线读取、真实校准服务缓存和磁盘回读、生成航点请求 |
+| `inspection-media` | 地面事件和巡检结果投影、串行两轮照片与录像交付 |
 
 界面专项不附带控制 C++、原生避障桥、推流/转码或修正算法回归。ROS 客户端、消息、算法、
 进程生命周期发生变化时，仍须选择相应业务组及集成层，不能用界面专项替代。

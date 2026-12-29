@@ -28,7 +28,7 @@ from tests import run
         ("tests/support/line_worker.py", {"flight"}),
         ("src/correction_interfaces/msg/CorrectionStatus.msg", {"correction", "flight", "waypoints"}),
         ("ground_station_core/upstream/protocol.py", {"upstream"}),
-        ("ground_station_core/waypoint_io.py", {"waypoints", "upstream"}),
+        ("ground_station_core/waypoint_io.py", {"waypoints", "upstream", "route-upload"}),
         ("examples/route-with-tags.csv", {"waypoints", "correction"}),
         ("examples/waypoints-example.csv", {"waypoints"}),
         ("ground_station_core/route_tag_upload.py", {"waypoints", "flight", "correction"}),
@@ -110,6 +110,28 @@ def test_line_changes_include_shared_camera_consumers(path):
             "tests/correction/test_shared_camera.py",
             "tests/visual_simulation/test_line.py::test_replay_confirmed_geometry_and_source_link",
         }
+
+
+@pytest.mark.parametrize("path,upload,media", [
+    ("ground_station_core/ros_controller.py", True, False),
+    ("ground_station_core/waypoint_io.py", True, False),
+    ("ground_station_core/models.py", True, True),
+    ("ground_station_core/event_log.py", False, True),
+    ("src/guided_interfaces/msg/Waypoint.msg", True, False),
+    ("src/guided_interfaces/srv/ExecuteWaypoints.srv", True, False),
+])
+def test_single_changes_add_only_direct_cross_module_cases(path, upload, media):
+    """分别检查最终 pytest 参数，防止多个文件的并集掩盖漏选。"""
+    groups, unknown = run.select_groups([path])
+    assert not unknown
+    targets = run.commands(groups, [])[0][4:]
+    route_case = "tests/correction/test_correction_node_state.py::test_route_upload_waits_for_real_cache_and_live_status"
+    media_case = "tests/video/test_media_store.py::test_serial_inspections_upload_finalize_and_download_their_single_08_video"
+    assert (route_case in targets) == upload
+    assert (media_case in targets) == media
+    assert "tests/correction" not in targets
+    if path.startswith("ground_station_core/"):
+        assert "tests/video" not in targets
 
 
 def test_tracked_product_sources_have_an_impact_rule() -> None:
