@@ -94,10 +94,9 @@ def test_no_warning_for_empty_valid_or_upstream_takeoff():
         _close_window(window)
 
 
-@pytest.mark.parametrize("legacy", [False, True])
-def test_click_warns_once_then_respects_confirmation(legacy, tmp_path):
+def test_click_warns_once_then_respects_confirmation(tmp_path):
     snapshot = replace(_operational_snapshot(armed=False), on_ground=True, calibration_config=_CONFIG)
-    window, ros = _window(snapshot, factory=_window_factory(tmp_path, legacy=legacy))
+    window, ros = _window(snapshot, factory=_window_factory(tmp_path))
     try:
         window._environment_active = True
         window._connection_mode = "hardware"
@@ -143,16 +142,15 @@ def test_long_warning_scrolls_and_does_not_block_simulation():
         _close_window(window)
 
 
-@pytest.mark.parametrize("legacy", [False, True])
 @pytest.mark.parametrize("late_config", [False, True])
-def test_inspection_rejects_adapted_route_before_queue(legacy, late_config, tmp_path):
+def test_inspection_rejects_adapted_route_before_queue(late_config, tmp_path):
     """原始 02 不含校准点，03 必须检查适配副本及倒计时中新收到的机载配置。"""
     from ground_station_core.upstream.mapping import parse_command
 
     snapshot = replace(_operational_snapshot(armed=False), on_ground=True)
     missing_tags = replace(snapshot, calibration_config=_CONFIG)
     initial = snapshot if late_config else missing_tags
-    window, ros = _window(initial, factory=_window_factory(tmp_path, legacy=legacy))
+    window, ros = _window(initial, factory=_window_factory(tmp_path))
 
     def countdown(*args, **kwargs):
         ros.current_snapshot = missing_tags

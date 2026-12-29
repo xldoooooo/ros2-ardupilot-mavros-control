@@ -6,18 +6,15 @@ from __future__ import annotations
 import logging
 import queue
 import signal
+import sys
 import threading
 import time
 from collections import deque
 from contextlib import ExitStack
+from pathlib import Path
 from typing import Any
 
 import rclpy
-from camera_app.config import DEFAULT_MEDIAMTX_BINARY, CameraConfig
-from camera_app.controller import CameraController, CameraServiceError
-from camera_app.onboard_config import OnboardVideoSettings, load_onboard_settings
-from project_configuration import config_dir
-from onboard_media import OnboardMedia
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
@@ -32,6 +29,19 @@ from guided_interfaces.msg import (
     CommandResult,
 )
 from guided_interfaces.srv import SetVideoState
+
+# systemd 直接执行本脚本，工作目录不一定是项目根。
+_PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if not __package__:
+    if str(_PROJECT_ROOT) in sys.path:
+        sys.path.remove(str(_PROJECT_ROOT))
+    sys.path.insert(0, str(_PROJECT_ROOT))
+
+from project_configuration import config_dir
+from video_service.camera_app.config import DEFAULT_MEDIAMTX_BINARY, CameraConfig
+from video_service.camera_app.controller import CameraController, CameraServiceError
+from video_service.camera_app.onboard_config import OnboardVideoSettings, load_onboard_settings
+from video_service.onboard_media import OnboardMedia
 
 # 独立媒体协议版本，与飞行接口分开维护。
 VIDEO_INTERFACE_VERSION = "3.2"

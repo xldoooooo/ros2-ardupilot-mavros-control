@@ -101,10 +101,9 @@ def test_returning_link_maintains_origin_only_after_disarm(tmp_path, auto_connec
     window, ros = _startup_window(tmp_path / "startup.json", environment)
     maintenance_attempts = []
 
-    def maintain(origin, _status, done, *, restart_preview=False) -> bool:
-        """第一轮维护失败，下一轮成功；两次均不触碰原环境。"""
+    def maintain(origin, _status, done) -> bool:
+        """第一轮维护失败，下一轮成功；两次均不接收外部预览参数。"""
         maintenance_attempts.append(origin)
-        assert not restart_preview  # V5 恢复会话时也不重启外部预览。
         done(len(maintenance_attempts) > 1, "维护完成" if len(maintenance_attempts) > 1 else "稍后重试")
         return True
 
@@ -178,28 +177,132 @@ def test_takeoff_confirmation_rechecks_connection_recovery(tmp_path) -> None:
 
 
 def test_desktop_icon_and_login_autostart_use_project_launcher(tmp_path, monkeypatch) -> None:
-    """两个菜单入口分开，原有桌面标识和唯一登录自启项仍走旧版。"""
+    """菜单和登录项均指向 V5，原有自启路径不变。"""
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
     launcher = startup.install_desktop_launcher()
-    v5 = startup.install_desktop_launcher(v5=True)
-    assert v5 != launcher
-    assert "start_ground_v5.sh" in v5.read_text(encoding="utf-8")
-    assert "旧版" in launcher.read_text(encoding="utf-8")
+    assert launcher == startup.install_desktop_launcher()
+    assert list(launcher.parent.glob("*.desktop")) == [launcher]
+    assert launcher.name == "ros2-ardupilot-ground-station-v5.desktop"
+    assert startup.autostart_path().name == "ros2-ardupilot-ground-station.desktop"
     startup.set_login_autostart(True)
     contents = startup.autostart_path().read_text(encoding="utf-8")
     assert launcher.read_text(encoding="utf-8") == contents
-    assert "scripts/ground/start_ground_all.sh" in contents
+    assert "scripts/ground/start_ground_v5.sh" in contents
     assert f"Icon={startup.ICON_PATH}" in contents
+    assert f"StartupWMClass={launcher.stem}" in contents
     startup.set_login_autostart(False)
-    assert not startup.autostart_path().exists() and launcher.is_file() and v5.is_file()
+    assert not startup.autostart_path().exists() and launcher.is_file()
 
 
-@pytest.mark.parametrize(
-    "launcher, expected",
-    [(None, "legacy"), ("start_ground_legacy.sh", "legacy"), ("start_ground_v5.sh", "v5")],
-)
-def test_ui_entry_selects_matching_window_and_theme(tmp_path, launcher, expected) -> None:
+@pytest.mark.parametrize("case", ["managed", "custom", "other_checkout", "symlink", "hardlink", "no_autostart"])
+def test_install_recognizes_only_unchanged_shortcuts_from_this_checkout(tmp_path, monkeypatch, case):
+    """重装只迁移本树原样生成的自启和菜单，不替用户打开自启。"""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    menu = tmp_path / "data/applications/ros2-ardupilot-ground-station.desktop"
+    login = startup.autostart_path()
+    old = startup._desktop_contents().replace("新版 V5", "旧版").replace(
+        "start_ground_v5.sh", "start_ground_all.sh"
+    ).replace("ground-station-v5\n", "ground-station\n")
+    if case == "custom":
+        old += "Hidden=true\n"
+    elif case == "other_checkout":
+        old = old.replace(str(startup.PROJECT_ROOT), "/other/checkout")
+    linked = tmp_path / "linked.desktop"
+    linked.write_text(old)
+    for path in (menu, login):
+        if case == "no_autostart" and path == login:
+            continue
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if case == "symlink":
+            path.symlink_to(linked)
+        elif case == "hardlink":
+            path.hardlink_to(linked)
+        else:
+            path.write_text(old)
+
+    launcher = startup.install_desktop_launcher()
+    assert launcher.is_file() and linked.read_text() == old
+    if case in ("managed", "no_autostart"):
+        assert not menu.exists()
+        if case == "managed":
+            assert login.read_bytes() == launcher.read_bytes()
+        else:
+            assert not login.exists()
+    else:
+        for path in (menu, login):
+            assert path.read_text() == old and path.is_symlink() == (case == "symlink")
+            if case == "hardlink":
+                assert path.samefile(linked)
+
+
+@pytest.mark.parametrize("action", ["menu", "enable", "disable"])
+@pytest.mark.parametrize("case", ["custom", "other_checkout", "symlink", "hardlink", "broken"])
+def test_shortcut_conflict_preserves_existing_files(tmp_path, monkeypatch, action, case):
+    """新的目标路径也必须属于本树，冲突时不清理已安装的入口。"""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    folder = tmp_path / "data/applications"
+    folder.mkdir(parents=True)
+    old_menu = folder / f"{startup.DESKTOP_ID}.desktop"
+    old = startup._desktop_contents().replace("新版 V5", "旧版").replace(
+        "start_ground_v5.sh", "start_ground_all.sh"
+    ).replace("ground-station-v5\n", "ground-station\n")
+    old_menu.write_text(old)
+    target = folder / f"{startup.V5_DESKTOP_ID}.desktop" if action == "menu" else startup.autostart_path()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    other = tmp_path / "other.desktop"
+    if case != "broken":
+        other.write_text(startup._desktop_contents())
+    if case in ("symlink", "broken"):
+        target.symlink_to(other)
+    elif case == "hardlink":
+        target.hardlink_to(other)
+    elif case == "other_checkout":
+        target.write_text(startup._desktop_contents().replace(str(startup.PROJECT_ROOT), "/other"))
+    else:
+        target.write_text(startup._desktop_contents() + "Hidden=true\n")
+    before = target.lstat().st_ino, target.read_bytes() if target.exists() else None
+    with pytest.raises(FileExistsError, match="保留"):
+        if action == "menu":
+            startup.install_desktop_launcher()
+        else:
+            startup.set_login_autostart(action == "enable")
+    assert old_menu.read_text() == old
+    assert (target.lstat().st_ino, target.read_bytes() if target.exists() else None) == before
+    assert (other.read_text() if other.exists() else None) == (
+        None if case == "broken" else startup._desktop_contents()
+    )
+
+
+@pytest.mark.parametrize("case", ["managed", "hidden", "other_checkout"])
+def test_login_checkbox_reflects_the_current_checkout_only(tmp_path, monkeypatch, case):
+    """手改或异地登录项不代表本树自启，勾选失败也不能覆盖原项。"""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    startup.set_login_autostart(True)
+    login = startup.autostart_path()
+    if case == "hidden":
+        login.write_text(login.read_text() + "Hidden=true\n")
+    elif case == "other_checkout":
+        login.write_text(login.read_text().replace(str(startup.PROJECT_ROOT), "/other/checkout"))
+    before = login.read_bytes()
+    window, ros = _startup_window(tmp_path / "prefs.json", _FakeEnvironment())
+    try:
+        box = window.login_autostart_checkbox
+        assert box.isChecked() == (case == "managed")
+        box.click()
+        assert not box.isChecked() and not ros.calls
+        if case == "managed":
+            assert not login.exists()
+        else:
+            assert login.read_bytes() == before
+    finally:
+        _close_window(window)
+
+
+@pytest.mark.parametrize("launcher", [None, "start_ground_v5.sh"])
+def test_ui_entry_selects_matching_window_and_theme(tmp_path, launcher) -> None:
     """用替身截取公共脚本参数，独立进程核对主窗和主题，不启动 ROS 或触发退出清理。"""
     qt_args = ["-platform", "offscreen", "-name", "Ground Station"]
     args = qt_args
@@ -210,28 +313,29 @@ def test_ui_entry_selects_matching_window_and_theme(tmp_path, launcher, expected
         (directory / "start_ground_all.sh").write_text('printf "%s\\n" "$@"\n', encoding="utf-8")
         args = subprocess.check_output([script, *qt_args], text=True).splitlines()
     ui, remaining = _select_ui(args)
-    assert (ui, remaining) == (expected, qt_args)
+    assert (ui, remaining) == ("v5", qt_args)
     check = """
-import sys
 from ground_station_core.qt_ui import GroundStationWindow, active_theme
 print(GroundStationWindow.__module__, active_theme.__name__)
-assert 'ground_station_core.qt_ui.route_preview' not in sys.modules or sys.argv[1] == 'v5'
 """
     output = subprocess.check_output(
-        [sys.executable, "-c", check, expected],
-        env={**os.environ, startup.UI_ENV: ui}, cwd=startup.PROJECT_ROOT, text=True,
+        [sys.executable, "-c", check],
+        env={**os.environ, "GROUND_STATION_UI": "legacy"}, cwd=startup.PROJECT_ROOT, text=True,
     )
-    package = "ground_station_core.qt_ui" + (".legacy" if expected == "legacy" else "")
-    assert output.strip() == f"{package}.main_window {package}.theme"
+    assert output.strip() == "ground_station_core.qt_ui.main_window ground_station_core.qt_ui.theme"
 
 
-def test_legacy_window_keeps_original_editor_and_connection_gates(tmp_path) -> None:
-    """旧版可独立建窗，未连接时锁定，进入替身仿真后可编辑但不会发送任务。"""
-    from ground_station_core.qt_ui.legacy.main_window import GroundStationWindow as LegacyWindow
+def test_removed_window_is_not_a_launch_option():
+    with pytest.raises(SystemExit) as error:
+        _select_ui(["--ui", "legacy"])
+    assert error.value.code == 2
 
+
+def test_station_keeps_editor_and_connection_gates(tmp_path) -> None:
+    """未连接时锁定，进入替身仿真后可编辑但不会发送任务。"""
     _application()
     ros = _FakeRosController(EventLog(), _operational_snapshot(armed=False))
-    window = LegacyWindow(
+    window = GroundStationWindow(
         ros_controller=ros,
         environment=_FakeEnvironment(),
         upstream_service=_FakeUpstreamService(),
@@ -239,7 +343,7 @@ def test_legacy_window_keeps_original_editor_and_connection_gates(tmp_path) -> N
     )
     try:
         window.show()
-        assert not hasattr(window, "workspace")
+        assert window.workspace is not None
         assert not window.waypoints.add_button.isEnabled()
         window._initialize_simulation()
         window._refresh()

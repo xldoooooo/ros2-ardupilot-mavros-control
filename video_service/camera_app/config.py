@@ -19,7 +19,10 @@ from typing import Any
 # Source paths keep configuration editable without rebuilding.
 VIDEO_SERVICE_ROOT = Path(__file__).resolve().parent.parent
 PROJECT_ROOT = VIDEO_SERVICE_ROOT.parent
-if str(PROJECT_ROOT) not in sys.path:
+# Older callers can load this file directly or via camera_app from the video directory.
+if not __package__ or __package__ == "camera_app":
+    if str(PROJECT_ROOT) in sys.path:
+        sys.path.remove(str(PROJECT_ROOT))
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from project_configuration import config_file
