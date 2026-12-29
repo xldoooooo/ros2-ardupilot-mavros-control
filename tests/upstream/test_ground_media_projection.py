@@ -108,6 +108,19 @@ def test_playable_incomplete_live_recording_is_delivered_without_waiting_for_reb
     assert len(sent) == count
 
 
+def test_delivery_log_uses_this_video_error_not_another_sessions_retry() -> None:
+    """目录仍可用时，旧轮通知告警不能取代当前票的交付原因。"""
+    sent = []
+    projector = _projector(sent)
+    _complete(projector)
+    fragment = _record("video", variant="experiment", state="incomplete", error="本轮流中断")
+    projector.observe_ground_media((_record(), fragment), "旧轮通知待重试")
+    assert sent[-1]["uavStatus"] == "08"
+    messages = [event.message for event in projector._events.snapshot() if "ticket=8" in event.message]
+    assert any("不完整" in m and "本轮流中断" in m for m in messages)
+    assert not any("旧轮通知" in m for m in messages)
+
+
 def test_processing_and_local_paths_are_never_downloads() -> None:
     """暂存、原片和HTTP URL都不能当作FTP虚拟根文件路径。"""
     for change in (

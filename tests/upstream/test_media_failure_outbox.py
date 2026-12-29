@@ -60,6 +60,24 @@ def test_bad_post_does_not_hide_other_sessions_or_catalog(tmp_path, monkeypatch,
     assert list(resumed._pending_failures.values()) == [_notice("old")]
 
 
+def test_escaped_surrogate_in_a_notice_cannot_stop_polling(tmp_path, monkeypatch):
+    """A JSON string that cannot be written literally as UTF-8 still round-trips."""
+    snapshots = []
+    reader = _reader(tmp_path, snapshots)
+    value = _notice("old", chr(0xd800))
+    reader.fail_delivery(value)
+
+    def respond(target, timeout):
+        if isinstance(target, str):
+            return io.StringIO('{"records":[{"id":"open"}]}')
+        raise OSError("offline")
+
+    monkeypatch.setattr("ground_station_core.ground_media_reader.urlopen", respond)
+    reader._run()
+    assert snapshots[0][0][0] == {"id": "open"}
+    assert json.loads(reader._spool_path.read_text()) == [value]
+
+
 def test_old_reply_does_not_ack_newer_notice_for_same_session(tmp_path, monkeypatch):
     """An update can arrive on the UI thread while the worker waits for HTTP."""
     reader = _reader(tmp_path, [])
