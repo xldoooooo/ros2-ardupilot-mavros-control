@@ -23,7 +23,7 @@ SOURCE_DIRS = {
     "ground_station_core": ".py", "ground_station_core/qt_ui": ".py",
     "ground_station_core/upstream": ".py", "correction_service/correction_service": ".py",
     "video_service": ".py", "video_service/camera_app": ".py",
-    HEADER_DIR: ".hpp", "src/onboard_control/src": ".cpp",
+    HEADER_DIR: ".hpp", "src/onboard_control/src": (".cpp", ".hpp"),
 }
 # 摘要关注 V5 和共享业务。明细保留所有类，便于检查拆分后写入是否转移。
 FOCUS = {
@@ -60,7 +60,8 @@ def sources(rev):
     files = {}
     for name in git(*command, "--", *SOURCE_DIRS).split("\0"):
         path = Path(name)
-        if path.suffix != SOURCE_DIRS.get(path.parent.as_posix()) or path.name.startswith("legacy_"):
+        suffixes = SOURCE_DIRS.get(path.parent.as_posix(), ())
+        if not suffixes or not path.name.endswith(suffixes) or path.name.startswith("legacy_"):
             continue
         if rev:
             files[name] = git("cat-file", "blob", f"{commit}:{name}")
@@ -228,6 +229,28 @@ def cpp_audit(files):
     }
 
 
+def source_dependencies(python, headers):
+    """只列清点范围内可定位的直接 import/include，含条件导入，未模拟插件或隐式加载。"""
+    graph = {path: set() for path in (*python, *headers)}
+    modules = {}
+    for path in python:
+        module = ".".join(Path(path).with_suffix("").parts).removeprefix("correction_service.")
+        modules[module.removesuffix(".__init__")] = path
+    for path, imports_used in python.items():
+        for symbol in imports_used:
+            target = modules.get(symbol) or modules.get(symbol.rpartition(".")[0])
+            if target and target != path:
+                graph[path].add(target)
+    for path, names in headers.items():
+        for name in names:
+            for root in (Path(path).parent, Path(HEADER_DIR).parent):
+                target = (root / name).as_posix()
+                if target in headers:
+                    graph[path].add(target)
+                    break
+    return graph
+
+
 def audit(files):
     """可复用的纯源码入口。按文件、类名保留写入方，避免同名类相互覆盖。"""
     classes, functions, dependencies, cpp = {}, {}, {}, {}
@@ -244,9 +267,11 @@ def audit(files):
         for cls in tree.body:
             if isinstance(cls, ast.ClassDef):
                 classes[f"{path}:{cls.name}"] = scope_audit(cls)
+    native = cpp_audit(cpp) if cpp else {}
     return {
         "classes": classes, "functions": functions, "imports": dependencies,
-        "cpp": cpp_audit(cpp) if cpp else {},
+        "cpp": native,
+        "dependencies": source_dependencies(dependencies, native.get("includes", {})),
     }
 
 
