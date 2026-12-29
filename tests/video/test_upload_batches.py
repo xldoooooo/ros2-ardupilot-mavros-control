@@ -437,3 +437,50 @@ def test_shared_cache_uses_local_session_and_skips_foreign_and_ambiguous_polls(t
         assert media.sessions['uav001']['session_id'] == 'local'
         assert '其他飞机' in service.error
         assert sum('其他飞机' in message for message in caplog.messages) == 1
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize('event', ['session_start', 'session_end', 'session_landed'])
+def test_unlabelled_lifecycle_never_creates_a_round_from_archive_metadata(tmp_path, event):
+    """Legacy summaries remain compatible but cannot start, close or land an unknown flight."""
+    photo = tmp_path / 'old.jpg'
+    photo.write_bytes(b'old image')
+    with closing(UploadQueue(tmp_path / 'air', 'simulation', 'unused', '/offline')) as previous:
+        previous.enqueue_event(event, 'old', {'started_at': 1})
+        key = previous.enqueue(photo, 'image', 'old')
+        for row in previous.records():
+            row.pop('aircraft_id')
+            previous._save(row)
+
+    with receiver(tmp_path) as (media, url), sender(tmp_path, url) as service:
+        assert service._last_session is None
+        assert not sync_history(service) and not media.sessions
+        assert '归属' in service.error
+        service.begin('local')
+        request, = sync_history(service)
+        assert media.sessions['uav002']['session_id'] == service.session['session_id'] != 'old'
+        summary, = json.loads(request.data)['upload_records']
+        assert summary['id'] == key and summary['aircraft_id'] == 'uav002'
+        assert 'aircraft_id' not in service.queue.records()[0]
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize('witness', [False, True])
+def test_restart_uses_latest_recoverable_session(tmp_path, witness):
+    """A later unlabelled event needs same-session evidence and cannot erase earlier retries."""
+    with closing(UploadQueue(tmp_path / 'air', 'uav002', 'unused', '/offline')) as previous:
+        previous.enqueue_event('session_start', 'local', {'started_at': 1})
+        previous.enqueue_event('session_start', 'later', {'started_at': 2})
+        event = previous.records()[-1]
+        event.pop('aircraft_id')
+        previous._save(event)
+        if witness:
+            photo = tmp_path / 'later.jpg'
+            photo.write_bytes(b'local image')
+            previous.enqueue(photo, 'image', 'later')
+
+    with receiver(tmp_path) as (media, url), sender(tmp_path, url) as service:
+        sync_history(service)
+        expected = 'later' if witness else 'local'
+        assert media.sessions['uav002']['session_id'] == expected
+        assert {'local', 'later'} <= service._session_ids
