@@ -124,6 +124,7 @@ def test_navigation_dispatch_from_flight_unit(tmp_path: Path, mode: str, denied:
     ("same-session", "after"), ("same-publisher", "after"),
     ("swapped-control", "before"), ("reconnected", "success"),
     ("bad-file", "configuration"), ("unterminated-last-line", "success"),
+    ("foreign-flight", "snapshot"), ("editor-only", "snapshot"),
 ])
 def test_navigation_worker_restarts_idle_flight_service(
     tmp_path: Path, scenario: str, stage: str,
@@ -142,9 +143,18 @@ def test_navigation_worker_restarts_idle_flight_service(
         (tmp_path / path).parent.mkdir()
         (tmp_path / path).touch()
     for path, body in {
-        "systemctl": ('if [[ "$1" == is-active ]]; then [[ "$3" == ros2-ardupilot-onboard.service ]]; '
-                      'else echo "$*" >> "$CALLS"; fi'),
-        "pgrep": "exit 1",
+        "systemctl": '''
+case "$1" in
+  is-active) [[ "$SCENARIO" != editor-only && "$3" == ros2-ardupilot-onboard.service ]];;
+  show)
+    if [[ "$2" == --property=WorkingDirectory ]]; then
+      if [[ "$SCENARIO" == foreign-flight ]]; then echo /other; else echo "$ONBOARD_WORKSPACE"; fi
+    else
+      echo "$ONBOARD_WORKSPACE/scripts/onboard/start_onboard_control.sh"
+    fi;;
+  *) echo "$*" >> "$CALLS";;
+esac''',
+        "pgrep": '[[ "$SCENARIO" == editor-only && "$*" == *onboard_control* ]] && echo 9999999',
         "sudo": "exit 99",
         "scripts/onboard/stop_onboard_control.sh": 'echo "flight $*" >> "$CALLS"',
     }.items():
@@ -166,6 +176,10 @@ def test_navigation_worker_restarts_idle_flight_service(
     if stage == "configuration":
         assert result.returncode != 0 and "navigation configuration" in marker.read_text()
         assert not calls.exists() and (profile / "navigation.env").read_text() == previous
+        return
+    if stage == "snapshot":
+        assert result.returncode != 0 and "snapshotting" in marker.read_text()
+        assert not calls.exists() and not (profile / "navigation.env").exists()
         return
     if stage == "before":
         assert result.returncode != 0 and "fresh ground and idle status" in marker.read_text()
