@@ -147,8 +147,10 @@ ctest --test-dir build/avoidance_bridge --output-on-failure --no-tests=error
 .venv/bin/python tests/architecture_audit.py --json
 bash tests/build_native.sh --packages correction_interfaces correction_native onboard_control extnav_bridge
 legacy_isolated bash tests/run.sh --group odometry-chain
-legacy_isolated bash tests/run.sh --tests tests/flight/replay_odin.py tests/flight/replay_control_profile.py -- -s --tb=short
+legacy_isolated bash tests/run.sh --tests tests/flight/replay_odin.py tests/flight/replay_control_profile.py tests/flight/replay_output_order.py -- -s --tb=short
 ```
+
+[发送顺序回放](../tests/flight/replay_output_order.py)临时编译 [RCL 探针](../tests/support/output_order.cpp)，核对抓拍、航线清空、进度或终态、姿态及校准中 LAND 的先后。它只观察本地发送入口，不能证明接收端顺序。
 
 按同一份脚本比较两个提交。另查原地修改、间接回写与跨线程调度。时序同时记录发布源时间差和原生超期计数，注明同机负载。变更选测的 `--level unit` 识别直接声明 `pytestmark = pytest.mark.integration` 的整份回放，显式 `--tests` 仍交由 pytest 选取并保留其退出状态。
 
