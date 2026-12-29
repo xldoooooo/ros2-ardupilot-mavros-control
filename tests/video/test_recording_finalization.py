@@ -1,7 +1,9 @@
 """Check capture cleanup and durable session ownership with synthetic fragmented MP4s."""
 
+from collections import deque
 from contextlib import contextmanager
 from pathlib import Path
+import queue
 import subprocess
 import threading
 from unittest.mock import Mock, patch
@@ -92,23 +94,96 @@ def _videos(media):
     return [r for r in media.queue.records() if r['kind'] == 'video']
 
 
+def _queue_snapshot(media):
+    """Exercise the actual callback and worker queue while keeping ROS offline."""
+    from onboard_video_node import OnboardVideoNode, VideoCapture
+
+    node = Mock(_controller=media.controller, _media=media, _capture_queue=queue.Queue(maxsize=256),
+                _seen_capture_keys=set(), _seen_capture_order=deque(maxlen=1024))
+    command = VideoCapture(
+        kind=VideoCapture.KIND_GCS_WAYPOINT, source_id='first', sequence=52,
+        mission_sequence=18, waypoint_index=1, photo_no='old',
+    )
+    node._shutdown.is_set.side_effect = [False, True]
+    OnboardVideoNode._on_capture(node, command)
+    return node
+
+
+@pytest.mark.parametrize('active_at_enqueue', [True, False])
+def test_queued_snapshot_cannot_move_to_next_recording(media, tmp_path, active_at_enqueue):
+    """Restart before dequeue must reject a stale command without taking a new photo."""
+    from onboard_video_node import OnboardVideoNode
+
+    camera = media.controller
+    media.update_mission('first', 18)
+    if active_at_enqueue:
+        node = _queue_snapshot(media)
+    camera.stop()
+    media.finish()
+    if not active_at_enqueue:
+        node = _queue_snapshot(media)
+    assert media.begin('second')
+    camera.start()
+    media.update_mission('second', 19)
+    owner = dict(media.session)
+    with patch.object(camera, 'request_snapshot', return_value={'path': str(tmp_path / 'new.jpg')}) as snap:
+        OnboardVideoNode._capture_loop(node)
+    snap.assert_not_called()
+    node._publish_capture_result.assert_called_once()
+    command, ok, path, detail = node._publish_capture_result.call_args.args
+    assert command.mission_sequence == 18 and command.sequence == 52
+    assert ok is False and path == '' and detail
+    assert media.session == owner
+    assert not [r for r in media.queue.records() if r['kind'] == 'image']
+
+
+@pytest.mark.parametrize('restart_at', ['before_lock', 'during_read'])
+def test_snapshot_rechecks_recording_while_waiting_and_reading(media, tmp_path, restart_at):
+    """A new RTSP stream must never be reported as the previous recording's frame."""
+    camera = media.controller
+    original = camera.status()['recording_id']
+
+    def restart():
+        camera.stop()
+        media.finish()
+        assert media.begin('second')
+        camera.start()
+
+    if restart_at == 'before_lock':
+        restart()
+    run = subprocess.run
+
+    def read_frame(command, **kwargs):
+        if not str(command[-1]).endswith('.tmp.jpg'):
+            return run(command, **kwargs)
+        restart()
+        Path(command[-1]).write_bytes(b'unknown recording')
+        return subprocess.CompletedProcess(command, 0)
+
+    with (patch.object(camera, '_ffmpeg_running', return_value=True),
+          patch.object(subprocess, 'run', side_effect=read_frame) as reader):
+        with pytest.raises(CameraServiceError, match='录像'):
+            camera.request_snapshot(kind='gcs', photo_no='old', recording_id=original)
+    if restart_at == 'before_lock':
+        reader.assert_not_called()
+    else:
+        assert [p.read_bytes() for p in tmp_path.glob('*.jpg')] == [b'unknown recording']
+    assert not camera.status()['last_snapshot_file']
+
+
 @pytest.mark.parametrize('restart_before_return', [False, True])
 def test_late_snapshot_stays_with_its_recording(media, tmp_path, restart_before_return):
     """Stopping or restarting after writing a JPG cannot open or change another session."""
-    from onboard_video_node import OnboardVideoNode, VideoCapture
+    from onboard_video_node import OnboardVideoNode
 
     camera = media.controller
     old = media.session['session_id']
     media.update_mission('first', 18)
     photo = tmp_path / 'late.jpg'
-    node = Mock(_controller=camera, _media=media)
-    node._capture_queue.get.return_value = VideoCapture(
-        kind=VideoCapture.KIND_GCS_WAYPOINT, source_id='first', sequence=52,
-        mission_sequence=18, waypoint_index=1, photo_no='old',
-    )
-    node._shutdown.is_set.side_effect = [False, True]
+    node = _queue_snapshot(media)
 
     def finish_during_snapshot(**kwargs):
+        assert kwargs['recording_id'] == camera.status()['recording_id']
         photo.write_bytes(b'queued image')
         camera.stop()
         media.finish()
