@@ -38,7 +38,7 @@ def test_k1_rejected_claim_leaves_manual_job_running(
         assert manual.accepted, manual.message
         node._job.state = h.calibration.STATE_SAMPLING
         rejection = node._on_set_calibration_owner(acquire, response)
-        assert not rejection.accepted and not node._automatic_owner
+        assert not rejection.accepted and not node._session.snapshot().source_id
         return rejection
 
     h.claim_calibration = claim

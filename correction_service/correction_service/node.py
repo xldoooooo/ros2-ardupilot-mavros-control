@@ -56,6 +56,7 @@ from .application import (
     reconciliation_outcome,
     saved_candidate_rejection,
 )
+from .calibration_session import CalibrationSession
 from .calibration_window import CalibrationWindow, WindowSnapshot
 from .shared_camera import Frame, Reader
 from .tag_watch import TagObserver
@@ -169,13 +170,8 @@ class CorrectionServiceNode(Node):
         )
         self._lock = threading.RLock()
         self._job: _Job | None = None
-        self._automatic_owner = ""
-        self._owner_deadline = 0.0
-        self._owner_releasing = False
-        # 退休来源保留到服务重启，阻止释放后迟到事务重新取得手动写权限。
-        self._retired_owners: set[str] = set()
+        self._session = CalibrationSession(self.CALIBRATION_OWNER_LEASE_SECONDS)
         self._image_queue: queue.Queue[Image | CompressedImage] = queue.Queue(maxsize=1)
-        self._last_sequences: dict[str, int] = {}
         self._extnav = _ExtnavSnapshot()
         self._raw_received_monotonic = 0.0
         self._latest_raw_transform: np.ndarray | None = None
@@ -474,7 +470,7 @@ class CorrectionServiceNode(Node):
                 self._invalidate_window_locked(
                     "extnav 明确报告 Odin session 不可用或已改变"
                 )
-            if self._automatic_owner and (
+            if self._session.snapshot().source_id and (
                 session_changed or explicit_unavailable or snapshot.interface_version != INTERFACE_VERSION
             ):
                 self._release_owner_locked("自动校准的 extnav 接口/session 已改变或失效")
@@ -512,101 +508,63 @@ class CorrectionServiceNode(Node):
             "stop_requested", reason=message, apply_request_sent=job.application.snapshot().request_sent
         )
 
-    def _job_is_automatic_locked(self, job: _Job) -> bool:
-        """应用已发出后 owner 可能释放；仍按原自动来源判定完成证据。"""
-        return bool(job.source_id) and (
-            job.source_id == self._automatic_owner or job.source_id in self._retired_owners
-        )
-
     def _release_owner_locked(self, reason: str) -> None:
-        """异步请求停止并延迟开放写入口，不触碰旧窗口或 extnav active。"""
-        if not self._owner_releasing:
-            self._owner_releasing = True
-            self._retired_owners.add(self._automatic_owner)
+        """先退休来源并异步停止任务，待整个线程退出后才开放写入口。"""
+        source = self._session.snapshot().source_id
+        if self._session.begin_release():
             self._request_job_stop_locked(reason)
-            self._audit.write(
-                "automatic_owner_releasing", source_id=self._automatic_owner, reason=reason
-            )
+            self._audit.write("automatic_owner_releasing", source_id=source, reason=reason)
         if not self._job_running_locked():
-            self._audit.write("automatic_owner_released", source_id=self._automatic_owner)
-            self._automatic_owner = ""
-            self._owner_deadline = 0.0
-            self._owner_releasing = False
+            self._audit.write("automatic_owner_released", source_id=source)
+            self._session.finish_release()
 
     def _expire_owner_locked(self) -> None:
         """状态定时器及入口检查租约；过期停止，不清空历史或撤销修正。"""
-        if self._automatic_owner and (
-            self._owner_releasing or time.monotonic() >= self._owner_deadline
-        ):
+        if self._session.release_due():
             self._release_owner_locked("自动校准 owner 租约到期或已请求释放")
 
-    def _validate_owner_locked(self, source_id: str) -> tuple[bool, str]:
-        """恢复手动权限但不复活已释放来源；释放阶段写入口暂不可用。"""
+    def _accept_write_locked(self, source_id: str, sequence: int) -> tuple[bool, str]:
+        """写入口先处理已过期租约，再检查当前来源和请求序号。"""
         self._expire_owner_locked()
-        source = source_id.strip()
-        if self._automatic_owner:
-            if self._owner_releasing:
-                return False, "自动校准正在停止并释放资源，请等待任务线程结束"
-            if source != self._automatic_owner:
-                return False, f"自动校准独占中：{self._automatic_owner}；手动面板只读"
-        if source in self._retired_owners:
-            return False, "自动校准来源已释放或过期；新操作必须使用新的 source_id"
-        return True, ""
+        return self._session.accept_write(source_id, sequence)
 
     def _on_set_calibration_owner(self, request, response):
         """跨 clear/start/apply/融合确认持有 owner，同源幂等续租或异步释放。"""
         response.accepted = False
         with self._lock:
             self._expire_owner_locked()
+            session = self._session
             source = str(request.source_id).strip()
-            if not source or str(request.expected_service_instance_id) != self._service_instance_id:
-                response.message = "source_id 不能为空且 service instance 必须匹配"
-                return response
-            if not request.acquire:
-                # 即使另一来源当前持有 owner，取消也不能让本来源迟到 acquire 复活。
-                self._retired_owners.add(source)
-            if self._automatic_owner and source != self._automatic_owner:
-                response.message = f"自动校准已由 {self._automatic_owner} 独占"
-                if not request.acquire:
-                    response.message += "；本请求来源已取消，不影响当前 owner"
+            reason = session.prepare_change(
+                source, acquire=request.acquire,
+                instance_matches=str(request.expected_service_instance_id) == self._service_instance_id,
+            )
+            if reason:
+                response.message = reason
                 return response
             if request.acquire:
-                if source in self._retired_owners:
-                    response.message = "自动校准来源已释放或过期，不能恢复；请使用新的 source_id"
-                    return response
-                if self._owner_releasing:
-                    response.message = "owner 正在释放，不能续租恢复已取消任务"
-                    return response
-                if not self._automatic_owner:
-                    if self._job_running_locked() or self._window.snapshot().pending is not None:
-                        response.message = "已有活动 job 或 application_unknown，不能取得 owner"
+                if not session.snapshot().source_id:
+                    reason = session.acquire(
+                        source,
+                        blocked=self._job_running_locked() or self._window.snapshot().pending is not None,
+                    )
+                    if reason:
+                        response.message = reason
                         return response
-                    self._automatic_owner = source
                     self._audit.write("automatic_owner_acquired", source_id=source)
-                self._owner_deadline = time.monotonic() + self.CALIBRATION_OWNER_LEASE_SECONDS
+                session.renew()
                 response.message = "自动校准 owner 已取得/续租"
             else:
                 # 无 owner 时重复 release 幂等成功；活动 job 只异步请求停止。
-                if self._automatic_owner:
+                if session.snapshot().source_id:
                     self._release_owner_locked("自动校准 owner 显式释放")
                 response.message = (
                     "已请求停止；owner 将在任务线程结束后释放"
-                    if self._automatic_owner else "自动校准 owner 已释放"
+                    if session.snapshot().source_id else "自动校准 owner 已释放"
                 )
             response.accepted = True
         self._publish_status()
         return response
-
-    def _accept_sequence(self, source_id: str, sequence: int) -> tuple[bool, str]:
-        """对每个地面面板来源执行单调序号防重放。"""
-        source = source_id.strip()
-        if not source or sequence <= 0:
-            return False, "source_id 不能为空且 sequence 必须大于零"
-        previous = self._last_sequences.get(source, 0)
-        if sequence <= previous:
-            return False, f"重复或乱序请求：{sequence} <= {previous}"
-        self._last_sequences[source] = sequence
-        return True, ""
 
     def _validate_common_request_locked(
         self,
@@ -616,22 +574,20 @@ class CorrectionServiceNode(Node):
         expected_window_revision: int,
     ) -> tuple[bool, str]:
         """统一校验 owner、sequence、实例、窗口 revision、并发和 unknown 锁。"""
-        accepted, reason = self._validate_owner_locked(source_id)
-        if not accepted:
-            return False, reason
-        accepted, reason = self._accept_sequence(source_id, sequence)
+        accepted, reason = self._accept_write_locked(source_id, sequence)
         if not accepted:
             return False, reason
         if expected_instance != self._service_instance_id:
             return False, "service instance 已改变，请刷新权威状态"
-        if int(expected_window_revision) != self._window.snapshot().revision:
+        window = self._window.snapshot()
+        if int(expected_window_revision) != window.revision:
             return False, (
                 f"window revision 冲突：期望 {expected_window_revision}，"
-                f"当前 {self._window.snapshot().revision}"
+                f"当前 {window.revision}"
             )
         if self._job_running_locked():
             return False, f"已有操作运行：{self._job.job_id}"
-        if self._window.snapshot().pending is not None:
+        if window.pending is not None:
             return False, "存在 application_unknown；只能用应用当前结果幂等重试/对账"
         if self._resource_fault:
             return False, f"资源故障需重启服务：{self._resource_fault}"
@@ -772,11 +728,7 @@ class CorrectionServiceNode(Node):
         response.accepted = False
         response.message = "请求被拒绝"
         with self._lock:
-            accepted, reason = self._validate_owner_locked(str(request.source_id))
-            if not accepted:
-                response.message = reason
-                return response
-            accepted, reason = self._accept_sequence(
+            accepted, reason = self._accept_write_locked(
                 str(request.source_id), int(request.sequence)
             )
             if not accepted:
@@ -881,11 +833,7 @@ class CorrectionServiceNode(Node):
         response.window_revision = self._window.snapshot().revision
         response.message = "请求被拒绝"
         with self._lock:
-            accepted, reason = self._validate_owner_locked(str(request.source_id))
-            if not accepted:
-                response.message = reason
-                return response
-            accepted, reason = self._accept_sequence(
+            accepted, reason = self._accept_write_locked(
                 str(request.source_id), int(request.sequence)
             )
             if not accepted:
@@ -1602,7 +1550,7 @@ class CorrectionServiceNode(Node):
                     self._window.application_confirmed()
                     job.outcome = outcome.state
                     # 自动任务只有权威状态确认才成功；ACK 事实仍保存，不撤销已生效修正。
-                    success = not self._job_is_automatic_locked(job) or outcome.confirmed_by_status
+                    success = not self._session.is_automatic(job.source_id) or outcome.confirmed_by_status
                     if not success:
                         job.outcome = "applied_ack_without_status"
                 elif outcome.state == "rejected":
@@ -1736,7 +1684,7 @@ class CorrectionServiceNode(Node):
                     response=str(response.message),
                 )
                 with self._lock:
-                    automatic = self._job_is_automatic_locked(job)
+                    automatic = self._session.is_automatic(job.source_id)
                 if automatic:
                     # 自动航点必须另见权威状态；ACK 仍不能代表飞控已融合。
                     confirmed = self._reconcile_application(
@@ -1919,8 +1867,9 @@ class CorrectionServiceNode(Node):
             message.service_instance_id = self._service_instance_id
             message.window_revision = window.revision
             message.config_fingerprint = self.config.config_fingerprint
-            message.automatic_owner = self._automatic_owner
-            message.automatic_owner_releasing = self._owner_releasing
+            owner = self._session.snapshot()
+            message.automatic_owner = owner.source_id
+            message.automatic_owner_releasing = owner.releasing
             message.configured_tag_ids = sorted(self.config.tags)
             message.service_odin_session_id = self._extnav.odin_session_id
             message.window_odin_session_id = window.keyframes[0].odin_session_id if window.keyframes else ""

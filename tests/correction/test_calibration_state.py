@@ -5,6 +5,7 @@ from dataclasses import FrozenInstanceError, replace
 import pytest
 
 from correction_service.application import ApplicationAttempt, ApplicationOutcome, ExtnavSnapshot
+from correction_service.calibration_session import CalibrationSession, OwnerSnapshot
 from correction_service.calibration_window import CalibrationWindow, WindowSnapshot
 from correction_service.config import load_config
 from correction_service.window import CalibrationKeyframe, RegistrationResult, WindowCandidate
@@ -172,3 +173,64 @@ def test_application_late_confirmation_keeps_ack_and_saved_baseline(candidate, m
     assert confirmed.application_confirmed_by_status and confirmed.application_state == "applied_status"
     assert attempt.snapshot().confirmed_by_status and not ack.confirmed_by_status
     assert attempt.confirm_late(status, base_revision=7, max_age_s=2.) is None
+
+
+def test_session_renewal_expiry_and_release_do_not_revive_old_sources(monkeypatch):
+    """尚未退出的任务保持独占，退休来源仍属于自动任务，不能再作为手动来源写入。"""
+    session = CalibrationSession(15.)
+    monkeypatch.setattr("time.monotonic", lambda: 100.)
+    assert session.prepare_change("auto", acquire=True, instance_matches=True) == ""
+    assert "活动 job" in session.acquire("auto", blocked=True)
+    assert session.snapshot() == OwnerSnapshot()
+    assert session.acquire("auto", blocked=False) == ""
+    assert session.snapshot() == OwnerSnapshot("auto")
+    session.renew()
+    first = session.snapshot()
+    assert first.deadline == 115. and not session.release_due()
+    assert session.accept_write("auto", 1)[0]
+    assert not session.accept_write("manual", 1)[0]
+    assert session.last_sequence("manual") is None
+    monkeypatch.setattr("time.monotonic", lambda: 110.)
+    assert session.prepare_change("auto", acquire=True, instance_matches=True) == ""
+    session.renew()
+    assert session.snapshot().deadline == 125. and first.deadline == 115.
+    monkeypatch.setattr("time.monotonic", lambda: 125.)
+    assert session.release_due() and session.begin_release()
+    assert not session.begin_release() and session.release_due()
+    assert session.snapshot() == OwnerSnapshot("auto", 125., True)
+    assert not session.accept_write("auto", 2)[0] and session.last_sequence("auto") == 1
+    session.finish_release()
+    assert not session.release_due() and session.snapshot() == OwnerSnapshot()
+    assert session.is_automatic("auto") and not session.is_automatic("manual")
+    assert session.accept_write("manual", 1)[0] and not session.accept_write("auto", 2)[0]
+
+
+def test_session_out_of_order_release_only_retires_its_source():
+    """另一来源的取消先到也必须阻止迟到申请，错误实例无权退休来源。"""
+    session = CalibrationSession(15.)
+    assert session.prepare_change("first", acquire=True, instance_matches=True) == ""
+    assert session.acquire("first", blocked=False) == ""
+    session.renew()
+    first = session.snapshot()
+    assert "独占" in session.prepare_change("late", acquire=False, instance_matches=True)
+    assert "instance" in session.prepare_change("fresh", acquire=False, instance_matches=False)
+    assert session.snapshot() == first
+    assert session.begin_release()
+    session.finish_release()
+    assert "不能恢复" in session.prepare_change("late", acquire=True, instance_matches=True)
+    assert session.prepare_change("fresh", acquire=True, instance_matches=True) == ""
+    assert session.is_automatic("late") and not session.is_automatic("fresh")
+
+
+def test_session_replay_check_consumes_sequences_per_trimmed_source():
+    """无效或重复序号均不前移，互相独立的面板可以从同一序号开始。"""
+    session = CalibrationSession(15.)
+    assert not session.accept_write(" ", 1)[0]
+    assert not session.accept_write("manual", 0)[0]
+    assert session.last_sequence("manual") is None
+    assert session.accept_write(" manual ", 5)[0]
+    for number in (4, 5):
+        assert not session.accept_write("manual", number)[0]
+        assert session.last_sequence("manual") == 5
+    assert session.accept_write("other", 5)[0]
+    assert session.accept_write("manual", 6)[0]

@@ -32,6 +32,15 @@ pytestmark = pytest.mark.integration
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 
+def _expire_lease(node: Any) -> None:
+    """只推进租约时钟，保留 ROS 状态和当前工作线程的实际时钟。"""
+    deadline = node._session.snapshot().deadline
+    with pytest.MonkeyPatch.context() as patch:
+        clock = SimpleNamespace(monotonic=lambda: deadline + 1.)
+        patch.setattr("correction_service.calibration_session.time", clock)
+        node._publish_status()
+
+
 def _seed_window(node: Any, **changes) -> None:
     """仅用于构造指定初态，生产窗口没有任意覆写各字段的接口。"""
     node._window = CalibrationWindow(replace(node._window.snapshot(), **changes))
@@ -173,7 +182,7 @@ def test_watch_is_read_only_and_releases_virtual_images_on_timeout(correction_no
             executor.spin_once(timeout_sec=.05)
         assert not images.get_subscription_count()
         assert not node._synchronizer.running and not node._job and not node._window.snapshot().keyframes
-        assert not node._automatic_owner and not node._window.snapshot().revision
+        assert not node._session.snapshot().source_id and not node._window.snapshot().revision
     finally:
         executor.shutdown()
 
@@ -439,7 +448,7 @@ def test_session_change_automatically_invalidates_saved_window(
     assert node._window.snapshot().saved is None
     assert node._window.snapshot().successful_calibrations == 0
     assert node._window.snapshot().revision == before_revision + 1
-    assert not node._automatic_owner
+    assert not node._session.snapshot().source_id
     if not has_window:
         assert not _owner_request(node).accepted
 
@@ -993,9 +1002,9 @@ def test_owner_claim_renew_clear_release_keeps_extnav_and_window_rules(correctio
     assert not _owner_request(node, instance="old-instance").accepted
     assert not _owner_request(node, source="").accepted
     assert _owner_request(node).accepted
-    original_deadline = node._owner_deadline
+    original_deadline = node._session.snapshot().deadline
     assert _owner_request(node).accepted
-    assert node._owner_deadline >= original_deadline
+    assert node._session.snapshot().deadline >= original_deadline
     assert node._window.snapshot().revision == 0
     assert not _owner_request(node, source="other").accepted
     assert not _owner_request(node, source="other", acquire=False).accepted
@@ -1024,7 +1033,7 @@ def test_owner_claim_renew_clear_release_keeps_extnav_and_window_rules(correctio
         source_id="manual", sequence=1, expected_service_instance_id=node._service_instance_id,
         expected_window_revision=1,
     ), ClearWindow.Response())
-    assert response.accepted and not node._automatic_owner
+    assert response.accepted and not node._session.snapshot().source_id
 
 
 @pytest.mark.parametrize("service_name,handler", [
@@ -1046,7 +1055,7 @@ def test_automatic_owner_rejects_every_nonowner_write(correction_node, service_n
         request.save = True
     response = getattr(node, handler)(request, service.Response())
     assert not response.accepted and "独占" in response.message
-    assert "manual" not in node._last_sequences
+    assert node._session.last_sequence("manual") is None
     assert node._window.snapshot().revision == 0
 
 
@@ -1079,7 +1088,7 @@ def test_release_or_lease_expiry_waits_for_full_job_thread(
     assert _owner_request(node).accepted
     candidate = _candidate(node)
     job = _job(node, tmp_path, candidate)
-    job.source_id = node._automatic_owner
+    job.source_id = node._session.snapshot().source_id
     if already_sent:
         job.application.mark_sent()
     node._job = job
@@ -1089,26 +1098,25 @@ def test_release_or_lease_expiry_waits_for_full_job_thread(
     try:
         _seed_window(node, keyframes=candidate.keyframes, saved=candidate)
         if expire:
-            node._owner_deadline = time.monotonic() - 1.0
-            node._publish_status()
+            _expire_lease(node)
         else:
             assert _owner_request(node, acquire=False).accepted
-        assert node._automatic_owner and node._owner_releasing
+        assert node._session.snapshot().source_id and node._session.snapshot().releasing
         assert job.user_stop and job.stop_event.is_set() != already_sent
         assert node._window.snapshot().keyframes == candidate.keyframes and node._window.snapshot().saved is candidate
         assert not _owner_request(node).accepted
-        assert not node._validate_owner_locked("manual")[0]
+        assert not node._session.validate_writer("manual")[0]
         job.active = False
         node._publish_status()
-        assert node._automatic_owner  # 终态发布不等于线程退出。
+        assert node._session.snapshot().source_id  # 终态发布不等于线程退出。
     finally:
         job.active = False
         done.set()
         job.thread.join(timeout=2.0)
     node._publish_status()
-    assert not node._automatic_owner
-    assert node._validate_owner_locked("manual")[0]
-    assert not node._validate_owner_locked(job.source_id)[0]
+    assert not node._session.snapshot().source_id
+    assert node._session.validate_writer("manual")[0]
+    assert not node._session.validate_writer(job.source_id)[0]
     assert not _owner_request(node).accepted
 
 
@@ -1118,7 +1126,7 @@ def test_release_blocks_apply_that_arrives_after_service_discovery(correction_no
     assert _owner_request(node).accepted
     candidate = _candidate(node)
     job = _job(node, tmp_path, candidate)
-    job.source_id = node._automatic_owner
+    job.source_id = node._session.snapshot().source_id
     node._job = job
     client = _FakeSetClient(_NeverFuture())
 
@@ -1146,7 +1154,7 @@ def test_automatic_ack_requires_matching_authoritative_status(correction_node, t
     assert _owner_request(node).accepted
     candidate = _candidate(node)
     job = _job(node, tmp_path, candidate)
-    job.source_id = node._automatic_owner
+    job.source_id = node._session.snapshot().source_id
     response = SimpleNamespace(accepted=True, applied=True, odin_session_id="odin-a", revision=1, message="ACK")
 
     def expose_status(request):
@@ -1207,7 +1215,7 @@ def test_owner_start_keeps_first_next_tag_validation_and_default_window(correcti
     assert ("/correction_service/set_calibration_owner", [
         "correction_interfaces/srv/SetCalibrationOwner"
     ]) in node.get_service_names_and_types()
-    source = node._automatic_owner
+    source = node._session.snapshot().source_id
     sequence = 0
 
     def start(operation, tag_id):
@@ -1275,7 +1283,7 @@ def test_owner_start_keeps_first_next_tag_validation_and_default_window(correcti
     node._job.thread.join(timeout=2.0)
     assert node._job.apply_requested and node._job.source_id == source
     assert node._job.window_size == node.config.window.default_size
-    assert node._automatic_owner == source and not node._window.snapshot().keyframes
+    assert node._session.snapshot().source_id == source and not node._window.snapshot().keyframes
 
     def fail_input_creation():
         """模拟订阅创建失败，不启动摄像头。"""
@@ -1304,15 +1312,14 @@ def test_retired_owner_rejects_late_start_stop_and_renewal(correction_node, tmp_
     elif cancel != "release_before_acquire":
         assert _owner_request(node, source=source).accepted
     if cancel == "expiry":
-        node._owner_deadline = time.monotonic() - 1.0
-        node._publish_status()
+        _expire_lease(node)
     elif cancel == "release_while_other_owner":
         assert not _owner_request(node, source=source, acquire=False).accepted
-        assert node._automatic_owner == "blocking-owner"
+        assert node._session.snapshot().source_id == "blocking-owner"
         assert _owner_request(node, source="blocking-owner", acquire=False).accepted
     else:
         assert _owner_request(node, source=source, acquire=False).accepted
-    assert not node._automatic_owner
+    assert not node._session.snapshot().source_id
     assert not _owner_request(node, source=source).accepted
     start = StartCorrection.Request(
         source_id=source, sequence=100, operation=StartCorrection.Request.OPERATION_FIRST,
@@ -1334,7 +1341,7 @@ def test_retired_owner_rejects_late_start_stop_and_renewal(correction_node, tmp_
     job.active = False
     assert _owner_request(node, source="new-owner").accepted
     assert not _owner_request(node, source=source, acquire=False).accepted
-    assert node._automatic_owner == "new-owner"
+    assert node._session.snapshot().source_id == "new-owner"
 
 
 def test_stop_ordering_and_job_identity_do_not_cancel_new_transaction(correction_node, tmp_path):
@@ -1343,7 +1350,7 @@ def test_stop_ordering_and_job_identity_do_not_cancel_new_transaction(correction
 
     node = correction_node
     assert _owner_request(node).accepted
-    source = node._automatic_owner
+    source = node._session.snapshot().source_id
     stop = StopCorrection.Request(
         source_id=source, sequence=2, expected_service_instance_id=node._service_instance_id,
     )
@@ -1398,7 +1405,7 @@ def test_automatic_ack_alone_fails_without_undoing_applied_correction(correction
     node = correction_node
     assert _owner_request(node).accepted
     job = _job(node, tmp_path, _candidate(node))
-    job.source_id = node._automatic_owner
+    job.source_id = node._session.snapshot().source_id
     job.apply_requested = True
     job.application.mark_sent()
     node._job = job
@@ -1435,7 +1442,7 @@ def test_application_service_failure_finishes_job_and_preserves_unknown(
     assert _owner_request(node).accepted
     candidate = _candidate(node)
     job = _job(node, tmp_path, candidate, retrying_unknown=retrying_unknown)
-    job.source_id = node._automatic_owner
+    job.source_id = node._session.snapshot().source_id
     job.apply_requested = True
     node._job = job
     _seed_window(node, keyframes=candidate.keyframes, saved=replace(candidate, saved=True))
@@ -1476,7 +1483,7 @@ def test_application_service_failure_finishes_job_and_preserves_unknown(
     assert (node._window.snapshot().pending is not None) == (expected_state == "unknown")
     assert bool(client.requests) == (failure == "send_error")
     assert _owner_request(node, acquire=False).accepted
-    assert not node._automatic_owner
+    assert not node._session.snapshot().source_id
 
 
 @pytest.mark.parametrize(
