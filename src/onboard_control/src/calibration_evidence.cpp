@@ -185,15 +185,15 @@ bool CalibrationEvidence::applied(const Run & run) const
     extnav.final_sample_odin_session_id == run.session;
 }
 
-/** Return the four source clocks and the time covered by all four callbacks, or no evidence. */
+/** Retain the callback entry time paired with each source stamp for the full dwell. */
 std::optional<CalibrationRun::Fusion> CalibrationEvidence::fusion(Time now,
   std::int64_t ros_now_ns, const Run & run, const Fcu & fcu, double pose_timeout,
   double distance_tolerance, double speed_tolerance) const
 {
   // Callback entry fences queued work. A leading source stamp cannot certify a later callback.
-  const auto through = std::min({fcu.pose.entered, fcu.velocity.entered,
-    samples_.pose_entered, samples_.velocity_entered});
-  if (through <= run.application_time) {return std::nullopt;}
+  const std::array entered{fcu.pose.entered, fcu.velocity.entered,
+    samples_.pose_entered, samples_.velocity_entered};
+  if (*std::min_element(entered.begin(), entered.end()) <= run.application_time) {return std::nullopt;}
   const auto current_source = [&](std::int64_t stamp) {
       return stamp > run.application_stamp && std::abs(ros_now_ns - stamp) * 1.e-9 <= pose_timeout;
     };
@@ -220,7 +220,7 @@ std::optional<CalibrationRun::Fusion> CalibrationEvidence::fusion(Time now,
     samples_.velocity.head<2>().norm() <= speed_tolerance &&
     (fcu.vehicle.velocity - samples_.velocity).head<2>().norm() <= speed_tolerance;
   if (!settled) {return std::nullopt;}
-  return CalibrationRun::Fusion{through, {fcu.pose.source_ns.value_or(0), fcu.velocity.source_ns.value_or(0),
+  return CalibrationRun::Fusion{entered, {fcu.pose.source_ns.value_or(0), fcu.velocity.source_ns.value_or(0),
     samples_.pose_stamp, samples_.velocity_stamp}};
 }
 
