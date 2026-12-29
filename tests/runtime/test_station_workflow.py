@@ -28,10 +28,10 @@ def station(tmp_path, monkeypatch):
 
 def _state(window):
     """记录可能发生嵌套刷新时的当前会话、操作、维护和重试状态。"""
+    state = window._workflow.state
     return (
-        window._connection_mode, window._environment_active, window._pending_environment_mode,
-        window._workflow_busy, window._hardware_maintenance_active,
-        window._auto_reconnect_required, window._auto_connect_next_attempt,
+        state.mode, state.active, state.pending_mode, state.busy, state.maintenance,
+        state.recovery_required, state.retry_at,
     )
 
 
@@ -122,4 +122,37 @@ def test_diagnostics_do_not_reenter_connection_before_completion(station):
     assert _state(window) == ("none", False, "none", False, False, False, 0.)
     window._auto_connect_hardware()
     assert _state(window) == ("hardware", True, "none", False, False, False, 6.)
+    assert not ros.calls
+
+
+@pytest.mark.parametrize("operation", ["hardware", "maintenance", "communication"])
+def test_synchronous_busy_failure_before_refused_start(station, operation):
+    """环境线程忙时会先同步回报失败，再返回未排队；不得重复终结会话。"""
+    window, ros, env, clock = station
+    seen = []
+
+    def refuse(*args):
+        done = args[-1]
+        done(False, "已有初始化/连接流程正在执行")
+        seen.append(_state(window))
+        return False
+
+    if operation == "hardware":
+        env.initialize_hardware = refuse
+        window._connect_hardware_workflow()
+        expected = ("none", False, "none", False, False, False, 6.)
+    elif operation == "maintenance":
+        window._connect_hardware_workflow()
+        clock.now = 6.
+        ros.current_snapshot = replace(ros.current_snapshot, message_rates_configured=False)
+        env.maintain_hardware_connection = refuse
+        window._auto_connect_hardware()
+        expected = ("hardware", True, "none", False, False, True, 11.)
+    else:
+        env.test_hardware_communication = refuse
+        window._test_hardware_communication()
+        assert not window._communication_busy and not window._communication_cancel_pending
+        expected = ("none", False, "none", False, False, False, 0.)
+    assert seen == [expected] and _state(window) == expected
+    assert window._upstream.calls.count(("reset", None)) == (1 if operation == "hardware" else 0)
     assert not ros.calls

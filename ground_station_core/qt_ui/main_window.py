@@ -50,6 +50,7 @@ from ..config import (
     MAX_WAYPOINT_COUNT,
     PROJECT_ROOT,
 )
+from ..connection_workflow import AutomaticAction, ConnectionWorkflow, SetupEffect
 from ..environment import EnvironmentInitializer
 from ..event_log import EventLog, LogLevel
 from ..models import (
@@ -190,21 +191,14 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
         except (OSError, ValueError, TypeError) as exc:
             self._startup_preferences = {}
             self._events.warn("startup", f"读取启动偏好失败，使用手动连接：{exc}")
-        self._auto_connect_next_attempt = 0.0
-        self._auto_reconnect_required = False
-        self._hardware_maintenance_active = False
-
-        self._environment_active = False
-        self._connection_mode = "none"
-        self._pending_environment_mode = "none"
-        self._workflow_busy = False
-        self._communication_busy = False
+        self._workflow = ConnectionWorkflow(
+            clock=lambda: time.monotonic(), retry_interval=self._AUTO_CONNECT_INTERVAL_MS / 1000,
+        )
         self._navigation_switch_target: str | None = None
         self._navigation_switch_started = 0.0
         self._last_navigation_notice: object = None
         self._backend_switch_target: str | None = None
         self._backend_switch_started = 0.0
-        self._communication_cancel_pending = False
         self._task = StationTask()
         self._waypoint_confirmation: _WaypointPrompt | None = None
         self._upstream_setting_route = False
@@ -281,6 +275,43 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
         if auto_start:
             QTimer.singleShot(0, self._start_ros)
         QTimer.singleShot(0, self, self._auto_connect_hardware)
+
+    # 手动仿真入口与导航面板继续按原名称读取会话；既有离屏替身只需绑定模式和有效性。
+    @property
+    def _environment_active(self) -> bool:
+        return self._workflow.state.active
+
+    @_environment_active.setter
+    def _environment_active(self, active: bool) -> None:
+        self._workflow.bind_session(active=active, mode=self._connection_mode)
+
+    @property
+    def _connection_mode(self) -> str:
+        return self._workflow.state.mode
+
+    @_connection_mode.setter
+    def _connection_mode(self, mode: str) -> None:
+        self._workflow.bind_session(active=self._environment_active, mode=mode)
+
+    @property
+    def _workflow_busy(self) -> bool:
+        return self._workflow.state.busy
+
+    @property
+    def _communication_busy(self) -> bool:
+        return self._workflow.state.communication_busy
+
+    @property
+    def _hardware_maintenance_active(self) -> bool:
+        return self._workflow.state.maintenance
+
+    @property
+    def _auto_reconnect_required(self) -> bool:
+        return self._workflow.state.recovery_required
+
+    @property
+    def _communication_cancel_pending(self) -> bool:
+        return self._workflow.state.cancel_pending
 
     @property
     def _upstream_sequence(self) -> FlightSequence | None:
@@ -1054,7 +1085,7 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
     def _set_auto_connect_hardware(self, enabled: bool) -> None:
         """保存用户选择，并在开启后从正式实机连接入口开始尝试。"""
         self._save_startup_preferences()
-        self._auto_connect_next_attempt = 0.0
+        self._workflow.preference_changed()
         self._events.info(
             "startup", f"自动连接飞机已{'开启' if enabled else '关闭'}；原点={self.operations.origin()}"
         )
@@ -1065,51 +1096,29 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
         """补齐首次/失败连接与未解锁时的重启维护，不发送任何飞行动作。"""
         if (
             self._shutting_down
-            or self._workflow_busy
-            or self._communication_busy
+            or self._workflow.state.locked
             or self._navigation_switch_target is not None
             or bool(getattr(self._environment, "busy", False))
             or (self._cleanup_thread is not None and self._cleanup_thread.is_alive())
-            or self._connection_mode == "simulation"
             or self._pending_commands
             or self._upstream_sequence is not None
-            or time.monotonic() < self._auto_connect_next_attempt
         ):
             return
-        snapshot = self._ros.snapshot()
-        if self._environment_active and self._connection_mode == "hardware":
-            if not snapshot.onboard_available or not snapshot.connected:
-                self._auto_reconnect_required = True
-                return
-            # 已连接会话的租约重获沿用 ROS 线程；只补齐掉线/重启后的连接维护。
-            maintenance_ready = (
-                snapshot.message_rates_configured
-                and snapshot.local_position_valid
-                and snapshot.thrust_mode_verified
-            )
-            if snapshot.armed or not snapshot.on_ground or snapshot.controller_active or (
-                maintenance_ready and not self._auto_reconnect_required
-            ):
-                return
-            self._auto_connect_next_attempt = time.monotonic() + self._AUTO_CONNECT_INTERVAL_MS / 1000
-            self._hardware_maintenance_active = True
+        action = self._workflow.automatic_action(
+            read_snapshot=self._ros.snapshot, enabled=self.auto_connect_checkbox.isChecked,
+        )
+        if action is AutomaticAction.MAINTAIN:
             self._events.info("startup", "自动维护已恢复的实机连接；保留租约，恢复已有预览")
             self._begin_environment_workflow("hardware", "正在补齐实机消息频率与原点…")
             started = self._environment.maintain_hardware_connection(
                 self.operations.origin(), self._queue_environment_status, self._queue_environment_done,
             )
             if not started:
-                self._hardware_maintenance_active = False
-                self._workflow_busy = False
-                self._pending_environment_mode = "none"
+                self._workflow.setup_declined(maintenance=True)
                 self._refresh()
-            return
-        # 自动连接开关仅控制新建会话；已有实机会话始终补齐断线后的初始化。
-        if not self.auto_connect_checkbox.isChecked():
-            return
-        self._auto_connect_next_attempt = time.monotonic() + self._AUTO_CONNECT_INTERVAL_MS / 1000
-        self._events.info("startup", f"自动尝试连接实机服务；原点={self.operations.origin()}")
-        self._connect_hardware_workflow()
+        elif action is AutomaticAction.CONNECT:
+            self._events.info("startup", f"自动尝试连接实机服务；原点={self.operations.origin()}")
+            self._connect_hardware_workflow()
 
     def _simulation_menu(self, position) -> None:
         """按需加载开发机仿真工作台，普通启动不依赖视觉平台。"""
@@ -1142,7 +1151,7 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
             self._queue_environment_status, self._queue_environment_done
         )
         if not started:
-            self._workflow_busy = False
+            self._workflow.setup_declined()
             self._refresh()
 
     def _initialize_hardware(self) -> None:
@@ -1167,7 +1176,7 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
             self.operations.origin(), self._queue_environment_status, self._queue_environment_done
         )
         if not started:
-            self._workflow_busy = False
+            self._workflow.setup_declined()
             self._refresh()
 
     def _test_hardware_communication(self) -> None:
@@ -1178,8 +1187,7 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
         if not self._availability.communication_test:
             return
         self._events.info("operator", "操作者请求检测实机通讯链路（零控制命令）")
-        self._communication_busy = True
-        self._communication_cancel_pending = False
+        self._workflow.communication_started()
         self.activity_banner.set_message(
             "正在被动检测实机状态与日志链路…", LogLevel.INFO, state="busy"
         )
@@ -1189,8 +1197,7 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
             self._queue_communication_done,
         )
         if not started:
-            self._communication_busy = False
-            self._communication_cancel_pending = False
+            self._workflow.communication_ended()
             self._refresh()
 
     def _cancel_hardware_communication_test(self) -> None:
@@ -1205,15 +1212,14 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
                 "通讯检测已结束或暂时无法终止。", LogLevel.WARN
             )
             return
-        self._communication_cancel_pending = True
+        self._workflow.cancellation_requested()
         self._events.warn("operator", "操作者请求终止实机通讯检测")
         self.activity_banner.set_message("正在终止实机通讯检测…", LogLevel.WARN, state="busy")
         self._refresh()
 
     def _begin_environment_workflow(self, mode: str, message: str) -> None:
         """原子锁定互斥入口并记录待完成环境类型。"""
-        self._pending_environment_mode = mode
-        self._workflow_busy = True
+        self._workflow.setup_started(mode)
         self.activity_banner.set_message(message, LogLevel.INFO, state="busy")
         self._refresh()
 
@@ -1237,40 +1243,26 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
 
     def _on_environment_done(self, success: bool, message: str) -> None:
         """完成环境切换并解除互斥锁。"""
-        self._workflow_busy = False
-        if self._hardware_maintenance_active:
-            self._hardware_maintenance_active = False
-            self._pending_environment_mode = "none"
-            self._auto_connect_next_attempt = time.monotonic() + self._AUTO_CONNECT_INTERVAL_MS / 1000
-            self._auto_reconnect_required = not success
-            self.activity_banner.set_message(message, LogLevel.INFO if success else LogLevel.WARN)
-            self._refresh()
-            return
-        self._hardware_low_power_notice_latched = False
-        self._hardware_abnormal_notice_latched = False
-        self.waypoints.tag_search.setChecked(False)
-        self._environment_active = success
-        self._connection_mode = self._pending_environment_mode if success else "none"
-        self._pending_environment_mode = "none"
-        self._auto_connect_next_attempt = time.monotonic() + self._AUTO_CONNECT_INTERVAL_MS / 1000
-        if success:
-            self._auto_reconnect_required = False
-        if not success:
-            self._apply_task_notices(self._task.session_ended("飞行环境中断", message))
-            try:
-                self._upstream.reset_runtime()
-            except Exception as exc:
-                self._events.warn("upstream", f"会话状态重置失败：{exc}")
-        self.activity_banner.set_message(
-            message, LogLevel.INFO if success else LogLevel.ERROR
-        )
+        level = LogLevel.INFO if success else LogLevel.ERROR
+        for effect in self._workflow.setup_finished(success):
+            if effect is SetupEffect.RESET_EDITOR:
+                self._hardware_low_power_notice_latched = False
+                self._hardware_abnormal_notice_latched = False
+                self.waypoints.tag_search.setChecked(False)
+            elif effect is SetupEffect.MAINTENANCE_FAILED:
+                level = LogLevel.WARN
+            elif effect is SetupEffect.SESSION_ENDED:
+                self._apply_task_notices(self._task.session_ended("飞行环境中断", message))
+                try:
+                    self._upstream.reset_runtime()
+                except Exception as exc:
+                    self._events.warn("upstream", f"会话状态重置失败：{exc}")
+        self.activity_banner.set_message(message, level)
         self._refresh()
 
     def _on_communication_done(self, success: bool, message: str) -> None:
         """显示 Wi-Fi 检测结果，保持环境与连接模式不变。"""
-        was_cancelled = self._communication_cancel_pending or "已取消" in message
-        self._communication_busy = False
-        self._communication_cancel_pending = False
+        was_cancelled = self._workflow.communication_ended(message)
         if success:
             level = LogLevel.INFO
         elif was_cancelled:
@@ -1318,10 +1310,7 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
         """后台统一释放租约，并仅终止本机受管仿真进程。"""
         if self._cleanup_thread is not None and self._cleanup_thread.is_alive():
             return
-        active = self._connection_mode == kind or (
-            self._workflow_busy and self._pending_environment_mode == kind
-        )
-        if not active:
+        if not self._workflow.state.can_disconnect(kind):
             return
         snapshot = self._ros.snapshot()
         risk = (
@@ -1339,7 +1328,7 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
         self._events.warn("operator", f"操作者确认：{title}")
         if kind == "hardware":
             self.auto_connect_checkbox.setChecked(False)
-        self._workflow_busy = True
+        self._workflow.cleanup_started()
         self.activity_banner.set_message(progress, LogLevel.WARN, state="busy")
 
         def worker() -> None:
@@ -1358,10 +1347,7 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
 
     def _on_cleanup_done(self, report: CleanupReport) -> None:
         """显示可审计清理结果并恢复环境入口。"""
-        self._workflow_busy = False
-        self._environment_active = False
-        self._connection_mode = "none"
-        self._pending_environment_mode = "none"
+        self._workflow.cleanup_finished()
         self._navigation_switch_target = None
         self._task.discard("navigation_mode")
         self._backend_switch_target = None
@@ -2524,10 +2510,9 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
     def _flight_availability(self, snapshot: VehicleSnapshot) -> UiAvailability:
         """显示与确认后复核共用同一套可用性判据。"""
         busy = (
-            self._workflow_busy
+            self._workflow.state.locked
             or self._navigation_switch_target is not None
             or self._backend_switch_target is not None
-            or self._communication_busy
             or (self._cleanup_thread is not None and self._cleanup_thread.is_alive())
             or bool(getattr(self._environment, "busy", False))
         )
@@ -2538,10 +2523,8 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
             closing=self._shutting_down,
             environment_active=self._environment_active,
             connection_mode=self._connection_mode,
-            pending_mode=self._pending_environment_mode,
-            connection_recovery_pending=(
-                self._connection_mode == "hardware" and self._auto_reconnect_required
-            ),
+            pending_mode=self._workflow.state.pending_mode,
+            connection_recovery_pending=self._workflow.state.recovery_pending,
             waypoint_count=len(self.waypoints.waypoints),
             waypoint_running=self._waypoint_running,
             flight_sequence_active=self._upstream_sequence is not None,
@@ -2551,11 +2534,7 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
     def _refresh(self) -> None:
         """统一刷新快照、按钮状态、命令结果和日志，不跨线程触碰 Qt。"""
         snapshot = self._ros.snapshot()
-        if self._environment_active and self._connection_mode == "hardware" and (
-            not snapshot.onboard_available or not snapshot.connected
-        ):
-            # 遥测先恢复不代表原点已初始化；保持锁定直到原有维护流程成功。
-            self._auto_reconnect_required = True
+        self._workflow.observe(snapshot)
         try:
             upstream = self._upstream.snapshot()
             upstream_connected = bool(upstream.connected)
@@ -3026,8 +3005,8 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
             label = "实机失联"
         if self._communication_busy:
             label = "检测中"
-        elif self._pending_environment_mode != "none" and self._workflow_busy:
-            label = "仿真启动中" if self._pending_environment_mode == "simulation" else "实机连接中"
+        elif self._workflow.state.pending_mode != "none" and self._workflow_busy:
+            label = "仿真启动中" if self._workflow.state.pending_mode == "simulation" else "实机连接中"
         elif self._cleanup_thread is not None and self._cleanup_thread.is_alive():
             label = "清理中"
         if set_text_if_changed(self.connection_label, label):

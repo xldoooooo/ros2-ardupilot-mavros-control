@@ -35,7 +35,7 @@ def test_land_button_and_upstream_land_bypass_pending_and_workflow_locks(make_wi
     try:
         window._environment_active = True
         window._connection_mode = "simulation"
-        window._workflow_busy = True
+        window._workflow.cleanup_started()
         window._task.queued("land")
         window._refresh()
 
