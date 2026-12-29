@@ -4,7 +4,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from ..models import WaypointFlightStrategy, WaypointReferenceGenerator, WaypointTrackingController
+from ..models import (
+    CommandResult,
+    WaypointFlightStrategy,
+    WaypointReferenceGenerator,
+    WaypointTrackingController,
+)
 from ..waypoint_io import Waypoint
 
 
@@ -97,3 +102,42 @@ class FlightSequence:
     @property
     def command_id(self) -> str:
         return self.plan.command_id
+
+
+@dataclass(frozen=True)
+class Advance:
+    """进入新阶段。巡检落地必须先移交失败归属，再清票和读取待机策略。"""
+
+    phase: str
+    finish_inspection: bool = False
+
+
+@dataclass(frozen=True)
+class Abort:
+    reason: str
+
+
+@dataclass(frozen=True)
+class Complete:
+    reason: str
+
+
+def result_transition(
+    sequence: FlightSequence | None, result: object,
+) -> Advance | Abort | Complete | None:
+    """只认本轮票据的可靠终态。窗口按返回值执行移交、清票和待机副作用。"""
+    if not isinstance(result, CommandResult) or not result.final:
+        return None
+    if sequence is None or result.ticket != sequence.ticket:
+        return None
+    if not result.success:
+        return Abort(f"{sequence.phase} 阶段失败：{result.message}")
+    if sequence.phase == "takeoff":
+        return Advance("waypoints_pending")
+    if sequence.phase == "waypoints":
+        return Advance("land_pending")
+    if sequence.phase == "land":
+        return Advance("standby", finish_inspection=sequence.kind == "inspection")
+    if sequence.phase == "clear_abnormal":
+        return Complete("异常已清除，允许发送待机 01")
+    return None

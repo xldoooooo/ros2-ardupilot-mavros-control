@@ -72,6 +72,7 @@ from ...upstream import (
     UpstreamAction,
     UpstreamCommand,
     UpstreamCommunicationService,
+    sequence as flight_sequence,
 )
 from ...upstream.inspection import InspectionFeedback, failure_summary
 from ...upstream.route_adapter import AdaptedRoute, adapt_route
@@ -1631,30 +1632,22 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
 
     def _observe_upstream_sequence_result(self, result: object) -> None:
         """仅用当前阶段 ticket 的可靠终态推进下一阶段。"""
-        from ...models import CommandResult
-
-        if not isinstance(result, CommandResult) or not result.final:
-            return
         sequence = self._upstream_sequence
-        if sequence is None or result.ticket != sequence.ticket:
+        step = flight_sequence.result_transition(sequence, result)
+        if sequence is None or step is None:
             return
-        if not result.success:
-            self._abort_upstream_sequence(
-                f"{sequence.phase} 阶段失败：{result.message}"
-            )
+        if isinstance(step, flight_sequence.Abort):
+            self._abort_upstream_sequence(step.reason)
             return
-        if sequence.phase == "takeoff":
-            sequence.phase = "waypoints_pending"
-            sequence.ticket = None
-        elif sequence.phase == "waypoints":
-            sequence.phase = "land_pending"
-            sequence.ticket = None
-        elif sequence.phase == "land":
-            if sequence.kind == "inspection":
-                # 投影器已消费可靠落地结果，后续只由媒体队列发 08 或 0D。
-                self._inspection.finish()
-            sequence.phase = "standby"
-            sequence.ticket = None
+        if isinstance(step, flight_sequence.Complete):
+            self._complete_upstream_sequence(step.reason)
+            return
+        if step.finish_inspection:
+            # 投影器已消费可靠落地结果，后续只由媒体队列发 08 或 0D。
+            self._inspection.finish()
+        sequence.phase = step.phase
+        sequence.ticket = None
+        if step.phase == "standby":
             delay = (
                 self._upstream.standby_policy.inspection_delay_seconds
                 if sequence.kind == "inspection"
@@ -1665,8 +1658,6 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
                 "upstream",
                 f"{sequence.kind} 已降落，待机判定将在 {delay:.1f} s 后开放",
             )
-        elif sequence.phase == "clear_abnormal":
-            self._complete_upstream_sequence("异常已清除，允许发送待机 01")
 
     def _drive_upstream_sequence(self, snapshot: VehicleSnapshot) -> None:
         """在每次权威快照刷新后驱动已就绪但尚未下发的阶段。"""
