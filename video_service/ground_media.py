@@ -2,6 +2,7 @@
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import fcntl
 import errno
 import hashlib
@@ -122,6 +123,91 @@ def stop_process(process, timeout=12, *, relay_group=False):
     finally:
         if relay_group and process.stdin:
             process.stdin.close()
+
+
+class _RecordingSession(dict):
+    """Own one aircraft's live recording until its last fragment is detached.
+
+    Keep the notice mapping intact. Stop and validation workers receive detached copies.
+    """
+
+    def __init__(self, aircraft, session_id, payload):
+        super().__init__(aircraft_id=aircraft, session_id=session_id, metadata=dict(payload),
+                         received_at=time.time(), relay=None, record_id=None,
+                         next_retry=0, interruptions=[], last_seen=time.time())
+
+    def configure(self, calibration, settings):
+        """Freeze the calibration and processing options shared by live video and rebuilds."""
+        self['intrinsics'] = str(calibration)
+        self['options'] = {key: settings.get(key, default) for key, default in
+                           [('backend', 'auto'), ('bitrate', '8M'), ('gop', 60),
+                            ('chroma_location', 'left'), ('cpu_threads', 4), ('fps', None)]}
+        self['options']['intrinsics'] = str(calibration)
+
+    def receive(self, payload):
+        """Refresh the notice age even for a repeated start or an end."""
+        self['metadata'].update(payload)
+        self['last_seen'] = time.time()
+
+    def reserve(self, store, root, base):
+        """Reserve a fresh file per launch, leaving the previous fragment independent."""
+        self['output'] = base + '/rectified'
+        metadata = {**self['metadata'], 'processing': self['options']}
+        record_id = store.create_record(self['aircraft_id'], self['session_id'], metadata=metadata)
+        self['partial'] = str(root / 'staging' / f'{record_id}.mkv')
+        self['record_started'] = None
+        self['record_progress'] = root / f'{record_id}-record.progress'
+        return record_id
+
+    def attach(self, store, record_id, relay):
+        """Only a successful launch owns a writer and can block staging cleanup."""
+        self.update(relay=relay, record_id=record_id)
+        store.hold_recording(relay, record_id)
+
+    def relay_exited(self, code):
+        """Switch to software only after freezing the previous fragment's backend."""
+        if code:
+            self['options']['backend'] = 'cpu'
+        self['next_retry'] = time.time() + RELAY_RETRY_SECONDS
+
+    def monitor_failed(self, exc):
+        """Back off failed launches while continuing to observe a live relay."""
+        if not self['relay']:
+            self['next_retry'] = time.time() + RELAY_RETRY_SECONDS
+        error = f"{self['aircraft_id']} 录像中继异常：{exc}"
+        if error not in self['interruptions']:
+            self['interruptions'].append(error)
+        return error
+
+    def observe(self):
+        """Record the first positive frame and warnings from this relay only."""
+        if not self['record_started'] and self['record_progress'].exists():
+            progress = self['record_progress'].read_text()
+            if re.search(r'frame=\s*[1-9]\d*', progress):
+                self['record_started'] = time.time()
+                delay = self['record_started'] - self['received_at']
+                if delay > 3:
+                    self['interruptions'].append(f'开始通知后约{delay:.1f}秒检测到录像进度，开头覆盖未保证')
+        try:
+            notice = json.loads(status_path(self['output']).read_text())
+            if (notice.get('pid') == self['relay'].pid and notice.get('warning')
+                    and notice['warning'] not in self['interruptions']):
+                self['interruptions'].append(notice['warning'])
+        except (OSError, ValueError):
+            pass
+
+    @contextmanager
+    def finishing(self, error):
+        """Detach only after the caller has accepted responsibility for stopping the writer."""
+        if error:
+            self['interruptions'].append(error)
+        if not self.get('relay'):
+            yield None
+            return
+        yield {**self, 'metadata': dict(self['metadata']), 'options': dict(self['options']),
+               'interruptions': list(self['interruptions']), 'finished_at': time.time()}
+        # If submission failed, a repeated end notice still needs the live handle.
+        self.update(relay=None, record_id=None, record_started=None)
 
 
 class GroundMedia:
@@ -349,23 +435,15 @@ class GroundMedia:
                 self._finish(session, '收到下一次会话，上一会话结束通知缺失')
                 session = None
             if session is None:
-                session = dict(aircraft_id=aircraft, session_id=session_id, metadata=dict(payload),
-                               received_at=time.time(), relay=None, record_id=None,
-                               next_retry=0, interruptions=[], last_seen=time.time())
+                session = _RecordingSession(aircraft, session_id, payload)
                 self.sessions[aircraft] = session
-                # Freeze the intrinsics and processing settings for this recording and rebuild.
                 try:
                     calibration = self.store.session_intrinsics(aircraft, session_id)
                 except OSError as exc:
                     self.fail_delivery(dict(delivery, error=f'会话内参或保存目录需要人工处理：{exc}'))
                     return
-                session['intrinsics'] = str(calibration)
-                session['options'] = {key: self.config.get(key, default) for key, default in
-                                      [('backend', 'auto'), ('bitrate', '8M'), ('gop', 60),
-                                       ('chroma_location', 'left'), ('cpu_threads', 4), ('fps', None)]}
-                session['options']['intrinsics'] = str(calibration)
-            session['metadata'].update(payload)
-            session['last_seen'] = time.time()
+                session.configure(calibration, self.config)
+            session.receive(payload)
             if action == 'end':
                 self._finish(session, payload.get('error', ''))
                 self.sessions.pop(aircraft, None)
@@ -522,24 +600,17 @@ class GroundMedia:
         if self.stop.is_set() or not self._relay_released(aircraft):
             return
         base = f"rtsp://127.0.0.1:{self.config.get('rtsp_port', 8554)}/{aircraft}"
-        session['output'] = base + '/rectified'
-        metadata = {**session['metadata'], 'processing': session['options']}
-        record_id = self.store.create_record(aircraft, session['session_id'], metadata=metadata)
-        session['partial'] = str(self.root / 'staging' / f'{record_id}.mkv')
-        session['record_started'] = None
-        progress = self.root / f'{record_id}-record.progress'
-        session['record_progress'] = progress
+        record_id = session.reserve(self.store, self.root, base)
         try:
-            command = self.relay_command(base + '/raw', session['output'], progress,
+            command = self.relay_command(base + '/raw', session['output'], session['record_progress'],
                                          session['intrinsics'], session['options'])
-            session['relay'] = self._spawn(command + ['--recording', session['partial']],
-                                           aircraft + '-relay', relay_group=True)
+            relay = self._spawn(command + ['--recording', session['partial']],
+                                aircraft + '-relay', relay_group=True)
         except Exception as exc:
             # No process owns this reservation. A recording row would block original fallback.
             self.store.update(record_id, state='error', error=f'去畸变中继启动失败：{exc}')
             raise
-        session['record_id'] = record_id
-        self.store.hold_recording(session['relay'], record_id)
+        session.attach(self.store, record_id, relay)
 
     def _paths(self):
         """Read ready MediaMTX paths from the loopback control API."""
@@ -566,25 +637,9 @@ class GroundMedia:
         code = _relay_exit_code(relay) if self._processes.get(relay) else relay.poll()
         if code is not None:
             self._finish_fragment(session, '去畸变进程退出，实时录像中断')
-            # A failed GPU recording remains a separate fragment; retry with software.
-            if code:
-                session['options']['backend'] = 'cpu'
-            session['next_retry'] = time.time() + RELAY_RETRY_SECONDS
+            session.relay_exited(code)
             return
-        if not session['record_started'] and session['record_progress'].exists():
-            progress = session['record_progress'].read_text()
-            if re.search(r'frame=\s*[1-9]\d*', progress):
-                session['record_started'] = time.time()
-                delay = session['record_started'] - session['received_at']
-                if delay > 3:
-                    session['interruptions'].append(f'开始通知后约{delay:.1f}秒检测到录像进度，开头覆盖未保证')
-        try:
-            notice = json.loads(status_path(session['output']).read_text())
-            if (notice.get('pid') == session['relay'].pid and notice.get('warning')
-                    and notice['warning'] not in session['interruptions']):
-                session['interruptions'].append(notice['warning'])
-        except (OSError, ValueError):
-            pass
+        session.observe()
 
     def _stream_loop(self):
         """Reconnect interrupted publishers without blocking other aircraft on a single failure."""
@@ -603,11 +658,7 @@ class GroundMedia:
                         try:
                             self._poll_stream(aircraft, session, paths, observed_at)
                         except Exception as exc:
-                            if not session['relay']:
-                                session['next_retry'] = time.time() + RELAY_RETRY_SECONDS
-                            error = f'{aircraft} 录像中继异常：{exc}'
-                            if error not in session['interruptions']:
-                                session['interruptions'].append(error)
+                            error = session.monitor_failed(exc)
                             errors.append(error)
                             logging.warning('Media stream monitor: %s', error)
             except Exception as exc:
@@ -634,25 +685,20 @@ class GroundMedia:
 
     def _finish_fragment(self, session, error=''):
         """Detach one fragment under the session lock and reserve its aircraft's RTSP path."""
-        if error:
-            session['interruptions'].append(error)
-        relay = session.get('relay')
-        if not relay:
-            return
-        snapshot = {**session, 'metadata': dict(session['metadata']), 'options': dict(session['options']),
-                    'interruptions': list(session['interruptions']), 'finished_at': time.time()}
-        group = self._processes.get(relay, False)
-        try:
-            task = self._submit_fragment(self._relay_stops, self._stop_fragment, snapshot, group)
-        except (OSError, RuntimeError) as exc:
-            if not self.stop.is_set():
-                # Keep the live handle attached so the caller can retry the same end notice.
-                raise OSError(f'录像中继收尾未启动：{exc}') from exc
-            logging.warning('服务关闭时无法启动收尾线程，直接等待中继退出：%s', exc)
-            self._stop_fragment(snapshot, group)
-        else:
-            self._closing_relays[session['aircraft_id']] = relay, task
-        session.update(relay=None, record_id=None, record_started=None)
+        with session.finishing(error) as snapshot:
+            if snapshot is None:
+                return
+            relay = snapshot['relay']
+            group = self._processes.get(relay, False)
+            try:
+                task = self._submit_fragment(self._relay_stops, self._stop_fragment, snapshot, group)
+            except (OSError, RuntimeError) as exc:
+                if not self.stop.is_set():
+                    raise OSError(f'录像中继收尾未启动：{exc}') from exc
+                logging.warning('服务关闭时无法启动收尾线程，直接等待中继退出：%s', exc)
+                self._stop_fragment(snapshot, group)
+            else:
+                self._closing_relays[session['aircraft_id']] = relay, task
 
     def _stop_fragment(self, snapshot, relay_group):
         """Wait outside the catalog lock, then recheck any failure received during close."""
