@@ -119,6 +119,10 @@ class GroundMedia:
                     self._deliveries[self._delivery_key(delivery)] = delivery
                     if delivery['state'] == 'failed' and all(key):
                         self.store.stop_session(*key)
+            # Older catalogs kept a pending failure even after it was bound to a session.
+            for delivery in tuple(self._deliveries.values()):
+                if delivery['state'] == 'failed' and delivery['aircraft_id'] and delivery['session_id']:
+                    self._claim_pending_failure(delivery)
         for record in self.store.records():
             if record['kind'] == 'video' and record['state'] in ('recording', 'processing'):
                 self.store.update(record['id'], state='error', error='地面媒体服务曾中断；可从已上传原片重建')
@@ -207,14 +211,9 @@ class GroundMedia:
             if payload.get('landed_at') and not delivery.get('landed_at'):
                 # Camera stop/stream loss can precede landing; it must not start the deadline.
                 delivery['landed_at'] = float(payload['landed_at'])
-            failed = next((item for item in self._deliveries.values() if (
-                item['state'] == 'failed' and item.get('source_id') == delivery.get('source_id')
-                and str(item.get('mission_sequence')) == str(delivery.get('mission_sequence'))
-                and item.get('mission_sequence'))), None)
-            if failed:
-                delivery.update(state='failed', error=failed['error'])
-            if delivery['state'] == 'failed':
-                self.fail_delivery(delivery)
+            pending = self._claim_pending_failure(delivery)
+            if delivery['state'] == 'failed' or (pending and delivery['state'] != 'ready'):
+                self.fail_delivery(dict(delivery, error=(pending or delivery)['error']))
                 return
             if payload.get('mission_sequence') and payload.get('source_id'):
                 for record in self.store.records():
@@ -272,7 +271,48 @@ class GroundMedia:
         """Use a source/mission tombstone when the recorder never received a session notice."""
         if delivery.get('aircraft_id') and delivery.get('session_id'):
             return delivery['aircraft_id'] + '/' + delivery['session_id']
-        return f"mission:{delivery['source_id']}:{delivery['mission_sequence']}"
+        return (f"mission:{delivery['aircraft_id']}:{delivery['session_id']}:"
+                f"{delivery['source_id']}:{delivery['mission_sequence']}")
+
+    @staticmethod
+    def _has_mission(source, ticket):
+        """Ticket zero is shared by all automatic recordings before mission binding."""
+        return bool(source) and str(ticket).isdecimal() and int(ticket) > 0
+
+    def _claim_pending_failure(self, delivery):
+        """Bind a failure that preceded this recording exactly once, respecting any known ID."""
+        if not self._has_mission(delivery.get('source_id'), delivery.get('mission_sequence')):
+            return None
+        pending = None
+        for aircraft, session in ((delivery['aircraft_id'], ''), ('', delivery['session_id']), ('', '')):
+            key = self._delivery_key(dict(delivery, aircraft_id=aircraft, session_id=session))
+            match = self._deliveries.pop(key, None)
+            if match and not pending:
+                pending = match
+        return pending
+
+    def _failure_target(self, payload):
+        """Resolve one session or remember a failure until its first matching notice."""
+        aircraft = safe_component(payload['aircraft_id']) if payload.get('aircraft_id') else ''
+        session = safe_component(payload['session_id']) if payload.get('session_id') else ''
+        source = payload.get('source_id', '')
+        ticket = payload.get('mission_sequence', 0)
+        if not (aircraft and session):
+            if not self._has_mission(source, ticket):
+                raise ValueError('交付失败缺少飞机及会话，或来源及非零任务号')
+            matches = [item for item in self._deliveries.values()
+                       if item['aircraft_id'] and item['session_id']
+                       and (not aircraft or item['aircraft_id'] == aircraft)
+                       and (not session or item['session_id'] == session)
+                       and item.get('source_id') == source
+                       and str(item.get('mission_sequence')) == str(ticket)]
+            if len(matches) > 1:
+                raise ValueError('交付失败匹配到多个录像，请指定飞机和会话')
+            if matches:
+                return matches[0]
+        item = dict(aircraft_id=aircraft, session_id=session, source_id=source,
+                    mission_sequence=ticket, ended_at=time.time(), record_id='')
+        return self._deliveries.setdefault(self._delivery_key(item), item)
 
     def _session_failed(self, aircraft, session):
         """Check the persisted decision before starting or publishing any more work."""
@@ -282,45 +322,33 @@ class GroundMedia:
     def fail_delivery(self, payload):
         """Persist a terminal failure and cancel this session's active media jobs."""
         with self.lock:
-            matched = [item for item in self._deliveries.values() if (
-                (payload.get('session_id') and item['session_id'] == payload['session_id']
-                 and item['aircraft_id'] == payload.get('aircraft_id'))
-                or (payload.get('source_id') and item.get('source_id') == payload['source_id']
-                    and str(item.get('mission_sequence')) == str(payload.get('mission_sequence'))))]
-            if not matched:
-                if not payload.get('source_id') or not payload.get('mission_sequence'):
-                    raise ValueError('交付失败缺少source_id/mission_sequence或已知会话')
-                item = dict(aircraft_id=payload.get('aircraft_id', ''),
-                            session_id=payload.get('session_id', ''), source_id=payload['source_id'],
-                            mission_sequence=payload['mission_sequence'], ended_at=time.time(), record_id='')
-                self._deliveries[self._delivery_key(item)] = item
-                matched = [item]
-            for item in matched:
-                if item.get('state') == 'ready':
-                    continue
-                if item.get('state') != 'failed':
-                    item.update(state='failed', error=str(payload.get('error') or '视频交付已终止'))
-                    logging.error('Video delivery failed: aircraft=%s session=%s mission=%s: %s',
-                                  item['aircraft_id'], item['session_id'], item['mission_sequence'], item['error'])
-                if item['aircraft_id'] and item['session_id']:
-                    self.store.stop_session(item['aircraft_id'], item['session_id'])
-                    active = self.sessions.get(item['aircraft_id'])
-                    if active and active['session_id'] == item['session_id']:
-                        process = active.get('relay')
-                        if process and process.poll() is None:
-                            process.terminate()
-                        self.sessions.pop(item['aircraft_id'], None)
-                    self._ended.add((item['aircraft_id'], item['session_id']))
-                for record_id, process in list(self._jobs.items()):
-                    record = self.store.get(record_id)
-                    if (record and record['aircraft_id'] == item['aircraft_id']
-                            and record['session_id'] == item['session_id'] and process.poll() is None):
-                        try:
-                            os.killpg(process.pid, signal.SIGTERM)
-                        except ProcessLookupError:
-                            pass
+            item = self._failure_target(payload)
+            if item.get('state') == 'ready':
+                return dict(item)
+            if item.get('state') != 'failed':
+                item.update(state='failed', error=str(payload.get('error') or '视频交付已终止'))
+                logging.error('Video delivery failed: aircraft=%s session=%s mission=%s: %s',
+                              item['aircraft_id'], item['session_id'], item['mission_sequence'], item['error'])
+            if item['aircraft_id'] and item['session_id']:
+                self._claim_pending_failure(item)
+                self.store.stop_session(item['aircraft_id'], item['session_id'])
+                active = self.sessions.get(item['aircraft_id'])
+                if active and active['session_id'] == item['session_id']:
+                    process = active.get('relay')
+                    if process and process.poll() is None:
+                        process.terminate()
+                    self.sessions.pop(item['aircraft_id'], None)
+                self._ended.add((item['aircraft_id'], item['session_id']))
+            for record_id, process in list(self._jobs.items()):
+                record = self.store.get(record_id)
+                if (record and record['aircraft_id'] == item['aircraft_id']
+                        and record['session_id'] == item['session_id'] and process.poll() is None):
+                    try:
+                        os.killpg(process.pid, signal.SIGTERM)
+                    except ProcessLookupError:
+                        pass
             self._save_sessions()
-            return dict(matched[0])
+            return dict(item)
 
     def delivery_status(self, aircraft, session):
         """Tell the aircraft whether its held original is needed or permanently stopped."""
