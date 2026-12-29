@@ -246,6 +246,90 @@ def test_late_binding_survives_final_video_processing(tmp_path, variant):
         close(media)
 
 
+@pytest.mark.parametrize('assembled', ['ready', 'error', 'missing'])
+def test_wait_for_merge_then_choose_assembly_or_longest_playable_fragment(tmp_path, assembled):
+    """A previous assembly attempt blocks another merge even when its file disappeared."""
+    media = ground(tmp_path)
+    try:
+        media.session(notice())
+        ids = []
+        for index, duration in enumerate((5, 8, 8, 2)):
+            path = tmp_path / f'fragment-{index}.mkv'
+            path.write_bytes(b'playable')
+            metadata = dict(duration=duration, assembled=index == 3)
+            ids.append(media.store.register_processed(path, 'uav002', 'session-one', metadata))
+        merged = ids[-1]
+        media.store.update(merged, state='processing')
+        media._assemble_recordings = Mock()
+        media._finalize_uploaded_videos()
+        assert media.delivery_status('uav002', 'session-one')['state'] == 'waiting'
+        media.store.update(merged, state='error' if assembled == 'error' else 'incomplete')
+        if assembled == 'missing':
+            Path(media.store.get(merged)['path']).unlink()
+        media._finalize_uploaded_videos()
+        result = media.delivery_status('uav002', 'session-one')
+        assert result['record_id'] == (merged if assembled == 'ready' else ids[1])
+        media._assemble_recordings.assert_not_called()
+    finally:
+        close(media)
+
+
+@pytest.mark.parametrize('case', ['ready', 'processing', 'error', 'original', 'unavailable'])
+def test_fallback_is_saved_before_choosing_rebuild_or_manual_action(tmp_path, case):
+    """Preserve observable order, including the last ready rebuild and first upload failure."""
+    media = ground(tmp_path)
+    owner = 'uav002', 'session-one'
+    events = []
+    save = media._save_sessions
+    public_url = media.store.public_url
+
+    def persist():
+        save()
+        events.append(json.loads((media.root / 'sessions.json').read_text())['/'.join(owner)]['delivery']['state'])
+
+    def inspect(record):
+        events.append(record['id'])
+        return public_url(record)
+
+    try:
+        media.session(dict(notice(), upload_records=[
+            dict(kind='video', session_id=owner[1], state='failed', error='first error'),
+            dict(kind='video', session_id=owner[1], state='needs_attention', error='last error')]))
+        for index in range(2):
+            original = media.store.create_record(*owner, variant='original')
+            path = media.root / 'internal' / f'{index}.mp4'
+            if case != 'unavailable':
+                path.write_bytes(b'original')
+            media.store.update(original, state='original_ready', original_path=str(path))
+        ready = []
+        if case == 'ready':
+            for index in range(2):
+                path = tmp_path / f'rebuilt-{index}.mp4'
+                path.write_bytes(b'playable')
+                ready.append(media.store.register_processed(path, *owner, metadata=dict(variant='rebuilt')))
+        if case in ('ready', 'processing', 'error'):
+            rebuilt = media.store.create_record(*owner, variant='rebuilt')
+            media.store.update(rebuilt, state='error' if case == 'error' else 'processing', error='broken')
+        media._save_sessions = persist
+        media.store.public_url = inspect
+        media.rebuild = Mock()
+        media._finalize_uploaded_videos()
+        result = media.delivery_status(*owner)
+        if case == 'ready':
+            assert events == ['fallback', *ready, 'ready'] and result['record_id'] == ready[-1]
+        elif case in ('processing', 'original'):
+            assert events == ['fallback'] and result['state'] == 'fallback'
+        else:
+            assert events == ['fallback', 'failed']
+            assert result['error'] == ('broken' if case == 'error' else 'first error')
+        if case == 'original':
+            media.rebuild.assert_called_once_with(original)
+        else:
+            media.rebuild.assert_not_called()
+    finally:
+        close(media)
+
+
 @pytest.mark.integration
 def test_multiple_live_fragments_are_joined_without_original(tmp_path):
     """Keep every playable fragment in one public file without hiding the interruption."""

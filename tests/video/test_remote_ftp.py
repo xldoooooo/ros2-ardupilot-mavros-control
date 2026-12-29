@@ -6,6 +6,7 @@ from ftplib import error_perm
 from pathlib import Path
 import threading
 import time
+from unittest.mock import Mock, patch
 
 import pytest
 from pyftpdlib.authorizers import DummyAuthorizer
@@ -108,6 +109,83 @@ def ftp_server(tmp_path):
     finally:
         server.close_all()
         worker.join(timeout=3)
+
+
+@pytest.mark.integration
+def test_old_failure_and_relay_retry_spare_another_aircraft_upload(tmp_path, ftp_server):
+    """Two new recorders and a prior FTP transfer share a ticket but own separate files."""
+    remote, port, _ = ftp_server
+    settings = dict(root=str(tmp_path / 'ground'), intrinsics=str(calibration_file(tmp_path)),
+                    public_host='127.0.0.1', remote_ftp=dict(enabled=True, host='127.0.0.1',
+                    port=port, user='media-user', password='local-test-password', timeout=3))
+    media = GroundMedia(settings)
+    first = dict(aircraft_id='uav002', session_id='old', source_id='gui', mission_sequence=8, action='end')
+    other = dict(first, aircraft_id='uav003')
+    entered, release = threading.Event(), threading.Event()
+    upload = media._remote_ftp.upload
+
+    def blocked(public, path):
+        entered.set()
+        assert release.wait(5)
+        return upload(public, path)
+
+    with closing(media.store), closing(media), ThreadPoolExecutor(max_workers=1) as worker:
+        media.session(first)
+        media.session(other)
+        source = tmp_path / 'old.mkv'
+        source.write_bytes(b'confirmed recording')
+        published = media.store.register_processed(source, 'uav003', 'old')
+        media._finalize_uploaded_videos()
+        assert media.delivery_status('uav003', 'old')['state'] == 'uploading'
+        media._remote_ftp.upload = blocked
+        pending = worker.submit(media._publish_remote)
+        healthy, retry = Mock(), Mock()
+        for relay in (healthy, retry):
+            relay.poll.return_value = None
+            relay.wait.return_value = 0
+        try:
+            assert entered.wait(5)
+            for notice in (first, other):
+                media.session(dict(notice, session_id='new', action='start'))
+            media._spawn = Mock(side_effect=[OSError('relay unavailable'), healthy, retry])
+            media._paths = Mock(return_value={'uav002/raw': {}, 'uav003/raw': {}})
+            with patch.object(media.stop, 'wait', side_effect=[False, True]):
+                media._stream_loop()
+            failed, = [row for row in media.store.records()
+                       if (row['aircraft_id'], row['session_id']) == ('uav002', 'new')]
+            assert failed['state'] == 'error' and 'relay unavailable' in failed['error']
+            media._start_stream(media.sessions['uav002'])
+            media.session(dict(first, session_id='new', action='update', upload_records=[
+                dict(session_id='old', kind='video', state='unavailable', cache_state='missing')]))
+            media._finalize_uploaded_videos()
+            assert media.store.stopped_sessions == {('uav002', 'old')}
+            assert media.sessions['uav002']['relay'] is retry and media.sessions['uav003']['relay'] is healthy
+            media.store.max_bytes = 1
+            assert failed['id'] in media.store.cleanup()
+            assert media.store.get(published)['state'] == 'ready'
+            for session in media.sessions.values():
+                assert media.store.get(session['record_id'])['state'] == 'recording'
+                session['relay'].send_signal.assert_not_called()
+        finally:
+            release.set()
+            pending.result(timeout=5)
+        media._finalize_uploaded_videos()
+        assert media.delivery_status('uav003', 'old')['record_id'] == published
+        path = media._remote_path(media.store.get(published))
+        assert (remote / path.lstrip('/')).read_bytes() == b'confirmed recording'
+        media.fail_delivery(dict(first, session_id='new', error='cancelled'))
+        assert media.sessions['uav003']['relay'] is healthy
+        healthy.send_signal.assert_not_called()
+    for relay in (healthy, retry):
+        relay.wait.assert_called_once()
+
+    recovered = GroundMedia(settings)
+    with closing(recovered.store), closing(recovered):
+        recovered._finalize_uploaded_videos()
+        assert recovered.store.stopped_sessions == {('uav002', 'old'), ('uav002', 'new')}
+        assert recovered.delivery_status('uav003', 'old')['record_id'] == published
+        assert recovered.delivery_status('uav003', 'new')['state'] == 'fallback'
+        assert recovered._remote_path(recovered.store.get(published)) == path
 
 
 @pytest.mark.integration

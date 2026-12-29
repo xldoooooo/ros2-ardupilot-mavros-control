@@ -80,6 +80,47 @@ def test_relay_failure_is_local_and_recovers_without_restarting_other_camera(med
         'uav002', 'uav003']
 
 
+@pytest.mark.parametrize('delay', [3, 4])
+def test_progress_and_interruptions_belong_to_the_detached_recording(media, tmp_path, delay):
+    """Only this relay's first positive frame and warnings enter its finalized snapshot."""
+    media.session(dict(aircraft_id='uav002', session_id='flight', action='start'))
+    relay = media._spawn.return_value
+    relay.pid = 123
+    relay.poll.return_value = None
+    relay.wait.return_value = 0
+    poll_once(media)
+    current = media.sessions['uav002']
+    current['received_at'] -= delay
+    progress = current['record_progress']
+    status = tmp_path / 'status.json'
+    with patch('video_service.ground_media.status_path', return_value=status):
+        progress.write_text('frame=0')
+        status.write_text('{"pid":122,"warning":"previous relay"}')
+        poll_once(media)
+        assert current['record_started'] is None and not current['interruptions']
+        progress.write_text('frame=   15')
+        status.write_text('{"pid":123,"warning":"interrupted"}')
+        poll_once(media)
+        poll_once(media)
+    expected = ['开始通知后约4.0秒检测到录像进度，开头覆盖未保证'] if delay > 3 else []
+    expected.append('interrupted')
+    assert current['interruptions'] == expected
+    with media.lock:
+        media.session(dict(aircraft_id='uav002', session_id='flight', action='end'))
+        task = media._closing_relays['uav002'][1]
+        current['interruptions'].append('later warning')
+        current['options']['backend'] = 'cpu'
+        current['metadata']['mission_sequence'] = 99
+    task.result(timeout=5)
+    snapshot = media.workers.submit.call_args.args[1]
+    assert snapshot['record_started'] - snapshot['received_at'] == delay
+    assert snapshot['interruptions'] == expected and snapshot['options']['backend'] == 'auto'
+    assert 'mission_sequence' not in snapshot['metadata']
+    assert current['relay'] is current['record_id'] is current['record_started'] is None
+    assert media.store.get(snapshot['record_id'])['state'] == 'processing'
+    assert relay not in media.store._recording_writers
+
+
 @pytest.mark.parametrize('relay', ['absent', 'retrying', 'running'])
 def test_dual_loss_closes_session_once_without_assuming_landing(media, relay):
     """Loss of both inputs ends recording even before launch or during relay backoff."""
