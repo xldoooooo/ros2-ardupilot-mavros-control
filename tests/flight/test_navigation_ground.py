@@ -24,7 +24,16 @@ def test_map_preview_applies_translation_rotation_and_heading() -> None:
         task_waypoint_to_local((2, 0, -1, 0), replace(snapshot, navigation_ready=False))
 
 
-def test_navigation_switch_preserves_waypoints_and_follows_real_status() -> None:
+@pytest.fixture
+def restart_clock(monkeypatch):
+    """Advance only navigation restart time, without affecting Qt or other workflows."""
+    clock = SimpleNamespace(now=20.0)
+    monkeypatch.setattr("ground_station_core.qt_ui.navigation_restart.time",
+                        SimpleNamespace(monotonic=lambda: clock.now))
+    return clock
+
+
+def test_navigation_switch_preserves_waypoints_and_follows_real_status(restart_clock) -> None:
     """Two successive mode changes wait for actual frame and lease recovery."""
     window, ros = _window(replace(_operational_snapshot(armed=False), on_ground=True))
     ros.request_navigation_mode = lambda mode: ros._record("navigation_mode", mode)
@@ -41,7 +50,7 @@ def test_navigation_switch_preserves_waypoints_and_follows_real_status() -> None
             assert ros.calls[-1] == ("navigation_mode", expected_frame)
             assert not window.navigation_switch.isEnabled()
             ros.current_snapshot = replace(ros.current_snapshot, navigation_frame=expected_frame)
-            window._navigation_switch_started -= 2
+            restart_clock.now += 2
             window._refresh()
             window._refresh()
             assert window._navigation_switch_target is None
@@ -97,7 +106,7 @@ def test_navigation_restart_acceptance_has_a_service_result() -> None:
     pytest.param(dict(onboard_available=False, connected=False), id="offline"),
     pytest.param(dict(lease_active=False, control_authority=False), id="lease-lost"),
 ])
-def test_restart_onboard_waits_for_reconnection(tmp_path, frame, interruption):
+def test_restart_onboard_waits_for_reconnection(tmp_path, frame, interruption, restart_clock):
     """Restart in place, never hot-reboot the FCU or accept old status as recovery."""
     idle = replace(_operational_snapshot(armed=False), on_ground=True, navigation_frame=frame)
     window, ros = _window(idle, factory=_window_factory(tmp_path))
@@ -131,7 +140,7 @@ def test_restart_onboard_waits_for_reconnection(tmp_path, frame, interruption):
         button.click()
         assert ros.calls == [("navigation_mode", frame)]
         ros.results.append(CommandResult(1, 1, "navigation_mode", True, "重启中"))
-        window._navigation_switch_started -= 3
+        restart_clock.now += 3
         window._refresh()
         window._refresh()
         assert window._navigation_switch_target == frame
@@ -150,10 +159,43 @@ def test_restart_onboard_waits_for_reconnection(tmp_path, frame, interruption):
         assert window._navigation_switch_target is None
         assert button.isEnabled()
         button.click()
-        window._navigation_switch_started -= 3
+        restart_clock.now += 3
         ros.current_snapshot = replace(idle, status_message="定位切换失败：Tag active")
         window._refresh()
         assert window._navigation_switch_target is None
         assert "Tag active" in window.activity_banner.message_label.text()
+    finally:
+        _close_window(window)
+
+
+@pytest.mark.parametrize("elapsed, failed, recovered, expected", [
+    (1.0, True, True, None),
+    (1.001, True, True, "定位切换失败：old"),
+    (1.001, False, True, "已恢复 map 机载连接与控制权；航点数值保持不变"),
+    (120.0, False, False, None),
+    (120.001, False, False, "未能确认机载重连，请检查机载服务和控制权"),
+    (120.001, False, True, "已恢复 map 机载连接与控制权；航点数值保持不变"),
+])
+def test_navigation_restart_boundaries(restart_clock, elapsed, failed, recovered, expected):
+    """Match the old strict comparisons and failure, recovery, timeout ordering."""
+    idle = replace(_operational_snapshot(armed=False), on_ground=True)
+    window, ros = _window(idle)
+    ros.request_navigation_mode = lambda mode: ros._record("navigation_mode", mode)
+    window._confirm_action = lambda *args, **kwargs: True
+    try:
+        window._environment_active = True
+        window._connection_mode = "hardware"
+        window._refresh()
+        window.navigation_switch.click()
+        assert ros.calls == [("navigation_mode", "map")]
+        restart_clock.now += elapsed
+        snapshot = replace(idle, navigation_frame="map" if recovered else "odom",
+                           status_message="定位切换失败：old" if failed else "")
+        window._refresh_navigation_restart(snapshot)
+        pending = expected is None
+        assert ("navigation_mode" in window._pending_commands) is pending
+        assert window._navigation_switch_target == ("map" if pending else None)
+        if not pending:
+            assert window.activity_banner.message_label.text() == expected
     finally:
         _close_window(window)
