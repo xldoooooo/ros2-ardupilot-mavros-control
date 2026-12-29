@@ -1,6 +1,8 @@
 """Exercise media business state without a service, database, files or worker threads."""
 
+from concurrent.futures import Future
 from dataclasses import FrozenInstanceError
+from unittest.mock import Mock, call
 
 import pytest
 
@@ -186,6 +188,41 @@ def test_stream_stop_and_decode_snapshots_survive_reaping_during_iteration():
     assert not streams.closing_aircraft() and queue.running() == running
     queue.finished('clip')
     assert not queue.running() and running == (('clip', decoder),)
+
+
+def test_reaping_requires_a_completed_task_and_a_confirmed_exit():
+    """A pending stop reserves one path. Late exit releases its file exactly once."""
+    streams = StreamProcesses()
+    writer, task = Mock(), Future()
+    writer.poll.side_effect = [OSError('unavailable'), None, -9]
+    streams.register(writer, relay_group=False)
+    streams.track_stop('a', writer, task)
+    released = []
+    assert not streams.reap_if_stopped('a', released.append)
+    assert streams.reap_if_stopped('b', released.append)
+    writer.poll.assert_not_called()
+    task.set_result(None)
+    assert not streams.reap_if_stopped('a', released.append)
+    assert not streams.reap_if_stopped('a', released.append)
+    assert writer in streams and not released
+    assert streams.reap_if_stopped('a', released.append)
+    assert streams.reap_if_stopped('a', released.append)
+    assert not streams and not streams.closing_aircraft() and released == [writer]
+
+
+def test_shutdown_retries_only_unconfirmed_processes_with_their_original_signal_scope():
+    """An unavailable plain server must not block release of a confirmed isolated relay."""
+    streams = StreamProcesses()
+    server, writer = object(), object()
+    streams.register(server, relay_group=False)
+    streams.register(writer, relay_group=True)
+    stop = Mock(side_effect=[OSError('server busy'), '', ''])
+    released = []
+    streams.stop_remaining(stop, released.append, relay_timeout=25)
+    assert server in streams and writer not in streams and released == [writer]
+    streams.stop_remaining(stop, released.append, relay_timeout=25)
+    assert not streams and released == [writer]
+    assert stop.call_args_list == [call(server), call(writer, 25, relay_group=True), call(server)]
 
 
 def test_upload_history_is_authoritative_only_after_a_complete_valid_batch():
