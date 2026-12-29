@@ -188,9 +188,11 @@ for mode in ("memory", "wal"):
                 with connect:
                     q = stack.enter_context(closing(factory(root, "test", "unused", "/unused")))
                 assert q.db.execute("PRAGMA journal_mode").fetchone() == (mode,)
+                # 新队列只允许 _save 更新已有记录。两版使用各自的登记入口。
+                insert = q._insert if hasattr(q, "_insert") else q._save
                 for i in range(n):
-                    q._save(dict(id=f"{i:032x}", session_id=f"s{i:06}", kind="video", state="uploading",
-                                 created_at=float(i), attempts=1, retry_at=0, error=""))
+                    insert(dict(id=f"{i:032x}", session_id=f"s{i:06}", kind="video", state="uploading",
+                                created_at=float(i), attempts=1, retry_at=0, error=""))
                 q._active_record_id = f"{n-1:032x}"
                 for _ in range(3):
                     q._check_active()
