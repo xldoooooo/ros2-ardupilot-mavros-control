@@ -38,9 +38,9 @@ void OnboardControlNode::initialize_calibration()
       const auto arrival_ns = get_clock()->now().nanoseconds();
       std::lock_guard<std::recursive_mutex> lock(mutex_);
       const auto acquired = SteadyClock::now();
-      calibration_evidence_.observe(std::move(message), arrival_ns);
-      record_receive(raw_diagnostic_, info, calibration_evidence_.samples().raw->header.stamp,
-        entered, acquired);
+      // Diagnostics include rejected packets; only the accepted source refreshes the hold.
+      record_receive(raw_diagnostic_, info, message->header.stamp, entered, acquired);
+      calibration_evidence_.observe(std::move(message), arrival_ns, entered);
       if (raw_fault_event_ns_ != 0 && !post_fault_raw_) {post_fault_raw_ = raw_diagnostic_;}
     }, telemetry_subscription_options_);
   calibration_owner_client_ = create_client<CalibrationOwner>("/correction_service/set_calibration_owner");

@@ -18,6 +18,31 @@ namespace
 using Clock = std::chrono::steady_clock;
 // A yaw mismatch above five degrees cannot certify that FCU fusion has settled.
 constexpr double kFusionYawTolerance = 5.0 * 3.14159265358979323846 / 180.0;
+// A restarted device clock can rejoin after the bridge's default accepted-sample gap.
+constexpr auto kOdinSessionGap = std::chrono::seconds(2);
+
+/** Use the original device clock for ordering, even when it is not a ROS epoch. */
+std::int64_t raw_stamp(const nav_msgs::msg::Odometry & sample)
+{
+  return static_cast<std::int64_t>(sample.header.stamp.sec) * 1'000'000'000LL +
+    sample.header.stamp.nanosec;
+}
+
+/** A mapped line must still see a discontinuous origin on a rejected duplicate. */
+bool conflicting_repeat(const geometry_msgs::msg::Pose & current, const geometry_msgs::msg::Pose & previous)
+{
+  const auto & p = current.position;
+  const auto & q = current.orientation;
+  const auto & last = previous.position;
+  const auto & rotation = previous.orientation;
+  RawObservation observation;
+  observation.raw = {p.x, p.y, p.z};
+  observation.attitude = {q.w, q.x, q.y, q.z};
+  return !observation.raw.allFinite() || !observation.attitude.coeffs().allFinite() ||
+    std::abs(observation.attitude.norm() - 1.) >= 1.e-3 ||
+    observation.jumped_from({last.x, last.y, last.z},
+    {rotation.w, rotation.x, rotation.y, rotation.z}, 0.);
+}
 }  // namespace
 
 // Keep receipt time after the copy, distinct from acquisition and ROS callback entry time.
@@ -48,11 +73,28 @@ void CalibrationEvidence::observe(const geometry_msgs::msg::TwistStamped & messa
   samples_.velocity_stamp = rclcpp::Time(message.header.stamp).nanoseconds();
 }
 
-void CalibrationEvidence::observe(nav_msgs::msg::Odometry::ConstSharedPtr message, std::int64_t arrival_ns)
+/** Order positive source stamps like extnav. Replays must not move or refresh a hover anchor. */
+void CalibrationEvidence::observe(nav_msgs::msg::Odometry::ConstSharedPtr message,
+  std::int64_t arrival_ns, Time received)
 {
+  raw_reversed_ = repeated_jump_ = false;
+  if (samples_.raw && message->header.frame_id == "odom" && message->child_frame_id == "fcu") {
+    const auto stamp = raw_stamp(*message);
+    const auto previous = raw_stamp(*samples_.raw);
+    if (stamp > 0 && previous > 0) {
+      if (stamp == previous) {
+        repeated_jump_ = conflicting_repeat(message->pose.pose, samples_.raw->pose.pose);
+        return;
+      }
+      if (stamp < previous && received - samples_.raw_time <= kOdinSessionGap) {
+        raw_reversed_ = true;
+        return;
+      }
+    }
+  }
   samples_.raw = std::move(message);
   samples_.raw_arrival_ns = arrival_ns;
-  samples_.raw_time = Clock::now();
+  samples_.raw_time = received;
 }
 
 bool CalibrationEvidence::available(Time now) const
@@ -183,7 +225,8 @@ RawObservation CalibrationEvidence::raw_observation(Time now, std::int64_t stamp
     const auto & odom = *samples_.raw;
     const auto & p = odom.pose.pose.position;
     const auto & q = odom.pose.pose.orientation;
-    input.raw_ns = static_cast<std::int64_t>(odom.header.stamp.sec) * 1000000000LL + odom.header.stamp.nanosec;
+    input.raw_ns = raw_stamp(odom);
+    input.repeated_jump = repeated_jump_;
     input.raw_arrival_ns = samples_.raw_arrival_ns;
     input.raw = {p.x, p.y, p.z};
     input.attitude = {q.w, q.x, q.y, q.z};
@@ -191,7 +234,7 @@ RawObservation CalibrationEvidence::raw_observation(Time now, std::int64_t stamp
     // such samples by callback arrival, exactly as the independent correction synchronizer does.
     constexpr double epoch_tolerance_s = 5.;
     const double delta = std::abs((input.now_ns - input.raw_ns) * 1.e-9);
-    input.raw_valid = odom.header.frame_id == "odom" && odom.child_frame_id == "fcu" &&
+    input.raw_valid = !raw_reversed_ && odom.header.frame_id == "odom" && odom.child_frame_id == "fcu" &&
       std::chrono::duration<double>(now - samples_.raw_time).count() <= timeout &&
       input.raw_ns > 0 && input.raw_arrival_ns > 0 &&
       (delta <= timeout || delta > epoch_tolerance_s);

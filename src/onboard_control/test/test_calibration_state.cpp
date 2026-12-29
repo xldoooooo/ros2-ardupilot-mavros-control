@@ -300,27 +300,37 @@ TEST(CalibrationEvidence, FusionKeepsDistinctAcquisitionAndReceiptBoundaries)
 TEST(CalibrationEvidence, OnlyAdvancingRawSamplesRefreshTheHold)
 {
   CalibrationEvidence evidence;
-  const auto offer = [&evidence](std::int64_t stamp, double x, std::int64_t arrival) {
+  const auto offer = [&evidence](std::int64_t stamp, double x, std::int64_t arrival,
+    CalibrationRun::Time received) {
       auto raw = std::make_shared<nav_msgs::msg::Odometry>();
       raw->header.frame_id = "odom";
       raw->child_frame_id = "fcu";
       raw->header.stamp = rclcpp::Time(stamp);
       raw->pose.pose.orientation.w = 1.;
       raw->pose.pose.position.x = x;
-      evidence.observe(raw, arrival);
+      evidence.observe(raw, arrival, received);
     };
   const auto & samples = evidence.samples();
-  offer(10'000'000'000, 0., 15'000'000'000);
+  offer(10'000'000'000, 0., 15'000'000'000, t0);
   const auto initial = samples.raw_time;
   for (const auto stamp : {10'000'000'000LL, 9'900'000'000LL, 9'500'000'000LL}) {
-    offer(stamp, .13, 15'002'500'000);
+    offer(stamp, .13, 15'002'500'000, t0 + 2500us);
     EXPECT_EQ(samples.raw_time, initial);
     EXPECT_EQ(samples.raw_arrival_ns, 15'000'000'000);
     EXPECT_EQ(samples.raw->pose.pose.position.x, 0.);
+    const auto input = evidence.raw_observation(t0 + 2500us, 15'002'500'000, .5);
+    EXPECT_EQ(input.repeated_jump, stamp == 10'000'000'000LL);
+    EXPECT_EQ(input.raw_valid, stamp == 10'000'000'000LL);
   }
-  offer(10'002'500'000, .01, 15'010'000'000);
+  offer(10'002'500'000, .01, 15'010'000'000, t0 + 10ms);
   EXPECT_EQ(samples.raw->pose.pose.position.x, .01);
   EXPECT_EQ(samples.raw_arrival_ns, 15'010'000'000);
+  // A late rollback at the exact deadline and a duplicate after it cannot restart a clock.
+  offer(1'000'000'000, .02, 17'010'000'000, t0 + 2010ms);
+  offer(10'002'500'000, .03, 17'011'000'000, t0 + 2011ms);
+  EXPECT_EQ(samples.raw->pose.pose.position.x, .01);
+  offer(1'000'000'000, .04, 17'012'000'000, t0 + 2012ms);
+  EXPECT_EQ(samples.raw->pose.pose.position.x, .04);
 }
 
 TEST(CalibrationEvidence, RawClockAndBasisPreserveIndependentLimits)

@@ -49,7 +49,8 @@ public:
   void observe(const Extnav & message);
   void observe(const geometry_msgs::msg::PoseStamped & message);
   void observe(const geometry_msgs::msg::TwistStamped & message);
-  void observe(nav_msgs::msg::Odometry::ConstSharedPtr message, std::int64_t arrival_ns);
+  void observe(nav_msgs::msg::Odometry::ConstSharedPtr message, std::int64_t arrival_ns,
+    Time received = std::chrono::steady_clock::now());
 
   bool available(Time now) const;
   bool can_claim(Time now, bool searching, unsigned protocol) const;
@@ -64,5 +65,7 @@ public:
 
 private:
   Samples samples_;
+  // Keep continuity faults visible to consumers without replacing the last usable raw sample.
+  bool raw_reversed_{}, repeated_jump_{};
 };
 }  // namespace onboard_control

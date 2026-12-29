@@ -252,6 +252,8 @@ def test_raw_during_application(calibration_node, monkeypatch, rewind):
     frozen = latest
     h.spin(.2)
     error = h.status[-1].target_position.x
+    first = h.status[-1]
+    assert first.calibration_active and first.waypoint_index == 1
     early = list(h.land_calls)
     if rewind:
         frozen = None
@@ -262,4 +264,14 @@ def test_raw_during_application(calibration_node, monkeypatch, rewind):
     print(f"raw_rewind={rewind}ms target_during_replay={error:.6f} early={early} land={h.land_calls}")
     assert not early and abs(error) < 1e-6
     assert h.land_calls == ([] if rewind else ["LAND"])
-    assert h.status[-1].waypoint_index == (2 if rewind else 1)
+    if rewind:
+        assert h.status[-1].waypoint_index == 2
+    else:
+        # Failure retires the waypoint task. Its idle status no longer displays point one.
+        results = [r for r in h.results if r.command == "waypoints"
+                   and r.sequence == first.active_command_sequence]
+        final, = [r for r in results if r.final]
+        assert final.status == final.STATUS_FAILED and "原始Odin" in final.message
+        assert not any(r.waypoint_index == 2 for r in results)
+        assert not any(s.waypoint_index == 2 for s in h.status)
+        assert not h.status[-1].calibration_active and h.status[-1].waypoint_index == 0

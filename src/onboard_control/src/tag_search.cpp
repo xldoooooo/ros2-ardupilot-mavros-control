@@ -36,8 +36,7 @@ bool Evidence::append(const RawObservation & in)
     const auto & prev = raw.back();
     const double dt = (in.raw_ns - prev.stamp) * 1.e-9;
     if (dt == 0.) {return in.now_ns - prev.arrival <= 500'000'000;}
-    if (dt < 0. || dt > .5 || (in.raw - prev.position).norm() > .12 + 3. * dt ||
-      in.attitude.angularDistance(prev.attitude) > .30 + 4. * dt) {return false;}
+    if (dt < 0. || dt > .5 || in.jumped_from(prev.position, prev.attitude, dt)) {return false;}
   }
   raw.push_back({in.raw_ns, in.raw_arrival_ns, in.raw, in.attitude});
   while (raw.size() > 128 || in.now_ns - raw.front().arrival > kMaxAge + kArrivalSkew) {
