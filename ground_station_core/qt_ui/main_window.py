@@ -81,7 +81,7 @@ from ..upstream.inspection import Failure
 from ..upstream.route_adapter import AdaptedRoute, adapt_route
 from ..upstream.sequence import (
     Abort, Action, Complete, ExecutionPlan, FlightSequence, Landed, LinkLanding, Notice, SequenceEnded,
-    StationTask, Submission, TaskSignal, WaypointsStopped,
+    RouteInvalidated, RouteStaged, StationTask, Submission, TaskSignal, WaypointsStopped,
 )
 from ..waypoint_confirmation import ManualConfirmation, WaypointSession
 from ..waypoint_io import (
@@ -286,11 +286,11 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
 
     @property
     def _upstream_route(self) -> AdaptedRoute | None:
-        return self._task.inspection.state.route
+        return self._task.inspection.route
 
     @property
     def _upstream_route_error(self) -> str:
-        return self._task.inspection.state.route_error
+        return self._task.inspection.route_error
 
     @property
     def _pending_commands(self) -> frozenset[str]:
@@ -1431,14 +1431,11 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
                     command.raw_payload.get("routId", command.raw_payload.get("routeId", "")),
                 )
             except ValueError as exc:
-                self._task.inspection.invalidate(str(exc))
-                self.workspace.invalidate(str(exc))
+                self._apply_task_notices(self._task.adaptation_failed(str(exc)))
                 self._reject_upstream_command(command, str(exc))
                 return
             self.waypoints.replace_waypoints(command.waypoints, "上位机命令 02")
-            self._task.inspection.stage(command, route)
-            self.workspace.receive(command, route)
-            self._set_standby_blocked(True)
+            self._apply_task_notices(self._task.route_staged(command, route))
             self._handle_ignored_upstream_point_fields(command)
             self._events.info(
                 "upstream",
@@ -1520,14 +1517,8 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
             self._reject_upstream_command(command, reason)
             return
 
-        staged = self._task.inspection.state.command
-        indexes, photos = self._task.inspection.mapping(len(values))
-        plan = ExecutionPlan(
-            coordinate_frame=snapshot.navigation_frame, client_no=command.client_no, flight_type=command.flight_type,
-            staged_command_id=staged.command_id if staged and staged.command_no == "02" else None,
-            command_id=command.command_id,
-            waypoints=values,
-            point_indexes=indexes, photo_nos=photos,
+        plan = ExecutionPlan.for_inspection(
+            self._task.inspection, command, waypoints=values, coordinate_frame=snapshot.navigation_frame,
             strategy=self.waypoints.selected_strategy(),
             reference_generator=self.waypoints.selected_reference_generator(),
             tracking_controller=self.waypoints.selected_tracking_controller(),
@@ -1557,7 +1548,7 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
             finally:
                 self._upstream_setting_route = False
             self.workspace.use_source(2)
-            self._task.inspection.use_route(route)
+            self._task.editor_synced(route)
             self._events.info("upstream", f"命令 03 使用 {route.name}，共 {len(values)} 点")
         self.waypoints.tag_search.setChecked(False)
         sequence = self._task.begin_inspection(command, plan)
@@ -1719,7 +1710,7 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
             )
             # 替换列表会清除之前的进度，重新关联这次实际提交的返航请求。
             self.waypoints.queue_progress(ticket, len(plan.waypoints))
-            self._task.inspection.local_order(1)
+            self._task.editor_synced(1)
         self._events.info(
             "upstream",
             f"{sequence.kind} 组合已排队 {len(plan.waypoints)} 个航点",
@@ -1796,8 +1787,10 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
         for notice in notices:
             if isinstance(notice, Failure):
                 self._report_inspection_failure(notice)
-            elif notice is TaskSignal.INVALIDATE_ROUTE:
-                self.workspace.invalidate("点号及照片映射已失效")
+            elif isinstance(notice, RouteInvalidated):
+                self.workspace.invalidate(notice.reason)
+            elif isinstance(notice, RouteStaged):
+                self.workspace.receive(notice.command, notice.route)
             elif isinstance(notice, WaypointsStopped):
                 self.waypoints.set_result(notice.summary, running=False)
             elif isinstance(notice, LinkLanding):
@@ -2413,7 +2406,7 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
         if not self._upstream_setting_route:
             self._apply_task_notices(self._task.editor_changed(message))
         # 02 和适配副本的原始点号在替换成功后重新绑定。
-        self._task.inspection.local_order(len(self.waypoints.waypoints))
+        self._task.editor_synced(len(self.waypoints.waypoints))
         self._events.debug("waypoint-editor", message)
 
     def _choose_waypoint_file(self) -> None:

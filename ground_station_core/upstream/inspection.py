@@ -49,6 +49,13 @@ class InspectionState:
     point_indexes: tuple[int, ...] = ()
     photo_nos: tuple[str, ...] = ()
 
+    def mapping(self, count: int) -> tuple[tuple[int, ...], tuple[str, ...]]:
+        """适配副本使用自己的点号和照片，否则按编辑表长度分别检查。"""
+        if self.route is not None:
+            return self.route.point_indexes, self.route.photo_nos
+        indexes = self.point_indexes if len(self.point_indexes) == count else tuple(range(1, count + 1))
+        return indexes, self.photo_nos if len(self.photo_nos) == count else ()
+
 
 class Inspection:
     """单轮的业务身份和编辑映射。可靠落地后，后续反馈交给媒体投影器。"""
@@ -73,14 +80,6 @@ class Inspection:
 
     def local_order(self, count: int) -> None:
         self._state = replace(self._state, point_indexes=tuple(range(1, count + 1)), photo_nos=())
-
-    def mapping(self, count: int) -> tuple[tuple[int, ...], tuple[str, ...]]:
-        """适配副本使用自己的点号和照片，否则按编辑表长度分别检查。"""
-        state = self._state
-        if state.route is not None:
-            return state.route.point_indexes, state.route.photo_nos
-        indexes = state.point_indexes if len(state.point_indexes) == count else tuple(range(1, count + 1))
-        return indexes, state.photo_nos if len(state.photo_nos) == count else ()
 
     def execute(self, command: UpstreamCommand) -> None:
         self._state = replace(self._state, command=command)
