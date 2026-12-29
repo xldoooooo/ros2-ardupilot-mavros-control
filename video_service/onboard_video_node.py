@@ -77,7 +77,7 @@ class OnboardVideoNode(Node):
                 self._configuration_error = f"媒体传输初始化失败：{exc}"
         self._shutdown = threading.Event()
         self._control_queue: queue.Queue[VideoControl] = queue.Queue(maxsize=64)
-        self._capture_queue: queue.Queue[VideoCapture] = queue.Queue(maxsize=256)
+        self._capture_queue: queue.Queue[tuple[VideoCapture, str | None]] = queue.Queue(maxsize=256)
         self._last_state_sequence: dict[str, int] = {}
         # 每个面板进程以首条命令建立发送端本地时间基准，绝不比较两机绝对墙钟。
         self._state_clock_anchors: dict[str, tuple[int, int]] = {}
@@ -237,7 +237,8 @@ class OnboardVideoNode(Node):
         self._seen_capture_order.append(key)
         self._seen_capture_keys.add(key)
         try:
-            self._capture_queue.put_nowait(message)
+            owner = self._media.capture_owner() if self._media else None
+            self._capture_queue.put_nowait((message, owner))
         except queue.Full:
             self._publish_capture_result(message, False, "", "抓拍队列已满")
 
@@ -277,7 +278,7 @@ class OnboardVideoNode(Node):
         """逐条完成抓拍并逐条回报，禁止使用会合并事件的 SIGUSR1 路径。"""
         while not self._shutdown.is_set():
             try:
-                command = self._capture_queue.get(timeout=0.2)
+                command, owner = self._capture_queue.get(timeout=0.2)
             except queue.Empty:
                 continue
             kind = {
@@ -290,10 +291,10 @@ class OnboardVideoNode(Node):
                 continue
             try:
                 # 取图期间控制线程可以停机或重开，归档只能使用取图前的会话。
-                session = self._media.capture_session() if self._media else None
-                result = self._controller.request_snapshot(
-                    kind=kind, photo_no=str(command.photo_no)
-                )
+                options = dict(kind=kind, photo_no=str(command.photo_no))
+                if self._media:
+                    session, options['recording_id'] = self._media.capture_session(owner)
+                result = self._controller.request_snapshot(**options)
                 if self._media:
                     self._media.capture(result['path'], {
                         'source_id': str(command.source_id), 'sequence': int(command.sequence),
