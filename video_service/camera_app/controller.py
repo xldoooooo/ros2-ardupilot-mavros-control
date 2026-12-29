@@ -7,15 +7,15 @@ import json
 import os
 from pathlib import Path
 import shutil
-import signal
 import socket
 import subprocess
 import threading
 import time
-from typing import Any, TextIO
+from typing import Any
 from urllib.parse import quote
 
 from . import capture_commands
+from .capture_processes import CaptureProcesses, log_tail
 from .capture_state import CaptureRun
 from .config import (
     DEFAULT_MEDIAMTX_BINARY,
@@ -42,7 +42,6 @@ class CameraController:
     """协调摄像头配置、设备和子进程，在状态锁内更新本轮采集。"""
 
     _START_TIMEOUT_SECONDS = 8.0
-    _STOP_TIMEOUT_SECONDS = 10.0
     # 仅限抓拍和录像检查的单帧解码，避免坏源堵住后续请求。
     _FRAME_TIMEOUT_SECONDS = 6.0
     # Wasintek 会在开始流传输时重置内部曝光；确认 RTSP 就绪后再等待一秒写控制。
@@ -91,11 +90,7 @@ class CameraController:
                 self._config = CameraConfig.defaults()
                 self._last_error = str(exc)
 
-        self._mediamtx: subprocess.Popen[str] | None = None
-        self._ffmpeg: subprocess.Popen[str] | None = None
-        self._mediamtx_log_stream: TextIO | None = None
-        self._ffmpeg_log_stream: TextIO | None = None
-        self._ffmpeg_monitor: threading.Thread | None = None
+        self._processes = CaptureProcesses(self.paths, self._state_lock)
         self._last_snapshot: Path | None = None
         self._normalize_mjpeg_for_rtsp = False
         self._snapshot_counters = {"manual": 0, "gcs": 0}
@@ -220,23 +215,28 @@ class CameraController:
                 message = str(exc) or exc.__class__.__name__
                 with self._state_lock:
                     self._capture.abort_start(message)
-                self._stop_processes()
+                self._processes.stop(self._finalize_recording)
                 with self._state_lock:
                     self._capture.start_failed()
                     self._normalize_mjpeg_for_rtsp = False
-                raise CameraServiceError(self._capture.error) from exc
+                    raise CameraServiceError(self._status_error()) from exc
             return self.status()
 
     def stop(self) -> dict[str, Any]:
         """幂等停止视频链路，先让 FFmpeg封装录像，再停止RTSP服务。"""
         with self._operation_lock:
             with self._state_lock:
-                if self._capture.state == "stopped" and not self._has_live_processes():
+                if self._capture.state == "stopped" and not (
+                    self._processes.ffmpeg_pid() or self._processes.mediamtx_pid()
+                ):
                     return self.status()
                 self._capture.request_stop()
 
-            self._stop_processes()
+            confirmed = self._processes.stop(self._finalize_recording)
             with self._state_lock:
+                if not confirmed:
+                    self._capture.stop_failed()
+                    return self.status()
                 self._capture.stopped()
                 self._last_error = ""
                 self._normalize_mjpeg_for_rtsp = False
@@ -250,7 +250,7 @@ class CameraController:
             with self._state_lock:
                 if recording_id is not None and recording_id != self._capture.recording_id:
                     raise CameraServiceError("录像已切换，无法执行原抓拍")
-                if self._capture.state != "running" or not self._ffmpeg_running():
+                if self._capture.state != "running" or not self._processes.ffmpeg_pid():
                     raise CameraServiceError("摄像头未运行，无法保存图片")
                 config = self._config
 
@@ -293,14 +293,23 @@ class CameraController:
         """供 SIGUSR1处理器使用：只设置事件，不在信号回调中执行I/O。"""
         self._snapshot_requested.set()
 
+    def _status_error(self) -> str:
+        """清理告警不覆盖原片诊断，回收后也不应混入原片的交付结果。"""
+        return "；".join(filter(None, (self._capture.error or self._last_error, self._processes.cleanup_error)))
+
+    def session_start_blocked(self) -> bool:
+        """预分配机载会话前等正在进行的回收结束，普通状态查询仍可并发。"""
+        with self._operation_lock:
+            return self._processes.restart_blocked()
+
     def status(self) -> dict[str, Any]:
         """返回 GUI轮询所需的纯数据快照，不阻塞视频进程。"""
         with self._state_lock:
             progress = self._capture.progress.status(self._config.fps, time.monotonic)
             return {
                 "state": self._capture.state,
-                "running": self._capture.state == "running" and self._ffmpeg_running(),
-                "last_error": self._capture.error or self._last_error,
+                "running": self._capture.state == "running" and bool(self._processes.ffmpeg_pid()),
+                "last_error": self._status_error(),
                 **self._capture.recording_status(),
                 "config": self._config.to_dict(),
                 "rtsp_url": self._config.rtsp_url,
@@ -310,10 +319,8 @@ class CameraController:
                     str(self._last_snapshot) if self._last_snapshot else ""
                 ),
                 **progress,
-                "ffmpeg_pid": self._ffmpeg.pid if self._ffmpeg_running() else 0,
-                "mediamtx_pid": (
-                    self._mediamtx.pid if self._mediamtx_running() else 0
-                ),
+                "ffmpeg_pid": self._processes.ffmpeg_pid(),
+                "mediamtx_pid": self._processes.mediamtx_pid(),
                 "service_pid": os.getpid(),
                 "timestamp_policy": "fixed-cfr-setts",
                 "rtsp_mjpeg_normalization": self._normalize_mjpeg_for_rtsp,
@@ -427,7 +434,7 @@ class CameraController:
             return
 
         time.sleep(self._LENS_STREAM_SETTLE_SECONDS)
-        if not self._ffmpeg_running():
+        if not self._processes.ffmpeg_pid():
             raise CameraServiceError("应用镜头参数前摄像头流已退出")
 
         for name, value in controls:
@@ -529,22 +536,11 @@ class CameraController:
 
     def _start_mediamtx(self, config: CameraConfig) -> None:
         """启动当前服务私有的MediaMTX并等待TCP监听就绪。"""
-        self._mediamtx_log_stream = self.paths.mediamtx_log.open(
-            "a", encoding="utf-8", buffering=1
-        )
-        self._write_log_header(self._mediamtx_log_stream, "MediaMTX")
-        self._mediamtx = subprocess.Popen(
-            [str(self.mediamtx_binary), str(self.paths.mediamtx_config)],
-            stdin=subprocess.DEVNULL,
-            stdout=self._mediamtx_log_stream,
-            stderr=subprocess.STDOUT,
-            text=True,
-            start_new_session=True,
-        )
+        self._processes.start_server(self.mediamtx_binary)
         deadline = time.monotonic() + self._START_TIMEOUT_SECONDS
         while time.monotonic() < deadline:
-            if self._mediamtx.poll() is not None:
-                detail = self._tail_log(self.paths.mediamtx_log)
+            if not self._processes.mediamtx_pid():
+                detail = log_tail(self.paths.mediamtx_log)
                 raise CameraServiceError(f"MediaMTX启动失败：{detail}")
             if self._port_accepting_connections(config.rtsp_port):
                 return
@@ -559,40 +555,22 @@ class CameraController:
         normalize_mjpeg_for_rtsp: bool = False,
     ) -> None:
         """启动FFmpeg并用独立线程解析机器可读进度。"""
-        self._ffmpeg_log_stream = self.paths.ffmpeg_log.open(
-            "a", encoding="utf-8", buffering=1
+        observe = self._capture.progress.observe
+        self._processes.start_writer(
+            lambda: self.build_ffmpeg_command(
+                config, partial_recording, normalize_mjpeg_for_rtsp=normalize_mjpeg_for_rtsp
+            ),
+            lambda key, value: observe(key, value, time.monotonic),
+            self._writer_exited,
         )
-        self._write_log_header(self._ffmpeg_log_stream, "FFmpeg")
-        command = self.build_ffmpeg_command(
-            config,
-            partial_recording,
-            normalize_mjpeg_for_rtsp=normalize_mjpeg_for_rtsp,
-        )
-        self._ffmpeg_log_stream.write("command: " + " ".join(command) + "\n")
-        self._ffmpeg = subprocess.Popen(
-            command,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=self._ffmpeg_log_stream,
-            text=True,
-            bufsize=1,
-            start_new_session=True,
-        )
-        self._ffmpeg_monitor = threading.Thread(
-            target=self._monitor_ffmpeg,
-            args=(self._ffmpeg,),
-            name="camera-service-ffmpeg-monitor",
-            daemon=True,
-        )
-        self._ffmpeg_monitor.start()
 
     def _wait_for_rtsp_stream(self, config: CameraConfig) -> None:
         """用FFprobe验证发布端真正可被RTSP客户端读取。"""
         deadline = time.monotonic() + self._START_TIMEOUT_SECONDS
         last_detail = ""
         while time.monotonic() < deadline:
-            if not self._ffmpeg_running():
-                detail = self._tail_log(self.paths.ffmpeg_log)
+            if not self._processes.ffmpeg_pid():
+                detail = log_tail(self.paths.ffmpeg_log)
                 raise CameraServiceError(f"FFmpeg启动失败：{detail}")
             command = capture_commands.stream_probe(self.ffprobe_binary, config)
             try:
@@ -642,34 +620,13 @@ class CameraController:
 
     def _drain_failed_pipeline(self) -> None:
         """持有操作锁时，新启动或配置变更不得抢先覆盖旧轮的进程和录像路径。"""
-        if self._capture.state == "error" and self._ffmpeg is not None:
-            self._stop_processes()
-
-    def _stop_processes(self) -> None:
-        """按FFmpeg INT→TERM→KILL、MediaMTX TERM→KILL顺序精确清理。"""
-        ffmpeg = self._ffmpeg
-        if ffmpeg is not None:
-            self._terminate_process(
-                ffmpeg,
-                first_signal=signal.SIGINT,
-                timeout=self._STOP_TIMEOUT_SECONDS,
-            )
-        if self._ffmpeg_monitor is not None and self._ffmpeg_monitor.is_alive():
-            self._ffmpeg_monitor.join(timeout=1.0)
-
-        self._finalize_recording()
-        mediamtx = self._mediamtx
-        if mediamtx is not None:
-            self._terminate_process(
-                mediamtx,
-                first_signal=signal.SIGTERM,
-                timeout=3.0,
-            )
-
-        self._ffmpeg = None
-        self._mediamtx = None
-        self._ffmpeg_monitor = None
-        self._close_log_streams()
+        with self._state_lock:
+            if self._capture.state != "error" or not self._processes.attached():
+                return
+            if self._processes.restart_blocked():
+                raise CameraServiceError(self._processes.cleanup_error)
+        if not self._processes.stop(self._finalize_recording):
+            raise CameraServiceError(self._processes.cleanup_error)
 
     def _finalize_recording(self) -> None:
         """唯一一次核验已关闭的原片。保留失败的 partial，成功改名后才发布路径。"""
@@ -682,7 +639,7 @@ class CameraController:
 
         error = ""
         try:
-            if self._ffmpeg_running():
+            if self._processes.ffmpeg_pid():
                 raise CameraServiceError("FFmpeg 仍在写入，未封装录像")
             if not partial.is_file() or not partial.stat().st_size:
                 raise CameraServiceError("录像文件缺失或为空")
@@ -704,33 +661,25 @@ class CameraController:
         with self._state_lock:
             capture.finish_check(error)
 
-    def _monitor_ffmpeg(self, process: subprocess.Popen[str]) -> None:
-        """解析-progress输出，并在非主动退出时准确标记服务错误。"""
-        output = process.stdout
-        if output is not None:
-            for line in output:
-                key, separator, value = line.strip().partition("=")
-                if separator and key:
-                    with self._state_lock:
-                        # 限时等待后旧线程仍需读完管道，但不能改写新一轮或已清空的进度。
-                        if process is self._ffmpeg:
-                            self._capture.progress.observe(key, value, time.monotonic)
-        return_code = process.wait()
-        with self._state_lock:
-            if process is self._ffmpeg and self._capture.unexpected_exit:
-                self._capture.interrupted(return_code, self._tail_log(self.paths.ffmpeg_log))
-                threading.Thread(
-                    target=self._cleanup_failed_pipeline,
-                    args=(process,),
-                    name="camera-service-failure-cleanup",
-                    daemon=True,
-                ).start()
+    def _writer_exited(self, code: int) -> None:
+        """监控线程已在状态锁内核对进程，此处只接收本轮的退出事件。"""
+        if self._capture.unexpected_exit:
+            self._capture.interrupted(code, log_tail(self.paths.ffmpeg_log))
+            threading.Thread(
+                target=self._cleanup_failed_pipeline,
+                args=(self._capture.recording_id,),
+                name="camera-service-failure-cleanup",
+                daemon=True,
+            ).start()
 
-    def _cleanup_failed_pipeline(self, failed_process: subprocess.Popen[str]) -> None:
-        """FFmpeg 意外退出后释放本服务的 MediaMTX/端口并保留 error 诊断。"""
+    def _cleanup_failed_pipeline(self, recording_id: int) -> None:
+        """拿到操作锁时可能已经换轮，旧故障不能停止新进程。"""
         with self._operation_lock:
-            if failed_process is self._ffmpeg:
-                self._drain_failed_pipeline()
+            with self._state_lock:
+                if (recording_id != self._capture.recording_id or self._capture.state != "error"
+                        or self._processes.cleanup_error or not self._processes.attached()):
+                    return
+            self._processes.stop(self._finalize_recording)
 
     def _snapshot_worker_loop(self) -> None:
         """把SIGUSR1事件转为普通线程内截图，连续信号自动合并。"""
@@ -747,46 +696,6 @@ class CameraController:
                 with self._state_lock:
                     self._last_error = str(exc)
 
-    def _terminate_process(
-        self,
-        process: subprocess.Popen[str],
-        *,
-        first_signal: signal.Signals,
-        timeout: float,
-    ) -> None:
-        """只向本控制器创建的进程组发送有界升级信号。"""
-        if process.poll() is not None:
-            return
-        try:
-            os.killpg(process.pid, first_signal)
-            process.wait(timeout=timeout)
-            return
-        except (ProcessLookupError, subprocess.TimeoutExpired):
-            pass
-        try:
-            os.killpg(process.pid, signal.SIGTERM)
-            process.wait(timeout=2.0)
-            return
-        except (ProcessLookupError, subprocess.TimeoutExpired):
-            pass
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-            process.wait(timeout=1.0)
-        except (ProcessLookupError, subprocess.TimeoutExpired):
-            pass
-
-    def _has_live_processes(self) -> bool:
-        """返回本控制器拥有的任一子进程是否仍存活。"""
-        return self._ffmpeg_running() or self._mediamtx_running()
-
-    def _ffmpeg_running(self) -> bool:
-        """检查当前FFmpeg对象而不扫描系统进程。"""
-        return self._ffmpeg is not None and self._ffmpeg.poll() is None
-
-    def _mediamtx_running(self) -> bool:
-        """检查当前MediaMTX对象而不碰用户其他服务。"""
-        return self._mediamtx is not None and self._mediamtx.poll() is None
-
     @staticmethod
     def _port_accepting_connections(port: int) -> bool:
         """用回环TCP连接判断端口是否已有监听。"""
@@ -795,22 +704,6 @@ class CameraController:
                 return True
         except OSError:
             return False
-
-    @staticmethod
-    def _write_log_header(stream: TextIO, component: str) -> None:
-        """在追加日志中建立清晰的每次启动边界。"""
-        timestamp = datetime.now().isoformat(timespec="seconds")
-        stream.write(f"\n--- {component} started {timestamp} ---\n")
-
-    @staticmethod
-    def _tail_log(path: Path, limit: int = 8) -> str:
-        """返回日志末尾非空行，避免把整份外部进程日志送入GUI。"""
-        try:
-            content = path.read_text(encoding="utf-8", errors="replace")
-            lines = [line.strip() for line in content.splitlines() if line.strip()]
-        except OSError:
-            return "无日志"
-        return " | ".join(lines[-limit:]) or "无日志"
 
     @staticmethod
     def _last_nonempty_line(text: str) -> str:
@@ -825,14 +718,3 @@ class CameraController:
             path.unlink(missing_ok=True)
         except OSError:
             pass
-
-    def _close_log_streams(self) -> None:
-        """子进程退出后关闭本控制器持有的追加日志句柄。"""
-        for attribute in ("_ffmpeg_log_stream", "_mediamtx_log_stream"):
-            stream = getattr(self, attribute)
-            if stream is not None:
-                try:
-                    stream.close()
-                except OSError:
-                    pass
-                setattr(self, attribute, None)

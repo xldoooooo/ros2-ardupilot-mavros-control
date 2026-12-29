@@ -93,6 +93,8 @@ from tests import run
         ("src/onboard_control/include/onboard_control/local_measurements.hpp",
          {"flight", "waypoints", "odometry-chain"}),
         ("tests/video/test_camera_service.py", {"tests/video/test_camera_service.py"}),
+        ("tests/video/camera_support.py", {"video"}),
+        ("tests/video/test_camera_processes.py", {"tests/video/test_camera_processes.py"}),
         ("tests/test_camera_service.py", {"video"}),
         ("tests/test_ros_controller.py", {"flight", "waypoints"}),
         ("README.md", set()),

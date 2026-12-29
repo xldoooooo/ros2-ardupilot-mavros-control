@@ -826,10 +826,10 @@ def test_lens_controls_apply_after_stream_settle_sequentially_and_verify(
         lens_config_path=lens,
     )
     try:
-        monkeypatch.setattr(controller, "_ffmpeg_running", lambda: True)
+        monkeypatch.setattr(controller._processes, "ffmpeg_pid", lambda: 123)
         controller._apply_lens_controls(_camera_config(tmp_path))
     finally:
-        monkeypatch.setattr(controller, "_ffmpeg_running", lambda: False)
+        monkeypatch.setattr(controller._processes, "ffmpeg_pid", lambda: 0)
         controller.close()
 
     set_calls = [call for call in calls if "--set-ctrl" in call]

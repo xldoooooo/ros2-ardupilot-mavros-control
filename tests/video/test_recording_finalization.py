@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 
+from tests.video.camera_support import SyntheticEncoder
 from video_service.camera_app.config import CameraConfig
 from video_service.camera_app.controller import CameraController, CameraServiceError
 from video_service.media_transfer import UploadQueue
@@ -31,7 +32,12 @@ def clip(tmp_path_factory):
 
 
 @pytest.fixture
-def media(tmp_path, monkeypatch, clip):
+def encoder():
+    return SyntheticEncoder()
+
+
+@pytest.fixture
+def media(tmp_path, monkeypatch, clip, encoder):
     """Keep real control, archive and SQLite code, replacing capture, network and scheduling."""
     for key in ('CONFIG', 'RUNTIME_DIR', 'STATE_DIR'):
         monkeypatch.setenv('VIDEO_SERVICE_' + key, str(tmp_path / key))
@@ -41,8 +47,7 @@ def media(tmp_path, monkeypatch, clip):
 
     def capture(_config, partial, **_kwargs):
         partial.write_bytes(clip)
-        camera._ffmpeg = Mock(stdout=None)
-        camera._ffmpeg.wait.return_value = camera._ffmpeg.poll.return_value = 1
+        encoder.start(camera, partial)
 
     for operation in ('_preflight', '_start_mediamtx', '_wait_for_rtsp_stream', '_apply_lens_controls'):
         monkeypatch.setattr(camera, operation, Mock())
@@ -69,20 +74,20 @@ def _poll(media):
 
 
 @contextmanager
-def _pause_cleanup(camera):
+def _pause_cleanup(camera, encoder):
     """Hold only the monitor's asynchronous cleanup, leaving stop and restart runnable."""
     resume, done = threading.Event(), threading.Event()
     cleanup = camera._cleanup_failed_pipeline
 
-    def delayed(process):
+    def delayed(owner):
         try:
             resume.wait()
-            cleanup(process)
+            cleanup(owner)
         finally:
             done.set()
 
     with patch.object(camera, '_cleanup_failed_pipeline', delayed):
-        camera._monitor_ffmpeg(camera._ffmpeg)
+        encoder.monitor.run()
         try:
             yield
         finally:
@@ -138,7 +143,7 @@ def test_queued_snapshot_cannot_move_to_next_recording(media, tmp_path, active_a
 
 
 @pytest.mark.parametrize('restart_at', ['before_lock', 'during_read'])
-def test_snapshot_rechecks_recording_while_waiting_and_reading(media, tmp_path, restart_at):
+def test_snapshot_rechecks_recording_while_waiting_and_reading(media, tmp_path, restart_at, encoder):
     """A new RTSP stream must never be reported as the previous recording's frame."""
     camera = media.controller
     original = camera.status()['recording_id']
@@ -156,12 +161,12 @@ def test_snapshot_rechecks_recording_while_waiting_and_reading(media, tmp_path, 
     def read_frame(command, **kwargs):
         if not str(command[-1]).endswith('.tmp.jpg'):
             return run(command, **kwargs)
-        camera._ffmpeg.poll.return_value = 1
+        encoder.child.poll.return_value = 1
         restart()
         Path(command[-1]).write_bytes(b'unknown recording')
         return subprocess.CompletedProcess(command, 0)
 
-    with (patch.object(camera._ffmpeg, 'poll', return_value=None),
+    with (patch.object(encoder.child, 'poll', return_value=None),
           patch.object(subprocess, 'run', side_effect=read_frame) as reader):
         with pytest.raises(CameraServiceError, match='录像'):
             camera.request_snapshot(kind='gcs', photo_no='old', recording_id=original)
@@ -216,10 +221,10 @@ def test_late_snapshot_stays_with_its_recording(media, tmp_path, restart_before_
 
 
 @pytest.mark.parametrize('poll_first', [True, False])
-def test_capture_failure_waits_for_playable_archive(media, poll_first):
+def test_capture_failure_waits_for_playable_archive(media, poll_first, encoder):
     """The two poll orders must persist the same one recoverable recording and error."""
     path = media.controller.status()['recording_file']
-    with _pause_cleanup(media.controller):
+    with _pause_cleanup(media.controller, encoder):
         if poll_first:
             _poll(media)
             assert not _videos(media)
@@ -233,11 +238,11 @@ def test_capture_failure_waits_for_playable_archive(media, poll_first):
     assert len([r for r in media.queue.records() if r.get('event') == 'session_end']) == 1
 
 
-def test_restart_before_old_cleanup_preserves_both_sessions(media):
+def test_restart_before_old_cleanup_preserves_both_sessions(media, encoder):
     """A delayed monitor cannot publish into, stop or replace the next camera instance."""
     first = media.session['session_id']
     first_path = media.controller.status()['recording_file']
-    with _pause_cleanup(media.controller):
+    with _pause_cleanup(media.controller, encoder):
         media.begin('second')
         _poll(media)
         second = media.session['session_id']
@@ -251,7 +256,7 @@ def test_restart_before_old_cleanup_preserves_both_sessions(media):
     ]
 
 
-def test_poll_during_verification_and_before_next_start(media):
+def test_poll_during_verification_and_before_next_start(media, encoder):
     """Neither an in-flight check nor a previous attempt's error may end a new session."""
     run = subprocess.run
 
@@ -261,7 +266,7 @@ def test_poll_during_verification_and_before_next_start(media):
         return run(*args, **kwargs)
 
     with patch('video_service.camera_app.controller.subprocess.run', side_effect=checking) as check:
-        with _pause_cleanup(media.controller):
+        with _pause_cleanup(media.controller, encoder):
             pass
         assert check.call_count == 1
     _poll(media)
@@ -277,12 +282,12 @@ def test_poll_during_verification_and_before_next_start(media):
     assert first['metadata']['error'] and not second['metadata']['error']
 
 
-def test_capture_failure_and_verification_timeout_preserve_both_causes(media):
+def test_capture_failure_and_verification_timeout_preserve_both_causes(media, encoder):
     """Failed verification must not hide the capture error or leave the session pending."""
     partial = Path(media.controller.status()['partial_recording_file'])
     with patch('video_service.camera_app.controller.subprocess.run',
                side_effect=subprocess.TimeoutExpired('ffmpeg', 6)):
-        with _pause_cleanup(media.controller):
+        with _pause_cleanup(media.controller, encoder):
             pass
     _poll(media)
     video, = _videos(media)

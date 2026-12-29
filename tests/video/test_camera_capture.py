@@ -2,12 +2,13 @@
 
 from dataclasses import replace
 from pathlib import Path
-from threading import Event, Thread
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
 
+from tests.video.camera_support import SyntheticEncoder
 from video_service.camera_app import capture_commands, controller
 from video_service.camera_app.config import CameraConfig
 from video_service.camera_app.controller import CameraController, CameraServiceError
@@ -89,9 +90,9 @@ def test_stream_copy_progress_uses_first_positive_sample_and_resets_at_stop(came
         status.update(camera.status())
         camera.stop()
 
-    camera._ffmpeg = Mock(stdout=updates())
-    camera._ffmpeg.poll.return_value = 0
-    camera._monitor_ffmpeg(camera._ffmpeg)
+    encoder = SyntheticEncoder()
+    encoder.start(camera, Path(camera.status()['partial_recording_file']), updates())
+    encoder.monitor.run()
     assert status['elapsed_seconds'] == status['media_elapsed_seconds'] == 5.0
     assert status['frame'] == 150 and status['measured_fps'] == 30.0
     assert status['speed'] == '1x' and status['bitrate'] == '8M'
@@ -112,9 +113,9 @@ def test_late_ffmpeg_progress_cannot_repopulate_a_stopped_or_replaced_capture(ca
         yield from ['frame=42', 'out_time_us=2000000', 'speed=2x', 'bitrate=8M']
 
     camera.start()
-    old = camera._ffmpeg = Mock(stdout=output())
-    old.poll.return_value = 0
-    worker = camera._ffmpeg_monitor = Thread(target=camera._monitor_ffmpeg, args=(old,))
+    encoder = SyntheticEncoder()
+    encoder.start(camera, Path(camera.status()['partial_recording_file']), output())
+    old, worker = encoder.child, encoder.monitor
     worker.start()
     try:
         assert reading.wait(3) and camera.status()['frame'] == 22
@@ -123,8 +124,7 @@ def test_late_ffmpeg_progress_cannot_repopulate_a_stopped_or_replaced_capture(ca
             expected = camera.stop()
         if restart:
             expected = camera.start()
-            camera._ffmpeg = Mock()
-            camera._ffmpeg.poll.return_value = 0
+            encoder.start(camera, Path(expected['partial_recording_file']))
     finally:
         release.set()
         worker.join(3)
