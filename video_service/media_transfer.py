@@ -75,9 +75,22 @@ class UploadQueue:
                 and record.get('session_id') not in self._blocked_sessions
                 and record.get('path') not in self._blocked_paths)
 
+    def _unchanged(self, version):
+        """total_changes tracks this connection. data_version covers commits by other queues."""
+        return (self.db.total_changes == self._known_changes
+                and self.db.execute('PRAGMA data_version').fetchone()[0] == version)
+
+    def _refresh_owners(self, *, with_records=False):
+        """An older connection can outlive a profile switch in the same cache."""
+        with self.lock:
+            if not self._unchanged(self._owner_version):
+                return self._read_records(check_index=True)
+        if with_records:
+            return self.records()
+
     def _work_records(self):
         """Filter only the worker view. Callers still reserve every historical session ID."""
-        return (record for record in self.records() if self._can_process(record))
+        return (r for r in self._refresh_owners(with_records=True) if self._can_process(r))
 
     @staticmethod
     def _indexable(record):
@@ -90,6 +103,8 @@ class UploadQueue:
         with self.lock, self.db:
             delivery = self.db.execute('SELECT state, error FROM delivery WHERE session_id=?',
                                        (record['session_id'],)).fetchone()
+            if delivery:
+                self._refresh_owners()
             if (delivery and record['kind'] != 'event' and record['state'] != 'cache_deleted'
                     and self._can_process(record)):
                 if delivery[0] == 'failed':
@@ -124,11 +139,12 @@ class UploadQueue:
             # Only called during construction or under the outer queue lock.
             valid = all(self._indexable(record) and record['id'].encode() == row[1]
                         for row, record in zip(rows, records))
-            self._index_version = version if valid and not self.db.in_transaction else None
-            self._known_changes = changes
         records.sort(key=lambda row: row['created_at'])
         if check_index:
             self._identify_owners(records)
+            self._owner_version = version
+            self._index_version = version if valid and not self.db.in_transaction else None
+            self._known_changes = changes
         return records
 
     def _active_record(self):
@@ -142,10 +158,8 @@ class UploadQueue:
                     # Defer UTF-8 decoding until the snapshot is verified. Otherwise a damaged
                     # active row could mask the first unreadable TEXT in the original scan.
                     row = self.db.execute('SELECT CAST(data AS BLOB) FROM uploads WHERE id=?', (key,)).fetchone()
-                # total_changes is connection-local. Check data_version after the read for
-                # commits by other connections, including commits during the lookup.
-                if (self.db.total_changes == self._known_changes
-                        and self.db.execute('PRAGMA data_version').fetchone()[0] == self._index_version):
+                # Verify after the read so a commit during the lookup is also observed.
+                if self._unchanged(self._index_version):
                     return json.loads(row[0]) if row else None
             records = self._read_records(check_index=True)
             return next((record for record in records if record['id'] == key), None)
@@ -174,7 +188,7 @@ class UploadQueue:
         session_id = safe_component(session_id)
         with self.lock:
             # Repeated enqueue of the same finalized pathname is one business file.
-            for record in self.records():
+            for record in self._refresh_owners(with_records=True):
                 if (record.get('path') == str(path) and record['session_id'] == session_id
                         and record['state'] != 'cache_deleted'
                         and (record.get('aircraft_id') == self.aircraft_id or self._can_process(record))):
@@ -225,11 +239,12 @@ class UploadQueue:
         if state not in {'waiting', 'fallback', 'uploading', 'ready', 'failed'}:
             raise ValueError(f'Unknown video delivery state: {state}')
         with self.lock:
-            if session_id in self._blocked_sessions:
-                return
             previous = self.db.execute('SELECT state FROM delivery WHERE session_id=?', (session_id,)).fetchone()
             # Local and ground terminal decisions never resume work after a restart.
             if previous and previous[0] in {'ready', 'failed'}:
+                return
+            self._refresh_owners()
+            if session_id in self._blocked_sessions:
                 return
             with self.db:
                 self.db.execute('INSERT OR REPLACE INTO delivery VALUES (?, ?, ?)',
@@ -444,6 +459,8 @@ class UploadQueue:
                 try:
                     self._upload(record)
                 except (OSError, ValueError, RuntimeError) as error:
+                    if not self._can_process(record):
+                        return
                     if record['kind'] != 'event' and self._needs_attention(error):
                         self.set_delivery(record['session_id'], 'failed', str(error))
                     else:
