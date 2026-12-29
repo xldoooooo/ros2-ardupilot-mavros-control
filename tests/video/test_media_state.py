@@ -183,3 +183,32 @@ def test_upload_history_is_authoritative_only_after_a_complete_valid_batch():
     records = [dict(id='clip', state='ready')]
     history.include_in(records)
     assert records == [dict(id='clip', state='ready', cache_state='deleted', upload_state='queued')]
+
+
+@pytest.mark.parametrize('batched', [False, True])
+def test_upload_history_owns_received_rows_and_returns_detached_inventories(batched):
+    """Reusing a notice or editing a response must not redirect an original request."""
+    history = UploadHistory()
+    row = dict(aircraft_id='a', session_id='flight', id='clip', kind='video',
+               state='queued', cache_state='available', metadata={'tags': [{'id': 7}]})
+    rows = [row]
+    if batched:
+        history.authorize('a', 'token')
+        history.merge('a', 'token', rows, str)
+    else:
+        history.take_notice('a', dict(upload_records=rows))
+
+    row['cache_state'] = 'deleted'
+    row['metadata']['tags'][0]['id'] = 8
+    assert history.original_choice(('a', 'flight'), []).action == 'wait'
+    rows.clear()
+    inventory = []
+    history.include_in(inventory)
+    received, = inventory
+    assert received['metadata']['tags'] == [{'id': 7}]
+    received['metadata']['tags'].clear()
+    received['state'] = 'failed'
+    second = []
+    history.include_in(second)
+    assert second[0]['metadata']['tags'] == [{'id': 7}]
+    assert second[0]['state'] == 'queued' and second[0]['cache_state'] == 'available'
