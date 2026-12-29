@@ -41,6 +41,8 @@ class CorrectionPanelClient:
     STATUS_STALE_SECONDS = 3.0
     # 单次服务发现等待上限。
     SERVICE_DISCOVERY_TIMEOUT_SECONDS = 2.0
+    # 和已经交给 DDS、结果仍未知的请求区分。
+    _UNSENT = "面板连接已关闭，操作已取消，未发送"
 
     def __init__(self, *, domain_id: int | None = None) -> None:
         """建立独立面板来源与异步命令队列。"""
@@ -60,9 +62,17 @@ class CorrectionPanelClient:
 
     def start(self) -> None:
         """幂等启动独立 rclpy context，不复用地面站飞行控制客户端。"""
+        with self._lock:
+            self._start_locked()
+
+    def _start_locked(self) -> None:
+        """上轮清空队列并实际退出后才允许显式重开。"""
         if self._thread is not None and self._thread.is_alive():
             return
         self._stop_requested.clear()
+        self._snapshots.clear()
+        self._received.clear()
+        self._startup_error = ""
         self._thread = threading.Thread(
             target=self._run,
             name="correction-panel-ros",
@@ -183,22 +193,30 @@ class CorrectionPanelClient:
 
     def close(self) -> None:
         """只关闭面板 ROS context；不隐式停止任务或改变 active correction。"""
-        self._stop_requested.set()
-        thread = self._thread
-        if thread is not None and thread.is_alive():
+        with self._lock:
+            self._stop_requested.set()
+            thread = self._thread
+        if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=3.0)
-        self._thread = None
+            with self._lock:
+                if self._thread is thread and not thread.is_alive():
+                    self._thread = None
 
     def _enqueue(self, command: _Command) -> None:
         """有界排队；自动期间允许读 Tag，其余写入由状态和服务双重门控。"""
         if not self._manual_command_allowed(command):
             return
-        if self._thread is None or not self._thread.is_alive():
-            self.start()
-        try:
-            self._commands.put_nowait(command)
-        except queue.Full:
-            self._callback(command.callback, {}, "修正命令队列已满")
+        with self._lock:
+            if self._stop_requested.is_set():
+                error = self._UNSENT
+            else:
+                self._start_locked()
+                try:
+                    self._commands.put_nowait(command)
+                    return
+                except queue.Full:
+                    error = "修正命令队列已满"
+        self._callback(command.callback, {}, error)
 
     def _manual_command_allowed(self, command: _Command) -> bool:
         """提交时重查 owner，防止排队命令或确认弹窗跨入自动校准期间。"""
@@ -221,6 +239,8 @@ class CorrectionPanelClient:
         context = None
         node = None
         executor = None
+        # 只有本轮 executor 持有已提交但尚未回执的命令。
+        submitted: dict[int, _Command] = {}
         try:
             import rclpy
             from geometry_msgs.msg import PoseStamped
@@ -334,7 +354,7 @@ class CorrectionPanelClient:
 
             while not self._stop_requested.is_set() and context.ok():
                 executor.spin_once(timeout_sec=0.05)
-                while True:
+                while not self._stop_requested.is_set():
                     try:
                         command = self._commands.get_nowait()
                     except queue.Empty:
@@ -349,9 +369,13 @@ class CorrectionPanelClient:
                     if not self._manual_command_allowed(command):
                         continue
                     client = clients[command.kind]
-                    if not client.wait_for_service(
+                    available = client.wait_for_service(
                         timeout_sec=self.SERVICE_DISCOVERY_TIMEOUT_SECONDS
-                    ):
+                    )
+                    if self._stop_requested.is_set():
+                        self._callback(command.callback, {}, self._UNSENT)
+                        break
+                    if not available:
                         self._callback(
                             command.callback,
                             {},
@@ -401,13 +425,22 @@ class CorrectionPanelClient:
                         request.stamp = node.get_clock().now().to_msg()
                     request.source_id = self.source_id
                     request.sequence = self._next_sequence()
-                    future = client.call_async(request)
+                    # 关闭和最后一次发送检查共用锁，服务发现和 UI 回调不占锁。
+                    with self._lock:
+                        cancelled = self._stop_requested.is_set()
+                        if not cancelled:
+                            future = client.call_async(request)
+                    if cancelled:
+                        self._callback(command.callback, {}, self._UNSENT)
+                        break
+                    submitted[request.sequence] = command
 
-                    def completed(
-                        done: Any,
-                        callback: ResultCallback | None = command.callback,
-                        kind: str = command.kind,
-                    ) -> None:
+                    def completed(done: Any, sequence: int = request.sequence) -> None:
+                        """仅完成本轮仍在等回执的请求。"""
+                        pending = submitted.pop(sequence, None)
+                        if pending is None:
+                            return
+                        kind, callback = pending.kind, pending.callback
                         try:
                             response = done.result()
                         except Exception as exc:  # noqa: BLE001 - future 可透传服务异常
@@ -436,6 +469,18 @@ class CorrectionPanelClient:
             with self._lock:
                 self._startup_error = f"修正面板 ROS 客户端启动失败：{exc}"
         finally:
+            # 等待中的发送和已提交的服务请求有不同结果；都不能带入下轮连接。
+            with self._lock:
+                self._stop_requested.set()
+            while True:
+                try:
+                    command = self._commands.get_nowait()
+                except queue.Empty:
+                    break
+                self._callback(command.callback, {}, self._UNSENT)
+            for command in submitted.values():
+                self._callback(command.callback, {}, "操作已提交，连接关闭时结果未知")
+            submitted.clear()
             if executor is not None and node is not None:
                 try:
                     executor.remove_node(node)
