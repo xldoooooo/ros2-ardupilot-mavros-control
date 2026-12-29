@@ -1,8 +1,9 @@
 """Exercise camera subprocess ownership through synthetic children and private logs."""
 
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import subprocess
-from threading import Thread
+from threading import Event, Thread
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -154,3 +155,28 @@ def test_status_uses_the_same_child_for_liveness_and_pid(pipeline, role, pid_key
     assert camera.status()[pid_key] in {0, child.pid}
     stopped = camera.status()
     assert stopped['state'] == 'stopped' and not stopped[pid_key]
+
+
+def test_status_can_observe_the_writer_during_a_blocked_stop(pipeline):
+    """Never hold the status lock while waiting for a child to close its recording."""
+    camera, writer = pipeline.camera, pipeline.writer
+    camera.start()
+    entered, release = Event(), Event()
+    wait = writer.wait.side_effect
+
+    def delayed(timeout):
+        entered.set()
+        release.wait()
+        return wait(timeout)
+
+    writer.wait.side_effect = delayed
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        stop = pool.submit(camera.stop)
+        try:
+            assert entered.wait(3)
+            status = pool.submit(camera.status).result(timeout=3)
+            assert status['state'] == 'stopping' and status['ffmpeg_pid'] == writer.pid
+            assert status['mediamtx_pid'] == pipeline.server.pid
+        finally:
+            release.set()
+        assert stop.result(timeout=3)['state'] == 'stopped'
