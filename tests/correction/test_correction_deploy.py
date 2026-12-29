@@ -192,10 +192,16 @@ def test_onboard_sparse_checkout_and_build_include_correction_packages() -> None
     assert 'CORRECTION_SERVICE_SPARSE_PATH="/correction_service/"' in helper
     assert 'CORRECTION_START_SPARSE_PATH="/scripts/onboard/start_onboard_correction.sh"' in helper
     assert 'CORRECTION_STOP_SPARSE_PATH="/scripts/onboard/stop_onboard_correction.sh"' in helper
-    assert (
-        "guided_interfaces correction_interfaces correction_native onboard_control correction_service"
-        in helper
+    assert helper.count('--packages-select "${ONBOARD_BUILD_PACKAGES[@]}"') == 2
+    targets = subprocess.run(
+        ["bash", "-ec", 'source "$1"; printf "%s\\n" "${ONBOARD_BUILD_PACKAGES[@]}"',
+         "bash", PROJECT_ROOT / "scripts/lib/build_dependencies.bash"],
+        text=True, capture_output=True, check=True,
     )
+    assert targets.stdout.splitlines() == [
+        "guided_interfaces", "correction_interfaces", "correction_native",
+        "onboard_control", "correction_service", "avoidance_bridge",
+    ]
     assert "for onboard_package in guided_interfaces onboard_control" in launcher
     assert (
         "for onboard_package in guided_interfaces correction_interfaces" not in launcher

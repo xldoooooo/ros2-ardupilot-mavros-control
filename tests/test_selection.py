@@ -70,6 +70,8 @@ from tests import run
         ("src/onboard_control/src/control_diagnostics.cpp", {"flight"}),
         ("src/onboard_control/src/tracking_diagnostics.cpp", {"flight"}),
         ("scripts/diagnostics/analyze_hover.py", {"flight"}),
+        ("scripts/diagnostics/runtime_plan.sh", {"runtime"}),
+        ("scripts/diagnostics/runtime_sources.py", {"runtime"}),
         ("src/onboard_control/src/navigation_frame.cpp", {"flight", "waypoints", "odometry-chain"}),
         ("tests/video/test_camera_service.py", {"tests/video/test_camera_service.py"}),
         ("tests/test_camera_service.py", {"video"}),
