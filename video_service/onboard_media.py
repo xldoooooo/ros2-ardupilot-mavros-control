@@ -125,14 +125,18 @@ class OnboardMedia:
                 if self.session:
                     return False
             stamp = datetime.now().replace(microsecond=0)
-            session_id = stamp.strftime('mission-%Y%m%d-%H%M%S')
-            # Keep same-second restarts readable without merging their session identities.
-            while session_id in self._session_ids:
-                stamp += timedelta(seconds=1)
+            started_at = time.time()
+            # The in-memory set is only a shortcut. Another process may have claimed this second.
+            while True:
                 session_id = stamp.strftime('mission-%Y%m%d-%H%M%S')
+                session = dict(session_id=session_id, source_id=source_id, started_at=started_at,
+                               mission_sequence=0)
+                if session_id not in self._session_ids and self.queue.enqueue_event(
+                        'session_start', session_id, dict(session), claim_session=True):
+                    break
+                stamp += timedelta(seconds=1)
             self._session_ids.add(session_id)
-            self.session = {'session_id': session_id,
-                            'source_id': source_id, 'started_at': time.time(), 'mission_sequence': 0}
+            self.session = session
             self._previous_recording = status.get('last_recording_file', '')
             self._recording_id = status.get('recording_id')
             # The old terminal status stays visible between begin() and start().
@@ -140,7 +144,6 @@ class OnboardMedia:
                 self._recording_id += 1
             self._recovered_event = None
             self._last_session = dict(self.session)
-            self.queue.enqueue_event('session_start', self.session['session_id'], dict(self.session))
             logging.info('Media session started: session=%s source=%s', session_id, source_id)
         self._notify('start')
         return True

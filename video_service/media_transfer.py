@@ -162,7 +162,7 @@ class UploadQueue:
         return (isinstance(record, dict) and isinstance(record.get('id'), str)
                 and record['id'].isascii() and isinstance(record.get('created_at'), (int, float)))
 
-    def _save(self, record, *, recovering=None, from_event=None):
+    def _save(self, record, *, recovering=None, from_event=None, claim_session=False):
         """Resolve ownership and delivery under the same write lock as the new state."""
         with self.lock:
             if self.db.in_transaction:
@@ -171,7 +171,11 @@ class UploadQueue:
                 self._refresh_owners()
             with self.db:
                 self.db.execute('BEGIN IMMEDIATE')
-                if from_event is None:
+                if claim_session:
+                    # Take the same writer lock for the final ID check and the session_start row.
+                    if record['session_id'] in self.reserved_sessions():
+                        return False
+                elif from_event is None:
                     self._refresh_owners()
                 elif from_event['session_id'] != record['session_id'] or not self.owns_event(from_event):
                     # A derived landing must not become its own proof after another writer's change.
@@ -436,14 +440,14 @@ class UploadQueue:
             'no such file or directory', 'not a directory', 'bad configuration option',
             'unknown option', 'identity file', 'source changed', 'media changed'))
 
-    def enqueue_event(self, event, session_id, metadata=None, *, from_event=None):
+    def enqueue_event(self, event, session_id, metadata=None, *, from_event=None, claim_session=False):
         """Persist a session notification through the same atomic manifest protocol."""
         record_id = uuid.uuid4().hex
         record = dict(id=record_id, aircraft_id=self.aircraft_id,
                       session_id=safe_component(session_id), kind='event', event=str(event),
                       path='', metadata=metadata or {}, state='queued', created_at=time.time(),
                       attempts=0, retry_at=0, error='', size=0, sha256='', acknowledged_at=None)
-        if not self._save(record, from_event=from_event):
+        if not self._save(record, from_event=from_event, claim_session=claim_session):
             return None
         self.wake.set()
         return record_id
