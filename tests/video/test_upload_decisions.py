@@ -2,7 +2,8 @@
 
 from contextlib import closing
 import json
-from unittest.mock import Mock
+import sqlite3
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -133,3 +134,95 @@ def test_preexisting_orphan_is_not_silently_attached_to_a_new_registration(tmp_p
         current._cleanup()
         assert current.delivery_sessions() == ['independent']
         assert path.read_bytes() == b'current'
+
+
+@pytest.mark.parametrize('change', ['foreign', 'session', 'path', 'kind', 'created', 'removed',
+                                    'held', 'cache_deleted', 'new-attempt'])
+def test_late_ack_never_replaces_another_snapshot_under_the_same_sql_key(tmp_path, change):
+    """A receipt is for the exact pending attempt, not every later row sharing its ID."""
+    with closing(queue(tmp_path)) as current, closing(queue(tmp_path, 'other')) as writer:
+        original = waiting_for_ack(current, tmp_path)
+        replacement = tmp_path / 'replacement.mp4'
+        replacement.write_bytes(b'other recording')
+        row, = current.records()
+        changes = {
+            'foreign': dict(aircraft_id='other', session_id='fresh', path=str(replacement), state='held'),
+            'session': dict(session_id='new'),
+            'path': dict(path=str(replacement)),
+            'kind': dict(kind='image'),
+            'created': dict(created_at=row['created_at'] + 1),
+            'held': dict(state='held'),
+            'cache_deleted': dict(state='cache_deleted'),
+            'new-attempt': dict(attempts=row['attempts'] + 1),
+        }
+        snapshots = []
+
+        def before_write(sql):
+            if not sql.startswith('BEGIN') or snapshots:
+                return
+            with writer.db:
+                if change == 'removed':
+                    writer.db.execute('DELETE FROM uploads WHERE id=?', (row['id'],))
+                else:
+                    revised = dict(row, **changes[change])
+                    writer.db.execute('UPDATE uploads SET data=? WHERE id=?', (json.dumps(revised), row['id']))
+            snapshots.append(list(writer.db.execute('SELECT id, data FROM uploads')))
+
+        current.db.set_trace_callback(before_write)
+        current._read_acks()
+        current.db.set_trace_callback(None)
+        current._cleanup()
+        assert len(snapshots) == 1 and list(current.db.execute('SELECT id, data FROM uploads')) == snapshots[0]
+        assert original.read_bytes() == b'original recording'
+        assert replacement.read_bytes() == b'other recording'
+
+
+def test_reformatted_legacy_row_still_accepts_its_matching_ack(tmp_path):
+    """Old JSON spacing, escaping and key order are not evidence of a new attempt."""
+    with closing(queue(tmp_path)) as current:
+        original = waiting_for_ack(current, tmp_path)
+        row, = current.records()
+        with current.db:
+            raw = json.dumps(row, sort_keys=True, separators=(',', ':'))
+            current.db.execute('UPDATE uploads SET data=? WHERE id=?', (raw, row['id']))
+        current._read_acks()
+        assert current.records()[0]['state'] == 'acknowledged'
+        current._cleanup()
+        assert not original.exists()
+
+
+@pytest.mark.parametrize('stage', ['start', 'hashed'])
+def test_upload_must_claim_the_same_attempt_before_sending_bytes(tmp_path, stage):
+    """Replace a local row before its first update or after hashing but before payload transfer."""
+    with closing(queue(tmp_path)) as current, closing(queue(tmp_path)) as writer:
+        path = tmp_path / 'original.mp4'
+        path.write_bytes(b'pending')
+        current.enqueue(path, 'video', 'round')
+        current._ssh, current._rsync = Mock(), Mock()
+        replacement = dict(current.records()[0], session_id='other', state='held')
+        commits = []
+
+        def before_write(sql):
+            if sql.startswith('BEGIN'):
+                commits.append(sql)
+                if len(commits) == (1 if stage == 'start' else 2):
+                    with writer.db:
+                        writer.db.execute('UPDATE uploads SET data=?', (json.dumps(replacement),))
+
+        current.db.set_trace_callback(before_write)
+        current.tick()
+        current.db.set_trace_callback(None)
+        current._rsync.assert_not_called()
+        assert current.records() == [replacement]
+        assert path.read_bytes() == b'pending'
+
+
+def test_new_registration_cannot_replace_an_existing_primary_key(tmp_path):
+    """A new registration may never act as an update, even on an ID collision."""
+    with closing(queue(tmp_path)) as current:
+        key = current.enqueue_event('session_start', 'first')
+        baseline = current.records()
+        with patch('video_service.media_transfer.uuid.uuid4', return_value=Mock(hex=key)):
+            with pytest.raises(sqlite3.IntegrityError):
+                current.enqueue_event('session_start', 'second')
+        assert current.records() == baseline
