@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import replace
+from unittest.mock import patch
 
 import pytest
 from PySide6.QtCore import Qt
@@ -104,8 +105,9 @@ def test_inspection_standby_locks_takeoff_until_sequence_really_completes(
         assert len(ros.calls) == calls_before_retry
         assert "组合动作正在执行" in window.activity_banner.message_label.text()
 
-        window._upstream_sequence.standby_not_before = 0.0
-        window._refresh()
+        with patch("ground_station_core.qt_ui.main_window.time") as clock:
+            clock.monotonic.return_value = window._upstream_sequence.standby_not_before
+            window._refresh()
         assert window._upstream_sequence is None
         window._refresh()
         assert window.operations.takeoff_button.isEnabled()
@@ -121,8 +123,8 @@ def test_inspection_standby_locks_takeoff_until_sequence_really_completes(
         window._handle_upstream_command(execute)
         assert ros.calls[-1][0] == "takeoff"
         assert window._upstream_sequence.phase == "takeoff"
-        assert window._upstream_sequence.point_indexes == ((9, 0, 0) if navigation_frame == "odom" else (9,))
-        assert window._upstream_sequence.photo_nos == (("round-2", "", "") if navigation_frame == "odom" else ("round-2",))
+        assert window._upstream_sequence.plan.point_indexes == ((9, 0, 0) if navigation_frame == "odom" else (9,))
+        assert window._upstream_sequence.plan.photo_nos == (("round-2", "", "") if navigation_frame == "odom" else ("round-2",))
     finally:
         _close_window(window)
 
@@ -201,7 +203,7 @@ def test_upstream_commands_route_only_to_active_environment_and_sync_gui(strateg
         assert ros.calls[-1][1][4] == ("1", "", "")
         assert window._waypoint_running
         assert ("mission", (2, "inspection", (8, 0, 0))) in upstream.calls
-        assert upstream.mission_waypoints == window._upstream_sequence.waypoints
+        assert upstream.mission_waypoints == window._upstream_sequence.plan.waypoints
         assert upstream.mission_waypoints[0].is_inspection
         assert [p.calibration_tag_id for p in upstream.mission_waypoints] == [7, 8, 1]
         assert all(p.is_calibration and not p.is_inspection for p in upstream.mission_waypoints[1:])
@@ -225,8 +227,9 @@ def test_upstream_commands_route_only_to_active_environment_and_sync_gui(strateg
         assert window._upstream_sequence is not None
         assert window._upstream_sequence.phase == "standby"
         assert window._upstream_sequence.standby_not_before > 0.0
-        window._upstream_sequence.standby_not_before = 0.0
-        window._refresh()
+        with patch("ground_station_core.qt_ui.main_window.time") as clock:
+            clock.monotonic.return_value = window._upstream_sequence.standby_not_before
+            window._refresh()
         assert window._upstream_sequence is None
         assert ("standby_release", None) in upstream.calls
 

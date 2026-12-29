@@ -60,6 +60,10 @@ def test_inspection_submission_and_feedback_order(station):
     assert route.point_indexes == (11, 0, 0)
     window._handle_upstream_command(_command("03"))
     assert _state(window) == ("takeoff", 1, ("takeoff",), False, None, False)
+    plan = window._upstream_sequence.plan
+    assert (plan.coordinate_frame, plan.client_no, plan.flight_type) == ("odom", "UAV01001", 0)
+    assert (plan.staged_command_id, plan.command_id) == (_command("02").command_id, _command("03").command_id)
+    assert not plan.route_tags
     ros.results.append(CommandResult(1, 1, "takeoff", True, "到达"))
     window._refresh()
     assert _state(window) == ("waypoints_pending", None, (), False, None, False)
@@ -146,10 +150,15 @@ def test_local_inspection_rechecks_route_tags_at_submission(station, monkeypatch
     monkeypatch.setattr(ros, "request_waypoints", unexpected)
     window._confirm_action = confirm
     window._handle_upstream_command(_command("03"))
+    plan = window._upstream_sequence.plan
+    assert plan.staged_command_id is None
+    frozen_tags = tuple(tags.items())
+    assert plan.route_tags == frozen_tags
     ros.current_snapshot = _operational_snapshot(armed=True)
     ros.results.append(CommandResult(1, 1, "takeoff", True, "到达"))
     window._refresh()
     assert approvals == ["确认起飞", "确认执行航点任务"]
+    assert plan.route_tags == frozen_tags
     assert [name for name, _ in ros.calls] == ["takeoff"]
     assert window._upstream_sequence is None
     assert [args for name, args in service.calls if name == "failure"] == [

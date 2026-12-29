@@ -1351,16 +1351,16 @@ def test_upstream_search_uses_adapted_route_and_checks_before_takeoff() -> None:
         panel.tag_search.setChecked(True)
         window._handle_upstream_command(_inspection_command("03"))
         sequence = window._upstream_sequence
-        assert sequence.tag_search and not panel.tag_search.isChecked()
-        assert any(point.is_calibration for point in sequence.waypoints)
+        assert sequence.plan.tag_search and not panel.tag_search.isChecked()
+        assert any(point.is_calibration for point in sequence.plan.waypoints)
         ros.current_snapshot = replace(_operational_snapshot(armed=True), tag_search_protocol=1)
         ros.results.append(CommandResult(1, 1, "takeoff", True, "完成"))
         with patch.object(ros, "request_waypoints", return_value=2) as send:
             window._refresh()
-        assert send.call_args.args[0] == sequence.waypoints
-        assert send.call_args.args[4] == sequence.photo_nos
+        assert send.call_args.args[0] == sequence.plan.waypoints
+        assert send.call_args.args[4] == sequence.plan.photo_nos
         assert send.call_args.kwargs == {"tag_search": True}
-        assert ("mission", (2, "inspection", sequence.point_indexes)) in window._upstream.calls
+        assert ("mission", (2, "inspection", sequence.plan.point_indexes)) in window._upstream.calls
         with patch.object(ros, "request_waypoints", return_value=3) as return_home:
             assert window._start_return_sequence("return", ros.current_snapshot)
         assert "tag_search" not in return_home.call_args.kwargs
@@ -1417,7 +1417,7 @@ def test_inspection_wait_preserves_route_and_business_identity() -> None:
         window._refresh()
         assert ros.calls[-1][1][0] == frozen.waypoints
         assert ros.calls[-1][1][4] == frozen.photo_nos
-        assert window._upstream_sequence.point_indexes == frozen.point_indexes
+        assert window._upstream_sequence.plan.point_indexes == frozen.point_indexes
         canvas = window.preview.canvas
         canvas.grab()
         assert len(canvas.centers) == 5 and all(canvas.rect().contains(p.toPoint()) for p in canvas.centers)

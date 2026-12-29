@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import replace
+from unittest.mock import patch
 
 import pytest
 from PySide6.QtCore import QPoint, QTimer, Qt
@@ -112,8 +113,9 @@ def test_hardware_inspection_completes_all_countdowns_without_confirmation(monke
         window._refresh()
         assert window._upstream_sequence.phase == "standby"
         assert window._upstream_sequence.standby_not_before > time.monotonic()
-        window._upstream_sequence.standby_not_before = 0.0
-        window._refresh()
+        with patch("ground_station_core.qt_ui.main_window.time") as clock:
+            clock.monotonic.return_value = window._upstream_sequence.standby_not_before
+            window._refresh()
         assert window._upstream_sequence is None
         assert window._upstream_countdown is None
         assert len(elapsed) == 3 and all(duration >= 3.0 for duration in elapsed)
