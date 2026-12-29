@@ -301,7 +301,8 @@ class UpstreamStatusProjector:
         with self._lock:
             self._flush_landing()
             self._media_records = records
-            self._media_error = error
+            # 可读目录中的全局告警也可能来自其他航次，由通信服务单独报告。
+            self._media_error = "" if records else error
             self._has_failed_images = False
             for record in records:
                 if record.get("kind") == "delivery_policy":
