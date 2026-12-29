@@ -34,6 +34,8 @@ from video_service.remote_ftp import RemoteFTP
 DEFAULT_DELIVERY_TIMEOUT_SECONDS = 600.0
 # Retry failed FTP transfers without holding up local processing or flight notices.
 REMOTE_FTP_RETRY_SECONDS = 5.0
+# A failed launch and an interrupted relay use the same per-aircraft retry interval.
+RELAY_RETRY_SECONDS = 3.0
 
 
 def load_settings(path=None):
@@ -390,65 +392,84 @@ class GroundMedia:
         session['output'] = base + '/rectified'
         metadata = {**session['metadata'], 'processing': session['options']}
         record_id = self.store.create_record(aircraft, session['session_id'], metadata=metadata)
-        session['record_id'] = record_id
         session['partial'] = str(self.root / 'staging' / f'{record_id}.mkv')
         session['record_started'] = None
         progress = self.root / f'{record_id}-record.progress'
         session['record_progress'] = progress
-        command = self.relay_command(base + '/raw', session['output'], progress,
-                                     session['intrinsics'], session['options'])
-        session['relay'] = self._spawn(command + ['--recording', session['partial']], aircraft + '-relay')
+        try:
+            command = self.relay_command(base + '/raw', session['output'], progress,
+                                         session['intrinsics'], session['options'])
+            session['relay'] = self._spawn(command + ['--recording', session['partial']], aircraft + '-relay')
+        except Exception as exc:
+            # No process owns this reservation. A recording row would block original fallback.
+            self.store.update(record_id, state='error', error=f'去畸变中继启动失败：{exc}')
+            raise
+        session['record_id'] = record_id
 
     def _paths(self):
         """Read ready MediaMTX paths from the loopback control API."""
         with urlopen(f"http://127.0.0.1:{self.config.get('mediamtx_api_port', 9997)}/v3/paths/list", timeout=2) as response:
             return {item['name']: item for item in json.load(response)['items'] if item.get('ready')}
 
+    def _poll_stream(self, aircraft, session, paths):
+        """Check one aircraft while holding the session lock."""
+        if time.time() < session['next_retry']:
+            return
+        if not session['relay']:
+            if f'{aircraft}/raw' in paths:
+                self._start_stream(session)
+            return
+        if session['relay'].poll() is not None:
+            failed = session['relay'].returncode != 0
+            self._finish_fragment(session, '去畸变进程退出，实时录像中断')
+            # A failed GPU recording remains a separate fragment; retry with software.
+            if failed:
+                session['options']['backend'] = 'cpu'
+            session['next_retry'] = time.time() + RELAY_RETRY_SECONDS
+            return
+        if not session['record_started'] and session['record_progress'].exists():
+            progress = session['record_progress'].read_text()
+            if re.search(r'frame=\s*[1-9]\d*', progress):
+                session['record_started'] = time.time()
+                delay = session['record_started'] - session['received_at']
+                if delay > 3:
+                    session['interruptions'].append(f'开始通知后约{delay:.1f}秒检测到录像进度，开头覆盖未保证')
+        if f'{aircraft}/raw' not in paths and time.time() - session['last_seen'] > 30:
+            self._finish(session, '飞机原始流和会话通知中断，结束状态未知')
+            self.sessions.pop(aircraft, None)
+            return
+        try:
+            notice = json.loads(status_path(session['output']).read_text())
+            if (notice.get('pid') == session['relay'].pid and notice.get('warning')
+                    and notice['warning'] not in session['interruptions']):
+                session['interruptions'].append(notice['warning'])
+        except (OSError, ValueError):
+            pass
+
     def _stream_loop(self):
-        """Reconnect interrupted publishers and preserve failure markers on each fragment."""
+        """Reconnect interrupted publishers without blocking other aircraft on a single failure."""
         while not self.stop.wait(0.5):
             try:
                 paths = self._paths()
                 self.public_stream.sync(paths)
+                errors = []
                 with self.lock:
                     for aircraft, session in list(self.sessions.items()):
-                        if time.time() < session['next_retry']:
-                            continue
-                        if not session['relay']:
-                            if f'{aircraft}/raw' in paths:
-                                self._start_stream(session)
-                            continue
-                        if session['relay'].poll() is not None:
-                            failed = session['relay'].returncode != 0
-                            self._finish_fragment(session, '去畸变进程退出，实时录像中断')
-                            # A failed GPU recording remains a separate fragment; retry with software.
-                            if failed:
-                                session['options']['backend'] = 'cpu'
-                            session['next_retry'] = time.time() + 3
-                            continue
-                        if not session['record_started'] and session['record_progress'].exists():
-                            progress = session['record_progress'].read_text()
-                            if re.search(r'frame=\s*[1-9]\d*', progress):
-                                session['record_started'] = time.time()
-                                delay = session['record_started'] - session['received_at']
-                                if delay > 3:
-                                    session['interruptions'].append(f'开始通知后约{delay:.1f}秒检测到录像进度，开头覆盖未保证')
-                        if f'{aircraft}/raw' not in paths and time.time() - session['last_seen'] > 30:
-                            self._finish(session, '飞机原始流和会话通知中断，结束状态未知')
-                            self.sessions.pop(aircraft, None)
-                            continue
                         try:
-                            notice = json.loads(status_path(session['output']).read_text())
-                            if (notice.get('pid') == session['relay'].pid and notice.get('warning')
-                                    and notice['warning'] not in session['interruptions']):
-                                session['interruptions'].append(notice['warning'])
-                        except (OSError, ValueError):
-                            pass
+                            self._poll_stream(aircraft, session, paths)
+                        except Exception as exc:
+                            if not session['relay']:
+                                session['next_retry'] = time.time() + RELAY_RETRY_SECONDS
+                            error = f'{aircraft} 录像中继异常：{exc}'
+                            if error not in session['interruptions']:
+                                session['interruptions'].append(error)
+                            errors.append(error)
+                            logging.warning('Media stream monitor: %s', error)
             except Exception as exc:
                 self._stream_error = str(exc)
                 logging.warning('Media stream monitor: %s', exc)
             else:
-                self._stream_error = ''
+                self._stream_error = '；'.join(errors)
 
     def _finish_fragment(self, session, error=''):
         """Finalize one interrupted fragment; never splice it into an apparently complete file."""
