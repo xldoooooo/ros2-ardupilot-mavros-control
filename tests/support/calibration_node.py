@@ -7,7 +7,7 @@ import pytest
 
 
 @pytest.fixture
-def calibration_node(avoidance_node, monkeypatch):
+def calibration_node(avoidance_node, monkeypatch, request):
     """Add calibration evidence and services, never emulate the onboard state machine."""
     from geometry_msgs.msg import PoseStamped, TwistStamped
     from mavros_msgs.srv import SetMode
@@ -17,6 +17,7 @@ def calibration_node(avoidance_node, monkeypatch):
     from guided_interfaces.msg import VideoCapture
 
     h = avoidance_node
+    external_bridge = getattr(request, "param", None) == "native_extnav"
     h.policy = "clear"
     h.claim_calibration, h.owner_requests = None, []
     h.starts, h.clears, h.stops, h.land_calls, h.captures = [], [], [], [], []
@@ -40,13 +41,14 @@ def calibration_node(avoidance_node, monkeypatch):
         original_pose_publish(message)
 
     monkeypatch.setattr(h.pubs["local_position/pose"], "publish", measured_pose)
-    pubs = {
-        "status": h.node.create_publisher(CorrectionStatus, "/correction_service/status", 10),
-        "extnav": h.node.create_publisher(ExtnavCorrectionStatus, "/extnav/correction_status", 10),
-        "pose": h.node.create_publisher(PoseStamped, "/extnav/pose_fcu", 10),
-        "velocity": h.node.create_publisher(TwistStamped, "/extnav/velocity_fcu", 10),
-        "raw": h.node.create_publisher(Odometry, "/odin1/odometry_highfreq", 10),
-    }
+    pubs = {"status": h.node.create_publisher(CorrectionStatus, "/correction_service/status", 10)}
+    if not external_bridge:
+        pubs.update({
+            "extnav": h.node.create_publisher(ExtnavCorrectionStatus, "/extnav/correction_status", 10),
+            "pose": h.node.create_publisher(PoseStamped, "/extnav/pose_fcu", 10),
+            "velocity": h.node.create_publisher(TwistStamped, "/extnav/velocity_fcu", 10),
+            "raw": h.node.create_publisher(Odometry, "/odin1/odometry_highfreq", 10),
+        })
 
     def owner(req, res):
         """Model an exclusive lease with release stopping any active service job."""
@@ -96,6 +98,11 @@ def calibration_node(avoidance_node, monkeypatch):
         if not h.publish_calibration:
             return
         stamp = h.node.get_clock().now().to_msg()
+        if external_bridge:
+            # Only the calibration service is doubled. The replay and extnav own all observations.
+            h.calibration.header.stamp = stamp
+            pubs["status"].publish(h.calibration)
+            return
         raw = Odometry()
         raw.header.stamp, raw.header.frame_id, raw.child_frame_id = stamp, "odom", "fcu"
         raw.pose.pose.position.x, raw.pose.pose.position.y = h.raw_xy
@@ -118,7 +125,7 @@ def calibration_node(avoidance_node, monkeypatch):
         if h.publish_velocity:
             pubs["velocity"].publish(velocity)
 
-    def finish():
+    def finish(*, ack=None):
         """Supply matching job/application/frozen-sample evidence, not a flight transition."""
         c, e = h.calibration, h.extnav
         c.state, c.active = c.STATE_SUCCEEDED, False
@@ -127,6 +134,10 @@ def calibration_node(avoidance_node, monkeypatch):
         c.window_revision += 1
         c.window_count += 1
         c.window_state = "valid"
+        if external_bridge:
+            c.extnav_revision = ack.revision
+            c.odin_session_id = c.window_odin_session_id = ack.odin_session_id
+            return
         e.revision += 1
         c.extnav_revision = e.revision
         e.correction_valid = e.final_sample_correction_valid = True
