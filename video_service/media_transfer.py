@@ -60,8 +60,9 @@ class UploadQueue:
     def _identify_owners(self, records):
         """Reuse the verified queue scan. The decision table is keyed only by session."""
         self._source_ids = {}
+        self._registered_sessions = set()
         for record in records:
-            self._track_source(record)
+            self._track_record(record)
         foreign = {r.get('session_id') for r in records
                    if r.get('aircraft_id') not in (None, '', self.aircraft_id)}
         # An unlabelled original or event alone is not evidence for the current profile.
@@ -81,8 +82,10 @@ class UploadQueue:
         self._blocked_paths = {r['path'] for r in records if r.get('session_id') in foreign
                                and r.get('path') and r.get('state') != 'cache_deleted'}
 
-    def _track_source(self, record):
-        """Several local sessions can share an immutable path, but none may unlink it alone."""
+    def _track_record(self, record):
+        """Track registered sessions and every live reference to their originals."""
+        if isinstance(record.get('session_id'), str):
+            self._registered_sessions.add(record['session_id'])
         path, key = record.get('path'), record.get('id')
         if not isinstance(path, str) or not path or not isinstance(key, str):
             return
@@ -135,20 +138,22 @@ class UploadQueue:
             with self.db:
                 self.db.execute('BEGIN IMMEDIATE')
                 self._refresh_owners()
-                if self._can_process(record):
-                    self._apply_delivery(record)
-                elif self.db.execute('SELECT 1 FROM uploads WHERE id=?', (record['id'],)).fetchone():
+                if (not self._can_process(record)
+                        and self.db.execute('SELECT 1 FROM uploads WHERE id=?', (record['id'],)).fetchone()):
                     # Keep new registrations, but never overwrite blocked history with a late ACK.
                     return
+                self._apply_delivery(record)
                 self._write_record(record)
 
     def _apply_delivery(self, record):
         """Let the latest terminal decision override any stale worker snapshot."""
-        if record['kind'] == 'event' or record['state'] == 'cache_deleted':
-            return None
         delivery = self.db.execute('SELECT state, error FROM delivery WHERE session_id=?',
                                    (record['session_id'],)).fetchone()
         if not delivery:
+            return None
+        if record['session_id'] not in self._registered_sessions:
+            raise RuntimeError(f"已有归属不明的交付决定，不能复用会话号 {record['session_id']}")
+        if record['kind'] == 'event' or record['state'] == 'cache_deleted' or not self._can_process(record):
             return None
         if delivery[0] == 'failed':
             record.update(state='needs_attention', error=delivery[1], retry_at=0)
@@ -161,7 +166,7 @@ class UploadQueue:
         """Write inside the caller's locked transaction, without an implicit intermediate commit."""
         self.db.execute('INSERT OR REPLACE INTO uploads VALUES (?, ?)',
                         (record['id'], json.dumps(record, ensure_ascii=False)))
-        self._track_source(record)
+        self._track_record(record)
         # A newly labelled sibling can establish ownership for an unlabelled original.
         if (self._indexable(record)
                 and (not self._blocked_sessions or record['session_id'] not in self._blocked_sessions)):
@@ -304,6 +309,9 @@ class UploadQueue:
                     return
                 self._refresh_owners()
                 if session_id in self._blocked_sessions:
+                    return
+                if session_id not in self._registered_sessions:
+                    logging.warning('没有对应的队列记录，已忽略交付决定：%s', session_id)
                     return
                 self.db.execute('INSERT OR REPLACE INTO delivery VALUES (?, ?, ?)',
                                 (session_id, state, str(reason)))
