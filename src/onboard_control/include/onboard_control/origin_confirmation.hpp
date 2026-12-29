@@ -163,7 +163,7 @@ public:
     const bool expired = std::chrono::duration<double>(now - pending_->started).count() >
       kConfirmationTimeoutSeconds;
     const bool matched = confirms(pending_->origin);
-    if (guarded && (!controls(pending_->command.source) || armed || rebooting)) {
+    if (guarded && (!controls(pending_->command) || armed || rebooting)) {
       reason = "原点确认取消，控制权或飞控状态已变化";
     } else if (guarded && !on_ground()) {
       if (!expired) {return {};}

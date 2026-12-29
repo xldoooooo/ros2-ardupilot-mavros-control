@@ -59,8 +59,14 @@ void OnboardControlNode::query_reboot_origin()
     [](rclcpp::Client<mavros_msgs::srv::CommandLong>::SharedFuture) {});
 }
 
+/** Recheck the admitting grant after origin preparation, before the irreversible request. */
 void OnboardControlNode::send_fcu_reboot()
 {
+  const auto & command = fcu_session_.command();
+  if (!command || !authority_.controls(command->source, command->lease_generation)) {
+    finish_reboot(false, "重启发送前控制权已释放、到期或更替，取消重启");
+    return;
+  }
   const auto generation = fcu_session_.mark_sent();
   auto request = std::make_shared<mavros_msgs::srv::CommandLong::Request>();
   request->command = kRebootCommand;
