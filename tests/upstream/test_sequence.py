@@ -8,10 +8,15 @@ from types import SimpleNamespace
 
 import pytest
 
-from ground_station_core.models import CommandResult, VehicleSnapshot
+from ground_station_core.models import CommandResult, FlightMode, VehicleSnapshot
+from ground_station_core.upstream.inspection import Failure, interruption_reason
+from ground_station_core.upstream.models import UpstreamAction, UpstreamCommand
+from ground_station_core.upstream.route_adapter import AdaptedRoute
 from ground_station_core.upstream.sequence import (
-    Abort, Action, CommandState, Complete, ExecutionPlan, FlightSequence, Progress, StationTask,
+    Abort, Action, CommandState, Complete, ExecutionPlan, FlightSequence, Progress, SequenceEnded,
+    StationTask, TaskSignal, WaypointsStopped,
 )
+from ground_station_core.waypoint_io import Waypoint
 
 
 def test_domain_imports_without_a_window_or_middleware():
@@ -141,3 +146,85 @@ def test_return_waits_for_hover_and_only_checks_hangar_on_next_refresh():
     assert seq.result(CommandResult(2, 5, "clear_abnormal", True, "完成")) == Complete(
         "异常已清除，允许发送待机 01"
     )
+
+
+@pytest.fixture
+def staged_task():
+    """不读适配文件，区分 02 的原始点和 03 插入的本地校准点。"""
+    task = StationTask()
+    points = (Waypoint(1, 2, 3, 0),)
+    stage = UpstreamCommand(
+        "client", "02", "接收", UpstreamAction.STAGE_WAYPOINTS, {}, points, (11,), ("A",),
+        command_id="stage",
+    )
+    run = UpstreamCommand(
+        "client", "03", "执行", UpstreamAction.EXECUTE_WAYPOINTS, {}, command_id="run",
+    )
+    route = AdaptedRoute("适配", points + (Waypoint(4, 5, 6, 0),), (11, 0), ("A", ""))
+    task.inspection.stage(stage, route)
+    return task, stage, run, route
+
+
+def test_replacement_edit_and_rejection_have_distinct_feedback_ownership(staged_task):
+    task, stage, run, route = staged_task
+    inspection = task.inspection
+    assert inspection.state.point_indexes == (11,)
+    assert inspection.mapping(2) == ((11, 0), ("A", ""))
+    assert list(task.editor_changed("编辑")) == [
+        Failure(stage, "航线已被修改", "编辑", True), TaskSignal.RELEASE_STANDBY, TaskSignal.INVALIDATE_ROUTE,
+    ]
+    assert inspection.state.route is None and "映射已失效" in inspection.state.route_error
+    inspection.local_order(3)
+    assert inspection.mapping(3) == ((1, 2, 3), ())
+    assert inspection.mapping(1) == ((1,), ())
+    inspection.stage(stage, route)
+    assert list(task.replace_route()) == [
+        Failure(stage, "航线已被替换", "收到新的 02 航线", True), TaskSignal.RELEASE_STANDBY,
+    ]
+    assert inspection.state.route is None and "尚未成功适配" in inspection.state.route_error
+    inspection.stage(stage, route)
+    assert list(task.reject(run, "预检失败")) == [
+        Failure(run, "航点检查未通过", "预检失败", True), TaskSignal.RELEASE_STANDBY,
+    ]
+    assert list(task.reject(run, "重试")) == []
+    assert inspection.state.route is route and inspection.state.route_error == "本轮巡检已结束"
+
+
+def test_ownership_is_consumed_before_feedback_and_ticket_released_afterwards(staged_task):
+    task, stage, run, route = staged_task
+    task.inspection.use_route(route)
+    seq = task.begin_inspection(run, ExecutionPlan(command_id="run"))
+    seq.begin_waypoints()
+    task.queued("waypoints")
+    task.bind_waypoints(7)
+    seq.submitted("waypoints", 7)
+    assert list(task.reject(stage, "忙")) == [Failure(stage, "航线未被接受", "忙", False)]
+    assert list(task.reject(run, "重复")) == []
+    effects = task.interrupt("地面站手动接管", "人工悬停")
+    assert next(effects) == Failure(run, "地面站手动接管", "人工悬停", True)
+    assert task.inspection.state.command is None and task.inspection.state.route_error == "本轮巡检已结束"
+    assert task.sequence is seq and task.commands.waypoint_ticket == 7
+    assert list(task.interrupt("机载连接中断", "掉线")) == []
+    assert next(effects) == WaypointsStopped("地面站手动接管")
+    assert task.commands == CommandState() and task.sequence is seq
+    assert next(effects) is TaskSignal.RELEASE_STANDBY
+    assert task.sequence is None
+    assert list(effects) == [SequenceEnded("inspection", 7, "人工悬停", True)]
+    assert list(task.session_ended("地面站已断开", "清理")) == []
+
+
+def test_interruption_priority_for_staged_and_airborne_tasks():
+    alarm = VehicleSnapshot(active_mode=FlightMode.FAILSAFE, status_message="保护中", lease_owner="other")
+    assert interruption_reason(alarm, None) == ("机载连接中断", "机载在线=False，飞控连接=False")
+    connected = replace(alarm, onboard_available=True, connected=True)
+    assert interruption_reason(connected, None) is None
+    assert interruption_reason(connected, "standby") is None
+    assert interruption_reason(connected, "land_pending") == ("失联保护", "保护中")
+    external = replace(connected, active_mode=FlightMode.IDLE, failsafe_reason="模式被外部切换")
+    assert interruption_reason(external, "land_pending") == ("外部接管", "模式被外部切换")
+    manual = replace(connected, active_mode=FlightMode.KEYBOARD, status_message="")
+    assert interruption_reason(manual, "land_pending") == ("地面站手动接管", "切换到键盘模式")
+    idle = replace(connected, active_mode=FlightMode.IDLE)
+    assert interruption_reason(idle, "land_pending") == ("控制权丢失", "租约持有者=other")
+    restored = replace(idle, control_authority=True)
+    assert interruption_reason(restored, "land_pending") == ("飞行意外结束", "未收到巡检降落终态，飞机已解除武装")

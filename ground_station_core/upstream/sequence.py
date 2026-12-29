@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from enum import Enum, auto
 from typing import Protocol
@@ -14,6 +15,8 @@ from ..models import (
     WaypointTrackingController,
 )
 from ..waypoint_io import RouteTag, Waypoint
+from .inspection import Failure, Inspection, failure_summary, interruption_reason
+from .models import UpstreamAction, UpstreamCommand
 
 
 @dataclass(frozen=True)
@@ -195,11 +198,165 @@ class FlightSequence:
         return Complete("已降落且位于机库阈值内")
 
 
+class TaskSignal(Enum):
+    """输出顺序与交互时机均属于业务语义，外部负责执行。"""
+
+    BLOCK_STANDBY = auto()
+    RELEASE_STANDBY = auto()
+    INVALIDATE_ROUTE = auto()
+
+
+@dataclass(frozen=True)
+class WaypointsStopped:
+    summary: str
+
+
+@dataclass(frozen=True)
+class SequenceEnded:
+    kind: str
+    ticket: int | None
+    reason: str
+    aborted: bool
+
+
+Notice = Failure | TaskSignal | WaypointsStopped | SequenceEnded
+
+
 class StationTask:
     """拥有一个窗口的命令生命周期；所有变更都在同一事件线程完成。"""
 
     def __init__(self) -> None:
         self._commands = CommandState()
+        self._sequence: FlightSequence | None = None
+        self._abnormal_return_latched = False
+        self.inspection = Inspection()
+
+    @property
+    def sequence(self) -> FlightSequence | None:
+        return self._sequence
+
+    @property
+    def inspecting(self) -> bool:
+        return self._sequence is not None and self._sequence.kind == "inspection"
+
+    def replace_route(self) -> Iterator[Notice]:
+        """先终结旧 02，再撤销执行副本。新 02 适配失败也不能回退。"""
+        yield from self.fail("航线已被替换", "收到新的 02 航线")
+        self.inspection.invalidate("本轮航线尚未成功适配，请重新下发 02")
+
+    def editor_changed(self, detail: str) -> Iterator[Notice]:
+        """手动修改保留当前表格，但 03 必须重新接收业务身份映射。"""
+        state = self.inspection.state
+        if state.route is None:
+            return
+        if state.command and state.command.command_no == "02":
+            yield from self.fail("航线已被修改", detail)
+        self.inspection.invalidate("本地航点已编辑，原上位机点号和照片映射已失效")
+        yield TaskSignal.INVALIDATE_ROUTE
+
+    def begin_inspection(self, command: UpstreamCommand, plan: ExecutionPlan) -> FlightSequence:
+        """起飞确认之前，03 接手本轮失败归属及执行副本。"""
+        self.inspection.execute(command)
+        self._sequence = FlightSequence("inspection", "takeoff", plan)
+        return self._sequence
+
+    def begin_return(self, kind: str, plan: ExecutionPlan) -> FlightSequence:
+        self._sequence = FlightSequence(kind, "waypoints_pending", plan)
+        return self._sequence
+
+    def landing_requested(self, command: UpstreamCommand, ticket: int) -> Iterator[Notice]:
+        """紧急降落继续跟踪至待机；普通降落在关联后即解除组合。"""
+        if command.action is UpstreamAction.EMERGENCY_LAND:
+            yield TaskSignal.BLOCK_STANDBY
+            plan = ExecutionPlan(
+                command_id=command.command_id, client_no=command.client_no, flight_type=command.flight_type,
+            )
+            self._sequence = FlightSequence("emergency", "land", plan, ticket=ticket)
+        else:
+            self._sequence = None
+            yield TaskSignal.RELEASE_STANDBY
+
+    def clear_alarm(self) -> None:
+        self._abnormal_return_latched = False
+
+    def abnormal_handled(self) -> bool:
+        """仿真异常可接手正在执行的返航或紧急降落，不覆盖在途票。"""
+        seq = self._sequence
+        if seq is not None and seq.kind in {"return", "low_power", "emergency"}:
+            seq.mark_abnormal()
+            self._abnormal_return_latched = True
+        return self._abnormal_return_latched
+
+    def abnormal_in_hangar(self, detail: str) -> Iterator[Notice]:
+        yield TaskSignal.BLOCK_STANDBY
+        yield from self.interrupt("飞行器异常", detail)
+        self._sequence = FlightSequence("abnormal", "standby", ExecutionPlan())
+        self._abnormal_return_latched = True
+
+    def return_submitted(self, kind: str, sequence: FlightSequence) -> bool:
+        """原有刷新完成后再判断是否已成功取得票据。"""
+        if kind == "abnormal" and sequence.ticket is not None:
+            self._abnormal_return_latched = True
+        return sequence.ticket is not None
+
+    def _report(self, failure: Failure | None) -> Iterator[Notice]:
+        """先让调用方尝试上报，再按此刻是否仍有组合决定解锁。"""
+        if failure is None:
+            return
+        yield failure
+        if failure.interrupt and self._sequence is None:
+            yield TaskSignal.RELEASE_STANDBY
+
+    def reject(self, command: UpstreamCommand, detail: str) -> Iterator[Notice]:
+        yield from self._report(self.inspection.reject(command, detail))
+
+    def fail(self, summary: str, detail: str) -> Iterator[Notice]:
+        yield from self._report(self.inspection.fail(summary, detail))
+
+    def interrupt(self, summary: str, detail: str) -> Iterator[Notice]:
+        """接管只终止巡检编排，不向飞控发操作，也不影响已落地的媒体任务。"""
+        if self.inspection.state.command is None:
+            return
+        sequence = self._sequence
+        yield from self.fail(summary, detail)
+        if sequence and sequence.kind == "inspection" and sequence.phase != "standby":
+            if sequence.phase == "waypoints" and self.interrupt_waypoints(sequence.ticket):
+                yield WaypointsStopped(summary)
+            elif sequence.phase in ("takeoff", "land") and sequence.ticket is not None:
+                self.discard(sequence.phase)
+            yield from self.abort(detail)
+
+    def observe(self, snapshot: VehicleSnapshot) -> Iterator[Notice]:
+        """由调用方先投影可靠终态，再处理可能永远没有终态的中断。"""
+        if self.inspection.state.command is None:
+            return
+        phase = self._sequence.phase if self.inspecting else None
+        reason = interruption_reason(snapshot, phase)
+        if reason is not None:
+            yield from self.interrupt(*reason)
+
+    def abort(self, reason: str) -> Iterator[Notice]:
+        """先消费失败归属，再清除当前轮次、解锁待机并通知界面。"""
+        sequence = self._sequence
+        if sequence and sequence.kind == "inspection":
+            yield from self.fail(failure_summary(reason, sequence.phase), reason)
+        yield from self._end(sequence, reason, aborted=True)
+
+    def complete(self, reason: str) -> Iterator[Notice]:
+        yield from self._end(self._sequence, reason, aborted=False)
+
+    def _end(self, sequence: FlightSequence | None, reason: str, *, aborted: bool) -> Iterator[Notice]:
+        self._sequence = None
+        yield TaskSignal.RELEASE_STANDBY
+        yield SequenceEnded(
+            sequence.kind if sequence else "upstream", sequence.ticket if sequence else None, reason, aborted,
+        )
+
+    def session_ended(self, summary: str, detail: str) -> Iterator[Notice]:
+        """保持当前会话清理边界；不能推测未决飞控命令的远端结果。"""
+        yield from self.fail(summary, detail)
+        self._sequence = None
+        self.clear_alarm()
 
     @property
     def commands(self) -> CommandState:
