@@ -197,6 +197,8 @@ class UploadQueue:
         path = Path(path).resolve()
         if not path.is_file():
             raise FileNotFoundError(path)
+        # A new recorder can reuse the name before its own queue entry is committed.
+        source = path.stat()
         session_id = safe_component(session_id)
         with self.lock:
             # Repeated enqueue of the same finalized pathname is one business file.
@@ -211,7 +213,8 @@ class UploadQueue:
             self._save(dict(id=record_id, aircraft_id=self.aircraft_id, session_id=session_id,
                             kind=kind, path=str(path), metadata=metadata or {}, state='held' if held else 'queued',
                             created_at=time.time(), attempts=0, retry_at=0, error='',
-                            size=0, sha256='', acknowledged_at=None))
+                            size=source.st_size, source_mtime_ns=source.st_mtime_ns,
+                            sha256='', acknowledged_at=None))
         self.wake.set()
         return record_id
 
@@ -361,6 +364,16 @@ class UploadQueue:
         """Build a configured remote pathname from validated identity components."""
         return str(PurePosixPath(self.remote_root).joinpath(*parts))
 
+    @staticmethod
+    def _verify_source(record, info):
+        """Recheck the fingerprint when available. Older unsent files had no timestamp."""
+        if not record.get('sha256') and record.get('source_mtime_ns') is None:
+            return
+        if info.st_size != record['size'] or info.st_mtime_ns != record.get('source_mtime_ns'):
+            if record.get('sha256'):
+                raise OSError('Finalized upload source changed after its first attempt')
+            raise OSError('Finalized upload source changed after enqueue')
+
     def _upload(self, record):
         """Copy the complete payload first and publish its manifest with remote rename."""
         if not self._can_process(record):
@@ -382,13 +395,11 @@ class UploadQueue:
         else:
             source = Path(record['path'])
             before = source.stat()
+            self._verify_source(record, before)
             sha256 = record['sha256'] or file_hash(source)
             after = source.stat()
             if before.st_size != after.st_size or before.st_mtime_ns != after.st_mtime_ns:
                 raise OSError('Media changed while hashing; enqueue only finalized files')
-            if record['sha256'] and (after.st_size != record['size'] or
-                                    after.st_mtime_ns != record.get('source_mtime_ns')):
-                raise OSError('Finalized upload source changed after its first attempt')
             filename = record['id'] + source.suffix.lower()
             safe_component(filename)
             record.update(size=after.st_size, sha256=sha256, source_mtime_ns=after.st_mtime_ns)
@@ -464,10 +475,16 @@ class UploadQueue:
                     return False
                 try:
                     if record['path']:
-                        Path(record['path']).unlink(missing_ok=True)
+                        source = Path(record['path'])
+                        self._verify_source(record, source.stat())
+                        source.unlink(missing_ok=True)
+                except FileNotFoundError:
+                    pass
                 except OSError as error:
-                    record['error'] = f'Cannot clean acknowledged cache: {error}'
-                    self._write_record(record)
+                    message = f'Cannot clean acknowledged cache: {error}'
+                    if record.get('error') != message:
+                        record['error'] = message
+                        self._write_record(record)
                     return False
                 record.update(state='cache_deleted', error='')
                 self._write_record(record)
