@@ -1,6 +1,7 @@
 """Check media history and session notices over isolated loopback HTTP."""
 
 from contextlib import closing, contextmanager
+from datetime import datetime
 from http.server import ThreadingHTTPServer
 import json
 import threading
@@ -484,3 +485,19 @@ def test_restart_uses_latest_recoverable_session(tmp_path, witness):
         expected = 'later' if witness else 'local'
         assert media.sessions['uav002']['session_id'] == expected
         assert {'local', 'later'} <= service._session_ids
+
+
+@pytest.mark.integration
+def test_new_round_reserves_preexisting_orphan_decision_id(tmp_path):
+    """Do not choose a session ID still occupied only by an old decision."""
+    candidate = 'mission-20261027-123456'
+    with closing(UploadQueue(tmp_path / 'air', 'simulation', 'unused', '/offline')) as previous:
+        with previous.db:
+            previous.db.execute('INSERT INTO delivery VALUES (?, ?, ?)', (candidate, 'ready', ''))
+    with receiver(tmp_path) as (media, url), sender(tmp_path, url) as service:
+        with patch('video_service.onboard_media.datetime') as clock:
+            clock.now.return_value = datetime(2026, 10, 27, 12, 34, 56)
+            assert service.begin('current')
+        assert service.session['session_id'] == 'mission-20261027-123457'
+        assert media.sessions['uav002']['session_id'] == service.session['session_id']
+        assert list(service.queue.db.execute('SELECT * FROM delivery')) == [(candidate, 'ready', '')]
