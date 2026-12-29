@@ -105,7 +105,7 @@ void OnboardControlNode::observe_fcu_clock(const mavros_msgs::msg::TimesyncStatu
   // never represented as disconnected. Late interval replies cannot advance a new chain.
   fcu_session_.invalidate_session();
   thrust_parameters_.reset(fcu_session_.detected());
-  message_intervals_.reset();
+  stop_message_rates("飞控已重启，之前的消息频率配置失效", true);
   origin_confirmation_.invalidate();
   fcu_.revoke_ground_after_boot();
   measurements_.invalidate_after_boot();

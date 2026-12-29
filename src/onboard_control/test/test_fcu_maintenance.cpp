@@ -60,15 +60,15 @@ TEST(MessageIntervals, ManualTicketJoinsOneRequiredChainAndOptionalFeedbackNever
     auto next = intervals.acknowledge(1, 1, yes);
     ASSERT_EQ(next.action, Action::kSend);
     EXPECT_EQ(next.stream.id, id);
-    EXPECT_FALSE(next.ticket);
+    EXPECT_TRUE(next.tickets.empty());
     EXPECT_FALSE(intervals.configured());
   }
   auto final = intervals.acknowledge(1, 1, yes);
   ASSERT_EQ(final.action, Action::kComplete);
   EXPECT_EQ(final.stream.id, 83U);
   EXPECT_EQ(final.stream.hz, 50.0F);
-  ASSERT_TRUE(final.ticket);
-  EXPECT_EQ(final.ticket->sequence, rates.sequence);
+  ASSERT_EQ(final.tickets.size(), 1U);
+  EXPECT_EQ(final.tickets.front().sequence, rates.sequence);
   EXPECT_TRUE(intervals.configured());
   EXPECT_EQ(intervals.request(rates), Admission::kConfigured);
   EXPECT_FALSE(intervals.start_automatic(start + 1h, yes));
@@ -81,7 +81,7 @@ TEST(MessageIntervals, OnlyRejectedAutomaticSetupNeedsRetryDelayAndResetDropsOld
   ASSERT_TRUE(intervals.start_automatic(start, yes));
   auto rejected = intervals.acknowledge(1, 1, no);
   EXPECT_EQ(rejected.action, Action::kRejected);
-  EXPECT_FALSE(rejected.ticket);
+  EXPECT_TRUE(rejected.tickets.empty());
   EXPECT_FALSE(intervals.start_automatic(start + 5s - 1ns, yes));
   EXPECT_TRUE(intervals.start_automatic(start + 5s, yes));
   EXPECT_FALSE(intervals.start_automatic(start + 1h, yes));
@@ -96,7 +96,8 @@ TEST(MessageIntervals, OnlyRejectedAutomaticSetupNeedsRetryDelayAndResetDropsOld
   EXPECT_EQ(intervals.request(rates), Admission::kJoin);
   rejected = intervals.acknowledge(2, 2, no);
   ASSERT_EQ(rejected.action, Action::kRejected);
-  ASSERT_TRUE(rejected.ticket);
+  ASSERT_EQ(rejected.tickets.size(), 1U);
+  EXPECT_EQ(rejected.tickets.front().sequence, rates.sequence);
   EXPECT_EQ(rejected.stream.id, 31U);
   EXPECT_EQ(intervals.request(rates), Admission::kStart);
 }

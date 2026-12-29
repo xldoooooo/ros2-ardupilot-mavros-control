@@ -449,7 +449,7 @@ void OnboardControlNode::on_fcu_state(
     fcu_.forget_landing_on_disconnect();
     thrust_parameters_.reset();
     // Message intervals are runtime FCU state and must be re-applied after reconnection.
-    message_intervals_.reset();
+    stop_message_rates("飞控连接中断，消息频率配置未确认", true);
     fcu_.invalidate_battery();
     // 已知断线时不得用 MAVROS 上一条 FCU 会话的 transient 缓存确认请求。
     origin_confirmation_.disconnected(edge.disconnected, [this](const CommandIdentity & command) {
@@ -1826,11 +1826,7 @@ void OnboardControlNode::run_status_maintenance(const SteadyTime & now, std::siz
   origin_tick(now);
   reboot_tick(now);
   maintain_parameters(now);
-  if (fcu_.state().connected && message_intervals_.start_automatic(
-      now, [this] {return message_interval_client_->service_is_ready();}))
-  {
-    send_message_rate(MessageIntervals::first());
-  }
+  maintain_message_rates(now);
   if (publisher_count > 1U) {
     ++conflict_observations_;
   } else {

@@ -225,6 +225,8 @@ private:
   // Maintenance services are serialized independently of flight tasks.
   void configure_message_rates(const CommandIdentity & command, FlightCommand::Response & response);
   void send_message_rate(MessageIntervals::Interval stream);
+  void stop_message_rates(const std::string & reason, bool reset_session);
+  void maintain_message_rates(SteadyTime now);
   void maintain_parameters(SteadyTime now);
   bool sync_hover_throttle(double value);
   void report_thrust_update(Thrust::Update update, const std::string & name = {});
@@ -485,6 +487,13 @@ private:
   bool failsafe_land_requested_{false};
 
   // MAVLink message-rate setup runs independently from flight-mode transitions.
+  // A transport ID removes unanswered requests. The dispatch time also identifies queued callbacks.
+  struct MaintenanceCall
+  {
+    std::int64_t id;
+    SteadyTime sent;
+  };
+  std::optional<MaintenanceCall> interval_call_;
   MessageIntervals message_intervals_;
   Thrust thrust_parameters_;
   bool priority_parameter_reads_{true};
