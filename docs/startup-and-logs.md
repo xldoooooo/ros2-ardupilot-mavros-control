@@ -11,7 +11,7 @@ V5 默认展开事件日志，点底部标题可折叠或切换到上位机通�
 “开机自启”沿用当前用户的 `~/.config/autostart/ros2-ardupilot-ground-station.desktop`。
 启用后登录 Ubuntu 桌面会启动 V5。无人值守开机需系统配置桌面自动登录。
 应用菜单入口由 `scripts/ground/setup_ground_station.sh` 安装，也可单独运行
-`.venv/bin/python -m ground_station_core.startup` 更新，不会启动飞机。重装时仅清理本工作区原样生成的旧菜单，将对应的已启用登录项迁到 V5。未启用时保持关闭，手改、链接及其他工作区的旧入口均保持原样。
+`.venv/bin/python -m ground_station_core.startup` 更新，不会启动飞机。重装时仅清理本工作区原样生成的旧菜单，将对应的已启用登录项迁到 V5。未启用时保持关闭，遇到手改项、链接或其他工作区的入口时保留文件并提示。若 V5 菜单本身已被占用，本次不迁移，仍可直接用脚本启动。
 
 “自动连接飞机”及已确认的 GPS 原点保存到本机 `config/ground/startup.json`。
 程序启动、首次连接失败和飞机重新上线时均自动尝试正式实机连接；不会自动解锁、起飞或恢复旧航点任务。

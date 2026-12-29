@@ -6,6 +6,7 @@ import json
 import logging
 import math
 import os
+import stat
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -80,24 +81,51 @@ def _desktop_contents() -> str:
     )
 
 
+def _old_shortcut(contents: str) -> str:
+    """只用于逐字节识别同一工作区旧安装器生成的入口。"""
+    return (contents.replace("地面站（新版 V5）", "地面站（旧版）")
+            .replace('/start_ground_v5.sh"\n', '/start_ground_all.sh"\n')
+            .replace(f"StartupWMClass={V5_DESKTOP_ID}\n", f"StartupWMClass={DESKTOP_ID}\n"))
+
+
+def _check_shortcut(path: Path, allowed: tuple[bytes, ...]) -> bytes | None:
+    """只接受本用户的独立常规文件。改过、跨工作区或链接的入口不归安装器维护。"""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if (stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_nlink == 1
+            and info.st_size in {len(data) for data in allowed}):
+        data = path.read_bytes()
+        if data in allowed:
+            return data
+    raise FileExistsError(f"已保留非本工作区管理的桌面入口 {path}，请检查后手动处理")
+
+
+def _write_shortcut(path: Path, data: bytes, *, previous: bytes | None = None) -> None:
+    """先写完整的临时文件。初装独占创建，只有已确认的旧登录项才可换入。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=path.parent) as folder:
+        temporary = Path(folder) / path.name
+        temporary.write_bytes(data)
+        if previous is None:
+            path.hardlink_to(temporary)
+        elif _check_shortcut(path, (previous,)) is not None:
+            temporary.replace(path)
+
+
 def _migrate_shortcuts(directory: Path, contents: str) -> None:
-    """只识别同一目录旧安装器原样生成的文件，保留手动修改及其他工作区的入口。"""
-    previous = (contents.replace("地面站（新版 V5）", "地面站（旧版）")
-                .replace('/start_ground_v5.sh"\n', '/start_ground_all.sh"\n')
-                .replace(f"StartupWMClass={V5_DESKTOP_ID}\n", f"StartupWMClass={DESKTOP_ID}\n"))
+    """安装 V5 成功后移除原菜单；仅替换已启用的原登录项。"""
+    previous = _old_shortcut(contents).encode()
     menu = directory / f"{DESKTOP_ID}.desktop"
     for path in (menu, autostart_path()):
         try:
-            if path.is_symlink() or not path.is_file() or path.read_bytes() != previous.encode():
+            if _check_shortcut(path, (previous, contents.encode())) != previous:
                 continue
             if path == menu:
                 path.unlink()
-                continue
-            # 原登录项保持启用。原子换入，不跟随链接或截断原件。
-            with TemporaryDirectory(dir=path.parent) as folder:
-                temporary = Path(folder) / path.name
-                temporary.write_text(contents, encoding="utf-8")
-                temporary.replace(path)
+            else:
+                _write_shortcut(path, contents.encode(), previous=previous)
         except OSError as error:
             logging.warning("无法更新桌面入口 %s，请检查该文件：%s", path, error)
 
@@ -106,9 +134,9 @@ def install_desktop_launcher() -> Path:
     """安装当前用户的应用菜单入口，无需 sudo 或启动地面站。"""
     data_home = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share"))
     path = data_home / "applications" / f"{V5_DESKTOP_ID}.desktop"
-    path.parent.mkdir(parents=True, exist_ok=True)
     contents = _desktop_contents()
-    path.write_text(contents, encoding="utf-8")
+    if _check_shortcut(path, (contents.encode(),)) is None:
+        _write_shortcut(path, contents.encode())
     _migrate_shortcuts(path.parent, contents)
     return path
 
@@ -116,12 +144,17 @@ def install_desktop_launcher() -> Path:
 def set_login_autostart(enabled: bool) -> None:
     """只安装或移除本项目的用户登录自启项，不修改系统登录方式。"""
     path = autostart_path()
+    contents = _desktop_contents()
+    previous = _check_shortcut(path, (contents.encode(), _old_shortcut(contents).encode()))
     if enabled:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(_desktop_contents(), encoding="utf-8")
-    else:
+        if previous != contents.encode():
+            _write_shortcut(path, contents.encode(), previous=previous)
+    elif previous is not None:
         path.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":
-    print(install_desktop_launcher())
+    try:
+        print(install_desktop_launcher())
+    except FileExistsError as exc:
+        logging.warning("未安装应用菜单，仍可从项目脚本启动地面站。%s", exc)
