@@ -314,13 +314,19 @@ def test_unconfirmed_exit_protects_staging_until_a_late_exit(media, failure, mon
     media.store.max_bytes = 1
     with monkeypatch.context() as fault:
         fault.setattr(ground_media, 'stop_process', Mock(side_effect=failure))
-        media.session(end)
-        _wait_for(lambda: media.store.get(record_id)['state'] == 'error')
+        with media.lock:
+            media.session(end)
+            task = media._closing_relays['uav002'][1]
+        task.result(timeout=2)
+    assert media.store.get(record_id)['state'] == 'error'
+    if isinstance(failure, OSError):
+        relay.poll.side_effect = OSError('still unavailable')
     media._finalize_uploaded_videos()
     assert media.delivery_status('uav002', 'old')['state'] == 'fallback'
     with pytest.raises(ValueError, match='active media'):
         media.store.delete(record_id)
     assert media.store.cleanup() == [] and target.exists()
+    relay.poll.side_effect = None
     relay.poll.return_value = -9
     media._finalize_uploaded_videos()
     assert media.store.cleanup() == [record_id] and not target.exists()
