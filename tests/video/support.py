@@ -1,10 +1,19 @@
-"""Shared local-rsync and camera-calibration helpers for the video test group."""
+"""Shared local transfer, historical queue and calibration fixtures for video tests."""
 
+import json
 import shlex
 
 import yaml
 
 from video_service.media_transfer import UploadQueue
+
+
+def replace_upload(queue, record):
+    """Model an older writer changing identity or format outside the current progress API."""
+    with queue.db:
+        result = queue.db.execute('UPDATE uploads SET data=? WHERE id=?',
+                                  (json.dumps(record, ensure_ascii=False), record['id']))
+        assert result.rowcount == 1
 
 
 class LocalQueue(UploadQueue):

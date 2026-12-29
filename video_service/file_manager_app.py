@@ -71,7 +71,6 @@ from PySide6.QtWidgets import (
 
 from ground_station_core.qt_ui import active_theme
 from ground_station_core.qt_ui.window_chrome import ShadowWindowChromeMixin
-from ground_station_core.startup import using_legacy_ui
 from video_service.relay_config import project_path
 
 COLORS = active_theme.COLORS
@@ -202,8 +201,7 @@ QLabel#mediaStatus[tone="bad"] {{
 }}
 QProgressBar#mediaStorage {{ min-height: 6px; }}
 """
-if not using_legacy_ui():
-    _FILE_STYLES += f"""
+_FILE_STYLES += f"""
     QFrame#mediaToolbar, QFrame#mediaFooter, QLabel#mediaPreview, QLabel#mediaNote {{
         border-radius: {active_theme.CONTROL_RADIUS}px;
     }}
@@ -827,7 +825,6 @@ class FileManagerWindow(ShadowWindowChromeMixin, QMainWindow):
         """构建窗口，启动按需读取和后台轮询。"""
         super().__init__(parent)
         self._embedded = embedded
-        self._legacy = using_legacy_ui()
         self._inventory = _Inventory((), (), (), ())
         self._received = False
         self._visible_tasks: tuple[_Task, ...] = ()
@@ -897,28 +894,22 @@ class FileManagerWindow(ShadowWindowChromeMixin, QMainWindow):
         body.addWidget(self._task_card)
         body.addWidget(self._build_files(), 1)
         detail = self._build_detail()
-        if self._legacy:
-            body.addWidget(detail)
-        else:
-            # 保留三栏和底栏，仅让长文件名和较高的预览在右栏内部滚动。
-            self._detail_scroll = QScrollArea()
-            self._detail_scroll.setFrameShape(QFrame.Shape.NoFrame)
-            self._detail_scroll.setWidgetResizable(True)
-            self._detail_scroll.setWidget(detail)
-            body.addWidget(self._detail_scroll)
-        if self._legacy:
-            page.addLayout(body, 1)
-        else:
-            # 低矮的嵌入页可纵向滚动内容区，地址栏与底栏不参与滚动。
-            surface = QWidget()
-            surface.setLayout(body)
-            body.setContentsMargins(0, 0, 0, 0)
-            surface.setMinimumHeight(225)
-            scroll = QScrollArea()
-            scroll.setFrameShape(QFrame.Shape.NoFrame)
-            scroll.setWidgetResizable(True)
-            scroll.setWidget(surface)
-            page.addWidget(scroll, 1)
+        # 保留三栏和底栏，仅让长文件名和较高的预览在右栏内部滚动。
+        self._detail_scroll = QScrollArea()
+        self._detail_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._detail_scroll.setWidgetResizable(True)
+        self._detail_scroll.setWidget(detail)
+        body.addWidget(self._detail_scroll)
+        # 低矮的嵌入页可纵向滚动内容区，地址栏与底栏不参与滚动。
+        surface = QWidget()
+        surface.setLayout(body)
+        body.setContentsMargins(0, 0, 0, 0)
+        surface.setMinimumHeight(225)
+        scroll = QScrollArea()
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(surface)
+        page.addWidget(scroll, 1)
         page.addWidget(self._build_footer())
         self.setCentralWidget(root)
         self._update_actions()
@@ -926,7 +917,7 @@ class FileManagerWindow(ShadowWindowChromeMixin, QMainWindow):
     def resizeEvent(self, event) -> None:
         """高缩放时按逻辑宽度分配三栏，完整保留底栏按钮。"""
         super().resizeEvent(event)
-        detail = getattr(self, "_detail_scroll", None) or getattr(self, "_legacy_detail", None)
+        detail = getattr(self, "_detail_scroll", None)
         if detail is None:
             return
         width = self.contentsRect().width()
@@ -984,7 +975,7 @@ class FileManagerWindow(ShadowWindowChromeMixin, QMainWindow):
         self.date.currentIndexChanged.connect(self._filter_records)
         # 为完整中文选项和日期预留边距，覆盖 Qt 对自绘箭头的最小尺寸估算。
         for combo, width in ((self.aircraft, 108), (self.date_kind, 110), (self.date, 130)):
-            combo.setMinimumWidth(width if self._legacy else width - 16)
+            combo.setMinimumWidth(width - 16)
             row.addWidget(combo)
         self.available = QPushButton("仅可下载")
         row.addWidget(self.available)
@@ -1034,11 +1025,10 @@ class FileManagerWindow(ShadowWindowChromeMixin, QMainWindow):
         self.files = self._table(self.file_model, "mediaFiles", 40)
         self.files.horizontalHeader().setDefaultAlignment(_ALIGN.AlignLeft | _ALIGN.AlignVCenter)
         # 最窄窗口保留图标和文件类型的阅读空间，超出部分沿用表格横向滚动。
-        if not self._legacy or not self._embedded:
-            self.files.horizontalHeader().setMinimumSectionSize(88)
-            self.task_title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-            self.task_summary.setWordWrap(True)
-            self.files.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.files.horizontalHeader().setMinimumSectionSize(88)
+        self.task_title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.task_summary.setWordWrap(True)
+        self.files.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.files.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         for column, width in ((1, 78), (2, 100), (3, 140)):
             self.files.horizontalHeader().setSectionResizeMode(column, QHeaderView.ResizeMode.Interactive)
@@ -1057,27 +1047,8 @@ class FileManagerWindow(ShadowWindowChromeMixin, QMainWindow):
     def _build_detail(self) -> QFrame:
         """显示选中媒体的缩略图、标识、状态和文件操作。"""
         card, pane = self._card()
-        actions_pane = pane
-        if self._legacy:
-            card.setFixedWidth(330)
-            if not self._embedded:
-                # 旧窗独立运行时，长文件名和告警只滚动详情，底部操作始终可用。
-                self._legacy_detail = card
-                scroll = QScrollArea()
-                scroll.setFrameShape(QFrame.Shape.NoFrame)
-                scroll.setWidgetResizable(True)
-                content = QWidget()
-                pane = QVBoxLayout(content)
-                pane.setContentsMargins(0, 0, 0, 0)
-                pane.setSpacing(4)
-                scroll.setWidget(content)
-                scroll.viewport().setAutoFillBackground(False)
-                content.setAutoFillBackground(False)
-                actions_pane.addWidget(scroll, 1)
         pane.addWidget(self._label("文件预览", "cardTitle"))
         self.preview = self._label("请选择文件", "mediaPreview")
-        if self._legacy:
-            self.preview.setFixedSize(300, 175)
         self.preview.setAlignment(_ALIGN.AlignCenter)
         self.preview.setWordWrap(True)
         pane.addWidget(self.preview)
@@ -1116,10 +1087,8 @@ class FileManagerWindow(ShadowWindowChromeMixin, QMainWindow):
         menu.addSeparator()
         self.delete_action = menu.addAction("删除…", self._delete_file)
         self.more_button.setMenu(menu)
-        if self._legacy and not self._embedded:
-            pane.addStretch()
-        actions_pane.addLayout(actions)
-        actions_pane.addStretch()
+        pane.addLayout(actions)
+        pane.addStretch()
         return card
 
     def _build_footer(self) -> QFrame:
@@ -1141,10 +1110,9 @@ class FileManagerWindow(ShadowWindowChromeMixin, QMainWindow):
         row.addStretch()
         self.refresh_status = self._label("正在连接媒体后台…", "mediaDetail")
         self.refresh_status.setWordWrap(True)
-        if not self._legacy:
-            self.refresh_status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-            self.refresh_status.setAlignment(_ALIGN.AlignRight | _ALIGN.AlignVCenter)
-        row.addWidget(self.refresh_status, 0 if self._legacy else 1)
+        self.refresh_status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.refresh_status.setAlignment(_ALIGN.AlignRight | _ALIGN.AlignVCenter)
+        row.addWidget(self.refresh_status, 1)
         self.storage_button = self._button(row, "打开存储目录", self._open_storage_directory)
         pane.addLayout(row)
         operations = QHBoxLayout()

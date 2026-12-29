@@ -16,9 +16,7 @@
 bash scripts/ground/start_ground_all.sh
 ```
 
-默认启动旧版。也可以在应用菜单选择旧版或新版 V5，或分别运行 `./scripts/ground/start_ground_legacy.sh` 和 `./scripts/ground/start_ground_v5.sh`。切换前请先退出当前版本。
-
-只使用新版时可运行 `./scripts/ground/setup_ground_station.sh --ui v5`，再从新版入口启动。V5 的内嵌预览和 SITL 无需 RViz2。
+地面站使用 V5，也可从应用菜单或 `./scripts/ground/start_ground_v5.sh` 启动。航线预览内嵌在主窗中，地面站和本地 SITL 无需 RViz2。
 
 安装脚本建立项目 `.venv`、构建 ROS 包并执行检查。独立媒体服务和本地 SITL 的安装见部署指南；桌面登录自启和自动连接飞机的配置见[启动与日志](docs/startup-and-logs.md)。
 

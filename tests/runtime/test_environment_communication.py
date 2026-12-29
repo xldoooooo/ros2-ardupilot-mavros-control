@@ -20,10 +20,10 @@ from ground_station_core.config import (
     SIMULATION_DISCOVERY_RANGE,
     SIMULATION_DOMAIN_ID,
 )
-from ground_station_core.environment import EnvironmentInitializer
+from ground_station_core.environment import EnvironmentInitializer, _PreflightFailed
 from ground_station_core.event_log import EventLog, LogLevel
 from ground_station_core.models import VehicleSnapshot
-from ground_station_core.process_manager import CleanupReport
+from ground_station_core.process_manager import CleanupReport, ProcessSupervisor
 
 
 class _TrackingSupervisor:
@@ -99,39 +99,6 @@ class _SimulationSupervisor(_TrackingSupervisor):
             running=True,
             log_path=Path(f"/tmp/{name}.log"),
         )
-
-
-class _PreviewSupervisor(_TrackingSupervisor):
-    """记录 RViz 复用/启动及其显式 ROS 传输环境。"""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.records: dict[str, object] = {}
-        self.start_calls: list[tuple[str, tuple[str, ...], dict[str, object]]] = []
-        self.named_terminate_calls: list[str] = []
-
-    def get(self, name: str) -> object | None:
-        """返回指定模拟进程记录。"""
-        return self.records.get(name)
-
-    def start(self, name, command, **kwargs) -> object:
-        """记录 launch 命令和环境，并返回稳定存活的进程。"""
-        record = SimpleNamespace(
-            name=str(name),
-            running=True,
-            has_child_argument=Mock(return_value=True),
-            log_path=Path(f"/tmp/{name}.log"),
-        )
-        self.records[str(name)] = record
-        self.start_calls.append(
-            (str(name), tuple(str(part) for part in command), dict(kwargs))
-        )
-        return record
-
-    def terminate(self, name: str) -> None:
-        """只删除选定预览记录，保留其他受管进程。"""
-        self.named_terminate_calls.append(name)
-        self.records.pop(name, None)
 
 
 class _DiagnosticRos:
@@ -376,17 +343,67 @@ def test_same_gui_switches_from_simulation_domain_to_hardware_domain() -> None:
     assert ros.domain_id == HARDWARE_DOMAIN_ID
 
 
+@pytest.mark.parametrize("failure", ["sitl", "mavproxy", "probe", "apm", "params", "packages", "tcp"])
+def test_simulation_reports_first_failure_before_starting_later_steps(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, failure: str,
+) -> None:
+    """V5 按既有顺序拒绝缺依赖；只有检查通过后才清理旧环境并等待 SITL。"""
+    import ground_station_core.environment as env
+
+    ros = _SimulationRos(EventLog())
+    supervisor = _SimulationSupervisor()
+    initializer = EnvironmentInitializer(ros, supervisor)
+    vehicle = tmp_path / "sim_vehicle.py"
+    proxy = tmp_path / "mavproxy.py"
+    apm = tmp_path / "apm.yaml"
+    params = tmp_path / "control.yaml"
+    monkeypatch.setattr(env, "find_sim_vehicle", lambda: None if failure == "sitl" else vehicle)
+    monkeypatch.setattr(env, "find_mavproxy", lambda: None if failure in {"sitl", "mavproxy"} else proxy)
+    monkeypatch.setattr(env, "ardupilot_root", lambda _: tmp_path)
+    monkeypatch.setattr(env, "mavros_apm_config", lambda: apm)
+    monkeypatch.setattr(env, "ONBOARD_PARAM_FILE", params)
+    monkeypatch.setattr(env, "ros_setup_files", lambda: ())
+    if failure in {"params", "packages", "tcp"}:
+        apm.touch()
+    if failure in {"packages", "tcp"}:
+        params.touch()
+    if failure == "probe":
+        supervisor.run_checked = Mock(return_value=SimpleNamespace(returncode=1, stdout="bad proxy"))
+    if failure == "packages":
+        # 并行探测同时失败时，仍应报告清单中排在首位的依赖。
+        supervisor.run_checked = Mock(side_effect=lambda argv, **_: SimpleNamespace(
+            returncode=int(argv[-1] != "--version"), stdout="unavailable"))
+    initializer._wait_tcp = Mock(return_value=False)
+    expected = {
+        "sitl": "未找到 sim_vehicle.py，请配置 ArduPilot PATH",
+        "mavproxy": ("未找到 mavproxy.py；请重新执行 scripts/ground/setup_ground_station.sh --ui v5，"
+                     "或设置 GROUND_STATION_MAVPROXY"),
+        "probe": "MAVProxy 运行检查失败: bad proxy",
+        "apm": f"MAVROS 参数文件不存在: {apm}",
+        "params": f"机载控制参数不存在: {params}",
+        "packages": "ROS 包 mavros 不可用: unavailable",
+        "tcp": "SITL 未开放 TCP 5762；日志: /tmp/sitl.log",
+    }
+    with pytest.raises(RuntimeError if failure == "tcp" else _PreflightFailed) as error:
+        initializer._simulation_workflow(lambda *_: None)
+    assert str(error.value) == expected[failure]
+    assert supervisor.sequence == (["start:sitl"] if failure == "tcp" else [])
+    assert supervisor.terminate_calls == int(failure == "tcp")
+    assert initializer._wait_tcp.call_count == int(failure == "tcp")
+    assert ros.calls == ([
+        ("disable_remote_logs", None), ("release_control", 1.0),
+        ("mark_environment_stopped", None), ("enable_control", None),
+    ] if failure == "tcp" else [])
+
+
 @pytest.mark.parametrize("prebuilt_sitl", [True, False])
-@pytest.mark.parametrize(
-    ("use_rviz", "closed"), [(True, False), (False, False), (True, True)],
-    ids=["legacy", "v5", "legacy-closed"],
-)
+@pytest.mark.parametrize("retry_rates", [False, True], ids=["ready", "retry"])
 @pytest.mark.parametrize("wsl", [False, True], ids=["linux", "wsl"])
 def test_simulation_parallelizes_safe_startup_and_uses_sim_only_fast_param_check(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, prebuilt_sitl: bool,
-    use_rviz: bool, wsl: bool, closed: bool,
+    wsl: bool, retry_rates: bool,
 ) -> None:
-    """两版使用相同的仿真启动门控，仅旧版启动并验证外部预览。"""
+    """仿真保持并行检查和启动门控，消息频率只在服务尚未就绪时重试。"""
     if wsl:
         monkeypatch.setenv("WSL_DISTRO_NAME", "Ubuntu")
     else:
@@ -418,24 +435,18 @@ def test_simulation_parallelizes_safe_startup_and_uses_sim_only_fast_param_check
     events = EventLog()
     ros = _SimulationRos(events)
     supervisor = _SimulationSupervisor()
-    initializer = EnvironmentInitializer(
-        ros, supervisor=supervisor, event_log=events, use_rviz=use_rviz
-    )
+    initializer = EnvironmentInitializer(ros, supervisor=supervisor, event_log=events)
     stable_calls: list[tuple[str, float]] = []
 
     def wait_tcp(_host, _port, _timeout, _process) -> bool:
-        """只有旧版会在等待 SITL 端口前启动 RViz。"""
-        assert supervisor.sequence == (["start:sitl", "start:rviz"] if use_rviz else ["start:sitl"])
+        """等待 SITL 端口之前，不能启动 MAVROS 或任何窗口。"""
+        assert supervisor.sequence == ["start:sitl"]
         supervisor.sequence.append("wait:sitl-tcp")
         return True
 
     def wait_stable(process, duration):
-        """模拟预热后关闭 RViz，沿用真实进程退出判定。"""
+        """记录实际稳定窗，避免让仿真等待额外进程。"""
         stable_calls.append((process.name, duration))
-        if closed and process.name == "rviz":
-            process.running = False
-            process.process = SimpleNamespace(returncode=0)
-            initializer._check_process(process)
 
     initializer._wait_tcp = wait_tcp
     initializer._wait_process_stable = wait_stable
@@ -444,7 +455,7 @@ def test_simulation_parallelizes_safe_startup_and_uses_sim_only_fast_param_check
     initializer._wait_thrust_mode = lambda *_args: None
     initializer._wait_control_authority = lambda *_args: None
     initializer._wait_local_position = lambda *_args: None
-    if not use_rviz:
+    if retry_rates:
         # V5 首次配置时 MAVROS 服务还未被发现，重试后就绪。
         ros.wait_for_result = Mock(
             side_effect=[
@@ -456,17 +467,10 @@ def test_simulation_parallelizes_safe_startup_and_uses_sim_only_fast_param_check
         monkeypatch.setattr(initializer._cancel_event, "wait", lambda _delay: False)
 
     messages = []
-    # 启动规划服务的具体命令另测；此处确认两版都保留默认避障演示。
+    # 启动规划服务的具体命令另测，此处确认保留默认避障演示。
     initializer._start_simulation_avoidance_demo = lambda _status: True
     result = initializer._simulation_workflow(lambda _level, text: messages.append(text))
 
-    assert "仿真闭环初始化完成" in result
-    assert "避障演示已就绪" in result
-    assert ("RViz" in result) is (use_rviz and not closed)
-    if closed:
-        assert any(e.level == LogLevel.WARN and "RViz" in e.message for e in events.snapshot())
-        assert supervisor.terminate_calls == 1  # 只有启动前的例行清理。
-    assert any("RViz" in text for text in messages) is use_rviz
     assert sorted(supervisor.packages) == [
         "guided_interfaces",
         "guided_sim",
@@ -475,8 +479,6 @@ def test_simulation_parallelizes_safe_startup_and_uses_sim_only_fast_param_check
     ]
     assert supervisor.mavproxy_probes == 1
     expected_processes = ["sitl", "mavros_sim", "onboard_control"]
-    if use_rviz:
-        expected_processes.insert(1, "rviz")
     assert [name for name, _command in supervisor.start_calls] == expected_processes
     onboard_command = dict(supervisor.start_calls)["onboard_control"]
     sitl_command = dict(supervisor.start_calls)["sitl"]
@@ -486,15 +488,29 @@ def test_simulation_parallelizes_safe_startup_and_uses_sim_only_fast_param_check
     assert sitl_environment["PATH"].split(os.pathsep)[0] == str(mavproxy.parent)
     assert "fcu_parameter_check_initial_delay_seconds:=2.0" in onboard_command
     assert str(PROJECT_ROOT / 'config/aircraft/simulation/control.yaml') in onboard_command
-    if use_rviz:
-        rviz_command = dict(supervisor.start_calls)["rviz"]
-        assert rviz_command[:4] == ("nice", "-n", "5", "ros2")
-        assert "pose_topic:=/mavros/local_position/pose" in rviz_command
-        assert stable_calls == [("mavros_sim", 1.0), ("rviz", 0.2)]
-    else:
-        assert stable_calls == [("mavros_sim", 1.0)]
-    assert ros.calls.count(("set_rates", None)) == (1 if use_rviz else 2)
+    assert stable_calls == [("mavros_sim", 1.0)]
+    assert ros.calls.count(("set_rates", None)) == (2 if retry_rates else 1)
+    if retry_rates:
+        assert ros.wait_for_result.call_count == 3
+    assert [event.message for event in events.snapshot() if event.level == LogLevel.WARN] == (
+        ["MAVROS 消息频率服务尚未就绪，仿真启动将自动重试"] if retry_rates else []
+    )
     assert all(name != "set_gp_origin" for name, _argument in ros.calls)
+    assert supervisor.sequence == [
+        "start:sitl", "wait:sitl-tcp", "start:mavros_sim", "start:onboard_control",
+    ]
+    assert supervisor.terminate_calls == 1
+    assert messages == [
+        "正在释放旧租约并清理本地仿真环境...",
+        "1/5 正在启动 ArduPilot SITL...",
+        "2/5 正在等待 SITL 开放本机端口...",
+        "3/5 正在并行启动仿真 MAVROS 与机载控制服务...",
+        "4/5 正在由机载服务配置消息频率并等待 EKF...",
+        *(["MAVROS 消息频率服务尚未就绪，仿真启动将自动重试"] if retry_rates else []),
+        "5/5 仿真定位已就绪",
+    ]
+    assert result == ("仿真闭环初始化完成：SITL/MAVROS/机载 C++ 控制；"
+                      f"避障演示已就绪；日志目录: {supervisor.log_directory}")
 
 
 def test_simulation_rate_retries_share_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -530,188 +546,48 @@ def test_simulation_rate_rejection_is_final() -> None:
     assert ros.calls == [("set_rates", None)]
 
 
-def test_native_preview_never_starts_or_recovers_an_external_window() -> None:
-    """即使收到旧版重连预览参数，内置预览也不探测、终止或重启外部窗口。"""
-    events = EventLog()
-    ros = _FullConnectionRos(events)
+def test_repeated_maintenance_leaves_unrelated_processes_untouched() -> None:
+    """连接恢复和后续维护都不查看、终止或重启外部窗口，且不得与其他工作流并发。"""
+    ros = _FullConnectionRos(EventLog())
     ros._snapshot = replace(ros._snapshot, on_ground=True)
     ros.control_enabled = ros.remote_logs_enabled = True
-    supervisor = _PreviewSupervisor()
-    supervisor.records["rviz_hardware_preview"] = SimpleNamespace(running=True)
-    initializer = EnvironmentInitializer(ros, supervisor, events, use_rviz=False)
-
-    initializer.ensure_waypoint_preview("simulation")
-    initializer.ensure_waypoint_preview("hardware")
-    initializer.restart_hardware_preview()
-    origin = (31.0, 121.0, 10.0)
-    initializer._hardware_maintenance_workflow(origin, restart_preview=True)
-    assert ros.calls == [("set_rates", None), ("set_gp_origin", origin)]
-    assert supervisor.run_calls == supervisor.terminate_calls == 0
-    assert not supervisor.start_calls and not supervisor.named_terminate_calls
-
-
-def test_waypoint_preview_reuses_simulation_rviz_without_second_window() -> None:
-    """仿真已有 RViz 时点击预览不得再次调用任何进程启动。"""
-    events = EventLog()
-    ros = SimpleNamespace(
-        ready=True,
-        domain_id=SIMULATION_DOMAIN_ID,
-        discovery_range=SIMULATION_DISCOVERY_RANGE,
-        event_log=events,
-    )
-    supervisor = _PreviewSupervisor()
-    supervisor.records["rviz"] = SimpleNamespace(
-        running=True, has_child_argument=Mock(return_value=True)
-    )
-    initializer = EnvironmentInitializer(
-        ros, supervisor=supervisor, event_log=events
-    )
-
-    message = initializer.ensure_waypoint_preview("simulation")
-
-    assert "复用仿真" in message
-    assert supervisor.start_calls == []
-    assert supervisor.run_calls == 0
-
-
-@pytest.mark.parametrize("launcher_exits", [True, False])
-def test_preview_with_only_helpers_cannot_claim_reuse(
-    monkeypatch: pytest.MonkeyPatch, launcher_exits: bool
-) -> None:
-    """窗口已退出但辅助节点尚在清理时，等待启动器退出再重开，不能重复启动。"""
-    ros = SimpleNamespace(ready=True, domain_id=SIMULATION_DOMAIN_ID,
-                          discovery_range=SIMULATION_DISCOVERY_RANGE, event_log=EventLog())
-    supervisor = _PreviewSupervisor()
-    old = SimpleNamespace(running=True, has_child_argument=Mock(return_value=False))
-    supervisor.records["rviz"] = old
+    supervisor = Mock(spec_set=ProcessSupervisor)
     initializer = EnvironmentInitializer(ros, supervisor)
-    if launcher_exits:
-        def finishing(_argument) -> bool:
-            """模拟检查时未找到窗口，随后旧 launch 收尾。"""
-            old.running = False
-            return False
-
-        old.has_child_argument.side_effect = finishing
-        initializer.ensure_waypoint_preview("simulation")
-        assert len(supervisor.start_calls) == 1
-        assert supervisor.get("rviz") is not old
-    else:
-        monkeypatch.setattr("ground_station_core.environment._WAYPOINT_PREVIEW_STABILITY_SECONDS", 0)
-        with pytest.raises(RuntimeError, match="RViz"):
-            initializer.ensure_waypoint_preview("simulation")
-        assert not supervisor.start_calls
-    assert not supervisor.named_terminate_calls and not supervisor.terminate_calls
-
-
-def test_hardware_waypoint_preview_starts_one_isolated_local_rviz(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """实机预览只启动一个本地窗口，并显式继承 domain 0/SUBNET。"""
-    monkeypatch.setenv("ROS_DISTRO", "jazzy")
-    events = EventLog()
-    ros = SimpleNamespace(
-        ready=True,
-        domain_id=HARDWARE_DOMAIN_ID,
-        discovery_range=HARDWARE_DISCOVERY_RANGE,
-        event_log=events,
-    )
-    supervisor = _PreviewSupervisor()
-    initializer = EnvironmentInitializer(
-        ros, supervisor=supervisor, event_log=events
-    )
-
-    first = initializer.ensure_waypoint_preview("hardware")
-    second = initializer.ensure_waypoint_preview("hardware")
-
-    assert "独立实机 RViz" in first
-    assert "复用地面端实机 RViz" in second
-    assert len(supervisor.start_calls) == 1
-    name, command, kwargs = supervisor.start_calls[0]
-    assert name == "rviz_hardware_preview"
-    assert command == (
-        "nice",
-        "-n",
-        "5",
-        "ros2",
-        "launch",
-        "guided_sim",
-        "visualize.launch.py",
-        "pose_topic:=/ground_station/vehicle_pose",
-    )
-    environment = kwargs["extra_environment"]
-    assert environment["ROS_DOMAIN_ID"] == str(HARDWARE_DOMAIN_ID)
-    assert environment["ROS_AUTOMATIC_DISCOVERY_RANGE"] == "SUBNET"
-    assert supervisor.run_calls == 2
-
-
-@pytest.mark.parametrize("has_preview", [False, True])
-def test_remote_recovery_restarts_existing_preview_once_after_maintenance(has_preview) -> None:
-    """一次恢复重开既有预览以清空 TF；随后普通维护不重开，也不新建未用窗口。"""
-    events = EventLog()
-    ros = _FullConnectionRos(events)
-    ros._snapshot = replace(ros._snapshot, on_ground=True)
-    ros.discovery_range = HARDWARE_DISCOVERY_RANGE
-    ros.control_enabled = True
-    ros.remote_logs_enabled = True
-    supervisor = _PreviewSupervisor()
-    simulation_record = SimpleNamespace(running=True)
-    supervisor.records["rviz"] = simulation_record
-    if has_preview:
-        supervisor.records["rviz_hardware_preview"] = SimpleNamespace(running=True)
-    initializer = EnvironmentInitializer(ros, supervisor=supervisor, event_log=events)
+    origin = (31.0, 121.0, 10.0)
     release = threading.Event()
     foreign_worker = threading.Thread(target=release.wait)
     initializer._workflow_thread = foreign_worker
     foreign_worker.start()
     try:
-        with pytest.raises(RuntimeError, match="环境工作流仍在执行"):
-            initializer.ensure_waypoint_preview("hardware")
-        assert not supervisor.start_calls
+        done = Mock()
+        assert not initializer.maintain_hardware_connection(origin, lambda *_: None, done)
+        done.assert_called_once_with(False, "已有初始化/连接流程正在执行")
+        assert not ros.calls
     finally:
         release.set()
         foreign_worker.join(timeout=2.0)
-        initializer._workflow_thread = None
-    for recovering in (True, False):
-        finished = threading.Event()
-        outcomes = []
 
-        def done(success: bool, message: str) -> None:
-            """记录后台连接维护终态，测试等待真实工作线程完成。"""
-            outcomes.append(success)
-            finished.set()
-
-        assert initializer.maintain_hardware_connection(
-            (31.0, 121.0, 10.0), lambda *_args: None, done, restart_preview=recovering,
-        )
-        assert finished.wait(timeout=3.0)
+    for _ in range(2):
+        done = Mock()
+        assert initializer.maintain_hardware_connection(origin, lambda *_: None, done)
         initializer._workflow_thread.join(timeout=2.0)
-        assert outcomes == [True]
-    assert supervisor.named_terminate_calls == (["rviz_hardware_preview"] if has_preview else [])
-    assert len(supervisor.start_calls) == int(has_preview)
-    assert supervisor.terminate_calls == 0
-    assert supervisor.records["rviz"] is simulation_record
+        done.assert_called_once_with(True, "实机连接维护完成；原 ROS 会话与控制租约保持")
+    assert ros.calls == [("set_rates", None), ("set_gp_origin", origin)] * 2
     assert ros.ready and ros.control_enabled and ros.remote_logs_enabled
+    assert not supervisor.mock_calls
 
 
-def test_waypoint_preview_rejects_transport_mismatch_before_process_access() -> None:
-    """会话模式与当前 DDS domain 不一致时不得尝试打开 RViz。"""
-    events = EventLog()
-    ros = SimpleNamespace(
-        ready=True,
-        domain_id=SIMULATION_DOMAIN_ID,
-        discovery_range=SIMULATION_DISCOVERY_RANGE,
-        event_log=events,
-    )
-    supervisor = _PreviewSupervisor()
-    initializer = EnvironmentInitializer(
-        ros, supervisor=supervisor, event_log=events
-    )
-
-    with pytest.raises(RuntimeError, match="拒绝跨域"):
-        initializer.ensure_waypoint_preview("hardware")
-
-    assert supervisor.start_calls == []
-    assert supervisor.run_calls == 0
+def test_wrong_domain_stops_hardware_setup_before_process_access() -> None:
+    """切换 DDS 失败、仍在仿真域时，禁止继续启动实机会话。"""
+    ros = _DiagnosticRos(VehicleSnapshot(), EventLog())
+    ros.domain_id = SIMULATION_DOMAIN_ID
+    ros.start = Mock()  # 返回成功但未切换 context。
+    supervisor = Mock(spec_set=ProcessSupervisor)
+    initializer = EnvironmentInitializer(ros, supervisor)
+    with pytest.raises(_PreflightFailed, match="ROS context domain 错误"):
+        initializer._hardware_workflow((31.0, 121.0, 10.0), lambda *_: None)
+    ros.start.assert_called_once_with(domain_id=HARDWARE_DOMAIN_ID, discovery_range=HARDWARE_DISCOVERY_RANGE)
+    assert not supervisor.mock_calls
 
 
 def test_session_cleanup_stops_dds_context_at_disconnect_boundary() -> None:
@@ -730,6 +606,7 @@ def test_session_cleanup_stops_dds_context_at_disconnect_boundary() -> None:
     assert not ros.ready
     assert ros.domain_id is None
     assert ros.calls[-1] == ("stop", None)
+    assert events.snapshot()[0].message == "请求断开并清理本地仿真会话进程"
 
 
 def test_failed_hardware_connection_stops_dds_and_clears_live_telemetry() -> None:
@@ -911,7 +788,7 @@ def test_full_hardware_connection_restores_control_rates_and_origin() -> None:
 
 @pytest.mark.parametrize("outcome", ["success", "rates_failure", "armed_after_rates"])
 def test_existing_hardware_maintenance_never_cleans_live_session(outcome) -> None:
-    """已有会话维护成功、失败或期间解锁均保留租约、context、日志与 RViz。"""
+    """已有会话维护成功、失败或期间解锁均保留租约、context 和日志。"""
     events = EventLog()
     ros = _FullConnectionRos(events)
     ros._snapshot = replace(ros._snapshot, on_ground=True)
@@ -941,7 +818,13 @@ def test_existing_hardware_maintenance_never_cleans_live_session(outcome) -> Non
     assert initializer.maintain_hardware_connection((31.0, 121.0, 10.0), lambda *_args: None, done)
     assert finished.wait(timeout=2)
     initializer._workflow_thread.join(timeout=2)
-    assert results[0][0] == (outcome == "success")
+    messages = {
+        "success": "实机连接维护完成；原 ROS 会话与控制租约保持",
+        "rates_failure": "实机连接维护失败: rates failed；保留当前会话，稍后重试",
+        "armed_after_rates": ("实机连接维护失败: 等待实机会话在线、持权、未解锁且落地后再维护"
+                              "；保留当前会话，稍后重试"),
+    }
+    assert results == [(outcome == "success", messages[outcome])]
     expected = ["set_rates", "set_gp_origin"] if outcome == "success" else ["set_rates"]
     assert [name for name, _argument in ros.calls] == expected
     assert ros.ready and ros.domain_id == HARDWARE_DOMAIN_ID

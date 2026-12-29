@@ -1,6 +1,6 @@
 # 地面站 V5 界面验收记录
 
-本页按[重构方案](ground-station-gui-refactor.md)的编号核对。对照旧版 PySide6 入口和重构前源码 `cdd8d6e`，范围限地面显示、编辑与交互。[双入口](startup-and-logs.md)默认启动旧版，V5 单独启动。两版沿用原机载接口、会话与安全裁决，无需更新机载代码。
+本页按[重构方案](ground-station-gui-refactor.md)的编号核对。对照旧版 PySide6 入口和重构前源码 `cdd8d6e`，范围限地面显示、编辑与交互。当前[启动入口](startup-and-logs.md)统一为 V5。下文的双入口和旧窗验证为当时的历史记录。
 
 ## 操作入口
 

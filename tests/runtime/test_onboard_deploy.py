@@ -851,7 +851,7 @@ def test_ground_setup_is_checkout_relative_and_never_contacts_hardware() -> None
         assert forbidden not in script
 
 
-def test_ground_setup_checks_preview_packages_only_for_legacy(tmp_path) -> None:
+def test_ground_setup_only_needs_built_in_preview_dependencies(tmp_path) -> None:
     """用隔离命令替身运行完整安装入口，确认无 RViz 环境仍可安装 V5。"""
     def write_script(relative: str, content: str):
         path = tmp_path / relative
@@ -900,9 +900,10 @@ def test_ground_setup_checks_preview_packages_only_for_legacy(tmp_path) -> None:
     assert "ground_station.py --check-environment" in result.stdout
     assert "start_ground_v5.sh" in result.stdout
     assert run_setup("--ui", "v5", missing="tf2_ros").returncode == 1
-    assert run_setup(missing="rviz2").returncode == 1
-    assert set(probes.read_text().splitlines()) == {"robot_state_publisher", "rviz2", "tf2_ros"}
-    assert run_setup("--ui", "legacy").returncode == 0
+    assert run_setup(missing="rviz2").returncode == 0
+    assert probes.read_text().splitlines() == ["tf2_ros"]
+    assert run_setup(missing="tf2_ros").returncode == 1
+    assert run_setup("--ui", "legacy").returncode == 2
     assert run_setup("--ui", "unknown").returncode == 2
     assert not probes.read_text()
 

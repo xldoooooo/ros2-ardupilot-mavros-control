@@ -7,6 +7,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 
+from tests.video.support import replace_upload
 from video_service.media_transfer import UploadQueue
 
 
@@ -15,8 +16,8 @@ def queue(tmp_path):
     """Put an unrelated record ahead of the active transfer without starting a worker."""
     with closing(UploadQueue(tmp_path, 'test', 'unused', '/unused')) as uploads:
         for index, session in enumerate(('other', 'active'), start=1):
-            uploads._save(dict(id=f'id-{session}', session_id=session, kind='video',
-                               state='uploading', created_at=index))
+            uploads._insert(dict(id=f'id-{session}', session_id=session, kind='video',
+                                 state='uploading', created_at=index))
         uploads._active_record_id = 'id-active'
         yield uploads
 
@@ -31,8 +32,7 @@ def test_active_check_reads_latest_state(queue, state, stops):
     queue.set_delivery('other', 'ready')
     assert queue.records()[0]['state'] == 'retained'
     queue._check_active()
-    active['state'] = state
-    queue._save(active)
+    queue._save(active, state=state)
     if stops:
         with pytest.raises(RuntimeError, match='^Session media upload stopped by delivery decision$'):
             queue._check_active()
@@ -83,7 +83,7 @@ def test_unreadable_text_reports_first_damaged_row(queue, external):
 
 def test_invalid_sort_key_written_through_queue(queue):
     """Saving an unrelated incomplete record cannot hide errors from the next check."""
-    queue._save(dict(id='incomplete', session_id='third', kind='video', state='held'))
+    queue._insert(dict(id='incomplete', session_id='third', kind='video', state='held'))
     with pytest.raises(KeyError, match='created_at'):
         queue._check_active()
 
@@ -120,7 +120,7 @@ def test_stop_process_uses_session_and_active_kind(queue, kind, decision, stop):
     """The process decision is separate from the persisted state, especially for events."""
     active = queue.records()[-1]
     active['kind'] = kind
-    queue._save(active)
+    replace_upload(queue, active)
     queue.current_process = Mock()
     queue.current_process.poll.return_value = None
     queue._stop_process = Mock()

@@ -1,8 +1,10 @@
 """Check media history and session notices over isolated loopback HTTP."""
 
 from contextlib import closing, contextmanager
+from datetime import datetime
 from http.server import ThreadingHTTPServer
 import json
+import sqlite3
 import threading
 import time
 from unittest.mock import Mock, patch
@@ -11,8 +13,9 @@ from urllib.request import Request, urlopen
 
 import pytest
 
-from tests.video.support import calibration_file
+from tests.video.support import calibration_file, replace_upload
 from video_service.ground_media import GroundMedia, MediaHandler
+from video_service.media_store import file_hash
 from video_service.media_transfer import UploadQueue
 from video_service.onboard_media import OnboardMedia
 
@@ -179,9 +182,9 @@ def sync_history(service, send=urlopen):
 def seed_history(queue):
     """Reproduce the oversized photo history with real summary fields and UTF-8 text."""
     for number in range(4096):
-        queue._save(upload(f'{number:032x}', state='cache_deleted', created_at=number,
-                           size=1000, sha256='f' * 64, metadata={'photo_no': f'拍照"{number}\n'},
-                           path='', acknowledged_at=number + 1))
+        queue._insert(upload(f'{number:032x}', state='cache_deleted', created_at=number,
+                             size=1000, sha256='f' * 64, metadata={'photo_no': f'拍照"{number}\n'},
+                             path='', acknowledged_at=number + 1))
 
 
 @pytest.mark.integration
@@ -231,8 +234,8 @@ def test_single_oversize_record_does_not_hide_later_original_loss(tmp_path):
     with receiver(tmp_path) as (media, url), sender(tmp_path, url) as service:
         post(url, dict(aircraft_id='uav002', session_id='old', action='end'))
         service.begin('gui')
-        service.queue._save(upload('huge', state='cache_deleted', metadata={'text': '图' * 400000}))
-        service.queue._save(upload('later', kind='video', state='cache_deleted', created_at=2))
+        service.queue._insert(upload('huge', state='cache_deleted', metadata={'text': '图' * 400000}))
+        service.queue._insert(upload('later', kind='video', state='cache_deleted', created_at=2))
         requests = sync_history(service)
         assert all(len(request.data) <= 1024 * 1024 for request in requests)
         assert 'huge' in service.error
@@ -324,14 +327,14 @@ def test_exact_one_mib_legacy_body_fits_then_one_more_byte_negotiates_batches(tm
     with receiver(tmp_path) as (media, url), sender(tmp_path, url) as service:
         service.begin('gui')
         row = upload('padded', state='cache_deleted', metadata={'text': '图"\n'})
-        service.queue._save(row)
+        service.queue._insert(row)
         initial, = sync_history(service)
         row['metadata']['text'] += 'x' * (1024 * 1024 - len(initial.data))
-        service.queue._save(row)
+        replace_upload(service.queue, row)
         full, = sync_history(service)
         assert len(full.data) == 1024 * 1024 and full.selector == '/api/session'
         row['metadata']['text'] += 'x'
-        service.queue._save(row)
+        replace_upload(service.queue, row)
         requests = sync_history(service)
         assert [r.selector for r in requests] == ['/api/session', '/api/uploads']
         assert all(len(r.data) <= 1024 * 1024 for r in requests)
@@ -357,14 +360,14 @@ def test_previous_delivery_failure_cannot_hide_current_history_warnings(tmp_path
                 assert '分批' in service.error and service.error.count('上一轮缺片') == 1
         assert sum('分批' in message for message in caplog.messages) == 1
 
-        service.queue._save(upload('huge', state='cache_deleted', metadata={'text': '图' * 400000}))
+        service.queue._insert(upload('huge', state='cache_deleted', metadata={'text': '图' * 400000}))
         for _ in range(3):
             sync_history(service)
             assert 'huge' in service.error and '分批' not in service.error
             assert service.error.count('上一轮缺片') == 1
         assert sum('huge' in message for message in caplog.messages) == 1
 
-        service.queue._save(upload('huge', state='cache_deleted'))
+        replace_upload(service.queue, upload('huge', state='cache_deleted'))
         sync_history(service)
         assert service.error == '上一轮缺片'
         with patch.object(media, 'notify_session', side_effect=legacy):
@@ -393,7 +396,7 @@ def test_shared_cache_never_advertises_foreign_rows_or_blocks_local_video_loss(t
             service.queue.enqueue(image, 'image', session, {'note': 'x' * 32768})
         legacy = upload('legacy', state='cache_deleted', session_id='older')
         legacy.pop('aircraft_id')
-        service.queue._save(legacy)
+        service.queue._insert(legacy)
         service.queue.unavailable_video('old')
         requests = sync_history(service)
         media._finalize_uploaded_videos()
@@ -437,3 +440,275 @@ def test_shared_cache_uses_local_session_and_skips_foreign_and_ambiguous_polls(t
         assert media.sessions['uav001']['session_id'] == 'local'
         assert '其他飞机' in service.error
         assert sum('其他飞机' in message for message in caplog.messages) == 1
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize('event', ['session_start', 'session_end', 'session_landed'])
+def test_unlabelled_lifecycle_never_creates_a_round_from_archive_metadata(tmp_path, event):
+    """Legacy summaries remain compatible but cannot start, close or land an unknown flight."""
+    photo = tmp_path / 'old.jpg'
+    photo.write_bytes(b'old image')
+    with closing(UploadQueue(tmp_path / 'air', 'simulation', 'unused', '/offline')) as previous:
+        previous.enqueue_event(event, 'old', {'started_at': 1})
+        key = previous.enqueue(photo, 'image', 'old')
+        for row in previous.records():
+            row.pop('aircraft_id')
+            replace_upload(previous, row)
+
+    with receiver(tmp_path) as (media, url), sender(tmp_path, url) as service:
+        assert service._last_session is None
+        assert not sync_history(service) and not media.sessions
+        assert '归属' in service.error
+        service.begin('local')
+        request, = sync_history(service)
+        assert media.sessions['uav002']['session_id'] == service.session['session_id'] != 'old'
+        summary, = json.loads(request.data)['upload_records']
+        assert summary['id'] == key and summary['aircraft_id'] == 'uav002'
+        assert 'aircraft_id' not in service.queue.records()[0]
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize('witness', [False, True])
+def test_restart_uses_latest_recoverable_session(tmp_path, witness):
+    """A later unlabelled event needs same-session evidence and cannot erase earlier retries."""
+    with closing(UploadQueue(tmp_path / 'air', 'uav002', 'unused', '/offline')) as previous:
+        previous.enqueue_event('session_start', 'local', {'started_at': 1})
+        previous.enqueue_event('session_start', 'later', {'started_at': 2})
+        event = previous.records()[-1]
+        event.pop('aircraft_id')
+        replace_upload(previous, event)
+        if witness:
+            photo = tmp_path / 'later.jpg'
+            photo.write_bytes(b'local image')
+            previous.enqueue(photo, 'image', 'later')
+
+    with receiver(tmp_path) as (media, url), sender(tmp_path, url) as service:
+        sync_history(service)
+        expected = 'later' if witness else 'local'
+        assert media.sessions['uav002']['session_id'] == expected
+        assert {'local', 'later'} <= service._session_ids
+
+
+@pytest.mark.parametrize('damaged', ['event', 'witness', 'after-restart', 'before-notice', None])
+def test_landing_after_recovery_cannot_grant_ownership_to_a_damaged_round(tmp_path, damaged):
+    """An inferred landing must not turn an unverifiable event into proof for a legacy file."""
+    cache = tmp_path / 'air'
+    path = tmp_path / 'legacy.mp4'
+    path.write_bytes(b'legacy video')
+    with closing(UploadQueue(cache, 'uav002', 'unused', '/offline')) as old:
+        key = old.enqueue(path, 'video', 'old', held=True)
+        original, = old.records()
+        original.pop('aircraft_id')
+        original.pop('source_identity')
+        replace_upload(old, dict(original, sha256=file_hash(path)))
+        metadata = dict(source_id='gui', started_at=1, ended_at=2, mission_sequence=9)
+        witness = old.enqueue_event('session_end', 'old', metadata)
+        if damaged == 'witness':
+            event = old.records()[-1]
+            event.pop('aircraft_id')
+            replace_upload(old, event)
+            old.unavailable_video('old')
+            extra = old.records()[-1]
+            old._save(extra, error='untrusted row')
+            witness = extra['id']
+        if damaged in {'event', 'witness'}:
+            with old.db:
+                old.db.execute("UPDATE uploads SET id='mismatched' WHERE id=?", (witness,))
+
+    with sender(tmp_path, 'unused') as service:
+        queue = service.queue
+        queue.retain_seconds = 0
+        assert queue.delivery_sessions() == ([] if damaged in {'event', 'witness'} else ['old'])
+        if damaged in {'after-restart', 'before-notice'}:
+            assert service._last_session['session_id'] == 'old'
+            with closing(sqlite3.connect(cache / 'uploads.sqlite3')) as writer, writer:
+                writer.execute("UPDATE uploads SET id='mismatched' WHERE id=?", (witness,))
+        baseline = dict(queue.db.execute('SELECT id, data FROM uploads'))
+        if damaged == 'before-notice':
+            with patch.object(service, '_post') as posted:
+                service._notify('update')
+                posted.assert_not_called()
+        service.mark_landed()
+        queue.set_delivery('old', 'ready')
+        queue._cleanup()
+        if not damaged:
+            assert not path.exists()
+            assert service._last_session['landed_at']
+            assert any(row.get('event') == 'session_landed' for row in queue.records())
+            return
+        assert path.is_file() and path.read_bytes() == b'legacy video'
+        assert service._last_session is None and '归属' in service.error
+        assert not queue.db.execute('SELECT * FROM delivery').fetchall()
+        assert dict(queue.db.execute('SELECT id, data FROM uploads')) == baseline
+        assert not sync_history(service, Mock())
+        assert 'untrusted row' not in service.error
+        with patch.object(service, '_post') as posted:
+            service._notify('update', {'session_id': 'current'})
+        # The valid unlabelled summary remains visible; the malformed witness does not.
+        assert [row['id'] for row in json.loads(posted.call_args.args[1])['upload_records']] == [key]
+
+
+def test_broken_end_cannot_reopen_the_same_start_or_hide_another_retry(tmp_path):
+    """Keep an older valid retry available even if the latest round has a broken end."""
+    with closing(UploadQueue(tmp_path / 'air', 'uav002', 'unused', '/offline')) as old:
+        old.enqueue_event('session_start', 'independent', {'started_at': 1})
+        old.enqueue_event('session_start', 'latest', {'started_at': 2})
+        end = old.enqueue_event('session_end', 'latest', {'started_at': 2, 'ended_at': 3})
+        with old.db:
+            old.db.execute("UPDATE uploads SET id='bad-end' WHERE id=?", (end,))
+    with sender(tmp_path, 'unused') as service:
+        assert service._last_session['session_id'] == 'independent'
+        assert {'latest', 'independent'} <= service._session_ids and '归属' in service.error
+
+
+@pytest.mark.integration
+def test_new_round_reserves_preexisting_orphan_decision_id(tmp_path):
+    """Do not choose a session ID still occupied only by an old decision."""
+    candidate = 'mission-20261027-123456'
+    with closing(UploadQueue(tmp_path / 'air', 'simulation', 'unused', '/offline')) as previous:
+        with previous.db:
+            previous.db.execute('INSERT INTO delivery VALUES (?, ?, ?)', (candidate, 'ready', ''))
+    with receiver(tmp_path) as (media, url), sender(tmp_path, url) as service:
+        with patch('video_service.onboard_media.datetime') as clock:
+            clock.now.return_value = datetime(2026, 10, 27, 12, 34, 56)
+            assert service.begin('current')
+        assert service.session['session_id'] == 'mission-20261027-123457'
+        assert media.sessions['uav002']['session_id'] == service.session['session_id']
+        assert list(service.queue.db.execute('SELECT * FROM delivery')) == [(candidate, 'ready', '')]
+
+
+@pytest.mark.parametrize('starts', [0, 1, 2])
+@pytest.mark.parametrize('already_ready', [False, True])
+def test_legacy_delivery_cannot_cover_two_rounds_with_the_same_id(tmp_path, starts, already_ready):
+    """Two old services could independently start the same ID. One round may also have two files."""
+    paths = [tmp_path / f'{number}.mp4' for number in (1, 2)]
+    session = 'mission-20261027-123456'
+    with closing(UploadQueue(tmp_path / 'air', 'uav002', 'unused', '/offline')) as old:
+        old.enqueue_event('session_start', 'other', {'started_at': 1.})
+        for number, path in enumerate(paths):
+            path.write_bytes(f'recording {number}'.encode())
+            metadata = dict(session_id=session, source_id=f'gui-{number}', started_at=2. + number / 10,
+                            mission_sequence=number + 1)
+            if number < starts:
+                old.enqueue_event('session_start', session, metadata)
+            key = old.enqueue(path, 'video', session, metadata, held=True)
+            row = next(r for r in old.records() if r['id'] == key)
+            row.pop('source_identity')
+            replace_upload(old, dict(row, state='retained' if already_ready else (
+                'awaiting_ack' if not number else 'retry'), sha256=file_hash(path),
+                acknowledged_at=5. if already_ready else None))
+            if number < starts:
+                old.enqueue_event('session_end', session, dict(metadata, ended_at=4. + number))
+        with old.db:
+            old.db.execute("INSERT INTO delivery VALUES (?, ?, '')", (session, 'ready' if already_ready else 'fallback'))
+
+    with sender(tmp_path, 'unused') as service:
+        queue = service.queue
+        queue.retain_seconds = 0
+        pending = queue.delivery_sessions()
+        queue.set_delivery(session, 'ready')
+        queue._cleanup()
+        if starts == 2:
+            assert [path.read_bytes() for path in paths] == [b'recording 0', b'recording 1']
+            assert not pending and '归属' in service.error
+            assert service._last_session['session_id'] == 'other'
+            assert session in queue.reserved_sessions()
+            assert not any(r['session_id'] == session for r in queue._work_records())
+            assert not queue.summary(session, for_notice=True)
+            assert len(queue.summary(session)) == 2
+        else:
+            assert pending == ([] if already_ready else [session])
+            assert not any(path.exists() for path in paths)
+
+
+def test_second_start_invalidates_the_open_queues_delivery_evidence(tmp_path):
+    """A legacy start can arrive after retention was approved, before the file is reclaimed."""
+    path = tmp_path / 'pending.mp4'
+    path.write_bytes(b'original')
+    with closing(UploadQueue(tmp_path / 'air', 'uav002', 'unused', '/offline', retain_seconds=0)) as queue:
+        queue.enqueue_event('session_start', 'same', {'source_id': 'first'})
+        queue.enqueue(path, 'video', 'same', held=True)
+        queue.set_delivery('same', 'ready')
+        queue.enqueue_event('session_start', 'same', {'source_id': 'next'})
+        queue._cleanup()
+        assert path.read_bytes() == b'original'
+
+
+def test_open_services_cannot_reuse_a_same_second_delivery(tmp_path):
+    """A second process can finish and deliver a round after both caches have opened."""
+    path = tmp_path / 'new.mp4'
+    path.write_bytes(b'new recording')
+    with sender(tmp_path, 'unused') as first, sender(tmp_path, 'unused') as second, \
+            patch.object(first, '_post'), patch.object(second, '_post'), \
+            patch('video_service.onboard_media.datetime') as clock:
+        clock.now.return_value = datetime(2026, 10, 27, 12, 34, 56)
+        assert first.begin('one')
+        previous = first.session['session_id']
+        first.finish()
+        first.queue.set_delivery(previous, 'ready')
+        assert second.begin('two')
+        current = second.session['session_id']
+        second.controller.status.return_value = dict(state='stopped', recording_state='ready',
+                                                     last_recording_file=str(path))
+        second.finish()
+        second.queue.retain_seconds = 0
+        second.queue._cleanup()
+        assert path.is_file() and path.read_bytes() == b'new recording'
+        assert previous == 'mission-20261027-123456' and current == 'mission-20261027-123457'
+        assert second.queue.delivery_sessions() == [current]
+        starts = [row for row in second.queue.records() if row.get('event') == 'session_start']
+        assert [row['metadata']['session_id'] for row in starts] == [previous, current]
+
+
+@pytest.mark.parametrize('collision', ['original', 'decision'])
+def test_start_claim_observes_another_writer_at_the_transaction_boundary(tmp_path, collision):
+    """A late legacy row or unbound decision must never become part of a new flight."""
+    path = tmp_path / 'old.mp4'
+    path.write_bytes(b'legacy')
+    candidate = 'mission-20261027-123456'
+    with sender(tmp_path, 'unused') as service, patch.object(service, '_post'), \
+            closing(UploadQueue(tmp_path / 'air', 'uav002', 'unused', '/offline')) as other, \
+            patch('video_service.onboard_media.datetime') as clock:
+        clock.now.return_value = datetime(2026, 10, 27, 12, 34, 56)
+        writes = []
+
+        def before_start(sql):
+            if not sql.startswith('BEGIN') or writes:
+                return
+            if collision == 'original':
+                other.enqueue(path, 'video', candidate, held=True)
+                row, = other.records()
+                row.pop('aircraft_id')
+                row.pop('source_identity')
+                replace_upload(other, dict(row, sha256=file_hash(path)))
+            else:
+                with other.db:
+                    other.db.execute('INSERT INTO delivery VALUES (?, ?, ?)', (candidate, 'ready', ''))
+            writes.append(True)
+
+        service.queue.db.set_trace_callback(before_start)
+        assert service.begin('current')
+        service.queue.db.set_trace_callback(None)
+        assert writes and service.session['session_id'] == 'mission-20261027-123457'
+        assert not service.queue.delivery_sessions()
+        service.queue.set_delivery(candidate, 'ready')
+        service.queue.retain_seconds = 0
+        service.queue._cleanup()
+        assert path.read_bytes() == b'legacy'
+        service.finish()
+
+
+def test_failed_session_start_claim_does_not_publish_or_reserve_in_memory(tmp_path):
+    """A database failure leaves the previous state intact and the same second available."""
+    with sender(tmp_path, 'unused') as service, patch.object(service, '_post') as posted, \
+            patch('video_service.onboard_media.datetime') as clock:
+        clock.now.return_value = datetime(2026, 10, 27, 12, 34, 56)
+        service.queue.db.execute("CREATE TRIGGER fail BEFORE INSERT ON uploads "
+                                 "BEGIN SELECT RAISE(ABORT, 'synthetic fault'); END")
+        with pytest.raises(sqlite3.IntegrityError, match='synthetic fault'):
+            service.begin('current')
+        service.queue.db.execute('DROP TRIGGER fail')
+        assert not service.session and not service._last_session and not service._session_ids
+        posted.assert_not_called()
+        assert service.begin('retry') and service.session['session_id'] == 'mission-20261027-123456'
+        service.finish()

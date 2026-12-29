@@ -1,6 +1,8 @@
 <!-- 老链路专项第二轮。只规定迁移顺序与验证边界，所有目录和类型调整均为建议。 -->
 # 旧链路的项目级重构路线
 
+> 历史审查保留原版证据。当前只维护 V5，后续范围和复验结果见[专项进度](legacy-progress.md)。旧窗路径 `legacy/` 可用 `git show legacy-cleanup-baseline-20261229:ground_station_core/qt_ui/legacy/main_window.py` 等命令查看。
+
 专项已启动。当前分支、交付记录、未解决风险和下一步统一见[专项进度](legacy-progress.md)。本页保留审查时的设计建议。
 
 **建议启动项目级重构。** 保留现有仓库、ROS 包、节点、启动命令和现场配置。优先解决“谁在什么时刻有权改变哪一轮任务”，据此决定文件归属。
@@ -75,7 +77,7 @@ flowchart LR
 
 ### 3.1 旧地面站与上位机
 
-1. **把任务数据从控件拿出来。** 从 [旧主窗](../ground_station_core/qt_ui/legacy/main_window.py) `_UpstreamFlightSequence`、`_start_inspection_sequence` 中分出不可变的执行副本和可变的执行进度。前者含完整航点、标记参数或明确缺省、点号、照片号、坐标与三项策略、寻码选择、来源。后者只有当前阶段、票据、等待原因和待机时间。编辑器只写草稿。旧编辑器拒绝含完整 Tag 表的文件是现有保护，继续保留。
+1. **把任务数据从控件拿出来。** 从 旧主窗 `legacy/main_window.py` `_UpstreamFlightSequence`、`_start_inspection_sequence` 中分出不可变的执行副本和可变的执行进度。前者含完整航点、标记参数或明确缺省、点号、照片号、坐标与三项策略、寻码选择、来源。后者只有当前阶段、票据、等待原因和待机时间。编辑器只写草稿。旧编辑器拒绝含完整 Tag 表的文件是现有保护，继续保留。
 2. **围绕已有 [inspection.py](../ground_station_core/upstream/inspection.py) 提取转换。** 建议在 `upstream/sequence.py` 放单轮逻辑。先抽 `_observe_upstream_sequence_result`，再抽 `_drive_upstream_sequence`，最后处理失败、接管和倒计时。输入为当前轮、最新快照、匹配结果、审批结果和单调时间，输出为新进度和有序动作。`InspectionFeedback` 保留失败归属和摘要。动作由原窗口触发，不让业务对象持有窗口或主动发 ROS 请求。
 3. **分开当前轮与交付中的旧轮。** `service.py` 负责连接、协议收件与待发，`status_projector.py` 负责状态编号和交付顺序。把 `begin_mission`、`begin_landing` 的参数收成同一轮的身份副本。`02` 暂存、`03` 执行、可靠落地后媒体接手这三次转交逐个测。保留 07/09 内存补发和 08/0D 待发落盘的差别，不承诺对端业务已接收。
 4. **ROS 客户端分三次做。** 保留 [ros_controller.py](../ground_station_core/ros_controller.py) 的对外方法和 ROS 线程。先把 `_process_one_command` 的消息装配放到 `command_codec.py`，由调用方传生成类型和同一发送戳。再把 `pending_services`、`_emit_result`、`wait_for_result` 的记录和查询归入 `command_results.py`。最后从 `_update_lease` 抽出申请和释放进度。保持现有锁、轮询顺序、版本检查、Tag 核对与 LAND 重发。只有下一阶段才改超时、会话清退和结果优先级。

@@ -218,9 +218,9 @@ def test_gui_changes_cover_callers_without_native_or_media_pipeline_regression()
     assert "tests/waypoints" not in run.commands(selected, [])[0]
 
 
-def test_legacy_window_selects_shared_actions():
-    """旧窗也必须实际执行巡检中断、重发和倒计时抢占。"""
-    groups, unknown = run.select_groups(["ground_station_core/qt_ui/legacy/main_window.py"])
+def test_station_window_selects_shared_actions():
+    """主窗必须实际执行巡检中断、重发和倒计时抢占。"""
+    groups, unknown = run.select_groups(["ground_station_core/qt_ui/main_window.py"])
     assert not unknown
     targets = run.commands(groups, [])[0][4:]
     assert {

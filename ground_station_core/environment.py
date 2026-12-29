@@ -41,22 +41,6 @@ _COMMUNICATION_MIN_RATE_HZ = 5.0
 _COMMUNICATION_MAX_GAP_SECONDS = 0.5
 _CLEANUP_JOIN_TIMEOUT_SECONDS = 15.0
 
-# RViz launch 只管理地面本机模型/TF/窗口，并以较低调度优先级运行。
-_WAYPOINT_PREVIEW_COMMAND = (
-    "nice",
-    "-n",
-    "5",
-    "ros2",
-    "launch",
-    "guided_sim",
-    "visualize.launch.py",
-)
-_SIMULATION_PREVIEW_POSE_TOPIC = "/mavros/local_position/pose"
-_HARDWARE_PREVIEW_POSE_TOPIC = "/ground_station/vehicle_pose"
-_WAYPOINT_PREVIEW_STABILITY_SECONDS = 0.35
-# 与 visualize.launch.py 中 RViz 的 ROS 节点名同步，排除仍在收尾的辅助节点。
-_RVIZ_NODE_ARGUMENT = "__node:=ground_station_waypoint_preview_rviz"
-
 
 @dataclass(frozen=True)
 class _CommunicationMetrics:
@@ -77,21 +61,18 @@ class _PreflightFailed(RuntimeError):
 
 
 class EnvironmentInitializer:
-    """管理本地 SITL、实机连接、零命令检测及旧版地面 RViz 预览。"""
+    """管理本地 SITL、实机连接与零命令检测。"""
 
     def __init__(
         self,
         ros_controller: GroundStationRosController,
         supervisor: ProcessSupervisor | None = None,
         event_log: EventLog | None = None,
-        *,
-        use_rviz: bool = True,
     ) -> None:
-        """默认保留旧版外部预览，内置预览界面显式关闭它。"""
+        """地面站内置预览独立于仿真和实机连接的生命周期。"""
         self._ros = ros_controller
         self._events = event_log or ros_controller.event_log
         self._supervisor = supervisor or ProcessSupervisor(self._events)
-        self._use_rviz = use_rviz
         self._state_lock = threading.RLock()
         self._cleanup_condition = threading.Condition()
         self._cleanup_running = False
@@ -159,13 +140,11 @@ class EnvironmentInitializer:
         origin: tuple[float, float, float],
         status: StatusCallback,
         done: DoneCallback,
-        *,
-        restart_preview: bool = False,
     ) -> bool:
-        """补齐已有实机会话；掉线恢复可重开已用的 RViz 以清理设备时间缓存。"""
+        """在已有实机会话内恢复消息频率与原点设置。"""
         return self._start_workflow(
             "hardware-maintenance",
-            lambda: self._hardware_maintenance_workflow(origin, restart_preview=restart_preview),
+            lambda: self._hardware_maintenance_workflow(origin),
             status,
             done,
             cleanup_on_failure=False,
@@ -285,9 +264,8 @@ class EnvironmentInitializer:
             return True
 
     def cleanup(self) -> CleanupReport:
-        """释放租约、结束本机仿真/预览并销毁当前 DDS context。"""
-        session = "本地仿真/RViz 会话" if self._use_rviz else "本地仿真会话"
-        self._events.info("environment", f"请求断开并清理{session}进程")
+        """释放租约、结束本机仿真并销毁当前 DDS context。"""
+        self._events.info("environment", "请求断开并清理本地仿真会话进程")
         with self._state_lock:
             self._cancel_event.set()
             workflow_thread = self._workflow_thread
@@ -298,111 +276,6 @@ class EnvironmentInitializer:
         ):
             workflow_thread.join(timeout=6.0)
         return self._terminate_environment_session()
-
-    def ensure_waypoint_preview(self, connection_mode: str) -> str:
-        """复用仿真 RViz；实机会话只启动一个同域的地面独立窗口。"""
-        if not self._use_rviz:
-            return "请在地面站内查看航点预览"
-        mode = str(connection_mode or "none").strip().lower()
-        transports = {
-            "simulation": (
-                SIMULATION_DOMAIN_ID,
-                SIMULATION_DISCOVERY_RANGE,
-                "rviz",
-                _SIMULATION_PREVIEW_POSE_TOPIC,
-            ),
-            "hardware": (
-                HARDWARE_DOMAIN_ID,
-                HARDWARE_DISCOVERY_RANGE,
-                "rviz_hardware_preview",
-                _HARDWARE_PREVIEW_POSE_TOPIC,
-            ),
-        }
-        if mode not in transports:
-            raise RuntimeError("航点预览要求已建立仿真或实机会话")
-        domain_id, discovery_range, process_name, pose_topic = transports[mode]
-
-        with self._state_lock:
-            workflow_thread = self._workflow_thread
-            if (workflow_thread is not None and workflow_thread.is_alive()
-                    and workflow_thread is not threading.current_thread()):
-                raise RuntimeError("环境工作流仍在执行，暂不能启动航点预览")
-        with self._cleanup_condition:
-            if self._cleanup_running:
-                raise RuntimeError("本地会话正在清理，暂不能启动航点预览")
-
-        active_domain = getattr(self._ros, "domain_id", None)
-        active_discovery = str(
-            getattr(self._ros, "discovery_range", "") or ""
-        ).upper()
-        if not self._ros.ready or active_domain != domain_id:
-            raise RuntimeError(
-                f"预览拒绝跨域启动：期望 domain {domain_id}，"
-                f"实际 {active_domain if active_domain is not None else 'IDLE'}"
-            )
-        if active_discovery != discovery_range:
-            raise RuntimeError(
-                f"预览发现范围不匹配：期望 {discovery_range}，"
-                f"实际 {active_discovery or '--'}"
-            )
-
-        existing = self._supervisor.get(process_name)
-        # 用户关窗后立即点预览时，旧 launch 可能尚未收完其余三个节点。
-        deadline = time.monotonic() + _WAYPOINT_PREVIEW_STABILITY_SECONDS
-        while (existing is not None and existing.running
-               and not existing.has_child_argument(_RVIZ_NODE_ARGUMENT)):
-            if time.monotonic() >= deadline:
-                raise RuntimeError("RViz 启动器仍在运行，尚未确认窗口进程，请稍后重试")
-            time.sleep(0.05)
-        if existing is not None and existing.running:
-            message = (
-                "已复用仿真会话中的 RViz 窗口"
-                if mode == "simulation"
-                else "已复用地面端实机 RViz 预览窗口"
-            )
-            self._events.info("visualization", message)
-            return message
-
-        # 确保 launch 与 RViz 本体在当前 overlay 可用，再以控制器已核验的域启动。
-        setup_files = ros_setup_files()
-        self._verify_ros_packages_parallel(("guided_sim", "rviz2"), setup_files)
-        preview_environment = {
-            "ROS_DOMAIN_ID": str(domain_id),
-            **ros_discovery_environment(discovery_range),
-        }
-        process = self._supervisor.start(
-            process_name,
-            (*_WAYPOINT_PREVIEW_COMMAND, f"pose_topic:={pose_topic}"),
-            setup_files=setup_files,
-            extra_environment=preview_environment,
-        )
-        deadline = time.monotonic() + _WAYPOINT_PREVIEW_STABILITY_SECONDS
-        while time.monotonic() < deadline:
-            self._check_process(process)
-            time.sleep(0.05)
-
-        if mode == "simulation":
-            message = "仿真 RViz 已在原受管窗口位置恢复"
-        else:
-            message = "已启动地面端独立实机 RViz 预览窗口"
-        self._events.info(
-            "visualization",
-            f"{message}（domain={domain_id}，发现={discovery_range}）",
-        )
-        return message
-
-    def restart_hardware_preview(self) -> None:
-        """恢复远端连接后仅重开已有硬件预览，清空 RViz 与位姿桥的原生 TF 缓存。"""
-        if not self._use_rviz:
-            return
-        process = self._supervisor.get("rviz_hardware_preview")
-        if process is None or not process.running:
-            return
-        self._check_cancelled()
-        self._supervisor.terminate("rviz_hardware_preview")
-        self._check_cancelled()
-        self.ensure_waypoint_preview("hardware")
-        self._events.info("visualization", "远端连接已恢复，已重开原有 RViz 预览并清除旧设备时间缓存")
 
     def _simulation_workflow(self, status: StatusCallback, *, avoidance_demo: bool = True) -> str:
         """执行可取消的完整闭环仿真初始化（不写 GPS 原点，沿用 SITL Home）。"""
@@ -415,11 +288,9 @@ class EnvironmentInitializer:
                 raise FileNotFoundError("未找到 sim_vehicle.py，请配置 ArduPilot PATH")
             mavproxy = find_mavproxy()
             if mavproxy is None:
-                setup = "scripts/ground/setup_ground_station.sh"
-                if not self._use_rviz:
-                    setup += " --ui v5"
                 raise FileNotFoundError(
-                    f"未找到 mavproxy.py；请重新执行 {setup}，或设置 GROUND_STATION_MAVPROXY"
+                    "未找到 mavproxy.py；请重新执行 scripts/ground/setup_ground_station.sh --ui v5，"
+                    "或设置 GROUND_STATION_MAVPROXY"
                 )
             mavproxy_probe = self._supervisor.run_checked(
                 (str(mavproxy), "--version"), timeout=10.0
@@ -493,21 +364,7 @@ class EnvironmentInitializer:
             keep_stdin_open=True,
         )
 
-        rviz = None
-        if self._use_rviz:
-            # 旧版静态模型和 TF 订阅者可在端口等待期间预热。
-            self._publish_status(status, LogLevel.INFO, "2/5 正在并行预热 RViz...")
-            rviz = self._supervisor.start(
-                "rviz",
-                (
-                    *_WAYPOINT_PREVIEW_COMMAND,
-                    f"pose_topic:={_SIMULATION_PREVIEW_POSE_TOPIC}",
-                ),
-                setup_files=ros_setup_files(),
-                extra_environment=simulation_environment,
-            )
-        else:
-            self._publish_status(status, LogLevel.INFO, "2/5 正在等待 SITL 开放本机端口...")
+        self._publish_status(status, LogLevel.INFO, "2/5 正在等待 SITL 开放本机端口...")
         if not self._wait_tcp("127.0.0.1", 5762, 35.0, sitl):
             raise RuntimeError(f"SITL 未开放 TCP 5762；日志: {sitl.log_path}")
 
@@ -568,25 +425,10 @@ class EnvironmentInitializer:
         # 写入错误原点会使 /mavros/local_position 偏移数百万米。
         self._wait_local_position(45.0, onboard)
 
-        if rviz is not None:
-            self._publish_status(status, LogLevel.INFO, "5/5 正在验证已预热的 RViz...")
-            try:
-                self._wait_process_stable(rviz, 0.2)
-            except _WorkflowCancelled:
-                raise
-            except RuntimeError as exc:
-                if rviz.running:
-                    raise
-                # 预热期间关闭窗口也会结束独立 launch，不能因此清理主仿真会话。
-                self._publish_status(status, LogLevel.WARN,
-                                     f"RViz 预览已退出，仿真继续，可用航点预览重新打开。{exc}")
-                rviz = None
-        else:
-            self._publish_status(status, LogLevel.INFO, "5/5 仿真定位已就绪")
+        self._publish_status(status, LogLevel.INFO, "5/5 仿真定位已就绪")
         # GUI simulation includes perception/planning. Dedicated tests may supply their own scene.
         avoidance_ready = avoidance_demo and self._start_simulation_avoidance_demo(status)
-        message = "仿真闭环初始化完成：SITL/MAVROS/机载 C++ 控制"
-        message += "/RViz；" if rviz is not None else "；"
+        message = "仿真闭环初始化完成：SITL/MAVROS/机载 C++ 控制；"
         if avoidance_ready:
             message += "避障演示已就绪；"
         return message + f"日志目录: {self._supervisor.log_directory}"
@@ -646,8 +488,6 @@ class EnvironmentInitializer:
                 self._check_process(process)
                 if self._ros.snapshot().avoidance_ready:
                     message = "仿真避障已就绪；起飞稳定2秒后在前方1.5m加入圆柱"
-                    if self._use_rviz:
-                        message += "，RViz显示红色障碍"
                     self._publish_status(status, LogLevel.INFO, message)
                     return True
                 self._cancel_event.wait(.1)
@@ -749,10 +589,8 @@ class EnvironmentInitializer:
         ):
             raise RuntimeError("等待实机会话在线、持权、未解锁且落地后再维护")
 
-    def _hardware_maintenance_workflow(
-        self, origin: tuple[float, float, float], *, restart_preview: bool = False,
-    ) -> str:
-        """维护控制连接；只有已识别的掉线恢复才重开既有预览窗口。"""
+    def _hardware_maintenance_workflow(self, origin: tuple[float, float, float]) -> str:
+        """在每次维护请求前复核控制权限和飞行状态。"""
         self._check_hardware_maintenance_ready()
         self._wait_thrust_mode(60.0)
         self._check_hardware_maintenance_ready()
@@ -764,13 +602,6 @@ class EnvironmentInitializer:
         if origin_result is None or not origin_result.success:
             raise RuntimeError(origin_result.message if origin_result is not None else "飞控原点设置超时")
         self._wait_local_position(40.0)
-        if self._use_rviz and restart_preview:
-            try:
-                self.restart_hardware_preview()
-            except _WorkflowCancelled:
-                raise
-            except Exception as exc:
-                self._events.warn("visualization", f"连接已恢复，RViz 预览重开失败：{exc}")
         return "实机连接维护完成；原 ROS 会话与控制租约保持"
 
     def _communication_workflow(self, status: StatusCallback) -> str:
