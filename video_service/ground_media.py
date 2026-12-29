@@ -613,6 +613,19 @@ class GroundMedia:
             if delivery.get('ended_at') is None:
                 delivery['ended_at'] = time.time()
 
+    def _publish_recording(self, path, record_id, owner, metadata):
+        """Commit a validated file under the current session identity, unless delivery stopped."""
+        aircraft, session = owner['aircraft_id'], owner['session_id']
+        with self.lock:
+            if self._session_failed(aircraft, session):
+                return False
+            # A binding can arrive after detaching the fragment, even during the decode.
+            delivery = self._deliveries.get(f'{aircraft}/{session}')
+            if delivery and delivery.get('mission_sequence'):
+                metadata.update(source_id=delivery['source_id'], mission_sequence=delivery['mission_sequence'])
+            self.store.register_processed(path, aircraft, session, metadata, record_id=record_id)
+            return True
+
     def _validate_recording(self, session):
         """Decode the file and compare approximate duration, retaining all known interruptions."""
         record_id = session['record_id']
@@ -639,15 +652,8 @@ class GroundMedia:
                                                      if session.get('record_started') else None),
                         'processing': session['options'], 'state': 'incomplete' if errors else 'ready',
                         'error': '；'.join(dict.fromkeys(errors)), 'variant': 'experiment', 'playable': True}
-            with self.lock:
-                if self._session_failed(session['aircraft_id'], session['session_id']):
-                    return
-                # A binding can arrive after the fragment was detached, even during the decode.
-                delivery = self._deliveries.get(f"{session['aircraft_id']}/{session['session_id']}")
-                if delivery and delivery.get('mission_sequence'):
-                    metadata.update(source_id=delivery['source_id'], mission_sequence=delivery['mission_sequence'])
-                self.store.register_processed(path, session['aircraft_id'], session['session_id'], metadata,
-                                              record_id=record_id)
+            if not self._publish_recording(path, record_id, session, metadata):
+                return
             if errors:
                 logging.warning('Deliverable live recording has gaps: session=%s: %s',
                                 session['session_id'], metadata['error'])
