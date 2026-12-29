@@ -259,12 +259,16 @@ def test_open_connection_observes_another_profiles_committed_ownership(tmp_path,
         assert {key: after[key] for key in baseline} == baseline
 
 
-def test_single_profile_ownership_does_not_mask_an_earlier_queue_error(tmp_path):
+@pytest.mark.parametrize('mixed', [False, True])
+def test_ownership_does_not_mask_an_earlier_queue_error(tmp_path, mixed):
     """An unhashable value in a later row must not displace the first missing ID."""
     with closing(queue(tmp_path, 'uav001')) as current:
         current.unavailable_video('first')
         current.unavailable_video('active')
         first, active = current.records()
+        if mixed:
+            with closing(queue(tmp_path, 'simulation')) as other:
+                other.unavailable_video('foreign')
         first_id = first.pop('id')
         current._active_record_id = active['id']
         active['session_id'] = []
@@ -521,3 +525,24 @@ def test_new_conflicting_session_blocks_other_uses_of_its_path(tmp_path):
         current.set_delivery('other', 'ready')
         current._cleanup()
         assert stored(current) == baseline and path.is_file()
+
+
+def test_duplicate_embedded_id_cannot_hide_a_second_path_reference(tmp_path, caplog):
+    """Legacy SQL keys can disagree with the JSON id. Only defer the affected original."""
+    shared = source(tmp_path, 'shared.mp4')
+    separate = source(tmp_path, 'independent.mp4')
+    with closing(queue(tmp_path, 'simulation', retain=0)) as current:
+        old = current.enqueue(shared, 'video', 'first', held=True)
+        current.set_delivery('first', 'ready')
+        new = current.enqueue(shared, 'video', 'fresh', held=True)
+        current.enqueue(separate, 'video', 'other', held=True)
+        current.set_delivery('other', 'ready')
+        row = next(r for r in current.records() if r['id'] == new)
+        with current.db:
+            current.db.execute('UPDATE uploads SET data=? WHERE id=?', (json.dumps(dict(row, id=old)), new))
+        baseline = stored(current)
+        current._cleanup()
+        assert shared.read_bytes() == b'shared.mp4'
+        assert stored(current)[new] == baseline[new]
+        assert not separate.exists()
+        assert any('主键' in message for message in caplog.messages)
