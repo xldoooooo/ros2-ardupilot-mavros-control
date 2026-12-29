@@ -191,7 +191,7 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
         )
         self._ros = ros_controller or GroundStationRosController(event_log=self._events)
         self._environment = environment or EnvironmentInitializer(
-            self._ros, event_log=self._events, use_rviz=False
+            self._ros, event_log=self._events
         )
         self._bridge = _ThreadBridge(self)
         self._upstream = upstream_service or UpstreamCommunicationService(

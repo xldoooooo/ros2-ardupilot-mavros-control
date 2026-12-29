@@ -101,10 +101,9 @@ def test_returning_link_maintains_origin_only_after_disarm(tmp_path, auto_connec
     window, ros = _startup_window(tmp_path / "startup.json", environment)
     maintenance_attempts = []
 
-    def maintain(origin, _status, done, *, restart_preview=False) -> bool:
-        """第一轮维护失败，下一轮成功；两次均不触碰原环境。"""
+    def maintain(origin, _status, done) -> bool:
+        """第一轮维护失败，下一轮成功；两次均不接收外部预览参数。"""
         maintenance_attempts.append(origin)
-        assert not restart_preview  # V5 恢复会话时也不重启外部预览。
         done(len(maintenance_attempts) > 1, "维护完成" if len(maintenance_attempts) > 1 else "稍后重试")
         return True
 
