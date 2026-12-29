@@ -19,33 +19,35 @@ def _backend(**changes) -> AvoidanceBackendSnapshot:
     ), **changes)
 
 
-def test_optional_status_missing_defaults_cpu_but_loss_preserves_last_fpga_selection() -> None:
+def test_optional_status_missing_defaults_cpu_but_loss_preserves_last_fpga_selection(monkeypatch) -> None:
     """从未选择时默认 CPU；已选 FPGA 后失联不能假称自动切回 CPU。"""
+    now = 20.
+    monkeypatch.setattr(time, "monotonic", lambda: now)
     controller = GroundStationRosController()
     assert controller.avoidance_backend_snapshot().backend == "cpu"
     assert not controller.avoidance_backend_snapshot().manager_available
-    controller._backend_service_available = True
-    controller._ingest_avoidance_backend_status(SimpleNamespace(data=json.dumps({
+    controller._backend.observe_service(lambda: True)
+    controller._backend.update(SimpleNamespace(data=json.dumps({
         "backend": "fpga", "available": True, "ready": True,
         "error": "", "source": "cpu_fallback",
     })))
     assert controller.avoidance_backend_snapshot().backend == "fpga"
     assert controller.avoidance_backend_snapshot().source == "cpu_fallback"
-    controller._ingest_avoidance_backend_status(SimpleNamespace(data=json.dumps({
+    controller._backend.update(SimpleNamespace(data=json.dumps({
         "backend": "cpu", "available": True, "ready": False,
         "source": "cpu", "source_confirmed": False,
     })))
     assert controller.avoidance_backend_snapshot().backend == "fpga"
     assert controller.avoidance_backend_snapshot().source == "unknown"
-    controller._backend_status_received_at = time.monotonic() - 6.0
+    now += 6.
     stale = controller.avoidance_backend_snapshot()
     assert stale.backend == "fpga" and not stale.available and not stale.ready
     assert stale.source == "unknown"
     assert "实际后端和求解来源待确认" in stale.error
-    controller._ingest_avoidance_backend_status(SimpleNamespace(data="{}"))
+    controller._backend.update(SimpleNamespace(data="{}"))
     assert "状态无效" in controller.avoidance_backend_snapshot().error
     assert controller.avoidance_backend_snapshot().backend == "fpga"
-    controller._reset_avoidance_backend_runtime()
+    controller._backend.reset()
     assert controller.avoidance_backend_snapshot() == AvoidanceBackendSnapshot()
 
 
@@ -134,9 +136,10 @@ def test_backend_setbool_response_is_final_and_does_not_require_flight_result() 
     controller._state._snapshot = replace(_operational_snapshot(armed=False), on_ground=True)
     controller._state._last_status_time = time.monotonic()
     controller.enable_control()
-    controller._backend_snapshot = _backend()
-    controller._backend_status_received_at = time.monotonic()
-    controller._backend_service_available = True
+    controller._backend.update(SimpleNamespace(data=json.dumps({
+        "backend": "cpu", "available": True, "ready": True, "source": "cpu",
+    })))
+    controller._backend.observe_service(lambda: True)
     requests = []
     future = SimpleNamespace(done=lambda: True, result=lambda: SimpleNamespace(
         success=True, message="FPGA selected",

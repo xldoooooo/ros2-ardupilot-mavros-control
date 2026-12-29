@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import math
 import os
 import queue
@@ -10,8 +9,6 @@ import socket
 import threading
 import time
 import uuid
-from collections import deque
-from dataclasses import replace
 
 from . import command_codec, command_results
 from .config import (
@@ -40,6 +37,7 @@ from .models import (
     WaypointTrackingController,
 )
 from .route_tag_upload import RouteTagUpload, validate_route_tags
+from .service_telemetry import BackendTelemetry, VideoTelemetry
 from .vehicle_telemetry import StatusMonitor, VehicleTelemetry as _VehicleStateStore
 from .waypoint_io import RouteTag, WaypointCollection, normalize_waypoint
 
@@ -116,8 +114,6 @@ def validate_waypoint_task(
     return tuple(points)
 
 
-# 可选后端管理器周期上报；缺失不参与原 CPU 飞行门控。
-_BACKEND_STATUS_STALE_SECONDS = 5.0
 _BACKEND_STATUS_TOPIC = "/avoidance/backend/status"
 _BACKEND_SELECT_SERVICE = "/avoidance/backend/select"
 
@@ -213,15 +209,8 @@ class GroundStationRosController:
         self._ticket_lock = threading.Lock()
         self._next_ticket = 1
         self._command_results = command_results.CommandResults(self._events)
-        self._video_lock = threading.RLock()
-        self._video_snapshot = VideoServiceSnapshot()
-        self._video_status_received_at = 0.0
-        self._video_event_sequence = 0
-        self._video_events: deque[VideoCaptureEvent] = deque(maxlen=512)
-        self._backend_lock = threading.RLock()
-        self._backend_snapshot = AvoidanceBackendSnapshot()
-        self._backend_status_received_at = 0.0
-        self._backend_service_available = False
+        self._video = VideoTelemetry()
+        self._backend = BackendTelemetry()
 
         # 远端 rosout 仅在实机会话或通讯检测中进入 GUI，避免本地仿真日志重复。
         self._remote_logs_enabled = threading.Event()
@@ -295,90 +284,16 @@ class GroundStationRosController:
         return self._state.preview_samples(after)
 
     def video_snapshot(self) -> VideoServiceSnapshot:
-        """返回视频服务快照；transient 缓存超过三秒即标记为失联。"""
-        with self._video_lock:
-            snapshot = self._video_snapshot
-            received_at = self._video_status_received_at
-        age = max(0.0, time.monotonic() - received_at) if received_at else float("inf")
-        if age > 3.0:
-            return replace(
-                snapshot,
-                service_available=False,
-                running=False,
-                state="stale" if received_at else "unavailable",
-                age_seconds=age,
-            )
-        return replace(snapshot, age_seconds=age)
+        """返回视频服务状态和新鲜度。"""
+        return self._video.snapshot()
 
     def avoidance_backend_snapshot(self) -> AvoidanceBackendSnapshot:
-        """返回独立管理器实际状态；失联只标记未知，不虚构已切回 CPU。"""
-        with self._backend_lock:
-            snapshot = self._backend_snapshot
-            received_at = self._backend_status_received_at
-            service_available = self._backend_service_available
-        age = max(0.0, time.monotonic() - received_at) if received_at else float("inf")
-        if age > _BACKEND_STATUS_STALE_SECONDS:
-            return replace(
-                snapshot, manager_available=False, available=False, ready=False,
-                source="unknown" if received_at or snapshot.backend == "fpga" else snapshot.source,
-                error=("后端管理器状态超时，保留最后选择；实际后端和求解来源待确认"
-                       if received_at else snapshot.error),
-                age_seconds=age,
-            )
-        return replace(
-            snapshot, manager_available=service_available,
-            ready=snapshot.ready and service_available,
-            available=snapshot.available and service_available,
-            error=(snapshot.error or "后端切换服务不可用；保留最后选择")
-                  if not service_available else snapshot.error,
-            age_seconds=age,
-        )
-
-    def _ingest_avoidance_backend_status(self, message: object) -> None:
-        """解析可选 JSON 状态；格式错误仅禁用 FPGA 选项。"""
-        try:
-            payload = json.loads(str(message.data))
-            if (not isinstance(payload, dict) or payload.get("backend") not in {"cpu", "fpga"}
-                    or not isinstance(payload.get("available"), bool)
-                    or not isinstance(payload.get("ready"), bool)
-                    or not isinstance(payload.get("error", ""), str)
-                    or not isinstance(payload.get("source", ""), str)):
-                raise ValueError("backend/available/ready/error/source 字段无效")
-            if payload.get("source_confirmed", True) is False:
-                # 管理器重启后的初值不是桥回读，不能把最后 FPGA 选择虚构为 CPU。
-                with self._backend_lock:
-                    previous = self._backend_snapshot
-                payload = dict(payload, backend=previous.backend, ready=False, source="unknown",
-                               error=payload.get("error") or "实际后端尚未确认，保留最后选择")
-            snapshot = AvoidanceBackendSnapshot(
-                backend=payload["backend"], available=payload["available"],
-                ready=payload["ready"], error=payload.get("error", ""),
-                source=payload.get("source", ""),
-            )
-            received_at = time.monotonic()
-        except (AttributeError, TypeError, ValueError) as exc:
-            with self._backend_lock:
-                previous = self._backend_snapshot
-            snapshot = replace(
-                previous, manager_available=False, available=False, ready=False,
-                source="unknown", error=f"后端状态无效，保留最后选择：{exc}",
-            )
-            received_at = 0.0
-        with self._backend_lock:
-            self._backend_snapshot = snapshot
-            self._backend_status_received_at = received_at
-
-    def _reset_avoidance_backend_runtime(self) -> None:
-        """跨 ROS 环境时清除选择回读，不把 FPGA 偏好带入下一次连接。"""
-        with self._backend_lock:
-            self._backend_snapshot = AvoidanceBackendSnapshot()
-            self._backend_status_received_at = 0.0
-            self._backend_service_available = False
+        """返回可选后端管理器的回读和可用性。"""
+        return self._backend.snapshot()
 
     def video_capture_results_after(self, sequence: int) -> list[VideoCaptureEvent]:
         """按地面站本地序号增量返回截图完成事件。"""
-        with self._video_lock:
-            return [item for item in self._video_events if item.event_sequence > sequence]
+        return self._video.captures_after(sequence)
 
     def start(
         self,
@@ -427,8 +342,8 @@ class GroundStationRosController:
                     desired_domain, desired_discovery
                 )
                 self._state.mark_disconnected()
-                self._reset_video_runtime()
-                self._reset_avoidance_backend_runtime()
+                self._video.reset()
+                self._backend.reset()
                 self._discard_queued_commands("ROS 传输环境已切换，旧命令已取消")
                 self._active_domain_id = desired_domain
                 self._active_discovery_range = desired_discovery
@@ -481,8 +396,8 @@ class GroundStationRosController:
             self._waypoint_preview_enabled.clear()
             self._discard_waypoint_preview_requests()
             self._state.mark_disconnected()
-            self._reset_video_runtime()
-            self._reset_avoidance_backend_runtime()
+            self._video.reset()
+            self._backend.reset()
             if self._thread is None or not self._thread.is_alive():
                 self._active_domain_id = None
                 self._active_discovery_range = ""
@@ -743,52 +658,6 @@ class GroundStationRosController:
         """供初始化流程与 CLI 等待机载命令的终态或进度。"""
         return self._command_results.wait_for_result(ticket, timeout, require_final)
 
-    def _reset_video_runtime(self) -> None:
-        """切换 ROS 域时丢弃旧域视频状态，保留本地事件序号单调性。"""
-        with self._video_lock:
-            self._video_snapshot = VideoServiceSnapshot()
-            self._video_status_received_at = 0.0
-            self._video_events.clear()
-
-    def _ingest_video_status(self, message: object) -> None:
-        """把独立 VideoStatus 原子转换为不污染飞控快照的本地状态。"""
-        snapshot = VideoServiceSnapshot(
-            service_available=bool(getattr(message, "service_available", False)),
-            interface_version=str(getattr(message, "interface_version", "")),
-            running=bool(getattr(message, "running", False)),
-            state=str(getattr(message, "state", "unavailable")),
-            rtsp_url=str(getattr(message, "rtsp_url", "")),
-            video_directory=str(getattr(message, "video_directory", "")),
-            image_directory=str(getattr(message, "image_directory", "")),
-            current_video_path=str(getattr(message, "current_video_path", "")),
-            last_video_path=str(getattr(message, "last_video_path", "")),
-            last_image_path=str(getattr(message, "last_image_path", "")),
-            last_error=str(getattr(message, "last_error", "")),
-            age_seconds=0.0,
-        )
-        with self._video_lock:
-            self._video_snapshot = snapshot
-            self._video_status_received_at = time.monotonic()
-
-    def _ingest_video_capture_result(self, message: object) -> None:
-        """为 ROS 截图结果分配地面站本地序号，供上位机投影增量消费。"""
-        with self._video_lock:
-            self._video_event_sequence += 1
-            self._video_events.append(
-                VideoCaptureEvent(
-                    event_sequence=self._video_event_sequence,
-                    source_id=str(getattr(message, "source_id", "")),
-                    command_sequence=int(getattr(message, "sequence", 0)),
-                    success=bool(getattr(message, "success", False)),
-                    kind=int(getattr(message, "kind", 0)),
-                    mission_sequence=int(getattr(message, "mission_sequence", 0)),
-                    waypoint_index=int(getattr(message, "waypoint_index", 0)),
-                    photo_no=str(getattr(message, "photo_no", "")),
-                    path=str(getattr(message, "path", "")),
-                    message=str(getattr(message, "message", "")),
-                )
-            )
-
     def _emit_result(
         self,
         ticket: int,
@@ -926,12 +795,6 @@ class GroundStationRosController:
                 )
                 self._ingest_command_result(message, successful)
 
-            def video_status_callback(message: VideoStatus) -> None:
-                self._ingest_video_status(message)
-
-            def video_capture_callback(message: VideoCaptureResult) -> None:
-                self._ingest_video_capture_result(message)
-
             def rosout_callback(message: RosLog) -> None:
                 self._ingest_remote_rosout(message)
 
@@ -961,7 +824,7 @@ class GroundStationRosController:
                 node.create_subscription(
                     VideoStatus,
                     "/video_service/status",
-                    video_status_callback,
+                    self._video.update,
                     rclpy.qos.QoSProfile(
                         depth=1,
                         reliability=rclpy.qos.ReliabilityPolicy.RELIABLE,
@@ -971,7 +834,7 @@ class GroundStationRosController:
                 node.create_subscription(
                     VideoCaptureResult,
                     "/video_service/capture_result",
-                    video_capture_callback,
+                    self._video.add_capture,
                     rclpy.qos.QoSProfile(
                         depth=256,
                         reliability=rclpy.qos.ReliabilityPolicy.RELIABLE,
@@ -1021,10 +884,7 @@ class GroundStationRosController:
                     rosout_subscription = None
                 executor.spin_once(timeout_sec=0.02)
                 backend_client = clients.get("avoidance_backend")
-                with self._backend_lock:
-                    self._backend_service_available = bool(
-                        backend_client is not None and backend_client.service_is_ready()
-                    )
+                self._backend.observe_service(backend_client.service_is_ready if backend_client is not None else None)
                 monitor.observe_publishers(node.count_publishers(status_topic))
                 self._poll_pending_services(pending_services)
                 self._update_lease(ros_entities, lease_state)
@@ -1106,7 +966,7 @@ class GroundStationRosController:
             from std_srvs.srv import SetBool
 
             subscription = node.create_subscription(
-                String, _BACKEND_STATUS_TOPIC, self._ingest_avoidance_backend_status,
+                String, _BACKEND_STATUS_TOPIC, self._backend.update,
                 rclpy.qos.QoSProfile(
                     depth=1,
                     reliability=rclpy.qos.ReliabilityPolicy.RELIABLE,

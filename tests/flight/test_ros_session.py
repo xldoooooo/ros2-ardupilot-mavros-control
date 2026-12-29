@@ -1,12 +1,12 @@
 """用内存线程和受控时钟校验地面 ROS 连接切换，不创建 ROS 节点。"""
 
 import threading
-import time
 from types import SimpleNamespace
 
 import pytest
 
 from ground_station_core.ros_controller import GroundStationRosController
+from ground_station_core.service_telemetry import VideoTelemetry
 
 
 class _Worker:
@@ -39,8 +39,8 @@ def test_reconnect_retains_tickets_and_video_cursor_but_drops_old_data(monkeypat
     first = client.request_hover()
     client.start(timeout=0, domain_id=228, discovery_range="LOCALHOST")
     second = client.request_land()
-    client._ingest_video_status(SimpleNamespace(service_available=True, running=True))
-    client._ingest_video_capture_result(SimpleNamespace(sequence=4, photo_no="old"))
+    client._video.update(SimpleNamespace(service_available=True, running=True))
+    client._video.add_capture(SimpleNamespace(sequence=4, photo_no="old"))
     client.start(timeout=0, domain_id=228, discovery_range="LOCALHOST")
     assert len(workers) == 1 and workers[0].is_alive()
     assert client.video_snapshot().running
@@ -51,7 +51,7 @@ def test_reconnect_retains_tickets_and_video_cursor_but_drops_old_data(monkeypat
     assert len(workers) == 2 and not workers[0].is_alive()
     assert not client.video_snapshot().service_available
     assert not client.video_capture_results_after(0)
-    client._ingest_video_capture_result(SimpleNamespace(sequence=1, photo_no="new"))
+    client._video.add_capture(SimpleNamespace(sequence=1, photo_no="new"))
     event, = client.video_capture_results_after(1)
     assert (event.event_sequence, event.command_sequence, event.photo_no) == (2, 1, "new")
     assert [(item.sequence, item.ticket, item.success, item.final) for item in client.results_after(0)] == [
@@ -77,13 +77,12 @@ def test_stuck_worker_keeps_domain_and_rejects_replacement(monkeypatch):
     assert client.domain_id is None
 
 
-def test_video_cache_expires_strictly_after_three_seconds(monkeypatch):
+def test_video_cache_expires_strictly_after_three_seconds():
     stamp = 20.
-    monkeypatch.setattr(time, "monotonic", lambda: stamp)
-    client = GroundStationRosController()
-    client._ingest_video_status(SimpleNamespace(service_available=True, running=True, state="live"))
+    video = VideoTelemetry(clock=lambda: stamp)
+    video.update(SimpleNamespace(service_available=True, running=True, state="live"))
     stamp = 23.
-    assert client.video_snapshot().running
+    assert video.snapshot().running
     stamp = 23.01
-    stale = client.video_snapshot()
+    stale = video.snapshot()
     assert not stale.service_available and not stale.running and stale.state == "stale"
