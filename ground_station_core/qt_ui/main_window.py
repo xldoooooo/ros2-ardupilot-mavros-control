@@ -83,8 +83,8 @@ from ..upstream.sequence import (
     Abort, Action, Complete, ExecutionPlan, FlightSequence, Landed, LinkLanding, Notice, SequenceEnded,
     StationTask, Submission, TaskSignal, WaypointsStopped,
 )
+from ..waypoint_confirmation import ManualConfirmation, WaypointSession
 from ..waypoint_io import (
-    WaypointCollection,
     WaypointExportCancelled,
     WaypointExportError,
     WaypointImportError,
@@ -135,14 +135,12 @@ class _ThreadBridge(QObject):
     upstream_command = Signal(object)
 
 
-@dataclass
-class _WaypointConfirmation:
-    """一次人工提交的不可替换内容，贯穿组合警告和最终确认。"""
+@dataclass(eq=False)
+class _WaypointPrompt:
+    """仅界面层保留原客户端引用和当前弹窗，嵌套确认按本对象身份区分。"""
 
-    session: tuple
-    snapshot: VehicleSnapshot
-    points: WaypointCollection
-    configuration: tuple[WaypointFlightStrategy, WaypointReferenceGenerator, WaypointTrackingController]
+    client: GroundStationRosController
+    intent: ManualConfirmation
     dialog: QMessageBox | None = None
 
 
@@ -205,7 +203,7 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
         self._backend_switch_started = 0.0
         self._communication_cancel_pending = False
         self._task = StationTask()
-        self._waypoint_confirmation: _WaypointConfirmation | None = None
+        self._waypoint_confirmation: _WaypointPrompt | None = None
         self._upstream_setting_route = False
         self._upstream_countdown: ShadowMessageBox | None = None
         self._hardware_low_power_notice_latched = False
@@ -2122,10 +2120,10 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
         self._events.info("operator", "操作者请求悬停")
         self.activity_banner.set_message("悬停请求已发送。", LogLevel.INFO, state="busy")
 
-    def _waypoint_session(self) -> tuple:
-        """只比较会话身份，连续的位姿和坐标变换更新不应打断确认。"""
-        return (
-            self._ros, self._ros.source_id, getattr(self._ros, "domain_id", None),
+    def _waypoint_session(self) -> WaypointSession:
+        """读取当前连接身份，按原约定保留未提供 domain_id 时的空值。"""
+        return WaypointSession(
+            self._ros.source_id, getattr(self._ros, "domain_id", None),
             self._connection_mode, self._environment_active,
         )
 
@@ -2148,52 +2146,29 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
         pending = self._waypoint_confirmation
         if pending is None:
             return
-        previous = pending.snapshot
         selected = (
             self.waypoints.selected_strategy(), self.waypoints.selected_reference_generator(),
             self.waypoints.selected_tracking_controller(),
         )
-        onboard = (
-            snapshot.flight_strategy, snapshot.locked_reference_generator, snapshot.locked_tracking_controller,
+        reason = pending.intent.rejection(
+            snapshot, session=self._waypoint_session(),
+            same_client=pending.client is self._ros or pending.client == self._ros,
+            points=self.waypoints.waypoints, selected=selected, waypoint_send=available.waypoint_send,
         )
-        if pending.session != self._waypoint_session():
-            reason = "连接会话已改变"
-        elif (not snapshot.control_authority or snapshot.lease_owner != previous.lease_owner
-              or snapshot.lease_active != previous.lease_active):
-            reason = "控制权已改变"
-        elif (snapshot.navigation_frame != previous.navigation_frame
-              or snapshot.navigation_map != previous.navigation_map):
-            reason = "导航坐标系或地图已改变"
-        elif (snapshot.active_mode != previous.active_mode
-              or snapshot.active_command_sequence != previous.active_command_sequence):
-            reason = "当前飞行任务已改变"
-        elif self.waypoints.waypoints != pending.points:
-            reason = "航点列表已改变"
-        elif (
-            pending.configuration != selected
-            or snapshot.waypoint_configuration_locked != previous.waypoint_configuration_locked
-            or (snapshot.waypoint_configuration_locked and onboard != pending.configuration)
-            or onboard != (
-                previous.flight_strategy, previous.locked_reference_generator, previous.locked_tracking_controller,
-            )
-        ):
-            reason = "航点配置已改变"
-        elif not available.waypoint_send:
-            reason = "当前飞行状态不允许发送航点"
-        else:
-            return
-        self._cancel_waypoint_confirmation(reason)
+        if reason is not None:
+            self._cancel_waypoint_confirmation(reason)
 
     def _confirm_manual_waypoints(
-        self, pending: _WaypointConfirmation, prompts: list[tuple[str, str]],
+        self, intent: ManualConfirmation, prompts: list[tuple[str, str]],
     ) -> bool:
         """同一份列表贯穿所有人工提示，取消或失效后恢复编辑。"""
+        pending = _WaypointPrompt(self._ros, intent)
         self._waypoint_confirmation = pending
         approved = False
         try:
             if prompts:
                 self._lock_waypoint_editor()
-            self._check_waypoint_confirmation(pending.snapshot, self._flight_availability(pending.snapshot))
+            self._check_waypoint_confirmation(intent.snapshot, self._flight_availability(intent.snapshot))
             if self._waypoint_confirmation is not pending:
                 return False
             for title, body in prompts:
@@ -2333,10 +2308,10 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
                     return None
         elif prompts or not allow_running_override:
             # 仿真免确认时仍需按最新快照核对，不能只信上一次刷新时的按钮状态。
-            pending = _WaypointConfirmation(
+            intent = ManualConfirmation(
                 self._waypoint_session(), snapshot, values, (flight_strategy, generator, controller)
             )
-            if not self._confirm_manual_waypoints(pending, prompts):
+            if not self._confirm_manual_waypoints(intent, prompts):
                 return None
         # 确认期间旧巡检可能已因离线或接管终止，不能再把它交给 ROS。
         if upstream and self._upstream_sequence is not submitting_sequence:
@@ -3113,7 +3088,7 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
     def _confirm_action(
         self, title: str, message: str, critical: bool = False,
         *, auto_execute: bool = False,
-        waypoint_confirmation: _WaypointConfirmation | None = None,
+        waypoint_confirmation: _WaypointPrompt | None = None,
     ) -> bool:
         """人工操作默认取消；上位机操作改用可取消的自动倒计时。"""
         if auto_execute:

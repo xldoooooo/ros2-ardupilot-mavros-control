@@ -1,0 +1,68 @@
+"""人工航点确认的原始意图与复核规则。只比较值，不保存控制器或弹窗。"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from .models import (
+    VehicleSnapshot, WaypointFlightStrategy, WaypointReferenceGenerator, WaypointTrackingController,
+)
+from .waypoint_io import WaypointCollection
+
+
+Configuration = tuple[WaypointFlightStrategy, WaypointReferenceGenerator, WaypointTrackingController]
+
+
+@dataclass(frozen=True)
+class WaypointSession:
+    """控制器实例由调用方核对，这里只记录连接的业务身份。"""
+
+    source_id: str
+    domain_id: int | None
+    mode: str
+    active: bool
+
+
+def _onboard_configuration(snapshot: VehicleSnapshot) -> Configuration:
+    return snapshot.flight_strategy, snapshot.locked_reference_generator, snapshot.locked_tracking_controller
+
+
+@dataclass(frozen=True)
+class ManualConfirmation:
+    """一份提交意图贯穿实验组合警告和最终确认，不随刷新或等待时间改变。"""
+
+    session: WaypointSession
+    snapshot: VehicleSnapshot
+    points: WaypointCollection
+    configuration: Configuration
+
+    def rejection(
+        self, snapshot: VehicleSnapshot, *, session: WaypointSession, same_client: bool,
+        points: WaypointCollection, selected: Configuration, waypoint_send: bool,
+    ) -> str | None:
+        """依序检查连接、权限、任务、编辑内容和实时许可。位姿及坐标变换更新不取消确认。"""
+        previous = self.snapshot
+        if not same_client or self.session != session:
+            return "连接会话已改变"
+        if (not snapshot.control_authority or snapshot.lease_owner != previous.lease_owner
+                or snapshot.lease_active != previous.lease_active):
+            return "控制权已改变"
+        if (snapshot.navigation_frame != previous.navigation_frame
+                or snapshot.navigation_map != previous.navigation_map):
+            return "导航坐标系或地图已改变"
+        if (snapshot.active_mode != previous.active_mode
+                or snapshot.active_command_sequence != previous.active_command_sequence):
+            return "当前飞行任务已改变"
+        if points != self.points:
+            return "航点列表已改变"
+        onboard = _onboard_configuration(snapshot)
+        if (
+            self.configuration != selected
+            or snapshot.waypoint_configuration_locked != previous.waypoint_configuration_locked
+            or (snapshot.waypoint_configuration_locked and onboard != self.configuration)
+            or onboard != _onboard_configuration(previous)
+        ):
+            return "航点配置已改变"
+        if not waypoint_send:
+            return "当前飞行状态不允许发送航点"
+        return None
