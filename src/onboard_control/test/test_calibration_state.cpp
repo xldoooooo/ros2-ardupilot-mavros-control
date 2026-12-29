@@ -317,12 +317,14 @@ TEST(CalibrationEvidence, OnlyAdvancingRawSamplesRefreshTheHold)
       evidence.observe(raw, arrival, received, anchored);
     };
   const auto & samples = evidence.samples();
-  offer(10'000'000'000, 0., 15'000'000'000, t0);
+  // Use a genuine separate epoch for duplicate handling. The exact 5 s boundary is tested below.
+  constexpr std::int64_t arrival = 15'000'000'001;
+  offer(10'000'000'000, 0., arrival, t0);
   const auto initial = samples.raw_time;
   for (const auto stamp : {10'000'000'000LL, 9'900'000'000LL, 9'500'000'000LL}) {
     offer(stamp, .13, 15'002'500'000, t0 + 2500us);
     EXPECT_EQ(samples.raw_time, initial);
-    EXPECT_EQ(samples.raw_arrival_ns, 15'000'000'000);
+    EXPECT_EQ(samples.raw_arrival_ns, arrival);
     EXPECT_EQ(samples.raw->pose.pose.position.x, 0.);
     const auto input = evidence.raw_observation(t0 + 2500us, 15'002'500'000, .5);
     EXPECT_EQ(input.repeated_jump, stamp == 10'000'000'000LL);
@@ -373,7 +375,12 @@ TEST(CalibrationEvidence, RawClockAndBasisPreserveIndependentLimits)
   EXPECT_FALSE(evidence.raw_observation(samples.extnav_time + 3s + 1ns, 12'000'000'000, 1.).basis.known);
   // Ageing by a control tick cannot turn a stale host-clock sample into device uptime or vice versa.
   raw = std::make_shared<nav_msgs::msg::Odometry>(*raw);
+  raw->header.stamp = rclcpp::Time(6'999'999'999);
+  evidence.observe(raw, 12'000'000'000);
+  EXPECT_TRUE(evidence.raw_observation(samples.raw_time + 10ms, 12'010'000'000, .5).raw_valid);
+  raw = std::make_shared<nav_msgs::msg::Odometry>(*raw);
   raw->header.stamp.sec = 7;
+  raw->header.stamp.nanosec = 0;
   evidence.observe(raw, 12'000'000'000);
   EXPECT_FALSE(evidence.raw_observation(samples.raw_time + 10ms, 12'010'000'000, .5).raw_valid);
   raw = std::make_shared<nav_msgs::msg::Odometry>(*raw);

@@ -239,12 +239,12 @@ RawObservation CalibrationEvidence::raw_observation(Time now, std::int64_t stamp
     input.attitude = {q.w, q.x, q.y, q.z};
     // The refresh Odin header uses device uptime. Preserve it to detect resets, but match
     // such samples by callback arrival, exactly as the independent correction synchronizer does.
-    constexpr double epoch_tolerance_s = 5.;
-    const double delta = std::abs((input.now_ns - input.raw_ns) * 1.e-9);
+    const auto sample = RawObservation::separate_clocks(input.raw_ns, input.raw_arrival_ns) ?
+      input.raw_arrival_ns : input.raw_ns;
     input.raw_valid = !raw_reversed_ && odom.header.frame_id == "odom" && odom.child_frame_id == "fcu" &&
       std::chrono::duration<double>(now - samples_.raw_time).count() <= timeout &&
       input.raw_ns > 0 && input.raw_arrival_ns > 0 &&
-      (delta <= timeout || delta > epoch_tolerance_s);
+      std::abs(input.now_ns - sample) * 1.e-9 <= timeout;
   }
   return input;
 }

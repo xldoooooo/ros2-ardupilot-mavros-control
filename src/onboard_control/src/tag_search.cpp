@@ -12,7 +12,6 @@ namespace
 {
 // Match the camera and correction synchronizer defaults, including the Odin uptime clock fallback.
 constexpr std::int64_t kMaxAge = 200'000'000;
-constexpr std::int64_t kDifferentEpoch = 5'000'000'000;
 constexpr std::int64_t kHeaderSkew = 20'000'000;
 constexpr std::int64_t kArrivalSkew = 30'000'000;
 constexpr std::int64_t kPairGap = 350'000'000;  // Two distinct, recent frames, even at 7.5 Hz.
@@ -37,6 +36,11 @@ bool Evidence::append(const RawObservation & in)
     const double dt = (in.raw_ns - prev.stamp) * 1.e-9;
     if (dt == 0.) {return in.now_ns - prev.arrival <= 500'000'000;}
     if (dt < 0. || dt > .5 || in.jumped_from(prev.position, prev.attitude, dt)) {return false;}
+    if (in.raw_arrival_ns < prev.arrival) {
+      // The host can visit the same image time twice even as Odin uptime advances.
+      *this = {};
+      begin(in.now_ns);
+    }
   }
   raw.push_back({in.raw_ns, in.raw_arrival_ns, in.raw, in.attitude});
   while (raw.size() > 128 || in.now_ns - raw.front().arrival > kMaxAge + kArrivalSkew) {
@@ -52,11 +56,16 @@ void Evidence::observe(std::int64_t stamp, std::int64_t now, bool visible, bool 
   if (stamp <= since || stamp <= last_frame || stamp > now || now - stamp > kMaxAge || raw.empty()) {
     return;
   }
-  const bool uptime = std::abs(stamp - raw.back().stamp) > kDifferentEpoch;
+  const bool uptime = RawObservation::separate_clocks(raw.back().stamp, raw.back().arrival);
   const auto delta = [&](const Pose & p) {return std::abs(stamp - (uptime ? p.arrival : p.stamp));};
   const auto nearest = std::min_element(raw.begin(), raw.end(),
     [&](const Pose & a, const Pose & b) {return delta(a) < delta(b);});
-  if (delta(*nearest) > (uptime ? kArrivalSkew : kHeaderSkew)) {
+  // A pose delivered before exposure by more than the skew is not a match. A late packet
+  // with an accurate acquisition stamp can still match an equally delayed image.
+  if (delta(*nearest) > (uptime ? kArrivalSkew : kHeaderSkew) ||
+    uptime != RawObservation::separate_clocks(nearest->stamp, nearest->arrival) ||
+    stamp - nearest->arrival > kArrivalSkew)
+  {
     error = "图像与 Odin raw 不同步";
     return;
   }
