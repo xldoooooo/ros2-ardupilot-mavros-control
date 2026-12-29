@@ -1,10 +1,11 @@
 """Check real service handoffs against separate control terms in a private ROS domain."""
 import pytest
-from guided_interfaces.msg import CommandResult, ControlStatus
+from guided_interfaces.msg import CommandResult, ControlStatus, MotionIntent, TrackingSample
 from guided_interfaces.srv import AcquireControl, FlightCommand
 from mavros_msgs.msg import TimesyncStatus
 from mavros_msgs.srv import CommandBool, CommandTOL, SetMode
 from rclpy.callback_groups import ReentrantCallbackGroup
+from rclpy.qos import qos_profile_sensor_data
 from rclpy.task import Future
 from std_msgs.msg import Float64
 
@@ -22,6 +23,45 @@ def _lease(h, *, release=False, source="avoidance-test", duration=3000):
     response = h.call(h.lease, request)
     assert response.granted, response.message
     assert response.owner == ("" if release else source)
+
+
+@pytest.mark.parametrize("avoidance_node", [{"control_frequency": 20., "status_frequency": 40.}], indirect=True)
+@pytest.mark.parametrize("change", ["renew", "reacquire", "peer", "hold"])
+def test_motion_deltas_belong_to_one_uninterrupted_grant(avoidance_node, change):
+    """Change ownership between control ticks and compare with ordinary incremental motion."""
+    h = avoidance_node
+    samples = []
+    h.node.create_subscription(TrackingSample, "/avoidance_executor_double_onboard/tracking_sample",
+                               samples.append, qos_profile_sensor_data)
+
+    def move(source, x, y):
+        """Send one delta with an independent sequence and wait for the accepted ticket."""
+        h.sequence += 1
+        delta = MotionIntent(source_id=source, sequence=h.sequence, ttl_ms=3000)
+        delta.header.stamp = h.node.get_clock().now().to_msg()
+        delta.velocity_delta.x, delta.velocity_delta.y = x, y
+        h.motion.publish(delta)
+        h.until(lambda: any(r.sequence == delta.sequence and r.source_id == source and
+                            r.status == CommandResult.STATUS_SUCCEEDED for r in h.results))
+
+    h.leased = False
+    first = "avoidance-test"
+    owner = "peer" if change in ("peer", "hold") else first
+    _lease(h)
+    move(first, .25, 0.)
+    h.until(lambda: samples and samples[-1].reference_velocity.x == .25)
+    if change != "renew":
+        _lease(h, release=True)
+    _lease(h, source=owner)
+    if change != "hold":
+        move(owner, 0., .25)
+    h.spin(.25)
+    status = h.status[-1]
+    assert status.lease_active and status.lease_owner == owner
+    assert status.target_velocity.x == (.25 if change == "renew" else 0.)
+    assert status.target_velocity.y == (0. if change == "hold" else .25)
+    if change == "hold":
+        assert status.control_mode == ControlStatus.MODE_FAILSAFE_HOLD
 
 
 @pytest.mark.parametrize("change", [
