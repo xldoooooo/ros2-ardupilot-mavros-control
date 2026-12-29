@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+import csv
+import errno
 import math
+import os
+import stat
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
@@ -136,6 +141,125 @@ def test_export_path_filter_and_invalid_exports_are_rejected(tmp_path: Path) -> 
         save_waypoint_file(tmp_path / "waypoints.txt", ((0.0, 0.0, 1.0, 0.0),))
     with pytest.raises(WaypointExportError, match="列表为空"):
         save_waypoint_file(tmp_path / "empty.csv", ())
+
+
+@pytest.mark.parametrize("failure", ["write", "sync", "close", "permission", "replace"])
+def test_export_failure_preserves_previous_csv(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str,
+) -> None:
+    """写满、刷盘、关闭、权限或最终替换失败，旧 CSV 和权限都应保留。"""
+    destination = tmp_path / "old.csv"
+    original = b"index,x,y,z,yaw\n1,2,3,4,0\n"
+    destination.write_bytes(original)
+    before = destination.stat()
+
+    def disk_full(*args):
+        raise OSError(errno.ENOSPC, "disk full")
+
+    if failure == "write":
+        writer = csv.writer
+
+        def fail_after_header(stream, **kwargs):
+            output = writer(stream, **kwargs)
+
+            class LimitedWriter:
+                def writerow(self, row):
+                    if row[0] != "index":
+                        disk_full()
+                    return output.writerow(row)
+
+            return LimitedWriter()
+
+        monkeypatch.setattr(csv, "writer", fail_after_header)
+    elif failure == "sync":
+        monkeypatch.setattr(os, "fsync", disk_full)
+    elif failure == "close":
+        fdopen = os.fdopen
+
+        @contextmanager
+        def fail_on_close(*args, **kwargs):
+            with fdopen(*args, **kwargs) as stream:
+                yield stream
+            disk_full()
+
+        monkeypatch.setattr(os, "fdopen", fail_on_close)
+    elif failure == "permission":
+        def deny_chmod(fd, mode):
+            raise PermissionError(errno.EACCES, "cannot set permissions")
+
+        monkeypatch.setattr(os, "fchmod", deny_chmod)
+    else:
+        def deny_replace(source, target):
+            assert Path(source).parent == destination.parent
+            assert Path(target) == destination
+            assert destination.read_bytes() == original
+            raise PermissionError(errno.EACCES, "cannot replace")
+
+        monkeypatch.setattr(os, "replace", deny_replace)
+
+    with pytest.raises(WaypointExportError, match="cannot replace|disk full|cannot set permissions"):
+        save_waypoint_file(destination, (Waypoint(3., 4., 5., 0.),))
+    assert destination.read_bytes() == original
+    assert destination.stat().st_ino == before.st_ino
+    assert destination.stat().st_mode == before.st_mode
+    assert list(tmp_path.iterdir()) == [destination]
+
+
+def test_export_keeps_changes_made_during_confirmation(tmp_path: Path) -> None:
+    """确认只允许覆盖弹窗时那一版文件，不能覆盖随后到达的更新。"""
+    destination = tmp_path / "route.csv"
+    destination.write_bytes(b"old")
+
+    def confirm(path):
+        path.write_bytes(b"new version")
+        return True
+
+    with pytest.raises(WaypointExportError, match="目标已变化"):
+        save_waypoint_file(destination, (Waypoint(3., 4., 5., 0.),), confirm_overwrite=confirm)
+    assert destination.read_bytes() == b"new version"
+    assert list(tmp_path.iterdir()) == [destination]
+
+
+@pytest.mark.parametrize("kind", ["readonly", "symlink", "dangling", "hardlink"])
+def test_export_rejects_readonly_and_link_targets(tmp_path: Path, kind: str) -> None:
+    """目录可写也不绕过目标权限，不改写链接、其他文件或创建悬空链接的目标。"""
+    destination = tmp_path / "chosen.csv"
+    source = tmp_path / "original.csv"
+    if kind != "dangling":
+        source.write_bytes(b"old")
+    if kind == "readonly":
+        source.chmod(0o444)
+        destination = source
+    elif kind == "hardlink":
+        destination.hardlink_to(source)
+    else:
+        destination.symlink_to(source)
+    before = destination.lstat()
+    existing = set(tmp_path.iterdir())
+
+    with pytest.raises(WaypointExportError, match="只读|链接"):
+        save_waypoint_file(destination, (Waypoint(3., 4., 5., 0.),))
+    assert destination.lstat().st_ino == before.st_ino
+    if kind == "dangling":
+        assert not source.exists()
+    else:
+        assert source.read_bytes() == b"old"
+    assert set(tmp_path.iterdir()) == existing
+
+
+def test_export_replaces_legacy_csv_with_its_permissions(tmp_path: Path) -> None:
+    """直接调用保留无后缀保存与覆盖用法，新文件遵守 umask，旧文件保留权限。"""
+    destination = tmp_path / "route.csv"
+    destination.write_text("index,x,y,z,yaw\n1,2,3,4,90\n")
+    default_mode = stat.S_IMODE(destination.stat().st_mode)
+    destination.chmod(0o640)
+    points = load_waypoint_file(destination)
+    assert save_waypoint_file(tmp_path / "route", points) == destination
+    assert stat.S_IMODE(destination.stat().st_mode) == 0o640
+    assert load_waypoint_file(destination) == points
+    other = save_waypoint_file(tmp_path / "other", points)
+    assert stat.S_IMODE(other.stat().st_mode) == default_mode
+    assert set(tmp_path.iterdir()) == {destination, other}
 
 
 def test_named_waypoint_defaults_and_updated_examples_are_ordinary() -> None:
