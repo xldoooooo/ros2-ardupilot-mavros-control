@@ -575,3 +575,83 @@ def test_new_round_reserves_preexisting_orphan_decision_id(tmp_path):
         assert service.session['session_id'] == 'mission-20261027-123457'
         assert media.sessions['uav002']['session_id'] == service.session['session_id']
         assert list(service.queue.db.execute('SELECT * FROM delivery')) == [(candidate, 'ready', '')]
+
+
+def test_open_services_cannot_reuse_a_same_second_delivery(tmp_path):
+    """A second process can finish and deliver a round after both caches have opened."""
+    path = tmp_path / 'new.mp4'
+    path.write_bytes(b'new recording')
+    with sender(tmp_path, 'unused') as first, sender(tmp_path, 'unused') as second, \
+            patch.object(first, '_post'), patch.object(second, '_post'), \
+            patch('video_service.onboard_media.datetime') as clock:
+        clock.now.return_value = datetime(2026, 10, 27, 12, 34, 56)
+        assert first.begin('one')
+        previous = first.session['session_id']
+        first.finish()
+        first.queue.set_delivery(previous, 'ready')
+        assert second.begin('two')
+        current = second.session['session_id']
+        second.controller.status.return_value = dict(state='stopped', recording_state='ready',
+                                                     last_recording_file=str(path))
+        second.finish()
+        second.queue.retain_seconds = 0
+        second.queue._cleanup()
+        assert path.is_file() and path.read_bytes() == b'new recording'
+        assert previous == 'mission-20261027-123456' and current == 'mission-20261027-123457'
+        assert second.queue.delivery_sessions() == [current]
+        starts = [row for row in second.queue.records() if row.get('event') == 'session_start']
+        assert [row['metadata']['session_id'] for row in starts] == [previous, current]
+
+
+@pytest.mark.parametrize('collision', ['original', 'decision'])
+def test_start_claim_observes_another_writer_at_the_transaction_boundary(tmp_path, collision):
+    """A late legacy row or unbound decision must never become part of a new flight."""
+    path = tmp_path / 'old.mp4'
+    path.write_bytes(b'legacy')
+    candidate = 'mission-20261027-123456'
+    with sender(tmp_path, 'unused') as service, patch.object(service, '_post'), \
+            closing(UploadQueue(tmp_path / 'air', 'uav002', 'unused', '/offline')) as other, \
+            patch('video_service.onboard_media.datetime') as clock:
+        clock.now.return_value = datetime(2026, 10, 27, 12, 34, 56)
+        writes = []
+
+        def before_start(sql):
+            if not sql.startswith('BEGIN') or writes:
+                return
+            if collision == 'original':
+                other.enqueue(path, 'video', candidate, held=True)
+                row, = other.records()
+                row.pop('aircraft_id')
+                row.pop('source_identity')
+                other._save(dict(row, sha256=file_hash(path)))
+            else:
+                with other.db:
+                    other.db.execute('INSERT INTO delivery VALUES (?, ?, ?)', (candidate, 'ready', ''))
+            writes.append(True)
+
+        service.queue.db.set_trace_callback(before_start)
+        assert service.begin('current')
+        service.queue.db.set_trace_callback(None)
+        assert writes and service.session['session_id'] == 'mission-20261027-123457'
+        assert not service.queue.delivery_sessions()
+        service.queue.set_delivery(candidate, 'ready')
+        service.queue.retain_seconds = 0
+        service.queue._cleanup()
+        assert path.read_bytes() == b'legacy'
+        service.finish()
+
+
+def test_failed_session_start_claim_does_not_publish_or_reserve_in_memory(tmp_path):
+    """A database failure leaves the previous state intact and the same second available."""
+    with sender(tmp_path, 'unused') as service, patch.object(service, '_post') as posted, \
+            patch('video_service.onboard_media.datetime') as clock:
+        clock.now.return_value = datetime(2026, 10, 27, 12, 34, 56)
+        service.queue.db.execute("CREATE TRIGGER fail BEFORE INSERT ON uploads "
+                                 "BEGIN SELECT RAISE(ABORT, 'synthetic fault'); END")
+        with pytest.raises(sqlite3.IntegrityError, match='synthetic fault'):
+            service.begin('current')
+        service.queue.db.execute('DROP TRIGGER fail')
+        assert not service.session and not service._last_session and not service._session_ids
+        posted.assert_not_called()
+        assert service.begin('retry') and service.session['session_id'] == 'mission-20261027-123456'
+        service.finish()
