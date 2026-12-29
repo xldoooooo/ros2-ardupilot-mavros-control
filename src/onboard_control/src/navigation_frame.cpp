@@ -112,7 +112,8 @@ void OnboardControlNode::on_navigation_status(const std_msgs::msg::String::Share
   std::lock_guard<std::recursive_mutex> execution_lock(execution_mutex_);
   std::lock_guard<std::recursive_mutex> lock(mutex_);
   try {
-    navigation_.observe_status(message->data, {armed_, airborne_, flight_.task() != ActiveTask::kNone});
+    navigation_.observe_status(message->data,
+      {fcu_.state().armed, fcu_.landing().airborne, flight_.task() != ActiveTask::kNone});
   } catch (const std::exception & error) {
     RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000, "Invalid Odin navigation status: %s", error.what());
   }
@@ -128,9 +129,9 @@ void OnboardControlNode::on_navigation_tf(const tf2_msgs::msg::TFMessage::Shared
     const auto & q = tf.transform.rotation;
     const auto & p = tf.transform.translation;
     navigation_.observe_transform(
-      {{q.w, q.x, q.y, q.z}, {p.x, p.y, p.z}}, vehicle_.position,
+      {{q.w, q.x, q.y, q.z}, {p.x, p.y, p.z}}, measurements_.motion().position,
       local_origin(calibration_evidence_.samples().extnav),
-      {armed_, airborne_, flight_.task() != ActiveTask::kNone});
+      {fcu_.state().armed, fcu_.landing().airborne, flight_.task() != ActiveTask::kNone});
   }
 }
 
@@ -217,7 +218,8 @@ void OnboardControlNode::navigation_tick(const SteadyTime & now, const double dt
     }
   }
   const bool map_flight = navigation_.needs_protection();
-  if (!map_flight || flight_.task() == ActiveTask::kLand || (!armed_ && flight_.task() == ActiveTask::kNone)) {return;}
+  if (!map_flight || flight_.task() == ActiveTask::kLand ||
+    (!fcu_.state().armed && flight_.task() == ActiveTask::kNone)) {return;}
   if (ready && navigation_.holding() && !failsafe_land_requested_) {
     // Recovered observations cancel this timer, never a latched identity/jump fault or LAND.
     navigation_.end_hold();
@@ -228,15 +230,15 @@ void OnboardControlNode::navigation_tick(const SteadyTime & now, const double dt
   }
   if (!ready && !navigation_.holding()) {
     cancel_active_task("地图定位保护：" + reason);
-    if (!armed_) {set_status_message("拒绝飞行：" + reason, StatusLogLevel::kError); return;}
+    if (!fcu_.state().armed) {set_status_message("拒绝飞行：" + reason, StatusLogLevel::kError); return;}
     navigation_.start_hold(now);
     enter_hover("地图定位异常：本地制动悬停，超时后 LAND", Hold::kFailsafe,
       StatusLogLevel::kWarn);
     navigation_brake_start_ = reference_state_.current();
-    navigation_brake_start_.velocity = vehicle_.velocity;
+    navigation_brake_start_.velocity = measurements_.motion().velocity;
     failsafe_reason_ = reason;
   }
-  if (const auto held = navigation_.hold_seconds(now); held && armed_) {
+  if (const auto held = navigation_.hold_seconds(now); held && fcu_.state().armed) {
     const double elapsed = *held;
     auto braking = navigation_brake_start_;
     const double horizontal_speed = navigation_brake_start_.velocity.head<2>().norm();
@@ -270,9 +272,9 @@ void OnboardControlNode::fill_navigation_status(guided_interfaces::msg::ControlS
   message.task_to_local.rotation.z = transform.rotation.z();
   message.task_to_local.rotation.w = transform.rotation.w();
   const auto inverse = transform.inverse();
-  write_vector(message.task_position, inverse.point(vehicle_.position));
-  write_vector(message.task_velocity, inverse.rotation * vehicle_.velocity);
-  message.task_yaw = inverse.yaw(yaw_);
+  write_vector(message.task_position, inverse.point(measurements_.motion().position));
+  write_vector(message.task_velocity, inverse.rotation * measurements_.motion().velocity);
+  message.task_yaw = inverse.yaw(measurements_.attitude().yaw);
 }
 
 /** Validate ground-only authority before spawning the independent restart worker. */
@@ -288,7 +290,9 @@ void OnboardControlNode::on_set_navigation_mode(const std::shared_ptr<SetNavigat
     response->message = reason; return;
   }
   if (request->mode != "odom" && request->mode != "map") {response->message = "定位模式必须为 odom 或 map"; return;}
-  if (armed_ || !fresh_on_ground(SteadyClock::now()) || flight_.task() != ActiveTask::kNone || fcu_session_.active()) {
+  if (fcu_.state().armed || !fresh_on_ground(SteadyClock::now()) ||
+    flight_.task() != ActiveTask::kNone || fcu_session_.active())
+  {
     response->message = "仅在落地、解除武装且无任务时允许切换定位模式"; return;
   }
   if (navigation_.switch_pending()) {response->message = "已有定位切换正在执行"; return;}

@@ -155,7 +155,8 @@ bool OnboardControlNode::update_tag_search(const SteadyTime & now, double dt)
     return fail(reason);
   }
   const auto stamp = get_clock()->now().nanoseconds();
-  const auto decision = search_.decide(now, stamp, c, {vehicle_, reference_state_.current(),
+  const auto & measured = measurements_.motion();
+  const auto decision = search_.decide(now, stamp, c, {measured, reference_state_.current(),
     waypoint_tolerance_, waypoint_arrival_speed_tolerance_, avoidance_wait_started_.has_value()});
   switch (decision.action) {
     case Action::Fail: return fail(decision.error);
@@ -184,7 +185,7 @@ bool OnboardControlNode::update_tag_search(const SteadyTime & now, double dt)
     }
   }
   if (!search_.settled(now, sample.finished, decision.stopped, reference_state_.current(),
-    vehicle_.position, std::min(c.stop_error, waypoint_tolerance_), waypoint_hold_seconds_)) {return false;}
+    measured.position, std::min(c.stop_error, waypoint_tolerance_), waypoint_hold_seconds_)) {return false;}
   reference_state_.stop_translation();
   search_.recheck(now, stamp);
   if (uses_avoidance(waypoint_task_.strategy())) {reset_avoidance();}

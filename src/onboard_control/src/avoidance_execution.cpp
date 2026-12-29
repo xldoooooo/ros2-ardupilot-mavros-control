@@ -62,13 +62,14 @@ void OnboardControlNode::reset_avoidance()
 void OnboardControlNode::begin_avoidance_wait(
   const SteadyTime & now, const std::string & reason)
 {
+  const auto & measured = measurements_.motion();
   if (!avoidance_wait_started_) {
     avoidance_wait_started_ = now;
     // 独立等待不调用enter_hover：保持业务任务、方法锁和航点索引。
     avoidance_brake_start_ = reference_state_.current();
-    if (!search_.has_motion()) {avoidance_brake_start_.position = vehicle_.position;}
+    if (!search_.has_motion()) {avoidance_brake_start_.position = measured.position;}
     else if (avoidance_last_valid_) {
-      avoidance_brake_start_.position.head<2>() = vehicle_.position.head<2>();
+      avoidance_brake_start_.position.head<2>() = measured.position.head<2>();
     }
     avoidance_brake_start_.velocity.setZero();
     avoidance_brake_start_.acceleration.setZero();
@@ -76,16 +77,16 @@ void OnboardControlNode::begin_avoidance_wait(
     if (waypoint_task_.strategy() == 2 && (!search_.has_motion() || avoidance_last_valid_)) {
       // A new search leg awaits CHECK_LINE at the established zero-velocity hold.
       // Start from measured velocity, never from a reference the aircraft is still chasing.
-      const double speed_xy = vehicle_.velocity.head<2>().norm();
+      const double speed_xy = measured.velocity.head<2>().norm();
       if (speed_xy > 0.0 && avoidance_motion_limits_[2] > 0.0) {
-        avoidance_brake_start_.velocity.head<2>() = vehicle_.velocity.head<2>();
+        avoidance_brake_start_.velocity.head<2>() = measured.velocity.head<2>();
         avoidance_brake_acceleration_.head<2>() =
-          -vehicle_.velocity.head<2>() * (avoidance_motion_limits_[2] / speed_xy);
+          -measured.velocity.head<2>() * (avoidance_motion_limits_[2] / speed_xy);
       }
-      if (!search_.has_motion() && std::abs(vehicle_.velocity.z()) > 0.0 && avoidance_motion_limits_[3] > 0.0) {
-        avoidance_brake_start_.velocity.z() = vehicle_.velocity.z();
+      if (!search_.has_motion() && std::abs(measured.velocity.z()) > 0.0 && avoidance_motion_limits_[3] > 0.0) {
+        avoidance_brake_start_.velocity.z() = measured.velocity.z();
         avoidance_brake_acceleration_.z() =
-          -std::copysign(avoidance_motion_limits_[3], vehicle_.velocity.z());
+          -std::copysign(avoidance_motion_limits_[3], measured.velocity.z());
       }
     }
     // Tracking-error waits can publish this control cycle before the next braking update.
@@ -97,7 +98,7 @@ void OnboardControlNode::begin_avoidance_wait(
       waypoint_task_.number(),
       waypoint_task_.count());
   }
-  avoidance_state_ = vehicle_.velocity.norm() > waypoint_arrival_speed_tolerance_ ? 3 : 1;
+  avoidance_state_ = measured.velocity.norm() > waypoint_arrival_speed_tolerance_ ? 3 : 1;
   avoidance_detail_ = reason;
   avoidance_last_valid_.reset();
   avoidance_clear_since_.reset();
@@ -115,7 +116,8 @@ void OnboardControlNode::avoidance_tick()
   // 地面preview按接收超时撤销显示；重复发布也让飞行期间新打开的RViz看到当前轨迹。
   publish_avoidance_path();
   const auto steady_now = SteadyClock::now();
-  if (avoidance_land_latched_ && armed_ && fcu_connected_ && autopilot_mode_ != "LAND") {
+  const auto & state = fcu_.state();
+  if (avoidance_land_latched_ && state.armed && state.connected && state.mode != "LAND") {
     // A negative ACK or temporarily missing service must not strand a latched timeout in GUIDED.
     // Only this avoidance timeout path retries; original non-avoidance LAND semantics remain intact.
     if (avoidance_land_service_request_ &&
@@ -164,10 +166,11 @@ void OnboardControlNode::avoidance_tick()
   }
   request.header.stamp = get_clock()->now();
   request.header.frame_id = "map";
-  request.start = point(vehicle_.position);
-  request.velocity.x = vehicle_.velocity.x();
-  request.velocity.y = vehicle_.velocity.y();
-  request.velocity.z = vehicle_.velocity.z();
+  const auto & measured = measurements_.motion();
+  request.start = point(measured.position);
+  request.velocity.x = measured.velocity.x();
+  request.velocity.y = measured.velocity.y();
+  request.velocity.z = measured.velocity.z();
   request.goal = search_.has_motion() ? point(search_.visit().target) : waypoint_task_.current()->position;
   if (request.mode == Request::PLAN) {avoidance_goal_ = request;}
   avoidance_pending_ = AvoidancePending{request.request_id, request.mode, steady_now};
@@ -305,27 +308,28 @@ void OnboardControlNode::on_avoidance_result(const Result::SharedPtr message)
     begin_avoidance_wait(now, "规划器重启，等待重新接入");
     return;
   }
+  const auto & measured = measurements_.motion();
   avoidance_planner_session_ = message->planner_session;
   if (message->mode == Request::PLAN) {
     const double delay = std::max(0.0, search_age);
     // Allow phase variation during delayed acceleration, without jumping to a future return leg.
     const double projection_window = 2.0 * delay + 1.0 / control_frequency_hz_;
     const double phase = candidate.start_at_closest(
-      vehicle_.position, projection_window, &vehicle_.velocity);
+      measured.position, projection_window, &measured.velocity);
     // Both actual motion and the new curve evolve from the measured planning state during delay.
     const double acceleration = std::hypot(avoidance_motion_limits_[2], avoidance_motion_limits_[3]);
     const double position_tolerance = avoidance_join_position_tolerance_ +
       0.5 * acceleration * (delay * delay + phase * phase);
     const double velocity_tolerance = avoidance_join_velocity_tolerance_ +
       acceleration * (delay + phase);
-    if (candidate.empty() || !candidate.can_join(vehicle_, position_tolerance, velocity_tolerance))
+    if (candidate.empty() || !candidate.can_join(measured, position_tolerance, velocity_tolerance))
     {
       std::string reason = trajectory_error;
       if (!candidate.empty()) {
         const auto join = candidate.sample(0.0);
         reason = "规划最近点p/v无法平稳接入，dp=" +
-          std::to_string((join.position - vehicle_.position).norm()) + " m, dv=" +
-          std::to_string((join.velocity - vehicle_.velocity).norm()) + " m/s";
+          std::to_string((join.position - measured.position).norm()) + " m, dv=" +
+          std::to_string((join.velocity - measured.velocity).norm()) + " m/s";
       }
       begin_avoidance_wait(now, reason);
       return;
@@ -340,7 +344,7 @@ void OnboardControlNode::on_avoidance_result(const Result::SharedPtr message)
   if (avoidance_wait_started_) {
     // A joinable PLAN already contains braking/turning dynamics; near-goal plans may publish once.
     if (!native_plan) {
-      const bool stopped = vehicle_.velocity.norm() <= waypoint_arrival_speed_tolerance_;
+      const bool stopped = measured.velocity.norm() <= waypoint_arrival_speed_tolerance_;
       if (!stopped) {avoidance_clear_since_.reset(); return;}
       if (!avoidance_clear_since_) {avoidance_clear_since_ = now; return;}
       if (std::chrono::duration<double>(now - *avoidance_clear_since_).count() <
@@ -355,7 +359,7 @@ void OnboardControlNode::on_avoidance_result(const Result::SharedPtr message)
         search_.resume(reference);
         segment_.resume_anchor({target, waypoint_task_.current()->yaw});
       } else {
-        segment_.resume_line(vehicle_.position, reference.yaw, {target, waypoint_task_.current()->yaw});
+        segment_.resume_line(measured.position, reference.yaw, {target, waypoint_task_.current()->yaw});
       }
     }
     avoidance_wait_started_.reset();
@@ -378,6 +382,7 @@ bool OnboardControlNode::update_avoidance_reference(const SteadyTime & now, doub
 {
   // Native replanning intentionally stops near the goal; an accepted finite curve remains valid
   // until a native failure or capability loss. Straight-line permission still needs periodic checks.
+  const auto & measured = measurements_.motion();
   const bool line_check_expired = waypoint_task_.strategy() == 2 && avoidance_last_valid_ &&
     std::chrono::duration<double>(now - *avoidance_last_valid_).count() >
     avoidance_result_timeout_seconds_;
@@ -423,7 +428,7 @@ bool OnboardControlNode::update_avoidance_reference(const SteadyTime & now, doub
       fail_active_task("避障等待超时，当前航点失败，锁存原地LAND", true);
       return false;
     }
-    avoidance_state_ = vehicle_.velocity.norm() > waypoint_arrival_speed_tolerance_ ? 3 : 1;
+    avoidance_state_ = measured.velocity.norm() > waypoint_arrival_speed_tolerance_ ? 3 : 1;
     return false;
   }
   if (waypoint_task_.strategy() == 2) {
@@ -436,9 +441,9 @@ bool OnboardControlNode::update_avoidance_reference(const SteadyTime & now, doub
       const auto native = avoidance_trajectory_.sample(elapsed);
       // Use the same avoidance acceleration envelope, with one result interval of reserve.
       const double stop_time = std::max(
-        std::max(vehicle_.velocity.head<2>().norm(), native.velocity.head<2>().norm()) /
+        std::max(measured.velocity.head<2>().norm(), native.velocity.head<2>().norm()) /
         avoidance_motion_limits_[2],
-        std::max(std::abs(vehicle_.velocity.z()), std::abs(native.velocity.z())) /
+        std::max(std::abs(measured.velocity.z()), std::abs(native.velocity.z())) /
         avoidance_motion_limits_[3]) + avoidance_result_timeout_seconds_;
       if (avoidance_trajectory_.duration() - elapsed <= stop_time) {
         begin_avoidance_wait(now, "中间轨迹末段未续接，提前制动等待原生重规划");
@@ -455,7 +460,7 @@ bool OnboardControlNode::update_avoidance_reference(const SteadyTime & now, doub
   }
   // Only autonomous trajectories need this deviation guard; obstacle-hover follows straight flight.
   if (waypoint_task_.strategy() == 1 &&
-    (vehicle_.position - reference_state_.current().position).norm() > max_reference_error_xy_)
+    (measured.position - reference_state_.current().position).norm() > max_reference_error_xy_)
   {
     begin_avoidance_wait(now, "轨迹跟踪误差超过现有参考误差上限");
     return false;

@@ -33,7 +33,6 @@ constexpr double kPi = 3.14159265358979323846;
 constexpr auto kFcuParameterSyncGracePeriod = std::chrono::seconds(60);
 // A transient MAVLink service failure must not permanently suppress required telemetry.
 constexpr auto kAutomaticMessageRateRetryPeriod = std::chrono::seconds(5);
-constexpr double kBatteryMaximumAgeSeconds = 5.0;
 constexpr double kOriginConfirmationTimeoutSeconds = 8.0;
 constexpr double kOriginHorizontalToleranceDegrees = 2.0e-7;
 constexpr double kOriginAltitudeToleranceMeters = 0.5;
@@ -64,6 +63,12 @@ static_assert(static_cast<std::uint8_t>(FlightMode::kHover) == WireStatus::MODE_
 static_assert(static_cast<std::uint8_t>(FlightMode::kWaypoint) == WireStatus::MODE_WAYPOINT);
 static_assert(static_cast<std::uint8_t>(FlightMode::kLand) == WireStatus::MODE_LAND);
 static_assert(static_cast<std::uint8_t>(FlightMode::kFailsafeHold) == WireStatus::MODE_FAILSAFE_HOLD);
+
+using Extended = mavros_msgs::msg::ExtendedState;
+static_assert(static_cast<std::uint8_t>(LandedState::kGround) == Extended::LANDED_STATE_ON_GROUND);
+static_assert(static_cast<std::uint8_t>(LandedState::kAir) == Extended::LANDED_STATE_IN_AIR);
+static_assert(static_cast<std::uint8_t>(LandedState::kTakeoff) == Extended::LANDED_STATE_TAKEOFF);
+static_assert(static_cast<std::uint8_t>(LandedState::kLanding) == Extended::LANDED_STATE_LANDING);
 
 bool finite_waypoint(const guided_interfaces::msg::Waypoint & waypoint)
 {
@@ -322,10 +327,7 @@ OnboardControlNode::OnboardControlNode(const rclcpp::NodeOptions & options)
     mavros_prefix_ + "/global_position/rel_alt", rclcpp::SensorDataQoS().keep_last(1),
     [this](std_msgs::msg::Float64::ConstSharedPtr message) {
       std::lock_guard<std::recursive_mutex> lock(mutex_);
-      if (std::isfinite(message->data)) {
-        relative_home_altitude_ = message->data;
-        last_relative_altitude_time_ = SteadyClock::now();
-      }
+      measurements_.observe_home_altitude(message->data);
     }, telemetry_subscription_options_);
   velocity_subscription_ = create_subscription<geometry_msgs::msg::TwistStamped>(
     mavros_prefix_ + "/local_position/velocity_local", rclcpp::SensorDataQoS().keep_last(1),
@@ -335,11 +337,13 @@ OnboardControlNode::OnboardControlNode(const rclcpp::NodeOptions & options)
     mavros_prefix_ + "/setpoint_raw/target_attitude", rclcpp::SensorDataQoS().keep_last(1),
     [this](mavros_msgs::msg::AttitudeTarget::ConstSharedPtr message) {
       std::lock_guard<std::recursive_mutex> lock(mutex_);
-      if (!flight_.collecting_feedback(armed_)) {
+      if (!flight_.collecting_feedback(fcu_.state().armed)) {
         return;
       }
+      const auto & angles = measurements_.attitude();
       if ((message->type_mask & mavros_msgs::msg::AttitudeTarget::IGNORE_THRUST) ||
-        !pose_valid_ || std::cos(roll_) * std::cos(pitch_) < kMinTakeoffVerticalProjection ||
+        !measurements_.pose().valid ||
+        std::cos(angles.roll) * std::cos(angles.pitch) < kMinTakeoffVerticalProjection ||
         std::abs((this->now() - rclcpp::Time(message->header.stamp)).seconds()) > TakeoffWindow::kMaxGap)
       {
         flight_.discard_feedback();
@@ -445,28 +449,21 @@ void OnboardControlNode::on_fcu_state(const mavros_msgs::msg::State::SharedPtr m
   // 只记录实际状态变化，避免按遥测频率写日志。
   std::lock_guard<std::recursive_mutex> execution_lock(execution_mutex_);
   std::lock_guard<std::recursive_mutex> lock(mutex_);
-  const bool was_connected = fcu_connected_;
-  const bool was_armed = armed_;
-  const std::string previous_mode = autopilot_mode_;
-  fcu_connected_ = message->connected;
-  armed_ = message->armed;
-  autopilot_mode_ = message->mode;
-  last_state_time_ = SteadyClock::now();
-  if (was_connected != fcu_connected_ || was_armed != armed_ ||
-    previous_mode != autopilot_mode_)
-  {
+  const auto edge = fcu_.observe_state(message->connected, message->armed, message->mode);
+  const auto & state = fcu_.state();
+  if (edge.changed) {
+    const auto & position = measurements_.motion().position;
     RCLCPP_INFO(
       get_logger(), "FCU状态：connected=%s armed=%s mode=%s position=(%.3f,%.3f,%.3f)",
-      fcu_connected_ ? "true" : "false", armed_ ? "true" : "false",
-      autopilot_mode_.c_str(), vehicle_.position.x(), vehicle_.position.y(), vehicle_.position.z());
+      state.connected ? "true" : "false", state.armed ? "true" : "false",
+      state.mode.c_str(), position.x(), position.y(), position.z());
   }
-  if (!was_armed && armed_) {
+  if (edge.armed) {
     navigation_.on_arm();
   }
-  if (!fcu_connected_) {
-    if (was_connected) {fcu_session_.invalidate_session();}
-    on_ground_ = false;
-    last_extended_state_time_ = SteadyTime{};
+  if (!state.connected) {
+    if (edge.disconnected) {fcu_session_.invalidate_session();}
+    fcu_.forget_landing_on_disconnect();
     thrust_mode_verified_ = false;
     fcu_parameter_sync_started_ = SteadyTime{};
     fcu_parameter_pull_requested_ = false;
@@ -481,18 +478,18 @@ void OnboardControlNode::on_fcu_state(const mavros_msgs::msg::State::SharedPtr m
     message_rate_configuration_active_ = false;
     message_rate_index_ = 0;
     last_automatic_message_rate_attempt_ = SteadyTime{};
-    battery_present_ = false;
+    fcu_.invalidate_battery();
     // 已知断线时不得用 MAVROS 上一条 FCU 会话的 transient 缓存确认请求。
     global_origin_observed_ = false;
     height_agreement_since_ = SteadyTime{};
-    if (was_connected && origin_confirmation_active_) {
+    if (edge.disconnected && origin_confirmation_active_) {
       publish_result(
         origin_command_, guided_interfaces::msg::CommandResult::STATUS_FAILED, true,
         "飞控连接中断，GPS 原点未能完成回读确认");
       origin_confirmation_active_ = false;
     }
-  } else if (!was_connected) {
-    fcu_parameter_sync_started_ = last_state_time_;
+  } else if (edge.connected) {
+    fcu_parameter_sync_started_ = state.received;
     last_thrust_mode_check_ = SteadyTime{};
     message_rates_configured_ = false;
     message_rate_configuration_active_ = false;
@@ -503,7 +500,7 @@ void OnboardControlNode::on_fcu_state(const mavros_msgs::msg::State::SharedPtr m
       StatusLogLevel::kDebug);
   }
 
-  if (was_armed && !armed_) {
+  if (edge.disarmed) {
     navigation_.on_disarm();
     waypoint_task_.discard_source();
     avoidance_land_latched_ = false;
@@ -512,7 +509,7 @@ void OnboardControlNode::on_fcu_state(const mavros_msgs::msg::State::SharedPtr m
       avoidance_land_service_request_.reset();
     }
     ++avoidance_land_request_generation_;
-    airborne_ = false;
+    fcu_.clear_airborne_after_disarm();
     publish_video_control(false, "onboard-flight", "飞行器已解除武装");
     const auto completed = flight_.begin_disarm();
     release_task_state(TaskExit::kDisarmed);
@@ -532,31 +529,21 @@ void OnboardControlNode::on_extended_state(
 {
   std::lock_guard<std::recursive_mutex> execution_lock(execution_mutex_);
   std::lock_guard<std::recursive_mutex> lock(mutex_);
-  last_extended_state_time_ = SteadyClock::now();
-  on_ground_ = message->landed_state == mavros_msgs::msg::ExtendedState::LANDED_STATE_ON_GROUND;
-  const bool on_ground =
-    message->landed_state == mavros_msgs::msg::ExtendedState::LANDED_STATE_ON_GROUND;
-  const bool in_flight_phase =
-    message->landed_state == mavros_msgs::msg::ExtendedState::LANDED_STATE_TAKEOFF ||
-    message->landed_state == mavros_msgs::msg::ExtendedState::LANDED_STATE_IN_AIR ||
-    message->landed_state == mavros_msgs::msg::ExtendedState::LANDED_STATE_LANDING;
-
-  if (!extended_state_observed_) {
-    extended_state_observed_ = true;
-    airborne_ = in_flight_phase;
-    if (on_ground || in_flight_phase) {
-      publish_video_control(
-        in_flight_phase, "onboard-flight",
-        in_flight_phase ? "检测到飞行器已起飞" : "检测到飞行器位于地面");
-    }
-    return;
-  }
-  if (!airborne_ && in_flight_phase) {
-    airborne_ = true;
-    publish_video_control(true, "onboard-flight", "检测到起飞/空中状态");
-  } else if (airborne_ && on_ground) {
-    airborne_ = false;
-    publish_video_control(false, "onboard-flight", "检测到可靠落地状态");
+  switch (fcu_.observe_landing(static_cast<LandedState>(message->landed_state))) {
+    case LandingEvent::kInitialGround:
+      publish_video_control(false, "onboard-flight", "检测到飞行器位于地面");
+      return;
+    case LandingEvent::kInitialAir:
+      publish_video_control(true, "onboard-flight", "检测到飞行器已起飞");
+      return;
+    case LandingEvent::kTakeoff:
+      publish_video_control(true, "onboard-flight", "检测到起飞/空中状态");
+      return;
+    case LandingEvent::kLanded:
+      publish_video_control(false, "onboard-flight", "检测到可靠落地状态");
+      return;
+    case LandingEvent::kNone:
+      return;
   }
 }
 
@@ -567,14 +554,14 @@ void OnboardControlNode::on_pose(const geometry_msgs::msg::PoseStamped::SharedPt
   const auto entered = SteadyClock::now();
   std::lock_guard<std::recursive_mutex> lock(mutex_);
   const auto acquired = SteadyClock::now();
-  vehicle_.position = Eigen::Vector3d(
-    message->pose.position.x, message->pose.position.y, message->pose.position.z);
-  tf2::Quaternion attitude;
-  tf2::fromMsg(message->pose.orientation, attitude);
-  tf2::Matrix3x3(attitude).getRPY(roll_, pitch_, yaw_);
-  pose_valid_ = vehicle_.position.allFinite() && std::isfinite(roll_) &&
-    std::isfinite(pitch_) && std::isfinite(yaw_);
-  last_pose_time_ = SteadyClock::now();
+  const auto & pose = message->pose;
+  measurements_.observe_pose({pose.position.x, pose.position.y, pose.position.z}, [&pose] {
+      tf2::Quaternion attitude;
+      tf2::fromMsg(pose.orientation, attitude);
+      LocalMeasurements<SteadyClock>::Attitude angles;
+      tf2::Matrix3x3(attitude).getRPY(angles.roll, angles.pitch, angles.yaw);
+      return angles;
+    });
   record_receive(pose_diagnostic_, info, message->header.stamp, entered, acquired);
   if (pose_fault_event_ns_ != 0 && !post_fault_pose_) {
     post_fault_pose_ = pose_diagnostic_;
@@ -588,15 +575,13 @@ void OnboardControlNode::on_velocity(const geometry_msgs::msg::TwistStamped::Sha
   const auto entered = SteadyClock::now();
   std::lock_guard<std::recursive_mutex> lock(mutex_);
   const auto acquired = SteadyClock::now();
-  vehicle_.velocity = Eigen::Vector3d(
-    message->twist.linear.x, message->twist.linear.y, message->twist.linear.z);
-  velocity_valid_ = vehicle_.velocity.allFinite();
-  last_velocity_time_ = SteadyClock::now();
-  if (flight_.collecting_feedback(armed_)) {
+  const auto & linear = message->twist.linear;
+  measurements_.observe_velocity({linear.x, linear.y, linear.z});
+  if (flight_.collecting_feedback(fcu_.state().armed)) {
     if (std::abs((this->now() - rclcpp::Time(message->header.stamp)).seconds()) > TakeoffWindow::kMaxGap) {
       flight_.discard_feedback();
     } else {
-      flight_.record_velocity(last_velocity_time_, vehicle_.velocity.z());
+      flight_.record_velocity(measurements_.velocity().received, measurements_.motion().velocity.z());
     }
   }
   record_receive(velocity_diagnostic_, info, message->header.stamp, entered, acquired);
@@ -609,11 +594,7 @@ void OnboardControlNode::on_battery(
   const sensor_msgs::msg::BatteryState::SharedPtr message)
 {
   std::lock_guard<std::recursive_mutex> lock(mutex_);
-  battery_present_ = message->present;
-  battery_voltage_ = message->voltage;
-  battery_current_ = message->current;
-  battery_percentage_ = message->percentage;
-  last_battery_time_ = SteadyClock::now();
+  fcu_.observe_battery(message->present, message->voltage, message->current, message->percentage);
 }
 
 void OnboardControlNode::on_global_origin(
@@ -629,7 +610,7 @@ void OnboardControlNode::on_global_origin(
   fcu_session_.observe_origin(message->position, origins_match);
   // 节点启动时 transient 原点可能先于第一条 State 到达，此时暂存有效；
   // 若随后确认 FCU 断线，on_fcu_state 会清除。已知断线期间的旧缓存无效。
-  global_origin_observed_ = fcu_connected_ || last_state_time_ == SteadyTime{};
+  global_origin_observed_ = fcu_.state().connected || fcu_.state().received == SteadyTime{};
 }
 
 /** 只在原有回调锁内接收命令，按原顺序延迟转换发送端时间戳。 */
@@ -701,7 +682,7 @@ void OnboardControlNode::on_motion_intent(
       command, guided_interfaces::msg::CommandResult::STATUS_REJECTED, true, reason);
     return;
   }
-  if (!armed_ || autopilot_mode_ != "GUIDED" || !pose_valid_) {
+  if (!fcu_.state().armed_guided() || !measurements_.pose().valid) {
     publish_result(
       command, guided_interfaces::msg::CommandResult::STATUS_REJECTED, true,
       "运动意图要求飞行器已武装、处于 GUIDED 且本地位置有效");
@@ -731,7 +712,7 @@ void OnboardControlNode::on_motion_intent(
   const bool entering_motion = flight_.mode() != FlightMode::kMotion;
   cancel_active_task("航点任务已被新的键盘运动意图覆盖");
   if (entering_motion) {
-    reference_state_.hover_at(vehicle_.position, yaw_);
+    reference_state_.hover_at(measurements_.motion().position, measurements_.attitude().yaw);
     reset_waypoint_reference_state();
     activate_tracking_controller(TrackingControllerType::kPositionPdDob);
   }
@@ -772,6 +753,7 @@ void OnboardControlNode::on_flight_command(
     response->message = "避障等待超时，LAND已锁存，必须实际落地并解除武装后才能接受新任务";
     return;
   }
+  const auto & state = fcu_.state();
   switch (request->command) {
     case FlightCommand::Request::COMMAND_REBOOT_FCU:
       command.name = "reboot_fcu";
@@ -787,7 +769,7 @@ void OnboardControlNode::on_flight_command(
         response->message = "拒绝起飞：" + reason;
         return;
       }
-      if (!fcu_connected_ || !pose_valid_) {
+      if (!state.connected || !measurements_.pose().valid) {
         response->message = "飞控或本地位置尚未就绪";
         return;
       }
@@ -799,7 +781,7 @@ void OnboardControlNode::on_flight_command(
         response->message = reason;
         return;
       }
-      if (last_relative_altitude_time_ == SteadyTime{}) {
+      if (measurements_.home_altitude().received == SteadyTime{}) {
         response->message = "等待飞控 Home 相对高度遥测，暂不能换算起飞目标";
         return;
       }
@@ -808,7 +790,7 @@ void OnboardControlNode::on_flight_command(
         static_cast<TrackingControllerType>(request->tracking_controller)};
       if (!validate_waypoint_configuration(request->flight_strategy, request->line_follow_protocol,
           request->reference_generator, request->tracking_controller, reason) ||
-        waypoint_task_.change_locked(armed_, requested))
+        waypoint_task_.change_locked(state.armed, requested))
       {
         response->message = reason.empty() ? "飞行配置已锁定，禁止中途更换" : reason;
         return;
@@ -829,11 +811,11 @@ void OnboardControlNode::on_flight_command(
     }
     case FlightCommand::Request::COMMAND_LAND:
       command.name = "land";
-      if (!fcu_connected_) {
+      if (!state.connected) {
         response->message = "飞控未连接";
         return;
       }
-      if (!armed_) {
+      if (!state.armed) {
         response->message = "飞行器未武装，无需执行降落";
         return;
       }
@@ -843,7 +825,7 @@ void OnboardControlNode::on_flight_command(
       break;
     case FlightCommand::Request::COMMAND_HOVER:
       command.name = "hover";
-      if (!armed_ || autopilot_mode_ != "GUIDED" || !pose_valid_) {
+      if (!state.armed_guided() || !measurements_.pose().valid) {
         response->message = "悬停要求飞行器已武装、处于 GUIDED 且本地位置有效";
         return;
       }
@@ -865,7 +847,7 @@ void OnboardControlNode::on_flight_command(
       command.name = "cancel";
       cancel_active_task("任务已由地面站取消");
       flight_.manual_takeover(command);
-      if (armed_ && autopilot_mode_ == "GUIDED" && pose_valid_) {
+      if (state.armed_guided() && measurements_.pose().valid) {
         enter_hover("任务已取消，机载端保持当前位置");
       } else {
         flight_.idle();
@@ -880,7 +862,7 @@ void OnboardControlNode::on_flight_command(
       break;
     case FlightCommand::Request::COMMAND_CONFIGURE_RATES:
       command.name = "set_rates";
-      if (!fcu_connected_ || !message_interval_client_->service_is_ready()) {
+      if (!state.connected || !message_interval_client_->service_is_ready()) {
         response->message = "MAVROS 消息频率服务尚未就绪";
         return;
       }
@@ -909,7 +891,7 @@ void OnboardControlNode::on_flight_command(
       break;
     case FlightCommand::Request::COMMAND_CLEAR_ABNORMAL:
       command.name = "clear_abnormal";
-      if (armed_) {
+      if (state.armed) {
         response->message = "飞行中禁止清除无人机异常状态";
         return;
       }
@@ -947,7 +929,7 @@ void OnboardControlNode::on_execute_waypoints(
     response->message = reason;
     return;
   }
-  if (!fcu_connected_ || !pose_valid_) {
+  if (!fcu_.state().connected || !measurements_.pose().valid) {
     response->message = "飞控或本地位置尚未就绪";
     return;
   }
@@ -955,7 +937,7 @@ void OnboardControlNode::on_execute_waypoints(
     response->message = "尚未确认 GUID_OPTIONS=8，拒绝航点姿态/推力控制";
     return;
   }
-  if ((!armed_ || on_ground_) && !ground_origin_ready(reason)) {
+  if ((!fcu_.state().armed || fcu_.landing().on_ground) && !ground_origin_ready(reason)) {
     response->message = "拒绝航点任务：" + reason;
     return;
   }
@@ -996,7 +978,7 @@ void OnboardControlNode::on_execute_waypoints(
   const Mission::Configuration requested{
     request->flight_strategy, static_cast<ReferenceGeneratorType>(request->reference_generator),
     static_cast<TrackingControllerType>(request->tracking_controller)};
-  if (waypoint_task_.change_locked(armed_, requested)) {
+  if (waypoint_task_.change_locked(fcu_.state().armed, requested)) {
     response->message = "飞行过程中禁止修改航点策略、命令生成或跟踪控制；请先降落并解除武装";
     return;
   }
@@ -1052,8 +1034,8 @@ void OnboardControlNode::on_set_gps_origin(
   }
   const CommandIdentity command{
     request->source_id, request->sequence, "set_gp_origin"};
-  if (fcu_connected_ && global_origin_observed_ &&
-    origins_match(origin, last_global_origin_) && (armed_ || ground_origin_ready(reason)))
+  if (fcu_.state().connected && global_origin_observed_ &&
+    origins_match(origin, last_global_origin_) && (fcu_.state().armed || ground_origin_ready(reason)))
   {
     // MAVROS 的 gp_origin 是 transient-local 的已应用状态。ArduPilot 在原点
     // 未变化时不会保证再次广播；已有匹配回读应作为幂等成功，而非伪造超时。
@@ -1124,7 +1106,7 @@ bool OnboardControlNode::resolve_takeoff_height(
     return false;
   }
   const auto local_to_task = navigation_.task_to_local().inverse();
-  const double task_z = local_to_task.point(vehicle_.position).z();
+  const double task_z = local_to_task.point(measurements_.motion().position).z();
   const double vertical_projection = (local_to_task.rotation * Eigen::Vector3d::UnitZ()).z();
   if (!std::isfinite(vertical_projection) || vertical_projection <= 0.0) {
     reason = "当前任务坐标系无法换算竖直起飞高度";
@@ -1141,7 +1123,7 @@ bool OnboardControlNode::resolve_takeoff_height(
     reason = stream.str();
     return false;
   }
-  local_z = vehicle_.position.z() + rise;
+  local_z = measurements_.motion().position.z() + rise;
   return true;
 }
 
@@ -1194,7 +1176,7 @@ void OnboardControlNode::start_waypoint_task(
 
       // 平滑生成器先抓取当前位置并制动悬停；速度门控由控制周期持续重判，
       // 不再因起飞终态仍有余速而把整条巡检组合直接判为失败。
-      reference_state_.hover_at(vehicle_.position, yaw_);
+      reference_state_.hover_at(measurements_.motion().position, measurements_.attitude().yaw);
       activate_tracking_controller(active_tracking_controller_);
       flight_.hold_waypoint();
       waypoint_task_.await_start();
@@ -1210,8 +1192,9 @@ void OnboardControlNode::update_waypoint_start(const SteadyTime & now)
     return;
   }
 
-  const double speed = vehicle_.velocity.norm();
-  const auto start = waypoint_task_.check_start(now, velocity_valid_, speed, waypoint_start_speed_tolerance_);
+  const double speed = measurements_.motion().velocity.norm();
+  const auto start = waypoint_task_.check_start(
+    now, measurements_.velocity().valid, speed, waypoint_start_speed_tolerance_);
   if (start.state == WaypointStartState::kReady) {
     activate_waypoint_execution(flight_.command());
     return;
@@ -1251,13 +1234,13 @@ void OnboardControlNode::activate_waypoint_execution(const CommandIdentity & com
     return;
   }
   waypoint_task_.activate();
-  reference_state_.hover_at(vehicle_.position, yaw_);
+  reference_state_.hover_at(measurements_.motion().position, measurements_.attitude().yaw);
   activate_tracking_controller(active_tracking_controller_);
   if (waypoint_task_.strategy() == kLineFollow) {
     line_active_ = true;
     line_last_frame_ = SteadyClock::now();
     ++line_task_;
-    line_start_ = vehicle_.position.head<2>();
+    line_start_ = measurements_.motion().position.head<2>();
     record_line_event("start");
   }
   initialize_waypoint_segment();
@@ -1292,10 +1275,10 @@ void OnboardControlNode::enter_hover(
   const std::string & reason, const Hold hold,
   const StatusLogLevel log_level)
 {
-  reference_state_.hover_at(vehicle_.position, yaw_);
+  reference_state_.hover_at(measurements_.motion().position, measurements_.attitude().yaw);
   reset_waypoint_reference_state();
   activate_tracking_controller(TrackingControllerType::kPositionPdDob);
-  flight_.hover(hold, armed_);
+  flight_.hover(hold, fcu_.state().armed);
   set_status_message(reason, log_level);
 }
 
@@ -1306,8 +1289,9 @@ void OnboardControlNode::activate_tracking_controller(const TrackingControllerTy
     type == TrackingControllerType::kTrajectoryPdDob ?
     trajectory_controller_parameters_ : controller_parameters_;
   // Read the outgoing mode. Invalid telemetry cannot be used to rebase the observer.
-  const bool preserve_observer = flight_.uses_attitude_control() && velocity_valid_;
-  if (!controller_.set_gain_profile(profile, preserve_observer ? &vehicle_.velocity : nullptr)) {
+  const bool preserve_observer = flight_.uses_attitude_control() && measurements_.velocity().valid;
+  const auto * velocity = preserve_observer ? &measurements_.motion().velocity : nullptr;
+  if (!controller_.set_gain_profile(profile, velocity)) {
     throw std::runtime_error("无法激活非法 PD+DOB 增益配置");
   }
   active_tracking_controller_ = type;
@@ -1349,7 +1333,7 @@ void OnboardControlNode::initialize_waypoint_segment()
   segment_.started(waypoint_task_.index(), generated);
   if (uses_avoidance(waypoint_task_.strategy())) {
     reset_avoidance();
-    reference_state_.hold_translation_at(vehicle_.position);
+    reference_state_.hold_translation_at(measurements_.motion().position);
     begin_avoidance_wait(SteadyClock::now(), "等待当前航点的新鲜规划/通道结果");
   }
 }
@@ -1369,7 +1353,7 @@ void OnboardControlNode::release_task_state(const TaskExit exit)
     controller_.reset();  // FCU handover ends the output ramp, unlike a gain-only switch.
   }
   // 武装前失败/取消不得迫使操作者起飞再降落才能更改实验配置。
-  waypoint_task_.release_if_disarmed(armed_);
+  waypoint_task_.release_if_disarmed(fcu_.state().armed);
 }
 
 void OnboardControlNode::cancel_active_task(const std::string & reason)
@@ -1394,9 +1378,9 @@ void OnboardControlNode::fail_active_task(const std::string & reason, const bool
   publish_result(
     failed, guided_interfaces::msg::CommandResult::STATUS_FAILED, true, reason);
   set_status_message(reason, StatusLogLevel::kError);
-  if (request_land && armed_) {
+  if (request_land && fcu_.state().armed) {
     trigger_failsafe_land(reason);
-  } else if (armed_ && pose_valid_ && autopilot_mode_ == "GUIDED") {
+  } else if (fcu_.state().armed && measurements_.pose().valid && fcu_.state().mode == "GUIDED") {
     enter_hover(
       "命令失败，机载端保持当前位置",
       Hold::kNormal,
@@ -1426,7 +1410,7 @@ void OnboardControlNode::ensure_guided_and_armed(
     fail_active_task("定位未就绪：" + navigation_reason, false);
     return;
   }
-  if (autopilot_mode_ == "GUIDED") {
+  if (fcu_.state().mode == "GUIDED") {
     ensure_armed(command, on_ready);
     return;
   }
@@ -1471,7 +1455,7 @@ void OnboardControlNode::ensure_armed(
     fail_active_task("定位未就绪：" + navigation_reason, false);
     return;
   }
-  if (armed_) {
+  if (fcu_.state().armed) {
     on_ready();
     return;
   }
@@ -1516,7 +1500,7 @@ void OnboardControlNode::send_takeoff_request(const CommandIdentity & command)
   }
   std::string navigation_reason;
   if (!navigation_ready(SteadyClock::now(), navigation_reason)) {
-    fail_active_task("定位未就绪：" + navigation_reason, armed_);
+    fail_active_task("定位未就绪：" + navigation_reason, fcu_.state().armed);
     return;
   }
   if (!takeoff_client_->service_is_ready()) {
@@ -1528,9 +1512,9 @@ void OnboardControlNode::send_takeoff_request(const CommandIdentity & command)
     fail_active_task(navigation_reason, true);
     return;
   }
-  const double rise = flight_.resolve_climb(target_z, vehicle_.position.z());
+  const double rise = flight_.resolve_climb(target_z, measurements_.motion().position.z());
   auto request = std::make_shared<mavros_msgs::srv::CommandTOL::Request>();
-  request->altitude = static_cast<float>(relative_home_altitude_ + rise);
+  request->altitude = static_cast<float>(measurements_.home_altitude().metres + rise);
   request->min_pitch = 0.0F;
   request->yaw = 0.0F;
   request->latitude = 0.0F;
@@ -1750,7 +1734,7 @@ void OnboardControlNode::on_fcu_parameter(const mavros_msgs::msg::ParamEvent & m
 {
   std::lock_guard<std::recursive_mutex> execution_lock(execution_mutex_);
   std::lock_guard<std::recursive_mutex> lock(mutex_);
-  if (!fcu_connected_ ||
+  if (!fcu_.state().connected ||
     (message.param_id != "GUID_OPTIONS" && message.param_id != "MOT_THST_HOVER"))
   {
     return;
@@ -1777,8 +1761,9 @@ void OnboardControlNode::on_fcu_parameter(const mavros_msgs::msg::ParamEvent & m
 // Four rounds within 10 s of connection bound link load; full pull/cache remain fallback.
 void OnboardControlNode::request_priority_parameters(const SteadyTime now)
 {
-  if (!parameter_request_publisher_ || !fcu_connected_ || armed_ || flight_.engaged() ||
-    std::chrono::duration<double>(now - last_state_time_).count() > state_timeout_seconds_ ||
+  const auto & state = fcu_.state();
+  if (!parameter_request_publisher_ || !state.connected || state.armed || flight_.engaged() ||
+    state.age(now) > state_timeout_seconds_ ||
     fcu_parameter_sync_started_ == SteadyTime{} ||
     now - fcu_parameter_sync_started_ > std::chrono::seconds(10) ||
     priority_parameter_rounds_ >= 4 ||
@@ -1838,7 +1823,7 @@ void OnboardControlNode::check_thrust_mode_parameter()
       thrust_mode_check_inflight_ = false;
       try {
         const auto parameters = future.get();
-        if (!fcu_connected_ || revision != fcu_parameter_revision_) {
+        if (!fcu_.state().connected || revision != fcu_parameter_revision_) {
           return;
         }
         apply_thrust_mode_parameters(parameters);
@@ -1888,17 +1873,24 @@ void OnboardControlNode::control_tick()
   enforce_safety(now);
 
   if (flight_.task() == ActiveTask::kTakeoff) {
-    if (flight_.consume_post_arm_height(armed_, last_pose_time_, last_relative_altitude_time_)) {
+    const auto & pose = measurements_.pose();
+    if (flight_.consume_post_arm_height(
+        fcu_.state().armed, pose.received, measurements_.home_altitude().received))
+    {
       send_takeoff_request(flight_.command());
     }
-    if (flight_.ready_for_hover(armed_, pose_valid_, vehicle_.position.z(), minimum_takeoff_rise_m_)) {
+    if (flight_.ready_for_hover(
+        fcu_.state().armed, pose.valid, measurements_.motion().position.z(), minimum_takeoff_rise_m_))
+    {
       const CommandIdentity completed = flight_.command();
       flight_.retire();
       enter_hover("起飞完成，机载 PD+DOB 已进入悬停");
       // 起飞服务只负责把飞机送入安全高度，最终请求高度仍由同一 PD+DOB 精确保持。
       reference_state_.retain_takeoff_height(flight_.target_local_z());
       const double elapsed = flight_.elapsed(now);
-      if (velocity_valid_ && controller_.start_takeoff_handover(flight_.handover_window(), elapsed)) {
+      if (measurements_.velocity().valid &&
+        controller_.start_takeoff_handover(flight_.handover_window(), elapsed))
+      {
         RCLCPP_INFO(get_logger(), "起飞推力窗口有效，进入平滑接管");
       } else {
         set_status_message(
@@ -1930,7 +1922,7 @@ void OnboardControlNode::control_tick()
   }
   if (flight_.mode() == FlightMode::kMotion) {
     reference_state_.integrate_motion(
-      vehicle_.position, dt_seconds, max_reference_error_xy_, max_reference_error_z_);
+      measurements_.motion().position, dt_seconds, max_reference_error_xy_, max_reference_error_z_);
   } else if (flight_.mode() == FlightMode::kWaypoint) {
     update_waypoint_executor(now, dt_seconds);
   }
@@ -2011,7 +2003,7 @@ OnboardControlNode::Mission::Arrival OnboardControlNode::update_waypoint_arrival
   const SteadyTime & now, bool reference_finished)
 {
   const auto arrival = waypoint_task_.check_arrival(
-    now, vehicle_.position, vehicle_.velocity, reference_finished,
+    now, measurements_.motion().position, measurements_.motion().velocity, reference_finished,
     line_active_ ? &line_adjustment_.goal : nullptr,
     {waypoint_tolerance_, waypoint_arrival_speed_tolerance_, waypoint_hold_seconds_});
   if (arrival.new_failure && arrival.state != WaypointArrivalState::kAbnormal) {
@@ -2027,7 +2019,7 @@ OnboardControlNode::Mission::Arrival OnboardControlNode::update_waypoint_arrival
     reason << "无人机状态异常：航点 " << waypoint_task_.number() << "/"
            << waypoint_task_.count() << " 连续入点失败 "
            << waypoint_task_.arrival_failures() << " 次，distance="
-           << arrival.distance << " m, speed=" << vehicle_.velocity.norm() << " m/s";
+           << arrival.distance << " m, speed=" << measurements_.motion().velocity.norm() << " m/s";
     vehicle_abnormal_ = true;
     vehicle_abnormal_reason_ = reason.str();
     set_status_message(vehicle_abnormal_reason_, StatusLogLevel::kError);
@@ -2080,7 +2072,8 @@ void OnboardControlNode::finish_waypoint_task()
 
 void OnboardControlNode::enforce_safety(const SteadyTime & now)
 {
-  if (!flight_.engaged() || !armed_) {
+  const auto & state = fcu_.state();
+  if (!flight_.engaged() || !state.armed) {
     return;
   }
 
@@ -2090,10 +2083,7 @@ void OnboardControlNode::enforce_safety(const SteadyTime & now)
     trigger_failsafe_land("检测到多个姿态 setpoint 发布者");
     return;
   }
-  if (raw_control_mode &&
-    (!fcu_connected_ || last_state_time_ == SteadyTime{} ||
-    std::chrono::duration<double>(now - last_state_time_).count() > state_timeout_seconds_))
-  {
+  if (raw_control_mode && state.missing_or_stale(now, state_timeout_seconds_)) {
     record_control_diagnostic("state_fault", true, now);
     trigger_failsafe_land("飞控状态遥测超时或连接中断");
     return;
@@ -2102,18 +2092,13 @@ void OnboardControlNode::enforce_safety(const SteadyTime & now)
     trigger_failsafe_land("GUID_OPTIONS bit 3 校验失效");
     return;
   }
-  if (raw_control_mode &&
-    (!pose_valid_ || !velocity_valid_ || last_pose_time_ == SteadyTime{} ||
-    last_velocity_time_ == SteadyTime{} ||
-    std::chrono::duration<double>(now - last_pose_time_).count() > pose_timeout_seconds_ ||
-    std::chrono::duration<double>(now - last_velocity_time_).count() > pose_timeout_seconds_))
-  {
+  if (raw_control_mode && measurements_.missing_or_stale(now, pose_timeout_seconds_)) {
     // Freeze evidence before LAND changes task state; the existing protection executes immediately.
     record_control_diagnostic("telemetry_fault", true, now);
     trigger_failsafe_land("本地位置或速度遥测无效/超时");
     return;
   }
-  if (raw_control_mode && autopilot_mode_ != "GUIDED") {
+  if (raw_control_mode && state.mode != "GUIDED") {
     flight_.external_takeover();
     release_task_state(TaskExit::kExternalMode);
     failsafe_reason_ = "飞控模式被外部切换，机载服务已停止发送 setpoint";
@@ -2142,7 +2127,7 @@ void OnboardControlNode::trigger_link_loss_hold(const SteadyTime & now)
   cancel_active_task("任务因地面站控制租约超时而取消");
   link_loss_started_ = now;
   failsafe_reason_ = "地面站控制租约超时";
-  if (pose_valid_ && autopilot_mode_ == "GUIDED") {
+  if (measurements_.pose().valid && fcu_.state().mode == "GUIDED") {
     enter_hover(
       "地面站失联：机载端独立悬停，超时后 LAND",
       Hold::kFailsafe,
@@ -2170,11 +2155,7 @@ void OnboardControlNode::publish_attitude_setpoint(
 {
   const auto compute_started = sample_thread_timing();
   const SteadyTime now = compute_started.wall;
-  if (!armed_ || autopilot_mode_ != "GUIDED" || !pose_valid_ || !velocity_valid_ ||
-    last_pose_time_ == SteadyTime{} || last_velocity_time_ == SteadyTime{} ||
-    std::chrono::duration<double>(now - last_pose_time_).count() > pose_timeout_seconds_ ||
-    std::chrono::duration<double>(now - last_velocity_time_).count() > pose_timeout_seconds_)
-  {
+  if (!fcu_.state().armed_guided() || measurements_.missing_or_stale(now, pose_timeout_seconds_)) {
     return;
   }
 
@@ -2190,7 +2171,7 @@ void OnboardControlNode::publish_attitude_setpoint(
   } else if (flight_.mode() == FlightMode::kFailsafeHold) {
     use_output_jerk = failsafe_hold_output_jerk_;
   }
-  VehicleKinematics control_vehicle = vehicle_;
+  VehicleKinematics control_vehicle = measurements_.motion();
   if (calibration_.active() && calibration_.state().follow_fusion) {
     // Raw-Odin physical velocity is already rotated into the current FCU control axes.
     // Do not use the independently corrected extnav axes while yaw fusion is still pending.
@@ -2249,7 +2230,8 @@ void OnboardControlNode::run_status_maintenance(const SteadyTime & now, std::siz
   origin_tick(now);
   reboot_tick(now);
   request_priority_parameters(now);
-  if (fcu_connected_ && !fcu_parameter_pull_requested_ &&
+  const auto & state = fcu_.state();
+  if (state.connected && !fcu_parameter_pull_requested_ &&
     fcu_parameter_pull_client_->service_is_ready())
   {
     // MAVROS 默认连接后等 10 秒才拉表；非强制异步请求提前启动或复用在途同步。
@@ -2261,7 +2243,7 @@ void OnboardControlNode::run_status_maintenance(const SteadyTime & now, std::siz
     fcu_parameter_pull_requested_ = true;
     RCLCPP_INFO(get_logger(), "已请求提前同步飞控参数，等待必要参数校验");
   }
-  if (fcu_connected_ && fcu_parameter_sync_started_ != SteadyTime{} &&
+  if (state.connected && fcu_parameter_sync_started_ != SteadyTime{} &&
     std::chrono::duration<double>(now - fcu_parameter_sync_started_).count() >=
     fcu_parameter_check_initial_delay_seconds_ &&
     !thrust_mode_check_inflight_ &&
@@ -2271,7 +2253,7 @@ void OnboardControlNode::run_status_maintenance(const SteadyTime & now, std::siz
   {
     check_thrust_mode_parameter();
   }
-  if (fcu_connected_ && !message_rates_configured_ &&
+  if (state.connected && !message_rates_configured_ &&
     !message_rate_configuration_active_ && message_interval_client_->service_is_ready() &&
     (last_automatic_message_rate_attempt_ == SteadyTime{} ||
     now - last_automatic_message_rate_attempt_ >= kAutomaticMessageRateRetryPeriod))
@@ -2306,33 +2288,29 @@ void OnboardControlNode::fill_mission_status(
 void OnboardControlNode::fill_vehicle_status(
   guided_interfaces::msg::ControlStatus & message, const SteadyTime & now) const
 {
-  message.fcu_connected = fcu_connected_ && last_state_time_ != SteadyTime{} &&
-    std::chrono::duration<double>(now - last_state_time_).count() <= state_timeout_seconds_;
-  message.armed = armed_;
+  const auto & state = fcu_.state();
+  message.fcu_connected = state.fresh(now, state_timeout_seconds_);
+  message.armed = state.armed;
   message.on_ground = fresh_on_ground(now);
   message.reboot_in_progress = fcu_session_.active();
-  message.autopilot_mode = autopilot_mode_;
-  message.local_position_valid = pose_valid_ && velocity_valid_ &&
-    last_pose_time_ != SteadyTime{} && last_velocity_time_ != SteadyTime{} &&
-    std::chrono::duration<double>(now - last_pose_time_).count() <= pose_timeout_seconds_ &&
-    std::chrono::duration<double>(now - last_velocity_time_).count() <= pose_timeout_seconds_;
-  message.position.x = vehicle_.position.x();
-  message.position.y = vehicle_.position.y();
-  message.position.z = vehicle_.position.z();
-  message.velocity.x = vehicle_.velocity.x();
-  message.velocity.y = vehicle_.velocity.y();
-  message.velocity.z = vehicle_.velocity.z();
-  message.roll = roll_;
-  message.pitch = pitch_;
-  message.yaw = yaw_;
-  const bool battery_fresh = last_battery_time_ != SteadyTime{} &&
-    std::chrono::duration<double>(now - last_battery_time_).count() <=
-    kBatteryMaximumAgeSeconds;
-  message.battery_valid = message.fcu_connected && battery_present_ && battery_fresh &&
-    std::isfinite(battery_voltage_) && battery_voltage_ > 0.0;
-  message.battery_voltage = battery_voltage_;
-  message.battery_current = battery_current_;
-  message.battery_percentage = battery_percentage_;
+  message.autopilot_mode = state.mode;
+  message.local_position_valid = measurements_.fresh(now, pose_timeout_seconds_);
+  const auto & measured = measurements_.motion();
+  const auto & angles = measurements_.attitude();
+  message.position.x = measured.position.x();
+  message.position.y = measured.position.y();
+  message.position.z = measured.position.z();
+  message.velocity.x = measured.velocity.x();
+  message.velocity.y = measured.velocity.y();
+  message.velocity.z = measured.velocity.z();
+  message.roll = angles.roll;
+  message.pitch = angles.pitch;
+  message.yaw = angles.yaw;
+  const auto & battery = fcu_.battery();
+  message.battery_valid = battery.valid(now, message.fcu_connected);
+  message.battery_voltage = battery.voltage;
+  message.battery_current = battery.current;
+  message.battery_percentage = battery.percentage;
 }
 
 /** Report active references, configuration locks and progress independently of the measured state. */
@@ -2523,19 +2501,20 @@ bool OnboardControlNode::origin_height_ready(SteadyTime now, std::string & reaso
 {
   if (origin_height_tolerance_m_ == 0.0) {return true;}
   const auto & samples = calibration_evidence_.samples();
-  const auto oldest = std::min(last_pose_time_, samples.pose_time);
+  const auto & pose = measurements_.pose();
+  const auto oldest = std::min(pose.received, samples.pose_time);
   const double external_z = samples.pose.pose.position.z;
-  if (!fcu_connected_ || !pose_valid_ || oldest == SteadyTime{} || !std::isfinite(external_z) ||
+  if (!fcu_.state().connected || !pose.valid || oldest == SteadyTime{} || !std::isfinite(external_z) ||
     std::chrono::duration<double>(now - oldest).count() > pose_timeout_seconds_)
   {
     height_agreement_since_ = SteadyTime{};
     reason = "等待 Odin 与飞控本地定位更新";
     return false;
   }
-  if (std::abs(vehicle_.position.z() - external_z) > origin_height_tolerance_m_) {
+  if (std::abs(measurements_.motion().position.z() - external_z) > origin_height_tolerance_m_) {
     height_agreement_since_ = SteadyTime{};
     std::ostringstream stream;
-    stream << "高度基准不一致，飞控 Z=" << vehicle_.position.z()
+    stream << "高度基准不一致，飞控 Z=" << measurements_.motion().position.z()
            << " m，Odin Z=" << external_z << " m";
     reason = stream.str();
     return false;
@@ -2566,13 +2545,15 @@ void OnboardControlNode::origin_tick(SteadyTime now)
   std::string reason;
   const bool guarded = origin_height_tolerance_m_ > 0.0;
   if (!origin_confirmation_active_) {
-    if (guarded && !armed_) {origin_height_ready(now, reason);}
+    if (guarded && !fcu_.state().armed) {origin_height_ready(now, reason);}
     return;
   }
   const bool expired = std::chrono::duration<double>(now - origin_confirmation_started_).count() >
     kOriginConfirmationTimeoutSeconds;
   const bool matched = global_origin_observed_ && origins_match(requested_origin_, last_global_origin_);
-  if (guarded && (!authority_.controls(origin_command_.source) || armed_ || fcu_session_.active())) {
+  if (guarded &&
+    (!authority_.controls(origin_command_.source) || fcu_.state().armed || fcu_session_.active()))
+  {
     reason = "原点确认取消，控制权或飞控状态已变化";
   } else if (guarded && !fresh_on_ground(now)) {
     if (!expired) {return;}

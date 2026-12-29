@@ -72,7 +72,8 @@ const char * OnboardControlNode::update_calibration_hold(const SteadyTime & now,
 {
   const auto & samples = calibration_evidence_.samples();
   // Only a terminal failure is logged by the caller.
-  if (!pose_valid_ || !std::isfinite(yaw_)) {return "calibration_fcu_pose_invalid";}
+  const double yaw = measurements_.attitude().yaw;
+  if (!measurements_.pose().valid || !std::isfinite(yaw)) {return "calibration_fcu_pose_invalid";}
   if (!samples.raw) {return "calibration_raw_missing";}
   if (std::chrono::duration<double>(now - samples.raw_time).count() > pose_timeout_seconds_) {
     return "calibration_raw_stale";
@@ -85,7 +86,7 @@ const char * OnboardControlNode::update_calibration_hold(const SteadyTime & now,
   const auto & q = odometry.pose.pose.orientation;
   const auto & v = odometry.twist.twist.linear;
   const CalibrationHold::Raw raw{{p.x, p.y}, {v.x, v.y, v.z}, Eigen::Quaterniond(q.w, q.x, q.y, q.z)};
-  const auto step = calibration_hold_.project(raw, vehicle_, yaw_, reference_state_.current(),
+  const auto step = calibration_hold_.project(raw, measurements_.motion(), yaw, reference_state_.current(),
     calibration_.state().follow_fusion, update_reference);
   if (step.failure) {return step.failure;}
   if (step.target) {
@@ -368,8 +369,11 @@ void OnboardControlNode::update_waypoint_calibration(const SteadyTime & now, dou
   const bool searched = search_.searched();
   const double fusion_tolerance = searched ?
     std::min(waypoint_tolerance_, search_config_.stop_error) : waypoint_tolerance_;
+  const auto & pose = measurements_.pose();
+  const auto & velocity = measurements_.velocity();
   const bool fused = calibration_evidence_.fused(now, run,
-    {vehicle_, yaw_, last_pose_time_, last_velocity_time_, pose_valid_, velocity_valid_},
+    {measurements_.motion(), measurements_.attitude().yaw, pose.received, velocity.received,
+      pose.valid, velocity.valid},
     pose_timeout_seconds_, fusion_tolerance, waypoint_arrival_speed_tolerance_);
   const bool check_join = line_active_ && line_reference_.history() && waypoint_task_.next() != nullptr;
   const double join_speed = searched ?
@@ -406,8 +410,8 @@ void OnboardControlNode::stop_waypoint_calibration()
     // A pose callback can precede cancellation but follow the last control tick.
     // Reframe history without overwriting a new hover reference; stale raw must not block cancel.
     update_calibration_hold(SteadyClock::now(), false);
-    if (vehicle_.velocity.head<2>().allFinite()) {
-      controller_.rebase_horizontal_velocity(vehicle_.velocity.head<2>());
+    if (measurements_.motion().velocity.head<2>().allFinite()) {
+      controller_.rebase_horizontal_velocity(measurements_.motion().velocity.head<2>());
     }
   }
   calibration_hold_.reset();

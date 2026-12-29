@@ -59,7 +59,7 @@ OnboardControlNode::LineStep OnboardControlNode::adjust_line_reference(const Ste
   const bool usable = line_adjustment_.usable;
   const bool neutral = line_adjustment_.neutral;
   auto adjusted = reference_state_.current();
-  line_adjustment_ = line_reference_.apply(input, sample, vehicle_.position.head<2>(),
+  line_adjustment_ = line_reference_.apply(input, sample, measurements_.motion().position.head<2>(),
     !input.searching && segment_.step(),
     waypoint_tolerance_, dt, adjusted);
   reference_state_.apply_line_correction(adjusted);
