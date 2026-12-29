@@ -93,15 +93,27 @@ class CommandResults:
                     return None
                 self._condition.wait(timeout=remaining)
 
+    def ingest(self, message: object, successful: bool) -> None:
+        """保留机载可靠结果中用于 GUI 终态投影的航点计数。"""
+        self.record(
+            int(getattr(message, "sequence", 0)),
+            str(getattr(message, "command", "")),
+            successful,
+            str(getattr(message, "message", "")),
+            bool(getattr(message, "final", True)),
+            int(getattr(message, "waypoint_index", 0)),
+            int(getattr(message, "waypoint_count", 0)),
+        )
+
     def record(
         self,
         ticket: int,
         command: str,
         success: bool,
         message: str,
-        final: bool,
-        waypoint_index: int,
-        waypoint_count: int,
+        final: bool = True,
+        waypoint_index: int = 0,
+        waypoint_count: int = 0,
     ) -> None:
         """统一保存本地传输错误与远端可靠命令结果。"""
         with self._condition:

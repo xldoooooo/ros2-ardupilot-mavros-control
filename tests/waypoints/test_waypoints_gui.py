@@ -24,6 +24,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QProgressBar
 from ground_station_core.config import LINE_FOLLOW_PROTOCOL, PROJECT_ROOT
 from ground_station_core.event_log import LogLevel
+from ground_station_core.command_results import poll_services
 from ground_station_core.models import CommandResult, FlightMode
 from ground_station_core.qt_ui.widgets import NoWheelDoubleSpinBox
 from ground_station_core.ros_controller import GroundStationRosController
@@ -1106,7 +1107,7 @@ def test_unknown_tag_service_rejection_is_visible_in_gui() -> None:
         response = Future()
         response.set_result(SimpleNamespace(accepted=False, message=message))
         pending = {ticket: (response, command, time.monotonic() + 6.0)}
-        controller._poll_pending_services(pending)
+        poll_services(pending, controller._command_results.record)
         window._refresh()
         _application().processEvents()
         assert pending == {}
@@ -1117,7 +1118,7 @@ def test_unknown_tag_service_rejection_is_visible_in_gui() -> None:
         assert "waypoints" not in window._pending_commands
         assert window.waypoints.send_button.isEnabled()
         assert window.waypoints.completed_count == 0
-        controller._poll_pending_services(pending)
+        poll_services(pending, controller._command_results.record)
         assert len(controller.results_after(0)) == 1
     finally:
         _close_window(window)

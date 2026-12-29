@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 from ground_station_core.config import INTERFACE_VERSION
 from ground_station_core.event_log import LogLevel
+from ground_station_core.command_results import poll_services
 from ground_station_core.models import CommandRequest, CommandResult, VehicleSnapshot
 from ground_station_core.ros_controller import GroundStationRosController
 
@@ -95,7 +96,7 @@ def test_service_acknowledgement_precedes_timeout_at_deadline(monkeypatch) -> No
     pending[3][0].set_result(None)
     pending[4][0].set_exception(RuntimeError("断开"))
 
-    client._poll_pending_services(pending)
+    poll_services(pending, client._command_results.record)
     assert not pending
     assert client.wait_for_result(1, timeout=0, require_final=False) is None
     assert client.results_after(0) == [
@@ -113,15 +114,15 @@ def test_progress_and_final_results_share_cursor_and_ticket_lookup() -> None:
     client = GroundStationRosController(source_id="local")
     remote = RemoteResult(sequence=8, command="waypoints", message="执行中", final=False,
                           waypoint_index=2, waypoint_count=3)
-    client._ingest_command_result(remote, True)
+    client._command_results.ingest(remote, True)
     progress = CommandResult(1, 8, "waypoints", True, "执行中", False, 2, 3)
     assert client.wait_for_result(8, timeout=0) is None
     assert client.wait_for_result(8, timeout=0, require_final=False) == progress
     assert client.results_after(0) == [progress]
 
-    client._emit_result(9, "motion", True, "已发送", final=False)
+    client._command_results.record(9, "motion", True, "已发送", final=False)
     remote.message, remote.final = "中止", True
-    client._ingest_command_result(remote, False)
+    client._command_results.ingest(remote, False)
     final = CommandResult(3, 8, "waypoints", False, "中止", True, 2, 3)
     assert client.results_after(progress.sequence) == [
         CommandResult(2, 9, "motion", True, "已发送", False),

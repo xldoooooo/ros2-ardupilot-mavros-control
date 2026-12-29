@@ -75,7 +75,7 @@ def test_g3_only_submit_confirmed_coordinates(editor, source, switch):
         takeoff = client._command_queue.get_nowait()
         assert takeoff.name == "takeoff"
         ros.current_snapshot = _operational_snapshot(armed=True)
-        client._emit_result(takeoff.ticket, "takeoff", True, "起飞完成")
+        client._command_results.record(takeoff.ticket, "takeoff", True, "起飞完成")
 
     def confirm(title, text, **options):
         prompts.append(text)
@@ -107,9 +107,9 @@ def test_g7_current_ticket_closes_even_if_progress_evicts_terminal(editor, later
     window._confirm_action = lambda *args, **kwargs: True
     ticket = window._send_waypoints(points)
     assert ticket is not None and window._waypoint_running
-    client._emit_result(ticket, "waypoints", True, "done", True, 1, 1)
+    client._command_results.record(ticket, "waypoints", True, "done", True, 1, 1)
     for i in range(later):
-        client._emit_result(100 + i, "motion", True, "update", False)
+        client._command_results.record(100 + i, "motion", True, "update", False)
     assert client.wait_for_result(ticket, 0).final
     window._refresh()
     window._refresh()
