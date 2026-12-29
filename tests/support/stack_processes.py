@@ -13,6 +13,10 @@ def stop_stack(script: Path, workspace: Path, *options: str, other_unit=False, v
     switch = workspace / "scripts/onboard/switch_navigation_mode.sh"
     manual_switch = "--skip-service" in options
     onboard = "install/onboard_control/lib/onboard_control/onboard_control_node"
+    extnav = "/external/install/extnav_bridge/lib/extnav_bridge/extnav_to_vision_pose"
+    mavros = "/opt/ros/jazzy/lib/mavros/mavros_node"
+    mounting = "config/aircraft/simulation/odin_extrinsics.yaml"
+    mavros_config = "config/aircraft/simulation/mavros/apm_config.yaml"
     correction = "install/correction_service/lib/correction_service/correction_node"
     (workspace / "correction_service").mkdir()
     profile = workspace / "config/aircraft/simulation/video"
@@ -48,6 +52,20 @@ def stop_stack(script: Path, workspace: Path, *options: str, other_unit=False, v
         (11211, 11201, workspace, ["python3", "-m", "correction_service.shared_camera"]),
         (11212, 1, workspace, [other / onboard]),
         (11213, 1, other, [workspace / onboard]),
+        # A stale inherited workspace cannot override an explicitly foreign aircraft file.
+        (11214, 1, workspace, [extnav, "--ros-args", "--params-file", other / mounting]),
+        (11215, 1, workspace, [mavros, "--ros-args", "--params-file", other / mavros_config]),
+        (11216, 1, workspace, ["ros2", "run", "extnav_bridge", "extnav_to_vision_pose",
+                               "--ros-args", "--params-file", other / mounting]),
+        (11217, 1, workspace, ["ros2", "launch", workspace / "config/mavros/aircraft.launch.xml",
+                               f"config_yaml:={other / mavros_config}"]),
+        (11218, 11201, workspace, [extnav, "--params-file", other / mounting]),
+        (11219, 1, workspace, [extnav, "--ros-args", "--params-file", workspace / mounting]),
+        (11220, 1, workspace, [mavros, "--params-file", "/opt/ros/jazzy/share/mavros/plugins.yaml",
+                               "--params-file", workspace / mavros_config]),
+        (11221, 11201, other, [extnav]),
+        (11222, 1, workspace, [extnav, "--params-file", mounting]),
+        (11223, 1, workspace, [extnav, f"--params-file={other / mounting}"]),
         (11301, 1, workspace, ["python3", "/opt/ros/jazzy/bin/ros2", "run", "correction_service",
                                "correction_node"]),
         (11302, 11301, workspace, ["python3", workspace / correction]),
