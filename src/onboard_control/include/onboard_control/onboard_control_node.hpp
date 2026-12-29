@@ -106,8 +106,9 @@ private:
   /** Check map health; only the control tick may recover an existing navigation hold. */
   bool navigation_ready(
     const SteadyTime & now, std::string & reason, bool allow_hold_recovery = false) const;
-  /** Convert an immutable task waypoint with the currently accepted map relationship. */
-  guided_interfaces::msg::Waypoint local_waypoint(const guided_interfaces::msg::Waypoint & waypoint) const;
+  /** Convert either a proposed or an accepted waypoint without borrowing the other task's frame. */
+  guided_interfaces::msg::Waypoint local_waypoint(
+    const guided_interfaces::msg::Waypoint & waypoint, bool local_coordinates) const;
   /** Update map goals, replan changed segments and hold on loss/divergence. */
   void navigation_tick(const SteadyTime & now, double dt_seconds);
   /** Spawn the restart worker after lease, ground and task-state validation. */

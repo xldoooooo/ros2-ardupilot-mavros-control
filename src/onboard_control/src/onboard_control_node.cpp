@@ -1181,19 +1181,15 @@ void OnboardControlNode::on_execute_waypoints(
     return;
   }
   std::vector<guided_interfaces::msg::Waypoint> local_waypoints;
-  // local_coordinates is explicit for local return; it never bypasses localization readiness.
-  const bool previous_local_coordinates = waypoint_coordinates_local_;
-  waypoint_coordinates_local_ = request->local_coordinates;
+  // A local return still requires localization. Commit its frame only after all checks pass.
   for (const auto & waypoint : request->waypoints) {
-    const auto local = local_waypoint(waypoint);
+    const auto local = local_waypoint(waypoint, request->local_coordinates);
     if (!finite_waypoint(waypoint) || !finite_waypoint(local) || local.position.z < 0.1 || local.position.z > 50.0) {
-      waypoint_coordinates_local_ = previous_local_coordinates;
       response->message = "航点包含非法数值，转换后的本地 Z 必须在 [0.1, 50] 米范围内";
       return;
     }
     local_waypoints.push_back(local);
   }
-  waypoint_coordinates_local_ = previous_local_coordinates;
 
   if (request->reference_generator > ExecuteWaypoints::Request::REFERENCE_JERK_LIMITED_S_CURVE) {
     response->message = "未知命令生成方式";

@@ -236,10 +236,10 @@ bool OnboardControlNode::navigation_ready(
 
 /** Convert an immutable task waypoint into the continuous FCU local frame. */
 guided_interfaces::msg::Waypoint OnboardControlNode::local_waypoint(
-  const guided_interfaces::msg::Waypoint & waypoint) const
+  const guided_interfaces::msg::Waypoint & waypoint, bool local_coordinates) const
 {
   auto local = waypoint;
-  if (navigation_frame_ != "map" || waypoint_coordinates_local_) {return local;}
+  if (navigation_frame_ != "map" || local_coordinates) {return local;}
   write_vector(local.position, task_to_local_.point({waypoint.position.x, waypoint.position.y, waypoint.position.z}));
   local.yaw = task_to_local_.yaw(waypoint.yaw);
   return local;
@@ -269,7 +269,7 @@ void OnboardControlNode::navigation_tick(const SteadyTime & now, const double dt
     active_task_ == ActiveTask::kWaypoint && !task_waypoints_.empty())
   {
     for (std::size_t index = 0; index < task_waypoints_.size(); ++index) {
-      const auto local = local_waypoint(task_waypoints_[index]);
+      const auto local = local_waypoint(task_waypoints_[index], waypoint_coordinates_local_);
       if (index >= waypoint_index_ && (local.position.z < 0.1 || local.position.z > 50.0 ||
         !std::isfinite(local.position.x) || !std::isfinite(local.position.y) || !std::isfinite(local.position.z)))
       {
