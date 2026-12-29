@@ -91,7 +91,9 @@ bash tests/run.sh --group gui upstream
 常规目录收集和 `--all` 不含这些文件。`--files` 或 `--changed` 直接命中回放文件时，
 执行器另起一次 pytest，任何一项失败都会返回非零。对应修复验收时将用例迁入常规 `test_*.py`。
 
-`impact.py` 的 `RULES` 和专项清单是唯一影响映射；`run.py` 负责选择与执行，命中多条规则时取并集：
+[轨迹和 DOB 对照](flight/replay_tracking.py)单元层编译合成模型，集成层用私有 ROS 验证地图重定位和悬停接管。改动 `tests/support/tracking_profile.cpp` 单独选中这份回放。
+
+`impact.py` 统一维护 `RULES`、专项清单和显式回放输入 `REPLAY_INPUTS`。`run.py` 负责选择与执行，命中多条常规规则时取并集。
 
 - 航点面板选择 `waypoint-gui`；主窗口、操作面板及状态投影选择 `ground-gui`。
 - 共享主题、控件、阴影、窗口装饰及 Qt 替身选择 `gui`；CSV、协议等契约选择实际消费业务组。

@@ -105,6 +105,7 @@ from tests import run
         ("tests/video/test_camera_processes.py", {"tests/video/test_camera_processes.py"}),
         ("tests/test_camera_service.py", {"video"}),
         ("tests/test_ros_controller.py", {"flight", "waypoints"}),
+        ("tests/support/tracking_profile.cpp", {"tests/flight/replay_tracking.py"}),
         ("README.md", set()),
         ("scripts/lib/runtime_common.bash", {"runtime", "flight", "video", "correction"}),
         ("scripts/onboard/components/start_link.sh", {"runtime", "flight", "video", "correction"}),

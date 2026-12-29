@@ -104,6 +104,8 @@ CHECKS = {
         "tests/flight/test_tag_search_executor.py::test_observe_before_motion_and_recheck_new_frames",
     ),
 }
+# 只由显式回放使用的输入直接选择其消费者，不把回放混入常规业务组或专项。
+REPLAY_INPUTS = {"tests/support/tracking_profile.cpp": "tests/flight/replay_tracking.py"}
 # 执行器/映射的契约测试单独运行，不用产品全量测试替代选择器验证。
 SELF_TESTS = ("tests/test_selection.py", "tests/test_build_native.py", "tests/test_architecture_audit.py",
               "tests/test_architecture_boundaries.py")
