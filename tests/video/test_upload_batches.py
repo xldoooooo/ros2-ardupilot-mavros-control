@@ -489,7 +489,7 @@ def test_restart_uses_latest_recoverable_session(tmp_path, witness):
         assert {'local', 'later'} <= service._session_ids
 
 
-@pytest.mark.parametrize('damaged', ['event', 'witness', 'after-restart', None])
+@pytest.mark.parametrize('damaged', ['event', 'witness', 'after-restart', 'before-notice', None])
 def test_landing_after_recovery_cannot_grant_ownership_to_a_damaged_round(tmp_path, damaged):
     """An inferred landing must not turn an unverifiable event into proof for a legacy file."""
     cache = tmp_path / 'air'
@@ -519,11 +519,15 @@ def test_landing_after_recovery_cannot_grant_ownership_to_a_damaged_round(tmp_pa
         queue = service.queue
         queue.retain_seconds = 0
         assert queue.delivery_sessions() == ([] if damaged in {'event', 'witness'} else ['old'])
-        if damaged == 'after-restart':
+        if damaged in {'after-restart', 'before-notice'}:
             assert service._last_session['session_id'] == 'old'
             with closing(sqlite3.connect(cache / 'uploads.sqlite3')) as writer, writer:
                 writer.execute("UPDATE uploads SET id='mismatched' WHERE id=?", (witness,))
         baseline = dict(queue.db.execute('SELECT id, data FROM uploads'))
+        if damaged == 'before-notice':
+            with patch.object(service, '_post') as posted:
+                service._notify('update')
+                posted.assert_not_called()
         service.mark_landed()
         queue.set_delivery('old', 'ready')
         queue._cleanup()
@@ -542,6 +546,19 @@ def test_landing_after_recovery_cannot_grant_ownership_to_a_damaged_round(tmp_pa
             service._notify('update', {'session_id': 'current'})
         # The valid unlabelled summary remains visible; the malformed witness does not.
         assert [row['id'] for row in json.loads(posted.call_args.args[1])['upload_records']] == [key]
+
+
+def test_broken_end_cannot_reopen_the_same_start_or_hide_another_retry(tmp_path):
+    """Keep an older valid retry available even if the latest round has a broken end."""
+    with closing(UploadQueue(tmp_path / 'air', 'uav002', 'unused', '/offline')) as old:
+        old.enqueue_event('session_start', 'independent', {'started_at': 1})
+        old.enqueue_event('session_start', 'latest', {'started_at': 2})
+        end = old.enqueue_event('session_end', 'latest', {'started_at': 2, 'ended_at': 3})
+        with old.db:
+            old.db.execute("UPDATE uploads SET id='bad-end' WHERE id=?", (end,))
+    with sender(tmp_path, 'unused') as service:
+        assert service._last_session['session_id'] == 'independent'
+        assert {'latest', 'independent'} <= service._session_ids and '归属' in service.error
 
 
 @pytest.mark.integration
