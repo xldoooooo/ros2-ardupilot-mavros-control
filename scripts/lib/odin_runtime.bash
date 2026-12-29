@@ -90,29 +90,6 @@ odin_resolve_config() {
   realpath -- "${config_file}"
 }
 
-# Reload an overlay at the front even when colcon would skip existing path entries.
-odin_source_overlay_first() {
-  local setup_file="$1"
-  local overlay_root="$2"
-  local variable entry retained
-  local -a entries=()
-  [[ -r "${setup_file}" ]] || { runtime_die "setup file is not readable: ${setup_file}"; return 1; }
-  overlay_root="$(realpath -- "${overlay_root}")" || return 1
-  for variable in AMENT_PREFIX_PATH COLCON_PREFIX_PATH CMAKE_PREFIX_PATH LD_LIBRARY_PATH PATH PYTHONPATH PKG_CONFIG_PATH; do
-    [[ -v "${variable}" ]] || continue
-    retained=""
-    IFS=: read -r -a entries <<<"${!variable}"
-    for entry in "${entries[@]}"; do
-      case "${entry}" in
-        "${overlay_root}"|"${overlay_root}"/*) continue ;;
-      esac
-      retained+="${retained:+:}${entry}"
-    done
-    export "${variable}=${retained}"
-  done
-  runtime_source_setup "${setup_file}"
-}
-
 # Explicitly select this project's driver even when an older Odin overlay is visible.
 odin_source_project_overlay() {
   local odin_project_root="$1"
@@ -126,13 +103,13 @@ odin_source_project_overlay() {
     else
       cv_bridge_package_setup=1
     fi
-    odin_source_overlay_first "${ODIN_CV_BRIDGE_SETUP}" "${cv_bridge_root}" || return 1
+    runtime_source_overlay_first "${ODIN_CV_BRIDGE_SETUP}" "${cv_bridge_root}" || return 1
     if ((cv_bridge_package_setup)); then
       # Package-level ament setup omits colcon's shared-library path hook.
       export LD_LIBRARY_PATH="${cv_bridge_root}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
     fi
   fi
-  odin_source_overlay_first "${odin_install}/local_setup.bash" "${odin_install}" || return 1
+  runtime_source_overlay_first "${odin_install}/local_setup.bash" "${odin_install}" || return 1
   prefix="$(runtime_package_prefix odin_ros_driver)" || {
     runtime_die "project Odin package is unavailable; build drivers/odin first"
     return 1

@@ -236,7 +236,8 @@ def test_cancel_launcher_stops_readiness_subscriber_and_components(tmp_path):
     shutil.copy2(ROOT / "scripts/lib/odin_runtime.bash", workspace / "scripts/lib")
     shutil.copy2(ROOT / "scripts/lib/project_config.bash", workspace / "scripts/lib")
     helper = workspace / "scripts/lib/runtime_common.bash"
-    helper.write_text('''# Isolated discovery stubs: no hardware or ROS runtime.
+    # Keep the real overlay ordering while isolating all hardware and ROS operations.
+    helper.write_text((ROOT / "scripts/lib/runtime_common.bash").read_text() + '''
 runtime_source_setup() { :; }
 runtime_source_environment_file() { :; }
 runtime_detect_ros_setup() { echo "$ONBOARD_WORKSPACE/install/setup.bash"; }

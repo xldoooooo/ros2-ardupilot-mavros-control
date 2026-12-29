@@ -200,6 +200,29 @@ runtime_package_prefix() {
   return 1
 }
 
+# Reload an overlay at the front even when colcon would skip existing path entries.
+runtime_source_overlay_first() {
+  local setup_file="$1"
+  local overlay_root="$2"
+  local variable entry retained
+  local -a entries=()
+  [[ -r "${setup_file}" ]] || { runtime_die "setup file is not readable: ${setup_file}"; return 1; }
+  overlay_root="$(realpath -- "${overlay_root}")" || return 1
+  for variable in AMENT_PREFIX_PATH COLCON_PREFIX_PATH CMAKE_PREFIX_PATH LD_LIBRARY_PATH PATH PYTHONPATH PKG_CONFIG_PATH; do
+    [[ -v "${variable}" ]] || continue
+    retained=""
+    IFS=: read -r -a entries <<<"${!variable}"
+    for entry in "${entries[@]}"; do
+      case "${entry}" in
+        "${overlay_root}"|"${overlay_root}"/*) continue ;;
+      esac
+      retained+="${retained:+:}${entry}"
+    done
+    export "${variable}=${retained}"
+  done
+  runtime_source_setup "${setup_file}"
+}
+
 # Locate the install prefix that owns a ROS package without sourcing unrelated overlays.
 runtime_find_package_setup() {
   local package_name="$1"
