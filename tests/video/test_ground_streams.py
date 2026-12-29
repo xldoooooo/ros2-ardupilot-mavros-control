@@ -30,6 +30,24 @@ def poll_once(media):
         media._stream_loop()
 
 
+def test_no_stream_catalog_receives_a_snapshot_of_the_last_accepted_notice(media):
+    """Closing without a relay must preserve nested fields from both start and update."""
+    key = dict(aircraft_id='uav002', session_id='flight')
+    start = dict(key, action='start', markers=[{'id': 1}], upload_records=[])
+    update = dict(key, action='update', detail={'tags': ['first']})
+    media.session(start)
+    media.session(update)
+    session = media.sessions['uav002']
+    start['markers'].clear()
+    update['detail']['tags'].append('late')
+    with patch.object(media.store, 'create_record', wraps=media.store.create_record) as reserve:
+        media.session(dict(key, action='end'))
+    record, = media.store.records()
+    assert record['metadata'] == dict(key, action='end', markers=[{'id': 1}], detail={'tags': ['first']})
+    reserve.call_args.kwargs['metadata']['detail']['tags'].clear()
+    assert session.metadata['detail']['tags'] == ['first']
+
+
 @pytest.mark.parametrize('failure', ['relay_command', '_spawn'])
 def test_relay_start_failure_releases_every_record_for_original_fallback(media, failure):
     """Failed attempts leave diagnostics, never a phantom recording awaiting decoding."""
@@ -37,13 +55,13 @@ def test_relay_start_failure_releases_every_record_for_original_fallback(media, 
     media.session(dict(notice, action='start'))
     with patch.object(media, failure, side_effect=OSError('injected start failure')) as start:
         for _ in range(3):
-            media.sessions['uav002']['next_retry'] = 0
+            media.sessions['uav002'].next_retry = 0
             poll_once(media)
         assert start.call_count == 3
     attempts = media.store.records()
     assert len(attempts) == 3
     assert all(row['state'] == 'error' and 'injected start failure' in row['error'] for row in attempts)
-    assert media.sessions['uav002']['record_id'] is None
+    assert media.sessions['uav002'].record_id is None
     media.session(dict(notice, action='end'))
     media.workers.submit.assert_not_called()
     media._finalize_uploaded_videos()
@@ -64,20 +82,61 @@ def test_relay_failure_is_local_and_recovers_without_restarting_other_camera(med
     media._spawn.side_effect = [OSError('first relay failed'), healthy, restored]
     poll_once(media)
     assert [call.args[1] for call in media._spawn.call_args_list] == ['uav002-relay', 'uav003-relay']
-    assert media.sessions['uav003']['relay'] is healthy
+    assert media.sessions['uav003'].relay is healthy
     assert 'first relay failed' in media.inventory()['error']
 
     poll_once(media)
     assert media._spawn.call_count == 2  # Do not retry every monitor tick.
-    media.sessions['uav002']['next_retry'] = 0
+    media.sessions['uav002'].next_retry = 0
     poll_once(media)
     poll_once(media)
     assert media._spawn.call_count == 3
-    assert media.sessions['uav002']['relay'] is restored
-    assert media.sessions['uav003']['relay'] is healthy
+    assert media.sessions['uav002'].relay is restored
+    assert media.sessions['uav003'].relay is healthy
     assert not media.inventory()['error']
     assert sorted(row['aircraft_id'] for row in media.store.records() if row['state'] == 'recording') == [
         'uav002', 'uav003']
+
+
+@pytest.mark.parametrize('delay', [3, 4])
+def test_progress_and_interruptions_belong_to_the_detached_recording(media, tmp_path, delay):
+    """Only this relay's first positive frame and warnings enter its finalized snapshot."""
+    media.session(dict(aircraft_id='uav002', session_id='flight', action='start'))
+    relay = media._spawn.return_value
+    relay.pid = 123
+    relay.poll.return_value = None
+    relay.wait.return_value = 0
+    poll_once(media)
+    current = media.sessions['uav002']
+    current.received_at -= delay
+    progress = current.record_progress
+    status = tmp_path / 'status.json'
+    with patch('video_service.ground_media.status_path', return_value=status):
+        progress.write_text('frame=0')
+        status.write_text('{"pid":122,"warning":"previous relay"}')
+        poll_once(media)
+        assert current.record_started is None and not current.interruptions
+        progress.write_text('frame=   15')
+        status.write_text('{"pid":123,"warning":"interrupted"}')
+        poll_once(media)
+        poll_once(media)
+    expected = ['开始通知后约4.0秒检测到录像进度，开头覆盖未保证'] if delay > 3 else []
+    expected.append('interrupted')
+    assert current.interruptions == expected
+    with media.lock:
+        media.session(dict(aircraft_id='uav002', session_id='flight', action='end'))
+        task = media._processes.stopping('uav002').task
+        current.interruptions.append('later warning')
+        current.options['backend'] = 'cpu'
+        current.metadata['mission_sequence'] = 99
+    task.result(timeout=5)
+    snapshot = media.workers.submit.call_args.args[1]
+    assert snapshot.record_started - snapshot.received_at == delay
+    assert snapshot.interruptions == tuple(expected) and snapshot.options['backend'] == 'auto'
+    assert 'mission_sequence' not in snapshot.metadata
+    assert current.relay is current.record_id is current.record_started is None
+    assert media.store.get(snapshot.record_id)['state'] == 'processing'
+    assert relay not in media.store._recording_writers
 
 
 @pytest.mark.parametrize('relay', ['absent', 'retrying', 'running'])
@@ -86,15 +145,15 @@ def test_dual_loss_closes_session_once_without_assuming_landing(media, relay):
     notice = dict(aircraft_id='uav002', session_id='flight', action='start')
     media.session(notice)
     session = media.sessions['uav002']
-    session['last_seen'] -= 31
+    session.last_seen -= 31
     if relay == 'retrying':
         media._spawn.side_effect = OSError('relay unavailable')
         poll_once(media)
-        assert session['next_retry'] > session['received_at']
+        assert session.next_retry > session.received_at
     elif relay == 'running':
         media._spawn.return_value.poll.return_value = None
         poll_once(media)
-        assert session['relay'] is media._spawn.return_value
+        assert session.relay is media._spawn.return_value
 
     submitted = threading.Event()
     media.workers.submit.side_effect = lambda *_: submitted.set()
@@ -124,7 +183,7 @@ def test_dual_loss_closes_session_once_without_assuming_landing(media, relay):
 def test_one_live_input_or_failed_discovery_cannot_end_recording(media, raw, age):
     """A missing stream requires stale notices and a successful path inventory."""
     media.session(dict(aircraft_id='uav002', session_id='flight', action='start'))
-    media.sessions['uav002']['last_seen'] -= age
+    media.sessions['uav002'].last_seen -= age
     if raw == 'missing':
         media._paths.return_value = {}
     elif raw == 'unknown':

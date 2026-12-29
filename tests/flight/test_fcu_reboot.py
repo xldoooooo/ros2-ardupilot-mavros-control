@@ -15,6 +15,7 @@ def test_reboot_requires_ground_and_boot_evidence_then_recovers(tmp_path):
     from rclpy.context import Context
     from rclpy.executors import SingleThreadedExecutor
     from rclpy.qos import qos_profile_sensor_data, QoSProfile, DurabilityPolicy
+    from rclpy.time import Time
     from mavros_msgs.msg import State, ExtendedState, TimesyncStatus, ParamEvent
     from mavros_msgs.srv import CommandLong, MessageInterval, ParamPull
     from geometry_msgs.msg import PoseStamped, TwistStamped
@@ -39,6 +40,7 @@ def test_reboot_requires_ground_and_boot_evidence_then_recovers(tmp_path):
     boot = 100_000_000_000
     publish_ground = True
     publish_params = True
+    publish_velocity = True
     echo_origin = True
     publish_odin = False
     local_z = 0.0
@@ -96,7 +98,8 @@ def test_reboot_requires_ground_and_boot_evidence_then_recovers(tmp_path):
             odin.publish(pose)
         pose.pose.position.z = local_z
         pubs["local_position/pose"].publish(pose)
-        pubs["local_position/velocity_local"].publish(TwistStamped())
+        if publish_velocity:
+            pubs["local_position/velocity_local"].publish(TwistStamped())
         if publish_params:
             guid = ParamEvent(param_id="GUID_OPTIONS")
             guid.value.type = 2
@@ -221,8 +224,20 @@ def test_reboot_requires_ground_and_boot_evidence_then_recovers(tmp_path):
             assert latest[-1].reboot_in_progress
             assert not any(r.final and r.command == "reboot_fcu" for r in results)
             echo_origin = True
+            pubs["global_position/gp_origin"].publish(origin_writes[-1])
+            spin(3.)  # Allow height agreement plus the whole two-second recovery window.
+            assert latest[-1].reboot_in_progress and not latest[-1].thrust_mode_verified
+            publish_velocity = False
             publish_params = True
+            until(lambda: latest[-1].thrust_mode_verified and latest[-1].message_rates_configured)
+            spin(2.3)  # Pose still advances, but a stale velocity cannot finish recovery.
+            assert latest[-1].reboot_in_progress
+            assert not any(r.final and r.command == "reboot_fcu" for r in results)
+            resumed = node.get_clock().now()
+            publish_velocity = True
             until(lambda: any(r.final and r.status == 1 and r.command == "reboot_fcu" for r in results), 10)
+            final, = [r for r in results if r.final and r.command == "reboot_fcu"]
+            assert (Time.from_msg(final.header.stamp) - resumed).nanoseconds >= 2_000_000_000
             until(lambda: not latest[-1].reboot_in_progress)
             assert not latest[-1].armed and latest[-1].on_ground
             assert origin_writes[-1].position == saved.position

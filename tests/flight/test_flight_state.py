@@ -1,0 +1,173 @@
+"""Pin the waypoint and motion state transitions of the real isolated executor."""
+import pytest
+
+from tests.support.avoidance_node import avoidance_node
+
+pytestmark = pytest.mark.integration
+
+
+def _delay_mode_reply(h):
+    """Keep independent state messages flowing until the test releases a mode response."""
+    from mavros_msgs.srv import SetMode
+    from rclpy.callback_groups import ReentrantCallbackGroup
+    from rclpy.task import Future
+
+    reply, calls = Future(), []
+
+    async def mode(request, response):
+        calls.append(request.custom_mode)
+        response.mode_sent = await reply
+        calls.append("returned")
+        return response
+
+    h.node.create_service(SetMode, h.mavros + "/set_mode", mode, callback_group=ReentrantCallbackGroup())
+    return reply, calls
+
+
+def test_late_guided_refusal_cannot_close_a_replacement_waypoint(avoidance_node):
+    """The old and new tasks share their source and command name, but have different tickets."""
+    from guided_interfaces.msg import CommandResult, ControlStatus
+
+    h = avoidance_node
+    reply, calls = _delay_mode_reply(h)
+    h.state.armed, h.state.mode = False, "STABILIZE"
+    h.until(lambda: not h.status[-1].armed and h.status[-1].autopilot_mode == "STABILIZE")
+    assert h.execute(strategy=0, generator=0).accepted
+    h.until(lambda: calls == ["GUIDED"] and h.results and
+            h.status[-1].active_command_sequence == h.results[-1].sequence)
+    old = h.status[-1].active_command_sequence
+    h.state.armed, h.state.mode = True, "GUIDED"
+    h.until(lambda: h.status[-1].armed and h.status[-1].autopilot_mode == "GUIDED")
+    assert h.execute(strategy=0, generator=0, goal_x=2.).accepted
+    h.until(lambda: h.status[-1].target_position.x == 2. and h.status[-1].active_command_sequence != old)
+    new = h.status[-1].active_command_sequence
+    reply.set_result(False)
+    h.until(lambda: calls == ["GUIDED", "returned"])
+    h.position_x = 2.
+    h.until(lambda: any(r.sequence == new and r.final for r in h.results))
+    h.until(lambda: h.status[-1].control_mode == ControlStatus.MODE_HOVER)
+    assert h.status[-1].active_command_sequence == new
+    assert [(r.sequence, r.status, r.final) for r in h.results if r.command == "waypoints"] == [
+        (old, CommandResult.STATUS_RUNNING, False), (old, CommandResult.STATUS_CANCELLED, True),
+        (new, CommandResult.STATUS_RUNNING, False), (new, CommandResult.STATUS_RUNNING, False),
+        (new, CommandResult.STATUS_SUCCEEDED, True)]
+
+
+def test_land_retires_route_before_delivery_and_keeps_ticket_until_disarm(avoidance_node):
+    """A positive mode reply advances LAND, while disarm supplies the terminal result."""
+    from guided_interfaces.msg import CommandResult, ControlStatus
+    from guided_interfaces.srv import FlightCommand
+
+    h = avoidance_node
+    reply, calls = _delay_mode_reply(h)
+    assert h.execute(strategy=0).accepted
+    h.until(lambda: h.status[-1].control_mode == ControlStatus.MODE_WAYPOINT)
+    old = h.status[-1].active_command_sequence
+    land = h.request(FlightCommand)
+    land.command, land.ttl_ms = land.COMMAND_LAND, 3000
+    assert h.call(h.flight, land).accepted
+    h.until(lambda: calls == ["LAND"] and h.results[-1].sequence == land.sequence and
+            h.status[-1].active_command_sequence == land.sequence)
+    pending = h.status[-1]
+    assert pending.control_mode == ControlStatus.MODE_LAND and not pending.controller_active
+    assert pending.waypoint_count == 0 and pending.reference_phase == ControlStatus.REFERENCE_PHASE_IDLE
+    assert [(r.sequence, r.status, r.final) for r in h.results[-2:]] == [
+        (old, CommandResult.STATUS_CANCELLED, True), (land.sequence, CommandResult.STATUS_RUNNING, False)]
+    reply.set_result(True)
+    h.until(lambda: len([r for r in h.results if r.sequence == land.sequence]) >= 2)
+    assert calls == ["LAND", "returned"]
+    assert h.results[-1].status == CommandResult.STATUS_RUNNING and not h.results[-1].final
+    h.state.mode = "LAND"
+    h.until(lambda: h.status[-1].autopilot_mode == "LAND")
+    h.state.armed = False
+    h.until(lambda: not h.status[-1].armed and h.results[-1].final)
+    assert h.status[-1].control_mode == ControlStatus.MODE_IDLE
+    assert [(r.status, r.final) for r in h.results if r.sequence == land.sequence] == [
+        (CommandResult.STATUS_RUNNING, False), (CommandResult.STATUS_RUNNING, False),
+        (CommandResult.STATUS_SUCCEEDED, True)]
+
+
+@pytest.mark.parametrize("avoidance_node", [{
+    "waypoint_start_failure_limit": 2, "waypoint_start_retry_interval_seconds": .1,
+}], indirect=True)
+def test_start_failure_latches_until_new_task_and_disarm_releases_configuration(avoidance_node):
+    """A new low speed cannot restart a failed attempt. Only disarm unlocks a different profile."""
+    from guided_interfaces.msg import CommandResult, ControlStatus
+    from guided_interfaces.srv import FlightCommand
+
+    h = avoidance_node
+    h.velocity_x = .3
+    h.until(lambda: h.status[-1].velocity.x == .3)
+    assert h.execute(strategy=0, generator=2).accepted
+    h.until(lambda: h.status[-1].vehicle_abnormal and len(h.results) >= 3)
+    progress = [r for r in h.results if r.command == "waypoints"]
+    assert [(r.waypoint_index, r.waypoint_count, r.status, r.final) for r in progress] == [
+        (0, 1, CommandResult.STATUS_RUNNING, False)] * 3
+    assert "1/2" in progress[1].message and "连续 2 次" in progress[2].message
+    h.velocity_x = .2
+    h.until(lambda: h.status[-1].velocity.x == .2)
+    h.spin(.2)  # Two retry periods with the exact inclusive start speed.
+    assert h.status[-1].control_mode == ControlStatus.MODE_HOVER
+    assert h.status[-1].target_position.x == 0. and h.status[-1].waypoint_arrival_failure_count == 0
+    assert not h.command(FlightCommand.Request.COMMAND_CLEAR_ABNORMAL).accepted
+    assert h.command(FlightCommand.Request.COMMAND_CANCEL).accepted
+    assert not h.execute(strategy=0, generator=1).accepted
+    h.state.armed = False
+    h.until(lambda: not h.status[-1].armed and not h.status[-1].waypoint_configuration_locked)
+    assert h.command(FlightCommand.Request.COMMAND_CLEAR_ABNORMAL).accepted
+    h.state.armed = True
+    h.until(lambda: h.status[-1].armed and not h.status[-1].vehicle_abnormal)
+    assert h.execute(strategy=0, generator=1).accepted
+    h.until(lambda: h.status[-1].control_mode == ControlStatus.MODE_WAYPOINT)
+    assert h.status[-1].locked_reference_generator == 1
+
+
+@pytest.mark.parametrize("avoidance_node", [{
+    "max_velocity_xy": .5, "max_velocity_z": .25, "max_yaw_rate": .4,
+    "max_reference_error_xy": .15, "max_reference_error_z": .12,
+}], indirect=True)
+def test_motion_integrates_each_control_sample_and_hover_reanchors(avoidance_node):
+    """Use the controller's own dt to compare every intermediate target, including the clamps."""
+    from guided_interfaces.msg import ControlStatus, MotionIntent, TrackingSample
+    from guided_interfaces.srv import FlightCommand
+    from rclpy.qos import qos_profile_sensor_data
+
+    h = avoidance_node
+    samples = []
+    h.node.create_subscription(TrackingSample, "/avoidance_executor_double_onboard/tracking_sample",
+                               samples.append, qos_profile_sensor_data)
+    assert h.command(FlightCommand.Request.COMMAND_HOVER).accepted
+    h.until(lambda: samples and samples[-1].control_mode == ControlStatus.MODE_HOVER)
+
+    def move(x, y, z, yaw_rate):
+        h.sequence += 1
+        message = MotionIntent(source_id="avoidance-test", sequence=h.sequence, ttl_ms=3000)
+        message.header.stamp = h.node.get_clock().now().to_msg()
+        message.velocity_delta.x, message.velocity_delta.y, message.velocity_delta.z = x, y, z
+        message.yaw_rate_delta = yaw_rate
+        h.motion.publish(message)
+
+    move(3., 4., .8, 1.)
+    h.until(lambda: h.status[-1].target_position.z == 1.12 and
+            samples[-1].reference_position.z == 1.12)
+    assert h.status[-1].target_yaw_rate == .4
+    elapsed = 0.
+    for previous, sample in zip(samples, samples[1:]):
+        if sample.control_mode != ControlStatus.MODE_MOTION:
+            continue
+        assert sample.sequence == previous.sequence + 1
+        elapsed += sample.dt_s
+        p, v, a = sample.reference_position, sample.reference_velocity, sample.reference_acceleration
+        assert (p.x, p.y, p.z) == pytest.approx((
+            min(.09, .3 * elapsed), min(.12, .4 * elapsed), min(1.12, 1. + .25 * elapsed)))
+        assert (v.x, v.y, v.z) == pytest.approx((.3, .4, .25))
+        assert (a.x, a.y, a.z) == (0., 0., 0.)
+        assert sample.reference_yaw == pytest.approx(.4 * elapsed)
+    assert elapsed >= .48
+    move(0., 0., -.25, -.4)
+    h.until(lambda: h.status[-1].target_yaw_rate == 0. and h.status[-1].target_velocity.z == 0.)
+    assert h.status[-1].target_position.z == 1.12
+    assert h.command(FlightCommand.Request.COMMAND_HOVER).accepted
+    h.until(lambda: h.status[-1].control_mode == ControlStatus.MODE_HOVER)
+    assert h.status[-1].target_position == h.status[-1].position
+    assert h.status[-1].target_yaw == h.status[-1].yaw

@@ -69,7 +69,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ground_station_core.qt_ui import active_theme
+from ground_station_core.qt_ui import theme as active_theme
 from ground_station_core.qt_ui.window_chrome import ShadowWindowChromeMixin
 from video_service.relay_config import project_path
 

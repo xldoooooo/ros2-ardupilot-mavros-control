@@ -27,17 +27,17 @@ def recording(tmp_path):
         media._spawn = Mock(return_value=relay)
         session = media.sessions['uav002']
         media._start_stream(session)
-        Path(session['partial']).write_bytes(b'invalid')
+        Path(session.partial).write_bytes(b'invalid')
         media._run_media_job = Mock(side_effect=ValueError('invalid clip'))
         media._validate_recording = Mock(wraps=media._validate_recording)
-        yield media, end, relay, session['record_id']
+        yield media, end, relay, session.record_id
 
 
 def _end_once(media, end):
     """Observe the first shutdown attempt without making a later notice join it."""
     with media.lock:
         media.session(end)
-        task = media._closing_relays[end['aircraft_id']][1]
+        task = media._processes.stopping(end['aircraft_id']).task
     assert wait([task], timeout=2).done
 
 

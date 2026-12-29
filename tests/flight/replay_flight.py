@@ -1,4 +1,4 @@
-"""Explicit legacy A/B and F1–F4 replays against fictitious ROS peers only.
+"""Explicit legacy A/B and F1–F6 replays against fictitious ROS peers only.
 
 Run with --tests in the isolated environment. Unresolved contracts fail visibly.
 """
@@ -235,3 +235,81 @@ def test_f4_status_stall_vs_real_state_loss(delay_ms, publish_delay_library, tmp
     assert len(samples) >= 2 and gap_ms < 2000  # Native State timeout, distinct from pose timeout.
     assert outputs > 0 and status.local_position_valid and status.lease_active
     assert not modes and status.controller_active, status.failsafe_reason
+
+
+@pytest.mark.parametrize("release", [False, True], ids=["expired", "released"])
+def test_f5_candidate_delayed_heartbeat_requires_live_lease(avoidance_node, release):
+    """P3 policy candidate: compare a delayed heartbeat after expiry with explicit release."""
+    from guided_interfaces.msg import ControlHeartbeat
+
+    h = avoidance_node
+    h.state.armed, h.leased = False, False
+    h.until(lambda: h.status[-1].on_ground and not h.status[-1].armed
+            and h.heartbeat.get_subscription_count())
+    request = h.request(AcquireControl)
+    request.sequence, request.lease_duration_ms = 100, 1500
+    assert h.call(h.lease, request).granted
+    h.until(lambda: h.status[-1].lease_active and h.status[-1].lease_remaining_ms <= 1500)
+    if release:
+        request.release, request.sequence = True, 102
+        assert h.call(h.lease, request).granted
+    delayed = ControlHeartbeat(source_id=request.source_id, sequence=request.sequence + 1, lease_duration_ms=1500)
+    delayed.header.stamp = h.node.get_clock().now().to_msg()
+    h.until(lambda: not h.status[-1].lease_active)
+    h.spin(.25)
+    assert not h.status[-1].lease_active
+    h.heartbeat.publish(delayed)
+    start = len(h.status)
+    h.until(lambda: len(h.status) >= start + 3)
+    assert not h.status[-1].lease_active, (h.status[-1].lease_owner, h.status[-1].lease_remaining_ms)
+
+
+@pytest.mark.parametrize("interrupt", [False, True], ids=["continuous", "ground-gap"])
+def test_f6_recovery_needs_continuous_ground_evidence(avoidance_node, monkeypatch, interrupt):
+    """Observe an external boot-clock rollback while only the landing indication changes."""
+    from geographic_msgs.msg import GeoPointStamped
+    from mavros_msgs.msg import ExtendedState, TimesyncStatus
+    from rclpy.qos import DurabilityPolicy, QoSProfile
+    from rclpy.time import Time
+
+    h = avoidance_node
+    h.state.armed, h.height = False, 0.
+    ground = ExtendedState(landed_state=1)
+    publish_ground = h.pubs["extended_state"].publish
+    monkeypatch.setattr(h.pubs["extended_state"], "publish", lambda _: publish_ground(ground))
+    clock = h.node.create_publisher(TimesyncStatus, h.mavros + "/timesync_status", 10)
+    origin = h.node.create_publisher(GeoPointStamped, h.mavros + "/global_position/gp_origin",
+                                     QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
+    boot = 100_000_000_000
+
+    def tick():
+        nonlocal boot
+        boot += 50_000_000
+        clock.publish(TimesyncStatus(remote_timestamp_ns=boot))
+        origin.publish(GeoPointStamped())
+
+    h.node.create_timer(.05, tick)
+    h.until(lambda: clock.get_subscription_count() and origin.get_subscription_count()
+            and not h.status[-1].armed and h.status[-1].on_ground)
+    h.spin(.3)
+    resumed = h.node.get_clock().now()
+    boot = 500_000_000
+    h.until(lambda: h.status[-1].reboot_in_progress)
+    h.until(lambda: h.status[-1].on_ground and h.status[-1].thrust_mode_verified
+            and h.status[-1].message_rates_configured)
+    blocked = h.command(255)
+    assert not blocked.accepted and blocked.message == "飞控重启/恢复进行中，禁止飞行和原点命令"
+    h.spin(1.2)
+    assert h.status[-1].reboot_in_progress
+    if interrupt:
+        ground.landed_state = 0
+        h.until(lambda: not h.status[-1].on_ground)
+        h.spin(2.5)
+        assert h.status[-1].reboot_in_progress
+        resumed = h.node.get_clock().now()
+        ground.landed_state = 1
+    h.until(lambda: not h.status[-1].reboot_in_progress)
+    assert h.status[-1].on_ground and not h.status[-1].armed
+    assert "控制链路成功恢复" in h.status[-1].status_message
+    elapsed = (Time.from_msg(h.status[-1].header.stamp) - resumed).nanoseconds
+    assert elapsed >= 2_000_000_000, f"Recovery completed after {elapsed / 1e9:.3f} s"

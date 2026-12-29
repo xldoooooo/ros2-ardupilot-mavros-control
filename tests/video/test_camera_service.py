@@ -9,7 +9,6 @@ from pathlib import Path
 import subprocess
 import tempfile
 import threading
-import time
 from urllib.parse import unquote
 
 # 必须在首次导入 Qt 前选择无显示平台，保证 CI 不依赖桌面会话。
@@ -347,26 +346,6 @@ def test_mjpeg_restart_interval_detection_reads_only_jpeg_header(
         controller.close()
 
     assert detected is has_dri
-
-
-def test_stream_copy_progress_derives_packet_count_from_media_time(
-    tmp_path: Path,
-) -> None:
-    """FFmpeg stream-copy 的 frame=0 时仍能展示真实处理帧数与吞吐。"""
-    controller = CameraController(paths=_runtime_paths(tmp_path))
-    try:
-        controller._config = _camera_config(tmp_path, fps=30.0)
-        controller._progress = {"frame": "0", "out_time_us": "5000000"}
-        controller._started_monotonic = time.monotonic() - 5.0
-        controller._progress_baseline_media = 1.0
-        controller._progress_baseline_monotonic = time.monotonic() - 4.0
-        status = controller.status()
-    finally:
-        controller.close()
-
-    assert status["media_elapsed_seconds"] == 5.0
-    assert status["frame"] == 150
-    assert 29.0 <= status["measured_fps"] <= 30.0
 
 
 def test_generated_mediamtx_config_is_rtsp_tcp_only(tmp_path: Path) -> None:
@@ -847,10 +826,10 @@ def test_lens_controls_apply_after_stream_settle_sequentially_and_verify(
         lens_config_path=lens,
     )
     try:
-        monkeypatch.setattr(controller, "_ffmpeg_running", lambda: True)
+        monkeypatch.setattr(controller._processes, "ffmpeg_pid", lambda: 123)
         controller._apply_lens_controls(_camera_config(tmp_path))
     finally:
-        monkeypatch.setattr(controller, "_ffmpeg_running", lambda: False)
+        monkeypatch.setattr(controller._processes, "ffmpeg_pid", lambda: 0)
         controller.close()
 
     set_calls = [call for call in calls if "--set-ctrl" in call]
@@ -905,7 +884,6 @@ def test_start_sets_capture_mode_before_post_stream_lens_controls(
     try:
         controller.start()
     finally:
-        controller._state = "stopped"
         controller.close()
 
     assert events.index("preflight") < events.index("ffmpeg")

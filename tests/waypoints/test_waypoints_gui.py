@@ -24,6 +24,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QMessageBox, QProgressBar
 from ground_station_core.config import LINE_FOLLOW_PROTOCOL, PROJECT_ROOT
 from ground_station_core.event_log import LogLevel
+from ground_station_core.command_results import poll_services
 from ground_station_core.models import CommandResult, FlightMode
 from ground_station_core.qt_ui import main_window
 from ground_station_core.qt_ui.widgets import NoWheelDoubleSpinBox
@@ -308,8 +309,7 @@ def test_waypoint_simulation_and_hardware_confirmation() -> None:
         assert len(ros.calls) == 1
         assert ros.calls[-1][0] == "waypoints"
 
-        window._waypoint_running = False
-        window._pending_commands.discard("waypoints")
+        assert window._task.interrupt_waypoints(window._active_waypoint_ticket)
         ros.current_snapshot = _operational_snapshot(armed=False)
         window._connection_mode = "hardware"
         window._refresh()
@@ -538,7 +538,8 @@ def test_waypoint_cells_update_immediately_and_refresh_active_preview() -> None:
         assert panel.waypoints == (edited[1], edited[0], edited[2])
         assert window.preview.canvas.points == panel.waypoints
 
-        window._waypoint_running = True
+        window._task.queued("waypoints")
+        window._task.discard("waypoints")
         window._refresh()
         assert panel.table.isEnabled() and not panel.table.item(0, 1).flags() & Qt.ItemFlag.ItemIsEditable
         assert not panel.up_button.isEnabled()
@@ -613,7 +614,8 @@ def test_waypoint_editor_actions_units_and_strategy_popup_remain_usable() -> Non
         assert not popup.isVisible()
 
         panel._progress_tracking = True
-        window._waypoint_running = True
+        window._task.queued("waypoints")
+        window._task.discard("waypoints")
         window._refresh()
         assert not panel.add_button.isEnabled()
         assert not panel.import_button.isEnabled()
@@ -1055,9 +1057,8 @@ def test_waypoint_terminal_result_fills_progress_when_land_hides_hover_status() 
             "竞态测试",
         )
         window.waypoints.queue_progress(7, 2)
-        window._waypoint_running = True
-        window._active_waypoint_ticket = 7
-        window._pending_commands.add("waypoints")
+        window._task.queued("waypoints")
+        window._task.bind_waypoints(7)
 
         # GUI 最后看到的 WAYPOINT 帧仍指向末点，因此是 1/2。
         to_last = replace(
@@ -1193,7 +1194,7 @@ def test_unknown_tag_service_rejection_is_visible_in_gui() -> None:
         response = Future()
         response.set_result(SimpleNamespace(accepted=False, message=message))
         pending = {ticket: (response, command, time.monotonic() + 6.0)}
-        controller._poll_pending_services(pending)
+        poll_services(pending, controller._command_results.record)
         window._refresh()
         _application().processEvents()
         assert pending == {}
@@ -1204,7 +1205,7 @@ def test_unknown_tag_service_rejection_is_visible_in_gui() -> None:
         assert "waypoints" not in window._pending_commands
         assert window.waypoints.send_button.isEnabled()
         assert window.waypoints.completed_count == 0
-        controller._poll_pending_services(pending)
+        poll_services(pending, controller._command_results.record)
         assert len(controller.results_after(0)) == 1
     finally:
         _close_window(window)
@@ -1332,7 +1333,8 @@ def test_resizing_and_observing_locked_route_never_changes_flight() -> None:
         assert not changes and panel.waypoints == points
 
         window.workspace.submitted(points, False)
-        window._waypoint_running = True
+        window._task.queued("waypoints")
+        window._task.discard("waypoints")
         panel.queue_progress(7, 2)
         panel.set_result("执行中", True)
         ros.current_snapshot = replace(
@@ -1437,16 +1439,16 @@ def test_upstream_search_uses_adapted_route_and_checks_before_takeoff() -> None:
         panel.tag_search.setChecked(True)
         window._handle_upstream_command(_inspection_command("03"))
         sequence = window._upstream_sequence
-        assert sequence.tag_search and not panel.tag_search.isChecked()
-        assert any(point.is_calibration for point in sequence.waypoints)
+        assert sequence.plan.tag_search and not panel.tag_search.isChecked()
+        assert any(point.is_calibration for point in sequence.plan.waypoints)
         ros.current_snapshot = replace(_operational_snapshot(armed=True), tag_search_protocol=1)
         ros.results.append(CommandResult(1, 1, "takeoff", True, "完成"))
         with patch.object(ros, "request_waypoints", return_value=2) as send:
             window._refresh()
-        assert send.call_args.args[0] == sequence.waypoints
-        assert send.call_args.args[4] == sequence.photo_nos
+        assert send.call_args.args[0] == sequence.plan.waypoints
+        assert send.call_args.args[4] == sequence.plan.photo_nos
         assert send.call_args.kwargs == {"tag_search": True}
-        assert ("mission", (2, "inspection", sequence.point_indexes)) in window._upstream.calls
+        assert ("mission", (2, "inspection", sequence.plan.point_indexes)) in window._upstream.calls
         with patch.object(ros, "request_waypoints", return_value=3) as return_home:
             assert window._start_return_sequence("return", ros.current_snapshot)
         assert "tag_search" not in return_home.call_args.kwargs
@@ -1503,7 +1505,7 @@ def test_inspection_wait_preserves_route_and_business_identity() -> None:
         window._refresh()
         assert ros.calls[-1][1][0] == frozen.waypoints
         assert ros.calls[-1][1][4] == frozen.photo_nos
-        assert window._upstream_sequence.point_indexes == frozen.point_indexes
+        assert window._upstream_sequence.plan.point_indexes == frozen.point_indexes
         canvas = window.preview.canvas
         canvas.grab()
         assert len(canvas.centers) == 5 and all(canvas.rect().contains(p.toPoint()) for p in canvas.centers)

@@ -9,6 +9,7 @@
 #include <limits>
 #include <vector>
 
+#include "onboard_control/line_reference.hpp"
 #include "onboard_control/reference_generator.hpp"
 #include "onboard_control/tag_search.hpp"
 
@@ -368,15 +369,14 @@ TEST(TagSearch, LastPointCanReturnOneMetreWithoutForwardClearance)
   tag::Parameters c{};
   c.limit = 1.12;
   c.margin = .12;
-  tag::Search last;
+  tag::Sweep last;
   last.bounds({0., 0., .75}, {6.06, 0., .75}, std::nullopt, c);
   EXPECT_DOUBLE_EQ(last.forward, 0.);
-  const auto stop = last.next_stop(c);
+  const auto stop = last.next_stop(c, 0., false);
   ASSERT_TRUE(stop);
   EXPECT_DOUBLE_EQ(*stop, -1.);
   EXPECT_DOUBLE_EQ(6.06 + *stop, 5.06);
-  last.nominal = *stop;
-  EXPECT_FALSE(last.next_stop(c));
+  EXPECT_FALSE(last.next_stop(c, *stop, false));
 }
 
 TEST(TagSearch, SweepUsesOneFixedAxisAndOnlyClearedSides)
@@ -384,26 +384,40 @@ TEST(TagSearch, SweepUsesOneFixedAxisAndOnlyClearedSides)
   tag::Parameters c{};
   c.limit = .6;
   c.margin = .06;
-  tag::Search turn;
+  tag::Sweep turn;
   turn.bounds({0., 0., 1.}, {0., -.4, 1.}, Eigen::Vector3d(1., -.4, 1.), c);
   EXPECT_EQ(turn.axis, -Eigen::Vector2d::UnitY());
-  EXPECT_NEAR(*turn.next_stop(c), -.34, 1.e-9);
-  turn.nominal = -.34;
-  EXPECT_FALSE(turn.next_stop(c));
-  tag::Search straight;
+  EXPECT_NEAR(*turn.next_stop(c, 0., false), -.34, 1.e-9);
+  EXPECT_FALSE(turn.next_stop(c, -.34, false));
+  tag::Sweep straight;
   straight.bounds({1., 0., 1.}, {0., 0., 1.}, Eigen::Vector3d(-.3, 0., 1.), c);
-  straight.evidence.seen_enroute = true;
-  EXPECT_NEAR(*straight.next_stop(c), -.54, 1.e-9);
-  straight.nominal = -.12;  // 停车后丢码，只继续当前侧剩余的范围。
-  EXPECT_NEAR(*straight.next_stop(c), -.54, 1.e-9);
-  straight.nominal = -.54;
-  EXPECT_NEAR(*straight.next_stop(c), .24, 1.e-9);
-  straight.nominal = .24;
-  EXPECT_FALSE(straight.next_stop(c));
-  tag::Search zero;
+  EXPECT_NEAR(*straight.next_stop(c, 0., true), -.54, 1.e-9);
+  // 停车后丢码，只继续当前侧剩余的范围。
+  EXPECT_NEAR(*straight.next_stop(c, -.12, true), -.54, 1.e-9);
+  EXPECT_NEAR(*straight.next_stop(c, -.54, true), .24, 1.e-9);
+  EXPECT_FALSE(straight.next_stop(c, .24, true));
+  tag::Sweep zero;
   c.clearance = .6;
   zero.bounds({0., 0., 1.}, {0., 0., 1.}, Eigen::Vector3d::UnitX(), c);
-  EXPECT_FALSE(zero.next_stop(c));
+  EXPECT_FALSE(zero.next_stop(c, 0., false));
+}
+
+TEST(TagSearch, RawEvidenceUsesArrivalAgeWithoutRequiringLineGeometry)
+{
+  tag::Evidence evidence;
+  line::Input input;
+  input.basis.known = input.raw_valid = true;
+  input.raw_ns = 1'000'000'000;
+  input.now_ns = input.raw_arrival_ns = 100'000'000'000;
+  input.goal.x() = std::numeric_limits<double>::quiet_NaN();
+  ASSERT_TRUE(evidence.append(input));
+  // 设备时间戳未变化时，重复回调不能刷新首个样本的到达时间。
+  input.now_ns += 500'000'000;
+  input.raw_arrival_ns = input.now_ns;
+  EXPECT_TRUE(evidence.append(input));
+  ++input.now_ns;
+  EXPECT_FALSE(evidence.append(input));
+  EXPECT_EQ(evidence.raw.size(), 1U);
 }
 
 TEST(TagSearch, MatchByAcquisitionIncludingDeviceUptimeAndRejectOldOrRepeatedFrames)

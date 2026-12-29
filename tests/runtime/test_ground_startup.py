@@ -6,6 +6,7 @@ import subprocess
 import sys
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -64,7 +65,16 @@ def test_saved_auto_connect_starts_full_workflow_with_saved_origin(tmp_path) -> 
         _close_window(window)
 
 
-def test_failed_first_connection_retries_and_simulation_stays_selected(tmp_path) -> None:
+@pytest.fixture
+def retry_clock(monkeypatch):
+    """前进到下一次重试，无需直接覆盖会话中的退避记录。"""
+    clock = SimpleNamespace(now=10.)
+    clock.monotonic = lambda: clock.now
+    monkeypatch.setattr("ground_station_core.qt_ui.main_window.time", clock)
+    return clock
+
+
+def test_failed_first_connection_retries_and_simulation_stays_selected(tmp_path, retry_clock) -> None:
     """飞机晚开机时失败后继续重试，仿真运行期间不切换到实机。"""
     environment = _FakeEnvironment()
     window, ros = _startup_window(tmp_path / "startup.json", environment)
@@ -83,11 +93,11 @@ def test_failed_first_connection_retries_and_simulation_stays_selected(tmp_path)
         assert len(attempts) == 1 and not window._environment_active
         window._auto_connect_hardware()
         assert len(attempts) == 1
-        window._auto_connect_next_attempt = 0
+        retry_clock.now += 5.
         window._auto_connect_hardware()
         assert len(attempts) == 2 and window._environment_active
         window._connection_mode = "simulation"
-        window._auto_connect_next_attempt = 0
+        retry_clock.now += 5.
         window._auto_connect_hardware()
         assert len(attempts) == 2 and not ros.calls
     finally:
@@ -95,7 +105,7 @@ def test_failed_first_connection_retries_and_simulation_stays_selected(tmp_path)
 
 
 @pytest.mark.parametrize("auto_connect", [False, True])
-def test_returning_link_maintains_origin_only_after_disarm(tmp_path, auto_connect) -> None:
+def test_returning_link_maintains_origin_only_after_disarm(tmp_path, auto_connect, retry_clock) -> None:
     """已有会话恢复不依赖首次自动连接开关，维护成功前禁止再次起飞。"""
     environment = _FakeEnvironment()
     window, ros = _startup_window(tmp_path / "startup.json", environment)
@@ -114,7 +124,7 @@ def test_returning_link_maintains_origin_only_after_disarm(tmp_path, auto_connec
         if not auto_connect:
             assert not window._environment_active and environment.last_origin is None
             window._connect_hardware_workflow()
-        window._auto_connect_next_attempt = 0
+        retry_clock.now += 5.
         ros.current_snapshot = replace(ros.current_snapshot, onboard_available=False)
         # 10 Hz 刷新须立即锁住恢复状态，不能等待较慢的自动连接定时器。
         window._refresh()
@@ -141,7 +151,7 @@ def test_returning_link_maintains_origin_only_after_disarm(tmp_path, auto_connec
         assert window._environment_active and window._connection_mode == "hardware"
         assert window._auto_reconnect_required
         assert not window.operations.takeoff_button.isEnabled()
-        window._auto_connect_next_attempt = 0
+        retry_clock.now += 5.
         window._auto_connect_hardware()
         assert len(maintenance_attempts) == 2
         assert not window._auto_reconnect_required and not ros.calls
@@ -323,6 +333,25 @@ print(GroundStationWindow.__module__, active_theme.__name__)
         env={**os.environ, "GROUND_STATION_UI": "legacy"}, cwd=startup.PROJECT_ROOT, text=True,
     )
     assert output.strip() == "ground_station_core.qt_ui.main_window ground_station_core.qt_ui.theme"
+
+
+def test_media_tools_use_station_theme_without_loading_the_flight_window():
+    """独立媒体工具可复用同一主题，只有索取主窗时才组装飞行客户端。"""
+    check = """
+import sys
+from ground_station_core.qt_ui import active_theme, theme
+from video_service import file_manager_app
+from video_service.camera_app import downcam_panel, live_view, panel
+assert active_theme is theme is live_view.active_theme is downcam_panel.active_theme is file_manager_app.active_theme
+assert not set(sys.modules).intersection({
+    "ground_station_core.qt_ui.main_window", "ground_station_core.environment",
+    "ground_station_core.ros_controller", "ground_station_core.upstream.service",
+})
+from ground_station_core.qt_ui import GroundStationWindow
+from ground_station_core.qt_ui.main_window import GroundStationWindow as Window
+assert GroundStationWindow is Window
+"""
+    subprocess.run([sys.executable, "-B", "-c", check], cwd=startup.PROJECT_ROOT, check=True)
 
 
 def test_removed_window_is_not_a_launch_option():

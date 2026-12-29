@@ -5,6 +5,7 @@
 #include <gtest/gtest.h>
 
 #include <cmath>
+#include <limits>
 
 #include "onboard_control/dob_controller.hpp"
 
@@ -230,6 +231,59 @@ TEST(DobController, GainProfileSwitchPreservesHoverThrottleAndRejectsInvalidValu
   low_bandwidth.wn_xy = -1.0;
   EXPECT_FALSE(controller.set_gain_profile(low_bandwidth));
   EXPECT_DOUBLE_EQ(controller.hover_throttle(), 0.42);
+}
+
+/** Reject a bad gain or velocity before changing any observer, actuator or slew history. */
+TEST(DobController, RejectedGainSwitchDoesNotChangeSubsequentOutputs)
+{
+  ControllerParameters base;
+  base.max_jerk_xy = base.max_jerk_z = 1.0;
+  DobController running(base);
+  VehicleKinematics state;
+  state.velocity = Eigen::Vector3d(.1, -.1, .2);
+  ControlReference reference;
+  reference.position = Eigen::Vector3d(.7, -.2, 1.);
+  for (int i = 0; i < 30; ++i) {
+    running.compute(state, reference, .01, true, true);
+  }
+  ASSERT_GT(running.disturbance().norm(), 0.0);
+  const auto reject = [&](const ControllerParameters & profile, const Eigen::Vector3d * velocity) {
+      auto expected = running;
+      auto actual = running;
+      ASSERT_FALSE(actual.set_gain_profile(profile, velocity));
+      for (const double dt : {.005, .02, .01}) {
+        const auto before = expected.compute(state, reference, dt, true, true);
+        const auto after = actual.compute(state, reference, dt, true, true);
+        ASSERT_TRUE(before.valid && after.valid);
+        EXPECT_EQ(after.disturbance, before.disturbance);
+        EXPECT_EQ(after.acceleration, before.acceleration);
+        EXPECT_EQ(after.mapped_acceleration, before.mapped_acceleration);
+        EXPECT_EQ(after.attitude.coeffs(), before.attitude.coeffs());
+        EXPECT_EQ(after.thrust, before.thrust);
+      }
+    };
+  using Gains = ControllerParameters;
+  const auto nan = std::numeric_limits<double>::quiet_NaN();
+  const auto infinity = std::numeric_limits<double>::infinity();
+  for (auto gain : {&Gains::wn_xy, &Gains::wn_z, &Gains::zeta_xy, &Gains::zeta_z,
+    &Gains::observer_xy, &Gains::observer_z})
+  {
+    auto profile = base;
+    for (const double value : {-1., infinity, -infinity, nan}) {
+      profile.*gain = value;
+      reject(profile, nullptr);
+      reject(profile, &state.velocity);
+    }
+    profile.*gain = 0.;
+    if (gain == &Gains::observer_xy || gain == &Gains::observer_z) {
+      auto allowed = running;
+      EXPECT_TRUE(allowed.set_gain_profile(profile, &state.velocity));
+    } else {
+      reject(profile, &state.velocity);
+    }
+  }
+  const Eigen::Vector3d invalid_velocity(.1, nan, .2);
+  reject(base, &invalid_velocity);
 }
 
 TEST(DobController, ContinuousGainSwitchPreservesDisturbanceAndPreviousInputWhileMoving)

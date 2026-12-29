@@ -1,6 +1,6 @@
 """离线对照专项核心源码的状态写入与依赖。默认读工作树，--rev 指定提交，--json 展开明细。
 
-Python 不计容器原位变更。C++ 词法近似不推断别名、宏展开或参数回写。
+Python 单列可能的容器变更。C++ 词法近似不推断别名、宏展开或参数回写。
 仅衡量源码中可见的关系，不执行产品代码，不推断运行时调用或并发安全。
 """
 from __future__ import annotations
@@ -23,7 +23,7 @@ SOURCE_DIRS = {
     "ground_station_core": ".py", "ground_station_core/qt_ui": ".py",
     "ground_station_core/upstream": ".py", "correction_service/correction_service": ".py",
     "video_service": ".py", "video_service/camera_app": ".py",
-    HEADER_DIR: ".hpp", "src/onboard_control/src": ".cpp",
+    HEADER_DIR: ".hpp", "src/onboard_control/src": (".cpp", ".hpp"),
 }
 # 摘要关注 V5 和共享业务。明细保留所有类，便于检查拆分后写入是否转移。
 FOCUS = {
@@ -34,6 +34,18 @@ FOCUS = {
     "CorrectionServiceNode": "_saved_candidate",
     "CameraController": "_last_error",
     "GroundMedia": "_stream_error",
+    "StationTask": None, "FlightSequence": None, "Inspection": None,
+    "CommandResults": None, "ControlLease": None, "CommandTransport": None,
+    "RosSession": None, "RosConnection": None, "VehicleTelemetry": None,
+    "JobLifecycle": None, "ApplicationAttempt": None, "CalibrationSession": None,
+    "CalibrationWindow": None, "SamplingRun": None,
+    "RecordingSession": None, "DeliveryLedger": None, "ArchiveJobs": None,
+    "StreamProcesses": None, "CaptureRun": None, "UploadIndex": None,
+}
+# 只作为复核线索。同名业务方法也会命中，不能当作已证实的容器写入。
+MUTATORS = {
+    "add", "append", "appendleft", "clear", "discard", "extend", "extendleft", "insert",
+    "pop", "popleft", "popitem", "remove", "reverse", "setdefault", "sort", "update",
 }
 
 
@@ -48,7 +60,8 @@ def sources(rev):
     files = {}
     for name in git(*command, "--", *SOURCE_DIRS).split("\0"):
         path = Path(name)
-        if path.suffix != SOURCE_DIRS.get(path.parent.as_posix()) or path.name.startswith("legacy_"):
+        suffixes = SOURCE_DIRS.get(path.parent.as_posix(), ())
+        if not suffixes or not path.name.endswith(suffixes) or path.name.startswith("legacy_"):
             continue
         if rev:
             files[name] = git("cat-file", "blob", f"{commit}:{name}")
@@ -91,6 +104,7 @@ def scope_audit(scope):
     """直接赋值或删除按方法去重，构造方法只计属性。另列外部私有写入、嵌套状态和窗口依赖。"""
     methods = [n for n in scope.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
     writers, nested, private, window = (defaultdict(set) for _ in range(4))
+    external, containers = defaultdict(set), defaultdict(set)
     for method in methods:
         # 只识别 win = self.window 这样的局部别名，不做跨方法数据流推断。
         nodes = list(method_nodes(method))
@@ -106,6 +120,16 @@ def scope_audit(scope):
             and stores[n.targets[0].id] == 1 and isinstance(n.value, ast.Attribute)
         }
         for node in nodes:
+            if isinstance(node, ast.Subscript) and isinstance(node.ctx, (ast.Store, ast.Del)):
+                owner = receiver(node.value)
+            elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in MUTATORS:
+                owner = receiver(node.func.value)
+            else:
+                owner = ""
+            if owner:
+                owner = aliases.get(owner, owner)
+                if owner.startswith("self."):
+                    containers[owner].add(method.name)
             if not isinstance(node, ast.Attribute):
                 continue
             owner = receiver(node.value)
@@ -124,6 +148,8 @@ def scope_audit(scope):
                     private[key].add(method.name)
                 if owner.startswith("self.") and method.name != "__init__":
                     nested[key].add(method.name)
+                if not owner.startswith("self.") and not owner.startswith("<?>"):
+                    external[key].add(method.name)
     return {
         "methods": len(methods),
         "annotations": sum(isinstance(n, ast.AnnAssign) for n in scope.body),
@@ -132,6 +158,8 @@ def scope_audit(scope):
         "nested_writes": nested,
         "nested_multi_writer_count": sum(len(names) >= 2 for names in nested.values()),
         "private_writes": private,
+        "external_writes": external,
+        "container_edits": containers,
         "window_members": window,
     }
 
@@ -152,6 +180,7 @@ WRITE = re.compile(
     r"(?:\+\+|--|(?:[+\-*/%&|^]|<<|>>)?=(?!=)|\.\s*(?:setZero|setConstant|clear|reset)\s*\()"
 )
 PREFIX = re.compile(r"(?:\+\+|--)\s*" + TARGET)
+OWNER_CALL = re.compile(TARGET + r"\s*(?:\.|->)\s*(\w+)\s*\(")
 
 
 def method_bodies(source):
@@ -180,6 +209,7 @@ def cpp_audit(files):
     fields = set(re.findall(FIELD, clean[NODE_HEADER]))
     uses = {name: set() for name in fields}
     writers = {name: set() for name in fields}
+    calls = {name: defaultdict(set) for name in fields}
     for path, source in clean.items():
         if not path.endswith(".cpp"):
             continue
@@ -189,10 +219,36 @@ def cpp_audit(files):
             definitions.setdefault(path, []).append(method)
             for field in fields.intersection(WRITE.findall(body) + PREFIX.findall(body)):
                 writers[field].add(method)
+            for field, operation in OWNER_CALL.findall(body):
+                if field in calls:
+                    calls[field][operation].add(method)
     return {
         "definitions": definitions, "uses": uses, "writers": writers, "includes": includes,
+        "owner_calls": calls,
         "multi_cpp_count": sum(len(paths) >= 2 for paths in uses.values()),
     }
+
+
+def source_dependencies(python, headers):
+    """只列清点范围内可定位的直接 import/include，含条件导入，未模拟插件或隐式加载。"""
+    graph = {path: set() for path in (*python, *headers)}
+    modules = {}
+    for path in python:
+        module = ".".join(Path(path).with_suffix("").parts).removeprefix("correction_service.")
+        modules[module.removesuffix(".__init__")] = path
+    for path, imports_used in python.items():
+        for symbol in imports_used:
+            target = modules.get(symbol) or modules.get(symbol.rpartition(".")[0])
+            if target and target != path:
+                graph[path].add(target)
+    for path, names in headers.items():
+        for name in names:
+            for root in (Path(path).parent, Path(HEADER_DIR).parent):
+                target = (root / name).as_posix()
+                if target in headers:
+                    graph[path].add(target)
+                    break
+    return graph
 
 
 def audit(files):
@@ -206,14 +262,16 @@ def audit(files):
         dependencies[path] = imports(path, tree)
         # 抽成普通函数后仍可见外部写入和反向依赖。
         module = scope_audit(tree)
-        if module["private_writes"] or module["window_members"]:
+        if module["external_writes"] or module["private_writes"] or module["window_members"]:
             functions[path] = module
         for cls in tree.body:
             if isinstance(cls, ast.ClassDef):
                 classes[f"{path}:{cls.name}"] = scope_audit(cls)
+    native = cpp_audit(cpp) if cpp else {}
     return {
         "classes": classes, "functions": functions, "imports": dependencies,
-        "cpp": cpp_audit(cpp) if cpp else {},
+        "cpp": native,
+        "dependencies": source_dependencies(dependencies, native.get("includes", {})),
     }
 
 
@@ -227,7 +285,8 @@ def summary(report):
         window = info["window_members"]
         print(f"{key} 方法={info['methods']} 注解字段={info['annotations']} 直接属性={len(writers)}"
               f" 非构造多写者属性={info['multi_writer_count']} 嵌套多写者属性={info['nested_multi_writer_count']}"
-              f" 外部私有写入={len(info['private_writes'])}"
+              f" 外部属性写入={len(info['external_writes'])} 外部私有写入={len(info['private_writes'])}"
+              f" 容器变更线索={len(info['container_edits'])}"
               f" 窗口成员={len(window)}（私有 {sum(k.startswith('_') for k in window)}）")
         if field:
             print(f"  {field} 写入方法={len(writers[field]) if field in writers else '未找到'}")
@@ -244,6 +303,10 @@ def summary(report):
             continue
         names = cpp["writers"][field]
         print(f"  {field} cpp={len(cpp['uses'][field])} 写入方法={len(names)} {', '.join(sorted(names))}")
+    for field in ("flight_", "reference_state_", "segment_", "waypoint_task_", "calibration_", "authority_"):
+        if field in cpp["uses"]:
+            print(f"  {field} cpp={len(cpp['uses'][field])} 直接写入方法={len(cpp['writers'][field])}"
+                  f" 调用操作={len(cpp['owner_calls'][field])}（含只读）")
 
 
 def main():

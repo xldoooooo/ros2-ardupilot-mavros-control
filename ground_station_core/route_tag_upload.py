@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import math
 import time
+from collections.abc import Callable
 
 from .config import INTERFACE_VERSION, TAG_SEARCH_PROTOCOL
 from .models import CommandRequest, FlightMode, VehicleSnapshot
 from .waypoint_io import RouteTag, WaypointCollection
+from .waypoint_submission import validate_route_tags
 
 _STATUS = "/correction_service/status"
 _SERVICE = "/correction_service/configure_tags"
@@ -15,21 +17,23 @@ _SERVICE = "/correction_service/configure_tags"
 _TIMEOUT = 6.0
 
 
-def validate_route_tags(points: WaypointCollection, tags: dict[int, RouteTag]) -> None:
-    """纯 ID 文件沿用缓存。只要提供一份位姿，就必须完整覆盖本航线的校准 ID。"""
-    if not tags:
-        return
-    required = {p.calibration_tag_id for p in points if p.is_calibration}
-    if required != tags.keys():
-        missing = sorted(required - tags.keys())
-        if missing:
-            raise ValueError(f"航线缺少 Tag {missing} 的完整配置，不能混用机载缓存")
-        raise ValueError("航线含未引用的 Tag 配置")
-    for tag_id, tag in tags.items():
-        try:
-            tag.validate()
-        except ValueError as exc:
-            raise ValueError(f"Tag {tag_id}：{exc}") from exc
+def route_tag_payload(
+    points: WaypointCollection, tags: dict[int, RouteTag], snapshot: VehicleSnapshot, *, hardware: bool,
+) -> dict:
+    """在排队前固定待保存的配置、CSV 和飞行快照，不复用编辑器可变表。"""
+    if not hardware:
+        raise ValueError("航线 Tag 只能写入当前实机会话")
+    tags = dict(tags)
+    validate_route_tags(points, tags)
+    try:
+        from correction_service.config import TagPose, format_tag_csv
+    except ImportError as exc:
+        raise ValueError(f"无法加载机载标记表格式：{exc}") from exc
+    csv_text = format_tag_csv({
+        key: TagPose(key, tag.x, tag.y, tag.z, math.radians(tag.yaw_deg), tag.size_m)
+        for key, tag in tags.items()
+    })
+    return {"route_tags": tags, "tag_csv": csv_text, "tag_snapshot": snapshot}
 
 
 def _check_flight(previous: VehicleSnapshot, current: VehicleSnapshot) -> None:
@@ -168,3 +172,64 @@ class RouteTagUpload:
         if not self.future.done():
             return False
         return self._verify(self.future.result(), status)
+
+
+class RouteTagTransfer:
+    """一个 ROS 连接最多等待一份 Tag 保存。只有同一命令核对成功才可续发航点。"""
+
+    def __init__(self, node, source: str, events, results):
+        self._node = node
+        self._source = source
+        self._events = events
+        self._results = results
+        self._upload: RouteTagUpload | None = None
+
+    @property
+    def active(self) -> bool:
+        return self._upload is not None
+
+    def start(self, command: CommandRequest) -> None:
+        self._upload = RouteTagUpload(self._node, command, self._source)
+
+    def disconnect(self) -> None:
+        """上下文结束后不再驱动 future，节点统一销毁所属 ROS 实体。"""
+        upload, self._upload = self._upload, None
+        if upload is not None:
+            self._results.record(upload.command.ticket, "waypoints", False, "连接结束，Tag 未核对，航点未发送")
+
+    def next_command(
+        self, queued: CommandRequest | None, *, hardware: bool, enabled: bool,
+        waypoint_client, read_snapshot: Callable[[], VehicleSnapshot],
+    ) -> tuple[CommandRequest | None, bool]:
+        """返回本轮可发送的命令和核对标记。接管命令先中断旧票，再走完整门控。"""
+        upload = self._upload
+        if upload is None:
+            return queued, False
+        command = queued if queued is not None else upload.command
+        verified = False
+        try:
+            if command is not upload.command:
+                raise ValueError("已被新命令接管")
+            if not enabled or not hardware:
+                raise ValueError("实机控制会话已结束")
+            if not waypoint_client.service_is_ready():
+                raise ValueError("机载航点服务不可用")
+            snapshot = read_snapshot()
+            if command.argument.get("tag_search") and (reason := snapshot.tag_search_error()):
+                raise ValueError(reason)
+            if not upload.poll(snapshot):
+                return None, False
+        except Exception as exc:  # ROS future 与服务发现失败均不得续发航点。
+            hint = "，请核对机载缓存" if upload.future is not None else ""
+            self._results.record(upload.command.ticket, "waypoints", False, f"Tag 下发中止，航点未发送：{exc}{hint}")
+        else:
+            verified = True
+            self._events.info("waypoints", f"已核对机载缓存的 {len(upload.tags)} 个 Tag，提交航点")
+        self._upload = None
+        try:
+            upload.close()
+        except Exception as exc:  # 清理异常不得阻止接管命令。
+            self._events.warn("waypoints", f"清理 Tag 客户端失败：{exc}")
+        if command is upload.command and not verified:
+            return None, False
+        return command, verified

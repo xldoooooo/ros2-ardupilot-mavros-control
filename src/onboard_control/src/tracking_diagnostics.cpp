@@ -61,11 +61,11 @@ void OnboardControlNode::capture_tracking_sample(
   sample.sequence = ++tracking_sequence_;
   sample.monotonic_s = std::chrono::duration<double>(now.time_since_epoch()).count();
   sample.dt_s = dt_seconds;
-  sample.pose_age_s = std::chrono::duration<double>(now - last_pose_time_).count();
-  sample.velocity_age_s = std::chrono::duration<double>(now - last_velocity_time_).count();
-  sample.control_mode = control_mode_;
+  sample.pose_age_s = std::chrono::duration<double>(now - measurements_.pose().received).count();
+  sample.velocity_age_s = std::chrono::duration<double>(now - measurements_.velocity().received).count();
+  sample.control_mode = flight_.mode_code();
   sample.tracking_controller = static_cast<std::uint8_t>(active_tracking_controller_);
-  sample.calibration_active = calibration_stage_ != CalibrationStage::kIdle;
+  sample.calibration_active = calibration_.active();
   sample.acceleration_feedforward = feedforward;
   sample.output_jerk = output_jerk;
   // Copy ENU vectors without converting through task/map coordinates.
@@ -74,20 +74,22 @@ void OnboardControlNode::capture_tracking_sample(
     };
   vector(sample.position, state.position);
   vector(sample.velocity, state.velocity);
-  vector(sample.reference_position, reference_.position);
-  vector(sample.reference_velocity, reference_.velocity);
-  vector(sample.reference_acceleration, reference_.acceleration);
+  const auto & reference = reference_state_.current();
+  vector(sample.reference_position, reference.position);
+  vector(sample.reference_velocity, reference.velocity);
+  vector(sample.reference_acceleration, reference.acceleration);
   vector(sample.disturbance, output.disturbance);
   vector(sample.controller_acceleration, output.acceleration);
   vector(sample.mapped_acceleration, output.mapped_acceleration);
   tf2::Quaternion attitude;
-  attitude.setRPY(roll_, pitch_, yaw_);
+  const auto & angles = measurements_.attitude();
+  attitude.setRPY(angles.roll, angles.pitch, angles.yaw);
   sample.attitude = tf2::toMsg(attitude);
   sample.attitude_setpoint.x = output.attitude.x();
   sample.attitude_setpoint.y = output.attitude.y();
   sample.attitude_setpoint.z = output.attitude.z();
   sample.attitude_setpoint.w = output.attitude.w();
-  sample.reference_yaw = reference_.yaw;
+  sample.reference_yaw = reference.yaw;
   sample.thrust = output.thrust;
   sample.hover_throttle = controller_.hover_throttle();
   const auto & profile = active_tracking_controller_ == TrackingControllerType::kTrajectoryPdDob ?

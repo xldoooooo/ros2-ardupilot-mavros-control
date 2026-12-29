@@ -124,7 +124,7 @@ def test_simulation_skips_takeoff_confirmation_but_hardware_keeps_it() -> None:
         window._takeoff()
         assert ros.calls == [("takeoff", (0.5, 0, 2, 1))]
 
-        window._pending_commands.clear()
+        window._task.discard("takeoff")
         window._connection_mode = "hardware"
         window._refresh()
         window._confirm_action = lambda *_args, **_kwargs: False
@@ -151,7 +151,7 @@ def test_simulation_skips_land_confirmation_but_hardware_keeps_it() -> None:
         window._land()
         assert ros.calls == [("land", None)]
 
-        window._pending_commands.clear()
+        window._task.discard("land")
         window._connection_mode = "hardware"
         window._refresh()
         window._confirm_action = lambda *_args, **_kwargs: False
@@ -916,10 +916,12 @@ def test_reboot_fcu_confirmation_and_ground_gates() -> None:
         assert not window.reboot_fcu_button.isEnabled()
         window._connection_mode = "hardware"
 
-        window._waypoint_running = True
+        window._task.queued("waypoints")
+        window._task.discard("waypoints")  # 仅靠运行状态也要保持互锁。
+        assert not window._pending_commands
         window._refresh()
         assert not window.reboot_fcu_button.isEnabled()
-        window._waypoint_running = False
+        assert window._task.interrupt_waypoints(None)
         window._refresh()
         assert window.reboot_fcu_button.isEnabled()
 

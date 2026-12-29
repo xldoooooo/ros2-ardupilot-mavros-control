@@ -8,6 +8,7 @@ import json
 import math
 import subprocess
 import shutil
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -29,7 +30,7 @@ from correction_service.geometry import (
 )
 from correction_service.journal import JobJournal
 
-from correction_service.config import load_config
+from correction_service.config import load_config, save_tag_config
 
 # Source configuration baseline copied into temporary test profiles.
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -69,6 +70,32 @@ def test_shared_odin_geometry_changes_reference_and_fingerprint(tmp_path: Path) 
     odin_path.unlink()
     with pytest.raises(ValueError, match="odin_extrinsics.yaml"):
         load_config(root)
+
+
+def test_tag_snapshot_is_installed_only_after_atomic_replace(tmp_path, monkeypatch):
+    """Tag 更新失败保留旧配置和文件，成功时规范化 CSV 与重载指纹一致。"""
+    root = tmp_path / "correction"
+    shutil.copytree(CONFIG_DIR, root)
+    shutil.copy2(CONFIG_DIR.parent / "odin_extrinsics.yaml", tmp_path / "odin_extrinsics.yaml")
+    config = load_config(root)
+    path = root / "tag_pose.csv"
+    original = path.read_bytes()
+    text = "tag_id,x,y,z,yaw_deg,size_m\n9,2,0,0,90,0.2\n5,1,0,0,0,0.1\n"
+
+    def fail_replace(temporary, target):
+        assert target == path and temporary.parent == root
+        raise OSError("synthetic replace failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "replace", fail_replace)
+        with pytest.raises(OSError, match="synthetic replace failure"):
+            save_tag_config(config, text)
+    assert path.read_bytes() == original and not list(root.glob(".tag_pose-*"))
+    updated = save_tag_config(config, text)
+    assert updated is not config and updated.camera is config.camera
+    assert updated.config_fingerprint != config.config_fingerprint
+    assert updated.config_fingerprint == load_config(root).config_fingerprint
+    assert path.read_text().splitlines()[1:] == ["5,1.0,0.0,0.0,0.0,0.1", "9,2.0,0.0,0.0,90.0,0.2"]
 
 
 def test_job_journal_emits_strict_json_for_unavailable_metrics(tmp_path: Path) -> None:
@@ -402,6 +429,56 @@ def test_detector_pnp_accounts_for_distortion_without_double_correction() -> Non
     assert np.allclose(
         detected.camera_from_tag_standard[:3, :3], detected_rotation, atol=1e-10
     )
+
+
+@pytest.mark.parametrize("first", [False, True])
+def test_quality_snapshot_tracks_processing_and_sample_windows_separately(first):
+    """无效检测仅更新耗时；成功、FIFO 淘汰和重置均产生独立的样本快照。"""
+    config = load_config(CONFIG_DIR)
+    quality = replace(config.quality, minimum_samples=8, rolling_window_samples=10)
+    estimator = CorrectionEstimator(quality, config.keyframe, first_calibration=first)
+    previous = estimator.snapshot()
+    for i in range(13):
+        stamp = (i + 1) * 100_000_000
+        estimator.record_processing(stamp, float(i))
+        before = estimator.snapshot()
+        assert before.processing_time_ms == i / 2
+        assert before.processing_rate_hz == (10.0 if i else 0.0)
+        assert replace(before, processing_rate_hz=previous.processing_rate_hz,
+                       processing_time_ms=previous.processing_time_ms) == previous
+        sample = CorrectionSample(
+            stamp, i * 0.0001, 0.0, 0.0, 0.0, 0.25, 1.0, "header", float(i),
+            odin_tag_x_m=i * 0.0001, odin_tag_y_m=0.0,
+        )
+        current = estimator.add(sample)
+        assert current.capture_end_ns == stamp
+        assert current.capture_start_ns == max(1, i - 8) * 100_000_000
+        assert current.window_samples == min(i + 1, 10)
+        assert current.processing_time_ms == before.processing_time_ms
+        assert current == estimator.snapshot()
+        previous = current
+    with pytest.raises(ValueError, match="非有限"):
+        estimator.add(replace(sample, x_m=math.nan))
+    assert estimator.snapshot() == previous
+    estimator.reset()
+    assert estimator.snapshot() == CorrectionEstimator(quality, config.keyframe).snapshot()
+
+
+def test_processing_only_frames_do_not_repeat_sample_statistics():
+    """用时间块统计次数验证复用边界，避免依赖主机速度。"""
+    from unittest.mock import patch
+
+    config = load_config(CONFIG_DIR)
+    estimator = CorrectionEstimator(config.quality, config.keyframe)
+    sample = CorrectionSample(1, 0.0, 0.0, 0.0, 0.0, 0.25, 1.0, "header", 1.0, 1.5, 2.5)
+    with patch.object(estimator, "_effective_sigma", wraps=estimator._effective_sigma) as sigma:
+        estimator.add(sample)
+        for stamp in (2, 3, 4):
+            estimator.record_processing(stamp, 2.0)
+            assert estimator.snapshot().capture_end_ns == 1
+        assert sigma.call_count == 1
+        assert estimator.add(replace(sample, stamp_ns=5)).capture_end_ns == 5
+        assert sigma.call_count == 2
 
 
 def test_estimator_converges_across_yaw_wrap_only_after_all_gates() -> None:

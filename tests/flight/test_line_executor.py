@@ -1,5 +1,6 @@
 """Exercise the production executor on localhost without a camera or a vehicle."""
 # ruff: noqa: F401,F811  # pytest resolves the two imported fixtures by parameter name.
+import json
 import os
 import sys
 import time
@@ -19,6 +20,7 @@ WORKER = {"line_follow_worker": str(DOUBLE), "waypoint_hold_seconds": .12}
 def worker_files(tmp_path, monkeypatch):
     """The double uses this fixture's project interpreter and private traces."""
     monkeypatch.setenv("PATH", str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"])
+    monkeypatch.setenv("PYTHONPATH", str(DOUBLE.parents[2]), prepend=os.pathsep)
     monkeypatch.setenv("TEST_LINE_DIR", str(tmp_path))
     (tmp_path / "mode").write_text("ok")
     (tmp_path / "events").touch()
@@ -43,6 +45,39 @@ def basis(h):
     h.spin(.1)
 
 
+@pytest.mark.parametrize("avoidance_node", [WORKER], indirect=True)
+def test_line_raw_clock_and_extnav_basis_are_independent_of_search_speed(calibration_node, monkeypatch):
+    """Same-epoch stale raw is unusable. Device time still needs a matching extnav sample."""
+    from builtin_interfaces.msg import Time
+
+    h = calibration_node
+    raw = next(pub for pub in h.node.publishers if pub.topic_name == "/odin1/odometry_highfreq")
+    publish = raw.publish
+    offset = 0
+
+    def shift_header(message):
+        # Other streams share the original timestamp object in the fixture.
+        stamp = message.header.stamp
+        message.header.stamp = Time(sec=stamp.sec - offset, nanosec=stamp.nanosec)
+        publish(message)
+
+    monkeypatch.setattr(raw, "publish", shift_header)
+    h.raw_body_velocity = (float("nan"), 0., 0.)  # Tag requires this velocity. Line geometry does not.
+    basis(h)
+    assert submit(h, [point(3., calibration=False)]).accepted
+    h.until(lambda: h.status[-1].target_position.y > .04)
+    offset = 2  # Beyond the pose deadline but within the same clock epoch.
+    waiting = "等待连续 raw 与有效 extnav 基准"
+    h.until(lambda: waiting in h.status[-1].line_follow_detail)
+    offset = 20  # Different epoch, so callback arrival supplies freshness.
+    h.until(lambda: "巡线观测" in h.status[-1].line_follow_detail)
+    h.extnav.final_sample_revision += 1
+    h.until(lambda: waiting in h.status[-1].line_follow_detail)
+    h.extnav.revision = h.extnav.final_sample_revision
+    h.until(lambda: "巡线观测" in h.status[-1].line_follow_detail)
+    assert not h.land_calls and not any(r.final for r in h.results)
+
+
 @pytest.mark.parametrize("avoidance_node", [{"line_follow_worker": str(DOUBLE.with_suffix(".missing"))}],
                          indirect=True)
 def test_missing_program_keeps_original_waypoint(avoidance_node):
@@ -56,6 +91,29 @@ def test_missing_program_keeps_original_waypoint(avoidance_node):
     h.until(lambda: any(r.final and r.command == "waypoints" and
                         r.status == CommandResult.STATUS_SUCCEEDED for r in h.results))
     h.until(lambda: not h.status[-1].line_follow_detail)
+
+
+@pytest.mark.parametrize("avoidance_node", [WORKER], indirect=True)
+def test_synthetic_vision_proposal_round_trips_through_controller(calibration_node, worker_files):
+    """Adoption echoes the raw fit, while the estimator commits its own full proposal."""
+    from guided_interfaces.srv import FlightCommand
+    from tests.support.line_geometry import state
+
+    h = calibration_node
+    basis(h)
+    (worker_files / "mode").write_text("vision")
+    assert submit(h, [point(3., calibration=False)]).accepted
+    events = worker_files / "events"
+    h.until(lambda: "echo" in events.read_text())
+    initial, proposal, seed, history = json.loads((worker_files / "echo").read_text())
+    assert json.loads(initial).keys() == state(0).keys()
+    assert initial == json.dumps(json.loads(initial), sort_keys=True, separators=(",", ":"))
+    assert history == proposal
+    assert "tape_width_m" not in seed
+    assert proposal == {**seed, "tape_width_m": .025}
+    assert h.command(FlightCommand.Request.COMMAND_CANCEL).accepted
+    h.until(lambda: "close" in events.read_text())
+    assert not h.land_calls
 
 
 @pytest.mark.parametrize("avoidance_node", [dict(WORKER, waypoint_tolerance=.10)], indirect=True)
@@ -140,6 +198,8 @@ def test_worker_missing_planner_cancel_and_replacement(calibration_node, worker_
 
 @pytest.mark.parametrize("avoidance_node", [WORKER], indirect=True)
 @pytest.mark.parametrize("fault,why", [("late", "过期"), ("repeat", "乱序"), ("crash", "退出"),
+                                       ("bad_json", "格式错误"), ("bad_shape", "格式错误"),
+                                       ("boundary", "boundary"), ("oversize", "停滞"),
                                        ("config", "标定无效"), ("stall", "停滞")])
 def test_faults_do_not_block_executor(calibration_node, worker_files, fault, why):
     """Slow, invalid or failed optional vision does not prevent movement or cancel."""

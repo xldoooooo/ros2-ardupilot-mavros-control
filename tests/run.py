@@ -17,6 +17,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from tests.impact import CHECKS, CPP_TESTS, GROUPS, IGNORED, RULES, SELF_TESTS
+from tests.architecture_audit import SOURCE_DIRS
 
 
 def matching_rules(path: str) -> list[tuple[str, tuple[str, ...]]]:
@@ -220,6 +221,10 @@ def main() -> int:
         self_checks.add("tests/test_build_native.py")
     if any(path in changed for path in ("tests/architecture_audit.py", "tests/test_architecture_audit.py")):
         self_checks.add("tests/test_architecture_audit.py")
+    if "tests/test_architecture_boundaries.py" in changed or any(
+        path.endswith(SOURCE_DIRS.get(Path(path).parent.as_posix(), ())) for path in changed
+    ):
+        self_checks.add("tests/test_architecture_boundaries.py")
     if self_checks:
         # 产品的 -k/-m/路径过滤不能排除入口自身检查。
         plan.insert(0, python_command(sorted(self_checks), [], "all"))

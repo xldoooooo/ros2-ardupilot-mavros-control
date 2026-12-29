@@ -1,0 +1,338 @@
+/** @file test_calibration_state.cpp
+ * @brief Exercise calibration events with explicit clocks and no node, executor or devices.
+ */
+#include <chrono>
+#include <cmath>
+#include <limits>
+#include <gtest/gtest.h>
+
+#include "onboard_control/calibration_run.hpp"
+#include "onboard_control/calibration_evidence.hpp"
+#include "onboard_control/calibration_hold.hpp"
+
+namespace onboard_control
+{
+namespace
+{
+using namespace std::chrono_literals;
+using Settlement = CalibrationRun::Settlement;
+const CalibrationRun::Time t0{10s};
+
+TEST(CalibrationRun, OwnerHeartbeatsAndStrictTimeouts)
+{
+  CalibrationRun run;
+  run.begin(t0, {"service", "session", 4}, 8, 15, 1);
+  EXPECT_FALSE(run.active());
+  run.claim_sent();
+  EXPECT_FALSE(run.owner_lost("other", t0 + 1s));
+  EXPECT_FALSE(run.renewal_due(t0 + 2s));
+  run.claimed(t0 + 2s, true);
+  EXPECT_EQ(run.state().stage, CalibrationStage::kSearch);
+  EXPECT_FALSE(run.owner_lost("", t0 + 2s));
+  EXPECT_TRUE(run.owner_lost("", t0 + 2s + 1ns));
+  EXPECT_FALSE(run.owner_lost(run.state().source, t0 + 3s));
+  EXPECT_FALSE(run.renewal_due(t0 + 4s - 1ns));
+  EXPECT_TRUE(run.renewal_due(t0 + 4s));
+  run.renewal_sent(t0 + 4s);
+  EXPECT_FALSE(run.renewal_due(t0 + 4s));
+  EXPECT_FALSE(run.owner_lost("", t0 + 4s));
+  EXPECT_FALSE(run.timed_out(t0 + 4s, 4.));
+  EXPECT_TRUE(run.timed_out(t0 + 4s + 1ns, 4.));
+}
+
+TEST(CalibrationRun, FusedWindowIsTaskScopedAndStopRetainsRequestIdentity)
+{
+  CalibrationRun run;
+  const auto & state = run.state();
+  run.begin(t0, {"service", "session", 4}, 8, 15, 1);
+  run.claim_sent();
+  run.claimed(t0, false);
+  EXPECT_EQ(state.stage, CalibrationStage::kPrepare);
+  EXPECT_EQ(run.next_sequence(), 1U);
+  run.clear_sent();
+  EXPECT_FALSE(run.cleared(false, "service", 5));
+  EXPECT_FALSE(run.cleared(true, "other", 5));
+  EXPECT_EQ(state.stage, CalibrationStage::kClear);
+  EXPECT_EQ(state.window_revision, 4U);
+  ASSERT_TRUE(run.cleared(true, "service", 5));
+  EXPECT_EQ(state.stage, CalibrationStage::kStart);
+  EXPECT_EQ(state.window_revision, 5U);
+  EXPECT_EQ(run.next_sequence(), 2U);
+  run.started("job-1");
+  EXPECT_TRUE(run.tracks("job-1"));
+  EXPECT_FALSE(run.tracks("job-2"));
+  run.observe_application(false, 8);
+  EXPECT_FALSE(state.follow_fusion);
+  run.observe_application(false, 9);
+  run.observe_application(false, 8);
+  EXPECT_TRUE(state.follow_fusion);
+  run.applied(40);
+  EXPECT_FALSE(run.continues(true));
+  EXPECT_EQ(run.settle(t0 + 1s, true, {0., 0.}, 0., false, 0., 6), Settlement::Complete);
+  run.stop();
+  EXPECT_FALSE(run.active());
+  EXPECT_FALSE(run.tracks("job-1"));
+  EXPECT_FALSE(state.follow_fusion);
+  EXPECT_EQ(state.job, "job-1");
+  EXPECT_EQ(state.source, "onboard-calibration-15");
+  EXPECT_EQ(run.next_sequence(), 3U);
+  EXPECT_TRUE(run.continues(true));
+  EXPECT_FALSE(run.continues(false));
+  EXPECT_TRUE(run.matches_previous("service", "session", 6, true, false));
+  EXPECT_FALSE(run.matches_previous("other", "session", 6, true, false));
+  EXPECT_FALSE(run.matches_previous("service", "other", 6, true, false));
+  EXPECT_FALSE(run.matches_previous("service", "session", 5, true, false));
+  EXPECT_FALSE(run.matches_previous("service", "session", 6, false, false));
+  EXPECT_FALSE(run.matches_previous("service", "session", 6, true, true));
+  run.begin_task();
+  EXPECT_FALSE(run.continues(true));
+  run.begin(t0 + 2s, {"service", "session", 6}, 9, 100, 1);
+  EXPECT_TRUE(state.job.empty());
+  EXPECT_EQ(state.application_stamp, 0);
+  EXPECT_EQ(run.next_sequence(), 4U);
+}
+
+TEST(CalibrationRun, FusionDwellRestartsOnLossOrExcessReferenceMotion)
+{
+  CalibrationRun run;
+  run.begin(t0, {"service", "session", 4}, 8, 15, 1);
+  run.claim_sent();
+  run.claimed(t0, false);
+  run.clear_sent();
+  ASSERT_TRUE(run.cleared(true, "service", 5));
+  run.started("job");
+  run.observe_application(true, 8);
+  EXPECT_TRUE(run.state().follow_fusion);
+  run.applied(20);
+  const auto settle = [&](auto dt, bool fused, double x) {
+      return run.settle(t0 + dt, fused, {x, 0.}, 1., true, .125, 6);
+    };
+  EXPECT_EQ(settle(1s, true, 1.), Settlement::Waiting);
+  EXPECT_EQ(settle(2s, false, 1.), Settlement::Waiting);
+  EXPECT_EQ(run.state().stable_since, CalibrationRun::Time{});
+  EXPECT_EQ(settle(3s, true, 1.), Settlement::Waiting);
+  EXPECT_EQ(settle(4s - 1ns, true, 2.), Settlement::Waiting);
+  EXPECT_EQ(settle(4s, true, 2.), Settlement::Settling);
+  EXPECT_EQ(run.state().stable_since, CalibrationRun::Time{});
+  EXPECT_FALSE(run.continues(true));
+  EXPECT_EQ(settle(5s, true, 2.), Settlement::Waiting);
+  EXPECT_EQ(settle(6s, true, 2.125), Settlement::Complete);
+  EXPECT_TRUE(run.continues(true));
+}
+
+TEST(CalibrationRun, SimulatedArrivalKeepsFiveSecondBoundaryWithoutSavingAWindow)
+{
+  CalibrationRun run;
+  run.simulate(t0);
+  EXPECT_FALSE(run.finish_simulation(t0 + 5s - 1ns));
+  EXPECT_TRUE(run.active());
+  EXPECT_TRUE(run.finish_simulation(t0 + 5s));
+  EXPECT_FALSE(run.active());
+  EXPECT_FALSE(run.continues(true));
+}
+
+TEST(CalibrationEvidence, ClaimAndReleaseRequireFreshMatchingIdentities)
+{
+  CalibrationEvidence evidence;
+  CalibrationEvidence::Status status;
+  CalibrationEvidence::Extnav extnav;
+  status.service_available = true;
+  status.service_instance_id = "service";
+  status.tag_search_protocol = 1;
+  evidence.observe(status);
+  const auto & samples = evidence.samples();
+  const auto heartbeat = samples.status_time;
+  EXPECT_TRUE(evidence.available(heartbeat + 3s));
+  EXPECT_FALSE(evidence.available(heartbeat + 3s + 1ns));
+  EXPECT_FALSE(evidence.can_claim(heartbeat, false, 1));
+  extnav.service_available = extnav.odin_available = true;
+  extnav.odin_session_id = "session";
+  evidence.observe(extnav);
+  EXPECT_TRUE(evidence.can_claim(heartbeat + 3s, true, 1));
+  EXPECT_FALSE(evidence.can_claim(heartbeat + 3s, true, 2));
+  EXPECT_FALSE(evidence.current(heartbeat + 3s + 1ns));
+  CalibrationRun run;
+  run.begin(t0, {"service", "session", 1}, 4, 15, 1);
+  EXPECT_TRUE(evidence.same_session(run.state()));
+  extnav.odin_session_id = "another";
+  evidence.observe(extnav);
+  EXPECT_FALSE(evidence.same_session(run.state()));
+  run.started("job");
+  status.resources_released = true;
+  status.job_id = "job";
+  status.automatic_owner_releasing = true;
+  evidence.observe(status);
+  EXPECT_FALSE(evidence.released(run.state(), samples.status_time - 1ns));
+  status.automatic_owner_releasing = false;
+  evidence.observe(status);
+  EXPECT_FALSE(evidence.released(run.state(), samples.status_time));
+  EXPECT_TRUE(evidence.released(run.state(), samples.status_time - 1ns));
+  status.job_id = "other";
+  evidence.observe(status);
+  EXPECT_FALSE(evidence.released(run.state(), samples.status_time - 1ns));
+}
+
+TEST(CalibrationEvidence, FrozenJobRequiresServiceAndFinalBridgeAgreement)
+{
+  CalibrationEvidence evidence;
+  CalibrationEvidence::Status status;
+  CalibrationEvidence::Extnav extnav;
+  CalibrationRun run;
+  run.begin(t0, {"service", "session", 1}, 4, 15, 1);
+  run.started("job");
+  status.job_id = "job";
+  status.state = status.STATE_SUCCEEDED;
+  status.application_state = status.APPLICATION_APPLIED_ACK;
+  status.resources_released = status.window_saved = status.extnav_applied = true;
+  status.extnav_revision = 5;
+  extnav.correction_valid = extnav.final_sample_available = extnav.final_sample_correction_valid = true;
+  extnav.applied_job_id = status.job_id;
+  extnav.revision = extnav.final_sample_revision = status.extnav_revision;
+  extnav.final_sample_odin_session_id = "session";
+  evidence.observe(status);
+  EXPECT_FALSE(evidence.applied(run.state()));
+  evidence.observe(extnav);
+  ASSERT_TRUE(evidence.applied(run.state()));
+  status.application_state = status.APPLICATION_APPLIED_STATUS;
+  evidence.observe(status);
+  EXPECT_TRUE(evidence.applied(run.state()));
+  for (auto flag : {&status.resources_released, &status.window_saved, &status.extnav_applied,
+      &extnav.correction_valid, &extnav.final_sample_available, &extnav.final_sample_correction_valid})
+  {
+    *flag = false;
+    evidence.observe(status);
+    evidence.observe(extnav);
+    EXPECT_FALSE(evidence.applied(run.state()));
+    *flag = true;
+  }
+  // Matching the current bridge is insufficient if no newer revision was applied.
+  extnav.revision = extnav.final_sample_revision = status.extnav_revision = 4;
+  evidence.observe(status);
+  evidence.observe(extnav);
+  EXPECT_FALSE(evidence.applied(run.state()));
+}
+
+TEST(CalibrationEvidence, FusionKeepsDistinctAcquisitionAndReceiptBoundaries)
+{
+  CalibrationEvidence evidence;
+  geometry_msgs::msg::PoseStamped pose;
+  geometry_msgs::msg::TwistStamped velocity;
+  pose.pose.orientation.w = 1.;
+  pose.header.stamp.nanosec = 100;
+  velocity.header.stamp.nanosec = 101;
+  evidence.observe(pose);
+  evidence.observe(velocity);
+  const auto & samples = evidence.samples();
+  EXPECT_TRUE(evidence.velocity_ready(samples.velocity_time + 1s, 1.));
+  EXPECT_FALSE(evidence.velocity_ready(samples.velocity_time + 1s + 1ns, 1.));
+  CalibrationRun run;
+  run.begin(t0, {"service", "session", 1}, 4, 15, 1);
+  run.applied(100);
+  VehicleKinematics vehicle;
+  vehicle.position.x() = .25;
+  vehicle.velocity.x() = .125;
+  CalibrationEvidence::Fcu fcu{vehicle, 0., t0 + 1ns, t0 + 1ns, true, true};
+  const auto fused = [&](auto age) {
+      return evidence.fused(samples.pose_time + age, run.state(), fcu, 1., .25, .125);
+    };
+  EXPECT_FALSE(fused(1ns));
+  pose.header.stamp.nanosec = 101;
+  velocity.header.stamp.nanosec = 100;
+  evidence.observe(pose);
+  evidence.observe(velocity);
+  EXPECT_FALSE(fused(1ns));
+  velocity.header.stamp.nanosec = 101;
+  evidence.observe(velocity);
+  EXPECT_TRUE(fused(1s - 1ns));
+  EXPECT_FALSE(fused(1s));
+  fcu.pose_time = t0;
+  EXPECT_FALSE(fused(1ns));
+  fcu.pose_time = t0 + 1ns;
+  fcu.velocity_time = t0;
+  EXPECT_FALSE(fused(1ns));
+  fcu.velocity_time = t0 + 1ns;
+  velocity.twist.linear.x = -.125;
+  evidence.observe(velocity);
+  EXPECT_FALSE(fused(1ns));
+}
+
+TEST(CalibrationEvidence, RawClockAndBasisPreserveIndependentLimits)
+{
+  CalibrationEvidence evidence;
+  CalibrationEvidence::Extnav extnav;
+  extnav.interface_version = "2.0";
+  extnav.service_available = extnav.odin_available = extnav.final_sample_available = true;
+  extnav.odin_session_id = extnav.final_sample_odin_session_id = "session";
+  extnav.final_sample_reference_mode = extnav.horizontal_reference_mode = "local_identity_origin";
+  evidence.observe(extnav);
+  auto raw = std::make_shared<nav_msgs::msg::Odometry>();
+  raw->header.frame_id = "odom";
+  raw->child_frame_id = "fcu";
+  raw->header.stamp.sec = 1;
+  evidence.observe(raw, 12'000'000'000);
+  const auto & samples = evidence.samples();
+  const auto in = evidence.raw_observation(samples.raw_time + 1s, 12'000'000'000, 1.);
+  EXPECT_TRUE(in.raw_valid);
+  EXPECT_TRUE(in.basis.known);
+  EXPECT_EQ(in.raw_ns, 1'000'000'000);
+  EXPECT_EQ(in.raw_arrival_ns, 12'000'000'000);
+  EXPECT_FALSE(evidence.raw_observation(samples.raw_time + 1s + 1ns, 12'000'000'000, 1.).raw_valid);
+  EXPECT_FALSE(evidence.raw_observation(samples.raw_time, 6'000'000'000, 1.).raw_valid);
+  EXPECT_FALSE(evidence.raw_observation(samples.extnav_time + 3s + 1ns, 12'000'000'000, 1.).basis.known);
+}
+
+TEST(CalibrationHold, FrameChangesKeepTheAnchorAndOnlyRebaseOnTheFirstTransfer)
+{
+  CalibrationHold hold;
+  CalibrationHold::Raw raw{{.5, -.25}, {.125, 0., .1}, Eigen::Quaterniond::Identity()};
+  VehicleKinematics vehicle;
+  vehicle.position.x() = .125;
+  vehicle.velocity.z() = .5;
+  ControlReference reference;
+  const auto initial = hold.project(raw, vehicle, 0., reference, false, true);
+  EXPECT_FALSE(initial.failure);
+  EXPECT_FALSE(initial.target);
+  EXPECT_FALSE(initial.transfer);
+  vehicle.position = {1., 2., 3.};
+  const double right_angle = std::acos(-1.) / 2.;
+  const auto first = hold.project(raw, vehicle, right_angle, reference, true, true);
+  ASSERT_TRUE(first.target);
+  ASSERT_TRUE(first.transfer);
+  EXPECT_TRUE(first.transfer->rebase);
+  EXPECT_DOUBLE_EQ(first.transfer->rotation, right_angle);
+  EXPECT_DOUBLE_EQ(first.target->position.x(), 1.);
+  EXPECT_DOUBLE_EQ(first.target->position.y(), 1.875);
+  EXPECT_DOUBLE_EQ(first.target->yaw, right_angle);
+  EXPECT_NEAR(hold.state().control_velocity.x(), 0., 1.e-15);
+  EXPECT_DOUBLE_EQ(hold.state().control_velocity.y(), .125);
+  EXPECT_DOUBLE_EQ(hold.state().control_velocity.z(), .5);
+  const auto cancel = hold.project(raw, vehicle, 0., reference, true, false);
+  EXPECT_FALSE(cancel.target);
+  ASSERT_TRUE(cancel.transfer);
+  EXPECT_FALSE(cancel.transfer->rebase);
+  EXPECT_DOUBLE_EQ(cancel.transfer->rotation, -right_angle);
+  hold.reset();
+  EXPECT_FALSE(hold.state().using_raw_velocity);
+  reference.position = {2., 3., 4.};
+  const auto next = hold.project(raw, vehicle, 0., reference, true, true);
+  ASSERT_TRUE(next.target);
+  ASSERT_TRUE(next.transfer);
+  EXPECT_TRUE(next.transfer->rebase);
+  EXPECT_EQ(next.target->position, reference.position.head<2>());
+}
+
+TEST(CalibrationHold, InvalidRawPreservesDiagnosticOrderWithoutActivatingVelocity)
+{
+  CalibrationHold hold;
+  const double invalid = std::numeric_limits<double>::quiet_NaN();
+  CalibrationHold::Raw raw{{invalid, 0.}, {0., invalid, 0.}, Eigen::Quaterniond(0., 0., 0., 0.)};
+  const auto failure = [&] {return hold.project(raw, {}, 0., {}, true, true).failure;};
+  EXPECT_STREQ(failure(), "calibration_raw_xy_nonfinite");
+  raw.position.setZero();
+  EXPECT_STREQ(failure(), "calibration_raw_velocity_nonfinite");
+  raw.body_velocity.setZero();
+  EXPECT_STREQ(failure(), "calibration_raw_quaternion_invalid");
+  EXPECT_FALSE(hold.state().using_raw_velocity);
+}
+}  // namespace
+}  // namespace onboard_control

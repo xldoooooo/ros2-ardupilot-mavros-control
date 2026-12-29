@@ -271,8 +271,7 @@ class OnboardVideoNode(Node):
                     settings = load_onboard_settings()
                     self._settings = settings
                     self._configuration_error = ""
-                    self._controller.mediamtx_binary = settings.mediamtx_binary
-                    self._controller.lens_config_path = settings.lens_config
+                    self._controller.set_startup_paths(settings.mediamtx_binary, settings.lens_config)
                     if not self._media or self._media.begin(str(command.source_id)):
                         self._controller.start(settings.camera.to_dict())
                 else:

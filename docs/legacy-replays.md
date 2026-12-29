@@ -96,7 +96,8 @@ done
 定向验证入口、跨模块用例和 V5 窗口，离屏外观对照见[测试说明](../tests/README.md)。
 
 ```bash
-legacy_isolated bash tests/run.sh --tests tests/test_selection.py tests/test_build_native.py
+legacy_isolated bash tests/run.sh --tests tests/test_selection.py tests/test_build_native.py \
+  tests/test_architecture_audit.py tests/test_architecture_boundaries.py
 legacy_isolated bash tests/run.sh --group shared-camera line-samples route-upload \
   inspection-media flight-protocol waypoint-methods configuration -- -ra --tb=short
 legacy_isolated bash tests/run.sh --tests tests/upstream/test_inspection_feedback.py \
@@ -144,13 +145,61 @@ ctest --test-dir build/avoidance_bridge --output-on-failure --no-tests=error
 
 ```bash
 .venv/bin/python tests/architecture_audit.py --rev 4d79138
+.venv/bin/python tests/architecture_audit.py --rev f56061b
 .venv/bin/python tests/architecture_audit.py --json
 bash tests/build_native.sh --packages correction_interfaces correction_native onboard_control extnav_bridge
 legacy_isolated bash tests/run.sh --group odometry-chain
-legacy_isolated bash tests/run.sh --tests tests/flight/replay_odin.py tests/flight/replay_control_profile.py -- -s --tb=short
+legacy_isolated bash tests/run.sh --tests tests/flight/replay_odin.py tests/flight/replay_control_profile.py tests/flight/replay_output_order.py -- -s --tb=short
 ```
 
+[发送顺序回放](../tests/flight/replay_output_order.py)临时编译 [RCL 探针](../tests/support/output_order.cpp)，核对抓拍、航线清空、进度或终态、姿态及校准中 LAND 的先后。它只观察本地发送入口，不能证明接收端顺序。
+
 按同一份脚本比较两个提交。另查原地修改、间接回写与跨线程调度。时序同时记录发布源时间差和原生超期计数，注明同机负载。变更选测的 `--level unit` 识别直接声明 `pytestmark = pytest.mark.integration` 的整份回放，显式 `--tests` 仍交由 pytest 选取并保留其退出状态。
+
+复算 [P2 结构指标](legacy-progress.md#p2-整体架构验收)时用同一版本的清点器。常规输出按类列出属性和方法。以下补充集合大小，最后一列为字段与直接写入方法的组合数。依赖计入条件导入和类型导入，不能看出包初始化的全部副作用。独立进程回归另查 [V5 工具](../tests/runtime/test_ground_startup.py)与[巡检任务](../tests/upstream/test_sequence.py)。
+
+```bash
+.venv/bin/python - <<'PY'
+from tests.architecture_audit import audit, sources
+for rev in ("4d79138", "f56061b"):
+    report = audit(sources(rev)[1])
+    graph, native = report["dependencies"], report["cpp"]
+    scopes = report["classes"] | report["functions"]
+    writers = native["writers"].values()
+    print(rev, "files, edges, private writes", len(graph), sum(map(len, graph.values())),
+          sum(len(item["private_writes"]) for item in scopes.values()))
+    print("C++ identifiers, multi-file, multi-writer, field-method pairs",
+          len(native["uses"]), native["multi_cpp_count"],
+          sum(len(methods) > 1 for methods in writers), sum(map(len, writers)))
+PY
+```
+
+用干净解释器单独检查任务、确认、会话、校准作业及媒体状态。没有加载 ROS overlay 或项目夹具。以下命令还检查测试结束时是否引入上层适配器。完整验证仍需上述原生和界面组。
+
+```bash
+legacy_isolated env PYTHONPATH="$PWD/correction_service" PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 .venv/bin/python - <<'PY'
+import sys, pytest
+forbidden = {
+    "PySide6", "rclpy", "correction_native", "ground_station_core.qt_ui", "ground_station_core.ros_controller",
+    "ground_station_core.upstream.service", "video_service.ground_media", "correction_service.node",
+}
+from ground_station_core import command_codec, command_results, control_lease, vehicle_telemetry
+result = pytest.main(["--noconftest", "-q", "-ra", "--tb=short", *"""
+    tests/upstream/test_sequence.py
+    tests/runtime/test_connection_workflow.py
+    tests/flight/test_navigation_restart.py
+    tests/waypoints/test_confirmation_policy.py
+    tests/waypoints/test_waypoint_submission.py
+    tests/correction/test_calibration_job.py
+    tests/video/test_media_state.py
+    tests/video/test_capture_state.py
+    tests/video/test_upload_index.py
+""".split()])
+print("loaded", sorted(forbidden.intersection(sys.modules)))
+assert not forbidden.intersection(sys.modules)
+raise SystemExit(result)
+PY
+```
 
 ## 0.6 上传队列单条查询
 
@@ -234,9 +283,9 @@ legacy_isolated bash tests/run.sh --tests tests/*/replay_*.py -- -s -ra --tb=sho
 
 | 入口 | 触发和观察 |
 | --- | --- |
-| [A、B、F1–F4](../tests/flight/replay_flight.py) | 延迟 GUIDED 回执、LAND 证据、接管与地图计时、残缺导航、终态、阻塞与真实断流。F1 是待评审的优先级假设 |
+| [A、B、F1–F6](../tests/flight/replay_flight.py) | 延迟 GUIDED 回执、LAND 证据、接管与地图计时、残缺导航、终态、阻塞与真实断流、迟到心跳、落地证据中断。F1 是待评审的优先级假设 |
 | [C、D、G1](../tests/upstream/replay_station.py) | 内存报文经过收件、V5 与投影器。无效替换、切站、迟到回执、拒绝后人工按钮。D 只核对当前提示和人工处置入口 |
-| [G3、G7](../tests/waypoints/replay_confirmation.py) | 确认期间换坐标系及 511/512/513 条后续进度。只用地面客户端队列，不启动 ROS 客户端线程 |
+| [G3、G7](../tests/waypoints/replay_confirmation.py) | 确认期间状态变化、换坐标系及 511/512/513 条后续进度。只用地面客户端队列，不启动 ROS 客户端线程 |
 | [E](../tests/flight/replay_calibration.py) | 分别暂停位置、速度和两路，检查超时前的中间进度和最终票据，保留正常与超出容差对照 |
 | [K1](../tests/correction/replay_ownership.py) | 分域捕获清理请求，再按两种顺序送到校准回调。采样和相机关闭，不能推断现场先后顺序 |
 | [共享相机标定拒绝（已转常规）](../tests/correction/test_shared_camera.py) | 用真实 Unix 套接字固定请求和服务端拒绝的先后顺序，以 `MSG_PEEK` 确认原始诊断在接收缓冲区，未消费它 |

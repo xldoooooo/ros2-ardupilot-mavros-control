@@ -2,6 +2,7 @@
 
 import ast
 from pathlib import Path
+import re
 import subprocess
 
 import pytest
@@ -13,7 +14,9 @@ from tests import run
     ("path", "expected"),
     [
         ("visual_simulation/scene.py", {"visual_simulation"}),
+        ("visual_simulation/station.py", {"visual_simulation", "ground-gui"}),
         ("visual_simulation/sitl/mission.py", {"visual_simulation"}),
+        ("visual_simulation/sitl/calibration.py", {"visual_simulation", "calibration-reader"}),
         ("visual_simulation/scenes/broken.yaml", {"visual_simulation"}),
         ("visual_simulation/workbench/up.svg", {"visual_simulation"}),
         ("video_service/camera_app/controller.py", {"video"}),
@@ -23,6 +26,7 @@ from tests import run
         ("correction_service/correction_service/config.py", {"correction", "waypoints"}),
         ("line_follow/worker.py", {"waypoints", "flight", "visual_simulation", "shared-camera"}),
         ("src/onboard_control/src/line_execution.cpp", {"waypoints", "flight", "visual_simulation"}),
+        ("src/onboard_control/src/line_worker_codec.hpp", {"waypoints", "flight", "visual_simulation"}),
         ("src/onboard_control/include/onboard_control/line_reference.hpp", {"waypoints", "flight", "visual_simulation"}),
         ("src/onboard_control/test/test_line_reference.cpp", {"waypoints"}),
         ("src/onboard_control/src/reference_generator.cpp", {"waypoints", "waypoint-methods"}),
@@ -33,12 +37,18 @@ from tests import run
         ("tests/support/correction_node.py", {"correction"}),
         ("src/correction_interfaces/msg/CorrectionStatus.msg", {"correction", "flight", "waypoints"}),
         ("ground_station_core/upstream/protocol.py", {"upstream"}),
+        ("ground_station_core/upstream/inspection.py", {"upstream", "ground-gui"}),
+        ("ground_station_core/upstream/sequence.py", {"upstream", "ground-gui"}),
+        ("ground_station_core/upstream/admission.py", {"upstream", "ground-gui"}),
         ("ground_station_core/waypoint_io.py", {"waypoints", "upstream", "route-upload"}),
+        ("ground_station_core/waypoint_submission.py", {"ground-gui", "waypoints", "route-upload"}),
+        ("ground_station_core/waypoint_coordinates.py", {"ground-gui", "waypoints", "flight"}),
         ("examples/route-with-tags.csv", {"waypoints", "correction"}),
         ("examples/waypoints-example.csv", {"waypoints"}),
         ("ground_station_core/route_tag_upload.py", {"waypoints", "flight", "correction"}),
         ("ground_station_core/qt_ui/waypoint_panel.py", {"waypoint-gui"}),
         ("ground_station_core/qt_ui/main_window.py", {"ground-gui"}),
+        ("ground_station_core/navigation_restart.py", {"ground-gui"}),
         ("ground_station_core/qt_ui/state.py", {"ground-gui"}),
         ("src/avoidance_bridge/src/avoidance_bridge.cpp", {"runtime", "flight", "waypoints"}),
         ("fpga_avoidance/workspace/src/fpga_uav_planner_ros2/setup.py", set()),
@@ -67,12 +77,27 @@ from tests import run
         ("scripts/onboard/switch_navigation_mode.sh", {"runtime", "flight", "waypoints"}),
         ("src/onboard_control/src/waypoint_calibration.cpp", {"flight", "waypoints", "odometry-chain"}),
         ("src/onboard_control/src/control_diagnostics.cpp", {"flight"}),
+        ("tests/support/output_order.cpp", {"flight"}),
+        ("src/onboard_control/src/fcu_maintenance.cpp", {"flight"}),
+        ("src/onboard_control/include/onboard_control/command_identity.hpp", {"flight", "waypoints", "video"}),
+        ("src/onboard_control/include/onboard_control/message_intervals.hpp", {"flight"}),
+        ("src/onboard_control/include/onboard_control/origin_confirmation.hpp", {"flight"}),
+        ("src/onboard_control/include/onboard_control/thrust_parameters.hpp", {"flight"}),
+        ("src/onboard_control/test/test_fcu_maintenance.cpp", {"flight"}),
         ("src/onboard_control/src/tracking_diagnostics.cpp", {"flight"}),
         ("scripts/diagnostics/analyze_hover.py", {"flight"}),
         ("scripts/diagnostics/runtime_plan.sh", {"runtime"}),
         ("scripts/diagnostics/runtime_sources.py", {"runtime"}),
         ("src/onboard_control/src/navigation_frame.cpp", {"flight", "waypoints", "odometry-chain"}),
+        ("src/onboard_control/src/navigation_state.cpp", {"flight", "waypoints", "odometry-chain"}),
+        ("src/onboard_control/include/onboard_control/navigation_state.hpp", {"flight", "waypoints", "odometry-chain"}),
+        ("src/onboard_control/include/onboard_control/fcu_observations.hpp",
+         {"flight", "waypoints", "video", "odometry-chain"}),
+        ("src/onboard_control/include/onboard_control/local_measurements.hpp",
+         {"flight", "waypoints", "odometry-chain"}),
         ("tests/video/test_camera_service.py", {"tests/video/test_camera_service.py"}),
+        ("tests/video/camera_support.py", {"video"}),
+        ("tests/video/test_camera_processes.py", {"tests/video/test_camera_processes.py"}),
         ("tests/test_camera_service.py", {"video"}),
         ("tests/test_ros_controller.py", {"flight", "waypoints"}),
         ("README.md", set()),
@@ -116,6 +141,7 @@ def test_line_changes_include_shared_camera_consumers(path):
     assert "tests/correction/test_shared_camera.py" in targets
     if path.startswith("tests/"):
         assert set(targets) == {
+            "tests/flight/test_line_executor.py::test_synthetic_vision_proposal_round_trips_through_controller",
             "tests/waypoints/test_line_geometry.py",
             "tests/waypoints/test_line_worker.py",
             "tests/correction/test_shared_camera.py",
@@ -125,6 +151,15 @@ def test_line_changes_include_shared_camera_consumers(path):
 
 @pytest.mark.parametrize("path,upload,media", [
     ("ground_station_core/ros_controller.py", True, False),
+    ("ground_station_core/command_codec.py", True, False),
+    ("ground_station_core/command_transport.py", True, False),
+    ("ground_station_core/ros_connection.py", True, False),
+    ("ground_station_core/ros_session.py", True, False),
+    ("ground_station_core/vehicle_telemetry.py", True, False),
+    ("ground_station_core/service_telemetry.py", True, False),
+    ("ground_station_core/waypoint_preview.py", True, False),
+    ("ground_station_core/command_results.py", True, False),
+    ("ground_station_core/control_lease.py", True, False),
     ("ground_station_core/waypoint_io.py", True, False),
     ("ground_station_core/models.py", True, True),
     ("ground_station_core/event_log.py", False, True),
@@ -140,6 +175,8 @@ def test_single_changes_add_only_direct_cross_module_cases(path, upload, media):
     media_case = "tests/video/test_media_store.py::test_serial_inspections_upload_finalize_and_download_their_single_08_video"
     assert (route_case in targets) == upload
     assert (media_case in targets) == media
+    if path.endswith("/vehicle_telemetry.py"):
+        assert "tests/ui/test_ui_gui.py::test_calibration_indicator_tracks_idle_warning_expiry_and_disconnect" in targets
     assert "tests/correction" not in targets
     if path.startswith("ground_station_core/"):
         assert "tests/video" not in targets
@@ -153,6 +190,21 @@ def test_tracked_product_sources_have_an_impact_rule() -> None:
                    or path.startswith("config/"))
                and not path.startswith(("agent/", "dev/", ".agents/"))]
     assert run.select_groups(product)[1] == []
+
+
+def test_each_control_test_change_selects_its_registered_native_target():
+    """按 CMake 的实际源文件归属核对原生组，含一个目标内的多个业务模块。"""
+    cmake = (run.ROOT / "src/onboard_control/CMakeLists.txt").read_text()
+    targets = re.findall(r"ament_add_gtest\((\w+)\s+([^)]+)\)", cmake)
+    assert targets
+    for target, files in targets:
+        for source in files.split():
+            if not source.startswith("test/"):
+                continue
+            selected, unknown = run.select_groups(["src/onboard_control/" + source])
+            assert not unknown
+            command, = [cmd for cmd in run.commands(selected, []) if cmd[0] == "ctest"]
+            assert re.fullmatch(command[-1], target), (source, target, command)
 
 
 def test_partial_cpp_registration_cannot_pass_as_complete(monkeypatch) -> None:
@@ -193,6 +245,7 @@ def test_plan_collects_only_selected_directories_and_cpp_suites() -> None:
     assert "test_waypoint_arrival_tracker" in waypoint[1][-1]
     assert "test_avoidance_trajectory" in waypoint[1][-1]
     assert "test_line_reference" in waypoint[1][-1]
+    assert "test_calibration_state" in waypoint[1][-1]
     assert "test_dob_controller" not in waypoint[1][-1]
 
 
@@ -222,13 +275,22 @@ def test_gui_changes_cover_callers_without_native_or_media_pipeline_regression()
     assert "tests/waypoints" not in run.commands(selected, [])[0]
 
 
-def test_station_window_selects_shared_actions():
+@pytest.mark.parametrize("source", ["qt_ui/main_window", "waypoint_confirmation", "waypoint_preflight",
+                                    "connection_workflow"])
+def test_station_window_selects_shared_actions(source):
     """主窗必须实际执行巡检中断、重发和倒计时抢占。"""
-    groups, unknown = run.select_groups(["ground_station_core/qt_ui/main_window.py"])
+    groups, unknown = run.select_groups([f"ground_station_core/{source}.py"])
     assert not unknown
     targets = run.commands(groups, [])[0][4:]
     assert {
+        "tests/runtime/test_connection_workflow.py",
+        "tests/runtime/test_station_workflow.py",
+        "tests/waypoints/test_waypoint_submission.py",
         "tests/upstream/test_inspection_feedback.py",
+        "tests/upstream/test_sequence.py",
+        "tests/upstream/test_task_lifecycle.py",
+        "tests/waypoints/test_confirmation_policy.py",
+        "tests/flight/test_waypoint_preflight.py",
         "tests/upstream/test_route_adapter.py",
         "tests/upstream/test_upstream_gui.py",
         "tests/upstream/test_upstream_countdown.py",
@@ -302,6 +364,7 @@ def test_specialized_checks_reference_existing_files_and_cases() -> None:
     ("tests/build_native.sh", "tests/test_build_native.py"),
     ("tests/architecture_audit.py", "tests/test_architecture_audit.py"),
     ("tests/test_architecture_audit.py", "tests/test_architecture_audit.py"),
+    ("tests/test_architecture_boundaries.py", "tests/test_architecture_boundaries.py"),
 ])
 def test_metadata_and_build_entry_changes_run_their_own_checks(monkeypatch, capsys, changed, expected):
     """维护映射/构建入口不触发产品全量，预览仍说明命中原因。"""
@@ -312,6 +375,18 @@ def test_metadata_and_build_entry_changes_run_their_own_checks(monkeypatch, caps
     assert run.main() == 0
     assert len(calls) == 1 and calls[0][4:] == [expected]
     assert f"{changed} -> {changed}" in capsys.readouterr().out
+
+
+def test_core_change_runs_dependency_checks_once_without_product_filters(monkeypatch):
+    calls = []
+    monkeypatch.setattr(run, "execute", lambda command: calls.append(command[4:]) or 0)
+    monkeypatch.setattr(run.sys, "argv", ["run.py", "--files", "ground_station_core/command_codec.py",
+                                        "src/onboard_control/include/onboard_control/line_run.hpp",
+                                        "--", "-k", "product_case"])
+    assert run.main() == 0
+    assert calls[0] == ["tests/test_architecture_boundaries.py"]
+    assert sum("tests/test_architecture_boundaries.py" in call for call in calls) == 1
+    assert any("product_case" in call for call in calls[1:])
 
 
 def test_explicit_python_target_uses_runner_environment_without_implicit_suites(monkeypatch):
