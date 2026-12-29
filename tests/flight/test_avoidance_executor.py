@@ -546,11 +546,13 @@ def test_takeoff_preserves_preflight_configuration_and_failure_unlocks(avoidance
     h.spin(1.1)  # Different native limits must not override clear obstacle-hover flight shaping.
     h.height = 1.
     h.spin(.1)
-    assert h.execute(2, 2, 1).accepted
+    # At 4 m the 71 ms cruise can fall between 10 Hz status samples. Use a 1.07 s
+    # plateau here and verify the original short cruise at 100 Hz in the native test.
+    assert h.execute(2, 2, 1, goal_x=5.).accepted
     h.until(lambda: h.status[-1].avoidance_state == ControlStatus.AVOIDANCE_EXECUTING)
     assert h.status[-1].waypoint_configuration_locked
     h.until(lambda: any(abs(s.target_acceleration.x - .35) < 1e-6 for s in h.status))
-    # Publish plausible progress so the existing large tracking-error gate does not stop the test.
+    # Move the synthetic aircraft along the commanded path until it reaches cruise.
     deadline = time.monotonic() + 5.
     while time.monotonic() < deadline and h.status[-1].target_velocity.x < 1. - 1e-6:
         h.position_x = h.status[-1].target_position.x
