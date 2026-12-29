@@ -38,6 +38,11 @@ class CameraServiceError(RuntimeError):
     """摄像头服务无法完成请求时返回给 GUI/CLI 的明确错误。"""
 
 
+def _live_pid(process: subprocess.Popen[str] | None) -> int:
+    """停机可能恰好解除进程引用，存活检查和 PID 必须来自同一个对象。"""
+    return process.pid if process is not None and process.poll() is None else 0
+
+
 class CameraController:
     """协调摄像头配置、设备和子进程，在状态锁内更新本轮采集。"""
 
@@ -310,10 +315,8 @@ class CameraController:
                     str(self._last_snapshot) if self._last_snapshot else ""
                 ),
                 **progress,
-                "ffmpeg_pid": self._ffmpeg.pid if self._ffmpeg_running() else 0,
-                "mediamtx_pid": (
-                    self._mediamtx.pid if self._mediamtx_running() else 0
-                ),
+                "ffmpeg_pid": _live_pid(self._ffmpeg),
+                "mediamtx_pid": _live_pid(self._mediamtx),
                 "service_pid": os.getpid(),
                 "timestamp_policy": "fixed-cfr-setts",
                 "rtsp_mjpeg_normalization": self._normalize_mjpeg_for_rtsp,
@@ -781,11 +784,11 @@ class CameraController:
 
     def _ffmpeg_running(self) -> bool:
         """检查当前FFmpeg对象而不扫描系统进程。"""
-        return self._ffmpeg is not None and self._ffmpeg.poll() is None
+        return bool(_live_pid(self._ffmpeg))
 
     def _mediamtx_running(self) -> bool:
         """检查当前MediaMTX对象而不碰用户其他服务。"""
-        return self._mediamtx is not None and self._mediamtx.poll() is None
+        return bool(_live_pid(self._mediamtx))
 
     @staticmethod
     def _port_accepting_connections(port: int) -> bool:
