@@ -6,6 +6,87 @@ from tests.support.avoidance_node import avoidance_node
 pytestmark = pytest.mark.integration
 
 
+def _delay_mode_reply(h):
+    """Keep independent state messages flowing until the test releases a mode response."""
+    from mavros_msgs.srv import SetMode
+    from rclpy.callback_groups import ReentrantCallbackGroup
+    from rclpy.task import Future
+
+    reply, calls = Future(), []
+
+    async def mode(request, response):
+        calls.append(request.custom_mode)
+        response.mode_sent = await reply
+        calls.append("returned")
+        return response
+
+    h.node.create_service(SetMode, h.mavros + "/set_mode", mode, callback_group=ReentrantCallbackGroup())
+    return reply, calls
+
+
+def test_late_guided_refusal_cannot_close_a_replacement_waypoint(avoidance_node):
+    """The old and new tasks share their source and command name, but have different tickets."""
+    from guided_interfaces.msg import CommandResult, ControlStatus
+
+    h = avoidance_node
+    reply, calls = _delay_mode_reply(h)
+    h.state.armed, h.state.mode = False, "STABILIZE"
+    h.until(lambda: not h.status[-1].armed and h.status[-1].autopilot_mode == "STABILIZE")
+    assert h.execute(strategy=0, generator=0).accepted
+    h.until(lambda: calls == ["GUIDED"] and h.results and
+            h.status[-1].active_command_sequence == h.results[-1].sequence)
+    old = h.status[-1].active_command_sequence
+    h.state.armed, h.state.mode = True, "GUIDED"
+    h.until(lambda: h.status[-1].armed and h.status[-1].autopilot_mode == "GUIDED")
+    assert h.execute(strategy=0, generator=0, goal_x=2.).accepted
+    h.until(lambda: h.status[-1].target_position.x == 2. and h.status[-1].active_command_sequence != old)
+    new = h.status[-1].active_command_sequence
+    reply.set_result(False)
+    h.until(lambda: calls == ["GUIDED", "returned"])
+    h.position_x = 2.
+    h.until(lambda: any(r.sequence == new and r.final for r in h.results))
+    h.until(lambda: h.status[-1].control_mode == ControlStatus.MODE_HOVER)
+    assert h.status[-1].active_command_sequence == new
+    assert [(r.sequence, r.status, r.final) for r in h.results if r.command == "waypoints"] == [
+        (old, CommandResult.STATUS_RUNNING, False), (old, CommandResult.STATUS_CANCELLED, True),
+        (new, CommandResult.STATUS_RUNNING, False), (new, CommandResult.STATUS_RUNNING, False),
+        (new, CommandResult.STATUS_SUCCEEDED, True)]
+
+
+def test_land_retires_route_before_delivery_and_keeps_ticket_until_disarm(avoidance_node):
+    """A positive mode reply advances LAND, while disarm supplies the terminal result."""
+    from guided_interfaces.msg import CommandResult, ControlStatus
+    from guided_interfaces.srv import FlightCommand
+
+    h = avoidance_node
+    reply, calls = _delay_mode_reply(h)
+    assert h.execute(strategy=0).accepted
+    h.until(lambda: h.status[-1].control_mode == ControlStatus.MODE_WAYPOINT)
+    old = h.status[-1].active_command_sequence
+    land = h.request(FlightCommand)
+    land.command, land.ttl_ms = land.COMMAND_LAND, 3000
+    assert h.call(h.flight, land).accepted
+    h.until(lambda: calls == ["LAND"] and h.results[-1].sequence == land.sequence and
+            h.status[-1].active_command_sequence == land.sequence)
+    pending = h.status[-1]
+    assert pending.control_mode == ControlStatus.MODE_LAND and not pending.controller_active
+    assert pending.waypoint_count == 0 and pending.reference_phase == ControlStatus.REFERENCE_PHASE_IDLE
+    assert [(r.sequence, r.status, r.final) for r in h.results[-2:]] == [
+        (old, CommandResult.STATUS_CANCELLED, True), (land.sequence, CommandResult.STATUS_RUNNING, False)]
+    reply.set_result(True)
+    h.until(lambda: len([r for r in h.results if r.sequence == land.sequence]) >= 2)
+    assert calls == ["LAND", "returned"]
+    assert h.results[-1].status == CommandResult.STATUS_RUNNING and not h.results[-1].final
+    h.state.mode = "LAND"
+    h.until(lambda: h.status[-1].autopilot_mode == "LAND")
+    h.state.armed = False
+    h.until(lambda: not h.status[-1].armed and h.results[-1].final)
+    assert h.status[-1].control_mode == ControlStatus.MODE_IDLE
+    assert [(r.status, r.final) for r in h.results if r.sequence == land.sequence] == [
+        (CommandResult.STATUS_RUNNING, False), (CommandResult.STATUS_RUNNING, False),
+        (CommandResult.STATUS_SUCCEEDED, True)]
+
+
 @pytest.mark.parametrize("avoidance_node", [{
     "waypoint_start_failure_limit": 2, "waypoint_start_retry_interval_seconds": .1,
 }], indirect=True)
