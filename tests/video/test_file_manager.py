@@ -154,10 +154,14 @@ def test_file_manager_page_preserves_filters(monkeypatch):
 
 
 def test_file_manager_fits_scaled_screen(monkeypatch):
-    """1366×768 在 150% 缩放下仍能直接操作底栏和窗口控制。"""
+    """1366×768 在 150% 缩放下可浏览三栏并实际点击工具栏、文件操作及窗口控制。"""
     from video_service.file_manager_app import PANEL_STYLE_SHEET
 
-    monkeypatch.setattr(FileManagerWindow, "refresh", lambda self: None)
+    actions = []
+    monkeypatch.setattr(FileManagerWindow, "refresh", lambda self: actions.append("refresh"))
+    monkeypatch.setattr(FileManagerWindow, "_open_storage_directory", lambda self: actions.append("storage"))
+    monkeypatch.setattr(FileManagerWindow, "_open_media", lambda self: actions.append("open"))
+    monkeypatch.setattr(FileManagerWindow, "_save_file", lambda self: actions.append("save"))
     app = QApplication.instance() or QApplication([])
     window = FileManagerWindow(api_url="http://127.0.0.1:1")
     window.setStyleSheet(PANEL_STYLE_SHEET)
@@ -172,10 +176,35 @@ def test_file_manager_fits_scaled_screen(monkeypatch):
         window.show()
         app.processEvents()
         assert window.width() == 911 and window.height() == 512
-        for button in (window.refresh_button, window.storage_button, window.close_button):
+        for button in (
+            window.refresh_button, window.storage_button, window.close_button,
+            window.open_button, window.save_button, window.more_button,
+        ):
             assert button.isVisible()
+            assert button.isEnabled()
+            assert window.rect().contains(button.mapTo(window, button.rect().topLeft()))
             assert window.rect().contains(button.mapTo(window, button.rect().bottomRight()))
+            assert window.childAt(button.mapTo(window, button.rect().center())) is button
         assert window.tasks.isVisible() and window.files.isVisible() and window.preview.isVisible()
+        assert window.preview.visibleRegion().boundingRect() == window.preview.rect()
+        assert window.preview.mapTo(window, window.preview.rect().bottomLeft()).y() < (
+            window.filename.mapTo(window, window.filename.rect().topLeft()).y()
+        )
+        actions.clear()
+        for button in (window.refresh_button, window.storage_button, window.open_button, window.save_button):
+            QTest.mouseClick(button, Qt.MouseButton.LeftButton)
+        assert actions == ["refresh", "storage", "open", "save"]
+        cancel, _ = window._begin_download()
+        window._download_progress(window._download_id, 1, 10)
+        app.processEvents()
+        assert window.cancel_button.isVisible()
+        assert window.childAt(window.cancel_button.mapTo(
+            window, window.cancel_button.rect().center()
+        )) is window.cancel_button
+        QTest.mouseClick(window.cancel_button, Qt.MouseButton.LeftButton)
+        assert cancel.is_set()
+        QTest.mouseClick(window.close_button, Qt.MouseButton.LeftButton)
+        assert not window.isVisible() and not window._timer.isActive()
     finally:
         window.close()
 
