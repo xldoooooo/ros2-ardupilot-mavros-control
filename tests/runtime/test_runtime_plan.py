@@ -1,0 +1,385 @@
+"""Exercise the offline build plans and source diagnostics without launching ROS."""
+
+from pathlib import Path
+import shlex
+import shutil
+import subprocess
+
+import pytest
+
+
+ROOT = Path(__file__).resolve().parents[2]
+PLAN = ROOT / "scripts/diagnostics/runtime_plan.sh"
+
+
+@pytest.mark.parametrize("role,selection", [
+    ("ground", "guided_interfaces correction_interfaces guided_sim"),
+    ("onboard", "guided_interfaces correction_interfaces onboard_control"),
+    ("bridge", "guided_interfaces correction_interfaces avoidance_bridge"),
+    ("camera", "correction_interfaces correction_native correction_service"),
+    ("full", "guided_interfaces correction_interfaces correction_native onboard_control "
+             "correction_service avoidance_bridge"),
+])
+def test_offline_roles_print_only_matching_build_and_test_commands(tmp_path, role, selection):
+    """No provisioned checkout, planner, apt, colcon, hardware or active ROS is required."""
+    (tmp_path / "dirname").symlink_to("/usr/bin/dirname")
+    env = {"PATH": str(tmp_path), "HOME": str(tmp_path), "ROS_DISTRO": "jazzy"}
+    result = subprocess.run(["/bin/bash", PLAN, role, "--ros-distro", "humble"], env=env,
+                            cwd=tmp_path, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert set(tmp_path.iterdir()) == {tmp_path / "dirname"}
+    commands = [shlex.split(line) for line in result.stdout.splitlines() if not line.startswith("#")]
+    base_paths = ["src"] if role not in {"camera", "full"} else ["src", "correction_service"]
+    for action, command in zip(("build", "test"), commands, strict=True):
+        assert command[:5] == [str(ROOT / ".venv/bin/python"), "-m", "colcon", action, "--base-paths"]
+        assert command[5:command.index("--packages-select")] == base_paths
+        start = command.index("--packages-select") + 1
+        assert command[start:command.index("--cmake-force-configure" if action == "build"
+                                           else "--event-handlers")] == selection.split()
+    assert ("path_planning" in result.stdout) == (role in {"bridge", "full"})
+    assert ("tf2_ros" in result.stdout) == (role == "ground")
+    assert "rviz2" not in result.stdout and "robot_state_publisher" not in result.stdout
+    assert ("ros-humble-pybind11-vendor" in result.stdout) == (role in {"camera", "full"})
+    assert "ros-jazzy-pybind11-vendor" not in result.stdout
+
+
+@pytest.mark.parametrize("ubuntu,distro", [("22.04", "humble"), ("24.04", "jazzy")])
+def test_detection_precedes_dependency_selection_without_sourcing_setups(tmp_path, ubuntu, distro):
+    """The ROS version must come from the final choice, even in a fresh shell."""
+    release = tmp_path / "os-release"
+    release.write_text(f'VERSION_ID="{ubuntu}"\n')
+    for name in ("jazzy", "humble"):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "setup.bash").write_text("echo unexpected >&2; exit 99\n")
+    result = subprocess.run(
+        ["/bin/bash", PLAN, "camera"], capture_output=True, text=True,
+        env={"ROS_INSTALL_ROOT": str(tmp_path), "RUNTIME_OS_RELEASE_FILE": str(release)},
+    )
+    assert result.returncode == 0, result.stderr
+    assert f"ros-{distro}-pybind11-vendor" in result.stdout
+    assert not result.stderr
+
+
+@pytest.mark.parametrize("role,variable", [("ground", "GROUND_STATION_ROS_DISTRO"),
+                                           ("full", "ONBOARD_ROS_DISTRO")])
+def test_role_distribution_precedes_host_default_but_not_explicit_option(tmp_path, role, variable):
+    """Print a Humble plan on a Jazzy-default host without evaluating either setup."""
+    release = tmp_path / "os-release"
+    release.write_text('VERSION_ID="24.04"\n')
+    for name in ("jazzy", "humble"):
+        write(tmp_path / name / "setup.bash", "exit 99\n")
+    for flags, expected in [((), "humble"), (("--ros-distro", "jazzy"), "jazzy")]:
+        result = subprocess.run(
+            ["/bin/bash", PLAN, role, *flags], capture_output=True, text=True,
+            env={"ROS_INSTALL_ROOT": str(tmp_path), "RUNTIME_OS_RELEASE_FILE": str(release),
+                 variable: "humble"},
+        )
+        assert result.returncode == 0, result.stderr
+        assert f"ROS={expected} " in result.stdout
+
+
+@pytest.mark.parametrize("args", [[], ["other"], ["full", "--ros-distro"], ["bridge", "--apply"],
+                                 ["camera", "--ros-distro", "unknown"]])
+def test_invalid_plan_never_prints_a_command(args):
+    """Unknown roles and flags cannot fall through to the full build."""
+    result = subprocess.run(["/bin/bash", PLAN, *args], text=True, capture_output=True)
+    assert result.returncode == 2
+    assert "Usage:" in result.stderr
+    assert not result.stdout
+
+
+@pytest.fixture
+def checkout(tmp_path):
+    """No overlay, Python module, tool or service in the fake checkout may be executed."""
+    root = tmp_path / "custom home" / "checkout"
+    for relative in ("scripts/diagnostics/runtime_plan.sh", "scripts/diagnostics/runtime_sources.py",
+                     "scripts/lib/build_dependencies.bash", "scripts/lib/runtime_common.bash"):
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / relative, path)
+    binary = root / ".venv/bin"
+    binary.mkdir(parents=True)
+    (binary / "python").symlink_to(ROOT / ".venv/bin/python")
+    (binary / "dirname").symlink_to("/usr/bin/dirname")
+    for command in ("mediamtx", "ffmpeg", "ffprobe", "v4l2-ctl"):
+        executable(binary / command)
+    for module in ("sitecustomize", "PySide6", "rclpy"):
+        write(root / "trap" / f"{module}.py", "raise RuntimeError('module executed')")
+    return root
+
+
+def write(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(data)
+
+
+def executable(path):
+    write(path, "#!/bin/bash\necho unexpected > \"$HOME/launched\"; exit 98\n")
+    path.chmod(0o755)
+
+
+def package(root, name, *, install="install", version="1.2.3"):
+    """Make a real ament marker and representative generated module, never an active overlay."""
+    prefix = root / install / name
+    write(prefix / "share/ament_index/resource_index/packages" / name, "")
+    write(prefix / "share" / name / "package.xml",
+          f"<package><name>{name}</name><version>{version}</version></package>")
+    source = root / "src" / name
+    if name == "correction_service":
+        source = root / name
+    elif name == "odin_ros_driver":
+        source = root / "drivers/odin/src" / name
+    elif name == "path_planning":
+        source = prefix.parent.parent / name
+    write(source / "package.xml", f"<package><name>{name}</name><version>1.2.3</version></package>")
+    interfaces = {
+        "guided_interfaces": [("msg", "ControlStatus", "_control_status"),
+                              ("msg", "AvoidanceResult", "_avoidance_result"),
+                              ("srv", "ExecuteWaypoints", "_execute_waypoints"),
+                              ("srv", "SetVideoState", "_set_video_state")],
+        "correction_interfaces": [("msg", "CorrectionStatus", "_correction_status"),
+                                  ("msg", "TagObservation", "_tag_observation"),
+                                  ("srv", "SetCorrection", "_set_correction"),
+                                  ("srv", "ConfigureTags", "_configure_tags")],
+    }
+    for kind, interface, module in interfaces.get(name, []):
+        write(source / kind / f"{interface}.{kind}", "# synthetic")
+        for relative in ("__init__.py", f"{kind}/__init__.py", f"{kind}/{module}.py"):
+            write(prefix / "python" / name / relative, "raise RuntimeError('module executed')")
+    return prefix
+
+
+def check(root, role, prefixes, *, python_paths=None, **extra):
+    paths = [p / "python" for p in prefixes] if python_paths is None else python_paths
+    result = subprocess.run(
+        ["/bin/bash", root / "scripts/diagnostics/runtime_plan.sh", role, "--check"],
+        cwd=root, text=True, capture_output=True,
+        env={"HOME": str(root), "PATH": str(root / ".venv/bin"), "ROS_DISTRO": "jazzy",
+             "AMENT_PREFIX_PATH": ":".join(map(str, prefixes)),
+             "PYTHONPATH": ":".join(map(str, [root / "trap", *paths])),
+             "PRIVATE_TOKEN": "unrelated-secret", **extra},
+    )
+    assert "unrelated-secret" not in result.stdout + result.stderr
+    assert "module executed" not in result.stdout + result.stderr
+    assert not (root / "launched").exists()
+    return result
+
+
+def test_ground_checks_selected_prefix_and_generated_python_independently(checkout):
+    """A same-version overlay and a stale Python path are separate failures."""
+    packages = [package(checkout, name) for name in (
+        "guided_interfaces", "correction_interfaces", "guided_sim", "tf2_ros")]
+    good = check(checkout, "ground", packages)
+    assert good.returncode == 0, good.stderr
+    assert f"{packages[0]}/python/guided_interfaces/msg/_control_status.py" in good.stdout
+    assert f"{packages[0]}/python/guided_interfaces/srv/_execute_waypoints.py" in good.stdout
+    assert "odin" not in good.stdout
+    assert "rviz2" not in good.stdout and "robot_state_publisher" not in good.stdout
+    shadow = package(checkout, "guided_interfaces", install="other")
+    wrong = check(checkout, "ground", [shadow, *packages])
+    assert wrong.returncode == 1
+    assert "guided_interfaces" in wrong.stderr and "prefix" in wrong.stderr
+    wrong_python = check(checkout, "ground", [*packages, shadow],
+                         python_paths=[p / "python" for p in [shadow, *packages]])
+    assert wrong_python.returncode == 1
+    assert "_control_status" in wrong_python.stderr
+    absent = check(checkout, "ground", packages[:-1])
+    assert absent.returncode == 1 and "tf2_ros" in absent.stderr
+    other = check(checkout, "ground", packages, GROUND_STATION_PYTHON="/usr/bin/python3")
+    assert other.returncode == 1 and "GROUND_STATION_PYTHON" in other.stderr
+    for relative in ("msg/_avoidance_result.py", "srv/_execute_waypoints.py", "srv/_set_video_state.py"):
+        (packages[0] / "python/guided_interfaces" / relative).unlink()
+    missing = check(checkout, "ground", packages)
+    assert missing.returncode == 1
+    for required in ("_execute_waypoints", "_avoidance_result", "_set_video_state"):
+        assert required in missing.stderr
+
+
+@pytest.mark.parametrize("relative", [
+    "__init__.py", "msg/__init__.py", "srv/__init__.py", "msg/_control_status.py",
+])
+def test_generated_initializers_and_leaf_links(checkout, relative):
+    """An installed link may resolve into its own build but never a foreign workspace."""
+    prefixes = [package(checkout, name) for name in (
+        "guided_interfaces", "correction_interfaces", "guided_sim", "tf2_ros")]
+    interface = prefixes[0] / "python/guided_interfaces" / relative
+    interface.unlink()
+    missing = check(checkout, "ground", prefixes)
+    assert missing.returncode == 1 and "guided_interfaces" in missing.stderr
+    for package_root, expected in [
+        (checkout / "other/install/guided_interfaces", 1),
+        (checkout / "build/correction_interfaces", 1),
+        (checkout / "build/guided_interfaces", 0),
+    ]:
+        target = package_root / "rosidl_generator_py/guided_interfaces" / relative
+        write(target, "raise RuntimeError('module executed')")
+        interface.symlink_to(target)
+        result = check(checkout, "ground", prefixes)
+        assert result.returncode == expected, result.stdout + result.stderr
+        interface.unlink()
+
+
+def test_foreign_package_directory_link_cannot_authorize_itself(checkout):
+    """Valid manifest, markers and declarations cannot make a foreign tree local."""
+    prefixes = [package(checkout, name) for name in (
+        "guided_interfaces", "correction_interfaces", "guided_sim", "tf2_ros")]
+    foreign = checkout / "other/install/guided_interfaces"
+    foreign.parent.mkdir(parents=True)
+    prefixes[0].rename(foreign)
+    prefixes[0].symlink_to(foreign, target_is_directory=True)
+    result = check(checkout, "ground", prefixes)
+    assert result.returncode == 1 and "unexpected prefix" in result.stderr
+
+
+def test_ground_entry_detects_shadow_package_in_script_directory(checkout):
+    """Running ground_station.py puts its script directory ahead of PYTHONPATH."""
+    prefixes = [package(checkout, name) for name in (
+        "guided_interfaces", "correction_interfaces", "guided_sim", "tf2_ros")]
+    write(checkout / "guided_interfaces/__init__.py", "raise RuntimeError('module executed')")
+    result = check(checkout, "ground", prefixes)
+    assert result.returncode == 1 and "guided_interfaces" in result.stderr
+
+
+def test_bridge_reports_missing_planner_without_running_build(checkout):
+    """Only the dedicated bridge role needs a planner for this narrow package set."""
+    packages = [package(checkout, name) for name in (
+        "guided_interfaces", "correction_interfaces", "avoidance_bridge")]
+    executable(packages[-1] / "lib/avoidance_bridge/avoidance_bridge_node")
+    executable(packages[-1] / "lib/avoidance_bridge/avoidance_backend_manager.py")
+    write(packages[-1] / "share/avoidance_bridge/launch/avoidance.launch.py", "raise SystemExit(98)")
+    missing = check(checkout, "bridge", packages)
+    assert missing.returncode == 1
+    assert missing.stderr.splitlines() == ["[runtime-sources] path_planning: missing ament prefix"]
+    planner = checkout / "planner"
+    prefix = package(checkout, "path_planning", install=planner / "install")
+    packages.append(prefix)
+    incomplete = check(checkout, "bridge", packages, AVOIDANCE_WORKSPACE=str(planner))
+    assert incomplete.returncode == 1
+    for required in ("path_planning_node", "PlanMotion", "SetGoal", "PlanResult", "parameter_config.py"):
+        assert required in incomplete.stderr
+    complete_planner(prefix)
+    found = check(checkout, "bridge", packages, AVOIDANCE_WORKSPACE=str(planner))
+    assert found.returncode == 0, found.stderr
+    alias = checkout / "planner-link"
+    alias.symlink_to(planner, target_is_directory=True)
+    linked = check(checkout, "bridge", [*packages[:-1], alias / "install/path_planning"],
+                   AVOIDANCE_WORKSPACE=str(alias))
+    assert linked.returncode == 0, linked.stderr
+    shadowed = check(checkout, "bridge", packages)
+    assert shadowed.returncode == 1 and "unexpected prefix" in shadowed.stderr
+    assert "dyn_small_obs_avoidance-ros2" in shadowed.stderr
+    default = checkout.parent / "dyn_small_obs_avoidance-ros2"
+    packages[-1] = package(checkout, "path_planning", install=default / "install")
+    complete_planner(packages[-1])
+    good = check(checkout, "bridge", packages)
+    assert good.returncode == 0, good.stderr
+    mismatch = check(checkout, "bridge", packages, ONBOARD_ROS_DISTRO="humble")
+    assert mismatch.returncode == 1 and "ONBOARD_ROS_DISTRO" in mismatch.stderr
+    (packages[-2] / "lib/avoidance_bridge/avoidance_backend_manager.py").unlink()
+    missing = check(checkout, "bridge", packages)
+    assert missing.returncode == 1 and "avoidance_backend_manager.py" in missing.stderr
+
+
+def complete_planner(prefix):
+    """Provide the planner's native entry, interface definitions and launch helper."""
+    executable(prefix / "lib/path_planning/path_planning_node")
+    for relative in ("srv/SetGoal.srv", "srv/PlanMotion.srv", "msg/PlanResult.msg",
+                     "launch/parameter_config.py"):
+        write(prefix / "share/path_planning" / relative, "# synthetic")
+
+
+@pytest.mark.parametrize("role", ["bridge", "onboard", "full"])
+def test_external_sources_and_selected_root_must_match(checkout, role):
+    """Even an incomplete full environment should report independent source conflicts."""
+    planner = checkout / "planner"
+    prefixes = [package(checkout, "path_planning", install=planner / "install", version="3.0.0"),
+                package(checkout, "odin_ros_driver", install="drivers/odin/install", version="4.5.6")]
+    result = check(checkout, role, prefixes, ONBOARD_WORKSPACE=str(checkout / "other"),
+                   AVOIDANCE_WORKSPACE=str(planner))
+    assert result.returncode == 1 and "ONBOARD_WORKSPACE" in result.stderr
+    if role != "onboard":
+        assert "path_planning: source version=1.2.3, installed=3.0.0" in result.stderr
+        assert "path_planning_node" in result.stderr and "PlanMotion" in result.stderr
+    if role != "bridge":
+        assert "odin_ros_driver: source version=1.2.3, installed=4.5.6" in result.stderr
+
+
+def test_explicit_bridge_and_identity_fallback_are_visible(checkout):
+    """An existing unrelated overlay must not hide a different selected bridge."""
+    prefixes = [package(checkout, name) for name in (
+        "guided_interfaces", "correction_interfaces", "onboard_control", "mavros")]
+    prefixes.append(package(checkout, "odin_ros_driver", install="drivers/odin/install"))
+    bridge = package(checkout, "extnav_bridge", install="independent/install")
+    prefixes.append(bridge)
+    for prefix, name in [(prefixes[2], "onboard_control_node"), (prefixes[3], "mavros_node"),
+                         (prefixes[4], "host_sdk_sample"), (bridge, "extnav_to_vision_pose"),
+                         (bridge, "extnav_to_vision_pose_identity")]:
+        executable(prefix / "lib" / prefix.name / name)
+    selected = bridge.parent / "setup.bash"
+    executable(selected)
+    result = check(checkout, "onboard", prefixes, EXTNAV_OVERLAY_SETUP=str(selected))
+    assert result.returncode == 0, result.stderr
+    assert "identity-only" in result.stdout and "path_planning" not in result.stdout
+    assert str(prefixes[2] / "lib/onboard_control/onboard_control_node") in result.stdout
+    driver = prefixes[4] / "lib/odin_ros_driver/host_sdk_sample"
+    target = checkout / "drivers/odin/build/odin_ros_driver/host_sdk_sample"
+    executable(target)
+    driver.unlink()
+    driver.symlink_to(target)
+    linked = check(checkout, "onboard", prefixes)
+    assert linked.returncode == 0 and str(target) in linked.stdout
+    control = prefixes[2] / "lib/onboard_control/onboard_control_node"
+    foreign = checkout / "other/install/onboard_control/lib/onboard_control/onboard_control_node"
+    executable(foreign)
+    control.unlink()
+    control.symlink_to(foreign)
+    linked = check(checkout, "onboard", prefixes)
+    assert linked.returncode == 1 and str(foreign) in linked.stdout
+    control.unlink()
+    executable(control)
+    other = checkout / "other/install/setup.bash"
+    executable(other)
+    wrong = check(checkout, "onboard", prefixes, EXTNAV_OVERLAY_SETUP=str(other))
+    assert wrong.returncode == 1 and "extnav_bridge" in wrong.stderr
+    missing = check(checkout, "onboard", prefixes, EXTNAV_OVERLAY_SETUP=str(selected.parent / "absent"))
+    assert missing.returncode == 1 and "unreadable EXTNAV_OVERLAY_SETUP" in missing.stderr
+    executable(bridge / "lib/extnav_bridge/extnav_to_vision_pose_native")
+    native = check(checkout, "onboard", prefixes, EXTNAV_OVERLAY_SETUP=str(selected))
+    assert native.returncode == 0 and "dynamic dependencies unverified" in native.stdout
+    stale = package(checkout, "onboard_control", version="0.0.1")
+    assert stale in prefixes
+    result = check(checkout, "onboard", prefixes)
+    assert result.returncode == 1 and "0.0.1" in result.stderr and "1.2.3" in result.stderr
+
+
+def test_camera_reports_each_reader_and_native_source_without_imports(checkout):
+    """Source and installed readers can resolve different camera modules under one interpreter."""
+    prefixes = [package(checkout, name) for name in (
+        "correction_interfaces", "correction_native", "correction_service")]
+    executable(prefixes[2] / "lib/correction_service/correction_node")
+    native = prefixes[1] / "python/_correction_native.so"
+    write(native, "not loadable")
+    installed = prefixes[2] / "python/correction_service"
+    source = checkout / "correction_service/correction_service"
+    for directory in (installed, source):
+        write(directory / "__init__.py", "raise RuntimeError('module executed')")
+        write(directory / "shared_camera.py", "raise RuntimeError('module executed')")
+    result = check(checkout, "camera", prefixes)
+    assert result.returncode == 0, result.stderr
+    assert f"reader=correction module={installed}/shared_camera.py" in result.stdout
+    for reader in ("line_follow", "downcam", "record_downcam"):
+        assert f"reader={reader} module={source}/shared_camera.py" in result.stdout
+    assert result.stdout.count(f"native={native}") == 4
+    generated = prefixes[0] / "python/correction_interfaces"
+    for relative in ("msg/_tag_observation.py", "srv/_set_correction.py"):
+        (generated / relative).unlink()
+    missing = check(checkout, "camera", prefixes)
+    assert missing.returncode == 1
+    assert "_tag_observation" in missing.stderr and "_set_correction" in missing.stderr
+    package(checkout, "correction_interfaces")
+    write(installed / "shared_camera.py", "# older installed version")
+    stale = check(checkout, "camera", prefixes)
+    assert stale.returncode == 1 and "shared_camera.py" in stale.stderr
+    native.unlink()
+    missing = check(checkout, "camera", prefixes)
+    assert missing.returncode == 1 and "_correction_native" in missing.stderr
