@@ -38,6 +38,7 @@ public:
     geometry_msgs::msg::PoseStamped pose;
     Eigen::Vector3d velocity{Eigen::Vector3d::Zero()};
     Time status_time{}, extnav_time{}, raw_time{}, pose_time{}, velocity_time{};
+    Time pose_entered{}, velocity_entered{};  // Before the control lock, unlike the timeout clocks.
     std::int64_t raw_arrival_ns{}, pose_stamp{}, velocity_stamp{};
   };
   struct Fcu
@@ -51,8 +52,8 @@ public:
   void observe(const Status & message);
   void observe(const Extnav & message);
   // Report even a transient clock interruption to the owner of the fusion dwell.
-  bool observe(const geometry_msgs::msg::PoseStamped & message);
-  bool observe(const geometry_msgs::msg::TwistStamped & message);
+  bool observe(const geometry_msgs::msg::PoseStamped & message, Time entered = std::chrono::steady_clock::now());
+  bool observe(const geometry_msgs::msg::TwistStamped & message, Time entered = std::chrono::steady_clock::now());
   void observe(nav_msgs::msg::Odometry::ConstSharedPtr message, std::int64_t arrival_ns,
     Time received = std::chrono::steady_clock::now(), bool anchored = false);
 
@@ -63,8 +64,8 @@ public:
   bool released(const Run & run, Time since) const;
   bool velocity_ready(Time now, double timeout) const;
   bool applied(const Run & run) const;
-  bool fused(Time now, std::int64_t ros_now_ns, const Run & run, const Fcu & fcu, double pose_timeout,
-    double distance_tolerance, double speed_tolerance) const;
+  std::optional<Time> fusion_through(Time now, std::int64_t ros_now_ns, const Run & run,
+    const Fcu & fcu, double pose_timeout, double distance_tolerance, double speed_tolerance) const;
   RawObservation raw_observation(Time now, std::int64_t stamp, double timeout) const;
 
 private:

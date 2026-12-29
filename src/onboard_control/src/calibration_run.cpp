@@ -139,10 +139,10 @@ void CalibrationRun::interrupt_fusion()
 }
 
 /** The frame can translate despite near-zero velocity. Check the same dwell for line joins. */
-CalibrationRun::Settlement CalibrationRun::settle(Time now, bool fused, const Eigen::Vector2d & reference,
-  double hold_seconds, bool check_motion, double join_speed)
+CalibrationRun::Settlement CalibrationRun::settle(Time now, std::optional<Time> through,
+  const Eigen::Vector2d & reference, double hold_seconds, bool check_motion, double join_speed)
 {
-  if (!fused || state_.application_time == Time{}) {
+  if (!through || state_.application_time == Time{}) {
     state_.stable_since = {};
     return Settlement::Waiting;
   }
@@ -151,7 +151,11 @@ CalibrationRun::Settlement CalibrationRun::settle(Time now, bool fused, const Ei
     fusion_start_ = reference;
   }
   const double held = std::chrono::duration<double>(now - state_.stable_since).count();
-  if (held < hold_seconds) {return Settlement::Waiting;}
+  // Polling a single valid sample cannot finish a positive dwell. A zero hold stays immediate.
+  const double observed = std::chrono::duration<double>(*through - state_.stable_since).count();
+  if (held < hold_seconds || (hold_seconds > 0. && observed < hold_seconds)) {
+    return Settlement::Waiting;
+  }
   if (check_motion && (reference - fusion_start_).norm() > join_speed * held) {
     state_.stable_since = {};
     return Settlement::Settling;
