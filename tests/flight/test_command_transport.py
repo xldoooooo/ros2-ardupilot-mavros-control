@@ -319,6 +319,54 @@ def test_progress_and_final_results_share_cursor_and_ticket_lookup() -> None:
     ]
 
 
+def test_motion_history_keeps_inflight_discrete_results_and_active_waiters(monkeypatch):
+    """3.3/G7：让等待线程在通知后晚于 8000 票才重新获得锁，不能漏掉其结果。"""
+    results = CommandResults(EventLog())
+    waiting = threading.Event()
+    observed = []
+    wait = results._condition.wait
+
+    def observe_wait(timeout):
+        """等按票查询确实进入等待，再提交终态。"""
+        waiting.set()
+        return wait(timeout)
+
+    monkeypatch.setattr(results._condition, "wait", observe_wait)
+    worker = threading.Thread(target=lambda: observed.append(results.wait_for_result(3, 5)))
+    worker.start()
+    assert waiting.wait(5)
+    with results._condition:
+        results.submitted(CommandRequest(1, "motion"), "local")
+        results.record(1, "motion", True, "等待机载确认", final=False)
+        results.record(2, "waypoints", True, "巡检完成")
+        results.record(3, "motion", True, "等待者需要的终态")
+        for ticket in range(4, 8004):
+            results.record(ticket, "motion", True, "已执行")
+    worker.join(5)
+    assert not worker.is_alive()
+    assert observed == [CommandResult(3, 3, "motion", True, "等待者需要的终态")]
+    assert results.wait_for_result(1, 0) is None
+    assert results.wait_for_result(1, 0, False).message == "等待机载确认"
+    assert results.wait_for_result(2, 0).message == "巡检完成"
+    assert len(results.results_after(0)) == 512
+    assert len(results._ticket_results) <= 514
+    assert results.wait_for_result(3, 0) is None and results.wait_for_result(4, 0) is None
+    assert results.wait_for_result(8003, 0).message == "已执行"
+
+
+def test_disconnect_retires_inflight_results_without_inventing_a_terminal():
+    """连接仍在时全部未决票可查，关闭后只保留有限的未决历史。"""
+    results = CommandResults(EventLog())
+    for ticket in range(1, 521):
+        results.submitted(CommandRequest(ticket, "motion"), "local")
+        results.record(ticket, "motion", True, "已发", final=False)
+    assert all(results.wait_for_result(ticket, 0, False) for ticket in range(1, 521))
+    results.disconnect()
+    assert results.wait_for_result(1, 0, False) is None
+    assert results.wait_for_result(520, 0, False).message == "已发"
+    assert results.wait_for_result(520, 0) is None
+
+
 def test_rebuilt_lease_keeps_sequence_but_ignores_previous_grant(monkeypatch):
     """旧连接的迟到授权不能让新连接直接续租。"""
     monkeypatch.setattr(time, "monotonic", lambda: 20.)

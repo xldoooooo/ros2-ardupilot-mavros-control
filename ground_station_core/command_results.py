@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import threading
 import time
-from collections import deque
+from collections import Counter, OrderedDict, deque
 from collections.abc import Callable
 
 from .config import AVOIDANCE_BACKEND_SWITCH_TIMEOUT_SECONDS
@@ -16,6 +16,9 @@ PendingServices = dict[int, tuple[object, CommandRequest, float]]
 
 # 这两个请求没有配套的命令结果话题，服务受理后由各自的状态回读核对。
 _SERVICE_ONLY = frozenset({"navigation_mode", "avoidance_backend"})
+
+# 增量窗口保持原容量，结束的运动票和离散命令分别保留一窗供缺口对账。
+_RESULT_WINDOW = 512
 
 
 def reconcile_gap(
@@ -81,9 +84,12 @@ class CommandResults:
         self._events = events
         self._condition = threading.Condition()
         self._sequence = 0
-        self._results: deque[CommandResult] = deque(maxlen=512)
+        self._results: deque[CommandResult] = deque(maxlen=_RESULT_WINDOW)
         self._ticket_results: dict[int, CommandResult] = {}
         self._submitted: dict[int, tuple[str, str]] = {}
+        self._waiters: Counter[int] = Counter()
+        self._motion_history: OrderedDict[int, None] = OrderedDict()
+        self._discrete_history: OrderedDict[int, None] = OrderedDict()
 
     def submitted(self, command: CommandRequest, source_id: str) -> None:
         """在实际发送边界登记来源和命令，等待 Tag 或仍排队的票不接收回执。"""
@@ -93,7 +99,20 @@ class CommandResults:
     def disconnect(self) -> None:
         """ROS 会话串行更替，旧连接的未决票不再接收下一连接的回执。"""
         with self._condition:
+            for ticket in self._submitted:
+                if result := self._ticket_results.get(ticket):
+                    self._archive(result)
             self._submitted.clear()
+
+    def _archive(self, result: CommandResult) -> None:
+        """在条件锁内回收结束或已断开的票。等待线程尚未取走的结果延后回收。"""
+        history = self._motion_history if result.command == "motion" else self._discrete_history
+        history[result.ticket] = None
+        history.move_to_end(result.ticket)
+        if len(history) > _RESULT_WINDOW:
+            ticket, _ = history.popitem(last=False)
+            if ticket not in self._waiters:
+                self._ticket_results.pop(ticket, None)
 
     def service_result(self, ticket: int, command: str, success: bool, message: str, *, final: bool) -> None:
         """话题已终结或连接已退出时，迟来的服务信息不可改写结论。"""
@@ -114,14 +133,23 @@ class CommandResults:
         """供初始化流程与 CLI 等待机载命令的终态或进度。"""
         deadline = time.monotonic() + timeout
         with self._condition:
-            while True:
-                result = self._ticket_results.get(ticket)
-                if result is not None and (result.final or not require_final):
-                    return result
-                remaining = deadline - time.monotonic()
-                if remaining <= 0.0:
-                    return None
-                self._condition.wait(timeout=remaining)
+            self._waiters[ticket] += 1
+            try:
+                while True:
+                    result = self._ticket_results.get(ticket)
+                    if result is not None and (result.final or not require_final):
+                        return result
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0.0:
+                        return None
+                    self._condition.wait(timeout=remaining)
+            finally:
+                self._waiters[ticket] -= 1
+                if not self._waiters[ticket]:
+                    del self._waiters[ticket]
+                    if (ticket not in self._submitted and ticket not in self._motion_history
+                            and ticket not in self._discrete_history):
+                        self._ticket_results.pop(ticket, None)
 
     def ingest(self, message: object, successful: bool) -> None:
         """只合并本连接、同来源、同命令的可靠结果，保留航点计数。"""
@@ -176,6 +204,8 @@ class CommandResults:
             )
             self._results.append(result)
             self._ticket_results[ticket] = result
+            if ticket not in self._submitted:
+                self._archive(result)
             self._condition.notify_all()
         detail = f"{command} (ticket={ticket})：{message}"
         if not success and not final:
