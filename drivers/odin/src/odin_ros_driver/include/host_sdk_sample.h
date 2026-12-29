@@ -44,6 +44,7 @@ limitations under the License.
 #  include <cv_bridge/cv_bridge.h>
 #endif
 #include <thread>
+#include <cstdint>
 #include <Eigen/Dense>
 #include <atomic>
 #include <unordered_map>
@@ -1478,7 +1479,9 @@ void publishRgb(capture_Image_List_t *stream) {
     }
 
     /** Publish FCU odometry while preserving native map and physical sensor transforms. */
-    void publishOdometry(capture_Image_List_t* stream, OdometryType odom_type, bool show_path, bool show_camerapose) {
+    bool publishOdometry(capture_Image_List_t* stream, OdometryType odom_type, bool show_path,
+                         bool show_camerapose, std::uintptr_t connection = 0) {
+            if (!stream || !stream->imageList[0].pAddr) return false;
         
 #ifdef ROS2
             auto msg = nav_msgs::msg::Odometry();
@@ -1492,9 +1495,12 @@ void publishRgb(capture_Image_List_t *stream) {
             //RCLCPP_INFO(rclcpp::get_logger("device_cb"), "odom %ld",odom_data->timestamp_ns);
 
             uint32_t data_len = stream->imageList[0].length;
+            // Host-time and PTP conversion must not make one repeated SDK sample look new.
+            std::uint64_t source_ns;
             if (data_len == sizeof(ros_odom_convert_complete_t)) {
 
                 ros_odom_convert_complete_t* odom_data = (ros_odom_convert_complete_t*)stream->imageList[0].pAddr;
+                source_ns = odom_data->timestamp_ns;
                 #ifdef ROS2
                     msg.header.stamp = make_aligned_stamp(odom_data->timestamp_ns, node_);
                 #else
@@ -1555,6 +1561,7 @@ void publishRgb(capture_Image_List_t *stream) {
             } else if (data_len == sizeof(ros2_odom_convert_t)) {
 
                 ros2_odom_convert_t* odom_data = (ros2_odom_convert_t*)stream->imageList[0].pAddr;
+                source_ns = odom_data->timestamp_ns;
                 #ifdef ROS2
                     msg.header.stamp = make_aligned_stamp(odom_data->timestamp_ns, node_);
                 #else
@@ -1569,6 +1576,9 @@ void publishRgb(capture_Image_List_t *stream) {
                 msg.pose.pose.orientation.y = static_cast<double>(odom_data->orient[1]) / 1e6;
                 msg.pose.pose.orientation.z = static_cast<double>(odom_data->orient[2]) / 1e6;
                 msg.pose.pose.orientation.w = static_cast<double>(odom_data->orient[3]) / 1e6;
+            } else {
+                // Unknown SDK layouts must not publish a default pose.
+                return false;
             }
 
             // Keep the physical IMU pose for device camera/LiDAR visualization only.
@@ -1578,13 +1588,12 @@ void publishRgb(capture_Image_List_t *stream) {
                     fcu_installation_.apply(msg);
                 } catch (const std::exception& error) {
                     LOG_WARN("Invalid Odin odometry: %s", error.what());
-                    return;
+                    return false;
                 }
             }
 
             // Center cloud filtering on the same FCU reference used by flight consumers.
-            if (downsample_config_.enabled && odom_type == OdometryType::HIGHFREQ &&
-                (data_len == sizeof(ros_odom_convert_complete_t) || data_len == sizeof(ros2_odom_convert_t))) {
+            if (downsample_config_.enabled && odom_type == OdometryType::HIGHFREQ) {
                 std::lock_guard<std::mutex> lock(downsample_center_mutex_);
                 downsample_center_ = {msg.pose.pose.position.x, msg.pose.pose.position.y, msg.pose.pose.position.z};
                 downsample_has_center_ = true;
@@ -1787,21 +1796,7 @@ void publishRgb(capture_Image_List_t *stream) {
                     odom_highfreq_publisher_->publish(std::move(msg));
                     break;
                 case OdometryType::TRANSFORM:
-                    {
-                    geometry_msgs::msg::TransformStamped transformStamped;
-                    transformStamped.header.stamp = msg.header.stamp;
-                    transformStamped.header.frame_id = "odom";
-                    transformStamped.child_frame_id = "map";
-                    transformStamped.transform.translation.x = msg.pose.pose.position.x;
-                    transformStamped.transform.translation.y = msg.pose.pose.position.y;
-                    transformStamped.transform.translation.z = msg.pose.pose.position.z;
-                    transformStamped.transform.rotation.x = msg.pose.pose.orientation.x;
-                    transformStamped.transform.rotation.y = msg.pose.pose.orientation.y;
-                    transformStamped.transform.rotation.z = msg.pose.pose.orientation.z;
-                    transformStamped.transform.rotation.w = msg.pose.pose.orientation.w;
-                    tf_broadcaster->sendTransform(transformStamped);
-                    }
-                    break;
+                    return publishMapTransform(msg, source_ns, connection);
             }
 #else
             switch(odom_type) {
@@ -1938,23 +1933,10 @@ void publishRgb(capture_Image_List_t *stream) {
                     odom_highfreq_publisher_.publish(msg);
                     break;
                 case OdometryType::TRANSFORM:
-                    {
-                    geometry_msgs::TransformStamped transformStamped;
-                    transformStamped.header.stamp = msg.header.stamp;
-                    transformStamped.header.frame_id = "odom";
-                    transformStamped.child_frame_id = "map";
-                    transformStamped.transform.translation.x = msg.pose.pose.position.x;
-                    transformStamped.transform.translation.y = msg.pose.pose.position.y;
-                    transformStamped.transform.translation.z = msg.pose.pose.position.z;
-                    transformStamped.transform.rotation.x = msg.pose.pose.orientation.x;
-                    transformStamped.transform.rotation.y = msg.pose.pose.orientation.y;
-                    transformStamped.transform.rotation.z = msg.pose.pose.orientation.z;
-                    transformStamped.transform.rotation.w = msg.pose.pose.orientation.w;
-                    tf_broadcaster->sendTransform(transformStamped);
-                    }
-                    break;
+                    return publishMapTransform(msg, source_ns, connection);
             }
 #endif
+            return true;
     }
 
     void initialize_data_logger(std::string data_dir = "") {
@@ -2072,6 +2054,50 @@ void publishRgb(capture_Image_List_t *stream) {
     }
 
 private:
+    // Serialize only map emissions, leaving connection changes and status reads independent of DDS.
+    std::mutex map_tf_mutex_;
+    // A genuine reconnect can restart device time even if the vendor reuses a device handle.
+    std::uintptr_t map_connection_ = 0;
+    std::uint64_t map_source_ns_ = 0;
+
+    // Keep the physical odom-to-map transform independent of FCU installation offsets.
+    bool publishMapTransform(const ros::Odometry& msg, std::uint64_t source_ns, std::uintptr_t connection) {
+        const auto& q = msg.pose.pose.orientation;
+        Eigen::Quaterniond rotation(q.w, q.x, q.y, q.z);
+        if (!source_ns || !ros_time_to_ns(msg.header.stamp) ||
+            !rotation.coeffs().allFinite() || rotation.norm() < 1e-9) return false;
+        rotation.normalize();
+#ifdef ROS2
+        if (msg.header.stamp.sec < 0) return false;
+        geometry_msgs::msg::TransformStamped transform;
+#else
+        geometry_msgs::TransformStamped transform;
+#endif
+        transform.header = msg.header;
+        transform.child_frame_id = "map";
+        transform.transform.translation.x = msg.pose.pose.position.x;
+        transform.transform.translation.y = msg.pose.pose.position.y;
+        transform.transform.translation.z = msg.pose.pose.position.z;
+        transform.transform.rotation.x = rotation.x();
+        transform.transform.rotation.y = rotation.y();
+        transform.transform.rotation.z = rotation.z();
+        transform.transform.rotation.w = rotation.w();
+
+        std::lock_guard<std::mutex> lock(map_tf_mutex_);
+        // The legacy ROS 1 caller has no connection cookie and cannot distinguish a restart.
+        if (connection && (connection < map_connection_ ||
+            (connection == map_connection_ && source_ns <= map_source_ns_))) return false;
+        try {
+            tf_broadcaster->sendTransform(transform);
+        } catch (const std::exception& error) {
+            std::cerr << "Odin map transform publication failed: " << error.what() << '\n';
+            return false;
+        }
+        map_connection_ = connection;
+        map_source_ns_ = source_ns;
+        return true;
+    }
+
     // Add the following member variables
     std::mutex rgb_queue_mutex_;
     std::deque<ImageConstPtr> rgb_image_queue_;

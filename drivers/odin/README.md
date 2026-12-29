@@ -12,6 +12,10 @@ Host 发布层只右乘固定 `I←F`，不学习初始姿态、不移动或旋�
 物理 IMU/雷达/设备相机仍保留自身坐标，TF 链为 `odom←fcu←imu←lidar`；
 SLAM 点云、设备内部算法、WIWC 外参载荷及 `odom←map` 不作安装转换。
 
+ROS 2 的地图定位以本次连接内成功发出的有效 `odom←map` TF 为据。两种已知长度均核对
+非零旋转四元数和递增设备源戳。主机对时不能使重复帧变为新观测。断开会清除定位证据，
+新连接可从更小的设备时间开始。状态中的 `tf_age_seconds` 从该帧的实际回调到达时刻计算。
+
 唯一 Odin 安装配置为 `config/aircraft/<编号>/odin_extrinsics.yaml` 的 `/**/ros__parameters`：
 `pitch_cam` 定义 `R_FI=Ry(pitch_cam)`（rad，上仰25°为 `-0.4363323129985824`），
 `odin_x/y/z` 是飞控到 IMU 的向量（水平 FLU、m）。只补固定 pitch，roll/yaw 为零，自动学习禁用。

@@ -191,7 +191,8 @@ char driver_start_time[32];
 #ifdef ROS2
 // Navigation evidence belongs to one driver process and one hardware connection.
 static std::mutex navigation_mutex;
-static uint64_t navigation_connection = 0;
+// The SDK can recycle a handle; the callback cookie identifies the registration instead.
+static std::atomic<std::uintptr_t> navigation_connection{0};
 // Only a successful device map_mode command can establish a supported runtime mode.
 static std::atomic<int> navigation_device_mode{-1};
 static std::chrono::steady_clock::time_point navigation_last_tf{};
@@ -240,7 +241,7 @@ static std_msgs::msg::String navigation_status_message() {
     output << "{\"mode\":" << navigation_json_string(mode)
            << ",\"map_path\":" << navigation_json_string(g_relocalization_map_abs_path)
            << ",\"session_id\":" << navigation_json_string(
-                  navigation_process_id + "-" + std::to_string(navigation_connection))
+                  navigation_process_id + "-" + std::to_string(navigation_connection.load()))
            << ",\"connected\":" << (deviceConnected.load() ? "true" : "false")
            << ",\"localized\":" << (localized ? "true" : "false")
            << ",\"tf_age_seconds\":" << age << '}';
@@ -964,11 +965,14 @@ static void lidar_data_callback(const lidar_data_t *data, void *user_data)
         return;
     }
     
-    device_handle *dev_handle = static_cast<device_handle *>(user_data);
-    if(!dev_handle || !data) {
+    if(!user_data || !data) {
         printf("Invalid device handle or data.\n");
         return;
     }
+    #ifdef ROS2
+    const auto connection = reinterpret_cast<std::uintptr_t>(user_data);
+    if (connection != navigation_connection.load()) return;
+    #endif
     imu_convert_data_t *imudata = nullptr;
     lidar_device_status_t *dev_info_data;
     
@@ -1184,12 +1188,17 @@ static void lidar_data_callback(const lidar_data_t *data, void *user_data)
             {
                 if (g_custom_map_mode == 2) {
                     #ifdef ROS2
-                    {
-                        std::lock_guard<std::mutex> lock(navigation_mutex);
-                        navigation_last_tf = std::chrono::steady_clock::now();
-                    }
+                    // Preserve receipt time but commit it only after a valid map transform was sent.
+                    const auto received = std::chrono::steady_clock::now();
+                    if (!g_ros_object->publishOdometry((capture_Image_List_t *)&data->stream,
+                            OdometryType::TRANSFORM, false, false, connection)) break;
+                    std::lock_guard<std::mutex> lock(navigation_mutex);
+                    if (!deviceConnected || connection != navigation_connection.load()) break;
+                    navigation_last_tf = std::max(navigation_last_tf, received);
+                    #else
+                    if (!g_ros_object->publishOdometry((capture_Image_List_t *)&data->stream,
+                            OdometryType::TRANSFORM, false, false)) break;
                     #endif
-                    g_ros_object->publishOdometry((capture_Image_List_t *)&data->stream, OdometryType::TRANSFORM, false, false);
                     if (!g_relocalization_success_msg_printed) {
                     #ifdef ROS2
                         RCLCPP_INFO(rclcpp::get_logger("odom"), "relocalization success!");
@@ -1830,7 +1839,12 @@ try
  
         lidar_data_callback_info_t data_callback_info;
         data_callback_info.data_callback = lidar_data_callback;
+        #ifdef ROS2
+        // The Linux SDK passes this opaque value back unchanged. It is never dereferenced.
+        data_callback_info.user_data = reinterpret_cast<void*>(navigation_connection.load());
+        #else
         data_callback_info.user_data = &odinDevice;
+        #endif
 
         if (g_shutdown_requested) {
             return;
