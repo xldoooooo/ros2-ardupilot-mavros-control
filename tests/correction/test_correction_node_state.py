@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import time
-from dataclasses import replace
+from dataclasses import FrozenInstanceError, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -300,6 +300,31 @@ def test_sampling_release_and_publication_order(correction_node, tmp_path, monke
         assert terminal.last_error == result.message == "首个故障"
     if exit_path == "cleanup":
         assert not terminal.service_available and "不能关闭" in result.message
+
+
+def test_job_status_view_is_independent_of_worker_and_pending_stop(correction_node, tmp_path):
+    """保留一份收敛时的事实；后续停止与释放都不能改变原投影。"""
+    from correction_interfaces.msg import CorrectionStatus
+    from correction_service.projection import fill_job_status
+
+    node = correction_node
+    job = node._job = replace(_job(node, tmp_path, _candidate(node)), lifecycle=JobLifecycle())
+    with pytest.raises(FrozenInstanceError):
+        job.source_id = "replaced"
+    with node._lock:
+        job.lifecycle.camera_ready()
+        job.lifecycle.accepted_sample()
+        job.lifecycle.converged()
+        view = job.status_view()
+        node._request_job_stop_locked("中止任务")
+        job.lifecycle.capture_closed(True)
+    assert job.io.stop_event.is_set() and job.lifecycle.snapshot().resources_released
+    assert job.lifecycle.snapshot().phase is JobPhase.STOPPING
+    status = CorrectionStatus()
+    fill_job_status(status, view, odom_released=True)
+    assert status.state == CorrectionStatus.STATE_CONVERGED and status.state_text == "converged"
+    assert status.job_source_id == "test" and status.active and not status.resources_released
+    assert status.samples_accepted == 1 and status.message == "停留段收敛，正在冻结滑窗候选"
 
 
 def test_sampling_drops_reordered_images_without_failing(correction_node, tmp_path, monkeypatch):

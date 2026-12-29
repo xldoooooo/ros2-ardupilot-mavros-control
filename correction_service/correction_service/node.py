@@ -71,6 +71,7 @@ from .journal import JobJournal, configure_service_logger
 from .projection import (
     APPLICATION_TO_MESSAGE,
     OPERATION_TEXT,
+    JobStatusView,
     fill_candidate_status,
     fill_job_status,
     fill_result_details,
@@ -112,6 +113,18 @@ class _Job:
     application: ApplicationAttempt
     lifecycle: JobLifecycle
     io: _JobIO
+
+    def status_view(self) -> JobStatusView:
+        """在节点原来的锁内读取任务进度，投影层不持有可写对象或 IO。"""
+        progress = self.sampling.snapshot() if self.sampling is not None else SamplingSnapshot()
+        return JobStatusView(
+            job_id=self.job_id, source_id=self.source_id, operation=self.operation,
+            expected_tag_id=self.expected_tag_id, apply_requested=self.apply_requested,
+            odin_session_id=self.odin_session_id, base_revision=self.base_revision,
+            base_window_revision=self.base_window_revision, started_monotonic=self.started_monotonic,
+            progress=progress, facts=self.lifecycle.snapshot(),
+            extnav_revision=self.application.snapshot().revision, log_path=str(self.io.journal.path),
+        )
 
     # SITL 的图像观测钩子只需这三个只读字段；内部统一通过生命周期事件和快照访问。
     @property
@@ -1564,7 +1577,7 @@ class CorrectionServiceNode(Node):
             message=message,
             candidate=self._candidate_audit(attempt.candidate),
         )
-        self._result_pub.publish(self._make_result(job, success))
+        self._result_pub.publish(self._make_result(job))
         facts = job.lifecycle.snapshot()
         self._service_logger.info(
             "操作结束 job=%s success=%s saved=%s app=%s resources=%s outcome=%s",
@@ -1585,7 +1598,7 @@ class CorrectionServiceNode(Node):
                 job.sampling.snapshot().quality, facts.samples_accepted, *job.sampling.convergence_times(),
             )
 
-    def _make_result(self, job: _Job, success: bool) -> CorrectionResult:
+    def _make_result(self, job: _Job) -> CorrectionResult:
         """把冻结操作状态转换为接口 2.0 可靠结果。"""
         progress = job.sampling.snapshot() if job.sampling is not None else SamplingSnapshot()
         candidate = job.application.snapshot().candidate
@@ -1598,8 +1611,8 @@ class CorrectionServiceNode(Node):
         message.expected_tag_id = job.expected_tag_id
         message.detected_tag_id = progress.detected_tag_id
         message.apply_requested = job.apply_requested
-        message.success = success
         facts = job.lifecycle.snapshot()
+        message.success = facts.phase is JobPhase.SUCCEEDED
         message.window_saved = facts.window_saved
         message.resources_released = facts.resources_released
         attempt = job.application.snapshot()
@@ -1616,7 +1629,11 @@ class CorrectionServiceNode(Node):
         message.window_size = window.size
         message.successful_calibrations = window.successful_calibrations
         message.extnav_revision = attempt.revision
-        fill_result_details(message, job, progress.quality, candidate)
+        # 原路径在读取应用、窗口证据后才取 outcome，允许期间收到迟到确认。
+        fill_result_details(
+            message, job.lifecycle.snapshot(), progress.quality, candidate,
+            started_monotonic=job.started_monotonic, log_path=str(job.io.journal.path),
+        )
         return message
 
     def _publish_status(self) -> None:
@@ -1633,9 +1650,7 @@ class CorrectionServiceNode(Node):
                     self._window.confirm_by_status(confirmed)
                     job.lifecycle.confirmed_late()
                     job.io.journal.write("extnav_applied_status", revision=job.application.snapshot().revision)
-                    self._result_pub.publish(self._make_result(
-                        job, job.lifecycle.snapshot().phase is JobPhase.SUCCEEDED
-                    ))
+                    self._result_pub.publish(self._make_result(job))
             window = self._window.snapshot()
             candidate = job.application.snapshot().candidate if job is not None and job.lifecycle.active else None
             if candidate is None:
@@ -1661,7 +1676,10 @@ class CorrectionServiceNode(Node):
             message.keyframes = [keyframe_message(item, self.config.window) for item in window.keyframes]
             message.window_state = self._window_state_locked()
             message.window_message = window.message
-            fill_job_status(message, job, odom_released=self._odom_subscription is None)
+            fill_job_status(
+                message, job.status_view() if job is not None else None,
+                odom_released=self._odom_subscription is None,
+            )
             self._fill_candidate_status(message, candidate)
             if job is not None:
                 # 最近 job 的应用证据不能来自前一轮保存候选。

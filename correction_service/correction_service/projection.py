@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import time
-from typing import TYPE_CHECKING
+from dataclasses import dataclass
 
 from correction_interfaces.msg import (
     CalibrationKeyframe as CalibrationKeyframeMessage,
@@ -20,8 +20,24 @@ from .geometry import wrap_angle
 from .sampling import SamplingSnapshot
 from .window import CalibrationKeyframe, RegistrationResult, WindowCandidate
 
-if TYPE_CHECKING:
-    from .node import _Job
+
+@dataclass(frozen=True)
+class JobStatusView:
+    """一次心跳使用的启动参数和只读快照，无线程、信号、日志或候选写入口。"""
+
+    job_id: str
+    source_id: str
+    operation: int
+    expected_tag_id: int
+    apply_requested: bool
+    odin_session_id: str
+    base_revision: int
+    base_window_revision: int
+    started_monotonic: float
+    progress: SamplingSnapshot
+    facts: JobSnapshot
+    extnav_revision: int
+    log_path: str
 
 
 # 业务阶段到 ROS 枚举的映射；没有任务时单独投影空闲态。
@@ -60,7 +76,8 @@ def _job_elapsed_s(started_monotonic: float, facts: JobSnapshot) -> float:
 
 
 def fill_result_details(
-    message: CorrectionResult, job: _Job, snapshot: QualitySnapshot, candidate: WindowCandidate | None,
+    message: CorrectionResult, facts: JobSnapshot, snapshot: QualitySnapshot, candidate: WindowCandidate | None,
+    *, started_monotonic: float, log_path: str,
 ) -> None:
     """沿用构建终态开始时取得的质量和候选，缺失的标量按接口约定填零。"""
     message.correction_x_m = _field_value(candidate, "x_m")
@@ -69,7 +86,6 @@ def fill_result_details(
     message.correction_tilt_deg = _field_degrees(
         candidate, "correction_tilt_rad"
     )
-    facts = job.lifecycle.snapshot()
     message.samples_accepted = facts.samples_accepted
     message.samples_rejected = facts.samples_rejected
     message.position_std_m = _field_value(candidate, "position_std_m")
@@ -92,16 +108,16 @@ def fill_result_details(
     message.expected_yaw_jump_deg = _field_degrees(
         candidate, "expected_yaw_jump_rad"
     )
-    message.duration_s = _job_elapsed_s(job.started_monotonic, facts)
+    message.duration_s = _job_elapsed_s(started_monotonic, facts)
     message.processing_rate_hz = snapshot.processing_rate_hz
     message.processing_time_ms = snapshot.processing_time_ms
     message.candidate_stage = candidate.stage if candidate is not None else ""
     message.outcome = facts.outcome
     message.message = facts.message
-    message.log_path = str(job.io.journal.path)
+    message.log_path = log_path
 
 
-def fill_job_status(message: CorrectionStatus, job: _Job | None, *, odom_released: bool) -> None:
+def fill_job_status(message: CorrectionStatus, job: JobStatusView | None, *, odom_released: bool) -> None:
     """投影当前或最近一次任务。候选及最新应用证据另按原顺序覆盖。"""
     if job is None:
         message.active = False
@@ -115,9 +131,9 @@ def fill_job_status(message: CorrectionStatus, job: _Job | None, *, odom_release
         message.message = "服务空闲；下视相机和任务 Odin 订阅已关闭"
         return
 
-    progress = job.sampling.snapshot() if job.sampling is not None else SamplingSnapshot()
+    progress = job.progress
     snapshot = progress.quality
-    facts = job.lifecycle.snapshot()
+    facts = job.facts
     message.active = facts.phase.active
     message.state = STATE_TO_MESSAGE[facts.phase]
     message.state_text = facts.phase.value
@@ -152,8 +168,8 @@ def fill_job_status(message: CorrectionStatus, job: _Job | None, *, odom_release
     message.converged = snapshot.converged
     message.window_saved = facts.window_saved
     message.resources_released = facts.resources_released
-    message.extnav_revision = job.application.snapshot().revision
-    message.log_path = str(job.io.journal.path)
+    message.extnav_revision = job.extnav_revision
+    message.log_path = job.log_path
     message.message = facts.message
     message.last_error = facts.last_error
 
