@@ -10,7 +10,9 @@ from pathlib import Path
 
 # 独立脚本的 sys.path 默认只有 video_service/；补入项目根以复用地面端窗口外框。
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
-if str(_PROJECT_ROOT) not in sys.path:
+if not __package__:
+    if str(_PROJECT_ROOT) in sys.path:
+        sys.path.remove(str(_PROJECT_ROOT))
     sys.path.insert(0, str(_PROJECT_ROOT))
 
 

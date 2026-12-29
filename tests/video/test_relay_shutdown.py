@@ -23,8 +23,7 @@ from pathlib import Path
 import signal
 import sys
 from types import SimpleNamespace
-sys.path.insert(0, str(Path.cwd() / 'video_service'))
-import ground_relay as relay
+from video_service import ground_relay as relay
 target = Path(sys.argv[-1])
 mode = sys.argv[2]
 def command(args):
