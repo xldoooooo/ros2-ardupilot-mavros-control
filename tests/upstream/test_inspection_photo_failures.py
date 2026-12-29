@@ -90,6 +90,21 @@ def test_failure_before_video_is_accepted_changes_pending_success():
     assert attempts == ["07", "08", "0D"]
 
 
+def test_failure_seen_before_capture_receipt_survives_a_directory_outage():
+    """先有目录、再有到点证据，落地前目录失联也不能丢掉已经确认的失败。"""
+    sent = []
+    projector = UpstreamStatusProjector(lambda: "UAV", lambda p: not sent.append(p), EventLog())
+    projector.begin_mission(8, "inspection", (23, 11), source_id="gui", aircraft_id="A")
+    projector.observe_ground_media((_media(2, "missing"),))
+    projector.observe_video_capture(VideoCaptureEvent(1, "gui", 42, True, 2, 8, 2, "2", "", "完成"))
+    projector.observe_ground_media((), "目录暂时不可用")
+    projector.observe_result(CommandResult(1, 8, "waypoints", True, "完成"))
+    projector.begin_landing(9)
+    projector.observe_result(CommandResult(2, 9, "land", True, "完成"))
+    projector.observe_ground_media((_media(),))
+    assert [p["uavStatus"] for p in sent] == ["07", "0D"]
+
+
 def test_only_matching_inspection_photos_count_before_success():
     """两图都晚到，别轮、别机和错误抓拍身份均不能误判。"""
     sent = []
