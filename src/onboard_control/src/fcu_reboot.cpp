@@ -169,8 +169,11 @@ void OnboardControlNode::reboot_tick(const SteadyTime now)
   }
 }
 
+/** Retire the sole reboot transaction even when its ACK never arrived. */
 void OnboardControlNode::finish_reboot(bool success, const std::string & message)
 {
+  // Origin queries remove their own handles immediately. Only this reboot can still be pending.
+  reboot_client_->prune_pending_requests();
   fcu_session_.finish();
   set_status_message(message, success ? StatusLogLevel::kInfo : StatusLogLevel::kError);
   if (const auto & command = fcu_session_.command()) {
