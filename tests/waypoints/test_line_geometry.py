@@ -69,6 +69,57 @@ def test_only_slow_independent_spatial_evidence_can_expand_the_envelope(mode):
     assert g
 
 
+@pytest.mark.parametrize("retarget", [False, True])
+def test_length_change_keeps_the_same_votes_for_both_ack_schedules(retarget):
+    """A millimetre of extra length changes neither station coordinates nor learned evidence."""
+    runs = []
+    for separate in (False, True):
+        estimator = Estimator(K, np.zeros(5), MOUNT, require_ack=True)
+        seed = None
+        accepted = []
+        for i in range(41):
+            stamp = T0 + i * DT
+            moving = retarget and (i // 6) % 2
+            leg = dict(goal=[8.001 if moving else 8., 0.], raw=[.08 * i, 0., 1.025])
+            _, proposal, reason = observe(estimator, stamp, seed=seed, **leg)
+            if i:
+                assert proposal, reason
+                accepted.append(proposal)
+                seed = proposal
+                if separate:
+                    # A repeated raw pose can carry a newer ACK before the next image.
+                    estimator.push(state(stamp, now_ns=stamp + 10_000_000, seed=seed, **leg))
+        runs.append(accepted)
+    anchors = [sum("anchor" in g for g in run) for run in runs]
+    assert anchors == [25, 25]
+    assert runs[0] == runs[1]
+
+
+@pytest.mark.parametrize("change", [
+    {"goal": [8., .12]}, {"start": [0., .05], "goal": [8., .05]},
+    {"start": [8., 0.], "goal": [0., 0.]}, {"revision": 1, "generation": 8},
+])
+def test_old_ack_cannot_restore_votes_after_a_basis_change(change):
+    """Reproject only the accepted raw seed, never old stations or in-flight pixels."""
+    estimator = Estimator(K, np.zeros(5), MOUNT, require_ack=True)
+    seed = None
+    for i in range(16):
+        _, seed, _ = observe(estimator, T0 + i * DT, raw=[.08 * i, 0., 1.025], seed=seed)
+    assert "anchor" not in seed and len(estimator._votes) == 14
+    # Retarget while a newer image and the preceding proposal await completion.
+    stamp = T0 + 16 * DT
+    estimator.push(state(stamp, seed=estimator._history, raw=[1.28, 0., 1.025]))
+    estimator.predict(stamp, SHAPE)
+    estimator.push(state(stamp, seed=seed, raw=[1.28, 0., 1.025], **change))
+    assert estimator._history == seed
+    assert not estimator._pending and not estimator._votes
+    assert estimator.update(Detection(stamp, True, .9, "observed"))[0] is None
+    for i in (17, 18):
+        _, proposal, _ = observe(estimator, T0 + i * DT, seed=seed,
+                                 raw=[.08 * i, 0., 1.025], **change)
+    assert proposal and "anchor" not in proposal
+
+
 def test_slow_travel_accumulates_but_a_camera_gap_does_not_supply_progress():
     estimator = Estimator(K, np.zeros(5), MOUNT)
     for i in range(150):
