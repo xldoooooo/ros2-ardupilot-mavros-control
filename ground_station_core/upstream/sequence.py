@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from enum import Enum, auto
 from typing import Protocol
@@ -14,6 +15,7 @@ from ..models import (
     WaypointTrackingController,
 )
 from ..waypoint_io import Waypoint
+from .models import UpstreamAction
 
 
 # 返航仍使用原有的 FCU local 四元组，提交时才走统一航点校验。
@@ -112,6 +114,7 @@ class Advance:
     """进入新阶段。巡检落地必须先移交失败归属，再清票和读取待机策略。"""
 
     phase: str
+    ticket: int | None = None
     finish_inspection: bool = False
 
 
@@ -123,6 +126,47 @@ class Abort:
 @dataclass(frozen=True)
 class Complete:
     reason: str
+
+
+def can_preempt_countdown(action: UpstreamAction) -> bool:
+    """普通降落和紧急降落都可以打断上位机倒计时。"""
+    return action in {UpstreamAction.LAND, UpstreamAction.EMERGENCY_LAND}
+
+
+@dataclass(frozen=True)
+class Countdown:
+    """只保存开始时的模式和截止时间，定时器与对话框仍由窗口管理。"""
+
+    mode: str
+    deadline: float
+
+    def active(
+        self, snapshot: VehicleSnapshot, *, mode: str, shutting_down: bool, environment_active: bool,
+    ) -> bool:
+        """会话退出、模式变化或失去控制权时取消，不隐式续期。"""
+        return (
+            not shutting_down and environment_active and mode == self.mode
+            and snapshot.onboard_available and snapshot.connected and snapshot.control_authority
+        )
+
+    def remaining(self, now: float) -> int:
+        return max(0, math.ceil(self.deadline - now))
+
+
+def submission_transition(
+    current: FlightSequence | None, submitted: FlightSequence, phase: str, ticket: int | None,
+) -> Advance | Abort | None:
+    """审批可能嵌套刷新。先认领原对象，再处理取消或登记新票，不能按字段相等认领。"""
+    if current is not submitted:
+        return None
+    if ticket is None:
+        return Abort({
+            "takeoff": "起飞操作已取消或未进入发送队列",
+            "waypoints": "航点阶段未进入本地发送队列",
+            "land": "降落操作已取消或未进入发送队列",
+        }[phase])
+    # 起飞在弹窗前已经进入阶段，航点和降落则要退出 submitting。
+    return Advance(submitted.phase if phase == "takeoff" else phase, ticket=ticket)
 
 
 def result_transition(

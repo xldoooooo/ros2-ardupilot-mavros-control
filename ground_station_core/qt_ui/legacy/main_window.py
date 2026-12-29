@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 import sys
 import threading
 import time
@@ -1212,10 +1211,7 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
                 or command.flight_type != int(self._connection_mode == "simulation")):
             self._inspection.reject(command, "命令投递期间飞行会话已变化")
             return
-        safety_land = command.action in {
-            UpstreamAction.LAND,
-            UpstreamAction.EMERGENCY_LAND,
-        }
+        safety_land = flight_sequence.can_preempt_countdown(command.action)
         if self._upstream_countdown is not None:
             if not safety_land:
                 self._reject_upstream_command(command, "上位机操作正在倒计时")
@@ -1428,12 +1424,8 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
             self._events.warn("upstream", f"待机状态锁定失败：{exc}")
 
         ticket = self._takeoff(refresh_after_queue=False, upstream=True)
-        if self._upstream_sequence is not sequence:
+        if self._bind_submitted_ticket(sequence, "takeoff", ticket) is None:
             return
-        if ticket is None:
-            self._abort_upstream_sequence("起飞操作已取消或未进入发送队列")
-            return
-        sequence.ticket = ticket
         self._events.info(
             "upstream",
             "上位机命令 03 已启动组合动作：起飞→巡检航点→末点降落",
@@ -1579,6 +1571,20 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
             return
         self._start_return_sequence("abnormal", snapshot)
 
+    def _bind_submitted_ticket(
+        self, sequence: _UpstreamFlightSequence, phase: str, ticket: int | None,
+    ) -> int | None:
+        """只为审批后仍在执行的原组合绑定回票或报告失败。"""
+        step = flight_sequence.submission_transition(self._upstream_sequence, sequence, phase, ticket)
+        if step is None:
+            return None
+        if isinstance(step, flight_sequence.Abort):
+            self._abort_upstream_sequence(step.reason)
+            return None
+        sequence.phase = step.phase
+        sequence.ticket = step.ticket
+        return step.ticket
+
     def _submit_sequence_waypoints(
         self, sequence: _UpstreamFlightSequence
     ) -> None:
@@ -1599,13 +1605,9 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
             tag_search=sequence.tag_search,
             upstream=True,
         )
-        if self._upstream_sequence is not sequence:
-            return
+        ticket = self._bind_submitted_ticket(sequence, "waypoints", ticket)
         if ticket is None:
-            self._abort_upstream_sequence("航点阶段未进入本地发送队列")
             return
-        sequence.phase = "waypoints"
-        sequence.ticket = ticket
         mission_kind = "inspection" if sequence.kind == "inspection" else "return"
         try:
             self._upstream.begin_mission(
@@ -1646,7 +1648,7 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
             # 投影器已消费可靠落地结果，后续只由媒体队列发 08 或 0D。
             self._inspection.finish()
         sequence.phase = step.phase
-        sequence.ticket = None
+        sequence.ticket = step.ticket
         if step.phase == "standby":
             delay = (
                 self._upstream.standby_policy.inspection_delay_seconds
@@ -1678,13 +1680,9 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
             # 先离开 pending，防止排队后的刷新重复下发 LAND。
             sequence.phase = "land_submitting"
             ticket = self._land(refresh_after_queue=False, upstream=True)
-            if self._upstream_sequence is not sequence:
-                return
+            ticket = self._bind_submitted_ticket(sequence, "land", ticket)
             if ticket is None:
-                self._abort_upstream_sequence("降落操作已取消或未进入发送队列")
                 return
-            sequence.phase = "land"
-            sequence.ticket = ticket
             try:
                 self._upstream.begin_landing(ticket, sequence.command_id)
             except Exception as exc:
@@ -2745,18 +2743,18 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
         deadline = time.monotonic() + self._UPSTREAM_COUNTDOWN_SECONDS
         timer = QTimer(dialog)
         timer.setInterval(self._REFRESH_INTERVAL_MS)
-        mode = self._connection_mode
+        countdown = flight_sequence.Countdown(self._connection_mode, deadline)
 
         def update_countdown() -> None:
             """显示剩余整秒；会话退出或切换时取消尚未发送的操作。"""
             snapshot = self._ros.snapshot()
-            if (self._shutting_down or not self._environment_active
-                    or self._connection_mode != mode
-                    or not snapshot.onboard_available or not snapshot.connected
-                    or not snapshot.control_authority):
+            if not countdown.active(
+                snapshot, mode=self._connection_mode, shutting_down=self._shutting_down,
+                environment_active=self._environment_active,
+            ):
                 dialog.reject()
                 return
-            remaining = max(0, math.ceil(deadline - time.monotonic()))
+            remaining = countdown.remaining(time.monotonic())
             # 直接更新 QLabel，避免 QMessageBox 重建网格覆盖自绘标题栏。
             countdown_label.setText(f"上位机命令将在 {remaining} 秒后自动执行，可点击取消。")
             if remaining == 0:

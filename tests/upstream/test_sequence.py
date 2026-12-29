@@ -1,20 +1,25 @@
 """不启动 Qt 或 ROS，逐步核对组合动作与进度。"""
 
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
 
 from ground_station_core.models import CommandResult, VehicleSnapshot
+from ground_station_core.upstream.models import UpstreamAction
 from ground_station_core.upstream.sequence import (
     Abort,
     Advance,
     Complete,
+    Countdown,
     DriveAction,
     FlightSequence,
+    can_preempt_countdown,
     drive_action,
     hangar_action,
     result_transition,
     standby_action,
+    submission_transition,
 )
 
 
@@ -34,6 +39,21 @@ def test_result_transition_requires_current_final_ticket(kind, phase, expected):
     assert result_transition(seq, CommandResult(3, 8, phase, False, "拒绝")) == Abort(f"{phase} 阶段失败：拒绝")
     assert result_transition(seq, CommandResult(4, 8, phase, True, "完成")) == expected
     assert (seq.phase, seq.ticket) == (phase, 8)
+
+
+@pytest.mark.parametrize(("phase", "pending", "reason"), [
+    ("takeoff", "takeoff", "起飞操作已取消或未进入发送队列"),
+    ("waypoints", "waypoints_submitting", "航点阶段未进入本地发送队列"),
+    ("land", "land_submitting", "降落操作已取消或未进入发送队列"),
+])
+def test_submission_must_still_own_the_current_round(phase, pending, reason):
+    seq = FlightSequence("inspection", pending)
+    other = FlightSequence("inspection", pending)
+    assert submission_transition(other, seq, phase, 9) is None
+    assert submission_transition(None, seq, phase, None) is None
+    assert submission_transition(seq, seq, phase, None) == Abort(reason)
+    assert submission_transition(seq, seq, phase, 9) == Advance(phase, ticket=9)
+    assert (seq.phase, seq.ticket) == (pending, None)
 
 
 @pytest.mark.parametrize(("kind", "phase", "armed", "gate", "expected"), [
@@ -70,3 +90,18 @@ def test_standby_checks_hangar_only_after_deadline_and_outside_inspection():
     assert hangar_action(seq, alarm, in_hangar=False, mode="simulation") is DriveAction.CLEAR_ABNORMAL
     assert hangar_action(seq, alarm, in_hangar=True, mode="hardware") is DriveAction.CLEAR_ABNORMAL
     assert hangar_action(seq, VehicleSnapshot(), in_hangar=True, mode="hardware") == Complete("已降落且位于机库阈值内")
+
+
+def test_countdown_cancel_preemption_and_deadline():
+    countdown = Countdown("hardware", deadline=13.0)
+    session = dict(mode="hardware", shutting_down=False, environment_active=True)
+    snapshot = VehicleSnapshot(onboard_available=True, connected=True, control_authority=True)
+    assert countdown.active(snapshot, **session)
+    for field in ("onboard_available", "connected", "control_authority"):
+        assert not countdown.active(replace(snapshot, **{field: False}), **session)
+    for change in (dict(mode="simulation"), dict(shutting_down=True), dict(environment_active=False)):
+        assert not countdown.active(snapshot, **(session | change))
+    assert [countdown.remaining(t) for t in (10, 11, 12.99, 13, 14)] == [3, 2, 1, 0, 0]
+    assert {action for action in UpstreamAction if can_preempt_countdown(action)} == {
+        UpstreamAction.LAND, UpstreamAction.EMERGENCY_LAND,
+    }
