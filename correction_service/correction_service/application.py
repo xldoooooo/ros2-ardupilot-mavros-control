@@ -9,7 +9,9 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from . import INTERFACE_VERSION
-from .config import ServiceConfig
+from .config import FcuReferenceSettings, ServiceConfig, WindowSettings
+from .geometry import expected_fcu_jump, wrap_angle
+from .synchronizer import is_apply_time_source_safe
 from .window import WindowCandidate
 
 if TYPE_CHECKING:
@@ -60,6 +62,71 @@ class ExtnavSnapshot:
         if not self.odin_session_id:
             return False, "extnav 没有可信 Odin session"
         return True, ""
+
+
+def evaluate_candidate_apply(
+    candidate: WindowCandidate, extnav: ExtnavSnapshot, *,
+    window: WindowSettings, reference: FcuReferenceSettings, max_age_s: float,
+    raw_transform: np.ndarray | None, raw_received_monotonic: float,
+) -> WindowCandidate:
+    """采样冻结和保存候选复核共用同一套证据门控，先核对权威状态再检查 raw。"""
+    ready, reason = extnav.readiness(max_age_s)
+    if not ready:
+        return replace(candidate, can_apply=False, apply_reason=reason)
+    if extnav.odin_session_id != candidate.odin_session_id:
+        return replace(candidate, can_apply=False, apply_reason="候选 Odin session 已失效")
+    if extnav.revision != candidate.expected_extnav_revision:
+        return replace(
+            candidate, can_apply=False, apply_reason="extnav revision 已改变，必须刷新并重新显式提交",
+        )
+    if candidate.aged(time.monotonic(), window):
+        return replace(candidate, can_apply=False, apply_reason="候选已超过最大年龄")
+    if not np.allclose(
+        extnav.lever_arm_m, reference.lever_arm_m, atol=reference.parameter_tolerance, rtol=0.0,
+    ):
+        return replace(candidate, can_apply=False, apply_reason="extnav 局部原点偏移与共享配置不一致")
+    if (
+        raw_transform is None or raw_received_monotonic <= 0.0
+        or time.monotonic() - raw_received_monotonic > 0.5
+    ):
+        return replace(candidate, can_apply=False, apply_reason="没有新鲜 raw 复算实际跳变")
+    return _evaluate_jump(candidate, extnav, raw_transform, reference.lever_arm_m, window)
+
+
+def _evaluate_jump(
+    candidate: WindowCandidate, extnav: ExtnavSnapshot, raw_transform: np.ndarray,
+    lever_arm_m: np.ndarray, window: WindowSettings,
+) -> WindowCandidate:
+    """未启用修正时使用原点偏移分支；即使拒绝，也保留同一 raw 样本上的实算跳变。"""
+    old = (
+        (extnav.correction_x_m, extnav.correction_y_m, extnav.correction_yaw_rad)
+        if extnav.correction_valid else None
+    )
+    new = (candidate.x_m, candidate.y_m, candidate.yaw_rad)
+    position_jump, yaw_jump = expected_fcu_jump(raw_transform, old, new, lever_arm_m)
+    old_x, old_y, old_yaw = old or (0.0, 0.0, 0.0)
+    can_apply = False
+    if not is_apply_time_source_safe(candidate.odom_time_source):
+        reason = "候选混用了时间轴或未使用历史时间匹配"
+    elif position_jump > window.max_apply_position_jump_m:
+        reason = "当前飞控参考中心预计水平跳变超限"
+    elif yaw_jump > window.max_apply_yaw_jump_rad:
+        reason = "当前姿态预计 yaw 跳变超限"
+    else:
+        reason = "候选可显式应用；PoseStamped 无 estimator reset counter，ACK 不代表 EKF 稳定"
+        if candidate.registration.two_point_limited:
+            reason += "；两点解离群识别能力有限"
+        can_apply = True
+    return replace(
+        candidate,
+        delta_x_m=candidate.x_m - old_x,
+        delta_y_m=candidate.y_m - old_y,
+        delta_yaw_rad=wrap_angle(candidate.yaw_rad - old_yaw),
+        expected_position_jump_m=position_jump,
+        expected_yaw_jump_rad=yaw_jump,
+        can_apply=can_apply,
+        apply_reason=reason,
+    )
 
 
 @dataclass(frozen=True)

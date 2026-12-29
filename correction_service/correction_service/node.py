@@ -8,7 +8,7 @@ import sys
 import threading
 import time
 import uuid
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import cv2
@@ -53,6 +53,7 @@ from .application import (
     ApplicationOutcome as _ApplicationOutcome,
     ExtnavSnapshot as _ExtnavSnapshot,
     acknowledgement_outcome,
+    evaluate_candidate_apply,
     reconciliation_outcome,
     saved_candidate_rejection,
 )
@@ -64,12 +65,7 @@ from .tag_watch import TagObserver
 from .native_odometry import NativeOdometrySynchronizer
 from .config import ServiceConfig, format_tag_csv, load_config, save_tag_config
 from .detector import AprilTagDetector
-from .geometry import (
-    compute_planar_correction,
-    expected_fcu_jump,
-    transform_from_pose,
-    wrap_angle,
-)
+from .geometry import compute_planar_correction, transform_from_pose
 from .journal import JobJournal, configure_service_logger
 from .projection import (
     APPLICATION_TO_MESSAGE,
@@ -81,10 +77,7 @@ from .projection import (
 )
 from .sampling import RejectedSample, SamplingRun, SamplingSnapshot
 from .shadow import FIRST_CHECKPOINT, ShadowRun, ShadowWorker
-from .synchronizer import (
-    is_apply_time_source_safe,
-    stamp_to_nanoseconds,
-)
+from .synchronizer import stamp_to_nanoseconds
 from .window import RegistrationResult, WindowCandidate
 
 
@@ -1295,96 +1288,14 @@ class CorrectionServiceNode(Node):
     def _evaluate_candidate_apply_locked(
         self, candidate: WindowCandidate
     ) -> WindowCandidate:
-        """核对物理参数并在同一新鲜 raw 上计算实际 FCU 中心跳变。"""
+        """持锁刷新 raw，传入同一时刻的权威状态和共享配置。"""
         self._refresh_odometry_locked()
-        ready, reason = self._extnav.readiness(self.EXTNAV_STATUS_MAX_AGE_S)
-        if not ready:
-            return replace(candidate, can_apply=False, apply_reason=reason)
-        extnav = self._extnav
-        if extnav.odin_session_id != candidate.odin_session_id:
-            return replace(
-                candidate, can_apply=False, apply_reason="候选 Odin session 已失效"
-            )
-        if extnav.revision != candidate.expected_extnav_revision:
-            return replace(
-                candidate,
-                can_apply=False,
-                apply_reason="extnav revision 已改变，必须刷新并重新显式提交",
-            )
-        if candidate.aged(time.monotonic(), self.config.window):
-            return replace(
-                candidate, can_apply=False, apply_reason="候选已超过最大年龄"
-            )
-        expected_lever = self.config.fcu_reference.lever_arm_m
-        if not np.allclose(
-            extnav.lever_arm_m,
-            expected_lever,
-            atol=self.config.fcu_reference.parameter_tolerance,
-            rtol=0.0,
-        ):
-            return replace(
-                candidate, can_apply=False, apply_reason="extnav 局部原点偏移与共享配置不一致"
-            )
-        if (
-            self._latest_raw_transform is None
-            or self._raw_received_monotonic <= 0.0
-            or time.monotonic() - self._raw_received_monotonic > 0.5
-        ):
-            return replace(
-                candidate, can_apply=False, apply_reason="没有新鲜 raw 复算实际跳变"
-            )
-        old = (
-            (
-                extnav.correction_x_m,
-                extnav.correction_y_m,
-                extnav.correction_yaw_rad,
-            )
-            if extnav.correction_valid
-            else None
-        )
-        new = (candidate.x_m, candidate.y_m, candidate.yaw_rad)
-        position_jump, yaw_jump = expected_fcu_jump(
-            self._latest_raw_transform, old, new, expected_lever
-        )
-        delta_x = candidate.x_m - (
-            extnav.correction_x_m if extnav.correction_valid else 0.0
-        )
-        delta_y = candidate.y_m - (
-            extnav.correction_y_m if extnav.correction_valid else 0.0
-        )
-        delta_yaw = wrap_angle(
-            candidate.yaw_rad
-            - (extnav.correction_yaw_rad if extnav.correction_valid else 0.0)
-        )
-        if not is_apply_time_source_safe(candidate.odom_time_source):
-            reason = "候选混用了时间轴或未使用历史时间匹配"
-            can_apply = False
-        elif position_jump > self.config.window.max_apply_position_jump_m:
-            reason = "当前飞控参考中心预计水平跳变超限"
-            can_apply = False
-        elif yaw_jump > self.config.window.max_apply_yaw_jump_rad:
-            reason = "当前姿态预计 yaw 跳变超限"
-            can_apply = False
-        else:
-            limitation = (
-                "；两点解离群识别能力有限"
-                if candidate.registration.two_point_limited
-                else ""
-            )
-            reason = (
-                "候选可显式应用；PoseStamped 无 estimator reset counter，"
-                "ACK 不代表 EKF 稳定" + limitation
-            )
-            can_apply = True
-        return replace(
-            candidate,
-            delta_x_m=delta_x,
-            delta_y_m=delta_y,
-            delta_yaw_rad=delta_yaw,
-            expected_position_jump_m=position_jump,
-            expected_yaw_jump_rad=yaw_jump,
-            can_apply=can_apply,
-            apply_reason=reason,
+        return evaluate_candidate_apply(
+            candidate, self._extnav,
+            window=self.config.window, reference=self.config.fcu_reference,
+            max_age_s=self.EXTNAV_STATUS_MAX_AGE_S,
+            raw_transform=self._latest_raw_transform,
+            raw_received_monotonic=self._raw_received_monotonic,
         )
 
     def _save_dry_run_and_finalize(self, job: _Job) -> None:

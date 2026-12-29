@@ -1,9 +1,13 @@
 """无 ROS、相机及 GUI 的停留段候选计算与应用条件回归。"""
 
+import math
 from dataclasses import replace
+from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
+from correction_service.application import ExtnavSnapshot, evaluate_candidate_apply
 from correction_service.calibration_window import WindowSnapshot
 from correction_service.candidate import CandidateFit, CandidateRejection, fit_candidate, make_keyframe
 from correction_service.config import TagPose, load_config
@@ -86,3 +90,59 @@ def test_prior_residual_rejection_keeps_identity_and_skips_registration(settings
     assert denied.keyframe.prior_model_residual_m == 1.
     assert denied.reason == "新 keyframe 在旧模型下残差明显超限"
     assert "保留旧窗口" in denied.message and window.saved is prior
+
+
+@pytest.fixture
+def application_evidence(monkeypatch, settings):
+    """三处时间均取允许的最老边界，便于单独改变每一项证据。"""
+    monkeypatch.setattr("correction_service.application.time", SimpleNamespace(monotonic=lambda: 400.))
+    reference = load_config(CONFIG_DIR).fcu_reference
+    fit = fit_candidate(*_sample(1, 0.), WindowSnapshot(2), settings, first=True, window_size=2)
+    candidate = replace(_freeze(fit, apply=True), created_monotonic=400. - settings.candidate_max_age_seconds)
+    extnav = ExtnavSnapshot(
+        received_monotonic=398., interface_version="2.0", service_available=True, odin_available=True,
+        odin_session_id="A", revision=7, lever_arm_m=reference.lever_arm_m.copy(),
+    )
+    return candidate, extnav, dict(
+        window=settings, reference=reference, max_age_s=2.,
+        raw_transform=np.eye(4), raw_received_monotonic=399.5,
+    )
+
+
+def test_apply_preflight_boundaries_preserve_previous_measurements(application_evidence):
+    candidate, extnav, options = application_evidence
+    measured = evaluate_candidate_apply(candidate, extnav, **options)
+    assert measured.can_apply and not candidate.can_apply
+    assert measured.expected_position_jump_m == pytest.approx(
+        np.linalg.norm(np.array([candidate.x_m, candidate.y_m]) - extnav.lever_arm_m[:2])
+    )
+    for changes, input_changes, reason in [
+        ({"received_monotonic": 397.99}, {}, "过期"),
+        ({"odin_session_id": "B", "revision": 8}, {}, "session 已失效"),
+        ({"revision": 8}, {}, "revision 已改变"),
+        ({"lever_arm_m": extnav.lever_arm_m + .01}, {"raw_transform": None}, "局部原点偏移"),
+        ({}, {"raw_received_monotonic": 399.49}, "没有新鲜 raw"),
+    ]:
+        rejected = evaluate_candidate_apply(measured, replace(extnav, **changes), **(options | input_changes))
+        assert not rejected.can_apply and reason in rejected.apply_reason
+        assert rejected.expected_position_jump_m == measured.expected_position_jump_m
+    old = replace(candidate, created_monotonic=candidate.created_monotonic - .01)
+    assert "最大年龄" in evaluate_candidate_apply(old, extnav, **options).apply_reason
+
+
+def test_apply_jump_uses_current_fcu_position_and_wraps_heading(application_evidence):
+    """修正平移未变也可能引发跳变，跨 ±π 按最短角度在同一 raw 位置实算。"""
+    candidate, extnav, options = application_evidence
+    extnav = replace(
+        extnav, correction_valid=True, correction_x_m=candidate.x_m, correction_y_m=candidate.y_m,
+        correction_yaw_rad=math.radians(179.),
+    )
+    candidate = replace(candidate, yaw_rad=math.radians(-179.))
+    for radius, allowed in [(4., True), (40., False)]:
+        options["raw_transform"][0, 3] = radius
+        result = evaluate_candidate_apply(candidate, extnav, **options)
+        assert result.can_apply is allowed
+        assert result.delta_x_m == result.delta_y_m == 0.
+        assert result.delta_yaw_rad == pytest.approx(math.radians(2.))
+        assert result.expected_yaw_jump_rad == pytest.approx(math.radians(2.))
+        assert result.expected_position_jump_m == pytest.approx(2. * radius * math.sin(math.radians(1.)))
