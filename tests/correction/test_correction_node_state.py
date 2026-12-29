@@ -823,6 +823,115 @@ def test_application_cannot_restore_a_replaced_odin_window(
     assert len(node._set_client.requests) == 1
 
 
+def test_full_journal_cannot_interrupt_ack_or_terminal_publication(correction_node, tmp_path, caplog):
+    """写满发生在提交后，仍需注册回调、保存一次并发布终态。"""
+    import errno
+    import logging
+
+    from correction_interfaces.srv import SetCorrection
+
+    node = correction_node
+    job = replace(_job(node, tmp_path, _candidate(node)), apply_requested=True)
+    node._job = job
+    results, registrations = [], []
+    node._result_pub = SimpleNamespace(publish=results.append)
+    future = _ImmediateFuture(SetCorrection.Response(
+        accepted=True, applied=True, odin_session_id="odin-a", revision=1,
+    ))
+    node._set_client = _FakeSetClient(future)
+
+    def register(callback):
+        """在调用端统计注册次数，避免把发送计作已有回执。"""
+        registrations.append(callback)
+        callback(future)
+
+    def disk_full(event, **fields):
+        """模拟发送、ACK、窗口提交和终态记录均无法落盘。"""
+        raise OSError(errno.ENOSPC, "synthetic full journal")
+
+    future.add_done_callback = register
+    job.io.journal.write = disk_full
+    # ROS 上下文初始化可能接管根 logger，直接捕获独立的审计告警。
+    diagnostics = logging.getLogger("correction_audit")
+    diagnostics.addHandler(caplog.handler)
+    try:
+        node._apply_and_finalize(job)
+    finally:
+        diagnostics.removeHandler(caplog.handler)
+        print(f"sent={len(node._set_client.requests)} callbacks={len(registrations)} results={len(results)}")
+    assert len(node._set_client.requests) == len(registrations) == len(results) == 1
+    assert results[0].success and results[0].applied and results[0].resources_released
+    assert node._window.snapshot().successful_calibrations == 1 and node._window.snapshot().pending is None
+    assert "synthetic full journal" in caplog.text
+
+
+def test_full_journal_does_not_hold_owner_or_skip_cleanup(correction_node, monkeypatch):
+    """申请前日志就已失败，独占、采样中止和最终释放仍按原事务处理。"""
+    from correction_interfaces.srv import StartCorrection
+
+    node = correction_node
+
+    def disk_full(_journal, _event, **_fields):
+        """同时注入服务审计和作业日志写失败。"""
+        raise OSError("synthetic full journal")
+
+    monkeypatch.setattr(JobJournal, "write", disk_full)
+    monkeypatch.setattr(node, "_start_image_capture", lambda: None)
+    monkeypatch.setattr(node, "_start_odometry_capture", lambda: None)
+    monkeypatch.setattr(node, "_run_sampling_job", lambda _job: None)
+    assert _owner_request(node).accepted
+    assert node._on_start(StartCorrection.Request(
+        source_id=node._session.snapshot().source_id, sequence=1,
+        operation=StartCorrection.Request.OPERATION_FIRST, expected_tag_id=0,
+        window_size=node._window.snapshot().size, expected_service_instance_id=node._service_instance_id,
+    ), StartCorrection.Response()).accepted
+    job = node._job
+    job.io.thread.join(timeout=2.)
+    assert _owner_request(node, acquire=False).accepted
+    assert job.io.stop_event.is_set() and job.lifecycle.snapshot().user_stop
+    job.lifecycle.capture_closed(True)
+    node._finish_job(job, success=False, message="stopped")
+    assert not node._session.snapshot().source_id and not job.lifecycle.active
+
+
+@pytest.mark.parametrize("reply", ["late", "registration_error"])
+def test_ack_while_reconciling_or_callback_failure(correction_node, tmp_path, reply):
+    """ACK 在对账期内才到达时不丢失证据，回调注册失败则保留未知。"""
+    from concurrent.futures import Future
+
+    from correction_interfaces.srv import SetCorrection
+
+    node = correction_node
+    node.config = replace(node.config, timeouts=replace(
+        node.config.timeouts, extnav_apply_seconds=.01, extnav_reconcile_seconds=.05,
+    ))
+    job = replace(_job(node, tmp_path, _candidate(node)), apply_requested=True)
+    node._job = job
+    future = Future()
+    node._set_client = _FakeSetClient(future)
+    reconcile = node._reconcile_application
+
+    def late_reply(*args, **kwargs):
+        """精确卡在初次等待超时之后，避免依赖线程调度。"""
+        future.set_result(SetCorrection.Response(
+            accepted=True, applied=True, odin_session_id="odin-a", revision=1,
+        ))
+        return reconcile(*args, **kwargs)
+
+    def fail_register(_callback):
+        """服务已收到请求，但本端无法继续观察回执。"""
+        raise RuntimeError("synthetic callback failure")
+
+    if reply == "late":
+        node._reconcile_application = late_reply
+    else:
+        future.add_done_callback = fail_register
+    node._apply_and_finalize(job)
+    assert len(node._set_client.requests) == 1 and not job.lifecycle.active
+    assert job.application.snapshot().state == ("applied_ack" if reply == "late" else "unknown")
+    assert (node._window.snapshot().pending is not None) == (reply == "registration_error")
+
+
 def test_apply_ack_and_lost_ack_status_reconciliation_are_distinct(
     correction_node, tmp_path: Path
 ) -> None:

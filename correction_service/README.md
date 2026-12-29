@@ -407,6 +407,8 @@ jq -r 'select(.diagnostic_complete and .success) as $j | .checkpoints[] |
 指纹/几何/Tag 地图、first/next/stop/clear/apply、时间源、session/revisions、窗口前后、逐帧
 Q/质量、keyframe 的 P/Q/sigma/weight/residual、淘汰前后配准、门限、实际 FCU 跳变、请求、
 ACK/状态对账和资源结果；非有限值写为 JSON `null`，不输出非法 NaN。
+日志盘不可写时会告警，审计可能缺行。确认应用与作业终态应核对服务结果和权威状态。
+服务在对账时限内继续接收迟到 ACK，时限后仍未知时使用 `apply_saved` 核查。
 
 - Tag 方向以官方原图为准；现场相机固定方式和机械外参变动后必须重新核对。现场 CSV
   由用户维护，部署不覆盖。已有采样/apply 流程通过不代表独立真值精度验收完成。

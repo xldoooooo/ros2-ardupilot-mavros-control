@@ -261,7 +261,7 @@ class CorrectionServiceNode(Node):
             self.get_logger().warning(f"快速收敛验证未启动，正式采样不受影响：{exc}")
         self.create_timer(0.25, self._publish_status)
 
-        self._audit.write(
+        self._audit.record(
             "service_started",
             interface_version=INTERFACE_VERSION,
             service_instance_id=self._service_instance_id,
@@ -393,7 +393,7 @@ class CorrectionServiceNode(Node):
                 received = self._raw_received_monotonic
                 local_session = self._local_session_id
             if received > 0.0 and time.monotonic() - received <= 0.5:
-                job.io.journal.write(
+                job.io.journal.record(
                     "odometry_ready",
                     odin_session_id=job.odin_session_id,
                     local_session_id=local_session,
@@ -512,7 +512,7 @@ class CorrectionServiceNode(Node):
             return
         if effect is StopEffect.SIGNAL:
             job.io.stop_event.set()
-        job.io.journal.write(
+        job.io.journal.record(
             "stop_requested", reason=message, apply_request_sent=job.application.snapshot().request_sent
         )
 
@@ -521,9 +521,9 @@ class CorrectionServiceNode(Node):
         source = self._session.snapshot().source_id
         if self._session.begin_release():
             self._request_job_stop_locked(reason)
-            self._audit.write("automatic_owner_releasing", source_id=source, reason=reason)
+            self._audit.record("automatic_owner_releasing", source_id=source, reason=reason)
         if not self._job_running_locked():
-            self._audit.write("automatic_owner_released", source_id=source)
+            self._audit.record("automatic_owner_released", source_id=source)
             self._session.finish_release()
 
     def _expire_owner_locked(self) -> None:
@@ -559,7 +559,7 @@ class CorrectionServiceNode(Node):
                     if reason:
                         response.message = reason
                         return response
-                    self._audit.write("automatic_owner_acquired", source_id=source)
+                    self._audit.record("automatic_owner_acquired", source_id=source)
                 session.renew()
                 response.message = "自动校准 owner 已取得/续租"
             else:
@@ -691,7 +691,7 @@ class CorrectionServiceNode(Node):
                 response.message = f"无法创建任务输入订阅：{exc}"
                 self._finish_job(job, success=False, message=response.message)
                 return response
-            job.io.journal.write(
+            job.io.journal.record(
                 "job_started",
                 operation=OPERATION_TEXT[operation],
                 expected_tag_id=expected_tag_id,
@@ -821,7 +821,7 @@ class CorrectionServiceNode(Node):
                 return response
             before = [item.audit_dict(self.config.window) for item in self._window.snapshot().keyframes]
             self._invalidate_window_locked("用户显式清空滑窗")
-            self._audit.write(
+            self._audit.record(
                 "window_cleared",
                 source_id=str(request.source_id),
                 window_before=before,
@@ -922,7 +922,7 @@ class CorrectionServiceNode(Node):
                 response.message = f"无法创建短时 Odin 订阅：{exc}"
                 self._finish_job(job, success=False, message=response.message)
                 return response
-            job.io.journal.write(
+            job.io.journal.record(
                 "apply_saved_started",
                 retry_unknown=retrying_unknown,
                 candidate=self._candidate_audit(job.application.snapshot().candidate),
@@ -975,7 +975,7 @@ class CorrectionServiceNode(Node):
             self._raise_if_stopping(job)
             with self._lock:
                 job.lifecycle.camera_ready()
-            job.io.journal.write(
+            job.io.journal.record(
                 "camera_ready", virtual=self.virtual_camera,
                 requested=self.config.lens_controls, readback=lens_readback,
                 sampling_after_ns=job.sampling.snapshot().last_image_stamp_ns,
@@ -1199,7 +1199,7 @@ class CorrectionServiceNode(Node):
             job.lifecycle.accepted_sample()
             sampling.publish_quality(snapshot)
             job.lifecycle.quality_published(snapshot.reason)
-        job.io.journal.write(
+        job.io.journal.record(
             "sample_accepted",
             image_stamp_ns=image_stamp_ns,
             tag_id=detection.tag_id,
@@ -1233,7 +1233,7 @@ class CorrectionServiceNode(Node):
                     facts.samples_rejected, now,
                 )
         if sampling.summary_due(now, self.config.logging.sample_summary_period_seconds):
-            job.io.journal.write(
+            job.io.journal.record(
                 "keyframe_progress",
                 Q_odin_m=[snapshot.odin_tag_x_m, snapshot.odin_tag_y_m],
                 inliers=snapshot.inlier_samples,
@@ -1253,7 +1253,7 @@ class CorrectionServiceNode(Node):
         with self._lock:
             job.lifecycle.rejected_sample(reason)
         if journal:
-            job.io.journal.write("sample_rejected", reason=reason)
+            job.io.journal.record("sample_rejected", reason=reason)
 
     def _freeze_candidate_locked(self, job: _Job) -> None:
         """持锁取得收敛证据，按配准、应用预检、冻结审计的顺序处理。"""
@@ -1281,7 +1281,7 @@ class CorrectionServiceNode(Node):
                 }
             else:
                 details = {"pre_eviction_registration": self._registration_audit(fit.pre_eviction)}
-            job.io.journal.write(
+            job.io.journal.record(
                 "window_candidate_rejected", reason=fit.reason,
                 new_keyframe=fit.keyframe.audit_dict(settings),
                 window_before=[item.audit_dict(settings) for item in window.keyframes],
@@ -1298,7 +1298,7 @@ class CorrectionServiceNode(Node):
         if job.apply_requested and not candidate.can_apply:
             raise RuntimeError(candidate.apply_reason)
         job.application.stage(candidate)
-        job.io.journal.write(
+        job.io.journal.record(
             "candidate_frozen",
             candidate=self._candidate_audit(candidate),
             temporary_window=[item.audit_dict(settings) for item in candidate.keyframes],
@@ -1435,7 +1435,7 @@ class CorrectionServiceNode(Node):
         )
         job.lifecycle.window_committed()
         window = self._window.snapshot()
-        job.io.journal.write(
+        job.io.journal.record(
             "window_committed",
             window_revision=window.revision,
             successful_calibrations=window.successful_calibrations,
@@ -1496,7 +1496,12 @@ class CorrectionServiceNode(Node):
                     f"SetCorrection 发送异常：{exc}；应用事实未知，保留 pending 对账",
                 )
             job.application.mark_sent()
-        job.io.journal.write(
+        completed = threading.Event()
+        try:
+            future.add_done_callback(lambda _future: completed.set())
+        except Exception as exc:  # noqa: BLE001 - 请求已发，回调注册异常也只能按权威状态对账
+            return self._reconcile_application(candidate, f"无法注册 SetCorrection 回执：{exc}")
+        job.io.journal.record(
             "extnav_request_sent",
             job_id=request.job_id,
             session=request.odin_session_id,
@@ -1509,41 +1514,41 @@ class CorrectionServiceNode(Node):
             fcu_reference_mode="tag_world_xy_local_z",
             lever_arm_m=self.config.fcu_reference.lever_arm_m.tolist(),
         )
-        completed = threading.Event()
-        future.add_done_callback(lambda _future: completed.set())
-        if completed.wait(timeout=self.config.timeouts.extnav_apply_seconds):
-            try:
-                response = future.result()
-            except Exception as exc:  # noqa: BLE001 - rclpy future 可透传任意服务端异常
-                return self._reconcile_application(
-                    candidate, f"SetCorrection 返回异常：{exc}"
-                )
-            outcome = acknowledgement_outcome(
-                candidate, response, retrying_unknown=attempt.retrying_unknown,
+        if not completed.wait(timeout=self.config.timeouts.extnav_apply_seconds):
+            # 对账期间收到的 ACK 仍属于本次请求，无需重发。
+            evidence = self._reconcile_application(candidate, "等待 extnav ACK 超时", ack=completed)
+            if evidence.confirmed_by_status or not completed.is_set():
+                return evidence
+        try:
+            response = future.result()
+        except Exception as exc:  # noqa: BLE001 - rclpy future 可透传任意服务端异常
+            return self._reconcile_application(candidate, f"SetCorrection 返回异常：{exc}")
+        outcome = acknowledgement_outcome(
+            candidate, response, retrying_unknown=attempt.retrying_unknown,
+        )
+        if outcome.state == "applied_ack":
+            job.io.journal.record(
+                "extnav_applied_ack",
+                revision=outcome.revision,
+                response=str(response.message),
             )
-            if outcome.state == "applied_ack":
-                job.io.journal.write(
-                    "extnav_applied_ack",
-                    revision=outcome.revision,
-                    response=str(response.message),
+            with self._lock:
+                automatic = self._session.is_automatic(job.source_id)
+            if automatic:
+                # 自动航点必须另见权威状态；ACK 仍不能代表飞控已融合。
+                confirmed = self._reconcile_application(
+                    candidate, "extnav ACK 已确认应用", applied_revision=outcome.revision
                 )
-                with self._lock:
-                    automatic = self._session.is_automatic(job.source_id)
-                if automatic:
-                    # 自动航点必须另见权威状态；ACK 仍不能代表飞控已融合。
-                    confirmed = self._reconcile_application(
-                        candidate, "extnav ACK 已确认应用", applied_revision=outcome.revision
-                    )
-                    if confirmed.confirmed_by_status:
-                        return confirmed
-            elif outcome.state == "rejected":
-                detail = response.message if response is not None else "空响应"
-                job.io.journal.write("extnav_rejected", response=str(detail))
-            return outcome
-        return self._reconcile_application(candidate, "等待 extnav ACK 超时")
+                if confirmed.confirmed_by_status:
+                    return confirmed
+        elif outcome.state == "rejected":
+            detail = response.message if response is not None else "空响应"
+            job.io.journal.record("extnav_rejected", response=str(detail))
+        return outcome
 
     def _reconcile_application(
-        self, candidate: WindowCandidate, trigger: str, *, applied_revision: int | None = None
+        self, candidate: WindowCandidate, trigger: str, *,
+        applied_revision: int | None = None, ack: threading.Event | None = None,
     ) -> _ApplicationOutcome:
         """ACK 不确定时检查 applied_job_id/session/revision/数值的权威状态证据。"""
         deadline = time.monotonic() + self.config.timeouts.extnav_reconcile_seconds
@@ -1557,7 +1562,10 @@ class CorrectionServiceNode(Node):
                 matches = matches and (applied_revision is None or revision == applied_revision)
             if matches:
                 return reconciliation_outcome(candidate, trigger, confirmed_revision=revision)
-            time.sleep(0.05)
+            if ack is None:
+                time.sleep(0.05)
+            elif ack.wait(timeout=0.05):
+                break
         return reconciliation_outcome(candidate, trigger, confirmed_revision=None)
 
     def _raise_if_stopping(self, job: _Job) -> None:
@@ -1578,7 +1586,7 @@ class CorrectionServiceNode(Node):
     def _invalidate_window_locked(self, reason: str) -> None:
         """清空所有可继续原始 Q 状态并递增 revision；不改 extnav active。"""
         had_state = self._window.invalidate(reason)
-        self._audit.write(
+        self._audit.record(
             "window_invalidated",
             reason=reason,
             had_state=had_state,
@@ -1603,7 +1611,7 @@ class CorrectionServiceNode(Node):
             job.lifecycle.finish(now=time.monotonic(), success=success, message=message)
         attempt = job.application.snapshot()
         facts = job.lifecycle.snapshot()
-        job.io.journal.write(
+        job.io.journal.record(
             "job_finished",
             success=success,
             window_saved=facts.window_saved,
@@ -1693,7 +1701,7 @@ class CorrectionServiceNode(Node):
                 if confirmed is not None:
                     self._window.confirm_by_status(confirmed)
                     job.lifecycle.confirmed_late()
-                    job.io.journal.write("extnav_applied_status", revision=job.application.snapshot().revision)
+                    job.io.journal.record("extnav_applied_status", revision=job.application.snapshot().revision)
                     self._result_pub.publish(self._make_result(job))
             window = self._window.snapshot()
             candidate = (job.application.snapshot().candidate
