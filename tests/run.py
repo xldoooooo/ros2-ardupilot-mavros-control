@@ -85,6 +85,9 @@ def python_commands(paths: list[str], pytest_args: list[str], level: str) -> lis
 
 def commands(groups: set[str], pytest_args: list[str], level: str = "all") -> list[list[str]]:
     """每次 pytest 只收集所选目录；C++ 测试沿用现有 CTest 注册。"""
+    # 两端同时入选时复测真实连接，单跑飞行组不额外依赖原生校准库和 extnav。
+    if {"flight", "correction"} <= groups:
+        groups = groups | {"odometry-chain"}
     paths = [f"tests/{group}" for group in GROUPS if group in groups]
     if "correction" in groups:
         paths.append("correction_service/test")

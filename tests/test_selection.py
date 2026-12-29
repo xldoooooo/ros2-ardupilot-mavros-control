@@ -18,7 +18,7 @@ from tests import run
         ("visual_simulation/workbench/up.svg", {"visual_simulation"}),
         ("video_service/camera_app/controller.py", {"video"}),
         ("correction_service/correction_service/window.py", {"correction"}),
-        ("src/correction_native/src/odometry.cpp", {"correction"}),
+        ("src/correction_native/src/odometry.cpp", {"correction", "odometry-chain"}),
         ("src/correction_native/include/correction_native/uvc_capture.hpp", {"correction", "waypoints"}),
         ("correction_service/correction_service/config.py", {"correction", "waypoints"}),
         ("line_follow/worker.py", {"waypoints", "flight", "visual_simulation", "shared-camera"}),
@@ -59,9 +59,9 @@ from tests import run
         ("ground_station_core/ground_media_reader.py", {"upstream"}),
         ("ground_station_core/upstream/status_projector.py", {"upstream", "video"}),
         ("ground_station_core/upstream/mapping.py", {"upstream", "flight"}),
-        ("drivers/odin/src/odin_ros_driver/include/fcu_odometry.h", {"runtime", "flight", "correction"}),
+        ("drivers/odin/src/odin_ros_driver/include/fcu_odometry.h", {"runtime", "flight", "correction", "odometry-chain"}),
         ("scripts/onboard/switch_navigation_mode.sh", {"runtime", "flight", "waypoints"}),
-        ("src/onboard_control/src/waypoint_calibration.cpp", {"flight", "waypoints"}),
+        ("src/onboard_control/src/waypoint_calibration.cpp", {"flight", "waypoints", "odometry-chain"}),
         ("src/onboard_control/src/control_diagnostics.cpp", {"flight"}),
         ("src/onboard_control/src/tracking_diagnostics.cpp", {"flight"}),
         ("scripts/diagnostics/analyze_hover.py", {"flight"}),
@@ -357,3 +357,28 @@ def test_runner_preserves_failure_and_list_does_not_execute(monkeypatch) -> None
     monkeypatch.setattr(run.sys, "argv", ["run.py", "--group", "video"])
     assert run.main() == 1
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize("path", [
+    "tests/support/odometry_chain.py", "tests/support/extnav.py",
+    "src/correction_native/src/odometry.cpp", "src/correction_native/include/correction_native/odometry.hpp",
+    "correction_service/extnav_patch/src/extnav_to_vision_pose.cpp", "src/correction_native/src/bindings.cpp",
+    "src/onboard_control/src/waypoint_calibration.cpp", "drivers/odin/src/odin_ros_driver/include/fcu_odometry.h",
+])
+def test_odometry_changes_include_cross_process_consumer(path):
+    """单独改任一观测端须回放四端，独立驱动构建仍需显式选择。"""
+    groups, unknown = run.select_groups([path])
+    assert not unknown
+    targets = [arg for command in run.commands(groups, []) for arg in command]
+    assert targets.count("tests/flight/replay_odometry_chain.py") == 1
+    assert "tests/flight/replay_odin.py" not in targets
+
+
+def test_odometry_replay_needs_both_groups_or_an_explicit_consumer():
+    """保留各端独立验证，跨端组合和全量套件不得漏收或重复收集。"""
+    for groups, count in [
+        ({"flight"}, 0), ({"correction"}, 0), ({"flight", "correction"}, 1),
+        ({"flight", "odometry-chain"}, 1), (set(run.GROUPS), 1),
+    ]:
+        targets = [arg for command in run.commands(groups, []) for arg in command]
+        assert targets.count("tests/flight/replay_odometry_chain.py") == count
