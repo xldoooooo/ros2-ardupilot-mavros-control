@@ -510,12 +510,12 @@ def test_video_node_processes_every_capture_and_survives_media_failure() -> None
 def test_onboard_extended_state_is_the_only_onboard_video_state_path() -> None:
     """飞行节点只按 ExtendedState 发布视频状态，不暴露纯视频手动入口。"""
     rclpy = pytest.importorskip("rclpy")
-    from mavros_msgs.msg import ExtendedState
+    from mavros_msgs.msg import ExtendedState, State
     from rclpy.context import Context
     from rclpy.executors import SingleThreadedExecutor
     from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 
-    from guided_interfaces.msg import VideoControl
+    from guided_interfaces.msg import ControlStatus, VideoControl
 
     executable = (
         PROJECT_ROOT
@@ -539,6 +539,10 @@ def test_onboard_extended_state_is_the_only_onboard_video_state_path() -> None:
     extended_states = probe.create_publisher(
         ExtendedState, "/video_truth_mavros/extended_state", 10
     )
+    states = probe.create_publisher(State, "/video_truth_mavros/state", 10)
+    statuses: list[ControlStatus] = []
+    status_qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
+    probe.create_subscription(ControlStatus, "/video_truth_onboard/status", statuses.append, status_qos)
     transient = QoSProfile(
         depth=1,
         reliability=ReliabilityPolicy.RELIABLE,
@@ -599,6 +603,18 @@ def test_onboard_extended_state_is_the_only_onboard_video_state_path() -> None:
         publish_landed_state(ExtendedState.LANDED_STATE_ON_GROUND)
         assert spin_until(lambda: len(observed) >= 3)
         assert [message.enabled for message in observed[:3]] == [False, True, False]
+        assert spin_until(lambda: statuses and states.get_subscription_count())
+        assert not statuses[-1].on_ground
+        states.publish(State(connected=True))
+        assert spin_until(lambda: statuses[-1].fcu_connected)
+        assert not statuses[-1].on_ground
+        publish_landed_state(ExtendedState.LANDED_STATE_IN_AIR)
+        assert spin_until(lambda: len(observed) == 4 and observed[-1].enabled)
+        states.publish(State(connected=False))
+        assert spin_until(lambda: not statuses[-1].fcu_connected)
+        publish_landed_state(ExtendedState.LANDED_STATE_ON_GROUND)
+        assert not spin_until(lambda: len(observed) > 4, timeout=.4)
+        assert not statuses[-1].on_ground
         assert process.poll() is None
     finally:
         if process.poll() is None:

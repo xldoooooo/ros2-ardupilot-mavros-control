@@ -502,12 +502,16 @@ void OnboardControlNode::on_extended_state(
 {
   std::lock_guard<std::recursive_mutex> execution_lock(execution_mutex_);
   std::lock_guard<std::recursive_mutex> lock(mutex_);
-  if (!fcu_.state().fresh(SteadyClock::now(), state_timeout_seconds_)) {
+  // ExtendedState can be the first stream at startup. Keep video edges independent, but
+  // never use them as flight evidence until State arrives or after a known connection loss.
+  const bool have_state = fcu_.state().received != SteadyTime{};
+  if (have_state && !fcu_.state().fresh(SteadyClock::now(), state_timeout_seconds_)) {
     fcu_.forget_landing_on_disconnect();
     fcu_session_.reset_stability();
     return;
   }
   const auto event = fcu_.observe_landing(static_cast<LandedState>(message->landed_state));
+  if (!have_state) {fcu_.forget_landing_on_disconnect();}
   // 两次维护检查之间短暂丢失落地证据也须重计稳定时间。
   if (!fcu_.landing().on_ground) {fcu_session_.reset_stability();}
   update_land_confirmation();
