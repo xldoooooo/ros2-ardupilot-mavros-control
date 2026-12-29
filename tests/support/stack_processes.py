@@ -11,6 +11,8 @@ def stop_stack(script: Path, workspace: Path, *options: str, other_unit=False, v
     primary = workspace / "video_service/onboard_video_node.py"
     launcher = workspace / "scripts/onboard/start_onboard_control.sh"
     onboard = "install/onboard_control/lib/onboard_control/onboard_control_node"
+    correction = "install/correction_service/lib/correction_service/correction_node"
+    (workspace / "correction_service").mkdir()
     profile = workspace / "config/aircraft/simulation/video"
     profile.mkdir(parents=True)
     (profile / "camera.conf").write_text("[camera]\ndevice = /dev/null\n[rtsp]\nport = 8554\n")
@@ -43,6 +45,15 @@ def stop_stack(script: Path, workspace: Path, *options: str, other_unit=False, v
         (11211, 11201, workspace, ["python3", "-m", "correction_service.shared_camera"]),
         (11212, 1, workspace, [other / onboard]),
         (11213, 1, other, [workspace / onboard]),
+        (11301, 1, workspace, ["python3", "/opt/ros/jazzy/bin/ros2", "run", "correction_service",
+                               "correction_node"]),
+        (11302, 11301, workspace, ["python3", workspace / correction]),
+        (11303, 11302, workspace, ["python3", "-m", "correction_service.shared_camera"]),
+        (11304, 1, other, ["python3", other / correction]),
+        (11305, 1, workspace, ["editor", workspace / correction]),
+        (11306, 1, workspace, ["bash", workspace / "scripts/onboard/start_onboard_correction.sh"]),
+        (11307, 1, other, ["ros2", "run", "correction_service", "correction_node"]),
+        (11308, 11302, workspace, ["worker"]),
     ):
         entry = proc / str(pid)
         entry.mkdir(parents=True)
@@ -59,7 +70,9 @@ systemctl() {
   case "$1" in
     show)
       case "$2:${@: -1}" in
+        --property=WorkingDirectory:odin-correction.service) echo "$UNIT_ROOT/correction_service";;
         --property=WorkingDirectory:*) echo "$UNIT_ROOT";;
+        *:odin-correction.service) echo "$UNIT_ROOT/scripts/onboard/start_onboard_correction.sh";;
         *:video-service.service) echo "$UNIT_ROOT/scripts/onboard/start_onboard_video.sh";;
         *) echo "$UNIT_ROOT/scripts/onboard/start_onboard_control.sh";;
       esac;;
@@ -75,7 +88,7 @@ pgrep() {
     tr '\0' ' ' < "$pid/cmdline" | grep -Eq -- "${@: -1}" && echo "${pid##*/}"
   done
 }
-ps() { [[ "$1" != -eo ]] || printf '11102 11101\n11202 11201\n11211 11201\n'; }
+ps() { [[ "$1" != -eo ]] || printf '11102 11101\n11202 11201\n11211 11201\n11302 11301\n11303 11302\n11308 11302\n'; }
 compgen() { printf '/dev/null\n/dev/zero\n'; }
 fuser() {
   local pid
@@ -90,7 +103,7 @@ kill() {
     return 0
   fi
   # One child outlives its parent until TERM, the other ignores both graceful signals.
-  if [[ "$2" == 11102 && "$1" == -INT ]] || [[ "$2" == 11202 && "$1" != -KILL ]]; then
+  if [[ "$2" == 11102 && "$1" == -INT ]] || [[ ( "$2" == 11202 || "$2" == 11308 ) && "$1" != -KILL ]]; then
     echo "$2 (test job) S 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1234" > "$PROC/$2/stat"
     return 0
   fi

@@ -10,6 +10,8 @@ import pytest
 from pathlib import Path
 from xml.etree import ElementTree
 
+from tests.support.stack_processes import stop_stack
+
 # Repository deployment and source boundaries under test.
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 CORRECTION_ROOT = PROJECT_ROOT / "correction_service"
@@ -136,6 +138,16 @@ def test_correction_unit_has_no_flight_service_dependency() -> None:
     assert "correction_interfaces/srv/ClearWindow" in installer
     assert 'systemctl enable --now "${SERVICE_NAME}"' in installer
     assert "/mavros/cmd/arming" not in installer
+
+
+def test_correction_stop_preserves_shared_capture_and_foreign_readers(tmp_path):
+    """只退出本机修正节点与私有子进程，保持共享采集与其他工作区运行。"""
+    result, calls = stop_stack(CORRECTION_STOP, tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert calls[0] == "stop odin-correction.service"
+    assert sorted(calls[1:]) == sorted([
+        "-INT 11301", "-INT 11302", "-INT 11306", "-INT 11308", "-TERM 11308", "-KILL 11308",
+    ])
 
 
 def test_correction_root_launchers_are_independent_and_executable() -> None:
