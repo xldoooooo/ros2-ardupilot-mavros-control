@@ -13,7 +13,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Iterable, TextIO
 
-from .config import PROJECT_ROOT
+from .config import PROJECT_ROOT, SIMULATION_DOMAIN_ID
 from .event_log import EventLog, LogLevel
 
 
@@ -169,6 +169,9 @@ class ProcessSupervisor:
             environment = build_sourced_environment(setup_files)
             if extra_environment:
                 environment.update(extra_environment)
+            # 跨进程组的仿真进程也要保留原工作区和管理者，不清理另一实例的活动子进程。
+            environment["ROS2_ARDUPILOT_STACK"] = f"ground:{PROJECT_ROOT}"
+            environment["ROS2_ARDUPILOT_SUPERVISOR"] = str(os.getpid())
             log_path = LOG_DIRECTORY / f"{name}.log"
             log_stream = None
             try:
@@ -527,28 +530,60 @@ class ProcessSupervisor:
                 for token in raw.split(b"\0")
                 if token
             ]
-            if not argv or not cls._is_related_argv(argv):
+            if not cls._is_related_argv(argv) or not cls._owns_residual(entry, argv):
                 continue
             matches.append((pid, " ".join(argv)))
         return sorted(matches)
 
+    @staticmethod
+    def _invocation(argv: list[str]) -> list[str]:
+        """识别 Python 脚本入口，不从编辑器或诊断程序的文件参数猜测进程。"""
+        if argv and re.fullmatch(r"python(?:3(?:\.\d+)?)?", Path(argv[0]).name):
+            return argv[1:]
+        return argv
+
+    @classmethod
+    def _owns_residual(cls, entry: Path, argv: list[str]) -> bool:
+        """优先使用管理者标记；旧进程只接受当前目录和仿真域的共同证据。"""
+        try:
+            fields = (entry / "environ").read_bytes().split(b"\0")
+            environment = dict(field.split(b"=", 1) for field in fields if b"=" in field)
+            marker = environment.get(b"ROS2_ARDUPILOT_STACK")
+            if marker is not None:
+                if marker != os.fsencode(f"ground:{PROJECT_ROOT}"):
+                    return False
+                owner = environment.get(b"ROS2_ARDUPILOT_SUPERVISOR", b"")
+                return owner.isdigit() and not cls._pid_alive(int(owner))
+            if b"ONBOARD_WORKSPACE" in environment:
+                return False
+            if environment.get(b"ROS_DOMAIN_ID") != str(SIMULATION_DOMAIN_ID).encode():
+                return False
+            if (entry / "cwd").resolve(strict=True) != PROJECT_ROOT:
+                return False
+            program = Path(cls._invocation(argv)[0])
+            return (program.name not in cls._PROJECT_EXECUTABLES or program.parent == Path(".")
+                    or program.resolve().is_relative_to(PROJECT_ROOT))
+        except (OSError, ValueError):
+            return False
+
     @classmethod
     def _is_related_argv(cls, argv: list[str]) -> bool:
-        """基于 argv token 而非 shell 文本匹配，避免误杀包含关键词的诊断命令。"""
-        basenames = [Path(token).name for token in argv]
-        command_line = " ".join(argv)
-        if "ground_station.py" in basenames:
+        """仅按实际命令位置识别项目进程，归属由残留扫描另行核实。"""
+        argv = cls._invocation(argv)
+        if not argv:
             return False
-        if any(name in cls._PROJECT_EXECUTABLES for name in basenames):
+        executable = Path(argv[0]).name
+        command_line = " ".join(argv)
+        if executable in cls._PROJECT_EXECUTABLES:
             return True
 
-        if "sim_vehicle.py" in basenames and "GUID_OPTIONS=8" in command_line:
+        if executable == "sim_vehicle.py" and "GUID_OPTIONS=8" in argv:
             return True
-        if any(name in {"MAVProxy.py", "mavproxy.py"} for name in basenames):
+        if executable in {"MAVProxy.py", "mavproxy.py"}:
             return "127.0.0.1:5762" in command_line
-        if "mavros_node" in basenames:
-            return "fcu_url:=tcp://127.0.0.1:5762" in command_line
-        if any(name in {"rviz2", "robot_state_publisher"} for name in basenames):
+        if executable == "mavros_node":
+            return "fcu_url:=tcp://127.0.0.1:5762" in argv
+        if executable in {"rviz2", "robot_state_publisher"}:
             return any(
                 marker in command_line
                 for marker in (
@@ -558,7 +593,7 @@ class ProcessSupervisor:
                     "ground_station_waypoint_preview_rviz",
                 )
             )
-        if "arducopter" in basenames:
+        if executable == "arducopter":
             has_temporary_defaults = any(
                 token.startswith("/tmp/tmp") for token in argv
             )
@@ -569,21 +604,10 @@ class ProcessSupervisor:
             )
 
         # 只识别本项目独有的包；通用 MAVROS 还必须匹配本地 SITL 端点。
-        local_packages = {"guided_sim", "onboard_control"}
-        for index, name in enumerate(basenames):
-            if name != "ros2" or index + 2 >= len(argv):
-                continue
-            if (
-                argv[index + 1] in {"launch", "run"}
-                and argv[index + 2] in local_packages
-            ):
-                return True
-            if (
-                argv[index + 1] in {"launch", "run"}
-                and argv[index + 2] == "mavros"
-                and "fcu_url:=tcp://127.0.0.1:5762" in command_line
-            ):
-                return True
+        if executable == "ros2" and len(argv) >= 4 and argv[1] in {"launch", "run"}:
+            return argv[2] in {"guided_sim", "onboard_control"} or (
+                argv[2] == "mavros" and "fcu_url:=tcp://127.0.0.1:5762" in argv
+            )
         return False
 
     @staticmethod

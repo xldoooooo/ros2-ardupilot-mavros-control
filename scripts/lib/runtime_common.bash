@@ -47,34 +47,39 @@ runtime_wait_for_lan_ipv4() {
 
 # ROS-generated setup files may inspect optional unset variables.
 runtime_source_setup() {
+  # Bash restores the caller's options when this function returns, even on source failure.
+  local -
   local setup_file="$1"
-  if [[ ! -r "${setup_file}" ]]; then
+  if [[ ! -f "${setup_file}" || ! -r "${setup_file}" ]]; then
     runtime_die "setup file is not readable: ${setup_file}"
     return 1
   fi
   set +u
   # shellcheck disable=SC1090
   source "${setup_file}"
-  set -u
+  # An enclosing conditional can disable errexit; preserve the actual status in that case.
+  local load_status=$?
+  if ((load_status)); then
+    printf '[runtime-discovery] ERROR: failed to load %s (exit %s)\n' "${setup_file}" "${load_status}" >&2
+  fi
+  return "${load_status}"
 }
 
 # Load an optional per-host EnvironmentFile and export its assignments to children.
 runtime_source_environment_file() {
+  local -
   local environment_file="$1"
-  local restore_allexport=false
-
-  [[ -e "${environment_file}" ]] || return 0
-  if [[ ! -r "${environment_file}" ]]; then
-    runtime_die "environment file is not readable: ${environment_file}"
-    return 1
-  fi
-  [[ "$-" == *a* ]] && restore_allexport=true
+  [[ -e "${environment_file}" || -L "${environment_file}" ]] || return 0
   set -a
-  set +u
-  # shellcheck disable=SC1090
-  source "${environment_file}"
-  set -u
-  ${restore_allexport} || set +a
+  runtime_source_setup "${environment_file}"
+}
+
+# All downcam readers use the same capture package and Python ABI as the local worker.
+runtime_camera_pythonpath() {
+  local root="$1" version native
+  version="$("${root}/.venv/bin/python" -I -S -c 'import sys; print("python%d.%d" % sys.version_info[:2])')" || return
+  native="${root}/install/correction_native/lib/${version}/site-packages"
+  export PYTHONPATH="${root}/correction_service:${native}:${root}${PYTHONPATH:+:${PYTHONPATH}}"
 }
 
 # Read one ROS package version from its manifest without loading the overlay.
@@ -268,7 +273,9 @@ runtime_ensure_package() {
   setup_file="$(
     runtime_find_package_setup "${package_name}" "${requested_setup}"
   )" || return 1
-  [[ -n "${setup_file}" ]] && runtime_source_setup "${setup_file}"
+  if [[ -n "${setup_file}" ]]; then
+    runtime_source_setup "${setup_file}" || return
+  fi
   runtime_package_prefix "${package_name}" >/dev/null || {
     runtime_die "${package_name} is still unavailable after sourcing ${setup_file}"
     return 1

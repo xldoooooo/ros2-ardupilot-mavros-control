@@ -290,7 +290,7 @@ legacy_isolated bash tests/run.sh --tests tests/*/replay_*.py -- -s -ra --tb=sho
 | [K1（已转常规）](../tests/test_calibration_ownership.py) | `odometry-chain` 分域捕获拒绝独占、丢失独占或启动回执后的清理请求。没有 job ID 时只释放本来源。采样和相机关闭，不能推断现场先后顺序 |
 | [共享相机标定拒绝（已转常规）](../tests/correction/test_shared_camera.py) | 用真实 Unix 套接字固定请求和服务端拒绝的先后顺序，以 `MSG_PEEK` 确认原始诊断在接收缓冲区，未消费它 |
 | [M1（已转常规）](../tests/video/test_delivery_isolation.py) | 临时上传库、地面交付和进程替身。对照未绑定、跨机同号及独立票号 |
-| [机型选择](../tests/runtime/replay_configuration.py) | 临时选择文件分别交给 Python、Bash，检查所选路径以及非法输入能否被拒绝 |
+| [机型选择（已转常规）](../tests/runtime/test_aircraft_selector.py) | 临时选择文件分别交给 Python、Bash 和 Odin 直接入口，检查所选路径以及非法输入能否被拒绝 |
 
 第二次主批复跑时，[原共享相机用例](../tests/correction/test_shared_camera.py)在 `mismatch.latest()` 偶发断管。原断言保留在常规回归。用下面的命令同时查看自然调度和固定顺序结果。测试只使用合成输入，不会启动真实相机。
 

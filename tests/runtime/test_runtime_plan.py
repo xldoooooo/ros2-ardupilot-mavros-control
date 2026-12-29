@@ -366,8 +366,8 @@ def test_camera_reports_each_reader_and_native_source_without_imports(checkout):
         write(directory / "shared_camera.py", "raise RuntimeError('module executed')")
     result = check(checkout, "camera", prefixes)
     assert result.returncode == 0, result.stderr
-    assert f"reader=correction module={installed}/shared_camera.py" in result.stdout
-    for reader in ("line_follow", "downcam", "record_downcam"):
+    assert f"installed-correction module={installed}/shared_camera.py" in result.stdout
+    for reader in ("correction", "line_follow", "downcam", "record_downcam"):
         assert f"reader={reader} module={source}/shared_camera.py" in result.stdout
     assert result.stdout.count(f"native={native}") == 4
     generated = prefixes[0] / "python/correction_interfaces"

@@ -19,6 +19,7 @@ import time
 
 import cv2
 import numpy as np
+import _correction_native
 from _correction_native import UvcCapture
 
 from .camera_process import LensControls
@@ -99,8 +100,9 @@ def _connect(profile):
             # Manual recorders can import the source via sys.path only. Keep
             # their camera worker on the identical checkout, even outside it.
             package = str(Path(__file__).resolve().parents[1])
+            native = str(Path(_correction_native.__file__).resolve().parent)
             env = os.environ.copy()
-            env["PYTHONPATH"] = os.pathsep.join((package, env.get("PYTHONPATH", "")))
+            env["PYTHONPATH"] = os.pathsep.join((package, native, env.get("PYTHONPATH", "")))
             proc = subprocess.Popen(
                 [sys.executable, "-m", "correction_service.shared_camera",
                  str(fd), str(profile.config_dir), _identity(profile).hex()],

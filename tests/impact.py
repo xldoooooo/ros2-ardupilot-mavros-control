@@ -73,7 +73,7 @@ CHECKS = {
     "ground-gui": GROUND_GUI,
     "gui": (*GROUND_GUI, *CAMERA_GUI, "tests/video/test_file_manager.py",
             "tests/video/test_downcam_panel.py", "tests/correction/test_correction_panel.py"),
-    "configuration": ("tests/runtime/test_project_configuration.py",),
+    "configuration": ("tests/runtime/test_project_configuration.py", "tests/runtime/test_aircraft_selector.py"),
     "shared-camera": ("tests/correction/test_shared_camera.py",),
     "calibration-reader": (
         "tests/correction/test_correction_node_state.py::test_sitl_image_observer_reads_the_current_job",
@@ -338,6 +338,7 @@ RULES = {
     "tests/support/line_worker.py": ("flight",),
     "tests/support/line_geometry.py": ("line-samples", "shared-camera"),
     "tests/support/navigation_node.py": ("flight",),
+    "tests/support/stack_processes.py": ("runtime", "video"),
     "tests/support/publish_delay.py": ("flight",),
     "tests/support/output_order.cpp": ("flight",),
     "tests/support/extnav.py": ("correction", "odometry-chain"),

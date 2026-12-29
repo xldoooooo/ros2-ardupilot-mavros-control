@@ -15,10 +15,9 @@ limitations under the License.
 #define ODIN_CALIB_PATH_H
 
 #include <cstdlib>
-#include <algorithm>
-#include <cctype>
 #include <filesystem>
 #include <fstream>
+#include <regex>
 #include <stdexcept>
 #include <string>
 
@@ -38,26 +37,32 @@ inline std::string GetProjectConfigDir(const std::string& start) {
         root = parent;
     }
     std::string aircraft = "simulation";
-    std::ifstream selector(root / "config/aircraft.local.env");
-    std::string line;
-    while (std::getline(selector, line)) {
-        line = line.substr(0, line.find('#'));
-        const auto separator = line.find('=');
-        if (separator == std::string::npos) continue;
-        auto key = line.substr(0, separator);
-        key.erase(std::remove_if(key.begin(), key.end(), [](unsigned char c) {
-            return std::isspace(c);
-        }), key.end());
-        if (key != "AIRCRAFT_ID") continue;
-        aircraft = line.substr(separator + 1);
-        aircraft.erase(std::remove_if(aircraft.begin(), aircraft.end(), [](unsigned char c) {
-            return std::isspace(c) || c == '\'' || c == '"';
-        }), aircraft.end());
+    const auto path = root / "config/aircraft.local.env";
+    if (std::filesystem::exists(path) || std::filesystem::is_symlink(path)) {
+        if (!std::filesystem::is_regular_file(path)) {
+            throw std::runtime_error("Unreadable AIRCRAFT_ID selector: " + path.string());
+        }
+        std::ifstream selector(path);
+        // A present selector must name exactly one profile, with optional matching quotes.
+        const std::regex assignment(
+            R"(^\s*(?:export[ \t]+)?AIRCRAFT_ID[ \t]*=[ \t]*(["']?)([A-Za-z0-9_-]+)\1\s*$)");
+        std::smatch match;
+        std::string line;
+        aircraft.clear();
+        while (std::getline(selector, line)) {
+            line = line.substr(0, line.find('#'));
+            if (line.find_first_not_of(" \t\r\n") == std::string::npos) continue;
+            if (!aircraft.empty() || !std::regex_match(line, match, assignment)) {
+                throw std::runtime_error("Expected one valid AIRCRAFT_ID assignment in " + path.string());
+            }
+            aircraft = match[2];
+        }
+        if (aircraft.empty() || selector.bad()) {
+            throw std::runtime_error("Missing or unreadable AIRCRAFT_ID in " + path.string());
+        }
     }
     const auto config = root / "config/aircraft" / aircraft;
-    if (aircraft.empty() || aircraft.find_first_not_of(
-            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != std::string::npos ||
-            !std::filesystem::is_directory(config)) {
+    if (!std::filesystem::is_directory(config)) {
         throw std::runtime_error("Invalid aircraft configuration: " + config.string());
     }
     return config.string();

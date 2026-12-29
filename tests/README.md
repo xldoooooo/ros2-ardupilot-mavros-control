@@ -20,6 +20,9 @@ bash tests/run.sh --changed HEAD~1
 # 单个文件或用例沿用统一环境，不附带业务组和 C++
 bash tests/run.sh --tests tests/waypoints/test_waypoint_panel.py
 
+# Odin 驱动退出回放，需本机 ROS 2 和驱动构建依赖。临时编译替换 USB 探测和 SDK 的驱动
+bash tests/run.sh --tests tests/runtime/replay_odin_shutdown.py
+
 # 显式选择一个或多个闭环
 bash tests/run.sh --group video
 bash tests/run.sh --group flight waypoints

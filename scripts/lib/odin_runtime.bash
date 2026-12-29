@@ -27,13 +27,11 @@ odin_parse_options() {
 odin_default_selection() {
   [[ -z "${odin_config_selection}" ]] || return 0
   local navigation_env="${NAVIGATION_ENV_FILE:-${ONBOARD_WORKSPACE}/config/aircraft/simulation/navigation.env}"
-  if [[ -e "${navigation_env}" ]]; then
-    runtime_source_environment_file "${navigation_env}" || return 1
-  fi
-  case "${NAVIGATION_MODE:-odom}" in
+  runtime_source_environment_file "${navigation_env}" || return
+  case "${NAVIGATION_MODE-odom}" in
     odom) odin_config_selection=odom ;;
     map) odin_config_selection=reloc ;;
-    *) runtime_die "NAVIGATION_MODE must be odom or map"; return 1 ;;
+    *) runtime_die "NAVIGATION_MODE must be odom or map (check ${navigation_env})"; return 1 ;;
   esac
 }
 

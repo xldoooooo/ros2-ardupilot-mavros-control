@@ -68,7 +68,7 @@ map 模式下只读预览使用 `fcu_local`，由机载发布静态 `odom ← fc
 | 规划目标撤销重发、遇障悬停通道重查 | `src/onboard_control/src/avoidance_execution.cpp` |
 | 固定安装姿态、杆臂、速度与协方差 | `drivers/odin/src/odin_ros_driver/include/fcu_odometry.h` |
 | 世界修正与既有局部原点 | `correction_service/extnav_patch/src/extnav_to_vision_pose.cpp`、`include/extnav_bridge/math.hpp` |
-| 地面重启事务 | `scripts/onboard/switch_navigation_mode.sh` |
+| 地面重启事务 | `scripts/onboard/switch_navigation_mode.sh`，前后发布者与会话核对见 `scripts/lib/navigation_evidence.py` |
 | GUI / 上位机坐标适配 | `ground_station_core/ros_controller.py`、`qt_ui/`、`upstream/` |
 | RViz 机体时间与轨迹显示 | `src/guided_sim/scripts/pose_to_tf.py`、`avoidance_preview.py` |
 

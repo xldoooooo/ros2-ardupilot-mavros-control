@@ -1,0 +1,120 @@
+"""Run the real stop launchers on a synthetic proc tree with all side effects recorded."""
+
+from pathlib import Path
+import subprocess
+
+
+def stop_stack(script: Path, workspace: Path, *options: str, other_unit=False, video_unit="video-service.service"):
+    """Redirect proc reads only and intercept systemd, device lookup and every signal."""
+    proc = workspace / "proc"
+    other = workspace / "other"
+    primary = workspace / "video_service/onboard_video_node.py"
+    launcher = workspace / "scripts/onboard/start_onboard_control.sh"
+    onboard = "install/onboard_control/lib/onboard_control/onboard_control_node"
+    correction = "install/correction_service/lib/correction_service/correction_node"
+    (workspace / "correction_service").mkdir()
+    profile = workspace / "config/aircraft/simulation/video"
+    profile.mkdir(parents=True)
+    (profile / "camera.conf").write_text("[camera]\ndevice = /dev/null\n[rtsp]\nport = 8554\n")
+    scripts = script.parents[1]
+    for source in (script, *(scripts / "lib").glob("*.bash")):
+        local = workspace / "scripts" / source.relative_to(scripts)
+        local.parent.mkdir(parents=True, exist_ok=True)
+        local.write_text(source.read_text().replace("/proc/", f"{proc}/"))
+    for pid, parent, root, args in (
+        (11101, 1, workspace, ["python3", primary]),
+        (11102, 11101, workspace, ["ffmpeg", "-i", "/dev/null"]),
+        (11103, 1, workspace, ["python3", "-m", "correction_service.shared_camera"]),
+        (11104, 1, workspace, ["editor", primary]),
+        (11105, 1, other, ["python3", other / "video_service/onboard_video_node.py"]),
+        (11106, 1, workspace, ["other-rtsp"]),
+        (11107, 1, workspace, ["ffmpeg", "-i", "/dev/null"]),
+        (11108, 1, workspace, ["ffmpeg", "-i", "/dev/null"]),
+        (11109, 1, other, ["mediamtx"]),
+        (11201, 1, workspace, ["bash", launcher]),
+        (11202, 11201, workspace, ["helper"]),
+        (11203, 1, workspace, [workspace / onboard]),
+        (11204, 1, workspace, ["editor", workspace / onboard]),
+        (11205, 1, other, [other / onboard]),
+        (11206, 1, other, ["/opt/ros/jazzy/lib/mavros/mavros_node"]),
+        (11207, 1, workspace, ["host_sdk_sample"]),
+        (11208, 1, workspace, ["extnav_to_vision_pose"]),
+        (11209, 1, workspace, ["mavros_node"]),
+        (11210, 1, workspace, ["python3", "/opt/ros/jazzy/bin/ros2", "launch",
+                               "odin_ros_driver", "odin1_ros2.launch.py"]),
+        (11211, 11201, workspace, ["python3", "-m", "correction_service.shared_camera"]),
+        (11212, 1, workspace, [other / onboard]),
+        (11213, 1, other, [workspace / onboard]),
+        (11301, 1, workspace, ["python3", "/opt/ros/jazzy/bin/ros2", "run", "correction_service",
+                               "correction_node"]),
+        (11302, 11301, workspace, ["python3", workspace / correction]),
+        (11303, 11302, workspace, ["python3", "-m", "correction_service.shared_camera"]),
+        (11304, 1, other, ["python3", other / correction]),
+        (11305, 1, workspace, ["editor", workspace / correction]),
+        (11306, 1, workspace, ["bash", workspace / "scripts/onboard/start_onboard_correction.sh"]),
+        (11307, 1, other, ["ros2", "run", "correction_service", "correction_node"]),
+        (11308, 11302, workspace, ["worker"]),
+    ):
+        entry = proc / str(pid)
+        entry.mkdir(parents=True)
+        (entry / "cmdline").write_text("\0".join(map(str, args)) + "\0")
+        marker = f"ROS2_ARDUPILOT_STACK=video:{root}\0" if pid in (11107, 11109) else ""
+        (entry / "environ").write_text(f"ONBOARD_WORKSPACE={root}\0{marker}")
+        (entry / "stat").write_text(f"{pid} (test job) S {parent} " + "0 " * 17 + "1234\n")
+        (entry / "cwd").symlink_to(root)
+    calls = workspace / "calls"
+    stub = workspace / "commands"
+    stub.write_text(r'''
+sudo() { "$@"; }
+systemctl() {
+  case "$1" in
+    show)
+      case "$2:${@: -1}" in
+        --property=WorkingDirectory:odin-correction.service) echo "$UNIT_ROOT/correction_service";;
+        --property=WorkingDirectory:*) echo "$UNIT_ROOT";;
+        *:odin-correction.service) echo "$UNIT_ROOT/scripts/onboard/start_onboard_correction.sh";;
+        *:video-service.service) echo "$UNIT_ROOT/scripts/onboard/start_onboard_video.sh";;
+        *) echo "$UNIT_ROOT/scripts/onboard/start_onboard_control.sh";;
+      esac;;
+    is-active) [[ -e "$WORKSPACE/active" ]];;
+    stop) echo "$*" >> "$CALLS";;
+    start) echo "$*" >> "$CALLS"; touch "$WORKSPACE/active";;
+  esac
+}
+pgrep() {
+  local pid
+  for pid in "$PROC"/*; do
+    [[ -s "$pid/cmdline" ]] || continue
+    tr '\0' ' ' < "$pid/cmdline" | grep -Eq -- "${@: -1}" && echo "${pid##*/}"
+  done
+}
+ps() { [[ "$1" != -eo ]] || printf '11102 11101\n11202 11201\n11211 11201\n11302 11301\n11303 11302\n11308 11302\n'; }
+compgen() { printf '/dev/null\n/dev/zero\n'; }
+fuser() {
+  local pid
+  case "$1" in /dev/null) pid=11102;; /dev/zero) pid=11103;; 8554/tcp) pid=11106;; esac
+  [[ ! -s "$PROC/$pid/cmdline" ]] || echo "$pid"
+}
+kill() {
+  echo "$*" >> "$CALLS"
+  # After INT the numeric PID is immediately reused by an unrelated process.
+  if [[ "$2" == 11107 ]]; then
+    sed -i 's/1234$/5678/' "$PROC/$2/stat"
+    return 0
+  fi
+  # One child outlives its parent until TERM, the other ignores both graceful signals.
+  if [[ "$2" == 11102 && "$1" == -INT ]] || [[ ( "$2" == 11202 || "$2" == 11308 ) && "$1" != -KILL ]]; then
+    echo "$2 (test job) S 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1234" > "$PROC/$2/stat"
+    return 0
+  fi
+  rm -f "$PROC/$2/stat" "$PROC/$2/cmdline"
+}
+sleep() { :; }
+''')
+    result = subprocess.run(
+        ["bash", workspace / "scripts/onboard" / script.name, *options],
+        cwd=workspace, text=True, capture_output=True, timeout=10,
+        env=dict(PATH="/usr/bin", WORKSPACE=str(workspace), UNIT_ROOT=str(other if other_unit else workspace),
+                 PROC=str(proc), BASH_ENV=str(stub), CALLS=str(calls), VIDEO_SERVICE_SYSTEMD_UNIT=video_unit),
+    )
+    return result, calls.read_text().splitlines() if calls.exists() else []
