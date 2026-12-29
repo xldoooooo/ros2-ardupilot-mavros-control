@@ -127,16 +127,21 @@ def test_abnormal_exit_reaps_writer_before_salvaging_fragment(media, mode, monke
 
 def test_unconfirmed_worker_shutdown_blocks_validation_and_allows_fallback(media):
     """A timed-out reap leaves a diagnostic, not a processing job or a stuck delivery."""
+    def wait(timeout=None):
+        if timeout is not None:
+            raise subprocess.TimeoutExpired('relay', timeout)
+        return -9  # Simulate a late exit without ever blocking this test indefinitely.
+
     notice = dict(aircraft_id='uav002', session_id='flight')
     media.session(dict(notice, action='start'))
     process = Mock()
     process.poll.return_value = None
-    process.wait.side_effect = subprocess.TimeoutExpired('relay', 1)
+    process.wait.side_effect = wait
     media._spawn = Mock(return_value=process)
     media._start_stream(media.sessions['uav002'])
     media.workers.submit = Mock()
     media.session(dict(notice, action='end'))
-    assert process.wait.call_count == 2 and process.wait.call_args.kwargs['timeout'] > 0
+    assert process.wait.call_count == 2 and process.wait.call_args.kwargs.get('timeout', 0) > 0
     process.kill.assert_called_once()
     media.workers.submit.assert_not_called()
     record, = media.store.records()
