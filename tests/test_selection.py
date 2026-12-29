@@ -371,7 +371,7 @@ def test_odometry_changes_include_cross_process_consumer(path):
     groups, unknown = run.select_groups([path])
     assert not unknown
     targets = [arg for command in run.commands(groups, []) for arg in command]
-    assert targets.count("tests/flight/replay_odometry_chain.py") == 1
+    assert targets.count("tests/test_odometry_chain.py") == 1
     assert "tests/flight/replay_odin.py" not in targets
 
 
@@ -395,4 +395,4 @@ def test_odometry_replay_needs_both_groups_or_an_explicit_consumer():
         ({"flight", "odometry-chain"}, 1), (set(run.GROUPS), 1),
     ]:
         targets = [arg for command in run.commands(groups, []) for arg in command]
-        assert targets.count("tests/flight/replay_odometry_chain.py") == count
+        assert targets.count("tests/test_odometry_chain.py") == count
