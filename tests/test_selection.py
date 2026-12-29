@@ -237,13 +237,18 @@ def test_gui_changes_cover_callers_without_native_or_media_pipeline_regression()
     assert "tests/waypoints" not in run.commands(selected, [])[0]
 
 
-def test_station_window_selects_shared_actions():
+@pytest.mark.parametrize("source", ["qt_ui/main_window", "waypoint_confirmation", "waypoint_preflight"])
+def test_station_window_selects_shared_actions(source):
     """主窗必须实际执行巡检中断、重发和倒计时抢占。"""
-    groups, unknown = run.select_groups(["ground_station_core/qt_ui/main_window.py"])
+    groups, unknown = run.select_groups([f"ground_station_core/{source}.py"])
     assert not unknown
     targets = run.commands(groups, [])[0][4:]
     assert {
         "tests/upstream/test_inspection_feedback.py",
+        "tests/upstream/test_sequence.py",
+        "tests/upstream/test_task_lifecycle.py",
+        "tests/waypoints/test_confirmation_policy.py",
+        "tests/flight/test_waypoint_preflight.py",
         "tests/upstream/test_route_adapter.py",
         "tests/upstream/test_upstream_gui.py",
         "tests/upstream/test_upstream_countdown.py",
