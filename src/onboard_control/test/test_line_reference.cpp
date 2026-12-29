@@ -208,6 +208,46 @@ TEST_F(LineTest, AcceptedLegFencesOldRepliesAndKeepsTheLiveProjection)
   EXPECT_TRUE(update().guard);
 }
 
+/** An accepted reorientation changes coordinates, never a physical servo state. */
+TEST_F(LineTest, SameLegTurnAndReversalPreserveWorldCorrection)
+{
+  auto obs = observation(.30);
+  obs.geometry->anchor = Anchor{obs.geometry->point, obs.geometry->direction};
+  ASSERT_TRUE(update(obs).mapped);
+  for (int i = 0; i < 50; ++i) {update();}
+  const auto before = ref;
+  ASSERT_GT(before.position.y(), .005);
+  ASSERT_GT(before.velocity.y(), .01);
+  ASSERT_GT(before.acceleration.y(), .01);
+  for (const double degrees : {2.2, 180., -2.2, 0.}) {
+    // No integration time passes between the two representations of the same correction.
+    const double angle = degrees * std::acos(-1.) / 180.;
+    in.start = in.goal - 8. * Vec2(std::cos(angle), std::sin(angle));
+    const auto a = update({}, false, 0);
+    ASSERT_TRUE(a.mapped && !a.guard);
+    EXPECT_LT((ref.position - before.position).norm(), 1.e-12);
+    EXPECT_LT((ref.velocity - before.velocity).norm(), 1.e-12);
+    EXPECT_LT((ref.acceleration - before.acceleration).norm(), 1.e-12);
+  }
+  in.start = in.goal;
+  EXPECT_TRUE(update().guard);
+}
+
+/** A directionless leg cannot keep a signed correction for a later recovery. */
+TEST_F(LineTest, DegenerateAxisDoesNotResurrectLocalCorrection)
+{
+  ASSERT_TRUE(update(observation()).accepted);
+  for (int i = 0; i < 50; ++i) {update();}
+  ASSERT_GT(ref.position.y(), .005);
+  in.start = in.goal;
+  const auto short_leg = update();
+  EXPECT_FALSE(short_leg.guard);
+  EXPECT_TRUE(short_leg.neutral);
+  in.start.setZero();
+  in.basis.known = true;
+  EXPECT_TRUE(update({}, false, 0).neutral);
+}
+
 TEST_F(LineTest, PendingProjectionCannotHideAnExcessiveLateralCorrection)
 {
   ++in.task;

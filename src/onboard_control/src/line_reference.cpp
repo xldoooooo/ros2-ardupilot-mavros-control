@@ -110,10 +110,12 @@ void Reference::prepare(Input & in)
 {
   observe_raw(in);
   const Vec2 delta = in.goal - in.start;
-  const Vec2 axis = delta.norm() > kMinimumLeg ? Vec2(delta.normalized()) : Vec2::Zero();
+  const double length = delta.norm();
+  const Vec2 axis = std::isfinite(length) && length > kMinimumLeg ? Vec2(delta / length) : Vec2::Zero();
   const bool changed = task_ != in.task || segment_ != in.segment;
   // A new origin or direction invalidates old station coordinates even on the same leg.
-  const bool retargeted = !changed && (start_ != in.start || !axis_.isApprox(axis));
+  const bool turned = !axis_.isApprox(axis);
+  const bool retargeted = !changed && (start_ != in.start || turned);
   if (changed) {
     if (task_ != in.task || in.segment != segment_ + 1 ||
       std::abs(axis_.dot(axis)) < .99939 || std::abs(left(axis_).dot(in.start - start_)) > .025)
@@ -127,6 +129,17 @@ void Reference::prepare(Input & in)
     segment_ = in.segment;
     along_ = lateral_ = {};
     ending_ = false;
+  } else if (turned) {
+    // Keep the physical correction continuous across accepted same-leg turns.
+    // A zero axis has no signed components and cannot carry them through a degenerate leg.
+    const auto reproject = [&](double & along, double & lateral) {
+        const Vec2 world = axis_ * along + left(axis_) * lateral;
+        along = axis.dot(world);
+        lateral = left(axis).dot(world);
+      };
+    reproject(along_.position, lateral_.position);
+    reproject(along_.speed, lateral_.speed);
+    reproject(along_.acceleration, lateral_.acceleration);
   }
   start_ = in.start;
   axis_ = axis;
