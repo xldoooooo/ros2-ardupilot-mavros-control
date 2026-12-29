@@ -196,9 +196,45 @@ def test_desktop_icon_and_login_autostart_use_project_launcher(tmp_path, monkeyp
     assert not startup.autostart_path().exists() and launcher.is_file()
 
 
-@pytest.mark.parametrize(
-    "launcher", [None, "start_ground_v5.sh"],
-)
+@pytest.mark.parametrize("case", ["managed", "custom", "other_checkout", "symlink", "no_autostart"])
+def test_install_recognizes_only_unchanged_shortcuts_from_this_checkout(tmp_path, monkeypatch, case):
+    """重装只迁移本树原样生成的自启和菜单，不替用户打开自启。"""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    menu = tmp_path / "data/applications/ros2-ardupilot-ground-station.desktop"
+    login = startup.autostart_path()
+    old = startup._desktop_contents().replace("新版 V5", "旧版").replace(
+        "start_ground_v5.sh", "start_ground_all.sh"
+    ).replace("ground-station-v5\n", "ground-station\n")
+    if case == "custom":
+        old += "Hidden=true\n"
+    elif case == "other_checkout":
+        old = old.replace(str(startup.PROJECT_ROOT), "/other/checkout")
+    linked = tmp_path / "linked.desktop"
+    linked.write_text(old)
+    for path in (menu, login):
+        if case == "no_autostart" and path == login:
+            continue
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if case == "symlink":
+            path.symlink_to(linked)
+        else:
+            path.write_text(old)
+
+    launcher = startup.install_desktop_launcher()
+    assert launcher.is_file() and linked.read_text() == old
+    if case in ("managed", "no_autostart"):
+        assert not menu.exists()
+        if case == "managed":
+            assert login.read_bytes() == launcher.read_bytes()
+        else:
+            assert not login.exists()
+    else:
+        for path in (menu, login):
+            assert path.read_text() == old and path.is_symlink() == (case == "symlink")
+
+
+@pytest.mark.parametrize("launcher", [None, "start_ground_v5.sh"])
 def test_ui_entry_selects_matching_window_and_theme(tmp_path, launcher) -> None:
     """用替身截取公共脚本参数，独立进程核对主窗和主题，不启动 ROS 或触发退出清理。"""
     qt_args = ["-platform", "offscreen", "-name", "Ground Station"]
