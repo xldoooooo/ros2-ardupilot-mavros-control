@@ -268,6 +268,111 @@ def test_failure_during_close_never_restores_processing_or_submits_validation(me
     assert record['state'] == 'error'
 
 
+@pytest.mark.parametrize('action', ['fail', 'end_then_fail'])
+@pytest.mark.parametrize('removal', ['delete', 'cleanup'])
+def test_failed_delivery_protects_staging_until_writer_exits(media, action, removal):
+    """Terminal failure does not make an open staging file reclaimable."""
+    end, entered, release = _blocked_writer(media)
+    session = media.sessions['uav002']
+    record_id, target = session['record_id'], Path(session['partial'])
+    target.write_bytes(b'open')
+    media.store.max_bytes = 1
+    try:
+        if action == 'end_then_fail':
+            media.session(end)
+            assert entered.wait(2)
+        media.fail_delivery(dict(end, error='cancelled'))
+        assert entered.wait(2)
+        media.session(dict(end, action='start', session_id='new'))
+        media.fail_delivery(dict(end, error='duplicate'))
+        assert media.sessions['uav002']['session_id'] == 'new'
+        assert media.store.get(record_id)['state'] == 'error'
+        if removal == 'delete':
+            with pytest.raises(ValueError, match='active media'):
+                media.store.delete(record_id)
+        else:
+            other = media.store.create_record('uav003', 'old')
+            media.store.update(other, state='error')
+            assert media.store.cleanup() == [other]
+        assert target.read_bytes() == b'open'
+    finally:
+        release.set()
+    media.close()
+    media._validate_recording.assert_not_called()
+    assert media.store.delete(record_id) and not target.exists()
+
+
+@pytest.mark.parametrize('failure', [subprocess.TimeoutExpired('relay', 2), OSError('reap failed')])
+def test_unconfirmed_exit_protects_staging_until_a_late_exit(media, failure, monkeypatch):
+    """A late exit can free the old file without risking the replacement recorder."""
+    end, _, release = _blocked_writer(media)
+    release.set()
+    old = media.sessions['uav002']
+    relay, record_id = old['relay'], old['record_id']
+    target = Path(old['partial'])
+    target.write_bytes(b'open')
+    media.store.max_bytes = 1
+    with monkeypatch.context() as fault:
+        fault.setattr(ground_media, 'stop_process', Mock(side_effect=failure))
+        with media.lock:
+            media.session(end)
+            task = media._closing_relays['uav002'][1]
+        task.result(timeout=2)
+    assert media.store.get(record_id)['state'] == 'error'
+    if isinstance(failure, OSError):
+        relay.poll.side_effect = OSError('still unavailable')
+    media._finalize_uploaded_videos()
+    assert media.delivery_status('uav002', 'old')['state'] == 'fallback'
+    with pytest.raises(ValueError, match='active media'):
+        media.store.delete(record_id)
+    assert media.store.cleanup() == [] and target.exists()
+    relay.poll.side_effect = None
+    relay.poll.return_value = -9
+    media._finalize_uploaded_videos()
+    assert media.store.cleanup() == [record_id] and not target.exists()
+    media._validate_recording.assert_not_called()
+
+
+@pytest.mark.integration
+def test_cancelled_relay_keeps_the_real_writer_file_until_confirmed_exit(media):
+    """Check actual file ownership through the supervisor's delayed close."""
+    end, process, observed = _start_writer(media, 0.8)
+    target = Path(media.sessions['uav002']['partial'])
+    media.store.max_bytes = 1
+    media.session(end)
+    media.fail_delivery(dict(end, error='cancelled'))
+    assert process.poll() is None
+    with pytest.raises(ValueError, match='active media'):
+        media.store.delete(target.stem)
+    assert media.store.cleanup() == [] and target.read_bytes() == b'open'
+    media.close()
+    assert not observed and target.read_bytes() == b'open:closed'
+    assert media.store.cleanup() == [target.stem]
+
+
+@pytest.mark.parametrize('recovered', [True, False])
+def test_shutdown_releases_only_confirmed_writers(media, recovered, monkeypatch):
+    """A final stop attempt may release a reservation only after success."""
+    end, _, release = _blocked_writer(media)
+    release.set()
+    session = media.sessions['uav002']
+    relay, record_id = session['relay'], session['record_id']
+    media._processes[relay] = True
+    stopped = Mock(side_effect=[OSError('reap failed'), '' if recovered else OSError('stuck'), ''])
+    monkeypatch.setattr(ground_media, 'stop_process', stopped)
+    media.fail_delivery(dict(end, error='cancelled'))
+    media.close()
+    assert stopped.call_count == 2
+    media._validate_recording.assert_not_called()
+    if recovered:
+        assert media.store.delete(record_id)
+    else:
+        with pytest.raises(ValueError, match='active media'):
+            media.store.delete(record_id)
+        media.close()
+        assert media.store.delete(record_id)
+
+
 def test_service_close_drains_each_writer_before_validation_pool_shutdown(media):
     """Shutdown admits no new relays, but must finish an already detached fragment."""
     end, entered, release = _blocked_writer(media)
