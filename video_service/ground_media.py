@@ -717,14 +717,17 @@ class GroundMedia:
     def _publish_recording(self, path, record_id, owner, metadata):
         """Commit a validated file under the current session identity, unless delivery stopped."""
         aircraft, session = owner['aircraft_id'], owner['session_id']
-        with self.lock:
+        if self._session_failed(aircraft, session):
+            return False
+        # A large cross-device copy must not hold up notices, including cancellation.
+        with self.store.publication_source(path) as prepared, self.lock:
             if self._session_failed(aircraft, session):
                 return False
             # A binding can arrive after detaching the fragment, even during the decode.
             delivery = self._deliveries.get(f'{aircraft}/{session}')
             if delivery and delivery.get('mission_sequence'):
                 metadata.update(source_id=delivery['source_id'], mission_sequence=delivery['mission_sequence'])
-            self.store.register_processed(path, aircraft, session, metadata, record_id=record_id)
+            self.store.register_processed(prepared, aircraft, session, metadata, record_id=record_id, prepared=True)
             return True
 
     def _validate_recording(self, session):

@@ -1,6 +1,8 @@
 """Persistent ground media inventory, verified inbox ingestion and photo correction."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
+import ctypes
+import errno
 import hashlib
 from datetime import datetime
 import json
@@ -10,6 +12,9 @@ from pathlib import Path
 import re
 import shutil
 import sqlite3
+import stat
+import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -18,6 +23,29 @@ import uuid
 ACTIVE_STATES = {'recording', 'uploading', 'processing', 'pending'}
 # Give the aircraft time to retrieve its receipt before evicting a newly received original.
 INGEST_GRACE_SECONDS = 60
+# Linux renameat2 flags for atomic publication without replacing an unexpected file.
+AT_FDCWD = -100
+RENAME_NOREPLACE = 1
+
+
+def _move_exclusive(source, destination):
+    """Reject a name claimed after selection, including when restoring a failed commit."""
+    rename = None
+    if sys.platform == 'linux':
+        rename = getattr(ctypes.CDLL(None, use_errno=True), 'renameat2', None)
+    if rename is None:
+        raise OSError(errno.ENOSYS, 'Exclusive recording publication requires Linux renameat2')
+    if rename(AT_FDCWD, os.fsencode(source), AT_FDCWD, os.fsencode(destination), RENAME_NOREPLACE):
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code), str(source), None, str(destination))
+
+
+def _owns_file(stream, path):
+    """The original open descriptor also prevents inode reuse during rollback."""
+    try:
+        return os.path.samestat(os.fstat(stream.fileno()), path.lstat())
+    except OSError:
+        return False
 
 
 def safe_component(value):
@@ -88,8 +116,9 @@ class MediaStore:
                 self.update(record['id'], state='pending')
 
     def _save(self, record):
-        """Commit one complete record while serializing access to SQLite."""
-        with self.lock, self.db:
+        """Join an active publication transaction or commit this record independently."""
+        # Nesting connection context managers would commit the outer transaction early.
+        with self.lock, (nullcontext() if self.db.in_transaction else self.db):
             self.db.execute('INSERT OR REPLACE INTO records VALUES (?, ?)',
                             (record['id'], json.dumps(record, ensure_ascii=False)))
 
@@ -128,16 +157,25 @@ class MediaStore:
             self._save(record)
             return record
 
-    def update_recording(self, record_id, **values):
-        """Fail fast on another SQLite writer so a retryable handoff cannot block all notices."""
+    @contextmanager
+    def _recording_transaction(self):
+        """Reserve the SQLite writer before publication without delaying other notices."""
         with self.lock:
             # The timeout belongs to the shared connection, including unrelated media jobs.
             timeout, = self.db.execute('PRAGMA busy_timeout').fetchone()
             self.db.execute('PRAGMA busy_timeout=0')
             try:
-                return self.update(record_id, **values)
+                # A nested BEGIN fails before we enter anyone else's commit/rollback scope.
+                self.db.execute('BEGIN IMMEDIATE')
             finally:
                 self.db.execute(f'PRAGMA busy_timeout={timeout}')
+            with self.db:
+                yield
+
+    def update_recording(self, record_id, **values):
+        """Allow the relay handoff to retry a temporarily busy index."""
+        with self._recording_transaction():
+            return self.update(record_id, **values)
 
     def _inside(self, path, prefix):
         """Resolve every managed path beneath its expected private/public directory."""
@@ -168,7 +206,7 @@ class MediaStore:
                         processed_size=0, cache_state='unknown', error=''))
         return record_id
 
-    def _media_path(self, prefix, record, suffix):
+    def _media_path(self, prefix, record, suffix, *, source=None):
         """Use the original camera name, or the same timestamp format for live fragments."""
         filename = record.get('filename')
         if not filename:
@@ -181,43 +219,118 @@ class MediaStore:
         occupied = {row.get('original_path' if prefix == 'internal' else 'path')
                     for row in self.records() if row['id'] != record['id']}
         number = 2
-        while str(destination) in occupied:
+        while str(destination) in occupied or (source and destination != source and destination.exists()):
             destination = directory / f'{Path(filename).stem}-{number}{suffix}'
             number += 1
         return destination
 
+    @contextmanager
+    def publication_source(self, source):
+        """Prepare a local input outside the locks and remove its original only after consumption."""
+        source = Path(source)
+        public = (self.root / 'public').resolve()
+        device = public.stat().st_dev
+        if source.stat().st_dev == device:
+            yield source
+            return
+        staging = self.root / 'staging'
+        if staging.stat().st_dev != device:
+            staging = public.parent
+        with source.open('rb') as original, tempfile.TemporaryDirectory(dir=staging) as directory:
+            staged = Path(directory) / source.name
+            with staged.open('xb') as output:
+                shutil.copyfileobj(original, output)
+            yield staged
+            # A cancelled delivery returns normally without moving the private copy.
+            if os.path.lexists(staged):
+                return
+            try:
+                if _owns_file(original, source):
+                    source.unlink()
+            except OSError as exc:
+                logging.warning('Media published but unable to remove source %s: %s', source, exc)
+
+    def _restore_recording(self, clip, published, staged, record_id):
+        """Recover the original after a failed commit without moving another owner's file."""
+        if staged == published or os.path.lexists(staged):
+            staged = self.root / 'staging' / f'{record_id}.{uuid.uuid4().hex}{staged.suffix}'
+            logging.warning('Original recording name occupied, recovering to %s', staged)
+        if published is not None and _owns_file(clip, published):
+            _move_exclusive(published, staged)
+        else:
+            # Another file took the public name. Our open descriptor still owns the bytes.
+            with staged.open('xb') as restored:
+                shutil.copyfileobj(clip, restored)
+
     def register_processed(self, path, aircraft_id, session_id, metadata=None, kind='video',
-                           record_id=None):
-        """Move a finalized corrected recording into public storage and publish its record."""
-        with self.lock:
-            if record_id is None:
-                record_id = self.create_record(aircraft_id, session_id, kind, metadata)
-            record = self.get(record_id)
-            if record is None or (record['aircraft_id'], record['session_id']) != (
-                    safe_component(aircraft_id), safe_component(session_id)):
-                raise ValueError('Processed recording ownership does not match its record')
-            source = Path(path).resolve()
-            suffix = source.suffix.lower()
-            if suffix not in {'.mp4', '.mkv', '.avi', '.mov', '.ts', '.jpg', '.jpeg', '.png'}:
-                raise ValueError('Finalized media needs its real media extension')
-            destination = self._media_path('public', record, suffix)
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            if source != destination:
-                staged = self.root / 'staging' / (record_id + suffix)
-                if source != staged:
-                    shutil.move(str(source), str(staged))
-                staged.replace(destination)
-            info = dict(record['metadata'], **(metadata or {}))
-            return self.update(record_id, path=str(destination), processed_size=destination.stat().st_size,
-                               state=info.get('state', 'ready'), variant=info.get('variant', record['variant']),
-                               metadata=info, error=info.get('error', ''))['id']
+                           record_id=None, *, prepared=False):
+        """Retain the source until the completed file and its catalog entry both succeed."""
+        source = Path(path).resolve()
+        suffix = source.suffix.lower()
+        if suffix not in {'.mp4', '.mkv', '.avi', '.mov', '.ts', '.jpg', '.jpeg', '.png'}:
+            raise ValueError('Finalized media needs its real media extension')
+        published = None
+        inputs = nullcontext(source) if prepared else self.publication_source(source)
+        with inputs as staged, staged.open('rb') as clip:
+            try:
+                with self.lock:
+                    with self._recording_transaction():
+                        if record_id is None:
+                            record_id = self.create_record(aircraft_id, session_id, kind, metadata)
+                        record = self.get(record_id)
+                        if record is None or (record['aircraft_id'], record['session_id']) != (
+                                safe_component(aircraft_id), safe_component(session_id)):
+                            raise ValueError('Processed recording ownership does not match its record')
+                        registered = record.get('path') and Path(record['path']).exists()
+                        destination = (Path(record['path']) if registered else
+                                       self._media_path('public', record, suffix, source=source))
+                        # Compare resolved locations but retain the original catalog path.
+                        same_target = source == destination.resolve()
+                        if registered and not same_target:
+                            raise FileExistsError(f'Record already published: {destination}')
+                        destination.parent.mkdir(parents=True, exist_ok=True)
+                        info = dict(record['metadata'], **(metadata or {}))
+                        self.update(record_id, path=str(destination), processed_size=os.fstat(clip.fileno()).st_size,
+                                    state=info.get('state', 'ready'), variant=info.get('variant', record['variant']),
+                                    metadata=info, error=info.get('error', ''))
+                        if not same_target:
+                            if not _owns_file(clip, staged):
+                                raise OSError('Recording changed before publication')
+                            _move_exclusive(staged, destination)
+                            published = destination
+                            if not _owns_file(clip, published):
+                                raise OSError('Recording changed during rename')
+                    # Commit can race a replacement too. Revoke the URL before catalog readers
+                    # or cross-device cleanup can observe a successful publication.
+                    if not _owns_file(clip, destination):
+                        published = destination
+                        reason = '无法确认发布文件仍为已校验的录像，取消下载'
+                        try:
+                            self.update_recording(record_id, path='', processed_size=0, state='error',
+                                                  metadata=record['metadata'], error=reason)
+                        except sqlite3.Error as exc:
+                            logging.error('无法撤销疑似被替换的录像记录 %s，请检查目录：%s', record_id, exc)
+                            raise OSError(f'{reason}；目录撤销失败：{exc}') from exc
+                        raise OSError(reason)
+            except Exception:
+                if published is not None or not _owns_file(clip, staged):
+                    self._restore_recording(clip, published, staged, record_id)
+                raise
+        return record_id
 
     def public_url(self, record):
         """Return a public relative path only for an existing finalized processed file."""
         if not record.get('path') or record['state'] in ACTIVE_STATES:
             return ''
         path = self._inside(record['path'], 'public')
-        return path.relative_to(self.root / 'public').as_posix() if path.is_file() else ''
+        try:
+            info = path.stat()
+        except OSError:
+            return ''
+        expected = record.get('processed_size')
+        if not stat.S_ISREG(info.st_mode) or (expected and info.st_size != expected):
+            return ''
+        return path.relative_to((self.root / 'public').resolve()).as_posix()
 
     def events(self):
         """Return persistent aircraft session events in chronological order."""
