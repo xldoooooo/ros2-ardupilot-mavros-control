@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from ground_station_core.command_transport import CommandEndpoints, ServiceEndpoint
 from ground_station_core.config import INTERFACE_VERSION
 from ground_station_core.event_log import EventLog, LogLevel
 from ground_station_core.models import (
@@ -115,19 +116,13 @@ def test_clear_abnormal_uses_dedicated_flight_command_code() -> None:
     controller.enable_control()
     ticket = controller.request_clear_abnormal()
     client = FakeClient()
-    pending: dict[int, tuple] = {}
-    controller._process_one_command(
-        {
-            "node": SimpleNamespace(
-                get_clock=lambda: SimpleNamespace(now=lambda: FakeNow())
-            ),
-            "clients": {"flight": client},
-            "FlightCommand": SimpleNamespace(Request=FakeRequest),
-        },
-        pending,
-    )
+    transport = controller._command_transport(CommandEndpoints(
+        node=SimpleNamespace(get_clock=lambda: SimpleNamespace(now=lambda: FakeNow())),
+        flight=ServiceEndpoint(client, FakeRequest),
+    ))
+    transport.send_one()
 
-    assert ticket in pending
+    assert ticket in transport.pending_deadlines()
     assert len(client.requests) == 1
     assert client.requests[0].command == FakeRequest.COMMAND_CLEAR_ABNORMAL
 
@@ -412,8 +407,8 @@ def test_previous_interface_version_is_rejected_before_command_transport() -> No
     controller._state._last_status_time = time.monotonic()
     ticket = controller.request_takeoff(0.3)
 
-    # 版本检查发生在读取任何 ROS 实体前，空字典可证明请求没有进入传输层。
-    controller._process_one_command({}, {})
+    # 版本检查发生在读取任何 ROS 实体前，缺失端点可证明请求没有进入传输层。
+    controller._command_transport(CommandEndpoints(node=None)).send_one()
     result = controller.wait_for_result(ticket, timeout=0.1)
 
     assert INTERFACE_VERSION == "3.8"
@@ -476,7 +471,7 @@ def test_compatible_onboard_is_passive_until_control_is_explicitly_enabled() -> 
 
     # 即便构造出兼容状态，默认观察态也会在读取传输实体前拒绝排队命令。
     ticket = controller.request_takeoff(0.3)
-    controller._process_one_command({}, {})
+    controller._command_transport(CommandEndpoints(node=None)).send_one()
     rejected = controller.wait_for_result(ticket, timeout=0.1)
     assert rejected is not None
     assert not rejected.success
@@ -611,7 +606,7 @@ def test_endpoint_conflict_blocks_commands_and_lease_transmission() -> None:
     assert not controller.control_enabled
     ticket = controller.request_takeoff(0.3)
 
-    controller._process_one_command({}, {})
+    controller._command_transport(CommandEndpoints(node=None)).send_one()
     result = controller.wait_for_result(ticket, timeout=0.1)
 
     assert result is not None

@@ -10,7 +10,8 @@ import threading
 import time
 import uuid
 
-from . import command_codec, command_results
+from . import command_results
+from .command_transport import CommandEndpoints, CommandTransport, ServiceEndpoint, check_line_protocol
 from .config import (
     HARDWARE_DISCOVERY_RANGE,
     HARDWARE_DOMAIN_ID,
@@ -36,7 +37,7 @@ from .models import (
     WaypointReferenceGenerator,
     WaypointTrackingController,
 )
-from .route_tag_upload import RouteTagUpload, validate_route_tags
+from .route_tag_upload import route_tag_payload
 from .service_telemetry import BackendTelemetry, VideoTelemetry
 from .vehicle_telemetry import StatusMonitor, VehicleTelemetry as _VehicleStateStore
 from .waypoint_io import RouteTag, WaypointCollection, normalize_waypoint
@@ -79,14 +80,6 @@ def validate_tag_search(snapshot: VehicleSnapshot, points: WaypointCollection, r
     if reason := snapshot.tag_search_error():
         raise ValueError(reason)
     return True
-
-
-def _check_line_protocol(snapshot: VehicleSnapshot, strategy: int) -> None:
-    """提交和实际发送均需确认本次连接的巡线能力。"""
-    if strategy == WaypointFlightStrategy.LINE_FOLLOW:
-        reason = snapshot.strategy_error(WaypointFlightStrategy.LINE_FOLLOW)
-        if reason:
-            raise ValueError(reason)
 
 
 def validate_waypoint_task(
@@ -438,7 +431,7 @@ class GroundStationRosController:
                 command = self._command_queue.get_nowait()
             except queue.Empty:
                 return
-            self._emit_result(
+            self._command_results.record(
                 command.ticket, command.name, False, reason, final=True
             )
 
@@ -487,7 +480,7 @@ class GroundStationRosController:
         controller_value = int(WaypointTrackingController(int(tracking_controller)))
         if generator_value == WaypointReferenceGenerator.PLANNER_TRAJECTORY.value:
             raise ValueError("规划器带时间轨迹仅用于状态回读，不能作为起飞输入")
-        _check_line_protocol(self.snapshot(), strategy_value)
+        check_line_protocol(self.snapshot(), strategy_value)
         return self._enqueue("takeoff", {
             "altitude": float(altitude), "strategy": strategy_value,
             "reference_generator": generator_value,
@@ -546,7 +539,7 @@ class GroundStationRosController:
             records, coordinate_frame=snapshot.navigation_frame,
             strategy=strategy_value, local_coordinates=local_coordinates,
         )
-        _check_line_protocol(snapshot, strategy_value)
+        check_line_protocol(snapshot, strategy_value)
         # 保留旧四项调用的队列载荷形状；传输层仍显式填写普通点默认值。
         waypoint_values = tuple(
             point[:4] if isinstance(record, (tuple, list)) and len(record) == 4 else point
@@ -558,19 +551,9 @@ class GroundStationRosController:
         tag_payload = {}
         search_enabled = validate_tag_search(snapshot, points, tag_search)
         if route_tags:
-            if self._active_domain_id != HARDWARE_DOMAIN_ID:
-                raise ValueError("航线 Tag 只能写入当前实机会话")
-            tags = dict(route_tags)
-            validate_route_tags(points, tags)
-            try:
-                from correction_service.config import TagPose, format_tag_csv
-            except ImportError as exc:
-                raise ValueError(f"无法加载机载标记表格式：{exc}") from exc
-            csv_text = format_tag_csv({
-                key: TagPose(key, tag.x, tag.y, tag.z, math.radians(tag.yaw_deg), tag.size_m)
-                for key, tag in tags.items()
-            })
-            tag_payload = {"route_tags": tags, "tag_csv": csv_text, "tag_snapshot": snapshot}
+            tag_payload = route_tag_payload(
+                points, route_tags, snapshot, hardware=self.domain_id == HARDWARE_DOMAIN_ID,
+            )
         return self._enqueue(
             "waypoints",
             {
@@ -658,31 +641,13 @@ class GroundStationRosController:
         """供初始化流程与 CLI 等待机载命令的终态或进度。"""
         return self._command_results.wait_for_result(ticket, timeout, require_final)
 
-    def _emit_result(
-        self,
-        ticket: int,
-        command: str,
-        success: bool,
-        message: str,
-        final: bool = True,
-        waypoint_index: int = 0,
-        waypoint_count: int = 0,
-    ) -> None:
-        """统一保存本地传输错误与远端可靠命令结果。"""
-        self._command_results.record(
-            ticket, command, success, message, final, waypoint_index, waypoint_count,
-        )
-
-    def _ingest_command_result(self, message: object, successful: bool) -> None:
-        """保留机载可靠结果中用于 GUI 终态投影的航点计数。"""
-        self._emit_result(
-            int(getattr(message, "sequence", 0)),
-            str(getattr(message, "command", "")),
-            successful,
-            str(getattr(message, "message", "")),
-            bool(getattr(message, "final", True)),
-            int(getattr(message, "waypoint_index", 0)),
-            int(getattr(message, "waypoint_count", 0)),
+    def _command_transport(self, endpoints: CommandEndpoints) -> CommandTransport:
+        """新连接只复用客户端的队列、序号和结果，不继承在途请求。"""
+        return CommandTransport(
+            endpoints, source_id=self._source_id, tag_source=self._tag_source,
+            hardware=self.domain_id == HARDWARE_DOMAIN_ID, commands=self._command_queue,
+            results=self._command_results, events=self._events, lease=self._lease,
+            read_snapshot=self._state.snapshot, read_backend=self._backend.snapshot,
         )
 
     def _spin(self, domain_id: int) -> None:
@@ -690,7 +655,7 @@ class GroundStationRosController:
         context = None
         node = None
         executor = None
-        ros_entities = {}
+        transport = None
         try:
             import rclpy
             from guided_interfaces.msg import (
@@ -793,7 +758,7 @@ class GroundStationRosController:
                     RemoteCommandResult.STATUS_RUNNING,
                     RemoteCommandResult.STATUS_SUCCEEDED,
                 )
-                self._ingest_command_result(message, successful)
+                self._command_results.ingest(message, successful)
 
             def rosout_callback(message: RosLog) -> None:
                 self._ingest_remote_rosout(message)
@@ -845,23 +810,23 @@ class GroundStationRosController:
             if self._active_domain_id == HARDWARE_DOMAIN_ID:
                 self._subscribe_calibration_config(node, status_qos)
 
-            ros_entities = {
+            transport = self._command_transport(CommandEndpoints(
+                node=node,
+                flight=ServiceEndpoint(clients["flight"], FlightCommand.Request),
+                waypoints=ServiceEndpoint(clients["waypoints"], ExecuteWaypoints.Request),
+                origin=ServiceEndpoint(clients["origin"], SetGpsOrigin.Request),
+                navigation=ServiceEndpoint(clients["navigation_mode"], SetNavigationMode.Request),
+                backend=(ServiceEndpoint(backend_entities["client"], backend_entities["SetBool"].Request)
+                         if backend_entities else None),
+                motion_publisher=motion_publisher, motion_type=MotionIntent, waypoint_type=Waypoint,
+            ))
+            lease_entities = {
                 "node": node,
-                "clients": clients,
-                "motion_publisher": motion_publisher,
+                "clients": {"lease": clients["lease"]},
                 "heartbeat_publisher": heartbeat_publisher,
                 "AcquireControl": AcquireControl,
                 "ControlHeartbeat": ControlHeartbeat,
-                "MotionIntent": MotionIntent,
-                "Waypoint": Waypoint,
-                "FlightCommand": FlightCommand,
-                "ExecuteWaypoints": ExecuteWaypoints,
-                "SetGpsOrigin": SetGpsOrigin,
-                "SetNavigationMode": SetNavigationMode,
-                "subscriptions": subscriptions,
-                **backend_entities,
             }
-            pending_services: command_results.PendingServices = {}
             lease_state = new_lease_state()
             self._ready = True
             monitor = StatusMonitor(self._state, self._events)
@@ -886,9 +851,9 @@ class GroundStationRosController:
                 backend_client = clients.get("avoidance_backend")
                 self._backend.observe_service(backend_client.service_is_ready if backend_client is not None else None)
                 monitor.observe_publishers(node.count_publishers(status_topic))
-                self._poll_pending_services(pending_services)
-                self._update_lease(ros_entities, lease_state)
-                self._process_one_command(ros_entities, pending_services)
+                transport.poll_services()
+                self._update_lease(lease_entities, lease_state)
+                transport.send_one()
                 self._process_one_waypoint_preview(visualization_entities)
 
             self._lease.notify_context_exit()
@@ -903,8 +868,8 @@ class GroundStationRosController:
             self._running = False
             self._ready = False
             self._lease.notify_context_exit()
-            if upload := ros_entities.pop("tag_upload", None):
-                self._emit_result(upload.command.ticket, "waypoints", False, "连接结束，Tag 未核对，航点未发送")
+            if transport is not None:
+                transport.disconnect()
             if executor is not None:
                 try:
                     executor.shutdown(timeout_sec=1.0)
@@ -1216,178 +1181,3 @@ class GroundStationRosController:
     def _next_lease_sequence(self, context_sequence: int = 0) -> int:
         """分配跨 context 单调租约序号。"""
         return self._lease.next_sequence(context_sequence)
-
-    def _process_one_command(
-        self, ros_entities: dict[str, object], pending_services: command_results.PendingServices
-    ) -> None:
-        """每轮最多发送一个高层请求，保持客户端事件循环可响应。"""
-        upload = ros_entities.get("tag_upload")
-        tags_verified = False
-        try:
-            command = self._command_queue.get_nowait()
-        except queue.Empty:
-            if upload is None:
-                return
-            command = upload.command
-        if upload is not None:
-            # 仅在本线程轮询，不从异步回调续发。新命令（含降落、接管）立即抢占。
-            try:
-                if command is not upload.command:
-                    raise ValueError("已被新命令接管")
-                if not self._lease.enabled or self._active_domain_id != HARDWARE_DOMAIN_ID:
-                    raise ValueError("实机控制会话已结束")
-                if not ros_entities["clients"]["waypoints"].service_is_ready():
-                    raise ValueError("机载航点服务不可用")
-                snapshot = self.snapshot()
-                if command.argument.get("tag_search") and (reason := snapshot.tag_search_error()):
-                    raise ValueError(reason)
-                if not upload.poll(snapshot):
-                    return
-            except Exception as exc:  # noqa: BLE001 - ROS future 与服务发现失败均不得续发航点。
-                hint = "，请核对机载缓存" if upload.future is not None else ""
-                self._emit_result(upload.command.ticket, "waypoints", False, f"Tag 下发中止，航点未发送：{exc}{hint}")
-            else:
-                tags_verified = True
-                self._events.info("waypoints", f"已核对机载缓存的 {len(upload.tags)} 个 Tag，提交航点")
-            ros_entities.pop("tag_upload")
-            try:
-                upload.close()
-            except Exception as exc:  # noqa: BLE001 - 清理异常不得阻止接管命令。
-                self._events.warn("waypoints", f"清理 Tag 客户端失败：{exc}")
-            if command is upload.command and not tags_verified:
-                return
-
-        snapshot = self.snapshot()
-        if not snapshot.onboard_available:
-            self._emit_result(
-                command.ticket, command.name, False, "机载控制服务不可用"
-            )
-            return
-        if snapshot.endpoint_conflict:
-            self._emit_result(
-                command.ticket,
-                command.name,
-                False,
-                "检测到多个机载状态发布者，拒绝发送任何命令",
-            )
-            return
-        if snapshot.interface_version != INTERFACE_VERSION:
-            self._emit_result(
-                command.ticket,
-                command.name,
-                False,
-                f"接口版本不兼容：期望 {INTERFACE_VERSION}，收到 "
-                f"{snapshot.interface_version or '--'}",
-            )
-            return
-        if not self._lease.enabled:
-            self._emit_result(
-                command.ticket,
-                command.name,
-                False,
-                "客户端尚未启用控制会话",
-            )
-            return
-        if not snapshot.control_authority:
-            owner = snapshot.lease_owner or "无"
-            self._emit_result(
-                command.ticket,
-                command.name,
-                False,
-                f"地面站未持有控制权（当前持有者: {owner}）",
-            )
-            return
-
-        node = ros_entities["node"]
-        clients = ros_entities["clients"]
-
-        def send_stamp():
-            """沿用消息装配时的发送戳，排队和等待 Tag 均不提前取戳。"""
-            return node.get_clock().now().to_msg()
-
-        try:
-            if command.name in {"takeoff", "waypoints"} and isinstance(command.argument, dict):
-                strategy = int(command.argument.get("strategy", 0))
-                _check_line_protocol(snapshot, strategy)
-                if strategy == WaypointFlightStrategy.LINE_FOLLOW and not all(
-                    clients[key].service_is_ready() for key in ("flight", "waypoints")
-                ):
-                    raise RuntimeError("巡线需要机载飞行命令和航点服务均已就绪")
-            if command.name == "motion":
-                message = command_codec.motion_intent(
-                    ros_entities["MotionIntent"], command, self._source_id, send_stamp,
-                )
-                ros_entities["motion_publisher"].publish(message)
-                self._emit_result(
-                    command.ticket,
-                    command.name,
-                    True,
-                    "运动意图已发送，等待机载确认",
-                    final=False,
-                )
-                return
-
-            if command.name == "avoidance_backend":
-                if (snapshot.armed or not snapshot.on_ground or snapshot.reboot_in_progress
-                        or snapshot.controller_active or snapshot.active_mode is not FlightMode.IDLE
-                        or snapshot.waypoint_count != 0):
-                    raise RuntimeError("只能在落地、未解锁且无任务时切换避障后端")
-                backend = self.avoidance_backend_snapshot()
-                if not backend.manager_available:
-                    raise RuntimeError(backend.error or "可选后端管理器不可用")
-                if command.argument == "fpga" and not backend.available:
-                    raise RuntimeError(backend.error or "FPGA 模块未安装或配置不可用")
-                client = clients.get("avoidance_backend")
-                if client is None or not client.service_is_ready():
-                    raise RuntimeError("可选后端切换服务不可用")
-                request = command_codec.backend_request(ros_entities["SetBool"].Request, command)
-            elif command.name == "navigation_mode":
-                client = clients["navigation_mode"]
-                if not client.service_is_ready():
-                    raise RuntimeError("机载导航切换服务不可用")
-                request = command_codec.navigation_request(
-                    ros_entities["SetNavigationMode"].Request, command, self._source_id, send_stamp,
-                )
-            elif command.name == "waypoints":
-                client = clients["waypoints"]
-                if not client.service_is_ready():
-                    raise RuntimeError("机载航点服务不可用")
-                payload = command.argument
-                search_enabled = isinstance(payload, dict) and payload.get("tag_search", False)
-                if search_enabled and (reason := snapshot.tag_search_error()):
-                    raise ValueError(reason)
-                if isinstance(payload, dict) and payload.get("route_tags") and not tags_verified:
-                    ros_entities["tag_upload"] = RouteTagUpload(node, command, self._tag_source)
-                    return
-                request = command_codec.waypoint_request(
-                    ros_entities["ExecuteWaypoints"].Request, ros_entities["Waypoint"],
-                    command, self._source_id, send_stamp, search_enabled=search_enabled,
-                )
-                # 组装期间也可能收到 LAND 或断开，必须在实际发送前复查。
-                if tags_verified and (not self._command_queue.empty() or not self._lease.enabled):
-                    raise RuntimeError("Tag 已保存，收到接管或断开请求，航点未发送")
-            elif command.name == "set_gp_origin":
-                client = clients["origin"]
-                if not client.service_is_ready():
-                    raise RuntimeError("机载 GPS 原点服务不可用")
-                request = command_codec.origin_request(
-                    ros_entities["SetGpsOrigin"].Request, command, self._source_id, send_stamp,
-                )
-            else:
-                client = clients["flight"]
-                if not client.service_is_ready():
-                    raise RuntimeError("机载飞行命令服务不可用")
-                request = command_codec.flight_request(
-                    ros_entities["FlightCommand"].Request, command, self._source_id, send_stamp,
-                )
-
-            future = client.call_async(request)
-            command_results.track_service(pending_services, command, future)
-        except Exception as exc:
-            self._emit_result(
-                command.ticket, command.name, False, f"发送 {command.name} 失败: {exc}"
-            )
-
-    def _poll_pending_services(self, pending_services: command_results.PendingServices) -> None:
-        """将本轮服务回执汇入与机载结果共用的事件流。"""
-        command_results.poll_services(pending_services, self._emit_result)

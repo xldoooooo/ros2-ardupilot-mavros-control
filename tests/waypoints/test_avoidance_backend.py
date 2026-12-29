@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from ground_station_core.command_transport import CommandEndpoints, ServiceEndpoint
 from ground_station_core.models import AvoidanceBackendSnapshot, CommandResult, FlightMode
 from ground_station_core.ros_controller import GroundStationRosController
 from tests.support.qt import _close_window, _operational_snapshot, _window
@@ -125,7 +126,7 @@ def test_backend_transport_rechecks_ground_only_gate(changes) -> None:
     controller._state._last_status_time = time.monotonic()
     controller.enable_control()
     controller.request_avoidance_backend("fpga")
-    controller._process_one_command({"node": object(), "clients": {}}, {})
+    controller._command_transport(CommandEndpoints(node=None)).send_one()
     assert not controller.results_after(0)[-1].success
     assert "落地、未解锁且无任务" in controller.results_after(0)[-1].message
 
@@ -148,16 +149,15 @@ def test_backend_setbool_response_is_final_and_does_not_require_flight_result() 
         service_is_ready=lambda: True,
         call_async=lambda request: requests.append(request) or future,
     )
-    pending = {}
+    transport = controller._command_transport(CommandEndpoints(
+        node=None, backend=ServiceEndpoint(client, SimpleNamespace),
+    ))
     for target, expected in (("fpga", True), ("cpu", False)):
         ticket = controller.request_avoidance_backend(target)
-        controller._process_one_command({
-            "node": object(), "clients": {"avoidance_backend": client},
-            "SetBool": SimpleNamespace(Request=SimpleNamespace),
-        }, pending)
+        transport.send_one()
         assert requests[-1].data is expected
-        assert ticket in pending
-        controller._poll_pending_services(pending)
+        assert ticket in transport.pending_deadlines()
+        transport.poll_services()
         result = controller.results_after(0)[-1]
         assert result.command == "avoidance_backend" and result.success and result.final
-        assert not pending
+        assert not transport.pending_deadlines()

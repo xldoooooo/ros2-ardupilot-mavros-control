@@ -1,13 +1,16 @@
 """以真实 ROS 类型和内存端点验证地面命令、服务回执及租约交互。"""
 
+import queue
 import time
 from concurrent.futures import Future
 from functools import partial
 from types import SimpleNamespace
 
+from ground_station_core.command_results import CommandResults, poll_services
+from ground_station_core.command_transport import CommandEndpoints, CommandTransport, ServiceEndpoint
 from ground_station_core.config import INTERFACE_VERSION
-from ground_station_core.event_log import LogLevel
-from ground_station_core.command_results import poll_services
+from ground_station_core.control_lease import ControlLease
+from ground_station_core.event_log import EventLog, LogLevel
 from ground_station_core.models import CommandRequest, CommandResult, VehicleSnapshot
 from ground_station_core.ros_controller import GroundStationRosController
 
@@ -20,17 +23,15 @@ def _clock(stamp):
 def test_command_queue_sends_one_stamped_message_at_a_time(monkeypatch) -> None:
     """运动、两次独立 LAND 与维护命令共用序号，每轮只取一次发送戳。"""
     from builtin_interfaces.msg import Time
-    from guided_interfaces.msg import MotionIntent
+    from guided_interfaces.msg import ControlStatus, MotionIntent
     from guided_interfaces.srv import FlightCommand, SetGpsOrigin, SetNavigationMode
     from rclpy.serialization import deserialize_message, serialize_message
 
     monkeypatch.setattr(time, "monotonic", lambda: 20.)
     client = GroundStationRosController(source_id="local")
-    client.snapshot = lambda: VehicleSnapshot(
-        onboard_available=True, interface_version=INTERFACE_VERSION, control_authority=True,
-    )
+    client._state.update(ControlStatus(interface_version=INTERFACE_VERSION, lease_owner="local", lease_active=True))
     client.enable_control()
-    sent, stamps, pending = [], [], {}
+    sent, stamps = [], []
 
     def stamp():
         stamps.append(Time(sec=100 + len(stamps)))
@@ -40,16 +41,16 @@ def test_command_queue_sends_one_stamped_message_at_a_time(monkeypatch) -> None:
         sent.append((endpoint, deserialize_message(serialize_message(message), type(message))))
         return Future()
 
-    entities = {
-        "node": _clock(stamp),
-        "MotionIntent": MotionIntent, "motion_publisher": SimpleNamespace(publish=partial(record, "motion")),
-        "FlightCommand": FlightCommand, "SetGpsOrigin": SetGpsOrigin,
-        "SetNavigationMode": SetNavigationMode,
-        "clients": {
-            key: SimpleNamespace(service_is_ready=lambda: True, call_async=partial(record, key))
-            for key in ("flight", "origin", "navigation_mode")
-        },
-    }
+    def endpoint(key, service):
+        client_stub = SimpleNamespace(service_is_ready=lambda: True, call_async=partial(record, key))
+        return ServiceEndpoint(client_stub, service.Request)
+
+    transport = client._command_transport(CommandEndpoints(
+        node=_clock(stamp), motion_type=MotionIntent,
+        motion_publisher=SimpleNamespace(publish=partial(record, "motion")),
+        flight=endpoint("flight", FlightCommand), origin=endpoint("origin", SetGpsOrigin),
+        navigation=endpoint("navigation_mode", SetNavigationMode),
+    ))
     client.adjust_velocity(.25, -.5, .125, -.25)
     client.request_land()
     client.request_land()
@@ -63,7 +64,7 @@ def test_command_queue_sends_one_stamped_message_at_a_time(monkeypatch) -> None:
     client.request_navigation_mode("map")
     assert not stamps
     for ticket in range(1, 12):
-        client._process_one_command(entities, pending)
+        transport.send_one()
         assert len(sent) == len(stamps) == ticket
         _, message = sent[-1]
         assert (message.source_id, message.sequence, message.ttl_ms) == ("local", ticket, 1500)
@@ -78,10 +79,44 @@ def test_command_queue_sends_one_stamped_message_at_a_time(monkeypatch) -> None:
     assert flight[2].value == 1.25
     assert (origin.origin.latitude, origin.origin.longitude, origin.origin.altitude) == (31., 119., 17.)
     assert navigation.mode == "map"
-    assert list(pending) == list(range(2, 12))
-    assert all(deadline == 26. for _, _, deadline in pending.values())
+    assert list(transport.pending_deadlines()) == list(range(2, 12))
+    assert all(deadline == 26. for deadline in transport.pending_deadlines().values())
     progress, = client.results_after(0)
     assert progress.ticket == 1 and progress.success and not progress.final
+
+
+def test_in_flight_service_cannot_complete_in_next_connection():
+    """迟到回执和本机断开都不产生机载结论，新连接只处理自己的 future。"""
+    events = EventLog()
+    results = CommandResults(events)
+    lease = ControlLease("local", events)
+    lease.enable()
+    commands = queue.Queue()
+    snapshot = VehicleSnapshot(onboard_available=True, interface_version=INTERFACE_VERSION, control_authority=True)
+
+    def connect(future):
+        service = SimpleNamespace(service_is_ready=lambda: True, call_async=lambda request: future)
+        return CommandTransport(
+            CommandEndpoints(node=_clock(lambda: 10), navigation=ServiceEndpoint(service, SimpleNamespace)),
+            source_id="local", tag_source="tag", hardware=False, commands=commands, results=results,
+            events=events, lease=lease, read_snapshot=lambda: snapshot, read_backend=lambda: None,
+        )
+
+    first, second = Future(), Future()
+    old = connect(first)
+    commands.put(CommandRequest(1, "navigation_mode", "map"))
+    old.send_one()
+    assert 1 in old.pending_deadlines()
+    old.disconnect()
+    first.set_result(SimpleNamespace(accepted=False, message="旧域拒绝"))
+    assert not old.pending_deadlines() and not results.results_after(0)
+
+    active = connect(second)
+    commands.put(CommandRequest(2, "navigation_mode", "odom"))
+    active.send_one()
+    second.set_result(SimpleNamespace(accepted=True, message="新域接受"))
+    active.poll_services()
+    assert results.results_after(0) == [CommandResult(1, 2, "navigation_mode", True, "新域接受")]
 
 
 def test_service_acknowledgement_precedes_timeout_at_deadline(monkeypatch) -> None:
