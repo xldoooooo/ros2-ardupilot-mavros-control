@@ -165,3 +165,61 @@ def test_unlabelled_legacy_transfer_resumes_only_in_an_unambiguous_cache(tmp_pat
         foreign._rsync.assert_not_called()
         assert stored(foreign) == baseline
         assert any('归属' in message for message in caplog.messages)
+
+
+def test_same_queue_path_and_session_never_reuse_a_different_aircrafts_id(tmp_path):
+    """Deduplicate a profile's own repeated enqueue, never the other aircraft's original."""
+    path = source(tmp_path, 'shared/original.mp4')
+    with closing(queue(tmp_path, 'simulation')) as old:
+        foreign = old.enqueue(path, 'video', 'same', held=True)
+        baseline = stored(old)
+    with closing(queue(tmp_path, 'uav001')) as current:
+        local = current.enqueue(path, 'video', 'same', held=True)
+        assert local != foreign
+        assert current.enqueue(path, 'video', 'same', held=True) == local
+        current.set_delivery('same', 'fallback')
+        assert [r['state'] for r in current.records()] == ['held', 'held']
+        assert stored(current)[foreign] == baseline[foreign]
+
+
+def test_shared_file_is_not_sent_or_removed_from_either_profile(tmp_path):
+    """Two active references to the same path are unsafe, equal basenames elsewhere are fine."""
+    path = source(tmp_path, 'shared/original.mp4')
+    with closing(queue(tmp_path, 'simulation')) as old:
+        old.enqueue(path, 'video', 'previous', held=True)
+        old.set_delivery('previous', 'ready')
+        baseline = stored(old)
+    path.write_bytes(b'new recording')
+    with closing(queue(tmp_path, 'uav001', retain=0)) as current:
+        shared = current.enqueue(path, 'video', 'local-conflict')
+        local = current.enqueue(source(tmp_path, 'local/original.mp4'), 'video', 'independent')
+        current._upload = Mock()
+        current.tick()
+        assert current._upload.call_args.args[0]['id'] == local
+        assert current.delivery_sessions() == ['independent']
+        current.set_delivery('local-conflict', 'ready')
+        current._cleanup()
+        assert path.read_bytes() == b'new recording'
+        assert next(r for r in current.records() if r['id'] == shared)['state'] == 'queued'
+        assert {key: stored(current)[key] for key in baseline} == baseline
+        all_rows = stored(current)
+    with closing(queue(tmp_path, 'simulation', retain=0)) as restored:
+        restored._cleanup()
+        assert stored(restored) == all_rows
+        assert path.read_bytes() == b'new recording'
+
+
+def test_completed_deletion_does_not_reserve_a_path_forever(tmp_path):
+    """A different profile can use a filename once the old queue no longer owns it."""
+    path = source(tmp_path, 'shared/original.mp4')
+    with closing(queue(tmp_path, 'simulation', retain=0)) as old:
+        old.enqueue(path, 'video', 'previous', held=True)
+        old.set_delivery('previous', 'ready')
+        old._cleanup()
+        assert not path.exists()
+    path.write_bytes(b'new recording')
+    with closing(queue(tmp_path, 'uav001')) as current:
+        key = current.enqueue(path, 'video', 'local')
+        current._upload = Mock()
+        current.tick()
+        assert current._upload.call_args.args[0]['id'] == key
