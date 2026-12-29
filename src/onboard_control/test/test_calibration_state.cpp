@@ -69,7 +69,7 @@ TEST(CalibrationRun, FusedWindowIsTaskScopedAndStopRetainsRequestIdentity)
   EXPECT_TRUE(state.follow_fusion);
   run.applied(t0, 40, 9, 6);
   EXPECT_FALSE(run.continues(true));
-  EXPECT_EQ(run.settle(t0 + 1s, true, {0., 0.}, 0., false, 0.), Settlement::Complete);
+  EXPECT_EQ(run.settle(t0 + 1s, t0 + 1ns, {0., 0.}, 0., false, 0.), Settlement::Complete);
   run.stop();
   EXPECT_FALSE(run.active());
   EXPECT_FALSE(run.tracks("job-1"));
@@ -106,7 +106,7 @@ TEST(CalibrationRun, FusionDwellRestartsOnLossOrExcessReferenceMotion)
   EXPECT_TRUE(run.state().follow_fusion);
   run.applied(t0, 20, 9, 6);
   const auto settle = [&](auto dt, bool fused, double x) {
-      return run.settle(t0 + dt, fused, {x, 0.}, 1., true, .125);
+      return run.settle(t0 + dt, fused ? std::optional{t0 + dt} : std::nullopt, {x, 0.}, 1., true, .125);
     };
   EXPECT_EQ(settle(1s, true, 1.), Settlement::Waiting);
   EXPECT_EQ(settle(2s, false, 1.), Settlement::Waiting);
@@ -229,7 +229,7 @@ TEST(CalibrationEvidence, OneInterruptedApplicationRequiresANewDwell)
   run.started("job");
   run.applied(t0 + 1s, 100, 9, 5);
   const auto settle = [&run](auto dt) {
-      return run.settle(t0 + dt, true, {0., 0.}, 1., false, 0.);
+      return run.settle(t0 + dt, t0 + dt, {0., 0.}, 1., false, 0.);
     };
   EXPECT_EQ(settle(2s), Settlement::Waiting);
   run.interrupt_fusion();
@@ -240,6 +240,7 @@ TEST(CalibrationEvidence, OneInterruptedApplicationRequiresANewDwell)
   run.applied(t0 + 4s, 200, 9, 5);
   EXPECT_EQ(settle(5s), Settlement::Waiting);
   EXPECT_EQ(settle(6s - 1ns), Settlement::Waiting);
+  EXPECT_EQ(run.settle(t0 + 6s, t0 + 6s - 1ns, {0., 0.}, 1., false, 0.), Settlement::Waiting);
   EXPECT_EQ(settle(6s), Settlement::Complete);
 }
 
@@ -266,7 +267,7 @@ TEST(CalibrationEvidence, FusionKeepsDistinctAcquisitionAndReceiptBoundaries)
   const LocalMeasurements<>::Evidence fresh{true, application + 1ns, application + 1ns, 101};
   CalibrationEvidence::Fcu fcu{vehicle, 0., fresh, fresh};
   const auto fused = [&](auto age, std::int64_t ros_now = 101) {
-      return evidence.fused(samples.pose_time + age, ros_now, run.state(), fcu, 1., .25, .125);
+      return evidence.fusion_through(samples.pose_time + age, ros_now, run.state(), fcu, 1., .25, .125);
     };
   EXPECT_FALSE(fused(1ns));
   pose.header.stamp.nanosec = 101;
@@ -280,6 +281,16 @@ TEST(CalibrationEvidence, FusionKeepsDistinctAcquisitionAndReceiptBoundaries)
   EXPECT_FALSE(fused(1s));
   EXPECT_TRUE(fused(1ns, 1'000'000'101));
   EXPECT_FALSE(fused(1ns, 1'000'000'102));
+  // The bridge callback might have entered before the controller acquired its application lock.
+  evidence.observe(pose, application);
+  EXPECT_FALSE(fused(1ns));
+  evidence.observe(pose, application + 5ns);
+  evidence.observe(velocity, application - 1ns);
+  EXPECT_FALSE(fused(1ns));
+  evidence.observe(velocity, application + 5ns);
+  fcu.pose.entered = fcu.velocity.entered = application + 5ns;
+  EXPECT_EQ(fused(1ns), application + 1ns);  // Source time lags the callbacks.
+  fcu.pose = fcu.velocity = fresh;
   for (auto * sample : {&fcu.pose, &fcu.velocity}) {
     // A callback may wait for the control lock until after application.
     sample->entered = t0;

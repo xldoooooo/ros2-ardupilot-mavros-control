@@ -67,8 +67,8 @@ public:
   void observe_application(bool applying, std::uint64_t revision);
   void applied(Time observed, std::int64_t stamp, std::uint64_t revision, std::uint64_t window);
   void interrupt_fusion();
-  Settlement settle(Time now, bool fused, const Eigen::Vector2d & reference, double hold_seconds,
-    bool check_motion, double join_speed);
+  Settlement settle(Time now, std::optional<Time> through, const Eigen::Vector2d & reference,
+    double hold_seconds, bool check_motion, double join_speed);
   void failed(const std::string & reason);
   void taken_over();
   void stop();
