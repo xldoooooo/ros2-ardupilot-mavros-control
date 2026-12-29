@@ -276,6 +276,31 @@ def test_shortcut_conflict_preserves_existing_files(tmp_path, monkeypatch, actio
     )
 
 
+@pytest.mark.parametrize("case", ["managed", "hidden", "other_checkout"])
+def test_login_checkbox_reflects_the_current_checkout_only(tmp_path, monkeypatch, case):
+    """手改或异地登录项不代表本树自启，勾选失败也不能覆盖原项。"""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    startup.set_login_autostart(True)
+    login = startup.autostart_path()
+    if case == "hidden":
+        login.write_text(login.read_text() + "Hidden=true\n")
+    elif case == "other_checkout":
+        login.write_text(login.read_text().replace(str(startup.PROJECT_ROOT), "/other/checkout"))
+    before = login.read_bytes()
+    window, ros = _startup_window(tmp_path / "prefs.json", _FakeEnvironment())
+    try:
+        box = window.login_autostart_checkbox
+        assert box.isChecked() == (case == "managed")
+        box.click()
+        assert not box.isChecked() and not ros.calls
+        if case == "managed":
+            assert not login.exists()
+        else:
+            assert login.read_bytes() == before
+    finally:
+        _close_window(window)
+
+
 @pytest.mark.parametrize("launcher", [None, "start_ground_v5.sh"])
 def test_ui_entry_selects_matching_window_and_theme(tmp_path, launcher) -> None:
     """用替身截取公共脚本参数，独立进程核对主窗和主题，不启动 ROS 或触发退出清理。"""
