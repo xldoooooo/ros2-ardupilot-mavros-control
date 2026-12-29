@@ -363,7 +363,10 @@ def check_onboard_start(root, *, standalone_mavros=False, **extra):
     executable(binary / "ros2")
     (binary / "pgrep").symlink_to("/bin/false")
     packages = [package(root, name) for name in ("guided_interfaces", "onboard_control")]
-    packages += [package(root, name, install="old/install") for name in ("extnav_bridge", "mavros")]
+    packages.append(package(root, "extnav_bridge", install="old/install"))
+    original = package(root, "mavros", install="old/install")
+    if not extra.get("MAVROS_OVERLAY_SETUP"):
+        packages.append(original)
     driver = package(root, "odin_ros_driver", install="drivers/odin/install")
     entry = [ROOT / "scripts/onboard/start_onboard_control.sh", "--check"]
     underlay = "export ROS_DISTRO=jazzy\n"
@@ -385,6 +388,7 @@ runtime_ensure_mavros_timesync() { :; }
         cwd=root, capture_output=True, text=True,
         env={"HOME": str(root), "PATH": f"{binary}:/usr/bin:/bin", "ONBOARD_WORKSPACE": str(root),
              "MAVROS_FCU_DEVICE": str(root / "serial"), "ROS_INSTALL_ROOT": str(root / "ros"),
+             "RUNTIME_OVERLAY_SEARCH_ROOTS": str(root / "empty"),
              "PACKAGES": ":".join(map(str, packages)), "DRIVER": str(driver), **extra},
     )
     assert not (root / "launched").exists()
@@ -392,7 +396,7 @@ runtime_ensure_mavros_timesync() { :; }
 
 
 @pytest.mark.parametrize("standalone", [False, True])
-@pytest.mark.parametrize("scenario", ["default", "listed", "no-op"])
+@pytest.mark.parametrize("scenario", ["default", "listed", "explicit-only", "no-op"])
 def test_mavros_selected_by_both_launchers(checkout, standalone, scenario):
     """A configured fix must win even if its colcon hook skips an already listed prefix."""
     original = checkout / "old/install/mavros"
@@ -405,7 +409,8 @@ case ":${AMENT_PREFIX_PATH}:" in
 esac
 ''')
     result = check_onboard_start(
-        checkout, standalone_mavros=standalone, AMENT_PREFIX_PATH=f"{original}:{selected}",
+        checkout, standalone_mavros=standalone,
+        AMENT_PREFIX_PATH="" if scenario == "explicit-only" else f"{original}:{selected}",
         SELECTED=str(selected), MAVROS_OVERLAY_SETUP="" if scenario == "default" else str(setup),
     )
     observed = checkout / "actual-mavros"
@@ -414,7 +419,10 @@ esac
         assert not observed.exists()
     else:
         assert result.returncode == 0, result.stderr
-        assert observed.read_text().strip() == str(original if scenario == "default" else selected)
+        expected = original if scenario == "default" else selected
+        assert observed.read_text().strip() == str(expected)
+        if not standalone:
+            assert f"[startup] mavros={expected}\n" in result.stdout
 
 
 def test_start_checks_explicit_mavros_after_odin(checkout):
