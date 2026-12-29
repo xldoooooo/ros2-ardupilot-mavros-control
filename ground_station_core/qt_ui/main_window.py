@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 import threading
 import time
 from collections.abc import Iterator
@@ -77,6 +76,7 @@ from ..upstream import (
     UpstreamCommand,
     UpstreamCommunicationService,
 )
+from ..upstream import admission
 from ..upstream.inspection import Failure
 from ..upstream.route_adapter import AdaptedRoute, adapt_route
 from ..upstream.sequence import (
@@ -1390,27 +1390,18 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
         if not isinstance(command, UpstreamCommand):
             self._events.warn("upstream", "拒绝无法识别的上位机命令对象")
             return
-        # 网络线程初筛后，Qt 再核对当前会话，避免切换模式时执行旧命令。
-        if (not self._environment_active
-                or self._connection_mode not in {"simulation", "hardware"}
-                or command.flight_type != int(self._connection_mode == "simulation")):
-            self._apply_task_notices(self._task.reject(command, "命令投递期间飞行会话已变化"))
-            return
-        safety_land = command.action in {
-            UpstreamAction.LAND,
-            UpstreamAction.EMERGENCY_LAND,
-        }
-        if self._waypoint_confirmation is not None and command.action in {
-            UpstreamAction.STAGE_WAYPOINTS, UpstreamAction.EXECUTE_WAYPOINTS,
-        }:
-            self._reject_upstream_command(
-                command, "正在人工确认航点，已保留本轮航线，请在任务结束或取消后重发"
-            )
+        refusal = admission.before_refresh(
+            command, mode=self._connection_mode, active=self._environment_active,
+            manual_confirmation=self._waypoint_confirmation is not None,
+            countdown=self._upstream_countdown is not None,
+        )
+        if refusal is not None:
+            if refusal.feedback_only:
+                self._apply_task_notices(self._task.reject(command, refusal.reason))
+            else:
+                self._reject_upstream_command(command, refusal.reason)
             return
         if self._upstream_countdown is not None:
-            if not safety_land:
-                self._reject_upstream_command(command, "上位机操作正在倒计时")
-                return
             # 降落可抢占尚未发送的操作，旧模态调用返回后不得再继续提交。
             dialog = self._upstream_countdown
             self._upstream_countdown = None
@@ -1424,25 +1415,15 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
         # 使用与按钮相同的最新门控；不活动时绝不猜测仿真或实机目标。
         self._refresh()
         snapshot = self._ros.snapshot()
-        if (
-            not self._environment_active
-            or self._connection_mode not in {"simulation", "hardware"}
-        ):
-            self._reject_upstream_command(command, "尚未启动仿真或连接实机")
-            return
-        if self._shutting_down or (self._workflow_busy and not safety_land):
-            self._reject_upstream_command(command, "地面站工作流正忙或正在退出")
+        reason = admission.after_refresh(
+            command.action, self._availability, active=self._environment_active, mode=self._connection_mode,
+            shutting_down=self._shutting_down, busy=self._workflow_busy, inspecting=self._task.inspecting,
+        )
+        if reason is not None:
+            self._reject_upstream_command(command, reason)
             return
 
         if command.action is UpstreamAction.STAGE_WAYPOINTS:
-            if self._task.inspecting:
-                self._reject_upstream_command(command, "03 巡检未结束，已保留本轮航线及照片映射，请结束后重发 02")
-                return
-            if not self._availability.waypoint_edit:
-                self._reject_upstream_command(
-                    command, "当前任务状态不允许替换航点列表"
-                )
-                return
             self._apply_task_notices(self._task.replace_route())
             try:
                 route = adapt_route(
@@ -1483,17 +1464,11 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
             return
 
         if command.action is UpstreamAction.TAKEOFF:
-            if not self._availability.takeoff:
-                self._reject_upstream_command(command, self._availability.flight_reason)
-                return
             if self._takeoff(upstream=True) is None:
                 self._reject_upstream_command(command, "起飞操作已取消或未进入发送队列")
             return
 
-        if command.action in {UpstreamAction.LAND, UpstreamAction.EMERGENCY_LAND}:
-            if not self._availability.land:
-                self._reject_upstream_command(command, self._availability.flight_reason)
-                return
+        if admission.is_landing(command.action):
             ticket = self._land(refresh_after_queue=False, upstream=True)
             if ticket is None:
                 self._reject_upstream_command(command, "降落操作已取消或未进入发送队列")
@@ -1535,24 +1510,11 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
             return
         route = self._upstream_route
         values = route.waypoints if route is not None else self.waypoints.waypoints
-        if not values:
-            self._reject_upstream_command(command, "GUI 航点列表为空，请先下发命令 02")
-            return
-        if self._upstream_sequence is not None:
-            self._reject_upstream_command(command, "已有上位机组合动作正在执行")
-            return
-        if snapshot.vehicle_abnormal:
-            self._reject_upstream_command(
-                command,
-                snapshot.vehicle_abnormal_reason or "无人机状态异常",
-            )
-            return
-        # 03 的协议语义是完整组合，已在飞行时不能跳过起飞阶段。
-        if snapshot.armed:
-            self._reject_upstream_command(command, "飞行器已在飞行，命令 03 必须从起飞开始")
-            return
-        if not self._availability.takeoff:
-            self._reject_upstream_command(command, self._availability.flight_reason)
+        reason = admission.inspection_gate_error(
+            snapshot, self._availability, has_points=bool(values), sequence_active=self._upstream_sequence is not None,
+        )
+        if reason is not None:
+            self._reject_upstream_command(command, reason)
             return
 
         staged = self._task.inspection.state.command
@@ -1623,18 +1585,9 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
         if self._upstream_countdown is not None:
             return False
         active = self._upstream_sequence
-        if active is not None and active.kind in {
-            "return",
-            "low_power",
-            "abnormal",
-            "emergency",
-        }:
+        if conflict := admission.return_conflict(snapshot, active.kind if active else None):
             if command is not None:
-                self._reject_upstream_command(command, "返航或降落组合已在执行")
-            return False
-        if not snapshot.armed:
-            if command is not None:
-                self._reject_upstream_command(command, "飞行器尚未起飞")
+                self._reject_upstream_command(command, conflict)
             return False
         if not self._availability.hover:
             if command is not None:
@@ -3213,18 +3166,18 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
         deadline = time.monotonic() + self._UPSTREAM_COUNTDOWN_SECONDS
         timer = QTimer(dialog)
         timer.setInterval(self._REFRESH_INTERVAL_MS)
-        mode = self._connection_mode
+        countdown = admission.Countdown(self._connection_mode, deadline)
 
         def update_countdown() -> None:
             """显示剩余整秒；会话退出或切换时取消尚未发送的操作。"""
             snapshot = self._ros.snapshot()
-            if (self._shutting_down or not self._environment_active
-                    or self._connection_mode != mode
-                    or not snapshot.onboard_available or not snapshot.connected
-                    or not snapshot.control_authority):
+            if not countdown.active(
+                snapshot, mode=self._connection_mode, shutting_down=self._shutting_down,
+                environment_active=self._environment_active,
+            ):
                 dialog.reject()
                 return
-            remaining = max(0, math.ceil(deadline - time.monotonic()))
+            remaining = countdown.remaining(time.monotonic())
             # 直接更新 QLabel，避免 QMessageBox 重建网格覆盖自绘标题栏。
             countdown_label.setText(f"上位机命令将在 {remaining} 秒后自动执行。人工接管请先取消倒计时。")
             if remaining == 0:

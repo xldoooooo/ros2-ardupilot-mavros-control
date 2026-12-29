@@ -5,7 +5,6 @@ from __future__ import annotations
 from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from enum import Enum, auto
-from typing import Protocol
 
 from ..models import (
     CommandResult,
@@ -15,6 +14,7 @@ from ..models import (
     WaypointTrackingController,
 )
 from ..waypoint_io import RouteTag, Waypoint
+from .admission import FlightGates
 from .inspection import Failure, Inspection, failure_summary, interruption_reason
 from .models import UpstreamAction, UpstreamCommand
 
@@ -82,14 +82,6 @@ class Action(Enum):
     LANDED = auto()
     CHECK_HANGAR = auto()
     CLEAR_ABNORMAL = auto()
-
-
-class FlightGates(Protocol):
-    """仅读取本轮刷新已算出的许可。"""
-
-    waypoint_send: bool
-    hover: bool
-    land: bool
 
 
 class FlightSequence:

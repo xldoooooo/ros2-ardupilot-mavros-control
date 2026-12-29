@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from ground_station_core.models import CommandResult, FlightMode, VehicleSnapshot
+from ground_station_core.upstream import admission
 from ground_station_core.upstream.inspection import Failure, interruption_reason
 from ground_station_core.upstream.models import UpstreamAction, UpstreamCommand
 from ground_station_core.upstream.route_adapter import AdaptedRoute
@@ -228,3 +229,62 @@ def test_interruption_priority_for_staged_and_airborne_tasks():
     assert interruption_reason(idle, "land_pending") == ("控制权丢失", "租约持有者=other")
     restored = replace(idle, control_authority=True)
     assert interruption_reason(restored, "land_pending") == ("飞行意外结束", "未收到巡检降落终态，飞机已解除武装")
+
+
+def test_command_admission_preserves_confirmation_and_session_priority(staged_task):
+    _, stage, run, _ = staged_task
+    before = dict(active=True, mode="hardware", manual_confirmation=True, countdown=True)
+    assert admission.before_refresh(replace(stage, flight_type=1), **before) == admission.Rejection(
+        "命令投递期间飞行会话已变化", feedback_only=True,
+    )
+    for command in (stage, run):
+        assert admission.before_refresh(command, **before) == admission.Rejection(
+            "正在人工确认航点，已保留本轮航线，请在任务结束或取消后重发",
+        )
+    before["manual_confirmation"] = False
+    assert admission.before_refresh(run, **before) == admission.Rejection("上位机操作正在倒计时")
+    assert {action for action in UpstreamAction
+            if admission.before_refresh(replace(run, action=action), **before) is None} == {
+        UpstreamAction.LAND, UpstreamAction.EMERGENCY_LAND,
+    }
+    gates = SimpleNamespace(takeoff=False, land=True, waypoint_edit=False, flight_reason="等待")
+    after = dict(active=True, mode="hardware", shutting_down=False, busy=True, inspecting=True)
+    assert admission.after_refresh(run.action, gates, **after) == "地面站工作流正忙或正在退出"
+    assert admission.after_refresh(UpstreamAction.LAND, gates, **after) is None
+    after["busy"] = False
+    assert admission.after_refresh(stage.action, gates, **after) == "03 巡检未结束，已保留本轮航线及照片映射，请结束后重发 02"
+    after["inspecting"] = False
+    assert admission.after_refresh(stage.action, gates, **after) == "当前任务状态不允许替换航点列表"
+    assert admission.after_refresh(UpstreamAction.TAKEOFF, gates, **after) == "等待"
+    after["shutting_down"] = True
+    assert admission.after_refresh(UpstreamAction.EMERGENCY_LAND, gates, **after) == "地面站工作流正忙或正在退出"
+
+
+def test_inspection_and_return_gates_keep_first_blocking_reason():
+    snapshot = VehicleSnapshot(vehicle_abnormal=True, vehicle_abnormal_reason="保护", armed=True)
+    gates = SimpleNamespace(takeoff=False, flight_reason="等待")
+    check = admission.inspection_gate_error
+    assert check(snapshot, gates, has_points=False, sequence_active=True) == "GUI 航点列表为空，请先下发命令 02"
+    assert check(snapshot, gates, has_points=True, sequence_active=True) == "已有上位机组合动作正在执行"
+    assert check(snapshot, gates, has_points=True, sequence_active=False) == "保护"
+    normal = replace(snapshot, vehicle_abnormal=False)
+    assert check(normal, gates, has_points=True, sequence_active=False) == "飞行器已在飞行，命令 03 必须从起飞开始"
+    grounded = replace(normal, armed=False)
+    assert check(grounded, gates, has_points=True, sequence_active=False) == "等待"
+    gates.takeoff = True
+    assert check(grounded, gates, has_points=True, sequence_active=False) is None
+    assert admission.return_conflict(grounded, "emergency") == "返航或降落组合已在执行"
+    assert admission.return_conflict(grounded, "inspection") == "飞行器尚未起飞"
+    assert admission.return_conflict(normal, "inspection") is None
+
+
+def test_countdown_stops_on_connection_authority_or_session_change():
+    countdown = admission.Countdown("hardware", deadline=13.0)
+    session = dict(mode="hardware", shutting_down=False, environment_active=True)
+    snapshot = VehicleSnapshot(onboard_available=True, connected=True, control_authority=True)
+    assert countdown.active(snapshot, **session)
+    for field in ("onboard_available", "connected", "control_authority"):
+        assert not countdown.active(replace(snapshot, **{field: False}), **session)
+    for change in (dict(mode="simulation"), dict(shutting_down=True), dict(environment_active=False)):
+        assert not countdown.active(snapshot, **(session | change))
+    assert [countdown.remaining(t) for t in (10, 11, 12.99, 13, 14)] == [3, 2, 1, 0, 0]
