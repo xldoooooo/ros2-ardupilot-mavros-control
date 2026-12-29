@@ -339,6 +339,30 @@ def test_ack_commits_only_the_adopted_proposal_and_epoch_fences_queued_pixels():
     assert estimator.predict(t + 2 * DT, SHAPE)["prediction"] is None
 
 
+def test_delayed_ack_on_duplicate_raw_and_recovery_from_evicted_seed():
+    """ACKs apply before pose deduplication. An unknown seed can restore only raw geometry."""
+    estimator = Estimator(K, np.zeros(5), MOUNT, require_ack=True)
+    proposals = []
+    for i in range(20):
+        stamp = T0 + i * DT
+        _, geometry, _ = observe(estimator, stamp)
+        if geometry:
+            proposals.append(geometry)
+    assert estimator._history is None and len(proposals) == 10
+    assert list(estimator._pending) == [g["stamp_ns"] for g in proposals[-8:]]
+    adopted = proposals[4]
+    estimator.push(state(stamp, seed=adopted))
+    assert estimator._history == adopted and estimator._track.stamp_ns == adopted["stamp_ns"]
+    assert list(estimator._pending) == [g["stamp_ns"] for g in proposals[5:]]
+    estimator.push(state(stamp, seed=adopted))
+    assert len(estimator._pending) == 5
+    estimator.push(state(stamp, seed=proposals[0]))
+    assert estimator._history == proposals[0] and len(estimator._bins) == 1
+    assert not estimator._pending and not estimator._track.strength and not estimator._votes
+    estimator.push(state(stamp))
+    assert estimator._history is None and not estimator._bins
+
+
 def test_association_moves_with_camera_and_expires_separately_from_geometry():
     """After a lateral displacement the previous pixel column is a distractor."""
     estimator = Estimator(K, np.zeros(5), MOUNT, require_ack=True)

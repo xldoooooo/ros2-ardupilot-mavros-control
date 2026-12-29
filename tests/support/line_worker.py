@@ -1,11 +1,40 @@
 #!/usr/bin/env python3
-"""Protocol double. No camera, ROS, estimator, network or simulation dependencies."""
+"""Private protocol peer with synthetic JPEGs or controlled faults. No camera or ROS."""
 import json
 import os
 import signal
 import socket
 import time
 from pathlib import Path
+
+
+def synthetic_vision(sock, directory, event):
+    """Record the first proposal adopted and echoed by the actual C++ controller."""
+    from line_follow.config import LineSettings
+    from line_follow.worker import Vision, drain, send
+    from tests.support.line_geometry import PROFILE, packet
+
+    vision = Vision(PROFILE, settings=LineSettings(tape_width_mm=25))
+    jpeg = packet(width=25)
+    initial = sock.recv(4096, socket.MSG_PEEK).decode()
+    sent = {}
+    last = 0
+    while sock.recv(1, socket.MSG_PEEK):
+        data = drain(sock, vision.estimator, None)
+        seed = data.get("seed")
+        if seed and seed["stamp_ns"] in sent:
+            record = initial, sent[seed["stamp_ns"]], seed, vision.estimator._history
+            (directory / "echo").write_text(json.dumps(record))
+            event("echo")
+            while sock.recv(4096):
+                pass
+            return
+        if data["raw_ns"] <= last:
+            continue
+        last = data["raw_ns"]
+        reply = vision.process(jpeg, last, data)
+        if send(sock, reply) and "geometry" in reply:
+            sent[last] = reply["geometry"]
 
 
 def main():
@@ -23,9 +52,19 @@ def main():
         event("open")
         old = None
         try:
+            if mode.read_text().strip() == "vision":
+                synthetic_vision(sock, directory, event)
+                return
             while packet := sock.recv(4096):
                 data = json.loads(packet)
                 action = mode.read_text().strip()
+                if action == "bad_json":
+                    sock.send(b"{")
+                    continue
+                if action in ("boundary", "oversize"):
+                    size = 4096 if action == "boundary" else 4097
+                    sock.send(b'{"status":"boundary","geometry":null}'.ljust(size))
+                    continue
                 if action == "crash":
                     os._exit(1)
                 if action == "stall":
@@ -50,10 +89,12 @@ def main():
                     if action == "confirmed":
                         g = obs["geometry"]
                         g["anchor"] = {"point": g["point"], "direction": g["direction"]}
+                    if action == "bad_shape":
+                        obs["geometry"]["point"] = [0.]
                 if old is None:
                     old = obs
                 sock.send(json.dumps(old if action == "repeat" else obs).encode())
-        except ConnectionError:
+        except (ConnectionError, EOFError):
             pass
         finally:
             event("close")

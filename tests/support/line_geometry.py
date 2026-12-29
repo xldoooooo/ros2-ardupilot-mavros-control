@@ -1,5 +1,7 @@
 """Shared synthetic camera geometry and on-wire state for line vision tests."""
 
+from types import SimpleNamespace
+
 import cv2
 import numpy as np
 
@@ -8,6 +10,8 @@ K = np.array(((1000., 0., 500.), (0., 1000., 500.), (0., 0., 1.)))
 MOUNT = np.array(((0., -1., 0., .10), (-1., 0., 0., 0.),
                   (0., 0., -1., -.015), (0., 0., 0., 1.)))
 SHAPE = (1000, 1000)
+PROFILE = SimpleNamespace(intrinsics=SimpleNamespace(
+    width=SHAPE[1], height=SHAPE[0], camera_matrix=K, distortion=np.zeros(5)), t_fcu_camera=MOUNT)
 
 
 def packet(line=True, width=15):
