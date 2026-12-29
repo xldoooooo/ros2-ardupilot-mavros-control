@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import pytest
 from ground_station_core.command_transport import CommandEndpoints, ServiceEndpoint
 from ground_station_core.config import INTERFACE_VERSION, LINE_FOLLOW_PROTOCOL
+from ground_station_core.ros_session import RosSession
 from ground_station_core.waypoint_io import Waypoint
 from ground_station_core.models import VehicleSnapshot
 from ground_station_core.ros_controller import (
@@ -164,7 +165,7 @@ def test_waypoint_transport_writes_all_method_fields_to_ros_request() -> None:
 
 
 @pytest.mark.parametrize("navigation_frame", ["odom", "map"])
-def test_waypoint_preview_builds_retained_markers_path_and_live_pose(navigation_frame) -> None:
+def test_waypoint_preview_builds_retained_markers_path_and_live_pose(navigation_frame, monkeypatch) -> None:
     """预览生成球/编号/直线路径，且不进入飞行命令或租约序号通道。"""
     from builtin_interfaces.msg import Time
     from rclpy.qos import DurabilityPolicy
@@ -206,8 +207,8 @@ def test_waypoint_preview_builds_retained_markers_path_and_live_pose(navigation_
             return publisher
 
     controller = GroundStationRosController(source_id="gcs-preview-message")
-    controller._ready = True
-    controller._active_domain_id = 231
+    monkeypatch.setattr(RosSession, "domain_id", 231)
+    controller._session.mark_ready()
     controller._state._snapshot = VehicleSnapshot(
         navigation_frame=navigation_frame,
         task_to_local=(10.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0),
@@ -587,7 +588,7 @@ def test_failed_tag_upload_does_not_submit_waypoints(failure, monkeypatch):
         get_clock=lambda: SimpleNamespace(now=lambda: SimpleNamespace(to_msg=lambda: FlightCommand.Request().stamp)),
     )
     controller = GroundStationRosController(source_id="test-route-tags")
-    controller._active_domain_id = HARDWARE_DOMAIN_ID
+    monkeypatch.setattr(RosSession, "domain_id", HARDWARE_DOMAIN_ID)
     controller._state._snapshot = VehicleSnapshot(
         onboard_available=True, interface_version=INTERFACE_VERSION, connected=True, armed=True,
         control_authority=True, lease_owner=controller.source_id, lease_active=True,

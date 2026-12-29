@@ -496,11 +496,11 @@ def test_remote_rosout_is_verbatim_and_only_enabled_for_explicit_real_link() -> 
         msg="机载只读日志：armed=false",
     )
 
-    controller._ingest_remote_rosout(message)
+    controller._session.ingest_remote_rosout(message)
     assert events.snapshot() == ()
 
     controller.enable_remote_logs()
-    controller._ingest_remote_rosout(message)
+    controller._session.ingest_remote_rosout(message)
     received = events.snapshot()[-1]
     assert received.level is LogLevel.WARN
     assert received.source == "remote-rosout:onboard_control_node"
@@ -512,7 +512,7 @@ def test_controller_rebuilds_context_when_switching_domains() -> None:
     """同一 GUI 进程须能销毁仿真 context，再创建 domain 0 实机 context。"""
     controller = GroundStationRosController(source_id="gcs-domain-switch")
     controller.start(domain_id=230, discovery_range="LOCALHOST")
-    first_thread = controller._thread
+    first_thread = controller._session._thread
     try:
         assert controller.ready
         assert controller.domain_id == 230
@@ -521,7 +521,7 @@ def test_controller_rebuilds_context_when_switching_domains() -> None:
         controller.start(domain_id=229, discovery_range="LOCALHOST")
         assert controller.ready
         assert controller.domain_id == 229
-        assert controller._thread is not first_thread
+        assert controller._session._thread is not first_thread
         assert first_thread is not None and not first_thread.is_alive()
     finally:
         controller.stop()
@@ -538,13 +538,13 @@ def test_simulation_hides_and_hardware_restores_explicit_discovery_peers(
     monkeypatch.setenv("ROS_DISCOVERY_SERVER", "192.168.112.186:11811")
     controller = GroundStationRosController(source_id="gcs-discovery-isolation")
 
-    controller._apply_transport_environment(231, "LOCALHOST")
+    controller._session.apply_transport_environment(231, "LOCALHOST")
     assert "ROS_LOCALHOST_ONLY" not in os.environ
     assert os.environ["ROS_AUTOMATIC_DISCOVERY_RANGE"] == "LOCALHOST"
     assert "ROS_STATIC_PEERS" not in os.environ
     assert "ROS_DISCOVERY_SERVER" not in os.environ
 
-    controller._apply_transport_environment(0, "SUBNET")
+    controller._session.apply_transport_environment(0, "SUBNET")
     assert "ROS_LOCALHOST_ONLY" not in os.environ
     assert os.environ["ROS_AUTOMATIC_DISCOVERY_RANGE"] == "SUBNET"
     assert os.environ["ROS_STATIC_PEERS"] == "192.168.112.186"
@@ -559,11 +559,11 @@ def test_humble_uses_localhost_only_instead_of_jazzy_discovery_range(
     monkeypatch.setenv("ROS_AUTOMATIC_DISCOVERY_RANGE", "SUBNET")
     controller = GroundStationRosController(source_id="gcs-humble-discovery")
 
-    controller._apply_transport_environment(231, "LOCALHOST")
+    controller._session.apply_transport_environment(231, "LOCALHOST")
     assert os.environ["ROS_LOCALHOST_ONLY"] == "1"
     assert "ROS_AUTOMATIC_DISCOVERY_RANGE" not in os.environ
 
-    controller._apply_transport_environment(0, "SUBNET")
+    controller._session.apply_transport_environment(0, "SUBNET")
     assert os.environ["ROS_LOCALHOST_ONLY"] == "0"
     assert "ROS_AUTOMATIC_DISCOVERY_RANGE" not in os.environ
 

@@ -1476,7 +1476,7 @@ def test_route_upload_waits_for_real_cache_and_live_status(correction_node, monk
     executor.add_node(client)
     monkeypatch.setattr(ros_controller, "HARDWARE_DOMAIN_ID", 226)
     controller = ros_controller.GroundStationRosController(source_id="test-route")
-    controller._active_domain_id = 226
+    monkeypatch.setattr(ros_controller.RosSession, "domain_id", 226)
     controller.enable_control()
     controller._state._snapshot = VehicleSnapshot(
         interface_version=ros_controller.INTERFACE_VERSION, onboard_available=True,

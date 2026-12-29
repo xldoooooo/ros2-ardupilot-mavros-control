@@ -13,6 +13,7 @@ from ground_station_core.control_lease import ControlLease
 from ground_station_core.event_log import EventLog, LogLevel
 from ground_station_core.models import CommandRequest, CommandResult, VehicleSnapshot
 from ground_station_core.ros_controller import GroundStationRosController
+from ground_station_core.ros_session import RosSession
 
 
 def _clock(stamp):
@@ -179,7 +180,7 @@ def test_lease_grant_before_status_and_release_during_reacquisition(monkeypatch)
     now = 20.
     monkeypatch.setattr(time, "monotonic", lambda: now)
     client = GroundStationRosController(source_id="local")
-    client._running = True
+    monkeypatch.setattr(RosSession, "running", True)
     client.snapshot = lambda: VehicleSnapshot(onboard_available=True, interface_version=INTERFACE_VERSION)
     requests, heartbeats = [], []
 

@@ -12,14 +12,12 @@ import uuid
 from . import command_results
 from .command_transport import CommandEndpoints, CommandTransport, ServiceEndpoint, check_line_protocol
 from .config import (
-    HARDWARE_DISCOVERY_RANGE,
     HARDWARE_DOMAIN_ID,
     INTERFACE_PREFIX,
     INTERFACE_VERSION,
     LINE_FOLLOW_PROTOCOL,
     MAX_WAYPOINT_COUNT,
     TAG_SEARCH_PROTOCOL,
-    detect_ros_distro,
 )
 from .control_lease import ControlLease, new_lease_state
 from .event_log import EventLog
@@ -37,6 +35,7 @@ from .models import (
     WaypointTrackingController,
 )
 from .route_tag_upload import route_tag_payload
+from .ros_session import RosSession
 from .service_telemetry import BackendTelemetry, VideoTelemetry
 from .vehicle_telemetry import StatusMonitor, VehicleTelemetry as _VehicleStateStore
 from .waypoint_io import RouteTag, WaypointCollection, normalize_waypoint
@@ -113,14 +112,6 @@ def validate_waypoint_task(
 _BACKEND_STATUS_TOPIC = "/avoidance/backend/status"
 _BACKEND_SELECT_SERVICE = "/avoidance/backend/select"
 
-# These optional ROS discovery settings may explicitly point at the aircraft.
-# Simulation temporarily removes them and restores the exact launch-time values
-# when the same GUI switches back to the hardware transport.
-_EXPLICIT_DISCOVERY_ENVIRONMENT = (
-    "ROS_STATIC_PEERS",
-    "ROS_DISCOVERY_SERVER",
-)
-
 class GroundStationRosController:
     """发送高层意图并提供只读预览，不创建任何 MAVROS setpoint 发布器。"""
 
@@ -138,28 +129,18 @@ class GroundStationRosController:
         self._state = _VehicleStateStore(self._source_id)
         # 校准服务按来源独立去重，即使飞控来源由环境固定也不跨进程复用序号。
         self._tag_source = f"gcs-route-{uuid.uuid4().hex}"
-        self._running = False
-        self._ready = False
-        self._error: str | None = None
         self._lease = ControlLease(self._source_id, self._events)
-        self._thread: threading.Thread | None = None
-        self._lifecycle_lock = threading.RLock()
-        self._active_domain_id: int | None = None
-        self._active_discovery_range = ""
-        self._hardware_discovery_environment = {
-            name: os.environ.get(name)
-            for name in _EXPLICIT_DISCOVERY_ENVIRONMENT
-        }
         self._command_queue: queue.Queue[CommandRequest] = queue.Queue()
         self._preview = WaypointPreview(self._events)
         self._ticket_lock = threading.Lock()
         self._next_ticket = 1
         self._command_results = command_results.CommandResults(self._events)
-        self._video = VideoTelemetry()
-        self._backend = BackendTelemetry()
-
-        # 远端 rosout 仅在实机会话或通讯检测中进入 GUI，避免本地仿真日志重复。
-        self._remote_logs_enabled = threading.Event()
+        self._video = VideoTelemetry(clock=time.monotonic)
+        self._backend = BackendTelemetry(clock=time.monotonic)
+        self._session = RosSession(
+            self._source_id, self._events, lease=self._lease, state=self._state,
+            video=self._video, backend=self._backend, preview=self._preview,
+        )
 
     @property
     def source_id(self) -> str:
@@ -174,22 +155,22 @@ class GroundStationRosController:
     @property
     def ready(self) -> bool:
         """指示本地 ROS 2 客户端节点是否已创建。"""
-        return self._ready
+        return self._session.ready
 
     @property
     def error(self) -> str | None:
         """返回客户端线程最后一次致命错误。"""
-        return self._error
+        return self._session.error
 
     @property
     def domain_id(self) -> int | None:
         """返回当前 ROS context 的 domain；未启动时返回 None。"""
-        return self._active_domain_id
+        return self._session.domain_id
 
     @property
     def discovery_range(self) -> str:
         """返回当前 ROS context 的发现范围。"""
-        return self._active_discovery_range
+        return self._session.discovery_range
 
     @property
     def lease_error(self) -> str:
@@ -249,142 +230,14 @@ class GroundStationRosController:
         discovery_range: str | None = None,
     ) -> None:
         """按指定传输隔离启动客户端；domain 变化时安全重建 ROS context。"""
-        desired_domain = int(
-            os.environ.get("ROS_DOMAIN_ID", HARDWARE_DOMAIN_ID)
-            if domain_id is None
-            else domain_id
+        self._session.start(
+            timeout, worker=self._spin, commands=self._command_queue, results=self._command_results,
+            domain_id=domain_id, discovery_range=discovery_range,
         )
-        desired_discovery = str(
-            os.environ.get(
-                "ROS_AUTOMATIC_DISCOVERY_RANGE", HARDWARE_DISCOVERY_RANGE
-            )
-            if discovery_range is None
-            else discovery_range
-        ).strip().upper()
-        if not 0 <= desired_domain <= 232:
-            raise ValueError("ROS domain 必须在 [0, 232] 范围内")
-        if desired_discovery not in {"LOCALHOST", "SUBNET"}:
-            raise ValueError("ROS 发现范围只能是 LOCALHOST 或 SUBNET")
-
-        with self._lifecycle_lock:
-            same_transport = (
-                self._running
-                and self._active_domain_id == desired_domain
-                and self._active_discovery_range == desired_discovery
-            )
-            old_thread_alive = self._thread is not None and self._thread.is_alive()
-            if not same_transport and (self._running or old_thread_alive):
-                self._events.info(
-                    "ros",
-                    f"正在从 domain {self._active_domain_id} 切换到 "
-                    f"domain {desired_domain}",
-                )
-                self.stop()
-                if self._thread is not None and self._thread.is_alive():
-                    raise RuntimeError("旧 ROS context 未能在时限内停止，拒绝跨 domain 启动")
-
-            if not same_transport:
-                self._apply_transport_environment(
-                    desired_domain, desired_discovery
-                )
-                self._state.mark_disconnected()
-                self._video.reset()
-                self._backend.reset()
-                self._discard_queued_commands("ROS 传输环境已切换，旧命令已取消")
-                self._active_domain_id = desired_domain
-                self._active_discovery_range = desired_discovery
-                self._events.info(
-                    "ros",
-                    f"正在启动 ROS 2 客户端：{self._source_id}；"
-                    f"domain={desired_domain}，发现={desired_discovery}",
-                )
-                self._running = True
-                self._ready = False
-                self._error = None
-                self._lease.reset_for_start()
-                self._remote_logs_enabled.clear()
-                self._preview.reset()
-                self._thread = threading.Thread(
-                    target=self._spin,
-                    args=(desired_domain,),
-                    name="ground-station-ros-client",
-                    daemon=True,
-                )
-                self._thread.start()
-
-        deadline = time.monotonic() + timeout
-        while not self._ready and self._error is None and time.monotonic() < deadline:
-            time.sleep(0.05)
-        if self._ready:
-            self._events.info(
-                "ros",
-                f"ROS 2 客户端已就绪（domain {desired_domain}），等待机载控制服务",
-            )
-        elif self._error is None:
-            self._events.warn("ros", f"ROS 2 客户端在 {timeout:.1f}s 内未就绪")
 
     def stop(self) -> None:
-        """先主动释放远端控制租约，再关闭本地 ROS 客户端。"""
-        with self._lifecycle_lock:
-            if not self._running and (
-                self._thread is None or not self._thread.is_alive()
-            ):
-                return
-            self._events.info("ros", "正在释放控制租约并停止 ROS 2 客户端")
-            self.release_control(timeout=1.5)
-            self._running = False
-            if self._thread is not None:
-                self._thread.join(timeout=5.0)
-            self._ready = False
-            self._remote_logs_enabled.clear()
-            self._lease.disable()
-            self._preview.reset()
-            self._state.mark_disconnected()
-            self._video.reset()
-            self._backend.reset()
-            if self._thread is None or not self._thread.is_alive():
-                self._active_domain_id = None
-                self._active_discovery_range = ""
-                self._events.info("ros", "ROS 2 客户端已停止")
-            else:
-                self._error = "ROS 2 客户端线程停止超时"
-                self._events.error("ros", self._error)
-
-    def _apply_transport_environment(
-        self, domain_id: int, discovery_range: str
-    ) -> None:
-        """让当前 context 及随后启动的本地 ROS 子进程继承同一隔离策略。"""
-        os.environ["ROS_DOMAIN_ID"] = str(domain_id)
-        if detect_ros_distro() == "humble":
-            os.environ.pop("ROS_AUTOMATIC_DISCOVERY_RANGE", None)
-            os.environ["ROS_LOCALHOST_ONLY"] = (
-                "1" if discovery_range == "LOCALHOST" else "0"
-            )
-        else:
-            os.environ["ROS_AUTOMATIC_DISCOVERY_RANGE"] = discovery_range
-            os.environ.pop("ROS_LOCALHOST_ONLY", None)
-        if discovery_range == "LOCALHOST":
-            # domain 隔离 + LOCALHOST 发现范围强制仿真 DDS 只走回环；同时
-            # 清除可能直指真机的显式 peer/server，避免绕过自动发现范围。
-            for name in _EXPLICIT_DISCOVERY_ENVIRONMENT:
-                os.environ.pop(name, None)
-        else:
-            for name, value in self._hardware_discovery_environment.items():
-                if value is None:
-                    os.environ.pop(name, None)
-                else:
-                    os.environ[name] = value
-
-    def _discard_queued_commands(self, reason: str) -> None:
-        """跨 domain 时拒绝旧队列，防止仿真命令进入后续实机 context。"""
-        while True:
-            try:
-                command = self._command_queue.get_nowait()
-            except queue.Empty:
-                return
-            self._command_results.record(
-                command.ticket, command.name, False, reason, final=True
-            )
+        """先释放控制租约，再关闭本地客户端。"""
+        self._session.stop()
 
     def enable_control(self) -> None:
         """允许客户端自动申请控制租约。"""
@@ -392,16 +245,15 @@ class GroundStationRosController:
 
     def enable_remote_logs(self) -> None:
         """在实机会话或通讯检测中接收远端 ROS 日志，不改变远端状态。"""
-        self._remote_logs_enabled.set()
-        self._events.debug("ros", "已启用实机 ROS 日志只读接收")
+        self._session.enable_remote_logs()
 
     def disable_remote_logs(self) -> None:
         """停止把后续远端 ROS 日志写入 GUI 事件总线。"""
-        self._remote_logs_enabled.clear()
+        self._session.disable_remote_logs()
 
     def release_control(self, timeout: float = 1.5) -> bool:
         """主动释放租约但保持状态订阅运行，实机进程不受影响。"""
-        return self._lease.release(self._running, self.snapshot, timeout)
+        return self._lease.release(self._session.running, self.snapshot, timeout)
 
     def mark_environment_stopped(self) -> None:
         """本地仿真被终止后立刻丢弃其旧状态。"""
@@ -520,12 +372,9 @@ class GroundStationRosController:
             },
         )
 
-    def _preview_ready(self) -> bool:
-        return self.ready and self.domain_id is not None
-
     def publish_waypoint_preview(self, waypoints) -> bool:
         """只投递本地显示请求，不申请租约或发送飞行命令。"""
-        return self._preview.submit(waypoints, self._preview_ready)
+        return self._preview.submit(waypoints, self._session.preview_ready)
 
     def request_set_gp_origin(
         self, latitude: float, longitude: float, altitude: float
@@ -643,7 +492,7 @@ class GroundStationRosController:
                                    tag_search_valid=tag_search_valid)
                 self._preview.observe(
                     self.snapshot(), message, preview_publishers,
-                    hardware=self.domain_id == HARDWARE_DOMAIN_ID, ready=self._preview_ready,
+                    hardware=self.domain_id == HARDWARE_DOMAIN_ID, ready=self._session.preview_ready,
                 )
 
             def result_callback(message: RemoteCommandResult) -> None:
@@ -656,7 +505,7 @@ class GroundStationRosController:
                 self._command_results.ingest(message, successful)
 
             def rosout_callback(message: RosLog) -> None:
-                self._ingest_remote_rosout(message)
+                self._session.ingest_remote_rosout(message)
 
             status_qos = rclpy.qos.QoSProfile(
                 depth=1,
@@ -702,7 +551,7 @@ class GroundStationRosController:
                 ),
             )
             rosout_subscription = None
-            if self._active_domain_id == HARDWARE_DOMAIN_ID:
+            if self._session.domain_id == HARDWARE_DOMAIN_ID:
                 self._subscribe_calibration_config(node, status_qos)
 
             transport = self._command_transport(CommandEndpoints(
@@ -723,13 +572,13 @@ class GroundStationRosController:
                 "ControlHeartbeat": ControlHeartbeat,
             }
             lease_state = new_lease_state()
-            self._ready = True
+            self._session.mark_ready()
             monitor = StatusMonitor(self._state, self._events)
 
-            while self._running and context.ok():
+            while self._session.running and context.ok():
                 # 仅实机会话/通讯检测创建 rosout 订阅；TRANSIENT_LOCAL 会补发远端
                 # 节点启动日志，仿真会话则完全不订阅以避免本地 tee 日志重复。
-                if self._remote_logs_enabled.is_set() and rosout_subscription is None:
+                if self._session.remote_logs_enabled and rosout_subscription is None:
                     rosout_subscription = node.create_subscription(
                         RosLog,
                         "/rosout",
@@ -737,7 +586,7 @@ class GroundStationRosController:
                         rosout_qos,
                     )
                 elif (
-                    not self._remote_logs_enabled.is_set()
+                    not self._session.remote_logs_enabled
                     and rosout_subscription is not None
                 ):
                     node.destroy_subscription(rosout_subscription)
@@ -755,14 +604,11 @@ class GroundStationRosController:
         except Exception as exc:
             import traceback
 
-            self._error = str(exc)
-            self._events.error("ros", f"ROS 2 客户端线程异常：{exc}")
+            self._session.report_failure(exc)
             print(f"[GS] ROS2 客户端线程异常: {exc}", flush=True)
             traceback.print_exc()
         finally:
-            self._running = False
-            self._ready = False
-            self._lease.notify_context_exit()
+            self._session.worker_finished()
             if transport is not None:
                 transport.disconnect()
             if executor is not None:
@@ -838,28 +684,6 @@ class GroundStationRosController:
         except Exception as exc:
             self._events.warn("avoidance", f"可选 FPGA 接口不可用，CPU 功能保持：{exc}")
             return {}
-
-    def _ingest_remote_rosout(self, message) -> None:
-        """原样接收实机会话 rosout 文本，并映射 ROS 原生严重度。"""
-        if not self._remote_logs_enabled.is_set():
-            return
-        logger_name = str(getattr(message, "name", "") or "unknown").strip("/")
-        if logger_name == "ground_station_client":
-            return
-        ros_level = int(getattr(message, "level", 20))
-        if ros_level >= 40:
-            level = 40
-        elif ros_level >= 30:
-            level = 30
-        elif ros_level >= 20:
-            level = 20
-        else:
-            level = 10
-        self._events.emit(
-            level,
-            f"remote-rosout:{logger_name}",
-            str(getattr(message, "msg", "")),
-        )
 
     def _update_lease(self, ros_entities: dict[str, object], state: dict) -> None:
         """按本轮服务回执与最新机载状态推进租约。"""
