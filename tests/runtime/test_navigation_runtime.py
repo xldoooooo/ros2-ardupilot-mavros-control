@@ -125,13 +125,22 @@ def test_navigation_dispatch_from_flight_unit(tmp_path: Path, mode: str, denied:
     ("swapped-control", "before"), ("reconnected", "success"),
     ("bad-file", "configuration"), ("unterminated-last-line", "success"),
     ("foreign-flight", "snapshot"), ("editor-only", "snapshot"),
+    ("foreign-avoidance", "success"), ("manual-avoidance", "success"),
+    ("service-avoidance", "success"),
 ])
 def test_navigation_worker_restarts_idle_flight_service(
     tmp_path: Path, scenario: str, stage: str,
 ) -> None:
     """Run both real evidence checks against fake publishers and record every restart."""
     (tmp_path / "scripts").mkdir()
-    (tmp_path / "scripts/lib").symlink_to(ROOT / "scripts/lib")
+    (tmp_path / "scripts/lib").mkdir()
+    proc = tmp_path / "proc"
+    for source in (ROOT / "scripts/lib").glob("*.*"):
+        local = tmp_path / "scripts/lib" / source.name
+        if source.name == "stack_processes.bash":
+            local.write_text(source.read_text().replace("/proc/", f"{proc}/"))
+        else:
+            local.symlink_to(source)
     (tmp_path / "scripts/onboard").mkdir()
     profile = tmp_path / "config/aircraft/simulation"
     (profile / "odin").mkdir(parents=True)
@@ -142,19 +151,53 @@ def test_navigation_worker_restarts_idle_flight_service(
     for path in ("jazzy/setup.bash", "install/setup.bash"):
         (tmp_path / path).parent.mkdir()
         (tmp_path / path).touch()
+    # A foreign launcher and an editor must never count as a local stack.
+    for pid, workspace in ((99881, tmp_path / "other"), (99882, tmp_path), (99883, tmp_path)):
+        entry = proc / str(pid)
+        entry.mkdir(parents=True)
+        config = workspace / "config/aircraft/simulation/avoidance/planner.yaml"
+        args = ["python3", "/opt/ros/jazzy/bin/ros2", "launch", "avoidance_bridge",
+                "avoidance.launch.py", f"config:={config}"]
+        if pid == 99882:
+            args = ["editor", str(workspace / "scripts/onboard/start_avoidance.sh")]
+        (entry / "cmdline").write_text("\0".join(args) + "\0")
+        (entry / "environ").write_text(f"ONBOARD_WORKSPACE={workspace}\0")
+        (entry / "stat").write_text(f"{pid} (test) S 1 " + "0 " * 17 + "42\n")
+    (tmp_path / "fake_signals").write_text('''
+kill() {
+  [[ "$1" != -0 ]] || return 0
+  echo "signal $*" >> "$CALLS"
+  rm -f "$ONBOARD_WORKSPACE/proc/$2/stat"
+}
+''')
     for path, body in {
         "systemctl": '''
 case "$1" in
-  is-active) [[ "$SCENARIO" != editor-only && "$3" == ros2-ardupilot-onboard.service ]];;
+  is-active) [[ "$SCENARIO" != editor-only && "$3" == ros2-ardupilot-onboard.service ||
+                  "$SCENARIO" == service-avoidance && "$3" == ros2-ardupilot-avoidance.service ]];;
   show)
     if [[ "$2" == --property=WorkingDirectory ]]; then
       if [[ "$SCENARIO" == foreign-flight ]]; then echo /other; else echo "$ONBOARD_WORKSPACE"; fi
+    elif [[ "${@: -1}" == ros2-ardupilot-avoidance.service ]]; then
+      echo "$ONBOARD_WORKSPACE/scripts/onboard/start_avoidance.sh"
     else
       echo "$ONBOARD_WORKSPACE/scripts/onboard/start_onboard_control.sh"
     fi;;
   *) echo "$*" >> "$CALLS";;
 esac''',
-        "pgrep": '[[ "$SCENARIO" == editor-only && "$*" == *onboard_control* ]] && echo 9999999',
+        "pgrep": '''
+if [[ "$SCENARIO" == editor-only && "$*" == *onboard_control* ]]; then
+  echo 9999999
+elif [[ "$SCENARIO" == *-avoidance && "$*" == *avoidance_bridge* ]]; then
+  echo 99881
+  echo 99882
+  if [[ "$SCENARIO" == manual-avoidance ]]; then echo 99883; fi
+else
+  exit 1
+fi''',
+        "ps": "exit 0",
+        "setsid": 'echo "manual ${*: -1}" >> "$CALLS"',
+        "scripts/onboard/stop_avoidance.sh": 'echo "unscoped stop" >> "$CALLS"; exit 89',
         "sudo": "exit 99",
         "scripts/onboard/stop_onboard_control.sh": 'echo "flight $*" >> "$CALLS"',
     }.items():
@@ -170,6 +213,7 @@ esac''',
         env=dict(PATH=f"{tmp_path}:/usr/bin", ONBOARD_WORKSPACE=str(tmp_path),
                  ROS_INSTALL_ROOT=str(tmp_path), ONBOARD_LOG_ROOT=str(tmp_path),
                  ONBOARD_PYTHON=sys.executable, CALLS=str(calls), SCENARIO=scenario,
+                 BASH_ENV=str(tmp_path / "fake_signals"),
                  NAVIGATION_SWITCH_RESULT_FILE=str(marker)),
         timeout=10,
     )
@@ -192,11 +236,18 @@ esac''',
     else:
         assert result.returncode == 0, result.stdout
         assert not marker.exists()
-    assert calls.read_text().splitlines() == [
+    expected = [
         "--no-ask-password stop ros2-ardupilot-onboard.service",
         "flight --skip-service",
         "--no-ask-password start ros2-ardupilot-onboard.service",
     ]
+    if scenario == "manual-avoidance":
+        expected.insert(0, "signal -INT 99883")
+        expected.append(f"manual {tmp_path}/scripts/onboard/start_avoidance.sh")
+    if scenario == "service-avoidance":
+        expected.insert(0, "--no-ask-password stop ros2-ardupilot-avoidance.service")
+        expected.append("--no-ask-password start ros2-ardupilot-avoidance.service")
+    assert calls.read_text().splitlines() == expected
     prefix = f"{previous}\n" if previous else ""
     assert (profile / "navigation.env").read_text() == prefix + "NAVIGATION_MODE=odom\n"
 
