@@ -39,6 +39,23 @@ class ManagedProcess:
         """返回进程组领头进程是否仍在运行。"""
         return self.process.poll() is None
 
+    def has_child_argument(self, argument: str) -> bool:
+        """只在该启动器的直接子进程中核对完整参数，不扩大进程清理范围。"""
+        expected = os.fsencode(argument)
+        for children in Path(f"/proc/{self.process.pid}/task").glob("*/children"):
+            try:
+                pids = children.read_text().split()
+            except OSError:
+                continue
+            for pid in pids:
+                try:
+                    argv = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+                except OSError:
+                    continue
+                if expected in argv:
+                    return True
+        return False
+
 
 @dataclass(frozen=True)
 class CleanupReport:
