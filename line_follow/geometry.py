@@ -188,10 +188,12 @@ def _vote(route: _Route, frame: _Frame, current: _Measurement, votes: tuple) -> 
     vote = (station, lateral, frame.stamp_ns, frame.stamp_ns)
     if votes:
         s, offset, stamp, seen = votes[-1]
-        if (frame.stamp_ns - seen > _CONFIRM_NS or station < s - _BIN_M or
-                abs(lateral - offset) > 2 * _CENTER_TOL + _LEARN_SLOPE * abs(station - s)):
+        advance = station - s
+        # One bin forward earns a vote. Exactly one bin back still keeps the old evidence.
+        if (frame.stamp_ns - seen > _CONFIRM_NS or advance < -_BIN_M - _DISTANCE_ROUNDOFF_M or
+                abs(lateral - offset) > 2 * _CENTER_TOL + _LEARN_SLOPE * abs(advance)):
             return (vote,)
-        if station - s < _BIN_M:
+        if advance + _DISTANCE_ROUNDOFF_M < _BIN_M:
             return (*votes[:-1], (s, offset, stamp, frame.stamp_ns))
     return (*votes[-(_MAX_VOTES - 1):], vote)
 

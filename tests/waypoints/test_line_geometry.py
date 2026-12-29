@@ -120,6 +120,31 @@ def test_old_ack_cannot_restore_votes_after_a_basis_change(change):
     assert proposal and "anchor" not in proposal
 
 
+@pytest.mark.parametrize("shift", [-1.e-9, 0., 1.e-9])
+@pytest.mark.parametrize("origin", [.075, .5, .525])
+def test_vote_spacing_and_backtracking_at_exactly_one_bin(origin, shift):
+    """Direct and accumulated motion must agree at 75 mm and the last 1.2 m exposure."""
+    step = .075 + shift
+    for integrated in (False, True):
+        estimator = Estimator(K, np.zeros(5), MOUNT, require_ack=True)
+        seed = None
+        x = origin - step
+        for i in range(18):
+            if i:
+                x = x + step if integrated else origin + (i - 1) * step
+            stamp = T0 + i * DT
+            _, seed, reason = observe(estimator, stamp, u=500., raw=[x, 0., 1.025], seed=seed)
+            if i:
+                assert seed, reason
+                assert ("anchor" in seed) == (i == 17 and shift >= 0.)
+        count = len(estimator._pending[stamp].votes)
+        assert count == (17 if shift >= 0. else 9)
+        # Exactly one bin back is allowed. Only a larger reverse step resets the evidence.
+        x = x - step if integrated else origin + 15 * step
+        observe(estimator, stamp + DT, u=500., raw=[x, 0., 1.025], seed=seed)
+        assert len(estimator._pending[stamp + DT].votes) == (1 if shift > 0. else count)
+
+
 def test_slow_travel_accumulates_but_a_camera_gap_does_not_supply_progress():
     estimator = Estimator(K, np.zeros(5), MOUNT)
     for i in range(150):
