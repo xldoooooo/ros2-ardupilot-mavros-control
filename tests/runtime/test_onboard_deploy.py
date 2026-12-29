@@ -562,6 +562,24 @@ def test_onboard_checkout_and_smoke_test_are_hardware_isolated() -> None:
         assert forbidden not in script
 
 
+@pytest.mark.parametrize("active,requested", [
+    ("", "humble"), ("jazzy", "humble"), ("humble", "jazzy"),
+])
+def test_workspace_dependencies_use_resolved_distribution(tmp_path, active, requested):
+    """Capture the actual build dependency list without installing or sourcing ROS."""
+    for distro in ("humble", "jazzy"):
+        (tmp_path / distro).mkdir()
+        (tmp_path / distro / "setup.bash").write_text("exit 99\n")
+    result = run_bash('''
+source "$WORKSPACE_SCRIPT" --help >/dev/null
+build_ensure_apt_packages() { printf '%s\\n' "$*"; }
+build_ensure_correction_dependencies
+''', dict(ONBOARD_WORKSPACE=str(tmp_path), WORKSPACE_SCRIPT=str(WORKSPACE_SCRIPT),
+          ROS_INSTALL_ROOT=str(tmp_path), ROS_DISTRO=active, ONBOARD_ROS_DISTRO=requested))
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.split() == ["pybind11-dev", f"ros-{requested}-pybind11-vendor"]
+
+
 def test_build_and_test_include_the_same_native_interface_consumers(tmp_path) -> None:
     """以替身执行现有 build/test 函数，核对包集合而非源码缩进或出现次数。"""
     calls = tmp_path / "calls.log"
