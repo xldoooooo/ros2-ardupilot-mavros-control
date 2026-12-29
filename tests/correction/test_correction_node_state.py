@@ -12,6 +12,7 @@ from typing import Any
 import numpy as np
 import pytest
 from rclpy.serialization import serialize_message
+from correction_service.application import ApplicationAttempt, AttemptSnapshot
 from correction_service.calibration_window import CalibrationWindow
 from correction_service.estimator import QualitySnapshot
 from correction_service.journal import JobJournal
@@ -177,7 +178,10 @@ def test_watch_is_read_only_and_releases_virtual_images_on_timeout(correction_no
         executor.shutdown()
 
 
-def _job(node: Any, tmp_path: Path, candidate: WindowCandidate):
+def _job(
+    node: Any, tmp_path: Path, candidate: WindowCandidate, *,
+    retrying_unknown: bool = False, increment_window_on_apply: bool = True,
+):
     """构造无需启动相机即可测试提交路径的内部 job。"""
     from correction_service.node import _Job
 
@@ -197,8 +201,10 @@ def _job(node: Any, tmp_path: Path, candidate: WindowCandidate):
         started_ros_ns=1,
         sampling=SamplingRun(0, node.config.quality, node.config.keyframe),
         journal=JobJournal(tmp_path, "node-state"),
-        candidate=candidate,
-        temporary_window=candidate.keyframes,
+        application=ApplicationAttempt(AttemptSnapshot(
+            candidate=candidate, retrying_unknown=retrying_unknown,
+            increment_window_on_apply=increment_window_on_apply,
+        )),
         resources_released=True,
     )
 
@@ -363,8 +369,8 @@ def test_first_frozen_candidate_preserves_task27_aggregated_c_full_projection(
     with node._lock:
         node._freeze_candidate_locked(job)
 
-    assert job.candidate is not None
-    candidate = job.candidate
+    assert job.application.snapshot().candidate is not None
+    candidate = job.application.snapshot().candidate
     assert candidate.x_m == quality.x_m
     assert candidate.y_m == quality.y_m
     assert candidate.yaw_rad == quality.yaw_rad
@@ -500,7 +506,7 @@ def test_apply_ack_and_lost_ack_status_reconciliation_are_distinct(
     )
     node._set_client = _FakeSetClient(_ImmediateFuture(response))
 
-    ack = node._apply_to_extnav(job, candidate)
+    ack = node._apply_to_extnav(job)
 
     assert ack.state == "applied_ack"
     assert not ack.confirmed_by_status
@@ -517,7 +523,7 @@ def test_apply_ack_and_lost_ack_status_reconciliation_are_distinct(
         node._extnav.received_monotonic = time.monotonic()
 
     node._set_client = _FakeSetClient(_NeverFuture(), expose_authoritative_status)
-    status_confirmed = node._apply_to_extnav(job, candidate)
+    status_confirmed = node._apply_to_extnav(job)
 
     assert status_confirmed.state == "applied_status"
     assert status_confirmed.confirmed_by_status
@@ -538,9 +544,8 @@ def test_application_evidence_and_publication_order(correction_node, tmp_path, r
     node = correction_node
     node._extnav.revision = 7
     candidate = _candidate(node)
-    job = _job(node, tmp_path, candidate)
+    job = _job(node, tmp_path, candidate, retrying_unknown=retry)
     job.apply_requested = True
-    job.retrying_unknown = retry
     node._job = job
     response = None if reply == "empty" else SetCorrection.Response(
         accepted=reply != "denied", applied=reply not in ("not_applied", "denied"),
@@ -593,8 +598,8 @@ def test_confirmation_checks_freshness_identity_and_correction(correction_node, 
     with node._lock, monkeypatch.context() as patch:
         patch.setattr(time, "monotonic", lambda: now)
         node._extnav = matching
-        assert node._application_matches_extnav_locked(candidate, 0)
-        assert not node._application_matches_extnav_locked(candidate, 1)
+        assert node._extnav.matches(candidate, 0, node.EXTNAV_STATUS_MAX_AGE_S)
+        assert not node._extnav.matches(candidate, 1, node.EXTNAV_STATUS_MAX_AGE_S)
         for field, value in (
             ("received_monotonic", matching.received_monotonic - 0.001),
             ("interface_version", "old"), ("service_available", False), ("odin_available", False),
@@ -603,7 +608,7 @@ def test_confirmation_checks_freshness_identity_and_correction(correction_node, 
             ("correction_yaw_rad", candidate.yaw_rad + 2e-9),
         ):
             node._extnav = replace(matching, **{field: value})
-            assert not node._application_matches_extnav_locked(candidate, 0), field
+            assert not node._extnav.matches(candidate, 0, node.EXTNAV_STATUS_MAX_AGE_S), field
 
 
 def test_ack_timeout_without_matching_status_locks_unknown(
@@ -623,7 +628,7 @@ def test_ack_timeout_without_matching_status_locks_unknown(
     job = _job(node, tmp_path, candidate)
     node._set_client = _FakeSetClient(_NeverFuture())
 
-    outcome = node._apply_to_extnav(job, candidate)
+    outcome = node._apply_to_extnav(job)
 
     assert outcome.state == "unknown"
     assert "无定论" in outcome.message
@@ -700,7 +705,7 @@ def test_confirmed_apply_with_window_commit_failure_is_not_unknown(
     monkeypatch.setattr(
         node,
         "_apply_to_extnav",
-        lambda _job, _candidate: _ApplicationOutcome(
+        lambda _job: _ApplicationOutcome(
             "applied_ack", 1, "ACK applied", False
         ),
     )
@@ -712,7 +717,7 @@ def test_confirmed_apply_with_window_commit_failure_is_not_unknown(
 
     node._apply_and_finalize(job)
 
-    assert job.application_state == "applied_ack"
+    assert job.application.snapshot().state == "applied_ack"
     assert job.outcome == "applied_but_window_commit_failed"
     assert not job.window_saved
     assert node._window.snapshot().pending is None
@@ -745,7 +750,7 @@ def test_stop_before_and_after_apply_request_preserves_authoritative_window(
 
     job.stop_event.clear()
     job.user_stop = False
-    job.apply_request_sent = True
+    job.application.mark_sent()
     request.sequence = 2
     response = node._on_stop(request, SimpleNamespace())
 
@@ -772,21 +777,20 @@ def test_apply_saved_confirmation_does_not_increment_n_or_open_camera(
         )
     count_before = node._window.snapshot().successful_calibrations
     revision_before = node._window.snapshot().revision
-    apply_job = _job(node, tmp_path, saved)
+    apply_job = _job(node, tmp_path, saved, increment_window_on_apply=False)
     apply_job.operation = CorrectionStatus.OPERATION_APPLY_SAVED
     apply_job.apply_requested = True
-    apply_job.increment_window_on_apply = False
     monkeypatch.setattr(
         node,
         "_apply_to_extnav",
-        lambda _job, _candidate: _ApplicationOutcome(
+        lambda _job: _ApplicationOutcome(
             "applied_ack", 1, "ACK applied", False
         ),
     )
 
     node._apply_and_finalize(apply_job)
 
-    assert apply_job.application_state == "applied_ack"
+    assert apply_job.application.snapshot().state == "applied_ack"
     assert node._window.snapshot().successful_calibrations == count_before
     assert node._window.snapshot().revision == revision_before
     assert node._image_subscription is None
@@ -865,12 +869,12 @@ def test_shadow_never_blocks_or_changes_production_sampling(correction_node, mon
                 stamp = start + index * 100_000_000
                 node._process_image(job, Frame(index, stamp, stamp, b""), stamp)
                 assert job.sampling.snapshot().quality.converged == (index == 23)
-                assert not job.candidate and node._window.snapshot().revision == tag_id
+                assert not job.application.snapshot().candidate and node._window.snapshot().revision == tag_id
             node._freeze_candidate_locked(job)
             job.resources_released = True
             node._save_dry_run_and_finalize(job)
             assert node._window.snapshot().revision == tag_id + 1 and job.window_saved
-            assert job.candidate.keyframes[-1].samples_accepted == 24
+            assert job.application.snapshot().candidate.keyframes[-1].samples_accepted == 24
         official = node._window.snapshot().saved
         assert not list(directory.glob("shadow-*.jsonl"))
     finally:
@@ -1076,7 +1080,8 @@ def test_release_or_lease_expiry_waits_for_full_job_thread(
     candidate = _candidate(node)
     job = _job(node, tmp_path, candidate)
     job.source_id = node._automatic_owner
-    job.apply_request_sent = already_sent
+    if already_sent:
+        job.application.mark_sent()
     node._job = job
     done = threading.Event()
     job.thread = threading.Thread(target=lambda: done.wait(timeout=2.0))
@@ -1124,9 +1129,9 @@ def test_release_blocks_apply_that_arrives_after_service_discovery(correction_no
 
     client.wait_for_service = release_during_discovery
     node._set_client = client
-    outcome = node._apply_to_extnav(job, candidate)
+    outcome = node._apply_to_extnav(job)
     assert outcome.state == "rejected" and not client.requests
-    assert not job.apply_request_sent and not node._window.snapshot().keyframes
+    assert not job.application.snapshot().request_sent and not node._window.snapshot().keyframes
     node._save_dry_run_and_finalize(job)
     assert not job.window_saved and not node._window.snapshot().keyframes
     assert node._window.snapshot().successful_calibrations == 0 and job.outcome == "stopped_before_commit"
@@ -1155,40 +1160,39 @@ def test_automatic_ack_requires_matching_authoritative_status(correction_node, t
         node._extnav.received_monotonic = time.monotonic()
 
     node._set_client = _FakeSetClient(_ImmediateFuture(response), expose_status)
-    outcome = node._apply_to_extnav(job, candidate)
+    outcome = node._apply_to_extnav(job)
     assert outcome.state == "applied_status" and outcome.confirmed_by_status
     node._extnav.revision = 0
     node._extnav.applied_job_id = "different-job"
     node._set_client = _FakeSetClient(_ImmediateFuture(response))
-    outcome = node._apply_to_extnav(job, candidate)
+    outcome = node._apply_to_extnav(job)
     assert outcome.state == "applied_ack" and not outcome.confirmed_by_status
 
     # ACK 对账窗口后才到达的状态也应升级，但必须精确匹配 job 和 ACK revision。
     node._job = job
     job.active = False
-    job.application_state = "applied_ack"
-    job.extnav_revision = 1
-    job.candidate = replace(
+    job.application.resolve(outcome)
+    job.application.record_saved(replace(
         candidate, application_state="applied_ack", saved=True,
         expected_extnav_revision=1, saved_window_revision=node._window.snapshot().revision,
-    )
-    _seed_window(node, saved=job.candidate)
+    ))
+    _seed_window(node, saved=job.application.snapshot().candidate)
     statuses = []
     node._status_pub = SimpleNamespace(publish=statuses.append)
     node._publish_status()
-    assert job.application_state == "applied_ack"
+    assert job.application.snapshot().state == "applied_ack"
     node._extnav.revision = 2
     node._extnav.applied_job_id = candidate.application_job_id
     node._publish_status()
-    assert job.application_state == "applied_ack"  # 状态 revision 必须与 ACK 精确一致。
+    assert job.application.snapshot().state == "applied_ack"  # 状态 revision 必须与 ACK 精确一致。
     node._extnav.revision = 1
     for flag in ("service_available", "odin_available"):
         setattr(node._extnav, flag, False)
         node._publish_status()
-        assert job.application_state == "applied_ack"
+        assert job.application.snapshot().state == "applied_ack"
         setattr(node._extnav, flag, True)
     node._publish_status()
-    assert job.application_state == "applied_status" and job.application_confirmed_by_status
+    assert job.application.snapshot().state == "applied_status" and job.application.snapshot().confirmed_by_status
     assert statuses[-1].application_state == statuses[-1].APPLICATION_APPLIED_STATUS
     assert statuses[-1].application_confirmed_by_status
 
@@ -1282,7 +1286,7 @@ def test_owner_start_keeps_first_next_tag_validation_and_default_window(correcti
     assert not response.accepted and "synthetic input creation failure" in response.message
     assert node._job.state == CorrectionStatus.STATE_FAILED
     assert node._job.resources_released and not node._job.active
-    assert node._job.application_state == "rejected"
+    assert node._job.application.snapshot().state == "rejected"
     assert _owner_request(node, acquire=False).accepted
 
 
@@ -1370,7 +1374,7 @@ def test_status_separates_latest_job_from_service_session_and_candidate(correcti
     _seed_window(node, keyframes=previous.keyframes, saved=previous)
     node._job = _job(node, tmp_path, _candidate(node))
     node._job.base_window_revision = 7
-    node._job.application_state = "rejected"
+    node._job.application.reject_before_apply()
     node._job.active = False
     node._extnav.odin_session_id = "new-session"
     statuses = []
@@ -1396,24 +1400,25 @@ def test_automatic_ack_alone_fails_without_undoing_applied_correction(correction
     job = _job(node, tmp_path, _candidate(node))
     job.source_id = node._automatic_owner
     job.apply_requested = True
-    job.apply_request_sent = True
+    job.application.mark_sent()
     node._job = job
     node._apply_to_extnav = lambda *_args: _ApplicationOutcome("applied_ack", 1, "ACK")
     results = []
     node._result_pub = SimpleNamespace(publish=results.append)
     node._apply_and_finalize(job)
     assert job.state == CorrectionStatus.STATE_FAILED
-    assert job.application_state == "applied_ack" and not job.application_confirmed_by_status
+    assert job.application.snapshot().state == "applied_ack" and not job.application.snapshot().confirmed_by_status
     assert job.window_saved and not results[-1].success
     assert _owner_request(node, acquire=False).accepted
     node._extnav.correction_valid = True
     node._extnav.revision = 1
-    node._extnav.applied_job_id = job.candidate.application_job_id
-    node._extnav.correction_x_m = job.candidate.x_m
-    node._extnav.correction_y_m = job.candidate.y_m
-    node._extnav.correction_yaw_rad = job.candidate.yaw_rad
+    saved = job.application.snapshot().require_candidate()
+    node._extnav.applied_job_id = saved.application_job_id
+    node._extnav.correction_x_m = saved.x_m
+    node._extnav.correction_y_m = saved.y_m
+    node._extnav.correction_yaw_rad = saved.yaw_rad
     node._publish_status()
-    assert job.application_confirmed_by_status
+    assert job.application.snapshot().confirmed_by_status
     assert job.state == CorrectionStatus.STATE_FAILED and not results[-1].success
     assert node._extnav.correction_valid and node._extnav.revision == 1
 
@@ -1429,10 +1434,9 @@ def test_application_service_failure_finishes_job_and_preserves_unknown(
     node = correction_node
     assert _owner_request(node).accepted
     candidate = _candidate(node)
-    job = _job(node, tmp_path, candidate)
+    job = _job(node, tmp_path, candidate, retrying_unknown=retrying_unknown)
     job.source_id = node._automatic_owner
     job.apply_requested = True
-    job.retrying_unknown = retrying_unknown
     node._job = job
     _seed_window(node, keyframes=candidate.keyframes, saved=replace(candidate, saved=True))
     if retrying_unknown:
@@ -1464,7 +1468,7 @@ def test_application_service_failure_finishes_job_and_preserves_unknown(
 
     expected_state = "unknown" if retrying_unknown or failure == "send_error" else "rejected"
     assert not job.active and job.state == CorrectionStatus.STATE_FAILED
-    assert job.application_state == expected_state
+    assert job.application.snapshot().state == expected_state
     assert not results[-1].success and job.resources_released
     assert not job.window_saved and node._window.snapshot().keyframes is old_window
     assert node._window.snapshot().saved is old_saved and node._extnav is active_extnav

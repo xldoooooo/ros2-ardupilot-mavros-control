@@ -4,7 +4,7 @@ from dataclasses import FrozenInstanceError, replace
 
 import pytest
 
-from correction_service.application import ExtnavSnapshot
+from correction_service.application import ApplicationAttempt, ApplicationOutcome, ExtnavSnapshot
 from correction_service.calibration_window import CalibrationWindow, WindowSnapshot
 from correction_service.config import load_config
 from correction_service.window import CalibrationKeyframe, RegistrationResult, WindowCandidate
@@ -118,3 +118,57 @@ def test_window_time_warnings_are_deduplicated_without_rejecting_sampling(candid
     assert "首次" in state.sampling_rejection(**(options | dict(first=True, odin_session_id="B")))
     assert "锁定" in state.sampling_rejection(**(options | dict(size=4, tag_id=3)))
     assert "相同 Tag" in state.sampling_rejection(**(options | dict(tag_id=3)))
+
+
+@pytest.mark.parametrize("retry, failure_state", [(False, "rejected"), (True, "unknown")])
+def test_application_rechecks_after_discovery(candidate, monkeypatch, retry, failure_state):
+    """发现服务前后分别核对 CAS，未发送本次请求不能推翻未知的历史提交。"""
+    monkeypatch.setattr("time.monotonic", lambda: 12.)
+    extnav = ExtnavSnapshot(
+        interface_version="2.0", received_monotonic=10., service_available=True,
+        odin_available=True, odin_session_id="A", revision=7,
+    )
+    attempt = ApplicationAttempt.for_saved(candidate, revision=7, retrying_unknown=retry)
+    initial = attempt.snapshot()
+    assert initial.increment_window_on_apply and not initial.request_sent
+    pending = attempt.begin()
+    assert pending.application_state == "pending"
+    check = attempt.snapshot()
+    assert check.before_discovery(extnav, 2.) is None
+    conflict = check.before_discovery(replace(extnav, revision=8), 2.)
+    assert conflict.state == failure_state and conflict.revision == 8 and "CAS" in conflict.message
+    assert check.before_send(extnav, 2., stopped=False, window_changed=False) is None
+    stopped = check.before_send(extnav, 1., stopped=True, window_changed=True)
+    assert stopped.state == failure_state and "停止" in stopped.message and stopped.revision == 7
+    changed = check.before_send(extnav, 2., stopped=False, window_changed=True)
+    assert changed.state == failure_state and "window" in changed.message
+    attempt.mark_sent()
+    assert attempt.snapshot().request_sent and not initial.request_sent
+    assert attempt.snapshot().before_send(extnav, 2., stopped=True, window_changed=False) is None
+
+
+def test_application_late_confirmation_keeps_ack_and_saved_baseline(candidate, monkeypatch):
+    """保存后到达的同一 ACK 版本可补足证据，旧快照和保存版本保持不变。"""
+    monkeypatch.setattr("time.monotonic", lambda: 12.)
+    saved = replace(candidate, saved=True, saved_window_revision=3)
+    attempt = ApplicationAttempt.for_saved(saved, revision=7, retrying_unknown=False)
+    assert not attempt.snapshot().increment_window_on_apply
+    attempt.begin()
+    attempt.mark_sent()
+    acknowledged = attempt.resolve(ApplicationOutcome("applied_ack", 8, "ok"))
+    attempt.record_saved(replace(acknowledged, expected_extnav_revision=8))
+    ack = attempt.snapshot()
+    assert ack.applied() and not ack.confirmed_by_status
+    status = ExtnavSnapshot(
+        interface_version="2.0", received_monotonic=10., service_available=True, odin_available=True,
+        odin_session_id="A", revision=8, correction_valid=True, applied_job_id=saved.application_job_id,
+        correction_x_m=saved.x_m, correction_y_m=saved.y_m, correction_yaw_rad=saved.yaw_rad,
+    )
+    for change in (dict(revision=9), dict(correction_x_m=.3), dict(received_monotonic=9.99)):
+        assert attempt.confirm_late(replace(status, **change), base_revision=7, max_age_s=2.) is None
+        assert attempt.snapshot() is ack
+    confirmed = attempt.confirm_late(status, base_revision=7, max_age_s=2.)
+    assert confirmed.saved_window_revision == 3 and confirmed.expected_extnav_revision == 8
+    assert confirmed.application_confirmed_by_status and confirmed.application_state == "applied_status"
+    assert attempt.snapshot().confirmed_by_status and not ack.confirmed_by_status
+    assert attempt.confirm_late(status, base_revision=7, max_age_s=2.) is None

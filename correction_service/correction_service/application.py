@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -34,6 +34,14 @@ class ExtnavSnapshot:
     lever_arm_m: np.ndarray = field(default_factory=lambda: np.zeros(3))
     installation_rpy: np.ndarray = field(default_factory=lambda: np.zeros(3))
 
+    def matches(self, candidate: WindowCandidate, expected_revision: int, max_age_s: float) -> bool:
+        """在新鲜状态上核对完整身份、版本和数值。"""
+        return bool(
+            self.received_monotonic > 0.0
+            and time.monotonic() - self.received_monotonic <= max_age_s
+            and status_matches(candidate, self, expected_revision)
+        )
+
     def readiness(self, max_age_s: float) -> tuple[bool, str]:
         """判定滑窗保存也必须依赖的新鲜 2.0 extnav session。"""
         if self.interface_version and self.interface_version != INTERFACE_VERSION:
@@ -62,6 +70,142 @@ class ApplicationOutcome:
     revision: int
     message: str
     confirmed_by_status: bool = False
+
+
+@dataclass(frozen=True)
+class AttemptSnapshot:
+    """单次应用的冻结值。预检拒绝不改动候选自身携带的历史应用记录。"""
+
+    candidate: WindowCandidate | None = None
+    state: str = "none"
+    revision: int = 0
+    confirmed_by_status: bool = False
+    request_sent: bool = False
+    retrying_unknown: bool = False
+    increment_window_on_apply: bool = True
+
+    def require_candidate(self) -> WindowCandidate:
+        """提交和对账仅用于已冻结的候选。"""
+        assert self.candidate is not None
+        return self.candidate
+
+    def applied(self) -> bool:
+        return self.state in ("applied_ack", "applied_status")
+
+    def before_send_failure(self, reason: str, revision: int | None = None) -> ApplicationOutcome:
+        """未发送新请求仍不能排除上次未知提交已被应用。"""
+        if revision is None:
+            revision = self.require_candidate().expected_extnav_revision
+        return ApplicationOutcome("unknown" if self.retrying_unknown else "rejected", revision, reason)
+
+    def before_discovery(self, extnav: ExtnavSnapshot, max_age_s: float) -> ApplicationOutcome | None:
+        """发现服务前先按冻结候选核对权威状态。"""
+        candidate = self.require_candidate()
+        ready, reason = extnav.readiness(max_age_s)
+        if not ready:
+            return self.before_send_failure(reason, extnav.revision)
+        if (
+            extnav.odin_session_id != candidate.odin_session_id
+            or extnav.revision != candidate.expected_extnav_revision
+        ):
+            return self.before_send_failure(
+                "提交前 extnav session/revision 已改变；不能强行刷新 CAS", extnav.revision,
+            )
+        return None
+
+    def before_send(
+        self, extnav: ExtnavSnapshot, max_age_s: float, *, stopped: bool, window_changed: bool,
+    ) -> ApplicationOutcome | None:
+        """服务发现后再次校验，停止与提交必须由调用方在同一锁内串行处理。"""
+        if not self.request_sent and stopped:
+            return self.before_send_failure("提交前操作已停止；未发送新的 extnav 请求")
+        candidate = self.require_candidate()
+        ready, reason = extnav.readiness(max_age_s)
+        if (
+            not ready or extnav.odin_session_id != candidate.odin_session_id
+            or extnav.revision != candidate.expected_extnav_revision or window_changed
+        ):
+            return self.before_send_failure(
+                reason or "发送前 session/window/extnav revision 已改变", extnav.revision,
+            )
+        return None
+
+
+class ApplicationAttempt:
+    """一项作业独占的冻结候选、发送事实和应用证据。正式窗口由另一对象管理。"""
+
+    def __init__(self, initial: AttemptSnapshot) -> None:
+        self._state = initial
+
+    @classmethod
+    def sampling(cls, apply: bool) -> ApplicationAttempt:
+        return cls(AttemptSnapshot(state="pending" if apply else "not_requested"))
+
+    @classmethod
+    def for_saved(
+        cls, candidate: WindowCandidate, *, revision: int, retrying_unknown: bool,
+    ) -> ApplicationAttempt:
+        """保留原先申请时的 CAS 基线和是否需要追加新窗口的判定。"""
+        return cls(AttemptSnapshot(
+            candidate=replace(
+                candidate, expected_extnav_revision=revision,
+                application_state="unknown" if retrying_unknown else "pending",
+            ),
+            state="pending", retrying_unknown=retrying_unknown,
+            increment_window_on_apply=not candidate.saved,
+        ))
+
+    def snapshot(self) -> AttemptSnapshot:
+        return self._state
+
+    def stage(self, candidate: WindowCandidate) -> None:
+        """采样冻结或复算保存候选的跳变，尚未向 extnav 提交。"""
+        self._state = replace(self._state, candidate=candidate)
+
+    def reject_before_apply(self) -> None:
+        """输入或资源故障导致本次申请在提交前终止。"""
+        self._state = replace(self._state, state="rejected")
+
+    def begin(self) -> WindowCandidate:
+        """在服务发现前进入待确认状态。"""
+        pending = replace(self._state.require_candidate(), application_state="pending")
+        self._state = replace(self._state, candidate=pending, state="pending")
+        return pending
+
+    def mark_sent(self) -> None:
+        """仅 call_async 成功返回后记录，发送抛错另按未知事实处理。"""
+        self._state = replace(self._state, request_sent=True)
+
+    def resolve(self, outcome: ApplicationOutcome) -> WindowCandidate:
+        """先记录 extnav 应用证据，即使后续本地窗口提交失败也保留。"""
+        candidate = replace(
+            self._state.require_candidate(), application_state=outcome.state,
+            application_confirmed_by_status=outcome.confirmed_by_status,
+        )
+        self._state = replace(
+            self._state, candidate=candidate, state=outcome.state,
+            confirmed_by_status=outcome.confirmed_by_status, revision=outcome.revision,
+        )
+        return candidate
+
+    def record_saved(self, candidate: WindowCandidate) -> None:
+        """窗口提交成功后换用带保存版本的冻结记录。"""
+        self._state = replace(self._state, candidate=candidate, state=candidate.application_state)
+
+    def confirm_late(
+        self, extnav: ExtnavSnapshot, *, base_revision: int, max_age_s: float,
+    ) -> WindowCandidate | None:
+        """终态 ACK 仅在同一版本、同一应用且数值一致的权威状态下升级。"""
+        attempt = self._state
+        if (
+            attempt.state != "applied_ack" or attempt.candidate is None
+            or extnav.revision != attempt.revision
+            or not extnav.matches(attempt.candidate, base_revision, max_age_s)
+        ):
+            return None
+        return self.resolve(ApplicationOutcome(
+            "applied_status", attempt.revision, "", confirmed_by_status=True,
+        ))
 
 
 def _same_correction(candidate: WindowCandidate, extnav: ExtnavSnapshot) -> bool:

@@ -150,7 +150,7 @@ def fill_job_status(message: CorrectionStatus, job: _Job | None, *, odom_release
     message.converged = snapshot.converged
     message.window_saved = job.window_saved
     message.resources_released = job.resources_released
-    message.extnav_revision = job.extnav_revision
+    message.extnav_revision = job.application.snapshot().revision
     message.log_path = str(job.journal.path)
     message.message = job.message
     message.last_error = job.last_error

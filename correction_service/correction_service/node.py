@@ -49,12 +49,12 @@ from project_configuration import config_file
 
 from . import INTERFACE_VERSION
 from .application import (
+    ApplicationAttempt,
     ApplicationOutcome as _ApplicationOutcome,
     ExtnavSnapshot as _ExtnavSnapshot,
     acknowledgement_outcome,
     reconciliation_outcome,
     saved_candidate_rejection,
-    status_matches,
 )
 from .calibration_window import CalibrationWindow, WindowSnapshot
 from .shared_camera import Frame, Reader
@@ -109,6 +109,7 @@ class _Job:
     started_ros_ns: int
     sampling: SamplingRun | None
     journal: JobJournal
+    application: ApplicationAttempt
     finished_monotonic: float = 0.0
     state: int = CorrectionStatus.STATE_STARTING
     message: str = "正在准备操作"
@@ -117,24 +118,15 @@ class _Job:
     frames_received: int = 0
     samples_accepted: int = 0
     samples_rejected: int = 0
-    candidate: WindowCandidate | None = None
-    temporary_window: tuple[CalibrationKeyframe, ...] = ()
-    pre_eviction_registration: RegistrationResult | None = None
     window_saved: bool = False
     resources_released: bool = False
-    application_state: str = "none"
-    application_confirmed_by_status: bool = False
-    extnav_revision: int = 0
     outcome: str = "running"
     stop_event: threading.Event = field(default_factory=threading.Event)
     user_stop: bool = False
-    apply_request_sent: bool = False
     failure_reason: str = ""
     first_image_event: threading.Event = field(default_factory=threading.Event)
     thread: threading.Thread | None = None
     camera: Reader | None = None
-    increment_window_on_apply: bool = True
-    retrying_unknown: bool = False
     shadow: ShadowRun | None = None
 
 
@@ -510,14 +502,14 @@ class CorrectionServiceNode(Node):
         if job is None or not job.active:
             return
         job.user_stop = True
-        if job.apply_request_sent:
+        if job.application.snapshot().request_sent:
             job.message = f"{message}；应用已发出，继续等待 ACK/状态对账"
         else:
             job.state = CorrectionStatus.STATE_STOPPING
             job.message = f"{message}；正在丢弃临时 keyframe 并释放资源"
             job.stop_event.set()
         job.journal.write(
-            "stop_requested", reason=message, apply_request_sent=job.apply_request_sent
+            "stop_requested", reason=message, apply_request_sent=job.application.snapshot().request_sent
         )
 
     def _job_is_automatic_locked(self, job: _Job) -> bool:
@@ -712,7 +704,7 @@ class CorrectionServiceNode(Node):
                 started_ros_ns=self.get_clock().now().nanoseconds,
                 sampling=sampling,
                 journal=journal,
-                application_state="pending" if request.apply else "not_requested",
+                application=ApplicationAttempt.sampling(bool(request.apply)),
                 message="正在启动下视相机",
             )
             if self._shadow is not None:
@@ -729,7 +721,8 @@ class CorrectionServiceNode(Node):
                 image_released = self._stop_image_capture()
                 odom_released = self._stop_odometry_capture()
                 job.resources_released = image_released and odom_released
-                job.application_state = "rejected" if job.apply_requested else "not_requested"
+                if job.apply_requested:
+                    job.application.reject_before_apply()
                 response.message = f"无法创建任务输入订阅：{exc}"
                 self._finish_job(job, success=False, message=response.message)
                 return response
@@ -943,15 +936,9 @@ class CorrectionServiceNode(Node):
                 started_ros_ns=self.get_clock().now().nanoseconds,
                 sampling=None,
                 journal=JobJournal(self.config.logging.directory, application_job_id),
-                candidate=replace(
-                    candidate,
-                    expected_extnav_revision=self._extnav.revision,
-                    application_state="unknown" if retrying_unknown else "pending",
+                application=ApplicationAttempt.for_saved(
+                    candidate, revision=self._extnav.revision, retrying_unknown=retrying_unknown,
                 ),
-                temporary_window=candidate.keyframes,
-                application_state="pending",
-                increment_window_on_apply=not candidate.saved,
-                retrying_unknown=retrying_unknown,
                 message="正在获取新鲜 raw 复算当前飞控中心跳变",
             )
             self._job = job
@@ -959,14 +946,14 @@ class CorrectionServiceNode(Node):
                 self._start_odometry_capture()
             except Exception as exc:  # noqa: BLE001 - ROS 创建实体会透传多类运行时异常
                 job.resources_released = self._stop_odometry_capture()
-                job.application_state = "rejected"
+                job.application.reject_before_apply()
                 response.message = f"无法创建短时 Odin 订阅：{exc}"
                 self._finish_job(job, success=False, message=response.message)
                 return response
             job.journal.write(
                 "apply_saved_started",
                 retry_unknown=retrying_unknown,
-                candidate=self._candidate_audit(job.candidate),
+                candidate=self._candidate_audit(job.application.snapshot().candidate),
                 window_revision=window.revision,
                 extnav_revision=self._extnav.revision,
             )
@@ -1052,9 +1039,9 @@ class CorrectionServiceNode(Node):
             resources_released = self._stop_odometry_capture() and resources_released
             job.resources_released = resources_released
 
-        if failure or not job.resources_released or job.candidate is None:
-            if job.apply_requested and not job.apply_request_sent:
-                job.application_state = "rejected"
+        if failure or not job.resources_released or job.application.snapshot().candidate is None:
+            if job.apply_requested and not job.application.snapshot().request_sent:
+                job.application.reject_before_apply()
             self._finish_job(job, success=False, message=failure or "资源未完整释放")
             return
         if job.apply_requested:
@@ -1111,11 +1098,13 @@ class CorrectionServiceNode(Node):
         try:
             self._await_fresh_odometry(job)
             with self._lock:
-                if job.candidate is None:
+                candidate = job.application.snapshot().candidate
+                if candidate is None:
                     raise RuntimeError("保存候选不存在")
-                job.candidate = self._evaluate_candidate_apply_locked(job.candidate)
-                if not job.candidate.can_apply:
-                    raise RuntimeError(job.candidate.apply_reason)
+                candidate = self._evaluate_candidate_apply_locked(candidate)
+                job.application.stage(candidate)
+                if not candidate.can_apply:
+                    raise RuntimeError(candidate.apply_reason)
         except _UserStopped:
             failure = "显式停止；应用请求尚未发出"
             job.outcome = "stopped_before_apply"
@@ -1124,7 +1113,7 @@ class CorrectionServiceNode(Node):
         finally:
             job.resources_released = self._stop_odometry_capture()
         if failure or not job.resources_released:
-            job.application_state = "rejected"
+            job.application.reject_before_apply()
             self._finish_job(job, success=False, message=failure or "Odin 订阅清理失败")
             return
         self._apply_and_finalize(job)
@@ -1327,6 +1316,7 @@ class CorrectionServiceNode(Node):
             source_job_id=job.job_id,
         )
         window = self._window.snapshot()
+        pre_registration = None
         if job.operation == CorrectionStatus.OPERATION_FIRST:
             registration = RegistrationResult(
                 valid=True,
@@ -1372,7 +1362,6 @@ class CorrectionServiceNode(Node):
             temporary_window, registration, pre_registration = build_temporary_window(
                 window.keyframes, keyframe, job.window_size, self.config.window
             )
-            job.pre_eviction_registration = pre_registration
             if not registration.valid:
                 job.journal.write(
                     "window_candidate_rejected",
@@ -1436,8 +1425,7 @@ class CorrectionServiceNode(Node):
         candidate = self._evaluate_candidate_apply_locked(candidate)
         if job.apply_requested and not candidate.can_apply:
             raise RuntimeError(candidate.apply_reason)
-        job.candidate = candidate
-        job.temporary_window = temporary_window
+        job.application.stage(candidate)
         job.journal.write(
             "candidate_frozen",
             candidate=self._candidate_audit(candidate),
@@ -1450,8 +1438,8 @@ class CorrectionServiceNode(Node):
                 if all(item.tag_id != kept.tag_id for kept in temporary_window)
             ],
             pre_eviction_registration=(
-                self._registration_audit(job.pre_eviction_registration)
-                if job.pre_eviction_registration is not None
+                self._registration_audit(pre_registration)
+                if pre_registration is not None
                 else None
             ),
             thresholds=self.config.window.__dict__,
@@ -1563,16 +1551,15 @@ class CorrectionServiceNode(Node):
 
     def _save_dry_run_and_finalize(self, job: _Job) -> None:
         """资源释放后原子保存 dry-run 窗口；不接触 extnav。"""
-        assert job.candidate is not None
+        candidate = job.application.snapshot().require_candidate()
         try:
             with self._lock:
                 self._expire_owner_locked()
                 self._raise_if_stopping(job)
                 candidate = self._commit_new_window_locked(
-                    job, job.candidate, application_state="not_requested"
+                    job, candidate, application_state="not_requested"
                 )
-                job.candidate = candidate
-                job.application_state = "not_requested"
+                job.application.record_saved(candidate)
                 job.outcome = "saved_unapplied"
         except _UserStopped:
             job.outcome = "stopped_before_commit"
@@ -1589,37 +1576,29 @@ class CorrectionServiceNode(Node):
 
     def _apply_and_finalize(self, job: _Job) -> None:
         """资源释放后提交冻结候选，并按 ACK/status/unknown 分别落账。"""
-        assert job.candidate is not None
+        application = job.application
         with self._lock:
             job.state = CorrectionStatus.STATE_APPLYING
             job.message = "资源已释放；正在提交冻结候选并等待 ACK/权威状态对账"
-            job.application_state = "pending"
-            job.candidate = replace(job.candidate, application_state="pending")
-            self._window.begin_application(job.candidate)
-        outcome = self._apply_to_extnav(job, job.candidate)
+            pending = application.begin()
+            self._window.begin_application(pending)
+        outcome = self._apply_to_extnav(job)
         success = False
         try:
             with self._lock:
-                job.application_state = outcome.state
-                job.application_confirmed_by_status = outcome.confirmed_by_status
-                job.extnav_revision = outcome.revision
-                candidate = replace(
-                    job.candidate,
-                    application_state=outcome.state,
-                    application_confirmed_by_status=outcome.confirmed_by_status,
-                )
-                job.candidate = candidate
-                if outcome.state in ("applied_ack", "applied_status"):
-                    if job.increment_window_on_apply:
+                candidate = application.resolve(outcome)
+                attempt = application.snapshot()
+                if attempt.applied():
+                    if attempt.increment_window_on_apply:
                         candidate = self._commit_new_window_locked(
                             job,
                             candidate,
                             application_state=outcome.state,
                             extnav_revision=outcome.revision,
                         )
-                        job.candidate = candidate
                     else:
-                        job.candidate = self._window.confirm_saved(candidate, outcome.revision)
+                        candidate = self._window.confirm_saved(candidate, outcome.revision)
+                    application.record_saved(candidate)
                     self._window.application_confirmed()
                     job.outcome = outcome.state
                     # 自动任务只有权威状态确认才成功；ACK 事实仍保存，不撤销已生效修正。
@@ -1635,13 +1614,7 @@ class CorrectionServiceNode(Node):
         except RuntimeError as exc:
             # extnav 已确认后本地保存失败不能伪装成未应用或自动回滚。
             with self._lock:
-                job.application_state = outcome.state
                 job.outcome = "applied_but_window_commit_failed"
-                job.candidate = replace(
-                    job.candidate,
-                    application_state=outcome.state,
-                    application_confirmed_by_status=outcome.confirmed_by_status,
-                )
                 self._window.commit_failed_after_apply()
             self._finish_job(
                 job,
@@ -1681,38 +1654,20 @@ class CorrectionServiceNode(Node):
         )
         return saved
 
-    def _apply_to_extnav(
-        self, job: _Job, candidate: WindowCandidate
-    ) -> _ApplicationOutcome:
+    def _apply_to_extnav(self, job: _Job) -> _ApplicationOutcome:
         """提交一次幂等 job；丢 ACK 后只凭新鲜权威状态有限对账。"""
-        failure_state = "unknown" if job.retrying_unknown else "rejected"
         with self._lock:
-            ready, reason = self._extnav.readiness(self.EXTNAV_STATUS_MAX_AGE_S)
-            if not ready:
-                return _ApplicationOutcome(failure_state, self._extnav.revision, reason)
-            if (
-                self._extnav.odin_session_id != candidate.odin_session_id
-                or self._extnav.revision != candidate.expected_extnav_revision
-            ):
-                state = "unknown" if job.retrying_unknown else "rejected"
-                return _ApplicationOutcome(
-                    state,
-                    self._extnav.revision,
-                    "提交前 extnav session/revision 已改变；不能强行刷新 CAS",
-                )
+            attempt = job.application.snapshot()
+            candidate = attempt.require_candidate()
+            failure = attempt.before_discovery(self._extnav, self.EXTNAV_STATUS_MAX_AGE_S)
+            if failure is not None:
+                return failure
         try:
             available = self._set_client.wait_for_service(timeout_sec=2.0)
         except Exception as exc:  # noqa: BLE001 - DDS 故障必须落为任务终态
-            return _ApplicationOutcome(
-                failure_state, candidate.expected_extnav_revision,
-                f"发现 extnav SetCorrection 服务时异常：{exc}",
-            )
+            return attempt.before_send_failure(f"发现 extnav SetCorrection 服务时异常：{exc}")
         if not available:
-            return _ApplicationOutcome(
-                failure_state,
-                candidate.expected_extnav_revision,
-                "未发现 extnav SetCorrection 服务",
-            )
+            return attempt.before_send_failure("未发现 extnav SetCorrection 服务")
         request = SetCorrection.Request()
         request.job_id = candidate.application_job_id
         request.odin_session_id = candidate.odin_session_id
@@ -1731,24 +1686,16 @@ class CorrectionServiceNode(Node):
         with self._lock:
             # Stop/release 与实际发送共用锁，避免资源清理/服务发现后的迟到 apply。
             self._expire_owner_locked()
-            if not job.apply_request_sent and (
-                job.user_stop or job.stop_event.is_set() or self._closing.is_set()
-                or job.failure_reason
-            ):
-                state = "unknown" if job.retrying_unknown else "rejected"
-                return _ApplicationOutcome(
-                    state, candidate.expected_extnav_revision, "提交前操作已停止；未发送新的 extnav 请求"
-                )
-            ready, reason = self._extnav.readiness(self.EXTNAV_STATUS_MAX_AGE_S)
-            if (
-                not ready or self._extnav.odin_session_id != candidate.odin_session_id
-                or self._extnav.revision != candidate.expected_extnav_revision
-                or self._window.snapshot().revision != job.base_window_revision
-            ):
-                state = "unknown" if job.retrying_unknown else "rejected"
-                return _ApplicationOutcome(
-                    state, self._extnav.revision, reason or "发送前 session/window/extnav revision 已改变"
-                )
+            attempt = job.application.snapshot()
+            failure = attempt.before_send(
+                self._extnav, self.EXTNAV_STATUS_MAX_AGE_S,
+                stopped=bool(
+                    job.user_stop or job.stop_event.is_set() or self._closing.is_set() or job.failure_reason
+                ),
+                window_changed=self._window.snapshot().revision != job.base_window_revision,
+            )
+            if failure is not None:
+                return failure
             try:
                 future = self._set_client.call_async(request)
             except Exception as exc:  # noqa: BLE001 - 发送抛异常不能证明远端未收到
@@ -1756,7 +1703,7 @@ class CorrectionServiceNode(Node):
                     "unknown", candidate.expected_extnav_revision,
                     f"SetCorrection 发送异常：{exc}；应用事实未知，保留 pending 对账",
                 )
-            job.apply_request_sent = True
+            job.application.mark_sent()
         job.journal.write(
             "extnav_request_sent",
             job_id=request.job_id,
@@ -1780,7 +1727,7 @@ class CorrectionServiceNode(Node):
                     candidate, f"SetCorrection 返回异常：{exc}"
                 )
             outcome = acknowledgement_outcome(
-                candidate, response, retrying_unknown=job.retrying_unknown,
+                candidate, response, retrying_unknown=attempt.retrying_unknown,
             )
             if outcome.state == "applied_ack":
                 job.journal.write(
@@ -1803,17 +1750,6 @@ class CorrectionServiceNode(Node):
             return outcome
         return self._reconcile_application(candidate, "等待 extnav ACK 超时")
 
-    def _application_matches_extnav_locked(
-        self, candidate: WindowCandidate, expected_revision: int
-    ) -> bool:
-        """复用既有 job/session/revision/数值对账，不把 ACK 当作权威状态。"""
-        extnav = self._extnav
-        return bool(
-            extnav.received_monotonic > 0.0
-            and time.monotonic() - extnav.received_monotonic <= self.EXTNAV_STATUS_MAX_AGE_S
-            and status_matches(candidate, extnav, expected_revision)
-        )
-
     def _reconcile_application(
         self, candidate: WindowCandidate, trigger: str, *, applied_revision: int | None = None
     ) -> _ApplicationOutcome:
@@ -1822,8 +1758,8 @@ class CorrectionServiceNode(Node):
         while time.monotonic() < deadline:
             with self._lock:
                 extnav = self._extnav
-                matches = self._application_matches_extnav_locked(
-                    candidate, candidate.expected_extnav_revision
+                matches = extnav.matches(
+                    candidate, candidate.expected_extnav_revision, self.EXTNAV_STATUS_MAX_AGE_S,
                 )
                 revision = extnav.revision
                 matches = matches and (applied_revision is None or revision == applied_revision)
@@ -1838,11 +1774,11 @@ class CorrectionServiceNode(Node):
         with self._lock:
             if job.failure_reason:
                 raise RuntimeError(job.failure_reason)
-            if job.user_stop and not job.apply_request_sent:
+            if job.user_stop and not job.application.snapshot().request_sent:
                 raise _UserStopped
         if (
             job.stop_event.is_set() or self._closing.is_set()
-        ) and not job.apply_request_sent:
+        ) and not job.application.snapshot().request_sent:
             raise RuntimeError("节点关闭，操作取消")
 
     def _fail_job_locked(self, job: _Job, reason: str) -> None:
@@ -1888,17 +1824,18 @@ class CorrectionServiceNode(Node):
             )
             if not success and job.outcome == "running":
                 job.outcome = "failed"
+        attempt = job.application.snapshot()
         job.journal.write(
             "job_finished",
             success=success,
             window_saved=job.window_saved,
             resources_released=job.resources_released,
-            application_state=job.application_state,
-            application_confirmed_by_status=job.application_confirmed_by_status,
-            extnav_revision=job.extnav_revision,
+            application_state=attempt.state,
+            application_confirmed_by_status=attempt.confirmed_by_status,
+            extnav_revision=attempt.revision,
             outcome=job.outcome,
             message=message,
-            candidate=self._candidate_audit(job.candidate),
+            candidate=self._candidate_audit(attempt.candidate),
         )
         self._result_pub.publish(self._make_result(job, success))
         self._service_logger.info(
@@ -1906,7 +1843,7 @@ class CorrectionServiceNode(Node):
             job.job_id,
             success,
             job.window_saved,
-            job.application_state,
+            job.application.snapshot().state,
             job.resources_released,
             job.outcome,
         )
@@ -1914,14 +1851,15 @@ class CorrectionServiceNode(Node):
         if job.shadow is not None:
             assert job.sampling is not None
             self._shadow.submit(
-                job.shadow.finish, job.journal.path, success, job.outcome, job.candidate,
+                job.shadow.finish, job.journal.path, success, job.outcome,
+                job.application.snapshot().candidate,
                 job.sampling.snapshot().quality, job.samples_accepted, *job.sampling.convergence_times(),
             )
 
     def _make_result(self, job: _Job, success: bool) -> CorrectionResult:
         """把冻结操作状态转换为接口 2.0 可靠结果。"""
         progress = job.sampling.snapshot() if job.sampling is not None else SamplingSnapshot()
-        candidate = job.candidate
+        candidate = job.application.snapshot().candidate
         message = CorrectionResult()
         message.header.stamp = self.get_clock().now().to_msg()
         message.interface_version = INTERFACE_VERSION
@@ -1934,19 +1872,20 @@ class CorrectionServiceNode(Node):
         message.success = success
         message.window_saved = job.window_saved
         message.resources_released = job.resources_released
+        attempt = job.application.snapshot()
         message.application_state = APPLICATION_TO_MESSAGE.get(
-            job.application_state, CorrectionStatus.APPLICATION_NONE
+            attempt.state, CorrectionStatus.APPLICATION_NONE
         )
-        message.application_state_text = job.application_state
-        message.application_confirmed_by_status = job.application_confirmed_by_status
-        message.applied = job.application_state in ("applied_ack", "applied_status")
+        message.application_state_text = attempt.state
+        message.application_confirmed_by_status = attempt.confirmed_by_status
+        message.applied = attempt.applied()
         message.odin_session_id = job.odin_session_id
         window = self._window.snapshot()
         message.window_revision = window.revision
         message.window_count = len(window.keyframes)
         message.window_size = window.size
         message.successful_calibrations = window.successful_calibrations
-        message.extnav_revision = job.extnav_revision
+        message.extnav_revision = attempt.revision
         fill_result_details(message, job, progress.quality, candidate)
         return message
 
@@ -1955,32 +1894,23 @@ class CorrectionServiceNode(Node):
         with self._lock:
             self._expire_owner_locked()
             job = self._job
-            if (
-                job is not None and not job.active
-                and job.application_state == "applied_ack" and job.candidate is not None
-                and self._extnav.revision == job.extnav_revision
-                and self._application_matches_extnav_locked(job.candidate, job.base_revision)
-            ):
+            if job is not None and not job.active:
                 # ACK 后稍晚到达的权威状态仍可确认，机载继续单独验证飞控融合。
-                job.application_state = "applied_status"
-                job.application_confirmed_by_status = True
-                job.candidate = replace(
-                    job.candidate, application_state="applied_status",
-                    application_confirmed_by_status=True,
+                confirmed = job.application.confirm_late(
+                    self._extnav, base_revision=job.base_revision, max_age_s=self.EXTNAV_STATUS_MAX_AGE_S,
                 )
-                self._window.confirm_by_status(job.candidate)
-                if job.outcome == "applied_ack":
-                    job.outcome = "applied_status"
-                job.journal.write("extnav_applied_status", revision=job.extnav_revision)
-                self._result_pub.publish(self._make_result(
-                    job, job.state == CorrectionStatus.STATE_SUCCEEDED
-                ))
+                if confirmed is not None:
+                    self._window.confirm_by_status(confirmed)
+                    if job.outcome == "applied_ack":
+                        job.outcome = "applied_status"
+                    job.journal.write("extnav_applied_status", revision=job.application.snapshot().revision)
+                    self._result_pub.publish(self._make_result(
+                        job, job.state == CorrectionStatus.STATE_SUCCEEDED
+                    ))
             window = self._window.snapshot()
-            candidate = (
-                job.candidate
-                if job is not None and job.active and job.candidate is not None
-                else window.current_candidate()
-            )
+            candidate = job.application.snapshot().candidate if job is not None and job.active else None
+            if candidate is None:
+                candidate = window.current_candidate()
             message = CorrectionStatus()
             message.tag_search_protocol = 1
             message.header.stamp = self.get_clock().now().to_msg()
@@ -2005,10 +1935,11 @@ class CorrectionServiceNode(Node):
             self._fill_candidate_status(message, candidate)
             if job is not None:
                 # 最近 job 的应用证据不能来自前一轮保存候选。
-                message.application_state = APPLICATION_TO_MESSAGE[job.application_state]
-                message.application_state_text = job.application_state
-                message.application_confirmed_by_status = job.application_confirmed_by_status
-                message.extnav_applied = job.application_state in ("applied_ack", "applied_status")
+                attempt = job.application.snapshot()
+                message.application_state = APPLICATION_TO_MESSAGE[attempt.state]
+                message.application_state_text = attempt.state
+                message.application_confirmed_by_status = attempt.confirmed_by_status
+                message.extnav_applied = attempt.applied()
             if self._resource_fault:
                 message.last_error = self._resource_fault
                 message.message = f"资源故障：{self._resource_fault}"
