@@ -12,6 +12,7 @@ namespace
 {
 // A short visible strip cannot constrain the direction at the far end of a route.
 constexpr double kMinimumSpan = 0.45;
+constexpr double kMinimumLeg = .02;  // Minimum horizontal length for a direction, in metres.
 constexpr double kMinimumPositionQuality = 0.5;
 constexpr double kMaxCaptureDistance = .55;  // Plausible motion between exposure and receipt in metres.
 constexpr double kMaxAngle = 25. * 3.141592653589793 / 180.;
@@ -109,7 +110,7 @@ void Reference::prepare(Input & in)
 {
   observe_raw(in);
   const Vec2 delta = in.goal - in.start;
-  const Vec2 axis = delta.norm() > .02 ? Vec2(delta.normalized()) : Vec2::Zero();
+  const Vec2 axis = delta.norm() > kMinimumLeg ? Vec2(delta.normalized()) : Vec2::Zero();
   const bool changed = task_ != in.task || segment_ != in.segment;
   // A new origin or direction invalidates old station coordinates even on the same leg.
   const bool retargeted = !changed && (start_ != in.start || !axis_.isApprox(axis));
@@ -252,8 +253,11 @@ Adjustment Reference::apply(
   out.uncertainty = mapping.uncertainty;
   // A position step is already at the endpoint. Estimate its lateral correction at the
   // actual station until braking, then settle to the same mapped endpoint as a profile.
-  const double current = (out.station - mapping.origin.x()) / (1. + mapping.rate.x());
-  out.task_offset = mapping.offset(step && !ending_ ? current : station);
+  const auto offset_at = [&](const Mapping & map, double generated, double measured) {
+      const double current = (measured - map.origin.x()) / (1. + map.rate.x());
+      return map.offset(step && !ending_ ? current : generated);
+    };
+  out.task_offset = offset_at(mapping, station, out.station);
   out.goal = mapping.endpoint(start_, in.goal, axis_);
   out.observed_goal = out.goal;
   if (in.observed) {
@@ -264,16 +268,18 @@ Adjustment Reference::apply(
       live.start = in.observed->start;
       live.goal = in.observed->goal;
       const Vec2 delta = live.goal - live.start;
-      if (delta.norm() <= .02) {
+      if (!delta.allFinite() || delta.norm() <= kMinimumLeg) {
         out.guard = true;
         out.reason = "巡线任务坐标基准失效";
         return out;
       }
       const Vec2 direction = delta.normalized();
       const auto projection = frame_.project(live, direction);
-      if (!projection.fault.empty()) {
+      const auto offset = offset_at(projection, direction.dot(nominal - live.start),
+        direction.dot(vehicle - live.start));
+      if (!projection.fault.empty() || std::abs(offset.y()) > kMaxTotal) {
         out.guard = true;
-        out.reason = projection.fault;
+        out.reason = projection.fault.empty() ? "巡线参考超出验证范围" : projection.fault;
         return out;
       }
       out.observed_goal = projection.endpoint(live.start, live.goal, direction);
