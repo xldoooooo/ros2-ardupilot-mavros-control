@@ -34,7 +34,9 @@ class OnboardMedia:
         self.queue.start()
         self._session_ids = {record['session_id'] for record in self.queue.records()}
         self.session = None
-        events = [record for record in self.queue.records() if record['kind'] == 'event']
+        # Cache deletions can refer to much older flights and are not session notices.
+        events = [record for record in self.queue.records() if record['kind'] == 'event'
+                  and record.get('event') in {'session_start', 'session_end', 'session_landed'}]
         self._last_session = ({**events[-1]['metadata'], 'session_id': events[-1]['session_id']}
                               if events else None)
         self._delivery_terminal = set()
@@ -172,6 +174,9 @@ class OnboardMedia:
                    'upload_records': self.queue.summary()}
         if not payload.get('session_id'):
             return
+        if action == 'update' and payload.get('ended_at') is not None:
+            # A receiver that missed the end would otherwise reopen this session.
+            payload['action'] = 'end'
         try:
             request = Request(self.settings['ground_api'].rstrip('/') + '/api/session',
                               json.dumps(payload).encode(), {'Content-Type': 'application/json'})
