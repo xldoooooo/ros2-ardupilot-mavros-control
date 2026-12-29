@@ -55,7 +55,7 @@ def generate_launch_description():
         ],
     )
 
-    # 仿真使用本地域 MAVROS；实机由启动器切换到地面站聚合位姿，避免远端重复订阅。
+    # 默认使用本地域 MAVROS。独立启动时可显式指定地面站聚合位姿，避免远端重复订阅。
     pose_to_tf = Node(
         package='guided_sim',
         executable='pose_to_tf.py',
@@ -82,7 +82,7 @@ def generate_launch_description():
         name='ground_station_waypoint_preview_rviz',
         output='screen',
         arguments=['-d', rviz_config],
-        # 该 launch 仅含预览节点。窗口关闭时一并退出，避免地面站复用空启动器。
+        # 该 launch 仅含预览节点。窗口关闭时一并退出，避免辅助节点残留。
         on_exit=[Shutdown(reason='RViz preview exited')],
     )
 

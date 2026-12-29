@@ -71,6 +71,8 @@ from tests import run
         ("tests/support/output_order.cpp", {"flight"}),
         ("src/onboard_control/src/tracking_diagnostics.cpp", {"flight"}),
         ("scripts/diagnostics/analyze_hover.py", {"flight"}),
+        ("scripts/diagnostics/runtime_plan.sh", {"runtime"}),
+        ("scripts/diagnostics/runtime_sources.py", {"runtime"}),
         ("src/onboard_control/src/navigation_frame.cpp", {"flight", "waypoints", "odometry-chain"}),
         ("src/onboard_control/src/navigation_state.cpp", {"flight", "waypoints", "odometry-chain"}),
         ("src/onboard_control/include/onboard_control/navigation_state.hpp", {"flight", "waypoints", "odometry-chain"}),

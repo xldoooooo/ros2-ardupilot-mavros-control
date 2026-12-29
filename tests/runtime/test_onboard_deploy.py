@@ -608,6 +608,76 @@ test_workspace
                 "onboard_control", "correction_service", "avoidance_bridge"}
     assert consumers["build"] == consumers["test"]
     assert expected <= consumers["build"]
+    # Freeze original order, option boundaries and result invocation before sharing the lists.
+    selection = ("--base-paths src correction_service --packages-select guided_interfaces "
+                 "correction_interfaces correction_native onboard_control correction_service "
+                 "avoidance_bridge").split()
+    assert commands == [
+        [],  # Odin builder has no arguments.
+        ["-m", "colcon", "build", *selection, "--cmake-force-configure", "--cmake-args",
+         "-DCMAKE_BUILD_TYPE=Release", "-DAMENT_CMAKE_SYMLINK_INSTALL=OFF",
+         f"-DPython3_EXECUTABLE={tmp_path}/.venv/bin/python"],
+        ["-m", "colcon", "test", *selection, "--event-handlers", "console_direct+"],
+        ["test-result", "--verbose"],
+    ]
+
+
+def test_onboard_dependency_error_stops_before_ros_probes(tmp_path):
+    """A missing development library must stop the original full check at its first failure."""
+    result = run_bash('''
+source "$WORKSPACE_SCRIPT" --help >/dev/null
+source_underlay() { :; }
+require_command() { :; }
+pkg-config() { echo "$*"; return 9; }
+ros2() { exit 99; }
+check_dependencies
+''', dict(os.environ, ONBOARD_WORKSPACE=str(tmp_path), WORKSPACE_SCRIPT=str(WORKSPACE_SCRIPT)))
+    assert result.returncode == 1
+    assert result.stdout == "--exists opencv4 pcl_common yaml-cpp libusb-1.0 openssl\n"
+    assert result.stderr == ("[onboard-workspace] ERROR: Odin development libraries are missing; "
+                             "run setup_onboard_dependencies.sh\n")
+
+
+def test_independent_bridge_build_uses_two_workspaces_in_order(tmp_path):
+    """Run only temporary shell substitutes for ROS, dependency installation and colcon."""
+    planner = tmp_path / "planner"
+    library = tmp_path / "scripts/lib"
+    library.mkdir(parents=True)
+    (library / "runtime_common.bash").write_text(textwrap.dedent("""
+        runtime_detect_ros_setup() { echo fake; }
+        runtime_source_setup() { echo "setup $1"; }
+        dpkg-query() { echo 'install ok installed'; }
+        colcon() { echo "$PWD $*"; }
+    """))
+    (library / "build_dependencies.bash").write_text(
+        (PROJECT_ROOT / "scripts/lib/build_dependencies.bash").read_text())
+
+    def invoke():
+        return subprocess.run(
+            ["/bin/bash", DEPLOY_DIR / "build_avoidance.sh"], text=True, capture_output=True,
+            env={"ONBOARD_WORKSPACE": str(tmp_path), "AVOIDANCE_WORKSPACE": str(planner),
+                 "PATH": str(tmp_path)},
+        )
+
+    missing = invoke()
+    assert missing.returncode == 1
+    assert missing.stdout == "setup fake\n"
+    assert missing.stderr == f"Missing standalone planner checkout: {planner}\n"
+    for package in ("path_planning", "path_searching"):
+        (planner / package).mkdir(parents=True)
+    result = invoke()
+    assert result.returncode == 0, result.stderr
+    flags = ("--parallel-workers 2 --cmake-force-configure --cmake-args "
+             "-DCMAKE_BUILD_TYPE=Release -DAMENT_CMAKE_SYMLINK_INSTALL=OFF")
+    assert result.stdout.splitlines() == [
+        "setup fake",
+        f"{planner} build --base-paths path_searching path_planning "
+        f"--packages-select path_searching path_planning {flags}",
+        f"setup {planner}/install/setup.bash",
+        f"{tmp_path} build --base-paths src --packages-select guided_interfaces "
+        f"correction_interfaces avoidance_bridge onboard_control guided_sim {flags}",
+        "Native avoidance and consuming controller build complete; no component was started.",
+    ]
 
 
 @pytest.mark.integration
@@ -823,7 +893,9 @@ def test_ground_setup_is_checkout_relative_and_never_contacts_hardware() -> None
     script = GROUND_SETUP.read_text(encoding="utf-8")
     assert "runtime_detect_ros_setup" in script
     assert 'project_root}/.venv' in script
-    assert "guided_interfaces onboard_control guided_sim" in script
+    assert '"${GROUND_BUILD_PACKAGES[@]}"' in script
+    assert "guided_interfaces onboard_control guided_sim" in (
+        PROJECT_ROOT / "scripts/lib/build_dependencies.bash").read_text()
     assert "--symlink-install" not in script
     assert "ground_station.py --check-environment" in script
     assert "[ground-setup]" in script
@@ -871,7 +943,8 @@ def test_ground_setup_only_needs_built_in_preview_dependencies(tmp_path) -> None
             [[ "$3" != "$MISSING" ]]
         }
     """)
-    write_script("scripts/lib/build_dependencies.bash", """
+    write_script("scripts/lib/build_dependencies.bash",
+                 (PROJECT_ROOT / "scripts/lib/build_dependencies.bash").read_text() + """
         build_ensure_control_dependencies() { :; }
         build_ensure_correction_dependencies() { :; }
     """)
@@ -880,8 +953,8 @@ def test_ground_setup_only_needs_built_in_preview_dependencies(tmp_path) -> None
     # 限定 PATH，确保测试不会调用真实安装器、系统 Python 或 ROS。
     commands = tmp_path / "bin"
     commands.mkdir()
-    for name in ("dirname", "nproc"):
-        (commands / name).symlink_to("/usr/bin/" + name)
+    (commands / "dirname").symlink_to("/usr/bin/dirname")
+    write_script("bin/nproc", "echo 6")
     for name in ("colcon", "cmake", "g++", "python3", "ffmpeg", "ffprobe", "v4l2-ctl", "mediamtx"):
         (commands / name).symlink_to("/bin/true")
 
@@ -900,10 +973,27 @@ def test_ground_setup_only_needs_built_in_preview_dependencies(tmp_path) -> None
     assert "ground_station.py --check-environment" in result.stdout
     assert "start_ground_v5.sh" in result.stdout
     assert run_setup("--ui", "v5", missing="tf2_ros").returncode == 1
-    assert run_setup(missing="rviz2").returncode == 0
+    default = run_setup(missing="rviz2")
+    assert default.returncode == 0, default.stderr
     assert probes.read_text().splitlines() == ["tf2_ros"]
-    assert run_setup(missing="tf2_ros").returncode == 1
+    missing = run_setup(missing="tf2_ros")
+    assert missing.returncode == 1
+    assert missing.stderr.splitlines() == [
+        "[ground-setup] missing ROS packages: tf2_ros",
+        "[ground-setup] install their jazzy packages after review, then rerun",
+    ]
     assert run_setup("--ui", "legacy").returncode == 2
+    assert not probes.read_text()
+    selection = ("--packages-select guided_interfaces onboard_control guided_sim "
+                 "correction_interfaces correction_native correction_service")
+    for completed in (result, default, run_setup()):
+        assert completed.returncode == 0, completed.stderr
+        assert [line for line in completed.stdout.splitlines() if line.startswith("-m colcon")] == [
+            f"-m colcon build {selection} --parallel-workers 6 --cmake-args "
+            f"-DCMAKE_BUILD_TYPE=Release -DPython3_EXECUTABLE={tmp_path}/.venv/bin/python3",
+            f"-m colcon test {selection} --event-handlers console_direct+",
+            "-m colcon test-result --verbose",
+        ]
     assert run_setup("--ui", "unknown").returncode == 2
     assert not probes.read_text()
 

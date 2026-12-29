@@ -70,9 +70,8 @@ echo "[ground-setup] MediaMTX ${mediamtx_version}"
 cd "${project_root}"
 ./src/onboard_control/deploy/onboard_workspace.sh deps-check
 
-required_packages=(tf2_ros)
 missing_packages=()
-for package in "${required_packages[@]}"; do
+for package in "${GROUND_ROS_PACKAGES[@]}"; do
   ros2 pkg prefix "${package}" >/dev/null 2>&1 || missing_packages+=("${package}")
 done
 if ((${#missing_packages[@]} > 0)); then
@@ -90,15 +89,13 @@ fi
 echo "[ground-setup] GPU video driver setup: video_service/deploy/GROUND_VIDEO_DEPLOYMENT.md"
 
 "${project_root}/.venv/bin/python3" -m colcon build \
-  --packages-select \
-    guided_interfaces onboard_control guided_sim correction_interfaces correction_native correction_service \
+  --packages-select "${GROUND_BUILD_PACKAGES[@]}" \
   --parallel-workers "$(nproc)" \
   --cmake-args -DCMAKE_BUILD_TYPE=Release -DPython3_EXECUTABLE="${project_root}/.venv/bin/python3"
 
 runtime_source_setup "${project_root}/install/setup.bash"
 "${project_root}/.venv/bin/python3" -m colcon test \
-  --packages-select \
-    guided_interfaces onboard_control guided_sim correction_interfaces correction_native correction_service \
+  --packages-select "${GROUND_BUILD_PACKAGES[@]}" \
   --event-handlers console_direct+
 "${project_root}/.venv/bin/python3" -m colcon test-result --verbose
 
