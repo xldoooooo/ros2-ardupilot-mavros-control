@@ -53,13 +53,14 @@ class OnboardMedia:
 
     # Notification failures and queue/stream status recover independently.
     _notice_error = ''
+    _recovery_error = ''
     _foreign_sessions = frozenset()
 
     @property
     def error(self):
         """Show the current notice even if an older upload still needs attention."""
         history = FOREIGN_HISTORY_WARNING if self._foreign_sessions else ''
-        return '；'.join(filter(None, (self._notice_error, self._worker_error, history)))
+        return '；'.join(filter(None, (self._notice_error, self._worker_error, history, self._recovery_error)))
 
     @error.setter
     def error(self, message):
@@ -88,8 +89,15 @@ class OnboardMedia:
         # Cache deletions can refer to much older flights and are not session notices.
         events = [record for record in records if record['kind'] == 'event' and self._owns_record(record)
                   and record.get('event') in {'session_start', 'session_end', 'session_landed'}]
-        self._last_session = ({**events[-1]['metadata'], 'session_id': events[-1]['session_id']}
-                              if events else None)
+        # A legacy summary alone cannot open or close a recording on the receiver.
+        local = {record['session_id'] for record in records if record.get('aircraft_id') == self.aircraft_id}
+        self._last_session = None
+        for event in reversed(events):
+            if event['session_id'] not in local:
+                self._recovery_error = '旧录像会话归属不明，已跳过该航次恢复'
+                continue
+            self._last_session = {**event['metadata'], 'session_id': event['session_id']}
+            break
         self._delivery_terminal = set()
         self._delivery_poll_offset = 0
         self.error = ''
