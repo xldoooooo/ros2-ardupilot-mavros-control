@@ -456,22 +456,29 @@ class GroundMedia:
             with self.lock:
                 self._jobs.pop(record_id, None)
 
-    def _start_stream(self, session):
-        """Write encoded packets to the recording from the first frame while publishing RTSP."""
-        aircraft = session['aircraft_id']
-        if self.stop.is_set():
-            return
+    def _relay_released(self, aircraft):
+        """A timed-out stop must keep both the RTSP path and the staging file until exit."""
         previous = self._closing_relays.get(aircraft)
         if previous:
             relay, task = previous
-            # A timed-out close retains ownership. Only a confirmed late exit may
-            # release this aircraft's RTSP path, never another aircraft's capture.
-            if not task.done() or relay.poll() is None:
-                return
-            if self._processes.get(relay) and _relay_group_exists(relay.pid):
-                return
+            try:
+                if not task.done() or relay.poll() is None:
+                    return False
+                if self._processes.get(relay) and _relay_group_exists(relay.pid):
+                    return False
+            except OSError:
+                # The failed stop is already reported. Keep ownership and allow other deliveries.
+                return False
             self._closing_relays.pop(aircraft)
             self._processes.pop(relay, None)
+            self.store.release_recording(relay)
+        return True
+
+    def _start_stream(self, session):
+        """Write encoded packets to the recording from the first frame while publishing RTSP."""
+        aircraft = session['aircraft_id']
+        if self.stop.is_set() or not self._relay_released(aircraft):
+            return
         base = f"rtsp://127.0.0.1:{self.config.get('rtsp_port', 8554)}/{aircraft}"
         session['output'] = base + '/rectified'
         metadata = {**session['metadata'], 'processing': session['options']}
@@ -490,6 +497,7 @@ class GroundMedia:
             self.store.update(record_id, state='error', error=f'去畸变中继启动失败：{exc}')
             raise
         session['record_id'] = record_id
+        self.store.hold_recording(session['relay'], record_id)
 
     def _paths(self):
         """Read ready MediaMTX paths from the loopback control API."""
@@ -595,6 +603,7 @@ class GroundMedia:
             if not reason:
                 self._processes.pop(relay, None)
                 self._closing_relays.pop(aircraft, None)
+                self.store.release_recording(relay)
             if snapshot['record_id']:
                 self._commit_fragment(snapshot, reason)
 
@@ -713,6 +722,9 @@ class GroundMedia:
         with self.lock:
             if self.stop.is_set():
                 return
+            # Reclaim late exits even when this aircraft never starts another session.
+            for aircraft in tuple(self._closing_relays):
+                self._relay_released(aircraft)
             self._retry_fragments()
             records = self.store.records()
             for delivery in list(self._deliveries.values()):
@@ -1042,6 +1054,7 @@ class GroundMedia:
             try:
                 if relay_group:
                     stop_process(process, RELAY_STOP_SECONDS, relay_group=True)
+                    self.store.release_recording(process)
                 else:
                     stop_process(process)
                 self._processes.pop(process, None)

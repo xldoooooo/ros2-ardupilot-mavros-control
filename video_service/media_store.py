@@ -74,6 +74,7 @@ class MediaStore:
         self.stopped_sessions = set()
         # Receipts survive restart, actual file users do not.
         self._remote_uploads = set()
+        self._recording_writers = {}
         for name in ('inbox', 'internal', 'public', 'ack', 'staging'):
             (self.root / name).mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(self.root / 'media.sqlite3', check_same_thread=False)
@@ -411,9 +412,20 @@ class MediaStore:
                 with self.lock:
                     self._remote_uploads.remove(record_id)
 
+    def hold_recording(self, writer, record_id):
+        """A cancelled delivery can be terminal while its writer still owns the file."""
+        with self.lock:
+            self._recording_writers[writer] = record_id
+
+    def release_recording(self, writer):
+        """Release only the confirmed writer, independent of any replacement session."""
+        with self.lock:
+            self._recording_writers.pop(writer, None)
+
     def _in_use(self, record):
-        """Check both processing and remote use while holding the store lock."""
-        return record['state'] in ACTIVE_STATES or record['id'] in self._remote_uploads
+        """Check processing, recording and remote use while holding the store lock."""
+        return (record['state'] in ACTIVE_STATES or record['id'] in self._remote_uploads
+                or record['id'] in self._recording_writers.values())
 
     def delete(self, record_id):
         """Remove a completed record's media and retain its deletion history."""
