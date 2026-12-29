@@ -169,3 +169,23 @@ void free_function() { task_.finish(); }
     assert cpp["owner_calls"]["task_"] == {
         "begin": {"start"}, "current": {"start", "update"}, "next": {"update"},
     }
+
+
+def test_source_graph_resolves_python_reexports_and_local_cpp_headers_only():
+    module = "correction_service/correction_service/"
+    header = "src/onboard_control/include/onboard_control/state.hpp"
+    graph = audit({
+        module + "__init__.py": "from .state import Snapshot",
+        module + "state.py": "from dataclasses import dataclass",
+        module + "service.py": "from correction_service import Snapshot\nfrom . import state",
+        module + "adapter.py": "from .service import Runner",
+        NODE_HEADER: '#include "onboard_control/state.hpp"',
+        header: '#include <vector>',
+        "sample.cpp": '#include "onboard_control/onboard_control_node.hpp"',
+    })["dependencies"]
+    assert graph[module + "adapter.py"] == {module + "service.py"}
+    assert graph[module + "service.py"] == {module + "__init__.py", module + "state.py"}
+    assert graph[module + "__init__.py"] == {module + "state.py"}
+    assert not graph[module + "state.py"]
+    assert graph["sample.cpp"] == {NODE_HEADER} and graph[NODE_HEADER] == {header}
+    assert not graph[header]
