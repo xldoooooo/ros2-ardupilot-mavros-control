@@ -20,7 +20,7 @@ def test_onboard_reports_telemetry_and_confirms_origin_and_land() -> None:
     import rclpy
     from geographic_msgs.msg import GeoPointStamped
     from geometry_msgs.msg import PoseStamped, TwistStamped
-    from mavros_msgs.msg import State
+    from mavros_msgs.msg import ExtendedState, State
     from mavros_msgs.srv import CommandLong, MessageInterval, SetMode
     from rclpy.context import Context
     from rclpy.executors import SingleThreadedExecutor
@@ -58,6 +58,7 @@ def test_onboard_reports_telemetry_and_confirms_origin_and_land() -> None:
     latched_qos.durability = DurabilityPolicy.TRANSIENT_LOCAL
 
     states = node.create_publisher(State, "/truth_mavros/state", 10)
+    landing = node.create_publisher(ExtendedState, "/truth_mavros/extended_state", 10)
     poses = node.create_publisher(
         PoseStamped, "/truth_mavros/local_position/pose", sensor_qos
     )
@@ -389,6 +390,9 @@ def test_onboard_reports_telemetry_and_confirms_origin_and_land() -> None:
         assert not any(result.command == "land" and result.final for result in results)
 
         publish_state(False)
+        assert spin_until(lambda: not statuses[-1].armed and statuses[-1].autopilot_mode == "LAND")
+        assert not any(result.command == "land" and result.final for result in results)
+        landing.publish(ExtendedState(landed_state=ExtendedState.LANDED_STATE_ON_GROUND))
         assert spin_until(
             lambda: any(
                 result.command == "land"
