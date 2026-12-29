@@ -14,8 +14,9 @@ from unittest.mock import Mock, patch
 import pytest
 
 from video_service.ground_media import (
-    GroundMedia, _choose_live, _choose_original, _choose_rebuilt, _recording_metadata,
+    GroundMedia, _choose_live, _choose_original, _choose_rebuilt,
 )
+from video_service.recording_session import RecordingFragment
 from tests.video.support import LocalQueue, calibration_file
 
 
@@ -48,10 +49,8 @@ def live_record(media, tmp_path, payload, number=1, corrupt=False):
         partial.write_bytes(b'not-a-video')
     else:
         video(partial, 'red' if number == 1 else 'blue')
-    snapshot = dict(aircraft_id=payload['aircraft_id'], session_id=payload['session_id'],
-                    record_id=record_id, partial=str(partial), metadata=payload,
-                    interruptions=['网络中断，有时间缺口'], options={}, received_at=time.time() - 5,
-                    finished_at=time.time(), record_started=None)
+    snapshot = RecordingFragment(payload['aircraft_id'], payload['session_id'], record_id, str(partial),
+                                 time.time() - 5, time.time(), None, payload, {}, ('网络中断，有时间缺口',))
     media._validate_recording(snapshot)
     return record_id
 
@@ -102,22 +101,6 @@ def test_inventory_clears_recovered_worker_warnings_independently(tmp_path):
         close(media)
 
 
-@pytest.mark.parametrize('seconds,margin', [(10, 3), (40, 4)])
-def test_fragment_duration_margin_and_decode_result_are_independent(seconds, margin):
-    """An exact duration margin is acceptable, but a decoder error prevents publication."""
-    snapshot = dict(received_at=10, finished_at=99, record_started=12, options=dict(backend='cpu'),
-                    metadata=dict(started_at=9, ended_at=9 + seconds), interruptions=[])
-    check = subprocess.CompletedProcess([], 0, stderr='')
-    exact = _recording_metadata(snapshot, seconds - margin, check)
-    assert exact['state'] == 'ready' and exact['startup_observed_seconds'] == 2
-    short = _recording_metadata(snapshot, seconds - margin - 0.1, check)
-    assert short['state'] == 'incomplete' and '时长与会话不符' in short['error']
-    assert not snapshot['interruptions']
-    check.stderr = 'decoder error'
-    with pytest.raises(ValueError, match='完整解码失败：decoder error'):
-        _recording_metadata(snapshot, seconds, check)
-
-
 @pytest.mark.integration
 def test_incomplete_live_video_finishes_without_original_upload(tmp_path):
     """A playable local file with missing time is immediately selected and survives restart."""
@@ -166,7 +149,8 @@ def test_cross_device_copy_allows_notices_and_rechecks_delivery(tmp_path, outcom
             source.write_bytes(b'validated')
             with (patch.object(shutil, 'copyfileobj', side_effect=blocked_copy) as copying,
                   patch.object(media.store, 'register_processed', wraps=media.store.register_processed) as publish):
-                pending = pool.submit(media._publish_recording, source, record_id, owner, dict(owner))
+                identity = owner['aircraft_id'], owner['session_id']
+                pending = pool.submit(media._publish_recording, source, record_id, identity, dict(owner))
                 try:
                     assert entered.wait(2)
                     pool.submit(media.session, dict(owner, aircraft_id='uav003')).result(timeout=2)

@@ -92,8 +92,8 @@ def _start_writer(media, mode):
     media.session(dict(notice, action='start'))
     session = media.sessions['uav002']
     media._start_stream(session)
-    process = session['relay']
-    target = Path(session['partial'])
+    process = session.relay
+    target = Path(session.partial)
     deadline = time.monotonic() + 10
     while not target.with_suffix('.pid').is_file():
         assert process.poll() is None and time.monotonic() < deadline
@@ -104,7 +104,7 @@ def _start_writer(media, mode):
     def submit(_validate, snapshot):
         """Record the exact instant at which the catalog releases the file to validation."""
         observed.append((Path(f'/proc/{pid}').exists(), target.with_suffix('.done').exists(),
-                         target.read_bytes(), snapshot['interruptions']))
+                         target.read_bytes(), snapshot.interruptions))
 
     media.workers.submit = Mock(side_effect=submit)
     return dict(notice, action='end'), process, observed
@@ -117,7 +117,7 @@ def test_validation_waits_for_relay_writer(media, delay):
     end, process, observed = _start_writer(media, delay)
     media.session(end)
     _wait_for(lambda: observed, timeout=30)
-    assert observed == [(False, True, b'open:closed', [])]
+    assert observed == [(False, True, b'open:closed', ())]
     assert process.returncode == 0
     assert process.stdin is None or process.stdin.closed
 
@@ -169,11 +169,11 @@ def test_unconfirmed_worker_shutdown_blocks_validation_and_allows_fallback(media
     with media.lock:
         session = media.sessions['uav002']
         media._poll_stream('uav002', session, {'uav002/raw': {}})
-        assert session['relay'] is None
+        assert session.relay is None
         process.poll.return_value = -9
         media._spawn.return_value = Mock()
         media._poll_stream('uav002', session, {'uav002/raw': {}})
-        assert session['relay'] is media._spawn.return_value
+        assert session.relay is media._spawn.return_value
 
 
 def test_plain_media_service_stop_does_not_signal_a_group(media, monkeypatch):
@@ -227,7 +227,7 @@ def test_slow_shutdown_does_not_serialize_aircraft_or_overlap_restarts(media, ac
             media.session(next_start)
             with media.lock:
                 media._poll_stream('uav002', media.sessions['uav002'], {'uav002/raw': {}})
-            assert media.sessions['uav002']['relay'] is None
+            assert media.sessions['uav002'].relay is None
             assert 'uav003' in media.sessions
             media._finalize_uploaded_videos()
             assert media.delivery_status('uav002', 'old')['state'] == ('failed' if action == 'fail' else 'waiting')
@@ -238,7 +238,7 @@ def test_slow_shutdown_does_not_serialize_aircraft_or_overlap_restarts(media, ac
     def restarted():
         with media.lock:
             media._poll_stream('uav002', media.sessions['uav002'], {'uav002/raw': {}})
-            return media.sessions['uav002']['relay'] is not None
+            return media.sessions['uav002'].relay is not None
 
     _wait_for(restarted)
     assert media._spawn.call_count == 2
@@ -247,7 +247,7 @@ def test_slow_shutdown_does_not_serialize_aircraft_or_overlap_restarts(media, ac
     else:
         _wait_for(lambda: media._validate_recording.called)
         snapshot, = media._validate_recording.call_args.args
-        assert snapshot['session_id'] == 'old'
+        assert snapshot.session_id == 'old'
 
 
 def test_failure_during_close_never_restores_processing_or_submits_validation(media):
@@ -274,7 +274,7 @@ def test_failed_delivery_protects_staging_until_writer_exits(media, action, remo
     """Terminal failure does not make an open staging file reclaimable."""
     end, entered, release = _blocked_writer(media)
     session = media.sessions['uav002']
-    record_id, target = session['record_id'], Path(session['partial'])
+    record_id, target = session.record_id, Path(session.partial)
     target.write_bytes(b'open')
     media.store.max_bytes = 1
     try:
@@ -285,7 +285,7 @@ def test_failed_delivery_protects_staging_until_writer_exits(media, action, remo
         assert entered.wait(2)
         media.session(dict(end, action='start', session_id='new'))
         media.fail_delivery(dict(end, error='duplicate'))
-        assert media.sessions['uav002']['session_id'] == 'new'
+        assert media.sessions['uav002'].session_id == 'new'
         assert media.store.get(record_id)['state'] == 'error'
         if removal == 'delete':
             with pytest.raises(ValueError, match='active media'):
@@ -308,8 +308,8 @@ def test_unconfirmed_exit_protects_staging_until_a_late_exit(media, failure, mon
     end, _, release = _blocked_writer(media)
     release.set()
     old = media.sessions['uav002']
-    relay, record_id = old['relay'], old['record_id']
-    target = Path(old['partial'])
+    relay, record_id = old.relay, old.record_id
+    target = Path(old.partial)
     target.write_bytes(b'open')
     media.store.max_bytes = 1
     with monkeypatch.context() as fault:
@@ -337,7 +337,7 @@ def test_unconfirmed_exit_protects_staging_until_a_late_exit(media, failure, mon
 def test_cancelled_relay_keeps_the_real_writer_file_until_confirmed_exit(media):
     """Check actual file ownership through the supervisor's delayed close."""
     end, process, observed = _start_writer(media, 0.8)
-    target = Path(media.sessions['uav002']['partial'])
+    target = Path(media.sessions['uav002'].partial)
     media.store.max_bytes = 1
     media.session(end)
     media.fail_delivery(dict(end, error='cancelled'))
@@ -356,7 +356,7 @@ def test_shutdown_releases_only_confirmed_writers(media, recovered, monkeypatch)
     end, _, release = _blocked_writer(media)
     release.set()
     session = media.sessions['uav002']
-    relay, record_id = session['relay'], session['record_id']
+    relay, record_id = session.relay, session.record_id
     media._processes[relay] = True
     stopped = Mock(side_effect=[OSError('reap failed'), '' if recovered else OSError('stuck'), ''])
     monkeypatch.setattr(ground_media, 'stop_process', stopped)
@@ -420,7 +420,7 @@ def test_one_stream_snapshot_uses_one_notice_age(media):
         clock.time.return_value = 1000.0
         for aircraft, age in [('uav002', 31), ('uav003', 29)]:
             media.session(dict(aircraft_id=aircraft, session_id='round', action='start'))
-            media.sessions[aircraft]['last_seen'] -= age
+            media.sessions[aircraft].last_seen -= age
         finish = media._finish
 
         def delayed(*args):
@@ -438,7 +438,7 @@ def test_monitor_reserves_supervisor_pid_until_cleanup_and_freezes_backend(media
     """A failed GPU round must not be tagged as the following CPU retry."""
     _end, process, observed = _start_writer(media, 'crash')
     session = media.sessions['uav002']
-    session['options']['backend'] = 'intel'
+    session.options['backend'] = 'intel'
     process.kill()
     os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT)
     stop = ground_media.stop_process
@@ -454,15 +454,15 @@ def test_monitor_reserves_supervisor_pid_until_cleanup_and_freezes_backend(media
     _wait_for(lambda: observed)
     assert codes == [None] and process.returncode == -signal.SIGKILL
     assert observed[0][0] is False
-    assert session['options']['backend'] == 'cpu'
-    assert media.workers.submit.call_args.args[1]['options']['backend'] == 'intel'
+    assert session.options['backend'] == 'cpu'
+    assert media.workers.submit.call_args.args[1].options['backend'] == 'intel'
 
 
 @pytest.mark.integration
 def test_failure_reaps_dead_supervisors_writer_without_waiting_for_service_close(media):
     """A failure must clean an orphan immediately and never hand the file to validation."""
     end, process, observed = _start_writer(media, 'crash')
-    target = Path(media.sessions['uav002']['partial'])
+    target = Path(media.sessions['uav002'].partial)
     pid = int(target.with_suffix('.pid').read_text())
     process.kill()
     process.wait(timeout=5)
@@ -479,7 +479,7 @@ def test_reaped_supervisor_number_cannot_authorize_killing_an_unrelated_group(me
     media.relay_command = lambda *_: [sys.executable, '-c', 'pass']
     media.session(dict(notice, action='start'))
     media._start_stream(media.sessions['uav002'])
-    relay = media.sessions['uav002']['relay']
+    relay = media.sessions['uav002'].relay
     relay.wait(timeout=5)
     relay.pid = 99999999
     signal_group = Mock()

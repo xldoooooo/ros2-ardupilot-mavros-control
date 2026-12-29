@@ -159,13 +159,13 @@ def test_old_failure_and_relay_retry_spare_another_aircraft_upload(tmp_path, ftp
                 dict(session_id='old', kind='video', state='unavailable', cache_state='missing')]))
             media._finalize_uploaded_videos()
             assert media.store.stopped_sessions == {('uav002', 'old')}
-            assert media.sessions['uav002']['relay'] is retry and media.sessions['uav003']['relay'] is healthy
+            assert media.sessions['uav002'].relay is retry and media.sessions['uav003'].relay is healthy
             media.store.max_bytes = 1
             assert failed['id'] in media.store.cleanup()
             assert media.store.get(published)['state'] == 'ready'
             for session in media.sessions.values():
-                assert media.store.get(session['record_id'])['state'] == 'recording'
-                session['relay'].send_signal.assert_not_called()
+                assert media.store.get(session.record_id)['state'] == 'recording'
+                session.relay.send_signal.assert_not_called()
         finally:
             release.set()
             pending.result(timeout=5)
@@ -174,7 +174,7 @@ def test_old_failure_and_relay_retry_spare_another_aircraft_upload(tmp_path, ftp
         path = media._remote_path(media.store.get(published))
         assert (remote / path.lstrip('/')).read_bytes() == b'confirmed recording'
         media.fail_delivery(dict(first, session_id='new', error='cancelled'))
-        assert media.sessions['uav003']['relay'] is healthy
+        assert media.sessions['uav003'].relay is healthy
         healthy.send_signal.assert_not_called()
     for relay in (healthy, retry):
         relay.wait.assert_called_once()
