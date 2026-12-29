@@ -2,9 +2,18 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING, NamedTuple
+
 from .config import MAX_WAYPOINT_COUNT
-from .models import VehicleSnapshot, WaypointFlightStrategy
-from .waypoint_io import RouteTag, WaypointCollection, normalize_waypoint
+from .models import (
+    VehicleSnapshot, WaypointFlightStrategy, WaypointReferenceGenerator, WaypointTrackingController,
+)
+from .waypoint_io import Route, RouteTag, WaypointCollection, normalize_waypoint
+
+if TYPE_CHECKING:
+    from .upstream.sequence import ExecutionPlan
 
 
 def validate_tag_search(snapshot: VehicleSnapshot, points: WaypointCollection, requested: bool) -> bool:
@@ -58,3 +67,89 @@ def validate_route_tags(points: WaypointCollection, tags: dict[int, RouteTag]) -
             tag.validate()
         except ValueError as exc:
             raise ValueError(f"Tag {tag_id}：{exc}") from exc
+
+
+class SubmissionSettings(NamedTuple):
+    """航点提交的三项选择；已锁定值与本地选择仍由确认策略复核。"""
+
+    strategy: WaypointFlightStrategy
+    generator: WaypointReferenceGenerator
+    controller: WaypointTrackingController
+
+    def refusal(self, snapshot: VehicleSnapshot) -> str:
+        """先检查链路与策略，再拒绝不支持的避障组合。"""
+        if reason := snapshot.strategy_error(self.strategy):
+            return reason
+        if self.strategy.requires_avoidance and (
+            self.controller is not WaypointTrackingController.TRAJECTORY_PD_DOB
+            or self.generator is WaypointReferenceGenerator.STEP_POSITION
+        ):
+            return "避障必须使用连续参考和轨迹 PD+DOB。"
+        return ""
+
+    @property
+    def recommended_pair(self) -> bool:
+        if self.generator is WaypointReferenceGenerator.STEP_POSITION:
+            return self.controller is WaypointTrackingController.POSITION_PD_DOB
+        return self.controller is WaypointTrackingController.TRAJECTORY_PD_DOB
+
+
+@dataclass(frozen=True)
+class PreparedWaypoints:
+    """确认期间固定本次航点与标记表。回调仅读取当前值，不随提交对象保存。"""
+
+    points: WaypointCollection
+    search: bool
+    route_tags: tuple[tuple[int, RouteTag], ...]
+    local_coordinates: bool
+    navigation_frame: str
+
+    def options(
+        self, *, simulation: bool, mode: str, read_route: Callable[[], Route],
+        manual_search: Callable[[], bool] | None,
+    ) -> dict:
+        """确认后按原顺序复核实机航线、人工寻码；上位机使用本轮已锁定的寻码选择。"""
+        options = {}
+        if self.local_coordinates and self.navigation_frame == "map":
+            options["local_coordinates"] = True
+        if self.route_tags and not simulation:
+            tags = dict(self.route_tags)
+            if mode != "hardware" or read_route() != Route(self.points, tags):
+                raise ValueError("航线或实机会话已变化，请重新核对")
+            options["route_tags"] = tags
+        if self.search:
+            if manual_search is not None and not manual_search():
+                raise ValueError("自动寻码选择已改变，请重新确认")
+            options["tag_search"] = True
+        return options
+
+
+def prepare_waypoints(
+    waypoints, snapshot: VehicleSnapshot, *, strategy: WaypointFlightStrategy, local_coordinates: bool,
+    read_search: Callable[[], bool], read_route: Callable[[], Route],
+) -> PreparedWaypoints:
+    """先校验执行点，再读取寻码和活动航线。返航及不相干的任务不得继承编辑器几何。"""
+    points = validate_waypoint_task(
+        waypoints, coordinate_frame=snapshot.navigation_frame, strategy=strategy,
+        local_coordinates=local_coordinates,
+    )
+    search = validate_tag_search(snapshot, points, read_search() and not local_coordinates)
+    route = read_route()
+    tags = route.tags if not local_coordinates and points == route.waypoints else {}
+    validate_route_tags(points, tags)
+    return PreparedWaypoints(points, search, tuple(tags.items()), local_coordinates, snapshot.navigation_frame)
+
+
+def prepare_inspection(
+    plan: ExecutionPlan, snapshot: VehicleSnapshot, *, read_local_route: Callable[[], Route] | None,
+) -> ExecutionPlan:
+    """03 校验实际执行副本；只有本地巡检读取本地表，适配航线沿用机载缓存。"""
+    points = validate_waypoint_task(
+        plan.waypoints, coordinate_frame=snapshot.navigation_frame, strategy=plan.strategy,
+    )
+    search = validate_tag_search(snapshot, points, plan.tag_search)
+    tags = {}
+    if read_local_route is not None:
+        tags = read_local_route().tags
+        validate_route_tags(points, tags)
+    return replace(plan, waypoints=points, tag_search=search, route_tags=tuple(tags.items()))

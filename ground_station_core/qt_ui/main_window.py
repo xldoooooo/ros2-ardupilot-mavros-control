@@ -61,8 +61,7 @@ from ..models import (
     WaypointTrackingController,
 )
 from ..process_manager import CleanupReport
-from ..ros_controller import GroundStationRosController, validate_tag_search, validate_waypoint_task
-from ..route_tag_upload import validate_route_tags
+from ..ros_controller import GroundStationRosController
 from ..startup import (
     ICON_PATH,
     PREFERENCES_PATH,
@@ -86,6 +85,7 @@ from ..upstream.sequence import (
 )
 from ..waypoint_confirmation import ManualConfirmation, WaypointSession
 from ..waypoint_io import (
+    Route,
     WaypointExportCancelled,
     WaypointExportError,
     WaypointImportError,
@@ -96,6 +96,7 @@ from ..waypoint_io import (
     waypoint_file_dialog_filter,
 )
 from ..waypoint_preflight import inspection_error, waypoint_errors
+from ..waypoint_submission import SubmissionSettings, prepare_inspection, prepare_waypoints
 from .cached_shadow import CachedShadowEffect
 from .log_panel import LogPanel
 from .module_status import (
@@ -1494,6 +1495,10 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
         self.waypoints.apply_availability(self._availability, inspection_locked=True)
         self._last_availability_render_key = None
 
+    def _editor_route(self) -> Route:
+        """在提交规则要求时才读取编辑表，避免提前复制整条航线。"""
+        return self.waypoints.route
+
     def _inspection_error(self, plan: ExecutionPlan, snapshot: VehicleSnapshot) -> str:
         """每次复核都读当时的标记表；适配航线仅使用机载缓存。"""
         route = getattr(self.waypoints, "route", None) if self._upstream_route is None else None
@@ -1528,16 +1533,9 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
         try:
             if reason := self._inspection_error(plan, snapshot):
                 raise ValueError(reason)
-            checked = validate_waypoint_task(
-                values, coordinate_frame=snapshot.navigation_frame, strategy=plan.strategy,
+            plan = prepare_inspection(
+                plan, snapshot, read_local_route=self._editor_route if route is None else None,
             )
-            # 03 使用实际执行副本，原始 02 列表可能还没有插入校准点。
-            search = validate_tag_search(snapshot, checked, plan.tag_search)
-            tags = {}
-            if route is None:
-                tags = self.waypoints.route.tags
-                validate_route_tags(checked, tags)
-            plan = replace(plan, waypoints=checked, tag_search=search, route_tags=tuple(tags.items()))
         except ValueError as exc:
             self._reject_upstream_command(command, str(exc))
             self.waypoints.set_result(str(exc), running=False)
@@ -2251,45 +2249,29 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
             if flight_strategy is WaypointFlightStrategy.AVOID else generator.label
         )
         snapshot = self._ros.snapshot()
-        reason = snapshot.strategy_error(flight_strategy)
-        if reason:
+        settings = SubmissionSettings(flight_strategy, generator, controller)
+        if reason := settings.refusal(snapshot):
             self.activity_banner.set_message(reason, LogLevel.WARN, state="warning")
             return None
-        if flight_strategy.requires_avoidance:
-            if (controller is not WaypointTrackingController.TRAJECTORY_PD_DOB
-                    or generator is WaypointReferenceGenerator.STEP_POSITION):
-                self.activity_banner.set_message(
-                    "避障必须使用连续参考和轨迹 PD+DOB。", LogLevel.WARN, state="warning"
-                )
-                return None
         try:
-            values = validate_waypoint_task(
-                values, coordinate_frame=snapshot.navigation_frame,
-                strategy=flight_strategy, local_coordinates=local_coordinates,
+            prepared = prepare_waypoints(
+                values, snapshot, strategy=flight_strategy, local_coordinates=local_coordinates,
+                read_search=lambda: tag_search if upstream else self.waypoints.tag_search.isChecked(),
+                read_route=self._editor_route,
             )
-            requested = tag_search if upstream else self.waypoints.tag_search.isChecked()
-            search = validate_tag_search(snapshot, values, requested and not local_coordinates)
-            # 仅活动航线可携带自己的几何。返航和其他任务不得套用界面残留值。
-            route = self.waypoints.route
-            tags = route.tags if not local_coordinates and values == route.waypoints else {}
-            validate_route_tags(values, tags)
         except ValueError as exc:
             message = f"航点提交被拒绝：{exc}"
             self.waypoints.set_result(message, running=False)
             self.activity_banner.set_message(message, LogLevel.WARN)
             self._events.warn("waypoints", message)
             return None
+        values = prepared.points
+        search = prepared.search
+        tags = prepared.route_tags
         first = values[0]
         last = values[-1]
         prompts: list[tuple[str, str]] = []
-        recommended_pair = (
-            generator is WaypointReferenceGenerator.STEP_POSITION
-            and controller is WaypointTrackingController.POSITION_PD_DOB
-        ) or (
-            generator is not WaypointReferenceGenerator.STEP_POSITION
-            and controller is WaypointTrackingController.TRAJECTORY_PD_DOB
-        )
-        if not recommended_pair:
+        if not settings.recommended_pair:
             prompts.append((
                 "实验组合警告",
                 f"「{generator.label} + {controller.label}」不是已验证搭配；"
@@ -2324,25 +2306,18 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
         elif prompts or not allow_running_override:
             # 仿真免确认时仍需按最新快照核对，不能只信上一次刷新时的按钮状态。
             intent = ManualConfirmation(
-                self._waypoint_session(), snapshot, values, (flight_strategy, generator, controller)
+                self._waypoint_session(), snapshot, values, settings
             )
             if not self._confirm_manual_waypoints(intent, prompts):
                 return None
         # 确认期间旧巡检可能已因离线或接管终止，不能再把它交给 ROS。
         if upstream and self._upstream_sequence is not submitting_sequence:
             return None
-        coordinate_options = (
-            {"local_coordinates": True} if local_coordinates and snapshot.navigation_frame == "map" else {}
-        )
         try:
-            if tags and not simulation:
-                if self._connection_mode != "hardware" or self.waypoints.route != route:
-                    raise ValueError("航线或实机会话已变化，请重新核对")
-                coordinate_options["route_tags"] = tags
-            if search:
-                if not upstream and not self.waypoints.tag_search.isChecked():
-                    raise ValueError("自动寻码选择已改变，请重新确认")
-                coordinate_options["tag_search"] = True
+            coordinate_options = prepared.options(
+                simulation=simulation, mode=self._connection_mode, read_route=self._editor_route,
+                manual_search=None if upstream else self.waypoints.tag_search.isChecked,
+            )
             ticket = self._ros.request_waypoints(
                 values, flight_strategy, generator, controller,
                 tuple(photo_nos) if photo_nos is not None else (),
