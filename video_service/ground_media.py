@@ -18,6 +18,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from urllib.parse import parse_qs, quote, urlparse
 from urllib.request import urlopen
 
@@ -123,6 +124,8 @@ class GroundMedia:
         self._catalog = self.root / 'sessions.json'
         self._ended = set()
         self._uploads = {}
+        # Issued per aircraft by this receiver only. A restart invalidates late fragments.
+        self._upload_tokens = {}
         self._deliveries = {}
         self._jobs = {}
         self.public_stream = PublicStreamRelay(settings)
@@ -235,6 +238,41 @@ class GroundMedia:
             command += ['--fps', str(options['fps'])]
         return command
 
+    def notify_session(self, payload, batches):
+        """Accept an HTTP notice and offer batch support without changing the JSON reply."""
+        with self.lock:
+            self.session(payload)
+            # An ordinary capture notice must not invalidate a background transfer.
+            if batches and 'upload_records' not in payload:
+                token = uuid.uuid4().hex
+                self._upload_tokens[safe_component(payload['aircraft_id'])] = token
+                return token
+
+    def upload_batch(self, payload):
+        """Merge one independently retryable history fragment without touching live sessions."""
+        aircraft = safe_component(payload['aircraft_id'])
+        rows = payload['upload_records']
+        if not isinstance(rows, list) or not rows:
+            raise ValueError('上传记录分批内容无效')
+        with self.lock:
+            if not payload.get('token') or payload['token'] != self._upload_tokens.get(aircraft):
+                raise ValueError('上传记录批次已过期，请重新发送会话通知')
+            # A missing fragment is not evidence of deletion. Publish only a validated batch.
+            merged = {row['id']: row for row in self._uploads.get(aircraft, []) if row.get('id')}
+            for row in rows:
+                if (not isinstance(row, dict) or row.get('aircraft_id') != aircraft
+                        or row.get('kind') not in ('image', 'photo', 'video')
+                        or not isinstance(row.get('metadata'), dict)
+                        or not all(isinstance(row.get(field), str) and row[field]
+                                   for field in ('id', 'session_id', 'state', 'cache_state'))):
+                    raise ValueError('上传记录内容或所属飞机无效')
+                key = safe_component(row['id'])
+                session = safe_component(row['session_id'])
+                if key in merged and merged[key]['session_id'] != session:
+                    raise ValueError('上传记录所属会话不一致')
+                merged[key] = row
+            self._uploads[aircraft] = list(merged.values())
+
     def session(self, payload):
         """Merge idempotent aircraft notices without restarting a closed session."""
         aircraft = safe_component(payload['aircraft_id'])
@@ -242,7 +280,11 @@ class GroundMedia:
         action = payload.get('action', 'update')
         key = aircraft, session_id
         with self.lock:
-            self._uploads[aircraft] = payload.get('upload_records', self._uploads.get(aircraft, []))
+            # Old aircraft send complete histories. Keep them out of every recording fragment.
+            if 'upload_records' in payload:
+                payload = dict(payload)
+                self._uploads[aircraft] = payload.pop('upload_records')
+                self._upload_tokens.pop(aircraft, None)
             delivery = self._deliveries.setdefault('/'.join(key), dict(
                 aircraft_id=aircraft, session_id=session_id, source_id=payload.get('source_id', ''),
                 mission_sequence=payload.get('mission_sequence', 0), state='waiting', error='',
@@ -947,10 +989,12 @@ class GroundMedia:
 class MediaHandler(BaseHTTPRequestHandler):
     """Small JSON control API plus finalized-file downloads."""
 
-    def _json(self, value, status=200):
+    def _json(self, value, status=200, *, upload_token=None):
         """Write a complete JSON response with explicit size."""
         data = json.dumps(value, ensure_ascii=False).encode()
         self.send_response(status)
+        if upload_token:
+            self.send_header('X-Media-Upload-Token', upload_token)
         self.send_header('Content-Type', 'application/json; charset=utf-8')
         self.send_header('Content-Length', str(len(data)))
         self.end_headers()
@@ -996,7 +1040,12 @@ class MediaHandler(BaseHTTPRequestHandler):
                 raise ValueError('Invalid request size')
             payload = json.loads(self.rfile.read(size))
             if self.path == '/api/session':
-                self.server.media.session(payload)
+                batches = self.headers.get('X-Media-Upload-Batches') == '1'
+                token = self.server.media.notify_session(payload, batches)
+                self._json({'ok': True}, upload_token=token)
+                return
+            elif self.path == '/api/uploads':
+                self.server.media.upload_batch(payload)
                 result = {'ok': True}
             elif self.path == '/api/delivery':
                 if payload.get('action') != 'fail':
