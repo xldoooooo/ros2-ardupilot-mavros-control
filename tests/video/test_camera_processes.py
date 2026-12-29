@@ -190,6 +190,30 @@ def test_status_can_observe_the_writer_during_a_blocked_stop(pipeline):
         assert stop.result(timeout=3)['state'] == 'stopped'
 
 
+@pytest.mark.parametrize('exit_at', ['signal', 'wait'])
+def test_exit_between_escalation_steps_never_signals_the_departed_group_again(pipeline, monkeypatch, exit_at):
+    """Do not send the next signal to a numeric group that no longer belongs to a live child."""
+    camera, writer = pipeline.camera, pipeline.writer
+    camera.start()
+    sent = []
+
+    def signal_group(pid, sig):
+        if pid == writer.pid:
+            sent.append(sig.name)
+            if exit_at == 'signal':
+                writer.poll.return_value = 0
+                raise ProcessLookupError
+
+    def wait(timeout):
+        writer.poll.return_value = 0
+        raise subprocess.TimeoutExpired('test process', timeout)
+
+    monkeypatch.setattr('os.killpg', signal_group)
+    writer.wait.side_effect = wait
+    assert camera.stop()['state'] == 'stopped'
+    assert sent == ['SIGINT'] and writer.log.closed
+
+
 @pytest.mark.parametrize('stalled', [('writer',), ('server',), ('writer', 'server')])
 def test_unconfirmed_exit_retains_the_child_and_prevents_a_new_capture(pipeline, stalled):
     """An exhausted kill wait does not grant permission to replace a writer or a server."""
