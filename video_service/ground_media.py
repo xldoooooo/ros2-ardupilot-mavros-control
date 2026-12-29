@@ -4,7 +4,6 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import fcntl
 import errno
-import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import logging
@@ -35,15 +34,16 @@ from video_service.camera_app.relay_status import status_path
 from video_service.relay_config import gpu_arguments, project_path
 from video_service.public_stream import PublicStreamRelay
 from video_service.remote_ftp import RemoteFTP
+from video_service.remote_publication import RemotePublication
+from video_service.archive_jobs import ArchiveJobs
+from video_service.recording_session import RecordingFragment, RecordingSession
+from video_service.stream_processes import StreamProcesses, relay_group_exists
+from video_service.video_delivery import (
+    DeliveryChoice, DeliveryLedger, UploadHistory, choose_live, choose_rebuilt, recording_pending,
+)
 
 # A landed inspection must finish video delivery within this configurable interval.
 DEFAULT_DELIVERY_TIMEOUT_SECONDS = 600.0
-# Retry failed FTP transfers without holding up local processing or flight notices.
-REMOTE_FTP_RETRY_SECONDS = 5.0
-# A failed launch and an interrupted relay use the same per-aircraft retry interval.
-RELAY_RETRY_SECONDS = 3.0
-# Only a confirmed absent raw stream makes stale aircraft notices a reason to close.
-NOTICE_LOSS_SECONDS = 30.0
 # Live relays need the worker's 20 s close and 2 s reap windows plus supervisor exit.
 RELAY_STOP_SECONDS = 25
 # A forced stop must not leave a validator waiting forever for a stuck driver.
@@ -62,27 +62,10 @@ def load_settings(path=None):
     return value
 
 
-def _relay_group_exists(pid):
-    """Check for remaining writers without sending a terminating signal."""
-    try:
-        os.killpg(pid, 0)
-    except ProcessLookupError:
-        return False
-    return True
-
-
-def _relay_exit_code(process):
-    """Observe supervised exits without releasing the leader PID before queued cleanup."""
-    if process.returncode is not None:
-        return process.returncode
-    status = os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
-    return status.si_status if status else None
-
-
 def _clear_relay_group(process):
     """After supervisor exit, only signal a group still holding this relay's private pipe."""
     killed = False
-    if _relay_group_exists(process.pid) and process.stdin and not process.stdin.closed:
+    if relay_group_exists(process.pid) and process.stdin and not process.stdin.closed:
         # The worker inherits stdin. POLLERR on the write end means all our readers
         # closed it. A numeric group ID alone could now belong to an unrelated relay.
         readers = select.poll()
@@ -94,7 +77,7 @@ def _clear_relay_group(process):
             except ProcessLookupError:
                 pass
     deadline = time.monotonic() + RELAY_REAP_SECONDS
-    while _relay_group_exists(process.pid):
+    while relay_group_exists(process.pid):
         if time.monotonic() >= deadline:
             raise subprocess.TimeoutExpired('relay process group', RELAY_REAP_SECONDS)
         time.sleep(0.01)
@@ -137,47 +120,39 @@ class GroundMedia:
         self.root = Path(settings['root'])
         self.store = MediaStore(self.root, settings.get('max_bytes', 100 * 1024**3), Path(settings['intrinsics']))
         self.lock = threading.RLock()
-        self.sessions = {}
+        self.sessions: dict[str, RecordingSession] = {}
         # Each worker clears only its own warning after a complete successful poll.
         self._stream_error = ''
         self._ingest_error = ''
         self._photo_error = ''
-        self._remote_ftp_queue_error = ''
         self.stop = threading.Event()
         self.workers = ThreadPoolExecutor(max_workers=3, thread_name_prefix='media-finalize')
         # Slow recording shutdown must not queue behind long decodes or hold the API lock.
         self._relay_stops = ThreadPoolExecutor(thread_name_prefix='relay-stop')
-        self._closing_relays = {}
-        # A failed catalog handoff must not repeat a signal or a process wait.
-        self._pending_fragments = {}
+        self._archive = ArchiveJobs()
         self.mtx = None
         self.ftp = None
         self._seen_events = set()
-        self._processes = {}  # Only explicitly isolated relays may receive group signals.
+        self._processes = StreamProcesses()
         self._catalog = self.root / 'sessions.json'
-        self._ended = set()
-        self._uploads = {}
-        # Issued per aircraft by this receiver only. A restart invalidates late fragments.
-        self._upload_tokens = {}
-        self._deliveries = {}
-        self._jobs = {}
+        self._ledger = DeliveryLedger()
+        self._history = UploadHistory()
         self.public_stream = PublicStreamRelay(settings)
         remote = settings.get('remote_ftp') or {}
         self.remote_ftp_enabled = bool(remote.get('enabled', False))
         self._remote_ftp = None
-        self._remote_ftp_error = ''
-        self._remote_ftp_retry = {}
         self._remote_ftp_thread = None
-        self._remote_destination = ''
         if self.remote_ftp_enabled:
             try:
-                self._remote_ftp = RemoteFTP(remote)
-                destination = [self._remote_ftp.host, self._remote_ftp.port, self._remote_ftp.user,
-                               self._remote_ftp.directory, str(self._remote_ftp.path_prefix)]
-                self._remote_destination = hashlib.sha256(json.dumps(destination).encode()).hexdigest()
+                ftp = RemoteFTP(remote)
+                self._remote_ftp = ftp
+                self._publication = RemotePublication(ftp.host, ftp.port, ftp.user, ftp.directory, ftp.path_prefix)
             except (TypeError, ValueError) as exc:
-                self._remote_ftp_error = f'公网 FTP 配置无效：{exc}'
-                logging.warning(self._remote_ftp_error)
+                error = f'公网 FTP 配置无效：{exc}'
+                self._publication = RemotePublication(error=error)
+                logging.warning(error)
+        else:
+            self._publication = RemotePublication()
         try:
             timeout = float(settings.get('delivery_timeout_seconds', DEFAULT_DELIVERY_TIMEOUT_SECONDS))
         except (TypeError, ValueError):
@@ -186,19 +161,8 @@ class GroundMedia:
         self.delivery_timeout_seconds = (timeout if math.isfinite(timeout) and timeout > 0
                                          else DEFAULT_DELIVERY_TIMEOUT_SECONDS)
         if self._catalog.exists():
-            for session in json.loads(self._catalog.read_text()).values():
-                key = (session['aircraft_id'], session['session_id'])
-                if all(key):
-                    self._ended.add(key)
-                if session.get('delivery'):
-                    delivery = session['delivery']
-                    self._deliveries[self._delivery_key(delivery)] = delivery
-                    if delivery['state'] == 'failed' and all(key):
-                        self.store.stop_session(*key)
-            # Older catalogs kept a pending failure even after it was bound to a session.
-            for delivery in tuple(self._deliveries.values()):
-                if delivery['state'] == 'failed' and delivery['aircraft_id'] and delivery['session_id']:
-                    self._claim_pending_failure(delivery)
+            for identity in self._ledger.restore(json.loads(self._catalog.read_text())):
+                self.store.stop_session(*identity)
         for record in self.store.records():
             if record['kind'] == 'video' and record['state'] in ('recording', 'processing'):
                 self.store.update(record['id'], state='error', error='地面媒体服务曾中断；可从已上传原片重建')
@@ -255,7 +219,7 @@ class GroundMedia:
                                        stdout=subprocess.DEVNULL, stderr=output,
                                        start_new_session=relay_group)
         with self.lock:
-            self._processes[process] = relay_group
+            self._processes.register(process, relay_group=relay_group)
         return process
 
     def relay_command(self, source, target, progress, intrinsics=None, options=None):
@@ -279,7 +243,7 @@ class GroundMedia:
             # An ordinary capture notice must not invalidate a background transfer.
             if batches and 'upload_records' not in payload:
                 token = uuid.uuid4().hex
-                self._upload_tokens[safe_component(payload['aircraft_id'])] = token
+                self._history.authorize(safe_component(payload['aircraft_id']), token)
                 return token
 
     def upload_batch(self, payload):
@@ -289,23 +253,7 @@ class GroundMedia:
         if not isinstance(rows, list) or not rows:
             raise ValueError('上传记录分批内容无效')
         with self.lock:
-            if not payload.get('token') or payload['token'] != self._upload_tokens.get(aircraft):
-                raise ValueError('上传记录批次已过期，请重新发送会话通知')
-            # A missing fragment is not evidence of deletion. Publish only a validated batch.
-            merged = {row['id']: row for row in self._uploads.get(aircraft, []) if row.get('id')}
-            for row in rows:
-                if (not isinstance(row, dict) or row.get('aircraft_id') != aircraft
-                        or row.get('kind') not in ('image', 'photo', 'video')
-                        or not isinstance(row.get('metadata'), dict)
-                        or not all(isinstance(row.get(field), str) and row[field]
-                                   for field in ('id', 'session_id', 'state', 'cache_state'))):
-                    raise ValueError('上传记录内容或所属飞机无效')
-                key = safe_component(row['id'])
-                session = safe_component(row['session_id'])
-                if key in merged and merged[key]['session_id'] != session:
-                    raise ValueError('上传记录所属会话不一致')
-                merged[key] = row
-            self._uploads[aircraft] = list(merged.values())
+            self._history.merge(aircraft, payload.get('token'), rows, safe_component)
 
     def session(self, payload):
         """Merge idempotent aircraft notices without restarting a closed session."""
@@ -316,23 +264,10 @@ class GroundMedia:
         with self.lock:
             if self.stop.is_set():
                 return
-            # Old aircraft send complete histories. Keep them out of every recording fragment.
-            if 'upload_records' in payload:
-                payload = dict(payload)
-                self._uploads[aircraft] = payload.pop('upload_records')
-                self._upload_tokens.pop(aircraft, None)
-            delivery = self._deliveries.setdefault('/'.join(key), dict(
-                aircraft_id=aircraft, session_id=session_id, source_id=payload.get('source_id', ''),
-                mission_sequence=payload.get('mission_sequence', 0), state='waiting', error='',
-                ended_at=None, record_id=''))
-            if payload.get('mission_sequence'):
-                delivery.update(source_id=payload['source_id'], mission_sequence=payload['mission_sequence'])
-            if payload.get('landed_at') and not delivery.get('landed_at'):
-                # Camera stop/stream loss can precede landing; it must not start the deadline.
-                delivery['landed_at'] = float(payload['landed_at'])
-            pending = self._claim_pending_failure(delivery)
-            if delivery['state'] == 'failed' or (pending and delivery['state'] != 'ready'):
-                self.fail_delivery(dict(delivery, error=(pending or delivery)['error']))
+            payload = self._history.take_notice(aircraft, payload)
+            failure = self._ledger.receive(key, payload)
+            if failure:
+                self.fail_delivery(failure)
                 return
             if payload.get('mission_sequence') and payload.get('source_id'):
                 for record in self.store.records():
@@ -340,36 +275,28 @@ class GroundMedia:
                         metadata = dict(record['metadata'])
                         metadata.update(source_id=payload['source_id'], mission_sequence=payload['mission_sequence'])
                         self.store.update(record['id'], metadata=metadata)
-            if key in self._ended:
+            if self._ledger.ended(key):
                 self._retry_fragments(key)
                 self._save_sessions()
                 return
             session = self.sessions.get(aircraft)
-            if session and session['session_id'] != session_id:
-                if payload.get('started_at', 0) < session['metadata'].get('started_at', 0):
-                    self._ended.add(key)
+            if session and session.session_id != session_id:
+                if payload.get('started_at', 0) < session.metadata.get('started_at', 0):
+                    self._ledger.close(key)
                     self._save_sessions()
                     return
                 self._finish(session, '收到下一次会话，上一会话结束通知缺失')
                 session = None
             if session is None:
-                session = dict(aircraft_id=aircraft, session_id=session_id, metadata=dict(payload),
-                               received_at=time.time(), relay=None, record_id=None,
-                               next_retry=0, interruptions=[], last_seen=time.time())
+                session = RecordingSession(aircraft, session_id, payload, time.time(), time.time())
                 self.sessions[aircraft] = session
-                # Freeze the intrinsics and processing settings for this recording and rebuild.
                 try:
                     calibration = self.store.session_intrinsics(aircraft, session_id)
                 except OSError as exc:
-                    self.fail_delivery(dict(delivery, error=f'会话内参或保存目录需要人工处理：{exc}'))
+                    self.fail_delivery(dict(self._ledger.status(key), error=f'会话内参或保存目录需要人工处理：{exc}'))
                     return
-                session['intrinsics'] = str(calibration)
-                session['options'] = {key: self.config.get(key, default) for key, default in
-                                      [('backend', 'auto'), ('bitrate', '8M'), ('gop', 60),
-                                       ('chroma_location', 'left'), ('cpu_threads', 4), ('fps', None)]}
-                session['options']['intrinsics'] = str(calibration)
-            session['metadata'].update(payload)
-            session['last_seen'] = time.time()
+                session.configure(calibration, self.config)
+            session.receive(payload, time.time())
             if action == 'end':
                 self._finish(session, payload.get('error', ''))
                 self.sessions.pop(aircraft, None)
@@ -377,88 +304,33 @@ class GroundMedia:
 
     def _save_sessions(self):
         """Remember closed identities across restarts to avoid replaying durable events."""
-        catalog = {f'{aircraft}/{session}': dict(aircraft_id=aircraft, session_id=session)
-                   for aircraft, session in self._ended}
-        for key, delivery in self._deliveries.items():
-            # Only ended sessions are closed on recovery; an active session may resume notices.
-            if delivery.get('ended_at') or delivery['state'] in {'ready', 'failed'}:
-                catalog[key] = dict(aircraft_id=delivery['aircraft_id'],
-                                    session_id=delivery['session_id'], delivery=delivery)
-        atomic_json(self._catalog, catalog)
-
-    @staticmethod
-    def _delivery_key(delivery):
-        """Use a source/mission tombstone when the recorder never received a session notice."""
-        if delivery.get('aircraft_id') and delivery.get('session_id'):
-            return delivery['aircraft_id'] + '/' + delivery['session_id']
-        return (f"mission:{delivery['aircraft_id']}:{delivery['session_id']}:"
-                f"{delivery['source_id']}:{delivery['mission_sequence']}")
-
-    @staticmethod
-    def _has_mission(source, ticket):
-        """Ticket zero is shared by all automatic recordings before mission binding."""
-        return bool(source) and str(ticket).isdecimal() and int(ticket) > 0
-
-    def _claim_pending_failure(self, delivery):
-        """Bind a failure that preceded this recording exactly once, respecting any known ID."""
-        if not self._has_mission(delivery.get('source_id'), delivery.get('mission_sequence')):
-            return None
-        pending = None
-        for aircraft, session in ((delivery['aircraft_id'], ''), ('', delivery['session_id']), ('', '')):
-            key = self._delivery_key(dict(delivery, aircraft_id=aircraft, session_id=session))
-            match = self._deliveries.pop(key, None)
-            if match and not pending:
-                pending = match
-        return pending
-
-    def _failure_target(self, payload):
-        """Resolve one session or remember a failure until its first matching notice."""
-        aircraft = safe_component(payload['aircraft_id']) if payload.get('aircraft_id') else ''
-        session = safe_component(payload['session_id']) if payload.get('session_id') else ''
-        source = payload.get('source_id', '')
-        ticket = payload.get('mission_sequence', 0)
-        if not (aircraft and session):
-            if not self._has_mission(source, ticket):
-                raise ValueError('交付失败缺少飞机及会话，或来源及非零任务号')
-            matches = [item for item in self._deliveries.values()
-                       if item['aircraft_id'] and item['session_id']
-                       and (not aircraft or item['aircraft_id'] == aircraft)
-                       and (not session or item['session_id'] == session)
-                       and item.get('source_id') == source
-                       and str(item.get('mission_sequence')) == str(ticket)]
-            if len(matches) > 1:
-                raise ValueError('交付失败匹配到多个录像，请指定飞机和会话')
-            if matches:
-                return matches[0]
-        item = dict(aircraft_id=aircraft, session_id=session, source_id=source,
-                    mission_sequence=ticket, ended_at=time.time(), record_id='')
-        return self._deliveries.setdefault(self._delivery_key(item), item)
+        atomic_json(self._catalog, self._ledger.catalog())
 
     def _session_failed(self, aircraft, session):
         """Check the persisted decision before starting or publishing any more work."""
         with self.lock:
-            return self._deliveries.get(f'{aircraft}/{session}', {}).get('state') == 'failed'
+            return self._ledger.failed((aircraft, session))
 
     def fail_delivery(self, payload):
         """Persist a terminal failure and cancel this session's active media jobs."""
         with self.lock:
-            item = self._failure_target(payload)
-            if item.get('state') == 'ready':
-                return dict(item)
-            if item.get('state') != 'failed':
-                item.update(state='failed', error=str(payload.get('error') or '视频交付已终止'))
+            aircraft = safe_component(payload['aircraft_id']) if payload.get('aircraft_id') else ''
+            session = safe_component(payload['session_id']) if payload.get('session_id') else ''
+            item, changed = self._ledger.fail((aircraft, session), payload, time.time())
+            if item['state'] == 'ready':
+                return item
+            if changed:
                 logging.error('Video delivery failed: aircraft=%s session=%s mission=%s: %s',
                               item['aircraft_id'], item['session_id'], item['mission_sequence'], item['error'])
             if item['aircraft_id'] and item['session_id']:
-                self._claim_pending_failure(item)
                 self.store.stop_session(item['aircraft_id'], item['session_id'])
                 self._retry_fragments((item['aircraft_id'], item['session_id']))
                 active = self.sessions.get(item['aircraft_id'])
-                if active and active['session_id'] == item['session_id']:
+                if active and active.session_id == item['session_id']:
                     self._finish_fragment(active)
                     self.sessions.pop(item['aircraft_id'], None)
-                self._ended.add((item['aircraft_id'], item['session_id']))
-            for record_id, process in list(self._jobs.items()):
+                self._ledger.close((item['aircraft_id'], item['session_id']))
+            for record_id, process in self._archive.running():
                 record = self.store.get(record_id)
                 if (record and record['aircraft_id'] == item['aircraft_id']
                         and record['session_id'] == item['session_id'] and process.poll() is None):
@@ -467,15 +339,13 @@ class GroundMedia:
                     except ProcessLookupError:
                         pass
             self._save_sessions()
-            return dict(item)
+            return item
 
     def delivery_status(self, aircraft, session):
         """Tell the aircraft whether its held original is needed or permanently stopped."""
-        safe_component(aircraft)
-        safe_component(session)
+        identity = safe_component(aircraft), safe_component(session)
         with self.lock:
-            item = self._deliveries.get(f'{aircraft}/{session}')
-            return dict(item) if item else dict(state='waiting', error='')
+            return self._ledger.status(identity)
 
     def _run_media_job(self, command, record_id, timeout):
         """Run a cancellable media command without holding the catalog lock."""
@@ -485,7 +355,7 @@ class GroundMedia:
                 raise RuntimeError('视频交付已终止，不再自动处理')
             process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                        text=True, start_new_session=True)
-            self._jobs[record_id] = process
+            self._archive.started(record_id, process)
         try:
             stdout, stderr = process.communicate(timeout=timeout)
             if self._session_failed(record['aircraft_id'], record['session_id']):
@@ -500,50 +370,28 @@ class GroundMedia:
             raise
         finally:
             with self.lock:
-                self._jobs.pop(record_id, None)
-
-    def _relay_released(self, aircraft):
-        """A timed-out stop must keep both the RTSP path and the staging file until exit."""
-        previous = self._closing_relays.get(aircraft)
-        if previous:
-            relay, task = previous
-            try:
-                if not task.done() or relay.poll() is None:
-                    return False
-                if self._processes.get(relay) and _relay_group_exists(relay.pid):
-                    return False
-            except OSError:
-                # The failed stop is already reported. Keep ownership and allow other deliveries.
-                return False
-            self._closing_relays.pop(aircraft)
-            self._processes.pop(relay, None)
-            self.store.release_recording(relay)
-        return True
+                self._archive.finished(record_id)
 
     def _start_stream(self, session):
         """Write encoded packets to the recording from the first frame while publishing RTSP."""
-        aircraft = session['aircraft_id']
-        if self.stop.is_set() or not self._relay_released(aircraft):
+        aircraft = session.aircraft_id
+        if self.stop.is_set() or not self._processes.reap_if_stopped(aircraft, self.store.release_recording):
             return
         base = f"rtsp://127.0.0.1:{self.config.get('rtsp_port', 8554)}/{aircraft}"
-        session['output'] = base + '/rectified'
-        metadata = {**session['metadata'], 'processing': session['options']}
-        record_id = self.store.create_record(aircraft, session['session_id'], metadata=metadata)
-        session['partial'] = str(self.root / 'staging' / f'{record_id}.mkv')
-        session['record_started'] = None
-        progress = self.root / f'{record_id}-record.progress'
-        session['record_progress'] = progress
+        metadata = session.prepare_launch(base)
+        record_id = self.store.create_record(*session.identity, metadata=metadata)
+        session.reserve(record_id, self.root)
         try:
-            command = self.relay_command(base + '/raw', session['output'], progress,
-                                         session['intrinsics'], session['options'])
-            session['relay'] = self._spawn(command + ['--recording', session['partial']],
-                                           aircraft + '-relay', relay_group=True)
+            command = self.relay_command(base + '/raw', session.output, session.record_progress,
+                                         session.intrinsics, metadata['processing'])
+            relay = self._spawn(command + ['--recording', session.partial],
+                                aircraft + '-relay', relay_group=True)
         except Exception as exc:
             # No process owns this reservation. A recording row would block original fallback.
             self.store.update(record_id, state='error', error=f'去畸变中继启动失败：{exc}')
             raise
-        session['record_id'] = record_id
-        self.store.hold_recording(session['relay'], record_id)
+        session.attach(record_id, relay)
+        self.store.hold_recording(relay, record_id)
 
     def _paths(self):
         """Read ready MediaMTX paths from the loopback control API."""
@@ -555,38 +403,28 @@ class GroundMedia:
         if observed_at is None:
             observed_at = time.time()
         raw_ready = f'{aircraft}/raw' in paths
-        if not raw_ready and observed_at - session['last_seen'] > NOTICE_LOSS_SECONDS:
+        if session.lost(raw_ready, observed_at):
             self._finish(session, '飞机原始流和会话通知中断，结束状态未知')
             self.sessions.pop(aircraft, None)
             self._save_sessions()
             return
-        if observed_at < session['next_retry']:
+        if observed_at < session.next_retry:
             return
-        if not session['relay']:
+        if not session.relay:
             if raw_ready:
                 self._start_stream(session)
             return
-        relay = session['relay']
-        code = _relay_exit_code(relay) if self._processes.get(relay) else relay.poll()
+        relay = session.relay
+        code = self._processes.exit_code(relay)
         if code is not None:
             self._finish_fragment(session, '去畸变进程退出，实时录像中断')
-            # A failed GPU recording remains a separate fragment; retry with software.
-            if code:
-                session['options']['backend'] = 'cpu'
-            session['next_retry'] = time.time() + RELAY_RETRY_SECONDS
+            session.relay_exited(code, time.time())
             return
-        if not session['record_started'] and session['record_progress'].exists():
-            progress = session['record_progress'].read_text()
-            if re.search(r'frame=\s*[1-9]\d*', progress):
-                session['record_started'] = time.time()
-                delay = session['record_started'] - session['received_at']
-                if delay > 3:
-                    session['interruptions'].append(f'开始通知后约{delay:.1f}秒检测到录像进度，开头覆盖未保证')
+        if not session.record_started and session.record_progress.exists():
+            if re.search(r'frame=\s*[1-9]\d*', session.record_progress.read_text()):
+                session.first_frame(time.time())
         try:
-            notice = json.loads(status_path(session['output']).read_text())
-            if (notice.get('pid') == session['relay'].pid and notice.get('warning')
-                    and notice['warning'] not in session['interruptions']):
-                session['interruptions'].append(notice['warning'])
+            session.relay_notice(json.loads(status_path(session.output).read_text()))
         except (OSError, ValueError):
             pass
 
@@ -607,11 +445,7 @@ class GroundMedia:
                         try:
                             self._poll_stream(aircraft, session, paths, observed_at)
                         except Exception as exc:
-                            if not session['relay']:
-                                session['next_retry'] = time.time() + RELAY_RETRY_SECONDS
-                            error = f'{aircraft} 录像中继异常：{exc}'
-                            if error not in session['interruptions']:
-                                session['interruptions'].append(error)
+                            error = session.monitor_failed(exc, time.time())
                             errors.append(error)
                             logging.warning('Media stream monitor: %s', error)
             except Exception as exc:
@@ -638,50 +472,44 @@ class GroundMedia:
 
     def _finish_fragment(self, session, error=''):
         """Detach one fragment under the session lock and reserve its aircraft's RTSP path."""
-        if error:
-            session['interruptions'].append(error)
-        relay = session.get('relay')
+        relay = session.begin_close(error)
         if not relay:
             return
-        snapshot = {**session, 'metadata': dict(session['metadata']), 'options': dict(session['options']),
-                    'interruptions': list(session['interruptions']), 'finished_at': time.time()}
-        group = self._processes.get(relay, False)
+        snapshot = session.snapshot(time.time())
+        group = self._processes.isolated(relay)
         try:
-            task = self._submit_fragment(self._relay_stops, self._stop_fragment, snapshot, group)
+            task = self._submit_fragment(self._relay_stops, self._stop_fragment, snapshot, relay, group)
         except (OSError, RuntimeError) as exc:
             if not self.stop.is_set():
-                # Keep the live handle attached so the caller can retry the same end notice.
                 raise OSError(f'录像中继收尾未启动：{exc}') from exc
             logging.warning('服务关闭时无法启动收尾线程，直接等待中继退出：%s', exc)
-            self._stop_fragment(snapshot, group)
+            self._stop_fragment(snapshot, relay, group)
         else:
-            self._closing_relays[session['aircraft_id']] = relay, task
-        session.update(relay=None, record_id=None, record_started=None)
+            self._processes.track_stop(session.aircraft_id, relay, task)
+        session.detach()
 
-    def _stop_fragment(self, snapshot, relay_group):
+    def _stop_fragment(self, snapshot, relay, relay_group):
         """Wait outside the catalog lock, then recheck any failure received during close."""
-        relay, aircraft = snapshot['relay'], snapshot['aircraft_id']
+        aircraft = snapshot.aircraft_id
         reason = ''
         try:
             interruption = stop_process(relay, RELAY_STOP_SECONDS, relay_group=relay_group)
             if interruption:
-                snapshot['interruptions'].append(interruption)
+                snapshot = snapshot.interrupted(interruption)
         except Exception as exc:
             # Retain the staged file and retry process cleanup at service shutdown.
             reason = f'无法确认录像中继已停止，未校验片段：{exc}'
             logging.error('%s: %s', aircraft, reason)
         with self.lock:
             if not reason:
-                self._processes.pop(relay, None)
-                self._closing_relays.pop(aircraft, None)
-                self.store.release_recording(relay)
-            if snapshot['record_id']:
+                self._processes.release(aircraft, relay, self.store.release_recording)
+            if snapshot.record_id:
                 self._commit_fragment(snapshot, reason)
 
     def _commit_fragment(self, snapshot, reason):
         """Commit one stop result under the session lock, keeping failed handoffs retryable."""
-        aircraft, session_id = snapshot['aircraft_id'], snapshot['session_id']
-        record_id = snapshot['record_id']
+        aircraft, session_id = snapshot.identity
+        record_id = snapshot.record_id
         try:
             if not self._session_failed(aircraft, session_id):
                 if reason:
@@ -690,37 +518,29 @@ class GroundMedia:
                     self.store.update_recording(record_id, state='processing')
                     self._submit_fragment(self.workers, self._validate_recording, snapshot)
         except Exception as exc:
-            warning = f'{aircraft}/{session_id} 录像收尾失败，待重试：{exc}'
-            previous = self._pending_fragments.get(record_id)
-            if not previous or previous[2] != warning:
+            warning = self._archive.defer(snapshot, reason, exc)
+            if warning:
                 logging.exception('%s: %s', record_id, warning)
-            self._pending_fragments[record_id] = snapshot, reason, warning
         else:
-            self._pending_fragments.pop(record_id, None)
+            self._archive.acknowledged(record_id)
 
-    def _retry_fragments(self, identity=None):
+    def _retry_fragments(self, identity=None, *, errors_only=False):
         """Retry only unpublished results, never the stop or a successful submission."""
-        for snapshot, reason, _ in list(self._pending_fragments.values()):
-            if identity is None or identity == (snapshot['aircraft_id'], snapshot['session_id']):
-                self._commit_fragment(snapshot, reason)
+        for item in self._archive.pending(identity, errors_only=errors_only):
+            self._commit_fragment(item.snapshot, item.reason)
 
     def _finish(self, session, error=''):
         """Finish a session even if no corrected frame ever reached the recorder."""
         self._finish_fragment(session, error)
-        if not session.get('partial'):
-            record = self.store.create_record(session['aircraft_id'], session['session_id'], metadata=session['metadata'])
+        metadata = session.metadata_snapshot()
+        if not session.partial:
+            record = self.store.create_record(*session.identity, metadata=metadata)
             self.store.update(record, state='error', error=error or '未收到可录制的去畸变视频')
-        self._ended.add((session['aircraft_id'], session['session_id']))
-        delivery = self._deliveries.get(f"{session['aircraft_id']}/{session['session_id']}")
-        if delivery is not None:
-            delivery.update(source_id=session['metadata'].get('source_id', ''),
-                            mission_sequence=session['metadata'].get('mission_sequence', 0))
-            if delivery.get('ended_at') is None:
-                delivery['ended_at'] = time.time()
+        self._ledger.finish(session.identity, metadata, time.time())
 
-    def _publish_recording(self, path, record_id, owner, metadata):
+    def _publish_recording(self, path, record_id, identity, metadata):
         """Commit a validated file under the current session identity, unless delivery stopped."""
-        aircraft, session = owner['aircraft_id'], owner['session_id']
+        aircraft, session = identity
         if self._session_failed(aircraft, session):
             return False
         # A large cross-device copy must not hold up notices, including cancellation.
@@ -728,17 +548,17 @@ class GroundMedia:
             if self._session_failed(aircraft, session):
                 return False
             # A binding can arrive after detaching the fragment, even during the decode.
-            delivery = self._deliveries.get(f'{aircraft}/{session}')
-            if delivery and delivery.get('mission_sequence'):
+            delivery = self._ledger.status(identity)
+            if delivery.get('mission_sequence'):
                 metadata.update(source_id=delivery['source_id'], mission_sequence=delivery['mission_sequence'])
             self.store.register_processed(prepared, aircraft, session, metadata, record_id=record_id, prepared=True)
             return True
 
-    def _validate_recording(self, session):
+    def _validate_recording(self, snapshot: RecordingFragment):
         """Decode the file and compare approximate duration, retaining all known interruptions."""
-        record_id = session['record_id']
+        record_id = snapshot.record_id
         try:
-            path = Path(session['partial'])
+            path = Path(snapshot.partial)
             probe = self._run_media_job(['ffprobe', '-v', 'error', '-show_entries',
                                         'format=duration:stream=codec_type', '-of', 'json', str(path)],
                                        record_id, 30)
@@ -748,28 +568,17 @@ class GroundMedia:
                 raise ValueError('本地录像没有可播放的视频轨道')
             check = self._run_media_job(['ffmpeg', '-v', 'error', '-nostdin', '-i', str(path),
                                         '-map', '0:v:0', '-f', 'null', '-'], record_id, max(60, duration * 3))
-            errors = list(session['interruptions'])
-            expected = max(0, session['metadata'].get('ended_at', session['finished_at']) -
-                           session['metadata'].get('started_at', session['received_at']))
-            if abs(duration - expected) > max(3, expected * 0.1):
-                errors.append(f'时长与会话不符：视频{duration:.1f}秒 / 会话约{expected:.1f}秒')
-            if check.returncode or check.stderr.strip():
-                raise ValueError('本地录像损坏，完整解码失败：' + check.stderr[-500:])
-            metadata = {**session['metadata'], 'duration': duration, 'expected_duration': expected,
-                        'startup_observed_seconds': (session['record_started'] - session['received_at']
-                                                     if session.get('record_started') else None),
-                        'processing': session['options'], 'state': 'incomplete' if errors else 'ready',
-                        'error': '；'.join(dict.fromkeys(errors)), 'variant': 'experiment', 'playable': True}
-            if not self._publish_recording(path, record_id, session, metadata):
+            metadata = snapshot.publication_metadata(duration, check.returncode, check.stderr)
+            if not self._publish_recording(path, record_id, snapshot.identity, metadata):
                 return
-            if errors:
+            if metadata['state'] == 'incomplete':
                 logging.warning('Deliverable live recording has gaps: session=%s: %s',
-                                session['session_id'], metadata['error'])
+                                snapshot.session_id, metadata['error'])
         except Exception as exc:
             with self.lock:
-                self._commit_fragment(session, f'录像保存检查失败：{exc}')
+                self._commit_fragment(snapshot, f'录像保存检查失败：{exc}')
             if isinstance(exc, OSError) and exc.errno in {errno.EACCES, errno.ENOSPC, errno.EROFS}:
-                self.fail_delivery(dict(aircraft_id=session['aircraft_id'], session_id=session['session_id'],
+                self.fail_delivery(dict(aircraft_id=snapshot.aircraft_id, session_id=snapshot.session_id,
                                         error=f'本地保存需要人工处理：{exc}'))
 
     def _ingest_loop(self):
@@ -803,13 +612,11 @@ class GroundMedia:
             if self.stop.is_set():
                 return
             # Reclaim late exits even when this aircraft never starts another session.
-            for aircraft in tuple(self._closing_relays):
-                self._relay_released(aircraft)
+            for aircraft in self._processes.closing_aircraft():
+                self._processes.reap_if_stopped(aircraft, self.store.release_recording)
             self._retry_fragments()
             records = self.store.records()
-            for delivery in list(self._deliveries.values()):
-                if delivery['state'] in {'ready', 'failed'} or delivery.get('ended_at') is None:
-                    continue
+            for delivery in self._ledger.pending():
                 identity = delivery['aircraft_id'], delivery['session_id']
                 if (delivery.get('landed_at') is not None
                         and time.time() - delivery['landed_at'] >= self.delivery_timeout_seconds):
@@ -817,58 +624,50 @@ class GroundMedia:
                     continue
                 videos = [row for row in records if row['kind'] == 'video'
                           and (row['aircraft_id'], row['session_id']) == identity]
-                live = [row for row in videos if row['variant'] == 'experiment']
-                if any(row['state'] in {'recording', 'processing'} for row in live):
-                    continue
-                playable = [row for row in live if row['state'] in {'ready', 'incomplete'}
-                            and self.store.public_url(row)]
-                if playable:
-                    assembled = [row for row in live if row['metadata'].get('assembled')]
-                    if len(playable) > 1 and not assembled:
-                        self._assemble_recordings(playable, delivery)
-                        continue
-                    chosen = max(playable, key=lambda row: (
-                        bool(row['metadata'].get('assembled')), row['metadata'].get('duration', 0)))
-                    self._complete_delivery(delivery, chosen)
-                    continue
-                if delivery['state'] != 'fallback':
-                    delivery.update(state='fallback', error='地面无可播放录像，请求机载原片')
-                    self._save_sessions()
-                    logging.warning('Requesting aircraft original: %s/%s', *identity)
-                rebuilt = [row for row in videos if row['variant'] == 'rebuilt']
-                ready = [row for row in rebuilt if row['state'] == 'ready' and self.store.public_url(row)]
-                if ready:
-                    self._complete_delivery(delivery, ready[-1])
-                    continue
-                if any(row['state'] in {'recording', 'processing'} for row in rebuilt):
-                    continue
-                if rebuilt:
-                    self.fail_delivery(dict(delivery, error=rebuilt[-1].get('error') or '原片处理失败，需要人工处理'))
-                    continue
-                originals = [row for row in videos if row['variant'] == 'original'
-                             and row.get('original_path') and Path(row['original_path']).is_file()]
-                if originals:
+                choice = self._delivery_choice(delivery, videos)
+                if choice.action == 'complete':
+                    self._complete_delivery(delivery, choice.record)
+                elif choice.action == 'assemble':
+                    self._assemble_recordings(choice.fragments, delivery)
+                elif choice.action == 'fail':
+                    self.fail_delivery(dict(delivery, error=choice.error))
+                elif choice.action == 'rebuild':
                     try:
-                        self.rebuild(originals[-1]['id'])
+                        self.rebuild(choice.record['id'])
                     except (OSError, ValueError) as exc:
                         self.fail_delivery(dict(delivery, error=f'原片重建需要人工处理：{exc}'))
-                    continue
-                uploads = [row for row in self._uploads.get(identity[0], [])
-                           if row.get('session_id') == identity[1] and row.get('kind') == 'video']
-                stopped = next((row for row in uploads if row.get('state') in {'needs_attention', 'failed'}), None)
-                if stopped:
-                    self.fail_delivery(dict(delivery, error=stopped.get('error') or '机载原片无法交付，需要人工处理'))
-                elif any(row.get('cache_state') in {'missing', 'deleted'} for row in uploads):
-                    self.fail_delivery(dict(delivery, error='两端均无可用原片，也无可播放地面录像'))
+
+    def _delivery_choice(self, delivery, videos):
+        """Check files in priority order, persisting fallback before probing other sources."""
+        live = [row for row in videos if row['variant'] == 'experiment']
+        if recording_pending(live):
+            return DeliveryChoice('wait')
+        playable = [row for row in live if row['state'] in {'ready', 'incomplete'}
+                    and self.store.public_url(row)]
+        choice = choose_live(live, playable)
+        if choice.action != 'fallback':
+            return choice
+
+        aircraft, session_id = delivery['aircraft_id'], delivery['session_id']
+        if self._ledger.request_original((aircraft, session_id)):
+            self._save_sessions()
+            logging.warning('Requesting aircraft original: %s/%s', aircraft, session_id)
+        rebuilt = [row for row in videos if row['variant'] == 'rebuilt']
+        if rebuilt:
+            ready = [row for row in rebuilt if row['state'] == 'ready' and self.store.public_url(row)]
+            return choose_rebuilt(rebuilt, ready)
+        originals = [row for row in videos if row['variant'] == 'original'
+                     and row.get('original_path') and Path(row['original_path']).is_file()]
+        return self._history.original_choice((aircraft, session_id), originals)
 
     def _complete_delivery(self, delivery, record):
         """Freeze the selected recording after its configured FTP destination is ready."""
+        identity = delivery['aircraft_id'], delivery['session_id']
         if self.remote_ftp_enabled and not self._remote_path(record):
-            if delivery.get('state') != 'uploading':
-                delivery.update(state='uploading', error='等待录像上传公网 FTP')
+            if self._ledger.await_upload(identity):
                 self._save_sessions()
             return
-        delivery.update(state='ready', error='', record_id=record['id'])
+        self._ledger.complete(identity, record['id'])
         self._save_sessions()
         logging.info('Video delivery ready: %s/%s record=%s state=%s',
                      delivery['aircraft_id'], delivery['session_id'], record['id'], record['state'])
@@ -898,7 +697,7 @@ class GroundMedia:
             if check.returncode or check.stderr.strip():
                 raise ValueError(check.stderr[-500:])
             record = self.store.get(record_id)
-            self._publish_recording(target, record_id, record, metadata)
+            self._publish_recording(target, record_id, (record['aircraft_id'], record['session_id']), metadata)
         except Exception as exc:
             self.store.update(record_id, state='error', error=f'实时片段合并失败，保留单独可播放片段：{exc}')
             logging.warning('Live fragment assembly failed: %s', exc)
@@ -920,29 +719,26 @@ class GroundMedia:
         if not self.store.public_url(record):
             return ''
         receipt = record.get('metadata', {}).get('remote_ftp', {})
-        if receipt.get('state') != 'ready' or receipt.get('destination') != self._remote_destination:
+        published = self._publication.confirmed(receipt)
+        if published is None:
             return ''
         try:
             stat = Path(record['path']).stat()
         except OSError:
             return ''
-        if receipt.get('size') != stat.st_size or receipt.get('mtime_ns') != stat.st_mtime_ns:
-            return ''
-        return receipt.get('path', '')
+        return published.matching_path(stat.st_size, stat.st_mtime_ns)
 
     def _publish_remote(self):
         """Upload one pending public file, prioritizing photos and newest media over archives."""
         if self._remote_ftp is None:
             return
-        records = sorted(self.store.records(), key=lambda record: (record['kind'] == 'video',
-                                                                  -record['created_at']))
-        for record in records:
+        for record in self._publication.ordered(self.store.records()):
             if self.stop.is_set():
                 return
             if (not self.store.public_url(record) or record['state'] not in {'ready', 'incomplete'}
                     or self._remote_path(record)
                     or self._session_failed(record['aircraft_id'], record['session_id'])
-                    or time.monotonic() < self._remote_ftp_retry.get(record['id'], 0)):
+                    or not self._publication.due(record['id'], time.monotonic())):
                 continue
             with self.store.hold_for_upload(record) as claimed:
                 if claimed:
@@ -960,21 +756,17 @@ class GroundMedia:
 
     def _upload_remote(self, record):
         """Publish a reserved public file and record its receipt or retry deadline."""
-        receipt = dict(state='uploading', destination=self._remote_destination, path='', error='')
+        receipt = self._publication.uploading()
         try:
             stat = Path(record['path']).stat()
             receipt.update(size=stat.st_size, mtime_ns=stat.st_mtime_ns)
             if not self._save_remote_receipt(record, receipt):
                 return
             remote_path = self._remote_ftp.upload(self.root / 'public', record['path'])
-            receipt.update(state='ready', path=remote_path)
-            self._remote_ftp_error = ''
-            self._remote_ftp_retry.pop(record['id'], None)
+            receipt = self._publication.published(record['id'], receipt, remote_path)
             logging.info('Remote FTP media ready: %s', record['id'])
         except Exception as exc:
-            self._remote_ftp_error = f'公网 FTP 上传失败，将重试：{exc}'
-            receipt.update(state='error', error=str(exc))
-            self._remote_ftp_retry[record['id']] = time.monotonic() + REMOTE_FTP_RETRY_SECONDS
+            receipt = self._publication.failed(record['id'], receipt, exc, time.monotonic())
             logging.warning('Remote FTP media %s: %s', record['id'], exc)
         if not self.stop.is_set():
             self._save_remote_receipt(record, receipt)
@@ -985,24 +777,16 @@ class GroundMedia:
             try:
                 self._publish_remote()
             except Exception as exc:
-                self._remote_ftp_queue_error = f'公网 FTP 队列错误：{exc}'
+                self._publication.queue_result(exc)
                 logging.warning('Remote FTP queue: %s', exc)
             else:
-                self._remote_ftp_queue_error = ''
+                self._publication.queue_result()
 
     def inventory(self):
         """Expose only processed download URLs while retaining private-file state in the catalog."""
         records = self.store.records()
         public = self.config['public_host']
-        known = {record['id']: record for record in records}
-        for uploads in list(self._uploads.values()):
-            for upload in uploads:
-                if upload['id'] not in known:
-                    records.append({**upload, 'variant': 'original', 'path': '', 'processed_path': '',
-                                    'original_path': '', 'processed_size': 0})
-                else:
-                    known[upload['id']]['cache_state'] = upload['cache_state']
-                    known[upload['id']]['upload_state'] = upload['state']
+        self._history.include_in(records)
         originals = {(row['aircraft_id'], row['session_id']): row for row in records
                      if row['kind'] == 'video' and row['variant'] == 'original'}
         for record in records:
@@ -1021,25 +805,19 @@ class GroundMedia:
             remote_path = self._remote_path(record) if self.remote_ftp_enabled else ''
             if self.remote_ftp_enabled:
                 receipt = record.get('metadata', {}).get('remote_ftp', {})
-                record['remote_ftp_state'] = 'ready' if remote_path else receipt.get('state', 'pending')
-                record['remote_ftp_error'] = receipt.get('error', '')
-                host = self._remote_ftp.host if self._remote_ftp else ''
-                port = self._remote_ftp.port if self._remote_ftp else 21
-                record['download_directory'] = (f"ftp://{host}:{port}{quote(str(Path(remote_path).parent))}/"
-                                                if remote_path else '')
-                record['ftp_path'] = remote_path
+                record.update(self._publication.inventory_fields(receipt, remote_path))
             else:
                 record['download_directory'] = f"ftp://{public}:{self.config.get('ftp_port', 2121)}/{quote(str(Path(relative).parent))}/" if relative else ''
                 record['ftp_path'] = '/' + relative if relative else ''
         with self.lock:
-            streams = [dict(aircraft_id=aircraft, session_id=item['session_id'],
-                            state='recording' if item.get('record_started') else 'starting',
+            streams = [dict(aircraft_id=aircraft, session_id=item.session_id,
+                            state='recording' if item.record_started else 'starting',
                             url=f"rtsp://{public}:{self.config.get('rtsp_port', 8554)}/{aircraft}/rectified",
-                            error='；'.join(item['interruptions'])) for aircraft, item in self.sessions.items()]
+                            error='；'.join(item.interruptions)) for aircraft, item in self.sessions.items()]
         storage = self.store.storage()
         with self.lock:
-            deliveries = [dict(item) for item in self._deliveries.values()]
-            fragment_error = '；'.join(warning for _, _, warning in self._pending_fragments.values())
+            deliveries = self._ledger.inventory()
+            fragment_error = '；'.join(item.warning for item in self._archive.pending())
         public_streams = self.public_stream.status()
         public_error = ('公网直播连接中断，正在重试' if any(
             item['state'] == 'retrying' for item in public_streams.values()) else '')
@@ -1048,7 +826,7 @@ class GroundMedia:
                     delivery_timeout_seconds=self.delivery_timeout_seconds,
                     error='；'.join(filter(None, [self._stream_error, fragment_error, self._ingest_error,
                                                  self._photo_error, storage.get('error', ''),
-                                                 self._remote_ftp_queue_error, self._remote_ftp_error,
+                                                 *self._publication.warnings(),
                                                  public_error])))
 
     def rebuild(self, record_id):
@@ -1097,7 +875,7 @@ class GroundMedia:
             if check.returncode or check.stderr.strip():
                 raise RuntimeError('重建文件不能完整解码：' + check.stderr[-500:])
             metadata.update(state='ready', variant='rebuilt', rebuilt_from=record['id'])
-            self._publish_recording(target, record_id, record, metadata)
+            self._publish_recording(target, record_id, (record['aircraft_id'], record['session_id']), metadata)
         except Exception as exc:
             self.store.update(record_id, state='error', error=str(exc))
             self.fail_delivery(dict(aircraft_id=record['aircraft_id'], session_id=record['session_id'],
@@ -1121,25 +899,16 @@ class GroundMedia:
         self._relay_stops.shutdown(wait=True)
         with self.lock:
             self._retry_fragments()
-        self._closing_relays.clear()
-        for process, relay_group in list(self._processes.items()):
-            try:
-                if relay_group:
-                    stop_process(process, RELAY_STOP_SECONDS, relay_group=True)
-                    self.store.release_recording(process)
-                else:
-                    stop_process(process)
-                self._processes.pop(process, None)
-            except (OSError, subprocess.TimeoutExpired) as exc:
-                logging.error('媒体进程未能确认停止：%s', exc)
+            self._processes.stops_drained()
+        self._processes.stop_remaining(stop_process, self.store.release_recording,
+                                       relay_timeout=RELAY_STOP_SECONDS)
         self.workers.shutdown(wait=True)
         with self.lock:
             # A final decode can fail after the handoff retry. Only error writes remain safe.
-            for snapshot, reason, _ in list(self._pending_fragments.values()):
-                if reason:
-                    self._commit_fragment(snapshot, reason)
-            for record_id, (_, _, warning) in self._pending_fragments.items():
-                logging.error('媒体服务关闭时录像仍未完成收尾，已保留片段 %s：%s', record_id, warning)
+            self._retry_fragments(errors_only=True)
+            for item in self._archive.pending():
+                logging.error('媒体服务关闭时录像仍未完成收尾，已保留片段 %s：%s',
+                              item.snapshot.record_id, item.warning)
         if self.ftp:
             self.ftp.close_all()
 

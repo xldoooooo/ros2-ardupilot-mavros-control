@@ -14,6 +14,7 @@ from unittest.mock import Mock, patch
 import pytest
 
 from video_service.ground_media import GroundMedia
+from video_service.recording_session import RecordingFragment
 from tests.video.support import LocalQueue, calibration_file
 
 
@@ -46,10 +47,8 @@ def live_record(media, tmp_path, payload, number=1, corrupt=False):
         partial.write_bytes(b'not-a-video')
     else:
         video(partial, 'red' if number == 1 else 'blue')
-    snapshot = dict(aircraft_id=payload['aircraft_id'], session_id=payload['session_id'],
-                    record_id=record_id, partial=str(partial), metadata=payload,
-                    interruptions=['网络中断，有时间缺口'], options={}, received_at=time.time() - 5,
-                    finished_at=time.time(), record_started=None)
+    snapshot = RecordingFragment(payload['aircraft_id'], payload['session_id'], record_id, str(partial),
+                                 time.time() - 5, time.time(), None, payload, {}, ('网络中断，有时间缺口',))
     media._validate_recording(snapshot)
     return record_id
 
@@ -148,7 +147,8 @@ def test_cross_device_copy_allows_notices_and_rechecks_delivery(tmp_path, outcom
             source.write_bytes(b'validated')
             with (patch.object(shutil, 'copyfileobj', side_effect=blocked_copy) as copying,
                   patch.object(media.store, 'register_processed', wraps=media.store.register_processed) as publish):
-                pending = pool.submit(media._publish_recording, source, record_id, owner, dict(owner))
+                identity = owner['aircraft_id'], owner['session_id']
+                pending = pool.submit(media._publish_recording, source, record_id, identity, dict(owner))
                 try:
                     assert entered.wait(2)
                     pool.submit(media.session, dict(owner, aircraft_id='uav003')).result(timeout=2)
@@ -246,6 +246,90 @@ def test_late_binding_survives_final_video_processing(tmp_path, variant):
         close(media)
 
 
+@pytest.mark.parametrize('assembled', ['ready', 'error', 'missing'])
+def test_wait_for_merge_then_choose_assembly_or_longest_playable_fragment(tmp_path, assembled):
+    """A previous assembly attempt blocks another merge even when its file disappeared."""
+    media = ground(tmp_path)
+    try:
+        media.session(notice())
+        ids = []
+        for index, duration in enumerate((5, 8, 8, 2)):
+            path = tmp_path / f'fragment-{index}.mkv'
+            path.write_bytes(b'playable')
+            metadata = dict(duration=duration, assembled=index == 3)
+            ids.append(media.store.register_processed(path, 'uav002', 'session-one', metadata))
+        merged = ids[-1]
+        media.store.update(merged, state='processing')
+        media._assemble_recordings = Mock()
+        media._finalize_uploaded_videos()
+        assert media.delivery_status('uav002', 'session-one')['state'] == 'waiting'
+        media.store.update(merged, state='error' if assembled == 'error' else 'incomplete')
+        if assembled == 'missing':
+            Path(media.store.get(merged)['path']).unlink()
+        media._finalize_uploaded_videos()
+        result = media.delivery_status('uav002', 'session-one')
+        assert result['record_id'] == (merged if assembled == 'ready' else ids[1])
+        media._assemble_recordings.assert_not_called()
+    finally:
+        close(media)
+
+
+@pytest.mark.parametrize('case', ['ready', 'processing', 'error', 'original', 'unavailable'])
+def test_fallback_is_saved_before_choosing_rebuild_or_manual_action(tmp_path, case):
+    """Preserve observable order, including the last ready rebuild and first upload failure."""
+    media = ground(tmp_path)
+    owner = 'uav002', 'session-one'
+    events = []
+    save = media._save_sessions
+    public_url = media.store.public_url
+
+    def persist():
+        save()
+        events.append(json.loads((media.root / 'sessions.json').read_text())['/'.join(owner)]['delivery']['state'])
+
+    def inspect(record):
+        events.append(record['id'])
+        return public_url(record)
+
+    try:
+        media.session(dict(notice(), upload_records=[
+            dict(kind='video', session_id=owner[1], state='failed', error='first error'),
+            dict(kind='video', session_id=owner[1], state='needs_attention', error='last error')]))
+        for index in range(2):
+            original = media.store.create_record(*owner, variant='original')
+            path = media.root / 'internal' / f'{index}.mp4'
+            if case != 'unavailable':
+                path.write_bytes(b'original')
+            media.store.update(original, state='original_ready', original_path=str(path))
+        ready = []
+        if case == 'ready':
+            for index in range(2):
+                path = tmp_path / f'rebuilt-{index}.mp4'
+                path.write_bytes(b'playable')
+                ready.append(media.store.register_processed(path, *owner, metadata=dict(variant='rebuilt')))
+        if case in ('ready', 'processing', 'error'):
+            rebuilt = media.store.create_record(*owner, variant='rebuilt')
+            media.store.update(rebuilt, state='error' if case == 'error' else 'processing', error='broken')
+        media._save_sessions = persist
+        media.store.public_url = inspect
+        media.rebuild = Mock()
+        media._finalize_uploaded_videos()
+        result = media.delivery_status(*owner)
+        if case == 'ready':
+            assert events == ['fallback', *ready, 'ready'] and result['record_id'] == ready[-1]
+        elif case in ('processing', 'original'):
+            assert events == ['fallback'] and result['state'] == 'fallback'
+        else:
+            assert events == ['fallback', 'failed']
+            assert result['error'] == ('broken' if case == 'error' else 'first error')
+        if case == 'original':
+            media.rebuild.assert_called_once_with(original)
+        else:
+            media.rebuild.assert_not_called()
+    finally:
+        close(media)
+
+
 @pytest.mark.integration
 def test_multiple_live_fragments_are_joined_without_original(tmp_path):
     """Keep every playable fragment in one public file without hiding the interruption."""
@@ -302,12 +386,11 @@ def test_failure_stops_retry_and_processing_across_restart(tmp_path, cause):
     media = ground(tmp_path, timeout=1)
     payload = notice()
     try:
-        media.session(payload)
         if cause == 'timeout':
-            media._deliveries['uav002/session-one']['landed_at'] -= 2
+            media.session(dict(payload, landed_at=payload['landed_at'] - 2))
         else:
-            media._uploads['uav002'] = [dict(session_id='session-one', kind='video',
-                                           state='needs_attention', error='Permission denied')]
+            media.session(dict(payload, upload_records=[
+                dict(session_id='session-one', kind='video', state='needs_attention', error='Permission denied')]))
         wait_delivery(media, 'failed')
         assert ('uav002', 'session-one') in media.store.stopped_sessions
         restored = media.store.create_record('uav002', 'session-one', variant='original', metadata=payload)
@@ -378,12 +461,12 @@ def test_failed_delivery_terminates_running_processing_job(tmp_path):
         worker = threading.Thread(target=run)
         worker.start()
         deadline = time.monotonic() + 3
-        while record not in media._jobs and time.monotonic() < deadline:
+        while record not in dict(media._archive.running()) and time.monotonic() < deadline:
             time.sleep(.01)
-        assert record in media._jobs
+        assert record in dict(media._archive.running())
         media.fail_delivery(dict(source_id='delivery-gui', mission_sequence=8, error='等待超时'))
         worker.join(timeout=3)
-        assert not worker.is_alive() and errors and not media._jobs
+        assert not worker.is_alive() and errors and not media._archive.running()
         assert media.store.get(record)['state'] == 'error'
     finally:
         if worker and worker.is_alive():
@@ -398,8 +481,10 @@ def test_recording_stop_does_not_start_landing_timeout(tmp_path):
     payload = notice()
     payload.pop('landed_at')
     try:
-        media.session(payload)
-        media._deliveries['uav002/session-one']['ended_at'] -= 60
+        with patch('video_service.ground_media.time', wraps=time) as clock:
+            ended_at = clock.time.return_value = time.time() - 60
+            media.session(payload)
+        assert media.delivery_status('uav002', 'session-one')['ended_at'] == ended_at
         assert wait_delivery(media, 'fallback')['state'] == 'fallback'
         # A durable landing event may arrive after the camera session was already closed.
         media.session({**payload, 'action': 'start', 'landed_at': time.time() - 2})

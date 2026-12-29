@@ -44,7 +44,7 @@ def test_missing_original_stops_only_its_own_session(tmp_path, old_ticket, new_t
                                mission_sequence=ticket, action='start'))
             process = Mock()
             process.poll.return_value = None
-            media.sessions[aircraft]['relay'] = process
+            media.sessions[aircraft].relay = process
             relays[aircraft] = process
 
         # A later notice for the active session carries the old recording's missing cache entry.
@@ -59,7 +59,7 @@ def test_missing_original_stops_only_its_own_session(tmp_path, old_ticket, new_t
         assert media.store.stopped_sessions == {('uav002', 'old')}
         for aircraft, session, _ in active:
             assert media.delivery_status(aircraft, session)['state'] == 'waiting'
-            assert media.sessions[aircraft]['relay'] is relays[aircraft]
+            assert media.sessions[aircraft].relay is relays[aircraft]
 
 
 @pytest.mark.parametrize('aircraft', ['uav002', ''], ids=['complete', 'legacy-no-aircraft'])
@@ -72,7 +72,7 @@ def test_explicit_session_failure_does_not_fall_back_to_matching_ticket(tmp_path
         media.session(dict(notice, session_id='old'))
         assert media.delivery_status('uav002', 'old')['state'] == 'failed'
         assert media.delivery_status('uav002', 'current')['state'] == 'waiting'
-        assert media.sessions['uav002']['session_id'] == 'current'
+        assert media.sessions['uav002'].session_id == 'current'
 
 
 def test_failure_without_session_needs_one_identifiable_mission(tmp_path):
@@ -94,7 +94,7 @@ def test_failure_without_session_needs_one_identifiable_mission(tmp_path):
             with pytest.raises(ValueError):
                 media.fail_delivery(dict(aircraft_id='uav001', source_id='onboard-flight',
                                          mission_sequence=unbound))
-        assert media.sessions['uav001']['session_id'] == 'initial'
+        assert media.sessions['uav001'].session_id == 'initial'
 
 
 def test_failure_before_notice_keeps_aircraft_scope_and_binds_only_once(tmp_path):

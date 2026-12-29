@@ -15,6 +15,7 @@ import time
 import uuid
 
 from .media_store import atomic_json, file_hash, safe_component, safe_media_filename
+from .upload_index import UploadIndex
 
 # A legacy pathname alone cannot establish which original now occupies it.
 UNVERIFIED_SOURCE = '旧版缓存缺少原片校验信息或校验不符，已保留文件，请人工核对'
@@ -55,114 +56,35 @@ class UploadQueue:
         self.db.commit()
         for name in ('manifests', 'acks'):
             (self.root / name).mkdir(exist_ok=True)
-        self._blocked_sessions = set()
-        self._duplicate_starts = set()
-        self._unverified_paths = set()
-        self._unverified_ids = set()
+        self._index = UploadIndex(self.aircraft_id)
         self._legacy_mismatches = {}
         for record in self._read_records(check_index=True):
-            if record['state'] == 'uploading' and self._can_process(record):
+            if record['state'] == 'uploading' and self._index.profile_allows(record):
                 self._save(record, state='retry', retry_at=0, recovering=True)
-
-    def _identify_owners(self, records):
-        """Reuse the verified queue scan. The decision table is keyed only by session."""
-        self._source_ids = {}
-        self._registered_sessions = set()
-        self._unverified_sessions = set()
-        starts, duplicates = set(), set()
-        for record in records:
-            self._track_record(record, loading=True)
-            # Each begin() writes one row. Retries update that same ID, while a second
-            # start ID can represent an independent flight in pre-reservation queues.
-            session = record.get('session_id')
-            if (record.get('kind') == 'event' and record.get('event') == 'session_start'
-                    and isinstance(session, str) and self._verified_id(record)):
-                if session in starts:
-                    duplicates.add(session)
-                starts.add(session)
-        if duplicates - self._duplicate_starts:
-            logging.warning('旧媒体队列存在重复开始的航次，已保留原片并暂停这些航次的自动交付和清理')
-        self._duplicate_starts = duplicates
-        # Do not hash malformed fields before the legacy reader reports the first bad row.
-        foreign = {r['session_id'] for r in records if isinstance(r.get('session_id'), str)
-                   and r.get('aircraft_id') not in (None, '', self.aircraft_id)}
-        self._foreign_sessions = frozenset(foreign)
-        # An unlabelled original or event alone is not evidence for the current profile.
-        if foreign or any(not r.get('aircraft_id') and (r.get('path') or r.get('event')) for r in records):
-            local = {r['session_id'] for r in records if isinstance(r.get('session_id'), str)
-                     and r.get('aircraft_id') == self.aircraft_id and self._verified_id(r)}
-            foreign.update(self._registered_sessions - local)
-        blocked = foreign | duplicates
-        if not blocked:
-            # A single profile needs no session/path index. Do not pre-empt legacy row errors.
-            self._blocked_sessions = set()
-            self._blocked_paths = set()
-            return
-        if foreign - self._blocked_sessions:
-            logging.warning('媒体缓存有外机或归属不明的会话，已暂停这些会话的传输和清理')
-        self._blocked_sessions = blocked
-        # enqueue() stores resolved paths. A new recording may reuse an older profile's
-        # filename before that profile's retention timer expires.
-        self._blocked_paths = {r['path'] for r in records if isinstance(r.get('session_id'), str)
-                               and r['session_id'] in blocked and isinstance(r.get('path'), str)
-                               and r['path'] and r.get('state') != 'cache_deleted'}
-
-    def _track_record(self, record, *, loading=False):
-        """Track registered sessions and every live reference to their originals."""
-        if isinstance(record.get('session_id'), str):
-            sessions = self._registered_sessions if self._verified_id(record) else self._unverified_sessions
-            sessions.add(record['session_id'])
-        path, key = record.get('path'), record.get('id')
-        if not isinstance(path, str) or not path or not isinstance(key, str):
-            return
-        if record.get('state') != 'cache_deleted':
-            self._source_ids.setdefault(path, set()).add(key)
-        elif not loading and path in self._source_ids:
-            self._source_ids[path].discard(key)
-            if not self._source_ids[path]:
-                del self._source_ids[path]
-
-    def _verified_id(self, record):
-        """Only a unique, matching storage key can identify an upload for automatic work."""
-        key = record.get('id')
-        return isinstance(key, str) and key not in self._unverified_ids
-
-    def _can_process(self, record):
-        """Keep foreign and ambiguous history readable but out of automatic work."""
-        if record.get('aircraft_id') not in (None, '', self.aircraft_id):
-            return False
-        if not self._blocked_sessions:
-            return True
-        session, path = record.get('session_id'), record.get('path')
-        return not (isinstance(session, str) and session in self._blocked_sessions
-                    or isinstance(path, str) and path in self._blocked_paths)
 
     def _unchanged(self, version):
         """total_changes tracks this connection. data_version covers commits by other queues."""
-        return (self.db.total_changes == self._known_changes
+        return (self.db.total_changes == self._index.known_changes
                 and self.db.execute('PRAGMA data_version').fetchone()[0] == version)
 
     def _refresh_owners(self, *, with_records=False):
         """An older connection can outlive a profile switch in the same cache."""
         with self.lock:
-            if not self._unchanged(self._owner_version):
+            if not self._unchanged(self._index.owner_version):
                 return self._read_records(check_index=True)
         if with_records:
             return self.records()
 
     def _work_records(self):
         """Filter only the worker view. Callers still reserve every historical session ID."""
-        return (r for r in self._refresh_owners(with_records=True) if self._authorized(r))
-
-    def _authorized(self, record):
-        """Session recovery and automatic transfers require the same evidence."""
-        return self._verified_id(record) and self._can_process(record)
+        return (r for r in self._refresh_owners(with_records=True) if self._index.authorized(r))
 
     def recovery_events(self):
         """Report event permissions and foreign sessions from one verified database snapshot."""
         with self.lock:
             rows = self._read_records(check_index=True)
-            return [(r, self._authorized(r)) for r in rows if r['kind'] == 'event'], self._foreign_sessions
+            events = [(r, self._index.authorized(r)) for r in rows if r['kind'] == 'event']
+            return events, self._index.foreign_sessions
 
     def owns_event(self, event):
         """A recovered event can change delivery state, but not recording identity or ownership."""
@@ -172,14 +94,7 @@ class UploadQueue:
             if not row:
                 return False
             current = json.loads(row[0])
-            return self._authorized(current) and all(current.get(k) == event.get(k) for k in (
-                'id', 'session_id', 'aircraft_id', 'kind', 'event', 'metadata', 'created_at'))
-
-    @staticmethod
-    def _indexable(record):
-        """Queue-generated IDs are ASCII and timestamps can be sorted together."""
-        return (isinstance(record, dict) and isinstance(record.get('id'), str)
-                and record['id'].isascii() and isinstance(record.get('created_at'), (int, float)))
+            return self._index.owns_event(current, event)
 
     @contextmanager
     def _writer(self):
@@ -187,7 +102,7 @@ class UploadQueue:
         with self.lock:
             if self.db.in_transaction:
                 raise RuntimeError('Cannot save an upload in an open transaction')
-            if self._owner_version is None:
+            if self._index.owner_version is None:
                 self._refresh_owners()
             with self.db:
                 self.db.execute('BEGIN IMMEDIATE')
@@ -202,7 +117,7 @@ class UploadQueue:
             if from_event is not None and (
                     from_event['session_id'] != record['session_id'] or not self.owns_event(from_event)):
                 return False
-            if not self._verified_id(record):
+            if not self._index.verified_id(record):
                 raise sqlite3.IntegrityError('Ambiguous media record ID')
             self._apply_delivery(record)
             self._write_record(record, new=True)
@@ -219,10 +134,7 @@ class UploadQueue:
         if changes.keys() - PROGRESS_FIELDS:
             raise ValueError('Cannot change an upload identity')
         with self._writer():
-            # A restart may reset a canonical uploading row with an ambiguous duplicate,
-            # but only when its SQL target still matches the complete original snapshot.
-            if not self._authorized(record) and not (
-                    recovering and self._can_process(record) and isinstance(record.get('id'), str)):
+            if not self._index.allows_write(record, recovering=recovering):
                 return False
             if not self._matches_snapshot(record):
                 logging.warning('媒体队列记录已变化，已忽略过期写入：%s', record['id'])
@@ -239,9 +151,9 @@ class UploadQueue:
                                    (record['session_id'],)).fetchone()
         if not delivery:
             return None
-        if self._verified_id(record) and record['session_id'] not in self._registered_sessions:
+        if self._index.verified_id(record) and not self._index.registered(record['session_id']):
             raise RuntimeError(f"已有归属不明的交付决定，不能复用会话号 {record['session_id']}")
-        if record['kind'] == 'event' or record['state'] == 'cache_deleted' or not self._can_process(record):
+        if record['kind'] == 'event' or record['state'] == 'cache_deleted' or not self._index.profile_allows(record):
             return None
         if delivery[0] == 'failed':
             record.update(state='needs_attention', error=delivery[1], retry_at=0)
@@ -257,14 +169,7 @@ class UploadQueue:
             self.db.execute('INSERT INTO uploads VALUES (?, ?)', (record['id'], data))
         else:
             self.db.execute('UPDATE uploads SET data=? WHERE id=?', (data, record['id']))
-        # A pre-reservation writer can add a second start even on this connection.
-        recheck_start = (new and record.get('event') == 'session_start'
-                         and record['session_id'] in self._registered_sessions)
-        self._track_record(record)
-        # A newly labelled sibling can establish ownership for an unlabelled original.
-        if (not recheck_start and self._indexable(record)
-                and (not self._blocked_sessions or record['session_id'] not in self._blocked_sessions)):
-            self._known_changes += 1
+        self._index.record_written(record, new=new)
 
     def records(self, *, for_notice=False):
         """Read all history by default. Legacy notices may include unlabelled summaries only."""
@@ -272,15 +177,7 @@ class UploadQueue:
             return self._read_records()
         with self.lock:
             rows = self._read_records(check_index=True)
-            notices = []
-            for row in rows:
-                session = row.get('session_id')
-                if not self._verified_id(row) or (isinstance(session, str) and session in self._duplicate_starts):
-                    continue
-                aircraft = row.get('aircraft_id')
-                if aircraft == self.aircraft_id or (not aircraft and session not in self._foreign_sessions):
-                    notices.append(row)
-            return notices
+            return [row for row in rows if self._index.includes_notice(row)]
 
     def _read_records(self, *, check_index=False):
         """Verify keys at recovery or after untracked writes, without a second full scan."""
@@ -296,34 +193,12 @@ class UploadQueue:
                 rows = self.db.execute('SELECT data FROM uploads').fetchall()
         records = [json.loads(row[0]) for row in rows]
         if check_index:
-            # Only called during construction or under the outer queue lock.
-            valid, unverified, bad_ids = True, set(), set()
-            for row, record in zip(rows, records):
-                if self._indexable(record) and record['id'].encode() == row[1]:
-                    continue
-                valid = False
-                # Quarantine both sides of a mismatched mapping, including deleted history.
-                if row[1] is not None and row[1].isascii():
-                    bad_ids.add(row[1].decode('ascii'))
-                if isinstance(record, dict) and isinstance(record.get('id'), str):
-                    bad_ids.add(record['id'])
-                # Distinct SQL rows can look like one path reference after deduplication by id.
-                if isinstance(record, dict) and record.get('state') != 'cache_deleted':
-                    path = record.get('path')
-                    if isinstance(path, str) and path:
-                        unverified.add(path)
+            check = self._index.check_keys(records, (row[1] for row in rows))
         records.sort(key=lambda row: row['created_at'])
         if check_index:
-            if ((bad_ids and bad_ids != self._unverified_ids)
-                    or (unverified and unverified != self._unverified_paths)):
-                logging.warning('媒体队列主键无法核对，已暂停受影响记录的传输、写回和清理')
-            self._unverified_ids = bad_ids
-            self._unverified_paths = unverified
-            self._identify_owners(records)
-            # total_changes does not decrease on rollback. Never reuse an uncommitted view.
-            self._owner_version = None if self.db.in_transaction else version
-            self._index_version = self._owner_version if valid else None
-            self._known_changes = changes
+            # Only called during construction or under the outer queue lock.
+            self._index.rebuild(records, check, version=version, changes=changes,
+                                in_transaction=self.db.in_transaction)
         return records
 
     def _active_record(self):
@@ -331,14 +206,14 @@ class UploadQueue:
         with self.lock:
             key = self._active_record_id
             valid_key = key is None or (isinstance(key, str) and key.isascii())
-            if self._index_version is not None and valid_key:
+            if self._index.lookup_version is not None and valid_key:
                 row = None
                 if key is not None:
                     # Defer UTF-8 decoding until the snapshot is verified. Otherwise a damaged
                     # active row could mask the first unreadable TEXT in the original scan.
                     row = self.db.execute('SELECT CAST(data AS BLOB) FROM uploads WHERE id=?', (key,)).fetchone()
                 # Verify after the read so a commit during the lookup is also observed.
-                if self._unchanged(self._index_version):
+                if self._unchanged(self._index.lookup_version):
                     return json.loads(row[0]) if row else None
             records = self._read_records(check_index=True)
             return next((record for record in records if record['id'] == key), None)
@@ -370,11 +245,9 @@ class UploadQueue:
         with self.lock:
             # Repeated enqueue of the same finalized pathname is one business file.
             for record in self._refresh_owners(with_records=True):
-                if (self._verified_id(record) and record.get('path') == str(path)
-                        and record['session_id'] == session_id and record['state'] != 'cache_deleted'
-                        and (record.get('aircraft_id') == self.aircraft_id or self._can_process(record))):
+                if self._index.matches_upload(record, str(path), session_id):
                     return record['id']
-            if str(path) in self._blocked_paths:
+            if self._index.blocked_path(str(path)):
                 logging.warning('媒体路径与其他飞机的记录冲突，暂停该文件的传输和清理：%s', path)
             record_id = uuid.uuid4().hex
             self._insert(dict(id=record_id, aircraft_id=self.aircraft_id, session_id=session_id,
@@ -403,7 +276,7 @@ class UploadQueue:
         with self.lock:
             self._refresh_owners()
             decisions = self.db.execute('SELECT session_id FROM delivery')
-            return self._registered_sessions.union(self._unverified_sessions, (row[0] for row in decisions))
+            return self._index.reserved_sessions(row[0] for row in decisions)
 
     def delivery_sessions(self):
         """Return unfinished video sessions, newest first, without polling historical deliveries."""
@@ -439,17 +312,14 @@ class UploadQueue:
                     return
                 self._refresh_owners()
                 if failed_upload is not None and (
-                        failed_upload['session_id'] != session_id or not self._authorized(failed_upload)
+                        failed_upload['session_id'] != session_id or not self._index.authorized(failed_upload)
                         or not self._matches_snapshot(failed_upload)):
                     return
-                if session_id in self._blocked_sessions:
-                    return
-                if session_id not in self._registered_sessions:
-                    logging.warning('没有对应的队列记录，已忽略交付决定：%s', session_id)
+                if not self._index.accepts_decision(session_id):
                     return
                 self.db.execute('INSERT OR REPLACE INTO delivery VALUES (?, ?, ?)',
                                 (session_id, state, str(reason)))
-                self._known_changes += 1
+                self._index.decision_written()
             if state == 'failed':
                 logging.error('Media delivery stopped: session=%s reason=%s', session_id, reason)
             for record in self._work_records():
@@ -460,7 +330,7 @@ class UploadQueue:
                 else:
                     self._save(record)
             active = self._active_record()
-            should_stop = (active and self._authorized(active)
+            should_stop = (active and self._index.authorized(active)
                            and active['session_id'] == session_id and
                            (state == 'failed' or state == 'ready' and active['kind'] == 'video'))
             if should_stop and self.current_process and self.current_process.poll() is None:
@@ -475,9 +345,9 @@ class UploadQueue:
             active = self._active_record()
             if active and active['state'] in {'needs_attention', 'retained', 'cache_deleted'}:
                 raise RuntimeError('Session media upload stopped by delivery decision')
-            if transferring and self._active_record_id in self._unverified_ids:
+            if transferring and self._index.ambiguous_key(self._active_record_id):
                 raise RuntimeError('Media upload blocked by ambiguous storage key')
-            if active and not self._can_process(active):
+            if active and not self._index.profile_allows(active):
                 raise RuntimeError('Active media does not belong exclusively to this aircraft')
             if transferring and self._active_upload is not None and active != self._active_upload:
                 raise RuntimeError('Media upload changed during transfer')
@@ -589,7 +459,7 @@ class UploadQueue:
 
     def _upload(self, record):
         """Copy the complete payload first and publish its manifest with remote rename."""
-        if not self._authorized(record):
+        if not self._index.authorized(record):
             raise RuntimeError('Media does not belong exclusively to this aircraft')
         if not self._save(record, state='uploading', attempts=record['attempts'] + 1, error=''):
             return
@@ -691,13 +561,13 @@ class UploadQueue:
             # Never commit a caller's transaction. A rollback cannot restore an unlinked file.
             if self.db.in_transaction:
                 return False
-            if self._owner_version is None:
+            if self._index.owner_version is None:
                 # Rebuild once outside the write transaction, not once per expired original.
                 self._refresh_owners()
             with self.db:
                 self.db.execute('BEGIN IMMEDIATE')
                 self._refresh_owners()
-                if not self._authorized(record) or record.get('path') in self._unverified_paths:
+                if not self._index.allows_cleanup(record):
                     return False
                 row = self.db.execute('SELECT data FROM uploads WHERE id=?', (record['id'],)).fetchone()
                 if not row or json.loads(row[0]) != record:
@@ -712,7 +582,7 @@ class UploadQueue:
                             return False
                         if record['state'] == 'retained' and decision != 'ready':
                             raise OSError('缺少有效的地面交付确认，已保留原片')
-                        if len(self._source_ids.get(record['path'], ())) > 1:
+                        if self._index.shared_source(record['path']):
                             raise OSError('另有媒体记录引用同一路径，已保留原片')
                         source = Path(record['path'])
                         info = source.stat()
@@ -753,7 +623,7 @@ class UploadQueue:
                 try:
                     self._upload(record)
                 except (OSError, ValueError, RuntimeError) as error:
-                    if not self._can_process(record):
+                    if not self._index.profile_allows(record):
                         return
                     if record['kind'] != 'event' and self._needs_attention(error):
                         self.set_delivery(record['session_id'], 'failed', str(error), failed_upload=record)

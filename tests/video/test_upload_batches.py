@@ -65,7 +65,7 @@ def test_legacy_history_stays_out_of_recordings_and_replaces_the_previous_snapsh
                   action='start', upload_records=[upload('first')])
     with receiver(tmp_path) as (media, url):
         assert not post(url, notice)
-        metadata = media.sessions['uav002']['metadata']
+        metadata = media.sessions['uav002'].metadata
         assert 'upload_records' not in metadata and metadata['mission_sequence'] == 12
         assert [row['id'] for row in media.inventory()['records']] == ['first']
         assert not post(url, dict(notice, action='end', upload_records=[upload('second')]))
@@ -99,7 +99,7 @@ def test_partial_and_repeated_batches_merge_by_id_without_rolling_back_newer_rep
         assert len(records) == 3
         assert {row['id']: row['cache_state'] for row in records} == {
             'prior': 'retained', 'first': 'deleted', 'second': 'retained'}
-        assert media.sessions['uav002']['metadata'] == notice
+        assert media.sessions['uav002'].metadata == notice
         post(url, dict(notice, upload_records=[]))
         with pytest.raises(HTTPError) as rejected:
             batch(url, second, upload('other'))
@@ -198,7 +198,7 @@ def test_oversized_history_uses_bounded_posts_and_survives_an_interrupted_snapsh
             service.begin('gui')
             assert immediate.call_count == 1
         session = service.session['session_id']
-        assert media.sessions['uav002']['session_id'] == session
+        assert media.sessions['uav002'].session_id == session
 
         def disconnect(request, **options):
             if request.selector == '/api/uploads' and media.inventory()['records']:
@@ -225,7 +225,7 @@ def test_oversized_history_uses_bounded_posts_and_survives_an_interrupted_snapsh
         assert {row['id']: row['metadata'] for row in records} == {
             row['id']: row['metadata'] for row in expected}
         assert all(row['cache_state'] == 'deleted' for row in records)
-        assert media.sessions['uav002']['session_id'] == session
+        assert media.sessions['uav002'].session_id == session
 
 
 @pytest.mark.integration
@@ -242,7 +242,7 @@ def test_single_oversize_record_does_not_hide_later_original_loss(tmp_path):
         assert len(service.queue.summary()[0]['metadata']['text']) == 400000
         media._finalize_uploaded_videos()
         assert media.delivery_status('uav002', 'old')['state'] == 'failed'
-        assert service.session['session_id'] == media.sessions['uav002']['session_id']
+        assert service.session['session_id'] == media.sessions['uav002'].session_id
 
 
 @pytest.mark.integration
@@ -269,7 +269,7 @@ def test_restart_recovers_only_a_real_session_and_keeps_known_ends_closed(tmp_pa
             elif event == 'session_end':
                 assert not media.sessions and media.delivery_status('uav002', 'real')['ended_at']
             else:
-                assert media.sessions['uav002']['session_id'] == 'real'
+                assert media.sessions['uav002'].session_id == 'real'
                 if event == 'session_landed':
                     assert media.delivery_status('uav002', 'real')['landed_at'] == 3
 
@@ -317,7 +317,7 @@ def test_shutdown_between_batches_drops_pending_bytes_without_replaying_the_old_
         assert [request.selector for request in requests] == [
             '/api/session', '/api/uploads', '/api/session', '/api/session']
         assert media.delivery_status('uav002', before)['ended_at']
-        assert media.sessions['uav002']['session_id'] == service.session['session_id'] != before
+        assert media.sessions['uav002'].session_id == service.session['session_id'] != before
         assert 0 < len(media.inventory()['records']) < 4096
 
 
@@ -401,7 +401,7 @@ def test_shared_cache_never_advertises_foreign_rows_or_blocks_local_video_loss(t
         requests = sync_history(service)
         media._finalize_uploaded_videos()
         assert media.delivery_status('uav001', 'old')['state'] == 'failed'
-        assert media.sessions['uav001']['session_id'] == session
+        assert media.sessions['uav001'].session_id == session
         posts = [request for request in requests if isinstance(request, Request)]
         assert any(request.selector == '/api/uploads' for request in posts) == (count == 37)
         rows = [row for request in posts for row in json.loads(request.data).get('upload_records', [])]
@@ -437,7 +437,7 @@ def test_shared_cache_uses_local_session_and_skips_foreign_and_ambiguous_polls(t
                   for record in service.queue.records() if record['kind'] == 'video'}
         assert states == {('uav001', 'local-video'): 'queued', ('uav001', 'shared'): 'held',
                           ('simulation', 'sim-video'): 'held', ('simulation', 'shared'): 'held'}
-        assert media.sessions['uav001']['session_id'] == 'local'
+        assert media.sessions['uav001'].session_id == 'local'
         assert '其他飞机' in service.error
         assert sum('其他飞机' in message for message in caplog.messages) == 1
 
@@ -461,7 +461,7 @@ def test_unlabelled_lifecycle_never_creates_a_round_from_archive_metadata(tmp_pa
         assert '归属' in service.error
         service.begin('local')
         request, = sync_history(service)
-        assert media.sessions['uav002']['session_id'] == service.session['session_id'] != 'old'
+        assert media.sessions['uav002'].session_id == service.session['session_id'] != 'old'
         summary, = json.loads(request.data)['upload_records']
         assert summary['id'] == key and summary['aircraft_id'] == 'uav002'
         assert 'aircraft_id' not in service.queue.records()[0]
@@ -485,7 +485,7 @@ def test_restart_uses_latest_recoverable_session(tmp_path, witness):
     with receiver(tmp_path) as (media, url), sender(tmp_path, url) as service:
         sync_history(service)
         expected = 'later' if witness else 'local'
-        assert media.sessions['uav002']['session_id'] == expected
+        assert media.sessions['uav002'].session_id == expected
         assert {'local', 'later'} <= service._session_ids
 
 
@@ -573,7 +573,7 @@ def test_new_round_reserves_preexisting_orphan_decision_id(tmp_path):
             clock.now.return_value = datetime(2026, 10, 27, 12, 34, 56)
             assert service.begin('current')
         assert service.session['session_id'] == 'mission-20261027-123457'
-        assert media.sessions['uav002']['session_id'] == service.session['session_id']
+        assert media.sessions['uav002'].session_id == service.session['session_id']
         assert list(service.queue.db.execute('SELECT * FROM delivery')) == [(candidate, 'ready', '')]
 
 
