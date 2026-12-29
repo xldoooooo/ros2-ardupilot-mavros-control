@@ -171,6 +171,7 @@ RULES = {
     "ground_station_core/qt_ui/window_chrome.py": ("gui",),
     "ground_station_core/qt_ui/__init__.py": ("gui",),
     "video_service/*": ("video",),
+    "tests/video/camera_support.py": ("video",),
     "video_service/camera_panel.py": ("video", "ui"),
     "*onboard_video.sh": ("video",),
     "correction_service/*": ("correction",),
