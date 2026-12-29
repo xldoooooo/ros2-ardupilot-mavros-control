@@ -43,6 +43,39 @@ def basis(h):
     h.spin(.1)
 
 
+@pytest.mark.parametrize("avoidance_node", [WORKER], indirect=True)
+def test_line_raw_clock_and_extnav_basis_are_independent_of_search_speed(calibration_node, monkeypatch):
+    """Same-epoch stale raw is unusable. Device time still needs a matching extnav sample."""
+    from builtin_interfaces.msg import Time
+
+    h = calibration_node
+    raw = next(pub for pub in h.node.publishers if pub.topic_name == "/odin1/odometry_highfreq")
+    publish = raw.publish
+    offset = 0
+
+    def shift_header(message):
+        # Other streams share the original timestamp object in the fixture.
+        stamp = message.header.stamp
+        message.header.stamp = Time(sec=stamp.sec - offset, nanosec=stamp.nanosec)
+        publish(message)
+
+    monkeypatch.setattr(raw, "publish", shift_header)
+    h.raw_body_velocity = (float("nan"), 0., 0.)  # Tag requires this velocity. Line geometry does not.
+    basis(h)
+    assert submit(h, [point(3., calibration=False)]).accepted
+    h.until(lambda: h.status[-1].target_position.y > .04)
+    offset = 2  # Beyond the pose deadline but within the same clock epoch.
+    waiting = "等待连续 raw 与有效 extnav 基准"
+    h.until(lambda: waiting in h.status[-1].line_follow_detail)
+    offset = 20  # Different epoch, so callback arrival supplies freshness.
+    h.until(lambda: "巡线观测" in h.status[-1].line_follow_detail)
+    h.extnav.final_sample_revision += 1
+    h.until(lambda: waiting in h.status[-1].line_follow_detail)
+    h.extnav.revision = h.extnav.final_sample_revision
+    h.until(lambda: "巡线观测" in h.status[-1].line_follow_detail)
+    assert not h.land_calls and not any(r.final for r in h.results)
+
+
 @pytest.mark.parametrize("avoidance_node", [{"line_follow_worker": str(DOUBLE.with_suffix(".missing"))}],
                          indirect=True)
 def test_missing_program_keeps_original_waypoint(avoidance_node):
