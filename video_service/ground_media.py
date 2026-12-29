@@ -12,6 +12,7 @@ import math
 import os
 from pathlib import Path
 import re
+import select
 import shutil
 import signal
 import subprocess
@@ -56,47 +57,70 @@ def load_settings(path=None):
     return value
 
 
-def _clear_relay_group(pid):
-    """After reaping a relay supervisor, ensure no orphan can still write its fragment."""
-    killed = False
+def _relay_group_exists(pid):
+    """Check for remaining writers without sending a terminating signal."""
     try:
         os.killpg(pid, 0)
-        # Our leader has been reaped. Do not signal a new leader that reused its PID.
-        if Path(f'/proc/{pid}').exists():
-            raise OSError('中继进程组标识已被复用')
-        os.killpg(pid, signal.SIGKILL)
-        killed = True
-        deadline = time.monotonic() + RELAY_REAP_SECONDS
-        while True:
-            os.killpg(pid, 0)
-            if time.monotonic() >= deadline:
-                raise subprocess.TimeoutExpired('relay process group', RELAY_REAP_SECONDS)
-            time.sleep(0.01)
     except ProcessLookupError:
-        return killed
+        return False
+    return True
+
+
+def _relay_exit_code(process):
+    """Observe supervised exits without releasing the leader PID before queued cleanup."""
+    if process.returncode is not None:
+        return process.returncode
+    status = os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+    return status.si_status if status else None
+
+
+def _clear_relay_group(process):
+    """After supervisor exit, only signal a group still holding this relay's private pipe."""
+    killed = False
+    if _relay_group_exists(process.pid) and process.stdin and not process.stdin.closed:
+        # The worker inherits stdin. POLLERR on the write end means all our readers
+        # closed it. A numeric group ID alone could now belong to an unrelated relay.
+        readers = select.poll()
+        readers.register(process.stdin, select.POLLERR)
+        if not readers.poll(0):
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+                killed = True
+            except ProcessLookupError:
+                pass
+    deadline = time.monotonic() + RELAY_REAP_SECONDS
+    while _relay_group_exists(process.pid):
+        if time.monotonic() >= deadline:
+            raise subprocess.TimeoutExpired('relay process group', RELAY_REAP_SECONDS)
+        time.sleep(0.01)
+    return killed
 
 
 def stop_process(process, timeout=12, *, relay_group=False):
     """Wait for a closed file, returning any interruption or raising on unconfirmed exit."""
     if not process:
         return ''
-    code = process.poll()
-    if code is None:
-        process.send_signal(signal.SIGINT)
-        try:
-            code = process.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            if relay_group:
-                try:
-                    os.killpg(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-            else:
-                process.kill()
-            code = process.wait(timeout=RELAY_REAP_SECONDS)
-    if relay_group and _clear_relay_group(process.pid):
-        return '中继退出后仍有录像进程，已强制终止'
-    return f'录像中继异常退出（{code}）' if code else ''
+    try:
+        code = process.poll()
+        if code is None:
+            process.send_signal(signal.SIGINT)
+            try:
+                code = process.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                if relay_group:
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                else:
+                    process.kill()
+                code = process.wait(timeout=RELAY_REAP_SECONDS)
+        if relay_group and _clear_relay_group(process):
+            return '中继退出后仍有录像进程，已强制终止'
+        return f'录像中继异常退出（{code}）' if code else ''
+    finally:
+        if relay_group and process.stdin:
+            process.stdin.close()
 
 
 class GroundMedia:
@@ -116,6 +140,9 @@ class GroundMedia:
         self._remote_ftp_queue_error = ''
         self.stop = threading.Event()
         self.workers = ThreadPoolExecutor(max_workers=3, thread_name_prefix='media-finalize')
+        # Slow recording shutdown must not queue behind long decodes or hold the API lock.
+        self._relay_stops = ThreadPoolExecutor(thread_name_prefix='relay-stop')
+        self._closing_relays = {}
         self.mtx = None
         self.ftp = None
         self._seen_events = set()
@@ -215,7 +242,8 @@ class GroundMedia:
     def _spawn(self, command, name, *, relay_group=False):
         """Keep logs and process ownership local to this media service."""
         with (self.root / f'{name}.log').open('ab') as output:
-            process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=output,
+            process = subprocess.Popen(command, stdin=subprocess.PIPE if relay_group else None,
+                                       stdout=subprocess.DEVNULL, stderr=output,
                                        start_new_session=relay_group)
         with self.lock:
             self._processes[process] = relay_group
@@ -242,6 +270,8 @@ class GroundMedia:
         action = payload.get('action', 'update')
         key = aircraft, session_id
         with self.lock:
+            if self.stop.is_set():
+                return
             self._uploads[aircraft] = payload.get('upload_records', self._uploads.get(aircraft, []))
             delivery = self._deliveries.setdefault('/'.join(key), dict(
                 aircraft_id=aircraft, session_id=session_id, source_id=payload.get('source_id', ''),
@@ -375,9 +405,7 @@ class GroundMedia:
                 self.store.stop_session(item['aircraft_id'], item['session_id'])
                 active = self.sessions.get(item['aircraft_id'])
                 if active and active['session_id'] == item['session_id']:
-                    process = active.get('relay')
-                    if process and process.poll() is None:
-                        process.terminate()
+                    self._finish_fragment(active)
                     self.sessions.pop(item['aircraft_id'], None)
                 self._ended.add((item['aircraft_id'], item['session_id']))
             for record_id, process in list(self._jobs.items()):
@@ -427,6 +455,19 @@ class GroundMedia:
     def _start_stream(self, session):
         """Write encoded packets to the recording from the first frame while publishing RTSP."""
         aircraft = session['aircraft_id']
+        if self.stop.is_set():
+            return
+        previous = self._closing_relays.get(aircraft)
+        if previous:
+            relay, task = previous
+            # A timed-out close retains ownership. Only a confirmed late exit may
+            # release this aircraft's RTSP path, never another aircraft's capture.
+            if not task.done() or relay.poll() is None:
+                return
+            if self._processes.get(relay) and _relay_group_exists(relay.pid):
+                return
+            self._closing_relays.pop(aircraft)
+            self._processes.pop(relay, None)
         base = f"rtsp://127.0.0.1:{self.config.get('rtsp_port', 8554)}/{aircraft}"
         session['output'] = base + '/rectified'
         metadata = {**session['metadata'], 'processing': session['options']}
@@ -451,25 +492,28 @@ class GroundMedia:
         with urlopen(f"http://127.0.0.1:{self.config.get('mediamtx_api_port', 9997)}/v3/paths/list", timeout=2) as response:
             return {item['name']: item for item in json.load(response)['items'] if item.get('ready')}
 
-    def _poll_stream(self, aircraft, session, paths):
+    def _poll_stream(self, aircraft, session, paths, observed_at=None):
         """Check one aircraft while holding the session lock."""
+        if observed_at is None:
+            observed_at = time.time()
         raw_ready = f'{aircraft}/raw' in paths
-        if not raw_ready and time.time() - session['last_seen'] > NOTICE_LOSS_SECONDS:
+        if not raw_ready and observed_at - session['last_seen'] > NOTICE_LOSS_SECONDS:
             self._finish(session, '飞机原始流和会话通知中断，结束状态未知')
             self.sessions.pop(aircraft, None)
             self._save_sessions()
             return
-        if time.time() < session['next_retry']:
+        if observed_at < session['next_retry']:
             return
         if not session['relay']:
             if raw_ready:
                 self._start_stream(session)
             return
-        if session['relay'].poll() is not None:
-            failed = session['relay'].returncode != 0
+        relay = session['relay']
+        code = _relay_exit_code(relay) if self._processes.get(relay) else relay.poll()
+        if code is not None:
             self._finish_fragment(session, '去畸变进程退出，实时录像中断')
             # A failed GPU recording remains a separate fragment; retry with software.
-            if failed:
+            if code:
                 session['options']['backend'] = 'cpu'
             session['next_retry'] = time.time() + RELAY_RETRY_SECONDS
             return
@@ -492,13 +536,18 @@ class GroundMedia:
         """Reconnect interrupted publishers without blocking other aircraft on a single failure."""
         while not self.stop.wait(0.5):
             try:
+                observed_at = time.time()
                 paths = self._paths()
+                if self.stop.is_set():
+                    return
                 self.public_stream.sync(paths)
                 errors = []
                 with self.lock:
+                    if self.stop.is_set():
+                        return
                     for aircraft, session in list(self.sessions.items()):
                         try:
-                            self._poll_stream(aircraft, session, paths)
+                            self._poll_stream(aircraft, session, paths, observed_at)
                         except Exception as exc:
                             if not session['relay']:
                                 session['next_retry'] = time.time() + RELAY_RETRY_SECONDS
@@ -514,29 +563,41 @@ class GroundMedia:
                 self._stream_error = '；'.join(errors)
 
     def _finish_fragment(self, session, error=''):
-        """Finalize one interrupted fragment; never splice it into an apparently complete file."""
+        """Detach one fragment under the session lock and reserve its aircraft's RTSP path."""
         if error:
             session['interruptions'].append(error)
         relay = session.get('relay')
+        if not relay:
+            return
+        snapshot = {**session, 'metadata': dict(session['metadata']), 'options': dict(session['options']),
+                    'interruptions': list(session['interruptions']), 'finished_at': time.time()}
+        task = self._relay_stops.submit(self._stop_fragment, snapshot, self._processes.get(relay, False))
+        self._closing_relays[session['aircraft_id']] = relay, task
+        session.update(relay=None, record_id=None, record_started=None)
+
+    def _stop_fragment(self, snapshot, relay_group):
+        """Wait outside the catalog lock, then recheck any failure received during close."""
+        relay, record_id = snapshot['relay'], snapshot['record_id']
+        aircraft, session_id = snapshot['aircraft_id'], snapshot['session_id']
         try:
-            interruption = stop_process(relay, RELAY_STOP_SECONDS, relay_group=self._processes.get(relay, False))
-            self._processes.pop(relay, None)
+            interruption = stop_process(relay, RELAY_STOP_SECONDS, relay_group=relay_group)
         except (OSError, subprocess.TimeoutExpired) as exc:
             # Retain the staged file and retry process cleanup at service shutdown.
             reason = f'无法确认录像中继已停止，未校验片段：{exc}'
-            logging.error('%s: %s', session['aircraft_id'], reason)
-            if session.get('record_id'):
-                self.store.update(session['record_id'], state='error', error=reason)
-        else:
+            logging.error('%s: %s', aircraft, reason)
+            with self.lock:
+                if record_id and not self._session_failed(aircraft, session_id):
+                    self.store.update(record_id, state='error', error=reason)
+            return
+        with self.lock:
+            self._processes.pop(relay, None)
+            self._closing_relays.pop(aircraft, None)
+            if not record_id or self._session_failed(aircraft, session_id):
+                return
             if interruption:
-                session['interruptions'].append(interruption)
-            if session.get('record_id'):
-                self.store.update(session['record_id'], state='processing')
-                snapshot = {**session, 'metadata': dict(session['metadata']),
-                            'options': dict(session['options']),
-                            'interruptions': list(session['interruptions']), 'finished_at': time.time()}
-                self.workers.submit(self._validate_recording, snapshot)
-        session.update(relay=None, record_id=None, record_started=None)
+                snapshot['interruptions'].append(interruption)
+            self.store.update(record_id, state='processing')
+            self.workers.submit(self._validate_recording, snapshot)
 
     def _finish(self, session, error=''):
         """Finish a session even if no corrected frame ever reached the recorder."""
@@ -620,6 +681,8 @@ class GroundMedia:
     def _finalize_uploaded_videos(self):
         """Deliver local recordings first; request originals only when none are playable."""
         with self.lock:
+            if self.stop.is_set():
+                return
             records = self.store.records()
             for delivery in list(self._deliveries.values()):
                 if delivery['state'] in {'ready', 'failed'} or delivery.get('ended_at') is None:
@@ -936,7 +999,11 @@ class GroundMedia:
         with self.lock:
             for session in self.sessions.values():
                 self._finish(session, '地面媒体服务关闭，实时会话中断')
+            self.sessions.clear()
             self._save_sessions()
+        # Close tasks can still enqueue validation until they have all returned.
+        self._relay_stops.shutdown(wait=True)
+        self._closing_relays.clear()
         for process, relay_group in list(self._processes.items()):
             try:
                 if relay_group:
