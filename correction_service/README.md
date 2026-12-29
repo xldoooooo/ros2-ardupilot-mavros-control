@@ -136,8 +136,9 @@ PYTHONPATH=correction_service .venv/bin/python -m correction_service.tag_diction
 同帧有其他 ID 时，
 只对目标按其尺寸精修并求解 PnP。目标缺失、求解失败或质量不合格时拒绝该样本。
 [检测器](correction_service/detector.py)单独使用时，`marker_ids` 保留搜索区域内所有解码结果，
-传入空目标表只解码，不生成位姿。若同一目标 ID 有多个位姿，当前采样取首个解再检查质量，
-无法据此消除重码歧义。见[多码测试](../tests/correction/test_correction_detector_border.py)。
+传入空目标表只解码，不生成位姿。同一目标 ID 在搜索区域内解码出不相交的四边形时，
+即使仅一个 PnP 成功也拒绝本帧，下一帧重新全图搜索。重叠的重复轮廓沿用首解质量检查。
+已跟踪区域以外的重码不一定可见，布码时仍须保证唯一。见[多码测试](../tests/correction/test_correction_detector_border.py)。
 
 解码后，角点精修半径按 `min(7, floor(最短像素边长 / 16))` 选择（至少1px）：
 36h11含黑边共8格，窗口半径不超过半格，避免9.9cm小Tag的固定7px窗口跨入邻格或外框。
