@@ -96,3 +96,72 @@ def test_alternating_profiles_send_only_their_own_events_and_payloads(tmp_path):
                     assert not (store.root / 'inbox' / 'simulation').exists()
         assert {r['aircraft_id'] for r in store.records()} == {'uav001', 'simulation'}
         assert {r['aircraft_id'] for r in store.events()} == {'uav001', 'simulation'}
+
+
+@pytest.mark.parametrize('decision', ['fallback', 'ready', 'failed'])
+def test_decision_for_another_aircraft_cannot_release_or_cancel_its_session(tmp_path, decision):
+    """A session-only decision cannot identify the owner of foreign or overlapping IDs."""
+    with closing(queue(tmp_path, 'simulation')) as old:
+        old.unavailable_video('shared')
+        baseline = stored(old)
+    with closing(queue(tmp_path, 'uav001')) as current:
+        current.set_delivery('shared', decision, 'wrong profile')
+        assert stored(current) == baseline
+        current.unavailable_video('shared')
+        current.unavailable_video('independent')
+        current._active_record_id = next(iter(baseline))
+        current.current_process = Mock()
+        current.current_process.poll.return_value = None
+        current._stop_process = Mock()
+        current.set_delivery('shared', decision, 'ambiguous')
+        current._stop_process.assert_not_called()
+        with pytest.raises(RuntimeError):
+            current._check_active()
+        current.current_process = None
+        current._active_record_id = None
+        current.set_delivery('independent', 'fallback')
+        assert current.delivery_sessions() == ['independent']
+        assert list(current.db.execute('SELECT session_id, state FROM delivery')) == [
+            ('independent', 'fallback')]
+        assert [r['state'] for r in current.records()] == ['held', 'held', 'queued']
+    with closing(queue(tmp_path, 'simulation')) as restored:
+        restored.set_delivery('shared', 'ready')
+        assert not restored.delivery_sessions()
+        assert [r['state'] for r in restored.records()] == ['held', 'held', 'queued']
+
+
+@pytest.mark.parametrize('decision', ['ready', 'failed'])
+def test_new_record_never_inherits_foreign_terminal_decision(tmp_path, decision):
+    """An older terminal row is retained for audit, never applied to a reused session."""
+    with closing(queue(tmp_path, 'simulation')) as old:
+        old.unavailable_video('shared')
+        old.set_delivery('shared', decision, 'old decision')
+        baseline = stored(old)
+    with closing(queue(tmp_path, 'uav001', retain=0)) as current:
+        current.unavailable_video('shared')
+        current._cleanup()
+        assert current.records()[-1]['state'] == 'held'
+        assert {key: stored(current)[key] for key in baseline} == baseline
+        assert list(current.db.execute('SELECT * FROM delivery')) == [('shared', decision, 'old decision')]
+
+
+@pytest.mark.integration
+def test_unlabelled_legacy_transfer_resumes_only_in_an_unambiguous_cache(tmp_path, caplog):
+    """Do not write an inferred profile back into a legacy source record."""
+    with closing(queue(tmp_path, 'simulation')) as old:
+        old.enqueue(source(tmp_path, 'legacy.jpg'), 'image', 'legacy')
+        record, = old.records()
+        record.pop('aircraft_id')
+        old._save(record)
+    with closing(queue(tmp_path, 'simulation', local=True)) as current:
+        current.tick()
+        record, = current.records()
+        assert record['state'] == 'awaiting_ack' and 'aircraft_id' not in record
+        current.unavailable_video('sim-owner')
+        baseline = stored(current)
+    with closing(queue(tmp_path, 'uav001')) as foreign:
+        foreign._rsync = Mock()
+        foreign.tick()
+        foreign._rsync.assert_not_called()
+        assert stored(foreign) == baseline
+        assert any('归属' in message for message in caplog.messages)
