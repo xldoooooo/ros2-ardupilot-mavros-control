@@ -1,10 +1,11 @@
 """Check real service handoffs against separate control terms in a private ROS domain."""
 import pytest
-from guided_interfaces.msg import CommandResult, ControlStatus
+from guided_interfaces.msg import CommandResult, ControlStatus, MotionIntent, TrackingSample
 from guided_interfaces.srv import AcquireControl, FlightCommand
 from mavros_msgs.msg import TimesyncStatus
 from mavros_msgs.srv import CommandBool, CommandTOL, SetMode
 from rclpy.callback_groups import ReentrantCallbackGroup
+from rclpy.qos import qos_profile_sensor_data
 from rclpy.task import Future
 from std_msgs.msg import Float64
 
@@ -22,6 +23,45 @@ def _lease(h, *, release=False, source="avoidance-test", duration=3000):
     response = h.call(h.lease, request)
     assert response.granted, response.message
     assert response.owner == ("" if release else source)
+
+
+@pytest.mark.parametrize("avoidance_node", [{"control_frequency": 20., "status_frequency": 40.}], indirect=True)
+@pytest.mark.parametrize("change", ["renew", "reacquire", "peer", "hold"])
+def test_motion_deltas_belong_to_one_uninterrupted_grant(avoidance_node, change):
+    """Change ownership between control ticks and compare with ordinary incremental motion."""
+    h = avoidance_node
+    samples = []
+    h.node.create_subscription(TrackingSample, "/avoidance_executor_double_onboard/tracking_sample",
+                               samples.append, qos_profile_sensor_data)
+
+    def move(source, x, y):
+        """Send one delta with an independent sequence and wait for the accepted ticket."""
+        h.sequence += 1
+        delta = MotionIntent(source_id=source, sequence=h.sequence, ttl_ms=3000)
+        delta.header.stamp = h.node.get_clock().now().to_msg()
+        delta.velocity_delta.x, delta.velocity_delta.y = x, y
+        h.motion.publish(delta)
+        h.until(lambda: any(r.sequence == delta.sequence and r.source_id == source and
+                            r.status == CommandResult.STATUS_SUCCEEDED for r in h.results))
+
+    h.leased = False
+    first = "avoidance-test"
+    owner = "peer" if change in ("peer", "hold") else first
+    _lease(h)
+    move(first, .25, 0.)
+    h.until(lambda: samples and samples[-1].reference_velocity.x == .25)
+    if change != "renew":
+        _lease(h, release=True)
+    _lease(h, source=owner)
+    if change != "hold":
+        move(owner, 0., .25)
+    h.spin(.25)
+    status = h.status[-1]
+    assert status.lease_active and status.lease_owner == owner
+    assert status.target_velocity.x == (.25 if change == "renew" else 0.)
+    assert status.target_velocity.y == (0. if change == "hold" else .25)
+    if change == "hold":
+        assert status.control_mode == ControlStatus.MODE_FAILSAFE_HOLD
 
 
 @pytest.mark.parametrize("change", [
@@ -85,8 +125,9 @@ def test_guided_reply_cannot_borrow_a_later_grant(avoidance_node, change):
     assert h.status[-1].waypoint_count == 0 and not h.status[-1].waypoint_configuration_locked
 
 
-def test_release_during_arm_cannot_start_climb_after_reacquisition(avoidance_node):
-    """Deliver a previously granted arm reply only after a different term has begun."""
+@pytest.mark.parametrize("change", ["reacquire", "armed-reconnect", "armed-reboot"])
+def test_release_during_arm_cannot_start_climb_after_reacquisition(avoidance_node, change):
+    """Delay an arming callback across ownership or a session change with an armed readback."""
     h = avoidance_node
     gate, calls = Future(), []
     alt = h.node.create_publisher(Float64, h.mavros + "/global_position/rel_alt", 10)
@@ -114,9 +155,25 @@ def test_release_during_arm_cannot_start_climb_after_reacquisition(avoidance_nod
     takeoff.command, takeoff.value, takeoff.ttl_ms = takeoff.COMMAND_TAKEOFF, 1., 3000
     assert h.call(h.flight, takeoff).accepted
     h.until(lambda: calls == [("arm", True)])
-    h.leased = False
-    _lease(h, release=True)
-    _lease(h)
+    if change == "reacquire":
+        h.leased = False
+        _lease(h, release=True)
+        _lease(h)
+    else:
+        h.state.armed = True
+        h.until(lambda: h.status[-1].armed)
+        if change == "armed-reconnect":
+            h.state.connected = False
+            h.until(lambda: not h.status[-1].fcu_connected and h.status[-1].armed)
+            h.state.connected = True
+        else:
+            clock = h.node.create_publisher(TimesyncStatus, h.mavros + "/timesync_status", 10)
+            h.until(lambda: clock.get_subscription_count())
+            clock.publish(TimesyncStatus(remote_timestamp_ns=90_000_000_000))
+            h.spin(.1)
+            clock.publish(TimesyncStatus(remote_timestamp_ns=2_000_000_000))
+            h.spin(.3)
+        h.until(lambda: h.status[-1].fcu_connected and h.status[-1].thrust_mode_verified)
     gate.set_result(True)
     h.state.armed = True
     h.until(lambda: h.status[-1].armed and h.status[-1].lease_active)

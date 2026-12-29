@@ -199,6 +199,7 @@ private:
     StatusLogLevel log_level = StatusLogLevel::kInfo);
   void cancel_active_task(const std::string & reason);
   void fail_active_task(const std::string & reason, bool request_land);
+  void discard_start_requests();
   void release_task_state(TaskExit exit, const std::string & reason);
   void clear_failsafe_locked();
 
@@ -217,7 +218,7 @@ private:
   void finish_land(std::uint8_t status, const std::string & message);
 
   // Ground-only reboot transaction; observation also handles an external FCU reboot.
-  void invalidate_fcu_session();
+  void invalidate_fcu_session(bool disarming = false);
   void initialize_reboot();
   void start_fcu_reboot(const CommandIdentity &, std::shared_ptr<FlightCommand::Response>);
   void send_fcu_reboot();
@@ -662,6 +663,8 @@ private:
   rclcpp::Client<mavros_msgs::srv::SetMode>::SharedPtr set_mode_client_;
   rclcpp::Client<mavros_msgs::srv::CommandBool>::SharedPtr arming_client_;
   rclcpp::Client<mavros_msgs::srv::CommandTOL>::SharedPtr takeoff_client_;
+  // At most one leg of the start chain can own a pending ROS response.
+  std::optional<std::int64_t> guided_request_, arm_request_, climb_request_;
   rclcpp::Client<mavros_msgs::srv::MessageInterval>::SharedPtr message_interval_client_;
   rclcpp::Client<rcl_interfaces::srv::GetParameters>::SharedPtr fcu_parameter_client_;
   rclcpp::Subscription<mavros_msgs::msg::ParamEvent>::SharedPtr fcu_parameter_subscription_;
