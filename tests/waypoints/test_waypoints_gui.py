@@ -18,13 +18,14 @@ from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
-from PySide6.QtCore import QMimeData, QPoint, QPointF, Qt, QUrl
+from PySide6.QtCore import QMimeData, QPoint, QPointF, Qt, QTimer, QUrl
 from PySide6.QtGui import QDragEnterEvent, QDropEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QProgressBar
+from PySide6.QtWidgets import QMessageBox, QProgressBar
 from ground_station_core.config import LINE_FOLLOW_PROTOCOL, PROJECT_ROOT
 from ground_station_core.event_log import LogLevel
 from ground_station_core.models import CommandResult, FlightMode
+from ground_station_core.qt_ui import main_window
 from ground_station_core.qt_ui.widgets import NoWheelDoubleSpinBox
 from ground_station_core.ros_controller import GroundStationRosController
 from ground_station_core.waypoint_io import RouteTag, Waypoint, load_route_file
@@ -769,6 +770,92 @@ def test_waypoint_export_button_saves_only_current_gui_list_as_csv(
         )
     finally:
         _close_window(window)
+
+
+@pytest.fixture
+def export_window(tmp_path, monkeypatch):
+    """固定临时保存目录，导出只读当前航线，不接触任何现场文件。"""
+    monkeypatch.setattr(main_window, "PROJECT_ROOT", tmp_path)
+    window, ros = _window(_operational_snapshot(armed=False), factory=_window_factory(tmp_path))
+    try:
+        window._timer.stop()
+        window._environment_active = True
+        window._connection_mode = "simulation"
+        window._refresh()
+        yield window, ros
+    finally:
+        _close_window(window)
+
+
+@pytest.mark.parametrize("suffix", ["", ".csv"])
+def test_export_confirms_actual_csv_before_replacing(export_window, tmp_path, suffix):
+    """取消或拒绝覆盖应保留原文件，只在确认最终 CSV 路径后写入。"""
+    window, ros = export_window
+    panel = window.waypoints
+    panel.add_button.click()
+    calls = list(ros.calls)
+    destination = tmp_path / "chosen.csv"
+    destination.write_bytes(b"old")
+    choice = (str(tmp_path / f"chosen{suffix}"), "CSV 文件 (*.csv)")
+    new_file = (str(tmp_path / f"new{suffix}"), "CSV 文件 (*.csv)")
+    with (
+        patch.object(
+            main_window.QFileDialog, "getSaveFileName",
+            side_effect=[("", ""), new_file, choice, choice],
+        ) as choose,
+        patch.object(window, "_confirm_action", side_effect=[False, True]) as confirm,
+    ):
+        panel.export_button.click()
+        assert not (tmp_path / "new.csv").exists()
+        panel.export_button.click()
+        assert load_route_file(tmp_path / "new.csv").waypoints == panel.waypoints
+        confirm.assert_not_called()
+        assert destination.read_bytes() == b"old"
+        panel.export_button.click()
+        assert destination.read_bytes() == b"old"
+        panel.export_button.click()
+    assert choose.call_args.kwargs["options"] & main_window.QFileDialog.Option.DontConfirmOverwrite
+    assert confirm.call_count == 2
+    assert all(str(destination) in call.args[1] for call in confirm.call_args_list)
+    assert load_route_file(destination).waypoints == panel.waypoints
+    assert not (tmp_path / "chosen").exists()
+    assert ros.calls == calls
+
+
+def test_close_overwrite_dialog_then_retry_keeps_route_tags(export_window, tmp_path, monkeypatch):
+    """真实关闭覆盖确认等同取消，下一次明确同意才能替换文件及其 Tag 表。"""
+    window, ros = export_window
+    destination = tmp_path / "route.csv"
+    destination.write_bytes(b"previous")
+    panel = window.waypoints
+    panel.replace_waypoints(
+        (Waypoint(1., 2., 1., 0., True, True, 7),), "CSV",
+        tags={7: RouteTag(1., 2., 0., 45., .15)},
+    )
+    original = panel.route
+    dialogs = []
+    message_box = window._message_box
+
+    def arrange_response(*args, **kwargs):
+        dialog = message_box(*args, **kwargs)
+        dialogs.append(dialog)
+        answer = dialog.close if len(dialogs) == 1 else dialog.button(QMessageBox.StandardButton.Yes).click
+        QTimer.singleShot(0, answer)
+        return dialog
+
+    monkeypatch.setattr(window, "_message_box", arrange_response)
+    with (
+        patch.object(main_window.QFileDialog, "getSaveFileName", return_value=(str(destination), "")),
+        patch.object(window, "_show_waypoint_export_error") as error,
+    ):
+        panel.export_button.click()
+        assert destination.read_bytes() == b"previous"
+        assert dialogs[0].defaultButton() == dialogs[0].button(QMessageBox.StandardButton.Cancel)
+        panel.export_button.click()
+    error.assert_not_called()
+    assert len(dialogs) == 2
+    assert load_route_file(destination) == original == panel.route
+    assert not ros.calls
 
 
 def test_invalid_or_multiple_dropped_files_preserve_existing_waypoints(

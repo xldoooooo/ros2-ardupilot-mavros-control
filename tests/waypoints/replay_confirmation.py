@@ -1,16 +1,14 @@
 """V5 人工确认、回票及编辑保护，使用内存队列和临时 CSV，不启动 ROS 通信线程。"""
 
 from dataclasses import replace
-from unittest.mock import patch
 
 import pytest
 from PySide6.QtCore import Qt
 
 from ground_station_core.models import CommandResult, FlightMode
-from ground_station_core.qt_ui import main_window
 from ground_station_core.ros_controller import GroundStationRosController
 from ground_station_core.upstream.mapping import parse_command
-from ground_station_core.waypoint_io import Waypoint, load_route_file
+from ground_station_core.waypoint_io import Waypoint
 from tests.support.qt import _close_window, _operational_snapshot, _window, _window_factory
 
 
@@ -168,39 +166,3 @@ def test_draft_changes_preserve_execution_feedback(draft, action):
     window._refresh()
     assert panel.status_label.isVisible() and panel.status_label.text() == "航点失败：相机离线"
     assert [name for name, _ in ros.calls] == ["waypoints"]
-
-
-@pytest.mark.parametrize("suffix", ["", ".csv"])
-def test_export_confirms_actual_csv_before_replacing(draft, tmp_path, monkeypatch, suffix):
-    """取消或拒绝覆盖应保留原文件，只在确认最终 CSV 路径后写入。"""
-    monkeypatch.setattr(main_window, "PROJECT_ROOT", tmp_path)
-    window, ros = draft
-    panel = window.waypoints
-    panel.add_button.click()
-    calls = list(ros.calls)
-    destination = tmp_path / "chosen.csv"
-    destination.write_bytes(b"old")
-    choice = (str(tmp_path / f"chosen{suffix}"), "CSV 文件 (*.csv)")
-    new_file = (str(tmp_path / f"new{suffix}"), "CSV 文件 (*.csv)")
-    with (
-        patch.object(
-            main_window.QFileDialog, "getSaveFileName",
-            side_effect=[("", ""), new_file, choice, choice],
-        ) as choose,
-        patch.object(window, "_confirm_action", side_effect=[False, True]) as confirm,
-    ):
-        panel.export_button.click()
-        assert not (tmp_path / "new.csv").exists()
-        panel.export_button.click()
-        assert load_route_file(tmp_path / "new.csv").waypoints == panel.waypoints
-        confirm.assert_not_called()
-        assert destination.read_bytes() == b"old"
-        panel.export_button.click()
-        assert destination.read_bytes() == b"old"
-        panel.export_button.click()
-    assert choose.call_args.kwargs["options"] & main_window.QFileDialog.Option.DontConfirmOverwrite
-    assert confirm.call_count == 2
-    assert all(str(destination) in call.args[1] for call in confirm.call_args_list)
-    assert load_route_file(destination).waypoints == panel.waypoints
-    assert not (tmp_path / "chosen").exists()
-    assert ros.calls == calls
