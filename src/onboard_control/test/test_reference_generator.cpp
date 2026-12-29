@@ -37,6 +37,36 @@ std::vector<GeneratedReference> run_segment(
 
 }  // namespace
 
+/** 半周沿用原方向，大角只送入纯函数及离线参考生成器。 */
+TEST(ReferenceGenerator, YawReductionPreservesHeadingAcrossTheFiniteRange)
+{
+  const double pi = std::acos(-1.0);
+  const auto zero = Eigen::Vector3d::Zero();
+  for (double sign : {-1., 1.}) {
+    EXPECT_DOUBLE_EQ(normalize_angle(sign * pi), sign * pi);
+    EXPECT_DOUBLE_EQ(normalize_angle(sign * 3. * pi), sign * pi);
+    EXPECT_TRUE(std::isnan(normalize_angle(sign * std::numeric_limits<double>::infinity())));
+    for (double angle : {sign * 1.e17, sign * std::numeric_limits<double>::max()}) {
+      const double reduced = normalize_angle(angle);
+      ASSERT_LE(std::abs(reduced), pi);
+      EXPECT_NEAR(std::sin(reduced), std::sin(angle), 1.e-15);
+      EXPECT_NEAR(std::cos(reduced), std::cos(angle), 1.e-15);
+      for (int method = 0; method < 4; ++method) {
+        auto generator = make_reference_generator(static_cast<ReferenceGeneratorType>(method), {});
+        generator->reset(zero, 0., zero, angle);
+        auto sample = generator->sample();
+        for (int tick = 0; !sample.finished && tick < 1000; ++tick) {
+          sample = generator->update(.01);
+          ASSERT_TRUE(std::isfinite(sample.control.yaw));
+        }
+        EXPECT_TRUE(sample.finished);
+        EXPECT_NEAR(sample.control.yaw, reduced, 1.e-9);
+      }
+    }
+  }
+  EXPECT_TRUE(std::isnan(normalize_angle(std::numeric_limits<double>::quiet_NaN())));
+}
+
 TEST(ReferenceGenerator, StepPositionPreservesPositionStepWhileYawSlews)
 {
   ReferenceGeneratorParameters parameters;

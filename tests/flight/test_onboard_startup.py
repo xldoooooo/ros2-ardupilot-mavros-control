@@ -13,6 +13,24 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 
 
+@pytest.mark.integration
+@pytest.mark.parametrize("key,value", [
+    ("max_acceleration_xy", -1.), ("max_acceleration_z", -1.), ("max_disturbance", -1.),
+    ("max_reference_error_xy", -1.), ("max_reference_error_z", -1.),
+    ("gravity", 0.), ("min_total_acceleration_z", 0.), ("min_total_acceleration_z", 11.),
+    ("max_tilt_degrees", -1.), ("max_tilt_degrees", 90.),
+    ("state_timeout_seconds", 0.), ("takeoff_timeout_seconds", -1.),
+])
+def test_invalid_physical_limit_reports_the_key_before_startup(key, value):
+    """拒绝会颠倒限幅、产生无效姿态或让保护失效的配置，并指出参数名。"""
+    executable = ROOT / "install/onboard_control/lib/onboard_control/onboard_control_node"
+    result = subprocess.run(
+        [str(executable), "--ros-args", "-p", f"{key}:={value}", "-p", "mavros_prefix:=/limit_probe"],
+        env=dict(os.environ, ROS_DOMAIN_ID=str(210 + os.getpid() % 10)),
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=3.)
+    assert result.returncode > 0 and key in result.stdout, result.stdout
+
+
 @pytest.mark.parametrize("parameter_source", ("cache", "events"))
 @pytest.mark.integration
 def test_startup_pull_and_readiness_require_actual_valid_parameters(tmp_path, parameter_source):

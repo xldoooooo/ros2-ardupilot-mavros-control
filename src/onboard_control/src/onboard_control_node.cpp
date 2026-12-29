@@ -55,18 +55,28 @@ bool finite_waypoint(const guided_interfaces::msg::Waypoint & waypoint)
 
 }  // namespace
 
+/** Validate physical and timing limits before constructing the flight interfaces. */
 OnboardControlNode::OnboardControlNode(const rclcpp::NodeOptions & options)
 : Node("onboard_control_node", options),
   controller_parameters_(),
   controller_(controller_parameters_)
 {
-  control_frequency_hz_ = declare_parameter<double>("control_frequency", 100.0);
-  status_frequency_hz_ = declare_parameter<double>("status_frequency", 10.0);
-  pose_timeout_seconds_ = declare_parameter<double>("pose_timeout_seconds", 0.5);
+  // Clamp intervals must stay ordered. Zero is useful for disabling lead or the disturbance estimate.
+  const auto limit = [this](const char * name, double fallback, bool allow_zero = false) {
+      const double value = declare_parameter<double>(name, fallback);
+      if (!std::isfinite(value) || value < 0.0 || (!allow_zero && value == 0.0)) {
+        throw std::invalid_argument(std::string(name) +
+          (allow_zero ? " must be finite and nonnegative" : " must be finite and positive"));
+      }
+      return value;
+    };
+  control_frequency_hz_ = limit("control_frequency", 100.0);
+  status_frequency_hz_ = limit("status_frequency", 10.0);
+  pose_timeout_seconds_ = limit("pose_timeout_seconds", 0.5);
   origin_height_tolerance_m_ = declare_parameter<double>("origin_height_tolerance_m", 0.0);
-  state_timeout_seconds_ = declare_parameter<double>("state_timeout_seconds", 2.0);
+  state_timeout_seconds_ = limit("state_timeout_seconds", 2.0);
   fcu_parameter_check_initial_delay_seconds_ =
-    declare_parameter<double>("fcu_parameter_check_initial_delay_seconds", 2.0);
+    limit("fcu_parameter_check_initial_delay_seconds", 2.0);
   priority_parameter_reads_ = declare_parameter<bool>("priority_parameter_reads", true);
   parameter_request_topic_ = declare_parameter<std::string>(
     "parameter_request_topic", "/uas1/mavlink_sink");
@@ -78,11 +88,11 @@ OnboardControlNode::OnboardControlNode(const rclcpp::NodeOptions & options)
     throw std::invalid_argument("parameter request target IDs must be in [1, 255]");
   }
   link_loss_land_timeout_seconds_ =
-    declare_parameter<double>("link_loss_land_timeout_seconds", 10.0);
-  takeoff_timeout_seconds_ = declare_parameter<double>("takeoff_timeout_seconds", 45.0);
+    limit("link_loss_land_timeout_seconds", 10.0);
+  takeoff_timeout_seconds_ = limit("takeoff_timeout_seconds", 45.0);
   minimum_takeoff_rise_m_ = declare_parameter<double>("minimum_takeoff_rise_m", 0.2);
   land_confirmation_timeout_seconds_ =
-    declare_parameter<double>("land_confirmation_timeout_seconds", 120.0);
+    limit("land_confirmation_timeout_seconds", 120.0);
   waypoint_tolerance_ = declare_parameter<double>("waypoint_tolerance", 0.3);
   waypoint_hold_seconds_ = declare_parameter<double>("waypoint_hold_seconds", 1.0);
   avoidance_wait_timeout_seconds_ = declare_parameter<double>("avoidance_wait_timeout_seconds", 15.0);
@@ -103,12 +113,12 @@ OnboardControlNode::OnboardControlNode(const rclcpp::NodeOptions & options)
   std::random_device random;
   avoidance_controller_session_ = std::to_string(random()) + "-" +
     std::to_string(random()) + "-" + std::to_string(SteadyClock::now().time_since_epoch().count());
-  max_velocity_xy_ = declare_parameter<double>("max_velocity_xy", 1.5);
-  max_velocity_z_ = declare_parameter<double>("max_velocity_z", 0.8);
-  max_yaw_rate_ = declare_parameter<double>("max_yaw_rate", 1.0);
+  max_velocity_xy_ = limit("max_velocity_xy", 1.5);
+  max_velocity_z_ = limit("max_velocity_z", 0.8);
+  max_yaw_rate_ = limit("max_yaw_rate", 1.0);
   reference_generator_parameters_.max_yaw_rate = max_yaw_rate_;
-  max_reference_error_xy_ = declare_parameter<double>("max_reference_error_xy", 0.8);
-  max_reference_error_z_ = declare_parameter<double>("max_reference_error_z", 0.5);
+  max_reference_error_xy_ = limit("max_reference_error_xy", 0.8, true);
+  max_reference_error_z_ = limit("max_reference_error_z", 0.5, true);
   waypoint_start_speed_tolerance_ =
     declare_parameter<double>("waypoint_start_speed_tolerance", 0.20);
   waypoint_start_retry_interval_seconds_ =
@@ -133,14 +143,11 @@ OnboardControlNode::OnboardControlNode(const rclcpp::NodeOptions & options)
   controller_parameters_.zeta_z = declare_parameter<double>("hover_zeta_z", 0.6);
   controller_parameters_.observer_xy = declare_parameter<double>("dob_L_xy", 1.5);
   controller_parameters_.observer_z = declare_parameter<double>("dob_L_z", 0.6);
-  controller_parameters_.hover_throttle =
-    declare_parameter<double>("hover_throttle", 0.39);
-  controller_parameters_.thrust_ratio = declare_parameter<double>("thrust_ratio", 2.5);
-  controller_parameters_.gravity = declare_parameter<double>("gravity", 9.8);
-  controller_parameters_.max_acceleration_xy =
-    declare_parameter<double>("max_acceleration_xy", 4.0);
-  controller_parameters_.max_acceleration_z =
-    declare_parameter<double>("max_acceleration_z", 4.0);
+  controller_parameters_.hover_throttle = limit("hover_throttle", 0.39);
+  controller_parameters_.thrust_ratio = limit("thrust_ratio", 2.5);
+  controller_parameters_.gravity = limit("gravity", 9.8);
+  controller_parameters_.max_acceleration_xy = limit("max_acceleration_xy", 4.0);
+  controller_parameters_.max_acceleration_z = limit("max_acceleration_z", 4.0);
   // A bad optional slew setting disables that axis without blocking the flight stack.
   const auto jerk_limit = [this](const char * name, double fallback) {
     const double value = declare_parameter<double>(name, fallback);
@@ -157,12 +164,16 @@ OnboardControlNode::OnboardControlNode(const rclcpp::NodeOptions & options)
     declare_parameter<bool>("jerk_limit_modes.avoidance", true),
     declare_parameter<bool>("jerk_limit_modes.obstacle_hover", false)}};
   failsafe_hold_output_jerk_ = declare_parameter<bool>("jerk_limit_modes.failsafe_hold", false);
-  controller_parameters_.max_disturbance =
-    declare_parameter<double>("max_disturbance", 3.0);
-  const double max_tilt_degrees = declare_parameter<double>("max_tilt_degrees", 25.0);
+  controller_parameters_.max_disturbance = limit("max_disturbance", 3.0, true);
+  const double max_tilt_degrees = limit("max_tilt_degrees", 25.0);
+  if (max_tilt_degrees >= 90.0) {
+    throw std::invalid_argument("max_tilt_degrees must be less than 90");
+  }
   controller_parameters_.max_tilt_rad = max_tilt_degrees * kPi / 180.0;
-  controller_parameters_.min_total_acceleration_z =
-    declare_parameter<double>("min_total_acceleration_z", 2.0);
+  controller_parameters_.min_total_acceleration_z = limit("min_total_acceleration_z", 2.0);
+  if (controller_parameters_.min_total_acceleration_z > controller_parameters_.gravity) {
+    throw std::invalid_argument("min_total_acceleration_z exceeds gravity at hover");
+  }
 
   // 轨迹控制拥有独立低带宽增益，但继续共用推力映射与绝对安全限幅。
   trajectory_controller_parameters_ = controller_parameters_;
@@ -233,16 +244,13 @@ OnboardControlNode::OnboardControlNode(const rclcpp::NodeOptions & options)
   s_curve.max_jerk_z = declare_parameter<double>("s_curve_max_jerk_z", 0.08);
 
   if (control_frequency_hz_ < 20.0 || control_frequency_hz_ > 400.0 ||
-    status_frequency_hz_ <= 0.0 || pose_timeout_seconds_ <= 0.0 ||
     !std::isfinite(origin_height_tolerance_m_) || origin_height_tolerance_m_ < 0.0 ||
     fcu_parameter_check_initial_delay_seconds_ < 0.1 ||
     fcu_parameter_check_initial_delay_seconds_ > 60.0 ||
-    link_loss_land_timeout_seconds_ <= 0.0 ||
     !std::isfinite(minimum_takeoff_rise_m_) || minimum_takeoff_rise_m_ <= 0.0 ||
     minimum_takeoff_rise_m_ > kMaximumTakeoffRiseMeters ||
     land_confirmation_timeout_seconds_ < 10.0 ||
-    land_confirmation_timeout_seconds_ > 600.0 || max_velocity_xy_ <= 0.0 ||
-    max_velocity_z_ <= 0.0 || !std::isfinite(waypoint_tolerance_) ||
+    land_confirmation_timeout_seconds_ > 600.0 || !std::isfinite(waypoint_tolerance_) ||
     waypoint_tolerance_ <= 0.0 || !std::isfinite(waypoint_hold_seconds_) ||
     waypoint_hold_seconds_ < 0.0 || !std::isfinite(waypoint_start_speed_tolerance_) ||
     waypoint_start_speed_tolerance_ <= 0.0 ||
@@ -254,7 +262,6 @@ OnboardControlNode::OnboardControlNode(const rclcpp::NodeOptions & options)
     waypoint_arrival_retry_interval_seconds_ <= 0.0 ||
     waypoint_arrival_failure_limit_ < 1 ||
     !std::isfinite(max_clock_skew_seconds) || max_clock_skew_seconds <= 0.0 ||
-    controller_parameters_.hover_throttle <= 0.0 ||
     controller_parameters_.hover_throttle >= 1.0 || controller_parameters_.thrust_ratio <= 1.0)
   {
     throw std::invalid_argument("机载控制参数超出安全范围");

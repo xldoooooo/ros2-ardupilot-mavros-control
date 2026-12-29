@@ -556,15 +556,14 @@ private:
 
 }  // namespace
 
-/** 把角度归一化到正负半周。 */
+/** 保留常规输入的半周方向，避免极大角度反复减去整周而不再变化。 */
 double normalize_angle(double angle)
 {
-  while (angle > kPi) {
-    angle -= 2.0 * kPi;
-  }
-  while (angle < -kPi) {
-    angle += 2.0 * kPi;
-  }
+  if (!std::isfinite(angle)) {return std::numeric_limits<double>::quiet_NaN();}
+  // 远超一周时交给数学库精确规约，不能用低精度整周余数代替原始朝向。
+  if (std::abs(angle) > 3.0 * kPi) {return std::atan2(std::sin(angle), std::cos(angle));}
+  if (angle > kPi) {return angle - 2.0 * kPi;}
+  if (angle < -kPi) {return angle + 2.0 * kPi;}
   return angle;
 }
 
