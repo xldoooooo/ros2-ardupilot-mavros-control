@@ -1,0 +1,439 @@
+"""Check media history and session notices over isolated loopback HTTP."""
+
+from contextlib import closing, contextmanager
+from http.server import ThreadingHTTPServer
+import json
+import threading
+import time
+from unittest.mock import Mock, patch
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+import pytest
+
+from tests.video.support import calibration_file
+from video_service.ground_media import GroundMedia, MediaHandler
+from video_service.media_transfer import UploadQueue
+from video_service.onboard_media import OnboardMedia
+
+
+@contextmanager
+def receiver(tmp_path):
+    """Run the real control handler without any media processes or external services."""
+    media = GroundMedia(dict(root=str(tmp_path / 'ground'), public_host='127.0.0.1',
+                             intrinsics=str(calibration_file(tmp_path))))
+    with closing(media.store), closing(media), ThreadingHTTPServer(('127.0.0.1', 0), MediaHandler) as server:
+        server.media = media
+        worker = threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True)
+        worker.start()
+        try:
+            yield media, f'http://127.0.0.1:{server.server_port}'
+        finally:
+            server.shutdown()
+            worker.join(timeout=3)
+
+
+def post(url, data, endpoint='session', *, batches=True):
+    """The optional history token must not change old JSON responses."""
+    headers = {'Content-Type': 'application/json'}
+    if batches and endpoint == 'session' and 'upload_records' not in data:
+        headers['X-Media-Upload-Batches'] = '1'
+    request = Request(f'{url}/api/{endpoint}', json.dumps(data).encode(), headers)
+    with urlopen(request, timeout=3) as response:
+        assert json.load(response) == {'ok': True}
+        return response.headers.get('X-Media-Upload-Token')
+
+
+def upload(key, **values):
+    """Use the aircraft summary format, including the original recording identity."""
+    return dict(dict(id=key, session_id='old', aircraft_id='uav002', kind='image', metadata={},
+                     state='queued', cache_state='retained', created_at=1, error=''), **values)
+
+
+def batch(url, token, *rows):
+    """Send a fragment separately so replays cannot reopen or close any recording."""
+    post(url, dict(aircraft_id='uav002', token=token, upload_records=list(rows)), 'uploads')
+
+
+@pytest.mark.integration
+def test_legacy_history_stays_out_of_recordings_and_replaces_the_previous_snapshot(tmp_path):
+    """A complete old-format snapshot is still authoritative and has one owner."""
+    notice = dict(aircraft_id='uav002', session_id='current', source_id='gui', mission_sequence=12,
+                  action='start', upload_records=[upload('first')])
+    with receiver(tmp_path) as (media, url):
+        assert not post(url, notice)
+        metadata = media.sessions['uav002']['metadata']
+        assert 'upload_records' not in metadata and metadata['mission_sequence'] == 12
+        assert [row['id'] for row in media.inventory()['records']] == ['first']
+        assert not post(url, dict(notice, action='end', upload_records=[upload('second')]))
+        recording, = media.store.records()
+        assert 'upload_records' not in recording['metadata']
+        assert recording['metadata']['source_id'] == 'gui'
+        assert {row['id'] for row in media.inventory()['records']} == {recording['id'], 'second'}
+
+
+@pytest.mark.integration
+def test_partial_and_repeated_batches_merge_by_id_without_rolling_back_newer_reports(tmp_path):
+    """Missing batches preserve known records, including across a fresh snapshot."""
+    notice = dict(aircraft_id='uav002', session_id='current', action='update')
+    with receiver(tmp_path) as (media, url):
+        post(url, dict(notice, upload_records=[upload('prior')]))
+        first = post(url, notice)
+        assert first
+        batch(url, first, upload('second'))
+        assert not post(url, notice, batches=False)  # Foreground capture between fragments.
+        batch(url, first, upload('second'))
+        batch(url, first, upload('first'))
+        second = post(url, notice)
+        assert second and second != first
+        batch(url, second, upload('first', state='cache_deleted', cache_state='deleted'))
+        for token, rows in [(first, [upload('first')]),
+                            (second, [upload('bad'), upload('foreign', aircraft_id='uav003')])]:
+            with pytest.raises(HTTPError) as rejected:
+                batch(url, token, *rows)
+            assert rejected.value.code == 400
+        records = media.inventory()['records']
+        assert len(records) == 3
+        assert {row['id']: row['cache_state'] for row in records} == {
+            'prior': 'retained', 'first': 'deleted', 'second': 'retained'}
+        assert media.sessions['uav002']['metadata'] == notice
+        post(url, dict(notice, upload_records=[]))
+        with pytest.raises(HTTPError) as rejected:
+            batch(url, second, upload('other'))
+        assert rejected.value.code == 400
+        assert not media.inventory()['records']
+
+
+@pytest.mark.integration
+def test_restart_and_failed_latest_session_still_receive_an_older_missing_original(tmp_path):
+    """A restarted receiver must accept fresh history even for an already failed notice."""
+    old = dict(aircraft_id='uav002', session_id='old', action='end')
+    latest = dict(old, session_id='latest')
+    loss = upload('original', kind='video', state='cache_deleted', cache_state='deleted')
+    with receiver(tmp_path) as (media, url):
+        post(url, old)
+        media.fail_delivery(dict(latest, error='latest failed'))
+        token = post(url, latest)
+        assert token
+        batch(url, token, upload('original', kind='video'))
+        media._finalize_uploaded_videos()
+        assert media.delivery_status('uav002', 'old')['state'] == 'fallback'
+
+    with receiver(tmp_path) as (media, url):
+        with pytest.raises(HTTPError) as rejected:
+            batch(url, token, loss)
+        assert rejected.value.code == 400
+        fresh = post(url, latest)
+        assert fresh and fresh != token
+        batch(url, fresh, loss)
+        media._finalize_uploaded_videos()
+        assert media.delivery_status('uav002', 'old')['error'] == '两端均无可用原片，也无可播放地面录像'
+        assert media.delivery_status('uav002', 'latest')['error'] == 'latest failed'
+        assert not media.sessions
+
+
+@pytest.mark.integration
+def test_each_aircraft_keeps_its_own_token_and_rejects_an_invalid_fragment_atomically(tmp_path):
+    """A foreign token or malformed update must not poison shared inventory or delivery."""
+    with receiver(tmp_path) as (media, url):
+        token = post(url, dict(aircraft_id='uav002', session_id='current'))
+        other = post(url, dict(aircraft_id='uav003', session_id='current'))
+        assert token and other and token != other
+        batch(url, token, upload('original', kind='video'))
+        for invalid_token, row in [(other, upload('foreign')),
+                                   (token, upload('original', session_id='another', kind='video')),
+                                   (token, upload('bad', state=['malformed']))]:
+            with pytest.raises(HTTPError) as rejected:
+                batch(url, invalid_token, upload('uncommitted'), row)
+            assert rejected.value.code == 400
+        record, = media.inventory()['records']
+        assert (record['id'], record['session_id']) == ('original', 'old')
+        assert set(media.sessions) == {'uav002', 'uav003'}
+
+
+@contextmanager
+def sender(tmp_path, url, aircraft='uav002'):
+    """Use the real SQLite queue and notices with camera, SSH and timers disabled."""
+    camera = Mock()
+    camera.status.return_value = {'state': 'stopped'}
+    settings = dict(cache_directory=str(tmp_path / 'air'), ground_api=url,
+                    upload_target='unused', upload_root='/offline')
+    with patch.object(UploadQueue, 'start'), patch.object(OnboardMedia, '_loop', lambda self: None):
+        service = OnboardMedia(camera, settings, aircraft)
+        service._thread.join(timeout=3)
+    with closing(service):
+        yield service
+
+
+def sync_history(service, send=urlopen):
+    """Run one periodic notification and several worker ticks without sleeping."""
+    ticks = iter([False] * 5 + [True])
+    with patch.object(service._shutdown, 'wait', side_effect=lambda _: service._shutdown.is_set() or next(ticks)), \
+            patch('video_service.onboard_media.time', wraps=time) as clock, \
+            patch('video_service.onboard_media.urlopen', side_effect=send) as requests:
+        clock.monotonic.return_value = 100
+        service._loop()
+    return [call.args[0] for call in requests.call_args_list]
+
+
+def seed_history(queue):
+    """Reproduce the oversized photo history with real summary fields and UTF-8 text."""
+    for number in range(4096):
+        queue._save(upload(f'{number:032x}', state='cache_deleted', created_at=number,
+                           size=1000, sha256='f' * 64, metadata={'photo_no': f'拍照"{number}\n'},
+                           path='', acknowledged_at=number + 1))
+
+
+@pytest.mark.integration
+def test_oversized_history_uses_bounded_posts_and_survives_an_interrupted_snapshot(tmp_path):
+    """A partial transfer preserves received IDs and a fresh retry fills every gap."""
+    with receiver(tmp_path) as (media, url), sender(tmp_path, url) as service:
+        seed_history(service.queue)
+        expected = service.queue.summary()
+        assert len(json.dumps(expected).encode()) > 1024 * 1024
+        with patch('video_service.onboard_media.urlopen', wraps=urlopen) as immediate:
+            service.begin('gui')
+            assert immediate.call_count == 1
+        session = service.session['session_id']
+        assert media.sessions['uav002']['session_id'] == session
+
+        def disconnect(request, **options):
+            if request.selector == '/api/uploads' and media.inventory()['records']:
+                raise OSError('link interrupted')
+            return urlopen(request, **options)
+
+        sync_history(service, disconnect)
+        assert 'link interrupted' in service.error
+        assert 0 < len(media.inventory()['records']) < len(expected)
+        warnings = []
+
+        def retry(request, **options):
+            if request.selector == '/api/uploads':
+                warnings.append(service.error)
+            return urlopen(request, **options)
+
+        requests = sync_history(service, retry)
+        assert warnings and all('link interrupted' in warning for warning in warnings)
+        assert not service.error
+        assert all(len(request.data) <= 1024 * 1024 for request in requests)
+        assert sum(request.selector == '/api/uploads' for request in requests) >= 2
+        records = media.inventory()['records']
+        assert len(records) == len(expected)
+        assert {row['id']: row['metadata'] for row in records} == {
+            row['id']: row['metadata'] for row in expected}
+        assert all(row['cache_state'] == 'deleted' for row in records)
+        assert media.sessions['uav002']['session_id'] == session
+
+
+@pytest.mark.integration
+def test_single_oversize_record_does_not_hide_later_original_loss(tmp_path):
+    """Reject one unrepresentable row visibly, preserving it locally and reporting later IDs."""
+    with receiver(tmp_path) as (media, url), sender(tmp_path, url) as service:
+        post(url, dict(aircraft_id='uav002', session_id='old', action='end'))
+        service.begin('gui')
+        service.queue._save(upload('huge', state='cache_deleted', metadata={'text': '图' * 400000}))
+        service.queue._save(upload('later', kind='video', state='cache_deleted', created_at=2))
+        requests = sync_history(service)
+        assert all(len(request.data) <= 1024 * 1024 for request in requests)
+        assert 'huge' in service.error
+        assert len(service.queue.summary()[0]['metadata']['text']) == 400000
+        media._finalize_uploaded_videos()
+        assert media.delivery_status('uav002', 'old')['state'] == 'failed'
+        assert service.session['session_id'] == media.sessions['uav002']['session_id']
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize('event', ['cache_only', 'session_end', 'session_start', 'session_landed'])
+def test_restart_recovers_only_a_real_session_and_keeps_known_ends_closed(tmp_path, event):
+    """A late cache receipt has no lifecycle meaning, even after a worker restart."""
+    with receiver(tmp_path) as (media, url):
+        with sender(tmp_path, url) as service:
+            if event != 'cache_only':
+                metadata = dict(started_at=1)
+                if event == 'session_end':
+                    metadata['ended_at'] = 2
+                if event == 'session_landed':
+                    metadata['landed_at'] = 3
+                service.queue.enqueue_event(event, 'real', metadata)
+            if event != 'session_end':
+                service.queue.enqueue_event('cache_deleted', 'archived', {'record_id': 'old-photo'})
+
+        with sender(tmp_path, url) as service:
+            requests = sync_history(service)
+            assert not service.error
+            if event == 'cache_only':
+                assert not requests and not media.sessions
+            elif event == 'session_end':
+                assert not media.sessions and media.delivery_status('uav002', 'real')['ended_at']
+            else:
+                assert media.sessions['uav002']['session_id'] == 'real'
+                if event == 'session_landed':
+                    assert media.delivery_status('uav002', 'real')['landed_at'] == 3
+
+
+@pytest.mark.integration
+def test_restart_on_legacy_receiver_never_invents_a_session_from_archived_media(tmp_path):
+    """Cache events are not sessions, and a replay of a known end must stay closed."""
+    with receiver(tmp_path) as (media, url), sender(tmp_path, url) as service:
+        seed_history(service.queue)
+        service.queue.enqueue_event('session_end', 'finished', {'started_at': 1, 'ended_at': 2})
+        service.queue.enqueue_event('cache_deleted', 'archived', {'record_id': 'old-photo'})
+
+    with receiver(tmp_path) as (media, url), sender(tmp_path, url) as service:
+        # A legacy receiver ignores capability negotiation and treats each list as complete.
+        with patch.object(media, 'notify_session', side_effect=lambda data, batches: media.session(data)):
+            requests = sync_history(service)
+        assert len(requests) == 1 and requests[0].selector == '/api/session'
+        notice = json.loads(requests[0].data)
+        assert notice['session_id'] == 'finished' and notice['action'] == 'end'
+        assert 'upload_records' not in notice
+        assert not media.sessions and media.delivery_status('uav002', 'finished')['ended_at']
+        assert '分批' in service.error
+        sync_history(service)
+        assert not service.error and not media.sessions
+        assert len(media.inventory()['records']) == 4097
+
+
+@pytest.mark.integration
+def test_shutdown_between_batches_drops_pending_bytes_without_replaying_the_old_session(tmp_path):
+    """Only the periodic worker sends fragments and a stop prevents the next request."""
+    with receiver(tmp_path) as (media, url), sender(tmp_path, url) as service:
+        seed_history(service.queue)
+        service.begin('before')
+        before = service.session['session_id']
+
+        def switch_after_first_batch(request, **options):
+            response = urlopen(request, **options)
+            if request.selector == '/api/uploads':
+                service.finish()
+                service.begin('next')
+                service._shutdown.set()
+            return response
+
+        requests = sync_history(service, switch_after_first_batch)
+        assert [request.selector for request in requests] == [
+            '/api/session', '/api/uploads', '/api/session', '/api/session']
+        assert media.delivery_status('uav002', before)['ended_at']
+        assert media.sessions['uav002']['session_id'] == service.session['session_id'] != before
+        assert 0 < len(media.inventory()['records']) < 4096
+
+
+@pytest.mark.integration
+def test_exact_one_mib_legacy_body_fits_then_one_more_byte_negotiates_batches(tmp_path):
+    """Count the real escaped metadata and session envelope at the HTTP boundary."""
+    with receiver(tmp_path) as (media, url), sender(tmp_path, url) as service:
+        service.begin('gui')
+        row = upload('padded', state='cache_deleted', metadata={'text': '图"\n'})
+        service.queue._save(row)
+        initial, = sync_history(service)
+        row['metadata']['text'] += 'x' * (1024 * 1024 - len(initial.data))
+        service.queue._save(row)
+        full, = sync_history(service)
+        assert len(full.data) == 1024 * 1024 and full.selector == '/api/session'
+        row['metadata']['text'] += 'x'
+        service.queue._save(row)
+        requests = sync_history(service)
+        assert [r.selector for r in requests] == ['/api/session', '/api/uploads']
+        assert all(len(r.data) <= 1024 * 1024 for r in requests)
+        assert not service.error and media.inventory()['records'][0]['metadata'] == row['metadata']
+
+
+@pytest.mark.integration
+def test_previous_delivery_failure_cannot_hide_current_history_warnings(tmp_path, caplog):
+    """Report a changed notice once, keep both causes visible and recover independently."""
+    with receiver(tmp_path) as (media, url), sender(tmp_path, url) as service:
+        service.queue.unavailable_video('previous')
+        service.queue.set_delivery('previous', 'failed', '上一轮缺片')
+        seed_history(service.queue)
+        service.begin('current')
+        caplog.clear()
+
+        def legacy(data, batches):
+            return media.session(data)
+
+        with patch.object(media, 'notify_session', side_effect=legacy):
+            for _ in range(3):
+                sync_history(service)
+                assert '分批' in service.error and service.error.count('上一轮缺片') == 1
+        assert sum('分批' in message for message in caplog.messages) == 1
+
+        service.queue._save(upload('huge', state='cache_deleted', metadata={'text': '图' * 400000}))
+        for _ in range(3):
+            sync_history(service)
+            assert 'huge' in service.error and '分批' not in service.error
+            assert service.error.count('上一轮缺片') == 1
+        assert sum('huge' in message for message in caplog.messages) == 1
+
+        service.queue._save(upload('huge', state='cache_deleted'))
+        sync_history(service)
+        assert service.error == '上一轮缺片'
+        with patch.object(media, 'notify_session', side_effect=legacy):
+            sync_history(service)
+        assert sum('分批' in message for message in caplog.messages) == 2
+        assert '分批' in service.error and '上一轮缺片' in service.error
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize('count', [1, 37])
+def test_shared_cache_never_advertises_foreign_rows_or_blocks_local_video_loss(tmp_path, count):
+    """Use the same SQLite cache across profiles, with both full and fragmented histories."""
+    photo = tmp_path / 'simulation.jpg'
+    photo.write_bytes(b'simulation photo')
+    with closing(UploadQueue(tmp_path / 'air', 'simulation', 'unused', '/offline')) as previous:
+        foreign_id = previous.enqueue(photo, 'image', 'sim-prev')
+        foreign, = previous.records()
+
+    with receiver(tmp_path) as (media, url), sender(tmp_path, url, 'uav001') as service:
+        post(url, dict(aircraft_id='uav001', session_id='old', action='end'))
+        service.begin('cur')
+        session = service.session['session_id']
+        for number in range(count):
+            image = tmp_path / f'{number}.jpg'
+            image.write_bytes(b'local photo')
+            service.queue.enqueue(image, 'image', session, {'note': 'x' * 32768})
+        legacy = upload('legacy', state='cache_deleted', session_id='older')
+        legacy.pop('aircraft_id')
+        service.queue._save(legacy)
+        service.queue.unavailable_video('old')
+        requests = sync_history(service)
+        media._finalize_uploaded_videos()
+        assert media.delivery_status('uav001', 'old')['state'] == 'failed'
+        assert media.sessions['uav001']['session_id'] == session
+        posts = [request for request in requests if isinstance(request, Request)]
+        assert any(request.selector == '/api/uploads' for request in posts) == (count == 37)
+        rows = [row for request in posts for row in json.loads(request.data).get('upload_records', [])]
+        assert len(rows) == count + 2 and {row['aircraft_id'] for row in rows} == {'uav001'}
+        assert 'legacy' in {row['id'] for row in rows}
+        assert foreign_id not in {row['id'] for row in media.inventory()['records']}
+        stored = {row['id']: row for row in service.queue.records()}
+        assert stored[foreign_id] == foreign and stored['legacy'] == legacy
+        assert photo.read_bytes() == b'simulation photo'
+
+
+@pytest.mark.integration
+def test_shared_cache_uses_local_session_and_skips_foreign_and_ambiguous_polls(tmp_path, caplog):
+    """A decision keyed only by session must never release the wrong aircraft's original."""
+    cache = tmp_path / 'air'
+    with closing(UploadQueue(cache, 'uav001', 'unused', '/offline')) as current:
+        current.enqueue_event('session_start', 'local', {'started_at': 5})
+        current.unavailable_video('local-video')
+        current.unavailable_video('shared')
+    with closing(UploadQueue(cache, 'simulation', 'unused', '/offline')) as previous:
+        previous.enqueue_event('session_end', 'sim-prev', {'ended_at': 3})
+        previous.unavailable_video('sim-video')
+        previous.unavailable_video('shared')
+
+    with receiver(tmp_path) as (media, url), sender(tmp_path, url, 'uav001') as service:
+        for session in ('local-video', 'sim-video', 'shared'):
+            media.session(dict(aircraft_id='uav001', session_id=session, action='end'))
+        media._finalize_uploaded_videos()
+        requests = sync_history(service)
+        polls = [request for request in requests if isinstance(request, str)]
+        assert polls == [url + '/api/delivery?aircraft_id=uav001&session_id=local-video']
+        states = {(record['aircraft_id'], record['session_id']): record['state']
+                  for record in service.queue.records() if record['kind'] == 'video'}
+        assert states == {('uav001', 'local-video'): 'queued', ('uav001', 'shared'): 'held',
+                          ('simulation', 'sim-video'): 'held', ('simulation', 'shared'): 'held'}
+        assert media.sessions['uav001']['session_id'] == 'local'
+        assert '其他飞机' in service.error
+        assert sum('其他飞机' in message for message in caplog.messages) == 1
