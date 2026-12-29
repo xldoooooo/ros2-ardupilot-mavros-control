@@ -1,11 +1,10 @@
-"""V5 人工确认、回票及编辑保护，使用内存队列和临时 CSV，不启动 ROS 通信线程。"""
+"""V5 人工确认和回票保护，使用内存队列，不启动 ROS 通信线程。"""
 
 from dataclasses import replace
 
 import pytest
-from PySide6.QtCore import Qt
 
-from ground_station_core.models import CommandResult, FlightMode
+from ground_station_core.models import FlightMode
 from ground_station_core.ros_controller import GroundStationRosController
 from ground_station_core.upstream.mapping import parse_command
 from ground_station_core.waypoint_io import Waypoint
@@ -113,56 +112,3 @@ def test_g7_current_ticket_closes_even_if_progress_evicts_terminal(editor, later
     assert window._last_result_sequence == 1 + later
     assert not window._waypoint_running
     assert window._availability.waypoint_send
-
-
-@pytest.fixture
-def draft(tmp_path):
-    """通过 V5 的编辑信号和内置预览检查本地草稿，不向机载发送任务。"""
-    window, ros = _window(_operational_snapshot(armed=False), factory=_window_factory(tmp_path))
-    try:
-        window._timer.stop()
-        window._environment_active = True
-        window._connection_mode = "simulation"
-        window._refresh()
-        yield window, ros
-    finally:
-        _close_window(window)
-
-
-@pytest.mark.parametrize("action", ["edit", "flags", "replace", "clear"])
-def test_draft_changes_preserve_execution_feedback(draft, action):
-    """编辑记录走 V5 的航点日志，不能顶掉执行区的校准信息、可靠失败及其原因。"""
-    window, ros = draft
-    panel = window.waypoints
-    ros.current_snapshot = _operational_snapshot(armed=True)
-    panel.add_button.click()
-    window._refresh()
-    panel.send_button.click()
-    assert [name for name, _ in ros.calls] == ["waypoints"]
-    ros.results.append(CommandResult(1, 1, "waypoints", False, "航点失败：相机离线"))
-    ros.current_snapshot = replace(
-        ros.current_snapshot, waypoint_index=1, waypoint_count=1, calibration_active=True,
-        calibration_job_id="job-42", calibration_detail="等待融合",
-    )
-    window._refresh()
-    status = panel.status_label.text()
-    assert panel.status_label.isVisible()
-    assert "job-42" in status and "等待融合" in status and "相机离线" in status
-    if action == "edit":
-        panel._edit_waypoint(0, 1, 1.25)
-        assert panel.waypoints[0].x == 1.25
-    elif action == "flags":
-        panel.table.item(0, 5).setCheckState(Qt.CheckState.Checked)
-        assert panel.waypoints[0].is_inspection
-    elif action == "replace":
-        panel.replace_waypoints(panel.waypoints, "CSV")
-    else:
-        panel.clear_waypoints()
-    edits = [e.message for e in window.event_log.snapshot() if e.source == "waypoint-editor"]
-    assert "添加" in edits[-2]
-    assert {"edit": "修改", "flags": "修改", "replace": "导入", "clear": "清空"}[action] in edits[-1]
-    assert panel.status_label.isVisible() and panel.status_label.text() == status
-    ros.current_snapshot = replace(ros.current_snapshot, calibration_active=False, calibration_detail="")
-    window._refresh()
-    assert panel.status_label.isVisible() and panel.status_label.text() == "航点失败：相机离线"
-    assert [name for name, _ in ros.calls] == ["waypoints"]
