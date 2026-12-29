@@ -185,23 +185,17 @@ bool CalibrationEvidence::applied(const Run & run) const
     extnav.final_sample_odin_session_id == run.session;
 }
 
-/** Return the end of the interval covered by all four observations, or no evidence. */
-std::optional<CalibrationEvidence::Time> CalibrationEvidence::fusion_through(Time now,
+/** Return the four source clocks and the time covered by all four callbacks, or no evidence. */
+std::optional<CalibrationRun::Fusion> CalibrationEvidence::fusion(Time now,
   std::int64_t ros_now_ns, const Run & run, const Fcu & fcu, double pose_timeout,
   double distance_tolerance, double speed_tolerance) const
 {
   // Callback entry fences queued work. A leading source stamp cannot certify a later callback.
-  auto through = std::min({fcu.pose.entered, fcu.velocity.entered,
+  const auto through = std::min({fcu.pose.entered, fcu.velocity.entered,
     samples_.pose_entered, samples_.velocity_entered});
   if (through <= run.application_time) {return std::nullopt;}
-  // Compare elapsed times from the same application, never absolute ROS and steady timestamps.
   const auto current_source = [&](std::int64_t stamp) {
-      if (stamp <= run.application_stamp || std::abs(ros_now_ns - stamp) * 1.e-9 > pose_timeout) {
-        return false;
-      }
-      const auto elapsed = std::chrono::nanoseconds(stamp - run.application_stamp);
-      through = std::min(through, run.application_time + elapsed);
-      return true;
+      return stamp > run.application_stamp && std::abs(ros_now_ns - stamp) * 1.e-9 <= pose_timeout;
     };
   const auto follows = [&](const LocalMeasurements<>::Evidence & sample) {
       return sample.valid && sample.progressing &&
@@ -225,7 +219,9 @@ std::optional<CalibrationEvidence::Time> CalibrationEvidence::fusion_through(Tim
     fcu.vehicle.velocity.norm() <= speed_tolerance &&
     samples_.velocity.head<2>().norm() <= speed_tolerance &&
     (fcu.vehicle.velocity - samples_.velocity).head<2>().norm() <= speed_tolerance;
-  return settled ? std::optional{through} : std::nullopt;
+  if (!settled) {return std::nullopt;}
+  return CalibrationRun::Fusion{through, {fcu.pose.source_ns.value_or(0), fcu.velocity.source_ns.value_or(0),
+    samples_.pose_stamp, samples_.velocity_stamp}};
 }
 
 /** Snapshot the exact extnav sample convention. Missing status is never an identity transform. */

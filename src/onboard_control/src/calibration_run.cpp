@@ -3,6 +3,7 @@
  */
 #include "onboard_control/calibration_run.hpp"
 
+#include <algorithm>
 #include <utility>
 
 namespace onboard_control
@@ -139,20 +140,29 @@ void CalibrationRun::interrupt_fusion()
 }
 
 /** The frame can translate despite near-zero velocity. Check the same dwell for line joins. */
-CalibrationRun::Settlement CalibrationRun::settle(Time now, std::optional<Time> through,
+CalibrationRun::Settlement CalibrationRun::settle(Time now, const std::optional<Fusion> & evidence,
   const Eigen::Vector2d & reference, double hold_seconds, bool check_motion, double join_speed)
 {
-  if (!through || state_.application_time == Time{}) {
+  if (!evidence || state_.application_time == Time{}) {
     state_.stable_since = {};
     return Settlement::Waiting;
   }
   if (state_.stable_since == Time{}) {
     state_.stable_since = now;
     fusion_start_ = reference;
+    first_stamps_ = {};
   }
   const double held = std::chrono::duration<double>(now - state_.stable_since).count();
+  // A fixed clock lead is not elapsed time. Compare each source only with its own baseline.
+  double observed = std::chrono::duration<double>(evidence->received_through - state_.stable_since).count();
+  for (std::size_t i = 0; i < first_stamps_.size(); ++i) {
+    const auto stamp = evidence->source_ns[i];
+    if (stamp == 0) {continue;}
+    if (first_stamps_[i] == 0) {first_stamps_[i] = stamp;}
+    const auto span = std::chrono::nanoseconds(stamp - first_stamps_[i]);
+    observed = std::min(observed, std::chrono::duration<double>(span).count());
+  }
   // Polling a single valid sample cannot finish a positive dwell. A zero hold stays immediate.
-  const double observed = std::chrono::duration<double>(*through - state_.stable_since).count();
   if (held < hold_seconds || (hold_seconds > 0. && observed < hold_seconds)) {
     return Settlement::Waiting;
   }
