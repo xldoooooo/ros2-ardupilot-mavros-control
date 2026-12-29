@@ -9,6 +9,7 @@ import os
 import threading
 import time
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -30,6 +31,8 @@ from .mapping import (
     parse_command,
 )
 from .models import (
+    CommandOrigin,
+    RejectedRoute,
     UpstreamCommand,
     UpstreamConnectionSnapshot,
     UpstreamStandbyPolicy,
@@ -65,7 +68,7 @@ class UpstreamCommunicationService:
         self,
         *,
         event_log: EventLog,
-        on_command: Callable[[UpstreamCommand], None],
+        on_command: Callable[[UpstreamCommand | RejectedRoute], None],
         url: str | None = None,
         client_no: str | None = None,
         auto_connect: bool | None = None,
@@ -650,7 +653,7 @@ class UpstreamCommunicationService:
             self._events.info("upstream", f"已连接上位机并订阅无人机 {client_no}")
             with self._state_lock:
                 self._last_connection_warning = ""
-            reader = asyncio.create_task(self._reader(websocket, client_no))
+            reader = asyncio.create_task(self._reader(websocket, client_no, url))
             writer = asyncio.create_task(self._writer(websocket, url, client_no))
             done, pending = await asyncio.wait(
                 (reader, writer), return_when=asyncio.FIRST_COMPLETED
@@ -686,8 +689,10 @@ class UpstreamCommunicationService:
             self._inspection_destinations[key] = self._url
             return False
 
-    async def _reader(self, websocket: Any, client_no: str) -> None:
+    async def _reader(self, websocket: Any, client_no: str, url: str | None = None) -> None:
         """作为唯一 recv 消费者解析 BROADCAST 并投递已映射命令。"""
+        with self._state_lock:
+            station_url = url or self._url
         async for raw in websocket:
             self._record_rx(raw)
             try:
@@ -712,6 +717,12 @@ class UpstreamCommunicationService:
                                     client_no, "0D", {"reason": "航线数据无效"},
                                     command_id=data.get("id", ""), flight_type=data.get("type", 0),
                                 ))
+                                # 与合法命令共用同一 Qt 通道，确保下一条 03 在撤销之后处理。
+                                origin = CommandOrigin(station_url, client_no, data.get("type", 0))
+                                try:
+                                    self._on_command(RejectedRoute(origin, str(exc)))
+                                except Exception as error:
+                                    self._events.error("upstream", f"无效 02 撤销通知投递失败：{error}")
                         continue
                     if command.flight_type != int(connection_mode == "simulation"):
                         continue
@@ -729,7 +740,7 @@ class UpstreamCommunicationService:
                         f"收到上位机命令 {command.command_no}（{command.label}），已确认接收",
                     )
                     try:
-                        self._on_command(command)
+                        self._on_command(replace(command, station_url=station_url))
                     except Exception as exc:  # noqa: BLE001 - 回调不得终止网络线程。
                         self._events.error(
                             "upstream", f"上位机命令投递到地面站失败：{exc}"

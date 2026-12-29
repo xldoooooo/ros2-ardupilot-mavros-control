@@ -79,6 +79,7 @@ from ..upstream import (
 )
 from ..upstream import admission
 from ..upstream.inspection import Failure
+from ..upstream.models import RejectedRoute
 from ..upstream.route_adapter import AdaptedRoute, adapt_route
 from ..upstream.sequence import (
     Abort, Action, Complete, ExecutionPlan, FlightSequence, HangarCheck, Landed, LandingRequest, LinkLanding,
@@ -1374,8 +1375,13 @@ class GroundStationWindow(QMainWindow):
 
     # ---- 飞行动作 ----
 
-    def _handle_upstream_command(self, command: UpstreamCommand) -> None:
+    def _handle_upstream_command(self, command: UpstreamCommand | RejectedRoute) -> None:
         """在 Qt 主线程按当前活动会话把已映射动作交给原有操作入口。"""
+        if isinstance(command, RejectedRoute):
+            if (self._environment_active and self._connection_mode in {"simulation", "hardware"}
+                    and command.origin.flight_type == int(self._connection_mode == "simulation")):
+                self._apply_task_notices(self._task.invalid_replacement(command))
+            return
         if not isinstance(command, UpstreamCommand):
             self._events.warn("upstream", "拒绝无法识别的上位机命令对象")
             return

@@ -16,7 +16,7 @@ from ..models import (
 from ..waypoint_io import RouteTag, Waypoint
 from .admission import FlightGates
 from .inspection import Failure, Inspection, InspectionState, failure_summary, interruption_reason
-from .models import UpstreamAction, UpstreamCommand
+from .models import RejectedRoute, UpstreamAction, UpstreamCommand
 from .route_adapter import AdaptedRoute
 
 
@@ -327,6 +327,14 @@ class StationTask:
         """保留失败原因供 03 拒绝，同时停用原工作区副本。"""
         self._inspection.invalidate(reason)
         yield RouteInvalidated(reason)
+
+    def invalid_replacement(self, rejected: RejectedRoute) -> Iterator[Notice]:
+        """新 02 解析失败也撤销本来源的旧副本，不能借编辑表回退或打断在途巡检。"""
+        staged = self.inspection.command
+        if self.inspecting or (staged and staged.origin != rejected.origin):
+            return
+        yield from self.replace_route()
+        yield from self.adaptation_failed(rejected.reason)
 
     def route_staged(self, command: UpstreamCommand, route: AdaptedRoute) -> Iterator[Notice]:
         """编辑表已替换。绑定 02 原始点号后先投影工作区，再锁定待机。"""

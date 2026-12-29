@@ -54,17 +54,24 @@ def staged(tmp_path, monkeypatch):
     def receive(number, **fields):
         """先跑真实解析，再同步投递到窗口，避免网络线程吞掉窗口异常。"""
         client = service.snapshot().client_no
-        uid = str(uuid4())
-        data = dict(commandNo=number, clientNo=client, id=uid, **fields)
+        uid = fields.pop("id", str(uuid4()))
+        data = dict(commandNo=number, clientNo=client, **fields)
+        if uid is not None:
+            data["id"] = uid
 
         async def incoming():
+            """保留正式收件和事件投递顺序。"""
             yield json.dumps({"type": "BROADCAST", "topic": f"drone/{client}/command", "data": data})
 
         service._outbound = asyncio.Queue()
         asyncio.run(service._reader(incoming(), client))
         if number == "03":
             # 必须确认收到了执行命令，丢包不能算作正确拒绝。
-            assert service._outbound.get_nowait()["data"]["id"] == uid
+            ack = service._outbound.get_nowait()["data"]
+            if uid is None:
+                assert "id" not in ack
+            else:
+                assert ack["id"] == uid
         for command in inbox:
             window._handle_upstream_command(command)
         inbox.clear()
@@ -86,6 +93,8 @@ def staged(tmp_path, monkeypatch):
 def test_invalid_replacement_prevents_stale_execution(staged):
     """C：同源新 UUID 的 02 在解析时失败，后续 03 不得回退到旧副本或表格。"""
     window, ros, service, receive = staged
+    previous = window._task.inspection.command
+    displayed = window.waypoints.waypoints
     rejected = receive("02", taskPoints=[])
     # 被替换的上一轮是否另行终结，不影响本次无效 02 自身的唯一回执。
     reports = [event for event in _events(service) if event[-1] == rejected]
@@ -93,6 +102,40 @@ def test_invalid_replacement_prevents_stale_execution(staged):
     receive("03")
     assert not ros.calls, window._upstream_sequence
     assert window._upstream_sequence is None
+    assert window._upstream_route is None and window.waypoints.waypoints == displayed
+    assert "重新下发 02" in window.activity_banner.message_label.text()
+    assert [event[-1] for event in _events(service)].count(previous.command_id) == 1
+    receive("02", taskPoints=previous.raw_payload["taskPoints"])
+    receive("03")
+    assert [name for name, _ in ros.calls] == ["takeoff"]
+
+
+@pytest.mark.parametrize("case", ["duplicate", "metadata", "mode", "other-station", "in-flight"])
+def test_invalid_replacement_preserves_unrelated_or_running_route(staged, case):
+    """C：无关报文、重传和在途巡检不属于待替换的同源 02。"""
+    window, ros, service, receive = staged
+    previous = window._task.inspection.command
+    fields = {}
+    if case == "duplicate":
+        fields["id"] = previous.command_id.upper()
+    elif case == "metadata":
+        fields["id"] = "invalid"
+    elif case == "mode":
+        fields["type"] = 1
+    elif case == "other-station":
+        _switch(service, (STATION_B[0], STATION_A[1]))
+    else:
+        receive("03")
+    rejected = receive("02", taskPoints=[], **fields)
+    if case == "other-station":
+        _switch(service, STATION_A)
+    if case != "in-flight":
+        receive("03")
+    assert [name for name, _ in ros.calls] == ["takeoff"]
+    assert window._upstream_sequence.ticket == 1
+    assert window._upstream_sequence.plan.staged_command_id == previous.command_id
+    expected = [rejected] if case in {"other-station", "in-flight"} else []
+    assert [event[-1] for event in _events(service)] == expected
 
 
 @pytest.mark.parametrize("station", [
