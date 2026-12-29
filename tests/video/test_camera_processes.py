@@ -132,3 +132,25 @@ def test_start_failure_reaps_only_the_children_that_launched_and_closes_logs(pip
     signals = [e[0] for e in pipeline.events if isinstance(e, tuple) and isinstance(e[1], str)]
     expected = {'server': [], 'writer': [pipeline.server.pid], 'probe': [pipeline.writer.pid, pipeline.server.pid]}
     assert signals == expected[failure]
+
+
+@pytest.mark.parametrize('role,pid_key', [('server', 'mediamtx_pid'), ('writer', 'ffmpeg_pid')])
+def test_status_uses_the_same_child_for_liveness_and_pid(pipeline, role, pid_key):
+    """Replay stop clearing the child just after poll returned a live observation."""
+    camera = pipeline.camera
+    camera.start()
+    child = getattr(pipeline, role)
+    # Running status checks the writer once before requesting its PID.
+    earlier_polls = 1 if role == 'writer' else 0
+    child.poll.reset_mock()
+
+    def stop_after_observation():
+        if child.poll.call_count > earlier_polls:
+            child.poll.side_effect = None
+            camera.stop()
+        return None
+
+    child.poll.side_effect = stop_after_observation
+    assert camera.status()[pid_key] in {0, child.pid}
+    stopped = camera.status()
+    assert stopped['state'] == 'stopped' and not stopped[pid_key]
