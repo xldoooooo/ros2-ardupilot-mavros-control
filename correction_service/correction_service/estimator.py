@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 
@@ -106,9 +106,12 @@ class CorrectionEstimator:
             maxlen=settings.rolling_window_samples
         )
         self._processing: deque[tuple[int, float]] = deque(maxlen=256)
+        # 单个采样线程独占估计器，样本、阈值和返回的质量快照均为冻结对象。
+        self._last_quality: QualitySnapshot | None = None
 
     def reset(self) -> None:
         """新任务或 Odin session 改变时彻底丢弃旧候选。"""
+        self._last_quality = None
         self._samples.clear()
         self._processing.clear()
 
@@ -137,8 +140,12 @@ class CorrectionEstimator:
             math.isfinite(value) for value in (sample.odin_tag_x_m, sample.odin_tag_y_m)
         ):
             raise ValueError("生产 keyframe 样本缺少有限 Odin Tag 中心")
+        # FIFO 满后长度不再变化，仍须在每次加入样本时重算全部质量门。
+        self._last_quality = None
         self._samples.append(sample)
-        return self.snapshot()
+        snapshot = self.snapshot()
+        self._last_quality = snapshot
+        return snapshot
 
     def samples(self) -> tuple[CorrectionSample, ...]:
         """返回审计日志使用的不可变样本副本。"""
@@ -151,6 +158,10 @@ class CorrectionEstimator:
             return QualitySnapshot(
                 processing_rate_hz=rate,
                 processing_time_ms=processing,
+            )
+        if self._last_quality is not None:
+            return replace(
+                self._last_quality, processing_rate_hz=rate, processing_time_ms=processing,
             )
         return self._sample_quality(self.samples(), rate, processing)
 
