@@ -155,12 +155,17 @@ def test_fusion_does_not_count_interrupted_evidence(calibration_node, loss):
 @pytest.mark.parametrize("avoidance_node", [{
     "waypoint_hold_seconds": .1, "pose_timeout_seconds": .5, "status_frequency": 50.,
 }], indirect=True)
-@pytest.mark.parametrize("stream", ["raw", "velocity"])
-def test_unrelated_job_while_applying(calibration_node, stream):
+@pytest.mark.parametrize("stream,bridge_first", [("raw", False), ("velocity", False), ("raw", True)])
+def test_unrelated_job_while_applying(calibration_node, stream, bridge_first):
     """Physical hold must not stop tracking inputs if a different job starts reporting."""
     h = calibration_node
     _start_calibration(h)
-    h.calibration.state = h.calibration.STATE_APPLYING
+    if bridge_first:
+        h.calibration.job_id = "other"
+        h.calibration.state = h.calibration.STATE_FAILED
+        h.extnav.revision += 1
+    else:
+        h.calibration.state = h.calibration.STATE_APPLYING
     h.position_x = .2
     h.until(lambda: h.status[-1].target_position.x > .19)
     h.calibration.job_id = "other"

@@ -135,7 +135,7 @@ bool CalibrationEvidence::fused(Time now, const Run & run, const Fcu & fcu, doub
   double distance_tolerance, double speed_tolerance) const
 {
   const auto follows = [&run](const LocalMeasurements<>::Evidence & sample) {
-      return sample.valid && sample.entered > run.application_time &&
+      return sample.valid && sample.progressing && sample.entered > run.application_time &&
         (!sample.source_ns || *sample.source_ns > run.application_stamp);
     };
   if (!follows(fcu.pose) || !follows(fcu.velocity) ||

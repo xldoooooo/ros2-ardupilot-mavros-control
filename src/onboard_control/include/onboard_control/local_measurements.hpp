@@ -29,13 +29,16 @@ public:
     Time entered{};
     // A stream without source stamps can only prove callback order. Do not drop a known clock.
     std::optional<std::int64_t> source_ns;
+    bool progressing{true};  // Repeated transport must not certify continuous fusion.
 
     /** Preserve the existing timeout clock after decoding, separately from callback entry. */
     void record(Time entry, std::int64_t stamp)
     {
       received = Clock::now();
       entered = entry;
-      if (stamp != 0 || source_ns) {source_ns = stamp;}
+      progressing = !source_ns || stamp > *source_ns;
+      // Compare adjacent samples. A single future stamp must not block all later transactions.
+      if (stamp != 0) {source_ns = stamp;}
     }
   };
   struct HomeAltitude

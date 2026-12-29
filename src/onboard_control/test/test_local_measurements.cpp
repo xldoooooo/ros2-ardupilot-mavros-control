@@ -63,8 +63,16 @@ TEST(LocalMeasurements, CallbackEntryAndSourceAreIndependentOfDecodeTime)
   EXPECT_EQ(samples.pose().received, Clock::time);
   EXPECT_EQ(samples.pose().source_ns, 101);
   EXPECT_FALSE(samples.velocity().source_ns);
-  samples.observe_pose({0., 0., 1.}, level);
-  EXPECT_EQ(samples.pose().source_ns, 0);
+  for (auto stamp : {101, 100, 0, 100}) {
+    samples.observe_pose({0., 0., 1.}, level, entered, stamp);
+    EXPECT_FALSE(samples.pose().progressing);
+    EXPECT_TRUE(samples.pose().valid);
+  }
+  samples.observe_pose({0., 0., 1.}, level, entered, 1000);
+  samples.observe_pose({0., 0., 1.}, level, entered, 101);
+  EXPECT_FALSE(samples.pose().progressing);
+  samples.observe_pose({0., 0., 1.}, level, entered, 102);
+  EXPECT_TRUE(samples.pose().progressing);
   samples.invalidate_after_boot();
   EXPECT_FALSE(samples.pose().source_ns);
 }

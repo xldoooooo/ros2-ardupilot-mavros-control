@@ -351,19 +351,17 @@ void OnboardControlNode::update_waypoint_calibration(const SteadyTime & now, dou
     }
   } catch (const std::exception & error) {fail(error.what()); return;}
 
-  if (calibration_.tracks(status.job_id)) {
-    // STOPPING can be normal capture cleanup. Only a failure of our own job is terminal.
-    if (status.state == Status::STATE_FAILED ||
-      status.application_state == Status::APPLICATION_REJECTED ||
-      status.application_state == Status::APPLICATION_UNKNOWN)
-    {
-      fail(status.last_error.empty() ? status.message : status.last_error); return;
-    }
-    calibration_.observe_application(status.state == Status::STATE_APPLYING, extnav.revision);
-  } else if (run.stage != CalibrationStage::kFusion) {
-    return;
+  if (run.stage != CalibrationStage::kRun && run.stage != CalibrationStage::kFusion) {return;}
+  const bool same_job = calibration_.tracks(status.job_id);
+  // STOPPING can be normal capture cleanup. Only a failure of our own job is terminal.
+  if (same_job && (status.state == Status::STATE_FAILED ||
+    status.application_state == Status::APPLICATION_REJECTED ||
+    status.application_state == Status::APPLICATION_UNKNOWN))
+  {
+    fail(status.last_error.empty() ? status.message : status.last_error); return;
   }
   // An unrelated heartbeat must not freeze the raw hover anchor or mask a loss of odometry.
+  calibration_.observe_application(same_job && status.state == Status::STATE_APPLYING, extnav.revision);
   if (run.follow_fusion && !calibration_evidence_.velocity_ready(now, pose_timeout_seconds_)) {
     fail("修正后 extnav 速度不可用，无法安全衔接飞控融合"); return;
   }
