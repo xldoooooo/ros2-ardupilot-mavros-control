@@ -1,10 +1,10 @@
 <!doctype html>
-<!-- 双方技术对接用的单文件演示。所有场景、设备和报文均为内存样例。 -->
+<!-- 双方技术对接演示。所有场景、设备和报文均为内存样例。 -->
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'">
 <title>无人机巡检系统 · 技术对接演示</title>
 <style>
 :root{--ink:#162b47;--sub:#526780;--rule:#d7e1ec;--blue:#215bcc;--teal:#007766;--amber:#a35314;--bg:#f4f7fb;--paper:#fff;--red:#b02f32}
@@ -101,6 +101,10 @@ footer.shell{margin:18px auto 0;padding:0 0 18px}
 .phead{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:15px 20px;border-bottom:1px solid var(--rule)}
 .phead h2{font-size:17px}
 .phead button{padding:6px 11px}
+.pairing .phead,.pairing .actions{flex-wrap:wrap;gap:6px}
+.pairing .phead button{border:1px solid var(--rule);font-size:13px}
+.pairing [data-act=fault]{color:var(--red)}
+.pairing .decision .primary{padding-inline:14px}
 .device-row{display:grid;width:100%;grid-template-columns:1.2fr .8fr 1fr 1.05fr;gap:8px;text-align:left;padding:15px 18px;align-items:center;border-radius:0;border:0;border-bottom:1px solid #e5ebf2;font-size:15px;font-weight:500}
 .device-row span:last-child{justify-self:start}
 .device-row.heading{background:#f8fafc;font-size:13px;color:var(--sub);padding-block:9px}
@@ -281,6 +285,7 @@ footer.shell{margin:18px auto 0;padding:0 0 18px}
  </footer>
 </div>
 <noscript>请在启用 JavaScript 的浏览器中打开演示，或查看随附的静态版。</noscript>
+<script src="aircraft-pairing.js"></script>
 <script>
 'use strict';
 const $ = id => document.getElementById(id);
@@ -328,20 +333,13 @@ function picture(kind) {
   return `<svg class="illustration" viewBox="0 0 108 82" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">${drawings[kind]}</svg>`;
 }
 const scenes=[
-  {name:'富阳车间 1',id:'FY-W01',station:'ST001',ground:'gcs001',route:'R001',version:3,job:'日常巡检',target:'uav002'},
-  {name:'富阳车间 2',id:'FY-W02',station:'ST002',ground:'gcs002',route:'R002',version:2,job:'重点区域巡检',target:'uav003'}
+  {name:'富阳车间 1',id:'FY-W01',station:'ST001',route:'R001',version:3,job:'日常巡检'},
+  {name:'富阳车间 2',id:'FY-W02',station:'ST002',route:'R002',version:2,job:'重点区域巡检'}
 ];
-const planes=[
-  {id:'uav002',name:'主用机 A',domain:12,bound:'gcs001'},
-  {id:'uav003',name:'主用机 B',domain:13,bound:'gcs002'},
-  {id:'uav004',name:'备用机',domain:14,bound:'gcs001'},
-  {id:'uav001',name:'新机',domain:11,bound:''},
-  {id:'uav005',name:'待核对',domain:16,expected:15,bound:'gcs002'}
-];
+const pairing=createAircraftPairing(scenes);
 const chapters=['系统分工','设备绑定','任务时序','通信协议'];
 const outcomes=['正常交付','版本不符','媒体失败'];
-let page=0,site=0,branch=0,selected='uav004',step='idle',scanned=false,sample=0;
-const plane = id=>planes.find(p=>p.id===id);
+let page=0,site=0,branch=0,sample=0;
 const arrow='<i class="arrow"></i>';
 const btn=(text,act,value,opts='')=>`<button data-act="${act}" data-value="${value}" ${opts}>${text}</button>`;
 function choose(list,index,act,label){
@@ -373,76 +371,24 @@ function overview(s){
     ${layer('aircraft','无人机','现场方 · 机载层',[
       ['控制授权','核对绑定与独占租约'],['飞行控制','定位、跟踪与失联保护'],['巡检采集','按点拍照与航程录像']])}
     </div>
-    <div class="callout"><strong>数据边界</strong><span>平台按逻辑站派单，无需知道实体设备编号、IP 或 ROS Domain。照片和录像单独传输，消息中只返回文件引用。</span></div>`;
+    <div class="callout"><strong>数据边界</strong><span>业务按逻辑站派单，运维人员单独维护实体地面站映射。照片和录像单独传输，消息中只返回文件引用。</span></div>`;
 }
 
-// 发现只更新列表。机端授权和地面目标分两步确认，互不联动。
-function availability(p,s){
-  if(p.expected)return ['bad','域号不符'];
-  if(!p.bound)return ['warn','尚未绑定'];
-  if(p.bound!==s.ground)return ['','其他站绑定'];
-  if(p.id===s.target)return ['info','当前目标'];
-  return ['good','可切换'];
-}
 function unit(kind,image,label,value,detail){
   return `<div class="unit ${kind}"><div class="flex">${icon(image)}${label}</div><b>${value}</b><small>${detail}</small></div>`;
 }
-function choice(s,p){
-  const [color,label]=availability(p,s);
-  const pair=!p.bound;
-  const action=(title,id,primary=true)=>btn(title,'maintain',id,primary?'class="primary"':'');
-  let body='',buttons='',extra='';
-  if(p.expected)body='机端通告与登记档案（域 '+p.expected+'）不一致。请先核对编号及配置，禁止自动改域。';
-  else if(p.bound&&!pair&&p.bound!==s.ground)body='此飞机已授权其他地面站。本站仅可查看，售后换绑需在维护窗口撤销原授权。';
-  else if(step==='confirm'){
-    body=pair?'已通过独立维护通道核对机身编号。配对只修改飞机端授权，本站当前目标保持不变。':'原机与目标机均已落地、未解锁，无执行中任务或有效租约。保存只改变地面站的目标配置。';
-    extra=`<p class="question">${pair?'机端授权　未绑定 → '+s.ground:'本站目标　'+s.target+' → '+p.id}</p>`;
-    buttons=action('取消','idle',false)+action(pair?'模拟确认配对':'模拟确认换机','commit');
-  }else if(step==='switched'){
-    body='已切换到 '+p.id+'，现场完成配置核验。平台继续使用 '+s.id+' 和 '+s.station+'，历史记录不变。';
-    extra='<p class="done">模拟换机完成 · 未连接任何实机</p>';
-  }else if(pair){
-    body='首次配对需要机端维护权限。发现通告只提供线索，不能据此修改设备配置。';
-    buttons=action('模拟机端配对','confirm');
-  }else if(step==='checked'){
-    body='已只读核对设备编号、通信域与绑定关系。未申请飞行租约。';
-    extra='<p class="done">核对通过 · 本站已获机端授权</p>';
-    if(p.id!==s.target)buttons=action('设为本站目标','confirm');
-  }else{
-    body=step==='paired'?'机端已回读本站授权。当前目标仍为 '+s.target+'，切换需单独确认。':p.id===s.target?'这架飞机是本站当前目标。维护人员可以只读核对机端配置。':'这架飞机已绑定本站。换机前先核对机身标签，再通过只读连接确认设备信息。';
-    buttons=action('只读核对','checked');
-  }
-  return `<aside class="panel decision" aria-live="polite">
-    <div class="spaced"><h2>${p.id} · ${p.name}</h2><span class="tag ${color}">${label}</span></div>
-    <div class="compact-list"><div class="spaced"><span>本站编号</span><b>${s.ground}</b></div>
-    <div class="spaced"><span>机端授权</span><b>${p.bound||'无'}</b></div>
-    <div class="spaced"><span>ROS Domain</span><b>${p.domain}</b></div></div>
-    <div class="rule"></div><p>${body}</p>${extra}
-    <div class="actions">${buttons}</div></aside>`;
-}
 function bindings(s){
-  const target=plane(s.target);
-  const rows=planes.slice(0,scanned?5:4).map(p=>{
-    const [color,label]=availability(p,s);
-    return btn(`<b>${p.id}<small>${p.name}</small></b><span>${p.domain}</span><span>${p.bound||'—'}</span><span class="tag ${color}">${label}</span>`,
-      'plane',p.id,`class="device-row" aria-pressed="${p.id===selected}"`);
-  }).join('');
-  return heading(1,'换机后，平台仍向原逻辑站派单','平台维护场景与逻辑站的映射。现场维护地面站与飞机的绑定，一站可登记多机，同一时间只控制一架。',sceneButtons())+
+  const target=pairing.plane(s.target);
+  return heading(1,'换机后，平台仍向原逻辑站派单','平台在设备管理中更换实体地面站。现场负责飞机配对、切换目标和核验。',sceneButtons())+
     `<div class="mapping panel">
       ${unit('platform','pin','业务场景',s.name,s.id)}${arrow}
       ${unit('platform','endpoint','逻辑巡检站',s.station,'平台消息路由')}
       <div class="cut"><span>现场内部</span></div>
       ${unit('station','base','实体地面站',s.ground,'负责设备选择')}${arrow}
-      ${unit('aircraft','drone','当前飞机',target.id,'ROS Domain '+target.domain)}
+      ${unit('aircraft','drone','当前飞机',target.id,target.failed?'故障停用':'ROS Domain '+target.domain)}
     </div>
-    <div class="pairing"><div class="panel">
-      <div class="phead"><h2>现场设备管理　<small>${scanned?5:4} 架示例</small></h2>
-      ${btn(icon('discover')+(scanned?'恢复初始列表':'模拟发现飞机'),'scan','')}</div>
-      <div class="device-row heading"><span>飞机编号</span><span>Domain</span><span>绑定站</span><span>本站可用性</span></div>
-      ${rows}<div class="device-note">${scanned?'新发现 uav005，通告域号与档案有出入，已禁止切换。':'飞机在控制网内发送 UDP 通告。选择设备后可核对，发现过程不申请控制权。'}</div></div>
-      ${choice(s,plane(selected))}
-    </div>
-    <div class="callout"><strong>维护约束</strong><span>配对和换机仅在维护状态下进行。现场确认相关飞机已落地、未解锁、无任务及有效租约，再核对地图、标定与媒体映射。</span></div>`;
+    ${pairing.panel(s)}
+    <div class="callout"><strong>维护约束</strong><span>故障机需先隔离，改配前确认无在途任务或有效租约。人工读取原硬盘中的配置，核对地图、标定及媒体映射。</span></div>`;
 }
 
 // 方案消息均为仿真样例，按分支关联独立任务、命令和回执。
@@ -546,16 +492,8 @@ function show(){
 }
 function go(i){
   page=(i+4)%4;
-  if(page!==1)step='idle';
+  if(page!==1)pairing.select(scenes[site].target);
   show();window.scrollTo(0,0);
-}
-function maintain(s,act){
-  const p=plane(selected);
-  if(p.expected||(p.bound&&p.bound!==s.ground))return;
-  if(act==='commit'&&step==='confirm'){
-    if(!p.bound){p.bound=s.ground;step='paired'}
-    else{s.target=p.id;step='switched'}
-  }else step=act;
 }
 async function copyFrame(button){
   const content=$('json').textContent;
@@ -582,10 +520,9 @@ $('app').addEventListener('click',e=>{
   switch(act){
     case 'goto':return go(+value);
     case 'site':
-      site=+value;selected=scenes[site].target;step='idle';sample=0;break;
-    case 'plane':selected=value;step='idle';break;
-    case 'maintain':maintain(s,value);break;
-    case 'scan':scanned=!scanned;selected=scanned?'uav005':s.target;step='idle';break;
+      site=+value;pairing.select(scenes[site].target);sample=0;break;
+    case 'plane':case 'maintain':case 'scan':case 'fault':
+      pairing.perform(s,act,value);break;
     case 'branch':branch=+value;sample=0;break;
     case 'sample':sample=+value;break;
     case 'copy':return copyFrame(b);
@@ -594,6 +531,8 @@ $('app').addEventListener('click',e=>{
   show();
   const focus=document.querySelector(`.active [data-act="${act}"][data-value="${value}"]`);
   if(focus)focus.focus({preventScroll:true});
+  if(['plane','maintain'].includes(act)&&matchMedia('(max-width:940px)').matches)
+    document.querySelector('.decision').scrollIntoView({block:'nearest'});
 });
 $('prev').onclick=()=>go(page-1);
 $('next').onclick=()=>go(page+1);

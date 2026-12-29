@@ -1,10 +1,10 @@
 <!doctype html>
-<!-- 上位机交互参考。工厂、车间、逻辑站和已发布航线均为本地样例，刷新后复原。 -->
+<!-- 上位机交互参考。设备更换只操作内存样例，刷新后复原。 -->
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'self' 'unsafe-inline'; img-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'">
 <title>巡检调度 · 智慧巡检平台</title>
 <style>
 :root{--ink:#152844;--sub:#61738b;--rule:#dee5ee;--brand:#215eed;--blue:#184dcb;--pale:#eef4ff;--green:#078466;--sidebar:clamp(220px,17.6vw,286px);--gap:clamp(16px,1.45vw,28px);--head:66px}
@@ -223,6 +223,59 @@ dialog:has(.route-editor){width:min(1200px,97%)}
 .ground-row div{min-width:0;overflow-wrap:anywhere}
 .ground-row small{display:block}
 .frame-choice{width:100%;padding:7px;font-size:13px}
+.device-summary{display:grid;grid-template-columns:repeat(3,1fr);gap:var(--gap);margin-bottom:var(--gap)}
+.device-summary .box{padding:16px 20px}
+.device-summary strong{display:block;font-size:25px;margin-top:4px}
+.device-list .row{justify-content:flex-end;gap:15px;flex-wrap:wrap}
+.device-list td{white-space:normal;padding:12px 15px}
+.device-list .sub{font-weight:400}
+.device-list td:last-child{width:32%}
+.device-list .link{font-size:13px}
+.exchange{display:flex;gap:12px;align-items:center}
+.exchange>div{background:#f2f6fb;border:1px solid var(--rule);flex:1;padding:13px;border-radius:9px;min-width:0}
+.exchange b{display:block;font-size:19px;margin-block:6px}
+.exchange>div:last-child{background:#edf4ff;border-color:#b4cdfb}
+.dialog-body label.manual{display:flex;align-items:flex-start;gap:8px;font-size:14px;font-weight:400}
+.manual input[type=checkbox]{width:17px;min-height:17px;margin:2px 0;flex-shrink:0}
+.device-events{margin-top:var(--gap)}
+.device-events .between{padding:13px 19px;border-top:1px solid var(--rule);flex-wrap:wrap}
+.device-events .tag{margin-right:7px}
+dialog:has(.pairing){width:min(970px,96%)}
+.pairing{display:grid;grid-template-columns:1.4fr 1fr;gap:14px}
+.pairing .panel{border:1px solid var(--rule);border-radius:10px;overflow:hidden;min-width:0}
+.pairing .phead,.pairing .spaced{display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap}
+.pairing .phead{padding:10px 13px}
+.pairing .actions{gap:6px;flex-wrap:wrap}
+.pairing .actions button{padding:7px 10px;border:1px solid var(--rule);font-size:13px;border-radius:6px}
+.pairing .phead h2{font-size:16px}
+.pairing button[data-act=fault]{color:#b73532}
+.pairing .device-row{display:grid;width:100%;grid-template-columns:1fr .8fr 1fr 1.12fr;gap:4px;padding:11px 13px;border-top:1px solid var(--rule);align-items:center;text-align:left}
+.pairing .device-row small{display:block;font-size:12px}
+.pairing .device-row.heading{font-size:12px;background:#f5f8fc;color:var(--sub)}
+.pairing .device-row .tag{justify-self:start}
+.pairing .device-row[aria-pressed=true]{background:var(--pale);box-shadow:inset 3px 0 var(--brand)}
+.pairing .decision{display:flex;flex-direction:column;gap:14px;padding:16px}
+.pairing .compact-list{display:grid;gap:12px}
+.pairing .decision .actions{margin-top:auto;justify-content:flex-end}
+.pairing .decision p,.pairing .device-note{font-size:13px;color:var(--sub);line-height:1.7;border-top:1px solid var(--rule);padding-top:12px}
+.pairing .device-note{padding:10px 13px}
+.pairing .decision .question,.pairing .warn{color:#945712;background:#fff3db}
+.pairing .decision .question{padding:10px;border:0;border-radius:6px}
+.pairing .bad{background:#ffeded;color:#ad302c}
+.pairing .info{background:#eaf1ff;color:#2459ce}
+.pairing .good,.pairing .decision .done{background:#e3f7ef;color:#007859}
+.pairing .decision .done{padding:8px;border:0;border-radius:6px}
+@media screen and (max-width:960px){
+ .pairing{grid-template-columns:1fr}
+ .device-list td{padding:10px}
+}
+@media screen and (max-width:760px){
+ .device-summary .box{padding:10px}.device-summary strong{font-size:21px}
+ .device-list td{padding:0}.device-list td:last-child{width:auto;grid-column:1/-1}
+ .device-list .row{gap:10px}
+ .pairing .device-row{font-size:12px;padding:10px 6px;grid-template-columns:1fr .85fr .93fr 1.1fr}
+ .pairing .device-row .tag{font-size:11px;padding:3px 4px}
+}
 @media screen and (max-width:930px){
  .route-editor{grid-template-columns:minmax(0,1fr);gap:14px}
  .route-editor section{gap:9px}
@@ -292,6 +345,9 @@ pre{background:#132943;color:#d2efed;padding:14px;font-size:12px;line-height:1.6
 }
 @media screen and (max-width:480px){
  .tabs{gap:8px}.tabs button{font-size:13px}.bar{gap:6px;padding:0 7px}.bar .icon-btn{padding:3px}.tools .tag{display:none}
+ .bar .tabs{gap:4px}.bar .tabs button{font-size:clamp(11px,3.4vw,13px);padding:0}
+ .device-summary{gap:6px}.device-summary small{font-size:11px}
+ .exchange{gap:6px}.exchange>div{padding:9px}
  .mapbox .row,.toolbar .row{gap:4px}.seg button{padding:4px 9px}.toolbar{gap:9px}.routes .bottom button{min-height:40px}
  .box-head .sub,.table-title small{display:none}.scene-title h1{font-size:20px}
  .toast{width:90%;text-align:center}.dialog-body select{max-width:100%}
@@ -336,6 +392,7 @@ pre{background:#132943;color:#d2efed;padding:14px;font-size:12px;line-height:1.6
 <dialog id="modal" aria-labelledby="dialog-title"></dialog>
 <div class="toast" id="toast" role="status"></div>
 <noscript>使用支持 JavaScript 的浏览器打开此离线示例。</noscript>
+<script src="aircraft-pairing.js"></script>
 <script>
 'use strict';
 const $=id=>document.getElementById(id);
@@ -389,7 +446,12 @@ const byId=id=>stations.find(s=>s.id===id);
 const routeOf=(s,id)=>s.routes.find(r=>r[0]===id);
 const titleOf=s=>factories[facility(s.scene)]+' · '+workshops[s.scene];
 const selectedRoute=()=>routeOf(current,routeId);
-const labels=[['home','巡检调度'],['calendar','巡检计划'],['record','任务记录'],['stationTree','场景总览']];
+const labels=[['home','巡检调度'],['calendar','巡检计划'],['record','任务记录'],['stationTree','场景总览'],['station','设备管理']];
+const pairing=createAircraftPairing(stations);
+// 只接收在线且未分配的示例设备，已撤销的设备不能通过重连接管站点。
+const spares=[{id:'gcs008',online:true},{id:'gcs009',online:true},{id:'gcs010',online:false}];
+const changes=[];
+const paused=s=>s.maintenance||!!pairing.hold(s);
 let current=stations[0],routeId='R001',view=0,flat=false,scope='all',filter='all';
 let expanded=new Set(['FY','JD','FY-W01']),draft=null,timer;
 const dateStr=d=>d.getFullYear()+'-'+fmt(d.getMonth()+1)+'-'+fmt(d.getDate());
@@ -437,6 +499,7 @@ function toTask(p,f){
 }
 const live=id=>tasks.find(t=>t.station===id&&['accepted','running'].includes(t.state));
 function stationStatus(s){
+ if(pairing.hold(s))return badge(pairing.hold(s),'orange');
  if(s.maintenance)return badge('维护中','orange');
  return live(s.id)?badge('执行中','blue'):badge('空闲','green');
 }
@@ -590,7 +653,7 @@ function treeMenu(){
   const plant=button('toggle',k,ico('factory',20)+name+`<span class="end">${rooms(k).length} 车间 ${arrow(k)}</span>`,'factory',`aria-expanded="${isOpen(k)}"`);
   const areas=rooms(k).map(w=>{
    const row=button('room',w,arrow(w)+workshops[w]+`<span class="end">${inRoom(w).length} 站</span>`,'workshop '+(current.scene===w?'open':''),`aria-expanded="${isOpen(w)}"`);
-   const items=inRoom(w).map(s=>button('station',s.id,ico('station',16)+s.name+`<i class="status-dot ${s.maintenance?'off':live(s.id)?'busy':''}"></i>`,'station',`aria-current="${view===0&&s===current}" title="${s.id} · ${s.routes.length} 条航线"`)).join('');
+   const items=inRoom(w).map(s=>button('station',s.id,ico('station',16)+s.name+`<i class="status-dot ${paused(s)?'off':live(s.id)?'busy':''}"></i>`,'station',`aria-current="${view===0&&s===current}" title="${s.id} · ${s.routes.length} 条航线"`)).join('');
    return row+(isOpen(w)?`<div class="stations">${items}</div>`:'');
   }).join('');
   return `<div class="branch">${plant}${isOpen(k)?areas:''}</div>`;
@@ -607,7 +670,7 @@ function dispatch(){
    `<span><b>${escapeText(r[1])} <span class="version">v${r[2]}</span></b><small>${r[0]} · ${pathFor(s,r).length} 点位 · 约 ${r[3]} 分钟</small></span><i class="radio"></i>`,
    'route-option',`aria-pressed="${r===route}"`)).join('');
  const stale=staleRoute(s,route);
- const blocked=stale||s.maintenance||live(s.id);
+ const blocked=stale||paused(s)||live(s.id);
  return `<div class="toolbar">
   <div><div class="breadcrumb">${button('tab',3,ico('factory',16)+factories[k])}${ico('right',13)}${workshops[s.scene]}</div>
    <div class="scene-title"><h1>${workshops[s.scene]}</h1><span class="chip mono">${s.scene}</span><small>${group.length} 个地面站　·　${countRoutes(group)} 条航线</small></div></div>
@@ -632,7 +695,7 @@ function dispatch(){
    <div class="route-list">${cards}</div>
    ${route[4]?.flight?button('snapshot',routeId,'查看发布的航点与坐标','link'):''}
    <div class="bottom">${button('create','',ico('plus')+'创建巡检任务','btn primary',blocked?'disabled':'')}
-    <small>${stale?'坐标或对齐版本已变更，请重新核验':s.maintenance?'地面站维护中，暂时无法创建任务':blocked?'地面站忙，请在任务记录中查看进度':'仅模拟派单，现场设备不会执行'}</small></div>
+    <small>${stale?'坐标或对齐版本已变更，请重新核验':pairing.hold(s)?'派单暂停，请在设备管理中完成核验':s.maintenance?'地面站维护中，暂时无法创建任务':blocked?'地面站忙，请在任务记录中查看进度':'仅模拟派单，现场设备不会执行'}</small></div>
   </section>
  </div>
  <section class="box"><div class="box-head"><h2 class="table-title">近期任务 <small>本车间全部地面站</small></h2>${button('recent',s.scene,'全部记录'+ico('right',15),'link')}</div>
@@ -674,7 +737,7 @@ function planTable(list){
  return table(['工厂 / 车间','地面站','巡检航线','执行时间','计划状态','操作'],list.map(p=>{
   const s=byId(p.station);
   return [titleOf(s),stationText(s),routeText(routeOf(s,p.route)),(p.cycle==='daily'?'每天':p.date)+' '+p.time,
-   p.active?badge('已启用','green'):badge('已停用'),`<div class="row" style="justify-content:flex-end">${button('edit',p.id,'编辑','link')}${button('switch',p.id,p.active?'停用':'启用','link')}</div>`];
+   !p.active?badge('已停用'):paused(s)?badge('派单暂停','orange'):badge('已启用','green'),`<div class="row" style="justify-content:flex-end">${button('edit',p.id,'编辑','link')}${button('switch',p.id,p.active?'停用':'启用','link')}</div>`];
  }));
 }
 const select=(key,label,value,options)=>`<select aria-label="${label}" data-field="${key}">${options.map(([id,name])=>`<option value="${id}" ${id===value?'selected':''}>${escapeText(name)}</option>`).join('')}</select>`;
@@ -710,16 +773,110 @@ function dialog(title,body,actions){
  modal.scrollTop=0;
 }
 
+// 站点业务记录始终使用逻辑站号。设备更换仅修改现场映射和派单状态。
+function equipment(){
+ const available=spares.filter(d=>d.online);
+ const rows=stations.map(s=>{
+  const busy=!!live(s.id);
+  const swap=button('replace-ground',s.id,'更换设备','link',busy||!available.length?'disabled':'');
+  const field=button('aircraft',s.id,pairing.hold(s)?'现场核验':'现场配对','link',busy||s.groundOffline?'disabled':'');
+  const offline=s.groundOffline?'':button('offline',s.id,'模拟离线','sub',busy?'disabled':'');
+  return [titleOf(s),button('station',s.id,s.name,'link')+`<small>${s.id}</small>`,
+   `<b class="mono">${s.ground}</b><small>${s.groundOffline?'离线':'在线'}</small>`,
+   stationStatus(s),`<div class="row">${offline+swap+field}</div>`];
+ });
+ const logs=changes.map(c=>`<div class="between"><span>${badge(c.type,'blue')} ${c.station}　${c.type==='飞机'?'现场已切换目标':c.from+' → '+c.to}</span>
+  <small>${c.note}</small></div>`).join('');
+ return `<div class="toolbar"><div><h1>设备管理</h1><p class="sub" style="margin-top:5px">按逻辑站更换硬件，现场核验完成后恢复派单。</p></div>
+  ${button('tab',0,ico('left',16)+'返回调度','btn')}</div>
+  <div class="device-summary">
+   <div class="box"><small>已绑定站点</small><strong>${stations.length}</strong></div>
+   <div class="box"><small>在线备用设备</small><strong>${available.length}</strong></div>
+   <div class="box"><small>暂停派单</small><strong>${stations.filter(paused).length}</strong></div>
+  </div>
+  <section class="box device-list"><div class="box-head"><h2>地面站绑定</h2><small>任务执行期间不可换机</small></div>
+   ${table(['工厂 / 车间','逻辑站','实体地面站','站点状态','操作'],rows)}
+  </section>
+  <section class="box device-events"><div class="box-head"><h2>备用设备</h2>
+    <div class="row">${spares.map(d=>badge(d.id+(d.online?' 在线':' 离线'),d.online?'green':'')).join('')}</div></div></section>
+  ${logs?`<section class="box device-events"><div class="box-head"><h2>本次更换记录</h2></div>${logs}</section>`:''}`;
+}
+function replaceGround(s){
+ if(live(s.id))return;
+ const options=spares.map(d=>`<option value="${d.id}" ${d.online?'':'disabled'}>${d.id} · ${d.online?'在线，未绑定':'离线，不可选'}</option>`).join('');
+ dialog('更换地面站设备',`<div><h3>${titleOf(s)}　/　${stationText(s)}</h3>
+  <small>保留本站 ${s.routes.length} 条航线、${plans.filter(p=>p.station===s.id).length} 个计划和全部历史任务。</small></div>
+  <div class="exchange"><div><small>原设备</small><b>${s.ground}</b>${badge(s.groundOffline?'离线':'待解绑','orange')}</div>${ico('go',24)}
+   <div><small>替换设备</small><b id="new-ground">${spares.find(d=>d.online)?.id??'无'}</b>${badge('未绑定','blue')}</div></div>
+  <label>选择已注册的备用设备<select id="replacement">${options}</select></label>
+  <div class="notice">确认后撤销旧设备的站点绑定，暂停本站派单。现场人员需从原硬盘人工读取配置，重新核对飞机授权。平台不复制文件。</div>
+  <label class="manual"><input type="checkbox" id="isolated">已确认旧设备停用，现场无在途任务和有效控制租约。</label>`,
+  button('close','','取消','btn')+button('commit-ground',s.id,'确认更换','btn primary','disabled'));
+}
+function commitGround(s){
+ const index=spares.findIndex(d=>d.online&&d.id===$('replacement').value);
+ if(index<0||live(s.id)||!$('isolated').checked)return;
+ const old=s.ground;
+ (s.retired??=[]).push(old);
+ s.ground=spares.splice(index,1)[0].id;
+ s.groundOffline=false;
+ s.review='ground';
+ changes.unshift({type:'地面站',station:s.id,from:old,to:s.ground,note:'旧设备已解绑，重新上线不会接管'});
+ render();
+ dialog('已更换 · 派单暂停',`<div class="notice"><b>${s.id}　${old} → ${s.ground}</b><br>业务站点保持不变，原设备已解绑。</div>
+   <div><h3>1　人工读取配置</h3><p class="sub">现场人员从原硬盘读取所需的站点配置和航线，保留新设备编号 ${s.ground}。</p></div>
+   <div><h3>2　重新配对与核验</h3><p class="sub">在地面站核对原飞机或选择替换机，确认授权、通信域、地图与标定后恢复派单。</p></div>`,
+   button('close','','稍后处理','btn')+button('aircraft',s.id,'进入现场核验','btn primary'));
+}
+
+// 与系统对接演示复用同一套飞机配对和切换流程。
+function aircraftDialog(s,open=true){
+ if(live(s.id)||s.groundOffline)return;
+ if(open)pairing.select(s.target);
+ const p=pairing.plane(s.target);
+ dialog('地面站工作台 · 飞机配对',`<div class="route-meta">
+  <div><h3>${titleOf(s)}　/　${stationText(s)}</h3>
+  <p class="sub">实体站 ${s.ground}　·　当前目标 ${p.id}　·　Domain ${p.domain}</p></div>${stationStatus(s)}</div>
+  ${pairing.panel(s)}
+  <div class="notice">${s.review==='ground'?'本站已更换硬件。请人工读取旧盘中的配置，核对新站编号并重新取得机端授权。':
+  '原机损坏时点击故障模拟按钮，选择已授权的备用机或未绑定的新机。原机离线时须在现场隔离，无法远程清除其授权。'}</div>`,
+  button('close','','关闭','btn'));
+ modal.dataset.station=s.id;
+}
+function handleAircraft(act,value){
+ const s=byId(modal.dataset.station);
+ if(!s||live(s.id)||s.groundOffline)return;
+ const old=s.target,wasPaused=pairing.hold(s);
+ pairing.perform(s,act,value);
+ if(old!==s.target)changes.unshift({type:'飞机',station:s.id,from:old,to:s.target,note:'本站目标已切换，逻辑站号不变'});
+ render();
+ if(wasPaused&&!pairing.hold(s)){
+  modal.close();
+  notify(s.id+(s.maintenance?' 设备核验完成，仍处于维护状态':' 已核验，恢复派单'));
+ }else{
+  aircraftDialog(s,false);
+  if(matchMedia('(max-width:960px)').matches&&['plane','maintain'].includes(act))
+   modal.querySelector('.decision').scrollIntoView({block:'nearest'});
+ }
+}
+
 // 上位机只提交站点、场地版本和米制需求点。地面站另存执行副本。
 function requestFor(id,name,minutes,points){
  return {id:id||'R'+String(nextRoute++).padStart(3,'0'),name,minutes,points,
   scene:current.scene,station:current.id,frameId:site().id,frameRevision:site().revision};
 }
 function groundInbox(){
+ if(pairing.hold(current)){
+  const offline=current.groundOffline;
+  dialog('地面站工作台 · '+current.id,`<div class="notice">${pairing.hold(current)}，本站已暂停派单。${offline?'请在设备管理中更换实体地面站。':'请核对配置与飞机绑定。'}</div>`,
+   button('close','','关闭','btn')+(offline?button('devices','','设备管理','btn primary'):button('aircraft',current.id,'飞机配对与核验','btn primary')));
+  return;
+ }
  const pending=[...pendingRoutes.values()].filter(r=>r.station===current.id);
  const published=current.routes.filter(r=>r[4]?.flight);
  const entry=(id,name,act,info)=>`<div class="ground-row"><div><b>${escapeText(name)}</b><small>${id} · ${info}</small></div>${button(act,id,act==='snapshot'?'查看快照':'配置航点','link')}</div>`;
  dialog('地面站工作台 · '+current.id,`<div><h3>${titleOf(current)} · ${current.name}</h3><p class="sub">${frameName(site())}　/　${site().map}</p></div>
+  <div class="ground-row"><div><b>${current.ground} → ${current.target}</b><small>${live(current.id)?'任务执行中，暂不可换机':'ROS Domain '+pairing.plane(current.target).domain}</small></div>${button('aircraft',current.id,'飞机配对与换机','link',live(current.id)?'disabled':'')}</div>
   <div class="between"><h3>待处理需求 · ${pending.length}</h3>${button('sample-route','','模拟收到新需求','link')}</div>
   ${pending.map(r=>entry(r.id,r.name,'review-route',r.draft?'已存草稿':'待配置')).join('')||'<p class="sub">暂无需求。可从调度页新增航线，或模拟接收一条示例需求。</p>'}
   <h3>本次演示已发布 · ${published.length}</h3>
@@ -859,7 +1016,7 @@ function updateDrawing(){
 }
 function bindingOK(){
  const {item}=editor;
- return item.scene===current.scene&&item.station===current.id&&item.frameId===site().id&&
+ return !pairing.hold(current)&&item.scene===current.scene&&item.station===current.id&&item.frameId===site().id&&
   item.frameRevision===site().revision&&sameBinding(editor.frame,site())&&$('binding').value==='map';
 }
 function validPoint(p){
@@ -879,7 +1036,8 @@ function resetCheck(){
   message('该版本保留原始需求、执行航点和地图对齐快照。仅供演示，不能直接用于飞行。');
  }else{
   modal.querySelector('[data-act="publish-route"]').disabled=true;
-  message(bindingOK()?'选中点的三角标记指示机头朝向。可在选中点后插入过渡点。预检后修改任一参数均须重新检查。':'场地版本不符，或当前地图缺少有效对齐。请先核对场地与定位配置。',!bindingOK());
+  if(pairing.hold(current))message('设备更换期间暂停发布，请先完成现场核验。',true);
+  else message(bindingOK()?'选中点的三角标记指示机头朝向。可在选中点后插入过渡点。预检后修改任一参数均须重新检查。':'场地版本不符，或当前地图缺少有效对齐。请先核对场地与定位配置。',!bindingOK());
  }
 }
 
@@ -896,7 +1054,7 @@ function validatePoints(requireBinding=true){
   return false;
  }
  if(ground&&requireBinding&&!bindingOK()){
-  message('当前场地或地图对齐与需求不符，无法预检和发布。',true);
+  message(pairing.hold(current)?'设备更换期间暂停发布，请先完成现场核验。':'当前场地或地图对齐与需求不符，无法预检和发布。',true);
   return false;
  }
  return true;
@@ -1036,8 +1194,8 @@ function editDraft(){
  const field=(key,label,value,choices)=>`<label>${label}${select(key,label,value,choices)}</label>`;
  const modes=[['now','立即模拟'],['once','指定日期'],['daily','每天重复']].filter(([id])=>!d.id||id!=='now');
  const stale=staleRoute(s,r);
- const blocked=stale||s.maintenance||nowMode&&live(s.id);
- const hint=stale?'坐标或对齐版本已变更，请重新核验该航线。':blocked?(s.maintenance?'该地面站维护中，请选择其他地面站。':'该地面站已有巡检任务，请等待巡检完成。'):
+ const blocked=stale||paused(s)||nowMode&&live(s.id);
+ const hint=pairing.hold(s)?'派单暂停，请先在设备管理中完成现场核验。':stale?'坐标或对齐版本已变更，请重新核验该航线。':blocked?(s.maintenance?'该地面站维护中，请选择其他地面站。':'该地面站已有巡检任务，请等待巡检完成。'):
   nowMode?'仅在浏览器中模拟受理。创建后可查看 V3 报文并演示进度回传。':'计划由平台保存，执行时生成独立任务号。本演示不会自动创建任务，刷新后清空改动。';
  dialog(d.id?'编辑巡检计划':nowMode?'创建巡检任务':'新建巡检计划',`
   <div class="pair">
@@ -1055,7 +1213,7 @@ function editDraft(){
 // 立即模式只生成模拟记录，计划模式仅保存设置。
 function saveDraft(){
  const d=draft,s=byId(d.station);
- if(s.maintenance||!routeOf(s,d.route)||staleRoute(s,routeOf(s,d.route)))return;
+ if(paused(s)||!routeOf(s,d.route)||staleRoute(s,routeOf(s,d.route)))return;
  if(d.cycle==='now'){
   if(live(s.id))return;
   const tm=new Date();
@@ -1081,7 +1239,7 @@ function saveDraft(){
 function render(){
  treeMenu();
  $('tabs').innerHTML=labels.map(([icon,name],i)=>button('tab',i,ico(icon)+name,'',i===view?'aria-current="page"':'')).join('');
- $('content').innerHTML=view===0?dispatch():view===3?overview():records();
+ $('content').innerHTML=view===0?dispatch():view===3?overview():view===4?equipment():records();
  if(view===0){
   const list=document.querySelector('.route-list'),active=list.querySelector('[aria-pressed=true]');
   list.scrollTop=Math.max(0,active.getBoundingClientRect().bottom-list.getBoundingClientRect().bottom);
@@ -1108,6 +1266,8 @@ function zoomMap(){
  document.body.style.overflow=wide?'hidden':'';
 }
 document.addEventListener('change',e=>{
+ if(e.target.id==='replacement')$('new-ground').textContent=e.target.value;
+ if(e.target.id==='isolated')modal.querySelector('[data-act="commit-ground"]').disabled=!e.target.checked;
  const key=e.target.dataset.field,value=e.target.value;
  if(!key)return;
  if(key==='scope'||key==='filter'){
@@ -1152,6 +1312,7 @@ document.addEventListener('click',async e=>{
  const el=e.target.closest('[data-act]');
  if(!el)return;
  const {act,id}=el.dataset;
+ if(el.closest('.pairing'))return handleAircraft(act,el.dataset.value);
  const task=()=>tasks.find(t=>t.id===id),plan=()=>plans.find(p=>p.id===Number(id));
  const wide=!!document.querySelector('.wide');
  if(wide&&!el.closest('.wide'))zoomMap();
@@ -1167,6 +1328,11 @@ document.addEventListener('click',async e=>{
   case 'station':goStation(id);if(wide&&el.closest('.wide'))zoomMap();break;
   case 'route':routeId=id;render();break;
   case 'tab':navigate(Number(id));break;
+  case 'devices':modal.close();navigate(4);break;
+  case 'offline':if(!live(id)){byId(id).groundOffline=true;render();}break;
+  case 'replace-ground':replaceGround(byId(id));break;
+  case 'commit-ground':commitGround(byId(id));break;
+  case 'aircraft':aircraftDialog(byId(id));break;
   case 'recent':navigate(2,id);break;
   case 'map':flat=!!Number(id);render();if(wide)zoomMap();break;
   case 'zoom':zoomMap();break;
@@ -1196,7 +1362,7 @@ document.addEventListener('click',async e=>{
    if(next){t.state=next;render();detail(t);}
    break;
   }
-  case 'reset':dialog('重置演示','<p>本页新增的航线、模拟任务和计划将清空，恢复初始示例。</p>',
+  case 'reset':dialog('重置演示','<p>本页设备绑定、航线、模拟任务与计划将恢复为初始示例。</p>',
    button('close','','取消','btn')+button('confirm-reset','','确认重置','btn primary'));break;
   case 'confirm-reset':location.reload();break;
   case 'full':
