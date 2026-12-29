@@ -439,7 +439,7 @@ void OnboardControlNode::on_fcu_state(const mavros_msgs::msg::State::SharedPtr m
     navigation_.on_arm();
   }
   if (!state.connected) {
-    if (edge.disconnected) {invalidate_fcu_session();}
+    if (edge.disconnected) {invalidate_fcu_session(edge.disarmed);}
     fcu_.forget_landing_on_disconnect();
     thrust_parameters_.reset();
     // Message intervals are runtime FCU state and must be re-applied after reconnection.
@@ -1177,9 +1177,27 @@ void OnboardControlNode::initialize_waypoint_segment()
   }
 }
 
+/** Release the local callback even if MAVROS will never answer. No request is resent. */
+void OnboardControlNode::discard_start_requests()
+{
+  if (guided_request_) {
+    set_mode_client_->remove_pending_request(*guided_request_);
+    guided_request_.reset();
+  }
+  if (arm_request_) {
+    arming_client_->remove_pending_request(*arm_request_);
+    arm_request_.reset();
+  }
+  if (climb_request_) {
+    takeoff_client_->remove_pending_request(*climb_request_);
+    climb_request_.reset();
+  }
+}
+
 /** Release references once at this exit. Each caller owns its result and the next control action. */
 void OnboardControlNode::release_task_state(const TaskExit exit)
 {
+  discard_start_requests();
   flight_.retire();
   waypoint_task_.interrupt(exit);
   if (exit == TaskExit::kDisarmed) {
@@ -1276,12 +1294,13 @@ void OnboardControlNode::ensure_guided_and_armed(
 
   auto request = std::make_shared<mavros_msgs::srv::SetMode::Request>();
   request->custom_mode = "GUIDED";
-  set_mode_client_->async_send_request(
+  guided_request_ = set_mode_client_->async_send_request(
     request,
     [this, command, on_ready](rclcpp::Client<mavros_msgs::srv::SetMode>::SharedFuture future) {
       std::lock_guard<std::recursive_mutex> execution_lock(execution_mutex_);
       std::lock_guard<std::recursive_mutex> lock(mutex_);
       if (!can_continue_start(command)) {return;}
+      guided_request_.reset();
       try {
         const auto response = future.get();
         if (!response || !response->mode_sent) {
@@ -1293,7 +1312,7 @@ void OnboardControlNode::ensure_guided_and_armed(
         return;
       }
       ensure_armed(command, on_ready);
-    });
+    }).request_id;
 }
 
 /** 在武装前复核当前持权期、飞控状态和原点。 */
@@ -1318,12 +1337,13 @@ void OnboardControlNode::ensure_armed(
 
   auto request = std::make_shared<mavros_msgs::srv::CommandBool::Request>();
   request->value = true;
-  arming_client_->async_send_request(
+  arm_request_ = arming_client_->async_send_request(
     request,
     [this, command, on_ready](rclcpp::Client<mavros_msgs::srv::CommandBool>::SharedFuture future) {
       std::lock_guard<std::recursive_mutex> execution_lock(execution_mutex_);
       std::lock_guard<std::recursive_mutex> lock(mutex_);
       if (!can_continue_start(command)) {return;}
+      arm_request_.reset();
       try {
         const auto response = future.get();
         if (!response || !response->success) {
@@ -1335,7 +1355,7 @@ void OnboardControlNode::ensure_armed(
         return;
       }
       on_ready();
-    });
+    }).request_id;
 }
 
 /** Translate the resolved local climb into ArduPilot's altitude-above-Home command. */
@@ -1359,7 +1379,7 @@ void OnboardControlNode::send_takeoff_request(const CommandIdentity & command)
   request->yaw = 0.0F;
   request->latitude = 0.0F;
   request->longitude = 0.0F;
-  takeoff_client_->async_send_request(
+  climb_request_ = takeoff_client_->async_send_request(
     request,
     [this, command](rclcpp::Client<mavros_msgs::srv::CommandTOL>::SharedFuture future) {
       std::lock_guard<std::recursive_mutex> execution_lock(execution_mutex_);
@@ -1367,6 +1387,7 @@ void OnboardControlNode::send_takeoff_request(const CommandIdentity & command)
       if (!flight_.matches(command)) {
         return;
       }
+      climb_request_.reset();
       try {
         const auto response = future.get();
         if (!response || !response->success) {
@@ -1379,7 +1400,7 @@ void OnboardControlNode::send_takeoff_request(const CommandIdentity & command)
       }
       flight_.takeoff_accepted();
       set_status_message("起飞指令已接受，机载端正在确认高度");
-    });
+    }).request_id;
 }
 
 void OnboardControlNode::send_land_mode_request(

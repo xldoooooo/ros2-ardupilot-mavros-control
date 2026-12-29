@@ -82,6 +82,12 @@ public:
     waiting_for_height_ = true;
   }
 
+  /** An armed readback does not mean the FCU has received the climb request. */
+  bool awaiting_post_arm_height() const
+  {
+    return task_ == ActiveTask::kTakeoff && waiting_for_height_;
+  }
+
   bool consume_post_arm_height(bool armed, Time pose, Time relative_altitude)
   {
     if (!waiting_for_height_ || !armed || pose <= height_wait_started_ ||

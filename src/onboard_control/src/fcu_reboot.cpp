@@ -10,12 +10,13 @@ namespace
 constexpr std::uint16_t kRebootCommand = 246;  // MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN
 }
 
-/** End a pending ground start before new telemetry can validate an old service callback. */
-void OnboardControlNode::invalidate_fcu_session()
+/** End a pending start before new telemetry can validate an old service callback. */
+void OnboardControlNode::invalidate_fcu_session(bool disarming)
 {
   fcu_session_.invalidate_session();
-  // In-flight handover and LAND have their own evidence and protection paths.
-  if (!fcu_.state().armed && flight_.reports_cancellation()) {
+  // State may already say armed before the arm ACK. Do not interrupt an actual climb here.
+  const bool preparing = guided_request_ || arm_request_ || flight_.awaiting_post_arm_height();
+  if (!disarming && flight_.reports_cancellation() && (!fcu_.state().armed || preparing)) {
     cancel_active_task("启动期间飞控会话中断，请确认状态后重新提交任务");
     flight_.idle();
   }
