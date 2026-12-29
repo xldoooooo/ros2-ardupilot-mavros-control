@@ -11,6 +11,7 @@ from PySide6.QtCore import QEvent, QPoint, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLineEdit
 
+from ground_station_core.config import MAX_WAYPOINT_COUNT
 from ground_station_core.models import FlightMode, VehicleSnapshot
 from ground_station_core.qt_ui.state import derive_availability
 from ground_station_core.qt_ui.theme import apply_theme
@@ -38,6 +39,84 @@ def simulation_window(tmp_path: Path):
         yield window, ros
     finally:
         _close_window(window)
+
+
+def test_waypoint_limit_protects_both_inputs_and_recovers(simulation_window) -> None:
+    """手动和当前位置共用上限，刷新不解锁，删除后按当前姿态有效性恢复。"""
+    window, ros = simulation_window
+    panel = window.waypoints
+    initial = tuple(
+        Waypoint(i + .123456, 0., 1., .345678, True, True, i, True)
+        for i in range(MAX_WAYPOINT_COUNT - 1)
+    )
+    pose = Waypoint(1.234567, -2.345678, 3.456789, -.456789)
+    ros.current_snapshot = replace(ros.current_snapshot, x=pose.x, y=pose.y, z=pose.z, yaw=pose.yaw)
+    panel.replace_waypoints(initial, "CSV")
+    window._refresh()
+    panel.add_button.click()
+    expected = initial + (Waypoint(0., 0., 1., 0.),)
+    assert panel.waypoints == expected
+    assert window.preview.canvas.points == expected and not ros.calls
+    changes = []
+    panel.waypoints_changed.connect(changes.append)
+    for _ in range(3):
+        window._refresh()
+    for button in (panel.add_button, panel.add_current_button):
+        button.click()
+    assert panel.waypoints == expected
+    assert not changes and not ros.calls
+    for button in (panel.add_button, panel.add_current_button):
+        assert not button.isEnabled() and "上限" in button.toolTip()
+        assert str(MAX_WAYPOINT_COUNT) in button.toolTip()
+    panel._add_waypoint()
+    panel._add_current_waypoint()
+    assert not changes and panel.waypoints == expected and not ros.calls
+
+    ros.current_snapshot = replace(ros.current_snapshot, local_position_valid=False)
+    window._refresh()
+    panel.remove_button.click()
+    assert window.preview.canvas.points == panel.waypoints == initial
+    assert panel.add_button.isEnabled() and not panel.add_current_button.isEnabled()
+    assert "上限" not in panel.add_button.toolTip()
+    ros.current_snapshot = replace(ros.current_snapshot, local_position_valid=True)
+    window._refresh()
+    assert panel.add_current_button.isEnabled() and "上限" not in panel.add_current_button.toolTip()
+    panel.add_current_button.click()
+    assert panel.waypoints == initial + (pose,)
+    assert panel.table.currentRow() == MAX_WAYPOINT_COUNT - 1
+    assert panel.table.item(0, 8).checkState() == Qt.CheckState.Checked
+    assert len(changes) == 2
+    assert window.preview.canvas.points == panel.waypoints and not ros.calls
+
+
+def test_waypoint_limit_follows_csv_replacement_and_clear(simulation_window, tmp_path) -> None:
+    """从文件导入满额列表，拒绝超长替换，换为短列表和清空后恢复添加。"""
+    window, ros = simulation_window
+    panel = window.waypoints
+    points = (Waypoint(0., 0., 1., 0.),) * MAX_WAYPOINT_COUNT
+    path = save_waypoint_file(tmp_path / "full.csv", points)
+    notices = []
+    window._show_notice = lambda title, message, icon: notices.append(message)
+    window._confirm_action = lambda *args, **kwargs: True
+    window._import_waypoint_file(path)
+    assert not notices and window.preview.canvas.points == panel.waypoints == points
+    assert not panel.add_button.isEnabled() and not panel.add_current_button.isEnabled()
+
+    with path.open("a", encoding="utf-8") as csv:
+        csv.write(f"{MAX_WAYPOINT_COUNT + 1},1,0,1,0,false,false,0,false\n")
+    window._import_waypoint_file(path)
+    assert len(notices) == 1 and str(MAX_WAYPOINT_COUNT) in notices[0]
+    assert panel.waypoints == points
+
+    panel.replace_waypoints(points[:-1], "CSV")
+    assert panel.add_button.isEnabled() and panel.add_current_button.isEnabled()
+    panel.add_current_button.click()
+    assert len(panel.waypoints) == MAX_WAYPOINT_COUNT
+    assert not panel.add_button.isEnabled() and not panel.add_current_button.isEnabled()
+    panel.clear_waypoints()
+    assert not panel.waypoints and not window.preview.canvas.points
+    assert panel.add_button.isEnabled() and panel.add_current_button.isEnabled()
+    assert not ros.calls
 
 
 @pytest.mark.parametrize("column, text", [(1, ""), (1, "12.45"), (7, ""), (7, "27")])

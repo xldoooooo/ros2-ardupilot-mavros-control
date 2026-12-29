@@ -31,6 +31,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..config import (
+    MAX_WAYPOINT_COUNT,
     WAYPOINT_HORIZONTAL_LIMIT_METERS,
     WAYPOINT_YAW_LIMIT_DEGREES,
     WAYPOINT_Z_MAX_METERS,
@@ -440,6 +441,7 @@ class WaypointPanel(QWidget):
             "添加飞机当前实际位姿到航点列表末尾",
             "addCurrentWaypointButton",
         )
+        self._current_pose_tip = self.add_current_button.toolTip()
         self.add_current_button.setProperty("compact", True)
         self.add_current_button.setFixedSize(self._ROW_HEIGHT, self._ROW_HEIGHT)
         self.add_current_button.clicked.connect(self._add_current_waypoint)
@@ -885,15 +887,23 @@ class WaypointPanel(QWidget):
             and all(math.isfinite(v) for v in pose)
             else None
         )
-        set_tooltip_if_changed(
-            self.add_current_button,
+        self._current_pose_tip = (
             f"采集 {snapshot.navigation_frame} 坐标系当前位置" if self._current_pose
             else "机载发布者冲突，位姿来源不唯一，已停用采点" if snapshot.endpoint_conflict
-            else "当前任务系位姿无效，请检查机载链路和定位",
+            else "当前任务系位姿无效，请检查机载链路和定位"
         )
-        self.add_current_button.setEnabled(
-            self._editing_enabled and self._current_pose is not None
-        )
+        self._update_add_controls()
+
+    def _update_add_controls(self) -> None:
+        """位姿刷新和列表增删都会改变添加许可，两个入口共用单次任务上限。"""
+        full = len(self._waypoints) >= MAX_WAYPOINT_COUNT
+        enabled = self._editing_enabled and not full
+        self.add_button.setEnabled(enabled)
+        self.add_current_button.setEnabled(enabled and self._current_pose is not None)
+        limit = f"已达 {MAX_WAYPOINT_COUNT} 个航点上限，请先删除航点" if full else ""
+        if self._editing_enabled:
+            set_tooltip_if_changed(self.add_button, limit or self.add_button.property("baseToolTip"))
+        set_tooltip_if_changed(self.add_current_button, limit or self._current_pose_tip)
 
     def _add_current_waypoint(self) -> None:
         """只追加已显示的实际位姿，不经过输入框取整或限幅。"""
@@ -902,7 +912,7 @@ class WaypointPanel(QWidget):
 
     def _append_waypoint(self, waypoint: Waypoint | tuple[float, float, float, float]) -> None:
         """统一追加、选中末行并通知日志与预览刷新。"""
-        if not self._editing_enabled:
+        if not self._editing_enabled or len(self._waypoints) >= MAX_WAYPOINT_COUNT:
             return
         self._waypoints.append(Waypoint(*waypoint))
         self._refresh_table(len(self._waypoints) - 1)
@@ -1083,9 +1093,7 @@ class WaypointPanel(QWidget):
         valid = 0 <= row < len(self._waypoints)
         self._sync_properties()
         self.set_source(self._source)
-        self.add_current_button.setEnabled(
-            self._editing_enabled and self._current_pose is not None
-        )
+        self._update_add_controls()
         self.remove_button.setEnabled(self._editing_enabled and valid)
         self.up_button.setEnabled(self._editing_enabled and valid and row > 0)
         self.down_button.setEnabled(
@@ -1115,7 +1123,6 @@ class WaypointPanel(QWidget):
             self.y_input,
             self.z_input,
             self.yaw_input,
-            self.add_button,
             self.import_button,
         ):
             control.setEnabled(state.waypoint_edit)
@@ -1156,7 +1163,6 @@ class WaypointPanel(QWidget):
                 self.y_input,
                 self.z_input,
                 self.yaw_input,
-                self.add_button,
                 self.remove_button,
                 self.up_button,
                 self.down_button,

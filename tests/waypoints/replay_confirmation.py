@@ -6,7 +6,6 @@ from unittest.mock import patch
 import pytest
 from PySide6.QtCore import Qt
 
-from ground_station_core.config import MAX_WAYPOINT_COUNT
 from ground_station_core.models import CommandResult, FlightMode
 from ground_station_core.qt_ui import main_window
 from ground_station_core.ros_controller import GroundStationRosController
@@ -130,54 +129,6 @@ def draft(tmp_path):
         yield window, ros
     finally:
         _close_window(window)
-
-
-def test_waypoint_limit_protects_both_inputs_and_recovers(draft) -> None:
-    """手动和当前位置共用上限，刷新不解锁，删除后按当前姿态有效性恢复。"""
-    window, ros = draft
-    panel = window.waypoints
-    initial = tuple(
-        Waypoint(i + .123456, 0., 1., .345678, True, True, i, True)
-        for i in range(MAX_WAYPOINT_COUNT - 1)
-    )
-    pose = Waypoint(1.234567, -2.345678, 3.456789, -.456789)
-    ros.current_snapshot = replace(ros.current_snapshot, x=pose.x, y=pose.y, z=pose.z, yaw=pose.yaw)
-    panel.replace_waypoints(initial, "CSV")
-    window._refresh()
-    panel.add_button.click()
-    expected = initial + (Waypoint(0., 0., 1., 0.),)
-    assert panel.waypoints == expected
-    assert window.preview.canvas.points == expected and not ros.calls
-    changes = []
-    panel.waypoints_changed.connect(changes.append)
-    for _ in range(3):
-        window._refresh()
-    for button in (panel.add_button, panel.add_current_button):
-        button.click()
-    assert panel.waypoints == expected
-    assert not changes and not ros.calls
-    for button in (panel.add_button, panel.add_current_button):
-        assert not button.isEnabled() and "上限" in button.toolTip()
-        assert str(MAX_WAYPOINT_COUNT) in button.toolTip()
-    panel._add_waypoint()
-    panel._add_current_waypoint()
-    assert not changes and panel.waypoints == expected and not ros.calls
-
-    ros.current_snapshot = replace(ros.current_snapshot, local_position_valid=False)
-    window._refresh()
-    panel.remove_button.click()
-    assert window.preview.canvas.points == panel.waypoints == initial
-    assert panel.add_button.isEnabled() and not panel.add_current_button.isEnabled()
-    assert "上限" not in panel.add_button.toolTip()
-    ros.current_snapshot = replace(ros.current_snapshot, local_position_valid=True)
-    window._refresh()
-    assert panel.add_current_button.isEnabled() and "上限" not in panel.add_current_button.toolTip()
-    panel.add_current_button.click()
-    assert panel.waypoints == initial + (pose,)
-    assert panel.table.currentRow() == MAX_WAYPOINT_COUNT - 1
-    assert panel.table.item(0, 8).checkState() == Qt.CheckState.Checked
-    assert len(changes) == 2
-    assert window.preview.canvas.points == panel.waypoints and not ros.calls
 
 
 @pytest.mark.parametrize("action", ["edit", "flags", "replace", "clear"])
