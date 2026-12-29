@@ -122,6 +122,57 @@ def test_delayed_fcu_requires_full_dwell_after_first_new_sample(calibration_node
 
 
 @pytest.mark.parametrize("avoidance_node", [{
+    "waypoint_hold_seconds": _HOLD, "pose_timeout_seconds": .50, "status_frequency": 50.,
+}], indirect=True)
+@pytest.mark.parametrize("stream,early", [
+    ("pose_fcu", True), ("velocity_fcu", True),
+    ("pose", False), ("velocity_local", False), ("pose_fcu", False), ("velocity_fcu", False),
+])
+def test_fusion_requires_observations_through_the_dwell(calibration_node, monkeypatch, stream, early):
+    """Neither one post-ACK callback nor an early packet with a leading stamp covers the dwell."""
+    h = calibration_node
+    _start_calibration(h)
+    publisher, = [p for p in h.node.publishers if p.topic_name.endswith("/" + stream)]
+    send = publisher.publish
+    sent = []
+    allow_one = early
+
+    def once(message):
+        """Keep the other three clocks running even when the publishers share a header."""
+        if not allow_one or sent:
+            return
+        packet = deepcopy(message)
+        sent.append(h.node.get_clock().now())
+        if early:
+            # Within the existing 500 ms timeout but on the wrong side of application.
+            packet.header.stamp = Time(nanoseconds=sent[0].nanoseconds + 200_000_000).to_msg()
+        send(packet)
+
+    monkeypatch.setattr(publisher, "publish", once)
+    if early:
+        h.until(lambda: bool(sent))
+        h.spin(.04)
+    h.external_x = .05
+    ack = h.node.get_clock().now()
+    h.finish_calibration()
+    h.until(lambda: "自动校准已应用" in h.status[-1].calibration_detail)
+    allow_one = True
+    h.spin(.62)
+    assert len(sent) == 1 and (sent[0] < ack) == early
+    events = [(r.waypoint_index, r.final, (Time.from_msg(r.header.stamp) - ack).nanoseconds / 1e6)
+              for r in h.results if r.command == "waypoints" and (r.waypoint_index == 2 or r.final)]
+    print(stream, "early" if early else "once", "events", events, "LAND", h.land_calls)
+    assert not any(index == 2 for index, _, _ in events)
+    assert not any(s.waypoint_index == 2 for s in h.status)
+    if stream == "pose_fcu":
+        # A pose-only interruption blocks fusion. Existing velocity and FCU timeouts still protect.
+        monkeypatch.setattr(publisher, "publish", send)
+        _advance_after(h, h.node.get_clock().now())
+    else:
+        assert h.land_calls == ["LAND"]
+
+
+@pytest.mark.parametrize("avoidance_node", [{
     "waypoint_hold_seconds": _HOLD, "status_frequency": 50.,
 }], indirect=True)
 @pytest.mark.parametrize("loss", ["sample", "job", "revision", "session"])
@@ -189,7 +240,7 @@ def test_unrelated_job_while_applying(calibration_node, stream, bridge_first):
 @pytest.mark.parametrize("avoidance_node,delivery,hold", [
     ({"waypoint_hold_seconds": hold, "pose_timeout_seconds": .5, "status_frequency": 50.}, case, hold)
     # The short paired replay exposes a rollback hidden between consecutive control ticks.
-    for case, hold in (("repeat", .6), ("pair", .3), ("future", .3), ("backlog", .6))
+    for case, hold in (("repeat", .6), ("pair", .3), ("future", .3), ("backlog", .6), ("backlog", .3))
 ], indirect=["avoidance_node"])
 @pytest.mark.parametrize("stream", ["pose", "velocity_local", "pose_fcu", "velocity_fcu"])
 def test_one_repeated_post_ack_sample(calibration_node, monkeypatch, stream, delivery, hold):
