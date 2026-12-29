@@ -6,6 +6,8 @@
 
 #include <chrono>
 #include <cmath>
+#include <cstdint>
+#include <optional>
 
 #include "onboard_control/dob_controller.hpp"
 
@@ -24,6 +26,17 @@ public:
   {
     bool valid{};
     Time received{};
+    Time entered{};
+    // A stream without source stamps can only prove callback order. Do not drop a known clock.
+    std::optional<std::int64_t> source_ns;
+
+    /** Preserve the existing timeout clock after decoding, separately from callback entry. */
+    void record(Time entry, std::int64_t stamp)
+    {
+      received = Clock::now();
+      entered = entry;
+      if (stamp != 0 || source_ns) {source_ns = stamp;}
+    }
   };
   struct HomeAltitude
   {
@@ -39,20 +52,23 @@ public:
 
   /** Decode on the caller's thread after committing position, before validity and receipt time. */
   template<typename Decode>
-  void observe_pose(const Eigen::Vector3d & position, Decode decode)
+  void observe_pose(const Eigen::Vector3d & position, Decode decode,
+    Time entered = Clock::now(), std::int64_t stamp = 0)
   {
     motion_.position = position;
     attitude_ = decode();
     pose_.valid = motion_.position.allFinite() && std::isfinite(attitude_.roll) &&
       std::isfinite(attitude_.pitch) && std::isfinite(attitude_.yaw);
-    pose_.received = Clock::now();
+    pose_.record(entered, stamp);
   }
 
-  void observe_velocity(const Eigen::Vector3d & velocity)
+  /** Store the velocity observation with its own callback and source times. */
+  void observe_velocity(const Eigen::Vector3d & velocity,
+    Time entered = Clock::now(), std::int64_t stamp = 0)
   {
     motion_.velocity = velocity;
     velocity_.valid = motion_.velocity.allFinite();
-    velocity_.received = Clock::now();
+    velocity_.record(entered, stamp);
   }
 
   /** Non-finite Home updates leave the last usable height and its time untouched. */
@@ -69,6 +85,8 @@ public:
   {
     pose_.valid = false;
     velocity_.valid = false;
+    pose_.source_ns.reset();
+    velocity_.source_ns.reset();
   }
 
   /** Keep the original inclusive reporting and strict control timeout comparisons. */

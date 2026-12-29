@@ -66,7 +66,7 @@ TEST(CalibrationRun, FusedWindowIsTaskScopedAndStopRetainsRequestIdentity)
   run.observe_application(false, 9);
   run.observe_application(false, 8);
   EXPECT_TRUE(state.follow_fusion);
-  run.applied(40);
+  run.applied(t0, 40);
   EXPECT_FALSE(run.continues(true));
   EXPECT_EQ(run.settle(t0 + 1s, true, {0., 0.}, 0., false, 0., 6), Settlement::Complete);
   run.stop();
@@ -103,7 +103,7 @@ TEST(CalibrationRun, FusionDwellRestartsOnLossOrExcessReferenceMotion)
   run.started("job");
   run.observe_application(true, 8);
   EXPECT_TRUE(run.state().follow_fusion);
-  run.applied(20);
+  run.applied(t0, 20);
   const auto settle = [&](auto dt, bool fused, double x) {
       return run.settle(t0 + dt, fused, {x, 0.}, 1., true, .125, 6);
     };
@@ -227,11 +227,13 @@ TEST(CalibrationEvidence, FusionKeepsDistinctAcquisitionAndReceiptBoundaries)
   EXPECT_FALSE(evidence.velocity_ready(samples.velocity_time + 1s + 1ns, 1.));
   CalibrationRun run;
   run.begin(t0, {"service", "session", 1}, 4, 15, 1);
-  run.applied(100);
+  const auto application = t0 + 1s;
+  run.applied(application, 100);
   VehicleKinematics vehicle;
   vehicle.position.x() = .25;
   vehicle.velocity.x() = .125;
-  CalibrationEvidence::Fcu fcu{vehicle, 0., t0 + 1ns, t0 + 1ns, true, true};
+  const LocalMeasurements<>::Evidence fresh{true, application + 1ns, application + 1ns, 101};
+  CalibrationEvidence::Fcu fcu{vehicle, 0., fresh, fresh};
   const auto fused = [&](auto age) {
       return evidence.fused(samples.pose_time + age, run.state(), fcu, 1., .25, .125);
     };
@@ -245,12 +247,19 @@ TEST(CalibrationEvidence, FusionKeepsDistinctAcquisitionAndReceiptBoundaries)
   evidence.observe(velocity);
   EXPECT_TRUE(fused(1s - 1ns));
   EXPECT_FALSE(fused(1s));
-  fcu.pose_time = t0;
-  EXPECT_FALSE(fused(1ns));
-  fcu.pose_time = t0 + 1ns;
-  fcu.velocity_time = t0;
-  EXPECT_FALSE(fused(1ns));
-  fcu.velocity_time = t0 + 1ns;
+  for (auto * sample : {&fcu.pose, &fcu.velocity}) {
+    // A callback may wait for the control lock until after application.
+    sample->entered = t0;
+    EXPECT_FALSE(fused(1ns));
+    sample->entered = application;
+    EXPECT_FALSE(fused(1ns));
+    *sample = fresh;
+    sample->source_ns = 100;
+    EXPECT_FALSE(fused(1ns));
+    sample->source_ns.reset();
+    EXPECT_TRUE(fused(1ns));
+    *sample = fresh;
+  }
   velocity.twist.linear.x = -.125;
   evidence.observe(velocity);
   EXPECT_FALSE(fused(1ns));

@@ -31,7 +31,8 @@ public:
     std::string source, instance, session, job, detail;
     std::uint64_t window_revision{}, base_revision{};
     bool follow_fusion{};
-    Time started{}, stable_since{};
+    // Callback entry uses steady time. Source stamps stay in the ROS clock domain.
+    Time started{}, application_time{}, stable_since{};
     std::int64_t application_stamp{};
   };
 
@@ -64,7 +65,7 @@ public:
   void started(const std::string & job);
   bool tracks(const std::string & job) const;
   void observe_application(bool applying, std::uint64_t revision);
-  void applied(std::int64_t stamp);
+  void applied(Time observed, std::int64_t stamp);
   Settlement settle(Time now, bool fused, const Eigen::Vector2d & reference, double hold_seconds,
     bool check_motion, double join_speed, std::uint64_t window_revision);
   void failed(const std::string & reason);

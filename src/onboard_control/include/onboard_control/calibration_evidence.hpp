@@ -13,6 +13,7 @@
 
 #include "onboard_control/calibration_run.hpp"
 #include "onboard_control/dob_controller.hpp"
+#include "onboard_control/local_measurements.hpp"
 #include "onboard_control/raw_observation.hpp"
 
 namespace onboard_control
@@ -40,8 +41,7 @@ public:
   {
     const VehicleKinematics & vehicle;
     double yaw;
-    Time pose_time, velocity_time;
-    bool pose_valid, velocity_valid;
+    LocalMeasurements<>::Evidence pose, velocity;
   };
 
   const Samples & samples() const {return samples_;}

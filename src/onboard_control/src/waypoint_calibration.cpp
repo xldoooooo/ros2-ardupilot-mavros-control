@@ -358,7 +358,7 @@ void OnboardControlNode::update_waypoint_calibration(const SteadyTime & now, dou
   }
   if (!calibration_evidence_.applied(run)) {return;}
   if (run.stage != CalibrationStage::kFusion) {
-    calibration_.applied(get_clock()->now().nanoseconds());
+    calibration_.applied(SteadyClock::now(), get_clock()->now().nanoseconds());
     record_line_event("applied");
     // A first-point calibration may precede any need for a line reader.
     if (line_run_.active() && waypoint_task_.next() != nullptr) {line_worker_.prime();}
@@ -372,8 +372,7 @@ void OnboardControlNode::update_waypoint_calibration(const SteadyTime & now, dou
   const auto & pose = measurements_.pose();
   const auto & velocity = measurements_.velocity();
   const bool fused = calibration_evidence_.fused(now, run,
-    {measurements_.motion(), measurements_.attitude().yaw, pose.received, velocity.received,
-      pose.valid, velocity.valid},
+    {measurements_.motion(), measurements_.attitude().yaw, pose, velocity},
     pose_timeout_seconds_, fusion_tolerance, waypoint_arrival_speed_tolerance_);
   const bool check_join = line_run_.active() && line_reference_.history() && waypoint_task_.next() != nullptr;
   const double join_speed = searched ?

@@ -121,10 +121,19 @@ bool CalibrationEvidence::applied(const Run & run) const
     extnav.final_sample_odin_session_id == run.session;
 }
 
-/** Retain the existing two clocks: extnav after application, FCU receipts after arrival. */
+/** A delayed pre-application packet cannot establish post-application fusion. */
 bool CalibrationEvidence::fused(Time now, const Run & run, const Fcu & fcu, double pose_timeout,
   double distance_tolerance, double speed_tolerance) const
 {
+  const auto follows = [&run](const LocalMeasurements<>::Evidence & sample) {
+      return sample.valid && sample.entered > run.application_time &&
+        (!sample.source_ns || *sample.source_ns > run.application_stamp);
+    };
+  if (!follows(fcu.pose) || !follows(fcu.velocity) ||
+    samples_.pose_stamp <= run.application_stamp || samples_.velocity_stamp <= run.application_stamp)
+  {
+    return false;
+  }
   const auto & pose = samples_.pose.pose;
   tf2::Quaternion attitude;
   tf2::fromMsg(pose.orientation, attitude);
@@ -132,10 +141,8 @@ bool CalibrationEvidence::fused(Time now, const Run & run, const Fcu & fcu, doub
   tf2::Matrix3x3(attitude).getRPY(roll, pitch, yaw);
   const double distance = std::hypot(fcu.vehicle.position.x() - pose.position.x,
     fcu.vehicle.position.y() - pose.position.y);
-  return samples_.pose_stamp > run.application_stamp && samples_.velocity_stamp > run.application_stamp &&
-    fcu.pose_time > run.started && fcu.velocity_time > run.started &&
-    std::chrono::duration<double>(now - samples_.pose_time).count() < pose_timeout &&
-    fcu.pose_valid && fcu.velocity_valid && std::isfinite(distance) &&
+  return std::chrono::duration<double>(now - samples_.pose_time).count() < pose_timeout &&
+    std::isfinite(distance) &&
     distance <= distance_tolerance && std::abs(normalize_angle(fcu.yaw - yaw)) <= kFusionYawTolerance &&
     fcu.vehicle.velocity.norm() <= speed_tolerance &&
     samples_.velocity.head<2>().norm() <= speed_tolerance &&

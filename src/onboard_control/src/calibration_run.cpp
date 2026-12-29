@@ -51,6 +51,7 @@ void CalibrationRun::begin(Time now, Window window, std::uint64_t base_revision,
   state_.source = "onboard-calibration-" + std::to_string(stamp);
   state_.job.clear();
   state_.follow_fusion = false;
+  state_.application_time = {};
   state_.application_stamp = 0;
   state_.stable_since = {};
   state_.detail = "航点 " + std::to_string(point) + " 自动校准：申请独占";
@@ -116,9 +117,11 @@ void CalibrationRun::observe_application(bool applying, std::uint64_t revision)
   if (applying || revision != state_.base_revision) {state_.follow_fusion = true;}
 }
 
-void CalibrationRun::applied(std::int64_t stamp)
+/** Fence both FCU streams when the terminal job and frozen bridge sample first agree. */
+void CalibrationRun::applied(Time observed, std::int64_t stamp)
 {
   state_.stage = CalibrationStage::kFusion;
+  state_.application_time = observed;
   state_.application_stamp = stamp;
   state_.detail = "自动校准已应用，等待本次修正后的飞控融合输出与悬停稳定";
 }
