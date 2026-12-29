@@ -13,6 +13,7 @@ from correction_interfaces.msg import (
 )
 
 from .application import ExtnavSnapshot
+from .calibration_job import JobPhase, JobSnapshot
 from .config import WindowSettings
 from .estimator import QualitySnapshot
 from .geometry import wrap_angle
@@ -23,16 +24,15 @@ if TYPE_CHECKING:
     from .node import _Job
 
 
-# ROS 状态枚举的可读文本映射。
-STATE_TEXT = {
-    CorrectionStatus.STATE_IDLE: "idle",
-    CorrectionStatus.STATE_STARTING: "starting",
-    CorrectionStatus.STATE_SAMPLING: "sampling",
-    CorrectionStatus.STATE_CONVERGED: "converged",
-    CorrectionStatus.STATE_APPLYING: "applying",
-    CorrectionStatus.STATE_SUCCEEDED: "succeeded",
-    CorrectionStatus.STATE_FAILED: "failed",
-    CorrectionStatus.STATE_STOPPING: "stopping",
+# 业务阶段到 ROS 枚举的映射；没有任务时单独投影空闲态。
+STATE_TO_MESSAGE = {
+    JobPhase.STARTING: CorrectionStatus.STATE_STARTING,
+    JobPhase.SAMPLING: CorrectionStatus.STATE_SAMPLING,
+    JobPhase.CONVERGED: CorrectionStatus.STATE_CONVERGED,
+    JobPhase.APPLYING: CorrectionStatus.STATE_APPLYING,
+    JobPhase.SUCCEEDED: CorrectionStatus.STATE_SUCCEEDED,
+    JobPhase.FAILED: CorrectionStatus.STATE_FAILED,
+    JobPhase.STOPPING: CorrectionStatus.STATE_STOPPING,
 }
 # ROS 操作枚举的可读文本映射。
 OPERATION_TEXT = {
@@ -53,10 +53,10 @@ APPLICATION_TO_MESSAGE = {
 }
 
 
-def _job_elapsed_s(job: _Job) -> float:
+def _job_elapsed_s(started_monotonic: float, facts: JobSnapshot) -> float:
     """活动任务使用当前时间，终态任务固定在完成时刻。"""
-    end_monotonic = job.finished_monotonic or time.monotonic()
-    return max(0.0, end_monotonic - job.started_monotonic)
+    end_monotonic = facts.finished_monotonic or time.monotonic()
+    return max(0.0, end_monotonic - started_monotonic)
 
 
 def fill_result_details(
@@ -69,8 +69,9 @@ def fill_result_details(
     message.correction_tilt_deg = _field_degrees(
         candidate, "correction_tilt_rad"
     )
-    message.samples_accepted = job.samples_accepted
-    message.samples_rejected = job.samples_rejected
+    facts = job.lifecycle.snapshot()
+    message.samples_accepted = facts.samples_accepted
+    message.samples_rejected = facts.samples_rejected
     message.position_std_m = _field_value(candidate, "position_std_m")
     message.yaw_std_deg = _field_degrees(candidate, "yaw_std_rad")
     message.reprojection_error_px = _field_value(
@@ -91,12 +92,12 @@ def fill_result_details(
     message.expected_yaw_jump_deg = _field_degrees(
         candidate, "expected_yaw_jump_rad"
     )
-    message.duration_s = _job_elapsed_s(job)
+    message.duration_s = _job_elapsed_s(job.started_monotonic, facts)
     message.processing_rate_hz = snapshot.processing_rate_hz
     message.processing_time_ms = snapshot.processing_time_ms
     message.candidate_stage = candidate.stage if candidate is not None else ""
-    message.outcome = job.outcome
-    message.message = job.message
+    message.outcome = facts.outcome
+    message.message = facts.message
     message.log_path = str(job.journal.path)
 
 
@@ -105,7 +106,7 @@ def fill_job_status(message: CorrectionStatus, job: _Job | None, *, odom_release
     if job is None:
         message.active = False
         message.state = CorrectionStatus.STATE_IDLE
-        message.state_text = STATE_TEXT[CorrectionStatus.STATE_IDLE]
+        message.state_text = "idle"
         message.operation = CorrectionStatus.OPERATION_NONE
         message.operation_text = OPERATION_TEXT[CorrectionStatus.OPERATION_NONE]
         message.expected_tag_id = -1
@@ -116,9 +117,10 @@ def fill_job_status(message: CorrectionStatus, job: _Job | None, *, odom_release
 
     progress = job.sampling.snapshot() if job.sampling is not None else SamplingSnapshot()
     snapshot = progress.quality
-    message.active = job.active
-    message.state = job.state
-    message.state_text = STATE_TEXT.get(job.state, "unknown")
+    facts = job.lifecycle.snapshot()
+    message.active = facts.phase.active
+    message.state = STATE_TO_MESSAGE[facts.phase]
+    message.state_text = facts.phase.value
     message.operation = job.operation
     message.operation_text = OPERATION_TEXT.get(job.operation, "unknown")
     message.job_id = job.job_id
@@ -129,12 +131,12 @@ def fill_job_status(message: CorrectionStatus, job: _Job | None, *, odom_release
     message.apply_requested = job.apply_requested
     message.odin_session_id = job.odin_session_id
     message.base_revision = job.base_revision
-    message.frames_received = job.frames_received
+    message.frames_received = facts.frames_received
     message.frames_processed = progress.frames_processed
     message.detections_total = progress.detections_total
-    message.samples_accepted = job.samples_accepted
-    message.samples_rejected = job.samples_rejected
-    message.elapsed_s = _job_elapsed_s(job)
+    message.samples_accepted = facts.samples_accepted
+    message.samples_rejected = facts.samples_rejected
+    message.elapsed_s = _job_elapsed_s(job.started_monotonic, facts)
     message.correction_tilt_deg = _degrees_or_zero(snapshot.tilt_rad)
     message.position_std_m = _finite_or_zero(snapshot.position_std_m)
     message.yaw_std_deg = _degrees_or_zero(snapshot.yaw_std_rad)
@@ -148,12 +150,12 @@ def fill_job_status(message: CorrectionStatus, job: _Job | None, *, odom_release
     message.processing_rate_hz = snapshot.processing_rate_hz
     message.processing_time_ms = snapshot.processing_time_ms
     message.converged = snapshot.converged
-    message.window_saved = job.window_saved
-    message.resources_released = job.resources_released
+    message.window_saved = facts.window_saved
+    message.resources_released = facts.resources_released
     message.extnav_revision = job.application.snapshot().revision
     message.log_path = str(job.journal.path)
-    message.message = job.message
-    message.last_error = job.last_error
+    message.message = facts.message
+    message.last_error = facts.last_error
 
 
 def fill_candidate_status(

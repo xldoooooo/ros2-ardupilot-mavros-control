@@ -57,6 +57,7 @@ from .application import (
     reconciliation_outcome,
     saved_candidate_rejection,
 )
+from .calibration_job import JobLifecycle, JobPhase, StopEffect, UserStopped
 from .calibration_session import CalibrationSession
 from .calibration_window import CalibrationWindow, WindowSnapshot
 from .candidate import CandidateRejection, fit_candidate, make_keyframe
@@ -99,24 +100,25 @@ class _Job:
     sampling: SamplingRun | None
     journal: JobJournal
     application: ApplicationAttempt
-    finished_monotonic: float = 0.0
-    state: int = CorrectionStatus.STATE_STARTING
-    message: str = "正在准备操作"
-    last_error: str = ""
-    active: bool = True
-    frames_received: int = 0
-    samples_accepted: int = 0
-    samples_rejected: int = 0
-    window_saved: bool = False
-    resources_released: bool = False
-    outcome: str = "running"
+    lifecycle: JobLifecycle = field(default_factory=JobLifecycle)
     stop_event: threading.Event = field(default_factory=threading.Event)
-    user_stop: bool = False
-    failure_reason: str = ""
     first_image_event: threading.Event = field(default_factory=threading.Event)
     thread: threading.Thread | None = None
     camera: Reader | None = None
     shadow: ShadowRun | None = None
+
+    # SITL 的图像观测钩子只需这三个只读字段；内部统一通过生命周期事件和快照访问。
+    @property
+    def samples_accepted(self) -> int:
+        return self.lifecycle.snapshot().samples_accepted
+
+    @property
+    def samples_rejected(self) -> int:
+        return self.lifecycle.snapshot().samples_rejected
+
+    @property
+    def message(self) -> str:
+        return self.lifecycle.snapshot().message
 
 
 class CorrectionServiceNode(Node):
@@ -268,7 +270,7 @@ class CorrectionServiceNode(Node):
             for reason, invalidate in self._synchronizer.faults():
                 if invalidate:
                     self._invalidate_window_locked(reason)
-                if self._job is not None and self._job.active:
+                if self._job is not None and self._job.lifecycle.active:
                     self._fail_job_locked(self._job, reason)
 
     def _refresh_odometry_locked(self) -> None:
@@ -386,7 +388,7 @@ class CorrectionServiceNode(Node):
             job = self._job
             if (
                 job is None
-                or not job.active
+                or not job.lifecycle.active
                 or job.operation == CorrectionStatus.OPERATION_APPLY_SAVED
             ):
                 return
@@ -394,7 +396,7 @@ class CorrectionServiceNode(Node):
             age = self.get_clock().now().nanoseconds - stamp
             if not 0 <= age <= self.config.camera.max_capture_age_ms * 1e6 or not self._virtual_rate.accept(stamp):
                 return
-            job.frames_received += 1
+            job.lifecycle.received_frame()
             job.first_image_event.set()
         try:
             self._image_queue.put_nowait(message)
@@ -464,7 +466,7 @@ class CorrectionServiceNode(Node):
                 self._release_owner_locked("自动校准的 extnav 接口/session 已改变或失效")
             if (
                 job is not None
-                and job.active
+                and job.lifecycle.active
                 and (
                     snapshot.interface_version != INTERFACE_VERSION
                     or not snapshot.odin_available
@@ -477,20 +479,18 @@ class CorrectionServiceNode(Node):
         """终态发布期间线程仍可能运行；释放 owner 必须等整个线程结束。"""
         job = self._job
         return job is not None and (
-            job.active or (job.thread is not None and job.thread.is_alive())
+            job.lifecycle.active or (job.thread is not None and job.thread.is_alive())
         )
 
     def _request_job_stop_locked(self, message: str) -> None:
         """复用显式 Stop：未提交则取消，已提交则只继续对账。"""
         job = self._job
-        if job is None or not job.active:
+        if job is None:
             return
-        job.user_stop = True
-        if job.application.snapshot().request_sent:
-            job.message = f"{message}；应用已发出，继续等待 ACK/状态对账"
-        else:
-            job.state = CorrectionStatus.STATE_STOPPING
-            job.message = f"{message}；正在丢弃临时 keyframe 并释放资源"
+        effect = job.lifecycle.request_stop(message, request_sent=job.application.snapshot().request_sent)
+        if effect is StopEffect.IGNORE:
+            return
+        if effect is StopEffect.SIGNAL:
             job.stop_event.set()
         job.journal.write(
             "stop_requested", reason=message, apply_request_sent=job.application.snapshot().request_sent
@@ -649,7 +649,7 @@ class CorrectionServiceNode(Node):
                 sampling=sampling,
                 journal=journal,
                 application=ApplicationAttempt.sampling(bool(request.apply)),
-                message="正在启动下视相机",
+                lifecycle=JobLifecycle("正在启动下视相机"),
             )
             if self._shadow is not None:
                 # 固定启动时的正式窗口，避免任务结束或换窗后再读活动状态。
@@ -664,7 +664,7 @@ class CorrectionServiceNode(Node):
             except Exception as exc:  # noqa: BLE001 - ROS 创建实体会透传多类运行时异常
                 image_released = self._stop_image_capture()
                 odom_released = self._stop_odometry_capture()
-                job.resources_released = image_released and odom_released
+                job.lifecycle.capture_closed(image_released and odom_released)
                 if job.apply_requested:
                     job.application.reject_before_apply()
                 response.message = f"无法创建任务输入订阅：{exc}"
@@ -726,7 +726,7 @@ class CorrectionServiceNode(Node):
                 response.message = "service instance 已改变"
                 return response
             job = self._job
-            if job is None or not job.active:
+            if job is None or not job.lifecycle.active:
                 response.message = "当前没有活动校准操作"
                 return response
             if request.job_id and str(request.job_id) != job.job_id:
@@ -734,7 +734,7 @@ class CorrectionServiceNode(Node):
                 return response
             self._request_job_stop_locked("收到 stop")
             response.accepted = True
-            response.message = job.message
+            response.message = job.lifecycle.snapshot().message
         self._publish_status()
         return response
 
@@ -875,13 +875,13 @@ class CorrectionServiceNode(Node):
                 application=ApplicationAttempt.for_saved(
                     candidate, revision=self._extnav.revision, retrying_unknown=retrying_unknown,
                 ),
-                message="正在获取新鲜 raw 复算当前飞控中心跳变",
+                lifecycle=JobLifecycle("正在获取新鲜 raw 复算当前飞控中心跳变"),
             )
             self._job = job
             try:
                 self._start_odometry_capture()
             except Exception as exc:  # noqa: BLE001 - ROS 创建实体会透传多类运行时异常
-                job.resources_released = self._stop_odometry_capture()
+                job.lifecycle.capture_closed(self._stop_odometry_capture())
                 job.application.reject_before_apply()
                 response.message = f"无法创建短时 Odin 订阅：{exc}"
                 self._finish_job(job, success=False, message=response.message)
@@ -932,30 +932,28 @@ class CorrectionServiceNode(Node):
                     self._raise_if_stopping(job)
                     if time.monotonic() >= deadline:
                         raise RuntimeError("共享相机启动后未在时限内收到实际图像")
-                job.frames_received += 1
+                job.lifecycle.received_frame()
                 lens_readback = self.config.lens_controls
             # 独立于预检测，同一流也不能把停稳前或作业启动阶段的帧带入正式采样。
             assert job.sampling is not None
             job.sampling.begin_after(self.get_clock().now().nanoseconds)
             self._raise_if_stopping(job)
             with self._lock:
-                job.state = CorrectionStatus.STATE_SAMPLING
-                job.message = "正在采集当前 Tag 停留段并生成单一 keyframe"
+                job.lifecycle.camera_ready()
             job.journal.write(
                 "camera_ready", virtual=self.virtual_camera,
                 requested=self.config.lens_controls, readback=lens_readback,
                 sampling_after_ns=job.sampling.snapshot().last_image_stamp_ns,
             )
             self._sample_until_candidate(job, camera)
-        except _UserStopped:
+        except UserStopped:
             failure = "显式停止；临时 keyframe 已丢弃，旧窗口和 active 保持不变"
-            job.outcome = "stopped_before_commit"
+            job.lifecycle.cancelled_before_commit()
         except Exception as exc:  # noqa: BLE001 - 工作线程必须把所有采集异常转为失败结果
             failure = str(exc)
         finally:
             with self._lock:
-                job.state = CorrectionStatus.STATE_STOPPING
-                job.message = f"{failure or '候选已冻结'}；正在释放采集资源"
+                job.lifecycle.releasing_capture(failure)
             resources_released = True
             try:
                 if camera is not None:
@@ -973,9 +971,12 @@ class CorrectionServiceNode(Node):
             job.camera = None
             resources_released = self._stop_image_capture() and resources_released
             resources_released = self._stop_odometry_capture() and resources_released
-            job.resources_released = resources_released
+            job.lifecycle.capture_closed(resources_released)
 
-        if failure or not job.resources_released or job.application.snapshot().candidate is None:
+        if (
+            failure or not job.lifecycle.snapshot().resources_released
+            or job.application.snapshot().candidate is None
+        ):
             if job.apply_requested and not job.application.snapshot().request_sent:
                 job.application.reject_before_apply()
             self._finish_job(job, success=False, message=failure or "资源未完整释放")
@@ -1002,7 +1003,7 @@ class CorrectionServiceNode(Node):
                 if image is None:
                     self._check_first_tag_timeout(job)
                     continue
-                job.frames_received += 1
+                job.lifecycle.received_frame()
                 image_stamp_ns = image.stamp_ns
             else:
                 camera.ensure_running()
@@ -1023,8 +1024,7 @@ class CorrectionServiceNode(Node):
                 # 原生异常可能在图像计算期间到达，冻结前须交给原状态机处理。
                 self._raise_if_stopping(job)
                 with self._lock:
-                    job.state = CorrectionStatus.STATE_CONVERGED
-                    job.message = "停留段收敛，正在冻结滑窗候选"
+                    job.lifecycle.converged()
                     self._freeze_candidate_locked(job)
                 return
 
@@ -1041,14 +1041,14 @@ class CorrectionServiceNode(Node):
                 job.application.stage(candidate)
                 if not candidate.can_apply:
                     raise RuntimeError(candidate.apply_reason)
-        except _UserStopped:
+        except UserStopped:
             failure = "显式停止；应用请求尚未发出"
-            job.outcome = "stopped_before_apply"
+            job.lifecycle.cancelled_saved_application()
         except Exception as exc:  # noqa: BLE001 - 工作线程必须把所有应用异常转为失败结果
             failure = str(exc)
         finally:
-            job.resources_released = self._stop_odometry_capture()
-        if failure or not job.resources_released:
+            job.lifecycle.capture_closed(self._stop_odometry_capture())
+        if failure or not job.lifecycle.snapshot().resources_released:
             job.application.reject_before_apply()
             self._finish_job(job, success=False, message=failure or "Odin 订阅清理失败")
             return
@@ -1162,9 +1162,9 @@ class CorrectionServiceNode(Node):
             velocity=(linear.x, linear.y, linear.z),
         )
         with self._lock:
-            job.samples_accepted += 1
+            job.lifecycle.accepted_sample()
             sampling.publish_quality(snapshot)
-            job.message = snapshot.reason
+            job.lifecycle.quality_published(snapshot.reason)
         job.journal.write(
             "sample_accepted",
             image_stamp_ns=image_stamp_ns,
@@ -1187,15 +1187,16 @@ class CorrectionServiceNode(Node):
         )
         now = time.monotonic()
         if job.shadow is not None:
-            observe = job.samples_accepted >= FIRST_CHECKPOINT and not job.shadow.complete.is_set()
+            facts = job.lifecycle.snapshot()
+            observe = facts.samples_accepted >= FIRST_CHECKPOINT and not job.shadow.complete.is_set()
             times = sampling.checkpoint(
                 image_stamp_ns, now, job.started_monotonic,
-                first=job.samples_accepted == 1, observe=observe,
+                first=facts.samples_accepted == 1, observe=observe,
             )
             if times is not None:
                 self._shadow.submit(
-                    job.shadow.checkpoint, job.samples_accepted, snapshot, *times,
-                    job.samples_rejected, now,
+                    job.shadow.checkpoint, facts.samples_accepted, snapshot, *times,
+                    facts.samples_rejected, now,
                 )
         if sampling.summary_due(now, self.config.logging.sample_summary_period_seconds):
             job.journal.write(
@@ -1216,8 +1217,7 @@ class CorrectionServiceNode(Node):
     def _reject_sample(self, job: _Job, reason: str, *, journal: bool = True) -> None:
         """记录帧级拒绝；无 Tag 高频事件只计数以避免日志刷屏。"""
         with self._lock:
-            job.samples_rejected += 1
-            job.message = reason
+            job.lifecycle.rejected_sample(reason)
         if journal:
             job.journal.write("sample_rejected", reason=reason)
 
@@ -1225,9 +1225,10 @@ class CorrectionServiceNode(Node):
         """持锁取得收敛证据，按配准、应用预检、冻结审计的顺序处理。"""
         assert job.sampling is not None
         quality = job.sampling.snapshot().quality
+        facts = job.lifecycle.snapshot()
         keyframe = make_keyframe(
             self.config.tags[job.expected_tag_id], quality,
-            samples_accepted=job.samples_accepted, samples_rejected=job.samples_rejected,
+            samples_accepted=facts.samples_accepted, samples_rejected=facts.samples_rejected,
             created_monotonic=time.monotonic(), created_ros_ns=self.get_clock().now().nanoseconds,
             odin_session_id=job.odin_session_id, config_fingerprint=self.config.config_fingerprint,
             source_job_id=job.job_id,
@@ -1309,9 +1310,9 @@ class CorrectionServiceNode(Node):
                     job, candidate, application_state="not_requested"
                 )
                 job.application.record_saved(candidate)
-                job.outcome = "saved_unapplied"
-        except _UserStopped:
-            job.outcome = "stopped_before_commit"
+                job.lifecycle.dry_run_saved()
+        except UserStopped:
+            job.lifecycle.cancelled_before_commit()
             self._finish_job(job, success=False, message="显式停止；未保存临时窗口")
             return
         except RuntimeError as exc:
@@ -1327,8 +1328,7 @@ class CorrectionServiceNode(Node):
         """资源释放后提交冻结候选，并按 ACK/status/unknown 分别落账。"""
         application = job.application
         with self._lock:
-            job.state = CorrectionStatus.STATE_APPLYING
-            job.message = "资源已释放；正在提交冻结候选并等待 ACK/权威状态对账"
+            job.lifecycle.applying()
             pending = application.begin()
             self._window.begin_application(pending)
         outcome = self._apply_to_extnav(job)
@@ -1355,11 +1355,11 @@ class CorrectionServiceNode(Node):
                 else:
                     self._window.application_unknown(candidate)
                 completion = outcome.completion(automatic=automatic)
-                job.outcome = completion.outcome
+                job.lifecycle.application_completed(completion)
         except RuntimeError as exc:
             with self._lock:
                 completion = outcome.commit_failure(str(exc))
-                job.outcome = completion.outcome
+                job.lifecycle.application_completed(completion)
                 self._window.commit_failed_after_apply()
         self._finish_job(job, success=completion.success, message=completion.message)
 
@@ -1378,7 +1378,7 @@ class CorrectionServiceNode(Node):
             extnav=self._extnav, max_age_s=self.EXTNAV_STATUS_MAX_AGE_S,
             application_state=application_state, extnav_revision=extnav_revision,
         )
-        job.window_saved = True
+        job.lifecycle.window_committed()
         window = self._window.snapshot()
         job.journal.write(
             "window_committed",
@@ -1423,10 +1423,11 @@ class CorrectionServiceNode(Node):
             # Stop/release 与实际发送共用锁，避免资源清理/服务发现后的迟到 apply。
             self._expire_owner_locked()
             attempt = job.application.snapshot()
+            facts = job.lifecycle.snapshot()
             failure = attempt.before_send(
                 self._extnav, self.EXTNAV_STATUS_MAX_AGE_S,
                 stopped=bool(
-                    job.user_stop or job.stop_event.is_set() or self._closing.is_set() or job.failure_reason
+                    facts.user_stop or job.stop_event.is_set() or self._closing.is_set() or facts.failure_reason
                 ),
                 window_changed=self._window.snapshot().revision != job.base_window_revision,
             )
@@ -1508,10 +1509,7 @@ class CorrectionServiceNode(Node):
         """提交前响应 stop；提交后 stop 不撤销已发出的服务请求。"""
         self._on_odometry_fault()
         with self._lock:
-            if job.failure_reason:
-                raise RuntimeError(job.failure_reason)
-            if job.user_stop and not job.application.snapshot().request_sent:
-                raise _UserStopped
+            job.lifecycle.check_interruption(request_sent=job.application.snapshot().request_sent)
         if (
             job.stop_event.is_set() or self._closing.is_set()
         ) and not job.application.snapshot().request_sent:
@@ -1519,9 +1517,7 @@ class CorrectionServiceNode(Node):
 
     def _fail_job_locked(self, job: _Job, reason: str) -> None:
         """从订阅回调异步令任务失败，不在 executor 回调中阻塞清理。"""
-        if not job.failure_reason:
-            job.failure_reason = reason
-            job.last_error = reason
+        if job.lifecycle.fail(reason):
             job.stop_event.set()
 
     def _invalidate_window_locked(self, reason: str) -> None:
@@ -1549,47 +1545,40 @@ class CorrectionServiceNode(Node):
     def _finish_job(self, job: _Job, *, success: bool, message: str) -> None:
         """冻结互相独立的保存、应用、资源事实并发布可靠终态。"""
         with self._lock:
-            job.finished_monotonic = time.monotonic()
-            job.active = False
-            job.message = message
-            job.last_error = "" if success else message
-            job.state = (
-                CorrectionStatus.STATE_SUCCEEDED
-                if success
-                else CorrectionStatus.STATE_FAILED
-            )
-            if not success and job.outcome == "running":
-                job.outcome = "failed"
+            job.lifecycle.finish(now=time.monotonic(), success=success, message=message)
         attempt = job.application.snapshot()
+        facts = job.lifecycle.snapshot()
         job.journal.write(
             "job_finished",
             success=success,
-            window_saved=job.window_saved,
-            resources_released=job.resources_released,
+            window_saved=facts.window_saved,
+            resources_released=facts.resources_released,
             application_state=attempt.state,
             application_confirmed_by_status=attempt.confirmed_by_status,
             extnav_revision=attempt.revision,
-            outcome=job.outcome,
+            outcome=facts.outcome,
             message=message,
             candidate=self._candidate_audit(attempt.candidate),
         )
         self._result_pub.publish(self._make_result(job, success))
+        facts = job.lifecycle.snapshot()
         self._service_logger.info(
             "操作结束 job=%s success=%s saved=%s app=%s resources=%s outcome=%s",
             job.job_id,
             success,
-            job.window_saved,
+            facts.window_saved,
             job.application.snapshot().state,
-            job.resources_released,
-            job.outcome,
+            facts.resources_released,
+            facts.outcome,
         )
         self._publish_status()
         if job.shadow is not None:
             assert job.sampling is not None
+            facts = job.lifecycle.snapshot()
             self._shadow.submit(
-                job.shadow.finish, job.journal.path, success, job.outcome,
+                job.shadow.finish, job.journal.path, success, facts.outcome,
                 job.application.snapshot().candidate,
-                job.sampling.snapshot().quality, job.samples_accepted, *job.sampling.convergence_times(),
+                job.sampling.snapshot().quality, facts.samples_accepted, *job.sampling.convergence_times(),
             )
 
     def _make_result(self, job: _Job, success: bool) -> CorrectionResult:
@@ -1606,8 +1595,9 @@ class CorrectionServiceNode(Node):
         message.detected_tag_id = progress.detected_tag_id
         message.apply_requested = job.apply_requested
         message.success = success
-        message.window_saved = job.window_saved
-        message.resources_released = job.resources_released
+        facts = job.lifecycle.snapshot()
+        message.window_saved = facts.window_saved
+        message.resources_released = facts.resources_released
         attempt = job.application.snapshot()
         message.application_state = APPLICATION_TO_MESSAGE.get(
             attempt.state, CorrectionStatus.APPLICATION_NONE
@@ -1630,21 +1620,20 @@ class CorrectionServiceNode(Node):
         with self._lock:
             self._expire_owner_locked()
             job = self._job
-            if job is not None and not job.active:
+            if job is not None and not job.lifecycle.active:
                 # ACK 后稍晚到达的权威状态仍可确认，机载继续单独验证飞控融合。
                 confirmed = job.application.confirm_late(
                     self._extnav, base_revision=job.base_revision, max_age_s=self.EXTNAV_STATUS_MAX_AGE_S,
                 )
                 if confirmed is not None:
                     self._window.confirm_by_status(confirmed)
-                    if job.outcome == "applied_ack":
-                        job.outcome = "applied_status"
+                    job.lifecycle.confirmed_late()
                     job.journal.write("extnav_applied_status", revision=job.application.snapshot().revision)
                     self._result_pub.publish(self._make_result(
-                        job, job.state == CorrectionStatus.STATE_SUCCEEDED
+                        job, job.lifecycle.snapshot().phase is JobPhase.SUCCEEDED
                     ))
             window = self._window.snapshot()
-            candidate = job.application.snapshot().candidate if job is not None and job.active else None
+            candidate = job.application.snapshot().candidate if job is not None and job.lifecycle.active else None
             if candidate is None:
                 candidate = window.current_candidate()
             message = CorrectionStatus()
@@ -1780,7 +1769,7 @@ class CorrectionServiceNode(Node):
         self._tag_observer.close()
         with self._lock:
             job = self._job
-            if job is not None and job.active:
+            if job is not None and job.lifecycle.active:
                 job.stop_event.set()
             thread = job.thread if job is not None else None
         if thread is not None and thread.is_alive():
@@ -1790,10 +1779,6 @@ class CorrectionServiceNode(Node):
         self._synchronizer.shutdown()
         if self._shadow is not None:
             self._shadow.close()
-
-
-class _UserStopped(Exception):
-    """内部控制流：用户 stop 与故障/节点关闭采用不同终态。"""
 
 
 def main(args=None) -> None:
