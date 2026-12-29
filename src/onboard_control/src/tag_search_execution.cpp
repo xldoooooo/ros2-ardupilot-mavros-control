@@ -84,15 +84,15 @@ void OnboardControlNode::initialize_tag_search()
 void OnboardControlNode::prepare_tag_search(const Eigen::Vector3d & start)
 {
   auto & s = search_;
-  s.id = waypoints_[waypoint_index_].calibration_tag_id;
+  s.id = waypoint_task_.current()->calibration_tag_id;
   s.phase = Phase::Enroute;
   std::optional<Eigen::Vector3d> next;
-  if (waypoint_index_ + 1 < waypoints_.size()) {next = xyz(waypoints_[waypoint_index_ + 1]);}
-  s.bounds(waypoint_index_ ? xyz(waypoints_[waypoint_index_ - 1]) : start,
-    xyz(waypoints_[waypoint_index_]), next, search_config_);
+  if (const auto * point = waypoint_task_.next()) {next = xyz(*point);}
+  const auto * previous = waypoint_task_.previous();
+  s.bounds(previous ? xyz(*previous) : start, xyz(*waypoint_task_.current()), next, search_config_);
   const auto stamp = get_clock()->now().nanoseconds();
   s.token = std::to_string(stamp) + "/" + std::to_string(active_command_.sequence) + "/" +
-    std::to_string(waypoint_index_);
+    std::to_string(waypoint_task_.index());
   s.evidence.begin(stamp);
   update_tag_watch(SteadyClock::now());
 }
@@ -157,7 +157,7 @@ void OnboardControlNode::begin_tag_motion(const SteadyTime & now)
   }
   if (!s.motion) {
     auto params = waypoint_reference_parameters(
-      waypoint_flight_strategy_, reference_generator_parameters_, avoidance_motion_limits_);
+      waypoint_task_.strategy(), reference_generator_parameters_, avoidance_motion_limits_);
     for (double * speed : {&params.trapezoidal.max_velocity_xy, &params.s_curve.max_velocity_xy,
         &params.second_order.max_velocity_xy}) {*speed = std::min(*speed, c.speed);}
     // On the short track, inherited trapezoidal ramps caused 10 cm of physical
@@ -175,7 +175,7 @@ void OnboardControlNode::begin_tag_motion(const SteadyTime & now)
     s.motion = make_reference_generator(type, params);
   }
   // The line servo adds its retained mapping exactly once to each unadjusted sample.
-  const auto origin = line_active_ ? xyz(waypoints_[waypoint_index_]) : s.center;
+  const auto origin = line_active_ ? xyz(*waypoint_task_.current()) : s.center;
   Eigen::Vector3d from = origin;
   from.head<2>() += s.axis * s.nominal;
   s.target = origin;
@@ -183,7 +183,7 @@ void OnboardControlNode::begin_tag_motion(const SteadyTime & now)
   s.motion->reset(from, reference_.yaw, s.target, reference_.yaw);
   s.stable = {};
   s.phase = Phase::Moving;
-  if (uses_avoidance(waypoint_flight_strategy_)) {
+  if (uses_avoidance(waypoint_task_.strategy())) {
     reset_avoidance();  // Every new endpoint needs its own CHECK_LINE result before motion.
     s.waiting = now;
   }
@@ -237,7 +237,7 @@ bool OnboardControlNode::update_tag_search(const SteadyTime & now, double dt)
       // Freeze the new physical stop, never the original missing-Tag waypoint.
       s.motion.reset();
       s.phase = Phase::Sampling;
-      if (uses_avoidance(waypoint_flight_strategy_)) {reset_avoidance();}
+      if (uses_avoidance(waypoint_task_.strategy())) {reset_avoidance();}
       return true;
     }
     double dwell = c.observe;
@@ -263,7 +263,7 @@ bool OnboardControlNode::update_tag_search(const SteadyTime & now, double dt)
       calibration_detail_ = "自动寻码：发现目标，正在制动";
     }
   }
-  if (uses_avoidance(waypoint_flight_strategy_)) {
+  if (uses_avoidance(waypoint_task_.strategy())) {
     if (!update_avoidance_reference(now, dt)) {return false;}
   } else {
     const auto sample = s.motion->update(dt);
@@ -271,7 +271,7 @@ bool OnboardControlNode::update_tag_search(const SteadyTime & now, double dt)
     active_reference_phase_ = sample.phase;
   }
   const auto sample = s.motion->sample();
-  const auto origin = line_active_ ? xyz(waypoints_[waypoint_index_]) : s.center;
+  const auto origin = line_active_ ? xyz(*waypoint_task_.current()) : s.center;
   s.nominal = s.axis.dot((sample.control.position - origin).head<2>());
   if (line_active_) {
     const auto step = adjust_line_reference(now, dt);
@@ -289,7 +289,7 @@ bool OnboardControlNode::update_tag_search(const SteadyTime & now, double dt)
   reference_.velocity.setZero();
   reference_.acceleration.setZero();
   s.phase = Phase::Recheck;
-  if (uses_avoidance(waypoint_flight_strategy_)) {reset_avoidance();}
+  if (uses_avoidance(waypoint_task_.strategy())) {reset_avoidance();}
   s.waiting = now;
   e.begin(stamp);
   calibration_detail_ = "自动寻码：停车后用新帧复核";

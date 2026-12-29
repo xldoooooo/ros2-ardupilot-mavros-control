@@ -55,15 +55,16 @@ line::Input OnboardControlNode::line_input(const SteadyTime & now) const
 {
   line::Input input{raw_observation(now)};
   input.task = line_task_;
-  input.segment = waypoint_index_ + 1;
+  input.segment = waypoint_task_.number();
   input.ground_z = line_ground_z_;
-  const auto xy = [this](std::size_t index) -> line::Vec2 {
-      const auto & p = waypoints_[index].position;
+  const auto xy = [](const auto & point) -> line::Vec2 {
+      const auto & p = point.position;
       return {p.x, p.y};
     };
   // The previous immutable waypoint defines the line, not the shifted physical hover after fusion.
-  input.start = waypoint_index_ ? xy(waypoint_index_ - 1) : line_start_;
-  input.goal = xy(waypoint_index_);
+  const auto * previous = waypoint_task_.previous();
+  input.start = previous ? xy(*previous) : line_start_;
+  input.goal = xy(*waypoint_task_.current());
   return input;
 }
 
@@ -89,7 +90,7 @@ OnboardControlNode::LineStep OnboardControlNode::adjust_line_reference(const Ste
   std::optional<line::Observation> sample;
   // An initial calibration already inside the arrival radius cannot apply any
   // lateral correction. Defer the reader until an actual line segment or search.
-  const bool initial_hold = !waypoint_index_ && waypoints_.front().is_calibration &&
+  const bool initial_hold = !waypoint_task_.previous() && waypoint_task_.current()->is_calibration &&
     (input.goal - input.start).norm() <= waypoint_tolerance_;
   if (!line_wait_tag_ && (input.searching || !initial_hold)) {
     sample = line_worker_.exchange(input, line_reference_.history());
@@ -165,7 +166,7 @@ void OnboardControlNode::record_line_event(const char * event, std::int64_t fram
   if (!line_active_ || !diagnostic_log_) {return;}
   if (line_events_.size() >= 64) {++line_events_dropped_; return;}
   line_events_.push_back({event, get_clock()->now().nanoseconds(), frame_ns,
-    line_task_, waypoint_index_ + 1, navigation_extnav_ ? navigation_extnav_->revision : 0,
+    line_task_, waypoint_task_.number(), navigation_extnav_ ? navigation_extnav_->revision : 0,
     line_worker_.skipped(), line_events_dropped_, line_adjustment_, line_reference_.history(),
     line_worker_.detail(), navigation_extnav_ ? navigation_extnav_->odin_session_id : ""});
 }

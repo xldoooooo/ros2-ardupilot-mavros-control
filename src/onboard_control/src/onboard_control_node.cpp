@@ -289,10 +289,9 @@ OnboardControlNode::OnboardControlNode(const rclcpp::NodeOptions & options)
   {
     throw std::invalid_argument("控制增益或航点参考生成参数非法");
   }
-  waypoint_start_tracker_ = WaypointStartTracker(
-    waypoint_start_retry_interval_seconds_, waypoint_start_failure_limit_);
-  waypoint_arrival_tracker_ = WaypointArrivalTracker(
-    waypoint_arrival_retry_interval_seconds_, waypoint_arrival_failure_limit_);
+  waypoint_task_ = Mission(
+    {waypoint_start_retry_interval_seconds_, waypoint_start_failure_limit_},
+    {waypoint_arrival_retry_interval_seconds_, waypoint_arrival_failure_limit_});
   controller_ = DobController(controller_parameters_);
 
   attitude_topic_ = mavros_prefix_ + "/setpoint_raw/attitude";
@@ -515,7 +514,7 @@ void OnboardControlNode::on_fcu_state(const mavros_msgs::msg::State::SharedPtr m
     armed_navigation_identity_.reset();
     navigation_hold_started_.reset();
     navigation_fault_.clear();
-    task_waypoints_.clear();
+    waypoint_task_.discard_source();
     avoidance_land_latched_ = false;
     if (avoidance_land_service_request_) {
       set_mode_client_->remove_pending_request(*avoidance_land_service_request_);
@@ -975,7 +974,7 @@ void OnboardControlNode::on_flight_command(
       command.name = "reboot_fcu";
       start_fcu_reboot(command, response);
       break;
-    case FlightCommand::Request::COMMAND_TAKEOFF:
+    case FlightCommand::Request::COMMAND_TAKEOFF: {
       command.name = "takeoff";
       if (!ground_origin_ready(reason)) {
         response->message = "拒绝起飞：" + reason;
@@ -1001,11 +1000,12 @@ void OnboardControlNode::on_flight_command(
         response->message = "等待飞控 Home 相对高度遥测，暂不能换算起飞目标";
         return;
       }
+      const Mission::Configuration requested{
+        request->flight_strategy, static_cast<ReferenceGeneratorType>(request->reference_generator),
+        static_cast<TrackingControllerType>(request->tracking_controller)};
       if (!validate_waypoint_configuration(request->flight_strategy, request->line_follow_protocol,
           request->reference_generator, request->tracking_controller, reason) ||
-        waypoint_configuration_change_locked(request->flight_strategy,
-          static_cast<ReferenceGeneratorType>(request->reference_generator),
-          static_cast<TrackingControllerType>(request->tracking_controller)))
+        waypoint_task_.change_locked(armed_, requested))
       {
         response->message = reason.empty() ? "飞行配置已锁定，禁止中途更换" : reason;
         return;
@@ -1014,17 +1014,16 @@ void OnboardControlNode::on_flight_command(
         response->message = "机载避障地图/坐标/规划服务尚未就绪，拒绝避障起飞";
         return;
       }
-      waypoint_flight_strategy_ = request->flight_strategy;
+      waypoint_task_.prepare_takeoff(requested.strategy);
       start_takeoff(command, request->value);
       // start_takeoff取消未武装旧任务时会清除旧锁；提交新锁必须在该边界之后。
       if (active_task_ == ActiveTask::kTakeoff) {
-        lock_waypoint_configuration(request->flight_strategy,
-          static_cast<ReferenceGeneratorType>(request->reference_generator),
-          static_cast<TrackingControllerType>(request->tracking_controller));
+        waypoint_task_.lock_takeoff(requested);
       }
       response->accepted = true;
       response->message = "起飞命令已由机载服务接收";
       break;
+    }
     case FlightCommand::Request::COMMAND_LAND:
       command.name = "land";
       if (!fcu_connected_) {
@@ -1116,8 +1115,7 @@ void OnboardControlNode::on_flight_command(
       // 请求清除；待机库设备接入后，还需验证硬件入库证据。
       vehicle_abnormal_ = false;
       vehicle_abnormal_reason_.clear();
-      waypoint_start_tracker_.reset();
-      waypoint_arrival_tracker_.reset();
+      waypoint_task_.clear_failures();
       publish_result(
         command, guided_interfaces::msg::CommandResult::STATUS_SUCCEEDED, true,
         "无人机异常状态已清除");
@@ -1173,8 +1171,9 @@ void OnboardControlNode::on_execute_waypoints(
   }
   std::vector<guided_interfaces::msg::Waypoint> local_waypoints;
   // A local return still requires localization. Commit its frame only after all checks pass.
+  const auto * transform = navigation_frame_ == "map" && !request->local_coordinates ? &task_to_local_ : nullptr;
   for (const auto & waypoint : request->waypoints) {
-    const auto local = local_waypoint(waypoint, request->local_coordinates);
+    const auto local = Mission::to_local(waypoint, transform);
     if (!finite_waypoint(waypoint) || !finite_waypoint(local) || local.position.z < 0.1 || local.position.z > 50.0) {
       response->message = "航点包含非法数值，转换后的本地 Z 必须在 [0.1, 50] 米范围内";
       return;
@@ -1191,15 +1190,10 @@ void OnboardControlNode::on_execute_waypoints(
     return;
   }
 
-  const auto requested_reference_generator =
-    static_cast<ReferenceGeneratorType>(request->reference_generator);
-  const auto requested_tracking_controller =
-    static_cast<TrackingControllerType>(request->tracking_controller);
-  if (waypoint_configuration_change_locked(
-      request->flight_strategy,
-      requested_reference_generator,
-      requested_tracking_controller))
-  {
+  const Mission::Configuration requested{
+    request->flight_strategy, static_cast<ReferenceGeneratorType>(request->reference_generator),
+    static_cast<TrackingControllerType>(request->tracking_controller)};
+  if (waypoint_task_.change_locked(armed_, requested)) {
     response->message = "飞行过程中禁止修改航点策略、命令生成或跟踪控制；请先降落并解除武装";
     return;
   }
@@ -1221,19 +1215,10 @@ void OnboardControlNode::on_execute_waypoints(
   }
   CommandIdentity command{request->source_id, request->sequence, "waypoints"};
   cancel_active_task("旧任务已被新的航点任务覆盖");
-  waypoint_flight_strategy_ = request->flight_strategy;
-  lock_waypoint_configuration(
-    request->flight_strategy,
-    requested_reference_generator,
-    requested_tracking_controller);
-  task_waypoints_ = request->waypoints;
-  waypoint_coordinates_local_ = request->local_coordinates;
+  waypoint_task_.accept(requested, request->waypoints, request->local_coordinates);
   search_enabled_ = request->tag_search_protocol != 0;
   search_failure_.clear();
-  start_waypoint_task(
-    command, local_waypoints,
-    requested_reference_generator,
-    requested_tracking_controller);
+  start_waypoint_task(command, local_waypoints, requested.generator, requested.tracking);
   response->accepted = true;
   response->message = "航点任务已上传至机载执行器";
 }
@@ -1394,30 +1379,26 @@ void OnboardControlNode::start_waypoint_task(
   active_command_ = command;
   active_task_ = ActiveTask::kWaypoint;
   active_task_started_ = SteadyClock::now();
-  waypoints_ = waypoints;
-  waypoint_index_ = 0;
+  waypoint_task_.start(waypoints);
   task_has_calibrated_ = false;
   task_calibration_instance_.clear();
   task_calibration_session_.clear();
-  waypoint_start_tracker_.reset();
-  waypoint_start_pending_ = false;
-  waypoint_arrival_tracker_.reset();
   active_reference_generator_ = reference_generator;
   active_tracking_controller_ = tracking_controller;
   reference_generator_ = make_reference_generator(
     active_reference_generator_, waypoint_reference_parameters(
-      waypoint_flight_strategy_, reference_generator_parameters_, avoidance_motion_limits_));
+      waypoint_task_.strategy(), reference_generator_parameters_, avoidance_motion_limits_));
   generator_waypoint_initialized_ = false;
   controller_engaged_ = true;
   clear_failsafe_locked();
   publish_result(
     command, guided_interfaces::msg::CommandResult::STATUS_RUNNING, false,
-    "机载端正在准备航点任务", 0, static_cast<std::uint32_t>(waypoints_.size()));
+    "机载端正在准备航点任务", 0, waypoint_task_.count());
 
   ensure_guided_and_armed(
     command,
     [this, command]() {
-      if (!active_task_matches(command) || waypoints_.empty()) {
+      if (!active_task_matches(command) || waypoint_task_.count() == 0) {
         return;
       }
       if (active_reference_generator_ == ReferenceGeneratorType::kStepPosition) {
@@ -1434,36 +1415,33 @@ void OnboardControlNode::start_waypoint_task(
       target_yaw_rate_ = 0.0;
       activate_tracking_controller(active_tracking_controller_);
       control_mode_ = guided_interfaces::msg::ControlStatus::MODE_HOVER;
-      waypoint_start_pending_ = true;
+      waypoint_task_.await_start();
       update_waypoint_start(SteadyClock::now());
     });
 }
 
 void OnboardControlNode::update_waypoint_start(const SteadyTime & now)
 {
-  if (!waypoint_start_pending_ || active_task_ != ActiveTask::kWaypoint ||
-    waypoints_.empty())
+  if (!waypoint_task_.start_pending() || active_task_ != ActiveTask::kWaypoint ||
+    waypoint_task_.count() == 0)
   {
     return;
   }
 
   const double speed = vehicle_.velocity.norm();
-  const bool speed_satisfied = velocity_valid_ && std::isfinite(speed) &&
-    speed <= waypoint_start_speed_tolerance_;
-  const int previous_failures = waypoint_start_tracker_.failure_count();
-  const WaypointStartState state = waypoint_start_tracker_.update(now, speed_satisfied);
-  if (state == WaypointStartState::kReady) {
+  const auto start = waypoint_task_.check_start(now, velocity_valid_, speed, waypoint_start_speed_tolerance_);
+  if (start.state == WaypointStartState::kReady) {
     activate_waypoint_execution(active_command_);
     return;
   }
-  if (waypoint_start_tracker_.failure_count() <= previous_failures) {
+  if (!start.new_failure) {
     return;
   }
 
   std::ostringstream message;
-  if (state == WaypointStartState::kAbnormal) {
+  if (start.state == WaypointStartState::kAbnormal) {
     message << "无人机状态异常：平滑航点任务启动速度连续 "
-            << waypoint_start_tracker_.failure_count() << " 次不符合要求，当前速度 "
+            << start.failures << " 次不符合要求，当前速度 "
             << speed << " m/s，阈值 " << waypoint_start_speed_tolerance_ << " m/s";
     if (!vehicle_abnormal_) {
       vehicle_abnormal_ = true;
@@ -1472,7 +1450,7 @@ void OnboardControlNode::update_waypoint_start(const SteadyTime & now)
     set_status_message(message.str(), StatusLogLevel::kError);
   } else {
     message << "平滑航点任务启动速度判定 "
-            << waypoint_start_tracker_.failure_count() << "/"
+            << start.failures << "/"
             << waypoint_start_failure_limit_ << " 未通过：当前速度 " << speed
             << " m/s，阈值 " << waypoint_start_speed_tolerance_
             << " m/s；机载端保持悬停并继续重试";
@@ -1481,24 +1459,23 @@ void OnboardControlNode::update_waypoint_start(const SteadyTime & now)
   // 只发布非终态进度；第 10 次由 ControlStatus 异常边沿触发既有返航组合。
   publish_result(
     active_command_, guided_interfaces::msg::CommandResult::STATUS_RUNNING, false,
-    message.str(), 0, static_cast<std::uint32_t>(waypoints_.size()));
+    message.str(), 0, waypoint_task_.count());
 }
 
 /** Start tracking once the speed gate is ready, preserving observer continuity. */
 void OnboardControlNode::activate_waypoint_execution(const CommandIdentity & command)
 {
-  if (!active_task_matches(command) || waypoints_.empty()) {
+  if (!active_task_matches(command) || waypoint_task_.count() == 0) {
     return;
   }
-  waypoint_start_pending_ = false;
-  waypoint_start_tracker_.reset();
+  waypoint_task_.activate();
   reference_.position = vehicle_.position;
   reference_.velocity.setZero();
   reference_.acceleration.setZero();
   reference_.yaw = yaw_;
   target_yaw_rate_ = 0.0;
   activate_tracking_controller(active_tracking_controller_);
-  if (waypoint_flight_strategy_ == kLineFollow) {
+  if (waypoint_task_.strategy() == kLineFollow) {
     line_active_ = true;
     line_last_frame_ = SteadyClock::now();
     ++line_task_;
@@ -1508,13 +1485,13 @@ void OnboardControlNode::activate_waypoint_execution(const CommandIdentity & com
   initialize_waypoint_segment();
   control_mode_ = guided_interfaces::msg::ControlStatus::MODE_WAYPOINT;
   std::ostringstream stream;
-  stream << "航点任务已在机载端启动，共 " << waypoints_.size()
+  stream << "航点任务已在机载端启动，共 " << waypoint_task_.count()
          << " 个航点，命令生成=" << static_cast<unsigned>(active_reference_generator_)
          << "，跟踪控制=" << static_cast<unsigned>(active_tracking_controller_);
   set_status_message(stream.str());
   publish_result(
     command, guided_interfaces::msg::CommandResult::STATUS_RUNNING, false,
-    stream.str(), 1, static_cast<std::uint32_t>(waypoints_.size()));
+    stream.str(), 1, waypoint_task_.count());
 }
 
 void OnboardControlNode::start_land(const CommandIdentity & command, const bool failsafe)
@@ -1584,54 +1561,17 @@ void OnboardControlNode::reset_waypoint_reference_state()
   reference_generator_.reset();
   generator_waypoint_initialized_ = false;
   generator_waypoint_index_ = 0;
-  waypoint_start_pending_ = false;
-  waypoint_start_tracker_.reset();
-  waypoint_arrival_tracker_.reset();
+  waypoint_task_.reset_attempts();
   active_reference_generator_ = ReferenceGeneratorType::kStepPosition;
   active_reference_phase_ = ReferencePhase::kIdle;
 }
 
-bool OnboardControlNode::waypoint_configuration_change_locked(
-  const std::uint8_t flight_strategy,
-  const ReferenceGeneratorType reference_generator,
-  const TrackingControllerType tracking_controller) const
-{
-  // 未武装时允许 GUI 为下一次起飞重新选择；武装后只接受首次锁定的同一组合。
-  if (!armed_) {
-    return false;
-  }
-  return
-    (armed_flight_strategy_lock_.has_value() &&
-    *armed_flight_strategy_lock_ != flight_strategy) ||
-    (armed_reference_generator_lock_.has_value() &&
-    *armed_reference_generator_lock_ != reference_generator) ||
-    (armed_tracking_controller_lock_.has_value() &&
-    *armed_tracking_controller_lock_ != tracking_controller);
-}
-
-void OnboardControlNode::lock_waypoint_configuration(
-  const std::uint8_t flight_strategy,
-  const ReferenceGeneratorType reference_generator,
-  const TrackingControllerType tracking_controller)
-{
-  armed_flight_strategy_lock_ = flight_strategy;
-  armed_reference_generator_lock_ = reference_generator;
-  armed_tracking_controller_lock_ = tracking_controller;
-}
-
-void OnboardControlNode::clear_waypoint_configuration_lock()
-{
-  armed_flight_strategy_lock_.reset();
-  armed_reference_generator_lock_.reset();
-  armed_tracking_controller_lock_.reset();
-}
-
 void OnboardControlNode::initialize_waypoint_segment()
 {
-  if (!reference_generator_ || waypoint_index_ >= waypoints_.size()) {
+  if (!reference_generator_ || !waypoint_task_.current()) {
     return;
   }
-  const auto & waypoint = waypoints_[waypoint_index_];
+  const auto & waypoint = *waypoint_task_.current();
   const Eigen::Vector3d target(
     waypoint.position.x, waypoint.position.y, waypoint.position.z);
   navigation_segment_target_ = target;
@@ -1649,9 +1589,9 @@ void OnboardControlNode::initialize_waypoint_segment()
   reference_ = generated.control;
   target_yaw_rate_ = generated.yaw_rate;
   active_reference_phase_ = generated.phase;
-  generator_waypoint_index_ = waypoint_index_;
+  generator_waypoint_index_ = waypoint_task_.index();
   generator_waypoint_initialized_ = true;
-  if (uses_avoidance(waypoint_flight_strategy_)) {
+  if (uses_avoidance(waypoint_task_.strategy())) {
     reset_avoidance();
     reference_.position = vehicle_.position;
     reference_.velocity.setZero();
@@ -1664,10 +1604,8 @@ void OnboardControlNode::initialize_waypoint_segment()
 void OnboardControlNode::release_task_state(const TaskExit exit)
 {
   active_task_ = ActiveTask::kNone;
-  waypoints_.clear();
-  if (exit == TaskExit::kCancelled) {
-    waypoint_index_ = 0;
-  } else if (exit == TaskExit::kDisarmed) {
+  waypoint_task_.interrupt(exit);
+  if (exit == TaskExit::kDisarmed) {
     reference_.velocity.setZero();
     reference_.acceleration.setZero();
     target_yaw_rate_ = 0.0;
@@ -1678,21 +1616,19 @@ void OnboardControlNode::release_task_state(const TaskExit exit)
     activate_tracking_controller(TrackingControllerType::kPositionPdDob);
     controller_.reset();  // FCU handover ends the output ramp, unlike a gain-only switch.
   }
-  if (!armed_) {
-    // 武装前失败/取消不得迫使操作者起飞再降落才能更改实验配置。
-    clear_waypoint_configuration_lock();
-  }
+  // 武装前失败/取消不得迫使操作者起飞再降落才能更改实验配置。
+  waypoint_task_.release_if_disarmed(armed_);
 }
 
 void OnboardControlNode::cancel_active_task(const std::string & reason)
 {
   stop_waypoint_calibration();
-  task_waypoints_.clear();
+  waypoint_task_.discard_source();
   if (active_task_ == ActiveTask::kTakeoff || active_task_ == ActiveTask::kWaypoint) {
     publish_result(
       active_command_, guided_interfaces::msg::CommandResult::STATUS_CANCELLED, true,
-      reason, static_cast<std::uint32_t>(waypoint_index_ + 1),
-      static_cast<std::uint32_t>(waypoints_.size()));
+      reason, waypoint_task_.number(),
+      waypoint_task_.count());
   }
   release_task_state(TaskExit::kCancelled);
 }
@@ -2263,7 +2199,7 @@ void OnboardControlNode::control_tick()
 
   const auto reference_started = SteadyClock::now();
   record_slow_operation("control_dispatch", now, reference_started);
-  if (active_task_ == ActiveTask::kWaypoint && waypoint_start_pending_) {
+  if (active_task_ == ActiveTask::kWaypoint && waypoint_task_.start_pending()) {
     update_waypoint_start(now);
   }
   if (control_mode_ == guided_interfaces::msg::ControlStatus::MODE_MOTION) {
@@ -2307,7 +2243,7 @@ void OnboardControlNode::update_motion_reference(const double dt_seconds)
 void OnboardControlNode::update_waypoint_executor(
   const SteadyTime & now, const double dt_seconds)
 {
-  if (active_task_ != ActiveTask::kWaypoint || waypoint_index_ >= waypoints_.size()) {
+  if (active_task_ != ActiveTask::kWaypoint || !waypoint_task_.current()) {
     return;
   }
 
@@ -2317,7 +2253,7 @@ void OnboardControlNode::update_waypoint_executor(
     update_waypoint_calibration(now, dt_seconds);
     return;
   }
-  if (!generator_waypoint_initialized_ || generator_waypoint_index_ != waypoint_index_) {
+  if (!generator_waypoint_initialized_ || generator_waypoint_index_ != waypoint_task_.index()) {
     initialize_waypoint_segment();
   }
   if (!reference_generator_) {
@@ -2327,7 +2263,7 @@ void OnboardControlNode::update_waypoint_executor(
 
   const double previous_yaw = reference_.yaw;
   bool reference_finished = false;
-  if (!uses_avoidance(waypoint_flight_strategy_)) {
+  if (!uses_avoidance(waypoint_task_.strategy())) {
     // 原直线数值路径保持原样，不依赖规划器、点云、结果年龄或等待状态。
     const GeneratedReference generated = navigation_reference_join_.update(
       reference_generator_->update(dt_seconds), dt_seconds);
@@ -2356,16 +2292,16 @@ void OnboardControlNode::update_waypoint_executor(
   if (!reference_finished && active_reference_phase_ == ReferencePhase::kComplete) {
     active_reference_phase_ = ReferencePhase::kCruising;
   }
-  const auto & waypoint = waypoints_[waypoint_index_];
-  if (update_waypoint_arrival(now, waypoint, reference_finished) != WaypointArrivalState::kReached) {
+  const auto arrival = update_waypoint_arrival(now, reference_finished);
+  if (arrival.state != WaypointArrivalState::kReached) {
     return;
   }
 
   // 仅巡检点到达事件触发拍照；校准点先保持索引，完成融合确认后推进。
-  if (waypoint.is_inspection) {
-    publish_waypoint_capture(waypoint);
+  if (arrival.capture) {
+    publish_waypoint_capture(*waypoint_task_.current());
   }
-  if (waypoint.is_calibration) {
+  if (arrival.calibrate) {
     start_waypoint_calibration(now);
     return;
   }
@@ -2373,37 +2309,27 @@ void OnboardControlNode::update_waypoint_executor(
 }
 
 /** Track arrival and retries against the adjusted goal without advancing the task. */
-WaypointArrivalState OnboardControlNode::update_waypoint_arrival(
-  const SteadyTime & now, const guided_interfaces::msg::Waypoint & waypoint, bool reference_finished)
+OnboardControlNode::Mission::Arrival OnboardControlNode::update_waypoint_arrival(
+  const SteadyTime & now, bool reference_finished)
 {
-  Eigen::Vector3d target(
-    waypoint.position.x, waypoint.position.y, waypoint.position.z);
-  if (line_active_) {target.head<2>() = line_adjustment_.goal;}
-
-  const double distance = (vehicle_.position - target).norm();
-  // A position step must also finish its reference turn before arrival/capture can start.
-  const bool attempt_candidate = reference_finished && distance < waypoint_tolerance_;
-  const bool arrival_satisfied = attempt_candidate &&
-    vehicle_.velocity.norm() <= waypoint_arrival_speed_tolerance_;
-  const int previous_failures = waypoint_arrival_tracker_.failure_count();
-  const WaypointArrivalState arrival = waypoint_arrival_tracker_.update(
-    now, attempt_candidate, arrival_satisfied, waypoint_hold_seconds_);
-  if (waypoint_arrival_tracker_.failure_count() > previous_failures &&
-    arrival != WaypointArrivalState::kAbnormal)
-  {
+  const auto arrival = waypoint_task_.check_arrival(
+    now, vehicle_.position, vehicle_.velocity, reference_finished,
+    line_active_ ? &line_adjustment_.goal : nullptr,
+    {waypoint_tolerance_, waypoint_arrival_speed_tolerance_, waypoint_hold_seconds_});
+  if (arrival.new_failure && arrival.state != WaypointArrivalState::kAbnormal) {
     std::ostringstream retry;
-    retry << "航点 " << waypoint_index_ + 1 << "/" << waypoints_.size()
-          << " 入点尝试失败 " << waypoint_arrival_tracker_.failure_count()
+    retry << "航点 " << waypoint_task_.number() << "/" << waypoint_task_.count()
+          << " 入点尝试失败 " << waypoint_task_.arrival_failures()
           << "/" << waypoint_arrival_failure_limit_
           << "，继续保持当前航点并等待稳定";
     set_status_message(retry.str(), StatusLogLevel::kWarn);
   }
-  if (arrival == WaypointArrivalState::kAbnormal && !vehicle_abnormal_) {
+  if (arrival.state == WaypointArrivalState::kAbnormal && !vehicle_abnormal_) {
     std::ostringstream reason;
-    reason << "无人机状态异常：航点 " << waypoint_index_ + 1 << "/"
-           << waypoints_.size() << " 连续入点失败 "
-           << waypoint_arrival_tracker_.failure_count() << " 次，distance="
-           << distance << " m, speed=" << vehicle_.velocity.norm() << " m/s";
+    reason << "无人机状态异常：航点 " << waypoint_task_.number() << "/"
+           << waypoint_task_.count() << " 连续入点失败 "
+           << waypoint_task_.arrival_failures() << " 次，distance="
+           << arrival.distance << " m, speed=" << vehicle_.velocity.norm() << " m/s";
     vehicle_abnormal_ = true;
     vehicle_abnormal_reason_ = reason.str();
     set_status_message(vehicle_abnormal_reason_, StatusLogLevel::kError);
@@ -2416,34 +2342,33 @@ WaypointArrivalState OnboardControlNode::update_waypoint_arrival(
 void OnboardControlNode::complete_waypoint()
 {
   clear_tag_search();
-  ++waypoint_index_;
-  if (waypoint_index_ >= waypoints_.size()) {
+  if (!waypoint_task_.advance()) {
     finish_waypoint_task();
     return;
   }
 
   generator_waypoint_initialized_ = false;
   reset_avoidance();
-  const auto & next = waypoints_[waypoint_index_];
+  const auto & next = *waypoint_task_.current();
   std::ostringstream stream;
-  stream << "前往航点 " << waypoint_index_ + 1 << "/" << waypoints_.size()
+  stream << "前往航点 " << waypoint_task_.number() << "/" << waypoint_task_.count()
          << " (" << next.position.x << ", " << next.position.y << ", "
          << next.position.z << ")";
   set_status_message(stream.str(), StatusLogLevel::kDebug);
   publish_result(
     active_command_, guided_interfaces::msg::CommandResult::STATUS_RUNNING, false,
-    stream.str(), static_cast<std::uint32_t>(waypoint_index_ + 1),
-    static_cast<std::uint32_t>(waypoints_.size()));
+    stream.str(), waypoint_task_.number(),
+    waypoint_task_.count());
 }
 
 /** Hold the last reference with the task's gains and keep final progress visible. */
 void OnboardControlNode::finish_waypoint_task()
 {
   const CommandIdentity completed = active_command_;
-  const std::uint32_t count = static_cast<std::uint32_t>(waypoints_.size());
+  const std::uint32_t count = waypoint_task_.count();
   active_task_ = ActiveTask::kNone;
   reset_avoidance();
-  waypoint_index_ = waypoints_.size() - 1;
+  waypoint_task_.retain_final_point();
   stop_line();
   control_mode_ = guided_interfaces::msg::ControlStatus::MODE_HOVER;
   reference_.velocity.setZero();
@@ -2563,8 +2488,8 @@ void OnboardControlNode::publish_attitude_setpoint(
   bool use_output_jerk = hover_output_jerk_;
   if (active_task_ == ActiveTask::kWaypoint) {
     // Startup hover and replanning waits remain part of the same waypoint strategy.
-    use_output_jerk = waypoint_output_jerk_[uses_avoidance(waypoint_flight_strategy_) ?
-      waypoint_flight_strategy_ : 0];
+    use_output_jerk = waypoint_output_jerk_[uses_avoidance(waypoint_task_.strategy()) ?
+      waypoint_task_.strategy() : 0];
   } else if (control_mode_ == guided_interfaces::msg::ControlStatus::MODE_MOTION) {
     use_output_jerk = motion_output_jerk_;
   } else if (control_mode_ == guided_interfaces::msg::ControlStatus::MODE_FAILSAFE_HOLD) {
@@ -2736,15 +2661,16 @@ void OnboardControlNode::fill_control_status(
   message.active_reference_generator = static_cast<std::uint8_t>(
     search_.motion && active_reference_generator_ == ReferenceGeneratorType::kStepPosition ?
     ReferenceGeneratorType::kTrapezoidalProfile : active_reference_generator_);
-  if (waypoint_flight_strategy_ == 1 && active_task_ == ActiveTask::kWaypoint) {
+  if (waypoint_task_.strategy() == 1 && active_task_ == ActiveTask::kWaypoint) {
     message.active_reference_generator = guided_interfaces::msg::ControlStatus::REFERENCE_PLANNER_TRAJECTORY;
   }
-  message.flight_strategy = waypoint_flight_strategy_;
-  message.waypoint_configuration_locked = armed_flight_strategy_lock_.has_value();
+  message.flight_strategy = waypoint_task_.strategy();
+  const auto & locked = waypoint_task_.locked();
+  message.waypoint_configuration_locked = locked.has_value();
   message.locked_reference_generator = static_cast<std::uint8_t>(
-    armed_reference_generator_lock_.value_or(active_reference_generator_));
+    locked ? locked->generator : active_reference_generator_);
   message.locked_tracking_controller = static_cast<std::uint8_t>(
-    armed_tracking_controller_lock_.value_or(active_tracking_controller_));
+    locked ? locked->tracking : active_tracking_controller_);
   message.avoidance_ready = avoidance_ready(now);
   message.avoidance_state = avoidance_land_latched_ ? 4 : avoidance_state_;
   message.avoidance_wait_remaining_seconds = avoidance_wait_started_ ?
@@ -2757,11 +2683,10 @@ void OnboardControlNode::fill_control_status(
   message.lease_active = lease_active_locked();
   message.lease_remaining_ms = lease_remaining_ms_locked();
   message.active_command_sequence = active_command_.sequence;
-  message.waypoint_index = waypoints_.empty() ? 0U :
-    static_cast<std::uint32_t>(std::min(waypoint_index_ + 1, waypoints_.size()));
-  message.waypoint_count = static_cast<std::uint32_t>(waypoints_.size());
+  message.waypoint_index = waypoint_task_.displayed_number();
+  message.waypoint_count = waypoint_task_.count();
   message.waypoint_arrival_failure_count =
-    static_cast<std::uint32_t>(waypoint_arrival_tracker_.failure_count());
+    static_cast<std::uint32_t>(waypoint_task_.arrival_failures());
   message.vehicle_abnormal = vehicle_abnormal_;
   message.vehicle_abnormal_reason = vehicle_abnormal_reason_;
   message.message_rates_configured = message_rates_configured_;
@@ -2888,7 +2813,7 @@ void OnboardControlNode::publish_waypoint_capture(
     guided_interfaces::msg::VideoCapture::KIND_UPSTREAM_WAYPOINT :
     guided_interfaces::msg::VideoCapture::KIND_GCS_WAYPOINT;
   message.mission_sequence = active_command_.sequence;
-  message.waypoint_index = static_cast<std::uint32_t>(waypoint_index_ + 1);
+  message.waypoint_index = waypoint_task_.number();
   message.photo_no = waypoint.has_photo_no ? waypoint.photo_no : "";
   video_capture_publisher_->publish(message);
   RCLCPP_INFO(

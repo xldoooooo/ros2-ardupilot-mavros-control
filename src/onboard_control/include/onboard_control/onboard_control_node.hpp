@@ -69,7 +69,7 @@
 
 #include "onboard_control/dob_controller.hpp"
 #include "onboard_control/reference_generator.hpp"
-#include "onboard_control/waypoint_arrival_tracker.hpp"
+#include "onboard_control/waypoint_task.hpp"
 #include "onboard_control/waypoint_policy.hpp"
 #include "onboard_control/avoidance_trajectory.hpp"
 #include "onboard_control/navigation_frame.hpp"
@@ -92,6 +92,7 @@ private:
     double dt_seconds, bool feedforward, bool output_jerk);
   using SteadyClock = std::chrono::steady_clock;
   using SteadyTime = SteadyClock::time_point;
+  using Mission = WaypointTask<guided_interfaces::msg::Waypoint>;
   using FlightCommand = guided_interfaces::srv::FlightCommand;
   using ExecuteWaypoints = guided_interfaces::srv::ExecuteWaypoints;
   using AcquireControl = guided_interfaces::srv::AcquireControl;
@@ -107,9 +108,6 @@ private:
   /** Check map health; only the control tick may recover an existing navigation hold. */
   bool navigation_ready(
     const SteadyTime & now, std::string & reason, bool allow_hold_recovery = false) const;
-  /** Convert either a proposed or an accepted waypoint without borrowing the other task's frame. */
-  guided_interfaces::msg::Waypoint local_waypoint(
-    const guided_interfaces::msg::Waypoint & waypoint, bool local_coordinates) const;
   /** Update map goals, replan changed segments and hold on loss/divergence. */
   void navigation_tick(const SteadyTime & now, double dt_seconds);
   /** Spawn the restart worker after lease, ground and task-state validation. */
@@ -124,15 +122,6 @@ private:
     kTakeoff,
     kWaypoint,
     kLand,
-  };
-
-  // Successful waypoint completion retains progress and gains in finish_waypoint_task().
-  enum class TaskExit
-  {
-    kCancelled,     // Report progress before clearing the index.
-    kFailed,        // Clear references before reporting failure and selecting recovery.
-    kExternalMode,  // End control but keep the configuration locked in flight.
-    kDisarmed,      // Also clear target rates and release the flight lock.
   };
 
   enum class StatusLogLevel
@@ -263,8 +252,7 @@ private:
   void update_waypoint_start(const SteadyTime & now);
   void activate_waypoint_execution(const CommandIdentity & command);
   void update_waypoint_executor(const SteadyTime & now, double dt_seconds);
-  WaypointArrivalState update_waypoint_arrival(
-    const SteadyTime & now, const guided_interfaces::msg::Waypoint & waypoint, bool reference_finished);
+  Mission::Arrival update_waypoint_arrival(const SteadyTime & now, bool reference_finished);
   void update_motion_reference(double dt_seconds);
   void enforce_safety(const SteadyTime & now);
   void trigger_link_loss_hold(const SteadyTime & now);
@@ -313,15 +301,6 @@ private:
   /** Select gains before changing mode so continuous attitude control retains the observer. */
   void activate_tracking_controller(TrackingControllerType type);
   void reset_waypoint_reference_state();
-  bool waypoint_configuration_change_locked(
-    std::uint8_t flight_strategy,
-    ReferenceGeneratorType reference_generator,
-    TrackingControllerType tracking_controller) const;
-  void lock_waypoint_configuration(
-    std::uint8_t flight_strategy,
-    ReferenceGeneratorType reference_generator,
-    TrackingControllerType tracking_controller);
-  void clear_waypoint_configuration_lock();
   void publish_video_control(bool enabled, const std::string & source, const std::string & reason);
   void publish_waypoint_capture(const guided_interfaces::msg::Waypoint & waypoint);
   void publish_result(
@@ -352,7 +331,7 @@ private:
   std::string navigation_frame_{"odom"}, navigation_map_, navigation_session_, navigation_fault_;
   std::string navigation_switch_script_;
   bool navigation_driver_seen_{false}, navigation_localized_{false}, navigation_tf_valid_{false};
-  bool navigation_switch_pending_{false}, waypoint_coordinates_local_{false};
+  bool navigation_switch_pending_{false};
   bool navigation_line_retarget_pending_{false};  // Apply a corrected line endpoint only after CHECK_LINE.
   std::optional<std::string> armed_navigation_identity_;
   NavigationTransform odom_from_map_, task_to_local_;
@@ -372,7 +351,6 @@ private:
   Eigen::Vector3d navigation_last_goal_{Eigen::Vector3d::Zero()};
   double navigation_segment_yaw_{0.0};
   double navigation_last_goal_yaw_{0.0};
-  std::vector<guided_interfaces::msg::Waypoint> task_waypoints_;
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr navigation_status_subscription_;
   rclcpp::Subscription<tf2_msgs::msg::TFMessage>::SharedPtr navigation_tf_subscription_;
   rclcpp::Publisher<tf2_msgs::msg::TFMessage>::SharedPtr navigation_local_tf_publisher_;
@@ -556,15 +534,9 @@ private:
   std::int64_t calibration_renew_request_{0};
 
   // Waypoint queue and arrival dwell state live onboard, never in the GUI process.
-  std::vector<guided_interfaces::msg::Waypoint> waypoints_;
-  std::size_t waypoint_index_{0};
-  WaypointStartTracker waypoint_start_tracker_{1.0, 10};
-  bool waypoint_start_pending_{false};
-  WaypointArrivalTracker waypoint_arrival_tracker_{1.0, 10};
+  Mission waypoint_task_;
   bool vehicle_abnormal_{false};
   std::string vehicle_abnormal_reason_;
-  // 武装周期内固定的实际策略；直线分支不读取任何规划门控。
-  std::uint8_t waypoint_flight_strategy_{0};
   ReferenceGeneratorType active_reference_generator_{
     ReferenceGeneratorType::kStepPosition};
   TrackingControllerType active_tracking_controller_{
@@ -573,10 +545,6 @@ private:
   std::unique_ptr<ReferenceGenerator> reference_generator_;
   std::size_t generator_waypoint_index_{0};
   bool generator_waypoint_initialized_{false};
-  // 首个航点任务锁定整次武装周期的实验方法；只有解除武装才能重新选择。
-  std::optional<std::uint8_t> armed_flight_strategy_lock_;
-  std::optional<ReferenceGeneratorType> armed_reference_generator_lock_;
-  std::optional<TrackingControllerType> armed_tracking_controller_lock_;
 
   // Goal tokens survive native replans; ROS search stamps and steady receive times bound age.
   std::string avoidance_controller_session_;

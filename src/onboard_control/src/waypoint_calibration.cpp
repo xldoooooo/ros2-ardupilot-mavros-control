@@ -246,7 +246,7 @@ void OnboardControlNode::start_waypoint_calibration(const SteadyTime & now)
   if (!calibration_status_ || !navigation_extnav_) {
     fail_active_task("自动校准缺少权威服务/extnav状态", true); return;
   }
-  const auto & waypoint = waypoints_[waypoint_index_];
+  const auto & waypoint = *waypoint_task_.current();
   const auto & status = *calibration_status_;
   const auto & extnav = *navigation_extnav_;
   const bool next = task_has_calibrated_ && waypoint.continue_window;
@@ -274,7 +274,7 @@ void OnboardControlNode::start_waypoint_calibration(const SteadyTime & now)
     search_.target = search_.center;
     search_.started = search_.waiting = now;
     search_.evidence.begin(get_clock()->now().nanoseconds());
-    if (uses_avoidance(waypoint_flight_strategy_)) {reset_avoidance();}
+    if (uses_avoidance(waypoint_task_.strategy())) {reset_avoidance();}
   }
   calibration_started_ = now;
   calibration_renewed_ = now;
@@ -292,7 +292,7 @@ void OnboardControlNode::start_waypoint_calibration(const SteadyTime & now)
   reference_.velocity.setZero();
   reference_.acceleration.setZero();
   target_yaw_rate_ = 0.0;
-  calibration_detail_ = "航点 " + std::to_string(waypoint_index_ + 1) + " 自动校准：申请独占";
+  calibration_detail_ = "航点 " + std::to_string(waypoint_task_.number()) + " 自动校准：申请独占";
   set_status_message(calibration_detail_);
   auto request = std::make_shared<CalibrationOwner::Request>();
   request->source_id = calibration_source_;
@@ -380,7 +380,7 @@ void OnboardControlNode::update_waypoint_calibration(const SteadyTime & now, dou
       calibration_stage_ = CalibrationStage::kPrepare;
     }
     if (calibration_stage_ == CalibrationStage::kPrepare) {
-      const bool next = task_has_calibrated_ && waypoints_[waypoint_index_].continue_window;
+      const bool next = task_has_calibrated_ && waypoint_task_.current()->continue_window;
       if (next) {calibration_stage_ = CalibrationStage::kStart;}
       else {
         auto request = std::make_shared<CalibrationClear::Request>();
@@ -415,13 +415,13 @@ void OnboardControlNode::update_waypoint_calibration(const SteadyTime & now, dou
         }
         return;
       }
-      const bool next = task_has_calibrated_ && waypoints_[waypoint_index_].continue_window;
+      const bool next = task_has_calibrated_ && waypoint_task_.current()->continue_window;
       auto request = std::make_shared<CalibrationStart::Request>();
       request->stamp = get_clock()->now();
       request->source_id = calibration_source_;
       request->sequence = ++calibration_sequence_;
       request->operation = next ? Status::OPERATION_NEXT : Status::OPERATION_FIRST;
-      request->expected_tag_id = waypoints_[waypoint_index_].calibration_tag_id;
+      request->expected_tag_id = waypoint_task_.current()->calibration_tag_id;
       request->window_size = status.window_size;
       request->expected_service_instance_id = calibration_instance_;
       request->expected_window_revision = calibration_window_revision_;
@@ -479,7 +479,7 @@ void OnboardControlNode::update_waypoint_calibration(const SteadyTime & now, dou
     calibration_application_stamp_ = get_clock()->now().nanoseconds();
     record_line_event("applied");
     // A first-point calibration may precede any need for a line reader.
-    if (line_active_ && waypoint_index_ + 1 < waypoints_.size()) {line_worker_.prime();}
+    if (line_active_ && waypoint_task_.next() != nullptr) {line_worker_.prime();}
     calibration_detail_ = "自动校准已应用，等待本次修正后的飞控融合输出与悬停稳定";
     set_status_message(calibration_detail_);
   }
@@ -515,7 +515,7 @@ void OnboardControlNode::update_waypoint_calibration(const SteadyTime & now, dou
   // The EKF can still be translating the frame with both reported velocities near zero.
   // Before carrying line history out of this hold, require the rebased reference to
   // meet the same speed limit over the same window. Keep following the physical anchor.
-  const bool check_join = line_active_ && line_reference_.history() && waypoint_index_ + 1 < waypoints_.size();
+  const bool check_join = line_active_ && line_reference_.history() && waypoint_task_.next() != nullptr;
   const double join_speed = searched ?
     std::min(search_config_.stop_speed, waypoint_arrival_speed_tolerance_) : waypoint_arrival_speed_tolerance_;
   if ((searched || check_join) &&
@@ -532,7 +532,7 @@ void OnboardControlNode::update_waypoint_calibration(const SteadyTime & now, dou
   calibration_detail_ = "自动校准完成，飞控已融合；后续绝对航点保持不变";
   if (line_active_) {
     record_line_event("fused");
-    line_wait_tag_ = waypoint_index_ + 1 < waypoints_.size();
+    line_wait_tag_ = waypoint_task_.next() != nullptr;
     line_wait_since_ = now;
   }
   stop_waypoint_calibration();

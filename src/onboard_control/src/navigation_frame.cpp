@@ -233,17 +233,6 @@ bool OnboardControlNode::navigation_ready(
   return true;
 }
 
-/** Convert an immutable task waypoint into the continuous FCU local frame. */
-guided_interfaces::msg::Waypoint OnboardControlNode::local_waypoint(
-  const guided_interfaces::msg::Waypoint & waypoint, bool local_coordinates) const
-{
-  auto local = waypoint;
-  if (navigation_frame_ != "map" || local_coordinates) {return local;}
-  write_vector(local.position, task_to_local_.point({waypoint.position.x, waypoint.position.y, waypoint.position.z}));
-  local.yaw = task_to_local_.yaw(waypoint.yaw);
-  return local;
-}
-
 /** Retarget ordinary corrections or brake locally after localization failure. */
 void OnboardControlNode::navigation_tick(const SteadyTime & now, const double dt_seconds)
 {
@@ -264,22 +253,15 @@ void OnboardControlNode::navigation_tick(const SteadyTime & now, const double dt
   }
   std::string reason;
   bool ready = navigation_ready(now, reason, true);
-  if (ready && navigation_frame_ == "map" && !waypoint_coordinates_local_ &&
-    active_task_ == ActiveTask::kWaypoint && !task_waypoints_.empty())
+  if (ready && navigation_frame_ == "map" && active_task_ == ActiveTask::kWaypoint &&
+    waypoint_task_.has_map_source())
   {
-    for (std::size_t index = 0; index < task_waypoints_.size(); ++index) {
-      const auto local = local_waypoint(task_waypoints_[index], waypoint_coordinates_local_);
-      if (index >= waypoint_index_ && (local.position.z < 0.1 || local.position.z > 50.0 ||
-        !std::isfinite(local.position.x) || !std::isfinite(local.position.y) || !std::isfinite(local.position.z)))
-      {
-        ready = false;
-        reason = "重定位后航点转换到本地系的高度超出 [0.1, 50] 米";
-        break;
-      }
-      waypoints_[index] = local;
+    if (!waypoint_task_.reproject(task_to_local_)) {
+      ready = false;
+      reason = "重定位后航点转换到本地系的高度超出 [0.1, 50] 米";
     }
-    if (ready && generator_waypoint_initialized_ && waypoint_index_ < waypoints_.size()) {
-      const auto & goal = waypoints_[waypoint_index_];
+    if (ready && generator_waypoint_initialized_ && waypoint_task_.current()) {
+      const auto & goal = *waypoint_task_.current();
       const Eigen::Vector3d target(goal.position.x, goal.position.y, goal.position.z);
       const bool moved = (target - navigation_last_goal_).norm() > navigation_retarget_distance_ ||
         std::abs(normalize_angle(goal.yaw - navigation_last_goal_yaw_)) > navigation_retarget_yaw_;
@@ -287,11 +269,11 @@ void OnboardControlNode::navigation_tick(const SteadyTime & now, const double dt
         navigation_last_retarget_ = now;
         navigation_last_goal_ = target;
         navigation_last_goal_yaw_ = goal.yaw;
-        waypoint_arrival_tracker_.reset();
-        if (!uses_avoidance(waypoint_flight_strategy_)) {
+        waypoint_task_.restart_arrival();
+        if (!uses_avoidance(waypoint_task_.strategy())) {
           navigation_reference_join_.retarget(target - navigation_segment_target_,
             normalize_angle(goal.yaw - navigation_segment_yaw_), navigation_retarget_blend_);
-        } else if (waypoint_flight_strategy_ == 2) {
+        } else if (waypoint_task_.strategy() == 2) {
           // Continue the previously cleared segment until the new endpoint has its own check.
           // Normal relocalization does not force a stop or repeatedly restart obstacle waits.
           ++avoidance_task_revision_;

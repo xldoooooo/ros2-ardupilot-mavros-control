@@ -71,7 +71,7 @@ void OnboardControlNode::begin_avoidance_wait(
     reference_.acceleration.setZero();
     avoidance_brake_start_ = reference_;
     avoidance_brake_acceleration_.setZero();
-    if (waypoint_flight_strategy_ == 2 && (!search_.motion || avoidance_last_valid_)) {
+    if (waypoint_task_.strategy() == 2 && (!search_.motion || avoidance_last_valid_)) {
       // A new search leg awaits CHECK_LINE at the established zero-velocity hold.
       // Start from measured velocity, never from a reference the aircraft is still chasing.
       const double speed_xy = vehicle_.velocity.head<2>().norm();
@@ -90,12 +90,12 @@ void OnboardControlNode::begin_avoidance_wait(
       reference_.acceleration = avoidance_brake_acceleration_;
     }
     target_yaw_rate_ = 0.0;
-    waypoint_arrival_tracker_.reset();
+    waypoint_task_.restart_arrival();
     set_status_message("避障制动等待：" + reason, StatusLogLevel::kWarn);
     publish_result(active_command_, guided_interfaces::msg::CommandResult::STATUS_RUNNING,
       false, "避障制动等待：" + reason,
-      static_cast<std::uint32_t>(waypoint_index_ + 1),
-      static_cast<std::uint32_t>(waypoints_.size()));
+      waypoint_task_.number(),
+      waypoint_task_.count());
   }
   avoidance_state_ = vehicle_.velocity.norm() > waypoint_arrival_speed_tolerance_ ? 3 : 1;
   avoidance_detail_ = reason;
@@ -135,16 +135,16 @@ void OnboardControlNode::avoidance_tick()
     }
     return;
   }
-  if (!uses_avoidance(waypoint_flight_strategy_) || active_task_ != ActiveTask::kWaypoint ||
+  if (!uses_avoidance(waypoint_task_.strategy()) || active_task_ != ActiveTask::kWaypoint ||
     control_mode_ != guided_interfaces::msg::ControlStatus::MODE_WAYPOINT ||
-    waypoint_index_ >= waypoints_.size() || avoidance_land_latched_)
+    !waypoint_task_.current() || avoidance_land_latched_)
   {
     return;
   }
   if (calibration_stage_ != CalibrationStage::kIdle &&
     (!search_.motion || search_.phase == tag::Phase::Recheck)) {return;}
   if (!avoidance_ready(steady_now)) {return;}
-  if (waypoint_flight_strategy_ == 1 && avoidance_goal_acknowledged_) {return;}
+  if (waypoint_task_.strategy() == 1 && avoidance_goal_acknowledged_) {return;}
   if (avoidance_pending_) {
     if (std::chrono::duration<double>(steady_now - avoidance_pending_->sent).count() <=
       avoidance_result_timeout_seconds_) {return;}
@@ -152,15 +152,15 @@ void OnboardControlNode::avoidance_tick()
     begin_avoidance_wait(steady_now, "目标投递超时或组件断流");
   }
   Request request;
-  if (waypoint_flight_strategy_ == 1 && avoidance_goal_) {
+  if (waypoint_task_.strategy() == 1 && avoidance_goal_) {
     // A retry retains the same target token so SetGoal can acknowledge it idempotently.
     request = *avoidance_goal_;
   } else {
     request.controller_session = avoidance_controller_session_;
     request.task_revision = avoidance_task_revision_;
-    request.waypoint_index = static_cast<std::uint32_t>(waypoint_index_ + 1);
+    request.waypoint_index = waypoint_task_.number();
     request.request_id = ++avoidance_request_sequence_;
-    request.mode = waypoint_flight_strategy_ == 2 ? Request::CHECK_LINE : Request::PLAN;
+    request.mode = waypoint_task_.strategy() == 2 ? Request::CHECK_LINE : Request::PLAN;
   }
   request.header.stamp = get_clock()->now();
   request.header.frame_id = "map";
@@ -168,7 +168,7 @@ void OnboardControlNode::avoidance_tick()
   request.velocity.x = vehicle_.velocity.x();
   request.velocity.y = vehicle_.velocity.y();
   request.velocity.z = vehicle_.velocity.z();
-  request.goal = search_.motion ? point(search_.target) : waypoints_[waypoint_index_].position;
+  request.goal = search_.motion ? point(search_.target) : waypoint_task_.current()->position;
   if (request.mode == Request::PLAN) {avoidance_goal_ = request;}
   avoidance_pending_ = AvoidancePending{request.request_id, request.mode, steady_now};
   avoidance_request_publisher_->publish(request);
@@ -201,8 +201,8 @@ void OnboardControlNode::on_avoidance_result(const Result::SharedPtr message)
   Eigen::Vector3d target = Eigen::Vector3d::Zero();
   {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
-    if (waypoint_index_ < waypoints_.size()) {
-      const auto & p = waypoints_[waypoint_index_].position;
+    if (waypoint_task_.current()) {
+      const auto & p = waypoint_task_.current()->position;
       target = {p.x, p.y, p.z};
     }
   }
@@ -233,7 +233,7 @@ void OnboardControlNode::on_avoidance_result(const Result::SharedPtr message)
     avoidance_component_ready_ = message->ready && valid_limits;
     if (valid_limits) {avoidance_motion_limits_ = limits;}
     avoidance_heartbeat_time_ = now;
-    if (changed && uses_avoidance(waypoint_flight_strategy_) && active_task_ == ActiveTask::kWaypoint &&
+    if (changed && uses_avoidance(waypoint_task_.strategy()) && active_task_ == ActiveTask::kWaypoint &&
       (calibration_stage_ == CalibrationStage::kIdle ||
       (search_.motion && search_.phase != tag::Phase::Recheck)))
     {
@@ -241,25 +241,25 @@ void OnboardControlNode::on_avoidance_result(const Result::SharedPtr message)
       avoidance_goal_acknowledged_ = false;
       avoidance_plan_sequence_ = 0;
       begin_avoidance_wait(now, "规划进程/坐标/限额变化，撤销旧轨迹");
-      if (valid_limits && waypoint_flight_strategy_ == 2) {
+      if (valid_limits && waypoint_task_.strategy() == 2) {
         reference_generator_ = make_reference_generator(
           active_reference_generator_, waypoint_reference_parameters(
-            waypoint_flight_strategy_, reference_generator_parameters_, avoidance_motion_limits_));
+            waypoint_task_.strategy(), reference_generator_parameters_, avoidance_motion_limits_));
       }
     }
     return;
   }
-  if (active_task_ != ActiveTask::kWaypoint || !uses_avoidance(waypoint_flight_strategy_) ||
+  if (active_task_ != ActiveTask::kWaypoint || !uses_avoidance(waypoint_task_.strategy()) ||
     avoidance_land_latched_ ||
     message->controller_session != avoidance_controller_session_ ||
     message->task_revision != avoidance_task_revision_ ||
-    message->waypoint_index != waypoint_index_ + 1)
+    message->waypoint_index != waypoint_task_.number())
   {
     return;
   }
-  const bool native_plan = waypoint_flight_strategy_ == 1 && message->mode == Request::PLAN &&
+  const bool native_plan = waypoint_task_.strategy() == 1 && message->mode == Request::PLAN &&
     avoidance_goal_ && message->request_id == avoidance_goal_->request_id;
-  const bool line_result = waypoint_flight_strategy_ == 2 && avoidance_pending_ &&
+  const bool line_result = waypoint_task_.strategy() == 2 && avoidance_pending_ &&
     message->request_id == avoidance_pending_->id && message->mode == Request::CHECK_LINE;
   if (!native_plan && !line_result) {return;}
   const bool identity = message->bridge_session == avoidance_bridge_session_ &&
@@ -337,7 +337,7 @@ void OnboardControlNode::on_avoidance_result(const Result::SharedPtr message)
     std::chrono::duration<double>(std::max(0.0, search_age)));
   if (line_result && navigation_line_retarget_pending_ && !avoidance_wait_started_) {
     navigation_reference_join_.retarget(target - navigation_segment_target_,
-      normalize_angle(waypoints_[waypoint_index_].yaw - navigation_segment_yaw_),
+      normalize_angle(waypoint_task_.current()->yaw - navigation_segment_yaw_),
       navigation_retarget_blend_);
     navigation_line_retarget_pending_ = false;
   }
@@ -361,11 +361,11 @@ void OnboardControlNode::on_avoidance_result(const Result::SharedPtr message)
         search_.motion->reset(reference_.position, reference_.yaw, search_.target, reference_.yaw);
       } else {
         reference_generator_->reset(vehicle_.position, reference_.yaw, target,
-          normalize_angle(waypoints_[waypoint_index_].yaw));
+          normalize_angle(waypoint_task_.current()->yaw));
       }
       navigation_segment_target_ = target;
       navigation_last_goal_ = target;
-      navigation_segment_yaw_ = waypoints_[waypoint_index_].yaw;
+      navigation_segment_yaw_ = waypoint_task_.current()->yaw;
       navigation_last_goal_yaw_ = navigation_segment_yaw_;
       navigation_reference_join_.clear();
       navigation_line_retarget_pending_ = false;
@@ -374,7 +374,7 @@ void OnboardControlNode::on_avoidance_result(const Result::SharedPtr message)
     avoidance_clear_since_.reset();
     avoidance_state_ = 2;
     avoidance_detail_ = "当前航点参考有效，继续原任务";
-    waypoint_arrival_tracker_.reset();
+    waypoint_task_.restart_arrival();
     set_status_message("避障等待结束，继续同一航点");
     publish_avoidance_path();
   } else if (message->mode == Request::PLAN) {
@@ -390,7 +390,7 @@ bool OnboardControlNode::update_avoidance_reference(const SteadyTime & now, doub
 {
   // Native replanning intentionally stops near the goal; an accepted finite curve remains valid
   // until a native failure or capability loss. Straight-line permission still needs periodic checks.
-  const bool line_check_expired = waypoint_flight_strategy_ == 2 && avoidance_last_valid_ &&
+  const bool line_check_expired = waypoint_task_.strategy() == 2 && avoidance_last_valid_ &&
     std::chrono::duration<double>(now - *avoidance_last_valid_).count() >
     avoidance_result_timeout_seconds_;
   if (!avoidance_ready(now) || !avoidance_last_valid_ || line_check_expired)
@@ -401,7 +401,7 @@ bool OnboardControlNode::update_avoidance_reference(const SteadyTime & now, doub
     }
   }
   if (avoidance_wait_started_) {
-    if (waypoint_flight_strategy_ == 2) {
+    if (waypoint_task_.strategy() == 2) {
       // Integrate each braking axis only until zero speed, then hold its stopping position.
       // Repeated blocked replies must not restart braking or move this initial state.
       const double elapsed = std::chrono::duration<double>(now - *avoidance_wait_started_).count();
@@ -437,7 +437,7 @@ bool OnboardControlNode::update_avoidance_reference(const SteadyTime & now, doub
     avoidance_state_ = vehicle_.velocity.norm() > waypoint_arrival_speed_tolerance_ ? 3 : 1;
     return false;
   }
-  if (waypoint_flight_strategy_ == 2) {
+  if (waypoint_task_.strategy() == 2) {
     const auto generated = search_.motion ? search_.motion->update(dt) :
       navigation_reference_join_.update(reference_generator_->update(dt), dt);
     reference_ = generated.control;
@@ -463,7 +463,7 @@ bool OnboardControlNode::update_avoidance_reference(const SteadyTime & now, doub
     const double previous_yaw = reference_.yaw;
     reference_ = avoidance_trajectory_.sample(elapsed);
     const auto limited_yaw = limit_yaw_reference(
-      previous_yaw, waypoints_[waypoint_index_].yaw, dt, max_yaw_rate_);
+      previous_yaw, waypoint_task_.current()->yaw, dt, max_yaw_rate_);
     target_yaw_rate_ = limited_yaw.yaw_rate;
     reference_.yaw = limited_yaw.yaw;
     active_reference_phase_ = avoidance_trajectory_.reaches_goal() &&
@@ -474,7 +474,7 @@ bool OnboardControlNode::update_avoidance_reference(const SteadyTime & now, doub
     return false;
   }
   // Only autonomous trajectories need this deviation guard; obstacle-hover follows straight flight.
-  if (waypoint_flight_strategy_ == 1 &&
+  if (waypoint_task_.strategy() == 1 &&
     (vehicle_.position - reference_.position).norm() > max_reference_error_xy_)
   {
     begin_avoidance_wait(now, "轨迹跟踪误差超过现有参考误差上限");

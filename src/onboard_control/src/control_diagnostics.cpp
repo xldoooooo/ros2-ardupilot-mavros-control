@@ -113,7 +113,7 @@ void OnboardControlNode::record_control_diagnostic(
   sample.fcu_session = session_generation_;
   sample.values = {vehicle_.position.x(), vehicle_.position.y(), vehicle_.position.z(),
     vehicle_.velocity.x(), vehicle_.velocity.y(), vehicle_.velocity.z(), roll_, pitch_, yaw_};
-  sample.waypoint = static_cast<std::uint32_t>(waypoint_index_ + 1);
+  sample.waypoint = waypoint_task_.number();
   sample.mode = control_mode_;
   sample.calibration_stage = static_cast<unsigned>(calibration_stage_);
   sample.pose_valid = pose_valid_;
