@@ -38,6 +38,7 @@ add_library(dob_controller
   src/line_reference.cpp
   src/tag_search.cpp
   src/calibration_run.cpp
+  src/calibration_hold.cpp
 )
 target_include_directories(dob_controller PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>

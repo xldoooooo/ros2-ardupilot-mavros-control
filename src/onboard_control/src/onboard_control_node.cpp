@@ -2443,7 +2443,7 @@ void OnboardControlNode::publish_attitude_setpoint(
   if (calibration_.active() && calibration_.state().follow_fusion) {
     // Raw-Odin physical velocity is already rotated into the current FCU control axes.
     // Do not use the independently corrected extnav axes while yaw fusion is still pending.
-    control_vehicle.velocity.head<2>() = calibration_control_velocity_.head<2>();
+    control_vehicle.velocity.head<2>() = calibration_hold_.state().control_velocity.head<2>();
   }
   const ControlOutput output = controller_.compute(
     control_vehicle, reference_state_.current(), dt_seconds, use_acceleration_feedforward, use_output_jerk);

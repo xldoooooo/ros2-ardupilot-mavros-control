@@ -44,6 +44,7 @@
 #include <correction_interfaces/msg/tag_observation.hpp>
 #include "onboard_control/tag_search.hpp"
 #include "onboard_control/calibration_evidence.hpp"
+#include "onboard_control/calibration_hold.hpp"
 #include <correction_interfaces/srv/clear_window.hpp>
 #include <correction_interfaces/srv/start_correction.hpp>
 #include <correction_interfaces/srv/stop_correction.hpp>
@@ -264,7 +265,7 @@ private:
   /** Observe the existing calibration service and create nonblocking service clients. */
   void initialize_calibration();
   /** Keep a physical raw-Odin anchor while expressing control in the current FCU axes. */
-  bool update_calibration_hold(const SteadyTime & now, bool update_reference = true);
+  const char * update_calibration_hold(const SteadyTime & now, bool update_reference = true);
   /** Reject unsupported modes, unknown Tags and duplicates in each predicted window segment. */
   bool validate_calibration_task(const ExecuteWaypoints::Request & request, std::string & reason) const;
   /** Start exactly one owned calibration after the existing arrival gate succeeds. */
@@ -491,10 +492,7 @@ private:
   using CalibrationStart = correction_interfaces::srv::StartCorrection;
   using CalibrationStop = correction_interfaces::srv::StopCorrection;
   CalibrationEvidence calibration_evidence_;
-  Eigen::Vector2d calibration_hold_position_{Eigen::Vector2d::Zero()};
-  Eigen::Vector3d calibration_control_velocity_{Eigen::Vector3d::Zero()};
-  double calibration_hold_yaw_{0.0}, calibration_control_frame_yaw_{0.0};
-  bool calibration_hold_initialized_{false}, calibration_using_raw_velocity_{false};
+  CalibrationHold calibration_hold_;
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr calibration_odometry_subscription_;
   double calibration_timeout_seconds_{120.0};  // Entire arrival calibration including FCU fusion.
   // Set only by the ground station's SITL launcher; production keeps the real service path.
@@ -695,7 +693,6 @@ private:
   /** Drain snapshots outside flight locks on an independent, low-frequency callback group. */
   void flush_control_diagnostics();
   ReceiveDiagnostic pose_diagnostic_, velocity_diagnostic_, raw_diagnostic_;
-  const char * calibration_hold_failure_{"none"};  // Diagnostic reason only, not a control latch.
   std::array<double, 6> status_diagnostic_ms_{};
   // Keep one post-fault receive sample even when it arrives after the file flush.
   std::int64_t raw_fault_event_ns_{0};

@@ -2,10 +2,13 @@
  * @brief Exercise calibration events with explicit clocks and no node, executor or devices.
  */
 #include <chrono>
+#include <cmath>
+#include <limits>
 #include <gtest/gtest.h>
 
 #include "onboard_control/calibration_run.hpp"
 #include "onboard_control/calibration_evidence.hpp"
+#include "onboard_control/calibration_hold.hpp"
 
 namespace onboard_control
 {
@@ -276,6 +279,60 @@ TEST(CalibrationEvidence, RawClockAndBasisPreserveIndependentLimits)
   EXPECT_FALSE(evidence.raw_observation(samples.raw_time + 1s + 1ns, 12'000'000'000, 1.).raw_valid);
   EXPECT_FALSE(evidence.raw_observation(samples.raw_time, 6'000'000'000, 1.).raw_valid);
   EXPECT_FALSE(evidence.raw_observation(samples.extnav_time + 3s + 1ns, 12'000'000'000, 1.).basis.known);
+}
+
+TEST(CalibrationHold, FrameChangesKeepTheAnchorAndOnlyRebaseOnTheFirstTransfer)
+{
+  CalibrationHold hold;
+  CalibrationHold::Raw raw{{.5, -.25}, {.125, 0., .1}, Eigen::Quaterniond::Identity()};
+  VehicleKinematics vehicle;
+  vehicle.position.x() = .125;
+  vehicle.velocity.z() = .5;
+  ControlReference reference;
+  const auto initial = hold.project(raw, vehicle, 0., reference, false, true);
+  EXPECT_FALSE(initial.failure);
+  EXPECT_FALSE(initial.target);
+  EXPECT_FALSE(initial.transfer);
+  vehicle.position = {1., 2., 3.};
+  const double right_angle = std::acos(-1.) / 2.;
+  const auto first = hold.project(raw, vehicle, right_angle, reference, true, true);
+  ASSERT_TRUE(first.target);
+  ASSERT_TRUE(first.transfer);
+  EXPECT_TRUE(first.transfer->rebase);
+  EXPECT_DOUBLE_EQ(first.transfer->rotation, right_angle);
+  EXPECT_DOUBLE_EQ(first.target->position.x(), 1.);
+  EXPECT_DOUBLE_EQ(first.target->position.y(), 1.875);
+  EXPECT_DOUBLE_EQ(first.target->yaw, right_angle);
+  EXPECT_NEAR(hold.state().control_velocity.x(), 0., 1.e-15);
+  EXPECT_DOUBLE_EQ(hold.state().control_velocity.y(), .125);
+  EXPECT_DOUBLE_EQ(hold.state().control_velocity.z(), .5);
+  const auto cancel = hold.project(raw, vehicle, 0., reference, true, false);
+  EXPECT_FALSE(cancel.target);
+  ASSERT_TRUE(cancel.transfer);
+  EXPECT_FALSE(cancel.transfer->rebase);
+  EXPECT_DOUBLE_EQ(cancel.transfer->rotation, -right_angle);
+  hold.reset();
+  EXPECT_FALSE(hold.state().using_raw_velocity);
+  reference.position = {2., 3., 4.};
+  const auto next = hold.project(raw, vehicle, 0., reference, true, true);
+  ASSERT_TRUE(next.target);
+  ASSERT_TRUE(next.transfer);
+  EXPECT_TRUE(next.transfer->rebase);
+  EXPECT_EQ(next.target->position, reference.position.head<2>());
+}
+
+TEST(CalibrationHold, InvalidRawPreservesDiagnosticOrderWithoutActivatingVelocity)
+{
+  CalibrationHold hold;
+  const double invalid = std::numeric_limits<double>::quiet_NaN();
+  CalibrationHold::Raw raw{{invalid, 0.}, {0., invalid, 0.}, Eigen::Quaterniond(0., 0., 0., 0.)};
+  const auto failure = [&] {return hold.project(raw, {}, 0., {}, true, true).failure;};
+  EXPECT_STREQ(failure(), "calibration_raw_xy_nonfinite");
+  raw.position.setZero();
+  EXPECT_STREQ(failure(), "calibration_raw_velocity_nonfinite");
+  raw.body_velocity.setZero();
+  EXPECT_STREQ(failure(), "calibration_raw_quaternion_invalid");
+  EXPECT_FALSE(hold.state().using_raw_velocity);
 }
 }  // namespace
 }  // namespace onboard_control

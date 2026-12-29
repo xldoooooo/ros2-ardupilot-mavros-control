@@ -251,9 +251,9 @@ void OnboardControlNode::flush_control_diagnostics()
           std::chrono::system_clock::now().time_since_epoch()).count(),
         samples.extnav ? samples.extnav->revision : 0,
         vehicle_.position, reference.position, vehicle_.velocity, samples.velocity,
-        calibration_control_velocity_, samples.pose.pose,
+        calibration_hold_.state().control_velocity, samples.pose.pose,
         std::chrono::duration<double>(now - run.started).count(), yaw_, reference.yaw,
-        calibration_control_frame_yaw_, run.stable_since == SteadyTime{} ? 0.0 :
+        calibration_hold_.state().frame_yaw, run.stable_since == SteadyTime{} ? 0.0 :
         milliseconds(run.stable_since) / 1000.0,
         {milliseconds(last_pose_time_), milliseconds(last_velocity_time_),
           milliseconds(samples.pose_time), milliseconds(samples.velocity_time),

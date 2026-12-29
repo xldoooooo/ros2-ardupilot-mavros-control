@@ -68,69 +68,36 @@ void OnboardControlNode::initialize_calibration()
 }
 
 /** Preserve physical error in raw Odin, then rotate it into the FCU's evolving local frame. */
-bool OnboardControlNode::update_calibration_hold(const SteadyTime & now, const bool update_reference)
+const char * OnboardControlNode::update_calibration_hold(const SteadyTime & now, const bool update_reference)
 {
   const auto & samples = calibration_evidence_.samples();
-  // Keep the original checks and order; retain the reason only for a terminal failure snapshot.
-  const auto invalid = [this](const char * reason) {
-      calibration_hold_failure_ = reason;
-      return false;
-    };
-  if (!pose_valid_ || !std::isfinite(yaw_)) {return invalid("calibration_fcu_pose_invalid");}
-  if (!samples.raw) {return invalid("calibration_raw_missing");}
+  // Only a terminal failure is logged by the caller.
+  if (!pose_valid_ || !std::isfinite(yaw_)) {return "calibration_fcu_pose_invalid";}
+  if (!samples.raw) {return "calibration_raw_missing";}
   if (std::chrono::duration<double>(now - samples.raw_time).count() > pose_timeout_seconds_) {
-    return invalid("calibration_raw_stale");
+    return "calibration_raw_stale";
   }
   const auto & odometry = *samples.raw;
   if (odometry.header.frame_id != "odom" || odometry.child_frame_id != "fcu") {
-    return invalid("calibration_raw_frame");
+    return "calibration_raw_frame";
   }
   const auto & p = odometry.pose.pose.position;
   const auto & q = odometry.pose.pose.orientation;
   const auto & v = odometry.twist.twist.linear;
-  const Eigen::Vector2d raw_position(p.x, p.y);
-  const Eigen::Vector3d body_velocity(v.x, v.y, v.z);
-  Eigen::Quaterniond raw_attitude(q.w, q.x, q.y, q.z);
-  if (!raw_position.allFinite()) {return invalid("calibration_raw_xy_nonfinite");}
-  if (!body_velocity.allFinite()) {return invalid("calibration_raw_velocity_nonfinite");}
-  if (!raw_attitude.coeffs().allFinite() || !std::isfinite(raw_attitude.squaredNorm()) ||
-    raw_attitude.squaredNorm() <= 0.0)
-  {
-    return invalid("calibration_raw_quaternion_invalid");
+  const CalibrationHold::Raw raw{{p.x, p.y}, {v.x, v.y, v.z}, Eigen::Quaterniond(q.w, q.x, q.y, q.z)};
+  const auto step = calibration_hold_.project(raw, vehicle_, yaw_, reference_state_.current(),
+    calibration_.state().follow_fusion, update_reference);
+  if (step.failure) {return step.failure;}
+  if (step.target) {
+    reference_state_.follow_calibration(step.target->position, step.target->yaw);
   }
-  raw_attitude.normalize();
-  const auto raw_rotation = raw_attitude.toRotationMatrix();
-  const double raw_yaw = std::atan2(raw_rotation(1, 0), raw_rotation(0, 0));
-  const double frame_yaw = normalize_angle(yaw_ - raw_yaw);
-  const Eigen::Rotation2Dd raw_to_fcu(frame_yaw);
-  if (!calibration_hold_initialized_) {
-    // Preserve the existing hover error, not the vehicle's slightly displaced current position.
-    const auto & reference = reference_state_.current();
-    calibration_hold_position_ = raw_position + raw_to_fcu.inverse() *
-      (reference.position - vehicle_.position).head<2>();
-    calibration_hold_yaw_ = normalize_angle(raw_yaw + reference.yaw - yaw_);
-    calibration_control_frame_yaw_ = frame_yaw;
-    calibration_hold_initialized_ = true;
-  }
-  if (calibration_.state().follow_fusion) {
-    // Translation/yaw estimator changes move the coordinate representation, never the anchor.
-    if (update_reference) {
-      const Eigen::Vector2d horizontal = vehicle_.position.head<2>() +
-        raw_to_fcu * (calibration_hold_position_ - raw_position);
-      reference_state_.follow_calibration(
-        horizontal, normalize_angle(yaw_ + calibration_hold_yaw_ - raw_yaw));
-    }
-    const Eigen::Vector3d raw_velocity = raw_rotation * body_velocity;
-    calibration_control_velocity_ = vehicle_.velocity;
-    calibration_control_velocity_.head<2>() = raw_to_fcu * raw_velocity.head<2>();
-    controller_.rotate_horizontal_frame(normalize_angle(frame_yaw - calibration_control_frame_yaw_));
-    if (!calibration_using_raw_velocity_) {
-      controller_.rebase_horizontal_velocity(calibration_control_velocity_.head<2>());
-      calibration_using_raw_velocity_ = true;
+  if (step.transfer) {
+    controller_.rotate_horizontal_frame(step.transfer->rotation);
+    if (step.transfer->rebase) {
+      controller_.rebase_horizontal_velocity(calibration_hold_.state().control_velocity.head<2>());
     }
   }
-  calibration_control_frame_yaw_ = frame_yaw;
-  return true;
+  return nullptr;
 }
 
 /** Validate the complete proposed window sequence before accepting any flight task. */
@@ -233,8 +200,7 @@ void OnboardControlNode::start_waypoint_calibration(const SteadyTime & now)
   }
   calibration_.begin(now, {status.service_instance_id, extnav.odin_session_id, status.window_revision},
     extnav.revision, get_clock()->now().nanoseconds(), waypoint_task_.number());
-  calibration_hold_initialized_ = false;
-  calibration_using_raw_velocity_ = false;
+  calibration_hold_.reset();
   reference_state_.hold_target();
   const auto & run = calibration_.state();
   set_status_message(run.detail);
@@ -340,9 +306,9 @@ void OnboardControlNode::update_waypoint_calibration(const SteadyTime & now, dou
     }
     if (run.stage == CalibrationStage::kStart && !calibration_start_future_.valid()) {
       // Capture the raw-frame anchor before any service can apply a correction.
-      if (!update_calibration_hold(now)) {
+      if (const char * failure = update_calibration_hold(now)) {
         if (calibration_.timed_out(now, CalibrationEvidence::kStatusTimeout)) {
-          record_control_diagnostic(calibration_hold_failure_, true, now);
+          record_control_diagnostic(failure, true, now);
           fail("原始Odin位姿/速度不可用，无法固定校准悬停点");
         }
         return;
@@ -389,8 +355,8 @@ void OnboardControlNode::update_waypoint_calibration(const SteadyTime & now, dou
   if (run.follow_fusion && !calibration_evidence_.velocity_ready(now, pose_timeout_seconds_)) {
     fail("修正后 extnav 速度不可用，无法安全衔接飞控融合"); return;
   }
-  if (!update_calibration_hold(now)) {
-    record_control_diagnostic(calibration_hold_failure_, true, now);
+  if (const char * failure = update_calibration_hold(now)) {
+    record_control_diagnostic(failure, true, now);
     fail("原始Odin位姿/速度无效或超时，无法保持校准悬停点"); return;
   }
   if (!calibration_evidence_.applied(run)) {return;}
@@ -441,7 +407,7 @@ void OnboardControlNode::stop_waypoint_calibration()
     calibration_.stop();
     return;
   }
-  if (calibration_using_raw_velocity_) {
+  if (calibration_hold_.state().using_raw_velocity) {
     // A pose callback can precede cancellation but follow the last control tick.
     // Reframe history without overwriting a new hover reference; stale raw must not block cancel.
     update_calibration_hold(SteadyClock::now(), false);
@@ -449,8 +415,7 @@ void OnboardControlNode::stop_waypoint_calibration()
       controller_.rebase_horizontal_velocity(vehicle_.velocity.head<2>());
     }
   }
-  calibration_using_raw_velocity_ = false;
-  calibration_hold_initialized_ = false;
+  calibration_hold_.reset();
   calibration_.stop();
   if (calibration_stop_client_->service_is_ready()) {
     auto request = std::make_shared<CalibrationStop::Request>();
