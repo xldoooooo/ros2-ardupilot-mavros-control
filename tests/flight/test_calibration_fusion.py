@@ -240,7 +240,8 @@ def test_unrelated_job_while_applying(calibration_node, stream, bridge_first):
 @pytest.mark.parametrize("avoidance_node,delivery,hold", [
     ({"waypoint_hold_seconds": hold, "pose_timeout_seconds": .5, "status_frequency": 50.}, case, hold)
     # The short paired replay exposes a rollback hidden between consecutive control ticks.
-    for case, hold in (("repeat", .6), ("pair", .3), ("future", .3), ("backlog", .6), ("backlog", .3))
+    for case, hold in (("repeat", .6), ("pair", .3), ("future", .3), ("backlog", .6),
+                       ("backlog", .3), ("leading-backlog", .3))
 ], indirect=["avoidance_node"])
 @pytest.mark.parametrize("stream", ["pose", "velocity_local", "pose_fcu", "velocity_fcu"])
 def test_one_repeated_post_ack_sample(calibration_node, monkeypatch, stream, delivery, hold):
@@ -253,6 +254,8 @@ def test_one_repeated_post_ack_sample(calibration_node, monkeypatch, stream, del
     publisher, = [p for p in h.node.publishers if p.topic_name.endswith("/" + stream)]
     send = publisher.publish
     frozen = h.node.get_clock().now().nanoseconds
+    # A leading clock must still advance for the duration of the dwell.
+    lead_ns = 400_000_000 if delivery == "leading-backlog" else 0
     delivered = 0
 
     def repeated(message):
@@ -268,15 +271,16 @@ def test_one_repeated_post_ack_sample(calibration_node, monkeypatch, stream, del
             stamp += 1_000_000
         elif delivery == "future":
             stamp = h.node.get_clock().now().nanoseconds + 120_000_000_000
-        elif delivery == "backlog":
-            stamp += delivered * 1_000_000
+        elif delivery in ("backlog", "leading-backlog"):
+            stamp += lead_ns + delivered * 1_000_000
         packet.header.stamp = Time(nanoseconds=stamp).to_msg()
         send(packet)
 
     with monkeypatch.context() as patch:
         patch.setattr(publisher, "publish", repeated)
         h.external_x = 0.
-        h.spin(hold + .25)
+        # Let the slow source exceed the existing timeout before restoring a current stream.
+        h.spin(hold + .25 + lead_ns * 1.e-9)
         held = h.status[-1].waypoint_index
     assert delivered > 1
     recovery = h.node.get_clock().now()
