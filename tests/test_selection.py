@@ -2,6 +2,7 @@
 
 import ast
 from pathlib import Path
+import re
 import subprocess
 
 import pytest
@@ -153,6 +154,21 @@ def test_tracked_product_sources_have_an_impact_rule() -> None:
     assert run.select_groups(product)[1] == []
 
 
+def test_each_control_test_change_selects_its_registered_native_target():
+    """按 CMake 的实际源文件归属核对原生组，含一个目标内的多个业务模块。"""
+    cmake = (run.ROOT / "src/onboard_control/CMakeLists.txt").read_text()
+    targets = re.findall(r"ament_add_gtest\((\w+)\s+([^)]+)\)", cmake)
+    assert targets
+    for target, files in targets:
+        for source in files.split():
+            if not source.startswith("test/"):
+                continue
+            selected, unknown = run.select_groups(["src/onboard_control/" + source])
+            assert not unknown
+            command, = [cmd for cmd in run.commands(selected, []) if cmd[0] == "ctest"]
+            assert re.fullmatch(command[-1], target), (source, target, command)
+
+
 def test_partial_cpp_registration_cannot_pass_as_complete(monkeypatch) -> None:
     """旧构建只注册部分所选套件时，禁止直接执行并报告成功。"""
     calls = []
@@ -191,6 +207,7 @@ def test_plan_collects_only_selected_directories_and_cpp_suites() -> None:
     assert "test_waypoint_arrival_tracker" in waypoint[1][-1]
     assert "test_avoidance_trajectory" in waypoint[1][-1]
     assert "test_line_reference" in waypoint[1][-1]
+    assert "test_calibration_state" in waypoint[1][-1]
     assert "test_dob_controller" not in waypoint[1][-1]
 
 
