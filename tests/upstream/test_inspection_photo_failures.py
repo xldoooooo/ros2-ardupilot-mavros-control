@@ -19,10 +19,10 @@ def _media(index=0, state="ready", *, ticket=8, **changes):
     }
 
 
-def _land(projector, ticket=8, *, waypoints=None):
+def _land(projector, ticket=8, *, waypoints=None, points=(23, 11)):
     """两轮复用同样的业务点号，只有票和命令 ID 不同。"""
     command = f"round-{ticket}"
-    projector.begin_mission(ticket, "inspection", (23, 11), source_id="gui", aircraft_id="A",
+    projector.begin_mission(ticket, "inspection", points, source_id="gui", aircraft_id="A",
                             command_id=command, waypoints=waypoints)
     projector.observe_result(CommandResult(ticket, ticket, "waypoints", True, "完成"))
     projector.begin_landing(ticket + 1, command)
@@ -133,3 +133,25 @@ def test_calibration_or_an_available_replacement_is_not_a_failed_photo(inspectio
         records += (_media(2, variant="rebuilt"),)
     projector.observe_ground_media(records)
     assert [p["uavStatus"] for p in sent] == ["07", "08"]
+
+
+def test_later_failures_share_one_mission_lookup():
+    """首图迟到时，后续失败点增多不能增加完整目录遍历次数。"""
+    class Catalog(tuple):
+        scans = 0
+
+        def __iter__(self):
+            self.scans += 1
+            return super().__iter__()
+
+    def scans(last):
+        sent = []
+        projector = UpstreamStatusProjector(lambda: "UAV", lambda p: not sent.append(p), EventLog())
+        _land(projector, points=tuple(range(1, last + 1)))
+        failures = [_media(i, "missing") for i in range(2, last + 1)]
+        records = Catalog((_media(), _media(1, "retry"), *failures))
+        projector.observe_ground_media(records)
+        assert [p["uavStatus"] for p in sent] == ["07", "0D"]
+        return records.scans
+
+    assert scans(100) == scans(2)
