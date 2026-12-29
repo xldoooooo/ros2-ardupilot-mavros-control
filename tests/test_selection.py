@@ -119,6 +119,9 @@ def test_line_changes_include_shared_camera_consumers(path):
 
 @pytest.mark.parametrize("path,upload,media", [
     ("ground_station_core/ros_controller.py", True, False),
+    ("ground_station_core/command_codec.py", True, False),
+    ("ground_station_core/command_results.py", True, False),
+    ("ground_station_core/control_lease.py", True, False),
     ("ground_station_core/waypoint_io.py", True, False),
     ("ground_station_core/models.py", True, True),
     ("ground_station_core/event_log.py", False, True),

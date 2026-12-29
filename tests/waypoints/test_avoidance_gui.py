@@ -8,6 +8,7 @@ import pytest
 
 from ground_station_core.config import INTERFACE_VERSION
 from ground_station_core.models import FlightMode, VehicleSnapshot
+from ground_station_core.command_transport import CommandEndpoints, ServiceEndpoint
 from ground_station_core.ros_controller import GroundStationRosController
 from ground_station_core.upstream.mapping import parse_command
 from tests.support.qt import _close_window, _operational_snapshot, _window
@@ -126,15 +127,14 @@ def test_takeoff_transport_preserves_all_lock_fields() -> None:
     controller._state._last_status_time = time.monotonic()
     controller.enable_control()
     ticket = controller.request_takeoff(0.7, 2, 3, 1)
-    pending = {}
-    controller._process_one_command({
-        "node": SimpleNamespace(get_clock=lambda: SimpleNamespace(
+    transport = controller._command_transport(CommandEndpoints(
+        node=SimpleNamespace(get_clock=lambda: SimpleNamespace(
             now=lambda: SimpleNamespace(to_msg=lambda: object())
         )),
-        "clients": {"flight": client},
-        "FlightCommand": SimpleNamespace(Request=Request),
-    }, pending)
-    assert ticket in pending
+        flight=ServiceEndpoint(client, Request),
+    ))
+    transport.send_one()
+    assert ticket in transport.pending_deadlines()
     request = requests[0]
     assert (request.command, request.value) == (1, 0.7)
     assert (request.flight_strategy, request.reference_generator, request.tracking_controller) == (2, 3, 1)
