@@ -410,7 +410,10 @@ OnboardControlNode::OnboardControlNode(const rclcpp::NodeOptions & options)
   control_timer_ = create_wall_timer(
     control_period, std::bind(&OnboardControlNode::control_tick, this),
     control_callback_group_);
-  status_timer_ = create_wall_timer(status_period, std::bind(&OnboardControlNode::status_tick, this));
+  // A status publish can stall after both locks are released. Keep the default group runnable.
+  status_callback_group_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+  status_timer_ = create_wall_timer(
+    status_period, std::bind(&OnboardControlNode::status_tick, this), status_callback_group_);
   initialize_control_diagnostics();
   initialize_tracking_diagnostics();
 

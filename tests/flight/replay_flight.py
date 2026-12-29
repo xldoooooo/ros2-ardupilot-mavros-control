@@ -246,6 +246,7 @@ def test_f4_status_stall_vs_real_state_loss(delay_ms, publish_delay_library, tmp
     assert len(samples) >= 2 and gap_ms < 2000  # Native State timeout, distinct from pose timeout.
     assert outputs > 0 and status.local_position_valid and status.lease_active
     assert not modes and status.controller_active, status.failsafe_reason
+    assert start <= int(observed["entered_steady_ns"]) <= end
 
 
 @pytest.mark.parametrize("release", [False, True], ids=["expired", "released"])

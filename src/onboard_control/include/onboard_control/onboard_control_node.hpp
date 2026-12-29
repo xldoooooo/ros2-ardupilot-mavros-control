@@ -647,6 +647,7 @@ private:
 
   rclcpp::TimerBase::SharedPtr control_timer_;
   rclcpp::TimerBase::SharedPtr status_timer_;
+  rclcpp::CallbackGroup::SharedPtr status_callback_group_;  // Do not exclude FCU State during DDS writes.
   rclcpp::CallbackGroup::SharedPtr control_callback_group_;
 };
 
