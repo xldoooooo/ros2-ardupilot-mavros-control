@@ -51,6 +51,7 @@ class UploadQueue:
         for name in ('manifests', 'acks'):
             (self.root / name).mkdir(exist_ok=True)
         self._blocked_sessions = set()
+        self._unverified_paths = set()
         self._legacy_mismatches = {}
         for record in self._read_records(check_index=True):
             if record['state'] == 'uploading' and self._can_process(record):
@@ -63,12 +64,14 @@ class UploadQueue:
         self._registered_sessions = set()
         for record in records:
             self._track_record(record)
-        foreign = {r.get('session_id') for r in records
-                   if r.get('aircraft_id') not in (None, '', self.aircraft_id)}
+        # Do not hash malformed fields before the legacy reader reports the first bad row.
+        foreign = {r['session_id'] for r in records if isinstance(r.get('session_id'), str)
+                   and r.get('aircraft_id') not in (None, '', self.aircraft_id)}
         # An unlabelled original or event alone is not evidence for the current profile.
         if foreign or any(not r.get('aircraft_id') and (r.get('path') or r.get('event')) for r in records):
-            local = {r.get('session_id') for r in records if r.get('aircraft_id') == self.aircraft_id}
-            foreign.update(r.get('session_id') for r in records if r.get('session_id') not in local)
+            local = {r['session_id'] for r in records if isinstance(r.get('session_id'), str)
+                     and r.get('aircraft_id') == self.aircraft_id}
+            foreign.update(self._registered_sessions - local)
         if not foreign:
             # A single profile needs no session/path index. Do not pre-empt legacy row errors.
             self._blocked_sessions = set()
@@ -79,8 +82,9 @@ class UploadQueue:
         self._blocked_sessions = foreign
         # enqueue() stores resolved paths. A new recording may reuse an older profile's
         # filename before that profile's retention timer expires.
-        self._blocked_paths = {r['path'] for r in records if r.get('session_id') in foreign
-                               and r.get('path') and r.get('state') != 'cache_deleted'}
+        self._blocked_paths = {r['path'] for r in records if isinstance(r.get('session_id'), str)
+                               and r['session_id'] in foreign and isinstance(r.get('path'), str)
+                               and r['path'] and r.get('state') != 'cache_deleted'}
 
     def _track_record(self, record):
         """Track registered sessions and every live reference to their originals."""
@@ -102,8 +106,9 @@ class UploadQueue:
             return False
         if not self._blocked_sessions:
             return True
-        return (record.get('session_id') not in self._blocked_sessions
-                and record.get('path') not in self._blocked_paths)
+        session, path = record.get('session_id'), record.get('path')
+        return not (isinstance(session, str) and session in self._blocked_sessions
+                    or isinstance(path, str) and path in self._blocked_paths)
 
     def _unchanged(self, version):
         """total_changes tracks this connection. data_version covers commits by other queues."""
@@ -191,11 +196,22 @@ class UploadQueue:
         records = [json.loads(row[0]) for row in rows]
         if check_index:
             # Only called during construction or under the outer queue lock.
-            valid = all(self._indexable(record) and record['id'].encode() == row[1]
-                        for row, record in zip(rows, records))
+            valid, unverified = True, set()
+            for row, record in zip(rows, records):
+                if self._indexable(record) and record['id'].encode() == row[1]:
+                    continue
+                valid = False
+                # Distinct SQL rows can look like one path reference after deduplication by id.
+                if isinstance(record, dict) and record.get('state') != 'cache_deleted':
+                    path = record.get('path')
+                    if isinstance(path, str) and path:
+                        unverified.add(path)
         records.sort(key=lambda row: row['created_at'])
         if check_index:
             self._identify_owners(records)
+            if unverified and unverified != self._unverified_paths:
+                logging.warning('媒体队列主键无法核对，已暂停受影响原片的清理')
+            self._unverified_paths = unverified
             # total_changes does not decrease on rollback. Never reuse an uncommitted view.
             self._owner_version = None if self.db.in_transaction else version
             self._index_version = self._owner_version if valid else None
@@ -560,7 +576,7 @@ class UploadQueue:
             with self.db:
                 self.db.execute('BEGIN IMMEDIATE')
                 self._refresh_owners()
-                if not self._can_process(record):
+                if not self._can_process(record) or record.get('path') in self._unverified_paths:
                     return False
                 row = self.db.execute('SELECT data FROM uploads WHERE id=?', (record['id'],)).fetchone()
                 if not row or json.loads(row[0]) != record:
