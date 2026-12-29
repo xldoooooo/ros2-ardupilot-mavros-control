@@ -95,25 +95,56 @@ $csv = "$runs\$name.csv"
 
 ### Win64 静态草莓 Nanite
 
-带缓存的展示包用 `ExploreNanite.cmd`，原光栅入口 `ExploreRaster.cmd` 可作对照。两者都可加 `-ExploreDefaults -SiteMaximum -SiteFullLights -Site=fuyang -Airframe=04`。开关 `-FarmNanitePlants` 只作用于本地整厂光栅中静止草莓的前两档。关节开始运动时，组件使用完整回退网格和当前场地的形变材质。灯管投影仍取完整网格。硬件光追、外部回放和科研路径不启用。
+带缓存的展示包用 `ExploreNanite.cmd`，原光栅入口 `ExploreRaster.cmd` 可作对照。硬件光追入口为 `ExploreHardware.cmd`，加 `-FarmNanitePlants` 对照静态植株 Nanite。开关只作用于本地整厂静止草莓的前两档。关节开始运动时，组件使用完整回退网格和当前场地的形变材质。灯管投影仍取完整网格。外部回放和科研路径不启用。
 
 用新的 `$runs` 批次，先按上文备好 `data`，令 `$run` 指向本仓 `StrawberrySim/Source/run.ps1`。改过静态材质图时先用独立轮次 `-Materials -Options @('-StillMaterials')` 重建材质。按下列顺序在 HZ 构建。
 
 ```powershell
 foreach ($site in 'fuyang','jiande') {
+  foreach ($vigor in '0.5','1') {
+    $id = "bake-$site-" + $vigor.Replace('.', '')
     $opts = @('-Explore','-ExploreDefaults','-FarmRaster','-noraytracing','-FarmNanitePlants',
-        "-Site=$site",'-Airframe=04','-SiteMaximum','-SiteFullLights','-BenchScale=100',
+        "-Site=$site",'-Airframe=04','-SiteMaximum',"-BenchVigor=$vigor",'-BenchScale=100',
         '-FarmBenchmark=free','-BenchFrom=33.3','-BenchDuration=0.36','-BenchCaptureFPS=30',
-        "-UserDir=$runs\bake-$site-user")
-    & $run -Runs $runs -Name "bake-$site" -Capture -PlantCache -Options $opts
-    if ($LASTEXITCODE) { throw "Bake failed for $site" }
+        "-UserDir=$runs\$id-user")
+    & $run -Runs $runs -Name $id -Capture -PlantCache -Options $opts
+    if ($LASTEXITCODE) { throw "Bake failed for $id" }
+  }
 }
-& $run -Runs $runs -Name R92S -Package Win64 -WinShipping -PlantCache -Options @('-Sample','-Explore','-Sites')
+& $run -Runs $runs -Name R93 -Package Win64 -WinShipping -PlantCache -Options @('-Sample','-Explore','-Sites')
 ```
 
-`-PlantCache` 在预检后临时将 `Content/Farm/PlantCache` 联接到本批次的 `PlantCache-v2`。串行执行，退出时解除联接，生成的网格不进 Git。关节编号位于 UV1.x，禁止自动生成光照贴图覆盖 UV1。静态材质只对 UV3.y 的离散表面编号取整。花果筛选后按完整顶点、索引与果皮槽匹配缓存，缺项按原网格绘制。细节页按共享模板常驻，避免转弯时叶片延迟出现。更改烘焙规则时更新缓存目录、资产名前缀和脚本校验。用 `-FarmGrowthAudit` 查 `plant-meshes.csv` 的候选、有效网格和回退数，另查 `growth.csv` 与 `crop-batches.csv`。网格命中数不代表逐帧可见数。
+`-PlantCache` 在预检后临时将 `Content/Farm/PlantCache` 联接到本批次的 `PlantCache-v3`。串行执行，退出时解除联接，生成的网格不进 Git。关节编号位于 UV1.x，禁止自动生成光照贴图覆盖 UV1。静态材质只对 UV3.y 的离散表面编号取整。花果筛选后按完整顶点、索引与果皮槽匹配缓存，缺项按原网格绘制。细节页按共享模板常驻，避免转弯时叶片延迟出现。更改烘焙规则时更新缓存目录、资产名前缀和脚本校验。用 `-FarmGrowthAudit` 查 `plant-meshes.csv` 的候选、有效网格和回退数，另查 `growth.csv` 与 `crop-batches.csv`。网格命中数不代表逐帧可见数。
+
+v3 按原常规植株的方式构建，不额外生成植株 Lumen 表面缓存卡片。这样跟飞下洗引起批次变动时不会反复重绘这些卡片。保留刚性场地缓存、植株命中点着色和完整回退几何。可在 `crop-batches.csv` 查看 `instance_cards`（按实例展开的卡片总数），整厂草莓应为 0。旧 v2 模板需重烘。
 
 整厂光栅主视图沿灯轨以整像素移动投影。Nanite 入口允许静止灯管、槽沿的投影复用上一张深度图的交叠区域。逐行核对投影参数、位置、网格缓冲和每个实例的变换，形变或不匹配即重画整行。进入新列的三角形整簇重画。飞机、顶灯方向、额外相机始终重画。当前关节位移和最长加权力臂限定形变投影范围。用 `-NoFarmScroll` 关闭这两项，用 `-NoFarmMotionBounds` 仅关闭范围收紧。对照时保持 `-FarmNanitePlants`，不要改灯档、回放或内部分辨率。
+
+### 硬件光追对照
+
+本地 `-FarmBenchmark` 可用 `-BenchVigor=1` 调整展示茂盛度，范围 0 到 1，省略时仍校验 0.5。先匹配原场地和回放，再调整植被、计算照明。每米 5 株不变。补光 100%、顶灯 40% 用默认灯档，勿加 `-SiteFullLights`。基准外用布局编辑器调茂盛度。
+
+光追 Nanite 要求 `r.RayTracing.Nanite.Mode=0`，光追代理共享唯一的完整几何层级且三角形数与源网格相同。缺少缓存或不满足条件时保留常规网格。主视图的 `-FarmHardwareOcclusion` 独立控制实例剔除，保留光追场景的屏外投影物。`-FarmAsyncBuild` 在支持的设备上将加速结构构建放到异步计算队列，形变范围、位移阈值和每实例更新不变。两项均需显式启用。
+
+```powershell
+$base = @('-Explore','-ExploreDefaults','-ExploreTiming','-ExploreViewTrace','-NoScreenMessages',
+    '-ForceRes','-ResX=3840','-ResY=2160','-Site=fuyang','-Airframe=04','-SiteMaximum',
+    '-Bench4K','-BenchScale=100','-BenchVigor=1','-FarmBenchmark=free','-BenchFrom=31','-BenchDuration=5')
+foreach ($id in 'raster','rasterN','hardware','hardwareN') {
+    $opts = $base + "-UserDir=$runs\$id-user"
+    if ($id.StartsWith('raster')) { $opts += @('-FarmRaster','-noraytracing') }
+    else { $opts += '-FarmHardware' }
+    if ($id.EndsWith('N')) { $opts += '-FarmNanitePlants' }
+    & $run -Runs $runs -Name $id -Game R93 -Window -Measure -Options $opts
+    if ($LASTEXITCODE) { throw "Failed $id" }
+}
+```
+
+实显须处于交互桌面并记录前台焦点。高 DPI 屏在每轮独立 UserDir 的 `Saved/Config/Windows/Engine.ini` 中设 `[/Script/Engine.UserInterfaceSettings]` 下的 `bAllowHighDpiWhenUnattended=True`，核对 `explore-views.csv`。跟飞用 `-FarmBenchmark=follow -BenchFrom=8`。同机位另开离屏进程，去掉 `-Window -Measure`，指定相同的起点、短时长、`-BenchCaptureFPS=60 -FarmGrowthAudit`。计时不要混入读回。开发版分项耗时用 `-Capture -FarmTiming`，查 `passes.csv` 的 FarmOrdinal 与路线 ordinal 加一对齐。最高档茂盛度 1 的短段保留独立统计，原 64 秒验收口径不变。
+
+带缓存的包用 `ExploreHardwareNanite.cmd` 启动，等同 `ExploreHardware.cmd -FarmNanitePlants -ExploreGrid32 -FarmAsyncBuild -SiteMotionBatch=1`。保留用户保存的画质和布局。UE 5.9 在实例数改变时会重建整批动态光追几何。每批只放一个需独立形变的植株簇，限制反复重建造成的显存峰值。静止批次、形变范围与位移阈值不变。需对照原分批时，从原光追入口带前三个参数启动。
+
+单独加 `-ExploreGrid32` 可细化命中点光源网格，无需计时，不改探针间距、光线采样数和反射分辨率。Windows 展示计时另可单独试 `-ExploreAsyncLumen`、`-ExploreSortTraceTiles`、`-ExploreTraceGroup16`、`-ExploreAsyncLightSamples` 或 `-ExploreReflectionTiles4`。在 `explore-cvars.csv` 核实工作队列与分组，结合 GPU 总耗时判断收益。
 
 ### 诊断开关
 

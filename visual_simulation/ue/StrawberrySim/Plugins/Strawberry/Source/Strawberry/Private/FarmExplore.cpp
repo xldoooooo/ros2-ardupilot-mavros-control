@@ -526,6 +526,9 @@ void FFarmExplore::Start()
                 Show(EFarmPage::Scenes);
                 return Notice(Error);
             }
+            // Keep matching the distributed recording against its original layout.
+            // Apply presentation changes before either lighting or crop construction.
+            if (Benchmark) ApplyBenchmarkVigor(*Next);
             if (CheckMode == TEXT("site") && !FFarmFilm::Bind(FCommandLine::Get(), *Next))
                 return Farm.Stop(false);
             if (External)

@@ -58,7 +58,7 @@ if ($Options -match '^-FarmBakePlants\b') { throw 'Use -PlantCache for a reserve
 if ($PlantCache) {
     $Link = $null
     $Assets = @()
-    $Cache = Join-Path $Runs 'PlantCache-v2'
+    $Cache = Join-Path $Runs 'PlantCache-v3'
     $Mount = Join-Path $Project 'Content\Farm\PlantCache'
     if ($Game -or !($Capture -xor ($Package -eq 'Win64')) -or
         ($Capture -and $Options -notcontains '-FarmNanitePlants')) {
@@ -70,7 +70,7 @@ if ($PlantCache) {
         if (!$Item.PSIsContainer -or $Item.LinkType) { throw 'Invalid plant cache directory' }
         $Assets = @(Get-ChildItem -LiteralPath $Cache -Force)
         foreach ($Asset in $Assets) {
-            if ($Asset.PSIsContainer -or $Asset.LinkType -or $Asset.Name -notmatch '^Plant_v2_[a-f0-9]{64}\.uasset$') {
+            if ($Asset.PSIsContainer -or $Asset.LinkType -or $Asset.Name -notmatch '^Plant_v3_[a-f0-9]{64}\.uasset$') {
                 throw "Unexpected plant cache entry $($Asset.Name)"
             }
         }
@@ -298,7 +298,10 @@ if ($Package) {
                 }
                 Copy-Item "$Project\Source\Explore.cmd" $Root
                 Copy-Item "$Project\Source\ExploreRaster.cmd" $Root
-                if ($PlantCache) { Copy-Item "$Project\Source\ExploreNanite.cmd" $Root }
+                if ($PlantCache) {
+                    Copy-Item "$Project\Source\ExploreNanite.cmd" $Root
+                    Copy-Item "$Project\Source\ExploreHardwareNanite.cmd" $Root
+                }
                 Copy-Item "$Project\Source\ExploreHardware.cmd" $Root
                 Copy-Item "$Project\Content\Explore\OFL.txt" "$Root\Explore-Fonts.txt"
             }

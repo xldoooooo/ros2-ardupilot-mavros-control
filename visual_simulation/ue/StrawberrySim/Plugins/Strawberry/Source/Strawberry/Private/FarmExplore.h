@@ -113,6 +113,7 @@ private:
     friend class FFarmTour;
     TSharedPtr<class FFarmBenchmark> Benchmark;
     bool PrepareBenchmark();
+    void ApplyBenchmarkVigor(FFarmSite& Next) const;
     void UpdateBenchmark();
     FFarmSpotlight Spotlight;
     TSharedPtr<class FFarmDimmerCheck> Dimmer;

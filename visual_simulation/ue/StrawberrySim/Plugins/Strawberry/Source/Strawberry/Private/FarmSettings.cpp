@@ -199,11 +199,14 @@ void FFarmSettings::ApplyRendering() const
     if (FParse::Param(Cmd, TEXT("Explore")) && !FParse::Param(Cmd, TEXT("Research")) &&
         FParse::Value(Cmd, TEXT("ExploreProbeUpdates="), Updates) && Updates >= 8 && Updates <= 350)
         Set(TEXT("r.Lumen.ScreenProbeGather.RadianceCache.NumProbesToTraceBudget"), Updates);
+    // Refine the hit-lighting light list without changing its world extent,
+    // light budget, sample count or the saved quality preset.
+    if (FParse::Param(Cmd, TEXT("Explore")) && !FParse::Param(Cmd, TEXT("Research")) &&
+        FParse::Param(Cmd, TEXT("ExploreGrid32")))
+        Set(TEXT("r.Forward.WorldLightGrid.Resolution"), 32);
     // Keep diagnostic overrides separate from the optional viewer budget.
     if (FParse::Param(Cmd, TEXT("ExploreTiming")))
     {
-        if (FParse::Param(Cmd, TEXT("ExploreGrid32")))
-            Set(TEXT("r.Forward.WorldLightGrid.Resolution"), 32);
 #if PLATFORM_WINDOWS
         // Per-process work ordering trials for the opt-in Windows viewer.
         if (!GIsEditor && FParse::Param(Cmd, TEXT("Explore")) && !FParse::Param(Cmd, TEXT("Research")))
@@ -214,6 +217,10 @@ void FFarmSettings::ApplyRendering() const
                 Set(TEXT("r.Lumen.AsyncCompute"), 1);
             if (FParse::Param(Cmd, TEXT("ExploreTraceGroup16")))
                 Set(TEXT("r.MegaLights.TraceCompaction.ThreadGroupSize"), 16);
+            if (FParse::Param(Cmd, TEXT("ExploreAsyncLightSamples")))
+                Set(TEXT("r.MegaLights.AsyncCompute.GenerateSamples"), 1);
+            if (FParse::Param(Cmd, TEXT("ExploreReflectionTiles4")))
+                Set(TEXT("r.Lumen.Reflections.TraceCompaction.GroupSizeInTraceTiles"), 4);
         }
 #endif
         // Respect an explicit diagnostic grid after applying the preset.

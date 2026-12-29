@@ -23,6 +23,7 @@ public:
     static constexpr double Length = 64.;
     FString Scene, Route;
     double SourceStart = 0., From = 0., Duration = Length;
+    double Vigor = .5;
     int32 Scale = 100, Limit = 0, CaptureFPS = 0, Images = 0;
     FIntPoint Size = FIntPoint(1920, 1080);
     bool bFull = false, bOffscreen = false;
@@ -39,7 +40,7 @@ public:
         const TCHAR* Session = Jiande ? TEXT("34367d76-a448-4cdb-858c-6ad21e527242")
                                       : TEXT("145967bb-3e3e-4610-9069-90e0dd45ba32");
         return Site.bRecorded && Site.Recording && !Site.bExternal && Site.Map.Farm == Scene &&
-            Site.Map.Seed == (Jiande ? 219 : 802) && Site.Map.PlantsPerM == 5. && Site.Map.Display.Vigor == .5 &&
+            Site.Map.Seed == (Jiande ? 219 : 802) && Site.Map.PlantsPerM == 5. && Site.Map.Display.Vigor == Vigor &&
             Site.Lights.Valid() && (Site.Lights.Level(INDEX_NONE, INDEX_NONE) == 1.f) == bFull &&
             !Frames.IsEmpty() && Frames[0].SessionId == Session && Frames[0].Time <= SourceStart &&
             Frames.Last().Time >= SourceStart + FMath::Max(Length, From + Duration);
@@ -104,6 +105,7 @@ bool FFarmExplore::PrepareBenchmark()
         Value = FCString::Atod(*Text);
         return FMath::IsFinite(Value);
     };
+    if (!Number(TEXT("BenchVigor="), B.Vigor) || B.Vigor < 0. || B.Vigor > 1.) return false;
     if (!Number(TEXT("BenchFrom="), B.From)) return false;
     B.Duration = B.Length - B.From;
     if (!Number(TEXT("BenchDuration="), B.Duration)) return false;
@@ -147,6 +149,13 @@ bool FFarmExplore::PrepareBenchmark()
     if (Index == INDEX_NONE) return false;
     Applied.Value[FFarmSettings::Scale] = Index;
     return true;
+}
+
+void FFarmExplore::ApplyBenchmarkVigor(FFarmSite& Next) const
+{
+    FString Value;
+    if (FParse::Value(FCommandLine::Get(), TEXT("BenchVigor="), Value))
+        Next.Map.Display.Vigor = Benchmark->Vigor;
 }
 
 void FFarmExplore::UpdateBenchmark()

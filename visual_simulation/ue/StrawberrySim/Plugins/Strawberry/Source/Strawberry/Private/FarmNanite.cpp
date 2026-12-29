@@ -29,6 +29,10 @@ static UStaticMesh* BuildNaniteMesh(const FProcMeshSection& Section, UMaterialIn
         Build.bGenerateLightmapUVs = false;
         Build.bRecomputeNormals = false;
         Build.bRecomputeTangents = false;
+        // Like the runtime crop meshes, these instances use full hit geometry.
+        // Extra surface cache cards are recaptured as plants change batches
+        // under downwash. Keep the original cards on the rigid hall only.
+        Build.MaxLumenMeshCards = 0;
         if (Package)
         {
             // Never serialize the live scene's MIDs or motion textures.
@@ -105,7 +109,7 @@ UStaticMesh* FarmNanitePlant(const FProcMeshSection& Section, UMaterialInterface
     Key.Update(Header, sizeof(Header));
     Key.Update(Vertices.GetData(), Vertices.Num() * sizeof(FVertex));
     Key.Update(Section.ProcIndexBuffer.GetData(), Section.ProcIndexBuffer.Num() * sizeof(uint32));
-    const FString Asset = TEXT("Plant_v2_") + LexToString(Key.Finalize());
+    const FString Asset = TEXT("Plant_v3_") + LexToString(Key.Finalize());
     const FString Path = TEXT("/Game/Farm/PlantCache/") + Asset;
     if (!FPackageName::DoesPackageExist(Path))
     {

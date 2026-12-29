@@ -38,6 +38,7 @@ private:
     bool Build(AFarmMode& Owner, FString& Error);
     FFarmAmbient Ambient;
     TSharedPtr<class FFarmRaster> Raster;
+    TSharedPtr<class FFarmOcclusion> Occlusion;
     TWeakObjectPtr<AActor> StaticRoot;
     // A ray tracing instance selects one mesh LOD for an entire ISM. Keep
     // each patch in exactly one single-LOD batch for every camera.
