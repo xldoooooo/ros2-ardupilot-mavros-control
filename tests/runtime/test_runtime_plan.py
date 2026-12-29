@@ -195,6 +195,51 @@ def test_ground_checks_selected_prefix_and_generated_python_independently(checko
         assert required in missing.stderr
 
 
+@pytest.mark.parametrize("relative", [
+    "__init__.py", "msg/__init__.py", "srv/__init__.py", "msg/_control_status.py",
+])
+def test_generated_initializers_and_leaf_links(checkout, relative):
+    """An installed link may resolve into its own build but never a foreign workspace."""
+    prefixes = [package(checkout, name) for name in (
+        "guided_interfaces", "correction_interfaces", "guided_sim", "tf2_ros")]
+    interface = prefixes[0] / "python/guided_interfaces" / relative
+    interface.unlink()
+    missing = check(checkout, "ground", prefixes)
+    assert missing.returncode == 1 and "guided_interfaces" in missing.stderr
+    for package_root, expected in [
+        (checkout / "other/install/guided_interfaces", 1),
+        (checkout / "build/correction_interfaces", 1),
+        (checkout / "build/guided_interfaces", 0),
+    ]:
+        target = package_root / "rosidl_generator_py/guided_interfaces" / relative
+        write(target, "raise RuntimeError('module executed')")
+        interface.symlink_to(target)
+        result = check(checkout, "ground", prefixes)
+        assert result.returncode == expected, result.stdout + result.stderr
+        interface.unlink()
+
+
+def test_foreign_package_directory_link_cannot_authorize_itself(checkout):
+    """Valid manifest, markers and declarations cannot make a foreign tree local."""
+    prefixes = [package(checkout, name) for name in (
+        "guided_interfaces", "correction_interfaces", "guided_sim", "tf2_ros")]
+    foreign = checkout / "other/install/guided_interfaces"
+    foreign.parent.mkdir(parents=True)
+    prefixes[0].rename(foreign)
+    prefixes[0].symlink_to(foreign, target_is_directory=True)
+    result = check(checkout, "ground", prefixes)
+    assert result.returncode == 1 and "unexpected prefix" in result.stderr
+
+
+def test_ground_entry_detects_shadow_package_in_script_directory(checkout):
+    """Running ground_station.py puts its script directory ahead of PYTHONPATH."""
+    prefixes = [package(checkout, name) for name in (
+        "guided_interfaces", "correction_interfaces", "guided_sim", "tf2_ros")]
+    write(checkout / "guided_interfaces/__init__.py", "raise RuntimeError('module executed')")
+    result = check(checkout, "ground", prefixes)
+    assert result.returncode == 1 and "guided_interfaces" in result.stderr
+
+
 def test_bridge_reports_missing_planner_without_running_build(checkout):
     """Only the dedicated bridge role needs a planner for this narrow package set."""
     packages = [package(checkout, name) for name in (
