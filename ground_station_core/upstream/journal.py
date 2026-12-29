@@ -35,6 +35,8 @@ class RawFrameJournal:
     def frames_after(self, sequence: int) -> tuple[RawFrame, ...]:
         """按单调序号返回面板尚未读取的帧。"""
         with self._lock:
+            if not self._frames or self._frames[-1].sequence <= sequence:
+                return ()
             return tuple(frame for frame in self._frames if frame.sequence > sequence)
 
     def snapshot(self) -> tuple[RawFrame, ...]:
