@@ -12,6 +12,7 @@ import pytest
 import yaml
 
 from ground_station_core.config import PROJECT_ROOT
+from tests.support.stack_processes import stop_stack
 
 DEPLOY_DIR = PROJECT_ROOT / "src" / "onboard_control" / "deploy"
 WORKSPACE_SCRIPT = DEPLOY_DIR / "onboard_workspace.sh"
@@ -785,7 +786,7 @@ def test_integrated_start_supervises_all_four_components_without_flight_commands
         assert forbidden not in script
 
 
-def test_integrated_stop_cleans_managed_and_manual_flight_stack_processes() -> None:
+def test_integrated_stop_cleans_managed_and_manual_flight_stack_processes(tmp_path) -> None:
     """停止入口须覆盖服务与手工进程，分级清理并验证零残留。"""
     assert os.access(INTEGRATED_STOP, os.X_OK)
     syntax = subprocess.run(
@@ -797,20 +798,13 @@ def test_integrated_stop_cleans_managed_and_manual_flight_stack_processes() -> N
     assert syntax.returncode == 0, syntax.stderr
 
     script = INTEGRATED_STOP.read_text(encoding="utf-8")
-    for required in (
-        "systemctl stop",
-        "start_onboard_control\\.sh",
-        "mavros_node",
-        "ros2 launch odin_ros_driver",
-        "host_sdk_sample",
-        "extnav_to_vision_pose",
-        "onboard_control_node",
-        "signal_targets INT",
-        "signal_targets TERM",
-        "signal_targets KILL",
-        "systemctl is-active --quiet",
-    ):
-        assert required in script
+    result, calls = stop_stack(INTEGRATED_STOP, tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert calls[0] == "stop ros2-ardupilot-onboard.service"
+    assert sorted(calls[1:]) == [
+        "-INT 11201", "-INT 11202", "-INT 11203", "-INT 11207", "-INT 11208",
+        "-INT 11209", "-INT 11210", "-KILL 11202", "-TERM 11202",
+    ]
     for forbidden in (
         "/cmd/arming",
         "/cmd/takeoff",

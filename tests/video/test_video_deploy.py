@@ -10,6 +10,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.support.stack_processes import stop_stack
+
 # Deployment checks do not require the ground station Python package.
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
@@ -198,8 +200,6 @@ def test_video_service_has_an_independent_lifecycle() -> None:
     assert "never stops or restarts ros2-ardupilot-onboard.service" in stop_help.stdout
     assert "stop_onboard_control.sh" not in stopper
     assert 'systemctl stop "${SERVICE_NAME}"' in stopper
-    assert "/dev/v4l/by-id/*-video-index*" in stopper
-    assert 'collect_fuser_pids "${rtsp_port}/tcp"' in stopper
     assert "ros2-ardupilot-onboard.service" not in stopper.replace(
         "This script never stops or restarts ros2-ardupilot-onboard.service.", ""
     )
@@ -220,3 +220,19 @@ def test_video_service_has_an_independent_lifecycle() -> None:
     assert "time-sync.target" not in service
     assert "Wants=network-online.target" in service
     assert "After=network-online.target" in service
+
+
+def test_video_stop_signals_only_the_local_video_tree(tmp_path):
+    """双摄与端口占用不是归属凭证，重启只操作本目录的视频服务和真实后代。"""
+    result, calls = stop_stack(VIDEO_STOPPER, tmp_path, "--restart")
+    assert result.returncode == 0, result.stderr
+    assert calls[0] == "stop video-service.service"
+    assert sorted(calls[1:-1]) == ["-INT 11101", "-INT 11102", "-TERM 11102"]
+    assert calls[-1] == "start video-service.service"
+
+
+def test_video_stop_does_not_manage_another_checkout(tmp_path):
+    """同名系统服务来自其他工作区时不得停止或重启。"""
+    result, calls = stop_stack(VIDEO_STOPPER, tmp_path, "--restart", other_unit=True)
+    assert result.returncode != 0
+    assert not any(call.startswith(("start ", "stop ")) for call in calls)
