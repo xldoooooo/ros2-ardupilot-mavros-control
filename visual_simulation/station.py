@@ -342,9 +342,7 @@ class StationWindow(GroundStationWindow):
     def _reset_session(self):
         self._clear_tags()
         self.preview.tags.invalidate()
-        self._pending_commands.clear()
-        self._active_waypoint_ticket = None
-        self._waypoint_running = False
+        self._task.reset_commands()
         self.waypoints.tag_search.setChecked(False)
 
     def _on_cleanup_done(self, report):

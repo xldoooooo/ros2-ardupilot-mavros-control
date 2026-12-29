@@ -76,7 +76,8 @@ def test_compact_running_task_keeps_rows_and_actions_in_view() -> None:
         assert _visible(panel.send_button) and panel.send_button.isEnabled()
         panel.tools_button.click()
         window.workspace.submitted(points, False)
-        window._waypoint_running = True
+        window._task.queued("waypoints")
+        window._task.discard("waypoints")
         panel.queue_progress(7, len(points))
         panel.set_result("前往航点 2/5", running=True)
         ros.current_snapshot = replace(

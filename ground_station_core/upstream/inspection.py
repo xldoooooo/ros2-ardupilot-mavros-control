@@ -80,13 +80,10 @@ class InspectionFeedback:
         self.fail(summary, detail)
         if sequence and sequence.kind == "inspection" and sequence.phase != "standby":
             # 掉电或外部接管时原票据可能永远没有回执，不能一直锁住下一轮。
-            if sequence.phase == "waypoints" and win._active_waypoint_ticket == sequence.ticket:
-                win._active_waypoint_ticket = None
-                win._waypoint_running = False
-                win._pending_commands.discard("waypoints")
+            if sequence.phase == "waypoints" and win._task.interrupt_waypoints(sequence.ticket):
                 win.waypoints.set_result(summary, running=False)
             elif sequence.phase in ("takeoff", "land") and sequence.ticket is not None:
-                win._pending_commands.discard(sequence.phase)
+                win._task.discard(sequence.phase)
             win._abort_upstream_sequence(detail)
 
     def observe(self, snapshot: VehicleSnapshot) -> None:

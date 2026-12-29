@@ -78,6 +78,7 @@ from ..upstream import (
 )
 from ..upstream.inspection import InspectionFeedback, failure_summary
 from ..upstream.route_adapter import AdaptedRoute, adapt_route
+from ..upstream.sequence import StationTask
 from ..waypoint_io import (
     WaypointCollection,
     WaypointExportError,
@@ -220,7 +221,7 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
         self._backend_switch_target: str | None = None
         self._backend_switch_started = 0.0
         self._communication_cancel_pending = False
-        self._waypoint_running = False
+        self._task = StationTask()
         self._waypoint_confirmation: _WaypointConfirmation | None = None
         self._upstream_point_indexes: tuple[int, ...] = ()
         self._upstream_photo_nos: tuple[str, ...] = ()
@@ -234,9 +235,6 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
         self._hardware_low_power_notice_latched = False
         self._low_voltage_takeoff_blocked = False
         self._hardware_abnormal_notice_latched = False
-        self._pending_commands: set[str] = set()
-        self._active_waypoint_ticket: int | None = None
-        self._last_result_sequence = 0
         self._last_video_result_sequence = 0
         self._last_ros_error = ""
         self._cleanup_thread: threading.Thread | None = None
@@ -306,6 +304,23 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
         if auto_start:
             QTimer.singleShot(0, self._start_ros)
         QTimer.singleShot(0, self, self._auto_connect_hardware)
+
+    @property
+    def _pending_commands(self) -> frozenset[str]:
+        """待办仅供按钮、导航和手动会话入口读取。"""
+        return self._task.commands.pending
+
+    @property
+    def _waypoint_running(self) -> bool:
+        return self._task.commands.waypoint_running
+
+    @property
+    def _active_waypoint_ticket(self) -> int | None:
+        return self._task.commands.waypoint_ticket
+
+    @property
+    def _last_result_sequence(self) -> int:
+        return self._task.commands.last_result_sequence
 
     @property
     def event_log(self) -> EventLog:
@@ -1361,9 +1376,9 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
         self._connection_mode = "none"
         self._pending_environment_mode = "none"
         self._navigation_switch_target = None
-        self._pending_commands.discard("navigation_mode")
+        self._task.discard("navigation_mode")
         self._backend_switch_target = None
-        self._pending_commands.discard("avoidance_backend")
+        self._task.discard("avoidance_backend")
         self._inspection.fail("地面站已断开", "飞行会话清理")
         self._upstream_sequence = None
         self._abnormal_return_latched = False
@@ -1935,7 +1950,7 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
             # TODO(异常清除): 现阶段的近原点判定只是机库证据占位；
             # 未来必须在此叠加机库硬件确认后才允许清除。
             ticket = self._ros.request_clear_abnormal()
-            self._pending_commands.add("clear_abnormal")
+            self._task.queued("clear_abnormal")
             sequence.phase = "clear_abnormal"
             sequence.ticket = ticket
             self._events.info("upstream", "已入库并请求清除无人机异常状态")
@@ -2038,7 +2053,7 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
             return
         self._backend_switch_target = target
         self._backend_switch_started = time.monotonic()
-        self._pending_commands.add("avoidance_backend")
+        self._task.queued("avoidance_backend")
         self._events.info("avoidance", f"请求切换规划后端至 {target.upper()}")
         self._ros.request_avoidance_backend(target)
         self._refresh()
@@ -2051,10 +2066,10 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
             if (backend.manager_available and backend.backend == target
                     and (target == "cpu" or backend.ready)):
                 self._backend_switch_target = None
-                self._pending_commands.discard("avoidance_backend")
+                self._task.discard("avoidance_backend")
             elif time.monotonic() - self._backend_switch_started >= AVOIDANCE_BACKEND_SWITCH_TIMEOUT_SECONDS:
                 self._backend_switch_target = None
-                self._pending_commands.discard("avoidance_backend")
+                self._task.discard("avoidance_backend")
                 message = f"规划后端切换确认超时；当前显示 {backend.backend.upper()}，请核对机载状态"
                 self._events.warn("avoidance", message)
                 self.activity_banner.set_message(message, LogLevel.WARN)
@@ -2133,7 +2148,7 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
         if not self._can_reboot_fcu(snapshot, self._flight_availability(snapshot)):
             self._refresh()
             return
-        self._pending_commands.add("reboot_fcu")
+        self._task.queued("reboot_fcu")
         self.activity_banner.set_message(
             "正在重启机载飞控，等待恢复确认…", LogLevel.INFO, state="busy"
         )
@@ -2215,7 +2230,7 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
             return None
         if not upstream:
             self._inspection.interrupt("地面站手动接管", "人工起飞")
-        self._pending_commands.add("takeoff")
+        self._task.queued("takeoff")
         self.activity_banner.set_message("起飞请求已发送，等待机载确认…", LogLevel.WARN, state="busy")
         if refresh_after_queue:
             self._refresh()
@@ -2241,7 +2256,7 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
             )
         else:
             self._events.info("operator", "仿真模式请求发送 LAND")
-        self._pending_commands.add("land")
+        self._task.queued("land")
         ticket = self._ros.request_land()
         sequence = self._upstream_sequence
         if not upstream and (sequence is None or sequence.phase != "land"):
@@ -2546,15 +2561,14 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
         if not upstream:
             self.waypoints.tag_search.setChecked(False)
             self._inspection.interrupt("地面站手动接管", "人工下发航点")
-        self._waypoint_running = True
-        self._pending_commands.add("waypoints")
+        self._task.queued("waypoints")
         # 新任务先清掉上一任务进度；同一任务后续 RUNNING 回报不会重置。
         self.waypoints.queue_progress(ticket, len(values))
         self.activity_banner.set_message(
             "正在下发并核对机载 Tag，航点尚未发送。" if tags and not simulation
             else self.waypoints.QUEUE_MESSAGE, LogLevel.INFO, state="busy"
         )
-        self._active_waypoint_ticket = ticket
+        self._task.bind_waypoints(ticket)
         if refresh_after_queue:
             self._refresh()
         return ticket
@@ -2799,7 +2813,7 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
             self._communication_busy,
             self._communication_cancel_pending,
             cleanup_active,
-            frozenset(self._pending_commands),
+            self._pending_commands,
         )
         if render_key != self._last_availability_render_key:
             self.operations.apply_availability(
@@ -2893,15 +2907,7 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
     def _consume_results(self) -> None:
         """增量显示可靠命令结果；日志等级已由 ROS 源端同步生成。"""
         for result in self._ros.results_after(self._last_result_sequence):
-            self._last_result_sequence = max(
-                self._last_result_sequence, result.sequence
-            )
-            stale_waypoint_result = (
-                result.command == "waypoints"
-                and result.ticket != self._active_waypoint_ticket
-            )
-            if result.final and not stale_waypoint_result:
-                self._pending_commands.discard(result.command)
+            stale_waypoint_result = not self._task.receive(result)
             if result.command == "navigation_mode" and not result.success:
                 self._navigation_switch_target = None
             if result.command == "avoidance_backend" and not result.success:
@@ -2924,11 +2930,7 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
             if result.command == "waypoints" and not stale_waypoint_result:
                 running = result.success and not result.final
                 if result.final:
-                    completed_current_task = (
-                        self._active_waypoint_ticket == result.ticket
-                    )
-                    self._waypoint_running = False
-                    self._active_waypoint_ticket = None
+                    completed_current_task = self._task.finish_waypoints(result.ticket)
                     if result.success and completed_current_task:
                         self.waypoints.complete_progress(
                             result.waypoint_index, result.waypoint_count

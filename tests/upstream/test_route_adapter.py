@@ -109,7 +109,7 @@ def test_upstream_03_uses_frozen_route_and_edit_requires_new_02(make_window):
         assert sequence.photo_nos == ("photo-A", "", "", "photo-B")
         assert window.waypoints.waypoints == sequence.waypoints
         window._abort_upstream_sequence("测试编辑")
-        window._pending_commands.clear()
+        window._task.discard("takeoff")
         ros.current_snapshot = replace(ros.current_snapshot, armed=False)
         window._refresh()
         window.waypoints._edit_waypoint_attribute(0, "calibration_tag_id", 2)

@@ -307,8 +307,7 @@ def test_waypoint_simulation_and_hardware_confirmation() -> None:
         assert len(ros.calls) == 1
         assert ros.calls[-1][0] == "waypoints"
 
-        window._waypoint_running = False
-        window._pending_commands.discard("waypoints")
+        assert window._task.interrupt_waypoints(window._active_waypoint_ticket)
         ros.current_snapshot = _operational_snapshot(armed=False)
         window._connection_mode = "hardware"
         window._refresh()
@@ -537,7 +536,8 @@ def test_waypoint_cells_update_immediately_and_refresh_active_preview() -> None:
         assert panel.waypoints == (edited[1], edited[0], edited[2])
         assert window.preview.canvas.points == panel.waypoints
 
-        window._waypoint_running = True
+        window._task.queued("waypoints")
+        window._task.discard("waypoints")
         window._refresh()
         assert panel.table.isEnabled() and not panel.table.item(0, 1).flags() & Qt.ItemFlag.ItemIsEditable
         assert not panel.up_button.isEnabled()
@@ -612,7 +612,8 @@ def test_waypoint_editor_actions_units_and_strategy_popup_remain_usable() -> Non
         assert not popup.isVisible()
 
         panel._progress_tracking = True
-        window._waypoint_running = True
+        window._task.queued("waypoints")
+        window._task.discard("waypoints")
         window._refresh()
         assert not panel.add_button.isEnabled()
         assert not panel.import_button.isEnabled()
@@ -968,9 +969,8 @@ def test_waypoint_terminal_result_fills_progress_when_land_hides_hover_status() 
             "竞态测试",
         )
         window.waypoints.queue_progress(7, 2)
-        window._waypoint_running = True
-        window._active_waypoint_ticket = 7
-        window._pending_commands.add("waypoints")
+        window._task.queued("waypoints")
+        window._task.bind_waypoints(7)
 
         # GUI 最后看到的 WAYPOINT 帧仍指向末点，因此是 1/2。
         to_last = replace(
@@ -1245,7 +1245,8 @@ def test_resizing_and_observing_locked_route_never_changes_flight() -> None:
         assert not changes and panel.waypoints == points
 
         window.workspace.submitted(points, False)
-        window._waypoint_running = True
+        window._task.queued("waypoints")
+        window._task.discard("waypoints")
         panel.queue_progress(7, 2)
         panel.set_result("执行中", True)
         ros.current_snapshot = replace(
