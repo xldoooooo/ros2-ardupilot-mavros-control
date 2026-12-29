@@ -94,6 +94,43 @@ def pipeline(tmp_path, monkeypatch):
         camera.close()
 
 
+def test_startup_paths_are_read_only_during_camera_start(pipeline, tmp_path):
+    """An update requested during preflight takes effect after both processes start."""
+    camera = pipeline.camera
+    old = camera.mediamtx_binary, camera.lens_config_path
+    new = tmp_path / 'replacement', None
+    entered = Event()
+    resume = Event()
+    updating = Event()
+
+    def preflight(*_args):
+        entered.set()
+        assert resume.wait(5)
+        assert (camera.mediamtx_binary, camera.lens_config_path) == old
+
+    def update():
+        updating.set()
+        camera.set_startup_paths(*new)
+
+    camera._preflight.side_effect = preflight
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        started = pool.submit(camera.start)
+        try:
+            assert entered.wait(5)
+            updated = pool.submit(update)
+            assert updating.wait(5)
+            assert not updated.done()
+        finally:
+            resume.set()
+        assert started.result()['running']
+        updated.result()
+    assert (camera.mediamtx_binary, camera.lens_config_path) == new
+    with pytest.raises(AttributeError):
+        camera.mediamtx_binary = old[0]
+    with pytest.raises(AttributeError):
+        camera.lens_config_path = old[1]
+
+
 def test_capture_closes_writer_before_verifying_and_stopping_the_server(pipeline):
     """Keep the exact bounded escalation order and the verification point between owners."""
     camera, writer, server = pipeline.camera, pipeline.writer, pipeline.server

@@ -48,6 +48,10 @@ class _FakeCameraController:
         self.mediamtx_binary = None
         self.lens_config_path = None
 
+    def set_startup_paths(self, mediamtx_binary, lens_config_path) -> None:
+        self.mediamtx_binary = mediamtx_binary
+        self.lens_config_path = lens_config_path
+
     def start(self, _config) -> dict[str, object]:
         with self._lock:
             self.start_calls += 1
