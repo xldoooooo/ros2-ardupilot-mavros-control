@@ -421,6 +421,7 @@ OnboardControlNode::OnboardControlNode(const rclcpp::NodeOptions & options)
     video_prefix_.c_str());
 }
 
+/** Handle FCU transitions without treating an offline armed bit as landing evidence. */
 void OnboardControlNode::on_fcu_state(const mavros_msgs::msg::State::SharedPtr message)
 {
   // 只记录实际状态变化，避免按遥测频率写日志。
@@ -437,6 +438,10 @@ void OnboardControlNode::on_fcu_state(const mavros_msgs::msg::State::SharedPtr m
   }
   if (edge.armed) {
     navigation_.on_arm();
+    if (flight_.task() == ActiveTask::kLand) {
+      finish_land(guided_interfaces::msg::CommandResult::STATUS_FAILED,
+        "上次降落尚未确认，飞行器已重新武装");
+    }
   }
   if (!state.connected) {
     if (edge.disconnected) {fcu_session_.invalidate_session();}
@@ -462,36 +467,34 @@ void OnboardControlNode::on_fcu_state(const mavros_msgs::msg::State::SharedPtr m
   if (edge.disarmed) {
     navigation_.on_disarm();
     waypoint_task_.discard_source();
-    avoidance_land_latched_ = false;
-    if (avoidance_land_service_request_) {
-      set_mode_client_->remove_pending_request(*avoidance_land_service_request_);
-      avoidance_land_service_request_.reset();
-    }
-    ++avoidance_land_request_generation_;
-    fcu_.clear_airborne_after_disarm();
-    publish_video_control(false, "onboard-flight", "飞行器已解除武装");
     const auto completed = flight_.begin_disarm();
     release_task_state(TaskExit::kDisarmed, state.connected ?
       "飞行器已解除武装，任务中断" : "飞控已断联，机载任务中断，飞行状态未知");
     link_loss_started_.reset();
     failsafe_land_requested_ = false;
-    set_status_message("飞行器已解除武装，机载控制回到待机");
-    if (completed.task == ActiveTask::kLand) {
-      publish_result(
-        completed.command, guided_interfaces::msg::CommandResult::STATUS_SUCCEEDED, true,
-        "飞行器已解除武装，已确认降落完成");
+    if (completed.task != ActiveTask::kLand) {
+      set_status_message(state.connected ? "飞行器已解除武装，机载控制回到待机" :
+        "飞控已断联，机载控制停止，飞行状态未知");
     }
   }
+  update_land_confirmation();
 }
 
+/** ExtendedState is also the source of video handover and continuous ground evidence. */
 void OnboardControlNode::on_extended_state(
   const mavros_msgs::msg::ExtendedState::SharedPtr message)
 {
   std::lock_guard<std::recursive_mutex> execution_lock(execution_mutex_);
   std::lock_guard<std::recursive_mutex> lock(mutex_);
+  if (!fcu_.state().fresh(SteadyClock::now(), state_timeout_seconds_)) {
+    fcu_.forget_landing_on_disconnect();
+    fcu_session_.reset_stability();
+    return;
+  }
   const auto event = fcu_.observe_landing(static_cast<LandedState>(message->landed_state));
   // 两次维护检查之间短暂丢失落地证据也须重计稳定时间。
   if (!fcu_.landing().on_ground) {fcu_session_.reset_stability();}
+  update_land_confirmation();
   switch (event) {
     case LandingEvent::kInitialGround:
       publish_video_control(false, "onboard-flight", "检测到飞行器位于地面");
@@ -1084,6 +1087,7 @@ void OnboardControlNode::activate_waypoint_execution(const CommandIdentity & com
     stream.str(), 1, waypoint_task_.count());
 }
 
+/** Stop attitude output before requesting LAND. Recovery requires an explicit new command. */
 void OnboardControlNode::start_land(const CommandIdentity & command, const bool failsafe)
 {
   cancel_active_task(failsafe ? "任务因机载安全保护取消" : "当前任务已被降落命令覆盖");
@@ -1094,9 +1098,9 @@ void OnboardControlNode::start_land(const CommandIdentity & command, const bool 
   if (!failsafe) {
     clear_failsafe_locked();
   }
-  publish_result(
-    command, guided_interfaces::msg::CommandResult::STATUS_RUNNING, false,
-    failsafe ? "机载失联/健康保护正在切换 LAND" : "机载端正在切换 LAND");
+  const std::string progress = failsafe ? "机载失联/健康保护正在请求 LAND" : "机载端正在请求 LAND";
+  set_status_message(progress);
+  publish_result(command, guided_interfaces::msg::CommandResult::STATUS_RUNNING, false, progress);
   send_land_mode_request(command, failsafe);
 }
 
@@ -1175,7 +1179,8 @@ void OnboardControlNode::release_task_state(const TaskExit exit, const std::stri
       flight_.command(), guided_interfaces::msg::CommandResult::STATUS_CANCELLED, true,
       reason, waypoint_task_.displayed_number(), waypoint_task_.count());
   }
-  flight_.retire();
+  // State and ExtendedState may arrive in either order. Keep the LAND ticket until both agree.
+  if (flight_.task() != ActiveTask::kLand || exit != TaskExit::kDisarmed) {flight_.retire();}
   waypoint_task_.interrupt(exit);
   if (exit == TaskExit::kDisarmed) {
     reference_state_.hold_target();
@@ -1190,10 +1195,14 @@ void OnboardControlNode::release_task_state(const TaskExit exit, const std::stri
   waypoint_task_.release_if_disarmed(fcu_.state().armed);
 }
 
+/** Superseding an outstanding LAND also invalidates its ROS service callback. */
 void OnboardControlNode::cancel_active_task(const std::string & reason)
 {
   stop_waypoint_calibration();
   waypoint_task_.discard_source();
+  if (flight_.task() == ActiveTask::kLand) {
+    finish_land(guided_interfaces::msg::CommandResult::STATUS_CANCELLED, reason);
+  }
   release_task_state(TaskExit::kCancelled, reason);
 }
 
@@ -1370,25 +1379,71 @@ void OnboardControlNode::send_takeoff_request(const CommandIdentity & command)
     });
 }
 
+/** Verify readback, touchdown and disarm independently of a successful service response. */
+void OnboardControlNode::update_land_confirmation()
+{
+  using Result = guided_interfaces::msg::CommandResult;
+  const auto & state = fcu_.state();
+  const bool ground = fresh_on_ground(SteadyClock::now());
+  const bool pending = flight_.task() == ActiveTask::kLand;
+  const bool touchdown = ground && (!pending || flight_.after_land_request(fcu_.landing().received));
+  if (touchdown) {avoidance_land_latched_ = false;}
+  if (!pending) {return;}
+  if (!state.connected) {
+    finish_land(Result::STATUS_FAILED, "飞控连接中断，降落结果未知");
+    return;
+  }
+  if (!flight_.after_land_request(state.received)) {return;}
+  if (state.mode == "LAND" && !flight_.land_observed()) {
+    flight_.observe_land_mode();
+    set_status_message("飞控已回读 LAND，等待落地和解除武装");
+  }
+  if (state.armed) {
+    if (flight_.land_observed() && state.mode != "LAND") {
+      finish_land(Result::STATUS_CANCELLED, "飞控已退出 LAND，降落结果未确认");
+    }
+    return;
+  }
+  if (!flight_.land_observed()) {
+    finish_land(Result::STATUS_FAILED, "已解除武装，未回读 LAND，降落结果未知");
+  } else if (touchdown) {
+    finish_land(Result::STATUS_SUCCEEDED, "已回读 LAND，已确认落地和解除武装");
+  }
+}
+
+/** Close one LAND ticket without retrying, resuming output or clearing a protection latch. */
+void OnboardControlNode::finish_land(const std::uint8_t status, const std::string & message)
+{
+  using Result = guided_interfaces::msg::CommandResult;
+  if (avoidance_land_service_request_) {
+    set_mode_client_->remove_pending_request(*avoidance_land_service_request_);
+    avoidance_land_service_request_.reset();
+  }
+  ++avoidance_land_request_generation_;
+  flight_.retire();
+  flight_.idle();
+  // Preserve the existing handover even on refusal. Only a new command may resume control.
+  if (fcu_.state().armed) {failsafe_land_requested_ = true;}
+  const std::string detail = status == Result::STATUS_FAILED && fcu_.state().armed ?
+    message + "，机载姿态输出已停止" : message;
+  publish_result(flight_.command(), status, true, detail);
+  set_status_message(detail, status == Result::STATUS_FAILED ? StatusLogLevel::kError : StatusLogLevel::kInfo);
+}
+
+/** A MAVROS response only confirms dispatch. FCU feedback owns mode and landing evidence. */
 void OnboardControlNode::send_land_mode_request(
   const CommandIdentity & command, const bool failsafe)
 {
   if (avoidance_land_latched_) {avoidance_last_land_attempt_ = SteadyClock::now();}
   if (!set_mode_client_->service_is_ready()) {
-    publish_result(
-      command, guided_interfaces::msg::CommandResult::STATUS_FAILED, true,
+    finish_land(guided_interfaces::msg::CommandResult::STATUS_FAILED,
       "MAVROS 模式服务不可用，无法发送 LAND");
-    flight_.retire();
-    if (failsafe) {
-      failsafe_land_requested_ = false;
-    }
     return;
   }
   auto request = std::make_shared<mavros_msgs::srv::SetMode::Request>();
   request->custom_mode = "LAND";
   const auto generation = ++avoidance_land_request_generation_;
-  const auto handle = set_mode_client_->async_send_request(
-    request,
+  auto receive =
     [this, command, failsafe, generation](rclcpp::Client<mavros_msgs::srv::SetMode>::SharedFuture future) {
       std::lock_guard<std::recursive_mutex> execution_lock(execution_mutex_);
       std::lock_guard<std::recursive_mutex> lock(mutex_);
@@ -1403,31 +1458,30 @@ void OnboardControlNode::send_land_mode_request(
         const auto response = future.get();
         success = response && response->mode_sent;
         if (!success) {
-          failure = "飞控拒绝 LAND 模式";
+          failure = "MAVROS 未能发送 LAND 模式请求";
         }
       } catch (const std::exception & error) {
         failure = std::string("LAND 服务异常: ") + error.what();
       }
       if (!success) {
-        flight_.retire();
-        publish_result(
-          command, guided_interfaces::msg::CommandResult::STATUS_FAILED, true, failure);
-        set_status_message(failure, StatusLogLevel::kError);
-        if (failsafe) {
-          failsafe_land_requested_ = false;
-        }
+        finish_land(guided_interfaces::msg::CommandResult::STATUS_FAILED, failure);
         return;
       }
       flight_.land_delivered();
-      const std::string message =
-        failsafe ? "机载安全保护已切换 LAND" : "降落指令已发送 — LAND 模式";
+      const std::string message = flight_.land_observed() ?
+        "飞控已回读 LAND，等待落地和解除武装" : "降落指令已发送，等待飞控 LAND 回读";
       set_status_message(
         message, failsafe ? StatusLogLevel::kError : StatusLogLevel::kInfo);
       publish_result(
         command, guided_interfaces::msg::CommandResult::STATUS_RUNNING, false,
         message);
-    });
-  if (avoidance_land_latched_) {avoidance_land_service_request_ = handle.request_id;}
+    };
+  try {
+    avoidance_land_service_request_ = set_mode_client_->async_send_request(request, receive).request_id;
+  } catch (const std::exception & error) {
+    finish_land(guided_interfaces::msg::CommandResult::STATUS_FAILED,
+      std::string("LAND 请求发送异常: ") + error.what());
+  }
 }
 
 /** Execute the unchanged flight cycle, retaining timings without synchronous logging. */
@@ -1497,15 +1551,11 @@ void OnboardControlNode::control_tick()
     }
   }
   if (flight_.timed_out(ActiveTask::kLand, now, land_confirmation_timeout_seconds_)) {
-    const CommandIdentity timed_out = flight_.command();
-    flight_.retire();
     std::ostringstream stream;
-    stream << "LAND 模式已发送，但 " << land_confirmation_timeout_seconds_
-           << " 秒内未观察到解除武装";
-    publish_result(
-      timed_out, guided_interfaces::msg::CommandResult::STATUS_FAILED, true,
-      stream.str());
-    set_status_message(stream.str(), StatusLogLevel::kError);
+    stream << (flight_.land_observed() ? "已回读 LAND" :
+      (flight_.land_sent() ? "LAND 请求已发送" : "LAND 服务未应答"))
+           << "，" << land_confirmation_timeout_seconds_ << " 秒内未确认降落完成，结果未知";
+    finish_land(guided_interfaces::msg::CommandResult::STATUS_FAILED, stream.str());
   }
 
   const auto reference_started = SteadyClock::now();

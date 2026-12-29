@@ -132,9 +132,12 @@ public:
   // Both the speed gate and the final waypoint hold retain the selected controller.
   void hold_waypoint() {mode_ = FlightMode::kHover;}
 
+  /** Only FCU observations following this request can confirm the new ticket. */
   void start_land(const CommandIdentity & command)
   {
     begin(command, ActiveTask::kLand);
+    land_requested_ = started_;
+    land_sent_ = land_observed_ = false;
     mode_ = FlightMode::kLand;
     engaged_ = false;
   }
@@ -143,8 +146,14 @@ public:
   void land_delivered()
   {
     started_ = Clock::now();
-    mode_ = FlightMode::kLand;
+    land_sent_ = true;
   }
+
+  /** Service delivery and a matching FCU mode sample are independent observations. */
+  bool land_sent() const {return land_sent_;}
+  bool land_observed() const {return land_observed_;}
+  void observe_land_mode() {land_observed_ = true;}
+  bool after_land_request(Time received) const {return received > land_requested_;}
 
   double elapsed(Time now) const {return std::chrono::duration<double>(now - started_).count();}
   bool timed_out(ActiveTask task, Time now, double timeout) const
@@ -193,6 +202,8 @@ private:
   FlightMode mode_{FlightMode::kIdle};
   bool engaged_{};
   Time started_{}, height_wait_started_{};
+  Time land_requested_{};  // Unlike the timeout clock, ACKs cannot renew the evidence boundary.
+  bool land_sent_{}, land_observed_{};
   double requested_height_{}, start_z_{}, target_local_z_{};
   bool waiting_for_height_{}, takeoff_accepted_{};
   TakeoffWindow window_;

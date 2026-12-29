@@ -208,6 +208,8 @@ private:
     const std::function<void()> & on_ready);
   void send_takeoff_request(const CommandIdentity & command);
   void send_land_mode_request(const CommandIdentity & command, bool failsafe);
+  void update_land_confirmation();
+  void finish_land(std::uint8_t status, const std::string & message);
 
   // Ground-only reboot transaction; observation also handles an external FCU reboot.
   void initialize_reboot();
@@ -465,8 +467,9 @@ private:
   double avoidance_result_timeout_seconds_{0.8};  // Maximum native search age and stream receive interval.
   double avoidance_resume_seconds_{0.4};  // CHECK_LINE stopped/clear window; PLAN joins immediately.
   double avoidance_join_position_tolerance_{0.08}, avoidance_join_velocity_tolerance_{0.08};
-  bool avoidance_land_latched_{false};  // 超时LAND只能在实际解除武装后清除。
+  bool avoidance_land_latched_{false};  // 超时LAND只在地面且解除武装后清除。
   SteadyTime avoidance_last_land_attempt_{};
+  // Every LAND path shares one in-flight request. Only avoidance may retry it.
   std::optional<std::int64_t> avoidance_land_service_request_;
   std::uint64_t avoidance_land_request_generation_{0};
   rclcpp::Publisher<guided_interfaces::msg::AvoidanceRequest>::SharedPtr avoidance_request_publisher_;
