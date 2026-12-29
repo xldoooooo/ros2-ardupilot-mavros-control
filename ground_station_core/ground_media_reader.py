@@ -103,7 +103,8 @@ class GroundMediaReader:
             pending = list(self._pending_failures.values())
         self._spool_path.parent.mkdir(parents=True, exist_ok=True)
         temporary = self._spool_path.with_name(f".{self._spool_path.name}.{os.getpid()}.tmp")
-        temporary.write_text(json.dumps(pending, ensure_ascii=False), encoding="utf-8")
+        # 转义还原自损坏通知的孤立代理码，确保其他航次仍能排队和轮询。
+        temporary.write_text(json.dumps(pending), encoding="utf-8")
         temporary.replace(self._spool_path)
         self._persisted_revision = revision
 

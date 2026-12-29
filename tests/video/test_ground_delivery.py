@@ -119,6 +119,32 @@ def test_incomplete_live_video_finishes_without_original_upload(tmp_path):
 
 
 @pytest.mark.integration
+def test_rebinding_during_decode_survives_publication(tmp_path):
+    """A recording snapshot may predate a valid mission notice received during decoding."""
+    media = ground(tmp_path)
+    unbound = dict(notice(mission=0), source_id='onboard-flight')
+    run = media._run_media_job
+
+    def update_during_decode(command, record_id, timeout):
+        if command[0] == 'ffmpeg':
+            media.session(notice(mission=9, action='update'))
+            assert media.store.get(record_id)['metadata']['mission_sequence'] == 9
+        return run(command, record_id, timeout)
+
+    try:
+        media.session(unbound)
+        with patch.object(media, '_run_media_job', side_effect=update_during_decode):
+            record_id = live_record(media, tmp_path, unbound)
+        assert wait_delivery(media, 'ready')['record_id'] == record_id
+        record = media.store.get(record_id)
+        assert record['metadata']['mission_sequence'] == 9
+        assert record['metadata']['source_id'] == 'delivery-gui'
+        assert record['metadata']['duration'] > 0 and record['state'] == 'incomplete'
+    finally:
+        close(media)
+
+
+@pytest.mark.integration
 def test_multiple_live_fragments_are_joined_without_original(tmp_path):
     """Keep every playable fragment in one public file without hiding the interruption."""
     media = ground(tmp_path)

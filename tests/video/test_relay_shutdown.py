@@ -1,11 +1,15 @@
 """Check real relay shutdown against a synthetic recorder without opening a stream."""
 
 from contextlib import closing
+from concurrent.futures import ThreadPoolExecutor
+import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
+import threading
 import time
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -73,6 +77,14 @@ def media(tmp_path):
         yield service
 
 
+def _wait_for(condition, timeout=5):
+    """Wait only for the observed effect, never assume a particular thread order."""
+    deadline = time.monotonic() + timeout
+    while not condition():
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+
+
 def _start_writer(media, mode):
     """Wait for the worker to open its fragment before ending the session."""
     media.relay_command = lambda *_: [sys.executable, '-c', SUPERVISOR, WRITER, str(mode)]
@@ -104,8 +116,10 @@ def test_validation_waits_for_relay_writer(media, delay):
     """A close taking 13 seconds is still within the supervisor's 20-second grace."""
     end, process, observed = _start_writer(media, delay)
     media.session(end)
+    _wait_for(lambda: observed, timeout=30)
     assert observed == [(False, True, b'open:closed', [])]
     assert process.returncode == 0
+    assert process.stdin is None or process.stdin.closed
 
 
 @pytest.mark.integration
@@ -119,10 +133,12 @@ def test_abnormal_exit_reaps_writer_before_salvaging_fragment(media, mode, monke
         process.kill()
         process.wait(timeout=5)
     media.session(end)
+    _wait_for(lambda: observed)
     result, = observed
     assert result[:3] == (False, False, b'open')
     assert result[3] and process.returncode != 0
     assert process not in media._processes
+    assert process.stdin is None or process.stdin.closed
 
 
 def test_unconfirmed_worker_shutdown_blocks_validation_and_allows_fallback(media):
@@ -141,6 +157,7 @@ def test_unconfirmed_worker_shutdown_blocks_validation_and_allows_fallback(media
     media._start_stream(media.sessions['uav002'])
     media.workers.submit = Mock()
     media.session(dict(notice, action='end'))
+    _wait_for(lambda: media.store.records()[0]['state'] == 'error')
     assert process.wait.call_count == 2 and process.wait.call_args.kwargs.get('timeout', 0) > 0
     process.kill.assert_called_once()
     media.workers.submit.assert_not_called()
@@ -148,6 +165,15 @@ def test_unconfirmed_worker_shutdown_blocks_validation_and_allows_fallback(media
     assert record['state'] == 'error' and '未校验' in record['error']
     media._finalize_uploaded_videos()
     assert media.delivery_status('uav002', 'flight')['state'] == 'fallback'
+    media.session(dict(notice, session_id='retry', action='start'))
+    with media.lock:
+        session = media.sessions['uav002']
+        media._poll_stream('uav002', session, {'uav002/raw': {}})
+        assert session['relay'] is None
+        process.poll.return_value = -9
+        media._spawn.return_value = Mock()
+        media._poll_stream('uav002', session, {'uav002/raw': {}})
+        assert session['relay'] is media._spawn.return_value
 
 
 def test_plain_media_service_stop_does_not_signal_a_group(media, monkeypatch):
@@ -161,3 +187,203 @@ def test_plain_media_service_stop_does_not_signal_a_group(media, monkeypatch):
     media.close()
     process.wait.assert_called_once_with(timeout=12)
     killpg.assert_not_called()
+
+
+def _blocked_writer(media):
+    """Freeze one close while the test exercises concurrent API calls."""
+    entered, release = threading.Event(), threading.Event()
+
+    def wait(timeout):
+        entered.set()
+        assert release.wait(timeout)
+        return 0
+
+    notice = dict(aircraft_id='uav002', session_id='old')
+    media.session(dict(notice, action='start'))
+    process = Mock()
+    process.poll.return_value = None
+    process.wait.side_effect = wait
+    media._spawn = Mock(return_value=process)
+    media._start_stream(media.sessions['uav002'])
+    media._validate_recording = Mock()
+    return dict(notice, action='end'), entered, release
+
+
+@pytest.mark.parametrize('action', ['end', 'replace', 'fail'])
+def test_slow_shutdown_does_not_serialize_aircraft_or_overlap_restarts(media, action):
+    """API calls must finish within their HTTP budget while the old recorder is blocked."""
+    end, entered, release = _blocked_writer(media)
+    next_start = dict(end, action='start', session_id='next')
+    with ThreadPoolExecutor(max_workers=2) as callers:
+        try:
+            if action == 'fail':
+                request = callers.submit(media.fail_delivery, dict(end, error='cancelled'))
+            else:
+                request = callers.submit(media.session, next_start if action == 'replace' else end)
+            assert entered.wait(2)
+            other = dict(next_start, aircraft_id='uav003')
+            callers.submit(media.session, other).result(timeout=2)
+            request.result(timeout=2)
+            media.session(next_start)
+            with media.lock:
+                media._poll_stream('uav002', media.sessions['uav002'], {'uav002/raw': {}})
+            assert media.sessions['uav002']['relay'] is None
+            assert 'uav003' in media.sessions
+            media._finalize_uploaded_videos()
+            assert media.delivery_status('uav002', 'old')['state'] == ('failed' if action == 'fail' else 'waiting')
+            media._validate_recording.assert_not_called()
+        finally:
+            release.set()
+
+    def restarted():
+        with media.lock:
+            media._poll_stream('uav002', media.sessions['uav002'], {'uav002/raw': {}})
+            return media.sessions['uav002']['relay'] is not None
+
+    _wait_for(restarted)
+    assert media._spawn.call_count == 2
+    if action == 'fail':
+        media._validate_recording.assert_not_called()
+    else:
+        _wait_for(lambda: media._validate_recording.called)
+        snapshot, = media._validate_recording.call_args.args
+        assert snapshot['session_id'] == 'old'
+
+
+def test_failure_during_close_never_restores_processing_or_submits_validation(media):
+    """A failed delivery remains terminal even if its recorder later closes cleanly."""
+    end, entered, release = _blocked_writer(media)
+    with ThreadPoolExecutor(max_workers=2) as callers:
+        try:
+            stopping = callers.submit(media.session, end)
+            assert entered.wait(2)
+            callers.submit(media.fail_delivery, dict(end, error='cancelled')).result(timeout=2)
+            stopping.result(timeout=2)
+        finally:
+            release.set()
+    media.close()
+    media._validate_recording.assert_not_called()
+    assert media.delivery_status('uav002', 'old')['state'] == 'failed'
+    record, = media.store.records()
+    assert record['state'] == 'error'
+
+
+def test_service_close_drains_each_writer_before_validation_pool_shutdown(media):
+    """Shutdown admits no new relays, but must finish an already detached fragment."""
+    end, entered, release = _blocked_writer(media)
+    with ThreadPoolExecutor(max_workers=2) as callers:
+        try:
+            stopping = callers.submit(media.session, end)
+            assert entered.wait(2)
+            closing_service = callers.submit(media.close)
+            assert media.stop.wait(2)
+            stopping.result(timeout=2)
+            assert not closing_service.done()
+        finally:
+            release.set()
+        closing_service.result(timeout=5)
+    media._validate_recording.assert_called_once()
+    assert not media.sessions and not media._processes
+
+
+def test_close_while_discovering_paths_cannot_restart_a_relay(media):
+    """A stale successful path response must not reopen a stopped service."""
+    entered, release = threading.Event(), threading.Event()
+
+    def paths():
+        entered.set()
+        assert release.wait(5)
+        return {'uav002/raw': {}}
+
+    media._paths = paths
+    media._spawn = Mock()
+    media.workers.submit = Mock()
+    media.session(dict(aircraft_id='uav002', session_id='old', action='start'))
+    with ThreadPoolExecutor() as callers:
+        poll = callers.submit(media._stream_loop)
+        assert entered.wait(2)
+        media.close()
+        release.set()
+        poll.result(timeout=5)
+    media._spawn.assert_not_called()
+
+
+def test_one_stream_snapshot_uses_one_notice_age(media):
+    """Finishing A must not age B's notice beyond the cutoff in the same inventory."""
+    media._paths = Mock(return_value={})
+    with patch.object(ground_media, 'time', wraps=time) as clock:
+        clock.time.return_value = 1000.0
+        for aircraft, age in [('uav002', 31), ('uav003', 29)]:
+            media.session(dict(aircraft_id=aircraft, session_id='round', action='start'))
+            media.sessions[aircraft]['last_seen'] -= age
+        finish = media._finish
+
+        def delayed(*args):
+            clock.time.return_value += 14
+            finish(*args)
+
+        media._finish = delayed
+        with patch.object(media.stop, 'wait', side_effect=[False, True]):
+            media._stream_loop()
+    assert set(media.sessions) == {'uav003'}
+
+
+@pytest.mark.integration
+def test_monitor_reserves_supervisor_pid_until_cleanup_and_freezes_backend(media, monkeypatch):
+    """A failed GPU round must not be tagged as the following CPU retry."""
+    _end, process, observed = _start_writer(media, 'crash')
+    session = media.sessions['uav002']
+    session['options']['backend'] = 'intel'
+    process.kill()
+    os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT)
+    stop = ground_media.stop_process
+    codes = []
+
+    def reap(*args, **kwargs):
+        codes.append(process.returncode)
+        return stop(*args, **kwargs)
+
+    monkeypatch.setattr(ground_media, 'stop_process', reap)
+    with media.lock:
+        media._poll_stream('uav002', session, {'uav002/raw': {}})
+    _wait_for(lambda: observed)
+    assert codes == [None] and process.returncode == -signal.SIGKILL
+    assert observed[0][0] is False
+    assert session['options']['backend'] == 'cpu'
+    assert media.workers.submit.call_args.args[1]['options']['backend'] == 'intel'
+
+
+@pytest.mark.integration
+def test_failure_reaps_dead_supervisors_writer_without_waiting_for_service_close(media):
+    """A failure must clean an orphan immediately and never hand the file to validation."""
+    end, process, observed = _start_writer(media, 'crash')
+    target = Path(media.sessions['uav002']['partial'])
+    pid = int(target.with_suffix('.pid').read_text())
+    process.kill()
+    process.wait(timeout=5)
+    media.fail_delivery(dict(end, error='cancelled'))
+    _wait_for(lambda: process not in media._processes)
+    assert not Path(f'/proc/{pid}').exists() and not observed and process.stdin.closed
+    assert media.store.records()[0]['state'] == 'error'
+
+
+@pytest.mark.integration
+def test_reaped_supervisor_number_cannot_authorize_killing_an_unrelated_group(media, monkeypatch):
+    """Model a reused group whose new leader already exited, leaving no /proc leader."""
+    notice = dict(aircraft_id='uav002', session_id='round')
+    media.relay_command = lambda *_: [sys.executable, '-c', 'pass']
+    media.session(dict(notice, action='start'))
+    media._start_stream(media.sessions['uav002'])
+    relay = media.sessions['uav002']['relay']
+    relay.wait(timeout=5)
+    relay.pid = 99999999
+    signal_group = Mock()
+    monkeypatch.setattr(os, 'killpg', signal_group)
+    monkeypatch.setattr(ground_media, 'RELAY_REAP_SECONDS', 0)
+    media.workers.submit = Mock()
+    media.session(dict(notice, action='end'))
+    _wait_for(lambda: media.store.records()[0]['state'] == 'error')
+    media.close()
+    assert all(call.args[1] != signal.SIGKILL for call in signal_group.call_args_list)
+    media.workers.submit.assert_not_called()
+    assert relay.stdin.closed

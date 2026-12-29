@@ -9,10 +9,12 @@
 
 ```bash
 # 开发机，Bash，工作区根目录。确保本树已完成 tests/build_native.sh。
+# 导出对话框会先保证默认目录存在，再询问保存位置。只读挂载前先建空目录。
+mkdir -p export
 function legacy_isolated() {
   local -a mounts=()
   local dir
-  for dir in agent build/{onboard_control,avoidance_bridge}/{Testing,test_results} \
+  for dir in agent export build/{onboard_control,avoidance_bridge}/{Testing,test_results} \
              build/onboard_control/ament_cmake_gtest build/avoidance_bridge/ament_cmake_pytest
   do
     if [[ -d "$dir" ]]; then
@@ -30,6 +32,8 @@ function legacy_isolated() {
 ```
 
 ## 常规检查
+
+仅针对旧入口时保留上面的 `GROUND_STATION_UI=legacy`。跨版本组含默认入口行为，使用 `legacy_isolated env -u GROUND_STATION_UI bash tests/run.sh --changed <基线> --list` 预览，再把 `--list` 换成 `-- -ra --tb=short`。两种模式都在隔离环境内运行。
 
 逐个预览 T1 和协议相关文件，避免多个变更的并集掩盖漏选。检查真实收集时，将预览中首条产品 pytest 命令的路径参数传给 `legacy_isolated bash tests/run.sh --tests <路径...> -- --collect-only -ra`。若收集提前中断，检查跳过原因和本树依赖。涉及巡线的整组收集会导入已有仿真测试，本机用与主工作区相同的 `embreex==4.4.0.post1`。这里只运行合成样本的离线兼容用例，不启动 UE。
 
@@ -99,12 +103,12 @@ legacy_isolated bash tests/run.sh --tests tests/video/test_upload_lookup.py \
   tests/video/test_delivery_upload.py tests/video/test_media_store.py -- -ra --tb=short
 legacy_isolated env -u GROUND_STATION_UI bash tests/run.sh --group video -- -ra --tb=short
 legacy_isolated bash tests/run.sh --group video -- -ra --tb=short
-legacy_isolated bash tests/run.sh --tests tests/video/replay_media.py -- -ra --tb=short
+legacy_isolated bash tests/run.sh --tests tests/video/test_delivery_isolation.py -- -ra --tb=short
 legacy_isolated env PYTHONFAULTHANDLER=1 bash tests/run.sh --tests \
   tests/video/test_onboard_video_service.py::test_video_node_process_exits_cleanly_on_sigint -- -ra --tb=short
 ```
 
-逐条执行，分别记默认测试环境、强制旧窗、独立 M1 回放和节点退出的结果。旧窗最小宽度、M1 及节点退出偶发失败见[专项台账](legacy-progress.md#第二批验收)。重跑时保留失败记录和原断言。
+逐条执行，分别记默认测试环境、强制旧窗、M1 回归和节点退出的结果。旧窗最小宽度、M1 及节点退出偶发失败见[专项台账](legacy-progress.md#第二批验收)。重跑时保留失败记录和原断言。
 
 以下在私有临时目录从已核对的阶段标签取出两个 Python 文件，与当前工作树配对。仅测 `_check_active()`，活动项排在队尾，预热 3 次后交替计时 31 次。每行依次是 SQLite 模式、条数、旧版与本版中位毫秒数。文件模式在临时内存文件系统上使用 WAL，不能据此估计现场磁盘或网络吞吐。
 
@@ -176,15 +180,14 @@ legacy_isolated bash tests/run.sh --tests tests/*/replay_*.py -- -s -ra --tb=sho
 | [G3、G7](../tests/waypoints/replay_confirmation.py) | 确认期间换坐标系及 511/512/513 条后续进度。只用地面客户端队列，不启动 ROS 客户端线程 |
 | [E](../tests/flight/replay_calibration.py) | 分别暂停位置、速度和两路，检查超时前的中间进度和最终票据，保留正常与超出容差对照 |
 | [K1](../tests/correction/replay_ownership.py) | 分域捕获清理请求，再按两种顺序送到校准回调。采样和相机关闭，不能推断现场先后顺序 |
-| [共享相机标定拒绝](../tests/correction/replay_camera.py) | 用真实 Unix 套接字固定请求和服务端拒绝的先后顺序，以 `MSG_PEEK` 确认原始诊断在接收缓冲区，未消费它 |
-| [M1](../tests/video/replay_media.py) | 临时上传库、地面交付和进程替身。对照未绑定、跨机同号及独立票号 |
+| [共享相机标定拒绝（已转常规）](../tests/correction/test_shared_camera.py) | 用真实 Unix 套接字固定请求和服务端拒绝的先后顺序，以 `MSG_PEEK` 确认原始诊断在接收缓冲区，未消费它 |
+| [M1（已转常规）](../tests/video/test_delivery_isolation.py) | 临时上传库、地面交付和进程替身。对照未绑定、跨机同号及独立票号 |
 | [机型选择](../tests/runtime/replay_configuration.py) | 临时选择文件分别交给 Python、Bash，检查所选路径以及非法输入能否被拒绝 |
 
 第二次主批复跑时，[原共享相机用例](../tests/correction/test_shared_camera.py)在 `mismatch.latest()` 偶发断管。原断言保留在常规回归。用下面的命令同时查看自然调度和固定顺序结果。测试只使用合成输入，不会启动真实相机。
 
 ```bash
-legacy_isolated bash tests/run.sh --files tests/correction/test_shared_camera.py \
-  tests/correction/replay_camera.py -- -ra --tb=short
+legacy_isolated bash tests/run.sh --tests tests/correction/test_shared_camera.py -- -ra --tb=short
 ```
 
 ## K6 人工时钟偏移
