@@ -226,3 +226,31 @@ def test_new_registration_cannot_replace_an_existing_primary_key(tmp_path):
             with pytest.raises(sqlite3.IntegrityError):
                 current.enqueue_event('session_start', 'second')
         assert current.records() == baseline
+
+
+@pytest.mark.parametrize('result', ['success', 'failed'])
+def test_replaced_inflight_attempt_cannot_publish_or_stop_valid_siblings(tmp_path, result):
+    """An old rsync result must not publish a stale manifest or cancel the surviving round."""
+    with closing(queue(tmp_path)) as current, closing(queue(tmp_path)) as writer:
+        path = tmp_path / 'original.mp4'
+        path.write_bytes(b'pending')
+        key = current.enqueue(path, 'video', 'round')
+        current.unavailable_video('round')
+        current._ssh = Mock()
+
+        def transfer(source, destination):
+            if source != path:
+                return
+            with writer.db:
+                row = next(row for row in writer.records() if row['id'] == key)
+                changed = dict(row, session_id='other', state='held')
+                writer.db.execute('UPDATE uploads SET data=? WHERE id=?', (json.dumps(changed), key))
+            if result == 'failed':
+                raise RuntimeError('Permission denied')
+
+        current._rsync = Mock(side_effect=transfer)
+        current.tick()
+        assert current._rsync.call_count == 1 and current._ssh.call_count == 1
+        assert not current.db.execute('SELECT * FROM delivery').fetchall()
+        assert {r['session_id']: r['state'] for r in current.records()} == {'round': 'held', 'other': 'held'}
+        assert path.read_bytes() == b'pending'
