@@ -24,6 +24,8 @@ from tests import run
         ("src/correction_native/src/odometry.cpp", {"correction", "odometry-chain"}),
         ("src/correction_native/include/correction_native/uvc_capture.hpp", {"correction", "waypoints"}),
         ("correction_service/correction_service/config.py", {"correction", "waypoints"}),
+        ("correction_service/correction_service/tag_dictionary.py", {"correction", "flight", "waypoints"}),
+        ("tests/test_calibration_ownership.py", {"odometry-chain"}),
         ("line_follow/worker.py", {"waypoints", "flight", "visual_simulation", "shared-camera"}),
         ("src/onboard_control/src/line_execution.cpp", {"waypoints", "flight", "visual_simulation"}),
         ("src/onboard_control/src/line_worker_codec.hpp", {"waypoints", "flight", "visual_simulation"}),
@@ -486,6 +488,7 @@ def test_automatic_cross_process_check_cannot_create_an_empty_pytest_batch(group
         assert len(python) == 1
         if level == "unit":
             assert not any("odometry_chain" in path for path in python[0])
+            assert "tests/test_calibration_ownership.py" not in python[0]
 
 
 def test_odometry_replay_needs_both_groups_or_an_explicit_consumer():
@@ -496,3 +499,4 @@ def test_odometry_replay_needs_both_groups_or_an_explicit_consumer():
     ]:
         targets = [arg for command in run.commands(groups, []) for arg in command]
         assert targets.count("tests/test_odometry_chain.py") == count
+        assert targets.count("tests/test_calibration_ownership.py") == count

@@ -79,7 +79,7 @@ CHECKS = {
         "tests/correction/test_correction_node_state.py::test_sitl_image_observer_reads_the_current_job",
     ),
     # 跨进程依赖 extnav 和原生采集，不能让单跑飞行组也依赖它们。
-    "odometry-chain": ("tests/test_odometry_chain.py",),
+    "odometry-chain": ("tests/test_odometry_chain.py", "tests/test_calibration_ownership.py"),
     "line-samples": (
         "tests/flight/test_line_executor.py::test_synthetic_vision_proposal_round_trips_through_controller",
         "tests/waypoints/test_line_geometry.py", "tests/waypoints/test_line_worker.py",
@@ -206,6 +206,7 @@ RULES = {
     "*onboard_video.sh": ("video",),
     "correction_service/*": ("correction",),
     "correction_service/correction_service/config.py": ("waypoints",),
+    "correction_service/correction_service/tag_dictionary.py": ("flight", "waypoints"),
     "correction_service/correction_service/camera_process.py": ("waypoints",),
     "correction_service/correction_service/shared_camera.py": ("waypoints", "flight", "video"),
     "correction_service/correction_service/tag_watch.py": ("waypoints", "flight", "visual_simulation"),
@@ -341,6 +342,7 @@ RULES = {
     "tests/support/output_order.cpp": ("flight",),
     "tests/support/extnav.py": ("correction", "odometry-chain"),
     "tests/test_odometry_chain.py": ("odometry-chain",),
+    "tests/test_calibration_ownership.py": ("odometry-chain",),
     "tests/support/odometry_chain.py": ("odometry-chain",),
     "tests/support/mavros_param_retry_fixture.py": ("flight",),
     "tests/support/mavros_telemetry_fixture.py": ("flight",),
