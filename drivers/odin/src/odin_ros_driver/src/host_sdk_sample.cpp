@@ -22,6 +22,7 @@ limitations under the License.
 #include <cctype>
 #include <stdexcept>
 #include <atomic>
+#include <condition_variable>
 #include <mutex>
 #include <memory>
 #include <opencv2/opencv.hpp>
@@ -76,7 +77,14 @@ static DeviceStage g_device_stage = DeviceStage::Created;  // Valid only for a l
 static device_handle odinDevice = nullptr;
 static std::atomic<bool> deviceConnected(false);
 static std::atomic<bool> deviceDisconnected(false);  // Device disconnection flag
-static std::mutex device_mutex;                      // Serialize discovery with driver teardown.
+// The first callback drains events. SDK calls may synchronously enqueue another event.
+struct DeviceEvent {
+    lidar_device_info_t info;
+    bool attached;
+};
+static std::mutex device_mutex;                      // Protect the queue and handle snapshots.
+static std::queue<DeviceEvent> g_device_events;      // The front remains queued while in progress.
+static std::condition_variable g_device_idle;       // Wait for discovery to finish on shutdown.
 static std::atomic<bool> g_map_transfer_in_progress(false);  // True while a map file transfer is running
 static std::thread g_map_transfer_thread;            // Keep the SDK alive until the save completes.
 static std::atomic<bool> g_driver_failed(false);     // Preserve failure status across SDK callbacks.
@@ -409,6 +417,15 @@ static void custom_parameter_monitor() {
     }
 }
 
+// Only publish a stable handle after discovery has finished mutating the device.
+static device_handle connected_device() {
+    std::lock_guard<std::mutex> lock(device_mutex);
+    if (g_shutdown_requested || !g_device_events.empty() || !deviceConnected) {
+        return nullptr;
+    }
+    return odinDevice;
+}
+
 // Process command from file
 static void process_command_file() {
     if (!std::filesystem::exists(g_command_file_path)) {
@@ -442,7 +459,8 @@ static void process_command_file() {
         }
         
         if (command == "set") {
-            if (!deviceConnected || !odinDevice) {
+            const auto device = connected_device();
+            if (!device) {
                 #ifdef ROS2
                     RCLCPP_WARN(rclcpp::get_logger("command_processor"), "Device not connected!");
                 #else
@@ -511,7 +529,12 @@ static void process_command_file() {
                         if (g_map_transfer_thread.joinable()) {
                             g_map_transfer_thread.join();
                         }
-                        g_map_transfer_thread = std::thread([map_dir, map_name, device = odinDevice]() {
+                        g_map_transfer_thread = std::thread([map_dir, map_name, device]() {
+                            // A previous transfer may have outlived this connection.
+                            if (connected_device() != device) {
+                                g_map_transfer_in_progress.store(false);
+                                return;
+                            }
                             // 0 = use SDK default generation timeout (120s).
                             int ret = lidar_save_map(device, map_dir.c_str(), map_name.c_str(), 0);
                             // Always clear the in-progress flag when this thread exits
@@ -542,7 +565,8 @@ static void process_command_file() {
                 }
 
                 // Generic path for all other parameters (and save_map=0 / save_map=N>1).
-                int result = lidar_set_custom_parameter(odinDevice, param_name.c_str(), &value, sizeof(int));
+                if (connected_device() != device) return;
+                int result = lidar_set_custom_parameter(device, param_name.c_str(), &value, sizeof(int));
                 if (result == 0) {
                     #ifdef ROS2
                         RCLCPP_INFO(rclcpp::get_logger("command_processor"),
@@ -1283,12 +1307,11 @@ static void release_device()
     lidar_destory_device(device);
 }
 
-// Discovery runs on SDK threads. Keep C++ exceptions inside the callback boundary.
-static void lidar_device_callback(const lidar_device_info_t* device, bool attach)
+// The queue grants one callback ownership of setup and cleanup, without holding the mutex.
+static void handle_device_event(const lidar_device_info_t* device, bool attach)
 try
 {
-    std::lock_guard<std::mutex> lock(device_mutex);
-    if (g_shutdown_requested || (attach && odinDevice)) {
+    if (attach && (g_shutdown_requested || odinDevice)) {
         return;
     }
     int type = LIDAR_MODE_SLAM;
@@ -2002,6 +2025,27 @@ catch (const std::exception& error) {
     request_failure();
 }
 
+// Copy the SDK's short-lived event. Reentrant callbacks must not wait for the caller.
+static void lidar_device_callback(const lidar_device_info_t* device, bool attach)
+{
+    std::unique_lock<std::mutex> lock(device_mutex);
+    if (g_shutdown_requested) return;
+    if (attach && !device) {
+        request_failure();
+        return;
+    }
+    g_device_events.push({device ? *device : lidar_device_info_t{}, attach});
+    if (g_device_events.size() > 1) return;
+    while (!g_device_events.empty()) {
+        auto event = g_device_events.front();
+        lock.unlock();
+        handle_device_event(&event.info, event.attached);
+        lock.lock();
+        g_device_events.pop();
+    }
+    g_device_idle.notify_all();
+}
+
 // Keep publishers and the SDK alive until the main thread drains the driver.
 static int run_driver(bool& sdk_initialized)
 {
@@ -2045,21 +2089,21 @@ static int run_driver(bool& sdk_initialized)
     //   -100   driver has not opened the device yet
     //   <0     other SDK-side error (USB / timeout / malformed reply)
     //
-    // Concurrency: the underlying SDK calls are serialised by an
-    // internal mutex shared with other control commands, so no extra
-    // locking is required here.
+    // Each request uses the same snapshot for the connection check and SDK call.
+    // Never keep a driver mutex while the SDK might deliver a disconnect.
     // -----------------------------------------------------------------
     auto srv_get_ae = node->create_service<odin_ros_driver::srv::GetAe>(
         "/odin1/get_ae",
         [](const std::shared_ptr<odin_ros_driver::srv::GetAe::Request>  /*req*/,
                  std::shared_ptr<odin_ros_driver::srv::GetAe::Response> res) {
-            if (odinDevice == nullptr) {
+            const auto device = connected_device();
+            if (device == nullptr) {
                 res->success = false;
                 res->rc = -100;
                 return;
             }
             lidar_ae_info_t info{};
-            int rc = lidar_get_ae_info(odinDevice, &info);
+            int rc = lidar_get_ae_info(device, &info);
             res->rc            = rc;
             res->success       = (rc == 0);
             res->exposure_time = info.exposure_time;
@@ -2075,13 +2119,14 @@ static int run_driver(bool& sdk_initialized)
         "/odin1/get_awb",
         [](const std::shared_ptr<odin_ros_driver::srv::GetAwb::Request>  /*req*/,
                  std::shared_ptr<odin_ros_driver::srv::GetAwb::Response> res) {
-            if (odinDevice == nullptr) {
+            const auto device = connected_device();
+            if (device == nullptr) {
                 res->success = false;
                 res->rc = -100;
                 return;
             }
             lidar_awb_info_t info{};
-            int rc = lidar_get_awb_info(odinDevice, &info);
+            int rc = lidar_get_awb_info(device, &info);
             res->rc           = rc;
             res->success      = (rc == 0);
             res->rgain        = info.rgain;
@@ -2097,14 +2142,15 @@ static int run_driver(bool& sdk_initialized)
         "/odin1/set_ae",
         [](const std::shared_ptr<odin_ros_driver::srv::SetAe::Request>  req,
                  std::shared_ptr<odin_ros_driver::srv::SetAe::Response> res) {
-            if (odinDevice == nullptr) {
+            const auto device = connected_device();
+            if (device == nullptr) {
                 res->success = false;
                 res->rc = -100;
                 return;
             }
             lidar_cam_mode_e mode = (req->mode == 1)
                 ? LIDAR_CAM_MODE_MANUAL : LIDAR_CAM_MODE_AUTO;
-            int rc = lidar_set_ae_param(odinDevice, mode,
+            int rc = lidar_set_ae_param(device, mode,
                                         req->exposure_time, req->gain);
             res->rc      = rc;
             res->success = (rc == 0);
@@ -2114,14 +2160,15 @@ static int run_driver(bool& sdk_initialized)
         "/odin1/set_awb",
         [](const std::shared_ptr<odin_ros_driver::srv::SetAwb::Request>  req,
                  std::shared_ptr<odin_ros_driver::srv::SetAwb::Response> res) {
-            if (odinDevice == nullptr) {
+            const auto device = connected_device();
+            if (device == nullptr) {
                 res->success = false;
                 res->rc = -100;
                 return;
             }
             lidar_cam_mode_e mode = (req->mode == 1)
                 ? LIDAR_CAM_MODE_MANUAL : LIDAR_CAM_MODE_AUTO;
-            int rc = lidar_set_awb_param(odinDevice, mode,
+            int rc = lidar_set_awb_param(device, mode,
                                          req->rgain, req->bgain);
             res->rc      = rc;
             res->success = (rc == 0);
@@ -2148,13 +2195,14 @@ static int run_driver(bool& sdk_initialized)
                              odin_ros_driver::GetAe::Response&)>(
             [](odin_ros_driver::GetAe::Request  & /*req*/,
                odin_ros_driver::GetAe::Response &res) -> bool {
-                if (odinDevice == nullptr) {
+                const auto device = connected_device();
+                if (device == nullptr) {
                     res.success = false;
                     res.rc = -100;
                     return true;
                 }
                 lidar_ae_info_t info{};
-                int rc = lidar_get_ae_info(odinDevice, &info);
+                int rc = lidar_get_ae_info(device, &info);
                 res.rc            = rc;
                 res.success       = (rc == 0);
                 res.exposure_time = info.exposure_time;
@@ -2175,13 +2223,14 @@ static int run_driver(bool& sdk_initialized)
                              odin_ros_driver::GetAwb::Response&)>(
             [](odin_ros_driver::GetAwb::Request  & /*req*/,
                odin_ros_driver::GetAwb::Response &res) -> bool {
-                if (odinDevice == nullptr) {
+                const auto device = connected_device();
+                if (device == nullptr) {
                     res.success = false;
                     res.rc = -100;
                     return true;
                 }
                 lidar_awb_info_t info{};
-                int rc = lidar_get_awb_info(odinDevice, &info);
+                int rc = lidar_get_awb_info(device, &info);
                 res.rc           = rc;
                 res.success      = (rc == 0);
                 res.rgain        = info.rgain;
@@ -2202,14 +2251,15 @@ static int run_driver(bool& sdk_initialized)
                              odin_ros_driver::SetAe::Response&)>(
             [](odin_ros_driver::SetAe::Request  &req,
                odin_ros_driver::SetAe::Response &res) -> bool {
-                if (odinDevice == nullptr) {
+                const auto device = connected_device();
+                if (device == nullptr) {
                     res.success = false;
                     res.rc = -100;
                     return true;
                 }
                 lidar_cam_mode_e mode = (req.mode == 1)
                     ? LIDAR_CAM_MODE_MANUAL : LIDAR_CAM_MODE_AUTO;
-                int rc = lidar_set_ae_param(odinDevice, mode,
+                int rc = lidar_set_ae_param(device, mode,
                                             req.exposure_time, req.gain);
                 res.rc      = rc;
                 res.success = (rc == 0);
@@ -2224,14 +2274,15 @@ static int run_driver(bool& sdk_initialized)
                              odin_ros_driver::SetAwb::Response&)>(
             [](odin_ros_driver::SetAwb::Request  &req,
                odin_ros_driver::SetAwb::Response &res) -> bool {
-                if (odinDevice == nullptr) {
+                const auto device = connected_device();
+                if (device == nullptr) {
                     res.success = false;
                     res.rc = -100;
                     return true;
                 }
                 lidar_cam_mode_e mode = (req.mode == 1)
                     ? LIDAR_CAM_MODE_MANUAL : LIDAR_CAM_MODE_AUTO;
-                int rc = lidar_set_awb_param(odinDevice, mode,
+                int rc = lidar_set_awb_param(device, mode,
                                              req.rgain, req.bgain);
                 res.rc      = rc;
                 res.success = (rc == 0);
@@ -2575,7 +2626,8 @@ static void shutdown_driver(bool sdk_initialized)
     g_shutdown_requested = true;
     bool streaming;
     {
-        std::lock_guard<std::mutex> lock(device_mutex);
+        std::unique_lock<std::mutex> lock(device_mutex);
+        g_device_idle.wait(lock, [] { return g_device_events.empty(); });
         streaming = deviceConnected.exchange(false);
     }
     if (g_map_transfer_thread.joinable()) {
