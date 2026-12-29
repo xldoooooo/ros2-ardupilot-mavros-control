@@ -218,6 +218,73 @@ def _job(
     )
 
 
+@pytest.mark.parametrize("exit_path", ["save", "stop", "fault", "cleanup", "late_stop"])
+def test_sampling_release_and_publication_order(correction_node, tmp_path, monkeypatch, exit_path):
+    """用冻结候选和替身相机驱动真实工作线程入口，核对取消、故障和发布顺序。"""
+    from correction_interfaces.msg import CorrectionStatus
+
+    node = correction_node
+    job = node._job = _job(node, tmp_path, _candidate(node))
+    events, statuses, results = [], [], []
+    node._status_pub = SimpleNamespace(publish=statuses.append)
+    node._result_pub = SimpleNamespace(publish=results.append)
+    job.journal.write = lambda event, **fields: events.append(event)
+
+    def sample(current, _camera):
+        assert current is job
+        node._reject_sample(job, "未见目标")
+        node._publish_status()
+        with node._lock:
+            if exit_path == "stop":
+                node._request_job_stop_locked("取消采样")
+            if exit_path == "fault":
+                node._fail_job_locked(job, "首个故障")
+                node._fail_job_locked(job, "后续故障")
+        node._raise_if_stopping(job)
+
+    def close_camera():
+        events.append("close")
+        node._publish_status()
+        if exit_path == "late_stop":
+            with node._lock:
+                node._request_job_stop_locked("释放期间取消")
+        if exit_path == "cleanup":
+            raise RuntimeError("不能关闭")
+
+    camera = SimpleNamespace(latest=lambda: object(), close=close_camera)
+    monkeypatch.setattr(node, "_await_fresh_odometry", lambda _: None)
+    monkeypatch.setattr(node, "camera_factory", lambda *_, **__: camera)
+    monkeypatch.setattr(node, "_sample_until_candidate", sample)
+    monkeypatch.setattr(node, "_stop_image_capture", lambda: events.append("image") or True)
+    monkeypatch.setattr(node, "_stop_odometry_capture", lambda: events.append("odom") or True)
+    node._run_sampling_job(job)
+
+    saved = exit_path == "save"
+    assert events == [
+        "camera_ready", "sample_rejected", *(["stop_requested"] if exit_path == "stop" else []),
+        "close", *(["stop_requested"] if exit_path == "late_stop" else []), "image", "odom",
+        *(["window_committed"] if saved else []), "job_finished",
+    ]
+    sampling, stopping, terminal = statuses
+    result, = results
+    assert sampling.state == CorrectionStatus.STATE_SAMPLING and sampling.active
+    assert (sampling.frames_received, sampling.samples_rejected, sampling.message) == (1, 1, "未见目标")
+    assert stopping.state == CorrectionStatus.STATE_STOPPING and stopping.active
+    assert not terminal.active and terminal.state == (
+        CorrectionStatus.STATE_SUCCEEDED if saved else CorrectionStatus.STATE_FAILED
+    )
+    assert terminal.window_saved == result.window_saved == result.success == saved
+    assert terminal.resources_released == result.resources_released == (exit_path != "cleanup")
+    assert result.outcome == {
+        "save": "saved_unapplied", "stop": "stopped_before_commit", "late_stop": "stopped_before_commit",
+        "fault": "failed", "cleanup": "failed",
+    }[exit_path]
+    if exit_path == "fault":
+        assert terminal.last_error == result.message == "首个故障"
+    if exit_path == "cleanup":
+        assert not terminal.service_available and "不能关闭" in result.message
+
+
 def test_sampling_drops_reordered_images_without_failing(correction_node, tmp_path, monkeypatch):
     """大幅倒序和重复相机帧不终止采样，下一条新帧仍能正常收敛。"""
     import queue
