@@ -83,6 +83,7 @@ void OnboardControlNode::initialize_navigation()
       std::lock_guard<std::recursive_mutex> execution_lock(execution_mutex_);
       std::lock_guard<std::recursive_mutex> lock(mutex_);
       calibration_evidence_.observe(*message);
+      check_fusion_identity();
       navigation_.refresh_transform(local_origin(calibration_evidence_.samples().extnav));
       if (navigation_.frame() == "map" && !message->correction_valid &&
         message->final_sample_reference_mode == "local_identity_origin" &&

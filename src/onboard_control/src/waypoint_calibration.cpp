@@ -52,6 +52,7 @@ void OnboardControlNode::initialize_calibration()
     [this](correction_interfaces::msg::CorrectionStatus::SharedPtr message) {
       std::lock_guard<std::recursive_mutex> lock(mutex_);
       calibration_evidence_.observe(*message);
+      check_fusion_identity();
     }, telemetry_subscription_options_);
   calibration_pose_subscription_ = create_subscription<geometry_msgs::msg::PoseStamped>(
     "/extnav/pose_fcu", rclcpp::QoS(10),
@@ -211,6 +212,17 @@ void OnboardControlNode::start_waypoint_calibration(const SteadyTime & now)
   calibration_.claim_sent();
 }
 
+/** Even a mismatch between consecutive control ticks breaks continuous confirmation. */
+void OnboardControlNode::check_fusion_identity()
+{
+  const auto & run = calibration_.state();
+  if (run.stage == CalibrationStage::kFusion &&
+    (!calibration_evidence_.same_session(run) || !calibration_evidence_.applied(run)))
+  {
+    calibration_.interrupt_fusion();
+  }
+}
+
 /** Reconcile application with new bridge samples and the actual MAVROS EKF output. */
 void OnboardControlNode::update_waypoint_calibration(const SteadyTime & now, double dt)
 {
@@ -339,16 +351,19 @@ void OnboardControlNode::update_waypoint_calibration(const SteadyTime & now, dou
     }
   } catch (const std::exception & error) {fail(error.what()); return;}
 
-  if (!calibration_.tracks(status.job_id)) {return;}
-  // STOPPING also means normal capture cleanup before applying a frozen candidate.
-  // Wait for the terminal result; the existing total timeout still covers stalled cleanup.
-  if (status.state == Status::STATE_FAILED ||
-    status.application_state == Status::APPLICATION_REJECTED ||
-    status.application_state == Status::APPLICATION_UNKNOWN)
-  {
-    fail(status.last_error.empty() ? status.message : status.last_error); return;
+  if (calibration_.tracks(status.job_id)) {
+    // STOPPING can be normal capture cleanup. Only a failure of our own job is terminal.
+    if (status.state == Status::STATE_FAILED ||
+      status.application_state == Status::APPLICATION_REJECTED ||
+      status.application_state == Status::APPLICATION_UNKNOWN)
+    {
+      fail(status.last_error.empty() ? status.message : status.last_error); return;
+    }
+    calibration_.observe_application(status.state == Status::STATE_APPLYING, extnav.revision);
+  } else if (run.stage != CalibrationStage::kFusion) {
+    return;
   }
-  calibration_.observe_application(status.state == Status::STATE_APPLYING, extnav.revision);
+  // An unrelated heartbeat must not freeze the raw hover anchor or mask a loss of odometry.
   if (run.follow_fusion && !calibration_evidence_.velocity_ready(now, pose_timeout_seconds_)) {
     fail("修正后 extnav 速度不可用，无法安全衔接飞控融合"); return;
   }
@@ -357,8 +372,12 @@ void OnboardControlNode::update_waypoint_calibration(const SteadyTime & now, dou
     fail("原始Odin位姿/速度无效或超时，无法保持校准悬停点"); return;
   }
   if (!calibration_evidence_.applied(run)) {return;}
-  if (run.stage != CalibrationStage::kFusion) {
-    calibration_.applied(SteadyClock::now(), get_clock()->now().nanoseconds());
+  const bool first_application = run.stage != CalibrationStage::kFusion;
+  if (first_application || run.application_time == SteadyTime{}) {
+    calibration_.applied(SteadyClock::now(), get_clock()->now().nanoseconds(),
+      extnav.revision, status.window_revision);
+  }
+  if (first_application) {
     record_line_event("applied");
     // A first-point calibration may precede any need for a line reader.
     if (line_run_.active() && waypoint_task_.next() != nullptr) {line_worker_.prime();}
@@ -378,7 +397,7 @@ void OnboardControlNode::update_waypoint_calibration(const SteadyTime & now, dou
   const double join_speed = searched ?
     std::min(search_config_.stop_speed, waypoint_arrival_speed_tolerance_) : waypoint_arrival_speed_tolerance_;
   const auto settled = calibration_.settle(now, fused, reference_state_.current().position.head<2>(),
-    waypoint_hold_seconds_, searched || check_join, join_speed, status.window_revision);
+    waypoint_hold_seconds_, searched || check_join, join_speed);
   if (settled == CalibrationRun::Settlement::Waiting) {return;}
   if (settled == CalibrationRun::Settlement::Settling) {
     record_line_event("settling");

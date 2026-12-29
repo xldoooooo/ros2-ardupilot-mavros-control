@@ -66,9 +66,9 @@ TEST(CalibrationRun, FusedWindowIsTaskScopedAndStopRetainsRequestIdentity)
   run.observe_application(false, 9);
   run.observe_application(false, 8);
   EXPECT_TRUE(state.follow_fusion);
-  run.applied(t0, 40);
+  run.applied(t0, 40, 9, 6);
   EXPECT_FALSE(run.continues(true));
-  EXPECT_EQ(run.settle(t0 + 1s, true, {0., 0.}, 0., false, 0., 6), Settlement::Complete);
+  EXPECT_EQ(run.settle(t0 + 1s, true, {0., 0.}, 0., false, 0.), Settlement::Complete);
   run.stop();
   EXPECT_FALSE(run.active());
   EXPECT_FALSE(run.tracks("job-1"));
@@ -103,9 +103,9 @@ TEST(CalibrationRun, FusionDwellRestartsOnLossOrExcessReferenceMotion)
   run.started("job");
   run.observe_application(true, 8);
   EXPECT_TRUE(run.state().follow_fusion);
-  run.applied(t0, 20);
+  run.applied(t0, 20, 9, 6);
   const auto settle = [&](auto dt, bool fused, double x) {
-      return run.settle(t0 + dt, fused, {x, 0.}, 1., true, .125, 6);
+      return run.settle(t0 + dt, fused, {x, 0.}, 1., true, .125);
     };
   EXPECT_EQ(settle(1s, true, 1.), Settlement::Waiting);
   EXPECT_EQ(settle(2s, false, 1.), Settlement::Waiting);
@@ -196,6 +196,14 @@ TEST(CalibrationEvidence, FrozenJobRequiresServiceAndFinalBridgeAgreement)
   status.application_state = status.APPLICATION_APPLIED_STATUS;
   evidence.observe(status);
   EXPECT_TRUE(evidence.applied(run.state()));
+  for (auto * field : {&status.job_source_id, &status.service_odin_session_id,
+      &status.window_odin_session_id, &status.odin_session_id})
+  {
+    *field = "unrelated";
+    evidence.observe(status);
+    EXPECT_FALSE(evidence.applied(run.state()));
+    field->clear();
+  }
   for (auto flag : {&status.resources_released, &status.window_saved, &status.extnav_applied,
       &extnav.correction_valid, &extnav.final_sample_available, &extnav.final_sample_correction_valid})
   {
@@ -210,6 +218,28 @@ TEST(CalibrationEvidence, FrozenJobRequiresServiceAndFinalBridgeAgreement)
   evidence.observe(status);
   evidence.observe(extnav);
   EXPECT_FALSE(evidence.applied(run.state()));
+}
+
+/** A single mismatched status between ticks cannot leave a running dwell or replace its window. */
+TEST(CalibrationEvidence, OneInterruptedApplicationRequiresANewDwell)
+{
+  CalibrationRun run;
+  run.begin(t0, {"service", "session", 4}, 8, 15, 1);
+  run.started("job");
+  run.applied(t0 + 1s, 100, 9, 5);
+  const auto settle = [&run](auto dt) {
+      return run.settle(t0 + dt, true, {0., 0.}, 1., false, 0.);
+    };
+  EXPECT_EQ(settle(2s), Settlement::Waiting);
+  run.interrupt_fusion();
+  EXPECT_EQ(settle(4s), Settlement::Waiting);
+  EXPECT_EQ(run.state().stable_since, CalibrationRun::Time{});
+  EXPECT_EQ(run.state().applied_revision, 9U);
+  EXPECT_EQ(run.state().window_revision, 5U);
+  run.applied(t0 + 4s, 200, 9, 5);
+  EXPECT_EQ(settle(5s), Settlement::Waiting);
+  EXPECT_EQ(settle(6s - 1ns), Settlement::Waiting);
+  EXPECT_EQ(settle(6s), Settlement::Complete);
 }
 
 TEST(CalibrationEvidence, FusionKeepsDistinctAcquisitionAndReceiptBoundaries)
@@ -228,7 +258,7 @@ TEST(CalibrationEvidence, FusionKeepsDistinctAcquisitionAndReceiptBoundaries)
   CalibrationRun run;
   run.begin(t0, {"service", "session", 1}, 4, 15, 1);
   const auto application = t0 + 1s;
-  run.applied(application, 100);
+  run.applied(application, 100, 5, 2);
   VehicleKinematics vehicle;
   vehicle.position.x() = .25;
   vehicle.velocity.x() = .125;

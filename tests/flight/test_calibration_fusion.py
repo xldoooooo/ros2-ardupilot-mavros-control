@@ -1,4 +1,4 @@
-"""Replay E against the real executor with independent, fictitious FCU and extnav streams."""
+"""Check fusion against the real executor with independent, fictitious FCU and extnav streams."""
 
 from unittest.mock import Mock
 

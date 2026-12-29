@@ -268,6 +268,7 @@ private:
   void start_waypoint_calibration(const SteadyTime & now);
   /** Poll ownership, sampling/application and actual FCU fusion without blocking control. */
   void update_waypoint_calibration(const SteadyTime & now, double dt);
+  void check_fusion_identity();
   void initialize_tag_search();
   void prepare_tag_search(const Eigen::Vector3d & start);
   void update_tag_watch(const SteadyTime & now);

@@ -110,7 +110,16 @@ bool CalibrationEvidence::applied(const Run & run) const
   if (!samples_.status || !samples_.extnav) {return false;}
   const auto & status = *samples_.status;
   const auto & extnav = *samples_.extnav;
+  // Older status publishers omit the per-job and window session. An explicit mismatch is binding.
+  const auto compatible = [&run](const std::string & session) {
+      return session.empty() || session == run.session;
+    };
   return status.job_id == run.job && status.state == Status::STATE_SUCCEEDED && status.resources_released &&
+    compatible(status.odin_session_id) && compatible(status.window_odin_session_id) &&
+    compatible(status.service_odin_session_id) &&
+    (status.job_source_id.empty() || status.job_source_id == run.source) &&
+    (run.stage != CalibrationStage::kFusion ||
+    (extnav.revision == run.applied_revision && status.window_revision == run.window_revision)) &&
     status.window_saved && status.extnav_applied &&
     (status.application_state == Status::APPLICATION_APPLIED_ACK ||
     status.application_state == Status::APPLICATION_APPLIED_STATUS) &&
