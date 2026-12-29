@@ -32,7 +32,9 @@ public:
     std::optional<Status> status;
     std::optional<Extnav> extnav;
     nav_msgs::msg::Odometry::ConstSharedPtr raw;
-    bool raw_frame_error{};  // A bad frame cannot supply a new Odin clock or hide its own fault.
+    // Preserve the offending payload for diagnostics without advancing the accepted Odin clock.
+    nav_msgs::msg::Odometry::ConstSharedPtr rejected_frame;
+    Time rejected_frame_time{};
     geometry_msgs::msg::PoseStamped pose;
     Eigen::Vector3d velocity{Eigen::Vector3d::Zero()};
     Time status_time{}, extnav_time{}, raw_time{}, pose_time{}, velocity_time{};
