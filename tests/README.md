@@ -57,6 +57,8 @@ bash tests/run.sh --all
 | `ground-gui` | 地面主窗口、双入口、连接恢复、手动/上位机起飞门控、倒计时和工具页切换 |
 | `gui` | `ground-gui` 加摄像头、文件管理、Tag 修正独立窗口；保留相关模态/本机 HTTP 交互 |
 | `configuration` | Python/Shell 档案选择、设备身份与主机设置契约 |
+| `shared-camera` | 巡线与校准的共享采集、掉线重连及像素一致性 |
+| `line-samples` | 巡线几何与视觉进程。改动 `support/line_geometry.py` 时同时选择 `shared-camera` |
 
 界面专项不附带控制 C++、原生避障桥、推流/转码或修正算法回归。ROS 客户端、消息、算法、
 进程生命周期发生变化时，仍须选择相应业务组及集成层，不能用界面专项替代。

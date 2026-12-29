@@ -13,7 +13,7 @@ import pytest
 
 from line_follow import recording, worker
 from line_follow.config import LineSettings, load_settings
-from tests.waypoints.test_line_geometry import MOUNT, SHAPE, K, state
+from tests.support.line_geometry import K, MOUNT, SHAPE, state
 
 PROFILE = SimpleNamespace(intrinsics=SimpleNamespace(
     width=SHAPE[1], height=SHAPE[0], camera_matrix=K, distortion=np.zeros(5)), t_fcu_camera=MOUNT)

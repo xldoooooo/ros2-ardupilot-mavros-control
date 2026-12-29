@@ -17,7 +17,7 @@ from correction_service import shared_camera as camera
 from correction_service.config import load_config
 from correction_service.detector import AprilTagDetector
 from line_follow.worker import Vision
-from tests.waypoints.test_line_geometry import state
+from tests.support.line_geometry import state
 
 
 @pytest.fixture

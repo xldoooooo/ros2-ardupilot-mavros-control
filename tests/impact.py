@@ -63,6 +63,8 @@ CHECKS = {
     "gui": (*GROUND_GUI, *CAMERA_GUI, "tests/video/test_file_manager.py",
             "tests/video/test_downcam_panel.py", "tests/correction/test_correction_panel.py"),
     "configuration": ("tests/runtime/test_project_configuration.py",),
+    "shared-camera": ("tests/correction/test_shared_camera.py",),
+    "line-samples": ("tests/waypoints/test_line_geometry.py", "tests/waypoints/test_line_worker.py"),
 }
 # 执行器/映射的契约测试单独运行，不用产品全量测试替代选择器验证。
 SELF_TESTS = ("tests/test_selection.py", "tests/test_build_native.py")
@@ -163,6 +165,8 @@ RULES = {
     "src/correction_native/include/correction_native/capture_clock.hpp": ("waypoints",),
     "src/correction_native/src/bindings.cpp": ("waypoints",),
     "line_follow/*": ("waypoints", "flight", "visual_simulation"),
+    "line_follow/camera.py": ("shared-camera",),
+    "line_follow/worker.py": ("shared-camera",),
     "*onboard_correction.sh": ("correction",),
     "src/guided_sim/*": ("waypoints", "runtime"),
     "src/avoidance_bridge/*": ("runtime", "flight", "waypoints"),
@@ -236,6 +240,7 @@ RULES = {
     "tests/support/avoidance_node.py": ("flight",),
     "tests/support/calibration_node.py": ("flight",),
     "tests/support/line_worker.py": ("flight",),
+    "tests/support/line_geometry.py": ("line-samples", "shared-camera"),
     "tests/support/navigation_node.py": ("flight",),
     "tests/support/extnav.py": ("correction",),
     "tests/support/mavros_param_retry_fixture.py": ("flight",),
