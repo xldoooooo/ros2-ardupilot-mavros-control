@@ -450,3 +450,41 @@ def test_original_replaced_before_new_registration_is_preserved(tmp_path, operat
         current._rsync.assert_not_called()
         record, = current.records()
         assert 'changed' in record['error']
+
+
+@pytest.mark.parametrize('operation', ['cleanup', 'decision'])
+def test_rolled_back_removal_never_grants_authority(tmp_path, operation):
+    """SQLite total_changes still counts the removal after ROLLBACK."""
+    path = source(tmp_path, 'shared.mp4')
+    with closing(queue(tmp_path, 'simulation', retain=0)) as old:
+        old.enqueue(path, 'video', 'old', held=True)
+        if operation == 'cleanup':
+            old.set_delivery('old', 'ready')
+        with closing(queue(tmp_path, 'uav001')) as current:
+            key = current.enqueue(path, 'video', 'fresh' if operation == 'cleanup' else 'old', held=True)
+        baseline = stored(old)
+        old.db.execute('BEGIN')
+        old.db.execute('DELETE FROM uploads WHERE id=?', (key,))
+        old._cleanup()
+        old.db.rollback()
+        if operation == 'cleanup':
+            old._cleanup()
+            assert path.is_file()
+        else:
+            old.set_delivery('old', 'ready')
+            assert not old.db.execute('SELECT * FROM delivery').fetchall()
+        assert stored(old) == baseline
+
+
+def test_new_local_witness_rechecks_an_unlabelled_original_without_restart(tmp_path):
+    """A same-session event can supply evidence missing at recovery."""
+    with closing(queue(tmp_path, 'simulation')) as previous:
+        previous.enqueue(source(tmp_path, 'legacy.mp4'), 'video', 'legacy', held=True)
+        record, = previous.records()
+        record.pop('aircraft_id')
+        previous._save(record)
+    with closing(queue(tmp_path, 'simulation')) as current:
+        assert not current.delivery_sessions()
+        current.enqueue_event('session_start', 'legacy')
+        assert current.delivery_sessions() == ['legacy']
+        assert 'aircraft_id' not in current.records()[0]
