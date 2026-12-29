@@ -102,7 +102,7 @@ if(BUILD_TESTING)
     target_link_libraries(test_dob_controller dob_controller Eigen3::Eigen)
   endif()
   ament_add_gtest(test_reference_generator
-    test/test_reference_generator.cpp test/test_reference_state.cpp)
+    test/test_reference_generator.cpp test/test_reference_state.cpp test/test_waypoint_segment.cpp)
   if(TARGET test_reference_generator)
     target_include_directories(test_reference_generator PRIVATE include ${EIGEN3_INCLUDE_DIRS})
     target_link_libraries(test_reference_generator dob_controller Eigen3::Eigen)
