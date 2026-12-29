@@ -295,6 +295,9 @@ legacy_isolated bash tests/run.sh --tests tests/*/replay_*.py -- -s -ra --tb=sho
 | [共享相机标定拒绝（已转常规）](../tests/correction/test_shared_camera.py) | 用真实 Unix 套接字固定请求和服务端拒绝的先后顺序，以 `MSG_PEEK` 确认原始诊断在接收缓冲区，未消费它 |
 | [M1（已转常规）](../tests/video/test_delivery_isolation.py) | 临时上传库、地面交付和进程替身。对照未绑定、跨机同号及独立票号 |
 | [机型选择（已转常规）](../tests/runtime/test_aircraft_selector.py) | 临时选择文件分别交给 Python、Bash 和 Odin 直接入口，检查所选路径以及非法输入能否被拒绝 |
+| [Odin 退出和断开](../tests/runtime/replay_odin_shutdown.py) | 临时编译真实驱动与假 SDK，复测启动中断、重复退出、重入及设备断开。需要 ROS 2 开发环境，不启动实际驱动或打开设备 |
+
+复核降落时一起跑 [机载顺序](../tests/flight/test_flight_state.py) 和 [上位机投影](../tests/upstream/test_upstream_communication.py)。为保持已有消息布局，可靠进度使用 `飞控已回读 LAND，等待落地和解除武装`。改动时同步核对机载 `kLandConfirmed` 和地面 `_LAND_CONFIRMED`。服务只确认发送、快照显示上一拍 LAND 时均不报 07。只有可靠终态的旧端会延至成功补报。
 
 第二次主批复跑时，[原共享相机用例](../tests/correction/test_shared_camera.py)在 `mismatch.latest()` 偶发断管。原断言保留在常规回归。用下面的命令同时查看自然调度和固定顺序结果。测试只使用合成输入，不会启动真实相机。
 
