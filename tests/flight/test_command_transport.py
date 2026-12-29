@@ -1,11 +1,13 @@
 """以真实 ROS 类型和内存端点验证地面命令、服务回执及租约交互。"""
 
+import time
 from concurrent.futures import Future
 from functools import partial
 from types import SimpleNamespace
 
 from ground_station_core.config import INTERFACE_VERSION
-from ground_station_core.models import VehicleSnapshot
+from ground_station_core.event_log import LogLevel
+from ground_station_core.models import CommandRequest, CommandResult, VehicleSnapshot
 from ground_station_core.ros_controller import GroundStationRosController
 
 
@@ -14,13 +16,14 @@ def _clock(stamp):
     return SimpleNamespace(get_clock=lambda: SimpleNamespace(now=lambda: SimpleNamespace(to_msg=stamp)))
 
 
-def test_command_queue_sends_one_stamped_message_at_a_time() -> None:
+def test_command_queue_sends_one_stamped_message_at_a_time(monkeypatch) -> None:
     """运动、两次独立 LAND 与维护命令共用序号，每轮只取一次发送戳。"""
     from builtin_interfaces.msg import Time
     from guided_interfaces.msg import MotionIntent
     from guided_interfaces.srv import FlightCommand, SetGpsOrigin, SetNavigationMode
     from rclpy.serialization import deserialize_message, serialize_message
 
+    monkeypatch.setattr(time, "monotonic", lambda: 20.)
     client = GroundStationRosController(source_id="local")
     client.snapshot = lambda: VehicleSnapshot(
         onboard_available=True, interface_version=INTERFACE_VERSION, control_authority=True,
@@ -75,5 +78,57 @@ def test_command_queue_sends_one_stamped_message_at_a_time() -> None:
     assert (origin.origin.latitude, origin.origin.longitude, origin.origin.altitude) == (31., 119., 17.)
     assert navigation.mode == "map"
     assert list(pending) == list(range(2, 12))
+    assert all(deadline == 26. for _, _, deadline in pending.values())
     progress, = client.results_after(0)
     assert progress.ticket == 1 and progress.success and not progress.final
+
+
+def test_service_acknowledgement_precedes_timeout_at_deadline(monkeypatch) -> None:
+    """同轮先读取已完成的服务响应，飞行命令被接收后仍须另等执行结果。"""
+    from guided_interfaces.srv import FlightCommand
+
+    client = GroundStationRosController(source_id="local")
+    monkeypatch.setattr(time, "monotonic", lambda: 26.)
+    pending = {i: (Future(), CommandRequest(i, "land"), 26.) for i in range(1, 6)}
+    pending[1][0].set_result(FlightCommand.Response(accepted=True))
+    pending[2][0].set_result(FlightCommand.Response(accepted=False, message="拒绝"))
+    pending[3][0].set_result(None)
+    pending[4][0].set_exception(RuntimeError("断开"))
+
+    client._poll_pending_services(pending)
+    assert not pending
+    assert client.wait_for_result(1, timeout=0, require_final=False) is None
+    assert client.results_after(0) == [
+        CommandResult(1, 2, "land", False, "拒绝"),
+        CommandResult(2, 3, "land", False, "机载服务无响应"),
+        CommandResult(3, 4, "land", False, "机载服务调用异常: 断开"),
+        CommandResult(4, 5, "land", False, "等待机载服务接收确认超时"),
+    ]
+
+
+def test_progress_and_final_results_share_cursor_and_ticket_lookup() -> None:
+    """按票等待区分进度和终态，增量游标须跨票保序，并保留机载计数。"""
+    from guided_interfaces.msg import CommandResult as RemoteResult
+
+    client = GroundStationRosController(source_id="local")
+    remote = RemoteResult(sequence=8, command="waypoints", message="执行中", final=False,
+                          waypoint_index=2, waypoint_count=3)
+    client._ingest_command_result(remote, True)
+    progress = CommandResult(1, 8, "waypoints", True, "执行中", False, 2, 3)
+    assert client.wait_for_result(8, timeout=0) is None
+    assert client.wait_for_result(8, timeout=0, require_final=False) == progress
+    assert client.results_after(0) == [progress]
+
+    client._emit_result(9, "motion", True, "已发送", final=False)
+    remote.message, remote.final = "中止", True
+    client._ingest_command_result(remote, False)
+    final = CommandResult(3, 8, "waypoints", False, "中止", True, 2, 3)
+    assert client.results_after(progress.sequence) == [
+        CommandResult(2, 9, "motion", True, "已发送", False),
+        final,
+    ]
+    assert not client.results_after(final.sequence)
+    assert client.wait_for_result(8, timeout=0) == final
+    assert [entry.level for entry in client.event_log.snapshot()] == [
+        LogLevel.INFO, LogLevel.DEBUG, LogLevel.ERROR,
+    ]
