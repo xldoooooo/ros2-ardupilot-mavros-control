@@ -195,7 +195,7 @@ def test_desktop_icon_and_login_autostart_use_project_launcher(tmp_path, monkeyp
     assert not startup.autostart_path().exists() and launcher.is_file()
 
 
-@pytest.mark.parametrize("case", ["managed", "custom", "other_checkout", "symlink", "no_autostart"])
+@pytest.mark.parametrize("case", ["managed", "custom", "other_checkout", "symlink", "hardlink", "no_autostart"])
 def test_install_recognizes_only_unchanged_shortcuts_from_this_checkout(tmp_path, monkeypatch, case):
     """重装只迁移本树原样生成的自启和菜单，不替用户打开自启。"""
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
@@ -217,6 +217,8 @@ def test_install_recognizes_only_unchanged_shortcuts_from_this_checkout(tmp_path
         path.parent.mkdir(parents=True, exist_ok=True)
         if case == "symlink":
             path.symlink_to(linked)
+        elif case == "hardlink":
+            path.hardlink_to(linked)
         else:
             path.write_text(old)
 
@@ -231,6 +233,47 @@ def test_install_recognizes_only_unchanged_shortcuts_from_this_checkout(tmp_path
     else:
         for path in (menu, login):
             assert path.read_text() == old and path.is_symlink() == (case == "symlink")
+            if case == "hardlink":
+                assert path.samefile(linked)
+
+
+@pytest.mark.parametrize("action", ["menu", "enable", "disable"])
+@pytest.mark.parametrize("case", ["custom", "other_checkout", "symlink", "hardlink", "broken"])
+def test_shortcut_conflict_preserves_existing_files(tmp_path, monkeypatch, action, case):
+    """新的目标路径也必须属于本树，冲突时不清理已安装的入口。"""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    folder = tmp_path / "data/applications"
+    folder.mkdir(parents=True)
+    old_menu = folder / f"{startup.DESKTOP_ID}.desktop"
+    old = startup._desktop_contents().replace("新版 V5", "旧版").replace(
+        "start_ground_v5.sh", "start_ground_all.sh"
+    ).replace("ground-station-v5\n", "ground-station\n")
+    old_menu.write_text(old)
+    target = folder / f"{startup.V5_DESKTOP_ID}.desktop" if action == "menu" else startup.autostart_path()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    other = tmp_path / "other.desktop"
+    if case != "broken":
+        other.write_text(startup._desktop_contents())
+    if case in ("symlink", "broken"):
+        target.symlink_to(other)
+    elif case == "hardlink":
+        target.hardlink_to(other)
+    elif case == "other_checkout":
+        target.write_text(startup._desktop_contents().replace(str(startup.PROJECT_ROOT), "/other"))
+    else:
+        target.write_text(startup._desktop_contents() + "Hidden=true\n")
+    before = target.lstat().st_ino, target.read_bytes() if target.exists() else None
+    with pytest.raises(FileExistsError, match="保留"):
+        if action == "menu":
+            startup.install_desktop_launcher()
+        else:
+            startup.set_login_autostart(action == "enable")
+    assert old_menu.read_text() == old
+    assert (target.lstat().st_ino, target.read_bytes() if target.exists() else None) == before
+    assert (other.read_text() if other.exists() else None) == (
+        None if case == "broken" else startup._desktop_contents()
+    )
 
 
 @pytest.mark.parametrize("launcher", [None, "start_ground_v5.sh"])
