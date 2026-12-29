@@ -15,6 +15,7 @@ import time
 from typing import Any, TextIO
 from urllib.parse import quote
 
+from .capture_state import CaptureProgress
 from .config import (
     DEFAULT_MEDIAMTX_BINARY,
     RTP_JPEG_MAX_DIMENSION,
@@ -98,8 +99,6 @@ class CameraController:
         self._ffmpeg_log_stream: TextIO | None = None
         self._ffmpeg_monitor: threading.Thread | None = None
         self._stop_requested = False
-        self._started_at: datetime | None = None
-        self._started_monotonic: float | None = None
         # 采集可以先退出。每轮封装单独从 pending 经 checking 进入 ready 或 failed。
         self._recording_id = 0
         self._recording_state = "idle"
@@ -108,9 +107,7 @@ class CameraController:
         self._current_recording: Path | None = None
         self._last_recording: Path | None = None
         self._last_snapshot: Path | None = None
-        self._progress: dict[str, str] = {}
-        self._progress_baseline_media: float | None = None
-        self._progress_baseline_monotonic: float | None = None
+        self._progress = CaptureProgress()
         self._normalize_mjpeg_for_rtsp = False
         self._snapshot_counters = {"manual": 0, "gcs": 0}
 
@@ -194,11 +191,7 @@ class CameraController:
                 self._state = "starting"
                 self._last_error = ""
                 self._stop_requested = False
-                self._progress = {}
-                self._progress_baseline_media = None
-                self._progress_baseline_monotonic = None
-                self._started_at = None
-                self._started_monotonic = None
+                self._progress = CaptureProgress()
                 self._current_recording = None
                 self._partial_recording = None
                 self._normalize_mjpeg_for_rtsp = False
@@ -229,9 +222,7 @@ class CameraController:
                 self._start_mediamtx(config)
                 final_recording, partial_recording = self._recording_paths(config)
                 with self._state_lock:
-                    # 从采集进程拉起前计时，包含RTSP就绪探测期间已采集的帧。
-                    self._started_at = datetime.now()
-                    self._started_monotonic = time.monotonic()
+                    self._progress.start(datetime.now(), time.monotonic())
                 self._start_ffmpeg(
                     config,
                     partial_recording,
@@ -254,8 +245,7 @@ class CameraController:
                 self._stop_processes()
                 with self._state_lock:
                     self._state = "error"
-                    self._started_at = None
-                    self._started_monotonic = None
+                    self._progress.start_failed()
                     self._normalize_mjpeg_for_rtsp = False
                 raise CameraServiceError(self._recording_error) from exc
             return self.status()
@@ -273,11 +263,7 @@ class CameraController:
             with self._state_lock:
                 self._state = "stopped"
                 self._last_error = ""
-                self._started_at = None
-                self._started_monotonic = None
-                self._progress = {}
-                self._progress_baseline_media = None
-                self._progress_baseline_monotonic = None
+                self._progress = CaptureProgress()
                 self._normalize_mjpeg_for_rtsp = False
             return self.status()
 
@@ -335,29 +321,7 @@ class CameraController:
     def status(self) -> dict[str, Any]:
         """返回 GUI轮询所需的纯数据快照，不阻塞视频进程。"""
         with self._state_lock:
-            elapsed = 0.0
-            if self._started_monotonic is not None:
-                elapsed = max(0.0, time.monotonic() - self._started_monotonic)
-            frame = self._integer_progress("frame")
-            media_elapsed = self._integer_progress("out_time_us") / 1_000_000.0
-            if frame <= 0 and media_elapsed > 0.0:
-                # FFmpeg stream-copy 时 frame 恒为 0；媒体时间由逐包 setts 生成，
-                # 因而可稳定还原已处理包数，同时仍用墙钟时间衡量实际吞吐。
-                frame = int(round(media_elapsed * self._config.fps))
-            measured_fps = 0.0
-            if (
-                self._progress_baseline_media is not None
-                and self._progress_baseline_monotonic is not None
-                and media_elapsed > self._progress_baseline_media
-            ):
-                sample_elapsed = max(
-                    0.0, time.monotonic() - self._progress_baseline_monotonic
-                )
-                if sample_elapsed > 0.2:
-                    media_delta = media_elapsed - self._progress_baseline_media
-                    measured_fps = media_delta * self._config.fps / sample_elapsed
-            elif frame and elapsed > 0.2:
-                measured_fps = frame / elapsed
+            progress = self._progress.status(self._config.fps, time.monotonic)
             return {
                 "state": self._state,
                 "running": self._state == "running" and self._ffmpeg_running(),
@@ -380,17 +344,7 @@ class CameraController:
                 "last_snapshot_file": (
                     str(self._last_snapshot) if self._last_snapshot else ""
                 ),
-                "started_at": (
-                    self._started_at.isoformat(timespec="seconds")
-                    if self._started_at
-                    else ""
-                ),
-                "elapsed_seconds": elapsed,
-                "media_elapsed_seconds": media_elapsed,
-                "frame": frame,
-                "measured_fps": measured_fps,
-                "bitrate": self._progress.get("bitrate", ""),
-                "speed": self._progress.get("speed", ""),
+                **progress,
                 "ffmpeg_pid": self._ffmpeg.pid if self._ffmpeg_running() else 0,
                 "mediamtx_pid": (
                     self._mediamtx.pid if self._mediamtx_running() else 0
@@ -967,18 +921,7 @@ class CameraController:
                 key, separator, value = line.strip().partition("=")
                 if separator and key:
                     with self._state_lock:
-                        self._progress[key] = value
-                        if (
-                            key == "out_time_us"
-                            and self._progress_baseline_media is None
-                        ):
-                            try:
-                                media_seconds = int(value) / 1_000_000.0
-                            except ValueError:
-                                media_seconds = 0.0
-                            if media_seconds > 0.0:
-                                self._progress_baseline_media = media_seconds
-                                self._progress_baseline_monotonic = time.monotonic()
+                        self._progress.observe(key, value, time.monotonic)
         return_code = process.wait()
         with self._state_lock:
             if process is not self._ffmpeg or self._stop_requested:
@@ -1070,13 +1013,6 @@ class CameraController:
     def _format_fps_argument(fps: float) -> str:
         """生成FFmpeg接受且不引入无意义小数的帧率参数。"""
         return str(int(fps)) if float(fps).is_integer() else f"{fps:g}"
-
-    def _integer_progress(self, key: str) -> int:
-        """容错读取FFmpeg进度整数值。"""
-        try:
-            return int(self._progress.get(key, "0"))
-        except ValueError:
-            return 0
 
     @staticmethod
     def _write_log_header(stream: TextIO, component: str) -> None:
