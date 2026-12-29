@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 from pathlib import Path
+from threading import Event, Thread
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -97,6 +98,42 @@ def test_stream_copy_progress_uses_first_positive_sample_and_resets_at_stop(came
     stopped = camera.stop()
     assert stopped['elapsed_seconds'] == stopped['measured_fps'] == stopped['frame'] == 0
     assert stopped['speed'] == stopped['bitrate'] == ''
+
+
+@pytest.mark.parametrize('restart', [False, True])
+def test_late_ffmpeg_progress_cannot_repopulate_a_stopped_or_replaced_capture(camera, restart):
+    """A timed-out monitor still drains stdout and waits, but no longer owns the counters."""
+    reading, release = Event(), Event()
+
+    def output():
+        yield 'frame=22'
+        reading.set()
+        release.wait()
+        yield from ['frame=42', 'out_time_us=2000000', 'speed=2x', 'bitrate=8M']
+
+    camera.start()
+    old = camera._ffmpeg = Mock(stdout=output())
+    old.poll.return_value = 0
+    worker = camera._ffmpeg_monitor = Thread(target=camera._monitor_ffmpeg, args=(old,))
+    worker.start()
+    try:
+        assert reading.wait(3) and camera.status()['frame'] == 22
+        # Simulate the bounded join returning while a final progress block is pending.
+        with patch.object(worker, 'join'):
+            expected = camera.stop()
+        if restart:
+            expected = camera.start()
+            camera._ffmpeg = Mock()
+            camera._ffmpeg.poll.return_value = 0
+    finally:
+        release.set()
+        worker.join(3)
+    assert not worker.is_alive()
+    old.wait.assert_called_once_with()
+    actual = camera.status()
+    for key in ('recording_id', 'recording_file', 'recording_state', 'state',
+                'frame', 'media_elapsed_seconds', 'measured_fps', 'speed', 'bitrate'):
+        assert actual[key] == expected[key]
 
 
 @pytest.mark.parametrize('container,muxer', [('mp4', 'mp4'), ('mkv', 'matroska'), ('avi', 'avi')])
