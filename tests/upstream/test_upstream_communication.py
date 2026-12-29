@@ -138,6 +138,7 @@ def test_command_mapping_preserves_duplicate_negative_photo_numbers() -> None:
     ("mutation", "message"),
     (
         (lambda value: value.update(clientNo="UAV99999"), "编号不一致"),
+        (lambda value: value.update(commandNo=["02"]), "不支持的 commandNo"),
         (
             lambda value: value["taskPoints"][0].update(z=0.05),  # type: ignore[index]
             "[0.1, 50]",

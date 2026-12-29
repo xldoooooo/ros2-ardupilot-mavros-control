@@ -86,7 +86,7 @@ def parse_command(
             f"命令 clientNo={client_no!r} 与当前无人机编号不一致"
         )
     command_no = payload.get("commandNo")
-    mapping = _MAPPINGS_BY_NO.get(command_no)
+    mapping = _MAPPINGS_BY_NO.get(command_no) if isinstance(command_no, str) else None
     if mapping is None:
         raise UpstreamProtocolError(f"不支持的 commandNo: {command_no!r}")
 
@@ -219,7 +219,11 @@ def _finite_number(value: Any, field: str) -> float:
     """解析有限 JSON 数值并明确排除布尔值、NaN 与无穷大。"""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise UpstreamProtocolError(f"{field} 必须是数值")
-    result = float(value)
+    try:
+        result = float(value)
+    except OverflowError as exc:
+        # JSON 整数可能超出双精度范围，仍须走同一条 02 拒绝与撤销路径。
+        raise UpstreamProtocolError(f"{field} 必须是有限数值") from exc
     if not math.isfinite(result):
         raise UpstreamProtocolError(f"{field} 必须是有限数值")
     return result
