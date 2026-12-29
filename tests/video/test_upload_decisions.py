@@ -63,3 +63,34 @@ def test_late_ack_observes_decision_and_owner_at_write_time(tmp_path, change):
                 assert row['state'] == 'retained'
             current._cleanup()
             assert path.exists() == (change != 'ready')
+
+
+@pytest.mark.parametrize('state', ['acknowledged', 'retained'])
+def test_existing_failure_blocks_delete_even_after_a_stale_ack_overwrite(tmp_path, state):
+    """Old writers could leave the authoritative failure and a stale eligible upload row."""
+    with closing(queue(tmp_path)) as current:
+        path = waiting_for_ack(current, tmp_path)
+        if state == 'acknowledged':
+            current._read_acks()
+        else:
+            current.set_delivery('round', 'ready')
+        with current.db:
+            current.db.execute("INSERT OR REPLACE INTO delivery VALUES ('round', 'failed', 'expired')")
+        assert current.records()[0]['state'] == state
+        current._cleanup()
+        assert path.read_bytes() == b'original recording'
+        row, = current.records()
+        assert row['state'] == 'needs_attention' and row['error'] == 'expired'
+
+
+def test_retained_original_needs_its_ready_decision_at_deletion(tmp_path):
+    """A retained recording can have no independent upload ACK."""
+    path = tmp_path / 'recording.mp4'
+    path.write_bytes(b'original')
+    with closing(queue(tmp_path)) as current:
+        current.enqueue(path, 'video', 'round', held=True)
+        current.set_delivery('round', 'ready')
+        with current.db:
+            current.db.execute("DELETE FROM delivery WHERE session_id='round'")
+        current._cleanup()
+        assert path.read_bytes() == b'original' and current.records()[0]['error']
