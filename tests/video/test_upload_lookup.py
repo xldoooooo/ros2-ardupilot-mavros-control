@@ -1,0 +1,109 @@
+"""Check the cancellation decisions made from a persistent upload queue."""
+
+from contextlib import closing, nullcontext
+import json
+import sqlite3
+from unittest.mock import Mock
+
+import pytest
+
+from video_service.media_transfer import UploadQueue
+
+
+@pytest.fixture
+def queue(tmp_path):
+    """Put an unrelated record ahead of the active transfer without starting a worker."""
+    with closing(UploadQueue(tmp_path, 'test', 'unused', '/unused')) as uploads:
+        for index, session in enumerate(('other', 'active'), start=1):
+            uploads._save(dict(id=f'id-{session}', session_id=session, kind='video',
+                               state='uploading', created_at=index))
+        uploads._active_record_id = 'id-active'
+        yield uploads
+
+
+@pytest.mark.parametrize('state, stops', [
+    ('queued', False), ('uploading', False), ('retry', False), ('held', False), ('awaiting_ack', False),
+    ('acknowledged', False), ('retained', True), ('needs_attention', True), ('cache_deleted', True),
+])
+def test_active_check_reads_latest_state(queue, state, stops):
+    """Read persisted changes on each check, ignoring terminal decisions for other uploads."""
+    active = queue.records()[-1]
+    queue.set_delivery('other', 'ready')
+    assert queue.records()[0]['state'] == 'retained'
+    queue._check_active()
+    active['state'] = state
+    queue._save(active)
+    if stops:
+        with pytest.raises(RuntimeError, match='^Session media upload stopped by delivery decision$'):
+            queue._check_active()
+    else:
+        queue._check_active()
+    queue._active_record_id = 'missing'
+    queue._check_active()
+
+
+@pytest.mark.parametrize('external', [False, True])
+@pytest.mark.parametrize('offset, data, error, message', [
+    (1, '{', json.JSONDecodeError, 'Expecting property name'),
+    (0, '{', json.JSONDecodeError, 'Expecting property name'),
+    (0, '{"id":"other"}', KeyError, 'created_at'),
+    (0, '{"created_at":0}', KeyError, 'id'),
+    (0, '{"id":"other","created_at":"bad"}', TypeError, 'not supported'),
+])
+def test_active_check_keeps_queue_errors_visible(queue, external, offset, data, error, message):
+    """Corruption in either row remains visible even after a successful check."""
+    queue._check_active()
+    record_id = queue.records()[offset]['id']
+    writer = closing(sqlite3.connect(queue.root / 'uploads.sqlite3')) if external else nullcontext(queue.db)
+    with writer as db, db:
+        db.execute('UPDATE uploads SET data=? WHERE id=?', (data, record_id))
+    with pytest.raises(error, match=message):
+        queue._check_active()
+    queue._active_record_id = None
+    queue._check_active()
+    queue._active_record_id = record_id
+    queue.stop.set()
+    with pytest.raises(RuntimeError, match='^Upload queue is stopping$'):
+        queue._check_active()
+
+
+def test_invalid_sort_key_written_through_queue(queue):
+    """Saving an unrelated incomplete record cannot hide errors from the next check."""
+    queue._save(dict(id='incomplete', session_id='third', kind='video', state='held'))
+    with pytest.raises(KeyError, match='created_at'):
+        queue._check_active()
+
+
+def test_restart_uses_first_embedded_id_in_creation_order(queue):
+    """An old row with a mismatched key still wins over a newer duplicate after recovery."""
+    first, active = queue.records()
+    with queue.db:
+        queue.db.execute('UPDATE uploads SET data=? WHERE id=?',
+                         (json.dumps(dict(first, id=active['id'], state='retained')), first['id']))
+    queue.close()
+    with closing(UploadQueue(queue.root, 'test', 'unused', '/unused')) as reopened:
+        assert [row['state'] for row in reopened.records()] == ['retained', 'retry']
+        reopened._active_record_id = active['id']
+        with pytest.raises(RuntimeError, match='stopped by delivery decision'):
+            reopened._check_active()
+
+
+@pytest.mark.parametrize('kind, decision, stop', [
+    ('video', 'ready', True), ('image', 'ready', False), ('event', 'ready', False),
+    ('video', 'failed', True), ('image', 'failed', True), ('event', 'failed', True),
+])
+def test_stop_process_uses_session_and_active_kind(queue, kind, decision, stop):
+    """The process decision is separate from the persisted state, especially for events."""
+    active = queue.records()[-1]
+    active['kind'] = kind
+    queue._save(active)
+    queue.current_process = Mock()
+    queue.current_process.poll.return_value = None
+    queue._stop_process = Mock()
+    queue.set_delivery('other', decision)
+    queue._stop_process.assert_not_called()
+    queue.set_delivery('active', decision)
+    if stop:
+        queue._stop_process.assert_called_once_with(queue.current_process)
+    else:
+        queue._stop_process.assert_not_called()
