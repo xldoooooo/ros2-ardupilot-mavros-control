@@ -99,6 +99,40 @@ def test_delivery_poll_excludes_history_but_keeps_unresolved_failures(tmp_path):
         queue.close()
 
 
+def test_ground_ftp_upload_keeps_original_held_and_polls_until_terminal(tmp_path):
+    """Ground publishing never authorizes a fallback, even across a restart."""
+    queue = _queue(tmp_path)
+    try:
+        queue.enqueue(_source(tmp_path), 'video', 'live', held=True)
+        queue.enqueue(_source(tmp_path, 'other.mp4'), 'video', 'backup')
+        backup = next(row for row in queue.records() if row['session_id'] == 'backup')
+        backup.update(state='acknowledged', acknowledged_at=time.time())
+        queue._save(backup)
+        for session in ('live', 'backup'):
+            queue.set_delivery(session, 'uploading')
+        queue._upload = Mock()
+        queue.tick()
+        queue._upload.assert_not_called()
+        assert {row['session_id']: row['state'] for row in queue.records()} == {
+            'live': 'held', 'backup': 'acknowledged',
+        }
+    finally:
+        queue.close()
+
+    queue = _queue(tmp_path)
+    try:
+        assert set(queue.delivery_sessions()) == {'live', 'backup'}
+        for session in ('live', 'backup'):
+            queue.set_delivery(session, 'ready')
+            queue.set_delivery(session, 'uploading')
+        assert queue.delivery_sessions() == []
+        assert {row['state'] for row in queue.records()} == {'retained'}
+        with pytest.raises(ValueError, match='Unknown video delivery state'):
+            queue.set_delivery('live', 'unknown')
+    finally:
+        queue.close()
+
+
 @pytest.mark.parametrize('fault', [
     PermissionError(errno.EACCES, 'Permission denied'),
     OSError(errno.ENOSPC, 'No space left on device'),

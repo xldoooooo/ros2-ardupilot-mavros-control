@@ -23,6 +23,10 @@ from relay_config import render_devices
 GPU_BACKENDS = ('intel', 'nvidia', 'amd')
 # Finite probes never touch the user's output; slow driver initialization gets a generous timeout.
 PROBE_TIMEOUT = 40
+# Allow a blocked 15 s RTSP read to return before the encoder drains and closes its file.
+WORKER_STOP_SECONDS = 20
+# Bound reaping separately after SIGKILL, even if a driver is unresponsive.
+WORKER_REAP_SECONDS = 2
 # A stable per-user installation keeps optional Intel drivers out of experiment directories.
 DEFAULT_INTEL_RUNTIME = Path(os.environ.get('XDG_DATA_HOME', Path.home() / '.local/share')) / 'ros2-ardupilot-video/intel-opencl'
 # SDP describes RTSP video tracks; limit the analysis window without changing network timeouts.
@@ -92,8 +96,13 @@ def build_command(args, backend, shader_path, input_url=None, output_url=None, p
             # Unlike select, framestep updates the encoder's rate-control clock as well as dropping frames.
             filters += f',framestep={step}'
         else:
-            filters += (f",select='isnan(prev_selected_t)+gt(floor((t-start_t)*{fps}+0.00001),"
-                        f"floor((prev_selected_t-start_t)*{fps}+0.00001))'")
+            # Match relay_cpu: allow less than one input tick only for quantized clocks.
+            def slot(pts):
+                if getattr(args, 'integral_frame_ticks', False):
+                    return f'floor(({pts}-start_pts)*{fps}*TB)'
+                return f'ceil(({pts}-start_pts+1)*{fps}*TB)'
+
+            filters += f",select='isnan(prev_selected_pts)+gt({slot('pts')},{slot('prev_selected_pts')})'"
     command += ['-threads', '2', '-i', source, '-map', '0:v:0', '-an', '-vf', filters,
                 *encoder, '-b:v', args.bitrate, '-g', str(args.gop), '-bf', '0']
     if fps:
@@ -156,7 +165,7 @@ def validate_source(args, calibration):
     if args.input.startswith('rtsp://'):
         command += ['-rtsp_transport', 'tcp', '-timeout', '15000000', *RTSP_PROBE_OPTIONS]
     command += ['-select_streams', 'v:0', '-show_entries',
-                'stream=width,height,color_range,avg_frame_rate,r_frame_rate', '-of', 'json', args.input]
+                'stream=width,height,color_range,avg_frame_rate,r_frame_rate,time_base', '-of', 'json', args.input]
     result = subprocess.run(command, capture_output=True, text=True, timeout=PROBE_TIMEOUT)
     if result.returncode:
         raise RuntimeError(f'无法读取输入视频：{result.stderr.strip()}')
@@ -173,6 +182,11 @@ def validate_source(args, calibration):
         if rate > 0:
             args.source_fps = rate
             break
+    try:
+        tick = Fraction(streams[0].get('time_base', '0/1'))
+    except (ValueError, ZeroDivisionError, TypeError):
+        tick = None
+    args.integral_frame_ticks = bool(tick and args.source_fps and (tick * args.source_fps).numerator == 1)
     if getattr(args, 'fps', None) and frame_step(args) is None:
         logging.warning('输入帧率 %s 与目标 %s 非整数比例或未知；GPU 使用时间戳抽帧，实际帧率及码率可能偏离目标',
                         args.source_fps or '未知', args.fps)
@@ -201,16 +215,14 @@ def cpu_command(args):
 def supervise(args, calibration, state):
     """Probe GPUs, preserving recording fragments if a live backend fails."""
     stopping = False
-    process = None
+    probing = True
 
     def stop(signum, frame):
-        """Forward a graceful stop and suppress fallback on deliberate shutdown."""
+        """Interrupt startup probes, but never interrupt Popen or re-enter its wait lock."""
         nonlocal stopping
         stopping = True
-        if process is None:
+        if probing:
             raise KeyboardInterrupt
-        if process is not None and process.poll() is None:
-            process.send_signal(signal.SIGINT)
 
     signal.signal(signal.SIGINT, stop)
     signal.signal(signal.SIGTERM, stop)
@@ -280,6 +292,7 @@ def supervise(args, calibration, state):
             logging.info('使用 AMD：VAAPI → Vulkan/libplacebo 去畸变 → VAAPI（含主存搬运）')
         else:
             logging.info('使用 Intel：VAAPI → OpenCL → VAAPI 共享表面')
+        probing = False
         while not stopping:
             report('starting', backend, warning, '\n'.join(failures))
             args.progress.unlink(missing_ok=True)
@@ -294,13 +307,9 @@ def supervise(args, calibration, state):
             with error_log.open('w') as errors:
                 process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=errors,
                                            env=worker_environment if backend == 'intel' else None)
-                marked_running, stop_at = False, None
+                marked_running = False
                 try:
-                    while process.poll() is None:
-                        if stopping:
-                            stop_at = stop_at or time.monotonic()
-                            if time.monotonic() - stop_at > 20:
-                                process.kill()
+                    while not stopping and process.poll() is None:
                         if not marked_running:
                             try:
                                 progress = args.progress.read_text(errors='replace')
@@ -315,14 +324,16 @@ def supervise(args, calibration, state):
                     if process.poll() is None:
                         process.send_signal(signal.SIGINT)
                         try:
-                            process.wait(timeout=20)
+                            process.wait(timeout=WORKER_STOP_SECONDS)
                         except subprocess.TimeoutExpired:
                             process.kill()
-                            process.wait()
-            code = process.wait()
+                            process.wait(timeout=WORKER_REAP_SECONDS)
+            code = process.returncode
             with error_log.open() as errors:
                 detail = ''.join(deque(errors, maxlen=12)).strip()
-            if stopping:
+            # FFmpeg reports 255 after graceful SIGINT. A killed or failed encoder
+            # must still leave an interruption on its recording.
+            if stopping and (code == 0 or (backend != 'cpu' and code == 255)):
                 report('stopped', backend, warning)
                 return 0
             if code == 0:
@@ -337,7 +348,7 @@ def supervise(args, calibration, state):
             logging.error('%s 处理退出（%s）：%s', backend, code, detail)
             detail = f'{backend} 退出码 {code}：{detail}'
             failures.append(detail)
-            if backend == 'cpu' or getattr(args, 'recording', None):
+            if stopping or backend == 'cpu' or getattr(args, 'recording', None):
                 # The owner starts a new recording fragment when recovering a live GPU failure.
                 report('error', backend, warning, detail)
                 return 1

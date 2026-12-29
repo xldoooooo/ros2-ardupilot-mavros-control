@@ -181,14 +181,15 @@ class UploadQueue:
                 unfinished = record['state'] in {'held', 'queued', 'retry', 'uploading',
                                                   'awaiting_ack', 'needs_attention'}
                 awaiting_decision = (record['state'] == 'acknowledged'
-                                     and decisions.get(record['session_id']) in {'waiting', 'fallback'})
+                                     and decisions.get(record['session_id']) in {'waiting', 'fallback', 'uploading'})
                 if unfinished or awaiting_decision:
                     pending[record['session_id']] = record['created_at']
         return sorted(pending, key=pending.get, reverse=True)
 
     def set_delivery(self, session_id, state, reason=''):
         """Persist delivery decisions and stop only the affected session's active transfer."""
-        if state not in {'waiting', 'fallback', 'ready', 'failed'}:
+        # Ground FTP publication is pending. Only fallback releases a held original.
+        if state not in {'waiting', 'fallback', 'uploading', 'ready', 'failed'}:
             raise ValueError(f'Unknown video delivery state: {state}')
         with self.lock:
             previous = self.db.execute('SELECT state FROM delivery WHERE session_id=?', (session_id,)).fetchone()
