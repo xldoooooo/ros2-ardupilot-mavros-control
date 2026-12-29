@@ -42,7 +42,7 @@
 ## 验证与按需资料
 
 地面导航切换先看[重启脚本](../scripts/onboard/switch_navigation_mode.sh)，发布者、空闲状态和新驱动会话由[重启前后检查](../scripts/lib/navigation_evidence.py)读取。
-核对手动飞行栈、视频进程及 systemd 服务的工作区和启动身份，查[停机范围](../scripts/lib/stack_processes.bash)。
+核对飞行栈、视频、校准和导航切换所用服务的工作区、启动身份及手工进程树，查[停机范围](../scripts/lib/stack_processes.bash)。
 
 在仓库根目录运行 [只读构建清单](../scripts/diagnostics/runtime_plan.sh) `bash scripts/diagnostics/runtime_plan.sh onboard --ros-distro humble`。可选 `ground`（V5 地面站，使用 `tf2_ros` 和内置预览，无需 RViz）、`onboard`（基础机载）、`camera`（共享下视）、`bridge`（独立桥）或 `full`（原机载完整包集）。计划优先采用 `--ros-distro`，随后是对应地面或机载入口的发行版变量、当前 `ROS_DISTRO` 和系统检测。这里只打印命令。`ground` 仅对两套接口和 `guided_sim` 做三包最小诊断，不含机载库或本地 SITL 的完整运行依赖。日常完整安装仍按[地面站安装脚本](../scripts/ground/setup_ground_station.sh)构建六包。原机载构建入口在选择发行版前生成依赖名称，使用 Humble 时仍需预先导出正确的 `ROS_DISTRO`。
 

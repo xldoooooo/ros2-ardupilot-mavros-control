@@ -35,8 +35,13 @@ sudo systemctl disable --now odin-correction.service
 
 安装器使用已构建的主项目和独立规划器；`--install-only` 仅安装，不启用或启动。
 避障任一组件退出会结束该组，systemd 十秒后重启；主动停止服务不会自动重启。
-`stop_avoidance.sh` 同时停止对应 unit，避免清理进程后被监督器再次拉起。
+`stop_avoidance.sh` 是独立运维入口，会停止对应 unit 并全机匹配进程，多工作区并行时需特别留意。
+导航切换仅重启核实归属的服务或本机型的手动启动器。
 各服务故障互不绑定，不更改飞控解锁或起飞逻辑。
+
+手工停止飞行栈、主摄或校准时，脚本只清理当前工作区可确认的进程和私有后代，跳过共享下视采集进程。
+systemd 仍按照各服务的 `KillMode` 处理进程组。若第一个读者由 `KillMode=control-group` 的服务启动，
+停该服务可能同时中断共享采集，其他读者需重新连接。
 
 默认重定位在 `config/aircraft/<编号>/navigation.env` 设置 `NAVIGATION_MODE=map`，
 地图路径在同档案 `odin/reloc.yaml`；不写入系统环境。更新后重启飞控服务生效。

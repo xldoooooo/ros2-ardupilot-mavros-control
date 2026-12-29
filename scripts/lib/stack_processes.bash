@@ -3,10 +3,10 @@
 
 # A service name is shared across checkouts. Never stop another working directory.
 stack_check_unit() {
-  local unit="$1" workspace="$2" launcher="$3" directory command
+  local unit="$1" workspace="$2" launcher="$3" directory command expected_directory="${4:-$2}"
   directory="$(systemctl show --property=WorkingDirectory --value "${unit}")" || directory=""
   command="$(systemctl show --property=ExecStart --value "${unit}")" || command=""
-  if [[ -z "${directory}" || ! "${directory}" -ef "${workspace}" ||
+  if [[ -z "${directory}" || ! "${directory}" -ef "${expected_directory}" ||
         "${command}" != *"/scripts/onboard/${launcher}"* ]]; then
     echo "[stop] Cannot verify ${unit} in ${workspace} (WorkingDirectory=${directory}); left untouched" >&2
     return 1
@@ -56,6 +56,8 @@ stack_owns_process() {
   fi
   case "${role}:${program}" in
     avoidance:"${root}"/scripts/onboard/start_avoidance.sh) return 0 ;;
+    correction:"${root}"/scripts/onboard/start_onboard_correction.sh|\
+    correction:"${root}"/install/correction_service/lib/correction_service/correction_node) return 0 ;;
     video:"${root}"/scripts/onboard/start_onboard_video.sh|video:"${root}"/video_service/onboard_video_node.py) return 0 ;;
     flight:"${root}"/scripts/onboard/start_onboard_control.sh|flight:"${root}"/scripts/onboard/components/start_*.sh) return 0 ;;
     flight:"${root}"/install/onboard_control/lib/onboard_control/onboard_control_node) return 0 ;;
@@ -70,6 +72,11 @@ stack_owns_process() {
     return
   fi
   [[ "${workspace}" -ef "${root}" ]] || return 1
+  if [[ "${role}" == correction ]]; then
+    [[ "${program##*/}" == ros2 && "${args[1]:-}" == run &&
+       "${args[2]:-}" == correction_service && "${args[3]:-}" == correction_node ]]
+    return
+  fi
   # The manual launcher execs ros2 with this aircraft's absolute configuration.
   if [[ "${role}" == avoidance ]]; then
     [[ "${program##*/}" == ros2 && "${args[1]:-}" == launch && "${args[2]:-}" == avoidance_bridge &&
@@ -100,6 +107,8 @@ stack_roots() {
     pattern='start_onboard_video\.sh|onboard_video_node|ffmpeg|mediamtx'
   elif [[ "${role}" == avoidance ]]; then
     pattern='start_avoidance\.sh|ros2 launch avoidance_bridge'
+  elif [[ "${role}" == correction ]]; then
+    pattern='start_onboard_correction\.sh|correction_node'
   else
     pattern='start_onboard_control\.sh|start_(link|mavros|odin|extnav)\.sh|ros2 (run|launch)|mavros_node|host_sdk_sample|image_overlay_node|extnav_to_vision_pose|onboard_control_node'
   fi

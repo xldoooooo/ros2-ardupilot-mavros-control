@@ -175,9 +175,8 @@ def test_correction_root_launchers_are_independent_and_executable() -> None:
     assert "ROS_AUTOMATIC_DISCOVERY_RANGE" in start
     assert "correction_service is already running" in start
     assert 'systemctl stop "${SERVICE_NAME}"' in stop
-    assert "signal_targets INT" in stop
-    assert "signal_targets TERM" in stop
-    assert "signal_targets KILL" in stop
+    # 三种信号及接收进程由上面的隔离回放逐条核对。
+    assert 'stack_stop_processes correction "${WORKSPACE_ROOT}"' in stop
     assert "active extnav correction is unchanged" in stop
     combined = start + stop
     for forbidden in (
