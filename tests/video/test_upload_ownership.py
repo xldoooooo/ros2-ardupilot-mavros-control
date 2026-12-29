@@ -546,3 +546,52 @@ def test_duplicate_embedded_id_cannot_hide_a_second_path_reference(tmp_path, cap
         assert stored(current)[new] == baseline[new]
         assert not separate.exists()
         assert any('主键' in message for message in caplog.messages)
+
+
+@pytest.mark.parametrize('operation', ['delivery', 'worker', 'recovery'])
+def test_misaligned_json_id_never_addresses_another_aircrafts_sql_row(tmp_path, operation, caplog):
+    """The embedded ID points at a valid foreign key. Preserve both rows and both files."""
+    foreign = source(tmp_path, 'foreign.mp4')
+    local = source(tmp_path, 'local.mp4')
+    with closing(queue(tmp_path, 'simulation')) as old:
+        foreign_id = old.enqueue(foreign, 'video', 'foreign', held=True)
+    with closing(queue(tmp_path, 'uav001')) as current:
+        key = current.enqueue(local, 'video', 'local', held=operation == 'delivery')
+        row = next(r for r in current.records() if r['id'] == key)
+        row['id'] = foreign_id
+        if operation == 'recovery':
+            row['state'] = 'uploading'
+        with current.db:
+            current.db.execute('UPDATE uploads SET data=? WHERE id=?', (json.dumps(row), key))
+        baseline = stored(current)
+    with closing(queue(tmp_path, 'uav001', retain=0)) as restored:
+        assert len(restored.records()) == 2
+        restored._ssh, restored._rsync = Mock(), Mock()
+        if operation == 'delivery':
+            restored.set_delivery('local', 'ready')
+        elif operation == 'worker':
+            restored.tick()
+        assert stored(restored) == baseline
+        restored._ssh.assert_not_called()
+        restored._rsync.assert_not_called()
+        assert foreign.is_file() and local.is_file()
+        assert any('主键' in message for message in caplog.messages)
+
+
+def test_deleted_duplicate_id_cannot_cancel_a_live_reference_during_recovery(tmp_path):
+    """Loading a tombstone is not the same operation as deleting its namesake."""
+    path = source(tmp_path, 'shared.mp4')
+    with closing(queue(tmp_path, 'simulation')) as old:
+        old.enqueue(path, 'video', 'old', held=True)
+        old.set_delivery('old', 'ready')
+        new_id = old.enqueue(path, 'video', 'fresh', held=True)
+        fresh = next(r for r in old.records() if r['id'] == new_id)
+        deleted = dict(fresh, session_id='past', state='cache_deleted', created_at=fresh['created_at'] + 1)
+        with old.db:
+            old.db.execute("INSERT INTO uploads VALUES ('legacy', ?)", (json.dumps(deleted),))
+        baseline = stored(old)
+    with closing(queue(tmp_path, 'simulation', retain=0)) as current:
+        current._cleanup()
+        assert path.is_file()
+        assert stored(current)[new_id] == baseline[new_id]
+        assert stored(current)['legacy'] == baseline['legacy']
