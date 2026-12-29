@@ -121,7 +121,19 @@ w_i = 1 / sigma_i²
 编码框参与解码，不改变纠错或质量门。`size_m` 必须测量**编码区域最外侧黑边**的边长，
 不能测装饰外框或整张纸。
 
-[正式采样](correction_service/node.py)要求 `expected_tag_id` 已列入本机 Tag 表。同帧有其他 ID 时，
+在仓库根目录可[只读预检](correction_service/tag_dictionary.py)任意 `tag_pose.csv` 副本。最后的位置参数是本次所需的 ID，可省略。
+
+```bash
+PYTHONPATH=correction_service .venv/bin/python -m correction_service.tag_dictionary /path/to/tag_pose.csv 0 1
+```
+
+预检直接读取 OpenCV 的 `DICT_APRILTAG_36h11`，当前为 0～586。未使用的越界 ID 只提示。
+表格错误、字典不可用，或所需目标不在表内或超出字典范围时返回非零。预检不连接 ROS，也不写文件。
+
+[正式采样](correction_service/node.py)和预检测只接受已列入本机 Tag 表且字典可识别的目标。
+`ConfigureTags` 保留完整旧表，读写时提示不可识别的 ID。`CorrectionStatus.configured_tag_ids` 供航点校验，
+只列可识别的已配置 ID。若字典不可用或整表越界，该列表为空，普通航点和表格读取仍可用。
+同帧有其他 ID 时，
 只对目标按其尺寸精修并求解 PnP。目标缺失、求解失败或质量不合格时拒绝该样本。
 [检测器](correction_service/detector.py)单独使用时，`marker_ids` 保留搜索区域内所有解码结果，
 传入空目标表只解码，不生成位姿。若同一目标 ID 有多个位姿，当前采样取首个解再检查质量，
@@ -162,11 +174,15 @@ GUI 重开只读取这些权威状态，不自计数，也不要求磁盘窗口�
   完全不调用 extnav；
 - `apply=true`：先保留临时窗口，通过 Odin session + expected extnav revision CAS 提交；
   只有 ACK 或匹配 `applied_job_id/session/revision/value` 的新鲜权威状态确认后才保存窗口；
-- `apply_saved`：不重开相机、不增加 N，只短时订阅 raw 复算当前 FCU 中心实际跳变，随后释放；
+- `apply_saved` 应用已保存候选时不重开相机、不增加 N。写入前短时订阅 raw 复算当前 FCU 中心实际跳变，随后释放。
+  已确认的保存结果仍在同一版本生效时，重复请求只核对权威状态，不再提交。
 - `stop`：应用发出前丢弃本次临时 keyframe；应用发出后不能撤销，只继续 ACK/状态对账；
 - `clear_window`：只清窗口、保存候选和 N，不调用 extnav maintenance clear，不改变 active；
 - 明确拒绝时保留旧正式窗口；ACK 超时不能冒充“未应用”，对账仍无结论时锁存
-  `application_unknown`，只允许同一 job/candidate 幂等重试，禁止刷新 CAS 覆盖第三方 revision。
+  `application_unknown`，只允许同一 job/candidate 按首次提交基线幂等重试，禁止刷新 CAS 覆盖第三方 revision。
+  用 `apply_saved` 对账时，若新鲜状态的 job、会话、修正值一致且 revision 高于原基线，只补本地记录。
+  这时不订阅 raw、不重发修正，未落窗的首次或后续采样仅计一次。过期候选也可核查，但不能重发。
+  切换 Odin 会话后，旧请求的证据只保留在结果与日志中。刷新状态后从新窗口开始首次校准。
 
 结果分别表达 `window_saved`、`resources_released`、`application_state` 与
 `application_confirmed_by_status`，不会压成一个含糊的 success。extnav 已确认应用、但本地窗口
@@ -279,8 +295,10 @@ ID 必须唯一非负，坐标/角度必须有限，边长必须为正，至少�
 点击“+”将这一组参数追加为最大ID后的新行；输入保留，首次读取时边长默认采用文件中首个Tag的边长。
 左下箭头只交换选中行与相邻行的五项参数，ID保持原位升序；减号始终删除末行，“清空”删除全部草稿。
 空表需新增Tag后才能保存；服务不可用、请求中或其他禁用状态下，“保存并应用”显示灰色。
-活动校准或应用结果未知期间不能保存；配置变化后清空旧几何的窗口、候选和累计次数，
+活动校准或应用结果未知期间不能保存。同值保存保留原文件、窗口和候选，几何变化后清空旧窗口、候选和累计次数，
 当前 extnav 生效修正保持。重新读取会替换未保存草稿，普通状态刷新不会覆盖编辑。
+服务用同一组档案字节解析配置并计算指纹。运行中如从外部改过档案或共享 Odin 外参，读取和保存会提示重新加载服务；
+保存前还会核对活动指纹，避免以旧内存覆盖他人改动。
 该入口为独立新增服务，已有飞行/校准协议不变；升级时地面与飞机均须重建
 `correction_interfaces` 和 `correction_service`，旧服务仍可校准但配置页会提示缺少接口。
 
@@ -404,6 +422,8 @@ jq -r 'select(.diagnostic_complete and .success) as $j | .checkpoints[] |
 指纹/几何/Tag 地图、first/next/stop/clear/apply、时间源、session/revisions、窗口前后、逐帧
 Q/质量、keyframe 的 P/Q/sigma/weight/residual、淘汰前后配准、门限、实际 FCU 跳变、请求、
 ACK/状态对账和资源结果；非有限值写为 JSON `null`，不输出非法 NaN。
+日志盘不可写时会告警，审计可能缺行。确认应用与作业终态应核对服务结果和权威状态。
+服务在对账时限内继续接收迟到 ACK，时限后仍未知时使用 `apply_saved` 核查。
 
 - Tag 方向以官方原图为准；现场相机固定方式和机械外参变动后必须重新核对。现场 CSV
   由用户维护，部署不覆盖。已有采样/apply 流程通过不代表独立真值精度验收完成。

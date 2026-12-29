@@ -35,7 +35,7 @@ from .ros_session import RosSession
 from .service_telemetry import BackendTelemetry, VideoTelemetry
 from .vehicle_telemetry import StatusMonitor, VehicleTelemetry as _VehicleStateStore
 from .waypoint_io import RouteTag
-from .waypoint_submission import validate_tag_search, validate_waypoint_task
+from .waypoint_submission import hardware_tag_error, validate_tag_search, validate_waypoint_task
 # RViz 配置与仿真仍通过此入口引用预览话题、坐标系和变换。
 from .waypoint_preview import (
     MAP_PREVIEW_FRAME_ID, PREVIEW_FRAME_ID, VEHICLE_POSE_TOPIC, WAYPOINT_MARKERS_TOPIC,
@@ -284,6 +284,11 @@ class GroundStationRosController:
             raise ValueError("photoNo 数量必须与航点数量一致")
         tag_payload = {}
         search_enabled = validate_tag_search(snapshot, points, tag_search)
+        # 旧校准服务可能回传字典范围外的缓存 ID，下发整表前也要核验。
+        if self.domain_id == HARDWARE_DOMAIN_ID:
+            for point in points:
+                if point.is_calibration and (error := hardware_tag_error(point.calibration_tag_id)):
+                    raise ValueError(error)
         if route_tags:
             tag_payload = route_tag_payload(
                 points, route_tags, snapshot, hardware=self.domain_id == HARDWARE_DOMAIN_ID,

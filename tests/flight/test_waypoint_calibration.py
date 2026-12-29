@@ -55,6 +55,18 @@ def test_calibration_validates_sequence_and_modes(calibration_node):
 
 
 @pytest.mark.parametrize("avoidance_node", [{"waypoint_hold_seconds": .1}], indirect=True)
+def test_dictionary_empty_set_refuses_only_calibration_points(calibration_node):
+    """An empty usable dictionary must reject required targets and leave plain routes usable."""
+    h = calibration_node
+    h.calibration.configured_tag_ids = []
+    h.spin(.2)
+    assert not execute(h, [point(tag=0)]).accepted
+    assert not execute(h, [point(tag=587)]).accepted
+    assert execute(h, [point(calibration=False)]).accepted
+    assert not h.starts and not h.owner_requests
+
+
+@pytest.mark.parametrize("avoidance_node", [{"waypoint_hold_seconds": .1}], indirect=True)
 def test_application_requires_fusion_and_preserves_absolute_goals(calibration_node):
     """Capture immediately, freeze the index, then join measured corrected pose to the unchanged goal."""
     h = calibration_node
@@ -229,9 +241,14 @@ def test_failure_lands_and_cancel_ignores_late_result(calibration_node, failure)
         if failure == "cancel":
             assert h.command(FlightCommand.Request.COMMAND_HOVER).accepted
         else:
+            # The service receives Start before the controller learns its job ID.
+            # Lost Start replies and mode changes during that gap are exercised in test_calibration_ownership.
+            h.until(lambda: h.status[-1].calibration_job_id == h.calibration.job_id)
             h.state.mode = "LOITER"
             h.until(lambda: not h.status[-1].calibration_active)
             h.until(lambda: bool(h.stops))
+            stop, = h.stops
+            assert stop.job_id == h.calibration.job_id and stop.source_id == h.starts[0].source_id
         h.finish_calibration()
         h.spin(.4)
         assert not h.status[-1].calibration_active and not h.land_calls

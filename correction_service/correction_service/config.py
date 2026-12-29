@@ -17,7 +17,14 @@ from typing import Any
 import numpy as np
 import yaml
 
+# ROS 包和可执行文件只接受普通标识符。
 _ROS_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+# 相机独立用户只读取这四份文件。
+_CAMERA_FILES = ("intrinsics.yaml", "extrinsics.yaml", "camera.conf", "lens.conf")
+# 保留既有字节指纹次序，Odin 共享外参最后追加。
+_SERVICE_FILES = (
+    "general_settings.yaml", "intrinsics.yaml", "extrinsics.yaml", "tag_pose.csv", "camera.conf", "lens.conf",
+)
 
 
 @dataclass(frozen=True)
@@ -225,13 +232,34 @@ def _positive(value: Any, name: str, *, allow_zero: bool = False) -> float:
     return result
 
 
-def _load_yaml(path: Path) -> dict[str, Any]:
-    """读取标准 YAML，拒绝空文件和非映射根节点。"""
+def _read_bytes(path: Path) -> bytes:
+    """一次读取原始字节，解析与指纹共用，保留文件名用于诊断。"""
     try:
-        loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
-    except (OSError, yaml.YAMLError) as exc:
+        return path.read_bytes()
+    except OSError as exc:
+        raise ValueError(f"无法读取配置 {path}: {exc}") from exc
+
+
+def _load_yaml(path: Path, files: dict[Path, bytes]) -> dict[str, Any]:
+    """在同一快照内解析标准 YAML，拒绝空文件和非映射根节点。"""
+    try:
+        loaded = yaml.safe_load(files[path].decode("utf-8"))
+    except (UnicodeError, yaml.YAMLError) as exc:
         raise ValueError(f"无法读取配置 {path}: {exc}") from exc
     return _mapping(loaded, str(path))
+
+
+def _service_files(root: Path) -> tuple[dict[Path, bytes], dict[str, Any], Path]:
+    """冻结本机档案，再按这份总配置指定的位置读取 Odin 外参。"""
+    files = {root / name: _read_bytes(root / name) for name in _SERVICE_FILES}
+    general = _load_yaml(root / "general_settings.yaml", files)
+    reference = _mapping(general.get("fcu_reference"), "fcu_reference")
+    value = str(reference.get("extrinsics_file", "")).strip()
+    if not value:
+        raise ValueError("fcu_reference.extrinsics_file 必须指定 Odin 外参配置")
+    odin = (root / Path(value).expanduser()).resolve()
+    files[odin] = _read_bytes(odin)
+    return files, general, odin
 
 
 def _matrix(spec: Any, rows: int, cols: int, name: str) -> np.ndarray:
@@ -245,9 +273,9 @@ def _matrix(spec: Any, rows: int, cols: int, name: str) -> np.ndarray:
     return data.reshape(rows, cols)
 
 
-def _load_intrinsics(config_dir: Path) -> Intrinsics:
+def _load_intrinsics(config_dir: Path, files: dict[Path, bytes]) -> Intrinsics:
     """加载并验证分辨率、焦距矩阵和畸变向量。"""
-    data = _load_yaml(config_dir / "intrinsics.yaml")
+    data = _load_yaml(config_dir / "intrinsics.yaml", files)
     width = int(data.get("image_width", 0))
     height = int(data.get("image_height", 0))
     matrix = _matrix(data.get("camera_matrix"), 3, 3, "camera_matrix")
@@ -282,9 +310,9 @@ def _load_intrinsics(config_dir: Path) -> Intrinsics:
     )
 
 
-def _load_extrinsics(config_dir: Path) -> np.ndarray:
+def _load_extrinsics(config_dir: Path, files: dict[Path, bytes]) -> np.ndarray:
     """加载相机光学系到 FCU FLU 的 T_fcu_camera。"""
-    data = _load_yaml(config_dir / "extrinsics.yaml")
+    data = _load_yaml(config_dir / "extrinsics.yaml", files)
     if data.get("transform_name") != "T_fcu_camera":
         raise ValueError("相机外参必须明确为 T_fcu_camera，请迁移旧 IMU 外参")
     transform = _matrix(data.get("matrix"), 4, 4, "T_fcu_camera")
@@ -296,15 +324,6 @@ def _load_extrinsics(config_dir: Path) -> np.ndarray:
     if not math.isclose(float(np.linalg.det(rotation)), 1.0, abs_tol=1e-6):
         raise ValueError("T_fcu_camera 旋转矩阵行列式不为 1")
     return transform
-
-
-def _load_tags(config_dir: Path) -> dict[int, TagPose]:
-    """加载人工维护的 Tag 世界坐标，拒绝重复 ID 与非正边长。"""
-    path = config_dir / "tag_pose.csv"
-    try:
-        return parse_tag_csv(path.read_text(encoding="utf-8"))
-    except OSError as exc:
-        raise ValueError(f"无法读取 {path}: {exc}") from exc
 
 
 # CSV 字段及顺序同时用于文件、远端接口与配置表格。
@@ -345,19 +364,27 @@ def format_tag_csv(tags: dict[int, TagPose]) -> str:
     return stream.getvalue()
 
 
-def _tag_snapshot(root: Path, text: str) -> tuple[dict[int, TagPose], str, str]:
-    """准备本次提交的 Tag 表、规范 CSV 与指纹，不改磁盘或当前服务配置。"""
-    tags = parse_tag_csv(text)
-    canonical = format_tag_csv(tags)
-    # 保留原有指纹来源和读取次序，其他运行参数仍沿用当前服务快照。
-    general = _load_yaml(root / "general_settings.yaml")
-    extrinsics = (root / Path(general["fcu_reference"]["extrinsics_file"]).expanduser()).resolve()
-    fingerprint = _configuration_fingerprint(root, extrinsics, tag_csv=canonical)
-    return tags, canonical, fingerprint
+def _active_files(config: ServiceConfig) -> dict[Path, bytes]:
+    """拒绝把外部编辑后的字节指纹与运行中的旧几何混合。"""
+    try:
+        files, _, _ = _service_files(config.config_dir)
+    except (ValueError, TypeError, OSError) as exc:
+        raise ValueError(f"配置读取失败，请重新加载校准服务：{exc}") from exc
+    if _configuration_fingerprint(files) != config.config_fingerprint:
+        raise ValueError("配置已在服务外修改，请重新加载校准服务")
+    return files
 
 
-def _replace_tag_csv(root: Path, canonical: str) -> None:
-    """同目录写入、刷盘并继承权限后原子替换，失败时清理临时文件。"""
+def read_tag_config(config: ServiceConfig) -> str:
+    """只返回与活动配置指纹相符的磁盘原文。"""
+    return _active_files(config)[config.config_dir / "tag_pose.csv"].decode("utf-8")
+
+
+def _replace_tag_csv(config: ServiceConfig, canonical: str) -> str:
+    """刷盘后在同一目录锁内核对旧快照、原子替换并返回新指纹。"""
+    import fcntl  # 只在 Linux 机载服务保存时使用，地面只读解析无需文件锁。
+
+    root = config.config_dir
     path = root / "tag_pose.csv"
     temporary_path = None
     try:
@@ -368,34 +395,48 @@ def _replace_tag_csv(root: Path, canonical: str) -> None:
             stream.flush()
             os.fsync(stream.fileno())
         temporary_path.chmod(path.stat().st_mode & 0o777)
-        temporary_path.replace(path)
+        # 锁定目录，避免文件被 replace 换掉后其他服务实例锁住的是另一 inode。
+        directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(directory, fcntl.LOCK_EX)
+            files = _active_files(config)
+            files[path] = canonical.encode("utf-8")
+            fingerprint = _configuration_fingerprint(files)
+            temporary_path.replace(path)
+            return fingerprint
+        finally:
+            os.close(directory)
     finally:
         if temporary_path is not None:
             temporary_path.unlink(missing_ok=True)
 
 
 def save_tag_config(config: ServiceConfig, text: str) -> ServiceConfig:
-    """仅在 CSV 替换成功后返回包含新 Tag 和指纹的服务快照。"""
-    root = config.config_dir
-    tags, canonical, fingerprint = _tag_snapshot(root, text)
-    _replace_tag_csv(root, canonical)
+    """同值保存不重写原文；变更时内存、回读和新指纹共用实际落盘的规范文本。"""
+    tags = parse_tag_csv(text)
+    # 面板回传规范 CSV 时，度与弧度往返可能相差一个浮点末位。
+    if tags == config.tags or tags == parse_tag_csv(format_tag_csv(config.tags)):
+        _active_files(config)
+        return config
+    canonical = format_tag_csv(tags)
+    tags = parse_tag_csv(canonical)
+    fingerprint = _replace_tag_csv(config, canonical)
     return replace(config, tags=tags, config_fingerprint=fingerprint)
 
 
-def _load_ini(path: Path) -> configparser.ConfigParser:
+def _load_ini(path: Path, files: dict[Path, bytes]) -> configparser.ConfigParser:
     """读取带注释的 INI 配置并禁用隐式字符串插值。"""
     parser = configparser.ConfigParser(interpolation=None)
     try:
-        with path.open("r", encoding="utf-8") as stream:
-            parser.read_file(stream)
-    except (OSError, configparser.Error) as exc:
+        parser.read_string(files[path].decode("utf-8"), source=str(path))
+    except (UnicodeError, configparser.Error) as exc:
         raise ValueError(f"无法读取配置 {path}: {exc}") from exc
     return parser
 
 
-def _load_camera(config_dir: Path) -> CameraSettings:
+def _load_camera(config_dir: Path, files: dict[Path, bytes]) -> CameraSettings:
     """加载采集节点配置；命令始终以参数列表启动，不经过 shell。"""
-    parser = _load_ini(config_dir / "camera.conf")
+    parser = _load_ini(config_dir / "camera.conf", files)
     package = parser.get("driver", "package", fallback="").strip()
     executable = parser.get("driver", "executable", fallback="").strip()
     if not _ROS_NAME.fullmatch(package) or not _ROS_NAME.fullmatch(executable):
@@ -431,9 +472,9 @@ def _load_camera(config_dir: Path) -> CameraSettings:
     return settings
 
 
-def _load_lens(config_dir: Path) -> dict[str, int]:
+def _load_lens(config_dir: Path, files: dict[Path, bytes]) -> dict[str, int]:
     """只允许已知且经标定使用的 V4L2 整数控制项。"""
-    parser = _load_ini(config_dir / "lens.conf")
+    parser = _load_ini(config_dir / "lens.conf", files)
     allowed = {
         "brightness",
         "contrast",
@@ -457,45 +498,33 @@ def _load_lens(config_dir: Path) -> dict[str, int]:
     return controls
 
 
-def _configuration_fingerprint(
-    config_dir: Path, odin_extrinsics: Path, *, tag_csv: str | None = None
-) -> str:
+def _configuration_fingerprint(files: dict[Path, bytes]) -> str:
     """哈希全部几何与采集配置，阻止修改后静默复用内存窗口。"""
     digest = hashlib.sha256()
-    paths = [config_dir / name for name in (
-        "general_settings.yaml",
-        "intrinsics.yaml",
-        "extrinsics.yaml",
-        "tag_pose.csv",
-        "camera.conf",
-        "lens.conf",
-    )]
-    paths.append(odin_extrinsics)
-    for path in paths:
-        try:
-            payload = (tag_csv.encode("utf-8")
-                       if path.name == "tag_pose.csv" and tag_csv is not None
-                       else path.read_bytes())
-        except OSError as exc:
-            raise ValueError(f"无法读取配置指纹输入 {path}: {exc}") from exc
+    for path, payload in files.items():
         digest.update(path.name.encode("utf-8") + b"\0" + payload + b"\0")
     return digest.hexdigest()
 
 
 def load_camera_profile(config_dir: str | Path) -> CameraProfile:
-    """校验同一档案下的机载相机分辨率、内外参与镜头设置。"""
+    """独立相机用户无需准备 Tag 表和定位服务配置。"""
     root = Path(config_dir).expanduser().resolve()
-    intrinsics = _load_intrinsics(root)
-    camera = _load_camera(root)
+    return _camera_profile(root, {root / name: _read_bytes(root / name) for name in _CAMERA_FILES})
+
+
+def _camera_profile(root: Path, files: dict[Path, bytes]) -> CameraProfile:
+    """从指定快照校验分辨率、内外参与镜头设置。"""
+    intrinsics = _load_intrinsics(root, files)
+    camera = _load_camera(root, files)
     if (camera.width, camera.height) != (intrinsics.width, intrinsics.height):
         raise ValueError("camera.conf 分辨率必须与 intrinsics.yaml 完全一致")
-    return CameraProfile(camera, intrinsics, _load_extrinsics(root), _load_lens(root), root)
+    return CameraProfile(camera, intrinsics, _load_extrinsics(root, files), _load_lens(root, files), root)
 
 
 def load_config(config_dir: str | Path) -> ServiceConfig:
     """一次性加载全部配置；任何歧义都在节点创建服务前失败。"""
     root = Path(config_dir).expanduser().resolve()
-    general = _load_yaml(root / "general_settings.yaml")
+    files, general, odin_extrinsics = _service_files(root)
     topics = {
         str(key): str(value)
         for key, value in _mapping(general.get("topics"), "topics").items()
@@ -578,12 +607,8 @@ def load_config(config_dir: str | Path) -> ServiceConfig:
         raise ValueError("recommended_precision_keyframes 必须位于 [2, maximum_size]")
 
     # 安装转换已在驱动完成；这里仅复用 extnav 保留的局部原点偏移 b。
-    extrinsics_value = str(fcu_reference.get("extrinsics_file", "")).strip()
-    if not extrinsics_value:
-        raise ValueError("fcu_reference.extrinsics_file 必须指定 Odin 外参配置")
-    odin_extrinsics = (root / Path(extrinsics_value).expanduser()).resolve()
     shared_node = _mapping(
-        _load_yaml(odin_extrinsics).get("/**"),
+        _load_yaml(odin_extrinsics, files).get("/**"),
         "/**",
     )
     shared_parameters = _mapping(shared_node.get("ros__parameters"), "ros__parameters")
@@ -592,7 +617,7 @@ def load_config(config_dir: str | Path) -> ServiceConfig:
         for axis in "xyz"
     ])
 
-    profile = load_camera_profile(root)
+    profile = _camera_profile(root, files)
 
     log_path = Path(str(logging.get("directory", "../log"))).expanduser()
     if not log_path.is_absolute():
@@ -601,11 +626,11 @@ def load_config(config_dir: str | Path) -> ServiceConfig:
     return ServiceConfig(
         config_dir=root,
         interface_version=str(general.get("interface_version", "")).strip(),
-        config_fingerprint=_configuration_fingerprint(root, odin_extrinsics),
+        config_fingerprint=_configuration_fingerprint(files),
         topics=topics,
         intrinsics=profile.intrinsics,
         t_fcu_camera=profile.t_fcu_camera,
-        tags=_load_tags(root),
+        tags=parse_tag_csv(files[root / "tag_pose.csv"].decode("utf-8")),
         camera=profile.camera,
         lens_controls=profile.lens_controls,
         detection=DetectionSettings(

@@ -468,6 +468,24 @@ def test_line_follow_rejects_old_or_mixed_interfaces_and_revoked_capability() ->
     assert len(results) == 2 and all(not result.success and "巡线协议不兼容" in result.message for result in results)
 
 
+@pytest.mark.parametrize("embedded", [False, True])
+def test_dictionary_targets_never_queue_unsupported_hardware_tag(monkeypatch, embedded):
+    """在任何覆盖缓存或发送航点之前拒绝坏目标，纯 ID 与内嵌几何相同。"""
+    from ground_station_core.config import HARDWARE_DOMAIN_ID
+    from ground_station_core.waypoint_io import RouteTag
+
+    monkeypatch.setattr(RosSession, "domain_id", HARDWARE_DOMAIN_ID)
+    controller = GroundStationRosController(source_id="test-dictionary")
+    point = Waypoint(0., 0., 1., 0., False, True, 587)
+    geometry = RouteTag(0., 0., 0., 0., .2)
+    with pytest.raises(ValueError, match="36h11"):
+        controller.request_waypoints((point,), route_tags={587: geometry} if embedded else None)
+    assert controller._command_queue.empty()
+    valid = point._replace(calibration_tag_id=586)
+    controller.request_waypoints((valid,), route_tags={586: geometry} if embedded else None)
+    assert controller._command_queue.get_nowait().argument["waypoints"] == (valid,)
+
+
 def test_tag_search_requires_matching_types_and_current_capability() -> None:
     """本地旧类、普通仿真、错版和入队后撤权均不得静默改成普通校准。"""
     from guided_interfaces.msg import ControlStatus

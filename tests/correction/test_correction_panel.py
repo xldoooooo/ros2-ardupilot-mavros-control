@@ -224,6 +224,12 @@ def test_panel_apply_saved_confirmation_and_unknown_gate(monkeypatch) -> None:
         assert not window.tag_editor.save_button.isEnabled()
         window.apply_saved_button.click()
         assert client.apply_saved_requests == [("instance-test", 3, 0)] * 2
+        # 过期后同一入口只允许服务核查已有应用事实。
+        client.current_status["correction"]["candidate_stale"] = True
+        window._refresh()
+        assert window.apply_saved_button.isEnabled()
+        window.apply_saved_button.click()
+        assert client.apply_saved_requests == [("instance-test", 3, 0)] * 3
     finally:
         window.close()
 

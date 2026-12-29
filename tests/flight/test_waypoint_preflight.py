@@ -64,6 +64,24 @@ def test_calibration_window_and_route_overrides():
     assert len(errors) == 2 and "Tag 7" in errors[0] and "尺寸非法" in errors[1]
 
 
+def test_dictionary_preflight_checks_required_codes_with_old_and_new_services(monkeypatch):
+    """新服务回传有效子集，旧服务含坏码，未使用的旧码都不应影响合法任务。"""
+    good = _CAL._replace(calibration_tag_id=586)
+    bad = _CAL._replace(calibration_tag_id=587)
+    for ids in ({586, 587}, {586}, set()):
+        snapshot = replace(_operational_snapshot(armed=False), calibration_config=CalibrationConfig(
+            frozenset(ids), 2, 1,
+        ))
+        assert not _errors(_POINT, snapshot=snapshot)
+        assert bool(_errors(good, snapshot=snapshot)) == (not ids)
+        errors = _errors(bad, snapshot=snapshot)
+        assert len(errors) == 1 and "36h11" in errors[0] and "587" in errors[0]
+        assert not _errors(bad, snapshot=snapshot, simulation=True)
+    monkeypatch.setattr("correction_service.tag_dictionary.dictionary_ids", lambda: range(0))
+    assert not _errors(_POINT) and not _errors(good, simulation=True)
+    assert "字典不可用" in _errors(good)[0]
+
+
 def test_calibration_status_requires_one_publisher_and_revokes_previous_config():
     store = _VehicleStateStore("test")
     status = SimpleNamespace(
@@ -73,6 +91,9 @@ def test_calibration_status_requires_one_publisher_and_revokes_previous_config()
     store.observe_calibration(status, "2", lambda: 1)
     accepted = store.snapshot()
     assert accepted.calibration_config == _CONFIG and accepted.calibration_service_warning == "校准应用结果未知"
+    status.configured_tag_ids = []
+    store.observe_calibration(status, "2", lambda: 1)
+    assert store.snapshot().calibration_config.tag_ids == frozenset()
     store.observe_calibration(status, "2", lambda: 2)
     rejected = store.snapshot()
     assert rejected.calibration_config is None and not rejected.calibration_service_warning

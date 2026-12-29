@@ -115,7 +115,7 @@ string last_error
 string automatic_owner
 # release accepted 不代表线程/资源已释放；此阶段 owner 仍非空。
 bool automatic_owner_releasing
-# 当前 Tag 配置中的全部 ID，仅供任务校验读取。
+# 当前已配置且字典可识别的 ID，仅供任务校验；原表由 ConfigureTags 完整读取。
 int32[] configured_tag_ids
 # 支持按航段订阅采集时刻的目标可见性。
 uint8 tag_search_protocol

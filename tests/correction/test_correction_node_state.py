@@ -24,7 +24,7 @@ from correction_service.window import (
     WindowCandidate,
 )
 
-from tests.support.correction_node import CONFIG_DIR, correction_node
+from tests.support.correction_node import correction_node
 
 # These cases create real ROS contexts and subscriptions.
 pytestmark = pytest.mark.integration
@@ -201,6 +201,7 @@ def _job(
     lifecycle.capture_closed(True)
     return _Job(
         job_id="sample-job",
+        service_instance_id=node._service_instance_id,
         source_id="test",
         operation=CorrectionStatus.OPERATION_FIRST,
         expected_tag_id=0,
@@ -728,6 +729,209 @@ class _FakeSetClient:
         return self.future
 
 
+@pytest.mark.parametrize("entry", ["first", "next", "saved", "retry"])
+@pytest.mark.parametrize("reply", ["ack", "denied", "timeout", "status"])
+def test_application_cannot_restore_a_replaced_odin_window(
+    correction_node, tmp_path, entry, reply,
+):
+    """A 的请求已发，B 接管后旧结果只能作为历史证据，不得复活候选或锁住新窗。"""
+    from correction_interfaces.msg import CorrectionStatus, ExtnavCorrectionStatus
+    from correction_interfaces.srv import ApplySavedCorrection, ClearWindow, SetCorrection
+
+    node = correction_node
+    node.config = replace(node.config, timeouts=replace(
+        node.config.timeouts, extnav_apply_seconds=.01, extnav_reconcile_seconds=.01,
+    ))
+    candidate = _candidate(node, saved=entry == "saved")
+    operation = CorrectionStatus.OPERATION_FIRST
+    if entry == "next":
+        prior = replace(candidate.keyframes[0], tag_id=1)
+        _seed_window(node, keyframes=(prior,), successful_calibrations=1)
+        candidate = replace(candidate, keyframes=(prior, *candidate.keyframes))
+        operation = CorrectionStatus.OPERATION_NEXT
+    elif entry == "saved":
+        _seed_window(node, saved=candidate, keyframes=candidate.keyframes, successful_calibrations=1)
+        operation = CorrectionStatus.OPERATION_APPLY_SAVED
+    elif entry == "retry":
+        node._window.application_unknown(candidate)
+        operation = CorrectionStatus.OPERATION_APPLY_SAVED
+    job = replace(_job(
+        node, tmp_path, candidate, retrying_unknown=entry == "retry",
+        increment_window_on_apply=not candidate.saved,
+    ), operation=operation, apply_requested=True, job_id=candidate.application_job_id)
+    node._job = job
+    results, statuses = [], []
+    node._result_pub = SimpleNamespace(publish=results.append)
+    node._status_pub = SimpleNamespace(publish=statuses.append)
+    replacement = ExtnavCorrectionStatus(
+        interface_version="2.0", service_available=True, odin_available=True, odin_session_id="odin-b",
+    )
+
+    def during_submission(request):
+        """在应答前切换会话，或先收到有明确应用证据的 A 状态。"""
+        if reply == "status":
+            node._on_extnav_status(ExtnavCorrectionStatus(
+                interface_version="2.0", service_available=True, odin_available=True,
+                odin_session_id="odin-a", correction_valid=True, revision=1,
+                applied_job_id=request.job_id, correction_x_m=request.correction_x_m,
+                correction_y_m=request.correction_y_m, correction_yaw_deg=math.degrees(request.correction_yaw_rad),
+            ))
+        else:
+            node._on_extnav_status(replacement)
+
+    real_apply = node._apply_to_extnav
+
+    def switch_after_evidence(active):
+        """模拟读到 A 确认证据后，提交本地窗口前恰好转入 B。"""
+        outcome = real_apply(active)
+        if reply == "status":
+            assert outcome.confirmed_by_status
+            node._on_extnav_status(replacement)
+        return outcome
+
+    node._apply_to_extnav = switch_after_evidence
+    future = _NeverFuture() if reply in ("timeout", "status") else _ImmediateFuture(
+        SetCorrection.Response(accepted=reply == "ack", applied=reply == "ack",
+                               odin_session_id="odin-a", revision=1, message=reply)
+    )
+    node._set_client = _FakeSetClient(future, during_submission)
+    node._apply_and_finalize(job)
+
+    result, = results
+    assert result.odin_session_id == "odin-a" and not result.success and not result.window_saved
+    assert result.applied == (reply in ("ack", "status"))
+    assert result.application_confirmed_by_status == (reply == "status")
+    assert result.application_state_text == {
+        "ack": "applied_ack", "status": "applied_status", "timeout": "unknown",
+        "denied": "unknown" if entry == "retry" else "rejected",
+    }[reply]
+    window = node._window.snapshot()
+    assert window.revision == 1 and window.state() == "empty"
+    assert not window.keyframes and window.saved is window.pending is None
+    assert statuses[-1].service_odin_session_id == "odin-b"
+    assert not statuses[-1].candidate_valid and not statuses[-1].extnav_applied
+    assert statuses[-1].application_state == CorrectionStatus.APPLICATION_NONE
+    assert not node._on_apply_saved(ApplySavedCorrection.Request(
+        source_id="panel", sequence=1, expected_service_instance_id=node._service_instance_id,
+        expected_window_revision=1,
+    ), ApplySavedCorrection.Response()).accepted
+    assert node._on_clear_window(ClearWindow.Request(
+        source_id="panel", sequence=2, expected_service_instance_id=node._service_instance_id,
+        expected_window_revision=1,
+    ), ClearWindow.Response()).accepted
+    assert _owner_request(node).accepted
+    assert len(node._set_client.requests) == 1
+
+
+def test_full_journal_cannot_interrupt_ack_or_terminal_publication(correction_node, tmp_path, caplog):
+    """写满发生在提交后，仍需注册回调、保存一次并发布终态。"""
+    import errno
+    import logging
+
+    from correction_interfaces.srv import SetCorrection
+
+    node = correction_node
+    job = replace(_job(node, tmp_path, _candidate(node)), apply_requested=True)
+    node._job = job
+    results, registrations = [], []
+    node._result_pub = SimpleNamespace(publish=results.append)
+    future = _ImmediateFuture(SetCorrection.Response(
+        accepted=True, applied=True, odin_session_id="odin-a", revision=1,
+    ))
+    node._set_client = _FakeSetClient(future)
+
+    def register(callback):
+        """在调用端统计注册次数，避免把发送计作已有回执。"""
+        registrations.append(callback)
+        callback(future)
+
+    def disk_full(event, **fields):
+        """模拟发送、ACK、窗口提交和终态记录均无法落盘。"""
+        raise OSError(errno.ENOSPC, "synthetic full journal")
+
+    future.add_done_callback = register
+    job.io.journal.write = disk_full
+    # ROS 上下文初始化可能接管根 logger，直接捕获独立的审计告警。
+    diagnostics = logging.getLogger("correction_audit")
+    diagnostics.addHandler(caplog.handler)
+    try:
+        node._apply_and_finalize(job)
+    finally:
+        diagnostics.removeHandler(caplog.handler)
+        print(f"sent={len(node._set_client.requests)} callbacks={len(registrations)} results={len(results)}")
+    assert len(node._set_client.requests) == len(registrations) == len(results) == 1
+    assert results[0].success and results[0].applied and results[0].resources_released
+    assert node._window.snapshot().successful_calibrations == 1 and node._window.snapshot().pending is None
+    assert "synthetic full journal" in caplog.text
+
+
+def test_full_journal_does_not_hold_owner_or_skip_cleanup(correction_node, monkeypatch):
+    """申请前日志就已失败，独占、采样中止和最终释放仍按原事务处理。"""
+    from correction_interfaces.srv import StartCorrection
+
+    node = correction_node
+
+    def disk_full(_journal, _event, **_fields):
+        """同时注入服务审计和作业日志写失败。"""
+        raise OSError("synthetic full journal")
+
+    monkeypatch.setattr(JobJournal, "write", disk_full)
+    monkeypatch.setattr(node, "_start_image_capture", lambda: None)
+    monkeypatch.setattr(node, "_start_odometry_capture", lambda: None)
+    monkeypatch.setattr(node, "_run_sampling_job", lambda _job: None)
+    assert _owner_request(node).accepted
+    assert node._on_start(StartCorrection.Request(
+        source_id=node._session.snapshot().source_id, sequence=1,
+        operation=StartCorrection.Request.OPERATION_FIRST, expected_tag_id=0,
+        window_size=node._window.snapshot().size, expected_service_instance_id=node._service_instance_id,
+    ), StartCorrection.Response()).accepted
+    job = node._job
+    job.io.thread.join(timeout=2.)
+    assert _owner_request(node, acquire=False).accepted
+    assert job.io.stop_event.is_set() and job.lifecycle.snapshot().user_stop
+    job.lifecycle.capture_closed(True)
+    node._finish_job(job, success=False, message="stopped")
+    assert not node._session.snapshot().source_id and not job.lifecycle.active
+
+
+@pytest.mark.parametrize("reply", ["late", "registration_error"])
+def test_ack_while_reconciling_or_callback_failure(correction_node, tmp_path, reply):
+    """ACK 在对账期内才到达时不丢失证据，回调注册失败则保留未知。"""
+    from concurrent.futures import Future
+
+    from correction_interfaces.srv import SetCorrection
+
+    node = correction_node
+    node.config = replace(node.config, timeouts=replace(
+        node.config.timeouts, extnav_apply_seconds=.01, extnav_reconcile_seconds=.05,
+    ))
+    job = replace(_job(node, tmp_path, _candidate(node)), apply_requested=True)
+    node._job = job
+    future = Future()
+    node._set_client = _FakeSetClient(future)
+    reconcile = node._reconcile_application
+
+    def late_reply(*args, **kwargs):
+        """精确卡在初次等待超时之后，避免依赖线程调度。"""
+        future.set_result(SetCorrection.Response(
+            accepted=True, applied=True, odin_session_id="odin-a", revision=1,
+        ))
+        return reconcile(*args, **kwargs)
+
+    def fail_register(_callback):
+        """服务已收到请求，但本端无法继续观察回执。"""
+        raise RuntimeError("synthetic callback failure")
+
+    if reply == "late":
+        node._reconcile_application = late_reply
+    else:
+        future.add_done_callback = fail_register
+    node._apply_and_finalize(job)
+    assert len(node._set_client.requests) == 1 and not job.lifecycle.active
+    assert job.application.snapshot().state == ("applied_ack" if reply == "late" else "unknown")
+    assert (node._window.snapshot().pending is not None) == (reply == "registration_error")
+
+
 def test_apply_ack_and_lost_ack_status_reconciliation_are_distinct(
     correction_node, tmp_path: Path
 ) -> None:
@@ -743,6 +947,7 @@ def test_apply_ack_and_lost_ack_status_reconciliation_are_distinct(
     )
     candidate = _candidate(node)
     job = _job(node, tmp_path, candidate)
+    node._job = job
     response = SimpleNamespace(
         accepted=True,
         applied=True,
@@ -831,6 +1036,8 @@ def test_application_evidence_and_publication_order(correction_node, tmp_path, r
 
 def test_confirmation_checks_freshness_identity_and_correction(correction_node, monkeypatch):
     """对账要求同一会话、同一任务、新版本以及三个分量同时满足误差范围。"""
+    from correction_service.application import saved_application_active
+
     node = correction_node
     candidate = _candidate(node)
     now = 123.0
@@ -845,6 +1052,10 @@ def test_confirmation_checks_freshness_identity_and_correction(correction_node, 
         node._extnav = matching
         assert node._extnav.matches(candidate, 0, node.EXTNAV_STATUS_MAX_AGE_S)
         assert not node._extnav.matches(candidate, 1, node.EXTNAV_STATUS_MAX_AGE_S)
+        saved = replace(candidate, saved=True, expected_extnav_revision=1, application_state="applied_ack")
+        assert saved_application_active(saved, matching)
+        assert not saved_application_active(replace(saved, application_state="unknown"), matching)
+        assert not saved_application_active(saved, replace(matching, revision=2))
         for field, value in (
             ("received_monotonic", matching.received_monotonic - 0.001),
             ("interface_version", "old"), ("service_available", False), ("odin_available", False),
@@ -871,12 +1082,175 @@ def test_ack_timeout_without_matching_status_locks_unknown(
     )
     candidate = _candidate(node)
     job = _job(node, tmp_path, candidate)
+    node._job = job
     node._set_client = _FakeSetClient(_NeverFuture())
 
     outcome = node._apply_to_extnav(job)
 
     assert outcome.state == "unknown"
     assert "无定论" in outcome.message
+
+
+def _retry_pending(node, sequence):
+    """从实际 ApplySaved 入口提交当前实例和当前窗口的请求，等待可选工作线程退出。"""
+    from correction_interfaces.srv import ApplySavedCorrection
+
+    node._extnav.received_monotonic = time.monotonic()
+    response = node._on_apply_saved(ApplySavedCorrection.Request(
+        source_id="panel", sequence=sequence, expected_service_instance_id=node._service_instance_id,
+        expected_window_revision=node._window.snapshot().revision, expected_extnav_revision=node._extnav.revision,
+    ), ApplySavedCorrection.Response())
+    if response.accepted and node._job.io.thread is not None:
+        node._job.io.thread.join(timeout=2.)
+        assert not node._job.io.thread.is_alive()
+    return response
+
+
+@pytest.mark.parametrize("saved", [False, True])
+def test_unknown_retry_preserves_initial_revision_and_reconciles_without_writing(
+    correction_node, monkeypatch, saved,
+):
+    """连续丢 ACK 保留首次 CAS；新鲜权威证据可只读对账，过期候选也不得再次发送。"""
+    node = correction_node
+    node.config = replace(node.config, timeouts=replace(
+        node.config.timeouts, extnav_apply_seconds=.01, extnav_reconcile_seconds=.01,
+    ))
+    if saved:
+        _seed_window(node, revision=1, successful_calibrations=1)
+    candidate = _candidate(node, saved=saved)
+    if saved:
+        _seed_window(node, keyframes=candidate.keyframes, saved=candidate)
+    node._window.application_unknown(candidate)
+    node._set_client = _FakeSetClient(_NeverFuture())
+    results, captures = [], []
+    node._result_pub = SimpleNamespace(publish=results.append)
+    monkeypatch.setattr(node, "_start_odometry_capture", lambda: captures.append("start"))
+
+    def provide_raw(_job):
+        """仅提供本地复算所需的合成 raw，不打开设备。"""
+        node._latest_raw_transform = np.eye(4)
+        node._raw_received_monotonic = time.monotonic()
+
+    monkeypatch.setattr(node, "_await_fresh_odometry", provide_raw)
+    for sequence in (1, 2):
+        assert _retry_pending(node, sequence).accepted
+        assert results[-1].application_state_text == "unknown"
+        assert node._window.snapshot().pending.expected_extnav_revision == 0
+    assert [request.expected_revision for request in node._set_client.requests] == [0, 0]
+    if saved:
+        pending = node._window.snapshot().pending
+        node._window.application_unknown(replace(
+            pending, created_monotonic=time.monotonic() - node.config.window.candidate_max_age_seconds - 1.,
+        ))
+        assert not _retry_pending(node, 3).accepted
+    node._extnav = replace(
+        node._extnav, revision=1, correction_valid=True, applied_job_id=candidate.application_job_id,
+        correction_x_m=candidate.x_m, correction_y_m=candidate.y_m, correction_yaw_rad=candidate.yaw_rad,
+    )
+    response = _retry_pending(node, 4)
+    assert response.accepted, response.message
+    assert node._job.base_revision == 0 and not node._job.application.snapshot().request_sent
+    assert results[-1].success and results[-1].application_state_text == "applied_status"
+    assert results[-1].application_confirmed_by_status and results[-1].extnav_revision == 1
+    assert len(node._set_client.requests) == len(captures) == 2
+    window = node._window.snapshot()
+    assert window.pending is None and window.saved.application_job_id == candidate.application_job_id
+    assert window.successful_calibrations == window.revision == 1
+    if not saved:
+        # 已确认的当前结果重复点击时不会推进 extnav 版本；再次丢 ACK 不能制造新的未知锁。
+        assert _retry_pending(node, 5).accepted
+        assert len(node._set_client.requests) == len(captures) == 2
+        assert results[-1].success and results[-1].application_confirmed_by_status
+        assert node._window.snapshot().pending is None and node._window.snapshot().revision == 1
+
+
+@pytest.mark.parametrize("arrival", ["raw", "discovery", "expiry"])
+def test_unknown_retry_rechecks_evidence_and_age_after_waits(correction_node, monkeypatch, arrival):
+    """重试等 raw 或服务期间可能出现原请求的证据，候选也可能在真正发送前过期。"""
+    from correction_service import node as service
+
+    node = correction_node
+    candidate = _candidate(node)
+    node._window.application_unknown(candidate)
+    node._set_client = _FakeSetClient(_ImmediateFuture(SimpleNamespace(
+        accepted=True, applied=True, odin_session_id="odin-a", revision=1, message="sent",
+    )))
+    results = []
+    node._result_pub = SimpleNamespace(publish=results.append)
+    monkeypatch.setattr(node, "_start_odometry_capture", lambda: None)
+
+    def applied():
+        """提供原 job 严格递增且全部数值匹配的权威状态。"""
+        node._extnav = replace(
+            node._extnav, revision=1, correction_valid=True, applied_job_id=candidate.application_job_id,
+            correction_x_m=candidate.x_m, correction_y_m=candidate.y_m, correction_yaw_rad=candidate.yaw_rad,
+        )
+
+    def raw(_job):
+        """新鲜 raw 和状态可以独立到达。"""
+        node._latest_raw_transform = np.eye(4)
+        node._raw_received_monotonic = time.monotonic()
+        if arrival == "raw":
+            applied()
+
+    def discover(timeout_sec):
+        """只推进候选年龄，保留真实等待线程和新鲜权威状态。"""
+        if arrival == "discovery":
+            applied()
+        elif arrival == "expiry":
+            now = candidate.created_monotonic + node.config.window.candidate_max_age_seconds + 1.
+            monkeypatch.setattr(service, "time", SimpleNamespace(monotonic=lambda: now))
+        return True
+
+    monkeypatch.setattr(node, "_await_fresh_odometry", raw)
+    node._set_client.wait_for_service = discover
+    assert _retry_pending(node, 1).accepted
+    assert not node._set_client.requests
+    result, = results
+    window = node._window.snapshot()
+    if arrival == "expiry":
+        assert result.application_state_text == "unknown" and "过期" in result.message
+        assert window.pending.expected_extnav_revision == 0 and not window.saved
+    else:
+        assert result.success and result.application_confirmed_by_status and result.extnav_revision == 1
+        assert window.pending is None and window.revision == window.successful_calibrations == 1
+
+
+@pytest.mark.parametrize("failure", ["capture", "raw", "stop"])
+def test_unknown_preflight_failure_does_not_mask_pending(correction_node, monkeypatch, failure):
+    """未知重试尚未再次发出就失败，可靠结果、当前状态和未决窗口必须一致。"""
+    from correction_interfaces.srv import StopCorrection
+
+    node = correction_node
+    node._window.application_unknown(_candidate(node))
+    pending = node._window.snapshot().pending
+    node._set_client = _FakeSetClient(_NeverFuture())
+    results, statuses = [], []
+    node._result_pub = SimpleNamespace(publish=results.append)
+    node._status_pub = SimpleNamespace(publish=statuses.append)
+
+    def open_capture():
+        """启动失败发生在工作线程创建之前。"""
+        if failure == "capture":
+            raise RuntimeError("synthetic capture error")
+
+    def observe(job):
+        """对照原始样本超时和提交前显式停止。"""
+        if failure == "stop":
+            assert node._on_stop(StopCorrection.Request(
+                source_id="panel", sequence=2, expected_service_instance_id=node._service_instance_id,
+                job_id=job.job_id,
+            ), StopCorrection.Response()).accepted
+            node._raise_if_stopping(job)
+        raise RuntimeError("synthetic raw timeout")
+
+    monkeypatch.setattr(node, "_start_odometry_capture", open_capture)
+    monkeypatch.setattr(node, "_await_fresh_odometry", observe)
+    assert _retry_pending(node, 1).accepted == (failure != "capture")
+    assert not node._set_client.requests and node._window.snapshot().pending is pending
+    assert not results[-1].success and results[-1].resources_released
+    assert results[-1].application_state_text == statuses[-1].application_state_text == "unknown"
+    assert statuses[-1].window_state == "application_unknown"
 
 
 def test_unknown_retry_refuses_to_refresh_cas_after_third_party_override(
@@ -942,6 +1316,7 @@ def test_confirmed_apply_with_window_commit_failure_is_not_unknown(
     node = correction_node
     candidate = _candidate(node)
     job = replace(_job(node, tmp_path, candidate), apply_requested=True)
+    node._job = job
     job.lifecycle.capture_closed(True)
     old_window = node._window.snapshot().keyframes
     monkeypatch.setattr(
@@ -1023,6 +1398,7 @@ def test_apply_saved_confirmation_does_not_increment_n_or_open_camera(
         _job(node, tmp_path, saved, increment_window_on_apply=False),
         operation=CorrectionStatus.OPERATION_APPLY_SAVED, apply_requested=True,
     )
+    node._job = apply_job
     monkeypatch.setattr(
         node,
         "_apply_to_extnav",
@@ -1165,18 +1541,100 @@ def test_finished_job_elapsed_time_remains_frozen(
     assert statuses[-1].elapsed_s == pytest.approx(finished_elapsed, abs=1e-6)
 
 
-def test_tag_config_save_is_atomic_and_invalidates_old_geometry_only(
-    correction_node, tmp_path: Path
-) -> None:
+def test_dictionary_targets_reject_only_requested_unknown_codes(correction_node, monkeypatch):
+    """旧表可整表回读，自动任务、预观察和手动采样只接受能解出的目标。"""
+    from correction_interfaces.msg import CorrectionStatus, TagWatch
+    from correction_interfaces.srv import ConfigureTags, StartCorrection
+    from correction_service.config import load_config
+
+    node = correction_node
+    path = node.config.config_dir / "tag_pose.csv"
+    original = "tag_id,x,y,z,yaw_deg,size_m\n586,0,0,0,0,0.2\n587,0,0,0,0,0.2\n"
+    path.write_text(original)
+    node.config = load_config(node.config.config_dir)
+    statuses, opened = [], []
+    node._status_pub = SimpleNamespace(publish=statuses.append)
+    read = node._on_configure_tags(ConfigureTags.Request(), ConfigureTags.Response())
+    assert read.accepted and read.csv == original == path.read_text()
+    advertised = list(statuses[-1].configured_tag_ids)
+    node.virtual_camera = True
+    observer = node._tag_observer
+    with observer.condition:
+        observer.watch(TagWatch(token="test", tag_id=587))
+        invalid_target = observer.target
+        observer.watch(TagWatch(token="test", tag_id=586))
+        assert observer.target[:2] == ("test", 586)
+        observer.watch(TagWatch())
+
+    monkeypatch.setattr(node, "_start_image_capture", lambda: opened.append(node._job.expected_tag_id))
+    monkeypatch.setattr(node, "_start_odometry_capture", lambda: None)
+    monkeypatch.setattr(node, "_run_sampling_job", _retire)
+    responses = []
+    for sequence, tag_id in enumerate((587, 586), start=1):
+        response = node._on_start(StartCorrection.Request(
+            source_id="panel", sequence=sequence, operation=CorrectionStatus.OPERATION_FIRST,
+            expected_tag_id=tag_id, window_size=node._window.snapshot().size,
+            expected_service_instance_id=node._service_instance_id,
+        ), StartCorrection.Response())
+        if response.accepted:
+            node._job.io.thread.join(timeout=2.)
+        responses.append(response)
+    invalid, valid = responses
+    assert (advertised, invalid_target, invalid.accepted, valid.accepted, opened) == (
+        [586], None, False, True, [586],
+    )
+    assert "36h11" in invalid.message and "587" in invalid.message and "587" in read.message
+
+    # 缺少字典时仍可读取原表和服务状态，可用目标集合为空。
+    import cv2
+    from correction_service.tag_dictionary import dictionary_ids
+
+    dictionary_ids.cache_clear()
+    try:
+        with monkeypatch.context() as patch:
+            patch.delattr(cv2, "aruco")
+            read = node._on_configure_tags(ConfigureTags.Request(), ConfigureTags.Response())
+            assert read.accepted and read.csv == original and "字典不可用" in read.message
+            assert statuses[-1].service_available and not statuses[-1].configured_tag_ids
+    finally:
+        dictionary_ids.cache_clear()
+
+
+def test_tag_config_same_values_preserve_bytes_and_window(correction_node):
+    """规范化同值 CSV 不改文件或滑窗，外部编辑不能与旧服务指纹混用。"""
+    from correction_interfaces.srv import ConfigureTags
+    from correction_service.config import format_tag_csv
+
+    node = correction_node
+    path = node.config.config_dir / "tag_pose.csv"
+    original = path.read_bytes()
+    candidate = _candidate(node, saved=True)
+    _seed_window(node, saved=candidate, keyframes=candidate.keyframes)
+    config = node.config
+    request = ConfigureTags.Request(
+        save=True, source_id="panel", sequence=1, expected_service_instance_id=node._service_instance_id,
+        csv=format_tag_csv(config.tags),
+    )
+    assert request.csv.encode() != original
+    response = node._on_configure_tags(request, ConfigureTags.Response())
+    assert response.accepted and response.window_revision == 0
+    assert node.config is config and path.read_bytes() == original
+    assert node._window.snapshot().saved is candidate
+    path.write_bytes(original + b"5,0,0,0,0,0.2\n")
+    read = node._on_configure_tags(ConfigureTags.Request(), ConfigureTags.Response())
+    assert not read.accepted and "重新加载" in read.message
+    request.sequence += 1
+    response = node._on_configure_tags(request, ConfigureTags.Response())
+    assert not response.accepted and "重新加载" in response.message
+    assert node._window.snapshot().saved is candidate and node.config is config
+
+
+def test_tag_config_save_is_atomic_and_invalidates_old_geometry_only(correction_node) -> None:
     """真实服务回调保存到临时档案，失败保留文件，成功换几何且不动 active。"""
-    import shutil
     from correction_interfaces.srv import ConfigureTags
     node = correction_node
-    root = tmp_path / "correction"
-    shutil.copytree(CONFIG_DIR, root)
-    shutil.copy2(CONFIG_DIR.parent / "odin_extrinsics.yaml", tmp_path / "odin_extrinsics.yaml")
-    node.config = replace(node.config, config_dir=root)
-    path = root / "tag_pose.csv"
+    # 夹具已使用本例私有档案。只改目录会让日志配置与指纹来自不同的副本。
+    path = node.config.config_dir / "tag_pose.csv"
     original = path.read_bytes()
     candidate = _candidate(node, saved=True)
     _seed_window(node, keyframes=candidate.keyframes, saved=candidate)
@@ -1385,6 +1843,7 @@ def test_automatic_ack_requires_matching_authoritative_status(correction_node, t
     assert _owner_request(node).accepted
     candidate = _candidate(node)
     job = replace(_job(node, tmp_path, candidate), source_id=node._session.snapshot().source_id)
+    node._job = job
     response = SimpleNamespace(accepted=True, applied=True, odin_session_id="odin-a", revision=1, message="ACK")
 
     def expose_status(request):
