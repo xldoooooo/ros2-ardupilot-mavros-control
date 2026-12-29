@@ -59,6 +59,8 @@ struct Adjustment
 
 /** The same fresh-frame bound is used by production and the disconnected replay. */
 constexpr std::int64_t kFrameLifetimeNs = 120'000'000;
+// Match the visual estimator's maximum acquisition gap for consecutive observations.
+constexpr std::int64_t kContinuityNs = 350'000'000;
 
 /** Only this class adds to the unmodified generator sample. Call prepare before exchange. */
 class Reference

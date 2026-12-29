@@ -13,7 +13,6 @@ namespace
 constexpr double kSigmaFloor = .006;  // Radians, same floor as the metric estimator.
 constexpr double kMaxUncertainty = .16;  // Existing extension budget in metres.
 constexpr double kConflictTravel = 1.2;  // One more learning span after a disputed 2.4 m run.
-constexpr std::int64_t kContinuityNs = 350'000'000;  // Match the independent vote window.
 constexpr double kMaxSlope = .12;  // Same admissible direction as the straight-run fit.
 }
 

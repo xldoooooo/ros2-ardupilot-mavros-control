@@ -215,8 +215,12 @@ Adjustment Reference::apply(
     {
       reason_ = "过期、乱序或基准不匹配";
     } else {
-      frame_ns_ = obs.stamp_ns;
       reason_ = obs.reason;
+      // Explain an observed gap in the existing diagnostic. Never block straight fallback.
+      if (!obs.geometry && !obs.unresolved && frame_ns_ && obs.stamp_ns - frame_ns_ > kContinuityNs) {
+        reason_ += " · 采集间隔超过 " + std::to_string(kContinuityNs / 1'000'000) + " ms，无法连续确认";
+      }
+      frame_ns_ = obs.stamp_ns;
       if (obs.unresolved && !obs.unresolved_at) {
         // Older workers only carried a boolean. Keep their receipt time and position paired.
         frame_.challenge(in.now_ns, in.raw.head<2>());
