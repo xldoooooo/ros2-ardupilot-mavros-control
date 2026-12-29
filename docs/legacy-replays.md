@@ -287,7 +287,7 @@ legacy_isolated bash tests/run.sh --tests tests/*/replay_*.py -- -s -ra --tb=sho
 | [C、D、G1](../tests/upstream/replay_station.py) | 内存报文经过收件、V5 与投影器。无效替换、切站、迟到回执、拒绝后人工按钮。D 只核对当前提示和人工处置入口 |
 | [G3、G7](../tests/waypoints/replay_confirmation.py) | 确认期间状态变化、换坐标系及 511/512/513 条后续进度。只用地面客户端队列，不启动 ROS 客户端线程 |
 | [E](../tests/flight/replay_calibration.py) | 分别暂停位置、速度和两路，检查超时前的中间进度和最终票据，保留正常与超出容差对照 |
-| [K1](../tests/correction/replay_ownership.py) | 分域捕获清理请求，再按两种顺序送到校准回调。采样和相机关闭，不能推断现场先后顺序 |
+| [K1（已转常规）](../tests/correction/test_ownership.py) | 分域捕获拒绝独占、丢失独占或启动回执后的清理请求。没有 job ID 时只释放本来源。采样和相机关闭，不能推断现场先后顺序 |
 | [共享相机标定拒绝（已转常规）](../tests/correction/test_shared_camera.py) | 用真实 Unix 套接字固定请求和服务端拒绝的先后顺序，以 `MSG_PEEK` 确认原始诊断在接收缓冲区，未消费它 |
 | [M1（已转常规）](../tests/video/test_delivery_isolation.py) | 临时上传库、地面交付和进程替身。对照未绑定、跨机同号及独立票号 |
 | [机型选择](../tests/runtime/replay_configuration.py) | 临时选择文件分别交给 Python、Bash，检查所选路径以及非法输入能否被拒绝 |
