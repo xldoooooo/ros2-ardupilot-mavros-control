@@ -21,6 +21,7 @@ namespace
 constexpr int kTicks = 2000;  // 20 seconds, including terminal hold.
 constexpr int kRetarget = 400;  // Join during established cruise on the 10 m leg.
 constexpr int kDelay = 6;  // Extra samples of delay on top of causal zero-order hold.
+constexpr int kGapMs = 210;  // Reproduce a single missed-output interval during a map join.
 constexpr std::array<int, 8> kUnevenMs{5, 10, 8, 17, 6, 7, 23, 4};  // 80 ms per block.
 const Vector3d kStart{0., 0., 1.};  // Synthetic FCU-local ENU metres, stationary at t=0.
 
@@ -71,7 +72,7 @@ struct Point
 
 /** Run one method on a common initial state, time base, disturbance and target. */
 int replay(ReferenceGeneratorType type, bool trajectory, bool dob, bool limited,
-  const std::string & model, const Vector3d & leg, bool uneven, double shift)
+  const std::string & model, const Vector3d & leg, const std::string & clock, double shift)
 {
   DobController controller(gains(trajectory, dob));
   WaypointSegment segment;
@@ -89,7 +90,8 @@ int replay(ReferenceGeneratorType type, bool trajectory, bool dob, bool limited,
   int elapsed_ms = 0;
   bool reached = false;
   for (int tick = 0; tick < kTicks; ++tick) {
-    const int ms = uneven ? kUnevenMs[tick % kUnevenMs.size()] : 10;
+    int ms = clock == "uneven" ? kUnevenMs[tick % kUnevenMs.size()] : 10;
+    if (clock == "gap" && tick == kRetarget + 10) {ms = kGapMs;}
     const double dt = .001 * ms;
     const double before = .001 * elapsed_ms;
     elapsed_ms += ms;
@@ -141,5 +143,5 @@ int main(int argc, char ** argv)
   return replay(static_cast<ReferenceGeneratorType>(std::stoi(argv[1])), std::stoi(argv[2]),
     std::stoi(argv[3]), std::stoi(argv[4]), argv[5],
     {std::stod(argv[6]), std::stod(argv[7]), std::stod(argv[8])},
-    std::stoi(argv[9]), std::stod(argv[10]));
+    argv[9], std::stod(argv[10]));
 }

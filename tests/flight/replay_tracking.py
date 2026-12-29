@@ -23,13 +23,13 @@ def profile(tmp_path_factory):
     return probe
 
 
-def series(probe, method, tracker, model, *, leg=(10, 0, 0), uneven=False, shift=0., dob=True,
+def series(probe, method, tracker, model, *, leg=(10, 0, 0), clock="uniform", shift=0., dob=True,
            limited=False):
     """Return aligned per-tick signals in FCU-local ENU, preserving full precision."""
-    args = [method, tracker, int(dob), int(limited), model, *leg, int(uneven), shift]
+    args = [method, tracker, int(dob), int(limited), model, *leg, clock, shift]
     raw = subprocess.check_output([probe, *map(str, args)])
     rows = np.fromstring(raw, sep=" ").reshape(2000, 28)
-    assert np.isfinite(rows).all() and rows[-1, 0] == 20000
+    assert np.isfinite(rows).all() and rows[-1, 0] == (20200 if clock == "gap" else 20000)
     keys = ("p", "v", "a", "measured", "speed", "applied", "output", "dob")
     vectors = dict(zip(keys, np.split(rows[:, 3:-1], len(keys), axis=1), strict=True))
     return dict(vectors, ms=rows[:, 0], finished=rows[:, 1], arrival=rows[:, 2], thrust=rows[:, -1])
@@ -44,14 +44,18 @@ def measure(name, s):
     """Separate reference, supplied or modelled state, and pre-thrust-clipping command."""
     dt = np.diff(s["ms"]) * .001
     errors = norm(s["p"] - s["measured"])
-    end = np.flatnonzero(s["finished"])[0]
+    assert s["finished"][-1]
+    moving = np.flatnonzero(s["finished"] == 0)
+    end = int(moving[-1] + 1) if moving.size else 0
     reached = np.flatnonzero(s["arrival"] == 2)
     output = s["output"]
     clipped = (norm(output[:, :2]) >= 4. - 1.e-9) | (np.abs(output[:, 2]) >= 4. - 1.e-9)
     cruise = (norm(s["v"][1:]) > 0.) & (norm(np.diff(s["v"], axis=0)) < 1.e-12)
     mismatch = cruise & (norm(s["a"][1:]) > 1.e-9)
+    unsupported = norm(s["a"][1:])[mismatch].max(initial=0.)
     jump = norm(s["p"][end:end+1] - s["p"][end-1:end])[0] if end else 0.
-    print(f"{name} ticks={end + 1} mismatch={mismatch.sum()} jump={jump:.7f} "
+    print(f"{name} ticks={end + 1} mismatch={mismatch.sum()} unsupported={unsupported:.6f} "
+          f"jump={jump:.7f} error_at_end={errors[end]:.6f} "
           f"first_p/command={np.linalg.norm(s['p'][0] - (0., 0., 1.)):.6f}/"
           f"{np.linalg.norm(output[0]):.6f} "
           f"arrive_ms={int(s['ms'][reached[0]]) if reached.size else -1} "
@@ -78,11 +82,73 @@ def test_original_profile(profile, model):
             assert s["finished"][-1] and s["arrival"][-1] == 2
 
 
+# Keep each geometric or timing perturbation independent of controller selection.
+ENDPOINTS = {"short": {"leg": (1, 0, 0)}, "xyz": {"leg": (8, -6, 2)}, "uneven": {"clock": "uneven"},
+             "positive": {"shift": .12}, "negative": {"shift": -.12}}
+
+
 def test_original_endpoints(profile):
     """Observe short-segment snap, mixed-axis braking, uneven timing and both join signs."""
-    for label, options in (("short", {"leg": (1, 0, 0)}), ("xyz", {"leg": (8, -6, 2)}),
-                           ("uneven", {"uneven": True}), ("positive", {"shift": .12}),
-                           ("negative", {"shift": -.12})):
+    for label, options in ENDPOINTS.items():
         s = series(profile, 1, 1, "mass", **options)
         measure(label, s)
         assert s["finished"][-1] and s["arrival"][-1] == 2
+
+
+@pytest.mark.parametrize("model", ["fixed", "mass", "delay"])
+def test_limited_feedforward(profile, model):
+    """Change only the second-order feedforward. Preserve the same recording or plant inputs."""
+    for label, options in {"long": {}, **ENDPOINTS}.items():
+        for tracker in (0, 1):
+            old = series(profile, 1, tracker, model, **options)
+            new = series(profile, 1, tracker, model, limited=True, **options)
+            for key in ("ms", "p", "v", "finished"):
+                np.testing.assert_array_equal(old[key], new[key])
+            if model == "fixed":
+                for key in ("measured", "speed", "applied"):
+                    np.testing.assert_array_equal(old[key], new[key])
+            if tracker == 0:
+                for key in old.keys() - {"a"}:
+                    np.testing.assert_array_equal(old[key], new[key])
+                continue
+            # The correction has analytical derivatives. The final tolerance snap resets velocity.
+            if "shift" not in options:
+                moving = new["finished"][1:] == 0
+                dv_dt = np.diff(new["v"], axis=0) * 1000. / np.diff(new["ms"])[:, None]
+                np.testing.assert_allclose(new["a"][1:][moving], dv_dt[moving], atol=1.e-10)
+            measure(f"{model}/{label} original", old)
+            measure(f"{model}/{label} limited", new)
+
+
+@pytest.mark.parametrize("model", ["fixed", "mass", "delay"])
+def test_observer_and_map_join(profile, model):
+    """Test a matched gain ablation and isolate analytical join derivatives from the base profile."""
+    for method in range(4):
+        for tracker in (0, 1):
+            old = series(profile, method, tracker, model)
+            off = series(profile, method, tracker, model, dob=False)
+            joined = series(profile, method, tracker, model, shift=.12)
+            for key in ("ms", "p", "v", "a", "finished"):
+                np.testing.assert_array_equal(old[key], off[key])
+            if model == "fixed":
+                for key in ("measured", "speed", "applied"):
+                    np.testing.assert_array_equal(old[key], off[key])
+            assert not off["dob"].any()
+            assert max(norm(joined["v"] - old["v"])) == pytest.approx(.225)
+            # This peak is sampled every 10 ms, so it falls just short of the analytic maximum.
+            assert max(norm(joined["a"] - old["a"])) == pytest.approx(.6927984)
+            np.testing.assert_allclose(joined["p"][-1] - old["p"][-1], (.12, 0., 0.), atol=1.e-12)
+            measure(f"{model} m={method} tracker={tracker} dob_off", off)
+            measure(f"{model} m={method} tracker={tracker} joined", joined)
+
+
+def test_interrupted_join(profile):
+    """Inject one 210 ms interval while reprojecting. Keep the map and model clocks in real time."""
+    for method in range(4):
+        for tracker in (0, 1):
+            for limited in ((False, True) if method == 1 else (False,)):
+                s = series(profile, method, tracker, "mass", clock="gap", shift=.12, limited=limited)
+                measure(f"gap m={method} tracker={tracker} limited={limited}", s)
+                assert max(np.diff(s["ms"])) == 210
+                assert s["arrival"][-1] == 2
+                np.testing.assert_allclose(s["p"][-1], (10.12, 0., 1.), atol=1.e-10)
