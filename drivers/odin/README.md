@@ -60,6 +60,8 @@ Jetson 的厂商 OpenCV 必须配套相同 ABI 的 cv_bridge，可用 `ODIN_CV_B
 | `reloc.yaml` | 项目重定位模式，`custom_map_mode: 2`；地图绝对路径由使用者手动维护。 |
 
 项目启动入口直接读取所选飞机的模式 YAML；修改后重启 Odin，无需重新构建。
+ROS 2 主驱动、深度与重投影程序均从运行中的二进制向上找项目根和机型选择文件，
+搬迁时须保留项目目录布局。主驱动启动时打印最终模式 YAML 和安装外参路径。
 项目 `odom`/`reloc` 配置关闭无人使用的原始 DTOF、诊断 CSV 和传感器展示 TF；
 高频定位、下采样点云与独立的 `odom→map` 重定位 TF 保持。`slam` 关闭原始 DTOF/CSV，
 保留传感器 TF 方便建图查看；开发机需要完整传感器调试时显式选择 `original` 或自定义配置。

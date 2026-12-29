@@ -832,23 +832,6 @@ std::string get_package_share_path(const std::string& package_name) {
 #endif
 }
 
-std::string get_package_source_directory() {
-    // 获取当前源文件的绝对路径
-    std::filesystem::path current_file(__FILE__);
-    
-    // 回溯到包根目录（包含package.xml的目录）
-    auto path = current_file.parent_path();
-    while (!path.empty() && !std::filesystem::exists(path / "package.xml")) {
-        path = path.parent_path();
-    }
-    
-    if (path.empty()) {
-        throw std::runtime_error("Failed to locate package root directory");
-    }
-    
-    return path.string();
-}
-
 std::string get_package_path(const std::string& package_name) {
     #ifdef ROS2
         return ament_index_cpp::get_package_share_directory(package_name);
@@ -1357,12 +1340,13 @@ try
             return;
         }
         // Keep calibration backups in this driver's source, never an unrelated underlay.
-        const std::string config_dir = get_package_source_directory() + "/config";
         #ifdef ROS2
+            const std::string config_dir = odin_ros_driver::GetOdinPackageDir() + "/config";
             RCLCPP_INFO(rclcpp::get_logger("device_cb"),
                         "========== [CALIB] SAVE DIR (primary): %s | BACKUP DIR: %s ==========",
                         odin_ros_driver::GetOdinRuntimeDir().c_str(), config_dir.c_str());
         #else
+            const std::string config_dir = get_package_share_path("odin_ros_driver") + "/config";
             ROS_INFO("========== [CALIB] SAVE DIR (primary): %s | BACKUP DIR: %s ==========",
                      odin_ros_driver::GetOdinRuntimeDir().c_str(), config_dir.c_str());
         #endif
@@ -2295,20 +2279,24 @@ static int run_driver(bool& sdk_initialized)
 
     try {
     #ifdef ROS2
-        std::string package_path = get_package_source_directory();
+        const std::string package_path = odin_ros_driver::GetOdinPackageDir();
         std::cout << "package_path: " << package_path << std::endl;
     #else
     	std::string package_path = get_package_share_path("odin_ros_driver");
     #endif
-        std::string config_file = odin_ros_driver::GetProjectConfigDir(package_path) + "/odin/odom.yaml";
+        const auto profile = odin_ros_driver::GetProjectConfigDir(package_path);
+        std::string config_file = profile + "/odin/odom.yaml";
         #ifdef ROS2
         config_file = node->declare_parameter<std::string>("config_file", config_file);
         RCLCPP_INFO(node->get_logger(), "Odin config_file: %s", config_file.c_str());
         #endif
 
         // The selected aircraft file is the only mounting source, including direct binary starts.
-        const std::string mounting_file = odin_ros_driver::GetProjectConfigDir(package_path) +
-            "/odin_extrinsics.yaml";
+        const std::string mounting_file = profile + "/odin_extrinsics.yaml";
+        #ifdef ROS2
+        // The vendor LOG_INFO macro is disabled for ROS 2.
+        RCLCPP_INFO(node->get_logger(), "Odin mounting_file: %s", mounting_file.c_str());
+        #endif
         const auto mounting = YAML::LoadFile(mounting_file)["/**"]["ros__parameters"];
         const double mounting_pitch = mounting["pitch_cam"].as<double>();
         const Eigen::Vector3d mounting_lever(mounting["odin_x"].as<double>(),

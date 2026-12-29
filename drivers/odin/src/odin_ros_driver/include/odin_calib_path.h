@@ -1,3 +1,4 @@
+// Resolve driver configuration relative to the running executable, including relocated builds.
 /*
 Copyright 2025 Manifold Tech Ltd.(www.manifoldtech.com.co)
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -26,8 +27,8 @@ limitations under the License.
 // Header-only inline functions avoid multiple-definition across translation units.
 namespace odin_ros_driver {
 
-// Resolve the same local selector used by shell and Python entry points.
-inline std::string GetProjectConfigDir(const std::string& start) {
+// Stop at the filesystem root even when the project or its sources have moved.
+inline std::filesystem::path GetProjectRoot(const std::string& start) {
     auto root = std::filesystem::path(start);
     while (!std::filesystem::exists(root / "project_configuration.py")) {
         const auto parent = root.parent_path();
@@ -36,6 +37,18 @@ inline std::string GetProjectConfigDir(const std::string& start) {
         }
         root = parent;
     }
+    return root;
+}
+
+// Workspace data belongs to the running binary, regardless of cwd, underlays and build paths.
+inline std::string GetOdinPackageDir() {
+    const auto executable = std::filesystem::read_symlink("/proc/self/exe");
+    return (GetProjectRoot(executable.parent_path().string()) / "drivers/odin/src/odin_ros_driver").string();
+}
+
+// Resolve the same local selector used by shell and Python entry points.
+inline std::string GetProjectConfigDir(const std::string& start) {
+    const auto root = GetProjectRoot(start);
     std::string aircraft = "simulation";
     const auto path = root / "config/aircraft.local.env";
     if (std::filesystem::exists(path) || std::filesystem::is_symlink(path)) {
