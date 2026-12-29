@@ -235,13 +235,38 @@ def test_single_oversize_record_does_not_hide_later_original_loss(tmp_path):
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize('event', ['cache_only', 'session_end', 'session_start', 'session_landed'])
+def test_restart_recovers_only_a_real_session_and_keeps_known_ends_closed(tmp_path, event):
+    """A late cache receipt has no lifecycle meaning, even after a worker restart."""
+    with receiver(tmp_path) as (media, url):
+        with sender(tmp_path, url) as service:
+            if event != 'cache_only':
+                metadata = dict(started_at=1)
+                if event == 'session_end':
+                    metadata['ended_at'] = 2
+                if event == 'session_landed':
+                    metadata['landed_at'] = 3
+                service.queue.enqueue_event(event, 'real', metadata)
+            if event != 'session_end':
+                service.queue.enqueue_event('cache_deleted', 'archived', {'record_id': 'old-photo'})
+
+        with sender(tmp_path, url) as service:
+            requests = sync_history(service)
+            assert not service.error
+            if event == 'cache_only':
+                assert not requests and not media.sessions
+            elif event == 'session_end':
+                assert not media.sessions and media.delivery_status('uav002', 'real')['ended_at']
+            else:
+                assert media.sessions['uav002']['session_id'] == 'real'
+                if event == 'session_landed':
+                    assert media.delivery_status('uav002', 'real')['landed_at'] == 3
+
+
+@pytest.mark.integration
 def test_restart_on_legacy_receiver_never_invents_a_session_from_archived_media(tmp_path):
     """Cache events are not sessions, and a replay of a known end must stay closed."""
     with receiver(tmp_path) as (media, url), sender(tmp_path, url) as service:
-        service.queue.enqueue_event('cache_deleted', 'archived', {'record_id': 'old-photo'})
-    with receiver(tmp_path) as (media, url), sender(tmp_path, url) as service:
-        assert not sync_history(service)
-        assert not media.sessions
         seed_history(service.queue)
         service.queue.enqueue_event('session_end', 'finished', {'started_at': 1, 'ended_at': 2})
         service.queue.enqueue_event('cache_deleted', 'archived', {'record_id': 'old-photo'})
