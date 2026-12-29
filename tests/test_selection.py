@@ -47,7 +47,11 @@ from tests import run
         ("src/onboard_control/include/onboard_control/avoidance_trajectory.hpp", {"flight", "waypoints"}),
         (
             "src/onboard_control/src/onboard_control_node.cpp",
-            {"flight", "waypoints", "video"},
+            {"flight", "waypoints", "video", "odometry-chain"},
+        ),
+        (
+            "src/onboard_control/include/onboard_control/onboard_control_node.hpp",
+            {"flight", "waypoints", "video", "odometry-chain"},
         ),
         ("ground_station_core/qt_ui/window_chrome.py", {"gui"}),
         ("ground_station_core/qt_ui/cached_shadow.py", {"gui"}),
@@ -65,7 +69,7 @@ from tests import run
         ("src/onboard_control/src/control_diagnostics.cpp", {"flight"}),
         ("src/onboard_control/src/tracking_diagnostics.cpp", {"flight"}),
         ("scripts/diagnostics/analyze_hover.py", {"flight"}),
-        ("src/onboard_control/src/navigation_frame.cpp", {"flight", "waypoints"}),
+        ("src/onboard_control/src/navigation_frame.cpp", {"flight", "waypoints", "odometry-chain"}),
         ("tests/video/test_camera_service.py", {"tests/video/test_camera_service.py"}),
         ("tests/test_camera_service.py", {"video"}),
         ("tests/test_ros_controller.py", {"flight", "waypoints"}),
