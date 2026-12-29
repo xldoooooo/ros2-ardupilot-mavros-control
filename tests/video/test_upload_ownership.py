@@ -2,6 +2,8 @@
 
 from contextlib import closing
 import json
+from pathlib import Path
+import sqlite3
 from unittest.mock import Mock
 
 import pytest
@@ -268,3 +270,96 @@ def test_single_profile_ownership_does_not_mask_an_earlier_queue_error(tmp_path)
                                    [(json.dumps(first), first_id), (json.dumps(active), active['id'])])
         with pytest.raises(KeyError, match='id'):
             current._check_active()
+
+
+@pytest.mark.parametrize('when', ['before_select', 'after_scan'])
+def test_cleanup_rechecks_foreign_paths_registered_during_scan(tmp_path, when):
+    """A second WAL writer can commit after the version read or after the whole scan."""
+    path = source(tmp_path, 'shared.mp4')
+    with closing(queue(tmp_path, 'simulation', retain=0)) as old:
+        old.enqueue(path, 'video', 'retired', held=True)
+        old.set_delivery('retired', 'ready')
+        with closing(queue(tmp_path, 'uav001')) as current:
+            registered = []
+
+            def replace_file():
+                path.write_bytes(b'another aircraft')
+                current.enqueue(path, 'video', 'fresh', held=True)
+                registered.append(stored(current))
+
+            if when == 'before_select':
+                def before_read(sql):
+                    if sql == 'SELECT data FROM uploads' and not registered:
+                        replace_file()
+                old.db.set_trace_callback(before_read)
+            else:
+                scan = old._work_records
+
+                def after_read():
+                    rows = list(scan())
+                    replace_file()
+                    return rows
+                old._work_records = after_read
+            old._cleanup()
+            old.db.set_trace_callback(None)
+            assert registered == [stored(current)]
+            assert path.read_bytes() == b'another aircraft'
+
+
+@pytest.mark.parametrize('change', ['state', 'path'])
+def test_cleanup_rechecks_current_row_even_for_known_writes(tmp_path, change):
+    """An update from the same connection need not change the ownership index."""
+    path = source(tmp_path, 'expired.jpg')
+    with closing(queue(tmp_path, 'simulation', retain=0)) as current:
+        current.enqueue(path, 'image', 'archived')
+        row, = current.records()
+        row.update(state='acknowledged', acknowledged_at=1)
+        current._save(row)
+        replacement = source(tmp_path, 'replacement.jpg')
+        changed = dict(row, **({'state': 'held'} if change == 'state' else {'path': str(replacement)}))
+
+        def stale_read():
+            current._save(changed)
+            return [row]
+
+        current._work_records = stale_read
+        current._cleanup()
+        assert current.records() == [changed]
+        assert path.is_file() and replacement.is_file()
+
+
+def test_cleanup_keeps_writer_lock_through_unlink(tmp_path, monkeypatch):
+    """The second connection cannot register a new reference inside the destructive step."""
+    path = source(tmp_path, 'expired.mp4')
+    with closing(queue(tmp_path, 'simulation', retain=0)) as current:
+        current.enqueue(path, 'video', 'expired', held=True)
+        current.set_delivery('expired', 'ready')
+        with closing(sqlite3.connect(current.root / 'uploads.sqlite3', timeout=0)) as other:
+            unlink = Path.unlink
+
+            def checked_unlink(target, **kwargs):
+                if target == path:
+                    with pytest.raises(sqlite3.OperationalError, match='locked'):
+                        other.execute('BEGIN IMMEDIATE')
+                return unlink(target, **kwargs)
+
+            monkeypatch.setattr(Path, 'unlink', checked_unlink)
+            current._cleanup()
+            other.execute('BEGIN IMMEDIATE')
+            other.rollback()
+            assert not path.exists()
+            assert current.records()[0]['state'] == 'cache_deleted'
+
+
+def test_cleanup_defers_to_an_open_transaction(tmp_path):
+    """Rolling back an outer transaction cannot undo an unlink or an implicit commit."""
+    path = source(tmp_path, 'expired.mp4')
+    with closing(queue(tmp_path, 'simulation', retain=0)) as current:
+        current.enqueue(path, 'video', 'expired', held=True)
+        current.set_delivery('expired', 'ready')
+        current.db.execute('BEGIN')
+        current._cleanup()
+        assert current.db.in_transaction and path.is_file()
+        current.db.rollback()
+        current._cleanup()
+        assert not path.exists()
