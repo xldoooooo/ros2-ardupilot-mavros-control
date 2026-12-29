@@ -254,6 +254,8 @@ class Estimator:
         self._frame: _Frame | None = None
         self._pending: dict[int, _Proposal] = {}
         self._now = self._first = self._last = 0
+        self._raw_ns = self._arrival_ns = 0
+        self._header_clock = False
         self.time_source = ""
         self.sync_delta_ms: float | None = None
         self._restore(None)
@@ -307,12 +309,20 @@ class Estimator:
 
     def push(self, state: dict) -> None:
         """Append raw odometry and fence state changes, including in-flight detections."""
-        self._now = int(state["now_ns"])
+        now = int(state["now_ns"])
+        arrival = int(state.get("raw_arrival_ns", 0))
+        # A host rewind starts a new image timeline, even on a repeated raw packet.
+        rewind = now < self._now or 0 < arrival < self._arrival_ns
+        self._now = now
+        if arrival > 0:
+            self._arrival_ns = arrival
         epoch = (state["task"], state["segment"], state["generation"], state["session"],
                  state["revision"], state["known"], state["corrected"])
         seed = state.get("seed")
+        if seed and seed["stamp_ns"] > now:
+            seed = None
         endpoints = (*state["start"], *state["goal"])
-        reset = epoch != self._epoch
+        reset = rewind or epoch != self._epoch
         if reset or endpoints != self._endpoints:
             # A map retarget can change station coordinates without changing revision.
             route = _Route.from_state(state) if state["known"] and state["session"] else None
@@ -320,9 +330,13 @@ class Estimator:
             self._endpoints = endpoints
             self._route = route
         if reset:
-            if epoch != self._epoch:
+            if rewind or epoch != self._epoch:
                 self._poses.clear()
                 self._last = 0
+                if not rewind:
+                    self._raw_ns = 0
+                if self._epoch is None or epoch[0] != self._epoch[0]:
+                    self._header_clock = False
             elif not self.require_ack:
                 seed = self._history
             # Drop old station votes and pending snapshots together. A delayed echo
@@ -341,33 +355,43 @@ class Estimator:
         stamp = int(state["raw_ns"])
         # A control tick can forward the same raw sample many times. It must
         # never refresh a pose by giving it the current tick's timestamp.
-        if self._poses and stamp <= self._poses[-1][0]:
+        if stamp <= self._raw_ns or arrival <= 0:
             return
         raw = np.asarray(state["raw"], dtype=float)
         q = np.asarray(state["xyzw"], dtype=float)
-        if stamp > 0 and np.isfinite(raw).all() and abs(q @ q - 1) < 0.003:
-            self._poses.append((stamp, int(state.get("raw_arrival_ns", 0)), raw, q))
+        if np.isfinite(raw).all() and abs(q @ q - 1) < 0.003:
+            # A good pair can correct an initial outlier. Neither a later jump nor
+            # an empty history after a rewind can turn a shared clock into a boot clock.
+            self._header_clock |= abs(stamp - arrival) <= _EPOCH_NS
+            self._raw_ns = stamp
+            self._poses.append((stamp, arrival, raw, q))
 
     def _pose(self, stamp: int) -> tuple[np.ndarray, np.ndarray]:
         """Use compatible sensor stamps, or actual historical receipt times for boot clocks."""
-        header = any(abs(sample[0] - stamp) <= _EPOCH_NS for sample in reversed(self._poses))
+        # Unlike generic odometry queries, images always use the host acquisition clock.
+        header = self._header_clock
         self.time_source = "header" if header else "arrival_history"
         index, limit = (0, _HEADER_NS) if header else (1, _ARRIVAL_NS)
+
+        def compatible(sample):
+            """Early delivery contradicts a shared clock. A genuine transport delay does not."""
+            if header:
+                return stamp - sample[1] <= _ARRIVAL_NS
+            return abs(sample[0] - sample[1]) > _EPOCH_NS
+
         before = after = None
         for sample in reversed(self._poses):
-            if sample[index] <= 0:
-                continue
             if sample[index] <= stamp:
                 before = sample
                 break
             after = sample
-        candidates = [s for s in (before, after) if s and abs(s[index] - stamp) <= limit]
-        if not candidates:
+        nearest = min((s for s in (before, after) if s), key=lambda s: abs(s[index] - stamp), default=None)
+        if not nearest or abs(nearest[index] - stamp) > limit or not compatible(nearest):
             raise ValueError("采集时刻缺少同步 raw 位姿")
-        nearest = min(candidates, key=lambda s: abs(s[index] - stamp))
         self.sync_delta_ms = abs(nearest[index] - stamp) * 1e-6
         raw, q = nearest[2:]
-        if before and after and after[index] - before[index] <= 2 * limit:
+        if (before and after and after[index] - before[index] <= 2 * limit and
+                compatible(before) and compatible(after)):
             fraction = (stamp - before[index]) / (after[index] - before[index])
             raw = before[2] + fraction * (after[2] - before[2])
             # Normalized short-arc interpolation avoids antipodal cancellation.

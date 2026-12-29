@@ -530,6 +530,100 @@ def test_clock_policy_uses_real_receipt_history_only_for_incompatible_epochs(dev
             estimator.predict(t + DT, SHAPE)
 
 
+def test_host_exposure_cannot_resurrect_an_old_boot_clock_sample():
+    """The image timestamp is always host time, even when it reaches an old device stamp."""
+    estimator = Estimator(K, np.zeros(5), MOUNT)
+    device = T0 + 5_500_000_000
+    estimator.push(state(T0, raw_ns=device))
+    estimator.predict(T0, SHAPE)
+    assert estimator.time_source == "arrival_history"
+    estimator.push(state(device, raw_ns=device, raw_arrival_ns=T0))
+    with pytest.raises(ValueError, match="同步"):
+        estimator.predict(device, SHAPE)
+
+
+@pytest.mark.parametrize("delay_ns", (-30_000_001, -30_000_000, 55_000_000))
+def test_header_guard_distinguishes_early_receipt_from_genuine_delay(delay_ns):
+    """A delayed image can use a genuinely late pose at its exact acquisition time."""
+    estimator = Estimator(K, np.zeros(5), MOUNT)
+    estimator.push(state(T0 - DT))
+    estimator.push(state(T0, now_ns=T0 + max(0, delay_ns), raw_arrival_ns=T0 + delay_ns))
+    if delay_ns < -30_000_000:
+        with pytest.raises(ValueError, match="同步"):
+            estimator.predict(T0, SHAPE)
+    else:
+        estimator.predict(T0, SHAPE)
+        assert estimator.time_source == "header" and estimator.sync_delta_ms == 0.
+
+
+@pytest.mark.parametrize("bad_first", [True, False])
+def test_early_neighbor_cannot_contaminate_a_valid_header_match(bad_first):
+    """Interpolation must validate both neighbors, even when the nearest pose is valid."""
+    estimator = Estimator(K, np.zeros(5), MOUNT)
+    for first in (True, False):
+        bad = first == bad_first
+        stamp = T0 + (-1 if first else 1) * (15_000_000 if bad else 5_000_000)
+        receipt = T0 - 55_000_000 if bad else stamp
+        estimator.push(state(stamp, raw_arrival_ns=receipt, raw=[.1 if bad else 0., 0., 1.025]))
+    if not bad_first:
+        # Receipt time went backwards. Even the good pre-rewind sample must be discarded.
+        with pytest.raises(ValueError, match="过期"):
+            estimator.predict(T0, SHAPE)
+        return
+    estimator.predict(T0, SHAPE)
+    assert estimator.sync_delta_ms == pytest.approx(5.)
+    assert estimator._frame.observed_at[0] == pytest.approx(0.)
+
+
+def test_established_source_clock_cannot_switch_to_arrivals_after_a_jump():
+    """Correct an initial outlier once, then retain the paired clock across deque eviction."""
+    estimator = Estimator(K, np.zeros(5), MOUNT)
+    t = 10 * T0
+    estimator.push(state(t, raw_ns=T0))
+    estimator.push(state(t + DT))
+    estimator.predict(t + DT, SHAPE)
+    assert estimator.time_source == "header"
+    for i in range(70):
+        now = t + 2 * DT + i * 10_000_000
+        estimator.push(state(now, raw_ns=now + 6 * T0, generation=8))
+    with pytest.raises(ValueError, match="同步"):
+        estimator.predict(now, SHAPE)
+
+
+@pytest.mark.parametrize("rollback_ns", [1, 1_000_000, 30_000_000, 100_000_000,
+                                        250_000_000, 250_000_001])
+def test_host_clock_rollback_fences_pending_images_and_vote_history(rollback_ns):
+    """A continuing boot clock does not make old host time comparable to new frames."""
+    estimator = Estimator(K, np.zeros(5), MOUNT, require_ack=True)
+    t = 10 * T0
+    seed = None
+    for i in range(3):
+        _, seed, _ = observe(estimator, t + i * DT, raw_ns=T0 + i * DT, seed=seed)
+    assert estimator._pending and estimator._votes
+    now = t + 2 * DT - rollback_ns
+    estimator.push(state(now, raw_ns=T0 + 3 * DT, seed=seed))
+    assert not estimator._pending and not estimator._votes and estimator._frame is None
+    assert estimator._history is None
+    assert len(estimator._poses) == 1
+    estimator.predict(now, SHAPE)
+    assert estimator.time_source == "arrival_history"
+
+
+def test_replay_on_host_rewind_cannot_refresh_a_pose_or_reclassify_its_clock():
+    """Clear the pose buffer independently of the stream's paired-clock evidence."""
+    estimator = Estimator(K, np.zeros(5), MOUNT)
+    estimator.push(state(T0))
+    estimator.predict(T0, SHAPE)
+    now = T0 - 1_000_000
+    estimator.push(state(now, raw_ns=T0))
+    estimator.push(state(now + 1, raw_ns=T0))
+    with pytest.raises(ValueError, match="同步"):
+        estimator.predict(now + 1, SHAPE)
+    estimator.push(state(now + DT, raw_ns=now + DT + 10 * T0, generation=8, session="odin-b"))
+    with pytest.raises(ValueError, match="同步"):
+        estimator.predict(now + DT, SHAPE)
+
+
 def test_boot_timestamp_without_receipt_history_cannot_substitute_tick_time():
     t = 1_800_000_000_000_000_000
     estimator = Estimator(K, np.zeros(5), MOUNT)

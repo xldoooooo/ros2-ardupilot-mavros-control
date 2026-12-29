@@ -72,9 +72,25 @@ void Reference::invalidate()
   ++generation_;
 }
 
+/** Fence pending images and conflict votes without discarding a confirmed raw line. */
+void Reference::begin_interval(std::int64_t now_ns)
+{
+  ++generation_;
+  first_ns_ = now_ns;
+  frame_ns_ = 0;
+  frame_.challenge(0, {});
+  reason_ = "等待新帧";
+}
+
 /** A bridge revision alone never breaks raw continuity. Unknown or reset odometry does. */
 void Reference::observe_raw(const RawObservation & in)
 {
+  // A host rewind can reuse an old exposure stamp while the sensor clock still advances.
+  if (in.now_ns < last_tick_ns_ || (in.raw_arrival_ns > 0 && in.raw_arrival_ns < last_receipt_ns_)) {
+    begin_interval(in.now_ns);
+  }
+  last_tick_ns_ = in.now_ns;
+  if (in.raw_arrival_ns > 0) {last_receipt_ns_ = in.raw_arrival_ns;}
   if (in.raw_ns != raw_ns_) {last_progress_ns_ = in.now_ns;}
   const bool valid = in.raw_valid && in.raw_ns > 0 && in.raw.allFinite() &&
     in.now_ns - last_progress_ns_ <= 500'000'000 &&
@@ -147,11 +163,7 @@ void Reference::prepare(Input & in)
     (!in.basis.corrected || (std::isfinite(in.basis.yaw) && in.basis.translation.allFinite())) &&
     in.start.allFinite() && in.goal.allFinite() && axis_.squaredNorm() > .99 && std::isfinite(in.ground_z);
   if (changed || retargeted || known != known_ || revision_ != in.basis.revision) {
-    ++generation_;
-    first_ns_ = in.now_ns;
-    frame_ns_ = 0;
-    frame_.challenge(0, {});
-    reason_ = "等待新帧";
+    begin_interval(in.now_ns);
   }
   known_ = known;
   revision_ = in.basis.revision;

@@ -92,6 +92,7 @@ public:
 
 private:
   void invalidate();
+  void begin_interval(std::int64_t now_ns);
   struct Servo
   {
     double position{}, speed{}, acceleration{};
@@ -104,6 +105,7 @@ private:
   std::string session_;
   std::uint64_t task_{}, segment_{}, generation_{}, revision_{};
   std::int64_t first_ns_{}, frame_ns_{}, raw_ns_{}, last_progress_ns_{};
+  std::int64_t last_tick_ns_{}, last_receipt_ns_{};  // Host clocks, independent of device uptime.
   Eigen::Vector3d last_raw_{Eigen::Vector3d::Zero()};
   Vec2 start_{Vec2::Zero()}, axis_{Vec2::Zero()}, travel_from_{Vec2::Zero()};
   Eigen::Quaterniond last_attitude_{Eigen::Quaterniond::Identity()};

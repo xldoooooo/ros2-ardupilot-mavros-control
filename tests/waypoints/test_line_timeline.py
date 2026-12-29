@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import subprocess
 
+import cv2
 import numpy as np
 import pytest
 
@@ -31,6 +32,51 @@ def consumer(tmp_path_factory):
                     "-I", source / "src", root / "tests/support/line_timeline.cpp", library,
                     "-o", binary], check=True)
     return binary
+
+
+@pytest.mark.parametrize("lead_ns", [0, 150_000_000, 400_000_000, 5_000_000_000,
+                                    5_000_000_001, 5_500_000_000])
+def test_moving_camera_cannot_confirm_a_tape_at_an_old_pose(consumer, lead_ns):
+    """Feed real JPEGs at 10 Hz through the 100 Hz worker protocol during a 0.3 m/s traverse."""
+    vision = Vision(PROFILE)
+    tape_y = .15  # Stationary tape in raw XY, in metres.
+    pending = None
+    accepted, biases, matches = [], [], []
+    with subprocess.Popen([consumer], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as peer:
+        for tick in range(102):
+            y = -.15 + .003 * tick
+            request = dict(capture=True, x=0., y=y, header_shift_ns=lead_ns)
+            if pending:
+                request["reply"] = pending
+            print(json.dumps(request), file=peer.stdin, flush=True)
+            out = json.loads(peer.stdout.readline())
+            assert not out["guard"]
+            if out.get("accepted"):
+                accepted.append(tick - 1)
+                geometry = pending["geometry"]
+                biases.append((geometry["observed_at"][1] - (y - .003), geometry["point"][1] - tape_y))
+            pending = None
+            state = out["state"]
+            vision.estimator.push(state)
+            if tick % 10 == 0:
+                gray = np.full(SHAPE, 210, np.uint8)
+                center = 500 + round(1000 * (y - tape_y))
+                gray[60:940, center - 7:center + 8] = 25
+                pending = vision.process(cv2.imencode(".jpg", gray)[1], state["now_ns"], state)
+                matches.append((vision.estimator.time_source, vision.estimator.sync_delta_ms,
+                                pending["reason"]))
+        peer.stdin.close()
+        assert peer.wait(timeout=5) == 0
+    print("header shift ns", lead_ns, "accepted", accepted, "pose/tape errors m", biases)
+    assert accepted == ([] if 0 < lead_ns <= 5_000_000_000 else list(range(10, 101, 10)))
+    for source, delta, reason in matches:
+        if 0 < lead_ns <= 5_000_000_000:
+            assert "同步" in reason and delta is None
+        else:
+            assert source == ("arrival_history" if lead_ns else "header")
+            assert delta == 0.
+    for pose_error, tape_error in biases:
+        assert abs(pose_error) < 1.e-12 and abs(tape_error) < .001
 
 
 class Tape:

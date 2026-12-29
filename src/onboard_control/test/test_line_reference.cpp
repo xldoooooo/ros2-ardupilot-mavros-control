@@ -333,6 +333,45 @@ TEST_F(LineTest, TranslationYawDirectionAmbiguityAndOppositeLeg)
   EXPECT_FALSE(line.history());
 }
 
+/** A host rewind reopens the same leg, even when the device clock keeps progressing. */
+TEST_F(LineTest, HostRewindFencesQueuedRepliesAndReopensTheSameStamp)
+{
+  for (const auto rewind : {1, 1'000'000, 30'000'000, 100'000'000, 250'000'000, 250'000'001}) {
+    ++in.task;
+    in.now_ns += 500'000'000;
+    in.raw_arrival_ns = in.now_ns;
+    in.raw_ns += kTick;
+    line.prepare(in);
+    const auto queued = observation();
+    in.now_ns -= rewind;
+    in.raw_arrival_ns = in.now_ns;
+    in.raw_ns += kTick;
+    line.prepare(in);
+    EXPECT_GT(in.generation, queued.generation);
+    EXPECT_TRUE(update(observation(), false, 0).accepted);
+    in.now_ns = in.raw_arrival_ns = queued.stamp_ns;
+    in.raw_ns += kTick;
+    EXPECT_FALSE(update(queued, false, 0).accepted);
+    EXPECT_TRUE(update(observation(), false, 0).accepted);
+  }
+}
+
+/** A delayed control tick can mask a rewind of the raw callback clock. */
+TEST_F(LineTest, ReceiptOnlyRewindFencesImagesAndKeepsTheMappedGuard)
+{
+  in.raw_arrival_ns = in.now_ns;
+  line.prepare(in);
+  auto obs = observation();
+  obs.geometry->anchor = Anchor{obs.geometry->point, obs.geometry->direction};
+  ASSERT_TRUE(update(obs).mapped);
+  --in.raw_arrival_ns;
+  line.prepare(in);
+  EXPECT_GT(in.generation, obs.generation);
+  EXPECT_TRUE(update().mapped);
+  in.now_ns = obs.stamp_ns - 1;
+  EXPECT_TRUE(update().guard);
+}
+
 TEST_F(LineTest, DeviceUptimeIsSeparateFromAcquisitionTimeAndMustAdvance)
 {
   // Device time is independent of the host. Repeating one old source sample cannot keep it alive.
