@@ -350,6 +350,37 @@ TEST(CalibrationEvidence, OnlyAdvancingRawSamplesRefreshTheHold)
   EXPECT_EQ(samples.raw->pose.pose.position.x, .06);
 }
 
+/** A malformed frame between callbacks cannot downgrade the last valid source clock. */
+TEST(CalibrationEvidence, InvalidFrameCannotReplaceTheHeldClock)
+{
+  CalibrationEvidence evidence;
+  const auto & samples = evidence.samples();
+  const auto offer = [&](const char * frame, std::int64_t stamp, int elapsed_ms) {
+      auto raw = std::make_shared<nav_msgs::msg::Odometry>();
+      raw->header.frame_id = frame;
+      raw->child_frame_id = "fcu";
+      raw->header.stamp = rclcpp::Time(stamp);
+      raw->pose.pose.orientation.w = 1.;
+      raw->pose.pose.position.x = elapsed_ms ? .13 : 0.;
+      evidence.observe(raw, 10'000'000'000 + elapsed_ms * 1'000'000,
+        t0 + std::chrono::milliseconds(elapsed_ms), true);
+    };
+  offer("odom", 10'000'000'000, 0);
+  offer("other", 0, 1);
+  EXPECT_FALSE(evidence.raw_observation(t0 + 1ms, 10'001'000'000, .5).raw_valid);
+  for (const auto stamp : {0LL, 9'800'000'000LL}) {
+    offer("odom", stamp, 2);
+    EXPECT_EQ(samples.raw_time, t0);
+    EXPECT_EQ(samples.raw_arrival_ns, 10'000'000'000);
+    EXPECT_EQ(samples.raw->pose.pose.position.x, 0.);
+  }
+  offer("other", 130'000'000'000, 3);
+  offer("odom", 10'004'000'000, 4);
+  EXPECT_TRUE(evidence.raw_observation(t0 + 4ms, 10'004'000'000, .5).raw_valid);
+  EXPECT_EQ(samples.raw_time, t0 + 4ms);
+  EXPECT_EQ(samples.raw->pose.pose.position.x, .13);
+}
+
 TEST(CalibrationEvidence, RawClockAndBasisPreserveIndependentLimits)
 {
   CalibrationEvidence evidence;
