@@ -74,6 +74,14 @@ runtime_source_environment_file() {
   runtime_source_setup "${environment_file}"
 }
 
+# All downcam readers use the same capture package and Python ABI as the local worker.
+runtime_camera_pythonpath() {
+  local root="$1" version native
+  version="$("${root}/.venv/bin/python" -I -S -c 'import sys; print("python%d.%d" % sys.version_info[:2])')" || return
+  native="${root}/install/correction_native/lib/${version}/site-packages"
+  export PYTHONPATH="${root}/correction_service:${native}:${root}${PYTHONPATH:+:${PYTHONPATH}}"
+}
+
 # Read one ROS package version from its manifest without loading the overlay.
 runtime_package_manifest_version() {
   local manifest="$1"

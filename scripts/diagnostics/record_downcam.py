@@ -16,7 +16,9 @@ import time
 
 # Use the local aircraft selector and the same source package as the deployed service.
 ROOT = Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT), str(ROOT / "correction_service")]
+# Match runtime_camera_pythonpath even when another workspace was sourced last.
+NATIVE_SITE = ROOT / "install/correction_native/lib" / ("python%d.%d" % sys.version_info[:2]) / "site-packages"
+sys.path[:0] = [str(ROOT / "correction_service"), str(NATIVE_SITE), str(ROOT)]
 from project_configuration import config_dir
 from correction_service.config import load_camera_profile
 

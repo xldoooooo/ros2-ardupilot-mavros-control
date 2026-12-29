@@ -153,23 +153,28 @@ def check_package(name, prefix, local, search, errors):
 
 
 def check_camera(prefixes, search, errors):
-    """Model each reader's path order, including the installed correction console script."""
+    """Report effective source paths and independently check the fallback installation."""
     source = ROOT / "correction_service"
     expected = source / "correction_service/shared_camera.py"
     console_dir = prefixes.get("correction_service", ROOT) / "lib/correction_service"
+    installed = module_path("correction_service.shared_camera", [str(console_dir), str(ROOT), *search])
+    print(f"installed-correction module={installed}")
+    if (not installed or "correction_service" not in prefixes or
+            not installed.is_relative_to(prefixes["correction_service"]) or not expected.is_file() or
+            installed.read_bytes() != expected.read_bytes()):
+        errors.append("installed correction: missing or stale shared_camera.py")
+    native_site = ROOT / "install/correction_native/lib" / ("python%d.%d" % sys.version_info[:2]) / "site-packages"
+    common = [source, native_site, ROOT]
     for reader, leading in (
-        ("correction", [console_dir, ROOT]), ("line_follow", [ROOT, source]),
-        ("downcam", [ROOT, source]), ("record_downcam", [ROOT, source, ROOT / "scripts/diagnostics"]),
+        ("correction", [console_dir, *common]), ("line_follow", [ROOT, *common]),
+        ("downcam", [ROOT, *common]), ("record_downcam", [*common, ROOT / "scripts/diagnostics"]),
     ):
         paths = [str(path) for path in leading] + search
         module = module_path("correction_service.shared_camera", paths)
         native = module_path("_correction_native", paths)
         print(f"reader={reader} module={module} native={native}")
-        owner = prefixes.get("correction_service") if reader == "correction" else source
-        if not module or not owner or not module.is_relative_to(owner):
+        if not module or module != expected.resolve():
             errors.append(f"{reader}: missing or shadowed shared_camera.py")
-        elif not module.is_file() or not expected.is_file() or module.read_bytes() != expected.read_bytes():
-            errors.append(f"{reader}: shared_camera.py differs from checkout")
         if (not native or not native.name.endswith(tuple(EXTENSION_SUFFIXES))
                 or "correction_native" not in prefixes
                 or not native.is_relative_to(prefixes["correction_native"])):

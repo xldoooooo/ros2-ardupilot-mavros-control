@@ -87,7 +87,7 @@ export ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-0}"
 unset ROS_LOCALHOST_ONLY
 export ROS_AUTOMATIC_DISCOVERY_RANGE="${ROS_AUTOMATIC_DISCOVERY_RANGE:-SUBNET}"
 export CORRECTION_CONFIG_DIR="${CONFIG_DIR}"
-export PYTHONPATH="${WORKSPACE_ROOT}${PYTHONPATH:+:${PYTHONPATH}}"
+runtime_camera_pythonpath "${WORKSPACE_ROOT}"
 
 printf '[correction-start] workspace=%s domain=%s config=%s\n' \
   "${WORKSPACE_ROOT}" "${ROS_DOMAIN_ID}" "${CONFIG_DIR}"
