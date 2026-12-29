@@ -4,6 +4,15 @@ from types import MappingProxyType
 from typing import Literal, NamedTuple
 
 
+def _copy_json(value):
+    """Detach nested containers when an upload summary crosses the history boundary."""
+    if isinstance(value, dict):
+        return {key: _copy_json(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_copy_json(item) for item in value]
+    return value
+
+
 class DeliveryChoice(NamedTuple):
     """One decision about records belonging to a single ended session."""
 
@@ -46,7 +55,7 @@ def choose_original(originals, uploads, session_id):
     videos = [row for row in uploads if row.get('session_id') == session_id and row.get('kind') == 'video']
     stopped = next((row for row in videos if row.get('state') in {'needs_attention', 'failed'}), None)
     if stopped:
-        return DeliveryChoice('fail', error=stopped.get('error') or '机载原片无法交付，需要人工处理')
+        return DeliveryChoice('fail', error=_copy_json(stopped.get('error')) or '机载原片无法交付，需要人工处理')
     if any(row.get('cache_state') in {'missing', 'deleted'} for row in videos):
         return DeliveryChoice('fail', error='两端均无可用原片，也无可播放地面录像')
     return DeliveryChoice('wait')
@@ -230,7 +239,7 @@ class UploadHistory:
         if 'upload_records' not in payload:
             return payload
         notice = dict(payload)
-        self._records[aircraft] = notice.pop('upload_records')
+        self._records[aircraft] = _copy_json(notice.pop('upload_records'))
         self._tokens.pop(aircraft, None)
         return notice
 
@@ -251,7 +260,8 @@ class UploadHistory:
             session = component(row['session_id'])
             if key in merged and merged[key]['session_id'] != session:
                 raise ValueError('上传记录所属会话不一致')
-            merged[key] = row
+            # Already accepted rows are private. Only this fragment needs a new snapshot.
+            merged[key] = _copy_json(row)
         self._records[aircraft] = list(merged.values())
 
     def original_choice(self, identity, originals):
@@ -264,8 +274,8 @@ class UploadHistory:
         for uploads in list(self._records.values()):
             for upload in uploads:
                 if upload['id'] not in known:
-                    records.append({**upload, 'variant': 'original', 'path': '', 'processed_path': '',
+                    records.append({**_copy_json(upload), 'variant': 'original', 'path': '', 'processed_path': '',
                                     'original_path': '', 'processed_size': 0})
                 else:
-                    known[upload['id']]['cache_state'] = upload['cache_state']
-                    known[upload['id']]['upload_state'] = upload['state']
+                    known[upload['id']]['cache_state'] = _copy_json(upload['cache_state'])
+                    known[upload['id']]['upload_state'] = _copy_json(upload['state'])
