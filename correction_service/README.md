@@ -14,8 +14,9 @@ Odin→FCU 安装外参的唯一来源是
 `pitch_cam` 单位 rad，定义 `R_FI=Ry(pitch_cam)`，把 Odin IMU 轴变换到 FCU 前/左/上轴；
 `odin_xyz` 为 FCU→Odin IMU 在 FCU 轴表达的米制位移。host_sdk 在发布层右乘 `T_IF`，
 同时转换位姿、速度及协方差。固定安装角补偿只作用于机体关系，不旋转 odom/map 世界系；
-`auto_installation` 默认关闭。refresh 的固定仰装25°配置对应 `pitch_cam=-0.4363323129985824`，
-`odin_xyz=(0.100,-0.029,0.060)m`。下游直接使用 FCU 中心，不重复补偿安装杆臂。
+`auto_installation` 默认关闭。按[机型选择文件](../config/aircraft.local.env.example)核对本机档案中的安装角与杆臂，
+例如 [uav002](../config/aircraft/uav002/odin_extrinsics.yaml) 和 [uav003](../config/aircraft/uav003/odin_extrinsics.yaml)
+各自独立。仓库样本不能代替现场安装值。下游直接使用 FCU 中心，不重复补偿安装杆臂。
 
 ## 数据链和中心语义
 
@@ -118,7 +119,14 @@ w_i = 1 / sigma_i²
 印刷纸张有额外黑色外框时，OpenCV 4.6 默认候选合并距离可能将内部 Tag 丢弃，表现为
 静止时仍间歇“未检测到 Tag”。检测器显式设置 `minMarkerDistanceRate=0.02`，保留内部
 编码框参与解码，不改变纠错或质量门。`size_m` 必须测量**编码区域最外侧黑边**的边长，
-不能测装饰外框或整张纸；配置多个 Tag 不改变图像解码。同帧多个 Tag 仍按现有规则拒绝。
+不能测装饰外框或整张纸。
+
+[正式采样](correction_service/node.py)要求 `expected_tag_id` 已列入本机 Tag 表。同帧有其他 ID 时，
+只对目标按其尺寸精修并求解 PnP。目标缺失、求解失败或质量不合格时拒绝该样本。
+[检测器](correction_service/detector.py)单独使用时，`marker_ids` 保留搜索区域内所有解码结果，
+传入空目标表只解码，不生成位姿。若同一目标 ID 有多个位姿，当前采样取首个解再检查质量，
+无法据此消除重码歧义。见[多码测试](../tests/correction/test_correction_detector_border.py)。
+
 解码后，角点精修半径按 `min(7, floor(最短像素边长 / 16))` 选择（至少1px）：
 36h11含黑边共8格，窗口半径不超过半格，避免9.9cm小Tag的固定7px窗口跨入邻格或外框。
 检测率、重投影残差与短时稳定性都不能替代独立的公制位置精度验收。
