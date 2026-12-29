@@ -130,6 +130,74 @@ def test_delayed_put_cannot_replay_intent_in_a_new_context(monkeypatch, restart)
     client.stop()
 
 
+@pytest.mark.parametrize("operation", ["takeoff", "waypoints", "tag-csv"])
+def test_reconnect_during_preparation_cannot_replay_a_request(monkeypatch, operation):
+    """读出旧快照或组装完 Tag 后同域重连，新端点只接受第二次主动提交。"""
+    from builtin_interfaces.msg import Time
+    from guided_interfaces.msg import ControlStatus, Waypoint as RosWaypoint
+    from guided_interfaces.srv import ExecuteWaypoints, FlightCommand
+    from ground_station_core import ros_controller
+    from ground_station_core.waypoint_io import RouteTag, Waypoint
+
+    monkeypatch.setattr(threading, "Thread", _Worker)
+    monkeypatch.setattr(ros_controller, "HARDWARE_DOMAIN_ID", 228)
+    client = GroundStationRosController(source_id="offline")
+
+    def start():
+        """构造同来源、同坐标系的内存控制端。"""
+        client.start(timeout=0, domain_id=228, discovery_range="LOCALHOST")
+        client._state.update(ControlStatus(
+            interface_version=INTERFACE_VERSION, navigation_frame="odom",
+            lease_owner=client.source_id, lease_active=True,
+        ))
+
+    def submit():
+        """旧调用方仅传入经确认的导航坐标。"""
+        options = {"confirmed_navigation": ("odom", "")}
+        if operation == "takeoff":
+            return client.request_takeoff(1., **options)
+        if operation == "tag-csv":
+            return client.request_waypoints(
+                (Waypoint(0., 0., 1., 0., False, True, 4),),
+                route_tags={4: RouteTag(0., 0., 0., 0., .15)}, **options,
+            )
+        return client.request_waypoints(((1., 0., 1., 0.),), **options)
+
+    start()
+    owner, name = (ros_controller, "route_tag_payload") if operation == "tag-csv" else (client, "snapshot")
+    original = getattr(owner, name)
+
+    def reconnect(*args, **kwargs):
+        """在旧值返回前换代，跨越客户端入口与入队之间的窗口。"""
+        value = original(*args, **kwargs)
+        client.stop()
+        start()
+        return value
+
+    with monkeypatch.context() as during:
+        during.setattr(owner, name, reconnect)
+        old = submit()
+    assert client.connection_generation == 2
+    client.enable_control()
+    sent, tags = [], []
+    service = SimpleNamespace(service_is_ready=lambda: True, call_async=lambda request: sent.append(request.sequence))
+    clock = SimpleNamespace(now=lambda: SimpleNamespace(to_msg=Time))
+    link = client._command_transport(CommandEndpoints(
+        node=SimpleNamespace(get_clock=lambda: clock), waypoint_type=RosWaypoint,
+        flight=ServiceEndpoint(service, FlightCommand.Request),
+        waypoints=ServiceEndpoint(service, ExecuteWaypoints.Request),
+    ))
+    monkeypatch.setattr(link._tags, "start", lambda command: tags.append(command.ticket))
+    current = submit()
+    link.send_one()
+    link.send_one()
+    assert (sent, tags) == (([], [current]) if operation == "tag-csv" else ([current], []))
+    result = client.wait_for_result(old, 0)
+    assert result and not result.success and "旧命令已取消" in result.message
+    link.disconnect()
+    client.stop()
+
+
 def test_video_cache_expires_strictly_after_three_seconds():
     stamp = 20.
     video = VideoTelemetry(clock=lambda: stamp)

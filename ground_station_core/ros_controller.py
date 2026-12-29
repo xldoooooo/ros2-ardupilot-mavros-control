@@ -213,8 +213,11 @@ class GroundStationRosController:
         self, altitude: float, strategy: object = 0,
         reference_generator: object = 0, tracking_controller: object = 0,
         *, confirmed_navigation: tuple[str, str] | None = None,
+        confirmed_generation: int | None = None,
     ) -> int:
         """请求起飞并原子提交本次飞行锁定的策略及跟踪配置。"""
+        # 快照读取和参数转换都可能跨越同域重连，不能在入队时重新认领旧意图。
+        generation = self.connection_generation if confirmed_generation is None else confirmed_generation
         strategy_value = int(WaypointFlightStrategy(int(strategy)))
         generator_value = int(WaypointReferenceGenerator(int(reference_generator)))
         controller_value = int(WaypointTrackingController(int(tracking_controller)))
@@ -227,7 +230,7 @@ class GroundStationRosController:
             "altitude": float(altitude), "strategy": strategy_value,
             "reference_generator": generator_value,
             "tracking_controller": controller_value,
-        }, confirmed_navigation=confirmed_navigation)
+        }, confirmed_navigation=confirmed_navigation, connection_generation=generation)
 
     def request_reboot_fcu(self) -> int:
         """请求机载未解锁重启事务；服务端复核落地和待机条件。"""
@@ -245,9 +248,9 @@ class GroundStationRosController:
             raise ValueError("避障后端必须是 cpu 或 fpga")
         return self._enqueue("avoidance_backend", backend)
 
-    def request_land(self) -> int:
+    def request_land(self, *, confirmed_generation: int | None = None) -> int:
         """请求机载端切换 LAND。"""
-        return self._enqueue("land")
+        return self._enqueue("land", connection_generation=confirmed_generation)
 
     def request_set_rates(self) -> int:
         """请求机载 MAVROS 配置必要高频消息。"""
@@ -269,8 +272,11 @@ class GroundStationRosController:
         route_tags: dict[int, RouteTag] | None = None,
         tag_search: bool = False,
         confirmed_navigation: tuple[str, str] | None = None,
+        confirmed_generation: int | None = None,
     ) -> int:
         """上传航点和起飞时锁定的三项配置，由机载端复核一致性。"""
+        # 同一次提交的航点、标记表和导航快照必须属于同一连接。
+        generation = self.connection_generation if confirmed_generation is None else confirmed_generation
         strategy_value = int(WaypointFlightStrategy(int(strategy)))
         generator_value = int(WaypointReferenceGenerator(int(reference_generator)))
         controller_value = int(WaypointTrackingController(int(tracking_controller)))
@@ -312,6 +318,7 @@ class GroundStationRosController:
                 **tag_payload,
             },
             confirmed_navigation=confirmed_navigation,
+            connection_generation=generation,
         )
 
     def publish_waypoint_preview(self, waypoints) -> bool:
@@ -324,16 +331,20 @@ class GroundStationRosController:
         """请求机载端向其本机 MAVROS 发布 GPS 原点。"""
         return self._enqueue("set_gp_origin", (latitude, longitude, altitude))
 
-    def _enqueue(self, name: str, argument=None, *, confirmed_navigation: tuple[str, str] | None = None) -> int:
+    def _enqueue(
+        self, name: str, argument=None, *, confirmed_navigation: tuple[str, str] | None = None,
+        connection_generation: int | None = None,
+    ) -> int:
         """为所有高层输入分配同一单调序号并投递给 ROS 线程。"""
-        generation = self.connection_generation
+        if connection_generation is None:
+            connection_generation = self.connection_generation
         with self._ticket_lock:
             ticket = self._next_ticket
             self._next_ticket += 1
             # 环境维护线程和界面可同时提交，取号和投递必须使用同一顺序。
             self._command_queue.put(CommandRequest(
                 ticket, name, argument, confirmed_navigation,
-                connection_generation=generation, queued_at=time.monotonic(),
+                connection_generation=connection_generation, queued_at=time.monotonic(),
             ))
         self._events.debug("command", f"命令已排队：{name} (ticket={ticket})")
         return ticket

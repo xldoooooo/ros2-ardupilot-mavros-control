@@ -193,6 +193,48 @@ def test_g3_navigation_stays_bound_through_ros_submission(editor, operation, cha
         assert result.final and not result.success and "地图" in result.message
 
 
+@pytest.mark.parametrize("operation", ["takeoff", "waypoints", "land"])
+def test_confirmed_generation_reaches_queue_even_if_ros_restarts_before_call(editor, operation):
+    """确认复核已通过，真正调用客户端时发生重连，旧票仍应绑定原连接。"""
+    window, ros, client, points = editor
+    ros.current_snapshot = _operational_snapshot(armed=operation != "takeoff")
+    ros.connection_generation = client.connection_generation
+    request = getattr(client, f"request_{operation}")
+
+    def restart_before_call(*args, **kwargs):
+        """模拟 GUI 复核与 ROS 方法入口之间发生换代。"""
+        client._session._generation += 1
+        ros.connection_generation = client.connection_generation
+        return request(*args, **kwargs)
+
+    setattr(ros, f"request_{operation}", restart_before_call)
+    window._confirm_action = lambda *args, **kwargs: True
+    window._refresh()
+    if operation == "waypoints":
+        ticket = window._send_waypoints(points)
+    else:
+        ticket = window._takeoff() if operation == "takeoff" else window._land()
+    assert ticket is not None and client.connection_generation == 1
+    queued = client._command_queue.get_nowait()
+    assert queued.ticket == ticket and queued.connection_generation == 0
+    assert client._command_queue.empty()
+
+
+@pytest.mark.parametrize("operation", ["takeoff", "waypoints", "land"])
+def test_legacy_simulation_does_not_receive_hardware_confirmation_options(editor, operation):
+    """独立仿真客户端只接收旧位置参数，不接受地图和连接代次关键字。"""
+    window, ros, _, points = editor
+    window._connection_mode = "simulation"
+    ros.current_snapshot = _operational_snapshot(armed=operation != "takeoff")
+    setattr(ros, f"request_{operation}", lambda *args: 9)
+    window._refresh()
+    if operation == "waypoints":
+        ticket = window._send_waypoints(points)
+    else:
+        ticket = window._takeoff() if operation == "takeoff" else window._land()
+    assert ticket == 9
+
+
 @pytest.mark.parametrize(("later", "command"), [(511, "motion"), (512, "motion"), (513, "motion"), (512, "hover")])
 def test_g7_current_ticket_closes_even_if_progress_evicts_terminal(editor, later, command):
     """跨越 512 条增量的边界后，索引仍能证明当前票据已结束。"""
