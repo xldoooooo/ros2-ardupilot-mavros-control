@@ -1,4 +1,4 @@
-"""V5 人工确认和回票保护，使用内存队列，不启动 ROS 通信线程。"""
+"""G3、G7 的 V5 确认和回票保护回归，使用内存队列，不启动 ROS 通信线程。"""
 
 from dataclasses import replace
 from types import SimpleNamespace
@@ -180,7 +180,7 @@ def test_g3_navigation_stays_bound_through_ros_submission(editor, operation, cha
 @pytest.mark.parametrize("later", [511, 512, 513])
 def test_g7_current_ticket_closes_even_if_progress_evicts_terminal(editor, later):
     """跨越 512 条增量的边界后，索引仍能证明当前票据已结束。"""
-    window, _, client, points = editor
+    window, ros, client, points = editor
     window._confirm_action = lambda *args, **kwargs: True
     ticket = window._send_waypoints(points)
     assert ticket is not None and window._waypoint_running
@@ -188,8 +188,47 @@ def test_g7_current_ticket_closes_even_if_progress_evicts_terminal(editor, later
     for i in range(later):
         client._command_results.record(100 + i, "motion", True, "update", False)
     assert client.wait_for_result(ticket, 0).final
+    queried = []
+
+    def lookup(number, timeout, require_final=True):
+        """只有增量缺口才能触发按票核对。"""
+        queried.append(number)
+        return client.wait_for_result(number, timeout, require_final)
+
+    ros.wait_for_result = lookup
     window._refresh()
     window._refresh()
     assert window._last_result_sequence == 1 + later
     assert not window._waypoint_running
     assert window._availability.waypoint_send
+    assert queried == ([ticket] if later >= 512 else [])
+    assert sum(name == "result" and item.ticket == ticket for name, item in window._upstream.calls) == 1
+
+
+def test_g7_gap_never_uses_a_superseded_ticket_for_an_unknown_request(editor):
+    """旧票已终结、新票仍未知，首次缺口仅核对一次当前票，迟到回执仍可结束。"""
+    window, ros, client, _ = editor
+    ros.request_land = client.request_land
+    window._confirm_action = lambda *args, **kwargs: True
+    old, current = window._land(), window._land()
+    assert old != current and window._pending_commands == {"land"}
+    client._command_results.record(old, "land", False, "旧票已拒绝")
+    for i in range(512):
+        client._command_results.record(100 + i, "motion", True, "progress", False)
+    queried = []
+
+    def lookup(number, timeout, require_final=True):
+        """未知票没有终态，禁止拿先前一轮的记录代替。"""
+        queried.append(number)
+        return client.wait_for_result(number, timeout, require_final)
+
+    ros.wait_for_result = lookup
+    window._refresh()
+    window._refresh()
+    assert queried == [current]
+    assert window._pending_commands == {"land"} and window.operations.land_button.isEnabled()
+    client._command_results.record(current, "land", True, "本次完成")
+    window._refresh()
+    assert not window._pending_commands
+    tickets = [item.ticket for name, item in window._upstream.calls if name == "result" and item.command == "land"]
+    assert tickets == [current]

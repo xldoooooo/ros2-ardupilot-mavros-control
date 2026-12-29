@@ -43,6 +43,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ..command_results import reconcile_gap
 from ..config import (
     AVOIDANCE_BACKEND_SWITCH_TIMEOUT_SECONDS,
     HARDWARE_DOMAIN_ID,
@@ -2831,7 +2832,14 @@ class GroundStationWindow(QMainWindow):
 
     def _consume_results(self) -> None:
         """增量显示可靠命令结果；日志等级已由 ROS 源端同步生成。"""
-        for result in self._ros.results_after(self._last_result_sequence):
+        cursor = self._last_result_sequence
+        gap, results = reconcile_gap(
+            cursor, self._ros.results_after(cursor), self._task.pending_tickets,
+            getattr(self._ros, "wait_for_result", None),
+        )
+        if gap:
+            self._events.warn("command", f"命令结果增量缺失 {gap.start}–{gap.stop - 1}，未查到的票仍待确认")
+        for result in results:
             current = self._task.receive(result)
             if current and result.command == "navigation_mode" and result.final and not result.success:
                 self._navigation_restart.clear()

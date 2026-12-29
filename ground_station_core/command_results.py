@@ -5,6 +5,7 @@ from __future__ import annotations
 import threading
 import time
 from collections import deque
+from collections.abc import Callable
 
 from .config import AVOIDANCE_BACKEND_SWITCH_TIMEOUT_SECONDS
 from .event_log import EventLog
@@ -12,6 +13,24 @@ from .models import CommandRequest, CommandResult
 
 # 服务 Future 属于当前 ROS context，不能与跨 context 的执行结果一起保留。
 PendingServices = dict[int, tuple[object, CommandRequest, float]]
+
+
+def reconcile_gap(
+    cursor: int, events: list[CommandResult], pending_tickets: tuple[int, ...],
+    lookup: Callable[..., CommandResult | None] | None,
+) -> tuple[range, list[CommandResult]]:
+    """显式返回缺失区间，仅补查当前未决票。没有索引的离线客户端保留未知。"""
+    gap = range(cursor + 1, events[0].sequence) if events else range(0)
+    if not gap or lookup is None:
+        return gap, events
+    recovered = []
+    for ticket in pending_tickets:
+        result = lookup(ticket, timeout=0, require_final=False)
+        # 查询期间仍可能收到更新，窗口之后的新结果留给下一次增量读取。
+        if result is not None and result.ticket == ticket and result.sequence in gap:
+            recovered.append(result)
+    recovered.sort(key=lambda result: result.sequence)
+    return gap, recovered + events
 
 
 def track_service(pending_services: PendingServices, command: CommandRequest, future) -> None:

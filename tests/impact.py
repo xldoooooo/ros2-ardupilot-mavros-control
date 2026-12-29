@@ -17,6 +17,7 @@ WAYPOINT_GUI = (
     "tests/waypoints/test_waypoint_panel.py",
     "tests/waypoints/test_waypoints_gui.py",
     "tests/waypoints/test_waypoint_confirmation.py",
+    "tests/waypoints/test_submission_confirmation.py",
     "tests/waypoints/test_confirmation_policy.py",
     "tests/waypoints/test_compact_workspace.py",
     "tests/waypoints/test_avoidance_gui.py",
