@@ -123,6 +123,7 @@ def test_navigation_dispatch_from_flight_unit(tmp_path: Path, mode: str, denied:
     ("split", "after"), ("bad-type", "after"), ("no-session", "after"),
     ("same-session", "after"), ("same-publisher", "after"),
     ("swapped-control", "before"), ("reconnected", "success"),
+    ("bad-file", "configuration"), ("unterminated-last-line", "success"),
 ])
 def test_navigation_worker_restarts_idle_flight_service(
     tmp_path: Path, scenario: str, stage: str,
@@ -134,6 +135,9 @@ def test_navigation_worker_restarts_idle_flight_service(
     profile = tmp_path / "config/aircraft/simulation"
     (profile / "odin").mkdir(parents=True)
     (profile / "odin/odom.yaml").write_text("custom_map_mode: 0\n")
+    previous = {"bad-file": 'UNRELATED="broken', "unterminated-last-line": "KEEP=old"}.get(scenario)
+    if previous:
+        (profile / "navigation.env").write_text(previous)
     for path in ("jazzy/setup.bash", "install/setup.bash"):
         (tmp_path / path).parent.mkdir()
         (tmp_path / path).touch()
@@ -159,6 +163,10 @@ def test_navigation_worker_restarts_idle_flight_service(
                  NAVIGATION_SWITCH_RESULT_FILE=str(marker)),
         timeout=10,
     )
+    if stage == "configuration":
+        assert result.returncode != 0 and "navigation configuration" in marker.read_text()
+        assert not calls.exists() and (profile / "navigation.env").read_text() == previous
+        return
     if stage == "before":
         assert result.returncode != 0 and "fresh ground and idle status" in marker.read_text()
         if scenario == "busy":
@@ -175,7 +183,8 @@ def test_navigation_worker_restarts_idle_flight_service(
         "flight --skip-service",
         "--no-ask-password start ros2-ardupilot-onboard.service",
     ]
-    assert (profile / "navigation.env").read_text() == "NAVIGATION_MODE=odom\n"
+    prefix = f"{previous}\n" if previous else ""
+    assert (profile / "navigation.env").read_text() == prefix + "NAVIGATION_MODE=odom\n"
 
 
 @pytest.mark.integration
