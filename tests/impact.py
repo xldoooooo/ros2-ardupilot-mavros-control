@@ -65,7 +65,10 @@ CHECKS = {
             "tests/video/test_downcam_panel.py", "tests/correction/test_correction_panel.py"),
     "configuration": ("tests/runtime/test_project_configuration.py",),
     "shared-camera": ("tests/correction/test_shared_camera.py",),
-    "line-samples": ("tests/waypoints/test_line_geometry.py", "tests/waypoints/test_line_worker.py"),
+    "line-samples": (
+        "tests/waypoints/test_line_geometry.py", "tests/waypoints/test_line_worker.py",
+        "tests/visual_simulation/test_line.py::test_replay_confirmed_geometry_and_source_link",
+    ),
 }
 # 执行器/映射的契约测试单独运行，不用产品全量测试替代选择器验证。
 SELF_TESTS = ("tests/test_selection.py", "tests/test_build_native.py")

@@ -13,7 +13,7 @@ import pytest
 
 from line_follow import recording, worker
 from line_follow.config import LineSettings, load_settings
-from tests.support.line_geometry import K, MOUNT, SHAPE, state
+from tests.support.line_geometry import K, MOUNT, SHAPE, packet, state
 
 PROFILE = SimpleNamespace(intrinsics=SimpleNamespace(
     width=SHAPE[1], height=SHAPE[0], camera_matrix=K, distortion=np.zeros(5)), t_fcu_camera=MOUNT)
@@ -32,14 +32,6 @@ def test_camera_profile_is_independent_of_tag_table_and_general_settings(tmp_pat
     (tmp_path / "intrinsics.yaml").write_text("invalid: true")
     with pytest.raises(TypeError, match="camera_matrix"):
         load_camera_profile(tmp_path)
-
-
-def packet(line=True, width=15):
-    """A real JPEG so both adapters consume exactly the same decompressed pixels."""
-    image = np.full(SHAPE, 210, np.uint8)
-    if line:
-        image[60:940, 323:323 + width] = 25
-    return cv2.imencode(".jpg", image)[1].tobytes()
 
 
 @pytest.mark.parametrize("width", [15, 25, 48])

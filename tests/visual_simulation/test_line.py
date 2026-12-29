@@ -10,8 +10,7 @@ import numpy as np
 import pytest
 import yaml
 
-from tests.waypoints.test_line_geometry import MOUNT, SHAPE, K, state
-from tests.waypoints.test_line_worker import packet
+from tests.support.line_geometry import K, MOUNT, SHAPE, packet, state
 from visual_simulation.camera import load_camera
 from visual_simulation.experiment import load_experiment
 from visual_simulation.line.audit import residual

@@ -98,7 +98,7 @@ def test_selection_unions_groups_and_reports_unmapped_code() -> None:
     "line_follow/camera.py", "line_follow/worker.py", "tests/support/line_geometry.py",
 ])
 def test_line_changes_include_shared_camera_consumers(path):
-    """逐个改动必须覆盖共享采集；只改样本时限于三个实际使用者。"""
+    """逐个改动必须覆盖共享采集；只改样本时限于几何、视觉进程、采集和离线回放。"""
     groups, unknown = run.select_groups([path])
     assert not unknown
     targets = run.commands(groups, [])[0][4:]
@@ -108,6 +108,7 @@ def test_line_changes_include_shared_camera_consumers(path):
             "tests/waypoints/test_line_geometry.py",
             "tests/waypoints/test_line_worker.py",
             "tests/correction/test_shared_camera.py",
+            "tests/visual_simulation/test_line.py::test_replay_confirmed_geometry_and_source_link",
         }
 
 
