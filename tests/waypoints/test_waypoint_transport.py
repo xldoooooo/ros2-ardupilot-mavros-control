@@ -214,7 +214,7 @@ def test_waypoint_preview_builds_retained_markers_path_and_live_pose(navigation_
     )
     expected_frame = "fcu_local" if navigation_frame == "map" else PREVIEW_FRAME_ID
     node = FakeNode()
-    entities: dict[str, object] = {"node": node}
+    publishers = None
     waypoints = (
         (1.0, -2.0, 3.0, 0.0),
         (4.0, 5.0, 6.0, math.pi / 2.0),
@@ -223,7 +223,7 @@ def test_waypoint_preview_builds_retained_markers_path_and_live_pose(navigation_
     assert controller.publish_waypoint_preview(waypoints)
     assert controller._next_ticket == 1
     assert controller._command_queue.empty()
-    controller._process_one_waypoint_preview(entities)
+    publishers = controller._preview.send_one(node, controller.snapshot, publishers)
 
     marker_publisher = node.publishers[WAYPOINT_MARKERS_TOPIC]
     path_publisher = node.publishers[WAYPOINT_PATH_TOPIC]
@@ -255,7 +255,7 @@ def test_waypoint_preview_builds_retained_markers_path_and_live_pose(navigation_
         pitch=0.0,
         yaw=math.pi / 2.0,
     )
-    controller._publish_vehicle_preview_pose(entities, status)
+    publishers.publish_pose(status)
     pose = pose_publisher.messages[-1]
     assert pose.header.frame_id == expected_frame
     assert pose.header.stamp == status.header.stamp
@@ -308,14 +308,14 @@ def test_waypoint_preview_builds_retained_markers_path_and_live_pose(navigation_
     # TF 持续微调会更新坐标，但不把相同航点按 10 Hz 写入事件日志。
     event_count = len(controller._events.snapshot())
     assert controller.publish_waypoint_preview(waypoints)
-    controller._process_one_waypoint_preview(entities)
+    publishers = controller._preview.send_one(node, controller.snapshot, publishers)
     assert len(controller._events.snapshot()) == event_count
 
     if navigation_frame == "map":
         # 重启后尚未定位时，清屏必须在固定系完成；恢复定位仍按 FCU 坐标显示。
         controller._state._snapshot = replace(controller._state._snapshot, navigation_ready=False)
         assert controller.publish_waypoint_preview(waypoints)
-        controller._process_one_waypoint_preview(entities)
+        publishers = controller._preview.send_one(node, controller.snapshot, publishers)
         assert path_publisher.messages[-1].header.frame_id == PREVIEW_FRAME_ID
         assert not path_publisher.messages[-1].poses
         markers = marker_publisher.messages[-1].markers
@@ -323,13 +323,13 @@ def test_waypoint_preview_builds_retained_markers_path_and_live_pose(navigation_
         assert markers[0].header.frame_id == PREVIEW_FRAME_ID
         controller._state._snapshot = replace(controller._state._snapshot, navigation_ready=True)
         assert controller.publish_waypoint_preview(waypoints)
-        controller._process_one_waypoint_preview(entities)
+        publishers = controller._preview.send_one(node, controller.snapshot, publishers)
         assert path_publisher.messages[-1].header.frame_id == expected_frame
         assert len(path_publisher.messages[-1].poses) == len(waypoints)
 
     # 空快照显式删除旧 Marker 并覆盖为空 Path，不会留下上一次较长列表。
     assert controller.publish_waypoint_preview(())
-    controller._process_one_waypoint_preview(entities)
+    publishers = controller._preview.send_one(node, controller.snapshot, publishers)
     assert len(marker_publisher.messages[-1].markers) == 1
     assert marker_publisher.messages[-1].markers[0].action == Marker.DELETEALL
     assert path_publisher.messages[-1].poses == []

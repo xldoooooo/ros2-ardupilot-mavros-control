@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 import os
 import queue
 import socket
@@ -41,6 +40,10 @@ from .route_tag_upload import route_tag_payload
 from .service_telemetry import BackendTelemetry, VideoTelemetry
 from .vehicle_telemetry import StatusMonitor, VehicleTelemetry as _VehicleStateStore
 from .waypoint_io import RouteTag, WaypointCollection, normalize_waypoint
+from .waypoint_preview import (
+    MAP_PREVIEW_FRAME_ID, PREVIEW_FRAME_ID, VEHICLE_POSE_TOPIC, WAYPOINT_MARKERS_TOPIC,
+    WAYPOINT_PATH_TOPIC, WaypointPreview, task_waypoint_to_local,
+)
 
 
 def _line_interfaces_compatible(status_type, flight_type, waypoints_type) -> bool:
@@ -118,51 +121,6 @@ _EXPLICIT_DISCOVERY_ENVIRONMENT = (
     "ROS_DISCOVERY_SERVER",
 )
 
-# RViz 只读预览话题固定在地面站命名空间，避免与机载规划/感知话题混淆。
-WAYPOINT_MARKERS_TOPIC = "/ground_station/waypoint_markers"
-WAYPOINT_PATH_TOPIC = "/ground_station/waypoint_path"
-VEHICLE_POSE_TOPIC = "/ground_station/vehicle_pose"
-PREVIEW_FRAME_ID = "map"
-# Map navigation keeps FCU coordinates in a distinct display frame from Odin map.
-MAP_PREVIEW_FRAME_ID = "fcu_local"
-
-# 航点球、编号文字与文字抬升量使用米制，适配当前小型四旋翼模型。
-_WAYPOINT_MARKER_DIAMETER_METERS = 0.32
-_WAYPOINT_LABEL_HEIGHT_METERS = 0.24
-_WAYPOINT_LABEL_OFFSET_METERS = 0.30
-
-
-def task_waypoint_to_local(
-    waypoint, snapshot: VehicleSnapshot
-) -> tuple[float, float, float, float]:
-    """Transform task positions and heading into the FCU frame used by RViz."""
-    if snapshot.navigation_frame == "odom":
-        return tuple(waypoint)
-    if not snapshot.navigation_ready or snapshot.navigation_frame != "map":
-        raise ValueError(snapshot.navigation_detail or "地图定位未就绪，不能预览航点")
-    tx, ty, tz, qx, qy, qz, qw = snapshot.task_to_local
-    norm = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
-    if norm < 1e-8 or not math.isfinite(norm):
-        raise ValueError("地图到飞控坐标变换无效")
-    qx, qy, qz, qw = (v / norm for v in (qx, qy, qz, qw))
-
-    def rotate(x, y, z):
-        """Apply a normalized quaternion to one vector."""
-        ux = 2.0 * (qy * z - qz * y)
-        uy = 2.0 * (qz * x - qx * z)
-        uz = 2.0 * (qx * y - qy * x)
-        return (
-            x + qw * ux + qy * uz - qz * uy,
-            y + qw * uy + qz * ux - qx * uz,
-            z + qw * uz + qx * uy - qy * ux,
-        )
-
-    x, y, z, yaw = waypoint[:4]
-    x, y, z = rotate(x, y, z)
-    hx, hy, _ = rotate(math.cos(yaw), math.sin(yaw), 0.0)
-    return x + tx, y + ty, z + tz, math.atan2(hy, hx)
-
-
 class GroundStationRosController:
     """发送高层意图并提供只读预览，不创建任何 MAVROS setpoint 发布器。"""
 
@@ -193,12 +151,7 @@ class GroundStationRosController:
             for name in _EXPLICIT_DISCOVERY_ENVIRONMENT
         }
         self._command_queue: queue.Queue[CommandRequest] = queue.Queue()
-        # 预览是本地显示请求，不进入安全关键命令序号/租约通道；只保留最新快照。
-        self._waypoint_preview_queue: queue.Queue[tuple] = queue.Queue(maxsize=1)
-        self._waypoint_preview_enabled = threading.Event()
-        self._last_preview_waypoints: tuple = ()
-        self._last_preview_transform: tuple = ()
-        self._last_preview_log_key: tuple | None = None
+        self._preview = WaypointPreview(self._events)
         self._ticket_lock = threading.Lock()
         self._next_ticket = 1
         self._command_results = command_results.CommandResults(self._events)
@@ -350,8 +303,7 @@ class GroundStationRosController:
                 self._error = None
                 self._lease.reset_for_start()
                 self._remote_logs_enabled.clear()
-                self._waypoint_preview_enabled.clear()
-                self._discard_waypoint_preview_requests()
+                self._preview.reset()
                 self._thread = threading.Thread(
                     target=self._spin,
                     args=(desired_domain,),
@@ -386,8 +338,7 @@ class GroundStationRosController:
             self._ready = False
             self._remote_logs_enabled.clear()
             self._lease.disable()
-            self._waypoint_preview_enabled.clear()
-            self._discard_waypoint_preview_requests()
+            self._preview.reset()
             self._state.mark_disconnected()
             self._video.reset()
             self._backend.reset()
@@ -569,42 +520,12 @@ class GroundStationRosController:
             },
         )
 
-    def publish_waypoint_preview(self, waypoints) -> bool:
-        """把最新航点快照交给 ROS 线程；不申请租约也不发送飞行命令。"""
-        try:
-            normalized = tuple(
-                tuple(float(value) for value in waypoint[:4])
-                for waypoint in waypoints
-            )
-        except (TypeError, ValueError) as exc:
-            self._events.error("visualization", f"航点预览数据无效：{exc}")
-            return False
-        if any(
-            len(waypoint) != 4
-            or not all(math.isfinite(value) for value in waypoint)
-            for waypoint in normalized
-        ):
-            self._events.error(
-                "visualization", "航点预览要求每行包含四个有限数值 X/Y/Z/Yaw"
-            )
-            return False
-        if not self._ready or self._active_domain_id is None:
-            self._events.warn("visualization", "ROS 2 客户端未就绪，无法发布航点预览")
-            return False
+    def _preview_ready(self) -> bool:
+        return self.ready and self.domain_id is not None
 
-        self._last_preview_waypoints = normalized
-        # 队列满时丢弃旧快照，确保快速编辑后只渲染最后一次完整列表。
-        while True:
-            try:
-                self._waypoint_preview_queue.put_nowait(normalized)
-                break
-            except queue.Full:
-                try:
-                    self._waypoint_preview_queue.get_nowait()
-                except queue.Empty:
-                    continue
-        self._waypoint_preview_enabled.set()
-        return True
+    def publish_waypoint_preview(self, waypoints) -> bool:
+        """只投递本地显示请求，不申请租约或发送飞行命令。"""
+        return self._preview.submit(waypoints, self._preview_ready)
 
     def request_set_gp_origin(
         self, latitude: float, longitude: float, altitude: float
@@ -620,16 +541,6 @@ class GroundStationRosController:
         self._command_queue.put(CommandRequest(ticket, name, argument))
         self._events.debug("command", f"命令已排队：{name} (ticket={ticket})")
         return ticket
-
-    def _discard_waypoint_preview_requests(self) -> None:
-        """在 context 切换/停止时丢弃旧域中的本地预览快照。"""
-        self._last_preview_transform = ()
-        self._last_preview_log_key = None
-        while True:
-            try:
-                self._waypoint_preview_queue.get_nowait()
-            except queue.Empty:
-                return
 
     def results_after(self, sequence: int) -> list[CommandResult]:
         """返回指定本地结果序号之后的增量事件。"""
@@ -702,7 +613,7 @@ class GroundStationRosController:
                 MotionIntent, f"{INTERFACE_PREFIX}/motion_intent", 20
             )
             # 预览发布者按首次点击懒创建；纯 Wi-Fi 通讯检测保持零可视化数据发送。
-            visualization_entities: dict[str, object] = {"node": node}
+            preview_publishers = None
             clients = {
                 "navigation_mode": node.create_client(
                     SetNavigationMode, f"{INTERFACE_PREFIX}/set_navigation_mode"
@@ -730,26 +641,10 @@ class GroundStationRosController:
             def status_callback(message: ControlStatus) -> None:
                 self._state.update(message, line_interfaces_valid=line_interfaces_valid,
                                    tag_search_valid=tag_search_valid)
-                snapshot = self.snapshot()
-                transform_key = (snapshot.navigation_frame, snapshot.navigation_ready, snapshot.task_to_local)
-                if (self._waypoint_preview_enabled.is_set() and self._last_preview_waypoints
-                        and transform_key != self._last_preview_transform):
-                    self._last_preview_transform = transform_key
-                    self.publish_waypoint_preview(self._last_preview_waypoints)
-                # 仿真直接复用同域 MAVROS 位姿；只有实机预览需要地面聚合位姿。
-                if (
-                    self._active_domain_id == HARDWARE_DOMAIN_ID
-                    and self._waypoint_preview_enabled.is_set()
-                ):
-                    try:
-                        self._publish_vehicle_preview_pose(
-                            visualization_entities, message
-                        )
-                    except Exception as exc:
-                        self._waypoint_preview_enabled.clear()
-                        self._events.error(
-                            "visualization", f"实时位姿预览发布失败：{exc}"
-                        )
+                self._preview.observe(
+                    self.snapshot(), message, preview_publishers,
+                    hardware=self.domain_id == HARDWARE_DOMAIN_ID, ready=self._preview_ready,
+                )
 
             def result_callback(message: RemoteCommandResult) -> None:
                 if message.source_id != self._source_id:
@@ -854,7 +749,7 @@ class GroundStationRosController:
                 transport.poll_services()
                 self._update_lease(lease_entities, lease_state)
                 transport.send_one()
-                self._process_one_waypoint_preview(visualization_entities)
+                preview_publishers = self._preview.send_one(node, self._state.snapshot, preview_publishers)
 
             self._lease.notify_context_exit()
         except Exception as exc:
@@ -943,214 +838,6 @@ class GroundStationRosController:
         except Exception as exc:
             self._events.warn("avoidance", f"可选 FPGA 接口不可用，CPU 功能保持：{exc}")
             return {}
-
-    def _ensure_waypoint_visualization_entities(
-        self, entities: dict[str, object]
-    ) -> None:
-        """在 ROS executor 线程首次创建 RViz 标准消息发布者。"""
-        if entities.get("marker_publisher") is not None:
-            return
-
-        import rclpy
-        from geometry_msgs.msg import PoseStamped
-        from nav_msgs.msg import Path
-        from visualization_msgs.msg import Marker, MarkerArray
-
-        node = entities["node"]
-        retained_qos = rclpy.qos.QoSProfile(
-            depth=1,
-            reliability=rclpy.qos.ReliabilityPolicy.RELIABLE,
-            durability=rclpy.qos.DurabilityPolicy.TRANSIENT_LOCAL,
-        )
-        pose_qos = rclpy.qos.QoSProfile(
-            depth=1,
-            reliability=rclpy.qos.ReliabilityPolicy.BEST_EFFORT,
-            durability=rclpy.qos.DurabilityPolicy.VOLATILE,
-        )
-        entities.update(
-            {
-                "Marker": Marker,
-                "MarkerArray": MarkerArray,
-                "Path": Path,
-                "PoseStamped": PoseStamped,
-                "marker_publisher": node.create_publisher(
-                    MarkerArray, WAYPOINT_MARKERS_TOPIC, retained_qos
-                ),
-                "path_publisher": node.create_publisher(
-                    Path, WAYPOINT_PATH_TOPIC, retained_qos
-                ),
-                "vehicle_pose_publisher": node.create_publisher(
-                    PoseStamped, VEHICLE_POSE_TOPIC, pose_qos
-                ),
-            }
-        )
-
-    def _process_one_waypoint_preview(
-        self, entities: dict[str, object]
-    ) -> None:
-        """发布最新航点球、编号和逐点直连 Path；空列表会清除旧预览。"""
-        try:
-            waypoints = self._waypoint_preview_queue.get_nowait()
-        except queue.Empty:
-            return
-
-        try:
-            self._ensure_waypoint_visualization_entities(entities)
-            marker_type = entities["Marker"]
-            marker_array = entities["MarkerArray"]()
-            path = entities["Path"]()
-            pose_type = entities["PoseStamped"]
-            # 保留型航点是静态标注，用最新 TF；地面时钟/旧发布时间不能作为机载 TF 查询时刻。
-            stamp = path.header.stamp
-            snapshot = self.snapshot()
-            self._last_preview_transform = (
-                snapshot.navigation_frame, snapshot.navigation_ready, snapshot.task_to_local
-            )
-            frame_id = (
-                MAP_PREVIEW_FRAME_ID
-                if snapshot.navigation_frame == "map" and snapshot.navigation_ready
-                else PREVIEW_FRAME_ID
-            )
-
-            # 未定位时只清屏；使用固定显示系，避免缺少地图 TF 时清空消息反而积压。
-            # DELETEALL 与新 ADD 放在同一有序 MarkerArray，缩短列表时不会残留旧编号。
-            clear_marker = marker_type()
-            clear_marker.header.frame_id = frame_id
-            clear_marker.header.stamp = stamp
-            clear_marker.action = marker_type.DELETEALL
-            marker_array.markers.append(clear_marker)
-
-            path.header.frame_id = frame_id
-            path.header.stamp = stamp
-            self._last_preview_waypoints = waypoints
-            # Map-mode local values use an alias, never Odin's real map frame.
-            local_waypoints = (
-                tuple(task_waypoint_to_local(point, snapshot) for point in waypoints)
-                if snapshot.navigation_ready else ()
-            )
-            for index, (x, y, z, yaw) in enumerate(local_waypoints):
-                sphere = marker_type()
-                sphere.header.frame_id = frame_id
-                sphere.header.stamp = stamp
-                sphere.ns = "ground_station_waypoints"
-                sphere.id = index
-                sphere.type = marker_type.SPHERE
-                sphere.action = marker_type.ADD
-                sphere.pose.position.x = x
-                sphere.pose.position.y = y
-                sphere.pose.position.z = z
-                sphere.pose.orientation.w = 1.0
-                sphere.scale.x = _WAYPOINT_MARKER_DIAMETER_METERS
-                sphere.scale.y = _WAYPOINT_MARKER_DIAMETER_METERS
-                sphere.scale.z = _WAYPOINT_MARKER_DIAMETER_METERS
-                sphere.color.r = 0.10
-                sphere.color.g = 0.55
-                sphere.color.b = 0.95
-                sphere.color.a = 0.95
-                marker_array.markers.append(sphere)
-
-                label = marker_type()
-                label.header.frame_id = frame_id
-                label.header.stamp = stamp
-                label.ns = "ground_station_waypoint_labels"
-                label.id = index
-                label.type = marker_type.TEXT_VIEW_FACING
-                label.action = marker_type.ADD
-                label.pose.position.x = x
-                label.pose.position.y = y
-                label.pose.position.z = z + _WAYPOINT_LABEL_OFFSET_METERS
-                label.pose.orientation.w = 1.0
-                label.scale.z = _WAYPOINT_LABEL_HEIGHT_METERS
-                label.color.r = 0.08
-                label.color.g = 0.12
-                label.color.b = 0.18
-                label.color.a = 1.0
-                label.text = str(index + 1)
-                marker_array.markers.append(label)
-
-                pose = pose_type()
-                pose.header.frame_id = frame_id
-                pose.header.stamp = stamp
-                pose.pose.position.x = x
-                pose.pose.position.y = y
-                pose.pose.position.z = z
-                pose.pose.orientation.z = math.sin(yaw * 0.5)
-                pose.pose.orientation.w = math.cos(yaw * 0.5)
-                path.poses.append(pose)
-
-            entities["marker_publisher"].publish(marker_array)
-            entities["path_publisher"].publish(path)
-            log_key = (waypoints, frame_id, snapshot.navigation_ready)
-            if log_key != self._last_preview_log_key:
-                self._last_preview_log_key = log_key
-                self._events.info(
-                    "visualization",
-                    f"RViz 航点预览已发布：{len(local_waypoints)} 个航点、"
-                    f"{max(0, len(local_waypoints) - 1)} 段直线；frame={frame_id}，"
-                    f"定位{'就绪' if snapshot.navigation_ready else '未就绪'}",
-                )
-        except Exception as exc:
-            self._waypoint_preview_enabled.clear()
-            self._events.error("visualization", f"航点预览发布失败：{exc}")
-
-    @staticmethod
-    def _publish_vehicle_preview_pose(
-        entities: dict[str, object], status_message: object
-    ) -> None:
-        """把机载权威 ControlStatus 欧拉角转换为本地 RViz PoseStamped。"""
-        publisher = entities.get("vehicle_pose_publisher")
-        pose_type = entities.get("PoseStamped")
-        if publisher is None or pose_type is None:
-            return
-        if not bool(getattr(status_message, "local_position_valid", False)):
-            return
-        if (getattr(status_message, "navigation_frame", "odom") == "map"
-                and not bool(getattr(status_message, "navigation_ready", False))):
-            return
-
-        position = getattr(status_message, "position")
-        roll = float(getattr(status_message, "roll"))
-        pitch = float(getattr(status_message, "pitch"))
-        yaw = float(getattr(status_message, "yaw"))
-        values = (
-            float(position.x),
-            float(position.y),
-            float(position.z),
-            roll,
-            pitch,
-            yaw,
-        )
-        if not all(math.isfinite(value) for value in values):
-            return
-
-        half_roll = roll * 0.5
-        half_pitch = pitch * 0.5
-        half_yaw = yaw * 0.5
-        cr, sr = math.cos(half_roll), math.sin(half_roll)
-        cp, sp = math.cos(half_pitch), math.sin(half_pitch)
-        cy, sy = math.cos(half_yaw), math.sin(half_yaw)
-
-        pose = pose_type()
-        pose.header.frame_id = (
-            MAP_PREVIEW_FRAME_ID
-            if getattr(status_message, "navigation_frame", "odom") == "map"
-            else PREVIEW_FRAME_ID
-        )
-        # 保留机载状态源时刻，避免地面接收时刻替换采样时刻。
-        header = getattr(status_message, "header", None)
-        pose.header.stamp = (
-            header.stamp if header is not None else entities["node"].get_clock().now().to_msg()
-        )
-        (
-            pose.pose.position.x,
-            pose.pose.position.y,
-            pose.pose.position.z,
-        ) = values[:3]
-        pose.pose.orientation.x = sr * cp * cy - cr * sp * sy
-        pose.pose.orientation.y = cr * sp * cy + sr * cp * sy
-        pose.pose.orientation.z = cr * cp * sy - sr * sp * cy
-        pose.pose.orientation.w = cr * cp * cy + sr * sp * sy
-        publisher.publish(pose)
 
     def _ingest_remote_rosout(self, message) -> None:
         """原样接收实机会话 rosout 文本，并映射 ROS 原生严重度。"""
