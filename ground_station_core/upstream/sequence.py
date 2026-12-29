@@ -307,7 +307,17 @@ class SequenceEnded:
     aborted: bool
 
 
-Notice = Failure | TaskSignal | RouteInvalidated | RouteStaged | WaypointsStopped | LinkLanding | Landed | SequenceEnded
+@dataclass(frozen=True)
+class UnresolvedCommand:
+    """只结束本地跟踪，不向机载或上位机投影命令终态。"""
+
+    command: str
+    ticket: int
+    reason: str
+
+
+Notice = (Failure | TaskSignal | RouteInvalidated | RouteStaged | WaypointsStopped
+          | LinkLanding | Landed | SequenceEnded | UnresolvedCommand)
 
 
 class StationTask:
@@ -519,7 +529,15 @@ class StationTask:
         phase = self._sequence.phase if self.inspecting else None
         reason = interruption_reason(snapshot, phase)
         if reason is not None:
+            # 断联可能先于清理完成。巡检接管会释放当前票，需在此处保留身份。
+            sequence = self._sequence
+            offline = not snapshot.onboard_available or not snapshot.connected
+            unresolved = None
+            if offline and sequence is not None and sequence.ticket in self.pending_tickets:
+                unresolved = UnresolvedCommand(sequence.phase, sequence.ticket, reason[0])
             yield from self.interrupt(*reason)
+            if unresolved is not None:
+                yield unresolved
 
     def abort(self, reason: str) -> Iterator[Notice]:
         """先消费失败归属，再清除当前轮次、解锁待机并通知界面。"""
@@ -539,10 +557,16 @@ class StationTask:
         )
 
     def session_ended(self, summary: str, detail: str) -> Iterator[Notice]:
-        """保持当前会话清理边界；不能推测未决飞控命令的远端结果。"""
+        """清退本会话的本地待办，按原票归档未知，不推测机载结果。"""
         yield from self.fail(summary, detail)
         self._sequence = None
         self.clear_alarm()
+        pending = dict(self._pending_tickets)
+        if self._commands.waypoint_ticket is not None:
+            pending["waypoints"] = self._commands.waypoint_ticket
+        self.reset_commands()
+        for command, ticket in pending.items():
+            yield UnresolvedCommand(command, ticket, summary)
 
     @property
     def commands(self) -> CommandState:
@@ -580,6 +604,9 @@ class StationTask:
             current = result.ticket == state.waypoint_ticket
         else:
             current = self._pending_tickets.get(result.command, result.ticket) == result.ticket
+            # 界面显式互锁的操作清退后，不再用旧票覆盖重连提示。方向和悬停不加锁。
+            if result.command in {"takeoff", "land", "navigation_mode", "avoidance_backend", "reboot_fcu", "clear_abnormal"}:
+                current = current and result.command in state.pending
         if current and result.final:
             self._pending_tickets.pop(result.command, None)
         self._commands = replace(
@@ -606,6 +633,6 @@ class StationTask:
         return True
 
     def reset_commands(self) -> None:
-        """手动仿真会话清理本地待办和票据，保留同一客户端的结果游标。"""
+        """清理本地待办和票据，保留同一客户端的结果游标。"""
         self._pending_tickets.clear()
         self._commands = CommandState(last_result_sequence=self._commands.last_result_sequence)

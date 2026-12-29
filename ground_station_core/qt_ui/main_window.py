@@ -85,7 +85,7 @@ from ..upstream.route_adapter import AdaptedRoute, adapt_route
 from ..upstream.sequence import (
     Abort, Action, Complete, ExecutionPlan, FlightSequence, HangarCheck, Landed, LandingRequest, LinkLanding,
     Notice, RouteInvalidated, RouteStaged, SequenceEnded, StationTask, Submission, TaskSignal, WaypointRequest,
-    WaypointsStopped,
+    UnresolvedCommand, WaypointsStopped,
 )
 from ..waypoint_confirmation import ManualConfirmation, WaypointSession
 from ..waypoint_io import (
@@ -1251,17 +1251,15 @@ class GroundStationWindow(QMainWindow):
         level = LogLevel.INFO if success else LogLevel.ERROR
         for effect in self._workflow.setup_finished(success):
             if effect is SetupEffect.RESET_EDITOR:
+                if success and self._environment_active:
+                    self._finish_task_session("飞行环境已切换", message)
                 self._hardware_low_power_notice_latched = False
                 self._hardware_abnormal_notice_latched = False
                 self.waypoints.tag_search.setChecked(False)
             elif effect is SetupEffect.MAINTENANCE_FAILED:
                 level = LogLevel.WARN
             elif effect is SetupEffect.SESSION_ENDED:
-                self._apply_task_notices(self._task.session_ended("飞行环境中断", message))
-                try:
-                    self._upstream.reset_runtime()
-                except Exception as exc:
-                    self._events.warn("upstream", f"会话状态重置失败：{exc}")
+                self._finish_task_session("飞行环境中断", message)
         self.activity_banner.set_message(message, level)
         self._refresh()
 
@@ -1350,20 +1348,24 @@ class GroundStationWindow(QMainWindow):
         self._cleanup_thread.start()
         self._refresh()
 
-    def _on_cleanup_done(self, report: CleanupReport) -> None:
-        """显示可审计清理结果并恢复环境入口。"""
-        self._workflow.cleanup_finished()
+    def _finish_task_session(self, summary: str, detail: str) -> None:
+        """先收取已到达的可靠终态，再清退本轮界面关联和未决票。"""
+        self._cancel_waypoint_confirmation(summary)
+        self._consume_results()
         self._navigation_restart.clear()
-        self._task.discard("navigation_mode")
         self._backend_switch_target = None
-        self._task.discard("avoidance_backend")
-        self._apply_task_notices(self._task.session_ended("地面站已断开", "飞行会话清理"))
-        self._hardware_low_power_notice_latched = False
-        self._hardware_abnormal_notice_latched = False
+        self._apply_task_notices(self._task.session_ended(summary, detail))
         try:
             self._upstream.reset_runtime()
         except Exception as exc:
             self._events.warn("upstream", f"会话状态重置失败：{exc}")
+
+    def _on_cleanup_done(self, report: CleanupReport) -> None:
+        """显示可审计清理结果并恢复环境入口。"""
+        self._workflow.cleanup_finished()
+        self._finish_task_session("地面站已断开", "飞行会话清理")
+        self._hardware_low_power_notice_latched = False
+        self._hardware_abnormal_notice_latched = False
         if report.success:
             message = (
                 f"断开完成：终止 {report.managed_stopped} 个受管进程、"
@@ -1795,6 +1797,12 @@ class GroundStationWindow(QMainWindow):
                 self.workspace.receive(notice.command, notice.route)
             elif isinstance(notice, WaypointsStopped):
                 self.waypoints.set_result(notice.summary, running=False)
+            elif isinstance(notice, UnresolvedCommand):
+                message = f"{notice.reason}，{notice.command} 结果未知"
+                self._events.warn("command", f"{message} (source_id={self._ros.source_id}, ticket={notice.ticket})")
+                if notice.command == "waypoints":
+                    self.waypoints.reset_progress()
+                    self.waypoints.set_result(message, running=False)
             elif isinstance(notice, LinkLanding):
                 self._link_landing(notice)
             elif isinstance(notice, Landed):
