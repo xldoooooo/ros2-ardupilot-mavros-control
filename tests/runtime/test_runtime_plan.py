@@ -386,6 +386,8 @@ def test_start_keeps_visible_bridge_without_override(checkout):
     result = check_onboard_start(checkout)
     assert result.returncode == 0, result.stderr
     assert f"[startup] extnav={checkout / 'old/install/extnav_bridge'}\n" in result.stdout
+    for name in ("guided_interfaces", "onboard_control"):
+        assert f"package={name} prefix={checkout / 'install' / name} package_version=1.2.3" in result.stdout
 
 
 @pytest.mark.parametrize("already_listed", [False, True])
@@ -401,8 +403,20 @@ esac
 ''')
     alias = checkout / "configured bridge"
     alias.symlink_to(setup.parent, target_is_directory=True)
-    result = check_onboard_start(checkout, EXTNAV_OVERLAY_SETUP=str(alias / setup.name), SELECTED=str(selected),
+    result = check_onboard_start(checkout, EXTNAV_OVERLAY_SETUP=str(alias / setup.name),
+                                 SELECTED=str(selected),
                                  AMENT_PREFIX_PATH=str(selected) if already_listed else "")
+    assert result.returncode == 0, result.stderr
+    assert f"[startup] extnav={selected}\n" in result.stdout
+
+
+@pytest.mark.parametrize("relative", ["setup.bash", "share/extnav_bridge/local_setup.bash"])
+def test_start_accepts_external_merged_or_package_setup(checkout, relative):
+    """Allow an owning external prefix, including a package-local ament hook."""
+    selected = package(checkout, "extnav_bridge", install="external/install")
+    setup = selected / relative
+    write(setup, 'export AMENT_PREFIX_PATH="$SELECTED:$AMENT_PREFIX_PATH"\n')
+    result = check_onboard_start(checkout, EXTNAV_OVERLAY_SETUP=str(setup), SELECTED=str(selected))
     assert result.returncode == 0, result.stderr
     assert f"[startup] extnav={selected}\n" in result.stdout
 
