@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from .config import PROJECT_ROOT
 
@@ -78,12 +80,36 @@ def _desktop_contents() -> str:
     )
 
 
+def _migrate_shortcuts(directory: Path, contents: str) -> None:
+    """只识别同一目录旧安装器原样生成的文件，保留手动修改及其他工作区的入口。"""
+    previous = (contents.replace("地面站（新版 V5）", "地面站（旧版）")
+                .replace('/start_ground_v5.sh"\n', '/start_ground_all.sh"\n')
+                .replace(f"StartupWMClass={V5_DESKTOP_ID}\n", f"StartupWMClass={DESKTOP_ID}\n"))
+    menu = directory / f"{DESKTOP_ID}.desktop"
+    for path in (menu, autostart_path()):
+        try:
+            if path.is_symlink() or not path.is_file() or path.read_bytes() != previous.encode():
+                continue
+            if path == menu:
+                path.unlink()
+                continue
+            # 原登录项保持启用。原子换入，不跟随链接或截断原件。
+            with TemporaryDirectory(dir=path.parent) as folder:
+                temporary = Path(folder) / path.name
+                temporary.write_text(contents, encoding="utf-8")
+                temporary.replace(path)
+        except OSError as error:
+            logging.warning("无法更新桌面入口 %s，请检查该文件：%s", path, error)
+
+
 def install_desktop_launcher() -> Path:
     """安装当前用户的应用菜单入口，无需 sudo 或启动地面站。"""
     data_home = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share"))
     path = data_home / "applications" / f"{V5_DESKTOP_ID}.desktop"
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(_desktop_contents(), encoding="utf-8")
+    contents = _desktop_contents()
+    path.write_text(contents, encoding="utf-8")
+    _migrate_shortcuts(path.parent, contents)
     return path
 
 
