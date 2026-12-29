@@ -91,7 +91,9 @@ def test_land_retires_route_before_delivery_and_keeps_ticket_until_disarm(avoida
         (CommandResult.STATUS_SUCCEEDED, True)]
 
 
-@pytest.mark.parametrize("event", ["hover", "disconnect", "external", "no-mode", "ground-first", "boot"])
+@pytest.mark.parametrize("event", [
+    "hover", "disconnect", "external", "no-mode", "ground-first", "boot", "mode-first", "refused",
+])
 def test_land_ends_once_even_if_mode_service_replies_late(avoidance_node, monkeypatch, event):
     """A new ticket, a broken session or an external takeover must invalidate old LAND replies."""
     from guided_interfaces.msg import CommandResult, ControlStatus
@@ -129,7 +131,20 @@ def test_land_ends_once_even_if_mode_service_replies_late(avoidance_node, monkey
     else:
         h.state.mode = "LAND"
         h.until(lambda: h.status[-1].autopilot_mode == "LAND")
-        if event == "external":
+        # An existing or external LAND alone cannot confirm dispatch of this new ticket.
+        confirmed = "飞控已回读 LAND，等待落地和解除武装"
+        assert not any(r.sequence == request.sequence and r.message == confirmed for r in h.results)
+        if event in ("mode-first", "refused"):
+            reply.set_result(event == "mode-first")
+            h.until(lambda: calls == ["LAND", "returned"])
+            if event == "mode-first":
+                expected = CommandResult.STATUS_SUCCEEDED
+                h.until(lambda: any(r.sequence == request.sequence and not r.final and
+                                    r.message == confirmed for r in h.results))
+                h.state.armed = False
+            else:
+                expected = CommandResult.STATUS_FAILED
+        elif event == "external":
             h.state.mode = "LOITER"
         elif event == "boot":
             from mavros_msgs.msg import TimesyncStatus
@@ -153,10 +168,14 @@ def test_land_ends_once_even_if_mode_service_replies_late(avoidance_node, monkey
             assert h.status[-1].armed and not finals()
             h.state.armed = False
     h.spin(.35)
-    reply.set_result(False)
+    if event not in ("mode-first", "refused"):
+        reply.set_result(False)
     h.until(lambda: calls == ["LAND", "returned"])
     h.spin(.35)
     assert finals() == [expected]
+    if event in ("mode-first", "refused"):
+        assert sum(r.sequence == request.sequence and r.message == confirmed for r in h.results) == (
+            1 if event == "mode-first" else 0)
     assert h.status[-1].controller_active == (event == "hover")
     assert h.status[-1].control_mode != ControlStatus.MODE_LAND
 
