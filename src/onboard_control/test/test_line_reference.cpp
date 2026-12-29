@@ -181,6 +181,49 @@ TEST_F(LineTest, SubthresholdMapMotionDoesNotRestartTheFinalLineServo)
   }
 }
 
+TEST_F(LineTest, AcceptedLegFencesOldRepliesAndKeepsTheLiveProjection)
+{
+  auto obs = observation(.12);
+  obs.geometry->anchor = Anchor{obs.geometry->point, obs.geometry->direction};
+  ASSERT_TRUE(update(obs).mapped);
+  const auto old = observation(.15);
+  // A subthreshold projection changes the live along-track goal, never the commanded one.
+  in.start = {.02, .01};
+  in.goal = {8.02, .01};
+  in.follow({0., 0.}, {8., 0.});
+  auto a = update();
+  EXPECT_FALSE(a.guard);
+  EXPECT_TRUE(a.goal.isApprox(Vec2(8., .12)));
+  EXPECT_TRUE(a.observed_goal.isApprox(Vec2(8.02, .12)));
+  EXPECT_EQ(in.generation, old.generation);
+  // An accepted translation replaces both endpoints; a queued reply still belongs to the old leg.
+  in.start = {.12, .01};
+  in.goal = {8.12, .01};
+  in.follow(in.start, in.goal);
+  a = update(old);
+  EXPECT_FALSE(a.guard || a.accepted);
+  EXPECT_GT(in.generation, old.generation);
+  EXPECT_TRUE(a.goal.isApprox(Vec2(8.12, .12)));
+  in.goal = {.12, 8.01};
+  EXPECT_TRUE(update().guard);
+}
+
+TEST_F(LineTest, PendingProjectionCannotHideAnExcessiveLateralCorrection)
+{
+  ++in.task;
+  in.raw.y() = 1.29;
+  line.prepare(in);
+  auto obs = observation(in.raw.y());
+  obs.geometry->anchor = Anchor{obs.geometry->point, obs.geometry->direction};
+  ASSERT_TRUE(update(obs).mapped);
+  in.start = {0., -.02};
+  in.goal = {8., -.02};
+  in.follow({0., 0.}, {8., 0.});
+  const auto a = update();
+  EXPECT_TRUE(a.guard);
+  EXPECT_EQ(a.reason, "巡线参考超出验证范围");
+}
+
 TEST_F(LineTest, TapeWidthSetsDeadbandWithoutHidingTheMeasuredResidual)
 {
   auto obs = observation(.020);
