@@ -3,7 +3,7 @@
 from contextlib import closing, nullcontext
 import json
 import sqlite3
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -117,3 +117,32 @@ def test_stop_process_uses_session_and_active_kind(queue, kind, decision, stop):
         queue._stop_process.assert_called_once_with(queue.current_process)
     else:
         queue._stop_process.assert_not_called()
+
+
+def test_verified_active_lookup_decodes_one_row(queue):
+    """Count decoded records instead of setting a host-dependent latency threshold."""
+    for i in range(30):
+        queue.unavailable_video(f'history-{i}')
+    rows = queue.records()
+    with patch.object(json, 'loads', wraps=json.loads) as decode:
+        queue._check_active()
+        assert decode.call_count == 1
+        decode.reset_mock()
+        queue.set_delivery('other', 'ready')
+        # Updating the session still visits every row once, then reads only the active row.
+        assert decode.call_count == len(rows) + 1
+
+    active = next(row for row in rows if row['id'] == queue._active_record_id)
+    active['state'] = 'needs_attention'
+    with closing(sqlite3.connect(queue.root / 'uploads.sqlite3')) as db, db:
+        db.execute('UPDATE uploads SET data=? WHERE id=?', (json.dumps(active), active['id']))
+    with pytest.raises(RuntimeError, match='stopped by delivery decision'):
+        queue._check_active()
+    with patch.object(json, 'loads', wraps=json.loads) as decode:
+        with pytest.raises(RuntimeError, match='stopped by delivery decision'):
+            queue._check_active()
+        assert decode.call_count == 1
+        decode.reset_mock()
+        queue._active_record_id = 'missing'
+        queue._check_active()
+        decode.assert_not_called()
