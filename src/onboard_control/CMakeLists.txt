@@ -53,6 +53,7 @@ add_executable(onboard_control_node
   src/fcu_reboot.cpp
   src/avoidance_execution.cpp
   src/navigation_frame.cpp
+  src/navigation_state.cpp
   src/waypoint_calibration.cpp
   src/calibration_evidence.cpp
   src/tag_search_execution.cpp
@@ -100,10 +101,11 @@ if(BUILD_TESTING)
       correction_interfaces geometry_msgs nav_msgs rclcpp tf2 tf2_geometry_msgs)
     target_link_libraries(test_calibration_state dob_controller Eigen3::Eigen)
   endif()
-  ament_add_gtest(test_navigation_frame test/test_navigation_frame.cpp)
+  ament_add_gtest(test_navigation_frame
+    test/test_navigation_frame.cpp test/test_navigation_state.cpp src/navigation_state.cpp)
   if(TARGET test_navigation_frame)
     target_include_directories(test_navigation_frame PRIVATE include ${EIGEN3_INCLUDE_DIRS})
-    target_link_libraries(test_navigation_frame dob_controller Eigen3::Eigen)
+    target_link_libraries(test_navigation_frame dob_controller Eigen3::Eigen nlohmann_json::nlohmann_json)
   endif()
   ament_add_gtest(test_dob_controller test/test_dob_controller.cpp test/test_flight_mission.cpp
     test/test_flight_authority.cpp test/test_fcu_session.cpp)
