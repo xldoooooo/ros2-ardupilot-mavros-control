@@ -1,4 +1,5 @@
 """Build the driver against an in-memory SDK and replay exits without OS signals or USB."""
+import json
 import os
 from pathlib import Path
 import re
@@ -45,6 +46,67 @@ static bool service_error(const rclcpp::Node::SharedPtr& node, const char* name,
     const auto response = request.get();
     return !response->success && response->rc == rc;
 }
+// Hold a callback copy to model a delivery after a fast disconnect/reconnect.
+static lidar_data_callback_info_t stream_slot{};
+
+// Feed the actual SDK callback without loading a map or opening a device.
+static void replay_transforms(lidar_device_callback_t callback, lidar_device_info_t& device) {
+    const auto reader = std::make_shared<rclcpp::Node>("odin_tf_monitor");
+    std::vector<double> translations;
+    const auto subscription = reader->create_subscription<tf2_msgs::msg::TFMessage>(
+        "/tf", 32, [&](tf2_msgs::msg::TFMessage::ConstSharedPtr batch) {
+            for (const auto& frame : batch->transforms)
+                if (frame.header.frame_id == "odom" && frame.child_frame_id == "map")
+                    translations.push_back(frame.transform.translation.x);
+        });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (!subscription->get_publisher_count() && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+
+    // Only the map-mode acknowledgement is synthetic. Source time stays independent of host time.
+    g_custom_map_mode = 2;
+    navigation_device_mode.store(2);
+    g_use_host_ros_time = 1;
+    const auto original = stream_slot;
+    // Stamp and position independently identify the accepted packet on the status and TF paths.
+    auto send = [](const char* name, auto callback_info, auto payload, int seconds, int x,
+                   bool valid_rotation = true, int missing_bytes = 0) {
+        payload.timestamp_ns = seconds * 1000000000ULL;
+        payload.pos[0] = x * 1000000;
+        payload.orient[3] = valid_rotation ? 1000000 : 0;
+        lidar_data_t data{};
+        data.type = LIDAR_DT_SLAM_ODOMETRY_TF;
+        data.stream.imageCount = 1;
+        data.stream.imageList[0].pAddr = &payload;
+        data.stream.imageList[0].length = sizeof(payload) - missing_bytes;
+        const auto before = navigation_last_tf;
+        callback_info.data_callback(&data, callback_info.user_data);
+        std::cout << "K7 " << name << " " << (before != navigation_last_tf)
+                  << " " << navigation_status_message().data << std::endl;
+    };
+    send("unknown", original, ros2_odom_convert_t{}, 5, 1, true, 1);
+    send("zero_rotation", original, ros_odom_convert_complete_t{}, 6, 2, false);
+    send("zero_stamp", original, ros2_odom_convert_t{}, 0, 3);
+    send("compact", original, ros2_odom_convert_t{}, 10, 4);
+    send("full", original, ros_odom_convert_complete_t{}, 11, 5);
+    send("duplicate", original, ros2_odom_convert_t{}, 11, 6);
+    send("out_of_order", original, ros_odom_convert_complete_t{}, 9, 7);
+    // The same SDK handle is reused. No old callback may qualify the new connection.
+    callback(&device, false);
+    g_custom_map_mode = 0;
+    callback(&device, true);
+    g_custom_map_mode = 2;
+    navigation_device_mode.store(2);
+    send("retired", original, ros2_odom_convert_t{}, 12, 8);
+    send("reconnected", stream_slot, ros2_odom_convert_t{}, 1, 9);
+    rclcpp::executors::SingleThreadedExecutor executor;
+    executor.add_node(reader);
+    const auto drain = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
+    while (std::chrono::steady_clock::now() < drain)
+        executor.spin_once(std::chrono::milliseconds(10));
+    for (const auto x : translations) std::cout << "MAP " << x << std::endl;
+}
+
 // Report discovery events on a worker before the init call returns.
 int lidar_system_init(lidar_device_callback_t callback) {
     event("init");
@@ -60,6 +122,10 @@ int lidar_system_init(lidar_device_callback_t callback) {
             signal_handler(SIGTERM);
         }
         if (scenario == "detached" || scenario == "reconnect_busy") callback(&device, false);
+        if (scenario == "tf") {
+            replay_transforms(callback, device);
+            signal_handler(SIGTERM);
+        }
         if (scenario == "reconnect_busy") {
             device.initial_state = LIDAR_DEVICE_STREAMING;
             callback(&device, true);
@@ -129,7 +195,8 @@ int lidar_save_map(device_handle device, const char*, const char*, uint32_t) {
 // Record stream ownership.
 int lidar_start_stream(device_handle, int, uint32_t&) { event("start"); return 0; }
 // Interrupt the final initialization stage before any new stream exists.
-int lidar_register_stream_callback(device_handle, lidar_data_callback_info_t) {
+int lidar_register_stream_callback(device_handle, lidar_data_callback_info_t info) {
+    stream_slot = info;
     if (scenario == "signal_register") signal_handler(SIGTERM);
     return 0;
 }
@@ -248,6 +315,28 @@ def test_relocated_driver_reads_its_own_profile(relocation_binaries, tmp_path, b
     assert str(relocation_binaries.parent / "config/aircraft") not in output
     if binary == "host_sdk_sample":
         assert str(selected / "odin_extrinsics.yaml") in output
+
+
+def test_tf_requires_valid_payload_and_current_connection(driver, tmp_path):
+    """Check actual map broadcasts and the driver's independently reported evidence age."""
+    env = dict(os.environ, ODIN_TEST_CASE="tf", ODIN_CALIB_DIR=str(tmp_path))
+    env["LD_LIBRARY_PATH"] = os.pathsep.join([str(driver.parent), env["LD_LIBRARY_PATH"]])
+    result = subprocess.run([driver], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=15)
+    assert result.returncode == 0, result.stderr
+    readings = {}
+    for name, refreshed, status in re.findall(r"^K7 (\w+) ([01]) (.+)$", result.stdout, re.M):
+        readings[name] = (int(refreshed), json.loads(status))
+    positions = [float(value) for value in re.findall(r"^MAP (.+)$", result.stdout, re.M)]
+    print("K7", [(name, new, s["localized"]) for name, (new, s) in readings.items()], positions)
+    assert list(readings) == ["unknown", "zero_rotation", "zero_stamp", "compact", "full",
+                              "duplicate", "out_of_order", "retired", "reconnected"]
+    for name, (refreshed, status) in readings.items():
+        assert status["connected"] and status["mode"] == "map"
+        assert refreshed == (name in {"compact", "full", "reconnected"})
+        localized = name in {"compact", "full", "duplicate", "out_of_order", "reconnected"}
+        assert status["localized"] == localized and (status["tf_age_seconds"] >= 0) == localized
+    assert readings["compact"][1]["session_id"] != readings["reconnected"][1]["session_id"]
+    assert positions == [4., 5., 9.]
 
 
 def test_orphaned_driver_reaches_filesystem_root_without_reading_build_tree(driver, tmp_path):
