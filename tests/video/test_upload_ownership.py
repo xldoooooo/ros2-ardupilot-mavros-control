@@ -2,6 +2,7 @@
 
 from contextlib import closing
 import json
+import os
 from pathlib import Path
 import sqlite3
 from unittest.mock import Mock
@@ -424,3 +425,28 @@ def test_unlabelled_original_alone_never_authorizes_a_profile_switch(tmp_path, s
         assert path.read_bytes() == b'legacy.jpg'
         assert stored(current) == baseline
         assert any('归属' in message for message in caplog.messages)
+
+
+@pytest.mark.parametrize('operation', ['upload', 'cleanup'])
+@pytest.mark.parametrize('changed', ['size', 'mtime'])
+def test_original_replaced_before_new_registration_is_preserved(tmp_path, operation, changed):
+    """A recorder can reuse a path before it has a chance to register its new file."""
+    path = source(tmp_path, 'recording.mp4')
+    original = path.stat()
+    with closing(queue(tmp_path, 'simulation')) as old:
+        old.enqueue(path, 'video', 'archived')
+        if operation == 'cleanup':
+            old.set_delivery('archived', 'ready')
+
+    replacement = b'x' * (original.st_size + int(changed == 'size'))
+    path.write_bytes(replacement)
+    mtime = original.st_mtime_ns + (2_000_000_000 if changed == 'mtime' else 0)
+    os.utime(path, ns=(mtime, mtime))
+    with closing(queue(tmp_path, 'simulation', retain=0)) as current:
+        current._ssh = Mock()
+        current._rsync = Mock()
+        current.tick()
+        assert path.read_bytes() == replacement
+        current._rsync.assert_not_called()
+        record, = current.records()
+        assert 'changed' in record['error']
