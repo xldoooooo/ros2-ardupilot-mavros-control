@@ -35,7 +35,11 @@ int lidar_system_init(lidar_device_callback_t callback) {
         lidar_device_info_t device{};
         device.initial_state = scenario == "busy" ? LIDAR_DEVICE_STREAMING : LIDAR_DEVICE_NOT_INITIALIZED;
         if (scenario != "waiting") callback(&device, true);
-        if (scenario == "detached") callback(&device, false);
+        if (scenario == "detached" || scenario == "reconnect_busy") callback(&device, false);
+        if (scenario == "reconnect_busy") {
+            device.initial_state = LIDAR_DEVICE_STREAMING;
+            callback(&device, true);
+        }
         if (scenario == "stream" || scenario == "waiting" || scenario == "detached") {
             signal_handler(SIGINT);
             signal_handler(SIGTERM);
@@ -60,7 +64,13 @@ int lidar_get_version(device_handle, lidar_fireware_version_t* version) {
 // Record stream ownership.
 int lidar_start_stream(device_handle, int, uint32_t&) { event("start"); return 0; }
 // Force a failed stop so subsequent cleanup still needs to run.
-int lidar_stop_stream(device_handle, int) { event("stop"); return -1; }
+int lidar_stop_stream(device_handle, int) {
+    event("stop");
+    // An SDK may notify discovery during teardown. Don't deadlock its callback.
+    lidar_device_info_t device{};
+    lidar_device_callback(&device, false);
+    return -1;
+}
 // A stream callback must not outlive its owner.
 int lidar_unregister_stream_callback(device_handle) { event("unregister"); return 0; }
 // Only close a locally opened device.
@@ -121,6 +131,7 @@ target_link_options(host_sdk_sample PRIVATE -Wl,--wrap=system -Wl,--wrap=kill)
     ("busy", "init create callback_returned destroy deinit"),
     ("waiting", "init callback_returned deinit"),
     ("detached", "init create start callback_returned deinit"),
+    ("reconnect_busy", "init create start create callback_returned destroy deinit"),
     ("stream", "init create start callback_returned stop unregister close destroy deinit"),
 ])
 def test_local_shutdown(driver, tmp_path, scenario, expected):
