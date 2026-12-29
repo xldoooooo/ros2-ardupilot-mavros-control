@@ -218,9 +218,10 @@ void OnboardControlNode::navigation_tick(const SteadyTime & now, const double dt
     }
   }
   const bool map_flight = navigation_.needs_protection();
-  if (!map_flight || flight_.task() == ActiveTask::kLand ||
+  // Do not restore attitude output on map recovery after a failed LAND handover.
+  if (!map_flight || flight_.task() == ActiveTask::kLand || failsafe_land_requested_ ||
     (!fcu_.state().armed && flight_.task() == ActiveTask::kNone)) {return;}
-  if (ready && navigation_.holding() && !failsafe_land_requested_) {
+  if (ready && navigation_.holding()) {
     // Recovered observations cancel this timer, never a latched identity/jump fault or LAND.
     navigation_.end_hold();
     if (authority_.active()) {

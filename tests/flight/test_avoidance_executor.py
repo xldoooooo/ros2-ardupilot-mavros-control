@@ -149,7 +149,7 @@ def test_waypoint_capture_keeps_arrival_identity_before_advancing(avoidance_node
 
 @pytest.mark.parametrize("exit_path", ["cancel", "mode", "disarm"])
 def test_interrupted_second_waypoint_releases_reference_and_retains_flight_lock(avoidance_node, exit_path):
-    """Compare reference cleanup and configuration lifetime independently of F3 terminal delivery."""
+    """Verify the interrupted ticket captures point two before clearing flight references."""
     from guided_interfaces.msg import CommandResult, ControlStatus, Waypoint
     from guided_interfaces.srv import ExecuteWaypoints, FlightCommand
 
@@ -178,6 +178,9 @@ def test_interrupted_second_waypoint_releases_reference_and_retains_flight_lock(
     else:
         h.state.armed = False
     h.until(lambda: h.status[-1].waypoint_count == 0)
+    h.until(lambda: any(r.final and r.sequence == request.sequence for r in h.results))
+    assert [(r.status, r.waypoint_index, r.waypoint_count) for r in h.results
+            if r.final and r.sequence == request.sequence] == [(CommandResult.STATUS_CANCELLED, 2, 2)]
     status = h.status[-1]
     assert status.waypoint_index == 0 and status.reference_phase == ControlStatus.REFERENCE_PHASE_IDLE
     assert status.active_tracking_controller == ControlStatus.TRACKING_POSITION_PD_DOB

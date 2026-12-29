@@ -86,6 +86,29 @@ TEST(FcuSession, PreparationFreshnessRetryAndTimeoutUseDistinctBoundaries)
   EXPECT_TRUE(session.restore_due(start + 2s + 1ns));
 }
 
+/** An intervening unknown ground state must restart the entire two-second interval. */
+TEST(FcuSession, RecoveryCountsOnlyContinuousGroundEvidence)
+{
+  const auto start = Clock::time = Clock::time_point{} + 10s;
+  Session session;
+  ASSERT_FALSE(session.observe_clock(100'000'000'000));
+  ASSERT_TRUE(session.observe_clock(1'000'000'000));
+  session.observe_parameter("GUID_OPTIONS");
+  session.observe_parameter("MOT_THST_HOVER");
+  const auto first = start + 10ms;
+  Session::RecoveryEvidence samples{first, first, true, {true, first}, {true, first}, true, true, false};
+  ASSERT_FALSE(session.stable(first, samples, 5.0));
+  EXPECT_EQ(session.action(first + 1s, false, false), Action::kWait);
+  const auto resumed = Clock::time = first + 1500ms;
+  ASSERT_FALSE(session.observe_clock(2'500'000'000));
+  ASSERT_EQ(session.action(resumed, false, true), Action::kCheckRecovery);
+  EXPECT_FALSE(session.stable(resumed, samples, 5.0));
+  EXPECT_FALSE(session.stable(resumed + 2s - 1ns, samples, 5.0));
+  EXPECT_TRUE(session.stable(resumed + 2s, samples, 5.0));
+  session.invalidate_session();
+  EXPECT_FALSE(session.stable(resumed + 2s, samples, 5.0));
+}
+
 TEST(FcuSession, ExternalRollbackRequiresFreshEvidenceAfterDetection)
 {
   Clock::time = Clock::time_point{} + 10s;
