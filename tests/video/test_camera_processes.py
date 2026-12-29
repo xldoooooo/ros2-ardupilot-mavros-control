@@ -11,6 +11,8 @@ import pytest
 
 from video_service.camera_app.config import CameraConfig
 from video_service.camera_app.controller import CameraController, CameraServiceError
+from video_service.media_transfer import UploadQueue
+from video_service.onboard_media import OnboardMedia
 
 
 @pytest.fixture
@@ -35,11 +37,13 @@ def pipeline(tmp_path, monkeypatch):
         assert options['start_new_session'] and options['stdin'] == subprocess.DEVNULL
         if command[0] == camera.ffmpeg_binary:
             assert options['stdout'] == subprocess.PIPE
+            writer.poll.return_value = None
             writer.log = options['stderr']
             events.append('writer')
             return writer
         assert command == [str(camera.mediamtx_binary), str(camera.paths.mediamtx_config)]
         assert options['stderr'] == subprocess.STDOUT
+        server.poll.return_value = None
         server.log = options['stdout']
         events.append('server')
         return server
@@ -242,3 +246,56 @@ def test_start_failure_and_late_exit_keep_both_diagnostics_without_signalling_a_
     camera.configure({})
     assert pipeline.events == attempts and server.log.closed
     assert camera.status()['state'] == 'stopped' and '退出未确认' not in camera.status()['last_error']
+
+
+@pytest.fixture
+def media(pipeline, tmp_path, monkeypatch):
+    """Connect the real session queue with notification, network and polling work suppressed."""
+    monkeypatch.setattr(UploadQueue, 'start', lambda self: None)
+    monkeypatch.setattr(OnboardMedia, '_loop', lambda self: None)
+    service = OnboardMedia(pipeline.camera, dict(cache_directory=tmp_path / 'cache',
+                           upload_target='local', upload_root='/offline'), 'uav002')
+    service._notify = Mock()
+    try:
+        yield service
+    finally:
+        service.close()
+
+
+@pytest.mark.parametrize('stale', [False, True])
+def test_stalled_server_cannot_create_a_phantom_onboard_session(pipeline, media, stale):
+    """An old session can finish between the first camera sample and taking the media lock."""
+    camera, server = pipeline.camera, pipeline.server
+    assert media.begin('first')
+    first = media.session['session_id']
+    active = camera.start()
+    Path(active['partial_recording_file']).write_bytes(b'first recording')
+    server.stalled = True
+    assert camera.stop()['state'] == 'error'
+    media.finish()
+    assert media.session is None
+    signals = list(pipeline.events)
+    media._notify.reset_mock()
+    if stale:
+        status = camera.status
+        samples = iter([active])
+        camera.status = lambda: next(samples, status())
+    assert not media.begin('next') and media.session is None
+    media._notify.assert_not_called()
+    assert pipeline.events == signals
+    rows = media.queue.records()
+    assert {r['session_id'] for r in rows} == {first}
+    assert [r['event'] for r in rows if r['kind'] == 'event'] == ['session_start', 'session_end']
+    video, = [r for r in rows if r['kind'] == 'video']
+    assert Path(video['path']).read_bytes() == b'first recording'
+    server.poll.return_value = 0
+    server.stalled = False
+    assert media.begin('retry')
+    assert media.session['session_id'] != first
+    retry = camera.start()
+    assert retry['recording_id'] == active['recording_id'] + 1
+    Path(retry['partial_recording_file']).write_bytes(b'second recording')
+    camera.stop()
+    media.finish()
+    archives = [Path(r['path']).read_bytes() for r in media.queue.records() if r['kind'] == 'video']
+    assert archives == [b'first recording', b'second recording']
