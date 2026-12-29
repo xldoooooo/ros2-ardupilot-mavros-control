@@ -83,7 +83,13 @@ def test_original_recovery_requires_old_queue_evidence(tmp_path, operation, hist
 
         with patch('video_service.media_transfer.file_hash', side_effect=hash_without_blocking_writers) as digest:
             if operation == 'cleanup':
+                current.db.execute('BEGIN')
                 current._cleanup()
+                digest.assert_not_called()
+                current.db.rollback()
+                current._cleanup()
+                if history == 'different_hash':
+                    current._cleanup()
             else:
                 current.tick()
         if history == 'same_hash':
