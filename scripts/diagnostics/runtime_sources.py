@@ -12,10 +12,16 @@ from xml.etree import ElementTree
 ROOT = Path(__file__).resolve().parents[2]
 # Names used by ros2 run / launch, not probes to be executed.
 EXECUTABLES = {
-    "onboard_control": "onboard_control_node",
-    "avoidance_bridge": "avoidance_bridge_node", "correction_service": "correction_node",
-    "mavros": "mavros_node", "odin_ros_driver": "host_sdk_sample",
-    "extnav_bridge": "extnav_to_vision_pose",
+    "onboard_control": ("onboard_control_node",), "correction_service": ("correction_node",),
+    "avoidance_bridge": ("avoidance_bridge_node", "avoidance_backend_manager.py"),
+    "path_planning": ("path_planning_node",), "mavros": ("mavros_node",),
+    "odin_ros_driver": ("host_sdk_sample",), "extnav_bridge": ("extnav_to_vision_pose",),
+}
+# Resources opened by the independent bridge launch and the planner interface checks.
+RESOURCES = {
+    "avoidance_bridge": ("launch/avoidance.launch.py",),
+    "path_planning": ("launch/parameter_config.py", "srv/PlanMotion.srv", "srv/SetGoal.srv",
+                      "msg/PlanResult.msg"),
 }
 MESSAGES = {"guided_interfaces": "_control_status", "correction_interfaces": "_correction_status"}
 
@@ -39,15 +45,47 @@ def package_version(manifest, name):
     return package.findtext("version") if package.findtext("name") == name else None
 
 
-def expected_install(name, local):
-    """Check the final prefix even if an unrelated overlay provides the same version."""
+def workspace_paths(name, local):
+    """Mirror the distinct source layouts of the checkout, Odin and the standalone planner."""
     if local:
-        return ROOT / "install"
+        source = ROOT / name if name == "correction_service" else ROOT / "src" / name
+        return source, ROOT / "install"
     if name == "odin_ros_driver":
-        return ROOT / "drivers/odin/install"
-    if name == "path_planning" and os.getenv("AVOIDANCE_WORKSPACE"):
-        return Path(os.environ["AVOIDANCE_WORKSPACE"]) / "install"
-    return None
+        driver = ROOT / "drivers/odin"
+        return driver / "src" / name, driver / "install"
+    if name == "path_planning":
+        planner = Path(os.getenv("AVOIDANCE_WORKSPACE") or ROOT.parent / "dyn_small_obs_avoidance-ros2")
+        return planner / name, planner / "install"
+    return None, None
+
+
+def check_programs(name, prefix, source, install, errors):
+    """Show real targets and accept symlink installs from this package's own build or source."""
+    for program in EXECUTABLES.get(name, ()):
+        path = prefix / "lib" / name / program
+        target = path.resolve()
+        print(f"executable={path} target={target}")
+        if not path.is_file() or not os.access(path, os.X_OK):
+            errors.append(f"{name}: missing executable {path}")
+        elif source and not target.is_relative_to(prefix):
+            build = install.parent / "build" / name
+            if not target.is_relative_to(build.resolve()) and not target.is_relative_to(source.resolve()):
+                errors.append(f"{name}: unexpected executable target {target}")
+    for relative in RESOURCES.get(name, ()):
+        resource = prefix / "share" / name / relative
+        if not resource.is_file() or not os.access(resource, os.R_OK):
+            errors.append(f"{name}: missing or unreadable {resource}")
+    if name == "extnav_bridge":
+        # The launcher also checks dynamic libraries. Do not invoke ldd on a target binary.
+        base = prefix / "lib" / name
+        native = base / "extnav_to_vision_pose_native"
+        identity = base / "extnav_to_vision_pose_identity"
+        if native.is_file() and os.access(native, os.X_OK):
+            print(f"extnav=native-present (dynamic dependencies unverified) target={native.resolve()}")
+        elif identity.is_file() and os.access(identity, os.X_OK):
+            print(f"extnav=identity-only (correction unavailable) target={identity.resolve()}")
+        else:
+            errors.append("extnav_bridge: missing native and identity executables")
 
 
 def check_package(name, prefix, local, search, errors):
@@ -56,7 +94,7 @@ def check_package(name, prefix, local, search, errors):
     print(f"package={name} prefix={prefix} package_version={version or 'unknown'}")
     if not version:
         errors.append(f"{name}: invalid or missing package.xml")
-    expected = expected_install(name, local)
+    source, expected = workspace_paths(name, local)
     override = {"extnav_bridge": "EXTNAV_OVERLAY_SETUP", "mavros": "MAVROS_OVERLAY_SETUP"}.get(name)
     if override and os.getenv(override):
         setup = Path(os.environ[override])
@@ -65,9 +103,9 @@ def check_package(name, prefix, local, search, errors):
         expected = setup.parent
     if expected and prefix not in (expected.resolve(), (expected / name).resolve()):
         errors.append(f"{name}: unexpected prefix {prefix}, expected under {expected}")
-    if local:
-        source = ROOT / name if name == "correction_service" else ROOT / "src" / name
+    if source:
         wanted = package_version(source / "package.xml", name)
+        print(f"source={source} source_version={wanted or 'unknown'}")
         if not wanted or version != wanted:
             errors.append(f"{name}: source version={wanted}, installed={version}")
     if name in MESSAGES:
@@ -76,19 +114,7 @@ def check_package(name, prefix, local, search, errors):
         print(f"message={message} module={path}")
         if not path or not path.is_relative_to(prefix):
             errors.append(f"{message}: generated Python module outside {prefix} or missing")
-    if name in EXECUTABLES:
-        executable = prefix / "lib" / name / EXECUTABLES[name]
-        print(f"executable={executable}")
-        if not executable.is_file() or not os.access(executable, os.X_OK):
-            errors.append(f"{name}: missing executable {executable}")
-        if name == "extnav_bridge":
-            # The launcher also checks dynamic libraries. Do not invoke ldd on a target binary.
-            if os.access(f"{executable}_native", os.X_OK):
-                print("extnav=native-present (dynamic dependencies unverified)")
-            elif os.access(f"{executable}_identity", os.X_OK):
-                print("extnav=identity-only (correction unavailable)")
-            else:
-                errors.append("extnav_bridge: missing native and identity executables")
+    check_programs(name, prefix, source, expected, errors)
 
 
 def check_camera(prefixes, search, errors):
@@ -130,6 +156,9 @@ def main():
     search = paths + sys.path + [
         str(ROOT / ".venv/lib" / version / "site-packages"), "/usr/lib/python3/dist-packages"]
     errors = []
+    if args.role in {"onboard", "bridge", "full"} and os.getenv("ONBOARD_WORKSPACE"):
+        if Path(os.environ["ONBOARD_WORKSPACE"]).resolve() != ROOT:
+            errors.append("ONBOARD_WORKSPACE selects a different checkout")
     if args.role != "camera":
         requested = "GROUND_STATION_ROS_DISTRO" if args.role == "ground" else "ONBOARD_ROS_DISTRO"
         if os.getenv(requested) and os.environ[requested] != os.getenv("ROS_DISTRO"):

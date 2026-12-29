@@ -127,6 +127,10 @@ def package(root, name, *, install="install", version="1.2.3"):
     source = root / "src" / name
     if name == "correction_service":
         source = root / name
+    elif name == "odin_ros_driver":
+        source = root / "drivers/odin/src" / name
+    elif name == "path_planning":
+        source = prefix.parent.parent / name
     write(source / "package.xml", f"<package><name>{name}</name><version>1.2.3</version></package>")
     message = {"guided_interfaces": "_control_status", "correction_interfaces": "_correction_status"}
     if name in message:
@@ -179,14 +183,58 @@ def test_bridge_reports_missing_planner_without_running_build(checkout):
     packages = [package(checkout, name) for name in (
         "guided_interfaces", "correction_interfaces", "avoidance_bridge")]
     executable(packages[-1] / "lib/avoidance_bridge/avoidance_bridge_node")
+    executable(packages[-1] / "lib/avoidance_bridge/avoidance_backend_manager.py")
+    write(packages[-1] / "share/avoidance_bridge/launch/avoidance.launch.py", "raise SystemExit(98)")
     missing = check(checkout, "bridge", packages)
     assert missing.returncode == 1
     assert missing.stderr.splitlines() == ["[runtime-sources] path_planning: missing ament prefix"]
-    packages.append(package(checkout, "path_planning", install="planner/install"))
-    found = check(checkout, "bridge", packages, AVOIDANCE_WORKSPACE=str(checkout / "planner"))
+    planner = checkout / "planner"
+    prefix = package(checkout, "path_planning", install=planner / "install")
+    packages.append(prefix)
+    incomplete = check(checkout, "bridge", packages, AVOIDANCE_WORKSPACE=str(planner))
+    assert incomplete.returncode == 1
+    for required in ("path_planning_node", "PlanMotion", "SetGoal", "PlanResult", "parameter_config.py"):
+        assert required in incomplete.stderr
+    complete_planner(prefix)
+    found = check(checkout, "bridge", packages, AVOIDANCE_WORKSPACE=str(planner))
     assert found.returncode == 0, found.stderr
+    shadowed = check(checkout, "bridge", packages)
+    assert shadowed.returncode == 1 and "unexpected prefix" in shadowed.stderr
+    assert "dyn_small_obs_avoidance-ros2" in shadowed.stderr
+    default = checkout.parent / "dyn_small_obs_avoidance-ros2"
+    packages[-1] = package(checkout, "path_planning", install=default / "install")
+    complete_planner(packages[-1])
+    good = check(checkout, "bridge", packages)
+    assert good.returncode == 0, good.stderr
     mismatch = check(checkout, "bridge", packages, ONBOARD_ROS_DISTRO="humble")
     assert mismatch.returncode == 1 and "ONBOARD_ROS_DISTRO" in mismatch.stderr
+    (packages[-2] / "lib/avoidance_bridge/avoidance_backend_manager.py").unlink()
+    missing = check(checkout, "bridge", packages)
+    assert missing.returncode == 1 and "avoidance_backend_manager.py" in missing.stderr
+
+
+def complete_planner(prefix):
+    """Provide the planner's native entry, interface definitions and launch helper."""
+    executable(prefix / "lib/path_planning/path_planning_node")
+    for relative in ("srv/SetGoal.srv", "srv/PlanMotion.srv", "msg/PlanResult.msg",
+                     "launch/parameter_config.py"):
+        write(prefix / "share/path_planning" / relative, "# synthetic")
+
+
+@pytest.mark.parametrize("role", ["bridge", "onboard", "full"])
+def test_external_sources_and_selected_root_must_match(checkout, role):
+    """Even an incomplete full environment should report independent source conflicts."""
+    planner = checkout / "planner"
+    prefixes = [package(checkout, "path_planning", install=planner / "install", version="3.0.0"),
+                package(checkout, "odin_ros_driver", install="drivers/odin/install", version="4.5.6")]
+    result = check(checkout, role, prefixes, ONBOARD_WORKSPACE=str(checkout / "other"),
+                   AVOIDANCE_WORKSPACE=str(planner))
+    assert result.returncode == 1 and "ONBOARD_WORKSPACE" in result.stderr
+    if role != "onboard":
+        assert "path_planning: source version=1.2.3, installed=3.0.0" in result.stderr
+        assert "path_planning_node" in result.stderr and "PlanMotion" in result.stderr
+    if role != "bridge":
+        assert "odin_ros_driver: source version=1.2.3, installed=4.5.6" in result.stderr
 
 
 def test_explicit_bridge_and_identity_fallback_are_visible(checkout):
@@ -206,6 +254,22 @@ def test_explicit_bridge_and_identity_fallback_are_visible(checkout):
     assert result.returncode == 0, result.stderr
     assert "identity-only" in result.stdout and "path_planning" not in result.stdout
     assert str(prefixes[2] / "lib/onboard_control/onboard_control_node") in result.stdout
+    driver = prefixes[4] / "lib/odin_ros_driver/host_sdk_sample"
+    target = checkout / "drivers/odin/build/odin_ros_driver/host_sdk_sample"
+    executable(target)
+    driver.unlink()
+    driver.symlink_to(target)
+    linked = check(checkout, "onboard", prefixes)
+    assert linked.returncode == 0 and str(target) in linked.stdout
+    control = prefixes[2] / "lib/onboard_control/onboard_control_node"
+    foreign = checkout / "other/install/onboard_control/lib/onboard_control/onboard_control_node"
+    executable(foreign)
+    control.unlink()
+    control.symlink_to(foreign)
+    linked = check(checkout, "onboard", prefixes)
+    assert linked.returncode == 1 and str(foreign) in linked.stdout
+    control.unlink()
+    executable(control)
     other = checkout / "other/install/setup.bash"
     executable(other)
     wrong = check(checkout, "onboard", prefixes, EXTNAV_OVERLAY_SETUP=str(other))
