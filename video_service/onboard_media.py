@@ -49,6 +49,18 @@ def _history_requests(fields, records, *, split=False):
 class OnboardMedia:
     """Own a single stream publisher and a durable aircraft upload queue."""
 
+    # Notification failures and queue/stream status recover independently.
+    _notice_error = ''
+
+    @property
+    def error(self):
+        """Show the current notice even if an older upload still needs attention."""
+        return '；'.join(filter(None, (self._notice_error, self._worker_error)))
+
+    @error.setter
+    def error(self, message):
+        self._worker_error = message
+
     def __init__(self, controller, settings, aircraft_id):
         """Read aircraft destinations and resume transfers independently of the camera."""
         self.controller = controller
@@ -72,7 +84,6 @@ class OnboardMedia:
         self._delivery_poll_offset = 0
         self.error = ''
         self._upload_error = ''
-        self._notice_error = ''
         self._forward = None
         self._lock = threading.RLock()
         self._shutdown = threading.Event()
@@ -218,10 +229,15 @@ class OnboardMedia:
                 return response.headers.get('X-Media-Upload-Token')
 
     def _notice_result(self, error=''):
-        """Clear only the warning from an earlier notification failure."""
-        if error or self.error == self._notice_error:
-            self.error = error
-        self._notice_error = error
+        """Record changes once, without logging every retry of the same failure."""
+        with self._lock:
+            if error == self._notice_error:
+                return
+            self._notice_error = error
+        if error:
+            logging.warning('Media notice: %s', error)
+        else:
+            logging.info('Media notices recovered')
 
     def _notify(self, action, metadata=None, *, batches=None):
         """Send one lifecycle notice. Only the periodic worker schedules history batches."""
@@ -310,7 +326,7 @@ class OnboardMedia:
                                      if record.get('error')), '')
                 if upload_error:
                     self.error = upload_error
-                elif self.error == self._upload_error:
+                elif self._worker_error == self._upload_error:
                     # Clear only the recovered queue warning, preserving unrelated failures.
                     self.error = ''
                 self._upload_error = upload_error
