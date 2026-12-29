@@ -1,0 +1,121 @@
+"""架构量化口径的合成反例。既不加载业务模块，也不依赖仓库当前指标。"""
+from tests.architecture_audit import NODE_HEADER, audit
+
+
+def test_direct_writers_ignore_init_and_container_mutation():
+    path = "ground_station_core/state.py"
+    report = audit({path: """
+class State:
+    key: int
+
+    def __init__(self):
+        self.key = 0
+        self.queue = []
+        self.stage = None
+
+    def begin(self):
+        self.key += 1
+        self.key, self.stage = 2, 3
+        self.queue.append(1)
+        session = self.session
+        session.stage = 3
+
+    async def finish(self):
+        self.queue[0] = None
+        del self.key
+        self.session.stage = None
+"""})
+    info = report["classes"][f"{path}:State"]
+    assert info["methods"] == 3 and info["annotations"] == 1
+    assert info["writers"] == {"key": {"begin", "finish"}, "queue": set(), "stage": {"begin"}}
+    assert info["multi_writer_count"] == 1
+    assert info["nested_writes"] == {"self.session.stage": {"begin", "finish"}}
+    assert info["nested_multi_writer_count"] == 1
+    assert not info["private_writes"]
+
+
+def test_window_alias_and_dependencies_in_new_module():
+    path = "ground_station_core/upstream/example.py"
+    report = audit({path: """
+from .. import qt_ui
+from .models import Ticket as Order
+
+class Adapter:
+    def finish(self, peer):
+        import rclpy as ros
+        win = self.window
+        win._state = self.window._state
+        win.panel.done()
+        del peer._flag
+        self._state = 1
+
+def extracted(*, window):
+    window._state = None
+"""})
+    assert report["imports"][path] == {
+        "ground_station_core.qt_ui", "ground_station_core.upstream.models.Ticket", "rclpy",
+    }
+    info = report["classes"][f"{path}:Adapter"]
+    assert info["private_writes"] == {"self.window._state": {"finish"}, "peer._flag": {"finish"}}
+    assert info["window_members"] == {"_state": {"finish"}, "panel": {"finish"}}
+    assert report["functions"][path]["private_writes"] == {"window._state": {"extracted"}}
+    assert report["functions"][path]["window_members"] == {"_state": {"extracted"}}
+
+
+def test_local_sliding_window_and_nested_class_have_distinct_owners():
+    path = "ground_station_core/example.py"
+    report = audit({path: """
+class Reader:
+    def read(self):
+        window = []
+        window.append(1)
+
+        class Sample:
+            def __init__(self):
+                self.value = 1
+
+        self.latest = Sample()
+"""})
+    info = report["classes"][f"{path}:Reader"]
+    assert not info["window_members"]
+    assert info["writers"] == {"latest": {"read"}}
+
+
+def test_cpp_node_methods_and_mutations_exclude_comments_strings_and_free_functions():
+    cpp = audit({
+        NODE_HEADER: "Vec reference_; int index_, stage_, idle_; // fake_",
+        "first.cpp": """
+#include "onboard_control/state.hpp"
+void OnboardControlNode::step()
+{
+    if (stage_ == 0) { reference_.position.head<2>() += delta; }
+    reference_.x() = 2;
+    ++this->index_;
+    stage_ = 1'000;
+}
+void OnboardControlNode::observe() const {
+    // idle_ = 5;
+    /* #include <wrong> */
+    log(R"tag(} idle_ = 3; " {)tag");
+    if (index_ >= 3 && stage_ != 2) { log("reference_.setZero();"); }
+    other.reference_ = sample;
+    OnboardControlNode::step();
+}
+void unrelated() { stage_++; }
+""",
+        "second.cpp": """
+void OnboardControlNode::stop() {
+    this->reference_.velocity.setZero();
+    index_++;
+}
+void OnboardControlNode::adjust() { reference_.position[axis] -= 1; }
+""",
+    })["cpp"]
+    assert cpp["definitions"] == {"first.cpp": ["step", "observe"], "second.cpp": ["stop", "adjust"]}
+    assert cpp["includes"]["first.cpp"] == {"onboard_control/state.hpp"}
+    assert cpp["multi_cpp_count"] == 2
+    assert cpp["uses"]["idle_"] == set()
+    assert cpp["writers"] == {
+        "reference_": {"step", "stop", "adjust"}, "index_": {"step", "stop"},
+        "stage_": {"step"}, "idle_": set(),
+    }
