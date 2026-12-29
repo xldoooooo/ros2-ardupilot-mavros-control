@@ -86,3 +86,35 @@ def test_video_cache_expires_strictly_after_three_seconds():
     stamp = 23.01
     stale = video.snapshot()
     assert not stale.service_available and not stale.running and stale.state == "stale"
+
+
+def test_partial_ros_open_reports_original_error_and_attempts_all_cleanup(monkeypatch):
+    """首个发布者创建失败时，清理中的异常不能吞掉原故障或跳过后续释放。"""
+    import rclpy
+    import rclpy.executors
+
+    calls = []
+
+    def fail(label):
+        calls.append(label)
+        raise RuntimeError(label)
+
+    context = SimpleNamespace(ok=lambda: True, shutdown=lambda: calls.append("context"))
+    node = SimpleNamespace(
+        create_publisher=lambda *_: fail("publisher"), destroy_node=lambda: fail("node"),
+    )
+    executor = SimpleNamespace(
+        add_node=lambda _: calls.append("add_node"), shutdown=lambda **_: fail("executor"),
+    )
+    monkeypatch.setattr(rclpy, "Context", lambda: context)
+    monkeypatch.setattr(rclpy, "init", lambda **kwargs: calls.append(("init", kwargs["domain_id"])))
+    monkeypatch.setattr(rclpy, "create_node", lambda *args, **kwargs: node)
+    monkeypatch.setattr(rclpy.executors, "SingleThreadedExecutor", lambda **kwargs: executor)
+    monkeypatch.setattr(threading, "Thread", lambda target, args, **_: SimpleNamespace(
+        start=lambda: target(*args), is_alive=lambda: False,
+    ))
+    client = GroundStationRosController(source_id="offline")
+    client.start(timeout=0, domain_id=228, discovery_range="LOCALHOST")
+    assert calls == [("init", 228), "add_node", "publisher", "executor", "node", "context"]
+    assert not client.ready and client.error == "publisher"
+    assert any("线程异常：publisher" in item.message for item in client.event_log.snapshot())
