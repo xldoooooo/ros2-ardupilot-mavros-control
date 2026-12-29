@@ -65,7 +65,7 @@
 #include <mavros_msgs/srv/param_pull.hpp>
 #include <mavros_msgs/srv/set_mode.hpp>
 #include <rclcpp/rclcpp.hpp>
-#include <rclcpp/parameter_client.hpp>
+#include <rcl_interfaces/srv/get_parameters.hpp>
 #include <nav_msgs/msg/path.hpp>
 #include <sensor_msgs/msg/battery_state.hpp>
 
@@ -228,6 +228,7 @@ private:
   void stop_message_rates(const std::string & reason, bool reset_session);
   void maintain_message_rates(SteadyTime now);
   void maintain_parameters(SteadyTime now);
+  void cancel_parameter_read();
   bool sync_hover_throttle(double value);
   void report_thrust_update(Thrust::Update update, const std::string & name = {});
   void request_priority_parameters(SteadyTime now);
@@ -494,6 +495,7 @@ private:
     SteadyTime sent;
   };
   std::optional<MaintenanceCall> interval_call_;
+  std::optional<MaintenanceCall> parameter_call_;
   MessageIntervals message_intervals_;
   Thrust thrust_parameters_;
   bool priority_parameter_reads_{true};
@@ -655,7 +657,7 @@ private:
   rclcpp::Client<mavros_msgs::srv::CommandBool>::SharedPtr arming_client_;
   rclcpp::Client<mavros_msgs::srv::CommandTOL>::SharedPtr takeoff_client_;
   rclcpp::Client<mavros_msgs::srv::MessageInterval>::SharedPtr message_interval_client_;
-  rclcpp::AsyncParametersClient::SharedPtr fcu_parameter_client_;
+  rclcpp::Client<rcl_interfaces::srv::GetParameters>::SharedPtr fcu_parameter_client_;
   rclcpp::Subscription<mavros_msgs::msg::ParamEvent>::SharedPtr fcu_parameter_subscription_;
   rclcpp::Client<mavros_msgs::srv::ParamPull>::SharedPtr fcu_parameter_pull_client_;
 

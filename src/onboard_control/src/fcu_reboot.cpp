@@ -56,8 +56,8 @@ void OnboardControlNode::query_reboot_origin()
   request->command = 512;  // MAV_CMD_REQUEST_MESSAGE
   request->param1 = 49;  // GPS_GLOBAL_ORIGIN
   fcu_session_.record_query();
-  reboot_client_->async_send_request(request,
-    [](rclcpp::Client<mavros_msgs::srv::CommandLong>::SharedFuture) {});
+  const auto handle = reboot_client_->async_send_request(request);
+  reboot_client_->remove_pending_request(handle);  // Only the origin topic confirms a readback.
 }
 
 void OnboardControlNode::send_fcu_reboot()
@@ -104,6 +104,7 @@ void OnboardControlNode::observe_fcu_clock(const mavros_msgs::msg::TimesyncStatu
   // Invalidate all session-dependent evidence, including short reboots that MAVROS
   // never represented as disconnected. Late interval replies cannot advance a new chain.
   fcu_session_.invalidate_session();
+  cancel_parameter_read();
   thrust_parameters_.reset(fcu_session_.detected());
   stop_message_rates("飞控已重启，之前的消息频率配置失效", true);
   origin_confirmation_.invalidate();

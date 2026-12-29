@@ -6,6 +6,7 @@
 #include <sstream>
 
 #include <mavros_msgs/mavlink_convert.hpp>
+#include <rcl_interfaces/msg/parameter_type.hpp>
 
 namespace onboard_control
 {
@@ -16,15 +17,17 @@ constexpr auto kMaintenanceReplyTimeout = std::chrono::seconds(5);
 
 /** Preserve exact integer/double pairing, including partial MAVROS cache reads. */
 std::optional<ThrustParameters<>::Values> decode_parameters(
-  const std::vector<rclcpp::Parameter> & parameters)
+  const rcl_interfaces::srv::GetParameters::Response::SharedPtr & response)
 {
-  if (parameters.size() != 2U ||
-    parameters.front().get_type() != rclcpp::ParameterType::PARAMETER_INTEGER ||
-    parameters[1].get_type() != rclcpp::ParameterType::PARAMETER_DOUBLE)
+  using Type = rcl_interfaces::msg::ParameterType;
+  if (!response || response->values.size() != 2U ||
+    response->values[0].type != Type::PARAMETER_INTEGER ||
+    response->values[1].type != Type::PARAMETER_DOUBLE)
   {
     return std::nullopt;
   }
-  return ThrustParameters<>::Values{parameters.front().as_int(), parameters[1].as_double()};
+  return ThrustParameters<>::Values{
+    response->values[0].integer_value, response->values[1].double_value};
 }
 }  // namespace
 
@@ -251,17 +254,36 @@ void OnboardControlNode::request_priority_parameters(const SteadyTime now)
     round->number);
 }
 
+/** Remove even a permanently unanswered read. A queued callback checks the dispatch time. */
+void OnboardControlNode::cancel_parameter_read()
+{
+  if (!parameter_call_) {return;}
+  fcu_parameter_client_->remove_pending_request(parameter_call_->id);
+  parameter_call_.reset();
+  thrust_parameters_.cancel_check();
+}
+
 /** Keep the wire order: targeted requests, one table pull, then a periodic cache read. */
 void OnboardControlNode::maintain_parameters(SteadyTime now)
 {
   request_priority_parameters(now);
   if (!fcu_.state().connected) {return;}
+  if (parameter_call_ && now - parameter_call_->sent >= kMaintenanceReplyTimeout) {
+    cancel_parameter_read();
+    RCLCPP_WARN(get_logger(), "飞控参数缓存读取超时，重新查询");
+  }
   if (thrust_parameters_.pull([this] {
       if (!fcu_parameter_pull_client_->service_is_ready()) {return false;}
       auto request = std::make_shared<mavros_msgs::srv::ParamPull::Request>();
       request->force_pull = fcu_session_.recovering();
-      fcu_parameter_pull_client_->async_send_request(
-        request, [](rclcpp::Client<mavros_msgs::srv::ParamPull>::SharedFuture) {});
+      // Readiness comes from events and typed cache values, never the table pull ACK.
+      try {
+        const auto handle = fcu_parameter_pull_client_->async_send_request(request);
+        fcu_parameter_pull_client_->remove_pending_request(handle);
+      } catch (const std::exception & error) {
+        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000, "飞控整表同步请求失败: %s", error.what());
+        return false;
+      }
       return true;
     }))
   {
@@ -271,11 +293,16 @@ void OnboardControlNode::maintain_parameters(SteadyTime now)
     now, fcu_parameter_check_initial_delay_seconds_,
     [this] {return fcu_parameter_client_->service_is_ready();});
   if (!revision) {return;}
-  fcu_parameter_client_->get_parameters(
-    {Thrust::kOptions, Thrust::kHover},
-    [this, revision = *revision](std::shared_future<std::vector<rclcpp::Parameter>> future) {
+  using Service = rcl_interfaces::srv::GetParameters;
+  auto request = std::make_shared<Service::Request>();
+  request->names = {Thrust::kOptions, Thrust::kHover};
+  const auto sent = SteadyClock::now();
+  auto receive =
+    [this, sent, revision = *revision](rclcpp::Client<Service>::SharedFuture future) {
       std::lock_guard<std::recursive_mutex> execution_lock(execution_mutex_);
       std::lock_guard<std::recursive_mutex> lock(mutex_);
+      if (!parameter_call_ || parameter_call_->sent != sent) {return;}
+      parameter_call_.reset();
       try {
         report_thrust_update(thrust_parameters_.complete_check(
           revision, fcu_.state().connected, [&future] {return future.get();}, decode_parameters,
@@ -286,7 +313,14 @@ void OnboardControlNode::maintain_parameters(SteadyTime now)
             std::string("读取飞控推力参数失败: ") + error.what(), StatusLogLevel::kWarn);
         }
       }
-    });
+    };
+  try {
+    const auto handle = fcu_parameter_client_->async_send_request(request, receive);
+    parameter_call_ = MaintenanceCall{handle.request_id, sent};
+  } catch (const std::exception & error) {
+    thrust_parameters_.cancel_check();
+    RCLCPP_WARN(get_logger(), "飞控参数缓存查询发送失败: %s", error.what());
+  }
 }
 
 void OnboardControlNode::on_global_origin(

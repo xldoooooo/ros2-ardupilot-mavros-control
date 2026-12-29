@@ -385,8 +385,9 @@ OnboardControlNode::OnboardControlNode(const rclcpp::NodeOptions & options)
   takeoff_client_ = create_client<mavros_msgs::srv::CommandTOL>(mavros_prefix_ + "/cmd/takeoff");
   message_interval_client_ = create_client<mavros_msgs::srv::MessageInterval>(
     mavros_prefix_ + "/set_message_interval");
-  fcu_parameter_client_ = std::make_shared<rclcpp::AsyncParametersClient>(
-    this, mavros_prefix_ + "/param");
+  // A direct GetParameters client exposes each request ID for cancellation on session loss.
+  fcu_parameter_client_ = create_client<rcl_interfaces::srv::GetParameters>(
+    mavros_prefix_ + "/param/get_parameters");
   fcu_parameter_pull_client_ = create_client<mavros_msgs::srv::ParamPull>(
     mavros_prefix_ + "/param/pull");
   // volatile 不接收旧 transient 历史；参数事件独立于可能阻塞整表同步的服务回调。
@@ -447,6 +448,7 @@ void OnboardControlNode::on_fcu_state(
   if (!state.connected) {
     if (edge.disconnected) {fcu_session_.invalidate_session();}
     fcu_.forget_landing_on_disconnect();
+    cancel_parameter_read();
     thrust_parameters_.reset();
     // Message intervals are runtime FCU state and must be re-applied after reconnection.
     stop_message_rates("飞控连接中断，消息频率配置未确认", true);

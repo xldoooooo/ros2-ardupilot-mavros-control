@@ -21,6 +21,7 @@
   <depend>mavros_msgs</depend>
   <depend>libmavconn</depend>
   <depend>rclcpp</depend>
+  <depend>rcl_interfaces</depend>
   <depend>nav_msgs</depend>
   <depend>sensor_msgs</depend>
   <depend>tf2</depend>
