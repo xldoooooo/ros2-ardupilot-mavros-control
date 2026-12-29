@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 
 from tests.video.support import calibration_file
-from video_service.ground_relay import build_command
+from video_service.ground_relay import build_command, validate_source
 from video_service.relay_calibration import Calibration
 from video_service.relay_cpu import run_cpu
 
@@ -52,9 +52,12 @@ def _source(path, camera, clock, ticks):
         container.mux(stream.encode())
 
 
-def _gpu_selector(args):
+def _gpu_selector(args, camera):
     """Exercise the actual FFmpeg select expression without creating GPU devices."""
-    probe = Namespace(**vars(args), ffmpeg='ffmpeg', device='auto', bitrate='1M', color_range='auto')
+    probe = Namespace(**vars(args), ffmpeg='ffmpeg', ffprobe='ffprobe', device='auto',
+                      bitrate='1M', color_range='auto')
+    if args.fps in (24, 29.97):
+        validate_source(probe, camera)  # Other cases exercise the unknown-rate fallback.
     command = build_command(probe, 'intel', 'unused.cl', probe=True)
     selector = 'select=' + command[command.index('-vf') + 1].split(',select=', 1)[1]
     subprocess.run(['ffmpeg', '-v', 'error', '-i', args.input, '-vf', selector, '-c:v', 'libx264',
@@ -71,6 +74,8 @@ def _gpu_selector(args):
     (1000000, 30, 1, range(0, 60, 2)),
     (90000, 30, 0, range(0, 60, 2)),
     (1000000, 24, 1, [i for i in range(60) if i % 5 in (0, 3)]),
+    (60, 24, 0, [i for i in range(60) if i % 5 in (0, 3)]),
+    (120, 29.97, 0, [0, *range(3, 60, 2)]),
     (1000000, 29.97, 0, [0, *range(3, 60, 2)]),
     # A full tick early must not steal the real boundary frame. The half-second gap stays empty.
     (90000, 60, None, [0, 2, 4, 5, 7]),
@@ -85,7 +90,7 @@ def test_timestamp_sampling(relay, backend, clock, fps, phase, expected):
     if backend == 'cpu':
         run_cpu(args, camera)
     else:
-        _gpu_selector(args)
+        _gpu_selector(args, camera)
     with av.open(args.output) as container:
         stream = container.streams.video[0]
         frames = list(container.decode(stream))
