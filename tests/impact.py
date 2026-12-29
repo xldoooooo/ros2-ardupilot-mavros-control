@@ -75,6 +75,12 @@ CHECKS = {
     "inspection-media": (
         "tests/video/test_media_store.py::test_serial_inspections_upload_finalize_and_download_their_single_08_video",
     ),
+    "flight-protocol": ("tests/flight/test_protocol.py", "tests/flight/test_onboard_truthfulness.py"),
+    "waypoint-methods": (
+        "tests/flight/test_avoidance_executor.py::test_short_segment_yaw_rate_and_arrival_wait",
+        "tests/flight/test_line_executor.py::test_without_optional_module",
+        "tests/flight/test_tag_search_executor.py::test_observe_before_motion_and_recheck_new_frames",
+    ),
 }
 # 执行器/映射的契约测试单独运行，不用产品全量测试替代选择器验证。
 SELF_TESTS = ("tests/test_selection.py", "tests/test_build_native.py")
@@ -180,6 +186,7 @@ RULES = {
     "line_follow/worker.py": ("shared-camera",),
     "*onboard_correction.sh": ("correction",),
     "src/guided_sim/*": ("waypoints", "runtime"),
+    "src/guided_sim/package.xml": ("flight-protocol",),
     "src/avoidance_bridge/*": ("runtime", "flight", "waypoints"),
     "drivers/odin/*": ("runtime", "flight", "correction"),
     "scripts/onboard/start_avoidance.sh": ("runtime", "flight", "waypoints"),
@@ -220,10 +227,8 @@ RULES = {
     "src/onboard_control/test/test_avoidance_trajectory.cpp": ("flight", "waypoints"),
     "src/onboard_control/src/dob_controller.cpp": ("flight", "waypoints"),
     "src/onboard_control/include/onboard_control/dob_controller.hpp": ("flight", "waypoints"),
-    "src/onboard_control/src/reference_generator.cpp": ("waypoints",),
-    "src/onboard_control/include/onboard_control/reference_generator.hpp": (
-        "waypoints",
-    ),
+    "src/onboard_control/src/reference_generator.cpp": ("waypoints", "waypoint-methods"),
+    "src/onboard_control/include/onboard_control/reference_generator.hpp": ("waypoints", "waypoint-methods"),
     "src/onboard_control/include/onboard_control/waypoint_arrival_tracker.hpp": (
         "waypoints",
     ),

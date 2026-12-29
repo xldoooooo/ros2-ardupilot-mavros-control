@@ -107,6 +107,8 @@ def test_without_optional_module(avoidance_node, generator, tracking):
     h.until(lambda: "未配置" in h.status[-1].line_follow_detail)
     s = h.status[-1]
     assert s.flight_strategy == 3 and s.locked_reference_generator == generator
+    assert s.waypoint_configuration_locked and s.locked_tracking_controller == tracking
+    assert (s.active_reference_generator, s.active_tracking_controller) == (generator, tracking)
     assert not execute(h, pts).accepted  # Cannot change strategy with a live flight lock.
     assert not h.requests and h.command(FlightCommand.Request.COMMAND_CANCEL).accepted
     h.until(lambda: not h.status[-1].line_follow_detail)
