@@ -20,7 +20,7 @@ from ground_station_core.config import (
     SIMULATION_DISCOVERY_RANGE,
     SIMULATION_DOMAIN_ID,
 )
-from ground_station_core.environment import EnvironmentInitializer
+from ground_station_core.environment import EnvironmentInitializer, _PreflightFailed
 from ground_station_core.event_log import EventLog, LogLevel
 from ground_station_core.models import VehicleSnapshot
 from ground_station_core.process_manager import CleanupReport
@@ -376,15 +376,69 @@ def test_same_gui_switches_from_simulation_domain_to_hardware_domain() -> None:
     assert ros.domain_id == HARDWARE_DOMAIN_ID
 
 
+@pytest.mark.parametrize("failure", ["sitl", "mavproxy", "probe", "apm", "params", "packages", "tcp"])
+def test_simulation_reports_first_failure_before_starting_later_steps(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, failure: str,
+) -> None:
+    """V5 按既有顺序拒绝缺依赖；只有检查通过后才清理旧环境并等待 SITL。"""
+    import ground_station_core.environment as env
+
+    ros = _SimulationRos(EventLog())
+    supervisor = _SimulationSupervisor()
+    initializer = EnvironmentInitializer(ros, supervisor, use_rviz=False)
+    vehicle = tmp_path / "sim_vehicle.py"
+    proxy = tmp_path / "mavproxy.py"
+    apm = tmp_path / "apm.yaml"
+    params = tmp_path / "control.yaml"
+    monkeypatch.setattr(env, "find_sim_vehicle", lambda: None if failure == "sitl" else vehicle)
+    monkeypatch.setattr(env, "find_mavproxy", lambda: None if failure in {"sitl", "mavproxy"} else proxy)
+    monkeypatch.setattr(env, "ardupilot_root", lambda _: tmp_path)
+    monkeypatch.setattr(env, "mavros_apm_config", lambda: apm)
+    monkeypatch.setattr(env, "ONBOARD_PARAM_FILE", params)
+    monkeypatch.setattr(env, "ros_setup_files", lambda: ())
+    if failure in {"params", "packages", "tcp"}:
+        apm.touch()
+    if failure in {"packages", "tcp"}:
+        params.touch()
+    if failure == "probe":
+        supervisor.run_checked = Mock(return_value=SimpleNamespace(returncode=1, stdout="bad proxy"))
+    if failure == "packages":
+        # 并行探测同时失败时，仍应报告清单中排在首位的依赖。
+        supervisor.run_checked = Mock(side_effect=lambda argv, **_: SimpleNamespace(
+            returncode=int(argv[-1] != "--version"), stdout="unavailable"))
+    initializer._wait_tcp = Mock(return_value=False)
+    expected = {
+        "sitl": "未找到 sim_vehicle.py，请配置 ArduPilot PATH",
+        "mavproxy": ("未找到 mavproxy.py；请重新执行 scripts/ground/setup_ground_station.sh --ui v5，"
+                     "或设置 GROUND_STATION_MAVPROXY"),
+        "probe": "MAVProxy 运行检查失败: bad proxy",
+        "apm": f"MAVROS 参数文件不存在: {apm}",
+        "params": f"机载控制参数不存在: {params}",
+        "packages": "ROS 包 mavros 不可用: unavailable",
+        "tcp": "SITL 未开放 TCP 5762；日志: /tmp/sitl.log",
+    }
+    with pytest.raises(RuntimeError if failure == "tcp" else _PreflightFailed) as error:
+        initializer._simulation_workflow(lambda *_: None)
+    assert str(error.value) == expected[failure]
+    assert supervisor.sequence == (["start:sitl"] if failure == "tcp" else [])
+    assert supervisor.terminate_calls == int(failure == "tcp")
+    assert initializer._wait_tcp.call_count == int(failure == "tcp")
+    assert ros.calls == ([
+        ("disable_remote_logs", None), ("release_control", 1.0),
+        ("mark_environment_stopped", None), ("enable_control", None),
+    ] if failure == "tcp" else [])
+
+
 @pytest.mark.parametrize("prebuilt_sitl", [True, False])
 @pytest.mark.parametrize(
-    ("use_rviz", "closed"), [(True, False), (False, False), (True, True)],
-    ids=["legacy", "v5", "legacy-closed"],
+    ("use_rviz", "closed", "retry_rates"),
+    [(True, False, False), (False, False, False), (False, False, True), (True, True, False)],
+    ids=["legacy", "v5", "v5-retry", "legacy-closed"],
 )
 @pytest.mark.parametrize("wsl", [False, True], ids=["linux", "wsl"])
 def test_simulation_parallelizes_safe_startup_and_uses_sim_only_fast_param_check(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, prebuilt_sitl: bool,
-    use_rviz: bool, wsl: bool, closed: bool,
+    use_rviz: bool, wsl: bool, closed: bool, retry_rates: bool,
 ) -> None:
     """两版使用相同的仿真启动门控，仅旧版启动并验证外部预览。"""
     if wsl:
@@ -444,7 +498,7 @@ def test_simulation_parallelizes_safe_startup_and_uses_sim_only_fast_param_check
     initializer._wait_thrust_mode = lambda *_args: None
     initializer._wait_control_authority = lambda *_args: None
     initializer._wait_local_position = lambda *_args: None
-    if not use_rviz:
+    if retry_rates:
         # V5 首次配置时 MAVROS 服务还未被发现，重试后就绪。
         ros.wait_for_result = Mock(
             side_effect=[
@@ -493,8 +547,24 @@ def test_simulation_parallelizes_safe_startup_and_uses_sim_only_fast_param_check
         assert stable_calls == [("mavros_sim", 1.0), ("rviz", 0.2)]
     else:
         assert stable_calls == [("mavros_sim", 1.0)]
-    assert ros.calls.count(("set_rates", None)) == (1 if use_rviz else 2)
+    assert ros.calls.count(("set_rates", None)) == (2 if retry_rates else 1)
     assert all(name != "set_gp_origin" for name, _argument in ros.calls)
+    if not use_rviz:
+        assert supervisor.sequence == [
+            "start:sitl", "wait:sitl-tcp", "start:mavros_sim", "start:onboard_control",
+        ]
+        assert supervisor.terminate_calls == 1
+        assert messages == [
+            "正在释放旧租约并清理本地仿真环境...",
+            "1/5 正在启动 ArduPilot SITL...",
+            "2/5 正在等待 SITL 开放本机端口...",
+            "3/5 正在并行启动仿真 MAVROS 与机载控制服务...",
+            "4/5 正在由机载服务配置消息频率并等待 EKF...",
+            *(["MAVROS 消息频率服务尚未就绪，仿真启动将自动重试"] if retry_rates else []),
+            "5/5 仿真定位已就绪",
+        ]
+        assert result == ("仿真闭环初始化完成：SITL/MAVROS/机载 C++ 控制；"
+                          f"避障演示已就绪；日志目录: {supervisor.log_directory}")
 
 
 def test_simulation_rate_retries_share_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -722,6 +792,7 @@ def test_session_cleanup_stops_dds_context_at_disconnect_boundary() -> None:
         ros,
         supervisor=_TrackingSupervisor(),
         event_log=events,
+        use_rviz=False,
     )
 
     report = initializer.cleanup()
@@ -730,6 +801,7 @@ def test_session_cleanup_stops_dds_context_at_disconnect_boundary() -> None:
     assert not ros.ready
     assert ros.domain_id is None
     assert ros.calls[-1] == ("stop", None)
+    assert events.snapshot()[0].message == "请求断开并清理本地仿真会话进程"
 
 
 def test_failed_hardware_connection_stops_dds_and_clears_live_telemetry() -> None:
@@ -918,7 +990,7 @@ def test_existing_hardware_maintenance_never_cleans_live_session(outcome) -> Non
     ros.control_enabled = True
     ros.remote_logs_enabled = True
     supervisor = _TrackingSupervisor(forbid_process_calls=True)
-    initializer = EnvironmentInitializer(ros, supervisor=supervisor, event_log=events)
+    initializer = EnvironmentInitializer(ros, supervisor=supervisor, event_log=events, use_rviz=False)
     original_wait = ros.wait_for_result
 
     def result(ticket: int, timeout: float) -> object:
@@ -941,7 +1013,13 @@ def test_existing_hardware_maintenance_never_cleans_live_session(outcome) -> Non
     assert initializer.maintain_hardware_connection((31.0, 121.0, 10.0), lambda *_args: None, done)
     assert finished.wait(timeout=2)
     initializer._workflow_thread.join(timeout=2)
-    assert results[0][0] == (outcome == "success")
+    messages = {
+        "success": "实机连接维护完成；原 ROS 会话与控制租约保持",
+        "rates_failure": "实机连接维护失败: rates failed；保留当前会话，稍后重试",
+        "armed_after_rates": ("实机连接维护失败: 等待实机会话在线、持权、未解锁且落地后再维护"
+                              "；保留当前会话，稍后重试"),
+    }
+    assert results == [(outcome == "success", messages[outcome])]
     expected = ["set_rates", "set_gp_origin"] if outcome == "success" else ["set_rates"]
     assert [name for name, _argument in ros.calls] == expected
     assert ros.ready and ros.domain_id == HARDWARE_DOMAIN_ID
