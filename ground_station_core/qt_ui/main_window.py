@@ -2845,15 +2845,16 @@ class GroundStationWindow(QMainWindow):
                 self._navigation_restart.clear()
             if current and result.command == "avoidance_backend" and result.final and not result.success:
                 self._backend_switch_target = None
-            level = LogLevel.INFO if result.success else LogLevel.ERROR
+            level = LogLevel.INFO if result.success else LogLevel.ERROR if result.final else LogLevel.WARN
             # 常规航点推进由同一帧的目标、校准和避障状态显示，避免旧回执遮住实时阶段。
             advancing = result.command == "waypoints" and not result.final and result.success
             if current and not advancing:
                 self.activity_banner.set_message(
                     result.message, level,
-                    state=("error" if not result.success else
+                    state=("busy" if not result.final else
+                           "error" if not result.success else
                            "busy" if result.command == "navigation_mode" else
-                           "success" if result.final else "busy"),
+                           "success"),
                 )
             try:
                 self._upstream.observe_result(result)
@@ -2861,7 +2862,7 @@ class GroundStationWindow(QMainWindow):
                 self._events.warn("upstream", f"命令结果投影异常：{exc}")
             self._apply_task_notices(self._task.sequence_result(result))
             if result.command == "waypoints" and current:
-                running = result.success and not result.final
+                running = not result.final
                 if result.final:
                     completed_current_task = self._task.finish_waypoints(result.ticket)
                     if result.success and completed_current_task:

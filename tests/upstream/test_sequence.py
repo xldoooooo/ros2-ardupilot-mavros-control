@@ -84,6 +84,7 @@ def test_frozen_plan_survives_nested_approval_and_terminal_result_events():
     with pytest.raises(FrozenInstanceError):
         start.ticket = 3
     assert seq.result(CommandResult(1, 6, "takeoff", False, "过期")) is None
+    assert seq.result(CommandResult(1, 7, "hover", True, "同号异命令")) is None
     assert seq.result(CommandResult(2, 7, "takeoff", True, "进度", final=False)) is None
     assert seq.progress == start
     assert seq.result(CommandResult(3, 7, "takeoff", True, "完成")) is None

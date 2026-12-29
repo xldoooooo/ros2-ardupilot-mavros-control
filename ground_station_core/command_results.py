@@ -14,6 +14,9 @@ from .models import CommandRequest, CommandResult
 # 服务 Future 属于当前 ROS context，不能与跨 context 的执行结果一起保留。
 PendingServices = dict[int, tuple[object, CommandRequest, float]]
 
+# 这两个请求没有配套的命令结果话题，服务受理后由各自的状态回读核对。
+_SERVICE_ONLY = frozenset({"navigation_mode", "avoidance_backend"})
+
 
 def reconcile_gap(
     cursor: int, events: list[CommandResult], pending_tickets: tuple[int, ...],
@@ -49,48 +52,56 @@ def poll_services(pending_services: PendingServices, emit_result) -> None:
     """先处理就绪回执，再处理未响应的超时。飞行命令接收后另等机载执行结果。"""
     now = time.monotonic()
     for ticket, (future, command, deadline) in tuple(pending_services.items()):
-        if future.done():
+        done = future.done()
+        if not done and now < deadline:
+            continue
+        pending_services.pop(ticket)
+        unknown = "等待机载服务接收确认超时"
+        if done:
             try:
                 response = future.result()
-                accepted = bool(response and (
-                    response.success if command.name == "avoidance_backend" else response.accepted
-                ))
-                if accepted and command.name in {"navigation_mode", "avoidance_backend"}:
-                    emit_result(ticket, command.name, True, response.message, final=True)
-                if not accepted:
-                    message = response.message if response else "机载服务无响应"
-                    emit_result(
-                        ticket, command.name, False, message, final=True
-                    )
             except Exception as exc:
-                emit_result(
-                    ticket,
-                    command.name,
-                    False,
-                    f"机载服务调用异常: {exc}",
-                    final=True,
-                )
-            pending_services.pop(ticket, None)
-        elif now >= deadline:
-            emit_result(
-                ticket,
-                command.name,
-                False,
-                "等待机载服务接收确认超时",
-                final=True,
-            )
-            pending_services.pop(ticket, None)
+                unknown = f"机载服务调用异常: {exc}"
+            else:
+                if response is not None:
+                    accepted = bool(response.success if command.name == "avoidance_backend" else response.accepted)
+                    if not accepted or command.name in _SERVICE_ONLY:
+                        emit_result(ticket, command.name, accepted, response.message, final=True)
+                    continue
+                unknown = "机载服务无响应"
+        # 传输层失去回执不代表机载拒绝。保留原票，等待可靠结果，不重发。
+        emit_result(ticket, command.name, False, f"{unknown}，结果未知", final=False)
 
 
 class CommandResults:
     """客户端内共享一个结果游标，增量窗口与按票查询受同一把条件锁保护。"""
 
     def __init__(self, events: EventLog) -> None:
+        """结果索引跨连接保留，只有当前连接发出的命令才允许接收话题。"""
         self._events = events
         self._condition = threading.Condition()
         self._sequence = 0
         self._results: deque[CommandResult] = deque(maxlen=512)
         self._ticket_results: dict[int, CommandResult] = {}
+        self._submitted: dict[int, tuple[str, str]] = {}
+
+    def submitted(self, command: CommandRequest, source_id: str) -> None:
+        """在实际发送边界登记来源和命令，等待 Tag 或仍排队的票不接收回执。"""
+        with self._condition:
+            self._submitted[command.ticket] = (source_id, command.name)
+
+    def disconnect(self) -> None:
+        """ROS 会话串行更替，旧连接的未决票不再接收下一连接的回执。"""
+        with self._condition:
+            self._submitted.clear()
+
+    def service_result(self, ticket: int, command: str, success: bool, message: str, *, final: bool) -> None:
+        """话题已终结或连接已退出时，迟来的服务信息不可改写结论。"""
+        with self._condition:
+            active = self._submitted.get(ticket)
+            if active is None or active[1] != command:
+                return
+            self.record(ticket, command, success, message, final)
 
     def results_after(self, sequence: int) -> list[CommandResult]:
         """返回指定本地结果序号之后的增量事件。"""
@@ -113,17 +124,21 @@ class CommandResults:
                 self._condition.wait(timeout=remaining)
 
     def ingest(self, message: object, successful: bool) -> None:
-        """保留机载可靠结果中用于 GUI 终态投影的航点计数。"""
-        self.record(
-            int(getattr(message, "sequence", 0)),
-            str(getattr(message, "command", "")),
-            successful,
-            str(getattr(message, "message", "")),
-            bool(getattr(message, "final", True)),
-            int(getattr(message, "waypoint_index", 0)),
-            int(getattr(message, "waypoint_count", 0)),
-            str(getattr(message, "source_id", "")),
-        )
+        """只合并本连接、同来源、同命令的可靠结果，保留航点计数。"""
+        ticket = int(getattr(message, "sequence", 0))
+        command = str(getattr(message, "command", ""))
+        source_id = str(getattr(message, "source_id", ""))
+        with self._condition:
+            if command in _SERVICE_ONLY or self._submitted.get(ticket) != (source_id, command):
+                return
+            self.record(
+                ticket, command, successful,
+                str(getattr(message, "message", "")),
+                bool(getattr(message, "final", True)),
+                int(getattr(message, "waypoint_index", 0)),
+                int(getattr(message, "waypoint_count", 0)),
+                source_id,
+            )
 
     def record(
         self,
@@ -138,6 +153,15 @@ class CommandResults:
     ) -> None:
         """统一保存本地传输错误与远端可靠命令结果。"""
         with self._condition:
+            previous = self._ticket_results.get(ticket)
+            if previous and (previous.final or previous.command != command):
+                return
+            if previous and previous.success and not success and not final:
+                # 服务确认晚于机载进度，不能让本地超时覆盖已有执行证据。
+                self._events.warn("command", f"{command} (ticket={ticket}) 已有机载进度，继续等终态")
+                return
+            if final or command in _SERVICE_ONLY:
+                self._submitted.pop(ticket, None)
             self._sequence += 1
             result = CommandResult(
                 self._sequence,
@@ -154,7 +178,9 @@ class CommandResults:
             self._ticket_results[ticket] = result
             self._condition.notify_all()
         detail = f"{command} (ticket={ticket})：{message}"
-        if not success:
+        if not success and not final:
+            self._events.warn("command", detail)
+        elif not success:
             self._events.error("command", detail)
         elif final or command != "motion":
             self._events.info("command", detail)

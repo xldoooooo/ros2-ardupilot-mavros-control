@@ -100,9 +100,11 @@ class CommandTransport:
         """断开只终结等待中的 Tag，不为未决服务捏造机载结论。"""
         self._tags.disconnect()
         self._pending.clear()
+        self._results.disconnect()
 
     def poll_services(self) -> None:
-        command_results.poll_services(self._pending, self._results.record)
+        """服务回执与先到的话题按票合并。"""
+        command_results.poll_services(self._pending, self._results.service_result)
 
     def send_one(self) -> None:
         """新命令先抢占正在核对的 Tag，发送前始终重读权威快照。"""
@@ -141,6 +143,7 @@ class CommandTransport:
                 raise RuntimeError("巡线需要机载飞行命令和航点服务均已就绪")
         if command.name == "motion":
             message = command_codec.motion_intent(ports.motion_type, command, self._source_id, ports.stamp)
+            self._results.submitted(command, self._source_id)
             ports.motion_publisher.publish(message)
             self._results.record(command.ticket, command.name, True, "运动意图已发送，等待机载确认", final=False)
             return
@@ -173,6 +176,7 @@ class CommandTransport:
         # 组装期间也可能收到 LAND 或断开，必须在实际发送前复查。
         if tags_verified and (not self._commands.empty() or not self._lease.enabled):
             raise RuntimeError("Tag 已保存，收到接管或断开请求，航点未发送")
+        self._results.submitted(command, self._source_id)
         future = port.client.call_async(request)
         command_results.track_service(self._pending, command, future)
 

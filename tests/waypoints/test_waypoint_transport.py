@@ -12,7 +12,7 @@ from ground_station_core.command_transport import CommandEndpoints, ServiceEndpo
 from ground_station_core.config import INTERFACE_VERSION, LINE_FOLLOW_PROTOCOL
 from ground_station_core.ros_session import RosSession
 from ground_station_core.waypoint_io import Waypoint
-from ground_station_core.models import VehicleSnapshot
+from ground_station_core.models import CommandRequest, VehicleSnapshot
 from ground_station_core.ros_controller import (
     GroundStationRosController,
     PREVIEW_FRAME_ID,
@@ -39,8 +39,10 @@ def test_waypoint_result_keeps_authoritative_terminal_progress() -> None:
     """本地结果队列必须保留机载终态的航点计数。"""
     controller = GroundStationRosController(source_id="pytest-waypoint-result")
 
+    controller._command_results.submitted(CommandRequest(7, "waypoints"), controller.source_id)
     controller._command_results.ingest(
         SimpleNamespace(
+            source_id=controller.source_id,
             sequence=7,
             command="waypoints",
             message="航点任务完成",
@@ -52,6 +54,7 @@ def test_waypoint_result_keeps_authoritative_terminal_progress() -> None:
     )
 
     result = controller.results_after(0)[0]
+    assert result.source_id == controller.source_id
     assert result.ticket == 7
     assert result.waypoint_index == 3
     assert result.waypoint_count == 3

@@ -15,6 +15,7 @@ import pytest
 from ground_station_core.command_results import CommandResults
 from ground_station_core.event_log import EventLog
 from ground_station_core.models import (
+    CommandRequest,
     CommandResult,
     FlightMode,
     VideoCaptureEvent,
@@ -522,6 +523,7 @@ def test_status_projector_waits_when_video_is_unavailable() -> None:
 def _land_progress(ticket: int, source: str = "station") -> CommandResult:
     """从实际可靠消息读取入口产生一条非终态回执。"""
     results = CommandResults(EventLog())
+    results.submitted(CommandRequest(ticket, "land"), source)
     results.ingest(SimpleNamespace(
         sequence=ticket, command="land", source_id=source, message="请求 LAND", final=False,
     ), True)

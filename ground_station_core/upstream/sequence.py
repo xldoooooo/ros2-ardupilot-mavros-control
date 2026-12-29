@@ -179,7 +179,8 @@ class FlightSequence:
 
     def result(self, result: object) -> Action | Abort | Complete | None:
         """只认本轮票据的可靠终态。LAND 须先把巡检反馈移交给媒体，再清票。"""
-        if not isinstance(result, CommandResult) or not result.final or result.ticket != self.ticket:
+        if (not isinstance(result, CommandResult) or not result.final
+                or result.ticket != self.ticket or result.command != self.phase):
             return None
         if not result.success:
             return Abort(f"{self.phase} 阶段失败：{result.message}")
