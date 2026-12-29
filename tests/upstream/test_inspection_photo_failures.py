@@ -155,3 +155,44 @@ def test_later_failures_share_one_mission_lookup():
         return records.scans
 
     assert scans(100) == scans(2)
+
+
+@pytest.mark.parametrize(("early", "status"), [
+    ((_media(1, "missing", ticket=10),), "0D"),
+    ((_media(1, "retry", ticket=10),), "08"),
+    ((_media(1, "deleted", ticket=8),), "08"),
+    ((_media(1, "missing", ticket=10, photo_no="wrong"),), "08"),
+    ((_media(1, "missing", ticket=10, metadata={"source_id": "gui", "sequence": 99}),), "08"),
+    ((_media(1, "missing", ticket=10), _media(1, ticket=10, variant="rebuilt")), "08"),
+    ((), "08"),
+])
+def test_single_point_evidence_waits_for_matching_capture(early, status):
+    """旧轮等录像时新轮目录先到后消失，只认本轮同一抓拍的明确失败。"""
+    sent = []
+    projector = UpstreamStatusProjector(lambda: "UAV", lambda p: not sent.append(p), EventLog())
+    _land(projector, points=())
+    projector.begin_mission(10, "inspection", (23,), source_id="gui", aircraft_id="A", command_id="new")
+    projector.observe_ground_media(early)
+    projector.observe_ground_media((), "目录失联")
+    projector.observe_video_capture(VideoCaptureEvent(1, "gui", 41, True, 2, 10, 1, "1", "", "完成"))
+    projector.observe_result(CommandResult(3, 10, "waypoints", True, "完成"))
+    projector.begin_landing(11, "new")
+    projector.observe_result(CommandResult(4, 11, "land", True, "完成"))
+    projector.observe_ground_media((_media(), _media(ticket=10)))
+    assert [(p["id"], p["uavStatus"]) for p in sent] == [
+        ("round-8", "07"), ("new", "07"), ("round-8", "08"), ("new", status),
+    ]
+
+
+def test_delivery_blocking_09_cannot_hide_a_single_photo_failure():
+    """目录曾禁止 09，失联后也要保留唯一一个点已经确认的失败。"""
+    sent = []
+    projector = UpstreamStatusProjector(lambda: "UAV", lambda p: not sent.append(p), EventLog())
+    projector.begin_mission(8, "inspection", (23,), source_id="gui", aircraft_id="A")
+    projector.observe_ground_media((_media(1, "deleted"), _media(kind="delivery", state="failed")))
+    projector.observe_result(CommandResult(1, 8, "waypoints", True, "完成"))
+    projector.observe_ground_media((), "目录失联")
+    projector.begin_landing(9)
+    projector.observe_result(CommandResult(2, 9, "land", True, "完成"))
+    projector.observe_ground_media((_media(),))
+    assert [p["uavStatus"] for p in sent] == ["07", "0D"]
