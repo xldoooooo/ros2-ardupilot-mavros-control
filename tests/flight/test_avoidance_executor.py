@@ -51,11 +51,13 @@ def test_short_segment_yaw_rate_and_arrival_wait(avoidance_node, strategy, gener
 
 
 @pytest.mark.parametrize("avoidance_node", [{"waypoint_hold_seconds": .15}], indirect=True)
-def test_waypoint_capture_keeps_arrival_identity_before_advancing(avoidance_node):
+@pytest.mark.parametrize("tracking", [0, 1])
+def test_waypoint_capture_keeps_arrival_identity_before_advancing(avoidance_node, tracking):
     """Real DDS capture events keep each arrived point's identity while task progress advances."""
-    from guided_interfaces.msg import CommandResult, VideoCapture, Waypoint
-    from guided_interfaces.srv import ExecuteWaypoints
+    from guided_interfaces.msg import CommandResult, ControlStatus, VideoCapture, Waypoint
+    from guided_interfaces.srv import ExecuteWaypoints, FlightCommand
     from rclpy.qos import ReliabilityPolicy
+    from rclpy.time import Time
 
     h = avoidance_node
     captures = []
@@ -68,6 +70,7 @@ def test_waypoint_capture_keeps_arrival_identity_before_advancing(avoidance_node
                    for info in publishers)
         request = h.request(ExecuteWaypoints)
         request.ttl_ms = 3000
+        request.tracking_controller = tracking
         request.waypoints = [
             Waypoint(is_inspection=True, has_photo_no=True, photo_no="arrival-one"),
             Waypoint(is_inspection=True),
@@ -86,8 +89,71 @@ def test_waypoint_capture_keeps_arrival_identity_before_advancing(avoidance_node
         assert all(capture.source_id == request.source_id and
                    capture.mission_sequence == request.sequence for capture in captures)
         assert captures[0].sequence < captures[1].sequence
+        progress = [r for r in h.results if r.sequence == request.sequence and r.command == "waypoints"]
+        assert [(r.waypoint_index, r.waypoint_count, r.status, r.final) for r in progress] == [
+            (0, 2, CommandResult.STATUS_RUNNING, False),
+            (1, 2, CommandResult.STATUS_RUNNING, False),
+            (2, 2, CommandResult.STATUS_RUNNING, False),
+            (2, 2, CommandResult.STATUS_SUCCEEDED, True),
+        ]
+        # Use producer timestamps because callbacks on different topics may be delivered out of order.
+        ordered = [progress[1], captures[0], progress[2], captures[1], progress[3]]
+        stamps = [Time.from_msg(event.header.stamp) for event in ordered]
+        assert stamps == sorted(stamps)
+        h.until(lambda: h.status[-1].control_mode == ControlStatus.MODE_HOVER)
+        held = h.status[-1]
+        assert (held.waypoint_index, held.waypoint_count, held.reference_phase) == (
+            2, 2, ControlStatus.REFERENCE_PHASE_COMPLETE)
+        assert held.controller_active and held.active_tracking_controller == tracking
+        assert held.waypoint_configuration_locked and held.locked_tracking_controller == tracking
+        assert h.command(FlightCommand.Request.COMMAND_HOVER).accepted
+        h.until(lambda: h.status[-1].waypoint_count == 0)
+        assert h.status[-1].active_tracking_controller == ControlStatus.TRACKING_POSITION_PD_DOB
+        assert h.status[-1].waypoint_configuration_locked
+        assert [r for r in h.results if r.sequence == request.sequence and r.final] == [progress[-1]]
     finally:
         h.node.destroy_subscription(subscription)
+
+
+@pytest.mark.parametrize("exit_path", ["cancel", "mode", "disarm"])
+def test_interrupted_second_waypoint_releases_reference_and_retains_flight_lock(avoidance_node, exit_path):
+    """Compare reference cleanup and configuration lifetime independently of F3 terminal delivery."""
+    from guided_interfaces.msg import CommandResult, ControlStatus, Waypoint
+    from guided_interfaces.srv import ExecuteWaypoints, FlightCommand
+
+    h = avoidance_node
+    request = h.request(ExecuteWaypoints)
+    request.ttl_ms = 3000
+    request.tracking_controller = request.TRACKING_TRAJECTORY_PD_DOB
+    request.waypoints = [Waypoint(), Waypoint()]
+    for waypoint in request.waypoints:
+        waypoint.position.z = h.height
+    request.waypoints[1].position.x = 3.
+    assert h.call(h.waypoints, request).accepted
+    h.until(lambda: h.status[-1].waypoint_index == 2 and h.status[-1].target_position.x == 3.)
+    assert h.status[-1].controller_active and h.status[-1].waypoint_configuration_locked
+    if exit_path == "cancel":
+        assert h.command(FlightCommand.Request.COMMAND_CANCEL).accepted
+        h.until(lambda: any(r.final and r.command == "cancel" for r in h.results))
+        delivered = [r for r in h.results if r.final]
+        assert [(r.command, r.status, r.waypoint_index, r.waypoint_count) for r in delivered] == [
+            ("waypoints", CommandResult.STATUS_CANCELLED, 2, 2),
+            ("cancel", CommandResult.STATUS_SUCCEEDED, 0, 0),
+        ]
+        assert delivered[0].sequence == request.sequence
+    elif exit_path == "mode":
+        h.state.mode = "LOITER"
+    else:
+        h.state.armed = False
+    h.until(lambda: h.status[-1].waypoint_count == 0)
+    status = h.status[-1]
+    assert status.waypoint_index == 0 and status.reference_phase == ControlStatus.REFERENCE_PHASE_IDLE
+    assert status.active_tracking_controller == ControlStatus.TRACKING_POSITION_PD_DOB
+    assert status.controller_active == (exit_path == "cancel")
+    assert status.control_mode == (ControlStatus.MODE_HOVER if exit_path == "cancel" else ControlStatus.MODE_IDLE)
+    assert status.waypoint_configuration_locked == (exit_path != "disarm")
+    if status.waypoint_configuration_locked:
+        assert status.locked_tracking_controller == request.tracking_controller
 
 
 def _jerk_test_parameters(mode, override):
