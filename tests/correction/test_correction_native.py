@@ -147,6 +147,38 @@ def test_native_delayed_header_and_clock_drift_have_distinct_evidence():
     assert receiver.match(arrival) == (data, 0., "arrival_history")
 
 
+@pytest.mark.parametrize("offset_ns", [5_000_000_000, 5_000_000_001, 6_000_000_000])
+def test_native_epoch_boundary_is_independent_of_history_eviction(offset_ns):
+    """Check paired stamps on both sides of the clock tolerance before and after eviction."""
+    receiver = capture()
+    for index in range(2401):
+        arrival = 100_000_000_000 + index*2_500_000
+        data = serialize_message(raw(arrival+offset_ns))
+        receiver.add(data, arrival, 1.+index*.0025)
+        if index in (0, 399, 400, 1600, 1601, 2400):
+            expected = None if offset_ns == 5_000_000_000 else (data, 0., "arrival_history")
+            assert receiver.match(arrival) == expected
+
+
+def test_native_single_bad_header_does_not_latch_a_foreign_clock():
+    """A bad first stamp and a one-packet forward jump both recover without reopening DDS."""
+    receiver = capture()
+    first = 100_000_000_000
+    receiver.add(serialize_message(raw(first-6_000_000_000)), first, 1.)
+    now = first + 2_500_000
+    data = serialize_message(raw(now))
+    receiver.add(data, now, 1.0025)
+    assert receiver.match(now) == (data, 0., "header")
+    receiver.add(serialize_message(raw(first+10_000_000_000)), first+5_000_000, 1.005)
+    receiver.add(serialize_message(raw(first+7_500_000)), first+7_500_000, 1.0075)
+    assert not receiver.snapshot().valid
+    # As on the bridge, require a gap in accepted data before allowing an earlier clock.
+    now = first + 2_007_500_000
+    data = serialize_message(raw(now))
+    receiver.add(data, now, 3.0075)
+    assert receiver.match(now) == (data, 0., "header")
+
+
 def test_native_same_epoch_rejection_and_explicit_epoch_fallback():
     """A bad same-epoch header cannot hide behind a close arrival timestamp."""
     receiver = capture()
