@@ -553,7 +553,8 @@ class ProcessSupervisor:
                 if marker != os.fsencode(f"ground:{PROJECT_ROOT}"):
                     return False
                 owner = environment.get(b"ROS2_ARDUPILOT_SUPERVISOR", b"")
-                return owner.isdigit() and not cls._pid_alive(int(owner))
+                # 本实例已先清完受管组，仍可能存在组长早退后另建会话的子进程。
+                return owner.isdigit() and (int(owner) == os.getpid() or not cls._pid_alive(int(owner)))
             if b"ONBOARD_WORKSPACE" in environment:
                 return False
             if environment.get(b"ROS_DOMAIN_ID") != str(SIMULATION_DOMAIN_ID).encode():
@@ -702,19 +703,22 @@ class ProcessSupervisor:
     @classmethod
     def _terminate_pids(cls, pids: Iterable[int], errors: list[str]) -> None:
         """先 TERM 后 KILL 清理未被当前实例跟踪的历史残留 PID。"""
-        pending = cls._with_descendants(set(pids))
+        pending = {pid: cls._pid_birth(pid) for pid in cls._with_descendants(set(pids))}
         for signum, grace in ((signal.SIGTERM, 1.0), (signal.SIGKILL, 0.5)):
-            for pid in tuple(pending):
+            for pid, birth in tuple(pending.items()):
+                if birth is None or cls._pid_birth(pid) != birth:
+                    del pending[pid]
+                    continue
                 try:
                     os.kill(pid, signum)
                 except ProcessLookupError:
-                    pending.discard(pid)
+                    del pending[pid]
                 except OSError as exc:
                     errors.append(f"PID {pid}: {exc}")
-                    pending.discard(pid)
+                    del pending[pid]
             deadline = time.monotonic() + grace
             while pending and time.monotonic() < deadline:
-                pending = {pid for pid in pending if cls._pid_alive(pid)}
+                pending = {pid: birth for pid, birth in pending.items() if cls._pid_birth(pid) == birth}
                 time.sleep(0.05)
         for pid in sorted(pending):
             errors.append(f"PID {pid}: SIGKILL 后仍存活")
@@ -751,16 +755,22 @@ class ProcessSupervisor:
         return expanded
 
     @staticmethod
-    def _pid_alive(pid: int) -> bool:
-        """判断 PID 是否为非僵尸进程；僵尸已不再执行代码，不算运行残留。"""
+    def _pid_birth(pid: int) -> str | None:
+        """读取非僵尸进程的启动时钟，编号相同但时钟变化的进程不再属于清理目标。"""
         try:
             raw = Path(f"/proc/{pid}/stat").read_text(
                 encoding="utf-8", errors="replace"
             )
             fields = raw.rsplit(")", 1)[1].split()
-        except (FileNotFoundError, PermissionError, ProcessLookupError):
-            return False
-        return bool(fields) and fields[0] != "Z"
+            # /proc/PID/stat 第 22 项，进程名之后从第 3 项状态开始。
+            return fields[19] if fields[0] not in ("Z", "X") else None
+        except (OSError, IndexError):
+            return None
+
+    @classmethod
+    def _pid_alive(cls, pid: int) -> bool:
+        """判断 PID 是否仍有活动进程。"""
+        return cls._pid_birth(pid) is not None
 
     def _close_record(self, record: ManagedProcess) -> bool:
         """有界关闭日志；读取线程未退时绝不跨线程关闭其缓冲流。"""
