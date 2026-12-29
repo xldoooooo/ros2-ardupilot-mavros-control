@@ -1,9 +1,12 @@
 """Verify live-first video delivery, original fallback and persistent terminal failures."""
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from unittest.mock import Mock, patch
@@ -114,6 +117,63 @@ def test_incomplete_live_video_finishes_without_original_upload(tmp_path):
     media = ground(tmp_path)
     try:
         assert media.delivery_status('uav002', 'session-one')['state'] == 'ready'
+    finally:
+        close(media)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize('outcome', ['publish', 'cancel', 'abort'])
+def test_cross_device_copy_allows_notices_and_rechecks_delivery(tmp_path, outcome):
+    """Other aircraft and late bindings must not wait for a large private copy."""
+    other = Path('/dev/shm')
+    if not other.is_dir() or other.stat().st_dev == tmp_path.stat().st_dev:
+        pytest.skip('Requires a separate temporary filesystem')
+    media = ground(tmp_path)
+    owner = dict(notice(mission=0, action='start'), source_id='onboard-flight')
+    entered, release = threading.Event(), threading.Event()
+    copy = shutil.copyfileobj
+
+    def blocked_copy(reader, writer):
+        entered.set()
+        assert release.wait(5)
+        copy(reader, writer)
+        if outcome == 'abort':
+            raise OSError('copy interrupted')
+
+    try:
+        media.session(owner)
+        record_id = media.store.create_record('uav002', 'session-one', metadata=owner)
+        with tempfile.TemporaryDirectory(dir=other) as directory, ThreadPoolExecutor(max_workers=2) as pool:
+            source = Path(directory) / 'validated.mkv'
+            source.write_bytes(b'validated')
+            with (patch.object(shutil, 'copyfileobj', side_effect=blocked_copy) as copying,
+                  patch.object(media.store, 'register_processed', wraps=media.store.register_processed) as publish):
+                pending = pool.submit(media._publish_recording, source, record_id, owner, dict(owner))
+                try:
+                    assert entered.wait(2)
+                    pool.submit(media.session, dict(owner, aircraft_id='uav003')).result(timeout=2)
+                    if outcome == 'cancel':
+                        pool.submit(media.fail_delivery, dict(owner, error='cancelled')).result(timeout=2)
+                    else:
+                        pool.submit(media.session, notice(mission=9, action='update')).result(timeout=2)
+                finally:
+                    release.set()
+                if outcome == 'abort':
+                    with pytest.raises(OSError, match='copy interrupted'):
+                        pending.result(timeout=2)
+                else:
+                    assert pending.result(timeout=2) == (outcome == 'publish')
+            copying.assert_called_once()
+            record = media.store.get(record_id)
+            if outcome == 'publish':
+                publish.assert_called_once()
+                assert record['metadata']['mission_sequence'] == 9
+                assert record['metadata']['source_id'] == 'delivery-gui'
+                assert Path(record['path']).read_bytes() == b'validated' and not source.exists()
+            else:
+                publish.assert_not_called()
+                assert not record['path'] and source.read_bytes() == b'validated'
+            assert not list((media.root / 'staging').iterdir())
     finally:
         close(media)
 
