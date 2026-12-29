@@ -388,6 +388,12 @@ class GroundMedia:
             with self.lock:
                 self._archive.finished(record_id)
 
+    def _release_stopped_relay(self, aircraft, relay):
+        """Release the confirmed writer, RTSP path and file together under the session lock."""
+        self._processes.pop(relay, None)
+        self._archive.stopped(aircraft)
+        self.store.release_recording(relay)
+
     def _relay_released(self, aircraft):
         """A timed-out stop must keep both the RTSP path and the staging file until exit."""
         previous = self._archive.stopping(aircraft)
@@ -401,9 +407,7 @@ class GroundMedia:
             except OSError:
                 # The failed stop is already reported. Keep ownership and allow other deliveries.
                 return False
-            self._archive.stopped(aircraft)
-            self._processes.pop(relay, None)
-            self.store.release_recording(relay)
+            self._release_stopped_relay(aircraft, relay)
         return True
 
     def _start_stream(self, session):
@@ -536,9 +540,7 @@ class GroundMedia:
             logging.error('%s: %s', aircraft, reason)
         with self.lock:
             if not reason:
-                self._processes.pop(relay, None)
-                self._archive.stopped(aircraft)
-                self.store.release_recording(relay)
+                self._release_stopped_relay(aircraft, relay)
             if snapshot.record_id:
                 self._commit_fragment(snapshot, reason)
 
