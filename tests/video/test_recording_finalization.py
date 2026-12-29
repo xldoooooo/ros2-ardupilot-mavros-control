@@ -92,6 +92,53 @@ def _videos(media):
     return [r for r in media.queue.records() if r['kind'] == 'video']
 
 
+@pytest.mark.parametrize('restart_before_return', [False, True])
+def test_late_snapshot_stays_with_its_recording(media, tmp_path, restart_before_return):
+    """Stopping or restarting after writing a JPG cannot open or change another session."""
+    from onboard_video_node import OnboardVideoNode, VideoCapture
+
+    camera = media.controller
+    old = media.session['session_id']
+    media.update_mission('first', 18)
+    photo = tmp_path / 'late.jpg'
+    node = Mock(_controller=camera, _media=media)
+    node._capture_queue.get.return_value = VideoCapture(
+        kind=VideoCapture.KIND_GCS_WAYPOINT, source_id='first', sequence=52,
+        mission_sequence=18, waypoint_index=1, photo_no='old',
+    )
+    node._shutdown.is_set.side_effect = [False, True]
+
+    def finish_during_snapshot(**kwargs):
+        photo.write_bytes(b'queued image')
+        camera.stop()
+        media.finish()
+        if restart_before_return:
+            assert media.begin('second')
+            camera.start()
+            media.update_mission('second', 19)
+        return {'path': str(photo)}
+
+    with patch.object(camera, 'request_snapshot', side_effect=finish_during_snapshot):
+        OnboardVideoNode._capture_loop(node)
+    node._publish_capture_result.assert_called_once()
+    assert node._publish_capture_result.call_args.args[1] is True
+    image, = (r for r in media.queue.records() if r['kind'] == 'image')
+    assert image['session_id'] == old
+    assert image['metadata']['sequence'] == 52 and image['metadata']['mission_sequence'] == 18
+    if restart_before_return:
+        assert media.session['source_id'] == 'second' and media.session['mission_sequence'] == 19
+    else:
+        assert media.session is None
+        assert media.begin('second')
+        camera.start()
+    assert media.session['session_id'] != old
+    camera.stop()
+    media.finish()
+    assert len(_videos(media)) == 2
+    assert media.begin('third')
+    camera.start()
+
+
 @pytest.mark.parametrize('poll_first', [True, False])
 def test_capture_failure_waits_for_playable_archive(media, poll_first):
     """The two poll orders must persist the same one recoverable recording and error."""
