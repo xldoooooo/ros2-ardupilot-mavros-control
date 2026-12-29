@@ -371,6 +371,15 @@ TEST(CalibrationEvidence, RawClockAndBasisPreserveIndependentLimits)
   EXPECT_FALSE(evidence.raw_observation(samples.raw_time + 1s + 1ns, 12'000'000'000, 1.).raw_valid);
   EXPECT_FALSE(evidence.raw_observation(samples.raw_time, 6'000'000'000, 1.).raw_valid);
   EXPECT_FALSE(evidence.raw_observation(samples.extnav_time + 3s + 1ns, 12'000'000'000, 1.).basis.known);
+  // Ageing by a control tick cannot turn a stale host-clock sample into device uptime or vice versa.
+  raw = std::make_shared<nav_msgs::msg::Odometry>(*raw);
+  raw->header.stamp.sec = 7;
+  evidence.observe(raw, 12'000'000'000);
+  EXPECT_FALSE(evidence.raw_observation(samples.raw_time + 10ms, 12'010'000'000, .5).raw_valid);
+  raw = std::make_shared<nav_msgs::msg::Odometry>(*raw);
+  raw->header.stamp = rclcpp::Time(17'000'000'001);
+  evidence.observe(raw, 12'000'000'000);
+  EXPECT_TRUE(evidence.raw_observation(samples.raw_time + 10ms, 12'010'000'000, .5).raw_valid);
 }
 
 TEST(CalibrationHold, FrameChangesKeepTheAnchorAndOnlyRebaseOnTheFirstTransfer)
