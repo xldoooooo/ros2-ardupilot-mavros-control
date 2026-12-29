@@ -321,6 +321,9 @@ def test_recording_publication_cross_device_rechecks_before_source_cleanup(tmp_p
             destination = store._media_path('public', store.get(record_id), '.mkv')
             if mode == 'public':
                 store.register_processed(source, 'uav002', 'flight', record_id=record_id)
+                registered = store.get(record_id)['path']
+                store.register_processed(registered, 'uav002', 'flight', record_id=record_id)
+                assert store.get(record_id)['path'] == registered
                 assert store.public_url(store.get(record_id)) == destination.relative_to(root / 'public').as_posix()
                 assert destination.read_bytes() == b'validated' and not source.exists()
             elif mode == 'exchange':
