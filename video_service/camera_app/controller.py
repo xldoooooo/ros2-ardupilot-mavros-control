@@ -15,7 +15,7 @@ import time
 from typing import Any, TextIO
 from urllib.parse import quote
 
-from .capture_state import CaptureProgress
+from .capture_state import CaptureRun
 from .config import (
     DEFAULT_MEDIAMTX_BINARY,
     RTP_JPEG_MAX_DIMENSION,
@@ -41,7 +41,7 @@ class CameraServiceError(RuntimeError):
 
 
 class CameraController:
-    """摄像头服务唯一状态机；不导入 ROS 或地面站进程管理器。"""
+    """协调摄像头配置、设备和子进程，在状态锁内更新本轮采集。"""
 
     _START_TIMEOUT_SECONDS = 8.0
     _STOP_TIMEOUT_SECONDS = 10.0
@@ -82,7 +82,7 @@ class CameraController:
         self._state_lock = threading.RLock()
         self._operation_lock = threading.Lock()
         self._snapshot_lock = threading.Lock()
-        self._state = "stopped"
+        self._capture = CaptureRun()
         self._last_error = ""
         if initial_config is not None:
             self._config = initial_config
@@ -98,16 +98,7 @@ class CameraController:
         self._mediamtx_log_stream: TextIO | None = None
         self._ffmpeg_log_stream: TextIO | None = None
         self._ffmpeg_monitor: threading.Thread | None = None
-        self._stop_requested = False
-        # 采集可以先退出。每轮封装单独从 pending 经 checking 进入 ready 或 failed。
-        self._recording_id = 0
-        self._recording_state = "idle"
-        self._recording_error = ""
-        self._partial_recording: Path | None = None
-        self._current_recording: Path | None = None
-        self._last_recording: Path | None = None
         self._last_snapshot: Path | None = None
-        self._progress = CaptureProgress()
         self._normalize_mjpeg_for_rtsp = False
         self._snapshot_counters = {"manual": 0, "gcs": 0}
 
@@ -130,7 +121,7 @@ class CameraController:
         """仅在摄像头停止时验证并原子保存完整或部分配置。"""
         with self._operation_lock:
             with self._state_lock:
-                if self._state in {"starting", "running", "stopping"}:
+                if self._capture.state in {"starting", "running", "stopping"}:
                     raise CameraServiceError("摄像头运行期间不能修改配置，请先关闭")
                 merged = self._config.to_dict()
                 merged.update(raw)
@@ -141,8 +132,7 @@ class CameraController:
             with self._state_lock:
                 self._config = config
                 self._last_error = ""
-                if self._state == "error":
-                    self._state = "stopped"
+                self._capture.reconfigured()
             return config.to_dict()
 
     def probe(self, device: str | None = None) -> dict[str, Any]:
@@ -178,22 +168,15 @@ class CameraController:
         """启动独立 MediaMTX，并按帧格式选择零转码或兼容发布路径。"""
         with self._operation_lock:
             with self._state_lock:
-                if self._state in {"starting", "running"}:
+                if self._capture.state in {"starting", "running"}:
                     return self.status()
-                if self._state == "stopping":
+                if self._capture.state == "stopping":
                     raise CameraServiceError("摄像头正在关闭，请稍后重试")
                 config = self._config
             self._drain_failed_pipeline()
             with self._state_lock:
-                self._recording_id += 1
-                self._recording_state = "pending"
-                self._recording_error = ""
-                self._state = "starting"
+                self._capture = self._capture.next_run()
                 self._last_error = ""
-                self._stop_requested = False
-                self._progress = CaptureProgress()
-                self._current_recording = None
-                self._partial_recording = None
                 self._normalize_mjpeg_for_rtsp = False
 
             try:
@@ -222,48 +205,42 @@ class CameraController:
                 self._start_mediamtx(config)
                 final_recording, partial_recording = self._recording_paths(config)
                 with self._state_lock:
-                    self._progress.start(datetime.now(), time.monotonic())
+                    self._capture.progress.start(datetime.now(), time.monotonic())
                 self._start_ffmpeg(
                     config,
                     partial_recording,
                     normalize_mjpeg_for_rtsp=normalize_mjpeg_for_rtsp,
                 )
                 with self._state_lock:
-                    self._current_recording = final_recording
-                    self._partial_recording = partial_recording
+                    self._capture.attach(final_recording, partial_recording)
                 self._wait_for_rtsp_stream(config)
                 self._apply_lens_controls(config)
                 with self._state_lock:
-                    if self._state == "error":
-                        raise CameraServiceError(self._recording_error)
-                    self._state = "running"
+                    if not self._capture.stream_ready():
+                        raise CameraServiceError(self._capture.error)
             except Exception as exc:
                 message = str(exc) or exc.__class__.__name__
                 with self._state_lock:
-                    self._stop_requested = True
-                    self._recording_error = self._recording_error or message
+                    self._capture.abort_start(message)
                 self._stop_processes()
                 with self._state_lock:
-                    self._state = "error"
-                    self._progress.start_failed()
+                    self._capture.start_failed()
                     self._normalize_mjpeg_for_rtsp = False
-                raise CameraServiceError(self._recording_error) from exc
+                raise CameraServiceError(self._capture.error) from exc
             return self.status()
 
     def stop(self) -> dict[str, Any]:
         """幂等停止视频链路，先让 FFmpeg封装录像，再停止RTSP服务。"""
         with self._operation_lock:
             with self._state_lock:
-                if self._state == "stopped" and not self._has_live_processes():
+                if self._capture.state == "stopped" and not self._has_live_processes():
                     return self.status()
-                self._state = "stopping"
-                self._stop_requested = True
+                self._capture.request_stop()
 
             self._stop_processes()
             with self._state_lock:
-                self._state = "stopped"
+                self._capture.stopped()
                 self._last_error = ""
-                self._progress = CaptureProgress()
                 self._normalize_mjpeg_for_rtsp = False
             return self.status()
 
@@ -273,9 +250,9 @@ class CameraController:
         """逐条从本机 RTSP 保存带时间、来源及可选 photoNo 的 JPG。"""
         with self._snapshot_lock:
             with self._state_lock:
-                if recording_id is not None and recording_id != self._recording_id:
+                if recording_id is not None and recording_id != self._capture.recording_id:
                     raise CameraServiceError("录像已切换，无法执行原抓拍")
-                if self._state != "running" or not self._ffmpeg_running():
+                if self._capture.state != "running" or not self._ffmpeg_running():
                     raise CameraServiceError("摄像头未运行，无法保存图片")
                 config = self._config
 
@@ -305,7 +282,7 @@ class CameraController:
             os.replace(temporary, destination)
             with self._state_lock:
                 # RTSP 地址跨轮复用。取图期间换流则保留原件，但不能交给任一任务。
-                if recording_id is not None and recording_id != self._recording_id:
+                if recording_id is not None and recording_id != self._capture.recording_id:
                     raise CameraServiceError(f"抓拍期间录像已切换，图片未关联任务：{destination}")
                 self._last_snapshot = destination
             return {
@@ -321,26 +298,16 @@ class CameraController:
     def status(self) -> dict[str, Any]:
         """返回 GUI轮询所需的纯数据快照，不阻塞视频进程。"""
         with self._state_lock:
-            progress = self._progress.status(self._config.fps, time.monotonic)
+            progress = self._capture.progress.status(self._config.fps, time.monotonic)
             return {
-                "state": self._state,
-                "running": self._state == "running" and self._ffmpeg_running(),
-                "last_error": self._recording_error or self._last_error,
-                "recording_id": self._recording_id,
-                "recording_state": self._recording_state,
-                "recording_error": self._recording_error,
+                "state": self._capture.state,
+                "running": self._capture.state == "running" and self._ffmpeg_running(),
+                "last_error": self._capture.error or self._last_error,
+                **self._capture.recording_status(),
                 "config": self._config.to_dict(),
                 "rtsp_url": self._config.rtsp_url,
                 "local_rtsp_url": self._config.local_rtsp_url,
-                "recording_file": (
-                    str(self._current_recording) if self._current_recording else ""
-                ),
-                "partial_recording_file": (
-                    str(self._partial_recording) if self._partial_recording else ""
-                ),
-                "last_recording_file": (
-                    str(self._last_recording) if self._last_recording else ""
-                ),
+                **self._capture.files(),
                 "last_snapshot_file": (
                     str(self._last_snapshot) if self._last_snapshot else ""
                 ),
@@ -836,7 +803,7 @@ class CameraController:
 
     def _drain_failed_pipeline(self) -> None:
         """持有操作锁时，新启动或配置变更不得抢先覆盖旧轮的进程和录像路径。"""
-        if self._state == "error" and self._ffmpeg is not None:
+        if self._capture.state == "error" and self._ffmpeg is not None:
             self._stop_processes()
 
     def _stop_processes(self) -> None:
@@ -868,15 +835,11 @@ class CameraController:
     def _finalize_recording(self) -> None:
         """唯一一次核验已关闭的原片。保留失败的 partial，成功改名后才发布路径。"""
         with self._state_lock:
-            if self._recording_state != "pending":
+            capture = self._capture
+            paths = capture.begin_check()
+            if paths is None:
                 return
-            partial = self._partial_recording
-            final = self._current_recording
-            self._current_recording = None
-            if partial is None or final is None:
-                self._recording_state = "failed"
-                return
-            self._recording_state = "checking"
+            partial, final = paths
 
         error = ""
         try:
@@ -905,13 +868,7 @@ class CameraController:
                 error = f"录像完成但重命名失败：{exc}"
 
         with self._state_lock:
-            if error:
-                self._recording_error = "；".join(filter(None, (self._recording_error, error)))
-                self._recording_state = "failed"
-            else:
-                self._last_recording = final
-                self._partial_recording = None
-                self._recording_state = "ready"
+            capture.finish_check(error)
 
     def _monitor_ffmpeg(self, process: subprocess.Popen[str]) -> None:
         """解析-progress输出，并在非主动退出时准确标记服务错误。"""
@@ -921,17 +878,11 @@ class CameraController:
                 key, separator, value = line.strip().partition("=")
                 if separator and key:
                     with self._state_lock:
-                        self._progress.observe(key, value, time.monotonic)
+                        self._capture.progress.observe(key, value, time.monotonic)
         return_code = process.wait()
         with self._state_lock:
-            if process is not self._ffmpeg or self._stop_requested:
-                return
-            if self._state in {"starting", "running"}:
-                detail = self._tail_log(self.paths.ffmpeg_log)
-                self._state = "error"
-                self._recording_error = (
-                    f"FFmpeg意外退出（{return_code}）：{detail}"
-                )
+            if process is self._ffmpeg and self._capture.unexpected_exit:
+                self._capture.interrupted(return_code, self._tail_log(self.paths.ffmpeg_log))
                 threading.Thread(
                     target=self._cleanup_failed_pipeline,
                     args=(process,),

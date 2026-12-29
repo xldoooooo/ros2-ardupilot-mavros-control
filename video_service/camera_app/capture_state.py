@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 from datetime import datetime
+from pathlib import Path
 
 
 # 沿用原面板的采样窗口，过短的墙钟间隔不能用于估算吞吐。
@@ -66,4 +67,118 @@ class CaptureProgress:
             "measured_fps": measured_fps,
             "bitrate": self._values.get("bitrate", ""),
             "speed": self._values.get("speed", ""),
+        }
+
+
+class CaptureRun:
+    """独占一轮采集和原片封装的状态。采集退出后，文件可能还在校验。"""
+
+    def __init__(self, recording_id: int = 0, last_recording: Path | None = None) -> None:
+        self._id = recording_id
+        self._state = "starting" if recording_id else "stopped"
+        self._stop_requested = False
+        self._recording_state = "pending" if recording_id else "idle"
+        self._error = ""
+        self._partial: Path | None = None
+        self._final: Path | None = None
+        self._last_recording = last_recording
+        self.progress = CaptureProgress()
+
+    def next_run(self) -> "CaptureRun":
+        """新一轮只继承最近发布的路径，不能把旧文件当作本次封装结果。"""
+        return CaptureRun(self._id + 1, self._last_recording)
+
+    @property
+    def state(self) -> str:
+        return self._state
+
+    @property
+    def error(self) -> str:
+        return self._error
+
+    @property
+    def recording_id(self) -> int:
+        return self._id
+
+    @property
+    def unexpected_exit(self) -> bool:
+        """只有当前轮正在启动或采集、且没有主动关闭请求时才报告进程异常。"""
+        return not self._stop_requested and self._state in {"starting", "running"}
+
+    def reconfigured(self) -> None:
+        """修改配置可退出采集故障态，已封装的结论和错误仍需可查。"""
+        if self._state == "error":
+            self._state = "stopped"
+
+    def attach(self, final: Path, partial: Path) -> None:
+        """采集进程启动后才对外报告本次录像的路径。"""
+        self._final = final
+        self._partial = partial
+
+    def stream_ready(self) -> bool:
+        """RTSP 就绪和镜头设置期间的异常退出优先于启动成功。"""
+        if self._state == "error":
+            return False
+        self._state = "running"
+        return True
+
+    def interrupted(self, return_code: int, detail: str) -> None:
+        """进程先退出时仍需尝试封装，不能推断原片也已损坏。"""
+        self._state = "error"
+        self._error = f"FFmpeg意外退出（{return_code}）：{detail}"
+
+    def abort_start(self, message: str) -> None:
+        """启动异常后开始清理，保留监控线程已记录的故障。"""
+        self._stop_requested = True
+        self._error = self._error or message
+
+    def start_failed(self) -> None:
+        """启动清理完成，继续保留本轮进度和封装结果供诊断。"""
+        self._state = "error"
+        self.progress.start_failed()
+
+    def request_stop(self) -> None:
+        self._state = "stopping"
+        self._stop_requested = True
+
+    def stopped(self) -> None:
+        """正常关闭清空进度，不清空原片交付所需的错误或路径。"""
+        self._state = "stopped"
+        self.progress = CaptureProgress()
+
+    def begin_check(self) -> tuple[Path, Path] | None:
+        """只领取一次已关闭文件的检查权，缺少路径时直接结束本轮。"""
+        if self._recording_state != "pending":
+            return None
+        if self._partial is None or self._final is None:
+            self._recording_state = "failed"
+            return None
+        self._recording_state = "checking"
+        return self._partial, self._final
+
+    def finish_check(self, error: str) -> None:
+        """成功改名后才发布本轮路径，失败时保留 partial 和采集错误。"""
+        if self._recording_state != "checking":
+            return
+        if error:
+            self._error = "；".join(filter(None, (self._error, error)))
+            self._recording_state = "failed"
+        else:
+            self._last_recording = self._final
+            self._partial = None
+            self._recording_state = "ready"
+
+    def recording_status(self) -> dict:
+        return {
+            "recording_id": self._id,
+            "recording_state": self._recording_state,
+            "recording_error": self._error,
+        }
+
+    def files(self) -> dict[str, str]:
+        """进入校验时撤下本轮目标路径，避免交付线程读取未确认的原片。"""
+        return {
+            "recording_file": str(self._final) if self._recording_state == "pending" and self._final else "",
+            "partial_recording_file": str(self._partial) if self._partial else "",
+            "last_recording_file": str(self._last_recording) if self._last_recording else "",
         }
