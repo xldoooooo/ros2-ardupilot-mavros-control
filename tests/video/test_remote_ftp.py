@@ -1,6 +1,9 @@
 """Exercise remote media publication and retries against a real local FTP server."""
 
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from ftplib import error_perm
+from pathlib import Path
 import threading
 import time
 
@@ -202,3 +205,107 @@ def test_receipt_prefix_rejects_parent_traversal():
     """Receipt paths cannot escape their configured public directory prefix."""
     with pytest.raises(ValueError, match='path prefix'):
         RemoteFTP({'host': 'unused.invalid', 'path_prefix': '/tenant/../other'})
+
+
+@pytest.mark.parametrize('outcome', ['ready', 'error', 'stop', 'restart'])
+def test_remote_upload_protects_only_the_file_in_use(tmp_path, outcome):
+    """Keep local downloads live and let cleanup skip the upload without blocking."""
+    settings = dict(root=str(tmp_path / 'ground'), intrinsics=str(calibration_file(tmp_path)),
+                    public_host='127.0.0.1', max_bytes=1,
+                    remote_ftp=dict(enabled=True, host='127.0.0.1'))
+    media = GroundMedia(settings)
+    entered = threading.Event()
+    release = threading.Event()
+
+    def upload(public_root, path):
+        entered.set()
+        if not release.wait(5):
+            raise TimeoutError('store operations blocked behind the network')
+        if outcome == 'error':
+            raise OSError('injected upload failure')
+        return '/' + Path(path).relative_to(public_root).as_posix()
+
+    with closing(media.store), closing(media), ThreadPoolExecutor(max_workers=1) as worker:
+        photo = tmp_path / 'photo.jpg'
+        photo.write_bytes(b'published photo')
+        active = media.store.register_processed(photo, 'uav002', 'flight', kind='image')
+        video = tmp_path / 'video.mp4'
+        video.write_bytes(b'other media')
+        other = media.store.register_processed(video, 'uav003', 'flight')
+        media._remote_ftp.upload = upload
+        transfer = worker.submit(media._publish_remote)
+        try:
+            assert entered.wait(5)
+            row = next(row for row in media.inventory()['records'] if row['id'] == active)
+            assert row['state'] == 'ready' and row['download_url']
+            assert row['remote_ftp_state'] == 'uploading' and not row['ftp_path']
+            if outcome == 'ready':
+                with pytest.raises(ValueError, match='active'):
+                    media.store.delete(active)
+            else:
+                assert media.store.cleanup() == [other]
+                assert media.store.storage()['over_limit']
+            assert Path(row['path']).read_bytes() == b'published photo'
+            assert not transfer.done()
+            if outcome in {'stop', 'restart'}:
+                media.stop.set()
+        finally:
+            release.set()
+            transfer.result(timeout=5)
+
+        receipt = media.store.get(active)['metadata']['remote_ftp']
+        assert receipt['state'] == ('uploading' if media.stop.is_set() else outcome)
+        if outcome != 'restart':
+            assert media.store.delete(active)
+            return
+
+    # A persisted "uploading" receipt is not an active transfer after restart.
+    recovered = GroundMedia(settings)
+    with closing(recovered.store), closing(recovered):
+        assert recovered.store.cleanup() == [active]
+
+
+def test_upload_receipt_cannot_revert_late_mission_binding(tmp_path):
+    """Mission identity may arrive after claiming the file or while network I/O runs."""
+    media = GroundMedia(dict(root=str(tmp_path / 'ground'), intrinsics=str(calibration_file(tmp_path)),
+                             public_host='127.0.0.1', remote_ftp=dict(enabled=True, host='127.0.0.1')))
+    with closing(media.store), closing(media):
+        source = tmp_path / 'video.mp4'
+        source.write_bytes(b'video')
+        key = dict(aircraft_id='uav002', session_id='flight')
+        record_id = media.store.register_processed(source, 'uav002', 'flight')
+        record = media.store.update(record_id, metadata=dict(source_id='onboard-flight', mission_sequence=0))
+        media._ended.add(('uav002', 'flight'))
+
+        def upload(root, path):
+            return '/' + Path(path).relative_to(root).as_posix()
+
+        media._remote_ftp.upload = upload
+        with media.store.hold_for_upload(record) as claimed:
+            assert claimed
+            media.session(dict(key, action='update', source_id='gui', mission_sequence=9))
+            assert media.store.get(record_id)['metadata']['mission_sequence'] == 9
+            media._upload_remote(record)
+        current = media.store.get(record_id)['metadata']
+        assert (current['source_id'], current['mission_sequence']) == ('gui', 9)
+        assert current['remote_ftp']['state'] == 'ready'
+
+
+def test_deletion_before_upload_claim_does_not_queue_a_missing_file(tmp_path):
+    """A deletion that wins the catalog lock needs no FTP retry or error receipt."""
+    media = GroundMedia(dict(root=str(tmp_path / 'ground'), intrinsics=str(calibration_file(tmp_path)),
+                             public_host='127.0.0.1', remote_ftp=dict(enabled=True, host='127.0.0.1')))
+    with closing(media.store), closing(media):
+        source = tmp_path / 'video.mp4'
+        source.write_bytes(b'video')
+        record_id = media.store.register_processed(source, 'uav002', 'flight')
+
+        def delete_after_selection(aircraft, session):
+            media.store.delete(record_id)
+            return False
+
+        media._session_failed = delete_after_selection
+        media._publish_remote()
+        row = media.store.get(record_id)
+        assert row['state'] == 'deleted' and 'remote_ftp' not in row['metadata']
+        assert not media._remote_ftp_retry and not media.inventory()['error']

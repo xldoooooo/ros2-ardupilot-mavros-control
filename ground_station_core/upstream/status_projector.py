@@ -52,7 +52,10 @@ class _MissionState:
     landed_at: float | None = None
     completion_payload: dict[str, str] | None = None
     delivery_failed: bool = False
-    photo_failed: bool = False
+    capture_failed: bool = False
+    failed_photos: set[int] = field(default_factory=set)
+    # 抓拍回执可晚于落地。每个待核点按照片号、可选抓拍序列各保留一份候选。
+    pending_photo_failures: dict[int, dict[tuple[str, str | None], Mapping[str, Any]]] = field(default_factory=dict)
 
 
 class UpstreamStatusProjector:
@@ -91,6 +94,7 @@ class UpstreamStatusProjector:
         self._standby_reported = False
         self._generic_state_notice_logged = False
         self._media_records: tuple[Mapping[str, Any], ...] = ()
+        self._has_failed_images = False
         self._media_error = ""
         self._video_error = ""
         self._completed_missions: list[_MissionState] = []
@@ -269,9 +273,8 @@ class UpstreamStatusProjector:
                 return
             if result.success:
                 if mission.kind == "inspection":
-                    mission.completed_points = len(mission.point_indexes)
                     mission.flight_completed = True
-                    self._report_points(mission)
+                    self._advance_points(mission, len(mission.point_indexes))
                 else:
                     self._mission = None
             else:
@@ -298,7 +301,9 @@ class UpstreamStatusProjector:
         with self._lock:
             self._flush_landing()
             self._media_records = records
-            self._media_error = error
+            # 可读目录中的全局告警也可能来自其他航次，由通信服务单独报告。
+            self._media_error = "" if records else error
+            self._has_failed_images = False
             for record in records:
                 if record.get("kind") == "delivery_policy":
                     try:
@@ -308,6 +313,14 @@ class UpstreamStatusProjector:
                         )
                     except (TypeError, ValueError):
                         self._delivery_timeout_seconds = 600.0
+                elif record.get("kind") == "image" and str(record.get("state")) in MEDIA_FAILURE_STATES:
+                    self._has_failed_images = True
+            # 排队等前轮时记住失败候选，到点前同一抓拍也可能出现可用备份。
+            for mission in (self._mission, *self._completed_missions):
+                if (mission is not None and mission.kind == "inspection"
+                        and mission.reported_points < len(mission.point_indexes)
+                        and (self._has_failed_images or mission.pending_photo_failures)):
+                    self._check_photo_failures(mission)
             if self._mission is not None:
                 self._report_points(self._mission)
             for mission in tuple(self._photo_missions):
@@ -330,18 +343,20 @@ class UpstreamStatusProjector:
             )), None)
             if mission is None:
                 return
+            mission.captures[event.waypoint_index] = event
             if not mission.source_id:
                 mission.source_id = event.source_id
-            mission.captures[event.waypoint_index] = event
+                if self._has_failed_images and event.waypoint_index <= mission.completed_points:
+                    self._check_photo_failures(mission)
+            self._confirm_photo_failure(mission, event.waypoint_index)
             # 同源同任务的抓拍回执就是到点证据；组合点不能等校准完毕或索引推进。
-            mission.completed_points = max(mission.completed_points, event.waypoint_index)
             if not event.success:
-                mission.photo_failed = True
+                mission.capture_failed = True
                 self._events.warn(
                     "upstream",
                     f"巡检点 {event.waypoint_index} 抓拍失败：{event.message}",
                 )
-            self._report_points(mission)
+            self._advance_points(mission, event.waypoint_index)
             self._finish_completed_mission()
 
     def cancel_inspection(self) -> None:
@@ -397,8 +412,14 @@ class UpstreamStatusProjector:
                 and 1 <= snapshot.waypoint_index <= len(mission.waypoints)
                 and mission.waypoints[snapshot.waypoint_index - 1].is_calibration):
             completed += 1
-        completed = min(completed, len(mission.point_indexes))
+        self._advance_points(mission, min(completed, len(mission.point_indexes)))
+
+    def _advance_points(self, mission: _MissionState, completed: int) -> None:
+        """新增到点先复核目录失败，即使09暂被阻止；相同进度仍重试09。"""
+        advanced = completed > mission.completed_points
         mission.completed_points = max(mission.completed_points, completed)
+        if advanced and (self._has_failed_images or mission.pending_photo_failures):
+            self._check_photo_failures(mission)
         self._report_points(mission)
 
     def _mission_records(self, mission: _MissionState) -> list[Mapping[str, Any]]:
@@ -431,7 +452,17 @@ class UpstreamStatusProjector:
             r.get("state") == "ready",
         ), default={})
 
-    def _point_media(self, mission: _MissionState, index: int) -> dict[str, Any]:
+    @staticmethod
+    def _photo_identity(record: Mapping[str, Any]) -> tuple[str, str | None]:
+        """兼容旧目录的嵌套照片号和缺省序列。"""
+        metadata = record.get("metadata") or {}
+        photo = record.get("photo_no", metadata.get("photo_no", ""))
+        sequence = metadata.get("sequence")
+        return str(photo), None if sequence is None else str(sequence)
+
+    def _point_media(
+        self, mission: _MissionState, index: int, mission_records: list[Mapping[str, Any]] | None = None,
+    ) -> dict[str, Any]:
         """关联真实抓拍编号与地面处理结果，不信任机载本地路径。"""
         if mission.flight_type == 1 and self._simulation_media is not None:
             # 一次到点只选择一次图片，重连重试不改变媒体身份。
@@ -443,20 +474,19 @@ class UpstreamStatusProjector:
                     "error": "仿真测试图片不可用" if not path else ""}
         event = mission.captures.get(index)
         records = []
-        for record in self._mission_records(mission):
+        if mission_records is None:
+            mission_records = self._mission_records(mission)
+        for record in mission_records:
             metadata = record.get("metadata") or {}
             if record.get("kind") != "image":
                 continue
             waypoint = record.get("waypoint_index", metadata.get("waypoint_index"))
-            photo = record.get("photo_no", metadata.get("photo_no", ""))
             if str(waypoint) != str(index):
                 continue
-            if event is not None and (
-                str(photo) != event.photo_no
-                or (metadata.get("sequence") is not None
-                    and str(metadata["sequence"]) != str(event.command_sequence))
-            ):
-                continue
+            if event is not None:
+                photo, sequence = self._photo_identity(record)
+                if photo != event.photo_no or (sequence is not None and sequence != str(event.command_sequence)):
+                    continue
             records.append(record)
         record = self._select_media(records)
         path = processed_download(record)
@@ -471,6 +501,66 @@ class UpstreamStatusProjector:
             "directory": str(PurePosixPath(path).parent) + "/" if path else "",
         }
 
+    def _check_photo_failures(self, mission: _MissionState) -> None:
+        """独立于09顺序检查失败候选，仍用本轮抓拍身份和可用备份判定。"""
+        if mission.delivery_failed or (mission.flight_type == 1 and self._simulation_media is not None):
+            return
+        photos: dict[str, list[Mapping[str, Any]]] = {}
+        for record in self._mission_records(mission):
+            if record.get("kind") == "image":
+                metadata = record.get("metadata") or {}
+                index = record.get("waypoint_index", metadata.get("waypoint_index"))
+                photos.setdefault(str(index), []).append(record)
+        for index in range(mission.reported_points + 1, len(mission.point_indexes) + 1):
+            if index in mission.failed_photos:
+                continue
+            if mission.waypoints is not None and not mission.waypoints[index - 1].is_inspection:
+                continue
+            records = photos.get(str(index), [])
+            if not records:
+                continue
+            if index not in mission.captures:
+                # 航点完成不能确认照片身份，先按抓拍分组，保留同次可用备份。
+                if (index not in mission.pending_photo_failures
+                        and not any(str(r.get("state")) in MEDIA_FAILURE_STATES for r in records)):
+                    continue
+                groups = {}
+                for record in records:
+                    groups.setdefault(self._photo_identity(record), []).append(record)
+                candidates = mission.pending_photo_failures.get(index, {})
+                # 首份失败快照内仍选可用备份。到点后只能由抓拍身份排除先前的失败。
+                accept_backup = not candidates or index > mission.completed_points
+                for key, group in groups.items():
+                    candidate = self._select_media(group)
+                    if (str(candidate.get("state")) in MEDIA_FAILURE_STATES
+                            or (accept_backup and processed_download(candidate))):
+                        candidates[key] = candidate
+                if any(str(r.get("state")) in MEDIA_FAILURE_STATES for r in candidates.values()):
+                    mission.pending_photo_failures[index] = candidates
+                else:
+                    mission.pending_photo_failures.pop(index, None)
+                continue
+            self._photo_failed(mission, index, self._point_media(mission, index, records))
+
+    def _confirm_photo_failure(self, mission: _MissionState, index: int) -> None:
+        """用迟到回执核实候选；直到终态仍无回执时沿用本轮点位匹配。"""
+        candidates = mission.pending_photo_failures.pop(index, None)
+        if candidates:
+            media = self._point_media(mission, index, list(candidates.values()))
+            self._photo_failed(mission, index, media)
+
+    def _photo_failed(self, mission: _MissionState, index: int, media: Mapping[str, Any]) -> bool:
+        """明确失败按本轮航点索引记录一次，细节只写本地日志。"""
+        if media["path"] or media["state"] not in MEDIA_FAILURE_STATES:
+            return False
+        if index not in mission.failed_photos:
+            mission.failed_photos.add(index)
+            self._events.error(
+                "upstream", f"巡检图片未交付 (ticket={mission.ticket}, "
+                f"pointNo={media['pointNo']})：{media['error'] or media['state']}",
+            )
+        return True
+
     def _report_points(self, mission: _MissionState) -> None:
         """处理图可下载后按顺序发送旧协议09；明确失败仅保留本地日志。"""
         # 航点索引不变时仍可能等照片或重试09，只在没有待报点时跳过目录扫描。
@@ -483,17 +573,15 @@ class UpstreamStatusProjector:
             return
         while mission.reported_points < mission.completed_points:
             index = mission.reported_points + 1
+            if index in mission.pending_photo_failures:
+                # 身份未定时不能越过该点，确认后仍须按点序发09。
+                return
             if mission.waypoints is not None and not mission.waypoints[index - 1].is_inspection:
                 # 普通/纯校准点不等图片，不选仿真媒体，也不发送巡检09。
                 mission.reported_points += 1
                 continue
             media = self._point_media(mission, index)
-            if not media["path"] and media["state"] in MEDIA_FAILURE_STATES:
-                mission.photo_failed = True
-                self._events.error(
-                    "upstream", f"巡检图片未交付 (ticket={mission.ticket}, "
-                    f"pointNo={media['pointNo']})：{media['error'] or media['state']}",
-                )
+            if self._photo_failed(mission, index, media):
                 mission.reported_points += 1
                 continue
             if not media["path"]:
@@ -523,6 +611,9 @@ class UpstreamStatusProjector:
             self._prepare_completed_media(mission)
         while self._completed_missions:
             mission = self._completed_missions[0]
+            if mission.completion_payload is not None:
+                for index in tuple(mission.pending_photo_failures):
+                    self._confirm_photo_failure(mission, index)
             self._report_points(mission)
             if not self._report_completed_media(mission):
                 return
@@ -589,7 +680,7 @@ class UpstreamStatusProjector:
         """将已经冻结的交付结果排入08或0D，失败时等上位机重连再发送。"""
         if mission.completion_payload is None:
             return False
-        if mission.photo_failed and not mission.delivery_failed:
+        if (mission.capture_failed or mission.failed_photos) and not mission.delivery_failed:
             mission.delivery_failed = True
             mission.completion_payload = {"reason": "巡检照片未交付"}
         if mission.delivery_failed:

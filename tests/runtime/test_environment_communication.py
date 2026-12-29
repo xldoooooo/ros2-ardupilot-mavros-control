@@ -21,7 +21,7 @@ from ground_station_core.config import (
     SIMULATION_DOMAIN_ID,
 )
 from ground_station_core.environment import EnvironmentInitializer
-from ground_station_core.event_log import EventLog
+from ground_station_core.event_log import EventLog, LogLevel
 from ground_station_core.models import VehicleSnapshot
 from ground_station_core.process_manager import CleanupReport
 
@@ -119,6 +119,7 @@ class _PreviewSupervisor(_TrackingSupervisor):
         record = SimpleNamespace(
             name=str(name),
             running=True,
+            has_child_argument=Mock(return_value=True),
             log_path=Path(f"/tmp/{name}.log"),
         )
         self.records[str(name)] = record
@@ -376,10 +377,14 @@ def test_same_gui_switches_from_simulation_domain_to_hardware_domain() -> None:
 
 
 @pytest.mark.parametrize("prebuilt_sitl", [True, False])
-@pytest.mark.parametrize("use_rviz", [True, False], ids=["legacy", "v5"])
+@pytest.mark.parametrize(
+    ("use_rviz", "closed"), [(True, False), (False, False), (True, True)],
+    ids=["legacy", "v5", "legacy-closed"],
+)
 @pytest.mark.parametrize("wsl", [False, True], ids=["linux", "wsl"])
 def test_simulation_parallelizes_safe_startup_and_uses_sim_only_fast_param_check(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, prebuilt_sitl: bool, use_rviz: bool, wsl: bool
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, prebuilt_sitl: bool,
+    use_rviz: bool, wsl: bool, closed: bool,
 ) -> None:
     """两版使用相同的仿真启动门控，仅旧版启动并验证外部预览。"""
     if wsl:
@@ -424,10 +429,16 @@ def test_simulation_parallelizes_safe_startup_and_uses_sim_only_fast_param_check
         supervisor.sequence.append("wait:sitl-tcp")
         return True
 
+    def wait_stable(process, duration):
+        """模拟预热后关闭 RViz，沿用真实进程退出判定。"""
+        stable_calls.append((process.name, duration))
+        if closed and process.name == "rviz":
+            process.running = False
+            process.process = SimpleNamespace(returncode=0)
+            initializer._check_process(process)
+
     initializer._wait_tcp = wait_tcp
-    initializer._wait_process_stable = lambda process, duration: stable_calls.append(
-        (process.name, duration)
-    )
+    initializer._wait_process_stable = wait_stable
     initializer._wait_onboard = lambda *_args: None
     initializer._wait_connected = lambda *_args: None
     initializer._wait_thrust_mode = lambda *_args: None
@@ -451,7 +462,10 @@ def test_simulation_parallelizes_safe_startup_and_uses_sim_only_fast_param_check
 
     assert "仿真闭环初始化完成" in result
     assert "避障演示已就绪" in result
-    assert ("RViz" in result) is use_rviz
+    assert ("RViz" in result) is (use_rviz and not closed)
+    if closed:
+        assert any(e.level == LogLevel.WARN and "RViz" in e.message for e in events.snapshot())
+        assert supervisor.terminate_calls == 1  # 只有启动前的例行清理。
     assert any("RViz" in text for text in messages) is use_rviz
     assert sorted(supervisor.packages) == [
         "guided_interfaces",
@@ -546,7 +560,9 @@ def test_waypoint_preview_reuses_simulation_rviz_without_second_window() -> None
         event_log=events,
     )
     supervisor = _PreviewSupervisor()
-    supervisor.records["rviz"] = SimpleNamespace(running=True)
+    supervisor.records["rviz"] = SimpleNamespace(
+        running=True, has_child_argument=Mock(return_value=True)
+    )
     initializer = EnvironmentInitializer(
         ros, supervisor=supervisor, event_log=events
     )
@@ -556,6 +572,35 @@ def test_waypoint_preview_reuses_simulation_rviz_without_second_window() -> None
     assert "复用仿真" in message
     assert supervisor.start_calls == []
     assert supervisor.run_calls == 0
+
+
+@pytest.mark.parametrize("launcher_exits", [True, False])
+def test_preview_with_only_helpers_cannot_claim_reuse(
+    monkeypatch: pytest.MonkeyPatch, launcher_exits: bool
+) -> None:
+    """窗口已退出但辅助节点尚在清理时，等待启动器退出再重开，不能重复启动。"""
+    ros = SimpleNamespace(ready=True, domain_id=SIMULATION_DOMAIN_ID,
+                          discovery_range=SIMULATION_DISCOVERY_RANGE, event_log=EventLog())
+    supervisor = _PreviewSupervisor()
+    old = SimpleNamespace(running=True, has_child_argument=Mock(return_value=False))
+    supervisor.records["rviz"] = old
+    initializer = EnvironmentInitializer(ros, supervisor)
+    if launcher_exits:
+        def finishing(_argument) -> bool:
+            """模拟检查时未找到窗口，随后旧 launch 收尾。"""
+            old.running = False
+            return False
+
+        old.has_child_argument.side_effect = finishing
+        initializer.ensure_waypoint_preview("simulation")
+        assert len(supervisor.start_calls) == 1
+        assert supervisor.get("rviz") is not old
+    else:
+        monkeypatch.setattr("ground_station_core.environment._WAYPOINT_PREVIEW_STABILITY_SECONDS", 0)
+        with pytest.raises(RuntimeError, match="RViz"):
+            initializer.ensure_waypoint_preview("simulation")
+        assert not supervisor.start_calls
+    assert not supervisor.named_terminate_calls and not supervisor.terminate_calls
 
 
 def test_hardware_waypoint_preview_starts_one_isolated_local_rviz(

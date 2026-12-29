@@ -783,6 +783,54 @@ def test_waypoint_export_button_saves_only_current_gui_list_as_csv(
         _close_window(window)
 
 
+@pytest.mark.parametrize("suffix", ["", ".csv"])
+def test_legacy_export_confirms_actual_csv_before_replacing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, suffix: str,
+) -> None:
+    """旧窗选文件取消或拒绝覆盖均保留旧文件，允许后才写补全后的同一条路径。"""
+    from ground_station_core.qt_ui.legacy import main_window
+
+    monkeypatch.setattr(main_window, "PROJECT_ROOT", tmp_path)
+    window, ros = _window(
+        _operational_snapshot(armed=False), factory=_window_factory(tmp_path, legacy=True),
+    )
+    try:
+        window._environment_active = True
+        window._connection_mode = "simulation"
+        window._refresh()
+        panel = window.waypoints
+        panel.add_button.click()
+        calls = list(ros.calls)
+        destination = tmp_path / "chosen.csv"
+        destination.write_bytes(b"old")
+        choice = (str(tmp_path / f"chosen{suffix}"), "CSV 文件 (*.csv)")
+        new_file = (str(tmp_path / f"new{suffix}"), "CSV 文件 (*.csv)")
+        with (
+            patch.object(
+                main_window.QFileDialog, "getSaveFileName",
+                side_effect=[("", ""), new_file, choice, choice],
+            ) as choose,
+            patch.object(window, "_confirm_action", side_effect=[False, True]) as confirm,
+        ):
+            panel.export_button.click()
+            assert not (tmp_path / "new.csv").exists()
+            panel.export_button.click()
+            assert load_route_file(tmp_path / "new.csv").waypoints == panel.waypoints
+            confirm.assert_not_called()
+            assert destination.read_bytes() == b"old"
+            panel.export_button.click()
+            assert destination.read_bytes() == b"old"
+            panel.export_button.click()
+        assert choose.call_args.kwargs["options"] & main_window.QFileDialog.Option.DontConfirmOverwrite
+        assert confirm.call_count == 2
+        assert all(str(destination) in call.args[1] for call in confirm.call_args_list)
+        assert load_route_file(destination).waypoints == panel.waypoints
+        assert not (tmp_path / "chosen").exists()
+        assert ros.calls == calls
+    finally:
+        _close_window(window)
+
+
 def test_invalid_or_multiple_dropped_files_preserve_existing_waypoints(
     tmp_path: Path,
 ) -> None:

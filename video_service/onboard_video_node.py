@@ -5,9 +5,11 @@ from __future__ import annotations
 
 import logging
 import queue
+import signal
 import threading
 import time
 from collections import deque
+from contextlib import ExitStack
 from typing import Any
 
 import rclpy
@@ -16,8 +18,10 @@ from camera_app.controller import CameraController, CameraServiceError
 from camera_app.onboard_config import OnboardVideoSettings, load_onboard_settings
 from project_configuration import config_dir
 from onboard_media import OnboardMedia
+from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+from rclpy.signals import SignalHandlerOptions
 
 from guided_interfaces.msg import (
     VideoCapture,
@@ -73,7 +77,7 @@ class OnboardVideoNode(Node):
                 self._configuration_error = f"媒体传输初始化失败：{exc}"
         self._shutdown = threading.Event()
         self._control_queue: queue.Queue[VideoControl] = queue.Queue(maxsize=64)
-        self._capture_queue: queue.Queue[VideoCapture] = queue.Queue(maxsize=256)
+        self._capture_queue: queue.Queue[tuple[VideoCapture, str | None]] = queue.Queue(maxsize=256)
         self._last_state_sequence: dict[str, int] = {}
         # 每个面板进程以首条命令建立发送端本地时间基准，绝不比较两机绝对墙钟。
         self._state_clock_anchors: dict[str, tuple[int, int]] = {}
@@ -137,7 +141,6 @@ class OnboardVideoNode(Node):
         self._control_worker.start()
         self._capture_worker.start()
         self._publish_status()
-        self.get_logger().info("独立机载视频服务已启动；飞控不会等待本节点")
 
     def _on_flight_status(self, message: ControlStatus) -> None:
         """视频服务中途启动时，从只读任务状态恢复当前媒体归属。"""
@@ -234,7 +237,8 @@ class OnboardVideoNode(Node):
         self._seen_capture_order.append(key)
         self._seen_capture_keys.add(key)
         try:
-            self._capture_queue.put_nowait(message)
+            owner = self._media.capture_owner() if self._media else None
+            self._capture_queue.put_nowait((message, owner))
         except queue.Full:
             self._publish_capture_result(message, False, "", "抓拍队列已满")
 
@@ -259,9 +263,8 @@ class OnboardVideoNode(Node):
                     self._configuration_error = ""
                     self._controller.mediamtx_binary = settings.mediamtx_binary
                     self._controller.lens_config_path = settings.lens_config
-                    if self._media:
-                        self._media.begin(str(command.source_id))
-                    self._controller.start(settings.camera.to_dict())
+                    if not self._media or self._media.begin(str(command.source_id)):
+                        self._controller.start(settings.camera.to_dict())
                 else:
                     self._controller.stop()
                     if self._media:
@@ -275,7 +278,7 @@ class OnboardVideoNode(Node):
         """逐条完成抓拍并逐条回报，禁止使用会合并事件的 SIGUSR1 路径。"""
         while not self._shutdown.is_set():
             try:
-                command = self._capture_queue.get(timeout=0.2)
+                command, owner = self._capture_queue.get(timeout=0.2)
             except queue.Empty:
                 continue
             kind = {
@@ -287,15 +290,17 @@ class OnboardVideoNode(Node):
                 self._publish_capture_result(command, False, "", "未知抓拍来源")
                 continue
             try:
-                result = self._controller.request_snapshot(
-                    kind=kind, photo_no=str(command.photo_no)
-                )
+                # 取图期间控制线程可以停机或重开，归档只能使用取图前的会话。
+                options = dict(kind=kind, photo_no=str(command.photo_no))
+                if self._media:
+                    session, options['recording_id'] = self._media.capture_session(owner)
+                result = self._controller.request_snapshot(**options)
                 if self._media:
                     self._media.capture(result['path'], {
                         'source_id': str(command.source_id), 'sequence': int(command.sequence),
                         'mission_sequence': int(command.mission_sequence),
                         'waypoint_index': int(command.waypoint_index), 'photo_no': str(command.photo_no),
-                    })
+                    }, session=session)
             except (CameraServiceError, OSError, ValueError) as exc:
                 self._publish_capture_result(command, False, "", str(exc))
             else:
@@ -375,19 +380,45 @@ class OnboardVideoNode(Node):
 def main() -> int:
     """运行独立 ROS executor；退出不调用或停止 onboard_control。"""
     logging.basicConfig(level=logging.INFO, format='[onboard-media] %(message)s')
-    rclpy.init()
-    node = OnboardVideoNode()
-    try:
-        rclpy.spin(node)
-    except KeyboardInterrupt:
-        pass
-    finally:
-        node.close()
-        node.destroy_node()
-        # Jazzy 的默认 SIGINT handler 会先关闭全局 context；重复 shutdown 会
-        # 抛 RCLError 并让一次正常的 systemd stop 被错误标记为失败。
-        if rclpy.ok():
-            rclpy.shutdown()
+    stop_signals = (signal.SIGINT, signal.SIGTERM)
+    stop_requested = False
+    interrupt_spin = False
+
+    def request_stop(signo, frame):
+        """初始化与清理只记录停机意图；仅运行期间的首个信号中断等待。"""
+        nonlocal stop_requested
+        if stop_requested:
+            return
+        stop_requested = True
+        if interrupt_spin:
+            signal.default_int_handler(signo, frame)
+
+    with ExitStack() as cleanup:
+        for signo in stop_signals:
+            previous = signal.signal(signo, request_stop)
+            cleanup.callback(signal.signal, signo, previous)
+        # Jazzy 不能在执行器注册信号守卫时并发触发它。
+        rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
+        cleanup.callback(rclpy.try_shutdown)
+        executor = rclpy.get_global_executor()
+        if stop_requested:
+            return 0
+        node = OnboardVideoNode()
+        cleanup.callback(node.destroy_node)
+        cleanup.callback(node.close)
+        cleanup.callback(rclpy.signals.uninstall_signal_handlers)
+        rclpy.signals.install_signal_handlers()
+        try:
+            # 两种信号都要中断 Python 的等待集构造，避免只在原生线程关闭 context。
+            interrupt_spin = True
+            if stop_requested:
+                return 0
+            node.get_logger().info("独立机载视频服务已启动；飞控不会等待本节点")
+            rclpy.spin(node, executor=executor)
+        except (KeyboardInterrupt, ExternalShutdownException):
+            pass
+        finally:
+            interrupt_spin = False
     return 0
 
 
