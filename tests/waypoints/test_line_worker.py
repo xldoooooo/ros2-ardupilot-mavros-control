@@ -62,6 +62,28 @@ def test_line_settings_missing_and_invalid(tmp_path):
             load_settings(tmp_path)
 
 
+def test_confirmation_depends_on_acquisition_gap_and_recovers():
+    """L3: valid JPEGs more than 350 ms apart cannot confirm each other."""
+    vision = worker.Vision(PROFILE)
+    jpeg = packet()
+    seed = None
+    # Start, miss the deadline twice, confirm at the boundary, lose continuity, then recover.
+    stamp = START
+    for gap_ns, confirmed in ((0, False), (350_000_001, False), (350_000_001, False),
+                              (350_000_000, True), (350_000_001, False), (80_000_000, True)):
+        stamp += gap_ns
+        data = state(stamp, seed=seed)
+        vision.estimator.push(data)
+        metrics = {}
+        result = vision.process(jpeg, stamp, data, metrics=metrics)
+        assert metrics["valid"] and metrics["delta_ms"] == 0
+        if confirmed:
+            seed = result["geometry"]
+            assert seed["stamp_ns"] == stamp
+        else:
+            assert "geometry" not in result and result["reason"] == "等待连续观测确认"
+
+
 def test_decoded_and_packet_inputs_match_history_and_failures():
     """Both modes get the same seed acknowledgement, timestamps, loss and recovery."""
     raw = worker.Vision(PROFILE)
