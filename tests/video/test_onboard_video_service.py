@@ -207,12 +207,13 @@ def test_video_node_process_exits_cleanly_on_sigint(tmp_path) -> None:
 
 
 @pytest.mark.integration
-def test_video_node_process_exits_cleanly_on_sigterm(tmp_path) -> None:
+@pytest.mark.parametrize("launch", ["script", "bare"])
+def test_video_node_process_exits_cleanly_on_sigterm(tmp_path, launch) -> None:
     """SIGTERM 不应在创建 ROS 等待集的过程中让 context 失效。"""
-    _stop_at_ready(tmp_path, signal.SIGTERM)
+    _stop_at_ready(tmp_path, signal.SIGTERM, launch)
 
 
-def _stop_at_ready(tmp_path, stop_signal) -> None:
+def _stop_at_ready(tmp_path, stop_signal, launch="script") -> None:
     """看到真实就绪日志后立即发送信号，检查进程的真实返回码。"""
     pytest.importorskip("rclpy")
     config = tmp_path / "camera.conf"
@@ -230,9 +231,11 @@ def _stop_at_ready(tmp_path, stop_signal) -> None:
     environment["ROS_DOMAIN_ID"] = "226"
     environment["ROS_AUTOMATIC_DISCOVERY_RANGE"] = "LOCALHOST"
     environment["PYTHONUNBUFFERED"] = "1"
+    video = PROJECT_ROOT / "video_service"
+    args = [video / "onboard_video_node.py"] if launch == "script" else ["-m", "onboard_video_node"]
     process = subprocess.Popen(
-        [sys.executable, str(PROJECT_ROOT / "video_service" / "onboard_video_node.py")],
-        cwd=PROJECT_ROOT / "video_service",
+        [sys.executable, *args],
+        cwd=video,
         env=environment,
         text=True,
         stdout=subprocess.PIPE,

@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import os
 import subprocess
+import sys
 from pathlib import Path
+
+import pytest
 
 # Deployment checks do not require the ground station Python package.
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -32,6 +35,18 @@ VIDEO_SERVICE_UNIT = (
 REMOVED_BUNDLED_MEDIAMTX = (
     PROJECT_ROOT / "video_service" / "bin" / "mediamtx" / "mediamtx"
 )
+
+
+@pytest.mark.parametrize("entry", ["camera_service", "ground_media", "ground_relay"])
+def test_video_cli_outside_checkout_and_legacy_module(tmp_path, entry):
+    """直接运行与在视频目录中用裸模块名启动时，都能在独立进程解析参数。"""
+    video = PROJECT_ROOT / "video_service"
+    for cwd, args in ((tmp_path, [video / f"{entry}.py"]), (video, ["-m", entry])):
+        result = subprocess.run(
+            [sys.executable, *args, "--help"], cwd=cwd, capture_output=True, text=True, timeout=15,
+        )
+        assert result.returncode == 0, result.stderr
+        assert "--help" in result.stdout
 
 
 def test_video_service_installer_is_one_command_and_preserves_isolation() -> None:
