@@ -51,16 +51,26 @@ TEST(ReferenceGenerator, YawReductionPreservesHeadingAcrossTheFiniteRange)
       ASSERT_LE(std::abs(reduced), pi);
       EXPECT_NEAR(std::sin(reduced), std::sin(angle), 1.e-15);
       EXPECT_NEAR(std::cos(reduced), std::cos(angle), 1.e-15);
-      for (int method = 0; method < 4; ++method) {
-        auto generator = make_reference_generator(static_cast<ReferenceGeneratorType>(method), {});
-        generator->reset(zero, 0., zero, angle);
-        auto sample = generator->sample();
-        for (int tick = 0; !sample.finished && tick < 1000; ++tick) {
-          sample = generator->update(.01);
-          ASSERT_TRUE(std::isfinite(sample.control.yaw));
+      // 非零起点不能在大角减法中丢失，逐拍限速也必须收敛。
+      const double start = 0.75;
+      auto limited = limit_yaw_reference(start, angle, .01, 1.);
+      for (int tick = 0; !limited.finished && tick < 1000; ++tick) {
+        limited = limit_yaw_reference(limited.yaw, angle, .01, 1.);
+      }
+      EXPECT_TRUE(limited.finished);
+      EXPECT_NEAR(limited.yaw, reduced, 1.e-9);
+      for (double initial : {0., start}) {
+        for (int method = 0; method < 4; ++method) {
+          auto generator = make_reference_generator(static_cast<ReferenceGeneratorType>(method), {});
+          generator->reset(zero, initial, zero, angle);
+          auto sample = generator->sample();
+          for (int tick = 0; !sample.finished && tick < 1000; ++tick) {
+            sample = generator->update(.01);
+            ASSERT_TRUE(std::isfinite(sample.control.yaw));
+          }
+          EXPECT_TRUE(sample.finished);
+          EXPECT_NEAR(sample.control.yaw, reduced, 1.e-9);
         }
-        EXPECT_TRUE(sample.finished);
-        EXPECT_NEAR(sample.control.yaw, reduced, 1.e-9);
       }
     }
   }
