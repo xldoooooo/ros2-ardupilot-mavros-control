@@ -37,6 +37,7 @@ class LeaseProgress:
     granted_hint: bool = False
     grant_hint_deadline: float = 0.0
     release_future: object | None = None
+    release_generation: int = 0  # 只能确认发起释放的本地控制会话。
 
     def clear_grant_hint(self) -> None:
         """丢弃仅在本次连接生效的短暂确认。"""
@@ -60,6 +61,7 @@ class ControlLease:
         self._release_confirmed = False
         # ROS 客户端默认只观察，完整仿真/实机工作流明确开启后才允许申请租约。
         self._control_enabled = threading.Event()
+        self._control_generation = 0
 
     @property
     def enabled(self) -> bool:
@@ -93,6 +95,8 @@ class ControlLease:
 
     def enable(self) -> None:
         """完整仿真/实机工作流显式允许自动申请控制租约。"""
+        if not self.enabled:
+            self._control_generation += 1
         self._release_finished.clear()
         self._release_requested.clear()
         self._control_enabled.set()
@@ -144,8 +148,15 @@ class ControlLease:
         client = endpoints.client
         now = time.monotonic()
 
+        generation = self._control_generation
         release_future = state.release_future
-        if release_future is not None and release_future.done():
+        if release_future is not None and state.release_generation != generation:
+            # 之前的释放超时后可能在同一 ROS 连接重新启用；旧 ACK 不再作为本次的证据。
+            release_future.cancel()
+            state.release_future = None
+            state.clear_grant_hint()
+            state.acquire_unknown = True
+        elif release_future is not None and release_future.done():
             state.clear_grant_hint()
             state.release_future = None
             try:
@@ -216,6 +227,7 @@ class ControlLease:
             try:
                 request = self._request(endpoints.acquire_type, node, state, release=True)
                 state.release_future = client.call_async(request)
+                state.release_generation = generation
             except Exception as exc:
                 self._finish_release(f"控制租约释放发送失败：{exc}")
             return
