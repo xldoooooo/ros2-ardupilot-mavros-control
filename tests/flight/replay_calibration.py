@@ -61,3 +61,92 @@ def test_e_fusion_needs_post_application_fcu_samples(calibration_node, monkeypat
                 for r in results() if r.waypoint_index == 2 and not r.final]
     assert not advances, f"Advanced to waypoint 2 after {advances} s without new FCU {paused}"
     assert final.waypoint_index == 1 and not any(s.waypoint_index == 2 for s in h.status)
+
+
+# Shorter than the FCU timeout so the two checks cannot substitute for one another.
+_HOLD = .30
+
+
+def _start_calibration(h):
+    """Wait for the sampling job before withholding or corrupting exactly one input."""
+    assert execute(h, [point(), point(1.4, calibration=False)]).accepted
+    h.until(lambda: h.starts and h.status[-1].calibration_job_id == h.calibration.job_id)
+    assert h.status[-1].waypoint_index == 1 and h.status[-1].calibration_active
+
+
+def _advance_after(h, recovery):
+    """Measure the executor's first reliable transition, independent of status polling."""
+    def advances():
+        """Collect only the progress of this two-point task."""
+        return [Time.from_msg(r.header.stamp) for r in h.results
+                if r.command == "waypoints" and r.waypoint_index == 2 and not r.final]
+
+    h.until(lambda: advances() and h.status[-1].waypoint_index == 2)
+    delay = (advances()[0] - recovery).nanoseconds / 1e9
+    print(f"recovery_to_next={delay:.6f}s land={len(h.land_calls)}")
+    assert delay >= _HOLD
+    assert not h.land_calls and len(h.starts) == 1
+
+
+@pytest.mark.parametrize("avoidance_node", [{
+    "waypoint_hold_seconds": _HOLD, "pose_timeout_seconds": .50, "status_frequency": 50.,
+}], indirect=True)
+@pytest.mark.parametrize("stream,late", [
+    ("pose", False), ("velocity_local", False), ("pose", True), ("velocity_local", True),
+])
+def test_delayed_fcu_requires_full_dwell_after_first_new_sample(calibration_node, monkeypatch, stream, late):
+    """A late packet stamped before application is not evidence even for a zero correction."""
+    h = calibration_node
+    _start_calibration(h)
+    publisher = h.pubs[f"local_position/{stream}"]
+    send = publisher.publish
+    frozen = h.node.get_clock().now().to_msg()
+    resume = False
+
+    def deliver(message):
+        """Withhold one channel or keep replaying the same pre-application sample."""
+        if resume or late:
+            message.header.stamp = h.node.get_clock().now().to_msg() if resume else frozen
+            send(message)
+
+    monkeypatch.setattr(publisher, "publish", deliver)
+    h.spin(.05)
+    h.finish_calibration()
+    h.until(lambda: "自动校准已应用" in h.status[-1].calibration_detail)
+    h.spin(.16)
+    recovery = h.node.get_clock().now()
+    resume = True
+    _advance_after(h, recovery)
+
+
+@pytest.mark.parametrize("avoidance_node", [{
+    "waypoint_hold_seconds": _HOLD, "status_frequency": 50.,
+}], indirect=True)
+@pytest.mark.parametrize("loss", ["sample", "job", "revision", "session"])
+def test_fusion_does_not_count_interrupted_evidence(calibration_node, loss):
+    """Never combine dwell intervals across a missing sample or a different transaction."""
+    h = calibration_node
+    _start_calibration(h)
+    h.finish_calibration()
+    h.until(lambda: "自动校准已应用" in h.status[-1].calibration_detail)
+    h.spin(.12)
+    ext, status = h.extnav, h.calibration
+    if loss == "sample":
+        ext.final_sample_available = False
+    elif loss == "job":
+        status.job_id = "another-job"
+    elif loss == "revision":
+        # A self-consistent new pair cannot replace the application's frozen revision.
+        ext.revision = ext.final_sample_revision = status.extnav_revision = ext.revision + 1
+    else:
+        status.odin_session_id = "earlier-device"
+    h.spin(.40)
+    still_here = h.status[-1].waypoint_index
+    recovery = h.node.get_clock().now()
+    ext.final_sample_available = True
+    status.job_id = ext.applied_job_id
+    status.odin_session_id = ext.odin_session_id
+    if loss == "revision":
+        ext.revision = ext.final_sample_revision = status.extnav_revision = ext.revision - 1
+    _advance_after(h, recovery)
+    assert still_here == 1
