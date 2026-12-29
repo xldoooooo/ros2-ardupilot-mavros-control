@@ -527,16 +527,7 @@ void OnboardControlNode::on_fcu_state(const mavros_msgs::msg::State::SharedPtr m
     const ActiveTask completed_task = active_task_;
     const CommandIdentity completed_command = active_command_;
     controller_engaged_ = false;
-    active_task_ = ActiveTask::kNone;
-    waypoints_.clear();
-    reference_.velocity.setZero();
-    reference_.acceleration.setZero();
-    target_yaw_rate_ = 0.0;
-    control_mode_ = guided_interfaces::msg::ControlStatus::MODE_IDLE;
-    reset_waypoint_reference_state();
-    activate_tracking_controller(TrackingControllerType::kPositionPdDob);
-    controller_.reset();  // Disarming ends the output ramp, unlike a gain-only switch.
-    clear_waypoint_configuration_lock();
+    release_task_state(TaskExit::kDisarmed);
     link_loss_started_.reset();
     failsafe_land_requested_ = false;
     set_status_message("飞行器已解除武装，机载控制回到待机");
@@ -1668,6 +1659,30 @@ void OnboardControlNode::initialize_waypoint_segment()
   }
 }
 
+/** Release references once at this exit. Each caller owns its result and the next control action. */
+void OnboardControlNode::release_task_state(const TaskExit exit)
+{
+  active_task_ = ActiveTask::kNone;
+  waypoints_.clear();
+  if (exit == TaskExit::kCancelled) {
+    waypoint_index_ = 0;
+  } else if (exit == TaskExit::kDisarmed) {
+    reference_.velocity.setZero();
+    reference_.acceleration.setZero();
+    target_yaw_rate_ = 0.0;
+    control_mode_ = guided_interfaces::msg::ControlStatus::MODE_IDLE;
+  }
+  reset_waypoint_reference_state();
+  if (exit == TaskExit::kExternalMode || exit == TaskExit::kDisarmed) {
+    activate_tracking_controller(TrackingControllerType::kPositionPdDob);
+    controller_.reset();  // FCU handover ends the output ramp, unlike a gain-only switch.
+  }
+  if (!armed_) {
+    // 武装前失败/取消不得迫使操作者起飞再降落才能更改实验配置。
+    clear_waypoint_configuration_lock();
+  }
+}
+
 void OnboardControlNode::cancel_active_task(const std::string & reason)
 {
   stop_waypoint_calibration();
@@ -1678,14 +1693,7 @@ void OnboardControlNode::cancel_active_task(const std::string & reason)
       reason, static_cast<std::uint32_t>(waypoint_index_ + 1),
       static_cast<std::uint32_t>(waypoints_.size()));
   }
-  active_task_ = ActiveTask::kNone;
-  waypoints_.clear();
-  waypoint_index_ = 0;
-  reset_waypoint_reference_state();
-  if (!armed_) {
-    // 武装前失败/取消不得迫使操作者起飞再降落才能更改实验配置。
-    clear_waypoint_configuration_lock();
-  }
+  release_task_state(TaskExit::kCancelled);
 }
 
 void OnboardControlNode::fail_active_task(const std::string & reason, const bool request_land)
@@ -1693,12 +1701,7 @@ void OnboardControlNode::fail_active_task(const std::string & reason, const bool
   if (search_.id >= 0) {search_failure_ = "Tag " + std::to_string(search_.id) + "：" + reason;}
   stop_waypoint_calibration();
   const CommandIdentity failed = active_command_;
-  active_task_ = ActiveTask::kNone;
-  waypoints_.clear();
-  reset_waypoint_reference_state();
-  if (!armed_) {
-    clear_waypoint_configuration_lock();
-  }
+  release_task_state(TaskExit::kFailed);
   publish_result(
     failed, guided_interfaces::msg::CommandResult::STATUS_FAILED, true, reason);
   set_status_message(reason, StatusLogLevel::kError);
@@ -2481,11 +2484,7 @@ void OnboardControlNode::enforce_safety(const SteadyTime & now)
   if (raw_control_mode && autopilot_mode_ != "GUIDED") {
     controller_engaged_ = false;
     control_mode_ = guided_interfaces::msg::ControlStatus::MODE_IDLE;
-    active_task_ = ActiveTask::kNone;
-    waypoints_.clear();
-    reset_waypoint_reference_state();
-    activate_tracking_controller(TrackingControllerType::kPositionPdDob);
-    controller_.reset();  // An external mode change stops attitude control entirely.
+    release_task_state(TaskExit::kExternalMode);
     failsafe_reason_ = "飞控模式被外部切换，机载服务已停止发送 setpoint";
     set_status_message(failsafe_reason_, StatusLogLevel::kError);
     return;

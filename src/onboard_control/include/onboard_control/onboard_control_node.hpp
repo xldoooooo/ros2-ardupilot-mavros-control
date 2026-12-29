@@ -125,6 +125,15 @@ private:
     kLand,
   };
 
+  // Successful waypoint completion retains progress and gains in finish_waypoint_task().
+  enum class TaskExit
+  {
+    kCancelled,     // Report progress before clearing the index.
+    kFailed,        // Clear references before reporting failure and selecting recovery.
+    kExternalMode,  // End control but keep the configuration locked in flight.
+    kDisarmed,      // Also clear target rates and release the flight lock.
+  };
+
   enum class StatusLogLevel
   {
     kDebug,
@@ -212,6 +221,7 @@ private:
     StatusLogLevel log_level = StatusLogLevel::kInfo);
   void cancel_active_task(const std::string & reason);
   void fail_active_task(const std::string & reason, bool request_land);
+  void release_task_state(TaskExit exit);
   void clear_failsafe_locked();
 
   // MAVROS asynchronous service chains never block the 100 Hz timer.
