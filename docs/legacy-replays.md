@@ -31,6 +31,50 @@ function legacy_isolated() {
 }
 ```
 
+### 离线仿真兼容组
+
+`visual_simulation` 有用例写地坪缓存，另有三个用例自行创建网络命名空间。在上面的只读 Bubblewrap 中运行前者会报只读错误，后者在本机被嵌套隔离策略拒绝。先预览影响范围，将常规组与此组分开。专用工作区执行以下离线检查，保留每组退出码。需要已有的 EGL 开发库和可用的本机 `unshare`。这组不启动 UE 或连接设备，图形硬件及可选工具跳过项按输出单记。
+
+```bash
+# 仅在独立工作区执行，主工作区只用来统一统计本机盘额
+set -e
+repo=$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")
+test "$repo" != "$PWD"
+mkdir -p agent export
+(
+  cd "$repo"
+  .venv/bin/python -B - "$OLDPWD" <<'PY'
+import os, pathlib, subprocess, sys
+from visual_simulation.ue.StrawberrySim.Source.storage_guard import reserve
+target = pathlib.Path(sys.argv[1])
+local = target / "visual_simulation/local"
+assert not local.is_symlink()
+with reserve([(local, 3_000_000_000)]):
+    subprocess.run(["bash", "visual_simulation/egl/build.sh"], cwd=target, check=True)
+    command = r"""
+ip link set lo up
+for path in /tmp /dev/shm "$PWD/agent" "$PWD/export"
+do
+  mount -t tmpfs -o mode=1777 tmpfs "$path"
+done
+exec bash tests/run.sh --group visual_simulation -- -ra --tb=short
+"""
+    subprocess.run([
+        "unshare", "--map-root-user", "--net", "--ipc", "--mount", "--pid", "--fork",
+        "--kill-child", "--mount-proc", "--", "bash", "-ec", command,
+    ], cwd=target, check=True, env={
+        "HOME": "/tmp", "USER": os.environ["USER"], "LANG": "C.UTF-8", "TERM": "dumb",
+        "PATH": "/usr/local/bin:/usr/bin:/bin", "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTEST_ADDOPTS": "-p no:cacheprovider", "QT_QPA_PLATFORM": "offscreen",
+        "ROS_AUTOMATIC_DISCOVERY_RANGE": "LOCALHOST", "ROS_DOMAIN_ID": "231",
+        "ROS_LOG_DIR": "/tmp/ros",
+    })
+PY
+)
+```
+
+执行期间按[容量说明](../visual_simulation/storage.md)预留，退出自动归还。仅本树 `visual_simulation/local` 留下可重建库和缓存。不得指向原库、真实标定或历史记录。
+
 ## 常规检查
 
 当前地面站统一为 V5。先用 `legacy_isolated bash tests/run.sh --changed <基线> --list` 预览，再将 `--list` 改为 `-- -ra --tb=short`。显式缺陷回放和常规组分开记录结果。
