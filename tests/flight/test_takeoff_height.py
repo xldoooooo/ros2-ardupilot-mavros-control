@@ -1,6 +1,7 @@
 """Verify absolute task Z and minimum climb against the real executor on isolated DDS."""
 
 import math
+import time
 
 import pytest
 
@@ -57,14 +58,17 @@ def request_takeoff(h, target):
     return request, h.call(h.flight, request)
 
 
-@pytest.mark.parametrize("valid", [True, False])
+@pytest.mark.parametrize("valid", [True, False, pytest.param(None, id="missing")])
 def test_takeoff_matches_fresh_thrust_or_uses_original_hover(takeoff_node, valid):
-    """A stale stream must neither seed the observer nor hold up the first command."""
+    """Use fresh feedback only. An absent publisher and stale messages both allow fallback."""
     from mavros_msgs.msg import AttitudeTarget
     h = takeoff_node
-    feedback = h.node.create_publisher(AttitudeTarget, h.mavros + "/setpoint_raw/target_attitude", 1)
+    feedback = None
+    if valid is not None:
+        feedback = h.node.create_publisher(AttitudeTarget, h.mavros + "/setpoint_raw/target_attitude", 1)
 
     def publish_thrust():
+        """Keep receipt fresh while independently controlling the source stamp."""
         target = AttitudeTarget(thrust=.20)
         target.header.stamp = h.node.get_clock().now().to_msg()
         if not valid:
@@ -76,16 +80,22 @@ def test_takeoff_matches_fresh_thrust_or_uses_original_hover(takeoff_node, valid
     _, response = request_takeoff(h, .5)
     assert response.accepted, response.message
     h.until(lambda: bool(h.takeoffs))
-    timer = h.node.create_timer(.02, publish_thrust)
+    timer = h.node.create_timer(.02, publish_thrust) if feedback is not None else None
     try:
         h.spin(.9)
         assert not h.attitudes
+        start = time.monotonic()
         h.height = .5
         h.until(lambda: bool(h.attitudes))
         assert h.attitudes[0].thrust == pytest.approx(.20 if valid else .22)
+        assert "LAND" not in h.mode_calls
+        print(f"thrust_fresh={valid} first={h.attitudes[0].thrust:.3f} "
+              f"height_to_output_ms={(time.monotonic() - start) * 1000:.2f}")
     finally:
-        h.node.destroy_timer(timer)
-        h.node.destroy_publisher(feedback)
+        if timer is not None:
+            h.node.destroy_timer(timer)
+        if feedback is not None:
+            h.node.destroy_publisher(feedback)
 
 
 @pytest.mark.parametrize("frame,start_z,target,expected_local_z", [
