@@ -263,6 +263,23 @@ def test_explicit_replay_runs_once_alongside_its_group(tmp_path, monkeypatch, fl
     assert run.commands({"runtime"}, [])[0][4:] == ["tests/runtime"]
 
 
+def test_changed_replays_honor_module_integration_mark_in_unit_plan(tmp_path, monkeypatch):
+    """变更计划不为纯集成回放启动空批次，点名及普通回放仍由 pytest 判定。"""
+    monkeypatch.setattr(run, "ROOT", tmp_path)
+    marked = "tests/flight/replay_probe.py"
+    ordinary = "tests/flight/replay_units.py"
+    (tmp_path / marked).parent.mkdir(parents=True)
+    (tmp_path / marked).write_text("import pytest\npytestmark = pytest.mark.integration\n")
+    (tmp_path / ordinary).write_text("import pytest\n@pytest.mark.integration\ndef test_io(): pass\n"
+                                     "def test_unit(): pass\n")
+    plans = run.commands({"flight", marked}, [], "unit")
+    assert [cmd[4] for cmd in plans if cmd[0] == run.sys.executable] == ["tests/flight"]
+    assert run.commands({marked, ordinary}, [], "unit")[0][4:] == [ordinary, "-m", "not integration"]
+    assert run.commands({marked}, [], "integration")[0][4:] == [marked, "-m", "integration"]
+    assert run.commands({marked}, [])[0][4:] == [marked]
+    assert run.python_commands([marked], [], "unit")[0][4:] == [marked, "-m", "not integration"]
+
+
 def test_specialized_checks_reference_existing_files_and_cases() -> None:
     """实际解析专项目标，防止文件迁移或函数更名后专项失效。"""
     valid = set(run.GROUPS) | set(run.CHECKS)
