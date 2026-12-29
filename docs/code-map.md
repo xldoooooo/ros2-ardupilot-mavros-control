@@ -39,6 +39,12 @@
 
 ## 验证与按需资料
 
+在仓库根目录运行 [只读构建清单](../scripts/diagnostics/runtime_plan.sh) `bash scripts/diagnostics/runtime_plan.sh onboard --ros-distro humble`。可选 `ground`（V5 地面站，使用 `tf2_ros` 和内置预览，无需 RViz）、`onboard`（基础机载）、`camera`（共享下视）、`bridge`（独立桥）或 `full`（原机载完整包集）。计划优先采用 `--ros-distro`，随后是对应地面或机载入口的发行版变量、当前 `ROS_DISTRO` 和系统检测。这里只打印命令。原机载构建入口在选择发行版前生成依赖名称，使用 Humble 时仍需预先导出正确的 `ROS_DISTRO`。
+
+在已按目标启动顺序加载全部 overlay 的终端运行 `bash scripts/diagnostics/runtime_plan.sh camera --check`，角色同上。[来源诊断](../scripts/diagnostics/runtime_sources.py)核对当前 ament 前缀、项目包版本、节点真实路径及两套接口源码对应的 Python 模块。机载检查使用本仓库 Odin。独立桥和完整机载还检查同级 `dyn_small_obs_avoidance-ros2`（可用 `AVOIDANCE_WORKSPACE` 指定）的版本、规划接口和启动文件。新建终端需自行导出目标路径，检查器不会读取现场配置。
+
+检查仅覆盖列出的静态依赖，发现缺项或来源冲突返回 1。MAVROS、extnav 有显式 overlay 时核对目录，否则列出当前前缀和包版本。extnav 仅透传会标注降级。下视四个入口按项目 Python 静态定位模块和扩展。未导入目标模块或执行启动钩子，动态链接、进程实际解释器、线上协议和设备能力需另行核实。
+
 - 旧链路清理与重构从[专项进度](legacy-progress.md)接续。未修复的场景按[隔离回放](legacy-replays.md)显式执行，单独核对失败断言与正常对照。
 - 产品测试以 [测试指南](../tests/README.md)和 [影响映射/专项清单](../tests/impact.py)为准，[执行器](../tests/run.py)负责生成计划，不在地图复制测试组规则。先运行 `bash tests/run.sh --files <本次相关文件...> --list`，再按命中规则及实际消费者验证，避免混入工作区其他任务。共享界面可选专项，定向 Python 用例用 `--tests`。窗口与工具的离线替身见 [qt.py](../tests/support/qt.py) 和 [panel_clients.py](../tests/support/panel_clients.py)。
 - 接口/C++ 修改先按测试指南运行 `bash tests/build_native.sh`，不能用旧二进制通过替代新源码验证。FPGA 使用独立 `bash fpga_avoidance/test.sh`；外部 CPU 规划器还有自身验证范围。

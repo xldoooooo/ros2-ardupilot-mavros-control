@@ -202,35 +202,6 @@ update_checkout() {
 
 check_dependencies() {
   local package
-  local -a ros_packages=(
-    ament_cmake
-    ament_cmake_gtest
-    ament_cmake_pytest
-    ament_index_cpp
-    ament_index_python
-    builtin_interfaces
-    cv_bridge
-    eigen3_cmake_module
-    geographic_msgs
-    geometry_msgs
-    image_transport
-    launch
-    launch_ros
-    mavros_msgs
-    libmavconn
-    message_filters
-    nav_msgs
-    pcl_conversions
-    rclcpp
-    rosidl_default_generators
-    rosidl_default_runtime
-    sensor_msgs
-    std_msgs
-    tf2
-    tf2_geometry_msgs
-    tf2_ros
-    visualization_msgs
-  )
   source_underlay
   require_command colcon
   require_command cmake
@@ -247,11 +218,11 @@ check_dependencies() {
     die "Eigen3 headers are missing: /usr/include/eigen3/Eigen/Core"
   [[ -f /usr/include/nlohmann/json.hpp ]] ||
     die "JSON headers are missing; install nlohmann-json3-dev"
-  for package in "${ros_packages[@]}"; do
+  for package in "${ONBOARD_ROS_PACKAGES[@]}"; do
     ros2 pkg prefix "${package}" >/dev/null 2>&1 ||
       die "required ROS package is missing: ${package}"
   done
-  log "dependency check passed (${ROS_DISTRO_RESOLVED}, ${#ros_packages[@]} ROS packages, video tools present)"
+  log "dependency check passed (${ROS_DISTRO_RESOLVED}, ${#ONBOARD_ROS_PACKAGES[@]} ROS packages, video tools present)"
 }
 
 # Build the controller and native consumers against the same generated interfaces.
@@ -268,9 +239,7 @@ build_workspace() {
     cd -- "${WORKSPACE_ROOT}"
     "${WORKSPACE_ROOT}/.venv/bin/python" -m colcon build \
       --base-paths src correction_service \
-      --packages-select \
-        guided_interfaces correction_interfaces correction_native onboard_control correction_service \
-        avoidance_bridge \
+      --packages-select "${ONBOARD_BUILD_PACKAGES[@]}" \
       --cmake-force-configure \
       --cmake-args \
         -DCMAKE_BUILD_TYPE=Release \
@@ -289,9 +258,7 @@ test_workspace() {
     cd -- "${WORKSPACE_ROOT}"
     "${WORKSPACE_ROOT}/.venv/bin/python" -m colcon test \
       --base-paths src correction_service \
-      --packages-select \
-        guided_interfaces correction_interfaces correction_native onboard_control correction_service \
-        avoidance_bridge \
+      --packages-select "${ONBOARD_BUILD_PACKAGES[@]}" \
       --event-handlers console_direct+
     colcon test-result --verbose
   )
