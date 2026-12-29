@@ -1,6 +1,8 @@
 """Exercise real request gating, frame fences, search, single capture and takeover on localhost."""
 from __future__ import annotations
 
+import os
+import sys
 from pathlib import Path
 
 import pytest
@@ -31,6 +33,8 @@ def submit(h, x=1., protocol=1, strategy=0):
     req.ttl_ms, req.coordinate_frame = 3000, "odom"
     req.flight_strategy, req.tracking_controller = strategy, 1
     req.reference_generator = 2 if strategy == 2 else 0
+    if strategy == req.STRATEGY_LINE_FOLLOW:
+        req.line_follow_protocol = req.LINE_FOLLOW_PROTOCOL
     req.tag_search_protocol = protocol
     req.waypoints = [point(x, tag=1, inspection=True)]
     return h.call(h.waypoints, req)
@@ -69,6 +73,56 @@ def camera(calibration_node):
     h.node.destroy_timer(timer)
     h.node.destroy_subscription(sub)
     h.node.destroy_publisher(pub)
+
+
+@pytest.fixture
+def confirmed_line(tmp_path, monkeypatch):
+    """The line double supplies an independent anchor without opening a device."""
+    monkeypatch.setenv("PATH", str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"])
+    monkeypatch.setenv("TEST_LINE_DIR", str(tmp_path))
+    (tmp_path / "mode").write_text("confirmed")
+    return tmp_path / "events"
+
+
+@pytest.mark.parametrize("avoidance_node", [dict(PARAMS, line_follow_worker=str(
+    Path(__file__).resolve().parents[1] / "support/line_worker.py"))], indirect=True)
+@pytest.mark.parametrize("searching", [False, True], ids=["enroute", "search"])
+def test_line_guard_hovers_in_the_failing_tick(confirmed_line, camera, searching):
+    """Both line callers must stop before any further arrival, sampling or motion."""
+    from guided_interfaces.msg import ControlStatus, TrackingSample, CommandResult
+    from rclpy.qos import qos_profile_sensor_data
+    from rclpy.time import Time
+
+    h = camera
+    samples = []
+    h.node.create_subscription(TrackingSample, "/avoidance_executor_double_onboard/tracking_sample",
+                               samples.append, qos_profile_sensor_data)
+    assert submit(h, x=2., strategy=3).accepted
+    h.until(lambda: abs(h.status[-1].target_position.y - .20) < .001, 6.)
+    assert h.status[-1].tag_search_phase == "enroute"
+    if searching:
+        h.position_x, h.position_y = 2., .2
+        h.until(lambda: h.status[-1].tag_search_phase == "forward" and
+                h.status[-1].target_position.x > 2.01, 6.)
+    # Move the mapped line beyond its envelope, keeping raw and the Tag lease valid.
+    h.extnav.lever_arm_y_m = 2.
+    h.until(lambda: any(r.final and r.command == "waypoints" for r in h.results))
+    failure, = [r for r in h.results if r.final and r.command == "waypoints"]
+    assert failure.status == CommandResult.STATUS_FAILED
+    assert failure.message == "巡线保护，停止任务并悬停：巡线参考超出验证范围"
+    h.until(lambda: h.status[-1].tag_search_phase == "failed" and not h.token
+            and "close" in confirmed_line.read_text() and samples
+            and samples[-1].control_mode == ControlStatus.MODE_HOVER)
+    # Order by producer time, since command results and tracking use separate topics.
+    stamp = Time.from_msg(failure.header.stamp)
+    tick = next(i for i, s in enumerate(samples) if Time.from_msg(s.header.stamp) >= stamp)
+    assert tick > 0
+    before, after = samples[tick-1:tick+1]
+    assert before.control_mode == ControlStatus.MODE_WAYPOINT and before.calibration_active == searching
+    assert after.sequence == before.sequence + 1 and after.control_mode == ControlStatus.MODE_HOVER
+    assert after.reference_position == after.position and not after.calibration_active
+    assert not h.land_calls and not h.clears and not h.starts and not h.status[-1].line_follow_detail
+    assert len(h.captures) == int(searching)
 
 
 @pytest.mark.parametrize("avoidance_node", [_uav003_search_parameters()], indirect=True)
@@ -113,12 +167,16 @@ def test_gate_and_zero_length_visible(camera):
 @pytest.mark.parametrize("enroute", [False, True])
 def test_observe_before_motion_and_recheck_new_frames(camera, enroute):
     """Seeing a moving Tag cannot suppress the arrival action or authorize sampling."""
+    from guided_interfaces.msg import ControlStatus
+
     h = camera
     h.visible = enroute
     assert submit(h).accepted
     h.until(lambda: h.status[-1].tag_search_phase == "enroute" and bool(h.token)
             and h.status[-1].tag_search_seen == enroute)
     assert h.status[-1].target_position.x == 1. and not h.status[-1].calibration_active
+    assert h.status[-1].locked_reference_generator == h.status[-1].active_reference_generator == (
+        ControlStatus.REFERENCE_STEP_POSITION)
     assert not h.starts and not h.captures and not h.clears
     h.visible = False
     h.position_x = 1.
@@ -128,6 +186,8 @@ def test_observe_before_motion_and_recheck_new_frames(camera, enroute):
     phase = "backward" if enroute else "forward"
     h.until(lambda: h.status[-1].tag_search_phase == phase and
             direction * (h.status[-1].target_position.x - 1.) > .02)
+    assert h.status[-1].locked_reference_generator == ControlStatus.REFERENCE_STEP_POSITION
+    assert h.status[-1].active_reference_generator == ControlStatus.REFERENCE_TRAPEZOIDAL_PROFILE
     assert not h.clears and not h.starts and len(h.captures) == 1
     # Follow the generated reference with a measured, stationary end pose.
     h.visible = True
@@ -143,6 +203,8 @@ def test_observe_before_motion_and_recheck_new_frames(camera, enroute):
     assert len(h.starts) == len(h.captures) == len(h.clears) == 1
     assert h.status[-1].waypoint_index == h.status[-1].waypoint_count == 1
     assert h.status[-1].locked_reference_generator == 0
+    h.until(lambda: h.status[-1].tag_search_phase == "sampling")
+    assert h.status[-1].active_reference_generator == ControlStatus.REFERENCE_STEP_POSITION
     assert h.status[-1].target_position.x == pytest.approx(h.position_x)
     # apply=True is pending from job creation, before any image has been processed.
     h.calibration.application_state = h.calibration.APPLICATION_PENDING
@@ -222,3 +284,48 @@ def test_search_obstacle_checks_temporary_target(camera):
     h.until(lambda: "LAND" in h.land_calls)
     assert not h.starts and len(h.captures) == 1
     assert all(s.target_position.x <= .151 for s in h.status if s.calibration_active)
+
+
+@pytest.mark.parametrize("avoidance_node", [PARAMS], indirect=True)
+def test_search_resumes_the_temporary_goal_without_a_second_capture(camera):
+    """Resume the interrupted search without starting a new business leg or visit."""
+    from guided_interfaces.msg import CommandResult, ControlStatus
+
+    h = camera
+    assert submit(h, x=.15, strategy=2).accepted
+    h.position_x = .15
+    h.until(lambda: h.status[-1].tag_search_phase == "observe")
+    h.policy = "blocked"
+
+    def checks():
+        return [req for _, req in h.requests if req.mode == req.CHECK_LINE and req.goal.x == pytest.approx(.25)]
+
+    h.until(lambda: len(checks()) >= 2)
+    h.until(lambda: h.status[-1].tag_search_phase == "forward" and
+            h.status[-1].avoidance_state != ControlStatus.AVOIDANCE_EXECUTING)
+    assert all(req.waypoint_index == 1 for req in checks())
+    assert h.status[-1].target_position.x == pytest.approx(.15, abs=.001)
+    assert len(h.captures) == 1 and not h.land_calls and not h.starts
+
+    h.policy = "clear"
+    h.until(lambda: h.status[-1].tag_search_phase == "forward" and
+            h.status[-1].avoidance_state == ControlStatus.AVOIDANCE_EXECUTING and
+            h.status[-1].target_position.x > .17)
+    status = h.status[-1]
+    assert status.active_reference_generator == status.locked_reference_generator == (
+        ControlStatus.REFERENCE_TRAPEZOIDAL_PROFILE)
+    h.until(lambda: h.status[-1].reference_phase == ControlStatus.REFERENCE_PHASE_COMPLETE)
+    h.position_x = h.status[-1].target_position.x
+    assert h.position_x == pytest.approx(.25)
+    h.until(lambda: h.status[-1].tag_search_phase == "recheck")
+    assert not h.starts
+    h.visible = True
+    h.until(lambda: h.starts and not h.token)
+    h.external_x = h.position_x
+    h.finish_calibration()
+    h.until(lambda: any(r.command == "waypoints" and r.final for r in h.results) and
+            h.status[-1].control_mode == ControlStatus.MODE_HOVER)
+    result, = [r for r in h.results if r.command == "waypoints" and r.final]
+    assert result.status == CommandResult.STATUS_SUCCEEDED
+    assert h.status[-1].waypoint_index == h.status[-1].waypoint_count == 1
+    assert len(h.captures) == len(h.starts) == len(h.clears) == 1 and not h.land_calls

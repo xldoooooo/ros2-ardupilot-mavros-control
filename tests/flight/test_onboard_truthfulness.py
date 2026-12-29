@@ -236,6 +236,10 @@ def test_onboard_reports_telemetry_and_confirms_origin_and_land() -> None:
             executor.spin_once(timeout_sec=0.01)
             time.sleep(0.04)
         measured = statuses[-1]
+        # 状态定时器只启动一次串行维护，83 在全部必需消息之后单独请求。
+        assert interval_requests == [
+            (32, 100.), (31, 100.), (105, 100.), (1, 1.), (33, 5.), (245, 2.), (83, 50.),
+        ]
         assert measured.interface_version == "3.8"
         assert measured.line_follow_protocol == 1
         assert measured.tag_search_protocol == 0  # 本夹具没有校准服务，不能宣告寻码可用。

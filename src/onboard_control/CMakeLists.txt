@@ -37,6 +37,8 @@ add_library(dob_controller
   src/line_task_frame.cpp
   src/line_reference.cpp
   src/tag_search.cpp
+  src/calibration_run.cpp
+  src/calibration_hold.cpp
 )
 target_include_directories(dob_controller PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -48,10 +50,13 @@ target_link_libraries(dob_controller Eigen3::Eigen)
 add_executable(onboard_control_node
   src/main.cpp
   src/onboard_control_node.cpp
+  src/fcu_maintenance.cpp
   src/fcu_reboot.cpp
   src/avoidance_execution.cpp
   src/navigation_frame.cpp
+  src/navigation_state.cpp
   src/waypoint_calibration.cpp
+  src/calibration_evidence.cpp
   src/tag_search_execution.cpp
   src/line_execution.cpp
   src/line_worker.cpp
@@ -91,24 +96,36 @@ if(BUILD_TESTING)
   if(TARGET test_line_reference)
     target_link_libraries(test_line_reference dob_controller Eigen3::Eigen)
   endif()
-  ament_add_gtest(test_navigation_frame test/test_navigation_frame.cpp)
+  ament_add_gtest(test_calibration_state test/test_calibration_state.cpp src/calibration_evidence.cpp)
+  if(TARGET test_calibration_state)
+    ament_target_dependencies(test_calibration_state
+      correction_interfaces geometry_msgs nav_msgs rclcpp tf2 tf2_geometry_msgs)
+    target_link_libraries(test_calibration_state dob_controller Eigen3::Eigen)
+  endif()
+  ament_add_gtest(test_navigation_frame
+    test/test_navigation_frame.cpp test/test_navigation_state.cpp src/navigation_state.cpp)
   if(TARGET test_navigation_frame)
     target_include_directories(test_navigation_frame PRIVATE include ${EIGEN3_INCLUDE_DIRS})
-    target_link_libraries(test_navigation_frame dob_controller Eigen3::Eigen)
+    target_link_libraries(test_navigation_frame dob_controller Eigen3::Eigen nlohmann_json::nlohmann_json)
   endif()
-  ament_add_gtest(test_dob_controller test/test_dob_controller.cpp)
+  ament_add_gtest(test_dob_controller test/test_dob_controller.cpp test/test_flight_mission.cpp
+    test/test_flight_authority.cpp test/test_fcu_session.cpp
+    test/test_local_measurements.cpp test/test_fcu_observations.cpp test/test_fcu_maintenance.cpp)
   if(TARGET test_dob_controller)
     target_include_directories(test_dob_controller PRIVATE include ${EIGEN3_INCLUDE_DIRS})
     target_link_libraries(test_dob_controller dob_controller Eigen3::Eigen)
   endif()
-  ament_add_gtest(test_reference_generator test/test_reference_generator.cpp)
+  ament_add_gtest(test_reference_generator
+    test/test_reference_generator.cpp test/test_reference_state.cpp test/test_waypoint_segment.cpp test/test_tag_search.cpp)
   if(TARGET test_reference_generator)
     target_include_directories(test_reference_generator PRIVATE include ${EIGEN3_INCLUDE_DIRS})
     target_link_libraries(test_reference_generator dob_controller Eigen3::Eigen)
   endif()
-  ament_add_gtest(test_waypoint_arrival_tracker test/test_waypoint_arrival_tracker.cpp)
+  ament_add_gtest(test_waypoint_arrival_tracker
+    test/test_waypoint_arrival_tracker.cpp test/test_waypoint_task.cpp)
   if(TARGET test_waypoint_arrival_tracker)
     target_include_directories(test_waypoint_arrival_tracker PRIVATE include)
+    target_link_libraries(test_waypoint_arrival_tracker Eigen3::Eigen)
   endif()
   ament_add_gtest(test_avoidance_trajectory test/test_avoidance_trajectory.cpp)
   if(TARGET test_avoidance_trajectory)

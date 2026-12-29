@@ -19,18 +19,6 @@ namespace
 constexpr double kEpsilon = 1.0e-9;  // 浮点完成判定与零长度保护。
 constexpr double kPi = 3.14159265358979323846;  // 最短偏航角差的半周边界。
 
-/** 把角度归一化到正负半周。 */
-double normalize_angle(double angle)
-{
-  while (angle > kPi) {
-    angle -= 2.0 * kPi;
-  }
-  while (angle < -kPi) {
-    angle += 2.0 * kPi;
-  }
-  return angle;
-}
-
 /** 校验需要启用的正数限制。 */
 bool finite_positive(const double value)
 {
@@ -567,6 +555,18 @@ private:
 };
 
 }  // namespace
+
+/** 把角度归一化到正负半周。 */
+double normalize_angle(double angle)
+{
+  while (angle > kPi) {
+    angle -= 2.0 * kPi;
+  }
+  while (angle < -kPi) {
+    angle += 2.0 * kPi;
+  }
+  return angle;
+}
 
 /** 约束实际角增量，同时回报对应角速率与偏航完成状态。 */
 YawReference limit_yaw_reference(

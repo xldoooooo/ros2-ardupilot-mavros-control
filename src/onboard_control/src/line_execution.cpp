@@ -10,79 +10,47 @@
 namespace onboard_control
 {
 /** Snapshot the exact extnav sample convention. Missing status is never an identity transform. */
-line::Input OnboardControlNode::line_input(const SteadyTime & now)
+RawObservation OnboardControlNode::raw_observation(const SteadyTime & now) const
 {
-  line::Input input;
+  return calibration_evidence_.raw_observation(now, get_clock()->now().nanoseconds(), pose_timeout_seconds_);
+}
+
+/** Only the line worker and reference need the immutable endpoints of the active segment. */
+line::Input OnboardControlNode::line_input(const SteadyTime & now) const
+{
+  line::Input input{raw_observation(now)};
   input.task = line_task_;
-  input.segment = waypoint_index_ + 1;
-  input.now_ns = get_clock()->now().nanoseconds();
+  input.segment = waypoint_task_.number();
   input.ground_z = line_ground_z_;
-  if (navigation_extnav_) {
-    const auto & e = *navigation_extnav_;
-    auto & b = input.basis;
-    b.session = e.odin_session_id;
-    b.revision = e.revision;
-    b.corrected = e.correction_valid;
-    b.origin = {e.lever_arm_x_m, e.lever_arm_y_m, e.lever_arm_z_m};
-    b.translation = {e.correction_x_m, e.correction_y_m};
-    b.yaw = e.correction_yaw_deg * std::acos(-1.) / 180.;
-    const auto mode = b.corrected ? "tag_world_xy_local_z" : "local_identity_origin";
-    b.known = e.interface_version == "2.0" && e.service_available && e.odin_available &&
-      !b.session.empty() && e.final_sample_available && e.final_sample_odin_session_id == b.session &&
-      e.final_sample_revision == b.revision && e.final_sample_correction_valid == b.corrected &&
-      e.final_sample_reference_mode == mode && e.horizontal_reference_mode == mode &&
-      std::chrono::duration<double>(now - navigation_extnav_time_).count() <= 3.;
-  }
-  if (calibration_odometry_) {
-    const auto & odom = *calibration_odometry_;
-    const auto & p = odom.pose.pose.position;
-    const auto & q = odom.pose.pose.orientation;
-    input.raw_ns = static_cast<std::int64_t>(odom.header.stamp.sec) * 1000000000LL + odom.header.stamp.nanosec;
-    input.raw_arrival_ns = calibration_odometry_arrival_ns_;
-    input.raw = {p.x, p.y, p.z};
-    input.attitude = {q.w, q.x, q.y, q.z};
-    // The refresh Odin header uses device uptime. Preserve it to detect resets, but match
-    // such samples by callback arrival, exactly as the independent correction synchronizer does.
-    constexpr double epoch_tolerance_s = 5.;
-    const double delta = std::abs((input.now_ns - input.raw_ns) * 1.e-9);
-    input.raw_valid = odom.header.frame_id == "odom" && odom.child_frame_id == "fcu" &&
-      std::chrono::duration<double>(now - calibration_odometry_time_).count() <= pose_timeout_seconds_ &&
-      input.raw_ns > 0 && input.raw_arrival_ns > 0 &&
-      (delta <= pose_timeout_seconds_ || delta > epoch_tolerance_s);
-  }
-  const auto xy = [this](std::size_t index) -> line::Vec2 {
-      const auto & p = waypoints_[index].position;
+  const auto xy = [](const auto & point) -> line::Vec2 {
+      const auto & p = point.position;
       return {p.x, p.y};
     };
   // The previous immutable waypoint defines the line, not the shifted physical hover after fusion.
-  input.start = waypoint_index_ ? xy(waypoint_index_ - 1) : line_start_;
-  input.goal = xy(waypoint_index_);
+  const auto * previous = waypoint_task_.previous();
+  input.start = previous ? xy(*previous) : line_start_;
+  input.goal = xy(*waypoint_task_.current());
   return input;
 }
 
 /** This runs after the ordinary generator, before yaw and mapped-goal arrival checks. */
-bool OnboardControlNode::adjust_line_reference(const SteadyTime & now, double dt)
+OnboardControlNode::LineStep OnboardControlNode::adjust_line_reference(const SteadyTime & now, double dt)
 {
   auto input = line_input(now);
   const bool waiting = line_wait_tag_;
-  if (line_wait_tag_ && calibration_status_ && calibration_status_time_ > line_wait_since_) {
-    const auto & tag = *calibration_status_;
-    if (tag.service_instance_id == calibration_instance_ && tag.job_id == calibration_job_ &&
-      tag.resources_released && !tag.active && !tag.automatic_owner_releasing && tag.automatic_owner.empty())
-    {
-      line_wait_tag_ = false;
-      line_last_frame_ = now;
-    }
+  if (line_wait_tag_ && calibration_evidence_.released(calibration_.state(), line_wait_since_)) {
+    line_wait_tag_ = false;
+    line_last_frame_ = now;
   }
   // Withhold local residuals until the previous transaction releases its write lock.
   // The shared reader remains alive, even while only the confirmed raw fit can be used.
   input.waiting_camera = line_wait_tag_;
-  input.searching = search_.motion != nullptr;
+  input.searching = search_.has_motion();
   line_reference_.prepare(input);
   std::optional<line::Observation> sample;
   // An initial calibration already inside the arrival radius cannot apply any
   // lateral correction. Defer the reader until an actual line segment or search.
-  const bool initial_hold = !waypoint_index_ && waypoints_.front().is_calibration &&
+  const bool initial_hold = !waypoint_task_.previous() && waypoint_task_.current()->is_calibration &&
     (input.goal - input.start).norm() <= waypoint_tolerance_;
   if (!line_wait_tag_ && (input.searching || !initial_hold)) {
     sample = line_worker_.exchange(input, line_reference_.history());
@@ -90,9 +58,11 @@ bool OnboardControlNode::adjust_line_reference(const SteadyTime & now, double dt
   if (sample) {line_last_frame_ = now;}
   const bool usable = line_adjustment_.usable;
   const bool neutral = line_adjustment_.neutral;
-  line_adjustment_ = line_reference_.apply(input, sample, vehicle_.position.head<2>(),
-    !input.searching && active_reference_generator_ == ReferenceGeneratorType::kStepPosition,
-    waypoint_tolerance_, dt, reference_);
+  auto adjusted = reference_state_.current();
+  line_adjustment_ = line_reference_.apply(input, sample, measurements_.motion().position.head<2>(),
+    !input.searching && segment_.step(),
+    waypoint_tolerance_, dt, adjusted);
+  reference_state_.apply_line_correction(adjusted);
   // Record the new segment and basis, not the previous pre-fusion adjustment.
   if (waiting && !line_wait_tag_) {record_line_event("resume");}
   if (sample || usable != line_adjustment_.usable || (!usable && neutral != line_adjustment_.neutral) ||
@@ -106,10 +76,9 @@ bool OnboardControlNode::adjust_line_reference(const SteadyTime & now, double dt
   }
   if (line_adjustment_.guard) {
     record_line_event("guard");
-    fail_active_task("巡线保护，停止任务并悬停：" + line_adjustment_.reason, false);
-    return false;
+    return {false, "巡线保护，停止任务并悬停：" + line_adjustment_.reason};
   }
-  return line_adjustment_.settled;
+  return {line_adjustment_.settled, {}};
 }
 
 /** Do not let a command cancellation, mode change or last waypoint retain a camera or geometry. */
@@ -127,7 +96,7 @@ void OnboardControlNode::stop_line()
 std::string OnboardControlNode::line_detail(const SteadyTime & now) const
 {
   if (!line_active_) {return "";}
-  if (calibration_stage_ != CalibrationStage::kIdle && !search_.motion) {
+  if (calibration_.active() && !search_.has_motion()) {
     return "校准悬停期间暂停巡线修正";
   }
   std::ostringstream text;
@@ -158,10 +127,11 @@ void OnboardControlNode::record_line_event(const char * event, std::int64_t fram
 {
   if (!line_active_ || !diagnostic_log_) {return;}
   if (line_events_.size() >= 64) {++line_events_dropped_; return;}
+  const auto & extnav = calibration_evidence_.samples().extnav;
   line_events_.push_back({event, get_clock()->now().nanoseconds(), frame_ns,
-    line_task_, waypoint_index_ + 1, navigation_extnav_ ? navigation_extnav_->revision : 0,
+    line_task_, waypoint_task_.number(), extnav ? extnav->revision : 0,
     line_worker_.skipped(), line_events_dropped_, line_adjustment_, line_reference_.history(),
-    line_worker_.detail(), navigation_extnav_ ? navigation_extnav_->odin_session_id : ""});
+    line_worker_.detail(), extnav ? extnav->odin_session_id : ""});
 }
 
 /** The records also distinguish an unavailable worker from a valid empty scene. */
