@@ -77,6 +77,8 @@ void OdometryCapture::start(const std::string &topic, const std::string &ns, std
     records_.clear();
     faults_.clear();
     state_ = {};
+    delivered_ = 0;
+    arrival_ = 0;
     ++generation_;
   }
   try {
@@ -117,6 +119,8 @@ void OdometryCapture::close() {
   records_.clear();
   // Leave queued faults available until Python has completed task cleanup.
   state_ = {};
+  delivered_ = 0;
+  arrival_ = 0;
 }
 
 // Service shutdown also releases its otherwise idle native discovery participant.
@@ -141,38 +145,47 @@ void OdometryCapture::add(nav_msgs::msg::Odometry::ConstSharedPtr message, std::
       faults_.push_back({std::move(reason), invalidate});
       notify = true;
     };
+    const auto &p = message->pose.pose.position;
+    const auto &q = message->pose.pose.orientation;
+    const double norm = std::sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
     if (message->header.frame_id != "odom" || message->child_frame_id != "fcu") {
       fault("原始里程计必须为 odom/fcu，收到 ('" + message->header.frame_id + "', '" +
                 message->child_frame_id + "')",
             true);
+    } else if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) {
+      fault("原始 Odin 位姿无效：位姿平移含非有限值", false);
+    } else if (!std::isfinite(norm) || norm < 1e-9) {
+      fault("原始 Odin 位姿无效：四元数无效", false);
     } else {
+      // Expiry follows the last accepted sample. Replays can only inform transport diagnostics.
+      const double gap = delivered_ > 0 ? monotonic - delivered_ : 0.;
+      const bool expired = state_.received > 0 && monotonic - state_.received > RECEIVE_GAP_SECONDS;
       std::string discontinuity;
-      if (state_.received > 0 && monotonic - state_.received > RECEIVE_GAP_SECONDS) {
+      if (gap > RECEIVE_GAP_SECONDS || (expired && state_.valid)) {
         std::ostringstream reason;
         reason << "任务 Odin 断流 " << std::fixed << std::setprecision(3)
-               << monotonic - state_.received << "s";
+               << (gap > RECEIVE_GAP_SECONDS ? gap : monotonic - state_.received) << "s";
         discontinuity = reason.str();
-      } else if (state_.header > 0 && header < state_.header - CLOCK_ROLLBACK_NS) {
-        discontinuity = "任务 Odin header 时间戳回退";
-      } else if (state_.arrival > 0 && arrival < state_.arrival - CLOCK_ROLLBACK_NS) {
+      } else if (arrival_ > 0 && arrival < arrival_ - CLOCK_ROLLBACK_NS) {
         discontinuity = "主机 ROS 时钟回退";
+      } else if (state_.valid && state_.header > 0 && header < state_.header - CLOCK_ROLLBACK_NS) {
+        discontinuity = "任务 Odin header 时间戳回退";
       }
+      delivered_ = monotonic;
+      arrival_ = arrival;
       if (!discontinuity.empty()) {
         fault(discontinuity, true);
         records_.clear();
+        state_.valid = false;
+        state_.session.clear();
         ++generation_;
       }
-      if (state_.session.empty() || !discontinuity.empty())
-        state_.session =
-            "local-" + std::to_string(header) + "-" + seed_ + "-" + std::to_string(generation_);
-      const auto &p = message->pose.pose.position;
-      const auto &q = message->pose.pose.orientation;
-      const double norm = std::sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
-      if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) {
-        fault("原始 Odin 位姿无效：位姿平移含非有限值", false);
-      } else if (!std::isfinite(norm) || norm < 1e-9) {
-        fault("原始 Odin 位姿无效：四元数无效", false);
-      } else {
+      // Match extnav: zero is unstamped, a repeated positive stamp never resumes a stream.
+      if (header <= 0 || state_.header <= 0 || header > state_.header ||
+          (expired && header < state_.header)) {
+        if (state_.session.empty())
+          state_.session =
+              "local-" + std::to_string(header) + "-" + seed_ + "-" + std::to_string(generation_);
         const double x = q.x / norm, y = q.y / norm, z = q.z / norm, w = q.w / norm;
         state_.transform = {1 - 2 * (y * y + z * z),
                             2 * (x * y - z * w),

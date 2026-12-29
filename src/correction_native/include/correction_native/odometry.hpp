@@ -67,6 +67,9 @@ class OdometryCapture {
   std::deque<Record> records_;
   std::vector<Fault> faults_;
   RawState state_;
+  // Observe delivery gaps and host clock jumps even when a payload repeats an older source stamp.
+  double delivered_ = 0;
+  std::int64_t arrival_ = 0;
   rclcpp::Context::SharedPtr context_;
   rclcpp::Node::SharedPtr node_;
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr subscription_;
