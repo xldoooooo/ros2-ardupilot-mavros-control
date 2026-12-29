@@ -87,7 +87,7 @@ def test_land_retires_route_before_delivery_and_keeps_ticket_until_disarm(avoida
         (CommandResult.STATUS_SUCCEEDED, True)]
 
 
-@pytest.mark.parametrize("event", ["hover", "disconnect", "external", "no-mode", "ground-first"])
+@pytest.mark.parametrize("event", ["hover", "disconnect", "external", "no-mode", "ground-first", "boot"])
 def test_land_ends_once_even_if_mode_service_replies_late(avoidance_node, monkeypatch, event):
     """A new ticket, a broken session or an external takeover must invalidate old LAND replies."""
     from guided_interfaces.msg import CommandResult, ControlStatus
@@ -127,6 +127,19 @@ def test_land_ends_once_even_if_mode_service_replies_late(avoidance_node, monkey
         h.until(lambda: h.status[-1].autopilot_mode == "LAND")
         if event == "external":
             h.state.mode = "LOITER"
+        elif event == "boot":
+            from mavros_msgs.msg import TimesyncStatus
+
+            # A new boot can appear online throughout and report a disarmed FCU on the ground.
+            expected = CommandResult.STATUS_FAILED
+            clock = h.node.create_publisher(TimesyncStatus, h.mavros + "/timesync_status", 10)
+            h.until(lambda: clock.get_subscription_count())
+            clock.publish(TimesyncStatus(remote_timestamp_ns=100_000_000_000))
+            h.spin(.1)
+            clock.publish(TimesyncStatus(remote_timestamp_ns=500_000_000))
+            h.spin(.2)
+            h.state.mode, h.state.armed = "STABILIZE", False
+            h.until(lambda: h.status[-1].on_ground and not h.status[-1].armed)
         else:
             expected = CommandResult.STATUS_SUCCEEDED
             publish = h.pubs["extended_state"].publish
