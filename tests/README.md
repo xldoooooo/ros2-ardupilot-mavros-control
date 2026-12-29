@@ -75,7 +75,8 @@ bash tests/run.sh --all
 
 ```bash
 bash tests/run.sh --tests tests/upstream/test_inspection_feedback.py \
-  tests/upstream/test_upstream_gui.py tests/upstream/test_upstream_countdown.py -- -k legacy
+  tests/upstream/test_upstream_gui.py tests/upstream/test_upstream_countdown.py \
+  tests/upstream/test_route_adapter.py -- -k legacy
 ```
 
 ## 改动影响规则

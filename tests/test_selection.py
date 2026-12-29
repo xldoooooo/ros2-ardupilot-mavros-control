@@ -223,6 +223,7 @@ def test_legacy_window_selects_shared_actions():
     targets = run.commands(groups, [])[0][4:]
     assert {
         "tests/upstream/test_inspection_feedback.py",
+        "tests/upstream/test_route_adapter.py",
         "tests/upstream/test_upstream_gui.py",
         "tests/upstream/test_upstream_countdown.py",
     } <= set(targets)

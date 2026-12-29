@@ -4,11 +4,10 @@ from dataclasses import replace
 
 import pytest
 
-from ground_station_core.qt_ui import main_window
 from ground_station_core.upstream.mapping import parse_command
 from ground_station_core.upstream.route_adapter import adapt_route
 from ground_station_core.waypoint_io import Waypoint
-from tests.support.qt import _close_window, _operational_snapshot, _window
+from tests.support.qt import _close_window, _operational_snapshot
 
 
 def _task():
@@ -72,9 +71,9 @@ insert_points:
     assert route.photo_nos == ("photo-A", "", "new-photo", "", "photo-B")
 
 
-def test_new_adaptation_failure_prevents_old_route_execution(monkeypatch):
+def test_new_adaptation_failure_prevents_old_route_execution(monkeypatch, make_window):
     """新 02 适配失败后保留旧表供查看，但 03 不得执行旧任务。"""
-    window, ros = _window(_operational_snapshot(armed=False))
+    window, ros = make_window(_operational_snapshot(armed=False))
     try:
         window._initialize_simulation()
         window._handle_upstream_command(_task())
@@ -84,7 +83,7 @@ def test_new_adaptation_failure_prevents_old_route_execution(monkeypatch):
             """模拟现场 YAML 引用了不存在的原始点号。"""
             raise ValueError("航线适配失败：不存在的原始点号 123")
 
-        monkeypatch.setattr(main_window, "adapt_route", fail)
+        monkeypatch.setattr(f"{type(window).__module__}.adapt_route", fail)
         window._handle_upstream_command(_task())
         before = list(ros.calls)
         window._handle_upstream_command(_execute())
@@ -95,9 +94,9 @@ def test_new_adaptation_failure_prevents_old_route_execution(monkeypatch):
         _close_window(window)
 
 
-def test_upstream_03_uses_frozen_route_and_edit_requires_new_02():
+def test_upstream_03_uses_frozen_route_and_edit_requires_new_02(make_window):
     """03 显示并执行同一完整副本；编辑后禁止用重新编号回报业务结果。"""
-    window, ros = _window(_operational_snapshot(armed=False))
+    window, ros = make_window(_operational_snapshot(armed=False))
     try:
         window._initialize_simulation()
         window._handle_upstream_command(_task())
