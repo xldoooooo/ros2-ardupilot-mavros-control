@@ -141,14 +141,29 @@ def install_desktop_launcher() -> Path:
     return path
 
 
-def set_login_autostart(enabled: bool) -> None:
-    """只安装或移除本项目的用户登录自启项，不修改系统登录方式。"""
+def _login_shortcut() -> tuple[Path, bytes, bytes | None]:
+    """界面读取和切换共用同一归属判断，兼容重装前的旧登录项。"""
     path = autostart_path()
     contents = _desktop_contents()
     previous = _check_shortcut(path, (contents.encode(), _old_shortcut(contents).encode()))
+    return path, contents.encode(), previous
+
+
+def login_autostart_enabled() -> bool:
+    """其他用户入口或修改过的文件均不表示本树已开启自动启动。"""
+    try:
+        return _login_shortcut()[2] is not None
+    except OSError as error:
+        logging.warning("无法确认本工作区的登录自启项：%s", error)
+        return False
+
+
+def set_login_autostart(enabled: bool) -> None:
+    """只安装或移除本项目的用户登录自启项，不修改系统登录方式。"""
+    path, contents, previous = _login_shortcut()
     if enabled:
-        if previous != contents.encode():
-            _write_shortcut(path, contents.encode(), previous=previous)
+        if previous != contents:
+            _write_shortcut(path, contents, previous=previous)
     elif previous is not None:
         path.unlink(missing_ok=True)
 

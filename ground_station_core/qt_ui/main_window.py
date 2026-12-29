@@ -66,8 +66,8 @@ from ..route_tag_upload import validate_route_tags
 from ..startup import (
     ICON_PATH,
     PREFERENCES_PATH,
-    autostart_path,
     load_preferences,
+    login_autostart_enabled,
     save_preferences,
     set_login_autostart,
 )
@@ -683,7 +683,7 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
         self.login_autostart_checkbox.setToolTip(
             "当前用户登录 Ubuntu 桌面后自动启动地面站。"
         )
-        self.login_autostart_checkbox.setChecked(autostart_path().is_file())
+        self.login_autostart_checkbox.setChecked(login_autostart_enabled())
         self.login_autostart_checkbox.toggled.connect(self._set_login_autostart)
 
         self.auto_connect_checkbox = QCheckBox("自动连接")
@@ -1028,7 +1028,7 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
             set_login_autostart(enabled)
         except OSError as exc:
             self.login_autostart_checkbox.blockSignals(True)
-            self.login_autostart_checkbox.setChecked(autostart_path().is_file())
+            self.login_autostart_checkbox.setChecked(login_autostart_enabled())
             self.login_autostart_checkbox.blockSignals(False)
             self._events.error("startup", f"设置地面站开机自启失败：{exc}")
             self.activity_banner.set_message(str(exc), LogLevel.ERROR)
