@@ -212,3 +212,60 @@ class DeliveryLedger:
 
     def complete(self, identity, record_id):
         self._entries[identity].update(state='ready', error='', record_id=record_id)
+
+
+class UploadHistory:
+    """Own the latest aircraft upload summaries and receiver-issued batch tokens."""
+
+    def __init__(self):
+        self._records = {}
+        self._tokens = {}
+
+    def authorize(self, aircraft, token):
+        """Only a newly negotiated history transfer supersedes the previous token."""
+        self._tokens[aircraft] = token
+
+    def take_notice(self, aircraft, payload):
+        """A full legacy snapshot replaces earlier batches and stays out of recording metadata."""
+        if 'upload_records' not in payload:
+            return payload
+        notice = dict(payload)
+        self._records[aircraft] = notice.pop('upload_records')
+        self._tokens.pop(aircraft, None)
+        return notice
+
+    def merge(self, aircraft, token, rows, component):
+        """Validate ownership and identifiers in order before replacing the per-aircraft list."""
+        if not token or token != self._tokens.get(aircraft):
+            raise ValueError('上传记录批次已过期，请重新发送会话通知')
+        # A missing fragment is not evidence of deletion. Publish only a validated batch.
+        merged = {row['id']: row for row in self._records.get(aircraft, []) if row.get('id')}
+        for row in rows:
+            if (not isinstance(row, dict) or row.get('aircraft_id') != aircraft
+                    or row.get('kind') not in ('image', 'photo', 'video')
+                    or not isinstance(row.get('metadata'), dict)
+                    or not all(isinstance(row.get(field), str) and row[field]
+                               for field in ('id', 'session_id', 'state', 'cache_state'))):
+                raise ValueError('上传记录内容或所属飞机无效')
+            key = component(row['id'])
+            session = component(row['session_id'])
+            if key in merged and merged[key]['session_id'] != session:
+                raise ValueError('上传记录所属会话不一致')
+            merged[key] = row
+        self._records[aircraft] = list(merged.values())
+
+    def original_choice(self, identity, originals):
+        aircraft, session_id = identity
+        return choose_original(originals, self._records.get(aircraft, []), session_id)
+
+    def include_in(self, records):
+        """Join the last known aircraft cache state to a local inventory snapshot."""
+        known = {record['id']: record for record in records}
+        for uploads in list(self._records.values()):
+            for upload in uploads:
+                if upload['id'] not in known:
+                    records.append({**upload, 'variant': 'original', 'path': '', 'processed_path': '',
+                                    'original_path': '', 'processed_size': 0})
+                else:
+                    known[upload['id']]['cache_state'] = upload['cache_state']
+                    known[upload['id']]['upload_state'] = upload['state']

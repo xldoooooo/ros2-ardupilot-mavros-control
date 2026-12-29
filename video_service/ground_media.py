@@ -34,7 +34,7 @@ from video_service.remote_ftp import RemoteFTP
 from video_service.archive_jobs import ArchiveJobs
 from video_service.recording_session import RecordingFragment, RecordingSession
 from video_service.video_delivery import (
-    DeliveryChoice, DeliveryLedger, choose_live, choose_original, choose_rebuilt, recording_pending,
+    DeliveryChoice, DeliveryLedger, UploadHistory, choose_live, choose_rebuilt, recording_pending,
 )
 
 # A landed inspection must finish video delivery within this configurable interval.
@@ -151,9 +151,7 @@ class GroundMedia:
         self._processes = {}  # Only explicitly isolated relays may receive group signals.
         self._catalog = self.root / 'sessions.json'
         self._ledger = DeliveryLedger()
-        self._uploads = {}
-        # Issued per aircraft by this receiver only. A restart invalidates late fragments.
-        self._upload_tokens = {}
+        self._history = UploadHistory()
         self.public_stream = PublicStreamRelay(settings)
         remote = settings.get('remote_ftp') or {}
         self.remote_ftp_enabled = bool(remote.get('enabled', False))
@@ -261,7 +259,7 @@ class GroundMedia:
             # An ordinary capture notice must not invalidate a background transfer.
             if batches and 'upload_records' not in payload:
                 token = uuid.uuid4().hex
-                self._upload_tokens[safe_component(payload['aircraft_id'])] = token
+                self._history.authorize(safe_component(payload['aircraft_id']), token)
                 return token
 
     def upload_batch(self, payload):
@@ -271,23 +269,7 @@ class GroundMedia:
         if not isinstance(rows, list) or not rows:
             raise ValueError('上传记录分批内容无效')
         with self.lock:
-            if not payload.get('token') or payload['token'] != self._upload_tokens.get(aircraft):
-                raise ValueError('上传记录批次已过期，请重新发送会话通知')
-            # A missing fragment is not evidence of deletion. Publish only a validated batch.
-            merged = {row['id']: row for row in self._uploads.get(aircraft, []) if row.get('id')}
-            for row in rows:
-                if (not isinstance(row, dict) or row.get('aircraft_id') != aircraft
-                        or row.get('kind') not in ('image', 'photo', 'video')
-                        or not isinstance(row.get('metadata'), dict)
-                        or not all(isinstance(row.get(field), str) and row[field]
-                                   for field in ('id', 'session_id', 'state', 'cache_state'))):
-                    raise ValueError('上传记录内容或所属飞机无效')
-                key = safe_component(row['id'])
-                session = safe_component(row['session_id'])
-                if key in merged and merged[key]['session_id'] != session:
-                    raise ValueError('上传记录所属会话不一致')
-                merged[key] = row
-            self._uploads[aircraft] = list(merged.values())
+            self._history.merge(aircraft, payload.get('token'), rows, safe_component)
 
     def session(self, payload):
         """Merge idempotent aircraft notices without restarting a closed session."""
@@ -298,11 +280,7 @@ class GroundMedia:
         with self.lock:
             if self.stop.is_set():
                 return
-            # Old aircraft send complete histories. Keep them out of every recording fragment.
-            if 'upload_records' in payload:
-                payload = dict(payload)
-                self._uploads[aircraft] = payload.pop('upload_records')
-                self._upload_tokens.pop(aircraft, None)
+            payload = self._history.take_notice(aircraft, payload)
             failure = self._ledger.receive(key, payload)
             if failure:
                 self.fail_delivery(failure)
@@ -715,7 +693,7 @@ class GroundMedia:
             return choose_rebuilt(rebuilt, ready)
         originals = [row for row in videos if row['variant'] == 'original'
                      and row.get('original_path') and Path(row['original_path']).is_file()]
-        return choose_original(originals, self._uploads.get(aircraft, []), session_id)
+        return self._history.original_choice((aircraft, session_id), originals)
 
     def _complete_delivery(self, delivery, record):
         """Freeze the selected recording after its configured FTP destination is ready."""
@@ -850,15 +828,7 @@ class GroundMedia:
         """Expose only processed download URLs while retaining private-file state in the catalog."""
         records = self.store.records()
         public = self.config['public_host']
-        known = {record['id']: record for record in records}
-        for uploads in list(self._uploads.values()):
-            for upload in uploads:
-                if upload['id'] not in known:
-                    records.append({**upload, 'variant': 'original', 'path': '', 'processed_path': '',
-                                    'original_path': '', 'processed_size': 0})
-                else:
-                    known[upload['id']]['cache_state'] = upload['cache_state']
-                    known[upload['id']]['upload_state'] = upload['state']
+        self._history.include_in(records)
         originals = {(row['aircraft_id'], row['session_id']): row for row in records
                      if row['kind'] == 'video' and row['variant'] == 'original'}
         for record in records:

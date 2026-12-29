@@ -6,7 +6,7 @@ import pytest
 
 from video_service.archive_jobs import ArchiveJobs
 from video_service.recording_session import RecordingFragment, RecordingSession
-from video_service.video_delivery import DeliveryLedger, choose_live, choose_original, choose_rebuilt
+from video_service.video_delivery import DeliveryLedger, UploadHistory, choose_live, choose_original, choose_rebuilt
 
 
 def test_detached_recording_keeps_no_writer_or_mutable_notice_references():
@@ -161,3 +161,25 @@ def test_archive_stop_and_decode_snapshots_survive_reaping_during_iteration():
     assert not queue.closing_aircraft() and queue.running() == running
     queue.finished('clip')
     assert not queue.running() and running == (('clip', decoder),)
+
+
+def test_upload_history_is_authoritative_only_after_a_complete_valid_batch():
+    """A new notice can replace the history without passing it into the live recording."""
+    history = UploadHistory()
+    row = dict(aircraft_id='a', session_id='flight', id='clip', kind='video',
+               state='queued', cache_state='available', metadata={})
+    history.authorize('a', 'first')
+    history.merge('a', 'first', [row], str)
+    with pytest.raises(ValueError, match='所属飞机'):
+        history.merge('a', 'first', [dict(row, state='failed'), dict(row, aircraft_id='b')], str)
+    assert history.original_choice(('a', 'flight'), []).action == 'wait'
+    missing = dict(row, cache_state='deleted')
+    notice = history.take_notice('a', dict(session_id='next', upload_records=[missing]))
+    assert notice == {'session_id': 'next'}
+    with pytest.raises(ValueError, match='过期'):
+        history.merge('a', 'first', [row], str)
+    assert history.original_choice(('a', 'flight'), []).action == 'fail'
+    assert history.original_choice(('b', 'flight'), []).action == 'wait'
+    records = [dict(id='clip', state='ready')]
+    history.include_in(records)
+    assert records == [dict(id='clip', state='ready', cache_state='deleted', upload_state='queued')]
