@@ -199,6 +199,8 @@ def main() -> int:
         self_checks.add("tests/test_selection.py")
     if any(path in changed for path in ("tests/build_native.sh", "tests/test_build_native.py")):
         self_checks.add("tests/test_build_native.py")
+    if any(path in changed for path in ("tests/architecture_audit.py", "tests/test_architecture_audit.py")):
+        self_checks.add("tests/test_architecture_audit.py")
     if self_checks:
         # 产品的 -k/-m/路径过滤不能排除入口自身检查。
         plan.insert(0, python_command(sorted(self_checks), [], "all"))
