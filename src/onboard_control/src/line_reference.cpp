@@ -145,7 +145,7 @@ void Reference::prepare(Input & in)
   in.generation = generation_;
   in.basis.known = known;
   if (changed && known) {
-    const auto mapping = frame_.project(in, axis_);
+    const auto mapping = frame_.project(in, start_, axis_);
     along_.position = mapping.origin.x();
     lateral_.position = mapping.origin.y();
   }
@@ -248,7 +248,7 @@ Adjustment Reference::apply(
     }
   }
   out.reason = known_ ? reason_ : "等待连续 raw 与有效 extnav 基准";
-  const auto mapping = frame_.project(in, axis_);
+  const auto mapping = frame_.project(in, start_, axis_);
   out.mapped = frame_.active();
   out.uncertainty = mapping.uncertainty;
   // A position step is already at the endpoint. Estimate its lateral correction at the
@@ -264,9 +264,7 @@ Adjustment Reference::apply(
     out.observed_goal = in.observed->goal;
     // Keep the original live mapping and guard checks without driving the servo with TF noise.
     if (frame_.active()) {
-      auto live = in;
-      live.start = in.observed->start;
-      live.goal = in.observed->goal;
+      const auto & live = *in.observed;  // Reuse the same observation without copying the session string.
       const Vec2 delta = live.goal - live.start;
       if (!delta.allFinite() || delta.norm() <= kMinimumLeg) {
         out.guard = true;
@@ -274,7 +272,7 @@ Adjustment Reference::apply(
         return out;
       }
       const Vec2 direction = delta.normalized();
-      const auto projection = frame_.project(live, direction);
+      const auto projection = frame_.project(in, live.start, direction);
       const auto offset = offset_at(projection, direction.dot(nominal - live.start),
         direction.dot(vehicle - live.start));
       if (!projection.fault.empty() || std::abs(offset.y()) > kMaxTotal) {

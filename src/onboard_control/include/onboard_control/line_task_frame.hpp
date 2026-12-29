@@ -42,7 +42,7 @@ public:
   void reset(const Vec2 & pivot);
   void observe(const Geometry & geometry, bool ending);
   void challenge(std::int64_t stamp_ns, const std::optional<Vec2> & position);
-  Mapping project(const Input & input, const Vec2 & axis) const;
+  Mapping project(const Input & input, const Vec2 & start, const Vec2 & axis) const;
   bool active() const {return anchor_.has_value();}
 
 private:

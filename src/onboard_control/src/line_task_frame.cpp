@@ -59,7 +59,7 @@ void TaskFrame::challenge(std::int64_t stamp_ns, const std::optional<Vec2> & pos
 /** Fix the unobservable translation along the chain at its original odometric pivot.
  * The same physical point then gets the same correction from either direction.
  */
-Mapping TaskFrame::project(const Input & in, const Vec2 & axis) const
+Mapping TaskFrame::project(const Input & in, const Vec2 & start, const Vec2 & axis) const
 {
   Mapping m;
   if (!anchor_) {return m;}
@@ -78,8 +78,8 @@ Mapping TaskFrame::project(const Input & in, const Vec2 & axis) const
   const Vec2 p = in.basis.point(anchor_->point) - pivot_;
   const double intercept = normal.dot(p) - s / c * axis.dot(p);
   m.rate = {c - 1., s};
-  m.origin = m.rate * axis.dot(in.start - pivot_);
-  m.origin.y() += intercept - normal.dot(in.start - pivot_);
+  m.origin = m.rate * axis.dot(start - pivot_);
+  m.origin.y() += intercept - normal.dot(start - pivot_);
   // Only the last independent anchor bounds extrapolation. Local or predicted pixels
   // cannot renew its support, and waiting at a waypoint does not consume distance.
   m.uncertainty = sigma_ * (in.raw.head<2>() - anchor_->point).norm();
