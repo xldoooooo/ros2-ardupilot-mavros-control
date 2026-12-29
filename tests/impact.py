@@ -84,7 +84,7 @@ CHECKS = {
     ),
 }
 # 执行器/映射的契约测试单独运行，不用产品全量测试替代选择器验证。
-SELF_TESTS = ("tests/test_selection.py", "tests/test_build_native.py")
+SELF_TESTS = ("tests/test_selection.py", "tests/test_build_native.py", "tests/test_architecture_audit.py")
 # 同一个文件可命中多条规则，取并集；跨模块调用点必须包含消费方闭环。
 RULES = {
     "visual_simulation/*": ("visual_simulation",),
@@ -273,6 +273,8 @@ RULES = {
     "tests/build_native.sh": (),
     "tests/test_selection.py": (),
     "tests/test_build_native.py": (),
+    "tests/architecture_audit.py": (),
+    "tests/test_architecture_audit.py": (),
     "tests/test_qt_gui.py": GROUPS,
     "tests/test_bootstrap.py": ("runtime", "flight", "video"),
     "tests/test_onboard_deploy.py": ("runtime", "video"),

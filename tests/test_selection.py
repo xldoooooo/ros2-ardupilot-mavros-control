@@ -277,6 +277,8 @@ def test_specialized_checks_reference_existing_files_and_cases() -> None:
 @pytest.mark.parametrize("changed, expected", [
     ("tests/impact.py", "tests/test_selection.py"),
     ("tests/build_native.sh", "tests/test_build_native.py"),
+    ("tests/architecture_audit.py", "tests/test_architecture_audit.py"),
+    ("tests/test_architecture_audit.py", "tests/test_architecture_audit.py"),
 ])
 def test_metadata_and_build_entry_changes_run_their_own_checks(monkeypatch, capsys, changed, expected):
     """维护映射/构建入口不触发产品全量，预览仍说明命中原因。"""
