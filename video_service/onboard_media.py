@@ -97,17 +97,26 @@ class OnboardMedia:
             self._last_session = dict(metadata)
             self.queue.enqueue_event('session_landed', metadata['session_id'], dict(metadata))
 
-    def capture_session(self):
-        """Bind a photo before starting I/O, without blocking stop or a new recording."""
+    def capture_owner(self):
+        """Read only the immutable ID in the ROS callback, without waiting for I/O."""
+        session = self.session
+        return session['session_id'] if session else None
+
+    def capture_session(self, owner):
+        """Recheck the queued ID and bind the worker to the same camera instance."""
         with self._lock:
             if not self.session:
                 raise ValueError('没有当前录像会话，无法关联抓拍')
-            return dict(self.session)
+            if self.session['session_id'] != owner:
+                raise ValueError('录像会话已切换，无法执行原抓拍')
+            return dict(self.session), self._recording_id
 
     def capture(self, path, metadata, *, session=None):
         """A late photo belongs to its original recording and cannot start a new one."""
         with self._lock:
-            owner = self.capture_session() if session is None else session
+            owner = self.session if session is None else session
+            if not owner:
+                raise ValueError('没有当前录像会话，无法关联抓拍')
             session_id = owner['session_id']
             if (self.session and self.session['session_id'] == session_id
                     and metadata.get('mission_sequence') and metadata.get('source_id')):
