@@ -283,6 +283,8 @@ class CommandResult:
     final: bool = True
     waypoint_index: int = 0
     waypoint_count: int = 0
+    # 仅机载可靠回执带来源，供 LAND 等状态与遥测交叉核对。
+    source_id: str = ""
 
 
 @dataclass(frozen=True)

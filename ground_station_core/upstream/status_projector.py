@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import threading
 import time
+from collections import deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
@@ -89,8 +90,9 @@ class UpstreamStatusProjector:
         self._low_power_reported = False
         self._mission: _MissionState | None = None
         self._landing_ticket: int | None = None
+        self._landing_source_id = ""
         self._landing_reported = False
-        self._landing_pending = False
+        self._pending_landings: deque[tuple[str, CommandOrigin]] = deque()
         self._standby_blocked = False
         self._standby_reported = False
         self._generic_state_notice_logged = False
@@ -165,12 +167,12 @@ class UpstreamStatusProjector:
             )
 
     def begin_landing(self, ticket: int, command_id: str = "", *, origin: CommandOrigin | None = None) -> None:
-        """记录降落请求；真正进入 LAND 或收到运行回报后才发送 07。"""
+        """记录降落票，重发不能沿用旧票的请求或回读证据。"""
         with self._lock:
             self._landing_ticket = int(ticket)
             self._landing_command_id = command_id
             self._landing_origin = origin or CommandOrigin("", self._client_no(), self._flight_type)
-            self._landing_pending = False
+            self._landing_source_id = ""
             self._landing_reported = False
 
     def observe_vehicle(
@@ -199,9 +201,18 @@ class UpstreamStatusProjector:
             if (
                 self._landing_ticket is not None
                 and not self._landing_reported
+                and self._landing_origin is not None
+                and self._flight_type == self._landing_origin.flight_type
+                # RUNNING 也可能只表示请求中，必须核对本来源当前活动票和 FCU。
+                and self._landing_source_id
+                and self._landing_source_id == snapshot.lease_owner
+                and snapshot.onboard_available and snapshot.connected and snapshot.armed
+                and snapshot.lease_active and snapshot.control_authority and not snapshot.endpoint_conflict
+                and snapshot.active_command_sequence == self._landing_ticket
                 and snapshot.active_mode is FlightMode.LAND
+                and snapshot.autopilot_mode == "LAND"
             ):
-                self._landing_pending = True
+                self._confirm_landing()
             self._flush_landing()
             self._finish_completed_mission()
             low_power_return_required = False
@@ -230,20 +241,28 @@ class UpstreamStatusProjector:
         with self._lock:
             self._standby_reported = False
 
-    def _flush_landing(self) -> None:
-        """07入队失败时保留证据，即使可靠降落终态已清除ticket。"""
-        if self._landing_pending and self._send(
-            "07", command_id=self._landing_command_id, origin=self._landing_origin
-        ):
-            self._landing_pending = False
+    def _confirm_landing(self) -> None:
+        """已经确认的 07 独立保留原站和命令 ID，重发或重连不覆盖。"""
+        if not self._landing_reported and self._landing_origin is not None:
+            self._pending_landings.append((self._landing_command_id, self._landing_origin))
             self._landing_reported = True
+
+    def _flush_landing(self) -> None:
+        """入队失败时保留已经核实的 07，等待重连。"""
+        while self._pending_landings:
+            command_id, origin = self._pending_landings[0]
+            if not self._send("07", command_id=command_id, origin=origin):
+                return
+            self._pending_landings.popleft()
 
     def observe_result(self, result: CommandResult) -> None:
         """用同一可靠终态驱动 GUI 完成态与上位机 08，杜绝推测完成。"""
         with self._lock:
             if result.command == "land" and result.ticket == self._landing_ticket:
-                if result.success and not self._landing_reported:
-                    self._landing_pending = True
+                if result.success and not result.final:
+                    self._landing_source_id = result.source_id
+                if result.success and result.final:
+                    self._confirm_landing()
                     self._flush_landing()
                 mission = self._mission
                 if (
@@ -382,7 +401,7 @@ class UpstreamStatusProjector:
             self._mission = None
             self._landing_ticket = None
             self._landing_reported = False
-            self._landing_pending = False
+            self._landing_source_id = ""
             self._last_telemetry_at = 0.0
             self._low_power_reported = False
             self._standby_blocked = False

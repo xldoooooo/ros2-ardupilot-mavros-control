@@ -122,6 +122,7 @@ class CommandResults:
             bool(getattr(message, "final", True)),
             int(getattr(message, "waypoint_index", 0)),
             int(getattr(message, "waypoint_count", 0)),
+            str(getattr(message, "source_id", "")),
         )
 
     def record(
@@ -133,6 +134,7 @@ class CommandResults:
         final: bool = True,
         waypoint_index: int = 0,
         waypoint_count: int = 0,
+        source_id: str = "",
     ) -> None:
         """统一保存本地传输错误与远端可靠命令结果。"""
         with self._condition:
@@ -146,6 +148,7 @@ class CommandResults:
                 final,
                 waypoint_index,
                 waypoint_count,
+                source_id,
             )
             self._results.append(result)
             self._ticket_results[ticket] = result
