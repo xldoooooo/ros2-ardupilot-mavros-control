@@ -167,12 +167,16 @@ def test_gate_and_zero_length_visible(camera):
 @pytest.mark.parametrize("enroute", [False, True])
 def test_observe_before_motion_and_recheck_new_frames(camera, enroute):
     """Seeing a moving Tag cannot suppress the arrival action or authorize sampling."""
+    from guided_interfaces.msg import ControlStatus
+
     h = camera
     h.visible = enroute
     assert submit(h).accepted
     h.until(lambda: h.status[-1].tag_search_phase == "enroute" and bool(h.token)
             and h.status[-1].tag_search_seen == enroute)
     assert h.status[-1].target_position.x == 1. and not h.status[-1].calibration_active
+    assert h.status[-1].locked_reference_generator == h.status[-1].active_reference_generator == (
+        ControlStatus.REFERENCE_STEP_POSITION)
     assert not h.starts and not h.captures and not h.clears
     h.visible = False
     h.position_x = 1.
@@ -182,6 +186,8 @@ def test_observe_before_motion_and_recheck_new_frames(camera, enroute):
     phase = "backward" if enroute else "forward"
     h.until(lambda: h.status[-1].tag_search_phase == phase and
             direction * (h.status[-1].target_position.x - 1.) > .02)
+    assert h.status[-1].locked_reference_generator == ControlStatus.REFERENCE_STEP_POSITION
+    assert h.status[-1].active_reference_generator == ControlStatus.REFERENCE_TRAPEZOIDAL_PROFILE
     assert not h.clears and not h.starts and len(h.captures) == 1
     # Follow the generated reference with a measured, stationary end pose.
     h.visible = True
@@ -197,6 +203,8 @@ def test_observe_before_motion_and_recheck_new_frames(camera, enroute):
     assert len(h.starts) == len(h.captures) == len(h.clears) == 1
     assert h.status[-1].waypoint_index == h.status[-1].waypoint_count == 1
     assert h.status[-1].locked_reference_generator == 0
+    h.until(lambda: h.status[-1].tag_search_phase == "sampling")
+    assert h.status[-1].active_reference_generator == ControlStatus.REFERENCE_STEP_POSITION
     assert h.status[-1].target_position.x == pytest.approx(h.position_x)
     # apply=True is pending from job creation, before any image has been processed.
     h.calibration.application_state = h.calibration.APPLICATION_PENDING
@@ -276,3 +284,48 @@ def test_search_obstacle_checks_temporary_target(camera):
     h.until(lambda: "LAND" in h.land_calls)
     assert not h.starts and len(h.captures) == 1
     assert all(s.target_position.x <= .151 for s in h.status if s.calibration_active)
+
+
+@pytest.mark.parametrize("avoidance_node", [PARAMS], indirect=True)
+def test_search_resumes_the_temporary_goal_without_a_second_capture(camera):
+    """Resume the interrupted search without starting a new business leg or visit."""
+    from guided_interfaces.msg import CommandResult, ControlStatus
+
+    h = camera
+    assert submit(h, x=.15, strategy=2).accepted
+    h.position_x = .15
+    h.until(lambda: h.status[-1].tag_search_phase == "observe")
+    h.policy = "blocked"
+
+    def checks():
+        return [req for _, req in h.requests if req.mode == req.CHECK_LINE and req.goal.x == pytest.approx(.25)]
+
+    h.until(lambda: len(checks()) >= 2)
+    h.until(lambda: h.status[-1].tag_search_phase == "forward" and
+            h.status[-1].avoidance_state != ControlStatus.AVOIDANCE_EXECUTING)
+    assert all(req.waypoint_index == 1 for req in checks())
+    assert h.status[-1].target_position.x == pytest.approx(.15, abs=.001)
+    assert len(h.captures) == 1 and not h.land_calls and not h.starts
+
+    h.policy = "clear"
+    h.until(lambda: h.status[-1].tag_search_phase == "forward" and
+            h.status[-1].avoidance_state == ControlStatus.AVOIDANCE_EXECUTING and
+            h.status[-1].target_position.x > .17)
+    status = h.status[-1]
+    assert status.active_reference_generator == status.locked_reference_generator == (
+        ControlStatus.REFERENCE_TRAPEZOIDAL_PROFILE)
+    h.until(lambda: h.status[-1].reference_phase == ControlStatus.REFERENCE_PHASE_COMPLETE)
+    h.position_x = h.status[-1].target_position.x
+    assert h.position_x == pytest.approx(.25)
+    h.until(lambda: h.status[-1].tag_search_phase == "recheck")
+    assert not h.starts
+    h.visible = True
+    h.until(lambda: h.starts and not h.token)
+    h.external_x = h.position_x
+    h.finish_calibration()
+    h.until(lambda: any(r.command == "waypoints" and r.final for r in h.results) and
+            h.status[-1].control_mode == ControlStatus.MODE_HOVER)
+    result, = [r for r in h.results if r.command == "waypoints" and r.final]
+    assert result.status == CommandResult.STATUS_SUCCEEDED
+    assert h.status[-1].waypoint_index == h.status[-1].waypoint_count == 1
+    assert len(h.captures) == len(h.starts) == len(h.clears) == 1 and not h.land_calls
