@@ -1,9 +1,11 @@
 """Exercise durable media transfer, verified ingestion and public-file boundaries locally."""
 
+from contextlib import closing
 import json
 import io
 from ftplib import FTP
 from pathlib import Path
+import sqlite3
 import subprocess
 import time
 
@@ -161,6 +163,75 @@ def test_capacity_keeps_active_and_aircraft_ownership(tmp_path):
     with pytest.raises(ValueError):
         store.update(second_id, path=str(tmp_path / 'outside.mp4'))
     store.close()
+
+
+@pytest.mark.parametrize('failure', ['busy', 'commit', 'nested'])
+def test_recording_publication_preserves_source_on_database_failure(tmp_path, failure):
+    """A competing writer, failed commit or caller-owned transaction cannot lose the clip."""
+    with closing(MediaStore(tmp_path / 'ground', 10000, calibration_file(tmp_path))) as store:
+        record_id = store.create_record('uav002', 'flight')
+        before = store.get(record_id)
+        clip = store.root / 'staging' / f'{record_id}.mkv'
+        clip.write_bytes(b'validated')
+        store.db.execute('PRAGMA busy_timeout=60')
+        with closing(sqlite3.connect(store.root / 'media.sqlite3')) as other:
+            if failure == 'busy':
+                other.execute('BEGIN IMMEDIATE')
+            elif failure == 'commit':
+                def deny_commit(operation, action, *_):
+                    if operation == sqlite3.SQLITE_TRANSACTION and action == 'COMMIT':
+                        return sqlite3.SQLITE_DENY
+                    return sqlite3.SQLITE_OK
+
+                store.db.set_authorizer(deny_commit)
+            else:
+                store.db.execute("INSERT INTO events VALUES ('sentinel', '{}')")
+            with pytest.raises(sqlite3.DatabaseError):
+                store.register_processed(clip, 'uav002', 'flight', record_id=record_id)
+            store.db.set_authorizer(None)
+            assert store.db.in_transaction == (failure == 'nested')
+            assert other.execute('SELECT count(*) FROM events').fetchone() == (0,)
+            if failure == 'nested':
+                assert store.db.execute('SELECT count(*) FROM events').fetchone() == (1,)
+                store.db.rollback()
+        assert store.db.execute('PRAGMA busy_timeout').fetchone() == (60,)
+        assert store.get(record_id) == before and clip.read_bytes() == b'validated'
+        assert not list((store.root / 'public').rglob('*.mkv'))
+        assert store.register_processed(clip, 'uav002', 'flight', record_id=record_id) == record_id
+        assert Path(store.get(record_id)['path']).read_bytes() == b'validated'
+        assert not clip.exists()
+
+
+def test_recording_publication_does_not_overwrite_an_unindexed_file(tmp_path):
+    """An older same-name clip can survive on disk without a matching SQLite row."""
+    with closing(MediaStore(tmp_path / 'ground', 10000, calibration_file(tmp_path))) as store:
+        record_id = store.create_record('uav002', 'flight')
+        existing = store._media_path('public', store.get(record_id), '.mkv')
+        existing.parent.mkdir(parents=True)
+        existing.write_bytes(b'previous')
+        clip = tmp_path / 'outside.mkv'
+        clip.write_bytes(b'new')
+        store.register_processed(clip, 'uav002', 'flight', record_id=record_id)
+        published = Path(store.get(record_id)['path'])
+        assert existing.read_bytes() == b'previous'
+        assert published != existing and published.read_bytes() == b'new'
+        assert not clip.exists()
+
+
+def test_recording_publication_rolls_back_reservation_on_file_error(tmp_path):
+    """A real directory error must leave a retryable input and no phantom recording."""
+    with closing(MediaStore(tmp_path / 'ground', 10000, calibration_file(tmp_path))) as store:
+        clip = tmp_path / 'outside.mkv'
+        clip.write_bytes(b'validated')
+        blocked = store.root / 'public' / 'uav002'
+        blocked.write_bytes(b'occupied')
+        with pytest.raises(OSError):
+            store.register_processed(clip, 'uav002', 'flight')
+        assert not store.records() and not store.db.in_transaction
+        assert clip.read_bytes() == b'validated' and blocked.read_bytes() == b'occupied'
+        blocked.unlink()
+        result = store.register_processed(clip, 'uav002', 'flight')
+        assert Path(store.get(result)['path']).read_bytes() == b'validated'
 
 
 @pytest.mark.integration
