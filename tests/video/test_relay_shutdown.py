@@ -188,6 +188,81 @@ def test_plain_media_service_stop_does_not_signal_a_group(media, monkeypatch):
     killpg.assert_not_called()
 
 
+def test_shutdown_retries_a_stuck_group_between_the_two_worker_drains(monkeypatch, media):
+    """A failed stop retains the writer. Shutdown retries it only after all stop tasks return."""
+    server, writer = Mock(name='server'), Mock(name='writer')
+    monkeypatch.setattr(subprocess, 'Popen', Mock(side_effect=[server, writer]))
+    media.mtx = media._spawn(['server'], 'mediamtx')
+    notice = dict(aircraft_id='uav002', session_id='round')
+    media.session(dict(notice, action='start'))
+    media._start_stream(media.sessions['uav002'])
+    trace = []
+
+    def stop(process, timeout=12, *, relay_group=False):
+        trace.append(('stop', process, timeout, relay_group))
+        if len(trace) == 1:
+            raise OSError('still writing')
+        return ''
+
+    def observe(target, method, label):
+        original = getattr(target, method)
+
+        def run(*args, **kwargs):
+            trace.append((label, *args, kwargs))
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(target, method, run)
+
+    monkeypatch.setattr(ground_media, 'stop_process', stop)
+    observe(media._relay_stops, 'shutdown', 'drain')
+    observe(media.workers, 'shutdown', 'validators')
+    observe(media, '_retry_fragments', 'retry')
+    observe(media.store, 'release_recording', 'release')
+    with media.lock:
+        media.session(dict(notice, action='end'))
+        task = media._archive.stopping('uav002').task
+    task.result(timeout=3)
+    assert writer in media.store._recording_writers
+    media.close()
+    assert trace == [
+        ('stop', writer, 25, True), ('drain', {'wait': True}), ('retry', {}),
+        ('stop', server, 12, False), ('stop', writer, 25, True), ('release', writer, {}),
+        ('validators', {'wait': True}), ('retry', {'errors_only': True}),
+    ]
+    assert writer not in media.store._recording_writers
+
+
+def test_late_group_exit_releases_only_its_aircraft_before_the_next_launch(monkeypatch, media):
+    """A reaped leader alone cannot release the path while its group still owns the file."""
+    writer, other, retry = Mock(pid=10), Mock(pid=11), Mock(pid=12)
+    writer.poll.return_value = -9
+    launch = Mock(side_effect=[writer, other, retry])
+    monkeypatch.setattr(subprocess, 'Popen', launch)
+    group = Mock()
+    monkeypatch.setattr(os, 'killpg', group)
+    monkeypatch.setattr(ground_media, 'stop_process', Mock(side_effect=[OSError('still writing'), '', '']))
+    start = dict(aircraft_id='uav002', session_id='old', action='start')
+    media.session(start)
+    media._start_stream(media.sessions['uav002'])
+    with media.lock:
+        media.session(dict(start, action='end'))
+        task = media._archive.stopping('uav002').task
+    task.result(timeout=3)
+    for aircraft in ('uav002', 'uav003'):
+        media.session(dict(start, aircraft_id=aircraft, session_id='next'))
+        media._start_stream(media.sessions[aircraft])
+    group.assert_called_once_with(10, 0)
+    assert media.sessions['uav002'].relay is None and media.sessions['uav003'].relay is other
+    assert set(media.store._recording_writers) == {writer, other}
+    group.side_effect = ProcessLookupError
+    media._finalize_uploaded_videos()
+    assert set(media.store._recording_writers) == {other}
+    media._start_stream(media.sessions['uav002'])
+    assert media.sessions['uav002'].relay is retry and launch.call_count == 3
+    assert set(media.store._recording_writers) == {other, retry}
+    media._validate_recording = Mock()
+
+
 def _blocked_writer(media):
     """Freeze one close while the test exercises concurrent API calls."""
     entered, release = threading.Event(), threading.Event()
