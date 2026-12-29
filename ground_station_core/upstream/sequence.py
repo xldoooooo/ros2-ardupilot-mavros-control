@@ -74,6 +74,13 @@ class Complete:
     reason: str
 
 
+class Submission(Enum):
+    """空票表示本轮取消，已被抢占的轮次则忽略任何排队结果。"""
+
+    SUPERSEDED = auto()
+    QUEUED = auto()
+
+
 class Action(Enum):
     """由界面在原调用位置执行 I/O，领域对象只选择下一步。"""
 
@@ -123,8 +130,9 @@ class FlightSequence:
         """先退出 pending，再允许打开确认框或嵌套刷新。"""
         self._progress = replace(self._progress, phase="waypoints_submitting")
 
-    def submitted(self, phase: str, ticket: int | None) -> Abort | None:
-        """在发起方确认仍为本轮后，登记真实票据或给出原有取消原因。"""
+    def submitted(self, ticket: int | None) -> Abort | None:
+        """确认成功才从 submitting 进入执行阶段，取消时保留原阶段供失败诊断。"""
+        phase = self.phase.removesuffix("_submitting")
         if ticket is None:
             return Abort({
                 "takeoff": "起飞操作已取消或未进入发送队列",
@@ -133,6 +141,13 @@ class FlightSequence:
             }[phase])
         self._progress = replace(self._progress, phase=phase, ticket=ticket)
         return None
+
+    def rebind_landing(self, ticket: int) -> None:
+        """人工重发 LAND 后只认新票。"""
+        self._progress = replace(self._progress, ticket=ticket)
+
+    def clearing_abnormal(self, ticket: int) -> None:
+        self._progress = replace(self._progress, phase="clear_abnormal", ticket=ticket)
 
     def result(self, result: object) -> Action | Abort | Complete | None:
         """只认本轮票据的可靠终态。LAND 须先把巡检反馈移交给媒体，再清票。"""
@@ -204,6 +219,21 @@ class WaypointsStopped:
 
 
 @dataclass(frozen=True)
+class LinkLanding:
+    """上位机降落状态关联。仅组合巡检的首次关联失败需要终结 0D。"""
+
+    ticket: int
+    command_id: str
+    rebind: bool = False
+    inspection: bool = False
+
+
+@dataclass(frozen=True)
+class Landed:
+    sequence: FlightSequence
+
+
+@dataclass(frozen=True)
 class SequenceEnded:
     kind: str
     ticket: int | None
@@ -211,7 +241,7 @@ class SequenceEnded:
     aborted: bool
 
 
-Notice = Failure | TaskSignal | WaypointsStopped | SequenceEnded
+Notice = Failure | TaskSignal | WaypointsStopped | LinkLanding | Landed | SequenceEnded
 
 
 class StationTask:
@@ -256,8 +286,41 @@ class StationTask:
         self._sequence = FlightSequence(kind, "waypoints_pending", plan)
         return self._sequence
 
+    def submitted(self, sequence: FlightSequence, ticket: int | None) -> Abort | Submission:
+        """确认和排队都可能触发嵌套刷新。即使两轮计划相同，也只能由原轮认领。"""
+        if self._sequence is not sequence:
+            return Submission.SUPERSEDED
+        return sequence.submitted(ticket) or Submission.QUEUED
+
+    def sequence_result(self, result: object) -> Iterator[Notice]:
+        """命令结果投影后交给当前轮。可靠落地先移交媒体、清票，再读取延时策略。"""
+        sequence = self._sequence
+        if sequence is None:
+            return
+        step = sequence.result(result)
+        if isinstance(step, Abort):
+            yield from self.abort(step.reason)
+        elif isinstance(step, Complete):
+            yield from self.complete(step.reason)
+        elif step is Action.LANDED:
+            if sequence.kind == "inspection":
+                self.inspection.finish()
+            sequence.landed()
+            yield Landed(sequence)
+
+    def land_queued(self, ticket: int, *, manual: bool, rebind: bool) -> Iterator[Notice]:
+        """手动降落接管巡检，但已有 LAND 时仅重绑新票，继续原组合。"""
+        sequence = self._sequence
+        if manual and (sequence is None or sequence.phase != "land"):
+            yield from self.interrupt("地面站手动接管", "人工降落")
+        if rebind and sequence is not None and sequence.phase == "land":
+            sequence.rebind_landing(ticket)
+            yield LinkLanding(ticket, sequence.plan.command_id, rebind=True)
+
     def landing_requested(self, command: UpstreamCommand, ticket: int) -> Iterator[Notice]:
         """紧急降落继续跟踪至待机；普通降落在关联后即解除组合。"""
+        yield from self.interrupt("降落指令接管", f"上位机命令 {command.command_no}")
+        yield LinkLanding(ticket, command.command_id)
         if command.action is UpstreamAction.EMERGENCY_LAND:
             yield TaskSignal.BLOCK_STANDBY
             plan = ExecutionPlan(

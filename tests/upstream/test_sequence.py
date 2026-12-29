@@ -14,8 +14,8 @@ from ground_station_core.upstream.inspection import Failure, interruption_reason
 from ground_station_core.upstream.models import UpstreamAction, UpstreamCommand
 from ground_station_core.upstream.route_adapter import AdaptedRoute
 from ground_station_core.upstream.sequence import (
-    Abort, Action, CommandState, Complete, ExecutionPlan, FlightSequence, Progress, SequenceEnded,
-    StationTask, TaskSignal, WaypointsStopped,
+    Abort, Action, CommandState, Complete, ExecutionPlan, FlightSequence, Landed, LinkLanding, Progress, SequenceEnded,
+    StationTask, Submission, TaskSignal, WaypointsStopped,
 )
 from ground_station_core.waypoint_io import Waypoint
 
@@ -71,7 +71,7 @@ def test_frozen_plan_survives_nested_approval_and_terminal_result_events():
     gates = SimpleNamespace(waypoint_send=True, hover=False, land=True)
     plan = ExecutionPlan(command_id="run", staged_command_id="", coordinate_frame="odom")
     seq = FlightSequence("inspection", "takeoff", plan)
-    assert seq.submitted("takeoff", 7) is None
+    assert seq.submitted(7) is None
     start = seq.progress
     with pytest.raises(FrozenInstanceError):
         seq.plan.command_id = "old"
@@ -88,13 +88,13 @@ def test_frozen_plan_survives_nested_approval_and_terminal_result_events():
     assert seq.drive(snapshot, gates, countdown=False, now=1) is Action.WAYPOINTS
     seq.begin_waypoints()
     assert seq.drive(snapshot, gates, countdown=False, now=2) is None
-    assert seq.submitted("waypoints", 8) is None
+    assert seq.submitted(8) is None
     assert seq.result(CommandResult(4, 8, "waypoints", True, "完成")) is None
     assert seq.progress == Progress("inspection", "land_pending")
     assert seq.drive(snapshot, gates, countdown=False, now=3) is Action.LAND
     assert seq.drive(snapshot, gates, countdown=False, now=3) is None
-    assert seq.submitted("land", 9) is None
-    assert seq.submitted("land", 10) is None
+    assert seq.submitted(9) is None
+    seq.rebind_landing(10)
     assert seq.result(CommandResult(5, 9, "land", False, "已重发")) is None
     assert seq.result(CommandResult(6, 10, "land", True, "完成")) is Action.LANDED
     assert seq.progress == Progress("inspection", "land", 10)
@@ -115,9 +115,9 @@ def test_frozen_plan_survives_nested_approval_and_terminal_result_events():
 ])
 def test_queue_cancellation_and_reliable_failure_keep_reason(phase, pending, reason):
     seq = FlightSequence("inspection", pending, ExecutionPlan())
-    assert seq.submitted(phase, None) == Abort(reason)
+    assert seq.submitted(None) == Abort(reason)
     assert seq.progress == Progress("inspection", pending)
-    assert seq.submitted(phase, 7) is None
+    assert seq.submitted(7) is None
     assert seq.result(CommandResult(1, 7, phase, False, "拒绝")) == Abort(f"{phase} 阶段失败：拒绝")
 
 
@@ -129,7 +129,7 @@ def test_return_waits_for_hover_and_only_checks_hangar_on_next_refresh():
     gates.hover = True
     assert seq.drive(snapshot, gates, countdown=False, now=1) is Action.WAYPOINTS
     seq.begin_waypoints()
-    seq.submitted("waypoints", 3)
+    seq.submitted(3)
     seq.mark_abnormal()
     assert seq.progress == Progress("abnormal", "waypoints", 3)
     seq.result(CommandResult(1, 3, "waypoints", True, "完成"))
@@ -143,7 +143,7 @@ def test_return_waits_for_hover_and_only_checks_hangar_on_next_refresh():
     assert seq.hangar_checked(VehicleSnapshot(), in_hangar=True, mode="hardware") == Complete(
         "已降落且位于机库阈值内"
     )
-    seq.submitted("clear_abnormal", 5)
+    seq.clearing_abnormal(5)
     assert seq.result(CommandResult(2, 5, "clear_abnormal", True, "完成")) == Complete(
         "异常已清除，允许发送待机 01"
     )
@@ -198,7 +198,7 @@ def test_ownership_is_consumed_before_feedback_and_ticket_released_afterwards(st
     seq.begin_waypoints()
     task.queued("waypoints")
     task.bind_waypoints(7)
-    seq.submitted("waypoints", 7)
+    seq.submitted(7)
     assert list(task.reject(stage, "忙")) == [Failure(stage, "航线未被接受", "忙", False)]
     assert list(task.reject(run, "重复")) == []
     effects = task.interrupt("地面站手动接管", "人工悬停")
@@ -288,3 +288,57 @@ def test_countdown_stops_on_connection_authority_or_session_change():
     for change in (dict(mode="simulation"), dict(shutting_down=True), dict(environment_active=False)):
         assert not countdown.active(snapshot, **(session | change))
     assert [countdown.remaining(t) for t in (10, 11, 12.99, 13, 14)] == [3, 2, 1, 0, 0]
+
+
+def test_nested_approval_cannot_commit_an_old_round_with_the_same_plan(staged_task):
+    task, _, run, _ = staged_task
+    plan = ExecutionPlan(command_id="run")
+    original = task.begin_inspection(run, plan)
+    assert list(task.abort("取消"))[-1] == SequenceEnded("inspection", None, "取消", True)
+    current = task.begin_inspection(run, plan)
+    assert task.submitted(original, None) is Submission.SUPERSEDED
+    assert task.submitted(original, 2) is Submission.SUPERSEDED
+    assert original.ticket is None and current.ticket is None
+    assert task.submitted(current, 3) is Submission.QUEUED
+    assert current.ticket == 3
+    assert list(task.sequence_result(CommandResult(1, 2, "takeoff", False, "迟到"))) == []
+    assert task.sequence is current and task.inspection.state.command is run
+
+
+def test_reliable_landing_hands_failure_ownership_to_media_before_standby(staged_task):
+    task, _, run, _ = staged_task
+    seq = task.begin_inspection(run, ExecutionPlan(command_id="run"))
+    assert task.submitted(seq, 1) is Submission.QUEUED
+    assert list(task.sequence_result(CommandResult(1, 1, "takeoff", True, "完成"))) == []
+    seq.begin_waypoints()
+    assert task.submitted(seq, 2) is Submission.QUEUED
+    assert list(task.sequence_result(CommandResult(2, 2, "waypoints", True, "完成"))) == []
+    assert seq.drive(VehicleSnapshot(armed=True), SimpleNamespace(land=True), countdown=False, now=1) is Action.LAND
+    assert task.submitted(seq, 3) is Submission.QUEUED
+    assert list(task.land_queued(4, manual=True, rebind=True)) == [LinkLanding(4, "run", rebind=True)]
+    assert list(task.sequence_result(CommandResult(3, 3, "land", True, "旧票"))) == []
+    assert task.inspection.state.command is run
+    assert list(task.sequence_result(CommandResult(4, 4, "land", True, "完成"))) == [Landed(seq)]
+    assert seq.progress == Progress("inspection", "standby")
+    assert task.inspection.state.command is None
+    assert list(task.observe(VehicleSnapshot())) == []
+    assert list(task.complete("待机")) == [
+        TaskSignal.RELEASE_STANDBY, SequenceEnded("inspection", None, "待机", False),
+    ]
+
+
+def test_emergency_landing_blocks_before_owning_the_ticket_and_preserves_alarm(staged_task):
+    task, stage, run, _ = staged_task
+    emergency = replace(run, action=UpstreamAction.EMERGENCY_LAND, command_no="07")
+    effects = task.landing_requested(emergency, 9)
+    assert next(effects) == Failure(stage, "降落指令接管", "上位机命令 07", True)
+    assert next(effects) is TaskSignal.RELEASE_STANDBY
+    assert next(effects) == LinkLanding(9, run.command_id)
+    assert next(effects) is TaskSignal.BLOCK_STANDBY
+    assert task.sequence is None
+    assert list(effects) == []
+    assert task.sequence.progress == Progress("emergency", "land", 9)
+    assert task.abnormal_handled()
+    assert task.sequence.progress == Progress("abnormal", "land", 9)
+    assert list(task.session_ended("断开", "清理")) == []
+    assert not task.abnormal_handled() and task.sequence is None

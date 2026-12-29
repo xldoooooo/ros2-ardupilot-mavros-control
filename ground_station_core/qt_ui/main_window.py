@@ -80,8 +80,8 @@ from ..upstream import admission
 from ..upstream.inspection import Failure
 from ..upstream.route_adapter import AdaptedRoute, adapt_route
 from ..upstream.sequence import (
-    Abort, Action, Complete, ExecutionPlan, FlightSequence, Notice, SequenceEnded,
-    StationTask, TaskSignal, WaypointsStopped,
+    Abort, Action, Complete, ExecutionPlan, FlightSequence, Landed, LinkLanding, Notice, SequenceEnded,
+    StationTask, Submission, TaskSignal, WaypointsStopped,
 )
 from ..waypoint_io import (
     WaypointCollection,
@@ -1473,11 +1473,6 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
             if ticket is None:
                 self._reject_upstream_command(command, "降落操作已取消或未进入发送队列")
                 return
-            self._apply_task_notices(self._task.interrupt("降落指令接管", f"上位机命令 {command.command_no}"))
-            try:
-                self._upstream.begin_landing(ticket, command.command_id)
-            except Exception as exc:
-                self._events.warn("upstream", f"降落状态关联失败：{exc}")
             self._apply_task_notices(self._task.landing_requested(command, ticket))
             self._refresh()
             return
@@ -1562,11 +1557,7 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
         self._set_standby_blocked(True)
 
         ticket = self._takeoff(refresh_after_queue=False, upstream=True)
-        if self._upstream_sequence is not sequence:
-            return
-        if abort := sequence.submitted("takeoff", ticket):
-            self._abort_upstream_sequence(abort.reason)
-            self._refresh()
+        if not self._accept_sequence_ticket(sequence, ticket):
             return
         self._events.info(
             "upstream",
@@ -1700,10 +1691,7 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
             tag_search=plan.tag_search,
             upstream=True,
         )
-        if self._upstream_sequence is not sequence:
-            return
-        if abort := sequence.submitted("waypoints", ticket):
-            self._abort_upstream_sequence(abort.reason)
+        if not self._accept_sequence_ticket(sequence, ticket):
             return
         mission_kind = "inspection" if sequence.kind == "inspection" else "return"
         try:
@@ -1730,31 +1718,14 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
         )
         self._refresh()
 
-    def _observe_upstream_sequence_result(self, result: object) -> None:
-        """仅用当前阶段 ticket 的可靠终态推进下一阶段。"""
-        sequence = self._upstream_sequence
-        if sequence is None:
-            return
-        action = sequence.result(result)
-        if isinstance(action, Abort):
-            self._abort_upstream_sequence(action.reason)
-        elif isinstance(action, Complete):
-            self._apply_task_notices(self._task.complete(action.reason))
-        elif action is Action.LANDED:
-            if sequence.kind == "inspection":
-                # 投影器已消费可靠落地结果，后续只由媒体队列发 08 或 0D。
-                self._task.inspection.finish()
-            sequence.landed()
-            delay = (
-                self._upstream.standby_policy.inspection_delay_seconds
-                if sequence.kind == "inspection"
-                else 0.0
-            )
-            sequence.wait_until(time.monotonic() + delay)
-            self._events.info(
-                "upstream",
-                f"{sequence.kind} 已降落，待机判定将在 {delay:.1f} s 后开放",
-            )
+    def _accept_sequence_ticket(self, sequence: FlightSequence, ticket: int | None) -> bool:
+        """只对本轮实际排队的操作关联后续状态；被抢占的旧弹窗不再更新界面。"""
+        result = self._task.submitted(sequence, ticket)
+        if isinstance(result, Abort):
+            self._abort_upstream_sequence(result.reason)
+            if sequence.phase == "takeoff":
+                self._refresh()
+        return result is Submission.QUEUED
 
     def _drive_upstream_sequence(self, snapshot: VehicleSnapshot) -> None:
         """在每次权威快照刷新后驱动已就绪但尚未下发的阶段。"""
@@ -1768,17 +1739,9 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
             self._submit_sequence_waypoints(sequence)
         elif action is Action.LAND:
             ticket = self._land(refresh_after_queue=False, upstream=True)
-            if self._upstream_sequence is not sequence:
+            if not self._accept_sequence_ticket(sequence, ticket):
                 return
-            if abort := sequence.submitted("land", ticket):
-                self._abort_upstream_sequence(abort.reason)
-                return
-            try:
-                self._upstream.begin_landing(ticket, sequence.plan.command_id)
-            except Exception as exc:
-                self._events.warn("upstream", f"降落状态关联失败：{exc}")
-                if sequence.kind == "inspection":
-                    self._apply_task_notices(self._task.fail("降落状态关联失败", str(exc)))
+            self._link_landing(LinkLanding(ticket, sequence.plan.command_id, inspection=sequence.kind == "inspection"))
             self._refresh()
             return
         elif action is Action.CHECK_HANGAR:
@@ -1793,11 +1756,21 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
             # 未来必须在此叠加机库硬件确认后才允许清除。
             ticket = self._ros.request_clear_abnormal()
             self._task.queued("clear_abnormal")
-            sequence.submitted("clear_abnormal", ticket)
+            sequence.clearing_abnormal(ticket)
             self._events.info("upstream", "已入库并请求清除无人机异常状态")
             return
         if isinstance(action, Complete):
             self._apply_task_notices(self._task.complete(action.reason))
+
+    def _link_landing(self, link: LinkLanding) -> None:
+        """保持重发、外部接管与组合降落的错误处理差异。"""
+        try:
+            self._upstream.begin_landing(link.ticket, link.command_id)
+        except Exception as exc:
+            reason = "降落状态重绑失败" if link.rebind else "降落状态关联失败"
+            self._events.warn("upstream", f"{reason}：{exc}")
+            if link.inspection:
+                self._apply_task_notices(self._task.fail(reason, str(exc)))
 
     def _set_standby_blocked(self, blocked: bool) -> None:
         """待机投影失败时只提示，不阻断原有操作。"""
@@ -1819,6 +1792,19 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
                 self.workspace.invalidate("点号及照片映射已失效")
             elif isinstance(notice, WaypointsStopped):
                 self.waypoints.set_result(notice.summary, running=False)
+            elif isinstance(notice, LinkLanding):
+                self._link_landing(notice)
+            elif isinstance(notice, Landed):
+                sequence = notice.sequence
+                delay = (
+                    self._upstream.standby_policy.inspection_delay_seconds
+                    if sequence.kind == "inspection"
+                    else 0.0
+                )
+                sequence.wait_until(time.monotonic() + delay)
+                self._events.info(
+                    "upstream", f"{sequence.kind} 已降落，待机判定将在 {delay:.1f} s 后开放",
+                )
             elif isinstance(notice, SequenceEnded):
                 if notice.aborted:
                     message = f"{notice.kind} 组合已终止：{notice.reason}"
@@ -2104,17 +2090,7 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
             self._events.info("operator", "仿真模式请求发送 LAND")
         self._task.queued("land")
         ticket = self._ros.request_land()
-        sequence = self._upstream_sequence
-        if not upstream and (sequence is None or sequence.phase != "land"):
-            self._apply_task_notices(self._task.interrupt("地面站手动接管", "人工降落"))
-        if refresh_after_queue and sequence is not None and sequence.phase == "land":
-            # 人工重发会让机载端的新 LAND ticket 覆盖旧 ticket；组合锁
-            # 必须同步重绑，否则解除武装后仍会永久等待已失效的终态。
-            sequence.submitted("land", ticket)
-            try:
-                self._upstream.begin_landing(ticket, sequence.plan.command_id)
-            except Exception as exc:
-                self._events.warn("upstream", f"降落状态重绑失败：{exc}")
+        self._apply_task_notices(self._task.land_queued(ticket, manual=not upstream, rebind=refresh_after_queue))
         self.activity_banner.set_message("降落请求已发送，等待机载确认…", LogLevel.WARN, state="busy")
         if refresh_after_queue:
             self._refresh()
@@ -2764,7 +2740,7 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
                 self._upstream.observe_result(result)
             except Exception as exc:
                 self._events.warn("upstream", f"命令结果投影异常：{exc}")
-            self._observe_upstream_sequence_result(result)
+            self._apply_task_notices(self._task.sequence_result(result))
             if result.command == "waypoints" and not stale_waypoint_result:
                 running = result.success and not result.final
                 if result.final:
