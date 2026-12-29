@@ -352,8 +352,8 @@ def test_explicit_bridge_and_identity_fallback_are_visible(checkout):
     assert result.returncode == 1 and "0.0.1" in result.stderr and "1.2.3" in result.stderr
 
 
-def check_onboard_start(root, **extra):
-    """Run the actual --check entry with synthetic overlays, a fake serial file and no ROS."""
+def check_onboard_start(root, *, standalone_mavros=False, **extra):
+    """Run --check or the standalone MAVROS entry with synthetic overlays and a fake serial file."""
     for library in ("odin_runtime.bash", "project_config.bash"):
         shutil.copyfile(ROOT / "scripts/lib" / library, root / "scripts/lib" / library)
     write(root / "config/aircraft/simulation/odin/odom.yaml", "custom_map_mode: 0\n")
@@ -365,13 +365,23 @@ def check_onboard_start(root, **extra):
     packages = [package(root, name) for name in ("guided_interfaces", "onboard_control")]
     packages += [package(root, name, install="old/install") for name in ("extnav_bridge", "mavros")]
     driver = package(root, "odin_ros_driver", install="drivers/odin/install")
-    write(root / "ros/jazzy/setup.bash", "export ROS_DISTRO=jazzy\n")
+    entry = [ROOT / "scripts/onboard/start_onboard_control.sh", "--check"]
+    underlay = "export ROS_DISTRO=jazzy\n"
+    if standalone_mavros:
+        entry = [ROOT / "scripts/onboard/components/start_mavros.sh"]
+        # Only record the package observed by the launch child. Never probe a clock or serial link.
+        underlay += '''
+ros2() { [[ "$1" == launch ]] && runtime_package_prefix mavros > "$HOME/actual-mavros"; }
+runtime_ensure_mavros_timesync() { :; }
+'''
+    write(root / "ros/jazzy/setup.bash", underlay)
     write(root / "install/setup.bash", 'export AMENT_PREFIX_PATH="$PACKAGES:$AMENT_PREFIX_PATH"\n')
     # Model a later overlay reintroducing an older dependency after bridge selection.
     write(driver.parent / "local_setup.bash",
-          'export AMENT_PREFIX_PATH="$DRIVER:$LATE_PREFIX:$AMENT_PREFIX_PATH"\n')
+          'export AMENT_PREFIX_PATH="$DRIVER:$LATE_PREFIX:$AMENT_PREFIX_PATH"\n'
+          'runtime_package_prefix mavros > "$HOME/actual-mavros"\n')
     result = subprocess.run(
-        ["/bin/bash", ROOT / "scripts/onboard/start_onboard_control.sh", "--check"],
+        ["/bin/bash", *entry],
         cwd=root, capture_output=True, text=True,
         env={"HOME": str(root), "PATH": f"{binary}:/usr/bin:/bin", "ONBOARD_WORKSPACE": str(root),
              "MAVROS_FCU_DEVICE": str(root / "serial"), "ROS_INSTALL_ROOT": str(root / "ros"),
@@ -379,6 +389,44 @@ def check_onboard_start(root, **extra):
     )
     assert not (root / "launched").exists()
     return result
+
+
+@pytest.mark.parametrize("standalone", [False, True])
+@pytest.mark.parametrize("scenario", ["default", "listed", "no-op"])
+def test_mavros_selected_by_both_launchers(checkout, standalone, scenario):
+    """A configured fix must win even if its colcon hook skips an already listed prefix."""
+    original = checkout / "old/install/mavros"
+    selected = package(checkout, "mavros", install="fixed/install")
+    setup = selected.parent / "local_setup.bash"
+    write(setup, ":\n" if scenario == "no-op" else '''
+case ":${AMENT_PREFIX_PATH}:" in
+    *":${SELECTED}:"*) ;;
+    *) export AMENT_PREFIX_PATH="$SELECTED:$AMENT_PREFIX_PATH" ;;
+esac
+''')
+    result = check_onboard_start(
+        checkout, standalone_mavros=standalone, AMENT_PREFIX_PATH=f"{original}:{selected}",
+        SELECTED=str(selected), MAVROS_OVERLAY_SETUP="" if scenario == "default" else str(setup),
+    )
+    observed = checkout / "actual-mavros"
+    if scenario == "no-op":
+        assert result.returncode != 0 and "mavros" in result.stderr
+        assert not observed.exists()
+    else:
+        assert result.returncode == 0, result.stderr
+        assert observed.read_text().strip() == str(original if scenario == "default" else selected)
+
+
+def test_start_checks_explicit_mavros_after_odin(checkout):
+    """The driver overlay cannot reselect an old MAVROS after the fix was loaded."""
+    selected = package(checkout, "mavros", install="fixed/install")
+    setup = selected.parent / "local_setup.bash"
+    write(setup, 'export AMENT_PREFIX_PATH="$SELECTED:$AMENT_PREFIX_PATH"\n')
+    old = checkout / "old/install/mavros"
+    result = check_onboard_start(checkout, SELECTED=str(selected), MAVROS_OVERLAY_SETUP=str(setup),
+                                 LATE_PREFIX=str(old))
+    assert (checkout / "actual-mavros").read_text().strip() == str(old)
+    assert result.returncode != 0 and str(old) in result.stderr
 
 
 def test_start_keeps_visible_bridge_without_override(checkout):
