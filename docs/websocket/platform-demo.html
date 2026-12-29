@@ -86,7 +86,7 @@ aside button:hover{color:white;background:#ffffff0d}
 .map .home{cursor:pointer}
 .map .home:hover{filter:brightness(1.15)}
 .maplabel{position:absolute;top:16px;left:18px;display:flex;flex-direction:column;align-items:flex-start;gap:2px;pointer-events:none}
-.maplabel span{font-size:13px;font-weight:550;color:#415674}
+.maplabel span{font-size:13px;font-weight:550;color:#415674;max-width:13em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .maplabel small{font-size:12px;color:var(--sub)}
 .compass{position:absolute;right:19px;top:14px;font:600 11px/1.4 sans-serif;color:#6b7f9a;display:grid;justify-items:center;gap:3px}
 .legend{padding:13px 18px;gap:19px;font-size:12px;color:#4c617d;flex-wrap:wrap}
@@ -102,14 +102,18 @@ aside button:hover{color:white;background:#ffffff0d}
 .routes-head h2{font-size:19px}
 .routes-head span.mono{font-size:13px;font-weight:500}
 .routes-head .sub{margin-top:6px}
-.route-list{display:grid;gap:9px}
+.route-list{display:grid;gap:9px;max-height:345px;overflow:auto;scrollbar-width:thin}
 .route-option{width:100%;text-align:left;border:1px solid #dae3ef;padding:12px 10px;border-radius:9px;gap:12px;justify-content:start}
 .route-option:hover{background:#f6f9ff}
 .route-option[aria-pressed=true]{border-color:#3171f0;background:#f1f6ff;box-shadow:inset 0 0 0 .5px #3171f0}
 .route-option[aria-pressed=true] b{color:#1853cf}
 .thumb{width:53px;height:44px;background:#f1f5fa;border-radius:6px}
 .route-option[aria-pressed=true] .thumb{background:#e1ebff}
-.route-option b{display:flex;align-items:center;gap:7px;font-size:14px}
+.route-option b{display:flex;align-items:center;gap:7px;font-size:14px;overflow-wrap:anywhere}
+.pending-route{justify-content:space-between;text-align:left;overflow-wrap:anywhere;background:#fff7e9;color:#814819;border-radius:7px;padding:10px 12px;font-size:13px}
+.pending-route .row{gap:4px;white-space:nowrap}
+.pending-route small{color:inherit;display:block;font-size:12px}
+.route-pill{overflow-wrap:anywhere;text-align:left}
 .route-option small{display:block;font-size:12px;margin-top:6px;font-weight:400}
 .version{font-size:11px;color:#5b7190;font-weight:550}
 .radio{flex-shrink:0;margin-left:auto;width:15px;height:15px;border:1px solid #c3d0e0;border-radius:50%;background:white}
@@ -168,8 +172,30 @@ dialog .box-head{padding:16px 22px;border-bottom:1px solid var(--rule)}
 .pair{display:grid;grid-template-columns:1fr 1fr;gap:15px}
 .notice{color:#365787;font-size:13px;background:#eff5ff;padding:12px 14px;border-radius:7px;line-height:1.65}
 .notice.error{background:#fff1ea;color:#9d431c}
-.dialog-foot{display:flex;justify-content:flex-end;align-items:center;gap:10px;padding:16px 22px;border-top:1px solid var(--rule)}
+.dialog-foot{display:flex;justify-content:flex-end;align-items:center;gap:10px;padding:16px 22px;border-top:1px solid var(--rule);background:white}
 .dialog-foot .link{margin-right:auto}
+dialog:has(.route-editor){width:min(940px,96%)}
+@media screen{
+ dialog:has(.route-editor) .dialog-foot{position:sticky;bottom:0}
+}
+.route-editor{display:grid;grid-template-columns:minmax(0,1.9fr) minmax(236px,1fr);gap:22px}
+.route-editor section{display:flex;flex-direction:column;gap:13px;min-width:0}
+.route-editor p{font-size:13px;color:var(--sub);line-height:1.7}
+.route-editor .actions{gap:13px;font-size:13px;flex-wrap:wrap}
+.route-editor h3{overflow-wrap:anywhere}
+.route-canvas{border-radius:9px;border:1px solid var(--rule);background:#f5f9ff}
+.route-canvas svg{width:100%}
+#drawing svg{cursor:crosshair;touch-action:manipulation}
+.route-editor .notice{margin-top:auto}
+.route-editor .steps{gap:15px;display:grid}
+.steps b{display:block;margin-bottom:3px}
+.route-editor .actions button:disabled{opacity:.4}
+@media screen and (max-width:760px){
+ .route-editor{grid-template-columns:1fr;gap:16px}
+ .route-editor section{gap:9px}
+ .route-editor .steps{gap:7px}
+ .route-editor .notice{margin:0}
+}
 .parameters{display:grid;gap:10px;grid-template-columns:repeat(2,minmax(0,1fr))}
 .parameters div{display:grid;gap:3px;overflow-wrap:anywhere}
 .parameters small{font-size:12px}
@@ -236,6 +262,8 @@ pre{background:#132943;color:#d2efed;padding:14px;font-size:12px;line-height:1.6
  .toast{width:90%;text-align:center}.dialog-body select{max-width:100%}
  .pair>*{min-width:0}tr{grid-template-columns:1fr 1fr}
  .dialog-body .mono{font-size:11px}.log-item{gap:5px;font-size:12px}.log-item i{flex-shrink:0}
+ dialog:has(.route-editor) .dialog-foot{font-size:13px;padding:10px;gap:7px}
+ dialog:has(.route-editor) .dialog-foot .btn{padding-inline:7px}
  .dialog-body .notice{overflow-wrap:anywhere}.dialog-body .parameters{font-size:13px}
  .legend{gap:10px}.route-option{padding-inline:10px;gap:9px}
 }
@@ -299,6 +327,8 @@ function ico(which,n=18){
  return `<svg aria-hidden="true" width="${n}" height="${n}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${symbols[which]}</svg>`;
 }
 const button=(act,id,title,cls='',attr='')=>`<button type="button" data-act="${act}" data-id="${id}" class="${cls}" ${attr}>${title}</button>`;
+// 输入的航线名称仅作为文本进入卡片、表格和下拉列表。
+const escapeText=value=>value.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
 const badge=(title,tone='')=>`<span class="tag ${tone}"><i class="dot"></i>${title}</span>`;
 const fmt=n=>String(n).padStart(2,'0');
 // 工厂用于平台归组，车间编号在不同工厂间保持唯一。
@@ -307,7 +337,7 @@ const workshops={
  'FY-W01':'1 号车间','FY-W02':'2 号车间','FY-W03':'3 号车间',
  'JD-W01':'1 号车间','JD-W02':'2 号车间'
 };
-// 航线由现场分站发布，平台只选择已发布版本。最后一项指定示意图的路径形状。
+// 航线由现场分站发布，最后一项为预设形状编号或手绘的示意点数组。
 const stations=[
  {id:'ST001',scene:'FY-W01',name:'西区地面站',routes:[['R001','日常巡检',3,8,0],['R003','北侧苗床巡检',2,5,1],['R004','通道巡检',1,4,2]]},
  {id:'ST003',scene:'FY-W01',name:'东区地面站',routes:[['R005','东区全线巡检',2,9,0],['R006','东侧苗床巡检',1,6,1]]},
@@ -343,6 +373,10 @@ let plans=[
  {id:4,station:'ST007',route:'R012',time:'08:00',date:dateAt(1),cycle:'once',active:false}
 ];
 let serial=201;
+// 演示内统一分配新编号，待确认的线路与可派单清单分开保留。
+let nextRoute=Math.max(...stations.flatMap(s=>s.routes.map(r=>Number(r[0].slice(1)))))+1;
+const pendingRoutes=new Map();
+let drawing=[];
 const live=id=>tasks.find(t=>t.station===id&&['accepted','running'].includes(t.state));
 function stationStatus(s){
  if(s.maintenance)return badge('维护中','orange');
@@ -355,6 +389,7 @@ function notify(text){
 
 // 坐标只供 SVG 预览。每条航线的预览、缩略图和点位数共用同一组示意点。
 function pathFor(s,r){
+ if(Array.isArray(r[4]))return r[4];
  const both=inRoom(s.scene).length>1;
  const west=[22,99,176,253],east=[397,474,551,628];
  const lanes=both?(inRoom(s.scene)[0]===s?west:east):[...west,...east];
@@ -365,42 +400,45 @@ function pathFor(s,r){
 }
 function thumbnail(s,r,on){
  const pts=pathFor(s,r), xs=pts.map(p=>p[0]),ys=pts.map(p=>p[1]);
- const scale=(v,values)=> (v-Math.min(...values))/(Math.max(...values)-Math.min(...values));
+ const scale=(v,values)=>Math.max(...values)===Math.min(...values) ? 0.5 : (v-Math.min(...values))/(Math.max(...values)-Math.min(...values));
  const dots=pts.map(([x,y])=>[8+37*scale(x,xs),8+28*scale(y,ys)]);
  return `<svg class="thumb" viewBox="0 0 53 44" aria-hidden="true" stroke="${on?'#2563e7':'#768ba9'}" stroke-width="1.6" fill="white" stroke-linejoin="round">
  <polyline points="${dots.join(' ')}" fill="none"/>${dots.map(([x,y])=>`<circle cx="${x}" cy="${y}" r="1.85"/>`).join('')}</svg>`;
 }
 
 // 将同一车间投影为立体图或平面图。场地和站点标记均为演示数据。
-function layoutMap(){
- const project=([x,y,z=0])=>flat?[122+1.04*x,24+y]:[43+1.03*x+.43*y,168-.17*x+.68*y-z];
+function layoutMap(preview=null){
+ // 对话框和调度图同时可见，需要独立的 SVG 图案引用。
+ const prefix=preview===null?'':'preview-';
+ const topView=preview!==null||flat;
+ const project=([x,y,z=0])=>preview!==null?[x,y]:topView?[122+1.04*x,24+y]:[43+1.03*x+.43*y,168-.17*x+.68*y-z];
  const pts=points=>points.map(project).join(' ');
  const poly=(points,color,stroke='none',w=1)=>`<polygon points="${pts(points)}" fill="${color}" stroke="${stroke}" stroke-width="${w}" stroke-linejoin="round"/>`;
  const edge=(a,b,color,w=1,dash='')=>`<polyline points="${pts([a,b])}" fill="none" stroke="${color}" stroke-width="${w}" stroke-dasharray="${dash}"/>`;
  const rect=(x,y,w,h,z,color,border)=>poly([[x,y,z],[x+w,y,z],[x+w,y+h,z],[x,y+h,z]],color,border);
  function block(x,y,w,d,z,top,front,side){
-  return (flat?'':poly([[x,y],[x,y+d],[x,y+d,z],[x,y,z]],side)+poly([[x,y+d],[x+w,y+d],[x+w,y+d,z],[x,y+d,z]],front))
+  return (topView?'':poly([[x,y],[x,y+d],[x,y+d,z],[x,y,z]],side)+poly([[x,y+d],[x+w,y+d],[x+w,y+d,z],[x,y+d,z]],front))
    +rect(x,y,w,d,z,top,'#ffffffac');
  }
- let art=`<svg viewBox="0 0 930 476" role="group" aria-label="${titleOf(current)}航线示意图">
+ let art=`<svg viewBox="${preview!==null?'-15 -15 680 454':'0 0 930 476'}" role="group" aria-label="${titleOf(current)}航线示意图">
  <defs>
-  <linearGradient id="floor" x2=".35" y2="1"><stop stop-color="#e1ebf5"/><stop offset="1" stop-color="#d6e3f0"/></linearGradient>
-  <linearGradient id="rear" x2="0" y2="1"><stop stop-color="#f9fcff"/><stop offset="1" stop-color="#b4cbe2"/></linearGradient>
-  <pattern id="plants" patternUnits="userSpaceOnUse" width="18" height="22">
+  <linearGradient id="${prefix}floor" x2=".35" y2="1"><stop stop-color="#e1ebf5"/><stop offset="1" stop-color="#d6e3f0"/></linearGradient>
+  <linearGradient id="${prefix}rear" x2="0" y2="1"><stop stop-color="#f9fcff"/><stop offset="1" stop-color="#b4cbe2"/></linearGradient>
+  <pattern id="${prefix}plants" patternUnits="userSpaceOnUse" width="18" height="22">
    <rect width="18" height="22" fill="#438761"/><path d="M0 0h3v22H0" fill="#256d55"/>
    <g fill="#67b37c"><ellipse cx="8" cy="14" rx="8" ry="6"/><ellipse cx="14" cy="4" rx="6" ry="5"/></g>
    <path d="M6 0q9 2 5 9Q2 9 6 0m7 16q4-8 5-5v5z" fill="#96d889"/>
    <path d="M2 12q5-5 10-1l-5 3zM7 17l8-1-1 5z" fill="#398f62"/><circle cx="6" cy="16" r="1.6" fill="#ff9175"/>
   </pattern>
-  <g id="tray"><rect width="42" height="80" rx="3" fill="#eff8fe" stroke="#a5bbcc"/>
-   <rect x="3" y="3" width="36" height="74" rx="1.5" fill="url(#plants)"/>
+  <g id="${prefix}tray"><rect width="42" height="80" rx="3" fill="#eff8fe" stroke="#a5bbcc"/>
+   <rect x="3" y="3" width="36" height="74" rx="1.5" fill="url(#${prefix}plants)"/>
    <path d="M21 2v76" stroke="#ebf5e1" stroke-width="1.7"/></g>
  </defs>`;
- art+=rect(-8,0,670,420,-10,'#c5d5e67a')+block(-5,-5,660,420,9,'url(#floor)','#a5bcd1','#93acc4');
+ art+=rect(-8,0,670,420,-10,'#c5d5e67a')+block(-5,-5,660,420,9,`url(#${prefix}floor)`,'#a5bcd1','#93acc4');
  for(let i=0;i<=650;i+=25)art+=edge([i,0,9],[i,410,9],'#c7d8e6',.75);
  for(let j=0;j<=410;j+=25)art+=edge([0,j,9],[650,j,9],'#c7d8e6',.75);
- if(!flat){
-  art+=poly([[0,0,9],[650,0,9],[650,0,51],[0,0,51]],'url(#rear)','#a3bbd0');
+ if(!topView){
+  art+=poly([[0,0,9],[650,0,9],[650,0,51],[0,0,51]],`url(#${prefix}rear)`,'#a3bbd0');
   art+=poly([[0,0,9],[0,410,9],[0,410,51],[0,0,51]],'#bfd5e7bd','#a3bbd0');
   for(let i=0;i<=650;i+=50){
    art+=edge([i,0,51],[i,0,9],'#94aec5',3);
@@ -418,16 +456,17 @@ function layoutMap(){
    art+=rect(x-6,y+9,51,82,9,'#93acbe65');
    art+=block(x,y,42,80,21,'#fff','#a2b9c6','#85a6b5');
    const [a,b]=project([x,y,22]);
-   art+=`<use href="#tray" transform="matrix(${flat?'1.04 0 0 1':'1.03 -.17 .43 .68'} ${a} ${b})"/>`;
+   const matrix=preview!==null?'1 0 0 1':topView?'1.04 0 0 1':'1.03 -.17 .43 .68';
+   art+=`<use href="#${prefix}tray" transform="matrix(${matrix} ${a} ${b})"/>`;
   }
  }
  for(const x of [8,72,560,605]){
   art+=block(x,377,28,19,27,'#f6fbff','#8ba7bb','#6c8fab');
   for(let i=0;i<3;i++)art+=edge([x+6,381+i*4,28],[x+22,381+i*4,28],'#a6bcd0',2);
  }
- const route=pathFor(current,selectedRoute()).map(([x,y])=>project([x,y,21]));
+ const route=(preview??pathFor(current,selectedRoute())).map(([x,y])=>project([x,y,21]));
  const track=route.join(' ');
- art+=`<polyline points="${track}" fill="none" stroke="#fff" stroke-width="10" stroke-linejoin="round"/>
+ if(route.length>1)art+=`<polyline points="${track}" fill="none" stroke="#fff" stroke-width="10" stroke-linejoin="round"/>
  <polyline points="${track}" fill="none" stroke="#185bfa" stroke-width="5" stroke-linejoin="round"/>`;
  route.forEach(([x,y],i)=>{
   const [u,v]=route[(i+1)%route.length],angle=Math.atan2(v-y,u-x)*180/Math.PI;
@@ -438,7 +477,8 @@ function layoutMap(){
  group.forEach((s,i)=>{
   const x0=group.length===1?325:148+(354*i)/(group.length-1);
   const [x,y]=project([x0,388,10]),on=s===current,color=on?'#1759e5':'#385371';
-  art+=`<g class="home" role="button" tabindex="0" data-act="station" data-id="${s.id}" aria-label="选择${s.name}" transform="translate(${x} ${y})">
+  const marker=preview===null?`class="home" role="button" tabindex="0" data-act="station" data-id="${s.id}" aria-label="选择${s.name}"`:'';
+  art+=`<g ${marker} transform="translate(${x} ${y})">
    <ellipse rx="29" ry="12" fill="${color}30"/><ellipse rx="15" ry="7" fill="white" stroke="${color}" stroke-width="3"/>
    <path d="M-7 13 0 1 7 13" fill="${color}"/>
    <rect x="-56" y="10" width="112" height="34" rx="9" fill="${color}" stroke="white" stroke-width="2"/>
@@ -468,9 +508,11 @@ const planBtn=()=>button('plan','',ico('plus',17)+'新建计划','btn '+(view===
 // 调度页同时显示本站可用航线和全车间的近期任务。
 function dispatch(){
  const s=current,k=facility(s.scene),group=inRoom(s.scene),route=selectedRoute();
+ const pending=[...pendingRoutes.values()].filter(item=>item.station===s.id).map(({id,name})=>
+  button('review-route',id,`<span>${escapeText(name)}<small>${id} · 待现场确认</small></span><span class="row">查看${ico('right',15)}</span>`,'pending-route')).join('');
  const recent=tasks.filter(t=>byId(t.station).scene===s.scene).slice(0,3);
  const cards=s.routes.map(r=>button('route',r[0],thumbnail(s,r,r===route)+
-   `<span><b>${r[1]} <span class="version">v${r[2]}</span></b><small>${r[0]} · ${pathFor(s,r).length} 点位 · 约 ${r[3]} 分钟</small></span><i class="radio"></i>`,
+   `<span><b>${escapeText(r[1])} <span class="version">v${r[2]}</span></b><small>${r[0]} · ${pathFor(s,r).length} 点位 · 约 ${r[3]} 分钟</small></span><i class="radio"></i>`,
    'route-option',`aria-pressed="${r===route}"`)).join('');
  const blocked=s.maintenance||live(s.id);
  return `<div class="toolbar">
@@ -485,14 +527,15 @@ function dispatch(){
     ${button('zoom','',ico('zoom',17),'icon-btn','aria-label="放大或还原车间图" title="放大或还原"')}
    </div></div>
    <div class="map line">${layoutMap()}
-    <div class="maplabel" style="${flat?'display:none':''}"><span>${route[1]}</span><small>${s.id}　/　${route[0]}　v${route[2]}</small></div>
+    <div class="maplabel" style="${flat?'display:none':''}"><span>${escapeText(route[1])}</span><small>${s.id}　/　${route[0]}　v${route[2]}</small></div>
     <div class="compass">N<svg width="26" height="30" viewBox="0 0 26 30"><g transform="rotate(${flat?0:-28} 13 15)"><path fill="#3d5875" d="M13 1 4 26l9-6z"/><path fill="#99abc0" d="M13 1v19l9 6z"/></g></svg></div>
    </div>
    <div class="legend line"><span><i class="line-key"></i>巡检航线</span><span><i class="pt-key"></i>拍摄点位</span><span><i class="plant-key"></i>种植区</span><span>${ico('station',16)}地面站</span><small>车间示意图</small></div>
   </section>
   <section class="box routes">
    <div class="routes-head"><div class="between"><h2>${s.name} <span class="mono">${s.id}</span></h2>${stationStatus(s)}</div>
-    <p class="sub">已发布航线 · ${s.routes.length} 条</p></div>
+    <div class="between sub">已发布航线 · ${s.routes.length} 条${button('add-route','',ico('plus',15)+'新增航线','link')}</div></div>
+   ${pending}
    <div class="route-list">${cards}</div>
    <div class="bottom">${button('create','',ico('plus')+'创建巡检任务','btn primary',blocked?'disabled':'')}
     <small>${s.maintenance?'地面站维护中，暂时无法创建任务':blocked?'地面站忙，请在任务记录中查看进度':'仅模拟派单，现场设备不会执行'}</small></div>
@@ -512,7 +555,7 @@ function overview(){
    ${rooms(k).map(w=>`<div class="area"><div class="between"><h3 class="row">${ico('workshop')}${workshops[w]}</h3><span class="mono sub">${w}</span></div>
     ${inRoom(w).map(s=>`<div class="station-slot">
      <div class="between">${button('station',s.id,ico('station',16)+s.name+` <small class="mono">${s.id}</small>`,'link')}${stationStatus(s)}</div>
-     <div class="row">${s.routes.map(r=>button('pick',s.id+'/'+r[0],ico('route',15)+r[1]+` <span class="version">v${r[2]}</span>`,'route-pill')).join('')}</div>
+     <div class="row">${s.routes.map(r=>button('pick',s.id+'/'+r[0],ico('route',15)+escapeText(r[1])+` <span class="version">v${r[2]}</span>`,'route-pill')).join('')}</div>
     </div>`).join('')}</div>`).join('')}
    </section>`;
  }).join('');
@@ -526,7 +569,7 @@ function table(cols,rows){
  <tbody>${rows.map(row=>`<tr>${row.map((v,i)=>`<td data-label="${cols[i]}">${v}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
 }
 const stationText=s=>s.name+` <span class="mono sub">${s.id}</span>`;
-const routeText=r=>r[1]+` <span class="version">v${r[2]}</span>`;
+const routeText=r=>escapeText(r[1])+` <span class="version">v${r[2]}</span>`;
 function taskTable(list,recent=false){
  return table(['任务编号','地面站','巡检航线','创建时间','任务状态','操作'],list.map(t=>{
   const s=byId(t.station);
@@ -540,7 +583,7 @@ function planTable(list){
    p.active?badge('已启用','green'):badge('已停用'),`<div class="row" style="justify-content:flex-end">${button('edit',p.id,'编辑','link')}${button('switch',p.id,p.active?'停用':'启用','link')}</div>`];
  }));
 }
-const select=(key,label,value,options)=>`<select aria-label="${label}" data-field="${key}">${options.map(([id,name])=>`<option value="${id}" ${id===value?'selected':''}>${name}</option>`).join('')}</select>`;
+const select=(key,label,value,options)=>`<select aria-label="${label}" data-field="${key}">${options.map(([id,name])=>`<option value="${id}" ${id===value?'selected':''}>${escapeText(name)}</option>`).join('')}</select>`;
 function records(){
  const isPlan=view===1;
  const list=(isPlan?plans:tasks).filter(t=>{
@@ -570,6 +613,91 @@ function dialog(title,body,actions){
  modal.innerHTML=`<header class="box-head"><h2 id="dialog-title">${title}</h2>${button('close','',ico('close',19),'icon-btn','aria-label="关闭"')}</header>
  <div class="dialog-body">${body}</div><footer class="dialog-foot">${actions}</footer>`;
  if(!modal.open)modal.showModal();
+ modal.scrollTop=0;
+}
+
+// 需求草图只记录点位顺序，既不生成现场坐标，也不改变原航线。
+function editRoute(id){
+ const item=pendingRoutes.get(id);
+ drawing=item?[...item.points]:[];
+ dialog(item?'修改航线需求':'新增航线',`<div class="route-editor">
+   <section>
+    <div class="between"><h3>巡检范围示意</h3><span class="tag blue" id="point-count" aria-live="polite"></span></div>
+    <div class="route-canvas" id="drawing"></div>
+    <div class="between actions">
+     ${button('copy-points','',ico('route',16)+'复制当前航线点位','link')}
+     <div class="row">${button('undo-point','',ico('left',15)+'撤销')+button('clear-points','','清空')}</div>
+    </div>
+    <p>按巡检顺序点击图中的位置，至少选择两个不同的点。也可以直接复制 ${routeId} 的点位。</p>
+   </section>
+   <section>
+    <div><p>${titleOf(current)}</p><h3>${stationText(current)}</h3></div>
+    <label>航线名称<input id="route-name" required maxlength="24" placeholder="例如　西区夜间巡检" autocomplete="off"></label>
+    <label>预计用时（分钟）<input id="route-minutes" type="number" required min="1" step="1" value="${item?.minutes??selectedRoute()[3]}"></label>
+    <div class="notice" id="route-hint" role="status">上位机提交巡检需求。地面站核对实际航点并发布版本后，平台才可选用。图中点位仅供交流。</div>
+   </section>
+  </div>`,
+  button('close','','取消','btn')+button('submit-route',id,'提交现场确认','btn primary'));
+ $('route-name').value=item?.name??'';
+ updateDrawing();
+}
+function updateDrawing(){
+ $('drawing').innerHTML=layoutMap(drawing);
+ $('point-count').textContent=drawing.length+' 个点位';
+ modal.querySelector('[data-act="undo-point"]').disabled=!drawing.length;
+ modal.querySelector('[data-act="clear-points"]').disabled=!drawing.length;
+ modal.querySelector('[data-act="copy-points"]').disabled=!!drawing.length;
+ const hint=$('route-hint');
+ if(hint.classList.contains('error')){
+  hint.classList.remove('error');
+  hint.textContent='点位仅作示意，现场确认并发布后才可选用。';
+ }
+}
+function submitRoute(id){
+ const input=$('route-name'),name=input.value.trim(),minutes=$('route-minutes');
+ const duplicate=current.routes.some(r=>r[1]===name)||[...pendingRoutes.values()].some(
+  item=>item.station===current.id&&item.id!==id&&item.name===name);
+ input.setCustomValidity(!name?'请填写航线名称':duplicate?'本站已有同名航线，请更换名称':'');
+ if(!input.reportValidity()||!minutes.reportValidity())return;
+ if(drawing.length<2||drawing.every(([x,y])=>x===drawing[0][0]&&y===drawing[0][1])){
+  $('route-hint').classList.add('error');
+  $('route-hint').textContent='请在图中选择至少两个不同的点，或复制当前航线点位。';
+  return;
+ }
+ const key=id||'R'+String(nextRoute++).padStart(3,'0');
+ pendingRoutes.set(key,{id:key,station:current.id,name,minutes:minutes.valueAsNumber,points:drawing});
+ render();
+ reviewRoute(key);
+}
+// 单页演示两个角色。待确认项不进入选线、派单或计划列表。
+function reviewRoute(id){
+ const item=pendingRoutes.get(id);
+ if(!item||item.station!==current.id)return;
+ dialog('现场确认 · 离线演示',`<div class="route-editor">
+   <section>
+    <div class="between"><h3>${escapeText(item.name)}</h3>${badge('待现场确认','orange')}</div>
+    <div class="route-canvas">${layoutMap(item.points)}</div>
+    <p>${titleOf(current)}　/　${current.name}　/　${item.points.length} 个点位　/　约 ${item.minutes} 分钟</p>
+   </section>
+   <section>
+    <div class="steps">
+     <div><b>1　上位机提交需求</b><p>${current.scene}　›　${current.id}　›　${id}</p></div>
+     <div><b>2　现场核对并发布</b><p>现场人员根据草图配置实际航点，核对巡检范围和拍摄顺序，验证后发布 ${id} v1。</p></div>
+     <div><b>3　平台更新清单</b><p>仅 ${current.id} 新增可选航线，已有计划继续使用原航线和版本。</p></div>
+    </div>
+    <div class="notice">下方按钮模拟地面站发布结果。实际系统由现场人员确认，网页不会下发航点。</div>
+   </section>
+  </div>`,
+  button('add-route',id,'修改需求','link')+button('close','','稍后确认','btn')+button('publish-route',id,'模拟现场发布','btn primary'));
+}
+function publishRoute(id){
+ const item=pendingRoutes.get(id);
+ if(!item||item.station!==current.id)return;
+ current.routes.unshift([id,item.name,1,item.minutes,item.points]);
+ pendingRoutes.delete(id);
+ modal.close();
+ goStation(current.id,id);
+ notify(`${id} v1 已模拟发布，可创建任务或计划`);
 }
 
 // 仅在生成任务时固定创建帧，重新打开详情时沿用相同的编号与时间。
@@ -656,6 +784,10 @@ function render(){
  treeMenu();
  $('tabs').innerHTML=labels.map(([icon,name],i)=>button('tab',i,ico(icon)+name,'',i===view?'aria-current="page"':'')).join('');
  $('content').innerHTML=view===0?dispatch():view===3?overview():records();
+ if(view===0){
+  const list=document.querySelector('.route-list'),active=list.querySelector('[aria-pressed=true]');
+  list.scrollTop=Math.max(0,active.getBoundingClientRect().bottom-list.getBoundingClientRect().bottom);
+ }
  document.title=labels[view][1]+' · 智慧巡检平台';
 }
 function navigate(next,range='all'){
@@ -704,6 +836,16 @@ document.addEventListener('keydown',e=>{
  if(['Enter',' '].includes(e.key)&&e.target.matches('.home')){e.preventDefault();e.target.dispatchEvent(new MouseEvent('click',{bubbles:true}));}
 });
 document.addEventListener('click',async e=>{
+ const canvas=e.target.closest('#drawing svg');
+ if(canvas){
+  // 逆变换只映射到示意图的 viewBox，与设备定位和航点文件无关。
+  const {x,y}=new DOMPoint(e.clientX,e.clientY).matrixTransform(canvas.getScreenCTM().inverse());
+  if(x>=0&&x<=650&&y>=0&&y<=410){
+   drawing.push([Math.round(x),Math.round(y)]);
+   updateDrawing();
+  }
+  return;
+ }
  const el=e.target.closest('[data-act]');
  if(!el)return;
  const {act,id}=el.dataset;
@@ -725,6 +867,13 @@ document.addEventListener('click',async e=>{
   case 'recent':navigate(2,id);break;
   case 'map':flat=!!Number(id);render();if(wide)zoomMap();break;
   case 'zoom':zoomMap();break;
+  case 'add-route':editRoute(id);break;
+  case 'copy-points':drawing=[...pathFor(current,selectedRoute())];updateDrawing();break;
+  case 'undo-point':drawing.pop();updateDrawing();break;
+  case 'clear-points':drawing=[];updateDrawing();break;
+  case 'submit-route':submitRoute(id);break;
+  case 'review-route':reviewRoute(id);break;
+  case 'publish-route':publishRoute(id);break;
   case 'plan':startDraft(null,false);break;
   case 'create':startDraft(null,true);break;
   case 'edit':startDraft(plan());break;
@@ -738,7 +887,7 @@ document.addEventListener('click',async e=>{
    if(next){t.state=next;render();detail(t);}
    break;
   }
-  case 'reset':dialog('重置演示','<p>本页新增的模拟任务和计划将清空，恢复初始示例。</p>',
+  case 'reset':dialog('重置演示','<p>本页新增的航线、模拟任务和计划将清空，恢复初始示例。</p>',
    button('close','','取消','btn')+button('confirm-reset','','确认重置','btn primary'));break;
   case 'confirm-reset':location.reload();break;
   case 'full':
