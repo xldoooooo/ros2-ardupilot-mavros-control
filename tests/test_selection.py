@@ -361,6 +361,7 @@ def test_runner_preserves_failure_and_list_does_not_execute(monkeypatch) -> None
 
 @pytest.mark.parametrize("path", [
     "tests/support/odometry_chain.py", "tests/support/extnav.py",
+    "tests/support/avoidance_node.py", "tests/support/calibration_node.py",
     "src/correction_native/src/odometry.cpp", "src/correction_native/include/correction_native/odometry.hpp",
     "correction_service/extnav_patch/src/extnav_to_vision_pose.cpp", "src/correction_native/src/bindings.cpp",
     "src/onboard_control/src/waypoint_calibration.cpp", "drivers/odin/src/odin_ros_driver/include/fcu_odometry.h",
@@ -372,6 +373,19 @@ def test_odometry_changes_include_cross_process_consumer(path):
     targets = [arg for command in run.commands(groups, []) for arg in command]
     assert targets.count("tests/flight/replay_odometry_chain.py") == 1
     assert "tests/flight/replay_odin.py" not in targets
+
+
+@pytest.mark.parametrize("groups", [
+    {"flight", "correction"}, {"flight", "odometry-chain"}, set(run.GROUPS),
+])
+def test_automatic_cross_process_check_cannot_create_an_empty_pytest_batch(groups):
+    """层级和 -k 过滤应在原来的 Python 批次内生效，避免空选集返回 5。"""
+    for level in ("unit", "all", "integration"):
+        plan = run.commands(groups, ["-k", "one_case"], level)
+        python = [command for command in plan if command[1:3] == ["-m", "pytest"]]
+        assert len(python) == 1
+        if level == "unit":
+            assert not any("odometry_chain" in path for path in python[0])
 
 
 def test_odometry_replay_needs_both_groups_or_an_explicit_consumer():
