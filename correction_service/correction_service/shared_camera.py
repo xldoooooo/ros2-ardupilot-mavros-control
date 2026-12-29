@@ -133,8 +133,31 @@ class Reader:
             self.close()
             raise
 
+    def _queued_rejection(self):
+        """Only a complete, already queued handshake rejection can explain a failed query."""
+        timeout = self.sock.gettimeout()
+        self.sock.setblocking(False)
+        try:
+            seq, mono, stamp, jpeg, pixels, *_, size = _REPLY.unpack(_read(self.sock, _REPLY.size))
+            # Source.serve sends at most 240 characters, up to four UTF-8 bytes each.
+            if seq or mono or stamp or jpeg or pixels or not 0 < size <= 240 * 4:
+                return None
+            return _read(self.sock, size).decode()
+        finally:
+            self.sock.settimeout(timeout)
+
     def latest(self):
-        self.sock.sendall(b"?")
+        """The source may reject the handshake and close before the first query."""
+        try:
+            self.sock.sendall(b"?")
+        except BrokenPipeError as exc:
+            try:
+                rejection = self._queued_rejection()
+            except (OSError, UnicodeDecodeError):
+                rejection = None
+            if rejection:
+                raise RuntimeError(rejection) from exc
+            raise
         seq, mono, stamp, size, pixels, self.received, self.invalid, self.missing, error = (
             _REPLY.unpack(_read(self.sock, _REPLY.size))
         )

@@ -9,11 +9,10 @@ import sys
 import threading
 import time
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
-# 独立ROS视频测试统一归入集成层。
-pytestmark = pytest.mark.integration
 # 仓库位置仅用于启动当前实现。
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
@@ -75,8 +74,93 @@ class _FakeCameraController:
         self.running = False
 
 
+@pytest.fixture
+def video_entry(monkeypatch):
+    """保留入口的真实信号注册，检查每个出口都恢复原处理器。"""
+    import onboard_video_node as video
+
+    previous = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+    ros, node = Mock(), Mock()
+    monkeypatch.setattr(video, "rclpy", ros)
+    monkeypatch.setattr(video, "OnboardVideoNode", Mock(return_value=node))
+    yield video, ros, node
+    assert {sig: signal.getsignal(sig) for sig in previous} == previous
+
+
+@pytest.mark.parametrize("interrupt", ["stop", "error"])
+def test_video_main_does_not_start_camera_during_interrupted_executor_init(video_entry, interrupt):
+    """初始化期间接到停机要求应正常退出，真正的初始化故障不能报告成功。"""
+    from rclpy.signals import SignalHandlerOptions
+
+    video, ros, _ = video_entry
+
+    def stop_during_init():
+        """只调用已安装的启动处理器，不向 pytest 或外部进程发信号。"""
+        handler = signal.getsignal(signal.SIGTERM)
+        assert callable(handler) and handler is not signal.default_int_handler
+        handler(signal.SIGTERM, None)
+
+    if interrupt == "stop":
+        ros.get_global_executor.side_effect = stop_during_init
+        assert video.main() == 0
+    else:
+        ros.get_global_executor.side_effect = RuntimeError("执行器初始化失败")
+        with pytest.raises(RuntimeError, match="执行器初始化失败"):
+            video.main()
+    ros.init.assert_called_once_with(signal_handler_options=SignalHandlerOptions.NO)
+    video.OnboardVideoNode.assert_not_called()
+    ros.signals.install_signal_handlers.assert_not_called()
+    ros.try_shutdown.assert_called_once_with()
+
+
+@pytest.mark.parametrize("interrupt", ["ready", "spin", "close"])
+def test_video_main_has_executor_before_ready_and_reports_cleanup_errors(video_entry, interrupt):
+    """就绪日志可能尚未返回就收到停机信号；控制器清理错误仍须向外报告。"""
+    from rclpy.executors import ExternalShutdownException
+
+    video, ros, node = video_entry
+
+    def announce(_message):
+        """同一执行器必须在宣布就绪之前完成信号守卫注册。"""
+        ros.get_global_executor.assert_called_once_with()
+        ros.signals.install_signal_handlers.assert_called_once_with()
+        if interrupt == "ready":
+            raise KeyboardInterrupt
+
+    node.get_logger.return_value.info.side_effect = announce
+    if interrupt == "spin":
+        ros.spin.side_effect = ExternalShutdownException()
+    if interrupt == "close":
+        node.close.side_effect = OSError("模拟清理失败")
+        with pytest.raises(OSError, match="模拟清理失败"):
+            video.main()
+    else:
+        assert video.main() == 0
+    node.get_logger.return_value.info.assert_called_once()
+    if interrupt == "ready":
+        ros.spin.assert_not_called()
+    else:
+        ros.spin.assert_called_once_with(node, executor=ros.get_global_executor.return_value)
+    node.close.assert_called_once_with()
+    node.destroy_node.assert_called_once_with()
+    ros.signals.uninstall_signal_handlers.assert_called_once_with()
+    ros.try_shutdown.assert_called_once_with()
+
+
+@pytest.mark.integration
 def test_video_node_process_exits_cleanly_on_sigint(tmp_path) -> None:
     """Jazzy signal handler 已关闭 context 时，主函数不得重复 shutdown 后报错。"""
+    _stop_at_ready(tmp_path, signal.SIGINT)
+
+
+@pytest.mark.integration
+def test_video_node_process_exits_cleanly_on_sigterm(tmp_path) -> None:
+    """SIGTERM 不应在创建 ROS 等待集的过程中让 context 失效。"""
+    _stop_at_ready(tmp_path, signal.SIGTERM)
+
+
+def _stop_at_ready(tmp_path, stop_signal) -> None:
+    """看到真实就绪日志后立即发送信号，检查进程的真实返回码。"""
     pytest.importorskip("rclpy")
     config = tmp_path / "camera.conf"
     config.write_text(
@@ -116,7 +200,7 @@ def test_video_node_process_exits_cleanly_on_sigint(tmp_path) -> None:
     try:
         assert ready.wait(10.0), "".join(lines)
         assert process.poll() is None
-        process.send_signal(signal.SIGINT)
+        process.send_signal(stop_signal)
         process.wait(timeout=8.0)
         reader.join(timeout=2.0)
         assert process.returncode == 0, "".join(lines)
@@ -126,6 +210,7 @@ def test_video_node_process_exits_cleanly_on_sigint(tmp_path) -> None:
             process.wait(timeout=3.0)
 
 
+@pytest.mark.integration
 def test_video_node_processes_every_capture_and_survives_media_failure() -> None:
     """volatile 抓拍逐条回报，单条失败不结束节点或污染后续命令。"""
     rclpy = pytest.importorskip("rclpy")
@@ -278,6 +363,7 @@ def test_video_node_processes_every_capture_and_survives_media_failure() -> None
     assert fake.closed
 
 
+@pytest.mark.integration
 def test_onboard_extended_state_is_the_only_onboard_video_state_path() -> None:
     """飞行节点只按 ExtendedState 发布视频状态，不暴露纯视频手动入口。"""
     rclpy = pytest.importorskip("rclpy")
@@ -388,6 +474,7 @@ def test_onboard_extended_state_is_the_only_onboard_video_state_path() -> None:
             os.environ["ROS_AUTOMATIC_DISCOVERY_RANGE"] = previous_discovery
 
 
+@pytest.mark.integration
 def test_panel_ros_client_discovers_status_and_closes_without_stop_command() -> None:
     """面板独立 context 可自动发现地址；close 只销毁客户端，不发布关闭。"""
     rclpy = pytest.importorskip("rclpy")

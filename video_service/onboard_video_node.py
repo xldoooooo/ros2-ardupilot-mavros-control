@@ -5,9 +5,11 @@ from __future__ import annotations
 
 import logging
 import queue
+import signal
 import threading
 import time
 from collections import deque
+from contextlib import ExitStack
 from typing import Any
 
 import rclpy
@@ -16,8 +18,10 @@ from camera_app.controller import CameraController, CameraServiceError
 from camera_app.onboard_config import OnboardVideoSettings, load_onboard_settings
 from project_configuration import config_dir
 from onboard_media import OnboardMedia
+from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+from rclpy.signals import SignalHandlerOptions
 
 from guided_interfaces.msg import (
     VideoCapture,
@@ -137,7 +141,6 @@ class OnboardVideoNode(Node):
         self._control_worker.start()
         self._capture_worker.start()
         self._publish_status()
-        self.get_logger().info("独立机载视频服务已启动；飞控不会等待本节点")
 
     def _on_flight_status(self, message: ControlStatus) -> None:
         """视频服务中途启动时，从只读任务状态恢复当前媒体归属。"""
@@ -375,19 +378,38 @@ class OnboardVideoNode(Node):
 def main() -> int:
     """运行独立 ROS executor；退出不调用或停止 onboard_control。"""
     logging.basicConfig(level=logging.INFO, format='[onboard-media] %(message)s')
-    rclpy.init()
-    node = OnboardVideoNode()
-    try:
-        rclpy.spin(node)
-    except KeyboardInterrupt:
-        pass
-    finally:
-        node.close()
-        node.destroy_node()
-        # Jazzy 的默认 SIGINT handler 会先关闭全局 context；重复 shutdown 会
-        # 抛 RCLError 并让一次正常的 systemd stop 被错误标记为失败。
-        if rclpy.ok():
-            rclpy.shutdown()
+    stop_signals = (signal.SIGINT, signal.SIGTERM)
+    stop_requested = False
+
+    def stop_during_startup(_signo, _frame):
+        """Jazzy 不能在执行器注册信号守卫时并发触发它，先记下停机意图。"""
+        nonlocal stop_requested
+        stop_requested = True
+
+    with ExitStack() as cleanup:
+        for signo in stop_signals:
+            previous = signal.signal(signo, stop_during_startup)
+            cleanup.callback(signal.signal, signo, previous)
+        rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
+        cleanup.callback(rclpy.try_shutdown)
+        executor = rclpy.get_global_executor()
+        if stop_requested:
+            return 0
+        node = OnboardVideoNode()
+        cleanup.callback(node.destroy_node)
+        cleanup.callback(node.close)
+        try:
+            # 两种信号都要中断 Python 的等待集构造，避免只在原生线程关闭 context。
+            for signo in stop_signals:
+                signal.signal(signo, signal.default_int_handler)
+            if stop_requested:
+                return 0
+            cleanup.callback(rclpy.signals.uninstall_signal_handlers)
+            rclpy.signals.install_signal_handlers()
+            node.get_logger().info("独立机载视频服务已启动；飞控不会等待本节点")
+            rclpy.spin(node, executor=executor)
+        except (KeyboardInterrupt, ExternalShutdownException):
+            pass
     return 0
 
 
