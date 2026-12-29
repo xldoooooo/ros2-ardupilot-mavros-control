@@ -369,9 +369,13 @@ class CorrectionPanelClient:
                     if not self._manual_command_allowed(command):
                         continue
                     client = clients[command.kind]
-                    available = client.wait_for_service(
-                        timeout_sec=self.SERVICE_DISCOVERY_TIMEOUT_SECONDS
-                    )
+                    try:
+                        available = client.wait_for_service(
+                            timeout_sec=self.SERVICE_DISCOVERY_TIMEOUT_SECONDS
+                        )
+                    except Exception as exc:  # 此时已出队，但尚未调用发送。
+                        self._callback(command.callback, {}, f"服务发现失败，操作未发送：{exc}")
+                        raise
                     if self._stop_requested.is_set():
                         self._callback(command.callback, {}, self._UNSENT)
                         break
@@ -426,10 +430,14 @@ class CorrectionPanelClient:
                     request.source_id = self.source_id
                     request.sequence = self._next_sequence()
                     # 关闭和最后一次发送检查共用锁，服务发现和 UI 回调不占锁。
-                    with self._lock:
-                        cancelled = self._stop_requested.is_set()
-                        if not cancelled:
-                            future = client.call_async(request)
+                    try:
+                        with self._lock:
+                            cancelled = self._stop_requested.is_set()
+                            if not cancelled:
+                                future = client.call_async(request)
+                    except Exception as exc:  # DDS 异常不能证明请求未到达。
+                        self._callback(command.callback, {}, f"提交异常，操作结果未知：{exc}")
+                        raise
                     if cancelled:
                         self._callback(command.callback, {}, self._UNSENT)
                         break
@@ -478,9 +486,10 @@ class CorrectionPanelClient:
                 except queue.Empty:
                     break
                 self._callback(command.callback, {}, self._UNSENT)
-            for command in submitted.values():
-                self._callback(command.callback, {}, "操作已提交，连接关闭时结果未知")
-            submitted.clear()
+            for sequence in tuple(submitted):
+                # 先取走请求再反馈，避免关闭回调恰好完成 future 导致重复通知。
+                if command := submitted.pop(sequence, None):
+                    self._callback(command.callback, {}, "操作已提交，连接关闭时结果未知")
             if executor is not None and node is not None:
                 try:
                     executor.remove_node(node)
