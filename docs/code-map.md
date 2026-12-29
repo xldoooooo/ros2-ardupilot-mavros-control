@@ -39,7 +39,7 @@
 
 ## 验证与按需资料
 
-在仓库根目录运行 [只读构建清单](../scripts/diagnostics/runtime_plan.sh) `bash scripts/diagnostics/runtime_plan.sh onboard --ros-distro humble`。可选 `ground`（旧地面站）、`onboard`（基础机载）、`camera`（共享下视）、`bridge`（独立桥）或 `full`（原机载完整包集）。只打印包选择和构建、测试命令。另行准备所列 ROS 依赖及外部工作区，原部署入口和安装步骤保持不变。
+在仓库根目录运行 [只读构建清单](../scripts/diagnostics/runtime_plan.sh) `bash scripts/diagnostics/runtime_plan.sh onboard --ros-distro humble`。可选 `ground`（V5 地面站，使用 `tf2_ros` 和内置预览，无需 RViz）、`onboard`（基础机载）、`camera`（共享下视）、`bridge`（独立桥）或 `full`（原机载完整包集）。计划优先采用 `--ros-distro`，随后是对应地面或机载入口的发行版变量、当前 `ROS_DISTRO` 和系统检测。这里只打印命令。原机载构建入口在选择发行版前生成依赖名称，使用 Humble 时仍需预先导出正确的 `ROS_DISTRO`。
 
 在已按目标启动顺序加载全部 overlay 的终端运行 `bash scripts/diagnostics/runtime_plan.sh camera --check`，角色同上。[来源诊断](../scripts/diagnostics/runtime_sources.py)检查当前 ament 前缀、包版本、入口和生成接口，按项目 Python 的搜索路径静态定位四个下视读者及扩展。未加载现场配置、用户 Python 启动钩子或目标模块。缺项或来源冲突返回 1。单独列出 extnav 仅透传的降级状态。动态链接、实际进程解释器、线上协议和设备能力需另行核实。
 

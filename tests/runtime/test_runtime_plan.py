@@ -37,7 +37,8 @@ def test_offline_roles_print_only_matching_build_and_test_commands(tmp_path, rol
         assert command[start:command.index("--cmake-force-configure" if action == "build"
                                            else "--event-handlers")] == selection.split()
     assert ("path_planning" in result.stdout) == (role in {"bridge", "full"})
-    assert ("rviz2" in result.stdout) == (role == "ground")
+    assert ("tf2_ros" in result.stdout) == (role == "ground")
+    assert "rviz2" not in result.stdout and "robot_state_publisher" not in result.stdout
     assert ("ros-humble-pybind11-vendor" in result.stdout) == (role in {"camera", "full"})
     assert "ros-jazzy-pybind11-vendor" not in result.stdout
 
@@ -57,6 +58,24 @@ def test_detection_precedes_dependency_selection_without_sourcing_setups(tmp_pat
     assert result.returncode == 0, result.stderr
     assert f"ros-{distro}-pybind11-vendor" in result.stdout
     assert not result.stderr
+
+
+@pytest.mark.parametrize("role,variable", [("ground", "GROUND_STATION_ROS_DISTRO"),
+                                           ("full", "ONBOARD_ROS_DISTRO")])
+def test_role_distribution_precedes_host_default_but_not_explicit_option(tmp_path, role, variable):
+    """Print a Humble plan on a Jazzy-default host without evaluating either setup."""
+    release = tmp_path / "os-release"
+    release.write_text('VERSION_ID="24.04"\n')
+    for name in ("jazzy", "humble"):
+        write(tmp_path / name / "setup.bash", "exit 99\n")
+    for flags, expected in [((), "humble"), (("--ros-distro", "jazzy"), "jazzy")]:
+        result = subprocess.run(
+            ["/bin/bash", PLAN, role, *flags], capture_output=True, text=True,
+            env={"ROS_INSTALL_ROOT": str(tmp_path), "RUNTIME_OS_RELEASE_FILE": str(release),
+                 variable: "humble"},
+        )
+        assert result.returncode == 0, result.stderr
+        assert f"ROS={expected} " in result.stdout
 
 
 @pytest.mark.parametrize("args", [[], ["other"], ["full", "--ros-distro"], ["bridge", "--apply"],
@@ -135,13 +154,12 @@ def check(root, role, prefixes, *, python_paths=None, **extra):
 def test_ground_checks_selected_prefix_and_generated_python_independently(checkout):
     """A same-version overlay and a stale Python path are separate failures."""
     packages = [package(checkout, name) for name in (
-        "guided_interfaces", "correction_interfaces", "guided_sim", "tf2_ros",
-        "robot_state_publisher", "rviz2")]
-    executable(packages[2] / "lib/guided_sim/pose_to_tf.py")
+        "guided_interfaces", "correction_interfaces", "guided_sim", "tf2_ros")]
     good = check(checkout, "ground", packages)
     assert good.returncode == 0, good.stderr
     assert f"{packages[0]}/python/guided_interfaces/msg/_control_status.py" in good.stdout
     assert "odin" not in good.stdout
+    assert "rviz2" not in good.stdout and "robot_state_publisher" not in good.stdout
     shadow = package(checkout, "guided_interfaces", install="other")
     wrong = check(checkout, "ground", [shadow, *packages])
     assert wrong.returncode == 1
@@ -151,7 +169,7 @@ def test_ground_checks_selected_prefix_and_generated_python_independently(checko
     assert wrong_python.returncode == 1
     assert "_control_status" in wrong_python.stderr
     absent = check(checkout, "ground", packages[:-1])
-    assert absent.returncode == 1 and "rviz2" in absent.stderr
+    assert absent.returncode == 1 and "tf2_ros" in absent.stderr
     other = check(checkout, "ground", packages, GROUND_STATION_PYTHON="/usr/bin/python3")
     assert other.returncode == 1 and "GROUND_STATION_PYTHON" in other.stderr
 

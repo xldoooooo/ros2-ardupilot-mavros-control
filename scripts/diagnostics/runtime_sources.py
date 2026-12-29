@@ -12,7 +12,7 @@ from xml.etree import ElementTree
 ROOT = Path(__file__).resolve().parents[2]
 # Names used by ros2 run / launch, not probes to be executed.
 EXECUTABLES = {
-    "guided_sim": "pose_to_tf.py", "onboard_control": "onboard_control_node",
+    "onboard_control": "onboard_control_node",
     "avoidance_bridge": "avoidance_bridge_node", "correction_service": "correction_node",
     "mavros": "mavros_node", "odin_ros_driver": "host_sdk_sample",
     "extnav_bridge": "extnav_to_vision_pose",

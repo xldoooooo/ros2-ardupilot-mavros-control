@@ -4,7 +4,7 @@ set -euo pipefail
 
 usage() {
   echo 'Usage: bash scripts/diagnostics/runtime_plan.sh ground|onboard|bridge|camera|full [--ros-distro humble|jazzy | --check]'
-  echo 'Run from the checkout root. Full selects the existing onboard package set.'
+  echo 'Run from the checkout root. Ground targets V5. Full selects the existing onboard package set.'
   echo '--check inspects the current sourced environment without loading setup files or ROS modules.'
   echo 'These plans do not install dependencies, build external workspaces or start services.'
 }
@@ -24,7 +24,14 @@ elif (( $# == 1 )) && [[ "$1" == --check ]]; then
 elif (( $# != 0 )); then
   usage >&2
   exit 2
-elif [[ -z "${ROS_DISTRO:-}" ]]; then
+else
+  # Planning can target a different installation. Checking must keep the actual shell.
+  case "${role}" in
+    ground) ROS_DISTRO="${GROUND_STATION_ROS_DISTRO:-${ROS_DISTRO:-}}" ;;
+    onboard|bridge|full) ROS_DISTRO="${ONBOARD_ROS_DISTRO:-${ROS_DISTRO:-}}" ;;
+  esac
+fi
+if [[ -z "${ROS_DISTRO:-}" ]]; then
   setup="$(runtime_detect_ros_setup)"
   ros_dir="${setup%/*}"
   ROS_DISTRO="${ros_dir##*/}"
@@ -38,7 +45,8 @@ apt=()
 case "${role}" in
   ground)
     packages=("${INTERFACE_PACKAGES[@]}" guided_sim)
-    runtime=(tf2_ros "${LEGACY_PREVIEW_PACKAGES[@]}")
+    # V5 uses its built-in scene. No external preview process is required.
+    runtime=(tf2_ros)
     ;;
   onboard)
     packages=("${INTERFACE_PACKAGES[@]}" onboard_control)
