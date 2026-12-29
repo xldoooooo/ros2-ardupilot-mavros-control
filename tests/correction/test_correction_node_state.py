@@ -515,6 +515,89 @@ def test_apply_ack_and_lost_ack_status_reconciliation_are_distinct(
     assert status_confirmed.confirmed_by_status
 
 
+@pytest.mark.parametrize("reply,retry,state", [
+    ("accepted", False, "applied_ack"),
+    ("empty", False, "rejected"),
+    ("denied", True, "unknown"),
+    ("not_applied", False, "rejected"),
+    ("other_session", False, "rejected"),
+    ("old_revision", False, "rejected"),
+])
+def test_application_evidence_and_publication_order(correction_node, tmp_path, reply, retry, state):
+    """按实际请求与应答逐项核对 CAS、窗口提交、终态日志和两种 ROS 投影。"""
+    from correction_interfaces.srv import SetCorrection
+
+    node = correction_node
+    node._extnav.revision = 7
+    candidate = _candidate(node)
+    job = _job(node, tmp_path, candidate)
+    job.apply_requested = True
+    job.retrying_unknown = retry
+    node._job = job
+    response = None if reply == "empty" else SetCorrection.Response(
+        accepted=reply != "denied", applied=reply not in ("not_applied", "denied"),
+        odin_session_id="odin-b" if reply == "other_session" else "odin-a",
+        revision=6 if reply == "old_revision" else 8, message=reply,
+    )
+    events = []
+    job.journal.write = lambda event, **fields: events.append(event)
+    node._set_client = _FakeSetClient(_ImmediateFuture(response))
+    node._result_pub = SimpleNamespace(publish=events.append)
+    node._status_pub = SimpleNamespace(publish=events.append)
+    node._apply_and_finalize(job)
+
+    request, = node._set_client.requests
+    assert (request.job_id, request.expected_revision) == (candidate.application_job_id, 7)
+    assert (request.sample_count, request.correction_x_m) == (30, candidate.x_m)
+    applied = state == "applied_ack"
+    evidence = (["extnav_applied_ack", "window_committed"] if applied
+                else [] if retry else ["extnav_rejected"])
+    assert events[:-2] == ["extnav_request_sent", *evidence, "job_finished"]
+    result, status = events[-2:]
+    assert result.success == result.applied == status.extnav_applied == applied
+    assert result.window_saved == status.window_saved == applied
+    assert result.window_revision == status.window_revision == int(applied)
+    assert result.extnav_revision == status.extnav_revision == (8 if applied else 7)
+    assert result.application_state_text == status.application_state_text == state
+    assert result.resources_released and status.resources_released and not status.active
+    assert not result.application_confirmed_by_status and not status.application_confirmed_by_status
+    assert (node._pending_candidate is not None) == retry
+    assert len(status.keyframes) == int(applied)
+    if applied:
+        keyframe, = status.keyframes
+        assert (keyframe.source_job_id, keyframe.capture_end_ns) == (candidate.source_job_id, 3_500_000_000)
+        assert keyframe.weight == candidate.keyframes[0].weight(node.config.window)
+    else:
+        assert ("空响应" if reply == "empty" else reply) in result.message
+
+
+def test_confirmation_checks_freshness_identity_and_correction(correction_node, monkeypatch):
+    """对账要求同一会话、同一任务、新版本以及三个分量同时满足误差范围。"""
+    node = correction_node
+    candidate = _candidate(node)
+    now = 123.0
+    matching = replace(
+        node._extnav, received_monotonic=now - node.EXTNAV_STATUS_MAX_AGE_S,
+        revision=1, correction_valid=True, applied_job_id=candidate.application_job_id,
+        correction_x_m=candidate.x_m, correction_y_m=candidate.y_m,
+        correction_yaw_rad=candidate.yaw_rad,
+    )
+    with node._lock, monkeypatch.context() as patch:
+        patch.setattr(time, "monotonic", lambda: now)
+        node._extnav = matching
+        assert node._application_matches_extnav_locked(candidate, 0)
+        assert not node._application_matches_extnav_locked(candidate, 1)
+        for field, value in (
+            ("received_monotonic", matching.received_monotonic - 0.001),
+            ("interface_version", "old"), ("service_available", False), ("odin_available", False),
+            ("odin_session_id", "odin-b"), ("applied_job_id", "other"), ("correction_valid", False),
+            ("correction_x_m", candidate.x_m + 2e-9), ("correction_y_m", candidate.y_m - 2e-9),
+            ("correction_yaw_rad", candidate.yaw_rad + 2e-9),
+        ):
+            node._extnav = replace(matching, **{field: value})
+            assert not node._application_matches_extnav_locked(candidate, 0), field
+
+
 def test_ack_timeout_without_matching_status_locks_unknown(
     correction_node, tmp_path: Path
 ) -> None:
@@ -1450,6 +1533,10 @@ def test_sampling_uses_only_requested_tag(
     assert job.samples_accepted == int(accepted)
     assert job.samples_rejected == int(not accepted)
     assert seen_tags == {target_id: tag}
+    assert job.frames_processed == 1 and job.detections_total == len(marker_ids)
+    assert job.snapshot.processing_time_ms == 1.0
+    assert job.snapshot.window_samples == int(accepted)
+    assert job.snapshot.capture_end_ns == (stamp_ns if accepted else 0)
     if accepted:
         assert job.detected_tag_id == target_id
     else:

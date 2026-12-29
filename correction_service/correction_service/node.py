@@ -26,9 +26,6 @@ from rclpy.qos import (
 from sensor_msgs.msg import Image, CompressedImage
 
 from correction_interfaces.msg import (
-    CalibrationKeyframe as CalibrationKeyframeMessage,
-)
-from correction_interfaces.msg import (
     CorrectionResult,
     CorrectionStatus,
     ExtnavCorrectionStatus,
@@ -51,6 +48,14 @@ for _source_parent in Path(__file__).resolve().parents:
 from project_configuration import config_file
 
 from . import INTERFACE_VERSION
+from .application import (
+    ApplicationOutcome as _ApplicationOutcome,
+    ExtnavSnapshot as _ExtnavSnapshot,
+    acknowledgement_outcome,
+    reconciliation_outcome,
+    saved_candidate_rejection,
+    status_matches,
+)
 from .shared_camera import Frame, Reader
 from .tag_watch import TagObserver
 from .native_odometry import NativeOdometrySynchronizer
@@ -64,6 +69,14 @@ from .geometry import (
     wrap_angle,
 )
 from .journal import JobJournal, configure_service_logger
+from .projection import (
+    APPLICATION_TO_MESSAGE,
+    OPERATION_TEXT,
+    fill_candidate_status,
+    fill_job_status,
+    fill_result_details,
+    keyframe_message,
+)
 from .shadow import FIRST_CHECKPOINT, ShadowRun, ShadowWorker
 from .synchronizer import (
     is_apply_time_source_safe,
@@ -76,64 +89,6 @@ from .window import (
     build_temporary_window,
     residual_under_correction,
 )
-
-# ROS 状态枚举的可读文本映射。
-STATE_TEXT = {
-    CorrectionStatus.STATE_IDLE: "idle",
-    CorrectionStatus.STATE_STARTING: "starting",
-    CorrectionStatus.STATE_SAMPLING: "sampling",
-    CorrectionStatus.STATE_CONVERGED: "converged",
-    CorrectionStatus.STATE_APPLYING: "applying",
-    CorrectionStatus.STATE_SUCCEEDED: "succeeded",
-    CorrectionStatus.STATE_FAILED: "failed",
-    CorrectionStatus.STATE_STOPPING: "stopping",
-}
-# ROS 操作枚举的可读文本映射。
-OPERATION_TEXT = {
-    CorrectionStatus.OPERATION_NONE: "none",
-    CorrectionStatus.OPERATION_FIRST: "first",
-    CorrectionStatus.OPERATION_NEXT: "next",
-    CorrectionStatus.OPERATION_APPLY_SAVED: "apply_saved",
-}
-# 应用事务状态到 ROS 枚举的映射。
-APPLICATION_TO_MESSAGE = {
-    "none": CorrectionStatus.APPLICATION_NONE,
-    "not_requested": CorrectionStatus.APPLICATION_NOT_REQUESTED,
-    "pending": CorrectionStatus.APPLICATION_PENDING,
-    "applied_ack": CorrectionStatus.APPLICATION_APPLIED_ACK,
-    "applied_status": CorrectionStatus.APPLICATION_APPLIED_STATUS,
-    "rejected": CorrectionStatus.APPLICATION_REJECTED,
-    "unknown": CorrectionStatus.APPLICATION_UNKNOWN,
-}
-
-
-@dataclass
-class _ExtnavSnapshot:
-    """带本机接收时间的 extnav 权威 active、session 和物理参数快照。"""
-
-    received_monotonic: float = 0.0
-    interface_version: str = ""
-    service_available: bool = False
-    odin_available: bool = False
-    odin_session_id: str = ""
-    correction_valid: bool = False
-    revision: int = 0
-    applied_job_id: str = ""
-    correction_x_m: float = 0.0
-    correction_y_m: float = 0.0
-    correction_yaw_rad: float = 0.0
-    lever_arm_m: np.ndarray = field(default_factory=lambda: np.zeros(3))
-    installation_rpy: np.ndarray = field(default_factory=lambda: np.zeros(3))
-
-
-@dataclass(frozen=True)
-class _ApplicationOutcome:
-    """SetCorrection 的 ACK、权威状态对账或不确定终态。"""
-
-    state: str
-    revision: int
-    message: str
-    confirmed_by_status: bool = False
 
 
 @dataclass
@@ -1011,51 +966,13 @@ class CorrectionServiceNode(Node):
             if candidate is None or not candidate.valid:
                 response.message = "当前没有已保存的合格候选"
                 return response
-            if candidate.aged(time.monotonic(), self.config.window):
-                response.message = "保存候选已过期，不能应用"
+            reason = saved_candidate_rejection(
+                candidate, self._extnav, self.config, now=time.monotonic(),
+                window_revision=self._window_revision, retrying_unknown=retrying_unknown,
+            )
+            if reason:
+                response.message = reason
                 return response
-            if candidate.odin_session_id != self._extnav.odin_session_id:
-                response.message = "保存候选 Odin session 已失效"
-                return response
-            if candidate.config_fingerprint != self.config.config_fingerprint:
-                response.message = "保存候选配置指纹已失效"
-                return response
-            if (
-                candidate.saved
-                and candidate.saved_window_revision != self._window_revision
-            ):
-                response.message = "保存候选不属于当前窗口 revision"
-                return response
-            if (
-                not candidate.saved
-                and candidate.base_window_revision != self._window_revision
-            ):
-                response.message = "unknown pending 的窗口基线已改变"
-                return response
-            if (
-                retrying_unknown
-                and self._extnav.revision != candidate.expected_extnav_revision
-            ):
-                already_matches = (
-                    self._extnav.correction_valid
-                    and self._extnav.applied_job_id == candidate.application_job_id
-                    and np.allclose(
-                        (
-                            self._extnav.correction_x_m,
-                            self._extnav.correction_y_m,
-                            self._extnav.correction_yaw_rad,
-                        ),
-                        (candidate.x_m, candidate.y_m, candidate.yaw_rad),
-                        atol=1e-9,
-                        rtol=0.0,
-                    )
-                )
-                if not already_matches:
-                    response.message = (
-                        "unknown 后 extnav 已被其他 revision 覆盖；"
-                        "不能刷新 CAS 强行重放，未知诊断保持锁存"
-                    )
-                    return response
 
             application_job_id = candidate.application_job_id
             job = _Job(
@@ -1983,16 +1900,13 @@ class CorrectionServiceNode(Node):
                 return self._reconcile_application(
                     candidate, f"SetCorrection 返回异常：{exc}"
                 )
-            if (
-                response is not None
-                and response.accepted
-                and response.applied
-                and response.odin_session_id == candidate.odin_session_id
-                and int(response.revision) >= candidate.expected_extnav_revision
-            ):
+            outcome = acknowledgement_outcome(
+                candidate, response, retrying_unknown=job.retrying_unknown,
+            )
+            if outcome.state == "applied_ack":
                 job.journal.write(
                     "extnav_applied_ack",
-                    revision=int(response.revision),
+                    revision=outcome.revision,
                     response=str(response.message),
                 )
                 with self._lock:
@@ -2000,28 +1914,14 @@ class CorrectionServiceNode(Node):
                 if automatic:
                     # 自动航点必须另见权威状态；ACK 仍不能代表飞控已融合。
                     confirmed = self._reconcile_application(
-                        candidate, "extnav ACK 已确认应用", applied_revision=int(response.revision)
+                        candidate, "extnav ACK 已确认应用", applied_revision=outcome.revision
                     )
                     if confirmed.confirmed_by_status:
                         return confirmed
-                return _ApplicationOutcome(
-                    "applied_ack",
-                    int(response.revision),
-                    "extnav ACK 已确认应用；这不代表 MAVROS EKF 已稳定接受坐标重置",
-                )
-            detail = response.message if response is not None else "空响应"
-            if job.retrying_unknown:
-                return _ApplicationOutcome(
-                    "unknown",
-                    candidate.expected_extnav_revision,
-                    f"unknown 幂等重试被拒绝（{detail}）；无法断言历史请求从未应用",
-                )
-            job.journal.write("extnav_rejected", response=str(detail))
-            return _ApplicationOutcome(
-                "rejected",
-                candidate.expected_extnav_revision,
-                f"extnav 明确拒绝候选：{detail}",
-            )
+            elif outcome.state == "rejected":
+                detail = response.message if response is not None else "空响应"
+                job.journal.write("extnav_rejected", response=str(detail))
+            return outcome
         return self._reconcile_application(candidate, "等待 extnav ACK 超时")
 
     def _application_matches_extnav_locked(
@@ -2032,17 +1932,7 @@ class CorrectionServiceNode(Node):
         return bool(
             extnav.received_monotonic > 0.0
             and time.monotonic() - extnav.received_monotonic <= self.EXTNAV_STATUS_MAX_AGE_S
-            and extnav.interface_version == INTERFACE_VERSION
-            and extnav.service_available
-            and extnav.odin_available
-            and extnav.odin_session_id == candidate.odin_session_id
-            and extnav.correction_valid
-            and extnav.applied_job_id == candidate.application_job_id
-            and extnav.revision > expected_revision
-            and np.allclose(
-                (extnav.correction_x_m, extnav.correction_y_m, extnav.correction_yaw_rad),
-                (candidate.x_m, candidate.y_m, candidate.yaw_rad), atol=1e-9, rtol=0.0,
-            )
+            and status_matches(candidate, extnav, expected_revision)
         )
 
     def _reconcile_application(
@@ -2059,18 +1949,9 @@ class CorrectionServiceNode(Node):
                 revision = extnav.revision
                 matches = matches and (applied_revision is None or revision == applied_revision)
             if matches:
-                return _ApplicationOutcome(
-                    "applied_status",
-                    revision,
-                    f"{trigger}；经新鲜 extnav 权威状态确认已应用（非服务 ACK）",
-                    confirmed_by_status=True,
-                )
+                return reconciliation_outcome(candidate, trigger, confirmed_revision=revision)
             time.sleep(0.05)
-        return _ApplicationOutcome(
-            "unknown",
-            candidate.expected_extnav_revision,
-            f"{trigger}且状态对账仍无定论；锁存 application_unknown，禁止覆盖",
-        )
+        return reconciliation_outcome(candidate, trigger, confirmed_revision=None)
 
     def _raise_if_stopping(self, job: _Job) -> None:
         """提交前响应 stop；提交后 stop 不撤销已发出的服务请求。"""
@@ -2205,41 +2086,7 @@ class CorrectionServiceNode(Node):
         message.window_size = self._window_size
         message.successful_calibrations = self._successful_calibrations
         message.extnav_revision = job.extnav_revision
-        message.correction_x_m = _candidate_value(candidate, "x_m")
-        message.correction_y_m = _candidate_value(candidate, "y_m")
-        message.correction_yaw_deg = _candidate_degrees(candidate, "yaw_rad")
-        message.correction_tilt_deg = _candidate_degrees(
-            candidate, "correction_tilt_rad"
-        )
-        message.samples_accepted = job.samples_accepted
-        message.samples_rejected = job.samples_rejected
-        message.position_std_m = _candidate_value(candidate, "position_std_m")
-        message.yaw_std_deg = _candidate_degrees(candidate, "yaw_std_rad")
-        message.reprojection_error_px = _candidate_value(
-            candidate, "reprojection_error_px"
-        )
-        message.odom_match_error_ms = _candidate_value(candidate, "odom_match_error_ms")
-        registration = candidate.registration if candidate is not None else None
-        message.registration_rms_m = _registration_value(registration, "rms_m")
-        message.registration_max_residual_m = _registration_value(
-            registration, "max_residual_m"
-        )
-        message.model_yaw_std_deg = _registration_degrees(
-            registration, "model_yaw_std_rad"
-        )
-        message.expected_position_jump_m = _candidate_value(
-            candidate, "expected_position_jump_m"
-        )
-        message.expected_yaw_jump_deg = _candidate_degrees(
-            candidate, "expected_yaw_jump_rad"
-        )
-        message.duration_s = self._job_elapsed_s(job)
-        message.processing_rate_hz = snapshot.processing_rate_hz
-        message.processing_time_ms = snapshot.processing_time_ms
-        message.candidate_stage = candidate.stage if candidate is not None else ""
-        message.outcome = job.outcome
-        message.message = job.message
-        message.log_path = str(job.journal.path)
+        fill_result_details(message, job, snapshot, candidate)
         return message
 
     def _publish_status(self) -> None:
@@ -2293,59 +2140,10 @@ class CorrectionServiceNode(Node):
             message.window_count = len(self._window)
             message.successful_calibrations = self._successful_calibrations
             message.next_calibration_number = self._successful_calibrations + 1
-            message.keyframes = [self._keyframe_message(item) for item in self._window]
+            message.keyframes = [keyframe_message(item, self.config.window) for item in self._window]
             message.window_state = self._window_state_locked()
             message.window_message = self._window_message
-            if job is None:
-                message.active = False
-                message.state = CorrectionStatus.STATE_IDLE
-                message.state_text = STATE_TEXT[CorrectionStatus.STATE_IDLE]
-                message.operation = CorrectionStatus.OPERATION_NONE
-                message.operation_text = OPERATION_TEXT[CorrectionStatus.OPERATION_NONE]
-                message.expected_tag_id = -1
-                message.detected_tag_id = -1
-                message.resources_released = self._odom_subscription is None
-                message.message = "服务空闲；下视相机和任务 Odin 订阅已关闭"
-            else:
-                snapshot = job.snapshot
-                message.active = job.active
-                message.state = job.state
-                message.state_text = STATE_TEXT.get(job.state, "unknown")
-                message.operation = job.operation
-                message.operation_text = OPERATION_TEXT.get(job.operation, "unknown")
-                message.job_id = job.job_id
-                message.job_source_id = job.source_id
-                message.base_window_revision = job.base_window_revision
-                message.expected_tag_id = job.expected_tag_id
-                message.detected_tag_id = job.detected_tag_id
-                message.apply_requested = job.apply_requested
-                message.odin_session_id = job.odin_session_id
-                message.base_revision = job.base_revision
-                message.frames_received = job.frames_received
-                message.frames_processed = job.frames_processed
-                message.detections_total = job.detections_total
-                message.samples_accepted = job.samples_accepted
-                message.samples_rejected = job.samples_rejected
-                message.elapsed_s = self._job_elapsed_s(job)
-                message.correction_tilt_deg = _degrees_or_zero(snapshot.tilt_rad)
-                message.position_std_m = _finite_or_zero(snapshot.position_std_m)
-                message.yaw_std_deg = _degrees_or_zero(snapshot.yaw_std_rad)
-                message.reprojection_error_px = _finite_or_zero(
-                    snapshot.reprojection_error_px
-                )
-                message.odom_match_error_ms = _finite_or_zero(
-                    snapshot.odom_match_error_ms
-                )
-                message.odom_time_source = snapshot.odom_time_source
-                message.processing_rate_hz = snapshot.processing_rate_hz
-                message.processing_time_ms = snapshot.processing_time_ms
-                message.converged = snapshot.converged
-                message.window_saved = job.window_saved
-                message.resources_released = job.resources_released
-                message.extnav_revision = job.extnav_revision
-                message.log_path = str(job.journal.path)
-                message.message = job.message
-                message.last_error = job.last_error
+            fill_job_status(message, job, odom_released=self._odom_subscription is None)
             self._fill_candidate_status(message, candidate)
             if job is not None:
                 # 最近 job 的应用证据不能来自前一轮保存候选。
@@ -2358,144 +2156,14 @@ class CorrectionServiceNode(Node):
                 message.message = f"资源故障：{self._resource_fault}"
         self._status_pub.publish(message)
 
-    @staticmethod
-    def _job_elapsed_s(job: _Job) -> float:
-        """活动任务使用当前时间，终态任务固定在完成时刻。"""
-        end_monotonic = job.finished_monotonic or time.monotonic()
-        return max(0.0, end_monotonic - job.started_monotonic)
-
     def _fill_candidate_status(
         self, message: CorrectionStatus, candidate: WindowCandidate | None
     ) -> None:
-        """把粗/精候选及配准、delta、跳变和应用事实投影到状态。"""
-        if candidate is None:
-            message.baseline_tag_a = -1
-            message.baseline_tag_b = -1
-            message.application_state = CorrectionStatus.APPLICATION_NONE
-            message.application_state_text = "none"
-            return
-        registration = candidate.registration
-        message.candidate_saved = candidate.saved
-        message.candidate_valid = candidate.valid
-        message.candidate_stale = candidate.aged(time.monotonic(), self.config.window)
-        message.candidate_stage = candidate.stage
-        message.candidate_window_revision = candidate.saved_window_revision
-        message.candidate_extnav_revision = candidate.expected_extnav_revision
-        message.candidate_created_ns = max(0, candidate.created_ros_ns)
-        message.candidate_x_m = candidate.x_m
-        message.candidate_y_m = candidate.y_m
-        message.candidate_yaw_deg = math.degrees(candidate.yaw_rad)
-        message.correction_tilt_deg = math.degrees(candidate.correction_tilt_rad)
-        message.position_std_m = candidate.position_std_m
-        message.yaw_std_deg = math.degrees(candidate.yaw_std_rad)
-        message.reprojection_error_px = candidate.reprojection_error_px
-        message.odom_match_error_ms = candidate.odom_match_error_ms
-        message.odom_time_source = candidate.odom_time_source
-        message.converged = candidate.valid
-        message.baseline_tag_a = registration.baseline_tag_a
-        message.baseline_tag_b = registration.baseline_tag_b
-        message.odin_baseline_m = registration.odin_baseline_m
-        message.world_baseline_m = registration.world_baseline_m
-        message.odin_baseline_direction_deg = math.degrees(
-            registration.odin_baseline_direction_rad
+        """在原锁内传入同一版本的配置、候选与权威状态。"""
+        fill_candidate_status(
+            message, candidate, window=self.config.window, pending=self._pending_candidate,
+            extnav=self._extnav, max_age_s=self.EXTNAV_STATUS_MAX_AGE_S,
         )
-        message.world_baseline_direction_deg = math.degrees(
-            registration.world_baseline_direction_rad
-        )
-        message.registration_rms_m = _finite_or_zero(registration.rms_m)
-        message.registration_max_residual_m = _finite_or_zero(
-            registration.max_residual_m
-        )
-        message.model_yaw_std_deg = _degrees_or_zero(registration.model_yaw_std_rad)
-        message.two_point_limited = registration.two_point_limited
-        delta_x = candidate.delta_x_m
-        delta_y = candidate.delta_y_m
-        delta_yaw = candidate.delta_yaw_rad
-        can_apply = candidate.can_apply
-        apply_reason = candidate.apply_reason
-        extnav = self._extnav
-        extnav_fresh = (
-            extnav.received_monotonic > 0.0
-            and time.monotonic() - extnav.received_monotonic
-            <= self.EXTNAV_STATUS_MAX_AGE_S
-        )
-        if extnav_fresh and extnav.odin_session_id == candidate.odin_session_id:
-            active_x = extnav.correction_x_m if extnav.correction_valid else 0.0
-            active_y = extnav.correction_y_m if extnav.correction_valid else 0.0
-            active_yaw = extnav.correction_yaw_rad if extnav.correction_valid else 0.0
-            delta_x = candidate.x_m - active_x
-            delta_y = candidate.y_m - active_y
-            delta_yaw = wrap_angle(candidate.yaw_rad - active_yaw)
-            if (
-                self._pending_candidate is None
-                and extnav.revision != candidate.expected_extnav_revision
-            ):
-                can_apply = False
-                apply_reason = (
-                    "extnav revision 已改变；delta 已按当前 active 刷新，"
-                    "应用当前结果时将重新获取 raw 并复算实际跳变"
-                )
-        message.delta_x_m = _finite_or_zero(delta_x)
-        message.delta_y_m = _finite_or_zero(delta_y)
-        message.delta_yaw_deg = _degrees_or_zero(delta_yaw)
-        message.expected_position_jump_m = _finite_or_zero(
-            candidate.expected_position_jump_m
-        )
-        message.expected_yaw_jump_deg = _degrees_or_zero(
-            candidate.expected_yaw_jump_rad
-        )
-        message.can_apply = (
-            can_apply
-            and not message.candidate_stale
-            and self._pending_candidate is None
-        )
-        message.apply_reason = apply_reason
-        state = (
-            self._pending_candidate.application_state
-            if self._pending_candidate is not None
-            else candidate.application_state
-        )
-        message.application_state = APPLICATION_TO_MESSAGE.get(
-            state, CorrectionStatus.APPLICATION_NONE
-        )
-        message.application_state_text = state
-        message.application_confirmed_by_status = (
-            candidate.application_confirmed_by_status
-        )
-        message.extnav_applied = state in ("applied_ack", "applied_status")
-
-    def _keyframe_message(
-        self, keyframe: CalibrationKeyframe
-    ) -> CalibrationKeyframeMessage:
-        """把服务端 keyframe 完整投影为 ROS 快照。"""
-        message = CalibrationKeyframeMessage()
-        message.tag_id = keyframe.tag_id
-        message.world_x_m = keyframe.world_x_m
-        message.world_y_m = keyframe.world_y_m
-        message.odin_x_m = keyframe.odin_x_m
-        message.odin_y_m = keyframe.odin_y_m
-        message.capture_start_ns = max(0, keyframe.capture_start_ns)
-        message.capture_end_ns = max(0, keyframe.capture_end_ns)
-        message.span_s = keyframe.span_s
-        message.samples_accepted = keyframe.samples_accepted
-        message.samples_rejected = keyframe.samples_rejected
-        message.independent_blocks = keyframe.independent_blocks
-        message.position_std_m = keyframe.position_std_m
-        message.effective_sigma_m = keyframe.effective_sigma_m
-        message.weight = keyframe.weight(self.config.window)
-        message.reprojection_error_px = keyframe.reprojection_error_px
-        message.odom_match_error_ms = keyframe.odom_match_error_ms
-        message.max_sync_motion_error_m = keyframe.max_sync_motion_error_m
-        message.correction_tilt_deg = math.degrees(keyframe.correction_tilt_rad)
-        message.single_tag_yaw_deg = math.degrees(keyframe.single_tag_yaw_rad)
-        message.prior_model_residual_m = _finite_or_zero(
-            keyframe.prior_model_residual_m
-        )
-        message.odom_time_source = keyframe.odom_time_source
-        message.odin_session_id = keyframe.odin_session_id
-        message.config_fingerprint = keyframe.config_fingerprint
-        message.source_job_id = keyframe.source_job_id
-        return message
 
     def _window_state_locked(self) -> str:
         """生成 GUI 门控所需的权威窗口状态。"""
@@ -2608,40 +2276,6 @@ class CorrectionServiceNode(Node):
 
 class _UserStopped(Exception):
     """内部控制流：用户 stop 与故障/节点关闭采用不同终态。"""
-
-
-def _finite_or_zero(value: float) -> float:
-    """ROS 标量配合显式 valid/state 字段投影缺失值；日志仍保存 null。"""
-    return float(value) if math.isfinite(value) else 0.0
-
-
-def _degrees_or_zero(value: float) -> float:
-    """有限弧度转度；缺失由相邻状态字段解释。"""
-    return math.degrees(value) if math.isfinite(value) else 0.0
-
-
-def _candidate_value(candidate: WindowCandidate | None, field_name: str) -> float:
-    """安全读取候选有限标量。"""
-    return _finite_or_zero(float(getattr(candidate, field_name, math.nan)))
-
-
-def _candidate_degrees(candidate: WindowCandidate | None, field_name: str) -> float:
-    """安全读取候选弧度并转度。"""
-    return _degrees_or_zero(float(getattr(candidate, field_name, math.nan)))
-
-
-def _registration_value(
-    registration: RegistrationResult | None, field_name: str
-) -> float:
-    """安全读取配准有限标量。"""
-    return _finite_or_zero(float(getattr(registration, field_name, math.nan)))
-
-
-def _registration_degrees(
-    registration: RegistrationResult | None, field_name: str
-) -> float:
-    """安全读取配准弧度并转度。"""
-    return _degrees_or_zero(float(getattr(registration, field_name, math.nan)))
 
 
 def main(args=None) -> None:

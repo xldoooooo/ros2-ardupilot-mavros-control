@@ -345,14 +345,19 @@ def format_tag_csv(tags: dict[int, TagPose]) -> str:
     return stream.getvalue()
 
 
-def save_tag_config(config: ServiceConfig, text: str) -> ServiceConfig:
-    """校验后原子替换 CSV，仅更新内存 Tag 配置与指纹，其余参数保持。"""
+def _tag_snapshot(root: Path, text: str) -> tuple[dict[int, TagPose], str, str]:
+    """准备本次提交的 Tag 表、规范 CSV 与指纹，不改磁盘或当前服务配置。"""
     tags = parse_tag_csv(text)
     canonical = format_tag_csv(tags)
-    root = config.config_dir
+    # 保留原有指纹来源和读取次序，其他运行参数仍沿用当前服务快照。
     general = _load_yaml(root / "general_settings.yaml")
     extrinsics = (root / Path(general["fcu_reference"]["extrinsics_file"]).expanduser()).resolve()
     fingerprint = _configuration_fingerprint(root, extrinsics, tag_csv=canonical)
+    return tags, canonical, fingerprint
+
+
+def _replace_tag_csv(root: Path, canonical: str) -> None:
+    """同目录写入、刷盘并继承权限后原子替换，失败时清理临时文件。"""
     path = root / "tag_pose.csv"
     temporary_path = None
     try:
@@ -367,6 +372,13 @@ def save_tag_config(config: ServiceConfig, text: str) -> ServiceConfig:
     finally:
         if temporary_path is not None:
             temporary_path.unlink(missing_ok=True)
+
+
+def save_tag_config(config: ServiceConfig, text: str) -> ServiceConfig:
+    """仅在 CSV 替换成功后返回包含新 Tag 和指纹的服务快照。"""
+    root = config.config_dir
+    tags, canonical, fingerprint = _tag_snapshot(root, text)
+    _replace_tag_csv(root, canonical)
     return replace(config, tags=tags, config_fingerprint=fingerprint)
 
 
