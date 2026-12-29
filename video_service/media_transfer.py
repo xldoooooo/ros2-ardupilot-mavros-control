@@ -47,10 +47,32 @@ class UploadQueue:
         self.db.commit()
         for name in ('manifests', 'acks'):
             (self.root / name).mkdir(exist_ok=True)
+        self._blocked_sessions = set()
         for record in self._read_records(check_index=True):
-            if record['state'] == 'uploading':
+            if record['state'] == 'uploading' and self._can_process(record):
                 record.update(state='retry', retry_at=0)
                 self._save(record)
+
+    def _identify_owners(self, records):
+        """Reuse the verified queue scan. The decision table is keyed only by session."""
+        foreign = {r.get('session_id') for r in records
+                   if r.get('aircraft_id') not in (None, '', self.aircraft_id)}
+        if foreign:
+            # A legacy queue has no labels. In a mixed cache require local session evidence.
+            local = {r.get('session_id') for r in records if r.get('aircraft_id') == self.aircraft_id}
+            foreign.update(r.get('session_id') for r in records if r.get('session_id') not in local)
+        if foreign and foreign != self._blocked_sessions:
+            logging.warning('媒体缓存有外机或归属不明的会话，已暂停这些会话的传输和清理')
+        self._blocked_sessions = foreign
+
+    def _can_process(self, record):
+        """Keep foreign and ambiguous history readable but out of automatic work."""
+        return (record.get('aircraft_id') in (None, '', self.aircraft_id)
+                and record.get('session_id') not in self._blocked_sessions)
+
+    def _work_records(self):
+        """Filter only the worker view. Callers still reserve every historical session ID."""
+        return (record for record in self.records() if self._can_process(record))
 
     @staticmethod
     def _indexable(record):
@@ -63,7 +85,8 @@ class UploadQueue:
         with self.lock, self.db:
             delivery = self.db.execute('SELECT state, error FROM delivery WHERE session_id=?',
                                        (record['session_id'],)).fetchone()
-            if delivery and record['kind'] != 'event' and record['state'] != 'cache_deleted':
+            if (delivery and record['kind'] != 'event' and record['state'] != 'cache_deleted'
+                    and self._can_process(record)):
                 if delivery[0] == 'failed':
                     record.update(state='needs_attention', error=delivery[1], retry_at=0)
                 elif delivery[0] == 'ready' and record['kind'] == 'video':
@@ -99,6 +122,8 @@ class UploadQueue:
             self._index_version = version if valid and not self.db.in_transaction else None
             self._known_changes = changes
         records.sort(key=lambda row: row['created_at'])
+        if check_index:
+            self._identify_owners(records)
         return records
 
     def _active_record(self):
@@ -158,7 +183,7 @@ class UploadQueue:
 
     def hold_pending_videos(self):
         """Require a fresh ground decision for originals recovered by the onboard service."""
-        for record in self.records():
+        for record in self._work_records():
             if record['kind'] == 'video' and record['state'] in {'queued', 'retry', 'uploading', 'awaiting_ack'}:
                 record.update(state='held', retry_at=0)
                 self._save(record)
@@ -175,7 +200,7 @@ class UploadQueue:
         with self.lock:
             decisions = dict(self.db.execute('SELECT session_id, state FROM delivery').fetchall())
             pending = {}
-            for record in self.records():
+            for record in self._work_records():
                 if record['kind'] != 'video' or decisions.get(record['session_id']) == 'ready':
                     continue
                 unfinished = record['state'] in {'held', 'queued', 'retry', 'uploading',
@@ -192,6 +217,8 @@ class UploadQueue:
         if state not in {'waiting', 'fallback', 'uploading', 'ready', 'failed'}:
             raise ValueError(f'Unknown video delivery state: {state}')
         with self.lock:
+            if session_id in self._blocked_sessions:
+                return
             previous = self.db.execute('SELECT state FROM delivery WHERE session_id=?', (session_id,)).fetchone()
             # Local and ground terminal decisions never resume work after a restart.
             if previous and previous[0] in {'ready', 'failed'}:
@@ -202,14 +229,14 @@ class UploadQueue:
                 self._known_changes += 1
             if state == 'failed':
                 logging.error('Media delivery stopped: session=%s reason=%s', session_id, reason)
-            for record in self.records():
+            for record in self._work_records():
                 if record['session_id'] != session_id or record['kind'] == 'event':
                     continue
                 if state == 'fallback' and record['kind'] == 'video' and record['state'] == 'held':
                     record.update(state='queued', retry_at=0)
                 self._save(record)
             active = self._active_record()
-            should_stop = (active and active['session_id'] == session_id and
+            should_stop = (active and self._can_process(active) and active['session_id'] == session_id and
                            (state == 'failed' or state == 'ready' and active['kind'] == 'video'))
             if should_stop and self.current_process and self.current_process.poll() is None:
                 self._stop_process(self.current_process)
@@ -223,6 +250,8 @@ class UploadQueue:
             active = self._active_record()
             if active and active['state'] in {'needs_attention', 'retained', 'cache_deleted'}:
                 raise RuntimeError('Session media upload stopped by delivery decision')
+            if active and not self._can_process(active):
+                raise RuntimeError('Active media does not belong exclusively to this aircraft')
 
     @staticmethod
     def _needs_attention(error):
@@ -294,6 +323,8 @@ class UploadQueue:
 
     def _upload(self, record):
         """Copy the complete payload first and publish its manifest with remote rename."""
+        if not self._can_process(record):
+            raise RuntimeError('Media does not belong exclusively to this aircraft')
         record.update(state='uploading', attempts=record['attempts'] + 1, error='')
         self._save(record)
         self._check_active()
@@ -302,8 +333,10 @@ class UploadQueue:
         inbox = self._remote('inbox', self.aircraft_id)
         ack = self._remote('ack', self.aircraft_id)
         self._ssh(f'mkdir -p -- {shlex.quote(inbox)} {shlex.quote(ack)}')
-        manifest = {key: record[key] for key in ('id', 'aircraft_id', 'session_id', 'kind',
-                                                'metadata', 'created_at')}
+        # A legacy row can be sent without writing inferred ownership back to SQLite.
+        labelled = record if record.get('aircraft_id') else dict(record, aircraft_id=self.aircraft_id)
+        manifest = {key: labelled[key] for key in ('id', 'aircraft_id', 'session_id', 'kind',
+                                                  'metadata', 'created_at')}
         if record['kind'] == 'event':
             manifest['event'] = record['event']
         else:
@@ -337,7 +370,7 @@ class UploadQueue:
 
     def _read_acks(self):
         """Pull small ground receipts and start retention only after a matching ACK."""
-        waiting = [row for row in self.records() if row['state'] == 'awaiting_ack']
+        waiting = [row for row in self._work_records() if row['state'] == 'awaiting_ack']
         if not waiting:
             return
         remote = self._remote('ack', self.aircraft_id) + '/'
@@ -368,7 +401,7 @@ class UploadQueue:
 
     def _cleanup(self):
         """Delete originals only after ground delivery or upload ACK and configured retention."""
-        for record in self.records():
+        for record in self._work_records():
             if record['state'] not in {'acknowledged', 'retained'} or time.time() - record['acknowledged_at'] < self.retain_seconds:
                 continue
             try:
@@ -389,11 +422,11 @@ class UploadQueue:
         try:
             self._read_acks()
             self._cleanup()
-            for record in self.records():
+            for record in self._work_records():
                 if record['state'] == 'awaiting_ack' and record['retry_at'] <= time.time():
                     record.update(state='retry', retry_at=0)
                     self._save(record)
-            ready = [row for row in self.records() if row['state'] in {'queued', 'retry'}
+            ready = [row for row in self._work_records() if row['state'] in {'queued', 'retry'}
                      and row['retry_at'] <= time.time()]
             ready.sort(key=lambda row: (0 if row['kind'] == 'event' else 1 if row['kind'] in {'image', 'photo'} else 2,
                                         row['created_at']))
