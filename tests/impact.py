@@ -86,6 +86,7 @@ CHECKS = {
     "line-samples": (
         "tests/flight/test_line_executor.py::test_synthetic_vision_proposal_round_trips_through_controller",
         "tests/waypoints/test_line_geometry.py", "tests/waypoints/test_line_worker.py",
+        "tests/waypoints/test_line_timeline.py",
         "tests/visual_simulation/test_line.py::test_replay_confirmed_geometry_and_source_link",
     ),
     "route-upload": (
@@ -344,6 +345,7 @@ RULES = {
     "tests/support/correction_node.py": ("correction",),
     "tests/support/line_worker.py": ("flight",),
     "tests/support/line_geometry.py": ("line-samples", "shared-camera"),
+    "tests/support/line_timeline.cpp": ("line-samples",),
     "tests/support/navigation_node.py": ("flight",),
     "tests/support/stack_processes.py": ("runtime", "video", "correction"),
     "tests/support/publish_delay.py": ("flight",),

@@ -62,7 +62,7 @@ bash tests/run.sh --all
 | `configuration` | Python、Shell 与 Odin C++ 档案选择、设备身份与主机设置契约 |
 | `shared-camera` | 巡线与校准的共享采集、掉线重连及像素一致性 |
 | `camera-entrypoints` | 校准、巡线、下视录像与手工录像在旧安装干扰下使用的源码和原生扩展，需本树 `correction_native` |
-| `line-samples` | 巡线几何、视觉进程与合成 JPEG 离线回放。改动 `support/line_geometry.py` 时同时选择 `shared-camera` |
+| `line-samples` | 巡线几何、视觉进程、合成 JPEG 及[跨语言时序](waypoints/test_line_timeline.py)。集成层用 g++ 链接本树已构建的 `libdob_controller.a`。改动 `support/line_geometry.py` 时同时选择 `shared-camera` |
 | `route-upload` | 航线读取、真实校准服务缓存和磁盘回读、生成航点请求 |
 | `odometry-chain` | 合成里程计经原生采集、生产 extnav、机载节点与虚构 FCU 回读，另核对[自动校准停止归属](test_calibration_ownership.py)。需构建 `correction_native`、`extnav_bridge`、`onboard_control`。非单元层联选 `flight` 和 `correction` 或直接改动机载主节点、导航等链路源码时自动包含。显式单跑各业务组不增加依赖 |
 | `inspection-media` | 地面事件和巡检结果投影、串行两轮照片与录像交付 |
