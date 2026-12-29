@@ -78,7 +78,7 @@
 #include "onboard_control/waypoint_task.hpp"
 #include "onboard_control/waypoint_policy.hpp"
 #include "onboard_control/avoidance_trajectory.hpp"
-#include "onboard_control/navigation_frame.hpp"
+#include "onboard_control/navigation_state.hpp"
 #include "onboard_control/line_worker.hpp"
 
 namespace onboard_control
@@ -301,20 +301,11 @@ private:
   rclcpp::SubscriptionOptions telemetry_subscription_options_;
 
   // Odin map affects task goals, never the continuous FCU/point-cloud execution world.
-  std::string navigation_frame_{"odom"}, navigation_map_, navigation_session_, navigation_fault_;
+  NavigationState navigation_;
   std::string navigation_switch_script_;
-  bool navigation_driver_seen_{false}, navigation_localized_{false}, navigation_tf_valid_{false};
-  bool navigation_switch_pending_{false};
-  std::optional<std::string> armed_navigation_identity_;
-  NavigationTransform odom_from_map_, task_to_local_;
-  SteadyTime navigation_driver_time_{}, navigation_tf_time_{};
-  double navigation_driver_tf_age_{0.0};
-  double navigation_status_timeout_{3.0}, navigation_tf_timeout_{5.0};
-  double navigation_max_jump_m_{2.0}, navigation_max_jump_rad_{0.7853981633974483};
   double navigation_hold_timeout_{15.0}, navigation_retarget_distance_{0.05};
   double navigation_retarget_yaw_{0.03490658503988659}, navigation_retarget_interval_{1.0};
   double navigation_retarget_blend_{1.0};
-  std::optional<SteadyTime> navigation_hold_started_;
   ControlReference navigation_brake_start_;
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr navigation_status_subscription_;
   rclcpp::Subscription<tf2_msgs::msg::TFMessage>::SharedPtr navigation_tf_subscription_;

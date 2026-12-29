@@ -120,7 +120,7 @@ bool OnboardControlNode::validate_calibration_task(
   const bool supports_calibration = request.flight_strategy == ExecuteWaypoints::Request::STRATEGY_STRAIGHT ||
     request.flight_strategy == ExecuteWaypoints::Request::STRATEGY_HOVER_ON_OBSTACLE ||
     request.flight_strategy == kLineFollow;
-  if (navigation_frame_ != "odom" || request.local_coordinates || !supports_calibration)
+  if (navigation_.frame() != "odom" || request.local_coordinates || !supports_calibration)
   {
     reason = "校准点仅支持 odom 绝对坐标＋直线/遇障悬停/巡线，不支持 map、自主避障或 local_coordinates";
     return false;

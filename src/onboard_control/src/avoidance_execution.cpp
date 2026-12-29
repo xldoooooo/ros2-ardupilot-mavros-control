@@ -468,7 +468,7 @@ void OnboardControlNode::publish_avoidance_path()
 {
   if (!avoidance_path_publisher_) {return;}
   nav_msgs::msg::Path path;
-  path.header.frame_id = navigation_frame_ == "map" ? "fcu_local" : "map";
+  path.header.frame_id = navigation_.frame() == "map" ? "fcu_local" : "map";
   path.header.stamp = get_clock()->now();
   if (avoidance_state_ == 2 && !avoidance_trajectory_.empty()) {
     constexpr double sample_step = 0.1;  // RViz only; the controller evaluates exact coefficients.

@@ -461,7 +461,7 @@ void OnboardControlNode::on_fcu_state(const mavros_msgs::msg::State::SharedPtr m
       autopilot_mode_.c_str(), vehicle_.position.x(), vehicle_.position.y(), vehicle_.position.z());
   }
   if (!was_armed && armed_) {
-    armed_navigation_identity_ = navigation_frame_ + "\n" + navigation_map_ + "\n" + navigation_session_;
+    navigation_.on_arm();
   }
   if (!fcu_connected_) {
     if (was_connected) {fcu_session_.invalidate_session();}
@@ -504,9 +504,7 @@ void OnboardControlNode::on_fcu_state(const mavros_msgs::msg::State::SharedPtr m
   }
 
   if (was_armed && !armed_) {
-    armed_navigation_identity_.reset();
-    navigation_hold_started_.reset();
-    navigation_fault_.clear();
+    navigation_.on_disarm();
     waypoint_task_.discard_source();
     avoidance_land_latched_ = false;
     if (avoidance_land_service_request_) {
@@ -969,13 +967,14 @@ void OnboardControlNode::on_execute_waypoints(
     response->message = "拒绝航点任务：" + reason;
     return;
   }
-  if (!request->coordinate_frame.empty() && request->coordinate_frame != navigation_frame_) {
+  if (!request->coordinate_frame.empty() && request->coordinate_frame != navigation_.frame()) {
     response->message = "航点坐标系与飞机当前任务坐标系不一致，请重新读取状态";
     return;
   }
   std::vector<guided_interfaces::msg::Waypoint> local_waypoints;
   // A local return still requires localization. Commit its frame only after all checks pass.
-  const auto * transform = navigation_frame_ == "map" && !request->local_coordinates ? &task_to_local_ : nullptr;
+  const auto * transform = navigation_.frame() == "map" && !request->local_coordinates ?
+    &navigation_.task_to_local() : nullptr;
   for (const auto & waypoint : request->waypoints) {
     const auto local = Mission::to_local(waypoint, transform);
     if (!finite_waypoint(waypoint) || !finite_waypoint(local) || local.position.z < 0.1 || local.position.z > 50.0) {
@@ -1124,7 +1123,7 @@ bool OnboardControlNode::resolve_takeoff_height(
     reason = "起飞目标 Z 必须是有限数值";
     return false;
   }
-  const auto local_to_task = task_to_local_.inverse();
+  const auto local_to_task = navigation_.task_to_local().inverse();
   const double task_z = local_to_task.point(vehicle_.position).z();
   const double vertical_projection = (local_to_task.rotation * Eigen::Vector3d::UnitZ()).z();
   if (!std::isfinite(vertical_projection) || vertical_projection <= 0.0) {
@@ -1137,7 +1136,7 @@ bool OnboardControlNode::resolve_takeoff_height(
   {
     std::ostringstream stream;
     stream << "起飞实际上升量 " << rise << " m 须在 [" << minimum_takeoff_rise_m_
-           << ", " << kMaximumTakeoffRiseMeters << "] m；" << navigation_frame_
+           << ", " << kMaximumTakeoffRiseMeters << "] m；" << navigation_.frame()
            << " 目标 Z 至少为 " << task_z + minimum_takeoff_rise_m_ * vertical_projection << " m";
     reason = stream.str();
     return false;
