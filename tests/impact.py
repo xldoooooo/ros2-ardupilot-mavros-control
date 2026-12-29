@@ -289,6 +289,7 @@ RULES = {
     "tests/support/line_geometry.py": ("line-samples", "shared-camera"),
     "tests/support/navigation_node.py": ("flight",),
     "tests/support/publish_delay.py": ("flight",),
+    "tests/support/output_order.cpp": ("flight",),
     "tests/support/extnav.py": ("correction", "odometry-chain"),
     "tests/test_odometry_chain.py": ("odometry-chain",),
     "tests/support/odometry_chain.py": ("odometry-chain",),
