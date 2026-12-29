@@ -54,7 +54,8 @@ def test_release_requires_ack(outcome):
         assert lease.error
 
 
-def test_unanswered_acquire_cannot_hold_release_open(monkeypatch):
+@pytest.mark.parametrize("outcome", ["missing", "error"])
+def test_unanswered_acquire_cannot_hold_release_open(monkeypatch, outcome):
     """Fence an unconfirmed grant with an ordered release even if its reply never arrives."""
     now = 20.
     monkeypatch.setattr("ground_station_core.control_lease.time.monotonic", lambda: now)
@@ -67,13 +68,15 @@ def test_unanswered_acquire_cannot_hold_release_open(monkeypatch):
     with ThreadPoolExecutor(max_workers=1) as worker:
         result = worker.submit(lease.release, True, lambda: snapshot, 1.)
         assert lease._release_requested.wait(.5)
+        if outcome == "error":
+            requests[0][1].set_exception(RuntimeError("uncertain grant"))
         now += .6
         lease.update(endpoints, state, lambda: snapshot)
         assert [(r.sequence, r.release) for r, _ in requests] == [(1, False), (2, True)]
         requests[1][1].set_result(SimpleNamespace(granted=True))
         lease.update(endpoints, state, lambda: snapshot)
         assert result.result(timeout=.5)
-    if not requests[0][1].cancelled():
+    if not requests[0][1].done():
         requests[0][1].set_result(SimpleNamespace(granted=True))
     lease.update(endpoints, state, lambda: snapshot)
     assert not lease.enabled and not state.granted_hint and len(requests) == 2

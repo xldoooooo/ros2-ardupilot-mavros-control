@@ -12,6 +12,9 @@ from .config import HEARTBEAT_PERIOD_SECONDS, INTERFACE_VERSION, LEASE_DURATION_
 from .event_log import EventLog
 from .models import VehicleSnapshot
 
+# 留两个心跳周期接收在途申请回执，余下退出时间用于确认更高序号的释放。
+_ACQUIRE_GRACE_SECONDS = 2 * HEARTBEAT_PERIOD_SECONDS
+
 
 @dataclass(frozen=True)
 class LeaseEndpoints:
@@ -28,6 +31,7 @@ class LeaseProgress:
     """每次建连从空进度开始，申请和释放回执不跨连接复用。"""
     sequence: int = 0
     future: object | None = None
+    acquire_unknown: bool = False  # 调用异常后仍可能在远端持权。
     last_attempt: float = 0.0
     last_heartbeat: float = 0.0
     granted_hint: bool = False
@@ -35,6 +39,7 @@ class LeaseProgress:
     release_future: object | None = None
 
     def clear_grant_hint(self) -> None:
+        """丢弃仅在本次连接生效的短暂确认。"""
         self.granted_hint = False
         self.grant_hint_deadline = 0.0
 
@@ -43,6 +48,7 @@ class ControlLease:
     """同一地面客户端跨连接保留租约序号，通过事件协调观察、控制和释放。"""
 
     def __init__(self, source_id: str, events: EventLog) -> None:
+        """为同一地面来源保存跨连接序号和释放同步信号。"""
         self._source_id = source_id
         self._events = events
         self.error = ""
@@ -51,24 +57,38 @@ class ControlLease:
         self._lease_sequence = 0
         self._release_requested = threading.Event()
         self._release_finished = threading.Event()
+        self._release_confirmed = False
         # ROS 客户端默认只观察，完整仿真/实机工作流明确开启后才允许申请租约。
         self._control_enabled = threading.Event()
 
     @property
     def enabled(self) -> bool:
+        """仅显式控制会话能续租。"""
         return self._control_enabled.is_set()
 
     def reset_for_start(self) -> None:
         """新连接默认只观察，保留客户端序号。"""
+        self._release_confirmed = False
         self._release_requested.clear()
         self._release_finished.clear()
         self.disable()
 
     def notify_context_exit(self) -> None:
-        """ROS 线程退出时唤醒等待释放的调用方。"""
+        """线程退出只唤醒等待者，不能代替远端确认。"""
+        if self._release_requested.is_set():
+            self._finish_release("ROS 连接已结束，未确认控制租约释放")
+
+    def _finish_release(self, error: str = "") -> None:
+        """先保存本次释放结果，再唤醒等待线程。"""
+        self._release_confirmed = not error
+        self.error = error
+        if error:
+            self._events.warn("lease", error)
+        self._release_requested.clear()
         self._release_finished.set()
 
     def disable(self) -> None:
+        """停止后续申请和心跳。"""
         self._control_enabled.clear()
 
     def enable(self) -> None:
@@ -87,18 +107,20 @@ class ControlLease:
             return True
         was_enabled = self.enabled
         self.disable()
-        if not was_enabled and not read_snapshot().control_authority:
+        if not was_enabled and not self._release_requested.is_set() and not read_snapshot().control_authority:
             # 仅观察会话从未持有租约，断开时不得发送多余 release 请求。
             self._release_finished.set()
             self._events.debug("lease", "仅观察会话没有控制租约，无需发送释放请求")
             return True
         self._events.info("lease", "正在主动释放机载控制租约")
+        self._release_confirmed = False
         self._release_finished.clear()
         self._release_requested.set()
         released = self._release_finished.wait(timeout=timeout)
         if not released:
+            self.error = "等待控制租约释放确认超时"
             self._events.warn("lease", "等待控制租约释放确认超时")
-        return released
+        return released and self._release_confirmed
 
     def next_sequence(self, context_sequence: int = 0) -> int:
         """分配跨 context 单调租约序号，并兼容现有上下文的局部计数。"""
@@ -125,9 +147,17 @@ class ControlLease:
         release_future = state.release_future
         if release_future is not None and release_future.done():
             state.clear_grant_hint()
-            self._release_finished.set()
-            self._release_requested.clear()
             state.release_future = None
+            try:
+                response = release_future.result()
+                if response and response.granted:
+                    state.acquire_unknown = False
+                    self._finish_release()
+                else:
+                    reason = response.message if response else "无响应"
+                    self._finish_release(f"控制租约释放被拒绝：{reason}")
+            except Exception as exc:
+                self._finish_release(f"控制租约释放异常：{exc}")
 
         snapshot = read_snapshot()
         compatible = (
@@ -143,6 +173,8 @@ class ControlLease:
                 f"接口版本不兼容：地面站 {INTERFACE_VERSION} / "
                 f"机载端 {snapshot.interface_version}"
             )
+            if self._release_requested.is_set():
+                self._finish_release(self.error)
             return
 
         self._poll_acquisition(state, now)
@@ -151,8 +183,8 @@ class ControlLease:
             self.error = "检测到多个机载状态发布者，控制传输已禁用"
             self.disable()
             state.clear_grant_hint()
-            self._release_requested.clear()
-            self._release_finished.set()
+            if self._release_requested.is_set():
+                self._finish_release(self.error)
             return
 
         # 服务响应先于状态消息到达时短暂相信 granted。若机载进程已重启且
@@ -166,21 +198,26 @@ class ControlLease:
             state.clear_grant_hint()
 
         if self._release_requested.is_set():
-            # 等待正在途中的 acquire 完成，避免刚获租约便在本地误判为无需释放。
-            if state.future is not None:
+            if state.release_future is not None:
                 return
-            owns_control = snapshot.control_authority or state.granted_hint
-            if (
-                owns_control
-                and state.release_future is None
-                and client.service_is_ready()
-            ):
+            if state.future is not None:
+                if now - state.last_attempt < _ACQUIRE_GRACE_SECONDS:
+                    return
+                # 取消本地等待不能撤回远端申请。机载按同源序号拒绝晚到的旧申请。
+                state.future.cancel()
+                state.future = None
+                state.acquire_unknown = True
+            if not (snapshot.control_authority or state.granted_hint or state.acquire_unknown):
+                self._finish_release()
+                return
+            if not client.service_is_ready():
+                self._finish_release("控制租约释放服务不可用")
+                return
+            try:
                 request = self._request(endpoints.acquire_type, node, state, release=True)
                 state.release_future = client.call_async(request)
-            elif state.release_future is None:
-                state.clear_grant_hint()
-                self._release_requested.clear()
-                self._release_finished.set()
+            except Exception as exc:
+                self._finish_release(f"控制租约释放发送失败：{exc}")
             return
 
         # 默认仅观察：即便发现兼容服务，也不申请租约或发布心跳。
@@ -215,6 +252,7 @@ class ControlLease:
         if lease_future is not None and lease_future.done():
             try:
                 response = lease_future.result()
+                state.acquire_unknown = response is None
                 state.granted_hint = bool(response and response.granted)
                 state.grant_hint_deadline = (
                     now + 1.0 if state.granted_hint else 0.0
@@ -222,6 +260,7 @@ class ControlLease:
                 self.error = "" if state.granted_hint else response.message
             except Exception as exc:
                 state.clear_grant_hint()
+                state.acquire_unknown = True
                 self.error = f"控制权申请异常: {exc}"
             state.future = None
 
