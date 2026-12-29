@@ -257,9 +257,14 @@ class Estimator:
         self.sync_delta_ms: float | None = None
         self._restore(None)
 
+    @property
+    def unresolved(self) -> bool:
+        """Only an independently confirmed challenge supplies a capture location."""
+        return self.unresolved_at is not None
+
     def _restore(self, seed: dict | None) -> None:
         """Reset estimator state, retaining only evidence echoed by the controller."""
-        self.unresolved = False
+        self.unresolved_at: list[float] | None = None
         self._prior = self._history = seed
         self._track = Track()
         self._bins: dict[int, np.ndarray] = {}
@@ -529,7 +534,7 @@ class Estimator:
 
     def update(self, detection: Detection) -> tuple[dict | None, str]:
         """Consume one predicted frame. Never reissue an old estimate for a missing line."""
-        self.unresolved = False
+        self.unresolved_at = None
         frame = self._frame
         if frame is None or frame.stamp_ns != detection.stamp_ns:
             return None, "无对应采集帧或基准已变更"
@@ -562,7 +567,8 @@ class Estimator:
                     # After a switch we cold-start inside the ordinary acquisition gate.
                     margin = 2 * max(self.tape_width_m, _CENTER_TOL)
                     if abs(offset) + margin >= prior or abs(offset) > .45:
-                        self.unresolved = True  # An independent challenger also passed the long fit.
+                        # Pair the FCU location with the exposure, not the later control tick.
+                        self.unresolved_at = frame.observed_at.tolist()
                         return None, "保留已确认直线"
                 anchor = None
             elif self._confirm or not self._history or frame.stamp_ns - self._history["stamp_ns"] > _CONFIRM_NS:

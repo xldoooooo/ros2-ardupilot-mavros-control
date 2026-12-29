@@ -44,6 +44,7 @@ struct Observation
   std::int64_t stamp_ns{};
   std::optional<Geometry> geometry;
   bool unresolved{};
+  std::optional<Vec2> unresolved_at{};  // Raw FCU XY at the conflicting exposure, if supplied.
 };
 
 struct Adjustment

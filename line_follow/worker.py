@@ -92,6 +92,7 @@ class Vision:
             result["reason"] = REASONS.get(reason, reason)
             if self.estimator.unresolved:
                 result["unresolved"] = True
+                result["unresolved_at"] = self.estimator.unresolved_at
             if geometry is not None:
                 result["geometry"] = geometry
             if metrics is not None:

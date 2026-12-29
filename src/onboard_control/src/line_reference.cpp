@@ -13,6 +13,7 @@ namespace
 // A short visible strip cannot constrain the direction at the far end of a route.
 constexpr double kMinimumSpan = 0.45;
 constexpr double kMinimumPositionQuality = 0.5;
+constexpr double kMaxCaptureDistance = .55;  // Plausible motion between exposure and receipt in metres.
 constexpr double kMaxAngle = 25. * 3.141592653589793 / 180.;
 // Leave margin for the axis servo to brake. These limits apply to the addition, not the generator.
 constexpr double kMaxShift = 0.22;  // Unconfirmed correction around the last verified station.
@@ -54,7 +55,7 @@ bool plausible(const Geometry & g, const Input & in, const Vec2 & axis)
     }
   }
   // Reject impossible camera locations or an unrelated, remote parallel stripe.
-  return (g.observed_at - in.raw.head<2>()).norm() <= 0.55 &&
+  return (g.observed_at - in.raw.head<2>()).norm() <= kMaxCaptureDistance &&
          std::abs((g.point - g.observed_at).dot(left(g.direction))) < 0.60;
 }
 }  // namespace
@@ -133,7 +134,7 @@ void Reference::prepare(Input & in)
     ++generation_;
     first_ns_ = in.now_ns;
     frame_ns_ = 0;
-    frame_.challenge(in, false);
+    frame_.challenge(0, {});
     reason_ = "等待新帧";
   }
   known_ = known;
@@ -216,7 +217,16 @@ Adjustment Reference::apply(
     } else {
       frame_ns_ = obs.stamp_ns;
       reason_ = obs.reason;
-      frame_.challenge(in, obs.unresolved);
+      if (obs.unresolved && !obs.unresolved_at) {
+        // Older workers only carried a boolean. Keep their receipt time and position paired.
+        frame_.challenge(in.now_ns, in.raw.head<2>());
+      } else if (obs.unresolved && obs.unresolved_at->allFinite() &&
+        (*obs.unresolved_at - in.raw.head<2>()).norm() <= kMaxCaptureDistance)
+      {
+        frame_.challenge(obs.stamp_ns, obs.unresolved_at);
+      } else {
+        frame_.challenge(0, {});
+      }
       if (obs.geometry && obs.geometry->stamp_ns == obs.stamp_ns &&
         plausible(*obs.geometry, in, axis_))
       {

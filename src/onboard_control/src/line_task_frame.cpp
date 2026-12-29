@@ -38,19 +38,21 @@ void TaskFrame::observe(const Geometry & g, bool ending)
   sigma_ = std::max(kSigmaFloor, g.sigma_rad);
 }
 
-void TaskFrame::challenge(const Input & in, bool unresolved)
+/** Accumulate displacement only between consecutive, fresh independent observations. */
+void TaskFrame::challenge(std::int64_t stamp_ns, const std::optional<Vec2> & position)
 {
-  // A dropped camera cannot extend a dispute. Count displacement only between fresh votes.
-  if (!anchor_ || !unresolved) {
+  if (!anchor_ || !position) {
     conflict_start_.reset();
     conflict_travel_ = 0.;
     return;
   }
-  if (!conflict_start_ || in.now_ns - last_conflict_ns_ > kContinuityNs) {
-    conflict_start_ = in.raw.head<2>();
+  if (!conflict_start_ || stamp_ns <= last_conflict_ns_ ||
+    stamp_ns - last_conflict_ns_ > kContinuityNs)
+  {
+    conflict_start_ = position;
   }
-  last_conflict_ns_ = in.now_ns;
-  conflict_travel_ = (in.raw.head<2>() - *conflict_start_).norm();
+  last_conflict_ns_ = stamp_ns;
+  conflict_travel_ = (*position - *conflict_start_).norm();
 }
 
 /** Fix the unobservable translation along the chain at its original odometric pivot.
