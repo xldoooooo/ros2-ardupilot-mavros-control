@@ -25,7 +25,7 @@ stack_birth() {
 
 # Check only the invoked program or interpreter's script, never a later argument.
 stack_owns_process() {
-  local pid="$1" role="$2" root="$3" workspace="" marker="" entry program
+  local pid="$1" role="$2" root="$3" scope="${4:-all}" workspace="" marker="" entry program
   local -a args environment
   mapfile -d '' -t args 2>/dev/null < "/proc/${pid}/cmdline" || return 1
   ((${#args[@]})) || return 1
@@ -45,6 +45,14 @@ stack_owns_process() {
   [[ -n "${program}" ]] || return 1
   if [[ "${program}" != /* && "${program}" == */* ]]; then
     program="$(realpath -m "/proc/${pid}/cwd/${program}")" || return 1
+  fi
+  # A standalone bridge or driver cannot establish that the local control stack is running.
+  if [[ "${scope}" == control ]]; then
+    case "${program##*/}" in
+      start_onboard_control.sh|onboard_control_node) ;;
+      ros2) [[ "${args[2]:-}" == onboard_control ]] || return 1 ;;
+      *) return 1 ;;
+    esac
   fi
   case "${role}:${program}" in
     video:"${root}"/scripts/onboard/start_onboard_video.sh|video:"${root}"/video_service/onboard_video_node.py) return 0 ;;
@@ -79,7 +87,7 @@ stack_owns_process() {
 
 # Snapshot only verified launchers and nodes. pgrep output is never a signal target by itself.
 stack_roots() {
-  local role="$1" root="$2" pid pattern birth
+  local role="$1" root="$2" scope="${3:-all}" pid pattern birth
   if [[ "${role}" == video ]]; then
     pattern='start_onboard_video\.sh|onboard_video_node|ffmpeg|mediamtx'
   else
@@ -88,7 +96,7 @@ stack_roots() {
   while read -r pid; do
     [[ "${pid}" =~ ^[0-9]+$ ]] && ((pid > 1 && pid != $$ && pid != PPID)) || continue
     birth="$(stack_birth "${pid}")" || continue
-    if stack_owns_process "${pid}" "${role}" "${root}"; then
+    if stack_owns_process "${pid}" "${role}" "${root}" "${scope}"; then
       printf '%s %s\n' "${pid}" "${birth}"
     else
       echo "[stop] PID ${pid} does not have verified ${role} ownership; skipped" >&2

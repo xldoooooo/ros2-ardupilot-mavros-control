@@ -69,6 +69,7 @@ echo "[navigation-switch] requested=${requested_mode}, log=${log_file}"
 
 source "${project_root}/scripts/lib/runtime_common.bash"
 source "${project_root}/scripts/lib/odin_runtime.bash"
+source "${project_root}/scripts/lib/stack_processes.bash"
 switch_step="loading the aircraft environment"
 source "${project_root}/scripts/lib/project_config.bash"
 project_config_load "${project_root}"
@@ -119,12 +120,18 @@ flight_was_running=0
 avoidance_was_service=0
 avoidance_was_running=0
 manual_avoidance_pid=""
-systemctl is-active --quiet "${flight_service}" && flight_was_service=1
-if ((flight_was_service)) || pgrep -f '(^|/)onboard_control_node([[:space:]]|$)|ros2 launch onboard_control|start_onboard_control\.sh' >/dev/null; then
+if systemctl is-active --quiet "${flight_service}"; then
+  stack_check_unit "${flight_service}" "${project_root}" start_onboard_control.sh
+  flight_was_service=1
+fi
+if ((flight_was_service)) || [[ -n "$(stack_roots flight "${project_root}" control)" ]]; then
   flight_was_running=1
 fi
 ((flight_was_running)) || { echo '[navigation-switch] no local flight stack is running; switch refused'; exit 1; }
-systemctl is-active --quiet "${avoidance_service}" && avoidance_was_service=1
+if systemctl is-active --quiet "${avoidance_service}"; then
+  stack_check_unit "${avoidance_service}" "${project_root}" start_avoidance.sh
+  avoidance_was_service=1
+fi
 if ((avoidance_was_service)) || pgrep -f '(^|/)(avoidance_bridge_node|path_planning_node)([[:space:]]|$)|ros2 launch avoidance_bridge|start_avoidance\.sh' >/dev/null; then
   avoidance_was_running=1
 fi
