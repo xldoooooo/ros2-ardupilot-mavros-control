@@ -316,7 +316,7 @@ def test_unconfirmed_exit_protects_staging_until_a_late_exit(media, failure, mon
         fault.setattr(ground_media, 'stop_process', Mock(side_effect=failure))
         with media.lock:
             media.session(end)
-            task = media._closing_relays['uav002'][1]
+            task = media._archive.stopping('uav002').task
         task.result(timeout=2)
     assert media.store.get(record_id)['state'] == 'error'
     if isinstance(failure, OSError):

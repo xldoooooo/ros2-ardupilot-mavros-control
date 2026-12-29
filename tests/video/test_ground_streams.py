@@ -107,7 +107,7 @@ def test_progress_and_interruptions_belong_to_the_detached_recording(media, tmp_
     assert current.interruptions == expected
     with media.lock:
         media.session(dict(aircraft_id='uav002', session_id='flight', action='end'))
-        task = media._closing_relays['uav002'][1]
+        task = media._archive.stopping('uav002').task
         current.interruptions.append('later warning')
         current.options['backend'] = 'cpu'
         current.metadata['mission_sequence'] = 99

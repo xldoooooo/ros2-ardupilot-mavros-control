@@ -4,6 +4,7 @@ from dataclasses import FrozenInstanceError
 
 import pytest
 
+from video_service.archive_jobs import ArchiveJobs
 from video_service.recording_session import RecordingFragment, RecordingSession
 from video_service.video_delivery import DeliveryLedger, choose_live, choose_original, choose_rebuilt
 
@@ -124,3 +125,39 @@ def test_delivery_snapshots_cannot_reopen_or_redirect_the_selected_record():
     selected, changed = ledger.fail(key, dict(mission, error='late'), 15)
     assert not changed and selected['state'] == 'ready' and selected['record_id'] == 'chosen'
     assert not list(ledger.pending())
+
+
+def test_archive_handoffs_retry_only_unacknowledged_results_and_keep_their_first_order():
+    """One aircraft can retry independently, including after the decoder pool has closed."""
+    queue = ArchiveJobs()
+    first = RecordingFragment('a', 'old', 'one', 'first.mkv', 10, 11, None, {}, {}, ())
+    next_flight = RecordingFragment('a', 'new', 'two', 'next.mkv', 12, 14, None, {}, {}, ())
+    other = RecordingFragment('b', 'old', 'three', 'other.mkv', 9, 13, None, {}, {}, ())
+    assert queue.defer(first, '', 'busy')
+    assert queue.defer(next_flight, 'failed decode', 'busy')
+    assert queue.defer(other, 'failed stop', 'busy')
+    assert not queue.defer(first, '', 'busy')
+    assert 'queue unavailable' in queue.defer(first, '', 'queue unavailable')
+    assert [item.snapshot for item in queue.pending()] == [first, next_flight, other]
+    assert [item.snapshot for item in queue.pending(first.identity)] == [first]
+    queue.acknowledged(next_flight.record_id)
+    assert [item.snapshot for item in queue.pending(errors_only=True)] == [other]
+    assert [item.snapshot for item in queue.pending()] == [first, other]
+
+
+def test_archive_stop_and_decode_snapshots_survive_reaping_during_iteration():
+    """Reclaim a completed stop without forgetting the adjacent aircraft or a running decode."""
+    queue = ArchiveJobs()
+    relay_a, relay_b, decoder = object(), object(), object()
+    queue.track_stop('a', relay_a, object())
+    queue.track_stop('b', relay_b, object())
+    queue.started('clip', decoder)
+    aircraft = queue.closing_aircraft()
+    running = queue.running()
+    queue.stopped('a')
+    assert aircraft == ('a', 'b') and queue.closing_aircraft() == ('b',)
+    assert queue.stopping('b').relay is relay_b
+    queue.stops_drained()
+    assert not queue.closing_aircraft() and queue.running() == running
+    queue.finished('clip')
+    assert not queue.running() and running == (('clip', decoder),)

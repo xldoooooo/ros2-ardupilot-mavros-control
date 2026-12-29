@@ -461,12 +461,12 @@ def test_failed_delivery_terminates_running_processing_job(tmp_path):
         worker = threading.Thread(target=run)
         worker.start()
         deadline = time.monotonic() + 3
-        while record not in media._jobs and time.monotonic() < deadline:
+        while record not in dict(media._archive.running()) and time.monotonic() < deadline:
             time.sleep(.01)
-        assert record in media._jobs
+        assert record in dict(media._archive.running())
         media.fail_delivery(dict(source_id='delivery-gui', mission_sequence=8, error='等待超时'))
         worker.join(timeout=3)
-        assert not worker.is_alive() and errors and not media._jobs
+        assert not worker.is_alive() and errors and not media._archive.running()
         assert media.store.get(record)['state'] == 'error'
     finally:
         if worker and worker.is_alive():

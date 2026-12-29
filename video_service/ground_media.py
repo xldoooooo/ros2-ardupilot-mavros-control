@@ -31,6 +31,7 @@ from video_service.camera_app.relay_status import status_path
 from video_service.relay_config import gpu_arguments, project_path
 from video_service.public_stream import PublicStreamRelay
 from video_service.remote_ftp import RemoteFTP
+from video_service.archive_jobs import ArchiveJobs
 from video_service.recording_session import RecordingFragment, RecordingSession
 from video_service.video_delivery import (
     DeliveryChoice, DeliveryLedger, choose_live, choose_original, choose_rebuilt, recording_pending,
@@ -143,9 +144,7 @@ class GroundMedia:
         self.workers = ThreadPoolExecutor(max_workers=3, thread_name_prefix='media-finalize')
         # Slow recording shutdown must not queue behind long decodes or hold the API lock.
         self._relay_stops = ThreadPoolExecutor(thread_name_prefix='relay-stop')
-        self._closing_relays = {}
-        # A failed catalog handoff must not repeat a signal or a process wait.
-        self._pending_fragments = {}
+        self._archive = ArchiveJobs()
         self.mtx = None
         self.ftp = None
         self._seen_events = set()
@@ -155,7 +154,6 @@ class GroundMedia:
         self._uploads = {}
         # Issued per aircraft by this receiver only. A restart invalidates late fragments.
         self._upload_tokens = {}
-        self._jobs = {}
         self.public_stream = PublicStreamRelay(settings)
         remote = settings.get('remote_ftp') or {}
         self.remote_ftp_enabled = bool(remote.get('enabled', False))
@@ -370,7 +368,7 @@ class GroundMedia:
                     self._finish_fragment(active)
                     self.sessions.pop(item['aircraft_id'], None)
                 self._ledger.close((item['aircraft_id'], item['session_id']))
-            for record_id, process in list(self._jobs.items()):
+            for record_id, process in self._archive.running():
                 record = self.store.get(record_id)
                 if (record and record['aircraft_id'] == item['aircraft_id']
                         and record['session_id'] == item['session_id'] and process.poll() is None):
@@ -395,7 +393,7 @@ class GroundMedia:
                 raise RuntimeError('视频交付已终止，不再自动处理')
             process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                        text=True, start_new_session=True)
-            self._jobs[record_id] = process
+            self._archive.started(record_id, process)
         try:
             stdout, stderr = process.communicate(timeout=timeout)
             if self._session_failed(record['aircraft_id'], record['session_id']):
@@ -410,22 +408,22 @@ class GroundMedia:
             raise
         finally:
             with self.lock:
-                self._jobs.pop(record_id, None)
+                self._archive.finished(record_id)
 
     def _relay_released(self, aircraft):
         """A timed-out stop must keep both the RTSP path and the staging file until exit."""
-        previous = self._closing_relays.get(aircraft)
+        previous = self._archive.stopping(aircraft)
         if previous:
-            relay, task = previous
+            relay = previous.relay
             try:
-                if not task.done() or relay.poll() is None:
+                if not previous.task.done() or relay.poll() is None:
                     return False
                 if self._processes.get(relay) and _relay_group_exists(relay.pid):
                     return False
             except OSError:
                 # The failed stop is already reported. Keep ownership and allow other deliveries.
                 return False
-            self._closing_relays.pop(aircraft)
+            self._archive.stopped(aircraft)
             self._processes.pop(relay, None)
             self.store.release_recording(relay)
         return True
@@ -543,7 +541,7 @@ class GroundMedia:
             logging.warning('服务关闭时无法启动收尾线程，直接等待中继退出：%s', exc)
             self._stop_fragment(snapshot, relay, group)
         else:
-            self._closing_relays[session.aircraft_id] = relay, task
+            self._archive.track_stop(session.aircraft_id, relay, task)
         session.detach()
 
     def _stop_fragment(self, snapshot, relay, relay_group):
@@ -561,7 +559,7 @@ class GroundMedia:
         with self.lock:
             if not reason:
                 self._processes.pop(relay, None)
-                self._closing_relays.pop(aircraft, None)
+                self._archive.stopped(aircraft)
                 self.store.release_recording(relay)
             if snapshot.record_id:
                 self._commit_fragment(snapshot, reason)
@@ -578,19 +576,16 @@ class GroundMedia:
                     self.store.update_recording(record_id, state='processing')
                     self._submit_fragment(self.workers, self._validate_recording, snapshot)
         except Exception as exc:
-            warning = f'{aircraft}/{session_id} 录像收尾失败，待重试：{exc}'
-            previous = self._pending_fragments.get(record_id)
-            if not previous or previous[2] != warning:
+            warning = self._archive.defer(snapshot, reason, exc)
+            if warning:
                 logging.exception('%s: %s', record_id, warning)
-            self._pending_fragments[record_id] = snapshot, reason, warning
         else:
-            self._pending_fragments.pop(record_id, None)
+            self._archive.acknowledged(record_id)
 
-    def _retry_fragments(self, identity=None):
+    def _retry_fragments(self, identity=None, *, errors_only=False):
         """Retry only unpublished results, never the stop or a successful submission."""
-        for snapshot, reason, _ in list(self._pending_fragments.values()):
-            if identity is None or identity == snapshot.identity:
-                self._commit_fragment(snapshot, reason)
+        for item in self._archive.pending(identity, errors_only=errors_only):
+            self._commit_fragment(item.snapshot, item.reason)
 
     def _finish(self, session, error=''):
         """Finish a session even if no corrected frame ever reached the recorder."""
@@ -674,7 +669,7 @@ class GroundMedia:
             if self.stop.is_set():
                 return
             # Reclaim late exits even when this aircraft never starts another session.
-            for aircraft in tuple(self._closing_relays):
+            for aircraft in self._archive.closing_aircraft():
                 self._relay_released(aircraft)
             self._retry_fragments()
             records = self.store.records()
@@ -900,7 +895,7 @@ class GroundMedia:
         storage = self.store.storage()
         with self.lock:
             deliveries = self._ledger.inventory()
-            fragment_error = '；'.join(warning for _, _, warning in self._pending_fragments.values())
+            fragment_error = '；'.join(item.warning for item in self._archive.pending())
         public_streams = self.public_stream.status()
         public_error = ('公网直播连接中断，正在重试' if any(
             item['state'] == 'retrying' for item in public_streams.values()) else '')
@@ -982,7 +977,7 @@ class GroundMedia:
         self._relay_stops.shutdown(wait=True)
         with self.lock:
             self._retry_fragments()
-        self._closing_relays.clear()
+            self._archive.stops_drained()
         for process, relay_group in list(self._processes.items()):
             try:
                 if relay_group:
@@ -996,11 +991,10 @@ class GroundMedia:
         self.workers.shutdown(wait=True)
         with self.lock:
             # A final decode can fail after the handoff retry. Only error writes remain safe.
-            for snapshot, reason, _ in list(self._pending_fragments.values()):
-                if reason:
-                    self._commit_fragment(snapshot, reason)
-            for record_id, (_, _, warning) in self._pending_fragments.items():
-                logging.error('媒体服务关闭时录像仍未完成收尾，已保留片段 %s：%s', record_id, warning)
+            self._retry_fragments(errors_only=True)
+            for item in self._archive.pending():
+                logging.error('媒体服务关闭时录像仍未完成收尾，已保留片段 %s：%s',
+                              item.snapshot.record_id, item.warning)
         if self.ftp:
             self.ftp.close_all()
 
