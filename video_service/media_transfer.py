@@ -126,20 +126,36 @@ class UploadQueue:
                 and record['id'].isascii() and isinstance(record.get('created_at'), (int, float)))
 
     def _save(self, record):
-        """Persist a whole queue record in one SQLite transaction."""
-        with self.lock, self.db:
-            delivery = self.db.execute('SELECT state, error FROM delivery WHERE session_id=?',
-                                       (record['session_id'],)).fetchone()
-            if delivery:
+        """Resolve ownership and delivery under the same write lock as the new state."""
+        with self.lock:
+            if self.db.in_transaction:
+                raise RuntimeError('Cannot save an upload in an open transaction')
+            if self._owner_version is None:
                 self._refresh_owners()
-            if (delivery and record['kind'] != 'event' and record['state'] != 'cache_deleted'
-                    and self._can_process(record)):
-                if delivery[0] == 'failed':
-                    record.update(state='needs_attention', error=delivery[1], retry_at=0)
-                elif delivery[0] == 'ready' and record['kind'] == 'video':
-                    record.update(state='retained', error='', retry_at=0,
-                                  acknowledged_at=record.get('acknowledged_at') or time.time())
-            self._write_record(record)
+            with self.db:
+                self.db.execute('BEGIN IMMEDIATE')
+                self._refresh_owners()
+                if self._can_process(record):
+                    self._apply_delivery(record)
+                elif self.db.execute('SELECT 1 FROM uploads WHERE id=?', (record['id'],)).fetchone():
+                    # Keep new registrations, but never overwrite blocked history with a late ACK.
+                    return
+                self._write_record(record)
+
+    def _apply_delivery(self, record):
+        """Let the latest terminal decision override any stale worker snapshot."""
+        if record['kind'] == 'event' or record['state'] == 'cache_deleted':
+            return None
+        delivery = self.db.execute('SELECT state, error FROM delivery WHERE session_id=?',
+                                   (record['session_id'],)).fetchone()
+        if not delivery:
+            return None
+        if delivery[0] == 'failed':
+            record.update(state='needs_attention', error=delivery[1], retry_at=0)
+        elif delivery[0] == 'ready' and record['kind'] == 'video':
+            record.update(state='retained', error='', retry_at=0,
+                          acknowledged_at=record.get('acknowledged_at') or time.time())
+        return delivery[0]
 
     def _write_record(self, record):
         """Write inside the caller's locked transaction, without an implicit intermediate commit."""
