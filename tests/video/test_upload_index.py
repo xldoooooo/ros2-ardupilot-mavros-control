@@ -45,6 +45,21 @@ def test_mismatched_key_isolates_both_ids_without_releasing_a_live_reference():
     assert not index.shared_source('clip')
 
 
+def test_rebuild_keeps_ownership_when_the_caller_clears_its_key_check():
+    """Neither an ambiguous record nor a valid sibling may inherit cleanup permission."""
+    broken = dict(id='json', aircraft_id='one', session_id='s', path='clip', created_at=1, state='retained')
+    sibling = dict(broken, id='other', created_at=2)
+    rows = [broken, sibling]
+    index = UploadIndex('one')
+    check = index.check_keys(rows, [b'sql', b'other'])
+    index.rebuild(rows, check, version=7, changes=10, in_transaction=False)
+    check.bad_ids.clear()
+    check.unverified_paths.clear()
+    assert not index.allows_cleanup(broken) and not index.allows_cleanup(sibling)
+    assert index.ambiguous_key('sql') and index.ambiguous_key('json')
+    assert not index.authorized(broken) and index.authorized(sibling)
+
+
 def test_second_start_requires_new_evidence_even_for_the_same_profile():
     """Ordinary progress preserves the fast lookup, a second registration forces a scan."""
     start = dict(id='a', aircraft_id='one', session_id='s', kind='event', event='session_start',
