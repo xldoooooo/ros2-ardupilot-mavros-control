@@ -69,12 +69,15 @@ done
 
 runtime_source_setup "${onboard_setup}"
 
-runtime_ensure_package mavros
+# A configured fix supplies MAVROS itself and need not be in the automatic search roots.
+if [[ -z "${MAVROS_OVERLAY_SETUP:-}" ]]; then
+  runtime_ensure_package mavros
+fi
 runtime_ensure_package extnav_bridge "${EXTNAV_OVERLAY_SETUP:-}"
 
 # Apply the explicitly selected MAVROS fix after generic package discovery.
 if [[ -n "${MAVROS_OVERLAY_SETUP:-}" ]]; then
-  runtime_source_setup "${MAVROS_OVERLAY_SETUP}"
+  runtime_ensure_package mavros "${MAVROS_OVERLAY_SETUP}"
 fi
 # Source Odin last so pre-existing external workspaces cannot select the old driver.
 odin_source_project_overlay "${project_root}"
@@ -86,6 +89,10 @@ done
 if [[ -n "${EXTNAV_OVERLAY_SETUP:-}" ]]; then
   extnav_root="$(runtime_package_overlay_root extnav_bridge "${EXTNAV_OVERLAY_SETUP}")"
   runtime_checked_package_prefix extnav_bridge "${extnav_root}" >/dev/null
+fi
+if [[ -n "${MAVROS_OVERLAY_SETUP:-}" ]]; then
+  mavros_root="$(runtime_package_overlay_root mavros "${MAVROS_OVERLAY_SETUP}")"
+  runtime_checked_package_prefix mavros "${mavros_root}" >/dev/null
 fi
 odin_config_file="$(odin_resolve_config "${project_root}" "${odin_config_selection}")" || exit $?
 readonly odin_config_file
@@ -103,6 +110,7 @@ fi
 echo "[startup] auto-discovered ROS=${ROS_DISTRO:-unknown}"
 echo "[startup] workspace=${project_root}"
 echo "[startup] FCU=${fcu_device}:${fcu_baud}"
+echo "[startup] mavros=$(runtime_package_prefix mavros)"
 echo "[startup] mavros profile=${mavros_launch}"
 echo "[startup] odin=$(runtime_package_prefix odin_ros_driver)"
 echo "[startup] odin config=${odin_config_file}"

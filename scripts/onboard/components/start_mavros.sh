@@ -19,7 +19,7 @@ readonly fcu_device
 readonly fcu_baud="${MAVROS_FCU_BAUD:-460800}"
 runtime_source_setup "${ros_setup}"
 if [[ -n "${MAVROS_OVERLAY_SETUP:-}" ]]; then
-  runtime_source_setup "${MAVROS_OVERLAY_SETUP}"
+  runtime_ensure_package mavros "${MAVROS_OVERLAY_SETUP}"
 fi
 
 export ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-0}"
