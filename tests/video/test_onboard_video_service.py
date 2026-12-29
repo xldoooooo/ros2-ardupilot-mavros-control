@@ -336,6 +336,13 @@ def _stop_at_ready(tmp_path, stop_signal, launch="script") -> None:
     try:
         assert ready.wait(10.0), "".join(lines)
         assert process.poll() is None
+        if launch == "package":
+            duplicate = subprocess.run(
+                [sys.executable, video / "onboard_video_node.py"], cwd=tmp_path,
+                env=environment, text=True, capture_output=True, timeout=8,
+            )
+            assert duplicate.returncode != 0 and "已有独立机载视频服务" in duplicate.stderr
+            assert process.poll() is None
         process.send_signal(stop_signal)
         process.wait(timeout=8.0)
         reader.join(timeout=2.0)
