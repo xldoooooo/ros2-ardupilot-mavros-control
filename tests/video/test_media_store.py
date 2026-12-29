@@ -349,6 +349,17 @@ def test_recording_publication_reports_missing_rename_api(tmp_path, monkeypatch)
     assert error.value.errno == errno.ENOSYS
 
 
+def test_recording_publication_withdraws_url_after_unexpected_size_change(tmp_path):
+    """A stale listing must not advertise a file of a different length as validated."""
+    with closing(MediaStore(tmp_path / 'ground', 10000, calibration_file(tmp_path))) as store:
+        clip = tmp_path / 'recording.mkv'
+        clip.write_bytes(b'validated')
+        record = store.get(store.register_processed(clip, 'uav002', 'flight'))
+        assert store.public_url(record)
+        Path(record['path']).write_bytes(b'replacement')
+        assert not store.public_url(record)
+
+
 def test_recording_publication_rolls_back_reservation_on_file_error(tmp_path):
     """A real directory error must leave a retryable input and no phantom recording."""
     with closing(MediaStore(tmp_path / 'ground', 10000, calibration_file(tmp_path))) as store:
