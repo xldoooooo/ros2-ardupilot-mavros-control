@@ -17,7 +17,15 @@ namespace
 {
 using namespace std::chrono_literals;
 using Settlement = CalibrationRun::Settlement;
+using Fusion = CalibrationRun::Fusion;
+// A nonzero steady time distinguishes a live transaction from an unset timestamp.
 const CalibrationRun::Time t0{10s};
+
+/** Start all four callbacks together unless the test supplies a specific delivery order. */
+Fusion simultaneous(CalibrationRun::Time entered, CalibrationRun::SourceStamps sources = {})
+{
+  return {{entered, entered, entered, entered}, sources};
+}
 
 TEST(CalibrationRun, OwnerHeartbeatsAndStrictTimeouts)
 {
@@ -69,7 +77,7 @@ TEST(CalibrationRun, FusedWindowIsTaskScopedAndStopRetainsRequestIdentity)
   EXPECT_TRUE(state.follow_fusion);
   run.applied(t0, 40, 9, 6);
   EXPECT_FALSE(run.continues(true));
-  EXPECT_EQ(run.settle(t0 + 1s, true, {0., 0.}, 0., false, 0.), Settlement::Complete);
+  EXPECT_EQ(run.settle(t0 + 1s, simultaneous(t0 + 1ns), {0., 0.}, 0., false, 0.), Settlement::Complete);
   run.stop();
   EXPECT_FALSE(run.active());
   EXPECT_FALSE(run.tracks("job-1"));
@@ -106,7 +114,8 @@ TEST(CalibrationRun, FusionDwellRestartsOnLossOrExcessReferenceMotion)
   EXPECT_TRUE(run.state().follow_fusion);
   run.applied(t0, 20, 9, 6);
   const auto settle = [&](auto dt, bool fused, double x) {
-      return run.settle(t0 + dt, fused, {x, 0.}, 1., true, .125);
+      const auto evidence = fused ? std::optional{simultaneous(t0 + dt)} : std::nullopt;
+      return run.settle(t0 + dt, evidence, {x, 0.}, 1., true, .125);
     };
   EXPECT_EQ(settle(1s, true, 1.), Settlement::Waiting);
   EXPECT_EQ(settle(2s, false, 1.), Settlement::Waiting);
@@ -229,7 +238,7 @@ TEST(CalibrationEvidence, OneInterruptedApplicationRequiresANewDwell)
   run.started("job");
   run.applied(t0 + 1s, 100, 9, 5);
   const auto settle = [&run](auto dt) {
-      return run.settle(t0 + dt, true, {0., 0.}, 1., false, 0.);
+      return run.settle(t0 + dt, simultaneous(t0 + dt), {0., 0.}, 1., false, 0.);
     };
   EXPECT_EQ(settle(2s), Settlement::Waiting);
   run.interrupt_fusion();
@@ -240,7 +249,50 @@ TEST(CalibrationEvidence, OneInterruptedApplicationRequiresANewDwell)
   run.applied(t0 + 4s, 200, 9, 5);
   EXPECT_EQ(settle(5s), Settlement::Waiting);
   EXPECT_EQ(settle(6s - 1ns), Settlement::Waiting);
+  EXPECT_EQ(run.settle(t0 + 6s, simultaneous(t0 + 6s - 1ns), {0., 0.}, 1., false, 0.), Settlement::Waiting);
   EXPECT_EQ(settle(6s), Settlement::Complete);
+}
+
+/** A clock 400 ms ahead can prove 300 ms of progress only after another full 300 ms. */
+TEST(CalibrationRun, SourceSpanExcludesInitialClockOffset)
+{
+  CalibrationRun run;
+  run.begin(t0, {"service", "session", 4}, 8, 15, 1);
+  run.started("job");
+  run.applied(t0, 1, 9, 5);
+  auto observation = simultaneous(t0 + 1s, {1'400'000'000, 0, 1'000'000'000, 1'000'000'000});
+  const auto settle = [&]() {
+      return run.settle(observation.entered[0], observation, {0., 0.}, .3, false, 0.);
+    };
+  EXPECT_EQ(settle(), Settlement::Waiting);
+  observation.entered.fill(t0 + 1300ms);
+  observation.source_ns = {1'699'999'999, 0, 1'300'000'000, 1'300'000'000};
+  EXPECT_EQ(settle(), Settlement::Waiting);
+  observation.source_ns[0] += 1;
+  EXPECT_EQ(settle(), Settlement::Complete);
+}
+
+/** A clock step after a good first frame cannot pay for a subsequent slow source. */
+TEST(CalibrationRun, LeadingStepCannotCoverLaterBacklog)
+{
+  CalibrationRun run;
+  run.begin(t0, {"service", "session", 4}, 8, 15, 1);
+  run.started("job");
+  run.applied(t0, 1, 9, 5);
+  const auto settle = [&](int tick, std::int64_t velocity_stamp) {
+      const auto stamp = 1'000'000'000 + tick * 25'000'000;
+      const auto entered = t0 + 1s + tick * 25ms;
+      const auto evidence = simultaneous(entered, {stamp, velocity_stamp, stamp, stamp});
+      return run.settle(entered, evidence, {0., 0.}, .3, false, 0.);
+    };
+  EXPECT_EQ(settle(0, 1'000'000'000), Settlement::Waiting);
+  // Velocity gains 400 ms at tick one, then advances by just 1 ms per 25 ms.
+  for (int tick = 1; tick <= 13; ++tick) {
+    EXPECT_EQ(settle(tick, 1'425'000'000 + (tick - 1) * 1'000'000), Settlement::Waiting);
+  }
+  // The same clock resumes at real speed, with no further jump or loss of identity.
+  EXPECT_EQ(settle(23, 1'687'000'000), Settlement::Waiting);
+  EXPECT_EQ(settle(24, 1'712'000'000), Settlement::Complete);
 }
 
 TEST(CalibrationEvidence, FusionKeepsDistinctAcquisitionAndReceiptBoundaries)
@@ -266,7 +318,7 @@ TEST(CalibrationEvidence, FusionKeepsDistinctAcquisitionAndReceiptBoundaries)
   const LocalMeasurements<>::Evidence fresh{true, application + 1ns, application + 1ns, 101};
   CalibrationEvidence::Fcu fcu{vehicle, 0., fresh, fresh};
   const auto fused = [&](auto age, std::int64_t ros_now = 101) {
-      return evidence.fused(samples.pose_time + age, ros_now, run.state(), fcu, 1., .25, .125);
+      return evidence.fusion(samples.pose_time + age, ros_now, run.state(), fcu, 1., .25, .125);
     };
   EXPECT_FALSE(fused(1ns));
   pose.header.stamp.nanosec = 101;
@@ -280,6 +332,19 @@ TEST(CalibrationEvidence, FusionKeepsDistinctAcquisitionAndReceiptBoundaries)
   EXPECT_FALSE(fused(1s));
   EXPECT_TRUE(fused(1ns, 1'000'000'101));
   EXPECT_FALSE(fused(1ns, 1'000'000'102));
+  // The bridge callback might have entered before the controller acquired its application lock.
+  evidence.observe(pose, application);
+  EXPECT_FALSE(fused(1ns));
+  evidence.observe(pose, application + 5ns);
+  evidence.observe(velocity, application - 1ns);
+  EXPECT_FALSE(fused(1ns));
+  evidence.observe(velocity, application + 5ns);
+  fcu.pose.entered = fcu.velocity.entered = application + 5ns;
+  const auto delayed = fused(1ns);
+  ASSERT_TRUE(delayed);
+  EXPECT_EQ(delayed->entered, simultaneous(application + 5ns).entered);
+  EXPECT_EQ(delayed->source_ns, (CalibrationRun::SourceStamps{101, 101, 101, 101}));
+  fcu.pose = fcu.velocity = fresh;
   for (auto * sample : {&fcu.pose, &fcu.velocity}) {
     // A callback may wait for the control lock until after application.
     sample->entered = t0;

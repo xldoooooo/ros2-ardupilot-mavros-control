@@ -3,6 +3,7 @@
  */
 #include "onboard_control/calibration_evidence.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <utility>
 #include <tf2/LinearMath/Matrix3x3.h>
@@ -57,8 +58,9 @@ void CalibrationEvidence::observe(const Extnav & message)
 }
 
 /** Compare adjacent stamps so a single future outlier cannot poison subsequent jobs. */
-bool CalibrationEvidence::observe(const geometry_msgs::msg::PoseStamped & message)
+bool CalibrationEvidence::observe(const geometry_msgs::msg::PoseStamped & message, Time entered)
 {
+  samples_.pose_entered = entered;
   samples_.pose = message;
   samples_.pose_time = Clock::now();
   const auto previous = std::exchange(samples_.pose_stamp, stamp_ns(message.header.stamp));
@@ -66,8 +68,9 @@ bool CalibrationEvidence::observe(const geometry_msgs::msg::PoseStamped & messag
 }
 
 /** Velocity has its own publisher and may stall independently of pose. */
-bool CalibrationEvidence::observe(const geometry_msgs::msg::TwistStamped & message)
+bool CalibrationEvidence::observe(const geometry_msgs::msg::TwistStamped & message, Time entered)
 {
+  samples_.velocity_entered = entered;
   const auto & v = message.twist.linear;
   samples_.velocity = {v.x, v.y, v.z};
   samples_.velocity_time = Clock::now();
@@ -182,22 +185,26 @@ bool CalibrationEvidence::applied(const Run & run) const
     extnav.final_sample_odin_session_id == run.session;
 }
 
-/** A delayed pre-application packet cannot establish post-application fusion. */
-bool CalibrationEvidence::fused(Time now, std::int64_t ros_now_ns, const Run & run, const Fcu & fcu,
-  double pose_timeout, double distance_tolerance, double speed_tolerance) const
+/** Retain the callback entry time paired with each source stamp for the full dwell. */
+std::optional<CalibrationRun::Fusion> CalibrationEvidence::fusion(Time now,
+  std::int64_t ros_now_ns, const Run & run, const Fcu & fcu, double pose_timeout,
+  double distance_tolerance, double speed_tolerance) const
 {
-  // Both control outputs of the bridge use ROS time. Raw Odin may use device uptime.
+  // Callback entry fences queued work. A leading source stamp cannot certify a later callback.
+  const std::array entered{fcu.pose.entered, fcu.velocity.entered,
+    samples_.pose_entered, samples_.velocity_entered};
+  if (*std::min_element(entered.begin(), entered.end()) <= run.application_time) {return std::nullopt;}
   const auto current_source = [&](std::int64_t stamp) {
       return stamp > run.application_stamp && std::abs(ros_now_ns - stamp) * 1.e-9 <= pose_timeout;
     };
   const auto follows = [&](const LocalMeasurements<>::Evidence & sample) {
-      return sample.valid && sample.progressing && sample.entered > run.application_time &&
+      return sample.valid && sample.progressing &&
         (!sample.source_ns || current_source(*sample.source_ns));
     };
   if (!follows(fcu.pose) || !follows(fcu.velocity) ||
     !current_source(samples_.pose_stamp) || !current_source(samples_.velocity_stamp))
   {
-    return false;
+    return std::nullopt;
   }
   const auto & pose = samples_.pose.pose;
   tf2::Quaternion attitude;
@@ -206,12 +213,15 @@ bool CalibrationEvidence::fused(Time now, std::int64_t ros_now_ns, const Run & r
   tf2::Matrix3x3(attitude).getRPY(roll, pitch, yaw);
   const double distance = std::hypot(fcu.vehicle.position.x() - pose.position.x,
     fcu.vehicle.position.y() - pose.position.y);
-  return std::chrono::duration<double>(now - samples_.pose_time).count() < pose_timeout &&
+  const bool settled = std::chrono::duration<double>(now - samples_.pose_time).count() < pose_timeout &&
     std::isfinite(distance) &&
     distance <= distance_tolerance && std::abs(normalize_angle(fcu.yaw - yaw)) <= kFusionYawTolerance &&
     fcu.vehicle.velocity.norm() <= speed_tolerance &&
     samples_.velocity.head<2>().norm() <= speed_tolerance &&
     (fcu.vehicle.velocity - samples_.velocity).head<2>().norm() <= speed_tolerance;
+  if (!settled) {return std::nullopt;}
+  return CalibrationRun::Fusion{entered, {fcu.pose.source_ns.value_or(0), fcu.velocity.source_ns.value_or(0),
+    samples_.pose_stamp, samples_.velocity_stamp}};
 }
 
 /** Snapshot the exact extnav sample convention. Missing status is never an identity transform. */

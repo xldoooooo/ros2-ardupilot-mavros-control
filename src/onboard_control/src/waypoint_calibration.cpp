@@ -57,14 +57,16 @@ void OnboardControlNode::initialize_calibration()
   calibration_pose_subscription_ = create_subscription<geometry_msgs::msg::PoseStamped>(
     "/extnav/pose_fcu", rclcpp::QoS(10),
     [this](geometry_msgs::msg::PoseStamped::SharedPtr message) {
+      const auto entered = SteadyClock::now();
       std::lock_guard<std::recursive_mutex> lock(mutex_);
-      if (!calibration_evidence_.observe(*message)) {calibration_.interrupt_fusion();}
+      if (!calibration_evidence_.observe(*message, entered)) {calibration_.interrupt_fusion();}
     }, telemetry_subscription_options_);
   calibration_velocity_subscription_ = create_subscription<geometry_msgs::msg::TwistStamped>(
     "/extnav/velocity_fcu", rclcpp::QoS(10),
     [this](geometry_msgs::msg::TwistStamped::SharedPtr message) {
+      const auto entered = SteadyClock::now();
       std::lock_guard<std::recursive_mutex> lock(mutex_);
-      if (!calibration_evidence_.observe(*message)) {calibration_.interrupt_fusion();}
+      if (!calibration_evidence_.observe(*message, entered)) {calibration_.interrupt_fusion();}
     }, telemetry_subscription_options_);
 }
 
@@ -386,13 +388,13 @@ void OnboardControlNode::update_waypoint_calibration(const SteadyTime & now, dou
     std::min(waypoint_tolerance_, search_config_.stop_error) : waypoint_tolerance_;
   const auto & pose = measurements_.pose();
   const auto & velocity = measurements_.velocity();
-  const bool fused = calibration_evidence_.fused(now, get_clock()->now().nanoseconds(), run,
+  const auto evidence = calibration_evidence_.fusion(now, get_clock()->now().nanoseconds(), run,
     {measurements_.motion(), measurements_.attitude().yaw, pose, velocity},
     pose_timeout_seconds_, fusion_tolerance, waypoint_arrival_speed_tolerance_);
   const bool check_join = line_run_.active() && line_reference_.history() && waypoint_task_.next() != nullptr;
   const double join_speed = searched ?
     std::min(search_config_.stop_speed, waypoint_arrival_speed_tolerance_) : waypoint_arrival_speed_tolerance_;
-  const auto settled = calibration_.settle(now, fused, reference_state_.current().position.head<2>(),
+  const auto settled = calibration_.settle(now, evidence, reference_state_.current().position.head<2>(),
     waypoint_hold_seconds_, searched || check_join, join_speed);
   if (settled == CalibrationRun::Settlement::Waiting) {return;}
   if (settled == CalibrationRun::Settlement::Settling) {

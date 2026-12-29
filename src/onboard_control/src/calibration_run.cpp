@@ -3,6 +3,7 @@
  */
 #include "onboard_control/calibration_run.hpp"
 
+#include <algorithm>
 #include <utility>
 
 namespace onboard_control
@@ -139,19 +140,36 @@ void CalibrationRun::interrupt_fusion()
 }
 
 /** The frame can translate despite near-zero velocity. Check the same dwell for line joins. */
-CalibrationRun::Settlement CalibrationRun::settle(Time now, bool fused, const Eigen::Vector2d & reference,
-  double hold_seconds, bool check_motion, double join_speed)
+CalibrationRun::Settlement CalibrationRun::settle(Time now, const std::optional<Fusion> & evidence,
+  const Eigen::Vector2d & reference, double hold_seconds, bool check_motion, double join_speed)
 {
-  if (!fused || state_.application_time == Time{}) {
+  if (!evidence || state_.application_time == Time{}) {
     state_.stable_since = {};
     return Settlement::Waiting;
   }
   if (state_.stable_since == Time{}) {
     state_.stable_since = now;
     fusion_start_ = reference;
+    source_origins_ = {};
   }
   const double held = std::chrono::duration<double>(now - state_.stable_since).count();
-  if (held < hold_seconds) {return Settlement::Waiting;}
+  using Nanoseconds = std::chrono::nanoseconds;
+  auto observed = std::chrono::duration_cast<Nanoseconds>(now - state_.stable_since);
+  for (std::size_t i = 0; i < source_origins_.size(); ++i) {
+    const auto since = evidence->entered[i] - state_.stable_since;
+    const auto elapsed = std::max(Nanoseconds::zero(), std::chrono::duration_cast<Nanoseconds>(since));
+    observed = std::min(observed, elapsed);
+    const auto stamp = evidence->source_ns[i];
+    if (stamp == 0) {continue;}
+    // Never credit source time beyond this callback, even after a jump partway through the dwell.
+    auto & origin = source_origins_[i];
+    origin = origin == 0 ? stamp : std::max(origin, stamp - elapsed.count());
+    observed = std::min(observed, Nanoseconds(stamp - origin));
+  }
+  // Polling a single valid sample cannot finish a positive dwell. A zero hold stays immediate.
+  if (hold_seconds > 0. && std::chrono::duration<double>(observed).count() < hold_seconds) {
+    return Settlement::Waiting;
+  }
   if (check_motion && (reference - fusion_start_).norm() > join_speed * held) {
     state_.stable_since = {};
     return Settlement::Settling;

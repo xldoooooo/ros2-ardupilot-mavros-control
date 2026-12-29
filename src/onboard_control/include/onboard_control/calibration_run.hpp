@@ -3,6 +3,7 @@
  */
 #pragma once
 
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <optional>
@@ -19,6 +20,14 @@ class CalibrationRun
 {
 public:
   using Time = std::chrono::steady_clock::time_point;
+  // FCU pose and velocity, then bridge pose and velocity. Each source has its own callback.
+  static constexpr std::size_t kFusionInputs = 4;
+  using SourceStamps = std::array<std::int64_t, kFusionInputs>;
+  struct Fusion
+  {
+    std::array<Time, kFusionInputs> entered;
+    SourceStamps source_ns{};  // Zero denotes an unstamped input.
+  };
   enum class Settlement {Waiting, Settling, Complete};
   struct Window
   {
@@ -67,8 +76,8 @@ public:
   void observe_application(bool applying, std::uint64_t revision);
   void applied(Time observed, std::int64_t stamp, std::uint64_t revision, std::uint64_t window);
   void interrupt_fusion();
-  Settlement settle(Time now, bool fused, const Eigen::Vector2d & reference, double hold_seconds,
-    bool check_motion, double join_speed);
+  Settlement settle(Time now, const std::optional<Fusion> & evidence, const Eigen::Vector2d & reference,
+    double hold_seconds, bool check_motion, double join_speed);
   void failed(const std::string & reason);
   void taken_over();
   void stop();
@@ -79,5 +88,6 @@ private:
   std::uint64_t sequence_{};
   Time renewed_{};
   Eigen::Vector2d fusion_start_{Eigen::Vector2d::Zero()};
+  SourceStamps source_origins_{};  // Per-source dwell origins, adjusted for forward clock steps.
 };
 }  // namespace onboard_control
