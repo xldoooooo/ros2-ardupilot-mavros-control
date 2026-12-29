@@ -99,6 +99,11 @@ class GroundStationRosController:
         return self._session.domain_id
 
     @property
+    def connection_generation(self) -> int:
+        """同域重建也须使旧请求和模态确认失效。"""
+        return self._session.generation
+
+    @property
     def discovery_range(self) -> str:
         """返回当前 ROS context 的发现范围。"""
         return self._session.discovery_range
@@ -321,11 +326,12 @@ class GroundStationRosController:
 
     def _enqueue(self, name: str, argument=None, *, confirmed_navigation: tuple[str, str] | None = None) -> int:
         """为所有高层输入分配同一单调序号并投递给 ROS 线程。"""
+        generation = self.connection_generation
         with self._ticket_lock:
             ticket = self._next_ticket
             self._next_ticket += 1
             # 环境维护线程和界面可同时提交，取号和投递必须使用同一顺序。
-            self._command_queue.put(CommandRequest(ticket, name, argument, confirmed_navigation))
+            self._command_queue.put(CommandRequest(ticket, name, argument, confirmed_navigation, generation))
         self._events.debug("command", f"命令已排队：{name} (ticket={ticket})")
         return ticket
 
@@ -343,6 +349,7 @@ class GroundStationRosController:
         """新连接只复用客户端的队列、序号和结果，不继承在途请求。"""
         return CommandTransport(
             endpoints, source_id=self._source_id, tag_source=self._tag_source,
+            connection_generation=self.connection_generation,
             hardware=self.domain_id == HARDWARE_DOMAIN_ID, commands=self._command_queue,
             results=self._command_results, events=self._events, lease=self._lease,
             read_snapshot=self._state.snapshot, read_backend=self._backend.snapshot,

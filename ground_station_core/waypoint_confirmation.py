@@ -23,6 +23,7 @@ class WaypointSession:
     mode: str
     active: bool
     station: tuple[str, str] | None = None
+    connection_generation: int = 0
 
     def rejection(
         self, session: WaypointSession, previous: VehicleSnapshot, snapshot: VehicleSnapshot, *, same_client: bool,

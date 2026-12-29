@@ -269,6 +269,8 @@ class CommandRequest:
     argument: object = None
     # 仅本地核对确认时的坐标系和地图，不扩展 ROS 线协议。
     confirmed_navigation: tuple[str, str] | None = None
+    # 命令可能在重连清队列之后才完成投递，仍须拒绝旧代次。
+    connection_generation: int = 0
 
 
 @dataclass(frozen=True)

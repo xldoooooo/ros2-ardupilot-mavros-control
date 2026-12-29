@@ -76,8 +76,11 @@ class CommandTransport:
         commands: queue.Queue[CommandRequest], results: command_results.CommandResults,
         events: EventLog, lease: ControlLease, read_snapshot: Callable[[], VehicleSnapshot],
         read_backend: Callable[[], AvoidanceBackendSnapshot],
+        connection_generation: int = 0,
     ):
+        """每个发送器只处理所属连接的请求。"""
         self._ports = endpoints
+        self._connection_generation = connection_generation
         self._source_id = source_id
         self._hardware = hardware
         self._commands = commands
@@ -111,6 +114,10 @@ class CommandTransport:
         try:
             command = self._commands.get_nowait()
         except queue.Empty:
+            command = None
+        if command is not None and command.connection_generation != self._connection_generation:
+            # 旧票不能抢占当前连接的 Tag 核验。
+            self._results.record(command.ticket, command.name, False, "ROS 传输环境已切换，旧命令已取消")
             command = None
         verified = False
         if self._tags.active:

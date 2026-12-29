@@ -2182,7 +2182,7 @@ class GroundStationWindow(QMainWindow):
         simulation = self._connection_mode == "simulation"
         if not simulation:
             # 独立指令绑定收件站。已提交的巡检仍跟随原任务，人工降落不依赖上位机。
-            session = self._waypoint_session(upstream=True) if command else None
+            session = self._waypoint_session(upstream=command is not None)
             if not self._confirm_action(
                 "确认降落",
                 "飞行器将切换 LAND 并开始下降。请确认降落区安全。",
@@ -2190,8 +2190,8 @@ class GroundStationWindow(QMainWindow):
                 auto_execute=upstream,
             ):
                 return None
-            if session and session != self._waypoint_session(upstream=True):
-                self._events.warn("upstream", "降落倒计时期间连接会话已改变，旧指令已取消")
+            if session != self._waypoint_session(upstream=command is not None):
+                self._events.warn("upstream" if upstream else "operator", "降落确认期间连接会话已改变，旧指令已取消")
                 return None
             actor = "上位机倒计时结束，自动" if upstream else "操作者确认"
             self._events.warn(
@@ -2246,6 +2246,7 @@ class GroundStationWindow(QMainWindow):
             self._ros.source_id, getattr(self._ros, "domain_id", None),
             self._connection_mode, self._environment_active,
             (station.url, station.client_no) if station else None,
+            getattr(self._ros, "connection_generation", 0),
         )
 
     def _cancel_waypoint_confirmation(self, reason: str) -> None:

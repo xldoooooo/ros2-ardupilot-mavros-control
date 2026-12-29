@@ -59,7 +59,7 @@ def test_g3_manual_takeoff_rechecks_after_confirmation(editor, changed):
     assert [name for name, _ in ros.calls] == ([] if changed else ["takeoff"])
 
 
-@pytest.mark.parametrize("change", ["authority", "mode", "domain", "frame", "map", "profile", "height", "01"])
+@pytest.mark.parametrize("change", ["authority", "mode", "domain", "reconnect", "frame", "map", "profile", "height", "01"])
 def test_g3_takeoff_binds_the_confirmed_intent(editor, change):
     """起飞确认期间插入 01 或改变配置、坐标和会话，最多只能执行原确认一次。"""
     window, ros, _, _ = editor
@@ -77,6 +77,8 @@ def test_g3_takeoff_binds_the_confirmed_intent(editor, change):
             window._connection_mode = "simulation"
         elif change == "domain":
             ros.domain_id = 99
+        elif change == "reconnect":
+            ros.connection_generation = 2
         elif change == "profile":
             window.waypoints.reference_combo.setCurrentIndex(0)
         elif change == "height":
@@ -91,6 +93,20 @@ def test_g3_takeoff_binds_the_confirmed_intent(editor, change):
     window.operations.takeoff_button.click()
     assert prompts == ["确认起飞"]
     assert [name for name, _ in ros.calls] == (["takeoff"] if change == "01" else [])
+
+
+def test_manual_landing_confirmation_expires_on_reconnect_but_can_be_reissued(editor):
+    """同域重连时丢弃旧确认，新一轮人工 LAND 仍能立即执行。"""
+    window, ros, _, _ = editor
+
+    def reconnect(*args, **kwargs):
+        """在确认中只更换 ROS context。"""
+        ros.connection_generation = 2
+        return True
+
+    window._confirm_action = reconnect
+    assert window._land() is None and not ros.calls
+    assert window._land() == 1 and ros.calls == [("land", None)]
 
 
 @pytest.mark.parametrize("source", ["manual", "03"])

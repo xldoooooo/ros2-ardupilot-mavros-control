@@ -40,6 +40,8 @@ class RosSession:
         self._backend = backend
         self._preview = preview
         self._running = False
+        # 同域重建 context 也会换代，重复 start 复用原线程时保持不变。
+        self._generation = 0
         self._ready = False
         self._error: str | None = None
         self._thread: threading.Thread | None = None
@@ -55,6 +57,11 @@ class RosSession:
     @property
     def running(self) -> bool:
         return self._running
+
+    @property
+    def generation(self) -> int:
+        """当前客户端内的 ROS 连接代次，不属于线协议。"""
+        return self._generation
 
     @property
     def ready(self) -> bool:
@@ -143,6 +150,7 @@ class RosSession:
                 )
                 self._reset_observations()
                 self._discard_queued(commands, results)
+                self._generation += 1
                 self._active_domain_id = desired_domain
                 self._active_discovery_range = desired_discovery
                 self._events.info(
