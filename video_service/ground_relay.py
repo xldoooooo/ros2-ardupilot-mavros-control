@@ -15,9 +15,14 @@ import sys
 import tempfile
 import time
 
-from camera_app.relay_status import status_path, write_status
-from relay_calibration import Calibration, DEFAULT_INTRINSICS
-from relay_config import render_devices
+# The supervisor and CPU worker also launch this file directly.
+_PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if not __package__ and str(_PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_PROJECT_ROOT))
+
+from video_service.camera_app.relay_status import status_path, write_status
+from video_service.relay_calibration import Calibration, DEFAULT_INTRINSICS
+from video_service.relay_config import render_devices
 
 # Retain the Intel fast path, then probe NVIDIA and AMD before software fallback.
 GPU_BACKENDS = ('intel', 'nvidia', 'amd')
@@ -425,7 +430,7 @@ def main():
             args.recording.parent.mkdir(parents=True, exist_ok=True)
         calibration = Calibration(args.intrinsics, args.chroma_location)
         if args.worker_cpu:
-            from relay_cpu import run_cpu
+            from video_service.relay_cpu import run_cpu
             run_cpu(args, calibration)
             return 0
         if not args.output.startswith('rtsp://') and Path(args.output).exists():

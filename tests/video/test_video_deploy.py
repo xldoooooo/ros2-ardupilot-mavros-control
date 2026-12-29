@@ -39,9 +39,13 @@ REMOVED_BUNDLED_MEDIAMTX = (
 
 @pytest.mark.parametrize("entry", ["camera_service", "ground_media", "ground_relay"])
 def test_video_cli_outside_checkout_and_legacy_module(tmp_path, entry):
-    """直接运行与在视频目录中用裸模块名启动时，都能在独立进程解析参数。"""
+    """独立脚本、视频目录裸模块和项目包模块都能在各自进程解析参数。"""
     video = PROJECT_ROOT / "video_service"
-    for cwd, args in ((tmp_path, [video / f"{entry}.py"]), (video, ["-m", entry])):
+    for cwd, args in (
+        (tmp_path, [video / f"{entry}.py"]),
+        (video, ["-m", entry]),
+        (PROJECT_ROOT, ["-m", f"video_service.{entry}"]),
+    ):
         result = subprocess.run(
             [sys.executable, *args, "--help"], cwd=cwd, capture_output=True, text=True, timeout=15,
         )
