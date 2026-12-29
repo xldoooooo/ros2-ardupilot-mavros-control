@@ -152,14 +152,14 @@ def test_each_aircraft_keeps_its_own_token_and_rejects_an_invalid_fragment_atomi
 
 
 @contextmanager
-def sender(tmp_path, url):
+def sender(tmp_path, url, aircraft='uav002'):
     """Use the real SQLite queue and notices with camera, SSH and timers disabled."""
     camera = Mock()
     camera.status.return_value = {'state': 'stopped'}
     settings = dict(cache_directory=str(tmp_path / 'air'), ground_api=url,
                     upload_target='unused', upload_root='/offline')
     with patch.object(UploadQueue, 'start'), patch.object(OnboardMedia, '_loop', lambda self: None):
-        service = OnboardMedia(camera, settings, 'uav002')
+        service = OnboardMedia(camera, settings, aircraft)
         service._thread.join(timeout=3)
     with closing(service):
         yield service
@@ -371,3 +371,69 @@ def test_previous_delivery_failure_cannot_hide_current_history_warnings(tmp_path
             sync_history(service)
         assert sum('分批' in message for message in caplog.messages) == 2
         assert '分批' in service.error and '上一轮缺片' in service.error
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize('count', [1, 37])
+def test_shared_cache_never_advertises_foreign_rows_or_blocks_local_video_loss(tmp_path, count):
+    """Use the same SQLite cache across profiles, with both full and fragmented histories."""
+    photo = tmp_path / 'simulation.jpg'
+    photo.write_bytes(b'simulation photo')
+    with closing(UploadQueue(tmp_path / 'air', 'simulation', 'unused', '/offline')) as previous:
+        foreign_id = previous.enqueue(photo, 'image', 'sim-prev')
+        foreign, = previous.records()
+
+    with receiver(tmp_path) as (media, url), sender(tmp_path, url, 'uav001') as service:
+        post(url, dict(aircraft_id='uav001', session_id='old', action='end'))
+        service.begin('cur')
+        session = service.session['session_id']
+        for number in range(count):
+            image = tmp_path / f'{number}.jpg'
+            image.write_bytes(b'local photo')
+            service.queue.enqueue(image, 'image', session, {'note': 'x' * 32768})
+        legacy = upload('legacy', state='cache_deleted', session_id='older')
+        legacy.pop('aircraft_id')
+        service.queue._save(legacy)
+        service.queue.unavailable_video('old')
+        requests = sync_history(service)
+        media._finalize_uploaded_videos()
+        assert media.delivery_status('uav001', 'old')['state'] == 'failed'
+        assert media.sessions['uav001']['session_id'] == session
+        posts = [request for request in requests if isinstance(request, Request)]
+        assert any(request.selector == '/api/uploads' for request in posts) == (count == 37)
+        rows = [row for request in posts for row in json.loads(request.data).get('upload_records', [])]
+        assert len(rows) == count + 2 and {row['aircraft_id'] for row in rows} == {'uav001'}
+        assert 'legacy' in {row['id'] for row in rows}
+        assert foreign_id not in {row['id'] for row in media.inventory()['records']}
+        stored = {row['id']: row for row in service.queue.records()}
+        assert stored[foreign_id] == foreign and stored['legacy'] == legacy
+        assert photo.read_bytes() == b'simulation photo'
+
+
+@pytest.mark.integration
+def test_shared_cache_uses_local_session_and_skips_foreign_and_ambiguous_polls(tmp_path, caplog):
+    """A decision keyed only by session must never release the wrong aircraft's original."""
+    cache = tmp_path / 'air'
+    with closing(UploadQueue(cache, 'uav001', 'unused', '/offline')) as current:
+        current.enqueue_event('session_start', 'local', {'started_at': 5})
+        current.unavailable_video('local-video')
+        current.unavailable_video('shared')
+    with closing(UploadQueue(cache, 'simulation', 'unused', '/offline')) as previous:
+        previous.enqueue_event('session_end', 'sim-prev', {'ended_at': 3})
+        previous.unavailable_video('sim-video')
+        previous.unavailable_video('shared')
+
+    with receiver(tmp_path) as (media, url), sender(tmp_path, url, 'uav001') as service:
+        for session in ('local-video', 'sim-video', 'shared'):
+            media.session(dict(aircraft_id='uav001', session_id=session, action='end'))
+        media._finalize_uploaded_videos()
+        requests = sync_history(service)
+        polls = [request for request in requests if isinstance(request, str)]
+        assert polls == [url + '/api/delivery?aircraft_id=uav001&session_id=local-video']
+        states = {(record['aircraft_id'], record['session_id']): record['state']
+                  for record in service.queue.records() if record['kind'] == 'video'}
+        assert states == {('uav001', 'local-video'): 'queued', ('uav001', 'shared'): 'held',
+                          ('simulation', 'sim-video'): 'held', ('simulation', 'shared'): 'held'}
+        assert media.sessions['uav001']['session_id'] == 'local'
+        assert '其他飞机' in service.error
+        assert sum('其他飞机' in message for message in caplog.messages) == 1
