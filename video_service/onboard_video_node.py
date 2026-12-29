@@ -289,6 +289,8 @@ class OnboardVideoNode(Node):
                 self._publish_capture_result(command, False, "", "未知抓拍来源")
                 continue
             try:
+                # 取图期间控制线程可以停机或重开，归档只能使用取图前的会话。
+                session = self._media.capture_session() if self._media else None
                 result = self._controller.request_snapshot(
                     kind=kind, photo_no=str(command.photo_no)
                 )
@@ -297,7 +299,7 @@ class OnboardVideoNode(Node):
                         'source_id': str(command.source_id), 'sequence': int(command.sequence),
                         'mission_sequence': int(command.mission_sequence),
                         'waypoint_index': int(command.waypoint_index), 'photo_no': str(command.photo_no),
-                    })
+                    }, session=session)
             except (CameraServiceError, OSError, ValueError) as exc:
                 self._publish_capture_result(command, False, "", str(exc))
             else:
