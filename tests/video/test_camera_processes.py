@@ -24,6 +24,7 @@ def pipeline(tmp_path, monkeypatch):
                               mediamtx_binary=tmp_path / 'server', ffmpeg_binary='test-ffmpeg')
     for name in ('_preflight', '_wait_for_rtsp_stream', '_apply_lens_controls'):
         monkeypatch.setattr(camera, name, Mock())
+    monkeypatch.setattr(CameraConfig, 'defaults', lambda: config)
     monkeypatch.setattr(camera, '_port_accepting_connections', lambda _port: True)
     events = []
     server = Mock(pid=41001)
@@ -180,3 +181,61 @@ def test_status_can_observe_the_writer_during_a_blocked_stop(pipeline):
         finally:
             release.set()
         assert stop.result(timeout=3)['state'] == 'stopped'
+
+
+@pytest.mark.parametrize('stalled', [('writer',), ('server',), ('writer', 'server')])
+def test_unconfirmed_exit_retains_the_child_and_prevents_a_new_capture(pipeline, stalled):
+    """An exhausted kill wait does not grant permission to replace a writer or a server."""
+    camera = pipeline.camera
+    active = camera.start()
+    partial = Path(active['partial_recording_file'])
+    partial.write_bytes(b'old recording')
+    for role in stalled:
+        getattr(pipeline, role).stalled = True
+    status = camera.stop()
+    assert status['state'] == 'error' and '再次关闭' in status['last_error']
+    for role, label, pid in [('writer', 'FFmpeg', 'ffmpeg_pid'), ('server', 'MediaMTX', 'mediamtx_pid')]:
+        child = getattr(pipeline, role)
+        assert status[pid] == (child.pid if role in stalled else 0)
+        assert child.log.closed == (role not in stalled)
+        if role in stalled:
+            assert label in status['last_error']
+    if 'writer' in stalled:
+        assert status['recording_state'] == 'pending' and partial.read_bytes() == b'old recording'
+        assert not status['last_recording_file'] and 'verify' not in pipeline.events
+    else:
+        assert status['recording_state'] == 'ready'
+        assert status['last_recording_file'] == active['recording_file']
+
+    previous = list(pipeline.events)
+    with pytest.raises(CameraServiceError, match='退出未确认'):
+        camera.start()
+    with pytest.raises(CameraServiceError, match='退出未确认'):
+        camera.configure({})
+    assert camera.status()['recording_id'] == active['recording_id']
+    assert pipeline.events == previous
+
+    for role in stalled:
+        getattr(pipeline, role).stalled = False
+    recovered = camera.stop()
+    assert recovered['state'] == 'stopped' and not recovered['last_error']
+    assert recovered['recording_state'] == 'ready' and pipeline.events.count('verify') == 1
+    assert Path(recovered['last_recording_file']).read_bytes() == b'old recording'
+    assert pipeline.writer.log.closed and pipeline.server.log.closed
+
+
+def test_start_failure_and_late_exit_keep_both_diagnostics_without_signalling_a_dead_child(pipeline):
+    """An automatic cleanup failure must be visible even alongside a capture failure."""
+    camera, server = pipeline.camera, pipeline.server
+    server.stalled = True
+    camera._wait_for_rtsp_stream.side_effect = OSError('probe failed')
+    with pytest.raises(CameraServiceError, match='probe failed.*MediaMTX.*退出未确认'):
+        camera.start()
+    status = camera.status()
+    assert status['mediamtx_pid'] == server.pid and 'probe failed' in status['recording_error']
+    assert 'MediaMTX' in status['last_error']
+    server.poll.return_value = 0
+    attempts = list(pipeline.events)
+    camera.configure({})
+    assert pipeline.events == attempts and server.log.closed
+    assert camera.status()['state'] == 'stopped' and '退出未确认' not in camera.status()['last_error']
