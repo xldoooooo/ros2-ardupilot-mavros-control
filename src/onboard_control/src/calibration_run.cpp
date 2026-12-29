@@ -150,20 +150,24 @@ CalibrationRun::Settlement CalibrationRun::settle(Time now, const std::optional<
   if (state_.stable_since == Time{}) {
     state_.stable_since = now;
     fusion_start_ = reference;
-    first_stamps_ = {};
+    source_origins_ = {};
   }
   const double held = std::chrono::duration<double>(now - state_.stable_since).count();
-  // A fixed clock lead is not elapsed time. Compare each source only with its own baseline.
-  double observed = std::chrono::duration<double>(evidence->received_through - state_.stable_since).count();
-  for (std::size_t i = 0; i < first_stamps_.size(); ++i) {
+  using Nanoseconds = std::chrono::nanoseconds;
+  auto observed = std::chrono::duration_cast<Nanoseconds>(now - state_.stable_since);
+  for (std::size_t i = 0; i < source_origins_.size(); ++i) {
+    const auto since = evidence->entered[i] - state_.stable_since;
+    const auto elapsed = std::max(Nanoseconds::zero(), std::chrono::duration_cast<Nanoseconds>(since));
+    observed = std::min(observed, elapsed);
     const auto stamp = evidence->source_ns[i];
     if (stamp == 0) {continue;}
-    if (first_stamps_[i] == 0) {first_stamps_[i] = stamp;}
-    const auto span = std::chrono::nanoseconds(stamp - first_stamps_[i]);
-    observed = std::min(observed, std::chrono::duration<double>(span).count());
+    // Never credit source time beyond this callback, even after a jump partway through the dwell.
+    auto & origin = source_origins_[i];
+    origin = origin == 0 ? stamp : std::max(origin, stamp - elapsed.count());
+    observed = std::min(observed, Nanoseconds(stamp - origin));
   }
   // Polling a single valid sample cannot finish a positive dwell. A zero hold stays immediate.
-  if (held < hold_seconds || (hold_seconds > 0. && observed < hold_seconds)) {
+  if (hold_seconds > 0. && std::chrono::duration<double>(observed).count() < hold_seconds) {
     return Settlement::Waiting;
   }
   if (check_motion && (reference - fusion_start_).norm() > join_speed * held) {

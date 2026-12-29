@@ -20,12 +20,13 @@ class CalibrationRun
 {
 public:
   using Time = std::chrono::steady_clock::time_point;
-  // FCU pose and velocity, then bridge pose and velocity. Zero denotes an unstamped input.
-  using SourceStamps = std::array<std::int64_t, 4>;
+  // FCU pose and velocity, then bridge pose and velocity. Each source has its own callback.
+  static constexpr std::size_t kFusionInputs = 4;
+  using SourceStamps = std::array<std::int64_t, kFusionInputs>;
   struct Fusion
   {
-    Time received_through;
-    SourceStamps source_ns{};
+    std::array<Time, kFusionInputs> entered;
+    SourceStamps source_ns{};  // Zero denotes an unstamped input.
   };
   enum class Settlement {Waiting, Settling, Complete};
   struct Window
@@ -87,6 +88,6 @@ private:
   std::uint64_t sequence_{};
   Time renewed_{};
   Eigen::Vector2d fusion_start_{Eigen::Vector2d::Zero()};
-  SourceStamps first_stamps_{};  // Each clock must cover the dwell from its own first observation.
+  SourceStamps source_origins_{};  // Per-source dwell origins, adjusted for forward clock steps.
 };
 }  // namespace onboard_control
