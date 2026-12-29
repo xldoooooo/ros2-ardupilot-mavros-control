@@ -1036,6 +1036,8 @@ def test_application_evidence_and_publication_order(correction_node, tmp_path, r
 
 def test_confirmation_checks_freshness_identity_and_correction(correction_node, monkeypatch):
     """对账要求同一会话、同一任务、新版本以及三个分量同时满足误差范围。"""
+    from correction_service.application import saved_application_active
+
     node = correction_node
     candidate = _candidate(node)
     now = 123.0
@@ -1050,6 +1052,10 @@ def test_confirmation_checks_freshness_identity_and_correction(correction_node, 
         node._extnav = matching
         assert node._extnav.matches(candidate, 0, node.EXTNAV_STATUS_MAX_AGE_S)
         assert not node._extnav.matches(candidate, 1, node.EXTNAV_STATUS_MAX_AGE_S)
+        saved = replace(candidate, saved=True, expected_extnav_revision=1, application_state="applied_ack")
+        assert saved_application_active(saved, matching)
+        assert not saved_application_active(replace(saved, application_state="unknown"), matching)
+        assert not saved_application_active(saved, replace(matching, revision=2))
         for field, value in (
             ("received_monotonic", matching.received_monotonic - 0.001),
             ("interface_version", "old"), ("service_available", False), ("odin_available", False),
@@ -1150,6 +1156,12 @@ def test_unknown_retry_preserves_initial_revision_and_reconciles_without_writing
     window = node._window.snapshot()
     assert window.pending is None and window.saved.application_job_id == candidate.application_job_id
     assert window.successful_calibrations == window.revision == 1
+    if not saved:
+        # 已确认的当前结果重复点击时不会推进 extnav 版本；再次丢 ACK 不能制造新的未知锁。
+        assert _retry_pending(node, 5).accepted
+        assert len(node._set_client.requests) == len(captures) == 2
+        assert results[-1].success and results[-1].application_confirmed_by_status
+        assert node._window.snapshot().pending is None and node._window.snapshot().revision == 1
 
 
 @pytest.mark.parametrize("arrival", ["raw", "discovery", "expiry"])

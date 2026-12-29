@@ -55,6 +55,7 @@ from .application import (
     acknowledgement_outcome,
     evaluate_candidate_apply,
     reconciliation_outcome,
+    saved_application_active,
     saved_candidate_rejection,
 )
 from .calibration_job import JobLifecycle, JobPhase, StopEffect, UserStopped
@@ -908,8 +909,9 @@ class CorrectionServiceNode(Node):
                 lifecycle=JobLifecycle("正在获取新鲜 raw 复算当前飞控中心跳变"),
             )
             self._job = job
-            if retrying_unknown and self._extnav.revision != base_revision:
-                # 上面的准入已核对同一 job、值和严格更新的权威状态；在同一锁内只补本地账。
+            confirmed_retry = retrying_unknown and self._extnav.revision != base_revision
+            if confirmed_retry or saved_application_active(candidate, self._extnav):
+                # 未决提交须高于原 CAS。已确认的同一结果仍生效时，重复请求也只补本地账。
                 confirmed = reconciliation_outcome(
                     candidate, "核查历史提交", confirmed_revision=self._extnav.revision,
                 )

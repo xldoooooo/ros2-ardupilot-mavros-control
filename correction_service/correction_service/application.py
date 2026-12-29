@@ -378,10 +378,8 @@ def acknowledgement_outcome(
     return ApplicationOutcome("rejected", expected, f"extnav 明确拒绝候选：{detail}")
 
 
-def status_matches(
-    candidate: WindowCandidate, extnav: ExtnavSnapshot, expected_revision: int,
-) -> bool:
-    """节点已核对状态新鲜度，继续校验身份、版本和实际生效值。"""
+def _same_application(candidate: WindowCandidate, extnav: ExtnavSnapshot) -> bool:
+    """节点已核对状态新鲜度，继续校验接口、身份和实际生效值。"""
     return bool(
         extnav.interface_version == INTERFACE_VERSION
         and extnav.service_available
@@ -389,8 +387,23 @@ def status_matches(
         and extnav.odin_session_id == candidate.odin_session_id
         and extnav.correction_valid
         and extnav.applied_job_id == candidate.application_job_id
-        and extnav.revision > expected_revision
         and _same_correction(candidate, extnav)
+    )
+
+
+def status_matches(
+    candidate: WindowCandidate, extnav: ExtnavSnapshot, expected_revision: int,
+) -> bool:
+    """未决提交必须看到严格高于原 CAS 的权威状态。"""
+    return extnav.revision > expected_revision and _same_application(candidate, extnav)
+
+
+def saved_application_active(candidate: WindowCandidate, extnav: ExtnavSnapshot) -> bool:
+    """仅已确认并保存的结果可按其确切生效版本识别重复点击。"""
+    return (
+        candidate.saved and candidate.application_state in _APPLIED_STATES
+        and extnav.revision == candidate.expected_extnav_revision
+        and _same_application(candidate, extnav)
     )
 
 

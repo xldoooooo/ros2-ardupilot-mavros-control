@@ -175,6 +175,7 @@ GUI 重开只读取这些权威状态，不自计数，也不要求磁盘窗口�
 - `apply=true`：先保留临时窗口，通过 Odin session + expected extnav revision CAS 提交；
   只有 ACK 或匹配 `applied_job_id/session/revision/value` 的新鲜权威状态确认后才保存窗口；
 - `apply_saved` 应用已保存候选时不重开相机、不增加 N。写入前短时订阅 raw 复算当前 FCU 中心实际跳变，随后释放。
+  已确认的保存结果仍在同一版本生效时，重复请求只核对权威状态，不再提交。
 - `stop`：应用发出前丢弃本次临时 keyframe；应用发出后不能撤销，只继续 ACK/状态对账；
 - `clear_window`：只清窗口、保存候选和 N，不调用 extnav maintenance clear，不改变 active；
 - 明确拒绝时保留旧正式窗口；ACK 超时不能冒充“未应用”，对账仍无结论时锁存
