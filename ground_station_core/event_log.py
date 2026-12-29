@@ -119,9 +119,9 @@ class EventLog:
     def events_after(self, sequence: int) -> tuple[LogEvent, ...]:
         """返回指定序号之后仍保留在有界缓冲中的全部事件。"""
         with self._lock:
-            if not self._events or self._events[-1].sequence <= sequence:
-                return ()
-            return tuple(event for event in self._events if event.sequence > sequence)
+            if self._events and self._events[-1].sequence > sequence:
+                return tuple(event for event in self._events if event.sequence > sequence)
+            return ()
 
     def snapshot(self) -> tuple[LogEvent, ...]:
         """返回当前完整日志历史的不可变副本。"""
