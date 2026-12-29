@@ -279,7 +279,7 @@ def avoidance_node(tmp_path, monkeypatch, request):
 
 
 def tracking_ages(samples):
-    """Report callback-to-control ages separately from the FCU source clock and DDS delays."""
+    """Report post-decode ages, excluding transport and time waiting for the state lock."""
     import numpy as np
     if not samples:
         return "tracking samples unavailable"

@@ -323,7 +323,7 @@ legacy_isolated bash tests/run.sh --tests tests/flight/replay_tracking.py -- -s 
 - **L1–L3**　[跨语言回放](../tests/waypoints/test_line_timeline.py)将视觉结果送入[报文解码与 100 Hz 参考](../tests/support/line_timeline.cpp)。分别改变 ACK 顺序、处理延迟、采集间隔、换轴和地图扰动。测冲突触发拍、终点恢复及保护。私有节点闭环把姿态和推力还原成加速度，按固定 10 ms 推进点质量，假设机体姿态即时响应。
 - **L4、参考与 DOB**　[原生对照](../tests/support/tracking_profile.cpp)按相同初态和时间轴输出参考、模型、控制器和推力。比较四种参考与两种跟踪器，单独切换限速后重算前馈或关闭观测器，再叠加延迟、重定位、停顿、换基和接管。核对误差、峰值、加加速度、饱和、告警和到点时间。单项变好不能替代全组判定。起飞推力回读单跑 [test_takeoff_height.py](../tests/flight/test_takeoff_height.py)。
 
-时序输出使用姿态消息源戳间隔的 p50、p95、p99、最大值和原生超期增量。`TrackingSample` 按需订阅，单独记录序号缺口。位置和速度年龄从 ROS 回调进入算至控制采样，不包括传感器和传输延迟。比较时固定诊断开关，注明并发负载。短窗数据只用于检查回归。
+时序输出使用姿态消息源戳间隔的 p50、p95、p99、最大值和原生超期增量。`TrackingSample` 按需订阅，单独记录序号缺口。位置和速度年龄从锁内解码完成、写入 `received` 算至控制采样，不含传感器、传输和回调等锁时间。比较时固定诊断开关，注明并发负载。短窗数据只用于检查回归。
 
 ## K6 人工时钟偏移
 
