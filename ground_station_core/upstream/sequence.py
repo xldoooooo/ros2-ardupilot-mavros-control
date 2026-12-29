@@ -1,0 +1,99 @@
+"""旧地面站的单轮组合动作。执行副本与可变进度分开，不持有窗口或通讯对象。"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from ..models import WaypointFlightStrategy, WaypointReferenceGenerator, WaypointTrackingController
+from ..waypoint_io import Waypoint
+
+
+# 返航仍使用原有的 FCU local 四元组，提交时才走统一航点校验。
+FlightPoints = tuple[Waypoint | tuple[float, float, float, float], ...]
+
+
+@dataclass(frozen=True, kw_only=True)
+class ExecutionPlan:
+    """确认时的执行副本。坐标与命令来源供核对，不替代提交时的实时检查。"""
+
+    waypoints: FlightPoints
+    point_indexes: tuple[int, ...]
+    photo_nos: tuple[str, ...]
+    strategy: WaypointFlightStrategy
+    reference_generator: WaypointReferenceGenerator
+    tracking_controller: WaypointTrackingController
+    tag_search: bool
+    command_id: str
+    coordinate_frame: str
+    client_no: str
+    flight_type: int | None
+    staged_command_id: str
+    # 旧编辑器不接受完整 Tag 表，航点携带 Tag ID，参数沿用机载配置。
+    route_tags: None = None
+
+
+@dataclass(init=False)
+class FlightSequence:
+    """单轮进度。保留旧入口和字段读取方式，Qt 重入期间仍按这个对象认领本轮。"""
+
+    kind: str
+    phase: str
+    plan: ExecutionPlan
+    ticket: int | None
+    standby_not_before: float
+
+    def __init__(
+        self, kind: str, phase: str, waypoints: FlightPoints = (),
+        point_indexes: tuple[int, ...] = (), photo_nos: tuple[str, ...] = (),
+        strategy: WaypointFlightStrategy = WaypointFlightStrategy.STRAIGHT,
+        reference_generator: WaypointReferenceGenerator = WaypointReferenceGenerator.STEP_POSITION,
+        tracking_controller: WaypointTrackingController = WaypointTrackingController.POSITION_PD_DOB,
+        ticket: int | None = None, standby_not_before: float = 0.0,
+        command_id: str = "", tag_search: bool = False, *,
+        coordinate_frame: str = "", client_no: str = "", flight_type: int | None = None,
+        staged_command_id: str = "",
+    ) -> None:
+        """只保留值对象，不引用命令原文、航点编辑器或可变 Tag 表。"""
+        self.kind = kind
+        self.phase = phase
+        self.ticket = ticket
+        self.standby_not_before = standby_not_before
+        self.plan = ExecutionPlan(
+            waypoints=tuple(waypoints), point_indexes=tuple(point_indexes), photo_nos=tuple(photo_nos),
+            strategy=strategy, reference_generator=reference_generator,
+            tracking_controller=tracking_controller, tag_search=tag_search,
+            coordinate_frame=coordinate_frame, client_no=client_no, flight_type=flight_type,
+            command_id=command_id, staged_command_id=staged_command_id,
+        )
+
+    @property
+    def waypoints(self) -> FlightPoints:
+        return self.plan.waypoints
+
+    @property
+    def point_indexes(self) -> tuple[int, ...]:
+        return self.plan.point_indexes
+
+    @property
+    def photo_nos(self) -> tuple[str, ...]:
+        return self.plan.photo_nos
+
+    @property
+    def strategy(self) -> WaypointFlightStrategy:
+        return self.plan.strategy
+
+    @property
+    def reference_generator(self) -> WaypointReferenceGenerator:
+        return self.plan.reference_generator
+
+    @property
+    def tracking_controller(self) -> WaypointTrackingController:
+        return self.plan.tracking_controller
+
+    @property
+    def tag_search(self) -> bool:
+        return self.plan.tag_search
+
+    @property
+    def command_id(self) -> str:
+        return self.plan.command_id

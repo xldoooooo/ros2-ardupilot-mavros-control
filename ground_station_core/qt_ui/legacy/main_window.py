@@ -6,7 +6,7 @@ import math
 import sys
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import replace
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, QObject, QProcess, Qt, QTimer, Signal
@@ -75,6 +75,7 @@ from ...upstream import (
 )
 from ...upstream.inspection import InspectionFeedback, failure_summary
 from ...upstream.route_adapter import AdaptedRoute, adapt_route
+from ...upstream.sequence import FlightSequence as _UpstreamFlightSequence
 from ...waypoint_io import (
     WaypointExportCancelled,
     WaypointExportError,
@@ -114,28 +115,6 @@ class _ThreadBridge(QObject):
     cleanup_done = Signal(object)
     shutdown_done = Signal(object)
     upstream_command = Signal(object)
-
-
-@dataclass
-class _UpstreamFlightSequence:
-    """由可靠 ROS ticket 推进的上位机组合飞行动作。"""
-
-    kind: str
-    phase: str
-    waypoints: tuple[tuple[float, float, float, float], ...] = ()
-    point_indexes: tuple[int, ...] = ()
-    photo_nos: tuple[str, ...] = ()
-    strategy: WaypointFlightStrategy = WaypointFlightStrategy.STRAIGHT
-    reference_generator: WaypointReferenceGenerator = (
-        WaypointReferenceGenerator.STEP_POSITION
-    )
-    tracking_controller: WaypointTrackingController = (
-        WaypointTrackingController.POSITION_PD_DOB
-    )
-    ticket: int | None = None
-    standby_not_before: float = 0.0
-    command_id: str = ""
-    tag_search: bool = False
 
 
 class GroundStationWindow(NavigationRestartMixin, QMainWindow):
@@ -1345,7 +1324,8 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
                 except Exception as exc:
                     self._events.warn("upstream", f"待机状态锁定失败：{exc}")
                 self._upstream_sequence = _UpstreamFlightSequence(
-                    kind="emergency", phase="land", ticket=ticket, command_id=command.command_id
+                    kind="emergency", phase="land", ticket=ticket, command_id=command.command_id,
+                    client_no=command.client_no, flight_type=command.flight_type,
                 )
             else:
                 self._upstream_sequence = None
@@ -1398,6 +1378,7 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
             self._reject_upstream_command(command, self._availability.flight_reason)
             return
 
+        staged = self._inspection.current
         sequence = _UpstreamFlightSequence(
             kind="inspection",
             phase="takeoff",
@@ -1409,16 +1390,20 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
             reference_generator=self.waypoints.selected_reference_generator(),
             tracking_controller=self.waypoints.selected_tracking_controller(),
             tag_search=self.waypoints.tag_search.isChecked(),
+            coordinate_frame=snapshot.navigation_frame,
+            client_no=command.client_no, flight_type=command.flight_type,
+            staged_command_id=staged.command_id if staged and staged.command_no == "02" else "",
         )
         try:
             if reason := inspection_error(self, sequence, snapshot):
                 raise ValueError(reason)
-            sequence.waypoints = validate_waypoint_task(
+            validated = validate_waypoint_task(
                 values, coordinate_frame=snapshot.navigation_frame, strategy=sequence.strategy,
             )
             # 03 使用实际执行副本，原始 02 列表可能还没有插入校准点。
-            sequence.tag_search = validate_tag_search(
-                snapshot, sequence.waypoints, sequence.tag_search
+            sequence.plan = replace(
+                sequence.plan, waypoints=validated,
+                tag_search=validate_tag_search(snapshot, validated, sequence.tag_search),
             )
         except ValueError as exc:
             self._reject_upstream_command(command, str(exc))
@@ -1504,6 +1489,9 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
             kind=kind,
             phase="waypoints_pending",
             waypoints=(return_point,),
+            coordinate_frame="local",
+            client_no=command.client_no if command else "",
+            flight_type=command.flight_type if command else None,
             point_indexes=(1,),
             photo_nos=(),
             strategy=strategy,

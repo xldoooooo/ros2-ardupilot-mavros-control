@@ -1,5 +1,6 @@
 """旧窗口组合的行为基线。真实 Qt 刷新只连接内存替身，不发 ROS 或网络请求。"""
 
+from dataclasses import FrozenInstanceError
 from unittest.mock import Mock, call
 from uuid import UUID
 
@@ -59,6 +60,12 @@ def test_legacy_sequence_waits_for_authority_and_rebinds_manual_land(staged):
     assert sequence.point_indexes == (23, 0, 0)
     assert sequence.photo_nos == ("pic-23", "", "")
     assert [point.calibration_tag_id for point in sequence.waypoints] == [7, 8, 1]
+    plan = sequence.plan
+    assert (plan.staged_command_id, plan.command_id) == (_command("02").command_id, command.command_id)
+    assert (plan.client_no, plan.flight_type, plan.coordinate_frame) == ("UAV01001", 0, "odom")
+    assert plan.route_tags is None
+    with pytest.raises(FrozenInstanceError):
+        plan.photo_nos = ()
     ros.results.append(CommandResult(1, 1, "takeoff", True, "起飞完成"))
     window._refresh()
     assert (sequence.phase, sequence.ticket) == ("waypoints_pending", None)
@@ -108,6 +115,7 @@ def test_legacy_sequence_waits_for_authority_and_rebinds_manual_land(staged):
     assert order == [("project", 4, "land"), ("finish", 4, "land")]
     assert window._inspection.current is None
     assert (sequence.phase, sequence.ticket) == ("standby", None)
+    assert sequence.plan is plan
     sequence.standby_not_before = 0
     window._refresh()
     assert window._upstream_sequence is None
