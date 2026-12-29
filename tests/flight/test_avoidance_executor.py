@@ -156,6 +156,50 @@ def test_interrupted_second_waypoint_releases_reference_and_retains_flight_lock(
         assert status.locked_tracking_controller == request.tracking_controller
 
 
+@pytest.mark.parametrize("avoidance_node", [{
+    "control_frequency": 20., "status_frequency": 20., "waypoint_hold_seconds": 0.,
+}], indirect=True)
+def test_arrival_boundaries_advance_one_inspection_per_tick(avoidance_node):
+    """Distance is strict, speed is inclusive. Zero hold still processes only one point per tick."""
+    from guided_interfaces.msg import ControlStatus, TrackingSample, VideoCapture, Waypoint
+    from guided_interfaces.srv import ExecuteWaypoints
+    from rclpy.qos import qos_profile_sensor_data
+    from rclpy.time import Time
+
+    h = avoidance_node
+    captures, samples = [], []
+    h.node.create_subscription(VideoCapture, "/video_service/capture", captures.append, 10)
+    h.node.create_subscription(TrackingSample, "/avoidance_executor_double_onboard/tracking_sample",
+                               samples.append, qos_profile_sensor_data)
+    h.velocity_x = .11
+    h.until(lambda: h.status[-1].velocity.x == .11)
+    targets = [.30, .20, .10]
+    request = h.request(ExecuteWaypoints)
+    request.ttl_ms = 3000
+    for x in targets:
+        waypoint = Waypoint(is_inspection=True)
+        waypoint.position.x, waypoint.position.z = x, h.height
+        request.waypoints.append(waypoint)
+    assert h.call(h.waypoints, request).accepted
+    h.until(lambda: samples and samples[-1].reference_position.x == .30)
+    first = Time.from_msg(samples[-1].header.stamp)
+    h.until(lambda: Time.from_msg(h.status[-1].header.stamp) > first)
+    assert h.status[-1].waypoint_arrival_failure_count == 0
+    h.position_x = .01
+    h.until(lambda: h.status[-1].waypoint_arrival_failure_count == 1)
+    assert h.status[-1].waypoint_index == 1 and not captures
+    h.velocity_x = .10
+    h.until(lambda: h.status[-1].reference_phase == ControlStatus.REFERENCE_PHASE_COMPLETE
+            and len(captures) == len(targets) and samples[-1].control_mode == ControlStatus.MODE_HOVER)
+    arrived = [s for s in samples if s.velocity.x == .10][:len(targets)]
+    assert [s.reference_position.x for s in arrived] == targets
+    assert [s.sequence - arrived[0].sequence for s in arrived] == [0, 1, 2]
+    assert [c.waypoint_index for c in captures] == [1, 2, 3]
+    for capture, sample in zip(captures, arrived):
+        assert Time.from_msg(capture.header.stamp) <= Time.from_msg(sample.header.stamp)
+    assert h.status[-1].waypoint_arrival_failure_count == 0
+
+
 def _jerk_test_parameters(mode, override):
     """Use a visibly slow ramp and disable disturbance learning to isolate mode selection."""
     parameters = {"max_jerk_xy": .1, "max_jerk_z": .1,
