@@ -9,28 +9,12 @@ from collections.abc import Callable
 from .config import INTERFACE_VERSION, TAG_SEARCH_PROTOCOL
 from .models import CommandRequest, FlightMode, VehicleSnapshot
 from .waypoint_io import RouteTag, WaypointCollection
+from .waypoint_submission import validate_route_tags
 
 _STATUS = "/correction_service/status"
 _SERVICE = "/correction_service/configure_tags"
 # 整个阶段使用与飞行服务收据相同的等待预算，不阻塞心跳、接管和降落。
 _TIMEOUT = 6.0
-
-
-def validate_route_tags(points: WaypointCollection, tags: dict[int, RouteTag]) -> None:
-    """纯 ID 文件沿用缓存。只要提供一份位姿，就必须完整覆盖本航线的校准 ID。"""
-    if not tags:
-        return
-    required = {p.calibration_tag_id for p in points if p.is_calibration}
-    if required != tags.keys():
-        missing = sorted(required - tags.keys())
-        if missing:
-            raise ValueError(f"航线缺少 Tag {missing} 的完整配置，不能混用机载缓存")
-        raise ValueError("航线含未引用的 Tag 配置")
-    for tag_id, tag in tags.items():
-        try:
-            tag.validate()
-        except ValueError as exc:
-            raise ValueError(f"Tag {tag_id}：{exc}") from exc
 
 
 def route_tag_payload(

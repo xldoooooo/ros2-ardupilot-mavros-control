@@ -14,7 +14,6 @@ from .command_transport import CommandEndpoints, CommandTransport, check_line_pr
 from .config import (
     HARDWARE_DOMAIN_ID,
     INTERFACE_VERSION,
-    MAX_WAYPOINT_COUNT,
 )
 from .control_lease import ControlLease
 from .event_log import EventLog
@@ -35,48 +34,13 @@ from .ros_connection import RosConnection, _line_interfaces_compatible, _tag_sea
 from .ros_session import RosSession
 from .service_telemetry import BackendTelemetry, VideoTelemetry
 from .vehicle_telemetry import StatusMonitor, VehicleTelemetry as _VehicleStateStore
-from .waypoint_io import RouteTag, WaypointCollection, normalize_waypoint
+from .waypoint_io import RouteTag
+from .waypoint_submission import validate_tag_search, validate_waypoint_task
 # RViz 配置与仿真仍通过此入口引用预览话题、坐标系和变换。
 from .waypoint_preview import (
     MAP_PREVIEW_FRAME_ID, PREVIEW_FRAME_ID, VEHICLE_POSE_TOPIC, WAYPOINT_MARKERS_TOPIC,
     WAYPOINT_PATH_TOPIC, WaypointPreview, task_waypoint_to_local,
 )
-
-
-def validate_tag_search(snapshot: VehicleSnapshot, points: WaypointCollection, requested: bool) -> bool:
-    """只对本次执行列表中启用的校准点求证寻码能力。"""
-    if not requested or not any(point.is_calibration for point in points):
-        return False
-    if requested is not True:
-        raise ValueError("自动寻码必须明确选择开启或关闭")
-    if reason := snapshot.tag_search_error():
-        raise ValueError(reason)
-    return True
-
-
-def validate_waypoint_task(
-    waypoints, *, coordinate_frame: str, strategy: object, local_coordinates: bool = False,
-) -> WaypointCollection:
-    """校验地面提交字段与已知支持范围；Tag 配置/滑窗由机载端权威复核。"""
-    points = []
-    for index, point in enumerate(waypoints, start=1):
-        try:
-            points.append(normalize_waypoint(point))
-        except ValueError as exc:
-            raise ValueError(f"航点 #{index}：{exc}") from exc
-    if not 1 <= len(points) <= MAX_WAYPOINT_COUNT:
-        raise ValueError(f"航点数量必须为 1 到 {MAX_WAYPOINT_COUNT}")
-    # TODO(task12-map-avoidance): 校准暂不支持 map、自主避障或 FCU local 输入。
-    if any(point.is_calibration for point in points) and (
-        coordinate_frame != "odom"
-        or local_coordinates
-        or int(strategy) not in (
-            WaypointFlightStrategy.STRAIGHT, WaypointFlightStrategy.HOVER_ON_OBSTACLE,
-            WaypointFlightStrategy.LINE_FOLLOW,
-        )
-    ):
-        raise ValueError("校准点仅支持 odom 绝对坐标＋直线/遇障悬停/巡线，不支持 map、自主避障或 local_coordinates")
-    return tuple(points)
 
 
 class GroundStationRosController:

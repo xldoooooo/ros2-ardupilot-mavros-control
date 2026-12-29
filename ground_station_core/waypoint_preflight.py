@@ -11,8 +11,8 @@ from .config import INTERFACE_VERSION, MAX_WAYPOINT_COUNT, TAG_SEARCH_PROTOCOL
 from .models import (
     VehicleSnapshot, WaypointFlightStrategy, WaypointReferenceGenerator, WaypointTrackingController,
 )
+from .waypoint_coordinates import task_waypoint_to_local
 from .waypoint_io import RouteTag, WaypointCollection, normalize_waypoint
-from .waypoint_preview import task_waypoint_to_local
 
 if TYPE_CHECKING:
     from .upstream.sequence import ExecutionPlan
