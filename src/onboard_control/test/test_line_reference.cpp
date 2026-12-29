@@ -7,6 +7,8 @@
 #include "onboard_control/line_reference.hpp"
 #include "onboard_control/line_run.hpp"
 #include "onboard_control/reference_generator.hpp"
+#include "onboard_control/waypoint_arrival_tracker.hpp"
+#include "onboard_control/waypoint_segment.hpp"
 
 namespace onboard_control::line
 {
@@ -113,6 +115,66 @@ TEST_F(LineTest, NoLineOrInvalidSampleLeavesStraightReferenceUntouched)
     ASSERT_EQ(ref.velocity, Eigen::Vector3d(.4, 0., -.01));
     ASSERT_EQ(ref.acceleration, Eigen::Vector3d(.04, 0., .03));
     ASSERT_DOUBLE_EQ(ref.yaw, 1.23);
+  }
+}
+
+TEST_F(LineTest, SubthresholdMapMotionDoesNotRestartTheFinalLineServo)
+{
+  // Same 8 m profile and perfect tracker. Alternate the live projection every half second.
+  using namespace std::chrono_literals;
+  struct Trial {double shift; int stop;};
+  for (const auto [shift, stop] : {Trial{0., 0}, Trial{.001, 4000}, Trial{.0025, 4000},
+      Trial{.001, 2500}, Trial{.0025, 2500}})
+  {
+    ++in.task;
+    in.raw.x() = 0.;
+    in.goal = {8., 0.};
+    WaypointSegment segment;
+    segment.select(ReferenceGeneratorType::kTrapezoidalProfile);
+    ReferenceGeneratorParameters parameters;
+    parameters.trapezoidal.max_velocity_xy = 1.;
+    parameters.trapezoidal.max_acceleration_xy = .35;
+    parameters.trapezoidal.max_deceleration_xy = .4;
+    segment.prepare(parameters);
+    segment.anchor({{8., 0., .9}, 0.});
+    segment.started(0, segment.initial_sample(in.raw, 0.));
+    WaypointArrivalTracker arrival(1., 10);
+    int complete = -1, reached = -1;
+    double max_error = 0.;
+    for (int i = 0; i < 4000; ++i) {
+      const auto now = WaypointSegment::Time{} + i * 10ms;
+      in.now_ns += kTick;
+      in.raw_ns += kTick;
+      in.goal.y() = i >= 400 && i < stop && (i / 50) % 2 == 0 ? shift : 0.;
+      const WaypointSegment::Goal projection{{8., in.goal.y(), .9}, 0.};
+      ASSERT_FALSE(segment.accept_retarget(now, projection, {.05, .035, 1.}));
+      const auto sample = segment.advance(.01);
+      auto nominal = sample.control;
+      in.raw.x() = nominal.position.x();
+      line.prepare(in);
+      std::optional<Observation> obs;
+      if (!i) {
+        obs = observation(0.);
+        obs->geometry->anchor = Anchor{obs->geometry->point, obs->geometry->direction};
+      }
+      const auto a = line.apply(in, obs, in.raw.head<2>(), false, .3, .01, nominal);
+      ASSERT_TRUE(a.mapped && !a.guard);
+      max_error = std::max(max_error, std::abs(nominal.position.y()));
+      const bool finished = sample.finished && a.settled;
+      if (complete < 0 && finished) {complete = i;}
+      const bool candidate = finished && (in.raw.head<2>() - a.goal).norm() < .3;
+      if (arrival.update(now, candidate, candidate, .3) == WaypointArrivalState::kReached) {
+        reached = i;
+        break;
+      }
+    }
+    std::cout << "line shift=" << shift << " stop=" << stop << " complete=" << complete
+              << " arrived=" << reached << " retries=" << arrival.failure_count()
+              << " peak_y=" << max_error << '\n';
+    EXPECT_EQ(complete, 1067);
+    EXPECT_EQ(reached, 1097);
+    EXPECT_EQ(arrival.failure_count(), 0);
+    EXPECT_NEAR(max_error, 0., 1.e-12);
   }
 }
 

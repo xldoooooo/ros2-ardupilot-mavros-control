@@ -10,6 +10,7 @@ import pytest
 
 from tests.support.avoidance_node import avoidance_node
 from tests.support.calibration_node import calibration_node, execute, point
+from tests.support.navigation_node import navigation_node, navigation_process_settings
 
 pytestmark = pytest.mark.integration
 DOUBLE = Path(__file__).resolve().parents[1] / "support" / "line_worker.py"
@@ -135,6 +136,80 @@ def test_mapped_arrival_and_final_hold_share_the_same_target(calibration_node, w
     h.until(lambda: not h.status[-1].line_follow_detail)
     assert h.status[-1].target_position.y == pytest.approx(.20, abs=.001)
     assert not h.land_calls
+
+
+@pytest.mark.parametrize("avoidance_node", [dict(WORKER, waypoint_tolerance=.01)], indirect=True)
+def test_map_line_reaches_the_accepted_leg_only_inside_the_live_target(
+        navigation_node, worker_files, monkeypatch):
+    """A 2.5 mm lateral wobble must settle. A live 20 mm longitudinal miss must still block."""
+    from guided_interfaces.msg import CommandResult
+    from nav_msgs.msg import Odometry
+
+    h = navigation_node
+    # The double supplies a confirmed raw Y=.20 tape. Its map origin is (.06, -.03, .05).
+    tape_y = .17
+    pose = h.pubs["local_position/pose"]
+    publish_pose = pose.publish
+    extnav = next(pub for pub in h.node.publishers if pub.topic_name == "/extnav/correction_status")
+    publish_extnav = extnav.publish
+    raw = h.node.create_publisher(Odometry, "/odin1/odometry_highfreq", 10)
+
+    def measured(message):
+        """Supply both measurements of the same synthetic motion, in their own frames."""
+        message.pose.position.y = tape_y
+        publish_pose(message)
+        odom = Odometry()
+        odom.header.stamp = h.node.get_clock().now().to_msg()
+        odom.header.frame_id, odom.child_frame_id = "odom", "fcu"
+        p = odom.pose.pose.position
+        p.x, p.y, p.z = h.position_x - .06, tape_y + .03, h.height - .05
+        odom.pose.pose.orientation.w = 1.
+        raw.publish(odom)
+
+    def identity(message):
+        """Specify the raw horizontal mode required independently by the line consumer."""
+        message.horizontal_reference_mode = message.final_sample_reference_mode
+        publish_extnav(message)
+
+    monkeypatch.setattr(pose, "publish", measured)
+    monkeypatch.setattr(extnav, "publish", identity)
+    (worker_files / "mode").write_text("confirmed")
+    h.height = 1.2
+    h.translation[1] += tape_y
+    h.map_ready()
+    h.state.armed = True
+    h.until(lambda: h.status[-1].armed)
+    assert h.execute_navigation(strategy=3).accepted
+    h.until(lambda: "巡线观测" in h.status[-1].line_follow_detail)
+    first_output = len(h.attitudes)
+    h.translation[0] += .02
+    origin = h.translation[1]
+    start = time.monotonic()
+
+    def advance():
+        """Keep the live transform moving through the end of the original reference."""
+        elapsed = time.monotonic() - start
+        h.translation[1] = origin + (.0025 if int(elapsed * 2) % 2 else 0.)
+        h.position_x = min(4., elapsed)
+        h.velocity_x = 1. if h.position_x < 4. else 0.
+        h.spin(.02)
+
+    while time.monotonic() - start < 5.:
+        advance()
+    assert not any(r.final and r.command == "waypoints" for r in h.results)
+    h.translation[0] -= .02
+    restored = time.monotonic()
+    while time.monotonic() - restored < 2. and not any(
+            r.final and r.command == "waypoints" for r in h.results):
+        advance()
+    stamps = [m.header.stamp.sec * 1_000_000_000 + m.header.stamp.nanosec
+              for m in h.attitudes[first_output:]]
+    gaps = sorted((b - a) * 1.e-6 for a, b in zip(stamps, stamps[1:]))
+    print("line map recovery_s", time.monotonic() - restored, "outputs", len(stamps),
+          "median,p95,max_ms", gaps[len(gaps) // 2], gaps[int(.95 * len(gaps))], gaps[-1])
+    assert [r.status for r in h.results if r.final and r.command == "waypoints"] == [
+        CommandResult.STATUS_SUCCEEDED]
+    assert not h.mode_calls
 
 
 @pytest.mark.parametrize("avoidance_node", [WORKER], indirect=True)
