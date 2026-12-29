@@ -1,6 +1,7 @@
 """Keep aircraft archives separate when several profiles reuse the same SQLite queue."""
 
 from contextlib import closing
+import json
 from unittest.mock import Mock
 
 import pytest
@@ -251,3 +252,19 @@ def test_open_connection_observes_another_profiles_committed_ownership(tmp_path,
             assert old.records()[-1]['state'] == 'held'
         after = stored(old)
         assert {key: after[key] for key in baseline} == baseline
+
+
+def test_single_profile_ownership_does_not_mask_an_earlier_queue_error(tmp_path):
+    """An unhashable value in a later row must not displace the first missing ID."""
+    with closing(queue(tmp_path, 'uav001')) as current:
+        current.unavailable_video('first')
+        current.unavailable_video('active')
+        first, active = current.records()
+        first_id = first.pop('id')
+        current._active_record_id = active['id']
+        active['session_id'] = []
+        with current.db:
+            current.db.executemany('UPDATE uploads SET data=? WHERE id=?',
+                                   [(json.dumps(first), first_id), (json.dumps(active), active['id'])])
+        with pytest.raises(KeyError, match='id'):
+            current._check_active()
