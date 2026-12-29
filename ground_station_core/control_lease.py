@@ -5,28 +5,38 @@ from __future__ import annotations
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
+from functools import partial
 
 from .config import HEARTBEAT_PERIOD_SECONDS, INTERFACE_VERSION, LEASE_DURATION_MS
 from .event_log import EventLog
 from .models import VehicleSnapshot
 
 
-def new_lease_state() -> dict:
-    """每个 ROS context 独立保留在途响应、心跳时刻和临时授权提示。"""
-    return {
-        "sequence": 0,
-        "future": None,
-        "last_attempt": 0.0,
-        "last_heartbeat": 0.0,
-        "granted_hint": False,
-        "grant_hint_deadline": 0.0,
-        "release_future": None,
-    }
+@dataclass(frozen=True)
+class LeaseEndpoints:
+    """租约只使用自己的服务、心跳和 ROS 时钟。"""
+    node: object
+    client: object
+    acquire_type: type
+    heartbeat_type: type | None = None
+    heartbeat_publisher: object | None = None
 
 
-def _clear_grant_hint(state: dict) -> None:
-    state["granted_hint"] = False
-    state["grant_hint_deadline"] = 0.0
+@dataclass
+class LeaseProgress:
+    """每次建连从空进度开始，申请和释放回执不跨连接复用。"""
+    sequence: int = 0
+    future: object | None = None
+    last_attempt: float = 0.0
+    last_heartbeat: float = 0.0
+    granted_hint: bool = False
+    grant_hint_deadline: float = 0.0
+    release_future: object | None = None
+
+    def clear_grant_hint(self) -> None:
+        self.granted_hint = False
+        self.grant_hint_deadline = 0.0
 
 
 class ControlLease:
@@ -98,20 +108,26 @@ class ControlLease:
             ) + 1
             return self._lease_sequence
 
+    def bind(
+        self, endpoints: LeaseEndpoints, read_snapshot: Callable[[], VehicleSnapshot],
+    ) -> Callable[[], None]:
+        """给当前 executor 独立的轮询入口，外部无需读取或修改租约进度。"""
+        return partial(self.update, endpoints, LeaseProgress(), read_snapshot)
+
     def update(
-        self, ros_entities: dict[str, object], state: dict, read_snapshot: Callable[[], VehicleSnapshot],
+        self, endpoints: LeaseEndpoints, state: LeaseProgress, read_snapshot: Callable[[], VehicleSnapshot],
     ) -> None:
         """仅在明确授权后申请/续租，并在关闭前主动释放。"""
-        node = ros_entities["node"]
-        client = ros_entities["clients"]["lease"]
+        node = endpoints.node
+        client = endpoints.client
         now = time.monotonic()
 
-        release_future = state["release_future"]
+        release_future = state.release_future
         if release_future is not None and release_future.done():
-            _clear_grant_hint(state)
+            state.clear_grant_hint()
             self._release_finished.set()
             self._release_requested.clear()
-            state["release_future"] = None
+            state.release_future = None
 
         snapshot = read_snapshot()
         compatible = (
@@ -134,7 +150,7 @@ class ControlLease:
         if snapshot.endpoint_conflict:
             self.error = "检测到多个机载状态发布者，控制传输已禁用"
             self.disable()
-            _clear_grant_hint(state)
+            state.clear_grant_hint()
             self._release_requested.clear()
             self._release_finished.set()
             return
@@ -142,27 +158,27 @@ class ControlLease:
         # 服务响应先于状态消息到达时短暂相信 granted。若机载进程已重启且
         # 一秒后仍未报告本客户端持权，则重新申请租约，避免永久只发无效心跳。
         if (
-            state["granted_hint"]
+            state.granted_hint
             and snapshot.onboard_available
             and not snapshot.control_authority
-            and now >= state.get("grant_hint_deadline", 0.0)
+            and now >= state.grant_hint_deadline
         ):
-            _clear_grant_hint(state)
+            state.clear_grant_hint()
 
         if self._release_requested.is_set():
             # 等待正在途中的 acquire 完成，避免刚获租约便在本地误判为无需释放。
-            if state["future"] is not None:
+            if state.future is not None:
                 return
-            owns_control = snapshot.control_authority or state["granted_hint"]
+            owns_control = snapshot.control_authority or state.granted_hint
             if (
                 owns_control
-                and state["release_future"] is None
+                and state.release_future is None
                 and client.service_is_ready()
             ):
-                request = self._request(ros_entities["AcquireControl"], node, state, release=True)
-                state["release_future"] = client.call_async(request)
-            elif state["release_future"] is None:
-                _clear_grant_hint(state)
+                request = self._request(endpoints.acquire_type, node, state, release=True)
+                state.release_future = client.call_async(request)
+            elif state.release_future is None:
+                state.clear_grant_hint()
                 self._release_requested.clear()
                 self._release_finished.set()
             return
@@ -171,51 +187,51 @@ class ControlLease:
         if not self.enabled:
             return
 
-        owns_control = snapshot.control_authority or state["granted_hint"]
-        if owns_control and now - state["last_heartbeat"] >= HEARTBEAT_PERIOD_SECONDS:
-            heartbeat = ros_entities["ControlHeartbeat"]()
-            state["sequence"] = self.next_sequence(state["sequence"])
+        owns_control = snapshot.control_authority or state.granted_hint
+        if owns_control and now - state.last_heartbeat >= HEARTBEAT_PERIOD_SECONDS:
+            heartbeat = endpoints.heartbeat_type()
+            state.sequence = self.next_sequence(state.sequence)
             heartbeat.header.stamp = node.get_clock().now().to_msg()
             heartbeat.source_id = self._source_id
-            heartbeat.sequence = state["sequence"]
+            heartbeat.sequence = state.sequence
             heartbeat.lease_duration_ms = LEASE_DURATION_MS
-            ros_entities["heartbeat_publisher"].publish(heartbeat)
-            state["last_heartbeat"] = now
+            endpoints.heartbeat_publisher.publish(heartbeat)
+            state.last_heartbeat = now
 
         if (
             compatible
             and not owns_control
-            and state["future"] is None
+            and state.future is None
             and client.service_is_ready()
-            and now - state["last_attempt"] >= 1.0
+            and now - state.last_attempt >= 1.0
         ):
-            request = self._request(ros_entities["AcquireControl"], node, state, release=False)
-            state["future"] = client.call_async(request)
-            state["last_attempt"] = now
+            request = self._request(endpoints.acquire_type, node, state, release=False)
+            state.future = client.call_async(request)
+            state.last_attempt = now
 
-    def _poll_acquisition(self, state: dict, now: float) -> None:
+    def _poll_acquisition(self, state: LeaseProgress, now: float) -> None:
         """处理申请回执，允许机载状态稍后抵达。"""
-        lease_future = state["future"]
+        lease_future = state.future
         if lease_future is not None and lease_future.done():
             try:
                 response = lease_future.result()
-                state["granted_hint"] = bool(response and response.granted)
-                state["grant_hint_deadline"] = (
-                    now + 1.0 if state["granted_hint"] else 0.0
+                state.granted_hint = bool(response and response.granted)
+                state.grant_hint_deadline = (
+                    now + 1.0 if state.granted_hint else 0.0
                 )
-                self.error = "" if state["granted_hint"] else response.message
+                self.error = "" if state.granted_hint else response.message
             except Exception as exc:
-                _clear_grant_hint(state)
+                state.clear_grant_hint()
                 self.error = f"控制权申请异常: {exc}"
-            state["future"] = None
+            state.future = None
 
-    def _request(self, service_type, node, state: dict, *, release: bool):
+    def _request(self, service_type, node, state: LeaseProgress, *, release: bool):
         """申请和释放共用本客户端的序号与发送时钟。"""
         request = service_type.Request()
-        state["sequence"] = self.next_sequence(state["sequence"])
+        state.sequence = self.next_sequence(state.sequence)
         request.stamp = node.get_clock().now().to_msg()
         request.source_id = self._source_id
-        request.sequence = state["sequence"]
+        request.sequence = state.sequence
         request.lease_duration_ms = LEASE_DURATION_MS
         request.release = release
         return request

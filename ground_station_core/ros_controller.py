@@ -19,7 +19,7 @@ from .config import (
     MAX_WAYPOINT_COUNT,
     TAG_SEARCH_PROTOCOL,
 )
-from .control_lease import ControlLease, new_lease_state
+from .control_lease import ControlLease, LeaseEndpoints
 from .event_log import EventLog
 from .models import (
     AvoidanceBackendSnapshot,
@@ -564,14 +564,10 @@ class GroundStationRosController:
                          if backend_entities else None),
                 motion_publisher=motion_publisher, motion_type=MotionIntent, waypoint_type=Waypoint,
             ))
-            lease_entities = {
-                "node": node,
-                "clients": {"lease": clients["lease"]},
-                "heartbeat_publisher": heartbeat_publisher,
-                "AcquireControl": AcquireControl,
-                "ControlHeartbeat": ControlHeartbeat,
-            }
-            lease_state = new_lease_state()
+            update_lease = self._lease.bind(
+                LeaseEndpoints(node, clients["lease"], AcquireControl, ControlHeartbeat, heartbeat_publisher),
+                self._state.snapshot,
+            )
             self._session.mark_ready()
             monitor = StatusMonitor(self._state, self._events)
 
@@ -596,7 +592,7 @@ class GroundStationRosController:
                 self._backend.observe_service(backend_client.service_is_ready if backend_client is not None else None)
                 monitor.observe_publishers(node.count_publishers(status_topic))
                 transport.poll_services()
-                self._update_lease(lease_entities, lease_state)
+                update_lease()
                 transport.send_one()
                 preview_publishers = self._preview.send_one(node, self._state.snapshot, preview_publishers)
 
@@ -684,11 +680,3 @@ class GroundStationRosController:
         except Exception as exc:
             self._events.warn("avoidance", f"可选 FPGA 接口不可用，CPU 功能保持：{exc}")
             return {}
-
-    def _update_lease(self, ros_entities: dict[str, object], state: dict) -> None:
-        """按本轮服务回执与最新机载状态推进租约。"""
-        self._lease.update(ros_entities, state, self.snapshot)
-
-    def _next_lease_sequence(self, context_sequence: int = 0) -> int:
-        """分配跨 context 单调租约序号。"""
-        return self._lease.next_sequence(context_sequence)

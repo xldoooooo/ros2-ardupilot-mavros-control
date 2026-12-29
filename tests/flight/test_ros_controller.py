@@ -8,6 +8,7 @@ import pytest
 
 from ground_station_core.command_transport import CommandEndpoints, ServiceEndpoint
 from ground_station_core.config import INTERFACE_VERSION
+from ground_station_core.control_lease import LeaseEndpoints, LeaseProgress
 from ground_station_core.event_log import EventLog, LogLevel
 from ground_station_core.models import (
     FlightMode,
@@ -448,24 +449,12 @@ def test_compatible_onboard_is_passive_until_control_is_explicitly_enabled() -> 
         interface_version=INTERFACE_VERSION,
     )
     controller._state._last_status_time = time.monotonic()
-    entities = {
-        "node": SimpleNamespace(
-            get_clock=lambda: SimpleNamespace(now=lambda: FakeNow())
-        ),
-        "clients": {"lease": client},
-        "AcquireControl": SimpleNamespace(Request=SimpleNamespace),
-    }
-    state = {
-        "sequence": 0,
-        "future": None,
-        "last_attempt": 0.0,
-        "last_heartbeat": 0.0,
-        "granted_hint": False,
-        "grant_hint_deadline": 0.0,
-        "release_future": None,
-    }
-
-    controller._update_lease(entities, state)
+    endpoints = LeaseEndpoints(
+        node=SimpleNamespace(get_clock=lambda: SimpleNamespace(now=lambda: FakeNow())),
+        client=client, acquire_type=SimpleNamespace(Request=SimpleNamespace),
+    )
+    update_lease = controller._lease.bind(endpoints, controller.snapshot)
+    update_lease()
     assert not controller.control_enabled
     assert client.requests == []
 
@@ -478,7 +467,7 @@ def test_compatible_onboard_is_passive_until_control_is_explicitly_enabled() -> 
     assert "尚未启用控制会话" in rejected.message
 
     controller.enable_control()
-    controller._update_lease(entities, state)
+    update_lease()
     assert controller.control_enabled
     assert len(client.requests) == 1
     assert client.requests[0].release is False
@@ -572,8 +561,8 @@ def test_lease_sequence_remains_monotonic_across_rebuilt_contexts() -> None:
     """同一 source_id 重建仿真/实机 context 后不得把租约序号重置为 1。"""
     controller = GroundStationRosController(source_id="gcs-lease-context-order")
 
-    first_context = [controller._next_lease_sequence() for _ in range(7)]
-    rebuilt_context = [controller._next_lease_sequence() for _ in range(3)]
+    first_context = [controller._lease.next_sequence() for _ in range(7)]
+    rebuilt_context = [controller._lease.next_sequence() for _ in range(3)]
 
     assert first_context == list(range(1, 8))
     assert rebuilt_context == [8, 9, 10]
@@ -591,17 +580,8 @@ def test_endpoint_conflict_blocks_commands_and_lease_transmission() -> None:
     controller._state._endpoint_conflict = True
     controller._state._last_status_time = time.monotonic()
     controller.enable_control()
-    controller._update_lease(
-        {"node": object(), "clients": {"lease": object()}},
-        {
-            "sequence": 0,
-            "future": None,
-            "last_attempt": 0.0,
-            "last_heartbeat": 0.0,
-            "granted_hint": False,
-            "grant_hint_deadline": 0.0,
-            "release_future": None,
-        },
+    controller._lease.update(
+        LeaseEndpoints(node=object(), client=object(), acquire_type=object), LeaseProgress(), controller.snapshot,
     )
     assert not controller.control_enabled
     ticket = controller.request_takeoff(0.3)
@@ -643,25 +623,12 @@ def test_stale_grant_hint_reacquires_after_onboard_restart() -> None:
     )
     controller._state._last_status_time = time.monotonic()
     controller.enable_control()
-    state = {
-        "sequence": 4,
-        "future": None,
-        "last_attempt": 0.0,
-        "last_heartbeat": 0.0,
-        "granted_hint": True,
-        "grant_hint_deadline": time.monotonic() - 0.1,
-        "release_future": None,
-    }
-    entities = {
-        "node": SimpleNamespace(
-            get_clock=lambda: SimpleNamespace(now=lambda: FakeNow())
-        ),
-        "clients": {"lease": client},
-        "AcquireControl": SimpleNamespace(Request=SimpleNamespace),
-    }
-
-    controller._update_lease(entities, state)
-
-    assert not state["granted_hint"]
+    state = LeaseProgress(sequence=4, granted_hint=True, grant_hint_deadline=time.monotonic() - 0.1)
+    endpoints = LeaseEndpoints(
+        node=SimpleNamespace(get_clock=lambda: SimpleNamespace(now=lambda: FakeNow())),
+        client=client, acquire_type=SimpleNamespace(Request=SimpleNamespace),
+    )
+    controller._lease.update(endpoints, state, controller.snapshot)
+    assert not state.granted_hint
     assert len(client.requests) == 1
     assert client.requests[0].release is False

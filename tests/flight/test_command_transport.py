@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from ground_station_core.command_results import CommandResults, poll_services
 from ground_station_core.command_transport import CommandEndpoints, CommandTransport, ServiceEndpoint
 from ground_station_core.config import INTERFACE_VERSION
-from ground_station_core.control_lease import ControlLease
+from ground_station_core.control_lease import ControlLease, LeaseEndpoints, LeaseProgress
 from ground_station_core.event_log import EventLog, LogLevel
 from ground_station_core.models import CommandRequest, CommandResult, VehicleSnapshot
 from ground_station_core.ros_controller import GroundStationRosController
@@ -171,6 +171,35 @@ def test_progress_and_final_results_share_cursor_and_ticket_lookup() -> None:
     ]
 
 
+def test_rebuilt_lease_keeps_sequence_but_ignores_previous_grant(monkeypatch):
+    """旧连接的迟到授权不能让新连接直接续租。"""
+    monkeypatch.setattr(time, "monotonic", lambda: 20.)
+    lease = ControlLease("local", EventLog())
+    snapshot = VehicleSnapshot(onboard_available=True, interface_version=INTERFACE_VERSION)
+    requests = []
+
+    def send(request):
+        future = Future()
+        requests.append((request, future))
+        return future
+
+    endpoints = LeaseEndpoints(
+        node=_clock(lambda: 20), client=SimpleNamespace(service_is_ready=lambda: True, call_async=send),
+        acquire_type=SimpleNamespace(Request=SimpleNamespace),
+    )
+    lease.enable()
+    first = lease.bind(endpoints, lambda: snapshot)
+    first()
+    lease.reset_for_start()
+    second = lease.bind(endpoints, lambda: snapshot)
+    requests[0][1].set_result(SimpleNamespace(granted=True))
+    second()
+    assert len(requests) == 1
+    lease.enable()
+    second()
+    assert [(req.sequence, req.release) for req, _ in requests] == [(1, False), (2, False)]
+
+
 def test_lease_grant_before_status_and_release_during_reacquisition(monkeypatch) -> None:
     """授权回执先到时短暂续租。重新申请途中撤权，须等申请回执后释放。"""
     from builtin_interfaces.msg import Time
@@ -188,20 +217,19 @@ def test_lease_grant_before_status_and_release_during_reacquisition(monkeypatch)
         requests.append(request)
         return Future()
 
-    entities = {
-        "node": _clock(lambda: Time(sec=int(now), nanosec=int(now % 1 * 1e9))),
-        "clients": {"lease": SimpleNamespace(service_is_ready=lambda: True, call_async=send)},
-        "AcquireControl": AcquireControl, "ControlHeartbeat": ControlHeartbeat,
-        "heartbeat_publisher": SimpleNamespace(publish=heartbeats.append),
-    }
-    state = dict(sequence=0, future=None, last_attempt=0., last_heartbeat=0.,
-                 granted_hint=False, grant_hint_deadline=0., release_future=None)
+    endpoints = LeaseEndpoints(
+        node=_clock(lambda: Time(sec=int(now), nanosec=int(now % 1 * 1e9))),
+        client=SimpleNamespace(service_is_ready=lambda: True, call_async=send),
+        acquire_type=AcquireControl, heartbeat_type=ControlHeartbeat,
+        heartbeat_publisher=SimpleNamespace(publish=heartbeats.append),
+    )
+    state = LeaseProgress()
 
     client.enable_control()
-    client._update_lease(entities, state)
-    state["future"].set_result(AcquireControl.Response(granted=True))
+    client._lease.update(endpoints, state, client.snapshot)
+    state.future.set_result(AcquireControl.Response(granted=True))
     for now in (20., 20.125, 20.25, 21.):
-        client._update_lease(entities, state)
+        client._lease.update(endpoints, state, client.snapshot)
     assert [(beat.sequence, beat.header.stamp) for beat in heartbeats] == [
         (2, Time(sec=20)), (3, Time(sec=20, nanosec=250_000_000)),
     ]
@@ -209,15 +237,15 @@ def test_lease_grant_before_status_and_release_during_reacquisition(monkeypatch)
 
     assert not client.release_control(timeout=0)
     assert not client.control_enabled
-    client._update_lease(entities, state)
+    client._lease.update(endpoints, state, client.snapshot)
     assert len(requests) == 2
-    state["future"].set_result(AcquireControl.Response(granted=True))
-    client._update_lease(entities, state)
+    state.future.set_result(AcquireControl.Response(granted=True))
+    client._lease.update(endpoints, state, client.snapshot)
     release = requests[-1]
     assert release.release and release.sequence == 5 and release.stamp == Time(sec=21)
-    state["release_future"].set_result(AcquireControl.Response(granted=True))
+    state.release_future.set_result(AcquireControl.Response(granted=True))
     now = 23.
-    client._update_lease(entities, state)
-    assert state["release_future"] is None and not client.control_enabled
+    client._lease.update(endpoints, state, client.snapshot)
+    assert state.release_future is None and not client.control_enabled
     assert len(requests) == 3 and len(heartbeats) == 2
     assert all((msg.source_id, msg.lease_duration_ms) == ("local", 1500) for msg in requests + heartbeats)
