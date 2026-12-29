@@ -237,7 +237,7 @@ def _flight_link(*, motion=None, stamp=None):
     """让真实地面客户端提交内存服务请求，保留每张票对应的 future。"""
     from builtin_interfaces.msg import Time
     from guided_interfaces.msg import ControlStatus, MotionIntent
-    from guided_interfaces.srv import FlightCommand
+    from guided_interfaces.srv import FlightCommand, SetNavigationMode
 
     client = GroundStationRosController(source_id="local")
     client._state.update(ControlStatus(interface_version=INTERFACE_VERSION, lease_owner="local", lease_active=True))
@@ -253,9 +253,34 @@ def _flight_link(*, motion=None, stamp=None):
     endpoint = ServiceEndpoint(SimpleNamespace(service_is_ready=lambda: True, call_async=submit), FlightCommand.Request)
     ports = CommandEndpoints(
         node=_clock(stamp or Time), flight=endpoint,
+        navigation=ServiceEndpoint(endpoint.client, SetNavigationMode.Request),
         motion_type=MotionIntent, motion_publisher=SimpleNamespace(publish=motion),
     )
     return client, client._command_transport(ports), sent
+
+
+@pytest.mark.parametrize("late", [False, True], ids=["empty-reply", "exception-after-timeout"])
+def test_finished_unknown_service_only_request_is_not_permanently_in_flight(monkeypatch, late):
+    """没有结果话题时，仅未完成的服务能在历史窗外保留未知票。"""
+    client, link, sent = _flight_link()
+    ticket = client.request_navigation_mode("map")
+    link.send_one()
+    if late:
+        deadline = link.pending_deadlines()[ticket]
+        monkeypatch.setattr(time, "monotonic", lambda: deadline)
+    else:
+        sent[ticket].set_result(None)
+    link.poll_services()
+    unknown, = client.results_after(0)
+    assert not unknown.final and "结果未知" in unknown.message
+    for later in range(ticket + 1, ticket + 513):
+        client._command_results.record(later, "navigation_mode", True, "后续回执")
+    if late:
+        assert client.wait_for_result(ticket, 0, False) == unknown
+        sent[ticket].set_exception(RuntimeError("服务退出"))
+        link.poll_services()
+    assert not link.pending_deadlines() and not client.results_after(513)
+    assert client.wait_for_result(ticket, 0, False) is None
 
 
 def _queue_profiles(client):

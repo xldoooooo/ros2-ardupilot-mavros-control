@@ -125,7 +125,7 @@ class CommandTransport:
 
     def poll_services(self) -> None:
         """服务回执与先到的话题按票合并。"""
-        command_results.poll_services(self._pending, self._results.service_result, is_active=self._results.is_active)
+        self._results.poll_services(self._pending)
 
     def send_one(self) -> None:
         """新命令先抢占正在核对的 Tag，发送前始终重读权威快照。"""

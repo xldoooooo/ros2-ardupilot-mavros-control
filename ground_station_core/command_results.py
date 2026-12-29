@@ -51,16 +51,10 @@ def track_service(pending_services: PendingServices, command: CommandRequest, fu
     )
 
 
-def poll_services(
-    pending_services: PendingServices, emit_result, *, is_active: Callable[[int], bool] | None = None,
-) -> None:
+def poll_services(pending_services: PendingServices, emit_result) -> None:
     """先处理已到回执，超时只提示一次。机载未受理的请求可能只有服务拒绝。"""
     now = time.monotonic()
     for ticket, (future, command, deadline) in tuple(pending_services.items()):
-        if is_active is not None and not is_active(ticket):
-            # 可靠话题已终结本票，不再等待或使用服务回执。
-            pending_services.pop(ticket)
-            continue
         if not future.done():
             if deadline is not None and now >= deadline:
                 pending_services[ticket] = (future, command, None)
@@ -125,10 +119,24 @@ class CommandResults:
                 return
             self.record(ticket, command, success, message, final)
 
-    def is_active(self, ticket: int) -> bool:
-        """按在途登记判定，历史索引回收不影响服务清退。"""
+    def poll_services(self, pending_services: PendingServices) -> None:
+        """可靠终态先到则清退服务。没有结果话题的请求只在等待服务期间占用在途登记。"""
+        if not pending_services:
+            return
+        service_only = []
         with self._condition:
-            return ticket in self._submitted
+            for ticket, (_, command, _) in tuple(pending_services.items()):
+                if ticket not in self._submitted:
+                    pending_services.pop(ticket)
+                elif command.name in _SERVICE_ONLY:
+                    service_only.append(ticket)
+        poll_services(pending_services, self.service_result)
+        for ticket in service_only:
+            if ticket not in pending_services:
+                # 服务已异常结束或返回空值时，保留未知，但已没有后续回执通道。
+                with self._condition:
+                    self._submitted.pop(ticket, None)
+                    self._release_if_unused(ticket)
 
     def results_after(self, sequence: int) -> list[CommandResult]:
         """返回指定本地结果序号之后的增量事件。"""
