@@ -17,15 +17,14 @@ from . import command_codec, command_results
 from .config import (
     HARDWARE_DISCOVERY_RANGE,
     HARDWARE_DOMAIN_ID,
-    HEARTBEAT_PERIOD_SECONDS,
     INTERFACE_PREFIX,
     INTERFACE_VERSION,
-    LEASE_DURATION_MS,
     LINE_FOLLOW_PROTOCOL,
     MAX_WAYPOINT_COUNT,
     TAG_SEARCH_PROTOCOL,
     detect_ros_distro,
 )
+from .control_lease import ControlLease, new_lease_state
 from .event_log import EventLog
 from .models import (
     AvoidanceBackendSnapshot,
@@ -472,7 +471,7 @@ class GroundStationRosController:
         self._running = False
         self._ready = False
         self._error: str | None = None
-        self._lease_error = ""
+        self._lease = ControlLease(self._source_id, self._events)
         self._thread: threading.Thread | None = None
         self._lifecycle_lock = threading.RLock()
         self._active_domain_id: int | None = None
@@ -490,11 +489,6 @@ class GroundStationRosController:
         self._last_preview_log_key: tuple | None = None
         self._ticket_lock = threading.Lock()
         self._next_ticket = 1
-        # source_id 在一个 GUI 进程内稳定，因此租约序号也必须跨 ROS context
-        # 单调递增；仿真/实机切换时回到 1 会被真机判为重复或乱序。
-        self._lease_sequence_lock = threading.Lock()
-        self._lease_sequence = 0
-
         self._command_results = command_results.CommandResults(self._events)
         self._video_lock = threading.RLock()
         self._video_snapshot = VideoServiceSnapshot()
@@ -506,10 +500,6 @@ class GroundStationRosController:
         self._backend_status_received_at = 0.0
         self._backend_service_available = False
 
-        self._release_requested = threading.Event()
-        self._release_finished = threading.Event()
-        # ROS 客户端默认只观察；完整仿真/实机工作流明确开启后才允许申请租约。
-        self._control_enabled = threading.Event()
         # 远端 rosout 仅在实机会话或通讯检测中进入 GUI，避免本地仿真日志重复。
         self._remote_logs_enabled = threading.Event()
 
@@ -546,12 +536,12 @@ class GroundStationRosController:
     @property
     def lease_error(self) -> str:
         """返回最近一次控制权申请失败原因。"""
-        return self._lease_error
+        return self._lease.error
 
     @property
     def control_enabled(self) -> bool:
         """指示客户端是否获准申请/续租；新客户端默认仅观察。"""
-        return self._control_enabled.is_set()
+        return self._lease.enabled
 
     @property
     def active_mode(self) -> FlightMode:
@@ -727,9 +717,7 @@ class GroundStationRosController:
                 self._running = True
                 self._ready = False
                 self._error = None
-                self._release_requested.clear()
-                self._release_finished.clear()
-                self._control_enabled.clear()
+                self._lease.reset_for_start()
                 self._remote_logs_enabled.clear()
                 self._waypoint_preview_enabled.clear()
                 self._discard_waypoint_preview_requests()
@@ -766,7 +754,7 @@ class GroundStationRosController:
                 self._thread.join(timeout=5.0)
             self._ready = False
             self._remote_logs_enabled.clear()
-            self._control_enabled.clear()
+            self._lease.disable()
             self._waypoint_preview_enabled.clear()
             self._discard_waypoint_preview_requests()
             self._state.mark_disconnected()
@@ -817,11 +805,8 @@ class GroundStationRosController:
             )
 
     def enable_control(self) -> None:
-        """允许客户端自动申请控制租约；完整仿真/实机工作流显式调用。"""
-        self._release_finished.clear()
-        self._release_requested.clear()
-        self._control_enabled.set()
-        self._events.debug("lease", "已允许自动申请机载控制租约")
+        """允许客户端自动申请控制租约。"""
+        self._lease.enable()
 
     def enable_remote_logs(self) -> None:
         """在实机会话或通讯检测中接收远端 ROS 日志，不改变远端状态。"""
@@ -834,23 +819,7 @@ class GroundStationRosController:
 
     def release_control(self, timeout: float = 1.5) -> bool:
         """主动释放租约但保持状态订阅运行，实机进程不受影响。"""
-        if not self._running:
-            self._control_enabled.clear()
-            return True
-        was_enabled = self._control_enabled.is_set()
-        self._control_enabled.clear()
-        if not was_enabled and not self.snapshot().control_authority:
-            # 仅观察会话从未持有租约，断开时不得发送多余 release 请求。
-            self._release_finished.set()
-            self._events.debug("lease", "仅观察会话没有控制租约，无需发送释放请求")
-            return True
-        self._events.info("lease", "正在主动释放机载控制租约")
-        self._release_finished.clear()
-        self._release_requested.set()
-        released = self._release_finished.wait(timeout=timeout)
-        if not released:
-            self._events.warn("lease", "等待控制租约释放确认超时")
-        return released
+        return self._lease.release(self._running, self.snapshot, timeout)
 
     def mark_environment_stopped(self) -> None:
         """本地仿真被终止后立刻丢弃其旧状态。"""
@@ -1307,15 +1276,7 @@ class GroundStationRosController:
                 **backend_entities,
             }
             pending_services: command_results.PendingServices = {}
-            lease_state = {
-                "sequence": 0,
-                "future": None,
-                "last_attempt": 0.0,
-                "last_heartbeat": 0.0,
-                "granted_hint": False,
-                "grant_hint_deadline": 0.0,
-                "release_future": None,
-            }
+            lease_state = new_lease_state()
             self._ready = True
             last_logged_snapshot = VehicleSnapshot()
             endpoint_conflict_observations = 0
@@ -1358,7 +1319,7 @@ class GroundStationRosController:
                 self._process_one_command(ros_entities, pending_services)
                 self._process_one_waypoint_preview(visualization_entities)
 
-            self._release_finished.set()
+            self._lease.notify_context_exit()
         except Exception as exc:
             import traceback
 
@@ -1369,7 +1330,7 @@ class GroundStationRosController:
         finally:
             self._running = False
             self._ready = False
-            self._release_finished.set()
+            self._lease.notify_context_exit()
             if upload := ros_entities.pop("tag_upload", None):
                 self._emit_result(upload.command.ticket, "waypoints", False, "连接结束，Tag 未核对，航点未发送")
             if executor is not None:
@@ -1759,134 +1720,12 @@ class GroundStationRosController:
         )
 
     def _update_lease(self, ros_entities: dict[str, object], state: dict) -> None:
-        """仅在明确授权后申请/续租，并在关闭前主动释放。"""
-        node = ros_entities["node"]
-        client = ros_entities["clients"]["lease"]
-        now = time.monotonic()
-
-        release_future = state["release_future"]
-        if release_future is not None and release_future.done():
-            state["granted_hint"] = False
-            state["grant_hint_deadline"] = 0.0
-            self._release_finished.set()
-            self._release_requested.clear()
-            state["release_future"] = None
-
-        snapshot = self.snapshot()
-        compatible = (
-            snapshot.onboard_available
-            and snapshot.interface_version == INTERFACE_VERSION
-            and not snapshot.endpoint_conflict
-        )
-        if (
-            snapshot.interface_version
-            and snapshot.interface_version != INTERFACE_VERSION
-        ):
-            self._lease_error = (
-                f"接口版本不兼容：地面站 {INTERFACE_VERSION} / "
-                f"机载端 {snapshot.interface_version}"
-            )
-            return
-
-        lease_future = state["future"]
-        if lease_future is not None and lease_future.done():
-            try:
-                response = lease_future.result()
-                state["granted_hint"] = bool(response and response.granted)
-                state["grant_hint_deadline"] = (
-                    now + 1.0 if state["granted_hint"] else 0.0
-                )
-                self._lease_error = "" if state["granted_hint"] else response.message
-            except Exception as exc:
-                state["granted_hint"] = False
-                state["grant_hint_deadline"] = 0.0
-                self._lease_error = f"控制权申请异常: {exc}"
-            state["future"] = None
-
-        if snapshot.endpoint_conflict:
-            self._lease_error = "检测到多个机载状态发布者，控制传输已禁用"
-            self._control_enabled.clear()
-            state["granted_hint"] = False
-            state["grant_hint_deadline"] = 0.0
-            self._release_requested.clear()
-            self._release_finished.set()
-            return
-
-        # 服务响应先于状态消息到达时短暂相信 granted；若机载进程已重启且
-        # 一秒后仍未报告本客户端持权，则重新申请租约，避免永久只发无效心跳。
-        if (
-            state["granted_hint"]
-            and snapshot.onboard_available
-            and not snapshot.control_authority
-            and now >= state.get("grant_hint_deadline", 0.0)
-        ):
-            state["granted_hint"] = False
-            state["grant_hint_deadline"] = 0.0
-
-        if self._release_requested.is_set():
-            # 等待正在途中的 acquire 完成，避免刚获租约便在本地误判为无需释放。
-            if state["future"] is not None:
-                return
-            owns_control = snapshot.control_authority or state["granted_hint"]
-            if (
-                owns_control
-                and state["release_future"] is None
-                and client.service_is_ready()
-            ):
-                request = ros_entities["AcquireControl"].Request()
-                state["sequence"] = self._next_lease_sequence(state["sequence"])
-                request.stamp = node.get_clock().now().to_msg()
-                request.source_id = self._source_id
-                request.sequence = state["sequence"]
-                request.lease_duration_ms = LEASE_DURATION_MS
-                request.release = True
-                state["release_future"] = client.call_async(request)
-            elif state["release_future"] is None:
-                state["granted_hint"] = False
-                state["grant_hint_deadline"] = 0.0
-                self._release_requested.clear()
-                self._release_finished.set()
-            return
-
-        # 默认仅观察：即便发现兼容服务，也不申请租约或发布心跳。
-        if not self._control_enabled.is_set():
-            return
-
-        owns_control = snapshot.control_authority or state["granted_hint"]
-        if owns_control and now - state["last_heartbeat"] >= HEARTBEAT_PERIOD_SECONDS:
-            heartbeat = ros_entities["ControlHeartbeat"]()
-            state["sequence"] = self._next_lease_sequence(state["sequence"])
-            heartbeat.header.stamp = node.get_clock().now().to_msg()
-            heartbeat.source_id = self._source_id
-            heartbeat.sequence = state["sequence"]
-            heartbeat.lease_duration_ms = LEASE_DURATION_MS
-            ros_entities["heartbeat_publisher"].publish(heartbeat)
-            state["last_heartbeat"] = now
-
-        if (
-            compatible
-            and not owns_control
-            and state["future"] is None
-            and client.service_is_ready()
-            and now - state["last_attempt"] >= 1.0
-        ):
-            request = ros_entities["AcquireControl"].Request()
-            state["sequence"] = self._next_lease_sequence(state["sequence"])
-            request.stamp = node.get_clock().now().to_msg()
-            request.source_id = self._source_id
-            request.sequence = state["sequence"]
-            request.lease_duration_ms = LEASE_DURATION_MS
-            request.release = False
-            state["future"] = client.call_async(request)
-            state["last_attempt"] = now
+        """按本轮服务回执与最新机载状态推进租约。"""
+        self._lease.update(ros_entities, state, self.snapshot)
 
     def _next_lease_sequence(self, context_sequence: int = 0) -> int:
-        """分配跨 context 单调租约序号，并兼容现有上下文的局部计数。"""
-        with self._lease_sequence_lock:
-            self._lease_sequence = max(
-                self._lease_sequence, int(context_sequence)
-            ) + 1
-            return self._lease_sequence
+        """分配跨 context 单调租约序号。"""
+        return self._lease.next_sequence(context_sequence)
 
     def _process_one_command(
         self, ros_entities: dict[str, object], pending_services: command_results.PendingServices
@@ -1905,7 +1744,7 @@ class GroundStationRosController:
             try:
                 if command is not upload.command:
                     raise ValueError("已被新命令接管")
-                if not self._control_enabled.is_set() or self._active_domain_id != HARDWARE_DOMAIN_ID:
+                if not self._lease.enabled or self._active_domain_id != HARDWARE_DOMAIN_ID:
                     raise ValueError("实机控制会话已结束")
                 if not ros_entities["clients"]["waypoints"].service_is_ready():
                     raise ValueError("机载航点服务不可用")
@@ -1951,7 +1790,7 @@ class GroundStationRosController:
                 f"{snapshot.interface_version or '--'}",
             )
             return
-        if not self._control_enabled.is_set():
+        if not self._lease.enabled:
             self._emit_result(
                 command.ticket,
                 command.name,
@@ -2035,7 +1874,7 @@ class GroundStationRosController:
                     command, self._source_id, send_stamp, search_enabled=search_enabled,
                 )
                 # 组装期间也可能收到 LAND 或断开，必须在实际发送前复查。
-                if tags_verified and (not self._command_queue.empty() or not self._control_enabled.is_set()):
+                if tags_verified and (not self._command_queue.empty() or not self._lease.enabled):
                     raise RuntimeError("Tag 已保存，收到接管或断开请求，航点未发送")
             elif command.name == "set_gp_origin":
                 client = clients["origin"]
