@@ -442,6 +442,19 @@ def test_disconnect_retires_inflight_results_without_inventing_a_terminal():
     assert results.wait_for_result(520, 0) is None
 
 
+def test_late_land_does_not_replace_the_newer_ticket_outside_the_window():
+    """互锁取最高票号，低票号更晚到达不能顶替当前 LAND 的索引。"""
+    results = CommandResults(EventLog())
+    results.record(2, "land", True, "新票成功")
+    results.record(1, "land", False, "旧票取消")
+    for ticket in range(3, 515):
+        results.record(ticket, "hover", True, "完成")
+    assert results.wait_for_result(2, 0).message == "新票成功"
+    assert results.wait_for_result(1, 0) is None
+    results.record(515, "land", True, "下一票")
+    assert results.wait_for_result(2, 0) is None
+
+
 def test_rebuilt_lease_keeps_sequence_but_ignores_previous_grant(monkeypatch):
     """旧连接的迟到授权不能让新连接直接续租。"""
     monkeypatch.setattr(time, "monotonic", lambda: 20.)

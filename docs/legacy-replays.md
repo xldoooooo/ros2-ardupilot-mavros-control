@@ -288,7 +288,7 @@ legacy_isolated bash tests/run.sh --tests tests/*/replay_*.py -- -s -ra --tb=sho
 | --- | --- |
 | [A、B、F1–F6](../tests/flight/replay_flight.py) | 延迟 GUIDED 回执、LAND 证据、接管与地图计时、残缺导航、终态、阻塞与真实断流、迟到心跳、落地证据中断。F1 是待评审的优先级假设 |
 | [C、D、G1（已转常规）](../tests/upstream/test_station_routing.py) | 内存报文经过收件、V5 与投影器。无效替换、切站、同号异站、无 UUID 旧工具、迟到回执和拒绝后的人工处置入口 |
-| [G3、G7（已转常规）](../tests/waypoints/test_submission_confirmation.py) | 确认期间的状态、权限与导航变化，入队后换图及 511/512/513 条进度。使用地面客户端队列和内存端点，不启动 ROS 客户端线程 |
+| [G3、G7（已转常规）](../tests/waypoints/test_submission_confirmation.py) | 确认期间的状态、权限与导航变化，入队后换图及 511/512/513 条运动进度或 512 条悬停终态。使用地面客户端队列和内存端点，不启动 ROS 客户端线程 |
 | [E](../tests/flight/replay_calibration.py) | 分别暂停位置、速度和两路，检查超时前的中间进度和最终票据，保留正常与超出容差对照 |
 | [K1](../tests/correction/replay_ownership.py) | 分域捕获清理请求，再按两种顺序送到校准回调。采样和相机关闭，不能推断现场先后顺序 |
 | [共享相机标定拒绝（已转常规）](../tests/correction/test_shared_camera.py) | 用真实 Unix 套接字固定请求和服务端拒绝的先后顺序，以 `MSG_PEEK` 确认原始诊断在接收缓冲区，未消费它 |

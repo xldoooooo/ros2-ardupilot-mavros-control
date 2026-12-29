@@ -193,8 +193,8 @@ def test_g3_navigation_stays_bound_through_ros_submission(editor, operation, cha
         assert result.final and not result.success and "地图" in result.message
 
 
-@pytest.mark.parametrize("later", [511, 512, 513])
-def test_g7_current_ticket_closes_even_if_progress_evicts_terminal(editor, later):
+@pytest.mark.parametrize(("later", "command"), [(511, "motion"), (512, "motion"), (513, "motion"), (512, "hover")])
+def test_g7_current_ticket_closes_even_if_progress_evicts_terminal(editor, later, command):
     """跨越 512 条增量的边界后，索引仍能证明当前票据已结束。"""
     window, ros, client, points = editor
     window._confirm_action = lambda *args, **kwargs: True
@@ -202,7 +202,7 @@ def test_g7_current_ticket_closes_even_if_progress_evicts_terminal(editor, later
     assert ticket is not None and window._waypoint_running
     client._command_results.record(ticket, "waypoints", True, "done", True, 1, 1)
     for i in range(later):
-        client._command_results.record(100 + i, "motion", True, "update", False)
+        client._command_results.record(100 + i, command, True, "update", final=command == "hover")
     assert client.wait_for_result(ticket, 0).final
     queried = []
 
