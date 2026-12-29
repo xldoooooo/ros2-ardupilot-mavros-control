@@ -488,3 +488,36 @@ def test_new_local_witness_rechecks_an_unlabelled_original_without_restart(tmp_p
         current.enqueue_event('session_start', 'legacy')
         assert current.delivery_sessions() == ['legacy']
         assert 'aircraft_id' not in current.records()[0]
+
+
+def test_newer_session_keeps_shared_original_across_restart(tmp_path):
+    """An expired original is still in use if another round holds the same pathname."""
+    path = source(tmp_path, 'shared.mp4')
+    with closing(queue(tmp_path, 'simulation', retain=0)) as current:
+        current.enqueue(path, 'video', 'old', held=True)
+        current.set_delivery('old', 'ready')
+        new = current.enqueue(path, 'video', 'fresh', held=True)
+        initial = stored(current)[new]
+        current._cleanup()
+        assert path.is_file() and stored(current)[new] == initial
+    with closing(queue(tmp_path, 'simulation', retain=0)) as restored:
+        restored._cleanup()
+        assert path.is_file() and stored(restored)[new] == initial
+        old, fresh = restored.records()
+        assert old['state'] == 'retained' and old['error']
+        assert fresh['state'] == 'held'
+        assert restored.delivery_sessions() == ['fresh']
+
+
+def test_new_conflicting_session_blocks_other_uses_of_its_path(tmp_path):
+    """A local reference added under a foreign session can introduce a new blocked path."""
+    with closing(queue(tmp_path, 'simulation')) as old:
+        old.enqueue(source(tmp_path, 'first.mp4'), 'video', 'shared', held=True)
+    path = source(tmp_path, 'second.mp4')
+    with closing(queue(tmp_path, 'uav001', retain=0)) as current:
+        current.enqueue(path, 'video', 'shared', held=True)
+        current.enqueue(path, 'video', 'other', held=True)
+        baseline = stored(current)
+        current.set_delivery('other', 'ready')
+        current._cleanup()
+        assert stored(current) == baseline and path.is_file()
