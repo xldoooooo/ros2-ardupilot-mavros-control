@@ -30,6 +30,24 @@ def poll_once(media):
         media._stream_loop()
 
 
+def test_no_stream_catalog_receives_a_snapshot_of_the_last_accepted_notice(media):
+    """Closing without a relay must preserve nested fields from both start and update."""
+    key = dict(aircraft_id='uav002', session_id='flight')
+    start = dict(key, action='start', markers=[{'id': 1}], upload_records=[])
+    update = dict(key, action='update', detail={'tags': ['first']})
+    media.session(start)
+    media.session(update)
+    session = media.sessions['uav002']
+    start['markers'].clear()
+    update['detail']['tags'].append('late')
+    with patch.object(media.store, 'create_record', wraps=media.store.create_record) as reserve:
+        media.session(dict(key, action='end'))
+    record, = media.store.records()
+    assert record['metadata'] == dict(key, action='end', markers=[{'id': 1}], detail={'tags': ['first']})
+    reserve.call_args.kwargs['metadata']['detail']['tags'].clear()
+    assert session.metadata['detail']['tags'] == ['first']
+
+
 @pytest.mark.parametrize('failure', ['relay_command', '_spawn'])
 def test_relay_start_failure_releases_every_record_for_original_fallback(media, failure):
     """Failed attempts leave diagnostics, never a phantom recording awaiting decoding."""

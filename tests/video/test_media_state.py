@@ -10,6 +10,26 @@ from video_service.remote_publication import RemotePublication
 from video_service.video_delivery import DeliveryLedger, UploadHistory, choose_live, choose_original, choose_rebuilt
 
 
+def test_live_recording_detaches_nested_notices_and_launch_options():
+    """Reusing a notice or changing the launch payload must not alter this or the next fragment."""
+    start = dict(markers=[{'id': 1}])
+    update = dict(detail={'tags': ['first']})
+    session = RecordingSession('a', 'flight', start, received_at=10, last_seen=10)
+    session.configure('calibration', {'backend': 'intel'})
+    session.receive(update, now=11)
+    launch = session.prepare_launch('output')
+    start['markers'].clear()
+    update['detail']['tags'].append('late')
+    assert launch['markers'] == [{'id': 1}] and launch['detail'] == {'tags': ['first']}
+    launch['markers'][0]['id'] = 2
+    launch['detail']['tags'].clear()
+    launch['processing']['backend'] = 'cpu'
+    retry = session.prepare_launch('output')
+    assert retry['markers'] == [{'id': 1}] and retry['detail'] == {'tags': ['first']}
+    assert retry['processing']['backend'] == 'intel'
+    assert 'detail' not in start and session.last_seen == 11
+
+
 def test_detached_recording_keeps_no_writer_or_mutable_notice_references():
     """A retry, late warning or publication must leave the original handoff untouched."""
     meta = dict(mission_sequence=0, nested=[dict(id='first')])
