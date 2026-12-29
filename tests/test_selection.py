@@ -41,6 +41,8 @@ from tests import run
         ("ground_station_core/upstream/sequence.py", {"upstream", "ground-gui"}),
         ("ground_station_core/upstream/admission.py", {"upstream", "ground-gui"}),
         ("ground_station_core/waypoint_io.py", {"waypoints", "upstream", "route-upload"}),
+        ("ground_station_core/waypoint_submission.py", {"ground-gui", "waypoints", "route-upload"}),
+        ("ground_station_core/waypoint_coordinates.py", {"ground-gui", "waypoints", "flight"}),
         ("examples/route-with-tags.csv", {"waypoints", "correction"}),
         ("examples/waypoints-example.csv", {"waypoints"}),
         ("ground_station_core/route_tag_upload.py", {"waypoints", "flight", "correction"}),
@@ -272,13 +274,17 @@ def test_gui_changes_cover_callers_without_native_or_media_pipeline_regression()
     assert "tests/waypoints" not in run.commands(selected, [])[0]
 
 
-@pytest.mark.parametrize("source", ["qt_ui/main_window", "waypoint_confirmation", "waypoint_preflight"])
+@pytest.mark.parametrize("source", ["qt_ui/main_window", "waypoint_confirmation", "waypoint_preflight",
+                                    "connection_workflow"])
 def test_station_window_selects_shared_actions(source):
     """主窗必须实际执行巡检中断、重发和倒计时抢占。"""
     groups, unknown = run.select_groups([f"ground_station_core/{source}.py"])
     assert not unknown
     targets = run.commands(groups, [])[0][4:]
     assert {
+        "tests/runtime/test_connection_workflow.py",
+        "tests/runtime/test_station_workflow.py",
+        "tests/waypoints/test_waypoint_submission.py",
         "tests/upstream/test_inspection_feedback.py",
         "tests/upstream/test_sequence.py",
         "tests/upstream/test_task_lifecycle.py",
