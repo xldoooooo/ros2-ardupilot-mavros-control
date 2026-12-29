@@ -123,6 +123,66 @@ def test_legacy_draft_and_execution_feedback_are_independent(legacy_window) -> N
     assert not ros.calls
 
 
+@pytest.mark.parametrize("column, text", [(1, ""), (1, "12.45"), (7, ""), (7, "27")])
+@pytest.mark.parametrize("button, order, selected", [
+    ("up_button", (1, 0, 2), 0),
+    ("down_button", (0, 2, 1), 2),
+    ("add_button", (0, 1, 2, 3), 3),
+    ("remove_button", (0, 2), 1),
+])
+def test_legacy_edits_before_enter_keep_selection_and_preview(
+    legacy_window, column: int, text: str, button: str, order: tuple[int, ...], selected: int,
+) -> None:
+    """编辑器尚未按回车时增删或移动，保留最后有效值、其他分量精度及预览顺序。"""
+    window, ros = legacy_window
+    panel = window.waypoints
+    table = panel.table
+    points = [
+        Waypoint(i + .123456, 2.012345, 1.123456, -.123456, i == 1, i != 1, i, i != 2)
+        for i in range(3)
+    ]
+    panel.replace_waypoints(tuple(points), "CSV")
+    window._refresh()
+    panel.preview_button.click()
+    calls = len(ros.calls)
+    changes = []
+    panel.waypoints_changed.connect(lambda _message: changes.append(panel.waypoints))
+    item = table.item(1, column)
+    table.setCurrentItem(item)
+    table.editItem(item)
+    QApplication.processEvents()
+    editor = next(w for w in table.viewport().findChildren(QLineEdit) if w.isVisible())
+    editor.selectAll()
+    QTest.keyClick(editor, Qt.Key.Key_Backspace)
+    if text:
+        QTest.keyClicks(editor, text)
+        if column == 1:
+            points[1] = points[1]._replace(x=float(text))
+        else:
+            points[1] = points[1]._replace(calibration_tag_id=int(text))
+    else:
+        assert not changes and not editor.text()
+    assert panel.waypoints == tuple(points)
+    before = len(changes)
+    getattr(panel, button).click()
+    QApplication.processEvents()
+    points.append(Waypoint(0., 0., 1., 0.))
+    expected = tuple(points[i] for i in order)
+    assert panel.waypoints == expected
+    assert len(changes) == before + 1 and changes[-1] == expected
+    assert ros.calls[calls:] == [("waypoint_preview", snapshot) for snapshot in changes]
+    assert table.currentRow() == selected and table.currentColumn() == 0
+    assert [index.row() for index in table.selectionModel().selectedRows()] == [selected]
+    assert not any(w.isVisible() for w in table.viewport().findChildren(QLineEdit))
+    for row, point in enumerate(expected):
+        assert table.item(row, 0).text() == str(row + 1)
+        assert table.item(row, 1).text() == f"{point.x:+.2f}"
+        assert table.item(row, 7).text() == str(point.calibration_tag_id)
+        assert tuple(table.item(row, c).checkState() == Qt.CheckState.Checked for c in (5, 6, 8)) == (
+            point.is_inspection, point.is_calibration, point.continue_window,
+        )
+
+
 @pytest.fixture
 def panel():
     """复用 Qt 应用但独立创建面板，确保每个用例结束后释放控件。"""
