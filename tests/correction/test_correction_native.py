@@ -30,6 +30,45 @@ def capture():
     return native.OdometryCapture(4., 20., 30., 5., 'test', lambda: None)
 
 
+def test_native_late_and_replayed_stamps_do_not_refresh_the_active_sample():
+    """Match extnav admission while keeping the calibration window's rollback fault."""
+    receiver = capture()
+    first = 10_000_000_000
+    snapshots = []
+    for index, stamp in enumerate((first, first, first-100_000_000, first-500_000_000)):
+        receiver.add(serialize_message(raw(stamp, .13*index)), first+index*2_500_000, 1.+index*.0025)
+        snapshots.append(receiver.snapshot())
+    print("active headers", [(s.header, s.arrival, s.received, s.transform[3]) for s in snapshots])
+    for sample in snapshots:
+        assert (sample.header, sample.arrival, sample.received, sample.transform[3]) == (first, first, 1., 0.)
+    assert receiver.faults() == [('任务 Odin header 时间戳回退', True)]
+    assert receiver.match(first) is None and receiver.match(first-500_000_000) is None
+    # The next forward sample can start a clean calibration history.
+    receiver.add(serialize_message(raw(first+10_000_000, .4)), first+10_000_000, 1.01)
+    recovered = receiver.snapshot()
+    assert recovered.valid and recovered.session and recovered.session != snapshots[0].session
+    assert recovered.transform[3] == .4 and recovered.received == 1.01
+
+
+def test_native_clock_restart_needs_a_different_stamp_and_a_gap_in_accepted_data():
+    """Exactly two seconds remains live. Duplicate traffic cannot extend that boundary."""
+    receiver = capture()
+    first = 10_000_000_000
+    receiver.add(serialize_message(raw(first)), first, 1.)
+    session = receiver.snapshot().session
+    earlier = first - 2_500_000
+    receiver.add(serialize_message(raw(earlier, .3)), first+2_000_000_000, 3.)
+    receiver.add(serialize_message(raw(first, .6)), first+2_010_000_000, 3.01)
+    assert receiver.snapshot().received == 1.
+    assert receiver.snapshot().transform[3] == 0.
+    receiver.add(serialize_message(raw(earlier, .9)), first+2_020_000_000, 3.02)
+    restarted = receiver.snapshot()
+    assert restarted.valid and restarted.session and restarted.session != session
+    assert restarted.transform[3] == .9 and restarted.received == 3.02
+    faults = receiver.faults()
+    assert len(faults) == 1 and "断流" in faults[0][0] and faults[0][1]
+
+
 @pytest.mark.parametrize('epoch', [0, 1_700_000_000_000_000_000])
 def test_native_history_matches_original_time_axis_and_complete_message(epoch):
     """Keep strict same-epoch matching, arrival fallback, tie order and all ROS fields."""
