@@ -304,22 +304,26 @@ def test_recording_publication_checks_what_was_renamed(tmp_path, monkeypatch):
         assert foreign.read_bytes() == b'replacement'
 
 
-@pytest.mark.parametrize('exchange', [True, False])
-def test_recording_publication_cross_device_rechecks_before_source_cleanup(tmp_path, exchange):
-    """A separate staging mount must preserve the original on conflict or repeated publication."""
+@pytest.mark.parametrize('mode', ['exchange', 'repeat', 'public'])
+def test_recording_publication_cross_device_rechecks_before_source_cleanup(tmp_path, mode):
+    """Either staging or the public path may point at a different filesystem."""
     other = Path('/dev/shm')
     if not other.is_dir() or other.stat().st_dev == tmp_path.stat().st_dev:
         pytest.skip('Requires a separate temporary filesystem')
     root = tmp_path / 'ground'
     root.mkdir()
     with tempfile.TemporaryDirectory(dir=other) as directory:
-        (root / 'staging').symlink_to(directory)
+        (root / ('public' if mode == 'public' else 'staging')).symlink_to(directory)
         with closing(MediaStore(root, 10000, calibration_file(tmp_path))) as store:
             record_id = store.create_record('uav002', 'flight')
             source = root / 'staging' / f'{record_id}.mkv'
             source.write_bytes(b'validated')
             destination = store._media_path('public', store.get(record_id), '.mkv')
-            if exchange:
+            if mode == 'public':
+                store.register_processed(source, 'uav002', 'flight', record_id=record_id)
+                assert store.public_url(store.get(record_id)) == destination.relative_to(root / 'public').as_posix()
+                assert destination.read_bytes() == b'validated' and not source.exists()
+            elif mode == 'exchange':
                 replacement = tmp_path / 'other.mkv'
                 replacement.write_bytes(b'replacement')
 
