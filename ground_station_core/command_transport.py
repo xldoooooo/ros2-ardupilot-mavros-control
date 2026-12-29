@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import math
 import queue
+import time
+from collections import defaultdict, deque
 from collections.abc import Callable
 from dataclasses import dataclass
+from statistics import median
 
 from . import command_codec, command_results
 from .config import INTERFACE_VERSION
@@ -12,6 +16,9 @@ from .control_lease import ControlLease
 from .event_log import EventLog
 from .models import AvoidanceBackendSnapshot, CommandRequest, FlightMode, VehicleSnapshot, WaypointFlightStrategy
 from .route_tag_upload import RouteTagTransfer
+
+# 每种命令仅留最近一窗，避免高频运动挤掉 LAND 和人工接管样本。
+_WAIT_WINDOW = 512
 
 
 @dataclass(frozen=True)
@@ -84,6 +91,8 @@ class CommandTransport:
         self._source_id = source_id
         self._hardware = hardware
         self._commands = commands
+        self._events = events
+        self._queue_waits: dict[str, deque[float]] = defaultdict(lambda: deque(maxlen=_WAIT_WINDOW))
         self._results = results
         self._lease = lease
         self._read_snapshot = read_snapshot
@@ -104,6 +113,15 @@ class CommandTransport:
         self._tags.disconnect()
         self._pending.clear()
         self._results.disconnect()
+        # 仅在断开时排序和写日志，正常发送热路径只入样本。
+        for name, waits in self._queue_waits.items():
+            ordered = sorted(waits)
+            p95 = ordered[math.ceil(.95 * len(ordered)) - 1]
+            self._events.info(
+                "command", f"本地排队(ms) {name} n={len(ordered)} "
+                f"p50={median(ordered):.3f} p95={p95:.3f} max={ordered[-1]:.3f}",
+            )
+        self._queue_waits.clear()
 
     def poll_services(self) -> None:
         """服务回执与先到的话题按票合并。"""
@@ -119,6 +137,9 @@ class CommandTransport:
             # 旧票不能抢占当前连接的 Tag 核验。
             self._results.record(command.ticket, command.name, False, "ROS 传输环境已切换，旧命令已取消")
             command = None
+        if command is not None and command.queued_at is not None:
+            # 只在第一次取件时计时，后续 Tag 核验和服务等待各有独立时钟。
+            self._queue_waits[command.name].append((time.monotonic() - command.queued_at) * 1000)
         verified = False
         if self._tags.active:
             command, verified = self._tags.next_command(

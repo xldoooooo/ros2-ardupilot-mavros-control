@@ -103,7 +103,10 @@ legacy_isolated bash tests/run.sh --group shared-camera line-samples route-uploa
 legacy_isolated bash tests/run.sh --tests tests/upstream/test_inspection_feedback.py \
   tests/upstream/test_upstream_gui.py tests/upstream/test_upstream_countdown.py \
   tests/upstream/test_route_adapter.py -- -ra --tb=short
+legacy_isolated bash tests/run.sh --tests tests/flight/test_command_transport.py -- -k queue_wait -s
 ```
+
+G8 的 `queue_wait` 对照立即取件和人为积压，比较增量按序发送与假设丢弃过期反向增量后的差异。只使用内存端点，不能推断现场等待时间。每次 ROS 连接结束时，命令日志按类别汇总最后 512 次本地排队的中位数、95 分位和最大值。Tag 核验和服务响应另行计时，正常发送仍使用原顺序和网络有效期。
 
 按[首轮范围](legacy-cleanup-plan.md#本轮核验)复跑六组旧业务与校准包内用例，混合界面文件另跑。以下命令不包括 CTest。需要预览收集时在尾行 `verify` 后加 `--collect-only`。
 

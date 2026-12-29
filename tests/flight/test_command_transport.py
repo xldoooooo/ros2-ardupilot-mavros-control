@@ -201,10 +201,10 @@ def test_navigation_ack_timeout_does_not_fabricate_a_rejection_or_accept_a_topic
     assert results.wait_for_result(1, 0) is None
 
 
-def _flight_link():
+def _flight_link(*, motion=None, stamp=None):
     """让真实地面客户端提交内存服务请求，保留每张票对应的 future。"""
     from builtin_interfaces.msg import Time
-    from guided_interfaces.msg import ControlStatus
+    from guided_interfaces.msg import ControlStatus, MotionIntent
     from guided_interfaces.srv import FlightCommand
 
     client = GroundStationRosController(source_id="local")
@@ -219,8 +219,83 @@ def _flight_link():
         return sent[request.sequence]
 
     endpoint = ServiceEndpoint(SimpleNamespace(service_is_ready=lambda: True, call_async=submit), FlightCommand.Request)
-    ports = CommandEndpoints(node=_clock(Time), flight=endpoint)
+    ports = CommandEndpoints(
+        node=_clock(stamp or Time), flight=endpoint,
+        motion_type=MotionIntent, motion_publisher=SimpleNamespace(publish=motion),
+    )
     return client, client._command_transport(ports), sent
+
+
+def _queue_profiles(client):
+    """提取本地等待分布，供显式 -s 离线比较，不把时延数值作为性能门限。"""
+    profiles = [event.message for event in client.event_log.snapshot() if "本地排队(ms)" in event.message]
+    for row in profiles:
+        print("G8", row)
+    return profiles
+
+
+def test_queue_wait_distribution_on_immediate_memory_dispatch():
+    """常规对照用本地单线程立即取件，按命令分开记录，运动样本有界。"""
+    from guided_interfaces.msg import ControlStatus
+
+    published = []
+    client, link, sent = _flight_link(motion=published.append)
+    for _ in range(20):
+        client._state.update(ControlStatus(interface_version=INTERFACE_VERSION, lease_owner="local", lease_active=True))
+        for _ in range(26):
+            client.adjust_velocity(0.125, 0., 0., 0.)
+            link.send_one()
+        client.request_hover()
+        link.send_one()
+        client.request_land()
+        link.send_one()
+    assert len(published) == 520 and len(sent) == 40
+    link.disconnect()
+    profiles = _queue_profiles(client)
+    for name, count in (("motion", 512), ("hover", 20), ("land", 20)):
+        row, = [item for item in profiles if f"{name} n={count} " in item]
+        assert all(metric in row for metric in ("p50=", "p95=", "max="))
+
+
+@pytest.mark.parametrize("takeover", ["same-time-land", "land", "hover"])
+def test_queue_wait_measures_backlog_without_changing_increment_policy(monkeypatch, takeover):
+    """G8：受控堵塞下对照原 FIFO 与假设只丢弃超期增量，后者可能漏掉归零。"""
+    from builtin_interfaces.msg import Time
+    from guided_interfaces.msg import ControlStatus
+
+    now = 90.
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    published = []
+    client, link, sent = _flight_link(motion=published.append, stamp=lambda: Time(sec=int(now)))
+    simultaneous = takeover == "same-time-land"
+    if not simultaneous:
+        client.adjust_velocity(.25, 0., 0., 0.)
+        link.send_one()
+    now = 100.
+    motion = client.adjust_velocity(.25 if simultaneous else -.25, 0., 0., 0.)
+    now = 100. if simultaneous else 105.
+    operator = client.request_hover() if takeover == "hover" else client.request_land()
+    now = 110.
+    # 保持机载遥测新鲜，单独注入本地队列延迟。
+    client._state.update(ControlStatus(interface_version=INTERFACE_VERSION, lease_owner="local", lease_active=True))
+    link.send_one()
+    message = published[-1]
+    assert (message.sequence, message.header.stamp.sec, message.ttl_ms) == (motion, 110, 1500)
+    assert not sent and client._command_queue.qsize() == 1
+    fifo = sum(item.velocity_delta.x for item in published)
+    dropped = sum(item.velocity_delta.x for item in published[:-1])
+    print(f"G8 {takeover} stamp={message.header.stamp.sec} ttl_ms={message.ttl_ms} FIFO={fifo} drop_stale={dropped}")
+    if not simultaneous:
+        assert (fifo, dropped) == (0., .25)
+    now += .02
+    link.send_one()
+    assert list(sent) == [operator]
+    link.disconnect()
+    profiles = _queue_profiles(client)
+    assert any("motion n=" in row and "max=10000.000" in row for row in profiles)
+    name = "hover" if takeover == "hover" else "land"
+    wait = 10020 if simultaneous else 5020
+    assert any(f"{name} n=1 " in row and f"max={wait}.000" in row for row in profiles)
 
 
 @pytest.mark.parametrize("first", ["progress", "timeout", "success", "rejected", "accepted"])

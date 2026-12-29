@@ -582,12 +582,16 @@ def test_failed_tag_upload_does_not_submit_waypoints(failure, monkeypatch):
     from ground_station_core.config import HARDWARE_DOMAIN_ID, TAG_SEARCH_PROTOCOL
     from ground_station_core.models import FlightMode
     from ground_station_core.waypoint_io import RouteTag
-    from ground_station_core import route_tag_upload
+    from ground_station_core import command_transport, ros_controller, route_tag_upload
     from guided_interfaces.msg import Waypoint as RosWaypoint
     from guided_interfaces.srv import ExecuteWaypoints, FlightCommand
 
     tag_now = 100.
-    monkeypatch.setattr(route_tag_upload, "time", SimpleNamespace(monotonic=lambda: tag_now))
+    clock = SimpleNamespace(monotonic=lambda: tag_now)
+    monkeypatch.setattr(route_tag_upload, "time", clock)
+    if failure == "timeout":
+        monkeypatch.setattr(ros_controller, "time", clock)
+        monkeypatch.setattr(command_transport, "time", clock)
     callbacks = []
     requests, flights = [], []
     future = Future()
@@ -687,6 +691,11 @@ def test_failed_tag_upload_does_not_submit_waypoints(failure, monkeypatch):
     assert not transport.uploading_tags and not callbacks and ticket not in transport.pending_deadlines()
     result = controller.results_after(0)[0]
     assert result.final and not result.success and "航点未发送" in result.message
+    if failure == "timeout":
+        # G8：六秒 Tag 核验属于取件后的独立事务，不能记为本地排队或重新取件。
+        transport.disconnect()
+        profile, = [event.message for event in controller.event_log.snapshot() if "本地排队(ms)" in event.message]
+        assert "waypoints n=1 " in profile and "max=0.000" in profile
     if failure in ("land_during_encoding", "release_during_encoding"):
         assert "Tag 已保存" in result.message
     if failure == "takeover":

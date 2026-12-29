@@ -271,6 +271,8 @@ class CommandRequest:
     confirmed_navigation: tuple[str, str] | None = None
     # 命令可能在重连清队列之后才完成投递，仍须拒绝旧代次。
     connection_generation: int = 0
+    # 仅测量本地排队，网络时间戳仍由发送端现场取得。
+    queued_at: float | None = None
 
 
 @dataclass(frozen=True)
