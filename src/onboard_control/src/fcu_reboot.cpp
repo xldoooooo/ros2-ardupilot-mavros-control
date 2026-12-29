@@ -116,10 +116,7 @@ void OnboardControlNode::observe_fcu_clock(const mavros_msgs::msg::TimesyncStatu
   priority_parameter_rounds_ = 0;
   last_priority_parameter_request_ = SteadyTime{};
   last_thrust_mode_check_ = SteadyTime{};
-  message_rates_configured_ = false;
-  message_rate_configuration_active_ = false;
-  message_rate_index_ = 0;
-  last_automatic_message_rate_attempt_ = SteadyTime{};
+  message_intervals_.reset();
   global_origin_observed_ = false;
   height_agreement_since_ = SteadyTime{};
   on_ground_ = false;
@@ -177,7 +174,7 @@ void OnboardControlNode::reboot_tick(const SteadyTime now)
   const Session::RecoveryEvidence evidence{
     last_state_time_, last_extended_state_time_, confirmed,
     {pose_valid_, last_pose_time_}, {velocity_valid_, last_velocity_time_},
-    message_rates_configured_, thrust_mode_verified_, setpoint_conflict_};
+    message_intervals_.configured(), thrust_mode_verified_, setpoint_conflict_};
   if (fcu_session_.stable(now, evidence, pose_timeout_seconds_)) {
     finish_reboot(true, "控制链路成功恢复：飞控未解锁、已落地，原点回读、定位/速度、推力参数和消息配置均已就绪");
   }

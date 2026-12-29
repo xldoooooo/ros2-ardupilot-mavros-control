@@ -5,7 +5,6 @@
 #include "onboard_control/onboard_control_node.hpp"
 
 #include <algorithm>
-#include <array>
 #include <cmath>
 #include <limits>
 #include <sstream>
@@ -31,8 +30,6 @@ constexpr std::size_t kMaximumWaypoints = 256;
 constexpr double kPi = 3.14159265358979323846;
 // MAVROS/FCU startup can need tens of seconds to pull the complete parameter list.
 constexpr auto kFcuParameterSyncGracePeriod = std::chrono::seconds(60);
-// A transient MAVLink service failure must not permanently suppress required telemetry.
-constexpr auto kAutomaticMessageRateRetryPeriod = std::chrono::seconds(5);
 constexpr double kBatteryMaximumAgeSeconds = 5.0;
 constexpr double kOriginConfirmationTimeoutSeconds = 8.0;
 constexpr double kOriginHorizontalToleranceDegrees = 2.0e-7;
@@ -41,19 +38,6 @@ constexpr double kOriginAltitudeToleranceMeters = 0.5;
 constexpr double kMaximumTakeoffRiseMeters = 20.0;
 // 原生起飞按近水平估计，倾角导致的垂直投影损失超过 1% 时回退。
 constexpr double kMinTakeoffVerticalProjection = 0.99;
-constexpr std::uint32_t kAttitudeTargetId = 83U;  // 可选回读，不参与必需遥测就绪判断。
-
-// These streams also restore the Home-relative altitude needed after each arming.
-const std::array<std::pair<std::uint32_t, float>, 6> kMessageIntervals{{
-  {32U, 100.0F},   // LOCAL_POSITION_NED
-  {31U, 100.0F},   // ATTITUDE_QUATERNION
-  {105U, 100.0F},  // HIGHRES_IMU
-  {1U, 1.0F},      // SYS_STATUS (battery fallback used by MAVROS)
-  {33U, 5.0F},     // GLOBAL_POSITION_INT (MAVROS global_position/rel_alt)
-  // ArduPilot does not stream this by default on the real FCU.  Without it,
-  // MAVROS cannot publish ExtendedState and non-GCS takeoff edges are invisible.
-  {245U, 2.0F},    // EXTENDED_SYS_STATE
-}};
 
 // Keep the ROS-free mission's output modes aligned with the public ground protocol.
 using WireStatus = guided_interfaces::msg::ControlStatus;
@@ -477,10 +461,7 @@ void OnboardControlNode::on_fcu_state(const mavros_msgs::msg::State::SharedPtr m
     ++fcu_parameter_revision_;
     last_thrust_mode_check_ = SteadyTime{};
     // Message intervals are runtime FCU state and must be re-applied after reconnection.
-    message_rates_configured_ = false;
-    message_rate_configuration_active_ = false;
-    message_rate_index_ = 0;
-    last_automatic_message_rate_attempt_ = SteadyTime{};
+    message_intervals_.reset();
     battery_present_ = false;
     // 已知断线时不得用 MAVROS 上一条 FCU 会话的 transient 缓存确认请求。
     global_origin_observed_ = false;
@@ -494,10 +475,7 @@ void OnboardControlNode::on_fcu_state(const mavros_msgs::msg::State::SharedPtr m
   } else if (!was_connected) {
     fcu_parameter_sync_started_ = last_state_time_;
     last_thrust_mode_check_ = SteadyTime{};
-    message_rates_configured_ = false;
-    message_rate_configuration_active_ = false;
-    message_rate_index_ = 0;
-    last_automatic_message_rate_attempt_ = SteadyTime{};
+    message_intervals_.reset();
     set_status_message(
       "等待 MAVROS 完成飞控参数同步，姿态/推力控制暂未启用",
       StatusLogLevel::kDebug);
@@ -882,32 +860,7 @@ void OnboardControlNode::on_flight_command(
       break;
     case FlightCommand::Request::COMMAND_CONFIGURE_RATES:
       command.name = "set_rates";
-      if (!fcu_connected_ || !message_interval_client_->service_is_ready()) {
-        response->message = "MAVROS 消息频率服务尚未就绪";
-        return;
-      }
-      if (message_rates_configured_) {
-        publish_result(
-          command, guided_interfaces::msg::CommandResult::STATUS_SUCCEEDED, true,
-          "MAVLink 本地位置/姿态/IMU/电池状态消息频率已经就绪");
-        response->accepted = true;
-        response->message = "消息频率已经配置";
-        return;
-      }
-      if (message_rate_configuration_active_) {
-        // Attach the explicit client ticket to the already-running automatic chain.
-        message_rate_command_ = command;
-        message_rate_publish_result_ = true;
-        publish_result(
-          command, guided_interfaces::msg::CommandResult::STATUS_RUNNING, false,
-          "机载端正在配置 MAVLink 消息频率");
-        response->accepted = true;
-        response->message = "消息频率配置已在执行";
-        return;
-      }
-      start_message_rate_configuration(command);
-      response->accepted = true;
-      response->message = "消息频率配置已启动";
+      configure_message_rates(command, *response);
       break;
     case FlightCommand::Request::COMMAND_CLEAR_ABNORMAL:
       command.name = "clear_abnormal";
@@ -1619,81 +1572,6 @@ void OnboardControlNode::send_land_mode_request(
   if (avoidance_land_latched_) {avoidance_land_service_request_ = handle.request_id;}
 }
 
-void OnboardControlNode::start_message_rate_configuration(
-  const CommandIdentity & command, const bool publish_command_result)
-{
-  message_rate_configuration_active_ = true;
-  message_rates_configured_ = false;
-  message_rate_publish_result_ = publish_command_result;
-  message_rate_command_ = command;
-  message_rate_index_ = 0;
-  if (message_rate_publish_result_) {
-    publish_result(
-      command, guided_interfaces::msg::CommandResult::STATUS_RUNNING, false,
-      "机载端正在配置 MAVLink 消息频率");
-  }
-  send_next_message_rate();
-}
-
-void OnboardControlNode::send_next_message_rate()
-{
-  if (!message_rate_configuration_active_) {
-    return;
-  }
-  if (message_rate_index_ >= kMessageIntervals.size()) {
-    message_rate_configuration_active_ = false;
-    message_rates_configured_ = true;
-    if (message_rate_publish_result_) {
-      publish_result(
-        message_rate_command_, guided_interfaces::msg::CommandResult::STATUS_SUCCEEDED,
-        true, "飞控已接受 MAVLink 本地位置/姿态/IMU 100 Hz 与电池状态 1 Hz 配置请求");
-    }
-    set_status_message("MAVLink 遥测消息频率配置请求已被飞控接受");
-    // 独立请求可选流，拒绝或无应答都不阻塞原有遥测和起飞流程。
-    auto feedback = std::make_shared<mavros_msgs::srv::MessageInterval::Request>();
-    feedback->message_id = kAttitudeTargetId;
-    feedback->message_rate = 50.0F;
-    message_interval_client_->async_send_request(feedback);
-    return;
-  }
-
-  const auto [message_id, rate] = kMessageIntervals[message_rate_index_];
-  auto request = std::make_shared<mavros_msgs::srv::MessageInterval::Request>();
-  request->message_id = message_id;
-  request->message_rate = rate;
-  message_interval_client_->async_send_request(
-    request,
-    [this, message_id, generation = fcu_session_.generation()](
-      rclcpp::Client<mavros_msgs::srv::MessageInterval>::SharedFuture future) {
-      std::lock_guard<std::recursive_mutex> execution_lock(execution_mutex_);
-      std::lock_guard<std::recursive_mutex> lock(mutex_);
-      if (!message_rate_configuration_active_ || generation != fcu_session_.generation()) {
-        return;
-      }
-      bool success = false;
-      try {
-        const auto response = future.get();
-        success = response && response->success;
-      } catch (const std::exception &) {
-        success = false;
-      }
-      if (!success) {
-        message_rate_configuration_active_ = false;
-        std::ostringstream stream;
-        stream << "飞控拒绝消息 " << message_id << " 的频率配置";
-        if (message_rate_publish_result_) {
-          publish_result(
-            message_rate_command_, guided_interfaces::msg::CommandResult::STATUS_FAILED,
-            true, stream.str());
-        }
-        set_status_message(stream.str(), StatusLogLevel::kWarn);
-        return;
-      }
-      ++message_rate_index_;
-      send_next_message_rate();
-    });
-}
-
 // Both event updates and periodic cache reads use exactly the same value checks.
 void OnboardControlNode::apply_thrust_mode_parameters(
   const std::vector<rclcpp::Parameter> & parameters)
@@ -2272,15 +2150,10 @@ void OnboardControlNode::run_status_maintenance(const SteadyTime & now, std::siz
   {
     check_thrust_mode_parameter();
   }
-  if (fcu_connected_ && !message_rates_configured_ &&
-    !message_rate_configuration_active_ && message_interval_client_->service_is_ready() &&
-    (last_automatic_message_rate_attempt_ == SteadyTime{} ||
-    now - last_automatic_message_rate_attempt_ >= kAutomaticMessageRateRetryPeriod))
+  if (fcu_connected_ && message_intervals_.start_automatic(
+      now, [this] {return message_interval_client_->service_is_ready();}))
   {
-    // Required FCU telemetry is an onboard prerequisite, not a ground-station side effect.
-    last_automatic_message_rate_attempt_ = now;
-    start_message_rate_configuration(
-      CommandIdentity{"onboard-maintenance", 0U, "set_rates"}, false);
+    send_message_rate(MessageIntervals::first());
   }
   if (publisher_count > 1U) {
     ++conflict_observations_;
@@ -2385,7 +2258,7 @@ void OnboardControlNode::fill_control_status(
     static_cast<std::uint32_t>(waypoint_task_.arrival_failures());
   message.vehicle_abnormal = vehicle_abnormal_;
   message.vehicle_abnormal_reason = vehicle_abnormal_reason_;
-  message.message_rates_configured = message_rates_configured_;
+  message.message_rates_configured = message_intervals_.configured();
   message.thrust_mode_verified = thrust_mode_verified_;
   message.hover_throttle = controller_.hover_throttle();
   message.setpoint_conflict = setpoint_conflict_;

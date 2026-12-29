@@ -50,6 +50,7 @@ target_link_libraries(dob_controller Eigen3::Eigen)
 add_executable(onboard_control_node
   src/main.cpp
   src/onboard_control_node.cpp
+  src/fcu_maintenance.cpp
   src/fcu_reboot.cpp
   src/avoidance_execution.cpp
   src/navigation_frame.cpp
@@ -106,7 +107,7 @@ if(BUILD_TESTING)
     target_link_libraries(test_navigation_frame dob_controller Eigen3::Eigen)
   endif()
   ament_add_gtest(test_dob_controller test/test_dob_controller.cpp test/test_flight_mission.cpp
-    test/test_flight_authority.cpp test/test_fcu_session.cpp)
+    test/test_flight_authority.cpp test/test_fcu_session.cpp test/test_fcu_maintenance.cpp)
   if(TARGET test_dob_controller)
     target_include_directories(test_dob_controller PRIVATE include ${EIGEN3_INCLUDE_DIRS})
     target_link_libraries(test_dob_controller dob_controller Eigen3::Eigen)

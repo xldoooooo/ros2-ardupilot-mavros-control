@@ -72,6 +72,7 @@
 #include "onboard_control/fcu_session.hpp"
 #include "onboard_control/flight_authority.hpp"
 #include "onboard_control/flight_mission.hpp"
+#include "onboard_control/message_intervals.hpp"
 #include "onboard_control/reference_generator.hpp"
 #include "onboard_control/reference_state.hpp"
 #include "onboard_control/waypoint_segment.hpp"
@@ -212,9 +213,8 @@ private:
   bool fresh_on_ground(SteadyTime now) const;
 
   // Maintenance services are serialized independently of flight tasks.
-  void start_message_rate_configuration(
-    const CommandIdentity & command, bool publish_command_result = true);
-  void send_next_message_rate();
+  void configure_message_rates(const CommandIdentity & command, FlightCommand::Response & response);
+  void send_message_rate(MessageIntervals::Interval stream);
   void check_thrust_mode_parameter();
   void apply_thrust_mode_parameters(const std::vector<rclcpp::Parameter> & parameters);
   void request_priority_parameters(SteadyTime now);
@@ -504,12 +504,7 @@ private:
   bool failsafe_land_requested_{false};
 
   // MAVLink message-rate setup runs independently from flight-mode transitions.
-  bool message_rates_configured_{false};
-  bool message_rate_configuration_active_{false};
-  bool message_rate_publish_result_{true};
-  CommandIdentity message_rate_command_;
-  std::size_t message_rate_index_{0};
-  SteadyTime last_automatic_message_rate_attempt_{};
+  MessageIntervals message_intervals_;
   bool thrust_mode_verified_{false};
   bool thrust_mode_check_inflight_{false};
   bool priority_parameter_reads_{true};
