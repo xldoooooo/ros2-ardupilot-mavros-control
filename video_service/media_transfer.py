@@ -250,14 +250,19 @@ class UploadQueue:
         if state not in {'waiting', 'fallback', 'uploading', 'ready', 'failed'}:
             raise ValueError(f'Unknown video delivery state: {state}')
         with self.lock:
-            previous = self.db.execute('SELECT state FROM delivery WHERE session_id=?', (session_id,)).fetchone()
-            # Local and ground terminal decisions never resume work after a restart.
-            if previous and previous[0] in {'ready', 'failed'}:
-                return
-            self._refresh_owners()
-            if session_id in self._blocked_sessions:
-                return
+            if self.db.in_transaction:
+                raise RuntimeError('Cannot apply a delivery decision in an open transaction')
             with self.db:
+                # Both the previous decision and the session owner can change on another connection.
+                self.db.execute('BEGIN IMMEDIATE')
+                previous = self.db.execute('SELECT state FROM delivery WHERE session_id=?',
+                                           (session_id,)).fetchone()
+                # Local and ground terminal decisions never resume work after a restart.
+                if previous and previous[0] in {'ready', 'failed'}:
+                    return
+                self._refresh_owners()
+                if session_id in self._blocked_sessions:
+                    return
                 self.db.execute('INSERT OR REPLACE INTO delivery VALUES (?, ?, ?)',
                                 (session_id, state, str(reason)))
                 self._known_changes += 1
