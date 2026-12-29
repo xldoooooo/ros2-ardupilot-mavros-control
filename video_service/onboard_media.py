@@ -20,6 +20,7 @@ DELIVERY_POLL_BATCH = 5
 NOTICE_BYTES = 1024 * 1024
 # The delivery table has no aircraft column. Polling a shared ID could release both originals.
 FOREIGN_HISTORY_WARNING = '缓存含其他飞机记录，已跳过其通知及同号交付查询'
+RECOVERY_WARNING = '旧录像会话归属不明，已跳过该航次恢复'
 
 
 def _history_requests(fields, records, *, split=False):
@@ -53,13 +54,14 @@ class OnboardMedia:
 
     # Notification failures and queue/stream status recover independently.
     _notice_error = ''
+    _recovery_error = ''
     _foreign_sessions = frozenset()
 
     @property
     def error(self):
         """Show the current notice even if an older upload still needs attention."""
         history = FOREIGN_HISTORY_WARNING if self._foreign_sessions else ''
-        return '；'.join(filter(None, (self._notice_error, self._worker_error, history)))
+        return '；'.join(filter(None, (self._notice_error, self._worker_error, history, self._recovery_error)))
 
     @error.setter
     def error(self, message):
@@ -77,19 +79,27 @@ class OnboardMedia:
                                  int(settings.get('bwlimit_kib', 2048)))
         self.queue.hold_pending_videos()
         self.queue.start()
-        records = self.queue.records()
+        events, self._foreign_sessions = self.queue.recovery_events()
         # Reserve all old IDs to avoid reusing a different profile's queue decision.
-        self._session_ids = {record['session_id'] for record in records}
-        self._foreign_sessions = {record['session_id'] for record in records
-                                  if record.get('aircraft_id') not in (None, '', self.aircraft_id)}
+        self._session_ids = self.queue.reserved_sessions()
         if self._foreign_sessions:
             logging.warning(FOREIGN_HISTORY_WARNING)
         self.session = None
-        # Cache deletions can refer to much older flights and are not session notices.
-        events = [record for record in records if record['kind'] == 'event' and self._owns_record(record)
-                  and record.get('event') in {'session_start', 'session_end', 'session_landed'}]
-        self._last_session = ({**events[-1]['metadata'], 'session_id': events[-1]['session_id']}
-                              if events else None)
+        self._last_session = None
+        self._recovered_event = None
+        # A broken end must not reopen an older start for that same round.
+        skipped = set(self._foreign_sessions)
+        for event, authorized in reversed(events):
+            if (event['session_id'] in skipped
+                    or event.get('event') not in {'session_start', 'session_end', 'session_landed'}):
+                continue
+            if not authorized:
+                self._recovery_error = RECOVERY_WARNING
+                skipped.add(event['session_id'])
+                continue
+            self._recovered_event = event
+            self._last_session = {**event['metadata'], 'session_id': event['session_id']}
+            break
         self._delivery_terminal = set()
         self._delivery_poll_offset = 0
         self.error = ''
@@ -99,12 +109,6 @@ class OnboardMedia:
         self._shutdown = threading.Event()
         self._thread = threading.Thread(target=self._loop, daemon=True, name='onboard-media')
         self._thread.start()
-
-    def _owns_record(self, record):
-        """Keep legacy unlabelled records only when their session has no foreign owner."""
-        if record.get('aircraft_id'):
-            return record['aircraft_id'] == self.aircraft_id
-        return record.get('session_id') not in self._foreign_sessions
 
     def begin(self, source_id):
         """Persist session identity before capture, so late reception remains visible."""
@@ -121,21 +125,25 @@ class OnboardMedia:
                 if self.session:
                     return False
             stamp = datetime.now().replace(microsecond=0)
-            session_id = stamp.strftime('mission-%Y%m%d-%H%M%S')
-            # Keep same-second restarts readable without merging their session identities.
-            while session_id in self._session_ids:
-                stamp += timedelta(seconds=1)
+            started_at = time.time()
+            # The in-memory set is only a shortcut. Another process may have claimed this second.
+            while True:
                 session_id = stamp.strftime('mission-%Y%m%d-%H%M%S')
+                session = dict(session_id=session_id, source_id=source_id, started_at=started_at,
+                               mission_sequence=0)
+                if session_id not in self._session_ids and self.queue.enqueue_event(
+                        'session_start', session_id, dict(session), claim_session=True):
+                    break
+                stamp += timedelta(seconds=1)
             self._session_ids.add(session_id)
-            self.session = {'session_id': session_id,
-                            'source_id': source_id, 'started_at': time.time(), 'mission_sequence': 0}
+            self.session = session
             self._previous_recording = status.get('last_recording_file', '')
             self._recording_id = status.get('recording_id')
             # The old terminal status stays visible between begin() and start().
             if self._recording_id is not None and status.get('state') not in {'starting', 'running'}:
                 self._recording_id += 1
+            self._recovered_event = None
             self._last_session = dict(self.session)
-            self.queue.enqueue_event('session_start', self.session['session_id'], dict(self.session))
             logging.info('Media session started: session=%s source=%s', session_id, source_id)
         self._notify('start')
         return True
@@ -146,15 +154,25 @@ class OnboardMedia:
             if self.session and sequence:
                 self.session.update(source_id=str(source_id), mission_sequence=int(sequence))
 
+    def _discard_recovery(self):
+        """An obsolete event cannot grant upload authority or restart a ground recording."""
+        self._recovery_error = RECOVERY_WARNING
+        self._last_session = None
+        self._recovered_event = None
+
     def mark_landed(self):
         """Persist reliable landing evidence separately from the camera stop time."""
         with self._lock:
             metadata = self.session or self._last_session
             if not metadata or not metadata.get('mission_sequence') or metadata.get('landed_at'):
                 return
-            metadata['landed_at'] = time.time()
-            self._last_session = dict(metadata)
-            self.queue.enqueue_event('session_landed', metadata['session_id'], dict(metadata))
+            landed = dict(metadata, landed_at=time.time())
+            if not self.queue.enqueue_event('session_landed', metadata['session_id'], landed,
+                                            from_event=self._recovered_event):
+                self._discard_recovery()
+                return
+            metadata['landed_at'] = landed['landed_at']
+            self._last_session = landed
 
     def capture_owner(self):
         """Read only the immutable ID in the ROS callback, without waiting for I/O."""
@@ -266,23 +284,26 @@ class OnboardMedia:
 
     def _notify(self, action, metadata=None, *, batches=None):
         """Send one lifecycle notice. Only the periodic worker schedules history batches."""
-        payload = {**(metadata or self.session or self._last_session or {}),
-                   'action': action, 'aircraft_id': self.aircraft_id}
-        if not payload.get('session_id'):
-            return
-        if action == 'update' and payload.get('ended_at') is not None:
-            # A receiver that missed the end would otherwise reopen this session.
-            payload['action'] = 'end'
         try:
+            with self._lock:
+                if not metadata and self._recovered_event and not self.queue.owns_event(self._recovered_event):
+                    self._discard_recovery()
+                payload = {**(metadata or self.session or self._last_session or {}),
+                           'action': action, 'aircraft_id': self.aircraft_id}
+            if not payload.get('session_id'):
+                if batches:
+                    batches.clear()
+                return
+            if action == 'update' and payload.get('ended_at') is not None:
+                # A receiver that missed the end would otherwise reopen this session.
+                payload['action'] = 'end'
             if batches:
                 self._post('session', json.dumps(payload, ensure_ascii=False).encode())
                 return
-            records = []
-            for record in self.queue.summary():
-                if self._owns_record(record):
-                    # Label only the transient summary. Never rewrite the stored source record.
-                    record['aircraft_id'] = self.aircraft_id
-                    records.append(record)
+            records = self.queue.summary(for_notice=True)
+            for record in records:
+                # Label only the transient summary. Never rewrite the stored source record.
+                record['aircraft_id'] = self.aircraft_id
             full, _ = _history_requests(payload, records)
             if full:
                 self._post('session', full[0])
@@ -352,8 +373,8 @@ class OnboardMedia:
                     except Exception as exc:
                         batches.clear()  # The next periodic notice rebuilds from the durable queue.
                         self._notice_result(f'机载媒体记录同步失败，将重新分批发送：{exc}')
-                upload_error = next((str(record['error']) for record in self.queue.records()
-                                     if record.get('error') and self._owns_record(record)), '')
+                upload_error = next((str(record['error']) for record in self.queue.records(for_notice=True)
+                                     if record.get('error')), '')
                 if upload_error:
                     self.error = upload_error
                 elif self._worker_error == self._upload_error:

@@ -46,6 +46,7 @@
 检查仅覆盖列出的静态依赖，发现缺项或来源冲突返回 1。MAVROS、extnav 有显式 overlay 时核对目录，否则列出当前前缀和包版本。extnav 仅透传会标注降级。下视四个入口按项目 Python 静态定位模块和扩展。未导入目标模块或执行启动钩子，动态链接、进程实际解释器、线上协议和设备能力需另行核实。
 
 - 旧链路清理与重构从[专项进度](legacy-progress.md)接续。未修复的场景按[隔离回放](legacy-replays.md)显式执行，单独核对失败断言与正常对照。
+- 职责拆分前后用[静态清点](../tests/architecture_audit.py)比较写入者，另查别名、容器、线程和间接回写。完整定位链共用[跨节点夹具](../tests/support/odometry_chain.py)，驱动与控制时序见[隔离命令](legacy-replays.md#架构和时序基线)。
 - 产品测试以 [测试指南](../tests/README.md)和 [影响映射/专项清单](../tests/impact.py)为准，[执行器](../tests/run.py)负责生成计划，不在地图复制测试组规则。先运行 `bash tests/run.sh --files <本次相关文件...> --list`，再按命中规则及实际消费者验证，避免混入工作区其他任务。共享界面可选专项，定向 Python 用例用 `--tests`。窗口与工具的离线替身见 [qt.py](../tests/support/qt.py) 和 [panel_clients.py](../tests/support/panel_clients.py)。
 - 接口/C++ 修改先按测试指南运行 `bash tests/build_native.sh`，不能用旧二进制通过替代新源码验证。FPGA 使用独立 `bash fpga_avoidance/test.sh`；外部 CPU 规划器还有自身验证范围。
 - 部署使用 [project-deployment](../.agents/skills/project-deployment/SKILL.md)，故障复盘使用 [project-forensics](../.agents/skills/project-forensics/SKILL.md)；项目级维护才使用 [project-maintenance](../.agents/skills/project-maintenance/SKILL.md)。

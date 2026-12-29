@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <unistd.h>
 #include <type_traits>
+#include <utility>
 #include <sys/resource.h>
 
 namespace onboard_control
@@ -156,9 +157,9 @@ void OnboardControlNode::record_control_diagnostic(
   }
   if (fault) {
     pending_fault_diagnostic_ = sample;
-    post_fault_pose_.reset();
-    post_fault_velocity_.reset();
     // Do not discard a post-fault sample still waiting for the diagnostic timer.
+    if (pose_fault_event_ns_ == 0) {pose_fault_event_ns_ = sample.event_ns;}
+    if (velocity_fault_event_ns_ == 0) {velocity_fault_event_ns_ = sample.event_ns;}
     if (raw_fault_event_ns_ == 0) {raw_fault_event_ns_ = sample.event_ns;}
   } else {
     ++pending_timing_count_;
@@ -205,7 +206,7 @@ void OnboardControlNode::flush_control_diagnostics()
   std::array<double, 3> input_age_ms{};  // Ages when the active-publication snapshot was captured.
   std::optional<ControlDiagnostic> fault, timing;
   std::optional<ReceiveDiagnostic> after_pose, after_velocity, after_raw;
-  std::int64_t raw_event_ns = 0;
+  std::int64_t pose_event_ns = 0, velocity_event_ns = 0, raw_event_ns = 0;
   std::uint64_t timing_count = 0;
   {
     // Logging must neither wait for nor retain the flight-state lock during any I/O.
@@ -230,10 +231,9 @@ void OnboardControlNode::flush_control_diagnostics()
     after_pose.swap(post_fault_pose_);
     after_velocity.swap(post_fault_velocity_);
     after_raw.swap(post_fault_raw_);
-    if (after_raw) {
-      raw_event_ns = raw_fault_event_ns_;
-      raw_fault_event_ns_ = 0;
-    }
+    if (after_pose) {pose_event_ns = std::exchange(pose_fault_event_ns_, 0);}
+    if (after_velocity) {velocity_event_ns = std::exchange(velocity_fault_event_ns_, 0);}
+    if (after_raw) {raw_event_ns = std::exchange(raw_fault_event_ns_, 0);}
     timing_count = pending_timing_count_;
     pending_timing_count_ = 0;
     if (calibration_stage_ == CalibrationStage::kFusion) {
@@ -322,9 +322,9 @@ void OnboardControlNode::flush_control_diagnostics()
     log_raw(*fault);
     log_receive(fault->event_ns, "before", "pose", fault->pose);
     log_receive(fault->event_ns, "before", "velocity", fault->velocity);
-    if (after_pose) {log_receive(fault->event_ns, "first_after", "pose", *after_pose);}
-    if (after_velocity) {log_receive(fault->event_ns, "first_after", "velocity", *after_velocity);}
   }
+  if (after_pose) {log_receive(pose_event_ns, "first_after", "pose", *after_pose);}
+  if (after_velocity) {log_receive(velocity_event_ns, "first_after", "velocity", *after_velocity);}
   if (timing) {
     log_snapshot("CONTROL_TIMING", *timing, timing_count);
     log_raw(*timing);
@@ -361,7 +361,9 @@ void OnboardControlNode::flush_control_diagnostics()
       active.sequence, active.tid, inflight_age_ms[i], input_age_ms[0], input_age_ms[1], input_age_ms[2]);
   }
   flush_line_events(line_events);
-  if (!line_events.empty() || fault || timing || fusion || after_raw || inflight[0] || inflight[1]) {
+  if (!line_events.empty() || fault || timing || fusion || after_pose || after_velocity ||
+    after_raw || inflight[0] || inflight[1])
+  {
     std::fflush(diagnostic_log_.get());
   }
 }

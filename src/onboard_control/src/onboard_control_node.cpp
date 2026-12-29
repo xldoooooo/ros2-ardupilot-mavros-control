@@ -607,7 +607,7 @@ void OnboardControlNode::on_pose(const geometry_msgs::msg::PoseStamped::SharedPt
     std::isfinite(pitch_) && std::isfinite(yaw_);
   last_pose_time_ = SteadyClock::now();
   record_receive(pose_diagnostic_, info, message->header.stamp, entered, acquired);
-  if (pending_fault_diagnostic_ && !post_fault_pose_) {
+  if (pose_fault_event_ns_ != 0 && !post_fault_pose_) {
     post_fault_pose_ = pose_diagnostic_;
   }
 }
@@ -633,7 +633,7 @@ void OnboardControlNode::on_velocity(const geometry_msgs::msg::TwistStamped::Sha
     }
   }
   record_receive(velocity_diagnostic_, info, message->header.stamp, entered, acquired);
-  if (pending_fault_diagnostic_ && !post_fault_velocity_) {
+  if (velocity_fault_event_ns_ != 0 && !post_fault_velocity_) {
     post_fault_velocity_ = velocity_diagnostic_;
   }
 }
