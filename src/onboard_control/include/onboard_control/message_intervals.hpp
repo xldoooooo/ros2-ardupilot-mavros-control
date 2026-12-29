@@ -8,7 +8,7 @@
 #include <cstdint>
 #include <optional>
 
-#include "onboard_control/flight_mission.hpp"
+#include "onboard_control/command_identity.hpp"
 
 namespace onboard_control
 {

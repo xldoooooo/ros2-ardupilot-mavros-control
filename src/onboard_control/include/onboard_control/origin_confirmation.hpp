@@ -12,7 +12,7 @@
 #include <string>
 #include <utility>
 
-#include "onboard_control/flight_mission.hpp"
+#include "onboard_control/command_identity.hpp"
 
 namespace onboard_control
 {
