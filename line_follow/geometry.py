@@ -33,6 +33,7 @@ _SIGMA_FLOOR = 0.006  # Retain uncertainty even on a long, perfectly straight fi
 _BIN_M = 0.075  # One vote per short stretch, independent of time spent hovering.
 _MAX_BINS = 64
 _LEARN_DISTANCE = 1.2  # Actual FCU progress, not the length visible in a single image.
+_DISTANCE_ROUNDOFF_M = 1.e-12  # Inclusive distances after summing 100 Hz steps; see TaskFrame.
 _LEARN_SLOPE = 0.12  # Metres per metre. Includes a 5 degree heading error (0.0875).
 _LEARN_SPEED = 0.13  # m/s, no faster than the reference servo.
 _MAX_VOTES = 40  # Enough for twice the learning distance at 7.5 cm spacing.
@@ -197,7 +198,7 @@ def _vote(route: _Route, frame: _Frame, current: _Measurement, votes: tuple) -> 
 
 def _straight(route: _Route, votes: tuple, distance: float) -> dict | None:
     """Promote only sustained, slow, straight motion confirmed at distinct stations."""
-    if len(votes) < 5 or votes[-1][0] - votes[0][0] < distance:
+    if len(votes) < 5 or votes[-1][0] - votes[0][0] + _DISTANCE_ROUNDOFF_M < distance:
         return None
     data = np.asarray(votes)
     center, slope, scatter = _fit(data[:, :2])

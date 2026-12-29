@@ -13,6 +13,8 @@ namespace
 constexpr double kSigmaFloor = .006;  // Radians, same floor as the metric estimator.
 constexpr double kMaxUncertainty = .16;  // Existing extension budget in metres.
 constexpr double kConflictTravel = 1.2;  // One more learning span after a disputed 2.4 m run.
+// At 1 m/s, 900 additions of .01 m through 9 m round by at most 900 * 2^-50 m.
+constexpr double kDistanceRoundoff = 1.e-12;  // Preserve an inclusive comparison, as in _straight.
 constexpr double kMaxSlope = .12;  // Same admissible direction as the straight-run fit.
 }
 
@@ -83,7 +85,7 @@ Mapping TaskFrame::project(const Input & in, const Vec2 & axis) const
   m.uncertainty = sigma_ * (in.raw.head<2>() - anchor_->point).norm();
   if (m.uncertainty >= kMaxUncertainty) {
     m.fault = "巡线任务坐标外推不确定度超限";
-  } else if (conflict_travel_ >= kConflictTravel) {
+  } else if (conflict_travel_ + kDistanceRoundoff >= kConflictTravel) {
     m.fault = "多段独立观测持续冲突，无法确认主线";
   }
   return m;
