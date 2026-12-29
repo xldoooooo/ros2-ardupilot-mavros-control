@@ -106,7 +106,7 @@ if(BUILD_TESTING)
     target_link_libraries(test_navigation_frame dob_controller Eigen3::Eigen)
   endif()
   ament_add_gtest(test_dob_controller test/test_dob_controller.cpp test/test_flight_mission.cpp
-    test/test_flight_authority.cpp test/test_fcu_session.cpp)
+    test/test_flight_authority.cpp test/test_fcu_session.cpp test/test_local_measurements.cpp)
   if(TARGET test_dob_controller)
     target_include_directories(test_dob_controller PRIVATE include ${EIGEN3_INCLUDE_DIRS})
     target_link_libraries(test_dob_controller dob_controller Eigen3::Eigen)
