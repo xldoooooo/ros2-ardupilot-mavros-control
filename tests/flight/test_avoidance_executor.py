@@ -8,6 +8,38 @@ pytestmark = pytest.mark.integration
 from tests.support.avoidance_node import avoidance_node, _issued_acceleration
 
 
+def test_waypoint_rejection_order_preserves_active_configuration(avoidance_node):
+    """Invalid encodings precede the flight lock, which precedes combination checks."""
+    from rclpy.time import Time
+
+    h = avoidance_node
+    invalid = [
+        (4, 4, 2, "未知命令生成方式"),
+        (4, 3, 2, "未知跟踪控制方式"),
+        (4, 3, 1, "未知航点策略、参考生成器或跟踪器"),
+        (3, 0, 0, "巡线协议未确认或版本不匹配，请同步更新地面站与机载接口"),
+        (2, 0, 0, "避障任务需要平滑参考，不能选择位置阶跃"),
+        (1, 0, 0, "避障任务需要平滑参考，不能选择位置阶跃"),
+        (1, 1, 0, "自主避障必须选择轨迹PD+DOB以执行规划p/v/a参考"),
+    ]
+    for locked in (False, True):
+        if locked:
+            assert h.execute(strategy=0, generator=0, tracking=0).accepted
+            h.until(lambda: h.status[-1].waypoint_configuration_locked)
+        for strategy, generator, tracking, reason in invalid:
+            if locked and generator <= 3 and tracking <= 1:
+                reason = "飞行过程中禁止修改航点策略、命令生成或跟踪控制；请先降落并解除武装"
+            response = h.execute(strategy, generator, tracking)
+            assert not response.accepted and response.message == reason
+        after = h.node.get_clock().now()
+        h.until(lambda: Time.from_msg(h.status[-1].header.stamp) > after)
+        assert h.status[-1].waypoint_configuration_locked == locked
+        assert not h.requests and not any(r.final for r in h.results)
+    status = h.status[-1]
+    assert (status.flight_strategy, status.locked_reference_generator, status.locked_tracking_controller) == (0, 0, 0)
+    assert status.target_position.x == 4.
+
+
 @pytest.mark.parametrize("avoidance_node,strategy,generator", [
     pytest.param({"max_yaw_rate": .7, "waypoint_hold_seconds": .1}, strategy, generator,
                  id=f"strategy-{strategy}-generator-{generator}")
@@ -594,6 +626,11 @@ def test_takeoff_preserves_preflight_configuration_and_failure_unlocks(avoidance
 
     # No fictitious mode service exists yet: ensure_guided fails synchronously within takeoff.
     if strategy == 3:
+        unknown = h.request(FlightCommand)
+        unknown.command, unknown.ttl_ms, unknown.value = unknown.COMMAND_TAKEOFF, 3000, 2.
+        unknown.flight_strategy, unknown.reference_generator = strategy, 4
+        refused = h.call(h.flight, unknown)
+        assert not refused.accepted and refused.message == "未知航点策略、参考生成器或跟踪器"
         missing = h.request(FlightCommand)
         missing.command, missing.ttl_ms, missing.value = missing.COMMAND_TAKEOFF, 3000, 2.
         missing.flight_strategy = strategy
