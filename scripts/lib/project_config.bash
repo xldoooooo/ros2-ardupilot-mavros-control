@@ -6,19 +6,26 @@ project_config_load() {
   local config_project_root="$1"
   local selector="${config_project_root}/config/aircraft.local.env"
   local selected_id=simulation
-  local key value
-  if [[ -r "${selector}" ]]; then
-    while IFS='=' read -r key value; do
-      if [[ "${key}" == AIRCRAFT_ID ]]; then
-        selected_id="${value%%#*}"
-        selected_id="${selected_id//\"/}"
-        selected_id="${selected_id//\'/}"
-        selected_id="${selected_id//[[:space:]]/}"
+  local line
+  # Keep the ID literal; remove only a matched pair of surrounding quotes.
+  local assignment="^[[:space:]]*(export[[:blank:]]+)?AIRCRAFT_ID[[:blank:]]*=[[:blank:]]*([\"']?)([A-Za-z0-9_-]+)([\"']?)[[:space:]]*$"
+  if [[ -e "${selector}" || -L "${selector}" ]]; then
+    [[ -f "${selector}" && -r "${selector}" ]] || {
+      echo "[config] Unreadable AIRCRAFT_ID selector: ${selector}" >&2; return 1;
+    }
+    selected_id=""
+    while IFS= read -r line || [[ -n "${line}" ]]; do
+      line="${line%%#*}"
+      [[ "${line}" =~ ^[[:space:]]*$ ]] && continue
+      if [[ -n "${selected_id}" || ! "${line}" =~ ${assignment} ||
+            "${BASH_REMATCH[2]}" != "${BASH_REMATCH[4]}" ]]; then
+        echo "[config] Expected one valid AIRCRAFT_ID assignment in ${selector}" >&2; return 1
       fi
+      selected_id="${BASH_REMATCH[3]}"
     done < "${selector}"
   fi
-  [[ "${selected_id}" =~ ^[A-Za-z0-9_-]+$ ]] || {
-    echo "[config] Invalid AIRCRAFT_ID in ${selector}" >&2; return 1;
+  [[ -n "${selected_id}" ]] || {
+    echo "[config] Missing AIRCRAFT_ID in ${selector}" >&2; return 1;
   }
   export AIRCRAFT_ID="${selected_id}"
   export AIRCRAFT_CONFIG_DIR="${config_project_root}/config/aircraft/${selected_id}"
@@ -27,6 +34,9 @@ project_config_load() {
   }
   runtime_source_environment_file "${AIRCRAFT_CONFIG_DIR}/onboard.env" || return
   runtime_source_environment_file "${config_project_root}/config/host.local.env" || return
+  # Old host overrides must not redirect only part of the stack to another aircraft.
+  export AIRCRAFT_ID="${selected_id}"
+  export AIRCRAFT_CONFIG_DIR="${config_project_root}/config/aircraft/${selected_id}"
   export ONBOARD_WORKSPACE="${config_project_root}"
   export ONBOARD_ENV_FILE="${AIRCRAFT_CONFIG_DIR}/onboard.env"
   export NAVIGATION_ENV_FILE="${AIRCRAFT_CONFIG_DIR}/navigation.env"

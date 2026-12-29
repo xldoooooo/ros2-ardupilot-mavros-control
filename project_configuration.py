@@ -22,13 +22,17 @@ def config_dir(root=None) -> Path:
     base = Path(root).resolve() if root else project_root()
     selector = base / "config" / SELECTOR_NAME
     aircraft = "simulation"
-    if selector.exists():
-        for line in selector.read_text().splitlines():
-            key, separator, value = line.partition("=")
-            if separator and key.strip() == "AIRCRAFT_ID":
-                aircraft = value.split("#", 1)[0].strip().strip("\"'")
-    if not re.fullmatch(r"[A-Za-z0-9_-]+", aircraft):
-        raise ValueError(f"Invalid AIRCRAFT_ID in {selector}: {aircraft!r}")
+    if selector.exists() or selector.is_symlink():
+        if not selector.is_file():
+            raise ValueError(f"Unreadable AIRCRAFT_ID selector: {selector}")
+        # Match the launchers and direct Odin binaries without evaluating shell code.
+        lines = [line.partition("#")[0].strip() for line in selector.read_text().splitlines()]
+        assignment = "\n".join(filter(None, lines))
+        match = re.fullmatch(r"""(?:export[ \t]+)?AIRCRAFT_ID[ \t]*=[ \t]*(["']?)([A-Za-z0-9_-]+)\1""",
+                             assignment)
+        if not match:
+            raise ValueError(f"Expected one valid AIRCRAFT_ID assignment in {selector}")
+        aircraft = match.group(2)
     directory = base / "config" / "aircraft" / aircraft
     if not directory.is_dir():
         raise FileNotFoundError(f"Aircraft configuration does not exist: {directory}")

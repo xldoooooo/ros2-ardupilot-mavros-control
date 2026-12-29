@@ -39,6 +39,8 @@ def test_selector_resolves_one_profile_or_fails(tmp_path, selector, expected):
     """A malformed ID must never be silently normalized into an existing aircraft ID."""
     root = Path(__file__).resolve().parents[2]
     make_checkout(tmp_path, selector)
+    # Host overrides left by an older installation must not split the selected profile.
+    (tmp_path / "config/host.local.env").write_text("AIRCRAFT_ID=obsolete\nAIRCRAFT_CONFIG_DIR=/old\n")
     command = r'''
 source "$1/scripts/lib/runtime_common.bash"
 source "$1/scripts/lib/project_config.bash"
