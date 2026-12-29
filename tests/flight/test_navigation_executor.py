@@ -72,6 +72,58 @@ def test_map_endpoint_and_ordinary_relocalization(navigation_node, strategy):
     assert not h.arm_calls
 
 
+def test_rejected_local_return_preserves_running_map_task(navigation_node):
+    """A partial local upload cannot change the active map ticket or its next TF update."""
+    from guided_interfaces.msg import CommandResult, Waypoint
+    from guided_interfaces.srv import ExecuteWaypoints
+
+    h = navigation_node
+    h.map_ready()
+    h.state.armed = True
+    h.until(lambda: h.status[-1].armed)
+    assert h.execute_navigation().accepted
+    h.until(lambda: abs(h.status[-1].target_yaw - (math.pi / 2 - .5)) < 1.e-6)
+    task = h.status[-1].active_command_sequence
+
+    def local_return(*heights):
+        """Keep the first point valid so the next point can reject the whole request."""
+        request = h.request(ExecuteWaypoints)
+        request.ttl_ms = 3000
+        request.tracking_controller = request.TRACKING_TRAJECTORY_PD_DOB
+        request.coordinate_frame = "map"
+        request.local_coordinates = True
+        for z in (1.2, *heights):
+            waypoint = Waypoint(yaw=-.5)
+            waypoint.position.x, waypoint.position.z = 4., z
+            request.waypoints.append(waypoint)
+        return h.call(h.waypoints, request)
+
+    checkpoint = len(h.status)
+    for z in (math.nextafter(.1, -math.inf), math.nextafter(50., math.inf), math.nan):
+        response = local_return(z)
+        assert not response.accepted
+        assert response.message == "航点包含非法数值，转换后的本地 Z 必须在 [0.1, 50] 米范围内"
+    h.translation[0] += .12
+    h.until(lambda: abs(h.status[-1].target_position.x - 4.12) < 1.e-6)
+    assert all(s.active_command_sequence == task and s.waypoint_count == 1
+               and s.controller_active and s.navigation_ready for s in h.status[checkpoint:])
+    assert not any(r.sequence == task and r.final for r in h.results)
+
+    # Both local Z limits are inclusive. Only the accepted replacement cancels the map ticket.
+    assert local_return(.1, 50.).accepted
+    h.until(lambda: h.status[-1].waypoint_count == 3 and abs(h.status[-1].target_yaw + .5) < 1.e-6)
+    h.until(lambda: any(r.sequence == task and r.final for r in h.results))
+    transform_x = h.status[-1].task_to_local.translation.x
+    h.translation[0] += .12
+    h.until(lambda: h.status[-1].task_to_local.translation.x > transform_x + .11)
+    status = h.status[-1]
+    assert status.active_command_sequence != task and status.navigation_ready
+    assert (status.target_position.x, status.target_position.y,
+            status.target_position.z, status.target_yaw) == pytest.approx((4., 0., 1.2, -.5))
+    assert [r.status for r in h.results if r.sequence == task and r.final] == [CommandResult.STATUS_CANCELLED]
+    assert not h.arm_calls and not h.mode_calls
+
+
 def test_unlocalized_map_rejects_takeoff_and_local_return(navigation_node):
     """Neither initial map waypoints nor explicitly local return bypass localization."""
     from guided_interfaces.srv import FlightCommand
