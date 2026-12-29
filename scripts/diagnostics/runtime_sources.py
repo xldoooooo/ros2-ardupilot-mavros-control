@@ -136,7 +136,11 @@ def check_package(name, prefix, local, search, errors):
         setup = Path(os.environ[override])
         if not setup.is_file() or not os.access(setup, os.R_OK):
             errors.append(f"{name}: unreadable {override}")
-        expected = setup.parent
+        else:
+            # Match runtime_package_overlay_root for install aliases and package-level hooks.
+            expected = setup.resolve().parent
+            if expected.parts[-2:] == ("share", name):
+                expected = expected.parent.parent
     if expected:
         # Do not let a package directory symlink define its own trusted destination.
         install = expected.parent.resolve() / expected.name
