@@ -1,0 +1,100 @@
+/** @file test_flight_authority.cpp
+ * @brief Replay lease, sender-clock and flight admission events without ROS or sleeping.
+ */
+#include <gtest/gtest.h>
+
+#include "onboard_control/flight_authority.hpp"
+
+namespace onboard_control
+{
+namespace
+{
+using namespace std::chrono_literals;
+struct Clock
+{
+  using time_point = std::chrono::steady_clock::time_point;
+  inline static time_point time{};
+  static time_point now() {return time;}
+};
+
+using Authority = FlightAuthority<Clock>;
+const std::string pilot = "pilot", peer = "peer";
+constexpr auto stamp = [] {return 1'000'000'000'000LL;};
+constexpr auto no_jump = [](double) {ADD_FAILURE() << "Unexpected clock jump";};
+}  // namespace
+
+TEST(FlightAuthority, CommandBoundsAreInclusiveAndDeniedEnvelopesDoNotSpendSequence)
+{
+  Clock::time = Clock::time_point{} + 10s;
+  Authority authority(0.125);
+  ASSERT_TRUE(authority.request({pilot, 100, 5000}, false, stamp, no_jump).granted);
+  std::string reason;
+  Clock::time += 50ms;
+  EXPECT_TRUE(authority.authorize({pilot, 1, 50}, stamp, false, reason));
+  Clock::time += 1ns;
+  EXPECT_FALSE(authority.authorize({pilot, 2, 50}, stamp, false, reason));
+  EXPECT_EQ(reason, "命令已过期");
+  Clock::time += 50ms - 1ns;
+  const auto future = [] {return stamp() + 225'000'001;};
+  EXPECT_FALSE(authority.authorize({pilot, 2, 10000}, future, false, reason));
+  EXPECT_EQ(reason, "命令发送时间快于当前地面站本地时间基准");
+  const auto edge = [] {return stamp() + 225'000'000;};
+  EXPECT_FALSE(authority.authorize({pilot, 2, 10001}, edge, false, reason));
+  EXPECT_EQ(reason, "命令有效期超出允许范围");
+  EXPECT_TRUE(authority.authorize({pilot, 2, 10000}, edge, false, reason));
+  EXPECT_FALSE(authority.authorize({pilot, 2, 10000}, edge, false, reason));
+  EXPECT_EQ(reason, "命令序号重复或乱序");
+}
+
+TEST(FlightAuthority, OnlyOrderedOwnerHeartbeatsChangeTheClockAndDeadline)
+{
+  Clock::time = Clock::time_point{} + 10s;
+  Authority authority;
+  ASSERT_TRUE(authority.request({pilot, 10, 300}, false, stamp, no_jump).granted);
+  const auto shifted = [] {return stamp() + 4'000'000'000;};
+  Clock::time += 100ms;
+  authority.heartbeat({peer, 11, 5000}, shifted, no_jump);
+  authority.heartbeat({pilot, 10, 5000}, shifted, no_jump);
+  authority.heartbeat({pilot, 11, 5001}, shifted, no_jump);
+  EXPECT_EQ(authority.remaining_ms(), 200U);
+  double jump = 0.;
+  authority.heartbeat({pilot, 11, 5000}, shifted, [&](double seconds) {jump = seconds;});
+  EXPECT_DOUBLE_EQ(jump, -3.9);
+  EXPECT_EQ(authority.remaining_ms(), 5000U);
+  std::string reason;
+  EXPECT_TRUE(authority.authorize({pilot, 11, 10000}, shifted, false, reason));
+  Clock::time += 5s - 1ns;
+  EXPECT_TRUE(authority.controls(pilot));
+  EXPECT_EQ(authority.remaining_ms(), 0U);
+  Clock::time += 1ns;
+  EXPECT_FALSE(authority.active());
+  EXPECT_FALSE(authority.authorize({pilot, 12, 10000}, shifted, false, reason));
+  EXPECT_EQ(reason, "控制权租约未建立或已过期");
+  EXPECT_TRUE(authority.request({peer, 11, 300}, false, stamp, no_jump).granted);
+}
+
+TEST(FlightAuthority, RebootAndFieldGatesPrecedeTimestampConversion)
+{
+  Clock::time = Clock::time_point{} + 10s;
+  Authority authority;
+  const auto unreadable = [] {ADD_FAILURE() << "Stamp read too early"; return 0;};
+  EXPECT_FALSE(authority.request({pilot, 1, 299}, false, unreadable, no_jump).granted);
+  ASSERT_TRUE(authority.request({pilot, 1, 300}, false, stamp, no_jump).granted);
+  std::string reason;
+  EXPECT_FALSE(authority.authorize({"", 2, 0}, unreadable, true, reason));
+  EXPECT_EQ(reason, "飞控重启/恢复进行中，禁止飞行和原点命令");
+  EXPECT_FALSE(authority.authorize({"", 2, 0}, unreadable, false, reason));
+  EXPECT_EQ(reason, "命令来源不能为空");
+  EXPECT_FALSE(authority.authorize({pilot, 2, 49}, unreadable, false, reason));
+  EXPECT_EQ(reason, "命令有效期超出允许范围");
+  EXPECT_FALSE(authority.authorize({pilot, 2, 50}, [] {return 0;}, false, reason));
+  EXPECT_EQ(reason, "命令时间戳无效");
+  EXPECT_TRUE(authority.authorize({pilot, 2, 50}, stamp, false, reason));
+  ASSERT_TRUE(authority.request({pilot, 2, 300}, true, stamp, no_jump).granted);
+  EXPECT_FALSE(authority.authorize({pilot, 3, 50}, stamp, false, reason));
+  EXPECT_EQ(reason, "地面站本地时间基准未建立，请重新申请控制权");
+  ASSERT_TRUE(authority.request({pilot, 3, 300}, false, stamp, no_jump).granted);
+  EXPECT_FALSE(authority.authorize({pilot, 2, 50}, stamp, false, reason));
+  EXPECT_EQ(reason, "命令序号重复或乱序");
+}
+}  // namespace onboard_control

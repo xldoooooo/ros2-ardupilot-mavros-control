@@ -111,7 +111,7 @@ void OnboardControlNode::record_control_diagnostic(
   sample.event_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
     std::chrono::system_clock::now().time_since_epoch()).count();
   sample.sequence = flight_.command().sequence;
-  sample.fcu_session = session_generation_;
+  sample.fcu_session = fcu_session_.generation();
   sample.values = {vehicle_.position.x(), vehicle_.position.y(), vehicle_.position.z(),
     vehicle_.velocity.x(), vehicle_.velocity.y(), vehicle_.velocity.z(), roll_, pitch_, yaw_};
   sample.waypoint = waypoint_task_.number();
