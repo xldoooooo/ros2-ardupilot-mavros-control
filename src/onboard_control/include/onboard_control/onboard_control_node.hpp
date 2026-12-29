@@ -68,6 +68,7 @@
 #include <sensor_msgs/msg/battery_state.hpp>
 
 #include "onboard_control/dob_controller.hpp"
+#include "onboard_control/flight_mission.hpp"
 #include "onboard_control/reference_generator.hpp"
 #include "onboard_control/reference_state.hpp"
 #include "onboard_control/waypoint_task.hpp"
@@ -117,27 +118,12 @@ private:
   /** Fill task coordinates while retaining all existing local status fields. */
   void fill_navigation_status(guided_interfaces::msg::ControlStatus & message, const SteadyTime & now) const;
 
-  enum class ActiveTask
-  {
-    kNone,
-    kTakeoff,
-    kWaypoint,
-    kLand,
-  };
-
   enum class StatusLogLevel
   {
     kDebug,
     kInfo,
     kWarn,
     kError,
-  };
-
-  struct CommandIdentity
-  {
-    std::string source;
-    std::uint64_t sequence{0};
-    std::string name;
   };
 
   // ROS subscription callbacks update the authoritative vehicle state.
@@ -208,7 +194,7 @@ private:
   void start_land(const CommandIdentity & command, bool failsafe);
   void enter_hover(
     const std::string & reason,
-    std::uint8_t mode = guided_interfaces::msg::ControlStatus::MODE_HOVER,
+    Hold hold = Hold::kNormal,
     StatusLogLevel log_level = StatusLogLevel::kInfo);
   void cancel_active_task(const std::string & reason);
   void fail_active_task(const std::string & reason, bool request_land);
@@ -224,7 +210,6 @@ private:
     const std::function<void()> & on_ready);
   void send_takeoff_request(const CommandIdentity & command);
   void send_land_mode_request(const CommandIdentity & command, bool failsafe);
-  bool active_task_matches(const CommandIdentity & command) const;
 
   // Ground-only reboot transaction; observation also handles an external FCU reboot.
   void initialize_reboot();
@@ -435,21 +420,12 @@ private:
   SteadyTime last_battery_time_{};
 
   // Single onboard control state shared by motion, hover and waypoint execution.
-  std::uint8_t control_mode_{guided_interfaces::msg::ControlStatus::MODE_IDLE};
-  bool controller_engaged_{false};
+  FlightMission<SteadyClock> flight_;
   ReferenceState reference_state_;
   std::string status_message_{"机载控制服务已启动"};
   std::string failsafe_reason_;
-  CommandIdentity active_command_;
-  ActiveTask active_task_{ActiveTask::kNone};
-  SteadyTime active_task_started_{};
-  double takeoff_altitude_{0.0};
-  // The requested task Z, resolved local target and Home-relative command are distinct.
-  double takeoff_start_z_{0.0}, takeoff_target_local_z_{0.0};
   double relative_home_altitude_{0.0};
-  SteadyTime last_relative_altitude_time_{}, takeoff_height_wait_started_{};
-  bool takeoff_waiting_for_height_{false}, takeoff_request_accepted_{false};
-  TakeoffWindow takeoff_window_;
+  SteadyTime last_relative_altitude_time_{};
 
   // Optional vision never owns a flight client or the original waypoint vector.
   struct LineEvent

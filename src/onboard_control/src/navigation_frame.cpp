@@ -122,7 +122,7 @@ void OnboardControlNode::on_navigation_status(const std_msgs::msg::String::Share
     const bool changed = navigation_identity(mode, map, session) !=
       navigation_identity(navigation_frame_, navigation_map_, navigation_session_);
     if (changed && navigation_driver_seen_) {
-      if (armed_ || airborne_ || active_task_ != ActiveTask::kNone) {
+      if (armed_ || airborne_ || flight_.task() != ActiveTask::kNone) {
         navigation_fault_ = "Odin 工作模式、地图或设备会话在飞行任务中改变，请落地后重新连接";
       } else {
         navigation_fault_.clear();
@@ -184,7 +184,7 @@ void OnboardControlNode::on_navigation_tf(const tf2_msgs::msg::TFMessage::Shared
         continue;
       }
     }
-    if (!armed_ && active_task_ == ActiveTask::kNone) {navigation_fault_.clear();}
+    if (!armed_ && flight_.task() == ActiveTask::kNone) {navigation_fault_.clear();}
     odom_from_map_ = candidate;
     navigation_tf_time_ = SteadyClock::now();
     navigation_tf_valid_ = true;
@@ -253,7 +253,7 @@ void OnboardControlNode::navigation_tick(const SteadyTime & now, const double dt
   }
   std::string reason;
   bool ready = navigation_ready(now, reason, true);
-  if (ready && navigation_frame_ == "map" && active_task_ == ActiveTask::kWaypoint &&
+  if (ready && navigation_frame_ == "map" && flight_.task() == ActiveTask::kWaypoint &&
     waypoint_task_.has_map_source())
   {
     if (!waypoint_task_.reproject(task_to_local_)) {
@@ -298,7 +298,7 @@ void OnboardControlNode::navigation_tick(const SteadyTime & now, const double dt
   }
   const bool map_flight = navigation_frame_ != "odom" || navigation_hold_started_ ||
     (armed_navigation_identity_ && armed_navigation_identity_->rfind("odom\n", 0) != 0) || !navigation_fault_.empty();
-  if (!map_flight || active_task_ == ActiveTask::kLand || (!armed_ && active_task_ == ActiveTask::kNone)) {return;}
+  if (!map_flight || flight_.task() == ActiveTask::kLand || (!armed_ && flight_.task() == ActiveTask::kNone)) {return;}
   if (ready && navigation_hold_started_ && !failsafe_land_requested_) {
     // Recovered observations cancel this timer, never a latched identity/jump fault or LAND.
     navigation_hold_started_.reset();
@@ -311,7 +311,7 @@ void OnboardControlNode::navigation_tick(const SteadyTime & now, const double dt
     cancel_active_task("地图定位保护：" + reason);
     if (!armed_) {set_status_message("拒绝飞行：" + reason, StatusLogLevel::kError); return;}
     navigation_hold_started_ = now;
-    enter_hover("地图定位异常：本地制动悬停，超时后 LAND", guided_interfaces::msg::ControlStatus::MODE_FAILSAFE_HOLD,
+    enter_hover("地图定位异常：本地制动悬停，超时后 LAND", Hold::kFailsafe,
       StatusLogLevel::kWarn);
     navigation_brake_start_ = reference_state_.current();
     navigation_brake_start_.velocity = vehicle_.velocity;
@@ -369,7 +369,7 @@ void OnboardControlNode::on_set_navigation_mode(const std::shared_ptr<SetNavigat
     response->message = reason; return;
   }
   if (request->mode != "odom" && request->mode != "map") {response->message = "定位模式必须为 odom 或 map"; return;}
-  if (armed_ || !fresh_on_ground(SteadyClock::now()) || active_task_ != ActiveTask::kNone || reboot_active_) {
+  if (armed_ || !fresh_on_ground(SteadyClock::now()) || flight_.task() != ActiveTask::kNone || reboot_active_) {
     response->message = "仅在落地、解除武装且无任务时允许切换定位模式"; return;
   }
   if (navigation_switch_pending_) {response->message = "已有定位切换正在执行"; return;}

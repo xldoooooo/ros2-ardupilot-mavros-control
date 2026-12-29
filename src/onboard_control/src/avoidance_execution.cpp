@@ -92,7 +92,7 @@ void OnboardControlNode::begin_avoidance_wait(
     reference_state_.begin_braking(avoidance_brake_start_, avoidance_brake_acceleration_);
     waypoint_task_.restart_arrival();
     set_status_message("避障制动等待：" + reason, StatusLogLevel::kWarn);
-    publish_result(active_command_, guided_interfaces::msg::CommandResult::STATUS_RUNNING,
+    publish_result(flight_.command(), guided_interfaces::msg::CommandResult::STATUS_RUNNING,
       false, "避障制动等待：" + reason,
       waypoint_task_.number(),
       waypoint_task_.count());
@@ -129,14 +129,14 @@ void OnboardControlNode::avoidance_tick()
       std::chrono::duration<double>(steady_now - avoidance_last_land_attempt_).count() >= 1.0)
     {
       avoidance_last_land_attempt_ = steady_now;
-      if (active_task_ == ActiveTask::kLand) {send_land_mode_request(active_command_, true);}
+      if (flight_.task() == ActiveTask::kLand) {send_land_mode_request(flight_.command(), true);}
       else {start_land(CommandIdentity{"onboard-avoidance-land",
           ++avoidance_request_sequence_, "failsafe_land"}, true);}
     }
     return;
   }
-  if (!uses_avoidance(waypoint_task_.strategy()) || active_task_ != ActiveTask::kWaypoint ||
-    control_mode_ != guided_interfaces::msg::ControlStatus::MODE_WAYPOINT ||
+  if (!uses_avoidance(waypoint_task_.strategy()) || flight_.task() != ActiveTask::kWaypoint ||
+    flight_.mode() != FlightMode::kWaypoint ||
     !waypoint_task_.current() || avoidance_land_latched_)
   {
     return;
@@ -233,7 +233,7 @@ void OnboardControlNode::on_avoidance_result(const Result::SharedPtr message)
     avoidance_component_ready_ = message->ready && valid_limits;
     if (valid_limits) {avoidance_motion_limits_ = limits;}
     avoidance_heartbeat_time_ = now;
-    if (changed && uses_avoidance(waypoint_task_.strategy()) && active_task_ == ActiveTask::kWaypoint &&
+    if (changed && uses_avoidance(waypoint_task_.strategy()) && flight_.task() == ActiveTask::kWaypoint &&
       (calibration_stage_ == CalibrationStage::kIdle ||
       (search_.motion && search_.phase != tag::Phase::Recheck)))
     {
@@ -249,7 +249,7 @@ void OnboardControlNode::on_avoidance_result(const Result::SharedPtr message)
     }
     return;
   }
-  if (active_task_ != ActiveTask::kWaypoint || !uses_avoidance(waypoint_task_.strategy()) ||
+  if (flight_.task() != ActiveTask::kWaypoint || !uses_avoidance(waypoint_task_.strategy()) ||
     avoidance_land_latched_ ||
     message->controller_session != avoidance_controller_session_ ||
     message->task_revision != avoidance_task_revision_ ||

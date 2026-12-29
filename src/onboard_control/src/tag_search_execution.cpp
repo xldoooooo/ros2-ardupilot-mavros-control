@@ -91,7 +91,7 @@ void OnboardControlNode::prepare_tag_search(const Eigen::Vector3d & start)
   const auto * previous = waypoint_task_.previous();
   s.bounds(previous ? xyz(*previous) : start, xyz(*waypoint_task_.current()), next, search_config_);
   const auto stamp = get_clock()->now().nanoseconds();
-  s.token = std::to_string(stamp) + "/" + std::to_string(active_command_.sequence) + "/" +
+  s.token = std::to_string(stamp) + "/" + std::to_string(flight_.command().sequence) + "/" +
     std::to_string(waypoint_task_.index());
   s.evidence.begin(stamp);
   update_tag_watch(SteadyClock::now());

@@ -62,8 +62,8 @@ void OnboardControlNode::start_fcu_reboot(
   const CommandIdentity & command, std::shared_ptr<FlightCommand::Response> response)
 {
   const auto now = SteadyClock::now();
-  if (!fresh_on_ground(now) || active_task_ != ActiveTask::kNone || controller_engaged_ ||
-    control_mode_ != guided_interfaces::msg::ControlStatus::MODE_IDLE || origin_confirmation_active_)
+  if (!fresh_on_ground(now) || flight_.task() != ActiveTask::kNone || flight_.engaged() ||
+    flight_.mode() != FlightMode::kIdle || origin_confirmation_active_)
   {
     response->message = "拒绝重启：飞控须在线、未解锁、新鲜落地状态、待机且无正在执行的任务";
     return;
@@ -188,7 +188,7 @@ void OnboardControlNode::observe_fcu_clock(const mavros_msgs::msg::TimesyncStatu
   pose_valid_ = false;
   velocity_valid_ = false;
   battery_present_ = false;
-  if (armed_ || active_task_ != ActiveTask::kNone || controller_engaged_) {
+  if (armed_ || flight_.task() != ActiveTask::kNone || flight_.engaged()) {
     finish_reboot(false, "检测到飞控重启但未处于未解锁待机状态，停止自动恢复");
   }
 }
