@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from tests.impact import CHECKS, CPP_TESTS, GROUPS, IGNORED, RULES, SELF_TESTS
+from tests.impact import CHECKS, CPP_TESTS, GROUPS, IGNORED, REPLAY_INPUTS, RULES, SELF_TESTS
 from tests.architecture_audit import SOURCE_DIRS
 
 
@@ -24,6 +24,8 @@ def matching_rules(path: str) -> list[tuple[str, tuple[str, ...]]]:
     """返回路径的实际命中规则，供选择与预览共用。"""
     if any(fnmatchcase(path, pattern) for pattern in IGNORED):
         return [("文档/记录", ())]
+    if path in REPLAY_INPUTS:
+        return [("独立回放输入", (REPLAY_INPUTS[path],))]
     parts = Path(path).parts
     if len(parts) > 2 and parts[0] == "tests" and parts[1] in GROUPS:
         if Path(path).name.startswith(("test_", "replay_")) and path.endswith(".py") and (ROOT / path).is_file():

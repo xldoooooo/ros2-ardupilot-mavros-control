@@ -62,7 +62,7 @@ bash tests/run.sh --all
 | `configuration` | Python、Shell 与 Odin C++ 档案选择、设备身份与主机设置契约 |
 | `shared-camera` | 巡线与校准的共享采集、掉线重连及像素一致性 |
 | `camera-entrypoints` | 校准、巡线、下视录像与手工录像在旧安装干扰下使用的源码和原生扩展，需本树 `correction_native` |
-| `line-samples` | 巡线几何、视觉进程与合成 JPEG 离线回放。改动 `support/line_geometry.py` 时同时选择 `shared-camera` |
+| `line-samples` | 巡线几何、视觉进程、合成 JPEG 及[跨语言时序](waypoints/test_line_timeline.py)。集成层用 g++ 链接本树已构建的 `libdob_controller.a`。改动 `support/line_geometry.py` 时同时选择 `shared-camera` |
 | `route-upload` | 航线读取、真实校准服务缓存和磁盘回读、生成航点请求 |
 | `odometry-chain` | 合成里程计经原生采集、生产 extnav、机载节点与虚构 FCU 回读，另核对[自动校准停止归属](test_calibration_ownership.py)。需构建 `correction_native`、`extnav_bridge`、`onboard_control`。非单元层联选 `flight` 和 `correction` 或直接改动机载主节点、导航等链路源码时自动包含。显式单跑各业务组不增加依赖 |
 | `inspection-media` | 地面事件和巡检结果投影、串行两轮照片与录像交付 |
@@ -91,7 +91,11 @@ bash tests/run.sh --group gui upstream
 常规目录收集和 `--all` 不含这些文件。`--files` 或 `--changed` 直接命中回放文件时，
 执行器另起一次 pytest，任何一项失败都会返回非零。对应修复验收时将用例迁入常规 `test_*.py`。
 
-`impact.py` 的 `RULES` 和专项清单是唯一影响映射；`run.py` 负责选择与执行，命中多条规则时取并集：
+[轨迹和 DOB 对照](flight/replay_tracking.py)单元层编译合成模型，集成层用私有 ROS 验证地图重定位和悬停接管。改动 `tests/support/tracking_profile.cpp` 单独选中这份回放。
+
+[融合判稳](flight/test_calibration_fusion.py)与[巡线闭环](flight/test_line_executor.py)保留在常规组。用 `-s` 查看输入年龄、姿态间隔、超期数和关键回执。定位、驱动、巡线和轨迹的复现组合见[隔离对照](../docs/legacy-replays.md#定位巡线和轨迹对照)，替身 SDK 和理想点质量均有验证边界。
+
+`impact.py` 统一维护 `RULES`、专项清单和显式回放输入 `REPLAY_INPUTS`。`run.py` 负责选择与执行，命中多条常规规则时取并集。
 
 - 航点面板选择 `waypoint-gui`；主窗口、操作面板及状态投影选择 `ground-gui`。
 - 共享主题、控件、阴影、窗口装饰及 Qt 替身选择 `gui`；CSV、协议等契约选择实际消费业务组。

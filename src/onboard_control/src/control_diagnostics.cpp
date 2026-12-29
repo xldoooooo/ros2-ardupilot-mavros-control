@@ -140,7 +140,9 @@ void OnboardControlNode::record_control_diagnostic(
   sample.output = output_diagnostic_;
   const auto & samples = calibration_evidence_.samples();
   sample.raw.receive = raw_diagnostic_;
-  sample.raw.age_ms = age_ms(samples.raw_time);
+  // A frame fault must describe the rejected packet, including its own receipt time.
+  const auto & raw = samples.rejected_frame ? samples.rejected_frame : samples.raw;
+  sample.raw.age_ms = age_ms(samples.rejected_frame ? samples.rejected_frame_time : samples.raw_time);
   sample.raw.follow_fusion = calibration_.state().follow_fusion;
   sample.raw.revision = samples.extnav ? samples.extnav->revision : 0;
   const auto copy_text = [](auto & destination, const std::string & source) {
@@ -149,8 +151,8 @@ void OnboardControlNode::record_control_diagnostic(
       return source.size();
     };
   sample.raw.job_length = copy_text(sample.raw.job, calibration_.state().job);
-  if (samples.raw) {
-    const auto & odometry = *samples.raw;
+  if (raw) {
+    const auto & odometry = *raw;
     const auto & p = odometry.pose.pose.position;
     const auto & v = odometry.twist.twist.linear;
     const auto & q = odometry.pose.pose.orientation;

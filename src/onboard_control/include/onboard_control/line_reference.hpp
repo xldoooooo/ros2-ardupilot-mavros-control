@@ -24,6 +24,18 @@ struct Input : RawObservation
   Vec2 start{Vec2::Zero()}, goal{Vec2::Zero()};
   double ground_z{};  // Local ground datum. The raw plane is ground_z - origin.z.
   bool waiting_camera{}, searching{};
+  struct Projection {Vec2 start, goal;};
+  std::optional<Projection> observed{};  // Live map projection, for validation only.
+
+  /** Steer on the accepted segment while keeping a different live target for arrival checks. */
+  void follow(const Vec2 & accepted_start, const Vec2 & accepted_goal)
+  {
+    observed.reset();
+    if (start == accepted_start && goal == accepted_goal) {return;}
+    observed = Projection{start, goal};
+    start = accepted_start;
+    goal = accepted_goal;
+  }
 };
 
 /** A physical line, never a previous control correction or a corrected-world point. */
@@ -44,12 +56,14 @@ struct Observation
   std::int64_t stamp_ns{};
   std::optional<Geometry> geometry;
   bool unresolved{};
+  std::optional<Vec2> unresolved_at{};  // Raw FCU XY at the conflicting exposure, if supplied.
 };
 
 struct Adjustment
 {
   bool accepted{}, usable{}, neutral{true}, settled{true}, mapped{}, guard{};
   Vec2 goal{Vec2::Zero()}, task_offset{Vec2::Zero()};
+  Vec2 observed_goal{Vec2::Zero()};  // The same raw anchor applied to the latest map projection.
   double longitudinal{}, uncertainty{};
   double station{}, residual{}, cross_track{}, heading{}, age_s{-1.}, travel{}, distance{};
   double position{}, velocity{}, acceleration{};
@@ -58,6 +72,8 @@ struct Adjustment
 
 /** The same fresh-frame bound is used by production and the disconnected replay. */
 constexpr std::int64_t kFrameLifetimeNs = 120'000'000;
+// Match the visual estimator's maximum acquisition gap for consecutive observations.
+constexpr std::int64_t kContinuityNs = 350'000'000;
 
 /** Only this class adds to the unmodified generator sample. Call prepare before exchange. */
 class Reference
@@ -76,6 +92,7 @@ public:
 
 private:
   void invalidate();
+  void begin_interval(std::int64_t now_ns);
   struct Servo
   {
     double position{}, speed{}, acceleration{};
@@ -88,6 +105,7 @@ private:
   std::string session_;
   std::uint64_t task_{}, segment_{}, generation_{}, revision_{};
   std::int64_t first_ns_{}, frame_ns_{}, raw_ns_{}, last_progress_ns_{};
+  std::int64_t last_tick_ns_{}, last_receipt_ns_{};  // Host clocks, independent of device uptime.
   Eigen::Vector3d last_raw_{Eigen::Vector3d::Zero()};
   Vec2 start_{Vec2::Zero()}, axis_{Vec2::Zero()}, travel_from_{Vec2::Zero()};
   Eigen::Quaterniond last_attitude_{Eigen::Quaterniond::Identity()};

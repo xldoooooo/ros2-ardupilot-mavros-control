@@ -149,13 +149,16 @@ public:
   /** Arrival may require both a capture and a calibration. Neither action commits progress here. */
   Arrival check_arrival(
     Time now, const Eigen::Vector3d & position, const Eigen::Vector3d & velocity,
-    bool reference_finished, const Eigen::Vector2d * line_goal, Tolerances limits)
+    bool reference_finished, const Eigen::Vector2d * line_goal, Tolerances limits,
+    const Eigen::Vector3d * accepted_goal = nullptr)
   {
     assert(current());
     const auto & waypoint = *current();
     Eigen::Vector3d goal(waypoint.position.x, waypoint.position.y, waypoint.position.z);
     if (line_goal) {goal.head<2>() = *line_goal;}
-    const double distance = (position - goal).norm();
+    double distance = (position - goal).norm();
+    // Map lines must meet the original tolerance at both the live and the commanded point.
+    if (accepted_goal) {distance = std::max(distance, (position - *accepted_goal).norm());}
     const bool candidate = reference_finished && distance < limits.distance;
     const bool satisfied = candidate && velocity.norm() <= limits.speed;
     const int previous = arrival_.failure_count();

@@ -33,6 +33,7 @@ _SIGMA_FLOOR = 0.006  # Retain uncertainty even on a long, perfectly straight fi
 _BIN_M = 0.075  # One vote per short stretch, independent of time spent hovering.
 _MAX_BINS = 64
 _LEARN_DISTANCE = 1.2  # Actual FCU progress, not the length visible in a single image.
+_DISTANCE_ROUNDOFF_M = 1.e-12  # Inclusive distances after summing 100 Hz steps; see TaskFrame.
 _LEARN_SLOPE = 0.12  # Metres per metre. Includes a 5 degree heading error (0.0875).
 _LEARN_SPEED = 0.13  # m/s, no faster than the reference servo.
 _MAX_VOTES = 40  # Enough for twice the learning distance at 7.5 cm spacing.
@@ -90,6 +91,12 @@ class _Route:
             return 0.0
         x, y = self.axes @ geometry["direction"]
         return float(y / x) if abs(x) > 1e-6 else math.inf
+
+    def same_basis(self, other: _Route | None) -> bool:
+        """Length alone cannot change the station and lateral coordinates of a vote."""
+        # Normalizing collinear segments of different lengths can round the unit axis.
+        return (other is not None and np.array_equal(self.start, other.start) and self.floor == other.floor and
+                np.allclose(self.axes, other.axes, rtol=0., atol=8 * np.finfo(float).eps))
 
 
 @dataclass(frozen=True)
@@ -181,17 +188,19 @@ def _vote(route: _Route, frame: _Frame, current: _Measurement, votes: tuple) -> 
     vote = (station, lateral, frame.stamp_ns, frame.stamp_ns)
     if votes:
         s, offset, stamp, seen = votes[-1]
-        if (frame.stamp_ns - seen > _CONFIRM_NS or station < s - _BIN_M or
-                abs(lateral - offset) > 2 * _CENTER_TOL + _LEARN_SLOPE * abs(station - s)):
+        advance = station - s
+        # One bin forward earns a vote. Exactly one bin back still keeps the old evidence.
+        if (frame.stamp_ns - seen > _CONFIRM_NS or advance < -_BIN_M - _DISTANCE_ROUNDOFF_M or
+                abs(lateral - offset) > 2 * _CENTER_TOL + _LEARN_SLOPE * abs(advance)):
             return (vote,)
-        if station - s < _BIN_M:
+        if advance + _DISTANCE_ROUNDOFF_M < _BIN_M:
             return (*votes[:-1], (s, offset, stamp, frame.stamp_ns))
     return (*votes[-(_MAX_VOTES - 1):], vote)
 
 
 def _straight(route: _Route, votes: tuple, distance: float) -> dict | None:
     """Promote only sustained, slow, straight motion confirmed at distinct stations."""
-    if len(votes) < 5 or votes[-1][0] - votes[0][0] < distance:
+    if len(votes) < 5 or votes[-1][0] - votes[0][0] + _DISTANCE_ROUNDOFF_M < distance:
         return None
     data = np.asarray(votes)
     center, slope, scatter = _fit(data[:, :2])
@@ -247,13 +256,20 @@ class Estimator:
         self._frame: _Frame | None = None
         self._pending: dict[int, _Proposal] = {}
         self._now = self._first = self._last = 0
+        self._raw_ns = self._arrival_ns = 0
+        self._header_clock = False
         self.time_source = ""
         self.sync_delta_ms: float | None = None
         self._restore(None)
 
+    @property
+    def unresolved(self) -> bool:
+        """Only an independently confirmed challenge supplies a capture location."""
+        return self.unresolved_at is not None
+
     def _restore(self, seed: dict | None) -> None:
         """Reset estimator state, retaining only evidence echoed by the controller."""
-        self.unresolved = False
+        self.unresolved_at: list[float] | None = None
         self._prior = self._history = seed
         self._track = Track()
         self._bins: dict[int, np.ndarray] = {}
@@ -295,22 +311,40 @@ class Estimator:
 
     def push(self, state: dict) -> None:
         """Append raw odometry and fence state changes, including in-flight detections."""
-        self._now = int(state["now_ns"])
+        now = int(state["now_ns"])
+        arrival = int(state.get("raw_arrival_ns", 0))
+        # A host rewind starts a new image timeline, even on a repeated raw packet.
+        rewind = now < self._now or 0 < arrival < self._arrival_ns
+        self._now = now
+        if arrival > 0:
+            self._arrival_ns = arrival
         epoch = (state["task"], state["segment"], state["generation"], state["session"],
                  state["revision"], state["known"], state["corrected"])
         seed = state.get("seed")
+        if seed and seed["stamp_ns"] > now:
+            seed = None
         endpoints = (*state["start"], *state["goal"])
-        if epoch != self._epoch or endpoints != self._endpoints:
-            # A map waypoint may be retargeted without an extnav revision. Raw bins
-            # stay fixed; only express them on the new segment when fitting.
+        reset = rewind or epoch != self._epoch
+        if reset or endpoints != self._endpoints:
+            # A map retarget can change station coordinates without changing revision.
+            route = _Route.from_state(state) if state["known"] and state["session"] else None
+            reset = reset or (route is not None and not route.same_basis(self._route))
             self._endpoints = endpoints
-            self._votes = self._alternate = ()  # Station coordinates changed.
-            self._route = _Route.from_state(state) if state["known"] and state["session"] else None
-        if epoch != self._epoch:
+            self._route = route
+        if reset:
+            if rewind or epoch != self._epoch:
+                self._poses.clear()
+                self._last = 0
+                if not rewind:
+                    self._raw_ns = 0
+                if self._epoch is None or epoch[0] != self._epoch[0]:
+                    self._header_clock = False
+            elif not self.require_ack:
+                seed = self._history
+            # Drop old station votes and pending snapshots together. A delayed echo
+            # can still supply raw geometry, never votes expressed in the old basis.
             self._epoch = epoch
             self._first = self._now
-            self._last = 0
-            self._poses.clear()
             self._frame = None
             if self._route is not None:
                 self._bin_axis = self._route.axes[0]
@@ -323,33 +357,43 @@ class Estimator:
         stamp = int(state["raw_ns"])
         # A control tick can forward the same raw sample many times. It must
         # never refresh a pose by giving it the current tick's timestamp.
-        if self._poses and stamp <= self._poses[-1][0]:
+        if stamp <= self._raw_ns or arrival <= 0:
             return
         raw = np.asarray(state["raw"], dtype=float)
         q = np.asarray(state["xyzw"], dtype=float)
-        if stamp > 0 and np.isfinite(raw).all() and abs(q @ q - 1) < 0.003:
-            self._poses.append((stamp, int(state.get("raw_arrival_ns", 0)), raw, q))
+        if np.isfinite(raw).all() and abs(q @ q - 1) < 0.003:
+            # A good pair can correct an initial outlier. Neither a later jump nor
+            # an empty history after a rewind can turn a shared clock into a boot clock.
+            self._header_clock |= abs(stamp - arrival) <= _EPOCH_NS
+            self._raw_ns = stamp
+            self._poses.append((stamp, arrival, raw, q))
 
     def _pose(self, stamp: int) -> tuple[np.ndarray, np.ndarray]:
         """Use compatible sensor stamps, or actual historical receipt times for boot clocks."""
-        header = any(abs(sample[0] - stamp) <= _EPOCH_NS for sample in reversed(self._poses))
+        # Unlike generic odometry queries, images always use the host acquisition clock.
+        header = self._header_clock
         self.time_source = "header" if header else "arrival_history"
         index, limit = (0, _HEADER_NS) if header else (1, _ARRIVAL_NS)
+
+        def compatible(sample):
+            """Early delivery contradicts a shared clock. A genuine transport delay does not."""
+            if header:
+                return stamp - sample[1] <= _ARRIVAL_NS
+            return abs(sample[0] - sample[1]) > _EPOCH_NS
+
         before = after = None
         for sample in reversed(self._poses):
-            if sample[index] <= 0:
-                continue
             if sample[index] <= stamp:
                 before = sample
                 break
             after = sample
-        candidates = [s for s in (before, after) if s and abs(s[index] - stamp) <= limit]
-        if not candidates:
+        nearest = min((s for s in (before, after) if s), key=lambda s: abs(s[index] - stamp), default=None)
+        if not nearest or abs(nearest[index] - stamp) > limit or not compatible(nearest):
             raise ValueError("采集时刻缺少同步 raw 位姿")
-        nearest = min(candidates, key=lambda s: abs(s[index] - stamp))
         self.sync_delta_ms = abs(nearest[index] - stamp) * 1e-6
         raw, q = nearest[2:]
-        if before and after and after[index] - before[index] <= 2 * limit:
+        if (before and after and after[index] - before[index] <= 2 * limit and
+                compatible(before) and compatible(after)):
             fraction = (stamp - before[index]) / (after[index] - before[index])
             raw = before[2] + fraction * (after[2] - before[2])
             # Normalized short-arc interpolation avoids antipodal cancellation.
@@ -517,7 +561,7 @@ class Estimator:
 
     def update(self, detection: Detection) -> tuple[dict | None, str]:
         """Consume one predicted frame. Never reissue an old estimate for a missing line."""
-        self.unresolved = False
+        self.unresolved_at = None
         frame = self._frame
         if frame is None or frame.stamp_ns != detection.stamp_ns:
             return None, "无对应采集帧或基准已变更"
@@ -550,7 +594,8 @@ class Estimator:
                     # After a switch we cold-start inside the ordinary acquisition gate.
                     margin = 2 * max(self.tape_width_m, _CENTER_TOL)
                     if abs(offset) + margin >= prior or abs(offset) > .45:
-                        self.unresolved = True  # An independent challenger also passed the long fit.
+                        # Pair the FCU location with the exposure, not the later control tick.
+                        self.unresolved_at = frame.observed_at.tolist()
                         return None, "保留已确认直线"
                 anchor = None
             elif self._confirm or not self._history or frame.stamp_ns - self._history["stamp_ns"] > _CONFIRM_NS:

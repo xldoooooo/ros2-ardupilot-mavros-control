@@ -13,7 +13,8 @@ namespace
 constexpr double kSigmaFloor = .006;  // Radians, same floor as the metric estimator.
 constexpr double kMaxUncertainty = .16;  // Existing extension budget in metres.
 constexpr double kConflictTravel = 1.2;  // One more learning span after a disputed 2.4 m run.
-constexpr std::int64_t kContinuityNs = 350'000'000;  // Match the independent vote window.
+// At 1 m/s, 900 additions of .01 m through 9 m round by at most 900 * 2^-50 m.
+constexpr double kDistanceRoundoff = 1.e-12;  // Preserve an inclusive comparison, as in _straight.
 constexpr double kMaxSlope = .12;  // Same admissible direction as the straight-run fit.
 }
 
@@ -38,25 +39,27 @@ void TaskFrame::observe(const Geometry & g, bool ending)
   sigma_ = std::max(kSigmaFloor, g.sigma_rad);
 }
 
-void TaskFrame::challenge(const Input & in, bool unresolved)
+/** Accumulate displacement only between consecutive, fresh independent observations. */
+void TaskFrame::challenge(std::int64_t stamp_ns, const std::optional<Vec2> & position)
 {
-  // A dropped camera cannot extend a dispute. Count displacement only between fresh votes.
-  if (!anchor_ || !unresolved) {
+  if (!anchor_ || !position) {
     conflict_start_.reset();
     conflict_travel_ = 0.;
     return;
   }
-  if (!conflict_start_ || in.now_ns - last_conflict_ns_ > kContinuityNs) {
-    conflict_start_ = in.raw.head<2>();
+  if (!conflict_start_ || stamp_ns <= last_conflict_ns_ ||
+    stamp_ns - last_conflict_ns_ > kContinuityNs)
+  {
+    conflict_start_ = position;
   }
-  last_conflict_ns_ = in.now_ns;
-  conflict_travel_ = (in.raw.head<2>() - *conflict_start_).norm();
+  last_conflict_ns_ = stamp_ns;
+  conflict_travel_ = (*position - *conflict_start_).norm();
 }
 
 /** Fix the unobservable translation along the chain at its original odometric pivot.
  * The same physical point then gets the same correction from either direction.
  */
-Mapping TaskFrame::project(const Input & in, const Vec2 & axis) const
+Mapping TaskFrame::project(const Input & in, const Vec2 & start, const Vec2 & axis) const
 {
   Mapping m;
   if (!anchor_) {return m;}
@@ -75,14 +78,14 @@ Mapping TaskFrame::project(const Input & in, const Vec2 & axis) const
   const Vec2 p = in.basis.point(anchor_->point) - pivot_;
   const double intercept = normal.dot(p) - s / c * axis.dot(p);
   m.rate = {c - 1., s};
-  m.origin = m.rate * axis.dot(in.start - pivot_);
-  m.origin.y() += intercept - normal.dot(in.start - pivot_);
+  m.origin = m.rate * axis.dot(start - pivot_);
+  m.origin.y() += intercept - normal.dot(start - pivot_);
   // Only the last independent anchor bounds extrapolation. Local or predicted pixels
   // cannot renew its support, and waiting at a waypoint does not consume distance.
   m.uncertainty = sigma_ * (in.raw.head<2>() - anchor_->point).norm();
   if (m.uncertainty >= kMaxUncertainty) {
     m.fault = "巡线任务坐标外推不确定度超限";
-  } else if (conflict_travel_ >= kConflictTravel) {
+  } else if (conflict_travel_ + kDistanceRoundoff >= kConflictTravel) {
     m.fault = "多段独立观测持续冲突，无法确认主线";
   }
   return m;

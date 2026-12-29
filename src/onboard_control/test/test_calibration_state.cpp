@@ -5,6 +5,7 @@
 #include <cmath>
 #include <limits>
 #include <gtest/gtest.h>
+#include <rclcpp/time.hpp>
 
 #include "onboard_control/calibration_run.hpp"
 #include "onboard_control/calibration_evidence.hpp"
@@ -66,9 +67,9 @@ TEST(CalibrationRun, FusedWindowIsTaskScopedAndStopRetainsRequestIdentity)
   run.observe_application(false, 9);
   run.observe_application(false, 8);
   EXPECT_TRUE(state.follow_fusion);
-  run.applied(40);
+  run.applied(t0, 40, 9, 6);
   EXPECT_FALSE(run.continues(true));
-  EXPECT_EQ(run.settle(t0 + 1s, true, {0., 0.}, 0., false, 0., 6), Settlement::Complete);
+  EXPECT_EQ(run.settle(t0 + 1s, true, {0., 0.}, 0., false, 0.), Settlement::Complete);
   run.stop();
   EXPECT_FALSE(run.active());
   EXPECT_FALSE(run.tracks("job-1"));
@@ -103,9 +104,9 @@ TEST(CalibrationRun, FusionDwellRestartsOnLossOrExcessReferenceMotion)
   run.started("job");
   run.observe_application(true, 8);
   EXPECT_TRUE(run.state().follow_fusion);
-  run.applied(20);
+  run.applied(t0, 20, 9, 6);
   const auto settle = [&](auto dt, bool fused, double x) {
-      return run.settle(t0 + dt, fused, {x, 0.}, 1., true, .125, 6);
+      return run.settle(t0 + dt, fused, {x, 0.}, 1., true, .125);
     };
   EXPECT_EQ(settle(1s, true, 1.), Settlement::Waiting);
   EXPECT_EQ(settle(2s, false, 1.), Settlement::Waiting);
@@ -196,6 +197,14 @@ TEST(CalibrationEvidence, FrozenJobRequiresServiceAndFinalBridgeAgreement)
   status.application_state = status.APPLICATION_APPLIED_STATUS;
   evidence.observe(status);
   EXPECT_TRUE(evidence.applied(run.state()));
+  for (auto * field : {&status.job_source_id, &status.service_odin_session_id,
+      &status.window_odin_session_id, &status.odin_session_id})
+  {
+    *field = "unrelated";
+    evidence.observe(status);
+    EXPECT_FALSE(evidence.applied(run.state()));
+    field->clear();
+  }
   for (auto flag : {&status.resources_released, &status.window_saved, &status.extnav_applied,
       &extnav.correction_valid, &extnav.final_sample_available, &extnav.final_sample_correction_valid})
   {
@@ -210,6 +219,28 @@ TEST(CalibrationEvidence, FrozenJobRequiresServiceAndFinalBridgeAgreement)
   evidence.observe(status);
   evidence.observe(extnav);
   EXPECT_FALSE(evidence.applied(run.state()));
+}
+
+/** A single mismatched status between ticks cannot leave a running dwell or replace its window. */
+TEST(CalibrationEvidence, OneInterruptedApplicationRequiresANewDwell)
+{
+  CalibrationRun run;
+  run.begin(t0, {"service", "session", 4}, 8, 15, 1);
+  run.started("job");
+  run.applied(t0 + 1s, 100, 9, 5);
+  const auto settle = [&run](auto dt) {
+      return run.settle(t0 + dt, true, {0., 0.}, 1., false, 0.);
+    };
+  EXPECT_EQ(settle(2s), Settlement::Waiting);
+  run.interrupt_fusion();
+  EXPECT_EQ(settle(4s), Settlement::Waiting);
+  EXPECT_EQ(run.state().stable_since, CalibrationRun::Time{});
+  EXPECT_EQ(run.state().applied_revision, 9U);
+  EXPECT_EQ(run.state().window_revision, 5U);
+  run.applied(t0 + 4s, 200, 9, 5);
+  EXPECT_EQ(settle(5s), Settlement::Waiting);
+  EXPECT_EQ(settle(6s - 1ns), Settlement::Waiting);
+  EXPECT_EQ(settle(6s), Settlement::Complete);
 }
 
 TEST(CalibrationEvidence, FusionKeepsDistinctAcquisitionAndReceiptBoundaries)
@@ -227,13 +258,15 @@ TEST(CalibrationEvidence, FusionKeepsDistinctAcquisitionAndReceiptBoundaries)
   EXPECT_FALSE(evidence.velocity_ready(samples.velocity_time + 1s + 1ns, 1.));
   CalibrationRun run;
   run.begin(t0, {"service", "session", 1}, 4, 15, 1);
-  run.applied(100);
+  const auto application = t0 + 1s;
+  run.applied(application, 100, 5, 2);
   VehicleKinematics vehicle;
   vehicle.position.x() = .25;
   vehicle.velocity.x() = .125;
-  CalibrationEvidence::Fcu fcu{vehicle, 0., t0 + 1ns, t0 + 1ns, true, true};
-  const auto fused = [&](auto age) {
-      return evidence.fused(samples.pose_time + age, run.state(), fcu, 1., .25, .125);
+  const LocalMeasurements<>::Evidence fresh{true, application + 1ns, application + 1ns, 101};
+  CalibrationEvidence::Fcu fcu{vehicle, 0., fresh, fresh};
+  const auto fused = [&](auto age, std::int64_t ros_now = 101) {
+      return evidence.fused(samples.pose_time + age, ros_now, run.state(), fcu, 1., .25, .125);
     };
   EXPECT_FALSE(fused(1ns));
   pose.header.stamp.nanosec = 101;
@@ -245,15 +278,107 @@ TEST(CalibrationEvidence, FusionKeepsDistinctAcquisitionAndReceiptBoundaries)
   evidence.observe(velocity);
   EXPECT_TRUE(fused(1s - 1ns));
   EXPECT_FALSE(fused(1s));
-  fcu.pose_time = t0;
-  EXPECT_FALSE(fused(1ns));
-  fcu.pose_time = t0 + 1ns;
-  fcu.velocity_time = t0;
-  EXPECT_FALSE(fused(1ns));
-  fcu.velocity_time = t0 + 1ns;
+  EXPECT_TRUE(fused(1ns, 1'000'000'101));
+  EXPECT_FALSE(fused(1ns, 1'000'000'102));
+  for (auto * sample : {&fcu.pose, &fcu.velocity}) {
+    // A callback may wait for the control lock until after application.
+    sample->entered = t0;
+    EXPECT_FALSE(fused(1ns));
+    sample->entered = application;
+    EXPECT_FALSE(fused(1ns));
+    *sample = fresh;
+    sample->source_ns = 100;
+    EXPECT_FALSE(fused(1ns));
+    sample->source_ns = 1'000'000'101;
+    EXPECT_TRUE(fused(1ns));
+    sample->source_ns = 1'000'000'102;
+    EXPECT_FALSE(fused(1ns));
+    sample->source_ns.reset();
+    EXPECT_TRUE(fused(1ns));
+    *sample = fresh;
+  }
   velocity.twist.linear.x = -.125;
   evidence.observe(velocity);
   EXPECT_FALSE(fused(1ns));
+}
+
+/** Rejected old deliveries must not refresh or move the physical calibration anchor. */
+TEST(CalibrationEvidence, OnlyAdvancingRawSamplesRefreshTheHold)
+{
+  CalibrationEvidence evidence;
+  const auto offer = [&evidence](std::int64_t stamp, double x, std::int64_t arrival,
+    CalibrationRun::Time received, bool anchored = false) {
+      auto raw = std::make_shared<nav_msgs::msg::Odometry>();
+      raw->header.frame_id = "odom";
+      raw->child_frame_id = "fcu";
+      raw->header.stamp = rclcpp::Time(stamp);
+      raw->pose.pose.orientation.w = 1.;
+      raw->pose.pose.position.x = x;
+      evidence.observe(raw, arrival, received, anchored);
+    };
+  const auto & samples = evidence.samples();
+  // Use a genuine separate epoch for duplicate handling. The exact 5 s boundary is tested below.
+  constexpr std::int64_t arrival = 15'000'000'001;
+  offer(10'000'000'000, 0., arrival, t0);
+  const auto initial = samples.raw_time;
+  for (const auto stamp : {10'000'000'000LL, 9'900'000'000LL, 9'500'000'000LL}) {
+    offer(stamp, .13, 15'002'500'000, t0 + 2500us);
+    EXPECT_EQ(samples.raw_time, initial);
+    EXPECT_EQ(samples.raw_arrival_ns, arrival);
+    EXPECT_EQ(samples.raw->pose.pose.position.x, 0.);
+    const auto input = evidence.raw_observation(t0 + 2500us, 15'002'500'000, .5);
+    EXPECT_EQ(input.repeated_jump, stamp == 10'000'000'000LL);
+    EXPECT_EQ(input.raw_valid, stamp == 10'000'000'000LL);
+  }
+  offer(10'002'500'000, .01, 15'010'000'000, t0 + 10ms);
+  EXPECT_EQ(samples.raw->pose.pose.position.x, .01);
+  EXPECT_EQ(samples.raw_arrival_ns, 15'010'000'000);
+  // A late rollback at the exact deadline and a duplicate after it cannot restart a clock.
+  offer(1'000'000'000, .02, 17'010'000'000, t0 + 2010ms);
+  offer(10'002'500'000, .03, 17'011'000'000, t0 + 2011ms);
+  EXPECT_EQ(samples.raw->pose.pose.position.x, .01);
+  // A held reference cannot outlive its device clock and follow a different origin.
+  offer(0, .13, 17'011'000'001, t0 + 2011ms + 1ns, true);
+  offer(1'000'000'000, .26, 17'011'000'002, t0 + 2011ms + 2ns, true);
+  EXPECT_EQ(samples.raw->pose.pose.position.x, .01);
+  EXPECT_EQ(samples.raw_time, t0 + 10ms);
+  offer(1'000'000'000, .04, 17'012'000'000, t0 + 2012ms);
+  EXPECT_EQ(samples.raw->pose.pose.position.x, .04);
+  // Retain the unstamped protocol outside the hold and on a purely unstamped feed.
+  offer(0, .05, 17'013'000'000, t0 + 2013ms);
+  offer(0, .06, 17'014'000'000, t0 + 2014ms, true);
+  EXPECT_EQ(samples.raw->pose.pose.position.x, .06);
+}
+
+/** A malformed frame between callbacks cannot downgrade the last valid source clock. */
+TEST(CalibrationEvidence, InvalidFrameCannotReplaceTheHeldClock)
+{
+  CalibrationEvidence evidence;
+  const auto & samples = evidence.samples();
+  const auto offer = [&](const char * frame, std::int64_t stamp, int elapsed_ms) {
+      auto raw = std::make_shared<nav_msgs::msg::Odometry>();
+      raw->header.frame_id = frame;
+      raw->child_frame_id = "fcu";
+      raw->header.stamp = rclcpp::Time(stamp);
+      raw->pose.pose.orientation.w = 1.;
+      raw->pose.pose.position.x = elapsed_ms ? .13 : 0.;
+      evidence.observe(raw, 10'000'000'000 + elapsed_ms * 1'000'000,
+        t0 + std::chrono::milliseconds(elapsed_ms), true);
+    };
+  offer("odom", 10'000'000'000, 0);
+  offer("other", 0, 1);
+  EXPECT_FALSE(evidence.raw_observation(t0 + 1ms, 10'001'000'000, .5).raw_valid);
+  for (const auto stamp : {0LL, 9'800'000'000LL}) {
+    offer("odom", stamp, 2);
+    EXPECT_EQ(samples.raw_time, t0);
+    EXPECT_EQ(samples.raw_arrival_ns, 10'000'000'000);
+    EXPECT_EQ(samples.raw->pose.pose.position.x, 0.);
+  }
+  offer("other", 130'000'000'000, 3);
+  offer("odom", 10'004'000'000, 4);
+  EXPECT_TRUE(evidence.raw_observation(t0 + 4ms, 10'004'000'000, .5).raw_valid);
+  EXPECT_EQ(samples.raw_time, t0 + 4ms);
+  EXPECT_EQ(samples.raw->pose.pose.position.x, .13);
 }
 
 TEST(CalibrationEvidence, RawClockAndBasisPreserveIndependentLimits)
@@ -279,6 +404,20 @@ TEST(CalibrationEvidence, RawClockAndBasisPreserveIndependentLimits)
   EXPECT_FALSE(evidence.raw_observation(samples.raw_time + 1s + 1ns, 12'000'000'000, 1.).raw_valid);
   EXPECT_FALSE(evidence.raw_observation(samples.raw_time, 6'000'000'000, 1.).raw_valid);
   EXPECT_FALSE(evidence.raw_observation(samples.extnav_time + 3s + 1ns, 12'000'000'000, 1.).basis.known);
+  // Ageing by a control tick cannot turn a stale host-clock sample into device uptime or vice versa.
+  raw = std::make_shared<nav_msgs::msg::Odometry>(*raw);
+  raw->header.stamp = rclcpp::Time(6'999'999'999);
+  evidence.observe(raw, 12'000'000'000);
+  EXPECT_TRUE(evidence.raw_observation(samples.raw_time + 10ms, 12'010'000'000, .5).raw_valid);
+  raw = std::make_shared<nav_msgs::msg::Odometry>(*raw);
+  raw->header.stamp.sec = 7;
+  raw->header.stamp.nanosec = 0;
+  evidence.observe(raw, 12'000'000'000);
+  EXPECT_FALSE(evidence.raw_observation(samples.raw_time + 10ms, 12'010'000'000, .5).raw_valid);
+  raw = std::make_shared<nav_msgs::msg::Odometry>(*raw);
+  raw->header.stamp = rclcpp::Time(17'000'000'001);
+  evidence.observe(raw, 12'000'000'000);
+  EXPECT_TRUE(evidence.raw_observation(samples.raw_time + 10ms, 12'010'000'000, .5).raw_valid);
 }
 
 TEST(CalibrationHold, FrameChangesKeepTheAnchorAndOnlyRebaseOnTheFirstTransfer)

@@ -105,6 +105,8 @@ from tests import run
         ("tests/video/test_camera_processes.py", {"tests/video/test_camera_processes.py"}),
         ("tests/test_camera_service.py", {"video"}),
         ("tests/test_ros_controller.py", {"flight", "waypoints"}),
+        ("tests/support/tracking_profile.cpp", {"tests/flight/replay_tracking.py"}),
+        ("tests/support/line_timeline.cpp", {"line-samples"}),
         ("README.md", set()),
         ("scripts/lib/runtime_common.bash", {"runtime", "flight", "video", "correction"}),
         ("scripts/onboard/components/start_link.sh", {"runtime", "flight", "video", "correction"}),
@@ -149,6 +151,7 @@ def test_line_changes_include_shared_camera_consumers(path):
             "tests/flight/test_line_executor.py::test_synthetic_vision_proposal_round_trips_through_controller",
             "tests/waypoints/test_line_geometry.py",
             "tests/waypoints/test_line_worker.py",
+            "tests/waypoints/test_line_timeline.py",
             "tests/correction/test_shared_camera.py",
             "tests/visual_simulation/test_line.py::test_replay_confirmed_geometry_and_source_link",
         }

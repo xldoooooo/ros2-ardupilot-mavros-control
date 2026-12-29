@@ -48,9 +48,11 @@ void CalibrationRun::begin(Time now, Window window, std::uint64_t base_revision,
   state_.session = std::move(window.session);
   state_.window_revision = window.revision;
   state_.base_revision = base_revision;
+  state_.applied_revision = 0;
   state_.source = "onboard-calibration-" + std::to_string(stamp);
   state_.job.clear();
   state_.follow_fusion = false;
+  state_.application_time = {};
   state_.application_stamp = 0;
   state_.stable_since = {};
   state_.detail = "航点 " + std::to_string(point) + " 自动校准：申请独占";
@@ -116,18 +118,34 @@ void CalibrationRun::observe_application(bool applying, std::uint64_t revision)
   if (applying || revision != state_.base_revision) {state_.follow_fusion = true;}
 }
 
-void CalibrationRun::applied(std::int64_t stamp)
+/** Fence both FCU streams when the terminal job and frozen bridge sample first agree. */
+void CalibrationRun::applied(Time observed, std::int64_t stamp,
+  std::uint64_t revision, std::uint64_t window)
 {
   state_.stage = CalibrationStage::kFusion;
+  state_.applied_revision = revision;
+  state_.window_revision = window;
+  state_.application_time = observed;
   state_.application_stamp = stamp;
   state_.detail = "自动校准已应用，等待本次修正后的飞控融合输出与悬停稳定";
 }
 
+/** Keep the original job and revisions. Restoration requires fresh inputs and a full dwell. */
+void CalibrationRun::interrupt_fusion()
+{
+  if (state_.stage != CalibrationStage::kFusion) {return;}
+  state_.stable_since = {};
+  state_.application_time = {};
+}
+
 /** The frame can translate despite near-zero velocity. Check the same dwell for line joins. */
 CalibrationRun::Settlement CalibrationRun::settle(Time now, bool fused, const Eigen::Vector2d & reference,
-  double hold_seconds, bool check_motion, double join_speed, std::uint64_t window_revision)
+  double hold_seconds, bool check_motion, double join_speed)
 {
-  if (!fused) {state_.stable_since = {}; return Settlement::Waiting;}
+  if (!fused || state_.application_time == Time{}) {
+    state_.stable_since = {};
+    return Settlement::Waiting;
+  }
   if (state_.stable_since == Time{}) {
     state_.stable_since = now;
     fusion_start_ = reference;
@@ -138,7 +156,7 @@ CalibrationRun::Settlement CalibrationRun::settle(Time now, bool fused, const Ei
     state_.stable_since = {};
     return Settlement::Settling;
   }
-  previous_ = Window{state_.instance, state_.session, window_revision};
+  previous_ = Window{state_.instance, state_.session, state_.window_revision};
   state_.detail = "自动校准完成，飞控已融合；后续绝对航点保持不变";
   return Settlement::Complete;
 }

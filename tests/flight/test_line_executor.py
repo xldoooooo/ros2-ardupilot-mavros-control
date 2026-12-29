@@ -8,8 +8,9 @@ from pathlib import Path
 
 import pytest
 
-from tests.support.avoidance_node import avoidance_node
+from tests.support.avoidance_node import avoidance_node, _issued_acceleration, tracking_ages
 from tests.support.calibration_node import calibration_node, execute, point
+from tests.support.navigation_node import navigation_node, navigation_process_settings
 
 pytestmark = pytest.mark.integration
 DOUBLE = Path(__file__).resolve().parents[1] / "support" / "line_worker.py"
@@ -134,6 +135,138 @@ def test_mapped_arrival_and_final_hold_share_the_same_target(calibration_node, w
                         r.status == CommandResult.STATUS_SUCCEEDED for r in h.results))
     h.until(lambda: not h.status[-1].line_follow_detail)
     assert h.status[-1].target_position.y == pytest.approx(.20, abs=.001)
+    assert not h.land_calls
+
+
+@pytest.mark.parametrize("avoidance_node", [dict(WORKER, waypoint_tolerance=.01)], indirect=True)
+def test_map_line_reaches_the_accepted_leg_only_inside_the_live_target(
+        navigation_node, worker_files, monkeypatch):
+    """A 2.5 mm lateral wobble must settle. A live 20 mm longitudinal miss must still block."""
+    import numpy as np
+    from guided_interfaces.msg import CommandResult
+    from nav_msgs.msg import Odometry
+
+    h = navigation_node
+    # The double supplies a confirmed raw Y=.20 tape. Its map origin is (.06, -.03, .05).
+    tape_y = .17
+    pose = h.pubs["local_position/pose"]
+    publish_pose = pose.publish
+    extnav = next(pub for pub in h.node.publishers if pub.topic_name == "/extnav/correction_status")
+    publish_extnav = extnav.publish
+    raw = h.node.create_publisher(Odometry, "/odin1/odometry_highfreq", 10)
+
+    def measured(message):
+        """Supply both measurements of the same synthetic motion, in their own frames."""
+        message.pose.position.y = tape_y
+        publish_pose(message)
+        odom = Odometry()
+        odom.header.stamp = h.node.get_clock().now().to_msg()
+        odom.header.frame_id, odom.child_frame_id = "odom", "fcu"
+        p = odom.pose.pose.position
+        p.x, p.y, p.z = h.position_x - .06, tape_y + .03, h.height - .05
+        odom.pose.pose.orientation.w = 1.
+        raw.publish(odom)
+
+    def identity(message):
+        """Specify the raw horizontal mode required independently by the line consumer."""
+        message.horizontal_reference_mode = message.final_sample_reference_mode
+        publish_extnav(message)
+
+    monkeypatch.setattr(pose, "publish", measured)
+    monkeypatch.setattr(extnav, "publish", identity)
+    (worker_files / "mode").write_text("confirmed")
+    h.height = 1.2
+    h.translation[1] += tape_y
+    h.map_ready()
+    h.state.armed = True
+    h.until(lambda: h.status[-1].armed)
+    assert h.execute_navigation(strategy=3).accepted
+    h.until(lambda: "巡线观测" in h.status[-1].line_follow_detail)
+    first_output = len(h.attitudes)
+    samples = h.tracking_samples()
+    misses = h.status[-1].deadline_miss_count
+    h.translation[0] += .02
+    origin = h.translation[1]
+    start = time.monotonic()
+
+    def advance():
+        """Keep the live transform moving through the end of the original reference."""
+        elapsed = time.monotonic() - start
+        h.translation[1] = origin + (.0025 if int(elapsed * 2) % 2 else 0.)
+        h.position_x = min(4., elapsed)
+        h.velocity_x = 1. if h.position_x < 4. else 0.
+        h.spin(.02)
+
+    while time.monotonic() - start < 5.:
+        advance()
+    assert not any(r.final and r.command == "waypoints" for r in h.results)
+    h.translation[0] -= .02
+    restored = time.monotonic()
+    while time.monotonic() - restored < 2. and not any(
+            r.final and r.command == "waypoints" for r in h.results):
+        advance()
+    stamps = [m.header.stamp.sec * 1_000_000_000 + m.header.stamp.nanosec
+              for m in h.attitudes[first_output:]]
+    assert len(stamps) > 1
+    gaps = np.diff(stamps) * 1.e-6
+    print("line map recovery_s", time.monotonic() - restored, "outputs", len(stamps),
+          "p50,p95,p99,max_ms", np.percentile(gaps, [50, 95, 99, 100]),
+          "deadline_delta", h.status[-1].deadline_miss_count - misses, tracking_ages(samples))
+    assert [r.status for r in h.results if r.final and r.command == "waypoints"] == [
+        CommandResult.STATUS_SUCCEEDED]
+    assert not h.mode_calls
+
+
+@pytest.mark.parametrize("avoidance_node", [dict(WORKER, waypoint_tolerance=.10)], indirect=True)
+def test_closed_loop_reaches_the_tape_after_losing_pixels(calibration_node, worker_files, monkeypatch):
+    """Feed actuator outputs back through an ideal point mass. No vehicle or camera is used."""
+    import numpy as np
+    from guided_interfaces.msg import CommandResult
+
+    h = calibration_node
+    basis(h)
+    (worker_files / "mode").write_text("moving")
+    velocity = np.zeros(3)
+    position = np.array([0., 0., h.height])
+    pub = h.pubs["local_position/velocity_local"]
+    publish = pub.publish
+
+    def measured(message):
+        """Report the lateral velocity omitted by the original straight-line harness."""
+        message.twist.linear.y = velocity[1]
+        publish(message)
+
+    monkeypatch.setattr(pub, "publish", measured)
+    first = processed = len(h.attitudes)
+    samples = h.tracking_samples()
+    misses = h.status[-1].deadline_miss_count
+    dt = .01  # Fixed 100 Hz ideal attitude response. Measure DDS timing separately.
+    assert submit(h, [point(3.2, calibration=False)], generator=2).accepted
+    deadline = time.monotonic() + 15.
+    while time.monotonic() < deadline and not any(r.final and r.command == "waypoints" for r in h.results):
+        h.spin(.005)
+        for message in h.attitudes[processed:]:
+            acceleration = np.asarray(_issued_acceleration(message))
+            position += dt * velocity + .5 * dt**2 * acceleration
+            velocity += dt * acceleration
+            processed += 1
+        h.position_x, h.position_y, h.height = map(float, position)
+        h.velocity_x, h.velocity_z = float(velocity[0]), float(velocity[2])
+        h.raw_xy = (h.position_x, h.position_y)
+    events = (worker_files / "events").read_text()
+    errors = [np.hypot(s.target_position.x - s.position.x, s.target_position.y - s.position.y)
+              for s in h.status if s.line_follow_detail]
+    gaps = np.diff([m.header.stamp.sec * 1_000_000_000 + m.header.stamp.nanosec
+                    for m in h.attitudes[first:]]) * 1.e-6
+    assert errors and gaps.size
+    print("feedback", events, "position", position, "speed", np.linalg.norm(velocity),
+          "horizontal RMS,peak", np.sqrt(np.mean(np.square(errors))), max(errors),
+          "outputs", len(gaps) + 1, "p50,p95,p99,max_ms", np.percentile(gaps, [50, 95, 99, 100]),
+          "deadline_delta", h.status[-1].deadline_miss_count - misses, tracking_ages(samples))
+    assert [r.status for r in h.results if r.final and r.command == "waypoints"] == [
+        CommandResult.STATUS_SUCCEEDED]
+    assert "anchor" in events and "blind" in events and events.index("anchor") < events.index("blind")
+    assert np.linalg.norm(position - [3.2, .15, 1.]) < .10
     assert not h.land_calls
 
 

@@ -86,6 +86,7 @@ CHECKS = {
     "line-samples": (
         "tests/flight/test_line_executor.py::test_synthetic_vision_proposal_round_trips_through_controller",
         "tests/waypoints/test_line_geometry.py", "tests/waypoints/test_line_worker.py",
+        "tests/waypoints/test_line_timeline.py",
         "tests/visual_simulation/test_line.py::test_replay_confirmed_geometry_and_source_link",
     ),
     "route-upload": (
@@ -104,6 +105,8 @@ CHECKS = {
         "tests/flight/test_tag_search_executor.py::test_observe_before_motion_and_recheck_new_frames",
     ),
 }
+# 只由显式回放使用的输入直接选择其消费者，不把回放混入常规业务组或专项。
+REPLAY_INPUTS = {"tests/support/tracking_profile.cpp": "tests/flight/replay_tracking.py"}
 # 执行器/映射的契约测试单独运行，不用产品全量测试替代选择器验证。
 SELF_TESTS = ("tests/test_selection.py", "tests/test_build_native.py", "tests/test_architecture_audit.py",
               "tests/test_architecture_boundaries.py")
@@ -342,6 +345,7 @@ RULES = {
     "tests/support/correction_node.py": ("correction",),
     "tests/support/line_worker.py": ("flight",),
     "tests/support/line_geometry.py": ("line-samples", "shared-camera"),
+    "tests/support/line_timeline.cpp": ("line-samples",),
     "tests/support/navigation_node.py": ("flight",),
     "tests/support/stack_processes.py": ("runtime", "video", "correction"),
     "tests/support/publish_delay.py": ("flight",),

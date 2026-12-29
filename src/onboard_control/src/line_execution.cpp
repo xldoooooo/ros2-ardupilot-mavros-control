@@ -22,14 +22,13 @@ line::Input OnboardControlNode::line_input(const SteadyTime & now) const
   input.task = line_run_.task();
   input.segment = waypoint_task_.number();
   input.ground_z = line_ground_z_;
-  const auto xy = [](const auto & point) -> line::Vec2 {
-      const auto & p = point.position;
-      return {p.x, p.y};
-    };
-  // The previous immutable waypoint defines the line, not the shifted physical hover after fusion.
-  const auto * previous = waypoint_task_.previous();
-  input.start = previous ? xy(*previous) : line_run_.start();
-  input.goal = xy(*waypoint_task_.current());
+  const auto live = projected_waypoint_goal();
+  input.start = live.line_start;
+  input.goal = live.position.head<2>();
+  if (waypoint_task_.has_map_source()) {
+    const auto & accepted = segment_.accepted_goal();
+    input.follow(accepted.line_start, accepted.position.head<2>());
+  }
   return input;
 }
 

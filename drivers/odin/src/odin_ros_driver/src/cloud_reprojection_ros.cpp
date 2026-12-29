@@ -23,7 +23,6 @@ limitations under the License.
 #ifdef ROS2
     #include <functional>
     #include <yaml-cpp/yaml.h>
-    #include <rcpputils/filesystem_helper.hpp>
 #else
     #include <boost/bind.hpp>
 #endif
@@ -45,16 +44,6 @@ static bool fileExists(const std::string& filename) {
 }
 
 #ifdef ROS2
-// Helper function to get package source directory for ROS2
-static std::string get_package_source_directory() {
-    std::string current_file = __FILE__;
-    size_t pos = current_file.find("/src/cloud_reprojection_ros.cpp");
-    if (pos != std::string::npos) {
-        return current_file.substr(0, pos);
-    }
-    return "";
-}
-
 // ==================== ROS2 Implementation ====================
 
 CloudReprojectionRosNode::CloudReprojectionRosNode(const rclcpp::NodeOptions& options)
@@ -254,12 +243,10 @@ int main(int argc, char** argv)
 
     auto temp_node = std::make_shared<rclcpp::Node>("cloud_reprojection_check");
     
-    // Check if reprojection is enabled from control_command.yaml
-    std::string package_path = get_package_source_directory();
-    const std::string config_file = temp_node->declare_parameter<std::string>(
-        "config_file", odin_ros_driver::GetProjectConfigDir(package_path) + "/odin/odom.yaml");
-    
     try {
+        const auto package_path = odin_ros_driver::GetOdinPackageDir();
+        const auto config_file = temp_node->declare_parameter<std::string>(
+            "config_file", odin_ros_driver::GetProjectConfigDir(package_path) + "/odin/odom.yaml");
         YAML::Node config = YAML::LoadFile(config_file);
         std::cout << "config: " << config_file << std::endl;
         if (!config["register_keys"] || !config["register_keys"]["sendreprojection"]) {

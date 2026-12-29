@@ -12,7 +12,9 @@ namespace
 {
 // A short visible strip cannot constrain the direction at the far end of a route.
 constexpr double kMinimumSpan = 0.45;
+constexpr double kMinimumLeg = .02;  // Minimum horizontal length for a direction, in metres.
 constexpr double kMinimumPositionQuality = 0.5;
+constexpr double kMaxCaptureDistance = .55;  // Plausible motion between exposure and receipt in metres.
 constexpr double kMaxAngle = 25. * 3.141592653589793 / 180.;
 // Leave margin for the axis servo to brake. These limits apply to the addition, not the generator.
 constexpr double kMaxShift = 0.22;  // Unconfirmed correction around the last verified station.
@@ -54,7 +56,7 @@ bool plausible(const Geometry & g, const Input & in, const Vec2 & axis)
     }
   }
   // Reject impossible camera locations or an unrelated, remote parallel stripe.
-  return (g.observed_at - in.raw.head<2>()).norm() <= 0.55 &&
+  return (g.observed_at - in.raw.head<2>()).norm() <= kMaxCaptureDistance &&
          std::abs((g.point - g.observed_at).dot(left(g.direction))) < 0.60;
 }
 }  // namespace
@@ -70,9 +72,25 @@ void Reference::invalidate()
   ++generation_;
 }
 
+/** Fence pending images and conflict votes without discarding a confirmed raw line. */
+void Reference::begin_interval(std::int64_t now_ns)
+{
+  ++generation_;
+  first_ns_ = now_ns;
+  frame_ns_ = 0;
+  frame_.challenge(0, {});
+  reason_ = "等待新帧";
+}
+
 /** A bridge revision alone never breaks raw continuity. Unknown or reset odometry does. */
 void Reference::observe_raw(const RawObservation & in)
 {
+  // A host rewind can reuse an old exposure stamp while the sensor clock still advances.
+  if (in.now_ns < last_tick_ns_ || (in.raw_arrival_ns > 0 && in.raw_arrival_ns < last_receipt_ns_)) {
+    begin_interval(in.now_ns);
+  }
+  last_tick_ns_ = in.now_ns;
+  if (in.raw_arrival_ns > 0) {last_receipt_ns_ = in.raw_arrival_ns;}
   if (in.raw_ns != raw_ns_) {last_progress_ns_ = in.now_ns;}
   const bool valid = in.raw_valid && in.raw_ns > 0 && in.raw.allFinite() &&
     in.now_ns - last_progress_ns_ <= 500'000'000 &&
@@ -86,8 +104,7 @@ void Reference::observe_raw(const RawObservation & in)
   const double seconds = (in.raw_ns - raw_ns_) * 1.e-9;
   // Allow normal translation, yaw and timestamp quantization; reject a discontinuous raw origin.
   if (valid_raw_ && (session_ != in.basis.session || seconds < 0. || seconds > .50 ||
-    (in.raw - last_raw_).norm() > .12 + 3. * seconds ||
-    in.attitude.angularDistance(last_attitude_) > .30 + 4. * seconds))
+    in.repeated_jump || in.jumped_from(last_raw_, last_attitude_, seconds)))
   {
     invalidate();
   }
@@ -108,8 +125,12 @@ void Reference::prepare(Input & in)
 {
   observe_raw(in);
   const Vec2 delta = in.goal - in.start;
-  const Vec2 axis = delta.norm() > .02 ? Vec2(delta.normalized()) : Vec2::Zero();
+  const double length = delta.norm();
+  const Vec2 axis = std::isfinite(length) && length > kMinimumLeg ? Vec2(delta / length) : Vec2::Zero();
   const bool changed = task_ != in.task || segment_ != in.segment;
+  // A new origin or direction invalidates old station coordinates even on the same leg.
+  const bool turned = !axis_.isApprox(axis);
+  const bool retargeted = !changed && (start_ != in.start || turned);
   if (changed) {
     if (task_ != in.task || in.segment != segment_ + 1 ||
       std::abs(axis_.dot(axis)) < .99939 || std::abs(left(axis_).dot(in.start - start_)) > .025)
@@ -123,25 +144,32 @@ void Reference::prepare(Input & in)
     segment_ = in.segment;
     along_ = lateral_ = {};
     ending_ = false;
+  } else if (turned) {
+    // Keep the physical correction continuous across accepted same-leg turns.
+    // A zero axis has no signed components and cannot carry them through a degenerate leg.
+    const auto reproject = [&](double & along, double & lateral) {
+        const Vec2 world = axis_ * along + left(axis_) * lateral;
+        along = axis.dot(world);
+        lateral = left(axis).dot(world);
+      };
+    reproject(along_.position, lateral_.position);
+    reproject(along_.speed, lateral_.speed);
+    reproject(along_.acceleration, lateral_.acceleration);
   }
   start_ = in.start;
   axis_ = axis;
   const bool known = valid_raw_ && in.basis.known && in.basis.origin.allFinite() &&
     (!in.basis.corrected || (std::isfinite(in.basis.yaw) && in.basis.translation.allFinite())) &&
     in.start.allFinite() && in.goal.allFinite() && axis_.squaredNorm() > .99 && std::isfinite(in.ground_z);
-  if (changed || known != known_ || revision_ != in.basis.revision) {
-    ++generation_;
-    first_ns_ = in.now_ns;
-    frame_ns_ = 0;
-    frame_.challenge(in, false);
-    reason_ = "等待新帧";
+  if (changed || retargeted || known != known_ || revision_ != in.basis.revision) {
+    begin_interval(in.now_ns);
   }
   known_ = known;
   revision_ = in.basis.revision;
   in.generation = generation_;
   in.basis.known = known;
   if (changed && known) {
-    const auto mapping = frame_.project(in, axis_);
+    const auto mapping = frame_.project(in, start_, axis_);
     along_.position = mapping.origin.x();
     lateral_.position = mapping.origin.y();
   }
@@ -214,9 +242,22 @@ Adjustment Reference::apply(
     {
       reason_ = "过期、乱序或基准不匹配";
     } else {
-      frame_ns_ = obs.stamp_ns;
       reason_ = obs.reason;
-      frame_.challenge(in, obs.unresolved);
+      // Explain an observed gap in the existing diagnostic. Never block straight fallback.
+      if (!obs.geometry && !obs.unresolved && frame_ns_ && obs.stamp_ns - frame_ns_ > kContinuityNs) {
+        reason_ += " · 采集间隔超过 " + std::to_string(kContinuityNs / 1'000'000) + " ms，无法连续确认";
+      }
+      frame_ns_ = obs.stamp_ns;
+      if (obs.unresolved && !obs.unresolved_at) {
+        // Older workers only carried a boolean. Keep their receipt time and position paired.
+        frame_.challenge(in.now_ns, in.raw.head<2>());
+      } else if (obs.unresolved && obs.unresolved_at->allFinite() &&
+        (*obs.unresolved_at - in.raw.head<2>()).norm() <= kMaxCaptureDistance)
+      {
+        frame_.challenge(obs.stamp_ns, obs.unresolved_at);
+      } else {
+        frame_.challenge(0, {});
+      }
       if (obs.geometry && obs.geometry->stamp_ns == obs.stamp_ns &&
         plausible(*obs.geometry, in, axis_))
       {
@@ -231,15 +272,41 @@ Adjustment Reference::apply(
     }
   }
   out.reason = known_ ? reason_ : "等待连续 raw 与有效 extnav 基准";
-  const auto mapping = frame_.project(in, axis_);
+  const auto mapping = frame_.project(in, start_, axis_);
   out.mapped = frame_.active();
   out.uncertainty = mapping.uncertainty;
   // A position step is already at the endpoint. Estimate its lateral correction at the
   // actual station until braking, then settle to the same mapped endpoint as a profile.
-  const double current = (out.station - mapping.origin.x()) / (1. + mapping.rate.x());
-  out.task_offset = mapping.offset(step && !ending_ ? current : station);
-  const Vec2 endpoint = mapping.offset(axis_.dot(in.goal - start_));
-  out.goal += axis_ * endpoint.x() + normal * endpoint.y();
+  const auto offset_at = [&](const Mapping & map, double generated, double measured) {
+      const double current = (measured - map.origin.x()) / (1. + map.rate.x());
+      return map.offset(step && !ending_ ? current : generated);
+    };
+  out.task_offset = offset_at(mapping, station, out.station);
+  out.goal = mapping.endpoint(start_, in.goal, axis_);
+  out.observed_goal = out.goal;
+  if (in.observed) {
+    out.observed_goal = in.observed->goal;
+    // Keep the original live mapping and guard checks without driving the servo with TF noise.
+    if (frame_.active()) {
+      const auto & live = *in.observed;  // Reuse the same observation without copying the session string.
+      const Vec2 delta = live.goal - live.start;
+      if (!delta.allFinite() || delta.norm() <= kMinimumLeg) {
+        out.guard = true;
+        out.reason = "巡线任务坐标基准失效";
+        return out;
+      }
+      const Vec2 direction = delta.normalized();
+      const auto projection = frame_.project(in, live.start, direction);
+      const auto offset = offset_at(projection, direction.dot(nominal - live.start),
+        direction.dot(vehicle - live.start));
+      if (!projection.fault.empty() || std::abs(offset.y()) > kMaxTotal) {
+        out.guard = true;
+        out.reason = projection.fault.empty() ? "巡线参考超出验证范围" : projection.fault;
+        return out;
+      }
+      out.observed_goal = projection.endpoint(live.start, live.goal, direction);
+    }
+  }
   if (lost_frame_ || !mapping.fault.empty() || std::abs(out.task_offset.y()) > kMaxTotal) {
     out.guard = true;
     out.reason = lost_frame_ ? "巡线任务原始定位不连续" :

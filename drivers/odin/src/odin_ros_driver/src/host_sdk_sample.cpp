@@ -24,6 +24,7 @@ limitations under the License.
 #include <atomic>
 #include <condition_variable>
 #include <mutex>
+#include <shared_mutex>
 #include <memory>
 #include <opencv2/opencv.hpp>
 #include <deque> 
@@ -191,7 +192,10 @@ char driver_start_time[32];
 #ifdef ROS2
 // Navigation evidence belongs to one driver process and one hardware connection.
 static std::mutex navigation_mutex;
-static uint64_t navigation_connection = 0;
+// Change connections between odometry publications without serializing the streams against each other.
+static std::shared_mutex odometry_connection_mutex;
+// The SDK can recycle a handle; the callback cookie identifies the registration instead.
+static std::atomic<std::uintptr_t> navigation_connection{0};
 // Only a successful device map_mode command can establish a supported runtime mode.
 static std::atomic<int> navigation_device_mode{-1};
 static std::chrono::steady_clock::time_point navigation_last_tf{};
@@ -218,7 +222,9 @@ static std::string navigation_json_string(const std::string& value) {
 
 // A reconnect invalidates previous localization evidence even in the same process.
 static void reset_navigation_connection() {
+    std::unique_lock<std::shared_mutex> outputs(odometry_connection_mutex);
     std::lock_guard<std::mutex> lock(navigation_mutex);
+    deviceConnected = false;
     ++navigation_connection;
     navigation_last_tf = {};
     navigation_device_mode.store(-1);
@@ -240,7 +246,7 @@ static std_msgs::msg::String navigation_status_message() {
     output << "{\"mode\":" << navigation_json_string(mode)
            << ",\"map_path\":" << navigation_json_string(g_relocalization_map_abs_path)
            << ",\"session_id\":" << navigation_json_string(
-                  navigation_process_id + "-" + std::to_string(navigation_connection))
+                  navigation_process_id + "-" + std::to_string(navigation_connection.load()))
            << ",\"connected\":" << (deviceConnected.load() ? "true" : "false")
            << ",\"localized\":" << (localized ? "true" : "false")
            << ",\"tf_age_seconds\":" << age << '}';
@@ -832,23 +838,6 @@ std::string get_package_share_path(const std::string& package_name) {
 #endif
 }
 
-std::string get_package_source_directory() {
-    // 获取当前源文件的绝对路径
-    std::filesystem::path current_file(__FILE__);
-    
-    // 回溯到包根目录（包含package.xml的目录）
-    auto path = current_file.parent_path();
-    while (!path.empty() && !std::filesystem::exists(path / "package.xml")) {
-        path = path.parent_path();
-    }
-    
-    if (path.empty()) {
-        throw std::runtime_error("Failed to locate package root directory");
-    }
-    
-    return path.string();
-}
-
 std::string get_package_path(const std::string& package_name) {
     #ifdef ROS2
         return ament_index_cpp::get_package_share_directory(package_name);
@@ -981,11 +970,21 @@ static void lidar_data_callback(const lidar_data_t *data, void *user_data)
         return;
     }
     
-    device_handle *dev_handle = static_cast<device_handle *>(user_data);
-    if(!dev_handle || !data) {
+    if(!user_data || !data) {
         printf("Invalid device handle or data.\n");
         return;
     }
+    #ifdef ROS2
+    const auto connection = reinterpret_cast<std::uintptr_t>(user_data);
+    if (connection != navigation_connection.load()) return;
+    std::shared_lock<std::shared_mutex> output(odometry_connection_mutex, std::defer_lock);
+    if (data->type == LIDAR_DT_SLAM_ODOMETRY || data->type == LIDAR_DT_SLAM_ODOMETRY_HIGHFREQ ||
+        data->type == LIDAR_DT_SLAM_ODOMETRY_TF) {
+        // An admitted callback may have been suspended across a full detach/attach cycle.
+        output.lock();
+        if (!deviceConnected || connection != navigation_connection.load()) return;
+    }
+    #endif
     imu_convert_data_t *imudata = nullptr;
     lidar_device_status_t *dev_info_data;
     
@@ -1201,12 +1200,17 @@ static void lidar_data_callback(const lidar_data_t *data, void *user_data)
             {
                 if (g_custom_map_mode == 2) {
                     #ifdef ROS2
-                    {
-                        std::lock_guard<std::mutex> lock(navigation_mutex);
-                        navigation_last_tf = std::chrono::steady_clock::now();
-                    }
+                    // Preserve receipt time but commit it only after a valid map transform was sent.
+                    const auto received = std::chrono::steady_clock::now();
+                    if (!g_ros_object->publishOdometry((capture_Image_List_t *)&data->stream,
+                            OdometryType::TRANSFORM, false, false, connection)) break;
+                    std::lock_guard<std::mutex> lock(navigation_mutex);
+                    if (!deviceConnected || connection != navigation_connection.load()) break;
+                    navigation_last_tf = std::max(navigation_last_tf, received);
+                    #else
+                    if (!g_ros_object->publishOdometry((capture_Image_List_t *)&data->stream,
+                            OdometryType::TRANSFORM, false, false)) break;
                     #endif
-                    g_ros_object->publishOdometry((capture_Image_List_t *)&data->stream, OdometryType::TRANSFORM, false, false);
                     if (!g_relocalization_success_msg_printed) {
                     #ifdef ROS2
                         RCLCPP_INFO(rclcpp::get_logger("odom"), "relocalization success!");
@@ -1357,12 +1361,13 @@ try
             return;
         }
         // Keep calibration backups in this driver's source, never an unrelated underlay.
-        const std::string config_dir = get_package_source_directory() + "/config";
         #ifdef ROS2
+            const std::string config_dir = odin_ros_driver::GetOdinPackageDir() + "/config";
             RCLCPP_INFO(rclcpp::get_logger("device_cb"),
                         "========== [CALIB] SAVE DIR (primary): %s | BACKUP DIR: %s ==========",
                         odin_ros_driver::GetOdinRuntimeDir().c_str(), config_dir.c_str());
         #else
+            const std::string config_dir = get_package_share_path("odin_ros_driver") + "/config";
             ROS_INFO("========== [CALIB] SAVE DIR (primary): %s | BACKUP DIR: %s ==========",
                      odin_ros_driver::GetOdinRuntimeDir().c_str(), config_dir.c_str());
         #endif
@@ -1846,7 +1851,12 @@ try
  
         lidar_data_callback_info_t data_callback_info;
         data_callback_info.data_callback = lidar_data_callback;
+        #ifdef ROS2
+        // The Linux SDK passes this opaque value back unchanged. It is never dereferenced.
+        data_callback_info.user_data = reinterpret_cast<void*>(navigation_connection.load());
+        #else
         data_callback_info.user_data = &odinDevice;
+        #endif
 
         if (g_shutdown_requested) {
             return;
@@ -2002,13 +2012,14 @@ try
             ROS_INFO("Device detaching...");
         #endif
 
+        #ifdef ROS2
+        reset_navigation_connection();
+        #else
         deviceConnected = false;
+        #endif
         deviceDisconnected = true;
         // Forget only this detached handle. A failed reattach can still own a new one.
         odinDevice = nullptr;
-        #ifdef ROS2
-        reset_navigation_connection();
-        #endif
         
         stop_device_workers();
         clear_all_queues();
@@ -2295,20 +2306,24 @@ static int run_driver(bool& sdk_initialized)
 
     try {
     #ifdef ROS2
-        std::string package_path = get_package_source_directory();
+        const std::string package_path = odin_ros_driver::GetOdinPackageDir();
         std::cout << "package_path: " << package_path << std::endl;
     #else
     	std::string package_path = get_package_share_path("odin_ros_driver");
     #endif
-        std::string config_file = odin_ros_driver::GetProjectConfigDir(package_path) + "/odin/odom.yaml";
+        const auto profile = odin_ros_driver::GetProjectConfigDir(package_path);
+        std::string config_file = profile + "/odin/odom.yaml";
         #ifdef ROS2
         config_file = node->declare_parameter<std::string>("config_file", config_file);
         RCLCPP_INFO(node->get_logger(), "Odin config_file: %s", config_file.c_str());
         #endif
 
         // The selected aircraft file is the only mounting source, including direct binary starts.
-        const std::string mounting_file = odin_ros_driver::GetProjectConfigDir(package_path) +
-            "/odin_extrinsics.yaml";
+        const std::string mounting_file = profile + "/odin_extrinsics.yaml";
+        #ifdef ROS2
+        // The vendor LOG_INFO macro is disabled for ROS 2.
+        RCLCPP_INFO(node->get_logger(), "Odin mounting_file: %s", mounting_file.c_str());
+        #endif
         const auto mounting = YAML::LoadFile(mounting_file)["/**"]["ros__parameters"];
         const double mounting_pitch = mounting["pitch_cam"].as<double>();
         const Eigen::Vector3d mounting_lever(mounting["odin_x"].as<double>(),

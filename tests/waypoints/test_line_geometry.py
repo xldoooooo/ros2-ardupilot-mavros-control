@@ -69,6 +69,82 @@ def test_only_slow_independent_spatial_evidence_can_expand_the_envelope(mode):
     assert g
 
 
+@pytest.mark.parametrize("retarget", [False, True])
+def test_length_change_keeps_the_same_votes_for_both_ack_schedules(retarget):
+    """A millimetre of extra length changes neither station coordinates nor learned evidence."""
+    runs = []
+    for separate in (False, True):
+        estimator = Estimator(K, np.zeros(5), MOUNT, require_ack=True)
+        seed = None
+        accepted = []
+        for i in range(41):
+            stamp = T0 + i * DT
+            moving = retarget and (i // 6) % 2
+            leg = dict(goal=[8.001 if moving else 8., 0.], raw=[.08 * i, 0., 1.025])
+            _, proposal, reason = observe(estimator, stamp, seed=seed, **leg)
+            if i:
+                assert proposal, reason
+                accepted.append(proposal)
+                seed = proposal
+                if separate:
+                    # A repeated raw pose can carry a newer ACK before the next image.
+                    estimator.push(state(stamp, now_ns=stamp + 10_000_000, seed=seed, **leg))
+        runs.append(accepted)
+    anchors = [sum("anchor" in g for g in run) for run in runs]
+    assert anchors == [25, 25]
+    assert runs[0] == runs[1]
+
+
+@pytest.mark.parametrize("change", [
+    {"goal": [8., .12]}, {"start": [0., .05], "goal": [8., .05]},
+    {"start": [8., 0.], "goal": [0., 0.]}, {"revision": 1, "generation": 8},
+])
+def test_old_ack_cannot_restore_votes_after_a_basis_change(change):
+    """Reproject only the accepted raw seed, never old stations or in-flight pixels."""
+    estimator = Estimator(K, np.zeros(5), MOUNT, require_ack=True)
+    seed = None
+    for i in range(16):
+        _, seed, _ = observe(estimator, T0 + i * DT, raw=[.08 * i, 0., 1.025], seed=seed)
+    assert "anchor" not in seed and len(estimator._votes) == 14
+    # Retarget while a newer image and the preceding proposal await completion.
+    stamp = T0 + 16 * DT
+    estimator.push(state(stamp, seed=estimator._history, raw=[1.28, 0., 1.025]))
+    estimator.predict(stamp, SHAPE)
+    estimator.push(state(stamp, seed=seed, raw=[1.28, 0., 1.025], **change))
+    assert estimator._history == seed
+    assert not estimator._pending and not estimator._votes
+    assert estimator.update(Detection(stamp, True, .9, "observed"))[0] is None
+    for i in (17, 18):
+        _, proposal, _ = observe(estimator, T0 + i * DT, seed=seed,
+                                 raw=[.08 * i, 0., 1.025], **change)
+    assert proposal and "anchor" not in proposal
+
+
+@pytest.mark.parametrize("shift", [-1.e-9, 0., 1.e-9])
+@pytest.mark.parametrize("origin", [.075, .5, .525])
+def test_vote_spacing_and_backtracking_at_exactly_one_bin(origin, shift):
+    """Direct and accumulated motion must agree at 75 mm and the last 1.2 m exposure."""
+    step = .075 + shift
+    for integrated in (False, True):
+        estimator = Estimator(K, np.zeros(5), MOUNT, require_ack=True)
+        seed = None
+        x = origin - step
+        for i in range(18):
+            if i:
+                x = x + step if integrated else origin + (i - 1) * step
+            stamp = T0 + i * DT
+            _, seed, reason = observe(estimator, stamp, u=500., raw=[x, 0., 1.025], seed=seed)
+            if i:
+                assert seed, reason
+                assert ("anchor" in seed) == (i == 17 and shift >= 0.)
+        count = len(estimator._pending[stamp].votes)
+        assert count == (17 if shift >= 0. else 9)
+        # Exactly one bin back is allowed. Only a larger reverse step resets the evidence.
+        x = x - step if integrated else origin + 15 * step
+        observe(estimator, stamp + DT, u=500., raw=[x, 0., 1.025], seed=seed)
+        assert len(estimator._pending[stamp + DT].votes) == (1 if shift > 0. else count)
+
+
 def test_slow_travel_accumulates_but_a_camera_gap_does_not_supply_progress():
     estimator = Estimator(K, np.zeros(5), MOUNT)
     for i in range(150):
@@ -479,6 +555,100 @@ def test_clock_policy_uses_real_receipt_history_only_for_incompatible_epochs(dev
             estimator.predict(t + DT, SHAPE)
 
 
+def test_host_exposure_cannot_resurrect_an_old_boot_clock_sample():
+    """The image timestamp is always host time, even when it reaches an old device stamp."""
+    estimator = Estimator(K, np.zeros(5), MOUNT)
+    device = T0 + 5_500_000_000
+    estimator.push(state(T0, raw_ns=device))
+    estimator.predict(T0, SHAPE)
+    assert estimator.time_source == "arrival_history"
+    estimator.push(state(device, raw_ns=device, raw_arrival_ns=T0))
+    with pytest.raises(ValueError, match="同步"):
+        estimator.predict(device, SHAPE)
+
+
+@pytest.mark.parametrize("delay_ns", (-30_000_001, -30_000_000, 55_000_000))
+def test_header_guard_distinguishes_early_receipt_from_genuine_delay(delay_ns):
+    """A delayed image can use a genuinely late pose at its exact acquisition time."""
+    estimator = Estimator(K, np.zeros(5), MOUNT)
+    estimator.push(state(T0 - DT))
+    estimator.push(state(T0, now_ns=T0 + max(0, delay_ns), raw_arrival_ns=T0 + delay_ns))
+    if delay_ns < -30_000_000:
+        with pytest.raises(ValueError, match="同步"):
+            estimator.predict(T0, SHAPE)
+    else:
+        estimator.predict(T0, SHAPE)
+        assert estimator.time_source == "header" and estimator.sync_delta_ms == 0.
+
+
+@pytest.mark.parametrize("bad_first", [True, False])
+def test_early_neighbor_cannot_contaminate_a_valid_header_match(bad_first):
+    """Interpolation must validate both neighbors, even when the nearest pose is valid."""
+    estimator = Estimator(K, np.zeros(5), MOUNT)
+    for first in (True, False):
+        bad = first == bad_first
+        stamp = T0 + (-1 if first else 1) * (15_000_000 if bad else 5_000_000)
+        receipt = T0 - 55_000_000 if bad else stamp
+        estimator.push(state(stamp, raw_arrival_ns=receipt, raw=[.1 if bad else 0., 0., 1.025]))
+    if not bad_first:
+        # Receipt time went backwards. Even the good pre-rewind sample must be discarded.
+        with pytest.raises(ValueError, match="过期"):
+            estimator.predict(T0, SHAPE)
+        return
+    estimator.predict(T0, SHAPE)
+    assert estimator.sync_delta_ms == pytest.approx(5.)
+    assert estimator._frame.observed_at[0] == pytest.approx(0.)
+
+
+def test_established_source_clock_cannot_switch_to_arrivals_after_a_jump():
+    """Correct an initial outlier once, then retain the paired clock across deque eviction."""
+    estimator = Estimator(K, np.zeros(5), MOUNT)
+    t = 10 * T0
+    estimator.push(state(t, raw_ns=T0))
+    estimator.push(state(t + DT))
+    estimator.predict(t + DT, SHAPE)
+    assert estimator.time_source == "header"
+    for i in range(70):
+        now = t + 2 * DT + i * 10_000_000
+        estimator.push(state(now, raw_ns=now + 6 * T0, generation=8))
+    with pytest.raises(ValueError, match="同步"):
+        estimator.predict(now, SHAPE)
+
+
+@pytest.mark.parametrize("rollback_ns", [1, 1_000_000, 30_000_000, 100_000_000,
+                                        250_000_000, 250_000_001])
+def test_host_clock_rollback_fences_pending_images_and_vote_history(rollback_ns):
+    """A continuing boot clock does not make old host time comparable to new frames."""
+    estimator = Estimator(K, np.zeros(5), MOUNT, require_ack=True)
+    t = 10 * T0
+    seed = None
+    for i in range(3):
+        _, seed, _ = observe(estimator, t + i * DT, raw_ns=T0 + i * DT, seed=seed)
+    assert estimator._pending and estimator._votes
+    now = t + 2 * DT - rollback_ns
+    estimator.push(state(now, raw_ns=T0 + 3 * DT, seed=seed))
+    assert not estimator._pending and not estimator._votes and estimator._frame is None
+    assert estimator._history is None
+    assert len(estimator._poses) == 1
+    estimator.predict(now, SHAPE)
+    assert estimator.time_source == "arrival_history"
+
+
+def test_replay_on_host_rewind_cannot_refresh_a_pose_or_reclassify_its_clock():
+    """Clear the pose buffer independently of the stream's paired-clock evidence."""
+    estimator = Estimator(K, np.zeros(5), MOUNT)
+    estimator.push(state(T0))
+    estimator.predict(T0, SHAPE)
+    now = T0 - 1_000_000
+    estimator.push(state(now, raw_ns=T0))
+    estimator.push(state(now + 1, raw_ns=T0))
+    with pytest.raises(ValueError, match="同步"):
+        estimator.predict(now + 1, SHAPE)
+    estimator.push(state(now + DT, raw_ns=now + DT + 10 * T0, generation=8, session="odin-b"))
+    with pytest.raises(ValueError, match="同步"):
+        estimator.predict(now + DT, SHAPE)
+
+
 def test_boot_timestamp_without_receipt_history_cannot_substitute_tick_time():
     t = 1_800_000_000_000_000_000
     estimator = Estimator(K, np.zeros(5), MOUNT)
@@ -497,3 +667,14 @@ def test_boot_timestamp_without_receipt_history_cannot_substitute_tick_time():
     assert geometry["observed_at"] == pytest.approx([0., 0.])
     assert estimator.time_source == "arrival_history"
     assert estimator.sync_delta_ms == pytest.approx(10.)
+
+
+def test_replayed_raw_stamp_does_not_relocate_a_tape_observation():
+    """A changed duplicate cannot revise the image pose. The native reference owns the guard."""
+    estimator = Estimator(K, np.zeros(5), MOUNT)
+    observe(estimator, T0)
+    second = T0 + DT
+    estimator.push(state(second))
+    _, proposal, _ = observe(estimator, second + 10_000_000,
+                             raw_ns=second, raw=[0., .13, 1.025])
+    assert proposal["observed_at"] == [0., 0.]

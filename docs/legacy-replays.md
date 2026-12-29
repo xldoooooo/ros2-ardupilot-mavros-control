@@ -292,12 +292,12 @@ legacy_isolated bash tests/run.sh --tests tests/*/replay_*.py -- -s -ra --tb=sho
 | [跨持权期首次送达、F1 与到点告警](../tests/flight/replay_flight.py) | 对比同源重获后在 TTL 内首次抵达的旧 HOVER、约 140 ms 发端时钟回拨及普通续租。接管是否撤销地图倒计时仍需裁决，候选断言独立保留。另观察模式、恢复、降落、失权的重叠，以及到点告警后持续漂移、重新停稳与明确取消的抓拍和索引 |
 | [C、D、G1（已转常规）](../tests/upstream/test_station_routing.py) | 内存报文经过收件、V5 与投影器。无效替换、切站、同号异站、无 UUID 旧工具、迟到回执和拒绝后的人工处置入口 |
 | [G3、G7（已转常规）](../tests/waypoints/test_submission_confirmation.py) | 确认期间的状态、权限与导航变化，入队后换图及 511/512/513 条运动进度或 512 条悬停终态。使用地面客户端队列和内存端点，不启动 ROS 客户端线程 |
-| [E](../tests/flight/replay_calibration.py) | 分别暂停位置、速度和两路，检查超时前的中间进度和最终票据，保留正常与超出容差对照 |
+| [E（已转常规）](../tests/flight/test_calibration_fusion.py) | 暂停位置、速度或两路，检查超时前的中间进度和最终票据。再对照单路迟到、过期帧重送、零修正，以及冻结样本、作业、会话或版本中断后的完整判稳时间。与正常、超出容差、寻码和取消分开复核 |
 | [K1（已转常规）](../tests/test_calibration_ownership.py) | `odometry-chain` 分域捕获拒绝独占、丢失独占或启动回执后的清理请求。没有 job ID 时只释放本来源。采样和相机关闭，不能推断现场先后顺序 |
 | [共享相机标定拒绝（已转常规）](../tests/correction/test_shared_camera.py) | 用真实 Unix 套接字固定请求和服务端拒绝的先后顺序，以 `MSG_PEEK` 确认原始诊断在接收缓冲区，未消费它 |
 | [M1（已转常规）](../tests/video/test_delivery_isolation.py) | 临时上传库、地面交付和进程替身。对照未绑定、跨机同号及独立票号 |
 | [机型选择（已转常规）](../tests/runtime/test_aircraft_selector.py) | 临时选择文件分别交给 Python、Bash 和 Odin 直接入口，检查所选路径以及非法输入能否被拒绝 |
-| [Odin 退出和断开](../tests/runtime/replay_odin_shutdown.py) | 临时编译真实驱动与假 SDK，复测启动中断、重复退出、重入及设备断开。需要 ROS 2 开发环境，不启动实际驱动或打开设备 |
+| [K7 路径、TF 和连接](../tests/runtime/replay_odin_shutdown.py) | 用替身 SDK 和虚构 USB 探测临时编译驱动、深度图和重投影入口，核对搬迁、根目录退出、异常长度、无效姿态、旧连接回调、重连和收尾。不接设备 |
 
 复核降落时一起跑 [机载顺序](../tests/flight/test_flight_state.py) 和 [上位机投影](../tests/upstream/test_upstream_communication.py)。为保持已有消息布局，可靠进度使用 `飞控已回读 LAND，等待落地和解除武装`。改动时同步核对机载 `kLandConfirmed` 和地面 `_LAND_CONFIRMED`。服务只确认发送、快照显示上一拍 LAND 时均不报 07。只有可靠终态的旧端会延至成功补报。
 
@@ -306,6 +306,24 @@ legacy_isolated bash tests/run.sh --tests tests/*/replay_*.py -- -s -ra --tb=sho
 ```bash
 legacy_isolated bash tests/run.sh --tests tests/correction/test_shared_camera.py -- -ra --tb=short
 ```
+
+## 定位、巡线和轨迹对照
+
+按上文构建原生模块，在各版本的独立工作区使用相同的合成输入和用例。先看静态采样和原生 CTest，再跑私有 ROS。以下命令均保留原断言和退出状态，巡线与 Tag 只用生成的图像。
+
+```bash
+legacy_isolated bash tests/run.sh --tests tests/correction/test_correction_detector_border.py tests/correction/test_correction_native.py tests/waypoints/test_line_geometry.py tests/waypoints/test_line_timeline.py -- -s -ra --tb=short
+legacy_isolated bash tests/run.sh --tests tests/flight/test_calibration_fusion.py tests/flight/test_control_diagnostics.py tests/test_odometry_chain.py tests/flight/test_line_executor.py -- -s -ra --tb=short
+legacy_isolated bash tests/run.sh --tests tests/runtime/replay_odin_shutdown.py tests/flight/replay_odin.py -- -s -ra --tb=short
+legacy_isolated bash tests/run.sh --tests tests/flight/replay_tracking.py -- -s -ra --tb=short
+```
+
+- **E**　按真实执行器的可靠结果关联任务、点号和终态。停一路和两路都要从应用前看至超时后。对照正常恢复和原始锚点时，同时核对判稳起点、保护次数和故障帧。桥的确认、冻结样本、四路新数据和位置速度判稳分别验证。不能从通过位置容差推出 EKF 已完全吸收修正。
+- **K5–K7**　同号分离轮廓、重叠轮廓、不同 ID 和重获分别核对。只有检出两个目标才能识别重复。按每条 raw 的源戳和接收时间检查时钟域，另记成像时间与所选样本的实际位置差。查回拨、重启和安装补偿时分别跟踪驱动连接、原生采集会话和桥的会话及修订号。假 SDK 不能验证厂商实际调度。
+- **L1–L3**　[跨语言回放](../tests/waypoints/test_line_timeline.py)将视觉结果送入[报文解码与 100 Hz 参考](../tests/support/line_timeline.cpp)。分别改变 ACK 顺序、处理延迟、采集间隔、换轴和地图扰动。测冲突触发拍、终点恢复及保护。私有节点闭环把姿态和推力还原成加速度，按固定 10 ms 推进点质量，假设机体姿态即时响应。
+- **L4、参考与 DOB**　[原生对照](../tests/support/tracking_profile.cpp)按相同初态和时间轴输出参考、模型、控制器和推力。比较四种参考与两种跟踪器，单独切换限速后重算前馈或关闭观测器，再叠加延迟、重定位、停顿、换基和接管。核对误差、峰值、加加速度、饱和、告警和到点时间。单项变好不能替代全组判定。起飞推力回读单跑 [test_takeoff_height.py](../tests/flight/test_takeoff_height.py)。
+
+时序输出使用姿态消息源戳间隔的 p50、p95、p99、最大值和原生超期增量。`TrackingSample` 按需订阅，单独记录序号缺口。位置和速度年龄从 ROS 回调进入算至控制采样，不包括传感器和传输延迟。比较时固定诊断开关，注明并发负载。短窗数据只用于检查回归。
 
 ## K6 人工时钟偏移
 

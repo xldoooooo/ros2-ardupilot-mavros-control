@@ -37,6 +37,36 @@ def synthetic_vision(sock, directory, event):
             sent[last] = reply["geometry"]
 
 
+def moving_vision(sock, event):
+    """Project a fixed 15 mm tape into the level synthetic camera, then remove it after 2.3 m."""
+    import numpy as np
+    from line_follow.worker import Vision, drain, send
+    from tests.support.line_geometry import PROFILE, SHAPE
+
+    vision = Vision(PROFILE)
+    last = 0
+    anchored = blind = False
+    while sock.recv(1, socket.MSG_PEEK):
+        data = drain(sock, vision.estimator, None)
+        if not anchored and data.get("seed", {}).get("anchor"):
+            anchored = True
+            event("anchor")
+        stamp = data["raw_ns"]
+        if stamp - last < 60_000_000:  # 40 Hz poses yield an exposure every three samples.
+            continue
+        last = stamp
+        x, y, z = data["raw"]
+        image = np.full(SHAPE, 210, dtype=np.uint8)
+        if x < 2.3:
+            # At height one metre the fixture has 1 mm/px. The tape is at raw Y = .15 m.
+            centre = 500 + round((y - .15) * 1000 / (z - .015))
+            image[60:940, max(0, centre - 7):max(0, centre + 8)] = 25
+        elif not blind:
+            blind = True
+            event("blind")
+        send(sock, vision.process(image, stamp, data))
+
+
 def main():
     """Record actual process ownership and supply one of several controlled faults."""
     directory = Path(os.environ["TEST_LINE_DIR"])
@@ -54,6 +84,9 @@ def main():
         try:
             if mode.read_text().strip() == "vision":
                 synthetic_vision(sock, directory, event)
+                return
+            if mode.read_text().strip() == "moving":
+                moving_vision(sock, event)
                 return
             while packet := sock.recv(4096):
                 data = json.loads(packet)

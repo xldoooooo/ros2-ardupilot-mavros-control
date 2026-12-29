@@ -9,6 +9,8 @@ import pytest
 from correction_service.detector import AprilTagDetector
 
 from correction_service.config import load_config
+from correction_service.geometry import compute_planar_correction
+from correction_service.sampling import RejectedSample, SamplingRun
 
 
 @pytest.mark.parametrize("tag_id", [0, 1])
@@ -107,3 +109,79 @@ def test_mixed_frame_solves_only_target_with_its_configured_size(monkeypatch):
     assert set(batch.marker_ids) == {0, 1, 9}
     assert [item.tag_id for item in batch.detections] == [tag.tag_id]
     assert solved == [(tag.tag_id, tag.size_m)]
+
+
+@pytest.mark.parametrize("right_shift", [0, 1])
+def test_separated_copies_cannot_choose_a_keyframe_by_detection_order(right_shift):
+    """K5 合成内参，复制同一张纸。右码移动一像素不得决定整个停留段的中心。"""
+    cfg = load_config(Path(__file__).resolve().parents[2] / "config/aircraft/simulation/correction")
+    # 略带桶形畸变，避免理想正视方形的 IPPE 退化。
+    intrinsics = replace(cfg.intrinsics, height=1200, distortion=np.array([-.01, 0., 0., 0., 0.]),
+                         camera_matrix=np.array([[1150., 0., 960.], [0., 1150., 600.], [0., 0., 1.]]))
+    tag = replace(cfg.tags[1], size_m=.15)
+    detector = AprilTagDetector(intrinsics, replace(cfg.detection, roi_enabled=True))
+    dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_APRILTAG_36h11)
+    draw = getattr(cv2.aruco, "generateImageMarker", None) or cv2.aruco.drawMarker
+    paper = np.rot90(draw(dictionary, tag.tag_id, 120), 2)
+    frame = np.full((1200, 1920), 255, np.uint8)
+    frame[540:660, 650:770] = paper
+    frame[538+right_shift:658+right_shift, 1150:1270] = paper
+    run = SamplingRun(tag.tag_id, cfg.quality, cfg.keyframe)
+    raw = np.eye(4)
+    raw[0, 3] = 5.
+    accepted = 0
+    for index in range(24):
+        stamp = 100_000_000_000 + index * 100_000_000
+        batch = detector.detect(frame, {tag.tag_id: tag})
+        assert batch.marker_ids == (1, 1) and len(batch.detections) == 2
+        assert run.record_processing(stamp, batch.processing_time_ms, age_ns=0, max_age_ms=20.) is None
+        run.processed(len(batch.marker_ids))
+        selected = run.target(batch)
+        if isinstance(selected, RejectedSample):
+            assert "同一" in selected.reason
+            continue
+        correction = compute_planar_correction(
+            selected.camera_from_tag_standard, tag, cfg.t_fcu_camera, raw,
+        )
+        assert selected.reprojection_error_px <= cfg.detection.max_reprojection_error_px
+        assert np.degrees(correction.tilt_rad) <= cfg.detection.max_correction_tilt_deg
+        _, quality = run.measure(
+            correction, stamp_ns=stamp, reprojection_px=selected.reprojection_error_px,
+            delta_ms=0., time_source="header", processing_ms=batch.processing_time_ms,
+            velocity=(0., 0., 0.),
+        )
+        run.publish_quality(quality)
+        accepted += 1
+    progress = run.snapshot()
+    print("K5", right_shift, progress.detections_total, accepted, progress.quality.converged,
+          progress.quality.odin_tag_y_m)
+    assert progress.detections_total == 48 and accepted == 0
+    assert not progress.quality.converged
+    assert isinstance(run.target(replace(batch, detections=batch.detections[::-1])), RejectedSample)
+    # 重码不能把下一次搜索区域锁在任意一个解上。
+    frame[:, :900] = 255
+    recovered = detector.detect(frame, {1: tag})
+    assert not recovered.roi_used and recovered.marker_ids == (1,)
+    assert run.target(recovered) is recovered.detections[0]
+
+
+def test_one_pnp_solution_cannot_disambiguate_two_distinct_prints(monkeypatch):
+    """同一轮廓的重复解码仍按原顺序选解。分离的解码即使只剩一个 PnP 也不采纳。"""
+    cfg = load_config(Path(__file__).resolve().parents[2] / "config/aircraft/simulation/correction")
+    detector = AprilTagDetector(cfg.intrinsics, cfg.detection)
+    run = SamplingRun(1, cfg.quality, cfg.keyframe)
+    left = np.float32([[300, 200], [360, 200], [360, 260], [300, 260]])
+    right = left + [250, 0]
+    solve = detector._estimate_pose
+
+    def solve_left(marker_id, corners, size_m):
+        """模拟右侧目标解算失败，保留其成功解码的角点。"""
+        return None if corners is right else solve(marker_id, corners, size_m)
+
+    monkeypatch.setattr(detector, "_estimate_pose", solve_left)
+    same = detector._batch((1, 1), (left, left), cfg.tags, 0.)
+    assert len(same.detections) == 2 and run.target(same) is same.detections[0]
+    for corners in ((left, right), (right, left)):
+        separated = detector._batch((1, 1), corners, cfg.tags, 0.)
+        assert len(separated.detections) == 1
+        assert isinstance(run.target(separated), RejectedSample)

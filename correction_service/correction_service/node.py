@@ -304,6 +304,10 @@ class CorrectionServiceNode(Node):
         if state.valid:
             self._raw_received_monotonic = state.received
             self._latest_raw_transform = np.asarray(state.transform).reshape(4, 4)
+        else:
+            # 时钟中断先于异步故障回调可见，不能继续复用旧会话的缓存。
+            self._raw_received_monotonic = 0.0
+            self._latest_raw_transform = None
 
     def _start_odometry_capture(self) -> None:
         """为一个采样或 apply_saved 操作创建有界高频订阅。"""

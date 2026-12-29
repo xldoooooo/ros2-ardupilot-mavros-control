@@ -538,7 +538,13 @@ void OnboardControlNode::on_extended_state(
   }
 }
 
-/** Update flight state unchanged; retain constant-size receive timing for fault diagnosis. */
+/** Keep invalid negative source times observable without throwing on the telemetry thread. */
+static std::int64_t local_stamp_ns(const builtin_interfaces::msg::Time & stamp)
+{
+  return static_cast<std::int64_t>(stamp.sec) * 1'000'000'000LL + stamp.nanosec;
+}
+
+/** Record callback entry before the lock so a pending FCU sample cannot cross an application. */
 void OnboardControlNode::on_pose(const geometry_msgs::msg::PoseStamped::SharedPtr message,
   const rclcpp::MessageInfo & info)
 {
@@ -552,14 +558,16 @@ void OnboardControlNode::on_pose(const geometry_msgs::msg::PoseStamped::SharedPt
       LocalMeasurements<SteadyClock>::Attitude angles;
       tf2::Matrix3x3(attitude).getRPY(angles.roll, angles.pitch, angles.yaw);
       return angles;
-    });
+    }, entered, local_stamp_ns(message->header.stamp));
+  // A later callback in the same control tick must not hide a clock rollback.
+  if (!measurements_.pose().progressing) {calibration_.interrupt_fusion();}
   record_receive(pose_diagnostic_, info, message->header.stamp, entered, acquired);
   if (pose_fault_event_ns_ != 0 && !post_fault_pose_) {
     post_fault_pose_ = pose_diagnostic_;
   }
 }
 
-/** Update flight state unchanged; retain constant-size receive timing for fault diagnosis. */
+/** Velocity and pose must independently follow the application observation. */
 void OnboardControlNode::on_velocity(const geometry_msgs::msg::TwistStamped::SharedPtr message,
   const rclcpp::MessageInfo & info)
 {
@@ -567,7 +575,8 @@ void OnboardControlNode::on_velocity(const geometry_msgs::msg::TwistStamped::Sha
   std::lock_guard<std::recursive_mutex> lock(mutex_);
   const auto acquired = SteadyClock::now();
   const auto & linear = message->twist.linear;
-  measurements_.observe_velocity({linear.x, linear.y, linear.z});
+  measurements_.observe_velocity({linear.x, linear.y, linear.z}, entered, local_stamp_ns(message->header.stamp));
+  if (!measurements_.velocity().progressing) {calibration_.interrupt_fusion();}
   if (flight_.collecting_feedback(fcu_.state().armed)) {
     if (std::abs((this->now() - rclcpp::Time(message->header.stamp)).seconds()) > TakeoffWindow::kMaxGap) {
       flight_.discard_feedback();
@@ -1186,15 +1195,28 @@ void OnboardControlNode::reset_waypoint_reference_state()
   segment_.retire();
 }
 
+/** Snapshot the current and previous projections together before accepting a map segment. */
+WaypointSegment::Goal OnboardControlNode::projected_waypoint_goal() const
+{
+  const auto & point = *waypoint_task_.current();
+  const auto & p = point.position;
+  WaypointSegment::Goal goal{{p.x, p.y, p.z}, point.yaw};
+  if (line_run_.active()) {
+    const auto * previous = waypoint_task_.previous();
+    goal.line_start = previous ?
+      line::Vec2(previous->position.x, previous->position.y) : line_run_.start();
+  }
+  return goal;
+}
+
+/** Start the nominal generator only after freezing its segment geometry. */
 void OnboardControlNode::initialize_waypoint_segment()
 {
   if (!segment_.has_profile() || !waypoint_task_.current()) {
     return;
   }
   const auto & waypoint = *waypoint_task_.current();
-  const Eigen::Vector3d target(
-    waypoint.position.x, waypoint.position.y, waypoint.position.z);
-  segment_.anchor({target, waypoint.yaw});
+  segment_.anchor(projected_waypoint_goal());
   Eigen::Vector3d start = reference_state_.current().position;
   if (search_.enabled() && waypoint.is_calibration) {prepare_tag_search(start);}
   if (line_run_.active()) {
@@ -1710,10 +1732,17 @@ void OnboardControlNode::update_waypoint_executor(
 OnboardControlNode::Mission::Arrival OnboardControlNode::update_waypoint_arrival(
   const SteadyTime & now, bool reference_finished)
 {
+  std::optional<Eigen::Vector3d> accepted;
+  if (line_run_.active() && waypoint_task_.has_map_source()) {
+    accepted = segment_.accepted_goal().position;
+    accepted->head<2>() = line_adjustment_.goal;
+    reference_finished = reference_finished && !segment_.retarget_pending();
+  }
   const auto arrival = waypoint_task_.check_arrival(
     now, measurements_.motion().position, measurements_.motion().velocity, reference_finished,
-    line_run_.active() ? &line_adjustment_.goal : nullptr,
-    {waypoint_tolerance_, waypoint_arrival_speed_tolerance_, waypoint_hold_seconds_});
+    line_run_.active() ? &line_adjustment_.observed_goal : nullptr,
+    {waypoint_tolerance_, waypoint_arrival_speed_tolerance_, waypoint_hold_seconds_},
+    accepted ? &*accepted : nullptr);
   if (arrival.new_failure && arrival.state != WaypointArrivalState::kAbnormal) {
     std::ostringstream retry;
     retry << "航点 " << waypoint_task_.number() << "/" << waypoint_task_.count()

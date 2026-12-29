@@ -128,6 +128,22 @@ TEST(WaypointTask, MappedArrivalDefersAdvanceUntilAfterBothBusinessActions)
   EXPECT_TRUE(task.locked());
 }
 
+TEST(WaypointTask, AMapLineMustMeetTheSameToleranceInBothProjections)
+{
+  Task task;
+  task.accept(line, route, false);
+  task.start(route);
+  const Eigen::Vector2d live{1., 0.};
+  const Eigen::Vector3d accepted{1., 0., .22};
+  const auto measure = [&](double z) {
+      return task.check_arrival({}, {1., 0., z}, Eigen::Vector3d::Zero(), true, &live,
+        {.015, .1, 0.}, &accepted);
+    };
+  EXPECT_EQ(measure(.2).state, WaypointArrivalState::kApproaching);
+  EXPECT_EQ(measure(.22).state, WaypointArrivalState::kApproaching);
+  EXPECT_EQ(measure(.21).state, WaypointArrivalState::kReached);
+}
+
 TEST(WaypointTask, CancellationAndOtherInterruptionsKeepDistinctInternalProgress)
 {
   for (auto exit : {TaskExit::kCancelled, TaskExit::kExternalMode, TaskExit::kFailed, TaskExit::kDisarmed}) {
