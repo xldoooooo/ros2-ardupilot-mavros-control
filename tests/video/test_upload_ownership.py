@@ -569,6 +569,7 @@ def test_misaligned_json_id_never_addresses_another_aircrafts_sql_row(tmp_path, 
         restored._ssh, restored._rsync = Mock(), Mock()
         if operation == 'delivery':
             restored.set_delivery('local', 'ready')
+            assert not restored.db.execute("SELECT * FROM delivery WHERE session_id='local'").fetchone()
         elif operation == 'worker':
             restored.tick()
         assert stored(restored) == baseline
