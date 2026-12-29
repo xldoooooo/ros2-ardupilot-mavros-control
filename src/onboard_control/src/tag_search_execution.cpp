@@ -155,7 +155,8 @@ void OnboardControlNode::begin_tag_motion(const SteadyTime & now)
     return;
   }
   if (!s.motion) {
-    auto params = waypoint_reference_parameters();
+    auto params = waypoint_reference_parameters(
+      waypoint_flight_strategy_, reference_generator_parameters_, avoidance_motion_limits_);
     for (double * speed : {&params.trapezoidal.max_velocity_xy, &params.s_curve.max_velocity_xy,
         &params.second_order.max_velocity_xy}) {*speed = std::min(*speed, c.speed);}
     // On the short track, inherited trapezoidal ramps caused 10 cm of physical

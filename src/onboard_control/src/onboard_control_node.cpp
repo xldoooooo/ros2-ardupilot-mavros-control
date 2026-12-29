@@ -1405,7 +1405,8 @@ void OnboardControlNode::start_waypoint_task(
   active_reference_generator_ = reference_generator;
   active_tracking_controller_ = tracking_controller;
   reference_generator_ = make_reference_generator(
-    active_reference_generator_, waypoint_reference_parameters());
+    active_reference_generator_, waypoint_reference_parameters(
+      waypoint_flight_strategy_, reference_generator_parameters_, avoidance_motion_limits_));
   generator_waypoint_initialized_ = false;
   controller_engaged_ = true;
   clear_failsafe_locked();

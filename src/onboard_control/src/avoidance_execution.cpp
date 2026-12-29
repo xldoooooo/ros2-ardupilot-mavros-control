@@ -24,51 +24,6 @@ geometry_msgs::msg::Point point(const Eigen::Vector3d & v)
 }
 }  // namespace
 
-/** Obstacle-hover uses straight-flight shaping; autonomous references retain native limits. */
-ReferenceGeneratorParameters OnboardControlNode::waypoint_reference_parameters() const
-{
-  auto parameters = reference_generator_parameters_;
-  if (waypoint_flight_strategy_ != 1) {return parameters;}
-  const auto apply = [this](auto & profile) {
-    profile.max_velocity_xy = avoidance_motion_limits_[0];
-    profile.max_velocity_z = avoidance_motion_limits_[1];
-    profile.max_acceleration_xy = avoidance_motion_limits_[2];
-    profile.max_acceleration_z = avoidance_motion_limits_[3];
-  };
-  apply(parameters.second_order);
-  apply(parameters.trapezoidal);
-  apply(parameters.s_curve);
-  parameters.trapezoidal.max_deceleration_xy = avoidance_motion_limits_[2];
-  parameters.trapezoidal.max_deceleration_z = avoidance_motion_limits_[3];
-  parameters.s_curve.max_deceleration_xy = avoidance_motion_limits_[2];
-  parameters.s_curve.max_deceleration_z = avoidance_motion_limits_[3];
-  return parameters;
-}
-
-/** Preserve the permitted strategy and tracking combinations. */
-bool OnboardControlNode::validate_waypoint_configuration(
-  std::uint8_t strategy, std::uint8_t line_protocol, std::uint8_t generator, std::uint8_t tracking,
-  std::string & reason) const
-{
-  if (strategy > kLineFollow || generator > 3 || tracking > 1) {
-    reason = "未知航点策略、参考生成器或跟踪器";
-    return false;
-  }
-  if (strategy == kLineFollow && line_protocol != ExecuteWaypoints::Request::LINE_FOLLOW_PROTOCOL) {
-    reason = "巡线协议未确认或版本不匹配，请同步更新地面站与机载接口";
-    return false;
-  }
-  if (uses_avoidance(strategy) && generator == 0) {
-    reason = "避障任务需要平滑参考，不能选择位置阶跃";
-    return false;
-  }
-  if (strategy == 1 && tracking != 1) {
-    reason = "自主避障必须选择轨迹PD+DOB以执行规划p/v/a参考";
-    return false;
-  }
-  return true;
-}
-
 /** Capability heartbeats never grant permission to execute a trajectory. */
 bool OnboardControlNode::avoidance_ready(const SteadyTime & now) const
 {
@@ -288,7 +243,8 @@ void OnboardControlNode::on_avoidance_result(const Result::SharedPtr message)
       begin_avoidance_wait(now, "规划进程/坐标/限额变化，撤销旧轨迹");
       if (valid_limits && waypoint_flight_strategy_ == 2) {
         reference_generator_ = make_reference_generator(
-          active_reference_generator_, waypoint_reference_parameters());
+          active_reference_generator_, waypoint_reference_parameters(
+            waypoint_flight_strategy_, reference_generator_parameters_, avoidance_motion_limits_));
       }
     }
     return;

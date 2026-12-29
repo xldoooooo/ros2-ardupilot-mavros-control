@@ -70,6 +70,7 @@
 #include "onboard_control/dob_controller.hpp"
 #include "onboard_control/reference_generator.hpp"
 #include "onboard_control/waypoint_arrival_tracker.hpp"
+#include "onboard_control/waypoint_policy.hpp"
 #include "onboard_control/avoidance_trajectory.hpp"
 #include "onboard_control/navigation_frame.hpp"
 #include "onboard_control/line_worker.hpp"
@@ -304,22 +305,10 @@ private:
   // 独立规划结果只能改变当前航点参考；所有飞控输出仍通过原 PD+DOB。
   void avoidance_tick();
   void on_avoidance_result(const guided_interfaces::msg::AvoidanceResult::SharedPtr message);
-  /** Select straight limits or the native avoidance profile for all reference methods. */
-  ReferenceGeneratorParameters waypoint_reference_parameters() const;
   bool update_avoidance_reference(const SteadyTime & now, double dt_seconds);
   void begin_avoidance_wait(const SteadyTime & now, const std::string & reason);
   void reset_avoidance();
   bool avoidance_ready(const SteadyTime & now) const;
-  // 巡线继承直线参考和输出限额，只有原两种避障策略依赖规划器。
-  static constexpr bool uses_avoidance(std::uint8_t strategy)
-  {
-    return strategy == ExecuteWaypoints::Request::STRATEGY_AVOID ||
-           strategy == ExecuteWaypoints::Request::STRATEGY_HOVER_ON_OBSTACLE;
-  }
-  static constexpr auto kLineFollow = ExecuteWaypoints::Request::STRATEGY_LINE_FOLLOW;
-  bool validate_waypoint_configuration(
-    std::uint8_t strategy, std::uint8_t line_protocol, std::uint8_t generator,
-    std::uint8_t tracking, std::string & reason) const;
   void publish_avoidance_path();
   /** Select gains before changing mode so continuous attitude control retains the observer. */
   void activate_tracking_controller(TrackingControllerType type);
