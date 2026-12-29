@@ -1,0 +1,72 @@
+"""K1：从隔离机载节点采集独占失败后的清理请求，按指定顺序交给真实校准回调。"""
+
+import time
+
+import pytest
+from correction_interfaces.srv import SetCalibrationOwner, StartCorrection, StopCorrection
+
+from tests.support.avoidance_node import avoidance_node
+from tests.support.calibration_node import calibration_node, execute, point
+from tests.support.correction_node import correction_node
+
+pytestmark = pytest.mark.integration
+
+
+@pytest.mark.parametrize("release_first", [False, True], ids=["stop-first", "release-first"])
+def test_k1_rejected_claim_leaves_manual_job_running(
+    correction_node, monkeypatch, release_first, request,
+):
+    """申请前手动采样抢先启动，自动清理不得停止其他来源的任务。"""
+    # 校准节点初始化可能长于虚构飞控的租约，待它就绪再启动心跳。
+    h, node = request.getfixturevalue("calibration_node"), correction_node
+    h.calibration.service_instance_id = node._service_instance_id
+    # 两个节点位于不同 ROS 域，只传递本次捕获的请求。保留真实准入，关闭采集和估计。
+    monkeypatch.setattr(node, "_start_image_capture", lambda: None)
+    monkeypatch.setattr(node, "_start_odometry_capture", lambda: None)
+    monkeypatch.setattr(node, "_run_sampling_job", lambda job: None)
+
+    def claim(acquire, response):
+        """在机载最后一次空闲检查与服务处理申请之间插入手动作业。"""
+        assert acquire.source_id and acquire.expected_service_instance_id == node._service_instance_id
+        # 在手动准入前提供与夹具同会话的新鲜虚构导航状态。
+        node._extnav.received_monotonic = time.monotonic()
+        manual = node._on_start(StartCorrection.Request(
+            source_id="manual", sequence=1, operation=StartCorrection.Request.OPERATION_FIRST,
+            expected_tag_id=0, window_size=node._window_size,
+            expected_service_instance_id=node._service_instance_id,
+        ), StartCorrection.Response())
+        assert manual.accepted, manual.message
+        node._job.state = h.calibration.STATE_SAMPLING
+        rejection = node._on_set_calibration_owner(acquire, response)
+        assert not rejection.accepted and not node._automatic_owner
+        return rejection
+
+    h.claim_calibration = claim
+    assert execute(h, [point()]).accepted
+    h.until(lambda: h.land_calls
+            and h.status[-1].control_mode == h.status[-1].MODE_LAND
+            and any(r.final and r.command == "waypoints" and r.status == r.STATUS_FAILED for r in h.results))
+    # 另两个异步服务可能晚于终态到达。允许修复后对未取得的独占不再发清理请求。
+    h.spin(.2)
+    assert not h.starts and not h.clears
+    job = node._job
+    assert job.active and job.source_id == "manual" and not job.stop_event.is_set()
+    acquire, *releases = h.owner_requests
+    assert acquire.acquire and all(not r.acquire for r in releases)
+    assert all(r.source_id == acquire.source_id for r in releases + h.stops)
+    print(f"K1 Stop={len(h.stops)}, Release={len(releases)}, {release_first=}")
+    # Stop 与 Release 是两个独立服务。固定两种到达顺序，不推断现场调度顺序。
+    for request_msg in (releases + h.stops if release_first else h.stops + releases):
+        if isinstance(request_msg, StopCorrection.Request):
+            node._on_stop(request_msg, StopCorrection.Response())
+        else:
+            assert node._on_set_calibration_owner(request_msg, SetCalibrationOwner.Response()).accepted
+    assert node._job is job and job.active
+    assert (job.user_stop, job.stop_event.is_set()) == (False, False)
+
+    # 手动面板仍可显式停止本轮活动任务。
+    manual_stop = StopCorrection.Request(
+        source_id="manual", sequence=2, expected_service_instance_id=node._service_instance_id,
+    )
+    assert node._on_stop(manual_stop, StopCorrection.Response()).accepted
+    assert job.user_stop and job.stop_event.is_set()
