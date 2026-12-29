@@ -5,7 +5,8 @@ from __future__ import annotations
 import threading
 import time
 from collections import deque
-from dataclasses import replace
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 
 from .config import INTERFACE_VERSION
 from .event_log import EventLog
@@ -29,22 +30,35 @@ _REMOTE_MODE_MAP = {
 _ENDPOINT_CONFLICT_OBSERVATIONS = 10
 
 
+@dataclass(frozen=True)
+class _CalibrationReading:
+    """同一份机载配置、诊断和接收时间一起替换与失效。"""
+    config: CalibrationConfig | None = None
+    error: str = ""
+    warning: str = ""
+    received_at: float = 0.0
+
+    # 与机载 validate_calibration_task 的校准状态有效期一致。
+    _STALE_SECONDS = 3.0
+
+    def at(self, now: float) -> tuple[CalibrationConfig | None, str]:
+        """超时撤销配置，保留明确的服务错误及该次读数的警告。"""
+        age = now - self.received_at
+        error = self.error or ("校准服务状态超时" if self.received_at and age > self._STALE_SECONDS else "")
+        return (self.config if age <= self._STALE_SECONDS else None), error
+
+
 class VehicleTelemetry:
     """将机载聚合状态转换为线程安全快照，并处理链路新鲜度。"""
 
     _STATUS_STALE_SECONDS = 2.5
-    # 与机载 validate_calibration_task 的校准状态有效期一致。
-    _CALIBRATION_STALE_SECONDS = 3.0
 
     def __init__(self, source_id: str) -> None:
         """创建权威快照及用于链路诊断的有界接收统计。"""
         self._source_id = source_id
         self._lock = threading.RLock()
         self._snapshot = VehicleSnapshot()
-        self._calibration: CalibrationConfig | None = None
-        self._calibration_time = 0.0
-        self._calibration_error = ""
-        self._calibration_warning = ""
+        self._calibration = _CalibrationReading()
         self._last_status_time = 0.0
         self._status_count = 0
         self._endpoint_conflict = False
@@ -199,22 +213,38 @@ class VehicleTelemetry:
         )
         return translation + rotation
 
+    def observe_calibration(self, status, expected_version: str, publisher_count: Callable[[], int]) -> None:
+        """先检查版本和配置完整度，仅对有效候选查询发布者唯一性。"""
+        config = None
+        error = warning = ""
+        if status.interface_version != expected_version:
+            error = "校准服务接口版本不兼容"
+        elif not status.service_available:
+            error = "校准服务报告不可用"
+        elif not status.service_instance_id or not status.config_fingerprint or status.window_size <= 0:
+            warning = "校准服务配置不完整"
+        elif publisher_count() != 1:
+            error = "校准状态发布者不唯一或已离线"
+        else:
+            config = CalibrationConfig(
+                frozenset(status.configured_tag_ids), status.window_size,
+                status.tag_search_protocol,
+            )
+            if getattr(status, "application_state_text", "") == "unknown":
+                warning = "校准应用结果未知"
+        self.update_calibration(config, error, warning)
+
     def update_calibration(self, config: CalibrationConfig | None, error: str = "", warning: str = "") -> None:
         """允许无效或冲突的状态立即撤销上次配置。"""
         with self._lock:
-            self._calibration = config
-            self._calibration_error = error
-            self._calibration_warning = warning
-            self._calibration_time = time.monotonic()
+            self._calibration = _CalibrationReading(config, error, warning, time.monotonic())
 
     def mark_disconnected(self) -> None:
         """本地仿真清理后立即清除旧机载/飞控连接状态。"""
         with self._lock:
             self._endpoint_conflict = False
             self._snapshot = VehicleSnapshot()
-            self._calibration = None
-            self._calibration_time = 0.0
-            self._calibration_error = self._calibration_warning = ""
+            self._calibration = _CalibrationReading()
             self._last_status_time = 0.0
             self._status_count = 0
             self._status_times.clear()
@@ -250,9 +280,6 @@ class VehicleTelemetry:
             snapshot = self._snapshot
             last_status_time = self._last_status_time
             calibration = self._calibration
-            calibration_time = self._calibration_time
-            calibration_error = self._calibration_error
-            calibration_warning = self._calibration_warning
             status_times = tuple(self._status_times)
         now = time.monotonic()
         status_age = max(0.0, now - last_status_time) if last_status_time else 0.0
@@ -266,17 +293,14 @@ class VehicleTelemetry:
             status_rate = (len(recent_times) - 1) / (
                 recent_times[-1] - recent_times[0]
             )
+        config, error = calibration.at(now)
         snapshot = replace(
             snapshot,
             status_rate_hz=status_rate,
             status_age_seconds=status_age,
-            calibration_service_error=calibration_error or (
-                "校准服务状态超时" if calibration_time and now - calibration_time > self._CALIBRATION_STALE_SECONDS else ""
-            ),
-            calibration_service_warning=calibration_warning,
-            calibration_config=(
-                calibration if now - calibration_time <= self._CALIBRATION_STALE_SECONDS else None
-            ),
+            calibration_service_error=error,
+            calibration_service_warning=calibration.warning,
+            calibration_config=config,
         )
         if snapshot.onboard_available and status_age > self._STATUS_STALE_SECONDS:
             return replace(

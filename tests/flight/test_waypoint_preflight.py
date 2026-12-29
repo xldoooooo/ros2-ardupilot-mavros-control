@@ -1,6 +1,7 @@
 """手动起飞的航点警告只读、一次汇总，保留原有确认与准入。"""
 
 from dataclasses import replace
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -63,16 +64,49 @@ def test_calibration_window_and_route_overrides():
     assert len(errors) == 2 and "Tag 7" in errors[0] and "尺寸非法" in errors[1]
 
 
+def test_calibration_status_requires_one_publisher_and_revokes_previous_config():
+    store = _VehicleStateStore("test")
+    status = SimpleNamespace(
+        interface_version="2", service_available=True, service_instance_id="server", config_fingerprint="ok",
+        window_size=2, configured_tag_ids=[5, 6], tag_search_protocol=1, application_state_text="unknown",
+    )
+    store.observe_calibration(status, "2", lambda: 1)
+    accepted = store.snapshot()
+    assert accepted.calibration_config == _CONFIG and accepted.calibration_service_warning == "校准应用结果未知"
+    store.observe_calibration(status, "2", lambda: 2)
+    rejected = store.snapshot()
+    assert rejected.calibration_config is None and not rejected.calibration_service_warning
+    assert rejected.calibration_service_error == "校准状态发布者不唯一或已离线"
+    count = Mock(return_value=1)
+    status.config_fingerprint = ""
+    store.observe_calibration(status, "2", count)
+    assert store.snapshot().calibration_service_warning == "校准服务配置不完整"
+    store.observe_calibration(status, "other", count)
+    assert store.snapshot().calibration_service_error == "校准服务接口版本不兼容"
+    count.assert_not_called()
+
+
 def test_calibration_config_expires_and_clears(monkeypatch):
     store = _VehicleStateStore("test")
     monkeypatch.setattr("ground_station_core.ros_controller.time.monotonic", lambda: 10.)
-    store.update_calibration(_CONFIG)
+    store.update_calibration(_CONFIG, warning="应用未知")
     assert store.snapshot().calibration_config == _CONFIG
+    monkeypatch.setattr("ground_station_core.ros_controller.time.monotonic", lambda: 13.)
+    assert store.snapshot().calibration_config == _CONFIG
+    assert not store.snapshot().calibration_service_error
     monkeypatch.setattr("ground_station_core.ros_controller.time.monotonic", lambda: 14.)
-    assert store.snapshot().calibration_config is None
+    stale = store.snapshot()
+    assert stale.calibration_config is None and stale.calibration_service_error == "校准服务状态超时"
+    assert stale.calibration_service_warning == "应用未知"
+    store.update_calibration(None, error="不兼容")
+    monkeypatch.setattr("ground_station_core.ros_controller.time.monotonic", lambda: 18.)
+    assert store.snapshot().calibration_service_error == "不兼容"
+    assert not store.snapshot().calibration_service_warning
     store.update_calibration(_CONFIG)
     store.mark_disconnected()
-    assert store.snapshot().calibration_config is None
+    empty = store.snapshot()
+    assert empty.calibration_config is None
+    assert not empty.calibration_service_error and not empty.calibration_service_warning
 
 
 def test_no_warning_for_empty_valid_or_upstream_takeoff():

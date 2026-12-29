@@ -9,7 +9,7 @@ from .command_transport import CommandEndpoints, ServiceEndpoint
 from .config import INTERFACE_PREFIX, LINE_FOLLOW_PROTOCOL, TAG_SEARCH_PROTOCOL
 from .control_lease import LeaseEndpoints
 from .event_log import EventLog
-from .models import CalibrationConfig, VehicleSnapshot, WaypointFlightStrategy
+from .models import VehicleSnapshot, WaypointFlightStrategy
 from .service_telemetry import BackendTelemetry, VideoTelemetry
 from .vehicle_telemetry import VehicleTelemetry
 
@@ -236,24 +236,7 @@ class RosConnection:
                 raise ValueError("本地校准状态接口缺少必要字段")
 
             def observe(status: CorrectionStatus) -> None:
-                config = None
-                error = warning = ""
-                if status.interface_version != correction_version:
-                    error = "校准服务接口版本不兼容"
-                elif not status.service_available:
-                    error = "校准服务报告不可用"
-                elif not status.service_instance_id or not status.config_fingerprint or status.window_size <= 0:
-                    warning = "校准服务配置不完整"
-                elif node.count_publishers(topic) != 1:
-                    error = "校准状态发布者不唯一或已离线"
-                else:
-                    config = CalibrationConfig(
-                        frozenset(status.configured_tag_ids), status.window_size,
-                        status.tag_search_protocol,
-                    )
-                    if getattr(status, "application_state_text", "") == "unknown":
-                        warning = "校准应用结果未知"
-                telemetry.update_calibration(config, error, warning)
+                telemetry.observe_calibration(status, correction_version, lambda: node.count_publishers(topic))
 
             node.create_subscription(CorrectionStatus, topic, observe, qos)
         except Exception as exc:
