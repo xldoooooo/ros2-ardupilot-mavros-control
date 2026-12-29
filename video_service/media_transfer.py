@@ -47,10 +47,16 @@ class UploadQueue:
         self.db.commit()
         for name in ('manifests', 'acks'):
             (self.root / name).mkdir(exist_ok=True)
-        for record in self.records():
+        for record in self._read_records(check_index=True):
             if record['state'] == 'uploading':
                 record.update(state='retry', retry_at=0)
                 self._save(record)
+
+    @staticmethod
+    def _indexable(record):
+        """Queue-generated IDs are ASCII and timestamps can be sorted together."""
+        return (isinstance(record, dict) and isinstance(record.get('id'), str)
+                and record['id'].isascii() and isinstance(record.get('created_at'), (int, float)))
 
     def _save(self, record):
         """Persist a whole queue record in one SQLite transaction."""
@@ -65,12 +71,52 @@ class UploadQueue:
                                   acknowledged_at=record.get('acknowledged_at') or time.time())
             self.db.execute('INSERT OR REPLACE INTO uploads VALUES (?, ?)',
                             (record['id'], json.dumps(record, ensure_ascii=False)))
+            # Count only our own known writes to uploads and delivery. Other changes force a scan.
+            if self._indexable(record):
+                self._known_changes += 1
 
     def records(self):
         """Return upload states without blocking on hashing or network activity."""
+        return self._read_records()
+
+    def _read_records(self, *, check_index=False):
+        """Verify keys at recovery or after untracked writes, without a second full scan."""
         with self.lock:
-            rows = self.db.execute('SELECT data FROM uploads').fetchall()
-        return sorted((json.loads(row[0]) for row in rows), key=lambda row: row['created_at'])
+            if check_index:
+                version = self.db.execute('PRAGMA data_version').fetchone()[0]
+                changes = self.db.total_changes
+                # Unreadable TEXT, BLOB and NULL keys must not override the embedded JSON ID.
+                rows = self.db.execute(
+                    "SELECT data, CASE WHEN typeof(id)='text' THEN CAST(id AS BLOB) END FROM uploads"
+                ).fetchall()
+            else:
+                rows = self.db.execute('SELECT data FROM uploads').fetchall()
+        records = [json.loads(row[0]) for row in rows]
+        if check_index:
+            # Only called during construction or under the outer queue lock.
+            valid = all(self._indexable(record) and record['id'].encode() == row[1]
+                        for row, record in zip(rows, records))
+            self._index_version = version if valid and not self.db.in_transaction else None
+            self._known_changes = changes
+        records.sort(key=lambda row: row['created_at'])
+        return records
+
+    def _active_record(self):
+        """Read the active row afresh, preserving full-scan errors on unverified queues."""
+        with self.lock:
+            key = self._active_record_id
+            valid_key = key is None or (isinstance(key, str) and key.isascii())
+            if self._index_version is not None and valid_key:
+                row = None
+                if key is not None:
+                    row = self.db.execute('SELECT data FROM uploads WHERE id=?', (key,)).fetchone()
+                # total_changes is connection-local. Check data_version after the read for
+                # commits by other connections, including commits during the lookup.
+                if (self.db.total_changes == self._known_changes
+                        and self.db.execute('PRAGMA data_version').fetchone()[0] == self._index_version):
+                    return json.loads(row[0]) if row else None
+            records = self._read_records(check_index=True)
+            return next((record for record in records if record['id'] == key), None)
 
     def summary(self, session_id=None):
         """Expose small upload snapshots for ground session notices without local paths."""
@@ -150,6 +196,7 @@ class UploadQueue:
             with self.db:
                 self.db.execute('INSERT OR REPLACE INTO delivery VALUES (?, ?, ?)',
                                 (session_id, state, str(reason)))
+                self._known_changes += 1
             if state == 'failed':
                 logging.error('Media delivery stopped: session=%s reason=%s', session_id, reason)
             for record in self.records():
@@ -158,7 +205,7 @@ class UploadQueue:
                 if state == 'fallback' and record['kind'] == 'video' and record['state'] == 'held':
                     record.update(state='queued', retry_at=0)
                 self._save(record)
-            active = next((record for record in self.records() if record['id'] == self._active_record_id), None)
+            active = self._active_record()
             should_stop = (active and active['session_id'] == session_id and
                            (state == 'failed' or state == 'ready' and active['kind'] == 'video'))
             if should_stop and self.current_process and self.current_process.poll() is None:
@@ -170,7 +217,7 @@ class UploadQueue:
         if self.stop.is_set():
             raise RuntimeError('Upload queue is stopping')
         if self._active_record_id:
-            active = next((record for record in self.records() if record['id'] == self._active_record_id), None)
+            active = self._active_record()
             if active and active['state'] in {'needs_attention', 'retained', 'cache_deleted'}:
                 raise RuntimeError('Session media upload stopped by delivery decision')
 
