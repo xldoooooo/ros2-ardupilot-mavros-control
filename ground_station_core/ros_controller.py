@@ -13,9 +13,8 @@ import uuid
 from collections import deque
 from dataclasses import replace
 
-from . import command_codec
+from . import command_codec, command_results
 from .config import (
-    AVOIDANCE_BACKEND_SWITCH_TIMEOUT_SECONDS,
     HARDWARE_DISCOVERY_RANGE,
     HARDWARE_DOMAIN_ID,
     HEARTBEAT_PERIOD_SECONDS,
@@ -496,10 +495,7 @@ class GroundStationRosController:
         self._lease_sequence_lock = threading.Lock()
         self._lease_sequence = 0
 
-        self._result_condition = threading.Condition()
-        self._result_sequence = 0
-        self._results: deque[CommandResult] = deque(maxlen=512)
-        self._ticket_results: dict[int, CommandResult] = {}
+        self._command_results = command_results.CommandResults(self._events)
         self._video_lock = threading.RLock()
         self._video_snapshot = VideoServiceSnapshot()
         self._video_status_received_at = 0.0
@@ -1047,23 +1043,13 @@ class GroundStationRosController:
 
     def results_after(self, sequence: int) -> list[CommandResult]:
         """返回指定本地结果序号之后的增量事件。"""
-        with self._result_condition:
-            return [result for result in self._results if result.sequence > sequence]
+        return self._command_results.results_after(sequence)
 
     def wait_for_result(
         self, ticket: int, timeout: float, require_final: bool = True
     ) -> CommandResult | None:
         """供初始化流程与 CLI 等待机载命令的终态或进度。"""
-        deadline = time.monotonic() + timeout
-        with self._result_condition:
-            while True:
-                result = self._ticket_results.get(ticket)
-                if result is not None and (result.final or not require_final):
-                    return result
-                remaining = deadline - time.monotonic()
-                if remaining <= 0.0:
-                    return None
-                self._result_condition.wait(timeout=remaining)
+        return self._command_results.wait_for_result(ticket, timeout, require_final)
 
     def _reset_video_runtime(self) -> None:
         """切换 ROS 域时丢弃旧域视频状态，保留本地事件序号单调性。"""
@@ -1122,28 +1108,9 @@ class GroundStationRosController:
         waypoint_count: int = 0,
     ) -> None:
         """统一保存本地传输错误与远端可靠命令结果。"""
-        with self._result_condition:
-            self._result_sequence += 1
-            result = CommandResult(
-                self._result_sequence,
-                ticket,
-                command,
-                success,
-                message,
-                final,
-                waypoint_index,
-                waypoint_count,
-            )
-            self._results.append(result)
-            self._ticket_results[ticket] = result
-            self._result_condition.notify_all()
-        detail = f"{command} (ticket={ticket})：{message}"
-        if not success:
-            self._events.error("command", detail)
-        elif final or command != "motion":
-            self._events.info("command", detail)
-        else:
-            self._events.debug("command", detail)
+        self._command_results.record(
+            ticket, command, success, message, final, waypoint_index, waypoint_count,
+        )
 
     def _ingest_command_result(self, message: object, successful: bool) -> None:
         """保留机载可靠结果中用于 GUI 终态投影的航点计数。"""
@@ -1339,7 +1306,7 @@ class GroundStationRosController:
                 "subscriptions": subscriptions,
                 **backend_entities,
             }
-            pending_services: dict[int, tuple] = {}
+            pending_services: command_results.PendingServices = {}
             lease_state = {
                 "sequence": 0,
                 "future": None,
@@ -1922,7 +1889,7 @@ class GroundStationRosController:
             return self._lease_sequence
 
     def _process_one_command(
-        self, ros_entities: dict[str, object], pending_services: dict[int, tuple]
+        self, ros_entities: dict[str, object], pending_services: command_results.PendingServices
     ) -> None:
         """每轮最多发送一个高层请求，保持客户端事件循环可响应。"""
         upload = ros_entities.get("tag_upload")
@@ -2086,51 +2053,12 @@ class GroundStationRosController:
                 )
 
             future = client.call_async(request)
-            pending_services[command.ticket] = (
-                future,
-                command,
-                time.monotonic() + (
-                    AVOIDANCE_BACKEND_SWITCH_TIMEOUT_SECONDS
-                    if command.name == "avoidance_backend" else 6.0
-                ),
-            )
+            command_results.track_service(pending_services, command, future)
         except Exception as exc:
             self._emit_result(
                 command.ticket, command.name, False, f"发送 {command.name} 失败: {exc}"
             )
 
-    def _poll_pending_services(self, pending_services: dict[int, tuple]) -> None:
-        """将服务级拒绝/超时转换为 GUI 可见终态；执行结果由机载话题返回。"""
-        now = time.monotonic()
-        for ticket, (future, command, deadline) in tuple(pending_services.items()):
-            if future.done():
-                try:
-                    response = future.result()
-                    accepted = bool(response and (
-                        response.success if command.name == "avoidance_backend" else response.accepted
-                    ))
-                    if accepted and command.name in {"navigation_mode", "avoidance_backend"}:
-                        self._emit_result(ticket, command.name, True, response.message, final=True)
-                    if not accepted:
-                        message = response.message if response else "机载服务无响应"
-                        self._emit_result(
-                            ticket, command.name, False, message, final=True
-                        )
-                except Exception as exc:
-                    self._emit_result(
-                        ticket,
-                        command.name,
-                        False,
-                        f"机载服务调用异常: {exc}",
-                        final=True,
-                    )
-                pending_services.pop(ticket, None)
-            elif now >= deadline:
-                self._emit_result(
-                    ticket,
-                    command.name,
-                    False,
-                    "等待机载服务接收确认超时",
-                    final=True,
-                )
-                pending_services.pop(ticket, None)
+    def _poll_pending_services(self, pending_services: command_results.PendingServices) -> None:
+        """将本轮服务回执汇入与机载结果共用的事件流。"""
+        command_results.poll_services(pending_services, self._emit_result)
