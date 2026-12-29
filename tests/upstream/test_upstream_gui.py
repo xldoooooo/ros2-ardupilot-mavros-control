@@ -574,6 +574,24 @@ def test_hidden_upstream_panel_pauses_ui_and_catches_up_without_disconnect() -> 
         _close_window(window)
 
 
+def test_raw_frame_cursor_survives_eviction_and_clear() -> None:
+    """清空只丢历史，继续沿用读者持有的上一帧序号。"""
+    journal = RawFrameJournal(max_frames=2)
+    assert journal.frames_after(0) == ()
+    first = journal.append("RX", "1")
+    second = journal.append("TX", "2")
+    third = journal.append("RX", "3")
+    assert journal.frames_after(first.sequence) == (second, third)
+    assert journal.frames_after(third.sequence) == ()
+    assert journal.frames_after(third.sequence + 1) == ()
+    assert journal.frames_after(0) == (second, third)
+    journal.clear()
+    assert journal.frames_after(0) == ()
+    fourth = journal.append("TX", "4")
+    assert fourth.sequence == third.sequence + 1
+    assert journal.frames_after(third.sequence) == (fourth,)
+
+
 def test_shared_raw_views_keep_filters_pause_gaps_and_clear_separate() -> None:
     """两视图独立阅读，缓冲淘汰明确报缺，显式共享清空同步隐藏视图。"""
     _application()
