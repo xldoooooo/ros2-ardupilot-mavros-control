@@ -74,7 +74,7 @@ def _start_calibration(h):
     assert h.status[-1].waypoint_index == 1 and h.status[-1].calibration_active
 
 
-def _advance_after(h, recovery):
+def _advance_after(h, recovery, hold=_HOLD):
     """Measure the executor's first reliable transition, independent of status polling."""
     def advances():
         """Collect only the progress of this two-point task."""
@@ -84,7 +84,7 @@ def _advance_after(h, recovery):
     h.until(lambda: advances() and h.status[-1].waypoint_index == 2)
     delay = (advances()[0] - recovery).nanoseconds / 1e9
     print(f"recovery_to_next={delay:.6f}s land={len(h.land_calls)}")
-    assert delay >= _HOLD
+    assert delay >= hold
     assert not h.land_calls and len(h.starts) == 1
 
 
@@ -150,3 +150,67 @@ def test_fusion_does_not_count_interrupted_evidence(calibration_node, loss):
         ext.revision = ext.final_sample_revision = status.extnav_revision = ext.revision - 1
     _advance_after(h, recovery)
     assert still_here == 1
+
+
+@pytest.mark.parametrize("avoidance_node", [{
+    "waypoint_hold_seconds": .1, "pose_timeout_seconds": .5, "status_frequency": 50.,
+}], indirect=True)
+@pytest.mark.parametrize("stream", ["raw", "velocity"])
+def test_unrelated_job_while_applying(calibration_node, stream):
+    """Physical hold must not stop tracking inputs if a different job starts reporting."""
+    h = calibration_node
+    _start_calibration(h)
+    h.calibration.state = h.calibration.STATE_APPLYING
+    h.position_x = .2
+    h.until(lambda: h.status[-1].target_position.x > .19)
+    h.calibration.job_id = "other"
+    h.spin(.08)
+    h.position_x = .35
+    if stream == "raw":
+        h.publish_raw = False
+    else:
+        h.publish_velocity = False
+    h.spin(.2)
+    target = h.status[-1].target_position.x
+    h.spin(.52)
+    print(f"applying stream={stream} target={target:.3f} lands={h.land_calls}")
+    assert abs(target - .35) < 1e-6
+    assert h.land_calls == ["LAND"]
+    assert not any(s.waypoint_index == 2 for s in h.status)
+
+
+@pytest.mark.parametrize("avoidance_node", [{
+    "waypoint_hold_seconds": .6, "pose_timeout_seconds": .5, "status_frequency": 50.,
+}], indirect=True)
+@pytest.mark.parametrize("stream", ["pose", "velocity_local"])
+def test_one_repeated_post_ack_sample(calibration_node, monkeypatch, stream):
+    """Repeated delivery of one stamped packet cannot certify a long dwell."""
+    h = calibration_node
+    _start_calibration(h)
+    h.external_x = .7
+    h.finish_calibration()
+    h.until(lambda: "自动校准已应用" in h.status[-1].calibration_detail)
+    publisher = h.pubs[f"local_position/{stream}"]
+    send = publisher.publish
+    frozen = h.node.get_clock().now().to_msg()
+
+    def repeated(message):
+        """Repeat a valid post-application stamp while bridge samples continue to advance."""
+        message.header.stamp = frozen
+        send(message)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(publisher, "publish", repeated)
+        h.external_x = 0.
+        h.spin(.85)
+        held = h.status[-1].waypoint_index
+    recovery = h.node.get_clock().now()
+    if stream == "pose":
+        def current(message):
+            """Restore a stamped pose stream in this otherwise unstamped double."""
+            message.header.stamp = h.node.get_clock().now().to_msg()
+            send(message)
+
+        monkeypatch.setattr(publisher, "publish", current)
+    _advance_after(h, recovery, .6)
+    assert held == 1
