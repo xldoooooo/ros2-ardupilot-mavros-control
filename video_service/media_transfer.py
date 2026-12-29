@@ -15,6 +15,9 @@ import uuid
 
 from .media_store import atomic_json, file_hash, safe_component, safe_media_filename
 
+# A legacy pathname alone cannot establish which original now occupies it.
+UNVERIFIED_SOURCE = '旧版缓存缺少原片校验信息或校验不符，已保留文件，请人工核对'
+
 
 class UploadQueue:
     """Run media transfer independently of capture and flight-control lifecycles."""
@@ -48,6 +51,7 @@ class UploadQueue:
         for name in ('manifests', 'acks'):
             (self.root / name).mkdir(exist_ok=True)
         self._blocked_sessions = set()
+        self._legacy_mismatches = {}
         for record in self._read_records(check_index=True):
             if record['state'] == 'uploading' and self._can_process(record):
                 record.update(state='retry', retry_at=0)
@@ -387,13 +391,32 @@ class UploadQueue:
         """A replacement can preserve size and mtime. ctime also covers in-place overwrites."""
         return [info.st_dev, info.st_ino, info.st_ctime_ns]
 
+    def _expected_source(self, record):
+        """Verify pre-identity uploads by their saved digest, outside any queue transaction."""
+        if 'source_identity' in record or not record.get('sha256'):
+            return record.get('source_identity')
+        source = Path(record['path'])
+        info = source.stat()
+        if info.st_size != record['size'] or info.st_mtime_ns != record.get('source_mtime_ns'):
+            return None
+        identity = self._source_identity(info)
+        # A changed, expired video must not be rehashed every two seconds.
+        evidence = (identity, record['sha256'])
+        if self._legacy_mismatches.get(record['id']) == evidence:
+            return None
+        if file_hash(source) != record['sha256']:
+            self._legacy_mismatches[record['id']] = evidence
+            return None
+        self._legacy_mismatches.pop(record['id'], None)
+        return identity
+
     @classmethod
-    def _verify_source(cls, record, info):
-        """Recheck the fingerprint when available. Older unsent files had no timestamp."""
-        if not record.get('sha256') and record.get('source_mtime_ns') is None:
-            return
+    def _verify_source(cls, record, info, identity):
+        """Recheck the verified file immediately before use, including after a legacy hash."""
+        if not identity:
+            raise OSError(UNVERIFIED_SOURCE)
         if (info.st_size != record['size'] or info.st_mtime_ns != record.get('source_mtime_ns')
-                or 'source_identity' in record and cls._source_identity(info) != record['source_identity']):
+                or cls._source_identity(info) != identity):
             if record.get('sha256'):
                 raise OSError('Finalized upload source changed after its first attempt')
             raise OSError('Finalized upload source changed after enqueue')
@@ -405,8 +428,14 @@ class UploadQueue:
         record.update(state='uploading', attempts=record['attempts'] + 1, error='')
         self._save(record)
         self._check_active()
-        if record['kind'] != 'event' and (not record['path'] or not Path(record['path']).is_file()):
-            raise FileNotFoundError(errno.ENOENT, 'Aircraft original/source is unavailable', record['path'])
+        if record['kind'] != 'event':
+            if not record['path'] or not Path(record['path']).is_file():
+                raise FileNotFoundError(errno.ENOENT, 'Aircraft original/source is unavailable', record['path'])
+            identity = self._expected_source(record)
+            if not identity:
+                record.update(state='needs_attention', error=UNVERIFIED_SOURCE, retry_at=0)
+                self._save(record)
+                return
         inbox = self._remote('inbox', self.aircraft_id)
         ack = self._remote('ack', self.aircraft_id)
         self._ssh(f'mkdir -p -- {shlex.quote(inbox)} {shlex.quote(ack)}')
@@ -419,7 +448,7 @@ class UploadQueue:
         else:
             source = Path(record['path'])
             before = source.stat()
-            self._verify_source(record, before)
+            self._verify_source(record, before, identity)
             sha256 = record['sha256'] or file_hash(source)
             after = source.stat()
             if (before.st_size != after.st_size or before.st_mtime_ns != after.st_mtime_ns
@@ -427,7 +456,8 @@ class UploadQueue:
                 raise OSError('Media changed while hashing; enqueue only finalized files')
             filename = record['id'] + source.suffix.lower()
             safe_component(filename)
-            record.update(size=after.st_size, sha256=sha256, source_mtime_ns=after.st_mtime_ns)
+            record.update(size=after.st_size, sha256=sha256, source_mtime_ns=after.st_mtime_ns,
+                          source_identity=identity)
             self._save(record)
             manifest.update(size=record['size'], sha256=sha256, filename=filename,
                             original_filename=safe_media_filename(source.name))
@@ -488,6 +518,15 @@ class UploadQueue:
     def _delete_if_current(self, record):
         """Reserve the SQLite writer only for the final recheck, unlink and record update."""
         with self.lock:
+            if self.db.in_transaction:
+                return False
+        issue = ''
+        try:
+            identity = self._expected_source(record) if record['path'] else None
+        except OSError as error:
+            issue = str(error)
+            identity = None
+        with self.lock:
             # Never commit a caller's transaction. A rollback cannot restore an unlinked file.
             if self.db.in_transaction:
                 return False
@@ -507,7 +546,10 @@ class UploadQueue:
                         if len(self._source_ids.get(record['path'], ())) > 1:
                             raise OSError('另有媒体记录引用同一路径，已保留原片')
                         source = Path(record['path'])
-                        self._verify_source(record, source.stat())
+                        info = source.stat()
+                        if issue:
+                            raise OSError(issue)
+                        self._verify_source(record, info, identity)
                         source.unlink(missing_ok=True)
                 except FileNotFoundError:
                     pass
