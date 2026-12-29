@@ -55,6 +55,9 @@ class UploadQueue:
 
     def _identify_owners(self, records):
         """Reuse the verified queue scan. The decision table is keyed only by session."""
+        self._source_ids = {}
+        for record in records:
+            self._track_source(record)
         foreign = {r.get('session_id') for r in records
                    if r.get('aircraft_id') not in (None, '', self.aircraft_id)}
         # An unlabelled original or event alone is not evidence for the current profile.
@@ -73,6 +76,18 @@ class UploadQueue:
         # filename before that profile's retention timer expires.
         self._blocked_paths = {r['path'] for r in records if r.get('session_id') in foreign
                                and r.get('path') and r.get('state') != 'cache_deleted'}
+
+    def _track_source(self, record):
+        """Several local sessions can share an immutable path, but none may unlink it alone."""
+        path, key = record.get('path'), record.get('id')
+        if not isinstance(path, str) or not path or not isinstance(key, str):
+            return
+        if record.get('state') != 'cache_deleted':
+            self._source_ids.setdefault(path, set()).add(key)
+        elif path in self._source_ids:
+            self._source_ids[path].discard(key)
+            if not self._source_ids[path]:
+                del self._source_ids[path]
 
     def _can_process(self, record):
         """Keep foreign and ambiguous history readable but out of automatic work."""
@@ -126,6 +141,7 @@ class UploadQueue:
         """Write inside the caller's locked transaction, without an implicit intermediate commit."""
         self.db.execute('INSERT OR REPLACE INTO uploads VALUES (?, ?)',
                         (record['id'], json.dumps(record, ensure_ascii=False)))
+        self._track_source(record)
         # A newly labelled sibling can establish ownership for an unlabelled original.
         if (self._indexable(record)
                 and (not self._blocked_sessions or record['session_id'] not in self._blocked_sessions)):
@@ -480,6 +496,8 @@ class UploadQueue:
                     return False
                 try:
                     if record['path']:
+                        if len(self._source_ids.get(record['path'], ())) > 1:
+                            raise OSError('另有媒体记录引用同一路径，已保留原片')
                         source = Path(record['path'])
                         self._verify_source(record, source.stat())
                         source.unlink(missing_ok=True)
