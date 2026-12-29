@@ -17,7 +17,9 @@ import time
 
 # The supervisor and CPU worker also launch this file directly.
 _PROJECT_ROOT = Path(__file__).resolve().parents[1]
-if not __package__ and str(_PROJECT_ROOT) not in sys.path:
+if not __package__:
+    if str(_PROJECT_ROOT) in sys.path:
+        sys.path.remove(str(_PROJECT_ROOT))
     sys.path.insert(0, str(_PROJECT_ROOT))
 
 from video_service.camera_app.relay_status import status_path, write_status

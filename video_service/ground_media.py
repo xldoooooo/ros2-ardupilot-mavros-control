@@ -25,7 +25,9 @@ from urllib.request import urlopen
 
 # Resolve the source checkout even when launched directly by systemd.
 PROJECT = Path(__file__).resolve().parents[1]
-if not __package__ and str(PROJECT) not in sys.path:
+if not __package__:
+    if str(PROJECT) in sys.path:
+        sys.path.remove(str(PROJECT))
     sys.path.insert(0, str(PROJECT))
 
 from video_service.media_store import MediaStore, atomic_json, safe_component

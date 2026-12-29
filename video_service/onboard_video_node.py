@@ -32,7 +32,9 @@ from guided_interfaces.srv import SetVideoState
 
 # systemd 直接执行本脚本，工作目录不一定是项目根。
 _PROJECT_ROOT = Path(__file__).resolve().parents[1]
-if not __package__ and str(_PROJECT_ROOT) not in sys.path:
+if not __package__:
+    if str(_PROJECT_ROOT) in sys.path:
+        sys.path.remove(str(_PROJECT_ROOT))
     sys.path.insert(0, str(_PROJECT_ROOT))
 
 from project_configuration import config_dir
