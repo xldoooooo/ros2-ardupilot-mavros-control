@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.support.avoidance_node import avoidance_node
+from tests.support.avoidance_node import avoidance_node, _issued_acceleration
 from tests.support.calibration_node import calibration_node, execute, point
 from tests.support.navigation_node import navigation_node, navigation_process_settings
 
@@ -204,12 +204,63 @@ def test_map_line_reaches_the_accepted_leg_only_inside_the_live_target(
         advance()
     stamps = [m.header.stamp.sec * 1_000_000_000 + m.header.stamp.nanosec
               for m in h.attitudes[first_output:]]
+    assert len(stamps) > 1
     gaps = sorted((b - a) * 1.e-6 for a, b in zip(stamps, stamps[1:]))
     print("line map recovery_s", time.monotonic() - restored, "outputs", len(stamps),
           "median,p95,max_ms", gaps[len(gaps) // 2], gaps[int(.95 * len(gaps))], gaps[-1])
     assert [r.status for r in h.results if r.final and r.command == "waypoints"] == [
         CommandResult.STATUS_SUCCEEDED]
     assert not h.mode_calls
+
+
+@pytest.mark.parametrize("avoidance_node", [dict(WORKER, waypoint_tolerance=.10)], indirect=True)
+def test_closed_loop_reaches_the_tape_after_losing_pixels(calibration_node, worker_files, monkeypatch):
+    """Feed actuator outputs back through an ideal point mass. No vehicle or camera is used."""
+    import numpy as np
+    from guided_interfaces.msg import CommandResult
+
+    h = calibration_node
+    basis(h)
+    (worker_files / "mode").write_text("moving")
+    velocity = np.zeros(3)
+    position = np.array([0., 0., h.height])
+    pub = h.pubs["local_position/velocity_local"]
+    publish = pub.publish
+
+    def measured(message):
+        """Report the lateral velocity omitted by the original straight-line harness."""
+        message.twist.linear.y = velocity[1]
+        publish(message)
+
+    monkeypatch.setattr(pub, "publish", measured)
+    first = processed = len(h.attitudes)
+    dt = .01  # Fixed 100 Hz ideal attitude response. Measure DDS timing separately.
+    assert submit(h, [point(3.2, calibration=False)], generator=2).accepted
+    deadline = time.monotonic() + 15.
+    while time.monotonic() < deadline and not any(r.final and r.command == "waypoints" for r in h.results):
+        h.spin(.005)
+        for message in h.attitudes[processed:]:
+            acceleration = np.asarray(_issued_acceleration(message))
+            position += dt * velocity + .5 * dt**2 * acceleration
+            velocity += dt * acceleration
+            processed += 1
+        h.position_x, h.position_y, h.height = map(float, position)
+        h.velocity_x, h.velocity_z = float(velocity[0]), float(velocity[2])
+        h.raw_xy = (h.position_x, h.position_y)
+    events = (worker_files / "events").read_text()
+    errors = [np.hypot(s.target_position.x - s.position.x, s.target_position.y - s.position.y)
+              for s in h.status if s.line_follow_detail]
+    gaps = np.diff([m.header.stamp.sec * 1_000_000_000 + m.header.stamp.nanosec
+                    for m in h.attitudes[first:]]) * 1.e-6
+    assert errors and gaps.size
+    print("feedback", events, "position", position, "speed", np.linalg.norm(velocity),
+          "horizontal RMS,peak", np.sqrt(np.mean(np.square(errors))), max(errors),
+          "outputs", len(gaps) + 1, "p50,p95,max_ms", np.percentile(gaps, [50, 95, 100]))
+    assert [r.status for r in h.results if r.final and r.command == "waypoints"] == [
+        CommandResult.STATUS_SUCCEEDED]
+    assert "anchor" in events and "blind" in events and events.index("anchor") < events.index("blind")
+    assert np.linalg.norm(position - [3.2, .15, 1.]) < .10
+    assert not h.land_calls
 
 
 @pytest.mark.parametrize("avoidance_node", [WORKER], indirect=True)
