@@ -577,6 +577,63 @@ def test_new_round_reserves_preexisting_orphan_decision_id(tmp_path):
         assert list(service.queue.db.execute('SELECT * FROM delivery')) == [(candidate, 'ready', '')]
 
 
+@pytest.mark.parametrize('starts', [0, 1, 2])
+@pytest.mark.parametrize('already_ready', [False, True])
+def test_legacy_delivery_cannot_cover_two_rounds_with_the_same_id(tmp_path, starts, already_ready):
+    """Two old services could independently start the same ID. One round may also have two files."""
+    paths = [tmp_path / f'{number}.mp4' for number in (1, 2)]
+    session = 'mission-20261027-123456'
+    with closing(UploadQueue(tmp_path / 'air', 'uav002', 'unused', '/offline')) as old:
+        old.enqueue_event('session_start', 'other', {'started_at': 1.})
+        for number, path in enumerate(paths):
+            path.write_bytes(f'recording {number}'.encode())
+            metadata = dict(session_id=session, source_id=f'gui-{number}', started_at=2. + number / 10,
+                            mission_sequence=number + 1)
+            if number < starts:
+                old.enqueue_event('session_start', session, metadata)
+            key = old.enqueue(path, 'video', session, metadata, held=True)
+            row = next(r for r in old.records() if r['id'] == key)
+            row.pop('source_identity')
+            replace_upload(old, dict(row, state='retained' if already_ready else (
+                'awaiting_ack' if not number else 'retry'), sha256=file_hash(path),
+                acknowledged_at=5. if already_ready else None))
+            if number < starts:
+                old.enqueue_event('session_end', session, dict(metadata, ended_at=4. + number))
+        with old.db:
+            old.db.execute("INSERT INTO delivery VALUES (?, ?, '')", (session, 'ready' if already_ready else 'fallback'))
+
+    with sender(tmp_path, 'unused') as service:
+        queue = service.queue
+        queue.retain_seconds = 0
+        pending = queue.delivery_sessions()
+        queue.set_delivery(session, 'ready')
+        queue._cleanup()
+        if starts == 2:
+            assert [path.read_bytes() for path in paths] == [b'recording 0', b'recording 1']
+            assert not pending and '归属' in service.error
+            assert service._last_session['session_id'] == 'other'
+            assert session in queue.reserved_sessions()
+            assert not any(r['session_id'] == session for r in queue._work_records())
+            assert not queue.summary(session, for_notice=True)
+            assert len(queue.summary(session)) == 2
+        else:
+            assert pending == ([] if already_ready else [session])
+            assert not any(path.exists() for path in paths)
+
+
+def test_second_start_invalidates_the_open_queues_delivery_evidence(tmp_path):
+    """A legacy start can arrive after retention was approved, before the file is reclaimed."""
+    path = tmp_path / 'pending.mp4'
+    path.write_bytes(b'original')
+    with closing(UploadQueue(tmp_path / 'air', 'uav002', 'unused', '/offline', retain_seconds=0)) as queue:
+        queue.enqueue_event('session_start', 'same', {'source_id': 'first'})
+        queue.enqueue(path, 'video', 'same', held=True)
+        queue.set_delivery('same', 'ready')
+        queue.enqueue_event('session_start', 'same', {'source_id': 'next'})
+        queue._cleanup()
+        assert path.read_bytes() == b'original'
+
+
 def test_open_services_cannot_reuse_a_same_second_delivery(tmp_path):
     """A second process can finish and deliver a round after both caches have opened."""
     path = tmp_path / 'new.mp4'
