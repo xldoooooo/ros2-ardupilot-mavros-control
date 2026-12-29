@@ -6,6 +6,7 @@ import pytest
 
 from video_service.archive_jobs import ArchiveJobs
 from video_service.recording_session import RecordingFragment, RecordingSession
+from video_service.remote_publication import RemotePublication
 from video_service.video_delivery import DeliveryLedger, UploadHistory, choose_live, choose_original, choose_rebuilt
 
 
@@ -212,3 +213,39 @@ def test_upload_history_owns_received_rows_and_returns_detached_inventories(batc
     history.include_in(second)
     assert second[0]['metadata']['tags'] == [{'id': 7}]
     assert second[0]['state'] == 'queued' and second[0]['cache_state'] == 'available'
+
+
+def test_remote_publication_confirms_legacy_receipts_against_destination_and_file():
+    """A successful receipt remains usable only at the same endpoint for the same file."""
+    target = RemotePublication('test.invalid', 2121, 'user', '/media', '/public')
+    # Generated with the deployed JSON fingerprint for this synthetic destination.
+    destination = '4b76972455a1ba3011556df7517e25cf9565cecf6be844d19da909e3346de966'
+    attempt = dict(target.uploading(), size=123, mtime_ns=1000)
+    assert attempt['destination'] == destination and target.confirmed(attempt) is None
+    ready = target.published('first', attempt, '/public/a b/clip.mp4')
+    assert attempt['state'] == 'uploading'
+    assert RemotePublication('other.invalid').confirmed(ready) is None
+    published = target.confirmed(ready)
+    assert not published.matching_path(124, 1000) and not published.matching_path(123, 999)
+    path = published.matching_path(123, 1000)
+    assert path == '/public/a b/clip.mp4'
+    assert target.inventory_fields(ready, path)['download_directory'] == 'ftp://test.invalid:2121/public/a%20b/'
+    assert not target.inventory_fields(ready, '')['download_directory']
+
+
+def test_remote_publication_separates_retry_deadlines_from_worker_warnings():
+    """A successful poll clears only its warning, even if a file remains deferred."""
+    queue = RemotePublication('test.invalid')
+    old = dict(id='photo', kind='image', created_at=1)
+    recent = dict(id='new', kind='photo', created_at=2)
+    clip = dict(id='clip', kind='video', created_at=4)
+    assert queue.ordered([clip, old, recent]) == [recent, old, clip]
+    failed = queue.failed('new', queue.uploading(), 'offline', 2)
+    assert failed['state'] == 'error' and failed['error'] == 'offline'
+    queue.queue_result('catalog')
+    assert queue.warnings() == ('公网 FTP 队列错误：catalog', '公网 FTP 上传失败，将重试：offline')
+    queue.queue_result()
+    assert queue.warnings() == ('', '公网 FTP 上传失败，将重试：offline')
+    assert queue.due('clip', 2) and not queue.due('new', 6) and queue.due('new', 7)
+    queue.published('clip', queue.uploading(), '/clip.mp4')
+    assert queue.warnings() == ('', '') and not queue.due('new', 6)

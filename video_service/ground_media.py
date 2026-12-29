@@ -4,7 +4,6 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import fcntl
 import errno
-import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import logging
@@ -31,6 +30,7 @@ from video_service.camera_app.relay_status import status_path
 from video_service.relay_config import gpu_arguments, project_path
 from video_service.public_stream import PublicStreamRelay
 from video_service.remote_ftp import RemoteFTP
+from video_service.remote_publication import RemotePublication
 from video_service.archive_jobs import ArchiveJobs
 from video_service.recording_session import RecordingFragment, RecordingSession
 from video_service.video_delivery import (
@@ -39,8 +39,6 @@ from video_service.video_delivery import (
 
 # A landed inspection must finish video delivery within this configurable interval.
 DEFAULT_DELIVERY_TIMEOUT_SECONDS = 600.0
-# Retry failed FTP transfers without holding up local processing or flight notices.
-REMOTE_FTP_RETRY_SECONDS = 5.0
 # Live relays need the worker's 20 s close and 2 s reap windows plus supervisor exit.
 RELAY_STOP_SECONDS = 25
 # A forced stop must not leave a validator waiting forever for a stuck driver.
@@ -139,7 +137,6 @@ class GroundMedia:
         self._stream_error = ''
         self._ingest_error = ''
         self._photo_error = ''
-        self._remote_ftp_queue_error = ''
         self.stop = threading.Event()
         self.workers = ThreadPoolExecutor(max_workers=3, thread_name_prefix='media-finalize')
         # Slow recording shutdown must not queue behind long decodes or hold the API lock.
@@ -156,19 +153,18 @@ class GroundMedia:
         remote = settings.get('remote_ftp') or {}
         self.remote_ftp_enabled = bool(remote.get('enabled', False))
         self._remote_ftp = None
-        self._remote_ftp_error = ''
-        self._remote_ftp_retry = {}
         self._remote_ftp_thread = None
-        self._remote_destination = ''
         if self.remote_ftp_enabled:
             try:
-                self._remote_ftp = RemoteFTP(remote)
-                destination = [self._remote_ftp.host, self._remote_ftp.port, self._remote_ftp.user,
-                               self._remote_ftp.directory, str(self._remote_ftp.path_prefix)]
-                self._remote_destination = hashlib.sha256(json.dumps(destination).encode()).hexdigest()
+                ftp = RemoteFTP(remote)
+                self._remote_ftp = ftp
+                self._publication = RemotePublication(ftp.host, ftp.port, ftp.user, ftp.directory, ftp.path_prefix)
             except (TypeError, ValueError) as exc:
-                self._remote_ftp_error = f'公网 FTP 配置无效：{exc}'
-                logging.warning(self._remote_ftp_error)
+                error = f'公网 FTP 配置无效：{exc}'
+                self._publication = RemotePublication(error=error)
+                logging.warning(error)
+        else:
+            self._publication = RemotePublication()
         try:
             timeout = float(settings.get('delivery_timeout_seconds', DEFAULT_DELIVERY_TIMEOUT_SECONDS))
         except (TypeError, ValueError):
@@ -756,29 +752,26 @@ class GroundMedia:
         if not self.store.public_url(record):
             return ''
         receipt = record.get('metadata', {}).get('remote_ftp', {})
-        if receipt.get('state') != 'ready' or receipt.get('destination') != self._remote_destination:
+        published = self._publication.confirmed(receipt)
+        if published is None:
             return ''
         try:
             stat = Path(record['path']).stat()
         except OSError:
             return ''
-        if receipt.get('size') != stat.st_size or receipt.get('mtime_ns') != stat.st_mtime_ns:
-            return ''
-        return receipt.get('path', '')
+        return published.matching_path(stat.st_size, stat.st_mtime_ns)
 
     def _publish_remote(self):
         """Upload one pending public file, prioritizing photos and newest media over archives."""
         if self._remote_ftp is None:
             return
-        records = sorted(self.store.records(), key=lambda record: (record['kind'] == 'video',
-                                                                  -record['created_at']))
-        for record in records:
+        for record in self._publication.ordered(self.store.records()):
             if self.stop.is_set():
                 return
             if (not self.store.public_url(record) or record['state'] not in {'ready', 'incomplete'}
                     or self._remote_path(record)
                     or self._session_failed(record['aircraft_id'], record['session_id'])
-                    or time.monotonic() < self._remote_ftp_retry.get(record['id'], 0)):
+                    or not self._publication.due(record['id'], time.monotonic())):
                 continue
             with self.store.hold_for_upload(record) as claimed:
                 if claimed:
@@ -796,21 +789,17 @@ class GroundMedia:
 
     def _upload_remote(self, record):
         """Publish a reserved public file and record its receipt or retry deadline."""
-        receipt = dict(state='uploading', destination=self._remote_destination, path='', error='')
+        receipt = self._publication.uploading()
         try:
             stat = Path(record['path']).stat()
             receipt.update(size=stat.st_size, mtime_ns=stat.st_mtime_ns)
             if not self._save_remote_receipt(record, receipt):
                 return
             remote_path = self._remote_ftp.upload(self.root / 'public', record['path'])
-            receipt.update(state='ready', path=remote_path)
-            self._remote_ftp_error = ''
-            self._remote_ftp_retry.pop(record['id'], None)
+            receipt = self._publication.published(record['id'], receipt, remote_path)
             logging.info('Remote FTP media ready: %s', record['id'])
         except Exception as exc:
-            self._remote_ftp_error = f'公网 FTP 上传失败，将重试：{exc}'
-            receipt.update(state='error', error=str(exc))
-            self._remote_ftp_retry[record['id']] = time.monotonic() + REMOTE_FTP_RETRY_SECONDS
+            receipt = self._publication.failed(record['id'], receipt, exc, time.monotonic())
             logging.warning('Remote FTP media %s: %s', record['id'], exc)
         if not self.stop.is_set():
             self._save_remote_receipt(record, receipt)
@@ -821,10 +810,10 @@ class GroundMedia:
             try:
                 self._publish_remote()
             except Exception as exc:
-                self._remote_ftp_queue_error = f'公网 FTP 队列错误：{exc}'
+                self._publication.queue_result(exc)
                 logging.warning('Remote FTP queue: %s', exc)
             else:
-                self._remote_ftp_queue_error = ''
+                self._publication.queue_result()
 
     def inventory(self):
         """Expose only processed download URLs while retaining private-file state in the catalog."""
@@ -849,13 +838,7 @@ class GroundMedia:
             remote_path = self._remote_path(record) if self.remote_ftp_enabled else ''
             if self.remote_ftp_enabled:
                 receipt = record.get('metadata', {}).get('remote_ftp', {})
-                record['remote_ftp_state'] = 'ready' if remote_path else receipt.get('state', 'pending')
-                record['remote_ftp_error'] = receipt.get('error', '')
-                host = self._remote_ftp.host if self._remote_ftp else ''
-                port = self._remote_ftp.port if self._remote_ftp else 21
-                record['download_directory'] = (f"ftp://{host}:{port}{quote(str(Path(remote_path).parent))}/"
-                                                if remote_path else '')
-                record['ftp_path'] = remote_path
+                record.update(self._publication.inventory_fields(receipt, remote_path))
             else:
                 record['download_directory'] = f"ftp://{public}:{self.config.get('ftp_port', 2121)}/{quote(str(Path(relative).parent))}/" if relative else ''
                 record['ftp_path'] = '/' + relative if relative else ''
@@ -876,7 +859,7 @@ class GroundMedia:
                     delivery_timeout_seconds=self.delivery_timeout_seconds,
                     error='；'.join(filter(None, [self._stream_error, fragment_error, self._ingest_error,
                                                  self._photo_error, storage.get('error', ''),
-                                                 self._remote_ftp_queue_error, self._remote_ftp_error,
+                                                 *self._publication.warnings(),
                                                  public_error])))
 
     def rebuild(self, record_id):
