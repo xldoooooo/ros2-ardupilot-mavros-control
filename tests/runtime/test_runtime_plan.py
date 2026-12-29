@@ -304,8 +304,8 @@ def test_external_sources_and_selected_root_must_match(checkout, role):
         assert "odin_ros_driver: source version=1.2.3, installed=4.5.6" in result.stderr
 
 
-def test_explicit_bridge_and_identity_fallback_are_visible(checkout):
-    """An existing unrelated overlay must not hide a different selected bridge."""
+def onboard_prefixes(checkout):
+    """Prepare a complete synthetic onboard role with an independent identity-only bridge."""
     prefixes = [package(checkout, name) for name in (
         "guided_interfaces", "correction_interfaces", "onboard_control", "mavros")]
     prefixes.append(package(checkout, "odin_ros_driver", install="drivers/odin/install"))
@@ -315,6 +315,39 @@ def test_explicit_bridge_and_identity_fallback_are_visible(checkout):
                          (prefixes[4], "host_sdk_sample"), (bridge, "extnav_to_vision_pose"),
                          (bridge, "extnav_to_vision_pose_identity")]:
         executable(prefix / "lib" / prefix.name / name)
+    return prefixes
+
+
+@pytest.mark.parametrize("name,override", [
+    ("extnav_bridge", "EXTNAV_OVERLAY_SETUP"), ("mavros", "MAVROS_OVERLAY_SETUP"),
+])
+@pytest.mark.parametrize("layout", ["workspace", "package", "linked-directory", "linked-file"])
+def test_diagnostic_matches_explicit_overlay_roots(checkout, name, override, layout):
+    """Accept the launcher's setup forms while rejecting a same-version foreign prefix."""
+    prefixes = onboard_prefixes(checkout)
+    prefix = next(path for path in prefixes if path.name == name)
+    directory = prefix / "share" / name if layout == "package" else prefix.parent
+    setup = directory / "local_setup.bash"
+    executable(setup)
+    alias = checkout / "configured overlay"
+    if layout == "linked-directory":
+        alias.symlink_to(directory, target_is_directory=True)
+        setup = alias / setup.name
+    elif layout == "linked-file":
+        alias.symlink_to(setup)
+        setup = alias
+    result = check(checkout, "onboard", prefixes, **{override: str(setup)})
+    assert result.returncode == 0, result.stderr
+    shadow = package(checkout, name, install="other/install")
+    wrong = check(checkout, "onboard", [shadow, *prefixes], **{override: str(setup)})
+    assert wrong.returncode == 1
+    assert f"{name}: unexpected prefix {shadow}" in wrong.stderr
+
+
+def test_explicit_bridge_and_identity_fallback_are_visible(checkout):
+    """An existing unrelated overlay must not hide a different selected bridge."""
+    prefixes = onboard_prefixes(checkout)
+    bridge = prefixes[-1]
     selected = bridge.parent / "setup.bash"
     executable(selected)
     result = check(checkout, "onboard", prefixes, EXTNAV_OVERLAY_SETUP=str(selected))
