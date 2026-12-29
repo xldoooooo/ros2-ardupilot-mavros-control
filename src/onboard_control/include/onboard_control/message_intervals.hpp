@@ -6,7 +6,8 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
-#include <optional>
+#include <utility>
+#include <vector>
 
 #include "onboard_control/command_identity.hpp"
 
@@ -27,26 +28,32 @@ public:
   {
     Action action;
     Interval stream;  // Next request, rejected request, or optional feedback on completion.
-    std::optional<CommandIdentity> ticket;
+    std::vector<CommandIdentity> tickets;
   };
 
   bool configured() const {return phase_ == Phase::kConfigured;}
   static constexpr Interval first() {return kRequired.front();}
 
   /** All intervals are volatile across disconnects and short FCU reboots. */
-  void reset()
+  std::vector<CommandIdentity> reset()
   {
-    phase_ = Phase::kIdle;
-    ticket_.reset();
-    index_ = 0;
     last_automatic_ = Time{};
+    return abort();
   }
 
-  /** Preserve the single current manual ticket even when joining an automatic chain. */
+  /** Stop a stalled chain without resetting the automatic retry cadence. */
+  std::vector<CommandIdentity> abort()
+  {
+    phase_ = Phase::kIdle;
+    index_ = 0;
+    return std::exchange(tickets_, {});
+  }
+
+  /** All accepted manual callers share the outcome of the current required chain. */
   Admission request(const CommandIdentity & command)
   {
     if (configured()) {return Admission::kConfigured;}
-    ticket_ = command;
+    tickets_.push_back(command);
     if (phase_ == Phase::kRunning) {return Admission::kJoin;}
     begin();
     return Admission::kStart;
@@ -62,7 +69,6 @@ public:
       return false;
     }
     last_automatic_ = now;
-    ticket_.reset();
     begin();
     return true;
   }
@@ -72,22 +78,22 @@ public:
   Step acknowledge(std::uint64_t sent, std::uint64_t current, ReadReply read)
   {
     if (phase_ != Phase::kRunning || sent != current) {
-      return {Action::kIgnore, {}, std::nullopt};
+      return {Action::kIgnore, {}, {}};
     }
     if (!read()) {
-      phase_ = Phase::kIdle;
-      return {Action::kRejected, kRequired[index_], ticket_};
+      const auto rejected = kRequired[index_];
+      return {Action::kRejected, rejected, abort()};
     }
     if (++index_ < kRequired.size()) {
-      return {Action::kSend, kRequired[index_], std::nullopt};
+      return {Action::kSend, kRequired[index_], {}};
     }
     phase_ = Phase::kConfigured;
-    return {Action::kComplete, kFeedback, ticket_};
+    return {Action::kComplete, kFeedback, std::exchange(tickets_, {})};
   }
 
 private:
   enum class Phase {kIdle, kRunning, kConfigured};
-  // Retry a rejected automatic setup; an unanswered RPC remains in flight.
+  // Keep a minimum interval between automatic setup attempts.
   static constexpr auto kRetryPeriod = std::chrono::seconds(5);
   static constexpr std::array<Interval, 6> kRequired{{
     {32U, 100.0F},   // LOCAL_POSITION_NED
@@ -107,7 +113,7 @@ private:
   }
 
   Phase phase_{Phase::kIdle};
-  std::optional<CommandIdentity> ticket_;
+  std::vector<CommandIdentity> tickets_;
   std::size_t index_{0};
   Time last_automatic_{};
 };

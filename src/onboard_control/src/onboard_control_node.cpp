@@ -292,7 +292,7 @@ OnboardControlNode::OnboardControlNode(const rclcpp::NodeOptions & options)
 
   state_subscription_ = create_subscription<mavros_msgs::msg::State>(
     mavros_prefix_ + "/state", rclcpp::QoS(10).reliable(),
-    std::bind(&OnboardControlNode::on_fcu_state, this, std::placeholders::_1));
+    std::bind(&OnboardControlNode::on_fcu_state, this, std::placeholders::_1, std::placeholders::_2));
   extended_state_subscription_ = create_subscription<mavros_msgs::msg::ExtendedState>(
     mavros_prefix_ + "/extended_state", rclcpp::QoS(10).reliable(),
     std::bind(&OnboardControlNode::on_extended_state, this, std::placeholders::_1));
@@ -385,8 +385,9 @@ OnboardControlNode::OnboardControlNode(const rclcpp::NodeOptions & options)
   takeoff_client_ = create_client<mavros_msgs::srv::CommandTOL>(mavros_prefix_ + "/cmd/takeoff");
   message_interval_client_ = create_client<mavros_msgs::srv::MessageInterval>(
     mavros_prefix_ + "/set_message_interval");
-  fcu_parameter_client_ = std::make_shared<rclcpp::AsyncParametersClient>(
-    this, mavros_prefix_ + "/param");
+  // A direct GetParameters client exposes each request ID for cancellation on session loss.
+  fcu_parameter_client_ = create_client<rcl_interfaces::srv::GetParameters>(
+    mavros_prefix_ + "/param/get_parameters");
   fcu_parameter_pull_client_ = create_client<mavros_msgs::srv::ParamPull>(
     mavros_prefix_ + "/param/pull");
   // volatile 不接收旧 transient 历史；参数事件独立于可能阻塞整表同步的服务回调。
@@ -410,7 +411,10 @@ OnboardControlNode::OnboardControlNode(const rclcpp::NodeOptions & options)
   control_timer_ = create_wall_timer(
     control_period, std::bind(&OnboardControlNode::control_tick, this),
     control_callback_group_);
-  status_timer_ = create_wall_timer(status_period, std::bind(&OnboardControlNode::status_tick, this));
+  // A status publish can stall after both locks are released. Keep the default group runnable.
+  status_callback_group_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+  status_timer_ = create_wall_timer(
+    status_period, std::bind(&OnboardControlNode::status_tick, this), status_callback_group_);
   initialize_control_diagnostics();
   initialize_tracking_diagnostics();
 
@@ -421,12 +425,14 @@ OnboardControlNode::OnboardControlNode(const rclcpp::NodeOptions & options)
     video_prefix_.c_str());
 }
 
-/** Handle FCU transitions without treating an offline armed bit as landing evidence. */
-void OnboardControlNode::on_fcu_state(const mavros_msgs::msg::State::SharedPtr message)
+/** Measure State delivery and handle FCU transitions without inferring touchdown offline. */
+void OnboardControlNode::on_fcu_state(
+  const mavros_msgs::msg::State::SharedPtr message, const rclcpp::MessageInfo & info)
 {
-  // 只记录实际状态变化，避免按遥测频率写日志。
+  const auto entered = SteadyClock::now();
   std::lock_guard<std::recursive_mutex> execution_lock(execution_mutex_);
   std::lock_guard<std::recursive_mutex> lock(mutex_);
+  record_receive(state_diagnostic_, info, message->header.stamp, entered, SteadyClock::now());
   const auto edge = fcu_.observe_state(message->connected, message->armed, message->mode);
   const auto & state = fcu_.state();
   if (edge.changed) {
@@ -446,9 +452,10 @@ void OnboardControlNode::on_fcu_state(const mavros_msgs::msg::State::SharedPtr m
   if (!state.connected) {
     if (edge.disconnected) {fcu_session_.invalidate_session();}
     fcu_.forget_landing_on_disconnect();
+    cancel_parameter_read();
     thrust_parameters_.reset();
     // Message intervals are runtime FCU state and must be re-applied after reconnection.
-    message_intervals_.reset();
+    stop_message_rates("飞控连接中断，消息频率配置未确认", true);
     fcu_.invalidate_battery();
     // 已知断线时不得用 MAVROS 上一条 FCU 会话的 transient 缓存确认请求。
     origin_confirmation_.disconnected(edge.disconnected, [this](const CommandIdentity & command) {
@@ -1894,11 +1901,7 @@ void OnboardControlNode::run_status_maintenance(const SteadyTime & now, std::siz
   origin_tick(now);
   reboot_tick(now);
   maintain_parameters(now);
-  if (fcu_.state().connected && message_intervals_.start_automatic(
-      now, [this] {return message_interval_client_->service_is_ready();}))
-  {
-    send_message_rate(MessageIntervals::first());
-  }
+  maintain_message_rates(now);
   if (publisher_count > 1U) {
     ++conflict_observations_;
   } else {
@@ -2017,6 +2020,7 @@ void OnboardControlNode::status_tick()
   if (!rclcpp::ok()) {
     return;
   }
+  check_navigation_switch();
   const auto graph_started = SteadyClock::now();
   std::size_t publisher_count = 0U;
   try {

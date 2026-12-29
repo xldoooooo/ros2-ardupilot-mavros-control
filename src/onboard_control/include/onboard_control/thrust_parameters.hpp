@@ -34,6 +34,9 @@ public:
 
   bool verified() const {return verified_;}
 
+  /** Called only after the transport request is removed. Retain any verified cache. */
+  void cancel_check() {inflight_ = false;}
+
   /** A reconnect restarts the timing window. Invalidation is a separate event. */
   void connected(Time when)
   {

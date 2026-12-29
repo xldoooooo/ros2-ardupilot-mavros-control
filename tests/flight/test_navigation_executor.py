@@ -161,6 +161,50 @@ def test_rejected_local_return_preserves_running_map_task(navigation_node):
     assert not h.arm_calls and not h.mode_calls
 
 
+@pytest.mark.parametrize("avoidance_node", [{"control_frequency": 20., "status_frequency": 100.}],
+                         indirect=True)
+@pytest.mark.parametrize("input_stream", ["tf", "extnav"])
+def test_updated_transform_precedes_replacement_validation(navigation_node, input_stream):
+    """A changed local Z rejects a map replacement both before and after the next control tick."""
+    from guided_interfaces.msg import Waypoint
+    from guided_interfaces.srv import ExecuteWaypoints
+
+    h = navigation_node
+    h.map_ready()
+    h.state.armed = True
+    h.until(lambda: h.status[-1].armed)
+    assert h.execute_navigation().accepted
+    h.until(lambda: h.status[-1].target_position.x > 3.99 and h.attitudes)
+    task = h.status[-1].active_command_sequence
+
+    def replacement():
+        """Old local Z is 0.2 m. The new transform puts this point at 0 m."""
+        request = h.request(ExecuteWaypoints)
+        request.ttl_ms, request.tracking_controller = 3000, request.TRACKING_TRAJECTORY_PD_DOB
+        request.coordinate_frame = "map"
+        point = Waypoint()
+        point.position.x, point.position.y, point.position.z = 1002., -2000., 7.
+        request.waypoints.append(point)
+        return h.call(h.waypoints, request)
+
+    count = len(h.attitudes)
+    h.until(lambda: len(h.attitudes) > count)
+    if input_stream == "tf":
+        h.translation[2] -= .2
+    else:
+        h.origin_z -= .2
+    h.emit_navigation()
+    h.spin(.015)  # Leave room in the 50 ms control interval for a service call.
+    before = replacement()
+    h.until(lambda: abs(h.status[-1].task_to_local.translation.z + 7.) < 1.e-6)
+    h.until(lambda: len(h.attitudes) > count + 1)
+    after = replacement()
+    assert not before.accepted and not after.accepted
+    assert "本地 Z" in before.message and before.message == after.message
+    assert h.status[-1].active_command_sequence == task and h.status[-1].controller_active
+    assert not any(r.final and r.sequence == task for r in h.results)
+
+
 def test_unlocalized_map_rejects_takeoff_and_local_return(navigation_node):
     """Neither initial map waypoints nor explicitly local return bypass localization."""
     from guided_interfaces.srv import FlightCommand

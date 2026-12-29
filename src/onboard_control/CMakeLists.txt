@@ -18,6 +18,7 @@ find_package(guided_interfaces REQUIRED)
 find_package(mavros_msgs REQUIRED)
 find_package(libmavconn REQUIRED)
 find_package(rclcpp REQUIRED)
+find_package(rcl_interfaces REQUIRED)
 find_package(nav_msgs REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(tf2 REQUIRED)
@@ -72,6 +73,7 @@ ament_target_dependencies(onboard_control_node
   mavros_msgs
   libmavconn
   rclcpp
+  rcl_interfaces
   nav_msgs
   sensor_msgs
   tf2

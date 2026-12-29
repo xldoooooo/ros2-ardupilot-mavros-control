@@ -148,6 +148,55 @@ def test_f1_candidate_external_takeover_ends_map_timer(navigation_node):
     assert not h.mode_calls, h.status[-1].failsafe_reason
 
 
+@pytest.mark.parametrize("event", ["recovered", "lease-expired", "mode-again", "hover", "land", "guided"])
+def test_f1_observe_overlapping_protections(navigation_node, event):
+    """Characterize the independent map timer. Only the policy candidate specifies a new priority."""
+    h = navigation_node
+    h.map_ready()
+    h.state.armed = True
+    h.until(lambda: h.status[-1].armed)
+    assert h.execute_navigation().accepted
+    h.until(lambda: h.status[-1].control_mode == ControlStatus.MODE_WAYPOINT)
+    h.tf_enabled = False
+    h.until(lambda: h.status[-1].control_mode == ControlStatus.MODE_FAILSAFE_HOLD)
+    if event == "hover":
+        assert h.command(FlightCommand.Request.COMMAND_HOVER).accepted
+    elif event == "land":
+        assert h.command(FlightCommand.Request.COMMAND_LAND).accepted
+        h.until(lambda: h.mode_calls == ["LAND"])
+        h.tf_enabled = True
+    else:
+        h.state.mode = "LOITER"
+        h.until(lambda: h.status[-1].autopilot_mode == "LOITER" and not h.status[-1].controller_active)
+        if event == "lease-expired":
+            h.leased = False
+            lease = h.request(AcquireControl)
+            lease.lease_duration_ms = 300
+            assert h.call(h.lease, lease).granted
+        if event == "mode-again":
+            h.state.mode = "BRAKE"
+        if event == "guided":
+            h.state.mode = "GUIDED"
+            h.until(lambda: h.status[-1].autopilot_mode == "GUIDED")
+        if event in ("recovered", "guided"):
+            h.tf_enabled = True
+    checkpoint = len(h.attitudes)
+    h.spin(1.)
+    status = h.status[-1]
+    outputs = len(h.attitudes) - checkpoint
+    print(f"F1 {event} FCU={status.autopilot_mode} mode={status.control_mode} "
+          f"lease={status.lease_active} attitudes={outputs} requests={h.mode_calls}")
+    assert status.armed and not h.arm_calls and h.mode_calls in ([], ["LAND"])
+    if status.autopilot_mode != "GUIDED":
+        assert not status.controller_active and outputs == 0
+    if event == "lease-expired":
+        assert not status.lease_active
+    if event == "recovered":
+        assert not h.mode_calls
+    if event == "land":
+        assert h.mode_calls == ["LAND"] and outputs == 0
+
+
 def test_f2_incomplete_navigation_must_not_replace_identity(navigation_node):
     """Missing localization and TF age must not promote an unlocalized map to ready odom."""
     h = navigation_node
@@ -196,6 +245,7 @@ def test_f3_interrupted_waypoint_gets_one_terminal_result(avoidance_node, change
 def test_f4_status_stall_vs_real_state_loss(delay_ms, publish_delay_library, tmp_path, monkeypatch, request):
     """Probe FCU State independently of the native node blocked in status publication."""
     trigger = tmp_path / "trigger"
+    monkeypatch.setenv("ROS_LOG_DIR", str(tmp_path / "ros"))
     if delay_ms is not None:
         monkeypatch.setenv("LD_PRELOAD", str(publish_delay_library))
         monkeypatch.setenv("ONBOARD_TEST_TRIGGER", str(trigger))
@@ -231,10 +281,21 @@ def test_f4_status_stall_vs_real_state_loss(delay_ms, publish_delay_library, tmp
     status = h.status[-1]
     print(f"F4 {delay_ms} ms: State count={len(samples)}, max gap={gap_ms:.2f} ms, "
           f"attitudes={outputs}, modes={modes}, reason={status.failsafe_reason!r}")
+    log, = (tmp_path / "ros").glob("onboard-control-diagnostics-*.log")
+
+    def state_samples():
+        """Use the native callback's monotonic entry, independently of wall-clock offsets."""
+        return [dict(field.split("=", 1) for field in line.split()[1:])
+                for line in log.read_text().splitlines() if "stream=state " in line]
+
+    h.until(lambda: "slow_operation=status_publish" in log.read_text() and state_samples(), 3.)
+    observed = min(state_samples(), key=lambda s: abs(int(s["entered_steady_ns"]) - end))
+    print(f"status_publish={start}..{end}, state={observed}")
     assert end - start >= delay_ms * 1_000_000
     assert len(samples) >= 2 and gap_ms < 2000  # Native State timeout, distinct from pose timeout.
     assert outputs > 0 and status.local_position_valid and status.lease_active
     assert not modes and status.controller_active, status.failsafe_reason
+    assert start <= int(observed["entered_steady_ns"]) <= end
 
 
 @pytest.mark.parametrize("release", [False, True], ids=["expired", "released"])

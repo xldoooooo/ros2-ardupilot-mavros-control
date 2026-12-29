@@ -25,12 +25,13 @@ bool OnboardControlNode::fresh_on_ground(const SteadyTime now) const
   return fcu_.fresh_on_ground(now, state_timeout_seconds_, Session::kGroundFreshness);
 }
 
+/** A navigation worker or pending origin owns the ground maintenance slot. */
 void OnboardControlNode::start_fcu_reboot(
   const CommandIdentity & command, std::shared_ptr<FlightCommand::Response> response)
 {
   const auto now = SteadyClock::now();
   if (!fresh_on_ground(now) || flight_.task() != ActiveTask::kNone || flight_.engaged() ||
-    flight_.mode() != FlightMode::kIdle || origin_confirmation_.active())
+    flight_.mode() != FlightMode::kIdle || origin_confirmation_.active() || navigation_.switch_pending())
   {
     response->message = "拒绝重启：飞控须在线、未解锁、新鲜落地状态、待机且无正在执行的任务";
     return;
@@ -55,8 +56,8 @@ void OnboardControlNode::query_reboot_origin()
   request->command = 512;  // MAV_CMD_REQUEST_MESSAGE
   request->param1 = 49;  // GPS_GLOBAL_ORIGIN
   fcu_session_.record_query();
-  reboot_client_->async_send_request(request,
-    [](rclcpp::Client<mavros_msgs::srv::CommandLong>::SharedFuture) {});
+  const auto handle = reboot_client_->async_send_request(request);
+  reboot_client_->remove_pending_request(handle);  // Only the origin topic confirms a readback.
 }
 
 /** Recheck the admitting grant after origin preparation, before the irreversible request. */
@@ -109,8 +110,9 @@ void OnboardControlNode::observe_fcu_clock(const mavros_msgs::msg::TimesyncStatu
   // Invalidate all session-dependent evidence, including short reboots that MAVROS
   // never represented as disconnected. Late interval replies cannot advance a new chain.
   fcu_session_.invalidate_session();
+  cancel_parameter_read();
   thrust_parameters_.reset(fcu_session_.detected());
-  message_intervals_.reset();
+  stop_message_rates("飞控已重启，之前的消息频率配置失效", true);
   origin_confirmation_.invalidate();
   fcu_.revoke_ground_after_boot();
   measurements_.invalidate_after_boot();
