@@ -363,3 +363,41 @@ def test_cleanup_defers_to_an_open_transaction(tmp_path):
         current.db.rollback()
         current._cleanup()
         assert not path.exists()
+
+
+@pytest.mark.parametrize('writer', ['uav001', 'simulation'])
+def test_decision_rechecks_competing_commit_when_acquiring_writer(tmp_path, writer):
+    """A competing writer can add a conflicting owner or a terminal decision before BEGIN."""
+    with closing(queue(tmp_path, 'simulation')) as old:
+        old.unavailable_video('shared')
+        with closing(queue(tmp_path, writer)) as current:
+            registered = []
+
+            def before_begin(sql):
+                if sql.startswith('BEGIN') and not registered:
+                    if writer == 'simulation':
+                        current.set_delivery('shared', 'failed', 'already failed')
+                    else:
+                        current.unavailable_video('shared')
+                    registered.append(stored(current))
+
+            old.db.set_trace_callback(before_begin)
+            old.set_delivery('shared', 'ready')
+            old.db.set_trace_callback(None)
+            expected = [('shared', 'failed', 'already failed')] if writer == 'simulation' else []
+            assert list(old.db.execute('SELECT * FROM delivery')) == expected
+            assert registered == [stored(current)]
+
+
+def test_decision_does_not_commit_an_outer_transaction(tmp_path):
+    """A rejected decision must remain retryable, with the caller's transaction intact."""
+    with closing(queue(tmp_path, 'simulation')) as current:
+        current.unavailable_video('archived')
+        current.db.execute('BEGIN')
+        with pytest.raises(RuntimeError, match='transaction'):
+            current.set_delivery('archived', 'ready')
+        assert current.db.in_transaction
+        current.db.rollback()
+        assert current.delivery_sessions() == ['archived']
+        current.set_delivery('archived', 'ready')
+        assert not current.delivery_sessions()
