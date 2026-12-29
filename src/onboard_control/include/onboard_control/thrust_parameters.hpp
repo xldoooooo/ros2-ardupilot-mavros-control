@@ -28,7 +28,7 @@ public:
   struct Round
   {
     unsigned int number;
-    std::array<const char *, 2> names;  // A cached parameter needs no request.
+    std::array<const char *, 2> names;  // Missing cache values or missing post-boot events.
   };
   enum class Update {kNone, kBadType, kWaiting, kTimeout, kVerified, kBitDisabled, kInvalidHover};
 
@@ -58,18 +58,20 @@ public:
   }
 
   /** Only count a round with an available subscriber. Preserve the recovery evidence gate. */
-  template<typename HasSubscriber>
-  std::optional<Round> priority(Time now, bool waiting_for_events, HasSubscriber available)
+  template<typename NeedsEvent, typename HasSubscriber>
+  std::optional<Round> priority(Time now, NeedsEvent needs_event, HasSubscriber available)
   {
+    const bool options_missing = !options_ || needs_event(kOptions);
+    const bool hover_missing = !hover_ || needs_event(kHover);
     if (sync_started_ == Time{} || now - sync_started_ > kPriorityWindow ||
-      rounds_ >= kMaxRounds || (options_ && hover_ && !waiting_for_events) ||
+      rounds_ >= kMaxRounds || (!options_missing && !hover_missing) ||
       (last_priority_ != Time{} && now - last_priority_ < kPriorityPeriod) || !available())
     {
       return std::nullopt;
     }
     ++rounds_;
     last_priority_ = now;
-    return Round{rounds_, {options_ ? nullptr : kOptions, hover_ ? nullptr : kHover}};
+    return Round{rounds_, {options_missing ? kOptions : nullptr, hover_missing ? kHover : nullptr}};
   }
 
   /** Reserve the one full-table request only after the service accepted the send. */

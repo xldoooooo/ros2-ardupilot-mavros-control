@@ -225,7 +225,7 @@ void OnboardControlNode::request_priority_parameters(const SteadyTime now)
     return;
   }
   const auto round = thrust_parameters_.priority(
-    now, fcu_session_.active() && !fcu_session_.parameters_seen(),
+    now, [this](std::string_view name) {return fcu_session_.needs_event(name);},
     [this] {return parameter_request_publisher_->get_subscription_count() != 0;});
   if (!round) {return;}
   for (const auto * name : round->names) {

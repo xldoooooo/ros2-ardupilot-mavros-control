@@ -123,6 +123,13 @@ public:
 
   bool parameters_seen() const {return guid_seen_ && hover_seen_;}
 
+  /** A cached value cannot stand in for an event from this FCU boot. */
+  bool needs_event(std::string_view name) const
+  {
+    return recovering() && ((name == "GUID_OPTIONS" && !guid_seen_) ||
+           (name == "MOT_THST_HOVER" && !hover_seen_));
+  }
+
   /** A gap in ground evidence breaks stability even if all other inputs keep arriving. */
   Action action(Time now, bool armed, bool fresh_ground)
   {
