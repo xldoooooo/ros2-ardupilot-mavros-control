@@ -10,6 +10,8 @@ from line_follow.detector import Detection
 from line_follow.worker import Vision
 from tests.support.line_geometry import PROFILE, SHAPE
 
+# The driver links this worktree's native library, even on a camera-free host.
+pytestmark = pytest.mark.integration
 # Production acquisition clocks are nanoseconds. All inputs below are integer control ticks.
 TICK_MS = 10
 # Establish a straight fit at 1 m/s before observing a competing parallel tape.
@@ -24,6 +26,7 @@ def consumer(tmp_path_factory):
     binary = tmp_path_factory.mktemp("line-timeline") / "consumer"
     source = root / "src/onboard_control"
     library = root / "install/onboard_control/lib/libdob_controller.a"
+    assert library.is_file(), "Build this worktree with bash tests/build_native.sh --packages onboard_control"
     subprocess.run(["g++", "-std=c++17", "-I/usr/include/eigen3", "-I", source / "include",
                     "-I", source / "src", root / "tests/support/line_timeline.cpp", library,
                     "-o", binary], check=True)
