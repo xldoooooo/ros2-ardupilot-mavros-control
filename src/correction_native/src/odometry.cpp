@@ -171,11 +171,13 @@ void OdometryCapture::add(nav_msgs::msg::Odometry::ConstSharedPtr message, std::
       } else if (state_.valid && state_.header > 0 && header < state_.header - CLOCK_ROLLBACK_NS) {
         discontinuity = "任务 Odin header 时间戳回退";
       }
+      // A host rewind crosses an old image timeline, even when this packet is a replay.
+      // Only the existing larger jumps and receive gaps invalidate the local session.
+      if (arrival < arrival_ || !discontinuity.empty()) records_.clear();
       delivered_ = monotonic;
       arrival_ = arrival;
       if (!discontinuity.empty()) {
         fault(discontinuity, true);
-        records_.clear();
         state_.valid = false;
         state_.session.clear();
         ++generation_;
@@ -183,6 +185,11 @@ void OdometryCapture::add(nav_msgs::msg::Odometry::ConstSharedPtr message, std::
       // Match extnav: zero is unstamped, a repeated positive stamp never resumes a stream.
       if (header <= 0 || state_.header <= 0 || header > state_.header ||
           (expired && header < state_.header)) {
+        // An empty buffer after a host rewind is not evidence of a new device clock.
+        // Preserve unstamped restarts and let a good paired sample correct a first outlier.
+        const bool new_clock = state_.received <= 0 || expired || (records_.empty() && header <= 0);
+        if (new_clock || separate_clocks_)
+          separate_clocks_ = std::llabs(header - arrival) > epoch_;
         if (state_.session.empty())
           state_.session =
               "local-" + std::to_string(header) + "-" + seed_ + "-" + std::to_string(generation_);
@@ -207,10 +214,6 @@ void OdometryCapture::add(nav_msgs::msg::Odometry::ConstSharedPtr message, std::
         state_.received = monotonic;
         state_.header = header;
         state_.arrival = arrival;
-        // Correct an initial outlier once paired clocks agree. Never switch an established
-        // source clock to arrivals just because one packet jumps or the history grows.
-        if (records_.empty() || separate_clocks_)
-          separate_clocks_ = std::llabs(header - arrival) > epoch_;
         records_.push_back({std::move(message), header, arrival});
         while (!records_.empty() && records_.front().arrival < arrival - history_)
           records_.pop_front();
@@ -268,6 +271,8 @@ std::vector<Fault> OdometryCapture::faults() {
 void OdometryCapture::clear() {
   std::lock_guard<std::mutex> lock(mutex_);
   records_.clear();
+  // A caller explicitly clearing the task history also forgets its clock association.
+  separate_clocks_ = true;
 }
 
 // Expose actual resource ownership to lifecycle checks.
