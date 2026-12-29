@@ -5,6 +5,7 @@
 #include <cmath>
 #include <limits>
 #include <gtest/gtest.h>
+#include <rclcpp/time.hpp>
 
 #include "onboard_control/calibration_run.hpp"
 #include "onboard_control/calibration_evidence.hpp"
@@ -293,6 +294,33 @@ TEST(CalibrationEvidence, FusionKeepsDistinctAcquisitionAndReceiptBoundaries)
   velocity.twist.linear.x = -.125;
   evidence.observe(velocity);
   EXPECT_FALSE(fused(1ns));
+}
+
+/** Rejected old deliveries must not refresh or move the physical calibration anchor. */
+TEST(CalibrationEvidence, OnlyAdvancingRawSamplesRefreshTheHold)
+{
+  CalibrationEvidence evidence;
+  const auto offer = [&evidence](std::int64_t stamp, double x, std::int64_t arrival) {
+      auto raw = std::make_shared<nav_msgs::msg::Odometry>();
+      raw->header.frame_id = "odom";
+      raw->child_frame_id = "fcu";
+      raw->header.stamp = rclcpp::Time(stamp);
+      raw->pose.pose.orientation.w = 1.;
+      raw->pose.pose.position.x = x;
+      evidence.observe(raw, arrival);
+    };
+  const auto & samples = evidence.samples();
+  offer(10'000'000'000, 0., 15'000'000'000);
+  const auto initial = samples.raw_time;
+  for (const auto stamp : {10'000'000'000LL, 9'900'000'000LL, 9'500'000'000LL}) {
+    offer(stamp, .13, 15'002'500'000);
+    EXPECT_EQ(samples.raw_time, initial);
+    EXPECT_EQ(samples.raw_arrival_ns, 15'000'000'000);
+    EXPECT_EQ(samples.raw->pose.pose.position.x, 0.);
+  }
+  offer(10'002'500'000, .01, 15'010'000'000);
+  EXPECT_EQ(samples.raw->pose.pose.position.x, .01);
+  EXPECT_EQ(samples.raw_arrival_ns, 15'010'000'000);
 }
 
 TEST(CalibrationEvidence, RawClockAndBasisPreserveIndependentLimits)

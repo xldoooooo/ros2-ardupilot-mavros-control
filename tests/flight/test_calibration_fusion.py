@@ -219,3 +219,47 @@ def test_one_repeated_post_ack_sample(calibration_node, monkeypatch, stream):
         monkeypatch.setattr(publisher, "publish", current)
     _advance_after(h, recovery, .6)
     assert held == 1
+
+
+@pytest.mark.parametrize("avoidance_node", [{
+    "waypoint_hold_seconds": .30, "pose_timeout_seconds": .50, "status_frequency": 50.,
+}], indirect=True)
+@pytest.mark.parametrize("rewind", [0, 100, 500])
+def test_raw_during_application(calibration_node, monkeypatch, rewind):
+    """Only an advancing raw source may replace the anchor input or refresh its deadline."""
+    h = calibration_node
+    publisher, = [p for p in h.node.publishers if p.topic_name == "/odin1/odometry_highfreq"]
+    send = publisher.publish
+    frozen = latest = None
+
+    def duplicate(message):
+        """Deliver valid packets while running the clock, then change only the old pose."""
+        nonlocal latest
+        if frozen is not None:
+            # Replace the stamp object instead of changing the shared service and bridge stamp.
+            message.header.stamp = Time(nanoseconds=frozen - rewind * 1_000_000).to_msg()
+            message.pose.pose.position.x = .13
+            return send(message)
+        latest = Time.from_msg(message.header.stamp).nanoseconds
+        send(message)
+
+    monkeypatch.setattr(publisher, "publish", duplicate)
+    _start_calibration(h)
+    h.external_x = .7
+    h.finish_calibration()
+    h.until(lambda: "自动校准已应用" in h.status[-1].calibration_detail)
+    h.spin(.1)
+    frozen = latest
+    h.spin(.2)
+    error = h.status[-1].target_position.x
+    early = list(h.land_calls)
+    if rewind:
+        frozen = None
+        h.external_x = 0.
+        h.until(lambda: h.status[-1].waypoint_index == 2 or h.land_calls)
+    else:
+        h.spin(.45)
+    print(f"raw_rewind={rewind}ms target_during_replay={error:.6f} early={early} land={h.land_calls}")
+    assert not early and abs(error) < 1e-6
+    assert h.land_calls == ([] if rewind else ["LAND"])
+    assert h.status[-1].waypoint_index == (2 if rewind else 1)
