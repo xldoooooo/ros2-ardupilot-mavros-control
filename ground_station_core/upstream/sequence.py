@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from enum import Enum, auto
+from typing import Protocol
 
 from ..models import (
     CommandResult,
+    VehicleSnapshot,
     WaypointFlightStrategy,
     WaypointReferenceGenerator,
     WaypointTrackingController,
@@ -141,3 +144,60 @@ def result_transition(
     if sequence.phase == "clear_abnormal":
         return Complete("异常已清除，允许发送待机 01")
     return None
+
+
+class FlightGates(Protocol):
+    """只读取本次刷新已经计算的三个许可，避免业务层依赖界面。"""
+
+    waypoint_send: bool
+    hover: bool
+    land: bool
+
+
+class DriveAction(Enum):
+    """每次只请求下一项动作，时钟和机库判定仍按需、按原顺序读取。"""
+
+    SUBMIT_WAYPOINTS = auto()
+    SUBMIT_LAND = auto()
+    ENTER_STANDBY = auto()
+    CHECK_STANDBY = auto()
+    CHECK_HANGAR = auto()
+    CLEAR_ABNORMAL = auto()
+
+
+def drive_action(
+    sequence: FlightSequence, snapshot: VehicleSnapshot, gates: FlightGates, *, countdown: bool,
+) -> DriveAction | None:
+    """倒计时可被 LAND 抢占，期间不推进旧阶段。返航允许覆盖在途任务。"""
+    if countdown:
+        return None
+    if sequence.phase == "waypoints_pending" and snapshot.armed:
+        allowed = gates.waypoint_send if sequence.kind == "inspection" else gates.hover
+        return DriveAction.SUBMIT_WAYPOINTS if allowed else None
+    if sequence.phase == "land_pending":
+        if not snapshot.armed:
+            return DriveAction.ENTER_STANDBY
+        return DriveAction.SUBMIT_LAND if gates.land else None
+    if sequence.phase == "standby" and not snapshot.armed:
+        return DriveAction.CHECK_STANDBY
+    return None
+
+
+def standby_action(sequence: FlightSequence, now: float) -> DriveAction | Complete | None:
+    """巡检在末点落地即已完成，待机 01 仍由投影器独立检查机库位置。"""
+    if now < sequence.standby_not_before:
+        return None
+    if sequence.kind == "inspection":
+        return Complete("巡检已降落且待机延时结束")
+    return DriveAction.CHECK_HANGAR
+
+
+def hangar_action(
+    sequence: FlightSequence, snapshot: VehicleSnapshot, *, in_hangar: bool, mode: str,
+) -> DriveAction | Complete | None:
+    """保留仿真允许库外完成的旧约定，实机必须满足机库阈值。"""
+    if not in_hangar and mode != "simulation":
+        return None
+    if sequence.kind == "abnormal" and snapshot.vehicle_abnormal:
+        return DriveAction.CLEAR_ABNORMAL
+    return Complete("已降落且位于机库阈值内")

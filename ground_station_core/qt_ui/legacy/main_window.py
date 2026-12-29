@@ -76,7 +76,7 @@ from ...upstream import (
 )
 from ...upstream.inspection import InspectionFeedback, failure_summary
 from ...upstream.route_adapter import AdaptedRoute, adapt_route
-from ...upstream.sequence import FlightSequence as _UpstreamFlightSequence
+from ...upstream.sequence import DriveAction, FlightSequence as _UpstreamFlightSequence
 from ...waypoint_io import (
     WaypointExportCancelled,
     WaypointExportError,
@@ -1662,27 +1662,19 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
     def _drive_upstream_sequence(self, snapshot: VehicleSnapshot) -> None:
         """在每次权威快照刷新后驱动已就绪但尚未下发的阶段。"""
         sequence = self._upstream_sequence
-        # 倒计时可能被 LAND 抢占，先等该操作结束再推进旧阶段。
-        if sequence is None or self._upstream_countdown is not None:
+        if sequence is None:
             return
-        if sequence.phase == "waypoints_pending":
-            if not snapshot.armed:
-                return
-            allowed = (
-                self._availability.waypoint_send
-                if sequence.kind == "inspection"
-                else self._availability.hover
-            )
-            if allowed:
-                self._submit_sequence_waypoints(sequence)
+        action = flight_sequence.drive_action(
+            sequence, snapshot, self._availability, countdown=self._upstream_countdown is not None,
+        )
+        if action is DriveAction.SUBMIT_WAYPOINTS:
+            self._submit_sequence_waypoints(sequence)
             return
-        if sequence.phase == "land_pending":
-            if not snapshot.armed:
-                sequence.phase = "standby"
-                sequence.standby_not_before = time.monotonic()
-                return
-            if not self._availability.land:
-                return
+        if action is DriveAction.ENTER_STANDBY:
+            sequence.phase = "standby"
+            sequence.standby_not_before = time.monotonic()
+            return
+        if action is DriveAction.SUBMIT_LAND:
             # 先离开 pending，防止排队后的刷新重复下发 LAND。
             sequence.phase = "land_submitting"
             ticket = self._land(refresh_after_queue=False, upstream=True)
@@ -1701,22 +1693,18 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
                     self._inspection.fail("降落状态关联失败", str(exc))
             self._refresh()
             return
-        if sequence.phase != "standby":
-            return
-        if snapshot.armed or time.monotonic() < sequence.standby_not_before:
-            return
-        if sequence.kind == "inspection":
-            # 巡检在末点落地即已完成；待机 01 仍由投影器独立检查机库位置。
-            self._complete_upstream_sequence("巡检已降落且待机延时结束")
-            return
-        try:
-            in_hangar = self._upstream.is_in_hangar(snapshot)
-        except Exception as exc:
-            self._events.warn("upstream", f"机库位置判定失败：{exc}")
-            return
-        if not in_hangar and self._connection_mode != "simulation":
-            return
-        if sequence.kind == "abnormal" and snapshot.vehicle_abnormal:
+        if action is DriveAction.CHECK_STANDBY:
+            action = flight_sequence.standby_action(sequence, time.monotonic())
+        if action is DriveAction.CHECK_HANGAR:
+            try:
+                in_hangar = self._upstream.is_in_hangar(snapshot)
+            except Exception as exc:
+                self._events.warn("upstream", f"机库位置判定失败：{exc}")
+                return
+            action = flight_sequence.hangar_action(
+                sequence, snapshot, in_hangar=in_hangar, mode=self._connection_mode,
+            )
+        if action is DriveAction.CLEAR_ABNORMAL:
             # TODO(异常清除): 现阶段的近原点判定只是机库证据占位；
             # 未来必须在此叠加机库硬件确认后才允许清除。
             ticket = self._ros.request_clear_abnormal()
@@ -1724,8 +1712,8 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
             sequence.phase = "clear_abnormal"
             sequence.ticket = ticket
             self._events.info("upstream", "已入库并请求清除无人机异常状态")
-            return
-        self._complete_upstream_sequence("已降落且位于机库阈值内")
+        elif isinstance(action, flight_sequence.Complete):
+            self._complete_upstream_sequence(action.reason)
 
     def _abort_upstream_sequence(self, reason: str) -> None:
         """如实终止组合，不伪造后续阶段成功。"""

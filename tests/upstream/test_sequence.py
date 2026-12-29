@@ -1,14 +1,20 @@
 """不启动 Qt 或 ROS，逐步核对组合动作与进度。"""
 
+from types import SimpleNamespace
+
 import pytest
 
-from ground_station_core.models import CommandResult
+from ground_station_core.models import CommandResult, VehicleSnapshot
 from ground_station_core.upstream.sequence import (
     Abort,
     Advance,
     Complete,
+    DriveAction,
     FlightSequence,
+    drive_action,
+    hangar_action,
     result_transition,
+    standby_action,
 )
 
 
@@ -28,3 +34,39 @@ def test_result_transition_requires_current_final_ticket(kind, phase, expected):
     assert result_transition(seq, CommandResult(3, 8, phase, False, "拒绝")) == Abort(f"{phase} 阶段失败：拒绝")
     assert result_transition(seq, CommandResult(4, 8, phase, True, "完成")) == expected
     assert (seq.phase, seq.ticket) == (phase, 8)
+
+
+@pytest.mark.parametrize(("kind", "phase", "armed", "gate", "expected"), [
+    ("inspection", "waypoints_pending", True, "waypoint_send", DriveAction.SUBMIT_WAYPOINTS),
+    ("return", "waypoints_pending", True, "hover", DriveAction.SUBMIT_WAYPOINTS),
+    ("inspection", "waypoints_pending", False, "waypoint_send", None),
+    ("inspection", "waypoints_submitting", True, "waypoint_send", None),
+    ("inspection", "land_pending", True, "land", DriveAction.SUBMIT_LAND),
+    ("inspection", "land_submitting", True, "land", None),
+    ("return", "land_pending", False, None, DriveAction.ENTER_STANDBY),
+    ("inspection", "standby", True, None, None),
+    ("inspection", "standby", False, None, DriveAction.CHECK_STANDBY),
+])
+def test_drive_selects_only_the_relevant_gate(kind, phase, armed, gate, expected):
+    seq = FlightSequence(kind, phase)
+    snapshot = VehicleSnapshot(armed=armed)
+    gates = SimpleNamespace(waypoint_send=False, hover=False, land=False)
+    if gate:
+        assert drive_action(seq, snapshot, gates, countdown=False) is None
+        setattr(gates, gate, True)
+    assert drive_action(seq, snapshot, gates, countdown=True) is None
+    assert drive_action(seq, snapshot, gates, countdown=False) == expected
+    assert seq.phase == phase
+
+
+def test_standby_checks_hangar_only_after_deadline_and_outside_inspection():
+    seq = FlightSequence("inspection", "standby", standby_not_before=10.0)
+    assert standby_action(seq, 9.9) is None
+    assert standby_action(seq, 10.0) == Complete("巡检已降落且待机延时结束")
+    seq = FlightSequence("abnormal", "standby", standby_not_before=10.0)
+    assert standby_action(seq, 10.0) is DriveAction.CHECK_HANGAR
+    alarm = VehicleSnapshot(vehicle_abnormal=True)
+    assert hangar_action(seq, alarm, in_hangar=False, mode="hardware") is None
+    assert hangar_action(seq, alarm, in_hangar=False, mode="simulation") is DriveAction.CLEAR_ABNORMAL
+    assert hangar_action(seq, alarm, in_hangar=True, mode="hardware") is DriveAction.CLEAR_ABNORMAL
+    assert hangar_action(seq, VehicleSnapshot(), in_hangar=True, mode="hardware") == Complete("已降落且位于机库阈值内")
