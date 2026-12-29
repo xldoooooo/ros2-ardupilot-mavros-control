@@ -297,6 +297,11 @@ class CameraController:
         """清理告警不覆盖原片诊断，回收后也不应混入原片的交付结果。"""
         return "；".join(filter(None, (self._capture.error or self._last_error, self._processes.cleanup_error)))
 
+    def session_start_blocked(self) -> bool:
+        """预分配机载会话前等正在进行的回收结束，普通状态查询仍可并发。"""
+        with self._operation_lock:
+            return self._processes.restart_blocked()
+
     def status(self) -> dict[str, Any]:
         """返回 GUI轮询所需的纯数据快照，不阻塞视频进程。"""
         with self._state_lock:
@@ -618,9 +623,7 @@ class CameraController:
         with self._state_lock:
             if self._capture.state != "error" or not self._processes.attached():
                 return
-            if self._processes.cleanup_error and (
-                self._processes.ffmpeg_pid() or self._processes.mediamtx_pid()
-            ):
+            if self._processes.restart_blocked():
                 raise CameraServiceError(self._processes.cleanup_error)
         if not self._processes.stop(self._finalize_recording):
             raise CameraServiceError(self._processes.cleanup_error)

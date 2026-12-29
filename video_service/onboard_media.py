@@ -113,6 +113,12 @@ class OnboardMedia:
     def begin(self, source_id):
         """Persist session identity before capture, so late reception remains visible."""
         status = self.controller.status()
+        # A terminal archive may still be waiting for RTSP shutdown. Wait outside
+        # the media lock and avoid another signal sequence on a failed stop.
+        if (status.get('state') in {'error', 'stopping'}
+                and (status.get('ffmpeg_pid') or status.get('mediamtx_pid'))
+                and self.controller.session_start_blocked()):
+            return False
         if self.session and status.get('state') == 'error' and status.get('recording_state') in {
                 'pending', 'checking'}:
             # An immediate retry can precede the monitor's cleanup task. Settle that
@@ -124,6 +130,12 @@ class OnboardMedia:
                     self.finish()
                 if self.session:
                     return False
+            # A worker may have finished the old session since the initial status sample.
+            # Do not claim a new ID while either child still blocks the next camera start.
+            status = self.controller.status()
+            if status.get('state') == 'stopping' or (
+                    status.get('state') == 'error' and (status.get('ffmpeg_pid') or status.get('mediamtx_pid'))):
+                return False
             stamp = datetime.now().replace(microsecond=0)
             started_at = time.time()
             # The in-memory set is only a shortcut. Another process may have claimed this second.

@@ -299,3 +299,68 @@ def test_stalled_server_cannot_create_a_phantom_onboard_session(pipeline, media,
     media.finish()
     archives = [Path(r['path']).read_bytes() for r in media.queue.records() if r['kind'] == 'video']
     assert archives == [b'first recording', b'second recording']
+
+
+def test_stalled_writer_keeps_the_original_session_until_its_file_can_be_verified(pipeline, media):
+    """Neither a retry nor polling can publish a missing-original report for an active writer."""
+    camera, writer = pipeline.camera, pipeline.writer
+    assert media.begin('first')
+    previous = media.session['session_id']
+    active = camera.start()
+    Path(active['partial_recording_file']).write_bytes(b'old writer')
+    writer.stalled = True
+    camera.stop()
+    media.finish()
+    before = list(pipeline.events)
+    assert not media.begin('second') and pipeline.events == before
+    assert media.session['session_id'] == previous
+    start, = media.queue.records()
+    assert start['event'] == 'session_start'
+
+    writer.poll.return_value = 0
+    assert media.begin('second')
+    assert media.session['session_id'] != previous
+    archive, = [r for r in media.queue.records() if r['kind'] == 'video']
+    assert archive['session_id'] == previous and Path(archive['path']).read_bytes() == b'old writer'
+    assert pipeline.events == [*before, 'verify']
+
+
+@pytest.mark.parametrize('stalled', [False, True])
+def test_new_session_waits_for_an_inflight_server_stop_outside_the_media_lock(
+        pipeline, media, monkeypatch, stalled):
+    """An immediate retry must survive ordinary cleanup and refuse a genuine timeout."""
+    camera, server = pipeline.camera, pipeline.server
+    assert media.begin('first')
+    active = camera.start()
+    Path(active['partial_recording_file']).write_bytes(b'old recording')
+    pipeline.writer.poll.return_value = 1
+    server.stalled = stalled
+    stopping, checking, release = Event(), Event(), Event()
+    wait = server.wait.side_effect
+    blocked = camera.session_start_blocked
+
+    def hold_stop(timeout):
+        stopping.set()
+        release.wait()
+        return wait(timeout)
+
+    def observe_start():
+        checking.set()
+        return blocked()
+
+    server.wait.side_effect = hold_stop
+    monkeypatch.setattr(camera, 'session_start_blocked', observe_start)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            pipeline.monitors[0].run()
+            assert stopping.wait(3)
+            media.finish()
+            assert not media.session and camera.status()['recording_state'] == 'ready'
+            retry = pool.submit(media.begin, 'next')
+            assert checking.wait(3) and not retry.done()
+            assert media._lock.acquire(blocking=False)
+            media._lock.release()
+        finally:
+            release.set()
+        assert retry.result(timeout=3) is not stalled
+    assert bool(media.session) is not stalled

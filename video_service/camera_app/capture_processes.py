@@ -92,6 +92,11 @@ class CaptureProcesses:
         with self._lock:
             return self._writer is not None or self._server is not None
 
+    def restart_blocked(self) -> bool:
+        """已超时但随后退出的进程可以在开新轮前正常回收。"""
+        with self._lock:
+            return bool(self._cleanup_error and (_live_pid(self._writer) or _live_pid(self._server)))
+
     def start_server(self, binary: Path) -> None:
         """先登记日志，确保写入失败或创建进程失败时仍能统一清理。"""
         log = self._paths.mediamtx_log.open("a", encoding="utf-8", buffering=1)
