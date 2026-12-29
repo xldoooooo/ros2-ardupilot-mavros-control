@@ -1,0 +1,98 @@
+"""Keep aircraft archives separate when several profiles reuse the same SQLite queue."""
+
+from contextlib import closing
+from unittest.mock import Mock
+
+import pytest
+
+from tests.video.support import LocalQueue, calibration_file
+from video_service.media_store import MediaStore
+from video_service.media_transfer import UploadQueue
+
+
+def queue(tmp_path, aircraft, *, retain=3600, local=False):
+    """Open the same cache without starting a background transfer."""
+    kind = LocalQueue if local else UploadQueue
+    return kind(tmp_path / 'cache', aircraft, 'local', str(tmp_path / 'ground'), retain, 0)
+
+
+def stored(queue):
+    """Compare the original SQLite bytes, including fields invisible in the summary."""
+    return dict(queue.db.execute('SELECT id, CAST(data AS BLOB) FROM uploads'))
+
+
+def source(tmp_path, name):
+    path = tmp_path / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(name.encode())
+    return path
+
+
+@pytest.mark.parametrize('state', ['uploading', 'queued', 'retry', 'awaiting_ack'])
+def test_recovery_and_hold_do_not_relabel_foreign_video(tmp_path, state):
+    """Recover interrupted work and require a fresh decision only for the active aircraft."""
+    original = source(tmp_path, 'sim/video.mp4')
+    with closing(queue(tmp_path, 'simulation')) as old:
+        key = old.enqueue(original, 'video', 'sim-round')
+        old._save(dict(old.records()[0], state=state))
+        baseline = stored(old)
+    with closing(queue(tmp_path, 'uav001')) as current:
+        assert stored(current) == baseline
+        current.enqueue(source(tmp_path, 'uav/video.mp4'), 'video', 'local-round')
+        current.hold_pending_videos()
+        assert stored(current)[key] == baseline[key]
+        assert current.delivery_sessions() == ['local-round']
+        assert {r['session_id'] for r in current.records()} == {'sim-round', 'local-round'}
+    with closing(queue(tmp_path, 'simulation')) as restored:
+        restored.hold_pending_videos()
+        assert restored.delivery_sessions() == ['sim-round']
+        assert next(r for r in restored.records() if r['id'] == key)['state'] == 'held'
+        assert original.read_bytes() == b'sim/video.mp4'
+
+
+@pytest.mark.parametrize('state', ['awaiting_ack', 'acknowledged', 'retained'])
+def test_foreign_receipts_retries_and_expired_files_are_untouched(tmp_path, state):
+    """A missing ACK or elapsed retention cannot authorize another profile to act."""
+    path = source(tmp_path, 'sim/original.jpg')
+    with closing(queue(tmp_path, 'simulation')) as old:
+        key = old.enqueue(path, 'image', 'archive')
+        old._save(dict(old.records()[0], state=state, acknowledged_at=1, retry_at=0))
+        baseline = stored(old)
+        receipt = old.root / 'acks' / (key + '.json')
+        receipt.write_bytes(b'foreign receipt')
+    with closing(queue(tmp_path, 'uav001', retain=0)) as current:
+        current._rsync = Mock()
+        current._upload = Mock()
+        current.tick()
+        current._rsync.assert_not_called()
+        current._upload.assert_not_called()
+        assert stored(current) == baseline
+        assert receipt.read_bytes() == b'foreign receipt'
+        assert path.read_bytes() == b'sim/original.jpg'
+
+
+@pytest.mark.integration
+def test_alternating_profiles_send_only_their_own_events_and_payloads(tmp_path):
+    """Exercise real local rsync, manifest rename, ingestion, ACK and restart in both directions."""
+    with closing(queue(tmp_path, 'simulation')) as old:
+        old.enqueue_event('session_start', 'sim-round')
+        old.enqueue(source(tmp_path, 'sim/photo.jpg'), 'image', 'sim-round')
+        baseline = stored(old)
+    with closing(MediaStore(tmp_path / 'ground', 0, calibration_file(tmp_path))) as store:
+        for aircraft, session in [('uav001', 'local-round'), ('simulation', 'sim-round')]:
+            with closing(queue(tmp_path, aircraft, local=True)) as current:
+                if aircraft == 'uav001':
+                    current.enqueue_event('session_start', session)
+                    current.enqueue(source(tmp_path, 'uav/photo.jpg'), 'image', session)
+                for _ in range(2):
+                    current.tick()
+                    result, = store.ingest_pending()
+                    assert result['state'] == 'ingested'
+                current.tick()
+                rows = [r for r in current.records() if r['aircraft_id'] == aircraft]
+                assert len(rows) == 2 and {r['state'] for r in rows} == {'acknowledged'}
+                if aircraft == 'uav001':
+                    assert {key: stored(current)[key] for key in baseline} == baseline
+                    assert not (store.root / 'inbox' / 'simulation').exists()
+        assert {r['aircraft_id'] for r in store.records()} == {'uav001', 'simulation'}
+        assert {r['aircraft_id'] for r in store.events()} == {'uav001', 'simulation'}
