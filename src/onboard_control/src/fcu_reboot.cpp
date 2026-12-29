@@ -130,6 +130,11 @@ void OnboardControlNode::observe_fcu_clock(const mavros_msgs::msg::TimesyncStatu
   measurements_.invalidate_after_boot();
   fcu_.invalidate_battery();
   if (fcu_.state().armed || was_busy) {
+    // A later disarm belongs to the new FCU boot, even if MAVROS never disconnected.
+    if (flight_.task() == ActiveTask::kLand) {
+      finish_land(guided_interfaces::msg::CommandResult::STATUS_FAILED,
+        "飞控重启，重启前的降落结果未知");
+    }
     finish_reboot(false, "检测到飞控重启但未处于未解锁待机状态，停止自动恢复");
   }
 }
