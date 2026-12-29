@@ -193,7 +193,7 @@ def _job(
     retrying_unknown: bool = False, increment_window_on_apply: bool = True,
 ):
     """构造无需启动相机即可测试提交路径的内部 job。"""
-    from correction_service.node import _Job
+    from correction_service.node import _Job, _JobIO
 
     from correction_interfaces.msg import CorrectionStatus
 
@@ -212,7 +212,7 @@ def _job(
         started_monotonic=time.monotonic(),
         started_ros_ns=1,
         sampling=SamplingRun(0, node.config.quality, node.config.keyframe),
-        journal=JobJournal(tmp_path, "node-state"),
+        io=_JobIO(JobJournal(tmp_path, "node-state")),
         application=ApplicationAttempt(AttemptSnapshot(
             candidate=candidate, retrying_unknown=retrying_unknown,
             increment_window_on_apply=increment_window_on_apply,
@@ -245,7 +245,7 @@ def test_sampling_release_and_publication_order(correction_node, tmp_path, monke
     events, statuses, results = [], [], []
     node._status_pub = SimpleNamespace(publish=statuses.append)
     node._result_pub = SimpleNamespace(publish=results.append)
-    job.journal.write = lambda event, **fields: events.append(event)
+    job.io.journal.write = lambda event, **fields: events.append(event)
 
     def sample(current, _camera):
         assert current is job
@@ -483,21 +483,19 @@ def test_next_candidate_rejections_precede_raw_refresh_and_keep_window(
     prior = replace(_candidate(node, saved=True), yaw_rad=0.)
     _seed_window(node, keyframes=prior.keyframes, saved=prior)
     original = node._window.snapshot()
-    job = _job(node, tmp_path, prior)
-    job.operation = CorrectionStatus.OPERATION_NEXT
-    job.expected_tag_id = 1
+    job = replace(_job(node, tmp_path, prior), operation=CorrectionStatus.OPERATION_NEXT, expected_tag_id=1)
     _seed_samples(job, accepted=24, rejected=2)
     events = []
-    job.journal.write = lambda event, **fields: events.append((event, fields))
+    job.io.journal.write = lambda event, **fields: events.append((event, fields))
     monkeypatch.setattr(node, "_refresh_odometry_locked", lambda: events.append(("raw", {})))
     stamps = iter(range(101, 110))
     clock = SimpleNamespace(now=lambda: SimpleNamespace(nanoseconds=next(stamps)))
     monkeypatch.setattr(node, "get_clock", lambda: clock)
 
     def freeze(odin_y: float, *, apply: bool = False):
+        nonlocal job
         events.clear()
-        job.application = ApplicationAttempt.sampling(apply)
-        job.apply_requested = apply
+        job = replace(job, application=ApplicationAttempt.sampling(apply), apply_requested=apply)
         job.sampling.publish_quality(QualitySnapshot(
             odin_tag_x_m=-.1, odin_tag_y_m=odin_y, effective_position_sigma_m=.012,
             position_std_m=.004, odom_time_source="header", converged=True,
@@ -728,8 +726,7 @@ def test_application_evidence_and_publication_order(correction_node, tmp_path, r
     node = correction_node
     node._extnav.revision = 7
     candidate = _candidate(node)
-    job = _job(node, tmp_path, candidate, retrying_unknown=retry)
-    job.apply_requested = True
+    job = replace(_job(node, tmp_path, candidate, retrying_unknown=retry), apply_requested=True)
     node._job = job
     response = None if reply == "empty" else SetCorrection.Response(
         accepted=reply != "denied", applied=reply not in ("not_applied", "denied"),
@@ -737,7 +734,7 @@ def test_application_evidence_and_publication_order(correction_node, tmp_path, r
         revision=6 if reply == "old_revision" else 8, message=reply,
     )
     events = []
-    job.journal.write = lambda event, **fields: events.append(event)
+    job.io.journal.write = lambda event, **fields: events.append(event)
     node._set_client = _FakeSetClient(_ImmediateFuture(response))
     node._result_pub = SimpleNamespace(publish=events.append)
     node._status_pub = SimpleNamespace(publish=events.append)
@@ -880,8 +877,7 @@ def test_confirmed_apply_with_window_commit_failure_is_not_unknown(
 
     node = correction_node
     candidate = _candidate(node)
-    job = _job(node, tmp_path, candidate)
-    job.apply_requested = True
+    job = replace(_job(node, tmp_path, candidate), apply_requested=True)
     job.lifecycle.capture_closed(True)
     old_window = node._window.snapshot().keyframes
     monkeypatch.setattr(
@@ -928,16 +924,16 @@ def test_stop_before_and_after_apply_request_preserves_authoritative_window(
     response = node._on_stop(request, SimpleNamespace())
 
     assert response.accepted
-    assert job.stop_event.is_set()
+    assert job.io.stop_event.is_set()
     assert node._window.snapshot().keyframes == old_window
 
-    job.stop_event.clear()
+    job.io.stop_event.clear()
     job.application.mark_sent()
     request.sequence = 2
     response = node._on_stop(request, SimpleNamespace())
 
     assert response.accepted
-    assert not job.stop_event.is_set()
+    assert job.lifecycle.snapshot().user_stop and not job.io.stop_event.is_set()
     assert "继续等待 ACK" in response.message
     assert node._window.snapshot().keyframes == old_window
 
@@ -959,9 +955,10 @@ def test_apply_saved_confirmation_does_not_increment_n_or_open_camera(
         )
     count_before = node._window.snapshot().successful_calibrations
     revision_before = node._window.snapshot().revision
-    apply_job = _job(node, tmp_path, saved, increment_window_on_apply=False)
-    apply_job.operation = CorrectionStatus.OPERATION_APPLY_SAVED
-    apply_job.apply_requested = True
+    apply_job = replace(
+        _job(node, tmp_path, saved, increment_window_on_apply=False),
+        operation=CorrectionStatus.OPERATION_APPLY_SAVED, apply_requested=True,
+    )
     monkeypatch.setattr(
         node,
         "_apply_to_extnav",
@@ -1040,7 +1037,7 @@ def test_shadow_never_blocks_or_changes_production_sampling(correction_node, mon
             ), StartCorrection.Response())
             assert response.accepted, response.message
             job = node._job
-            job.thread.join()
+            job.io.thread.join()
             pose = (np.linalg.inv(node.config.t_fcu_camera) @ world_tag_transform(node.config.tags[tag_id])
                     @ np.linalg.inv(configured_tag_from_standard()))
             detection = PoseDetection(tag_id, pose, .1, np.zeros((4, 2)))
@@ -1086,8 +1083,7 @@ def test_finished_job_elapsed_time_remains_frozen(
 ) -> None:
     """终态 status 与 result 的耗时必须冻结，不能随心跳继续增长。"""
     node = correction_node
-    job = _job(node, tmp_path, _candidate(node))
-    job.started_monotonic = time.monotonic() - 0.05
+    job = replace(_job(node, tmp_path, _candidate(node)), started_monotonic=time.monotonic() - 0.05)
     job.lifecycle.dry_run_saved()
     node._job = job
     results: list[Any] = []
@@ -1260,14 +1256,13 @@ def test_release_or_lease_expiry_waits_for_full_job_thread(
     node = correction_node
     assert _owner_request(node).accepted
     candidate = _candidate(node)
-    job = _job(node, tmp_path, candidate)
-    job.source_id = node._session.snapshot().source_id
+    job = replace(_job(node, tmp_path, candidate), source_id=node._session.snapshot().source_id)
     if already_sent:
         job.application.mark_sent()
     node._job = job
     done = threading.Event()
-    job.thread = threading.Thread(target=lambda: done.wait(timeout=2.0))
-    job.thread.start()
+    job.io.thread = threading.Thread(target=lambda: done.wait(timeout=2.0))
+    job.io.thread.start()
     try:
         _seed_window(node, keyframes=candidate.keyframes, saved=candidate)
         if expire:
@@ -1275,7 +1270,7 @@ def test_release_or_lease_expiry_waits_for_full_job_thread(
         else:
             assert _owner_request(node, acquire=False).accepted
         assert node._session.snapshot().source_id and node._session.snapshot().releasing
-        assert job.lifecycle.snapshot().user_stop and job.stop_event.is_set() != already_sent
+        assert job.lifecycle.snapshot().user_stop and job.io.stop_event.is_set() != already_sent
         assert node._window.snapshot().keyframes == candidate.keyframes and node._window.snapshot().saved is candidate
         assert not _owner_request(node).accepted
         assert not node._session.validate_writer("manual")[0]
@@ -1285,7 +1280,7 @@ def test_release_or_lease_expiry_waits_for_full_job_thread(
     finally:
         _retire(job)
         done.set()
-        job.thread.join(timeout=2.0)
+        job.io.thread.join(timeout=2.0)
     node._publish_status()
     assert not node._session.snapshot().source_id
     assert node._session.validate_writer("manual")[0]
@@ -1298,8 +1293,7 @@ def test_release_blocks_apply_that_arrives_after_service_discovery(correction_no
     node = correction_node
     assert _owner_request(node).accepted
     candidate = _candidate(node)
-    job = _job(node, tmp_path, candidate)
-    job.source_id = node._session.snapshot().source_id
+    job = replace(_job(node, tmp_path, candidate), source_id=node._session.snapshot().source_id)
     node._job = job
     client = _FakeSetClient(_NeverFuture())
 
@@ -1326,8 +1320,7 @@ def test_automatic_ack_requires_matching_authoritative_status(correction_node, t
     ))
     assert _owner_request(node).accepted
     candidate = _candidate(node)
-    job = _job(node, tmp_path, candidate)
-    job.source_id = node._session.snapshot().source_id
+    job = replace(_job(node, tmp_path, candidate), source_id=node._session.snapshot().source_id)
     response = SimpleNamespace(accepted=True, applied=True, odin_session_id="odin-a", revision=1, message="ACK")
 
     def expose_status(request):
@@ -1435,7 +1428,7 @@ def test_owner_start_keeps_first_next_tag_validation_and_default_window(correcti
     node._window.application_confirmed()
     assert node._window_state_locked() == "two_point_limited"
     assert start(CorrectionStatus.OPERATION_NEXT, 1).accepted
-    node._job.thread.join(timeout=2.)
+    node._job.io.thread.join(timeout=2.)
     assert (node._window.snapshot().keyframes, node._window.snapshot().revision, node._extnav) == before
     assert "滑窗时间超过配置，仅告警" in (
         node.config.logging.directory / "correction_service.log"
@@ -1453,7 +1446,7 @@ def test_owner_start_keeps_first_next_tag_validation_and_default_window(correcti
 
     response = start(CorrectionStatus.OPERATION_FIRST, 0)
     assert response.accepted
-    node._job.thread.join(timeout=2.0)
+    node._job.io.thread.join(timeout=2.0)
     assert node._job.apply_requested and node._job.source_id == source
     assert node._job.window_size == node.config.window.default_size
     assert node._session.snapshot().source_id == source and not node._window.snapshot().keyframes
@@ -1510,7 +1503,7 @@ def test_retired_owner_rejects_late_start_stop_and_renewal(correction_node, tmp_
         source_id=source, sequence=101, expected_service_instance_id=node._service_instance_id,
     )
     assert not node._on_stop(stop, StopCorrection.Response()).accepted
-    assert job.lifecycle.active and not job.lifecycle.snapshot().user_stop and not job.stop_event.is_set()
+    assert job.lifecycle.active and not job.lifecycle.snapshot().user_stop and not job.io.stop_event.is_set()
     _retire(job)
     assert _owner_request(node, source="new-owner").accepted
     assert not _owner_request(node, source=source, acquire=False).accepted
@@ -1534,13 +1527,12 @@ def test_stop_ordering_and_job_identity_do_not_cancel_new_transaction(correction
         expected_service_instance_id=node._service_instance_id,
     ), StartCorrection.Response())
     assert not response.accepted and "乱序" in response.message
-    job = _job(node, tmp_path, _candidate(node))
-    job.source_id = source
+    job = replace(_job(node, tmp_path, _candidate(node)), source_id=source)
     node._job = job
     stop.sequence = 3
     stop.job_id = "previous-job"
     assert not node._on_stop(stop, StopCorrection.Response()).accepted
-    assert not job.lifecycle.snapshot().user_stop and not job.stop_event.is_set()
+    assert not job.lifecycle.snapshot().user_stop and not job.io.stop_event.is_set()
     _retire(job)
 
 
@@ -1552,8 +1544,7 @@ def test_status_separates_latest_job_from_service_session_and_candidate(correcti
     previous = replace(_candidate(node, saved=True), application_state="applied_status",
                        application_confirmed_by_status=True)
     _seed_window(node, keyframes=previous.keyframes, saved=previous)
-    node._job = _job(node, tmp_path, _candidate(node))
-    node._job.base_window_revision = 7
+    node._job = replace(_job(node, tmp_path, _candidate(node)), base_window_revision=7)
     node._job.application.reject_before_apply()
     _retire(node._job)
     node._extnav.odin_session_id = "new-session"
@@ -1577,8 +1568,7 @@ def test_automatic_ack_alone_fails_without_undoing_applied_correction(correction
     node = correction_node
     assert _owner_request(node).accepted
     job = _job(node, tmp_path, _candidate(node))
-    job.source_id = node._session.snapshot().source_id
-    job.apply_requested = True
+    job = replace(job, source_id=node._session.snapshot().source_id, apply_requested=True)
     job.application.mark_sent()
     node._job = job
     node._apply_to_extnav = lambda *_args: _ApplicationOutcome("applied_ack", 1, "ACK")
@@ -1613,8 +1603,7 @@ def test_application_service_failure_finishes_job_and_preserves_unknown(
     assert _owner_request(node).accepted
     candidate = _candidate(node)
     job = _job(node, tmp_path, candidate, retrying_unknown=retrying_unknown)
-    job.source_id = node._session.snapshot().source_id
-    job.apply_requested = True
+    job = replace(job, source_id=node._session.snapshot().source_id, apply_requested=True)
     node._job = job
     _seed_window(node, keyframes=candidate.keyframes, saved=replace(candidate, saved=True))
     if retrying_unknown:
@@ -1680,9 +1669,10 @@ def test_sampling_uses_only_requested_tag(
 
     node = correction_node
     tag = node.config.tags[target_id]
-    job = _job(node, tmp_path, _candidate(node))
-    job.expected_tag_id = target_id
-    job.sampling = SamplingRun(target_id, node.config.quality, node.config.keyframe)
+    job = replace(
+        _job(node, tmp_path, _candidate(node)), expected_tag_id=target_id,
+        sampling=SamplingRun(target_id, node.config.quality, node.config.keyframe),
+    )
     odometry = Odometry()
     odometry.header.frame_id, odometry.child_frame_id = "odom", "fcu"
     stamp_ns = node.get_clock().now().nanoseconds

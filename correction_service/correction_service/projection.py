@@ -98,7 +98,7 @@ def fill_result_details(
     message.candidate_stage = candidate.stage if candidate is not None else ""
     message.outcome = facts.outcome
     message.message = facts.message
-    message.log_path = str(job.journal.path)
+    message.log_path = str(job.io.journal.path)
 
 
 def fill_job_status(message: CorrectionStatus, job: _Job | None, *, odom_released: bool) -> None:
@@ -153,7 +153,7 @@ def fill_job_status(message: CorrectionStatus, job: _Job | None, *, odom_release
     message.window_saved = facts.window_saved
     message.resources_released = facts.resources_released
     message.extnav_revision = job.application.snapshot().revision
-    message.log_path = str(job.journal.path)
+    message.log_path = str(job.io.journal.path)
     message.message = facts.message
     message.last_error = facts.last_error
 

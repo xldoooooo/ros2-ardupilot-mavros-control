@@ -50,7 +50,7 @@ def test_k1_rejected_claim_leaves_manual_job_running(
     h.spin(.2)
     assert not h.starts and not h.clears
     job = node._job
-    assert job.lifecycle.active and job.source_id == "manual" and not job.stop_event.is_set()
+    assert job.lifecycle.active and job.source_id == "manual" and not job.io.stop_event.is_set()
     acquire, *releases = h.owner_requests
     assert acquire.acquire and all(not r.acquire for r in releases)
     assert all(r.source_id == acquire.source_id for r in releases + h.stops)
@@ -62,11 +62,11 @@ def test_k1_rejected_claim_leaves_manual_job_running(
         else:
             assert node._on_set_calibration_owner(request_msg, SetCalibrationOwner.Response()).accepted
     assert node._job is job and job.lifecycle.active
-    assert (job.lifecycle.snapshot().user_stop, job.stop_event.is_set()) == (False, False)
+    assert (job.lifecycle.snapshot().user_stop, job.io.stop_event.is_set()) == (False, False)
 
     # 手动面板仍可显式停止本轮活动任务。
     manual_stop = StopCorrection.Request(
         source_id="manual", sequence=2, expected_service_instance_id=node._service_instance_id,
     )
     assert node._on_stop(manual_stop, StopCorrection.Response()).accepted
-    assert job.lifecycle.snapshot().user_stop and job.stop_event.is_set()
+    assert job.lifecycle.snapshot().user_stop and job.io.stop_event.is_set()
