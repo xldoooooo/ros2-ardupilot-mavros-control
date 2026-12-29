@@ -17,8 +17,8 @@ constexpr std::int64_t kTick = 10'000'000;  // Match the production 100 Hz contr
 TEST(LineRun, ReleaseStartsANewFrameIntervalWithoutChangingTheTask)
 {
   using namespace std::chrono_literals;
-  const Run::Time start{};
-  Run run;
+  const line::Run::Time start{};
+  line::Run run;
   EXPECT_FALSE(run.active());
   run.activate(start, {1., -2.});
   EXPECT_TRUE(run.active());
@@ -40,8 +40,8 @@ TEST(LineRun, ReleaseStartsANewFrameIntervalWithoutChangingTheTask)
 TEST(LineRun, CancelDuringHandoffAndFinishOnLastTag)
 {
   using namespace std::chrono_literals;
-  const Run::Time start{};
-  Run run;
+  const line::Run::Time start{};
+  line::Run run;
   run.activate(start, {1., 0.});
   run.fused(start + 1s, true);
   run.finish();
