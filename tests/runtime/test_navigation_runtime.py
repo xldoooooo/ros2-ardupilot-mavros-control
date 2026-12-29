@@ -63,23 +63,33 @@ exit "$status"
 @pytest.mark.parametrize("contents", [
     'NAVIGATION_MODE="map', "return 17", "NAVIGATION_MODE=",
     "NAVIGATION_MODE =map\nKEEP=1\n", "  export NAVIGATION_MODE = map\nKEEP=1",
+    "NAVIGATION_MODE= map\nKEEP=1\n", "export NAVIGATION_MODE= map\nKEEP=1",
+    'NAVIGATION_MODE=""\nKEEP=1', "NAVIGATION_MODE= # empty\nKEEP=1",
 ])
 def test_broken_navigation_file_never_selects_an_implicit_default(tmp_path, contents):
     """A failed load must stop its consumer but must not override explicit -c."""
     path = tmp_path / "navigation.env"
     path.write_text(contents)
-    env = dict(os.environ, NAVIGATION_ENV_FILE=str(path))
+    # A stray space after '=' must not execute the word that follows it.
+    calls = tmp_path / "calls"
+    stub = tmp_path / "map"
+    stub.write_text('#!/bin/bash\necho map >> "$CALLS"\n')
+    stub.chmod(0o755)
+    env = dict(PATH=f"{tmp_path}:/usr/bin", NAVIGATION_ENV_FILE=str(path), CALLS=str(calls))
     result = run_helpers('odin_parse_options; odin_default_selection || exit $?; echo started', env)
+    assert not calls.exists()
     assert result.returncode != 0 and "started" not in result.stdout
     assert str(path) in result.stderr
     explicit = run_helpers('odin_parse_options -c odom; odin_default_selection; echo "$odin_config_selection"', env)
     assert explicit.returncode == 0 and explicit.stdout.strip() == "odom"
+    assert not calls.exists()
 
 
-def test_navigation_file_accepts_shell_expansions_and_comments(tmp_path):
+@pytest.mark.parametrize("assignment", ['export NAVIGATION_MODE="${KEEP}"', "NAVIGATION_MODE='map'"])
+def test_navigation_file_accepts_shell_expansions_and_comments(tmp_path, assignment):
     """Keep the existing shell interface for deployment-specific environment files."""
     path = tmp_path / "navigation.env"
-    path.write_text('# NAVIGATION_MODE =wrong\nKEEP=map\nexport NAVIGATION_MODE="${KEEP}"')
+    path.write_text(f"# NAVIGATION_MODE =wrong\n# NAVIGATION_MODE= map\nKEEP=map\n{assignment} # saved mode")
     env = dict(os.environ, NAVIGATION_ENV_FILE=str(path))
     result = run_helpers('odin_parse_options; odin_default_selection; echo "$odin_config_selection:$KEEP"', env)
     assert result.returncode == 0 and result.stdout.strip() == "reloc:map"
@@ -157,6 +167,8 @@ esac''',
     ("same-session", "after"), ("same-publisher", "after"),
     ("swapped-control", "before"), ("reconnected", "success"),
     ("bad-file", "configuration"), ("bad-assignment", "configuration"),
+    ("right-space", "configuration"), ("export-right-space", "configuration"),
+    ("empty-mode", "configuration"),
     ("unterminated-last-line", "success"),
     ("foreign-flight", "snapshot"), ("editor-only", "snapshot"),
     ("foreign-avoidance", "success"), ("manual-avoidance", "success"),
@@ -183,6 +195,9 @@ def test_navigation_worker_restarts_idle_flight_service(
     (profile / "odin/odom.yaml").write_text("custom_map_mode: 0\n")
     previous = {
         "bad-file": 'UNRELATED="broken', "bad-assignment": "NAVIGATION_MODE =map\nKEEP=1\n",
+        "right-space": "NAVIGATION_MODE= map\nKEEP=1\n",
+        "export-right-space": "export NAVIGATION_MODE= map\nKEEP=1\n",
+        "empty-mode": 'NAVIGATION_MODE=""\nKEEP=1',
         "unterminated-last-line": "KEEP=old",
     }.get(scenario)
     if previous:
@@ -243,6 +258,7 @@ elif [[ "$SCENARIO" == *-avoidance && "$*" == *avoidance_bridge* ]]; then
 else
   exit 1
 fi''',
+        "map": 'echo map >> "$CALLS"',
         "ps": "exit 0",
         "setsid": 'echo "manual ${*: -1}" >> "$CALLS"',
         "scripts/onboard/stop_avoidance.sh": 'echo "unscoped stop" >> "$CALLS"; exit 89',
