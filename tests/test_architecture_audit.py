@@ -17,6 +17,8 @@ class State:
         self.key += 1
         self.key, self.stage = 2, 3
         self.queue.append(1)
+        session = self.session
+        session.stage = 3
 
     async def finish(self):
         self.queue[0] = None
@@ -27,7 +29,8 @@ class State:
     assert info["methods"] == 3 and info["annotations"] == 1
     assert info["writers"] == {"key": {"begin", "finish"}, "queue": set(), "stage": {"begin"}}
     assert info["multi_writer_count"] == 1
-    assert info["nested_writes"] == {"self.session.stage": {"finish"}}
+    assert info["nested_writes"] == {"self.session.stage": {"begin", "finish"}}
+    assert info["nested_multi_writer_count"] == 1
     assert not info["private_writes"]
 
 
@@ -46,7 +49,7 @@ class Adapter:
         del peer._flag
         self._state = 1
 
-def extracted(window):
+def extracted(*, window):
     window._state = None
 """})
     assert report["imports"][path] == {
@@ -56,6 +59,26 @@ def extracted(window):
     assert info["private_writes"] == {"self.window._state": {"finish"}, "peer._flag": {"finish"}}
     assert info["window_members"] == {"_state": {"finish"}, "panel": {"finish"}}
     assert report["functions"][path]["private_writes"] == {"window._state": {"extracted"}}
+    assert report["functions"][path]["window_members"] == {"_state": {"extracted"}}
+
+
+def test_local_sliding_window_and_nested_class_have_distinct_owners():
+    path = "ground_station_core/example.py"
+    report = audit({path: """
+class Reader:
+    def read(self):
+        window = []
+        window.append(1)
+
+        class Sample:
+            def __init__(self):
+                self.value = 1
+
+        self.latest = Sample()
+"""})
+    info = report["classes"][f"{path}:Reader"]
+    assert not info["window_members"]
+    assert info["writers"] == {"latest": {"read"}}
 
 
 def test_cpp_node_methods_and_mutations_exclude_comments_strings_and_free_functions():

@@ -79,13 +79,26 @@ def receiver(node):
     return "<?>"
 
 
+def method_nodes(node):
+    """保留闭包对当前实例的写入，排除局部类自己的 self。"""
+    if not isinstance(node, ast.ClassDef):
+        yield node
+        for child in ast.iter_child_nodes(node):
+            yield from method_nodes(child)
+
+
 def scope_audit(scope):
     """直接赋值或删除按方法去重，构造方法只计属性。另列外部私有写入、嵌套状态和窗口依赖。"""
     methods = [n for n in scope.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
     writers, nested, private, window = (defaultdict(set) for _ in range(4))
     for method in methods:
         # 只识别 win = self.window 这样的局部别名，不做跨方法数据流推断。
-        nodes = list(ast.walk(method))
+        nodes = list(method_nodes(method))
+        # 仅接收方字段和入参视作窗口，排除局部同名的滑窗队列与配置字典。
+        windows = {"self.window", "self._window"}
+        args = method.args
+        parameters = args.posonlyargs + args.args + args.kwonlyargs
+        windows.update(arg.arg for arg in parameters if arg.arg in ("window", "win"))
         stores = Counter(n.id for n in nodes if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store))
         aliases = {
             n.targets[0].id: receiver(n.value) for n in nodes
@@ -97,7 +110,7 @@ def scope_audit(scope):
                 continue
             owner = receiver(node.value)
             owner = aliases.get(owner, owner)
-            if owner in ("window", "self.window", "self._window"):
+            if owner in windows:
                 window[node.attr].add(method.name)
             if not isinstance(node.ctx, (ast.Store, ast.Del)):
                 continue
@@ -117,6 +130,7 @@ def scope_audit(scope):
         "writers": writers,
         "multi_writer_count": sum(len(names) >= 2 for names in writers.values()),
         "nested_writes": nested,
+        "nested_multi_writer_count": sum(len(names) >= 2 for names in nested.values()),
         "private_writes": private,
         "window_members": window,
     }
@@ -212,7 +226,8 @@ def summary(report):
         writers, field = info["writers"], FOCUS[name]
         window = info["window_members"]
         print(f"{key} 方法={info['methods']} 注解字段={info['annotations']} 直接属性={len(writers)}"
-              f" 非构造多写者属性={info['multi_writer_count']} 外部私有写入={len(info['private_writes'])}"
+              f" 非构造多写者属性={info['multi_writer_count']} 嵌套多写者属性={info['nested_multi_writer_count']}"
+              f" 外部私有写入={len(info['private_writes'])}"
               f" 窗口成员={len(window)}（私有 {sum(k.startswith('_') for k in window)}）")
         if field:
             print(f"  {field} 写入方法={len(writers[field]) if field in writers else '未找到'}")
