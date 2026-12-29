@@ -88,6 +88,8 @@ class SamplingRun:
         if self._target_id not in batch.marker_ids:
             return RejectedSample(f"检测到 {batch.marker_ids}，但预期 Tag {self._target_id}")
         self._last_target = time.monotonic()
+        if self._target_id in getattr(batch, "ambiguous_ids", ()):
+            return RejectedSample(f"同一 Tag {self._target_id} 在画面中有多个分离位置，重新检测")
         for detection in batch.detections:
             if detection.tag_id == self._target_id:
                 return detection

@@ -12,6 +12,10 @@ Host 发布层只右乘固定 `I←F`，不学习初始姿态、不移动或旋�
 物理 IMU/雷达/设备相机仍保留自身坐标，TF 链为 `odom←fcu←imu←lidar`；
 SLAM 点云、设备内部算法、WIWC 外参载荷及 `odom←map` 不作安装转换。
 
+ROS 2 的地图定位以本次连接内成功发出的有效 `odom←map` TF 为据。两种已知长度均核对
+非零旋转四元数和递增设备源戳。主机对时不能使重复帧变为新观测。断开会清除定位证据，
+新连接可从更小的设备时间开始。状态中的 `tf_age_seconds` 从该帧的实际回调到达时刻计算。
+
 唯一 Odin 安装配置为 `config/aircraft/<编号>/odin_extrinsics.yaml` 的 `/**/ros__parameters`：
 `pitch_cam` 定义 `R_FI=Ry(pitch_cam)`（rad，上仰25°为 `-0.4363323129985824`），
 `odin_x/y/z` 是飞控到 IMU 的向量（水平 FLU、m）。只补固定 pitch，roll/yaw 为零，自动学习禁用。
@@ -60,6 +64,8 @@ Jetson 的厂商 OpenCV 必须配套相同 ABI 的 cv_bridge，可用 `ODIN_CV_B
 | `reloc.yaml` | 项目重定位模式，`custom_map_mode: 2`；地图绝对路径由使用者手动维护。 |
 
 项目启动入口直接读取所选飞机的模式 YAML；修改后重启 Odin，无需重新构建。
+ROS 2 主驱动、深度与重投影程序均从运行中的二进制向上找项目根和机型选择文件，
+搬迁时须保留项目目录布局。主驱动启动时打印最终模式 YAML 和安装外参路径。
 项目 `odom`/`reloc` 配置关闭无人使用的原始 DTOF、诊断 CSV 和传感器展示 TF；
 高频定位、下采样点云与独立的 `odom→map` 重定位 TF 保持。`slam` 关闭原始 DTOF/CSV，
 保留传感器 TF 方便建图查看；开发机需要完整传感器调试时显式选择 `original` 或自定义配置。

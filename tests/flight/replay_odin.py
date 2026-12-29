@@ -59,6 +59,7 @@ int main(int argc, char ** argv) {
       payload.pos[2] = 1000000;
       payload.orient[3] = 1000000;
       capture_Image_List_t stream{};
+      stream.imageCount = 1;
       stream.imageList[0].pAddr = &payload;
       stream.imageList[0].length = sizeof(payload);
       publisher.publishOdometry(&stream, OdometryType::HIGHFREQ, false, false);

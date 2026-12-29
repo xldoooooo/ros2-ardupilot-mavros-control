@@ -34,6 +34,8 @@ class DetectionBatch:
     roi_fallback: bool = False
     search_pixels: int = 0
     decode_time_ms: float = 0.0
+    # 按解码轮廓判断。即使只有一个 PnP 成功，同一 ID 也可能指向不同的纸张。
+    ambiguous_ids: frozenset[int] = frozenset()
 
 
 class AprilTagDetector:
@@ -88,15 +90,24 @@ class AprilTagDetector:
         """保留原PnP和质量字段，并记录真实搜索区域供性能验收。"""
         marker_ids = tuple(ids)
         detections: list[PoseDetection] = []
+        contours: dict[int, list[np.ndarray]] = {}
+        ambiguous: set[int] = set()
         for marker_id, marker_corners in zip(marker_ids, corners):
             tag = tags.get(marker_id)
             if tag is None:
                 continue
+            if marker_ids.count(marker_id) > 1:
+                # 不相交的同号四边形才构成明确歧义，重叠的重复轮廓沿用原有选择。
+                contour = np.asarray(marker_corners, dtype=np.float32).reshape(4, 2)
+                previous = contours.setdefault(marker_id, [])
+                if any(cv2.intersectConvexConvex(contour, other)[0] <= 0 for other in previous):
+                    ambiguous.add(marker_id)
+                previous.append(contour)
             detection = self._estimate_pose(marker_id, marker_corners, tag.size_m)
             if detection is not None:
                 detections.append(detection)
         statistics = self._detector.statistics
-        if not any(item.reprojection_error_px <= self._max_reprojection for item in detections):
+        if ambiguous or not any(item.reprojection_error_px <= self._max_reprojection for item in detections):
             self._detector.reset()
         return DetectionBatch(
             marker_ids=marker_ids,
@@ -104,6 +115,7 @@ class AprilTagDetector:
             processing_time_ms=(time.perf_counter() - started) * 1000.0,
             search_rect=tuple(statistics[:4]), roi_used=statistics[4],
             roi_fallback=statistics[5], search_pixels=statistics[6], decode_time_ms=statistics[7],
+            ambiguous_ids=frozenset(ambiguous),
         )
 
     def _estimate_pose(
