@@ -31,6 +31,20 @@ static void event(const char* text) { std::fprintf(stderr, "SDK:%s\n", text); }
 extern "C" int __wrap_system(const char* cmd) { event(cmd); return -1; }
 // No process signals should be sent, including direct calls.
 extern "C" int __wrap_kill(pid_t, int) { event("kill"); return -1; }
+// Real ROS clients drive the service callbacks while all USB work stays in this fake SDK.
+static std::thread service_client;
+// Verify the SDK error on an in-flight call and the driver error on the next call.
+template<class Service>
+static bool service_error(const rclcpp::Node::SharedPtr& node, const char* name, int rc) {
+    const auto timeout = std::chrono::seconds(3);
+    auto client = node->create_client<Service>(name);
+    if (!client->wait_for_service(timeout)) return false;
+    auto request = client->async_send_request(std::make_shared<typename Service::Request>());
+    if (rclcpp::spin_until_future_complete(node, request, timeout) != rclcpp::FutureReturnCode::SUCCESS)
+        return false;
+    const auto response = request.get();
+    return !response->success && response->rc == rc;
+}
 // Report discovery events on a worker before the init call returns.
 int lidar_system_init(lidar_device_callback_t callback) {
     event("init");
@@ -70,8 +84,28 @@ int lidar_system_init(lidar_device_callback_t callback) {
         }
         event("callback_returned");
     }).join();
+    if (scenario == "detach_service") {
+        service_client = std::thread([]() {
+            auto node = std::make_shared<rclcpp::Node>("odin_shutdown_client");
+            if (service_error<odin_ros_driver::srv::GetAe>(node, "/odin1/get_ae", -23) &&
+                service_error<odin_ros_driver::srv::GetAwb>(node, "/odin1/get_awb", -100))
+                event("services_returned");
+            signal_handler(SIGTERM);
+        });
+    }
     return 0;
 }
+// Block until the discovery thread has reported a disconnect inside the AE request.
+int lidar_get_ae_info(device_handle device, lidar_ae_info_t*) {
+    event(device ? "detach_ae" : "null_ae");
+    std::thread([]() {
+        lidar_device_info_t info{};
+        lidar_device_callback(&info, false);
+    }).join();
+    return -23;
+}
+// After the disconnect the next service must not call the SDK.
+int lidar_get_awb_info(device_handle, lidar_awb_info_t*) { event("stale_awb"); return 0; }
 // A persistent fake handle is sufficient for all SDK calls.
 int lidar_create_device(lidar_device_info_t*, device_handle* out) {
     static int fake_device;
@@ -133,7 +167,11 @@ int lidar_destory_device(device_handle) {
     return 0;
 }
 // Release initialized SDK resources.
-int lidar_system_deinit() { event("deinit"); return 0; }
+int lidar_system_deinit() {
+    if (service_client.joinable()) service_client.join();
+    event("deinit");
+    return 0;
+}
 // Suppress SDK logging.
 void lidar_log_set_level(lidar_log_level_e) {}
 """
@@ -191,6 +229,7 @@ target_link_options(host_sdk_sample PRIVATE -Wl,--wrap=system -Wl,--wrap=kill)
     ("detached", "init create start callback_returned deinit"),
     ("reconnect_busy", "init create start create callback_returned destroy deinit"),
     ("detach_command", "init create start detached callback_returned deinit"),
+    ("detach_service", "init create start callback_returned detach_ae services_returned deinit"),
     ("reentrant_close", "init create close close_returned destroy destroy_returned callback_returned deinit"),
     ("stream", "init create start callback_returned stop unregister close destroy deinit"),
 ])
@@ -201,7 +240,7 @@ def test_local_shutdown(driver, tmp_path, scenario, expected):
     result = subprocess.run([driver], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=15)
     assert re.findall(r"SDK:([^\n]+)", result.stderr) == expected.split(), result.stderr
     if scenario in {"stream", "waiting", "detached", "signal_probe", "signal_register",
-                    "detach_command", "reentrant_close"}:
+                    "detach_command", "detach_service", "reentrant_close"}:
         assert result.returncode == 0, result.stderr
     else:
         assert result.returncode > 0, result.stderr
