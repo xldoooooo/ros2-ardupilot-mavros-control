@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -51,6 +52,61 @@ def test_video_cli_outside_checkout_and_legacy_module(tmp_path, entry):
         )
         assert result.returncode == 0, result.stderr
         assert "--help" in result.stdout
+
+
+@pytest.mark.parametrize("bare", [False, True], ids=["script", "bare"])
+def test_ground_config_belongs_to_the_launched_checkout(tmp_path, bare):
+    """另一份源码已在 PYTHONPATH 前面时，配置仍相对本次启动的工程查找。"""
+    video = PROJECT_ROOT / "video_service"
+    older = tmp_path / "previous"
+    (older / "video_service").mkdir(parents=True)
+    shutil.copyfile(video / "relay_config.py", older / "video_service" / "relay_config.py")
+    missing = "nonexistent-ground-fixture.json"
+    assert not (PROJECT_ROOT / missing).exists()
+    args = ["-m", "ground_media"] if bare else [video / "ground_media.py"]
+    result = subprocess.run(
+        [sys.executable, *args, "--config", missing], cwd=video if bare else tmp_path,
+        env=dict(os.environ, PYTHONPATH=os.pathsep.join((str(older), str(PROJECT_ROOT)))),
+        capture_output=True, text=True, timeout=15,
+    )
+    assert result.returncode != 0 and "FileNotFoundError" in result.stderr
+    assert str(PROJECT_ROOT / missing) in result.stderr
+
+
+@pytest.mark.parametrize("entry", [
+    "camera_panel", "camera_service", "ground_media", "ground_relay", "camera_app.config", "onboard_video_node",
+])
+def test_video_entry_import_order_without_starting_services(tmp_path, entry):
+    """只运行入口的导入部分。显式脚本和裸模块优先本树，包导入保留调用方顺序。"""
+    video = PROJECT_ROOT / "video_service"
+    older = tmp_path / "previous"
+    camera = older / "video_service" / "camera_app"
+    camera.mkdir(parents=True)
+    for path in (camera / "__init__.py", older / "project_configuration.py"):
+        path.write_text("raise AssertionError('imported from previous checkout')\n")
+    search = [str(older), str(PROJECT_ROOT), os.environ.get("PYTHONPATH", "")]
+    environment = dict(os.environ, PYTHONPATH=os.pathsep.join(filter(None, search)))
+    probe = """
+import importlib, runpy, sys
+mode, name, root = sys.argv[1:]
+prior = sys.path.copy()
+if mode == 'package':
+    importlib.import_module('video_service.' + name)
+    assert sys.path == prior, sys.path
+else:
+    if mode == 'script':
+        runpy.run_path(name)
+    else:
+        runpy.run_module(name)
+    assert sys.path[0] == root and sys.path.count(root) == prior.count(root), sys.path
+"""
+    script = video.joinpath(*entry.split(".")).with_suffix(".py")
+    for mode, name, cwd in (("script", script, tmp_path), ("bare", entry, video), ("package", entry, PROJECT_ROOT)):
+        result = subprocess.run(
+            [sys.executable, "-c", probe, mode, name, PROJECT_ROOT], cwd=cwd,
+            env=environment, capture_output=True, text=True, timeout=15,
+        )
+        assert result.returncode == 0, (mode, result.stderr)
 
 
 def test_video_service_installer_is_one_command_and_preserves_isolation() -> None:
