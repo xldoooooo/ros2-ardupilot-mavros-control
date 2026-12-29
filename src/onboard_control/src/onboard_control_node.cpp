@@ -488,7 +488,10 @@ void OnboardControlNode::on_extended_state(
 {
   std::lock_guard<std::recursive_mutex> execution_lock(execution_mutex_);
   std::lock_guard<std::recursive_mutex> lock(mutex_);
-  switch (fcu_.observe_landing(static_cast<LandedState>(message->landed_state))) {
+  const auto event = fcu_.observe_landing(static_cast<LandedState>(message->landed_state));
+  // 两次维护检查之间短暂丢失落地证据也须重计稳定时间。
+  if (!fcu_.landing().on_ground) {fcu_session_.reset_stability();}
+  switch (event) {
     case LandingEvent::kInitialGround:
       publish_video_control(false, "onboard-flight", "检测到飞行器位于地面");
       return;

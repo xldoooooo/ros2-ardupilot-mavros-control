@@ -44,7 +44,8 @@ public:
 
   // Interval replies belong to an FCU session. A reboot ACK belongs to one request.
   std::uint64_t generation() const {return generation_;}
-  void invalidate_session() {++generation_;}
+  /** Disconnection also breaks the continuous recovery window. */
+  void invalidate_session() {++generation_; reset_stability();}
 
   bool clock_fresh(Time now) const
   {
@@ -122,8 +123,8 @@ public:
 
   bool parameters_seen() const {return guid_seen_ && hover_seen_;}
 
-  /** A missing ground indication currently skips the tick without clearing ready_since_. */
-  Action action(Time now, bool armed, bool fresh_ground) const
+  /** A gap in ground evidence breaks stability even if all other inputs keep arriving. */
+  Action action(Time now, bool armed, bool fresh_ground)
   {
     if (!active()) {return Action::kWait;}
     if (armed) {return Action::kAbortArmed;}
@@ -131,7 +132,10 @@ public:
     if (phase_ == Phase::kPreparing && (origin_prepared_ || now - started_ >= kPrepareTimeout)) {
       return fresh_ground && clock_fresh(now) ? Action::kSend : Action::kCancelSend;
     }
-    if (recovering() && fresh_ground) {return Action::kCheckRecovery;}
+    if (recovering()) {
+      if (fresh_ground) {return Action::kCheckRecovery;}
+      reset_stability();
+    }
     return Action::kWait;
   }
 
