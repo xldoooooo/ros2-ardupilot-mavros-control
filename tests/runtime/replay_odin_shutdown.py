@@ -14,6 +14,8 @@ pytestmark = pytest.mark.integration
 # Probe replacements and the SDK share the actual driver's translation unit.
 USB = """
 static const std::string scenario = std::getenv("ODIN_TEST_CASE");
+// An admitted callback can be preempted before it reaches the odometry publisher.
+static std::function<void()> before_odometry_dispatch;
 // Simulate the USB version check inside the attach callback.
 bool isUsb3OrHigher(const std::string&, const std::string&) {
     if (scenario == "probe_error") throw std::runtime_error("unreadable USB version");
@@ -70,13 +72,13 @@ static void replay_transforms(lidar_device_callback_t callback, lidar_device_inf
     const auto original = stream_slot;
     // Stamp and position independently identify the accepted packet on the status and TF paths.
     auto send = [](const char* name, auto callback_info, auto payload, int seconds, int x,
-                   bool valid_rotation = true, int missing_bytes = 0) {
+                   bool valid_rotation = true, int missing_bytes = 0, unsigned image_count = 1) {
         payload.timestamp_ns = seconds * 1000000000ULL;
         payload.pos[0] = x * 1000000;
         payload.orient[3] = valid_rotation ? 1000000 : 0;
         lidar_data_t data{};
         data.type = LIDAR_DT_SLAM_ODOMETRY_TF;
-        data.stream.imageCount = 1;
+        data.stream.imageCount = image_count;
         data.stream.imageList[0].pAddr = &payload;
         data.stream.imageList[0].length = sizeof(payload) - missing_bytes;
         const auto before = navigation_last_tf;
@@ -91,12 +93,19 @@ static void replay_transforms(lidar_device_callback_t callback, lidar_device_inf
     send("full", original, ros_odom_convert_complete_t{}, 11, 5);
     send("duplicate", original, ros2_odom_convert_t{}, 11, 6);
     send("out_of_order", original, ros_odom_convert_complete_t{}, 9, 7);
+    // A residual slot is readable in both cases, but neither describes an odometry packet.
+    send("empty", original, ros2_odom_convert_t{}, 12, 77, true, 0, 0);
+    send("extra", original, ros_odom_convert_complete_t{}, 13, 78, true, 0, 2);
     // The same SDK handle is reused. No old callback may qualify the new connection.
-    callback(&device, false);
-    g_custom_map_mode = 0;
-    callback(&device, true);
-    g_custom_map_mode = 2;
-    navigation_device_mode.store(2);
+    before_odometry_dispatch = [&]() {
+        callback(&device, false);
+        g_custom_map_mode = 0;
+        callback(&device, true);
+        g_custom_map_mode = 2;
+        navigation_device_mode.store(2);
+    };
+    send("inflight", original, ros2_odom_convert_t{}, 14, 13);
+    before_odometry_dispatch = {};
     send("retired", original, ros2_odom_convert_t{}, 12, 8);
     send("reconnected", stream_slot, ros2_odom_convert_t{}, 1, 9);
     rclcpp::executors::SingleThreadedExecutor executor;
@@ -263,6 +272,10 @@ target_link_options(host_sdk_sample PRIVATE -Wl,--wrap=system -Wl,--wrap=kill)
     body = body[:body.index("bool isUsb3OrHigher(")] + USB + body[body.index(
         "static bool convert_calib_to_cam_in_ex(", body.index("bool isUsbDevicePresent(")):]
     assert "popen(" not in body and "/sys/bus" not in body
+    # Change connections just after the entry check, only in this disposable SDK build.
+    guard = "if (connection != navigation_connection.load()) return;"
+    assert guard in body
+    body = body.replace(guard, guard + "\n    if (before_odometry_dispatch) before_odometry_dispatch();", 1)
     # Satisfy unrelated SDK setters with no-ops using their own declarations.
     api = (package / "include/lidar_api.h").read_text()
     stubs = {signature + " { return 0; }" for signature, name in
@@ -329,13 +342,16 @@ def test_tf_requires_valid_payload_and_current_connection(driver, tmp_path):
     positions = [float(value) for value in re.findall(r"^MAP (.+)$", result.stdout, re.M)]
     print("K7", [(name, new, s["localized"]) for name, (new, s) in readings.items()], positions)
     assert list(readings) == ["unknown", "zero_rotation", "zero_stamp", "compact", "full",
-                              "duplicate", "out_of_order", "retired", "reconnected"]
-    for name, (refreshed, status) in readings.items():
+                              "duplicate", "out_of_order", "empty", "extra", "inflight", "retired",
+                              "reconnected"]
+    for name, (changed, status) in readings.items():
         assert status["connected"] and status["mode"] == "map"
-        assert refreshed == (name in {"compact", "full", "reconnected"})
-        localized = name in {"compact", "full", "duplicate", "out_of_order", "reconnected"}
+        # Disconnect clears the previous evidence during the suspended callback.
+        assert changed == (name in {"compact", "full", "inflight", "reconnected"})
+        localized = name in {"compact", "full", "duplicate", "out_of_order", "empty", "extra", "reconnected"}
         assert status["localized"] == localized and (status["tf_age_seconds"] >= 0) == localized
     assert readings["compact"][1]["session_id"] != readings["reconnected"][1]["session_id"]
+    assert readings["inflight"][1]["session_id"] == readings["reconnected"][1]["session_id"]
     assert positions == [4., 5., 9.]
 
 
