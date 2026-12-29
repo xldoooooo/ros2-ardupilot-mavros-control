@@ -31,7 +31,7 @@ void NavigationState::on_disarm()
   fault_.clear();
 }
 
-/** Keep the existing field order. A later parse error can follow an identity change. */
+/** Validate the entire driver sample before changing identity, fault latches or freshness. */
 void NavigationState::observe_status(const std::string & data, Flight flight)
 {
   const auto status = nlohmann::json::parse(data);
@@ -41,6 +41,14 @@ void NavigationState::observe_status(const std::string & data, Flight flight)
   if ((mode != "odom" && mode != "map" && mode != "unsupported") || session.empty()) {
     throw std::invalid_argument("invalid Odin navigation identity");
   }
+  const bool localized = status.at("localized").get<bool>();
+  const bool connected = status.value("connected", true);
+  const auto & tf_age = status.at("tf_age_seconds");
+  if (!tf_age.is_number() && !tf_age.is_null()) {
+    throw std::invalid_argument("invalid Odin TF age");
+  }
+  // Drivers can report null or a negative sentinel when no map transform is available.
+  const auto age = tf_age.is_number() ? tf_age.get<double>() : -1.0;
   const auto incoming = identity(mode, map, session);
   if (incoming != identity(frame_, map_, session_) && driver_seen_) {
     if (flight.armed || flight.airborne || flight.has_task) {
@@ -57,12 +65,8 @@ void NavigationState::observe_status(const std::string & data, Flight flight)
   frame_ = mode;
   map_ = map;
   session_ = session;
-  localized_ = status.at("localized").get<bool>() && status.value("connected", true);
-  const auto & tf_age = status.at("tf_age_seconds");
-  driver_tf_age_ = tf_age.is_number() ? tf_age.get<double>() : std::numeric_limits<double>::infinity();
-  if (!std::isfinite(driver_tf_age_) || driver_tf_age_ < 0.0) {
-    driver_tf_age_ = std::numeric_limits<double>::infinity();
-  }
+  localized_ = localized && connected;
+  driver_tf_age_ = std::isfinite(age) && age >= 0.0 ? age : std::numeric_limits<double>::infinity();
   driver_seen_ = true;
   driver_time_ = now_();
 }
@@ -96,11 +100,11 @@ void NavigationState::observe_transform(
   tf_valid_ = true;
 }
 
-/** Latch the task transform on the control tick, independently of readiness. */
+/** Publish a transform consistent with the accepted TF, origin and driver identity. */
 void NavigationState::refresh_transform(const Origin & local_origin)
 {
   task_to_local_ = NavigationTransform{};
-  if (frame_ == "map" && tf_valid_ && local_origin) {
+  if (frame_ == "map" && tf_valid_ && local_origin && local_origin->allFinite()) {
     task_to_local_ = odom_from_map_;
     // b=T_FI is the existing local origin offset, not the current rotated physical lever arm.
     task_to_local_.translation += *local_origin;

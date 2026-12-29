@@ -1,5 +1,8 @@
 """外部进程分组清理与安全匹配规则测试。"""
 
+import os
+from pathlib import Path
+import signal
 import subprocess
 import sys
 import time
@@ -106,6 +109,75 @@ def test_process_matcher_uses_argv_tokens_not_shell_text() -> None:
             "fcu_url:=tcp://127.0.0.1:5762",
         ]
     )
+
+
+@pytest.mark.parametrize("argv", [
+    ["editor", "/project/install/onboard_control/lib/onboard_control/onboard_control_node"],
+    ["vim", "/project/pose_to_tf.py"],
+    ["python3", "inspect.py", "/project/avoidance_preview.py"],
+    ["bash", "-c", "echo", "ros2", "run", "onboard_control", "onboard_control_node"],
+    ["code", "ros2", "launch", "guided_sim", "avoidance_demo.launch.py"],
+])
+def test_diagnostic_arguments_are_not_executables(argv):
+    """文件参数和诊断文本不得变成停机目标。"""
+    assert not ProcessSupervisor._is_related_argv(argv)
+
+
+def test_sweep_requires_local_simulation_or_orphaned_supervisor(tmp_path, monkeypatch):
+    """相同节点名不能把其他工作区、实机栈或仍有管理者的进程纳入残留。"""
+    from ground_station_core import process_manager
+
+    root = process_manager.PROJECT_ROOT
+    other = tmp_path / "other"
+    other.mkdir()
+    proc = tmp_path / "proc"
+    for pid, cwd, args, extra in (
+        (12001, root, ["onboard_control_node"], ""),
+        (12002, other, ["onboard_control_node"], ""),
+        (12003, root, [str(other / "install/onboard_control/lib/onboard_control/onboard_control_node")], ""),
+        (12004, root, ["onboard_control_node"], f"ONBOARD_WORKSPACE={root}"),
+        (12005, root, ["onboard_control_node"], f"ROS2_ARDUPILOT_STACK=ground:{other}"),
+        (12006, root, ["onboard_control_node"],
+         f"ROS2_ARDUPILOT_STACK=ground:{root}\0ROS2_ARDUPILOT_SUPERVISOR=12345"),
+        (12007, other, ["sim_vehicle.py", "--param", "GUID_OPTIONS=8"],
+         f"ROS2_ARDUPILOT_STACK=ground:{root}\0ROS2_ARDUPILOT_SUPERVISOR=54321"),
+        (12008, other, ["onboard_control_node"],
+         f"ROS2_ARDUPILOT_STACK=ground:{root}\0ROS2_ARDUPILOT_SUPERVISOR={os.getpid()}"),
+        (12009, root, ["onboard_control_node"], ""),
+    ):
+        entry = proc / str(pid)
+        entry.mkdir(parents=True)
+        (entry / "cmdline").write_text("\0".join(args) + "\0")
+        (entry / "environ").write_text(f"ROS_DOMAIN_ID=231\0{extra}\0")
+        (entry / "cwd").symlink_to(cwd)
+        (entry / "status").write_text(f"PPid:\t{os.getpid()}\n")
+        (entry / "stat").write_text(f"{pid} (test) S 1 " + "0 " * 17 + "42\n")
+    for owner in (12345, os.getpid()):
+        (proc / str(owner)).mkdir()
+        (proc / str(owner) / "stat").write_text(f"{owner} (owner) S 1 " + "0 " * 17 + "41\n")
+    signalled = []
+
+    def fake_kill(pid, signum):
+        """Record only synthetic exits without calling the kernel."""
+        signalled.append(pid)
+        if pid == 12009 and signum == signal.SIGTERM:
+            # Simulate an unrelated process starting on the same PID between signals.
+            (proc / str(pid) / "cmdline").write_text("editor\0")
+            (proc / str(pid) / "stat").write_text(f"{pid} (test) S 1 " + "0 " * 17 + "43\n")
+            return
+        (proc / str(pid) / "cmdline").unlink()
+        (proc / str(pid) / "stat").unlink()
+
+    def local_path(path):
+        """Redirect proc lookups to the test tree while retaining normal path handling."""
+        path = Path(path)
+        return proc / path.relative_to("/proc") if path.is_relative_to("/proc") else path
+
+    monkeypatch.setattr(process_manager, "Path", local_path)
+    monkeypatch.setattr(process_manager.os, "kill", fake_kill)
+    report = ProcessSupervisor().terminate_all()
+    assert sorted(signalled) == [12001, 12007, 12008, 12009]
+    assert report.success and report.stale_stopped == (12001, 12007, 12008, 12009)
 
 
 @pytest.mark.integration

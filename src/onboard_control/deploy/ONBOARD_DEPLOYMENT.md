@@ -59,7 +59,12 @@ Jetson 另设匹配 OpenCV ABI 的 `ODIN_CV_BRIDGE_SETUP`，见
 ./src/onboard_control/deploy/install_onboard_service.sh --install-only
 ```
 
-`--check` 只发现配置、串口和安装入口，不连接设备。安装器 `--install-only` 仍执行构建、
+`--check` 只发现配置、串口和安装入口，不连接设备。所有 overlay 加载后，主入口核对
+`guided_interfaces`、`onboard_control` 的实际 ament 前缀和包版本。显式配置的
+`EXTNAV_OVERLAY_SETUP` 优先于已加载的同名桥；未配置时仍沿用可见桥或自动发现。
+检查可执行文件和生成接口来源见[只读诊断](../../../docs/code-map.md#验证与按需资料)。
+
+安装器 `--install-only` 仍执行构建、
 测试和隔离 smoke，安装机载与导航重启 unit、polkit 和 Odin USB 规则，不启用或启动服务，适合硬件未接齐的新机。
 硬件及 extnav 核验完成后，在未解锁维护窗口运行不带选项的安装器，将执行 `enable --now`。
 安装器拒绝更新 active 飞控 unit，须先确认飞机状态再停止服务。

@@ -1,0 +1,114 @@
+"""Exercise the ground lease worker and its caller with in-memory service futures."""
+from concurrent.futures import Future, ThreadPoolExecutor
+from types import SimpleNamespace
+
+import pytest
+
+from ground_station_core.config import INTERFACE_VERSION
+from ground_station_core.control_lease import ControlLease, LeaseEndpoints, LeaseProgress
+from ground_station_core.event_log import EventLog
+from ground_station_core.models import VehicleSnapshot
+
+
+def _endpoints(requests, ready=True):
+    """Capture every request with its independently completed service response."""
+    def send(request):
+        """Return a pending service response."""
+        future = Future()
+        requests.append((request, future))
+        return future
+
+    return LeaseEndpoints(
+        node=SimpleNamespace(get_clock=lambda: SimpleNamespace(now=lambda: SimpleNamespace(to_msg=lambda: 1))),
+        client=SimpleNamespace(service_is_ready=lambda: ready, call_async=send),
+        acquire_type=SimpleNamespace(Request=SimpleNamespace),
+    )
+
+
+def test_late_release_cannot_confirm_another_term():
+    """A timed-out release in the same ROS context cannot acknowledge a later grant."""
+    lease, state, requests = ControlLease("test", EventLog()), LeaseProgress(), []
+    snapshot = VehicleSnapshot(onboard_available=True, interface_version=INTERFACE_VERSION, control_authority=True)
+    endpoints = _endpoints(requests)
+    lease.enable()
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        first = worker.submit(lease.release, True, lambda: snapshot, .1)
+        assert lease._release_requested.wait(.5)
+        lease.update(endpoints, state, lambda: snapshot)
+        assert not first.result(timeout=1.)
+        # Accept another term with the same source before delivering the old release ACK.
+        snapshot = VehicleSnapshot(onboard_available=True, interface_version=INTERFACE_VERSION)
+        lease.enable()
+        lease.update(endpoints, state, lambda: snapshot)
+        assert [(r.sequence, r.release) for r, _ in requests] == [(1, True), (2, False)]
+        requests[1][1].set_result(SimpleNamespace(granted=True))
+        state.last_heartbeat = float("inf")  # This test has no heartbeat publisher.
+        lease.update(endpoints, state, lambda: snapshot)
+        assert state.granted_hint
+        second = worker.submit(lease.release, True, lambda: snapshot, 1.)
+        assert lease._release_requested.wait(.5)
+        if not requests[0][1].cancelled():
+            requests[0][1].set_result(SimpleNamespace(granted=True))
+        lease.update(endpoints, state, lambda: snapshot)
+        assert [(r.sequence, r.release) for r, _ in requests] == [(1, True), (2, False), (3, True)]
+        assert not second.done()
+        requests[2][1].set_result(SimpleNamespace(granted=False, message="denied"))
+        lease.update(endpoints, state, lambda: snapshot)
+        assert not second.result(timeout=.5)
+
+
+@pytest.mark.parametrize("outcome", ["granted", "refused", "error", "missing", "exit"])
+def test_release_requires_ack(outcome):
+    """A completed call or a stopped executor does not necessarily confirm a release."""
+    lease, state, requests = ControlLease("test", EventLog()), LeaseProgress(), []
+    snapshot = VehicleSnapshot(onboard_available=True, interface_version=INTERFACE_VERSION, control_authority=True)
+    endpoints = _endpoints(requests, ready=outcome != "missing")
+    lease.enable()
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        result = worker.submit(lease.release, True, lambda: snapshot, 2.)
+        assert lease._release_requested.wait(1.)
+        lease.update(endpoints, state, lambda: snapshot)
+        if outcome == "missing":
+            assert not requests
+        else:
+            assert len(requests) == 1 and requests[0][0].release
+            future = requests[0][1]
+            if outcome == "exit":
+                lease.notify_context_exit()
+            elif outcome == "error":
+                future.set_exception(RuntimeError("service gone"))
+            else:
+                future.set_result(SimpleNamespace(granted=outcome == "granted", message=outcome))
+            lease.update(endpoints, state, lambda: snapshot)
+        assert result.result(timeout=.5) is (outcome == "granted")
+    assert not lease.enabled
+    if outcome in ("refused", "error", "missing"):
+        assert lease.error
+
+
+@pytest.mark.parametrize("outcome", ["missing", "error"])
+def test_unanswered_acquire_cannot_hold_release_open(monkeypatch, outcome):
+    """Fence an unconfirmed grant with an ordered release even if its reply never arrives."""
+    now = 20.
+    monkeypatch.setattr("ground_station_core.control_lease.time.monotonic", lambda: now)
+    lease, state, requests = ControlLease("test", EventLog()), LeaseProgress(), []
+    snapshot = VehicleSnapshot(onboard_available=True, interface_version=INTERFACE_VERSION)
+    endpoints = _endpoints(requests)
+    lease.enable()
+    lease.update(endpoints, state, lambda: snapshot)
+    assert len(requests) == 1 and not requests[0][0].release
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        result = worker.submit(lease.release, True, lambda: snapshot, 1.)
+        assert lease._release_requested.wait(.5)
+        if outcome == "error":
+            requests[0][1].set_exception(RuntimeError("uncertain grant"))
+        now += .6
+        lease.update(endpoints, state, lambda: snapshot)
+        assert [(r.sequence, r.release) for r, _ in requests] == [(1, False), (2, True)]
+        requests[1][1].set_result(SimpleNamespace(granted=True))
+        lease.update(endpoints, state, lambda: snapshot)
+        assert result.result(timeout=.5)
+    if not requests[0][1].done():
+        requests[0][1].set_result(SimpleNamespace(granted=True))
+    lease.update(endpoints, state, lambda: snapshot)
+    assert not lease.enabled and not state.granted_hint and len(requests) == 2

@@ -13,6 +13,7 @@ from .models import (
 )
 from .waypoint_coordinates import task_waypoint_to_local
 from .waypoint_io import RouteTag, WaypointCollection, normalize_waypoint
+from .waypoint_submission import hardware_tag_error
 
 if TYPE_CHECKING:
     from .upstream.sequence import ExecutionPlan
@@ -72,7 +73,9 @@ def waypoint_errors(
             errors.append(f"{label} · 校准点仅支持 odom，当前为 map。")
         if strategy is WaypointFlightStrategy.AVOID:
             errors.append(f"{label} · 自主避障不支持校准点。")
-        if tags:
+        if not simulation and (error := hardware_tag_error(tag_id)):
+            errors.append(f"{label} · {error}。")
+        elif tags:
             if tag_id not in tags:
                 errors.append(f"{label} · 航线缺少 Tag {tag_id} 的配置，不能混用机载缓存。")
         elif config and tag_id not in config.tag_ids:

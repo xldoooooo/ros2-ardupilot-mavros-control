@@ -304,8 +304,8 @@ def test_external_sources_and_selected_root_must_match(checkout, role):
         assert "odin_ros_driver: source version=1.2.3, installed=4.5.6" in result.stderr
 
 
-def test_explicit_bridge_and_identity_fallback_are_visible(checkout):
-    """An existing unrelated overlay must not hide a different selected bridge."""
+def onboard_prefixes(checkout):
+    """Prepare a complete synthetic onboard role with an independent identity-only bridge."""
     prefixes = [package(checkout, name) for name in (
         "guided_interfaces", "correction_interfaces", "onboard_control", "mavros")]
     prefixes.append(package(checkout, "odin_ros_driver", install="drivers/odin/install"))
@@ -315,6 +315,39 @@ def test_explicit_bridge_and_identity_fallback_are_visible(checkout):
                          (prefixes[4], "host_sdk_sample"), (bridge, "extnav_to_vision_pose"),
                          (bridge, "extnav_to_vision_pose_identity")]:
         executable(prefix / "lib" / prefix.name / name)
+    return prefixes
+
+
+@pytest.mark.parametrize("name,override", [
+    ("extnav_bridge", "EXTNAV_OVERLAY_SETUP"), ("mavros", "MAVROS_OVERLAY_SETUP"),
+])
+@pytest.mark.parametrize("layout", ["workspace", "package", "linked-directory", "linked-file"])
+def test_diagnostic_matches_explicit_overlay_roots(checkout, name, override, layout):
+    """Accept the launcher's setup forms while rejecting a same-version foreign prefix."""
+    prefixes = onboard_prefixes(checkout)
+    prefix = next(path for path in prefixes if path.name == name)
+    directory = prefix / "share" / name if layout == "package" else prefix.parent
+    setup = directory / "local_setup.bash"
+    executable(setup)
+    alias = checkout / "configured overlay"
+    if layout == "linked-directory":
+        alias.symlink_to(directory, target_is_directory=True)
+        setup = alias / setup.name
+    elif layout == "linked-file":
+        alias.symlink_to(setup)
+        setup = alias
+    result = check(checkout, "onboard", prefixes, **{override: str(setup)})
+    assert result.returncode == 0, result.stderr
+    shadow = package(checkout, name, install="other/install")
+    wrong = check(checkout, "onboard", [shadow, *prefixes], **{override: str(setup)})
+    assert wrong.returncode == 1
+    assert f"{name}: unexpected prefix {shadow}" in wrong.stderr
+
+
+def test_explicit_bridge_and_identity_fallback_are_visible(checkout):
+    """An existing unrelated overlay must not hide a different selected bridge."""
+    prefixes = onboard_prefixes(checkout)
+    bridge = prefixes[-1]
     selected = bridge.parent / "setup.bash"
     executable(selected)
     result = check(checkout, "onboard", prefixes, EXTNAV_OVERLAY_SETUP=str(selected))
@@ -352,6 +385,155 @@ def test_explicit_bridge_and_identity_fallback_are_visible(checkout):
     assert result.returncode == 1 and "0.0.1" in result.stderr and "1.2.3" in result.stderr
 
 
+def check_onboard_start(root, *, standalone_mavros=False, **extra):
+    """Run --check or the standalone MAVROS entry with synthetic overlays and a fake serial file."""
+    for library in ("odin_runtime.bash", "project_config.bash"):
+        shutil.copyfile(ROOT / "scripts/lib" / library, root / "scripts/lib" / library)
+    write(root / "config/aircraft/simulation/odin/odom.yaml", "custom_map_mode: 0\n")
+    for path in ("serial", "config/mavros/aircraft.launch.xml", "config/mavros/aircraft_plugins.yaml"):
+        write(root / path, "")
+    binary = root / ".venv/bin"
+    executable(binary / "ros2")
+    (binary / "pgrep").symlink_to("/bin/false")
+    packages = [package(root, name) for name in ("guided_interfaces", "onboard_control")]
+    packages.append(package(root, "extnav_bridge", install="old/install"))
+    original = package(root, "mavros", install="old/install")
+    if not extra.get("MAVROS_OVERLAY_SETUP"):
+        packages.append(original)
+    driver = package(root, "odin_ros_driver", install="drivers/odin/install")
+    entry = [ROOT / "scripts/onboard/start_onboard_control.sh", "--check"]
+    underlay = "export ROS_DISTRO=jazzy\n"
+    if standalone_mavros:
+        entry = [ROOT / "scripts/onboard/components/start_mavros.sh"]
+        # Only record the package observed by the launch child. Never probe a clock or serial link.
+        underlay += '''
+ros2() { [[ "$1" == launch ]] && runtime_package_prefix mavros > "$HOME/actual-mavros"; }
+runtime_ensure_mavros_timesync() { :; }
+'''
+    write(root / "ros/jazzy/setup.bash", underlay)
+    write(root / "install/setup.bash", 'export AMENT_PREFIX_PATH="$PACKAGES:$AMENT_PREFIX_PATH"\n')
+    # Model a later overlay reintroducing an older dependency after bridge selection.
+    write(driver.parent / "local_setup.bash",
+          'export AMENT_PREFIX_PATH="$DRIVER:$LATE_PREFIX:$AMENT_PREFIX_PATH"\n'
+          'runtime_package_prefix mavros > "$HOME/actual-mavros"\n')
+    result = subprocess.run(
+        ["/bin/bash", *entry],
+        cwd=root, capture_output=True, text=True,
+        env={"HOME": str(root), "PATH": f"{binary}:/usr/bin:/bin", "ONBOARD_WORKSPACE": str(root),
+             "MAVROS_FCU_DEVICE": str(root / "serial"), "ROS_INSTALL_ROOT": str(root / "ros"),
+             "RUNTIME_OVERLAY_SEARCH_ROOTS": str(root / "empty"),
+             "PACKAGES": ":".join(map(str, packages)), "DRIVER": str(driver), **extra},
+    )
+    assert not (root / "launched").exists()
+    return result
+
+
+@pytest.mark.parametrize("standalone", [False, True])
+@pytest.mark.parametrize("scenario", ["default", "listed", "explicit-only", "no-op"])
+def test_mavros_selected_by_both_launchers(checkout, standalone, scenario):
+    """A configured fix must win even if its colcon hook skips an already listed prefix."""
+    original = checkout / "old/install/mavros"
+    selected = package(checkout, "mavros", install="fixed/install")
+    setup = selected.parent / "local_setup.bash"
+    write(setup, ":\n" if scenario == "no-op" else '''
+case ":${AMENT_PREFIX_PATH}:" in
+    *":${SELECTED}:"*) ;;
+    *) export AMENT_PREFIX_PATH="$SELECTED:$AMENT_PREFIX_PATH" ;;
+esac
+''')
+    result = check_onboard_start(
+        checkout, standalone_mavros=standalone,
+        AMENT_PREFIX_PATH="" if scenario == "explicit-only" else f"{original}:{selected}",
+        SELECTED=str(selected), MAVROS_OVERLAY_SETUP="" if scenario == "default" else str(setup),
+    )
+    observed = checkout / "actual-mavros"
+    if scenario == "no-op":
+        assert result.returncode != 0 and "mavros" in result.stderr
+        assert not observed.exists()
+    else:
+        assert result.returncode == 0, result.stderr
+        expected = original if scenario == "default" else selected
+        assert observed.read_text().strip() == str(expected)
+        if not standalone:
+            assert f"[startup] mavros={expected}\n" in result.stdout
+
+
+def test_start_checks_explicit_mavros_after_odin(checkout):
+    """The driver overlay cannot reselect an old MAVROS after the fix was loaded."""
+    selected = package(checkout, "mavros", install="fixed/install")
+    setup = selected.parent / "local_setup.bash"
+    write(setup, 'export AMENT_PREFIX_PATH="$SELECTED:$AMENT_PREFIX_PATH"\n')
+    old = checkout / "old/install/mavros"
+    result = check_onboard_start(checkout, SELECTED=str(selected), MAVROS_OVERLAY_SETUP=str(setup),
+                                 LATE_PREFIX=str(old))
+    assert (checkout / "actual-mavros").read_text().strip() == str(old)
+    assert result.returncode != 0 and str(old) in result.stderr
+
+
+def test_start_keeps_visible_bridge_without_override(checkout):
+    """An external bridge needs no correction package or explicit setup in the default case."""
+    result = check_onboard_start(checkout)
+    assert result.returncode == 0, result.stderr
+    assert f"[startup] extnav={checkout / 'old/install/extnav_bridge'}\n" in result.stdout
+    for name in ("guided_interfaces", "onboard_control"):
+        assert f"package={name} prefix={checkout / 'install' / name} package_version=1.2.3" in result.stdout
+
+
+@pytest.mark.parametrize("already_listed", [False, True])
+def test_start_selects_explicit_external_bridge_over_visible_package(checkout, already_listed):
+    """A colcon hook may skip an already-listed prefix even when it loses to an old copy."""
+    selected = package(checkout, "extnav_bridge", install="external bridge/install")
+    setup = selected.parent / "setup.bash"
+    write(setup, '''
+case ":${AMENT_PREFIX_PATH}:" in
+    *":${SELECTED}:"*) ;;
+    *) export AMENT_PREFIX_PATH="$SELECTED:$AMENT_PREFIX_PATH" ;;
+esac
+''')
+    alias = checkout / "configured bridge"
+    alias.symlink_to(setup.parent, target_is_directory=True)
+    result = check_onboard_start(checkout, EXTNAV_OVERLAY_SETUP=str(alias / setup.name),
+                                 SELECTED=str(selected),
+                                 AMENT_PREFIX_PATH=str(selected) if already_listed else "")
+    assert result.returncode == 0, result.stderr
+    assert f"[startup] extnav={selected}\n" in result.stdout
+
+
+@pytest.mark.parametrize("relative", ["setup.bash", "share/extnav_bridge/local_setup.bash"])
+def test_start_accepts_external_merged_or_package_setup(checkout, relative):
+    """Allow an owning external prefix, including a package-local ament hook."""
+    selected = package(checkout, "extnav_bridge", install="external/install")
+    setup = selected / relative
+    write(setup, 'export AMENT_PREFIX_PATH="$SELECTED:$AMENT_PREFIX_PATH"\n')
+    result = check_onboard_start(checkout, EXTNAV_OVERLAY_SETUP=str(setup), SELECTED=str(selected))
+    assert result.returncode == 0, result.stderr
+    assert f"[startup] extnav={selected}\n" in result.stdout
+
+
+@pytest.mark.parametrize("failure", ["missing", "no-op", "shadowed"])
+def test_start_cannot_silently_replace_an_explicit_bridge(checkout, failure):
+    """Do not accept a different bridge just because it is visible before or after setup."""
+    selected = package(checkout, "extnav_bridge", install="external bridge/install")
+    setup = selected.parent / "setup.bash"
+    if failure == "no-op":
+        write(setup, ":\n")
+    elif failure == "shadowed":
+        write(setup, 'export AMENT_PREFIX_PATH="$SELECTED:$AMENT_PREFIX_PATH"\n')
+    result = check_onboard_start(checkout, EXTNAV_OVERLAY_SETUP=str(setup), SELECTED=str(selected),
+                                 LATE_PREFIX=str(checkout / "old/install/extnav_bridge"))
+    assert result.returncode != 0
+    assert "extnav_bridge" in result.stderr
+
+
+@pytest.mark.parametrize("name", ["guided_interfaces", "onboard_control"])
+def test_start_checks_actual_project_packages_after_last_overlay(checkout, name):
+    """A valid local manifest must not authorize an equally versioned foreign package."""
+    shadow = package(checkout, name, install="other/install")
+    result = check_onboard_start(checkout, LATE_PREFIX=str(shadow))
+    assert result.returncode != 0
+    assert name in result.stderr and str(shadow) in result.stderr
+
+
 def test_camera_reports_each_reader_and_native_source_without_imports(checkout):
     """Source and installed readers can resolve different camera modules under one interpreter."""
     prefixes = [package(checkout, name) for name in (
@@ -366,8 +548,8 @@ def test_camera_reports_each_reader_and_native_source_without_imports(checkout):
         write(directory / "shared_camera.py", "raise RuntimeError('module executed')")
     result = check(checkout, "camera", prefixes)
     assert result.returncode == 0, result.stderr
-    assert f"reader=correction module={installed}/shared_camera.py" in result.stdout
-    for reader in ("line_follow", "downcam", "record_downcam"):
+    assert f"installed-correction module={installed}/shared_camera.py" in result.stdout
+    for reader in ("correction", "line_follow", "downcam", "record_downcam"):
         assert f"reader={reader} module={source}/shared_camera.py" in result.stdout
     assert result.stdout.count(f"native={native}") == 4
     generated = prefixes[0] / "python/correction_interfaces"

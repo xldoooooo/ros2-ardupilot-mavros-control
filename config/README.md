@@ -1,7 +1,7 @@
 <!-- Quick index of repository-owned runtime parameters. -->
 | 文件 | 用途 |
 | --- | --- |
-| `aircraft.local.env` | 本机选择固定编号：`uav001` 为1号机、`uav002` 为2号机、`uav003` 为3号机（intel-drone）、`simulation` 为仿真，不提交 Git。 |
+| `aircraft.local.env` | 本机选择固定编号，`uav001` 为1号机、`uav002` 为2号机、`uav003` 为3号机（intel-drone）、`simulation` 为仿真，不提交 Git。文件缺失时默认仿真。存在时只写一条 `AIRCRAFT_ID=uav003` 形式的赋值，可加 `export`、成对引号、等号两侧空格和 `#` 注释。编号内部不接受空格。 |
 | `host.local.env` | 本机依赖路径、构建环境、地面实机 ROS domain 和默认 GPS 原点；参照 `host.local.env.example`，不提交 Git。 |
 | `aircraft/<编号>/aircraft.yaml` | 飞机显示名称，改名不改变固定编号。 |
 | `aircraft/<编号>/onboard.env` | 飞控串口、波特率、ROS 通信及依赖路径。 |

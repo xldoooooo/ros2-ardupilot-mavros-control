@@ -22,6 +22,23 @@ class UpstreamAction(str, Enum):
 
 
 @dataclass(frozen=True)
+class CommandOrigin:
+    """收件时的站点和飞行环境，同址重连不改变归属。"""
+
+    url: str
+    client_no: str
+    flight_type: int
+
+
+@dataclass(frozen=True)
+class RejectedRoute:
+    """身份有效而航点无效的 02，其 0D 由发现错误的一侧单独上报。"""
+
+    origin: CommandOrigin
+    reason: str
+
+
+@dataclass(frozen=True)
 class UpstreamCommand:
     """已经完成字段校验和单位转换、可投递给 Qt 主线程的命令。"""
 
@@ -37,6 +54,13 @@ class UpstreamCommand:
     command_id: str = ""
     flight_type: int = 0
     timestamp_ms: int | None = None
+    # 直接调用解析器的本地工具没有 WebSocket 地址。
+    station_url: str = ""
+
+    @property
+    def origin(self) -> CommandOrigin:
+        """仅用接收时的身份关联指令，不从后续连接推断。"""
+        return CommandOrigin(self.station_url, self.client_no, self.flight_type)
 
 
 @dataclass(frozen=True)

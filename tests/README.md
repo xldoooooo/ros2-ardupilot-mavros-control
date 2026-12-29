@@ -20,6 +20,9 @@ bash tests/run.sh --changed HEAD~1
 # 单个文件或用例沿用统一环境，不附带业务组和 C++
 bash tests/run.sh --tests tests/waypoints/test_waypoint_panel.py
 
+# Odin 驱动退出回放，需本机 ROS 2 和驱动构建依赖。临时编译替换 USB 探测和 SDK 的驱动
+bash tests/run.sh --tests tests/runtime/replay_odin_shutdown.py
+
 # 显式选择一个或多个闭环
 bash tests/run.sh --group video
 bash tests/run.sh --group flight waypoints
@@ -56,11 +59,12 @@ bash tests/run.sh --all
 | `waypoint-gui` | 航点面板编辑、预览交互、执行状态和后端按钮门控 |
 | `ground-gui` | V5 主窗口、启动参数、连接恢复、手动/上位机起飞门控、倒计时和工具页切换 |
 | `gui` | `ground-gui` 加摄像头、文件管理、Tag 修正独立窗口；保留相关模态/本机 HTTP 交互 |
-| `configuration` | Python/Shell 档案选择、设备身份与主机设置契约 |
+| `configuration` | Python、Shell 与 Odin C++ 档案选择、设备身份与主机设置契约 |
 | `shared-camera` | 巡线与校准的共享采集、掉线重连及像素一致性 |
+| `camera-entrypoints` | 校准、巡线、下视录像与手工录像在旧安装干扰下使用的源码和原生扩展，需本树 `correction_native` |
 | `line-samples` | 巡线几何、视觉进程与合成 JPEG 离线回放。改动 `support/line_geometry.py` 时同时选择 `shared-camera` |
 | `route-upload` | 航线读取、真实校准服务缓存和磁盘回读、生成航点请求 |
-| `odometry-chain` | 合成里程计经原生采集、生产 extnav、机载节点与虚构 FCU 回读。需构建 `correction_native`、`extnav_bridge`、`onboard_control`。非单元层联选 `flight` 和 `correction` 或直接改动机载主节点、导航等链路源码时自动包含。显式单跑各业务组不增加依赖 |
+| `odometry-chain` | 合成里程计经原生采集、生产 extnav、机载节点与虚构 FCU 回读，另核对[自动校准停止归属](test_calibration_ownership.py)。需构建 `correction_native`、`extnav_bridge`、`onboard_control`。非单元层联选 `flight` 和 `correction` 或直接改动机载主节点、导航等链路源码时自动包含。显式单跑各业务组不增加依赖 |
 | `inspection-media` | 地面事件和巡检结果投影、串行两轮照片与录像交付 |
 | `flight-protocol` | 独立版本、源码消息/服务、实际生成类型、地面枚举和机载运行回读 |
 | `waypoint-methods` | 机载短航段、巡线的四种生成器与两种跟踪器、寻码参考的实际执行 |

@@ -18,6 +18,13 @@ namespace
 
 constexpr double kEpsilon = 1.0e-9;  // 浮点完成判定与零长度保护。
 constexpr double kPi = 3.14159265358979323846;  // 最短偏航角差的半周边界。
+constexpr double kDirectAngleRange = 3.0 * kPi;  // 常规角最多加减一整周，保留半周方向。
+
+/** 极大角先独立规约，避免求差丢掉起始朝向或叠加限速增量时不再前进。 */
+double bounded_heading(const double angle)
+{
+  return std::abs(angle) > kDirectAngleRange ? normalize_angle(angle) : angle;
+}
 
 /** 校验需要启用的正数限制。 */
 bool finite_positive(const double value)
@@ -67,7 +74,7 @@ public:
       direction_.setZero();
     }
     start_yaw_ = normalize_angle(start_yaw);
-    yaw_delta_ = normalize_angle(target_yaw - start_yaw_);
+    yaw_delta_ = normalize_angle(bounded_heading(target_yaw) - start_yaw_);
     yaw_reference_ = limit_yaw_reference(start_yaw_, start_yaw_ + yaw_delta_, 0.0, max_yaw_rate_);
   }
 
@@ -556,15 +563,14 @@ private:
 
 }  // namespace
 
-/** 把角度归一化到正负半周。 */
+/** 保留常规输入的半周方向，避免极大角度反复减去整周而不再变化。 */
 double normalize_angle(double angle)
 {
-  while (angle > kPi) {
-    angle -= 2.0 * kPi;
-  }
-  while (angle < -kPi) {
-    angle += 2.0 * kPi;
-  }
+  if (!std::isfinite(angle)) {return std::numeric_limits<double>::quiet_NaN();}
+  // 远超一周时交给数学库精确规约，不能用低精度整周余数代替原始朝向。
+  if (std::abs(angle) > kDirectAngleRange) {return std::atan2(std::sin(angle), std::cos(angle));}
+  if (angle > kPi) {return angle - 2.0 * kPi;}
+  if (angle < -kPi) {return angle + 2.0 * kPi;}
   return angle;
 }
 
@@ -574,9 +580,10 @@ YawReference limit_yaw_reference(
   const double dt_seconds, const double max_yaw_rate)
 {
   const double dt = std::clamp(dt_seconds, 0.0, 0.05);
-  const double difference = normalize_angle(target_yaw - previous_yaw);
+  const double previous = bounded_heading(previous_yaw);
+  const double difference = normalize_angle(bounded_heading(target_yaw) - previous);
   const double step = std::clamp(difference, -max_yaw_rate * dt, max_yaw_rate * dt);
-  return {normalize_angle(previous_yaw + step), dt > 0.0 ? step / dt : 0.0,
+  return {normalize_angle(previous + step), dt > 0.0 ? step / dt : 0.0,
     std::abs(difference - step) <= kEpsilon};
 }
 

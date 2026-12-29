@@ -12,6 +12,7 @@ import pytest
 import yaml
 
 from ground_station_core.config import PROJECT_ROOT
+from tests.support.stack_processes import stop_stack
 
 DEPLOY_DIR = PROJECT_ROOT / "src" / "onboard_control" / "deploy"
 WORKSPACE_SCRIPT = DEPLOY_DIR / "onboard_workspace.sh"
@@ -562,6 +563,24 @@ def test_onboard_checkout_and_smoke_test_are_hardware_isolated() -> None:
         assert forbidden not in script
 
 
+@pytest.mark.parametrize("active,requested", [
+    ("", "humble"), ("jazzy", "humble"), ("humble", "jazzy"),
+])
+def test_workspace_dependencies_use_resolved_distribution(tmp_path, active, requested):
+    """Capture the actual build dependency list without installing or sourcing ROS."""
+    for distro in ("humble", "jazzy"):
+        (tmp_path / distro).mkdir()
+        (tmp_path / distro / "setup.bash").write_text("exit 99\n")
+    result = run_bash('''
+source "$WORKSPACE_SCRIPT" --help >/dev/null
+build_ensure_apt_packages() { printf '%s\\n' "$*"; }
+build_ensure_correction_dependencies
+''', dict(ONBOARD_WORKSPACE=str(tmp_path), WORKSPACE_SCRIPT=str(WORKSPACE_SCRIPT),
+          ROS_INSTALL_ROOT=str(tmp_path), ROS_DISTRO=active, ONBOARD_ROS_DISTRO=requested))
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.split() == ["pybind11-dev", f"ros-{requested}-pybind11-vendor"]
+
+
 def test_build_and_test_include_the_same_native_interface_consumers(tmp_path) -> None:
     """以替身执行现有 build/test 函数，核对包集合而非源码缩进或出现次数。"""
     calls = tmp_path / "calls.log"
@@ -785,8 +804,9 @@ def test_integrated_start_supervises_all_four_components_without_flight_commands
         assert forbidden not in script
 
 
-def test_integrated_stop_cleans_managed_and_manual_flight_stack_processes() -> None:
-    """停止入口须覆盖服务与手工进程，分级清理并验证零残留。"""
+@pytest.mark.parametrize("options", [(), ("--skip-service",)], ids=["operator", "manual-navigation"])
+def test_integrated_stop_cleans_managed_and_manual_flight_stack_processes(tmp_path, options) -> None:
+    """停止旧飞行栈和私有后代，保留手工导航切换任务、日志进程和停机脚本自身。"""
     assert os.access(INTEGRATED_STOP, os.X_OK)
     syntax = subprocess.run(
         ["bash", "-n", str(INTEGRATED_STOP)],
@@ -797,20 +817,15 @@ def test_integrated_stop_cleans_managed_and_manual_flight_stack_processes() -> N
     assert syntax.returncode == 0, syntax.stderr
 
     script = INTEGRATED_STOP.read_text(encoding="utf-8")
-    for required in (
-        "systemctl stop",
-        "start_onboard_control\\.sh",
-        "mavros_node",
-        "ros2 launch odin_ros_driver",
-        "host_sdk_sample",
-        "extnav_to_vision_pose",
-        "onboard_control_node",
-        "signal_targets INT",
-        "signal_targets TERM",
-        "signal_targets KILL",
-        "systemctl is-active --quiet",
-    ):
-        assert required in script
+    result, calls = stop_stack(INTEGRATED_STOP, tmp_path, *options)
+    assert result.returncode == 0, result.stderr
+    if not options:
+        assert calls.pop(0) == "stop ros2-ardupilot-onboard.service"
+    assert sorted(calls) == [
+        "-INT 11201", "-INT 11202", "-INT 11203", "-INT 11207", "-INT 11208",
+        "-INT 11209", "-INT 11210", "-INT 11219", "-INT 11220", "-INT 11222",
+        "-KILL 11202", "-TERM 11202",
+    ]
     for forbidden in (
         "/cmd/arming",
         "/cmd/takeoff",

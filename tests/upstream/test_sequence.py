@@ -84,6 +84,7 @@ def test_frozen_plan_survives_nested_approval_and_terminal_result_events():
     with pytest.raises(FrozenInstanceError):
         start.ticket = 3
     assert seq.result(CommandResult(1, 6, "takeoff", False, "过期")) is None
+    assert seq.result(CommandResult(1, 7, "hover", True, "同号异命令")) is None
     assert seq.result(CommandResult(2, 7, "takeoff", True, "进度", final=False)) is None
     assert seq.progress == start
     assert seq.result(CommandResult(3, 7, "takeoff", True, "完成")) is None
@@ -394,7 +395,7 @@ def test_emergency_landing_blocks_before_owning_the_ticket_and_preserves_alarm(s
     effects = task.landing_requested(emergency, 9)
     assert next(effects) == Failure(stage, "降落指令接管", "上位机命令 07", True)
     assert next(effects) is TaskSignal.RELEASE_STANDBY
-    assert next(effects) == LinkLanding(9, run.command_id)
+    assert next(effects) == LinkLanding(9, run.command_id, origin=run.origin)
     assert next(effects) is TaskSignal.BLOCK_STANDBY
     assert task.sequence is None
     assert list(effects) == []

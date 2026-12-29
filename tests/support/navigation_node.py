@@ -55,6 +55,7 @@ def navigation_node(navigation_process_settings, avoidance_node):
     h.nav_enabled, h.tf_enabled, h.localized = False, True, True
     h.driver_session = "navigation-test-session"
     h.translation = [-1996.06, -1001.97, -6.85]
+    h.origin_z = .05
     h.rotation = (0., 0., math.sin(math.pi / 4), math.cos(math.pi / 4))
     h.arm_accept = False
     h.on_arm = lambda: None
@@ -126,7 +127,7 @@ def navigation_node(navigation_process_settings, avoidance_node):
             odin_session_id="extnav-test-session", final_sample_available=True,
             final_sample_odin_session_id="extnav-test-session",
             final_sample_reference_mode="local_identity_origin",
-            lever_arm_x_m=.06, lever_arm_y_m=-.03, lever_arm_z_m=.05))
+            lever_arm_x_m=.06, lever_arm_y_m=-.03, lever_arm_z_m=h.origin_z))
         if h.tf_enabled:
             transform = TransformStamped(child_frame_id="map")
             transform.header.frame_id = "odom"
@@ -172,7 +173,7 @@ def navigation_node(navigation_process_settings, avoidance_node):
         request.waypoints = [waypoint]
         return h.call(h.waypoints, request)
 
-    h.map_ready, h.execute_navigation = map_ready, execute
+    h.map_ready, h.execute_navigation, h.emit_navigation = map_ready, execute, tick
     h.policy = "clear"
     try:
         yield h

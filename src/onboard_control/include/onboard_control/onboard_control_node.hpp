@@ -4,6 +4,7 @@
  */
 #pragma once
 #include <array>
+#include <sys/types.h>
 
 #include <chrono>
 #include <cstdint>
@@ -64,7 +65,7 @@
 #include <mavros_msgs/srv/param_pull.hpp>
 #include <mavros_msgs/srv/set_mode.hpp>
 #include <rclcpp/rclcpp.hpp>
-#include <rclcpp/parameter_client.hpp>
+#include <rcl_interfaces/srv/get_parameters.hpp>
 #include <nav_msgs/msg/path.hpp>
 #include <sensor_msgs/msg/battery_state.hpp>
 
@@ -126,6 +127,8 @@ private:
     const SteadyTime & now, std::string & reason, bool allow_hold_recovery = false) const;
   /** Update map goals, replan changed segments and hold on loss/divergence. */
   void navigation_tick(const SteadyTime & now, double dt_seconds);
+  /** Reap the switch launcher and inspect its failure file outside the control callback. */
+  void check_navigation_switch();
   /** Spawn the restart worker after lease, ground and task-state validation. */
   void on_set_navigation_mode(const std::shared_ptr<SetNavigationMode::Request> request,
     std::shared_ptr<SetNavigationMode::Response> response);
@@ -141,7 +144,7 @@ private:
   };
 
   // ROS subscription callbacks update the authoritative vehicle state.
-  void on_fcu_state(const mavros_msgs::msg::State::SharedPtr message);
+  void on_fcu_state(const mavros_msgs::msg::State::SharedPtr message, const rclcpp::MessageInfo & info);
   void on_extended_state(const mavros_msgs::msg::ExtendedState::SharedPtr message);
   void on_pose(const geometry_msgs::msg::PoseStamped::SharedPtr message,
     const rclcpp::MessageInfo & info);
@@ -170,6 +173,7 @@ private:
   // Fixed-rate and diagnostic timers remain entirely onboard.
   void control_tick();
   void status_tick();
+  void publish_pending_status();
   void run_status_maintenance(const SteadyTime & now, std::size_t publisher_count);
   void fill_mission_status(guided_interfaces::msg::ControlStatus & message, const SteadyTime & now) const;
   void fill_vehicle_status(guided_interfaces::msg::ControlStatus & message, const SteadyTime & now) const;
@@ -196,10 +200,13 @@ private:
     StatusLogLevel log_level = StatusLogLevel::kInfo);
   void cancel_active_task(const std::string & reason);
   void fail_active_task(const std::string & reason, bool request_land);
-  void release_task_state(TaskExit exit);
+  void discard_start_requests();
+  void release_task_state(TaskExit exit, const std::string & reason);
   void clear_failsafe_locked();
 
   // MAVROS asynchronous service chains never block the 100 Hz timer.
+  /** Recheck the original grant and vehicle evidence before starting each flight action. */
+  bool can_continue_start(const CommandIdentity & command, bool land_on_failure = false);
   void ensure_guided_and_armed(
     const CommandIdentity & command,
     const std::function<void()> & on_ready);
@@ -208,8 +215,11 @@ private:
     const std::function<void()> & on_ready);
   void send_takeoff_request(const CommandIdentity & command);
   void send_land_mode_request(const CommandIdentity & command, bool failsafe);
+  void update_land_confirmation();
+  void finish_land(std::uint8_t status, const std::string & message);
 
   // Ground-only reboot transaction; observation also handles an external FCU reboot.
+  void invalidate_fcu_session(bool disarming = false);
   void initialize_reboot();
   void start_fcu_reboot(const CommandIdentity &, std::shared_ptr<FlightCommand::Response>);
   void send_fcu_reboot();
@@ -222,7 +232,10 @@ private:
   // Maintenance services are serialized independently of flight tasks.
   void configure_message_rates(const CommandIdentity & command, FlightCommand::Response & response);
   void send_message_rate(MessageIntervals::Interval stream);
+  void stop_message_rates(const std::string & reason, bool reset_session);
+  void maintain_message_rates(SteadyTime now);
   void maintain_parameters(SteadyTime now);
+  void cancel_parameter_read();
   bool sync_hover_throttle(double value);
   void report_thrust_update(Thrust::Update update, const std::string & name = {});
   void request_priority_parameters(SteadyTime now);
@@ -310,6 +323,8 @@ private:
   // Odin map affects task goals, never the continuous FCU/point-cloud execution world.
   NavigationState navigation_;
   std::string navigation_switch_script_;
+  pid_t navigation_switch_pid_{};  // Wait only for our launcher, never an unrelated process.
+  SteadyTime navigation_dispatched_{};  // A successful systemd dispatch can precede the restart.
   double navigation_hold_timeout_{15.0}, navigation_retarget_distance_{0.05};
   double navigation_retarget_yaw_{0.03490658503988659}, navigation_retarget_interval_{1.0};
   double navigation_retarget_blend_{1.0};
@@ -465,8 +480,9 @@ private:
   double avoidance_result_timeout_seconds_{0.8};  // Maximum native search age and stream receive interval.
   double avoidance_resume_seconds_{0.4};  // CHECK_LINE stopped/clear window; PLAN joins immediately.
   double avoidance_join_position_tolerance_{0.08}, avoidance_join_velocity_tolerance_{0.08};
-  bool avoidance_land_latched_{false};  // 超时LAND只能在实际解除武装后清除。
+  bool avoidance_land_latched_{false};  // 超时LAND只在地面且解除武装后清除。
   SteadyTime avoidance_last_land_attempt_{};
+  // Every LAND path shares one in-flight request. Only avoidance may retry it.
   std::optional<std::int64_t> avoidance_land_service_request_;
   std::uint64_t avoidance_land_request_generation_{0};
   rclcpp::Publisher<guided_interfaces::msg::AvoidanceRequest>::SharedPtr avoidance_request_publisher_;
@@ -480,6 +496,14 @@ private:
   bool failsafe_land_requested_{false};
 
   // MAVLink message-rate setup runs independently from flight-mode transitions.
+  // A transport ID removes unanswered requests. The dispatch time also identifies queued callbacks.
+  struct MaintenanceCall
+  {
+    std::int64_t id;
+    SteadyTime sent;
+  };
+  std::optional<MaintenanceCall> interval_call_;
+  std::optional<MaintenanceCall> parameter_call_;
   MessageIntervals message_intervals_;
   Thrust thrust_parameters_;
   bool priority_parameter_reads_{true};
@@ -557,7 +581,7 @@ private:
     bool pose_valid{false}, velocity_valid{false}, connected{false}, armed{false};
     double pose_age_ms{0.0}, velocity_age_ms{0.0}, state_age_ms{0.0}, timeout_ms{0.0};
     double period_ms{0.0}, lock_wait_ms{0.0}, previous_work_ms{0.0}, state_timeout_ms{0.0};
-    ReceiveDiagnostic pose, velocity;
+    ReceiveDiagnostic pose, velocity, state;
     RawDiagnostic raw;
     // Last completed status callback: graph, lock wait, maintenance, navigation, fields, publish.
     std::array<double, 6> status_ms{};
@@ -576,7 +600,7 @@ private:
   void record_slow_operation(const char * name, SteadyTime started, SteadyTime finished);
   /** Drain snapshots outside flight locks on an independent, low-frequency callback group. */
   void flush_control_diagnostics();
-  ReceiveDiagnostic pose_diagnostic_, velocity_diagnostic_, raw_diagnostic_;
+  ReceiveDiagnostic pose_diagnostic_, velocity_diagnostic_, raw_diagnostic_, state_diagnostic_;
   std::array<double, 6> status_diagnostic_ms_{};
   // Each stream keeps its first unresolved fault across independent file flushes.
   std::int64_t pose_fault_event_ns_{0}, velocity_fault_event_ns_{0}, raw_fault_event_ns_{0};
@@ -640,13 +664,20 @@ private:
   rclcpp::Client<mavros_msgs::srv::SetMode>::SharedPtr set_mode_client_;
   rclcpp::Client<mavros_msgs::srv::CommandBool>::SharedPtr arming_client_;
   rclcpp::Client<mavros_msgs::srv::CommandTOL>::SharedPtr takeoff_client_;
+  // At most one leg of the start chain can own a pending ROS response.
+  std::optional<std::int64_t> guided_request_, arm_request_, climb_request_;
   rclcpp::Client<mavros_msgs::srv::MessageInterval>::SharedPtr message_interval_client_;
-  rclcpp::AsyncParametersClient::SharedPtr fcu_parameter_client_;
+  rclcpp::Client<rcl_interfaces::srv::GetParameters>::SharedPtr fcu_parameter_client_;
   rclcpp::Subscription<mavros_msgs::msg::ParamEvent>::SharedPtr fcu_parameter_subscription_;
   rclcpp::Client<mavros_msgs::srv::ParamPull>::SharedPtr fcu_parameter_pull_client_;
 
   rclcpp::TimerBase::SharedPtr control_timer_;
   rclcpp::TimerBase::SharedPtr status_timer_;
+  // Only the DDS write runs separately. Keep just the newest unsent snapshot under mutex_.
+  rclcpp::CallbackGroup::SharedPtr status_callback_group_;
+  rclcpp::TimerBase::SharedPtr status_send_timer_;
+  std::optional<guided_interfaces::msg::ControlStatus> pending_status_;
+  std::array<double, 6> pending_status_ms_{};  // Snapshot timings travel with the message.
   rclcpp::CallbackGroup::SharedPtr control_callback_group_;
 };
 

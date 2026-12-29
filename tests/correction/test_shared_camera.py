@@ -1,5 +1,5 @@
 """Exercise genuine local socket clients with synthetic MJPEG, never a camera device."""
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, ExitStack
 from dataclasses import replace
 from pathlib import Path
 import os
@@ -7,6 +7,7 @@ import shutil
 import socket
 from threading import Thread
 import time
+from types import SimpleNamespace
 import uuid
 
 import cv2
@@ -268,11 +269,52 @@ def test_first_client_starts_same_package_outside_checkout(profile, monkeypatch,
     stale = tmp_path / "correction_service"
     stale.mkdir()
     (stale / "__init__.py").write_text("raise RuntimeError('stale installed camera package')")
+    (tmp_path / "_correction_native.py").write_text("raise RuntimeError('stale native extension')")
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("PYTHONPATH", str(tmp_path) + os.pathsep + os.environ["PYTHONPATH"])
     with closing(camera.Reader(profile)) as reader:
         with pytest.raises(RuntimeError, match="open UVC device"):
             reader.latest()
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("order", [("tag", "line", "video"), ("line", "video", "tag"), ("video", "tag", "line")])
+def test_first_reader_does_not_own_other_readers(profile, order, monkeypatch):
+    """Each consumer can bind first. Its exit must leave one source for the other readers."""
+    source = camera.Source(profile)
+    source.capture = source.done.wait
+    workers = []
+
+    def launch(_args, *, pass_fds, **kwargs):
+        """Take over only the listener descriptor and replace physical capture with test frames."""
+        listener = socket.socket(fileno=os.dup(pass_fds[0]))
+
+        def run():
+            """Run the production server on the single bound device address."""
+            with listener:
+                camera.serve(listener, source)
+
+        thread = Thread(target=run, daemon=True)
+        workers.append(thread)
+        thread.start()
+        return SimpleNamespace(wait=thread.join)
+
+    monkeypatch.setattr(camera, "subprocess", SimpleNamespace(Popen=launch, DEVNULL=camera.subprocess.DEVNULL))
+    monkeypatch.setattr(camera, "IDLE_S", .2)
+    jpeg = packet()
+    options = {"tag": {"hz": 10}, "line": {"hz": 15}, "video": {"gray": False, "jpeg": True}}
+    with ExitStack() as stack:
+        readers = [stack.enter_context(closing(camera.Reader(profile, **options[key]))) for key in order]
+        assert len(workers) == 1
+        assert all(reader.latest() is None for reader in readers)
+        offer(source, 1, jpeg)
+        assert [reader.latest().sequence for reader in readers] == [1, 1, 1]
+        readers[0].close()
+        assert not source.done.wait(.3)
+        offer(source, 2, jpeg)
+        assert [reader.latest().sequence for reader in readers[1:]] == [2, 2]
+    workers[0].join(timeout=2)
+    assert source.done.is_set() and not workers[0].is_alive()
 
 
 @pytest.mark.integration

@@ -16,7 +16,7 @@ from ..models import (
 from ..waypoint_io import RouteTag, Waypoint
 from .admission import FlightGates
 from .inspection import Failure, Inspection, InspectionState, failure_summary, interruption_reason
-from .models import UpstreamAction, UpstreamCommand
+from .models import CommandOrigin, RejectedRoute, UpstreamAction, UpstreamCommand
 from .route_adapter import AdaptedRoute
 
 
@@ -48,23 +48,33 @@ class ExecutionPlan:
     # 适配航线只使用机载缓存。本地航线保留原始 Tag 表副本，避免引用可变编辑器。
     route_tags: tuple[tuple[int, RouteTag], ...] = ()
     coordinate_frame: str = ""
+    navigation_map: str = ""
     command_id: str = ""
     client_no: str = ""
     flight_type: int | None = None
+    station_url: str = ""
     # 本地执行没有 02；协议允许无业务编号的 02，须区分 None 与空串。
     staged_command_id: str | None = None
+
+    @property
+    def origin(self) -> CommandOrigin | None:
+        """上位机触发的组合保留收件来源，本地自动返航沿用当前连接。"""
+        if self.flight_type is None:
+            return None
+        return CommandOrigin(self.station_url, self.client_no, self.flight_type)
 
     @classmethod
     def for_inspection(
         cls, state: InspectionState, command: UpstreamCommand, *, waypoints: tuple[Waypoint, ...],
         coordinate_frame: str, strategy: WaypointFlightStrategy, reference_generator: WaypointReferenceGenerator,
-        tracking_controller: WaypointTrackingController, tag_search: bool,
+        tracking_controller: WaypointTrackingController, tag_search: bool, navigation_map: str = "",
     ) -> ExecutionPlan:
         """03 的点号和照片来自本轮映射，执行身份来自 03，另保留 02 业务号供确认。"""
         staged = state.command
         indexes, photos = state.mapping(len(waypoints))
         return cls(
             coordinate_frame=coordinate_frame, client_no=command.client_no, flight_type=command.flight_type,
+            station_url=command.station_url, navigation_map=navigation_map,
             staged_command_id=staged.command_id if staged and staged.command_no == "02" else None,
             command_id=command.command_id, waypoints=waypoints, point_indexes=indexes, photo_nos=photos,
             strategy=strategy, reference_generator=reference_generator, tracking_controller=tracking_controller,
@@ -169,7 +179,8 @@ class FlightSequence:
 
     def result(self, result: object) -> Action | Abort | Complete | None:
         """只认本轮票据的可靠终态。LAND 须先把巡检反馈移交给媒体，再清票。"""
-        if not isinstance(result, CommandResult) or not result.final or result.ticket != self.ticket:
+        if (not isinstance(result, CommandResult) or not result.final
+                or result.ticket != self.ticket or result.command != self.phase):
             return None
         if not result.success:
             return Abort(f"{self.phase} 阶段失败：{result.message}")
@@ -231,7 +242,8 @@ class LandingRequest:
 
     def link(self, ticket: int) -> LinkLanding:
         """在确认原轮次取得票据后，按当时的序列种类决定反馈归属。"""
-        return LinkLanding(ticket, self.sequence.plan.command_id, inspection=self.sequence.kind == "inspection")
+        plan = self.sequence.plan
+        return LinkLanding(ticket, plan.command_id, inspection=self.sequence.kind == "inspection", origin=plan.origin)
 
 
 @dataclass(frozen=True)
@@ -279,6 +291,7 @@ class LinkLanding:
     command_id: str
     rebind: bool = False
     inspection: bool = False
+    origin: CommandOrigin | None = None
 
 
 @dataclass(frozen=True)
@@ -294,7 +307,17 @@ class SequenceEnded:
     aborted: bool
 
 
-Notice = Failure | TaskSignal | RouteInvalidated | RouteStaged | WaypointsStopped | LinkLanding | Landed | SequenceEnded
+@dataclass(frozen=True)
+class UnresolvedCommand:
+    """只结束本地跟踪，不向机载或上位机投影命令终态。"""
+
+    command: str
+    ticket: int
+    reason: str
+
+
+Notice = (Failure | TaskSignal | RouteInvalidated | RouteStaged | WaypointsStopped
+          | LinkLanding | Landed | SequenceEnded | UnresolvedCommand)
 
 
 class StationTask:
@@ -302,6 +325,8 @@ class StationTask:
 
     def __init__(self) -> None:
         self._commands = CommandState()
+        # 航点已有独立的进度票；其他互锁只认最近一次提交，允许 LAND 反复重绑。
+        self._pending_tickets: dict[str, int] = {}
         self._sequence: FlightSequence | None = None
         self._abnormal_return_latched = False
         self._inspection = Inspection()
@@ -327,6 +352,14 @@ class StationTask:
         """保留失败原因供 03 拒绝，同时停用原工作区副本。"""
         self._inspection.invalidate(reason)
         yield RouteInvalidated(reason)
+
+    def invalid_replacement(self, rejected: RejectedRoute) -> Iterator[Notice]:
+        """新 02 解析失败也撤销本来源的旧副本，不能借编辑表回退或打断在途巡检。"""
+        staged = self.inspection.command
+        if self.inspecting or (staged and staged.origin != rejected.origin):
+            return
+        yield from self.replace_route()
+        yield from self.adaptation_failed(rejected.reason)
 
     def route_staged(self, command: UpstreamCommand, route: AdaptedRoute) -> Iterator[Notice]:
         """编辑表已替换。绑定 02 原始点号后先投影工作区，再锁定待机。"""
@@ -386,7 +419,7 @@ class StationTask:
 
     def abnormal_clear_queued(self, sequence: FlightSequence, ticket: int) -> None:
         """保留已有顺序，先登记名称互锁，再把异常清除票交给发起轮次。"""
-        self.queued("clear_abnormal")
+        self.queued("clear_abnormal", ticket)
         sequence.clearing_abnormal(ticket)
 
     def standby_delay_read(self, landed: Landed, *, now: float, delay: float) -> None:
@@ -422,16 +455,17 @@ class StationTask:
             yield from self.interrupt("地面站手动接管", "人工降落")
         if rebind and sequence is not None and sequence.phase == "land":
             sequence.rebind_landing(ticket)
-            yield LinkLanding(ticket, sequence.plan.command_id, rebind=True)
+            yield LinkLanding(ticket, sequence.plan.command_id, rebind=True, origin=sequence.plan.origin)
 
     def landing_requested(self, command: UpstreamCommand, ticket: int) -> Iterator[Notice]:
         """紧急降落继续跟踪至待机；普通降落在关联后即解除组合。"""
         yield from self.interrupt("降落指令接管", f"上位机命令 {command.command_no}")
-        yield LinkLanding(ticket, command.command_id)
+        yield LinkLanding(ticket, command.command_id, origin=command.origin)
         if command.action is UpstreamAction.EMERGENCY_LAND:
             yield TaskSignal.BLOCK_STANDBY
             plan = ExecutionPlan(
                 command_id=command.command_id, client_no=command.client_no, flight_type=command.flight_type,
+                station_url=command.station_url,
             )
             self._sequence = FlightSequence("emergency", "land", plan, ticket=ticket)
         else:
@@ -484,7 +518,9 @@ class StationTask:
         if sequence and sequence.kind == "inspection" and sequence.phase != "standby":
             if sequence.phase == "waypoints" and self.interrupt_waypoints(sequence.ticket):
                 yield WaypointsStopped(summary)
-            elif sequence.phase in ("takeoff", "land") and sequence.ticket is not None:
+            elif (sequence.phase in ("takeoff", "land") and sequence.ticket is not None
+                  and self._pending_tickets.get(sequence.phase) == sequence.ticket):
+                # 06/07 先排入新的 LAND，再终结旧巡检，不能按名称释放新票。
                 self.discard(sequence.phase)
             yield from self.abort(detail)
 
@@ -495,7 +531,15 @@ class StationTask:
         phase = self._sequence.phase if self.inspecting else None
         reason = interruption_reason(snapshot, phase)
         if reason is not None:
+            # 断联可能先于清理完成。巡检接管会释放当前票，需在此处保留身份。
+            sequence = self._sequence
+            offline = not snapshot.onboard_available or not snapshot.connected
+            unresolved = None
+            if offline and sequence is not None and sequence.ticket in self.pending_tickets:
+                unresolved = UnresolvedCommand(sequence.phase, sequence.ticket, reason[0])
             yield from self.interrupt(*reason)
+            if unresolved is not None:
+                yield unresolved
 
     def abort(self, reason: str) -> Iterator[Notice]:
         """先消费失败归属，再清除当前轮次、解锁待机并通知界面。"""
@@ -515,17 +559,32 @@ class StationTask:
         )
 
     def session_ended(self, summary: str, detail: str) -> Iterator[Notice]:
-        """保持当前会话清理边界；不能推测未决飞控命令的远端结果。"""
+        """清退本会话的本地待办，按原票归档未知，不推测机载结果。"""
         yield from self.fail(summary, detail)
         self._sequence = None
         self.clear_alarm()
+        pending = dict(self._pending_tickets)
+        if self._commands.waypoint_ticket is not None:
+            pending["waypoints"] = self._commands.waypoint_ticket
+        self.reset_commands()
+        for command, ticket in pending.items():
+            yield UnresolvedCommand(command, ticket, summary)
 
     @property
     def commands(self) -> CommandState:
         return self._commands
 
-    def queued(self, command: str) -> None:
+    @property
+    def pending_tickets(self) -> tuple[int, ...]:
+        """只向读者提供当前未决票号，不暴露可修改的命令索引。"""
+        waypoint = self._commands.waypoint_ticket
+        tickets = tuple(self._pending_tickets.values())
+        return tickets if waypoint is None else (*tickets, waypoint)
+
+    def queued(self, command: str, ticket: int | None = None) -> None:
         """先锁定操作。航点面板排队提示完成后才绑定新票。"""
+        if ticket is not None:
+            self._pending_tickets[command] = ticket
         state = self._commands
         self._commands = replace(
             state, pending=state.pending | {command},
@@ -534,15 +593,24 @@ class StationTask:
 
     def discard(self, command: str) -> None:
         """结束名称互锁，不推断已收到当前航点终态。"""
+        self._pending_tickets.pop(command, None)
         self._commands = replace(self._commands, pending=self._commands.pending - {command})
 
     def bind_waypoints(self, ticket: int) -> None:
         self._commands = replace(self._commands, waypoint_ticket=ticket)
 
     def receive(self, result: CommandResult) -> bool:
-        """先登记增量游标和待办。过期航点仍须投影，但不得覆盖当前界面。"""
+        """旧票仍推进事件游标，但不能解锁新票或覆盖当前提示。"""
         state = self._commands
-        current = result.command != "waypoints" or result.ticket == state.waypoint_ticket
+        if result.command == "waypoints":
+            current = result.ticket == state.waypoint_ticket
+        else:
+            current = self._pending_tickets.get(result.command, result.ticket) == result.ticket
+            # 界面显式互锁的操作清退后，不再用旧票覆盖重连提示。方向和悬停不加锁。
+            if result.command in {"takeoff", "land", "navigation_mode", "avoidance_backend", "reboot_fcu", "clear_abnormal"}:
+                current = current and result.command in state.pending
+        if current and result.final:
+            self._pending_tickets.pop(result.command, None)
         self._commands = replace(
             state,
             last_result_sequence=max(state.last_result_sequence, result.sequence),
@@ -567,5 +635,6 @@ class StationTask:
         return True
 
     def reset_commands(self) -> None:
-        """手动仿真会话清理本地待办和票据，保留同一客户端的结果游标。"""
+        """清理本地待办和票据，保留同一客户端的结果游标。"""
+        self._pending_tickets.clear()
         self._commands = CommandState(last_result_sequence=self._commands.last_result_sequence)

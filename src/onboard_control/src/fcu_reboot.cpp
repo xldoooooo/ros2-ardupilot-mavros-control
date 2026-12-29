@@ -10,6 +10,18 @@ namespace
 constexpr std::uint16_t kRebootCommand = 246;  // MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN
 }
 
+/** End a pending start before new telemetry can validate an old service callback. */
+void OnboardControlNode::invalidate_fcu_session(bool disarming)
+{
+  fcu_session_.invalidate_session();
+  // State may already say armed before the arm ACK. Do not interrupt an actual climb here.
+  const bool preparing = guided_request_ || arm_request_ || flight_.awaiting_post_arm_height();
+  if (!disarming && flight_.reports_cancellation() && (!fcu_.state().armed || preparing)) {
+    cancel_active_task("启动期间飞控会话中断，请确认状态后重新提交任务");
+    flight_.idle();
+  }
+}
+
 void OnboardControlNode::initialize_reboot()
 {
   reboot_client_ = create_client<mavros_msgs::srv::CommandLong>(mavros_prefix_ + "/cmd/command");
@@ -25,12 +37,13 @@ bool OnboardControlNode::fresh_on_ground(const SteadyTime now) const
   return fcu_.fresh_on_ground(now, state_timeout_seconds_, Session::kGroundFreshness);
 }
 
+/** A navigation worker or pending origin owns the ground maintenance slot. */
 void OnboardControlNode::start_fcu_reboot(
   const CommandIdentity & command, std::shared_ptr<FlightCommand::Response> response)
 {
   const auto now = SteadyClock::now();
   if (!fresh_on_ground(now) || flight_.task() != ActiveTask::kNone || flight_.engaged() ||
-    flight_.mode() != FlightMode::kIdle || origin_confirmation_.active())
+    flight_.mode() != FlightMode::kIdle || origin_confirmation_.active() || navigation_.switch_pending())
   {
     response->message = "拒绝重启：飞控须在线、未解锁、新鲜落地状态、待机且无正在执行的任务";
     return;
@@ -55,12 +68,18 @@ void OnboardControlNode::query_reboot_origin()
   request->command = 512;  // MAV_CMD_REQUEST_MESSAGE
   request->param1 = 49;  // GPS_GLOBAL_ORIGIN
   fcu_session_.record_query();
-  reboot_client_->async_send_request(request,
-    [](rclcpp::Client<mavros_msgs::srv::CommandLong>::SharedFuture) {});
+  const auto handle = reboot_client_->async_send_request(request);
+  reboot_client_->remove_pending_request(handle);  // Only the origin topic confirms a readback.
 }
 
+/** Recheck the admitting grant after origin preparation, before the irreversible request. */
 void OnboardControlNode::send_fcu_reboot()
 {
+  const auto & command = fcu_session_.command();
+  if (!command || !authority_.controls(command->source, command->lease_generation)) {
+    finish_reboot(false, "重启发送前控制权已释放、到期或更替，取消重启");
+    return;
+  }
   const auto generation = fcu_session_.mark_sent();
   auto request = std::make_shared<mavros_msgs::srv::CommandLong::Request>();
   request->command = kRebootCommand;
@@ -102,14 +121,21 @@ void OnboardControlNode::observe_fcu_clock(const mavros_msgs::msg::TimesyncStatu
   }
   // Invalidate all session-dependent evidence, including short reboots that MAVROS
   // never represented as disconnected. Late interval replies cannot advance a new chain.
-  fcu_session_.invalidate_session();
+  const bool was_busy = flight_.task() != ActiveTask::kNone || flight_.engaged();
+  invalidate_fcu_session();
+  cancel_parameter_read();
   thrust_parameters_.reset(fcu_session_.detected());
-  message_intervals_.reset();
+  stop_message_rates("飞控已重启，之前的消息频率配置失效", true);
   origin_confirmation_.invalidate();
   fcu_.revoke_ground_after_boot();
   measurements_.invalidate_after_boot();
   fcu_.invalidate_battery();
-  if (fcu_.state().armed || flight_.task() != ActiveTask::kNone || flight_.engaged()) {
+  if (fcu_.state().armed || was_busy) {
+    // A later disarm belongs to the new FCU boot, even if MAVROS never disconnected.
+    if (flight_.task() == ActiveTask::kLand) {
+      finish_land(guided_interfaces::msg::CommandResult::STATUS_FAILED,
+        "飞控重启，重启前的降落结果未知");
+    }
     finish_reboot(false, "检测到飞控重启但未处于未解锁待机状态，停止自动恢复");
   }
 }
@@ -167,8 +193,11 @@ void OnboardControlNode::reboot_tick(const SteadyTime now)
   }
 }
 
+/** Retire the sole reboot transaction even when its ACK never arrived. */
 void OnboardControlNode::finish_reboot(bool success, const std::string & message)
 {
+  // Origin queries remove their own handles immediately. Only this reboot can still be pending.
+  reboot_client_->prune_pending_requests();
   fcu_session_.finish();
   set_status_message(message, success ? StatusLogLevel::kInfo : StatusLogLevel::kError);
   if (const auto & command = fcu_session_.command()) {

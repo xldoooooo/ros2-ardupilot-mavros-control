@@ -41,9 +41,11 @@ manage_stack() {
   fi
 }
 
+source "${project_root}/scripts/lib/stack_processes.bash"
 if ((!worker)); then
   readonly worker_unit="ros2-ardupilot-navigation-switch@${requested_mode}.service"
   if grep -Fq "/${flight_service}" /proc/self/cgroup; then
+    stack_check_unit "${worker_unit}" "${project_root}" switch_navigation_mode.sh
     # The caller is about to be stopped. Wait only for the worker to exec.
     if ! dispatch_output="$(systemctl --no-ask-password start "${worker_unit}" 2>&1)"; then
       switch_error="${dispatch_output} (check install_onboard_service.sh --install-restart-worker)"
@@ -51,6 +53,7 @@ if ((!worker)); then
     fi
     exit 0
   elif systemctl is-active --quiet "${flight_service}" "${AVOIDANCE_SYSTEMD_SERVICE:-ros2-ardupilot-avoidance.service}"; then
+    stack_check_unit "${worker_unit}" "${project_root}" switch_navigation_mode.sh
     # A terminal caller can wait for the full transaction and see its exit status.
     exec systemctl --no-ask-password --wait start "${worker_unit}"
   fi
@@ -89,6 +92,11 @@ fi
 selection=odom
 [[ "${requested_mode}" == map ]] && selection=reloc
 switch_step="validating the navigation configuration"
+# The restarted stack sources this file. Detect failures before stopping anything.
+if ! load_error="$(odin_load_navigation_env "${navigation_env}" 2>&1)"; then
+  switch_error="${load_error}"
+  exit 1
+fi
 selected_config="$(odin_resolve_config "${project_root}" "${selection}")"
 if validation_output="$(odin_validate_map_config "${project_root}" "${selected_config}" 2>&1)"; then
   [[ -z "${validation_output}" ]] || echo "${validation_output}"
@@ -99,50 +107,9 @@ fi
 
 # Read newly received ROS evidence, never a cached CLI or GUI state.
 switch_step="validating fresh ground and idle status"
-if ground_output="$("${project_python}" - 2>&1 <<'PY'
-"""Require an idle aircraft on the ground and no active Tag operation."""
-import time
-import rclpy
-from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy
-from guided_interfaces.msg import ControlStatus
-from correction_interfaces.msg import CorrectionStatus
-
-rclpy.init()
-node = rclpy.create_node("navigation_switch_ground_check")
-received = {}
-qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT,
-                 durability=DurabilityPolicy.VOLATILE)
-
-def remember(name, message):
-    """Keep receipt time with each status to reject stopped publishers."""
-    received[name] = (time.monotonic(), message)
-
-control = node.create_subscription(ControlStatus, "/onboard_control/status",
-                                   lambda message: remember("control", message), qos)
-tag = node.create_subscription(CorrectionStatus, "/correction_service/status",
-                               lambda message: remember("tag", message), qos)
-deadline = time.monotonic() + 4.0
-while time.monotonic() < deadline:
-    rclpy.spin_once(node, timeout_sec=0.1)
-status_time, status = received.get("control", (0, None))
-if status is None or time.monotonic() - status_time > 2.0:
-    raise SystemExit("No fresh onboard status; switch refused")
-if (not status.fcu_connected or not status.local_position_valid or status.armed or
-        not status.on_ground or status.reboot_in_progress or status.controller_active or
-        status.control_mode not in (status.MODE_IDLE, status.MODE_HOVER) or status.waypoint_count):
-    raise SystemExit("Aircraft must be connected, unarmed, landed and idle without an active task")
-tag_publishers = node.count_publishers("/correction_service/status")
-if tag_publishers and ("tag" not in received or
-                       time.monotonic() - received["tag"][0] > 2.0):
-    raise SystemExit("Tag publisher has no fresh state; switch refused")
-if "tag" in received and received["tag"][1].active:
-    # TODO(Task6): Odin-Tag corrections are not supported during map operation.
-    raise SystemExit("Stop the active Odin-Tag task before changing navigation mode")
-node.destroy_node()
-rclpy.shutdown()
-print("[navigation-switch] fresh unarmed/on-ground/idle evidence verified")
-PY
-)"; then
+readonly check_script="${project_root}/scripts/lib/navigation_evidence.py"
+readonly previous_driver="${log_file%.log}-driver.json"
+if ground_output="$("${project_python}" "${check_script}" "${previous_driver}" 2>&1)"; then
   echo "${ground_output}"
 else
   switch_error="${ground_output}"
@@ -155,20 +122,29 @@ flight_was_running=0
 avoidance_was_service=0
 avoidance_was_running=0
 manual_avoidance_pid=""
-systemctl is-active --quiet "${flight_service}" && flight_was_service=1
-if ((flight_was_service)) || pgrep -f '(^|/)onboard_control_node([[:space:]]|$)|ros2 launch onboard_control|start_onboard_control\.sh' >/dev/null; then
+if systemctl is-active --quiet "${flight_service}"; then
+  stack_check_unit "${flight_service}" "${project_root}" start_onboard_control.sh
+  flight_was_service=1
+fi
+if ((flight_was_service)) || [[ -n "$(stack_roots flight "${project_root}" control)" ]]; then
   flight_was_running=1
 fi
 ((flight_was_running)) || { echo '[navigation-switch] no local flight stack is running; switch refused'; exit 1; }
-systemctl is-active --quiet "${avoidance_service}" && avoidance_was_service=1
-if ((avoidance_was_service)) || pgrep -f '(^|/)(avoidance_bridge_node|path_planning_node)([[:space:]]|$)|ros2 launch avoidance_bridge|start_avoidance\.sh' >/dev/null; then
+if systemctl is-active --quiet "${avoidance_service}"; then
+  stack_check_unit "${avoidance_service}" "${project_root}" start_avoidance.sh
+  avoidance_was_service=1
+fi
+if ((avoidance_was_service)) || [[ -n "$(stack_roots avoidance "${project_root}")" ]]; then
   avoidance_was_running=1
 fi
 echo "[navigation-switch] snapshot: flight_systemd=${flight_was_service}, avoidance=${avoidance_was_running}, avoidance_systemd=${avoidance_was_service}"
 
 switch_step="stopping the previous flight and avoidance stacks"
-if ((avoidance_was_service)); then manage_stack stop "${avoidance_service}"; fi
-if ((avoidance_was_running)); then bash "${project_root}/scripts/onboard/stop_avoidance.sh" --skip-service; fi
+if ((avoidance_was_service)); then
+  manage_stack stop "${avoidance_service}"
+elif ((avoidance_was_running)); then
+  stack_stop_processes avoidance "${project_root}"
+fi
 if ((flight_was_service)); then manage_stack stop "${flight_service}"; fi
 bash "${project_root}/scripts/onboard/stop_onboard_control.sh" --skip-service
 
@@ -176,7 +152,8 @@ bash "${project_root}/scripts/onboard/stop_onboard_control.sh" --skip-service
 switch_step="saving the navigation selection"
 stage="$(mktemp)"
 if [[ -e "${navigation_env}" ]]; then
-  sed '/^[[:space:]]*\(export[[:space:]]\+\)\?NAVIGATION_MODE[[:space:]]*=/d' "${navigation_env}" > "${stage}"
+  # awk also terminates an unrelated final assignment that lacks its newline.
+  awk '!/^[[:space:]]*(export[[:space:]]+)?NAVIGATION_MODE[[:space:]]*=/' "${navigation_env}" > "${stage}"
 fi
 printf 'NAVIGATION_MODE=%s\n' "${requested_mode}" >> "${stage}"
 # Same-mode restarts should leave the aircraft file and directory permissions intact.
@@ -206,40 +183,11 @@ fi
 
 # A saved preference is not success: wait for evidence from the restarted driver.
 switch_step="waiting for the restarted Odin driver"
-"${project_python}" - "${requested_mode}" <<'PY'
-"""Wait for the newly started driver to report the requested runtime mode."""
-import json
-import sys
-import time
-import rclpy
-from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy
-from std_msgs.msg import String
-
-rclpy.init()
-node = rclpy.create_node("navigation_switch_result")
-actual = {}
-
-def update(message):
-    """Decode only the authoritative Odin status payload."""
-    try:
-        actual.update(json.loads(message.data))
-    except (ValueError, TypeError):
-        pass
-
-qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
-                 durability=DurabilityPolicy.TRANSIENT_LOCAL)
-subscription = node.create_subscription(String, "/odin1/navigation_status", update, qos)
-deadline = time.monotonic() + 90.0
-while time.monotonic() < deadline:
-    rclpy.spin_once(node, timeout_sec=0.2)
-    if actual.get("mode") == sys.argv[1] and actual.get("connected"):
-        print(f"[navigation-switch] driver confirmed {actual['mode']}; ground station may reconnect")
-        break
-else:
-    raise SystemExit(f"Restarted driver did not confirm {sys.argv[1]}: {actual}")
-node.destroy_node()
-rclpy.shutdown()
-PY
+if ! driver_output="$("${project_python}" "${check_script}" "${previous_driver}" "${requested_mode}" 2>&1)"; then
+  switch_error="${driver_output}"
+  exit 1
+fi
+echo "${driver_output}"
 switch_step="verifying the restored avoidance launcher"
 if [[ -n "${manual_avoidance_pid}" ]] && ! kill -0 "${manual_avoidance_pid}" 2>/dev/null; then
   switch_error="Avoidance exited during restart; inspect ${log_file%.log}-avoidance.log"

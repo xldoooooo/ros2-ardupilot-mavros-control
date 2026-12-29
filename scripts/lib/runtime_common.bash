@@ -47,34 +47,39 @@ runtime_wait_for_lan_ipv4() {
 
 # ROS-generated setup files may inspect optional unset variables.
 runtime_source_setup() {
+  # Bash restores the caller's options when this function returns, even on source failure.
+  local -
   local setup_file="$1"
-  if [[ ! -r "${setup_file}" ]]; then
+  if [[ ! -f "${setup_file}" || ! -r "${setup_file}" ]]; then
     runtime_die "setup file is not readable: ${setup_file}"
     return 1
   fi
   set +u
   # shellcheck disable=SC1090
   source "${setup_file}"
-  set -u
+  # An enclosing conditional can disable errexit; preserve the actual status in that case.
+  local load_status=$?
+  if ((load_status)); then
+    printf '[runtime-discovery] ERROR: failed to load %s (exit %s)\n' "${setup_file}" "${load_status}" >&2
+  fi
+  return "${load_status}"
 }
 
 # Load an optional per-host EnvironmentFile and export its assignments to children.
 runtime_source_environment_file() {
+  local -
   local environment_file="$1"
-  local restore_allexport=false
-
-  [[ -e "${environment_file}" ]] || return 0
-  if [[ ! -r "${environment_file}" ]]; then
-    runtime_die "environment file is not readable: ${environment_file}"
-    return 1
-  fi
-  [[ "$-" == *a* ]] && restore_allexport=true
+  [[ -e "${environment_file}" || -L "${environment_file}" ]] || return 0
   set -a
-  set +u
-  # shellcheck disable=SC1090
-  source "${environment_file}"
-  set -u
-  ${restore_allexport} || set +a
+  runtime_source_setup "${environment_file}"
+}
+
+# All downcam readers use the same capture package and Python ABI as the local worker.
+runtime_camera_pythonpath() {
+  local root="$1" version native
+  version="$("${root}/.venv/bin/python" -I -S -c 'import sys; print("python%d.%d" % sys.version_info[:2])')" || return
+  native="${root}/install/correction_native/lib/${version}/site-packages"
+  export PYTHONPATH="${root}/correction_service:${native}:${root}${PYTHONPATH:+:${PYTHONPATH}}"
 }
 
 # Read one ROS package version from its manifest without loading the overlay.
@@ -100,13 +105,19 @@ runtime_package_manifest_version() {
 runtime_verify_workspace_package_install() {
   local runtime_project_root="$1"
   local package_name="$2"
+  local install_prefix="${runtime_project_root}/install/${package_name}"
   local source_manifest=
   local installed_manifest=
   local source_version=
   local installed_version=
 
+  if [[ "${3:-}" == --active ]]; then
+    # Resolve the checkout first so a foreign package symlink cannot authorize itself.
+    install_prefix="$(runtime_checked_package_prefix "${package_name}" \
+      "$(realpath -- "${runtime_project_root}")/install")" || return 1
+  fi
   source_manifest="${runtime_project_root}/src/${package_name}/package.xml"
-  installed_manifest="${runtime_project_root}/install/${package_name}/share/${package_name}/package.xml"
+  installed_manifest="${install_prefix}/share/${package_name}/package.xml"
   source_version="$(runtime_package_manifest_version "${source_manifest}")" || return 1
   installed_version="$(runtime_package_manifest_version "${installed_manifest}")" || {
     runtime_die \
@@ -117,6 +128,10 @@ runtime_verify_workspace_package_install() {
     runtime_die \
       "stale ${package_name} install: source=${source_version}, installed=${installed_version}; run onboard_workspace.sh verify before starting"
     return 1
+  fi
+  if [[ "${3:-}" == --active ]]; then
+    printf '[runtime-discovery] package=%s prefix=%s package_version=%s\n' \
+      "${package_name}" "${install_prefix}" "${installed_version}"
   fi
 }
 
@@ -200,6 +215,52 @@ runtime_package_prefix() {
   return 1
 }
 
+# Accept either a merged or an isolated colcon install, comparing physical paths.
+runtime_checked_package_prefix() {
+  local package_name="$1" install_root="$2" prefix
+  prefix="$(runtime_package_prefix "${package_name}")" || {
+    runtime_die "${package_name} is not visible in ${install_root}"
+    return 1
+  }
+  prefix="$(realpath -- "${prefix}")" || return 1
+  if [[ "${prefix}" != "${install_root}" && "${prefix}" != "${install_root}/${package_name}" ]]; then
+    runtime_die "${package_name} is shadowed by ${prefix}; expected under ${install_root}"
+    return 1
+  fi
+  printf '%s\n' "${prefix}"
+}
+
+# Resolve a workspace setup or a package-level share/<package>/local_setup.bash.
+runtime_package_overlay_root() {
+  local package_name="$1" setup_file root
+  setup_file="$(realpath -- "$2")" || return 1
+  root="${setup_file%/*}"
+  printf '%s\n' "${root%/share/"${package_name}"}"
+}
+
+# Reload an overlay at the front even when colcon would skip existing path entries.
+runtime_source_overlay_first() {
+  local setup_file="$1"
+  local overlay_root="$2"
+  local variable entry retained
+  local -a entries=()
+  [[ -r "${setup_file}" ]] || { runtime_die "setup file is not readable: ${setup_file}"; return 1; }
+  overlay_root="$(realpath -- "${overlay_root}")" || return 1
+  for variable in AMENT_PREFIX_PATH COLCON_PREFIX_PATH CMAKE_PREFIX_PATH LD_LIBRARY_PATH PATH PYTHONPATH PKG_CONFIG_PATH; do
+    [[ -v "${variable}" ]] || continue
+    retained=""
+    IFS=: read -r -a entries <<<"${!variable}"
+    for entry in "${entries[@]}"; do
+      case "${entry}" in
+        "${overlay_root}"|"${overlay_root}"/*) continue ;;
+      esac
+      retained+="${retained:+:}${entry}"
+    done
+    export "${variable}=${retained}"
+  done
+  runtime_source_setup "${setup_file}"
+}
+
 # Locate the install prefix that owns a ROS package without sourcing unrelated overlays.
 runtime_find_package_setup() {
   local package_name="$1"
@@ -209,15 +270,15 @@ runtime_find_package_setup() {
   local -a matches=()
   local -a roots=()
 
-  if runtime_package_prefix "${package_name}" >/dev/null; then
-    return 0
-  fi
   if [[ -n "${requested_setup}" ]]; then
-    [[ -r "${requested_setup}" ]] || {
+    [[ -f "${requested_setup}" && -r "${requested_setup}" ]] || {
       runtime_die "configured setup for ${package_name} is unreadable: ${requested_setup}"
       return 1
     }
     printf '%s\n' "${requested_setup}"
+    return 0
+  fi
+  if runtime_package_prefix "${package_name}" >/dev/null; then
     return 0
   fi
 
@@ -256,19 +317,23 @@ runtime_find_package_setup() {
   esac
 }
 
-# Source a package's uniquely discovered overlay only when the package is not already visible.
+# Explicit selection outranks an already visible package. Otherwise keep the current overlay.
 runtime_ensure_package() {
   local package_name="$1"
   local requested_setup="${2:-}"
-  local setup_file
+  local setup_file overlay_root
 
-  if runtime_package_prefix "${package_name}" >/dev/null; then
-    return 0
-  fi
   setup_file="$(
     runtime_find_package_setup "${package_name}" "${requested_setup}"
   )" || return 1
-  [[ -n "${setup_file}" ]] && runtime_source_setup "${setup_file}"
+  [[ -n "${setup_file}" ]] || return 0
+  if [[ -n "${requested_setup}" ]]; then
+    overlay_root="$(runtime_package_overlay_root "${package_name}" "${setup_file}")" || return 1
+    runtime_source_overlay_first "${setup_file}" "${overlay_root}" || return
+    runtime_checked_package_prefix "${package_name}" "${overlay_root}" >/dev/null || return 1
+    return 0
+  fi
+  runtime_source_setup "${setup_file}" || return
   runtime_package_prefix "${package_name}" >/dev/null || {
     runtime_die "${package_name} is still unavailable after sourcing ${setup_file}"
     return 1

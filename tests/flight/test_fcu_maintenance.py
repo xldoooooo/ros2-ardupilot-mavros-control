@@ -82,6 +82,92 @@ def test_interval_ack_belongs_to_one_connection_and_ticket(avoidance_node, monke
     assert len(requests) == 9
 
 
+@pytest.mark.parametrize("outcome", ["complete", "disconnect", "timeout"])
+def test_joined_rate_requests_each_finish_once(avoidance_node, monkeypatch, outcome):
+    """Two accepted tickets share one chain. An unanswered or obsolete reply cannot strand either."""
+    from guided_interfaces.msg import CommandResult
+    from guided_interfaces.srv import FlightCommand
+    from mavros_msgs.srv import MessageInterval
+
+    h = avoidance_node
+    h.until(lambda: h.status[-1].message_rates_configured)
+    service = next(s for s in h.node.services if s.srv_type is MessageInterval)
+    pending, release = _hold_replies(service, monkeypatch)
+    _connection(h, False)
+    _connection(h, True)
+    h.until(lambda: len(pending) == 1)
+    tickets = []
+    for _ in range(2):
+        request = h.request(FlightCommand)
+        request.command, request.ttl_ms = request.COMMAND_CONFIGURE_RATES, 3000
+        assert h.call(h.flight, request).accepted
+        tickets.append(request.sequence)
+
+    def finals():
+        """Preserve all final events including duplicates, in publication order."""
+        return [(r.sequence, r.status) for r in h.results if r.sequence in tickets and r.final]
+
+    if outcome == "disconnect":
+        _connection(h, False)
+    elif outcome == "complete":
+        for _ in range(6):
+            h.until(lambda: len(pending) == 1)
+            release()
+    h.until(lambda: len(finals()) == 2, 7. if outcome == "timeout" else 2.)
+    expected = CommandResult.STATUS_SUCCEEDED if outcome == "complete" else CommandResult.STATUS_FAILED
+    assert finals() == [(ticket, expected) for ticket in tickets]
+    if outcome != "complete":
+        if outcome == "disconnect":
+            _connection(h, True)
+        h.until(lambda: len(pending) == 2, 6.)
+        release()  # An old ACK must not advance the new chain.
+        h.spin(.2)
+        assert len(pending) == 1 and not h.status[-1].message_rates_configured
+        for _ in range(6):
+            h.until(lambda: len(pending) == 1)
+            release()
+    h.until(lambda: h.status[-1].message_rates_configured)
+    h.spin(.3)  # No reply for optional feedback 83.
+    assert finals() == [(ticket, expected) for ticket in tickets]
+
+
+@pytest.mark.parametrize("avoidance_node", [{"fcu_parameter_check_initial_delay_seconds": .1}], indirect=True)
+@pytest.mark.parametrize("reconnect", [False, True])
+def test_unanswered_parameter_read_cannot_block_new_checks(avoidance_node, monkeypatch, reconnect):
+    """A late invalid cache result cannot revoke verification from the replacement read."""
+    import rclpy
+    from rcl_interfaces.srv import GetParameters
+    from rclpy.parameter import Parameter
+
+    h = avoidance_node
+    monkeypatch.setattr(h.pubs["param/event"], "publish", lambda _: None)
+    _connection(h, False)
+    server = rclpy.create_node("param", namespace=h.mavros, context=h.node.context)
+    h.executor.add_node(server)
+    try:
+        server.declare_parameter("GUID_OPTIONS", 0)
+        server.declare_parameter("MOT_THST_HOVER", .22)
+        service = next(s for s in server.services if s.srv_type is GetParameters)
+        pending, release = _hold_replies(service, monkeypatch)
+        _connection(h, True)
+        h.until(lambda: len(pending) == 1)
+        assert not h.status[-1].thrust_mode_verified
+        server.set_parameters([Parameter("GUID_OPTIONS", value=8)])
+        if reconnect:
+            _connection(h, False)
+            _connection(h, True)
+        h.until(lambda: len(pending) == 2, 2. if reconnect else 7.)
+        pending.reverse()
+        release()
+        h.until(lambda: h.status[-1].thrust_mode_verified)
+        release()
+        h.spin(.3)
+        assert h.status[-1].thrust_mode_verified and not pending
+    finally:
+        h.executor.remove_node(server)
+        server.destroy_node()
+
+
 @pytest.mark.parametrize("avoidance_node", [{"fcu_parameter_check_initial_delay_seconds": .1}], indirect=True)
 def test_parameter_events_supersede_pending_cache_reads(avoidance_node, monkeypatch):
     """A valid but obsolete cache cannot override an intervening negative event."""

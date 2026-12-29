@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import math
 import queue
+import time
+from collections import defaultdict, deque
 from collections.abc import Callable
 from dataclasses import dataclass
+from statistics import median
 
 from . import command_codec, command_results
 from .config import INTERFACE_VERSION
@@ -12,6 +16,9 @@ from .control_lease import ControlLease
 from .event_log import EventLog
 from .models import AvoidanceBackendSnapshot, CommandRequest, FlightMode, VehicleSnapshot, WaypointFlightStrategy
 from .route_tag_upload import RouteTagTransfer
+
+# 每种命令仅留最近一窗，避免高频运动挤掉 LAND 和人工接管样本。
+_WAIT_WINDOW = 512
 
 
 @dataclass(frozen=True)
@@ -37,6 +44,12 @@ class CommandEndpoints:
     def stamp(self):
         """实际装配消息时才取发送戳。"""
         return self.node.get_clock().now().to_msg()
+
+
+def check_confirmed_navigation(snapshot: VehicleSnapshot, expected: tuple[str, str] | None) -> None:
+    """界面确认后到实际发送之间，不能把旧坐标送入新地图。"""
+    if expected is not None and expected != (snapshot.navigation_frame, snapshot.navigation_map):
+        raise ValueError("导航坐标系或地图已改变，请重新确认")
 
 
 def check_line_protocol(snapshot: VehicleSnapshot, strategy: int) -> None:
@@ -70,11 +83,16 @@ class CommandTransport:
         commands: queue.Queue[CommandRequest], results: command_results.CommandResults,
         events: EventLog, lease: ControlLease, read_snapshot: Callable[[], VehicleSnapshot],
         read_backend: Callable[[], AvoidanceBackendSnapshot],
+        connection_generation: int = 0,
     ):
+        """每个发送器只处理所属连接的请求。"""
         self._ports = endpoints
+        self._connection_generation = connection_generation
         self._source_id = source_id
         self._hardware = hardware
         self._commands = commands
+        self._events = events
+        self._queue_waits: dict[str, deque[float]] = defaultdict(lambda: deque(maxlen=_WAIT_WINDOW))
         self._results = results
         self._lease = lease
         self._read_snapshot = read_snapshot
@@ -82,8 +100,8 @@ class CommandTransport:
         self._pending: command_results.PendingServices = {}
         self._tags = RouteTagTransfer(endpoints.node, tag_source, events, results)
 
-    def pending_deadlines(self) -> dict[int, float]:
-        """只读诊断不暴露可被取消或替换的 future。"""
+    def pending_deadlines(self) -> dict[int, float | None]:
+        """只读诊断中已提示超时的票保留至真实回执或断开，截止时间置空。"""
         return {ticket: deadline for ticket, (_, _, deadline) in self._pending.items()}
 
     @property
@@ -94,9 +112,20 @@ class CommandTransport:
         """断开只终结等待中的 Tag，不为未决服务捏造机载结论。"""
         self._tags.disconnect()
         self._pending.clear()
+        self._results.disconnect()
+        # 仅在断开时排序和写日志，正常发送热路径只入样本。
+        for name, waits in self._queue_waits.items():
+            ordered = sorted(waits)
+            p95 = ordered[math.ceil(.95 * len(ordered)) - 1]
+            self._events.info(
+                "command", f"本地排队(ms) {name} n={len(ordered)} "
+                f"p50={median(ordered):.3f} p95={p95:.3f} max={ordered[-1]:.3f}",
+            )
+        self._queue_waits.clear()
 
     def poll_services(self) -> None:
-        command_results.poll_services(self._pending, self._results.record)
+        """服务回执与先到的话题按票合并。"""
+        self._results.poll_services(self._pending)
 
     def send_one(self) -> None:
         """新命令先抢占正在核对的 Tag，发送前始终重读权威快照。"""
@@ -104,6 +133,13 @@ class CommandTransport:
             command = self._commands.get_nowait()
         except queue.Empty:
             command = None
+        if command is not None and command.connection_generation != self._connection_generation:
+            # 旧票不能抢占当前连接的 Tag 核验。
+            self._results.record(command.ticket, command.name, False, "ROS 传输环境已切换，旧命令已取消")
+            command = None
+        if command is not None and command.queued_at is not None:
+            # 只在第一次取件时计时，后续 Tag 核验和服务等待各有独立时钟。
+            self._queue_waits[command.name].append((time.monotonic() - command.queued_at) * 1000)
         verified = False
         if self._tags.active:
             command, verified = self._tags.next_command(
@@ -125,6 +161,7 @@ class CommandTransport:
     def _send(self, command: CommandRequest, snapshot: VehicleSnapshot, tags_verified: bool) -> None:
         """按独立协议通道检查可用性并装配消息，只有真正提交后才计服务超时。"""
         ports = self._ports
+        check_confirmed_navigation(snapshot, command.confirmed_navigation)
         if command.name in {"takeoff", "waypoints"} and isinstance(command.argument, dict):
             strategy = int(command.argument.get("strategy", 0))
             check_line_protocol(snapshot, strategy)
@@ -134,6 +171,7 @@ class CommandTransport:
                 raise RuntimeError("巡线需要机载飞行命令和航点服务均已就绪")
         if command.name == "motion":
             message = command_codec.motion_intent(ports.motion_type, command, self._source_id, ports.stamp)
+            self._results.submitted(command, self._source_id)
             ports.motion_publisher.publish(message)
             self._results.record(command.ticket, command.name, True, "运动意图已发送，等待机载确认", final=False)
             return
@@ -166,6 +204,7 @@ class CommandTransport:
         # 组装期间也可能收到 LAND 或断开，必须在实际发送前复查。
         if tags_verified and (not self._commands.empty() or not self._lease.enabled):
             raise RuntimeError("Tag 已保存，收到接管或断开请求，航点未发送")
+        self._results.submitted(command, self._source_id)
         future = port.client.call_async(request)
         command_results.track_service(self._pending, command, future)
 

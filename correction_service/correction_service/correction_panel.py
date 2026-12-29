@@ -642,6 +642,7 @@ class CorrectionPanelWindow(ShadowWindowChromeMixin, QMainWindow):
         expected = self._confirmation_key(apply=True)
         extnav = self._latest_status.get("extnav", {})
         unknown = correction.get("application_state") == "unknown"
+        read_only = unknown and correction.get("candidate_stale")
         text = (
             f"候选阶段：{correction.get('candidate_stage', '—')}\n"
             f"C = x {correction.get('x_m', 0):+.4f} m，"
@@ -654,11 +655,12 @@ class CorrectionPanelWindow(ShadowWindowChromeMixin, QMainWindow):
             f"extnav r{extnav.get('revision', 0)}\n"
             f"最近复算预计跳变：{correction.get('position_jump_m', 0):.4f} m / "
             f"{correction.get('yaw_jump_deg', 0):.3f}°。"
-            "服务会重新短时订阅 raw 并再次门控。\n\n"
+            + ("候选已过期，仅核查已有应用证据，不会重发修正。\n\n"
+               if read_only else "服务会重新短时订阅 raw 并再次门控。\n\n")
             + (
                 "当前为 application_unknown；将使用同一 job/candidate 幂等重试，"
                 "不会刷新 CAS 强行覆盖。\n"
-                if unknown
+                if unknown and not read_only
                 else ""
             )
             + "PoseStamped 无 estimator reset counter；应用事实不等于 EKF 稳定或可实飞。"
@@ -1110,8 +1112,13 @@ class CorrectionPanelWindow(ShadowWindowChromeMixin, QMainWindow):
         # unknown 可持有未写入窗口的 pending 候选。can_apply 仅是最近复算，
         # extnav 版本变化后是否仍可应用由服务端重新取样、复算并检查。
         candidate = bool(correction.get("candidate_valid") and correction.get("candidate_saved"))
+        # 仅服务仍持有的未知提交可以在过期后核对既有应用事实。
+        pending = (
+            unknown and correction.get("window_state") == "application_unknown"
+            and correction.get("candidate_valid")
+        )
         self.apply_saved_button.setEnabled(
-            idle and (unknown or candidate) and not correction.get("candidate_stale")
+            bool(idle and (pending or ((unknown or candidate) and not correction.get("candidate_stale"))))
         )
         self.tag_id_input.setEnabled(writable)
         self.window_size_input.setEnabled(writable and not populated)

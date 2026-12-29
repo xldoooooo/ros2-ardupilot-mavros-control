@@ -13,7 +13,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Iterable, TextIO
 
-from .config import PROJECT_ROOT
+from .config import PROJECT_ROOT, SIMULATION_DOMAIN_ID
 from .event_log import EventLog, LogLevel
 
 
@@ -169,6 +169,9 @@ class ProcessSupervisor:
             environment = build_sourced_environment(setup_files)
             if extra_environment:
                 environment.update(extra_environment)
+            # 跨进程组的仿真进程也要保留原工作区和管理者，不清理另一实例的活动子进程。
+            environment["ROS2_ARDUPILOT_STACK"] = f"ground:{PROJECT_ROOT}"
+            environment["ROS2_ARDUPILOT_SUPERVISOR"] = str(os.getpid())
             log_path = LOG_DIRECTORY / f"{name}.log"
             log_stream = None
             try:
@@ -527,28 +530,61 @@ class ProcessSupervisor:
                 for token in raw.split(b"\0")
                 if token
             ]
-            if not argv or not cls._is_related_argv(argv):
+            if not cls._is_related_argv(argv) or not cls._owns_residual(entry, argv):
                 continue
             matches.append((pid, " ".join(argv)))
         return sorted(matches)
 
+    @staticmethod
+    def _invocation(argv: list[str]) -> list[str]:
+        """识别 Python 脚本入口，不从编辑器或诊断程序的文件参数猜测进程。"""
+        if argv and re.fullmatch(r"python(?:3(?:\.\d+)?)?", Path(argv[0]).name):
+            return argv[1:]
+        return argv
+
+    @classmethod
+    def _owns_residual(cls, entry: Path, argv: list[str]) -> bool:
+        """优先使用管理者标记；旧进程只接受当前目录和仿真域的共同证据。"""
+        try:
+            fields = (entry / "environ").read_bytes().split(b"\0")
+            environment = dict(field.split(b"=", 1) for field in fields if b"=" in field)
+            marker = environment.get(b"ROS2_ARDUPILOT_STACK")
+            if marker is not None:
+                if marker != os.fsencode(f"ground:{PROJECT_ROOT}"):
+                    return False
+                owner = environment.get(b"ROS2_ARDUPILOT_SUPERVISOR", b"")
+                # 本实例已先清完受管组，仍可能存在组长早退后另建会话的子进程。
+                return owner.isdigit() and (int(owner) == os.getpid() or not cls._pid_alive(int(owner)))
+            if b"ONBOARD_WORKSPACE" in environment:
+                return False
+            if environment.get(b"ROS_DOMAIN_ID") != str(SIMULATION_DOMAIN_ID).encode():
+                return False
+            if (entry / "cwd").resolve(strict=True) != PROJECT_ROOT:
+                return False
+            program = Path(cls._invocation(argv)[0])
+            return (program.name not in cls._PROJECT_EXECUTABLES or program.parent == Path(".")
+                    or program.resolve().is_relative_to(PROJECT_ROOT))
+        except (OSError, ValueError):
+            return False
+
     @classmethod
     def _is_related_argv(cls, argv: list[str]) -> bool:
-        """基于 argv token 而非 shell 文本匹配，避免误杀包含关键词的诊断命令。"""
-        basenames = [Path(token).name for token in argv]
-        command_line = " ".join(argv)
-        if "ground_station.py" in basenames:
+        """仅按实际命令位置识别项目进程，归属由残留扫描另行核实。"""
+        argv = cls._invocation(argv)
+        if not argv:
             return False
-        if any(name in cls._PROJECT_EXECUTABLES for name in basenames):
+        executable = Path(argv[0]).name
+        command_line = " ".join(argv)
+        if executable in cls._PROJECT_EXECUTABLES:
             return True
 
-        if "sim_vehicle.py" in basenames and "GUID_OPTIONS=8" in command_line:
+        if executable == "sim_vehicle.py" and "GUID_OPTIONS=8" in argv:
             return True
-        if any(name in {"MAVProxy.py", "mavproxy.py"} for name in basenames):
+        if executable in {"MAVProxy.py", "mavproxy.py"}:
             return "127.0.0.1:5762" in command_line
-        if "mavros_node" in basenames:
-            return "fcu_url:=tcp://127.0.0.1:5762" in command_line
-        if any(name in {"rviz2", "robot_state_publisher"} for name in basenames):
+        if executable == "mavros_node":
+            return "fcu_url:=tcp://127.0.0.1:5762" in argv
+        if executable in {"rviz2", "robot_state_publisher"}:
             return any(
                 marker in command_line
                 for marker in (
@@ -558,7 +594,7 @@ class ProcessSupervisor:
                     "ground_station_waypoint_preview_rviz",
                 )
             )
-        if "arducopter" in basenames:
+        if executable == "arducopter":
             has_temporary_defaults = any(
                 token.startswith("/tmp/tmp") for token in argv
             )
@@ -569,21 +605,10 @@ class ProcessSupervisor:
             )
 
         # 只识别本项目独有的包；通用 MAVROS 还必须匹配本地 SITL 端点。
-        local_packages = {"guided_sim", "onboard_control"}
-        for index, name in enumerate(basenames):
-            if name != "ros2" or index + 2 >= len(argv):
-                continue
-            if (
-                argv[index + 1] in {"launch", "run"}
-                and argv[index + 2] in local_packages
-            ):
-                return True
-            if (
-                argv[index + 1] in {"launch", "run"}
-                and argv[index + 2] == "mavros"
-                and "fcu_url:=tcp://127.0.0.1:5762" in command_line
-            ):
-                return True
+        if executable == "ros2" and len(argv) >= 4 and argv[1] in {"launch", "run"}:
+            return argv[2] in {"guided_sim", "onboard_control"} or (
+                argv[2] == "mavros" and "fcu_url:=tcp://127.0.0.1:5762" in argv
+            )
         return False
 
     @staticmethod
@@ -678,19 +703,22 @@ class ProcessSupervisor:
     @classmethod
     def _terminate_pids(cls, pids: Iterable[int], errors: list[str]) -> None:
         """先 TERM 后 KILL 清理未被当前实例跟踪的历史残留 PID。"""
-        pending = cls._with_descendants(set(pids))
+        pending = {pid: cls._pid_birth(pid) for pid in cls._with_descendants(set(pids))}
         for signum, grace in ((signal.SIGTERM, 1.0), (signal.SIGKILL, 0.5)):
-            for pid in tuple(pending):
+            for pid, birth in tuple(pending.items()):
+                if birth is None or cls._pid_birth(pid) != birth:
+                    del pending[pid]
+                    continue
                 try:
                     os.kill(pid, signum)
                 except ProcessLookupError:
-                    pending.discard(pid)
+                    del pending[pid]
                 except OSError as exc:
                     errors.append(f"PID {pid}: {exc}")
-                    pending.discard(pid)
+                    del pending[pid]
             deadline = time.monotonic() + grace
             while pending and time.monotonic() < deadline:
-                pending = {pid for pid in pending if cls._pid_alive(pid)}
+                pending = {pid: birth for pid, birth in pending.items() if cls._pid_birth(pid) == birth}
                 time.sleep(0.05)
         for pid in sorted(pending):
             errors.append(f"PID {pid}: SIGKILL 后仍存活")
@@ -727,16 +755,22 @@ class ProcessSupervisor:
         return expanded
 
     @staticmethod
-    def _pid_alive(pid: int) -> bool:
-        """判断 PID 是否为非僵尸进程；僵尸已不再执行代码，不算运行残留。"""
+    def _pid_birth(pid: int) -> str | None:
+        """读取非僵尸进程的启动时钟，编号相同但时钟变化的进程不再属于清理目标。"""
         try:
             raw = Path(f"/proc/{pid}/stat").read_text(
                 encoding="utf-8", errors="replace"
             )
             fields = raw.rsplit(")", 1)[1].split()
-        except (FileNotFoundError, PermissionError, ProcessLookupError):
-            return False
-        return bool(fields) and fields[0] != "Z"
+            # /proc/PID/stat 第 22 项，进程名之后从第 3 项状态开始。
+            return fields[19] if fields[0] not in ("Z", "X") else None
+        except (OSError, IndexError):
+            return None
+
+    @classmethod
+    def _pid_alive(cls, pid: int) -> bool:
+        """判断 PID 是否仍有活动进程。"""
+        return cls._pid_birth(pid) is not None
 
     def _close_record(self, record: ManagedProcess) -> bool:
         """有界关闭日志；读取线程未退时绝不跨线程关闭其缓冲流。"""

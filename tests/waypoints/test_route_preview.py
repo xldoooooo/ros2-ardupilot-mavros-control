@@ -407,6 +407,29 @@ def test_sitl_missing_example_can_be_reloaded(preview, monkeypatch, tmp_path):
     assert set(preview.canvas.tags) == {7, 8} and not preview.canvas.tags_aligned
 
 
+def test_dictionary_preview_checks_all_usable_ids_without_hiding_legacy_rows(client):
+    """仅允许旧服务的完整集合或新服务的完整可识别子集，不能忽略合法码缺失。"""
+    tags = preview_tags.PreviewTags()
+    status = client.status.return_value["correction"]
+    mixed = _REPLY["csv"] + "587,1,2,3,0,0.2\n"
+    unsupported = "tag_id,x,y,z,yaw_deg,size_m\n587,1,2,3,0,0.2\n"
+    for csv, ids, expected in (
+        (mixed, [7, 8, 587], {7, 8, 587}), (mixed, [7, 8], {7, 8, 587}),
+        (mixed, [7], set()), (mixed, [], set()), (unsupported, [], {587}),
+    ):
+        tags.invalidate()
+        status["configured_tag_ids"] = ids
+        tags.refresh(_SAMPLE, "hardware", HARDWARE_DOMAIN_ID)
+        client.request_tags.call_args.kwargs["callback"]({**_REPLY, "csv": csv}, "")
+        tags.refresh(_SAMPLE, "hardware", HARDWARE_DOMAIN_ID)
+        assert set(tags.table) == expected
+        if not expected:
+            assert "不一致" in tags.reason
+        if not ids:
+            assert not tags.aligned
+    tags.close()
+
+
 def test_ground_tags_before_calibration_and_after_alignment(preview, client):
     """未起飞时按生效表 XY 画示意框，同一张表完成融合后切换实心样式。"""
     idle = replace(_SAMPLE, armed=False, calibration_job_id="", calibration_detail="")

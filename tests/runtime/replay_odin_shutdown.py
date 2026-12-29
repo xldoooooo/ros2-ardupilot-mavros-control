@@ -1,0 +1,246 @@
+"""Build the driver against an in-memory SDK and replay exits without OS signals or USB."""
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+
+import pytest
+
+pytestmark = pytest.mark.integration
+
+# Probe replacements and the SDK share the actual driver's translation unit.
+USB = """
+static const std::string scenario = std::getenv("ODIN_TEST_CASE");
+// Simulate the USB version check inside the attach callback.
+bool isUsb3OrHigher(const std::string&, const std::string&) {
+    if (scenario == "probe_error") throw std::runtime_error("unreadable USB version");
+    if (scenario == "signal_probe") signal_handler(SIGTERM);
+    return scenario != "usb2";
+}
+// Never inspect host devices.
+bool isUsbDevicePresent(const std::string&, const std::string&) { return false; }
+"""
+
+# Use the real main, callbacks and worker threads. Intercept shell commands at link time.
+SDK = r"""
+// Record the sequence even if the driver exits in the middle of a callback.
+static void event(const char* text) { std::fprintf(stderr, "SDK:%s\n", text); }
+// A process command is a test failure. Never execute it.
+extern "C" int __wrap_system(const char* cmd) { event(cmd); return -1; }
+// No process signals should be sent, including direct calls.
+extern "C" int __wrap_kill(pid_t, int) { event("kill"); return -1; }
+// Real ROS clients drive the service callbacks while all USB work stays in this fake SDK.
+static std::thread service_client;
+// Verify the SDK error on an in-flight call and the driver error on the next call.
+template<class Service>
+static bool service_error(const rclcpp::Node::SharedPtr& node, const char* name, int rc) {
+    const auto timeout = std::chrono::seconds(3);
+    auto client = node->create_client<Service>(name);
+    if (!client->wait_for_service(timeout)) return false;
+    auto request = client->async_send_request(std::make_shared<typename Service::Request>());
+    if (rclcpp::spin_until_future_complete(node, request, timeout) != rclcpp::FutureReturnCode::SUCCESS)
+        return false;
+    const auto response = request.get();
+    return !response->success && response->rc == rc;
+}
+// Report discovery events on a worker before the init call returns.
+int lidar_system_init(lidar_device_callback_t callback) {
+    event("init");
+    if (scenario == "init_error") return -1;
+    std::thread([&]() {
+        lidar_device_info_t device{};
+        device.initial_state = scenario == "busy" ? LIDAR_DEVICE_STREAMING : LIDAR_DEVICE_NOT_INITIALIZED;
+        try {
+            if (scenario != "waiting") callback(&device, true);
+        } catch (const std::exception&) {
+            // Detect an exception crossing the C callback boundary without crashing the test.
+            event("exception_escaped");
+            signal_handler(SIGTERM);
+        }
+        if (scenario == "detached" || scenario == "reconnect_busy") callback(&device, false);
+        if (scenario == "reconnect_busy") {
+            device.initial_state = LIDAR_DEVICE_STREAMING;
+            callback(&device, true);
+        }
+        if (scenario == "detach_command") {
+            // A previous transfer finishes after the command check, before the new worker starts.
+            g_command_file_path = "command.txt";
+            std::ofstream(g_command_file_path) << "set save_map 1\n";
+            g_map_transfer_thread = std::thread([&]() {
+                while (!g_map_transfer_in_progress.load()) std::this_thread::yield();
+                callback(&device, false);
+                event("detached");
+            });
+            process_command_file();
+            if (g_map_transfer_thread.joinable()) g_map_transfer_thread.join();
+            if (g_map_transfer_in_progress) event("transfer_stuck");
+        }
+        if (scenario == "stream" || scenario == "waiting" || scenario == "detached" ||
+            scenario == "detach_command" || scenario == "reentrant_close") {
+            signal_handler(SIGINT);
+            signal_handler(SIGTERM);
+        }
+        event("callback_returned");
+    }).join();
+    if (scenario == "detach_service") {
+        service_client = std::thread([]() {
+            auto node = std::make_shared<rclcpp::Node>("odin_shutdown_client");
+            if (service_error<odin_ros_driver::srv::GetAe>(node, "/odin1/get_ae", -23) &&
+                service_error<odin_ros_driver::srv::GetAwb>(node, "/odin1/get_awb", -100))
+                event("services_returned");
+            signal_handler(SIGTERM);
+        });
+    }
+    return 0;
+}
+// Block until the discovery thread has reported a disconnect inside the AE request.
+int lidar_get_ae_info(device_handle device, lidar_ae_info_t*) {
+    event(device ? "detach_ae" : "null_ae");
+    std::thread([]() {
+        lidar_device_info_t info{};
+        lidar_device_callback(&info, false);
+    }).join();
+    return -23;
+}
+// After the disconnect the next service must not call the SDK.
+int lidar_get_awb_info(device_handle, lidar_awb_info_t*) { event("stale_awb"); return 0; }
+// A persistent fake handle is sufficient for all SDK calls.
+int lidar_create_device(lidar_device_info_t*, device_handle* out) {
+    static int fake_device;
+    *out = &fake_device;
+    event("create");
+    return 0;
+}
+// Reproduce both incompatible firmware paths.
+int lidar_get_version(device_handle, lidar_fireware_version_t* version) {
+    *version = {};
+    if (scenario != "obsolete") version->soc_version.major = 1;
+    return scenario == "unreadable" ? -1 : 0;
+}
+// Fail after open to exercise synchronous close callbacks on the SDK discovery thread.
+int lidar_set_mode(device_handle, int) { return scenario == "reentrant_close" ? -1 : 0; }
+// No transfer should start after the associated device has detached.
+int lidar_save_map(device_handle device, const char*, const char*, uint32_t) {
+    event(device ? "stale_transfer" : "null_transfer");
+    return -1;
+}
+// Record stream ownership.
+int lidar_start_stream(device_handle, int, uint32_t&) { event("start"); return 0; }
+// Interrupt the final initialization stage before any new stream exists.
+int lidar_register_stream_callback(device_handle, lidar_data_callback_info_t) {
+    if (scenario == "signal_register") signal_handler(SIGTERM);
+    return 0;
+}
+// Force a failed stop so subsequent cleanup still needs to run.
+int lidar_stop_stream(device_handle, int) {
+    event("stop");
+    // An SDK may notify discovery during teardown. Don't deadlock its callback.
+    lidar_device_info_t device{};
+    lidar_device_callback(&device, false);
+    return -1;
+}
+// A stream callback must not outlive its owner.
+int lidar_unregister_stream_callback(device_handle) { event("unregister"); return 0; }
+// Only close a locally opened device.
+int lidar_close_device(device_handle) {
+    event("close");
+    if (scenario == "reentrant_close") {
+        lidar_device_info_t device{};
+        lidar_device_callback(&device, false);
+        event("close_returned");
+    }
+    return 0;
+}
+// Release the local handle.
+int lidar_destory_device(device_handle) {
+    event("destroy");
+    if (scenario == "reentrant_close") {
+        // Waiting for a callback on another thread must also be safe.
+        std::thread([]() {
+            lidar_device_info_t device{};
+            lidar_device_callback(&device, false);
+        }).join();
+        event("destroy_returned");
+    }
+    return 0;
+}
+// Release initialized SDK resources.
+int lidar_system_deinit() {
+    if (service_client.joinable()) service_client.join();
+    event("deinit");
+    return 0;
+}
+// Suppress SDK logging.
+void lidar_log_set_level(lidar_log_level_e) {}
+"""
+
+
+@pytest.fixture(scope="module")
+def driver(tmp_path_factory):
+    """Compile in a disposable source tree with no vendor library or real aircraft assets."""
+    root = tmp_path_factory.mktemp("odin_shutdown")
+    source = Path(__file__).resolve().parents[2] / "drivers/odin/src/odin_ros_driver"
+    package = root / "drivers/odin/src/odin_ros_driver"
+    package.mkdir(parents=True)
+    for name in ("src", "include", "srv"):
+        shutil.copytree(source / name, package / name)
+    shutil.copy(source / "package.xml", package)
+    (package / "CMakeLists.txt").write_text((source / "CMakeLists.txt").read_text() + """
+add_library(fake_sdk INTERFACE)
+target_link_options(host_sdk_sample PRIVATE -Wl,--wrap=system -Wl,--wrap=kill)
+""")
+    main = package / "src/host_sdk_sample.cpp"
+    body = main.read_text()
+    body = body[:body.index("bool isUsb3OrHigher(")] + USB + body[body.index(
+        "static bool convert_calib_to_cam_in_ex(", body.index("bool isUsbDevicePresent(")):]
+    assert "popen(" not in body and "/sys/bus" not in body
+    # Satisfy unrelated SDK setters with no-ops using their own declarations.
+    api = (package / "include/lidar_api.h").read_text()
+    stubs = {signature + " { return 0; }" for signature, name in
+             re.findall(r"^ *(int (lidar_\w+)\([^;]*?\));", api, re.MULTILINE) if name + "(" not in SDK}
+    main.write_text(body + SDK + "\n".join(sorted(stubs)))
+    (root / "project_configuration.py").touch()
+    profile = root / "config/aircraft/simulation"
+    (profile / "odin").mkdir(parents=True)
+    (profile / "odin/odom.yaml").write_text("register_keys: {custom_map_mode: 0}\n")
+    (profile / "odin_extrinsics.yaml").write_text(
+        "/**:\n  ros__parameters: {pitch_cam: 0, odin_x: 0, odin_y: 0, odin_z: 0}\n")
+    build = root / "build"
+    subprocess.run(["cmake", "-S", package, "-B", build, "-DBUILD_SYSTEM=ROS2",
+                    "-DLYD_HOST_API_LIB:STRING=fake_sdk", f"-DPython3_EXECUTABLE={sys.executable}"], check=True)
+    subprocess.run(["cmake", "--build", build, "--target", "host_sdk_sample",
+                    "odin_ros_driver__rosidl_typesupport_fastrtps_cpp",
+                    "odin_ros_driver__rosidl_typesupport_introspection_cpp", "--parallel"], check=True)
+    return build / "host_sdk_sample"
+
+
+@pytest.mark.parametrize(("scenario", "expected"), [
+    ("init_error", "init"),
+    ("usb2", "init callback_returned deinit"),
+    ("probe_error", "init callback_returned deinit"),
+    ("signal_probe", "init callback_returned deinit"),
+    ("signal_register", "init create callback_returned unregister close destroy deinit"),
+    ("unreadable", "init create callback_returned destroy deinit"),
+    ("obsolete", "init create callback_returned destroy deinit"),
+    ("busy", "init create callback_returned destroy deinit"),
+    ("waiting", "init callback_returned deinit"),
+    ("detached", "init create start callback_returned deinit"),
+    ("reconnect_busy", "init create start create callback_returned destroy deinit"),
+    ("detach_command", "init create start detached callback_returned deinit"),
+    ("detach_service", "init create start callback_returned detach_ae services_returned deinit"),
+    ("reentrant_close", "init create close close_returned destroy destroy_returned callback_returned deinit"),
+    ("stream", "init create start callback_returned stop unregister close destroy deinit"),
+])
+def test_local_shutdown(driver, tmp_path, scenario, expected):
+    """Repeated signals and callback errors must converge on one main-thread cleanup."""
+    env = dict(os.environ, ODIN_TEST_CASE=scenario, ODIN_CALIB_DIR=str(tmp_path))
+    env["LD_LIBRARY_PATH"] = os.pathsep.join([str(driver.parent), env["LD_LIBRARY_PATH"]])
+    result = subprocess.run([driver], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=15)
+    assert re.findall(r"SDK:([^\n]+)", result.stderr) == expected.split(), result.stderr
+    if scenario in {"stream", "waiting", "detached", "signal_probe", "signal_register",
+                    "detach_command", "detach_service", "reentrant_close"}:
+        assert result.returncode == 0, result.stderr
+    else:
+        assert result.returncode > 0, result.stderr

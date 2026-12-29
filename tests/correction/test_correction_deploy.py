@@ -10,6 +10,8 @@ import pytest
 from pathlib import Path
 from xml.etree import ElementTree
 
+from tests.support.stack_processes import stop_stack
+
 # Repository deployment and source boundaries under test.
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 CORRECTION_ROOT = PROJECT_ROOT / "correction_service"
@@ -138,6 +140,16 @@ def test_correction_unit_has_no_flight_service_dependency() -> None:
     assert "/mavros/cmd/arming" not in installer
 
 
+def test_correction_stop_preserves_shared_capture_and_foreign_readers(tmp_path):
+    """只退出本机修正节点与私有子进程，保持共享采集与其他工作区运行。"""
+    result, calls = stop_stack(CORRECTION_STOP, tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert calls[0] == "stop odin-correction.service"
+    assert sorted(calls[1:]) == sorted([
+        "-INT 11301", "-INT 11302", "-INT 11306", "-INT 11308", "-TERM 11308", "-KILL 11308",
+    ])
+
+
 def test_correction_root_launchers_are_independent_and_executable() -> None:
     """修正启停入口必须可独立运行，且不得扩大到其他机载服务。"""
     for path in (CORRECTION_START, CORRECTION_STOP):
@@ -163,9 +175,8 @@ def test_correction_root_launchers_are_independent_and_executable() -> None:
     assert "ROS_AUTOMATIC_DISCOVERY_RANGE" in start
     assert "correction_service is already running" in start
     assert 'systemctl stop "${SERVICE_NAME}"' in stop
-    assert "signal_targets INT" in stop
-    assert "signal_targets TERM" in stop
-    assert "signal_targets KILL" in stop
+    # 三种信号及接收进程由上面的隔离回放逐条核对。
+    assert 'stack_stop_processes correction "${WORKSPACE_ROOT}"' in stop
     assert "active extnav correction is unchanged" in stop
     combined = start + stop
     for forbidden in (

@@ -911,7 +911,7 @@ class EnvironmentInitializer:
             self._ros.disable_remote_logs()
             try:
                 if not self._ros.release_control(timeout=1.0):
-                    errors.append("控制租约释放确认超时")
+                    errors.append(self._ros.lease_error or "未确认控制租约释放")
             except Exception as exc:
                 errors.append(f"释放控制租约异常: {exc}")
             try:

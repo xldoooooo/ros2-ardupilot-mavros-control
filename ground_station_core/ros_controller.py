@@ -10,7 +10,7 @@ import time
 import uuid
 
 from . import command_results
-from .command_transport import CommandEndpoints, CommandTransport, check_line_protocol
+from .command_transport import CommandEndpoints, CommandTransport, check_confirmed_navigation, check_line_protocol
 from .config import (
     HARDWARE_DOMAIN_ID,
     INTERFACE_VERSION,
@@ -35,7 +35,7 @@ from .ros_session import RosSession
 from .service_telemetry import BackendTelemetry, VideoTelemetry
 from .vehicle_telemetry import StatusMonitor, VehicleTelemetry as _VehicleStateStore
 from .waypoint_io import RouteTag
-from .waypoint_submission import validate_tag_search, validate_waypoint_task
+from .waypoint_submission import hardware_tag_error, validate_tag_search, validate_waypoint_task
 # RViz 配置与仿真仍通过此入口引用预览话题、坐标系和变换。
 from .waypoint_preview import (
     MAP_PREVIEW_FRAME_ID, PREVIEW_FRAME_ID, VEHICLE_POSE_TOPIC, WAYPOINT_MARKERS_TOPIC,
@@ -97,6 +97,11 @@ class GroundStationRosController:
     def domain_id(self) -> int | None:
         """返回当前 ROS context 的 domain；未启动时返回 None。"""
         return self._session.domain_id
+
+    @property
+    def connection_generation(self) -> int:
+        """同域重建也须使旧请求和模态确认失效。"""
+        return self._session.generation
 
     @property
     def discovery_range(self) -> str:
@@ -207,19 +212,25 @@ class GroundStationRosController:
     def request_takeoff(
         self, altitude: float, strategy: object = 0,
         reference_generator: object = 0, tracking_controller: object = 0,
+        *, confirmed_navigation: tuple[str, str] | None = None,
+        confirmed_generation: int | None = None,
     ) -> int:
         """请求起飞并原子提交本次飞行锁定的策略及跟踪配置。"""
+        # 快照读取和参数转换都可能跨越同域重连，不能在入队时重新认领旧意图。
+        generation = self.connection_generation if confirmed_generation is None else confirmed_generation
         strategy_value = int(WaypointFlightStrategy(int(strategy)))
         generator_value = int(WaypointReferenceGenerator(int(reference_generator)))
         controller_value = int(WaypointTrackingController(int(tracking_controller)))
         if generator_value == WaypointReferenceGenerator.PLANNER_TRAJECTORY.value:
             raise ValueError("规划器带时间轨迹仅用于状态回读，不能作为起飞输入")
-        check_line_protocol(self.snapshot(), strategy_value)
+        snapshot = self.snapshot()
+        check_confirmed_navigation(snapshot, confirmed_navigation)
+        check_line_protocol(snapshot, strategy_value)
         return self._enqueue("takeoff", {
             "altitude": float(altitude), "strategy": strategy_value,
             "reference_generator": generator_value,
             "tracking_controller": controller_value,
-        })
+        }, confirmed_navigation=confirmed_navigation, connection_generation=generation)
 
     def request_reboot_fcu(self) -> int:
         """请求机载未解锁重启事务；服务端复核落地和待机条件。"""
@@ -237,9 +248,9 @@ class GroundStationRosController:
             raise ValueError("避障后端必须是 cpu 或 fpga")
         return self._enqueue("avoidance_backend", backend)
 
-    def request_land(self) -> int:
+    def request_land(self, *, confirmed_generation: int | None = None) -> int:
         """请求机载端切换 LAND。"""
-        return self._enqueue("land")
+        return self._enqueue("land", connection_generation=confirmed_generation)
 
     def request_set_rates(self) -> int:
         """请求机载 MAVROS 配置必要高频消息。"""
@@ -260,8 +271,12 @@ class GroundStationRosController:
         local_coordinates: bool = False,
         route_tags: dict[int, RouteTag] | None = None,
         tag_search: bool = False,
+        confirmed_navigation: tuple[str, str] | None = None,
+        confirmed_generation: int | None = None,
     ) -> int:
         """上传航点和起飞时锁定的三项配置，由机载端复核一致性。"""
+        # 同一次提交的航点、标记表和导航快照必须属于同一连接。
+        generation = self.connection_generation if confirmed_generation is None else confirmed_generation
         strategy_value = int(WaypointFlightStrategy(int(strategy)))
         generator_value = int(WaypointReferenceGenerator(int(reference_generator)))
         controller_value = int(WaypointTrackingController(int(tracking_controller)))
@@ -269,6 +284,7 @@ class GroundStationRosController:
             raise ValueError("规划器带时间轨迹仅用于状态回读，不能作为上传输入")
         records = tuple(waypoints)
         snapshot = self.snapshot()
+        check_confirmed_navigation(snapshot, confirmed_navigation)
         points = validate_waypoint_task(
             records, coordinate_frame=snapshot.navigation_frame,
             strategy=strategy_value, local_coordinates=local_coordinates,
@@ -284,6 +300,11 @@ class GroundStationRosController:
             raise ValueError("photoNo 数量必须与航点数量一致")
         tag_payload = {}
         search_enabled = validate_tag_search(snapshot, points, tag_search)
+        # 旧校准服务可能回传字典范围外的缓存 ID，下发整表前也要核验。
+        if self.domain_id == HARDWARE_DOMAIN_ID:
+            for point in points:
+                if point.is_calibration and (error := hardware_tag_error(point.calibration_tag_id)):
+                    raise ValueError(error)
         if route_tags:
             tag_payload = route_tag_payload(
                 points, route_tags, snapshot, hardware=self.domain_id == HARDWARE_DOMAIN_ID,
@@ -301,6 +322,8 @@ class GroundStationRosController:
                 "tag_search": search_enabled,
                 **tag_payload,
             },
+            confirmed_navigation=confirmed_navigation,
+            connection_generation=generation,
         )
 
     def publish_waypoint_preview(self, waypoints) -> bool:
@@ -313,12 +336,21 @@ class GroundStationRosController:
         """请求机载端向其本机 MAVROS 发布 GPS 原点。"""
         return self._enqueue("set_gp_origin", (latitude, longitude, altitude))
 
-    def _enqueue(self, name: str, argument=None) -> int:
+    def _enqueue(
+        self, name: str, argument=None, *, confirmed_navigation: tuple[str, str] | None = None,
+        connection_generation: int | None = None,
+    ) -> int:
         """为所有高层输入分配同一单调序号并投递给 ROS 线程。"""
+        if connection_generation is None:
+            connection_generation = self.connection_generation
         with self._ticket_lock:
             ticket = self._next_ticket
             self._next_ticket += 1
-        self._command_queue.put(CommandRequest(ticket, name, argument))
+            # 环境维护线程和界面可同时提交，取号和投递必须使用同一顺序。
+            self._command_queue.put(CommandRequest(
+                ticket, name, argument, confirmed_navigation,
+                connection_generation=connection_generation, queued_at=time.monotonic(),
+            ))
         self._events.debug("command", f"命令已排队：{name} (ticket={ticket})")
         return ticket
 
@@ -336,6 +368,7 @@ class GroundStationRosController:
         """新连接只复用客户端的队列、序号和结果，不继承在途请求。"""
         return CommandTransport(
             endpoints, source_id=self._source_id, tag_source=self._tag_source,
+            connection_generation=self.connection_generation,
             hardware=self.domain_id == HARDWARE_DOMAIN_ID, commands=self._command_queue,
             results=self._command_results, events=self._events, lease=self._lease,
             read_snapshot=self._state.snapshot, read_backend=self._backend.snapshot,

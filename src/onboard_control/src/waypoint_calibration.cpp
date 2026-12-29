@@ -415,7 +415,9 @@ void OnboardControlNode::stop_waypoint_calibration()
   }
   calibration_hold_.reset();
   calibration_.stop();
-  if (calibration_stop_client_->service_is_ready()) {
+  // An empty Stop targets any active job. Release alone retires our source and
+  // cancels its own work even if the claim or start reply never arrived.
+  if (!run.job.empty() && calibration_stop_client_->service_is_ready()) {
     auto request = std::make_shared<CalibrationStop::Request>();
     request->stamp = get_clock()->now();
     request->source_id = run.source;

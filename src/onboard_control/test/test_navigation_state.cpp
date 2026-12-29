@@ -48,7 +48,7 @@ TEST(NavigationState, DriverAndTfHaveIndependentAgeLimits)
   EXPECT_EQ(reason, "Odin 地图定位关系无效或超时");
 }
 
-TEST(NavigationState, InvalidTfDoesNotEraseArmedBaselineAndOnlyTheTickLatchesTransforms)
+TEST(NavigationState, InvalidTfDoesNotEraseArmedBaselineAndRefreshLatchesTransforms)
 {
   NavigationState state({}, now);
   time_now = NavigationState::Time{} + 10s;
@@ -105,6 +105,35 @@ TEST(NavigationState, ArmedIdentityAndRestartTakePrecedenceOverHold)
   EXPECT_FALSE(state.hold_seconds(now()));
   EXPECT_TRUE(state.driver_ready(now(), reason));
   EXPECT_EQ(reason, "odom 本地任务坐标");
+}
+
+/** Even malformed fields after a valid identity cannot mutate or refresh accepted state. */
+TEST(NavigationState, RejectedStatusDoesNotRenewOrReplaceTheFrame)
+{
+  NavigationState state({}, now);
+  const auto start = time_now = NavigationState::Time{} + 10s;
+  state.observe_status(map_status, ground);
+  state.observe_transform({}, Eigen::Vector3d::Zero(), std::nullopt, ground);
+  state.on_arm();
+  time_now += 2s;
+  std::string reason;
+  for (const std::string tail : {
+    R"("localized":false)", R"("tf_age_seconds":0)",
+    R"("localized":false,"connected":"yes","tf_age_seconds":0)",
+    R"("localized":1,"tf_age_seconds":0)", R"("localized":true,"tf_age_seconds":"0")"})
+  {
+    const std::string bad = R"({"mode":"odom","map_path":"","session_id":"next",)" + tail + "}";
+    EXPECT_THROW(state.observe_status(bad, armed), std::exception);
+    EXPECT_EQ(state.frame(), "map");
+    EXPECT_EQ(state.map(), "a");
+    EXPECT_TRUE(state.driver_ready(now(), reason)) << reason;
+  }
+  EXPECT_FALSE(state.driver_ready(start + 3s + 1ns, reason));
+  EXPECT_EQ(reason, "等待 Odin 重定位运行状态");
+  state.on_disarm();
+  state.observe_status(odom_status, ground);
+  EXPECT_TRUE(state.driver_ready(now(), reason));
+  EXPECT_EQ(state.frame(), "odom");
 }
 
 TEST(NavigationState, UnknownIdentityAndDisconnectedMapCannotPassAdmission)

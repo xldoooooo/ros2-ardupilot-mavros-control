@@ -3,9 +3,11 @@
 
 from __future__ import annotations
 
+import errno
 import logging
 import queue
 import signal
+import socket
 import sys
 import threading
 import time
@@ -47,6 +49,8 @@ from video_service.onboard_media import OnboardMedia
 VIDEO_INTERFACE_VERSION = "3.2"
 # 独立视频节点的固定 ROS 接口前缀。
 VIDEO_PREFIX = "/video_service"
+# 所有入口共享同一 Linux 抽象地址，异常退出也不留下锁文件。
+_VIDEO_INSTANCE = b"\0ros2-ardupilot-onboard-video"
 
 
 class OnboardVideoNode(Node):
@@ -403,6 +407,15 @@ def main() -> int:
             signal.default_int_handler(signo, frame)
 
     with ExitStack() as cleanup:
+        # 在创建 ROS 和媒体队列前互斥，直到本轮收尾完成才允许接手。
+        instance = cleanup.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM))
+        try:
+            instance.bind(_VIDEO_INSTANCE)
+        except OSError as exc:
+            if exc.errno != errno.EADDRINUSE:
+                raise
+            logging.error("本机已有独立机载视频服务正在运行或退出")
+            return 1
         for signo in stop_signals:
             previous = signal.signal(signo, request_stop)
             cleanup.callback(signal.signal, signo, previous)

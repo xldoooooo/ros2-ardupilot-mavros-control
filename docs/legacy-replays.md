@@ -103,7 +103,10 @@ legacy_isolated bash tests/run.sh --group shared-camera line-samples route-uploa
 legacy_isolated bash tests/run.sh --tests tests/upstream/test_inspection_feedback.py \
   tests/upstream/test_upstream_gui.py tests/upstream/test_upstream_countdown.py \
   tests/upstream/test_route_adapter.py -- -ra --tb=short
+legacy_isolated bash tests/run.sh --tests tests/flight/test_command_transport.py -- -k queue_wait -s
 ```
+
+G8 的 `queue_wait` 对照立即取件和人为积压，比较增量按序发送与假设丢弃过期反向增量后的差异。只使用内存端点，不能推断现场等待时间。每次 ROS 连接结束时，命令日志按类别汇总最后 512 次本地排队的中位数、95 分位和最大值。Tag 核验和服务响应另行计时，正常发送仍使用原顺序和网络有效期。
 
 按[首轮范围](legacy-cleanup-plan.md#本轮核验)复跑六组旧业务与校准包内用例，混合界面文件另跑。以下命令不包括 CTest。需要预览收集时在尾行 `verify` 后加 `--collect-only`。
 
@@ -153,6 +156,8 @@ legacy_isolated bash tests/run.sh --tests tests/flight/replay_odin.py tests/flig
 ```
 
 [发送顺序回放](../tests/flight/replay_output_order.py)临时编译 [RCL 探针](../tests/support/output_order.cpp)，核对抓拍、航线清空、进度或终态、姿态及校准中 LAND 的先后。它只观察本地发送入口，不能证明接收端顺序。
+
+调度修改另跑 `legacy_isolated bash tests/run.sh --tests tests/flight/test_flight_protection.py tests/flight/test_publish_isolation.py -- -s --tb=short`。F4 同步对照 State 的 DDS 时间、回调入口及拿锁时间。状态发送阻塞期间注入人工 LAND、第二个姿态发布者、单路与多路真实停发，核对请求时刻、末次姿态与恢复后的状态源戳。正在发送的一帧仍可能晚到，未发送的快照仅保留最新一帧。
 
 按同一份脚本比较两个提交。另查原地修改、间接回写与跨线程调度。时序同时记录发布源时间差和原生超期计数，注明同机负载。变更选测的 `--level unit` 识别直接声明 `pytestmark = pytest.mark.integration` 的整份回放，显式 `--tests` 仍交由 pytest 选取并保留其退出状态。
 
@@ -283,14 +288,18 @@ legacy_isolated bash tests/run.sh --tests tests/*/replay_*.py -- -s -ra --tb=sho
 
 | 入口 | 触发和观察 |
 | --- | --- |
-| [A、B、F1–F6](../tests/flight/replay_flight.py) | 延迟 GUIDED 回执、LAND 证据、接管与地图计时、残缺导航、终态、阻塞与真实断流、迟到心跳、落地证据中断。F1 是待评审的优先级假设 |
-| [C、D、G1](../tests/upstream/replay_station.py) | 内存报文经过收件、V5 与投影器。无效替换、切站、迟到回执、拒绝后人工按钮。D 只核对当前提示和人工处置入口 |
-| [G3、G7](../tests/waypoints/replay_confirmation.py) | 确认期间状态变化、换坐标系及 511/512/513 条后续进度。只用地面客户端队列，不启动 ROS 客户端线程 |
+| [A、B、F2–F6（已转常规）](../tests/flight/test_flight_protection.py) | 延迟 GUIDED 回执、LAND 证据、残缺导航、终态、状态发布阻塞与真实断流、过期心跳、落地证据中断。配合 `test_start_authority.py`、`test_flight_state.py` 和 `test_navigation_executor.py` 复测 |
+| [F1 与到点告警](../tests/flight/replay_flight.py) | 接管是否撤销地图倒计时仍需裁决，候选断言独立保留。另观察模式、恢复、降落、失权的重叠，以及到点告警后持续漂移、重新停稳与明确取消的抓拍和索引 |
+| [C、D、G1（已转常规）](../tests/upstream/test_station_routing.py) | 内存报文经过收件、V5 与投影器。无效替换、切站、同号异站、无 UUID 旧工具、迟到回执和拒绝后的人工处置入口 |
+| [G3、G7（已转常规）](../tests/waypoints/test_submission_confirmation.py) | 确认期间的状态、权限与导航变化，入队后换图及 511/512/513 条运动进度或 512 条悬停终态。使用地面客户端队列和内存端点，不启动 ROS 客户端线程 |
 | [E](../tests/flight/replay_calibration.py) | 分别暂停位置、速度和两路，检查超时前的中间进度和最终票据，保留正常与超出容差对照 |
-| [K1](../tests/correction/replay_ownership.py) | 分域捕获清理请求，再按两种顺序送到校准回调。采样和相机关闭，不能推断现场先后顺序 |
+| [K1（已转常规）](../tests/test_calibration_ownership.py) | `odometry-chain` 分域捕获拒绝独占、丢失独占或启动回执后的清理请求。没有 job ID 时只释放本来源。采样和相机关闭，不能推断现场先后顺序 |
 | [共享相机标定拒绝（已转常规）](../tests/correction/test_shared_camera.py) | 用真实 Unix 套接字固定请求和服务端拒绝的先后顺序，以 `MSG_PEEK` 确认原始诊断在接收缓冲区，未消费它 |
 | [M1（已转常规）](../tests/video/test_delivery_isolation.py) | 临时上传库、地面交付和进程替身。对照未绑定、跨机同号及独立票号 |
-| [机型选择](../tests/runtime/replay_configuration.py) | 临时选择文件分别交给 Python、Bash，检查所选路径以及非法输入能否被拒绝 |
+| [机型选择（已转常规）](../tests/runtime/test_aircraft_selector.py) | 临时选择文件分别交给 Python、Bash 和 Odin 直接入口，检查所选路径以及非法输入能否被拒绝 |
+| [Odin 退出和断开](../tests/runtime/replay_odin_shutdown.py) | 临时编译真实驱动与假 SDK，复测启动中断、重复退出、重入及设备断开。需要 ROS 2 开发环境，不启动实际驱动或打开设备 |
+
+复核降落时一起跑 [机载顺序](../tests/flight/test_flight_state.py) 和 [上位机投影](../tests/upstream/test_upstream_communication.py)。为保持已有消息布局，可靠进度使用 `飞控已回读 LAND，等待落地和解除武装`。改动时同步核对机载 `kLandConfirmed` 和地面 `_LAND_CONFIRMED`。服务只确认发送、快照显示上一拍 LAND 时均不报 07。只有可靠终态的旧端会延至成功补报。
 
 第二次主批复跑时，[原共享相机用例](../tests/correction/test_shared_camera.py)在 `mismatch.latest()` 偶发断管。原断言保留在常规回归。用下面的命令同时查看自然调度和固定顺序结果。测试只使用合成输入，不会启动真实相机。
 

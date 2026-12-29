@@ -12,7 +12,6 @@ readonly RUNTIME_HELPERS="$(cd -- "${SCRIPT_DIR}/../../.." && pwd -P)/scripts/li
 }
 # shellcheck disable=SC1090
 source "${RUNTIME_HELPERS}"
-source "${SCRIPT_DIR}/../../../scripts/lib/build_dependencies.bash"
 readonly GUIDED_SPARSE_PATH="/src/guided_interfaces/"
 # Keep ignore rules available so build outputs stay out of update's dirty-tree check.
 readonly GITIGNORE_SPARSE_PATH="/.gitignore"
@@ -376,6 +375,8 @@ readonly WORKSPACE_ROOT="$(resolve_workspace)"
 ROS_SETUP_RESOLVED="$(runtime_detect_ros_setup "${ONBOARD_ROS_DISTRO:-}")" || exit 1
 readonly ROS_SETUP_RESOLVED
 readonly ROS_DISTRO_RESOLVED="$(basename "$(dirname "${ROS_SETUP_RESOLVED}")")"
+# Bind distro-specific package names to the selected setup without changing the caller's ROS.
+ROS_DISTRO="${ROS_DISTRO_RESOLVED}" source "${SCRIPT_DIR}/../../../scripts/lib/build_dependencies.bash"
 readonly SMOKE_DOMAIN_ID="${ONBOARD_SMOKE_DOMAIN_ID:-${DEFAULT_SMOKE_DOMAIN_ID}}"
 
 case "${1:-}" in

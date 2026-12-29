@@ -7,7 +7,7 @@ source scripts/lib/project_config.bash
 project_config_load "$PWD"
 runtime_source_setup /opt/ros/jazzy/setup.bash
 runtime_source_setup install/local_setup.bash
-export PYTHONPATH="$PWD/correction_service:$PWD:${PYTHONPATH:-}"
+runtime_camera_pythonpath "$PWD"
 if [[ "${1:-}" == --check ]]; then
     command -v v4l2-ctl >/dev/null
     if ! command -v ffmpeg >/dev/null; then

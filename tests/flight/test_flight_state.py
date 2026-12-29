@@ -54,7 +54,7 @@ def test_late_guided_refusal_cannot_close_a_replacement_waypoint(avoidance_node)
 
 
 def test_land_retires_route_before_delivery_and_keeps_ticket_until_disarm(avoidance_node):
-    """A positive mode reply advances LAND, while disarm supplies the terminal result."""
+    """A mode reply advances LAND. These fixture streams report both disarm and touchdown."""
     from guided_interfaces.msg import CommandResult, ControlStatus
     from guided_interfaces.srv import FlightCommand
 
@@ -79,12 +79,135 @@ def test_land_retires_route_before_delivery_and_keeps_ticket_until_disarm(avoida
     assert h.results[-1].status == CommandResult.STATUS_RUNNING and not h.results[-1].final
     h.state.mode = "LAND"
     h.until(lambda: h.status[-1].autopilot_mode == "LAND")
+    # A separate reliable event ties readback to this ticket instead of the previous State.
+    h.until(lambda: any(r.sequence == land.sequence and not r.final and
+                        r.message == "飞控已回读 LAND，等待落地和解除武装" for r in h.results))
     h.state.armed = False
     h.until(lambda: not h.status[-1].armed and h.results[-1].final)
     assert h.status[-1].control_mode == ControlStatus.MODE_IDLE
     assert [(r.status, r.final) for r in h.results if r.sequence == land.sequence] == [
         (CommandResult.STATUS_RUNNING, False), (CommandResult.STATUS_RUNNING, False),
+        (CommandResult.STATUS_RUNNING, False),
         (CommandResult.STATUS_SUCCEEDED, True)]
+
+
+@pytest.mark.parametrize("event", [
+    "hover", "disconnect", "external", "no-mode", "ground-first", "boot", "mode-first", "refused",
+])
+def test_land_ends_once_even_if_mode_service_replies_late(avoidance_node, monkeypatch, event):
+    """A new ticket, a broken session or an external takeover must invalidate old LAND replies."""
+    from guided_interfaces.msg import CommandResult, ControlStatus
+    from guided_interfaces.srv import FlightCommand
+    from mavros_msgs.msg import ExtendedState
+
+    h = avoidance_node
+    reply, calls = _delay_mode_reply(h)
+    assert h.command(FlightCommand.Request.COMMAND_HOVER).accepted
+    h.until(lambda: h.attitudes and h.status[-1].controller_active)
+    request = h.request(FlightCommand)
+    request.command, request.ttl_ms = request.COMMAND_LAND, 3000
+    assert h.call(h.flight, request).accepted
+    h.until(lambda: calls == ["LAND"] and h.status[-1].control_mode == ControlStatus.MODE_LAND)
+
+    def finals():
+        """Observe this ticket even after ownership has moved elsewhere."""
+        return [r.status for r in h.results if r.sequence == request.sequence and r.final]
+
+    expected = CommandResult.STATUS_CANCELLED
+    if event == "hover":
+        assert h.command(FlightCommand.Request.COMMAND_HOVER).accepted
+        h.until(lambda: h.status[-1].controller_active)
+    elif event == "disconnect":
+        expected = CommandResult.STATUS_FAILED
+        h.state.connected = h.state.armed = False
+        h.until(lambda: not h.status[-1].fcu_connected)
+        h.state.connected, h.state.mode = True, "LAND"
+        h.until(lambda: h.status[-1].on_ground)
+    elif event == "no-mode":
+        # A disconnected or unrelated disarm cannot certify that LAND ran.
+        expected = CommandResult.STATUS_FAILED
+        h.state.armed = False
+        h.until(lambda: h.status[-1].on_ground)
+    else:
+        h.state.mode = "LAND"
+        h.until(lambda: h.status[-1].autopilot_mode == "LAND")
+        # An existing or external LAND alone cannot confirm dispatch of this new ticket.
+        confirmed = "飞控已回读 LAND，等待落地和解除武装"
+        assert not any(r.sequence == request.sequence and r.message == confirmed for r in h.results)
+        if event in ("mode-first", "refused"):
+            reply.set_result(event == "mode-first")
+            h.until(lambda: calls == ["LAND", "returned"])
+            if event == "mode-first":
+                expected = CommandResult.STATUS_SUCCEEDED
+                h.until(lambda: any(r.sequence == request.sequence and not r.final and
+                                    r.message == confirmed for r in h.results))
+                h.state.armed = False
+            else:
+                expected = CommandResult.STATUS_FAILED
+        elif event == "external":
+            h.state.mode = "LOITER"
+        elif event == "boot":
+            from mavros_msgs.msg import TimesyncStatus
+
+            # A new boot can appear online throughout and report a disarmed FCU on the ground.
+            expected = CommandResult.STATUS_FAILED
+            clock = h.node.create_publisher(TimesyncStatus, h.mavros + "/timesync_status", 10)
+            h.until(lambda: clock.get_subscription_count())
+            clock.publish(TimesyncStatus(remote_timestamp_ns=100_000_000_000))
+            h.spin(.1)
+            clock.publish(TimesyncStatus(remote_timestamp_ns=500_000_000))
+            h.spin(.2)
+            h.state.mode, h.state.armed = "STABILIZE", False
+            h.until(lambda: h.status[-1].on_ground and not h.status[-1].armed)
+        else:
+            expected = CommandResult.STATUS_SUCCEEDED
+            publish = h.pubs["extended_state"].publish
+            ground = ExtendedState(landed_state=ExtendedState.LANDED_STATE_ON_GROUND)
+            monkeypatch.setattr(h.pubs["extended_state"], "publish", lambda _: publish(ground))
+            h.spin(.25)
+            assert h.status[-1].armed and not finals()
+            h.state.armed = False
+    h.spin(.35)
+    if event not in ("mode-first", "refused"):
+        reply.set_result(False)
+    h.until(lambda: calls == ["LAND", "returned"])
+    h.spin(.35)
+    assert finals() == [expected]
+    if event in ("mode-first", "refused"):
+        assert sum(r.sequence == request.sequence and r.message == confirmed for r in h.results) == (
+            1 if event == "mode-first" else 0)
+    assert h.status[-1].controller_active == (event == "hover")
+    assert h.status[-1].control_mode != ControlStatus.MODE_LAND
+
+
+@pytest.mark.parametrize("avoidance_node", [{"land_confirmation_timeout_seconds": 10.}], indirect=True)
+@pytest.mark.parametrize("delivered", [False, True])
+def test_land_timeout_is_not_mode_confirmation(avoidance_node, delivered):
+    """No ACK and an ACK without a mode change both retire without resuming output or retrying."""
+    from guided_interfaces.msg import CommandResult, ControlStatus
+    from guided_interfaces.srv import FlightCommand
+
+    h = avoidance_node
+    reply, calls = _delay_mode_reply(h)
+    assert h.command(FlightCommand.Request.COMMAND_HOVER).accepted
+    h.until(lambda: h.attitudes and h.status[-1].controller_active)
+    assert h.command(FlightCommand.Request.COMMAND_LAND).accepted
+    h.until(lambda: calls == ["LAND"] and h.status[-1].control_mode == ControlStatus.MODE_LAND)
+    stopped = len(h.attitudes)
+    if delivered:
+        reply.set_result(True)
+        h.until(lambda: len([r for r in h.results if r.command == "land"]) == 2)
+    h.until(lambda: any(r.command == "land" and r.final for r in h.results), 12.)
+    if not delivered:
+        reply.set_result(True)
+    h.until(lambda: calls == ["LAND", "returned"])
+    h.spin(.3)
+    assert len(h.attitudes) == stopped and not h.status[-1].controller_active
+    assert h.status[-1].autopilot_mode == "GUIDED" and h.status[-1].control_mode == ControlStatus.MODE_IDLE
+    results = [r for r in h.results if r.command == "land"]
+    assert len(results) == 2 + int(delivered)
+    assert [r.status for r in results if r.final] == [CommandResult.STATUS_FAILED]
+    assert ("已发送" in results[-1].message) == delivered
 
 
 @pytest.mark.parametrize("avoidance_node", [{

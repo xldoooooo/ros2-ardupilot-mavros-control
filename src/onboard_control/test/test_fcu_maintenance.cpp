@@ -6,6 +6,7 @@
 #include <limits>
 #include <stdexcept>
 
+#include "onboard_control/fcu_session.hpp"
 #include "onboard_control/message_intervals.hpp"
 #include "onboard_control/origin_confirmation.hpp"
 #include "onboard_control/thrust_parameters.hpp"
@@ -19,6 +20,8 @@ using Admission = MessageIntervals::Admission;
 using Action = MessageIntervals::Action;
 constexpr auto yes = [] {return true;};
 constexpr auto no = [] {return false;};
+// Startup outside reboot recovery requires cache values only.
+constexpr auto no_events = [](std::string_view) {return false;};
 const auto start = MessageIntervals::Time{} + 10s;
 const CommandIdentity rates{"pilot", 7, "set_rates"};
 struct Clock
@@ -46,7 +49,8 @@ constexpr Point point{0., 0., 10.};
 const CommandIdentity origin_command{"pilot", 9, "set_gp_origin"};
 const Origin::Height unguarded{true, false, {}, {}, 0., 0., 0.5, 0.};
 const Origin::Height guarded{true, true, start, start, 0.25, 0.25, 0.5, 0.05};
-constexpr auto controls = [](const std::string & source) {return source == "pilot";};
+// Only tickets from the original pilot are admitted in these samples.
+constexpr auto controls = [](const CommandIdentity & command) {return command.source == "pilot";};
 }  // namespace
 
 TEST(MessageIntervals, ManualTicketJoinsOneRequiredChainAndOptionalFeedbackNeverBlocks)
@@ -60,15 +64,15 @@ TEST(MessageIntervals, ManualTicketJoinsOneRequiredChainAndOptionalFeedbackNever
     auto next = intervals.acknowledge(1, 1, yes);
     ASSERT_EQ(next.action, Action::kSend);
     EXPECT_EQ(next.stream.id, id);
-    EXPECT_FALSE(next.ticket);
+    EXPECT_TRUE(next.tickets.empty());
     EXPECT_FALSE(intervals.configured());
   }
   auto final = intervals.acknowledge(1, 1, yes);
   ASSERT_EQ(final.action, Action::kComplete);
   EXPECT_EQ(final.stream.id, 83U);
   EXPECT_EQ(final.stream.hz, 50.0F);
-  ASSERT_TRUE(final.ticket);
-  EXPECT_EQ(final.ticket->sequence, rates.sequence);
+  ASSERT_EQ(final.tickets.size(), 1U);
+  EXPECT_EQ(final.tickets.front().sequence, rates.sequence);
   EXPECT_TRUE(intervals.configured());
   EXPECT_EQ(intervals.request(rates), Admission::kConfigured);
   EXPECT_FALSE(intervals.start_automatic(start + 1h, yes));
@@ -81,7 +85,7 @@ TEST(MessageIntervals, OnlyRejectedAutomaticSetupNeedsRetryDelayAndResetDropsOld
   ASSERT_TRUE(intervals.start_automatic(start, yes));
   auto rejected = intervals.acknowledge(1, 1, no);
   EXPECT_EQ(rejected.action, Action::kRejected);
-  EXPECT_FALSE(rejected.ticket);
+  EXPECT_TRUE(rejected.tickets.empty());
   EXPECT_FALSE(intervals.start_automatic(start + 5s - 1ns, yes));
   EXPECT_TRUE(intervals.start_automatic(start + 5s, yes));
   EXPECT_FALSE(intervals.start_automatic(start + 1h, yes));
@@ -96,7 +100,8 @@ TEST(MessageIntervals, OnlyRejectedAutomaticSetupNeedsRetryDelayAndResetDropsOld
   EXPECT_EQ(intervals.request(rates), Admission::kJoin);
   rejected = intervals.acknowledge(2, 2, no);
   ASSERT_EQ(rejected.action, Action::kRejected);
-  ASSERT_TRUE(rejected.ticket);
+  ASSERT_EQ(rejected.tickets.size(), 1U);
+  EXPECT_EQ(rejected.tickets.front().sequence, rates.sequence);
   EXPECT_EQ(rejected.stream.id, 31U);
   EXPECT_EQ(intervals.request(rates), Admission::kStart);
 }
@@ -104,33 +109,59 @@ TEST(MessageIntervals, OnlyRejectedAutomaticSetupNeedsRetryDelayAndResetDropsOld
 TEST(ThrustParameters, StartupRequestsOnlyMissingNamesAndCountsOnlyDispatchedPulls)
 {
   Parameters params;
-  EXPECT_FALSE(params.priority(start, false, yes));
+  EXPECT_FALSE(params.priority(start, no_events, yes));
   params.connected(start);
-  EXPECT_FALSE(params.priority(start, false, no));
-  auto round = params.priority(start, false, yes);
+  EXPECT_FALSE(params.priority(start, no_events, no));
+  auto round = params.priority(start, no_events, yes);
   ASSERT_TRUE(round);
   EXPECT_EQ(round->number, 1U);
   EXPECT_STREQ(round->names[0], "GUID_OPTIONS");
   EXPECT_STREQ(round->names[1], "MOT_THST_HOVER");
   EXPECT_EQ(params.event("GUID_OPTIONS", std::int64_t{8}, observe, set_hover), Update::kNone);
-  EXPECT_FALSE(params.priority(start + 1s - 1ns, false, yes));
+  EXPECT_FALSE(params.priority(start + 1s - 1ns, no_events, yes));
   for (unsigned int i = 1; i <= 3; ++i) {
-    round = params.priority(start + i * 1s, false, yes);
+    round = params.priority(start + i * 1s, no_events, yes);
     ASSERT_TRUE(round);
     EXPECT_EQ(round->number, i + 1);
     EXPECT_EQ(round->names[0], nullptr);
     EXPECT_STREQ(round->names[1], "MOT_THST_HOVER");
   }
-  EXPECT_FALSE(params.priority(start + 4s, false, yes));
+  EXPECT_FALSE(params.priority(start + 4s, no_events, yes));
   EXPECT_FALSE(params.pull(no));
   EXPECT_THROW(params.pull([]() -> bool {throw std::runtime_error("send");}), std::runtime_error);
   EXPECT_TRUE(params.pull(yes));
   EXPECT_FALSE(params.pull(yes));
   params.reset(start);
   EXPECT_TRUE(params.pull(yes));
-  EXPECT_TRUE(params.priority(start + 10s, false, yes));
+  EXPECT_TRUE(params.priority(start + 10s, no_events, yes));
   params.reset(start);
-  EXPECT_FALSE(params.priority(start + 10s + 1ns, false, yes));
+  EXPECT_FALSE(params.priority(start + 10s + 1ns, no_events, yes));
+}
+
+/** A cache read must not spend recovery rounds without asking for the missing ParamEvents. */
+TEST(ThrustParameters, VerifiedCacheDoesNotReplaceBootEvents)
+{
+  Parameters params;
+  params.reset(start);
+  Clock::time = start + 2s;
+  const auto revision = params.start_check(Clock::time, 2.0, yes);
+  ASSERT_TRUE(revision);
+  ASSERT_EQ(params.complete_check(*revision, true, yes, decode, set_hover), Update::kVerified);
+  FcuSession<Point, Clock> session;
+  session.observe_clock(100000000000ULL);
+  ASSERT_TRUE(session.observe_clock(500000000ULL));
+  const auto missing = [&session](std::string_view name) {return session.needs_event(name);};
+  auto round = params.priority(Clock::time, missing, yes);
+  ASSERT_TRUE(round);
+  EXPECT_STREQ(round->names[0], "GUID_OPTIONS");
+  EXPECT_STREQ(round->names[1], "MOT_THST_HOVER");
+  session.observe_parameter("GUID_OPTIONS");
+  round = params.priority(Clock::time + 1s, missing, yes);
+  ASSERT_TRUE(round);
+  EXPECT_EQ(round->names[0], nullptr);
+  EXPECT_STREQ(round->names[1], "MOT_THST_HOVER");
+  session.observe_parameter("MOT_THST_HOVER");
+  EXPECT_FALSE(params.priority(Clock::time + 2s, missing, yes));
 }
 
 TEST(ThrustParameters, EventTypeErrorsRevokeOneValueAndOnlyTypedEventsProvideRecoveryEvidence)
@@ -241,7 +272,7 @@ TEST(OriginConfirmation, RealEchoWinsAfterDeadlineAndUnguardedRequestsSkipAuthor
   Origin origin;
   Clock::time = start;
   int calls = 0;
-  auto lease = [&calls](const std::string &) {++calls; return false;};
+  auto lease = [&calls](const CommandIdentity &) {++calls; return false;};
   auto tick = [&](Clock::time_point now) {
       return origin.tick(now, unguarded, true, true, lease, no);
     };
@@ -320,12 +351,33 @@ TEST(OriginConfirmation, GuardedWriteWaitsForGroundAndSendsOnceUntilDisconnect)
   EXPECT_EQ(failed, 1);
 }
 
+/** Reacquiring with the same source must not resurrect a pending origin write. */
+TEST(OriginConfirmation, GuardedWriteCarriesItsAdmittingGrant)
+{
+  Origin origin;
+  Clock::time = start;
+  auto ticket = origin_command;
+  ticket.lease_generation = 1;
+  ASSERT_EQ(origin.request(ticket, point, guarded, false, yes).action, Outcome::kQueued);
+  ASSERT_EQ(origin.tick(start, guarded, false, false, controls, yes).action, Outcome::kWait);
+  auto height = guarded;
+  height.local_time = height.external_time = start + 500ms;
+  const auto new_grant = [](const CommandIdentity & command) {
+      return controls(command) && command.lease_generation == 2;
+    };
+  const auto result = origin.tick(start + 500ms, height, false, false, new_grant, yes);
+  EXPECT_EQ(result.action, Outcome::kFailed);
+  EXPECT_FALSE(result.write);
+  EXPECT_EQ(result.command.lease_generation, ticket.lease_generation);
+  EXPECT_FALSE(origin.active());
+}
+
 TEST(OriginConfirmation, GuardCancellationPrecedesGroundTimeoutAndDoesNotRenewAuthority)
 {
   Origin origin;
   Clock::time = start;
   int probes = 0;
-  auto lease = [&](const std::string &) {++probes; return false;};
+  auto lease = [&](const CommandIdentity &) {++probes; return false;};
   auto ground = [&] {++probes; return false;};
   EXPECT_EQ(origin.tick(start, guarded, false, false, lease, ground).action, Outcome::kWait);
   EXPECT_EQ(probes, 0);

@@ -1398,7 +1398,8 @@ def test_tag_search_is_one_shot_and_displays_motion(tmp_path) -> None:
         assert "前后净空" in prompts[-1]
         for text in (prompts[-1], panel.tag_search.toolTip()):
             assert "1.00 m" in text and "1.12 m" in text
-        assert send.call_args.args[0] == points and send.call_args.kwargs == {"tag_search": True}
+        assert send.call_args.args[0] == points
+        assert send.call_args.kwargs == {"tag_search": True, "confirmed_navigation": ("odom", "")}
         assert not panel.tag_search.isChecked() and not panel.tag_search.isEnabled()
         for phase, text in (("enroute", "途中观察"), ("observe", "入点观察"), ("backward", "向后寻码"),
                             ("braking", "寻码制动"), ("recheck", "停车复核"), ("forward", "向前寻码"),

@@ -29,6 +29,28 @@ def failure_summary(detail: str, phase: str) -> str:
     return "巡检未完成"
 
 
+def operator_feedback(snapshot: VehicleSnapshot, detail: str, *, pending: bool = False) -> str:
+    """用当前快照提示操作员核对事项，持权方和详细原因只留在地面站。"""
+    status = "巡检结果未知" if pending else "巡检已中断"
+    if not snapshot.onboard_available or not snapshot.connected:
+        action = "飞行状态未知，请核对连接"
+    elif not snapshot.armed:
+        action = "请核对机载进度" if pending else "未武装"
+    else:
+        mode = snapshot.active_mode
+        if mode is FlightMode.FAILSAFE or (mode is FlightMode.LAND and snapshot.failsafe_reason):
+            action = "请核对机载保护"
+        elif mode is FlightMode.KEYBOARD or (mode is FlightMode.IDLE and "模式被外部切换" in snapshot.failsafe_reason):
+            action = "请核对人工接管"
+        elif not snapshot.control_authority:
+            action = "请确认接管方"
+        else:
+            action = "请核对机载进度" if pending else "请人工核对飞行状态"
+        owner = snapshot.lease_owner if snapshot.lease_active else ""
+        action = f"{action} · {mode.value} · 持权 {owner or '无'}"
+    return f"{status}，{action}" + (f" · {detail}" if detail else "")
+
+
 @dataclass(frozen=True)
 class Failure:
     """0D 只携带固定摘要。详细原因留给本地日志。"""
@@ -48,6 +70,11 @@ class InspectionState:
     route_error: str = ""
     point_indexes: tuple[int, ...] = ()
     photo_nos: tuple[str, ...] = ()
+
+    def accepts_execution(self, command: UpstreamCommand) -> bool:
+        """03 可以选本地草稿，但不能认领另一来源的 02。"""
+        staged = self.command
+        return not staged or staged.command_no != "02" or staged.origin == command.origin
 
     def mapping(self, count: int) -> tuple[tuple[int, ...], tuple[str, ...]]:
         """适配副本使用自己的点号和照片，否则按编辑表长度分别检查。"""
@@ -94,7 +121,8 @@ class Inspection:
         current = self._state.command
         if command.command_no == "02":
             return Failure(command, "航线未被接受", detail, False)
-        if command.command_no == "03" and current and current.command_no == "02":
+        if (command.command_no == "03" and current and current.command_no == "02"
+                and self._state.accepts_execution(command)):
             self.execute(command)
             return self.fail("航点检查未通过" if "预检失败" in detail else "起飞检查未通过", detail)
         return None

@@ -24,6 +24,8 @@ namespace
 
 // 3.8 adds an opt-in, mutually verified Tag search capability.
 constexpr char kInterfaceVersion[] = "3.8";
+// Fixed reliable progress text shared with V5. Only after both dispatch and FCU readback.
+constexpr char kLandConfirmed[] = "飞控已回读 LAND，等待落地和解除武装";
 constexpr std::size_t kMaximumWaypoints = 256;
 constexpr double kPi = 3.14159265358979323846;
 // Preserve the existing 20 m takeoff limit as an actual climb, not a task-frame Z limit.
@@ -55,18 +57,28 @@ bool finite_waypoint(const guided_interfaces::msg::Waypoint & waypoint)
 
 }  // namespace
 
+/** Validate physical and timing limits before constructing the flight interfaces. */
 OnboardControlNode::OnboardControlNode(const rclcpp::NodeOptions & options)
 : Node("onboard_control_node", options),
   controller_parameters_(),
   controller_(controller_parameters_)
 {
-  control_frequency_hz_ = declare_parameter<double>("control_frequency", 100.0);
-  status_frequency_hz_ = declare_parameter<double>("status_frequency", 10.0);
-  pose_timeout_seconds_ = declare_parameter<double>("pose_timeout_seconds", 0.5);
+  // Clamp intervals must stay ordered. Zero is useful for disabling lead or the disturbance estimate.
+  const auto limit = [this](const char * name, double fallback, bool allow_zero = false) {
+      const double value = declare_parameter<double>(name, fallback);
+      if (!std::isfinite(value) || value < 0.0 || (!allow_zero && value == 0.0)) {
+        throw std::invalid_argument(std::string(name) +
+          (allow_zero ? " must be finite and nonnegative" : " must be finite and positive"));
+      }
+      return value;
+    };
+  control_frequency_hz_ = limit("control_frequency", 100.0);
+  status_frequency_hz_ = limit("status_frequency", 10.0);
+  pose_timeout_seconds_ = limit("pose_timeout_seconds", 0.5);
   origin_height_tolerance_m_ = declare_parameter<double>("origin_height_tolerance_m", 0.0);
-  state_timeout_seconds_ = declare_parameter<double>("state_timeout_seconds", 2.0);
+  state_timeout_seconds_ = limit("state_timeout_seconds", 2.0);
   fcu_parameter_check_initial_delay_seconds_ =
-    declare_parameter<double>("fcu_parameter_check_initial_delay_seconds", 2.0);
+    limit("fcu_parameter_check_initial_delay_seconds", 2.0);
   priority_parameter_reads_ = declare_parameter<bool>("priority_parameter_reads", true);
   parameter_request_topic_ = declare_parameter<std::string>(
     "parameter_request_topic", "/uas1/mavlink_sink");
@@ -78,11 +90,11 @@ OnboardControlNode::OnboardControlNode(const rclcpp::NodeOptions & options)
     throw std::invalid_argument("parameter request target IDs must be in [1, 255]");
   }
   link_loss_land_timeout_seconds_ =
-    declare_parameter<double>("link_loss_land_timeout_seconds", 10.0);
-  takeoff_timeout_seconds_ = declare_parameter<double>("takeoff_timeout_seconds", 45.0);
+    limit("link_loss_land_timeout_seconds", 10.0);
+  takeoff_timeout_seconds_ = limit("takeoff_timeout_seconds", 45.0);
   minimum_takeoff_rise_m_ = declare_parameter<double>("minimum_takeoff_rise_m", 0.2);
   land_confirmation_timeout_seconds_ =
-    declare_parameter<double>("land_confirmation_timeout_seconds", 120.0);
+    limit("land_confirmation_timeout_seconds", 120.0);
   waypoint_tolerance_ = declare_parameter<double>("waypoint_tolerance", 0.3);
   waypoint_hold_seconds_ = declare_parameter<double>("waypoint_hold_seconds", 1.0);
   avoidance_wait_timeout_seconds_ = declare_parameter<double>("avoidance_wait_timeout_seconds", 15.0);
@@ -103,12 +115,12 @@ OnboardControlNode::OnboardControlNode(const rclcpp::NodeOptions & options)
   std::random_device random;
   avoidance_controller_session_ = std::to_string(random()) + "-" +
     std::to_string(random()) + "-" + std::to_string(SteadyClock::now().time_since_epoch().count());
-  max_velocity_xy_ = declare_parameter<double>("max_velocity_xy", 1.5);
-  max_velocity_z_ = declare_parameter<double>("max_velocity_z", 0.8);
-  max_yaw_rate_ = declare_parameter<double>("max_yaw_rate", 1.0);
+  max_velocity_xy_ = limit("max_velocity_xy", 1.5);
+  max_velocity_z_ = limit("max_velocity_z", 0.8);
+  max_yaw_rate_ = limit("max_yaw_rate", 1.0);
   reference_generator_parameters_.max_yaw_rate = max_yaw_rate_;
-  max_reference_error_xy_ = declare_parameter<double>("max_reference_error_xy", 0.8);
-  max_reference_error_z_ = declare_parameter<double>("max_reference_error_z", 0.5);
+  max_reference_error_xy_ = limit("max_reference_error_xy", 0.8, true);
+  max_reference_error_z_ = limit("max_reference_error_z", 0.5, true);
   waypoint_start_speed_tolerance_ =
     declare_parameter<double>("waypoint_start_speed_tolerance", 0.20);
   waypoint_start_retry_interval_seconds_ =
@@ -133,14 +145,11 @@ OnboardControlNode::OnboardControlNode(const rclcpp::NodeOptions & options)
   controller_parameters_.zeta_z = declare_parameter<double>("hover_zeta_z", 0.6);
   controller_parameters_.observer_xy = declare_parameter<double>("dob_L_xy", 1.5);
   controller_parameters_.observer_z = declare_parameter<double>("dob_L_z", 0.6);
-  controller_parameters_.hover_throttle =
-    declare_parameter<double>("hover_throttle", 0.39);
-  controller_parameters_.thrust_ratio = declare_parameter<double>("thrust_ratio", 2.5);
-  controller_parameters_.gravity = declare_parameter<double>("gravity", 9.8);
-  controller_parameters_.max_acceleration_xy =
-    declare_parameter<double>("max_acceleration_xy", 4.0);
-  controller_parameters_.max_acceleration_z =
-    declare_parameter<double>("max_acceleration_z", 4.0);
+  controller_parameters_.hover_throttle = limit("hover_throttle", 0.39);
+  controller_parameters_.thrust_ratio = limit("thrust_ratio", 2.5);
+  controller_parameters_.gravity = limit("gravity", 9.8);
+  controller_parameters_.max_acceleration_xy = limit("max_acceleration_xy", 4.0);
+  controller_parameters_.max_acceleration_z = limit("max_acceleration_z", 4.0);
   // A bad optional slew setting disables that axis without blocking the flight stack.
   const auto jerk_limit = [this](const char * name, double fallback) {
     const double value = declare_parameter<double>(name, fallback);
@@ -157,12 +166,16 @@ OnboardControlNode::OnboardControlNode(const rclcpp::NodeOptions & options)
     declare_parameter<bool>("jerk_limit_modes.avoidance", true),
     declare_parameter<bool>("jerk_limit_modes.obstacle_hover", false)}};
   failsafe_hold_output_jerk_ = declare_parameter<bool>("jerk_limit_modes.failsafe_hold", false);
-  controller_parameters_.max_disturbance =
-    declare_parameter<double>("max_disturbance", 3.0);
-  const double max_tilt_degrees = declare_parameter<double>("max_tilt_degrees", 25.0);
+  controller_parameters_.max_disturbance = limit("max_disturbance", 3.0, true);
+  const double max_tilt_degrees = limit("max_tilt_degrees", 25.0);
+  if (max_tilt_degrees >= 90.0) {
+    throw std::invalid_argument("max_tilt_degrees must be less than 90");
+  }
   controller_parameters_.max_tilt_rad = max_tilt_degrees * kPi / 180.0;
-  controller_parameters_.min_total_acceleration_z =
-    declare_parameter<double>("min_total_acceleration_z", 2.0);
+  controller_parameters_.min_total_acceleration_z = limit("min_total_acceleration_z", 2.0);
+  if (controller_parameters_.min_total_acceleration_z > controller_parameters_.gravity) {
+    throw std::invalid_argument("min_total_acceleration_z exceeds gravity at hover");
+  }
 
   // 轨迹控制拥有独立低带宽增益，但继续共用推力映射与绝对安全限幅。
   trajectory_controller_parameters_ = controller_parameters_;
@@ -233,16 +246,13 @@ OnboardControlNode::OnboardControlNode(const rclcpp::NodeOptions & options)
   s_curve.max_jerk_z = declare_parameter<double>("s_curve_max_jerk_z", 0.08);
 
   if (control_frequency_hz_ < 20.0 || control_frequency_hz_ > 400.0 ||
-    status_frequency_hz_ <= 0.0 || pose_timeout_seconds_ <= 0.0 ||
     !std::isfinite(origin_height_tolerance_m_) || origin_height_tolerance_m_ < 0.0 ||
     fcu_parameter_check_initial_delay_seconds_ < 0.1 ||
     fcu_parameter_check_initial_delay_seconds_ > 60.0 ||
-    link_loss_land_timeout_seconds_ <= 0.0 ||
     !std::isfinite(minimum_takeoff_rise_m_) || minimum_takeoff_rise_m_ <= 0.0 ||
     minimum_takeoff_rise_m_ > kMaximumTakeoffRiseMeters ||
     land_confirmation_timeout_seconds_ < 10.0 ||
-    land_confirmation_timeout_seconds_ > 600.0 || max_velocity_xy_ <= 0.0 ||
-    max_velocity_z_ <= 0.0 || !std::isfinite(waypoint_tolerance_) ||
+    land_confirmation_timeout_seconds_ > 600.0 || !std::isfinite(waypoint_tolerance_) ||
     waypoint_tolerance_ <= 0.0 || !std::isfinite(waypoint_hold_seconds_) ||
     waypoint_hold_seconds_ < 0.0 || !std::isfinite(waypoint_start_speed_tolerance_) ||
     waypoint_start_speed_tolerance_ <= 0.0 ||
@@ -254,7 +264,6 @@ OnboardControlNode::OnboardControlNode(const rclcpp::NodeOptions & options)
     waypoint_arrival_retry_interval_seconds_ <= 0.0 ||
     waypoint_arrival_failure_limit_ < 1 ||
     !std::isfinite(max_clock_skew_seconds) || max_clock_skew_seconds <= 0.0 ||
-    controller_parameters_.hover_throttle <= 0.0 ||
     controller_parameters_.hover_throttle >= 1.0 || controller_parameters_.thrust_ratio <= 1.0)
   {
     throw std::invalid_argument("机载控制参数超出安全范围");
@@ -292,7 +301,7 @@ OnboardControlNode::OnboardControlNode(const rclcpp::NodeOptions & options)
 
   state_subscription_ = create_subscription<mavros_msgs::msg::State>(
     mavros_prefix_ + "/state", rclcpp::QoS(10).reliable(),
-    std::bind(&OnboardControlNode::on_fcu_state, this, std::placeholders::_1));
+    std::bind(&OnboardControlNode::on_fcu_state, this, std::placeholders::_1, std::placeholders::_2));
   extended_state_subscription_ = create_subscription<mavros_msgs::msg::ExtendedState>(
     mavros_prefix_ + "/extended_state", rclcpp::QoS(10).reliable(),
     std::bind(&OnboardControlNode::on_extended_state, this, std::placeholders::_1));
@@ -385,8 +394,9 @@ OnboardControlNode::OnboardControlNode(const rclcpp::NodeOptions & options)
   takeoff_client_ = create_client<mavros_msgs::srv::CommandTOL>(mavros_prefix_ + "/cmd/takeoff");
   message_interval_client_ = create_client<mavros_msgs::srv::MessageInterval>(
     mavros_prefix_ + "/set_message_interval");
-  fcu_parameter_client_ = std::make_shared<rclcpp::AsyncParametersClient>(
-    this, mavros_prefix_ + "/param");
+  // A direct GetParameters client exposes each request ID for cancellation on session loss.
+  fcu_parameter_client_ = create_client<rcl_interfaces::srv::GetParameters>(
+    mavros_prefix_ + "/param/get_parameters");
   fcu_parameter_pull_client_ = create_client<mavros_msgs::srv::ParamPull>(
     mavros_prefix_ + "/param/pull");
   // volatile 不接收旧 transient 历史；参数事件独立于可能阻塞整表同步的服务回调。
@@ -410,7 +420,15 @@ OnboardControlNode::OnboardControlNode(const rclcpp::NodeOptions & options)
   control_timer_ = create_wall_timer(
     control_period, std::bind(&OnboardControlNode::control_tick, this),
     control_callback_group_);
-  status_timer_ = create_wall_timer(status_period, std::bind(&OnboardControlNode::status_tick, this));
+  // A one-shot callback on the existing executor isolates only DDS. The regular timer must
+  // keep checking publisher conflicts and running maintenance even while a write is stalled.
+  status_callback_group_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+  status_send_timer_ = create_wall_timer(
+    std::chrono::microseconds(1), std::bind(&OnboardControlNode::publish_pending_status, this),
+    status_callback_group_);
+  status_send_timer_->cancel();
+  status_timer_ = create_wall_timer(
+    status_period, std::bind(&OnboardControlNode::status_tick, this));
   initialize_control_diagnostics();
   initialize_tracking_diagnostics();
 
@@ -421,11 +439,14 @@ OnboardControlNode::OnboardControlNode(const rclcpp::NodeOptions & options)
     video_prefix_.c_str());
 }
 
-void OnboardControlNode::on_fcu_state(const mavros_msgs::msg::State::SharedPtr message)
+/** Measure State delivery and handle FCU transitions without inferring touchdown offline. */
+void OnboardControlNode::on_fcu_state(
+  const mavros_msgs::msg::State::SharedPtr message, const rclcpp::MessageInfo & info)
 {
-  // 只记录实际状态变化，避免按遥测频率写日志。
+  const auto entered = SteadyClock::now();
   std::lock_guard<std::recursive_mutex> execution_lock(execution_mutex_);
   std::lock_guard<std::recursive_mutex> lock(mutex_);
+  record_receive(state_diagnostic_, info, message->header.stamp, entered, SteadyClock::now());
   const auto edge = fcu_.observe_state(message->connected, message->armed, message->mode);
   const auto & state = fcu_.state();
   if (edge.changed) {
@@ -437,13 +458,18 @@ void OnboardControlNode::on_fcu_state(const mavros_msgs::msg::State::SharedPtr m
   }
   if (edge.armed) {
     navigation_.on_arm();
+    if (flight_.task() == ActiveTask::kLand) {
+      finish_land(guided_interfaces::msg::CommandResult::STATUS_FAILED,
+        "上次降落尚未确认，飞行器已重新武装");
+    }
   }
   if (!state.connected) {
-    if (edge.disconnected) {fcu_session_.invalidate_session();}
+    if (edge.disconnected) {invalidate_fcu_session(edge.disarmed);}
     fcu_.forget_landing_on_disconnect();
+    cancel_parameter_read();
     thrust_parameters_.reset();
     // Message intervals are runtime FCU state and must be re-applied after reconnection.
-    message_intervals_.reset();
+    stop_message_rates("飞控连接中断，消息频率配置未确认", true);
     fcu_.invalidate_battery();
     // 已知断线时不得用 MAVROS 上一条 FCU 会话的 transient 缓存确认请求。
     origin_confirmation_.disconnected(edge.disconnected, [this](const CommandIdentity & command) {
@@ -462,33 +488,39 @@ void OnboardControlNode::on_fcu_state(const mavros_msgs::msg::State::SharedPtr m
   if (edge.disarmed) {
     navigation_.on_disarm();
     waypoint_task_.discard_source();
-    avoidance_land_latched_ = false;
-    if (avoidance_land_service_request_) {
-      set_mode_client_->remove_pending_request(*avoidance_land_service_request_);
-      avoidance_land_service_request_.reset();
-    }
-    ++avoidance_land_request_generation_;
-    fcu_.clear_airborne_after_disarm();
-    publish_video_control(false, "onboard-flight", "飞行器已解除武装");
     const auto completed = flight_.begin_disarm();
-    release_task_state(TaskExit::kDisarmed);
+    release_task_state(TaskExit::kDisarmed, state.connected ?
+      "飞行器已解除武装，任务中断" : "飞控已断联，机载任务中断，飞行状态未知");
     link_loss_started_.reset();
     failsafe_land_requested_ = false;
-    set_status_message("飞行器已解除武装，机载控制回到待机");
-    if (completed.task == ActiveTask::kLand) {
-      publish_result(
-        completed.command, guided_interfaces::msg::CommandResult::STATUS_SUCCEEDED, true,
-        "飞行器已解除武装，已确认降落完成");
+    if (completed.task != ActiveTask::kLand) {
+      set_status_message(state.connected ? "飞行器已解除武装，机载控制回到待机" :
+        "飞控已断联，机载控制停止，飞行状态未知");
     }
   }
+  update_land_confirmation();
 }
 
+/** ExtendedState is also the source of video handover and continuous ground evidence. */
 void OnboardControlNode::on_extended_state(
   const mavros_msgs::msg::ExtendedState::SharedPtr message)
 {
   std::lock_guard<std::recursive_mutex> execution_lock(execution_mutex_);
   std::lock_guard<std::recursive_mutex> lock(mutex_);
-  switch (fcu_.observe_landing(static_cast<LandedState>(message->landed_state))) {
+  // ExtendedState can be the first stream at startup. Keep video edges independent, but
+  // never use them as flight evidence until State arrives or after a known connection loss.
+  const bool have_state = fcu_.state().received != SteadyTime{};
+  if (have_state && !fcu_.state().fresh(SteadyClock::now(), state_timeout_seconds_)) {
+    fcu_.forget_landing_on_disconnect();
+    fcu_session_.reset_stability();
+    return;
+  }
+  const auto event = fcu_.observe_landing(static_cast<LandedState>(message->landed_state));
+  if (!have_state) {fcu_.forget_landing_on_disconnect();}
+  // 两次维护检查之间短暂丢失落地证据也须重计稳定时间。
+  if (!fcu_.landing().on_ground) {fcu_session_.reset_stability();}
+  update_land_confirmation();
+  switch (event) {
     case LandingEvent::kInitialGround:
       publish_video_control(false, "onboard-flight", "检测到飞行器位于地面");
       return;
@@ -573,6 +605,7 @@ void OnboardControlNode::warn_clock_jump(double seconds) const
     "地面站本地时间基准发生 %.3f 秒跳变，已按最新租约心跳重新对齐", seconds);
 }
 
+/** Log explicit requests, including refusals and the term that kept authority. */
 void OnboardControlNode::on_acquire_control(
   const std::shared_ptr<AcquireControl::Request> request,
   std::shared_ptr<AcquireControl::Response> response)
@@ -590,28 +623,39 @@ void OnboardControlNode::on_acquire_control(
   }
   response->owner = authority_.owner();
   response->lease_remaining_ms = authority_.remaining_ms();
+  RCLCPP_INFO(get_logger(), "控制权 source=%s seq=%lu owner=%s term=%lu active=%d result=%s",
+    request->source_id.c_str(), request->sequence, response->owner.c_str(),
+    authority_.generation(), authority_.active(), decision.message);
   if (decision.granted && !request->release) {
     response->message = decision.message;
     set_status_message("地面站控制权已授予 " + authority_.owner());
   }
 }
 
+/** Report recovery and rejected late renewals without logging the normal heartbeat stream. */
 void OnboardControlNode::on_heartbeat(
   const guided_interfaces::msg::ControlHeartbeat::SharedPtr message)
 {
   std::lock_guard<std::recursive_mutex> lock(mutex_);
-  authority_.heartbeat(
+  const bool recovering = !authority_.active() && authority_.owner() == message->source_id;
+  const bool accepted = authority_.heartbeat(
     {message->source_id, message->sequence, message->lease_duration_ms},
     [&message] {return rclcpp::Time(message->header.stamp).nanoseconds();},
     [this](double seconds) {warn_clock_jump(seconds);});
+  if (recovering) {
+    RCLCPP_INFO_THROTTLE(get_logger(), *get_clock(), 1000,
+      "到期后续租 source=%s seq=%lu term=%lu active=%d accepted=%d",
+      message->source_id.c_str(), message->sequence, authority_.generation(), authority_.active(), accepted);
+  }
 }
 
+/** Only deltas from the same continuous grant may accumulate. */
 void OnboardControlNode::on_motion_intent(
   const guided_interfaces::msg::MotionIntent::SharedPtr message)
 {
   std::lock_guard<std::recursive_mutex> execution_lock(execution_mutex_);
   std::lock_guard<std::recursive_mutex> lock(mutex_);
-  CommandIdentity command{message->source_id, message->sequence, "motion"};
+  CommandIdentity command{message->source_id, message->sequence, "motion", authority_.generation()};
   if (avoidance_land_latched_) {
     publish_result(command, guided_interfaces::msg::CommandResult::STATUS_REJECTED, true,
       "避障等待超时，LAND已锁存，必须实际落地并解除武装后才能接受运动");
@@ -652,7 +696,9 @@ void OnboardControlNode::on_motion_intent(
     return;
   }
 
-  const bool entering_motion = flight_.mode() != FlightMode::kMotion;
+  // Release and reacquisition can both arrive before the next safety tick.
+  const bool entering_motion = flight_.mode() != FlightMode::kMotion ||
+    flight_.command().lease_generation != command.lease_generation;
   cancel_active_task("航点任务已被新的键盘运动意图覆盖");
   if (entering_motion) {
     reference_state_.hover_at(measurements_.motion().position, measurements_.attitude().yaw);
@@ -689,7 +735,7 @@ void OnboardControlNode::on_flight_command(
     return;
   }
 
-  CommandIdentity command{request->source_id, request->sequence, "unknown"};
+  CommandIdentity command{request->source_id, request->sequence, "unknown", authority_.generation()};
   if (avoidance_land_latched_ && request->command != FlightCommand::Request::COMMAND_LAND &&
     request->command != FlightCommand::Request::COMMAND_CONFIGURE_RATES)
   {
@@ -916,7 +962,7 @@ void OnboardControlNode::on_execute_waypoints(
     response->message = reason;
     return;
   }
-  CommandIdentity command{request->source_id, request->sequence, "waypoints"};
+  CommandIdentity command{request->source_id, request->sequence, "waypoints", authority_.generation()};
   cancel_active_task("旧任务已被新的航点任务覆盖");
   waypoint_task_.accept(requested, request->waypoints, request->local_coordinates);
   search_.begin_task(request->tag_search_protocol != 0);
@@ -1058,7 +1104,7 @@ void OnboardControlNode::update_waypoint_start(const SteadyTime & now)
 /** Start tracking once the speed gate is ready, preserving observer continuity. */
 void OnboardControlNode::activate_waypoint_execution(const CommandIdentity & command)
 {
-  if (!flight_.matches(command) || waypoint_task_.count() == 0) {
+  if (!can_continue_start(command) || waypoint_task_.count() == 0) {
     return;
   }
   waypoint_task_.activate();
@@ -1080,6 +1126,7 @@ void OnboardControlNode::activate_waypoint_execution(const CommandIdentity & com
     stream.str(), 1, waypoint_task_.count());
 }
 
+/** Stop attitude output before requesting LAND. Recovery requires an explicit new command. */
 void OnboardControlNode::start_land(const CommandIdentity & command, const bool failsafe)
 {
   cancel_active_task(failsafe ? "任务因机载安全保护取消" : "当前任务已被降落命令覆盖");
@@ -1090,9 +1137,9 @@ void OnboardControlNode::start_land(const CommandIdentity & command, const bool 
   if (!failsafe) {
     clear_failsafe_locked();
   }
-  publish_result(
-    command, guided_interfaces::msg::CommandResult::STATUS_RUNNING, false,
-    failsafe ? "机载失联/健康保护正在切换 LAND" : "机载端正在切换 LAND");
+  const std::string progress = failsafe ? "机载失联/健康保护正在请求 LAND" : "机载端正在请求 LAND";
+  set_status_message(progress);
+  publish_result(command, guided_interfaces::msg::CommandResult::STATUS_RUNNING, false, progress);
   send_land_mode_request(command, failsafe);
 }
 
@@ -1163,10 +1210,34 @@ void OnboardControlNode::initialize_waypoint_segment()
   }
 }
 
-/** Release references once at this exit. Each caller owns its result and the next control action. */
-void OnboardControlNode::release_task_state(const TaskExit exit)
+/** Release the local callback even if MAVROS will never answer. No request is resent. */
+void OnboardControlNode::discard_start_requests()
 {
-  flight_.retire();
+  if (guided_request_) {
+    set_mode_client_->remove_pending_request(*guided_request_);
+    guided_request_.reset();
+  }
+  if (arm_request_) {
+    arming_client_->remove_pending_request(*arm_request_);
+    arm_request_.reset();
+  }
+  if (climb_request_) {
+    takeoff_client_->remove_pending_request(*climb_request_);
+    climb_request_.reset();
+  }
+}
+
+/** Close interrupted tickets before losing route progress. Failures supply their own result. */
+void OnboardControlNode::release_task_state(const TaskExit exit, const std::string & reason)
+{
+  discard_start_requests();
+  if (exit != TaskExit::kFailed && flight_.reports_cancellation()) {
+    publish_result(
+      flight_.command(), guided_interfaces::msg::CommandResult::STATUS_CANCELLED, true,
+      reason, waypoint_task_.displayed_number(), waypoint_task_.count());
+  }
+  // State and ExtendedState may arrive in either order. Keep the LAND ticket until both agree.
+  if (flight_.task() != ActiveTask::kLand || exit != TaskExit::kDisarmed) {flight_.retire();}
   waypoint_task_.interrupt(exit);
   if (exit == TaskExit::kDisarmed) {
     reference_state_.hold_target();
@@ -1181,17 +1252,15 @@ void OnboardControlNode::release_task_state(const TaskExit exit)
   waypoint_task_.release_if_disarmed(fcu_.state().armed);
 }
 
+/** Superseding an outstanding LAND also invalidates its ROS service callback. */
 void OnboardControlNode::cancel_active_task(const std::string & reason)
 {
   stop_waypoint_calibration();
   waypoint_task_.discard_source();
-  if (flight_.reports_cancellation()) {
-    publish_result(
-      flight_.command(), guided_interfaces::msg::CommandResult::STATUS_CANCELLED, true,
-      reason, waypoint_task_.number(),
-      waypoint_task_.count());
+  if (flight_.task() == ActiveTask::kLand) {
+    finish_land(guided_interfaces::msg::CommandResult::STATUS_CANCELLED, reason);
   }
-  release_task_state(TaskExit::kCancelled);
+  release_task_state(TaskExit::kCancelled, reason);
 }
 
 void OnboardControlNode::fail_active_task(const std::string & reason, const bool request_land)
@@ -1199,7 +1268,7 @@ void OnboardControlNode::fail_active_task(const std::string & reason, const bool
   search_.failed(reason);
   stop_waypoint_calibration();
   const CommandIdentity failed = flight_.command();
-  release_task_state(TaskExit::kFailed);
+  release_task_state(TaskExit::kFailed, reason);
   publish_result(
     failed, guided_interfaces::msg::CommandResult::STATUS_FAILED, true, reason);
   set_status_message(reason, StatusLogLevel::kError);
@@ -1223,18 +1292,34 @@ void OnboardControlNode::clear_failsafe_locked()
   failsafe_land_requested_ = false;
 }
 
+/** 旧回执没有资格终止新票。持权期失效由控制周期统一收尾，保留空中失联保护。 */
+bool OnboardControlNode::can_continue_start(
+  const CommandIdentity & command, const bool land_on_failure)
+{
+  if (!flight_.matches(command) || !authority_.controls(command.source, command.lease_generation)) {
+    return false;
+  }
+  const auto now = SteadyClock::now();
+  if (!fcu_.state().fresh(now, state_timeout_seconds_) ||
+    !measurements_.fresh(now, pose_timeout_seconds_) || !thrust_parameters_.verified())
+  {
+    fail_active_task("飞控、位置速度或推力参数已失效，取消启动", land_on_failure);
+    return false;
+  }
+  std::string reason;
+  if (!navigation_ready(now, reason)) {
+    fail_active_task("定位未就绪：" + reason, land_on_failure);
+    return false;
+  }
+  return true;
+}
+
+/** 按本次授权启动异步切模，回执只允许继续原任务。 */
 void OnboardControlNode::ensure_guided_and_armed(
   const CommandIdentity & command,
   const std::function<void()> & on_ready)
 {
-  if (!flight_.matches(command)) {
-    return;
-  }
-  std::string navigation_reason;
-  if (!navigation_ready(SteadyClock::now(), navigation_reason)) {
-    fail_active_task("定位未就绪：" + navigation_reason, false);
-    return;
-  }
+  if (!can_continue_start(command)) {return;}
   if (fcu_.state().mode == "GUIDED") {
     ensure_armed(command, on_ready);
     return;
@@ -1246,14 +1331,13 @@ void OnboardControlNode::ensure_guided_and_armed(
 
   auto request = std::make_shared<mavros_msgs::srv::SetMode::Request>();
   request->custom_mode = "GUIDED";
-  set_mode_client_->async_send_request(
+  guided_request_ = set_mode_client_->async_send_request(
     request,
     [this, command, on_ready](rclcpp::Client<mavros_msgs::srv::SetMode>::SharedFuture future) {
       std::lock_guard<std::recursive_mutex> execution_lock(execution_mutex_);
       std::lock_guard<std::recursive_mutex> lock(mutex_);
-      if (!flight_.matches(command)) {
-        return;
-      }
+      if (!can_continue_start(command)) {return;}
+      guided_request_.reset();
       try {
         const auto response = future.get();
         if (!response || !response->mode_sent) {
@@ -1265,25 +1349,20 @@ void OnboardControlNode::ensure_guided_and_armed(
         return;
       }
       ensure_armed(command, on_ready);
-    });
+    }).request_id;
 }
 
+/** 在武装前复核当前持权期、飞控状态和原点。 */
 void OnboardControlNode::ensure_armed(
   const CommandIdentity & command,
   const std::function<void()> & on_ready)
 {
-  if (!flight_.matches(command)) {
-    return;
-  }
-  std::string navigation_reason;
-  if (!navigation_ready(SteadyClock::now(), navigation_reason)) {
-    fail_active_task("定位未就绪：" + navigation_reason, false);
-    return;
-  }
+  if (!can_continue_start(command)) {return;}
   if (fcu_.state().armed) {
     on_ready();
     return;
   }
+  std::string navigation_reason;
   if (!ground_origin_ready(navigation_reason)) {
     fail_active_task("拒绝解锁：" + navigation_reason, false);
     return;
@@ -1295,14 +1374,13 @@ void OnboardControlNode::ensure_armed(
 
   auto request = std::make_shared<mavros_msgs::srv::CommandBool::Request>();
   request->value = true;
-  arming_client_->async_send_request(
+  arm_request_ = arming_client_->async_send_request(
     request,
     [this, command, on_ready](rclcpp::Client<mavros_msgs::srv::CommandBool>::SharedFuture future) {
       std::lock_guard<std::recursive_mutex> execution_lock(execution_mutex_);
       std::lock_guard<std::recursive_mutex> lock(mutex_);
-      if (!flight_.matches(command)) {
-        return;
-      }
+      if (!can_continue_start(command)) {return;}
+      arm_request_.reset();
       try {
         const auto response = future.get();
         if (!response || !response->success) {
@@ -1314,20 +1392,14 @@ void OnboardControlNode::ensure_armed(
         return;
       }
       on_ready();
-    });
+    }).request_id;
 }
 
 /** Translate the resolved local climb into ArduPilot's altitude-above-Home command. */
 void OnboardControlNode::send_takeoff_request(const CommandIdentity & command)
 {
-  if (!flight_.matches(command)) {
-    return;
-  }
+  if (!can_continue_start(command, true)) {return;}
   std::string navigation_reason;
-  if (!navigation_ready(SteadyClock::now(), navigation_reason)) {
-    fail_active_task("定位未就绪：" + navigation_reason, fcu_.state().armed);
-    return;
-  }
   if (!takeoff_client_->service_is_ready()) {
     fail_active_task("MAVROS 起飞服务不可用", true);
     return;
@@ -1344,7 +1416,7 @@ void OnboardControlNode::send_takeoff_request(const CommandIdentity & command)
   request->yaw = 0.0F;
   request->latitude = 0.0F;
   request->longitude = 0.0F;
-  takeoff_client_->async_send_request(
+  climb_request_ = takeoff_client_->async_send_request(
     request,
     [this, command](rclcpp::Client<mavros_msgs::srv::CommandTOL>::SharedFuture future) {
       std::lock_guard<std::recursive_mutex> execution_lock(execution_mutex_);
@@ -1352,6 +1424,7 @@ void OnboardControlNode::send_takeoff_request(const CommandIdentity & command)
       if (!flight_.matches(command)) {
         return;
       }
+      climb_request_.reset();
       try {
         const auto response = future.get();
         if (!response || !response->success) {
@@ -1364,28 +1437,77 @@ void OnboardControlNode::send_takeoff_request(const CommandIdentity & command)
       }
       flight_.takeoff_accepted();
       set_status_message("起飞指令已接受，机载端正在确认高度");
-    });
+    }).request_id;
 }
 
+/** Verify readback, touchdown and disarm independently of a successful service response. */
+void OnboardControlNode::update_land_confirmation()
+{
+  using Result = guided_interfaces::msg::CommandResult;
+  const auto & state = fcu_.state();
+  const bool ground = fresh_on_ground(SteadyClock::now());
+  const bool pending = flight_.task() == ActiveTask::kLand;
+  const bool touchdown = ground && (!pending || flight_.after_land_request(fcu_.landing().received));
+  if (touchdown) {avoidance_land_latched_ = false;}
+  if (!pending) {return;}
+  if (!state.connected) {
+    finish_land(Result::STATUS_FAILED, "飞控连接中断，降落结果未知");
+    return;
+  }
+  if (!flight_.after_land_request(state.received)) {return;}
+  if (state.mode == "LAND" && !flight_.land_observed()) {
+    flight_.observe_land_mode();
+    if (flight_.land_sent()) {
+      publish_result(flight_.command(), Result::STATUS_RUNNING, false, kLandConfirmed);
+    }
+    set_status_message(kLandConfirmed);
+  }
+  if (state.armed) {
+    if (flight_.land_observed() && state.mode != "LAND") {
+      finish_land(Result::STATUS_CANCELLED, "飞控已退出 LAND，降落结果未确认");
+    }
+    return;
+  }
+  if (!flight_.land_observed()) {
+    finish_land(Result::STATUS_FAILED, "已解除武装，未回读 LAND，降落结果未知");
+  } else if (touchdown) {
+    finish_land(Result::STATUS_SUCCEEDED, "已回读 LAND，已确认落地和解除武装");
+  }
+}
+
+/** Close one LAND ticket without retrying, resuming output or clearing a protection latch. */
+void OnboardControlNode::finish_land(const std::uint8_t status, const std::string & message)
+{
+  using Result = guided_interfaces::msg::CommandResult;
+  if (avoidance_land_service_request_) {
+    set_mode_client_->remove_pending_request(*avoidance_land_service_request_);
+    avoidance_land_service_request_.reset();
+  }
+  ++avoidance_land_request_generation_;
+  flight_.retire();
+  flight_.idle();
+  // Preserve the existing handover even on refusal. Only a new command may resume control.
+  if (fcu_.state().armed) {failsafe_land_requested_ = true;}
+  const std::string detail = status == Result::STATUS_FAILED && fcu_.state().armed ?
+    message + "，机载姿态输出已停止" : message;
+  publish_result(flight_.command(), status, true, detail);
+  set_status_message(detail, status == Result::STATUS_FAILED ? StatusLogLevel::kError : StatusLogLevel::kInfo);
+}
+
+/** A MAVROS response only confirms dispatch. FCU feedback owns mode and landing evidence. */
 void OnboardControlNode::send_land_mode_request(
   const CommandIdentity & command, const bool failsafe)
 {
   if (avoidance_land_latched_) {avoidance_last_land_attempt_ = SteadyClock::now();}
   if (!set_mode_client_->service_is_ready()) {
-    publish_result(
-      command, guided_interfaces::msg::CommandResult::STATUS_FAILED, true,
+    finish_land(guided_interfaces::msg::CommandResult::STATUS_FAILED,
       "MAVROS 模式服务不可用，无法发送 LAND");
-    flight_.retire();
-    if (failsafe) {
-      failsafe_land_requested_ = false;
-    }
     return;
   }
   auto request = std::make_shared<mavros_msgs::srv::SetMode::Request>();
   request->custom_mode = "LAND";
   const auto generation = ++avoidance_land_request_generation_;
-  const auto handle = set_mode_client_->async_send_request(
-    request,
+  auto receive =
     [this, command, failsafe, generation](rclcpp::Client<mavros_msgs::srv::SetMode>::SharedFuture future) {
       std::lock_guard<std::recursive_mutex> execution_lock(execution_mutex_);
       std::lock_guard<std::recursive_mutex> lock(mutex_);
@@ -1400,31 +1522,31 @@ void OnboardControlNode::send_land_mode_request(
         const auto response = future.get();
         success = response && response->mode_sent;
         if (!success) {
-          failure = "飞控拒绝 LAND 模式";
+          failure = "MAVROS 未能发送 LAND 模式请求";
         }
       } catch (const std::exception & error) {
         failure = std::string("LAND 服务异常: ") + error.what();
       }
       if (!success) {
-        flight_.retire();
-        publish_result(
-          command, guided_interfaces::msg::CommandResult::STATUS_FAILED, true, failure);
-        set_status_message(failure, StatusLogLevel::kError);
-        if (failsafe) {
-          failsafe_land_requested_ = false;
-        }
+        finish_land(guided_interfaces::msg::CommandResult::STATUS_FAILED, failure);
         return;
       }
       flight_.land_delivered();
-      const std::string message =
-        failsafe ? "机载安全保护已切换 LAND" : "降落指令已发送 — LAND 模式";
+      // State can arrive before MAVROS answers. Emit the same confirmation in either order.
+      const std::string message = flight_.land_observed() ?
+        kLandConfirmed : "降落指令已发送，等待飞控 LAND 回读";
       set_status_message(
         message, failsafe ? StatusLogLevel::kError : StatusLogLevel::kInfo);
       publish_result(
         command, guided_interfaces::msg::CommandResult::STATUS_RUNNING, false,
         message);
-    });
-  if (avoidance_land_latched_) {avoidance_land_service_request_ = handle.request_id;}
+    };
+  try {
+    avoidance_land_service_request_ = set_mode_client_->async_send_request(request, receive).request_id;
+  } catch (const std::exception & error) {
+    finish_land(guided_interfaces::msg::CommandResult::STATUS_FAILED,
+      std::string("LAND 请求发送异常: ") + error.what());
+  }
 }
 
 /** Execute the unchanged flight cycle, retaining timings without synchronous logging. */
@@ -1494,15 +1616,11 @@ void OnboardControlNode::control_tick()
     }
   }
   if (flight_.timed_out(ActiveTask::kLand, now, land_confirmation_timeout_seconds_)) {
-    const CommandIdentity timed_out = flight_.command();
-    flight_.retire();
     std::ostringstream stream;
-    stream << "LAND 模式已发送，但 " << land_confirmation_timeout_seconds_
-           << " 秒内未观察到解除武装";
-    publish_result(
-      timed_out, guided_interfaces::msg::CommandResult::STATUS_FAILED, true,
-      stream.str());
-    set_status_message(stream.str(), StatusLogLevel::kError);
+    stream << (flight_.land_observed() ? "已回读 LAND" :
+      (flight_.land_sent() ? "LAND 请求已发送" : "LAND 服务未应答"))
+           << "，" << land_confirmation_timeout_seconds_ << " 秒内未确认降落完成，结果未知";
+    finish_land(guided_interfaces::msg::CommandResult::STATUS_FAILED, stream.str());
   }
 
   const auto reference_started = SteadyClock::now();
@@ -1660,9 +1778,19 @@ void OnboardControlNode::finish_waypoint_task()
     "航点任务完成，机载端保持末航点", count, count);
 }
 
+/** 控制周期独立撤销失效的启动链，已武装时仍按原有保护顺序处理。 */
 void OnboardControlNode::enforce_safety(const SteadyTime & now)
 {
   const auto & state = fcu_.state();
+  const auto & command = flight_.command();
+  const bool needs_grant = flight_.reports_cancellation() || flight_.mode() == FlightMode::kMotion;
+  const bool lost_grant = needs_grant &&
+    !authority_.controls(command.source, command.lease_generation);
+  if (lost_grant && !state.armed) {
+    cancel_active_task("启动期间控制权已释放、到期或更替");
+    flight_.idle();
+    return;
+  }
   if (!flight_.engaged() || !state.armed) {
     return;
   }
@@ -1690,13 +1818,13 @@ void OnboardControlNode::enforce_safety(const SteadyTime & now)
   }
   if (raw_control_mode && state.mode != "GUIDED") {
     flight_.external_takeover();
-    release_task_state(TaskExit::kExternalMode);
     failsafe_reason_ = "飞控模式被外部切换，机载服务已停止发送 setpoint";
+    release_task_state(TaskExit::kExternalMode, failsafe_reason_);
     set_status_message(failsafe_reason_, StatusLogLevel::kError);
     return;
   }
 
-  if (authority_.active()) {
+  if (authority_.active() && !lost_grant) {
     // Each continuous outage gets its own hold period after heartbeats recover.
     link_loss_started_.reset();
   } else {
@@ -1820,11 +1948,7 @@ void OnboardControlNode::run_status_maintenance(const SteadyTime & now, std::siz
   origin_tick(now);
   reboot_tick(now);
   maintain_parameters(now);
-  if (fcu_.state().connected && message_intervals_.start_automatic(
-      now, [this] {return message_interval_client_->service_is_ready();}))
-  {
-    send_message_rate(MessageIntervals::first());
-  }
+  maintain_message_rates(now);
   if (publisher_count > 1U) {
     ++conflict_observations_;
   } else {
@@ -1935,7 +2059,7 @@ void OnboardControlNode::fill_control_status(
   message.deadline_miss_count = deadline_miss_count_;
 }
 
-/** Query the graph outside both locks, snapshot after maintenance, then publish without either lock. */
+/** Keep maintenance and snapshot construction serialized with the command callbacks. */
 void OnboardControlNode::status_tick()
 {
   // ROS 图查询可能发生调度抖动，必须放在控制状态互斥锁之外。
@@ -1943,6 +2067,7 @@ void OnboardControlNode::status_tick()
   if (!rclcpp::ok()) {
     return;
   }
+  check_navigation_switch();
   const auto graph_started = SteadyClock::now();
   std::size_t publisher_count = 0U;
   try {
@@ -1967,27 +2092,42 @@ void OnboardControlNode::status_tick()
   const auto navigation_finished = SteadyClock::now();
   fill_vehicle_status(message, now);
   fill_control_status(message, now);
+  const auto ready = SteadyClock::now();
+  const auto milliseconds = [](SteadyTime start, SteadyTime end) {
+      return std::chrono::duration<double, std::milli>(end - start).count();
+    };
+  pending_status_ms_ = {milliseconds(graph_started, graph_finished),
+    milliseconds(graph_finished, now), milliseconds(now, maintenance_finished),
+    milliseconds(maintenance_finished, navigation_finished),
+    milliseconds(navigation_finished, ready), 0.0};
+  record_slow_operation("status_locked", now, ready);
+  // Do not rearm a pending send on every tick or build a backlog of stale states.
+  const bool wake = !pending_status_;
+  pending_status_ = std::move(message);
+  if (wake) {status_send_timer_->reset();}
+}
+
+/** Send one snapshot at a time without holding either flight lock during publication. */
+void OnboardControlNode::publish_pending_status()
+{
+  std::unique_lock<std::recursive_mutex> lock(mutex_);
+  status_send_timer_->cancel();
+  if (!pending_status_ || !rclcpp::ok()) {return;}
+  auto message = std::move(*pending_status_);
+  auto timings = pending_status_ms_;
+  pending_status_.reset();
   const auto publish_started = SteadyClock::now();
   status_inflight_ = OutputInFlight{publish_started,
     std::chrono::duration_cast<std::chrono::nanoseconds>(
       std::chrono::system_clock::now().time_since_epoch()).count(),
-    flight_.command().sequence, static_cast<int>(::gettid())};
-  // The immutable status snapshot needs neither flight lock during DDS publication.
+    message.active_command_sequence, static_cast<int>(::gettid())};
   lock.unlock();
-  execution_lock.unlock();
   status_publisher_->publish(message);
   const auto finished = SteadyClock::now();
   lock.lock();
   status_inflight_.reset();
-  const auto milliseconds = [](SteadyTime start, SteadyTime end) {
-      return std::chrono::duration<double, std::milli>(end - start).count();
-    };
-  // Only slow/fault snapshots emit these durations; no periodic status logging.
-  status_diagnostic_ms_ = {milliseconds(graph_started, graph_finished),
-    milliseconds(graph_finished, now), milliseconds(now, maintenance_finished),
-    milliseconds(maintenance_finished, navigation_finished),
-    milliseconds(navigation_finished, publish_started), milliseconds(publish_started, finished)};
-  record_slow_operation("status_locked", now, publish_started);
+  timings.back() = std::chrono::duration<double, std::milli>(finished - publish_started).count();
+  status_diagnostic_ms_ = timings;
   record_slow_operation("status_publish", publish_started, finished);
 }
 
