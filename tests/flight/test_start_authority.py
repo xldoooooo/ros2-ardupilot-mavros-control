@@ -1,0 +1,111 @@
+"""Check real service handoffs against separate control terms in a private ROS domain."""
+import pytest
+from guided_interfaces.msg import CommandResult, ControlStatus
+from guided_interfaces.srv import AcquireControl, FlightCommand
+from mavros_msgs.srv import CommandBool, CommandTOL, SetMode
+from rclpy.callback_groups import ReentrantCallbackGroup
+from rclpy.task import Future
+from std_msgs.msg import Float64
+
+from tests.support.avoidance_node import avoidance_node
+
+# Every case runs the native executor with synthetic FCU endpoints.
+pytestmark = pytest.mark.integration
+
+
+def _lease(h, *, release=False, source="avoidance-test", duration=3000):
+    """Read back the actual grant or release and its owner."""
+    request = h.request(AcquireControl)
+    request.source_id = source
+    request.release, request.lease_duration_ms = release, duration
+    response = h.call(h.lease, request)
+    assert response.granted, response.message
+    assert response.owner == ("" if release else source)
+
+
+@pytest.mark.parametrize("change", ["renew", "reacquire", "peer", "expiry", "unavailable"])
+def test_guided_reply_cannot_borrow_a_later_grant(avoidance_node, change):
+    """Same-source renewal is continuous. A fresh grant cannot validate the old ticket."""
+    h = avoidance_node
+    gate, calls = Future(), []
+
+    async def guided(request, response):
+        """Do not alter the FCU before the delayed mode reply."""
+        calls.append(request.custom_mode)
+        await gate
+        response.mode_sent = True
+        return response
+
+    def deny_arm(request, response):
+        """Record every request at the fake FCU, including rejected ones."""
+        calls.append(("arm", request.value))
+        response.success = False
+        return response
+
+    h.node.create_service(SetMode, h.mavros + "/set_mode", guided, callback_group=ReentrantCallbackGroup())
+    h.node.create_service(CommandBool, h.mavros + "/cmd/arming", deny_arm)
+    h.leased = h.state.armed = False
+    h.state.mode = "STABILIZE"
+    h.until(lambda: not h.status[-1].armed and h.status[-1].autopilot_mode == "STABILIZE")
+    _lease(h, duration=600 if change == "expiry" else 3000)
+    assert h.execute(strategy=ControlStatus.STRATEGY_STRAIGHT).accepted
+    h.until(lambda: calls == ["GUIDED"] and h.results and not h.results[-1].final)
+    ticket = h.results[-1].sequence
+    if change == "expiry":
+        h.until(lambda: not h.status[-1].lease_active)
+    elif change in ("reacquire", "peer"):
+        _lease(h, release=True)
+    elif change == "unavailable":
+        h.state.connected = False
+        h.until(lambda: not h.status[-1].fcu_connected)
+    _lease(h, source="peer" if change == "peer" else "avoidance-test")
+    gate.set_result(True)
+    h.state.mode = "GUIDED"
+    h.until(lambda: h.status[-1].autopilot_mode == "GUIDED")
+    h.spin(.5)
+    assert calls == (["GUIDED", ("arm", True)] if change == "renew" else ["GUIDED"])
+    finals = [r for r in h.results if r.sequence == ticket and r.final]
+    assert len(finals) == 1
+    assert finals[0].status in (CommandResult.STATUS_CANCELLED, CommandResult.STATUS_FAILED)
+    assert h.status[-1].waypoint_count == 0 and not h.status[-1].waypoint_configuration_locked
+
+
+def test_release_during_arm_cannot_start_climb_after_reacquisition(avoidance_node):
+    """Deliver a previously granted arm reply only after a different term has begun."""
+    h = avoidance_node
+    gate, calls = Future(), []
+    alt = h.node.create_publisher(Float64, h.mavros + "/global_position/rel_alt", 10)
+    h.node.create_timer(.025, lambda: alt.publish(Float64(data=0.0)))
+
+    async def arm(request, response):
+        """Hold the arming response while continuing telemetry."""
+        calls.append(("arm", request.value))
+        await gate
+        response.success = True
+        return response
+
+    def climb(request, response):
+        """Any call here would spend the expired grant."""
+        calls.append(("climb", request.altitude))
+        response.success = False
+        return response
+
+    h.node.create_service(CommandBool, h.mavros + "/cmd/arming", arm, callback_group=ReentrantCallbackGroup())
+    h.node.create_service(CommandTOL, h.mavros + "/cmd/takeoff", climb)
+    h.state.armed, h.height = False, 0.
+    h.until(lambda: h.status[-1].on_ground and not h.status[-1].armed and alt.get_subscription_count())
+    h.spin(.1)
+    takeoff = h.request(FlightCommand)
+    takeoff.command, takeoff.value, takeoff.ttl_ms = takeoff.COMMAND_TAKEOFF, 1., 3000
+    assert h.call(h.flight, takeoff).accepted
+    h.until(lambda: calls == [("arm", True)])
+    h.leased = False
+    _lease(h, release=True)
+    _lease(h)
+    gate.set_result(True)
+    h.state.armed = True
+    h.until(lambda: h.status[-1].armed and h.status[-1].lease_active)
+    h.spin(.5)
+    assert calls == [("arm", True)]
+    assert [r.status for r in h.results if r.sequence == takeoff.sequence and r.final] == [
+        CommandResult.STATUS_CANCELLED]
