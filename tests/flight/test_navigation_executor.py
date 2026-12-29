@@ -151,6 +151,33 @@ def test_unlocalized_map_rejects_takeoff_and_local_return(navigation_node):
     h.until(lambda: abs(h.status[-1].target_yaw + .5) < 1.e-6)
 
 
+def test_map_jump_is_measured_at_vehicle_and_checks_rotation_separately(navigation_node):
+    """Changing the distant map origin may leave the vehicle fixed, even under excessive yaw."""
+    h = navigation_node
+
+    def rotate_about_vehicle(degrees):
+        # Map (1000, 0) stays at the vehicle, including the fixture's extnav offset.
+        angle = math.radians(degrees)
+        h.translation = [-.06 - 1000. * math.cos(angle), .03 - 1000. * math.sin(angle), -.05]
+        h.rotation = (0., 0., math.sin(angle / 2), math.cos(angle / 2))
+
+    rotate_about_vehicle(0.)
+    h.map_ready()
+    h.state.armed = True
+    h.until(lambda: h.status[-1].armed)
+    rotate_about_vehicle(30.)
+    h.until(lambda: h.status[-1].task_to_local.rotation.z == pytest.approx(h.rotation[2]))
+    assert h.status[-1].navigation_ready
+    assert h.status[-1].task_position.x == pytest.approx(1000.)
+    rotate_about_vehicle(90.)  # 60 degrees from the last accepted transform, above 45 degrees.
+    reason = "Odin 重定位修正跳变超过配置范围，请落地后重新确认定位"
+    h.until(lambda: h.status[-1].navigation_detail == reason)
+    assert not h.status[-1].navigation_ready
+    refusal = h.execute_navigation()
+    assert not refusal.accepted and refusal.message == "拒绝航点任务：" + reason
+    assert not h.arm_calls
+
+
 @pytest.mark.parametrize("fault", ["jump", "timeout", "session", "recovered", "invalid_then_jump"])
 def test_navigation_fault_holds_then_lands_and_rejects_airborne_switch(navigation_node, fault):
     """Observe the actual HOLD mode and fake LAND request after invalidating navigation."""

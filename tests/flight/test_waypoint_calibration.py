@@ -84,6 +84,37 @@ def test_application_requires_fusion_and_preserves_absolute_goals(calibration_no
 
 
 @pytest.mark.parametrize("avoidance_node", [{"waypoint_hold_seconds": .1}], indirect=True)
+@pytest.mark.parametrize("field,mismatch", [
+    ("applied_job_id", "another-job"),
+    ("final_sample_revision", 0),
+    ("final_sample_odin_session_id", "another-session"),
+    ("final_sample_correction_valid", False),
+])
+def test_status_application_waits_for_matching_frozen_sample(calibration_node, field, mismatch):
+    """An applied-by-status result needs the same job, revision and Odin sample before fusion."""
+    from guided_interfaces.msg import CommandResult
+
+    h = calibration_node
+    assert execute(h, [point()]).accepted
+    h.until(lambda: h.starts and h.status[-1].calibration_job_id == h.calibration.job_id)
+    h.external_x = .7  # Hold fusion open independently of application confirmation.
+    h.finish_calibration()
+    h.calibration.application_state = h.calibration.APPLICATION_APPLIED_STATUS
+    expected = getattr(h.extnav, field)
+    assert expected != mismatch
+    setattr(h.extnav, field, mismatch)
+    h.spin(.3)
+    assert h.status[-1].calibration_active and "采样并自动应用" in h.status[-1].calibration_detail
+    setattr(h.extnav, field, expected)
+    h.until(lambda: "自动校准已应用" in h.status[-1].calibration_detail)
+    assert h.status[-1].waypoint_index == 1 and not any(r.final for r in h.results)
+    h.position_x = h.external_x
+    h.until(lambda: any(r.final and r.command == "waypoints" and
+                        r.status == CommandResult.STATUS_SUCCEEDED for r in h.results))
+    assert not h.land_calls and len(h.starts) == 1
+
+
+@pytest.mark.parametrize("avoidance_node", [{"waypoint_hold_seconds": .1}], indirect=True)
 def test_normal_capture_cleanup_waits_for_application(calibration_node):
     """Normal camera cleanup must not cancel a valid candidate or trigger LAND."""
     from guided_interfaces.msg import CommandResult
