@@ -291,6 +291,13 @@ class UploadQueue:
                         metadata=metadata or {}, state='held', created_at=time.time(),
                         attempts=0, retry_at=0, error='', size=0, sha256='', acknowledged_at=None))
 
+    def reserved_sessions(self):
+        """Keep new rounds distinct from uploads and any unbound legacy decisions."""
+        with self.lock:
+            self._refresh_owners()
+            decisions = self.db.execute('SELECT session_id FROM delivery')
+            return self._registered_sessions.union(row[0] for row in decisions)
+
     def delivery_sessions(self):
         """Return unfinished video sessions, newest first, without polling historical deliveries."""
         with self.lock:

@@ -80,7 +80,7 @@ class OnboardMedia:
         self.queue.start()
         records = self.queue.records()
         # Reserve all old IDs to avoid reusing a different profile's queue decision.
-        self._session_ids = {record['session_id'] for record in records}
+        self._session_ids = self.queue.reserved_sessions()
         self._foreign_sessions = {record['session_id'] for record in records
                                   if record.get('aircraft_id') not in (None, '', self.aircraft_id)}
         if self._foreign_sessions:
