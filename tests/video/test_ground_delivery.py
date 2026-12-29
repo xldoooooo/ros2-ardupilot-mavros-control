@@ -13,9 +13,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from video_service.ground_media import (
-    GroundMedia, _choose_live, _choose_original, _choose_rebuilt,
-)
+from video_service.ground_media import GroundMedia
 from video_service.recording_session import RecordingFragment
 from tests.video.support import LocalQueue, calibration_file
 
@@ -248,31 +246,6 @@ def test_late_binding_survives_final_video_processing(tmp_path, variant):
         close(media)
 
 
-def test_delivery_choices_use_only_the_supplied_record_snapshots():
-    """Choose by availability and order without a service, catalog or media files."""
-    short = dict(metadata=dict(duration=2))
-    long = dict(metadata=dict(duration=5))
-    merged = dict(metadata=dict(duration=1, assembled=True))
-    clips = [short, long]
-    assert _choose_live(clips, []).action == 'fallback'
-    assert _choose_live(clips, clips).fragments == [short, long]
-    assert _choose_live([*clips, merged], clips).record is long
-    assert _choose_live([*clips, merged], [*clips, merged]).record is merged
-
-    pending = dict(state='processing')
-    failed = dict(state='error')
-    assert _choose_rebuilt([failed, pending], []).action == 'wait'
-    assert _choose_rebuilt([short, long, pending], clips).record is long
-    assert _choose_rebuilt([failed], []).error == '原片处理失败，需要人工处理'
-
-    uploads = [dict(session_id='old', kind='video', state='failed'),
-               dict(session_id='live', kind='photo', cache_state='deleted')]
-    assert _choose_original([], uploads, 'live').action == 'wait'
-    uploads.append(dict(session_id='live', kind='video', state='needs_attention'))
-    assert _choose_original([], uploads, 'live').error == '机载原片无法交付，需要人工处理'
-    assert _choose_original(clips, uploads, 'live').record is long
-
-
 @pytest.mark.parametrize('assembled', ['ready', 'error', 'missing'])
 def test_wait_for_merge_then_choose_assembly_or_longest_playable_fragment(tmp_path, assembled):
     """A previous assembly attempt blocks another merge even when its file disappeared."""
@@ -413,12 +386,11 @@ def test_failure_stops_retry_and_processing_across_restart(tmp_path, cause):
     media = ground(tmp_path, timeout=1)
     payload = notice()
     try:
-        media.session(payload)
         if cause == 'timeout':
-            media._deliveries['uav002/session-one']['landed_at'] -= 2
+            media.session(dict(payload, landed_at=payload['landed_at'] - 2))
         else:
-            media._uploads['uav002'] = [dict(session_id='session-one', kind='video',
-                                           state='needs_attention', error='Permission denied')]
+            media.session(dict(payload, upload_records=[
+                dict(session_id='session-one', kind='video', state='needs_attention', error='Permission denied')]))
         wait_delivery(media, 'failed')
         assert ('uav002', 'session-one') in media.store.stopped_sessions
         restored = media.store.create_record('uav002', 'session-one', variant='original', metadata=payload)
@@ -509,8 +481,10 @@ def test_recording_stop_does_not_start_landing_timeout(tmp_path):
     payload = notice()
     payload.pop('landed_at')
     try:
-        media.session(payload)
-        media._deliveries['uav002/session-one']['ended_at'] -= 60
+        with patch('video_service.ground_media.time', wraps=time) as clock:
+            ended_at = clock.time.return_value = time.time() - 60
+            media.session(payload)
+        assert media.delivery_status('uav002', 'session-one')['ended_at'] == ended_at
         assert wait_delivery(media, 'fallback')['state'] == 'fallback'
         # A durable landing event may arrive after the camera session was already closed.
         media.session({**payload, 'action': 'start', 'landed_at': time.time() - 2})

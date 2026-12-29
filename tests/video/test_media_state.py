@@ -5,6 +5,7 @@ from dataclasses import FrozenInstanceError
 import pytest
 
 from video_service.recording_session import RecordingFragment, RecordingSession
+from video_service.video_delivery import DeliveryLedger, choose_live, choose_original, choose_rebuilt
 
 
 def test_detached_recording_keeps_no_writer_or_mutable_notice_references():
@@ -50,3 +51,76 @@ def test_fragment_duration_margin_and_decode_result_are_independent(seconds, mar
     assert not snapshot.interruptions
     with pytest.raises(ValueError, match='完整解码失败：decoder error'):
         snapshot.publication_metadata(seconds, 0, 'decoder error')
+
+
+def test_delivery_choices_use_only_the_supplied_record_snapshots():
+    """Choose by availability and order without a service, catalog or media files."""
+    short = dict(metadata=dict(duration=2))
+    long = dict(metadata=dict(duration=5))
+    merged = dict(metadata=dict(duration=1, assembled=True))
+    clips = [short, long]
+    assert choose_live(clips, []).action == 'fallback'
+    assert choose_live(clips, clips).fragments == [short, long]
+    assert choose_live([*clips, merged], clips).record is long
+    assert choose_live([*clips, merged], [*clips, merged]).record is merged
+
+    pending = dict(state='processing')
+    failed = dict(state='error')
+    assert choose_rebuilt([failed, pending], []).action == 'wait'
+    assert choose_rebuilt([short, long, pending], clips).record is long
+    assert choose_rebuilt([failed], []).error == '原片处理失败，需要人工处理'
+
+    uploads = [dict(session_id='old', kind='video', state='failed'),
+               dict(session_id='live', kind='photo', cache_state='deleted')]
+    assert choose_original([], uploads, 'live').action == 'wait'
+    uploads.append(dict(session_id='live', kind='video', state='needs_attention'))
+    assert choose_original([], uploads, 'live').error == '机载原片无法交付，需要人工处理'
+    assert choose_original(clips, uploads, 'live').record is long
+
+
+def test_delivery_ledger_claims_partial_failures_once_and_keeps_the_original_error():
+    """Known aircraft scopes a mission failure, including on restart before binding."""
+    mission = dict(source_id='gui', mission_sequence=8)
+    ledger = DeliveryLedger()
+    ledger.fail(('a', ''), dict(mission, error='first'), 10)
+    catalog = ledger.catalog()
+    assert set(catalog) == {'mission:a::gui:8'}
+    restored = DeliveryLedger()
+    assert list(restored.restore(catalog)) == []
+    assert restored.receive(('b', 'one'), mission) is None
+    assert restored.receive(('a', 'one'), dict(mission, mission_sequence=0)) is None
+    failure = restored.receive(('a', 'one'), mission)
+    assert failure['error'] == 'first'
+    row, changed = restored.fail(('a', 'one'), failure, 12)
+    assert changed and row['state'] == 'failed'
+    row['error'] = 'caller edit'
+    repeated, changed = restored.fail(('a', 'one'), dict(mission, error='second'), 13)
+    assert not changed and repeated['error'] == 'first'
+    assert restored.receive(('a', 'two'), mission) is None
+    with pytest.raises(ValueError, match='匹配到多个'):
+        restored.fail(('', ''), mission, 14)
+
+
+def test_delivery_snapshots_cannot_reopen_or_redirect_the_selected_record():
+    """The ledger alone owns the closed identities, landing time and FTP transition."""
+    key = 'uav002', 'flight'
+    mission = dict(source_id='gui', mission_sequence=8)
+    ledger = DeliveryLedger()
+    ledger.receive(key, mission)
+    assert not ledger.catalog() and not list(ledger.pending())
+    ledger.finish(key, mission, 5)
+    ledger.receive(key, dict(mission, landed_at=10))
+    ledger.receive(key, dict(mission, landed_at=12))
+    assert ledger.ended(key) and ledger.status(key)['landed_at'] == 10
+    pending, = ledger.pending()
+    with pytest.raises(TypeError):
+        pending['state'] = 'ready'
+    assert ledger.request_original(key) and not ledger.request_original(key)
+    assert ledger.await_upload(key) and not ledger.await_upload(key)
+    ledger.complete(key, 'chosen')
+    ledger.catalog()['uav002/flight']['delivery']['record_id'] = 'replacement'
+    ledger.status(key)['state'] = 'failed'
+    ledger.inventory()[0]['record_id'] = ''
+    selected, changed = ledger.fail(key, dict(mission, error='late'), 15)
+    assert not changed and selected['state'] == 'ready' and selected['record_id'] == 'chosen'
+    assert not list(ledger.pending())

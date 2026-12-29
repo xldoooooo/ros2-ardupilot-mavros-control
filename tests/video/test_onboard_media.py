@@ -141,7 +141,7 @@ def test_replayed_older_session_cannot_stop_current_ground_recording(tmp_path):
                 'source_id': 'gui-one', 'mission_sequence': 8, 'started_at': 100,
             })
         assert media.sessions['refresh'] is current
-        assert ('refresh', 'new-session') not in media._ended
+        assert not media._ledger.ended(('refresh', 'new-session'))
         assert not any(row['session_id'] == 'new-session' for row in media.store.records())
     finally:
         media.close()
@@ -157,7 +157,7 @@ def test_late_api_identity_updates_closed_video_fragments_without_changing_proce
             'source_id': 'onboard-flight', 'mission_sequence': 0, 'processing': frozen,
         })
         media.store.update(record_id, state='incomplete', error='stream interrupted')
-        media._ended.add(('refresh', 'closed-session'))
+        media.session(dict(aircraft_id='refresh', session_id='closed-session', action='end'))
         media.session({
             'action': 'update', 'aircraft_id': 'refresh', 'session_id': 'closed-session',
             'source_id': 'mission-gui', 'mission_sequence': 8,

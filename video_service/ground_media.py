@@ -19,7 +19,6 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Literal, NamedTuple
 import uuid
 from urllib.parse import parse_qs, quote, urlparse
 from urllib.request import urlopen
@@ -33,6 +32,9 @@ from video_service.relay_config import gpu_arguments, project_path
 from video_service.public_stream import PublicStreamRelay
 from video_service.remote_ftp import RemoteFTP
 from video_service.recording_session import RecordingFragment, RecordingSession
+from video_service.video_delivery import (
+    DeliveryChoice, DeliveryLedger, choose_live, choose_original, choose_rebuilt, recording_pending,
+)
 
 # A landed inspection must finish video delivery within this configurable interval.
 DEFAULT_DELIVERY_TIMEOUT_SECONDS = 600.0
@@ -122,54 +124,6 @@ def stop_process(process, timeout=12, *, relay_group=False):
             process.stdin.close()
 
 
-class _DeliveryChoice(NamedTuple):
-    """One decision about records belonging to a single ended session."""
-
-    action: Literal['wait', 'assemble', 'complete', 'fallback', 'rebuild', 'fail']
-    record: dict | None = None
-    fragments: list[dict] | None = None
-    error: str = ''
-
-
-def _recording_pending(records):
-    """A live writer or a queued validation can still produce a playable file."""
-    return any(row['state'] in {'recording', 'processing'} for row in records)
-
-
-def _choose_live(live, playable):
-    """Prefer a playable assembly, attempting a merge only once per session."""
-    if not playable:
-        return _DeliveryChoice('fallback')
-    assembled = [row for row in live if row['metadata'].get('assembled')]
-    if len(playable) > 1 and not assembled:
-        return _DeliveryChoice('assemble', fragments=playable)
-    chosen = max(playable, key=lambda row: (
-        bool(row['metadata'].get('assembled')), row['metadata'].get('duration', 0)))
-    return _DeliveryChoice('complete', record=chosen)
-
-
-def _choose_rebuilt(rebuilt, ready):
-    """Resolve an existing rebuild attempt before considering another original."""
-    if ready:
-        return _DeliveryChoice('complete', record=ready[-1])
-    if _recording_pending(rebuilt):
-        return _DeliveryChoice('wait')
-    return _DeliveryChoice('fail', error=rebuilt[-1].get('error') or '原片处理失败，需要人工处理')
-
-
-def _choose_original(originals, uploads, session_id):
-    """Use the newest local original, otherwise consider this session's video uploads."""
-    if originals:
-        return _DeliveryChoice('rebuild', record=originals[-1])
-    videos = [row for row in uploads if row.get('session_id') == session_id and row.get('kind') == 'video']
-    stopped = next((row for row in videos if row.get('state') in {'needs_attention', 'failed'}), None)
-    if stopped:
-        return _DeliveryChoice('fail', error=stopped.get('error') or '机载原片无法交付，需要人工处理')
-    if any(row.get('cache_state') in {'missing', 'deleted'} for row in videos):
-        return _DeliveryChoice('fail', error='两端均无可用原片，也无可播放地面录像')
-    return _DeliveryChoice('wait')
-
-
 class GroundMedia:
     """Serve a persistent catalog and one processing pipeline per active aircraft."""
 
@@ -197,11 +151,10 @@ class GroundMedia:
         self._seen_events = set()
         self._processes = {}  # Only explicitly isolated relays may receive group signals.
         self._catalog = self.root / 'sessions.json'
-        self._ended = set()
+        self._ledger = DeliveryLedger()
         self._uploads = {}
         # Issued per aircraft by this receiver only. A restart invalidates late fragments.
         self._upload_tokens = {}
-        self._deliveries = {}
         self._jobs = {}
         self.public_stream = PublicStreamRelay(settings)
         remote = settings.get('remote_ftp') or {}
@@ -228,19 +181,8 @@ class GroundMedia:
         self.delivery_timeout_seconds = (timeout if math.isfinite(timeout) and timeout > 0
                                          else DEFAULT_DELIVERY_TIMEOUT_SECONDS)
         if self._catalog.exists():
-            for session in json.loads(self._catalog.read_text()).values():
-                key = (session['aircraft_id'], session['session_id'])
-                if all(key):
-                    self._ended.add(key)
-                if session.get('delivery'):
-                    delivery = session['delivery']
-                    self._deliveries[self._delivery_key(delivery)] = delivery
-                    if delivery['state'] == 'failed' and all(key):
-                        self.store.stop_session(*key)
-            # Older catalogs kept a pending failure even after it was bound to a session.
-            for delivery in tuple(self._deliveries.values()):
-                if delivery['state'] == 'failed' and delivery['aircraft_id'] and delivery['session_id']:
-                    self._claim_pending_failure(delivery)
+            for identity in self._ledger.restore(json.loads(self._catalog.read_text())):
+                self.store.stop_session(*identity)
         for record in self.store.records():
             if record['kind'] == 'video' and record['state'] in ('recording', 'processing'):
                 self.store.update(record['id'], state='error', error='地面媒体服务曾中断；可从已上传原片重建')
@@ -363,18 +305,9 @@ class GroundMedia:
                 payload = dict(payload)
                 self._uploads[aircraft] = payload.pop('upload_records')
                 self._upload_tokens.pop(aircraft, None)
-            delivery = self._deliveries.setdefault('/'.join(key), dict(
-                aircraft_id=aircraft, session_id=session_id, source_id=payload.get('source_id', ''),
-                mission_sequence=payload.get('mission_sequence', 0), state='waiting', error='',
-                ended_at=None, record_id=''))
-            if payload.get('mission_sequence'):
-                delivery.update(source_id=payload['source_id'], mission_sequence=payload['mission_sequence'])
-            if payload.get('landed_at') and not delivery.get('landed_at'):
-                # Camera stop/stream loss can precede landing; it must not start the deadline.
-                delivery['landed_at'] = float(payload['landed_at'])
-            pending = self._claim_pending_failure(delivery)
-            if delivery['state'] == 'failed' or (pending and delivery['state'] != 'ready'):
-                self.fail_delivery(dict(delivery, error=(pending or delivery)['error']))
+            failure = self._ledger.receive(key, payload)
+            if failure:
+                self.fail_delivery(failure)
                 return
             if payload.get('mission_sequence') and payload.get('source_id'):
                 for record in self.store.records():
@@ -382,14 +315,14 @@ class GroundMedia:
                         metadata = dict(record['metadata'])
                         metadata.update(source_id=payload['source_id'], mission_sequence=payload['mission_sequence'])
                         self.store.update(record['id'], metadata=metadata)
-            if key in self._ended:
+            if self._ledger.ended(key):
                 self._retry_fragments(key)
                 self._save_sessions()
                 return
             session = self.sessions.get(aircraft)
             if session and session.session_id != session_id:
                 if payload.get('started_at', 0) < session.metadata.get('started_at', 0):
-                    self._ended.add(key)
+                    self._ledger.close(key)
                     self._save_sessions()
                     return
                 self._finish(session, '收到下一次会话，上一会话结束通知缺失')
@@ -400,7 +333,7 @@ class GroundMedia:
                 try:
                     calibration = self.store.session_intrinsics(aircraft, session_id)
                 except OSError as exc:
-                    self.fail_delivery(dict(delivery, error=f'会话内参或保存目录需要人工处理：{exc}'))
+                    self.fail_delivery(dict(self._ledger.status(key), error=f'会话内参或保存目录需要人工处理：{exc}'))
                     return
                 session.configure(calibration, self.config)
             session.receive(payload, time.time())
@@ -411,87 +344,32 @@ class GroundMedia:
 
     def _save_sessions(self):
         """Remember closed identities across restarts to avoid replaying durable events."""
-        catalog = {f'{aircraft}/{session}': dict(aircraft_id=aircraft, session_id=session)
-                   for aircraft, session in self._ended}
-        for key, delivery in self._deliveries.items():
-            # Only ended sessions are closed on recovery; an active session may resume notices.
-            if delivery.get('ended_at') or delivery['state'] in {'ready', 'failed'}:
-                catalog[key] = dict(aircraft_id=delivery['aircraft_id'],
-                                    session_id=delivery['session_id'], delivery=delivery)
-        atomic_json(self._catalog, catalog)
-
-    @staticmethod
-    def _delivery_key(delivery):
-        """Use a source/mission tombstone when the recorder never received a session notice."""
-        if delivery.get('aircraft_id') and delivery.get('session_id'):
-            return delivery['aircraft_id'] + '/' + delivery['session_id']
-        return (f"mission:{delivery['aircraft_id']}:{delivery['session_id']}:"
-                f"{delivery['source_id']}:{delivery['mission_sequence']}")
-
-    @staticmethod
-    def _has_mission(source, ticket):
-        """Ticket zero is shared by all automatic recordings before mission binding."""
-        return bool(source) and str(ticket).isdecimal() and int(ticket) > 0
-
-    def _claim_pending_failure(self, delivery):
-        """Bind a failure that preceded this recording exactly once, respecting any known ID."""
-        if not self._has_mission(delivery.get('source_id'), delivery.get('mission_sequence')):
-            return None
-        pending = None
-        for aircraft, session in ((delivery['aircraft_id'], ''), ('', delivery['session_id']), ('', '')):
-            key = self._delivery_key(dict(delivery, aircraft_id=aircraft, session_id=session))
-            match = self._deliveries.pop(key, None)
-            if match and not pending:
-                pending = match
-        return pending
-
-    def _failure_target(self, payload):
-        """Resolve one session or remember a failure until its first matching notice."""
-        aircraft = safe_component(payload['aircraft_id']) if payload.get('aircraft_id') else ''
-        session = safe_component(payload['session_id']) if payload.get('session_id') else ''
-        source = payload.get('source_id', '')
-        ticket = payload.get('mission_sequence', 0)
-        if not (aircraft and session):
-            if not self._has_mission(source, ticket):
-                raise ValueError('交付失败缺少飞机及会话，或来源及非零任务号')
-            matches = [item for item in self._deliveries.values()
-                       if item['aircraft_id'] and item['session_id']
-                       and (not aircraft or item['aircraft_id'] == aircraft)
-                       and (not session or item['session_id'] == session)
-                       and item.get('source_id') == source
-                       and str(item.get('mission_sequence')) == str(ticket)]
-            if len(matches) > 1:
-                raise ValueError('交付失败匹配到多个录像，请指定飞机和会话')
-            if matches:
-                return matches[0]
-        item = dict(aircraft_id=aircraft, session_id=session, source_id=source,
-                    mission_sequence=ticket, ended_at=time.time(), record_id='')
-        return self._deliveries.setdefault(self._delivery_key(item), item)
+        atomic_json(self._catalog, self._ledger.catalog())
 
     def _session_failed(self, aircraft, session):
         """Check the persisted decision before starting or publishing any more work."""
         with self.lock:
-            return self._deliveries.get(f'{aircraft}/{session}', {}).get('state') == 'failed'
+            return self._ledger.failed((aircraft, session))
 
     def fail_delivery(self, payload):
         """Persist a terminal failure and cancel this session's active media jobs."""
         with self.lock:
-            item = self._failure_target(payload)
-            if item.get('state') == 'ready':
-                return dict(item)
-            if item.get('state') != 'failed':
-                item.update(state='failed', error=str(payload.get('error') or '视频交付已终止'))
+            aircraft = safe_component(payload['aircraft_id']) if payload.get('aircraft_id') else ''
+            session = safe_component(payload['session_id']) if payload.get('session_id') else ''
+            item, changed = self._ledger.fail((aircraft, session), payload, time.time())
+            if item['state'] == 'ready':
+                return item
+            if changed:
                 logging.error('Video delivery failed: aircraft=%s session=%s mission=%s: %s',
                               item['aircraft_id'], item['session_id'], item['mission_sequence'], item['error'])
             if item['aircraft_id'] and item['session_id']:
-                self._claim_pending_failure(item)
                 self.store.stop_session(item['aircraft_id'], item['session_id'])
                 self._retry_fragments((item['aircraft_id'], item['session_id']))
                 active = self.sessions.get(item['aircraft_id'])
                 if active and active.session_id == item['session_id']:
                     self._finish_fragment(active)
                     self.sessions.pop(item['aircraft_id'], None)
-                self._ended.add((item['aircraft_id'], item['session_id']))
+                self._ledger.close((item['aircraft_id'], item['session_id']))
             for record_id, process in list(self._jobs.items()):
                 record = self.store.get(record_id)
                 if (record and record['aircraft_id'] == item['aircraft_id']
@@ -501,15 +379,13 @@ class GroundMedia:
                     except ProcessLookupError:
                         pass
             self._save_sessions()
-            return dict(item)
+            return item
 
     def delivery_status(self, aircraft, session):
         """Tell the aircraft whether its held original is needed or permanently stopped."""
-        safe_component(aircraft)
-        safe_component(session)
+        identity = safe_component(aircraft), safe_component(session)
         with self.lock:
-            item = self._deliveries.get(f'{aircraft}/{session}')
-            return dict(item) if item else dict(state='waiting', error='')
+            return self._ledger.status(identity)
 
     def _run_media_job(self, command, record_id, timeout):
         """Run a cancellable media command without holding the catalog lock."""
@@ -722,13 +598,7 @@ class GroundMedia:
         if not session.partial:
             record = self.store.create_record(*session.identity, metadata=session.metadata)
             self.store.update(record, state='error', error=error or '未收到可录制的去畸变视频')
-        self._ended.add(session.identity)
-        delivery = self._deliveries.get(f"{session.aircraft_id}/{session.session_id}")
-        if delivery is not None:
-            delivery.update(source_id=session.metadata.get('source_id', ''),
-                            mission_sequence=session.metadata.get('mission_sequence', 0))
-            if delivery.get('ended_at') is None:
-                delivery['ended_at'] = time.time()
+        self._ledger.finish(session.identity, session.metadata, time.time())
 
     def _publish_recording(self, path, record_id, identity, metadata):
         """Commit a validated file under the current session identity, unless delivery stopped."""
@@ -740,8 +610,8 @@ class GroundMedia:
             if self._session_failed(aircraft, session):
                 return False
             # A binding can arrive after detaching the fragment, even during the decode.
-            delivery = self._deliveries.get(f'{aircraft}/{session}')
-            if delivery and delivery.get('mission_sequence'):
+            delivery = self._ledger.status(identity)
+            if delivery.get('mission_sequence'):
                 metadata.update(source_id=delivery['source_id'], mission_sequence=delivery['mission_sequence'])
             self.store.register_processed(prepared, aircraft, session, metadata, record_id=record_id, prepared=True)
             return True
@@ -808,9 +678,7 @@ class GroundMedia:
                 self._relay_released(aircraft)
             self._retry_fragments()
             records = self.store.records()
-            for delivery in list(self._deliveries.values()):
-                if delivery['state'] in {'ready', 'failed'} or delivery.get('ended_at') is None:
-                    continue
+            for delivery in self._ledger.pending():
                 identity = delivery['aircraft_id'], delivery['session_id']
                 if (delivery.get('landed_at') is not None
                         and time.time() - delivery['landed_at'] >= self.delivery_timeout_seconds):
@@ -834,35 +702,34 @@ class GroundMedia:
     def _delivery_choice(self, delivery, videos):
         """Check files in priority order, persisting fallback before probing other sources."""
         live = [row for row in videos if row['variant'] == 'experiment']
-        if _recording_pending(live):
-            return _DeliveryChoice('wait')
+        if recording_pending(live):
+            return DeliveryChoice('wait')
         playable = [row for row in live if row['state'] in {'ready', 'incomplete'}
                     and self.store.public_url(row)]
-        choice = _choose_live(live, playable)
+        choice = choose_live(live, playable)
         if choice.action != 'fallback':
             return choice
 
         aircraft, session_id = delivery['aircraft_id'], delivery['session_id']
-        if delivery['state'] != 'fallback':
-            delivery.update(state='fallback', error='地面无可播放录像，请求机载原片')
+        if self._ledger.request_original((aircraft, session_id)):
             self._save_sessions()
             logging.warning('Requesting aircraft original: %s/%s', aircraft, session_id)
         rebuilt = [row for row in videos if row['variant'] == 'rebuilt']
         if rebuilt:
             ready = [row for row in rebuilt if row['state'] == 'ready' and self.store.public_url(row)]
-            return _choose_rebuilt(rebuilt, ready)
+            return choose_rebuilt(rebuilt, ready)
         originals = [row for row in videos if row['variant'] == 'original'
                      and row.get('original_path') and Path(row['original_path']).is_file()]
-        return _choose_original(originals, self._uploads.get(aircraft, []), session_id)
+        return choose_original(originals, self._uploads.get(aircraft, []), session_id)
 
     def _complete_delivery(self, delivery, record):
         """Freeze the selected recording after its configured FTP destination is ready."""
+        identity = delivery['aircraft_id'], delivery['session_id']
         if self.remote_ftp_enabled and not self._remote_path(record):
-            if delivery.get('state') != 'uploading':
-                delivery.update(state='uploading', error='等待录像上传公网 FTP')
+            if self._ledger.await_upload(identity):
                 self._save_sessions()
             return
-        delivery.update(state='ready', error='', record_id=record['id'])
+        self._ledger.complete(identity, record['id'])
         self._save_sessions()
         logging.info('Video delivery ready: %s/%s record=%s state=%s',
                      delivery['aircraft_id'], delivery['session_id'], record['id'], record['state'])
@@ -1032,7 +899,7 @@ class GroundMedia:
                             error='；'.join(item.interruptions)) for aircraft, item in self.sessions.items()]
         storage = self.store.storage()
         with self.lock:
-            deliveries = [dict(item) for item in self._deliveries.values()]
+            deliveries = self._ledger.inventory()
             fragment_error = '；'.join(warning for _, _, warning in self._pending_fragments.values())
         public_streams = self.public_stream.status()
         public_error = ('公网直播连接中断，正在重试' if any(

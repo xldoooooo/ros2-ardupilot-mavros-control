@@ -34,13 +34,11 @@ def test_ground_delivery_waits_for_remote_publication_and_recovers_receipts(tmp_
             records.append(media.store.register_processed(source, 'uav002', 'mission-one',
                                                           kind=kind))
         video_id, photo_id = records
-        delivery = dict(aircraft_id='uav002', session_id='mission-one', source_id='test-gui',
-                        mission_sequence=1, state='waiting', ended_at=time.time(),
-                        landed_at=time.time(), error='', record_id='')
-        media._deliveries['uav002/mission-one'] = delivery
+        media.session(dict(aircraft_id='uav002', session_id='mission-one', source_id='test-gui',
+                           mission_sequence=1, action='end', landed_at=time.time()))
         assert all(not row['ftp_path'] for row in media.inventory()['records'])
         media._finalize_uploaded_videos()
-        assert delivery['state'] == 'uploading'
+        assert media.delivery_status('uav002', 'mission-one')['state'] == 'uploading'
         media._publish_remote()
         photo = next(row for row in media.inventory()['records'] if row['id'] == photo_id)
         assert photo['ftp_path'].endswith('.jpg')
@@ -53,6 +51,7 @@ def test_ground_delivery_waits_for_remote_publication_and_recovers_receipts(tmp_
         media._remote_ftp_retry.clear()
         media._publish_remote()
         media._finalize_uploaded_videos()
+        delivery = media.delivery_status('uav002', 'mission-one')
         assert delivery['state'] == 'ready' and delivery['record_id'] == video_id
         assert media._remote_path(media.store.get(video_id)).endswith('.mp4')
     finally:
@@ -353,7 +352,7 @@ def test_upload_receipt_cannot_revert_late_mission_binding(tmp_path):
         key = dict(aircraft_id='uav002', session_id='flight')
         record_id = media.store.register_processed(source, 'uav002', 'flight')
         record = media.store.update(record_id, metadata=dict(source_id='onboard-flight', mission_sequence=0))
-        media._ended.add(('uav002', 'flight'))
+        media.session(dict(key, action='end'))
 
         def upload(root, path):
             return '/' + Path(path).relative_to(root).as_posix()
