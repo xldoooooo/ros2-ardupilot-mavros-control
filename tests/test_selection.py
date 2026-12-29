@@ -235,6 +235,27 @@ def test_changed_test_file_stays_targeted_but_shared_fixture_selects_consumers()
     assert run.select_groups(["tests/waypoints/test_deleted_case.py"]) == ({"waypoints"}, [])
 
 
+@pytest.mark.parametrize("flag", ["--tests", "--files"])
+def test_explicit_replay_runs_once_alongside_its_group(tmp_path, monkeypatch, flag):
+    """目录和回放同时命中时，两类结果可区分且回放失败令总命令失败。"""
+    replay = "tests/runtime/replay_example.py"
+    (tmp_path / "tests/runtime").mkdir(parents=True)
+    (tmp_path / replay).touch()
+    monkeypatch.setattr(run, "ROOT", tmp_path)
+    companion = "tests/runtime" if flag == "--tests" else "tests/runtime/conftest.py"
+    monkeypatch.setattr(run.sys, "argv", ["run.py", flag, companion, replay, "--", "-x"])
+    calls = []
+
+    def execute(command):
+        calls.append(command[4:])
+        return int(replay in command)
+
+    monkeypatch.setattr(run, "execute", execute)
+    assert run.main() == 1
+    assert calls == [["tests/runtime", "-x"], [replay, "-x"]]
+    assert run.commands({"runtime"}, [])[0][4:] == ["tests/runtime"]
+
+
 def test_specialized_checks_reference_existing_files_and_cases() -> None:
     """实际解析专项目标，防止文件迁移或函数更名后专项失效。"""
     valid = set(run.GROUPS) | set(run.CHECKS)

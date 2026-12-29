@@ -80,6 +80,12 @@ bash tests/run.sh --tests tests/upstream/test_inspection_feedback.py \
 
 ## 改动影响规则
 
+尚未修复的缺陷在各组的 `replay_*.py` 中保留独立断言，显式运行
+`bash tests/run.sh --tests tests/*/replay_*.py -- -ra --tb=short` 可看失败及正常对照。
+涉及 ROS 的回放按[隔离说明](../docs/legacy-replays.md)在私有网络运行。
+常规目录收集和 `--all` 不含这些文件。`--files` 或 `--changed` 直接命中回放文件时，
+执行器另起一次 pytest，任何一项失败都会返回非零。对应修复验收时将用例迁入常规 `test_*.py`。
+
 `impact.py` 的 `RULES` 和专项清单是唯一影响映射；`run.py` 负责选择与执行，命中多条规则时取并集：
 
 - 航点面板选择 `waypoint-gui`；主窗口、操作面板及状态投影选择 `ground-gui`。
