@@ -207,8 +207,9 @@ void OdometryCapture::add(nav_msgs::msg::Odometry::ConstSharedPtr message, std::
         state_.received = monotonic;
         state_.header = header;
         state_.arrival = arrival;
-        // A growing history must not bring unrelated epochs into apparent agreement.
-        if (records_.empty() || records_.back().header <= 0)
+        // Correct an initial outlier once paired clocks agree. Never switch an established
+        // source clock to arrivals just because one packet jumps or the history grows.
+        if (records_.empty() || separate_clocks_)
           separate_clocks_ = std::llabs(header - arrival) > epoch_;
         records_.push_back({std::move(message), header, arrival});
         while (!records_.empty() && records_.front().arrival < arrival - history_)
