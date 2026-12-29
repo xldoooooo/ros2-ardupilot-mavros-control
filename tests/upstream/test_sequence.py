@@ -5,7 +5,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from ground_station_core.models import CommandResult, VehicleSnapshot
+from ground_station_core.models import CommandResult, FlightMode, VehicleSnapshot
+from ground_station_core.upstream.inspection import interruption_reason
 from ground_station_core.upstream.models import UpstreamAction
 from ground_station_core.upstream.sequence import (
     Abort,
@@ -105,3 +106,24 @@ def test_countdown_cancel_preemption_and_deadline():
     assert {action for action in UpstreamAction if can_preempt_countdown(action)} == {
         UpstreamAction.LAND, UpstreamAction.EMERGENCY_LAND,
     }
+
+
+def test_interruption_reports_one_reason_in_original_priority_order():
+    """02 仅受断连影响，03 可靠落地前优先报告模式接管，再报告控制权或意外解除武装。"""
+    seq = FlightSequence("inspection", "land_pending")
+    alarm = VehicleSnapshot(
+        active_mode=FlightMode.FAILSAFE, status_message="保护中", lease_owner="other",
+    )
+    assert interruption_reason(None, alarm) == ("机载连接中断", "机载在线=False，飞控连接=False")
+    connected = replace(alarm, onboard_available=True, connected=True)
+    assert interruption_reason(None, connected) is None
+    assert interruption_reason(seq, connected) == ("失联保护", "保护中")
+    external = replace(connected, active_mode=FlightMode.IDLE, failsafe_reason="模式被外部切换")
+    assert interruption_reason(seq, external) == ("外部接管", "模式被外部切换")
+    manual = replace(connected, active_mode=FlightMode.KEYBOARD, status_message="")
+    assert interruption_reason(seq, manual) == ("地面站手动接管", "切换到键盘模式")
+    idle = replace(connected, active_mode=FlightMode.IDLE)
+    assert interruption_reason(seq, idle) == ("控制权丢失", "租约持有者=other")
+    restored = replace(idle, control_authority=True)
+    assert interruption_reason(seq, restored) == ("飞行意外结束", "未收到巡检降落终态，飞机已解除武装")
+    assert interruption_reason(FlightSequence("inspection", "standby"), connected) is None

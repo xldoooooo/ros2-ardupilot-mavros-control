@@ -26,6 +26,28 @@ def failure_summary(detail: str, phase: str) -> str:
     return "巡检未完成"
 
 
+def interruption_reason(sequence, snapshot: VehicleSnapshot) -> tuple[str, str] | None:
+    """先看连接，再判定活动巡检的接管和意外落地。两版窗口只共用 kind 和 phase。"""
+    if not snapshot.onboard_available or not snapshot.connected:
+        return (
+            "机载连接中断" if not snapshot.onboard_available else "飞控连接中断",
+            f"机载在线={snapshot.onboard_available}，飞控连接={snapshot.connected}",
+        )
+    if not sequence or sequence.kind != "inspection" or sequence.phase == "standby":
+        return None
+    if snapshot.active_mode is FlightMode.FAILSAFE:
+        return "失联保护", snapshot.failsafe_reason or snapshot.status_message
+    if snapshot.active_mode is FlightMode.IDLE and "模式被外部切换" in snapshot.failsafe_reason:
+        return "外部接管", snapshot.failsafe_reason
+    if snapshot.active_mode is FlightMode.KEYBOARD:
+        return "地面站手动接管", snapshot.status_message or "切换到键盘模式"
+    if not snapshot.control_authority:
+        return "控制权丢失", f"租约持有者={snapshot.lease_owner}"
+    if sequence.phase in {"waypoints", "land_pending"} and not snapshot.armed:
+        return "飞行意外结束", "未收到巡检降落终态，飞机已解除武装"
+    return None
+
+
 class InspectionFeedback:
     """只跟踪尚未交给媒体队列的一轮任务，额外拒绝的 02 不得打断原巡检。"""
 
@@ -93,18 +115,6 @@ class InspectionFeedback:
         """先消费可靠结果，再处理可能永远收不到终态的掉电、失联或外部切模。"""
         if self.current is None:
             return
-        seq = self.window._upstream_sequence
-        if not snapshot.onboard_available or not snapshot.connected:
-            self.interrupt("机载连接中断" if not snapshot.onboard_available else "飞控连接中断",
-                           f"机载在线={snapshot.onboard_available}，飞控连接={snapshot.connected}")
-        elif seq and seq.kind == "inspection" and seq.phase != "standby":
-            if snapshot.active_mode is FlightMode.FAILSAFE:
-                self.interrupt("失联保护", snapshot.failsafe_reason or snapshot.status_message)
-            elif snapshot.active_mode is FlightMode.IDLE and "模式被外部切换" in snapshot.failsafe_reason:
-                self.interrupt("外部接管", snapshot.failsafe_reason)
-            elif snapshot.active_mode is FlightMode.KEYBOARD:
-                self.interrupt("地面站手动接管", snapshot.status_message or "切换到键盘模式")
-            elif not snapshot.control_authority:
-                self.interrupt("控制权丢失", f"租约持有者={snapshot.lease_owner}")
-            elif seq.phase in {"waypoints", "land_pending"} and not snapshot.armed:
-                self.interrupt("飞行意外结束", "未收到巡检降落终态，飞机已解除武装")
+        reason = interruption_reason(self.window._upstream_sequence, snapshot)
+        if reason is not None:
+            self.interrupt(*reason)
