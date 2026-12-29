@@ -25,6 +25,38 @@ def _endpoints(requests, ready=True):
     )
 
 
+def test_late_release_cannot_confirm_another_term():
+    """A timed-out release in the same ROS context cannot acknowledge a later grant."""
+    lease, state, requests = ControlLease("test", EventLog()), LeaseProgress(), []
+    snapshot = VehicleSnapshot(onboard_available=True, interface_version=INTERFACE_VERSION, control_authority=True)
+    endpoints = _endpoints(requests)
+    lease.enable()
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        first = worker.submit(lease.release, True, lambda: snapshot, .1)
+        assert lease._release_requested.wait(.5)
+        lease.update(endpoints, state, lambda: snapshot)
+        assert not first.result(timeout=1.)
+        # Accept another term with the same source before delivering the old release ACK.
+        snapshot = VehicleSnapshot(onboard_available=True, interface_version=INTERFACE_VERSION)
+        lease.enable()
+        lease.update(endpoints, state, lambda: snapshot)
+        assert [(r.sequence, r.release) for r, _ in requests] == [(1, True), (2, False)]
+        requests[1][1].set_result(SimpleNamespace(granted=True))
+        state.last_heartbeat = float("inf")  # This test has no heartbeat publisher.
+        lease.update(endpoints, state, lambda: snapshot)
+        assert state.granted_hint
+        second = worker.submit(lease.release, True, lambda: snapshot, 1.)
+        assert lease._release_requested.wait(.5)
+        if not requests[0][1].cancelled():
+            requests[0][1].set_result(SimpleNamespace(granted=True))
+        lease.update(endpoints, state, lambda: snapshot)
+        assert [(r.sequence, r.release) for r, _ in requests] == [(1, True), (2, False), (3, True)]
+        assert not second.done()
+        requests[2][1].set_result(SimpleNamespace(granted=False, message="denied"))
+        lease.update(endpoints, state, lambda: snapshot)
+        assert not second.result(timeout=.5)
+
+
 @pytest.mark.parametrize("outcome", ["granted", "refused", "error", "missing", "exit"])
 def test_release_requires_ack(outcome):
     """A completed call or a stopped executor does not necessarily confirm a release."""
