@@ -216,6 +216,66 @@ def test_recording_publication_does_not_overwrite_an_unindexed_file(tmp_path):
         assert existing.read_bytes() == b'previous'
         assert published != existing and published.read_bytes() == b'new'
         assert not clip.exists()
+        # Reusing the same record would leave its first published file unindexed.
+        clip.write_bytes(b'another')
+        with pytest.raises(FileExistsError):
+            store.register_processed(clip, 'uav002', 'flight', record_id=record_id)
+        assert Path(store.get(record_id)['path']) == published
+        assert clip.read_bytes() == b'another' and published.read_bytes() == b'new'
+
+
+def test_recording_publication_does_not_replace_a_racing_file(tmp_path, monkeypatch):
+    """A name can be taken after selection, before the final filesystem operation."""
+    with closing(MediaStore(tmp_path / 'ground', 10000, calibration_file(tmp_path))) as store:
+        clip = tmp_path / 'outside.mkv'
+        clip.write_bytes(b'validated')
+        original = store._media_path
+
+        def occupied(*args, **kwargs):
+            target = original(*args, **kwargs)
+            target.parent.mkdir(parents=True)
+            target.write_bytes(b'other')
+            return target
+
+        monkeypatch.setattr(store, '_media_path', occupied)
+        with pytest.raises(FileExistsError):
+            store.register_processed(clip, 'uav002', 'flight')
+        other, = (store.root / 'public').rglob('*.mkv')
+        assert other.read_bytes() == b'other' and clip.read_bytes() == b'validated'
+        assert not store.records() and not store.db.in_transaction
+
+
+@pytest.mark.parametrize('replace', ['source', 'destination'])
+def test_recording_publication_never_removes_a_replacement_at_commit(tmp_path, replace):
+    """Simulate a different file taking one of the names just as SQLite commits."""
+    with closing(MediaStore(tmp_path / 'ground', 10000, calibration_file(tmp_path))) as store:
+        record_id = store.create_record('uav002', 'flight')
+        source = store.root / 'staging' / f'{record_id}.mkv'
+        source.write_bytes(b'validated')
+        destination = store._media_path('public', store.get(record_id), '.mkv')
+        other = tmp_path / 'unrelated.mkv'
+        other.write_bytes(b'unrelated')
+
+        def exchange(operation, action, *_):
+            if operation == sqlite3.SQLITE_TRANSACTION and action == 'COMMIT':
+                if replace == 'source':
+                    other.replace(source)
+                else:
+                    other.replace(destination)
+                    return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        store.db.set_authorizer(exchange)
+        if replace == 'source':
+            store.register_processed(source, 'uav002', 'flight', record_id=record_id)
+            assert source.read_bytes() == b'unrelated'
+            assert destination.read_bytes() == b'validated'
+        else:
+            with pytest.raises(sqlite3.DatabaseError):
+                store.register_processed(source, 'uav002', 'flight', record_id=record_id)
+            assert destination.read_bytes() == b'unrelated'
+            assert source.read_bytes() == b'validated'
+            assert not store.get(record_id)['path']
 
 
 def test_recording_publication_rolls_back_reservation_on_file_error(tmp_path):
