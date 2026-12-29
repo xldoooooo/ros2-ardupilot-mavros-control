@@ -430,44 +430,32 @@ def test_unverified_generator_controller_pair_requires_explicit_confirmation() -
         _close_window(window)
 
 
-def test_legacy_waypoint_preview_button_publishes_snapshot_and_tracks_later_edits(tmp_path) -> None:
-    """旧版预览点击只发布可视化，随后编辑/清空会替换 RViz 中的旧快照。"""
+def test_waypoint_preview_tracks_edits_and_clear_without_upload(tmp_path) -> None:
+    """内置画布只跟随当前草稿，增删点不启动外部预览或提交任务。"""
     environment = _FakeEnvironment()
     window, ros = _window(
-        _operational_snapshot(armed=False), environment=environment, factory=_window_factory(tmp_path, legacy=True),
+        _operational_snapshot(armed=False), environment=environment, factory=_window_factory(tmp_path),
     )
     try:
         window._environment_active = True
         window._connection_mode = "simulation"
         window._refresh()
         panel = window.waypoints
+        canvas = window.preview.canvas
+        assert not canvas.points
         panel.x_input.setValue(1.0)
         panel.y_input.setValue(-2.0)
         panel.z_input.setValue(3.0)
         panel.yaw_input.setValue(90.0)
         panel.add_button.click()
-        window._refresh()
+        assert canvas.points == panel.waypoints == (Waypoint(1., -2., 3., math.pi / 2),)
 
-        assert panel.preview_button.isEnabled()
-        panel.preview_button.click()
-        assert environment.preview_modes == ["simulation"]
-        assert window._waypoint_preview_active
-        preview_calls = [call for call in ros.calls if call[0] == "waypoint_preview"]
-        assert preview_calls[-1][1] == panel.waypoints
-        assert not any(call[0] == "waypoints" for call in ros.calls)
-        assert "复用仿真" in window.activity_banner.message_label.text()
-
-        # 预览激活后不用重新开窗口；列表变化只替换 retained Marker/Path 快照。
         panel.x_input.setValue(4.0)
         panel.add_button.click()
-        preview_calls = [call for call in ros.calls if call[0] == "waypoint_preview"]
-        assert len(preview_calls) == 2
-        assert len(preview_calls[-1][1]) == 2
-        assert environment.preview_modes == ["simulation"]
-
+        assert canvas.points == panel.waypoints and [p.x for p in canvas.points] == [1., 4.]
         panel.clear_waypoints()
-        assert ros.calls[-1] == ("waypoint_preview", ())
-        assert not panel.preview_button.isEnabled()
+        assert canvas.points == panel.waypoints == ()
+        assert not environment.preview_modes and not ros.calls
     finally:
         _close_window(window)
 
@@ -779,54 +767,6 @@ def test_waypoint_export_button_saves_only_current_gui_list_as_csv(
             event.source == "waypoint-export" and event.level is LogLevel.INFO
             for event in window.event_log.snapshot()
         )
-    finally:
-        _close_window(window)
-
-
-@pytest.mark.parametrize("suffix", ["", ".csv"])
-def test_legacy_export_confirms_actual_csv_before_replacing(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, suffix: str,
-) -> None:
-    """旧窗选文件取消或拒绝覆盖均保留旧文件，允许后才写补全后的同一条路径。"""
-    from ground_station_core.qt_ui.legacy import main_window
-
-    monkeypatch.setattr(main_window, "PROJECT_ROOT", tmp_path)
-    window, ros = _window(
-        _operational_snapshot(armed=False), factory=_window_factory(tmp_path, legacy=True),
-    )
-    try:
-        window._environment_active = True
-        window._connection_mode = "simulation"
-        window._refresh()
-        panel = window.waypoints
-        panel.add_button.click()
-        calls = list(ros.calls)
-        destination = tmp_path / "chosen.csv"
-        destination.write_bytes(b"old")
-        choice = (str(tmp_path / f"chosen{suffix}"), "CSV 文件 (*.csv)")
-        new_file = (str(tmp_path / f"new{suffix}"), "CSV 文件 (*.csv)")
-        with (
-            patch.object(
-                main_window.QFileDialog, "getSaveFileName",
-                side_effect=[("", ""), new_file, choice, choice],
-            ) as choose,
-            patch.object(window, "_confirm_action", side_effect=[False, True]) as confirm,
-        ):
-            panel.export_button.click()
-            assert not (tmp_path / "new.csv").exists()
-            panel.export_button.click()
-            assert load_route_file(tmp_path / "new.csv").waypoints == panel.waypoints
-            confirm.assert_not_called()
-            assert destination.read_bytes() == b"old"
-            panel.export_button.click()
-            assert destination.read_bytes() == b"old"
-            panel.export_button.click()
-        assert choose.call_args.kwargs["options"] & main_window.QFileDialog.Option.DontConfirmOverwrite
-        assert confirm.call_count == 2
-        assert all(str(destination) in call.args[1] for call in confirm.call_args_list)
-        assert load_route_file(destination).waypoints == panel.waypoints
-        assert not (tmp_path / "chosen").exists()
-        assert ros.calls == calls
     finally:
         _close_window(window)
 
@@ -1345,13 +1285,11 @@ def _inspection_command(number, shift=0):
     return parse_command(data, "UAV01001")
 
 
-@pytest.mark.parametrize("legacy", [False, True])
-def test_tag_search_is_one_shot_and_displays_motion(legacy, tmp_path) -> None:
-    """两版人工执行均提醒净空，搜索停车和复核期间不得跳过业务点。"""
+def test_tag_search_is_one_shot_and_displays_motion(tmp_path) -> None:
+    """人工执行提醒净空，搜索停车和复核期间不得跳过业务点。"""
     snapshot = _operational_snapshot(armed=True)
-    window, ros = _window(snapshot, factory=_window_factory(tmp_path, legacy=legacy))
-    if not legacy:
-        window.resize(911, 512)
+    window, ros = _window(snapshot, factory=_window_factory(tmp_path))
+    window.resize(911, 512)
     try:
         window._environment_active = True
         window._connection_mode = "hardware"
@@ -1387,11 +1325,8 @@ def test_tag_search_is_one_shot_and_displays_motion(legacy, tmp_path) -> None:
             assert text in status and "Tag 0" in status and "途中已见" in status
             if phase in ("forward", "backward", "braking"):
                 assert "-0.26" in status and "0.52" in status and panel.status_label.styleSheet()
-            if legacy:
-                assert panel.progress.value() == 1
-            else:
-                assert panel.table.row_status(1) == text == window.activity_banner.title.text()
-                assert panel.completed_count == 1
+            assert panel.table.row_status(1) == text == window.activity_banner.title.text()
+            assert panel.completed_count == 1
         assert "相机离线" in panel.status_label.text()
         panel.update_progress(snapshot)
         assert not panel.status_label.styleSheet() and "寻码失败" not in panel.status_label.text()

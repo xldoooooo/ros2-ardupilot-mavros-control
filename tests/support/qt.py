@@ -324,12 +324,9 @@ def _operational_snapshot(*, armed: bool) -> VehicleSnapshot:
     )
 
 
-def _window_factory(tmp_path: Path, *, legacy: bool):
-    """按用例显式选择主窗，避免环境变量、全局替换和已有启动偏好影响结果。"""
-    from ground_station_core.qt_ui.legacy.main_window import GroundStationWindow as LegacyWindow
-
-    constructor = LegacyWindow if legacy else GroundStationWindow
-    return partial(constructor, startup_preferences_path=tmp_path / "startup.json")
+def _window_factory(tmp_path: Path):
+    """为每个用例提供独立的启动偏好，避免加载设备上的自动连接设置。"""
+    return partial(GroundStationWindow, startup_preferences_path=tmp_path / "startup.json")
 
 
 def _window(

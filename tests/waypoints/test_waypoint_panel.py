@@ -11,7 +11,6 @@ from PySide6.QtCore import QEvent, QPoint, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLineEdit
 
-from ground_station_core.config import MAX_WAYPOINT_COUNT
 from ground_station_core.models import FlightMode, VehicleSnapshot
 from ground_station_core.qt_ui.state import derive_availability
 from ground_station_core.qt_ui.theme import apply_theme
@@ -26,101 +25,19 @@ from tests.support.qt import _close_window, _operational_snapshot, _window, _win
 
 
 @pytest.fixture
-def legacy_window(tmp_path: Path):
-    """显式使用旧窗与仿真替身，保留正常的刷新、编辑及预览信号。"""
+def simulation_window(tmp_path: Path):
+    """用仿真替身保留 V5 正常的刷新、编辑及内置预览信号。"""
     window, ros = _window(
-        _operational_snapshot(armed=False), factory=_window_factory(tmp_path, legacy=True),
+        _operational_snapshot(armed=False), factory=_window_factory(tmp_path),
     )
     try:
+        window._timer.stop()
         window._environment_active = True
         window._connection_mode = "simulation"
         window._refresh()
         yield window, ros
     finally:
         _close_window(window)
-
-
-def test_legacy_waypoint_limit_protects_both_inputs_and_recovers(legacy_window) -> None:
-    """手动和当前位置共用上限，刷新不解锁，删除后按当前姿态有效性恢复。"""
-    window, ros = legacy_window
-    panel = window.waypoints
-    initial = tuple(
-        Waypoint(i + .123456, 0., 1., .345678, True, True, i, True)
-        for i in range(MAX_WAYPOINT_COUNT - 1)
-    )
-    pose = Waypoint(1.234567, -2.345678, 3.456789, -.456789)
-    ros.current_snapshot = replace(ros.current_snapshot, x=pose.x, y=pose.y, z=pose.z, yaw=pose.yaw)
-    panel.replace_waypoints(initial, "CSV")
-    window._refresh()
-    panel.preview_button.click()
-    panel.add_button.click()
-    expected = initial + (Waypoint(0., 0., 1., 0.),)
-    assert panel.waypoints == expected
-    assert ros.calls[-1] == ("waypoint_preview", expected)
-    changes = []
-    panel.waypoints_changed.connect(changes.append)
-    calls = list(ros.calls)
-    for _ in range(3):
-        window._refresh()
-    for button in (panel.add_button, panel.add_current_button):
-        button.click()
-    assert panel.waypoints == expected
-    assert not changes and ros.calls == calls
-    for button in (panel.add_button, panel.add_current_button):
-        assert not button.isEnabled() and "上限" in button.toolTip()
-    assert panel.draft_label.isVisible()
-    assert "上限" in panel.draft_label.text() and str(MAX_WAYPOINT_COUNT) in panel.draft_label.text()
-    panel._add_waypoint()
-    panel._add_current_waypoint()
-    assert not changes and panel.waypoints == expected and ros.calls == calls
-
-    ros.current_snapshot = replace(ros.current_snapshot, local_position_valid=False)
-    window._refresh()
-    panel.remove_button.click()
-    assert panel.add_button.isEnabled() and not panel.add_current_button.isEnabled()
-    assert "上限" not in panel.add_button.toolTip() + panel.draft_label.text()
-    ros.current_snapshot = replace(ros.current_snapshot, local_position_valid=True)
-    window._refresh()
-    assert panel.add_current_button.isEnabled() and "上限" not in panel.add_current_button.toolTip()
-    panel.add_current_button.click()
-    assert panel.waypoints == initial + (pose,)
-    assert panel.table.currentRow() == MAX_WAYPOINT_COUNT - 1
-    assert panel.table.item(0, 8).checkState() == Qt.CheckState.Checked
-    assert len(changes) == 2
-    assert ros.calls[len(calls):] == [("waypoint_preview", initial), ("waypoint_preview", panel.waypoints)]
-    assert not any(call[0] == "waypoints" for call in ros.calls)
-
-
-def test_legacy_draft_and_execution_feedback_are_independent(legacy_window) -> None:
-    """刷新保留草稿提示，编辑、导入、清空不抹去校准和失败信息。"""
-    window, ros = legacy_window
-    panel = window.waypoints
-    panel.add_button.click()
-    window._refresh()
-    assert panel.draft_label.isVisible() and "添加" in panel.draft_label.text()
-    assert not panel.status_label.isVisible()
-    ros.current_snapshot = replace(
-        ros.current_snapshot, waypoint_index=1, waypoint_count=2, calibration_active=True,
-        calibration_job_id="job-42", calibration_detail="等待融合",
-    )
-    panel.set_result("航点失败：相机离线", running=False)
-    window._refresh()
-    status = panel.status_label.text()
-    assert "job-42" in status and "等待融合" in status and "相机离线" in status
-    assert "添加" in panel.draft_label.text()
-    panel._edit_waypoint(0, 1, 1.25)
-    assert "修改" in panel.draft_label.text() and panel.status_label.text() == status
-    panel.table.item(0, 5).setCheckState(Qt.CheckState.Checked)
-    assert panel.waypoints[0].is_inspection and panel.status_label.text() == status
-    panel.replace_waypoints(panel.waypoints, "CSV")
-    assert "导入" in panel.draft_label.text() and panel.status_label.text() == status
-    panel.clear_waypoints()
-    assert "清空" in panel.draft_label.text() and panel.status_label.text() == status
-    ros.current_snapshot = replace(ros.current_snapshot, calibration_active=False, calibration_detail="")
-    window._refresh()
-    assert "清空" in panel.draft_label.text()
-    assert panel.status_label.isVisible() and panel.status_label.text() == "航点失败：相机离线"
-    assert not ros.calls
 
 
 @pytest.mark.parametrize("column, text", [(1, ""), (1, "12.45"), (7, ""), (7, "27")])
@@ -130,11 +47,11 @@ def test_legacy_draft_and_execution_feedback_are_independent(legacy_window) -> N
     ("add_button", (0, 1, 2, 3), 3),
     ("remove_button", (0, 2), 1),
 ])
-def test_legacy_edits_before_enter_keep_selection_and_preview(
-    legacy_window, column: int, text: str, button: str, order: tuple[int, ...], selected: int,
+def test_edits_before_enter_keep_selection_and_preview(
+    simulation_window, column: int, text: str, button: str, order: tuple[int, ...], selected: int,
 ) -> None:
     """编辑器尚未按回车时增删或移动，保留最后有效值、其他分量精度及预览顺序。"""
-    window, ros = legacy_window
+    window, ros = simulation_window
     panel = window.waypoints
     table = panel.table
     points = [
@@ -143,10 +60,11 @@ def test_legacy_edits_before_enter_keep_selection_and_preview(
     ]
     panel.replace_waypoints(tuple(points), "CSV")
     window._refresh()
-    panel.preview_button.click()
-    calls = len(ros.calls)
+    assert window.preview.canvas.points == tuple(points)
     changes = []
-    panel.waypoints_changed.connect(lambda _message: changes.append(panel.waypoints))
+    panel.waypoints_changed.connect(
+        lambda _message: changes.append((panel.waypoints, window.preview.canvas.points))
+    )
     item = table.item(1, column)
     table.setCurrentItem(item)
     table.editItem(item)
@@ -169,8 +87,9 @@ def test_legacy_edits_before_enter_keep_selection_and_preview(
     points.append(Waypoint(0., 0., 1., 0.))
     expected = tuple(points[i] for i in order)
     assert panel.waypoints == expected
-    assert len(changes) == before + 1 and changes[-1] == expected
-    assert ros.calls[calls:] == [("waypoint_preview", snapshot) for snapshot in changes]
+    assert len(changes) == before + 1 and changes[-1] == (expected, expected)
+    assert all(preview == draft for draft, preview in changes)
+    assert window.preview.canvas.points == expected and not ros.calls
     assert table.currentRow() == selected and table.currentColumn() == 0
     assert [index.row() for index in table.selectionModel().selectedRows()] == [selected]
     assert not any(w.isVisible() for w in table.viewport().findChildren(QLineEdit))
