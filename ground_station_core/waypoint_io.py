@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import csv
 import math
-from collections.abc import Callable, Iterable, Mapping
+import os
+import secrets
+import stat
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import NamedTuple
+from typing import NamedTuple, TextIO
 
 from .config import (
     MAX_WAYPOINT_COUNT,
@@ -79,6 +83,10 @@ class WaypointImportError(ValueError):
 
 class WaypointExportError(ValueError):
     """表示导出路径、航点内容或文件写入不符合导出要求。"""
+
+
+class WaypointExportCancelled(WaypointExportError):
+    """操作者拒绝覆盖已有 CSV，无需再弹出错误。"""
 
 
 @dataclass(frozen=True)
@@ -343,11 +351,75 @@ def _format_csv_number(value: float) -> str:
     return format(value, ".15g")
 
 
+def _export_target(path: Path) -> os.stat_result | None:
+    """只允许覆盖可写的独立普通文件，避免目录权限绕过只读或改变链接语义。"""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if stat.S_ISLNK(info.st_mode) or (stat.S_ISREG(info.st_mode) and info.st_nlink > 1):
+        raise WaypointExportError(f"不能覆盖符号链接或硬链接，请另存为新文件：{path}")
+    if not stat.S_ISREG(info.st_mode):
+        raise WaypointExportError(f"只能覆盖普通文件：{path}")
+    if not info.st_mode & 0o222 or not os.access(path, os.W_OK):
+        raise WaypointExportError(f"目标文件只读或无写入权限：{path}")
+    return info
+
+
+def _keep_export_permissions(path: Path, previous: os.stat_result, fd: int) -> None:
+    """保留原文件属主和访问权限，避免将 ACL 的掩码误当成组权限。"""
+    temporary = os.fstat(fd)
+    if (temporary.st_uid, temporary.st_gid) != (previous.st_uid, previous.st_gid):
+        os.fchown(fd, previous.st_uid, previous.st_gid)
+    acl = "system.posix_acl_access"
+    if acl in os.listxattr(path, follow_symlinks=False):
+        os.setxattr(fd, acl, os.getxattr(path, acl, follow_symlinks=False))
+    elif acl in os.listxattr(fd):
+        # 临时文件可能继承了父目录的默认 ACL。
+        os.removexattr(fd, acl)
+    os.fchmod(fd, stat.S_IMODE(previous.st_mode))
+
+
+def _export_version(info: os.stat_result | None) -> tuple[int, int, int] | None:
+    """识别目标替换与内容或权限修改，忽略其他程序仅读取引起的 atime 变化。"""
+    return None if info is None else (info.st_dev, info.st_ino, info.st_ctime_ns)
+
+
+@contextmanager
+def _csv_output(
+    destination: Path, confirm_overwrite: Callable[[Path], bool] | None,
+) -> Iterator[TextIO]:
+    """在同目录完整写入、刷盘、关闭后原子替换，失败只清理本次创建的临时文件。"""
+    previous = _export_target(destination)
+    if previous is not None and confirm_overwrite is not None and not confirm_overwrite(destination):
+        raise WaypointExportCancelled("已取消覆盖")
+
+    temporary = destination.with_name(f".waypoints-{secrets.token_hex(12)}.tmp")
+    # 新建文件沿用普通 open 的 umask；覆盖时先限制临时文件的可见范围。
+    fd = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600 if previous else 0o666)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as stream:
+            yield stream
+            stream.flush()
+            if previous is not None:
+                _keep_export_permissions(destination, previous, fd)
+            os.fsync(fd)
+        # 确认对话框和写入期间，目标可能被其他程序替换或修改。
+        current = _export_target(destination)
+        if _export_version(current) != _export_version(previous):
+            raise WaypointExportError(f"导出期间目标已变化，请重新确认：{destination}")
+        os.replace(temporary, destination)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+
+
 def save_waypoint_file(
     path: str | Path, waypoints: Iterable[Waypoint | tuple[float, float, float, float]],
     *, tags: Mapping[int, RouteTag] | None = None,
+    confirm_overwrite: Callable[[Path], bool] | None = None,
 ) -> Path:
-    """无标记参数时保留九列格式。打开目标文件前校验全部引用的标记。"""
+    """无标记参数时保留九列格式。校验后按补全的路径确认覆盖并写入。"""
     destination = Path(path).expanduser()
     if not destination.suffix:
         destination = destination.with_suffix(".csv")
@@ -378,7 +450,7 @@ def save_waypoint_file(
             tag_rows[tag_id] = tuple(str(value) for value in tag)
 
     try:
-        with destination.open("w", encoding="utf-8", newline="") as stream:
+        with _csv_output(destination, confirm_overwrite) as stream:
             writer = csv.writer(stream, lineterminator="\n")
             writer.writerow(_ROUTE_HEADER if tag_rows else _CSV_HEADER)
             for index, point in enumerate(normalized, start=1):
