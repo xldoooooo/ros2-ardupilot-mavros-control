@@ -6,8 +6,9 @@
 #include <chrono>
 #include <deque>
 #include <memory>
+#include <optional>
 
-#include "onboard_control/line_reference.hpp"
+#include "onboard_control/raw_observation.hpp"
 #include "onboard_control/reference_generator.hpp"
 
 namespace onboard_control::tag
@@ -49,7 +50,7 @@ struct Evidence
     error.clear();
   }
 
-  bool append(const line::Input & input);
+  bool append(const RawObservation & input);
   void observe(std::int64_t stamp, std::int64_t now, bool visible, bool enroute);
 };
 

@@ -10,13 +10,10 @@
 namespace onboard_control
 {
 /** Snapshot the exact extnav sample convention. Missing status is never an identity transform. */
-line::Input OnboardControlNode::line_input(const SteadyTime & now)
+RawObservation OnboardControlNode::raw_observation(const SteadyTime & now) const
 {
-  line::Input input;
-  input.task = line_task_;
-  input.segment = waypoint_index_ + 1;
+  RawObservation input;
   input.now_ns = get_clock()->now().nanoseconds();
-  input.ground_z = line_ground_z_;
   if (navigation_extnav_) {
     const auto & e = *navigation_extnav_;
     auto & b = input.basis;
@@ -50,6 +47,16 @@ line::Input OnboardControlNode::line_input(const SteadyTime & now)
       input.raw_ns > 0 && input.raw_arrival_ns > 0 &&
       (delta <= pose_timeout_seconds_ || delta > epoch_tolerance_s);
   }
+  return input;
+}
+
+/** Only the line worker and reference need the immutable endpoints of the active segment. */
+line::Input OnboardControlNode::line_input(const SteadyTime & now) const
+{
+  line::Input input{raw_observation(now)};
+  input.task = line_task_;
+  input.segment = waypoint_index_ + 1;
+  input.ground_z = line_ground_z_;
   const auto xy = [this](std::size_t index) -> line::Vec2 {
       const auto & p = waypoints_[index].position;
       return {p.x, p.y};

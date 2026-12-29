@@ -109,15 +109,16 @@ void OnboardControlNode::update_tag_watch(const SteadyTime & now)
     s.renewed = now;
   }
   if (s.phase == Phase::Sampling) {return;}
-  auto in = line_input(now);
+  const auto in = raw_observation(now);
+  bool valid_motion = in.raw_valid;
   if (calibration_odometry_) {
     const auto & v = calibration_odometry_->twist.twist.linear;
-    in.raw_valid = in.raw_valid && Eigen::Vector3d(v.x, v.y, v.z).allFinite();
+    valid_motion = valid_motion && Eigen::Vector3d(v.x, v.y, v.z).allFinite();
   }
   const auto & b = in.basis;
   const auto instance = calibration_status_ ? calibration_status_->service_instance_id : "";
   if ((!s.session.empty() && (s.session != b.session || s.revision != b.revision ||
-    s.instance != instance)) || !s.evidence.append(in))
+    s.instance != instance)) || !valid_motion || !s.evidence.append(in))
   {
     s.evidence = {};
     s.evidence.begin(in.now_ns);

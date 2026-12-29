@@ -485,7 +485,8 @@ private:
     std::optional<line::Geometry> history;
     std::string camera, session;
   };
-  line::Input line_input(const SteadyTime & now);
+  RawObservation raw_observation(const SteadyTime & now) const;
+  line::Input line_input(const SteadyTime & now) const;
   bool adjust_line_reference(const SteadyTime & now, double dt);
   std::string line_detail(const SteadyTime & now) const;
   void stop_line();

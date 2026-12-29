@@ -2313,7 +2313,7 @@ void OnboardControlNode::update_waypoint_executor(
 
   if (!search_.token.empty()) {update_tag_watch(now);}
   if (calibration_stage_ != CalibrationStage::kIdle) {
-    if (line_active_) {line_reference_.observe_raw(line_input(now));}
+    if (line_active_) {line_reference_.observe_raw(raw_observation(now));}
     update_waypoint_calibration(now, dt_seconds);
     return;
   }
